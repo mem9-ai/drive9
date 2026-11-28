@@ -458,7 +458,8 @@ fn uploads_v2_extent_contract() {
     assert_eq!(header(&h, "etag").as_deref(), Some(etag.as_str()));
     assert_eq!(header(&h, "accept-ranges").as_deref(), Some("bytes"));
 
-    // An unsatisfiable range is still a 416 on the inline path.
+    // An unsatisfiable range is still a 416 on the inline path, and the error
+    // still names the generation it was evaluated for.
     let (st, h, _) = http(
         &addr,
         req("GET", "/v1/fs/x/a.bin", Some(&auth), &[("Range", "bytes=99999-")], &[]),
@@ -469,6 +470,27 @@ fn uploads_v2_extent_contract() {
         header(&h, "content-range").as_deref(),
         Some(format!("bytes */{}", data.len()).as_str())
     );
+    assert_eq!(header(&h, "etag").as_deref(), Some(etag.as_str()));
+
+    // A 412 carries the same validators.
+    let (st, h, _) = http(
+        &addr,
+        req("GET", "/v1/fs/x/a.bin", Some(&auth), &[("If-Match", "\"stale\"")], &[]),
+        &[],
+    );
+    assert_eq!(st, 412);
+    assert_eq!(header(&h, "etag").as_deref(), Some(etag.as_str()));
+
+    // A range unit this server does not implement is ignored, not refused: the
+    // real server serves the whole representation (200, no Content-Range).
+    let (st, h, b) = http(
+        &addr,
+        req("GET", "/v1/fs/x/a.bin", Some(&auth), &[("Range", "chunks=0-1")], &[]),
+        &[],
+    );
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(b, data);
+    assert_eq!(header(&h, "content-range"), None);
 
     let (st, _, b) = http(
         &addr,
@@ -1368,11 +1390,96 @@ fn paused_gc_sweep_and_concurrent_reuse_are_mutually_serialized() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// guard_status reduces the guard's answer to the status the read would carry.
-fn guard_status(t: &TenantDb, path: &str, etag: &str) -> Option<u16> {
-    fs::extent_read_guard(t, path, etag)
+// extent_window_reads_only_the_blocks_it_needs: a ranged read of an extent
+// file must not fetch blocks outside its window. Deleting the tail block keeps
+// the window readable while the whole file fails, which is the property the
+// earlier whole-file assembly could not offer.
+#[test]
+fn extent_window_reads_only_the_blocks_it_needs() {
+    let dir = tmpdir("extent-window");
+    let meta = Meta::open(&dir).unwrap();
+    meta.create_tenant("twin", "drive9_win_key").unwrap();
+    let s3 = s3::open(dir.clone(), "http://127.0.0.1:9/s3".into()).unwrap();
+    let state = Arc::new(AppState {
+        dir: dir.clone(),
+        public_base: "http://127.0.0.1:9".into(),
+        inline_threshold: 1024,
+        s3,
+        meta,
+        tenants: Mutex::new(HashMap::new()),
+        hubs: Hubs::default(),
+        mounts: MountRegistry::default(),
+        journals: JournalStore::default(),
+    });
+    let t = state.tenant("twin").unwrap();
+
+    let head_block = vec![7u8; 4096];
+    let tail_block = vec![9u8; 4096];
+    let head_key = extent::block_key("twin", &crate::utils::sha256_hex(&head_block));
+    let tail_key = extent::block_key("twin", &crate::utils::sha256_hex(&tail_block));
+    let size = (head_block.len() + tail_block.len()) as i64;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        s3::put_object(state.s3.clone(), head_key.clone(), head_block.clone())
+            .await
+            .unwrap();
+        s3::put_object(state.s3.clone(), tail_key.clone(), tail_block.clone())
+            .await
+            .unwrap();
+        let slices = vec![(
+            0_i64,
+            vec![
+                store::Slice {
+                    off: 0,
+                    key: head_key,
+                    boff: 0,
+                    len: head_block.len() as i64,
+                },
+                store::Slice {
+                    off: head_block.len() as i64,
+                    key: tail_key.clone(),
+                    boff: 0,
+                    len: tail_block.len() as i64,
+                },
+            ],
+        )];
+        t.commit_extent(&state.s3, "/w.bin", size, -1, &slices)
+            .unwrap();
+
+        s3::delete_object_sync(&state.s3, &tail_key);
+
+        let window = fs::read_extent_window(
+            state.clone(),
+            t.clone(),
+            "/w.bin",
+            0,
+            head_block.len() as i64 - 1,
+        )
+        .await
+        .expect("the window must not touch the deleted block");
+        assert_eq!(window, head_block);
+
+        assert!(
+            fs::read_extent_window(state.clone(), t.clone(), "/w.bin", 0, size - 1)
+                .await
+                .is_err(),
+            "a whole read must fail on the missing block"
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// guard_status reduces the guard's answer to the status the read would carry,
+// and reports whether the error response still names the generation.
+fn guard_status(t: &TenantDb, path: &str, etag: &str, n: &store::Node) -> Option<(u16, bool)> {
+    fs::extent_read_guard(t, path, etag, n)
         .err()
-        .map(|resp| resp.status().as_u16())
+        .map(|resp| (resp.status().as_u16(), resp.headers().get("etag").is_some()))
 }
 
 #[test]
@@ -1423,25 +1530,28 @@ fn extent_read_guard_answers_the_selected_generation() {
             .commit_extent(&state.s3, "/g.bin", len, -1, &slices)
             .unwrap();
         let selected = store::read_etag(&inode, rev, len);
-        assert_eq!(guard_status(&t, "/g.bin", &selected), None);
+        let mut node = t.get_node("/g.bin").unwrap();
+        assert_eq!(guard_status(&t, "/g.bin", &selected, &node), None);
 
         // In-place commit: same inode, newer revision.
         let (rev2, inode2) = t.commit_extent(&state.s3, "/g.bin", len, rev, &slices).unwrap();
         assert_eq!((inode2.as_str(), rev2), (inode.as_str(), rev + 1));
-        assert_eq!(guard_status(&t, "/g.bin", &selected), Some(409));
+        node = t.get_node("/g.bin").unwrap();
+        assert_eq!(guard_status(&t, "/g.bin", &selected, &node), Some((409, true)));
 
         // Truncate: same inode and revision move together.
         let (rev3, _) = t
             .commit_extent(&state.s3, "/g.bin", len - 4, rev2, &slices)
             .unwrap();
-        assert_eq!(guard_status(&t, "/g.bin", &selected), Some(409));
+        node = t.get_node("/g.bin").unwrap();
+        assert_eq!(guard_status(&t, "/g.bin", &selected, &node), Some((409, true)));
         let truncated = store::read_etag(&inode, rev3, len - 4);
-        assert_eq!(guard_status(&t, "/g.bin", &truncated), None);
+        assert_eq!(guard_status(&t, "/g.bin", &truncated, &node), None);
 
         // Deleted: there is no generation to describe, so the caller cannot
         // answer 200 or 409 — the read is a 404.
         t.delete_tree("/g.bin").unwrap();
-        assert_eq!(guard_status(&t, "/g.bin", &truncated), Some(404));
+        assert_eq!(guard_status(&t, "/g.bin", &truncated, &node), Some((404, true)));
 
         // Deleted and recreated at the same size: a new inode that starts at
         // revision 1 again, which is exactly the pair (revision, size) the
@@ -1451,8 +1561,9 @@ fn extent_read_guard_answers_the_selected_generation() {
             .unwrap();
         assert_eq!(rev4, 1);
         assert_ne!(inode4, inode);
-        assert_eq!(guard_status(&t, "/g.bin", &selected), Some(409));
-        assert_eq!(guard_status(&t, "/g.bin", &truncated), Some(409));
+        node = t.get_node("/g.bin").unwrap();
+        assert_eq!(guard_status(&t, "/g.bin", &selected, &node), Some((409, true)));
+        assert_eq!(guard_status(&t, "/g.bin", &truncated, &node), Some((409, true)));
     });
 
     let _ = std::fs::remove_dir_all(&dir);

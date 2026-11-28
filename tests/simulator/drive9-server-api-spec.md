@@ -155,6 +155,9 @@ Because `resource_id` is the inode UUID/hex identity, the `ETag` changes on ever
 - **`Range`**: supports a single byte range (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`).
   - Satisfiable range on inline/object bytes: `206 Partial Content` with `Content-Range: bytes <start>-<end>/<total>`, `Content-Length`, `Accept-Ranges: bytes`, `ETag`, `X-Dat9-Resource-ID`, `X-Dat9-Revision`.
   - Invalid syntax, multi-range, or unsatisfiable range (including `start >= size` or `size == 0`): `416 Range Not Satisfiable` with header `Content-Range: bytes */<size>` and error code `"invalid_range"`.
+  - A `Range` whose unit is not `bytes` is ignored rather than refused: the response is the full `200` with no `Content-Range`, as on the real server.
+  - `412`, `416`, `409` and `404` on this route still carry the read validators (`ETag`, `X-Dat9-Resource-ID`, `X-Dat9-Revision`, and the extent hints when the file is extent-layout), because they are evaluated for a selected generation.
+  - A ranged read of an extent file assembles only its own window: blocks outside `[start, end]` are not fetched, so a damaged block outside the window cannot fail the read.
 - **Single-Layout Full Read**: `200 OK` (`application/octet-stream` inline, or `302 Found` to a presigned S3 GET URL on `drive9-server`) with `ETag`, `Accept-Ranges: bytes`, `X-Dat9-Resource-ID`, `X-Dat9-Revision`.
 - **Extent-Layout Read**:
   - With request header `X-Dat9-Extent-Read-Plan: 1`: returns `206 Partial Content` (`application/json`) with headers `X-Dat9-Content-Layout: extent`, `X-Dat9-Storage-Type: extent`, `X-Dat9-Extent-Ino`, `ETag`, `X-Dat9-Resource-ID`, `X-Dat9-Revision`, and JSON body:
