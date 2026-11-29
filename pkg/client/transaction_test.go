@@ -1112,12 +1112,13 @@ func TestTransactionCallbackChildContextAndStreamErrorCancelRelease(t *testing.T
 	txAssertNoError(t, err)
 	txAssertEqual(t, int32(1), mergesErrStream.Load())
 
-	// 3. Per-read child context cancellation without Read/Close releases stream slot cleanly.
+	// 3. Per-read child context cancellation without Read/Close closes underlying body and releases stream slot cleanly.
+	var cancelStreamCloses atomic.Int32
 	cCancelStream, mergesCancel, _ := newTxRoundTripTestClient(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     make(http.Header),
-			Body:       io.NopCloser(strings.NewReader("payload-bytes")),
+			Body:       &closeCountingBody{Reader: strings.NewReader("payload-bytes"), closes: &cancelStreamCloses},
 			Request:    r,
 		}, nil
 	})
@@ -1139,6 +1140,7 @@ func TestTransactionCallbackChildContextAndStreamErrorCancelRelease(t *testing.T
 			}
 			time.Sleep(time.Millisecond)
 		}
+		txAssertEqual(t, int32(1), cancelStreamCloses.Load())
 		return nil
 	})
 	txAssertNoError(t, err)
@@ -1204,6 +1206,69 @@ func TestTransactionConcurrentCompleteKeepsWriterPending(t *testing.T) {
 	txAssertErrorIs(t, err, ErrTransactionPendingIO)
 	txAssertZero(t, merges.Load())
 	txAssertEqual(t, int32(1), deletes.Load())
+
+	// Happy-path end-to-end StreamWriter (WritePart returns before background presign/PUT runs -> Complete -> Merge).
+	writePartReturned := make(chan struct{})
+	var putParts atomic.Int32
+	var completeHits atomic.Int32
+	cHappy, happyMerges, happyDeletes := newTxRoundTripTestClient(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/views/"+testTxLayerID+"/v2/uploads/initiate":
+			return &http.Response{
+				StatusCode: http.StatusAccepted,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"upload_id":"u-happy","key":"k-happy","part_size":4,"total_parts":2}`)),
+				Request:    r,
+			}, nil
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/views/"+testTxLayerID+"/v2/uploads/u-happy/presign":
+			<-writePartReturned
+			var body struct {
+				PartNumber int `json:"part_number"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"number":%d,"url":"https://s3.invalid/part-%d"}`, body.PartNumber, body.PartNumber))),
+				Request:    r,
+			}, nil
+		case r.Method == http.MethodPut && r.URL.Host == "s3.invalid":
+			_, _ = io.ReadAll(r.Body)
+			putParts.Add(1)
+			hdr := make(http.Header)
+			hdr.Set("ETag", fmt.Sprintf(`"etag-%s"`, r.URL.Path))
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     hdr,
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    r,
+			}, nil
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/views/"+testTxLayerID+"/v2/uploads/u-happy/complete":
+			completeHits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"status":"completed"}`)),
+				Request:    r,
+			}, nil
+		default:
+			return nil, fmt.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+		}
+	})
+
+	_, err = cHappy.Transaction(context.Background(), TransactionOptions{}, func(cbCtx context.Context, tx *Client) error {
+		w := tx.NewStreamWriter(cbCtx, "/stream-ok.bin", 8)
+		if wErr := w.WritePart(cbCtx, 1, []byte("abcd")); wErr != nil {
+			return wErr
+		}
+		close(writePartReturned)
+		return w.Complete(cbCtx, 2, []byte("efgh"))
+	})
+	txAssertNoError(t, err)
+	txAssertEqual(t, int32(2), putParts.Load())
+	txAssertEqual(t, int32(1), completeHits.Load())
+	txAssertEqual(t, int32(1), happyMerges.Load())
+	txAssertZero(t, happyDeletes.Load())
 }
 
 func TestTransactionDirectAdminAndWatchGuards(t *testing.T) {
@@ -1259,6 +1324,16 @@ type errOnReadCloser struct {
 
 func (e *errOnReadCloser) Read([]byte) (int, error) { return 0, e.err }
 func (e *errOnReadCloser) Close() error             { return nil }
+
+type closeCountingBody struct {
+	io.Reader
+	closes *atomic.Int32
+}
+
+func (c *closeCountingBody) Close() error {
+	c.closes.Add(1)
+	return nil
+}
 
 type txRoundTripFunc func(*http.Request) (*http.Response, error)
 

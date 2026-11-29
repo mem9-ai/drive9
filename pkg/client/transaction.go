@@ -760,9 +760,11 @@ type txTrackedReadCloser struct {
 	finish    func()
 	stopWatch func() bool
 
-	mu      sync.Mutex
-	reading int
-	done    bool
+	mu        sync.Mutex
+	reading   int
+	done      bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func newTxTrackedReadCloser(ctx context.Context, rc io.ReadCloser, finish func()) *txTrackedReadCloser {
@@ -777,6 +779,13 @@ func newTxTrackedReadCloser(ctx context.Context, rc io.ReadCloser, finish func()
 	return t
 }
 
+func (t *txTrackedReadCloser) closeBodyOnce() error {
+	t.closeOnce.Do(func() {
+		t.closeErr = t.ReadCloser.Close()
+	})
+	return t.closeErr
+}
+
 func (t *txTrackedReadCloser) onContextDone() {
 	t.mu.Lock()
 	shouldFinish := !t.done && t.reading == 0
@@ -785,6 +794,7 @@ func (t *txTrackedReadCloser) onContextDone() {
 	}
 	t.mu.Unlock()
 	if shouldFinish {
+		_ = t.closeBodyOnce()
 		t.finish()
 	}
 }
@@ -818,7 +828,7 @@ func (t *txTrackedReadCloser) Read(p []byte) (int, error) {
 		if t.stopWatch != nil {
 			t.stopWatch()
 		}
-		_ = t.ReadCloser.Close()
+		_ = t.closeBodyOnce()
 		t.finish()
 	}
 	return n, err
@@ -832,7 +842,7 @@ func (t *txTrackedReadCloser) Close() error {
 	if t.stopWatch != nil {
 		t.stopWatch()
 	}
-	err := t.ReadCloser.Close()
+	err := t.closeBodyOnce()
 	if !alreadyDone {
 		t.finish()
 	}

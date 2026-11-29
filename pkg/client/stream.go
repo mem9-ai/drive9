@@ -171,6 +171,7 @@ func (sw *StreamWriter) uploadPartForPlan(ctx context.Context, plan *uploadPlanV
 // This method is concurrency-safe.
 // Returns an error if the writer is already completed, aborted, or has a prior error.
 func (sw *StreamWriter) WritePart(ctx context.Context, partNum int, data []byte) error {
+	callerCtx := ctx
 	opDone, err := sw.client.enterTxOp(&ctx)
 	if err != nil {
 		return err
@@ -204,7 +205,7 @@ func (sw *StreamWriter) WritePart(ctx context.Context, partNum int, data []byte)
 	}
 	plan := sw.plan
 
-	bgCtx := ctx
+	bgCtx := callerCtx
 	bgDone, bgErr := sw.client.enterTxOp(&bgCtx)
 	if bgErr != nil {
 		sw.mu.Unlock()
