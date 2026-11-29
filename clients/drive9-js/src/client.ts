@@ -1170,8 +1170,6 @@ export class Client {
   /**
    * Stages file and directory changes on an isolated view and publishes them
    * together to `main` when `fn` resolves, returning `fn`'s return value.
-   * Requires `DRIVE9_ENABLE_LAYER_CREATE=true` on the server (otherwise rejects
-   * with `503 LAYER_CREATE_DISABLED`).
    *
    * Uses write-set conflict checks on modified paths and required parent
    * directories (`isMergeConflict`) and rejects transactions above the server's
