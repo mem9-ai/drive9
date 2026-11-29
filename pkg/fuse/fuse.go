@@ -1156,21 +1156,13 @@ func (f *FS) OnUnmount() {
 
 func (f *FS) Forget(nodeid, nlookup uint64) {
 	entry, ok := f.inodes.GetEntry(nodeid)
-	lastLookup := ok && nodeid != 1 && entry.Nlookup <= int64(nlookup)
 	// v1 shouldPreserveForgottenInode: a forgotten inode with open handles
 	// or pending write-plane state keeps its path mapping, so fds of
 	// unlinked files keep resolving and the inode number stays stable until
 	// the state drains. Metadata-only specials are kept inside the table.
-	if ok && !entry.IsDir && f.shouldPreserveForgotten(entry) {
-		f.inodes.ForgetKeepMapping(nodeid, nlookup)
-		if lastLookup {
-			f.reclaimForgottenUnicodeSpellings(entry)
-		}
-		return
-	}
-	f.inodes.Forget(nodeid, nlookup)
-	if lastLookup {
-		f.reclaimForgottenUnicodeSpellings(entry)
+	keep := ok && !entry.IsDir && f.shouldPreserveForgotten(entry)
+	if forgotten, lastLookup := f.inodes.ForgetReclaim(nodeid, nlookup, keep); lastLookup {
+		f.reclaimForgottenUnicodeSpellings(forgotten)
 	}
 }
 
@@ -4432,7 +4424,15 @@ func (f *FS) reclaimForgottenUnicodeSpellings(entry *InodeEntry) {
 		return
 	}
 	if entry.IsDir && (entry.Unlinked || entry.Path == "" || len(entry.Paths) == 0) {
-		f.clearUnicodeSpellingsUnderDir(entry.Ino)
+		f.unicodeSpellingsMu.Lock()
+		if f.inodes.LookupCount(entry.Ino) == 0 {
+			for k := range f.unicodeSpellings {
+				if k.parentIno == entry.Ino {
+					delete(f.unicodeSpellings, k)
+				}
+			}
+		}
+		f.unicodeSpellingsMu.Unlock()
 	}
 	reclaimPath := func(p string) {
 		if p == "" || p == "/" {
@@ -4450,14 +4450,16 @@ func (f *FS) reclaimForgottenUnicodeSpellings(entry *InodeEntry) {
 		}
 		key := unicodeSpellingKey{parentIno: parentIno, canonName: pathpkg.Base(p)}
 		f.unicodeSpellingsMu.Lock()
-		if set := f.unicodeSpellings[key]; set != nil {
-			for raw, ownerIno := range set {
-				if ownerIno == entry.Ino {
-					delete(set, raw)
+		if f.inodes.LookupCount(entry.Ino) == 0 {
+			if set := f.unicodeSpellings[key]; set != nil {
+				for raw, ownerIno := range set {
+					if ownerIno == entry.Ino {
+						delete(set, raw)
+					}
 				}
-			}
-			if len(set) == 0 {
-				delete(f.unicodeSpellings, key)
+				if len(set) == 0 {
+					delete(f.unicodeSpellings, key)
+				}
 			}
 		}
 		f.unicodeSpellingsMu.Unlock()

@@ -478,6 +478,8 @@ type bufferingHandle struct {
 	linkedReadCount int32
 	linkedReadsIdle chan struct{}
 	unlinkSnap      *unlinkSnapState
+	unlinkOwner     *unlinkSnapState
+	pendingRetarget string
 	// fencedSnap marks a read-only handle created by openFencedReader holding a
 	// private snapshot of a fenced writer's uncommitted bytes.
 	fencedSnap bool
@@ -1290,13 +1292,8 @@ func (w *Writeback) Stop(ctx context.Context) error {
 // then fail the unlink instead of acknowledging a deletion that a restart
 // would undo. The anonymous marking is rolled back on that path.
 func (w *Writeback) MarkPathUnlinked(p string) error {
-	hadUnlinkedShadow := w.unlinkedShadowServed(p)
-	marked, serr := w.markUnlinkedSnapshot(p, false)
+	rb, serr := w.markUnlinkedSnapshot(p, false)
 	if serr != nil {
-		restoreMarked(marked)
-		if !hadUnlinkedShadow && w.unlinkedShadowServed(p) {
-			w.dropUnlinkedShadow(p)
-		}
 		w.submitOrphanedCacheForRollback(p, false)
 		return serr
 	}
@@ -1331,7 +1328,7 @@ func (w *Writeback) MarkPathUnlinked(p string) error {
 			if pinnedHere {
 				w.unpinUnlinkedShadowPreserveActive(p)
 			}
-			restoreMarked(marked)
+			rb.Rollback()
 			w.submitOrphanedCacheForRollback(p, false)
 			return err
 		}
@@ -1339,6 +1336,7 @@ func (w *Writeback) MarkPathUnlinked(p string) error {
 			w.queue.ReclaimOrphanRetainedShadow(p)
 		}
 	}
+	rb.Commit()
 	if w.wbCache != nil {
 		pUnlock := w.pathLocks.lock(p)
 		w.wbCache.Remove(p)
@@ -2073,7 +2071,8 @@ func (w *Writeback) prepareUnlinkSnapshots(p string) ([]*bufferingHandle, []prep
 	snapCtx, cancel := w.withUnlinkSnapTimeout(context.Background())
 	defer cancel()
 
-	var clean, handles []*bufferingHandle
+	var clean []cleanSnapTarget
+	var handles []*bufferingHandle
 	var submitting []chan struct{}
 	w.liveSet.Range(func(key, _ any) bool {
 		h := key.(*bufferingHandle)
@@ -2085,7 +2084,14 @@ func (w *Writeback) prepareUnlinkSnapshots(p string) ([]*bufferingHandle, []prep
 			if !h.unlinked {
 				handles = append(handles, h)
 				if h.buf == nil && (!h.isNew || h.reopenedNoCreat) && !h.dirty && h.pendingImage == nil && h.pendingFile == nil && h.pendingShadowGen == 0 {
-					clean = append(clean, h)
+					clean = append(clean, cleanSnapTarget{
+						h:        h,
+						path:     h.path,
+						baseRev:  h.baseRev,
+						baseSize: h.baseSize,
+						objGen:   h.objGen,
+						inner:    h.inner,
+					})
 				}
 			}
 		}
@@ -2102,7 +2108,7 @@ func (w *Writeback) prepareUnlinkSnapshots(p string) ([]*bufferingHandle, []prep
 	w.waitUploaderPath(p)
 	var prepared []preparedUnlinkSnapshot
 	var firstErr error
-	for _, h := range clean {
+	for _, t := range clean {
 		if err := snapCtx.Err(); err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -2110,27 +2116,27 @@ func (w *Writeback) prepareUnlinkSnapshots(p string) ([]*bufferingHandle, []prep
 			break
 		}
 		staged := w.opts.Staging != nil
-		if staged && w.opts.Staging.Pending.HasPending(h.path) {
+		if staged && w.opts.Staging.Pending.HasPending(t.path) {
 			continue
 		}
-		size := w.liveObjectSize(snapCtx, h)
+		size := w.liveObjectSizeForTarget(snapCtx, t)
 		if size < 0 {
 			continue
 		}
-		if h.inner == nil && w.opts.Client == nil {
-			if _, hasStaged := w.stagedImage(h.path, size); !hasStaged {
-				if sib, _ := w.newestBufferedSiblingByObj(h.objGen, h); sib == nil {
+		if t.inner == nil && w.opts.Client == nil {
+			if _, hasStaged := w.stagedImage(t.path, size); !hasStaged {
+				if sib, _ := w.newestBufferedSiblingByObj(t.objGen, t.h); sib == nil {
 					continue
 				}
 			}
 		}
-		h.mu.Lock()
-		seq, baseRev, stillClean := h.mutSeq, h.baseRev, h.buf == nil && !h.dirty
-		h.mu.Unlock()
+		t.h.mu.Lock()
+		seq, baseRev, stillClean := t.h.mutSeq, t.h.baseRev, t.h.buf == nil && !t.h.dirty && t.h.path == t.path && !t.h.unlinked
+		t.h.mu.Unlock()
 		if !stillClean {
 			continue
 		}
-		buf, file, err := w.captureSnapshot(snapCtx, h, size)
+		buf, file, err := w.captureSnapshotForTarget(snapCtx, t, size)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -2138,7 +2144,7 @@ func (w *Writeback) prepareUnlinkSnapshots(p string) ([]*bufferingHandle, []prep
 			continue
 		}
 		prepared = append(prepared, preparedUnlinkSnapshot{
-			h: h, seq: seq, baseRev: baseRev, buf: buf, file: file, size: size, staged: staged,
+			h: t.h, seq: seq, baseRev: baseRev, buf: buf, file: file, size: size, staged: staged,
 		})
 	}
 	return handles, prepared, firstErr
@@ -3164,18 +3170,13 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				statErr = fs.ErrNotFound
 			}
 		}
-		hadUnlinkedShadow := w.unlinkedShadowServed(op.Path)
-		var marked []*bufferingHandle
+		var rb *unlinkSnapRollback
 		if invalidPath {
-			w.markUnlinked(op.Path, under)
+			rb = w.markUnlinkedLocalOnly(op.Path, under)
 		} else {
 			var serr error
-			marked, serr = w.markUnlinkedSnapshotCtx(ctx, op.Path, under)
+			rb, serr = w.markUnlinkedSnapshotCtx(ctx, op.Path, under)
 			if serr != nil {
-				restoreMarked(marked)
-				if !hadUnlinkedShadow && w.unlinkedShadowServed(op.Path) {
-					w.dropUnlinkedShadow(op.Path)
-				}
 				w.submitOrphanedCacheForRollback(op.Path, under)
 				return fs.Result{}, mapErr(serr)
 			}
@@ -3187,14 +3188,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			}
 		}
 		rollback := func() {
-			if invalidPath {
-				w.markLinked(op.Path, under)
-			} else {
-				restoreMarked(marked)
-			}
-			if !hadUnlinkedShadow && w.unlinkedShadowServed(op.Path) {
-				w.dropUnlinkedShadow(op.Path)
-			}
+			rb.Rollback()
 			w.submitOrphanedCacheForRollback(op.Path, under)
 		}
 		if !invalidPath {
@@ -3263,6 +3257,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					w.wbCache.ClearViewLossPrefix(prefix)
 				}
 			}
+			rb.Commit()
 			w.forgetLanded(op.Path)
 			return fs.Result{}, nil
 		}
@@ -3275,6 +3270,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			rollback()
 			return res, err
 		}
+		rb.Commit()
 		if err := purgeStaging(); err != nil {
 			return res, err
 		}
@@ -3527,11 +3523,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		// were reading: mark them anonymous BEFORE the remote rename (their
 		// clean images are snapshotted for post-overwrite reads), or they
 		// keep reading /b and silently see the source's bytes.
-		marked, serr := w.markUnlinkedSnapshotCtx(ctx, op.Path2, true)
+		rb, serr := w.markUnlinkedSnapshotCtx(ctx, op.Path2, true)
 		if serr != nil {
 			// The overwritten target's descriptors have no read source:
 			// abort instead of switching them to the source's bytes.
-			restoreMarked(marked)
 			w.submitOrphanedCacheForRollback(op.Path2, true)
 			return fs.Result{}, serr
 		}
@@ -3560,11 +3555,13 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		res, err := next(ctx, op)
 		if err != nil {
 			// The rename failed: the target's descriptors are still bound
-			// to its object, so restore their writable/visible state.
-			restoreMarked(marked)
+			// to its object, so restore their writable/visible state and
+			// discard any pre-rename snapshots/pins installed on them.
+			rb.Rollback()
 			w.submitOrphanedCacheForRollback(op.Path2, true)
 			return res, err
 		}
+		rb.Commit()
 		if w.wbCache != nil {
 			if dstPreCachePutGen != 0 {
 				w.wbCache.RemoveIfPutGeneration(op.Path2, dstPreCachePutGen)
@@ -4566,7 +4563,7 @@ func (h *bufferingHandle) Read(ctx context.Context, off int64, dest []byte) (int
 		h.mu.Unlock()
 		return n, nil
 	}
-	if h.pendingFile != nil {
+	if (h.unlinked || h.fencedSnap) && h.pendingFile != nil {
 		f, size := h.pendingFile, h.pendingFileSize
 		h.mu.Unlock()
 		if off < 0 || off >= size {
@@ -4646,8 +4643,8 @@ func (h *bufferingHandle) Read(ctx context.Context, off int64, dest []byte) (int
 		// keep serving the original object while markUnlinkedSnapshot waits on
 		// readDrains before deleting or replacing the name.
 		if unlinked || !linkedReadActive {
-			if h.w.opts.Staging != nil && h.w.unlinkedShadowServed(h.path) {
-				if pin := h.w.unlinkedShadowPinFor(h.path); pin != 0 {
+			if h.w.opts.Staging != nil && h.w.unlinkedShadowServed(path) {
+				if pin := h.w.unlinkedShadowPinFor(path); pin != 0 {
 					n, rerr := h.w.opts.Staging.Shadow.ReadAtGen(pin, off, dest)
 					if rerr == nil || rerr == io.EOF {
 						return n, nil
@@ -4677,8 +4674,8 @@ func (h *bufferingHandle) Read(ctx context.Context, off int64, dest []byte) (int
 		// zero and it has no shadow): it must not answer the read at all —
 		// the remote image under this fd is the data, and the witness only
 		// fails fsync barriers closed.
-		if h.w.opts.Staging != nil && h.w.opts.Staging.Pending.HasPending(h.path) {
-			if meta, mok := h.w.pendingImageMeta(h.path); mok && meta != nil {
+		if h.w.opts.Staging != nil && h.w.opts.Staging.Pending.HasPending(path) {
+			if meta, mok := h.w.pendingImageMeta(path); mok && meta != nil {
 				// The pending image is authoritative for this path: a read AT or
 				// beyond its size is EOF, not a fall-through to the stale
 				// remote/session tiers (a ftruncate to 5 then a read at 5 served
@@ -4686,7 +4683,7 @@ func (h *bufferingHandle) Read(ctx context.Context, off int64, dest []byte) (int
 				if off >= meta.Size {
 					return 0, nil
 				}
-				if n, kok, rerr := readShadowRangeFenced(h.w.opts.Staging.Shadow, h.path, meta.Size, off, dest); rerr != nil {
+				if n, kok, rerr := readShadowRangeFenced(h.w.opts.Staging.Shadow, path, meta.Size, off, dest); rerr != nil {
 					return 0, rerr
 				} else if kok {
 					return n, nil
@@ -6664,15 +6661,17 @@ func readShadowGenerationFenced(shadows *staging.ShadowStore, path string, size 
 // next read reloads from the new base through the terminal.
 func (h *bufferingHandle) checkoutDropCleanBuffer() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	// A locally created handle has no terminal from which to reload its bytes.
 	if h.inner == nil || h.unlinked || h.dirty || h.pendingImage != nil {
+		h.mu.Unlock()
 		return
 	}
-	writebuffer.Discard(&h.buf)
+	sf, sq := h.discardBufferTakeSnapshotLocked()
 	// The buffer that carried the base is gone: the next ensureBuffer must
 	// initialize it again.
 	h.baseLoaded = false
+	h.mu.Unlock()
+	h.releaseSnapshotFile(sf, sq)
 }
 
 func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation uint64, source pendingGenSource, cacheGeneration uint64) {
@@ -7345,99 +7344,223 @@ func (w *Writeback) withUnlinkSnapTimeout(ctx context.Context) (context.Context,
 // call markUnlinkedSnapshot / markUnlinkedSnapshotCtx directly so snapshot
 // errors abort and roll back before acknowledging removal.
 func (w *Writeback) markUnlinked(p string, under bool) {
-	_, _ = w.markUnlinkedSnapshotCtx(context.Background(), p, under)
+	rb := w.markUnlinkedLocalOnly(p, under)
+	rb.Commit()
 }
 
-// restoreMarked revives only the handles THIS operation marked: a previously
-// anonymous descriptor that was already serving another object's snapshot
-// must stay anonymous. Clearing unlinkSnap atomically with h.unlinked = false
-// ensures overlapping rename-over scans observe the failed snapshot state right
-// up until restoration completes.
-func restoreMarked(marked []*bufferingHandle) {
-	for _, h := range marked {
-		h.mu.Lock()
-		h.unlinked = false
-		h.unlinkSnap = nil
-		h.mu.Unlock()
+type cleanSnapTarget struct {
+	h        *bufferingHandle
+	path     string
+	baseRev  int64
+	baseSize int64
+	objGen   uint64
+	inner    fs.Handle
+}
+
+type installedHandleSnap struct {
+	h      *bufferingHandle
+	file   *os.File
+	hadImg bool
+}
+
+type installedShadowSnap struct {
+	path       string
+	contentGen staging.ContentGen
+	pin        staging.PinGen
+}
+
+// unlinkSnapRollback owns the reversible state installed by a single
+// markUnlinkedSnapshotCtx / markUnlinkedLocalOnly batch. Rollback is fenced by
+// batch identity (h.unlinkOwner == rb.batch) and shadow generation/pin so a
+// failed operation can never clobber a concurrent or subsequent Unlink/Rename.
+type unlinkSnapRollback struct {
+	once       sync.Once
+	w          *Writeback
+	owner      *unlinkSnapState
+	marked     []*bufferingHandle
+	installed  []installedHandleSnap
+	shadows    []installedShadowSnap
+	hadShadows map[string]bool
+}
+
+func (rb *unlinkSnapRollback) Rollback() {
+	if rb == nil {
+		return
 	}
+	rb.once.Do(func() {
+		w := rb.w
+		for _, ins := range rb.installed {
+			var closeFile *os.File
+			ins.h.mu.Lock()
+			if ins.h.unlinkOwner == rb.owner {
+				if ins.file != nil && ins.h.pendingFile == ins.file {
+					closeFile = ins.h.pendingFile
+					ins.h.pendingFile = nil
+					ins.h.pendingFileSize = 0
+				}
+				if ins.hadImg && ins.h.buf == nil && !ins.h.dirty {
+					ins.h.pendingImage = nil
+				}
+			}
+			ins.h.mu.Unlock()
+			if closeFile != nil {
+				_ = closeFile.Close()
+			}
+		}
+		for _, sh := range rb.shadows {
+			if rb.hadShadows[sh.path] {
+				continue
+			}
+			w.rollbackUnlinkedShadow(sh.path, sh.contentGen, sh.pin, rb.owner)
+		}
+		var deferredRetarget []*bufferingHandle
+		w.unlinkClaimMu.Lock()
+		for _, m := range rb.marked {
+			m.mu.Lock()
+			if m.unlinkOwner == rb.owner {
+				m.unlinked = false
+				m.unlinkSnap = nil
+				m.unlinkOwner = nil
+				if m.pendingRetarget != "" {
+					deferredRetarget = append(deferredRetarget, m)
+				}
+			}
+			m.mu.Unlock()
+		}
+		w.unlinkClaimMu.Unlock()
+		if len(deferredRetarget) > 0 {
+			w.applyDeferredRetargets(deferredRetarget)
+		}
+	})
 }
 
-// markUnlinkedSnapshot marks the descriptors anonymous and snapshots their
-// clean images, returning the first snapshot failure. A CALLER that is
-// about to replace the name (rename-over) must use the error to abort and
-// roll back: otherwise the descriptors silently switch to the replacement's
-// bytes.
-func (w *Writeback) markUnlinkedSnapshot(p string, under bool) ([]*bufferingHandle, error) {
-	return w.markUnlinkedSnapshotCtx(context.Background(), p, under)
+func (rb *unlinkSnapRollback) Commit() {
+	if rb == nil {
+		return
+	}
+	rb.once.Do(func() {
+		rb.w.unlinkClaimMu.Lock()
+		for _, m := range rb.marked {
+			m.mu.Lock()
+			if m.unlinkOwner == rb.owner {
+				m.unlinkOwner = nil
+				m.pendingRetarget = ""
+			}
+			m.mu.Unlock()
+		}
+		rb.w.unlinkClaimMu.Unlock()
+	})
 }
 
-func (w *Writeback) markUnlinkedSnapshotCtx(ctx context.Context, p string, under bool) ([]*bufferingHandle, error) {
-	snapCtx, cancel := w.withUnlinkSnapTimeout(ctx)
-	defer cancel()
-
+func (w *Writeback) markUnlinkedLocalOnly(p string, under bool) *unlinkSnapRollback {
 	prefix := strings.TrimSuffix(p, "/") + "/"
-	batchSnap := &unlinkSnapState{done: make(chan struct{})}
-	var clean []*bufferingHandle
-	var marked []*bufferingHandle
-	var submitting, readDrains []chan struct{}
-	var otherSnapWaits []*unlinkSnapState
-	seenWaits := make(map[*unlinkSnapState]struct{})
+	owner := &unlinkSnapState{done: make(chan struct{})}
+	close(owner.done)
+	rb := &unlinkSnapRollback{
+		w:          w,
+		owner:      owner,
+		hadShadows: make(map[string]bool),
+	}
 	w.unlinkClaimMu.Lock()
 	w.liveSet.Range(func(key, _ any) bool {
 		h := key.(*bufferingHandle)
 		h.mu.Lock()
 		match := h.path == p || (under && strings.HasPrefix(h.path, prefix))
-		if !match {
-			h.mu.Unlock()
-			return true
-		}
-		if h.submitDone != nil {
-			submitting = append(submitting, h.submitDone)
-		}
-		// A descriptor that is ALREADY anonymous serves another object's
-		// snapshot: it must not be re-marked (and its stale, shorter
-		// snapshot must not make this operation's target look read-only).
-		if !h.unlinked {
+		if match && !h.unlinked {
 			h.unlinked = true
-			h.unlinkSnap = batchSnap
+			h.unlinkOwner = owner
+			h.pendingRetarget = ""
 			h.wakeStageNameWaitersLocked()
-			marked = append(marked, h)
-			if h.buf == nil && !h.isNew && !h.dirty && h.pendingImage == nil && h.pendingFile == nil && h.pendingShadowGen == 0 {
-				clean = append(clean, h)
-			}
-		} else if h.unlinkSnap != nil {
-			if _, dup := seenWaits[h.unlinkSnap]; !dup {
-				seenWaits[h.unlinkSnap] = struct{}{}
-				otherSnapWaits = append(otherSnapWaits, h.unlinkSnap)
-			}
-		}
-		if h.linkedReadCount > 0 {
-			if h.linkedReadsIdle == nil {
-				h.linkedReadsIdle = make(chan struct{})
-			}
-			readDrains = append(readDrains, h.linkedReadsIdle)
+			rb.marked = append(rb.marked, h)
 		}
 		h.mu.Unlock()
 		return true
 	})
 	w.unlinkClaimMu.Unlock()
+	return rb
+}
 
-	var firstErr error
-	for _, ch := range submitting {
-		select {
-		case <-ch:
-		case <-snapCtx.Done():
-			if firstErr == nil {
-				firstErr = snapCtx.Err()
-			}
-		}
-		if firstErr != nil {
-			break
-		}
+// markUnlinkedSnapshot marks the descriptors anonymous and snapshots their
+// clean images, returning the first snapshot failure. A CALLER that is
+// about to replace the name (rename-over) must use the error to abort;
+// internal snapshot failures are already rolled back before returning.
+func (w *Writeback) markUnlinkedSnapshot(p string, under bool) (*unlinkSnapRollback, error) {
+	return w.markUnlinkedSnapshotCtx(context.Background(), p, under)
+}
+
+func (w *Writeback) markUnlinkedSnapshotCtx(ctx context.Context, p string, under bool) (*unlinkSnapRollback, error) {
+	snapCtx, cancel := w.withUnlinkSnapTimeout(ctx)
+	defer cancel()
+
+	prefix := strings.TrimSuffix(p, "/") + "/"
+	owner := &unlinkSnapState{done: make(chan struct{})}
+	close(owner.done)
+	rb := &unlinkSnapRollback{
+		w:          w,
+		owner:      owner,
+		hadShadows: make(map[string]bool),
 	}
-	if firstErr == nil && len(readDrains) > 0 {
-		w.notifyTestGate("unlink:waitingLinkedReads")
-		for _, ch := range readDrains {
+
+	const maxPeerRollbackRetries = 4
+	for attempt := 0; ; attempt++ {
+		batchSnap := &unlinkSnapState{done: make(chan struct{})}
+		var attemptMarked []*bufferingHandle
+		var clean []cleanSnapTarget
+		var submitting, readDrains []chan struct{}
+		var otherSnapWaits []*unlinkSnapState
+		seenWaits := make(map[*unlinkSnapState]struct{})
+
+		w.unlinkClaimMu.Lock()
+		w.liveSet.Range(func(key, _ any) bool {
+			h := key.(*bufferingHandle)
+			h.mu.Lock()
+			match := h.path == p || (under && strings.HasPrefix(h.path, prefix))
+			if !match {
+				h.mu.Unlock()
+				return true
+			}
+			if h.submitDone != nil {
+				submitting = append(submitting, h.submitDone)
+			}
+			// A descriptor that is ALREADY anonymous serves another object's
+			// snapshot (or an earlier attempt of this rb): do not re-mark it.
+			if !h.unlinked {
+				h.unlinked = true
+				h.unlinkSnap = batchSnap
+				h.unlinkOwner = owner
+				h.pendingRetarget = ""
+				h.wakeStageNameWaitersLocked()
+				rb.marked = append(rb.marked, h)
+				attemptMarked = append(attemptMarked, h)
+				if h.buf == nil && (!h.isNew || h.reopenedNoCreat) && !h.dirty && h.pendingImage == nil && h.pendingFile == nil && h.pendingShadowGen == 0 {
+					clean = append(clean, cleanSnapTarget{
+						h:        h,
+						path:     h.path,
+						baseRev:  h.baseRev,
+						baseSize: h.baseSize,
+						objGen:   h.objGen,
+						inner:    h.inner,
+					})
+				}
+			} else if h.unlinkOwner != owner && h.unlinkSnap != nil {
+				if _, dup := seenWaits[h.unlinkSnap]; !dup {
+					seenWaits[h.unlinkSnap] = struct{}{}
+					otherSnapWaits = append(otherSnapWaits, h.unlinkSnap)
+				}
+			}
+			if h.linkedReadCount > 0 {
+				if h.linkedReadsIdle == nil {
+					h.linkedReadsIdle = make(chan struct{})
+				}
+				readDrains = append(readDrains, h.linkedReadsIdle)
+			}
+			h.mu.Unlock()
+			return true
+		})
+		w.unlinkClaimMu.Unlock()
+
+		var firstErr error
+		for _, ch := range submitting {
 			select {
 			case <-ch:
 			case <-snapCtx.Done():
@@ -7449,86 +7572,103 @@ func (w *Writeback) markUnlinkedSnapshotCtx(ctx context.Context, p string, under
 				break
 			}
 		}
-	}
-	var snapInstalled []*bufferingHandle
-	var newShadowPaths []string
-	seenShadowPaths := make(map[string]struct{})
-	for _, ch := range clean {
+		if firstErr == nil && len(readDrains) > 0 {
+			w.notifyTestGate("unlink:waitingLinkedReads")
+			for _, ch := range readDrains {
+				select {
+				case <-ch:
+				case <-snapCtx.Done():
+					if firstErr == nil {
+						firstErr = snapCtx.Err()
+					}
+				}
+				if firstErr != nil {
+					break
+				}
+			}
+		}
+		for _, t := range clean {
+			if firstErr != nil {
+				break
+			}
+			if _, seen := rb.hadShadows[t.path]; !seen {
+				rb.hadShadows[t.path] = w.unlinkedShadowServed(t.path)
+			}
+			var (
+				hSnap installedHandleSnap
+				sSnap *installedShadowSnap
+				err   error
+			)
+			if w.opts.Staging != nil {
+				hSnap, sSnap, err = w.snapshotUnlinkedClean(snapCtx, owner, t)
+			} else {
+				hSnap, sSnap, err = w.snapshotUnlinkedImage(snapCtx, owner, t)
+			}
+			if hSnap.h != nil {
+				rb.installed = append(rb.installed, hSnap)
+			}
+			if sSnap != nil {
+				rb.shadows = append(rb.shadows, *sSnap)
+			}
+			if err != nil {
+				firstErr = err
+				break
+			}
+		}
 		if firstErr != nil {
-			break
+			batchSnap.err = firstErr
+			rb.Rollback()
+			close(batchSnap.done)
+			return nil, firstErr
 		}
-		hadShadow := w.unlinkedShadowServed(ch.path)
-		var err error
-		if w.opts.Staging != nil {
-			err = w.snapshotUnlinkedClean(snapCtx, ch)
-		} else {
-			err = w.snapshotUnlinkedImage(snapCtx, ch)
-		}
-		if err != nil {
-			firstErr = err
-			break
-		}
-		snapInstalled = append(snapInstalled, ch)
-		if !hadShadow && w.unlinkedShadowServed(ch.path) {
-			if _, dup := seenShadowPaths[ch.path]; !dup {
-				seenShadowPaths[ch.path] = struct{}{}
-				newShadowPaths = append(newShadowPaths, ch.path)
-			}
-		}
-	}
-	for _, st := range otherSnapWaits {
-		select {
-		case <-st.done:
-			if st.err != nil && firstErr == nil {
-				firstErr = st.err
-			}
-		case <-snapCtx.Done():
-			if firstErr == nil {
+
+		var peerErr error
+		for _, st := range otherSnapWaits {
+			select {
+			case <-st.done:
+				if st.err != nil && peerErr == nil {
+					peerErr = st.err
+				}
+			case <-snapCtx.Done():
 				firstErr = snapCtx.Err()
 			}
+			if firstErr != nil {
+				break
+			}
 		}
 		if firstErr != nil {
-			break
+			batchSnap.err = firstErr
+			rb.Rollback()
+			close(batchSnap.done)
+			return nil, firstErr
 		}
-	}
-	batchSnap.err = firstErr
-	if firstErr != nil {
-		for _, ch := range snapInstalled {
-			ch.mu.Lock()
-			var pf *os.File
-			if ch.buf == nil && !ch.dirty {
-				pf = ch.pendingFile
-				ch.pendingFile = nil
-				ch.pendingFileSize = 0
-				ch.pendingImage = nil
-			}
-			ch.mu.Unlock()
-			if pf != nil {
-				_ = pf.Close()
-			}
-		}
-		for _, sp := range newShadowPaths {
-			w.dropUnlinkedShadow(sp)
-		}
-		for _, m := range marked {
-			m.mu.Lock()
-			if m.unlinkSnap == batchSnap {
-				m.unlinked = false
-				m.unlinkSnap = nil
-			}
-			m.mu.Unlock()
-		}
-	} else {
-		for _, m := range marked {
+
+		// Close this attempt's wait channel BEFORE any retry so the pass-1 wait
+		// graph stays strictly acyclic across concurrent callers.
+		for _, m := range attemptMarked {
 			m.mu.Lock()
 			if m.unlinkSnap == batchSnap {
 				m.unlinkSnap = nil
 			}
 			m.mu.Unlock()
 		}
+		close(batchSnap.done)
+
+		if peerErr == nil {
+			return rb, nil
+		}
+		// An overlapping batch rolled back its handles (e.g. its caller's own
+		// context expired); re-scan under our healthy snapCtx to claim and
+		// snapshot any handles it restored.
+		if err := snapCtx.Err(); err != nil {
+			rb.Rollback()
+			return nil, err
+		}
+		if attempt >= maxPeerRollbackRetries {
+			rb.Rollback()
+			return nil, peerErr
+		}
 	}
-	close(batchSnap.done)
-	return marked, firstErr
 }
 
 // hasUploaderActivity reports whether any live handle at path is currently in
@@ -7630,21 +7770,27 @@ func (w *Writeback) submitOrphanedCacheForRollback(path string, under bool) {
 // write may have outgrown. A witness-only marker carries no payload (Size
 // zero by design), so it falls to the remote stat like any path without a
 // staged image.
-func (w *Writeback) liveObjectSize(ctx context.Context, h *bufferingHandle) int64 {
-	if meta, ok := w.pendingImageMeta(h.path); ok && meta != nil {
+// liveObjectSizeForTarget returns the size the snapshot must capture: the
+// staged image when the path has one (it can be newer than the remote), else
+// the CURRENT remote stat — never the handle's open-time baseSize, which a
+// sibling write may have outgrown.
+func (w *Writeback) liveObjectSizeForTarget(ctx context.Context, t cleanSnapTarget) int64 {
+	if meta, ok := w.pendingImageMeta(t.path); ok && meta != nil {
 		return meta.Size
 	}
-	if sib, sibSize := w.newestBufferedSiblingByObj(h.objGen, h); sib != nil {
+	if sib, sibSize := w.newestBufferedSiblingByObj(t.objGen, t.h); sib != nil {
 		return sibSize
 	}
-	if st, err := w.opts.Client.StatCtx(ctx, w.remotePath(h.path)); err == nil && st != nil {
-		return st.Size
+	if w.opts.Client != nil {
+		if st, err := w.opts.Client.StatCtx(ctx, w.remotePath(t.path)); err == nil && st != nil {
+			return st.Size
+		}
 	}
-	return h.baseSize
+	return t.baseSize
 }
 
 // stagedImage returns the pending/staged image for path when it matches
-// size (the same version liveObjectSize measured).
+// size (the same version liveObjectSizeForTarget measured).
 func (w *Writeback) stagedImage(path string, size int64) ([]byte, bool) {
 	if w.opts.Staging != nil {
 		if data, ok := readShadowGenerationFenced(w.opts.Staging.Shadow, path, size); ok {
@@ -7659,17 +7805,13 @@ func (w *Writeback) stagedImage(path string, size int64) ([]byte, bool) {
 	return nil, false
 }
 
-// captureSnapshot streams size bytes of the handle's object into memory or
-// a temp file. The CONTENT source must be the same version whose size was
-// measured: a staged pending image is read from the staging/shadow (the
-// inner terminal still holds the OLD remote bytes, and reading size bytes
-// from it failed a legitimate rename with EIO). A read failure is returned
-// so the caller can ABORT the namespace operation.
-func (w *Writeback) captureSnapshot(snapCtx context.Context, h *bufferingHandle, size int64) ([]byte, *os.File, error) {
-	if data, ok := w.stagedImage(h.path, size); ok {
+// captureSnapshotForTarget streams size bytes of the handle's object into
+// memory or a temp file using only fields snapshotted under h.mu.
+func (w *Writeback) captureSnapshotForTarget(snapCtx context.Context, t cleanSnapTarget, size int64) ([]byte, *os.File, error) {
+	if data, ok := w.stagedImage(t.path, size); ok {
 		return data, nil, nil
 	}
-	sibSrc, _ := w.newestBufferedSiblingByObj(h.objGen, h)
+	sibSrc, _ := w.newestBufferedSiblingByObj(t.objGen, t.h)
 	if snapCtx == nil {
 		snapCtx = context.Background()
 	}
@@ -7688,17 +7830,17 @@ func (w *Writeback) captureSnapshot(snapCtx context.Context, h *bufferingHandle,
 				return n, nil
 			}
 		}
-		if h.inner != nil {
-			return h.inner.Read(ctx, off, dst)
+		if t.inner != nil {
+			return t.inner.Read(ctx, off, dst)
 		}
-		n, ok, rerr := w.readRemoteRangeFallback(ctx, h.path, off, dst)
+		n, ok, rerr := w.readRemoteRangeFallback(ctx, t.path, off, dst)
 		if rerr != nil {
 			return n, rerr
 		}
 		if !ok {
-			h.mu.Lock()
-			unlandedReopen := h.reopenedNoCreat && !h.landed
-			h.mu.Unlock()
+			t.h.mu.Lock()
+			unlandedReopen := t.h.reopenedNoCreat && !t.h.landed
+			t.h.mu.Unlock()
 			if unlandedReopen && size == 0 {
 				return 0, nil
 			}
@@ -7839,117 +7981,127 @@ func (h *bufferingHandle) openFencedReader(ctx context.Context, op *fs.Op, next 
 
 // snapshotUnlinkedClean stages one clean handle's remote image into the
 // shadow for post-delete reads.
-func (w *Writeback) snapshotUnlinkedClean(ctx context.Context, h *bufferingHandle) error {
+func (w *Writeback) snapshotUnlinkedClean(ctx context.Context, batch *unlinkSnapState, t cleanSnapTarget) (installedHandleSnap, *installedShadowSnap, error) {
 	st := w.opts.Staging
-	if st.Pending.HasPending(h.path) {
-		return nil // a staged image already serves post-delete reads
+	if st.Pending.HasPending(t.path) {
+		return installedHandleSnap{}, nil, nil // a staged image already serves post-delete reads
 	}
-	h.mu.Lock()
-	alreadySnap := h.pendingImage != nil || h.pendingFile != nil || h.pendingShadowGen != 0
-	isNew := h.isNew
-	h.mu.Unlock()
-	if alreadySnap {
-		return nil
+	t.h.mu.Lock()
+	owned := t.h.unlinkOwner == batch
+	alreadySnap := t.h.pendingImage != nil || t.h.pendingFile != nil || t.h.pendingShadowGen != 0
+	isNew := t.h.isNew
+	reopened := t.h.reopenedNoCreat
+	t.h.mu.Unlock()
+	if !owned || alreadySnap {
+		return installedHandleSnap{}, nil, nil
 	}
-	if h.inner == nil && (w.opts.Client == nil || isNew) {
-		return nil
+	if t.inner == nil && (w.opts.Client == nil || (isNew && !reopened)) {
+		return installedHandleSnap{}, nil, nil
 	}
-	size := w.liveObjectSize(ctx, h)
+	size := w.liveObjectSizeForTarget(ctx, t)
 	if size < 0 {
 		if err := ctx.Err(); err != nil {
-			return err
+			return installedHandleSnap{}, nil, err
 		}
-		return nil
+		return installedHandleSnap{}, nil, nil
 	}
-	h.mu.Lock()
-	seq, clean := h.mutSeq, h.buf == nil && !h.dirty
-	h.mu.Unlock()
+	t.h.mu.Lock()
+	seq, clean := t.h.mutSeq, t.h.unlinkOwner == batch && t.h.buf == nil && !t.h.dirty
+	t.h.mu.Unlock()
 	if !clean {
-		return nil
+		return installedHandleSnap{}, nil, nil
 	}
-	buf, file, err := w.captureSnapshot(ctx, h, size)
+	buf, file, err := w.captureSnapshotForTarget(ctx, t, size)
 	if err != nil {
-		return err
+		return installedHandleSnap{}, nil, err
 	}
 	// A write may have completed during the unlocked read: installing the
 	// pre-write image over a dirty buffer would hide it (Read prefers the
 	// snapshot), so re-validate before publishing.
-	h.mu.Lock()
-	if h.buf != nil || h.dirty || h.mutSeq != seq {
-		h.mu.Unlock()
+	t.h.mu.Lock()
+	if t.h.unlinkOwner != batch || t.h.buf != nil || t.h.dirty || t.h.mutSeq != seq {
+		t.h.mu.Unlock()
 		if file != nil {
 			_ = file.Close()
 		}
-		return nil
+		return installedHandleSnap{}, nil, nil
 	}
+	var hSnap installedHandleSnap
 	if file != nil {
-		h.pendingFile, h.pendingFileSize = file, size
-	} else if h.pendingImage == nil {
-		h.pendingImage = buf
+		t.h.pendingFile, t.h.pendingFileSize = file, size
+		hSnap = installedHandleSnap{h: t.h, file: file}
+	} else if t.h.pendingImage == nil {
+		t.h.pendingImage = buf
+		hSnap = installedHandleSnap{h: t.h, hadImg: true}
 	}
-	h.mu.Unlock()
+	t.h.mu.Unlock()
 	if size == 0 || file != nil {
 		// Empty image (marker only) or a file-backed snapshot: nothing is
 		// written to the shadow.
-		w.recordUnlinkedSnapshot(h.path, 0, 0)
-		return nil
+		w.recordUnlinkedSnapshot(t.path, 0, 0)
+		return hSnap, &installedShadowSnap{path: t.path, contentGen: 0, pin: 0}, nil
 	}
-	if err := st.Shadow.WriteFull(h.path, buf, h.baseRev); err != nil {
-		return err
+	if err := st.Shadow.WriteFull(t.path, buf, t.baseRev); err != nil {
+		return hSnap, nil, err
 	}
-	contentGen := st.Shadow.ActiveGeneration(h.path)
+	contentGen := st.Shadow.ActiveGeneration(t.path)
 	w.unlinkedMu.Lock()
-	pin, pinned := w.unlinkedShadowPin[h.path]
+	pin, pinned := w.unlinkedShadowPin[t.path]
 	w.unlinkedMu.Unlock()
 	if !pinned {
-		pin = st.Shadow.Pin(h.path)
+		pin = st.Shadow.Pin(t.path)
 	}
-	w.recordUnlinkedSnapshot(h.path, contentGen, pin)
-	return nil
+	w.recordUnlinkedSnapshot(t.path, contentGen, pin)
+	return hSnap, &installedShadowSnap{path: t.path, contentGen: contentGen, pin: pin}, nil
 }
 
 // snapshotUnlinkedImage is the no-staging form of
 // snapshotUnlinkedClean: the clean fd's current image is captured into the
 // handle itself, so a rename-over or unlink keeps serving the OLD object's
 // bytes without a shadow plane.
-func (w *Writeback) snapshotUnlinkedImage(ctx context.Context, h *bufferingHandle) error {
-	h.mu.Lock()
-	alreadySnap := h.pendingImage != nil || h.pendingFile != nil
-	isNew := h.isNew
-	h.mu.Unlock()
-	if alreadySnap {
-		return nil
+func (w *Writeback) snapshotUnlinkedImage(ctx context.Context, batch *unlinkSnapState, t cleanSnapTarget) (installedHandleSnap, *installedShadowSnap, error) {
+	t.h.mu.Lock()
+	owned := t.h.unlinkOwner == batch
+	alreadySnap := t.h.pendingImage != nil || t.h.pendingFile != nil
+	isNew := t.h.isNew
+	reopened := t.h.reopenedNoCreat
+	t.h.mu.Unlock()
+	if !owned || alreadySnap {
+		return installedHandleSnap{}, nil, nil
 	}
-	if h.inner == nil && (w.opts.Client == nil || isNew) {
-		return nil
+	if t.inner == nil && (w.opts.Client == nil || (isNew && !reopened)) {
+		return installedHandleSnap{}, nil, nil
 	}
-	size := w.liveObjectSize(ctx, h)
+	size := w.liveObjectSizeForTarget(ctx, t)
 	if size < 0 {
 		if err := ctx.Err(); err != nil {
-			return err
+			return installedHandleSnap{}, nil, err
 		}
-		return nil
+		return installedHandleSnap{}, nil, nil
 	}
-	buf, file, err := w.captureSnapshot(ctx, h, size)
+	buf, file, err := w.captureSnapshotForTarget(ctx, t, size)
 	if err != nil {
-		return err
+		return installedHandleSnap{}, nil, err
 	}
-	h.mu.Lock()
-	if h.buf != nil || h.dirty {
-		h.mu.Unlock()
+	t.h.mu.Lock()
+	if t.h.unlinkOwner != batch || t.h.buf != nil || t.h.dirty {
+		t.h.mu.Unlock()
 		if file != nil {
 			_ = file.Close()
 		}
-		return nil
+		return installedHandleSnap{}, nil, nil
 	}
+	var hSnap installedHandleSnap
 	if file != nil {
-		h.pendingFile, h.pendingFileSize = file, size
-	} else if h.pendingImage == nil {
-		h.pendingImage = buf
+		t.h.pendingFile, t.h.pendingFileSize = file, size
+		hSnap = installedHandleSnap{h: t.h, file: file}
+	} else if t.h.pendingImage == nil {
+		t.h.pendingImage = buf
+		hSnap = installedHandleSnap{h: t.h, hadImg: true}
 	}
-	h.mu.Unlock()
-	w.recordUnlinkedSnapshot(h.path, 0, 0)
-	return nil
+	t.h.mu.Unlock()
+	w.recordUnlinkedSnapshot(t.path, 0, 0)
+	return hSnap, &installedShadowSnap{path: t.path, contentGen: 0, pin: 0}, nil
 }
 
 // settleRenamedHandle rebases the writers retargeted onto path onto the
@@ -8053,6 +8205,58 @@ func (w *Writeback) dropUnlinkedShadow(path string) {
 	w.opts.Staging.Shadow.RemoveIfGeneration(path, contentGen)
 }
 
+func (w *Writeback) hasAnonymousHandleOtherBatch(path string, batch *unlinkSnapState) bool {
+	if w == nil || path == "" {
+		return false
+	}
+	w.regMu.Lock()
+	handles := make([]*bufferingHandle, 0, len(w.liveByPath[path]))
+	for h := range w.liveByPath[path] {
+		handles = append(handles, h)
+	}
+	w.regMu.Unlock()
+	for _, h := range handles {
+		h.mu.Lock()
+		other := h.path == path && !h.closed && h.unlinked && h.unlinkOwner != batch
+		h.mu.Unlock()
+		if other {
+			return true
+		}
+	}
+	return false
+}
+
+// rollbackUnlinkedShadow drops an unlinkedShadow entry installed by batch iff
+// no concurrent operation has replaced its generation/pin or claimed another
+// anonymous handle at path.
+func (w *Writeback) rollbackUnlinkedShadow(path string, contentGen staging.ContentGen, pin staging.PinGen, batch *unlinkSnapState) {
+	if w.hasAnonymousHandleOtherBatch(path, batch) {
+		return
+	}
+	w.unlinkedMu.Lock()
+	_, exists := w.unlinkedShadow[path]
+	curGen := w.unlinkedShadowGen[path]
+	curPin := w.unlinkedShadowPin[path]
+	if !exists || curGen != contentGen || curPin != pin {
+		w.unlinkedMu.Unlock()
+		return
+	}
+	delete(w.unlinkedShadow, path)
+	delete(w.unlinkedShadowGen, path)
+	delete(w.unlinkedShadowPin, path)
+	w.unlinkedMu.Unlock()
+	if w.opts.Staging == nil || w.opts.Staging.Shadow == nil {
+		return
+	}
+	if pin != 0 {
+		w.opts.Staging.Shadow.Unpin(pin)
+	}
+	if contentGen == 0 || (w.opts.Staging.Pending != nil && w.opts.Staging.Pending.HasPending(path)) {
+		return
+	}
+	w.opts.Staging.Shadow.RemoveIfGeneration(path, contentGen)
+}
+
 // unpinUnlinkedShadowPreserveActive rolls back an unlink snapshot pin recorded
 // by MarkPathUnlinked when CancelPath fails, releasing only the pin and map
 // entries without deleting the active shadow generation that replayable pending
@@ -8134,15 +8338,57 @@ func (w *Writeback) preservedForRecovery(path string) bool {
 // next commit boundary (the unmark pass).
 func (w *Writeback) markLinked(p string, under bool) {
 	prefix := strings.TrimSuffix(p, "/") + "/"
+	w.unlinkClaimMu.Lock()
+	defer w.unlinkClaimMu.Unlock()
 	w.liveSet.Range(func(key, _ any) bool {
 		h := key.(*bufferingHandle)
 		h.mu.Lock()
 		if h.path == p || (under && strings.HasPrefix(h.path, prefix)) {
 			h.unlinked = false
+			h.unlinkSnap = nil
+			h.unlinkOwner = nil
+			h.pendingRetarget = ""
 		}
 		h.mu.Unlock()
 		return true
 	})
+}
+
+func (w *Writeback) applyDeferredRetargets(handles []*bufferingHandle) {
+	w.regMu.Lock()
+	defer w.regMu.Unlock()
+	for _, h := range handles {
+		h.mu.Lock()
+		next := h.pendingRetarget
+		h.pendingRetarget = ""
+		if h.closed || h.unlinked || next == "" || next == h.path {
+			h.mu.Unlock()
+			continue
+		}
+		slotOld := h.path
+		h.path = next
+		h.wakeStageNameWaitersLocked()
+		w.liveSet.Store(h, &handleInfo{path: next, ino: h.ino})
+		if rt, ok := h.inner.(interface{ RetargetTo(newPath string) }); ok {
+			rt.RetargetTo(next)
+		}
+		h.mu.Unlock()
+		if set := w.liveByPath[slotOld]; set != nil {
+			delete(set, h)
+			if len(set) == 0 {
+				delete(w.liveByPath, slotOld)
+			}
+		}
+		dstSet := w.liveByPath[next]
+		if dstSet == nil {
+			dstSet = make(map[*bufferingHandle]struct{})
+			w.liveByPath[next] = dstSet
+		}
+		dstSet[h] = struct{}{}
+		if w.live.CompareAndDelete(slotOld, h) {
+			w.live.Store(next, h)
+		}
+	}
 }
 
 // retarget moves live handles onto the renamed path (renames fh.Path and
@@ -8161,17 +8407,31 @@ func (w *Writeback) retarget(oldPath, newPath string) {
 	w.liveSet.Range(func(key, _ any) bool {
 		h := key.(*bufferingHandle)
 		h.mu.Lock()
+		basePath := h.path
+		if h.unlinked && h.pendingRetarget != "" {
+			basePath = h.pendingRetarget
+		}
 		next := ""
 		var slotOld string
 		switch {
-		case h.path == oldPath:
+		case basePath == oldPath:
 			next = newPath
-			slotOld = oldPath
-		case strings.HasPrefix(h.path, prefix):
-			next = newPath + strings.TrimPrefix(h.path, oldPath)
+			slotOld = h.path
+		case strings.HasPrefix(basePath, prefix):
+			next = newPath + strings.TrimPrefix(basePath, oldPath)
 			slotOld = h.path
 		}
 		if next != "" {
+			if h.unlinked {
+				// Anonymous descriptors no longer belong to the directory tree
+				// and key their unlink snapshot/pin at their unlinked pathname.
+				// Record next only while an in-flight unlink may still roll back.
+				if h.unlinkOwner != nil {
+					h.pendingRetarget = next
+				}
+				h.mu.Unlock()
+				return true
+			}
 			h.path = next
 			h.wakeStageNameWaitersLocked()
 			// Refresh the registry snapshot under the same lock: the
@@ -8986,6 +9246,11 @@ func (h *bufferingHandle) takeSnapshotFileLocked() (*os.File, int64) {
 	return f, q
 }
 
+func (h *bufferingHandle) discardBufferTakeSnapshotLocked() (*os.File, int64) {
+	writebuffer.Discard(&h.buf)
+	return h.takeSnapshotFileLocked()
+}
+
 func (h *bufferingHandle) releaseSnapshotFile(f *os.File, quota int64) {
 	if f != nil {
 		_ = f.Close()
@@ -9306,6 +9571,8 @@ func (w *Writeback) propagateSiblingWriteByObj(objGen uint64, writer *bufferingH
 	}
 	w.regMu.Unlock()
 	for _, sib := range siblings {
+		var sf *os.File
+		var sq int64
 		sib.mu.Lock()
 		eligible := sib.objGen == objGen && !sib.unlinked && !sib.closed &&
 			sib.extent == nil && sib.buf != nil && !sib.appendParticipant() &&
@@ -9329,7 +9596,7 @@ func (w *Writeback) propagateSiblingWriteByObj(objGen uint64, writer *bufferingH
 				// co-open writes plus this new write. Discard sib's incomplete
 				// buffer so it frees duplicate budget memory and can never
 				// overwrite writer's landed bytes with a stale image.
-				writebuffer.Discard(&sib.buf)
+				sf, sq = sib.discardBufferTakeSnapshotLocked()
 				sib.baseLoaded = false
 				sib.dirty = false
 				sib.visTrunc = false
@@ -9339,6 +9606,7 @@ func (w *Writeback) propagateSiblingWriteByObj(objGen uint64, writer *bufferingH
 			}
 		}
 		sib.mu.Unlock()
+		sib.releaseSnapshotFile(sf, sq)
 	}
 }
 
@@ -9360,9 +9628,11 @@ func (w *Writeback) rebaseSiblingsOnOpenTrunc(objGen uint64, owner *bufferingHan
 	}
 	w.regMu.Unlock()
 	for _, sib := range siblings {
+		var sf *os.File
+		var sq int64
 		sib.mu.Lock()
 		if sib.objGen == objGen && !sib.unlinked && !sib.closed {
-			writebuffer.Discard(&sib.buf)
+			sf, sq = sib.discardBufferTakeSnapshotLocked()
 			sib.baseLoaded = false
 			sib.dirty = false
 			sib.delegatedDirty = false
@@ -9371,6 +9641,7 @@ func (w *Writeback) rebaseSiblingsOnOpenTrunc(objGen uint64, owner *bufferingHan
 			sib.baseSize = 0
 		}
 		sib.mu.Unlock()
+		sib.releaseSnapshotFile(sf, sq)
 	}
 }
 
@@ -10386,13 +10657,16 @@ func (h *bufferingHandle) ensureBufferLocked(ctx context.Context) error {
 			writebuffer.Discard(&h.buf)
 		}
 	}()
-	if h.pendingFile != nil {
+	if (h.unlinked || h.fencedSnap) && h.pendingFile != nil {
 		// Keep the snapshot on DISK and load parts on demand: materializing
 		// a 128MiB (or multi-GiB) anonymous file on the first small write
 		// exhausted the mount's heap. The file is closed with the handle.
+		oldSF, oldSQ := h.takeSnapshotFileLocked()
+		h.releaseSnapshotFile(oldSF, oldSQ)
 		f, size := h.pendingFile, h.pendingFileSize
 		h.snapshotFile = f
 		h.pendingFile = nil
+		h.pendingFileSize = 0
 		h.buf.SeedRemote(size)
 		h.buf.LoadPart = func(partNum int) ([]byte, error) {
 			partSize := h.buf.PartSize()

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -3390,5 +3392,539 @@ func TestReviewEdgeCasesAndUploadCutConflictExcl(t *testing.T) {
 				_ = res.Handle.Release(ctx)
 			})
 		}
+	})
+
+	t.Run("failed-mark-unlinked-snapshot-does-not-clobber-concurrent-unlink", func(t *testing.T) {
+		ledger, err := staging.NewStagingWithQuota(t.TempDir(), 0, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ledger.Close)
+		b := testbackend.NewBackend()
+		ts := httptest.NewServer(b)
+		t.Cleanup(ts.Close)
+		cl := client.New(ts.URL, "")
+		wb, err := New(Options{Policy: PolicyWriteBack, Client: cl, Staging: ledger})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stopSSETestWriteback(t, wb)
+		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+		terminal, err := core.New(cl, core.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := fs.NewChain(wb, terminal)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for round := 0; round < 20; round++ {
+			b.Seed("/race-op1-op2", []byte("ORIGINAL-BYTES"))
+			res, err := ch.Dispatch(ctx, &fs.Op{
+				Kind: fs.OpCreate, Path: "/race-op1-op2", Flags: uint32(syscall.O_RDWR),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bh := writebackHandleOf(res.Handle)
+			idleCh := make(chan struct{})
+			bh.mu.Lock()
+			bh.linkedReadCount = 1
+			bh.linkedReadsIdle = idleCh
+			bh.mu.Unlock()
+
+			// Op1 times out waiting on linkedReadsIdle; right as Op1 expires,
+			// release idleCh and run Op2 (which succeeds and unlinks /race-op1-op2).
+			shortCtx, cancelShort := context.WithTimeout(ctx, 5*time.Millisecond)
+			op1Done := make(chan error, 1)
+			go func() {
+				_, uerr := ch.Dispatch(shortCtx, &fs.Op{Kind: fs.OpUnlink, Path: "/race-op1-op2"})
+				op1Done <- uerr
+			}()
+			time.Sleep(6 * time.Millisecond)
+			bh.mu.Lock()
+			bh.linkedReadCount = 0
+			bh.linkedReadsIdle = nil
+			bh.mu.Unlock()
+			close(idleCh)
+
+			if _, uerr2 := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpUnlink, Path: "/race-op1-op2"}); uerr2 != nil {
+				cancelShort()
+				t.Fatalf("round %d Op2 Unlink failed: %v", round, uerr2)
+			}
+			op1Err := <-op1Done
+			cancelShort()
+			if !errors.Is(op1Err, context.DeadlineExceeded) {
+				t.Fatalf("round %d Op1 Unlink err = %v, want DeadlineExceeded", round, op1Err)
+			}
+
+			// Recreate /race-op1-op2 with replacement content; the unlinked fd
+			// MUST stay anonymous and read ORIGINAL-BYTES, never REPLACEMENT!
+			rep, err := ch.Dispatch(ctx, &fs.Op{
+				Kind: fs.OpCreate, Path: "/race-op1-op2",
+				Flags: uint32(syscall.O_CREAT | syscall.O_RDWR), Mode: 0o644, HasMode: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rep.Handle.Write(ctx, 0, []byte("REPLACEMENT!!")); err != nil {
+				t.Fatal(err)
+			}
+			if err := rep.Handle.Flush(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := rep.Handle.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			got := make([]byte, 32)
+			n, rerr := res.Handle.Read(ctx, 0, got)
+			if rerr != nil || string(got[:n]) != "ORIGINAL-BYTES" {
+				t.Fatalf("round %d post-Op2 Read = (%q, %v), want ORIGINAL-BYTES", round, string(got[:n]), rerr)
+			}
+			// Writing + closing the unlinked fd must not overwrite /race-op1-op2.
+			if err := res.Handle.Write(ctx, 0, []byte("GHOST-WRITE")); err != nil {
+				t.Fatal(err)
+			}
+			_ = res.Handle.Flush(ctx)
+			_ = res.Handle.Release(ctx)
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if node, ok := b.Node("/race-op1-op2"); !ok || string(node.Data) != "REPLACEMENT!!" {
+				t.Fatalf("round %d replacement clobbered: ok=%v data=%q", round, ok, string(node.Data))
+			}
+		}
+	})
+
+	t.Run("concurrent-unlink-and-ancestor-dir-rename-retarget-no-race", func(t *testing.T) {
+		ledger, err := staging.NewStagingWithQuota(t.TempDir(), 0, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ledger.Close)
+		b := testbackend.NewBackend()
+		var failDelete atomic.Bool
+		var onHook sync.Mutex
+		var deleteHook func()
+		var getHook func()
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/a") {
+				onHook.Lock()
+				fn := getHook
+				onHook.Unlock()
+				if fn != nil {
+					fn()
+				}
+			}
+			if r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/a") {
+				onHook.Lock()
+				fn := deleteHook
+				onHook.Unlock()
+				if fn != nil {
+					fn()
+				}
+				if failDelete.Load() {
+					http.Error(w, "injected delete error", http.StatusInternalServerError)
+					return
+				}
+			}
+			b.ServeHTTP(w, r)
+		}))
+		t.Cleanup(ts.Close)
+		cl := client.New(ts.URL, "")
+		wb, err := New(Options{Policy: PolicyWriteBack, Client: cl, Staging: ledger})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stopSSETestWriteback(t, wb)
+		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+		terminal, err := core.New(cl, core.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := fs.NewChain(wb, terminal)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1a) Mid-snapshot race: trigger concurrent wb.retarget(dirOld, dirNew)
+		// right while markUnlinkedSnapshotCtx -> captureSnapshot is fetching
+		// /dir-N/a under -race, plus concurrent retargets from a background
+		// goroutine after Unlink has claimed the handle.
+		for round := 0; round < 25; round++ {
+			dirOld := fmt.Sprintf("/dir-%d", round)
+			dirNew := fmt.Sprintf("/moved-%d", round)
+			fileOld := dirOld + "/a"
+			want := fmt.Sprintf("PAYLOAD-%02d", round)
+			b.Seed(fileOld, []byte(want))
+			b.Seed(dirOld+"/keep", []byte("keep"))
+
+			res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: fileOld, Flags: uint32(syscall.O_RDONLY)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var retargetOnce sync.Once
+			var retargetWG sync.WaitGroup
+			onHook.Lock()
+			getHook = func() {
+				retargetOnce.Do(func() {
+					retargetWG.Add(1)
+					go func() {
+						defer retargetWG.Done()
+						wb.retarget(dirOld, dirNew)
+					}()
+				})
+			}
+			onHook.Unlock()
+
+			if _, uerr := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpUnlink, Path: fileOld}); uerr != nil {
+				t.Fatalf("round %d Unlink(%s): %v", round, fileOld, uerr)
+			}
+			retargetWG.Wait()
+			onHook.Lock()
+			getHook = nil
+			onHook.Unlock()
+
+			got := make([]byte, 32)
+			n, rerr := res.Handle.Read(ctx, 0, got)
+			if rerr != nil || string(got[:n]) != want {
+				t.Fatalf("round %d post-unlink+mid-snapshot-retarget Read = (%q, %v), want %q", round, string(got[:n]), rerr, want)
+			}
+			if err := res.Handle.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if wb.unlinkedShadowServed(fileOld) || wb.unlinkedShadowServed(dirNew+"/a") {
+				t.Fatalf("round %d leaked unlinkedShadow after Release", round)
+			}
+		}
+
+		// 1b) Full OpUnlink(fileOld) racing full OpRename(dirOld+"/", dirNew+"/")
+		// across arbitrary scheduling orders under -race.
+		for round := 0; round < 20; round++ {
+			dirOld := fmt.Sprintf("/full-dir-%d", round)
+			dirNew := fmt.Sprintf("/full-moved-%d", round)
+			fileOld := dirOld + "/a"
+			want := fmt.Sprintf("FULL-PAYLOAD-%02d", round)
+			b.Seed(fileOld, []byte(want))
+			b.Seed(dirOld+"/keep", []byte("keep"))
+
+			res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: fileOld, Flags: uint32(syscall.O_RDONLY)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, _ = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpUnlink, Path: fileOld})
+			}()
+			go func() {
+				defer wg.Done()
+				_, _ = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: dirOld + "/", Path2: dirNew + "/"})
+			}()
+			wg.Wait()
+
+			got := make([]byte, 32)
+			n, rerr := res.Handle.Read(ctx, 0, got)
+			if rerr != nil || string(got[:n]) != want {
+				t.Fatalf("round %d full OpUnlink vs OpRename Read = (%q, %v), want %q", round, string(got[:n]), rerr, want)
+			}
+			if err := res.Handle.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if wb.unlinkedShadowServed(fileOld) || wb.unlinkedShadowServed(dirNew+"/a") {
+				t.Fatalf("round %d leaked unlinkedShadow after full race Release", round)
+			}
+		}
+
+		// 2) If Unlink fails remotely AFTER ancestor retarget ran while the
+		// handle was transiently marked anonymous, Rollback applies the deferred
+		// retarget so the restored handle tracks its moved directory path.
+		b.Seed("/rdir/a", []byte("ROLLBACK-RETARGET"))
+		res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/rdir/a", Flags: uint32(syscall.O_RDWR)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failDelete.Store(true)
+		onHook.Lock()
+		deleteHook = func() {
+			wb.retarget("/rdir", "/rdir2")
+		}
+		onHook.Unlock()
+		if _, uerr := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpUnlink, Path: "/rdir/a"}); uerr == nil {
+			t.Fatal("expected injected remote delete failure")
+		}
+		failDelete.Store(false)
+		onHook.Lock()
+		deleteHook = nil
+		onHook.Unlock()
+
+		bh := writebackHandleOf(res.Handle)
+		bh.mu.Lock()
+		gotPath, gotUnlinked := bh.path, bh.unlinked
+		bh.mu.Unlock()
+		if gotUnlinked || gotPath != "/rdir2/a" {
+			t.Fatalf("after failed Unlink + ancestor retarget: unlinked=%v path=%q, want (false, \"/rdir2/a\")", gotUnlinked, gotPath)
+		}
+		_ = res.Handle.Release(ctx)
+	})
+
+	t.Run("failed-rename-and-unlink-rollback-clears-pendingFile-pendingImage-and-shadow", func(t *testing.T) {
+		ledger, err := staging.NewStagingWithQuota(t.TempDir(), 0, 256)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ledger.Close)
+		b := testbackend.NewBackend()
+		ts := httptest.NewServer(b)
+		t.Cleanup(ts.Close)
+		cl := client.New(ts.URL, "")
+		wb, err := New(Options{Policy: PolicyWriteBack, Client: cl, Staging: ledger})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stopSSETestWriteback(t, wb)
+		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+		terminal, err := core.New(cl, core.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := fs.NewChain(wb, terminal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		failingNext := func(ctx context.Context, op *fs.Op) (fs.Result, error) {
+			if op.Kind == fs.OpRename {
+				return fs.Result{}, syscall.EACCES
+			}
+			return terminal.Do(ctx, op, nil)
+		}
+
+		// 1) Small file (<= 64 MiB) with open O_RDWR handle: failed OpRename
+		// must clear h.pendingImage AND unlinkedShadow["/target-small"] + pin.
+		b.Seed("/src-small", []byte("SRC"))
+		b.Seed("/target-small", []byte("V1-SMALL"))
+		hSmall, err := ch.Dispatch(ctx, &fs.Op{
+			Kind: fs.OpCreate, Path: "/target-small", Flags: uint32(syscall.O_RDWR),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, rerr := wb.Do(ctx, &fs.Op{Kind: fs.OpRename, Path: "/src-small", Path2: "/target-small"}, failingNext); !errors.Is(rerr, syscall.EACCES) {
+			t.Fatalf("failed OpRename err = %v, want EACCES", rerr)
+		}
+		bhSmall := writebackHandleOf(hSmall.Handle)
+		bhSmall.mu.Lock()
+		smallImgNil := bhSmall.pendingImage == nil && bhSmall.pendingFile == nil && !bhSmall.unlinked
+		bhSmall.mu.Unlock()
+		if !smallImgNil {
+			t.Fatal("expected pendingImage/pendingFile cleared and unlinked=false after failed OpRename")
+		}
+		if wb.unlinkedShadowServed("/target-small") || wb.unlinkedShadowPinFor("/target-small") != 0 {
+			t.Fatal("expected unlinkedShadow and pin cleared on /target-small after failed OpRename")
+		}
+
+		// Update /target-small to V2; hSmall must read V2 and a subsequent real
+		// Unlink must snapshot V2 (not stale V1!).
+		b.Seed("/target-small", []byte("V2-UPDATED"))
+		got := make([]byte, 32)
+		n, err := hSmall.Handle.Read(ctx, 0, got)
+		if err != nil || string(got[:n]) != "V2-UPDATED" {
+			t.Fatalf("Read after failed OpRename + update = (%q, %v), want V2-UPDATED", string(got[:n]), err)
+		}
+		if _, uerr := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpUnlink, Path: "/target-small"}); uerr != nil {
+			t.Fatalf("real Unlink(/target-small): %v", uerr)
+		}
+		b.Seed("/target-small", []byte("V3-REPLACEMENT"))
+		n, err = hSmall.Handle.Read(ctx, 0, got)
+		if err != nil || string(got[:n]) != "V2-UPDATED" {
+			t.Fatalf("post-real-Unlink Read = (%q, %v), want V2-UPDATED", string(got[:n]), err)
+		}
+		_ = hSmall.Handle.Release(ctx)
+
+		// 2) Oversize file (> 64 MiB, pendingFile path): failed OpRename must
+		// close/clear h.pendingFile so live reads see subsequent remote updates.
+		bigLen := int(unlinkedSnapshotMaxBytes) + 4096
+		v1Big := make([]byte, bigLen)
+		copy(v1Big, "V1-HEAD!")
+		copy(v1Big[bigLen-8:], "V1-TAIL!")
+		b.Seed("/target-big", v1Big)
+
+		hBig, err := ch.Dispatch(ctx, &fs.Op{
+			Kind: fs.OpCreate, Path: "/target-big", Flags: uint32(syscall.O_RDONLY),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, rerr := wb.Do(ctx, &fs.Op{Kind: fs.OpRename, Path: "/src-small", Path2: "/target-big"}, failingNext); !errors.Is(rerr, syscall.EACCES) {
+			t.Fatalf("failed OpRename(/target-big) err = %v, want EACCES", rerr)
+		}
+		bhBig := writebackHandleOf(hBig.Handle)
+		bhBig.mu.Lock()
+		bigCleared := bhBig.pendingFile == nil && bhBig.pendingFileSize == 0 && !bhBig.unlinked
+		bhBig.mu.Unlock()
+		if !bigCleared || wb.unlinkedShadowServed("/target-big") {
+			t.Fatalf("expected pendingFile & unlinkedShadow cleared on /target-big: cleared=%v shadow=%v",
+				bigCleared, wb.unlinkedShadowServed("/target-big"))
+		}
+
+		v2Big := make([]byte, bigLen)
+		copy(v2Big, "V2-HEAD!")
+		copy(v2Big[bigLen-8:], "V2-TAIL!")
+		b.Seed("/target-big", v2Big)
+		headBuf := make([]byte, 8)
+		tailBuf := make([]byte, 8)
+		if _, err := hBig.Handle.Read(ctx, 0, headBuf); err != nil || string(headBuf) != "V2-HEAD!" {
+			t.Fatalf("oversize Read head after failed OpRename = (%q, %v), want V2-HEAD!", string(headBuf), err)
+		}
+		if _, err := hBig.Handle.Read(ctx, int64(bigLen-8), tailBuf); err != nil || string(tailBuf) != "V2-TAIL!" {
+			t.Fatalf("oversize Read tail after failed OpRename = (%q, %v), want V2-TAIL!", string(tailBuf), err)
+		}
+		_ = hBig.Handle.Release(ctx)
+	})
+
+	t.Run("oversize-sibling-snapshot-quota-released-on-buffer-discard", func(t *testing.T) {
+		const bigSize = (64 << 20) + 4096
+
+		t.Run("open-trunc-rebases-sibling-and-releases-quota", func(t *testing.T) {
+			ledger, err := staging.NewStagingWithQuota(t.TempDir(), 0, 256)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(ledger.Close)
+			b := testbackend.NewBackend()
+			ts := httptest.NewServer(b)
+			t.Cleanup(ts.Close)
+			cl := client.New(ts.URL, "")
+			wb, err := New(Options{Policy: PolicyCloseSync, Client: cl, Staging: ledger})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stopSSETestWriteback(t, wb)
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+			terminal, err := core.New(cl, core.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ch, err := fs.NewChain(wb, terminal)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			h1, err := ch.Dispatch(ctx, &fs.Op{
+				Kind: fs.OpCreate, Path: "/sib-trunc-quota",
+				Flags: uint32(syscall.O_CREAT | syscall.O_RDWR), Mode: 0o644, HasMode: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := h1.Handle.Write(ctx, 64<<20, bytes.Repeat([]byte("Q"), 4096)); err != nil {
+				t.Fatal(err)
+			}
+			h2, err := ch.Dispatch(ctx, &fs.Op{
+				Kind: fs.OpCreate, Path: "/sib-trunc-quota", Flags: uint32(syscall.O_RDWR),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Touch h2 with a tiny write so ensureBufferLocked seeds an oversize
+			// drive9-sib-* snapshot charged to Shadow.QuotaBytes().
+			if err := h2.Handle.Write(ctx, 0, []byte("H2")); err != nil {
+				t.Fatal(err)
+			}
+			if got := ledger.Shadow.QuotaBytes(); got != bigSize {
+				t.Fatalf("Shadow.QuotaBytes after oversize sibling seed = %d, want %d", got, bigSize)
+			}
+
+			// Opening h3 with O_TRUNC calls rebaseSiblingsOnOpenTrunc while h2
+			// remains open: Shadow.QuotaBytes() MUST immediately drop to 0!
+			h3, err := ch.Dispatch(ctx, &fs.Op{
+				Kind: fs.OpCreate, Path: "/sib-trunc-quota",
+				Flags: uint32(syscall.O_WRONLY | syscall.O_TRUNC),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ledger.Shadow.QuotaBytes(); got != 0 {
+				t.Fatalf("Shadow.QuotaBytes after open(O_TRUNC) sibling rebase = %d, want 0 while h2 still open", got)
+			}
+			_ = h3.Handle.Release(ctx)
+			_ = h2.Handle.Release(ctx)
+			_ = h1.Handle.Release(ctx)
+		})
+
+		t.Run("sibling-propagation-discard-releases-quota", func(t *testing.T) {
+			ledger, err := staging.NewStagingWithQuota(t.TempDir(), 0, 256)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(ledger.Close)
+			b := testbackend.NewBackend()
+			ts := httptest.NewServer(b)
+			t.Cleanup(ts.Close)
+			cl := client.New(ts.URL, "")
+			wb, err := New(Options{Policy: PolicyCloseSync, Client: cl, Staging: ledger})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stopSSETestWriteback(t, wb)
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+			terminal, err := core.New(cl, core.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ch, err := fs.NewChain(wb, terminal)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			h1, err := ch.Dispatch(ctx, &fs.Op{
+				Kind: fs.OpCreate, Path: "/sib-prop-quota",
+				Flags: uint32(syscall.O_CREAT | syscall.O_RDWR), Mode: 0o644, HasMode: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Pre-materialize Part 1 (offset 8 MiB) on h1 and extend to bigSize.
+			if err := h1.Handle.Write(ctx, 8<<20, []byte("P1")); err != nil {
+				t.Fatal(err)
+			}
+			if err := h1.Handle.Write(ctx, 64<<20, bytes.Repeat([]byte("Z"), 4096)); err != nil {
+				t.Fatal(err)
+			}
+			h2, err := ch.Dispatch(ctx, &fs.Op{
+				Kind: fs.OpCreate, Path: "/sib-prop-quota", Flags: uint32(syscall.O_RDWR),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Seed h2's oversize lazy snapshot by writing Part 0 only; Part 1 on
+			// h2 stays unloaded (lazy-backed by h2.snapshotFile).
+			if err := h2.Handle.Write(ctx, 0, []byte("H2")); err != nil {
+				t.Fatal(err)
+			}
+			if got := ledger.Shadow.QuotaBytes(); got != bigSize {
+				t.Fatalf("Shadow.QuotaBytes after oversize sibling seed = %d, want %d", got, bigSize)
+			}
+
+			// Enforce a 1 KiB memory budget so h1 overwriting already-allocated
+			// Part 1 succeeds on h1, while propagateSiblingWriteByObj fails
+			// EnsurePartsForWrite on h2's unloaded Part 1 and discards h2.buf!
+			budget := membudget.New(1<<10, membudget.ModeEnforce, nil)
+			writebackHandleOf(h2.Handle).buf.SetMemoryBudget(budget)
+			if err := h1.Handle.Write(ctx, (8<<20)+16, []byte("OVER")); err != nil {
+				t.Fatalf("h1 overwrite in resident Part 1: %v", err)
+			}
+			if got := ledger.Shadow.QuotaBytes(); got != 0 {
+				t.Fatalf("Shadow.QuotaBytes after sibling propagation buffer discard = %d, want 0 while h2 still open", got)
+			}
+			_ = h2.Handle.Release(ctx)
+			_ = h1.Handle.Release(ctx)
+		})
 	})
 }

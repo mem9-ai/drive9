@@ -2,6 +2,7 @@ package fuse
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"sync"
 	"syscall"
@@ -660,5 +661,70 @@ func TestFacadeRejectsInvalidNamespaceNamesWithoutPollutingDrain(t *testing.T) {
 				t.Fatalf("DrainPending = (%q, %d), want (\"\", 0)", reason, count)
 			}
 		})
+	}
+}
+
+func TestForgetRacingLookupPreservesMixedUnicodeSpellings(t *testing.T) {
+	f, _, _ := newFacadeWritebackTestStack(t, writeback.PolicyWriteBack)
+
+	for round := 0; round < 60; round++ {
+		canonName := fmt.Sprintf("race-fgt-%d-\u00e9\u00e9.txt", round)
+		mixName := fmt.Sprintf("race-fgt-%d-e\u0301\u00e9.txt", round)
+
+		var createOut gofuse.CreateOut
+		if st := f.Create(nil, &gofuse.CreateIn{
+			InHeader: gofuse.InHeader{NodeId: 1},
+			Flags:    uint32(syscall.O_CREAT | syscall.O_RDWR),
+			Mode:     0o644,
+		}, canonName, &createOut); st != gofuse.OK {
+			t.Fatalf("round %d Create(%q): %v", round, canonName, st)
+		}
+		_ = f.Flush(nil, &gofuse.FlushIn{InHeader: gofuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+		f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+
+		// Create produced Nlookup == 1. Race Forget(nodeId, 1) against
+		// Lookup(mixName) (+1) so whichever order wins, if Lookup ran before or
+		// after Forget, a final Lookup(mixName) guarantees Nlookup >= 1 unless
+		// we specifically test exact Nlookup:1+1-1 == 1 interleaving too.
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			var lout gofuse.EntryOut
+			if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1}, mixName, &lout); st != gofuse.OK {
+				t.Errorf("round %d Lookup(%q): %v", round, mixName, st)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			f.Forget(createOut.NodeId, 1)
+		}()
+		wg.Wait()
+
+		if f.inodes.LookupCount(createOut.NodeId) != 1 {
+			t.Fatalf("round %d LookupCount = %d, want 1", round, f.inodes.LookupCount(createOut.NodeId))
+		}
+
+		var invMu sync.Mutex
+		inv := map[string]bool{}
+		f.onInvalidateEntry = func(pino uint64, invName string) {
+			if pino == 1 {
+				invMu.Lock()
+				inv[invName] = true
+				invMu.Unlock()
+			}
+		}
+		if st := f.Unlink(nil, &gofuse.InHeader{NodeId: 1}, canonName); st != gofuse.OK {
+			t.Fatalf("round %d Unlink(%q): %v", round, canonName, st)
+		}
+		f.onInvalidateEntry = nil
+
+		invMu.Lock()
+		gotMix := inv[mixName]
+		invMu.Unlock()
+		if !gotMix {
+			t.Fatalf("round %d Unlink missed mixed spelling invalidation %q after Forget/Lookup race", round, mixName)
+		}
+		f.Forget(createOut.NodeId, 1)
 	}
 }

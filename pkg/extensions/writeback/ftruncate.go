@@ -386,7 +386,8 @@ func (w *Writeback) admitFtruncate(ctx context.Context, owner *bufferingHandle, 
 			// (ftruncate(5) on one fd left the other reading "Hello
 			// world"). Drop it so the next read reloads the truncated base.
 			if sib.buf != nil && !sib.dirty && !sib.unlinked {
-				writebuffer.Discard(&sib.buf)
+				sf, sq := sib.discardBufferTakeSnapshotLocked()
+				sib.releaseSnapshotFile(sf, sq)
 				sib.baseLoaded = false
 				sib.baseSize = size
 			}
