@@ -686,6 +686,48 @@ func TestTransactionAbortPreMergeCancelCleanupValidationAndPanic(t *testing.T) {
 		require.Error(t, hookErr)
 	})
 
+	t.Run("OnCleanupError panic never replaces callback panic or suppresses TransactionAbortedError", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/v1/layers" {
+				writeJSONResp(w, http.StatusOK, LayerInfo{LayerID: testTxLayerID, State: "active"})
+				return
+			}
+			writeJSONResp(w, http.StatusInternalServerError, map[string]string{"error": "cleanup failed"})
+		}))
+		defer srv.Close()
+
+		c := New(srv.URL, "k")
+		originalPanic := new(int)
+		require.PanicsWithValue(t, originalPanic, func() {
+			_, _ = c.Transaction(context.Background(), TransactionOptions{
+				OnCleanupError: func(string, error) {
+					panic("hook failure")
+				},
+			}, func(context.Context, *Client) error {
+				panic(originalPanic)
+			})
+		})
+
+		cbSentinel := errors.New("callback failed before hook panic")
+		_, err := c.Transaction(context.Background(), TransactionOptions{
+			OnCleanupError: func(string, error) {
+				panic("hook failure")
+			},
+		}, func(context.Context, *Client) error {
+			return cbSentinel
+		})
+		require.True(t, IsTransactionAborted(err))
+		var aborted *TransactionAbortedError
+		require.ErrorAs(t, err, &aborted)
+		require.Equal(t, testTxLayerID, aborted.LayerID)
+		require.Equal(t, TransactionStageCallback, aborted.Stage)
+		require.ErrorIs(t, err, cbSentinel)
+		var se *StatusError
+		require.ErrorAs(t, aborted.CleanupErr, &se)
+		require.Equal(t, http.StatusInternalServerError, se.StatusCode)
+		require.Contains(t, aborted.CleanupErr.Error(), "on_cleanup_error hook panicked: hook failure")
+	})
+
 	t.Run("DeleteLayer accepts reaping and 404 LAYER_NOT_FOUND, rejects generic 404", func(t *testing.T) {
 		for _, tc := range []struct {
 			name      string
@@ -791,6 +833,10 @@ func TestTransactionMergeOutcomeThreeWayPartition(t *testing.T) {
 			{"202 Accepted", http.StatusAccepted, `{}`, ""},
 			{"204 No Content", http.StatusNoContent, "", ""},
 			{"200 empty object", http.StatusOK, `{}`, ""},
+			{"200 null root", http.StatusOK, `null`, ""},
+			{"200 missing applied_paths", http.StatusOK, fmt.Sprintf(`{"layer_id":%q,"status":"merged"}`, testTxLayerID), ""},
+			{"200 null applied_paths", http.StatusOK, fmt.Sprintf(`{"layer_id":%q,"status":"merged","applied_paths":null}`, testTxLayerID), ""},
+			{"200 negative applied_paths", http.StatusOK, fmt.Sprintf(`{"layer_id":%q,"status":"merged","applied_paths":-1}`, testTxLayerID), ""},
 			{"200 trailing json", http.StatusOK, fmt.Sprintf(`{"layer_id":%q,"status":"merged","applied_paths":1}{}`, testTxLayerID), ""},
 			{"200 wrong layer_id", http.StatusOK, `{"layer_id":"layer_01j8z4r9w3m5n7p9q2s4t6v8xy","status":"merged","applied_paths":1}`, ""},
 			{"302 Redirect", http.StatusFound, "", "/redirect-target"},

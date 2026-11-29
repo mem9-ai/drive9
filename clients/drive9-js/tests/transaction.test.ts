@@ -484,6 +484,52 @@ describe("Client.transaction (v1.1)", () => {
     expect(deleteHits).toBe(1);
     expect(cleanupEvents).toHaveLength(1);
     expect(cleanupEvents[0].layerId).toBe(TEST_LAYER_ID);
+
+    // Throwing or rejecting inside onCleanupError must preserve TransactionAbortedError (cause + cleanupError + layerId).
+    const cbSentinel = new Error("callback-primary-failure");
+    const hookBoom = new Error("hook-threw");
+    let caughtSyncHook: unknown;
+    try {
+      await client.transaction(
+        async () => {
+          throw cbSentinel;
+        },
+        {
+          onCleanupError: () => {
+            throw hookBoom;
+          },
+        }
+      );
+    } catch (e) {
+      caughtSyncHook = e;
+    }
+    expect(isTransactionAborted(caughtSyncHook)).toBe(true);
+    expect((caughtSyncHook as TransactionAbortedError).layerId).toBe(TEST_LAYER_ID);
+    expect((caughtSyncHook as TransactionAbortedError).stage).toBe("callback");
+    expect((caughtSyncHook as TransactionAbortedError).cause).toBe(cbSentinel);
+    expect((caughtSyncHook as TransactionAbortedError).cleanupError).toBeDefined();
+    expect((caughtSyncHook as TransactionAbortedError).cleanupHookError).toBe(hookBoom);
+
+    const asyncHookBoom = new Error("async-hook-rejected");
+    let caughtAsyncHook: unknown;
+    try {
+      await client.transaction(
+        async () => {
+          throw cbSentinel;
+        },
+        {
+          onCleanupError: async () => {
+            throw asyncHookBoom;
+          },
+        }
+      );
+    } catch (e) {
+      caughtAsyncHook = e;
+    }
+    expect(isTransactionAborted(caughtAsyncHook)).toBe(true);
+    expect((caughtAsyncHook as TransactionAbortedError).cause).toBe(cbSentinel);
+    expect((caughtAsyncHook as TransactionAbortedError).cleanupError).toBeDefined();
+    expect((caughtAsyncHook as TransactionAbortedError).cleanupHookError).toBe(asyncHookBoom);
   });
 
   it("partitions MergeLayer outcomes exhaustively into Committed, Aborted, and OutcomeUnknown", async () => {
@@ -539,6 +585,10 @@ describe("Client.transaction (v1.1)", () => {
       { status: 202, raw: "{}" },
       { status: 204, raw: "" },
       { status: 200, raw: "{}" },
+      { status: 200, raw: "null" },
+      { status: 200, raw: JSON.stringify({ layer_id: TEST_LAYER_ID, status: "merged" }) },
+      { status: 200, raw: JSON.stringify({ layer_id: TEST_LAYER_ID, status: "merged", applied_paths: null }) },
+      { status: 200, raw: JSON.stringify({ layer_id: TEST_LAYER_ID, status: "merged", applied_paths: -1 }) },
       { status: 200, raw: `{"layer_id":"${TEST_LAYER_ID}","status":"merged","applied_paths":1}{}` },
       { status: 302, raw: "", location: "/redir" },
       { status: 307, raw: "", location: "/redir" },

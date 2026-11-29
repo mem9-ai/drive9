@@ -63,13 +63,15 @@ export class TransactionAbortedError extends Drive9Error {
   readonly preserved: boolean;
   override readonly cause: unknown;
   readonly cleanupError?: unknown;
+  readonly cleanupHookError?: unknown;
 
   constructor(
     layerId: string,
     stage: TransactionStage,
     preserved: boolean,
     cause: unknown,
-    cleanupError?: unknown
+    cleanupError?: unknown,
+    cleanupHookError?: unknown
   ) {
     const causeMsg = cause instanceof Error ? cause.message : String(cause);
     let msg = `transaction ${layerId} aborted at ${stage}: ${causeMsg}`;
@@ -78,7 +80,12 @@ export class TransactionAbortedError extends Drive9Error {
     }
     if (cleanupError !== undefined) {
       const cMsg = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
-      msg += ` (cleanup failed: ${cMsg})`;
+      if (cleanupHookError !== undefined) {
+        const hMsg = cleanupHookError instanceof Error ? cleanupHookError.message : String(cleanupHookError);
+        msg += ` (cleanup failed: ${cMsg}; onCleanupError failed: ${hMsg})`;
+      } else {
+        msg += ` (cleanup failed: ${cMsg})`;
+      }
     }
     super(msg, { cause });
     this.name = "TransactionAbortedError";
@@ -87,6 +94,7 @@ export class TransactionAbortedError extends Drive9Error {
     this.preserved = preserved;
     this.cause = cause;
     this.cleanupError = cleanupError;
+    this.cleanupHookError = cleanupHookError;
   }
 }
 
@@ -511,6 +519,10 @@ export async function runTransactionImpl<T = void>(
     );
   }
 
+  if (options?.onCleanupError !== undefined && typeof options.onCleanupError !== "function") {
+    throw new InvalidLayerViewRequestError("onCleanupError must be a function");
+  }
+
   if (options?.signal?.aborted) {
     throw abortReasonOf(options.signal);
   }
@@ -528,12 +540,20 @@ export async function runTransactionImpl<T = void>(
   );
   const layerId = layer.layer_id;
 
-  const runCleanup = async (): Promise<unknown> => {
+  const runCleanup = async (): Promise<{ cleanupError?: unknown; cleanupHookError?: unknown }> => {
     const cErr = await cleanupTransactionLayer(client, layerId, cleanupTimeoutMs);
-    if (cErr !== undefined && options?.onCleanupError) {
-      options.onCleanupError(layerId, cErr);
+    if (cErr === undefined) {
+      return {};
     }
-    return cErr;
+    if (!options?.onCleanupError) {
+      return { cleanupError: cErr };
+    }
+    try {
+      await options.onCleanupError(layerId, cErr);
+      return { cleanupError: cErr };
+    } catch (hookErr) {
+      return { cleanupError: cErr, cleanupHookError: hookErr };
+    }
   };
 
   const gate = new ManagedTxGate(options?.signal);
@@ -544,26 +564,27 @@ export async function runTransactionImpl<T = void>(
     value = await fn(tx);
   } catch (cbErr) {
     gate.seal();
-    const cleanupErr = await runCleanup();
-    throw new TransactionAbortedError(layerId, "callback", false, cbErr, cleanupErr);
+    const { cleanupError, cleanupHookError } = await runCleanup();
+    throw new TransactionAbortedError(layerId, "callback", false, cbErr, cleanupError, cleanupHookError);
   }
 
   const rem = gate.seal();
   if (rem > 0) {
-    const cleanupErr = await runCleanup();
+    const { cleanupError, cleanupHookError } = await runCleanup();
     throw new TransactionAbortedError(
       layerId,
       "inflight",
       false,
       new TransactionPendingIOError(),
-      cleanupErr
+      cleanupError,
+      cleanupHookError
     );
   }
 
   if (options?.signal?.aborted) {
     const cancelCause = abortReasonOf(options.signal);
-    const cleanupErr = await runCleanup();
-    throw new TransactionAbortedError(layerId, "merge", false, cancelCause, cleanupErr);
+    const { cleanupError, cleanupHookError } = await runCleanup();
+    throw new TransactionAbortedError(layerId, "merge", false, cancelCause, cleanupError, cleanupHookError);
   }
 
   let mergeResp: Response;
@@ -593,8 +614,8 @@ export async function runTransactionImpl<T = void>(
   } catch (readErr) {
     if (UNCONDITIONAL_PRECOMMIT_STATUSES.has(mergeResp.status)) {
       const se = new StatusError(`HTTP ${mergeResp.status}`, mergeResp.status);
-      const cleanupErr = await runCleanup();
-      throw new TransactionAbortedError(layerId, "merge", false, se, cleanupErr);
+      const { cleanupError, cleanupHookError } = await runCleanup();
+      throw new TransactionAbortedError(layerId, "merge", false, se, cleanupError, cleanupHookError);
     }
     throw new TransactionOutcomeUnknownError(layerId, readErr);
   }
@@ -633,8 +654,8 @@ export async function runTransactionImpl<T = void>(
     if (options?.keepOnConflict && mergeResp.status === 409 && statusErr.code === "MERGE_CONFLICT") {
       throw new TransactionAbortedError(layerId, "merge", true, statusErr);
     }
-    const cleanupErr = await runCleanup();
-    throw new TransactionAbortedError(layerId, "merge", false, statusErr, cleanupErr);
+    const { cleanupError, cleanupHookError } = await runCleanup();
+    throw new TransactionAbortedError(layerId, "merge", false, statusErr, cleanupError, cleanupHookError);
   }
 
   const unknownCause =

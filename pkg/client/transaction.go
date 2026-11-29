@@ -234,7 +234,18 @@ func (c *Client) Transaction(
 	runCleanup := func() error {
 		cErr := c.cleanupTransactionLayer(layer.LayerID, cleanupTimeout)
 		if cErr != nil && opts.OnCleanupError != nil {
-			opts.OnCleanupError(layer.LayerID, cErr)
+			var hookErr error
+			func() {
+				defer func() {
+					if hp := recover(); hp != nil {
+						hookErr = fmt.Errorf("on_cleanup_error hook panicked: %v", hp)
+					}
+				}()
+				opts.OnCleanupError(layer.LayerID, cErr)
+			}()
+			if hookErr != nil {
+				return errors.Join(cErr, hookErr)
+			}
 		}
 		return cErr
 	}
@@ -349,20 +360,30 @@ func (c *Client) mergeTransactionLayer(
 				Cause:   fmt.Errorf("merge layer HTTP 200 body read failed: %w", readErr),
 			}
 		}
-		var out LayerMergeResult
-		if err := decodeSingleJSONBytes(body, &out); err != nil {
+		var wire struct {
+			LayerID      *string `json:"layer_id"`
+			Status       *string `json:"status"`
+			AppliedPaths *int    `json:"applied_paths"`
+		}
+		if err := decodeSingleJSONBytes(body, &wire); err != nil {
 			return nil, &TransactionOutcomeUnknownError{
 				LayerID: layerID,
 				Cause:   fmt.Errorf("merge layer HTTP 200 invalid JSON: %w", err),
 			}
 		}
-		if out.LayerID != layerID || out.Status != "merged" || out.AppliedPaths < 0 {
+		if wire.LayerID == nil || *wire.LayerID != layerID ||
+			wire.Status == nil || *wire.Status != "merged" ||
+			wire.AppliedPaths == nil || *wire.AppliedPaths < 0 {
 			return nil, &TransactionOutcomeUnknownError{
 				LayerID: layerID,
-				Cause:   fmt.Errorf("merge layer HTTP 200 unexpected payload: layer_id=%q status=%q applied_paths=%d", out.LayerID, out.Status, out.AppliedPaths),
+				Cause:   fmt.Errorf("merge layer HTTP 200 unexpected payload: %s", string(body)),
 			}
 		}
-		return &out, nil
+		return &LayerMergeResult{
+			LayerID:      *wire.LayerID,
+			Status:       *wire.Status,
+			AppliedPaths: *wire.AppliedPaths,
+		}, nil
 	}
 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
@@ -695,21 +716,6 @@ func (c *Client) wrapTxHTTPFunc(req *http.Request, run func(*http.Request) (*htt
 		finish:     finish,
 	}
 	return resp, nil
-}
-
-func (c *Client) wrapTxStream(rc io.ReadCloser) (io.ReadCloser, error) {
-	if c == nil || c.txGate == nil || rc == nil {
-		return rc, nil
-	}
-	release, err := c.txGate.acquire()
-	if err != nil {
-		_ = rc.Close()
-		return nil, err
-	}
-	return &txTrackedReadCloser{
-		ReadCloser: rc,
-		finish:     release,
-	}, nil
 }
 
 func (c *Client) enterTxStreamOp(ctx context.Context) (context.Context, func(), func(io.ReadCloser) io.ReadCloser, error) {
