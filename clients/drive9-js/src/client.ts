@@ -1171,8 +1171,12 @@ export class Client {
 
   /**
    * Stages file and directory changes on an isolated view and publishes them
-   * together to `main` when `fn` resolves, returning `fn`'s return value. If `fn`
-   * throws, staged changes are discarded without modifying `main`.
+   * together to `main` when `fn` resolves, returning `fn`'s return value.
+   * Requires `DRIVE9_ENABLE_LAYER_CREATE=true` on the server (otherwise rejects
+   * with `503 LAYER_CREATE_DISABLED`). Uses write-set conflict checks on
+   * modified paths (`isMergeConflict`); it is not a serializable database
+   * transaction and does not roll back external side effects or writes on an
+   * outer `main` `Client`.
    */
   async transaction<T = void>(
     fn: (tx: Transaction) => Promise<T>,

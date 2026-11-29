@@ -292,7 +292,7 @@ provides `onDisconnected(err)` and `onCurrent(seq)` callbacks.
 
 #### Atomic multi-file staging (`client.transaction`)
 
-Use `client.transaction(fn, options?)` to prepare multiple file and directory changes on an isolated view (`tx`) and publish them together when `fn` resolves. If `fn` throws, staged changes are discarded without modifying `main`.
+Use `client.transaction(fn, options?)` to prepare multiple file and directory changes on an isolated view (`tx`) and publish them together when `fn` resolves. If `fn` throws, staged changes are discarded without modifying `main`. Requires Layer creation to be enabled on the server (`DRIVE9_ENABLE_LAYER_CREATE=true`, which is off by default and otherwise rejects with `503 LAYER_CREATE_DISABLED`).
 
 ```typescript
 import {
@@ -320,6 +320,7 @@ try {
 }
 ```
 
+- `client.transaction` checks write-set conflicts on modified paths and required parent directories (`409 MERGE_CONFLICT`); it is not a serializable database transaction (read-only paths are not locked) and does not roll back external side effects or writes made through an outer `main` `Client`.
 - Await every `tx` call before returning from `fn`. Returning while an operation is still running aborts with `TransactionPendingIOError`.
 - `tx.batchWrite` reports per-item failures on each `BatchWriteResult` (`item.status >= 400`). Check each item and throw inside `fn` when every item must succeed.
 - Prepare payloads outside `client.transaction` instead of holding it open across slow external calls. For streaming uploads, mount leases, or keeping conflicted Layers alive for inspection, use `createLayer`, `withView`, and `mergeLayer` directly.

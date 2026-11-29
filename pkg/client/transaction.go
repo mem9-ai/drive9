@@ -111,13 +111,14 @@ func (tx *Tx) enterOp(callCtx context.Context) (context.Context, func(), error) 
 	if callCtx == nil {
 		return nil, nil, fmt.Errorf("%w: nil context", ErrInvalidViewRequest)
 	}
-	if err := callCtx.Err(); err != nil {
-		return nil, nil, err
-	}
 	tx.mu.Lock()
 	if tx.closed {
 		tx.mu.Unlock()
 		return nil, nil, ErrTransactionClosed
+	}
+	if err := callCtx.Err(); err != nil {
+		tx.mu.Unlock()
+		return nil, nil, err
 	}
 	if err := tx.ctx.Err(); err != nil {
 		tx.mu.Unlock()
@@ -279,11 +280,21 @@ func (tx *Tx) BatchWrite(ctx context.Context, items []BatchWriteItem) ([]BatchWr
 }
 
 // Transaction stages file and directory changes on an isolated view and
-// publishes them together to main when fn returns nil. If fn returns an error
-// or panics, staged changes are discarded without modifying main.
+// publishes them together to main when fn returns nil. Requires Layer creation
+// to be enabled on the server (DRIVE9_ENABLE_LAYER_CREATE=true; otherwise fails
+// before running fn with 503 LAYER_CREATE_DISABLED).
 //
-// Avoid holding a Transaction open across slow external calls. On error, use
-// IsMergeConflict to detect concurrent write conflicts on modified paths, and
+// Transaction checks write-set conflicts on modified paths and required parent
+// directories (IsMergeConflict); it is not a serializable database transaction
+// and does not roll back external side effects or writes made on an outer
+// main-bound Client. Avoid holding a Transaction open across slow external
+// calls.
+//
+// When fn returns an error, leaves operations in flight, or fails with a
+// definite pre-commit rejection, staged changes are discarded via DeleteLayer
+// and any cleanup failure is joined via errors.Join. When fn panics,
+// DeleteLayer runs best-effort (bounded on the server by TTLSeconds if cleanup
+// also fails) so the original panic unwinds unaltered. Use
 // IsTransactionOutcomeUnknown to detect ambiguous commit failures that must not
 // be retried blindly.
 func (c *Client) Transaction(ctx context.Context, fn func(ctx context.Context, tx *Tx) error) error {

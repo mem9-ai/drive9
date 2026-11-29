@@ -306,15 +306,15 @@ function createScopedTransaction(
   });
 
   const runOp = <R>(op: () => Promise<R>): Promise<R> => {
+    if (closed) {
+      return Promise.reject(new TransactionClosedError());
+    }
+    if (controller.signal.aborted) {
+      return Promise.reject(abortReasonOf(controller.signal));
+    }
     let settled = false;
     let p: Promise<R> | undefined;
     p = (async () => {
-      if (closed) {
-        throw new TransactionClosedError();
-      }
-      if (controller.signal.aborted) {
-        throw abortReasonOf(controller.signal);
-      }
       try {
         return await op();
       } finally {

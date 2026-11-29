@@ -304,8 +304,10 @@ func TestTransactionStageAndPublishHappyPath(t *testing.T) {
 	ctx := context.Background()
 
 	var leakedTx *Tx
+	var leakedTxCtx context.Context
 	err := cli.Transaction(ctx, func(txCtx context.Context, tx *Tx) error {
 		leakedTx = tx
+		leakedTxCtx = txCtx
 		if tx.LayerID() != testTxLayerID {
 			t.Fatalf("tx.LayerID() = %q, want %q", tx.LayerID(), testTxLayerID)
 		}
@@ -405,7 +407,10 @@ func TestTransactionStageAndPublishHappyPath(t *testing.T) {
 	}
 
 	if err := leakedTx.Write(ctx, "/rel/late.txt", []byte("x")); !errors.Is(err, ErrTransactionClosed) {
-		t.Fatalf("post-close tx.Write err = %v, want ErrTransactionClosed", err)
+		t.Fatalf("post-close tx.Write(outerCtx) err = %v, want ErrTransactionClosed", err)
+	}
+	if err := leakedTx.Write(leakedTxCtx, "/rel/late.txt", []byte("x")); !errors.Is(err, ErrTransactionClosed) {
+		t.Fatalf("post-close tx.Write(txCtx) err = %v, want ErrTransactionClosed", err)
 	}
 }
 
@@ -487,6 +492,24 @@ func TestTransactionAbortPanicAndCleanupErrorJoin(t *testing.T) {
 		}
 		if mergeHits.Load() != 0 || deleteHits.Load() != 1 {
 			t.Fatalf("after panic merge=%d delete=%d, want 0 and 1", mergeHits.Load(), deleteHits.Load())
+		}
+	})
+
+	t.Run("callback panic with delete failure still unwinds original panic", func(t *testing.T) {
+		var mergeHits, deleteHits atomic.Int32
+		srv := newAbortServer(t, true, &mergeHits, &deleteHits)
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = New(srv.URL, "k").Transaction(context.Background(), func(_ context.Context, _ *Tx) error {
+				panic("boom-panic-cleanup-fail")
+			})
+		}()
+		if recovered != "boom-panic-cleanup-fail" {
+			t.Fatalf("recovered = %v, want boom-panic-cleanup-fail", recovered)
+		}
+		if mergeHits.Load() != 0 || deleteHits.Load() != 1 {
+			t.Fatalf("after panic+cleanup failure merge=%d delete=%d, want 0 and 1", mergeHits.Load(), deleteHits.Load())
 		}
 	})
 }

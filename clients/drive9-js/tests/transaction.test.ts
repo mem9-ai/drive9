@@ -443,6 +443,146 @@ describe("Client.transaction", () => {
     expect(deleteHits).toBe(1);
   });
 
+  it("aborts presigned block PUT when tx.write overwrites an extent file without await", async () => {
+    let mergeHits = 0;
+    let deleteHits = 0;
+    let notifyPutStarted!: () => void;
+    const putStarted = new Promise<void>((resolve) => {
+      notifyPutStarted = resolve;
+    });
+    let notifyPutClosed!: () => void;
+    const putClosed = new Promise<void>((resolve) => {
+      notifyPutClosed = resolve;
+    });
+
+    const objSrv = await startServer((req, _res) => {
+      if (req.method === "PUT") {
+        notifyPutStarted();
+        req.on("close", () => {
+          notifyPutClosed();
+        });
+      }
+    });
+    activeServers.push(objSrv);
+
+    const viewPrefix = `/v1/views/${TEST_LAYER_ID}`;
+    const apiSrv = await startServer(async (req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (req.method === "POST" && u.pathname === "/v1/layers") {
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, state: "active" });
+        return;
+      }
+      if (req.method === "DELETE" && u.pathname === `/v1/layers/${TEST_LAYER_ID}`) {
+        deleteHits++;
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "reaping" });
+        return;
+      }
+      if (u.pathname.endsWith("/merge")) {
+        mergeHits++;
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "merged", applied_paths: 1 });
+        return;
+      }
+      if (req.method === "PUT" && u.pathname === `${viewPrefix}/v1/fs/sticky.bin`) {
+        await readBody(req);
+        sendJSON(res, 500, { error: "internal storage error" });
+        return;
+      }
+      if (req.method === "HEAD" && u.pathname === `${viewPrefix}/v1/fs/sticky.bin`) {
+        res.writeHead(200, {
+          "Content-Length": "4",
+          "X-Dat9-Revision": "3",
+          "X-Dat9-Content-Layout": "extent",
+        });
+        res.end();
+        return;
+      }
+      if (req.method === "POST" && u.pathname === `${viewPrefix}/v2/uploads/initiate`) {
+        await readBody(req);
+        sendJSON(res, 202, { upload_id: "up-ext-1", part_size: 4096, total_parts: 1 });
+        return;
+      }
+      if (req.method === "POST" && u.pathname === `${viewPrefix}/v2/uploads/up-ext-1/presign-batch`) {
+        await readBody(req);
+        sendJSON(res, 200, {
+          parts: [{ number: 1, url: `${objSrv.url}/block-1`, headers: { "x-test": "1" } }],
+        });
+        return;
+      }
+      if (req.method === "POST" && u.pathname === `${viewPrefix}/v2/uploads/up-ext-1/abort`) {
+        sendJSON(res, 200, { ok: true });
+        return;
+      }
+      res.writeHead(500);
+      res.end();
+    });
+    activeServers.push(apiSrv);
+
+    const client = new Client(apiSrv.url, "k");
+    await expect(
+      client.transaction(async (tx) => {
+        void tx.write("/sticky.bin", new Uint8Array([1, 2, 3, 4]));
+        await putStarted;
+      })
+    ).rejects.toThrow(TransactionPendingIOError);
+
+    await putClosed;
+    expect(mergeHits).toBe(0);
+    expect(deleteHits).toBe(1);
+  });
+
+  it("preserves outer abort reason when callback catches rejected tx call after signal abort", async () => {
+    let mergeHits = 0;
+    let deleteHits = 0;
+    const srv = await startServer((req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (req.method === "POST" && u.pathname === "/v1/layers") {
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, state: "active" });
+        return;
+      }
+      if (req.method === "DELETE" && u.pathname === `/v1/layers/${TEST_LAYER_ID}`) {
+        deleteHits++;
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "deleted" });
+        return;
+      }
+      if (u.pathname.endsWith("/merge")) {
+        mergeHits++;
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "merged", applied_paths: 0 });
+        return;
+      }
+      res.writeHead(500);
+      res.end();
+    });
+    activeServers.push(srv);
+
+    const client = new Client(srv.url, "k");
+    const ac = new AbortController();
+    const cancelReason = new Error("caller-canceled-mid-callback");
+    let leakedTx!: Transaction;
+
+    let caught: unknown;
+    try {
+      await client.transaction(
+        async (tx) => {
+          leakedTx = tx;
+          ac.abort(cancelReason);
+          await tx.write("/ignored.txt", new Uint8Array([1])).catch(() => {});
+          return "done";
+        },
+        { signal: ac.signal }
+      );
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBe(cancelReason);
+    expect(mergeHits).toBe(0);
+    expect(deleteHits).toBe(1);
+
+    for (let i = 0; i < 3; i++) {
+      await expect(leakedTx.write("/after.txt", new Uint8Array([1]))).rejects.toThrow(TransactionClosedError);
+    }
+  });
+
   it("classifies 409 MERGE_CONFLICT and ambiguous merge outcomes without retrying or deleting", async () => {
     let deleteHits = 0;
     const conflictSrv = await startServer((req, res) => {

@@ -366,6 +366,14 @@ export async function clientFetch(
   return scopedFetch(CLIENT_SCOPES.get(client), rewritten.url, rewritten.init);
 }
 
+export async function presignedFetch(
+  client: object | undefined,
+  urlStr: string,
+  init: RequestInit
+): Promise<Response> {
+  return scopedFetch(client ? CLIENT_SCOPES.get(client) : undefined, urlStr, init);
+}
+
 const ALLOWED_REDIRECT_HEADERS = new Set([
   "range",
   "if-range",
