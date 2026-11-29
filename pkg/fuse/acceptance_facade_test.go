@@ -596,6 +596,56 @@ func TestFacadeRejectsInvalidNamespaceNamesWithoutPollutingDrain(t *testing.T) {
 			}
 			_ = f.Unlink(nil, &gofuse.InHeader{NodeId: 1}, fgtNFC)
 
+			// FORGET of a replaced destination tombstone must NOT delete spelling
+			// records belonging to the new inode that replaced it via Rename-over.
+			var oldDstCreate, replSrcCreate gofuse.CreateOut
+			if st := f.Create(nil, &gofuse.CreateIn{
+				InHeader: gofuse.InHeader{NodeId: 1},
+				Flags:    uint32(syscall.O_CREAT | syscall.O_RDWR),
+				Mode:     0o644,
+			}, fgtNFC, &oldDstCreate); st != gofuse.OK {
+				t.Fatalf("Create oldDst %q: %v", fgtNFC, st)
+			}
+			_ = f.Flush(nil, &gofuse.FlushIn{InHeader: gofuse.InHeader{NodeId: oldDstCreate.NodeId}, Fh: oldDstCreate.Fh})
+			f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: oldDstCreate.NodeId}, Fh: oldDstCreate.Fh})
+			if st := f.Create(nil, &gofuse.CreateIn{
+				InHeader: gofuse.InHeader{NodeId: 1},
+				Flags:    uint32(syscall.O_CREAT | syscall.O_RDWR),
+				Mode:     0o644,
+			}, "fgt-repl-src.txt", &replSrcCreate); st != gofuse.OK {
+				t.Fatalf("Create fgt-repl-src.txt: %v", st)
+			}
+			_ = f.Flush(nil, &gofuse.FlushIn{InHeader: gofuse.InHeader{NodeId: replSrcCreate.NodeId}, Fh: replSrcCreate.Fh})
+			f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: replSrcCreate.NodeId}, Fh: replSrcCreate.Fh})
+
+			if st := f.Rename(nil, &gofuse.RenameIn{
+				InHeader: gofuse.InHeader{NodeId: 1},
+				Newdir:   1,
+			}, "fgt-repl-src.txt", fgtMix); st != gofuse.OK {
+				t.Fatalf("Rename over %q: %v", fgtMix, st)
+			}
+			// Forget the replaced destination inode (tombstone still carrying Path=/fgt-éé).
+			f.Forget(oldDstCreate.NodeId, 1)
+
+			tombInv := map[string]bool{}
+			f.onInvalidateEntry = func(pino uint64, invName string) {
+				if pino == 1 {
+					invalidatedMu.Lock()
+					tombInv[invName] = true
+					invalidatedMu.Unlock()
+				}
+			}
+			if st := f.Unlink(nil, &gofuse.InHeader{NodeId: 1}, fgtNFC); st != gofuse.OK {
+				t.Fatalf("Unlink replaced %q: %v", fgtNFC, st)
+			}
+			f.onInvalidateEntry = nil
+			invalidatedMu.Lock()
+			gotTombMix := tombInv[fgtMix]
+			invalidatedMu.Unlock()
+			if !gotTombMix {
+				t.Fatalf("FORGET of replaced tombstone inode wiped new inode's mixed spelling %q", fgtMix)
+			}
+
 			// Sentinel-based client.ErrInvalidPath classification must return EINVAL
 			// even when the invalid path text contains words like "not found".
 			_, invalidErr := client.New("http://127.0.0.1:1", "").StatCtx(context.Background(), `/not found\bad`)

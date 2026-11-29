@@ -3286,54 +3286,109 @@ func TestReviewEdgeCasesAndUploadCutConflictExcl(t *testing.T) {
 	})
 
 	t.Run("mark-unlinked-snapshot-respects-timeout-bound", func(t *testing.T) {
-		b := testbackend.NewBackend()
-		ts := httptest.NewServer(b)
-		t.Cleanup(ts.Close)
-		cl := client.New(ts.URL, "")
-		wb, err := New(Options{Policy: PolicyCloseSync, Client: cl})
-		if err != nil {
-			t.Fatal(err)
-		}
-		wb.unlinkSnapTimeout = 40 * time.Millisecond
-		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
-		terminal, err := core.New(cl, core.Options{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		ch, err := fs.NewChain(wb, terminal)
-		if err != nil {
-			t.Fatal(err)
-		}
+		for _, withStaging := range []bool{false, true} {
+			mode := "no-staging"
+			if withStaging {
+				mode = "with-staging"
+			}
+			t.Run(mode, func(t *testing.T) {
+				b := testbackend.NewBackend()
+				b.Seed("/stalled-read", []byte("KEEP-REMOTE"))
+				ts := httptest.NewServer(b)
+				t.Cleanup(ts.Close)
+				cl := client.New(ts.URL, "")
 
-		res, err := ch.Dispatch(ctx, &fs.Op{
-			Kind: fs.OpCreate, Path: "/stalled-read",
-			Flags: uint32(syscall.O_CREAT | syscall.O_RDWR), Mode: 0o644, HasMode: true,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		bh := res.Handle.(*bufferingHandle)
-		idleCh := make(chan struct{})
-		bh.mu.Lock()
-		bh.linkedReadCount = 1
-		bh.linkedReadsIdle = idleCh
-		bh.mu.Unlock()
+				opts := Options{Policy: PolicyCloseSync, Client: cl}
+				if withStaging {
+					wbcache, err := staging.NewWriteBackCache(t.TempDir())
+					if err != nil {
+						t.Fatal(err)
+					}
+					st, err := staging.NewStaging(t.TempDir())
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(st.Close)
+					opts = Options{
+						Policy:     PolicyWriteBack,
+						SyncMode:   "interactive",
+						Client:     cl,
+						WriteCache: wbcache,
+						Staging:    st,
+					}
+				}
+				wb, err := New(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wb.unlinkSnapTimeout = 40 * time.Millisecond
+				t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+				terminal, err := core.New(cl, core.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ch, err := fs.NewChain(wb, terminal)
+				if err != nil {
+					t.Fatal(err)
+				}
 
-		start := time.Now()
-		marked, serr := wb.markUnlinkedSnapshotCtx(ctx, "/stalled-read", false)
-		elapsed := time.Since(start)
-		if !errors.Is(serr, context.DeadlineExceeded) {
-			t.Fatalf("markUnlinkedSnapshotCtx err = %v, want DeadlineExceeded", serr)
+				res, err := ch.Dispatch(ctx, &fs.Op{
+					Kind: fs.OpCreate, Path: "/stalled-read", Flags: uint32(syscall.O_RDONLY),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				bh := res.Handle.(*bufferingHandle)
+				idleCh := make(chan struct{})
+				bh.mu.Lock()
+				bh.linkedReadCount = 1
+				bh.linkedReadsIdle = idleCh
+				bh.mu.Unlock()
+
+				// 1) Deferred-unlink path (MarkPathUnlinked) must propagate timeout
+				// and restore the handle instead of leaving it anonymous.
+				start := time.Now()
+				merr := wb.MarkPathUnlinked("/stalled-read")
+				elapsed := time.Since(start)
+				if !errors.Is(merr, context.DeadlineExceeded) {
+					t.Fatalf("MarkPathUnlinked err = %v, want DeadlineExceeded", merr)
+				}
+				if elapsed > 2*time.Second {
+					t.Fatalf("MarkPathUnlinked took %v, expected ~40ms bound", elapsed)
+				}
+				bh.mu.Lock()
+				if bh.unlinked || bh.unlinkSnap != nil {
+					bh.mu.Unlock()
+					t.Fatalf("handle left anonymous after failed MarkPathUnlinked: unlinked=%v unlinkSnap=%v", bh.unlinked, bh.unlinkSnap)
+				}
+				bh.mu.Unlock()
+
+				// 2) Direct Do(OpUnlink) must also abort before deleting the remote
+				// object and restore the handle so subsequent reads keep working.
+				_, uerr := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpUnlink, Path: "/stalled-read"})
+				if !errors.Is(uerr, context.DeadlineExceeded) {
+					t.Fatalf("OpUnlink err = %v, want DeadlineExceeded", uerr)
+				}
+				bh.mu.Lock()
+				if bh.unlinked || bh.unlinkSnap != nil {
+					bh.mu.Unlock()
+					t.Fatalf("handle left anonymous after failed OpUnlink: unlinked=%v unlinkSnap=%v", bh.unlinked, bh.unlinkSnap)
+				}
+				bh.linkedReadCount = 0
+				bh.linkedReadsIdle = nil
+				bh.mu.Unlock()
+				close(idleCh)
+
+				if n, ok := b.Node("/stalled-read"); !ok || string(n.Data) != "KEEP-REMOTE" {
+					t.Fatalf("remote object deleted despite failed unlink snapshot: ok=%v", ok)
+				}
+				rbuf := make([]byte, 16)
+				rn, rerr := res.Handle.Read(ctx, 0, rbuf)
+				if rerr != nil || string(rbuf[:rn]) != "KEEP-REMOTE" {
+					t.Fatalf("post-timeout Read = (%q, %v), want KEEP-REMOTE", string(rbuf[:rn]), rerr)
+				}
+				_ = res.Handle.Release(ctx)
+			})
 		}
-		if elapsed > 2*time.Second {
-			t.Fatalf("markUnlinkedSnapshotCtx took %v, expected ~40ms bound", elapsed)
-		}
-		restoreMarked(marked)
-		bh.mu.Lock()
-		bh.linkedReadCount = 0
-		bh.linkedReadsIdle = nil
-		bh.mu.Unlock()
-		close(idleCh)
-		_ = res.Handle.Release(ctx)
 	})
 }

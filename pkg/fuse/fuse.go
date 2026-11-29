@@ -192,7 +192,7 @@ type FS struct {
 	budget *membudget.Budget
 
 	unicodeSpellingsMu sync.Mutex
-	unicodeSpellings   map[unicodeSpellingKey]map[string]struct{}
+	unicodeSpellings   map[unicodeSpellingKey]map[string]uint64
 	// onInvalidateEntry is a test-only seam (like CommitQueue.testGate) set by
 	// acceptance_facade_test.go to observe kernel dentry invalidation calls
 	// without mounting a kernel FUSE server; nil in production.
@@ -4007,17 +4007,18 @@ func (f *FS) recordUnicodeSpelling(parentIno uint64, rawName, canonChild string)
 	if parentIno == 0 || rawName == "" || canonName == "" || canonName == "/" || canonName == "." || rawName == canonName {
 		return
 	}
+	childIno, _ := f.inodes.GetInode(canonChild)
 	key := unicodeSpellingKey{parentIno: parentIno, canonName: canonName}
 	f.unicodeSpellingsMu.Lock()
 	if f.unicodeSpellings == nil {
-		f.unicodeSpellings = make(map[unicodeSpellingKey]map[string]struct{})
+		f.unicodeSpellings = make(map[unicodeSpellingKey]map[string]uint64)
 	}
 	set := f.unicodeSpellings[key]
 	if set == nil {
-		set = make(map[string]struct{})
+		set = make(map[string]uint64)
 		f.unicodeSpellings[key] = set
 	}
-	set[rawName] = struct{}{}
+	set[rawName] = childIno
 	f.unicodeSpellingsMu.Unlock()
 }
 
@@ -4067,7 +4068,16 @@ func (f *FS) reclaimForgottenUnicodeSpellings(entry *InodeEntry) {
 		}
 		key := unicodeSpellingKey{parentIno: parentIno, canonName: pathpkg.Base(p)}
 		f.unicodeSpellingsMu.Lock()
-		delete(f.unicodeSpellings, key)
+		if set := f.unicodeSpellings[key]; set != nil {
+			for raw, ownerIno := range set {
+				if ownerIno == entry.Ino {
+					delete(set, raw)
+				}
+			}
+			if len(set) == 0 {
+				delete(f.unicodeSpellings, key)
+			}
+		}
 		f.unicodeSpellingsMu.Unlock()
 	}
 	reclaimPath(entry.Path)

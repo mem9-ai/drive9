@@ -1211,7 +1211,16 @@ func (w *Writeback) Stop(ctx context.Context) error {
 // then fail the unlink instead of acknowledging a deletion that a restart
 // would undo. The anonymous marking is rolled back on that path.
 func (w *Writeback) MarkPathUnlinked(p string) error {
-	marked, _ := w.markUnlinkedSnapshot(p, false)
+	hadUnlinkedShadow := w.unlinkedShadowServed(p)
+	marked, serr := w.markUnlinkedSnapshot(p, false)
+	if serr != nil {
+		restoreMarked(marked)
+		if !hadUnlinkedShadow && w.unlinkedShadowServed(p) {
+			w.dropUnlinkedShadow(p)
+		}
+		w.submitOrphanedCacheForRollback(p, false)
+		return serr
+	}
 	w.waitUploaderPath(p)
 	// The name is going away NOW (the facade invokes this before FS.Unlink
 	// replies OK): the pending overlays must stop answering lookups for it,
@@ -2247,18 +2256,6 @@ func (w *Writeback) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result,
 			}
 			return nil
 		}
-		w.markUnlinkedCtx(ctx, op.Path, under)
-		w.waitUploaderPath(op.Path)
-		if under && w.wbCache != nil {
-			for _, entry := range w.wbCache.ListByPrefix(prefix) {
-				w.waitUploaderPath(entry.Path)
-			}
-		}
-		rollback := func() {
-			w.markLinked(op.Path, under)
-			w.dropUnlinkedShadow(op.Path)
-			w.submitOrphanedCacheForRollback(op.Path, under)
-		}
 		var statErr error
 		invalidPath := false
 		if op.Path != "/" {
@@ -2269,6 +2266,39 @@ func (w *Writeback) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result,
 				invalidPath = true
 				statErr = fs.ErrNotFound
 			}
+		}
+		hadUnlinkedShadow := w.unlinkedShadowServed(op.Path)
+		var marked []*bufferingHandle
+		if invalidPath {
+			w.markUnlinked(op.Path, under)
+		} else {
+			var serr error
+			marked, serr = w.markUnlinkedSnapshotCtx(ctx, op.Path, under)
+			if serr != nil {
+				restoreMarked(marked)
+				if !hadUnlinkedShadow && w.unlinkedShadowServed(op.Path) {
+					w.dropUnlinkedShadow(op.Path)
+				}
+				w.submitOrphanedCacheForRollback(op.Path, under)
+				return fs.Result{}, mapErr(serr)
+			}
+		}
+		w.waitUploaderPath(op.Path)
+		if under && w.wbCache != nil {
+			for _, entry := range w.wbCache.ListByPrefix(prefix) {
+				w.waitUploaderPath(entry.Path)
+			}
+		}
+		rollback := func() {
+			if invalidPath {
+				w.markLinked(op.Path, under)
+			} else {
+				restoreMarked(marked)
+			}
+			if !hadUnlinkedShadow && w.unlinkedShadowServed(op.Path) {
+				w.dropUnlinkedShadow(op.Path)
+			}
+			w.submitOrphanedCacheForRollback(op.Path, under)
 		}
 		if !invalidPath {
 			_, statErr = w.opts.Client.StatCtx(ctx, w.remotePath(op.Path))
@@ -6340,22 +6370,12 @@ func (w *Writeback) withUnlinkSnapTimeout(ctx context.Context) (context.Context,
 }
 
 // markUnlinked makes every live writer of p (or, under, its subtree)
-// anonymous: the buffer keeps serving the fd, but commits are discarded
-// so Release cannot resurrect the path. Per-handle, so a re-created p stays
-// committable by its new writer (fh.Unlinked).
+// anonymous for local-only discard paths where no remote backing exists.
+// Namespace removal paths (MarkPathUnlinked, OpUnlink, OpRmdir, OpRename)
+// call markUnlinkedSnapshot / markUnlinkedSnapshotCtx directly so snapshot
+// errors abort and roll back before acknowledging removal.
 func (w *Writeback) markUnlinked(p string, under bool) {
-	w.markUnlinkedCtx(context.Background(), p, under)
-}
-
-func (w *Writeback) markUnlinkedCtx(ctx context.Context, p string, under bool) {
-	marked, err := w.markUnlinkedSnapshotCtx(ctx, p, under)
-	if err != nil {
-		for _, h := range marked {
-			h.mu.Lock()
-			h.unlinkSnap = nil
-			h.mu.Unlock()
-		}
-	}
+	_, _ = w.markUnlinkedSnapshotCtx(context.Background(), p, under)
 }
 
 // restoreMarked revives only the handles THIS operation marked: a previously
@@ -6456,18 +6476,30 @@ func (w *Writeback) markUnlinkedSnapshotCtx(ctx context.Context, p string, under
 			}
 		}
 	}
+	var snapInstalled []*bufferingHandle
+	var newShadowPaths []string
+	seenShadowPaths := make(map[string]struct{})
 	for _, ch := range clean {
 		if firstErr != nil {
 			break
 		}
+		hadShadow := w.unlinkedShadowServed(ch.path)
 		var err error
 		if w.opts.Staging != nil {
 			err = w.snapshotUnlinkedClean(snapCtx, ch)
 		} else {
 			err = w.snapshotUnlinkedImage(snapCtx, ch)
 		}
-		if err != nil && firstErr == nil {
+		if err != nil {
 			firstErr = err
+			break
+		}
+		snapInstalled = append(snapInstalled, ch)
+		if !hadShadow && w.unlinkedShadowServed(ch.path) {
+			if _, dup := seenShadowPaths[ch.path]; !dup {
+				seenShadowPaths[ch.path] = struct{}{}
+				newShadowPaths = append(newShadowPaths, ch.path)
+			}
 		}
 	}
 	for _, st := range otherSnapWaits {
@@ -6486,7 +6518,33 @@ func (w *Writeback) markUnlinkedSnapshotCtx(ctx context.Context, p string, under
 		}
 	}
 	batchSnap.err = firstErr
-	if firstErr == nil {
+	if firstErr != nil {
+		for _, ch := range snapInstalled {
+			ch.mu.Lock()
+			var pf *os.File
+			if ch.buf == nil && !ch.dirty {
+				pf = ch.pendingFile
+				ch.pendingFile = nil
+				ch.pendingFileSize = 0
+				ch.pendingImage = nil
+			}
+			ch.mu.Unlock()
+			if pf != nil {
+				_ = pf.Close()
+			}
+		}
+		for _, sp := range newShadowPaths {
+			w.dropUnlinkedShadow(sp)
+		}
+		for _, m := range marked {
+			m.mu.Lock()
+			if m.unlinkSnap == batchSnap {
+				m.unlinked = false
+				m.unlinkSnap = nil
+			}
+			m.mu.Unlock()
+		}
+	} else {
 		for _, m := range marked {
 			m.mu.Lock()
 			if m.unlinkSnap == batchSnap {
