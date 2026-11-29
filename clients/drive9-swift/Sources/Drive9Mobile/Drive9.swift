@@ -76,15 +76,72 @@ public final class Drive9Client: @unchecked Sendable {
         try await send(makeRequest(method: "GET", url: fsUrl(path))).data
     }
 
+    /// List a directory. The listing is complete: a server that bounds one
+    /// response refuses an over-large directory with 413, and this then walks the
+    /// pages with ?limit/?after. The first request stays the bare "?list=1", so a
+    /// server that predates paging answers it exactly as before.
     public func list(path: String) async throws -> [Drive9FileInfo] {
+        let first: (entries: [Drive9FileInfo], next: String)
+        do {
+            first = try await listPage(path: path, after: "", limit: 0)
+        } catch {
+            guard case let Drive9Exception.Drive9(_, statusCode, _, _) = error, statusCode == 413 else {
+                throw error
+            }
+            // The directory is above the server's single-response bound: walk it in
+            // pages instead of returning the refusal.
+            return try await listPages(path: path, start: "")
+        }
+        guard !first.next.isEmpty else { return first.entries }
+        return first.entries + (try await listPages(path: path, start: first.next))
+    }
+
+    /// Walk the pages of a directory from a cursor, rejecting a repeat. A refusal
+    /// here is the walk's own, so it is returned rather than restarting.
+    private func listPages(path: String, start: String) async throws -> [Drive9FileInfo] {
+        var entries: [Drive9FileInfo] = []
+        var seen: Set<String> = start.isEmpty ? [] : [start]
+        var after = start
+        while true {
+            let page = try await listPage(path: path, after: after, limit: drive9ListPageSize)
+            entries.append(contentsOf: page.entries)
+            if page.next.isEmpty { return entries }
+            guard seen.insert(page.next).inserted else {
+                throw Drive9Exception.Drive9(
+                    code: "other",
+                    statusCode: nil,
+                    detail: "list \(path): server repeated the cursor \"\(page.next)\"",
+                    serverRevision: nil
+                )
+            }
+            after = page.next
+        }
+    }
+
+    /// One listing request: the bare ?list=1, or one page with an optional cursor.
+    private func listPage(
+        path: String,
+        after: String,
+        limit: Int
+    ) async throws -> (entries: [Drive9FileInfo], next: String) {
         var components = URLComponents(url: fsUrl(path), resolvingAgainstBaseURL: false)!
-        components.queryItems = [URLQueryItem(name: "list", value: "1")]
+        // Build the query as percent-encoded text. URLQueryItem leaves "+" and ";"
+        // alone on Darwin, and the server's form decoding turns them into a space
+        // and a parameter separator, which would make a cursor naming a file such
+        // as "b+c.txt" come back as "b c.txt".
+        var query = "list=1"
+        if limit > 0 {
+            query += "&limit=\(limit)"
+            if !after.isEmpty {
+                query += "&after=" + drive9EncodeQueryValue(after)
+            }
+        }
+        components.percentEncodedQuery = query
         let response = try await send(makeRequest(method: "GET", url: components.url!))
         let root = try parseJson(response.data)
-        guard let object = root as? [String: Any], let entries = object["entries"] as? [[String: Any]] else {
-            return []
-        }
-        return entries.map { entry in
+        guard let object = root as? [String: Any] else { return ([], "") }
+        let next = object["next"] as? String ?? ""
+        let entries = (object["entries"] as? [[String: Any]] ?? []).map { entry in
             Drive9FileInfo(
                 name: entry["name"] as? String ?? "",
                 size: int64(entry["size"]) ?? 0,
@@ -92,6 +149,7 @@ public final class Drive9Client: @unchecked Sendable {
                 mtimeUnix: int64(entry["mtime"])
             )
         }
+        return (entries, next)
     }
 
     public func stat(path: String) async throws -> Drive9StatResult {
@@ -1195,6 +1253,11 @@ fileprivate struct RawResponse {
     var headers: [String: String]
 }
 
+/// Entries per page when the client has to walk a directory: the server's own
+/// single-response ceiling, so a large directory takes as few round trips as the
+/// server allows.
+private let drive9ListPageSize = 10_000
+
 public enum Drive9Exception: Error, Equatable, Hashable, LocalizedError, Sendable {
     case Drive9(code: String, statusCode: Int32?, detail: String, serverRevision: Int64?)
 
@@ -1476,4 +1539,20 @@ private extension String {
         }
         return value
     }
+}
+
+/// Percent-encodes a query value against the unreserved set RFC 3986 leaves
+/// literal. The result is assigned to `URLComponents.percentEncodedQuery`, so
+/// nothing re-encodes it a second time.
+private func drive9EncodeQueryValue(_ value: String) -> String {
+    let unreserved = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+    var encoded = ""
+    for byte in value.utf8 {
+        if byte < 0x80, unreserved.contains(Character(UnicodeScalar(byte))) {
+            encoded.append(Character(UnicodeScalar(byte)))
+        } else {
+            encoded += String(format: "%%%02X", byte)
+        }
+    }
+    return encoded
 }

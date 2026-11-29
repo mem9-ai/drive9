@@ -4,7 +4,25 @@ use crate::stream::StreamWriter;
 
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Entries per page when the client has to walk a directory: the server's own
+/// single-response ceiling, so a large directory takes as few round trips as the
+/// server allows.
+const LIST_PAGE_SIZE: usize = 10_000;
+
+/// One listing page: its entries and the cursor for the rest, empty when the
+/// response is complete.
+struct ListPage {
+    entries: Vec<FileInfo>,
+    next: String,
+}
+
+/// is_too_large reports whether err is the server's refusal of an unpaged listing
+/// whose directory is above its single-response bound.
+fn is_too_large(err: &Drive9Error) -> bool {
+    matches!(err, Drive9Error::Status { status_code: 413, .. })
+}
 
 const DEFAULT_SMALL_FILE_THRESHOLD: i64 = 50_000;
 
@@ -226,18 +244,76 @@ impl Client {
         Ok(resp.bytes().await?.to_vec())
     }
 
+    /// List a directory. The listing is complete: a server that bounds one
+    /// response refuses an over-large directory with 413, and this then walks the
+    /// pages with ?limit/?after. The first request stays the bare "?list=1", so a
+    /// server that predates paging answers it exactly as before.
     pub async fn list(&self, path: &str) -> Result<Vec<FileInfo>, Drive9Error> {
-        let resp = self
-            .http
-            .get(format!("{}?list=1", self.fs_url(path)))
-            .headers(self.auth_headers())
-            .send()
-            .await?;
+        let first = match self.list_page(path, "", 0).await {
+            Ok(page) => page,
+            // The directory is above the server's single-response bound: walk it in
+            // pages instead of returning the refusal.
+            Err(err) if is_too_large(&err) => return self.list_pages(path, "").await,
+            Err(err) => return Err(err),
+        };
+        let mut entries = first.entries;
+        if !first.next.is_empty() {
+            entries.extend(self.list_pages(path, &first.next).await?);
+        }
+        Ok(entries)
+    }
+
+    /// Walk the pages of a directory from a cursor, rejecting a repeat. A refusal
+    /// here is the walk's own, so it is returned rather than restarting.
+    async fn list_pages(&self, path: &str, start: &str) -> Result<Vec<FileInfo>, Drive9Error> {
+        let mut entries: Vec<FileInfo> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut after = start.to_string();
+        if !after.is_empty() {
+            seen.insert(after.clone());
+        }
+        loop {
+            let page = self.list_page(path, &after, LIST_PAGE_SIZE).await?;
+            entries.extend(page.entries);
+            if page.next.is_empty() {
+                return Ok(entries);
+            }
+            if !seen.insert(page.next.clone()) {
+                return Err(Drive9Error::Other(format!(
+                    "list {path}: server repeated the cursor {:?}",
+                    page.next
+                )));
+            }
+            after = page.next;
+        }
+    }
+
+    /// One listing request: the bare ?list=1, or one page with an optional cursor.
+    async fn list_page(
+        &self,
+        path: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<ListPage, Drive9Error> {
+        let mut url = format!("{}?list=1", self.fs_url(path));
+        if limit > 0 {
+            url.push_str(&format!("&limit={limit}"));
+            if !after.is_empty() {
+                url.push_str("&after=");
+                url.push_str(&urlencoding::encode(after));
+            }
+        }
+        let resp = self.http.get(url).headers(self.auth_headers()).send().await?;
         let resp = check_error(resp).await?;
         let result: serde_json::Value = resp.json().await?;
         let entries: Vec<FileInfo> =
             serde_json::from_value(result.get("entries").cloned().unwrap_or(json!([])))?;
-        Ok(entries)
+        let next = result
+            .get("next")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string();
+        Ok(ListPage { entries, next })
     }
 
     pub async fn stat(&self, path: &str) -> Result<StatResult, Drive9Error> {

@@ -768,3 +768,182 @@ def test_explicit_args_override_env_and_config():
                 client = Client("http://explicit.drive9.ai", "explicit-key")
     assert client.base_url == "http://explicit.drive9.ai"
     assert client.api_key == "explicit-key"
+
+
+@responses.activate
+def test_list_walks_pages_above_the_response_bound(client):
+    all_names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]
+
+    def first(request):
+        # The unpaged listing of a large directory is refused.
+        return (413, {}, json.dumps({"error": "directory has more entries than one response carries"}))
+
+    def paged(request):
+        query = request.url.split("?", 1)[1]
+        params = dict(part.split("=", 1) for part in query.split("&") if "=" in part)
+        assert params["limit"] == "10000"
+        after = params.get("after", "")
+        start = all_names.index(after) + 1 if after else 0
+        end = min(start + 2, len(all_names))
+        body = {"entries": [{"name": n, "size": 0, "isDir": False} for n in all_names[start:end]]}
+        if end < len(all_names):
+            body["next"] = all_names[end - 1]
+        return (200, {}, json.dumps(body))
+
+    responses.add_callback(responses.GET, f"{BASE_URL}/v1/fs/big/?list=1", callback=first)
+    responses.add_callback(responses.GET, f"{BASE_URL}/v1/fs/big/?list=1&limit=10000", callback=paged)
+    for name in all_names[:-1]:
+        responses.add_callback(
+            responses.GET,
+            f"{BASE_URL}/v1/fs/big/?list=1&limit=10000&after={name}",
+            callback=paged,
+        )
+
+    entries = client.list("/big/")
+    assert [e.name for e in entries] == all_names
+
+
+@responses.activate
+def test_list_follows_a_cursor_from_a_bare_response(client):
+    responses.add(
+        responses.GET,
+        f"{BASE_URL}/v1/fs/prefix/?list=1",
+        json={"entries": [{"name": "a", "size": 0, "isDir": False}], "next": "a"},
+        status=200,
+    )
+    responses.add(
+        responses.GET,
+        f"{BASE_URL}/v1/fs/prefix/?list=1&limit=10000&after=a",
+        json={"entries": [{"name": "b", "size": 0, "isDir": False}]},
+        status=200,
+    )
+    entries = client.list("/prefix/")
+    assert [e.name for e in entries] == ["a", "b"]
+
+
+@responses.activate
+def test_list_refuses_to_spin_on_a_repeated_cursor(client):
+    calls = []
+
+    def loop(request):
+        calls.append(request.url)
+        if len(calls) > 4:
+            return (500, {}, json.dumps({"error": "walk did not stop"}))
+        return (200, {}, json.dumps({"entries": [], "next": "a"}))
+
+    responses.add_callback(
+        responses.GET,
+        f"{BASE_URL}/v1/fs/loop/",
+        callback=loop,
+        content_type="application/json",
+    )
+    with pytest.raises(Drive9Error, match="repeated the cursor"):
+        client.list("/loop/")
+    # The bare request carries "a" and the page behind it carries "a" again.
+    assert len(calls) == 2
+
+
+@responses.activate
+def test_list_refuses_a_cursor_cycle(client):
+    # a -> b -> a: no step repeats its own predecessor, so only remembering
+    # every cursor accepted so far ends the walk.
+    calls = []
+
+    def cycle(request):
+        calls.append(request.url)
+        if len(calls) > 4:
+            return (500, {}, json.dumps({"error": "walk did not stop"}))
+        if "after=b" in request.url:
+            nxt = "a"
+        elif "after=a" in request.url:
+            nxt = "b"
+        else:
+            nxt = "a"
+        return (200, {}, json.dumps({"entries": [], "next": nxt}))
+
+    responses.add_callback(
+        responses.GET,
+        f"{BASE_URL}/v1/fs/cycle/",
+        callback=cycle,
+        content_type="application/json",
+    )
+    with pytest.raises(Drive9Error, match="repeated the cursor"):
+        client.list("/cycle/")
+    assert len(calls) == 3
+
+
+@responses.activate
+def test_list_stops_when_paged_request_is_refused(client):
+    # A server that refuses the paged request too ends the walk instead of being
+    # retried until the caller's deadline. The third answer is a 500 so a walk
+    # that keeps going after the second refusal fails here instead of hanging.
+    calls = []
+
+    def refuse(request):
+        calls.append(request.url)
+        if len(calls) > 2:
+            return (500, {}, json.dumps({"error": "the walk should have stopped"}))
+        return (
+            413,
+            {},
+            json.dumps({"error": "directory has more entries than one response carries"}),
+        )
+
+    responses.add_callback(
+        responses.GET,
+        f"{BASE_URL}/v1/fs/refused/",
+        callback=refuse,
+        content_type="application/json",
+    )
+    with pytest.raises(StatusError) as excinfo:
+        client.list("/refused/")
+    assert excinfo.value.status_code == 413
+    assert len(calls) == 2
+
+@responses.activate
+def test_list_does_not_restart_after_a_bare_cursor(client):
+    # A bare 200 can already carry a cursor; a refusal from the page behind it
+    # belongs to that walk and must not send it back to the first page.
+    calls = []
+
+    def escalated(request):
+        calls.append(request.url)
+        if "after=" not in request.url:
+            return (
+                200,
+                {},
+                json.dumps(
+                    {"entries": [{"name": "a.txt", "size": 0, "isDir": False}], "next": "a.txt"}
+                ),
+            )
+        return (413, {}, json.dumps({"error": "the page behind the cursor was refused"}))
+
+    responses.add_callback(
+        responses.GET,
+        f"{BASE_URL}/v1/fs/escalated/",
+        callback=escalated,
+        content_type="application/json",
+    )
+    with pytest.raises(StatusError) as excinfo:
+        client.list("/escalated/")
+    assert excinfo.value.status_code == 413
+    assert len(calls) == 2
+
+@responses.activate
+def test_list_retries_only_a_413(client):
+    calls = []
+
+    def absent(request):
+        calls.append(request.url)
+        return (404, {}, json.dumps({"error": "not found"}))
+
+    responses.add_callback(
+        responses.GET,
+        f"{BASE_URL}/v1/fs/missing/",
+        callback=absent,
+        content_type="application/json",
+    )
+    with pytest.raises(StatusError) as excinfo:
+        client.list("/missing/")
+    assert excinfo.value.status_code == 404
+    assert len(calls) == 1

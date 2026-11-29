@@ -161,6 +161,12 @@ import {
 } from "./runtime.js";
 
 const DEFAULT_SMALL_FILE_THRESHOLD = 50_000;
+/**
+ * Entries per page when the client has to walk a directory. It matches the
+ * server's own single-response ceiling, so a large directory takes as few round
+ * trips as the server allows.
+ */
+const LIST_PAGE_SIZE = 10000;
 const DEFAULT_SERVER = "https://api.drive9.ai";
 const DOWNLOAD_DIR_CONCURRENCY = 16;
 
@@ -463,31 +469,84 @@ export class Client {
     await appendStreamImpl(this, path, stream, size, options);
   }
 
+  /**
+   * List a directory. The listing is complete. A server that bounds one response
+   * refuses an over-large directory with 413, and this then walks the pages with
+   * ?limit/?after; the first request stays the bare "?list=1", so a server that
+   * predates paging answers it exactly as before. Under a layer view the gateway
+   * pages with ?cursor/?next_cursor instead, and that walk is followed too.
+   */
   async list(path: string): Promise<FileInfo[]> {
-    const out: FileInfo[] = [];
-    let cursor = "";
-    while (true) {
-      const suffix = cursor ? `?list=1&cursor=${encodeURIComponent(cursor)}` : "?list=1";
-      const resp = await clientFetch(this, `${this.fsUrl(path)}${suffix}`, { headers: this.authHeaders() });
-      await checkError(resp);
-      const body = (await resp.json()) as {
-        entries?: Array<{ name: string; size: number; isDir: boolean; mtime?: number; mode?: number; hasMode?: boolean }>;
-        next_cursor?: string;
-      };
-      for (const e of body.entries || []) {
-        out.push({
-          name: e.name,
-          size: e.size,
-          isDir: e.isDir,
-          mtime: e.mtime != null ? new Date(e.mtime * 1000) : undefined,
-          mode: e.mode,
-          hasMode: e.hasMode,
-        });
+    // The page size is fixed before the walk starts: 0 is the bare "?list=1"
+    // request every server understands, LIST_PAGE_SIZE is the retry a bounded
+    // server forces by refusing that request with 413.
+    //
+    // A 200 can already carry a cursor, which moves the bare walk onto pages. A
+    // refusal from there on belongs to that walk, and the retry below must not
+    // start it over from the first page.
+    let escalated = false;
+    const walk = async (pageSize: number): Promise<FileInfo[]> => {
+      const out: FileInfo[] = [];
+      let cursor = "";
+      let after = "";
+      let limit = pageSize;
+      // seen holds every cursor accepted so far: a server that cycles a->b->a
+      // never repeats its own previous cursor, so only the whole set tells a
+      // live walk from a spin.
+      const seen = new Set<string>();
+      for (;;) {
+        let query = "?list=1";
+        if (cursor) {
+          query += `&cursor=${encodeURIComponent(cursor)}`;
+        } else if (limit > 0) {
+          query += `&limit=${limit}`;
+          if (after) query += `&after=${encodeURIComponent(after)}`;
+        }
+        const resp = await clientFetch(this, `${this.fsUrl(path)}${query}`, { headers: this.authHeaders() });
+        await checkError(resp);
+        const body = (await resp.json()) as {
+          entries?: Array<{ name: string; size: number; isDir: boolean; mtime?: number; mode?: number; hasMode?: boolean }>;
+          next?: string;
+          next_cursor?: string;
+        };
+        for (const e of body.entries || []) {
+          out.push({
+            name: e.name,
+            size: e.size,
+            isDir: e.isDir,
+            mtime: e.mtime != null ? new Date(e.mtime * 1000) : undefined,
+            mode: e.mode,
+            hasMode: e.hasMode,
+          });
+        }
+        if (body.next_cursor) {
+          // The view walk uses its own cursor, and it spins the same way when the
+          // gateway replays one.
+          if (seen.has(body.next_cursor)) {
+            throw new Drive9Error(`list ${path}: server repeated the cursor ${JSON.stringify(body.next_cursor)}`);
+          }
+          seen.add(body.next_cursor);
+          cursor = body.next_cursor;
+          if (pageSize === 0) escalated = true;
+          continue;
+        }
+        if (!body.next) return out;
+        if (seen.has(body.next)) {
+          throw new Drive9Error(`list ${path}: server repeated the cursor ${JSON.stringify(body.next)}`);
+        }
+        seen.add(body.next);
+        after = body.next;
+        if (pageSize === 0) escalated = true;
+        limit = LIST_PAGE_SIZE;
       }
-      if (!body.next_cursor) break;
-      cursor = body.next_cursor;
+    };
+    try {
+      return await walk(0);
+    } catch (err) {
+      if (escalated || !(err instanceof StatusError) || err.statusCode !== 413) throw err;
     }
-    return out;
+    // The directory is above the server's single-response bound: walk it in pages.
+    return walk(LIST_PAGE_SIZE);
   }
 
   async batchStat(paths: string[]): Promise<BatchStatResult[]> {
