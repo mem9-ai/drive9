@@ -230,10 +230,11 @@ fn file_error_response(status: u16, message: &str, n: &Node) -> Response {
     resp
 }
 
-// extent_read_guard answers a read whose selected generation moved before its
-// bytes were assembled. The ETag includes the inode, so a delete plus same-size
+// read_guard answers a read whose selected generation moved before its bytes
+// were assembled — a shorter body, a longer one, or a same-size overwrite —
+// whatever the layout. The ETag includes the inode, so a delete plus same-size
 // recreate is rejected too, and a vanished file answers 404.
-pub(crate) fn extent_read_guard(
+pub(crate) fn read_guard(
     t: &TenantDb,
     p: &str,
     etag: &str,
@@ -274,7 +275,8 @@ fn resolve_range(
 }
 
 // read_file_bytes reads [start, end] of the file. An extent file only fetches
-// the blocks the window needs; a whole-object file is read once and sliced.
+// the blocks the window needs; a whole-object file is read once and sliced to
+// what it actually holds (a body can be shorter than its node's size).
 async fn read_file_bytes(
     state: Arc<AppState>,
     t: Arc<TenantDb>,
@@ -365,26 +367,19 @@ async fn fs_read(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
         Ok(d) => d,
         Err(r) => return r,
     };
-    // The node (and so the ETag, revision and extent length) was read before
-    // the mappings. A concurrent commit between those two store reads must not
-    // pair a newer body with this response's generation, so the extent read is
-    // only served while the node still carries the ETag it was assembled for.
-    if n.is_extent()
-        && let Err(r) = extent_read_guard(&t, &p, &etag, &n)
-    {
+    // The node (and so the ETag, revision and length) was read before the
+    // bytes. A concurrent commit between those two store reads must not pair a
+    // newer body with this response's generation, so the read is only served
+    // while the node still carries the ETag it was assembled for — whatever
+    // the layout: an extent block, a whole object, or inline bytes.
+    if let Err(r) = read_guard(&t, &p, &etag, &n) {
         return r;
     }
-    // A body shorter than the window the node describes is the same torn read
-    // for a whole-object file: the row and the stored bytes belong to
-    // different generations (a concurrent shrinking PUT), so it cannot be
-    // served under this ETag. The guard answers a node that moved or vanished;
-    // a node that still matches means storage disagrees with it, which is also
-    // not a representation.
+    // The guard answers a node that moved or vanished. A body whose length
+    // disagrees with the window that still-matching node describes means
+    // storage disagrees with the row, which is also not a representation.
     let expected = (end - start + 1).max(0);
     if data.len() as i64 != expected {
-        if let Err(r) = extent_read_guard(&t, &p, &etag, &n) {
-            return r;
-        }
         return file_error_response(409, "file changed while it was read", &n);
     }
     file_response(&n, start, end, size, window.is_some(), data)

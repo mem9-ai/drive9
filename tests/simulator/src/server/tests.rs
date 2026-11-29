@@ -1644,13 +1644,13 @@ fn extent_read_of_a_zero_byte_file_serves_no_bytes() {
 // guard_status reduces the guard's answer to the status the read would carry,
 // and reports whether the error response still names the generation.
 fn guard_status(t: &TenantDb, path: &str, etag: &str, n: &store::Node) -> Option<(u16, bool)> {
-    fs::extent_read_guard(t, path, etag, n)
+    fs::read_guard(t, path, etag, n)
         .err()
         .map(|resp| (resp.status().as_u16(), resp.headers().get("etag").is_some()))
 }
 
 #[test]
-fn extent_read_guard_answers_the_selected_generation() {
+fn read_guard_answers_the_selected_generation() {
     let (state, t, dir) = test_app("extent-pred", "tpred", "drive9_pred_key");
 
     // Every shape a read can race with, against one selected generation. The
