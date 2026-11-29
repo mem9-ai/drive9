@@ -244,3 +244,89 @@ func TestLayerRejectsAppendAndDescriptionsBeforeIO(t *testing.T) {
 	require.ErrorIs(t, sw.WritePart(ctx, 1, []byte("x")), viewprotocol.ErrUnsupportedInLayerView)
 	require.Zero(t, requests.Load())
 }
+
+// TestListViewWalkRejectsRepeatedCursor pins the layer-view arm against a
+// gateway that keeps handing back the same next_cursor, which would otherwise
+// walk forever.
+func TestListViewWalkRejectsRepeatedCursor(t *testing.T) {
+	const lid = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) > 5 {
+			t.Errorf("walk did not stop after %d requests", requests.Load())
+			w.WriteHeader(http.StatusTeapot)
+			return
+		}
+		if r.URL.Path != "/v1/views/"+lid+"/v1/fs/dir/" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"entries":     []FileInfo{{Name: "a.txt", Size: 1}},
+			"next_cursor": "cur-2",
+		})
+	}))
+	defer srv.Close()
+
+	c, err := New(srv.URL, "").WithView(ViewBinding{LayerID: lid, Fence: 3})
+	if err != nil {
+		t.Fatalf("WithView error = %v", err)
+	}
+
+	_, err = c.ListCtx(context.Background(), "/dir/")
+	if err == nil || !strings.Contains(err.Error(), "repeated the cursor") {
+		t.Fatalf("ListCtx error = %v, want a repeated-cursor error", err)
+	}
+}
+
+// TestListViewBoundIsPerResponse pins the layer-view bound: three pages that
+// each fit within MaxResponseBytes still complete when together they exceed it.
+func TestListViewBoundIsPerResponse(t *testing.T) {
+	const lid = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
+	pages := []string{
+		`{"entries":[{"name":"p1"}],"next_cursor":"c2"}`,
+		`{"entries":[{"name":"p2","size":1}],"next_cursor":"c3"}`,
+		`{"entries":[{"name":"p3"}]}`,
+	}
+	const bound = 64
+	total := 0
+	for _, page := range pages {
+		if len(page) > bound {
+			t.Fatalf("page %q is %d bytes, above the %d-byte bound", page, len(page), bound)
+		}
+		total += len(page)
+	}
+	if total <= bound {
+		t.Fatalf("pages total %d bytes, want above the bound", total)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch cursor := r.URL.Query().Get("cursor"); cursor {
+		case "":
+			_, _ = w.Write([]byte(pages[0]))
+		case "c2":
+			_, _ = w.Write([]byte(pages[1]))
+		case "c3":
+			_, _ = w.Write([]byte(pages[2]))
+		default:
+			t.Errorf("unexpected cursor %q", cursor)
+			http.Error(w, "unexpected cursor", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(srv.URL, "").WithView(ViewBinding{LayerID: lid, Fence: 3})
+	if err != nil {
+		t.Fatalf("WithView error = %v", err)
+	}
+
+	result, err := c.ListWithOptionsCtx(context.Background(), "/dir/", ListOptions{MaxResponseBytes: bound})
+	if err != nil {
+		t.Fatalf("ListWithOptionsCtx error = %v", err)
+	}
+	if len(result.Entries) != 3 {
+		t.Fatalf("entries = %+v, want all three pages", result.Entries)
+	}
+	if result.ResponseBytes != int64(total) {
+		t.Fatalf("ResponseBytes = %d, want %d", result.ResponseBytes, total)
+	}
+}
