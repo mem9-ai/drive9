@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/mem9-ai/drive9/pkg/pathutil"
 	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
 
@@ -21,6 +23,8 @@ const (
 	// MaxTransactionTTLSeconds bounds TransactionOptions.TTLSeconds (1h) so a
 	// managed transaction never pins a main snapshot indefinitely.
 	MaxTransactionTTLSeconds int64 = 3600
+	// MaxLayerBaseRootBytes bounds canonicalized TransactionOptions.BaseRootPath.
+	MaxLayerBaseRootBytes = 512
 
 	defaultTransactionCleanupTimeout = 15 * time.Second
 	maxTransactionControlBodyBytes   = 1 << 20
@@ -28,8 +32,8 @@ const (
 
 var (
 	// ErrNestedTransactionUnsupported is returned when Transaction is called on
-	// a view-bound Client.
-	ErrNestedTransactionUnsupported = errors.New("nested layer transactions are not supported; call Transaction on a main-bound client")
+	// a view-bound Client created via WithView.
+	ErrNestedTransactionUnsupported = errors.New("layer transactions require a main-bound client; view-bound clients are not supported")
 	// ErrTransactionClosed is returned when a Tx method is called after its
 	// Transaction callback has returned.
 	ErrTransactionClosed = errors.New("transaction is closed")
@@ -80,12 +84,13 @@ func IsTransactionOutcomeUnknown(err error) bool {
 // IsMergeConflict reports whether err wraps an HTTP 409 MERGE_CONFLICT StatusError.
 func IsMergeConflict(err error) bool {
 	var se *StatusError
-	return errors.As(err, &se) && se.StatusCode == http.StatusConflict && se.Code == "MERGE_CONFLICT"
+	return errors.As(err, &se) && se.StatusCode == http.StatusConflict && se.Code == viewprotocol.CodeMergeConflict
 }
 
 // Tx provides isolated file and directory operations inside Client.Transaction.
-// Staged mutations become visible on main together when the callback returns nil,
-// or are discarded when the callback returns an error or panics.
+// All Tx operations execute against the staging Layer view, honor the per-call
+// ctx alongside the transaction lifecycle, and return ErrTransactionClosed
+// after the Transaction callback returns.
 type Tx struct {
 	client   *Client
 	layerID  string
@@ -170,100 +175,122 @@ func execTxOp(tx *Tx, ctx context.Context, fn func(context.Context) error) error
 	return fn(opCtx)
 }
 
+// Read reads the full contents of path from the staging Layer view.
 func (tx *Tx) Read(ctx context.Context, path string) ([]byte, error) {
 	return withTxOp(tx, ctx, func(opCtx context.Context) ([]byte, error) { return tx.client.ReadCtx(opCtx, path) })
 }
 
+// ReadAt reads up to length bytes starting at offset from path in the staging Layer view.
 func (tx *Tx) ReadAt(ctx context.Context, path string, offset, length int64) ([]byte, error) {
 	return withTxOp(tx, ctx, func(opCtx context.Context) ([]byte, error) {
 		return tx.client.ReadAtCtx(opCtx, path, offset, length)
 	})
 }
 
+// Write stages a full-file write at path in the Layer view.
 func (tx *Tx) Write(ctx context.Context, path string, data []byte) error {
 	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.WriteCtx(opCtx, path, data) })
 }
 
+// WriteConditional stages a conditional write matching expectedRevision (-1 disables check, 0 requires create) and returns the staged revision.
 func (tx *Tx) WriteConditional(ctx context.Context, path string, data []byte, expectedRevision int64) (int64, error) {
 	return withTxOp(tx, ctx, func(opCtx context.Context) (int64, error) {
 		return tx.client.WriteCtxConditionalWithRevision(opCtx, path, data, expectedRevision)
 	})
 }
 
+// WriteWithTags stages a conditional write with file metadata tags in the Layer view.
 func (tx *Tx) WriteWithTags(ctx context.Context, path string, data []byte, expectedRevision int64, tags map[string]string) error {
 	return execTxOp(tx, ctx, func(opCtx context.Context) error {
 		return tx.client.WriteCtxConditionalWithTags(opCtx, path, data, expectedRevision, tags)
 	})
 }
 
+// CreateFile creates a new empty file at path in the Layer view and returns its staged revision.
 func (tx *Tx) CreateFile(ctx context.Context, path string) (int64, error) {
 	return withTxOp(tx, ctx, func(opCtx context.Context) (int64, error) { return tx.client.CreateFileCtx(opCtx, path) })
 }
 
+// Stat returns file or directory metadata for path in the Layer view.
 func (tx *Tx) Stat(ctx context.Context, path string) (*StatResult, error) {
 	return withTxOp(tx, ctx, func(opCtx context.Context) (*StatResult, error) { return tx.client.StatCtx(opCtx, path) })
 }
 
+// StatMetadata returns extended metadata and tags for path in the Layer view.
 func (tx *Tx) StatMetadata(ctx context.Context, path string) (*StatMetadataResult, error) {
 	return withTxOp(tx, ctx, func(opCtx context.Context) (*StatMetadataResult, error) {
 		return tx.client.StatMetadataCtx(opCtx, path)
 	})
 }
 
+// List returns directory entries under path in the Layer view.
 func (tx *Tx) List(ctx context.Context, path string) ([]FileInfo, error) {
 	return withTxOp(tx, ctx, func(opCtx context.Context) ([]FileInfo, error) { return tx.client.ListCtx(opCtx, path) })
 }
 
+// Mkdir creates a directory at path with mode 0755 in the Layer view.
 func (tx *Tx) Mkdir(ctx context.Context, path string) error {
 	return tx.MkdirMode(ctx, path, 0o755)
 }
 
+// MkdirMode creates a directory at path with explicit mode bits in the Layer view.
 func (tx *Tx) MkdirMode(ctx context.Context, path string, mode uint32) error {
 	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.MkdirCtx(opCtx, path, mode) })
 }
 
+// Rename moves oldPath to newPath within the Layer view.
 func (tx *Tx) Rename(ctx context.Context, oldPath, newPath string) error {
 	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.RenameCtx(opCtx, oldPath, newPath) })
 }
 
+// Copy copies srcPath to dstPath within the Layer view.
 func (tx *Tx) Copy(ctx context.Context, srcPath, dstPath string) error {
 	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.CopyCtx(opCtx, srcPath, dstPath) })
 }
 
+// Symlink stages a symbolic link at linkPath pointing to target in the Layer view.
 func (tx *Tx) Symlink(ctx context.Context, target, linkPath string) error {
 	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.SymlinkCtx(opCtx, target, linkPath) })
 }
 
+// Hardlink stages a hard link at dstPath referencing srcPath in the Layer view.
 func (tx *Tx) Hardlink(ctx context.Context, srcPath, dstPath string) error {
 	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.HardlinkCtx(opCtx, srcPath, dstPath) })
 }
 
+// Chmod updates POSIX permission bits on path in the Layer view.
 func (tx *Tx) Chmod(ctx context.Context, path string, mode uint32) error {
 	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.ChmodCtx(opCtx, path, mode) })
 }
 
+// Delete deletes a file or empty directory at path in the Layer view.
 func (tx *Tx) Delete(ctx context.Context, path string) error {
 	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.DeleteCtx(opCtx, path) })
 }
 
+// DeleteFile deletes a non-directory entry at path in the Layer view.
 func (tx *Tx) DeleteFile(ctx context.Context, path string) error {
 	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.DeleteFileCtx(opCtx, path) })
 }
 
+// DeleteDir deletes an empty directory at path in the Layer view.
 func (tx *Tx) DeleteDir(ctx context.Context, path string) error {
 	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.DeleteDirCtx(opCtx, path) })
 }
 
+// RemoveAll recursively deletes path and all descendants in the Layer view.
 func (tx *Tx) RemoveAll(ctx context.Context, path string) error {
 	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.RemoveAllCtx(opCtx, path) })
 }
 
+// BatchStat fetches metadata for multiple paths in one Layer view request.
 func (tx *Tx) BatchStat(ctx context.Context, paths []string) ([]BatchStatResult, error) {
 	return withTxOp(tx, ctx, func(opCtx context.Context) ([]BatchStatResult, error) {
 		return tx.client.BatchStatCtx(opCtx, paths)
 	})
 }
 
+// BatchReadSmall reads multiple small files up to maxBytes each in one Layer view request.
 func (tx *Tx) BatchReadSmall(ctx context.Context, paths []string, maxBytes int64) ([]BatchReadSmallResult, error) {
 	return withTxOp(tx, ctx, func(opCtx context.Context) ([]BatchReadSmallResult, error) {
 		return tx.client.BatchReadSmallCtx(opCtx, paths, maxBytes)
@@ -285,18 +312,28 @@ func (tx *Tx) BatchWrite(ctx context.Context, items []BatchWriteItem) ([]BatchWr
 // before running fn with 503 LAYER_CREATE_DISABLED).
 //
 // Transaction checks write-set conflicts on modified paths and required parent
-// directories (IsMergeConflict); it is not a serializable database transaction
-// and does not roll back external side effects or writes made on an outer
-// main-bound Client. Avoid holding a Transaction open across slow external
-// calls.
+// directories (IsMergeConflict), and rejects transactions exceeding the
+// server's single-transaction merge budget before commit (413 MERGE_TOO_LARGE;
+// split oversized batches rather than retrying unchanged). It is not a
+// serializable database transaction and does not roll back external side
+// effects or writes made on an outer main-bound Client. Starting another
+// Transaction on an outer main-bound Client inside fn is not part of the outer
+// transaction: it creates an independent Layer off main that commits or aborts
+// on its own.
+//
+// TTLSeconds (default 300s, max 3600s) bounds the entire transaction lifetime
+// from Layer creation through merge; if fn outlives TTLSeconds, later
+// operations or merge fail with 404 LAYER_NOT_FOUND. Pass a ctx deadline to
+// bound CreateLayer and MergeLayer control requests, and avoid holding a
+// Transaction open across slow external calls.
 //
 // When fn returns an error, leaves operations in flight, or fails with a
 // definite pre-commit rejection, staged changes are discarded via DeleteLayer
 // and any cleanup failure is joined via errors.Join. When fn panics,
-// DeleteLayer runs best-effort (bounded on the server by TTLSeconds if cleanup
-// also fails) so the original panic unwinds unaltered. Use
-// IsTransactionOutcomeUnknown to detect ambiguous commit failures that must not
-// be retried blindly.
+// DeleteLayer runs best-effort so the original panic unwinds unaltered; if
+// cleanup also fails during a panic, the leaked Layer is reaped once TTLSeconds
+// expires on the server. Use IsTransactionOutcomeUnknown to detect ambiguous
+// commit failures that must not be retried blindly.
 func (c *Client) Transaction(ctx context.Context, fn func(ctx context.Context, tx *Tx) error) error {
 	return c.TransactionWithOptions(ctx, TransactionOptions{}, fn)
 }
@@ -322,6 +359,9 @@ func (c *Client) TransactionWithOptions(
 	if _, err := parseCanonicalBaseOrigin(c.baseURL); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidViewRequest, err)
 	}
+	if err := validateTransactionBaseRootPath(opts.BaseRootPath); err != nil {
+		return err
+	}
 
 	ttlSeconds := opts.TTLSeconds
 	if ttlSeconds == 0 {
@@ -343,6 +383,9 @@ func (c *Client) TransactionWithOptions(
 	})
 	if err != nil {
 		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return joinCleanupError(err, layer.LayerID, c.cleanupTransactionLayer(layer.LayerID))
 	}
 
 	viewClient, err := c.WithView(ViewBinding{LayerID: layer.LayerID})
@@ -381,6 +424,27 @@ func (c *Client) TransactionWithOptions(
 	}
 
 	return c.mergeTransactionLayer(ctx, layer.LayerID)
+}
+
+func validateTransactionBaseRootPath(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "/" {
+		return nil
+	}
+	if err := validateFSPath(trimmed); err != nil {
+		return fmt.Errorf("%w: invalid base_root_path: %v", ErrInvalidViewRequest, err)
+	}
+	dir, err := pathutil.CanonicalizeDir(trimmed)
+	if err != nil {
+		return fmt.Errorf("%w: invalid base_root_path %q: %v", ErrInvalidViewRequest, raw, err)
+	}
+	if dir != "/" {
+		dir = strings.TrimSuffix(dir, "/")
+	}
+	if len(dir) > MaxLayerBaseRootBytes {
+		return fmt.Errorf("%w: base_root_path exceeds %d bytes", ErrInvalidViewRequest, MaxLayerBaseRootBytes)
+	}
+	return nil
 }
 
 func joinCleanupError(cause error, layerID string, cleanupErr error) error {
@@ -461,12 +525,18 @@ func (c *Client) mergeTransactionLayer(ctx context.Context, layerID string) erro
 				Cause:   fmt.Errorf("merge layer HTTP 200 invalid JSON: %w", err),
 			}
 		}
+		// tidbcloud/fs LayerMergeResult.AppliedPaths has no omitempty and always emits >= 0.
 		if wire.LayerID == nil || *wire.LayerID != layerID ||
 			wire.Status == nil || *wire.Status != "merged" ||
 			wire.AppliedPaths == nil || *wire.AppliedPaths < 0 {
 			return &TransactionOutcomeUnknownError{
 				LayerID: layerID,
-				Cause:   fmt.Errorf("merge layer HTTP 200 unexpected payload: %s", string(body)),
+				Cause: fmt.Errorf(
+					"merge layer HTTP 200 unexpected payload: layer_id=%s status=%s applied_paths=%s",
+					formatOptionalString(wire.LayerID),
+					formatOptionalString(wire.Status),
+					formatOptionalInt(wire.AppliedPaths),
+				),
 			}
 		}
 		return nil
@@ -483,18 +553,40 @@ func (c *Client) mergeTransactionLayer(ctx context.Context, layerID string) erro
 		}
 	}
 
+	if resp.StatusCode < 400 {
+		return &TransactionOutcomeUnknownError{
+			LayerID: layerID,
+			Cause:   fmt.Errorf("merge layer: unexpected HTTP status %d", resp.StatusCode),
+		}
+	}
+
 	se := statusErrorFromBytes(resp.StatusCode, body)
 	if isDefiniteMergeAbort(resp.StatusCode, se.Code) {
 		return joinCleanupError(se, layerID, c.cleanupTransactionLayer(layerID))
 	}
 
-	var cause error = se
-	if resp.StatusCode < 400 {
-		cause = fmt.Errorf("merge layer: unexpected HTTP status %d", resp.StatusCode)
-	}
-	return &TransactionOutcomeUnknownError{LayerID: layerID, Cause: cause}
+	return &TransactionOutcomeUnknownError{LayerID: layerID, Cause: se}
 }
 
+func formatOptionalString(v *string) string {
+	if v == nil {
+		return "null"
+	}
+	return fmt.Sprintf("%q", *v)
+}
+
+func formatOptionalInt(v *int) string {
+	if v == nil {
+		return "null"
+	}
+	return fmt.Sprintf("%d", *v)
+}
+
+// isUnconditionalPreCommitStatus encodes the server merge safety contract
+// (tidbcloud/fs handleFSLayerMerge + layer_errors.go): POST /v1/layers/{id}/merge
+// commits atomically in one transaction, and every status below — including all
+// 409 conflict codes and 413 MERGE_TOO_LARGE — rolls back before commit, making
+// DeleteLayer safe. Never widen this set to 5xx or 408.
 func isUnconditionalPreCommitStatus(status int) bool {
 	switch status {
 	case http.StatusBadRequest,
@@ -517,7 +609,7 @@ func isDefiniteMergeAbort(status int, code string) bool {
 	if isUnconditionalPreCommitStatus(status) {
 		return true
 	}
-	return status == http.StatusNotFound && code == "LAYER_NOT_FOUND"
+	return status == http.StatusNotFound && code == viewprotocol.CodeLayerNotFound
 }
 
 func (c *Client) cleanupTransactionLayer(layerID string) error {
@@ -550,12 +642,12 @@ func (c *Client) cleanupTransactionLayer(layerID string) error {
 		return nil
 	}
 
-	se := statusErrorFromBytes(resp.StatusCode, body)
-	if resp.StatusCode == http.StatusNotFound && se.Code == "LAYER_NOT_FOUND" {
-		return nil
-	}
 	if resp.StatusCode < 400 {
 		return fmt.Errorf("delete layer %s: unexpected HTTP status %d", layerID, resp.StatusCode)
+	}
+	se := statusErrorFromBytes(resp.StatusCode, body)
+	if resp.StatusCode == http.StatusNotFound && se.Code == viewprotocol.CodeLayerNotFound {
+		return nil
 	}
 	return se
 }

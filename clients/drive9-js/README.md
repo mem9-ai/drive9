@@ -320,7 +320,9 @@ try {
 }
 ```
 
-- `client.transaction` checks write-set conflicts on modified paths and required parent directories (`409 MERGE_CONFLICT`); it is not a serializable database transaction (read-only paths are not locked) and does not roll back external side effects or writes made through an outer `main` `Client`.
+- `client.transaction` checks write-set conflicts on modified paths and required parent directories (`409 MERGE_CONFLICT`); it is not a serializable database transaction (read-only paths are not locked) and does not roll back external side effects or writes made through an outer `main` `Client`. Starting another `client.transaction` on an outer `main` `Client` inside `fn` is not part of the outer transaction: it creates an independent Layer off `main` that commits or aborts on its own.
+- Transactions exceeding the server's single-transaction merge budget are rejected before commit with `413 MERGE_TOO_LARGE`; split oversized batches instead of retrying unchanged.
+- `ttlSeconds` (default `300`, max `3600`) bounds the entire transaction lifetime from Layer creation through merge; if `fn` outlives `ttlSeconds`, later operations or merge fail with `404 LAYER_NOT_FOUND`. Pass `signal` (for example `AbortSignal.timeout(...)`) to bound control requests; individual `tx` operations share the transaction's `signal` rather than taking per-operation signals.
 - Await every `tx` call before returning from `fn`. Returning while an operation is still running aborts with `TransactionPendingIOError`.
 - `tx.batchWrite` reports per-item failures on each `BatchWriteResult` (`item.status >= 400`). Check each item and throw inside `fn` when every item must succeed.
 - Prepare payloads outside `client.transaction` instead of holding it open across slow external calls. For streaming uploads, mount leases, or keeping conflicted Layers alive for inspection, use `createLayer`, `withView`, and `mergeLayer` directly.

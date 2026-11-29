@@ -119,8 +119,50 @@ export interface ClientRequestScope {
 
 const CLIENT_SCOPES = new WeakMap<object, ClientRequestScope>();
 
+// Binds an abort/close scope to a view-cloned Client. CRUD/stat/list/batch use
+// clientFetch, and extent/redirect/read-plan calls use presignedFetch; if
+// future Transaction methods expose stream.ts, patch.ts, append.ts, or
+// transfer.ts multipart PUTs, wire their bare fetch calls through presignedFetch.
 export function setClientRequestScope(client: object, scope: ClientRequestScope): void {
   CLIENT_SCOPES.set(client, scope);
+}
+
+function scopeAbortReason(scope: ClientRequestScope): unknown {
+  if (scope.isClosed()) {
+    return scope.createClosedError();
+  }
+  return scope.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+export function throwIfClientScopeAborted(client: object | undefined): void {
+  const scope = client ? CLIENT_SCOPES.get(client) : undefined;
+  if (!scope) {
+    return;
+  }
+  if (scope.isClosed() || scope.signal.aborted) {
+    throw scopeAbortReason(scope);
+  }
+}
+
+export function scopedSleep(client: object | undefined, ms: number): Promise<void> {
+  const scope = client ? CLIENT_SCOPES.get(client) : undefined;
+  if (!scope) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  if (scope.isClosed() || scope.signal.aborted) {
+    return Promise.reject(scopeAbortReason(scope));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(scopeAbortReason(scope));
+    };
+    const timer = setTimeout(() => {
+      scope.signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    scope.signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export function setClientViewBinding(client: object, binding: NormalizedViewBinding): void {
@@ -337,9 +379,18 @@ async function scopedFetch(
   if (!init.signal || init.signal === scope.signal) {
     return fetch(url, { ...init, signal: scope.signal });
   }
+  if (typeof AbortSignal.any === "function") {
+    return fetch(url, { ...init, signal: AbortSignal.any([scope.signal, init.signal]) });
+  }
   const merged = new AbortController();
-  const onScopeAbort = () => merged.abort(scope.signal.reason);
-  const onInitAbort = () => merged.abort(init.signal!.reason);
+  const onScopeAbort = () => {
+    init.signal!.removeEventListener("abort", onInitAbort);
+    merged.abort(scope.signal.reason);
+  };
+  const onInitAbort = () => {
+    scope.signal.removeEventListener("abort", onScopeAbort);
+    merged.abort(init.signal!.reason);
+  };
   if (scope.signal.aborted) {
     onScopeAbort();
   } else if (init.signal.aborted) {
@@ -350,9 +401,10 @@ async function scopedFetch(
   }
   try {
     return await fetch(url, { ...init, signal: merged.signal });
-  } finally {
+  } catch (err) {
     scope.signal.removeEventListener("abort", onScopeAbort);
     init.signal.removeEventListener("abort", onInitAbort);
+    throw err;
   }
 }
 

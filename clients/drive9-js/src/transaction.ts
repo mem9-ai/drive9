@@ -24,10 +24,16 @@ import {
 
 export const DefaultTransactionTTLSeconds = 300;
 export const MaxTransactionTTLSeconds = 3600;
+export const MaxLayerBaseRootBytes = 512;
 
 const DEFAULT_CLEANUP_TIMEOUT_MS = 15_000;
 const MAX_CONTROL_BODY_BYTES = 1 << 20;
+const WINDOWS_DRIVE_SEGMENT_RE = /(?:^|\/)[A-Za-z]:[\\/]/;
 
+// Server invariant (tidbcloud/fs handleFSLayerMerge + layer_errors.go):
+// POST /v1/layers/{id}/merge applies atomically in one database transaction.
+// Every status below — including all 409 conflict codes and 413 MERGE_TOO_LARGE —
+// is rejected before commit, so DeleteLayer is safe. Never add 5xx or 408 here.
 const UNCONDITIONAL_PRECOMMIT_STATUSES = new Set([
   400,
   401,
@@ -40,6 +46,8 @@ const UNCONDITIONAL_PRECOMMIT_STATUSES = new Set([
   422,
   429,
 ]);
+
+export type TransactionWriteOptions = Omit<WriteOptions, "description">;
 
 export interface TransactionOptions {
   baseRootPath?: string;
@@ -54,8 +62,8 @@ export interface Transaction {
   readonly layerId: string;
   read(path: string): Promise<Uint8Array>;
   readAt(path: string, offset: number, length: number): Promise<Uint8Array>;
-  write(path: string, data: Uint8Array, options?: number | WriteOptions): Promise<void>;
-  writeWithRevision(path: string, data: Uint8Array, options?: number | WriteOptions): Promise<number>;
+  write(path: string, data: Uint8Array, options?: number | TransactionWriteOptions): Promise<void>;
+  writeWithRevision(path: string, data: Uint8Array, options?: number | TransactionWriteOptions): Promise<number>;
   createFile(path: string): Promise<number>;
   stat(path: string): Promise<StatResult>;
   statMetadata(path: string): Promise<StatMetadataResult>;
@@ -100,8 +108,32 @@ export class TransactionOutcomeUnknownError extends Drive9Error {
   }
 }
 
-export function isTransactionOutcomeUnknown(err: unknown): err is TransactionOutcomeUnknownError {
-  return err instanceof TransactionOutcomeUnknownError;
+export function asTransactionOutcomeUnknown(err: unknown): TransactionOutcomeUnknownError | undefined {
+  const seen = new Set<unknown>();
+  const stack: unknown[] = [err];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== "object" || seen.has(cur)) {
+      continue;
+    }
+    seen.add(cur);
+    if (cur instanceof TransactionOutcomeUnknownError) {
+      return cur;
+    }
+    if (cur instanceof AggregateError) {
+      for (const item of cur.errors) {
+        stack.push(item);
+      }
+    }
+    if ("cause" in cur && cur.cause !== undefined) {
+      stack.push(cur.cause);
+    }
+  }
+  return undefined;
+}
+
+export function isTransactionOutcomeUnknown(err: unknown): boolean {
+  return asTransactionOutcomeUnknown(err) !== undefined;
 }
 
 export function isMergeConflict(err: unknown): boolean {
@@ -134,6 +166,65 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 
 function isRedirectStatus(status: number): boolean {
   return status >= 300 && status < 400;
+}
+
+function isRedirectResponse(resp: Response): boolean {
+  return resp.type === "opaqueredirect" || isRedirectStatus(resp.status);
+}
+
+function validateTransactionBaseRootPath(raw: unknown): void {
+  if (raw === undefined) {
+    return;
+  }
+  if (typeof raw !== "string") {
+    throw new InvalidLayerViewRequestError("baseRootPath must be a string");
+  }
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed === "/") {
+    return;
+  }
+  if (/[\uD800-\uDFFF]/.test(trimmed)) {
+    throw new InvalidLayerViewRequestError(`invalid baseRootPath ${JSON.stringify(raw)}: invalid UTF-16 surrogate`);
+  }
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code === 0x00) {
+      throw new InvalidLayerViewRequestError(`invalid baseRootPath ${JSON.stringify(raw)}: path contains NUL character`);
+    }
+    if (code >= 0x01 && code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) {
+      throw new InvalidLayerViewRequestError(
+        `invalid baseRootPath ${JSON.stringify(raw)}: path contains control character 0x${code.toString(16).padStart(2, "0")}`
+      );
+    }
+  }
+  if (WINDOWS_DRIVE_SEGMENT_RE.test(trimmed)) {
+    throw new InvalidLayerViewRequestError(
+      `invalid baseRootPath ${JSON.stringify(raw)}: drive9 paths are absolute POSIX paths with no Windows drive letter`
+    );
+  }
+  if (trimmed.includes("\\")) {
+    throw new InvalidLayerViewRequestError(
+      `invalid baseRootPath ${JSON.stringify(raw)}: drive9 paths use forward slashes`
+    );
+  }
+  const withSlash = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  const rawSegments = withSlash.replace(/^\/+|\/+$/g, "").split("/");
+  const cleanSegments: string[] = [];
+  for (const seg of rawSegments) {
+    if (seg === "") continue;
+    if (seg === "." || seg === "..") {
+      throw new InvalidLayerViewRequestError(
+        `invalid baseRootPath ${JSON.stringify(raw)}: path contains ${JSON.stringify(seg)} segment`
+      );
+    }
+    cleanSegments.push(seg);
+  }
+  const canon = cleanSegments.length === 0 ? "/" : `/${cleanSegments.join("/")}`.normalize("NFC");
+  if (Buffer.byteLength(canon, "utf8") > MaxLayerBaseRootBytes) {
+    throw new InvalidLayerViewRequestError(
+      `invalid baseRootPath ${JSON.stringify(raw)}: exceeds ${MaxLayerBaseRootBytes} bytes`
+    );
+  }
 }
 
 function abortReasonOf(signal: AbortSignal): unknown {
@@ -218,7 +309,7 @@ async function createTransactionLayer(
     signal,
   });
 
-  if (isRedirectStatus(resp.status)) {
+  if (isRedirectResponse(resp)) {
     void resp.body?.cancel().catch(() => {});
     throw new Drive9Error(`create layer: unexpected HTTP redirect ${resp.status}`);
   }
@@ -248,7 +339,7 @@ async function cleanupTransactionLayer(client: Client, layerId: string): Promise
       redirect: "manual",
       signal: AbortSignal.timeout(DEFAULT_CLEANUP_TIMEOUT_MS),
     });
-    if (isRedirectStatus(resp.status)) {
+    if (isRedirectResponse(resp)) {
       void resp.body?.cancel().catch(() => {});
       return new Drive9Error(`delete layer ${layerId}: unexpected HTTP redirect ${resp.status}`);
     }
@@ -262,12 +353,12 @@ async function cleanupTransactionLayer(client: Client, layerId: string): Promise
       }
       return undefined;
     }
+    if (resp.status < 400) {
+      return new Drive9Error(`delete layer ${layerId}: unexpected HTTP status ${resp.status}`);
+    }
     const statusErr = await statusErrorFromText(resp.status, rawText);
     if (resp.status === 404 && statusErr.code === "LAYER_NOT_FOUND") {
       return undefined;
-    }
-    if (resp.status < 400) {
-      return new Drive9Error(`delete layer ${layerId}: unexpected HTTP status ${resp.status}`);
     }
     return statusErr;
   } catch (err) {
@@ -385,10 +476,11 @@ export async function runTransactionImpl<T = void>(
   }
   if (hasActiveLayerView(client)) {
     throw new InvalidLayerViewRequestError(
-      "nested layer transactions are not supported; call transaction on a main-bound client"
+      "layer transactions require a main-bound client; view-bound clients are not supported"
     );
   }
   parseCanonicalBaseOrigin(client.baseUrl);
+  validateTransactionBaseRootPath(options?.baseRootPath);
 
   const ttlSeconds = options?.ttlSeconds === undefined ? DefaultTransactionTTLSeconds : options.ttlSeconds;
   if (
@@ -418,6 +510,10 @@ export async function runTransactionImpl<T = void>(
     options?.signal
   );
   const layerId = layer.layer_id;
+
+  if (options?.signal?.aborted) {
+    throwWithCleanupError(abortReasonOf(options.signal), layerId, await cleanupTransactionLayer(client, layerId));
+  }
 
   let viewClient: Client;
   try {
@@ -466,7 +562,7 @@ export async function runTransactionImpl<T = void>(
     throw new TransactionOutcomeUnknownError(layerId, err);
   }
 
-  if (isRedirectStatus(mergeResp.status)) {
+  if (isRedirectResponse(mergeResp)) {
     void mergeResp.body?.cancel().catch(() => {});
     throw new TransactionOutcomeUnknownError(
       layerId,
@@ -492,6 +588,7 @@ export async function runTransactionImpl<T = void>(
     } catch (err) {
       throw new TransactionOutcomeUnknownError(layerId, err);
     }
+    // tidbcloud/fs LayerMergeResult.AppliedPaths has no omitempty and always emits >= 0.
     if (
       parsed.layer_id !== layerId ||
       parsed.status !== "merged" ||
@@ -509,14 +606,17 @@ export async function runTransactionImpl<T = void>(
     return value;
   }
 
+  if (mergeResp.status < 400) {
+    throw new TransactionOutcomeUnknownError(
+      layerId,
+      new Drive9Error(`merge layer: unexpected HTTP status ${mergeResp.status}`)
+    );
+  }
+
   const statusErr = await statusErrorFromText(mergeResp.status, rawMergeBody);
   if (isDefiniteMergeAbort(mergeResp.status, statusErr.code)) {
     throwWithCleanupError(statusErr, layerId, await cleanupTransactionLayer(client, layerId));
   }
 
-  const unknownCause =
-    mergeResp.status < 400
-      ? new Drive9Error(`merge layer: unexpected HTTP status ${mergeResp.status}`)
-      : statusErr;
-  throw new TransactionOutcomeUnknownError(layerId, unknownCause);
+  throw new TransactionOutcomeUnknownError(layerId, statusErr);
 }

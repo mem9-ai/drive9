@@ -6,15 +6,18 @@ import {
   Client,
   DefaultTransactionTTLSeconds,
   InvalidLayerViewRequestError,
+  MaxLayerBaseRootBytes,
   MaxTransactionTTLSeconds,
   StatusError,
   TransactionClosedError,
   TransactionOutcomeUnknownError,
   TransactionPendingIOError,
+  asTransactionOutcomeUnknown,
   isMergeConflict,
   isTransactionOutcomeUnknown,
   type Transaction,
 } from "../src/index.js";
+import { presignedFetch } from "../src/view.js";
 
 const TEST_LAYER_ID = "layer_01j8z6kh2w9x4p7r3t5v8y0b2d";
 
@@ -694,5 +697,271 @@ describe("Client.transaction", () => {
       expect(mergeCount, tc.name).toBe(1);
       expect(delCount, tc.name).toBe(0);
     }
+  });
+
+  it("aborts tx.removeAll 503 Retry-After backoff immediately on signal abort and on pending-IO seal", async () => {
+    let deleteLayerHits = 0;
+    let mergeHits = 0;
+    let removeAllStartedResolve: (() => void) | undefined;
+    const removeAllStarted = new Promise<void>((resolve) => {
+      removeAllStartedResolve = resolve;
+    });
+
+    const srv = await startServer((req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (req.method === "POST" && u.pathname === "/v1/layers") {
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, state: "active" });
+        return;
+      }
+      if (req.method === "DELETE" && u.pathname === `/v1/views/${TEST_LAYER_ID}/v1/fs/tree` && u.searchParams.get("recursive") === "1") {
+        res.writeHead(503, {
+          "Content-Type": "application/json",
+          "Retry-After": "60",
+        });
+        res.end(JSON.stringify({ error: "budget exhausted" }));
+        removeAllStartedResolve?.();
+        return;
+      }
+      if (req.method === "DELETE" && u.pathname === `/v1/layers/${TEST_LAYER_ID}`) {
+        deleteLayerHits++;
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "deleted" });
+        return;
+      }
+      if (req.method === "POST" && u.pathname === `/v1/layers/${TEST_LAYER_ID}/merge`) {
+        mergeHits++;
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "merged", applied_paths: 0 });
+      }
+    });
+    activeServers.push(srv);
+
+    const client = new Client(srv.url, "k");
+
+    const ac = new AbortController();
+    const start1 = Date.now();
+    const txPromise = client.transaction(
+      async (tx) => {
+        await tx.removeAll("/tree");
+      },
+      { signal: ac.signal }
+    );
+    await removeAllStarted;
+    setTimeout(() => ac.abort(new Error("stop-removeall")), 20);
+    await expect(txPromise).rejects.toThrow("stop-removeall");
+    expect(Date.now() - start1).toBeLessThan(2000);
+    expect(deleteLayerHits).toBe(1);
+    expect(mergeHits).toBe(0);
+
+    let secondStartedResolve: (() => void) | undefined;
+    removeAllStartedResolve = () => secondStartedResolve?.();
+    const secondStarted = new Promise<void>((resolve) => {
+      secondStartedResolve = resolve;
+    });
+    const start2 = Date.now();
+    await expect(
+      client.transaction(async (tx) => {
+        void tx.removeAll("/tree");
+        await secondStarted;
+        await new Promise((r) => setTimeout(r, 20));
+      })
+    ).rejects.toBeInstanceOf(TransactionPendingIOError);
+    expect(Date.now() - start2).toBeLessThan(2000);
+    expect(deleteLayerHits).toBe(2);
+    expect(mergeHits).toBe(0);
+  });
+
+  it("keeps merged signals abortable while streaming response bodies in scopedFetch", async () => {
+    const srv = await startServer((req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (req.method === "POST" && u.pathname === "/v1/layers") {
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, state: "active" });
+        return;
+      }
+      if (req.method === "DELETE" && u.pathname === `/v1/layers/${TEST_LAYER_ID}`) {
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "deleted" });
+        return;
+      }
+        if (u.pathname === "/slow-stream") {
+          res.writeHead(200, { "Content-Type": "application/octet-stream" });
+          res.write("head");
+        }
+      });
+      activeServers.push(srv);
+
+      const client = new Client(srv.url, "k");
+      const outer = new AbortController();
+      await expect(
+        client.transaction(
+          async () => {
+            const viewClone = client.withView({ layerId: TEST_LAYER_ID });
+            const inner = new AbortController();
+            const resp = await presignedFetch(viewClone, `${srv.url}/slow-stream`, { signal: inner.signal });
+            setTimeout(() => inner.abort(new Error("abort-mid-body")), 20);
+            await resp.text();
+          },
+          { signal: outer.signal }
+        )
+      ).rejects.toThrow("abort-mid-body");
+    });
+
+    it("covers BaseRootPath validation, CreateLayer race cancellation, 413 MERGE_TOO_LARGE, wrapped OutcomeUnknown, post-close Tx, and concurrent/outer Transactions", async () => {
+      let zeroHits = 0;
+    const noopSrv = await startServer((_req, res) => {
+      zeroHits++;
+      res.writeHead(500).end();
+    });
+    activeServers.push(noopSrv);
+    const zeroCli = new Client(noopSrv.url, "k");
+    for (const bad of [
+      "/workspace/../etc",
+      "/workspace/./sub",
+      "/workspace\\sub",
+      "C:\\workspace",
+      "/workspace/\x01bad",
+      `/${"a".repeat(MaxLayerBaseRootBytes)}`,
+    ]) {
+      await expect(zeroCli.transaction(async () => {}, { baseRootPath: bad })).rejects.toThrow(
+        InvalidLayerViewRequestError
+      );
+    }
+    expect(zeroHits).toBe(0);
+
+    // @ts-expect-error description is unsupported in Layer views and excluded from TransactionWriteOptions
+    const _badOpts: Parameters<Transaction["write"]>[2] = { description: "nope" };
+    void _badOpts;
+
+    const createAbort = new AbortController();
+    let fnCalled = false;
+    let createDelHits = 0;
+    const raceSrv = await startServer((req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (req.method === "POST" && u.pathname === "/v1/layers") {
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, state: "active" });
+        return;
+      }
+      if (req.method === "DELETE" && u.pathname === `/v1/layers/${TEST_LAYER_ID}`) {
+        createDelHits++;
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "deleted" });
+      }
+    });
+    activeServers.push(raceSrv);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr === `${raceSrv.url}/v1/layers` && init?.method === "POST") {
+        const resp = await origFetch(input, { ...init, signal: undefined });
+        const txt = await resp.text();
+        createAbort.abort(new Error("canceled-right-after-create"));
+        return new Response(txt, { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return origFetch(input, init);
+    };
+    try {
+      await expect(
+        new Client(raceSrv.url, "k").transaction(
+          async () => {
+            fnCalled = true;
+          },
+          { signal: createAbort.signal }
+        )
+      ).rejects.toThrow("canceled-right-after-create");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+    expect(fnCalled).toBe(false);
+    expect(createDelHits).toBe(1);
+
+    let tooLargeDelHits = 0;
+    const tooLargeSrv = await startServer((req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (req.method === "POST" && u.pathname === "/v1/layers") {
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, state: "active" });
+        return;
+      }
+      if (req.method === "POST" && u.pathname === `/v1/layers/${TEST_LAYER_ID}/merge`) {
+        sendJSON(res, 413, { error: "merge too large", code: "MERGE_TOO_LARGE" });
+        return;
+      }
+      if (req.method === "DELETE" && u.pathname === `/v1/layers/${TEST_LAYER_ID}`) {
+        tooLargeDelHits++;
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "deleted" });
+      }
+    });
+    activeServers.push(tooLargeSrv);
+    let tooLargeErr: unknown;
+    let escapedTx: Transaction | undefined;
+    try {
+      await new Client(tooLargeSrv.url, "k").transaction(async (tx) => {
+        escapedTx = tx;
+      });
+    } catch (err) {
+      tooLargeErr = err;
+    }
+    expect(tooLargeErr).toBeInstanceOf(StatusError);
+    expect((tooLargeErr as StatusError).statusCode).toBe(413);
+    expect((tooLargeErr as StatusError).code).toBe("MERGE_TOO_LARGE");
+    expect(isTransactionOutcomeUnknown(tooLargeErr)).toBe(false);
+    expect(tooLargeDelHits).toBe(1);
+    await expect(escapedTx!.read("/after-close.txt")).rejects.toBeInstanceOf(TransactionClosedError);
+
+    const rawUnknown = new TransactionOutcomeUnknownError(TEST_LAYER_ID, new Error("socket hang up"));
+    const wrappedUnknown = new Error("retry wrapper", { cause: new AggregateError([rawUnknown], "agg") });
+    expect(isTransactionOutcomeUnknown(wrappedUnknown)).toBe(true);
+    expect(asTransactionOutcomeUnknown(wrappedUnknown)?.layerId).toBe(TEST_LAYER_ID);
+
+    const layerA = TEST_LAYER_ID;
+    const layerB = "layer_01j8z6kh2w9x4p7r3t5v8y0b2e";
+    let seq = 0;
+    const merged: string[] = [];
+    const deleted: string[] = [];
+    const multiSrv = await startServer(async (req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      await readBody(req);
+      if (req.method === "POST" && u.pathname === "/v1/layers") {
+        seq++;
+        sendJSON(res, 200, { layer_id: seq % 2 === 1 ? layerA : layerB, state: "active" });
+        return;
+      }
+      if (req.method === "PUT") {
+        sendJSON(res, 200, { revision: 1 });
+        return;
+      }
+      if (req.method === "POST" && u.pathname.endsWith("/merge")) {
+        const id = u.pathname.split("/")[3]!;
+        merged.push(id);
+        sendJSON(res, 200, { layer_id: id, status: "merged", applied_paths: 1 });
+        return;
+      }
+      if (req.method === "DELETE" && u.pathname.startsWith("/v1/layers/")) {
+        const id = u.pathname.slice("/v1/layers/".length);
+        deleted.push(id);
+        sendJSON(res, 200, { layer_id: id, status: "deleted" });
+      }
+    });
+    activeServers.push(multiSrv);
+    const sharedCli = new Client(multiSrv.url, "k");
+
+    await sharedCli.transaction(async (tx) => {
+      await Promise.all(
+        Array.from({ length: 6 }, (_, i) => tx.write(`/p-${i}.txt`, new Uint8Array([i])))
+      );
+    });
+    await Promise.all([
+      sharedCli.transaction(async (tx) => tx.write("/c1.txt", new Uint8Array([1]))),
+      sharedCli.transaction(async (tx) => tx.write("/c2.txt", new Uint8Array([2]))),
+    ]);
+
+    merged.length = 0;
+    deleted.length = 0;
+    await expect(
+      sharedCli.transaction(async (tx) => {
+        await tx.write("/outer.txt", new Uint8Array([1]));
+        await sharedCli.transaction(async (innerTx) => {
+          await innerTx.write("/inner.txt", new Uint8Array([2]));
+        });
+        throw new Error("abort-outer");
+      })
+    ).rejects.toThrow("abort-outer");
+    expect(merged.length).toBe(1);
+    expect(deleted.length).toBe(1);
   });
 });

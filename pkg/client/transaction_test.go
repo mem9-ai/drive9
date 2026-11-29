@@ -701,3 +701,216 @@ func TestTransactionMergeOutcomeClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestTransactionReviewRegressions(t *testing.T) {
+	t.Run("validates BaseRootPath client-side before network", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		cli := New(srv.URL, "k")
+		badRoots := []string{
+			"/workspace/../etc",
+			"/workspace/./sub",
+			"/workspace\\sub",
+			"C:\\workspace",
+			"/workspace/\x01bad",
+			"/" + strings.Repeat("a", MaxLayerBaseRootBytes),
+		}
+		for _, bad := range badRoots {
+			err := cli.TransactionWithOptions(
+				context.Background(),
+				TransactionOptions{BaseRootPath: bad},
+				func(context.Context, *Tx) error { return nil },
+			)
+			if !errors.Is(err, ErrInvalidViewRequest) {
+				t.Fatalf("BaseRootPath %q: err = %v, want ErrInvalidViewRequest", bad, err)
+			}
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("hits = %d, want 0", hits.Load())
+		}
+	})
+
+	t.Run("canceling ctx during CreateLayer cleans up without invoking fn", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var fnCalled atomic.Bool
+		var deleteHits atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/layers":
+				cancel()
+				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
+			case r.Method == http.MethodDelete && r.URL.Path == "/v1/layers/"+testTxLayerID:
+				deleteHits.Add(1)
+				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "deleted"})
+			}
+		}))
+		defer srv.Close()
+
+		cli := New(srv.URL, "k")
+		baseRT := cli.httpClient.Transport
+		cli.httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPost && req.URL.Path == "/v1/layers" {
+				return baseRT.RoundTrip(req.Clone(context.Background()))
+			}
+			return baseRT.RoundTrip(req)
+		})
+
+		err := cli.Transaction(ctx, func(context.Context, *Tx) error {
+			fnCalled.Store(true)
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if fnCalled.Load() {
+			t.Fatal("fn must not be invoked when ctx is canceled during CreateLayer")
+		}
+		if deleteHits.Load() != 1 {
+			t.Fatalf("deleteHits = %d, want 1", deleteHits.Load())
+		}
+	})
+
+	t.Run("413 MERGE_TOO_LARGE is a definite pre-commit abort and cleans up", func(t *testing.T) {
+		var deleteHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/layers":
+				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/layers/"+testTxLayerID+"/merge":
+				writeTxJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+					"error": "merge write set exceeds 48 MiB",
+					"code":  "MERGE_TOO_LARGE",
+				})
+			case r.Method == http.MethodDelete && r.URL.Path == "/v1/layers/"+testTxLayerID:
+				deleteHits.Add(1)
+				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "deleted"})
+			}
+		}))
+		defer srv.Close()
+
+		err := New(srv.URL, "k").Transaction(context.Background(), func(context.Context, *Tx) error { return nil })
+		var se *StatusError
+		if !errors.As(err, &se) || se.StatusCode != http.StatusRequestEntityTooLarge || se.Code != "MERGE_TOO_LARGE" {
+			t.Fatalf("err = %v, want 413 MERGE_TOO_LARGE StatusError", err)
+		}
+		if IsTransactionOutcomeUnknown(err) {
+			t.Fatalf("413 MERGE_TOO_LARGE must not be OutcomeUnknown: %v", err)
+		}
+		if deleteHits.Load() != 1 {
+			t.Fatalf("deleteHits = %d, want 1", deleteHits.Load())
+		}
+	})
+
+	t.Run("concurrent awaited Tx ops, concurrent shared-client Transactions, and independent outer Transaction", func(t *testing.T) {
+		const layerA = "layer_01j8z6kh2w9x4p7r3t5v8y0b2d"
+		const layerB = "layer_01j8z6kh2w9x4p7r3t5v8y0b2e"
+		var layerSeq atomic.Int32
+		var mu sync.Mutex
+		merged := []string{}
+		deleted := []string{}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/layers":
+				id := layerA
+				if layerSeq.Add(1)%2 == 0 {
+					id = layerB
+				}
+				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": id, "state": "active"})
+			case r.Method == http.MethodPut:
+				_, _ = io.Copy(io.Discard, r.Body)
+				writeTxJSON(w, http.StatusOK, map[string]any{"revision": 1})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/merge"):
+				parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/layers/"), "/")
+				id := parts[0]
+				mu.Lock()
+				merged = append(merged, id)
+				mu.Unlock()
+				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": id, "status": "merged", "applied_paths": 1})
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/layers/"):
+				id := strings.TrimPrefix(r.URL.Path, "/v1/layers/")
+				mu.Lock()
+				deleted = append(deleted, id)
+				mu.Unlock()
+				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": id, "status": "deleted"})
+			}
+		}))
+		defer srv.Close()
+
+		cli := New(srv.URL, "k")
+
+		if err := cli.Transaction(context.Background(), func(ctx context.Context, tx *Tx) error {
+			var wg sync.WaitGroup
+			errs := make(chan error, 8)
+			for i := 0; i < 8; i++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					errs <- tx.Write(ctx, fmt.Sprintf("/p-%d.txt", idx), []byte("ok"))
+				}(i)
+			}
+			wg.Wait()
+			close(errs)
+			for e := range errs {
+				if e != nil {
+					return e
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("concurrent awaited Tx ops failed: %v", err)
+		}
+
+		var cwg sync.WaitGroup
+		cerrs := make(chan error, 2)
+		for i := 0; i < 2; i++ {
+			cwg.Add(1)
+			go func(idx int) {
+				defer cwg.Done()
+				cerrs <- cli.Transaction(context.Background(), func(ctx context.Context, tx *Tx) error {
+					return tx.Write(ctx, fmt.Sprintf("/shared-%d.txt", idx), []byte("v"))
+				})
+			}(i)
+		}
+		cwg.Wait()
+		close(cerrs)
+		for e := range cerrs {
+			if e != nil {
+				t.Fatalf("concurrent shared-client Transaction failed: %v", e)
+			}
+		}
+
+		mu.Lock()
+		merged = nil
+		deleted = nil
+		mu.Unlock()
+
+		outerErr := cli.Transaction(context.Background(), func(ctx context.Context, tx *Tx) error {
+			if err := tx.Write(ctx, "/outer.txt", []byte("outer")); err != nil {
+				return err
+			}
+			if err := cli.Transaction(ctx, func(innerCtx context.Context, innerTx *Tx) error {
+				return innerTx.Write(innerCtx, "/inner.txt", []byte("inner"))
+			}); err != nil {
+				return err
+			}
+			return errors.New("abort outer")
+		})
+		if outerErr == nil || outerErr.Error() != "abort outer" {
+			t.Fatalf("outerErr = %v, want abort outer", outerErr)
+		}
+		mu.Lock()
+		gotMerged := len(merged)
+		gotDeleted := len(deleted)
+		mu.Unlock()
+		if gotMerged != 1 || gotDeleted != 1 {
+			t.Fatalf("independent inner commit + outer abort: merged=%d deleted=%d, want 1 and 1", gotMerged, gotDeleted)
+		}
+	})
+}

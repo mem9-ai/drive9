@@ -122,7 +122,9 @@ import {
   clientFetch,
   getClientViewBinding,
   hasActiveLayerView,
+  scopedSleep,
   setClientViewBinding,
+  throwIfClientScopeAborted,
   validateViewBinding,
 } from "./view.js";
 import {
@@ -172,10 +174,6 @@ const REMOVE_ALL_MAX_RETRIES = 4;
 // header so a pathological value (e.g. Retry-After: 999999) cannot block the
 // caller for days.
 const REMOVE_ALL_MAX_RETRY_DELAY_MS = 60_000;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 function removeAllRetryDelay(retryAfter: string, backoff: number): number {
   if (/^\d+$/.test(retryAfter)) {
@@ -686,9 +684,9 @@ export class Client {
       const resp = await clientFetch(this, url, { method: "DELETE", headers: this.authHeaders() });
       if (resp.status === 503 && attempt < REMOVE_ALL_MAX_RETRIES) {
         const retryAfter = (resp.headers.get("retry-after") || "").trim();
-        // Consume and discard the body before retrying.
         await resp.text().catch(() => "");
-        await sleep(removeAllRetryDelay(retryAfter, backoff));
+        throwIfClientScopeAborted(this);
+        await scopedSleep(this, removeAllRetryDelay(retryAfter, backoff));
         backoff *= 2;
         continue;
       }
@@ -1173,10 +1171,19 @@ export class Client {
    * Stages file and directory changes on an isolated view and publishes them
    * together to `main` when `fn` resolves, returning `fn`'s return value.
    * Requires `DRIVE9_ENABLE_LAYER_CREATE=true` on the server (otherwise rejects
-   * with `503 LAYER_CREATE_DISABLED`). Uses write-set conflict checks on
-   * modified paths (`isMergeConflict`); it is not a serializable database
-   * transaction and does not roll back external side effects or writes on an
-   * outer `main` `Client`.
+   * with `503 LAYER_CREATE_DISABLED`).
+   *
+   * Uses write-set conflict checks on modified paths and required parent
+   * directories (`isMergeConflict`) and rejects transactions above the server's
+   * merge budget before commit (`413 MERGE_TOO_LARGE`); it is not a serializable
+   * database transaction and does not roll back external side effects or writes
+   * on an outer `main` `Client`. Starting another `transaction` on an outer
+   * `main` `Client` inside `fn` creates an independent Layer off `main` that
+   * commits or aborts on its own.
+   *
+   * `options.ttlSeconds` (default `300`, max `3600`) bounds the entire callback
+   * through merge; pass `options.signal` (e.g. `AbortSignal.timeout(...)`) to
+   * bound control requests and in-flight operations.
    */
   async transaction<T = void>(
     fn: (tx: Transaction) => Promise<T>,
