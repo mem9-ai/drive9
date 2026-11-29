@@ -275,8 +275,15 @@ async fn read_file_bytes(
         read_extent_window(state, t, &p, start, end).await
     } else {
         let data = read_bytes(state, t, p).await?;
-        Ok(data[start as usize..=(end as usize).min(data.len().saturating_sub(1))]
-            .to_vec())
+        // Clamp to what the body actually holds: a node size and an inline body
+        // can disagree, and an empty file has no byte at any offset.
+        let from = (start as usize).min(data.len());
+        let to = ((end as usize).saturating_add(1)).min(data.len());
+        Ok(if from < to {
+            data[from..to].to_vec()
+        } else {
+            Vec::new()
+        })
     }
 }
 
@@ -311,12 +318,15 @@ async fn fs_read(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
     // is a 416 even when a block is missing, exactly like the real server.
     let size = n.size;
     let requested = usable_range(req.header("range"), req.header("if-range"), &etag);
+    // A zero-byte file has no window at all: `end < start` is the empty
+    // representation, not the inclusive (0, 0) that would claim one byte.
     let (start, end) = match requested {
         Some(r) => match parse_range(r, size) {
             Some(window) => window,
             None => return invalid_range_response(&n),
         },
-        None => (0, size.saturating_sub(1)),
+        None if size <= 0 => (0, -1),
+        None => (0, size - 1),
     };
 
     if n.is_extent() && req.header(super::extent::READ_PLAN_HEADER).is_some() {
@@ -349,13 +359,12 @@ async fn fs_read(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
     {
         return r;
     }
-    file_response(&n, start, end, size, data)
+    file_response(&n, start, end, size, requested.is_some(), data)
 }
 
 // file_response is the one tail the plain read uses: 200 for the whole file,
 // 206 with Content-Range for a window, always with the same validators.
-fn file_response(n: &Node, start: i64, end: i64, size: i64, data: Vec<u8>) -> Response {
-    let partial = start != 0 || end != size.saturating_sub(1);
+fn file_response(n: &Node, start: i64, end: i64, size: i64, partial: bool, data: Vec<u8>) -> Response {
     let length = data.len();
     let mut resp = Response::new(axum::body::Body::from(data));
     *resp.status_mut() = if partial {

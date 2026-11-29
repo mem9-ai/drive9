@@ -492,6 +492,28 @@ fn uploads_v2_extent_contract() {
     assert_eq!(b, data);
     assert_eq!(header(&h, "content-range"), None);
 
+    // A satisfiable range that happens to cover the whole file is still a 206.
+    let (st, h, b) = http(
+        &addr,
+        req("GET", "/v1/fs/x/a.bin", Some(&auth), &[("Range", "bytes=0-")], &[]),
+        &[],
+    );
+    assert_eq!(st, 206, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(b, data);
+    assert_eq!(
+        header(&h, "content-range").as_deref(),
+        Some(format!("bytes 0-{}/{}", data.len() - 1, data.len()).as_str())
+    );
+
+    // An empty file is a 200 with no body, never a window of one zero byte.
+    let (st, _, b) = http(&addr, req("PUT", "/v1/fs/x/empty.txt", Some(&auth), &[], &[]), &[]);
+    assert_eq!(st, 200, "create empty file: {}", String::from_utf8_lossy(&b));
+    let (st, h, b) = http(&addr, req("GET", "/v1/fs/x/empty.txt", Some(&auth), &[], &[]), &[]);
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+    assert!(b.is_empty(), "empty body = {} bytes", b.len());
+    assert_eq!(header(&h, "content-length").as_deref(), Some("0"));
+    assert_eq!(header(&h, "content-range"), None);
+
     let (st, _, b) = http(
         &addr,
         req("GET", "/v1/fs/x/a.bin", Some(&auth), &[("X-Dat9-Extent-Read-Plan", "1")], &[]),
@@ -1469,6 +1491,56 @@ fn extent_window_reads_only_the_blocks_it_needs() {
                 .is_err(),
             "a whole read must fail on the missing block"
         );
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// extent_read_of_a_zero_byte_file_serves_no_bytes: a truncated-to-zero extent
+// file must not answer one zero byte for an inclusive (0, 0) window.
+#[test]
+fn extent_read_of_a_zero_byte_file_serves_no_bytes() {
+    let dir = tmpdir("extent-zero");
+    let meta = Meta::open(&dir).unwrap();
+    meta.create_tenant("tzero", "drive9_zero_key").unwrap();
+    let s3 = s3::open(dir.clone(), "http://127.0.0.1:9/s3".into()).unwrap();
+    let state = Arc::new(AppState {
+        dir: dir.clone(),
+        public_base: "http://127.0.0.1:9".into(),
+        inline_threshold: 1024,
+        s3,
+        meta,
+        tenants: Mutex::new(HashMap::new()),
+        hubs: Hubs::default(),
+        mounts: MountRegistry::default(),
+        journals: JournalStore::default(),
+    });
+    let t = state.tenant("tzero").unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        t.commit_extent(&state.s3, "/zero.bin", 0, -1, &[])
+            .unwrap();
+        let req = fs::FsReq {
+            path: "/v1/fs/zero.bin".to_string(),
+            query: Vec::new(),
+            headers: axum::http::HeaderMap::new(),
+            body: axum::body::Bytes::new(),
+            method: "GET".to_string(),
+        };
+        let resp = fs::handle(state.clone(), t.clone(), req).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get("content-length").and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+        assert!(resp.headers().get("content-range").is_none());
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        assert!(body.is_empty(), "zero-byte extent body = {} bytes", body.len());
     });
 
     let _ = std::fs::remove_dir_all(&dir);
