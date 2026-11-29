@@ -119,12 +119,18 @@ import {
 } from "./transfer.js";
 import { Semaphore } from "./utils.js";
 import {
+  assertClientTxOpen,
   clientFetch,
   getClientViewBinding,
   hasActiveLayerView,
   setClientViewBinding,
   validateViewBinding,
 } from "./view.js";
+import {
+  runTransactionImpl,
+  type TransactionOptions,
+  type TransactionResult,
+} from "./transaction.js";
 import {
   createVaultSecret,
   deleteVaultSecret,
@@ -342,6 +348,7 @@ export class Client {
   }
 
   async status(): Promise<TenantStatus> {
+    assertClientTxOpen(this);
     if (this.statusCache) return this.statusCache;
     const resp = await clientFetch(this, `${this.baseUrl}/v1/status`, { headers: this.authHeaders() });
     await checkError(resp);
@@ -1158,6 +1165,46 @@ export class Client {
 
   async searchJournal(req: JournalSearchRequest): Promise<JournalSearchMatch[]> {
     return searchJournal(this, req);
+  }
+
+  /**
+   * Executes `fn` once against a temporary CoW Layer view (`tx`) and publishes
+   * all staged mutations to `main` in one atomic server `mergeLayer` transaction.
+   *
+   * Important runtime trade-offs:
+   * - **Cost model**: Creating/unpinning a Layer locks all 256 `main` gate shards,
+   *   and while any Layer is active, concurrent `main` writes incur Sidecar CoW Undo
+   *   pre-image archiving. Do NOT wrap high-frequency single-file writes or slow
+   *   external waits (LLM inference, human prompts) inside `transaction`.
+   * - **Isolation**: Write-Set Snapshot Isolation (not `Serializable`). `mergeLayer`
+   *   validates 3-way dentry/inode predicates on modified paths and required parent
+   *   directories (`409 MERGE_CONFLICT`), not on read-only paths.
+   * - **Supported ops**: View-rewritten FS CRUD/metadata/batch/upload/stream/archive
+   *   operations (`<= 2,048` paths, `<= 48 MiB` merge budget). `grep`, `find`,
+   *   `append`, `sql`, `exec`, `watchEvents`, file `description`, and Vault/Git/Journal
+   *   routes fail with `UnsupportedInLayerViewError` (`501`).
+   * - **`batchWrite` note**: Inspect per-item `status` inside `fn` and throw if
+   *   all-or-nothing batch semantics are required.
+   * - **Post-failure horizon**: `ttlSeconds` (default `300`, `1..3600`) sets a server
+   *   expiry lease reclaimed asynchronously; under `keepOnConflict` or
+   *   `TransactionOutcomeUnknownError`, the Layer expires at `ttlSeconds`.
+   */
+  async transaction<T = void>(
+    fn: (tx: Client) => Promise<T>,
+    options?: TransactionOptions
+  ): Promise<TransactionResult<T>> {
+    return runTransactionImpl(
+      this,
+      () => {
+        const cp = new Client(this.baseUrl, this.apiKey ?? "");
+        cp.smallFileThreshold = this.smallFileThreshold;
+        cp.actor = this.actor;
+        cp.statusCache = this.statusCache;
+        return cp;
+      },
+      fn,
+      options
+    );
   }
 
   async verifyJournal(journalId: string): Promise<JournalVerifyResult> {

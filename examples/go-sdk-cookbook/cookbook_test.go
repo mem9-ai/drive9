@@ -800,6 +800,33 @@ func ExampleClient_extentBlockDataPlane() {
 	_ = c.DeleteFileConditionalCtx(ctx, "/workspace/empty-extent.bin", rev, resID)
 }
 
+func ExampleClient_layerTransaction() {
+	ctx := context.Background()
+	c := drive9.New("https://drive9.example.com", "owner-api-key")
+
+	merged, err := c.Transaction(ctx, drive9.TransactionOptions{
+		BaseRootPath: "/workspace",
+		TTLSeconds:   300,
+	}, func(ctx context.Context, tx *drive9.Client) error {
+		if err := tx.WriteCtx(ctx, "/workspace/a.txt", []byte("staged-a")); err != nil {
+			return err
+		}
+		return tx.WriteCtx(ctx, "/workspace/b.txt", []byte("staged-b"))
+	})
+	if err != nil {
+		if drive9.IsTransactionOutcomeUnknown(err) {
+			// MergeLayer outcome is ambiguous; inspect /workspace or layer status before retrying.
+			return
+		}
+		if drive9.IsMergeConflict(err) {
+			// Concurrent main write conflicted with the staged write set.
+			return
+		}
+		return
+	}
+	_ = merged.AppliedPaths
+}
+
 func ExampleClient_adminMigration() {
 	ctx := context.Background()
 	targetAdmin := drive9.New("https://target.drive9.example.com", "")
@@ -973,6 +1000,7 @@ var coveredClientMethods = map[string]bool{
 	"StatMetadataCtx":                        true,
 	"Symlink":                                true,
 	"SymlinkCtx":                             true,
+	"Transaction":                            true,
 	"TruncateExtentConditional":              true,
 	"UnbindLayerMount":                       true,
 	"UpdateVaultSecret":                      true,

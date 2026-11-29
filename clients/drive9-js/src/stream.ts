@@ -11,7 +11,14 @@ import {
 } from "./extent.js";
 import type { CompletePart, PresignedPart, UploadPlanV2, WriteOptions } from "./models.js";
 import { Semaphore } from "./utils.js";
-import { UnsupportedInLayerViewError, clientFetch, hasActiveLayerView } from "./view.js";
+import {
+  UnsupportedInLayerViewError,
+  assertClientTxOpen,
+  clientFetch,
+  getClientTxGate,
+  hasActiveLayerView,
+  presignedFetch,
+} from "./view.js";
 
 const UPLOAD_MAX_CONCURRENCY = 16;
 
@@ -37,6 +44,7 @@ export class StreamWriter {
   private sem: Semaphore;
   private inflight: number;
   private inflightZeroResolvers: (() => void)[];
+  #txRelease?: () => void;
 
   constructor(
     client: Client,
@@ -67,9 +75,29 @@ export class StreamWriter {
     this.sem = new Semaphore(UPLOAD_MAX_CONCURRENCY);
     this.inflight = 0;
     this.inflightZeroResolvers = [];
+    const gate = getClientTxGate(client);
+    if (gate) {
+      try {
+        this.#txRelease = gate.acquire();
+      } catch (err) {
+        this.state.err = err instanceof Drive9Error ? err : new Drive9Error(String(err));
+      }
+    }
+  }
+
+  #releaseTx(): void {
+    if (this.#txRelease) {
+      const rel = this.#txRelease;
+      this.#txRelease = undefined;
+      rel();
+    }
   }
 
   async writePart(partNum: number, data: Uint8Array): Promise<void> {
+    assertClientTxOpen(this.client);
+    if (this.state.err) {
+      throw this.state.err;
+    }
     if (partNum < 1) {
       throw new Drive9Error("part number must be >= 1");
     }
@@ -122,14 +150,14 @@ export class StreamWriter {
         const [p] = await presignExtentChecksums(client, uploadId, [{ number: partNum, checksum }]);
         if (!p.skip_upload) {
           try {
-            await putExtentBlock(p.url, p.headers, data);
+            await putExtentBlock(p.url, p.headers, data, client);
           } catch (err) {
             if (!(err instanceof StatusError && (err.statusCode === 403 || err.statusCode === 409 || err.statusCode === 412))) {
               throw err;
             }
             const [fresh] = await presignExtentChecksums(client, uploadId, [{ number: partNum, checksum }]);
             if (!fresh.skip_upload) {
-              await putExtentBlock(fresh.url, fresh.headers, data);
+              await putExtentBlock(fresh.url, fresh.headers, data, client);
             }
           }
         }
@@ -157,50 +185,62 @@ export class StreamWriter {
   }
 
   async complete(finalPartNum: number, finalPartData: Uint8Array): Promise<void> {
-    if (this.state.completed) {
-      throw new Drive9Error("stream writer already completed");
-    }
-    if (this.state.aborted) {
-      throw new Drive9Error("stream writer already aborted");
-    }
-    if (finalPartData.length > 0) {
-      await this.writePart(finalPartNum, finalPartData);
-    }
-
-    this.state.closing = true;
-    await this.waitInflight();
-
-    if (!this.state.started || !this.state.plan) {
-      throw new Drive9Error("stream writer was never started");
-    }
-    if (this.state.err) {
-      throw this.state.err;
-    }
-
-    const plan = this.state.plan;
-    if (this.state.uploaded.size === 0) {
-      throw new Drive9Error("no parts uploaded in stream upload");
-    }
-    const maxPart = Math.max(...this.state.uploaded.keys());
-    const parts: CompletePart[] = [];
-    for (let i = 1; i <= maxPart; i++) {
-      const part = this.state.uploaded.get(i);
-      if (!part) {
-        throw new Drive9Error(`missing part ${i} in stream upload`);
+    try {
+      assertClientTxOpen(this.client);
+      if (this.state.err) {
+        throw this.state.err;
       }
-      parts.push(part);
-    }
+      if (this.state.completed) {
+        throw new Drive9Error("stream writer already completed");
+      }
+      if (this.state.aborted) {
+        throw new Drive9Error("stream writer already aborted");
+      }
+      if (finalPartData.length > 0) {
+        await this.writePart(finalPartNum, finalPartData);
+      }
 
-    await completeUploadV2(this.client, plan.upload_id, parts, this.tags);
-    this.state.completed = true;
+      this.state.closing = true;
+      await this.waitInflight();
+
+      if (!this.state.started || !this.state.plan) {
+        throw new Drive9Error("stream writer was never started");
+      }
+      if (this.state.err) {
+        throw this.state.err;
+      }
+
+      const plan = this.state.plan;
+      if (this.state.uploaded.size === 0) {
+        throw new Drive9Error("no parts uploaded in stream upload");
+      }
+      const maxPart = Math.max(...this.state.uploaded.keys());
+      const parts: CompletePart[] = [];
+      for (let i = 1; i <= maxPart; i++) {
+        const part = this.state.uploaded.get(i);
+        if (!part) {
+          throw new Drive9Error(`missing part ${i} in stream upload`);
+        }
+        parts.push(part);
+      }
+
+      await completeUploadV2(this.client, plan.upload_id, parts, this.tags);
+      this.state.completed = true;
+    } finally {
+      this.#releaseTx();
+    }
   }
 
   async abort(): Promise<void> {
-    if (this.state.completed || this.state.aborted) return;
-    this.state.aborted = true;
-    await this.waitInflight();
-    if (this.state.plan) {
-      await abortUploadV2(this.client, this.state.plan.upload_id);
+    try {
+      if (this.state.completed || this.state.aborted) return;
+      this.state.aborted = true;
+      await this.waitInflight();
+      if (this.state.plan) {
+        await abortUploadV2(this.client, this.state.plan.upload_id);
+      }
+    } finally {
+      this.#releaseTx();
     }
   }
 
@@ -252,10 +292,10 @@ async function uploadOnePartV2(
   data: Uint8Array
 ): Promise<string> {
   const headers = presignedHeaders(part);
-  let resp = await fetch(part.url, { method: "PUT", headers, body: bodyInit(data) });
+  let resp = await presignedFetch(client, part.url, { method: "PUT", headers, body: bodyInit(data) });
   if (resp.status === 403) {
     const fresh = await presignOnePart(client, uploadId, part.number);
-    resp = await fetch(fresh.url, { method: "PUT", headers: presignedHeaders(fresh), body: bodyInit(data) });
+    resp = await presignedFetch(client, fresh.url, { method: "PUT", headers: presignedHeaders(fresh), body: bodyInit(data) });
   }
   await checkError(resp);
   return resp.headers.get("etag") || "";

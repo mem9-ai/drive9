@@ -5,7 +5,7 @@ import { bodyInit } from "./compat.js";
 import { checkError, Drive9Error } from "./error.js";
 import type { PatchPartURL, PatchPlan } from "./models.js";
 import { Semaphore } from "./utils.js";
-import { clientFetch, fetchViewObjectTargetUrl } from "./view.js";
+import { clientFetch, fetchViewObjectTargetUrl, presignedFetch } from "./view.js";
 
 const DEFAULT_PART_SIZE = 8 * 1024 * 1024;
 
@@ -86,7 +86,7 @@ export async function uploadPatchPart(client: Client, part: PatchPartURL, readPa
   if (shouldSendChecksum) {
     headers["x-amz-checksum-sha256"] = await sha256Base64(data);
   }
-  const resp = await fetch(part.url, { method: "PUT", headers, body: bodyInit(data) });
+  const resp = await presignedFetch(client, part.url, { method: "PUT", headers, body: bodyInit(data) });
   await checkError(resp);
 }
 

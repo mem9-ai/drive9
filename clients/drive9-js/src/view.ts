@@ -27,6 +27,41 @@ export interface NormalizedViewBinding {
   readonly fence: number;
   readonly baseOrigin?: URL;
   readonly writeGuard?: () => void;
+  readonly txManaged?: boolean;
+}
+
+export interface ClientTxGate {
+  isClosed(): boolean;
+  acquire(): () => void;
+  readonly signal: AbortSignal;
+  createClosedError(): Drive9Error;
+}
+
+const TX_GATES = new WeakMap<object, ClientTxGate>();
+
+export function setClientTxGate(client: object, gate: ClientTxGate): void {
+  TX_GATES.set(client, gate);
+}
+
+export function getClientTxGate(client: object | undefined): ClientTxGate | undefined {
+  return client ? TX_GATES.get(client) : undefined;
+}
+
+export function assertClientTxOpen(client: object | undefined): void {
+  const gate = getClientTxGate(client);
+  if (gate && gate.isClosed()) {
+    throw gate.createClosedError();
+  }
+}
+
+export function mergeAbortSignals(
+  primary?: AbortSignal | null,
+  secondary?: AbortSignal | null
+): AbortSignal | undefined {
+  if (primary && secondary) {
+    return AbortSignal.any([primary, secondary]);
+  }
+  return primary ?? secondary ?? undefined;
 }
 
 export function isCanonicalLayerId(id: string): boolean {
@@ -280,6 +315,9 @@ export function rewriteRequestForView(
 
   switch (action) {
     case "pass_through":
+      if (view.txManaged && stripped.innerEscaped !== "/v1/status") {
+        throw new InvalidLayerViewRequestError("layer and mount control routes are forbidden on a transaction client");
+      }
       headers.delete(LAYER_FENCE_HEADER);
       return { url: urlStr, init: { ...init, headers } };
     case "rewrite_view": {
@@ -316,9 +354,36 @@ export async function clientFetch(
   urlStr: string,
   init?: RequestInit
 ): Promise<Response> {
-  const view = VIEW_BINDINGS.get(client);
-  const rewritten = rewriteRequestForView(view, urlStr, init);
-  return fetch(rewritten.url, rewritten.init);
+  const gate = TX_GATES.get(client);
+  const release = gate ? gate.acquire() : undefined;
+  try {
+    const view = VIEW_BINDINGS.get(client);
+    const rewritten = rewriteRequestForView(view, urlStr, init);
+    const signal = mergeAbortSignals(gate?.signal, rewritten.init.signal);
+    const nextInit = signal ? { ...rewritten.init, signal } : rewritten.init;
+    return await fetch(rewritten.url, nextInit);
+  } finally {
+    release?.();
+  }
+}
+
+export async function presignedFetch(
+  client: { readonly baseUrl: string } | undefined,
+  urlStr: string,
+  init?: RequestInit
+): Promise<Response> {
+  const gate = getClientTxGate(client);
+  if (!gate) {
+    return fetch(urlStr, init);
+  }
+  const release = gate.acquire();
+  try {
+    const signal = mergeAbortSignals(gate.signal, init?.signal);
+    const nextInit = signal ? { ...init, signal } : init;
+    return await fetch(urlStr, nextInit);
+  } finally {
+    release();
+  }
 }
 
 const ALLOWED_REDIRECT_HEADERS = new Set([
@@ -427,43 +492,50 @@ export async function fetchViewObjectRedirect(
   rawLocation: string,
   headers?: Record<string, string>
 ): Promise<Response> {
-  const view = VIEW_BINDINGS.get(client);
-  if (!view || !view.layerId) {
-    const absLocation = new URL(rawLocation, sourceUrlStr).toString();
-    return fetch(absLocation, { method: "GET", headers });
-  }
-  if (!view.baseOrigin) {
-    throw new InvalidLayerViewRequestError("missing view base origin");
-  }
-  const safeHeaders = filterAllowedRedirectHeaders(headers);
-  let curSource = new URL(sourceUrlStr);
-  let nextRaw = rawLocation;
-  for (let hop = 0; hop < MAX_VIEW_DOWNLOAD_REDIRECTS; hop++) {
-    let resolved: URL;
-    try {
-      resolved = new URL(nextRaw, curSource);
-    } catch {
-      throw new InvalidLayerViewRequestError("invalid redirect location in layer view request");
+  const gate = TX_GATES.get(client);
+  const release = gate ? gate.acquire() : undefined;
+  try {
+    const view = VIEW_BINDINGS.get(client);
+    if (!view || !view.layerId) {
+      const absLocation = new URL(rawLocation, sourceUrlStr).toString();
+      return await fetch(absLocation, { method: "GET", headers, signal: gate?.signal });
     }
-    validateViewRedirectTarget(view.baseOrigin, curSource, resolved);
-    const resp = await fetch(resolved.toString(), {
-      method: "GET",
-      headers: safeHeaders,
-      redirect: "manual",
-    });
-    if (resp.status === 301 || resp.status === 302 || resp.status === 303 || resp.status === 307 || resp.status === 308) {
-      const loc = resp.headers.get("location") || resp.headers.get("Location");
-      void resp.body?.cancel().catch(() => {});
-      if (!loc) {
-        throw new InvalidLayerViewRequestError("redirect without Location header in layer view request");
+    if (!view.baseOrigin) {
+      throw new InvalidLayerViewRequestError("missing view base origin");
+    }
+    const safeHeaders = filterAllowedRedirectHeaders(headers);
+    let curSource = new URL(sourceUrlStr);
+    let nextRaw = rawLocation;
+    for (let hop = 0; hop < MAX_VIEW_DOWNLOAD_REDIRECTS; hop++) {
+      let resolved: URL;
+      try {
+        resolved = new URL(nextRaw, curSource);
+      } catch {
+        throw new InvalidLayerViewRequestError("invalid redirect location in layer view request");
       }
-      curSource = resolved;
-      nextRaw = loc;
-      continue;
+      validateViewRedirectTarget(view.baseOrigin, curSource, resolved);
+      const resp = await fetch(resolved.toString(), {
+        method: "GET",
+        headers: safeHeaders,
+        redirect: "manual",
+        signal: gate?.signal,
+      });
+      if (resp.status === 301 || resp.status === 302 || resp.status === 303 || resp.status === 307 || resp.status === 308) {
+        const loc = resp.headers.get("location") || resp.headers.get("Location");
+        void resp.body?.cancel().catch(() => {});
+        if (!loc) {
+          throw new InvalidLayerViewRequestError("redirect without Location header in layer view request");
+        }
+        curSource = resolved;
+        nextRaw = loc;
+        continue;
+      }
+      return resp;
     }
-    return resp;
+    throw new InvalidLayerViewRequestError("too many redirects in layer view request");
+  } finally {
+    release?.();
   }
-  throw new InvalidLayerViewRequestError("too many redirects in layer view request");
 }
 
 export async function fetchViewObjectTargetUrl(

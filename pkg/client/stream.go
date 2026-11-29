@@ -38,7 +38,8 @@ type StreamWriter struct {
 	aborted   bool
 	closing   bool // set before Wait() in Complete/Abort to reject new WritePart
 
-	sem chan struct{} // concurrency limiter
+	sem       chan struct{} // concurrency limiter
+	txRelease func()
 }
 
 // NewStreamWriter creates a StreamWriter for streaming multipart upload.
@@ -49,13 +50,28 @@ func (c *Client) NewStreamWriter(ctx context.Context, path string, totalSize int
 
 // NewStreamWriterConditional creates a StreamWriter with optional CAS semantics.
 func (c *Client) NewStreamWriterConditional(ctx context.Context, path string, totalSize int64, expectedRevision int64) *StreamWriter {
-	return &StreamWriter{
+	sw := &StreamWriter{
 		client:           c,
 		path:             path,
 		totalSize:        totalSize,
 		expectedRevision: expectedRevision,
 		uploaded:         make(map[int]completePart),
 		sem:              make(chan struct{}, uploadMaxConcurrency),
+	}
+	if c != nil && c.txGate != nil {
+		rel, err := c.txGate.acquire()
+		if err != nil {
+			sw.err = err
+		} else {
+			sw.txRelease = rel
+		}
+	}
+	return sw
+}
+
+func (sw *StreamWriter) releaseTx() {
+	if sw != nil && sw.txRelease != nil {
+		sw.txRelease()
 	}
 }
 
@@ -155,6 +171,9 @@ func (sw *StreamWriter) uploadPartForPlan(ctx context.Context, plan *uploadPlanV
 // This method is concurrency-safe.
 // Returns an error if the writer is already completed, aborted, or has a prior error.
 func (sw *StreamWriter) WritePart(ctx context.Context, partNum int, data []byte) error {
+	if sw.client != nil && sw.client.txGate != nil && sw.client.txGate.isClosed() {
+		return ErrTransactionClosed
+	}
 	sw.mu.Lock()
 	if sw.err != nil {
 		err := sw.err
@@ -203,8 +222,14 @@ func (sw *StreamWriter) WritePart(ctx context.Context, partNum int, data []byte)
 	go func() {
 		defer sw.inflight.Done()
 		defer func() { <-sw.sem }()
+		partCtx := ctx
+		if sw.client != nil && sw.client.txGate != nil {
+			var stopCtx context.CancelFunc
+			partCtx, stopCtx = sw.client.txGate.bindContext(ctx)
+			defer stopCtx()
+		}
 
-		cp, err := sw.uploadPartForPlan(ctx, plan, partNum, buf)
+		cp, err := sw.uploadPartForPlan(partCtx, plan, partNum, buf)
 		if err != nil {
 			sw.setError(err)
 			return
@@ -223,6 +248,11 @@ func (sw *StreamWriter) WritePart(ctx context.Context, partNum int, data []byte)
 // finalPartNum/finalPartData can be used for the last (possibly partial) part.
 // If finalPartData is empty, no additional part is uploaded.
 func (sw *StreamWriter) Complete(ctx context.Context, finalPartNum int, finalPartData []byte) error {
+	if sw.client != nil && sw.client.txGate != nil && sw.client.txGate.isClosed() {
+		sw.releaseTx()
+		return ErrTransactionClosed
+	}
+	defer sw.releaseTx()
 	// Seal the writer first so no new WritePart calls can sneak in.
 	sw.mu.Lock()
 	if sw.completed {
@@ -300,6 +330,7 @@ func (sw *StreamWriter) Complete(ctx context.Context, finalPartNum int, finalPar
 // Waits for inflight parts to finish before aborting.
 // After Abort, no further WritePart or Complete calls are accepted.
 func (sw *StreamWriter) Abort(ctx context.Context) error {
+	defer sw.releaseTx()
 	// Seal the writer so no new WritePart calls can start.
 	sw.mu.Lock()
 	if sw.aborted {

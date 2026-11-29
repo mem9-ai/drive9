@@ -64,6 +64,11 @@ func WithExpectedRevision(rev int64) PatchOption {
 //     part is entirely new beyond the original file). It must return the final
 //     part data to upload.
 func (c *Client) PatchFile(ctx context.Context, path string, newSize int64, dirtyParts []int, readPart func(partNumber int, partSize int64, origData []byte) ([]byte, error), progress ProgressFunc, opts ...PatchOption) error {
+	done, err := c.enterTxOp(&ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 	var po patchOptions
 	for _, o := range opts {
 		o(&po)

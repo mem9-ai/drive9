@@ -533,6 +533,11 @@ func (c *Client) CommitExtentPatch(ctx context.Context, path string, newSize int
 }
 
 func (c *Client) commitExtentPatch(ctx context.Context, path string, newSize int64, blocks []ExtentBlockWrite, expectedRevision int64, expectedResourceID string) error {
+	done, err := c.enterTxOp(&ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 	if newSize < 0 {
 		return fmt.Errorf("extent patch requires non-negative new size")
 	}
@@ -589,6 +594,11 @@ func (c *Client) commitExtentPatch(ctx context.Context, path string, newSize int
 // metadata-only PATCH (no block downloads or uploads), bound to the initial
 // resource identity across bounded CAS retries.
 func (c *Client) TruncateExtentConditional(ctx context.Context, path string, st *StatResult, newSize int64) (*StatResult, error) {
+	done, txErr := c.enterTxOp(&ctx)
+	if txErr != nil {
+		return nil, txErr
+	}
+	defer done()
 	if newSize < 0 {
 		return nil, fmt.Errorf("extent truncate requires non-negative size")
 	}
@@ -827,6 +837,11 @@ func mayBeExtentDirectWriteRejection(err error, expectedRevision int64) bool {
 // session (layout=extent, 4 MiB parts). Use for fresh large files; existing
 // extent files with small dirty sets should use CommitExtentPatch instead.
 func (c *Client) WriteExtentStreamConditional(ctx context.Context, path string, ra io.ReaderAt, size int64, progress ProgressFunc, expectedRevision int64) error {
+	done, err := c.enterTxOp(&ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 	plan, err := c.initiateUploadV2WithLayout(ctx, path, size, expectedRevision, "", "extent")
 	if err != nil {
 		return err

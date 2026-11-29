@@ -78,6 +78,11 @@ type archiveEntry struct {
 // matches an exclude (and no override restores it), its subtree is not
 // enqueued, so excluded subtrees incur no extra ListCtx round-trips.
 func (c *Client) ArchiveDir(ctx context.Context, remoteDir string, w io.Writer, opts ArchiveOptions) error {
+	done, err := c.enterTxOp(&ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 	format := opts.Format
 	if format == "" {
 		format = ArchiveFormatTarGz

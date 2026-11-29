@@ -45,6 +45,9 @@ func (c *Client) WithView(vb ViewBinding) (*Client, error) {
 	if c == nil {
 		return nil, fmt.Errorf("%w: nil client", ErrInvalidViewRequest)
 	}
+	if c.txGate != nil {
+		return nil, fmt.Errorf("%w: transaction client cannot rebind views", ErrInvalidViewRequest)
+	}
 	if vb.LayerID == "" {
 		if vb.Fence != 0 {
 			return nil, fmt.Errorf("%w: main view cannot carry non-zero fence %d", viewprotocol.ErrInvalidFence, vb.Fence)
