@@ -692,4 +692,154 @@ describe("Client.transaction (v1.1)", () => {
     expect(isTransactionOutcomeUnknown(timeoutErr)).toBe(true);
     expect(inFlightDelCalls).toBe(0);
   });
+
+  it("preserves proxy guards on fluent methods, tracks rawPost/rawDelete bodies, and drains StreamWriter/aborted streams", async () => {
+    let fsMainPutHits = 0;
+    let mergeHits = 0;
+    let partUploadProceed!: () => void;
+    let partUploadEntered!: () => void;
+    const partUploadEnteredPromise = new Promise<void>((resolve) => {
+      partUploadEntered = resolve;
+    });
+
+    const srv = await startServer((req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (req.method === "POST" && u.pathname === "/v1/layers") {
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, state: "active" });
+        return;
+      }
+      if (req.method === "POST" && u.pathname === `/v1/layers/${TEST_LAYER_ID}/merge`) {
+        mergeHits++;
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "merged", applied_paths: 1 });
+        return;
+      }
+      if (req.method === "DELETE" && u.pathname === `/v1/layers/${TEST_LAYER_ID}`) {
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "deleted" });
+        return;
+      }
+      if (u.pathname.startsWith("/v1/fs/")) {
+        fsMainPutHits++;
+        sendJSON(res, 200, { revision: 1 });
+        return;
+      }
+      if (req.method === "POST" && u.pathname === `/v1/views/${TEST_LAYER_ID}/v1/fs/dir`) {
+        sendJSON(res, 200, { ok: true });
+        return;
+      }
+      if (req.method === "GET" && u.pathname === `/v1/views/${TEST_LAYER_ID}/v1/fs/chunked.bin`) {
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.write(Buffer.from("chunk-1"));
+        req.on("close", () => res.destroy());
+        return;
+      }
+      if (req.method === "POST" && u.pathname === `/v1/views/${TEST_LAYER_ID}/v2/uploads/initiate`) {
+        sendJSON(res, 200, {
+          upload_id: "u1",
+          key: "k1",
+          part_size: 4,
+          total_parts: 2,
+          checksum_contract: { required: false },
+        });
+        return;
+      }
+      if (req.method === "POST" && u.pathname === `/v1/views/${TEST_LAYER_ID}/v2/uploads/u1/presign`) {
+        sendJSON(res, 200, { number: 1, url: `${srv.url}/s3-part-1` });
+        return;
+      }
+      if (req.method === "PUT" && u.pathname === "/s3-part-1") {
+        partUploadEntered();
+        partUploadProceed = () => {
+          res.writeHead(200, { ETag: '"e1"' });
+          res.end();
+        };
+        return;
+      }
+      if (req.method === "POST" && u.pathname === `/v1/views/${TEST_LAYER_ID}/v2/uploads/u1/abort`) {
+        sendJSON(res, 200, { status: "aborted" });
+        return;
+      }
+      res.writeHead(500);
+      res.end();
+    });
+    activeServers.push(srv);
+
+    const client = new Client(srv.url, "k");
+
+    // 1. Fluent withSmallFileThreshold(n) retains managed proxy & blocks withView escape; consumed rawPost merges cleanly.
+    const okRes = await client.transaction(async (tx) => {
+      const chained = tx.withSmallFileThreshold(1024);
+      expect(chained).toBe(tx);
+      expect(() => chained.withView({ layerId: "" })).toThrow(InvalidLayerViewRequestError);
+      await expect(chained.transaction(async () => {})).rejects.toBeInstanceOf(InvalidLayerViewRequestError);
+
+      const rawResp = await chained.rawPost("/v1/fs/dir?mkdir=1", {});
+      const parsed = (await rawResp.json()) as { ok?: boolean };
+      expect(parsed.ok).toBe(true);
+    });
+    expect(okRes.status).toBe("merged");
+    expect(fsMainPutHits).toBe(0);
+    expect(mergeHits).toBe(1);
+
+    // 2. Unread rawPost response body remains pending ("inflight") and never merges; cancel() afterwards resolves cleanly.
+    let heldRawResp: Response | undefined;
+    let rawPendingErr: unknown;
+    try {
+      await client.transaction(async (tx) => {
+        heldRawResp = await tx.rawPost("/v1/fs/dir?mkdir=1", {});
+      });
+    } catch (e) {
+      rawPendingErr = e;
+    }
+    await expect(heldRawResp?.body?.cancel()).resolves.toBeUndefined();
+    expect(isTransactionAborted(rawPendingErr)).toBe(true);
+    expect((rawPendingErr as TransactionAbortedError).stage).toBe("inflight");
+    expect((rawPendingErr as TransactionAbortedError).cause).toBeInstanceOf(TransactionPendingIOError);
+    expect(mergeHits).toBe(1);
+
+    // 3. Outer signal abort on open readStream releases stream slot -> stage="merge" (not "inflight") and cancel() resolves cleanly.
+    const ac = new AbortController();
+    let heldStream: ReadableStream<Uint8Array> | undefined;
+    let signalAbortErr: unknown;
+    try {
+      await client.transaction(
+        async (tx) => {
+          heldStream = await tx.readStream("/chunked.bin");
+          await new Promise((r) => setTimeout(r, 10));
+          ac.abort(new Error("caller-stop"));
+        },
+        { signal: ac.signal }
+      );
+    } catch (e) {
+      signalAbortErr = e;
+    }
+    await expect(heldStream?.cancel()).resolves.toBeUndefined();
+    expect(isTransactionAborted(signalAbortErr)).toBe(true);
+    expect((signalAbortErr as TransactionAbortedError).stage).toBe("merge");
+    expect(mergeHits).toBe(1);
+
+    // 4. Concurrent StreamWriter.complete failure cannot prematurely release txGate while part 1 is still uploading.
+    let bgPartPromise!: Promise<void>;
+    let firstCompletePromise!: Promise<void>;
+    let swPendingErr: unknown;
+    try {
+      await client.transaction(async (tx) => {
+        const sw = tx.newStreamWriter("/stream.bin", 8);
+        bgPartPromise = sw.writePart(1, new Uint8Array([1, 2, 3, 4]));
+        bgPartPromise.catch(() => {});
+        await partUploadEnteredPromise;
+        firstCompletePromise = sw.complete(2, new Uint8Array([5, 6, 7, 8]));
+        firstCompletePromise.catch(() => {});
+        // Second concurrent complete throws synchronously ("stream writer is closing") and must NOT release txGate!
+        await expect(sw.complete(2, new Uint8Array([5]))).rejects.toThrow(/closing/);
+      });
+    } catch (e) {
+      swPendingErr = e;
+    } finally {
+      partUploadProceed?.();
+      await Promise.allSettled([bgPartPromise, firstCompletePromise]);
+    }
+    expect(isTransactionAborted(swPendingErr)).toBe(true);
+    expect((swPendingErr as TransactionAbortedError).stage).toBe("inflight");
+    expect(mergeHits).toBe(1);
+  });
 });

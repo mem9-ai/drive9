@@ -171,9 +171,12 @@ func (sw *StreamWriter) uploadPartForPlan(ctx context.Context, plan *uploadPlanV
 // This method is concurrency-safe.
 // Returns an error if the writer is already completed, aborted, or has a prior error.
 func (sw *StreamWriter) WritePart(ctx context.Context, partNum int, data []byte) error {
-	if sw.client != nil && sw.client.txGate != nil && sw.client.txGate.isClosed() {
-		return ErrTransactionClosed
+	opDone, err := sw.client.enterTxOp(&ctx)
+	if err != nil {
+		return err
 	}
+	defer opDone()
+
 	sw.mu.Lock()
 	if sw.err != nil {
 		err := sw.err
@@ -201,6 +204,13 @@ func (sw *StreamWriter) WritePart(ctx context.Context, partNum int, data []byte)
 	}
 	plan := sw.plan
 
+	bgCtx := ctx
+	bgDone, bgErr := sw.client.enterTxOp(&bgCtx)
+	if bgErr != nil {
+		sw.mu.Unlock()
+		return bgErr
+	}
+
 	// Add to inflight INSIDE the mutex so Complete()'s Wait() cannot
 	// race — it can only call Wait() after acquiring the lock, and by
 	// then Add(1) has already been called.
@@ -215,21 +225,17 @@ func (sw *StreamWriter) WritePart(ctx context.Context, partNum int, data []byte)
 	select {
 	case sw.sem <- struct{}{}:
 	case <-ctx.Done():
+		bgDone()
 		sw.inflight.Done()
 		return ctx.Err()
 	}
 
 	go func() {
+		defer bgDone()
 		defer sw.inflight.Done()
 		defer func() { <-sw.sem }()
-		partCtx := ctx
-		if sw.client != nil && sw.client.txGate != nil {
-			var stopCtx context.CancelFunc
-			partCtx, stopCtx = sw.client.txGate.bindContext(ctx)
-			defer stopCtx()
-		}
 
-		cp, err := sw.uploadPartForPlan(partCtx, plan, partNum, buf)
+		cp, err := sw.uploadPartForPlan(bgCtx, plan, partNum, buf)
 		if err != nil {
 			sw.setError(err)
 			return
@@ -248,12 +254,15 @@ func (sw *StreamWriter) WritePart(ctx context.Context, partNum int, data []byte)
 // finalPartNum/finalPartData can be used for the last (possibly partial) part.
 // If finalPartData is empty, no additional part is uploaded.
 func (sw *StreamWriter) Complete(ctx context.Context, finalPartNum int, finalPartData []byte) error {
-	if sw.client != nil && sw.client.txGate != nil && sw.client.txGate.isClosed() {
-		sw.releaseTx()
-		return ErrTransactionClosed
+	opDone, err := sw.client.enterTxOp(&ctx)
+	if err != nil {
+		return err
 	}
-	defer sw.releaseTx()
+	defer opDone()
+
 	// Seal the writer first so no new WritePart calls can sneak in.
+	// Only the single caller that transitions sw.closing false -> true may
+	// release the writer-level txGate hold after all inflight parts finish.
 	sw.mu.Lock()
 	if sw.completed {
 		sw.mu.Unlock()
@@ -269,6 +278,7 @@ func (sw *StreamWriter) Complete(ctx context.Context, finalPartNum int, finalPar
 	}
 	sw.closing = true
 	sw.mu.Unlock()
+	defer sw.releaseTx()
 
 	// Now wait — no new WritePart can pass the closing check above.
 	sw.inflight.Wait()
@@ -330,21 +340,39 @@ func (sw *StreamWriter) Complete(ctx context.Context, finalPartNum int, finalPar
 // Waits for inflight parts to finish before aborting.
 // After Abort, no further WritePart or Complete calls are accepted.
 func (sw *StreamWriter) Abort(ctx context.Context) error {
-	defer sw.releaseTx()
+	var opDone func()
+	if sw.client != nil && sw.client.txGate != nil && !sw.client.txGate.isClosed() {
+		var err error
+		opDone, err = sw.client.enterTxOp(&ctx)
+		if err != nil {
+			opDone = nil
+		}
+	}
+	if opDone != nil {
+		defer opDone()
+	}
+
 	// Seal the writer so no new WritePart calls can start.
 	sw.mu.Lock()
 	if sw.aborted {
 		sw.mu.Unlock()
 		return nil // already aborted
 	}
+	ownsClosing := !sw.closing
 	sw.closing = true
 	sw.mu.Unlock()
+	if ownsClosing {
+		defer sw.releaseTx()
+	}
 
 	sw.inflight.Wait()
 
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 
+	if sw.aborted {
+		return nil
+	}
 	sw.aborted = true
 
 	if !sw.started || sw.plan == nil {

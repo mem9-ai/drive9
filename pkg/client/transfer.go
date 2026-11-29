@@ -1943,6 +1943,9 @@ func (c *Client) resolveReadTargetOrExtentPlan(ctx context.Context, path string)
 // If the target's presigned object URL expired, the returned error matches
 // IsPresignExpired so callers can resolve a fresh target and retry.
 func (c *Client) ReadObjectRange(ctx context.Context, target *ReadTarget, offset, length int64) (io.ReadCloser, error) {
+	if c != nil && c.txGate != nil && c.txGate.isClosed() {
+		return nil, ErrTransactionClosed
+	}
 	if target == nil || target.ObjectURL == "" {
 		return nil, fmt.Errorf("read target is required")
 	}
@@ -2200,7 +2203,13 @@ type limitedReadCloser struct {
 	h http.Header
 }
 
-func (l *limitedReadCloser) Read(p []byte) (int, error) { return l.r.Read(p) }
+func (l *limitedReadCloser) Read(p []byte) (int, error) {
+	n, err := l.r.Read(p)
+	if err != nil {
+		_ = l.c.Close()
+	}
+	return n, err
+}
 func (l *limitedReadCloser) Close() error               { return l.c.Close() }
 
 // Header exposes the first-hop response headers (including the resource

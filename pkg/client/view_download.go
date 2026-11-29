@@ -105,7 +105,7 @@ func (c *Client) doObjectLocation(ctx context.Context, sourceURL *url.URL, rawLo
 				return nil, err
 			}
 			if resp != nil && resp.Body != nil {
-				resp.Body = &txTrackedReadCloser{ReadCloser: resp.Body, finish: finish}
+				resp.Body = newTxTrackedReadCloser(mergedCtx, resp.Body, finish)
 			} else {
 				finish()
 			}

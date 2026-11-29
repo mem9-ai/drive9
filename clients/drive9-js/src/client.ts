@@ -119,8 +119,10 @@ import {
 } from "./transfer.js";
 import { Semaphore } from "./utils.js";
 import {
+  InvalidLayerViewRequestError,
   assertClientTxOpen,
   clientFetch,
+  getClientTxGate,
   getClientViewBinding,
   hasActiveLayerView,
   setClientViewBinding,
@@ -304,6 +306,9 @@ export class Client {
   }
 
   withView(binding: ViewBinding): Client {
+    if (getClientTxGate(this)) {
+      throw new InvalidLayerViewRequestError("transaction client cannot rebind views");
+    }
     const validated = validateViewBinding(binding, this.baseUrl);
     const cp = new Client(this.baseUrl, this.apiKey ?? "");
     cp.smallFileThreshold = this.smallFileThreshold;

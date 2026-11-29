@@ -45,6 +45,7 @@ export class StreamWriter {
   private inflight: number;
   private inflightZeroResolvers: (() => void)[];
   #txRelease?: () => void;
+  #abortPromise?: Promise<void>;
 
   constructor(
     client: Client,
@@ -95,41 +96,70 @@ export class StreamWriter {
 
   async writePart(partNum: number, data: Uint8Array): Promise<void> {
     assertClientTxOpen(this.client);
-    if (this.state.err) {
-      throw this.state.err;
-    }
-    if (partNum < 1) {
-      throw new Drive9Error("part number must be >= 1");
-    }
-    if (hasActiveLayerView(this.client) && this.description) {
-      throw new UnsupportedInLayerViewError("description metadata is unsupported in layer view");
-    }
-    if (!this.state.started) {
-      try {
-        const plan = await this.initiate();
-        this.state.plan = plan;
-        this.state.started = true;
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (msg.includes("v2 upload API not available")) {
-          throw new Drive9Error("streaming upload requires v2 protocol: v2 upload API not available");
-        }
-        throw new Drive9Error(`initiate stream upload: ${msg}`);
+    const opRelease = getClientTxGate(this.client)?.acquire();
+    this.inflight++;
+    try {
+      if (this.state.err) {
+        throw this.state.err;
       }
-    }
-    if (this.state.err) {
-      throw this.state.err;
-    }
-    if (this.state.completed) {
-      throw new Drive9Error("stream writer already completed");
-    }
-    if (this.state.aborted) {
-      throw new Drive9Error("stream writer already aborted");
-    }
-    if (this.state.closing) {
-      throw new Drive9Error("stream writer is closing");
-    }
+      if (partNum < 1) {
+        throw new Drive9Error("part number must be >= 1");
+      }
+      if (hasActiveLayerView(this.client) && this.description) {
+        throw new UnsupportedInLayerViewError("description metadata is unsupported in layer view");
+      }
+      if (this.state.completed) {
+        throw new Drive9Error("stream writer already completed");
+      }
+      if (this.state.aborted) {
+        throw new Drive9Error("stream writer already aborted");
+      }
+      if (this.state.closing) {
+        throw new Drive9Error("stream writer is closing");
+      }
+      await this.#ensureInitiated();
+      if (this.state.err) {
+        throw this.state.err;
+      }
+      if (this.state.completed) {
+        throw new Drive9Error("stream writer already completed");
+      }
+      if (this.state.aborted) {
+        throw new Drive9Error("stream writer already aborted");
+      }
+      if (this.state.closing) {
+        throw new Drive9Error("stream writer is closing");
+      }
 
+      await this.#uploadSinglePart(partNum, data);
+    } finally {
+      this.inflight--;
+      if (this.inflight === 0) {
+        for (const r of this.inflightZeroResolvers) r();
+        this.inflightZeroResolvers = [];
+      }
+      opRelease?.();
+    }
+  }
+
+  async #ensureInitiated(): Promise<void> {
+    if (this.state.started) {
+      return;
+    }
+    try {
+      const plan = await this.initiate();
+      this.state.plan = plan;
+      this.state.started = true;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (msg.includes("v2 upload API not available")) {
+        throw new Drive9Error("streaming upload requires v2 protocol: v2 upload API not available");
+      }
+      throw new Drive9Error(`initiate stream upload: ${msg}`);
+    }
+  }
+
+  async #uploadSinglePart(partNum: number, data: Uint8Array): Promise<void> {
     const plan = this.state.plan!;
     if (plan.total_parts && partNum > plan.total_parts) {
       throw new Drive9Error(
@@ -141,7 +171,6 @@ export class StreamWriter {
     }
 
     await this.sem.acquire();
-    this.inflight++;
     const client = this.client;
     const uploadId = plan.upload_id;
     try {
@@ -176,72 +205,105 @@ export class StreamWriter {
       throw this.state.err;
     } finally {
       this.sem.release();
-      this.inflight--;
-      if (this.inflight === 0) {
-        for (const r of this.inflightZeroResolvers) r();
-        this.inflightZeroResolvers = [];
-      }
     }
   }
 
   async complete(finalPartNum: number, finalPartData: Uint8Array): Promise<void> {
+    assertClientTxOpen(this.client);
+    const opRelease = getClientTxGate(this.client)?.acquire();
     try {
-      assertClientTxOpen(this.client);
-      if (this.state.err) {
-        throw this.state.err;
-      }
       if (this.state.completed) {
         throw new Drive9Error("stream writer already completed");
       }
       if (this.state.aborted) {
         throw new Drive9Error("stream writer already aborted");
       }
-      if (finalPartData.length > 0) {
-        await this.writePart(finalPartNum, finalPartData);
+      if (this.state.closing) {
+        throw new Drive9Error("stream writer is closing");
       }
-
       this.state.closing = true;
-      await this.waitInflight();
+      try {
+        await this.waitInflight();
 
-      if (!this.state.started || !this.state.plan) {
-        throw new Drive9Error("stream writer was never started");
-      }
-      if (this.state.err) {
-        throw this.state.err;
-      }
-
-      const plan = this.state.plan;
-      if (this.state.uploaded.size === 0) {
-        throw new Drive9Error("no parts uploaded in stream upload");
-      }
-      const maxPart = Math.max(...this.state.uploaded.keys());
-      const parts: CompletePart[] = [];
-      for (let i = 1; i <= maxPart; i++) {
-        const part = this.state.uploaded.get(i);
-        if (!part) {
-          throw new Drive9Error(`missing part ${i} in stream upload`);
+        if (this.state.err) {
+          throw this.state.err;
         }
-        parts.push(part);
-      }
+        if (this.state.aborted) {
+          throw new Drive9Error("stream writer already aborted");
+        }
+        if (finalPartData.length > 0) {
+          if (finalPartNum < 1) {
+            throw new Drive9Error("part number must be >= 1");
+          }
+          if (hasActiveLayerView(this.client) && this.description) {
+            throw new UnsupportedInLayerViewError("description metadata is unsupported in layer view");
+          }
+          await this.#ensureInitiated();
+          await this.#uploadSinglePart(finalPartNum, finalPartData);
+        }
 
-      await completeUploadV2(this.client, plan.upload_id, parts, this.tags);
-      this.state.completed = true;
+        if (!this.state.started || !this.state.plan) {
+          throw new Drive9Error("stream writer was never started");
+        }
+        if (this.state.err) {
+          throw this.state.err;
+        }
+
+        const plan = this.state.plan;
+        if (this.state.uploaded.size === 0) {
+          throw new Drive9Error("no parts uploaded in stream upload");
+        }
+        const maxPart = Math.max(...this.state.uploaded.keys());
+        const parts: CompletePart[] = [];
+        for (let i = 1; i <= maxPart; i++) {
+          const part = this.state.uploaded.get(i);
+          if (!part) {
+            throw new Drive9Error(`missing part ${i} in stream upload`);
+          }
+          parts.push(part);
+        }
+
+        await completeUploadV2(this.client, plan.upload_id, parts, this.tags);
+        this.state.completed = true;
+      } finally {
+        await this.waitInflight();
+        if (this.#abortPromise) {
+          await this.#abortPromise.catch(() => {});
+        }
+        this.#releaseTx();
+      }
     } finally {
-      this.#releaseTx();
+      opRelease?.();
     }
   }
 
   async abort(): Promise<void> {
-    try {
-      if (this.state.completed || this.state.aborted) return;
-      this.state.aborted = true;
-      await this.waitInflight();
-      if (this.state.plan) {
-        await abortUploadV2(this.client, this.state.plan.upload_id);
-      }
-    } finally {
-      this.#releaseTx();
+    if (this.state.completed) return;
+    if (this.#abortPromise) {
+      await this.#abortPromise;
+      return;
     }
+    if (this.state.aborted) return;
+
+    const gate = getClientTxGate(this.client);
+    const opRelease = gate && !gate.isClosed() ? gate.acquire() : undefined;
+    const ownsClosing = !this.state.closing;
+    this.state.closing = true;
+    this.state.aborted = true;
+    this.#abortPromise = (async () => {
+      try {
+        await this.waitInflight();
+        if (this.state.plan && !gate?.isClosed()) {
+          await abortUploadV2(this.client, this.state.plan.upload_id);
+        }
+      } finally {
+        if (ownsClosing) {
+          this.#releaseTx();
+        }
+        opRelease?.();
+      }
+    })();
+    await this.#abortPromise;
   }
 
   private async waitInflight(): Promise<void> {

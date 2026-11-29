@@ -155,6 +155,11 @@ const STREAM_RETURNING_METHODS = new Set([
   "archive",
 ]);
 
+const RESPONSE_RETURNING_METHODS = new Set([
+  "rawPost",
+  "rawDelete",
+]);
+
 class ManagedTxGate implements ClientTxGate {
   private closed = false;
   private inflight = 0;
@@ -274,14 +279,6 @@ function wrapTrackedReadableStream(
 ): ReadableStream<Uint8Array> {
   const reader = inner.getReader();
   let settled = false;
-  const onAbort = () => {
-    void reader.cancel(txSignal.reason).catch(() => {});
-  };
-  if (txSignal.aborted) {
-    onAbort();
-  } else {
-    txSignal.addEventListener("abort", onAbort, { once: true });
-  }
   const finish = () => {
     if (!settled) {
       settled = true;
@@ -289,28 +286,75 @@ function wrapTrackedReadableStream(
       release();
     }
   };
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        const { done, value } = await reader.read();
-        if (done) {
+  const onAbort = () => {
+    const reason = abortReasonOf(txSignal);
+    finish();
+    void reader.cancel(reason).catch(() => {});
+  };
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        if (txSignal.aborted) {
+          const reason = abortReasonOf(txSignal);
           finish();
-          controller.close();
-          return;
+          throw reason;
         }
-        controller.enqueue(value);
-      } catch (err) {
-        finish();
-        throw err;
-      }
+        try {
+          const { done, value } = await reader.read();
+          if (txSignal.aborted) {
+            const reason = abortReasonOf(txSignal);
+            finish();
+            throw reason;
+          }
+          if (done) {
+            finish();
+            controller.close();
+            return;
+          }
+          controller.enqueue(value);
+        } catch (err) {
+          finish();
+          throw err;
+        }
+      },
+      async cancel(reason) {
+        try {
+          await reader.cancel(reason);
+        } catch (err) {
+          if (!txSignal.aborted) {
+            throw err;
+          }
+        } finally {
+          finish();
+        }
+      },
     },
-    async cancel(reason) {
-      try {
-        await reader.cancel(reason);
-      } finally {
-        finish();
-      }
-    },
+    { highWaterMark: 0 }
+  );
+  if (txSignal.aborted) {
+    onAbort();
+  } else {
+    txSignal.addEventListener("abort", onAbort, { once: true });
+  }
+  return stream;
+}
+
+function wrapTrackedResponse(resp: Response, txSignal: AbortSignal, release: () => void): Response {
+  if (
+    !resp.body ||
+    resp.bodyUsed ||
+    resp.status === 204 ||
+    resp.status === 205 ||
+    resp.status === 304
+  ) {
+    release();
+    return resp;
+  }
+  const trackedBody = wrapTrackedReadableStream(resp.body, txSignal, release);
+  return new Response(trackedBody, {
+    status: resp.status,
+    statusText: resp.statusText,
+    headers: resp.headers,
   });
 }
 
@@ -360,7 +404,10 @@ function createManagedTransactionClient(
         return value;
       }
       if (typeof prop === "string" && SYNC_NON_NETWORK_METHODS.has(prop)) {
-        return value.bind(target);
+        return (...args: unknown[]) => {
+          const out = (value as (...a: unknown[]) => unknown).apply(target, args);
+          return out === target ? proxy : out;
+        };
       }
       if (typeof prop === "string" && STREAM_RETURNING_METHODS.has(prop)) {
         return async (...args: unknown[]) => {
@@ -377,10 +424,26 @@ function createManagedTransactionClient(
           }
         };
       }
+      if (typeof prop === "string" && RESPONSE_RETURNING_METHODS.has(prop)) {
+        return async (...args: unknown[]) => {
+          const release = gate.acquire();
+          try {
+            const resp = (await (value as (...a: unknown[]) => Promise<Response>).apply(
+              target,
+              args
+            )) as Response;
+            return wrapTrackedResponse(resp, gate.signal, release);
+          } catch (err) {
+            release();
+            throw err;
+          }
+        };
+      }
       return async (...args: unknown[]) => {
         const release = gate.acquire();
         try {
-          return await (value as (...a: unknown[]) => unknown).apply(target, args);
+          const out = await (value as (...a: unknown[]) => unknown).apply(target, args);
+          return out === target ? proxy : out;
         } finally {
           release();
         }

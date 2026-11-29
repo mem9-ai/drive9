@@ -393,6 +393,9 @@ func (c *Client) serveExtentPlan(ctx context.Context, path string, resp *http.Re
 // FetchExtentBlockRange fetches [offset, offset+length) of the object behind
 // a read-plan block URL by narrowing the presigned GET with a Range header.
 func (c *Client) FetchExtentBlockRange(ctx context.Context, blockURL string, offset, length int64) (io.ReadCloser, error) {
+	if c != nil && c.txGate != nil && c.txGate.isClosed() {
+		return nil, ErrTransactionClosed
+	}
 	if blockURL == "" {
 		return nil, fmt.Errorf("extent block URL is required")
 	}
@@ -434,6 +437,7 @@ type cappedBody struct {
 
 func (b *cappedBody) Read(p []byte) (int, error) {
 	if b.remaining <= 0 {
+		_ = b.rc.Close()
 		return 0, io.EOF
 	}
 	if int64(len(p)) > b.remaining {
@@ -442,7 +446,11 @@ func (b *cappedBody) Read(p []byte) (int, error) {
 	n, err := b.rc.Read(p)
 	b.remaining -= int64(n)
 	if err == io.EOF && b.remaining > 0 {
+		_ = b.rc.Close()
 		return n, io.ErrUnexpectedEOF
+	}
+	if err != nil || b.remaining <= 0 {
+		_ = b.rc.Close()
 	}
 	return n, err
 }

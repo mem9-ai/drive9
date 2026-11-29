@@ -62,6 +62,12 @@ func (c *Client) WatchEvents(ctx context.Context, actor string, handler EventHan
 
 // WatchEventsWithLifecycle is WatchEvents with optional lifecycle callbacks.
 func (c *Client) WatchEventsWithLifecycle(ctx context.Context, actor string, handler EventHandler, lifecycle EventLifecycle) {
+	if c != nil && c.txGate != nil && c.txGate.isClosed() {
+		if lifecycle.OnDisconnected != nil {
+			lifecycle.OnDisconnected(ErrTransactionClosed)
+		}
+		return
+	}
 	if c.view.LayerID != "" {
 		if lifecycle.OnDisconnected != nil {
 			lifecycle.OnDisconnected(viewprotocol.ErrUnsupportedInLayerView)
@@ -116,6 +122,9 @@ func (c *Client) WatchEventsWithLifecycle(ctx context.Context, actor string, han
 }
 
 func (c *Client) streamEvents(ctx context.Context, since uint64, actor string, handler EventHandler, onCurrent func(seq uint64)) error {
+	if c != nil && c.txGate != nil && c.txGate.isClosed() {
+		return ErrTransactionClosed
+	}
 	if c.view.LayerID != "" {
 		return viewprotocol.ErrUnsupportedInLayerView
 	}

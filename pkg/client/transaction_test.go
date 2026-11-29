@@ -9,14 +9,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/stretchr/testify/require"
 )
 
 const testTxLayerID = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
@@ -43,7 +43,9 @@ func TestTransactionHappyPathAndIsolation(t *testing.T) {
 
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/layers":
-			require.NoError(t, json.NewDecoder(r.Body).Decode(&gotCreate))
+			if err := json.NewDecoder(r.Body).Decode(&gotCreate); err != nil {
+				t.Errorf("decode create layer body: %v", err)
+			}
 			writeJSONResp(w, http.StatusOK, LayerInfo{
 				LayerID:      testTxLayerID,
 				BaseRootPath: gotCreate.BaseRootPath,
@@ -126,38 +128,38 @@ func TestTransactionHappyPathAndIsolation(t *testing.T) {
 		BaseRootPath: "/workspace",
 		Name:         "tx-1",
 	}, func(ctx context.Context, tx *Client) error {
-		require.NoError(t, tx.MkdirCtx(ctx, "/workspace/out", 0o755))
-		require.NoError(t, tx.WriteCtx(ctx, "/workspace/out/draft.txt", []byte("atomic-payload")))
-		require.NoError(t, tx.RenameCtx(ctx, "/workspace/out/draft.txt", "/workspace/out/final.txt"))
-		require.NoError(t, tx.DeleteCtx(ctx, "/workspace/existing.txt"))
+		txAssertNoError(t, tx.MkdirCtx(ctx, "/workspace/out", 0o755))
+		txAssertNoError(t, tx.WriteCtx(ctx, "/workspace/out/draft.txt", []byte("atomic-payload")))
+		txAssertNoError(t, tx.RenameCtx(ctx, "/workspace/out/draft.txt", "/workspace/out/final.txt"))
+		txAssertNoError(t, tx.DeleteCtx(ctx, "/workspace/existing.txt"))
 
 		// Staged read sees own mutations before MergeLayer.
 		gotStaged, err := tx.ReadCtx(ctx, "/workspace/out/final.txt")
-		require.NoError(t, err)
-		require.Equal(t, []byte("atomic-payload"), gotStaged)
+		txAssertNoError(t, err)
+		txAssertEqual(t, []byte("atomic-payload"), gotStaged)
 
 		// Concurrent main read still sees pre-transaction state before MergeLayer.
 		gotMainBefore, err := c.ReadCtx(ctx, "/workspace/existing.txt")
-		require.NoError(t, err)
-		require.Equal(t, []byte("v1"), gotMainBefore)
+		txAssertNoError(t, err)
+		txAssertEqual(t, []byte("v1"), gotMainBefore)
 		_, err = c.ReadCtx(ctx, "/workspace/out/final.txt")
-		require.True(t, IsNotFound(err))
+		txAssertTrue(t, IsNotFound(err))
 		return nil
 	})
-	require.NoError(t, err)
-	require.True(t, merged)
-	require.Equal(t, DefaultTransactionTTLSeconds, gotCreate.TTLSeconds)
-	require.Equal(t, "/workspace", gotCreate.BaseRootPath)
-	require.Equal(t, testTxLayerID, res.LayerID)
-	require.Equal(t, "merged", res.Status)
-	require.Equal(t, 3, res.AppliedPaths)
-	require.Zero(t, deleteCalls.Load())
+	txAssertNoError(t, err)
+	txAssertTrue(t, merged)
+	txAssertEqual(t, DefaultTransactionTTLSeconds, gotCreate.TTLSeconds)
+	txAssertEqual(t, "/workspace", gotCreate.BaseRootPath)
+	txAssertEqual(t, testTxLayerID, res.LayerID)
+	txAssertEqual(t, "merged", res.Status)
+	txAssertEqual(t, 3, res.AppliedPaths)
+	txAssertZero(t, deleteCalls.Load())
 
 	gotMainAfter, err := c.ReadCtx(ctx, "/workspace/out/final.txt")
-	require.NoError(t, err)
-	require.Equal(t, []byte("atomic-payload"), gotMainAfter)
+	txAssertNoError(t, err)
+	txAssertEqual(t, []byte("atomic-payload"), gotMainAfter)
 	_, err = c.ReadCtx(ctx, "/workspace/existing.txt")
-	require.True(t, IsNotFound(err))
+	txAssertTrue(t, IsNotFound(err))
 }
 
 func TestTransactionPhase1ValidationZeroNetwork(t *testing.T) {
@@ -173,40 +175,40 @@ func TestTransactionPhase1ValidationZeroNetwork(t *testing.T) {
 
 	var nilClient *Client
 	_, err := nilClient.Transaction(ctx, TransactionOptions{}, func(context.Context, *Client) error { return nil })
-	require.ErrorIs(t, err, ErrInvalidViewRequest)
+	txAssertErrorIs(t, err, ErrInvalidViewRequest)
 
 	//nolint:staticcheck // SA1012: intentionally testing nil context guard
 	_, err = c.Transaction(nil, TransactionOptions{}, func(context.Context, *Client) error { return nil })
-	require.ErrorIs(t, err, ErrInvalidViewRequest)
+	txAssertErrorIs(t, err, ErrInvalidViewRequest)
 
 	_, err = c.Transaction(ctx, TransactionOptions{}, nil)
-	require.ErrorIs(t, err, ErrInvalidViewRequest)
+	txAssertErrorIs(t, err, ErrInvalidViewRequest)
 
 	viewClient, err := c.WithView(ViewBinding{LayerID: testTxLayerID})
-	require.NoError(t, err)
+	txAssertNoError(t, err)
 	_, err = viewClient.Transaction(ctx, TransactionOptions{}, func(context.Context, *Client) error { return nil })
-	require.ErrorIs(t, err, ErrNestedTransactionUnsupported)
+	txAssertErrorIs(t, err, ErrNestedTransactionUnsupported)
 
 	for _, badTTL := range []int64{-1, -100, MaxTransactionTTLSeconds + 1} {
 		_, err = c.Transaction(ctx, TransactionOptions{TTLSeconds: badTTL}, func(context.Context, *Client) error { return nil })
-		require.ErrorIs(t, err, ErrInvalidViewRequest)
+		txAssertErrorIs(t, err, ErrInvalidViewRequest)
 	}
 
 	for _, badTimeout := range []time.Duration{-time.Second, MaxTransactionCleanupTimeout + time.Millisecond} {
 		_, err = c.Transaction(ctx, TransactionOptions{CleanupTimeout: badTimeout}, func(context.Context, *Client) error { return nil })
-		require.ErrorIs(t, err, ErrInvalidViewRequest)
+		txAssertErrorIs(t, err, ErrInvalidViewRequest)
 	}
 
 	badOriginClient := New("ftp://example.com", "k")
 	_, err = badOriginClient.Transaction(ctx, TransactionOptions{}, func(context.Context, *Client) error { return nil })
-	require.ErrorIs(t, err, ErrInvalidViewRequest)
+	txAssertErrorIs(t, err, ErrInvalidViewRequest)
 
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	_, err = c.Transaction(canceledCtx, TransactionOptions{}, func(context.Context, *Client) error { return nil })
-	require.ErrorIs(t, err, context.Canceled)
+	txAssertErrorIs(t, err, context.Canceled)
 
-	require.Zero(t, hits.Load(), "Phase 1 validation failures must perform zero HTTP calls")
+	txAssertZero(t, hits.Load(), "Phase 1 validation failures must perform zero HTTP calls")
 }
 
 func TestTransactionCreateLayerFailuresAndNoRedirect(t *testing.T) {
@@ -229,11 +231,11 @@ func TestTransactionCreateLayerFailuresAndNoRedirect(t *testing.T) {
 			called = true
 			return nil
 		})
-		require.Error(t, err)
-		require.False(t, IsTransactionAborted(err))
-		require.False(t, IsTransactionOutcomeUnknown(err))
-		require.False(t, called)
-		require.Zero(t, targetHits.Load())
+		txAssertError(t, err)
+		txAssertFalse(t, IsTransactionAborted(err))
+		txAssertFalse(t, IsTransactionOutcomeUnknown(err))
+		txAssertFalse(t, called)
+		txAssertZero(t, targetHits.Load())
 	})
 
 	t.Run("503 layer create disabled unwrapped", func(t *testing.T) {
@@ -251,11 +253,11 @@ func TestTransactionCreateLayerFailuresAndNoRedirect(t *testing.T) {
 			return nil
 		})
 		var se *StatusError
-		require.ErrorAs(t, err, &se)
-		require.Equal(t, http.StatusServiceUnavailable, se.StatusCode)
-		require.Equal(t, "LAYER_CREATE_DISABLED", se.Code)
-		require.False(t, IsTransactionAborted(err))
-		require.False(t, IsTransactionOutcomeUnknown(err))
+		txAssertErrorAs(t, err, &se)
+		txAssertEqual(t, http.StatusServiceUnavailable, se.StatusCode)
+		txAssertEqual(t, "LAYER_CREATE_DISABLED", se.Code)
+		txAssertFalse(t, IsTransactionAborted(err))
+		txAssertFalse(t, IsTransactionOutcomeUnknown(err))
 	})
 
 	t.Run("200 trailing json rejected", func(t *testing.T) {
@@ -270,8 +272,8 @@ func TestTransactionCreateLayerFailuresAndNoRedirect(t *testing.T) {
 			t.Fatal("callback must not run")
 			return nil
 		})
-		require.Error(t, err)
-		require.False(t, IsTransactionAborted(err))
+		txAssertError(t, err)
+		txAssertFalse(t, IsTransactionAborted(err))
 	})
 }
 
@@ -330,16 +332,16 @@ func TestTransactionPendingOperationsAbortAndNeverMerge(t *testing.T) {
 		close(br.unblock)
 		<-errDone
 
-		require.True(t, IsTransactionAborted(err))
-		require.ErrorIs(t, err, ErrTransactionPendingIO)
+		txAssertTrue(t, IsTransactionAborted(err))
+		txAssertErrorIs(t, err, ErrTransactionPendingIO)
 		var aborted *TransactionAbortedError
-		require.ErrorAs(t, err, &aborted)
-		require.Equal(t, TransactionStageInflight, aborted.Stage)
-		require.Equal(t, testTxLayerID, aborted.LayerID)
-		require.NoError(t, aborted.CleanupErr)
-		require.Zero(t, fsHits.Load(), "WriteStream had not sent any HTTP request yet")
-		require.Zero(t, mergeHits.Load(), "MergeLayer must never run when inflight > 0")
-		require.EqualValues(t, 1, deleteHits.Load())
+		txAssertErrorAs(t, err, &aborted)
+		txAssertEqual(t, TransactionStageInflight, aborted.Stage)
+		txAssertEqual(t, testTxLayerID, aborted.LayerID)
+		txAssertNoError(t, aborted.CleanupErr)
+		txAssertZero(t, fsHits.Load(), "WriteStream had not sent any HTTP request yet")
+		txAssertZero(t, mergeHits.Load(), "MergeLayer must never run when inflight > 0")
+		txAssertEqualValues(t, 1, deleteHits.Load())
 	})
 
 	t.Run("unfinished StreamWriter and unclosed ReadStream abort", func(t *testing.T) {
@@ -370,16 +372,16 @@ func TestTransactionPendingOperationsAbortAndNeverMerge(t *testing.T) {
 						return nil
 					}
 					rc, rErr := tx.ReadStream(ctx, "/doc.txt")
-					require.NoError(t, rErr)
+					txAssertNoError(t, rErr)
 					leakedStream = rc
 					return nil
 				})
 				if leakedStream != nil {
 					_ = leakedStream.Close()
 				}
-				require.ErrorIs(t, err, ErrTransactionPendingIO)
-				require.Zero(t, mergeHits.Load())
-				require.EqualValues(t, 1, deleteHits.Load())
+				txAssertErrorIs(t, err, ErrTransactionPendingIO)
+				txAssertZero(t, mergeHits.Load())
+				txAssertEqualValues(t, 1, deleteHits.Load())
 			})
 		}
 	})
@@ -412,13 +414,13 @@ func TestTransactionPendingOperationsAbortAndNeverMerge(t *testing.T) {
 			<-inHandler
 			return errors.New("abort while contextless write in flight")
 		})
-		require.True(t, IsTransactionAborted(err))
+		txAssertTrue(t, IsTransactionAborted(err))
 		select {
 		case <-canceledOnServer:
 		case <-time.After(3 * time.Second):
 			t.Fatal("server request context was not canceled when transaction exited")
 		}
-		require.ErrorIs(t, <-writeErrCh, context.Canceled)
+		txAssertErrorIs(t, <-writeErrCh, context.Canceled)
 	})
 }
 
@@ -459,64 +461,64 @@ func TestTransactionManagedGuardsPostSealAndRace(t *testing.T) {
 	// error-returning methods return ErrTransactionClosed and non-error getters do zero I/O.
 	warmClient := New(srv.URL, "secret-key")
 	warmClient.Warm(ctx)
-	require.EqualValues(t, 1, statusHits.Load())
+	txAssertEqualValues(t, 1, statusHits.Load())
 
 	var escapedTx *Client
 	var postSealSW *StreamWriter
 	_, err := warmClient.Transaction(ctx, TransactionOptions{}, func(ctx context.Context, tx *Client) error {
 		escapedTx = tx
-		require.Equal(t, testTxLayerID, tx.ViewBinding().LayerID)
-		require.Equal(t, srv.URL, tx.BaseURL())
-		require.Equal(t, "secret-key", tx.APIKey())
+		txAssertEqual(t, testTxLayerID, tx.ViewBinding().LayerID)
+		txAssertEqual(t, srv.URL, tx.BaseURL())
+		txAssertEqual(t, "secret-key", tx.APIKey())
 
 		_, wErr := tx.WithView(ViewBinding{LayerID: testTxLayerID})
-		require.ErrorIs(t, wErr, ErrInvalidViewRequest)
+		txAssertErrorIs(t, wErr, ErrInvalidViewRequest)
 		_, wErr = tx.WithView(ViewBinding{})
-		require.ErrorIs(t, wErr, ErrInvalidViewRequest)
+		txAssertErrorIs(t, wErr, ErrInvalidViewRequest)
 		_, wErr = tx.Transaction(ctx, TransactionOptions{}, func(context.Context, *Client) error { return nil })
-		require.ErrorIs(t, wErr, ErrNestedTransactionUnsupported)
+		txAssertErrorIs(t, wErr, ErrNestedTransactionUnsupported)
 
 		_, lErr := tx.CreateLayer(ctx, LayerCreateRequest{TTLSeconds: 60})
-		require.ErrorIs(t, lErr, ErrInvalidViewRequest)
+		txAssertErrorIs(t, lErr, ErrInvalidViewRequest)
 		_, lErr = tx.MergeLayer(ctx, testTxLayerID)
-		require.ErrorIs(t, lErr, ErrInvalidViewRequest)
+		txAssertErrorIs(t, lErr, ErrInvalidViewRequest)
 		_, lErr = tx.DeleteLayer(ctx, testTxLayerID, false)
-		require.ErrorIs(t, lErr, ErrInvalidViewRequest)
+		txAssertErrorIs(t, lErr, ErrInvalidViewRequest)
 		_, lErr = tx.RegisterMountLease(ctx, MountLeaseRequest{MountID: "m1"})
-		require.ErrorIs(t, lErr, ErrInvalidViewRequest)
+		txAssertErrorIs(t, lErr, ErrInvalidViewRequest)
 
 		return nil
 	})
-	require.NoError(t, err)
-	require.Zero(t, fsHits.Load())
+	txAssertNoError(t, err)
+	txAssertZero(t, fsHits.Load())
 
 	// Post-seal error-returning calls must fail with ErrTransactionClosed and zero network I/O.
-	require.ErrorIs(t, escapedTx.Write("/after.txt", []byte("x")), ErrTransactionClosed)
+	txAssertErrorIs(t, escapedTx.Write("/after.txt", []byte("x")), ErrTransactionClosed)
 	_, err = escapedTx.Read("/after.txt")
-	require.ErrorIs(t, err, ErrTransactionClosed)
+	txAssertErrorIs(t, err, ErrTransactionClosed)
 	_, err = escapedTx.ReadStream(ctx, "/after.txt")
-	require.ErrorIs(t, err, ErrTransactionClosed)
+	txAssertErrorIs(t, err, ErrTransactionClosed)
 	_, err = escapedTx.ReadStreamRange(ctx, "/after.txt", 0, 0)
-	require.ErrorIs(t, err, ErrTransactionClosed)
+	txAssertErrorIs(t, err, ErrTransactionClosed)
 	_, err = escapedTx.List("/")
-	require.ErrorIs(t, err, ErrTransactionClosed)
-	require.ErrorIs(t, escapedTx.Delete("/after.txt"), ErrTransactionClosed)
+	txAssertErrorIs(t, err, ErrTransactionClosed)
+	txAssertErrorIs(t, escapedTx.Delete("/after.txt"), ErrTransactionClosed)
 	_, err = escapedTx.GetMigrationCapabilities(ctx)
-	require.ErrorIs(t, err, ErrTransactionClosed)
+	txAssertErrorIs(t, err, ErrTransactionClosed)
 
 	nonExistentLocal := filepath.Join(t.TempDir(), "must-not-create.bin")
-	require.ErrorIs(t, escapedTx.DownloadToFile(ctx, "/remote.bin", nonExistentLocal, 10), ErrTransactionClosed)
-	require.NoFileExists(t, nonExistentLocal)
+	txAssertErrorIs(t, escapedTx.DownloadToFile(ctx, "/remote.bin", nonExistentLocal, 10), ErrTransactionClosed)
+	txAssertNoFileExists(t, nonExistentLocal)
 
 	postSealSW = escapedTx.NewStreamWriter(ctx, "/sw.bin", 10)
-	require.ErrorIs(t, postSealSW.WritePart(ctx, 1, []byte("abc")), ErrTransactionClosed)
-	require.ErrorIs(t, postSealSW.Complete(ctx, 1, []byte("abc")), ErrTransactionClosed)
+	txAssertErrorIs(t, postSealSW.WritePart(ctx, 1, []byte("abc")), ErrTransactionClosed)
+	txAssertErrorIs(t, postSealSW.Complete(ctx, 1, []byte("abc")), ErrTransactionClosed)
 
 	// Post-seal non-error getters on warm client: return cached values, zero network calls.
 	escapedTx.Warm(ctx)
-	require.EqualValues(t, 32768, escapedTx.SmallFileThreshold(ctx))
-	require.EqualValues(t, 10485760, escapedTx.MaxUploadBytes(ctx))
-	require.EqualValues(t, 1, statusHits.Load())
+	txAssertEqualValues(t, 32768, escapedTx.SmallFileThreshold(ctx))
+	txAssertEqualValues(t, 10485760, escapedTx.MaxUploadBytes(ctx))
+	txAssertEqualValues(t, 1, statusHits.Load())
 
 	// 2. Cold client: post-seal non-error getters return 0 with zero network calls.
 	coldClient := New(srv.URL, "secret-key")
@@ -525,12 +527,12 @@ func TestTransactionManagedGuardsPostSealAndRace(t *testing.T) {
 		coldEscaped = tx
 		return nil
 	})
-	require.NoError(t, err)
+	txAssertNoError(t, err)
 	coldEscaped.Warm(ctx)
-	require.Zero(t, coldEscaped.SmallFileThreshold(ctx))
-	require.Zero(t, coldEscaped.MaxUploadBytes(ctx))
-	require.EqualValues(t, 1, statusHits.Load(), "cold post-seal Warm/SmallFileThreshold/MaxUploadBytes must not fetch /v1/status")
-	require.Zero(t, fsHits.Load())
+	txAssertZero(t, coldEscaped.SmallFileThreshold(ctx))
+	txAssertZero(t, coldEscaped.MaxUploadBytes(ctx))
+	txAssertEqualValues(t, 1, statusHits.Load(), "cold post-seal Warm/SmallFileThreshold/MaxUploadBytes must not fetch /v1/status")
+	txAssertZero(t, fsHits.Load())
 
 	// 3. Linearized acquire vs seal race stress test.
 	for i := 0; i < 64; i++ {
@@ -566,10 +568,10 @@ func TestTransactionManagedGuardsPostSealAndRace(t *testing.T) {
 		wg.Wait()
 		raceSrv.Close()
 		if txErr != nil {
-			require.ErrorIs(t, txErr, ErrTransactionPendingIO)
-			require.Zero(t, raceMergeHits.Load(), "MergeLayer must not run if any concurrent Write beat seal()")
+			txAssertErrorIs(t, txErr, ErrTransactionPendingIO)
+			txAssertZero(t, raceMergeHits.Load(), "MergeLayer must not run if any concurrent Write beat seal()")
 		} else {
-			require.EqualValues(t, 1, raceMergeHits.Load())
+			txAssertEqualValues(t, 1, raceMergeHits.Load())
 		}
 	}
 }
@@ -607,12 +609,12 @@ func TestTransactionAbortPreMergeCancelCleanupValidationAndPanic(t *testing.T) {
 		}, func(context.Context, *Client) error {
 			return sentinel
 		})
-		require.Empty(t, gotForce, "DeleteLayer cleanup must use force=false")
-		require.True(t, IsTransactionAborted(err))
-		require.ErrorIs(t, err, sentinel)
-		require.ErrorIs(t, err, ErrConflict)
-		require.Equal(t, testTxLayerID, hookLayerID)
-		require.ErrorIs(t, hookCleanupErr, ErrConflict)
+		txAssertEmpty(t, gotForce, "DeleteLayer cleanup must use force=false")
+		txAssertTrue(t, IsTransactionAborted(err))
+		txAssertErrorIs(t, err, sentinel)
+		txAssertErrorIs(t, err, ErrConflict)
+		txAssertEqual(t, testTxLayerID, hookLayerID)
+		txAssertErrorIs(t, hookCleanupErr, ErrConflict)
 	})
 
 	t.Run("pre-MergeLayer caller cancellation aborts cleanly and never returns OutcomeUnknown", func(t *testing.T) {
@@ -636,20 +638,20 @@ func TestTransactionAbortPreMergeCancelCleanupValidationAndPanic(t *testing.T) {
 		c := New(srv.URL, "k")
 		_, err := c.Transaction(ctx, TransactionOptions{
 			OnCleanupError: func(layerID string, cErr error) {
-				require.Equal(t, testTxLayerID, layerID)
-				require.Error(t, cErr)
+				txAssertEqual(t, testTxLayerID, layerID)
+				txAssertError(t, cErr)
 				cleanupHookCalled.Store(true)
 			},
 		}, func(context.Context, *Client) error {
 			cancel()
 			return nil
 		})
-		require.True(t, IsTransactionAborted(err))
-		require.False(t, IsTransactionOutcomeUnknown(err))
-		require.ErrorIs(t, err, context.Canceled)
-		require.Zero(t, mergeHits.Load())
-		require.EqualValues(t, 1, deleteHits.Load(), "uncanceled cleanup context must still send DeleteLayer")
-		require.True(t, cleanupHookCalled.Load())
+		txAssertTrue(t, IsTransactionAborted(err))
+		txAssertFalse(t, IsTransactionOutcomeUnknown(err))
+		txAssertErrorIs(t, err, context.Canceled)
+		txAssertZero(t, mergeHits.Load())
+		txAssertEqualValues(t, 1, deleteHits.Load(), "uncanceled cleanup context must still send DeleteLayer")
+		txAssertTrue(t, cleanupHookCalled.Load())
 	})
 
 	t.Run("panic re-panics verbatim and still delivers OnCleanupError", func(t *testing.T) {
@@ -671,7 +673,7 @@ func TestTransactionAbortPreMergeCancelCleanupValidationAndPanic(t *testing.T) {
 		defer srv.Close()
 
 		c := New(srv.URL, "k")
-		require.PanicsWithValue(t, "boom-sentinel", func() {
+		txAssertPanicsWithValue(t, "boom-sentinel", func() {
 			_, _ = c.Transaction(context.Background(), TransactionOptions{
 				OnCleanupError: func(layerID string, err error) {
 					hookLayerID = layerID
@@ -681,9 +683,9 @@ func TestTransactionAbortPreMergeCancelCleanupValidationAndPanic(t *testing.T) {
 				panic("boom-sentinel")
 			})
 		})
-		require.EqualValues(t, 1, deleteHits.Load())
-		require.Equal(t, testTxLayerID, hookLayerID)
-		require.Error(t, hookErr)
+		txAssertEqualValues(t, 1, deleteHits.Load())
+		txAssertEqual(t, testTxLayerID, hookLayerID)
+		txAssertError(t, hookErr)
 	})
 
 	t.Run("OnCleanupError panic never replaces callback panic or suppresses TransactionAbortedError", func(t *testing.T) {
@@ -698,7 +700,7 @@ func TestTransactionAbortPreMergeCancelCleanupValidationAndPanic(t *testing.T) {
 
 		c := New(srv.URL, "k")
 		originalPanic := new(int)
-		require.PanicsWithValue(t, originalPanic, func() {
+		txAssertPanicsWithValue(t, originalPanic, func() {
 			_, _ = c.Transaction(context.Background(), TransactionOptions{
 				OnCleanupError: func(string, error) {
 					panic("hook failure")
@@ -716,16 +718,16 @@ func TestTransactionAbortPreMergeCancelCleanupValidationAndPanic(t *testing.T) {
 		}, func(context.Context, *Client) error {
 			return cbSentinel
 		})
-		require.True(t, IsTransactionAborted(err))
+		txAssertTrue(t, IsTransactionAborted(err))
 		var aborted *TransactionAbortedError
-		require.ErrorAs(t, err, &aborted)
-		require.Equal(t, testTxLayerID, aborted.LayerID)
-		require.Equal(t, TransactionStageCallback, aborted.Stage)
-		require.ErrorIs(t, err, cbSentinel)
+		txAssertErrorAs(t, err, &aborted)
+		txAssertEqual(t, testTxLayerID, aborted.LayerID)
+		txAssertEqual(t, TransactionStageCallback, aborted.Stage)
+		txAssertErrorIs(t, err, cbSentinel)
 		var se *StatusError
-		require.ErrorAs(t, aborted.CleanupErr, &se)
-		require.Equal(t, http.StatusInternalServerError, se.StatusCode)
-		require.Contains(t, aborted.CleanupErr.Error(), "on_cleanup_error hook panicked: hook failure")
+		txAssertErrorAs(t, aborted.CleanupErr, &se)
+		txAssertEqual(t, http.StatusInternalServerError, se.StatusCode)
+		txAssertContains(t, aborted.CleanupErr.Error(), "on_cleanup_error hook panicked: hook failure")
 	})
 
 	t.Run("DeleteLayer accepts reaping and 404 LAYER_NOT_FOUND, rejects generic 404", func(t *testing.T) {
@@ -756,11 +758,11 @@ func TestTransactionAbortPreMergeCancelCleanupValidationAndPanic(t *testing.T) {
 					return errors.New("abort")
 				})
 				var aborted *TransactionAbortedError
-				require.ErrorAs(t, err, &aborted)
+				txAssertErrorAs(t, err, &aborted)
 				if tc.wantClean {
-					require.NoError(t, aborted.CleanupErr)
+					txAssertNoError(t, aborted.CleanupErr)
 				} else {
-					require.Error(t, aborted.CleanupErr)
+					txAssertError(t, aborted.CleanupErr)
 				}
 			})
 		}
@@ -810,14 +812,14 @@ func TestTransactionMergeOutcomeThreeWayPartition(t *testing.T) {
 					KeepOnConflict: tc.keepOnConflict,
 				}, func(context.Context, *Client) error { return nil })
 
-				require.True(t, IsTransactionAborted(err))
-				require.False(t, IsTransactionOutcomeUnknown(err))
-				require.Equal(t, tc.wantConflict, IsMergeConflict(err))
+				txAssertTrue(t, IsTransactionAborted(err))
+				txAssertFalse(t, IsTransactionOutcomeUnknown(err))
+				txAssertEqual(t, tc.wantConflict, IsMergeConflict(err))
 				var aborted *TransactionAbortedError
-				require.ErrorAs(t, err, &aborted)
-				require.Equal(t, TransactionStageMerge, aborted.Stage)
-				require.Equal(t, tc.wantPreserved, aborted.Preserved)
-				require.Equal(t, tc.wantDelete, deleteHits.Load())
+				txAssertErrorAs(t, err, &aborted)
+				txAssertEqual(t, TransactionStageMerge, aborted.Stage)
+				txAssertEqual(t, tc.wantPreserved, aborted.Preserved)
+				txAssertEqual(t, tc.wantDelete, deleteHits.Load())
 			})
 		}
 	})
@@ -878,16 +880,16 @@ func TestTransactionMergeOutcomeThreeWayPartition(t *testing.T) {
 					fnCalls.Add(1)
 					return nil
 				})
-				require.True(t, IsTransactionOutcomeUnknown(err))
-				require.False(t, IsTransactionAborted(err))
+				txAssertTrue(t, IsTransactionOutcomeUnknown(err))
+				txAssertFalse(t, IsTransactionAborted(err))
 				var unknown *TransactionOutcomeUnknownError
-				require.ErrorAs(t, err, &unknown)
-				require.Equal(t, testTxLayerID, unknown.LayerID)
-				require.Error(t, unknown.Unwrap())
-				require.EqualValues(t, 1, fnCalls.Load())
-				require.EqualValues(t, 1, mergeCalls.Load())
-				require.Zero(t, deleteCalls.Load(), "OutcomeUnknown must never call DeleteLayer")
-				require.Zero(t, redirCalls.Load(), "MergeLayer must never follow redirects")
+				txAssertErrorAs(t, err, &unknown)
+				txAssertEqual(t, testTxLayerID, unknown.LayerID)
+				txAssertError(t, unknown.Unwrap())
+				txAssertEqualValues(t, 1, fnCalls.Load())
+				txAssertEqualValues(t, 1, mergeCalls.Load())
+				txAssertZero(t, deleteCalls.Load(), "OutcomeUnknown must never call DeleteLayer")
+				txAssertZero(t, redirCalls.Load(), "MergeLayer must never follow redirects")
 			})
 		}
 	})
@@ -917,10 +919,10 @@ func TestTransactionMergeOutcomeThreeWayPartition(t *testing.T) {
 		})
 		close(unblockServer)
 
-		require.True(t, IsTransactionOutcomeUnknown(err))
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.EqualValues(t, 1, mergeCalls.Load())
-		require.Zero(t, deleteCalls.Load())
+		txAssertTrue(t, IsTransactionOutcomeUnknown(err))
+		txAssertErrorIs(t, err, context.DeadlineExceeded)
+		txAssertEqualValues(t, 1, mergeCalls.Load())
+		txAssertZero(t, deleteCalls.Load())
 	})
 }
 
@@ -948,10 +950,353 @@ func TestTransactionReadStreamDrainedAllowsMerge(t *testing.T) {
 		}
 		defer func() { _ = rc.Close() }()
 		got, err := io.ReadAll(rc)
-		require.NoError(t, err)
-		require.Equal(t, []byte("ok-body"), got)
+		txAssertNoError(t, err)
+		txAssertEqual(t, []byte("ok-body"), got)
 		return nil
 	})
-	require.NoError(t, err)
-	require.Equal(t, "merged", res.Status)
+	txAssertNoError(t, err)
+	txAssertEqual(t, "merged", res.Status)
+}
+
+func txAssertNoError(t testing.TB, err error, msgAndArgs ...any) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("unexpected error: %v %v", err, msgAndArgs)
+	}
+}
+
+func txAssertError(t testing.TB, err error, msgAndArgs ...any) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected non-nil error %v", msgAndArgs)
+	}
+}
+
+func txAssertErrorIs(t testing.TB, err, target error, msgAndArgs ...any) {
+	t.Helper()
+	if !errors.Is(err, target) {
+		t.Fatalf("expected error %v to match %v %v", err, target, msgAndArgs)
+	}
+}
+
+func txAssertErrorAs(t testing.TB, err error, target any, msgAndArgs ...any) {
+	t.Helper()
+	if !errors.As(err, target) {
+		t.Fatalf("expected error %v to match %T %v", err, target, msgAndArgs)
+	}
+}
+
+func txAssertEqual[T any](t testing.TB, want, got T, msgAndArgs ...any) {
+	t.Helper()
+	if !reflect.DeepEqual(want, got) {
+		t.Fatalf("got %#v, want %#v %v", got, want, msgAndArgs)
+	}
+}
+
+func txAssertEqualValues(t testing.TB, want, got any, msgAndArgs ...any) {
+	t.Helper()
+	wv := reflect.ValueOf(want)
+	gv := reflect.ValueOf(got)
+	if wv.IsValid() && gv.IsValid() && gv.Type().ConvertibleTo(wv.Type()) {
+		if reflect.DeepEqual(want, gv.Convert(wv.Type()).Interface()) {
+			return
+		}
+	}
+	t.Fatalf("got %#v, want %#v %v", got, want, msgAndArgs)
+}
+
+func txAssertTrue(t testing.TB, cond bool, msgAndArgs ...any) {
+	t.Helper()
+	if !cond {
+		t.Fatalf("expected true %v", msgAndArgs)
+	}
+}
+
+func txAssertFalse(t testing.TB, cond bool, msgAndArgs ...any) {
+	t.Helper()
+	if cond {
+		t.Fatalf("expected false %v", msgAndArgs)
+	}
+}
+
+func txAssertZero(t testing.TB, v any, msgAndArgs ...any) {
+	t.Helper()
+	rv := reflect.ValueOf(v)
+	if rv.IsValid() && !rv.IsZero() {
+		t.Fatalf("expected zero value, got %#v %v", v, msgAndArgs)
+	}
+}
+
+func txAssertEmpty(t testing.TB, s string, msgAndArgs ...any) {
+	t.Helper()
+	if s != "" {
+		t.Fatalf("expected empty string, got %q %v", s, msgAndArgs)
+	}
+}
+
+func txAssertContains(t testing.TB, s, sub string, msgAndArgs ...any) {
+	t.Helper()
+	if !strings.Contains(s, sub) {
+		t.Fatalf("expected %q to contain %q %v", s, sub, msgAndArgs)
+	}
+}
+
+func txAssertNoFileExists(t testing.TB, p string, msgAndArgs ...any) {
+	t.Helper()
+	if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %q not to exist (stat err=%v) %v", p, err, msgAndArgs)
+	}
+}
+
+func txAssertPanicsWithValue(t testing.TB, want any, fn func(), msgAndArgs ...any) {
+	t.Helper()
+	didPanic := true
+	var got any
+	func() {
+		defer func() {
+			if didPanic {
+				got = recover()
+			}
+		}()
+		fn()
+		didPanic = false
+	}()
+	if !didPanic {
+		t.Fatalf("expected panic %#v, but function returned normally %v", want, msgAndArgs)
+	}
+	if !reflect.DeepEqual(want, got) {
+		t.Fatalf("panic value = %#v, want %#v %v", got, want, msgAndArgs)
+	}
+}
+
+func TestTransactionCallbackChildContextAndStreamErrorCancelRelease(t *testing.T) {
+	// 1. Callback receives child txCtx that is canceled as soon as Transaction exits.
+	c, merges, deletes := newTxRoundTripTestClient(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("unexpected")
+	})
+	var capturedCbCtx context.Context
+	_, err := c.Transaction(context.Background(), TransactionOptions{}, func(cbCtx context.Context, _ *Client) error {
+		capturedCbCtx = cbCtx
+		if cbCtx.Err() != nil {
+			t.Fatalf("callback context already canceled inside fn: %v", cbCtx.Err())
+		}
+		return nil
+	})
+	txAssertNoError(t, err)
+	if capturedCbCtx == nil || !errors.Is(capturedCbCtx.Err(), context.Canceled) {
+		t.Fatalf("expected callback child context to be canceled after Transaction, got %v", capturedCbCtx.Err())
+	}
+	txAssertEqual(t, int32(1), merges.Load())
+	txAssertZero(t, deletes.Load())
+
+	// 2. Non-EOF terminal read error (io.ErrUnexpectedEOF) releases stream slot without Close().
+	cErrStream, mergesErrStream, _ := newTxRoundTripTestClient(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       &errOnReadCloser{err: io.ErrUnexpectedEOF},
+			Request:    r,
+		}, nil
+	})
+	_, err = cErrStream.Transaction(context.Background(), TransactionOptions{}, func(cbCtx context.Context, tx *Client) error {
+		rc, rErr := tx.ReadStream(cbCtx, "/broken.bin")
+		if rErr != nil {
+			return rErr
+		}
+		_, rErr = rc.Read(make([]byte, 8))
+		if !errors.Is(rErr, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected ErrUnexpectedEOF, got %v", rErr)
+		}
+		return nil
+	})
+	txAssertNoError(t, err)
+	txAssertEqual(t, int32(1), mergesErrStream.Load())
+
+	// 3. Per-read child context cancellation without Read/Close releases stream slot cleanly.
+	cCancelStream, mergesCancel, _ := newTxRoundTripTestClient(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("payload-bytes")),
+			Request:    r,
+		}, nil
+	})
+	_, err = cCancelStream.Transaction(context.Background(), TransactionOptions{}, func(cbCtx context.Context, tx *Client) error {
+		readCtx, cancelRead := context.WithCancel(cbCtx)
+		_, rErr := tx.ReadStream(readCtx, "/cancel.bin")
+		if rErr != nil {
+			cancelRead()
+			return rErr
+		}
+		cancelRead()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			tx.txGate.mu.Lock()
+			rem := tx.txGate.inflight
+			tx.txGate.mu.Unlock()
+			if rem == 0 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		return nil
+	})
+	txAssertNoError(t, err)
+	txAssertEqual(t, int32(1), mergesCancel.Load())
+
+	// 4. ReadStreamRange 200 fallback (LimitReader slice) drained to EOF without Close() releases inner + outer slots.
+	cRangeSlice, mergesSlice, _ := newTxRoundTripTestClient(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("0123456789abcdef")),
+			Request:    r,
+		}, nil
+	})
+	_, err = cRangeSlice.Transaction(context.Background(), TransactionOptions{}, func(cbCtx context.Context, tx *Client) error {
+		rc, rErr := tx.ReadStreamRange(cbCtx, "/slice.bin", 2, 4)
+		if rErr != nil {
+			return rErr
+		}
+		got, rErr := io.ReadAll(rc)
+		if rErr != nil {
+			return rErr
+		}
+		txAssertEqual(t, "2345", string(got))
+		return nil
+	})
+	txAssertNoError(t, err)
+	txAssertEqual(t, int32(1), mergesSlice.Load())
+}
+
+func TestTransactionConcurrentCompleteKeepsWriterPending(t *testing.T) {
+	c, merges, deletes := newTxRoundTripTestClient(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("unexpected")
+	})
+	var sw *StreamWriter
+	waitDone := make(chan error, 1)
+	_, err := c.Transaction(context.Background(), TransactionOptions{}, func(cbCtx context.Context, tx *Client) error {
+		sw = tx.NewStreamWriter(cbCtx, "/pending.bin", 8)
+		sw.started = true
+		sw.plan = &uploadPlanV2{UploadID: "u-pending"}
+		sw.inflight.Add(1)
+		go func() {
+			waitDone <- sw.Complete(cbCtx, 0, nil)
+		}()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			sw.mu.Lock()
+			closing := sw.closing
+			sw.mu.Unlock()
+			if closing {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if dupErr := sw.Complete(cbCtx, 0, nil); dupErr == nil {
+			t.Fatal("expected concurrent second Complete to fail")
+		}
+		return nil
+	})
+	sw.inflight.Done()
+	<-waitDone
+
+	txAssertErrorIs(t, err, ErrTransactionPendingIO)
+	txAssertZero(t, merges.Load())
+	txAssertEqual(t, int32(1), deletes.Load())
+}
+
+func TestTransactionDirectAdminAndWatchGuards(t *testing.T) {
+	var unexpectedHits atomic.Int32
+	c, merges, _ := newTxRoundTripTestClient(func(r *http.Request) (*http.Response, error) {
+		unexpectedHits.Add(1)
+		return nil, errors.New("unexpected network call")
+	})
+
+	var escapedTx *Client
+	_, err := c.Transaction(context.Background(), TransactionOptions{}, func(cbCtx context.Context, tx *Client) error {
+		escapedTx = tx
+		_, aErr := tx.AdminGetTenantEmbeddingConfig(cbCtx, AdminTenantEmbeddingConfigGetRequest{TenantID: "t1"})
+		txAssertErrorIs(t, aErr, ErrUnsupportedInLayerView)
+		_, aErr = tx.AdminSetTenantEmbeddingConfig(cbCtx, AdminTenantEmbeddingConfigSetRequest{TenantID: "t1"})
+		txAssertErrorIs(t, aErr, ErrUnsupportedInLayerView)
+		_, aErr = tx.AdminGenerateToken(cbCtx, AdminGenerateTokenRequest{TenantID: "t1"})
+		txAssertErrorIs(t, aErr, ErrUnsupportedInLayerView)
+
+		var watchErr error
+		tx.WatchEventsWithLifecycle(cbCtx, "actor", func(*ChangeEvent, *ResetEvent) {}, EventLifecycle{
+			OnDisconnected: func(e error) { watchErr = e },
+		})
+		txAssertErrorIs(t, watchErr, ErrUnsupportedInLayerView)
+		return nil
+	})
+	txAssertNoError(t, err)
+	txAssertEqual(t, int32(1), merges.Load())
+	txAssertZero(t, unexpectedHits.Load())
+
+	_, err = escapedTx.AdminGetTenantEmbeddingConfig(context.Background(), AdminTenantEmbeddingConfigGetRequest{TenantID: "t1"})
+	txAssertErrorIs(t, err, ErrTransactionClosed)
+	_, err = escapedTx.AdminSetTenantEmbeddingConfig(context.Background(), AdminTenantEmbeddingConfigSetRequest{TenantID: "t1"})
+	txAssertErrorIs(t, err, ErrTransactionClosed)
+	_, err = escapedTx.AdminGenerateToken(context.Background(), AdminGenerateTokenRequest{TenantID: "t1"})
+	txAssertErrorIs(t, err, ErrTransactionClosed)
+	_, err = escapedTx.ReadObjectRange(context.Background(), nil, 0, 4)
+	txAssertErrorIs(t, err, ErrTransactionClosed)
+	_, err = escapedTx.FetchExtentBlockRange(context.Background(), "", 0, 4)
+	txAssertErrorIs(t, err, ErrTransactionClosed)
+
+	var postSealWatchErr error
+	escapedTx.WatchEventsWithLifecycle(context.Background(), "actor", func(*ChangeEvent, *ResetEvent) {}, EventLifecycle{
+		OnDisconnected: func(e error) { postSealWatchErr = e },
+	})
+	txAssertErrorIs(t, postSealWatchErr, ErrTransactionClosed)
+	txAssertZero(t, unexpectedHits.Load())
+}
+
+type errOnReadCloser struct {
+	err error
+}
+
+func (e *errOnReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e *errOnReadCloser) Close() error             { return nil }
+
+type txRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f txRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func newTxRoundTripTestClient(handleFS func(*http.Request) (*http.Response, error)) (*Client, *atomic.Int32, *atomic.Int32) {
+	var merges, deletes atomic.Int32
+	c := New("https://sdk.invalid", "k")
+	c.httpClient = &http.Client{
+		Transport: txRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/layers":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"layer_id":%q,"state":"active"}`, testTxLayerID))),
+					Request:    r,
+				}, nil
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/layers/"+testTxLayerID+"/merge":
+				merges.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"layer_id":%q,"status":"merged","applied_paths":0}`, testTxLayerID))),
+					Request:    r,
+				}, nil
+			case r.Method == http.MethodDelete && r.URL.Path == "/v1/layers/"+testTxLayerID:
+				deletes.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"layer_id":%q,"status":"deleted"}`, testTxLayerID))),
+					Request:    r,
+				}, nil
+			default:
+				return handleFS(r)
+			}
+		}),
+	}
+	return c, &merges, &deletes
 }

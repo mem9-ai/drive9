@@ -51,6 +51,9 @@ var (
 	// the callback returns nil while background operations, StreamWriters, or
 	// unread response streams are still open on tx.
 	ErrTransactionPendingIO = errors.New("transaction callback returned with in-flight operations on tx")
+	// ErrUnsupportedInLayerView aliases viewprotocol.ErrUnsupportedInLayerView
+	// so SDK callers can match unsupported Layer/Transaction routes via errors.Is.
+	ErrUnsupportedInLayerView = viewprotocol.ErrUnsupportedInLayerView
 )
 
 // TransactionOptions configures a managed atomic multi-file staging + publish
@@ -259,7 +262,7 @@ func (c *Client) Transaction(
 				panicVal = recover()
 			}
 		}()
-		cbErr = fn(ctx, tx)
+		cbErr = fn(gate.txCtx, tx)
 		panicked = false
 	}()
 
@@ -664,6 +667,16 @@ func (g *transactionGate) bindContext(reqCtx context.Context) (context.Context, 
 	}
 }
 
+func (c *Client) rejectTxOrLayerView(op string) error {
+	if c != nil && c.txGate != nil && c.txGate.isClosed() {
+		return ErrTransactionClosed
+	}
+	if c != nil && c.view.LayerID != "" {
+		return fmt.Errorf("%w: %s is not supported in a layer view", viewprotocol.ErrUnsupportedInLayerView, op)
+	}
+	return nil
+}
+
 func (c *Client) enterTxOp(ctxPtr *context.Context) (func(), error) {
 	if c == nil || c.txGate == nil {
 		return func() {}, nil
@@ -711,10 +724,7 @@ func (c *Client) wrapTxHTTPFunc(req *http.Request, run func(*http.Request) (*htt
 		finish()
 		return resp, nil
 	}
-	resp.Body = &txTrackedReadCloser{
-		ReadCloser: resp.Body,
-		finish:     finish,
-	}
+	resp.Body = newTxTrackedReadCloser(mergedCtx, resp.Body, finish)
 	return resp, nil
 }
 
@@ -739,30 +749,93 @@ func (c *Client) enterTxStreamOp(ctx context.Context) (context.Context, func(), 
 			finish()
 			return nil
 		}
-		return &txTrackedReadCloser{
-			ReadCloser: rc,
-			finish:     finish,
-		}
+		return newTxTrackedReadCloser(mergedCtx, rc, finish)
 	}
 	return mergedCtx, finish, wrap, nil
 }
 
 type txTrackedReadCloser struct {
 	io.ReadCloser
-	finish func()
+	ctx       context.Context
+	finish    func()
+	stopWatch func() bool
+
+	mu      sync.Mutex
+	reading int
+	done    bool
+}
+
+func newTxTrackedReadCloser(ctx context.Context, rc io.ReadCloser, finish func()) *txTrackedReadCloser {
+	t := &txTrackedReadCloser{
+		ReadCloser: rc,
+		ctx:        ctx,
+		finish:     finish,
+	}
+	if ctx != nil {
+		t.stopWatch = context.AfterFunc(ctx, t.onContextDone)
+	}
+	return t
+}
+
+func (t *txTrackedReadCloser) onContextDone() {
+	t.mu.Lock()
+	shouldFinish := !t.done && t.reading == 0
+	if shouldFinish {
+		t.done = true
+	}
+	t.mu.Unlock()
+	if shouldFinish {
+		t.finish()
+	}
 }
 
 func (t *txTrackedReadCloser) Read(p []byte) (int, error) {
+	t.mu.Lock()
+	if t.done {
+		t.mu.Unlock()
+		if t.ctx != nil {
+			if err := t.ctx.Err(); err != nil {
+				return 0, err
+			}
+		}
+		return 0, io.EOF
+	}
+	t.reading++
+	t.mu.Unlock()
+
 	n, err := t.ReadCloser.Read(p)
-	if errors.Is(err, io.EOF) {
+
+	t.mu.Lock()
+	t.reading--
+	shouldClose := false
+	if !t.done && (err != nil || (t.reading == 0 && t.ctx != nil && t.ctx.Err() != nil)) {
+		t.done = true
+		shouldClose = true
+	}
+	t.mu.Unlock()
+
+	if shouldClose {
+		if t.stopWatch != nil {
+			t.stopWatch()
+		}
+		_ = t.ReadCloser.Close()
 		t.finish()
 	}
 	return n, err
 }
 
 func (t *txTrackedReadCloser) Close() error {
+	t.mu.Lock()
+	alreadyDone := t.done
+	t.done = true
+	t.mu.Unlock()
+	if t.stopWatch != nil {
+		t.stopWatch()
+	}
 	err := t.ReadCloser.Close()
-	t.finish()
+	if !alreadyDone {
+		t.finish()
+	}
 	return err
 }
 
