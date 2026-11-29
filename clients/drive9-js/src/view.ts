@@ -465,7 +465,6 @@ async function scopedFetch(
       detach();
       try {
         await reader.cancel(reason);
-      } catch {
       } finally {
         finishBody();
       }

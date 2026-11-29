@@ -1188,9 +1188,12 @@ export class Client {
    * or decode failure prevents reading `layer_id` from a `CreateLayer` response,
    * the server reclaims any created Layer when `ttlSeconds` expires). Pass
    * `options.signal` (e.g. `AbortSignal.timeout(...)`) to enforce a client-side
-   * deadline, and `await` every `tx` call and any `.then` / `.catch` / `.finally`
-   * chain or `Promise.all` / `Promise.race` / `Promise.resolve` combinator
-   * wrapping `tx` calls before returning from `fn`.
+   * deadline across transaction control requests and `tx` operations (`options.signal`
+   * does not interrupt `fn` directly while awaiting unrelated promises, so
+   * non-`tx` work must observe the signal separately before cleanup can run),
+   * and `await` every `tx` call and any `.then` / `.catch` / `.finally` chain or
+   * `Promise.all` / `Promise.race` / `Promise.resolve` combinator wrapping `tx`
+   * calls before returning from `fn`.
    */
   async transaction<T = void>(
     fn: (tx: Transaction) => Promise<T>,

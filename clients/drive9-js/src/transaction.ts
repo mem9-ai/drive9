@@ -320,7 +320,15 @@ async function createTransactionLayer(
     void resp.body?.cancel().catch(() => {});
     throw new Drive9Error(`create layer: unexpected HTTP redirect ${resp.status}`);
   }
-  const rawText = await readBoundedText(resp);
+  let rawText: string;
+  try {
+    rawText = await readBoundedText(resp);
+  } catch (readErr) {
+    if (resp.status >= 400) {
+      throw new StatusError(`HTTP ${resp.status} (body read error: ${formatError(readErr)})`, resp.status);
+    }
+    throw readErr;
+  }
   if (resp.status !== 200) {
     if (resp.status >= 400) {
       throw await statusErrorFromText(resp.status, rawText);
@@ -499,11 +507,15 @@ function createScopedTransaction(
         markObserved(node);
       }
       if (closed) {
+        if (!handlesRejection) {
+          node.forwardingChildren++;
+        }
         return Promise.prototype.then.call(this, onFulfilled, onRejected) as Promise<TResult1 | TResult2>;
       }
       const forwardsRejection = !handlesRejection;
       if (forwardsRejection) {
         node.forwardingChildren++;
+        node.observed = false;
       }
       const childNode: TrackedFailureNode = {
         observed: false,
@@ -680,7 +692,8 @@ export async function runTransactionImpl<T = void>(
   parseCanonicalBaseOrigin(client.baseUrl);
   const baseRootPath = options?.baseRootPath;
   const name = options?.name;
-  const tags = options?.tags ? { ...options.tags } : undefined;
+  const rawTags = options?.tags;
+  const tags = rawTags ? { ...rawTags } : undefined;
   const actorId = options?.actorId;
   const rawTtlSeconds = options?.ttlSeconds;
   validateTransactionBaseRootPath(baseRootPath);

@@ -1464,7 +1464,21 @@ describe("Client.transaction", () => {
       expect(unhandledReasons.map((e) => (e as Error).message)).toEqual(["after-close-sync-boom"]);
       unhandledReasons.length = 0;
 
-      // Root tx.* op already reported via TransactionPendingIOError stays silent when settling late.
+      // Root tx.* op already reported via TransactionPendingIOError stays silent when settling late with non-abort 403.
+      let slowRootDelivered403 = false;
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/slow-403.txt")) {
+          await new Promise<void>((r) => {
+            releaseSlowRootGate = r;
+          });
+          slowRootDelivered403 = true;
+          return new Response(JSON.stringify({ error: "late root failure", code: "FORBIDDEN" }), {
+            status: 403,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return origFetch(input, init);
+      };
       await expect(
         cli.transaction(async (tx) => {
           void tx.write("/slow-403.txt", new Uint8Array([5]));
@@ -1475,19 +1489,93 @@ describe("Client.transaction", () => {
       ).rejects.toBeInstanceOf(TransactionPendingIOError);
       releaseSlowRootGate?.();
       await new Promise((r) => setTimeout(r, 20));
+      expect(slowRootDelivered403).toBe(true);
+      expect(unhandledReasons).toHaveLength(0);
+      globalThis.fetch = origFetch;
+
+      // Escaped pre-seal derived promise chained after seal(): caught chain emits 0 unhandledRejections, uncaught emits 1.
+      for (const catchPostClose of [true, false]) {
+        let releaseEscaped!: () => void;
+        const escapedGate = new Promise<void>((r) => {
+          releaseEscaped = r;
+        });
+        let escapedDerived!: Promise<string>;
+        await cli.transaction(async (tx) => {
+          const op = tx.write("/ok.txt", new Uint8Array([6]));
+          escapedDerived = op.then(async () => {
+            await escapedGate;
+            throw new Error("escaped-derived-boom");
+          });
+          await op;
+        });
+        const postCloseChain = escapedDerived.then((v) => v.toUpperCase());
+        if (catchPostClose) {
+          void postCloseChain.catch(() => "handled");
+        }
+        releaseEscaped();
+        await new Promise((r) => setTimeout(r, 20));
+        expect(unhandledReasons.map((e) => (e as Error).message)).toEqual(
+          catchPostClose ? [] : ["escaped-derived-boom"]
+        );
+        unhandledReasons.length = 0;
+      }
+
+      // Attaching .catch() then an uncaught forwarding .then() on a pending op aborts before merge even on sync callback resolution.
+      const mergesBeforeCatchThen = mergeHits;
+      const deletesBeforeCatchThen = deleteHits;
+      await expect(
+        cli.transaction(
+          (tx) =>
+            new Promise<void>((resolve) => {
+              const p = tx.stat("/missing.txt");
+              void p.catch(() => resolve());
+              void p.then((s) => s.size);
+            })
+        )
+      ).rejects.toBeInstanceOf(Drive9Error);
+      expect(mergeHits).toBe(mergesBeforeCatchThen);
+      expect(deleteHits).toBe(deletesBeforeCatchThen + 1);
       expect(unhandledReasons).toHaveLength(0);
 
-      // 4. Single-read snapshotting of baseRootPath and ttlSeconds, \uFEFF rejection parity, and signal.removeEventListener check.
+      // 4. Single-read snapshotting of baseRootPath, tags, and ttlSeconds, \uFEFF rejection parity, and signal.removeEventListener check.
       let baseRootReads = 0;
+      let tagsReads = 0;
       const baseRootOpts = {
         get baseRootPath() {
           baseRootReads++;
           return baseRootReads === 1 ? "  /workspace  " : "/mutated";
         },
+        get tags(): Record<string, string> | undefined {
+          tagsReads++;
+          return tagsReads === 1 ? { release: "v2" } : undefined;
+        },
       };
       await cli.transaction(async () => {}, baseRootOpts);
       expect(baseRootReads).toBe(1);
+      expect(tagsReads).toBe(1);
       expect(lastCreateBody?.base_root_path).toBe("  /workspace  ");
+      expect(lastCreateBody?.tags).toEqual({ release: "v2" });
+
+      // CreateLayer 503 with unreadable body still surfaces StatusError(503).
+      globalThis.fetch = (async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull() {
+              throw new Error("truncated 503 stream");
+            },
+          }),
+          { status: 503 }
+        )) as typeof fetch;
+      let create503Err: unknown;
+      try {
+        await cli.transaction(async () => {});
+      } catch (err) {
+        create503Err = err;
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+      expect(create503Err).toBeInstanceOf(StatusError);
+      expect((create503Err as StatusError).statusCode).toBe(503);
 
       let ttlReads = 0;
       await expect(
@@ -1577,6 +1665,31 @@ describe("Client.transaction", () => {
         expect(rawBody.locked).toBe(false);
         expect(getEventListeners(scopeCtrl.signal, "abort")).toHaveLength(0);
         expect(getEventListeners(reqCtrl.signal, "abort")).toHaveLength(0);
+
+        const cancelErrBody = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(new Uint8Array([1]));
+          },
+          cancel() {
+            throw new Error("underlying-cancel-failed");
+          },
+        });
+        const cancelScope = new AbortController();
+        const cancelReq = new AbortController();
+        const cancelClient = {};
+        setClientRequestScope(cancelClient, {
+          signal: cancelScope.signal,
+          isClosed: () => false,
+          createClosedError: () => new TransactionClosedError(),
+        });
+        globalThis.fetch = (async () => new Response(cancelErrBody, { status: 200 })) as typeof fetch;
+        const cancelWrapped = await presignedFetch(cancelClient, "https://unit.invalid/cancel-err", {
+          signal: cancelReq.signal,
+        });
+        await expect(cancelWrapped.body!.cancel("abort")).rejects.toThrow("underlying-cancel-failed");
+        expect(cancelErrBody.locked).toBe(false);
+        expect(getEventListeners(cancelScope.signal, "abort")).toHaveLength(0);
+        expect(getEventListeners(cancelReq.signal, "abort")).toHaveLength(0);
         expect(unhandledReasons).toHaveLength(0);
       } finally {
         if (anyDescriptor) {
