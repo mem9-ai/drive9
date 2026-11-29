@@ -45,7 +45,7 @@ Every endpoint in this specification carries one of two contract tags:
 
 ### 2.2 Path/Permission-Scoped Tokens `[prod-ext]`
 - Issued via `POST /v1/tokens` or `POST /v1/tokens/generate` with `scopes: [{prefix, ops[]}]` (empty `scopes` rejected with `400`).
-- Admitted only on `/v1/fs*`, `/v1/uploads*`, `/v2/uploads*`, `/v1/layers*`, and `POST /v1/tokens/refresh`.
+- Admitted only on `/v1/fs*`, `/v1/uploads*`, `/v2/uploads*`, `/v1/layers*`, `/v1/views*`, and `POST /v1/tokens/refresh`.
 - Permanently denied (`403`) on `/v1/sql`, `/v1/fork`, `/v1/events`, `/v1/journals*`, `/v1/vault*`, `/v1/object-credentials`, `/v1/runtime*`, `POST /v1/fs/{path}?chmod`, `batch-write` items with `hasMode: true`, and `checksum_sha256` on upload completion.
 - Pseudoroot projection: ancestor directories above a granted `prefix` allow projected `stat`/`list` showing only authorized descendants, hiding sibling entries (`404`/`403`).
 
@@ -168,7 +168,7 @@ Because `resource_id` is the inode UUID/hex identity, the `ETag` changes on ever
       "next_offset": 67108864
     }
     ```
-  - Without `X-Dat9-Extent-Read-Plan`: returns `422 Unprocessable Entity` with headers `X-Dat9-Content-Layout: extent`, `X-Dat9-Storage-Type: extent`, `X-Dat9-Extent-Length: <size>` (so older clients never mistake a JSON block plan for file content).
+  - Without `X-Dat9-Extent-Read-Plan`: the content is streamed inline as bytes (`200`, or `206` for a `Range`, `application/octet-stream`) with headers `X-Dat9-Content-Layout: extent`, `X-Dat9-Storage-Type: extent`, `X-Dat9-Extent-Length: <size>`, `X-Dat9-Extent-Ino: <inode_id>`, and the same range/conditional semantics as a classic read. Extent layout is an internal storage choice: a client that cannot parse a plan still reads the file, and it never receives a JSON block plan as file bytes. If the file changes between selecting the generation and assembling the bytes, the server rejects the mixed read (`409`, or `404` when the file is gone) instead of returning a body its own validators do not describe.
 
 ### 4.4 `GET /v1/fs/{path}?stat`
 - Returns `200` JSON metadata (+ headers `X-Dat9-Mtime`, `X-Dat9-Btime`), or `404` if missing:
@@ -408,7 +408,7 @@ All batch endpoints accept `POST` only; any other HTTP method returns `405 Metho
 
 ## 8. Extended Production Surfaces `[prod-ext]`
 
-1. **LayerFS (`/v1/layers*`, `/v1/layer-checkpoints/{id}`)**: CoW overlay layers (`POST|GET /v1/layers`, `GET|DELETE /v1/layers/{ref}?cascade=`, `.../fork`, `.../chain`, `.../diff?max_seq=&replay=&mode=log`, `.../checkpoints`, `.../rollback`, `.../commit` -> `200 committed` or `409 conflicted`, `.../entries`, `.../objects`, `.../uploads/*`, `.../events`).
+1. **LayerFS**. The built-in server returns `501 LAYER_REQUIRES_TIDB_SERVER` for authenticated Layer management (`/v1/layers*`) and view requests (`/v1/views*`). Run the LayerFS integration cases against the TiDB-backed server.
 2. **Tokens (`/v1/tokens*`)**: scoped token issuance (`POST /v1/tokens`), listing (`GET /v1/tokens`), rotation (`POST /v1/tokens/refresh`), revocation (`POST /v1/tokens/revoke`, `DELETE /v1/tokens/{id}`), activation/deactivation, and control-plane generation (`POST /v1/tokens/generate`).
 3. **Quota (`/v1/quota`)**: `GET /v1/quota` (Drive9 key or control-plane + `tenant_id` / `X-Drive9-Tenant-ID`) & `POST /v1/quota` (control-plane).
 4. **Vault (`/v1/vault/*`)**: secret CRUD (`/v1/vault/secrets*`), capability/grant token issuance (`/v1/vault/tokens*`, `/v1/vault/grants*`), audit (`/v1/vault/audit`), and capability-authenticated secret reads (`/v1/vault/read*`).
@@ -436,7 +436,7 @@ All batch endpoints accept `POST` only; any other HTTP method returns `405 Metho
 | `403` | Scoped token denied, tenant suspended/deleted, org not allowlisted |
 | `404` | Path, upload session, lease, journal, or route not found |
 | `405` | Disallowed HTTP method on route |
-| `409` | Path conflict (`?mkdir` / `?create` / `?symlink` / `?hardlink` on existing), CAS `expected_revision` mismatch, non-empty directory delete, layout mismatch, completing/resuming an aborted or completed upload |
+| `409` | Path conflict (`?mkdir` / `?create` / `?symlink` / `?hardlink` on existing), CAS `expected_revision` mismatch, non-empty directory delete, layout mismatch, completing/resuming an aborted or completed upload, or a read whose generation moved before its bytes were assembled (retry) |
 | `410` | Upload session expired |
 | `412` | `If-Match` precondition failed |
 | `413` | Payload / `total_size` exceeds `max_upload_bytes`, or batch item exceeds `inline_threshold` / batch byte cap |

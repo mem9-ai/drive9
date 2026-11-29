@@ -627,6 +627,9 @@ func (c *Client) writeStreamConditionalWithSummaryAndPreCompleteCheck(ctx contex
 }
 
 func (c *Client) writeStreamConditionalWithOptionsAndSummary(ctx context.Context, path string, r io.Reader, size int64, progress ProgressFunc, expectedRevision int64, opts writeOptions, checksumSHA256 string, preCompleteCheck func() error) (*UploadSummary, error) {
+	if err := c.validateViewDescription(opts.description); err != nil {
+		return nil, err
+	}
 	// Validate before the threshold fetch and any checksum work so a bad
 	// path fails fast without a round trip or wasted CPU.
 	if err := validateFSPath(path); err != nil {
@@ -1786,7 +1789,8 @@ func newMultipartAbortContext(parent context.Context, timeout time.Duration) (co
 func (c *Client) ReadStream(ctx context.Context, path string) (io.ReadCloser, error) {
 	// The extent read-plan representation is opt-in on the wire: declare
 	// support on every plain read too — a classic server ignores the
-	// header, an extent server answers the plan (without it, 422).
+	// header, an extent server answers the plan (without it, the bytes are
+	// served inline and cannot be parsed as a plan).
 	resp, err := c.readWithoutRedirectOptIn(ctx, path, "", true)
 	if err != nil {
 		return nil, err
@@ -1804,11 +1808,7 @@ func (c *Client) ReadStream(ctx context.Context, path string) (io.ReadCloser, er
 		if location == "" {
 			return nil, fmt.Errorf("302 without Location header")
 		}
-		req2, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
-		if err != nil {
-			return nil, err
-		}
-		resp2, err := c.doPresigned(req2) // Direct to S3, no auth
+		resp2, err := c.doObjectLocation(ctx, resp.Request.URL, location, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -1829,8 +1829,9 @@ func (c *Client) ReadStream(ctx context.Context, path string) (io.ReadCloser, er
 }
 
 // readWithoutRedirectOptIn additionally declares support for the extent
-// block-plan representation (X-Dat9-Extent-Read-Plan): extent reads MUST
-// opt in or the server answers 422; classic reads leave it off.
+// block-plan representation (X-Dat9-Extent-Read-Plan): an extent read MUST
+// opt in to be answered with a plan rather than the bytes inline; classic
+// reads leave it off.
 func (c *Client) readWithoutRedirectOptIn(ctx context.Context, path, rangeHeader string, extentPlan bool) (*http.Response, error) {
 	// Disable redirect following so we can detect 302. The request carries the
 	// same credentials as any other read (doWith), including X-Dat9-Actor: the
@@ -1870,8 +1871,8 @@ func (c *Client) resolveReadTarget(ctx context.Context, path string) (*ReadTarge
 
 func (c *Client) resolveReadTargetOrExtentPlan(ctx context.Context, path string) (*ReadTarget, *ExtentReadPlan, error) {
 	// Opt in to the extent plan representation: without the header an
-	// extent file answers 422 here and the download would abort with the
-	// destination already created.
+	// extent file answers with its bytes inline and the download would abort
+	// with the destination already created.
 	resp, err := c.readWithoutRedirectOptIn(ctx, path, "", true)
 	if err != nil {
 		return nil, nil, err
@@ -1884,7 +1885,11 @@ func (c *Client) resolveReadTargetOrExtentPlan(ctx context.Context, path string)
 		if location == "" {
 			return nil, nil, fmt.Errorf("302 without Location header")
 		}
-		return &ReadTarget{ObjectURL: location}, nil, nil
+		resolvedLoc, rErr := c.resolveObjectRedirectLocation(resp.Request.URL, location)
+		if rErr != nil {
+			return nil, nil, rErr
+		}
+		return &ReadTarget{ObjectURL: resolvedLoc}, nil, nil
 
 	case resp.StatusCode < 300 && ContentLayout(resp.Header.Get("X-Dat9-Content-Layout")) == ContentLayoutExtent:
 		var plan ExtentReadPlan
@@ -1971,13 +1976,9 @@ func (c *Client) ReadStreamRange(ctx context.Context, path string, offset, lengt
 		if location == "" {
 			return nil, fmt.Errorf("302 without Location header")
 		}
-		req2, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
-		if err != nil {
-			return nil, err
-		}
-		// Use HTTP Range header for efficient partial read.
-		req2.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
-		resp2, err := c.doPresigned(req2)
+		resp2, err := c.doObjectLocation(ctx, resp.Request.URL, location, http.Header{
+			"Range": {fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)},
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -2038,13 +2039,9 @@ func (c *Client) readObjectRangeStrict(ctx context.Context, objectURL string, of
 		return nil, fmt.Errorf("offset + length overflows int64")
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, objectURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
-
-	resp, err := c.doPresigned(req)
+	resp, err := c.doObjectTargetURL(ctx, objectURL, http.Header{
+		"Range": {fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)},
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -2060,13 +2057,13 @@ func (c *Client) readObjectRangeStrict(ctx context.Context, objectURL string, of
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	case http.StatusOK:
 		defer func() { _ = resp.Body.Close() }()
-		return nil, fmt.Errorf("range request was not honored for %q at offset=%d length=%d", objectURL, offset, length)
+		return nil, fmt.Errorf("range request was not honored at offset=%d length=%d", offset, length)
 	default:
 		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode >= 300 {
 			return nil, readError(resp)
 		}
-		return nil, fmt.Errorf("unexpected status %d for range request %q", resp.StatusCode, objectURL)
+		return nil, fmt.Errorf("unexpected status %d for range request", resp.StatusCode)
 	}
 }
 

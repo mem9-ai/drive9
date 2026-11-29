@@ -152,8 +152,8 @@ func (c *Client) GetExtentReadPlan(ctx context.Context, path string, start, end 
 		rng = fmt.Sprintf("bytes=%d-%d", start, end)
 	}
 	// Opt in to the block-plan representation: every plan request
-	// (first page and continuations) must declare support or the server
-	// answers 422.
+	// (first page and continuations) must declare support, because a
+	// non-opting read is answered with the bytes inline instead of a plan.
 	resp, err := c.readWithoutRedirectOptIn(ctx, path, rng, true)
 	if err != nil {
 		return nil, err
@@ -399,12 +399,9 @@ func (c *Client) FetchExtentBlockRange(ctx context.Context, blockURL string, off
 	if offset < 0 || length <= 0 {
 		return nil, fmt.Errorf("invalid extent block range %d+%d", offset, length)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, blockURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
-	resp, err := c.doPresigned(req)
+	resp, err := c.doObjectTargetURL(ctx, blockURL, http.Header{
+		"Range": {fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)},
+	})
 	if err != nil {
 		return nil, err
 	}
