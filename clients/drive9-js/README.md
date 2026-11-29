@@ -288,6 +288,46 @@ provides `onDisconnected(err)` and `onCurrent(seq)` callbacks.
 | Renew exclusive mount lease | `await client.renewLayerMount(layerId, request)` |
 | Unbind mount lease | `await client.unbindLayerMount(layerId, request)` |
 | Bind client to Layer view | `const viewClient = client.withView({ layerId, fence? })` |
+| Stage and publish multiple files | `const value = await client.transaction(async tx => { ... }, options?)` |
+
+#### Atomic multi-file staging (`client.transaction`)
+
+Use `client.transaction(fn, options?)` to prepare multiple file and directory changes on an isolated view (`tx`) and publish them together when `fn` resolves. If `fn` throws, staged changes are discarded without modifying `main`. Requires Layer creation to be enabled on the server (`DRIVE9_ENABLE_LAYER_CREATE=true`, which is off by default and otherwise rejects with `503 LAYER_CREATE_DISABLED`).
+
+```typescript
+import {
+  Client,
+  isMergeConflict,
+  isTransactionOutcomeUnknown,
+} from "drive9";
+
+const client = Client.defaultClient();
+try {
+  const version = await client.transaction(async (tx) => {
+    await tx.mkdir("/workspace/release");
+    await tx.write("/workspace/release/manifest.json", new TextEncoder().encode('{"v":2}'));
+    await tx.write("/workspace/release/README.md", new TextEncoder().encode("# v2\n"));
+    return "v2";
+  });
+  console.log(version);
+} catch (err) {
+  if (isMergeConflict(err)) {
+    // Another writer modified one of the staged paths on main (409 MERGE_CONFLICT).
+  } else if (isTransactionOutcomeUnknown(err)) {
+    // Merge failed after dispatch (timeout, 5xx, or dropped socket).
+    // Verify /workspace/release/manifest.json holds {"v":2} and expected contents (or reconcile err.layerId) before retrying.
+  }
+  throw err;
+}
+```
+
+- `client.transaction` checks write-set conflicts on modified paths and required parent directories (`409 MERGE_CONFLICT`); it is not a serializable database transaction (read-only paths are not locked) and does not roll back external side effects or writes made through an outer `main` `Client`. Starting another `client.transaction` on an outer `main` `Client` inside `fn` is not part of the outer transaction: it creates an independent Layer off `main` that commits or aborts on its own.
+- Transactions exceeding the server's single-transaction merge budget are rejected before commit with `413 MERGE_TOO_LARGE`; split oversized batches instead of retrying unchanged.
+- `ttlSeconds` (default `300`, max `3600`) sets the server lease lifetime of the staging Layer rather than interrupting `fn` directly; if the Layer expires before merge, subsequent `tx` operations or merge fail with `404 LAYER_NOT_FOUND`. Pass `signal` (for example `AbortSignal.timeout(...)`) to enforce a client-side deadline across control requests and `tx` operations; individual `tx` operations share the transaction's `signal` rather than taking per-operation signals.
+- Await every `tx` call, the final Promise of each direct chain, and any wrapping Promise combinator (`Promise.all`, `Promise.race`, `Promise.resolve`) before returning from `fn`.
+- Returning with running `tx` I/O aborts with `TransactionPendingIOError`. Direct-chain rejections that are already settled and unobserved when `fn` returns abort before merge with their error. New errors from unawaited continuations that finish after `fn` returns are reported to the JavaScript runtime; they do not undo a merge that has already completed.
+- `tx.batchWrite` reports per-item failures on each `BatchWriteResult` (`item.status >= 400`). Check each item and throw inside `fn` when every item must succeed.
+- Prepare payloads outside `client.transaction` instead of holding it open across slow external calls. For streaming uploads, mount leases, or keeping conflicted Layers alive for inspection, use `createLayer`, `withView`, and `mergeLayer` directly.
 
 ### Git workspaces
 

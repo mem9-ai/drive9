@@ -111,6 +111,60 @@ export function validateViewBinding(binding: ViewBinding | undefined, baseUrl: s
 
 const VIEW_BINDINGS = new WeakMap<object, NormalizedViewBinding>();
 
+export interface ClientRequestScope {
+  readonly signal: AbortSignal;
+  isClosed(): boolean;
+  createClosedError(): Error;
+}
+
+const CLIENT_SCOPES = new WeakMap<object, ClientRequestScope>();
+
+// Binds an abort/close scope to a view-cloned Client. CRUD/stat/list/batch use
+// clientFetch, and extent/redirect/read-plan calls use presignedFetch; if
+// future Transaction methods expose stream.ts, patch.ts, append.ts, or
+// transfer.ts multipart PUTs, wire their bare fetch calls through presignedFetch.
+export function setClientRequestScope(client: object, scope: ClientRequestScope): void {
+  CLIENT_SCOPES.set(client, scope);
+}
+
+function scopeAbortReason(scope: ClientRequestScope): unknown {
+  if (scope.isClosed()) {
+    return scope.createClosedError();
+  }
+  return scope.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+export function throwIfClientScopeAborted(client: object | undefined): void {
+  const scope = client ? CLIENT_SCOPES.get(client) : undefined;
+  if (!scope) {
+    return;
+  }
+  if (scope.isClosed() || scope.signal.aborted) {
+    throw scopeAbortReason(scope);
+  }
+}
+
+export function scopedSleep(client: object | undefined, ms: number): Promise<void> {
+  const scope = client ? CLIENT_SCOPES.get(client) : undefined;
+  if (!scope) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  if (scope.isClosed() || scope.signal.aborted) {
+    return Promise.reject(scopeAbortReason(scope));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(scopeAbortReason(scope));
+    };
+    const timer = setTimeout(() => {
+      scope.signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    scope.signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export function setClientViewBinding(client: object, binding: NormalizedViewBinding): void {
   VIEW_BINDINGS.set(client, binding);
 }
@@ -311,6 +365,124 @@ export function rewriteRequestForView(
   }
 }
 
+async function scopedFetch(
+  scope: ClientRequestScope | undefined,
+  url: string,
+  init: RequestInit
+): Promise<Response> {
+  if (!scope) {
+    return fetch(url, init);
+  }
+  if (scope.isClosed()) {
+    throw scope.createClosedError();
+  }
+  if (!init.signal || init.signal === scope.signal) {
+    return fetch(url, { ...init, signal: scope.signal });
+  }
+  if (typeof AbortSignal.any === "function") {
+    return fetch(url, { ...init, signal: AbortSignal.any([scope.signal, init.signal]) });
+  }
+  const merged = new AbortController();
+  const detach = () => {
+    scope.signal.removeEventListener("abort", onScopeAbort);
+    init.signal!.removeEventListener("abort", onInitAbort);
+  };
+  const onScopeAbort = () => {
+    detach();
+    merged.abort(scope.signal.reason);
+  };
+  const onInitAbort = () => {
+    detach();
+    merged.abort(init.signal!.reason);
+  };
+  if (scope.signal.aborted) {
+    onScopeAbort();
+  } else if (init.signal.aborted) {
+    onInitAbort();
+  } else {
+    scope.signal.addEventListener("abort", onScopeAbort, { once: true });
+    init.signal.addEventListener("abort", onInitAbort, { once: true });
+  }
+  let resp: Response;
+  try {
+    resp = await fetch(url, { ...init, signal: merged.signal });
+  } catch (err) {
+    detach();
+    throw err;
+  }
+  if (
+    !resp.body ||
+    resp.status < 200 ||
+    resp.status > 599 ||
+    resp.status === 204 ||
+    resp.status === 205 ||
+    resp.status === 304 ||
+    (resp.status >= 300 && resp.status < 400) ||
+    resp.type === "opaqueredirect"
+  ) {
+    detach();
+    return resp;
+  }
+  const reader = resp.body.getReader();
+  let released = false;
+  let canceled = false;
+  const finishBody = () => {
+    if (released) return;
+    released = true;
+    detach();
+    try {
+      reader.releaseLock();
+    } catch {}
+  };
+  const wrappedBody = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (canceled || released) {
+        finishBody();
+        return;
+      }
+      try {
+        const { done, value } = await reader.read();
+        if (canceled || released) {
+          finishBody();
+          return;
+        }
+        if (done) {
+          finishBody();
+          controller.close();
+          return;
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        finishBody();
+        if (canceled) {
+          return;
+        }
+        throw err;
+      }
+    },
+    async cancel(reason) {
+      canceled = true;
+      detach();
+      try {
+        await reader.cancel(reason);
+      } finally {
+        finishBody();
+      }
+    },
+  });
+  const wrappedResp = new Response(wrappedBody, {
+    status: resp.status,
+    statusText: resp.statusText,
+    headers: resp.headers,
+  });
+  Object.defineProperties(wrappedResp, {
+    url: { value: resp.url, configurable: true },
+    redirected: { value: resp.redirected, configurable: true },
+    type: { value: resp.type, configurable: true },
+  });
+  return wrappedResp;
+}
+
 export async function clientFetch(
   client: { readonly baseUrl: string },
   urlStr: string,
@@ -318,7 +490,15 @@ export async function clientFetch(
 ): Promise<Response> {
   const view = VIEW_BINDINGS.get(client);
   const rewritten = rewriteRequestForView(view, urlStr, init);
-  return fetch(rewritten.url, rewritten.init);
+  return scopedFetch(CLIENT_SCOPES.get(client), rewritten.url, rewritten.init);
+}
+
+export async function presignedFetch(
+  client: object | undefined,
+  urlStr: string,
+  init: RequestInit
+): Promise<Response> {
+  return scopedFetch(client ? CLIENT_SCOPES.get(client) : undefined, urlStr, init);
 }
 
 const ALLOWED_REDIRECT_HEADERS = new Set([
@@ -446,7 +626,7 @@ export async function fetchViewObjectRedirect(
       throw new InvalidLayerViewRequestError("invalid redirect location in layer view request");
     }
     validateViewRedirectTarget(view.baseOrigin, curSource, resolved);
-    const resp = await fetch(resolved.toString(), {
+    const resp = await scopedFetch(CLIENT_SCOPES.get(client), resolved.toString(), {
       method: "GET",
       headers: safeHeaders,
       redirect: "manual",

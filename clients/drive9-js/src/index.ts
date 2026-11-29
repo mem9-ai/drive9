@@ -105,6 +105,18 @@ export type {
 } from "./models.js";
 export type { ReadPartFn, ProgressFn } from "./patch.js";
 export type { ArchiveOptions } from "./archive.js";
+export {
+  DefaultTransactionTTLSeconds,
+  MaxLayerBaseRootBytes,
+  MaxTransactionTTLSeconds,
+  TransactionClosedError,
+  TransactionOutcomeUnknownError,
+  TransactionPendingIOError,
+  asTransactionOutcomeUnknown,
+  isMergeConflict,
+  isTransactionOutcomeUnknown,
+} from "./transaction.js";
+export type { Transaction, TransactionOptions, TransactionWriteOptions } from "./transaction.js";
 export type {
   RuntimeCapabilities,
   RuntimeSandbox,

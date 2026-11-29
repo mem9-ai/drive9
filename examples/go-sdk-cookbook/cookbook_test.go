@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -800,6 +801,39 @@ func ExampleClient_extentBlockDataPlane() {
 	_ = c.DeleteFileConditionalCtx(ctx, "/workspace/empty-extent.bin", rev, resID)
 }
 
+func ExampleClient_layerTransaction() {
+	ctx := context.Background()
+	c := drive9.New("https://drive9.example.com", "owner-api-key")
+
+	err := c.Transaction(ctx, func(ctx context.Context, tx *drive9.Tx) error {
+		if err := tx.Write(ctx, "/workspace/a.txt", []byte("staged-a")); err != nil {
+			return err
+		}
+		return tx.Write(ctx, "/workspace/b.txt", []byte("staged-b"))
+	})
+	if err != nil {
+		if drive9.IsMergeConflict(err) {
+			fmt.Printf("merge conflict; re-read main and retry: %v\n", err)
+			return
+		}
+		if drive9.IsTransactionOutcomeUnknown(err) {
+			fmt.Printf("commit outcome unknown; inspect main before retrying: %v\n", err)
+			return
+		}
+		fmt.Printf("transaction failed: %v\n", err)
+		return
+	}
+
+	if err := c.TransactionWithOptions(ctx, drive9.TransactionOptions{
+		BaseRootPath: "/workspace",
+		TTLSeconds:   300,
+	}, func(ctx context.Context, tx *drive9.Tx) error {
+		return tx.Write(ctx, "/workspace/c.txt", []byte("staged-c"))
+	}); err != nil {
+		fmt.Printf("transaction with options failed: %v\n", err)
+	}
+}
+
 func ExampleClient_adminMigration() {
 	ctx := context.Background()
 	targetAdmin := drive9.New("https://target.drive9.example.com", "")
@@ -973,6 +1007,8 @@ var coveredClientMethods = map[string]bool{
 	"StatMetadataCtx":                        true,
 	"Symlink":                                true,
 	"SymlinkCtx":                             true,
+	"Transaction":                            true,
+	"TransactionWithOptions":                 true,
 	"TruncateExtentConditional":              true,
 	"UnbindLayerMount":                       true,
 	"UpdateVaultSecret":                      true,

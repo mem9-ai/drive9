@@ -92,13 +92,16 @@ async function streamToUint8Array(stream: ReadableStream<Uint8Array>, size: numb
 
 async function fetchReadPlan(client: Client, path: string, range?: string) {
   const headers = client["authHeaders"]({ "X-Dat9-Extent-Read-Plan": "1", ...(range && { Range: range }) });
-  const req = rewriteRequestForView(getClientViewBinding(client), client.fsUrl(path), {
+  const fsUrl = client.fsUrl(path);
+  const resp = await clientFetch(client, fsUrl, {
     method: "GET",
     headers,
     redirect: "manual",
   });
-  const resp = await fetch(req.url, req.init);
-  return { resp, sourceUrl: resp.url || req.url };
+  return {
+    resp,
+    sourceUrl: resp.url || rewriteRequestForView(getClientViewBinding(client), fsUrl).url,
+  };
 }
 
 export async function readStreamImpl(client: Client, path: string): Promise<ReadableStream<Uint8Array>> {

@@ -122,9 +122,16 @@ import {
   clientFetch,
   getClientViewBinding,
   hasActiveLayerView,
+  scopedSleep,
   setClientViewBinding,
+  throwIfClientScopeAborted,
   validateViewBinding,
 } from "./view.js";
+import {
+  runTransactionImpl,
+  type Transaction,
+  type TransactionOptions,
+} from "./transaction.js";
 import {
   createVaultSecret,
   deleteVaultSecret,
@@ -167,10 +174,6 @@ const REMOVE_ALL_MAX_RETRIES = 4;
 // header so a pathological value (e.g. Retry-After: 999999) cannot block the
 // caller for days.
 const REMOVE_ALL_MAX_RETRY_DELAY_MS = 60_000;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 function removeAllRetryDelay(retryAfter: string, backoff: number): number {
   if (/^\d+$/.test(retryAfter)) {
@@ -681,9 +684,9 @@ export class Client {
       const resp = await clientFetch(this, url, { method: "DELETE", headers: this.authHeaders() });
       if (resp.status === 503 && attempt < REMOVE_ALL_MAX_RETRIES) {
         const retryAfter = (resp.headers.get("retry-after") || "").trim();
-        // Consume and discard the body before retrying.
         await resp.text().catch(() => "");
-        await sleep(removeAllRetryDelay(retryAfter, backoff));
+        throwIfClientScopeAborted(this);
+        await scopedSleep(this, removeAllRetryDelay(retryAfter, backoff));
         backoff *= 2;
         continue;
       }
@@ -1162,6 +1165,41 @@ export class Client {
 
   async verifyJournal(journalId: string): Promise<JournalVerifyResult> {
     return verifyJournal(this, journalId);
+  }
+
+  /**
+   * Stages file and directory changes on an isolated view and publishes them
+   * together to `main` when `fn` resolves, returning `fn`'s return value.
+   * Requires `DRIVE9_ENABLE_LAYER_CREATE=true` on the server (otherwise rejects
+   * with `503 LAYER_CREATE_DISABLED`).
+   *
+   * Uses write-set conflict checks on modified paths and required parent
+   * directories (`isMergeConflict`) and rejects transactions above the server's
+   * merge budget before commit (`413 MERGE_TOO_LARGE`); it is not a serializable
+   * database transaction and does not roll back external side effects or writes
+   * on an outer `main` `Client`. Starting another `transaction` on an outer
+   * `main` `Client` inside `fn` creates an independent Layer off `main` that
+   * commits or aborts on its own.
+   *
+   * `options.ttlSeconds` (default `300`, max `3600`) sets the server lease
+   * lifetime of the staging Layer rather than aborting `fn` directly; if the
+   * Layer expires before merge, subsequent `tx` operations or `MergeLayer` fail
+   * with `404 LAYER_NOT_FOUND` (and if cancellation or a transport, body-read,
+   * or decode failure prevents reading `layer_id` from a `CreateLayer` response,
+   * the server reclaims any created Layer when `ttlSeconds` expires). Pass
+   * `options.signal` (e.g. `AbortSignal.timeout(...)`) to enforce a client-side
+   * deadline across transaction control requests and `tx` operations (`options.signal`
+   * does not interrupt `fn` directly while awaiting unrelated promises, so
+   * non-`tx` work must observe the signal separately before cleanup can run),
+   * and `await` every `tx` call and any `.then` / `.catch` / `.finally` chain or
+   * `Promise.all` / `Promise.race` / `Promise.resolve` combinator wrapping `tx`
+   * calls before returning from `fn`.
+   */
+  async transaction<T = void>(
+    fn: (tx: Transaction) => Promise<T>,
+    options?: TransactionOptions
+  ): Promise<T> {
+    return runTransactionImpl(this, fn, options);
   }
 }
 
