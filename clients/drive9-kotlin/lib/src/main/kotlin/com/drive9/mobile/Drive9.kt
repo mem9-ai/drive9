@@ -131,10 +131,57 @@ public class Drive9Client(
         request("GET", fsUrl(path)).use { it.body }
     }
 
+    /**
+     * List a directory. The listing is complete: a server that bounds one response
+     * refuses an over-large directory with 413, and this then walks the pages with
+     * ?limit/?after. The first request stays the bare "?list=1", so a server that
+     * predates paging answers it exactly as before.
+     */
     public suspend fun list(path: String): List<Drive9FileInfo> = withContext(Dispatchers.IO) {
-        val body = request("GET", "${fsUrl(path)}?list=1").use { it.text() }
-        val entries = json.parseToJsonElement(body).jsonObject["entries"] as? JsonArray ?: JsonArray(emptyList())
-        entries.map { it.jsonObject.toFileInfo() }
+        val first = try {
+            listPage(path, "", 0)
+        } catch (error: Drive9Exception.Drive9) {
+            if (error.statusCode != 413) throw error
+            // The directory is above the server's single-response bound: walk it in
+            // pages instead of returning the refusal.
+            return@withContext listPages(path, "")
+        }
+        if (first.second.isEmpty()) first.first else first.first + listPages(path, first.second)
+    }
+
+    /**
+     * Walk the pages of a directory from a cursor, rejecting a repeat. A refusal
+     * here is the walk's own, so it is returned rather than restarting.
+     */
+    private fun listPages(path: String, start: String): List<Drive9FileInfo> {
+        val entries = mutableListOf<Drive9FileInfo>()
+        val seen = HashSet<String>()
+        if (start.isNotEmpty()) seen.add(start)
+        var after = start
+        while (true) {
+            val page = listPage(path, after, LIST_PAGE_SIZE)
+            entries += page.first
+            if (page.second.isEmpty()) break
+            if (!seen.add(page.second)) {
+                throw Drive9Exception.Drive9("other", null, "list $path: server repeated the cursor \"${page.second}\"", null)
+            }
+            after = page.second
+        }
+        return entries
+    }
+
+    private fun listPage(path: String, after: String, limit: Int): Pair<List<Drive9FileInfo>, String> {
+        val query = if (limit > 0) {
+            val cursor = if (after.isNotEmpty()) "&after=${urlEncode(after)}" else ""
+            "?list=1&limit=$limit$cursor"
+        } else {
+            "?list=1"
+        }
+        val body = request("GET", "${fsUrl(path)}$query").use { it.text() }
+        val root = json.parseToJsonElement(body).jsonObject
+        val items = root["entries"] as? JsonArray ?: JsonArray(emptyList())
+        val next = root["next"]?.jsonPrimitive?.contentOrNull ?: ""
+        return items.map { it.jsonObject.toFileInfo() } to next
     }
 
     public suspend fun stat(path: String): Drive9StatResult = withContext(Dispatchers.IO) {
@@ -1376,6 +1423,13 @@ private fun JsonObject.toVaultAuditEvent(): Drive9VaultAuditEvent = Drive9VaultA
 
 private fun JsonObject.toStringMap(): Map<String, String> =
     entries.associate { (k, v) -> k to (v.jsonPrimitive.contentOrNull ?: v.toString()) }
+
+/**
+ * Entries per page when the client has to walk a directory: the server's own
+ * single-response ceiling, so a large directory takes as few round trips as the
+ * server allows.
+ */
+private const val LIST_PAGE_SIZE = 10_000
 
 private fun urlEncode(value: String): String =
     URLEncoder.encode(value, StandardCharsets.UTF_8.toString()).replace("+", "%20")

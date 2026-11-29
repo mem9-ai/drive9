@@ -14,6 +14,7 @@ import kotlin.io.path.readBytes
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -57,6 +58,14 @@ class Drive9Test {
 
     private fun route(method: String, path: String, handler: (HttpExchange) -> Unit) {
         routes["$method $path"] = HttpHandler { ex -> handler(ex) }
+    }
+
+    private fun respondJson(ex: HttpExchange, body: String, status: Int = 200) {
+        val bytes = body.toByteArray(StandardCharsets.UTF_8)
+        ex.responseHeaders.add("Content-Type", "application/json")
+        ex.sendResponseHeaders(status, bytes.size.toLong())
+        ex.responseBody.write(bytes)
+        ex.close()
     }
 
     private class RecordingProgress : Drive9ProgressListener {
@@ -786,5 +795,119 @@ class Drive9Test {
         assertEquals("http_status", err.code)
         assertEquals(403, err.statusCode)
         assertEquals("forbidden", err.detail)
+    }
+
+    @Test
+    fun listWalksPagesWhenServerRefusesTheWholeDirectory() = runBlocking {
+        route("GET", "/v1/fs/big/?list=1") { ex ->
+            respondJson(ex, """{"error":"directory has more entries than one response carries"}""", 413)
+        }
+        route("GET", "/v1/fs/big/?list=1&limit=10000") { ex ->
+            respondJson(ex, """{"entries":[{"name":"a.txt","size":0,"isDir":false}],"next":"a.txt"}""")
+        }
+        route("GET", "/v1/fs/big/?list=1&limit=10000&after=a.txt") { ex ->
+            respondJson(ex, """{"entries":[{"name":"b.txt","size":0,"isDir":false}]}""")
+        }
+
+        val client = Drive9Client(baseUrl, "k")
+        assertEquals(listOf("a.txt", "b.txt"), client.list("/big/").map { it.name })
+    }
+
+    @Test
+    fun listFollowsCursorFromBareResponse() = runBlocking {
+        route("GET", "/v1/fs/bare/?list=1") { ex ->
+            respondJson(ex, """{"entries":[{"name":"a.txt","size":0,"isDir":false}],"next":"a.txt"}""")
+        }
+        route("GET", "/v1/fs/bare/?list=1&limit=10000&after=a.txt") { ex ->
+            respondJson(ex, """{"entries":[{"name":"b.txt","size":0,"isDir":false}]}""")
+        }
+
+        val client = Drive9Client(baseUrl, "k")
+        assertEquals(listOf("a.txt", "b.txt"), client.list("/bare/").map { it.name })
+    }
+
+    @Test
+    fun listRefusesCursorCycle() = runBlocking {
+        val hits = AtomicInteger()
+        // The fake keeps counting across all three routes: past the cap it answers
+        // 500, so a walk that stopped detecting the cycle fails instead of looping.
+        fun answer(ex: HttpExchange, next: String) {
+            if (hits.incrementAndGet() > 4) {
+                respondJson(ex, """{"error":"walk did not stop"}""", 500)
+                return
+            }
+            respondJson(ex, """{"entries":[],"next":"$next"}""")
+        }
+        route("GET", "/v1/fs/cycle/?list=1") { ex -> answer(ex, "c1") }
+        route("GET", "/v1/fs/cycle/?list=1&limit=10000&after=c1") { ex -> answer(ex, "c2") }
+        route("GET", "/v1/fs/cycle/?list=1&limit=10000&after=c2") { ex -> answer(ex, "c1") }
+
+        val client = Drive9Client(baseUrl, "k")
+        val err = assertFailsWith<Drive9Exception.Drive9> { client.list("/cycle/") }
+        assertTrue(err.detail.contains("repeated the cursor"), err.detail)
+        assertEquals(3, hits.get())
+    }
+
+    @Test
+    fun listStopsWhenPagedRequestRefused() = runBlocking {
+        val hits = AtomicInteger()
+        route("GET", "/v1/fs/refused/?list=1") { ex ->
+            hits.incrementAndGet()
+            respondJson(ex, """{"error":"directory has more entries than one response carries"}""", 413)
+        }
+        route("GET", "/v1/fs/refused/?list=1&limit=10000") { ex ->
+            if (hits.incrementAndGet() > 2) {
+                respondJson(ex, """{"error":"still refused"}""", 500)
+                return@route
+            }
+            respondJson(ex, """{"error":"directory has more entries than one response carries"}""", 413)
+        }
+
+        val client = Drive9Client(baseUrl, "k")
+        val err = assertFailsWith<Drive9Exception.Drive9> { client.list("/refused/") }
+        assertEquals(413, err.statusCode)
+        assertEquals(2, hits.get())
+    }
+
+    @Test
+    fun listDoesNotRestartAfterBareCursor() = runBlocking {
+        // A bare 200 can already carry a cursor; a refusal from the page behind it
+        // belongs to that walk and must not send it back to the first page.
+        val hits = AtomicInteger()
+        route("GET", "/v1/fs/escalated/?list=1") { ex ->
+            hits.incrementAndGet()
+            respondJson(ex, """{"entries":[{"name":"a.txt","size":0,"isDir":false}],"next":"a.txt"}""")
+        }
+        route("GET", "/v1/fs/escalated/?list=1&limit=10000&after=a.txt") { ex ->
+            if (hits.incrementAndGet() > 2) {
+                respondJson(ex, """{"error":"the walk should not have restarted"}""", 500)
+                return@route
+            }
+            respondJson(ex, """{"error":"the page behind the cursor was refused"}""", 413)
+        }
+
+        val client = Drive9Client(baseUrl, "k")
+        val err = assertFailsWith<Drive9Exception.Drive9> { client.list("/escalated/") }
+        assertEquals(413, err.statusCode)
+        assertEquals(2, hits.get())
+    }
+
+    @Test
+    fun listRetriesOnlyA413() = runBlocking {
+        val hits = AtomicInteger()
+        route("GET", "/v1/fs/missing/?list=1") { ex ->
+            hits.incrementAndGet()
+            respondJson(ex, """{"error":"not found"}""", 404)
+        }
+        // Registered so a retry widened past 413 would show up as a second hit.
+        route("GET", "/v1/fs/missing/?list=1&limit=10000") { ex ->
+            hits.incrementAndGet()
+            respondJson(ex, """{"error":"a retry must not happen"}""", 500)
+        }
+
+        val client = Drive9Client(baseUrl, "k")
+        val err = assertFailsWith<Drive9Exception.Drive9> { client.list("/missing/") }
+        assertEquals(404, err.statusCode)
+        assertEquals(1, hits.get())
     }
 }

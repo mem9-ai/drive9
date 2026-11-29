@@ -19,6 +19,11 @@ def _parse_iso_datetime(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
+# _LIST_PAGE_SIZE is the page the client asks for when it has to walk a
+# directory: the server's own single-response ceiling, so a large directory takes
+# as few round trips as the server allows.
+_LIST_PAGE_SIZE = 10000
+
 # _REMOVE_ALL_MAX_RETRIES bounds the 503 retry loop for recursive deletes. The
 # server answers 503 when a batched recursive delete exhausts its per-request
 # budget; the sweep is resumable and idempotent, so re-issuing the same DELETE
@@ -187,20 +192,67 @@ class Client(TransferMixin, PatchMixin):
         return resp.content
 
     def list(self, path: str) -> list:
-        """Return the entries in a directory."""
-        resp = self._request("GET", self._url(path) + "?list=1")
+        """Return the entries in a directory.
+
+        The listing is complete: a server that bounds one response refuses an
+        over-large directory with 413, and this then walks the pages with
+        ?limit/?after. The first request stays the bare "?list=1", so a server
+        that predates paging answers it exactly as before.
+        """
+        try:
+            first = self._list_page(path, "", 0)
+        except StatusError as exc:
+            if exc.status_code != 413:
+                raise
+            # The directory is above the server's single-response bound: walk it in
+            # pages instead of returning the refusal.
+            return self._list_pages(path, "")
+        entries, after = first
+        if not after:
+            return entries
+        return entries + self._list_pages(path, after)
+
+    def _list_pages(self, path: str, start: str) -> list:
+        """Walk the pages of a directory from a cursor, rejecting a repeat.
+
+        A refusal here is the walk's own: it is returned rather than restarting
+        from the first page.
+        """
+        entries: list = []
+        seen = {start} if start else set()
+        after = start
+        while True:
+            page = self._list_page(path, after, _LIST_PAGE_SIZE)
+            entries.extend(page[0])
+            if not page[1]:
+                return entries
+            if page[1] in seen:
+                raise Drive9Error(f"list {path}: server repeated the cursor {page[1]!r}")
+            seen.add(page[1])
+            after = page[1]
+
+    def _list_page(self, path: str, after: str, limit: int) -> tuple:
+        """One listing request: the bare ?list=1, or one page with a cursor."""
+        query = "?list=1"
+        if limit > 0:
+            query += f"&limit={limit}"
+            if after:
+                query += "&after=" + quote(after, safe="")
+        resp = self._request("GET", self._url(path) + query)
         self._check_error(resp)
         result = resp.json()
-        entries = result.get("entries", [])
-        return [
-            FileInfo(
-                name=e["name"],
-                size=e["size"],
-                is_dir=e["isDir"],
-                mtime=e.get("mtime"),
-            )
-            for e in entries
-        ]
+        return (
+            [
+                FileInfo(
+                    name=e["name"],
+                    size=e["size"],
+                    is_dir=e["isDir"],
+                    mtime=e.get("mtime"),
+                )
+                for e in result.get("entries", [])
+            ],
+            result.get("next") or "",
+        )
 
     def stat(self, path: str) -> StatResult:
         """Return metadata for a path."""

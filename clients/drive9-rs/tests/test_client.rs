@@ -218,20 +218,22 @@ async fn test_patch_file_respects_presigned_checksum_header() {
         .unwrap();
 }
 
-/// Spin up a tiny one-request-per-connection HTTP server that answers DELETE
-/// with the given status sequence (the last status repeats once the sequence
-/// is exhausted). 503 responses carry `Retry-After: 0` to keep tests fast.
-/// The listener thread exits after `max_requests` connections so tests do not
-/// leak a blocked thread. Returns the base URL and a shared counter of
-/// requests received.
-fn spawn_status_sequence_server(
-    statuses: Vec<u16>,
+const RETRY_DELETE_BODY: &str = r#"{"error":"recursive delete in progress, retry to resume"}"#;
+
+/// Spin up a tiny one-request-per-connection HTTP server that answers with the
+/// given (status, body, extra headers) sequence, repeating the last entry once
+/// the sequence is exhausted. The listener thread exits after `max_requests`
+/// connections so tests do not leak a blocked thread. Returns the base URL and a
+/// shared counter of requests received.
+fn spawn_sequence_server(
+    responses: Vec<(u16, String, String)>,
     max_requests: usize,
 ) -> (String, Arc<AtomicUsize>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_bg = hits.clone();
+    let last = responses.last().cloned().expect("at least one response");
     std::thread::spawn(move || {
         for stream in listener.incoming().take(max_requests) {
             let Ok(mut stream) = stream else { break };
@@ -247,23 +249,16 @@ fn spawn_status_sequence_server(
                     break;
                 }
             }
-            let status = statuses
-                .get(idx)
-                .copied()
-                .unwrap_or_else(|| *statuses.last().unwrap());
-            let (status_line, body, extra) = if status == 503 {
-                (
-                    "503 Service Unavailable",
-                    r#"{"error":"recursive delete in progress, retry to resume"}"#,
-                    "Retry-After: 0\r\n",
-                )
-            } else {
-                ("200 OK", "", "")
+            let (status, body, extra) = responses.get(idx).cloned().unwrap_or_else(|| last.clone());
+            let reason = match status {
+                200 => "OK",
+                413 => "Payload Too Large",
+                500 => "Internal Server Error",
+                503 => "Service Unavailable",
+                _ => "Status",
             };
             let resp = format!(
-                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                status_line,
-                extra,
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -271,6 +266,29 @@ fn spawn_status_sequence_server(
         }
     });
     (format!("http://127.0.0.1:{}", port), hits)
+}
+
+/// Status-only variant, used by the recursive-delete retry tests: 503 carries
+/// `Retry-After: 0` to keep tests fast.
+fn spawn_status_sequence_server(
+    statuses: Vec<u16>,
+    max_requests: usize,
+) -> (String, Arc<AtomicUsize>) {
+    let responses = statuses
+        .into_iter()
+        .map(|status| {
+            if status == 503 {
+                (
+                    status,
+                    RETRY_DELETE_BODY.to_string(),
+                    "Retry-After: 0\r\n".to_string(),
+                )
+            } else {
+                (status, String::new(), String::new())
+            }
+        })
+        .collect();
+    spawn_sequence_server(responses, max_requests)
 }
 
 #[tokio::test]
@@ -317,4 +335,189 @@ async fn test_remove_all_encodes_query_and_fragment_in_path() {
     client.remove_all("/dir?name").await.unwrap();
     client.remove_all("/dir#name").await.unwrap();
     client.delete("/dir?name").await.unwrap();
+}
+
+#[tokio::test]
+async fn test_list_walks_pages_above_the_response_bound() {
+    let mut server = mockito::Server::new_async().await;
+    let names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+    // The unpaged listing of a large directory is refused.
+    let _refused = server
+        .mock("GET", "/v1/fs/big/?list=1")
+        .with_status(413)
+        .with_body(r#"{"error":"directory has more entries than one response carries"}"#)
+        .create_async()
+        .await;
+    // Then one page per two entries, driven by ?after.
+    let _first = server
+        .mock("GET", "/v1/fs/big/?list=1&limit=10000")
+        .with_status(200)
+        .with_body(r#"{"entries":[{"name":"a.txt","size":0,"isDir":false},{"name":"b.txt","size":0,"isDir":false}],"next":"b.txt"}"#)
+        .create_async()
+        .await;
+    let _second = server
+        .mock("GET", "/v1/fs/big/?list=1&limit=10000&after=b.txt")
+        .with_status(200)
+        .with_body(r#"{"entries":[{"name":"c.txt","size":0,"isDir":false},{"name":"d.txt","size":0,"isDir":false}],"next":"d.txt"}"#)
+        .create_async()
+        .await;
+    let _third = server
+        .mock("GET", "/v1/fs/big/?list=1&limit=10000&after=d.txt")
+        .with_status(200)
+        .with_body(r#"{"entries":[{"name":"e.txt","size":0,"isDir":false}]}"#)
+        .create_async()
+        .await;
+
+    let client = Client::new(server.url(), "test-key");
+    let entries = client.list("/big/").await.unwrap();
+    let got: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(got, names);
+}
+
+#[tokio::test]
+async fn test_list_refuses_to_spin_on_a_repeated_cursor() {
+    let repeated = r#"{"entries":[],"next":"a"}"#;
+    let (url, hits) = spawn_sequence_server(
+        vec![
+            (200, repeated.to_string(), String::new()),
+            (200, repeated.to_string(), String::new()),
+            (
+                500,
+                r#"{"error":"the walk should have stopped"}"#.to_string(),
+                String::new(),
+            ),
+        ],
+        4,
+    );
+    let client = Client::new(url, "test-key");
+    let err = client.list("/loop/").await.unwrap_err();
+    assert!(
+        err.to_string().contains("repeated the cursor"),
+        "unexpected error: {err}"
+    );
+    // The bare request carries "a" and the page behind it carries "a" again.
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn test_list_does_not_restart_after_a_bare_cursor() {
+    // A bare 200 can already carry a cursor; a refusal from the page behind it
+    // belongs to that walk and must not send it back to the first page.
+    let (url, hits) = spawn_sequence_server(
+        vec![
+            (
+                200,
+                r#"{"entries":[{"name":"a.txt","size":0,"isDir":false}],"next":"a.txt"}"#.to_string(),
+                String::new(),
+            ),
+            (
+                413,
+                r#"{"error":"the page behind the cursor was refused"}"#.to_string(),
+                String::new(),
+            ),
+            (
+                500,
+                r#"{"error":"the walk should not have restarted"}"#.to_string(),
+                String::new(),
+            ),
+        ],
+        4,
+    );
+    let client = Client::new(url, "test-key");
+    let err = client.list("/escalated/").await.unwrap_err();
+    match err {
+        Drive9Error::Status { status_code, .. } => assert_eq!(status_code, 413),
+        _ => panic!("expected Status error, got {:?}", err),
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn test_list_stops_when_paged_request_is_refused() {
+    const REFUSAL: &str = r#"{"error":"directory has more entries than one response carries"}"#;
+    let (url, hits) = spawn_sequence_server(
+        vec![
+            (413, REFUSAL.to_string(), String::new()),
+            (413, REFUSAL.to_string(), String::new()),
+            (
+                500,
+                r#"{"error":"the walk should have stopped"}"#.to_string(),
+                String::new(),
+            ),
+        ],
+        4,
+    );
+    let client = Client::new(url, "test-key");
+    let err = client.list("/big/").await.unwrap_err();
+    match err {
+        Drive9Error::Status { status_code, .. } => assert_eq!(status_code, 413),
+        _ => panic!("expected Status error, got {:?}", err),
+    }
+    // One refused bare request, one refused page, and no third attempt.
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn test_list_refuses_cursor_cycle() {
+    let (url, hits) = spawn_sequence_server(
+        vec![
+            (200, r#"{"entries":[],"next":"c1"}"#.to_string(), String::new()),
+            (200, r#"{"entries":[],"next":"c2"}"#.to_string(), String::new()),
+            (200, r#"{"entries":[],"next":"c1"}"#.to_string(), String::new()),
+            (
+                500,
+                r#"{"error":"the walk should have stopped"}"#.to_string(),
+                String::new(),
+            ),
+        ],
+        5,
+    );
+    let client = Client::new(url, "test-key");
+    let err = client.list("/cycle/").await.unwrap_err();
+    assert!(
+        err.to_string().contains("repeated the cursor"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn test_list_follows_cursor_from_bare_response() {
+    let mut server = mockito::Server::new_async().await;
+    let _bare = server
+        .mock("GET", "/v1/fs/bare/?list=1")
+        .with_status(200)
+        .with_body(r#"{"entries":[{"name":"a.txt","size":0,"isDir":false}],"next":"a.txt"}"#)
+        .create_async()
+        .await;
+    let _page = server
+        .mock("GET", "/v1/fs/bare/?list=1&limit=10000&after=a.txt")
+        .with_status(200)
+        .with_body(r#"{"entries":[{"name":"b.txt","size":0,"isDir":false}]}"#)
+        .create_async()
+        .await;
+
+    let client = Client::new(server.url(), "test-key");
+    let entries = client.list("/bare/").await.unwrap();
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["a.txt", "b.txt"]);
+}
+
+#[tokio::test]
+async fn test_list_retries_only_a_413() {
+    let (url, hits) = spawn_sequence_server(
+        vec![(
+            404,
+            r#"{"error":"not found"}"#.to_string(),
+            String::new(),
+        )],
+        3,
+    );
+    let client = Client::new(url, "test-key");
+    let err = client.list("/missing/").await.unwrap_err();
+    match err {
+        Drive9Error::Status { status_code, .. } => assert_eq!(status_code, 404),
+        _ => panic!("expected Status error, got {:?}", err),
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
