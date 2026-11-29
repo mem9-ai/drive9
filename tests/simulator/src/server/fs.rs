@@ -82,47 +82,40 @@ async fn read_bytes(
     }
 }
 
-async fn read_file_bytes(
-    state: Arc<AppState>,
-    t: Arc<TenantDb>,
-    p: String,
-    n: &Node,
-) -> Result<Vec<u8>, Response> {
-    if n.is_extent() {
-        read_extent_bytes(state, t, &p, n.size).await
-    } else {
-        read_bytes(state, t, p).await
-    }
-}
-
-async fn read_extent_bytes(
+// read_extent_window assembles [start, end] of an extent file, fetching only
+// the blocks that window touches.
+pub(crate) async fn read_extent_window(
     state: Arc<AppState>,
     t: Arc<TenantDb>,
     p: &str,
-    size: i64,
+    start: i64,
+    end: i64,
 ) -> Result<Vec<u8>, Response> {
-    if size <= 0 {
+    if end < start {
         return Ok(Vec::new());
     }
-    let total = size as usize;
-    let mut out = vec![0u8; total];
+    let mut out = vec![0u8; (end - start + 1) as usize];
     for (chunk, slices) in t.all_extent_chunks(p) {
         let chunk_base = chunk * super::store::CHUNK_SIZE;
         for sl in slices {
-            let file_off = (chunk_base + sl.off) as usize;
-            if file_off >= total || sl.len <= 0 {
+            let file_off = chunk_base + sl.off;
+            if sl.len <= 0 || file_off > end || file_off + sl.len <= start {
                 continue;
             }
             let block = super::s3::get_object(state.s3.clone(), sl.key)
                 .await
                 .map_err(|e| err_code_resp(503, "s3_unavailable", &e))?;
-            let boff = sl.boff.max(0) as usize;
-            let blen = (sl.len as usize)
-                .min(block.len().saturating_sub(boff))
-                .min(total - file_off);
-            if blen > 0 {
-                out[file_off..file_off + blen].copy_from_slice(&block[boff..boff + blen]);
+            // Intersect the slice with the requested window on both sides.
+            let from = (start - file_off).max(0);
+            let to = (end + 1 - file_off).min(sl.len);
+            let boff = (sl.boff + from).max(0);
+            let len = (to - from).min(block.len() as i64 - boff);
+            if len <= 0 {
+                continue;
             }
+            let at = (file_off + from - start) as usize;
+            out[at..at + len as usize]
+                .copy_from_slice(&block[boff as usize..(boff + len) as usize]);
         }
     }
     Ok(out)
@@ -220,15 +213,94 @@ fn set_extent_headers(h: &mut HeaderMap, n: &Node) {
     h.insert("x-dat9-extent-length", n.size.to_string().parse().unwrap());
 }
 
-// extent_read_guard answers the read when the file at `p` no longer carries the
-// ETag the response was assembled for. The ETag includes the inode, so a delete
-// plus same-size recreate (new inode, revision 1 again) is rejected too.
-pub(crate) fn extent_read_guard(t: &TenantDb, p: &str, etag: &str) -> Result<(), Response> {
+// set_read_headers adds the read validators, plus the extent hints when the
+// file is extent-layout, to any response on the read route.
+fn set_read_headers(h: &mut HeaderMap, n: &Node) {
+    set_file_read_headers(h, n);
+    if n.is_extent() {
+        set_extent_headers(h, n);
+    }
+}
+
+// file_error_response is err_resp plus those validators: a 412/416/409/404 on
+// this route still describes the generation the request was answered for.
+fn file_error_response(status: u16, message: &str, n: &Node) -> Response {
+    let mut resp = err_resp(status, message);
+    set_read_headers(resp.headers_mut(), n);
+    resp
+}
+
+// read_guard answers a read whose selected generation moved before its bytes
+// were assembled — a shorter body, a longer one, or a same-size overwrite —
+// whatever the layout. The ETag includes the inode, so a delete plus same-size
+// recreate is rejected too, and a vanished file answers 404.
+pub(crate) fn read_guard(
+    t: &TenantDb,
+    p: &str,
+    etag: &str,
+    n: &Node,
+) -> Result<(), Response> {
     match t.get_node(p) {
         Ok(after) if read_etag(&after.inode, after.revision, after.size) == etag => Ok(()),
-        Ok(_) => Err(err_resp(409, "file changed since it was opened")),
+        Ok(_) => Err(file_error_response(409, "file changed since it was opened", n)),
         // The file is gone: the body is not a representation of anything.
-        Err(_) => Err(err_resp(404, "not found")),
+        Err(_) => Err(file_error_response(404, "not found", n)),
+    }
+}
+
+// resolve_range owns the Range grammar for this route. `None` means the whole
+// representation: no header, a unit this server does not implement (the real
+// server serves the whole bytes, exactly like the classic path), or an
+// If-Range that does not carry the selected generation. A `bytes` header that
+// parses to no window is the 416 to answer.
+fn resolve_range(
+    n: &Node,
+    range: Option<&str>,
+    if_range: Option<&str>,
+    etag: &str,
+) -> Result<Option<(i64, i64)>, Response> {
+    let Some(raw) = range else { return Ok(None) };
+    let Some(spec) = raw.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    if let Some(validator) = if_range
+        && validator.trim() != etag
+    {
+        return Ok(None);
+    }
+    match parse_range_spec(spec, n.size) {
+        Some(window) => Ok(Some(window)),
+        None => Err(invalid_range_response(n)),
+    }
+}
+
+// read_file_bytes reads [start, end] of the file. An extent file only fetches
+// the blocks the window needs; a whole-object file is read once and sliced to
+// what it actually holds (a body can be shorter than its node's size).
+async fn read_file_bytes(
+    state: Arc<AppState>,
+    t: Arc<TenantDb>,
+    p: String,
+    n: &Node,
+    start: i64,
+    end: i64,
+) -> Result<Vec<u8>, Response> {
+    if end < start {
+        return Ok(Vec::new());
+    }
+    if n.is_extent() {
+        read_extent_window(state, t, &p, start, end).await
+    } else {
+        let data = read_bytes(state, t, p).await?;
+        // Clamp to what the body actually holds: a node size and an inline body
+        // can disagree, and an empty file has no byte at any offset.
+        let from = (start as usize).min(data.len());
+        let to = ((end as usize).saturating_add(1)).min(data.len());
+        Ok(if from < to {
+            data[from..to].to_vec()
+        } else {
+            Vec::new()
+        })
     }
 }
 
@@ -257,29 +329,24 @@ async fn fs_read(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
     if let Some(if_match) = req.header("if-match")
         && !matches_etag(if_match, &etag)
     {
-        return err_resp(412, "precondition failed");
+        return file_error_response(412, "precondition failed", &n);
     }
+    // Resolve the window before any bytes are fetched: an unsatisfiable range
+    // is a 416 even when a block is missing, exactly like the real server.
+    let size = n.size;
+    let window = match resolve_range(&n, req.header("range"), req.header("if-range"), &etag) {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
+    // A zero-byte file has no window at all: `end < start` is the empty
+    // representation, not the inclusive (0, 0) that would claim one byte.
+    let (start, end) = match window {
+        Some(w) => w,
+        None if size <= 0 => (0, -1),
+        None => (0, size - 1),
+    };
 
     if n.is_extent() && req.header(super::extent::READ_PLAN_HEADER).is_some() {
-        let size = n.size;
-        let effective_range = match (req.header("range"), req.header("if-range")) {
-            (Some(_), Some(ir)) if ir.trim() != etag => None,
-            (r, _) => r,
-        };
-        let (start, end) = match effective_range {
-            Some(r) => match parse_range(r, size) {
-                Some(se) => se,
-                None => {
-                    let mut resp = err_code_resp(416, "invalid_range", "range not satisfiable");
-                    resp.headers_mut().insert(
-                        "content-range",
-                        format!("bytes */{size}").parse().unwrap(),
-                    );
-                    return resp;
-                }
-            },
-            None => (0, size.saturating_sub(1)),
-        };
         let s3_conn = state.s3_for(&req.headers);
         return match super::extent::read_plan(s3_conn, t, p, size, n.revision, start, end).await {
             Ok(plan) => {
@@ -296,64 +363,60 @@ async fn fs_read(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
 
     // A client that did not opt into the block plan still reads the bytes:
     // extent layout is an internal storage choice, never a client contract.
-    let data = match read_file_bytes(state.clone(), t.clone(), p.clone(), &n).await {
+    let data = match read_file_bytes(state.clone(), t.clone(), p.clone(), &n, start, end).await {
         Ok(d) => d,
         Err(r) => return r,
     };
-    // The node (and so the ETag, revision and extent length) was read before
-    // the mappings. A concurrent commit between those two store reads must not
-    // pair a newer body with this response's generation, so the extent read is
-    // only served while the node still carries the ETag it was assembled for.
-    if n.is_extent()
-        && let Err(r) = extent_read_guard(&t, &p, &etag)
-    {
+    // The node (and so the ETag, revision and length) was read before the
+    // bytes. A concurrent commit between those two store reads must not pair a
+    // newer body with this response's generation, so the read is only served
+    // while the node still carries the ETag it was assembled for — whatever
+    // the layout: an extent block, a whole object, or inline bytes.
+    if let Err(r) = read_guard(&t, &p, &etag, &n) {
         return r;
     }
-    let total = data.len() as i64;
-    let effective_range = match (req.header("range"), req.header("if-range")) {
-        (Some(_), Some(ir)) if ir.trim() != etag => None,
-        (r, _) => r,
-    };
-    if let Some(rng) = effective_range {
-        match parse_range(rng, total) {
-            Some((start, end)) => {
-                let slice = data[start as usize..=end as usize].to_vec();
-                let slice_len = slice.len();
-                let mut resp = Response::new(axum::body::Body::from(slice));
-                *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-                let h = resp.headers_mut();
-                h.insert("content-type", "application/octet-stream".parse().unwrap());
-                h.insert("content-length", slice_len.to_string().parse().unwrap());
-                h.insert(
-                    "content-range",
-                    format!("bytes {start}-{end}/{total}").parse().unwrap(),
-                );
-                set_file_read_headers(h, &n);
-                if n.is_extent() {
-                    set_extent_headers(h, &n);
-                }
-                return resp;
-            }
-            None => {
-                let mut resp = err_code_resp(416, "invalid_range", "range not satisfiable");
-                resp.headers_mut().insert(
-                    "content-range",
-                    format!("bytes */{total}").parse().unwrap(),
-                );
-                return resp;
-            }
-        }
+    // The guard answers a node that moved or vanished. A body whose length
+    // disagrees with the window that still-matching node describes means
+    // storage disagrees with the row, which is also not a representation.
+    let expected = (end - start + 1).max(0);
+    if data.len() as i64 != expected {
+        return file_error_response(409, "file changed while it was read", &n);
     }
+    file_response(&n, start, end, size, window.is_some(), data)
+}
 
+// file_response is the one tail the plain read uses: 200 for the whole file,
+// 206 with Content-Range for a window, always with the same validators.
+fn file_response(n: &Node, start: i64, end: i64, size: i64, partial: bool, data: Vec<u8>) -> Response {
+    let length = data.len();
     let mut resp = Response::new(axum::body::Body::from(data));
-    *resp.status_mut() = StatusCode::OK;
+    *resp.status_mut() = if partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
     let h = resp.headers_mut();
     h.insert("content-type", "application/octet-stream".parse().unwrap());
-    h.insert("content-length", total.to_string().parse().unwrap());
-    set_file_read_headers(h, &n);
-    if n.is_extent() {
-        set_extent_headers(h, &n);
+    h.insert("content-length", length.to_string().parse().unwrap());
+    if partial {
+        h.insert(
+            "content-range",
+            format!("bytes {start}-{end}/{size}").parse().unwrap(),
+        );
     }
+    set_read_headers(h, n);
+    resp
+}
+
+// invalid_range_response is file_error_response with the range's own header.
+fn invalid_range_response(n: &Node) -> Response {
+    let mut resp = err_code_resp(416, "invalid_range", "range not satisfiable");
+    let h = resp.headers_mut();
+    h.insert(
+        "content-range",
+        format!("bytes */{}", n.size).parse().unwrap(),
+    );
+    set_read_headers(h, n);
     resp
 }
 
@@ -1381,11 +1444,12 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
     }
 }
 
-pub fn parse_range(rng: &str, size: i64) -> Option<(i64, i64)> {
-    if rng.is_empty() || size <= 0 {
+// parse_range_spec parses the part after the unit, so the resolver and its
+// callers cannot disagree about what "bytes=" means.
+fn parse_range_spec(spec: &str, size: i64) -> Option<(i64, i64)> {
+    if spec.is_empty() || size <= 0 {
         return None;
     }
-    let spec = rng.strip_prefix("bytes=")?;
     if spec.contains(',') {
         return None;
     }
@@ -1457,7 +1521,7 @@ async fn fs_grep(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq, query: Stri
         if n.size > MAX_GREP_FILE_BYTES {
             continue;
         }
-        let data = match read_file_bytes(state.clone(), t.clone(), target_path, &n).await {
+        let data = match read_file_bytes(state.clone(), t.clone(), target_path, &n, 0, n.size - 1).await {
             Ok(d) => d,
             Err(_) => continue,
         };

@@ -262,6 +262,11 @@ def step_cas_and_range_preconditions():
     st, rh, rbody = req("GET", rp, headers={"Range": "bytes=-4"})
     assert st == 206 and rbody == b"cdef", (st, rbody)
 
+    # A satisfied range that covers the whole file is still a 206.
+    st, rh, rbody = req("GET", rp, headers={"Range": "bytes=0-"})
+    assert st == 206 and rbody == payload, (st, rbody)
+    assert rh.get("content-range") == "bytes 0-15/16", rh
+
     st, rh, _ = req("GET", rp, headers={"Range": "bytes=100-200"})
     assert st == 416 and rh.get("content-range") == "bytes */16", (st, rh)
 
@@ -721,6 +726,15 @@ def step_uploads_v2_and_extent():
     st, uh, _ = req("GET", f"/v1/fs{ext_path}", headers={"Range": f"bytes={len(ext_data)}-"})
     assert st == 416, (st, uh)
     assert uh.get("content-range") == f"bytes */{len(ext_data)}", uh
+    # A present-but-unusable range, and an If-Match miss, still name the
+    # generation they were evaluated for.
+    assert uh.get("etag"), uh
+    st, mh, _ = req("GET", f"/v1/fs{ext_path}", headers={"If-Match": '"stale"'})
+    assert st == 412 and mh.get("etag"), (st, mh)
+    # A range unit this server does not implement is ignored, not refused.
+    st, ch, cbody = req("GET", f"/v1/fs{ext_path}", headers={"Range": "chunks=0-1"})
+    assert st == 200 and cbody == ext_data, (st, ch)
+    assert not ch.get("content-range"), ch
 
     st, _, plan = req_json("GET", f"/v1/fs{ext_path}", headers={"X-Dat9-Extent-Read-Plan": "1"})
     assert st == 206 and plan["size"] == len(ext_data) and len(plan["blocks"]) == 1, (st, plan)

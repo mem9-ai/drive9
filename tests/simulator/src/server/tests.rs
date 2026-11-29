@@ -9,6 +9,28 @@ use super::*;
 use base64::Engine as _;
 use sha2::Digest;
 
+// test_app builds the built-in server's state over a fresh directory and
+// registers one tenant, which the state-level tests drive directly.
+fn test_app(tag: &str, tenant: &str, key: &str) -> (Arc<AppState>, Arc<TenantDb>, PathBuf) {
+    let dir = tmpdir(tag);
+    let meta = Meta::open(&dir).unwrap();
+    meta.create_tenant(tenant, key).unwrap();
+    let s3 = s3::open(dir.clone(), "http://127.0.0.1:9/s3".into()).unwrap();
+    let state = Arc::new(AppState {
+        dir: dir.clone(),
+        public_base: "http://127.0.0.1:9".into(),
+        inline_threshold: 1024,
+        s3,
+        meta,
+        tenants: Mutex::new(HashMap::new()),
+        hubs: Hubs::default(),
+        mounts: MountRegistry::default(),
+        journals: JournalStore::default(),
+    });
+    let t = state.tenant(tenant).unwrap();
+    (state, t, dir)
+}
+
 fn http(addr: &str, req: String, body: &[u8]) -> (u16, String, Vec<u8>) {
     let mut c = TcpStream::connect(addr.trim_start_matches("http://")).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
@@ -458,7 +480,8 @@ fn uploads_v2_extent_contract() {
     assert_eq!(header(&h, "etag").as_deref(), Some(etag.as_str()));
     assert_eq!(header(&h, "accept-ranges").as_deref(), Some("bytes"));
 
-    // An unsatisfiable range is still a 416 on the inline path.
+    // An unsatisfiable range is still a 416 on the inline path, and the error
+    // still names the generation it was evaluated for.
     let (st, h, _) = http(
         &addr,
         req("GET", "/v1/fs/x/a.bin", Some(&auth), &[("Range", "bytes=99999-")], &[]),
@@ -469,6 +492,49 @@ fn uploads_v2_extent_contract() {
         header(&h, "content-range").as_deref(),
         Some(format!("bytes */{}", data.len()).as_str())
     );
+    assert_eq!(header(&h, "etag").as_deref(), Some(etag.as_str()));
+
+    // A 412 carries the same validators.
+    let (st, h, _) = http(
+        &addr,
+        req("GET", "/v1/fs/x/a.bin", Some(&auth), &[("If-Match", "\"stale\"")], &[]),
+        &[],
+    );
+    assert_eq!(st, 412);
+    assert_eq!(header(&h, "etag").as_deref(), Some(etag.as_str()));
+
+    // A range unit this server does not implement is ignored, not refused: the
+    // real server serves the whole representation (200, no Content-Range).
+    let (st, h, b) = http(
+        &addr,
+        req("GET", "/v1/fs/x/a.bin", Some(&auth), &[("Range", "chunks=0-1")], &[]),
+        &[],
+    );
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(b, data);
+    assert_eq!(header(&h, "content-range"), None);
+
+    // A satisfiable range that happens to cover the whole file is still a 206.
+    let (st, h, b) = http(
+        &addr,
+        req("GET", "/v1/fs/x/a.bin", Some(&auth), &[("Range", "bytes=0-")], &[]),
+        &[],
+    );
+    assert_eq!(st, 206, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(b, data);
+    assert_eq!(
+        header(&h, "content-range").as_deref(),
+        Some(format!("bytes 0-{}/{}", data.len() - 1, data.len()).as_str())
+    );
+
+    // An empty file is a 200 with no body, never a window of one zero byte.
+    let (st, _, b) = http(&addr, req("PUT", "/v1/fs/x/empty.txt", Some(&auth), &[], &[]), &[]);
+    assert_eq!(st, 200, "create empty file: {}", String::from_utf8_lossy(&b));
+    let (st, h, b) = http(&addr, req("GET", "/v1/fs/x/empty.txt", Some(&auth), &[], &[]), &[]);
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+    assert!(b.is_empty(), "empty body = {} bytes", b.len());
+    assert_eq!(header(&h, "content-length").as_deref(), Some("0"));
+    assert_eq!(header(&h, "content-range"), None);
 
     let (st, _, b) = http(
         &addr,
@@ -949,7 +1015,9 @@ fn proxy_presign_s3_safety_dir_hardlink_promotion_and_extent_grep() {
     );
 
     // 2. Proxy-routed V2 extent upload presigns URLs through proxy port, and fs_grep finds text inside extent!
-    let ext_bytes = b"needle-inside-extent-file\nsecond-line\n";
+    // The payload ends with the second needle so a grep window that stops
+    // short of the last byte cannot match it.
+    let ext_bytes = b"needle-inside-extent-file\nsecond-line\nneedle-at-eof";
     let ext_sum = hex::encode(sha2::Sha256::digest(ext_bytes));
     let ib = format!(
         r#"{{"path":"/ext/log.txt","total_size":{},"layout":"extent"}}"#,
@@ -1003,6 +1071,10 @@ fn proxy_presign_s3_safety_dir_hardlink_promotion_and_extent_grep() {
     let gv: Value = serde_json::from_slice(&gb).unwrap();
     assert_eq!(gv.as_array().unwrap().len(), 1);
     assert_eq!(gv[0]["path"], "/ext/log.txt");
+    let (st, _, gb) = http(&paddr, req("GET", "/v1/fs/ext/?grep=needle-at-eof", Some(&auth), &[], &[]), &[]);
+    assert_eq!(st, 200);
+    let gv: Value = serde_json::from_slice(&gb).unwrap();
+    assert_eq!(gv.as_array().unwrap().len(), 1, "a match in the last byte must be found");
 
     // 3. Directory self-rename rejected with 400; recursive dir delete promotes external hardlink alias!
     let _ = http(&paddr, req("POST", "/v1/fs/tree/sub?mkdir=1", Some(&auth), &[], &[]), &[]);
@@ -1246,22 +1318,7 @@ fn fork_create_rolls_back_meta_record_on_copy_failure() {
 
 #[test]
 fn paused_gc_sweep_and_concurrent_reuse_are_mutually_serialized() {
-    let dir = tmpdir("extent-gc-race");
-    let meta = Meta::open(&dir).unwrap();
-    meta.create_tenant("tgc", "drive9_gc_key").unwrap();
-    let s3 = s3::open(dir.clone(), "http://127.0.0.1:9/s3".into()).unwrap();
-    let state = Arc::new(AppState {
-        dir: dir.clone(),
-        public_base: "http://127.0.0.1:9".into(),
-        inline_threshold: 1024,
-        s3,
-        meta,
-        tenants: Mutex::new(HashMap::new()),
-        hubs: Hubs::default(),
-        mounts: MountRegistry::default(),
-        journals: JournalStore::default(),
-    });
-    let t = state.tenant("tgc").unwrap();
+    let (state, t, dir) = test_app("extent-gc-race", "tgc", "drive9_gc_key");
 
     let payload = b"extent-block-resurrection-payload-bytes".to_vec();
     let checksum = crate::utils::sha256_hex(&payload);
@@ -1368,31 +1425,233 @@ fn paused_gc_sweep_and_concurrent_reuse_are_mutually_serialized() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// guard_status reduces the guard's answer to the status the read would carry.
-fn guard_status(t: &TenantDb, path: &str, etag: &str) -> Option<u16> {
-    fs::extent_read_guard(t, path, etag)
+// extent_window_reads_only_the_blocks_it_needs: a ranged read of an extent
+// file must not fetch blocks outside its window. Deleting the tail block keeps
+// the window readable while the whole file fails, which is the property the
+// earlier whole-file assembly could not offer.
+#[test]
+fn extent_window_reads_only_the_blocks_it_needs() {
+    let (state, t, dir) = test_app("extent-window", "twin", "drive9_win_key");
+
+    let head_block = vec![7u8; 4096];
+    let tail_block = vec![9u8; 4096];
+    let head_key = extent::block_key("twin", &crate::utils::sha256_hex(&head_block));
+    let tail_key = extent::block_key("twin", &crate::utils::sha256_hex(&tail_block));
+    let size = (head_block.len() + tail_block.len()) as i64;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        s3::put_object(state.s3.clone(), head_key.clone(), head_block.clone())
+            .await
+            .unwrap();
+        s3::put_object(state.s3.clone(), tail_key.clone(), tail_block.clone())
+            .await
+            .unwrap();
+        let slices = vec![(
+            0_i64,
+            vec![
+                store::Slice {
+                    off: 0,
+                    key: head_key,
+                    boff: 0,
+                    len: head_block.len() as i64,
+                },
+                store::Slice {
+                    off: head_block.len() as i64,
+                    key: tail_key.clone(),
+                    boff: 0,
+                    len: tail_block.len() as i64,
+                },
+            ],
+        )];
+        t.commit_extent(&state.s3, "/w.bin", size, -1, &slices)
+            .unwrap();
+
+        // A window that spans two slices takes its bytes from both, with the
+        // left edge clamped to the first slice's start.
+        let spanning = fs::read_extent_window(state.clone(), t.clone(), "/w.bin", 4090, 4101)
+            .await
+            .expect("a spanning window reads");
+        assert_eq!(spanning.len(), 12);
+        assert_eq!(&spanning[..6], &head_block[4090..]);
+        assert_eq!(&spanning[6..], &tail_block[..6]);
+
+        // A block stored shorter than its slice leaves zeros for the rest of
+        // the slice instead of panicking or reading past the object.
+        let short_block = vec![3u8; 100];
+        let short_key = extent::block_key("twin", &crate::utils::sha256_hex(&short_block));
+        s3::put_object(state.s3.clone(), short_key.clone(), short_block.clone())
+            .await
+            .unwrap();
+        let short_slices = vec![(
+            0_i64,
+            vec![
+                store::Slice {
+                    off: 0,
+                    key: short_key,
+                    boff: 0,
+                    len: 4096,
+                },
+                store::Slice {
+                    off: 4096,
+                    key: tail_key.clone(),
+                    boff: 0,
+                    len: tail_block.len() as i64,
+                },
+            ],
+        )];
+        t.commit_extent(&state.s3, "/short.bin", size, -1, &short_slices)
+            .unwrap();
+        let short = fs::read_extent_window(state.clone(), t.clone(), "/short.bin", 50, 4200)
+            .await
+            .expect("a short block reads its bytes and zeros");
+        assert_eq!(short.len(), 4151);
+        assert_eq!(&short[..50], &short_block[50..]);
+        assert!(short[50..4046].iter().all(|b| *b == 0));
+        assert_eq!(&short[4046..], &tail_block[..105]);
+
+        s3::delete_object_sync(&state.s3, &tail_key);
+
+        let window = fs::read_extent_window(
+            state.clone(),
+            t.clone(),
+            "/w.bin",
+            0,
+            head_block.len() as i64 - 1,
+        )
+        .await
+        .expect("the window must not touch the deleted block");
+        assert_eq!(window, head_block);
+
+        assert!(
+            fs::read_extent_window(state.clone(), t.clone(), "/w.bin", 0, size - 1)
+                .await
+                .is_err(),
+            "a whole read must fail on the missing block"
+        );
+    });
+
+    // Through the route: a ranged read still succeeds with the tail block
+    // gone, and an unsatisfiable range is a 416 rather than a storage error.
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = "drive9_win_key";
+    let (st, h, b) = http(
+        &addr,
+        req("GET", "/v1/fs/w.bin", Some(auth), &[("Range", "bytes=0-4095")], &[]),
+        &[],
+    );
+    assert_eq!(st, 206, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(b, head_block);
+    assert_eq!(header(&h, "content-range").as_deref(), Some("bytes 0-4095/8192"));
+    assert!(header(&h, "etag").is_some());
+    let (st, h, _) = http(
+        &addr,
+        req("GET", "/v1/fs/w.bin", Some(auth), &[("Range", "bytes=9999999-")], &[]),
+        &[],
+    );
+    assert_eq!(st, 416);
+    assert_eq!(header(&h, "content-range").as_deref(), Some("bytes */8192"));
+    assert!(header(&h, "etag").is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// read_of_a_body_shorter_than_its_node_answers_409: a node whose size disagrees
+// with the stored bytes is a torn read. It must not be served under that ETag,
+// neither whole nor as a 206 whose Content-Range promises more than the body.
+#[test]
+fn read_of_a_body_shorter_than_its_node_answers_409() {
+    let (state, t, dir) = test_app("torn-read", "ttorn", "drive9_torn_key");
+    t.put_file("/m.bin", b"12345678", -1).unwrap();
+    // A row that claims more bytes than the file holds is what a concurrent
+    // shrinking PUT leaves behind between the node read and the byte read.
+    t.db.lock()
+        .unwrap()
+        .execute("UPDATE file_nodes SET size = 16 WHERE path = '/m.bin'", [])
+        .unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        for window in ["", "bytes=4-15", "bytes=0-"] {
+            let req = fs::FsReq {
+                path: "/v1/fs/m.bin".to_string(),
+                query: Vec::new(),
+                headers: {
+                    let mut h = axum::http::HeaderMap::new();
+                    if !window.is_empty() {
+                        h.insert("range", window.parse().unwrap());
+                    }
+                    h
+                },
+                body: axum::body::Bytes::new(),
+                method: "GET".to_string(),
+            };
+            let resp = fs::handle(state.clone(), t.clone(), req).await;
+            assert_eq!(resp.status(), 409, "window {window:?}");
+            assert!(
+                resp.headers().get("etag").is_some(),
+                "the conflict must still name the generation"
+            );
+        }
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// extent_read_of_a_zero_byte_file_serves_no_bytes: a truncated-to-zero extent
+// file must not answer one zero byte for an inclusive (0, 0) window.
+#[test]
+fn extent_read_of_a_zero_byte_file_serves_no_bytes() {
+    let (state, t, dir) = test_app("extent-zero", "tzero", "drive9_zero_key");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        t.commit_extent(&state.s3, "/zero.bin", 0, -1, &[])
+            .unwrap();
+        let req = fs::FsReq {
+            path: "/v1/fs/zero.bin".to_string(),
+            query: Vec::new(),
+            headers: axum::http::HeaderMap::new(),
+            body: axum::body::Bytes::new(),
+            method: "GET".to_string(),
+        };
+        let resp = fs::handle(state.clone(), t.clone(), req).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get("content-length").and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+        assert!(resp.headers().get("content-range").is_none());
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        assert!(body.is_empty(), "zero-byte extent body = {} bytes", body.len());
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// guard_status reduces the guard's answer to the status the read would carry,
+// and reports whether the error response still names the generation.
+fn guard_status(t: &TenantDb, path: &str, etag: &str, n: &store::Node) -> Option<(u16, bool)> {
+    fs::read_guard(t, path, etag, n)
         .err()
-        .map(|resp| resp.status().as_u16())
+        .map(|resp| (resp.status().as_u16(), resp.headers().get("etag").is_some()))
 }
 
 #[test]
-fn extent_read_guard_answers_the_selected_generation() {
-    let dir = tmpdir("extent-pred");
-    let meta = Meta::open(&dir).unwrap();
-    meta.create_tenant("tpred", "drive9_pred_key").unwrap();
-    let s3 = s3::open(dir.clone(), "http://127.0.0.1:9/s3".into()).unwrap();
-    let state = Arc::new(AppState {
-        dir: dir.clone(),
-        public_base: "http://127.0.0.1:9".into(),
-        inline_threshold: 1024,
-        s3,
-        meta,
-        tenants: Mutex::new(HashMap::new()),
-        hubs: Hubs::default(),
-        mounts: MountRegistry::default(),
-        journals: JournalStore::default(),
-    });
-    let t = state.tenant("tpred").unwrap();
+fn read_guard_answers_the_selected_generation() {
+    let (state, t, dir) = test_app("extent-pred", "tpred", "drive9_pred_key");
 
     // Every shape a read can race with, against one selected generation. The
     // plan is selected from the node, then the bytes are assembled; the guard
@@ -1423,25 +1682,28 @@ fn extent_read_guard_answers_the_selected_generation() {
             .commit_extent(&state.s3, "/g.bin", len, -1, &slices)
             .unwrap();
         let selected = store::read_etag(&inode, rev, len);
-        assert_eq!(guard_status(&t, "/g.bin", &selected), None);
+        let mut node = t.get_node("/g.bin").unwrap();
+        assert_eq!(guard_status(&t, "/g.bin", &selected, &node), None);
 
         // In-place commit: same inode, newer revision.
         let (rev2, inode2) = t.commit_extent(&state.s3, "/g.bin", len, rev, &slices).unwrap();
         assert_eq!((inode2.as_str(), rev2), (inode.as_str(), rev + 1));
-        assert_eq!(guard_status(&t, "/g.bin", &selected), Some(409));
+        node = t.get_node("/g.bin").unwrap();
+        assert_eq!(guard_status(&t, "/g.bin", &selected, &node), Some((409, true)));
 
         // Truncate: same inode and revision move together.
         let (rev3, _) = t
             .commit_extent(&state.s3, "/g.bin", len - 4, rev2, &slices)
             .unwrap();
-        assert_eq!(guard_status(&t, "/g.bin", &selected), Some(409));
+        node = t.get_node("/g.bin").unwrap();
+        assert_eq!(guard_status(&t, "/g.bin", &selected, &node), Some((409, true)));
         let truncated = store::read_etag(&inode, rev3, len - 4);
-        assert_eq!(guard_status(&t, "/g.bin", &truncated), None);
+        assert_eq!(guard_status(&t, "/g.bin", &truncated, &node), None);
 
         // Deleted: there is no generation to describe, so the caller cannot
         // answer 200 or 409 — the read is a 404.
         t.delete_tree("/g.bin").unwrap();
-        assert_eq!(guard_status(&t, "/g.bin", &truncated), Some(404));
+        assert_eq!(guard_status(&t, "/g.bin", &truncated, &node), Some((404, true)));
 
         // Deleted and recreated at the same size: a new inode that starts at
         // revision 1 again, which is exactly the pair (revision, size) the
@@ -1451,8 +1713,9 @@ fn extent_read_guard_answers_the_selected_generation() {
             .unwrap();
         assert_eq!(rev4, 1);
         assert_ne!(inode4, inode);
-        assert_eq!(guard_status(&t, "/g.bin", &selected), Some(409));
-        assert_eq!(guard_status(&t, "/g.bin", &truncated), Some(409));
+        node = t.get_node("/g.bin").unwrap();
+        assert_eq!(guard_status(&t, "/g.bin", &selected, &node), Some((409, true)));
+        assert_eq!(guard_status(&t, "/g.bin", &truncated, &node), Some((409, true)));
     });
 
     let _ = std::fs::remove_dir_all(&dir);
