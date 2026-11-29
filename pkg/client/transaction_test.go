@@ -18,10 +18,13 @@ import (
 
 const testTxLayerID = "layer_01j8z6kh2w9x4p7r3t5v8y0b2d"
 
-func writeTxJSON(w http.ResponseWriter, status int, v any) {
+func writeTxJSON(t *testing.T, w http.ResponseWriter, status int, v any) {
+	t.Helper()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		t.Errorf("encode test JSON: %v", err)
+	}
 }
 
 func TestTransactionValidationZeroNetwork(t *testing.T) {
@@ -78,6 +81,25 @@ func TestTransactionValidationZeroNetwork(t *testing.T) {
 	if got := hits.Load(); got != 0 {
 		t.Fatalf("network hits = %d, want 0", got)
 	}
+
+	var zeroTx Tx
+	if zeroTx.LayerID() != "" {
+		t.Fatalf("zeroTx.LayerID() = %q, want empty", zeroTx.LayerID())
+	}
+	if _, err := zeroTx.Stat(ctx, "/a"); !errors.Is(err, ErrTransactionClosed) {
+		t.Fatalf("zeroTx.Stat err = %v, want ErrTransactionClosed", err)
+	}
+
+	joinedConflict := errors.Join(
+		&StatusError{StatusCode: http.StatusBadRequest, Code: "BAD_REQUEST"},
+		&StatusError{StatusCode: http.StatusConflict, Code: "MERGE_CONFLICT"},
+	)
+	if !IsMergeConflict(joinedConflict) {
+		t.Fatal("IsMergeConflict(errors.Join(400, 409 MERGE_CONFLICT)) = false, want true")
+	}
+	if IsMergeConflict(&StatusError{StatusCode: http.StatusConflict, Code: "OTHER_CONFLICT"}) {
+		t.Fatal("IsMergeConflict(409 OTHER_CONFLICT) = true, want false")
+	}
 }
 
 func TestTransactionCreateLayerRedirectsAndErrors(t *testing.T) {
@@ -102,7 +124,7 @@ func TestTransactionCreateLayerRedirectsAndErrors(t *testing.T) {
 	}
 
 	disabledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeTxJSON(w, http.StatusServiceUnavailable, map[string]string{
+		writeTxJSON(t, w, http.StatusServiceUnavailable, map[string]string{
 			"error": "layer create disabled",
 			"code":  "LAYER_CREATE_DISABLED",
 		})
@@ -139,7 +161,7 @@ func TestTransactionStageAndPublishHappyPath(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&createReq); err != nil {
 				t.Errorf("decode create req: %v", err)
 			}
-			writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
+			writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/layers/"+testTxLayerID+"/merge":
 			mergeHits++
 			for k, v := range stagedFiles {
@@ -149,14 +171,14 @@ func TestTransactionStageAndPublishHappyPath(t *testing.T) {
 					mainFiles[k] = v
 				}
 			}
-			writeTxJSON(w, http.StatusOK, map[string]any{
+			writeTxJSON(t, w, http.StatusOK, map[string]any{
 				"layer_id":      testTxLayerID,
 				"status":        "merged",
 				"applied_paths": len(stagedFiles),
 			})
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/layers/"+testTxLayerID:
 			deleteHits++
-			writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "deleted"})
+			writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "deleted"})
 		case strings.HasPrefix(r.URL.Path, viewPrefix+"/v1/fs"):
 			sub := strings.TrimPrefix(r.URL.Path, viewPrefix)
 			switch {
@@ -170,7 +192,7 @@ func TestTransactionStageAndPublishHappyPath(t *testing.T) {
 					stagedFiles[item.Path] = append([]byte(nil), item.Data...)
 					results[i] = BatchWriteResult{Path: item.Path, Status: http.StatusOK, Revision: 2}
 				}
-				writeTxJSON(w, http.StatusOK, map[string]any{"results": results})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"results": results})
 			case sub == "/v1/fs:batch-stat" && r.Method == http.MethodPost:
 				var req struct {
 					Paths []string `json:"paths"`
@@ -188,7 +210,7 @@ func TestTransactionStageAndPublishHappyPath(t *testing.T) {
 						results[i] = BatchStatResult{Path: p, Status: http.StatusOK, Size: int64(len(data)), Revision: 1}
 					}
 				}
-				writeTxJSON(w, http.StatusOK, map[string]any{"results": results})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"results": results})
 			case sub == "/v1/fs:batch-read-small" && r.Method == http.MethodPost:
 				var req struct {
 					Paths []string `json:"paths"`
@@ -213,7 +235,7 @@ func TestTransactionStageAndPublishHappyPath(t *testing.T) {
 						Size:   int64(len(data)),
 					}
 				}
-				writeTxJSON(w, http.StatusOK, map[string]any{"results": results})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"results": results})
 			default:
 				fsPath := strings.TrimPrefix(sub, "/v1/fs")
 				q := r.URL.Query()
@@ -221,7 +243,7 @@ func TestTransactionStageAndPublishHappyPath(t *testing.T) {
 				case http.MethodPut:
 					raw, _ := io.ReadAll(r.Body)
 					stagedFiles[fsPath] = raw
-					writeTxJSON(w, http.StatusOK, map[string]any{"revision": 1})
+					writeTxJSON(t, w, http.StatusOK, map[string]any{"revision": 1})
 				case http.MethodPost:
 					if q.Has("rename") {
 						src := r.Header.Get("X-Dat9-Rename-Source")
@@ -236,13 +258,13 @@ func TestTransactionStageAndPublishHappyPath(t *testing.T) {
 						stagedFiles[fsPath] = append([]byte(nil), data...)
 					} else if q.Has("create") {
 						stagedFiles[fsPath] = []byte{}
-						writeTxJSON(w, http.StatusOK, map[string]any{"revision": 1})
+						writeTxJSON(t, w, http.StatusOK, map[string]any{"revision": 1})
 						return
 					}
-					writeTxJSON(w, http.StatusOK, map[string]any{"ok": true})
+					writeTxJSON(t, w, http.StatusOK, map[string]any{"ok": true})
 				case http.MethodDelete:
 					stagedFiles[fsPath] = nil
-					writeTxJSON(w, http.StatusOK, map[string]any{"ok": true})
+					writeTxJSON(t, w, http.StatusOK, map[string]any{"ok": true})
 				case http.MethodHead:
 					data, ok := stagedFiles[fsPath]
 					if !ok {
@@ -257,11 +279,11 @@ func TestTransactionStageAndPublishHappyPath(t *testing.T) {
 					w.WriteHeader(http.StatusOK)
 				case http.MethodGet:
 					if q.Has("stat") {
-						writeTxJSON(w, http.StatusOK, map[string]any{"size": 5, "revision": 1, "tags": map[string]string{"env": "prod"}})
+						writeTxJSON(t, w, http.StatusOK, map[string]any{"size": 5, "revision": 1, "tags": map[string]string{"env": "prod"}})
 						return
 					}
 					if q.Has("list") {
-						writeTxJSON(w, http.StatusOK, map[string]any{
+						writeTxJSON(t, w, http.StatusOK, map[string]any{
 							"entries": []map[string]any{{"name": "a.txt", "size": 5, "isDir": false}},
 						})
 						return
@@ -271,10 +293,14 @@ func TestTransactionStageAndPublishHappyPath(t *testing.T) {
 						data, ok = mainFiles[fsPath]
 					}
 					if !ok || data == nil {
-						writeTxJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+						writeTxJSON(t, w, http.StatusNotFound, map[string]string{"error": "not found"})
 						return
 					}
-					if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+					if rng := r.Header.Get("Range"); rng != "" {
+						if rng != "bytes=0-1" {
+							w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+							return
+						}
 						w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-1/%d", len(data)))
 						w.WriteHeader(http.StatusPartialContent)
 						_, _ = w.Write(data[:2])
@@ -288,7 +314,7 @@ func TestTransactionStageAndPublishHappyPath(t *testing.T) {
 			fsPath := strings.TrimPrefix(r.URL.Path, "/v1/fs")
 			data, ok := mainFiles[fsPath]
 			if !ok || data == nil {
-				writeTxJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+				writeTxJSON(t, w, http.StatusNotFound, map[string]string{"error": "not found"})
 				return
 			}
 			w.WriteHeader(http.StatusOK)
@@ -385,7 +411,7 @@ func TestTransactionStageAndPublishHappyPath(t *testing.T) {
 			return err
 		}
 		bw, err := tx.BatchWrite(txCtx, []BatchWriteItem{{Path: "/rel/batch.txt", ExpectedRevision: -1, Data: []byte("batch")}})
-		if err != nil || len(bw) != 1 || !bw[0].OK() {
+		if err != nil || len(bw) != 1 || !bw[0].OK() || bw[0].Path != "/rel/batch.txt" {
 			t.Fatalf("tx.BatchWrite = %+v, %v", bw, err)
 		}
 		return nil
@@ -394,16 +420,25 @@ func TestTransactionStageAndPublishHappyPath(t *testing.T) {
 		t.Fatalf("Transaction failed: %v", err)
 	}
 
-	if createReq.TTLSeconds != DefaultTransactionTTLSeconds {
-		t.Fatalf("TTLSeconds = %d, want %d", createReq.TTLSeconds, DefaultTransactionTTLSeconds)
+	mu.Lock()
+	gotCreate := createReq
+	gotMerges, gotDeletes := mergeHits, deleteHits
+	mu.Unlock()
+
+	if gotCreate.TTLSeconds != DefaultTransactionTTLSeconds {
+		t.Fatalf("TTLSeconds = %d, want %d", gotCreate.TTLSeconds, DefaultTransactionTTLSeconds)
 	}
-	if mergeHits != 1 || deleteHits != 0 {
-		t.Fatalf("mergeHits=%d deleteHits=%d, want 1 and 0", mergeHits, deleteHits)
+	if gotMerges != 1 || gotDeletes != 0 {
+		t.Fatalf("mergeHits=%d deleteHits=%d, want 1 and 0", gotMerges, gotDeletes)
 	}
 
 	published, err := cli.ReadCtx(ctx, "/rel/final.txt")
 	if err != nil || string(published) != "alpha" {
 		t.Fatalf("main Read after publish = %q, %v", published, err)
+	}
+	publishedBatch, err := cli.ReadCtx(ctx, "/rel/batch.txt")
+	if err != nil || string(publishedBatch) != "batch" {
+		t.Fatalf("main batch Read after publish = %q, %v", publishedBatch, err)
 	}
 
 	if err := leakedTx.Write(ctx, "/rel/late.txt", []byte("x")); !errors.Is(err, ErrTransactionClosed) {
@@ -422,19 +457,19 @@ func TestTransactionAbortPanicAndCleanupErrorJoin(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodPost && r.URL.Path == "/v1/layers":
-				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/merge"):
 				mergeHits.Add(1)
-				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "merged", "applied_paths": 1})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "merged", "applied_paths": 1})
 			case r.Method == http.MethodDelete && r.URL.Path == "/v1/layers/"+testTxLayerID:
 				deleteHits.Add(1)
 				if failDelete {
-					writeTxJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "reaper busy", "code": "BUSY"})
+					writeTxJSON(t, w, http.StatusServiceUnavailable, map[string]string{"error": "reaper busy", "code": "BUSY"})
 					return
 				}
-				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "deleted"})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "deleted"})
 			case strings.HasPrefix(r.URL.Path, "/v1/views/"+testTxLayerID+"/v1/fs/"):
-				writeTxJSON(w, http.StatusOK, map[string]any{"revision": 1})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"revision": 1})
 			default:
 				w.WriteHeader(http.StatusInternalServerError)
 			}
@@ -523,13 +558,13 @@ func TestTransactionDetectsPendingIOAndCancelsInflight(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/layers":
-			writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
+			writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/layers/"+testTxLayerID:
 			deleteHits.Add(1)
-			writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "reaping"})
+			writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "reaping"})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/merge"):
 			mergeHits.Add(1)
-			writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "merged", "applied_paths": 1})
+			writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "merged", "applied_paths": 1})
 		case r.Method == http.MethodPut:
 			_, _ = io.Copy(io.Discard, r.Body)
 			close(writeStarted)
@@ -544,11 +579,19 @@ func TestTransactionDetectsPendingIOAndCancelsInflight(t *testing.T) {
 
 	cli := New(srv.URL, "k")
 	err := cli.Transaction(context.Background(), func(_ context.Context, tx *Tx) error {
+		txCopy := *tx
+		errCh := make(chan error, 1)
 		go func() {
-			_ = tx.Write(context.Background(), "/bg.txt", []byte("hanging"))
+			errCh <- txCopy.Write(context.Background(), "/bg.txt", []byte("hanging"))
 		}()
-		<-writeStarted
-		return nil
+		select {
+		case <-writeStarted:
+			return nil
+		case writeErr := <-errCh:
+			return fmt.Errorf("background write returned before PUT started: %w", writeErr)
+		case <-time.After(3 * time.Second):
+			return errors.New("timed out waiting for background PUT to start")
+		}
 	})
 	if !errors.Is(err, ErrTransactionPendingIO) {
 		t.Fatalf("pending IO err = %v, want ErrTransactionPendingIO", err)
@@ -569,15 +612,15 @@ func TestTransactionMergeOutcomeClassification(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodPost && r.URL.Path == "/v1/layers":
-				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
 			case r.Method == http.MethodPost && r.URL.Path == "/v1/layers/"+testTxLayerID+"/merge":
-				writeTxJSON(w, http.StatusConflict, map[string]string{
+				writeTxJSON(t, w, http.StatusConflict, map[string]string{
 					"error": "dentry conflict on /a.txt",
 					"code":  "MERGE_CONFLICT",
 				})
 			case r.Method == http.MethodDelete && r.URL.Path == "/v1/layers/"+testTxLayerID:
 				deleteHits.Add(1)
-				writeTxJSON(w, http.StatusNotFound, map[string]string{
+				writeTxJSON(t, w, http.StatusNotFound, map[string]string{
 					"error": "layer not found",
 					"code":  "LAYER_NOT_FOUND",
 				})
@@ -614,13 +657,13 @@ func TestTransactionMergeOutcomeClassification(t *testing.T) {
 		{
 			name: "HTTP 502 on merge",
 			handler: func(w http.ResponseWriter, _ *http.Request) {
-				writeTxJSON(w, http.StatusBadGateway, map[string]string{"error": "bad gateway"})
+				writeTxJSON(t, w, http.StatusBadGateway, map[string]string{"error": "bad gateway"})
 			},
 		},
 		{
 			name: "HTTP 408 on merge",
 			handler: func(w http.ResponseWriter, _ *http.Request) {
-				writeTxJSON(w, http.StatusRequestTimeout, map[string]string{"error": "timeout"})
+				writeTxJSON(t, w, http.StatusRequestTimeout, map[string]string{"error": "timeout"})
 			},
 		},
 		{
@@ -640,7 +683,7 @@ func TestTransactionMergeOutcomeClassification(t *testing.T) {
 		{
 			name: "HTTP 200 missing applied_paths",
 			handler: func(w http.ResponseWriter, _ *http.Request) {
-				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "merged"})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "merged"})
 			},
 		},
 		{
@@ -656,13 +699,17 @@ func TestTransactionMergeOutcomeClassification(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var mergeHits atomic.Int32
 			var deleteHits atomic.Int32
+			var otherHits atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodPost && r.URL.Path == "/v1/layers":
-					writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
+					writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
 				case r.Method == http.MethodPost && r.URL.Path == "/v1/layers/"+testTxLayerID+"/merge":
 					mergeHits.Add(1)
 					tc.handler(w, r)
+				case r.URL.Path == "/other":
+					otherHits.Add(1)
+					w.WriteHeader(http.StatusOK)
 				case r.Method == http.MethodDelete:
 					deleteHits.Add(1)
 					w.WriteHeader(http.StatusOK)
@@ -697,6 +744,9 @@ func TestTransactionMergeOutcomeClassification(t *testing.T) {
 			}
 			if deleteHits.Load() != 0 {
 				t.Fatalf("%s: deleteHits = %d, want 0 (never delete on ambiguous merge)", tc.name, deleteHits.Load())
+			}
+			if otherHits.Load() != 0 {
+				t.Fatalf("%s: redirect target /other received %d requests, want 0", tc.name, otherHits.Load())
 			}
 		})
 	}
@@ -733,6 +783,12 @@ func TestTransactionReviewRegressions(t *testing.T) {
 		if hits.Load() != 0 {
 			t.Fatalf("hits = %d, want 0", hits.Load())
 		}
+
+		for _, good := range []string{"/workspace/😀", "/workspace/𠮷", "/workspace/中文", "/C:/foo"} {
+			if err := validateTransactionBaseRootPath(good); err != nil {
+				t.Fatalf("validateTransactionBaseRootPath(%q) unexpected err: %v", good, err)
+			}
+		}
 	})
 
 	t.Run("canceling ctx during CreateLayer cleans up without invoking fn", func(t *testing.T) {
@@ -744,10 +800,10 @@ func TestTransactionReviewRegressions(t *testing.T) {
 			switch {
 			case r.Method == http.MethodPost && r.URL.Path == "/v1/layers":
 				cancel()
-				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
 			case r.Method == http.MethodDelete && r.URL.Path == "/v1/layers/"+testTxLayerID:
 				deleteHits.Add(1)
-				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "deleted"})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "deleted"})
 			}
 		}))
 		defer srv.Close()
@@ -781,15 +837,15 @@ func TestTransactionReviewRegressions(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodPost && r.URL.Path == "/v1/layers":
-				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "state": "active"})
 			case r.Method == http.MethodPost && r.URL.Path == "/v1/layers/"+testTxLayerID+"/merge":
-				writeTxJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+				writeTxJSON(t, w, http.StatusRequestEntityTooLarge, map[string]string{
 					"error": "merge write set exceeds 48 MiB",
 					"code":  "MERGE_TOO_LARGE",
 				})
 			case r.Method == http.MethodDelete && r.URL.Path == "/v1/layers/"+testTxLayerID:
 				deleteHits.Add(1)
-				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "deleted"})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": testTxLayerID, "status": "deleted"})
 			}
 		}))
 		defer srv.Close()
@@ -814,6 +870,7 @@ func TestTransactionReviewRegressions(t *testing.T) {
 		var mu sync.Mutex
 		merged := []string{}
 		deleted := []string{}
+		putLayerByPath := map[string]string{}
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
@@ -822,23 +879,30 @@ func TestTransactionReviewRegressions(t *testing.T) {
 				if layerSeq.Add(1)%2 == 0 {
 					id = layerB
 				}
-				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": id, "state": "active"})
-			case r.Method == http.MethodPut:
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": id, "state": "active"})
+			case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/views/"):
 				_, _ = io.Copy(io.Discard, r.Body)
-				writeTxJSON(w, http.StatusOK, map[string]any{"revision": 1})
+				rest := strings.TrimPrefix(r.URL.Path, "/v1/views/")
+				slash := strings.IndexByte(rest, '/')
+				layerID := rest[:slash]
+				fsPath := strings.TrimPrefix(rest[slash:], "/v1/fs")
+				mu.Lock()
+				putLayerByPath[fsPath] = layerID
+				mu.Unlock()
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"revision": 1})
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/merge"):
 				parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/layers/"), "/")
 				id := parts[0]
 				mu.Lock()
 				merged = append(merged, id)
 				mu.Unlock()
-				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": id, "status": "merged", "applied_paths": 1})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": id, "status": "merged", "applied_paths": 1})
 			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/layers/"):
 				id := strings.TrimPrefix(r.URL.Path, "/v1/layers/")
 				mu.Lock()
 				deleted = append(deleted, id)
 				mu.Unlock()
-				writeTxJSON(w, http.StatusOK, map[string]any{"layer_id": id, "status": "deleted"})
+				writeTxJSON(t, w, http.StatusOK, map[string]any{"layer_id": id, "status": "deleted"})
 			}
 		}))
 		defer srv.Close()
@@ -869,11 +933,13 @@ func TestTransactionReviewRegressions(t *testing.T) {
 
 		var cwg sync.WaitGroup
 		cerrs := make(chan error, 2)
+		var sharedLayerIDs [2]string
 		for i := 0; i < 2; i++ {
 			cwg.Add(1)
 			go func(idx int) {
 				defer cwg.Done()
 				cerrs <- cli.Transaction(context.Background(), func(ctx context.Context, tx *Tx) error {
+					sharedLayerIDs[idx] = tx.LayerID()
 					return tx.Write(ctx, fmt.Sprintf("/shared-%d.txt", idx), []byte("v"))
 				})
 			}(i)
@@ -885,17 +951,24 @@ func TestTransactionReviewRegressions(t *testing.T) {
 				t.Fatalf("concurrent shared-client Transaction failed: %v", e)
 			}
 		}
-
 		mu.Lock()
+		gotShared0 := putLayerByPath["/shared-0.txt"]
+		gotShared1 := putLayerByPath["/shared-1.txt"]
 		merged = nil
 		deleted = nil
 		mu.Unlock()
+		if sharedLayerIDs[0] == sharedLayerIDs[1] || gotShared0 != sharedLayerIDs[0] || gotShared1 != sharedLayerIDs[1] {
+			t.Fatalf("concurrent write routing mismatch: ids=%v got=(%q,%q)", sharedLayerIDs, gotShared0, gotShared1)
+		}
 
+		var outerID, innerID string
 		outerErr := cli.Transaction(context.Background(), func(ctx context.Context, tx *Tx) error {
+			outerID = tx.LayerID()
 			if err := tx.Write(ctx, "/outer.txt", []byte("outer")); err != nil {
 				return err
 			}
 			if err := cli.Transaction(ctx, func(innerCtx context.Context, innerTx *Tx) error {
+				innerID = innerTx.LayerID()
 				return innerTx.Write(innerCtx, "/inner.txt", []byte("inner"))
 			}); err != nil {
 				return err
@@ -906,11 +979,16 @@ func TestTransactionReviewRegressions(t *testing.T) {
 			t.Fatalf("outerErr = %v, want abort outer", outerErr)
 		}
 		mu.Lock()
-		gotMerged := len(merged)
-		gotDeleted := len(deleted)
+		gotOuterLayer := putLayerByPath["/outer.txt"]
+		gotInnerLayer := putLayerByPath["/inner.txt"]
+		gotMerged := append([]string(nil), merged...)
+		gotDeleted := append([]string(nil), deleted...)
 		mu.Unlock()
-		if gotMerged != 1 || gotDeleted != 1 {
-			t.Fatalf("independent inner commit + outer abort: merged=%d deleted=%d, want 1 and 1", gotMerged, gotDeleted)
+		if gotOuterLayer != outerID || gotInnerLayer != innerID {
+			t.Fatalf("nested write routing mismatch: outer=(%q,%q) inner=(%q,%q)", gotOuterLayer, outerID, gotInnerLayer, innerID)
+		}
+		if len(gotMerged) != 1 || gotMerged[0] != innerID || len(gotDeleted) != 1 || gotDeleted[0] != outerID {
+			t.Fatalf("independent inner commit + outer abort: merged=%v (want [%s]) deleted=%v (want [%s])", gotMerged, innerID, gotDeleted, outerID)
 		}
 	})
 }

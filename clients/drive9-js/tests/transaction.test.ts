@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
@@ -17,7 +18,7 @@ import {
   isTransactionOutcomeUnknown,
   type Transaction,
 } from "../src/index.js";
-import { presignedFetch } from "../src/view.js";
+import { presignedFetch, setClientRequestScope } from "../src/view.js";
 
 const TEST_LAYER_ID = "layer_01j8z6kh2w9x4p7r3t5v8y0b2d";
 
@@ -707,6 +708,7 @@ describe("Client.transaction", () => {
       removeAllStartedResolve = resolve;
     });
 
+    let removeAllHits = 0;
     const srv = await startServer((req, res) => {
       const u = new URL(req.url || "/", "http://127.0.0.1");
       if (req.method === "POST" && u.pathname === "/v1/layers") {
@@ -714,6 +716,7 @@ describe("Client.transaction", () => {
         return;
       }
       if (req.method === "DELETE" && u.pathname === `/v1/views/${TEST_LAYER_ID}/v1/fs/tree` && u.searchParams.get("recursive") === "1") {
+        removeAllHits++;
         res.writeHead(503, {
           "Content-Type": "application/json",
           "Retry-After": "60",
@@ -748,6 +751,7 @@ describe("Client.transaction", () => {
     setTimeout(() => ac.abort(new Error("stop-removeall")), 20);
     await expect(txPromise).rejects.toThrow("stop-removeall");
     expect(Date.now() - start1).toBeLessThan(2000);
+    expect(removeAllHits).toBe(1);
     expect(deleteLayerHits).toBe(1);
     expect(mergeHits).toBe(0);
 
@@ -757,54 +761,88 @@ describe("Client.transaction", () => {
       secondStartedResolve = resolve;
     });
     const start2 = Date.now();
+    let pendingRemove: Promise<void> | undefined;
     await expect(
       client.transaction(async (tx) => {
-        void tx.removeAll("/tree");
+        pendingRemove = tx.removeAll("/tree");
         await secondStarted;
         await new Promise((r) => setTimeout(r, 20));
       })
     ).rejects.toBeInstanceOf(TransactionPendingIOError);
+    await expect(pendingRemove).rejects.toBeInstanceOf(TransactionClosedError);
     expect(Date.now() - start2).toBeLessThan(2000);
+    expect(removeAllHits).toBe(2);
     expect(deleteLayerHits).toBe(2);
     expect(mergeHits).toBe(0);
   });
 
-  it("keeps merged signals abortable while streaming response bodies in scopedFetch", async () => {
+  it("keeps merged signals abortable while streaming response bodies and releases fallback listeners on EOF", async () => {
     const srv = await startServer((req, res) => {
       const u = new URL(req.url || "/", "http://127.0.0.1");
-      if (req.method === "POST" && u.pathname === "/v1/layers") {
-        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, state: "active" });
+      if (u.pathname === "/slow-stream") {
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.write("head");
         return;
       }
-      if (req.method === "DELETE" && u.pathname === `/v1/layers/${TEST_LAYER_ID}`) {
-        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "deleted" });
-        return;
+      if (u.pathname === "/fast-body") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("done");
       }
-        if (u.pathname === "/slow-stream") {
-          res.writeHead(200, { "Content-Type": "application/octet-stream" });
-          res.write("head");
-        }
-      });
-      activeServers.push(srv);
-
-      const client = new Client(srv.url, "k");
-      const outer = new AbortController();
-      await expect(
-        client.transaction(
-          async () => {
-            const viewClone = client.withView({ layerId: TEST_LAYER_ID });
-            const inner = new AbortController();
-            const resp = await presignedFetch(viewClone, `${srv.url}/slow-stream`, { signal: inner.signal });
-            setTimeout(() => inner.abort(new Error("abort-mid-body")), 20);
-            await resp.text();
-          },
-          { signal: outer.signal }
-        )
-      ).rejects.toThrow("abort-mid-body");
     });
+    activeServers.push(srv);
 
-    it("covers BaseRootPath validation, CreateLayer race cancellation, 413 MERGE_TOO_LARGE, wrapped OutcomeUnknown, post-close Tx, and concurrent/outer Transactions", async () => {
-      let zeroHits = 0;
+    const anyDescriptor = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+    try {
+      for (const fallback of [false, true]) {
+        if (fallback) {
+          Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true });
+        } else if (anyDescriptor) {
+          Object.defineProperty(AbortSignal, "any", anyDescriptor);
+        }
+        for (const source of ["scope", "request"] as const) {
+          const scope = new AbortController();
+          const request = new AbortController();
+          const scopedClient = {};
+          setClientRequestScope(scopedClient, {
+            signal: scope.signal,
+            isClosed: () => false,
+            createClosedError: () => new TransactionClosedError(),
+          });
+          const resp = await presignedFetch(scopedClient, `${srv.url}/slow-stream`, {
+            signal: request.signal,
+          });
+          const bodyRead = resp.text();
+          (source === "scope" ? scope : request).abort(new Error(`abort-${source}-${String(fallback)}`));
+          await expect(bodyRead).rejects.toThrow(`abort-${source}-${String(fallback)}`);
+          scope.abort();
+          request.abort();
+        }
+      }
+
+      Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true });
+      const scope = new AbortController();
+      const request = new AbortController();
+      const scopedClient = {};
+      setClientRequestScope(scopedClient, {
+        signal: scope.signal,
+        isClosed: () => false,
+        createClosedError: () => new TransactionClosedError(),
+      });
+      const resp = await presignedFetch(scopedClient, `${srv.url}/fast-body`, {
+        signal: request.signal,
+      });
+      expect(await resp.text()).toBe("done");
+      expect(getEventListeners(scope.signal, "abort")).toHaveLength(0);
+      expect(getEventListeners(request.signal, "abort")).toHaveLength(0);
+    } finally {
+      if (anyDescriptor) {
+        Object.defineProperty(AbortSignal, "any", anyDescriptor);
+      }
+    }
+  });
+
+  it("covers BaseRootPath validation, CreateLayer race cancellation, 413 MERGE_TOO_LARGE, wrapped OutcomeUnknown, post-close Tx, and concurrent/outer Transactions", async () => {
+    let zeroHits = 0;
     const noopSrv = await startServer((_req, res) => {
       zeroHits++;
       res.writeHead(500).end();
@@ -817,6 +855,8 @@ describe("Client.transaction", () => {
       "/workspace\\sub",
       "C:\\workspace",
       "/workspace/\x01bad",
+      "/workspace/\uD800lone",
+      "/workspace/\uDC00lone",
       `/${"a".repeat(MaxLayerBaseRootBytes)}`,
     ]) {
       await expect(zeroCli.transaction(async () => {}, { baseRootPath: bad })).rejects.toThrow(
@@ -824,6 +864,28 @@ describe("Client.transaction", () => {
       );
     }
     expect(zeroHits).toBe(0);
+
+    const acceptedRoots: string[] = [];
+    const unicodeSrv = await startServer(async (req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      const raw = await readBody(req);
+      if (req.method === "POST" && u.pathname === "/v1/layers") {
+        const parsed = JSON.parse(raw.toString("utf8")) as { base_root_path?: string };
+        acceptedRoots.push(parsed.base_root_path ?? "");
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, state: "active" });
+        return;
+      }
+      if (req.method === "POST" && u.pathname === `/v1/layers/${TEST_LAYER_ID}/merge`) {
+        sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "merged", applied_paths: 0 });
+      }
+    });
+    activeServers.push(unicodeSrv);
+    const unicodeCli = new Client(unicodeSrv.url, "k");
+    const validRoots = ["/workspace/😀", "/workspace/𠮷", "/workspace/中文", "/C:/foo"];
+    for (const good of validRoots) {
+      await unicodeCli.transaction(async () => {}, { baseRootPath: good });
+    }
+    expect(acceptedRoots).toEqual(validRoots);
 
     // @ts-expect-error description is unsupported in Layer views and excluded from TransactionWriteOptions
     const _badOpts: Parameters<Transaction["write"]>[2] = { description: "nope" };
@@ -913,6 +975,7 @@ describe("Client.transaction", () => {
     let seq = 0;
     const merged: string[] = [];
     const deleted: string[] = [];
+    const putLayerByPath = new Map<string, string>();
     const multiSrv = await startServer(async (req, res) => {
       const u = new URL(req.url || "/", "http://127.0.0.1");
       await readBody(req);
@@ -921,7 +984,12 @@ describe("Client.transaction", () => {
         sendJSON(res, 200, { layer_id: seq % 2 === 1 ? layerA : layerB, state: "active" });
         return;
       }
-      if (req.method === "PUT") {
+      if (req.method === "PUT" && u.pathname.startsWith("/v1/views/")) {
+        const rest = u.pathname.slice("/v1/views/".length);
+        const slash = rest.indexOf("/");
+        const layerId = rest.slice(0, slash);
+        const fsPath = rest.slice(slash + "/v1/fs".length);
+        putLayerByPath.set(fsPath, layerId);
         sendJSON(res, 200, { revision: 1 });
         return;
       }
@@ -945,23 +1013,167 @@ describe("Client.transaction", () => {
         Array.from({ length: 6 }, (_, i) => tx.write(`/p-${i}.txt`, new Uint8Array([i])))
       );
     });
+    let seenC1 = "";
+    let seenC2 = "";
     await Promise.all([
-      sharedCli.transaction(async (tx) => tx.write("/c1.txt", new Uint8Array([1]))),
-      sharedCli.transaction(async (tx) => tx.write("/c2.txt", new Uint8Array([2]))),
+      sharedCli.transaction(async (tx) => {
+        seenC1 = tx.layerId;
+        await tx.write("/c1.txt", new Uint8Array([1]));
+      }),
+      sharedCli.transaction(async (tx) => {
+        seenC2 = tx.layerId;
+        await tx.write("/c2.txt", new Uint8Array([2]));
+      }),
     ]);
+    expect(seenC1).not.toBe(seenC2);
+    expect(putLayerByPath.get("/c1.txt")).toBe(seenC1);
+    expect(putLayerByPath.get("/c2.txt")).toBe(seenC2);
 
     merged.length = 0;
     deleted.length = 0;
+    let outerId = "";
+    let innerId = "";
     await expect(
       sharedCli.transaction(async (tx) => {
+        outerId = tx.layerId;
         await tx.write("/outer.txt", new Uint8Array([1]));
         await sharedCli.transaction(async (innerTx) => {
+          innerId = innerTx.layerId;
           await innerTx.write("/inner.txt", new Uint8Array([2]));
         });
         throw new Error("abort-outer");
       })
     ).rejects.toThrow("abort-outer");
-    expect(merged.length).toBe(1);
-    expect(deleted.length).toBe(1);
+    expect(putLayerByPath.get("/outer.txt")).toBe(outerId);
+    expect(putLayerByPath.get("/inner.txt")).toBe(innerId);
+    expect(merged).toEqual([innerId]);
+    expect(deleted).toEqual([outerId]);
+  });
+
+  it("handles unobserved unawaited tx rejections, caught rejections, signal reassignment, and non-printable values", async () => {
+    let unhandledCount = 0;
+    const onUnhandled = () => {
+      unhandledCount++;
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let mergeHits = 0;
+      let deleteHits = 0;
+      const srv = await startServer(async (req, res) => {
+        const u = new URL(req.url || "/", "http://127.0.0.1");
+        await readBody(req);
+        if (req.method === "POST" && u.pathname === "/v1/layers") {
+          sendJSON(res, 200, { layer_id: TEST_LAYER_ID, state: "active" });
+          return;
+        }
+        if (req.method === "PUT" && u.pathname.endsWith("/dropped.txt")) {
+          sendJSON(res, 403, { error: "quota denied", code: "FORBIDDEN" });
+          return;
+        }
+        if (req.method === "PUT" && u.pathname.endsWith("/ok.txt")) {
+          setTimeout(() => sendJSON(res, 200, { revision: 1 }), 25);
+          return;
+        }
+        if (req.method === "HEAD" && u.pathname.endsWith("/missing.txt")) {
+          res.writeHead(404).end();
+          return;
+        }
+        if (req.method === "POST" && u.pathname === `/v1/layers/${TEST_LAYER_ID}/merge`) {
+          mergeHits++;
+          sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "merged", applied_paths: 1 });
+          return;
+        }
+        if (req.method === "DELETE" && u.pathname === `/v1/layers/${TEST_LAYER_ID}`) {
+          deleteHits++;
+          sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "deleted" });
+        }
+      });
+      activeServers.push(srv);
+      const cli = new Client(srv.url, "k");
+
+      let unawaitedErr: unknown;
+      try {
+        await cli.transaction(async (tx) => {
+          void tx.write("/dropped.txt", new Uint8Array([1]));
+          await tx.write("/ok.txt", new Uint8Array([2]));
+        });
+      } catch (err) {
+        unawaitedErr = err;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandledCount).toBe(0);
+      expect(unawaitedErr).toBeInstanceOf(StatusError);
+      expect((unawaitedErr as StatusError).statusCode).toBe(403);
+      expect(mergeHits).toBe(0);
+      expect(deleteHits).toBe(1);
+
+      await cli.transaction(async (tx) => {
+        try {
+          await tx.stat("/missing.txt");
+        } catch {
+          await tx.write("/ok.txt", new Uint8Array([3]));
+        }
+      });
+      expect(mergeHits).toBe(1);
+      expect(deleteHits).toBe(1);
+
+      const originalAbort = new AbortController();
+      const replacementAbort = new AbortController();
+      const mutableOptions = { signal: originalAbort.signal };
+      await expect(
+        cli.transaction(async () => {
+          originalAbort.abort(new Error("original-signal-aborted"));
+          mutableOptions.signal = replacementAbort.signal;
+        }, mutableOptions)
+      ).rejects.toThrow("original-signal-aborted");
+      expect(mergeHits).toBe(1);
+      expect(deleteHits).toBe(2);
+
+      const nullProtoSrv = await startServer((req, res) => {
+        const u = new URL(req.url || "/", "http://127.0.0.1");
+        if (req.method === "POST" && u.pathname === "/v1/layers") {
+          sendJSON(res, 200, { layer_id: TEST_LAYER_ID, state: "active" });
+          return;
+        }
+        if (req.method === "DELETE" && u.pathname === `/v1/layers/${TEST_LAYER_ID}`) {
+          sendJSON(res, 503, { error: "reaper busy" });
+          return;
+        }
+        if (req.method === "POST" && u.pathname === `/v1/layers/${TEST_LAYER_ID}/merge`) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              layer_id: TEST_LAYER_ID,
+              status: "merged",
+              applied_paths: { toString: null, valueOf: null },
+            })
+          );
+        }
+      });
+      activeServers.push(nullProtoSrv);
+      const nullProtoCli = new Client(nullProtoSrv.url, "k");
+
+      let cleanupAggErr: unknown;
+      try {
+        await nullProtoCli.transaction(async () => {
+          throw Object.create(null);
+        });
+      } catch (err) {
+        cleanupAggErr = err;
+      }
+      expect(cleanupAggErr).toBeInstanceOf(AggregateError);
+      expect((cleanupAggErr as Error).message).toContain(TEST_LAYER_ID);
+
+      let badReceiptErr: unknown;
+      try {
+        await nullProtoCli.transaction(async () => {});
+      } catch (err) {
+        badReceiptErr = err;
+      }
+      expect(badReceiptErr).toBeInstanceOf(TransactionOutcomeUnknownError);
+      expect(asTransactionOutcomeUnknown(badReceiptErr)?.layerId).toBe(TEST_LAYER_ID);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });

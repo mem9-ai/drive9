@@ -1181,9 +1181,11 @@ export class Client {
    * `main` `Client` inside `fn` creates an independent Layer off `main` that
    * commits or aborts on its own.
    *
-   * `options.ttlSeconds` (default `300`, max `3600`) bounds the entire callback
-   * through merge; pass `options.signal` (e.g. `AbortSignal.timeout(...)`) to
-   * bound control requests and in-flight operations.
+   * `options.ttlSeconds` (default `300`, max `3600`) sets the server lease
+   * lifetime of the staging Layer rather than aborting `fn` directly; if the
+   * Layer expires before merge, subsequent `tx` operations or `MergeLayer` fail
+   * with `404 LAYER_NOT_FOUND`. Pass `options.signal` (e.g. `AbortSignal.timeout(...)`)
+   * to enforce a client-side deadline across control requests and `tx` operations.
    */
   async transaction<T = void>(
     fn: (tx: Transaction) => Promise<T>,

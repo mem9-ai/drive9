@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -812,20 +813,25 @@ func ExampleClient_layerTransaction() {
 	})
 	if err != nil {
 		if drive9.IsMergeConflict(err) {
+			fmt.Printf("merge conflict; re-read main and retry: %v\n", err)
 			return
 		}
 		if drive9.IsTransactionOutcomeUnknown(err) {
+			fmt.Printf("commit outcome unknown; inspect main before retrying: %v\n", err)
 			return
 		}
+		fmt.Printf("transaction failed: %v\n", err)
 		return
 	}
 
-	_ = c.TransactionWithOptions(ctx, drive9.TransactionOptions{
+	if err := c.TransactionWithOptions(ctx, drive9.TransactionOptions{
 		BaseRootPath: "/workspace",
 		TTLSeconds:   300,
 	}, func(ctx context.Context, tx *drive9.Tx) error {
 		return tx.Write(ctx, "/workspace/c.txt", []byte("staged-c"))
-	})
+	}); err != nil {
+		fmt.Printf("transaction with options failed: %v\n", err)
+	}
 }
 
 func ExampleClient_adminMigration() {

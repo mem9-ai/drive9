@@ -383,12 +383,16 @@ async function scopedFetch(
     return fetch(url, { ...init, signal: AbortSignal.any([scope.signal, init.signal]) });
   }
   const merged = new AbortController();
-  const onScopeAbort = () => {
+  const detach = () => {
+    scope.signal.removeEventListener("abort", onScopeAbort);
     init.signal!.removeEventListener("abort", onInitAbort);
+  };
+  const onScopeAbort = () => {
+    detach();
     merged.abort(scope.signal.reason);
   };
   const onInitAbort = () => {
-    scope.signal.removeEventListener("abort", onScopeAbort);
+    detach();
     merged.abort(init.signal!.reason);
   };
   if (scope.signal.aborted) {
@@ -399,13 +403,61 @@ async function scopedFetch(
     scope.signal.addEventListener("abort", onScopeAbort, { once: true });
     init.signal.addEventListener("abort", onInitAbort, { once: true });
   }
+  let resp: Response;
   try {
-    return await fetch(url, { ...init, signal: merged.signal });
+    resp = await fetch(url, { ...init, signal: merged.signal });
   } catch (err) {
-    scope.signal.removeEventListener("abort", onScopeAbort);
-    init.signal.removeEventListener("abort", onInitAbort);
+    detach();
     throw err;
   }
+  if (
+    !resp.body ||
+    resp.status === 101 ||
+    resp.status === 204 ||
+    resp.status === 205 ||
+    resp.status === 304 ||
+    (resp.status >= 300 && resp.status < 400) ||
+    resp.type === "opaqueredirect"
+  ) {
+    detach();
+    return resp;
+  }
+  const reader = resp.body.getReader();
+  let released = false;
+  const finishBody = () => {
+    if (released) return;
+    released = true;
+    detach();
+    try {
+      reader.releaseLock();
+    } catch {}
+  };
+  const wrappedBody = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          finishBody();
+          controller.close();
+          return;
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        finishBody();
+        throw err;
+      }
+    },
+    async cancel(reason) {
+      detach();
+      released = true;
+      await reader.cancel(reason).catch(() => {});
+    },
+  });
+  return new Response(wrappedBody, {
+    status: resp.status,
+    statusText: resp.statusText,
+    headers: resp.headers,
+  });
 }
 
 export async function clientFetch(

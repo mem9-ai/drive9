@@ -101,7 +101,7 @@ export class TransactionOutcomeUnknownError extends Drive9Error {
   readonly layerId: string;
 
   constructor(layerId: string, cause: unknown) {
-    const detail = cause instanceof Error ? cause.message : String(cause);
+    const detail = formatError(cause);
     super(`transaction ${layerId} commit outcome unknown: ${detail}`, { cause });
     this.name = "TransactionOutcomeUnknownError";
     this.layerId = layerId;
@@ -183,8 +183,8 @@ function validateTransactionBaseRootPath(raw: unknown): void {
   if (trimmed === "" || trimmed === "/") {
     return;
   }
-  if (/[\uD800-\uDFFF]/.test(trimmed)) {
-    throw new InvalidLayerViewRequestError(`invalid baseRootPath ${JSON.stringify(raw)}: invalid UTF-16 surrogate`);
+  if (/\p{Cs}/u.test(trimmed)) {
+    throw new InvalidLayerViewRequestError(`invalid baseRootPath ${JSON.stringify(raw)}: invalid lone UTF-16 surrogate`);
   }
   for (let i = 0; i < trimmed.length; i++) {
     const code = trimmed.charCodeAt(i);
@@ -197,15 +197,11 @@ function validateTransactionBaseRootPath(raw: unknown): void {
       );
     }
   }
-  if (WINDOWS_DRIVE_SEGMENT_RE.test(trimmed)) {
-    throw new InvalidLayerViewRequestError(
-      `invalid baseRootPath ${JSON.stringify(raw)}: drive9 paths are absolute POSIX paths with no Windows drive letter`
-    );
-  }
   if (trimmed.includes("\\")) {
-    throw new InvalidLayerViewRequestError(
-      `invalid baseRootPath ${JSON.stringify(raw)}: drive9 paths use forward slashes`
-    );
+    const detail = WINDOWS_DRIVE_SEGMENT_RE.test(trimmed)
+      ? "drive9 paths are absolute POSIX paths with no Windows drive letter"
+      : "drive9 paths use forward slashes";
+    throw new InvalidLayerViewRequestError(`invalid baseRootPath ${JSON.stringify(raw)}: ${detail}`);
   }
   const withSlash = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
   const rawSegments = withSlash.replace(/^\/+|\/+$/g, "").split("/");
@@ -232,7 +228,14 @@ function abortReasonOf(signal: AbortSignal): unknown {
 }
 
 function formatError(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  if (err instanceof Error) {
+    return err.message;
+  }
+  try {
+    return String(err);
+  } catch {
+    return "non-printable error value";
+  }
 }
 
 function throwWithCleanupError(cause: unknown, layerId: string, cleanupErr: unknown): never {
@@ -366,13 +369,65 @@ async function cleanupTransactionLayer(client: Client, layerId: string): Promise
   }
 }
 
+interface TrackedOpFailure {
+  observed: boolean;
+  rejected: boolean;
+  error: unknown;
+}
+
+class TrackedOpPromise<T> extends Promise<T> {
+  static get [Symbol.species](): PromiseConstructor {
+    return Promise;
+  }
+}
+
+function attachRejectionObserver<T>(p: Promise<T>, state: TrackedOpFailure): Promise<T> {
+  Object.setPrototypeOf(p, TrackedOpPromise.prototype);
+  Promise.prototype.then.call(p, undefined, () => {});
+  let bypassing = false;
+  p.then = function <TResult1 = T, TResult2 = never>(
+    onFulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
+    onRejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
+  ): Promise<TResult1 | TResult2> {
+    if (!bypassing && typeof onRejected === "function") {
+      state.observed = true;
+    }
+    const next = Promise.prototype.then.call(this, onFulfilled, onRejected) as Promise<TResult1 | TResult2>;
+    if (bypassing || typeof onRejected !== "function") {
+      return attachRejectionObserver(next, state);
+    }
+    return next;
+  };
+  p.catch = function <TResult = never>(
+    onRejected?: ((reason: unknown) => TResult | PromiseLike<TResult>) | null
+  ): Promise<T | TResult> {
+    return this.then(undefined, onRejected);
+  };
+  p.finally = function (onFinally?: (() => void) | null): Promise<T> {
+    bypassing = true;
+    try {
+      return Promise.prototype.finally.call(this, onFinally) as Promise<T>;
+    } finally {
+      bypassing = false;
+    }
+  };
+  return p;
+}
+
+interface SealSummary {
+  pending: number;
+  hasUnobservedError: boolean;
+  unobservedError: unknown;
+}
+
 function createScopedTransaction(
   viewClient: Client,
   layerId: string,
   outerSignal?: AbortSignal
-): { tx: Transaction; seal: () => number } {
+): { tx: Transaction; seal: () => SealSummary } {
   const controller = new AbortController();
   const activeOps = new Set<Promise<unknown>>();
+  const trackedFailures: TrackedOpFailure[] = [];
   let closed = false;
   let detachOuter: (() => void) | undefined;
 
@@ -400,39 +455,50 @@ function createScopedTransaction(
     if (closed) {
       return Promise.reject(new TransactionClosedError());
     }
-    if (controller.signal.aborted) {
-      return Promise.reject(abortReasonOf(controller.signal));
-    }
+    const failure: TrackedOpFailure = { observed: false, rejected: false, error: undefined };
+    trackedFailures.push(failure);
     let settled = false;
-    let p: Promise<R> | undefined;
-    p = (async () => {
+    let raw: Promise<R> | undefined;
+    raw = (async () => {
       try {
+        if (controller.signal.aborted) {
+          throw abortReasonOf(controller.signal);
+        }
         return await op();
+      } catch (err) {
+        failure.rejected = true;
+        failure.error = err;
+        throw err;
       } finally {
         settled = true;
-        if (p !== undefined) {
-          activeOps.delete(p);
+        if (raw !== undefined) {
+          activeOps.delete(raw);
         }
       }
     })();
     if (!settled) {
-      activeOps.add(p);
+      activeOps.add(raw);
     }
-    return p;
+    return attachRejectionObserver(raw, failure);
   };
 
-  const seal = (): number => {
+  const seal = (): SealSummary => {
     closed = true;
     const pending = activeOps.size;
     for (const p of activeOps) {
-      p.catch(() => {});
+      Promise.prototype.then.call(p, undefined, () => {});
     }
     detachOuter?.();
     detachOuter = undefined;
     if (!controller.signal.aborted) {
       controller.abort(new TransactionClosedError());
     }
-    return pending;
+    for (const f of trackedFailures) {
+      if (f.rejected && !f.observed) {
+        return { pending, hasUnobservedError: true, unobservedError: f.error };
+      }
+    }
+    return { pending, hasUnobservedError: false, unobservedError: undefined };
   };
 
   const rawTx: Transaction = {
@@ -494,8 +560,18 @@ export async function runTransactionImpl<T = void>(
     );
   }
 
-  if (options?.signal?.aborted) {
-    throw abortReasonOf(options.signal);
+  const signal = options?.signal;
+  if (
+    signal !== undefined &&
+    (typeof signal !== "object" ||
+      signal === null ||
+      typeof signal.aborted !== "boolean" ||
+      typeof signal.addEventListener !== "function")
+  ) {
+    throw new InvalidLayerViewRequestError("transaction signal must be an AbortSignal");
+  }
+  if (signal?.aborted) {
+    throw abortReasonOf(signal);
   }
 
   const layer = await createTransactionLayer(
@@ -507,12 +583,12 @@ export async function runTransactionImpl<T = void>(
       actor_id: options?.actorId,
       ttl_seconds: ttlSeconds,
     },
-    options?.signal
+    signal
   );
   const layerId = layer.layer_id;
 
-  if (options?.signal?.aborted) {
-    throwWithCleanupError(abortReasonOf(options.signal), layerId, await cleanupTransactionLayer(client, layerId));
+  if (signal?.aborted) {
+    throwWithCleanupError(abortReasonOf(signal), layerId, await cleanupTransactionLayer(client, layerId));
   }
 
   let viewClient: Client;
@@ -522,7 +598,7 @@ export async function runTransactionImpl<T = void>(
     throwWithCleanupError(err, layerId, await cleanupTransactionLayer(client, layerId));
   }
 
-  const { tx, seal } = createScopedTransaction(viewClient, layerId, options?.signal);
+  const { tx, seal } = createScopedTransaction(viewClient, layerId, signal);
 
   let value: T;
   try {
@@ -532,8 +608,15 @@ export async function runTransactionImpl<T = void>(
     throwWithCleanupError(cbErr, layerId, await cleanupTransactionLayer(client, layerId));
   }
 
-  const pending = seal();
-  if (pending > 0) {
+  const sealed = seal();
+  if (sealed.hasUnobservedError) {
+    throwWithCleanupError(
+      sealed.unobservedError,
+      layerId,
+      await cleanupTransactionLayer(client, layerId)
+    );
+  }
+  if (sealed.pending > 0) {
     throwWithCleanupError(
       new TransactionPendingIOError(),
       layerId,
@@ -541,9 +624,9 @@ export async function runTransactionImpl<T = void>(
     );
   }
 
-  if (options?.signal?.aborted) {
+  if (signal?.aborted) {
     throwWithCleanupError(
-      abortReasonOf(options.signal),
+      abortReasonOf(signal),
       layerId,
       await cleanupTransactionLayer(client, layerId)
     );
@@ -556,7 +639,7 @@ export async function runTransactionImpl<T = void>(
       headers: client.authHeaders({ "Content-Type": "application/json" }),
       body: "{}",
       redirect: "manual",
-      signal: options?.signal,
+      signal,
     });
   } catch (err) {
     throw new TransactionOutcomeUnknownError(layerId, err);
@@ -599,7 +682,7 @@ export async function runTransactionImpl<T = void>(
       throw new TransactionOutcomeUnknownError(
         layerId,
         new Drive9Error(
-          `merge layer HTTP 200 unexpected payload: layer_id=${JSON.stringify(parsed.layer_id)} status=${JSON.stringify(parsed.status)} applied_paths=${String(parsed.applied_paths)}`
+          `merge layer HTTP 200 unexpected payload: layer_id=${JSON.stringify(parsed.layer_id)} status=${JSON.stringify(parsed.status)} applied_paths=${JSON.stringify(parsed.applied_paths)}`
         )
       );
     }
