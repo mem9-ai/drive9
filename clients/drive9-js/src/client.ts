@@ -1184,8 +1184,12 @@ export class Client {
    * `options.ttlSeconds` (default `300`, max `3600`) sets the server lease
    * lifetime of the staging Layer rather than aborting `fn` directly; if the
    * Layer expires before merge, subsequent `tx` operations or `MergeLayer` fail
-   * with `404 LAYER_NOT_FOUND`. Pass `options.signal` (e.g. `AbortSignal.timeout(...)`)
-   * to enforce a client-side deadline across control requests and `tx` operations.
+   * with `404 LAYER_NOT_FOUND` (and if cancellation interrupts reading the
+   * `CreateLayer` receipt before `layer_id` is decoded, the server reclaims the
+   * Layer when `ttlSeconds` expires). Pass `options.signal` (e.g.
+   * `AbortSignal.timeout(...)`) to enforce a client-side deadline, and `await`
+   * every `tx` call and any `Promise.all` / `Promise.race` / `Promise.resolve`
+   * combinator wrapping `tx` calls before returning from `fn`.
    */
   async transaction<T = void>(
     fn: (tx: Transaction) => Promise<T>,

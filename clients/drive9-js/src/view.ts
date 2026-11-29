@@ -449,15 +449,25 @@ async function scopedFetch(
     },
     async cancel(reason) {
       detach();
-      released = true;
-      await reader.cancel(reason).catch(() => {});
+      try {
+        await reader.cancel(reason);
+      } catch {
+      } finally {
+        finishBody();
+      }
     },
   });
-  return new Response(wrappedBody, {
+  const wrappedResp = new Response(wrappedBody, {
     status: resp.status,
     statusText: resp.statusText,
     headers: resp.headers,
   });
+  Object.defineProperties(wrappedResp, {
+    url: { value: resp.url, configurable: true },
+    redirected: { value: resp.redirected, configurable: true },
+    type: { value: resp.type, configurable: true },
+  });
+  return wrappedResp;
 }
 
 export async function clientFetch(

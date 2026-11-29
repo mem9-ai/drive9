@@ -90,14 +90,16 @@ func TestTransactionValidationZeroNetwork(t *testing.T) {
 		t.Fatalf("zeroTx.Stat err = %v, want ErrTransactionClosed", err)
 	}
 
+	var typedNilSE *StatusError
 	joinedConflict := errors.Join(
+		typedNilSE,
 		&StatusError{StatusCode: http.StatusBadRequest, Code: "BAD_REQUEST"},
 		&StatusError{StatusCode: http.StatusConflict, Code: "MERGE_CONFLICT"},
 	)
 	if !IsMergeConflict(joinedConflict) {
-		t.Fatal("IsMergeConflict(errors.Join(400, 409 MERGE_CONFLICT)) = false, want true")
+		t.Fatal("IsMergeConflict(errors.Join(typedNil, 400, 409 MERGE_CONFLICT)) = false, want true")
 	}
-	if IsMergeConflict(&StatusError{StatusCode: http.StatusConflict, Code: "OTHER_CONFLICT"}) {
+	if IsMergeConflict(errors.Join(typedNilSE, &StatusError{StatusCode: http.StatusConflict, Code: "OTHER_CONFLICT"})) {
 		t.Fatal("IsMergeConflict(409 OTHER_CONFLICT) = true, want false")
 	}
 }
@@ -884,6 +886,11 @@ func TestTransactionReviewRegressions(t *testing.T) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				rest := strings.TrimPrefix(r.URL.Path, "/v1/views/")
 				slash := strings.IndexByte(rest, '/')
+				if slash <= 0 || !strings.HasPrefix(rest[slash:], "/v1/fs/") {
+					t.Errorf("unexpected view PUT route: %s", r.URL.Path)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
 				layerID := rest[:slash]
 				fsPath := strings.TrimPrefix(rest[slash:], "/v1/fs")
 				mu.Lock()

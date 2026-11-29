@@ -92,8 +92,8 @@ func hasStatusError(err error, match func(*StatusError) bool) bool {
 	if err == nil {
 		return false
 	}
-	if se, ok := err.(*StatusError); ok && match(se) {
-		return true
+	if se, ok := err.(*StatusError); ok {
+		return se != nil && match(se)
 	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
 		for _, child := range multi.Unwrap() {
@@ -364,9 +364,10 @@ func (tx *Tx) BatchWrite(ctx context.Context, items []BatchWriteItem) ([]BatchWr
 // definite pre-commit rejection, staged changes are discarded via DeleteLayer
 // and any cleanup failure is joined via errors.Join. When fn panics,
 // DeleteLayer runs best-effort so the original panic unwinds unaltered; if
-// cleanup also fails during a panic, the leaked Layer is reaped once TTLSeconds
-// expires on the server. Use IsTransactionOutcomeUnknown to detect ambiguous
-// commit failures that must not be retried blindly.
+// cleanup also fails during a panic, or if cancellation interrupts reading the
+// CreateLayer response before layer_id is decoded, the Layer is reaped once
+// TTLSeconds expires on the server. Use IsTransactionOutcomeUnknown to detect
+// ambiguous commit failures that must not be retried blindly.
 func (c *Client) Transaction(ctx context.Context, fn func(ctx context.Context, tx *Tx) error) error {
 	return c.TransactionWithOptions(ctx, TransactionOptions{}, fn)
 }

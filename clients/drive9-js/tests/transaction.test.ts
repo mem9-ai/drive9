@@ -831,12 +831,16 @@ describe("Client.transaction", () => {
       const resp = await presignedFetch(scopedClient, `${srv.url}/fast-body`, {
         signal: request.signal,
       });
+      expect(resp.url).toBe(`${srv.url}/fast-body`);
+      expect(resp.redirected).toBe(false);
       expect(await resp.text()).toBe("done");
       expect(getEventListeners(scope.signal, "abort")).toHaveLength(0);
       expect(getEventListeners(request.signal, "abort")).toHaveLength(0);
     } finally {
       if (anyDescriptor) {
         Object.defineProperty(AbortSignal, "any", anyDescriptor);
+      } else {
+        Reflect.deleteProperty(AbortSignal, "any");
       }
     }
   });
@@ -1059,6 +1063,7 @@ describe("Client.transaction", () => {
     try {
       let mergeHits = 0;
       let deleteHits = 0;
+      let notifyBadResponded: (() => void) | undefined;
       const srv = await startServer(async (req, res) => {
         const u = new URL(req.url || "/", "http://127.0.0.1");
         await readBody(req);
@@ -1068,10 +1073,11 @@ describe("Client.transaction", () => {
         }
         if (req.method === "PUT" && u.pathname.endsWith("/dropped.txt")) {
           sendJSON(res, 403, { error: "quota denied", code: "FORBIDDEN" });
+          notifyBadResponded?.();
           return;
         }
-        if (req.method === "PUT" && u.pathname.endsWith("/ok.txt")) {
-          setTimeout(() => sendJSON(res, 200, { revision: 1 }), 25);
+        if (req.method === "PUT" && (u.pathname.endsWith("/ok.txt") || u.pathname.endsWith("/first.txt"))) {
+          sendJSON(res, 200, { revision: 1 });
           return;
         }
         if (req.method === "HEAD" && u.pathname.endsWith("/missing.txt")) {
@@ -1091,22 +1097,83 @@ describe("Client.transaction", () => {
       activeServers.push(srv);
       const cli = new Client(srv.url, "k");
 
-      let unawaitedErr: unknown;
-      try {
-        await cli.transaction(async (tx) => {
-          void tx.write("/dropped.txt", new Uint8Array([1]));
-          await tx.write("/ok.txt", new Uint8Array([2]));
+      const waitBadSettled = () =>
+        new Promise<void>((resolve) => {
+          notifyBadResponded = () => {
+            setTimeout(resolve, 10);
+          };
         });
-      } catch (err) {
-        unawaitedErr = err;
-      }
-      await new Promise((r) => setTimeout(r, 20));
-      expect(unhandledCount).toBe(0);
-      expect(unawaitedErr).toBeInstanceOf(StatusError);
-      expect((unawaitedErr as StatusError).statusCode).toBe(403);
-      expect(mergeHits).toBe(0);
-      expect(deleteHits).toBe(1);
 
+      for (const runDetached of [
+        async (tx: Transaction) => {
+          const settled = waitBadSettled();
+          void tx.write("/dropped.txt", new Uint8Array([1]));
+          await settled;
+          await tx.write("/ok.txt", new Uint8Array([2]));
+        },
+        async (tx: Transaction) => {
+          const settled = waitBadSettled();
+          void tx.write("/dropped.txt", new Uint8Array([1])).catch((err) => {
+            throw err;
+          });
+          await settled;
+          await tx.write("/ok.txt", new Uint8Array([2]));
+        },
+        async (tx: Transaction) => {
+          const settled = waitBadSettled();
+          void tx.write("/dropped.txt", new Uint8Array([1])).then(undefined, (err) => {
+            throw err;
+          });
+          await settled;
+          await tx.write("/ok.txt", new Uint8Array([2]));
+        },
+        async (tx: Transaction) => {
+          const settled = waitBadSettled();
+          void tx.write("/first.txt", new Uint8Array([1])).then(() => tx.write("/dropped.txt", new Uint8Array([2])));
+          await settled;
+          await tx.write("/ok.txt", new Uint8Array([3]));
+        },
+      ]) {
+        const prevDeletes = deleteHits;
+        let errOut: unknown;
+        try {
+          await cli.transaction(runDetached);
+        } catch (err) {
+          errOut = err;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+        expect(unhandledCount).toBe(0);
+        expect(errOut).toBeInstanceOf(StatusError);
+        expect((errOut as StatusError).statusCode).toBe(403);
+        expect(mergeHits).toBe(0);
+        expect(deleteHits).toBe(prevDeletes + 1);
+      }
+
+      for (const runThrownHandler of [
+        async (tx: Transaction) => {
+          void tx.write("/first.txt", new Uint8Array([1])).then(() => {
+            throw new Error("handler-boom");
+          });
+          await new Promise((r) => setTimeout(r, 20));
+          await tx.write("/ok.txt", new Uint8Array([2]));
+        },
+        async (tx: Transaction) => {
+          void tx.write("/first.txt", new Uint8Array([1])).finally(() => {
+            throw new Error("handler-boom");
+          });
+          await new Promise((r) => setTimeout(r, 20));
+          await tx.write("/ok.txt", new Uint8Array([2]));
+        },
+      ]) {
+        const prevDeletes = deleteHits;
+        await expect(cli.transaction(runThrownHandler)).rejects.toThrow("handler-boom");
+        await new Promise((r) => setTimeout(r, 15));
+        expect(unhandledCount).toBe(0);
+        expect(mergeHits).toBe(0);
+        expect(deleteHits).toBe(prevDeletes + 1);
+      }
+
+      const deletesBeforeCommit = deleteHits;
       await cli.transaction(async (tx) => {
         try {
           await tx.stat("/missing.txt");
@@ -1115,7 +1182,11 @@ describe("Client.transaction", () => {
         }
       });
       expect(mergeHits).toBe(1);
-      expect(deleteHits).toBe(1);
+      expect(deleteHits).toBe(deletesBeforeCommit);
+
+      await expect(
+        cli.transaction(async () => {}, { ttlSeconds: Object.create(null) as unknown as number })
+      ).rejects.toBeInstanceOf(InvalidLayerViewRequestError);
 
       const originalAbort = new AbortController();
       const replacementAbort = new AbortController();
@@ -1127,7 +1198,7 @@ describe("Client.transaction", () => {
         }, mutableOptions)
       ).rejects.toThrow("original-signal-aborted");
       expect(mergeHits).toBe(1);
-      expect(deleteHits).toBe(2);
+      expect(deleteHits).toBe(deletesBeforeCommit + 1);
 
       const nullProtoSrv = await startServer((req, res) => {
         const u = new URL(req.url || "/", "http://127.0.0.1");
@@ -1163,6 +1234,23 @@ describe("Client.transaction", () => {
       }
       expect(cleanupAggErr).toBeInstanceOf(AggregateError);
       expect((cleanupAggErr as Error).message).toContain(TEST_LAYER_ID);
+
+      let badGetterAggErr: unknown;
+      try {
+        await nullProtoCli.transaction(async () => {
+          const badErr = new Error("ignored");
+          Object.defineProperty(badErr, "message", {
+            get() {
+              throw new Error("getter-boom");
+            },
+          });
+          throw badErr;
+        });
+      } catch (err) {
+        badGetterAggErr = err;
+      }
+      expect(badGetterAggErr).toBeInstanceOf(AggregateError);
+      expect((badGetterAggErr as Error).message).toContain(TEST_LAYER_ID);
 
       let badReceiptErr: unknown;
       try {

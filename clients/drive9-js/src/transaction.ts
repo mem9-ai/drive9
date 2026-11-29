@@ -228,10 +228,10 @@ function abortReasonOf(signal: AbortSignal): unknown {
 }
 
 function formatError(err: unknown): string {
-  if (err instanceof Error) {
-    return err.message;
-  }
   try {
+    if (err instanceof Error) {
+      return String(err.message);
+    }
     return String(err);
   } catch {
     return "non-printable error value";
@@ -369,7 +369,7 @@ async function cleanupTransactionLayer(client: Client, layerId: string): Promise
   }
 }
 
-interface TrackedOpFailure {
+interface TrackedFailureNode {
   observed: boolean;
   rejected: boolean;
   error: unknown;
@@ -379,39 +379,6 @@ class TrackedOpPromise<T> extends Promise<T> {
   static get [Symbol.species](): PromiseConstructor {
     return Promise;
   }
-}
-
-function attachRejectionObserver<T>(p: Promise<T>, state: TrackedOpFailure): Promise<T> {
-  Object.setPrototypeOf(p, TrackedOpPromise.prototype);
-  Promise.prototype.then.call(p, undefined, () => {});
-  let bypassing = false;
-  p.then = function <TResult1 = T, TResult2 = never>(
-    onFulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
-    onRejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
-  ): Promise<TResult1 | TResult2> {
-    if (!bypassing && typeof onRejected === "function") {
-      state.observed = true;
-    }
-    const next = Promise.prototype.then.call(this, onFulfilled, onRejected) as Promise<TResult1 | TResult2>;
-    if (bypassing || typeof onRejected !== "function") {
-      return attachRejectionObserver(next, state);
-    }
-    return next;
-  };
-  p.catch = function <TResult = never>(
-    onRejected?: ((reason: unknown) => TResult | PromiseLike<TResult>) | null
-  ): Promise<T | TResult> {
-    return this.then(undefined, onRejected);
-  };
-  p.finally = function (onFinally?: (() => void) | null): Promise<T> {
-    bypassing = true;
-    try {
-      return Promise.prototype.finally.call(this, onFinally) as Promise<T>;
-    } finally {
-      bypassing = false;
-    }
-  };
-  return p;
 }
 
 interface SealSummary {
@@ -427,7 +394,7 @@ function createScopedTransaction(
 ): { tx: Transaction; seal: () => SealSummary } {
   const controller = new AbortController();
   const activeOps = new Set<Promise<unknown>>();
-  const trackedFailures: TrackedOpFailure[] = [];
+  const unobservedFailures = new Set<TrackedFailureNode>();
   let closed = false;
   let detachOuter: (() => void) | undefined;
 
@@ -451,12 +418,82 @@ function createScopedTransaction(
     createClosedError: () => new TransactionClosedError(),
   });
 
+  const trackPromiseNode = <T>(p: Promise<T>, existingNode?: TrackedFailureNode): Promise<T> => {
+    const node: TrackedFailureNode = existingNode ?? {
+      observed: false,
+      rejected: false,
+      error: undefined,
+    };
+    Object.setPrototypeOf(p, TrackedOpPromise.prototype);
+    Promise.prototype.then.call(p, undefined, (err) => {
+      node.rejected = true;
+      node.error = err;
+      if (!node.observed && !closed) {
+        unobservedFailures.add(node);
+      }
+    });
+    let bypassing = false;
+    p.then = function <TResult1 = T, TResult2 = never>(
+      onFulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
+      onRejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
+    ): Promise<TResult1 | TResult2> {
+      if (!bypassing && typeof onRejected === "function") {
+        node.observed = true;
+        unobservedFailures.delete(node);
+      }
+      if (closed) {
+        return Promise.prototype.then.call(this, onFulfilled, onRejected) as Promise<TResult1 | TResult2>;
+      }
+      const childNode: TrackedFailureNode = {
+        observed: false,
+        rejected: false,
+        error: undefined,
+      };
+      const wrapCallback = <A, B>(cb: ((arg: A) => B) | null | undefined): ((arg: A) => B) | null | undefined => {
+        if (typeof cb !== "function") {
+          return cb;
+        }
+        return (arg: A): B => {
+          try {
+            return cb(arg);
+          } catch (syncErr) {
+            childNode.rejected = true;
+            childNode.error = syncErr;
+            if (!childNode.observed && !closed) {
+              unobservedFailures.add(childNode);
+            }
+            throw syncErr;
+          }
+        };
+      };
+      const next = Promise.prototype.then.call(
+        this,
+        wrapCallback(onFulfilled),
+        wrapCallback(onRejected)
+      ) as Promise<TResult1 | TResult2>;
+      return trackPromiseNode(next, childNode);
+    };
+    p.catch = function <TResult = never>(
+      onRejected?: ((reason: unknown) => TResult | PromiseLike<TResult>) | null
+    ): Promise<T | TResult> {
+      return this.then(undefined, onRejected);
+    };
+    p.finally = function (onFinally?: (() => void) | null): Promise<T> {
+      bypassing = true;
+      try {
+        return Promise.prototype.finally.call(this, onFinally) as Promise<T>;
+      } finally {
+        bypassing = false;
+      }
+    };
+    return p;
+  };
+
   const runOp = <R>(op: () => Promise<R>): Promise<R> => {
     if (closed) {
       return Promise.reject(new TransactionClosedError());
     }
-    const failure: TrackedOpFailure = { observed: false, rejected: false, error: undefined };
-    trackedFailures.push(failure);
+    const node: TrackedFailureNode = { observed: false, rejected: false, error: undefined };
     let settled = false;
     let raw: Promise<R> | undefined;
     raw = (async () => {
@@ -466,8 +503,11 @@ function createScopedTransaction(
         }
         return await op();
       } catch (err) {
-        failure.rejected = true;
-        failure.error = err;
+        node.rejected = true;
+        node.error = err;
+        if (!node.observed && !closed) {
+          unobservedFailures.add(node);
+        }
         throw err;
       } finally {
         settled = true;
@@ -479,7 +519,7 @@ function createScopedTransaction(
     if (!settled) {
       activeOps.add(raw);
     }
-    return attachRejectionObserver(raw, failure);
+    return trackPromiseNode(raw, node);
   };
 
   const seal = (): SealSummary => {
@@ -493,11 +533,14 @@ function createScopedTransaction(
     if (!controller.signal.aborted) {
       controller.abort(new TransactionClosedError());
     }
-    for (const f of trackedFailures) {
+    for (const f of unobservedFailures) {
       if (f.rejected && !f.observed) {
-        return { pending, hasUnobservedError: true, unobservedError: f.error };
+        const err = f.error;
+        unobservedFailures.clear();
+        return { pending, hasUnobservedError: true, unobservedError: err };
       }
     }
+    unobservedFailures.clear();
     return { pending, hasUnobservedError: false, unobservedError: undefined };
   };
 
@@ -556,7 +599,7 @@ export async function runTransactionImpl<T = void>(
     ttlSeconds > MaxTransactionTTLSeconds
   ) {
     throw new InvalidLayerViewRequestError(
-      `ttlSeconds ${String(options?.ttlSeconds)} must be a safe integer in 1..${MaxTransactionTTLSeconds}`
+      `ttlSeconds ${formatError(options?.ttlSeconds)} must be a safe integer in 1..${MaxTransactionTTLSeconds}`
     );
   }
 
