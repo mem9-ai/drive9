@@ -770,6 +770,7 @@ func TestTransactionReviewRegressions(t *testing.T) {
 			"/workspace\\sub",
 			"C:\\workspace",
 			"/workspace/\x01bad",
+			"/" + strings.Repeat("a", MaxLayerBaseRootBytes-2) + "\uFEFF",
 			"/" + strings.Repeat("a", MaxLayerBaseRootBytes),
 		}
 		for _, bad := range badRoots {
@@ -786,7 +787,7 @@ func TestTransactionReviewRegressions(t *testing.T) {
 			t.Fatalf("hits = %d, want 0", hits.Load())
 		}
 
-		for _, good := range []string{"/workspace/😀", "/workspace/𠮷", "/workspace/中文", "/C:/foo"} {
+		for _, good := range []string{"/workspace/😀", "/workspace/𠮷", "/workspace/中文", "/C:/foo", "  /workspace  "} {
 			if err := validateTransactionBaseRootPath(good); err != nil {
 				t.Fatalf("validateTransactionBaseRootPath(%q) unexpected err: %v", good, err)
 			}

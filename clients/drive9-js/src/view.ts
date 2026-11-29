@@ -412,7 +412,8 @@ async function scopedFetch(
   }
   if (
     !resp.body ||
-    resp.status === 101 ||
+    resp.status < 200 ||
+    resp.status > 599 ||
     resp.status === 204 ||
     resp.status === 205 ||
     resp.status === 304 ||
@@ -424,6 +425,7 @@ async function scopedFetch(
   }
   const reader = resp.body.getReader();
   let released = false;
+  let canceled = false;
   const finishBody = () => {
     if (released) return;
     released = true;
@@ -434,8 +436,16 @@ async function scopedFetch(
   };
   const wrappedBody = new ReadableStream<Uint8Array>({
     async pull(controller) {
+      if (canceled || released) {
+        finishBody();
+        return;
+      }
       try {
         const { done, value } = await reader.read();
+        if (canceled || released) {
+          finishBody();
+          return;
+        }
         if (done) {
           finishBody();
           controller.close();
@@ -444,10 +454,14 @@ async function scopedFetch(
         controller.enqueue(value);
       } catch (err) {
         finishBody();
+        if (canceled) {
+          return;
+        }
         throw err;
       }
     },
     async cancel(reason) {
+      canceled = true;
       detach();
       try {
         await reader.cancel(reason);

@@ -364,8 +364,9 @@ func (tx *Tx) BatchWrite(ctx context.Context, items []BatchWriteItem) ([]BatchWr
 // definite pre-commit rejection, staged changes are discarded via DeleteLayer
 // and any cleanup failure is joined via errors.Join. When fn panics,
 // DeleteLayer runs best-effort so the original panic unwinds unaltered; if
-// cleanup also fails during a panic, or if cancellation interrupts reading the
-// CreateLayer response before layer_id is decoded, the Layer is reaped once
+// cleanup also fails during a panic, or if cancellation or a transport,
+// body-read, or decode error prevents reading layer_id from a CreateLayer
+// response after the server created the Layer, the Layer is reaped once
 // TTLSeconds expires on the server. Use IsTransactionOutcomeUnknown to detect
 // ambiguous commit failures that must not be retried blindly.
 func (c *Client) Transaction(ctx context.Context, fn func(ctx context.Context, tx *Tx) error) error {
@@ -463,6 +464,8 @@ func (c *Client) TransactionWithOptions(
 	return c.mergeTransactionLayer(ctx, layer.LayerID)
 }
 
+// validateTransactionBaseRootPath mirrors tidbcloud/fs CanonicalizeLayerBaseRoot,
+// which runs strings.TrimSpace before pathutil.CanonicalizeDir and the 512-byte check.
 func validateTransactionBaseRootPath(raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "/" {

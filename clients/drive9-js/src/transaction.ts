@@ -172,6 +172,10 @@ function isRedirectResponse(resp: Response): boolean {
   return resp.type === "opaqueredirect" || isRedirectStatus(resp.status);
 }
 
+const GO_UNICODE_SPACE_TRIM_RE =
+  /^[\t\n\v\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+|[\t\n\v\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+$/g;
+
+// Mirrors tidbcloud/fs CanonicalizeLayerBaseRoot (strings.TrimSpace before CanonicalizeDir).
 function validateTransactionBaseRootPath(raw: unknown): void {
   if (raw === undefined) {
     return;
@@ -179,7 +183,7 @@ function validateTransactionBaseRootPath(raw: unknown): void {
   if (typeof raw !== "string") {
     throw new InvalidLayerViewRequestError("baseRootPath must be a string");
   }
-  const trimmed = raw.trim();
+  const trimmed = raw.replace(GO_UNICODE_SPACE_TRIM_RE, "");
   if (trimmed === "" || trimmed === "/") {
     return;
   }
@@ -372,7 +376,11 @@ async function cleanupTransactionLayer(client: Client, layerId: string): Promise
 interface TrackedFailureNode {
   observed: boolean;
   rejected: boolean;
+  suppressedBySeal: boolean;
   error: unknown;
+  parent?: TrackedFailureNode;
+  forwardsParentRejection: boolean;
+  forwardingChildren: number;
 }
 
 class TrackedOpPromise<T> extends Promise<T> {
@@ -391,11 +399,13 @@ function createScopedTransaction(
   viewClient: Client,
   layerId: string,
   outerSignal?: AbortSignal
-): { tx: Transaction; seal: () => SealSummary } {
+): { tx: Transaction; seal: (cbFailed?: boolean, cbError?: unknown) => SealSummary } {
   const controller = new AbortController();
-  const activeOps = new Set<Promise<unknown>>();
+  const activeOpNodes = new Map<Promise<unknown>, TrackedFailureNode>();
   const unobservedFailures = new Set<TrackedFailureNode>();
   let closed = false;
+  let hasSurfacedError = false;
+  let surfacedError: unknown;
   let detachOuter: (() => void) | undefined;
 
   if (outerSignal) {
@@ -418,18 +428,65 @@ function createScopedTransaction(
     createClosedError: () => new TransactionClosedError(),
   });
 
-  const trackPromiseNode = <T>(p: Promise<T>, existingNode?: TrackedFailureNode): Promise<T> => {
-    const node: TrackedFailureNode = existingNode ?? {
-      observed: false,
-      rejected: false,
-      error: undefined,
-    };
+  const markObserved = (target: TrackedFailureNode): void => {
+    let cur: TrackedFailureNode | undefined = target;
+    while (cur) {
+      if (cur.forwardingChildren === 0) {
+        cur.observed = true;
+        unobservedFailures.delete(cur);
+      }
+      if (!cur.forwardsParentRejection || !cur.parent) {
+        break;
+      }
+      cur.forwardsParentRejection = false;
+      cur.parent.forwardingChildren--;
+      if (cur.parent.forwardingChildren > 0) {
+        break;
+      }
+      cur = cur.parent;
+    }
+  };
+
+  const shouldSuppressPostCloseError = (node: TrackedFailureNode, err: unknown, isRootOp: boolean): boolean => {
+    if (isRootOp || node.forwardingChildren > 0) {
+      return true;
+    }
+    if (err instanceof TransactionClosedError) {
+      return true;
+    }
+    if (outerSignal?.aborted && Object.is(err, abortReasonOf(outerSignal))) {
+      return true;
+    }
+    if (hasSurfacedError && Object.is(err, surfacedError)) {
+      return true;
+    }
+    for (let cur: TrackedFailureNode | undefined = node; cur; cur = cur.parent) {
+      if (cur.suppressedBySeal && cur.rejected && Object.is(err, cur.error)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const trackPromiseNode = <T>(p: Promise<T>, existingNode: TrackedFailureNode, isRootOp: boolean): Promise<T> => {
+    const node = existingNode;
     Object.setPrototypeOf(p, TrackedOpPromise.prototype);
     Promise.prototype.then.call(p, undefined, (err) => {
       node.rejected = true;
       node.error = err;
-      if (!node.observed && !closed) {
+      if (node.observed) {
+        return;
+      }
+      if (!closed) {
         unobservedFailures.add(node);
+        return;
+      }
+      if (!shouldSuppressPostCloseError(node, err, isRootOp)) {
+        queueMicrotask(() => {
+          if (!node.observed && node.forwardingChildren === 0 && !shouldSuppressPostCloseError(node, err, isRootOp)) {
+            void Promise.reject(err);
+          }
+        });
       }
     });
     let bypassing = false;
@@ -437,18 +494,31 @@ function createScopedTransaction(
       onFulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
       onRejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
     ): Promise<TResult1 | TResult2> {
-      if (!bypassing && typeof onRejected === "function") {
-        node.observed = true;
-        unobservedFailures.delete(node);
+      const handlesRejection = !bypassing && typeof onRejected === "function";
+      if (handlesRejection) {
+        markObserved(node);
       }
       if (closed) {
         return Promise.prototype.then.call(this, onFulfilled, onRejected) as Promise<TResult1 | TResult2>;
       }
+      const forwardsRejection = !handlesRejection;
+      if (forwardsRejection) {
+        node.forwardingChildren++;
+      }
       const childNode: TrackedFailureNode = {
         observed: false,
         rejected: false,
+        suppressedBySeal: false,
         error: undefined,
+        parent: node,
+        forwardsParentRejection: forwardsRejection,
+        forwardingChildren: 0,
       };
+      if (forwardsRejection && node.rejected) {
+        childNode.rejected = true;
+        childNode.error = node.error;
+        unobservedFailures.add(childNode);
+      }
       const wrapCallback = <A, B>(cb: ((arg: A) => B) | null | undefined): ((arg: A) => B) | null | undefined => {
         if (typeof cb !== "function") {
           return cb;
@@ -471,7 +541,7 @@ function createScopedTransaction(
         wrapCallback(onFulfilled),
         wrapCallback(onRejected)
       ) as Promise<TResult1 | TResult2>;
-      return trackPromiseNode(next, childNode);
+      return trackPromiseNode(next, childNode, false);
     };
     p.catch = function <TResult = never>(
       onRejected?: ((reason: unknown) => TResult | PromiseLike<TResult>) | null
@@ -493,7 +563,14 @@ function createScopedTransaction(
     if (closed) {
       return Promise.reject(new TransactionClosedError());
     }
-    const node: TrackedFailureNode = { observed: false, rejected: false, error: undefined };
+    const node: TrackedFailureNode = {
+      observed: false,
+      rejected: false,
+      suppressedBySeal: false,
+      error: undefined,
+      forwardsParentRejection: false,
+      forwardingChildren: 0,
+    };
     let settled = false;
     let raw: Promise<R> | undefined;
     raw = (async () => {
@@ -512,20 +589,25 @@ function createScopedTransaction(
       } finally {
         settled = true;
         if (raw !== undefined) {
-          activeOps.delete(raw);
+          activeOpNodes.delete(raw);
         }
       }
     })();
     if (!settled) {
-      activeOps.add(raw);
+      activeOpNodes.set(raw, node);
     }
-    return trackPromiseNode(raw, node);
+    return trackPromiseNode(raw, node, true);
   };
 
-  const seal = (): SealSummary => {
+  const seal = (cbFailed = false, cbError?: unknown): SealSummary => {
     closed = true;
-    const pending = activeOps.size;
-    for (const p of activeOps) {
+    if (cbFailed) {
+      hasSurfacedError = true;
+      surfacedError = cbError;
+    }
+    const pending = activeOpNodes.size;
+    for (const [p, opNode] of activeOpNodes) {
+      opNode.suppressedBySeal = true;
       Promise.prototype.then.call(p, undefined, () => {});
     }
     detachOuter?.();
@@ -536,6 +618,13 @@ function createScopedTransaction(
     for (const f of unobservedFailures) {
       if (f.rejected && !f.observed) {
         const err = f.error;
+        if (!hasSurfacedError) {
+          hasSurfacedError = true;
+          surfacedError = err;
+        }
+        for (const u of unobservedFailures) {
+          u.suppressedBySeal = true;
+        }
         unobservedFailures.clear();
         return { pending, hasUnobservedError: true, unobservedError: err };
       }
@@ -589,9 +678,14 @@ export async function runTransactionImpl<T = void>(
     );
   }
   parseCanonicalBaseOrigin(client.baseUrl);
-  validateTransactionBaseRootPath(options?.baseRootPath);
+  const baseRootPath = options?.baseRootPath;
+  const name = options?.name;
+  const tags = options?.tags ? { ...options.tags } : undefined;
+  const actorId = options?.actorId;
+  const rawTtlSeconds = options?.ttlSeconds;
+  validateTransactionBaseRootPath(baseRootPath);
 
-  const ttlSeconds = options?.ttlSeconds === undefined ? DefaultTransactionTTLSeconds : options.ttlSeconds;
+  const ttlSeconds = rawTtlSeconds === undefined ? DefaultTransactionTTLSeconds : rawTtlSeconds;
   if (
     typeof ttlSeconds !== "number" ||
     !Number.isSafeInteger(ttlSeconds) ||
@@ -599,7 +693,7 @@ export async function runTransactionImpl<T = void>(
     ttlSeconds > MaxTransactionTTLSeconds
   ) {
     throw new InvalidLayerViewRequestError(
-      `ttlSeconds ${formatError(options?.ttlSeconds)} must be a safe integer in 1..${MaxTransactionTTLSeconds}`
+      `ttlSeconds ${formatError(ttlSeconds)} must be a safe integer in 1..${MaxTransactionTTLSeconds}`
     );
   }
 
@@ -609,7 +703,8 @@ export async function runTransactionImpl<T = void>(
     (typeof signal !== "object" ||
       signal === null ||
       typeof signal.aborted !== "boolean" ||
-      typeof signal.addEventListener !== "function")
+      typeof signal.addEventListener !== "function" ||
+      typeof signal.removeEventListener !== "function")
   ) {
     throw new InvalidLayerViewRequestError("transaction signal must be an AbortSignal");
   }
@@ -620,10 +715,10 @@ export async function runTransactionImpl<T = void>(
   const layer = await createTransactionLayer(
     client,
     {
-      name: options?.name,
-      base_root_path: options?.baseRootPath,
-      tags: options?.tags,
-      actor_id: options?.actorId,
+      name,
+      base_root_path: baseRootPath,
+      tags,
+      actor_id: actorId,
       ttl_seconds: ttlSeconds,
     },
     signal
@@ -647,7 +742,7 @@ export async function runTransactionImpl<T = void>(
   try {
     value = await fn(tx);
   } catch (cbErr) {
-    seal();
+    seal(true, cbErr);
     throwWithCleanupError(cbErr, layerId, await cleanupTransactionLayer(client, layerId));
   }
 

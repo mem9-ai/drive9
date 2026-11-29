@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   Client,
   DefaultTransactionTTLSeconds,
+  Drive9Error,
   InvalidLayerViewRequestError,
   MaxLayerBaseRootBytes,
   MaxTransactionTTLSeconds,
@@ -738,42 +739,62 @@ describe("Client.transaction", () => {
     activeServers.push(srv);
 
     const client = new Client(srv.url, "k");
+    const origSetTimeout = globalThis.setTimeout;
+    let notifyBackoffArmed: (() => void) | undefined;
+    globalThis.setTimeout = ((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
+      const handle = origSetTimeout(fn, ms, ...args);
+      if (typeof ms === "number" && ms >= 50_000) {
+        queueMicrotask(() => notifyBackoffArmed?.());
+      }
+      return handle;
+    }) as typeof setTimeout;
 
-    const ac = new AbortController();
-    const start1 = Date.now();
-    const txPromise = client.transaction(
-      async (tx) => {
-        await tx.removeAll("/tree");
-      },
-      { signal: ac.signal }
-    );
-    await removeAllStarted;
-    setTimeout(() => ac.abort(new Error("stop-removeall")), 20);
-    await expect(txPromise).rejects.toThrow("stop-removeall");
-    expect(Date.now() - start1).toBeLessThan(2000);
-    expect(removeAllHits).toBe(1);
-    expect(deleteLayerHits).toBe(1);
-    expect(mergeHits).toBe(0);
+    try {
+      const backoffArmed1 = new Promise<void>((r) => {
+        notifyBackoffArmed = r;
+      });
+      const ac = new AbortController();
+      const start1 = Date.now();
+      const txPromise = client.transaction(
+        async (tx) => {
+          await tx.removeAll("/tree");
+        },
+        { signal: ac.signal }
+      );
+      await removeAllStarted;
+      await backoffArmed1;
+      ac.abort(new Error("stop-removeall"));
+      await expect(txPromise).rejects.toThrow("stop-removeall");
+      expect(Date.now() - start1).toBeLessThan(2000);
+      expect(removeAllHits).toBe(1);
+      expect(deleteLayerHits).toBe(1);
+      expect(mergeHits).toBe(0);
 
-    let secondStartedResolve: (() => void) | undefined;
-    removeAllStartedResolve = () => secondStartedResolve?.();
-    const secondStarted = new Promise<void>((resolve) => {
-      secondStartedResolve = resolve;
-    });
-    const start2 = Date.now();
-    let pendingRemove: Promise<void> | undefined;
-    await expect(
-      client.transaction(async (tx) => {
-        pendingRemove = tx.removeAll("/tree");
-        await secondStarted;
-        await new Promise((r) => setTimeout(r, 20));
-      })
-    ).rejects.toBeInstanceOf(TransactionPendingIOError);
-    await expect(pendingRemove).rejects.toBeInstanceOf(TransactionClosedError);
-    expect(Date.now() - start2).toBeLessThan(2000);
-    expect(removeAllHits).toBe(2);
-    expect(deleteLayerHits).toBe(2);
-    expect(mergeHits).toBe(0);
+      let secondStartedResolve: (() => void) | undefined;
+      removeAllStartedResolve = () => secondStartedResolve?.();
+      const secondStarted = new Promise<void>((resolve) => {
+        secondStartedResolve = resolve;
+      });
+      const backoffArmed2 = new Promise<void>((r) => {
+        notifyBackoffArmed = r;
+      });
+      const start2 = Date.now();
+      let pendingRemove: Promise<void> | undefined;
+      await expect(
+        client.transaction(async (tx) => {
+          pendingRemove = tx.removeAll("/tree");
+          await secondStarted;
+          await backoffArmed2;
+        })
+      ).rejects.toBeInstanceOf(TransactionPendingIOError);
+      await expect(pendingRemove).rejects.toBeInstanceOf(TransactionClosedError);
+      expect(Date.now() - start2).toBeLessThan(2000);
+      expect(removeAllHits).toBe(2);
+      expect(deleteLayerHits).toBe(2);
+      expect(mergeHits).toBe(0);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+    }
   });
 
   it("keeps merged signals abortable while streaming response bodies and releases fallback listeners on EOF", async () => {
@@ -1060,10 +1081,29 @@ describe("Client.transaction", () => {
       unhandledCount++;
     };
     process.on("unhandledRejection", onUnhandled);
+    const origFetch = globalThis.fetch;
     try {
       let mergeHits = 0;
       let deleteHits = 0;
-      let notifyBadResponded: (() => void) | undefined;
+      let notifyClientBadSettled: (() => void) | undefined;
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const resp = await origFetch(input, init);
+        if (String(input).endsWith("/dropped.txt")) {
+          const origJson = resp.json.bind(resp);
+          resp.json = async () => {
+            const parsed = await origJson();
+            queueMicrotask(() => {
+              queueMicrotask(() => {
+                queueMicrotask(() => {
+                  notifyClientBadSettled?.();
+                });
+              });
+            });
+            return parsed;
+          };
+        }
+        return resp;
+      };
       const srv = await startServer(async (req, res) => {
         const u = new URL(req.url || "/", "http://127.0.0.1");
         await readBody(req);
@@ -1073,7 +1113,6 @@ describe("Client.transaction", () => {
         }
         if (req.method === "PUT" && u.pathname.endsWith("/dropped.txt")) {
           sendJSON(res, 403, { error: "quota denied", code: "FORBIDDEN" });
-          notifyBadResponded?.();
           return;
         }
         if (req.method === "PUT" && (u.pathname.endsWith("/ok.txt") || u.pathname.endsWith("/first.txt"))) {
@@ -1099,8 +1138,9 @@ describe("Client.transaction", () => {
 
       const waitBadSettled = () =>
         new Promise<void>((resolve) => {
-          notifyBadResponded = () => {
-            setTimeout(resolve, 10);
+          notifyClientBadSettled = () => {
+            notifyClientBadSettled = undefined;
+            resolve();
           };
         });
 
@@ -1151,17 +1191,31 @@ describe("Client.transaction", () => {
 
       for (const runThrownHandler of [
         async (tx: Transaction) => {
+          let notifyThrown!: () => void;
+          const threw = new Promise<void>((r) => {
+            notifyThrown = r;
+          });
           void tx.write("/first.txt", new Uint8Array([1])).then(() => {
+            notifyThrown();
             throw new Error("handler-boom");
           });
-          await new Promise((r) => setTimeout(r, 20));
+          await threw;
+          await Promise.resolve();
+          await Promise.resolve();
           await tx.write("/ok.txt", new Uint8Array([2]));
         },
         async (tx: Transaction) => {
+          let notifyThrown!: () => void;
+          const threw = new Promise<void>((r) => {
+            notifyThrown = r;
+          });
           void tx.write("/first.txt", new Uint8Array([1])).finally(() => {
+            notifyThrown();
             throw new Error("handler-boom");
           });
-          await new Promise((r) => setTimeout(r, 20));
+          await threw;
+          await Promise.resolve();
+          await Promise.resolve();
           await tx.write("/ok.txt", new Uint8Array([2]));
         },
       ]) {
@@ -1261,6 +1315,278 @@ describe("Client.transaction", () => {
       expect(badReceiptErr).toBeInstanceOf(TransactionOutcomeUnknownError);
       expect(asTransactionOutcomeUnknown(badReceiptErr)?.layerId).toBe(TEST_LAYER_ID);
     } finally {
+      globalThis.fetch = origFetch;
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("handles recovered derived chains, post-seal continuations, option snapshots, and fallback stream edge cases", async () => {
+    const unhandledReasons: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledReasons.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    const origFetch = globalThis.fetch;
+    try {
+      let mergeHits = 0;
+      let deleteHits = 0;
+      let lastCreateBody: Record<string, unknown> | undefined;
+      let releaseSlowRootGate: (() => void) | undefined;
+      const srv = await startServer(async (req, res) => {
+        const u = new URL(req.url || "/", "http://127.0.0.1");
+        const raw = await readBody(req);
+        if (req.method === "POST" && u.pathname === "/v1/layers") {
+          lastCreateBody = raw.length > 0 ? (JSON.parse(raw.toString("utf8")) as Record<string, unknown>) : {};
+          sendJSON(res, 200, { layer_id: TEST_LAYER_ID, state: "active" });
+          return;
+        }
+        if (req.method === "HEAD" && u.pathname.endsWith("/missing.txt")) {
+          res.writeHead(404).end();
+          return;
+        }
+        if (req.method === "PUT" && u.pathname.endsWith("/dropped.txt")) {
+          sendJSON(res, 403, { error: "quota denied", code: "FORBIDDEN" });
+          return;
+        }
+        if (req.method === "PUT" && u.pathname.endsWith("/slow-403.txt")) {
+          await new Promise<void>((r) => {
+            releaseSlowRootGate = r;
+          });
+          sendJSON(res, 403, { error: "late root failure", code: "FORBIDDEN" });
+          return;
+        }
+        if (req.method === "PUT" && u.pathname.endsWith("/ok.txt")) {
+          sendJSON(res, 200, { revision: 1 });
+          return;
+        }
+        if (req.method === "POST" && u.pathname === `/v1/layers/${TEST_LAYER_ID}/merge`) {
+          mergeHits++;
+          sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "merged", applied_paths: 1 });
+          return;
+        }
+        if (req.method === "DELETE" && u.pathname === `/v1/layers/${TEST_LAYER_ID}`) {
+          deleteHits++;
+          sendJSON(res, 200, { layer_id: TEST_LAYER_ID, status: "deleted" });
+        }
+      });
+      activeServers.push(srv);
+      const cli = new Client(srv.url, "k");
+
+      // 1. Recovered derived chains (.then, .finally, try/catch, Promise.allSettled) commit cleanly.
+      for (const recoveredCase of [
+        async (tx: Transaction) => {
+          try {
+            await tx.stat("/missing.txt").then((s) => s.size);
+          } catch {
+            // handled
+          }
+          await tx.write("/ok.txt", new Uint8Array([1]));
+        },
+        async (tx: Transaction) => {
+          const fallbackSize = await tx
+            .stat("/missing.txt")
+            .then((s) => s.size)
+            .catch(() => 0);
+          expect(fallbackSize).toBe(0);
+          await tx.write("/ok.txt", new Uint8Array([1]));
+        },
+        async (tx: Transaction) => {
+          try {
+            await tx.stat("/missing.txt").finally(() => {});
+          } catch {
+            // handled
+          }
+          await tx.write("/ok.txt", new Uint8Array([1]));
+        },
+        async (tx: Transaction) => {
+          await tx
+            .write("/dropped.txt", new Uint8Array([1]))
+            .finally(() => {})
+            .catch(() => {});
+          await tx.write("/ok.txt", new Uint8Array([2]));
+        },
+        async (tx: Transaction) => {
+          const settled = await Promise.allSettled([tx.stat("/missing.txt").then((s) => s.size)]);
+          expect(settled).toHaveLength(1);
+          expect(settled[0]?.status).toBe("rejected");
+          await tx.write("/ok.txt", new Uint8Array([3]));
+        },
+      ]) {
+        const prevMerges = mergeHits;
+        const prevDeletes = deleteHits;
+        await cli.transaction(recoveredCase);
+        expect(mergeHits).toBe(prevMerges + 1);
+        expect(deleteHits).toBe(prevDeletes);
+        expect(unhandledReasons).toHaveLength(0);
+      }
+
+      // 2. Synchronous pre-population on an already-rejected op right before callback return aborts before merge.
+      const mergesBeforeHop = mergeHits;
+      const deletesBeforeHop = deleteHits;
+      await expect(
+        cli.transaction(async (tx) => {
+          const p = tx.stat("/missing.txt");
+          await p.catch(() => null);
+          void p.then((s) => s.size);
+        })
+      ).rejects.toBeInstanceOf(Drive9Error);
+      expect(mergeHits).toBe(mergesBeforeHop);
+      expect(deleteHits).toBe(deletesBeforeHop + 1);
+      expect(unhandledReasons).toHaveLength(0);
+
+      // 3. Pre-seal derived async continuation rejecting after seal() surfaces unhandledRejection,
+      // and post-seal .then() on a retained promise also surfaces unhandledRejection.
+      let releasePostSeal!: () => void;
+      const postSealGate = new Promise<void>((r) => {
+        releasePostSeal = r;
+      });
+      let retainedOp!: Promise<void>;
+      await cli.transaction(async (tx) => {
+        retainedOp = tx.write("/ok.txt", new Uint8Array([4]));
+        void retainedOp.then(async () => {
+          await postSealGate;
+          throw new Error("post-seal-async-boom");
+        });
+        await retainedOp;
+      });
+      expect(mergeHits).toBe(mergesBeforeHop + 1);
+      expect(unhandledReasons).toHaveLength(0);
+
+      releasePostSeal();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandledReasons.map((e) => (e as Error).message)).toEqual(["post-seal-async-boom"]);
+      unhandledReasons.length = 0;
+
+      void retainedOp.then(() => {
+        throw new Error("after-close-sync-boom");
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandledReasons.map((e) => (e as Error).message)).toEqual(["after-close-sync-boom"]);
+      unhandledReasons.length = 0;
+
+      // Root tx.* op already reported via TransactionPendingIOError stays silent when settling late.
+      await expect(
+        cli.transaction(async (tx) => {
+          void tx.write("/slow-403.txt", new Uint8Array([5]));
+          while (!releaseSlowRootGate) {
+            await new Promise((r) => setTimeout(r, 2));
+          }
+        })
+      ).rejects.toBeInstanceOf(TransactionPendingIOError);
+      releaseSlowRootGate?.();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandledReasons).toHaveLength(0);
+
+      // 4. Single-read snapshotting of baseRootPath and ttlSeconds, \uFEFF rejection parity, and signal.removeEventListener check.
+      let baseRootReads = 0;
+      const baseRootOpts = {
+        get baseRootPath() {
+          baseRootReads++;
+          return baseRootReads === 1 ? "  /workspace  " : "/mutated";
+        },
+      };
+      await cli.transaction(async () => {}, baseRootOpts);
+      expect(baseRootReads).toBe(1);
+      expect(lastCreateBody?.base_root_path).toBe("  /workspace  ");
+
+      let ttlReads = 0;
+      await expect(
+        cli.transaction(async () => {}, {
+          get ttlSeconds() {
+            ttlReads++;
+            return ttlReads === 1 ? 0 : 300;
+          },
+        })
+      ).rejects.toBeInstanceOf(InvalidLayerViewRequestError);
+      expect(ttlReads).toBe(1);
+
+      await expect(
+        cli.transaction(async () => {}, { baseRootPath: `/${"a".repeat(MaxLayerBaseRootBytes - 2)}\uFEFF` })
+      ).rejects.toBeInstanceOf(InvalidLayerViewRequestError);
+      await expect(
+        cli.transaction(async () => {}, {
+          signal: { aborted: false, addEventListener() {} } as unknown as AbortSignal,
+        })
+      ).rejects.toBeInstanceOf(InvalidLayerViewRequestError);
+
+      // 5. scopedFetch fallback: status < 200 (0 / 103) skips wrapping without RangeError or leaked listeners,
+      // and cancel() during an in-flight pull() resolves cleanly without ERR_INVALID_STATE.
+      const anyDescriptor = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+      Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true });
+      try {
+        for (const non2xxStatus of [0, 103, 600]) {
+          const scopeCtrl = new AbortController();
+          const reqCtrl = new AbortController();
+          const fakeClient = {};
+          setClientRequestScope(fakeClient, {
+            signal: scopeCtrl.signal,
+            isClosed: () => false,
+            createClosedError: () => new TransactionClosedError(),
+          });
+          const rawBody = new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(new Uint8Array([1]));
+            },
+          });
+          const rawResp = new Response(rawBody, { status: 200 });
+          Object.defineProperty(rawResp, "status", { value: non2xxStatus, configurable: true });
+          globalThis.fetch = (async () => rawResp) as typeof fetch;
+
+          const out = await presignedFetch(fakeClient, "https://unit.invalid/obj", { signal: reqCtrl.signal });
+          expect(out).toBe(rawResp);
+          expect(rawBody.locked).toBe(false);
+          expect(getEventListeners(scopeCtrl.signal, "abort")).toHaveLength(0);
+          expect(getEventListeners(reqCtrl.signal, "abort")).toHaveLength(0);
+        }
+
+        const scopeCtrl = new AbortController();
+        const reqCtrl = new AbortController();
+        const fakeClient = {};
+        setClientRequestScope(fakeClient, {
+          signal: scopeCtrl.signal,
+          isClosed: () => false,
+          createClosedError: () => new TransactionClosedError(),
+        });
+        let notifyPullEntered!: () => void;
+        const pullEntered = new Promise<void>((r) => {
+          notifyPullEntered = r;
+        });
+        let resolveUnderlyingCancel!: () => void;
+        const rawBody = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            notifyPullEntered();
+            await new Promise<void>((r) => {
+              resolveUnderlyingCancel = r;
+            });
+            controller.close();
+          },
+          cancel() {
+            resolveUnderlyingCancel?.();
+          },
+        });
+        globalThis.fetch = (async () => new Response(rawBody, { status: 200 })) as typeof fetch;
+
+        const wrappedResp = await presignedFetch(fakeClient, "https://unit.invalid/stream", {
+          signal: reqCtrl.signal,
+        });
+        const reader = wrappedResp.body!.getReader();
+        const pendingRead = reader.read();
+        await pullEntered;
+        await expect(reader.cancel("stop-during-pull")).resolves.toBeUndefined();
+        await expect(pendingRead).resolves.toEqual({ done: true, value: undefined });
+        expect(rawBody.locked).toBe(false);
+        expect(getEventListeners(scopeCtrl.signal, "abort")).toHaveLength(0);
+        expect(getEventListeners(reqCtrl.signal, "abort")).toHaveLength(0);
+        expect(unhandledReasons).toHaveLength(0);
+      } finally {
+        if (anyDescriptor) {
+          Object.defineProperty(AbortSignal, "any", anyDescriptor);
+        } else {
+          Reflect.deleteProperty(AbortSignal, "any");
+        }
+      }
+    } finally {
+      globalThis.fetch = origFetch;
       process.off("unhandledRejection", onUnhandled);
     }
   });
