@@ -339,9 +339,7 @@ func (tx *Tx) BatchWrite(ctx context.Context, items []BatchWriteItem) ([]BatchWr
 }
 
 // Transaction stages file and directory changes on an isolated view and
-// publishes them together to main when fn returns nil. Requires Layer creation
-// to be enabled on the server (DRIVE9_ENABLE_LAYER_CREATE=true; otherwise fails
-// before running fn with 503 LAYER_CREATE_DISABLED).
+// publishes them together to main when fn returns nil.
 //
 // Transaction checks write-set conflicts on modified paths and required parent
 // directories (IsMergeConflict), and rejects transactions exceeding the

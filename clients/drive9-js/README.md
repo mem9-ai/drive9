@@ -292,7 +292,7 @@ provides `onDisconnected(err)` and `onCurrent(seq)` callbacks.
 
 #### Atomic multi-file staging (`client.transaction`)
 
-Use `client.transaction(fn, options?)` to prepare multiple file and directory changes on an isolated view (`tx`) and publish them together when `fn` resolves. If `fn` throws, staged changes are discarded without modifying `main`. Requires Layer creation to be enabled on the server (`DRIVE9_ENABLE_LAYER_CREATE=true`, which is off by default and otherwise rejects with `503 LAYER_CREATE_DISABLED`).
+Use `client.transaction(fn, options?)` to prepare multiple file and directory changes on an isolated view (`tx`) and publish them together when `fn` resolves. If `fn` throws, staged changes are discarded without modifying `main`.
 
 ```typescript
 import {
