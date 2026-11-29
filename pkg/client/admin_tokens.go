@@ -55,9 +55,6 @@ const (
 // non-empty PublicKey/PrivateKey credentials is enforced by the CLI and server;
 // non-loopback http:// base URLs are rejected client-side before sending headers.
 func (c *Client) AdminGenerateToken(ctx context.Context, req AdminGenerateTokenRequest) (*AdminGenerateTokenResponse, error) {
-	if err := c.rejectTxOrLayerView("admin token generation"); err != nil {
-		return nil, err
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

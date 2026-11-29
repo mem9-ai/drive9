@@ -3,7 +3,7 @@ import { Drive9Error, StatusError, checkError } from "./error.js";
 import { appendExtentImpl, isExtentLayoutMismatchError } from "./extent.js";
 import type { PatchPartURL, PatchPlan, StatResult, WriteOptions } from "./models.js";
 import { uploadPatchPart } from "./patch.js";
-import { UnsupportedInLayerViewError, assertClientTxOpen, hasActiveLayerView } from "./view.js";
+import { UnsupportedInLayerViewError, hasActiveLayerView } from "./view.js";
 
 const DEFAULT_APPEND_PART_SIZE = 8 * 1024 * 1024;
 const MAX_REWRITE_APPEND_BYTES = 8 * 1024 * 1024;
@@ -19,7 +19,6 @@ export async function appendStreamImpl(
   size: number,
   options?: WriteOptions
 ): Promise<void> {
-  assertClientTxOpen(client);
   if (hasActiveLayerView(client)) {
     throw new UnsupportedInLayerViewError("append is unsupported in layer view");
   }

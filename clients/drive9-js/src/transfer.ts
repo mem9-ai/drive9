@@ -31,7 +31,6 @@ import {
   clientFetch,
   fetchViewObjectRedirect,
   getClientViewBinding,
-  presignedFetch,
   rewriteRequestForView,
   hasActiveLayerView,
 } from "./view.js";
@@ -93,13 +92,13 @@ async function streamToUint8Array(stream: ReadableStream<Uint8Array>, size: numb
 
 async function fetchReadPlan(client: Client, path: string, range?: string) {
   const headers = client["authHeaders"]({ "X-Dat9-Extent-Read-Plan": "1", ...(range && { Range: range }) });
-  const req = rewriteRequestForView(getClientViewBinding(client), client.fsUrl(path), {
+  const fallbackUrl = rewriteRequestForView(getClientViewBinding(client), client.fsUrl(path)).url;
+  const resp = await clientFetch(client, client.fsUrl(path), {
     method: "GET",
     headers,
     redirect: "manual",
   });
-  const resp = await presignedFetch(client, req.url, req.init);
-  return { resp, sourceUrl: resp.url || req.url };
+  return { resp, sourceUrl: resp.url || fallbackUrl };
 }
 
 export async function readStreamImpl(client: Client, path: string): Promise<ReadableStream<Uint8Array>> {
@@ -566,7 +565,7 @@ async function uploadOnePart(
   if (shouldSendChecksum) {
     headers["x-amz-checksum-crc32c"] = checksum;
   }
-  const resp = await presignedFetch(client, url, {
+  const resp = await fetch(url, {
     method: "PUT",
     headers,
     body: bodyInit(data),
@@ -632,10 +631,10 @@ async function uploadOnePartV2(
   data: Uint8Array
 ): Promise<string> {
   const headers = presignedHeaders(part);
-  let resp = await presignedFetch(client, part.url, { method: "PUT", headers, body: bodyInit(data) });
+  let resp = await fetch(part.url, { method: "PUT", headers, body: bodyInit(data) });
   if (resp.status === 403) {
     const fresh = await presignOnePart(client, uploadId, part.number);
-    resp = await presignedFetch(client, fresh.url, { method: "PUT", headers: presignedHeaders(fresh), body: bodyInit(data) });
+    resp = await fetch(fresh.url, { method: "PUT", headers: presignedHeaders(fresh), body: bodyInit(data) });
   }
   await checkError(resp);
   return resp.headers.get("etag") || "";

@@ -34,11 +34,6 @@ func (c *Client) DownloadDir(remoteDir, localDir string) error {
 
 // DownloadDirCtx is the context-aware variant of DownloadDir.
 func (c *Client) DownloadDirCtx(ctx context.Context, remoteDir, localDir string) error {
-	done, err := c.enterTxOp(&ctx)
-	if err != nil {
-		return err
-	}
-	defer done()
 	// Source must exist and be a directory.
 	srcInfo, err := c.StatCtx(ctx, remoteDir)
 	if err != nil {

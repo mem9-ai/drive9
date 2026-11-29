@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"sync"
 
 	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
@@ -35,9 +34,6 @@ func (c *Client) rewriteRequestForView(req *http.Request) (*http.Request, error)
 
 	switch viewprotocol.ClassifyClientRoute(req.Method, innerEscaped, req.URL.Query()) {
 	case viewprotocol.RoutePassThrough:
-		if c.txGate != nil && innerEscaped != "/v1/status" {
-			return nil, fmt.Errorf("%w: layer and mount control routes are forbidden on a transaction client", ErrInvalidViewRequest)
-		}
 		out := req.Clone(req.Context())
 		out.Header.Del(viewprotocol.FenceHeader)
 		return out, nil
@@ -86,31 +82,6 @@ func (c *Client) doObjectLocation(ctx context.Context, sourceURL *url.URL, rawLo
 		if c.viewDownload == nil {
 			return nil, viewprotocol.ErrInvalidViewRedirect
 		}
-		if c.txGate != nil {
-			release, err := c.txGate.acquire()
-			if err != nil {
-				return nil, err
-			}
-			mergedCtx, stopCtx := c.txGate.bindContext(ctx)
-			var once sync.Once
-			finish := func() {
-				once.Do(func() {
-					stopCtx()
-					release()
-				})
-			}
-			resp, err := c.viewDownload.DoRedirectLocation(mergedCtx, sourceURL, rawLocation, hdr)
-			if err != nil {
-				finish()
-				return nil, err
-			}
-			if resp != nil && resp.Body != nil {
-				resp.Body = newTxTrackedReadCloser(mergedCtx, resp.Body, finish)
-			} else {
-				finish()
-			}
-			return resp, nil
-		}
 		return c.viewDownload.DoRedirectLocation(ctx, sourceURL, rawLocation, hdr)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawLocation, nil)
@@ -147,7 +118,7 @@ func (c *Client) doObjectTargetURL(ctx context.Context, rawObjectURL string, hdr
 			return nil, viewprotocol.ErrInvalidViewRedirect
 		}
 		if !parsed.IsAbs() {
-			return c.doObjectLocation(ctx, c.baseOrigin, rawObjectURL, hdr)
+			return c.viewDownload.DoRedirectLocation(ctx, c.baseOrigin, rawObjectURL, hdr)
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 		if err != nil {
@@ -156,7 +127,7 @@ func (c *Client) doObjectTargetURL(ctx context.Context, rawObjectURL string, hdr
 		for k, vals := range hdr {
 			req.Header[k] = append([]string(nil), vals...)
 		}
-		return c.wrapTxHTTPFunc(req, c.viewDownload.DoRedirectTarget)
+		return c.viewDownload.DoRedirectTarget(req)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawObjectURL, nil)
 	if err != nil {

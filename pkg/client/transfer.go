@@ -590,11 +590,6 @@ func (c *Client) writeStreamConditionalWithChecksumAndPreCompleteCheck(ctx conte
 // therefore cannot use the direct-PUT path, which materializes the full reader
 // into memory before sending.
 func (c *Client) WriteMultipartStreamConditional(ctx context.Context, path string, ra io.ReaderAt, size int64, progress ProgressFunc, expectedRevision int64) error {
-	done, txErr := c.enterTxOp(&ctx)
-	if txErr != nil {
-		return txErr
-	}
-	defer done()
 	if err := validateFSPath(path); err != nil {
 		return err
 	}
@@ -632,11 +627,6 @@ func (c *Client) writeStreamConditionalWithSummaryAndPreCompleteCheck(ctx contex
 }
 
 func (c *Client) writeStreamConditionalWithOptionsAndSummary(ctx context.Context, path string, r io.Reader, size int64, progress ProgressFunc, expectedRevision int64, opts writeOptions, checksumSHA256 string, preCompleteCheck func() error) (*UploadSummary, error) {
-	done, txErr := c.enterTxOp(&ctx)
-	if txErr != nil {
-		return nil, txErr
-	}
-	defer done()
 	if err := c.validateViewDescription(opts.description); err != nil {
 		return nil, err
 	}
@@ -1616,7 +1606,7 @@ func IsInsufficientStorage(err error) bool {
 // loggers far from this package. Redacting at the single source is what makes
 // every consumer safe by construction rather than by remembering to redact.
 func (c *Client) doPresigned(req *http.Request) (*http.Response, error) {
-	resp, err := c.wrapTxHTTPFunc(req, c.httpClient.Do)
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, redactPresignedTransportError(err)
 	}
@@ -1796,21 +1786,7 @@ func newMultipartAbortContext(parent context.Context, timeout time.Duration) (co
 }
 
 // ReadStream reads a file, following 302 redirects for large files.
-func (c *Client) ReadStream(ctx context.Context, path string) (rc io.ReadCloser, retErr error) {
-	var abortStream func()
-	var wrapStream func(io.ReadCloser) io.ReadCloser
-	ctx, abortStream, wrapStream, retErr = c.enterTxStreamOp(ctx)
-	if retErr != nil {
-		return nil, retErr
-	}
-	defer func() {
-		if retErr != nil || rc == nil {
-			abortStream()
-		} else {
-			rc = wrapStream(rc)
-		}
-	}()
-
+func (c *Client) ReadStream(ctx context.Context, path string) (io.ReadCloser, error) {
 	// The extent read-plan representation is opt-in on the wire: declare
 	// support on every plain read too — a classic server ignores the
 	// header, an extent server answers the plan (without it, the bytes are
@@ -1943,9 +1919,6 @@ func (c *Client) resolveReadTargetOrExtentPlan(ctx context.Context, path string)
 // If the target's presigned object URL expired, the returned error matches
 // IsPresignExpired so callers can resolve a fresh target and retry.
 func (c *Client) ReadObjectRange(ctx context.Context, target *ReadTarget, offset, length int64) (io.ReadCloser, error) {
-	if c != nil && c.txGate != nil && c.txGate.isClosed() {
-		return nil, ErrTransactionClosed
-	}
 	if target == nil || target.ObjectURL == "" {
 		return nil, fmt.Errorf("read target is required")
 	}
@@ -1969,21 +1942,7 @@ func (c *Client) downloadToFileSequential(ctx context.Context, remotePath string
 // resolves that redirect and repeats the Range request. A first-hop 200 (small
 // inline file or an old server that ignores Range) falls back to slicing the
 // full body.
-func (c *Client) ReadStreamRange(ctx context.Context, path string, offset, length int64) (rc io.ReadCloser, retErr error) {
-	var abortStream func()
-	var wrapStream func(io.ReadCloser) io.ReadCloser
-	ctx, abortStream, wrapStream, retErr = c.enterTxStreamOp(ctx)
-	if retErr != nil {
-		return nil, retErr
-	}
-	defer func() {
-		if retErr != nil || rc == nil {
-			abortStream()
-		} else {
-			rc = wrapStream(rc)
-		}
-	}()
-
+func (c *Client) ReadStreamRange(ctx context.Context, path string, offset, length int64) (io.ReadCloser, error) {
 	if offset < 0 {
 		return nil, fmt.Errorf("offset must be >= 0")
 	}
@@ -1991,8 +1950,6 @@ func (c *Client) ReadStreamRange(ctx context.Context, path string, offset, lengt
 		return nil, fmt.Errorf("length must be >= 0")
 	}
 	if length <= 0 {
-		abortStream()
-		wrapStream = func(r io.ReadCloser) io.ReadCloser { return r }
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
 	if offset > (int64(^uint64(0)>>1) - length + 1) {
@@ -2203,13 +2160,7 @@ type limitedReadCloser struct {
 	h http.Header
 }
 
-func (l *limitedReadCloser) Read(p []byte) (int, error) {
-	n, err := l.r.Read(p)
-	if err != nil {
-		_ = l.c.Close()
-	}
-	return n, err
-}
+func (l *limitedReadCloser) Read(p []byte) (int, error) { return l.r.Read(p) }
 func (l *limitedReadCloser) Close() error               { return l.c.Close() }
 
 // Header exposes the first-hop response headers (including the resource
@@ -2225,11 +2176,6 @@ func (c *Client) DownloadToFile(ctx context.Context, remotePath, localPath strin
 // DownloadToFileWithSummary downloads a remote file into a local path and
 // returns a coarse-grained summary when the large-file parallel path is used.
 func (c *Client) DownloadToFileWithSummary(ctx context.Context, remotePath, localPath string, size int64) (*DownloadSummary, error) {
-	done, err := c.enterTxOp(&ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer done()
 	out, err := os.Create(localPath)
 	if err != nil {
 		return nil, fmt.Errorf("create %s: %w", localPath, err)
@@ -2428,11 +2374,6 @@ func (c *Client) ResumeUploadWithSummary(ctx context.Context, path string, r io.
 // the resulting revision on completion, and returns coarse-grained phase
 // timings for the completed resume flow.
 func (c *Client) ResumeUploadWithSummaryAndTags(ctx context.Context, path string, r io.ReaderAt, totalSize int64, progress ProgressFunc, tags map[string]string) (*UploadSummary, error) {
-	done, err := c.enterTxOp(&ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer done()
 	// Validate before the upload query and checksum computation so a bad
 	// path fails fast without a round trip or wasted CPU.
 	if err := validateFSPath(path); err != nil {

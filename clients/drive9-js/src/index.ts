@@ -106,23 +106,15 @@ export type {
 export type { ReadPartFn, ProgressFn } from "./patch.js";
 export type { ArchiveOptions } from "./archive.js";
 export {
-  DefaultTransactionCleanupTimeoutMs,
   DefaultTransactionTTLSeconds,
-  MaxTransactionCleanupTimeoutMs,
   MaxTransactionTTLSeconds,
-  TransactionAbortedError,
   TransactionClosedError,
   TransactionOutcomeUnknownError,
   TransactionPendingIOError,
   isMergeConflict,
-  isTransactionAborted,
   isTransactionOutcomeUnknown,
 } from "./transaction.js";
-export type {
-  TransactionOptions,
-  TransactionResult,
-  TransactionStage,
-} from "./transaction.js";
+export type { Transaction, TransactionOptions } from "./transaction.js";
 export type {
   RuntimeCapabilities,
   RuntimeSandbox,

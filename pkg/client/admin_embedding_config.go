@@ -45,9 +45,6 @@ type AdminTenantEmbeddingConfigSetRequest struct {
 // AdminGetTenantEmbeddingConfig returns the effective embedding configuration
 // for one tenant.
 func (c *Client) AdminGetTenantEmbeddingConfig(ctx context.Context, query AdminTenantEmbeddingConfigGetRequest) (*AdminTenantEmbeddingConfig, error) {
-	if err := c.rejectTxOrLayerView("admin tenant embedding config"); err != nil {
-		return nil, err
-	}
 	path, err := adminTenantEmbeddingConfigPath(query.TenantID)
 	if err != nil {
 		return nil, err
@@ -62,9 +59,6 @@ func (c *Client) AdminGetTenantEmbeddingConfig(ctx context.Context, query AdminT
 
 // AdminSetTenantEmbeddingConfig replaces the embedding configuration for one tenant.
 func (c *Client) AdminSetTenantEmbeddingConfig(ctx context.Context, update AdminTenantEmbeddingConfigSetRequest) (*AdminTenantEmbeddingConfig, error) {
-	if err := c.rejectTxOrLayerView("admin tenant embedding config"); err != nil {
-		return nil, err
-	}
 	path, err := adminTenantEmbeddingConfigPath(update.TenantID)
 	if err != nil {
 		return nil, err

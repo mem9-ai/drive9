@@ -35,7 +35,6 @@ type Client struct {
 	view                  ViewBinding
 	baseOrigin            *url.URL
 	viewDownload          *viewprotocol.ViewDownloadClient
-	txGate                *transactionGate
 
 	// statusFetchMu serializes /v1/status fetches across concurrent callers
 	// so a transient warm failure can be retried but two callers never
@@ -670,9 +669,6 @@ func (c *Client) ensureTenantStatus(ctx context.Context) {
 // tenantStatus fetches and applies all status-backed Client settings as one
 // successful cache entry. Failed requests leave the cache empty and retryable.
 func (c *Client) tenantStatus(ctx context.Context) (tenantStatusResponse, error) {
-	if c.txGate != nil && c.txGate.isClosed() {
-		return tenantStatusResponse{}, ErrTransactionClosed
-	}
 	if body := c.statusBody.Load(); body != nil {
 		return *body, nil
 	}
@@ -822,7 +818,7 @@ func (c *Client) doWith(req *http.Request, hc *http.Client) (*http.Response, err
 	if c.actor != "" {
 		out.Header.Set("X-Dat9-Actor", c.actor)
 	}
-	return c.wrapTxHTTPFunc(out, hc.Do)
+	return hc.Do(out)
 }
 
 // Write uploads data to a remote path.
@@ -930,11 +926,6 @@ func (c *Client) CreateFileCreatedCtx(ctx context.Context, path string) (int64, 
 // falls back to `?create=1` with nativeExtent=false so the caller can track a
 // 0-byte placeholder and upgrade it on first write.
 func (c *Client) CreateExtentFileCreatedCtx(ctx context.Context, path string) (rev int64, resourceID string, nativeExtent bool, err error) {
-	done, err := c.enterTxOp(&ctx)
-	if err != nil {
-		return 0, "", false, err
-	}
-	defer done()
 	req, err := c.newFSRequest(ctx, http.MethodPost, path, "?create=1&layout=extent", nil)
 	if err != nil {
 		return 0, "", false, err
@@ -1019,11 +1010,6 @@ func (c *Client) HardlinkCtx(ctx context.Context, srcPath, dstPath string) error
 }
 
 func (c *Client) writeCtxConditionalFull(ctx context.Context, path string, data []byte, expectedRevision int64, tags map[string]string, description string) (int64, error) {
-	done, err := c.enterTxOp(&ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer done()
 	rev, err := c.writeCtxConditionalDirectOnly(ctx, path, data, expectedRevision, tags, description)
 	if err != nil && mayBeExtentDirectWriteRejection(err, expectedRevision) {
 		if st, statErr := c.StatCtx(ctx, path); statErr == nil && st != nil && !st.IsDir && st.ContentLayout == ContentLayoutExtent {
@@ -1146,11 +1132,6 @@ func (c *Client) ListCtx(ctx context.Context, path string) ([]FileInfo, error) {
 
 // ListWithOptionsCtx returns a directory listing with optional response bounds.
 func (c *Client) ListWithOptionsCtx(ctx context.Context, path string, opts ListOptions) (ListResult, error) {
-	done, err := c.enterTxOp(&ctx)
-	if err != nil {
-		return ListResult{}, err
-	}
-	defer done()
 	var (
 		allEntries []FileInfo
 		totalBytes int64
@@ -1566,11 +1547,6 @@ func (c *Client) StatMetadataCompat(path string) (*StatMetadataResult, error) {
 // support, and falls back to HEAD stat when ?stat=1 is unsupported by older
 // servers.
 func (c *Client) StatMetadataCompatCtx(ctx context.Context, path string) (*StatMetadataResult, error) {
-	done, err := c.enterTxOp(&ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer done()
 	out, err := c.StatMetadataCtx(ctx, path)
 	if err == nil {
 		// Older servers omit storage_type/content_layout from GET ?stat=1 while
@@ -1737,11 +1713,6 @@ func removeAllRetryDelay(retryAfter string, backoff time.Duration) time.Duration
 }
 
 func (c *Client) deleteCtx(ctx context.Context, path string, recursive bool, kind string) error {
-	done, err := c.enterTxOp(&ctx)
-	if err != nil {
-		return err
-	}
-	defer done()
 	// Use an explicit value to avoid intermediaries dropping bare "?recursive".
 	var rawQuery string
 	if recursive {

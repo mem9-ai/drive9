@@ -288,50 +288,41 @@ provides `onDisconnected(err)` and `onCurrent(seq)` callbacks.
 | Renew exclusive mount lease | `await client.renewLayerMount(layerId, request)` |
 | Unbind mount lease | `await client.unbindLayerMount(layerId, request)` |
 | Bind client to Layer view | `const viewClient = client.withView({ layerId, fence? })` |
-| Managed atomic publish | `const res = await client.transaction(async tx => { ... }, options?)` |
+| Stage and publish multiple files | `const value = await client.transaction(async tx => { ... }, options?)` |
 
-#### Managed Layer transactions (`client.transaction`)
+#### Atomic multi-file staging (`client.transaction`)
 
-`client.transaction(fn, options?)` creates a finite-TTL CoW Layer (`ttlSeconds` defaults to `300`, range `1..3600`), runs `fn(tx)` once against an isolated view handle, verifies all operations on `tx` have settled, and publishes the staged delta to `main` in one atomic `POST /v1/layers/{id}/merge` server transaction:
+Use `client.transaction(fn, options?)` to prepare multiple file and directory changes on an isolated view (`tx`) and publish them together when `fn` resolves. If `fn` throws, staged changes are discarded without modifying `main`.
 
 ```typescript
 import {
   Client,
   isMergeConflict,
-  isTransactionAborted,
   isTransactionOutcomeUnknown,
 } from "drive9";
 
 const client = Client.defaultClient();
 try {
-  const res = await client.transaction(
-    async (tx) => {
-      await tx.mkdir("/workspace/release");
-      await tx.write("/workspace/release/manifest.json", new TextEncoder().encode('{"v":2}'));
-      await tx.write("/workspace/release/README.md", new TextEncoder().encode("# v2\n"));
-      return "published";
-    },
-    { baseRootPath: "/workspace", ttlSeconds: 300 }
-  );
-  console.log(res.value, res.appliedPaths);
+  const version = await client.transaction(async (tx) => {
+    await tx.mkdir("/workspace/release");
+    await tx.write("/workspace/release/manifest.json", new TextEncoder().encode('{"v":2}'));
+    await tx.write("/workspace/release/README.md", new TextEncoder().encode("# v2\n"));
+    return "v2";
+  });
+  console.log(version);
 } catch (err) {
-  if (isTransactionOutcomeUnknown(err)) {
-    // Merge was dispatched and hit a timeout/5xx/network split; inspect /workspace or err.layerId before retrying.
-  } else if (isMergeConflict(err)) {
-    // Concurrent main write conflicted with the staged write set (409 MERGE_CONFLICT).
-  } else if (isTransactionAborted(err)) {
-    // Definite pre-commit abort; deleteLayer cleanup was requested unless keepOnConflict preserved it.
+  if (isMergeConflict(err)) {
+    // Another writer modified one of the staged paths on main (409 MERGE_CONFLICT).
+  } else if (isTransactionOutcomeUnknown(err)) {
+    // Merge failed after dispatch (timeout, 5xx, or dropped socket). Check /workspace/release before retrying.
   }
   throw err;
 }
 ```
 
-Important runtime trade-offs:
-- **Cost model**: Creating and unpinning a Layer locks all 256 `main` gate shards for the tenant, and while any Layer is active, concurrent `main` writes incur Sidecar CoW Undo pre-image archiving. Do not wrap high-frequency single-file writes or slow external waits (LLM calls, human prompts) inside `transaction`; compute payloads outside, then stage and publish quickly.
-- **Isolation (`Write-Set Snapshot Isolation`)**: `tx` reads a pinned `main` snapshot overlaid with its own staged writes. `mergeLayer` validates 3-way dentry/inode predicates only on modified paths and required parent directories (`409 MERGE_CONFLICT`), not on read-only paths (write skew is possible).
-- **Supported vs. unsupported operations**: `tx` supports view-rewritten FS CRUD, metadata tags, batch stat/read-small/write, uploads, streams, and archives within server merge budgets (`<= 2,048` paths, `<= 48 MiB`). `grep`, `find`, `append`, `appendStream`, `sql`, `exec`, `watchEvents`, file `description`, and Vault/Git/Journal/Token routes fail with `501 UNSUPPORTED_IN_LAYER_VIEW`. When the server has `DRIVE9_ENABLE_LAYER_CREATE=false` (default), `transaction` fails before running `fn` with `503 LAYER_CREATE_DISABLED`.
-- **Cooperative scope & `batchWrite`**: `fn` runs at most once; external side effects or writes made through an outer `main` `Client` are not rolled back. `tx.batchWrite(...)` resolves even when individual items fail (`item.status >= 400`); inspect per-item statuses and throw inside `fn` when all-or-nothing batch staging is required.
-- **TTL & cleanup horizon**: `ttlSeconds` sets a crash-safety expiry lease reclaimed asynchronously by server maintenance. `cleanupError === undefined` confirms the server accepted `DELETE /v1/layers/{id}` (or answered `404 LAYER_NOT_FOUND`). Under `keepOnConflict: true` or `TransactionOutcomeUnknownError`, the Layer remains bounded by `ttlSeconds`.
+- Await every `tx` call before returning from `fn`. Returning while an operation is still running aborts with `TransactionPendingIOError`.
+- `tx.batchWrite` reports per-item failures on each `BatchWriteResult` (`item.status >= 400`). Check each item and throw inside `fn` when every item must succeed.
+- Prepare payloads outside `client.transaction` instead of holding it open across slow external calls. For streaming uploads, mount leases, or keeping conflicted Layers alive for inspection, use `createLayer`, `withView`, and `mergeLayer` directly.
 
 ### Git workspaces
 

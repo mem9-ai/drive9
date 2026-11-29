@@ -17,7 +17,6 @@ import {
   clientFetch,
   fetchViewObjectTargetUrl,
   hasActiveLayerView,
-  presignedFetch,
 } from "./view.js";
 
 export const ExtentChunkSize = 64 * 1024 * 1024;
@@ -551,7 +550,7 @@ export async function commitExtentPatchImpl(
   let plan = await initiateExtentPatchImpl(client, path, newSize, dirty, expectedRevision, expectedResourceId);
   for (let attempt = 0; ; attempt++) {
     try {
-      await putExtentPlanBlocks(client, plan, dirty, blocks);
+      await putExtentPlanBlocks(plan, dirty, blocks);
       break;
     } catch (err) {
       await abortUploadV2BestEffort(client, plan.upload_id);
@@ -573,7 +572,6 @@ export async function commitExtentPatchImpl(
 }
 
 async function putExtentPlanBlocks(
-  client: Client,
   plan: ExtentWritePlan,
   dirty: ExtentDirtyBlock[],
   blocks: ExtentBlockWrite[]
@@ -602,7 +600,7 @@ async function putExtentPlanBlocks(
     jobs.map(async (job) => {
       await sem.acquire();
       try {
-        await putExtentBlock(job.url, job.headers, job.data, client);
+        await putExtentBlock(job.url, job.headers, job.data);
       } finally {
         sem.release();
       }
@@ -621,8 +619,7 @@ function findExtentPlanBlock(plan: ExtentWritePlan, d: ExtentDirtyBlock): Extent
 export async function putExtentBlock(
   url: string,
   prescribedHeaders: Record<string, unknown> | undefined,
-  data: Uint8Array,
-  client?: { readonly baseUrl: string }
+  data: Uint8Array
 ): Promise<string> {
   const headers: Record<string, string> = {};
   let hasHeaders = false;
@@ -637,7 +634,7 @@ export async function putExtentBlock(
   if (!hasHeaders) {
     headers["x-amz-checksum-sha256"] = sha256Base64(data);
   }
-  const resp = await presignedFetch(client, url, {
+  const resp = await fetch(url, {
     method: "PUT",
     headers,
     body: bodyInit(data),
@@ -866,7 +863,7 @@ export async function uploadExtentSequentialImpl(
         await sem.acquire();
         try {
           try {
-            await putExtentBlock(part.url, part.headers, item.slice, client);
+            await putExtentBlock(part.url, part.headers, item.slice);
             uploadedParts++;
           } catch (err) {
             if (!(err instanceof StatusError && isExtentBlockConflictStatus(err.statusCode))) {
@@ -876,7 +873,7 @@ export async function uploadExtentSequentialImpl(
               { number: item.number, checksum: item.checksum },
             ]);
             if (!fresh.skip_upload) {
-              await putExtentBlock(fresh.url, fresh.headers, item.slice, client);
+              await putExtentBlock(fresh.url, fresh.headers, item.slice);
               uploadedParts++;
             }
           }

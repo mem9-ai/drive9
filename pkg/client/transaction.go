@@ -15,101 +15,43 @@ import (
 )
 
 const (
-	// DefaultTransactionTTLSeconds is the default crash-safety expiry (5m)
-	// applied to Layers created by Client.Transaction when TTLSeconds == 0.
+	// DefaultTransactionTTLSeconds is the default server lease (5m) applied to
+	// staging Layers created by Client.Transaction when TTLSeconds is 0.
 	DefaultTransactionTTLSeconds int64 = 300
-	// MaxTransactionTTLSeconds caps TransactionOptions.TTLSeconds (1h) so a
-	// managed transaction never holds a multi-hour snapshot pin on main.
+	// MaxTransactionTTLSeconds bounds TransactionOptions.TTLSeconds (1h) so a
+	// managed transaction never pins a main snapshot indefinitely.
 	MaxTransactionTTLSeconds int64 = 3600
-	// DefaultTransactionCleanupTimeout bounds best-effort DeleteLayer cleanup
-	// after an abort or panic when CleanupTimeout == 0.
-	DefaultTransactionCleanupTimeout time.Duration = 15 * time.Second
-	// MaxTransactionCleanupTimeout caps TransactionOptions.CleanupTimeout.
-	MaxTransactionCleanupTimeout time.Duration = 300 * time.Second
 
-	maxTransactionControlBodyBytes int64 = 1 << 20
-)
-
-// TransactionStage identifies the lifecycle phase where a managed transaction
-// aborted before committing to main.
-type TransactionStage string
-
-const (
-	TransactionStageCallback TransactionStage = "callback"
-	TransactionStageInflight TransactionStage = "inflight"
-	TransactionStageMerge    TransactionStage = "merge"
+	defaultTransactionCleanupTimeout = 15 * time.Second
+	maxTransactionControlBodyBytes   = 1 << 20
 )
 
 var (
 	// ErrNestedTransactionUnsupported is returned when Transaction is called on
-	// an already view-bound or transaction-scoped Client.
+	// a view-bound Client.
 	ErrNestedTransactionUnsupported = errors.New("nested layer transactions are not supported; call Transaction on a main-bound client")
-	// ErrTransactionClosed is returned when an operation is attempted on a
-	// transaction Client after its callback scope has ended.
-	ErrTransactionClosed = errors.New("transaction client is closed")
-	// ErrTransactionPendingIO is returned as TransactionAbortedError.Cause when
-	// the callback returns nil while background operations, StreamWriters, or
-	// unread response streams are still open on tx.
+	// ErrTransactionClosed is returned when a Tx method is called after its
+	// Transaction callback has returned.
+	ErrTransactionClosed = errors.New("transaction is closed")
+	// ErrTransactionPendingIO is returned when the Transaction callback returns
+	// nil while one or more Tx operations are still in flight.
 	ErrTransactionPendingIO = errors.New("transaction callback returned with in-flight operations on tx")
-	// ErrUnsupportedInLayerView aliases viewprotocol.ErrUnsupportedInLayerView
-	// so SDK callers can match unsupported Layer/Transaction routes via errors.Is.
-	ErrUnsupportedInLayerView = viewprotocol.ErrUnsupportedInLayerView
 )
 
-// TransactionOptions configures a managed atomic multi-file staging + publish
-// scope executed via Client.Transaction.
+// TransactionOptions configures optional Layer metadata and lease duration for
+// Client.TransactionWithOptions.
 type TransactionOptions struct {
-	BaseRootPath   string
-	Name           string
-	Tags           map[string]string
-	ActorID        string
-	TTLSeconds     int64                           // 0 => DefaultTransactionTTLSeconds (300); must be in 1..3600
-	KeepOnConflict bool                            // preserve Layer (skip DeleteLayer) on 409 MERGE_CONFLICT
-	CleanupTimeout time.Duration                   // 0 => 15s; must be in (0, 300s]
-	OnCleanupError func(layerID string, err error) // invoked whenever best-effort DeleteLayer fails (including panic path)
+	BaseRootPath string
+	Name         string
+	Tags         map[string]string
+	ActorID      string
+	TTLSeconds   int64 // 0 defaults to DefaultTransactionTTLSeconds (300); valid range is 1..3600
 }
 
-// TransactionAbortedError reports that a managed Transaction definitely did NOT
-// publish its staged Layer to main.
-type TransactionAbortedError struct {
-	LayerID    string
-	Stage      TransactionStage
-	Preserved  bool
-	Cause      error
-	CleanupErr error
-}
-
-func (e *TransactionAbortedError) Error() string {
-	if e == nil {
-		return "<nil>"
-	}
-	msg := fmt.Sprintf("transaction %s aborted at %s: %v", e.LayerID, e.Stage, e.Cause)
-	if e.Preserved {
-		msg += " (layer preserved on conflict)"
-	}
-	if e.CleanupErr != nil {
-		msg += fmt.Sprintf(" (cleanup failed: %v)", e.CleanupErr)
-	}
-	return msg
-}
-
-func (e *TransactionAbortedError) Unwrap() []error {
-	if e == nil {
-		return nil
-	}
-	if e.CleanupErr != nil {
-		return []error{e.Cause, e.CleanupErr}
-	}
-	if e.Cause != nil {
-		return []error{e.Cause}
-	}
-	return nil
-}
-
-// TransactionOutcomeUnknownError reports that MergeLayer was dispatched to the
-// server and encountered an ambiguous transport, timeout, redirect, 5xx, or
-// malformed response outcome. The Layer may or may not have merged into main.
-// Transaction never calls DeleteLayer or retries fn/MergeLayer in this state.
+// TransactionOutcomeUnknownError reports that MergeLayer was sent to the server
+// and failed with an ambiguous transport, timeout, redirect, 5xx, or malformed
+// response outcome. The staged changes may or may not have published to main;
+// callers must reconcile state before retrying non-idempotent work.
 type TransactionOutcomeUnknownError struct {
 	LayerID string
 	Cause   error
@@ -135,81 +77,250 @@ func IsTransactionOutcomeUnknown(err error) bool {
 	return errors.As(err, &target)
 }
 
-// IsTransactionAborted reports whether err wraps a TransactionAbortedError.
-func IsTransactionAborted(err error) bool {
-	var target *TransactionAbortedError
-	return errors.As(err, &target)
-}
-
-// IsMergeConflict reports whether err wraps a 409 MERGE_CONFLICT StatusError.
+// IsMergeConflict reports whether err wraps an HTTP 409 MERGE_CONFLICT StatusError.
 func IsMergeConflict(err error) bool {
 	var se *StatusError
 	return errors.As(err, &se) && se.StatusCode == http.StatusConflict && se.Code == "MERGE_CONFLICT"
 }
 
-// Transaction executes fn once against an isolated, temporary CoW Layer view
-// (tx) and publishes all staged mutations to main in one atomic server
-// MergeLayer transaction when fn returns nil.
+// Tx provides isolated file and directory operations inside Client.Transaction.
+// Staged mutations become visible on main together when the callback returns nil,
+// or are discarded when the callback returns an error or panics.
+type Tx struct {
+	client   *Client
+	layerID  string
+	ctx      context.Context
+	cancel   context.CancelFunc
+	mu       sync.Mutex
+	inflight int
+	closed   bool
+}
+
+// LayerID returns the server-assigned staging Layer ID for diagnostics.
+func (tx *Tx) LayerID() string {
+	if tx == nil {
+		return ""
+	}
+	return tx.layerID
+}
+
+func (tx *Tx) enterOp(callCtx context.Context) (context.Context, func(), error) {
+	if tx == nil {
+		return nil, nil, ErrTransactionClosed
+	}
+	if callCtx == nil {
+		return nil, nil, fmt.Errorf("%w: nil context", ErrInvalidViewRequest)
+	}
+	if err := callCtx.Err(); err != nil {
+		return nil, nil, err
+	}
+	tx.mu.Lock()
+	if tx.closed {
+		tx.mu.Unlock()
+		return nil, nil, ErrTransactionClosed
+	}
+	if err := tx.ctx.Err(); err != nil {
+		tx.mu.Unlock()
+		return nil, nil, err
+	}
+	tx.inflight++
+	tx.mu.Unlock()
+
+	opCtx, cancelOp := context.WithCancel(callCtx)
+	stopLink := context.AfterFunc(tx.ctx, cancelOp)
+	var once sync.Once
+	done := func() {
+		once.Do(func() {
+			stopLink()
+			cancelOp()
+			tx.mu.Lock()
+			tx.inflight--
+			tx.mu.Unlock()
+		})
+	}
+	return opCtx, done, nil
+}
+
+func (tx *Tx) seal() int {
+	tx.mu.Lock()
+	tx.closed = true
+	pending := tx.inflight
+	tx.mu.Unlock()
+	tx.cancel()
+	return pending
+}
+
+func withTxOp[T any](tx *Tx, ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
+	var zero T
+	opCtx, done, err := tx.enterOp(ctx)
+	if err != nil {
+		return zero, err
+	}
+	defer done()
+	return fn(opCtx)
+}
+
+func execTxOp(tx *Tx, ctx context.Context, fn func(context.Context) error) error {
+	opCtx, done, err := tx.enterOp(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
+	return fn(opCtx)
+}
+
+func (tx *Tx) Read(ctx context.Context, path string) ([]byte, error) {
+	return withTxOp(tx, ctx, func(opCtx context.Context) ([]byte, error) { return tx.client.ReadCtx(opCtx, path) })
+}
+
+func (tx *Tx) ReadAt(ctx context.Context, path string, offset, length int64) ([]byte, error) {
+	return withTxOp(tx, ctx, func(opCtx context.Context) ([]byte, error) {
+		return tx.client.ReadAtCtx(opCtx, path, offset, length)
+	})
+}
+
+func (tx *Tx) Write(ctx context.Context, path string, data []byte) error {
+	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.WriteCtx(opCtx, path, data) })
+}
+
+func (tx *Tx) WriteConditional(ctx context.Context, path string, data []byte, expectedRevision int64) (int64, error) {
+	return withTxOp(tx, ctx, func(opCtx context.Context) (int64, error) {
+		return tx.client.WriteCtxConditionalWithRevision(opCtx, path, data, expectedRevision)
+	})
+}
+
+func (tx *Tx) WriteWithTags(ctx context.Context, path string, data []byte, expectedRevision int64, tags map[string]string) error {
+	return execTxOp(tx, ctx, func(opCtx context.Context) error {
+		return tx.client.WriteCtxConditionalWithTags(opCtx, path, data, expectedRevision, tags)
+	})
+}
+
+func (tx *Tx) CreateFile(ctx context.Context, path string) (int64, error) {
+	return withTxOp(tx, ctx, func(opCtx context.Context) (int64, error) { return tx.client.CreateFileCtx(opCtx, path) })
+}
+
+func (tx *Tx) Stat(ctx context.Context, path string) (*StatResult, error) {
+	return withTxOp(tx, ctx, func(opCtx context.Context) (*StatResult, error) { return tx.client.StatCtx(opCtx, path) })
+}
+
+func (tx *Tx) StatMetadata(ctx context.Context, path string) (*StatMetadataResult, error) {
+	return withTxOp(tx, ctx, func(opCtx context.Context) (*StatMetadataResult, error) {
+		return tx.client.StatMetadataCtx(opCtx, path)
+	})
+}
+
+func (tx *Tx) List(ctx context.Context, path string) ([]FileInfo, error) {
+	return withTxOp(tx, ctx, func(opCtx context.Context) ([]FileInfo, error) { return tx.client.ListCtx(opCtx, path) })
+}
+
+func (tx *Tx) Mkdir(ctx context.Context, path string) error {
+	return tx.MkdirMode(ctx, path, 0o755)
+}
+
+func (tx *Tx) MkdirMode(ctx context.Context, path string, mode uint32) error {
+	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.MkdirCtx(opCtx, path, mode) })
+}
+
+func (tx *Tx) Rename(ctx context.Context, oldPath, newPath string) error {
+	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.RenameCtx(opCtx, oldPath, newPath) })
+}
+
+func (tx *Tx) Copy(ctx context.Context, srcPath, dstPath string) error {
+	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.CopyCtx(opCtx, srcPath, dstPath) })
+}
+
+func (tx *Tx) Symlink(ctx context.Context, target, linkPath string) error {
+	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.SymlinkCtx(opCtx, target, linkPath) })
+}
+
+func (tx *Tx) Hardlink(ctx context.Context, srcPath, dstPath string) error {
+	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.HardlinkCtx(opCtx, srcPath, dstPath) })
+}
+
+func (tx *Tx) Chmod(ctx context.Context, path string, mode uint32) error {
+	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.ChmodCtx(opCtx, path, mode) })
+}
+
+func (tx *Tx) Delete(ctx context.Context, path string) error {
+	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.DeleteCtx(opCtx, path) })
+}
+
+func (tx *Tx) DeleteFile(ctx context.Context, path string) error {
+	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.DeleteFileCtx(opCtx, path) })
+}
+
+func (tx *Tx) DeleteDir(ctx context.Context, path string) error {
+	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.DeleteDirCtx(opCtx, path) })
+}
+
+func (tx *Tx) RemoveAll(ctx context.Context, path string) error {
+	return execTxOp(tx, ctx, func(opCtx context.Context) error { return tx.client.RemoveAllCtx(opCtx, path) })
+}
+
+func (tx *Tx) BatchStat(ctx context.Context, paths []string) ([]BatchStatResult, error) {
+	return withTxOp(tx, ctx, func(opCtx context.Context) ([]BatchStatResult, error) {
+		return tx.client.BatchStatCtx(opCtx, paths)
+	})
+}
+
+func (tx *Tx) BatchReadSmall(ctx context.Context, paths []string, maxBytes int64) ([]BatchReadSmallResult, error) {
+	return withTxOp(tx, ctx, func(opCtx context.Context) ([]BatchReadSmallResult, error) {
+		return tx.client.BatchReadSmallCtx(opCtx, paths, maxBytes)
+	})
+}
+
+// BatchWrite writes up to MaxLayerViewBatchWriteItems small files in one call.
+// Per-item failures are reported on each BatchWriteResult; check r.OK() and
+// return an error from fn if all-or-nothing batch semantics are required.
+func (tx *Tx) BatchWrite(ctx context.Context, items []BatchWriteItem) ([]BatchWriteResult, error) {
+	return withTxOp(tx, ctx, func(opCtx context.Context) ([]BatchWriteResult, error) {
+		return tx.client.BatchWriteCtx(opCtx, items)
+	})
+}
+
+// Transaction stages file and directory changes on an isolated view and
+// publishes them together to main when fn returns nil. If fn returns an error
+// or panics, staged changes are discarded without modifying main.
 //
-// Important runtime properties and trade-offs:
-//   - Cost model: Creating and unpinning a Layer locks all 256 main gate shards
-//     for the tenant, and while any Layer is active, concurrent main writes pay
-//     Sidecar CoW Undo pre-image archiving. Do NOT wrap high-frequency single-file
-//     writes or slow external waits (LLM calls, human prompts) inside Transaction;
-//     compute payloads first, then stage and publish quickly.
-//   - Isolation: Write-Set Snapshot Isolation (NOT Serializable). tx reads a
-//     pinned main snapshot overlaid with its own staged writes; MergeLayer
-//     validates 3-way dentry/inode predicates on modified paths and required
-//     parent directories (409 MERGE_CONFLICT), not on read-only paths.
-//   - Supported operations: View-rewritten FS CRUD/metadata/batch/upload/stream/
-//     archive operations (within server merge budgets: <= 2,048 paths, <= 48 MiB).
-//     Grep, Find, Append, AppendLog, SQL, Exec, WatchEvents, file descriptions,
-//     and Vault/Git/Journal/Admin routes fail with ErrUnsupportedInLayerView.
-//   - BatchWrite note: BatchWriteCtx returns nil top-level error even when
-//     per-item results fail (!r.OK()); check each BatchWriteResult.OK() inside
-//     fn and return an error if all-or-nothing batch semantics are required.
-//   - Post-failure horizon: TTLSeconds sets a server crash-safety expiry lease
-//     (reclaimed asynchronously). CleanupErr == nil confirms the server accepted
-//     deletion (or reported 404 LAYER_NOT_FOUND). Under KeepOnConflict or
-//     TransactionOutcomeUnknownError, the Layer remains bounded by TTLSeconds.
-func (c *Client) Transaction(
+// Avoid holding a Transaction open across slow external calls. On error, use
+// IsMergeConflict to detect concurrent write conflicts on modified paths, and
+// IsTransactionOutcomeUnknown to detect ambiguous commit failures that must not
+// be retried blindly.
+func (c *Client) Transaction(ctx context.Context, fn func(ctx context.Context, tx *Tx) error) error {
+	return c.TransactionWithOptions(ctx, TransactionOptions{}, fn)
+}
+
+// TransactionWithOptions runs Transaction with custom Layer metadata or TTLSeconds.
+func (c *Client) TransactionWithOptions(
 	ctx context.Context,
 	opts TransactionOptions,
-	fn func(ctx context.Context, tx *Client) error,
-) (*LayerMergeResult, error) {
+	fn func(ctx context.Context, tx *Tx) error,
+) error {
 	if c == nil {
-		return nil, fmt.Errorf("%w: nil client", ErrInvalidViewRequest)
+		return fmt.Errorf("%w: nil client", ErrInvalidViewRequest)
 	}
 	if ctx == nil {
-		return nil, fmt.Errorf("%w: nil context", ErrInvalidViewRequest)
+		return fmt.Errorf("%w: nil context", ErrInvalidViewRequest)
 	}
 	if fn == nil {
-		return nil, fmt.Errorf("%w: nil transaction callback", ErrInvalidViewRequest)
+		return fmt.Errorf("%w: nil transaction callback", ErrInvalidViewRequest)
 	}
-	if c.view.LayerID != "" || c.txGate != nil {
-		return nil, ErrNestedTransactionUnsupported
+	if c.view.LayerID != "" {
+		return ErrNestedTransactionUnsupported
 	}
-	origin, err := parseCanonicalBaseOrigin(c.baseURL)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidViewRequest, err)
+	if _, err := parseCanonicalBaseOrigin(c.baseURL); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidViewRequest, err)
 	}
 
 	ttlSeconds := opts.TTLSeconds
 	if ttlSeconds == 0 {
 		ttlSeconds = DefaultTransactionTTLSeconds
 	} else if ttlSeconds < 1 || ttlSeconds > MaxTransactionTTLSeconds {
-		return nil, fmt.Errorf("%w: ttl_seconds %d must be between 1 and %d", ErrInvalidViewRequest, opts.TTLSeconds, MaxTransactionTTLSeconds)
-	}
-
-	cleanupTimeout := opts.CleanupTimeout
-	if cleanupTimeout == 0 {
-		cleanupTimeout = DefaultTransactionCleanupTimeout
-	} else if cleanupTimeout < 0 || cleanupTimeout > MaxTransactionCleanupTimeout {
-		return nil, fmt.Errorf("%w: cleanup timeout %s must be in (0, %s]", ErrInvalidViewRequest, opts.CleanupTimeout, MaxTransactionCleanupTimeout)
+		return fmt.Errorf("%w: ttl_seconds %d must be between 1 and %d", ErrInvalidViewRequest, opts.TTLSeconds, MaxTransactionTTLSeconds)
 	}
 
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 
 	layer, err := c.createTransactionLayer(ctx, LayerCreateRequest{
@@ -220,93 +331,52 @@ func (c *Client) Transaction(
 		TTLSeconds:   ttlSeconds,
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	gate := newTransactionGate(ctx)
-	var plainTransport *http.Transport
-	if c.httpClient != nil {
-		plainTransport, _ = c.httpClient.Transport.(*http.Transport)
+	viewClient, err := c.WithView(ViewBinding{LayerID: layer.LayerID})
+	if err != nil {
+		return joinCleanupError(err, layer.LayerID, c.cleanupTransactionLayer(layer.LayerID))
 	}
-	tx := c.cloneShallow()
-	tx.view = ViewBinding{LayerID: layer.LayerID}
-	tx.baseOrigin = origin
-	tx.viewDownload = viewprotocol.NewViewDownloadHTTPClientWithOrigin(c.httpClient, origin, plainTransport)
-	tx.txGate = gate
 
-	runCleanup := func() error {
-		cErr := c.cleanupTransactionLayer(layer.LayerID, cleanupTimeout)
-		if cErr != nil && opts.OnCleanupError != nil {
-			var hookErr error
-			func() {
-				defer func() {
-					if hp := recover(); hp != nil {
-						hookErr = fmt.Errorf("on_cleanup_error hook panicked: %v", hp)
-					}
-				}()
-				opts.OnCleanupError(layer.LayerID, cErr)
-			}()
-			if hookErr != nil {
-				return errors.Join(cErr, hookErr)
-			}
+	txCtx, txCancel := context.WithCancel(ctx)
+	tx := &Tx{
+		client:  viewClient,
+		layerID: layer.LayerID,
+		ctx:     txCtx,
+		cancel:  txCancel,
+	}
+
+	normalReturn := false
+	defer func() {
+		if !normalReturn {
+			_ = tx.seal()
+			_ = c.cleanupTransactionLayer(layer.LayerID)
 		}
-		return cErr
-	}
-
-	panicked := true
-	var panicVal any
-	var cbErr error
-	func() {
-		defer func() {
-			if panicked {
-				panicVal = recover()
-			}
-		}()
-		cbErr = fn(gate.txCtx, tx)
-		panicked = false
 	}()
 
-	if panicked {
-		_ = gate.seal()
-		_ = runCleanup()
-		panic(panicVal)
-	}
+	cbErr := fn(txCtx, tx)
+	normalReturn = true
 
+	pending := tx.seal()
 	if cbErr != nil {
-		_ = gate.seal()
-		cErr := runCleanup()
-		return nil, &TransactionAbortedError{
-			LayerID:    layer.LayerID,
-			Stage:      TransactionStageCallback,
-			Preserved:  false,
-			Cause:      cbErr,
-			CleanupErr: cErr,
-		}
+		return joinCleanupError(cbErr, layer.LayerID, c.cleanupTransactionLayer(layer.LayerID))
 	}
-
-	if rem := gate.seal(); rem > 0 {
-		cErr := runCleanup()
-		return nil, &TransactionAbortedError{
-			LayerID:    layer.LayerID,
-			Stage:      TransactionStageInflight,
-			Preserved:  false,
-			Cause:      ErrTransactionPendingIO,
-			CleanupErr: cErr,
-		}
+	if pending > 0 {
+		return joinCleanupError(ErrTransactionPendingIO, layer.LayerID, c.cleanupTransactionLayer(layer.LayerID))
 	}
-
 	if err := ctx.Err(); err != nil {
-		cErr := runCleanup()
-		return nil, &TransactionAbortedError{
-			LayerID:    layer.LayerID,
-			Stage:      TransactionStageMerge,
-			Preserved:  false,
-			Cause:      err,
-			CleanupErr: cErr,
-		}
+		return joinCleanupError(err, layer.LayerID, c.cleanupTransactionLayer(layer.LayerID))
 	}
 
-	return c.mergeTransactionLayer(ctx, layer.LayerID, opts.KeepOnConflict, runCleanup)
+	return c.mergeTransactionLayer(ctx, layer.LayerID)
+}
+
+func joinCleanupError(cause error, layerID string, cleanupErr error) error {
+	if cleanupErr == nil {
+		return cause
+	}
+	return errors.Join(cause, fmt.Errorf("cleanup layer %s: %w", layerID, cleanupErr))
 }
 
 func (c *Client) createTransactionLayer(ctx context.Context, req LayerCreateRequest) (*LayerInfo, error) {
@@ -325,7 +395,11 @@ func (c *Client) createTransactionLayer(ctx context.Context, req LayerCreateRequ
 	}
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode >= 400 {
-			return nil, readStatusError(resp)
+			body, readErr := readBoundedControlBody(resp.Body)
+			if readErr != nil {
+				return nil, &StatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("HTTP %d (body read error: %v)", resp.StatusCode, readErr)}
+			}
+			return nil, statusErrorFromBytes(resp.StatusCode, body)
 		}
 		return nil, fmt.Errorf("create layer: unexpected HTTP status %d", resp.StatusCode)
 	}
@@ -343,22 +417,24 @@ func (c *Client) createTransactionLayer(ctx context.Context, req LayerCreateRequ
 	return &out, nil
 }
 
-func (c *Client) mergeTransactionLayer(
-	ctx context.Context,
-	layerID string,
-	keepOnConflict bool,
-	runCleanup func() error,
-) (*LayerMergeResult, error) {
+func (c *Client) mergeTransactionLayer(ctx context.Context, layerID string) error {
 	resp, err := c.doControlNoRedirect(ctx, http.MethodPost, "/v1/layers/"+layerID+"/merge", []byte("{}"))
 	if err != nil {
-		return nil, &TransactionOutcomeUnknownError{LayerID: layerID, Cause: err}
+		return &TransactionOutcomeUnknownError{LayerID: layerID, Cause: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return &TransactionOutcomeUnknownError{
+			LayerID: layerID,
+			Cause:   fmt.Errorf("merge layer: unexpected HTTP redirect %d", resp.StatusCode),
+		}
+	}
 
 	body, readErr := readBoundedControlBody(resp.Body)
 	if resp.StatusCode == http.StatusOK {
 		if readErr != nil {
-			return nil, &TransactionOutcomeUnknownError{
+			return &TransactionOutcomeUnknownError{
 				LayerID: layerID,
 				Cause:   fmt.Errorf("merge layer HTTP 200 body read failed: %w", readErr),
 			}
@@ -369,7 +445,7 @@ func (c *Client) mergeTransactionLayer(
 			AppliedPaths *int    `json:"applied_paths"`
 		}
 		if err := decodeSingleJSONBytes(body, &wire); err != nil {
-			return nil, &TransactionOutcomeUnknownError{
+			return &TransactionOutcomeUnknownError{
 				LayerID: layerID,
 				Cause:   fmt.Errorf("merge layer HTTP 200 invalid JSON: %w", err),
 			}
@@ -377,73 +453,35 @@ func (c *Client) mergeTransactionLayer(
 		if wire.LayerID == nil || *wire.LayerID != layerID ||
 			wire.Status == nil || *wire.Status != "merged" ||
 			wire.AppliedPaths == nil || *wire.AppliedPaths < 0 {
-			return nil, &TransactionOutcomeUnknownError{
+			return &TransactionOutcomeUnknownError{
 				LayerID: layerID,
 				Cause:   fmt.Errorf("merge layer HTTP 200 unexpected payload: %s", string(body)),
 			}
 		}
-		return &LayerMergeResult{
-			LayerID:      *wire.LayerID,
-			Status:       *wire.Status,
-			AppliedPaths: *wire.AppliedPaths,
-		}, nil
-	}
-
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return nil, &TransactionOutcomeUnknownError{
-			LayerID: layerID,
-			Cause:   fmt.Errorf("merge layer: unexpected HTTP redirect %d", resp.StatusCode),
-		}
+		return nil
 	}
 
 	if readErr != nil {
-		// Truncated/unreadable error body: only statuses that are unconditionally
-		// pre-commit definite rejections without inspecting body.code stay in Bucket B.
 		if isUnconditionalPreCommitStatus(resp.StatusCode) {
 			se := &StatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("HTTP %d (body read error: %v)", resp.StatusCode, readErr)}
-			cErr := runCleanup()
-			return nil, &TransactionAbortedError{
-				LayerID:    layerID,
-				Stage:      TransactionStageMerge,
-				Preserved:  false,
-				Cause:      se,
-				CleanupErr: cErr,
-			}
+			return joinCleanupError(se, layerID, c.cleanupTransactionLayer(layerID))
 		}
-		return nil, &TransactionOutcomeUnknownError{
+		return &TransactionOutcomeUnknownError{
 			LayerID: layerID,
 			Cause:   fmt.Errorf("merge layer HTTP %d body read failed: %w", resp.StatusCode, readErr),
 		}
 	}
 
-	se := parseStatusErrorBytes(resp.StatusCode, body)
+	se := statusErrorFromBytes(resp.StatusCode, body)
 	if isDefiniteMergeAbort(resp.StatusCode, se.Code) {
-		if keepOnConflict && resp.StatusCode == http.StatusConflict && se.Code == "MERGE_CONFLICT" {
-			return nil, &TransactionAbortedError{
-				LayerID:   layerID,
-				Stage:     TransactionStageMerge,
-				Preserved: true,
-				Cause:     se,
-			}
-		}
-		cErr := runCleanup()
-		return nil, &TransactionAbortedError{
-			LayerID:    layerID,
-			Stage:      TransactionStageMerge,
-			Preserved:  false,
-			Cause:      se,
-			CleanupErr: cErr,
-		}
+		return joinCleanupError(se, layerID, c.cleanupTransactionLayer(layerID))
 	}
 
 	var cause error = se
 	if resp.StatusCode < 400 {
 		cause = fmt.Errorf("merge layer: unexpected HTTP status %d", resp.StatusCode)
 	}
-	return nil, &TransactionOutcomeUnknownError{
-		LayerID: layerID,
-		Cause:   cause,
-	}
+	return &TransactionOutcomeUnknownError{LayerID: layerID, Cause: cause}
 }
 
 func isUnconditionalPreCommitStatus(status int) bool {
@@ -471,8 +509,8 @@ func isDefiniteMergeAbort(status int, code string) bool {
 	return status == http.StatusNotFound && code == "LAYER_NOT_FOUND"
 }
 
-func (c *Client) cleanupTransactionLayer(layerID string, timeout time.Duration) error {
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), timeout)
+func (c *Client) cleanupTransactionLayer(layerID string) error {
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), defaultTransactionCleanupTimeout)
 	defer cancel()
 
 	resp, err := c.doControlNoRedirect(cleanupCtx, http.MethodDelete, "/v1/layers/"+layerID, nil)
@@ -501,7 +539,7 @@ func (c *Client) cleanupTransactionLayer(layerID string, timeout time.Duration) 
 		return nil
 	}
 
-	se := parseStatusErrorBytes(resp.StatusCode, body)
+	se := statusErrorFromBytes(resp.StatusCode, body)
 	if resp.StatusCode == http.StatusNotFound && se.Code == "LAYER_NOT_FOUND" {
 		return nil
 	}
@@ -542,316 +580,17 @@ func decodeSingleJSONBytes(raw []byte, dst any) error {
 	if err := dec.Decode(dst); err != nil {
 		return err
 	}
-	var trailing json.RawMessage
-	if err := dec.Decode(&trailing); err != io.EOF {
-		if err == nil {
-			return errors.New("multiple JSON values in response")
-		}
-		return err
-	}
-	return nil
+	return requireJSONEOF(dec)
 }
 
-func readStatusError(resp *http.Response) *StatusError {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxTransactionControlBodyBytes))
-	return parseStatusErrorBytes(resp.StatusCode, body)
-}
-
-func parseStatusErrorBytes(statusCode int, body []byte) *StatusError {
-	var flat struct {
-		Error   string `json:"error"`
-		Message string `json:"message"`
-		Code    string `json:"code"`
-	}
-	if json.Unmarshal(body, &flat) == nil && (flat.Error != "" || flat.Message != "" || flat.Code != "") {
-		msg := flat.Error
-		if msg == "" {
-			msg = flat.Message
-		}
-		if msg == "" {
-			msg = fmt.Sprintf("HTTP %d", statusCode)
-		}
-		return &StatusError{StatusCode: statusCode, Message: msg, Code: flat.Code}
-	}
-	var nested struct {
-		Error struct {
-			Message string `json:"message"`
-			Code    string `json:"code"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(body, &nested) == nil && (nested.Error.Message != "" || nested.Error.Code != "") {
-		msg := nested.Error.Message
-		if msg == "" {
-			msg = fmt.Sprintf("HTTP %d", statusCode)
-		}
-		return &StatusError{StatusCode: statusCode, Message: msg, Code: nested.Error.Code}
-	}
-	return &StatusError{StatusCode: statusCode, Message: fmt.Sprintf("HTTP %d: %s", statusCode, string(body))}
-}
-
-type transactionGate struct {
-	mu       sync.Mutex
-	closed   bool
-	inflight int64
-	txCtx    context.Context
-	cancelTx context.CancelFunc
-}
-
-func newTransactionGate(parent context.Context) *transactionGate {
-	txCtx, cancel := context.WithCancel(parent)
-	return &transactionGate{
-		txCtx:    txCtx,
-		cancelTx: cancel,
-	}
-}
-
-func (g *transactionGate) isClosed() bool {
-	if g == nil {
-		return false
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.closed
-}
-
-func (g *transactionGate) acquire() (func(), error) {
-	if g == nil {
-		return func() {}, nil
-	}
-	g.mu.Lock()
-	if g.closed {
-		g.mu.Unlock()
-		return nil, ErrTransactionClosed
-	}
-	g.inflight++
-	g.mu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			g.mu.Lock()
-			g.inflight--
-			g.mu.Unlock()
-		})
-	}, nil
-}
-
-func (g *transactionGate) seal() int64 {
-	if g == nil {
-		return 0
-	}
-	g.mu.Lock()
-	g.closed = true
-	rem := g.inflight
-	g.mu.Unlock()
-	if g.cancelTx != nil {
-		g.cancelTx()
-	}
-	return rem
-}
-
-func (g *transactionGate) bindContext(reqCtx context.Context) (context.Context, context.CancelFunc) {
-	if reqCtx == nil {
-		reqCtx = context.Background()
-	}
-	if g == nil || g.txCtx == nil {
-		return reqCtx, func() {}
-	}
-	merged, cancel := context.WithCancelCause(reqCtx)
-	stop := context.AfterFunc(g.txCtx, func() {
-		cancel(context.Cause(g.txCtx))
+func statusErrorFromBytes(statusCode int, raw []byte) *StatusError {
+	err := readError(&http.Response{
+		StatusCode: statusCode,
+		Body:       io.NopCloser(bytes.NewReader(raw)),
 	})
-	return merged, func() {
-		stop()
-		cancel(nil)
+	var se *StatusError
+	if errors.As(err, &se) {
+		return se
 	}
-}
-
-func (c *Client) rejectTxOrLayerView(op string) error {
-	if c != nil && c.txGate != nil && c.txGate.isClosed() {
-		return ErrTransactionClosed
-	}
-	if c != nil && c.view.LayerID != "" {
-		return fmt.Errorf("%w: %s is not supported in a layer view", viewprotocol.ErrUnsupportedInLayerView, op)
-	}
-	return nil
-}
-
-func (c *Client) enterTxOp(ctxPtr *context.Context) (func(), error) {
-	if c == nil || c.txGate == nil {
-		return func() {}, nil
-	}
-	release, err := c.txGate.acquire()
-	if err != nil {
-		return nil, err
-	}
-	if ctxPtr == nil {
-		return release, nil
-	}
-	merged, stop := c.txGate.bindContext(*ctxPtr)
-	*ctxPtr = merged
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			stop()
-			release()
-		})
-	}, nil
-}
-
-func (c *Client) wrapTxHTTPFunc(req *http.Request, run func(*http.Request) (*http.Response, error)) (*http.Response, error) {
-	if c == nil || c.txGate == nil {
-		return run(req)
-	}
-	release, err := c.txGate.acquire()
-	if err != nil {
-		return nil, err
-	}
-	mergedCtx, stopCtx := c.txGate.bindContext(req.Context())
-	var doneOnce sync.Once
-	finish := func() {
-		doneOnce.Do(func() {
-			stopCtx()
-			release()
-		})
-	}
-	resp, err := run(req.WithContext(mergedCtx))
-	if err != nil {
-		finish()
-		return nil, err
-	}
-	if resp == nil || resp.Body == nil {
-		finish()
-		return resp, nil
-	}
-	resp.Body = newTxTrackedReadCloser(mergedCtx, resp.Body, finish)
-	return resp, nil
-}
-
-func (c *Client) enterTxStreamOp(ctx context.Context) (context.Context, func(), func(io.ReadCloser) io.ReadCloser, error) {
-	if c == nil || c.txGate == nil {
-		return ctx, func() {}, func(rc io.ReadCloser) io.ReadCloser { return rc }, nil
-	}
-	release, err := c.txGate.acquire()
-	if err != nil {
-		return ctx, nil, nil, err
-	}
-	mergedCtx, stopCtx := c.txGate.bindContext(ctx)
-	var once sync.Once
-	finish := func() {
-		once.Do(func() {
-			stopCtx()
-			release()
-		})
-	}
-	wrap := func(rc io.ReadCloser) io.ReadCloser {
-		if rc == nil {
-			finish()
-			return nil
-		}
-		return newTxTrackedReadCloser(mergedCtx, rc, finish)
-	}
-	return mergedCtx, finish, wrap, nil
-}
-
-type txTrackedReadCloser struct {
-	io.ReadCloser
-	ctx       context.Context
-	finish    func()
-	stopWatch func() bool
-
-	mu        sync.Mutex
-	reading   int
-	done      bool
-	closeOnce sync.Once
-	closeErr  error
-}
-
-func newTxTrackedReadCloser(ctx context.Context, rc io.ReadCloser, finish func()) *txTrackedReadCloser {
-	t := &txTrackedReadCloser{
-		ReadCloser: rc,
-		ctx:        ctx,
-		finish:     finish,
-	}
-	if ctx != nil {
-		t.stopWatch = context.AfterFunc(ctx, t.onContextDone)
-	}
-	return t
-}
-
-func (t *txTrackedReadCloser) closeBodyOnce() error {
-	t.closeOnce.Do(func() {
-		t.closeErr = t.ReadCloser.Close()
-	})
-	return t.closeErr
-}
-
-func (t *txTrackedReadCloser) onContextDone() {
-	t.mu.Lock()
-	shouldFinish := !t.done && t.reading == 0
-	if shouldFinish {
-		t.done = true
-	}
-	t.mu.Unlock()
-	if shouldFinish {
-		_ = t.closeBodyOnce()
-		t.finish()
-	}
-}
-
-func (t *txTrackedReadCloser) Read(p []byte) (int, error) {
-	t.mu.Lock()
-	if t.done {
-		t.mu.Unlock()
-		if t.ctx != nil {
-			if err := t.ctx.Err(); err != nil {
-				return 0, err
-			}
-		}
-		return 0, io.EOF
-	}
-	t.reading++
-	t.mu.Unlock()
-
-	n, err := t.ReadCloser.Read(p)
-
-	t.mu.Lock()
-	t.reading--
-	shouldClose := false
-	if !t.done && (err != nil || (t.reading == 0 && t.ctx != nil && t.ctx.Err() != nil)) {
-		t.done = true
-		shouldClose = true
-	}
-	t.mu.Unlock()
-
-	if shouldClose {
-		if t.stopWatch != nil {
-			t.stopWatch()
-		}
-		_ = t.closeBodyOnce()
-		t.finish()
-	}
-	return n, err
-}
-
-func (t *txTrackedReadCloser) Close() error {
-	t.mu.Lock()
-	alreadyDone := t.done
-	t.done = true
-	t.mu.Unlock()
-	if t.stopWatch != nil {
-		t.stopWatch()
-	}
-	err := t.closeBodyOnce()
-	if !alreadyDone {
-		t.finish()
-	}
-	return err
-}
-
-func (t *txTrackedReadCloser) Header() http.Header {
-	if h, ok := t.ReadCloser.(interface{ Header() http.Header }); ok {
-		return h.Header()
-	}
-	return nil
+	return &StatusError{StatusCode: statusCode, Message: err.Error()}
 }

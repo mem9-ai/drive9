@@ -804,27 +804,28 @@ func ExampleClient_layerTransaction() {
 	ctx := context.Background()
 	c := drive9.New("https://drive9.example.com", "owner-api-key")
 
-	merged, err := c.Transaction(ctx, drive9.TransactionOptions{
-		BaseRootPath: "/workspace",
-		TTLSeconds:   300,
-	}, func(ctx context.Context, tx *drive9.Client) error {
-		if err := tx.WriteCtx(ctx, "/workspace/a.txt", []byte("staged-a")); err != nil {
+	err := c.Transaction(ctx, func(ctx context.Context, tx *drive9.Tx) error {
+		if err := tx.Write(ctx, "/workspace/a.txt", []byte("staged-a")); err != nil {
 			return err
 		}
-		return tx.WriteCtx(ctx, "/workspace/b.txt", []byte("staged-b"))
+		return tx.Write(ctx, "/workspace/b.txt", []byte("staged-b"))
 	})
 	if err != nil {
-		if drive9.IsTransactionOutcomeUnknown(err) {
-			// MergeLayer outcome is ambiguous; inspect /workspace or layer status before retrying.
+		if drive9.IsMergeConflict(err) {
 			return
 		}
-		if drive9.IsMergeConflict(err) {
-			// Concurrent main write conflicted with the staged write set.
+		if drive9.IsTransactionOutcomeUnknown(err) {
 			return
 		}
 		return
 	}
-	_ = merged.AppliedPaths
+
+	_ = c.TransactionWithOptions(ctx, drive9.TransactionOptions{
+		BaseRootPath: "/workspace",
+		TTLSeconds:   300,
+	}, func(ctx context.Context, tx *drive9.Tx) error {
+		return tx.Write(ctx, "/workspace/c.txt", []byte("staged-c"))
+	})
 }
 
 func ExampleClient_adminMigration() {
@@ -1001,6 +1002,7 @@ var coveredClientMethods = map[string]bool{
 	"Symlink":                                true,
 	"SymlinkCtx":                             true,
 	"Transaction":                            true,
+	"TransactionWithOptions":                 true,
 	"TruncateExtentConditional":              true,
 	"UnbindLayerMount":                       true,
 	"UpdateVaultSecret":                      true,

@@ -1,50 +1,82 @@
 import type { Client } from "./client.js";
-import { ConflictError, Drive9Error, StatusError } from "./error.js";
-import type { LayerCreateRequest, LayerDeleteResult, LayerInfo, LayerMergeResult } from "./models.js";
+import { Drive9Error, StatusError, checkError } from "./error.js";
+import type {
+  BatchReadSmallResult,
+  BatchStatResult,
+  BatchWriteItem,
+  BatchWriteResult,
+  FileInfo,
+  LayerCreateRequest,
+  LayerDeleteResult,
+  LayerInfo,
+  LayerMergeResult,
+  StatMetadataResult,
+  StatResult,
+  WriteOptions,
+} from "./models.js";
 import {
   InvalidLayerViewRequestError,
-  type ClientTxGate,
-  getClientTxGate,
   hasActiveLayerView,
   parseCanonicalBaseOrigin,
-  setClientTxGate,
-  setClientViewBinding,
+  setClientRequestScope,
   validateLayerId,
 } from "./view.js";
 
 export const DefaultTransactionTTLSeconds = 300;
 export const MaxTransactionTTLSeconds = 3600;
-export const DefaultTransactionCleanupTimeoutMs = 15_000;
-export const MaxTransactionCleanupTimeoutMs = 300_000;
 
-export type TransactionStage = "callback" | "inflight" | "merge";
+const DEFAULT_CLEANUP_TIMEOUT_MS = 15_000;
+const MAX_CONTROL_BODY_BYTES = 1 << 20;
+
+const UNCONDITIONAL_PRECOMMIT_STATUSES = new Set([
+  400,
+  401,
+  402,
+  403,
+  405,
+  409,
+  413,
+  415,
+  422,
+  429,
+]);
 
 export interface TransactionOptions {
   baseRootPath?: string;
   name?: string;
   tags?: Record<string, string>;
   actorId?: string;
-  /** Crash-safety expiry in seconds (safe integer in 1..3600). Defaults to 300; 0/NaN/Infinity/negatives rejected. */
   ttlSeconds?: number;
-  /** Preserve the Layer (skip deleteLayer) when mergeLayer fails with 409 MERGE_CONFLICT. */
-  keepOnConflict?: boolean;
-  /** Cancels CreateLayer, in-callback tx operations, and MergeLayer. */
   signal?: AbortSignal;
-  /** Independent timeout in ms (safe integer in 1..300000) for best-effort deleteLayer cleanup. Defaults to 15000. */
-  cleanupTimeoutMs?: number;
-  /** Invoked whenever best-effort deleteLayer cleanup fails on an abort path. */
-  onCleanupError?: (layerId: string, cleanupError: unknown) => void;
 }
 
-export interface TransactionResult<T = void> {
-  value: T;
-  layerId: string;
-  status: string;
-  appliedPaths: number;
+export interface Transaction {
+  readonly layerId: string;
+  read(path: string): Promise<Uint8Array>;
+  readAt(path: string, offset: number, length: number): Promise<Uint8Array>;
+  write(path: string, data: Uint8Array, options?: number | WriteOptions): Promise<void>;
+  writeWithRevision(path: string, data: Uint8Array, options?: number | WriteOptions): Promise<number>;
+  createFile(path: string): Promise<number>;
+  stat(path: string): Promise<StatResult>;
+  statMetadata(path: string): Promise<StatMetadataResult>;
+  list(path: string): Promise<FileInfo[]>;
+  mkdir(path: string, mode?: number): Promise<void>;
+  rename(oldPath: string, newPath: string): Promise<void>;
+  copy(srcPath: string, dstPath: string): Promise<void>;
+  symlink(target: string, linkPath: string): Promise<void>;
+  hardlink(srcPath: string, dstPath: string): Promise<void>;
+  chmod(path: string, mode: number): Promise<void>;
+  delete(path: string): Promise<void>;
+  deleteFile(path: string): Promise<void>;
+  deleteDir(path: string): Promise<void>;
+  removeAll(path: string): Promise<void>;
+  batchStat(paths: string[]): Promise<BatchStatResult[]>;
+  batchReadSmall(paths: string[], maxBytes?: number): Promise<BatchReadSmallResult[]>;
+  batchWrite(items: BatchWriteItem[]): Promise<BatchWriteResult[]>;
 }
 
 export class TransactionClosedError extends Drive9Error {
-  constructor(message = "transaction client is closed") {
+  constructor(message = "transaction is closed") {
     super(message);
     this.name = "TransactionClosedError";
   }
@@ -57,211 +89,47 @@ export class TransactionPendingIOError extends Drive9Error {
   }
 }
 
-export class TransactionAbortedError extends Drive9Error {
-  readonly layerId: string;
-  readonly stage: TransactionStage;
-  readonly preserved: boolean;
-  override readonly cause: unknown;
-  readonly cleanupError?: unknown;
-  readonly cleanupHookError?: unknown;
-
-  constructor(
-    layerId: string,
-    stage: TransactionStage,
-    preserved: boolean,
-    cause: unknown,
-    cleanupError?: unknown,
-    cleanupHookError?: unknown
-  ) {
-    const causeMsg = cause instanceof Error ? cause.message : String(cause);
-    let msg = `transaction ${layerId} aborted at ${stage}: ${causeMsg}`;
-    if (preserved) {
-      msg += " (layer preserved on conflict)";
-    }
-    if (cleanupError !== undefined) {
-      const cMsg = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
-      if (cleanupHookError !== undefined) {
-        const hMsg = cleanupHookError instanceof Error ? cleanupHookError.message : String(cleanupHookError);
-        msg += ` (cleanup failed: ${cMsg}; onCleanupError failed: ${hMsg})`;
-      } else {
-        msg += ` (cleanup failed: ${cMsg})`;
-      }
-    }
-    super(msg, { cause });
-    this.name = "TransactionAbortedError";
-    this.layerId = layerId;
-    this.stage = stage;
-    this.preserved = preserved;
-    this.cause = cause;
-    this.cleanupError = cleanupError;
-    this.cleanupHookError = cleanupHookError;
-  }
-}
-
 export class TransactionOutcomeUnknownError extends Drive9Error {
   readonly layerId: string;
-  override readonly cause: unknown;
 
   constructor(layerId: string, cause: unknown) {
-    const causeMsg = cause instanceof Error ? cause.message : String(cause);
-    super(`transaction ${layerId} commit outcome unknown: ${causeMsg}`, { cause });
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(`transaction ${layerId} commit outcome unknown: ${detail}`, { cause });
     this.name = "TransactionOutcomeUnknownError";
     this.layerId = layerId;
-    this.cause = cause;
   }
 }
 
-export function isTransactionOutcomeUnknown(error: unknown): error is TransactionOutcomeUnknownError {
-  return error instanceof TransactionOutcomeUnknownError;
+export function isTransactionOutcomeUnknown(err: unknown): err is TransactionOutcomeUnknownError {
+  return err instanceof TransactionOutcomeUnknownError;
 }
 
-export function isTransactionAborted(error: unknown): error is TransactionAbortedError {
-  return error instanceof TransactionAbortedError;
-}
-
-export function isMergeConflict(error: unknown): boolean {
-  let cur: unknown = error;
-  while (cur !== undefined && cur !== null) {
+export function isMergeConflict(err: unknown): boolean {
+  const seen = new Set<unknown>();
+  const stack: unknown[] = [err];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== "object" || seen.has(cur)) {
+      continue;
+    }
+    seen.add(cur);
     if (cur instanceof StatusError && cur.statusCode === 409 && cur.code === "MERGE_CONFLICT") {
       return true;
     }
-    if (cur instanceof Error && "cause" in cur && cur.cause !== cur) {
-      cur = cur.cause;
-      continue;
+    if (cur instanceof AggregateError) {
+      for (const item of cur.errors) {
+        stack.push(item);
+      }
     }
-    break;
+    if ("cause" in cur && cur.cause !== undefined) {
+      stack.push(cur.cause);
+    }
   }
   return false;
 }
 
-const UNCONDITIONAL_PRECOMMIT_STATUSES = new Set([
-  400, 401, 402, 403, 405, 409, 413, 415, 422, 429,
-]);
-
-const SYNC_NON_NETWORK_METHODS = new Set([
-  "viewBinding",
-  "baseURL",
-  "fsUrl",
-  "vaultUrl",
-  "authHeaders",
-  "cachedSmallFileThreshold",
-  "setActor",
-  "withSmallFileThreshold",
-]);
-
-const STREAM_RETURNING_METHODS = new Set([
-  "readStream",
-  "readStreamRange",
-  "archive",
-]);
-
-const RESPONSE_RETURNING_METHODS = new Set([
-  "rawPost",
-  "rawDelete",
-]);
-
-class ManagedTxGate implements ClientTxGate {
-  private closed = false;
-  private inflight = 0;
-  private readonly controller = new AbortController();
-  private readonly cleanupOuterListener?: () => void;
-
-  constructor(outerSignal?: AbortSignal) {
-    if (outerSignal) {
-      if (outerSignal.aborted) {
-        this.controller.abort(outerSignal.reason);
-      } else {
-        const onAbort = () => this.controller.abort(outerSignal.reason);
-        outerSignal.addEventListener("abort", onAbort, { once: true });
-        this.cleanupOuterListener = () => outerSignal.removeEventListener("abort", onAbort);
-      }
-    }
-  }
-
-  get signal(): AbortSignal {
-    return this.controller.signal;
-  }
-
-  isClosed(): boolean {
-    return this.closed;
-  }
-
-  createClosedError(): Drive9Error {
-    return new TransactionClosedError();
-  }
-
-  acquire(): () => void {
-    if (this.closed) {
-      throw new TransactionClosedError();
-    }
-    this.inflight++;
-    let released = false;
-    return () => {
-      if (!released) {
-        released = true;
-        this.inflight--;
-      }
-    };
-  }
-
-  seal(): number {
-    this.closed = true;
-    const rem = this.inflight;
-    this.cleanupOuterListener?.();
-    if (!this.controller.signal.aborted) {
-      this.controller.abort(new TransactionClosedError());
-    }
-    return rem;
-  }
-}
-
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-function parseSingleJSONObject(rawText: string): Record<string, unknown> {
-  const parsed: unknown = JSON.parse(rawText);
-  if (!isPlainObject(parsed)) {
-    throw new Drive9Error("expected JSON object response");
-  }
-  return parsed;
-}
-
-function parseStatusErrorFromText(statusCode: number, rawText: string): StatusError {
-  let message = `HTTP ${statusCode}`;
-  let serverRevision: number | undefined;
-  let code: string | undefined;
-  try {
-    const parsed = JSON.parse(rawText) as Record<string, unknown>;
-    if (isPlainObject(parsed)) {
-      if (typeof parsed.error === "string" && parsed.error) {
-        message = parsed.error;
-      } else if (typeof parsed.message === "string" && parsed.message) {
-        message = parsed.message;
-      } else if (isPlainObject(parsed.error)) {
-        if (typeof parsed.error.message === "string" && parsed.error.message) {
-          message = parsed.error.message;
-        }
-        if (typeof parsed.error.code === "string" && parsed.error.code) {
-          code = parsed.error.code;
-        }
-      }
-      if (typeof parsed.code === "string" && parsed.code) {
-        code = parsed.code;
-      }
-      if (typeof parsed.server_revision === "number") {
-        serverRevision = parsed.server_revision;
-      }
-    }
-  } catch {
-    if (rawText) {
-      message = `HTTP ${statusCode}: ${rawText}`;
-    }
-  }
-  if (statusCode === 409) {
-    return new ConflictError(message, statusCode, serverRevision, code);
-  }
-  return new StatusError(message, statusCode, code);
 }
 
 function isRedirectStatus(status: number): boolean {
@@ -272,188 +140,69 @@ function abortReasonOf(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 }
 
-function wrapTrackedReadableStream(
-  inner: ReadableStream<Uint8Array>,
-  txSignal: AbortSignal,
-  release: () => void
-): ReadableStream<Uint8Array> {
-  const reader = inner.getReader();
-  let settled = false;
-  const finish = () => {
-    if (!settled) {
-      settled = true;
-      txSignal.removeEventListener("abort", onAbort);
-      release();
-    }
-  };
-  const onAbort = () => {
-    const reason = abortReasonOf(txSignal);
-    finish();
-    void reader.cancel(reason).catch(() => {});
-  };
-  const stream = new ReadableStream<Uint8Array>(
-    {
-      async pull(controller) {
-        if (txSignal.aborted) {
-          const reason = abortReasonOf(txSignal);
-          finish();
-          throw reason;
-        }
-        try {
-          const { done, value } = await reader.read();
-          if (txSignal.aborted) {
-            const reason = abortReasonOf(txSignal);
-            finish();
-            throw reason;
-          }
-          if (done) {
-            finish();
-            controller.close();
-            return;
-          }
-          controller.enqueue(value);
-        } catch (err) {
-          finish();
-          throw err;
-        }
-      },
-      async cancel(reason) {
-        try {
-          await reader.cancel(reason);
-        } catch (err) {
-          if (!txSignal.aborted) {
-            throw err;
-          }
-        } finally {
-          finish();
-        }
-      },
-    },
-    { highWaterMark: 0 }
+function formatError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function throwWithCleanupError(cause: unknown, layerId: string, cleanupErr: unknown): never {
+  if (cleanupErr === undefined) {
+    throw cause;
+  }
+  throw new AggregateError(
+    [cause, cleanupErr],
+    `${formatError(cause)} (cleanup layer ${layerId} failed: ${formatError(cleanupErr)})`,
+    { cause }
   );
-  if (txSignal.aborted) {
-    onAbort();
-  } else {
-    txSignal.addEventListener("abort", onAbort, { once: true });
-  }
-  return stream;
 }
 
-function wrapTrackedResponse(resp: Response, txSignal: AbortSignal, release: () => void): Response {
-  if (
-    !resp.body ||
-    resp.bodyUsed ||
-    resp.status === 204 ||
-    resp.status === 205 ||
-    resp.status === 304
-  ) {
-    release();
-    return resp;
+async function readBoundedText(resp: Response): Promise<string> {
+  if (!resp.body) {
+    return "";
   }
-  const trackedBody = wrapTrackedReadableStream(resp.body, txSignal, release);
-  return new Response(trackedBody, {
-    status: resp.status,
-    statusText: resp.statusText,
-    headers: resp.headers,
-  });
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_CONTROL_BODY_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new Drive9Error(`control response exceeded ${MAX_CONTROL_BODY_BYTES} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
 }
 
-function createManagedTransactionClient(
-  rawTx: Client,
-  layerId: string,
-  baseOrigin: URL,
-  gate: ManagedTxGate
-): Client {
-  const binding = { layerId, fence: 0, baseOrigin, txManaged: true };
-  setClientViewBinding(rawTx, binding);
-  setClientTxGate(rawTx, gate);
+function parseSingleJSONObject(rawText: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(rawText);
+  if (!isPlainObject(parsed)) {
+    throw new Drive9Error("expected JSON object response");
+  }
+  return parsed;
+}
 
-  const proxy = new Proxy(rawTx, {
-    get(target, prop, receiver) {
-      if (prop === "withView") {
-        return () => {
-          throw new InvalidLayerViewRequestError("transaction client cannot rebind views");
-        };
-      }
-      if (prop === "transaction") {
-        return async () => {
-          throw new InvalidLayerViewRequestError(
-            "nested layer transactions are not supported; call transaction on a main-bound client"
-          );
-        };
-      }
-      if (prop === "warm") {
-        return async () => {
-          if (gate.isClosed()) {
-            return;
-          }
-          const release = gate.acquire();
-          try {
-            await target.warm();
-          } finally {
-            release();
-          }
-        };
-      }
-      if (prop === "newStreamWriter") {
-        return (...args: Parameters<Client["newStreamWriter"]>) => target.newStreamWriter(...args);
-      }
+async function statusErrorFromText(statusCode: number, rawText: string): Promise<StatusError> {
+  try {
+    await checkError(new Response(rawText, { status: statusCode, headers: { "Content-Type": "application/json" } }));
+  } catch (err) {
+    if (err instanceof StatusError) {
+      return err;
+    }
+  }
+  return new StatusError(`HTTP ${statusCode}`, statusCode);
+}
 
-      const value = Reflect.get(target, prop, receiver);
-      if (typeof value !== "function") {
-        return value;
-      }
-      if (typeof prop === "string" && SYNC_NON_NETWORK_METHODS.has(prop)) {
-        return (...args: unknown[]) => {
-          const out = (value as (...a: unknown[]) => unknown).apply(target, args);
-          return out === target ? proxy : out;
-        };
-      }
-      if (typeof prop === "string" && STREAM_RETURNING_METHODS.has(prop)) {
-        return async (...args: unknown[]) => {
-          const release = gate.acquire();
-          try {
-            const stream = (await (value as (...a: unknown[]) => Promise<ReadableStream<Uint8Array>>).apply(
-              target,
-              args
-            )) as ReadableStream<Uint8Array>;
-            return wrapTrackedReadableStream(stream, gate.signal, release);
-          } catch (err) {
-            release();
-            throw err;
-          }
-        };
-      }
-      if (typeof prop === "string" && RESPONSE_RETURNING_METHODS.has(prop)) {
-        return async (...args: unknown[]) => {
-          const release = gate.acquire();
-          try {
-            const resp = (await (value as (...a: unknown[]) => Promise<Response>).apply(
-              target,
-              args
-            )) as Response;
-            return wrapTrackedResponse(resp, gate.signal, release);
-          } catch (err) {
-            release();
-            throw err;
-          }
-        };
-      }
-      return async (...args: unknown[]) => {
-        const release = gate.acquire();
-        try {
-          const out = await (value as (...a: unknown[]) => unknown).apply(target, args);
-          return out === target ? proxy : out;
-        } finally {
-          release();
-        }
-      };
-    },
-  });
-
-  setClientViewBinding(proxy, binding);
-  setClientTxGate(proxy, gate);
-  return proxy;
+function isDefiniteMergeAbort(status: number, code?: string): boolean {
+  if (UNCONDITIONAL_PRECOMMIT_STATUSES.has(status)) {
+    return true;
+  }
+  return status === 404 && code === "LAYER_NOT_FOUND";
 }
 
 async function createTransactionLayer(
@@ -473,10 +222,10 @@ async function createTransactionLayer(
     void resp.body?.cancel().catch(() => {});
     throw new Drive9Error(`create layer: unexpected HTTP redirect ${resp.status}`);
   }
-  const rawText = await resp.text();
+  const rawText = await readBoundedText(resp);
   if (resp.status !== 200) {
     if (resp.status >= 400) {
-      throw parseStatusErrorFromText(resp.status, rawText);
+      throw await statusErrorFromText(resp.status, rawText);
     }
     throw new Drive9Error(`create layer: unexpected HTTP status ${resp.status}`);
   }
@@ -484,31 +233,26 @@ async function createTransactionLayer(
   try {
     parsed = parseSingleJSONObject(rawText);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new Drive9Error(`create layer decode: ${msg}`, { cause: err });
+    throw new Drive9Error(`create layer decode: ${formatError(err)}`, { cause: err });
   }
   const layerId = typeof parsed.layer_id === "string" ? parsed.layer_id : "";
   validateLayerId(layerId);
   return parsed as unknown as LayerInfo;
 }
 
-async function cleanupTransactionLayer(
-  client: Client,
-  layerId: string,
-  cleanupTimeoutMs: number
-): Promise<unknown> {
+async function cleanupTransactionLayer(client: Client, layerId: string): Promise<unknown> {
   try {
     const resp = await fetch(`${client.baseUrl}/v1/layers/${layerId}`, {
       method: "DELETE",
       headers: client.authHeaders(),
       redirect: "manual",
-      signal: AbortSignal.timeout(cleanupTimeoutMs),
+      signal: AbortSignal.timeout(DEFAULT_CLEANUP_TIMEOUT_MS),
     });
     if (isRedirectStatus(resp.status)) {
       void resp.body?.cancel().catch(() => {});
       return new Drive9Error(`delete layer ${layerId}: unexpected HTTP redirect ${resp.status}`);
     }
-    const rawText = await resp.text();
+    const rawText = await readBoundedText(resp);
     if (resp.status === 200) {
       const parsed = parseSingleJSONObject(rawText) as unknown as LayerDeleteResult;
       if (parsed.layer_id !== layerId || (parsed.status !== "deleted" && parsed.status !== "reaping")) {
@@ -518,7 +262,7 @@ async function cleanupTransactionLayer(
       }
       return undefined;
     }
-    const statusErr = parseStatusErrorFromText(resp.status, rawText);
+    const statusErr = await statusErrorFromText(resp.status, rawText);
     if (resp.status === 404 && statusErr.code === "LAYER_NOT_FOUND") {
       return undefined;
     }
@@ -531,31 +275,120 @@ async function cleanupTransactionLayer(
   }
 }
 
-function isDefiniteMergeAbort(status: number, code?: string): boolean {
-  if (UNCONDITIONAL_PRECOMMIT_STATUSES.has(status)) {
-    return true;
+function createScopedTransaction(
+  viewClient: Client,
+  layerId: string,
+  outerSignal?: AbortSignal
+): { tx: Transaction; seal: () => number } {
+  const controller = new AbortController();
+  const activeOps = new Set<Promise<unknown>>();
+  let closed = false;
+  let detachOuter: (() => void) | undefined;
+
+  if (outerSignal) {
+    const onOuterAbort = () => {
+      if (!controller.signal.aborted) {
+        controller.abort(abortReasonOf(outerSignal));
+      }
+    };
+    if (outerSignal.aborted) {
+      onOuterAbort();
+    } else {
+      outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+      detachOuter = () => outerSignal.removeEventListener("abort", onOuterAbort);
+    }
   }
-  return status === 404 && code === "LAYER_NOT_FOUND";
+
+  setClientRequestScope(viewClient, {
+    signal: controller.signal,
+    isClosed: () => closed,
+    createClosedError: () => new TransactionClosedError(),
+  });
+
+  const runOp = <R>(op: () => Promise<R>): Promise<R> => {
+    let settled = false;
+    let p: Promise<R> | undefined;
+    p = (async () => {
+      if (closed) {
+        throw new TransactionClosedError();
+      }
+      if (controller.signal.aborted) {
+        throw abortReasonOf(controller.signal);
+      }
+      try {
+        return await op();
+      } finally {
+        settled = true;
+        if (p !== undefined) {
+          activeOps.delete(p);
+        }
+      }
+    })();
+    if (!settled) {
+      activeOps.add(p);
+    }
+    return p;
+  };
+
+  const seal = (): number => {
+    closed = true;
+    const pending = activeOps.size;
+    for (const p of activeOps) {
+      p.catch(() => {});
+    }
+    detachOuter?.();
+    detachOuter = undefined;
+    if (!controller.signal.aborted) {
+      controller.abort(new TransactionClosedError());
+    }
+    return pending;
+  };
+
+  const rawTx: Transaction = {
+    layerId,
+    read: (path) => runOp(() => viewClient.read(path)),
+    readAt: (path, offset, length) => runOp(() => viewClient.readAt(path, offset, length)),
+    write: (path, data, options) => runOp(() => viewClient.write(path, data, options)),
+    writeWithRevision: (path, data, options) => runOp(() => viewClient.writeWithRevision(path, data, options)),
+    createFile: (path) => runOp(() => viewClient.createFile(path)),
+    stat: (path) => runOp(() => viewClient.stat(path)),
+    statMetadata: (path) => runOp(() => viewClient.statMetadata(path)),
+    list: (path) => runOp(() => viewClient.list(path)),
+    mkdir: (path, mode) => runOp(() => viewClient.mkdir(path, mode)),
+    rename: (oldPath, newPath) => runOp(() => viewClient.rename(oldPath, newPath)),
+    copy: (srcPath, dstPath) => runOp(() => viewClient.copy(srcPath, dstPath)),
+    symlink: (target, linkPath) => runOp(() => viewClient.symlink(target, linkPath)),
+    hardlink: (srcPath, dstPath) => runOp(() => viewClient.hardlink(srcPath, dstPath)),
+    chmod: (path, mode) => runOp(() => viewClient.chmod(path, mode)),
+    delete: (path) => runOp(() => viewClient.delete(path)),
+    deleteFile: (path) => runOp(() => viewClient.deleteFile(path)),
+    deleteDir: (path) => runOp(() => viewClient.deleteDir(path)),
+    removeAll: (path) => runOp(() => viewClient.removeAll(path)),
+    batchStat: (paths) => runOp(() => viewClient.batchStat(paths)),
+    batchReadSmall: (paths, maxBytes) => runOp(() => viewClient.batchReadSmall(paths, maxBytes)),
+    batchWrite: (items) => runOp(() => viewClient.batchWrite(items)),
+  };
+
+  return { tx: Object.freeze(rawTx), seal };
 }
 
 export async function runTransactionImpl<T = void>(
   client: Client,
-  cloneRawClient: () => Client,
-  fn: (tx: Client) => Promise<T>,
+  fn: (tx: Transaction) => Promise<T>,
   options?: TransactionOptions
-): Promise<TransactionResult<T>> {
+): Promise<T> {
   if (typeof fn !== "function") {
     throw new InvalidLayerViewRequestError("transaction callback must be a function");
   }
   if (options !== undefined && (typeof options !== "object" || options === null || Array.isArray(options))) {
     throw new InvalidLayerViewRequestError("transaction options must be an object");
   }
-  if (hasActiveLayerView(client) || getClientTxGate(client)) {
+  if (hasActiveLayerView(client)) {
     throw new InvalidLayerViewRequestError(
       "nested layer transactions are not supported; call transaction on a main-bound client"
     );
   }
-  const baseOrigin = parseCanonicalBaseOrigin(client.baseUrl);
+  parseCanonicalBaseOrigin(client.baseUrl);
 
   const ttlSeconds = options?.ttlSeconds === undefined ? DefaultTransactionTTLSeconds : options.ttlSeconds;
   if (
@@ -567,23 +400,6 @@ export async function runTransactionImpl<T = void>(
     throw new InvalidLayerViewRequestError(
       `ttlSeconds ${String(options?.ttlSeconds)} must be a safe integer in 1..${MaxTransactionTTLSeconds}`
     );
-  }
-
-  const cleanupTimeoutMs =
-    options?.cleanupTimeoutMs === undefined ? DefaultTransactionCleanupTimeoutMs : options.cleanupTimeoutMs;
-  if (
-    typeof cleanupTimeoutMs !== "number" ||
-    !Number.isSafeInteger(cleanupTimeoutMs) ||
-    cleanupTimeoutMs < 1 ||
-    cleanupTimeoutMs > MaxTransactionCleanupTimeoutMs
-  ) {
-    throw new InvalidLayerViewRequestError(
-      `cleanupTimeoutMs ${String(options?.cleanupTimeoutMs)} must be a safe integer in 1..${MaxTransactionCleanupTimeoutMs}`
-    );
-  }
-
-  if (options?.onCleanupError !== undefined && typeof options.onCleanupError !== "function") {
-    throw new InvalidLayerViewRequestError("onCleanupError must be a function");
   }
 
   if (options?.signal?.aborted) {
@@ -603,51 +419,38 @@ export async function runTransactionImpl<T = void>(
   );
   const layerId = layer.layer_id;
 
-  const runCleanup = async (): Promise<{ cleanupError?: unknown; cleanupHookError?: unknown }> => {
-    const cErr = await cleanupTransactionLayer(client, layerId, cleanupTimeoutMs);
-    if (cErr === undefined) {
-      return {};
-    }
-    if (!options?.onCleanupError) {
-      return { cleanupError: cErr };
-    }
-    try {
-      await options.onCleanupError(layerId, cErr);
-      return { cleanupError: cErr };
-    } catch (hookErr) {
-      return { cleanupError: cErr, cleanupHookError: hookErr };
-    }
-  };
+  let viewClient: Client;
+  try {
+    viewClient = client.withView({ layerId });
+  } catch (err) {
+    throwWithCleanupError(err, layerId, await cleanupTransactionLayer(client, layerId));
+  }
 
-  const gate = new ManagedTxGate(options?.signal);
-  const tx = createManagedTransactionClient(cloneRawClient(), layerId, baseOrigin, gate);
+  const { tx, seal } = createScopedTransaction(viewClient, layerId, options?.signal);
 
   let value: T;
   try {
     value = await fn(tx);
   } catch (cbErr) {
-    gate.seal();
-    const { cleanupError, cleanupHookError } = await runCleanup();
-    throw new TransactionAbortedError(layerId, "callback", false, cbErr, cleanupError, cleanupHookError);
+    seal();
+    throwWithCleanupError(cbErr, layerId, await cleanupTransactionLayer(client, layerId));
   }
 
-  const rem = gate.seal();
-  if (rem > 0) {
-    const { cleanupError, cleanupHookError } = await runCleanup();
-    throw new TransactionAbortedError(
-      layerId,
-      "inflight",
-      false,
+  const pending = seal();
+  if (pending > 0) {
+    throwWithCleanupError(
       new TransactionPendingIOError(),
-      cleanupError,
-      cleanupHookError
+      layerId,
+      await cleanupTransactionLayer(client, layerId)
     );
   }
 
   if (options?.signal?.aborted) {
-    const cancelCause = abortReasonOf(options.signal);
-    const { cleanupError, cleanupHookError } = await runCleanup();
-    throw new TransactionAbortedError(layerId, "merge", false, cancelCause, cleanupError, cleanupHookError);
+    throwWithCleanupError(
+      abortReasonOf(options.signal),
+      layerId,
+      await cleanupTransactionLayer(client, layerId)
+    );
   }
 
   let mergeResp: Response;
@@ -673,12 +476,11 @@ export async function runTransactionImpl<T = void>(
 
   let rawMergeBody: string;
   try {
-    rawMergeBody = await mergeResp.text();
+    rawMergeBody = await readBoundedText(mergeResp);
   } catch (readErr) {
     if (UNCONDITIONAL_PRECOMMIT_STATUSES.has(mergeResp.status)) {
       const se = new StatusError(`HTTP ${mergeResp.status}`, mergeResp.status);
-      const { cleanupError, cleanupHookError } = await runCleanup();
-      throw new TransactionAbortedError(layerId, "merge", false, se, cleanupError, cleanupHookError);
+      throwWithCleanupError(se, layerId, await cleanupTransactionLayer(client, layerId));
     }
     throw new TransactionOutcomeUnknownError(layerId, readErr);
   }
@@ -704,21 +506,12 @@ export async function runTransactionImpl<T = void>(
         )
       );
     }
-    return {
-      value,
-      layerId: parsed.layer_id,
-      status: parsed.status,
-      appliedPaths: parsed.applied_paths,
-    };
+    return value;
   }
 
-  const statusErr = parseStatusErrorFromText(mergeResp.status, rawMergeBody);
+  const statusErr = await statusErrorFromText(mergeResp.status, rawMergeBody);
   if (isDefiniteMergeAbort(mergeResp.status, statusErr.code)) {
-    if (options?.keepOnConflict && mergeResp.status === 409 && statusErr.code === "MERGE_CONFLICT") {
-      throw new TransactionAbortedError(layerId, "merge", true, statusErr);
-    }
-    const { cleanupError, cleanupHookError } = await runCleanup();
-    throw new TransactionAbortedError(layerId, "merge", false, statusErr, cleanupError, cleanupHookError);
+    throwWithCleanupError(statusErr, layerId, await cleanupTransactionLayer(client, layerId));
   }
 
   const unknownCause =

@@ -162,12 +162,10 @@ export function streamWriterCookbook(writer: StreamWriter): Promise<void> {
   return writer.abort();
 }
 
-export async function layerTransactionCookbook(client: Client): Promise<void> {
-  await client.transaction(
-    async (tx) => {
-      await tx.write("/sdk-ts/tx-a.txt", new TextEncoder().encode("staged-a"));
-      await tx.write("/sdk-ts/tx-b.txt", new TextEncoder().encode("staged-b"));
-    },
-    { baseRootPath: "/sdk-ts", ttlSeconds: 300 }
-  );
+export async function layerTransactionCookbook(client: Client): Promise<string> {
+  return client.transaction(async (tx) => {
+    await tx.write("/sdk-ts/tx-a.txt", new TextEncoder().encode("staged-a"));
+    await tx.write("/sdk-ts/tx-b.txt", new TextEncoder().encode("staged-b"));
+    return "published";
+  });
 }
