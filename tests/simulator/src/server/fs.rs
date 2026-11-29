@@ -108,7 +108,7 @@ pub(crate) async fn read_extent_window(
             // Intersect the slice with the requested window on both sides.
             let from = (start - file_off).max(0);
             let to = (end + 1 - file_off).min(sl.len);
-            let boff = sl.boff + from;
+            let boff = (sl.boff + from).max(0);
             let len = (to - from).min(block.len() as i64 - boff);
             if len <= 0 {
                 continue;
@@ -213,22 +213,26 @@ fn set_extent_headers(h: &mut HeaderMap, n: &Node) {
     h.insert("x-dat9-extent-length", n.size.to_string().parse().unwrap());
 }
 
-// extent_read_guard answers the read when the file at `p` no longer carries the
-// ETag the response was assembled for. The ETag includes the inode, so a delete
-// plus same-size recreate (new inode, revision 1 again) is rejected too.
-// file_error_response is err_resp plus the read validators, which the real
-// server sets before it evaluates If-Match or the Range: a 412/416/409/404 on
-// this route still describes the generation the request was answered for.
-fn file_error_response(status: u16, message: &str, n: &Node) -> Response {
-    let mut resp = err_resp(status, message);
-    let h = resp.headers_mut();
+// set_read_headers adds the read validators, plus the extent hints when the
+// file is extent-layout, to any response on the read route.
+fn set_read_headers(h: &mut HeaderMap, n: &Node) {
     set_file_read_headers(h, n);
     if n.is_extent() {
         set_extent_headers(h, n);
     }
+}
+
+// file_error_response is err_resp plus those validators: a 412/416/409/404 on
+// this route still describes the generation the request was answered for.
+fn file_error_response(status: u16, message: &str, n: &Node) -> Response {
+    let mut resp = err_resp(status, message);
+    set_read_headers(resp.headers_mut(), n);
     resp
 }
 
+// extent_read_guard answers a read whose selected generation moved before its
+// bytes were assembled. The ETag includes the inode, so a delete plus same-size
+// recreate is rejected too, and a vanished file answers 404.
 pub(crate) fn extent_read_guard(
     t: &TenantDb,
     p: &str,
@@ -243,18 +247,29 @@ pub(crate) fn extent_read_guard(
     }
 }
 
-// usable_range returns the Range the response must honor: none when the header
-// is absent, when it names a unit this server does not implement (the real
-// server serves the whole representation, exactly like the classic path), or
-// when If-Range does not carry the selected generation.
-fn usable_range<'a>(range: Option<&'a str>, if_range: Option<&'a str>, etag: &str) -> Option<&'a str> {
-    let range = range?;
-    if !range.trim_start().starts_with("bytes=") {
-        return None;
+// resolve_range owns the Range grammar for this route. `None` means the whole
+// representation: no header, a unit this server does not implement (the real
+// server serves the whole bytes, exactly like the classic path), or an
+// If-Range that does not carry the selected generation. A `bytes` header that
+// parses to no window is the 416 to answer.
+fn resolve_range(
+    n: &Node,
+    range: Option<&str>,
+    if_range: Option<&str>,
+    etag: &str,
+) -> Result<Option<(i64, i64)>, Response> {
+    let Some(raw) = range else { return Ok(None) };
+    let Some(spec) = raw.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    if let Some(validator) = if_range
+        && validator.trim() != etag
+    {
+        return Ok(None);
     }
-    match if_range {
-        Some(validator) if validator.trim() != etag => None,
-        _ => Some(range),
+    match parse_range_spec(spec, n.size) {
+        Some(window) => Ok(Some(window)),
+        None => Err(invalid_range_response(n)),
     }
 }
 
@@ -317,14 +332,14 @@ async fn fs_read(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
     // Resolve the window before any bytes are fetched: an unsatisfiable range
     // is a 416 even when a block is missing, exactly like the real server.
     let size = n.size;
-    let requested = usable_range(req.header("range"), req.header("if-range"), &etag);
+    let window = match resolve_range(&n, req.header("range"), req.header("if-range"), &etag) {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
     // A zero-byte file has no window at all: `end < start` is the empty
     // representation, not the inclusive (0, 0) that would claim one byte.
-    let (start, end) = match requested {
-        Some(r) => match parse_range(r, size) {
-            Some(window) => window,
-            None => return invalid_range_response(&n),
-        },
+    let (start, end) = match window {
+        Some(w) => w,
         None if size <= 0 => (0, -1),
         None => (0, size - 1),
     };
@@ -359,7 +374,20 @@ async fn fs_read(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
     {
         return r;
     }
-    file_response(&n, start, end, size, requested.is_some(), data)
+    // A body shorter than the window the node describes is the same torn read
+    // for a whole-object file: the row and the stored bytes belong to
+    // different generations (a concurrent shrinking PUT), so it cannot be
+    // served under this ETag. The guard answers a node that moved or vanished;
+    // a node that still matches means storage disagrees with it, which is also
+    // not a representation.
+    let expected = (end - start + 1).max(0);
+    if data.len() as i64 != expected {
+        if let Err(r) = extent_read_guard(&t, &p, &etag, &n) {
+            return r;
+        }
+        return file_error_response(409, "file changed while it was read", &n);
+    }
+    file_response(&n, start, end, size, window.is_some(), data)
 }
 
 // file_response is the one tail the plain read uses: 200 for the whole file,
@@ -381,15 +409,11 @@ fn file_response(n: &Node, start: i64, end: i64, size: i64, partial: bool, data:
             format!("bytes {start}-{end}/{size}").parse().unwrap(),
         );
     }
-    set_file_read_headers(h, n);
-    if n.is_extent() {
-        set_extent_headers(h, n);
-    }
+    set_read_headers(h, n);
     resp
 }
 
-// invalid_range_response is the 416 for a present-but-unusable Range; it keeps
-// the same validators as a successful read.
+// invalid_range_response is file_error_response with the range's own header.
 fn invalid_range_response(n: &Node) -> Response {
     let mut resp = err_code_resp(416, "invalid_range", "range not satisfiable");
     let h = resp.headers_mut();
@@ -397,10 +421,7 @@ fn invalid_range_response(n: &Node) -> Response {
         "content-range",
         format!("bytes */{}", n.size).parse().unwrap(),
     );
-    set_file_read_headers(h, n);
-    if n.is_extent() {
-        set_extent_headers(h, n);
-    }
+    set_read_headers(h, n);
     resp
 }
 
@@ -1428,11 +1449,12 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
     }
 }
 
-pub fn parse_range(rng: &str, size: i64) -> Option<(i64, i64)> {
-    if rng.is_empty() || size <= 0 {
+// parse_range_spec parses the part after the unit, so the resolver and its
+// callers cannot disagree about what "bytes=" means.
+fn parse_range_spec(spec: &str, size: i64) -> Option<(i64, i64)> {
+    if spec.is_empty() || size <= 0 {
         return None;
     }
-    let spec = rng.strip_prefix("bytes=")?;
     if spec.contains(',') {
         return None;
     }

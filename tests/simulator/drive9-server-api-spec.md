@@ -156,7 +156,7 @@ Because `resource_id` is the inode UUID/hex identity, the `ETag` changes on ever
   - Satisfiable range on inline/object bytes: `206 Partial Content` with `Content-Range: bytes <start>-<end>/<total>`, `Content-Length`, `Accept-Ranges: bytes`, `ETag`, `X-Dat9-Resource-ID`, `X-Dat9-Revision`.
   - Invalid syntax, multi-range, or unsatisfiable range (including `start >= size` or `size == 0`): `416 Range Not Satisfiable` with header `Content-Range: bytes */<size>` and error code `"invalid_range"`.
   - A `Range` whose unit is not `bytes` is ignored rather than refused: the response is the full `200` with no `Content-Range`, as on the real server.
-  - `412`, `416`, `409` and `404` on this route still carry the read validators (`ETag`, `X-Dat9-Resource-ID`, `X-Dat9-Revision`, and the extent hints when the file is extent-layout), because they are evaluated for a selected generation.
+  - `412` and `416` carry the read validators (`ETag`, `X-Dat9-Resource-ID`, `X-Dat9-Revision`, and the extent hints when the file is extent-layout), because they are evaluated for a selected generation; so do the `409`/`404` an extent read answers when the file changed or vanished after its generation was selected (a `404` for a path that does not exist carries none).
   - A ranged read of an extent file assembles only its own window: blocks outside `[start, end]` are not fetched, so a damaged block outside the window cannot fail the read.
 - **Single-Layout Full Read**: `200 OK` (`application/octet-stream` inline, or `302 Found` to a presigned S3 GET URL on `drive9-server`) with `ETag`, `Accept-Ranges: bytes`, `X-Dat9-Resource-ID`, `X-Dat9-Revision`.
 - **Extent-Layout Read**:

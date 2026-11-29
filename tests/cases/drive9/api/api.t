@@ -262,6 +262,11 @@ def step_cas_and_range_preconditions():
     st, rh, rbody = req("GET", rp, headers={"Range": "bytes=-4"})
     assert st == 206 and rbody == b"cdef", (st, rbody)
 
+    # A satisfied range that covers the whole file is still a 206.
+    st, rh, rbody = req("GET", rp, headers={"Range": "bytes=0-"})
+    assert st == 206 and rbody == payload, (st, rbody)
+    assert rh.get("content-range") == "bytes 0-15/16", rh
+
     st, rh, _ = req("GET", rp, headers={"Range": "bytes=100-200"})
     assert st == 416 and rh.get("content-range") == "bytes */16", (st, rh)
 
