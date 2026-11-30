@@ -62,6 +62,17 @@ See the [integration guide](../../docs/guides/just-bash-integration.md) for
 capabilities, limitations, credentials, and test commands, and the
 [runnable example](examples/just-bash.mjs).
 
+## AI SDK tools with bash-tool
+
+Pass a Just Bash instance backed by `Drive9Fs` to `createBashTool` to keep
+working files across fresh tool instances. Run
+`npm run example:bash-tool -- --cleanup` from this checkout after installing
+dependencies. The example exercises all three tools without a model API key.
+
+See the [bash-tool guide](../../docs/guides/bash-tool-integration.md) for
+workspace creation, scoped credentials, AI SDK wiring, and managed filesystem
+configuration.
+
 ## Config auto-loading
 
 `Client.defaultClient()` reads `~/.drive9/config` automatically:
