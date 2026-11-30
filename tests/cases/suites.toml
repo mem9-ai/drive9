@@ -289,6 +289,16 @@ durability = "write-sync"
 timeout = "10m"
 
 [[case]]
+name = "webdev/durability-webdav-close-crash"
+tier = "daily-fault"
+timeout = "15m"
+
+[[case]]
+name = "webdev/durability-webdav-inflight-write-crash"
+tier = "daily-fault"
+timeout = "15m"
+
+[[case]]
 name = "webdev/client-machine-loss"
 tier = "daily-fault"
 durability = "auto"
