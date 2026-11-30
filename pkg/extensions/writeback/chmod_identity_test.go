@@ -204,7 +204,7 @@ func TestPathChmodGuardReturnsObsoleteHandleToPathResolution(t *testing.T) {
 			case "renamed":
 				h.path = "/moved"
 			}
-			handled, err := h.applyPendingModeGuarded(context.Background(), true, "/mode")
+			handled, err := h.applyPendingModeGuarded(context.Background(), true, "/mode", nil)
 			if err != nil || handled {
 				t.Fatalf("obsolete handle handled pathname chmod: handled=%v err=%v", handled, err)
 			}
@@ -327,5 +327,81 @@ func TestPathChmodAfterRenameChangesOnlyReplacement(t *testing.T) {
 	defer mu.Unlock()
 	if modes["/v1/fs/mode"] != 0o755 || modes["/v1/fs/moved"] != 0o644 {
 		t.Fatalf("chmod affected wrong files: %v", modes)
+	}
+}
+
+func TestFailedOverlappingChmodsKeepPreviouslyAcceptedMode(t *testing.T) {
+	ledger, err := staging.NewStaging(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ledger.Close)
+	w, h := chmodTestHandle(t, ledger)
+	var remoteMode atomic.Uint32
+	remoteMode.Store(0o640)
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		var body struct {
+			Mode uint32 `json:"mode"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		remoteMode.Store(body.Mode)
+		rw.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	w.opts.Client = newTestClient(server.URL)
+	h.pendingMode, h.hasPendingMode = 0o640, true
+	if _, err := ledger.Pending.PutWithBaseRevAndMode("/mode", 1, staging.PendingNew, 0, 0o640, true); err != nil {
+		t.Fatal(err)
+	}
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	w.testBeforeSetAttrPendingLock = func(string) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-proceed
+		}
+	}
+	done := make(chan error, 1)
+	next := func(context.Context, *fs.Op) (fs.Result, error) {
+		t.Error("failed journal reached remote")
+		return fs.Result{}, nil
+	}
+	go func() {
+		_, err := w.Do(context.Background(), &fs.Op{Kind: fs.OpSetAttr, Path: "/mode", HasMode: true, Mode: 0o755}, next)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("chmod did not reach gate")
+	}
+	if err := ledger.Journal.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Do(context.Background(), &fs.Op{Kind: fs.OpSetAttr, Path: "/mode", Handle: h, HasMode: true, Mode: 0o700}, next); err == nil {
+		t.Fatal("newer chmod accepted a failed journal")
+	}
+	close(proceed)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("older chmod accepted a failed journal")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("chmod remained blocked")
+	}
+	h.mu.Lock()
+	mode, hasMode := h.pendingMode, h.hasPendingMode
+	h.mu.Unlock()
+	if !hasMode || mode != 0o640 {
+		t.Fatalf("failed overlapping chmods leaked mode: %04o has=%v", mode, hasMode)
+	}
+	if err := h.applyPendingMode(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if remoteMode.Load() != 0o640 {
+		t.Fatalf("failed chmod reached remote: %04o", remoteMode.Load())
 	}
 }

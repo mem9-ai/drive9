@@ -3506,14 +3506,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if h != nil {
 				h.mu.Lock()
 				migrated := h.extent != nil
-				previousMode, hadPreviousMode := h.pendingMode, h.hasPendingMode
-				h.modeSeq++
 				mySeq := h.modeSeq
+				if migrated {
+					h.modeSeq++
+					mySeq = h.modeSeq
+				}
 				var size int64
 				var anonymous bool
 				if !migrated {
-					h.pendingMode = op.Mode & 0o7777
-					h.hasPendingMode = true
 					size = h.baseSize
 					if h.buf != nil {
 						size = h.buf.Size()
@@ -3528,17 +3528,6 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					sz := h.sizeForAttr()
 					w.invalidate(op.Path, sz)
 					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: sz}}, nil
-				}
-				// Publishing locally is provisional until this handle or its
-				// journal accepts the chmod. A failed operation or pathname
-				// fallback must not leave work on the old file; a newer chmod
-				// owns its mode and must survive this rollback.
-				restorePendingMode := func() {
-					h.mu.Lock()
-					if h.modeSeq == mySeq {
-						h.pendingMode, h.hasPendingMode = previousMode, hadPreviousMode
-					}
-					h.mu.Unlock()
 				}
 				// v1 setPendingMetadataMode: journal the mode onto the staged
 				// ledger meta too — the queue entry snapshotted its mode at
@@ -3569,13 +3558,16 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 								journalErr = errCommitTerminalRecovered
 							} else {
 								journaledPending, journalErr = w.opts.Staging.Pending.UpdateModeIfPutGeneration(op.Path, meta.PutGen(), op.Mode&0o7777)
+								if journaledPending {
+									h.modeSeq++
+									h.pendingMode, h.hasPendingMode = op.Mode&0o7777, true
+								}
 							}
 						}
 					}
 					h.mu.Unlock()
 					unlock()
 					if journalErr != nil {
-						restorePendingMode()
 						return fs.Result{}, journalErr
 					}
 				}
@@ -3597,6 +3589,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 								journalErr = errCommitTerminalRecovered
 							} else {
 								journaledCache, journalErr = w.wbCache.UpdateModeIfPutGeneration(op.Path, meta.PutGen(), op.Mode&0o7777)
+								if journaledCache {
+									h.modeSeq++
+									h.pendingMode, h.hasPendingMode = op.Mode&0o7777, true
+								}
 							}
 						}
 					}
@@ -3605,21 +3601,19 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						rel()
 					}
 					if journalErr != nil {
-						restorePendingMode()
 						return fs.Result{}, journalErr
 					}
 				}
 				if !journaledPending && !journaledCache && !applyByPath {
-					var err error
+					expectedPath := ""
 					if op.Handle == nil {
-						var handled bool
-						handled, err = h.applyPendingModeGuarded(ctx, true, op.Path)
+						expectedPath = op.Path
+					}
+					handled, err := h.applyPendingModeGuarded(ctx, true, expectedPath, &op.Mode)
+					if op.Handle == nil {
 						applyByPath = !handled
-					} else {
-						err = h.applyPendingModeIfClean(ctx)
 					}
 					if err != nil {
-						restorePendingMode()
 						return fs.Result{}, err
 					}
 				}
@@ -3629,7 +3623,6 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				// This is a pathname operation, not fchmod: a selected handle
 				// closing or losing its name cannot cancel it. Resolve the path
 				// through the normal queue/remote branch below instead.
-				restorePendingMode()
 				modeOp := *op
 				modeOp.Size = -1
 				op = &modeOp
@@ -9852,7 +9845,7 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 // has landed (flush-time mode application). The server may briefly 404 a
 // path chmod right after its create upload — retries (postUploadMode).
 func (h *bufferingHandle) applyPendingMode(ctx context.Context) error {
-	_, err := h.applyPendingModeGuarded(ctx, false, "")
+	_, err := h.applyPendingModeGuarded(ctx, false, "", nil)
 	return err
 }
 
@@ -9861,11 +9854,11 @@ func (h *bufferingHandle) applyPendingMode(ctx context.Context) error {
 // critical section that consumes pendingMode. If a concurrent write dirties
 // the handle first, pendingMode stays intact for the subsequent commit.
 func (h *bufferingHandle) applyPendingModeIfClean(ctx context.Context) error {
-	_, err := h.applyPendingModeGuarded(ctx, true, "")
+	_, err := h.applyPendingModeGuarded(ctx, true, "", nil)
 	return err
 }
 
-func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireClean bool, expectedPath string) (bool, error) {
+func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireClean bool, expectedPath string, requestedMode *uint32) (bool, error) {
 	h.modeMu.Lock()
 	defer h.modeMu.Unlock()
 	h.mu.Lock()
@@ -9879,6 +9872,15 @@ func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireCl
 	if requireClean && h.closed {
 		h.mu.Unlock()
 		return true, fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
+	}
+	previousMode, hadPreviousMode := h.pendingMode, h.hasPendingMode
+	mySeq := h.modeSeq
+	if requestedMode != nil {
+		// Accept deferred local state only after the pathname/descriptor
+		// checks. Clean remote attempts consume it before dropping h.mu.
+		h.modeSeq++
+		mySeq = h.modeSeq
+		h.pendingMode, h.hasPendingMode = *requestedMode&0o7777, true
 	}
 	if requireClean && (h.dirty || h.isNew || h.unlinked || h.extent != nil) {
 		h.mu.Unlock()
@@ -9916,6 +9918,13 @@ func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireCl
 		if _, serr := h.w.opts.Client.StatCtx(ctx, h.w.remotePath(curPath)); serr == nil {
 			return true, nil
 		}
+	}
+	if err != nil && requestedMode != nil {
+		h.mu.Lock()
+		if h.modeSeq == mySeq {
+			h.pendingMode, h.hasPendingMode = previousMode, hadPreviousMode
+		}
+		h.mu.Unlock()
 	}
 	return true, err
 }
