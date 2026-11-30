@@ -189,6 +189,7 @@ type Writeback struct {
 	migrationLogMu               sync.Mutex
 	testBeforeAdoptModeFlush     func()
 	testBeforeSetAttrPendingLock func(path string)
+	testBeforeSetAttrApplyMode   func(path string)
 	// extentGlobs/extentMatchCutoff are the compiled pattern-owned
 	// promotion rules (see Options.ExtentPatterns).
 	extentGlobs       []globMatcher
@@ -3504,6 +3505,15 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}
 			}
 			if h != nil {
+				if w.opts.Staging != nil && w.testBeforeSetAttrPendingLock != nil {
+					w.testBeforeSetAttrPendingLock(op.Path)
+				}
+				unlockModePath := w.lockChmodPath(h, op)
+				defer func() {
+					if unlockModePath != nil {
+						unlockModePath()
+					}
+				}()
 				h.mu.Lock()
 				migrated := h.extent != nil
 				mySeq := h.modeSeq
@@ -3539,10 +3549,6 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				journaledPending, journaledCache := false, false
 				applyByPath := false
 				if w.opts.Staging != nil && !anonymous {
-					if w.testBeforeSetAttrPendingLock != nil {
-						w.testBeforeSetAttrPendingLock(op.Path)
-					}
-					unlock := w.pathLocks.lock(op.Path)
 					h.mu.Lock()
 					// Namespace changes take h.mu too. Keep the identity check
 					// and conditional journal update in the same critical section.
@@ -3566,16 +3572,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						}
 					}
 					h.mu.Unlock()
-					unlock()
 					if journalErr != nil {
 						return fs.Result{}, journalErr
 					}
 				}
-				if w.wbCache != nil && !anonymous && !applyByPath {
-					var rel func()
-					if w.uploader != nil {
-						rel = w.uploader.acquirePath(op.Path)
-					}
+				if w.wbCache != nil && !anonymous && !applyByPath && !journaledPending {
 					h.mu.Lock()
 					stillBound := !h.unlinked && h.path == op.Path
 					applyByPath = op.Handle == nil && (!stillBound || h.closed)
@@ -3597,14 +3598,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						}
 					}
 					h.mu.Unlock()
-					if rel != nil {
-						rel()
-					}
 					if journalErr != nil {
 						return fs.Result{}, journalErr
 					}
 				}
 				if !journaledPending && !journaledCache && !applyByPath {
+					if w.testBeforeSetAttrApplyMode != nil {
+						w.testBeforeSetAttrApplyMode(op.Path)
+					}
 					expectedPath := ""
 					if op.Handle == nil {
 						expectedPath = op.Path
@@ -3623,6 +3624,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				// This is a pathname operation, not fchmod: a selected handle
 				// closing or losing its name cannot cancel it. Resolve the path
 				// through the normal queue/remote branch below instead.
+				unlockModePath()
+				unlockModePath = nil
 				modeOp := *op
 				modeOp.Size = -1
 				op = &modeOp
@@ -9839,6 +9842,36 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	h.retireDirtyLocked(snapshot.wgen)
 	h.mu.Unlock()
 	return snapshot, nil
+}
+
+// lockChmodPath follows the uploader -> writeback path order used by Release
+// and upload acknowledgements. Keep this fence through the acceptance decision
+// so a missing journal cannot turn into an older staged image in between.
+func (w *Writeback) lockChmodPath(h *bufferingHandle, op *fs.Op) func() {
+	for {
+		path := op.Path
+		if op.Handle != nil {
+			path = h.infoSnapshot().path
+		}
+		var releaseUpload func()
+		if w.wbCache != nil && w.uploader != nil {
+			releaseUpload = w.uploader.acquirePath(path)
+		}
+		unlockPath := w.pathLocks.lock(path)
+		h.mu.Lock()
+		same := op.Handle == nil || h.path == path
+		h.mu.Unlock()
+		unlock := func() {
+			unlockPath()
+			if releaseUpload != nil {
+				releaseUpload()
+			}
+		}
+		if same {
+			return unlock
+		}
+		unlock()
+	}
 }
 
 // applyPendingMode publishes a deferred chmod once the image it describes
