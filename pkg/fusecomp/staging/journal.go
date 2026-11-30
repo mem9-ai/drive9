@@ -63,6 +63,7 @@ type JournalEntry struct {
 type Journal struct {
 	mu                sync.Mutex
 	fd                *os.File
+	syncFn            func() error // nil uses the current fd; set only before concurrent use in tests
 	seq               atomic.Uint64
 	path              string
 	appendedBytes     int64
@@ -360,7 +361,11 @@ func (j *Journal) FsyncShared() error {
 	j.mu.Lock()
 	snapshot := j.seq.Load()
 	j.mu.Unlock()
-	if err := j.fd.Sync(); err != nil {
+	syncFile := j.syncFn
+	if syncFile == nil {
+		syncFile = j.fd.Sync
+	}
+	if err := syncFile(); err != nil {
 		return err
 	}
 	j.mu.Lock()

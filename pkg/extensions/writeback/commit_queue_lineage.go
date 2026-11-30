@@ -134,7 +134,7 @@ func (cq *CommitQueue) reparentQueuedSnapshotLocked(entry *CommitEntry, oldParen
 	// Lineage is intentionally process-local: mutable staging.ShadowStore bytes and
 	// their JSON metadata are not atomically replaced across a crash. Recovery
 	// therefore loses this proof and fails closed rather than trusting it.
-	ok, err := cq.index.ReparentSnapshotIfGeneration(entry.Path, entry.PendingIndexGen, entry.SnapshotID, oldParentID, newParentID)
+	ok, err := cq.index.ReparentSnapshotIfPutGeneration(entry.Path, entry.PendingIndexGen, entry.SnapshotID, oldParentID, newParentID)
 	if err != nil {
 		safeLogPrintf("commit queue: direct-parent compression failed for %s: %v", entry.Path, err)
 		return false

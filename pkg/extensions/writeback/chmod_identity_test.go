@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -14,6 +15,7 @@ import (
 
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 
+	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 )
@@ -338,7 +340,7 @@ func TestFailedOverlappingChmodsKeepPreviouslyAcceptedMode(t *testing.T) {
 	t.Cleanup(ledger.Close)
 	w, h := chmodTestHandle(t, ledger)
 	var remoteMode atomic.Uint32
-	remoteMode.Store(0o640)
+	remoteMode.Store(0o600)
 	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		var body struct {
 			Mode uint32 `json:"mode"`
@@ -403,5 +405,60 @@ func TestFailedOverlappingChmodsKeepPreviouslyAcceptedMode(t *testing.T) {
 	}
 	if remoteMode.Load() != 0o640 {
 		t.Fatalf("failed chmod reached remote: %04o", remoteMode.Load())
+	}
+}
+
+func TestChmodNotFoundRequiresConfirmedRemoteMode(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mode      uint32
+		hasMode   bool
+		requested uint32
+		wantError bool
+	}{
+		{"confirmed", 0o600, true, 0o600, false},
+		{"different", 0o644, true, 0o600, true},
+		{"omitted", 0, false, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ledger, err := staging.NewStaging(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(ledger.Close)
+			w, h := chmodTestHandle(t, ledger)
+			h.isNew = false
+			h.pendingMode, h.hasPendingMode = 0o640, true
+			server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					http.Error(rw, "not found", http.StatusNotFound)
+					return
+				}
+				if r.Method != http.MethodHead {
+					t.Errorf("unexpected %s", r.Method)
+					rw.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if tc.hasMode {
+					rw.Header().Set("X-Dat9-Mode", strconv.FormatUint(uint64(tc.mode), 10))
+				}
+				rw.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(server.Close)
+			w.opts.Client = newTestClient(server.URL)
+			_, err = w.Do(context.Background(), &fs.Op{Kind: fs.OpSetAttr, Path: "/mode", HasMode: true, Mode: tc.requested}, func(context.Context, *fs.Op) (fs.Result, error) {
+				t.Error("unexpected fallback")
+				return fs.Result{}, nil
+			})
+			if tc.wantError && (err == nil || !client.IsNotFound(err)) {
+				t.Fatalf("unconfirmed chmod returned %v, want not found", err)
+			}
+			if !tc.wantError && err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantError && (!h.hasPendingMode || h.pendingMode != 0o640) {
+				t.Fatalf("failed request lost prior accepted mode: %04o has=%v", h.pendingMode, h.hasPendingMode)
+			}
+		})
 	}
 }

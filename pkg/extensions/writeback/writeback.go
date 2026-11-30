@@ -3504,139 +3504,24 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					}
 				}
 			}
+			waitCtx, cancelWait := w.chmodWaitContext(ctx)
+			defer cancelWait()
 			if h != nil {
-				if w.opts.Staging != nil && w.testBeforeSetAttrPendingLock != nil {
-					w.testBeforeSetAttrPendingLock(op.Path)
+				res, handled, err := w.chmodHandle(ctx, waitCtx, op, h)
+				if handled || err != nil {
+					return res, err
 				}
-				unlockModePath := w.lockChmodPath(h, op)
-				defer func() {
-					if unlockModePath != nil {
-						unlockModePath()
-					}
-				}()
-				h.mu.Lock()
-				migrated := h.extent != nil
-				mySeq := h.modeSeq
-				if migrated {
-					h.modeSeq++
-					mySeq = h.modeSeq
-				}
-				var size int64
-				var anonymous bool
-				if !migrated {
-					size = h.baseSize
-					if h.buf != nil {
-						size = h.buf.Size()
-					}
-					anonymous = h.unlinked
-				}
-				h.mu.Unlock()
-				if migrated {
-					if err := h.applyExplicitMigratedMode(ctx, op.Mode&0o7777, mySeq); err != nil {
-						return fs.Result{}, err
-					}
-					sz := h.sizeForAttr()
-					w.invalidate(op.Path, sz)
-					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: sz}}, nil
-				}
-				// v1 setPendingMetadataMode: journal the mode onto the staged
-				// ledger meta too — the queue entry snapshotted its mode at
-				// enqueue, and a chmod newer than that snapshot (killpriv on
-				// an open handle) must win the post-landing application
-				// (chmod/12: 0777 vs the create-mode 04777). Serialize with the
-				// commit queue's per-path lock so an in-flight upload finishes
-				// its chmod + pending cleanup instead of racing UpdateMode.
-				journaledPending, journaledCache := false, false
-				applyByPath := false
-				if w.opts.Staging != nil && !anonymous {
-					h.mu.Lock()
-					// Namespace changes take h.mu too. Keep the identity check
-					// and conditional journal update in the same critical section.
-					stillBound := !h.unlinked && h.path == op.Path
-					applyByPath = op.Handle == nil && (!stillBound || h.closed)
-					var journalErr error
-					if op.Handle != nil && h.closed {
-						journalErr = fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
-					}
-					if stillBound && !applyByPath && journalErr == nil {
-						if meta, ok := w.opts.Staging.Pending.GetMeta(op.Path); ok {
-							if meta.Kind == staging.PendingConflict {
-								journalErr = errCommitTerminalRecovered
-							} else {
-								journaledPending, journalErr = w.opts.Staging.Pending.UpdateModeIfPutGeneration(op.Path, meta.PutGen(), op.Mode&0o7777)
-								if journaledPending {
-									h.modeSeq++
-									h.pendingMode, h.hasPendingMode = op.Mode&0o7777, true
-								}
-							}
-						}
-					}
-					h.mu.Unlock()
-					if journalErr != nil {
-						return fs.Result{}, journalErr
-					}
-				}
-				if w.wbCache != nil && !anonymous && !applyByPath && !journaledPending {
-					h.mu.Lock()
-					stillBound := !h.unlinked && h.path == op.Path
-					applyByPath = op.Handle == nil && (!stillBound || h.closed)
-					var journalErr error
-					if op.Handle != nil && h.closed {
-						journalErr = fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
-					}
-					if stillBound && !applyByPath && journalErr == nil {
-						if meta, ok := w.wbCache.GetMeta(op.Path); ok {
-							if meta.Kind == staging.PendingConflict {
-								journalErr = errCommitTerminalRecovered
-							} else {
-								journaledCache, journalErr = w.wbCache.UpdateModeIfPutGeneration(op.Path, meta.PutGen(), op.Mode&0o7777)
-								if journaledCache {
-									h.modeSeq++
-									h.pendingMode, h.hasPendingMode = op.Mode&0o7777, true
-								}
-							}
-						}
-					}
-					h.mu.Unlock()
-					if journalErr != nil {
-						return fs.Result{}, journalErr
-					}
-				}
-				if !journaledPending && !journaledCache && !applyByPath {
-					if w.testBeforeSetAttrApplyMode != nil {
-						w.testBeforeSetAttrApplyMode(op.Path)
-					}
-					expectedPath := ""
-					if op.Handle == nil {
-						expectedPath = op.Path
-					}
-					handled, err := h.applyPendingModeGuarded(ctx, true, expectedPath, &op.Mode)
-					if op.Handle == nil {
-						applyByPath = !handled
-					}
-					if err != nil {
-						return fs.Result{}, err
-					}
-				}
-				if !applyByPath {
-					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, nil
-				}
-				// This is a pathname operation, not fchmod: a selected handle
-				// closing or losing its name cannot cancel it. Resolve the path
-				// through the normal queue/remote branch below instead.
-				unlockModePath()
-				unlockModePath = nil
+				// A pathname operation survives the selected handle losing its name.
 				modeOp := *op
 				modeOp.Size = -1
 				op = &modeOp
-
 			}
 			// v1 Setattr: a chmod on a queued path first waits for its own
 			// commit to land — the queue entry snapshotted its mode at
 			// enqueue, so journaling past an in-flight upload would be lost
 			// and a remote chmod would 404 a path the server has not seen.
 			if w.queue != nil && w.queue.HasPath(op.Path) {
-				if !w.waitPathCommit(op.Path) {
+				if !w.waitChmodCommit(waitCtx, op.Path) {
 					return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EAGAIN))
 				}
 			}
@@ -3649,7 +3534,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if w.wbCache != nil {
 				var releaseUpload func()
 				if w.uploader != nil {
-					releaseUpload = w.uploader.acquirePath(op.Path)
+					var err error
+					releaseUpload, err = w.uploader.acquirePathContext(waitCtx, op.Path)
+					if err != nil {
+						return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
+					}
 				}
 				meta, ok := w.wbCache.GetMeta(op.Path)
 				if ok {
@@ -3680,11 +3569,15 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					// processed asynchronously, so the queue entry can appear
 					// after the checks above): wait for the landing and retry
 					// the remote chmod once.
-					if w.waitPathCommit(op.Path) {
+					if w.waitChmodCommit(waitCtx, op.Path) {
 						res, err = next(ctx, op)
 					}
 				} else if w.uploader != nil && w.uploader.InFlight(op.Path) {
-					w.uploader.WaitPath(op.Path)
+					release, waitErr := w.uploader.acquirePathContext(waitCtx, op.Path)
+					if waitErr != nil {
+						return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
+					}
+					release()
 					res, err = next(ctx, op)
 				}
 			}
@@ -6314,7 +6207,7 @@ func attrSize(res fs.Result) int64 {
 // .dat/.meta cache (uploader track, keyed by remote path). The pendingIndex
 // entry wins: both tracks can hold the same path transiently (Flush staged
 // the cache image, then a strict fsync staged the ledger image), and the
-// queue's landing is the authoritative one.
+// queue's landing is authoritative unless the cache explicitly supersedes it.
 func (w *Writeback) pendingAttr(path string) (fs.Attr, bool) {
 	if meta, ok := w.pendingImageMeta(path); ok {
 		return attrFromPendingMeta(meta)
@@ -6323,7 +6216,7 @@ func (w *Writeback) pendingAttr(path string) (fs.Attr, bool) {
 }
 
 // pendingMeta returns the staged image's metadata from either pending
-// track (ledger first, mirroring pendingAttr's precedence).
+// track, respecting explicit cache-to-ledger payload ancestry.
 func (w *Writeback) pendingMeta(path string) (*staging.WriteBackMeta, bool) {
 	meta, _ := w.pendingMetaTrack(path)
 	return meta, meta != nil
@@ -6331,15 +6224,21 @@ func (w *Writeback) pendingMeta(path string) (*staging.WriteBackMeta, bool) {
 
 // pendingMetaTrack is pendingMeta plus the generation's source track.
 func (w *Writeback) pendingMetaTrack(path string) (*staging.WriteBackMeta, pendingGenSource) {
+	var ledger, cache *staging.WriteBackMeta
 	if w.opts.Staging != nil {
-		if meta, ok := w.opts.Staging.Pending.GetMeta(path); ok {
-			return meta, pendingGenQueue
-		}
+		ledger, _ = w.opts.Staging.Pending.GetMeta(path)
 	}
 	if w.wbCache != nil {
-		if meta, ok := w.wbCache.GetMeta(path); ok {
-			return meta, pendingGenCache
-		}
+		cache, _ = w.wbCache.GetMeta(path)
+	}
+	// Normally the ledger is newer. Explicit payload ancestry is the only
+	// evidence that a surviving cache image supersedes that ledger instead.
+	if cache != nil && (ledger == nil || (cache.SupersedesPendingGen != 0 &&
+		(cache.SupersedesPendingGen == ledger.PutGen() || cache.SupersedesPendingGen == ledger.SupersedesPendingGen))) {
+		return cache, pendingGenCache
+	}
+	if ledger != nil {
+		return ledger, pendingGenQueue
 	}
 	return nil, pendingGenNone
 }
@@ -9847,7 +9746,29 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 // lockChmodPath follows the uploader -> writeback path order used by Release
 // and upload acknowledgements. Keep this fence through the acceptance decision
 // so a missing journal cannot turn into an older staged image in between.
-func (w *Writeback) lockChmodPath(h *bufferingHandle, op *fs.Op) func() {
+func (w *Writeback) chmodWaitContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget := w.opts.RemoteCommitWaitTimeout
+	if budget < 0 {
+		return context.WithCancel(ctx)
+	}
+	if budget == 0 {
+		budget = 5 * time.Second
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
+func (w *Writeback) waitChmodCommit(ctx context.Context, path string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		return w.queue.WaitPathDeadline(path, time.Until(deadline))
+	}
+	w.queue.WaitPath(path)
+	return true
+}
+
+func (w *Writeback) lockChmodPath(ctx context.Context, h *bufferingHandle, op *fs.Op) (func(), error) {
 	for {
 		path := op.Path
 		if op.Handle != nil {
@@ -9855,23 +9776,124 @@ func (w *Writeback) lockChmodPath(h *bufferingHandle, op *fs.Op) func() {
 		}
 		var releaseUpload func()
 		if w.wbCache != nil && w.uploader != nil {
-			releaseUpload = w.uploader.acquirePath(path)
+			var err error
+			releaseUpload, err = w.uploader.acquirePathContext(ctx, path)
+			if err != nil {
+				return nil, fs.StatusErrorOf(gofuse.EAGAIN)
+			}
 		}
-		unlockPath := w.pathLocks.lock(path)
+		lock := w.pathLocks.forPath(path)
+		select {
+		case lock <- struct{}{}:
+		case <-ctx.Done():
+			if releaseUpload != nil {
+				releaseUpload()
+			}
+			return nil, fs.StatusErrorOf(gofuse.EAGAIN)
+		}
 		h.mu.Lock()
 		same := op.Handle == nil || h.path == path
 		h.mu.Unlock()
 		unlock := func() {
-			unlockPath()
+			lock.unlock()
 			if releaseUpload != nil {
 				releaseUpload()
 			}
 		}
+		if ctx.Err() != nil {
+			unlock()
+			return nil, fs.StatusErrorOf(gofuse.EAGAIN)
+		}
 		if same {
-			return unlock
+			return unlock, nil
 		}
 		unlock()
 	}
+}
+
+// chmodHandle accepts a mode only for the still-bound descriptor and current
+// payload. Staging, migration and upload acknowledgements share this path fence.
+// handled=false asks the caller to resolve a pathname again through the backend.
+func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *bufferingHandle) (fs.Result, bool, error) {
+	if w.opts.Staging != nil && w.testBeforeSetAttrPendingLock != nil {
+		w.testBeforeSetAttrPendingLock(op.Path)
+	}
+	unlock, err := w.lockChmodPath(waitCtx, h, op)
+	if err != nil {
+		return fs.Result{}, true, err
+	}
+	defer unlock()
+	h.mu.Lock()
+	if op.Handle == nil && (h.closed || h.unlinked || h.path != op.Path) {
+		h.mu.Unlock()
+		return fs.Result{}, false, nil
+	}
+	if h.closed {
+		h.mu.Unlock()
+		return fs.Result{}, true, fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
+	}
+	modePath := h.path
+	size := h.baseSize
+	if h.buf != nil {
+		size = h.buf.Size()
+	}
+	if h.unlinked {
+		// An anonymous descriptor owns local state, never the replacement name.
+		h.modeSeq++
+		h.pendingMode, h.hasPendingMode = op.Mode&0o7777, true
+		h.mu.Unlock()
+		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, true, nil
+	}
+	if h.extent != nil {
+		h.modeSeq++
+		seq := h.modeSeq
+		h.mu.Unlock()
+		if err := h.applyExplicitMigratedMode(ctx, op.Mode&0o7777, seq); err != nil {
+			return fs.Result{}, true, err
+		}
+		size = h.sizeForAttr()
+		w.invalidate(modePath, size)
+		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, true, nil
+	}
+	meta, source := w.pendingMetaTrack(modePath)
+	updated := false
+	if meta != nil {
+		if meta.Kind == staging.PendingConflict {
+			err = errCommitTerminalRecovered
+		} else if source == pendingGenCache {
+			updated, err = w.wbCache.UpdateModeIfPutGeneration(modePath, meta.PutGen(), op.Mode&0o7777)
+		} else {
+			updated, err = w.opts.Staging.Pending.UpdateModeIfPutGeneration(modePath, meta.PutGen(), op.Mode&0o7777)
+		}
+		if err == nil && !updated {
+			err = fs.StatusErrorOf(gofuse.EAGAIN)
+		}
+		if updated {
+			h.modeSeq++
+			h.pendingMode, h.hasPendingMode = op.Mode&0o7777, true
+		}
+	}
+	h.mu.Unlock()
+	if err != nil {
+		return fs.Result{}, true, err
+	}
+	if !updated {
+		if w.testBeforeSetAttrApplyMode != nil {
+			w.testBeforeSetAttrApplyMode(modePath)
+		}
+		expectedPath := ""
+		if op.Handle == nil {
+			expectedPath = op.Path
+		}
+		handled, err := h.applyPendingModeGuarded(ctx, true, expectedPath, &op.Mode)
+		if err != nil || !handled {
+			return fs.Result{}, handled, err
+		}
+	}
+	if w.opts.Events != nil {
+		w.opts.Events.Emit(fs.Event{Kind: fs.EventWrite, Path: modePath})
+	}
+	return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, true, nil
 }
 
 // applyPendingMode publishes a deferred chmod once the image it describes
@@ -9946,13 +9968,13 @@ func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireCl
 		if curUnlinked {
 			return true, nil
 		}
-		// the server can 404 a path
-		// chmod while the node is visible by stat; keep the mode local.
-		if _, serr := h.w.opts.Client.StatCtx(ctx, h.w.remotePath(curPath)); serr == nil {
+		// Existence alone cannot confirm chmod. A retry may have landed,
+		// but only an explicit matching remote mode proves that outcome.
+		if stat, serr := h.w.opts.Client.StatCtx(ctx, h.w.remotePath(curPath)); serr == nil && stat.HasMode && stat.Mode&0o777 == mode&0o777 {
 			return true, nil
 		}
 	}
-	if err != nil && requestedMode != nil {
+	if err != nil {
 		h.mu.Lock()
 		if h.modeSeq == mySeq {
 			h.pendingMode, h.hasPendingMode = previousMode, hadPreviousMode

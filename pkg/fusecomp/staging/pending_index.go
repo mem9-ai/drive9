@@ -398,18 +398,18 @@ func (idx *PendingIndex) Generation(remotePath string) uint64 {
 	return 0
 }
 
-// ReparentSnapshotIfGeneration path-compresses one exact process-local
+// ReparentSnapshotIfPutGeneration path-compresses one exact process-local
 // pending snapshot after its direct queued parent is coalesced. The generation
 // and snapshot checks prevent an older queue entry from rewriting newer
 // in-memory metadata. Lineage is deliberately not persisted across restart.
-func (idx *PendingIndex) ReparentSnapshotIfGeneration(remotePath string, expectedGen uint64, snapshotID, expectedParentID, newParentID string) (bool, error) {
+func (idx *PendingIndex) ReparentSnapshotIfPutGeneration(remotePath string, expectedGen uint64, snapshotID, expectedParentID, newParentID string) (bool, error) {
 	if idx == nil || remotePath == "" || expectedGen == 0 || snapshotID == "" || expectedParentID == "" {
 		return false, nil
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	meta, ok := idx.items[remotePath]
-	if !ok || meta.Generation != expectedGen || meta.SnapshotID != snapshotID || meta.ParentSnapshotID != expectedParentID {
+	if !ok || meta.PutGen() != expectedGen || meta.SnapshotID != snapshotID || meta.ParentSnapshotID != expectedParentID {
 		return false, nil
 	}
 	meta.ParentSnapshotID = newParentID
@@ -433,6 +433,7 @@ func (idx *PendingIndex) RenamePending(oldPath, newPath string) bool {
 	newMeta := cloneWriteBackMeta(meta)
 	newMeta.Path = newPath
 	newMeta.Generation = gen
+	newMeta.PutGeneration = gen
 	idx.mu.RUnlock()
 
 	// Persist new meta to disk BEFORE updating memory so that crash
@@ -600,7 +601,10 @@ func (idx *PendingIndex) prepareConflictTransferLocked(oldPath, newPath string, 
 		// superseded the SOURCE generation — what every retained handle and
 		// pre-staged cache snapshot recorded before the move — recovers the
 		// marker even though the move itself minted a newer generation.
-		clone.SupersedesPendingGen = src.Generation
+		clone.SupersedesPendingGen = src.PutGen()
+		if src.SupersedesPendingGen != 0 && src.SupersedesPendingGen < clone.SupersedesPendingGen {
+			clone.SupersedesPendingGen = src.SupersedesPendingGen
+		}
 	}
 	prepared := &clone
 	if !hasDst {
@@ -1227,6 +1231,7 @@ func (idx *PendingIndex) PrepareRename(oldPath, newPath string) (*WriteBackMeta,
 	newMeta := cloneWriteBackMeta(meta)
 	newMeta.Path = newPath
 	newMeta.Generation = gen
+	newMeta.PutGeneration = gen
 	idx.mu.RUnlock()
 
 	metaBytes, err := json.Marshal(&newMeta)
@@ -1348,6 +1353,11 @@ func (idx *PendingIndex) UpdateSize(remotePath string, size int64) {
 	}
 }
 
+// ErrModeUpdateOutcomeUnknown means a failed mode publication could not be
+// durably compensated. The entry stops progressing in this process; persistence
+// of the conflict marker is best-effort when storage itself is failing.
+var ErrModeUpdateOutcomeUnknown = errors.New("pending mode update outcome unknown")
+
 // UpdateMode updates the pending mode metadata for an existing entry.
 func (idx *PendingIndex) UpdateMode(remotePath string, mode uint32) error {
 	_, err := idx.updateMode(remotePath, mode, nil)
@@ -1388,7 +1398,7 @@ func (idx *PendingIndex) updateMode(remotePath string, mode uint32, putGen *uint
 			return false, fmt.Errorf("pending index journal mode: %w", err)
 		}
 		if err := idx.journal.FsyncShared(); err != nil {
-			return false, fmt.Errorf("pending index sync mode: %w", err)
+			return false, idx.compensateModeSyncFailureLocked(meta, &updated, err)
 		}
 	} else {
 		metaPath := filepath.Join(idx.dir, HashPath(remotePath)+".meta")
@@ -1399,6 +1409,37 @@ func (idx *PendingIndex) updateMode(remotePath string, mode uint32, putGen *uint
 	cp := updated
 	idx.items[remotePath] = &cp
 	return true, nil
+}
+
+// compensateModeSyncFailureLocked runs under the index and path locks. A full
+// candidate frame may have survived the failed sync. Only a confirmed durable
+// compensation makes rejection definite; a crash before that point is unknown.
+// Never truncate this WAL: other paths share its append and group-commit tail.
+func (idx *PendingIndex) compensateModeSyncFailureLocked(previous, attempted *WriteBackMeta, syncErr error) error {
+	rollback := cloneWriteBackMeta(previous)
+	rollback.PutGeneration = previous.PutGen()
+	rollback.Generation = idx.nextGen.Add(1)
+	rollback.Mtime = time.Now()
+	if !rollback.Mtime.After(attempted.Mtime) {
+		rollback.Mtime = attempted.Mtime.Add(time.Nanosecond)
+	}
+	idx.items[rollback.Path] = &rollback
+	raw, err := json.Marshal(&rollback)
+	if err == nil {
+		err = idx.journal.Append(JournalEntry{Op: JournalPendingMeta, Path: rollback.Path, Meta: raw})
+	}
+	if err == nil {
+		err = idx.journal.FsyncShared()
+	}
+	if err == nil {
+		return fmt.Errorf("pending index sync mode (compensated): %w", syncErr)
+	}
+	// Runtime progress stops even if the additional durable conflict write
+	// fails. Its failure remains explicit: restart safety cannot be promised
+	// when neither the compensation nor the conflict fence is confirmed.
+	rollback.Kind = PendingConflict
+	conflictErr := idx.writeMetaFile(&rollback)
+	return fmt.Errorf("pending index compensate mode: %w", errors.Join(ErrModeUpdateOutcomeUnknown, syncErr, err, conflictErr))
 }
 
 // MarkConflict marks a pending entry as conflicted so that RecoverPending

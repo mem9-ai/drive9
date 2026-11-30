@@ -65,3 +65,53 @@ func TestWriteCacheModeConditionalPayload(t *testing.T) {
 		t.Fatalf("missing update=%v,%v", applied, err)
 	}
 }
+
+func TestPendingPayloadIdentityAfterModeAndRename(t *testing.T) {
+	for _, prepared := range []bool{false, true} {
+		t.Run(map[bool]string{false: "rename", true: "prepare"}[prepared], func(t *testing.T) {
+			idx, err := NewPendingIndex(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(idx.Close)
+			if _, err := idx.PutWithBaseRevAndMode("/a", 1, PendingNew, 0, 0o640, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := idx.UpdateMode("/a", 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if prepared {
+				m, err := idx.PrepareRename("/a", "/b")
+				if err != nil {
+					t.Fatal(err)
+				}
+				idx.CommitRename("/a", m)
+			} else if !idx.RenamePending("/a", "/b") {
+				t.Fatal("rename failed")
+			}
+			m, _ := idx.GetMeta("/b")
+			if m.PutGen() != m.Generation {
+				t.Fatalf("renamed payload identity=%d, metadata=%d", m.PutGen(), m.Generation)
+			}
+		})
+	}
+}
+
+func TestReparentPendingSnapshotAfterModeUpdate(t *testing.T) {
+	idx, err := NewPendingIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(idx.Close)
+	gen, err := idx.PutWithBaseRevAndModeAndLineage("/a", 1, PendingNew, 0, 0o640, true, "child", "parent", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.UpdateMode("/a", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := idx.ReparentSnapshotIfPutGeneration("/a", gen, "child", "parent", "grandparent")
+	if err != nil || !ok {
+		t.Fatalf("mode metadata blocked payload reparent: %v/%v", ok, err)
+	}
+}

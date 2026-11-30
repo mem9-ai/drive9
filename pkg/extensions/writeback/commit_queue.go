@@ -2419,6 +2419,12 @@ func (cq *CommitQueue) validateEntryPayloadFreshCtx(ctx context.Context, entry *
 	if entry == nil {
 		return nil
 	}
+	if cq.index != nil {
+		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.Kind == staging.PendingConflict &&
+			(entry.PendingIndexGen == 0 || meta.PutGen() == entry.PendingIndexGen) {
+			return fmt.Errorf("%w: %s pending payload is conflicted", errCommitTerminalRecovered, entry.Path)
+		}
+	}
 	payloadBaseRev := entry.payloadBaseRevision()
 	watermark := cq.effectiveDurableWatermark(entry)
 	if watermark > 0 && payloadBaseRev >= 0 && payloadBaseRev < watermark {

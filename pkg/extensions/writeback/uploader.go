@@ -1083,7 +1083,15 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 // ensuring per-path serialization. Returns a release function that the caller
 // must call when the upload is done.
 func (u *WriteBackUploader) acquirePath(localPath string) func() {
+	release, _ := u.acquirePathContext(context.Background(), localPath)
+	return release
+}
+
+func (u *WriteBackUploader) acquirePathContext(ctx context.Context, localPath string) (func(), error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		u.inflightMu.Lock()
 		ps, ok := u.inflight[localPath]
 		if !ok {
@@ -1099,11 +1107,15 @@ func (u *WriteBackUploader) acquirePath(localPath string) func() {
 				}
 				u.inflightMu.Unlock()
 				close(ps.done)
-			}
+			}, nil
 		}
 		u.inflightMu.Unlock()
 		// Wait for existing upload to finish, then retry.
-		<-ps.done
+		select {
+		case <-ps.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 
