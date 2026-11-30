@@ -1355,6 +1355,15 @@ func recordedMountIdentity(mountPoint string) recordedMount {
 	if m.pid == 0 && ps.PID > 0 && ps.Role != mountstate.RoleSupervisor && !ps.Supervise {
 		m.pid, m.creation = ps.PID, ps.CreationTime
 	}
+	if m.pid > 0 && !pidfileDescribesWorker(ps, m.pid, m.creation) {
+		// The worker pid and the view/credentials are persisted in separate
+		// steps, so a supervisor that stopped between them leaves this run's
+		// worker pid beside the previous run's pidfile. Those fields then do not
+		// describe the live worker, and adopting it would publish a view and a
+		// credential the survivor does not serve. Leave the view unknown so
+		// newSupervisor fails closed.
+		return m
+	}
 	m.layer = ps.LayerID
 	m.layerReadOnly = ps.LayerReadOnly
 	m.mountKind = ps.MountKind
@@ -1371,6 +1380,21 @@ func recordedMountIdentity(mountPoint string) recordedMount {
 		m.profile = ps.Profile
 	}
 	return m
+}
+
+// pidfileDescribesWorker reports whether ps was written for the recorded
+// worker. A supervisor-written pidfile names the worker it recorded, while a
+// worker-written one describes its own process: matching only on the pid would
+// accept an unrelated process that reused it, so the creation time must agree
+// whenever both records carry one.
+func pidfileDescribesWorker(ps mountstate.ProcessState, workerPID int, workerCreation uint64) bool {
+	if ps.WorkerPID > 0 {
+		return ps.WorkerPID == workerPID
+	}
+	if ps.PID != workerPID {
+		return false
+	}
+	return workerCreation == 0 || ps.CreationTime == workerCreation
 }
 
 func processAlive(pid int, creation uint64) bool {

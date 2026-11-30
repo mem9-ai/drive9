@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -478,5 +479,110 @@ func TestNewSupervisorResolvesDefaultMountKind(t *testing.T) {
 	}
 	if !processAlive(pid, creation) {
 		t.Fatal("rejecting adoption must not stop the live worker")
+	}
+}
+
+// The worker pid and its view/credentials are persisted in two steps, so a
+// supervisor that stopped between them leaves this run's worker pid beside the
+// previous run's pidfile. Adopting on that mixed identity would publish a view
+// and a credential the surviving worker does not serve.
+func TestNewSupervisorRejectsStalePidfileForAdoptedWorker(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state mountstate.ProcessState
+	}{
+		{
+			name: "left by another supervisor",
+			state: mountstate.ProcessState{
+				Role:      mountstate.RoleSupervisor,
+				LayerID:   "layer-a",
+				WorkerPID: -1, // replaced with the other worker below
+			},
+		},
+		{
+			name: "written by another worker",
+			state: mountstate.ProcessState{
+				Role:      mountstate.RoleWorker,
+				LayerID:   "layer-a",
+				WorkerPID: 0,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := t.TempDir()
+			pid, creation, _ := startStandInWorker(t)
+			otherPID, _, _ := startStandInWorker(t)
+			writePriorSupervisorState(t, mp, pid, creation)
+
+			ps := tc.state
+			ps.MountPoint = mp
+			ps.MountKind = mountstate.MountKindFUSE
+			ps.LayerID = "layer-a"
+			ps.CredentialKind = mountstate.CredentialKindAPIKey
+			ps.APIKey = "stale-key"
+			if ps.Role == mountstate.RoleSupervisor {
+				ps.PID = os.Getpid()
+				ps.Supervise = true
+				ps.WorkerPID = otherPID
+			} else {
+				ps.PID = otherPID
+				ps.CreationTime = 0
+			}
+			if _, err := mountstate.WriteProcessState(mp, ps); err != nil {
+				t.Fatalf("write stale process state: %v", err)
+			}
+
+			_, err := newSupervisor(Config{
+				MountPoint: mp,
+				WorkerArgs: []string{"mount", "--foreground", mp},
+				MountKind:  mountstate.MountKindFUSE,
+				LayerID:    "layer-a",
+				Env:        []string{"DRIVE9_API_KEY=stale-key"},
+			})
+			if err == nil {
+				t.Fatal("a pidfile that describes another worker must not gate adoption")
+			}
+			if !strings.Contains(err.Error(), "view metadata") {
+				t.Fatalf("want a view-metadata rejection, got %v", err)
+			}
+			if !processAlive(pid, creation) {
+				t.Fatal("rejecting adoption must not stop the live worker")
+			}
+		})
+	}
+}
+
+// A worker writes its own pidfile, so that shape must still authorize adoption
+// of the same worker.
+func TestNewSupervisorAdoptsWorkerWrittenPidfile(t *testing.T) {
+	mp := t.TempDir()
+	pid, creation, _ := startStandInWorker(t)
+	if err := mountstate.WriteSupervisorState(mp, mountstate.SupervisorState{
+		PID:            os.Getpid(),
+		MountPoint:     mp,
+		State:          mountstate.SupervisorStateRunning,
+		WorkerPID:      pid,
+		WorkerCreation: creation,
+	}); err != nil {
+		t.Fatalf("write prior supervisor state: %v", err)
+	}
+	t.Cleanup(func() { _ = mountstate.ClearSupervisorState(mp) })
+	if _, err := mountstate.WriteProcessState(mp, mountstate.ProcessState{
+		PID:          pid,
+		CreationTime: creation,
+		Role:         mountstate.RoleWorker,
+		Supervise:    true,
+		MountPoint:   mp,
+		MountKind:    mountstate.MountKindFUSE,
+	}); err != nil {
+		t.Fatalf("write worker process state: %v", err)
+	}
+
+	s := newTestSupervisor(t, mp)
+	if !s.adopted || s.state.WorkerPID != pid || s.state.WorkerCreation != creation {
+		t.Fatalf("adopted identity = (%d,%d), want (%d,%d)", s.state.WorkerPID, s.state.WorkerCreation, pid, creation)
+	}
+	if !processAlive(pid, creation) {
+		t.Fatal("adoption must not stop the live worker")
 	}
 }
