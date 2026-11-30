@@ -146,37 +146,39 @@ func newSupervisor(cfg Config) (*supervisor, error) {
 	// staging directory.
 	explicitAdopt := cfg.Adopt
 	recorded := recordedMountIdentity(cfg.MountPoint)
-	var skipAdoption recordedMount
-	if !explicitAdopt {
-		if recorded.live() {
-			// Adopt only the endpoint this run would describe: an adopted worker
-			// cannot be respawned with new arguments, so a different server,
-			// remote root, mount kind or layer must fall back to the normal
-			// clean-and-spawn path instead of republishing the requested one.
-			if recorded.sameMount(cfg) {
-				cfg.Adopt = true
-				cfg.AdoptWorkerPID = recorded.pid
-				cfg.AdoptWorkerCreation = recorded.creation
-			} else {
-				skipAdoption = recorded
-			}
+	if recorded.live() {
+		// A live worker keeps serving the endpoint it was started with, so this
+		// run may only take it over when it would describe that same endpoint.
+		// Anything else must fail closed: falling through to the clean path
+		// would persist a worker-less state, and the pre-start clean would then
+		// force-unmount the survivor.
+		if !recorded.sameMount(cfg) {
+			_ = lock.Close()
+			return nil, fmt.Errorf("mountsupervisor: worker %d still serves %s; a different mount cannot reuse it: run drive9 umount first",
+				recorded.pid, recorded.describe())
 		}
-	} else if recorded.live() && recorded.pid == cfg.AdoptWorkerPID && recorded.creation == cfg.AdoptWorkerCreation && !recorded.sameMount(cfg) {
-		_ = lock.Close()
-		return nil, fmt.Errorf("mountsupervisor: recorded worker %d serves a different mount (server %q, remote root %q, layer %q); run drive9 umount first",
-			recorded.pid, recorded.server, recorded.remoteRoot, recorded.layer)
+		if explicitAdopt {
+			if recorded.pid != cfg.AdoptWorkerPID || recorded.creation != cfg.AdoptWorkerCreation {
+				_ = lock.Close()
+				return nil, fmt.Errorf("mountsupervisor: recorded worker %d (%s) is not the worker requested for adoption: run drive9 umount first",
+					recorded.pid, recorded.describe())
+			}
+		} else {
+			cfg.Adopt = true
+			cfg.AdoptWorkerPID = recorded.pid
+			cfg.AdoptWorkerCreation = recorded.creation
+		}
 	}
 	creation, _ := mountstate.ProcessCreationTime(os.Getpid())
 	now := cfg.Now()
 	s := &supervisor{
-		cfg:          cfg,
-		probeReady:   drive9fuse.ProbeMountPointReady,
-		lockFile:     lock,
-		backoff:      time.Second,
-		startedAt:    startedAt,
-		adopted:      cfg.Adopt && cfg.AdoptWorkerPID > 0,
-		autoAdopted:  !explicitAdopt && cfg.Adopt && cfg.AdoptWorkerPID > 0,
-		skipAdoption: skipAdoption,
+		cfg:         cfg,
+		probeReady:  drive9fuse.ProbeMountPointReady,
+		lockFile:    lock,
+		backoff:     time.Second,
+		startedAt:   startedAt,
+		adopted:     cfg.Adopt && cfg.AdoptWorkerPID > 0,
+		autoAdopted: !explicitAdopt && cfg.Adopt && cfg.AdoptWorkerPID > 0,
 		state: mountstate.SupervisorState{
 			PID:          os.Getpid(),
 			CreationTime: creation,
@@ -276,11 +278,6 @@ func (s *supervisor) loop() error {
 
 	recoverLayerLease := s.adopted || (s.cfg.RecoverLayerLease && s.cfg.LayerID != "" && !s.cfg.LayerReadOnly)
 	var leaseDeadline time.Time
-	if s.skipAdoption.live() {
-		s.logf("pre-start: live worker pid=%d serves a different mount (server %q, remote root %q, layer %q); cleaning instead of adopting",
-			s.skipAdoption.pid, s.skipAdoption.server, s.skipAdoption.remoteRoot, s.skipAdoption.layer)
-	}
-
 	// Adopt-by-monitor: do not force-clean a live healthy orphan worker.
 	if s.adopted {
 		if !processAlive(s.state.WorkerPID, s.state.WorkerCreation) {
@@ -1228,13 +1225,14 @@ func (s *supervisor) alert(event, detail string) {
 // It is read before this run persists its own state, because the persisted
 // state is the only record that a worker owns the FUSE endpoint.
 type recordedMount struct {
-	pid        int
-	creation   uint64
-	server     string
-	remoteRoot string
-	profile    string
-	layer      string
-	mountKind  string
+	pid           int
+	creation      uint64
+	server        string
+	remoteRoot    string
+	profile       string
+	layer         string
+	layerReadOnly bool
+	mountKind     string
 }
 
 // live reports whether the recorded worker is running with the identity it was
@@ -1247,7 +1245,7 @@ func (m recordedMount) live() bool {
 // sameMount reports whether an adopted worker serves the endpoint this run was
 // asked to mount. An adopted worker is never respawned, so adopting one whose
 // published identity differs would republish the requested server, remote root
-// or layer for a worker that serves another one.
+// or view for a worker that serves another one.
 func (m recordedMount) sameMount(cfg Config) bool {
 	if !sameMountField(m.server, cfg.Server) {
 		return false
@@ -1255,13 +1253,24 @@ func (m recordedMount) sameMount(cfg Config) bool {
 	if !sameMountField(m.remoteRoot, normalizeRemoteRoot(cfg.RemoteRoot)) {
 		return false
 	}
-	if !sameMountField(m.layer, cfg.LayerID) {
+	// The layer is the view the worker serves, and an empty value is the default
+	// view rather than an unspecified identity, so it must match exactly.
+	if strings.TrimSpace(m.layer) != strings.TrimSpace(cfg.LayerID) {
+		return false
+	}
+	if m.layerReadOnly != cfg.LayerReadOnly {
 		return false
 	}
 	if m.mountKind != "" && cfg.MountKind != "" && !sameMountField(m.mountKind, cfg.MountKind) {
 		return false
 	}
 	return true
+}
+
+// describe renders the endpoint a recorded worker serves for error messages.
+func (m recordedMount) describe() string {
+	return fmt.Sprintf("server %q, remote root %q, view %q (read-only %t), kind %q",
+		m.server, m.remoteRoot, m.layer, m.layerReadOnly, m.mountKind)
 }
 
 // sameMountField compares two identity fields, treating an empty value as
@@ -1304,6 +1313,7 @@ func recordedMountIdentity(mountPoint string) recordedMount {
 		m.pid, m.creation = ps.PID, ps.CreationTime
 	}
 	m.layer = ps.LayerID
+	m.layerReadOnly = ps.LayerReadOnly
 	m.mountKind = ps.MountKind
 	if m.server == "" {
 		m.server = ps.Server

@@ -124,9 +124,10 @@ func TestNewSupervisorDoesNotAdoptDeadWorker(t *testing.T) {
 	}
 }
 
-// Adoption must not republish the requested identity for a worker that serves a
-// different mount: an adopted worker is never respawned with the new arguments.
-func TestNewSupervisorSkipsAdoptionWhenRecordedMountDiffers(t *testing.T) {
+// Adoption must fail closed when the requested mount differs from the one the
+// live worker serves: falling through to the clean path would persist a
+// worker-less state and force-unmount the survivor.
+func TestNewSupervisorRejectsAdoptionWhenRecordedMountDiffers(t *testing.T) {
 	mp := t.TempDir()
 	pid, creation, _ := startStandInWorker(t)
 	if err := mountstate.WriteSupervisorState(mp, mountstate.SupervisorState{
@@ -142,28 +143,74 @@ func TestNewSupervisorSkipsAdoptionWhenRecordedMountDiffers(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = mountstate.ClearSupervisorState(mp) })
 
-	s, err := newSupervisor(Config{
+	_, err := newSupervisor(Config{
 		MountPoint: mp,
 		WorkerArgs: []string{"mount", "--foreground", mp},
 		Server:     "https://requested.example",
 		RemoteRoot: "/requested",
 	})
-	if err != nil {
-		t.Fatalf("newSupervisor: %v", err)
-	}
-	t.Cleanup(func() { s.unlock() })
-
-	if s.adopted || s.autoAdopted {
-		t.Fatal("a worker serving another server/remote root must not be adopted")
-	}
-	if !s.skipAdoption.live() {
-		t.Fatal("the skipped live worker must be recorded so the clean path can be logged")
-	}
-	if s.skipAdoption.pid != pid {
-		t.Fatalf("skipped worker pid = %d, want %d", s.skipAdoption.pid, pid)
+	if err == nil {
+		t.Fatal("a live worker serving another server/remote root must not be reused")
 	}
 	if !processAlive(pid, creation) {
-		t.Fatal("skipping adoption must not stop the live worker")
+		t.Fatal("rejecting adoption must not stop the live worker")
+	}
+}
+
+// The view (layer) a worker serves is a concrete identity: an empty layer is the
+// default view, not "unspecified", so it must match exactly.
+func TestNewSupervisorRejectsAdoptionWhenViewDiffers(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		recorded  string
+		requested string
+		readOnly  bool
+	}{
+		{name: "layer-vs-default-view", recorded: "layer-a", requested: ""},
+		{name: "default-view-vs-layer", recorded: "", requested: "layer-a"},
+		{name: "different-layers", recorded: "layer-a", requested: "layer-b"},
+		{name: "read-only-flag", recorded: "layer-a", requested: "layer-a", readOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := t.TempDir()
+			pid, creation, _ := startStandInWorker(t)
+			if err := mountstate.WriteSupervisorState(mp, mountstate.SupervisorState{
+				PID:            os.Getpid(),
+				MountPoint:     mp,
+				State:          mountstate.SupervisorStateRunning,
+				WorkerPID:      pid,
+				WorkerCreation: creation,
+			}); err != nil {
+				t.Fatalf("write prior supervisor state: %v", err)
+			}
+			if _, err := mountstate.WriteProcessState(mp, mountstate.ProcessState{
+				PID:           os.Getpid(),
+				Role:          mountstate.RoleSupervisor,
+				Supervise:     true,
+				WorkerPID:     pid,
+				MountPoint:    mp,
+				MountKind:     mountstate.MountKindFUSE,
+				LayerID:       tc.recorded,
+				LayerReadOnly: false,
+			}); err != nil {
+				t.Fatalf("write process state: %v", err)
+			}
+			t.Cleanup(func() { _ = mountstate.ClearSupervisorState(mp) })
+
+			_, err := newSupervisor(Config{
+				MountPoint:    mp,
+				WorkerArgs:    []string{"mount", "--foreground", mp},
+				MountKind:     mountstate.MountKindFUSE,
+				LayerID:       tc.requested,
+				LayerReadOnly: tc.readOnly,
+			})
+			if err == nil {
+				t.Fatal("a live worker serving another view must not be reused")
+			}
+			if !processAlive(pid, creation) {
+				t.Fatal("rejecting adoption must not stop the live worker")
+			}
+		})
 	}
 }
 
