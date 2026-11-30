@@ -3541,7 +3541,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						w.testBeforeSetAttrPendingLock(op.Path)
 					}
 					unlock := w.pathLocks.lock(op.Path)
-					if w.opts.Staging.Pending.HasPending(op.Path) {
+					h.mu.Lock()
+					stillBound := !h.unlinked && h.path == op.Path
+					h.mu.Unlock()
+					if stillBound && w.opts.Staging.Pending.HasPending(op.Path) {
 						_ = w.opts.Staging.Pending.UpdateMode(op.Path, op.Mode&0o7777)
 						journaledPending = true
 					}
@@ -3553,9 +3556,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					if w.uploader != nil {
 						rel = w.uploader.acquirePath(op.Path)
 					}
-					if _, ok := w.wbCache.GetMeta(op.Path); ok {
-						_ = w.wbCache.UpdateMode(op.Path, op.Mode&0o7777)
-						journaledCache = true
+					h.mu.Lock()
+					stillBound := !h.unlinked && h.path == op.Path
+					h.mu.Unlock()
+					if stillBound {
+						if _, ok := w.wbCache.GetMeta(op.Path); ok {
+							_ = w.wbCache.UpdateMode(op.Path, op.Mode&0o7777)
+							journaledCache = true
+						}
 					}
 					if rel != nil {
 						rel()
@@ -3567,13 +3575,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				// so it is not silently dropped when the handle closes without
 				// further writes.
 				if !anonymous && !journaledPending && !journaledCache {
-					h.mu.Lock()
-					applyNow := !h.dirty && !h.isNew && !h.unlinked && !h.closed && h.extent == nil
-					h.mu.Unlock()
-					if applyNow {
-						if err := h.applyPendingMode(ctx); err != nil {
-							return fs.Result{}, err
-						}
+					if err := h.applyPendingModeIfClean(ctx); err != nil {
+						return fs.Result{}, err
 					}
 				}
 				return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, nil
@@ -9786,9 +9789,25 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 // has landed (flush-time mode application). The server may briefly 404 a
 // path chmod right after its create upload — retries (postUploadMode).
 func (h *bufferingHandle) applyPendingMode(ctx context.Context) error {
+	return h.applyPendingModeGuarded(ctx, false)
+}
+
+// applyPendingModeIfClean publishes a deferred chmod only if the handle is
+// still clean, non-new, live, and not migrated to extent in the same h.mu
+// critical section that consumes pendingMode. If a concurrent write dirties
+// the handle first, pendingMode stays intact for the subsequent commit.
+func (h *bufferingHandle) applyPendingModeIfClean(ctx context.Context) error {
+	return h.applyPendingModeGuarded(ctx, true)
+}
+
+func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireClean bool) error {
 	h.modeMu.Lock()
 	defer h.modeMu.Unlock()
 	h.mu.Lock()
+	if requireClean && (h.dirty || h.isNew || h.closed || h.extent != nil) {
+		h.mu.Unlock()
+		return nil
+	}
 	mode, has, unlinked := h.pendingMode, h.hasPendingMode, h.unlinked
 	h.pendingMode, h.hasPendingMode = 0, false
 	h.mu.Unlock()
