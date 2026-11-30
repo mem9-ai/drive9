@@ -185,9 +185,10 @@ type Writeback struct {
 	opts       Options
 	// migrationLogged/migrationLogMu rate-limit the migration-refusal line
 	// to one per path per minute.
-	migrationLogged          map[string]time.Time
-	migrationLogMu           sync.Mutex
-	testBeforeAdoptModeFlush func()
+	migrationLogged              map[string]time.Time
+	migrationLogMu               sync.Mutex
+	testBeforeAdoptModeFlush     func()
+	testBeforeSetAttrPendingLock func(path string)
 	// extentGlobs/extentMatchCutoff are the compiled pattern-owned
 	// promotion rules (see Options.ExtentPatterns).
 	extentGlobs       []globMatcher
@@ -3536,6 +3537,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				// its chmod + pending cleanup instead of racing UpdateMode.
 				journaledPending := false
 				if w.opts.Staging != nil && !anonymous {
+					if w.testBeforeSetAttrPendingLock != nil {
+						w.testBeforeSetAttrPendingLock(op.Path)
+					}
 					unlock := w.pathLocks.lock(op.Path)
 					if w.opts.Staging.Pending.HasPending(op.Path) {
 						_ = w.opts.Staging.Pending.UpdateMode(op.Path, op.Mode&0o7777)
@@ -9782,25 +9786,39 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 // has landed (flush-time mode application). The server may briefly 404 a
 // path chmod right after its create upload — retries (postUploadMode).
 func (h *bufferingHandle) applyPendingMode(ctx context.Context) error {
+	h.modeMu.Lock()
+	defer h.modeMu.Unlock()
 	h.mu.Lock()
-	mode, has := h.pendingMode, h.hasPendingMode
+	mode, has, unlinked := h.pendingMode, h.hasPendingMode, h.unlinked
 	h.pendingMode, h.hasPendingMode = 0, false
 	h.mu.Unlock()
 	// The presence bit alone gates publication: mode == 0 is a genuine
 	// chmod(000), not "no pending mode" (chmod 000 on a dirty open handle
 	// was silently dropped at this boundary).
-	if !has {
+	if !has || unlinked {
 		return nil
 	}
 	err := retryPostUploadMode(ctx, func() error {
+		h.mu.Lock()
+		curPath, curUnlinked := h.path, h.unlinked
+		h.mu.Unlock()
+		if curUnlinked {
+			return nil
+		}
 		// v1 remoteChmodMode: the wire chmod carries permission bits
 		// only; the full 0o7777 stays in the local view.
-		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(h.path), mode&0o777)
+		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(curPath), mode&0o777)
 	})
 	if err != nil && client.IsNotFound(err) {
+		h.mu.Lock()
+		curPath, curUnlinked := h.path, h.unlinked
+		h.mu.Unlock()
+		if curUnlinked {
+			return nil
+		}
 		// the server can 404 a path
 		// chmod while the node is visible by stat; keep the mode local.
-		if _, serr := h.w.opts.Client.StatCtx(ctx, h.w.remotePath(h.path)); serr == nil {
+		if _, serr := h.w.opts.Client.StatCtx(ctx, h.w.remotePath(curPath)); serr == nil {
 			return nil
 		}
 	}

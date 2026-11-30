@@ -9,8 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
-
 	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
@@ -59,7 +57,9 @@ func TestChmodDuringQueuedCommitDoesNotOrphanPendingOrBreakRename(t *testing.T) 
 	cl := client.New(srv.URL, "")
 	cl.SetSmallFileThresholdForTests(1 << 20)
 	ledger, err := staging.NewStaging(t.TempDir())
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("NewStaging: %v", err)
+	}
 	t.Cleanup(ledger.Close)
 
 	wb, err := New(Options{
@@ -69,19 +69,37 @@ func TestChmodDuringQueuedCommitDoesNotOrphanPendingOrBreakRename(t *testing.T) 
 		Staging:                 ledger,
 		RemoteCommitWaitTimeout: 5 * time.Second,
 	})
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
 	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
 	t.Cleanup(unblockFirstPut)
 
+	chmodAtPendingLock := make(chan struct{})
+	var chmodHookOnce sync.Once
+	wb.testBeforeSetAttrPendingLock = func(path string) {
+		if path == srcPath {
+			chmodHookOnce.Do(func() { close(chmodAtPendingLock) })
+		}
+	}
+
 	terminal, err := core.New(cl, core.Options{})
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
 	ch, err := fs.NewChain(wb, terminal)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
 
 	ctx := context.Background()
 	h := open(t, ch, srcPath)
-	require.NoError(t, h.Write(ctx, 0, []byte(payload)))
-	require.NoError(t, h.Flush(ctx))
+	if err := h.Write(ctx, 0, []byte(payload)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := h.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
 
 	// Wait until the queued commit worker is actively uploading srcPath.
 	select {
@@ -102,41 +120,73 @@ func TestChmodDuringQueuedCommitDoesNotOrphanPendingOrBreakRename(t *testing.T) 
 		chmodDone <- cerr
 	}()
 
-	// Give chmod a brief moment to either run or wait on the path lock, then
-	// allow the upload and post-upload cleanup to complete.
-	time.Sleep(50 * time.Millisecond)
+	// Wait deterministically until OpSetAttr reaches the pathLocks boundary
+	// while the commit worker is still held in flight, then release the upload.
+	select {
+	case <-chmodAtPendingLock:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for OpSetAttr to reach pending lock boundary")
+	}
+	// Verify chmod is blocked behind the in-flight commit worker's path lock
+	// before releasing the upload.
+	select {
+	case cerr := <-chmodDone:
+		t.Fatalf("OpSetAttr returned prematurely while upload held pathLocks: err=%v", cerr)
+	default:
+	}
 	unblockFirstPut()
 
 	select {
 	case cerr := <-chmodDone:
-		require.NoError(t, cerr)
+		if cerr != nil {
+			t.Fatalf("OpSetAttr: %v", cerr)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for chmod to finish")
 	}
 
-	require.True(t, wb.queue.WaitPathDeadline(srcPath, 5*time.Second), "timed out waiting for commit queue to finish %s", srcPath)
-	require.False(t, ledger.Shadow.Has(srcPath), "shadow payload should be cleaned up after commit")
-	require.False(t, ledger.Pending.HasPending(srcPath), "pending entry must not be orphaned after commit + chmod")
+	if !wb.queue.WaitPathDeadline(srcPath, 5*time.Second) {
+		t.Fatalf("timed out waiting for commit queue to finish %s", srcPath)
+	}
+	if ledger.Shadow.Has(srcPath) {
+		t.Fatalf("shadow payload for %s should be cleaned up after commit", srcPath)
+	}
+	if ledger.Pending.HasPending(srcPath) {
+		t.Fatalf("pending entry for %s must not be orphaned after commit + chmod", srcPath)
+	}
 
 	// Rename srcPath -> dstPath must succeed without EIO or planting a conflict marker.
-	_, err = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: srcPath, Path2: dstPath})
-	require.NoError(t, err)
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: srcPath, Path2: dstPath}); err != nil {
+		t.Fatalf("OpRename %s -> %s: %v", srcPath, dstPath, err)
+	}
 
 	// Close the handle and verify clean drain with zero commit_queue_conflicts.
-	require.NoError(t, h.Release(ctx))
-	require.True(t, wb.queue.WaitPathDeadline(dstPath, 5*time.Second))
+	if err := h.Release(ctx); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if !wb.queue.WaitPathDeadline(dstPath, 5*time.Second) {
+		t.Fatalf("timed out waiting for commit queue to finish %s", dstPath)
+	}
 
-	reason, remaining := wb.DrainPending()
-	require.Equal(t, "", reason, "expected clean drain, got %s (%d remaining)", reason, remaining)
-	require.Equal(t, 0, remaining)
+	if reason, remaining := wb.DrainPending(); reason != "" || remaining != 0 {
+		t.Fatalf("expected clean drain, got reason=%q remaining=%d", reason, remaining)
+	}
 
 	// Verify destination data and mode landed remotely.
 	got, err := cl.ReadCtx(ctx, dstPath)
-	require.NoError(t, err)
-	require.Equal(t, payload, string(got))
+	if err != nil {
+		t.Fatalf("ReadCtx(%s): %v", dstPath, err)
+	}
+	if string(got) != payload {
+		t.Fatalf("remote payload = %q, want %q", string(got), payload)
+	}
 	st, err := cl.StatCtx(ctx, dstPath)
-	require.NoError(t, err)
-	require.Equal(t, uint32(0o755), st.Mode&0o7777)
+	if err != nil {
+		t.Fatalf("StatCtx(%s): %v", dstPath, err)
+	}
+	if gotMode := st.Mode & 0o7777; gotMode != 0o755 {
+		t.Fatalf("remote mode = %04o, want 0755", gotMode)
+	}
 }
 
 // TestChmodQueuedBeforeWorkerStartsDoesNotOrphanPending verifies the
@@ -179,7 +229,9 @@ func TestChmodQueuedBeforeWorkerStartsDoesNotOrphanPending(t *testing.T) {
 	cl := client.New(srv.URL, "")
 	cl.SetSmallFileThresholdForTests(1 << 20)
 	ledger, err := staging.NewStaging(t.TempDir())
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("NewStaging: %v", err)
+	}
 	t.Cleanup(ledger.Close)
 
 	wb, err := New(Options{
@@ -190,20 +242,32 @@ func TestChmodQueuedBeforeWorkerStartsDoesNotOrphanPending(t *testing.T) {
 		UploadConcurrency:       1, // saturate the single worker with blockerPath
 		RemoteCommitWaitTimeout: 5 * time.Second,
 	})
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
 	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
 	t.Cleanup(unblockBlocker)
 
 	terminal, err := core.New(cl, core.Options{})
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
 	ch, err := fs.NewChain(wb, terminal)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
 
 	ctx := context.Background()
 	hb := open(t, ch, blockerPath)
-	require.NoError(t, hb.Write(ctx, 0, []byte("block")))
-	require.NoError(t, hb.Flush(ctx))
-	require.NoError(t, hb.Release(ctx))
+	if err := hb.Write(ctx, 0, []byte("block")); err != nil {
+		t.Fatalf("blocker Write: %v", err)
+	}
+	if err := hb.Flush(ctx); err != nil {
+		t.Fatalf("blocker Flush: %v", err)
+	}
+	if err := hb.Release(ctx); err != nil {
+		t.Fatalf("blocker Release: %v", err)
+	}
 
 	select {
 	case <-blockerStarted:
@@ -214,34 +278,54 @@ func TestChmodQueuedBeforeWorkerStartsDoesNotOrphanPending(t *testing.T) {
 	// Stage srcPath while the single worker is busy, then chmod it BEFORE the
 	// worker pops srcPath from the queue.
 	h := open(t, ch, srcPath)
-	require.NoError(t, h.Write(ctx, 0, []byte(payload)))
-	require.NoError(t, h.Flush(ctx))
+	if err := h.Write(ctx, 0, []byte(payload)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := h.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
 
-	_, err = ch.Dispatch(ctx, &fs.Op{
+	if _, err := ch.Dispatch(ctx, &fs.Op{
 		Kind:    fs.OpSetAttr,
 		Path:    srcPath,
 		HasMode: true,
 		Mode:    0o750,
-	})
-	require.NoError(t, err)
+	}); err != nil {
+		t.Fatalf("OpSetAttr: %v", err)
+	}
 
 	// Unblock worker so srcPath commits and cleans up.
 	unblockBlocker()
-	require.True(t, wb.queue.WaitPathDeadline(srcPath, 5*time.Second))
-	require.False(t, ledger.Shadow.Has(srcPath), "shadow payload should be cleaned up after commit")
-	require.False(t, ledger.Pending.HasPending(srcPath), "pending entry must not be orphaned after pre-upload UpdateMode")
+	if !wb.queue.WaitPathDeadline(srcPath, 5*time.Second) {
+		t.Fatalf("timed out waiting for commit queue to finish %s", srcPath)
+	}
+	if ledger.Shadow.Has(srcPath) {
+		t.Fatalf("shadow payload for %s should be cleaned up after commit", srcPath)
+	}
+	if ledger.Pending.HasPending(srcPath) {
+		t.Fatalf("pending entry for %s must not be orphaned after pre-upload UpdateMode", srcPath)
+	}
 
 	// Rename must succeed cleanly with zero conflicts.
-	_, err = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: srcPath, Path2: dstPath})
-	require.NoError(t, err)
-	require.NoError(t, h.Release(ctx))
-	require.True(t, wb.queue.WaitPathDeadline(dstPath, 5*time.Second))
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: srcPath, Path2: dstPath}); err != nil {
+		t.Fatalf("OpRename %s -> %s: %v", srcPath, dstPath, err)
+	}
+	if err := h.Release(ctx); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if !wb.queue.WaitPathDeadline(dstPath, 5*time.Second) {
+		t.Fatalf("timed out waiting for commit queue to finish %s", dstPath)
+	}
 
-	reason, remaining := wb.DrainPending()
-	require.Equal(t, "", reason)
-	require.Equal(t, 0, remaining)
+	if reason, remaining := wb.DrainPending(); reason != "" || remaining != 0 {
+		t.Fatalf("expected clean drain, got reason=%q remaining=%d", reason, remaining)
+	}
 
 	st, err := cl.StatCtx(ctx, dstPath)
-	require.NoError(t, err)
-	require.Equal(t, uint32(0o750), st.Mode&0o7777)
+	if err != nil {
+		t.Fatalf("StatCtx(%s): %v", dstPath, err)
+	}
+	if gotMode := st.Mode & 0o7777; gotMode != 0o750 {
+		t.Fatalf("remote mode = %04o, want 0750", gotMode)
+	}
 }
