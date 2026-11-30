@@ -37,23 +37,21 @@ drive9 fs mkdir :/workspace
 
 ```bash
 mkdir -p "$HOME/drive9"
-drive9 mount --mode=fuse --durability=close-sync :/workspace "$HOME/drive9"
+drive9 mount :/workspace "$HOME/drive9"
 ```
 
-- `--durability=close-sync` commits writes remotely on both `close(2)` and `fsync(2)`, so files are immediately visible to remote readers once closed.
-- `--durability=fsync` allows `close(2)` to return before background upload finishes and commits remotely on explicit `fsync(2)` (under `--durability=fsync`, run an explicit `fsync` or `drive9 umount --require-drain` before reading the file remotely).
-
-4. Write a file through the mount and verify remote persistence:
+4. Write and read a file through the mount:
 
 ```bash
 printf 'hello from instabox\n' > "$HOME/drive9/hello.txt"
-drive9 fs cat :/workspace/hello.txt
+cat "$HOME/drive9/hello.txt"
 ```
 
-5. Cleanly drain pending writes and unmount when finished:
+5. Cleanly drain pending writes, unmount, and verify remote persistence:
 
 ```bash
 drive9 umount --require-drain "$HOME/drive9"
+drive9 fs cat :/workspace/hello.txt
 ```
 
 Confirm that `drive9 umount --require-drain` exits with status `0` before stopping the VM.
