@@ -146,6 +146,13 @@ func newSupervisor(cfg Config) (*supervisor, error) {
 	explicitAdopt := cfg.Adopt
 	recorded := recordedMountIdentity(cfg.MountPoint)
 	if recorded.live() {
+		if !recorded.viewKnown {
+			// The worker's view comes from its pidfile. Without it the layer and
+			// read-only mode are unknowable, and treating them as the default
+			// view would republish a view the worker may not serve.
+			_ = lock.Close()
+			return nil, fmt.Errorf("mountsupervisor: view metadata for worker %d is unavailable; run drive9 umount first", recorded.pid)
+		}
 		// A live worker keeps serving the endpoint it was started with, so this
 		// run may only take it over when it would describe that same endpoint.
 		// Anything else must fail closed: falling through to the clean path
@@ -1232,6 +1239,7 @@ type recordedMount struct {
 	layer         string
 	layerReadOnly bool
 	mountKind     string
+	viewKnown     bool
 }
 
 // live reports whether the recorded worker is running with the identity it was
@@ -1268,6 +1276,10 @@ func (m recordedMount) sameMount(cfg Config) bool {
 
 // describe renders the endpoint a recorded worker serves for error messages.
 func (m recordedMount) describe() string {
+	if !m.viewKnown {
+		return fmt.Sprintf("server %q, remote root %q, view unknown, kind %q",
+			m.server, m.remoteRoot, m.mountKind)
+	}
 	return fmt.Sprintf("server %q, remote root %q, view %q (read-only %t), kind %q",
 		m.server, m.remoteRoot, m.layer, m.layerReadOnly, m.mountKind)
 }
@@ -1314,6 +1326,7 @@ func recordedMountIdentity(mountPoint string) recordedMount {
 	m.layer = ps.LayerID
 	m.layerReadOnly = ps.LayerReadOnly
 	m.mountKind = ps.MountKind
+	m.viewKnown = true
 	if m.server == "" {
 		m.server = ps.Server
 	}

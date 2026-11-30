@@ -51,6 +51,16 @@ func writePriorSupervisorState(t *testing.T, mp string, pid int, creation uint64
 	}); err != nil {
 		t.Fatalf("write prior supervisor state: %v", err)
 	}
+	if _, err := mountstate.WriteProcessState(mp, mountstate.ProcessState{
+		PID:        os.Getpid(),
+		Role:       mountstate.RoleSupervisor,
+		Supervise:  true,
+		WorkerPID:  pid,
+		MountPoint: mp,
+		MountKind:  mountstate.MountKindFUSE,
+	}); err != nil {
+		t.Fatalf("write default process state: %v", err)
+	}
 	t.Cleanup(func() { _ = mountstate.ClearSupervisorState(mp) })
 }
 
@@ -300,5 +310,35 @@ func TestWaitAdoptedReadyFailsWhenProbeNeverPasses(t *testing.T) {
 	}
 	if !s.adoptHealthKilled {
 		t.Fatal("a readiness timeout must keep the restart path, not a clean stop")
+	}
+}
+
+// A live worker whose pidfile cannot be read has an unknowable view: treating
+// the missing layer as the default view would republish a view it may not serve.
+func TestNewSupervisorRejectsAdoptionWithoutViewMetadata(t *testing.T) {
+	mp := t.TempDir()
+	pid, creation, _ := startStandInWorker(t)
+	if err := mountstate.WriteSupervisorState(mp, mountstate.SupervisorState{
+		PID:            os.Getpid(),
+		MountPoint:     mp,
+		State:          mountstate.SupervisorStateRunning,
+		WorkerPID:      pid,
+		WorkerCreation: creation,
+	}); err != nil {
+		t.Fatalf("write prior supervisor state: %v", err)
+	}
+	t.Cleanup(func() { _ = mountstate.ClearSupervisorState(mp) })
+	// No process state: the view is unknown.
+
+	_, err := newSupervisor(Config{
+		MountPoint: mp,
+		WorkerArgs: []string{"mount", "--foreground", mp},
+		MountKind:  mountstate.MountKindFUSE,
+	})
+	if err == nil {
+		t.Fatal("adoption without readable view metadata must fail closed")
+	}
+	if !processAlive(pid, creation) {
+		t.Fatal("rejecting adoption must not stop the live worker")
 	}
 }
