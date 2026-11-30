@@ -26,7 +26,7 @@
     "example:just-bash": "npm run build && node examples/just-bash.mjs",
     "test": "npm run build && vitest run && node --test tests/package-smoke.mjs",
     "test:package": "npm run build && node --test tests/package-smoke.mjs",
-    "test:watch": "npm run build && vitest",
+    "test:watch": "npm run build -- --watch src --watch tests --watch examples --onSuccess \"vitest run\"",
     "lint": "tsc --noEmit",
     "example:bash-tool": "npm run build && node examples/bash-tool.mjs"
   },
