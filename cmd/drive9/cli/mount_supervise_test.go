@@ -747,3 +747,43 @@ func TestParentReturnsTerminalSupervisorStateDuringLeaseWait(t *testing.T) {
 		})
 	}
 }
+
+// The supervisor refuses to adopt a worker whose published identity differs from
+// the requested one, so ensure must forward the recorded remote root, profile and
+// pack paths for every mount kind (not only for layer mounts).
+func TestAdoptSupervisorCommandArgsForwardsRecordedMountIdentity(t *testing.T) {
+	mp := t.TempDir()
+	if err := mountstate.WriteSupervisorState(mp, mountstate.SupervisorState{
+		PID:        os.Getpid(),
+		MountPoint: mp,
+		State:      mountstate.SupervisorStateRunning,
+		WorkerPID:  42,
+		RemoteRoot: "/repo",
+		Profile:    "coding-agent",
+		PackPaths:  []string{"build"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mountstate.ClearSupervisorState(mp) })
+
+	args, err := adoptSupervisorCommandArgs(mp, "/tmp/x.log", "https://s", `["/mnt"]`, 42, 7, mountstate.MountKindFUSE, mountstate.ProcessState{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for i := 0; i < len(args)-1; i++ {
+		switch args[i] {
+		case "--remote-root", "--profile", "--pack-paths-json":
+			got[args[i]] = args[i+1]
+		}
+	}
+	if got["--remote-root"] != "/repo" {
+		t.Fatalf("args %v: --remote-root=%q", args, got["--remote-root"])
+	}
+	if got["--profile"] != "coding-agent" {
+		t.Fatalf("args %v: --profile=%q", args, got["--profile"])
+	}
+	if got["--pack-paths-json"] != `["build"]` {
+		t.Fatalf("args %v: --pack-paths-json=%q", args, got["--pack-paths-json"])
+	}
+}

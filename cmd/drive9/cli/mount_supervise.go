@@ -393,16 +393,59 @@ func adoptSupervisorCommandArgs(mp, logPath, storedServer, sanitizedJSON string,
 		args = append(args, "--mount-kind", mountKind)
 	}
 	if packState.LayerID != "" {
-		packPaths, err := json.Marshal(packState.PackPaths)
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, "--layer-id-meta", packState.LayerID, "--local-root-meta", packState.LocalRoot, "--remote-root", packState.RemoteRoot, "--profile", packState.Profile, "--pack-paths-json", string(packPaths))
+		args = append(args, "--layer-id-meta", packState.LayerID, "--local-root-meta", packState.LocalRoot)
 		if packState.LayerReadOnly {
 			args = append(args, "--layer-read-only-meta")
 		}
 	}
+	// Describe the endpoint the adopted worker actually serves. The supervisor
+	// refuses to adopt a worker whose published identity differs from the
+	// requested one, so the recorded remote root/profile/pack paths must be
+	// forwarded for every mount kind, not only for layer mounts.
+	remoteRoot, profile, packPaths := recordedAdoptIdentity(mp, packState)
+	if remoteRoot != "" {
+		args = append(args, "--remote-root", remoteRoot)
+	}
+	if profile != "" {
+		args = append(args, "--profile", profile)
+	}
+	if len(packPaths) > 0 {
+		encoded, err := json.Marshal(packPaths)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--pack-paths-json", string(encoded))
+	}
 	return args, nil
+}
+
+// recordedAdoptIdentity returns the mount identity the adopted worker published,
+// preferring the caller's copy and falling back to the recorded state files.
+func recordedAdoptIdentity(mp string, packState mountstate.ProcessState) (remoteRoot, profile string, packPaths []string) {
+	remoteRoot, profile, packPaths = packState.RemoteRoot, packState.Profile, packState.PackPaths
+	if st, _, err := mountstate.ReadSupervisorState(mp); err == nil {
+		if remoteRoot == "" {
+			remoteRoot = st.RemoteRoot
+		}
+		if profile == "" {
+			profile = st.Profile
+		}
+		if len(packPaths) == 0 {
+			packPaths = st.PackPaths
+		}
+	}
+	if ps, _, err := mountstate.ReadProcessState(mp); err == nil {
+		if remoteRoot == "" {
+			remoteRoot = ps.RemoteRoot
+		}
+		if profile == "" {
+			profile = ps.Profile
+		}
+		if len(packPaths) == 0 {
+			packPaths = ps.PackPaths
+		}
+	}
+	return remoteRoot, profile, packPaths
 }
 
 // ensureAdoptSupervisor starts a poll-based supervisor over a live orphan worker.
