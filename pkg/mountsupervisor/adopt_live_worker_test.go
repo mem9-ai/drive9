@@ -609,9 +609,32 @@ func TestNewSupervisorAdoptsMatchingLayerAndReadOnly(t *testing.T) {
 		t.Fatalf("adopted identity = (%d,%d), want (%d,%d)",
 			s.state.WorkerPID, s.state.WorkerCreation, pid, creation)
 	}
-	if s.cfg.LayerID != "layer-a" || !s.cfg.LayerReadOnly {
+	// The pidfile is the record status and pack read, and publication merges it
+	// with this run's config, so publish over a pidfile that no longer carries a
+	// view: the verified layer has to come from the adoption, not from the file.
+	if _, err := mountstate.WriteProcessState(mp, mountstate.ProcessState{
+		PID:          pid,
+		CreationTime: creation,
+		Role:         mountstate.RoleWorker,
+		Supervise:    true,
+		MountPoint:   mp,
+		MountKind:    mountstate.MountKindFUSE,
+	}); err != nil {
+		t.Fatalf("rewrite worker process state: %v", err)
+	}
+	if err := s.writeAuthoritativeProcessState(); err != nil {
+		t.Fatalf("publish process state: %v", err)
+	}
+	ps, _, err := mountstate.ReadProcessState(mp)
+	if err != nil {
+		t.Fatalf("read published process state: %v", err)
+	}
+	if ps.LayerID != "layer-a" || !ps.LayerReadOnly {
 		t.Fatalf("published view = (%q,%v), want (layer-a,true): the adopted worker serves that view",
-			s.cfg.LayerID, s.cfg.LayerReadOnly)
+			ps.LayerID, ps.LayerReadOnly)
+	}
+	if ps.WorkerPID != pid {
+		t.Fatalf("published worker pid = %d, want %d", ps.WorkerPID, pid)
 	}
 	if !processAlive(pid, creation) {
 		t.Fatal("adoption must not stop the live worker")
