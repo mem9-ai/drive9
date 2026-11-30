@@ -342,3 +342,141 @@ func TestNewSupervisorRejectsAdoptionWithoutViewMetadata(t *testing.T) {
 		t.Fatal("rejecting adoption must not stop the live worker")
 	}
 }
+
+func writeAdoptState(t *testing.T, mp string, pid int, creation uint64, ps mountstate.ProcessState) {
+	t.Helper()
+	if err := mountstate.WriteSupervisorState(mp, mountstate.SupervisorState{
+		PID:            os.Getpid(),
+		MountPoint:     mp,
+		State:          mountstate.SupervisorStateRunning,
+		WorkerPID:      pid,
+		WorkerCreation: creation,
+	}); err != nil {
+		t.Fatalf("write supervisor state: %v", err)
+	}
+	ps.PID = os.Getpid()
+	ps.Role = mountstate.RoleSupervisor
+	ps.Supervise = true
+	ps.WorkerPID = pid
+	ps.MountPoint = mp
+	if ps.MountKind == "" {
+		ps.MountKind = mountstate.MountKindFUSE
+	}
+	if _, err := mountstate.WriteProcessState(mp, ps); err != nil {
+		t.Fatalf("write process state: %v", err)
+	}
+	t.Cleanup(func() { _ = mountstate.ClearSupervisorState(mp) })
+}
+
+// Two tenants normally share the server URL, the default root and no layer, so
+// the credential is the only thing that distinguishes them: a different key must
+// not take over the surviving worker.
+func TestNewSupervisorRejectsAdoptionWhenCredentialDiffers(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		recorded  mountstate.ProcessState
+		requested []string
+		wantAdopt bool
+	}{
+		{
+			name:      "different-api-key",
+			recorded:  mountstate.ProcessState{APIKey: "key-a", CredentialKind: mountstate.CredentialKindAPIKey},
+			requested: []string{"DRIVE9_API_KEY=key-b"},
+		},
+		{
+			name:      "missing-recorded-credential",
+			recorded:  mountstate.ProcessState{},
+			requested: []string{"DRIVE9_API_KEY=key-a"},
+		},
+		{
+			name:      "owner-key-vs-scoped-token",
+			recorded:  mountstate.ProcessState{APIKey: "key-a", CredentialKind: mountstate.CredentialKindAPIKey},
+			requested: []string{"DRIVE9_TOKEN=tok-b"},
+		},
+		{
+			name:      "matching-api-key",
+			recorded:  mountstate.ProcessState{APIKey: "key-a", CredentialKind: mountstate.CredentialKindAPIKey},
+			requested: []string{"DRIVE9_API_KEY=key-a"},
+			wantAdopt: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := t.TempDir()
+			pid, creation, _ := startStandInWorker(t)
+			writeAdoptState(t, mp, pid, creation, tc.recorded)
+
+			s, err := newSupervisor(Config{
+				MountPoint: mp,
+				WorkerArgs: []string{"mount", "--foreground", mp},
+				Env:        tc.requested,
+			})
+			if tc.wantAdopt {
+				if err != nil {
+					t.Fatalf("matching credential must be adopted: %v", err)
+				}
+				t.Cleanup(func() { s.unlock() })
+				if !s.adopted {
+					t.Fatal("expected adoption for a matching credential")
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("a differing or unavailable credential must not be adopted")
+			}
+			if !processAlive(pid, creation) {
+				t.Fatal("rejecting adoption must not stop the live worker")
+			}
+		})
+	}
+}
+
+// Profile and local overlay root are published by the supervisor, so they are
+// part of the identity too.
+func TestNewSupervisorRejectsAdoptionWhenProfileOrLocalRootDiffers(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recorded mountstate.ProcessState
+		profile  string
+		local    string
+	}{
+		{name: "profile", recorded: mountstate.ProcessState{Profile: "portable"}, profile: "none"},
+		{name: "local-root", recorded: mountstate.ProcessState{LocalRoot: "/base"}, local: "/other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := t.TempDir()
+			pid, creation, _ := startStandInWorker(t)
+			writeAdoptState(t, mp, pid, creation, tc.recorded)
+
+			_, err := newSupervisor(Config{
+				MountPoint: mp,
+				WorkerArgs: []string{"mount", "--foreground", mp},
+				Profile:    tc.profile,
+				LocalRoot:  tc.local,
+			})
+			if err == nil {
+				t.Fatal("a differing profile/local root must not be adopted")
+			}
+			if !processAlive(pid, creation) {
+				t.Fatal("rejecting adoption must not stop the live worker")
+			}
+		})
+	}
+}
+
+// An empty requested mount kind is the FUSE default, so it must not adopt a live
+// object worker.
+func TestNewSupervisorResolvesDefaultMountKind(t *testing.T) {
+	mp := t.TempDir()
+	pid, creation, _ := startStandInWorker(t)
+	writeAdoptState(t, mp, pid, creation, mountstate.ProcessState{MountKind: mountstate.MountKindObject})
+
+	if _, err := newSupervisor(Config{
+		MountPoint: mp,
+		WorkerArgs: []string{"mount", "--foreground", mp},
+	}); err == nil {
+		t.Fatal("a default FUSE request must not adopt an object worker")
+	}
+	if !processAlive(pid, creation) {
+		t.Fatal("rejecting adoption must not stop the live worker")
+	}
+}

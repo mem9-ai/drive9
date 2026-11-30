@@ -787,3 +787,46 @@ func TestAdoptSupervisorCommandArgsForwardsRecordedMountIdentity(t *testing.T) {
 		t.Fatalf("args %v: --pack-paths-json=%q", args, got["--pack-paths-json"])
 	}
 }
+
+// A local overlay has a local root without a layer: ensure must forward it so the
+// adopted supervisor does not clear the recorded root.
+func TestAdoptSupervisorCommandArgsForwardsLocalRootWithoutLayer(t *testing.T) {
+	mp := t.TempDir()
+	args, err := adoptSupervisorCommandArgs(mp, "/tmp/x.log", "https://s", `["/mnt"]`, 42, 7, mountstate.MountKindFUSE, mountstate.ProcessState{LocalRoot: "/base"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ""
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "--local-root-meta" {
+			got = args[i+1]
+		}
+	}
+	if got != "/base" {
+		t.Fatalf("args %v: --local-root-meta=%q", args, got)
+	}
+}
+
+// A pidfile that belongs to another worker must not supply the adopted identity.
+func TestRecordedAdoptIdentityIgnoresStalePidfile(t *testing.T) {
+	mp := t.TempDir()
+	if _, err := mountstate.WriteProcessState(mp, mountstate.ProcessState{
+		PID:        os.Getpid(),
+		Role:       mountstate.RoleSupervisor,
+		Supervise:  true,
+		WorkerPID:  999,
+		MountPoint: mp,
+		MountKind:  mountstate.MountKindFUSE,
+		RemoteRoot: "/stale",
+		Profile:    "portable",
+		PackPaths:  []string{"stale/"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mountstate.ClearSupervisorState(mp) })
+
+	remoteRoot, profile, packs := recordedAdoptIdentity(mp, mountstate.ProcessState{}, 42)
+	if remoteRoot != "" || profile != "" || len(packs) != 0 {
+		t.Fatalf("stale pidfile leaked into adoption identity: %q %q %v", remoteRoot, profile, packs)
+	}
+}

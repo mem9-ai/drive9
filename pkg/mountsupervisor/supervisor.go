@@ -860,28 +860,8 @@ func (s *supervisor) writeAuthoritativeProcessState() error {
 	base.PackPaths = append([]string(nil), s.cfg.PackPaths...)
 	// Credentials: always derive from the current env snapshot; never keep
 	// stale secrets from a previous mount's pidfile.
-	envAPIKey, envToken := "", ""
-	for _, kv := range s.cfg.Env {
-		if after, ok := strings.CutPrefix(kv, "DRIVE9_API_KEY="); ok && after != "" {
-			envAPIKey = after
-		}
-		if after, ok := strings.CutPrefix(kv, "DRIVE9_VAULT_TOKEN="); ok && after != "" {
-			envToken = after
-		}
-		if after, ok := strings.CutPrefix(kv, "DRIVE9_TOKEN="); ok && after != "" && envToken == "" {
-			envToken = after
-		}
-	}
-	base.APIKey = ""
-	base.Token = ""
-	base.CredentialKind = ""
-	if envToken != "" {
-		base.Token = envToken
-		base.CredentialKind = mountstate.CredentialKindToken
-	} else if envAPIKey != "" {
-		base.APIKey = envAPIKey
-		base.CredentialKind = mountstate.CredentialKindAPIKey
-	}
+	envAPIKey, envToken, envKind := requestedCredential(s.cfg)
+	base.APIKey, base.Token, base.CredentialKind = envAPIKey, envToken, envKind
 	// Component / kind always reflect this supervisor (never keep stale vault/webdav).
 	base.Component = "drive9-fuse-supervisor"
 	if s.cfg.MountKind != "" {
@@ -1227,6 +1207,29 @@ func (s *supervisor) alert(event, detail string) {
 	}
 }
 
+// requestedCredential returns the credential this run would publish, derived from
+// the same environment snapshot writeAuthoritativeProcessState uses.
+func requestedCredential(cfg Config) (apiKey, token, kind string) {
+	for _, kv := range cfg.Env {
+		if after, ok := strings.CutPrefix(kv, "DRIVE9_API_KEY="); ok && after != "" {
+			apiKey = after
+		}
+		if after, ok := strings.CutPrefix(kv, "DRIVE9_VAULT_TOKEN="); ok && after != "" {
+			token = after
+		}
+		if after, ok := strings.CutPrefix(kv, "DRIVE9_TOKEN="); ok && after != "" && token == "" {
+			token = after
+		}
+	}
+	if token != "" {
+		return "", token, mountstate.CredentialKindToken
+	}
+	if apiKey != "" {
+		return apiKey, "", mountstate.CredentialKindAPIKey
+	}
+	return "", "", ""
+}
+
 // recordedMount is the mount identity published for a live (or stale) worker.
 // It is read before this run persists its own state, because the persisted
 // state is the only record that a worker owns the FUSE endpoint.
@@ -1239,6 +1242,10 @@ type recordedMount struct {
 	layer         string
 	layerReadOnly bool
 	mountKind     string
+	localRoot     string
+	apiKey        string
+	token         string
+	credential    string
 	viewKnown     bool
 }
 
@@ -1268,20 +1275,45 @@ func (m recordedMount) sameMount(cfg Config) bool {
 	if m.layerReadOnly != cfg.LayerReadOnly {
 		return false
 	}
-	if m.mountKind != "" && cfg.MountKind != "" && !sameMountField(m.mountKind, cfg.MountKind) {
+	// Two tenants normally share the server URL, the default root and no layer,
+	// so the credential is what distinguishes them: adopting across a different
+	// tenant or a narrower/wider authorization would serve the survivor's data
+	// while publishing the requested credential.
+	if !m.sameCredential(cfg) {
+		return false
+	}
+	if m.profile != cfg.Profile {
+		return false
+	}
+	if m.localRoot != cfg.LocalRoot {
+		return false
+	}
+	// An empty requested kind is the FUSE default, not "unspecified".
+	requestedKind := cfg.MountKind
+	if requestedKind == "" {
+		requestedKind = mountstate.MountKindFUSE
+	}
+	if m.mountKind != "" && !sameMountField(m.mountKind, requestedKind) {
 		return false
 	}
 	return true
 }
 
+// sameCredential reports whether this run would publish the same credential the
+// worker is authenticated with. Secrets are compared verbatim and never logged.
+func (m recordedMount) sameCredential(cfg Config) bool {
+	apiKey, token, kind := requestedCredential(cfg)
+	return m.apiKey == apiKey && m.token == token && m.credential == kind
+}
+
 // describe renders the endpoint a recorded worker serves for error messages.
 func (m recordedMount) describe() string {
 	if !m.viewKnown {
-		return fmt.Sprintf("server %q, remote root %q, view unknown, kind %q",
-			m.server, m.remoteRoot, m.mountKind)
+		return fmt.Sprintf("server %q, remote root %q, view unknown, kind %q, credential %q",
+			m.server, m.remoteRoot, m.mountKind, m.credential)
 	}
-	return fmt.Sprintf("server %q, remote root %q, view %q (read-only %t), kind %q",
-		m.server, m.remoteRoot, m.layer, m.layerReadOnly, m.mountKind)
+	return fmt.Sprintf("server %q, remote root %q, view %q (read-only %t), kind %q, credential %q",
+		m.server, m.remoteRoot, m.layer, m.layerReadOnly, m.mountKind, m.credential)
 }
 
 // sameMountField compares two identity fields, treating an empty value as
@@ -1326,6 +1358,8 @@ func recordedMountIdentity(mountPoint string) recordedMount {
 	m.layer = ps.LayerID
 	m.layerReadOnly = ps.LayerReadOnly
 	m.mountKind = ps.MountKind
+	m.localRoot = ps.LocalRoot
+	m.apiKey, m.token, m.credential = ps.APIKey, ps.Token, ps.CredentialKind
 	m.viewKnown = true
 	if m.server == "" {
 		m.server = ps.Server

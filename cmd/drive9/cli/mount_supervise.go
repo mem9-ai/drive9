@@ -392,8 +392,13 @@ func adoptSupervisorCommandArgs(mp, logPath, storedServer, sanitizedJSON string,
 	if mountKind != "" {
 		args = append(args, "--mount-kind", mountKind)
 	}
+	// A local overlay (coding-agent/portable) has a local root without a layer,
+	// and the supervisor publishes both, so forward it for every mount kind.
+	if packState.LocalRoot != "" {
+		args = append(args, "--local-root-meta", packState.LocalRoot)
+	}
 	if packState.LayerID != "" {
-		args = append(args, "--layer-id-meta", packState.LayerID, "--local-root-meta", packState.LocalRoot)
+		args = append(args, "--layer-id-meta", packState.LayerID)
 		if packState.LayerReadOnly {
 			args = append(args, "--layer-read-only-meta")
 		}
@@ -402,7 +407,7 @@ func adoptSupervisorCommandArgs(mp, logPath, storedServer, sanitizedJSON string,
 	// refuses to adopt a worker whose published identity differs from the
 	// requested one, so the recorded remote root/profile/pack paths must be
 	// forwarded for every mount kind, not only for layer mounts.
-	remoteRoot, profile, packPaths := recordedAdoptIdentity(mp, packState)
+	remoteRoot, profile, packPaths := recordedAdoptIdentity(mp, packState, workerPID)
 	if remoteRoot != "" {
 		args = append(args, "--remote-root", remoteRoot)
 	}
@@ -421,9 +426,9 @@ func adoptSupervisorCommandArgs(mp, logPath, storedServer, sanitizedJSON string,
 
 // recordedAdoptIdentity returns the mount identity the adopted worker published,
 // preferring the caller's copy and falling back to the recorded state files.
-func recordedAdoptIdentity(mp string, packState mountstate.ProcessState) (remoteRoot, profile string, packPaths []string) {
+func recordedAdoptIdentity(mp string, packState mountstate.ProcessState, workerPID int) (remoteRoot, profile string, packPaths []string) {
 	remoteRoot, profile, packPaths = packState.RemoteRoot, packState.Profile, packState.PackPaths
-	if st, _, err := mountstate.ReadSupervisorState(mp); err == nil {
+	if st, _, err := mountstate.ReadSupervisorState(mp); err == nil && (st.WorkerPID == 0 || st.WorkerPID == workerPID) {
 		if remoteRoot == "" {
 			remoteRoot = st.RemoteRoot
 		}
@@ -434,7 +439,9 @@ func recordedAdoptIdentity(mp string, packState mountstate.ProcessState) (remote
 			packPaths = st.PackPaths
 		}
 	}
-	if ps, _, err := mountstate.ReadProcessState(mp); err == nil {
+	// Only trust a pidfile that describes this worker; a stale one would publish
+	// another mount's identity for the adopted worker.
+	if ps, _, err := mountstate.ReadProcessState(mp); err == nil && (ps.WorkerPID == workerPID || ps.PID == workerPID) {
 		if remoteRoot == "" {
 			remoteRoot = ps.RemoteRoot
 		}
