@@ -586,3 +586,34 @@ func TestNewSupervisorAdoptsWorkerWrittenPidfile(t *testing.T) {
 		t.Fatal("adoption must not stop the live worker")
 	}
 }
+
+// A worker that serves exactly the requested view — same non-empty layer and the
+// same read-only flag — must be adopted, and the run publishes that view.
+func TestNewSupervisorAdoptsMatchingLayerAndReadOnly(t *testing.T) {
+	mp := t.TempDir()
+	pid, creation, _ := startStandInWorker(t)
+	writeAdoptState(t, mp, pid, creation, mountstate.ProcessState{LayerID: "layer-a", LayerReadOnly: true})
+
+	s, err := newSupervisor(Config{
+		MountPoint:    mp,
+		WorkerArgs:    []string{"mount", "--foreground", mp},
+		MountKind:     mountstate.MountKindFUSE,
+		LayerID:       "layer-a",
+		LayerReadOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("a worker serving the requested view must be adopted: %v", err)
+	}
+	t.Cleanup(func() { s.unlock() })
+	if !s.adopted || s.state.WorkerPID != pid || s.state.WorkerCreation != creation {
+		t.Fatalf("adopted identity = (%d,%d), want (%d,%d)",
+			s.state.WorkerPID, s.state.WorkerCreation, pid, creation)
+	}
+	if s.cfg.LayerID != "layer-a" || !s.cfg.LayerReadOnly {
+		t.Fatalf("published view = (%q,%v), want (layer-a,true): the adopted worker serves that view",
+			s.cfg.LayerID, s.cfg.LayerReadOnly)
+	}
+	if !processAlive(pid, creation) {
+		t.Fatal("adoption must not stop the live worker")
+	}
+}
