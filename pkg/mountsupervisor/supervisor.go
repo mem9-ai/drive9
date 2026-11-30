@@ -81,18 +81,20 @@ type supervisor struct {
 	cfg        Config
 	probeReady func(string) error
 
-	mu             sync.Mutex
-	state          mountstate.SupervisorState
-	stopErr        error // retained across idempotent stopWorker/shutdownClean calls
-	stopRequested  bool
-	workerCmd      *exec.Cmd
-	workerWait     chan exitResult
-	restarts       []time.Time
-	permanentFails int
-	backoff        time.Duration
-	lockFile       *os.File
-	adopted        bool
-	startedAt      time.Time
+	mu                sync.Mutex
+	state             mountstate.SupervisorState
+	stopErr           error // retained across idempotent stopWorker/shutdownClean calls
+	stopRequested     bool
+	workerCmd         *exec.Cmd
+	workerWait        chan exitResult
+	restarts          []time.Time
+	permanentFails    int
+	backoff           time.Duration
+	lockFile          *os.File
+	adopted           bool
+	autoAdopted       bool // adopted without an explicit Adopt request (prior supervisor died)
+	adoptHealthKilled bool // the adopted worker was stopped because it failed health checks
+	startedAt         time.Time
 
 	healthFails   int
 	lastHealth    string
@@ -135,15 +137,54 @@ func newSupervisor(cfg Config) (*supervisor, error) {
 	// (sticky tokens from SIGKILL-path umount). A token newer than startedAt
 	// is a concurrent intentional stop — honor it, do not clear.
 	clearStaleStopToken(cfg.MountPoint, startedAt)
+	// A previous supervisor may have died while its worker kept serving the
+	// FUSE endpoint. The worker still owns that endpoint, so this run must take
+	// it over instead of persisting a worker-less state: persisting first would
+	// erase the only evidence of the live owner, and the pre-start clean would
+	// then force-unmount a healthy mount while a second process shares its
+	// staging directory.
+	explicitAdopt := cfg.Adopt
+	recorded := recordedMountIdentity(cfg.MountPoint)
+	if recorded.live() {
+		if !recorded.viewKnown {
+			// The worker's view comes from its pidfile. Without it the layer and
+			// read-only mode are unknowable, and treating them as the default
+			// view would republish a view the worker may not serve.
+			_ = lock.Close()
+			return nil, fmt.Errorf("mountsupervisor: view metadata for worker %d is unavailable; run drive9 umount first", recorded.pid)
+		}
+		// A live worker keeps serving the endpoint it was started with, so this
+		// run may only take it over when it would describe that same endpoint.
+		// Anything else must fail closed: falling through to the clean path
+		// would persist a worker-less state, and the pre-start clean would then
+		// force-unmount the survivor.
+		if !recorded.sameMount(cfg) {
+			_ = lock.Close()
+			return nil, fmt.Errorf("mountsupervisor: worker %d still serves %s; a different mount cannot reuse it: run drive9 umount first",
+				recorded.pid, recorded.describe())
+		}
+		if explicitAdopt {
+			if recorded.pid != cfg.AdoptWorkerPID || recorded.creation != cfg.AdoptWorkerCreation {
+				_ = lock.Close()
+				return nil, fmt.Errorf("mountsupervisor: recorded worker %d (%s) is not the worker requested for adoption: run drive9 umount first",
+					recorded.pid, recorded.describe())
+			}
+		} else {
+			cfg.Adopt = true
+			cfg.AdoptWorkerPID = recorded.pid
+			cfg.AdoptWorkerCreation = recorded.creation
+		}
+	}
 	creation, _ := mountstate.ProcessCreationTime(os.Getpid())
 	now := cfg.Now()
 	s := &supervisor{
-		cfg:        cfg,
-		probeReady: drive9fuse.ProbeMountPointReady,
-		lockFile:   lock,
-		backoff:    time.Second,
-		startedAt:  startedAt,
-		adopted:    cfg.Adopt && cfg.AdoptWorkerPID > 0,
+		cfg:         cfg,
+		probeReady:  drive9fuse.ProbeMountPointReady,
+		lockFile:    lock,
+		backoff:     time.Second,
+		startedAt:   startedAt,
+		adopted:     cfg.Adopt && cfg.AdoptWorkerPID > 0,
+		autoAdopted: !explicitAdopt && cfg.Adopt && cfg.AdoptWorkerPID > 0,
 		state: mountstate.SupervisorState{
 			PID:          os.Getpid(),
 			CreationTime: creation,
@@ -251,21 +292,50 @@ func (s *supervisor) loop() error {
 		} else {
 			s.setState(mountstate.SupervisorStateRunning)
 			_ = s.writeAuthoritativeProcessState()
-			s.logf("adopt: monitoring existing worker pid=%d", s.state.WorkerPID)
-			notifyReady()
-			// Poll-based supervise (no waitpid on non-child).
-			res, stop := s.superviseAdopted(sigCh)
-			if stop {
-				return s.shutdownClean()
+			if s.autoAdopted {
+				s.logf("adopt: taking over live worker pid=%d left by a previous supervisor", s.state.WorkerPID)
+			} else {
+				s.logf("adopt: monitoring existing worker pid=%d", s.state.WorkerPID)
 			}
-			s.adopted = false
-			s.clearWorker()
-			code, reason := s.classifyExit(res.err)
-			s.recordExit(code, reason)
-			if s.isStopRequested() || mountstate.StopTokenPresent(s.cfg.MountPoint) {
+			// The previous supervisor may have died while its worker was still
+			// mounting, so readiness is only published after the same probe a
+			// spawned worker must pass.
+			switch s.waitAdoptedReady(sigCh) {
+			case adoptedReadyStopped:
 				return s.shutdownClean()
+			case adoptedReadyFailed:
+				s.adopted = false
+				s.clearWorker()
+				if s.isStopRequested() || mountstate.StopTokenPresent(s.cfg.MountPoint) {
+					return s.shutdownClean()
+				}
+				// Fall through to the restart path; the adopted worker is gone.
+			case adoptedReadyOK:
+				notifyReady()
+				// Poll-based supervise (no waitpid on non-child).
+				res, stop := s.superviseAdopted(sigCh)
+				if stop {
+					return s.shutdownClean()
+				}
+				s.adopted = false
+				s.clearWorker()
+				code, reason := s.classifyExit(res.err)
+				s.recordExit(code, reason)
+				if s.isStopRequested() || mountstate.StopTokenPresent(s.cfg.MountPoint) {
+					return s.shutdownClean()
+				}
+				// A worker we stopped for failing health checks is recoverable, and
+				// an inconclusive probe (error or timeout) does not prove the mount
+				// is gone: both stay on the restart path. Only a successful probe
+				// reporting an inactive mount takes the clean stop.
+				if !s.adoptHealthKilled {
+					if active, probeErr := drive9fuse.ActiveMountPointBounded(s.cfg.MountPoint); probeErr == nil && !active {
+						s.logf("adopt: worker gone and mount inactive; stopping")
+						return s.shutdownClean()
+					}
+				}
+				// Fall through into normal restart/spawn path below.
 			}
-			// Fall through into normal restart/spawn path below.
 		}
 	}
 
@@ -581,6 +651,7 @@ func (s *supervisor) superviseAdopted(sigCh <-chan os.Signal) (exitResult, bool)
 				if s.healthFails >= s.cfg.HealthFailures {
 					s.logf("adopt: health failed %d times; stopping worker: %s", s.healthFails, s.lastHealthErr)
 					s.alert("mount_unhealthy", s.lastHealthErr)
+					s.adoptHealthKilled = true
 					s.stopAdoptedWorker()
 					return exitResult{err: drive9fuse.ExitUnhealthyErr(s.lastHealthErr)}, false
 				}
@@ -789,28 +860,8 @@ func (s *supervisor) writeAuthoritativeProcessState() error {
 	base.PackPaths = append([]string(nil), s.cfg.PackPaths...)
 	// Credentials: always derive from the current env snapshot; never keep
 	// stale secrets from a previous mount's pidfile.
-	envAPIKey, envToken := "", ""
-	for _, kv := range s.cfg.Env {
-		if after, ok := strings.CutPrefix(kv, "DRIVE9_API_KEY="); ok && after != "" {
-			envAPIKey = after
-		}
-		if after, ok := strings.CutPrefix(kv, "DRIVE9_VAULT_TOKEN="); ok && after != "" {
-			envToken = after
-		}
-		if after, ok := strings.CutPrefix(kv, "DRIVE9_TOKEN="); ok && after != "" && envToken == "" {
-			envToken = after
-		}
-	}
-	base.APIKey = ""
-	base.Token = ""
-	base.CredentialKind = ""
-	if envToken != "" {
-		base.Token = envToken
-		base.CredentialKind = mountstate.CredentialKindToken
-	} else if envAPIKey != "" {
-		base.APIKey = envAPIKey
-		base.CredentialKind = mountstate.CredentialKindAPIKey
-	}
+	envAPIKey, envToken, envKind := requestedCredential(s.cfg)
+	base.APIKey, base.Token, base.CredentialKind = envAPIKey, envToken, envKind
 	// Component / kind always reflect this supervisor (never keep stale vault/webdav).
 	base.Component = "drive9-fuse-supervisor"
 	if s.cfg.MountKind != "" {
@@ -1156,6 +1207,196 @@ func (s *supervisor) alert(event, detail string) {
 	}
 }
 
+// requestedCredential returns the credential this run would publish, derived from
+// the same environment snapshot writeAuthoritativeProcessState uses.
+func requestedCredential(cfg Config) (apiKey, token, kind string) {
+	for _, kv := range cfg.Env {
+		if after, ok := strings.CutPrefix(kv, "DRIVE9_API_KEY="); ok && after != "" {
+			apiKey = after
+		}
+		if after, ok := strings.CutPrefix(kv, "DRIVE9_VAULT_TOKEN="); ok && after != "" {
+			token = after
+		}
+		if after, ok := strings.CutPrefix(kv, "DRIVE9_TOKEN="); ok && after != "" && token == "" {
+			token = after
+		}
+	}
+	if token != "" {
+		return "", token, mountstate.CredentialKindToken
+	}
+	if apiKey != "" {
+		return apiKey, "", mountstate.CredentialKindAPIKey
+	}
+	return "", "", ""
+}
+
+// recordedMount is the mount identity published for a live (or stale) worker.
+// It is read before this run persists its own state, because the persisted
+// state is the only record that a worker owns the FUSE endpoint.
+type recordedMount struct {
+	pid           int
+	creation      uint64
+	server        string
+	remoteRoot    string
+	profile       string
+	layer         string
+	layerReadOnly bool
+	mountKind     string
+	localRoot     string
+	apiKey        string
+	token         string
+	credential    string
+	viewKnown     bool
+}
+
+// live reports whether the recorded worker is running with the identity it was
+// recorded under. A pid without a creation time is never trusted: it may have
+// been reused by an unrelated process.
+func (m recordedMount) live() bool {
+	return m.pid > 0 && m.creation > 0 && processAlive(m.pid, m.creation)
+}
+
+// sameMount reports whether an adopted worker serves the endpoint this run was
+// asked to mount. An adopted worker is never respawned, so adopting one whose
+// published identity differs would republish the requested server, remote root
+// or view for a worker that serves another one.
+func (m recordedMount) sameMount(cfg Config) bool {
+	if !sameMountField(m.server, cfg.Server) {
+		return false
+	}
+	if !sameMountField(m.remoteRoot, normalizeRemoteRoot(cfg.RemoteRoot)) {
+		return false
+	}
+	// The layer is the view the worker serves, and an empty value is the default
+	// view rather than an unspecified identity, so it must match exactly.
+	if strings.TrimSpace(m.layer) != strings.TrimSpace(cfg.LayerID) {
+		return false
+	}
+	if m.layerReadOnly != cfg.LayerReadOnly {
+		return false
+	}
+	// Two tenants normally share the server URL, the default root and no layer,
+	// so the credential is what distinguishes them: adopting across a different
+	// tenant or a narrower/wider authorization would serve the survivor's data
+	// while publishing the requested credential.
+	if !m.sameCredential(cfg) {
+		return false
+	}
+	if m.profile != cfg.Profile {
+		return false
+	}
+	if m.localRoot != cfg.LocalRoot {
+		return false
+	}
+	// An empty requested kind is the FUSE default, not "unspecified".
+	requestedKind := cfg.MountKind
+	if requestedKind == "" {
+		requestedKind = mountstate.MountKindFUSE
+	}
+	if m.mountKind != "" && !sameMountField(m.mountKind, requestedKind) {
+		return false
+	}
+	return true
+}
+
+// sameCredential reports whether this run would publish the same credential the
+// worker is authenticated with. Secrets are compared verbatim and never logged.
+func (m recordedMount) sameCredential(cfg Config) bool {
+	apiKey, token, kind := requestedCredential(cfg)
+	return m.apiKey == apiKey && m.token == token && m.credential == kind
+}
+
+// describe renders the endpoint a recorded worker serves for error messages.
+func (m recordedMount) describe() string {
+	if !m.viewKnown {
+		return fmt.Sprintf("server %q, remote root %q, view unknown, kind %q, credential %q",
+			m.server, m.remoteRoot, m.mountKind, m.credential)
+	}
+	return fmt.Sprintf("server %q, remote root %q, view %q (read-only %t), kind %q, credential %q",
+		m.server, m.remoteRoot, m.layer, m.layerReadOnly, m.mountKind, m.credential)
+}
+
+// sameMountField compares two identity fields, treating an empty value as
+// "unspecified" so older records that never published the field still match.
+func sameMountField(recorded, requested string) bool {
+	recorded = strings.TrimSpace(recorded)
+	requested = strings.TrimSpace(requested)
+	if recorded == "" || requested == "" {
+		return true
+	}
+	return recorded == requested
+}
+
+func normalizeRemoteRoot(root string) string {
+	if strings.TrimSpace(root) == "" {
+		return "/"
+	}
+	return strings.TrimSpace(root)
+}
+
+// recordedMountIdentity reads the published mount identity for mountPoint from
+// the supervisor state (worker pid/creation, server, remote root) and the
+// process state (mount kind, layer). Both files may be missing or stale.
+func recordedMountIdentity(mountPoint string) recordedMount {
+	var m recordedMount
+	if st, _, err := mountstate.ReadSupervisorState(mountPoint); err == nil && st.WorkerPID > 0 {
+		m.pid, m.creation = st.WorkerPID, st.WorkerCreation
+		m.server, m.remoteRoot, m.profile = st.Server, st.RemoteRoot, st.Profile
+	}
+	ps, _, err := mountstate.ReadProcessState(mountPoint)
+	if err != nil {
+		return m
+	}
+	if m.pid == 0 && ps.WorkerPID > 0 {
+		// Process state records the worker pid but not its creation identity, so
+		// this identity can never be adopted (see live()).
+		m.pid = ps.WorkerPID
+	}
+	if m.pid == 0 && ps.PID > 0 && ps.Role != mountstate.RoleSupervisor && !ps.Supervise {
+		m.pid, m.creation = ps.PID, ps.CreationTime
+	}
+	if m.pid > 0 && !pidfileDescribesWorker(ps, m.pid, m.creation) {
+		// The worker pid and the view/credentials are persisted in separate
+		// steps, so a supervisor that stopped between them leaves this run's
+		// worker pid beside the previous run's pidfile. Those fields then do not
+		// describe the live worker, and adopting it would publish a view and a
+		// credential the survivor does not serve. Leave the view unknown so
+		// newSupervisor fails closed.
+		return m
+	}
+	m.layer = ps.LayerID
+	m.layerReadOnly = ps.LayerReadOnly
+	m.mountKind = ps.MountKind
+	m.localRoot = ps.LocalRoot
+	m.apiKey, m.token, m.credential = ps.APIKey, ps.Token, ps.CredentialKind
+	m.viewKnown = true
+	if m.server == "" {
+		m.server = ps.Server
+	}
+	if m.remoteRoot == "" {
+		m.remoteRoot = ps.RemoteRoot
+	}
+	if m.profile == "" {
+		m.profile = ps.Profile
+	}
+	return m
+}
+
+// pidfileDescribesWorker reports whether ps was written for the recorded
+// worker. A supervisor-written pidfile names the worker it recorded, while a
+// worker-written one describes its own process: matching only on the pid would
+// accept an unrelated process that reused it, so the creation time must agree
+// whenever both records carry one.
+func pidfileDescribesWorker(ps mountstate.ProcessState, workerPID int, workerCreation uint64) bool {
+	if ps.WorkerPID > 0 {
+		return ps.WorkerPID == workerPID
+	}
+	if ps.PID != workerPID {
+		return false
+	}
+	return workerCreation == 0 || ps.CreationTime == workerCreation
+}
+
 func processAlive(pid int, creation uint64) bool {
 	if pid <= 0 {
 		return false
@@ -1397,4 +1638,52 @@ func WorkerArgsFromSanitized(sanitized []string) []string {
 		out = append(out, "--supervised")
 	}
 	return out
+}
+
+// adoptedReadyState is the outcome of waiting for an adopted mount to become
+// ready.
+type adoptedReadyState int
+
+const (
+	adoptedReadyOK adoptedReadyState = iota
+	adoptedReadyStopped
+	adoptedReadyFailed
+)
+
+// waitAdoptedReady blocks until the adopted mount passes the readiness probe a
+// spawned worker must pass, or the worker dies, or a stop is requested. On
+// timeout the worker is stopped and the restart path takes over, mirroring
+// waitWorkerReady.
+func (s *supervisor) waitAdoptedReady(sigCh <-chan os.Signal) adoptedReadyState {
+	deadline := s.cfg.Now().Add(workerReadyTimeout)
+	for s.cfg.Now().Before(deadline) {
+		if err := s.probeReady(s.cfg.MountPoint); err == nil {
+			_ = s.writeAuthoritativeProcessState()
+			return adoptedReadyOK
+		}
+		select {
+		case sig := <-sigCh:
+			s.requestStop(fmt.Sprintf("signal %v during adopted ready", sig))
+			s.stopAdoptedWorker()
+			return adoptedReadyStopped
+		default:
+		}
+		if mountstate.StopTokenPresent(s.cfg.MountPoint) {
+			s.requestStop("stop token during adopted ready")
+			s.stopAdoptedWorker()
+			return adoptedReadyStopped
+		}
+		s.mu.Lock()
+		pid, creation := s.state.WorkerPID, s.state.WorkerCreation
+		s.mu.Unlock()
+		if !processAlive(pid, creation) {
+			s.logf("adopt: worker pid %d died before the mount became ready", pid)
+			return adoptedReadyFailed
+		}
+		s.cfg.Sleep(200 * time.Millisecond)
+	}
+	s.logf("adopt: mount did not become ready in time; restarting")
+	s.adoptHealthKilled = true
+	s.stopAdoptedWorker()
+	return adoptedReadyFailed
 }
