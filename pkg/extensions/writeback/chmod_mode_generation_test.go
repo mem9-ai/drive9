@@ -47,6 +47,7 @@ func TestCommitModeDoesNotBorrowAnotherPendingPayload(t *testing.T) {
 			}))
 			t.Cleanup(server.Close)
 			cq := NewCommitQueue(newTestClient(server.URL), nil, pending, nil, 1, 8)
+			t.Cleanup(cq.DrainAll)
 			entry := &CommitEntry{Path: "/mode", Kind: staging.PendingOverwrite, BaseRev: 1, PendingIndexGen: gen, Mode: 0o644, HasMode: true, Size: 1}
 			if err := cq.onCommitSuccess(entry, 1, 2); err != nil {
 				t.Fatal(err)
@@ -75,6 +76,7 @@ func TestConflictResolutionUsesPayloadGenerationAfterModeChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	cq := NewCommitQueue(nil, nil, pending, nil, 1, 8)
+	t.Cleanup(cq.DrainAll)
 	cq.ResolveSupersededConflict("/mode", gen)
 	if pending.HasPending("/mode") {
 		t.Fatal("superseded payload conflict survived a mode-only generation bump")
