@@ -263,6 +263,7 @@ cat ~/drive9/run-42.txt
 - [Go SDK vs CLI parity notes](docs/guides/go-sdk-cli-parity.md)
 - [Vault quickstart](docs/guides/vault-quickstart.md)
 - [Remote exec](docs/guides/runtime-exec.md)
+- [InstaBox FUSE integration guide](docs/guides/instabox-integration.md)
 
 ## Development
 
