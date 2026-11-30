@@ -92,9 +92,8 @@ type supervisor struct {
 	backoff           time.Duration
 	lockFile          *os.File
 	adopted           bool
-	autoAdopted       bool          // adopted without an explicit Adopt request (prior supervisor died)
-	skipAdoption      recordedMount // a live worker was left alone because it serves another mount
-	adoptHealthKilled bool          // the adopted worker was stopped because it failed health checks
+	autoAdopted       bool // adopted without an explicit Adopt request (prior supervisor died)
+	adoptHealthKilled bool // the adopted worker was stopped because it failed health checks
 	startedAt         time.Time
 
 	healthFails   int
