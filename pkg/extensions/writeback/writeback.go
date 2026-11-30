@@ -3531,10 +3531,19 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				// ledger meta too — the queue entry snapshotted its mode at
 				// enqueue, and a chmod newer than that snapshot (killpriv on
 				// an open handle) must win the post-landing application
-				// (chmod/12: 0777 vs the create-mode 04777).
+				// (chmod/12: 0777 vs the create-mode 04777). Serialize with the
+				// commit queue's per-path lock so an in-flight upload finishes
+				// its chmod + pending cleanup instead of racing UpdateMode.
+				journaledPending := false
 				if w.opts.Staging != nil && !anonymous {
-					_ = w.opts.Staging.Pending.UpdateMode(op.Path, op.Mode&0o7777)
+					unlock := w.pathLocks.lock(op.Path)
+					if w.opts.Staging.Pending.HasPending(op.Path) {
+						_ = w.opts.Staging.Pending.UpdateMode(op.Path, op.Mode&0o7777)
+						journaledPending = true
+					}
+					unlock()
 				}
+				journaledCache := false
 				if w.wbCache != nil && !anonymous {
 					var rel func()
 					if w.uploader != nil {
@@ -3542,9 +3551,25 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					}
 					if _, ok := w.wbCache.GetMeta(op.Path); ok {
 						_ = w.wbCache.UpdateMode(op.Path, op.Mode&0o7777)
+						journaledCache = true
 					}
 					if rel != nil {
 						rel()
+					}
+				}
+				// If no pending staging entry remained (e.g. an in-flight upload
+				// finished while we waited on pathLocks) and the handle itself is
+				// clean and already created remotely, apply the chmod immediately
+				// so it is not silently dropped when the handle closes without
+				// further writes.
+				if !anonymous && !journaledPending && !journaledCache {
+					h.mu.Lock()
+					applyNow := !h.dirty && !h.isNew && !h.unlinked && !h.closed && h.extent == nil
+					h.mu.Unlock()
+					if applyNow {
+						if err := h.applyPendingMode(ctx); err != nil {
+							return fs.Result{}, err
+						}
 					}
 				}
 				return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, nil

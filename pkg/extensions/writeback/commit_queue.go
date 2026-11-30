@@ -568,7 +568,7 @@ func (cq *CommitQueue) AbandonLayer() {
 	cq.mu.Unlock()
 	for _, entry := range dropped {
 		if cq.index != nil && entry.PendingIndexGen != 0 {
-			if _, err := cq.index.MarkConflictIfGeneration(entry.Path, entry.PendingIndexGen); err != nil {
+			if _, err := cq.index.MarkConflictIfPutGeneration(entry.Path, entry.PendingIndexGen); err != nil {
 				safeLogPrintf("commit queue: preserving fenced write for %s: %v", entry.Path, err)
 			}
 		}
@@ -1519,7 +1519,7 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 		HasMode:           meta.HasMode,
 		PayloadBaseRev:    meta.BaseRev,
 		PayloadBaseRevSet: true,
-		PendingIndexGen:   meta.Generation,
+		PendingIndexGen:   meta.PutGen(),
 	}
 	if cq.shadows != nil {
 		entry.ShadowGen = shadowGen
@@ -1791,7 +1791,7 @@ func (cq *CommitQueue) discardEntry(entry *CommitEntry) {
 		return
 	}
 	if cq.index != nil && entry.PendingIndexGen != 0 {
-		cq.index.RemoveIfGeneration(entry.Path, entry.PendingIndexGen)
+		cq.index.RemoveIfPutGeneration(entry.Path, entry.PendingIndexGen)
 	}
 	if cq.shadows != nil && entry.ShadowGen != 0 {
 		cq.shadows.RemoveIfGeneration(entry.Path, entry.ShadowGen)
@@ -2359,8 +2359,14 @@ func (cq *CommitQueue) prepareBatchWriteItems(ctx context.Context, entries []*Co
 		// Older batch endpoints may accept mode without enforcing chmod's
 		// authorization policy. Without the advertised contract, commit content
 		// only and let onCommitSuccessWithOptions apply the pending chmod.
-		if cq.client.CachedBatchWriteModeSupported() && shouldApplyRemoteMode(entry.Kind, entry.HasMode, entry.Mode) {
-			item.Mode = remoteChmodMode(entry.Mode & posixPermissionModeMask)
+		applyMode, applyHasMode := entry.Mode, entry.HasMode
+		if cq.index != nil {
+			if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.HasMode {
+				applyMode, applyHasMode = meta.Mode, true
+			}
+		}
+		if cq.client.CachedBatchWriteModeSupported() && shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode) {
+			item.Mode = remoteChmodMode(applyMode & posixPermissionModeMask)
 			item.HasMode = true
 		}
 		items[i] = item
@@ -2939,7 +2945,7 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 			// The shadow is durably gone, so settle has nothing to remove.
 			fenceShadowGen = 0
 		}
-		marked, err := cq.index.MarkCommittedIfGeneration(entry.Path, entry.PendingIndexGen, fenceShadowGen)
+		marked, err := cq.index.MarkCommittedIfPutGeneration(entry.Path, entry.PendingIndexGen, fenceShadowGen)
 		switch {
 		case err != nil:
 			// No durable fence was established, so the pending entry must not be
@@ -2952,7 +2958,7 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 	}
 	if cq.index != nil && !keepPending {
 		if entry.PendingIndexGen != 0 {
-			cq.index.RemoveIfGeneration(entry.Path, entry.PendingIndexGen)
+			cq.index.RemoveIfPutGeneration(entry.Path, entry.PendingIndexGen)
 		}
 	}
 	if cq.OnCleanup != nil {
@@ -3399,7 +3405,7 @@ func (cq *CommitQueue) onCommitTerminalFailure(entry *CommitEntry, lastErr error
 	// otherwise a restart could re-enqueue the same upload.
 	if cq.index != nil {
 		if entry.PendingIndexGen != 0 {
-			marked, err := cq.index.MarkConflictIfGeneration(entry.Path, entry.PendingIndexGen)
+			marked, err := cq.index.MarkConflictIfPutGeneration(entry.Path, entry.PendingIndexGen)
 			if err != nil {
 				safeLogPrintf("commit queue: failed to mark conflict for %s: %v (pending data preserved; in-memory queue entry removed)", entry.Path, err)
 				cq.removeFromQueue(entry)
