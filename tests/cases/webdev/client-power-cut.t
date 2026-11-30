@@ -1,7 +1,8 @@
 #!/bin/sh
-# Power cut: the writer is killed mid-stream so volatile bytes never reach the
-# server. Server-confirmed data must survive; the interrupted file may be
-# absent or complete, but it must never come back truncated.
+# Power cut: the writer runs until the client is killed, so the crash always
+# lands mid-stream and volatile bytes never reach the server. Server-confirmed
+# data must survive; an interrupted file may be absent or complete, but it must
+# never resurface truncated.
 set -eu
 
 mkdir -p data
@@ -11,12 +12,12 @@ mv data/confirmed.txt.part data/confirmed.txt
 drain --mode require-ok --timeout 120s
 sample pre-crash
 
+# The writer loops until the mount dies, so the kill lands during an active
+# write on every host instead of racing a fixed iteration count.
 async --timeout 120s -- sh -c '
-  i=0
-  while [ "$i" -lt 200 ]; do
-    head -c 65536 /dev/zero | tr "\0" P > data/volatile.bin.part || exit 0
-    mv data/volatile.bin.part data/volatile.bin || exit 0
-    i=$((i + 1))
+  while :; do
+    head -c 65536 /dev/zero | tr "\0" P > data/volatile.bin.part || exit 1
+    mv data/volatile.bin.part data/volatile.bin || exit 1
   done
 '
 hold --for 1s
@@ -28,13 +29,22 @@ cd "$MOUNT"
 sample recovered
 
 printf 'power-confirmed\n' | cmp - data/confirmed.txt
-if [ -e data/volatile.bin ]; then
-  size=$(d9-stat size data/volatile.bin)
-  if [ "$size" -eq 65536 ]; then
-    echo "volatile-outcome: complete"
-  else
-    echo "volatile-outcome: truncated size=$size"
+
+# Both the renamed file and the staged .part are inspected: a partial staged
+# file that survived the remount is exactly the truncation this case forbids.
+truncated=""
+for f in data/volatile.bin data/volatile.bin.part; do
+  if [ -e "$f" ]; then
+    size=$(d9-stat size "$f")
+    if [ "$size" -ne 65536 ]; then
+      truncated="${truncated} $f=$size"
+    fi
   fi
+done
+if [ -n "$truncated" ]; then
+  echo "volatile-outcome: truncated$truncated"
+elif [ -e data/volatile.bin ]; then
+  echo "volatile-outcome: complete"
 else
   echo "volatile-outcome: absent"
 fi

@@ -3,9 +3,11 @@
 package mountsupervisor
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"testing"
+	"time"
 
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
@@ -119,5 +121,137 @@ func TestNewSupervisorDoesNotAdoptDeadWorker(t *testing.T) {
 	}
 	if s.state.WorkerPID != 0 {
 		t.Fatalf("WorkerPID = %d, want 0 for a fresh spawn", s.state.WorkerPID)
+	}
+}
+
+// Adoption must not republish the requested identity for a worker that serves a
+// different mount: an adopted worker is never respawned with the new arguments.
+func TestNewSupervisorSkipsAdoptionWhenRecordedMountDiffers(t *testing.T) {
+	mp := t.TempDir()
+	pid, creation, _ := startStandInWorker(t)
+	if err := mountstate.WriteSupervisorState(mp, mountstate.SupervisorState{
+		PID:            os.Getpid(),
+		MountPoint:     mp,
+		State:          mountstate.SupervisorStateRunning,
+		WorkerPID:      pid,
+		WorkerCreation: creation,
+		Server:         "https://recorded.example",
+		RemoteRoot:     "/recorded",
+	}); err != nil {
+		t.Fatalf("write prior supervisor state: %v", err)
+	}
+	t.Cleanup(func() { _ = mountstate.ClearSupervisorState(mp) })
+
+	s, err := newSupervisor(Config{
+		MountPoint: mp,
+		WorkerArgs: []string{"mount", "--foreground", mp},
+		Server:     "https://requested.example",
+		RemoteRoot: "/requested",
+	})
+	if err != nil {
+		t.Fatalf("newSupervisor: %v", err)
+	}
+	t.Cleanup(func() { s.unlock() })
+
+	if s.adopted || s.autoAdopted {
+		t.Fatal("a worker serving another server/remote root must not be adopted")
+	}
+	if !s.skipAdoption.live() {
+		t.Fatal("the skipped live worker must be recorded so the clean path can be logged")
+	}
+	if s.skipAdoption.pid != pid {
+		t.Fatalf("skipped worker pid = %d, want %d", s.skipAdoption.pid, pid)
+	}
+	if !processAlive(pid, creation) {
+		t.Fatal("skipping adoption must not stop the live worker")
+	}
+}
+
+// An explicit adoption request for a worker that serves another mount is a
+// caller error: publishing the requested identity would misdescribe it.
+func TestExplicitAdoptionRejectsMismatchedMount(t *testing.T) {
+	mp := t.TempDir()
+	pid, creation, _ := startStandInWorker(t)
+	if err := mountstate.WriteSupervisorState(mp, mountstate.SupervisorState{
+		PID:            os.Getpid(),
+		MountPoint:     mp,
+		State:          mountstate.SupervisorStateRunning,
+		WorkerPID:      pid,
+		WorkerCreation: creation,
+		Server:         "https://recorded.example",
+	}); err != nil {
+		t.Fatalf("write prior supervisor state: %v", err)
+	}
+	t.Cleanup(func() { _ = mountstate.ClearSupervisorState(mp) })
+
+	_, err := newSupervisor(Config{
+		MountPoint:          mp,
+		WorkerArgs:          []string{"mount", "--foreground", mp},
+		Adopt:               true,
+		AdoptWorkerPID:      pid,
+		AdoptWorkerCreation: creation,
+		Server:              "https://requested.example",
+	})
+	if err == nil {
+		t.Fatal("explicit adoption of a worker serving another mount must fail closed")
+	}
+	if !processAlive(pid, creation) {
+		t.Fatal("rejecting adoption must not stop the live worker")
+	}
+}
+
+// Readiness is only published after the adopted mount passes the probe.
+func TestWaitAdoptedReadyRequiresProbe(t *testing.T) {
+	mp := t.TempDir()
+	pid, creation, _ := startStandInWorker(t)
+	writePriorSupervisorState(t, mp, pid, creation)
+
+	s := newTestSupervisor(t, mp)
+	if !s.adopted {
+		t.Fatal("expected adoption so the readiness path is exercised")
+	}
+
+	probes := 0
+	s.probeReady = func(string) error {
+		probes++
+		if probes < 2 {
+			return errors.New("mount not ready yet")
+		}
+		return nil
+	}
+	if got := s.waitAdoptedReady(make(chan os.Signal)); got != adoptedReadyOK {
+		t.Fatalf("waitAdoptedReady = %v, want adoptedReadyOK", got)
+	}
+	if probes < 2 {
+		t.Fatalf("readiness published after %d probes, want at least 2", probes)
+	}
+}
+
+// A probe that never passes stops the adopted worker and hands control to the
+// restart path instead of publishing readiness.
+func TestWaitAdoptedReadyFailsWhenProbeNeverPasses(t *testing.T) {
+	mp := t.TempDir()
+	pid, creation, _ := startStandInWorker(t)
+	writePriorSupervisorState(t, mp, pid, creation)
+
+	s := newTestSupervisor(t, mp)
+	if !s.adopted {
+		t.Fatal("expected adoption so the readiness path is exercised")
+	}
+	// Fast-forward the ready deadline without sleeping.
+	base := time.Now()
+	calls := 0
+	s.cfg.Now = func() time.Time {
+		calls++
+		return base.Add(time.Duration(calls) * 10 * time.Second)
+	}
+	s.cfg.Sleep = func(time.Duration) {}
+	s.probeReady = func(string) error { return errors.New("still not ready") }
+
+	if got := s.waitAdoptedReady(make(chan os.Signal)); got != adoptedReadyFailed {
+		t.Fatalf("waitAdoptedReady = %v, want adoptedReadyFailed", got)
+	}
+	if !s.adoptHealthKilled {
+		t.Fatal("a readiness timeout must keep the restart path, not a clean stop")
 	}
 }

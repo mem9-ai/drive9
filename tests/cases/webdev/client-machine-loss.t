@@ -19,8 +19,14 @@ cd "$MOUNT"
 sample recovered
 
 printf 'machine-confirmed\n' | cmp - data/confirmed.txt
+# An unconfirmed file may be gone. If it resurfaced it must be complete: a
+# half-written prefix is a data-integrity failure, not an accepted outcome.
 if [ -e data/unsynced.txt ]; then
-  echo "unsynced-outcome: survived"
+  if printf 'machine-unsynced\n' | cmp -s - data/unsynced.txt; then
+    echo "unsynced-outcome: survived"
+  else
+    echo "unsynced-outcome: truncated"
+  fi
 else
   echo "unsynced-outcome: lost"
 fi

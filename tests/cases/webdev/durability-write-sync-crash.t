@@ -7,7 +7,10 @@ mkdir -p data
 printf 'write-sync-confirmed\n' > data/confirmed.txt.part
 fsync data/confirmed.txt.part
 mv data/confirmed.txt.part data/confirmed.txt
-printf 'write-sync-written\n' > data/written.txt
+# Keep the descriptor open across `halt client`: write-sync commits each write,
+# so a close-only implementation must not be able to pass this case.
+exec 3>data/written.txt
+printf 'write-sync-written\n' >&3
 sample pre-crash
 
 halt client

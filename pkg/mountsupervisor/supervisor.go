@@ -81,19 +81,21 @@ type supervisor struct {
 	cfg        Config
 	probeReady func(string) error
 
-	mu             sync.Mutex
-	state          mountstate.SupervisorState
-	stopErr        error // retained across idempotent stopWorker/shutdownClean calls
-	stopRequested  bool
-	workerCmd      *exec.Cmd
-	workerWait     chan exitResult
-	restarts       []time.Time
-	permanentFails int
-	backoff        time.Duration
-	lockFile       *os.File
-	adopted        bool
-	autoAdopted    bool // adopted without an explicit Adopt request (prior supervisor died)
-	startedAt      time.Time
+	mu                sync.Mutex
+	state             mountstate.SupervisorState
+	stopErr           error // retained across idempotent stopWorker/shutdownClean calls
+	stopRequested     bool
+	workerCmd         *exec.Cmd
+	workerWait        chan exitResult
+	restarts          []time.Time
+	permanentFails    int
+	backoff           time.Duration
+	lockFile          *os.File
+	adopted           bool
+	autoAdopted       bool          // adopted without an explicit Adopt request (prior supervisor died)
+	skipAdoption      recordedMount // a live worker was left alone because it serves another mount
+	adoptHealthKilled bool          // the adopted worker was stopped because it failed health checks
+	startedAt         time.Time
 
 	healthFails   int
 	lastHealth    string
@@ -143,31 +145,38 @@ func newSupervisor(cfg Config) (*supervisor, error) {
 	// then force-unmount a healthy mount while a second process shares its
 	// staging directory.
 	explicitAdopt := cfg.Adopt
+	recorded := recordedMountIdentity(cfg.MountPoint)
+	var skipAdoption recordedMount
 	if !explicitAdopt {
-		if pid, workerCreation, ok := liveWorkerIdentity(cfg.MountPoint); ok {
-			if workerCreation == 0 {
-				// Adopt validation requires a creation identity; without one the
-				// recorded pid may be a reused pid, so fail closed and let the
-				// clean path run instead of adopting a stranger.
-				ok = false
-			}
-			if ok {
+		if recorded.live() {
+			// Adopt only the endpoint this run would describe: an adopted worker
+			// cannot be respawned with new arguments, so a different server,
+			// remote root, mount kind or layer must fall back to the normal
+			// clean-and-spawn path instead of republishing the requested one.
+			if recorded.sameMount(cfg) {
 				cfg.Adopt = true
-				cfg.AdoptWorkerPID = pid
-				cfg.AdoptWorkerCreation = workerCreation
+				cfg.AdoptWorkerPID = recorded.pid
+				cfg.AdoptWorkerCreation = recorded.creation
+			} else {
+				skipAdoption = recorded
 			}
 		}
+	} else if recorded.live() && recorded.pid == cfg.AdoptWorkerPID && recorded.creation == cfg.AdoptWorkerCreation && !recorded.sameMount(cfg) {
+		_ = lock.Close()
+		return nil, fmt.Errorf("mountsupervisor: recorded worker %d serves a different mount (server %q, remote root %q, layer %q); run drive9 umount first",
+			recorded.pid, recorded.server, recorded.remoteRoot, recorded.layer)
 	}
 	creation, _ := mountstate.ProcessCreationTime(os.Getpid())
 	now := cfg.Now()
 	s := &supervisor{
-		cfg:         cfg,
-		probeReady:  drive9fuse.ProbeMountPointReady,
-		lockFile:    lock,
-		backoff:     time.Second,
-		startedAt:   startedAt,
-		adopted:     cfg.Adopt && cfg.AdoptWorkerPID > 0,
-		autoAdopted: !explicitAdopt && cfg.Adopt && cfg.AdoptWorkerPID > 0,
+		cfg:          cfg,
+		probeReady:   drive9fuse.ProbeMountPointReady,
+		lockFile:     lock,
+		backoff:      time.Second,
+		startedAt:    startedAt,
+		adopted:      cfg.Adopt && cfg.AdoptWorkerPID > 0,
+		autoAdopted:  !explicitAdopt && cfg.Adopt && cfg.AdoptWorkerPID > 0,
+		skipAdoption: skipAdoption,
 		state: mountstate.SupervisorState{
 			PID:          os.Getpid(),
 			CreationTime: creation,
@@ -267,6 +276,11 @@ func (s *supervisor) loop() error {
 
 	recoverLayerLease := s.adopted || (s.cfg.RecoverLayerLease && s.cfg.LayerID != "" && !s.cfg.LayerReadOnly)
 	var leaseDeadline time.Time
+	if s.skipAdoption.live() {
+		s.logf("pre-start: live worker pid=%d serves a different mount (server %q, remote root %q, layer %q); cleaning instead of adopting",
+			s.skipAdoption.pid, s.skipAdoption.server, s.skipAdoption.remoteRoot, s.skipAdoption.layer)
+	}
+
 	// Adopt-by-monitor: do not force-clean a live healthy orphan worker.
 	if s.adopted {
 		if !processAlive(s.state.WorkerPID, s.state.WorkerCreation) {
@@ -280,27 +294,45 @@ func (s *supervisor) loop() error {
 			} else {
 				s.logf("adopt: monitoring existing worker pid=%d", s.state.WorkerPID)
 			}
-			notifyReady()
-			// Poll-based supervise (no waitpid on non-child).
-			res, stop := s.superviseAdopted(sigCh)
-			if stop {
+			// The previous supervisor may have died while its worker was still
+			// mounting, so readiness is only published after the same probe a
+			// spawned worker must pass.
+			switch s.waitAdoptedReady(sigCh) {
+			case adoptedReadyStopped:
 				return s.shutdownClean()
+			case adoptedReadyFailed:
+				s.adopted = false
+				s.clearWorker()
+				if s.isStopRequested() || mountstate.StopTokenPresent(s.cfg.MountPoint) {
+					return s.shutdownClean()
+				}
+				// Fall through to the restart path; the adopted worker is gone.
+			case adoptedReadyOK:
+				notifyReady()
+				// Poll-based supervise (no waitpid on non-child).
+				res, stop := s.superviseAdopted(sigCh)
+				if stop {
+					return s.shutdownClean()
+				}
+				s.adopted = false
+				s.clearWorker()
+				code, reason := s.classifyExit(res.err)
+				s.recordExit(code, reason)
+				if s.isStopRequested() || mountstate.StopTokenPresent(s.cfg.MountPoint) {
+					return s.shutdownClean()
+				}
+				// A worker we stopped for failing health checks is recoverable, and
+				// an inconclusive probe (error or timeout) does not prove the mount
+				// is gone: both stay on the restart path. Only a successful probe
+				// reporting an inactive mount takes the clean stop.
+				if !s.adoptHealthKilled {
+					if active, probeErr := drive9fuse.ActiveMountPointBounded(s.cfg.MountPoint); probeErr == nil && !active {
+						s.logf("adopt: worker gone and mount inactive; stopping")
+						return s.shutdownClean()
+					}
+				}
+				// Fall through into normal restart/spawn path below.
 			}
-			s.adopted = false
-			s.clearWorker()
-			code, reason := s.classifyExit(res.err)
-			s.recordExit(code, reason)
-			if s.isStopRequested() || mountstate.StopTokenPresent(s.cfg.MountPoint) {
-				return s.shutdownClean()
-			}
-			// The adopted worker is not our child, so its exit status is not
-			// observable. When the mount is already gone, treat it as a clean
-			// stop instead of restarting a mount the user ended on purpose.
-			if active, activeErr := drive9fuse.ActiveMountPointBounded(s.cfg.MountPoint); !active && !drive9fuse.IsTransportBroken(activeErr) {
-				s.logf("adopt: worker gone and mount inactive; stopping")
-				return s.shutdownClean()
-			}
-			// Fall through into normal restart/spawn path below.
 		}
 	}
 
@@ -616,6 +648,7 @@ func (s *supervisor) superviseAdopted(sigCh <-chan os.Signal) (exitResult, bool)
 				if s.healthFails >= s.cfg.HealthFailures {
 					s.logf("adopt: health failed %d times; stopping worker: %s", s.healthFails, s.lastHealthErr)
 					s.alert("mount_unhealthy", s.lastHealthErr)
+					s.adoptHealthKilled = true
 					s.stopAdoptedWorker()
 					return exitResult{err: drive9fuse.ExitUnhealthyErr(s.lastHealthErr)}, false
 				}
@@ -1191,36 +1224,97 @@ func (s *supervisor) alert(event, detail string) {
 	}
 }
 
-// liveWorkerIdentity reports the recorded worker identity when that process is
-// still running. It mirrors the ownership test EnsureCleanMountpoint uses, but
-// must be evaluated BEFORE this run persists its own worker-less state: the
-// persisted state is the only record that a live worker owns the FUSE endpoint.
-func liveWorkerIdentity(mountPoint string) (pid int, creation uint64, ok bool) {
+// recordedMount is the mount identity published for a live (or stale) worker.
+// It is read before this run persists its own state, because the persisted
+// state is the only record that a worker owns the FUSE endpoint.
+type recordedMount struct {
+	pid        int
+	creation   uint64
+	server     string
+	remoteRoot string
+	profile    string
+	layer      string
+	mountKind  string
+}
+
+// live reports whether the recorded worker is running with the identity it was
+// recorded under. A pid without a creation time is never trusted: it may have
+// been reused by an unrelated process.
+func (m recordedMount) live() bool {
+	return m.pid > 0 && m.creation > 0 && processAlive(m.pid, m.creation)
+}
+
+// sameMount reports whether an adopted worker serves the endpoint this run was
+// asked to mount. An adopted worker is never respawned, so adopting one whose
+// published identity differs would republish the requested server, remote root
+// or layer for a worker that serves another one.
+func (m recordedMount) sameMount(cfg Config) bool {
+	if !sameMountField(m.server, cfg.Server) {
+		return false
+	}
+	if !sameMountField(m.remoteRoot, normalizeRemoteRoot(cfg.RemoteRoot)) {
+		return false
+	}
+	if !sameMountField(m.layer, cfg.LayerID) {
+		return false
+	}
+	if m.mountKind != "" && cfg.MountKind != "" && !sameMountField(m.mountKind, cfg.MountKind) {
+		return false
+	}
+	return true
+}
+
+// sameMountField compares two identity fields, treating an empty value as
+// "unspecified" so older records that never published the field still match.
+func sameMountField(recorded, requested string) bool {
+	recorded = strings.TrimSpace(recorded)
+	requested = strings.TrimSpace(requested)
+	if recorded == "" || requested == "" {
+		return true
+	}
+	return recorded == requested
+}
+
+func normalizeRemoteRoot(root string) string {
+	if strings.TrimSpace(root) == "" {
+		return "/"
+	}
+	return strings.TrimSpace(root)
+}
+
+// recordedMountIdentity reads the published mount identity for mountPoint from
+// the supervisor state (worker pid/creation, server, remote root) and the
+// process state (mount kind, layer). Both files may be missing or stale.
+func recordedMountIdentity(mountPoint string) recordedMount {
+	var m recordedMount
 	if st, _, err := mountstate.ReadSupervisorState(mountPoint); err == nil && st.WorkerPID > 0 {
-		if processAlive(st.WorkerPID, st.WorkerCreation) {
-			return st.WorkerPID, st.WorkerCreation, true
-		}
-		return 0, 0, false
+		m.pid, m.creation = st.WorkerPID, st.WorkerCreation
+		m.server, m.remoteRoot, m.profile = st.Server, st.RemoteRoot, st.Profile
 	}
 	ps, _, err := mountstate.ReadProcessState(mountPoint)
 	if err != nil {
-		return 0, 0, false
+		return m
 	}
-	if ps.WorkerPID > 0 {
-		// Process state records the worker pid but not its creation identity.
-		if processIdentityAlive(ps.WorkerPID, 0, false) {
-			return ps.WorkerPID, 0, true
-		}
-		return 0, 0, false
+	if m.pid == 0 && ps.WorkerPID > 0 {
+		// Process state records the worker pid but not its creation identity, so
+		// this identity can never be adopted (see live()).
+		m.pid = ps.WorkerPID
 	}
-	if ps.Role == mountstate.RoleSupervisor || ps.Supervise {
-		// Supervised mount with no recorded worker identity: orphan.
-		return 0, 0, false
+	if m.pid == 0 && ps.PID > 0 && ps.Role != mountstate.RoleSupervisor && !ps.Supervise {
+		m.pid, m.creation = ps.PID, ps.CreationTime
 	}
-	if ps.PID > 0 && processAlive(ps.PID, ps.CreationTime) {
-		return ps.PID, ps.CreationTime, true
+	m.layer = ps.LayerID
+	m.mountKind = ps.MountKind
+	if m.server == "" {
+		m.server = ps.Server
 	}
-	return 0, 0, false
+	if m.remoteRoot == "" {
+		m.remoteRoot = ps.RemoteRoot
+	}
+	if m.profile == "" {
+		m.profile = ps.Profile
+	}
+	return m
 }
 
 func processAlive(pid int, creation uint64) bool {
@@ -1464,4 +1558,52 @@ func WorkerArgsFromSanitized(sanitized []string) []string {
 		out = append(out, "--supervised")
 	}
 	return out
+}
+
+// adoptedReadyState is the outcome of waiting for an adopted mount to become
+// ready.
+type adoptedReadyState int
+
+const (
+	adoptedReadyOK adoptedReadyState = iota
+	adoptedReadyStopped
+	adoptedReadyFailed
+)
+
+// waitAdoptedReady blocks until the adopted mount passes the readiness probe a
+// spawned worker must pass, or the worker dies, or a stop is requested. On
+// timeout the worker is stopped and the restart path takes over, mirroring
+// waitWorkerReady.
+func (s *supervisor) waitAdoptedReady(sigCh <-chan os.Signal) adoptedReadyState {
+	deadline := s.cfg.Now().Add(workerReadyTimeout)
+	for s.cfg.Now().Before(deadline) {
+		if err := s.probeReady(s.cfg.MountPoint); err == nil {
+			_ = s.writeAuthoritativeProcessState()
+			return adoptedReadyOK
+		}
+		select {
+		case sig := <-sigCh:
+			s.requestStop(fmt.Sprintf("signal %v during adopted ready", sig))
+			s.stopAdoptedWorker()
+			return adoptedReadyStopped
+		default:
+		}
+		if mountstate.StopTokenPresent(s.cfg.MountPoint) {
+			s.requestStop("stop token during adopted ready")
+			s.stopAdoptedWorker()
+			return adoptedReadyStopped
+		}
+		s.mu.Lock()
+		pid, creation := s.state.WorkerPID, s.state.WorkerCreation
+		s.mu.Unlock()
+		if !processAlive(pid, creation) {
+			s.logf("adopt: worker pid %d died before the mount became ready", pid)
+			return adoptedReadyFailed
+		}
+		s.cfg.Sleep(200 * time.Millisecond)
+	}
+	s.logf("adopt: mount did not become ready in time; restarting")
+	s.adoptHealthKilled = true
+	s.stopAdoptedWorker()
+	return adoptedReadyFailed
 }
