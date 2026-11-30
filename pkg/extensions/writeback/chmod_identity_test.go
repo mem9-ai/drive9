@@ -2,7 +2,12 @@ package writeback
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -30,6 +35,7 @@ func TestChmodRejectsUnwritablePendingMetadata(t *testing.T) {
 			}
 			t.Cleanup(ledger.Close)
 			w, h := chmodTestHandle(t, ledger)
+			h.pendingMode, h.hasPendingMode = 0o640, true
 			if kind == "cache-error-no-handle" {
 				w.untrack(h)
 			}
@@ -70,6 +76,12 @@ func TestChmodRejectsUnwritablePendingMetadata(t *testing.T) {
 			})
 			if err == nil {
 				t.Fatal("chmod silently accepted unpersisted or terminal metadata")
+			}
+			h.mu.Lock()
+			mode, hasMode := h.pendingMode, h.hasPendingMode
+			h.mu.Unlock()
+			if !hasMode || mode != 0o640 {
+				t.Fatalf("failed chmod replaced the prior accepted mode: mode=%04o has=%v", mode, hasMode)
 			}
 			if kind == "conflict" {
 				meta, _ := ledger.Pending.GetMeta("/mode")
@@ -148,6 +160,19 @@ func TestChmodWaitingForPathLockDoesNotJournalReplacement(t *testing.T) {
 				case <-time.After(5 * time.Second):
 					t.Fatal("chmod remained blocked")
 				}
+				if !byFD {
+					h.mu.Lock()
+					mode, hasMode := h.pendingMode, h.hasPendingMode
+					h.mu.Unlock()
+					if hasMode || mode != 0 {
+						t.Fatalf("abandoned path chmod leaked to old handle: mode=%04o has=%v", mode, hasMode)
+					}
+					// A later commit of the renamed/anonymous old handle must
+					// have no rejected chmod to publish.
+					if err := h.applyPendingMode(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				}
 				meta, _ := ledger.Pending.GetMeta("/mode")
 				if meta.Mode != 0o600 {
 					t.Fatalf("replacement mode=%04o, want 0600", meta.Mode)
@@ -183,9 +208,124 @@ func TestPathChmodGuardReturnsObsoleteHandleToPathResolution(t *testing.T) {
 			if err != nil || handled {
 				t.Fatalf("obsolete handle handled pathname chmod: handled=%v err=%v", handled, err)
 			}
-			if !h.hasPendingMode || h.pendingMode != 0o755 {
-				t.Fatal("obsolete handle consumed the pending mode")
-			}
 		})
+	}
+}
+
+func TestRejectedPathChmodDoesNotUndoNewerDescriptorMode(t *testing.T) {
+	ledger, err := staging.NewStaging(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ledger.Close)
+	w, h := chmodTestHandle(t, ledger)
+	if _, err := ledger.Pending.PutWithBaseRevAndMode("/mode", 1, staging.PendingNew, 0, 0o644, true); err != nil {
+		t.Fatal(err)
+	}
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	w.testBeforeSetAttrPendingLock = func(string) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-proceed
+		}
+	}
+	done := make(chan error, 1)
+	next := func(context.Context, *fs.Op) (fs.Result, error) {
+		return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.ENOENT))
+	}
+	go func() {
+		_, err := w.Do(context.Background(), &fs.Op{Kind: fs.OpSetAttr, Path: "/mode", HasMode: true, Mode: 0o755}, next)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("chmod did not reach path gate")
+	}
+	if _, err := w.Do(context.Background(), &fs.Op{Kind: fs.OpSetAttr, Path: "/mode", Handle: h, HasMode: true, Mode: 0o700}, next); err != nil {
+		t.Fatal(err)
+	}
+	w.retarget("/mode", "/moved")
+	close(proceed)
+	select {
+	case err := <-done:
+		if !fs.IsNotFound(err) {
+			t.Fatalf("path chmod=%v, want not found", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("chmod remained blocked")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.hasPendingMode || h.pendingMode != 0o700 {
+		t.Fatalf("older rollback erased newer accepted mode: %04o has=%v", h.pendingMode, h.hasPendingMode)
+	}
+}
+
+func TestPathChmodAfterRenameChangesOnlyReplacement(t *testing.T) {
+	ledger, err := staging.NewStaging(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ledger.Close)
+	w, h := chmodTestHandle(t, ledger)
+	if _, err := ledger.Pending.PutWithBaseRevAndMode("/mode", 1, staging.PendingNew, 0, 0o644, true); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	modes := map[string]uint32{"/v1/fs/mode": 0o600, "/v1/fs/moved": 0o644}
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPost || req.URL.RawQuery != "chmod" {
+			t.Errorf("unexpected request %s %s", req.Method, req.URL)
+			rw.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var body struct {
+			Mode uint32 `json:"mode"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Error(err)
+			rw.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		modes[req.URL.Path] = body.Mode
+		mu.Unlock()
+		rw.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	w.opts.Client = newTestClient(server.URL)
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	w.testBeforeSetAttrPendingLock = func(string) { close(entered); <-proceed }
+	done := make(chan error, 1)
+	go func() {
+		_, err := w.Do(context.Background(), &fs.Op{Kind: fs.OpSetAttr, Path: "/mode", HasMode: true, Mode: 0o755}, func(ctx context.Context, op *fs.Op) (fs.Result, error) {
+			return fs.Result{}, w.opts.Client.ChmodCtx(ctx, op.Path, op.Mode)
+		})
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("chmod did not reach path gate")
+	}
+	w.retarget("/mode", "/moved")
+	close(proceed)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("chmod remained blocked")
+	}
+	if err := h.applyPendingMode(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if modes["/v1/fs/mode"] != 0o755 || modes["/v1/fs/moved"] != 0o644 {
+		t.Fatalf("chmod affected wrong files: %v", modes)
 	}
 }

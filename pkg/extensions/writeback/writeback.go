@@ -3506,6 +3506,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if h != nil {
 				h.mu.Lock()
 				migrated := h.extent != nil
+				previousMode, hadPreviousMode := h.pendingMode, h.hasPendingMode
 				h.modeSeq++
 				mySeq := h.modeSeq
 				var size int64
@@ -3527,6 +3528,17 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					sz := h.sizeForAttr()
 					w.invalidate(op.Path, sz)
 					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: sz}}, nil
+				}
+				// Publishing locally is provisional until this handle or its
+				// journal accepts the chmod. A failed operation or pathname
+				// fallback must not leave work on the old file; a newer chmod
+				// owns its mode and must survive this rollback.
+				restorePendingMode := func() {
+					h.mu.Lock()
+					if h.modeSeq == mySeq {
+						h.pendingMode, h.hasPendingMode = previousMode, hadPreviousMode
+					}
+					h.mu.Unlock()
 				}
 				// v1 setPendingMetadataMode: journal the mode onto the staged
 				// ledger meta too — the queue entry snapshotted its mode at
@@ -3563,6 +3575,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					h.mu.Unlock()
 					unlock()
 					if journalErr != nil {
+						restorePendingMode()
 						return fs.Result{}, journalErr
 					}
 				}
@@ -3592,6 +3605,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						rel()
 					}
 					if journalErr != nil {
+						restorePendingMode()
 						return fs.Result{}, journalErr
 					}
 				}
@@ -3605,6 +3619,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						err = h.applyPendingModeIfClean(ctx)
 					}
 					if err != nil {
+						restorePendingMode()
 						return fs.Result{}, err
 					}
 				}
@@ -3614,6 +3629,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				// This is a pathname operation, not fchmod: a selected handle
 				// closing or losing its name cannot cancel it. Resolve the path
 				// through the normal queue/remote branch below instead.
+				restorePendingMode()
 				modeOp := *op
 				modeOp.Size = -1
 				op = &modeOp
