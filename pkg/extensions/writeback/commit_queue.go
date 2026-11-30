@@ -2344,6 +2344,18 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 	}
 }
 
+// modeForEntry accepts metadata-only chmod updates for this payload, but
+// never borrows permissions from a replacement or a terminal conflict.
+func (cq *CommitQueue) modeForEntry(entry *CommitEntry) (uint32, bool) {
+	if cq.index != nil {
+		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.Kind != staging.PendingConflict && meta.HasMode &&
+			(entry.PendingIndexGen == 0 || meta.PutGen() == entry.PendingIndexGen) {
+			return meta.Mode, true
+		}
+	}
+	return entry.Mode, entry.HasMode
+}
+
 func (cq *CommitQueue) prepareBatchWriteItems(ctx context.Context, entries []*CommitEntry) ([]client.BatchWriteItem, error) {
 	items := make([]client.BatchWriteItem, len(entries))
 	for i, entry := range entries {
@@ -2359,12 +2371,7 @@ func (cq *CommitQueue) prepareBatchWriteItems(ctx context.Context, entries []*Co
 		// Older batch endpoints may accept mode without enforcing chmod's
 		// authorization policy. Without the advertised contract, commit content
 		// only and let onCommitSuccessWithOptions apply the pending chmod.
-		applyMode, applyHasMode := entry.Mode, entry.HasMode
-		if cq.index != nil {
-			if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.HasMode {
-				applyMode, applyHasMode = meta.Mode, true
-			}
-		}
+		applyMode, applyHasMode := cq.modeForEntry(entry)
 		if cq.client.CachedBatchWriteModeSupported() && shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode) {
 			item.Mode = remoteChmodMode(applyMode & posixPermissionModeMask)
 			item.HasMode = true
@@ -2822,12 +2829,7 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 	// setPendingMetadataMode): prefer it over the entry's enqueue-time
 	// snapshot, which a newer chmod on an open handle (killpriv) has since
 	// superseded — applying the stale snapshot would clobber it (chmod/12).
-	applyMode, applyHasMode := entry.Mode, entry.HasMode
-	if cq.index != nil {
-		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.HasMode {
-			applyMode, applyHasMode = meta.Mode, true
-		}
-	}
+	applyMode, applyHasMode := cq.modeForEntry(entry)
 	if !remoteModeAlreadyApplied && shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		var err error
@@ -4042,11 +4044,13 @@ func (cq *CommitQueue) ResolveSupersededConflict(path string, supersedeGen uint6
 	// superseded EITHER generation recovered that image — most importantly
 	// the source one every retained handle and pre-staged cache snapshot
 	// recorded before the move.
-	if meta.Generation > supersedeGen && (meta.SupersedesPendingGen == 0 || meta.SupersedesPendingGen > supersedeGen) {
+	if meta.PutGen() > supersedeGen && (meta.SupersedesPendingGen == 0 || meta.SupersedesPendingGen > supersedeGen) {
 		return
 	}
-	cq.index.RemoveIfGeneration(path, meta.Generation)
-	safeLogPrintf("commit queue: resolved conflict marker for %s superseded by a landed image (gen %d <= %d)", path, meta.Generation, supersedeGen)
+	if !cq.index.RemoveIfPutGeneration(path, meta.PutGen()) {
+		return
+	}
+	safeLogPrintf("commit queue: resolved conflict marker for %s superseded by a landed image (gen %d <= %d)", path, meta.PutGen(), supersedeGen)
 }
 
 // PathTerminalFailure returns the most recent terminal commit failure recorded

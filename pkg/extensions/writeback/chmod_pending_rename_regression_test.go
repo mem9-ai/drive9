@@ -26,6 +26,15 @@ import (
 // rename then failed with EIO ("staged image ... has no payload to move") and
 // planted a permanent conflict marker failing unmount drain.
 func TestChmodDuringQueuedCommitDoesNotOrphanPendingOrBreakRename(t *testing.T) {
+	testChmodDuringQueuedCommit(t, false)
+}
+
+func TestPathChmodSurvivesHandleReleaseDuringQueuedCommit(t *testing.T) {
+	testChmodDuringQueuedCommit(t, true)
+}
+
+func testChmodDuringQueuedCommit(t *testing.T, closeBeforeCommit bool) {
+	t.Helper()
 	const (
 		srcPath = "/f7"
 		dstPath = "/f7-renamed"
@@ -134,6 +143,11 @@ func TestChmodDuringQueuedCommitDoesNotOrphanPendingOrBreakRename(t *testing.T) 
 		t.Fatalf("OpSetAttr returned prematurely while upload held pathLocks: err=%v", cerr)
 	default:
 	}
+	if closeBeforeCommit {
+		if err := h.Release(ctx); err != nil {
+			t.Fatalf("Release while chmod waits: %v", err)
+		}
+	}
 	unblockFirstPut()
 
 	select {
@@ -161,8 +175,10 @@ func TestChmodDuringQueuedCommitDoesNotOrphanPendingOrBreakRename(t *testing.T) 
 	}
 
 	// Close the handle and verify clean drain with zero commit_queue_conflicts.
-	if err := h.Release(ctx); err != nil {
-		t.Fatalf("Release: %v", err)
+	if !closeBeforeCommit {
+		if err := h.Release(ctx); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
 	}
 	if !wb.queue.WaitPathDeadline(dstPath, 5*time.Second) {
 		t.Fatalf("timed out waiting for commit queue to finish %s", dstPath)

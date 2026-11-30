@@ -865,16 +865,28 @@ func (c *WriteBackCache) RemoveIfPutGeneration(remotePath string, expectedPutGen
 // UpdateMode updates the pending mode metadata for an existing cache entry.
 // Acquires per-path lock to serialize .meta writes with concurrent Put.
 func (c *WriteBackCache) UpdateMode(remotePath string, mode uint32) error {
+	_, err := c.updateMode(remotePath, mode, nil)
+	return err
+}
+
+// UpdateModeIfPutGeneration journals mode only onto the named live payload.
+// A missing, replaced or conflicted payload returns false without changing it.
+func (c *WriteBackCache) UpdateModeIfPutGeneration(remotePath string, putGen uint64, mode uint32) (bool, error) {
+	return c.updateMode(remotePath, mode, &putGen)
+}
+
+func (c *WriteBackCache) updateMode(remotePath string, mode uint32, putGen *uint64) (bool, error) {
 	pl := c.AcquirePathLock(remotePath)
 	defer c.ReleasePathLock(remotePath, pl)
 
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
-	if !ok {
+	if !ok || (putGen != nil && (meta.Kind == PendingConflict || meta.PutGen() != *putGen)) {
 		c.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	updated := cloneWriteBackMeta(meta)
+	updated.PutGeneration = meta.PutGen()
 	updated.Mode = mode & posixPermissionModeMask
 	updated.HasMode = true
 	updated.Generation = c.nextGen.Add(1)
@@ -883,17 +895,17 @@ func (c *WriteBackCache) UpdateMode(remotePath string, mode uint32) error {
 
 	metaBytes, err := json.Marshal(updated)
 	if err != nil {
-		return fmt.Errorf("writeback marshal mode meta: %w", err)
+		return false, fmt.Errorf("writeback marshal mode meta: %w", err)
 	}
 	if err := atomicWrite(metaPath, metaBytes); err != nil {
-		return fmt.Errorf("writeback update mode meta: %w", err)
+		return false, fmt.Errorf("writeback update mode meta: %w", err)
 	}
 
 	c.mu.Lock()
 	cp := updated
 	c.setMetaLocked(remotePath, &cp)
 	c.mu.Unlock()
-	return nil
+	return true, nil
 }
 
 // RebaseBaseRevIfGeneration advances a staged entry's CAS base to baseRev

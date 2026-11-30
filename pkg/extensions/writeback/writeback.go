@@ -3535,51 +3535,89 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				// (chmod/12: 0777 vs the create-mode 04777). Serialize with the
 				// commit queue's per-path lock so an in-flight upload finishes
 				// its chmod + pending cleanup instead of racing UpdateMode.
-				journaledPending := false
+				journaledPending, journaledCache := false, false
+				applyByPath := false
 				if w.opts.Staging != nil && !anonymous {
 					if w.testBeforeSetAttrPendingLock != nil {
 						w.testBeforeSetAttrPendingLock(op.Path)
 					}
 					unlock := w.pathLocks.lock(op.Path)
 					h.mu.Lock()
+					// Namespace changes take h.mu too. Keep the identity check
+					// and conditional journal update in the same critical section.
 					stillBound := !h.unlinked && h.path == op.Path
-					h.mu.Unlock()
-					if stillBound && w.opts.Staging.Pending.HasPending(op.Path) {
-						_ = w.opts.Staging.Pending.UpdateMode(op.Path, op.Mode&0o7777)
-						journaledPending = true
+					applyByPath = op.Handle == nil && (!stillBound || h.closed)
+					var journalErr error
+					if op.Handle != nil && h.closed {
+						journalErr = fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
 					}
+					if stillBound && !applyByPath && journalErr == nil {
+						if meta, ok := w.opts.Staging.Pending.GetMeta(op.Path); ok {
+							if meta.Kind == staging.PendingConflict {
+								journalErr = errCommitTerminalRecovered
+							} else {
+								journaledPending, journalErr = w.opts.Staging.Pending.UpdateModeIfPutGeneration(op.Path, meta.PutGen(), op.Mode&0o7777)
+							}
+						}
+					}
+					h.mu.Unlock()
 					unlock()
+					if journalErr != nil {
+						return fs.Result{}, journalErr
+					}
 				}
-				journaledCache := false
-				if w.wbCache != nil && !anonymous {
+				if w.wbCache != nil && !anonymous && !applyByPath {
 					var rel func()
 					if w.uploader != nil {
 						rel = w.uploader.acquirePath(op.Path)
 					}
 					h.mu.Lock()
 					stillBound := !h.unlinked && h.path == op.Path
-					h.mu.Unlock()
-					if stillBound {
-						if _, ok := w.wbCache.GetMeta(op.Path); ok {
-							_ = w.wbCache.UpdateMode(op.Path, op.Mode&0o7777)
-							journaledCache = true
+					applyByPath = op.Handle == nil && (!stillBound || h.closed)
+					var journalErr error
+					if op.Handle != nil && h.closed {
+						journalErr = fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
+					}
+					if stillBound && !applyByPath && journalErr == nil {
+						if meta, ok := w.wbCache.GetMeta(op.Path); ok {
+							if meta.Kind == staging.PendingConflict {
+								journalErr = errCommitTerminalRecovered
+							} else {
+								journaledCache, journalErr = w.wbCache.UpdateModeIfPutGeneration(op.Path, meta.PutGen(), op.Mode&0o7777)
+							}
 						}
 					}
+					h.mu.Unlock()
 					if rel != nil {
 						rel()
 					}
+					if journalErr != nil {
+						return fs.Result{}, journalErr
+					}
 				}
-				// If no pending staging entry remained (e.g. an in-flight upload
-				// finished while we waited on pathLocks) and the handle itself is
-				// clean and already created remotely, apply the chmod immediately
-				// so it is not silently dropped when the handle closes without
-				// further writes.
-				if !anonymous && !journaledPending && !journaledCache {
-					if err := h.applyPendingModeIfClean(ctx); err != nil {
+				if !journaledPending && !journaledCache && !applyByPath {
+					var err error
+					if op.Handle == nil {
+						var handled bool
+						handled, err = h.applyPendingModeGuarded(ctx, true, op.Path)
+						applyByPath = !handled
+					} else {
+						err = h.applyPendingModeIfClean(ctx)
+					}
+					if err != nil {
 						return fs.Result{}, err
 					}
 				}
-				return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, nil
+				if !applyByPath {
+					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, nil
+				}
+				// This is a pathname operation, not fchmod: a selected handle
+				// closing or losing its name cannot cancel it. Resolve the path
+				// through the normal queue/remote branch below instead.
+				modeOp := *op
+				modeOp.Size = -1
+				op = &modeOp
+
 			}
 			// v1 Setattr: a chmod on a queued path first waits for its own
 			// commit to land — the queue entry snapshotted its mode at
@@ -3603,11 +3641,20 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}
 				meta, ok := w.wbCache.GetMeta(op.Path)
 				if ok {
-					err := w.wbCache.UpdateMode(op.Path, op.Mode&0o7777)
+					var updated bool
+					var err error
+					if meta.Kind == staging.PendingConflict {
+						err = errCommitTerminalRecovered
+					} else {
+						updated, err = w.wbCache.UpdateModeIfPutGeneration(op.Path, meta.PutGen(), op.Mode&0o7777)
+					}
 					if releaseUpload != nil {
 						releaseUpload()
 					}
-					if err == nil {
+					if err != nil {
+						return fs.Result{}, err
+					}
+					if updated {
 						return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: meta.Size}}, nil
 					}
 				} else if releaseUpload != nil {
@@ -9789,7 +9836,8 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 // has landed (flush-time mode application). The server may briefly 404 a
 // path chmod right after its create upload — retries (postUploadMode).
 func (h *bufferingHandle) applyPendingMode(ctx context.Context) error {
-	return h.applyPendingModeGuarded(ctx, false)
+	_, err := h.applyPendingModeGuarded(ctx, false, "")
+	return err
 }
 
 // applyPendingModeIfClean publishes a deferred chmod only if the handle is
@@ -9797,16 +9845,28 @@ func (h *bufferingHandle) applyPendingMode(ctx context.Context) error {
 // critical section that consumes pendingMode. If a concurrent write dirties
 // the handle first, pendingMode stays intact for the subsequent commit.
 func (h *bufferingHandle) applyPendingModeIfClean(ctx context.Context) error {
-	return h.applyPendingModeGuarded(ctx, true)
+	_, err := h.applyPendingModeGuarded(ctx, true, "")
+	return err
 }
 
-func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireClean bool) error {
+func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireClean bool, expectedPath string) (bool, error) {
 	h.modeMu.Lock()
 	defer h.modeMu.Unlock()
 	h.mu.Lock()
-	if requireClean && (h.dirty || h.isNew || h.closed || h.extent != nil) {
+	// A pathname chmod must resolve the path again if its selected handle
+	// lost the name. Check while consuming the mode, so Release cannot slip
+	// between an earlier identity check and a silent clean-mode skip.
+	if expectedPath != "" && (h.closed || h.unlinked || h.path != expectedPath) {
 		h.mu.Unlock()
-		return nil
+		return false, nil
+	}
+	if requireClean && h.closed {
+		h.mu.Unlock()
+		return true, fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
+	}
+	if requireClean && (h.dirty || h.isNew || h.unlinked || h.extent != nil) {
+		h.mu.Unlock()
+		return true, nil
 	}
 	mode, has, unlinked := h.pendingMode, h.hasPendingMode, h.unlinked
 	h.pendingMode, h.hasPendingMode = 0, false
@@ -9815,7 +9875,7 @@ func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireCl
 	// chmod(000), not "no pending mode" (chmod 000 on a dirty open handle
 	// was silently dropped at this boundary).
 	if !has || unlinked {
-		return nil
+		return true, nil
 	}
 	err := retryPostUploadMode(ctx, func() error {
 		h.mu.Lock()
@@ -9833,15 +9893,15 @@ func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireCl
 		curPath, curUnlinked := h.path, h.unlinked
 		h.mu.Unlock()
 		if curUnlinked {
-			return nil
+			return true, nil
 		}
 		// the server can 404 a path
 		// chmod while the node is visible by stat; keep the mode local.
 		if _, serr := h.w.opts.Client.StatCtx(ctx, h.w.remotePath(curPath)); serr == nil {
-			return nil
+			return true, nil
 		}
 	}
-	return err
+	return true, err
 }
 
 type pathLock chan struct{}

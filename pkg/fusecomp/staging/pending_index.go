@@ -1350,6 +1350,17 @@ func (idx *PendingIndex) UpdateSize(remotePath string, size int64) {
 
 // UpdateMode updates the pending mode metadata for an existing entry.
 func (idx *PendingIndex) UpdateMode(remotePath string, mode uint32) error {
+	_, err := idx.updateMode(remotePath, mode, nil)
+	return err
+}
+
+// UpdateModeIfPutGeneration journals mode only onto the named live payload.
+// A missing, replaced or conflicted payload returns false without changing it.
+func (idx *PendingIndex) UpdateModeIfPutGeneration(remotePath string, putGen uint64, mode uint32) (bool, error) {
+	return idx.updateMode(remotePath, mode, &putGen)
+}
+
+func (idx *PendingIndex) updateMode(remotePath string, mode uint32, putGen *uint64) (bool, error) {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
@@ -1357,8 +1368,8 @@ func (idx *PendingIndex) UpdateMode(remotePath string, mode uint32) error {
 	defer idx.mu.Unlock()
 
 	meta, ok := idx.items[remotePath]
-	if !ok {
-		return nil
+	if !ok || (putGen != nil && (meta.Kind == PendingConflict || meta.PutGen() != *putGen)) {
+		return false, nil
 	}
 	updated := cloneWriteBackMeta(meta)
 	updated.PutGeneration = meta.PutGen()
@@ -1370,24 +1381,24 @@ func (idx *PendingIndex) UpdateMode(remotePath string, mode uint32) error {
 
 	metaBytes, err := json.Marshal(&updated)
 	if err != nil {
-		return fmt.Errorf("pending index marshal mode: %w", err)
+		return false, fmt.Errorf("pending index marshal mode: %w", err)
 	}
 	if idx.journal != nil {
 		if err := idx.journal.Append(JournalEntry{Op: JournalPendingMeta, Path: remotePath, Meta: metaBytes}); err != nil {
-			return fmt.Errorf("pending index journal mode: %w", err)
+			return false, fmt.Errorf("pending index journal mode: %w", err)
 		}
 		if err := idx.journal.FsyncShared(); err != nil {
-			return fmt.Errorf("pending index sync mode: %w", err)
+			return false, fmt.Errorf("pending index sync mode: %w", err)
 		}
 	} else {
 		metaPath := filepath.Join(idx.dir, HashPath(remotePath)+".meta")
 		if err := idx.writeFile(metaPath, metaBytes); err != nil {
-			return fmt.Errorf("pending index update mode: %w", err)
+			return false, fmt.Errorf("pending index update mode: %w", err)
 		}
 	}
 	cp := updated
 	idx.items[remotePath] = &cp
-	return nil
+	return true, nil
 }
 
 // MarkConflict marks a pending entry as conflicted so that RecoverPending
