@@ -1093,6 +1093,10 @@ func (u *WriteBackUploader) acquirePathContext(ctx context.Context, localPath st
 			return nil, err
 		}
 		u.inflightMu.Lock()
+		if err := ctx.Err(); err != nil {
+			u.inflightMu.Unlock()
+			return nil, err
+		}
 		ps, ok := u.inflight[localPath]
 		if !ok {
 			// No in-flight upload — register ours.

@@ -2420,9 +2420,9 @@ func (cq *CommitQueue) validateEntryPayloadFreshCtx(ctx context.Context, entry *
 		return nil
 	}
 	if cq.index != nil {
-		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.Kind == staging.PendingConflict &&
-			(entry.PendingIndexGen == 0 || meta.PutGen() == entry.PendingIndexGen) {
-			return fmt.Errorf("%w: %s pending payload is conflicted", errCommitTerminalRecovered, entry.Path)
+		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.ModeOutcomeUnknown &&
+			entry.PendingIndexGen != 0 && meta.PutGen() == entry.PendingIndexGen {
+			return fmt.Errorf("%w: %s pending mode outcome is unknown", errCommitTerminalRecovered, entry.Path)
 		}
 	}
 	payloadBaseRev := entry.payloadBaseRevision()

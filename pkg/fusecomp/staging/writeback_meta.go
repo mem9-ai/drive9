@@ -148,14 +148,18 @@ type WriteBackMeta struct {
 	// metadata updates (UpdateMode, MarkChmodPending, rebase) bump Generation
 	// while preserving PutGeneration so path-incarnation retirement (OpRename
 	// target replacement) survives concurrent chmods without retiring newer Puts.
-	PutGeneration    uint64      `json:"put_generation,omitempty"`
-	Kind             PendingKind `json:"kind"`
-	BaseRev          int64       `json:"base_rev,omitempty"`
-	ShadowSpill      bool        `json:"shadow_spill,omitempty"`
-	Mode             uint32      `json:"mode,omitempty"`
-	HasMode          bool        `json:"has_mode,omitempty"`
-	SnapshotID       string      `json:"-"`
-	ParentSnapshotID string      `json:"-"`
+	PutGeneration uint64      `json:"put_generation,omitempty"`
+	Kind          PendingKind `json:"kind"`
+	BaseRev       int64       `json:"base_rev,omitempty"`
+	ShadowSpill   bool        `json:"shadow_spill,omitempty"`
+	Mode          uint32      `json:"mode,omitempty"`
+	HasMode       bool        `json:"has_mode,omitempty"`
+	// ModeOutcomeUnknown fences only this payload after mode WAL publication
+	// and compensation both fail. Ordinary conflict/rename witnesses leave it
+	// false; a newly installed payload starts without the fence.
+	ModeOutcomeUnknown bool   `json:"mode_outcome_unknown,omitempty"`
+	SnapshotID         string `json:"-"`
+	ParentSnapshotID   string `json:"-"`
 	// SupersedesPendingGen records the pending-index generation this image
 	// composed over at staging time (0 = unknown/legacy). A later landing of
 	// this entry may retire failure state whose pending generation is at or

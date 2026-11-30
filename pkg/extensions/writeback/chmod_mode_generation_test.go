@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
@@ -128,40 +130,72 @@ func TestConflictModeAndChainedTransferKeepOriginalPayload(t *testing.T) {
 	}
 }
 
-func TestConflictedModePayloadDoesNotResumeQueuedUpload(t *testing.T) {
-	ledger, err := staging.NewStaging(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(ledger.Close)
-	if err := ledger.Shadow.WriteFull("/mode", []byte("x"), 0); err != nil {
-		t.Fatal(err)
-	}
-	gen, err := ledger.Pending.PutWithBaseRevAndMode("/mode", 1, staging.PendingOverwrite, 1, 0o640, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ledger.Pending.MarkConflict("/mode"); err != nil {
-		t.Fatal(err)
-	}
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-		requests.Add(1)
-		rw.Header().Set("X-Dat9-Revision", "2")
-		rw.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(server.Close)
-	cq := NewCommitQueue(newTestClient(server.URL), ledger.Shadow, ledger.Pending, nil, 1, 8)
-	t.Cleanup(cq.DrainAll)
-	entry := &CommitEntry{Path: "/mode", Kind: staging.PendingOverwrite, Size: 1, BaseRev: 1, PendingIndexGen: gen, Mode: 0o640, HasMode: true}
-	if err := cq.CommitNow(context.Background(), entry); !errors.Is(err, errCommitTerminalRecovered) {
-		t.Fatalf("queued conflicted image passed upload validation: %v", err)
-	}
-	if got := requests.Load(); got != 0 {
-		t.Fatalf("conflicted payload made %d remote requests", got)
-	}
-	meta, _ := ledger.Pending.GetMeta("/mode")
-	if meta.Kind != staging.PendingConflict {
-		t.Fatal("failed commit cleared the conflict fence")
+func TestModeUnknownUploadFenceIsPayloadSpecific(t *testing.T) {
+	for _, scenario := range []string{"matching-unknown", "ordinary-conflict", "unbound-recovery", "different-payload", "new-put"} {
+		t.Run(scenario, func(t *testing.T) {
+			ledger, err := staging.NewStaging(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(ledger.Close)
+			if err := ledger.Shadow.WriteFull("/mode", []byte("x"), 0); err != nil {
+				t.Fatal(err)
+			}
+			gen, err := ledger.Pending.PutWithBaseRevAndMode("/mode", 1, staging.PendingOverwrite, 1, 0o640, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta, _ := ledger.Pending.GetMeta("/mode")
+			meta.Kind = staging.PendingConflict
+			meta.ModeOutcomeUnknown = scenario != "ordinary-conflict"
+			raw, err := json.Marshal(meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(ledger.Pending.Dir(), staging.HashPath("/mode")+".meta"), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := ledger.Pending.RecoverFromDisk(); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "new-put" {
+				gen, err = ledger.Pending.PutWithBaseRevAndMode("/mode", 1, staging.PendingOverwrite, 1, 0o600, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				newMeta, _ := ledger.Pending.GetMeta("/mode")
+				if newMeta.ModeOutcomeUnknown {
+					t.Fatal("new payload inherited old unknown outcome")
+				}
+			}
+			if scenario == "unbound-recovery" {
+				gen = 0
+			}
+			if scenario == "different-payload" {
+				gen++
+			}
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+				requests.Add(1)
+				rw.Header().Set("X-Dat9-Revision", "2")
+				rw.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(server.Close)
+			cq := NewCommitQueue(newTestClient(server.URL), ledger.Shadow, ledger.Pending, nil, 1, 8)
+			t.Cleanup(cq.DrainAll)
+			entry := &CommitEntry{Path: "/mode", Kind: staging.PendingOverwrite, Size: 1, BaseRev: 1, PendingIndexGen: gen, Mode: 0o640, HasMode: true}
+			err = cq.CommitNow(context.Background(), entry)
+			if scenario == "matching-unknown" {
+				if !errors.Is(err, errCommitTerminalRecovered) || requests.Load() != 0 {
+					t.Fatalf("unknown payload progressed: err=%v requests=%d", err, requests.Load())
+				}
+				meta, _ = ledger.Pending.GetMeta("/mode")
+				if !meta.ModeOutcomeUnknown || meta.Kind != staging.PendingConflict {
+					t.Fatal("failed commit cleared the unknown fence")
+				}
+			} else if err != nil || requests.Load() == 0 {
+				t.Fatalf("recovery or independent payload blocked: err=%v requests=%d", err, requests.Load())
+			}
+		})
 	}
 }

@@ -1438,6 +1438,7 @@ func (idx *PendingIndex) compensateModeSyncFailureLocked(previous, attempted *Wr
 	// fails. Its failure remains explicit: restart safety cannot be promised
 	// when neither the compensation nor the conflict fence is confirmed.
 	rollback.Kind = PendingConflict
+	rollback.ModeOutcomeUnknown = true
 	conflictErr := idx.writeMetaFile(&rollback)
 	return fmt.Errorf("pending index compensate mode: %w", errors.Join(ErrModeUpdateOutcomeUnknown, syncErr, err, conflictErr))
 }

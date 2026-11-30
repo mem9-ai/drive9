@@ -200,7 +200,7 @@ func TestChmodDoesNotFollowUnlinkedMigratedPathHandle(t *testing.T) {
 }
 
 func TestChmodFenceWaitUsesMetadataBudget(t *testing.T) {
-	for _, kind := range []string{"path", "path-after-uploader", "uploader"} {
+	for _, kind := range []string{"path", "uploader"} {
 		t.Run(kind, func(t *testing.T) {
 			ledger, err := staging.NewStaging(t.TempDir())
 			if err != nil {

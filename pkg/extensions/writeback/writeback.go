@@ -833,7 +833,7 @@ func New(opts Options) (*Writeback, error) {
 		up.OnSuccess = func(meta staging.WriteBackMeta, committedRev int64, gens StagingGens) {
 			unlock := w.pathLocks.lock(meta.Path)
 			defer unlock()
-			w.acknowledgeUploadedCreate(meta.Path, committedRev, meta.Generation, pendingGenCache, meta.Generation)
+			w.acknowledgeUploadedCreate(meta.Path, committedRev, meta.PutGen(), pendingGenCache, meta.PutGen())
 			// A landing supersedes a loss record for the path — but only when it
 			// landed a generation at or above the lost one: an older upload
 			// finishing says nothing about an image that died after it. This runs
@@ -2389,14 +2389,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					// later staging through it contains that generation — and
 					// only it.
 					if meta, track := w.pendingMetaTrack(op.Path); meta != nil {
-						h.supersededPendingGen = meta.Generation
+						h.supersededPendingGen = meta.PutGen()
 						h.supersededPendingSource = track
 						if track == pendingGenCache {
 							h.cacheLineageGen = meta.CacheLineageGen
 							if h.cacheLineageGen == 0 {
-								h.cacheLineageGen = meta.Generation
+								h.cacheLineageGen = meta.PutGen()
 							}
-							h.cacheAncestorGens = mergeCacheAncestorGens(meta.CacheAncestorGens, meta.Generation)
+							h.cacheAncestorGens = mergeCacheAncestorGens(meta.CacheAncestorGens, meta.PutGen())
 						}
 					}
 					if pb, ok := w.pendingBaseRevOf(op.Path); ok {
@@ -2428,14 +2428,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						// Same fence as the pendingAttr open above: the
 						// captured image IS this generation's content.
 						if meta != nil {
-							h.supersededPendingGen = meta.Generation
+							h.supersededPendingGen = meta.PutGen()
 							h.supersededPendingSource = track
 							if track == pendingGenCache {
 								h.cacheLineageGen = meta.CacheLineageGen
 								if h.cacheLineageGen == 0 {
-									h.cacheLineageGen = meta.Generation
+									h.cacheLineageGen = meta.PutGen()
 								}
-								h.cacheAncestorGens = mergeCacheAncestorGens(meta.CacheAncestorGens, meta.Generation)
+								h.cacheAncestorGens = mergeCacheAncestorGens(meta.CacheAncestorGens, meta.PutGen())
 							}
 						}
 						if pb, ok := w.pendingBaseRevOf(op.Path); ok {
@@ -3506,16 +3506,20 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			}
 			waitCtx, cancelWait := w.chmodWaitContext(ctx)
 			defer cancelWait()
-			if h != nil {
+			tried := make(map[*bufferingHandle]bool)
+			for h != nil && !tried[h] {
+				tried[h] = true
 				res, handled, err := w.chmodHandle(ctx, waitCtx, op, h)
 				if handled || err != nil {
 					return res, err
 				}
-				// A pathname operation survives the selected handle losing its name.
-				modeOp := *op
-				modeOp.Size = -1
-				op = &modeOp
+				// A replacement can still be a lazy local create. Resolve the
+				// current handle before consulting a backend that cannot see it.
+				h = w.handleFor(op.Path)
 			}
+			modeOp := *op
+			modeOp.Size = -1
+			op = &modeOp
 			// v1 Setattr: a chmod on a queued path first waits for its own
 			// commit to land — the queue entry snapshotted its mode at
 			// enqueue, so journaling past an in-flight upload would be lost
@@ -3569,9 +3573,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					// processed asynchronously, so the queue entry can appear
 					// after the checks above): wait for the landing and retry
 					// the remote chmod once.
-					if w.waitChmodCommit(waitCtx, op.Path) {
-						res, err = next(ctx, op)
+					if !w.waitChmodCommit(waitCtx, op.Path) {
+						return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
 					}
+					res, err = next(ctx, op)
 				} else if w.uploader != nil && w.uploader.InFlight(op.Path) {
 					release, waitErr := w.uploader.acquirePathContext(waitCtx, op.Path)
 					if waitErr != nil {
@@ -6174,7 +6179,7 @@ func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation
 			if meta, ok := w.wbCache.GetMeta(path); ok && meta != nil {
 				lineage := meta.CacheLineageGen
 				if lineage == 0 {
-					lineage = meta.Generation
+					lineage = meta.PutGen()
 				}
 				if lineage == cacheGeneration || cacheGenInList(meta.CacheAncestorGens, cacheGeneration) {
 					// The uploaded entry (deferred-mode window) or a newer
@@ -6234,7 +6239,7 @@ func (w *Writeback) pendingMetaTrack(path string) (*staging.WriteBackMeta, pendi
 	// Normally the ledger is newer. Explicit payload ancestry is the only
 	// evidence that a surviving cache image supersedes that ledger instead.
 	if cache != nil && (ledger == nil || (cache.SupersedesPendingGen != 0 &&
-		(cache.SupersedesPendingGen == ledger.PutGen() || cache.SupersedesPendingGen == ledger.SupersedesPendingGen))) {
+		cache.SupersedesPendingGen == ledger.PutGen())) {
 		return cache, pendingGenCache
 	}
 	if ledger != nil {
@@ -7589,14 +7594,14 @@ func (w *Writeback) openPendingWritable(op *fs.Op) (fs.Result, bool) {
 		baseSize: size, forceSync: hasSyncOpenFlag(flags),
 		pendingImage: image, pendingShadowGen: shadowGen}
 	if meta != nil {
-		h.supersededPendingGen = meta.Generation
+		h.supersededPendingGen = meta.PutGen()
 		h.supersededPendingSource = track
 		if track == pendingGenCache {
 			h.cacheLineageGen = meta.CacheLineageGen
 			if h.cacheLineageGen == 0 {
-				h.cacheLineageGen = meta.Generation
+				h.cacheLineageGen = meta.PutGen()
 			}
-			h.cacheAncestorGens = mergeCacheAncestorGens(meta.CacheAncestorGens, meta.Generation)
+			h.cacheAncestorGens = mergeCacheAncestorGens(meta.CacheAncestorGens, meta.PutGen())
 		}
 		h.isNew = meta.Kind == staging.PendingNew
 		if meta.HasMode {
@@ -7681,13 +7686,13 @@ func (w *Writeback) registerExistingOpenHandle(h *bufferingHandle, writable bool
 		if curOK && curMeta != nil && curMeta.Kind != staging.PendingNew &&
 			(curMeta.BaseRev == 0 || h.baseRev <= curMeta.BaseRev) {
 			if curMeta.BaseRev == 0 || w.uploader == nil || w.uploader.QueuedOrActive(h.path) {
-				h.supersededPendingGen = curMeta.Generation
+				h.supersededPendingGen = curMeta.PutGen()
 				h.supersededPendingSource = pendingGenCache
 				h.cacheLineageGen = curMeta.CacheLineageGen
 				if h.cacheLineageGen == 0 {
-					h.cacheLineageGen = curMeta.Generation
+					h.cacheLineageGen = curMeta.PutGen()
 				}
-				h.cacheAncestorGens = mergeCacheAncestorGens(curMeta.CacheAncestorGens, curMeta.Generation)
+				h.cacheAncestorGens = mergeCacheAncestorGens(curMeta.CacheAncestorGens, curMeta.PutGen())
 				if h.baseRev == 0 && curMeta.BaseRev > 0 {
 					h.baseRev = curMeta.BaseRev
 				}

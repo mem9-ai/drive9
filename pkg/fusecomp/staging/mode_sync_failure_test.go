@@ -120,7 +120,7 @@ func TestModeSyncCompensationFailureIsUnknown(t *testing.T) {
 				t.Fatalf("uncertain I/O returned definite outcome: %v", err)
 			}
 			live, ok := s.Pending.GetMeta("/mode")
-			if !ok || live.Kind != PendingConflict || live.Mode != 0o640 {
+			if !ok || live.Kind != PendingConflict || !live.ModeOutcomeUnknown || live.Mode != 0o640 {
 				t.Fatalf("live publication not fenced: %+v", live)
 			}
 			if applied, err := s.Pending.UpdateModeIfPutGeneration("/mode", gen, 0o777); err != nil || applied {
@@ -134,7 +134,7 @@ func TestModeSyncCompensationFailureIsUnknown(t *testing.T) {
 				if !ok {
 					t.Fatal("missing uncommitted payload")
 				}
-			} else if !ok || replay.Kind != PendingConflict {
+			} else if !ok || replay.Kind != PendingConflict || !replay.ModeOutcomeUnknown {
 				t.Fatalf("persisted conflict fence not honored: %+v", replay)
 			}
 		})
