@@ -1447,7 +1447,7 @@ func (c *WriteBackCache) ListPendingMetas() []WriteBackMeta {
 
 	result := make([]WriteBackMeta, 0, len(c.metas))
 	for _, meta := range c.metas {
-		if meta.Kind == PendingConflict {
+		if pendingTerminalError(meta) != nil {
 			continue
 		}
 		result = append(result, *meta)

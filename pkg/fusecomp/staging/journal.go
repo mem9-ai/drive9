@@ -199,7 +199,7 @@ func ReplayJournalIntoPending(j *Journal, idx *PendingIndex, shadows *ShadowStor
 		if current, ok := idx.GetMeta(path); ok {
 			// A conflict record is terminal for replay: the image must not be
 			// published at all, and no older WAL frame may displace it.
-			if current.Kind == PendingConflict {
+			if current.Kind == PendingConflict || current.ModeOutcomeUnknown {
 				return nil
 			}
 			// .meta and .dat may be an older best-effort snapshot even though

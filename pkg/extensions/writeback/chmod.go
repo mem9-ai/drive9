@@ -594,22 +594,31 @@ func (h *bufferingHandle) stagingModeLocked(meta *staging.WriteBackMeta, source 
 	if meta == nil || meta.Kind == staging.PendingConflict || meta.ModeOutcomeUnknown || !meta.HasMode {
 		return 0, false
 	}
+	if h.containsPendingPayloadLocked(meta, source) {
+		return meta.Mode, true
+	}
+	return 0, false
+}
+
+func (h *bufferingHandle) containsPendingPayloadLocked(meta *staging.WriteBackMeta, source pendingGenSource) bool {
+	if meta == nil {
+		return false
+	}
 	putGen := meta.PutGen()
 	if putGen == 0 {
-		return 0, false
+		return false
 	}
 	switch source {
 	case pendingGenQueue:
-		if h.supersededPendingSource == pendingGenQueue && h.supersededPendingGen == putGen {
-			return meta.Mode, true
-		}
+		return (h.supersededPendingSource == pendingGenQueue && h.supersededPendingGen == putGen) ||
+			h.supersededQueueGen == putGen
 	case pendingGenCache:
-		if (h.supersededPendingSource == pendingGenCache && h.supersededPendingGen == putGen) ||
+		// Only exact cache payload generations this handle staged or composed
+		// over qualify; a shared CacheLineageGen root alone is not evidence that
+		// this buffer contains a newer payload.
+		return (h.supersededPendingSource == pendingGenCache && h.supersededPendingGen == putGen) ||
 			h.stagedCacheGen == putGen ||
-			h.cacheLineageGen == putGen ||
-			cacheGenInList(h.cacheAncestorGens, putGen) {
-			return meta.Mode, true
-		}
+			cacheGenInList(h.cacheAncestorGens, putGen)
 	}
-	return 0, false
+	return false
 }

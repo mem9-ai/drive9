@@ -1298,7 +1298,7 @@ func (idx *PendingIndex) ListUncommittedPaths() map[string]struct{} {
 	defer idx.mu.RUnlock()
 	paths := make(map[string]struct{})
 	for path, meta := range idx.items {
-		if !meta.LayerClean || meta.Kind == PendingConflict {
+		if !meta.LayerClean || pendingTerminalError(meta) != nil {
 			paths[path] = struct{}{}
 		}
 	}
@@ -1314,7 +1314,7 @@ func (idx *PendingIndex) ConflictSummary() (count int, bytes int64, firstPath st
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	for path, meta := range idx.items {
-		if meta == nil || meta.Kind != PendingConflict {
+		if meta == nil || pendingTerminalError(meta) == nil {
 			continue
 		}
 		if firstPath == "" {

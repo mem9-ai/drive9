@@ -1202,6 +1202,38 @@ func (w *Writeback) pathTerminalFailure(path string) error {
 	return nil
 }
 
+// interactiveSyncTerminalFailure enforces terminal failure fences on
+// interactive fsync barriers (durable view loss, terminal wbCache, uncertain
+// mode WAL outcomes, and idle queue failures) while allowing a newly staged
+// replacement commit that is actively queued/in-flight to satisfy local
+// durability over an older remote commit failure.
+func (w *Writeback) interactiveSyncTerminalFailure(path string) error {
+	if w == nil {
+		return nil
+	}
+	if w.wbCache != nil {
+		if err := w.wbCache.ViewLoss(path); err != nil {
+			return err
+		}
+	}
+	if err := w.cacheTerminalFailure(path); err != nil {
+		return err
+	}
+	if w.opts.Staging != nil && w.opts.Staging.Pending != nil && w.isLedgerOwned(path) {
+		if meta, ok := w.opts.Staging.Pending.GetMeta(path); ok && meta != nil && meta.ModeOutcomeUnknown {
+			return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, path,
+				errors.Join(staging.ErrPendingConflict, staging.ErrModeUpdateOutcomeUnknown))
+		}
+	}
+	if w.queue != nil && !w.queue.HasUncanceledPath(path) {
+		if cacheMeta, track := w.pendingMetaTrack(path); track == pendingGenCache && cacheMeta != nil && cacheMeta.SupersedesPendingGen != 0 {
+			return nil
+		}
+		return w.queue.PathTerminalFailure(path)
+	}
+	return nil
+}
+
 // cacheTerminalFailure keeps idle uploaders from certifying terminal cache state.
 func (w *Writeback) cacheTerminalFailure(path string) error {
 	if w.wbCache == nil {
@@ -5643,7 +5675,7 @@ func (h *bufferingHandle) syncOwnState(ctx context.Context) error {
 		path, anonymous := h.path, h.unlinked
 		h.mu.Unlock()
 		if !anonymous {
-			return h.w.cacheTerminalFailure(path)
+			return h.w.interactiveSyncTerminalFailure(path)
 		}
 		return nil
 	}
@@ -9052,6 +9084,9 @@ func (w *Writeback) recordObjLandedSeq(objGen, seq uint64) {
 		return
 	}
 	w.objLandedMu.Lock()
+	if w.objLandedSeq == nil {
+		w.objLandedSeq = make(map[uint64]uint64)
+	}
 	if seq > w.objLandedSeq[objGen] {
 		w.objLandedSeq[objGen] = seq
 	}
@@ -9084,6 +9119,27 @@ func (w *Writeback) acknowledgeObjGenStage(objGen, wbGen uint64, exclude *buffer
 		sib.mu.Lock()
 		if !sib.unlinked && !sib.closed && !sib.appendParticipant() {
 			sib.cacheAncestorGens = mergeCacheAncestorGens(sib.cacheAncestorGens, wbGen)
+		}
+		sib.mu.Unlock()
+	}
+}
+
+func (w *Writeback) acknowledgeObjGenQueueStage(objGen, pendingGen uint64, exclude *bufferingHandle) {
+	if w == nil || objGen == 0 || pendingGen == 0 {
+		return
+	}
+	w.regMu.Lock()
+	siblings := make([]*bufferingHandle, 0, len(w.liveByObj[objGen]))
+	for h := range w.liveByObj[objGen] {
+		if h != exclude {
+			siblings = append(siblings, h)
+		}
+	}
+	w.regMu.Unlock()
+	for _, sib := range siblings {
+		sib.mu.Lock()
+		if !sib.unlinked && !sib.closed && !sib.appendParticipant() && pendingGen > sib.supersededQueueGen {
+			sib.supersededQueueGen = pendingGen
 		}
 		sib.mu.Unlock()
 	}
@@ -11136,7 +11192,14 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		// v1 publishStagedSnapshotLineageLocked: the staged snapshot becomes
 		// this handle's content identity — the next staging parents on it.
 		h.contentSnapshotID = snapshotID
+		stageObjGen := uint64(0)
+		if !h.appendParticipant() {
+			stageObjGen = h.objGen
+		}
 		h.mu.Unlock()
+		if stageObjGen != 0 {
+			w.acknowledgeObjGenQueueStage(stageObjGen, pendingGen, h)
+		}
 		unlock()
 		return nil
 	}
@@ -11946,6 +12009,10 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	// to be registered at the path when the meta is written.
 	supersedesGen := h.supersededPendingGen
 	supersedesQueueGen := h.supersededQueueGen
+	if pendingTrack == pendingGenCache && pendingMeta != nil && pendingMeta.SupersedesPendingGen != 0 &&
+		h.containsPendingPayloadLocked(pendingMeta, pendingTrack) {
+		supersedesQueueGen = pendingMeta.SupersedesPendingGen
+	}
 	supersedesSource := h.supersededPendingSource
 	cacheLineage := h.cacheLineageGen
 	cacheAncestors := append([]uint64(nil), h.cacheAncestorGens...)
@@ -12030,7 +12097,7 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	if err != nil {
 		return nil, err
 	}
-	if supersedesSource == pendingGenQueue {
+	if supersedesQueueGen == 0 && supersedesSource == pendingGenQueue {
 		supersedesQueueGen = supersedesGen
 	}
 	if supersedesQueueGen != 0 {
@@ -12080,6 +12147,7 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	h.mu.Lock()
 	if !h.unlinked && !h.closed {
 		h.stagedCacheGen = wbGen
+		h.supersededQueueGen = supersedesQueueGen
 		if dur == stageV1Ladder {
 			h.stagedToCache = true
 		}

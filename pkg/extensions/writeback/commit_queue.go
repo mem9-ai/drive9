@@ -1704,7 +1704,7 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 	if !ok || meta.LayerClean {
 		return nil
 	}
-	if meta.Kind == staging.PendingConflict {
+	if meta.Kind == staging.PendingConflict || meta.ModeOutcomeUnknown {
 		// A conflict marker is preserved even without a shadow: the
 		// transfer transaction stages one at the destination deliberately
 		// (a crash mid-move must leave the renamed name refusing to certify
@@ -2586,7 +2586,7 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 // never borrows permissions from a replacement or a terminal conflict.
 func (cq *CommitQueue) modeForEntry(entry *CommitEntry) (uint32, bool) {
 	if cq.index != nil {
-		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.Kind != staging.PendingConflict && meta.HasMode &&
+		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.Kind != staging.PendingConflict && !meta.ModeOutcomeUnknown && meta.HasMode &&
 			(entry.PendingIndexGen == 0 || meta.PutGen() == entry.PendingIndexGen) {
 			return meta.Mode, true
 		}
@@ -3790,7 +3790,7 @@ func (cq *CommitQueue) pruneTerminalFailuresLocked() {
 		first := true
 		for path, failure := range cq.terminalFailures {
 			meta, hasMeta := cq.index.GetMeta(path)
-			if hasMeta && meta != nil && meta.Kind != staging.PendingConflict {
+			if hasMeta && meta != nil && meta.Kind != staging.PendingConflict && !meta.ModeOutcomeUnknown {
 				continue // live non-conflict entry: the record is the only witness
 			}
 			markerBacked := hasMeta && meta != nil
@@ -4324,8 +4324,13 @@ func (cq *CommitQueue) PathTerminalFailure(path string) error {
 		return failure.err
 	}
 	if cq.index != nil {
-		if meta, found := cq.index.GetMeta(path); found && meta != nil && meta.Kind == staging.PendingConflict {
-			return errCommitTerminalRecovered
+		if meta, found := cq.index.GetMeta(path); found && meta != nil &&
+			(meta.Kind == staging.PendingConflict || meta.ModeOutcomeUnknown) {
+			cause := staging.ErrPendingConflict
+			if meta.ModeOutcomeUnknown {
+				cause = errors.Join(cause, staging.ErrModeUpdateOutcomeUnknown)
+			}
+			return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, path, cause)
 		}
 	}
 	return nil
