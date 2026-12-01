@@ -380,6 +380,67 @@ func (m *InodeToPath) GetEntry(ino uint64) (*InodeEntry, bool) {
 	return copyInodeEntryLocked(entry), true
 }
 
+// DirInodesUnderPrefix returns the inode numbers of directories mapped at
+// dirPath or strictly beneath dirPath+"/".
+func (m *InodeToPath) DirInodesUnderPrefix(dirPath string) []uint64 {
+	if m == nil || dirPath == "" {
+		return nil
+	}
+	sub := strings.TrimSuffix(dirPath, "/") + "/"
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []uint64
+	for ino, e := range m.byInode {
+		if e == nil || !e.IsDir {
+			continue
+		}
+		if e.Path == dirPath || strings.HasPrefix(e.Path, sub) {
+			out = append(out, ino)
+		}
+	}
+	return out
+}
+
+// LookupCount returns the current kernel positive lookup reference count for
+// ino, or 0 if ino is absent or unreferenced.
+func (m *InodeToPath) LookupCount(ino uint64) int64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	entry, ok := m.byInode[ino]
+	if !ok || entry.Nlookup <= 0 {
+		return 0
+	}
+	return entry.Nlookup
+}
+
+// ForgetReclaim atomically decrements Nlookup for ino under m.mu and returns
+// a snapshot of the entry with droppedToZero == true iff ino != 1 and Nlookup
+// reached <= 0 during this call. When keepMapping is true (or
+// shouldKeepForgetMapping applies), the inode/path mapping is retained with
+// Nlookup clamped to 0.
+func (m *InodeToPath) ForgetReclaim(ino uint64, nlookup uint64, keepMapping bool) (*InodeEntry, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	entry, ok := m.byInode[ino]
+	if !ok {
+		return nil, false
+	}
+
+	entry.Nlookup -= int64(nlookup)
+	if entry.Nlookup > 0 || ino == 1 {
+		return nil, false
+	}
+	snap := copyInodeEntryLocked(entry)
+	if keepMapping || shouldKeepForgetMapping(entry) {
+		entry.Nlookup = 0
+		return snap, true
+	}
+	m.removeEntryLocked(ino, entry)
+	return snap, true
+}
+
 // Forget decrements the Nlookup count for the given inode by nlookup. Some
 // visible mappings are retained after lookup refs drop so later lookups can
 // preserve POSIX inode identity and local owner metadata across rename.

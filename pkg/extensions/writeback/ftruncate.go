@@ -386,7 +386,8 @@ func (w *Writeback) admitFtruncate(ctx context.Context, owner *bufferingHandle, 
 			// (ftruncate(5) on one fd left the other reading "Hello
 			// world"). Drop it so the next read reloads the truncated base.
 			if sib.buf != nil && !sib.dirty && !sib.unlinked {
-				writebuffer.Discard(&sib.buf)
+				sf, sq := sib.discardBufferTakeSnapshotLocked()
+				sib.releaseSnapshotFile(sf, sq)
 				sib.baseLoaded = false
 				sib.baseSize = size
 			}
@@ -404,6 +405,7 @@ func (w *Writeback) admitFtruncate(ctx context.Context, owner *bufferingHandle, 
 			// flight) must not hit generation equality on completion and
 			// retire this truncate's dirty state (review P1).
 			if terr := sib.buf.Truncate(size); terr == nil {
+				sib.noteMinTruncLocked(size)
 				sib.buf.ResetSequentialState(size)
 				sib.dirty = true
 				sib.wgen++
@@ -457,6 +459,7 @@ func (w *Writeback) truncateOwnerUnderSiblings(ctx context.Context, owner *buffe
 	if err := owner.buf.Truncate(size); err != nil {
 		return err
 	}
+	owner.noteMinTruncLocked(size)
 	if owner.liveSpillFile != nil {
 		_ = owner.liveSpillFile.Truncate(size)
 	}

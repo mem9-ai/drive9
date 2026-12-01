@@ -20,7 +20,8 @@ func TestReopenedCachePreservesSupersededLedger(t *testing.T) {
 	w, old := chmodTestHandle(t, ledger)
 	w.untrack(old)
 	cl, _ := chmodCommitClient(t)
-	w.opts.Client = cl
+	// This test has no remote revision advancement: only a local restage.
+	w.opts.Client = nil
 	gen, err := ledger.Pending.PutWithBaseRevAndMode("/mode", 1, staging.PendingOverwrite, 1, 0o640, true)
 	if err != nil {
 		t.Fatal(err)
@@ -166,5 +167,76 @@ func TestRenameDestinationFenceSurvivesChmodGeneration(t *testing.T) {
 				t.Fatalf("metadata-only change broke payload fence: live=%v protected=%v cas=%d meta=%+v", live, protected, cas, meta)
 			}
 		})
+	}
+}
+
+func TestLiveUnlandedReopenKeepsPayloadAndQueueLineage(t *testing.T) {
+	ledger, err := staging.NewStaging(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ledger.Close)
+	w, _ := chmodTestHandle(t, ledger)
+	w.opts.Policy = PolicyCloseSync
+	w.liveByObj = make(map[uint64]map[*bufferingHandle]struct{})
+	gen, err := ledger.Pending.PutWithBaseRevAndMode("/mode", 1, staging.PendingNew, 0, 0o640, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := staging.NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.wbCache = cache
+	if err := cache.PutWithBaseRevAndMode("/mode", []byte("x"), 1, staging.PendingNew, 0, 0o640, true); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := cache.GetMeta("/mode")
+	if !cache.MarkSupersedesPendingGen("/mode", gen, meta.Generation) {
+		t.Fatal("fixture ancestry")
+	}
+	if err := cache.UpdateMode("/mode", 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, claimed, err := w.openLiveUnlandedHandle(context.Background(), &fs.Op{Kind: fs.OpCreate, Path: "/mode", Flags: uint32(syscall.O_RDWR)})
+	if err != nil || !claimed {
+		t.Fatalf("unlanded reopen: claimed=%v err=%v", claimed, err)
+	}
+	h := res.Handle.(*bufferingHandle)
+	if h.supersededPendingGen != meta.PutGen() || h.supersededQueueGen != gen || h.cacheLineageGen != meta.PutGen() {
+		t.Fatalf("reopen mixed payload/metadata generations: payload=%d queue=%d cache=%d", h.supersededPendingGen, h.supersededQueueGen, h.cacheLineageGen)
+	}
+}
+
+func TestBufferReadsSupersedingCacheInsteadOfLedger(t *testing.T) {
+	ledger, err := staging.NewStaging(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ledger.Close)
+	w, h := chmodTestHandle(t, ledger)
+	gen, err := ledger.Pending.PutWithBaseRevAndMode("/mode", 3, staging.PendingOverwrite, 1, 0o640, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := staging.NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.wbCache = cache
+	if err := cache.PutWithBaseRevAndMode("/mode", []byte("new"), 3, staging.PendingOverwrite, 1, 0o600, true); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := cache.GetMeta("/mode")
+	if !cache.MarkSupersedesPendingGen("/mode", gen, meta.Generation) {
+		t.Fatal("fixture ancestry")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.ensureBufferLocked(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(h.buf.Bytes()); got != "new" {
+		t.Fatalf("buffer read stale ledger instead of current cache: %q", got)
 	}
 }
