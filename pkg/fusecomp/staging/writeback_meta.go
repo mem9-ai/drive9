@@ -728,6 +728,8 @@ const (
 	// chmod is outstanding: the .dat file is legitimately absent, so the caller
 	// must apply the chmod instead of reading (and pruning) a view.
 	StagedViewPendingChmod
+	// StagedViewTerminal preserves a conflict record without reading or pruning its data.
+	StagedViewTerminal
 )
 
 // GetMetaAndViewState is GetMetaAndView with the miss reason and the read
@@ -767,6 +769,10 @@ func (c *WriteBackCache) getMetaAndView(remotePath string, onLocked func()) (*Wr
 		return nil, nil, StagedViewNoMeta, nil
 	}
 	cp := cloneWriteBackMeta(meta)
+	if err := pendingTerminalError(&cp); err != nil {
+		c.mu.Unlock()
+		return &cp, nil, StagedViewTerminal, err
+	}
 	if cp.Kind == PendingChmod {
 		// The data already landed; only the mode is outstanding, so the .dat is
 		// absent by design and reading it would prune a healthy record.
@@ -857,6 +863,7 @@ func (c *WriteBackCache) removeIfMatch(remotePath string, match func(*WriteBackM
 }
 
 // UpdateMode updates the pending mode metadata for an existing cache entry.
+// Terminal conflicts return ErrPendingConflict without changing the record.
 // Acquires per-path lock to serialize .meta writes with concurrent Put.
 func (c *WriteBackCache) UpdateMode(remotePath string, mode uint32) error {
 	_, err := c.updateMode(remotePath, mode, nil)
@@ -875,10 +882,19 @@ func (c *WriteBackCache) updateMode(remotePath string, mode uint32, putGen *uint
 
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
-	if !ok || (putGen != nil && (meta.Kind == PendingConflict || meta.PutGen() != *putGen)) {
+	if !ok || (putGen != nil && meta.PutGen() != *putGen) {
 		c.mu.Unlock()
 		return false, nil
 	}
+	if err := pendingTerminalError(meta); err != nil {
+		c.mu.Unlock()
+		if putGen != nil {
+			return false, nil
+		}
+		return false, err
+	}
+	previous := cloneWriteBackMeta(meta)
+	meta = &previous
 	updated := cloneWriteBackMeta(meta)
 	updated.PutGeneration = meta.PutGen()
 	updated.Mode = mode & posixPermissionModeMask

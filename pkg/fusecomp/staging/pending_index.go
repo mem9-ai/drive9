@@ -1360,6 +1360,7 @@ func (idx *PendingIndex) UpdateSize(remotePath string, size int64) {
 var ErrModeUpdateOutcomeUnknown = errors.New("pending mode update outcome unknown")
 
 // UpdateMode updates the pending mode metadata for an existing entry.
+// Terminal conflicts return ErrPendingConflict without changing the record.
 func (idx *PendingIndex) UpdateMode(remotePath string, mode uint32) error {
 	_, err := idx.updateMode(remotePath, mode, nil)
 	return err
@@ -1383,8 +1384,14 @@ func (idx *PendingIndex) updateMode(remotePath string, mode uint32, putGen *uint
 		meta = &cp
 	}
 	idx.mu.RUnlock()
-	if !ok || (putGen != nil && (meta.Kind == PendingConflict || meta.PutGen() != *putGen)) {
+	if !ok || (putGen != nil && meta.PutGen() != *putGen) {
 		return false, nil
+	}
+	if err := pendingTerminalError(meta); err != nil {
+		if putGen != nil {
+			return false, nil
+		}
+		return false, err
 	}
 	updated := cloneWriteBackMeta(meta)
 	updated.PutGeneration = meta.PutGen()

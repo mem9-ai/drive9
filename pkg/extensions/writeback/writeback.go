@@ -6015,7 +6015,6 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 		h.mu.Lock()
 		h.closed = true
 		h.wakeStageNameWaitersLocked()
-		h.wakeStageNameWaitersLocked()
 		h.mu.Unlock()
 		flushUnlocked = true
 		h.flushMu.Unlock()
@@ -6290,7 +6289,6 @@ func (h *bufferingHandle) releaseMigrated(ctx context.Context, e fs.Handle) erro
 	defer func() {
 		h.mu.Lock()
 		h.closed = true
-		h.wakeStageNameWaitersLocked()
 		h.wakeStageNameWaitersLocked()
 		if h.migratedReleaseDone != nil {
 			close(h.migratedReleaseDone)

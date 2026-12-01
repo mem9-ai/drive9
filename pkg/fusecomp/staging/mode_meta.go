@@ -6,6 +6,19 @@ import (
 	"fmt"
 )
 
+// ErrPendingConflict rejects mutation of a payload retained for conflict recovery.
+var ErrPendingConflict = errors.New("pending payload is in terminal conflict")
+
+func pendingTerminalError(meta *WriteBackMeta) error {
+	if meta.ModeOutcomeUnknown {
+		return errors.Join(ErrPendingConflict, ErrModeUpdateOutcomeUnknown)
+	}
+	if meta.Kind == PendingConflict {
+		return ErrPendingConflict
+	}
+	return nil
+}
+
 var errMetaRenameUncertain = errors.New("metadata installed but directory sync failed")
 
 // persistModeMeta restores the previous image if the candidate was installed

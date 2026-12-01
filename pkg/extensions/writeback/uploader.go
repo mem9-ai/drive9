@@ -570,6 +570,8 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		}
 	})
 	switch viewState {
+	case staging.StagedViewTerminal:
+		return 0, nil, fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, localPath, viewErr)
 	case staging.StagedViewNoMeta:
 		// Nothing staged. Either the background upload we waited for consumed
 		// it, or its only copy was pruned earlier: the terminal-failure record
@@ -692,6 +694,9 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 func expectedRevisionForWriteBack(meta *staging.WriteBackMeta) (int64, error) {
 	if meta == nil {
 		return -1, fmt.Errorf("missing writeback metadata")
+	}
+	if meta.Kind == staging.PendingConflict || meta.ModeOutcomeUnknown {
+		return -1, fmt.Errorf("%w: %s has terminal pending metadata", errCommitTerminalRecovered, meta.Path)
 	}
 	if meta.Kind == staging.PendingChmod {
 		return -1, fmt.Errorf("data already uploaded for %s; chmod pending", meta.Path)
@@ -921,6 +926,10 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 			}
 		})
 		switch state {
+		case staging.StagedViewTerminal:
+			safeLogPrintf("writeback upload skipped for %s: %v", localPath, viewErr)
+			rel()
+			continue
 		case staging.StagedViewNoMeta:
 			rel()
 			continue
@@ -1140,6 +1149,9 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 		}
 	})
 	switch state {
+	case staging.StagedViewTerminal:
+		safeLogPrintf("writeback upload skipped for %s: %v", localPath, viewErr)
+		return
 	case staging.StagedViewNoMeta:
 		return // Already uploaded or removed.
 	case staging.StagedViewPendingChmod:

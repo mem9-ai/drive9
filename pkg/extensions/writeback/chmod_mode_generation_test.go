@@ -73,10 +73,10 @@ func TestConflictResolutionUsesPayloadGenerationAfterModeChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := pending.MarkConflict("/mode"); err != nil {
+	if err := pending.UpdateMode("/mode", 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := pending.UpdateMode("/mode", 0o755); err != nil {
+	if err := pending.MarkConflict("/mode"); err != nil {
 		t.Fatal(err)
 	}
 	cq := NewCommitQueue(nil, nil, pending, nil, 1, 8)
@@ -118,8 +118,8 @@ func TestConflictModeAndChainedTransferKeepOriginalPayload(t *testing.T) {
 		if ok, err := tx.Commit(); err != nil || !ok {
 			t.Fatalf("commit %v/%v", ok, err)
 		}
-		if err := s.Pending.UpdateMode(pair[1], 0o700); err != nil {
-			t.Fatal(err)
+		if err := s.Pending.UpdateMode(pair[1], 0o700); !errors.Is(err, staging.ErrPendingConflict) {
+			t.Fatalf("terminal conflict accepted a later mode: %v", err)
 		}
 	}
 	cq := NewCommitQueue(nil, nil, s.Pending, nil, 1, 8)
