@@ -87,14 +87,20 @@ wd_detach() {
     done
 }
 
-# wd_kill_client stops the bridge the way a crash would: SIGKILL, then detach the
-# mount it left behind.
-wd_kill_client() {
+# wd_kill_bridge stops the bridge the way a crash would, without touching the
+# mount. Callers that hold file descriptors on the mount close them between this
+# and wd_detach.
+wd_kill_bridge() {
     if [ -n "${WD_PID:-}" ]; then
         kill -9 "$WD_PID" 2>/dev/null || true
         wait "$WD_PID" 2>/dev/null || true
         WD_PID=""
     fi
+}
+
+# wd_kill_client kills the bridge and detaches the mount it left behind.
+wd_kill_client() {
+    wd_kill_bridge
     wd_detach
 }
 

@@ -3,10 +3,13 @@
 # bytes. The WebDAV adapter stages a PUT and commits on close, so a PUT that is
 # still in flight when the client dies must leave no object - or an empty one.
 #
-# The case holds a real PUT in flight at the proxy (blackhole on `/v1/fs`), waits
-# for the proxy to record it, then SIGKILLs the bridge. Without that proof a
-# davfs2 mount would only have shown local cache growth, since davfs2 uploads
-# after close.
+# The case seeds the destination first, then overwrites it with 12 MiB (above
+# DefaultPutBufferBytes, so spilled staging is exercised) while a proxy fault
+# holds the PUT. Seeding matters: davfs2 may otherwise emit an empty create PUT
+# that would be the one held, leaving the payload untested. The case waits for
+# the proxy to record this run's held PUT before it SIGKILLs the bridge - without
+# that proof a davfs2 mount would only have shown local cache growth, since
+# davfs2 uploads after close.
 #
 # The FUSE side of the same contract is webdev/upload-cut-and-5xx.
 # This case owns its WebDAV mount (no_mount = true) and reports unsupported on
@@ -26,8 +29,10 @@ PROXY_LOG="$RUN_DIR/injector/proxy.jsonl"
 export PREFIX FILES PROXY_LOG
 
 cleanup() {
-    exec 9>&- 2>/dev/null || true
     halt workload >/dev/null 2>&1 || true
+    if [ -n "${PREFIX:-}" ]; then
+        wd_remote_cleanup "$PREFIX/inflight.bin" "$PREFIX" || true
+    fi
     wd_cleanup
 }
 trap cleanup EXIT INT TERM
@@ -35,28 +40,31 @@ trap cleanup EXIT INT TERM
 wd_mount "$WD_WORK/mount-a.log"
 mkdir -p "$FILES"
 
-# 12 MiB is above DefaultPutBufferBytes (8 MiB), so the PUT also exercises the
-# spilled staging path rather than only the in-memory one.
-fault inflight-put blackhole --pattern 'PUT /v1/fs' --count 1 --hold 120s
+# Seed the destination so the overwrite below is a payload PUT, not a create.
+printf "webdav-inflight-seed\n" > "$FILES/inflight.bin"
+wd_wait_remote_content "$PREFIX/inflight.bin" webdav-inflight-seed
+
+fault inflight-put blackhole --pattern 'PUT /v1/fs' --count 1000 --hold 120s
 arm inflight-put
 
 async --timeout 180s -- dd if=/dev/zero of="$FILES/inflight.bin" bs=1M count=12
 
-# Wait for the proxy to record the PUT it is holding: this is the only proof
-# that bytes left the local cache and reached the adapter.
+# Wait for this run's held PUT: the fault name and the path must appear on the
+# same proxy record, so a stale or unrelated "hold" entry cannot satisfy it.
 deadline=$(( $(date +%s) + 120 ))
-while ! grep -qs '"action":"hold"' "$PROXY_LOG"; do
+while ! grep -qsE '"path":"[^"]*inflight[.]bin[^"]*","fault":"inflight-put","action":"hold"' "$PROXY_LOG"; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
-        echo "no PUT reached the proxy while the file was being written" >&2
+        echo "no payload PUT reached the proxy while the file was being written" >&2
         cat "$PROXY_LOG" 2>/dev/null >&2 || true
         exit 1
     fi
     sleep 1
 done
 
-wd_kill_client
+wd_kill_bridge
 disarm inflight-put
 halt workload
+wd_detach
 wd_mount "$WD_WORK/mount-b.log"
 
 check shell --req 'webdav-inflight-write-not-published' --claim 'webdav-open-write-never-publishes-partial-bytes' -- sh -c '
@@ -70,7 +78,9 @@ check shell --req 'webdav-inflight-write-not-published' --claim 'webdav-open-wri
             echo "inflight-outcome: not-published"
             ;;
         200)
-            size=$(d9-http --expect 200 --timeout 10s "$SERVER/v1/fs$PREFIX/inflight.bin" | wc -c)
+            body="$WD_WORK/inflight-body"
+            d9-http --expect 200 --timeout 10s -o "$body" "$SERVER/v1/fs$PREFIX/inflight.bin"
+            size=$(wc -c < "$body")
             if [ "$size" -ne 0 ]; then
                 echo "inflight-outcome: partial-published size=$size"
                 exit 1
@@ -83,5 +93,3 @@ check shell --req 'webdav-inflight-write-not-published' --claim 'webdav-open-wri
             ;;
     esac
 '
-
-wd_remote_cleanup "$PREFIX/inflight.bin"

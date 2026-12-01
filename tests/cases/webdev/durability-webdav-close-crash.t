@@ -21,6 +21,11 @@ export PREFIX FILES
 
 cleanup() {
     exec 9>&- 2>/dev/null || true
+    # Fixtures are removed on every exit path, not only on success, so a reused
+    # tenant never keeps this run's objects.
+    if [ -n "${PREFIX:-}" ]; then
+        wd_remote_cleanup "$PREFIX/closed-a.txt" "$PREFIX/closed-b.txt" "$PREFIX/open.txt" "$PREFIX" || true
+    fi
     wd_cleanup
 }
 trap cleanup EXIT INT TERM
@@ -41,9 +46,12 @@ fsync "$FILES/open.txt"
 wd_wait_remote_content "$PREFIX/closed-a.txt" webdav-closed-a
 wd_wait_remote_content "$PREFIX/closed-b.txt" webdav-closed-b
 
-# Close the descriptor before unmounting, then crash the client with no drain.
+# Crash first, so open.txt is genuinely open at the crash; then close the
+# descriptor and only afterwards unmount (an open descriptor must not block the
+# detach).
+wd_kill_bridge
 exec 9>&-
-wd_kill_client
+wd_detach
 
 # A fresh mount proves the content comes from the server, not local state; the
 # bridge picks a new ephemeral port and URL nonce on every mount.
@@ -68,4 +76,3 @@ check shell --req 'webdav-accepted-data-survives-crash' --claim 'webdav-server-a
     fi
 '
 
-wd_remote_cleanup "$PREFIX/closed-a.txt" "$PREFIX/closed-b.txt" "$PREFIX/open.txt" "$PREFIX"
