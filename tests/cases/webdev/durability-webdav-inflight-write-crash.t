@@ -1,15 +1,17 @@
 #!/bin/sh
 # Durability matrix (WebDAV): an interrupted upload must never publish partial
-# bytes. The WebDAV adapter stages a PUT and commits on close, so a PUT that is
-# still in flight when the client dies must leave no object - or an empty one.
+# bytes. The WebDAV adapter stages a PUT and commits on close, so a commit that
+# is still in flight when the client dies must leave no object - or an empty one.
 #
 # The case seeds the destination first, then overwrites it with 12 MiB (above
-# DefaultPutBufferBytes, so spilled staging is exercised) while a proxy fault
-# holds the PUT. Seeding matters: davfs2 may otherwise emit an empty create PUT
-# that would be the one held, leaving the payload untested. The case waits for
-# the proxy to record this run's held PUT before it SIGKILLs the bridge - without
-# that proof a davfs2 mount would only have shown local cache growth, since
-# davfs2 uploads after close.
+# DefaultPutBufferBytes, so spilled staging is exercised) and holds the commit
+# request. Above that threshold the adapter does not send PUT /v1/fs at all: it
+# spills parts to disk and commits with POST /v2/uploads/{id}/complete, so the
+# fault matches the completion POST instead of a data-plane PUT. Seeding stays
+# relevant because a create instead of an overwrite could otherwise be the
+# request under test. The case waits for the proxy to record this run's held
+# completion before it SIGKILLs the bridge - without that proof a davfs2 mount
+# would only have shown local cache growth, since davfs2 uploads after close.
 #
 # The FUSE side of the same contract is webdev/upload-cut-and-5xx.
 # This case owns its WebDAV mount (no_mount = true) and reports unsupported on
