@@ -26,7 +26,17 @@ wd_init durability-webdav-inflight-write-crash
 PREFIX="/webdav-inflight-$(date +%s)-$$"
 FILES="$WD_MP$PREFIX"
 PROXY_LOG="$RUN_DIR/injector/proxy.jsonl"
-export PREFIX FILES PROXY_LOG
+SEED="webdav-inflight-seed"
+export PREFIX FILES PROXY_LOG SEED
+
+# The injector serialises records with serde_json's default (BTreeMap) map, so
+# fields are emitted in sorted order rather than the order they were written.
+# Filter the log line by line instead of assuming field adjacency.
+held_put_recorded() {
+    grep -s '"action":"hold"' "$PROXY_LOG" \
+        | grep -s '"fault":"inflight-put"' \
+        | grep -qs 'inflight[.]bin'
+}
 
 cleanup() {
     halt workload >/dev/null 2>&1 || true
@@ -41,8 +51,8 @@ wd_mount "$WD_WORK/mount-a.log"
 mkdir -p "$FILES"
 
 # Seed the destination so the overwrite below is a payload PUT, not a create.
-printf "webdav-inflight-seed\n" > "$FILES/inflight.bin"
-wd_wait_remote_content "$PREFIX/inflight.bin" webdav-inflight-seed
+printf "%s\n" "$SEED" > "$FILES/inflight.bin"
+wd_wait_remote_content "$PREFIX/inflight.bin" "$SEED"
 
 fault inflight-put blackhole --pattern 'PUT /v1/fs' --count 1000 --hold 120s
 arm inflight-put
@@ -52,7 +62,7 @@ async --timeout 180s -- dd if=/dev/zero of="$FILES/inflight.bin" bs=1M count=12
 # Wait for this run's held PUT: the fault name and the path must appear on the
 # same proxy record, so a stale or unrelated "hold" entry cannot satisfy it.
 deadline=$(( $(date +%s) + 120 ))
-while ! grep -qsE '"path":"[^"]*inflight[.]bin[^"]*","fault":"inflight-put","action":"hold"' "$PROXY_LOG"; do
+while ! held_put_recorded; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
         echo "no payload PUT reached the proxy while the file was being written" >&2
         cat "$PROXY_LOG" 2>/dev/null >&2 || true
@@ -79,13 +89,19 @@ check shell --req 'webdav-inflight-write-not-published' --claim 'webdav-open-wri
             ;;
         200)
             body="$WD_WORK/inflight-body"
+            seed="$WD_WORK/inflight-seed"
+            printf "%s\n" "$SEED" > "$seed"
             d9-http --expect 200 --timeout 10s -o "$body" "$SERVER/v1/fs$PREFIX/inflight.bin"
             size=$(wc -c < "$body")
-            if [ "$size" -ne 0 ]; then
+            if [ "$size" -eq 0 ]; then
+                echo "inflight-outcome: empty-placeholder"
+            elif cmp -s "$body" "$seed"; then
+                # The held PUT never committed, so the seeded object is intact.
+                echo "inflight-outcome: seed-intact"
+            else
                 echo "inflight-outcome: partial-published size=$size"
                 exit 1
             fi
-            echo "inflight-outcome: empty-placeholder"
             ;;
         *)
             echo "inflight-outcome: unexpected-status $status"
