@@ -20,7 +20,11 @@ FILES="$WD_MP$PREFIX"
 export PREFIX FILES
 
 cleanup() {
-    exec 9>&- 2>/dev/null || true
+    # Group the redirection: `exec 9>&- 2>/dev/null` would apply the stderr
+    # redirection to this shell for the rest of the run and hide later
+    # diagnostics. The close itself still runs in this shell, so fd 9 stays
+    # closed in the parent.
+    { exec 9>&-; } 2>/dev/null || true
     # Fixtures are removed on every exit path, not only on success, so a reused
     # tenant never keeps this run's objects.
     if [ -n "${PREFIX:-}" ]; then
@@ -50,7 +54,7 @@ wd_wait_remote_content "$PREFIX/closed-b.txt" webdav-closed-b
 # descriptor and only afterwards unmount (an open descriptor must not block the
 # detach).
 wd_kill_bridge
-exec 9>&- 2>/dev/null || true
+{ exec 9>&-; } 2>/dev/null || true
 wd_detach
 
 # A fresh mount proves the content comes from the server, not local state; the
