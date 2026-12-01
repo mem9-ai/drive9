@@ -1,0 +1,502 @@
+package writeback
+
+import (
+	"context"
+	"syscall"
+	"time"
+
+	gofuse "github.com/hanwen/go-fuse/v2/fuse"
+
+	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fs"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
+)
+
+func (w *Writeback) chmodHandleFor(path string) *bufferingHandle {
+	w.regMu.Lock()
+	defer w.regMu.Unlock()
+	eligible := func(h *bufferingHandle) bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return !h.closed && !h.unlinked && h.path == path && h.flags&uint32(syscall.O_ACCMODE) != uint32(syscall.O_RDONLY)
+	}
+	if preferred := w.handleFor(path); preferred != nil && eligible(preferred) {
+		return preferred
+	}
+	for h := range w.liveByPath[path] {
+		if eligible(h) {
+			return h
+		}
+	}
+	return nil
+}
+
+func (w *Writeback) lockChmodTarget(ctx context.Context, path string) (func(), error) {
+	var release func()
+	if w.wbCache != nil && w.uploader != nil {
+		var err error
+		release, err = w.uploader.acquirePathContext(ctx, path)
+		if err != nil {
+			return nil, fs.StatusErrorOf(gofuse.EAGAIN)
+		}
+	}
+	lock := w.pathLocks.forPath(path)
+	select {
+	case lock <- struct{}{}:
+	case <-ctx.Done():
+		if release != nil {
+			release()
+		}
+		return nil, fs.StatusErrorOf(gofuse.EAGAIN)
+	}
+	unlock := func() {
+		lock.unlock()
+		if release != nil {
+			release()
+		}
+	}
+	if ctx.Err() != nil {
+		unlock()
+		return nil, fs.StatusErrorOf(gofuse.EAGAIN)
+	}
+	return unlock, nil
+}
+func (w *Writeback) chmodPendingMode(path string, mode uint32) (*staging.WriteBackMeta, error) {
+	meta, source := w.pendingMetaTrack(path)
+	if meta == nil {
+		return nil, nil
+	}
+	if meta.Kind == staging.PendingConflict {
+		return nil, errCommitTerminalRecovered
+	}
+	var updated bool
+	var err error
+	if source == pendingGenCache {
+		updated, err = w.wbCache.UpdateModeIfPutGeneration(path, meta.PutGen(), mode&0o7777)
+	} else {
+		updated, err = w.opts.Staging.Pending.UpdateModeIfPutGeneration(path, meta.PutGen(), mode&0o7777)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !updated {
+		return nil, fs.StatusErrorOf(gofuse.EAGAIN)
+	}
+	return meta, nil
+}
+
+func (w *Writeback) chmodWaitContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget := w.opts.RemoteCommitWaitTimeout
+	if budget < 0 {
+		return context.WithCancel(ctx)
+	}
+	if budget == 0 {
+		budget = 5 * time.Second
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
+func (w *Writeback) waitChmodCommit(ctx context.Context, path string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		return w.queue.WaitPathDeadline(path, time.Until(deadline))
+	}
+	w.queue.WaitPath(path)
+	return true
+}
+
+// lockChmodPath follows the uploader -> writeback path order used by Release
+// and upload acknowledgements, and follows descriptor retargets while waiting.
+func (w *Writeback) lockChmodPath(ctx context.Context, h *bufferingHandle, op *fs.Op) (string, func(), error) {
+	if op.Handle == nil {
+		unlock, err := w.lockChmodTarget(ctx, op.Path)
+		return op.Path, unlock, err
+	}
+	for {
+		h.mu.Lock()
+		path := op.Path
+		if op.Handle != nil {
+			if h.unlinked || h.closed {
+				h.mu.Unlock()
+				return "", func() {}, nil
+			}
+			path = h.path
+		}
+		if h.stageNameChanged == nil {
+			h.stageNameChanged = make(chan struct{})
+		}
+		changed := h.stageNameChanged
+		h.mu.Unlock()
+		wait, cancel := context.WithCancel(ctx)
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			select {
+			case <-changed:
+				cancel()
+			case <-wait.Done():
+			}
+		}()
+		unlock, err := w.lockChmodTarget(wait, path)
+		cancel()
+		<-stopped
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", nil, err
+			}
+			select {
+			case <-changed:
+				continue
+			default:
+				return "", nil, err
+			}
+		}
+		return path, unlock, nil
+	}
+}
+
+// chmodHandle accepts a mode only for the still-bound descriptor and current
+// payload. Staging, migration and upload acknowledgements share this path fence.
+// handled=false asks the caller to resolve a pathname again through the backend.
+func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *bufferingHandle) (fs.Result, bool, error) {
+	if w.opts.Staging != nil && w.testBeforeSetAttrPendingLock != nil {
+		w.testBeforeSetAttrPendingLock(op.Path)
+	}
+	var lockedPath string
+	var unlock func()
+	for {
+		var err error
+		lockedPath, unlock, err = w.lockChmodPath(waitCtx, h, op)
+		if err != nil {
+			return fs.Result{}, true, err
+		}
+		if w.testAfterChmodPathLock != nil {
+			w.testAfterChmodPathLock(lockedPath)
+		}
+		h.mu.Lock()
+		if op.Handle == nil || h.closed || h.unlinked || h.path == lockedPath {
+			break
+		}
+		h.mu.Unlock()
+		unlock()
+	}
+	defer unlock()
+	var err error
+	if op.Handle == nil && (h.closed || h.unlinked || h.path != op.Path) {
+		h.mu.Unlock()
+		return fs.Result{}, false, nil
+	}
+	if h.closed {
+		h.mu.Unlock()
+		return fs.Result{}, true, fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
+	}
+	modePath := h.path
+	size := h.baseSize
+	if h.buf != nil {
+		size = h.buf.Size()
+	} else if h.isNew || (h.trunc && !h.landed) {
+		size = 0
+	}
+	if h.unlinked {
+		// An anonymous descriptor owns local state, never the replacement name.
+		h.modeSeq++
+		h.pendingMode, h.hasPendingMode = op.Mode&0o7777, true
+		h.mu.Unlock()
+		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, true, nil
+	}
+	if h.extent != nil {
+		h.modeSeq++
+		seq := h.modeSeq
+		h.mu.Unlock()
+		if err := h.applyExplicitMigratedMode(ctx, op.Mode&0o7777, seq); err != nil {
+			return fs.Result{}, true, err
+		}
+		size = h.sizeForAttr()
+		w.invalidate(modePath, size)
+		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, true, nil
+	}
+	meta, err := w.chmodPendingMode(modePath, op.Mode)
+	updated := meta != nil && err == nil
+	if updated {
+		h.modeSeq++
+		h.pendingMode, h.hasPendingMode = op.Mode&0o7777, true
+	}
+	h.mu.Unlock()
+	if err != nil {
+		return fs.Result{}, true, err
+	}
+	if !updated {
+		if w.testBeforeSetAttrApplyMode != nil {
+			w.testBeforeSetAttrApplyMode(modePath)
+		}
+		expectedPath := ""
+		if op.Handle == nil {
+			expectedPath = op.Path
+		}
+		handled, err := h.applyPendingModeGuarded(ctx, true, expectedPath, &op.Mode)
+		if err != nil || !handled {
+			return fs.Result{}, handled, err
+		}
+	}
+	if w.opts.Events != nil {
+		w.opts.Events.Emit(fs.Event{Kind: fs.EventWrite, Path: modePath})
+	}
+	return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, true, nil
+}
+
+// applyPendingMode publishes a deferred chmod once the image it describes
+// has landed (flush-time mode application). The server may briefly 404 a
+// path chmod right after its create upload — retries (postUploadMode).
+func (h *bufferingHandle) applyPendingMode(ctx context.Context) error {
+	_, err := h.applyPendingModeGuarded(ctx, false, "", nil)
+	return err
+}
+
+func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireClean bool, expectedPath string, requestedMode *uint32) (bool, error) {
+	h.modeMu.Lock()
+	defer h.modeMu.Unlock()
+	h.mu.Lock()
+	// A pathname chmod must resolve the path again if its selected handle
+	// lost the name. Check while consuming the mode, so Release cannot slip
+	// between an earlier identity check and a silent clean-mode skip.
+	if expectedPath != "" && (h.closed || h.unlinked || h.path != expectedPath) {
+		h.mu.Unlock()
+		return false, nil
+	}
+	if requireClean && h.closed {
+		h.mu.Unlock()
+		return true, fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
+	}
+	previousMode, hadPreviousMode := h.pendingMode, h.hasPendingMode
+	mySeq := h.modeSeq
+	if requestedMode != nil {
+		// Accept deferred local state only after the pathname/descriptor
+		// checks. Clean remote attempts consume it before dropping h.mu.
+		h.modeSeq++
+		mySeq = h.modeSeq
+		h.pendingMode, h.hasPendingMode = *requestedMode&0o7777, true
+	}
+	if requireClean && (h.dirty || h.isNew || (!h.landed && h.trunc) || h.unlinked || h.extent != nil) {
+		h.mu.Unlock()
+		return true, nil
+	}
+	mode, has, unlinked := h.pendingMode, h.hasPendingMode, h.unlinked
+	h.pendingMode, h.hasPendingMode = 0, false
+	h.mu.Unlock()
+	// The presence bit alone gates publication: mode == 0 is a genuine
+	// chmod(000), not "no pending mode" (chmod 000 on a dirty open handle
+	// was silently dropped at this boundary).
+	if !has || unlinked {
+		return true, nil
+	}
+	err := retryPostUploadMode(ctx, func() error {
+		h.mu.Lock()
+		curPath, curUnlinked := h.path, h.unlinked
+		h.mu.Unlock()
+		if curUnlinked {
+			return nil
+		}
+		// v1 remoteChmodMode: the wire chmod carries permission bits
+		// only; the full 0o7777 stays in the local view.
+		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(curPath), mode&0o777)
+	})
+	if err != nil && client.IsNotFound(err) {
+		h.mu.Lock()
+		curPath, curUnlinked := h.path, h.unlinked
+		h.mu.Unlock()
+		if curUnlinked {
+			return true, nil
+		}
+		// Existence alone cannot confirm chmod. A retry may have landed,
+		// but only an explicit matching remote mode proves that outcome.
+		if stat, serr := h.w.opts.Client.StatCtx(ctx, h.w.remotePath(curPath)); serr == nil && stat.HasMode && stat.Mode&0o777 == mode&0o777 {
+			return true, nil
+		}
+	}
+	if err != nil {
+		h.mu.Lock()
+		if h.modeSeq == mySeq {
+			h.pendingMode, h.hasPendingMode = previousMode, hadPreviousMode
+		}
+		h.mu.Unlock()
+	}
+	return true, err
+}
+
+func (w *Writeback) chmod(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+	// A chmod on a dirty path is deferred to the handle's commit
+	// boundary (pendingMode); clean paths apply immediately. The
+	// deferral must answer with the REQUESTED mode (v1 settles
+	// entry.Mode locally): an empty reply makes the facade re-stat
+	// the chain, which reads the not-yet-published remote mode and
+	// settles the stale value into the kernel's 30s attr cache
+	// (killpriv SETATTR 0777 replying 04777 — chmod/12).
+	waitCtx, cancelWait := w.chmodWaitContext(ctx)
+	defer cancelWait()
+resolvePath:
+	h := w.chmodHandleFor(op.Path)
+	if op.Handle != nil {
+		// FATTR_FH: apply the mode to the naming descriptor's own
+		// handle — after an unlink+recreate the path's newest
+		// handle is a different object, and journaling onto it
+		// chmod'd the replacement through the old descriptor.
+		if own, ok := op.Handle.(fs.Handle); ok {
+			if bh := writebackHandleOf(own); bh != nil {
+				h = bh
+			}
+		}
+	}
+	tried := make(map[*bufferingHandle]bool)
+	for h != nil && !tried[h] {
+		tried[h] = true
+		res, handled, err := w.chmodHandle(ctx, waitCtx, op, h)
+		if handled || err != nil {
+			return res, err
+		}
+		// A replacement can still be a lazy local create. Resolve the
+		// current handle before consulting a backend that cannot see it.
+		h = w.chmodHandleFor(op.Path)
+	}
+	modeOp := *op
+	modeOp.Size = -1
+	op = &modeOp
+	// v1 Setattr: a chmod on a queued path first waits for its own
+	// commit to land — the queue entry snapshotted its mode at
+	// enqueue, so journaling past an in-flight upload would be lost
+	// and a remote chmod would 404 a path the server has not seen.
+	if w.queue != nil && w.queue.HasPath(op.Path) {
+		if !w.waitChmodCommit(waitCtx, op.Path) {
+			return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EAGAIN))
+		}
+	}
+	unlockPending, err := w.lockChmodTarget(waitCtx, op.Path)
+	if err != nil {
+		return fs.Result{}, err
+	}
+	if w.testAfterChmodPathLock != nil {
+		w.testAfterChmodPathLock(op.Path)
+	}
+	// A lazy writer can appear while the handle-less caller waits for the
+	// path gate. Resolve it before falling through to the remote object.
+	if op.Handle == nil && w.chmodHandleFor(op.Path) != nil {
+		unlockPending()
+		goto resolvePath
+	}
+	meta, err := w.chmodPendingMode(op.Path, op.Mode)
+	unlockPending()
+	if err != nil {
+		return fs.Result{}, err
+	}
+	if meta != nil {
+		if w.opts.Events != nil {
+			w.opts.Events.Emit(fs.Event{Kind: fs.EventWrite, Path: op.Path})
+		}
+		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: meta.Size}}, nil
+	}
+	res, err := next(ctx, op)
+	if err != nil && fs.IsNotFound(err) {
+		if w.queue != nil && w.queue.HasPath(op.Path) {
+			// The chmod raced the path's own enqueue (RELEASE is
+			// processed asynchronously, so the queue entry can appear
+			// after the checks above): wait for the landing and retry
+			// the remote chmod once.
+			if !w.waitChmodCommit(waitCtx, op.Path) {
+				return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
+			}
+			res, err = next(ctx, op)
+		} else if w.uploader != nil && w.uploader.InFlight(op.Path) {
+			release, waitErr := w.uploader.acquirePathContext(waitCtx, op.Path)
+			if waitErr != nil {
+				return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
+			}
+			release()
+			res, err = next(ctx, op)
+		}
+	}
+	if err == nil {
+		if res.Attr != nil && !res.Attr.IsDir() {
+			w.invalidateRev(op.Path, res.Attr.Rev, res.Attr.Size)
+		} else if w.opts.Events != nil {
+			w.opts.Events.Emit(fs.Event{Kind: fs.EventWrite, Path: op.Path})
+		}
+	}
+	return res, err
+}
+func (h *bufferingHandle) applyExplicitMigratedMode(ctx context.Context, mode uint32, mySeq uint64) error {
+	if h.w == nil || h.w.opts.Client == nil {
+		return nil
+	}
+	h.modeMu.Lock()
+	defer h.modeMu.Unlock()
+	h.mu.Lock()
+	unlinked := h.unlinked
+	path := h.path
+	h.mu.Unlock()
+	if unlinked {
+		return nil
+	}
+	err := retryPostUploadMode(ctx, func() error {
+		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(path), mode&0o777)
+	})
+	if err != nil {
+		if client.IsForbidden(err) {
+			// A token that cannot chmod can never satisfy an older pre-migration
+			// deferred mode either, so clear that stale obligation, but ALWAYS
+			// propagate the 403 denial to the explicit chmod caller.
+			h.mu.Lock()
+			if h.modeSeq == mySeq {
+				h.pendingMode = 0
+				h.hasPendingMode = false
+			}
+			h.mu.Unlock()
+		}
+		return err
+	}
+	h.mu.Lock()
+	if h.modeSeq == mySeq {
+		h.pendingMode = 0
+		h.hasPendingMode = false
+	}
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *bufferingHandle) flushMigratedMode(ctx context.Context) error {
+	if h.w == nil || h.w.opts.Client == nil {
+		return nil
+	}
+	h.modeMu.Lock()
+	defer h.modeMu.Unlock()
+	h.mu.Lock()
+	mode, has, seq := h.pendingMode, h.hasPendingMode, h.modeSeq
+	unlinked := h.unlinked
+	path := h.path
+	h.mu.Unlock()
+	if !has || unlinked {
+		return nil
+	}
+	err := retryPostUploadMode(ctx, func() error {
+		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(path), mode&0o777)
+	})
+	if err != nil {
+		if client.IsForbidden(err) {
+			h.mu.Lock()
+			if h.modeSeq == seq {
+				h.pendingMode = 0
+				h.hasPendingMode = false
+			}
+			h.mu.Unlock()
+			return nil
+		}
+		return err
+	}
+	h.mu.Lock()
+	if h.modeSeq == seq {
+		h.pendingMode = 0
+		h.hasPendingMode = false
+	}
+	h.mu.Unlock()
+	return nil
+}

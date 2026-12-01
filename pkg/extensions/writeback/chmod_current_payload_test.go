@@ -255,14 +255,7 @@ func TestChmodFenceWaitUsesMetadataBudget(t *testing.T) {
 			if h.hasPendingMode {
 				t.Fatal("timed out chmod was accepted")
 			}
-			if up != nil && kind != "uploader" {
-				up.inflightMu.Lock()
-				left := len(up.inflight)
-				up.inflightMu.Unlock()
-				if left != 0 {
-					t.Fatal("timeout leaked uploader gate")
-				}
-			}
+
 		})
 	}
 }

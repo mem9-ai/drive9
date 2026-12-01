@@ -257,7 +257,7 @@ func TestChmodPathTimeoutReleasesOwnedUploaderGate(t *testing.T) {
 	ctx := &chmodPathWaitContext{Context: parent, waiting: make(chan struct{})}
 	done := make(chan error, 1)
 	go func() {
-		unlock, err := w.lockChmodPath(ctx, h, &fs.Op{Path: "/mode"})
+		_, unlock, err := w.lockChmodPath(ctx, h, &fs.Op{Path: "/mode"})
 		if unlock != nil {
 			unlock()
 		}

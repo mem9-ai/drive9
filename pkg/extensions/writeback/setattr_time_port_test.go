@@ -22,15 +22,18 @@ import (
 // controlledServer answers stats immediately and holds the first content
 // PUT until release() runs — one deterministic in-flight commit.
 type controlledServer struct {
-	putStarted chan struct{}
-	release    chan struct{}
-	heads      atomic.Int32
-	puts       atomic.Int32
+	putStarted  chan struct{}
+	release     chan struct{}
+	heads       atomic.Int32
+	puts        atomic.Int32
+	releaseOnce sync.Once
 }
 
 func newControlledServer() *controlledServer {
 	return &controlledServer{putStarted: make(chan struct{}), release: make(chan struct{})}
 }
+
+func (s *controlledServer) unblock() { s.releaseOnce.Do(func() { close(s.release) }) }
 
 func (s *controlledServer) handler() http.HandlerFunc {
 	var once sync.Once
@@ -48,6 +51,9 @@ func (s *controlledServer) handler() http.HandlerFunc {
 			// The open-existing preload reads the base through the
 			// terminal.
 			_, _ = w.Write([]byte("base"))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/fs:batch-write":
+			// This fixture models individual content PUTs, not batch receipts.
+			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodPut || r.Method == http.MethodPost:
 			s.puts.Add(1)
 			once.Do(func() { close(s.putStarted) })
@@ -66,7 +72,9 @@ func newStagedHandlerStack(t *testing.T, s *controlledServer) (*fs.Chain, *Write
 	t.Helper()
 	ts := httptest.NewServer(s.handler())
 	t.Cleanup(ts.Close)
+	t.Cleanup(s.unblock)
 	cl := client.New(ts.URL, "")
+	cl.SetSmallFileThresholdForTests(client.DefaultSmallFileThreshold)
 	ledger, err := staging.NewStaging(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -123,11 +131,13 @@ func TestPortSetAttrTimeOnlySkipsPendingCommitWait(t *testing.T) {
 		t.Fatal("time-only setattr waited behind the in-flight commit")
 	}
 
-	close(s.release)
+	s.unblock()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	_ = wb.Drain(context.Background())
+	if err := wb.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // v1 TestSetAttrModeStillWaitsForPendingCommit: a chmod on a queued path
@@ -170,7 +180,7 @@ func TestPortSetAttrModeWaitsForPendingCommit(t *testing.T) {
 		// held, as v1 requires.
 	}
 
-	close(s.release)
+	s.unblock()
 	select {
 	case err := <-settle:
 		if err != nil {
@@ -179,7 +189,9 @@ func TestPortSetAttrModeWaitsForPendingCommit(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("chmod did not complete after the commit landed")
 	}
-	_ = wb.Drain(context.Background())
+	if err := wb.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestClosedFileChmodEmitsAuthoritativeSize(t *testing.T) {

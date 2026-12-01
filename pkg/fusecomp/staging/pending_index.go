@@ -342,23 +342,7 @@ func (idx *PendingIndex) Remove(remotePath string) {
 // the disk .meta removal, so a concurrent same-path Put cannot publish its new
 // generation in between and have its fresh .meta deleted by this stale remove.
 func (idx *PendingIndex) RemoveIfGeneration(remotePath string, expectedGen uint64) bool {
-	pl := idx.acquirePathLock(remotePath)
-	idx.mu.Lock()
-	meta, ok := idx.items[remotePath]
-	if !ok || meta.Generation != expectedGen {
-		idx.mu.Unlock()
-		idx.releasePathLock(remotePath, pl)
-		return false
-	}
-	delete(idx.items, remotePath)
-	cleared := idx.clearCommittedFencesLocked(remotePath)
-	idx.mu.Unlock()
-
-	metaPath := filepath.Join(idx.dir, HashPath(remotePath)+".meta")
-	_ = os.Remove(metaPath)
-	idx.removeFenceFiles(cleared)
-	idx.releasePathLock(remotePath, pl)
-	return true
+	return idx.removeIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.Generation == expectedGen })
 }
 
 // RemoveIfPutGeneration atomically removes the entry at remotePath if its
@@ -368,10 +352,14 @@ func (idx *PendingIndex) RemoveIfPutGeneration(remotePath string, expectedPutGen
 	if expectedPutGen == 0 {
 		return false
 	}
+	return idx.removeIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.PutGen() == expectedPutGen })
+}
+
+func (idx *PendingIndex) removeIfMatch(remotePath string, match func(*WriteBackMeta) bool) bool {
 	pl := idx.acquirePathLock(remotePath)
 	idx.mu.Lock()
 	meta, ok := idx.items[remotePath]
-	if !ok || meta == nil || meta.PutGen() != expectedPutGen {
+	if !ok || meta == nil || !match(meta) {
 		idx.mu.Unlock()
 		idx.releasePathLock(remotePath, pl)
 		return false
@@ -406,6 +394,9 @@ func (idx *PendingIndex) ReparentSnapshotIfPutGeneration(remotePath string, expe
 	if idx == nil || remotePath == "" || expectedGen == 0 || snapshotID == "" || expectedParentID == "" {
 		return false, nil
 	}
+	pl := idx.acquirePathLock(remotePath)
+	defer idx.releasePathLock(remotePath, pl)
+
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	meta, ok := idx.items[remotePath]
@@ -1344,6 +1335,8 @@ func (idx *PendingIndex) ListByPrefix(prefix string) []*WriteBackMeta {
 
 // UpdateSize updates only the size field for an existing entry.
 func (idx *PendingIndex) UpdateSize(remotePath string, size int64) {
+	pl := idx.acquirePathLock(remotePath)
+	defer idx.releasePathLock(remotePath, pl)
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
@@ -1374,10 +1367,14 @@ func (idx *PendingIndex) updateMode(remotePath string, mode uint32, putGen *uint
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
+	idx.mu.RLock()
 
 	meta, ok := idx.items[remotePath]
+	if ok {
+		cp := cloneWriteBackMeta(meta)
+		meta = &cp
+	}
+	idx.mu.RUnlock()
 	if !ok || (putGen != nil && (meta.Kind == PendingConflict || meta.PutGen() != *putGen)) {
 		return false, nil
 	}
@@ -1402,16 +1399,24 @@ func (idx *PendingIndex) updateMode(remotePath string, mode uint32, putGen *uint
 		}
 	} else {
 		metaPath := filepath.Join(idx.dir, HashPath(remotePath)+".meta")
-		if err := idx.writeFile(metaPath, metaBytes); err != nil {
+		installed, err := persistModeMeta(metaPath, meta, &updated, idx.writeFile)
+		if err != nil {
+			if installed != nil {
+				idx.mu.Lock()
+				idx.items[remotePath] = installed
+				idx.mu.Unlock()
+			}
 			return false, fmt.Errorf("pending index update mode: %w", err)
 		}
 	}
 	cp := updated
+	idx.mu.Lock()
 	idx.items[remotePath] = &cp
+	idx.mu.Unlock()
 	return true, nil
 }
 
-// compensateModeSyncFailureLocked runs under the index and path locks. A full
+// compensateModeSyncFailureLocked runs under the path lock; WAL I/O never holds idx.mu. A full
 // candidate frame may have survived the failed sync. Only a confirmed durable
 // compensation makes rejection definite; a crash before that point is unknown.
 // Never truncate this WAL: other paths share its append and group-commit tail.
@@ -1423,7 +1428,7 @@ func (idx *PendingIndex) compensateModeSyncFailureLocked(previous, attempted *Wr
 	if !rollback.Mtime.After(attempted.Mtime) {
 		rollback.Mtime = attempted.Mtime.Add(time.Nanosecond)
 	}
-	idx.items[rollback.Path] = &rollback
+
 	raw, err := json.Marshal(&rollback)
 	if err == nil {
 		err = idx.journal.Append(JournalEntry{Op: JournalPendingMeta, Path: rollback.Path, Meta: raw})
@@ -1432,6 +1437,9 @@ func (idx *PendingIndex) compensateModeSyncFailureLocked(previous, attempted *Wr
 		err = idx.journal.FsyncShared()
 	}
 	if err == nil {
+		idx.mu.Lock()
+		idx.items[rollback.Path] = &rollback
+		idx.mu.Unlock()
 		return fmt.Errorf("pending index sync mode (compensated): %w", syncErr)
 	}
 	// Runtime progress stops even if the additional durable conflict write
@@ -1439,6 +1447,9 @@ func (idx *PendingIndex) compensateModeSyncFailureLocked(previous, attempted *Wr
 	// when neither the compensation nor the conflict fence is confirmed.
 	rollback.Kind = PendingConflict
 	rollback.ModeOutcomeUnknown = true
+	idx.mu.Lock()
+	idx.items[rollback.Path] = &rollback
+	idx.mu.Unlock()
 	conflictErr := idx.writeMetaFile(&rollback)
 	return fmt.Errorf("pending index compensate mode: %w", errors.Join(ErrModeUpdateOutcomeUnknown, syncErr, err, conflictErr))
 }
@@ -1532,40 +1543,7 @@ func (idx *PendingIndex) MarkConflictIfGeneration(remotePath string, expectedGen
 	if expectedGen == 0 {
 		return true, idx.MarkConflict(remotePath)
 	}
-	pl := idx.acquirePathLock(remotePath)
-	defer idx.releasePathLock(remotePath, pl)
-
-	idx.mu.RLock()
-	meta, ok := idx.items[remotePath]
-	if !ok {
-		idx.mu.RUnlock()
-		return true, nil
-	}
-	if meta.Generation != expectedGen {
-		idx.mu.RUnlock()
-		return false, nil
-	}
-	conflicted := *meta
-	conflicted.Kind = PendingConflict
-	idx.mu.RUnlock()
-
-	metaBytes, err := json.Marshal(&conflicted)
-	if err != nil {
-		return false, fmt.Errorf("pending index marshal conflict: %w", err)
-	}
-	metaPath := filepath.Join(idx.dir, HashPath(remotePath)+".meta")
-	if err := idx.writeFile(metaPath, metaBytes); err != nil {
-		return false, fmt.Errorf("pending index write conflict: %w", err)
-	}
-
-	idx.mu.Lock()
-	if m, exists := idx.items[remotePath]; exists && m.Generation == expectedGen {
-		m.Kind = PendingConflict
-		idx.mu.Unlock()
-		return true, nil
-	}
-	idx.mu.Unlock()
-	return false, nil
+	return idx.markConflictIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.Generation == expectedGen })
 }
 
 // MarkConflictIfPutGeneration is MarkConflictIfGeneration matched against the
@@ -1575,6 +1553,10 @@ func (idx *PendingIndex) MarkConflictIfPutGeneration(remotePath string, expected
 	if expectedPutGen == 0 {
 		return true, idx.MarkConflict(remotePath)
 	}
+	return idx.markConflictIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.PutGen() == expectedPutGen })
+}
+
+func (idx *PendingIndex) markConflictIfMatch(remotePath string, match func(*WriteBackMeta) bool) (bool, error) {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
@@ -1584,7 +1566,7 @@ func (idx *PendingIndex) MarkConflictIfPutGeneration(remotePath string, expected
 		idx.mu.RUnlock()
 		return true, nil
 	}
-	if meta == nil || meta.PutGen() != expectedPutGen {
+	if meta == nil || !match(meta) {
 		idx.mu.RUnlock()
 		return false, nil
 	}
@@ -1602,7 +1584,7 @@ func (idx *PendingIndex) MarkConflictIfPutGeneration(remotePath string, expected
 	}
 
 	idx.mu.Lock()
-	if m, exists := idx.items[remotePath]; exists && m != nil && m.PutGen() == expectedPutGen {
+	if m, exists := idx.items[remotePath]; exists && m != nil && match(m) {
 		m.Kind = PendingConflict
 		idx.mu.Unlock()
 		return true, nil
@@ -1624,48 +1606,7 @@ func (idx *PendingIndex) MarkCommittedIfGeneration(remotePath string, expectedGe
 	if expectedGen == 0 {
 		return false, nil
 	}
-	pl := idx.acquirePathLock(remotePath)
-	defer idx.releasePathLock(remotePath, pl)
-
-	idx.mu.Lock()
-	idx.ensureCommittedFencesLoadedLocked()
-	meta, ok := idx.items[remotePath]
-	if !ok || meta.Generation != expectedGen {
-		idx.mu.Unlock()
-		return false, nil
-	}
-	fence := CommittedFence{Path: remotePath, Generation: expectedGen, ShadowGen: shadowGen}
-	journal := idx.journal
-	idx.mu.Unlock()
-
-	if journal != nil {
-		fence.JournalSeq = journal.CurrentSeq()
-	}
-	raw, err := json.Marshal(&fence)
-	if err != nil {
-		return false, fmt.Errorf("pending index marshal committed fence: %w", err)
-	}
-	if err := idx.writeFile(idx.fenceFile(remotePath), raw); err != nil {
-		return false, fmt.Errorf("pending index write committed fence: %w", err)
-	}
-
-	idx.mu.Lock()
-	if m, exists := idx.items[remotePath]; exists && m.Generation == expectedGen {
-		delete(idx.items, remotePath)
-		// This fence replaces whatever an earlier (unreadable) file described for
-		// the hash, so the mask must not survive it.
-		if idx.fenceMask != nil {
-			delete(idx.fenceMask, HashPath(remotePath))
-		}
-		idx.fences[remotePath] = fence
-		idx.mu.Unlock()
-		// The entry is gone from memory under the same path lock the fence
-		// write took, so this disk removal cannot race a newer .meta.
-		_ = os.Remove(filepath.Join(idx.dir, HashPath(remotePath)+".meta"))
-		return true, nil
-	}
-	idx.mu.Unlock()
-	return false, nil
+	return idx.markCommittedIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.Generation == expectedGen }, shadowGen)
 }
 
 // MarkCommittedIfPutGeneration is MarkCommittedIfGeneration matched against the
@@ -1676,13 +1617,17 @@ func (idx *PendingIndex) MarkCommittedIfPutGeneration(remotePath string, expecte
 	if expectedPutGen == 0 {
 		return false, nil
 	}
+	return idx.markCommittedIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.PutGen() == expectedPutGen }, shadowGen)
+}
+
+func (idx *PendingIndex) markCommittedIfMatch(remotePath string, match func(*WriteBackMeta) bool, shadowGen ContentGen) (bool, error) {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
 	idx.mu.Lock()
 	idx.ensureCommittedFencesLoadedLocked()
 	meta, ok := idx.items[remotePath]
-	if !ok || meta == nil || meta.PutGen() != expectedPutGen {
+	if !ok || meta == nil || !match(meta) {
 		idx.mu.Unlock()
 		return false, nil
 	}
@@ -1702,7 +1647,7 @@ func (idx *PendingIndex) MarkCommittedIfPutGeneration(remotePath string, expecte
 	}
 
 	idx.mu.Lock()
-	if m, exists := idx.items[remotePath]; exists && m != nil && m.PutGen() == expectedPutGen {
+	if m, exists := idx.items[remotePath]; exists && m != nil && match(m) {
 		delete(idx.items, remotePath)
 		if idx.fenceMask != nil {
 			delete(idx.fenceMask, HashPath(remotePath))

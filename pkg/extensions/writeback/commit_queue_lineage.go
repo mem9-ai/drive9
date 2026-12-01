@@ -480,10 +480,11 @@ func (cq *CommitQueue) resolveStalePayloadAsIdempotent(ctx context.Context, entr
 	// change the durable mode mid-proof and leave the revision identical, so
 	// checking the mode only on the first stat would accept an entry whose mode
 	// no longer matches.
+	applyMode, applyHasMode := cq.modeForEntry(entry)
 	remoteModeApplied := false
 	modeKnown := false
-	if shouldApplyRemoteMode(entry.Kind, entry.HasMode, entry.Mode) {
-		if !stat.HasMode || stat.Mode&posixPermissionModeMask != entry.Mode&posixPermissionModeMask {
+	if shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode) {
+		if !stat.HasMode || stat.Mode&posixPermissionModeMask != applyMode&posixPermissionModeMask {
 			return false, nil
 		}
 		// The durable mode already satisfies this entry; skip the redundant
@@ -498,7 +499,7 @@ func (cq *CommitQueue) resolveStalePayloadAsIdempotent(ctx context.Context, entr
 		return false, nil
 	}
 	if modeKnown {
-		want := entry.Mode & posixPermissionModeMask
+		want := applyMode & posixPermissionModeMask
 		if !confirm.HasMode || confirm.Mode&posixPermissionModeMask != want {
 			return false, nil
 		}

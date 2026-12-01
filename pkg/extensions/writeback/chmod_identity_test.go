@@ -95,7 +95,7 @@ func TestChmodRejectsUnwritablePendingMetadata(t *testing.T) {
 	}
 }
 
-func TestChmodWaitingForPathLockDoesNotJournalReplacement(t *testing.T) {
+func TestChmodWaitingForPathLockResolvesPathAndPreservesDescriptor(t *testing.T) {
 	for _, change := range []string{"unlink", "rename", "close"} {
 		for _, byFD := range []bool{false, true} {
 			t.Run(change+"/fd="+map[bool]string{false: "false", true: "true"}[byFD], func(t *testing.T) {
@@ -109,6 +109,7 @@ func TestChmodWaitingForPathLockDoesNotJournalReplacement(t *testing.T) {
 					t.Fatal(err)
 				}
 				entered, proceed := make(chan struct{}), make(chan struct{})
+				releaseProceed := cleanupChmodSignal(t, proceed)
 				w.testBeforeSetAttrPendingLock = func(string) { close(entered); <-proceed }
 				op := &fs.Op{Kind: fs.OpSetAttr, Path: "/mode", HasMode: true, Mode: 0o755}
 				if byFD {
@@ -146,7 +147,7 @@ func TestChmodWaitingForPathLockDoesNotJournalReplacement(t *testing.T) {
 				if _, err := ledger.Pending.PutWithBaseRevAndMode("/mode", 1, staging.PendingNew, 0, 0o600, true); err != nil {
 					t.Fatal(err)
 				}
-				close(proceed)
+				releaseProceed()
 				select {
 				case err := <-done:
 					if byFD && change == "close" {
@@ -156,8 +157,8 @@ func TestChmodWaitingForPathLockDoesNotJournalReplacement(t *testing.T) {
 					} else if byFD && err != nil {
 						t.Fatal(err)
 					}
-					if !byFD && !fs.IsNotFound(err) {
-						t.Fatalf("path chmod error=%v, want not found", err)
+					if !byFD && err != nil {
+						t.Fatalf("path resolution rejected current metadata: %v", err)
 					}
 				case <-time.After(5 * time.Second):
 					t.Fatal("chmod remained blocked")
@@ -176,8 +177,12 @@ func TestChmodWaitingForPathLockDoesNotJournalReplacement(t *testing.T) {
 					}
 				}
 				meta, _ := ledger.Pending.GetMeta("/mode")
-				if meta.Mode != 0o600 {
-					t.Fatalf("replacement mode=%04o, want 0600", meta.Mode)
+				want := uint32(0o600)
+				if !byFD {
+					want = 0o755
+				}
+				if meta.Mode != want {
+					t.Fatalf("replacement mode=%04o want %04o", meta.Mode, want)
 				}
 			})
 		}
@@ -186,7 +191,7 @@ func TestChmodWaitingForPathLockDoesNotJournalReplacement(t *testing.T) {
 
 func TestDeferredChmodLeavesAnonymousModeLocal(t *testing.T) {
 	h := &bufferingHandle{unlinked: true, pendingMode: 0o755, hasPendingMode: true}
-	if err := h.applyPendingModeIfClean(context.Background()); err != nil {
+	if _, err := h.applyPendingModeGuarded(context.Background(), true, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if !h.hasPendingMode || h.pendingMode != 0o755 {
@@ -225,6 +230,7 @@ func TestRejectedPathChmodDoesNotUndoNewerDescriptorMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	entered, proceed := make(chan struct{}), make(chan struct{})
+	releaseProceed := cleanupChmodSignal(t, proceed)
 	var calls atomic.Int32
 	w.testBeforeSetAttrPendingLock = func(string) {
 		if calls.Add(1) == 1 {
@@ -249,7 +255,9 @@ func TestRejectedPathChmodDoesNotUndoNewerDescriptorMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.retarget("/mode", "/moved")
-	close(proceed)
+	// The pathname no longer has a staged image after the rename.
+	ledger.Pending.Remove("/mode")
+	releaseProceed()
 	select {
 	case err := <-done:
 		if !fs.IsNotFound(err) {
@@ -299,6 +307,7 @@ func TestPathChmodAfterRenameChangesOnlyReplacement(t *testing.T) {
 	t.Cleanup(server.Close)
 	w.opts.Client = newTestClient(server.URL)
 	entered, proceed := make(chan struct{}), make(chan struct{})
+	releaseProceed := cleanupChmodSignal(t, proceed)
 	w.testBeforeSetAttrPendingLock = func(string) { close(entered); <-proceed }
 	done := make(chan error, 1)
 	go func() {
@@ -313,7 +322,7 @@ func TestPathChmodAfterRenameChangesOnlyReplacement(t *testing.T) {
 		t.Fatal("chmod did not reach path gate")
 	}
 	w.retarget("/mode", "/moved")
-	close(proceed)
+	releaseProceed()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -321,6 +330,21 @@ func TestPathChmodAfterRenameChangesOnlyReplacement(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("chmod remained blocked")
+	}
+	meta, ok := ledger.Pending.GetMeta("/mode")
+	if !ok || !meta.HasMode || meta.Mode != 0o755 {
+		t.Fatalf("replacement did not retain deferred chmod: %+v", meta)
+	}
+	mu.Lock()
+	before := modes["/v1/fs/mode"]
+	mu.Unlock()
+	if before != 0o600 {
+		t.Fatalf("staged chmod escaped to remote before upload: %04o", before)
+	}
+	cq := NewCommitQueue(w.opts.Client, nil, ledger.Pending, nil, 1, 8)
+	t.Cleanup(cq.DrainAll)
+	if err := cq.onCommitSuccess(&CommitEntry{Path: "/mode", Kind: staging.PendingNew, PendingIndexGen: meta.PutGen(), Mode: 0o644, HasMode: true, Size: 1}, 0, 1); err != nil {
+		t.Fatal(err)
 	}
 	if err := h.applyPendingMode(context.Background()); err != nil {
 		t.Fatal(err)
@@ -358,6 +382,7 @@ func TestFailedOverlappingChmodsKeepPreviouslyAcceptedMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	entered, proceed := make(chan struct{}), make(chan struct{})
+	releaseProceed := cleanupChmodSignal(t, proceed)
 	var calls atomic.Int32
 	w.testBeforeSetAttrPendingLock = func(string) {
 		if calls.Add(1) == 1 {
@@ -385,7 +410,7 @@ func TestFailedOverlappingChmodsKeepPreviouslyAcceptedMode(t *testing.T) {
 	if _, err := w.Do(context.Background(), &fs.Op{Kind: fs.OpSetAttr, Path: "/mode", Handle: h, HasMode: true, Mode: 0o700}, next); err == nil {
 		t.Fatal("newer chmod accepted a failed journal")
 	}
-	close(proceed)
+	releaseProceed()
 	select {
 	case err := <-done:
 		if err == nil {
@@ -461,4 +486,12 @@ func TestChmodNotFoundRequiresConfirmedRemoteMode(t *testing.T) {
 			}
 		})
 	}
+}
+
+func cleanupChmodSignal(t *testing.T, ch chan struct{}) func() {
+	t.Helper()
+	var once sync.Once
+	release := func() { once.Do(func() { close(ch) }) }
+	t.Cleanup(release)
+	return release
 }

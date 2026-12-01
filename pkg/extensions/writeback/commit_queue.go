@@ -2036,6 +2036,11 @@ func (cq *CommitQueue) commitOne(entry *CommitEntry) {
 			safeLogPrintf("commit queue: entry for %s was canceled during upload", entry.Path)
 			return
 		}
+		if errors.Is(err, errCommitTerminalRecovered) {
+			cq.onCommitTerminalFailure(entry, err)
+			unlockPath()
+			return
+		}
 		if errors.Is(err, errCommitPayloadStale) {
 			// The resolver holds the path lock (taken above and kept through
 			// this point), so a synchronous same-path writer cannot commit
@@ -2236,7 +2241,7 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 	if err != nil {
 		unlockPaths()
 		cancel()
-		if errors.Is(err, errCommitPayloadStale) {
+		if errors.Is(err, errCommitPayloadStale) || errors.Is(err, errCommitTerminalRecovered) {
 			for _, entry := range entries {
 				if entry == nil {
 					continue
@@ -2244,6 +2249,11 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 				verr := cq.validateEntryPayloadFreshCtx(entryCtx, entry)
 				if cq.isEntryCanceled(entry) {
 					cq.removeFromQueue(entry)
+					cq.endInFlight(entry)
+					continue
+				}
+				if errors.Is(verr, errCommitTerminalRecovered) {
+					cq.onCommitTerminalFailure(entry, verr)
 					cq.endInFlight(entry)
 					continue
 				}

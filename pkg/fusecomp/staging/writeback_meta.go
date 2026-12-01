@@ -823,21 +823,7 @@ func (c *WriteBackCache) Remove(remotePath string) {
 // This prevents a stale upload from accidentally removing a fresher cache entry
 // that was written between the generation check and the remove call.
 func (c *WriteBackCache) RemoveIfGeneration(remotePath string, expectedGen uint64) bool {
-	pl := c.AcquirePathLock(remotePath)
-	c.mu.Lock()
-	meta, ok := c.metas[remotePath]
-	if ok && meta.Generation == expectedGen {
-		c.pruneEntryLocked(remotePath, true)
-		c.mu.Unlock()
-		// Generation-fenced: this removal supersedes only the generation it
-		// removed, so a newer (or unattributable) loss record survives.
-		c.clearViewLossLocked(remotePath, expectedGen)
-		c.ReleasePathLock(remotePath, pl)
-		return true
-	}
-	c.mu.Unlock()
-	c.ReleasePathLock(remotePath, pl)
-	return false
+	return c.removeIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.Generation == expectedGen })
 }
 
 // RemoveIfPutGeneration atomically removes the entry at remotePath if its
@@ -847,10 +833,14 @@ func (c *WriteBackCache) RemoveIfPutGeneration(remotePath string, expectedPutGen
 	if expectedPutGen == 0 {
 		return false
 	}
+	return c.removeIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.PutGen() == expectedPutGen })
+}
+
+func (c *WriteBackCache) removeIfMatch(remotePath string, match func(*WriteBackMeta) bool) bool {
 	pl := c.AcquirePathLock(remotePath)
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
-	if ok && meta != nil && meta.PutGen() == expectedPutGen {
+	if ok && meta != nil && match(meta) {
 		removedGen := meta.Generation
 		c.pruneEntryLocked(remotePath, true)
 		c.mu.Unlock()
@@ -897,18 +887,16 @@ func (c *WriteBackCache) updateMode(remotePath string, mode uint32, putGen *uint
 	metaPath := c.MetaFile(remotePath)
 	c.mu.Unlock()
 
-	metaBytes, err := json.Marshal(updated)
-	if err != nil {
-		return false, fmt.Errorf("writeback marshal mode meta: %w", err)
+	installed, err := persistModeMeta(metaPath, meta, &updated, atomicWrite)
+	if installed != nil {
+		c.mu.Lock()
+		c.setMetaLocked(remotePath, installed)
+		c.mu.Unlock()
 	}
-	if err := atomicWrite(metaPath, metaBytes); err != nil {
+	if err != nil {
 		return false, fmt.Errorf("writeback update mode meta: %w", err)
 	}
 
-	c.mu.Lock()
-	cp := updated
-	c.setMetaLocked(remotePath, &cp)
-	c.mu.Unlock()
 	return true, nil
 }
 
@@ -1954,7 +1942,10 @@ func atomicWriteMode(path string, data []byte, syncFile, syncDir bool) error {
 		return nil
 	}
 	// Fsync parent directory so the rename is durable across power loss.
-	return fsyncDir(dir)
+	if err := fsyncDir(dir); err != nil {
+		return errors.Join(errMetaRenameUncertain, err)
+	}
+	return nil
 }
 
 // fsyncDir fsyncs a directory to ensure directory entry changes (renames)

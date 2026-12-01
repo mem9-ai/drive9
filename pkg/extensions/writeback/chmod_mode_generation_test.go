@@ -199,3 +199,59 @@ func TestModeUnknownUploadFenceIsPayloadSpecific(t *testing.T) {
 		})
 	}
 }
+
+func TestModeUnknownWorkerDoesNotRetry(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		t.Run(map[bool]string{false: "single", true: "batch"}[batch], func(t *testing.T) {
+			ledger, err := staging.NewStaging(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(ledger.Close)
+			var entries []*CommitEntry
+			for _, path := range []string{"/one", "/two"} {
+				gen, err := ledger.Pending.PutWithBaseRevAndMode(path, 1, staging.PendingOverwrite, 1, 0o640, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				meta, _ := ledger.Pending.GetMeta(path)
+				meta.Kind, meta.ModeOutcomeUnknown = staging.PendingConflict, true
+				raw, err := json.Marshal(meta)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(ledger.Pending.Dir(), staging.HashPath(path)+".meta"), raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				entries = append(entries, &CommitEntry{Path: path, Kind: staging.PendingOverwrite, Size: 1, BaseRev: 1, PendingIndexGen: gen})
+			}
+			if err := ledger.Pending.RecoverFromDisk(); err != nil {
+				t.Fatal(err)
+			}
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+				requests.Add(1)
+				rw.WriteHeader(http.StatusInternalServerError)
+			}))
+			t.Cleanup(server.Close)
+			cq := NewCommitQueue(newTestClient(server.URL), ledger.Shadow, ledger.Pending, nil, 1, 8)
+			t.Cleanup(cq.DrainAll)
+			perf := newEnabledPerfForTests()
+			cq.SetPerfCounters(perf)
+			if batch {
+				cq.commitBatch(entries)
+			} else {
+				cq.commitOne(entries[0])
+			}
+			if perf.commitRetry.load() != 0 || requests.Load() != 0 {
+				t.Fatalf("terminal mode uncertainty retried or uploaded: retries=%d requests=%d", perf.commitRetry.load(), requests.Load())
+			}
+			for _, entry := range entries {
+				meta, ok := ledger.Pending.GetMeta(entry.Path)
+				if !ok || !meta.ModeOutcomeUnknown || meta.Kind != staging.PendingConflict {
+					t.Fatalf("lost unknown payload fence: %+v", meta)
+				}
+			}
+		})
+	}
+}
