@@ -34,6 +34,9 @@ for (const format of ["import", "require"]) {
       server.closeAllConnections();
     }));
     const client = new sdk.Client(`http://127.0.0.1:${server.address().port}`, "test-key");
+    assert.equal(typeof client.transaction, "function");
+    assert.equal(typeof client.createLayer, "function");
+    assert.equal(typeof client.mergeLayer, "function");
     const fs = new Drive9Fs(client);
     assert.equal(await fs.exists("/missing"), false);
     await assert.rejects(fs.readFile("/denied"), { code: "EACCES" });
