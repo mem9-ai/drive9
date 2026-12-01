@@ -7,7 +7,7 @@ Use this checklist to launch Drive9 on ZeroClick (single region: `aws-us-east-1`
 - [ ] Provision a dedicated Drive9-managed TiDB Cloud Organization ("House Org") strictly separated from internal/dev clusters.
 - [ ] Generate a scoped TiDB Cloud Org API Key (`DRIVE9_HOUSE_TIDBCLOUD_PUBLIC_KEY` / `DRIVE9_HOUSE_TIDBCLOUD_PRIVATE_KEY`) and store it in your secret manager.
 - [ ] Configure a small pre-warmed tenant pool on `https://aws-us-east-1.drive9.ai` for the House Org so `POST /v1/admin/tenants` claims sub-second tenants under normal load.
-- [ ] Review `plans.example.json` quota caps (`max_storage_size`, `max_file_size`, `max_file_count`, `tidbcloud_spending_limit`) so free-trial accounts stay capped at `$0` spending.
+- [ ] Review `plans.example.json` quota caps (`max_storage_size` and `max_file_size` are in **MiB**, matching Drive9's `pkg/server/quota.go`; `tidbcloud_spending_limit` is forwarded directly to TiDB Cloud `spendingLimit.monthly` — `0` for free-tier cap, verify currency/cents unit for your House Org before enabling paid tiers).
 
 ## 2. Deploy `zeroclick-gateway`
 

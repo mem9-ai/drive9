@@ -138,10 +138,11 @@ func TestAsyncProvisionLifecycleAndNativeTokenMint(t *testing.T) {
 			}
 			var body struct {
 				MaxStorageSize int64 `json:"max_storage_size"`
+				MaxFileSize    int64 `json:"max_file_size"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			if body.MaxStorageSize != 100<<20 {
-				http.Error(w, fmt.Sprintf("unexpected free storage quota %d", body.MaxStorageSize), http.StatusBadRequest)
+			if body.MaxStorageSize != 100 || body.MaxFileSize != 10 {
+				http.Error(w, fmt.Sprintf("unexpected free quota (MiB) storage=%d file=%d", body.MaxStorageSize, body.MaxFileSize), http.StatusBadRequest)
 				return
 			}
 			n := createCalls.Add(1)
@@ -386,8 +387,8 @@ func TestAsyncProvisionLifecycleAndNativeTokenMint(t *testing.T) {
 		t.Fatalf("upgrade write: status=%d body=%s", resp.StatusCode, raw)
 	}
 	gw.ReconcileOnce(context.Background())
-	if quotaUpdateCalls.Load() != 1 || lastUpdatedStorage != 10<<30 {
-		t.Fatalf("quota sync: calls=%d storage=%d", quotaUpdateCalls.Load(), lastUpdatedStorage)
+	if quotaUpdateCalls.Load() != 1 || lastUpdatedStorage != 10240 {
+		t.Fatalf("quota sync: calls=%d storageMiB=%d", quotaUpdateCalls.Load(), lastUpdatedStorage)
 	}
 
 	// 7. Suspend -> revokes tok_id_2 and blocks future mints with 409.
@@ -660,5 +661,110 @@ func TestLoadEnvFileStrictPermissions(t *testing.T) {
 	}
 	if got := os.Getenv("GATEWAY_TEST_K"); got != "ok_val" {
 		t.Fatalf("want ok_val, got %q", got)
+	}
+}
+
+func TestMintRevokesWhenSuspendedMidFlight(t *testing.T) {
+	current := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	mintStarted := make(chan struct{})
+	releaseMint := make(chan struct{})
+	var revokedID atomic.Value
+
+	drive9Mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tokens":
+			close(mintStarted)
+			<-releaseMint
+			exp := current.Add(24 * time.Hour)
+			writeJSON(w, http.StatusCreated, ScopedTokenResult{
+				Token:     "drive9_raced_token_must_not_publish",
+				TokenID:   "tok_raced_1",
+				ScopeKind: "fs_scoped",
+				ExpiresAt: &exp,
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/tokens/"):
+			revokedID.Store(strings.TrimPrefix(r.URL.Path, "/v1/tokens/"))
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer drive9Mock.Close()
+
+	store, _ := NewFileStore(filepath.Join(t.TempDir(), "state.json"))
+	cipher, _ := NewKeyCipher(testMasterKey())
+	encKey, _ := cipher.Encrypt("drive9_owner_race_fixture")
+	_, _ = store.Update("zacc_race_1", func(_ *AccountRecord) (*AccountRecord, bool, error) {
+		return &AccountRecord{
+			AccessID:          "zacc_race_1",
+			Status:            "active",
+			PlanSlug:          "drive9-free-trial",
+			StateVersion:      1,
+			ProvisionState:    ProvisionReady,
+			TenantID:          "tenant_race_1",
+			EncryptedOwnerKey: encKey,
+		}, true, nil
+	})
+	d9 := NewHTTPDrive9Client(drive9Mock.URL, testHousePub, testHousePriv, drive9Mock.Client())
+	gw, _ := NewGateway(GatewayConfig{
+		Drive9Server:   drive9Mock.URL,
+		SigningSecrets: map[string]string{testKID: testSigningKey},
+		Plans:          DefaultPlanCatalog(),
+		Now:            func() time.Time { return current },
+		Logger:         log.New(io.Discard, "", 0),
+	}, store, cipher, d9)
+	srv := httptest.NewServer(gw.Handler())
+	defer srv.Close()
+
+	// Start mint in a goroutine; while Drive9 POST /v1/tokens is in flight, suspend the account.
+	type mintOutcome struct {
+		status int
+		body   string
+	}
+	resCh := make(chan mintOutcome, 1)
+	go func() {
+		resp, raw := doStatefulSigned(t, srv, "/zeroclick/access/zacc_race_1/keys",
+			map[string]any{"agentId": "agt_race_1", "buyerId": "byr_race_1"}, "req_rm1", "agt_race_1", stateful.PurposeMint, current.Unix())
+		resCh <- mintOutcome{status: resp.StatusCode, body: string(raw)}
+	}()
+
+	<-mintStarted
+	suspendWrite := map[string]any{
+		"accessId":       "zacc_race_1",
+		"agentId":        "agt_race_1",
+		"buyerId":        "byr_race_1",
+		"buyerEmail":     nil,
+		"stateVersion":   2,
+		"idempotencyKey": "zacc_race_1:2",
+		"plan": map[string]any{
+			"slug":         "drive9-free-trial",
+			"name":         "Drive9 Free Trial",
+			"billingMode":  "free_trial",
+			"interval":     "none",
+			"basePriceUsd": "0.000000",
+		},
+		"state": map[string]any{
+			"status":                    "suspended",
+			"period":                    map[string]any{"start": "2026-12-01T00:00:00Z", "end": nil},
+			"lifetimeCreditGrantedUsd":  nil,
+			"lifetimeCreditReversedUsd": nil,
+		},
+	}
+	sResp, sRaw := doStatefulSigned(t, srv, "/zeroclick/access", suspendWrite, "req_rs1", "agt_race_1", stateful.PurposeWrite, current.Unix())
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("suspend write: %d %s", sResp.StatusCode, sRaw)
+	}
+	close(releaseMint)
+
+	got := <-resCh
+	if got.status != http.StatusConflict || strings.Contains(got.body, "drive9_raced_token") {
+		t.Fatalf("mint raced with suspend must return 409 without token, got %d %s", got.status, got.body)
+	}
+	if v, _ := revokedID.Load().(string); v != "tok_raced_1" {
+		t.Fatalf("expected raced token tok_raced_1 to be revoked, got %q", v)
+	}
+	rec, _ := store.Get("zacc_race_1")
+	if rec.ActiveTokenID != "" {
+		t.Fatalf("ActiveTokenID must remain empty after raced suspend, got %q", rec.ActiveTokenID)
 	}
 }

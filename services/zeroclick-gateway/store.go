@@ -197,6 +197,10 @@ func (s *FileStore) saveLocked() error {
 		return fmt.Errorf("rename state file: %w", err)
 	}
 	cleanup = false
+	if dirFile, err := os.Open(dir); err == nil {
+		_ = dirFile.Sync()
+		_ = dirFile.Close()
+	}
 	return nil
 }
 

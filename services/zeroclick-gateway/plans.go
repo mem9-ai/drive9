@@ -8,6 +8,9 @@ import (
 )
 
 // QuotaConfig mirrors Drive9's pkg/server quotaFields JSON contract.
+// IMPORTANT: Drive9 expects MaxStorageSize and MaxFileSize in MiB (not bytes),
+// and forwards TiDBCloudSpendingLimit directly to TiDB Cloud spendingLimit.monthly
+// (0 for free-tier cap; on AWS TiDB Cloud Serverless, units are USD cents so 1000 = $10/mo).
 type QuotaConfig struct {
 	MaxStorageSize         *int64 `json:"max_storage_size,omitempty"`
 	MaxFileSize            *int64 `json:"max_file_size,omitempty"`
@@ -44,8 +47,8 @@ func int64Ptr(v int64) *int64 { return &v }
 func DefaultPlanCatalog() PlanCatalog {
 	freePolicy := PlanPolicy{
 		Quota: QuotaConfig{
-			MaxStorageSize:         int64Ptr(100 << 20), // 100 MiB
-			MaxFileSize:            int64Ptr(10 << 20),  // 10 MiB
+			MaxStorageSize:         int64Ptr(100), // 100 MiB (Drive9 unit: MiB)
+			MaxFileSize:            int64Ptr(10),  // 10 MiB (Drive9 unit: MiB)
 			MaxFileCount:           int64Ptr(1000),
 			TiDBCloudSpendingLimit: int64Ptr(0),
 		},
@@ -55,10 +58,10 @@ func DefaultPlanCatalog() PlanCatalog {
 	}
 	proPolicy := PlanPolicy{
 		Quota: QuotaConfig{
-			MaxStorageSize:         int64Ptr(10 << 30),  // 10 GiB
-			MaxFileSize:            int64Ptr(100 << 20), // 100 MiB
+			MaxStorageSize:         int64Ptr(10240), // 10 GiB = 10240 MiB (Drive9 unit: MiB)
+			MaxFileSize:            int64Ptr(100),   // 100 MiB (Drive9 unit: MiB)
 			MaxFileCount:           int64Ptr(100000),
-			TiDBCloudSpendingLimit: int64Ptr(1000),
+			TiDBCloudSpendingLimit: int64Ptr(1000), // TiDB Cloud spendingLimit.monthly (USD cents on AWS = $10/mo)
 		},
 		DefaultTTLSeconds: 30 * 24 * 3600,
 		MaxTTLSeconds:     35 * 24 * 3600,

@@ -373,9 +373,19 @@ func (g *Gateway) onMint(in stateful.MintInput) (stateful.MintResult, error) {
 	}
 
 	var prevTokenID string
+	var becameUnserviceable bool
 	_, err = g.store.Update(rec.AccessID, func(cur *AccountRecord) (*AccountRecord, bool, error) {
 		if cur == nil {
 			return nil, false, errors.New("account disappeared during mint")
+		}
+		// Re-check entitlement state under the store lock: if a suspend/close
+		// write arrived while IssueScopedToken was in flight, do NOT publish the
+		// newly minted token; queue it for immediate revocation instead.
+		if !stateful.IsServiceable(cur.Status, cur.Period, g.now().UTC()) {
+			becameUnserviceable = true
+			cur.PendingRevokeTokenIDs = appendUniqueString(cur.PendingRevokeTokenIDs, issued.TokenID)
+			cur.UpdatedAt = g.now().UTC()
+			return cur, true, nil
 		}
 		if cur.ActiveTokenID != "" && cur.ActiveTokenID != issued.TokenID {
 			prevTokenID = cur.ActiveTokenID
@@ -388,6 +398,23 @@ func (g *Gateway) onMint(in stateful.MintInput) (stateful.MintResult, error) {
 	})
 	if err != nil {
 		return stateful.MintResult{}, err
+	}
+
+	if becameUnserviceable {
+		if revokeErr := g.drive9.RevokeScopedToken(ctx, ownerKey, issued.TokenID); revokeErr == nil {
+			_, _ = g.store.Update(rec.AccessID, func(cur *AccountRecord) (*AccountRecord, bool, error) {
+				if cur == nil {
+					return nil, false, nil
+				}
+				cur.PendingRevokeTokenIDs = removeString(cur.PendingRevokeTokenIDs, issued.TokenID)
+				cur.UpdatedAt = g.now().UTC()
+				return cur, true, nil
+			})
+		} else {
+			g.logger.Printf("defer revoke of unserviceable minted token %s for %s: %v", issued.TokenID, rec.AccessID, revokeErr)
+			g.wakeWorker()
+		}
+		return stateful.MintResult{ConflictCode: "account_not_serviceable"}, nil
 	}
 
 	// Best-effort immediate revocation of the previous key (RemintRotating);
