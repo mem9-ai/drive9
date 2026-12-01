@@ -93,3 +93,70 @@ func TestModeUpdatePreservesTerminalMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteBackCacheGetAndRecoverPreserveTerminalMetaWithoutDat(t *testing.T) {
+	for _, unknown := range []bool{false, true} {
+		name := "conflict"
+		if unknown {
+			name = "unknown"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			cache, err := NewWriteBackCache(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cache.PutWithBaseRevAndMode("/mode", []byte("x"), 1, PendingOverwrite, 1, 0o640, true); err != nil {
+				t.Fatal(err)
+			}
+			meta, ok := cache.GetMeta("/mode")
+			if !ok {
+				t.Fatal("missing initial meta")
+			}
+			if unknown {
+				meta.Kind = PendingOverwrite
+				meta.ModeOutcomeUnknown = true
+			} else {
+				meta.Kind = PendingConflict
+				meta.ModeOutcomeUnknown = false
+			}
+			raw, err := json.Marshal(meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cache.MetaFile("/mode"), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(cache.DatFile("/mode")); err != nil {
+				t.Fatal(err)
+			}
+			cache, err = NewWriteBackCache(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if data, ok := cache.Get("/mode"); ok || data != nil {
+				t.Fatalf("Get returned data for missing-dat terminal fence: ok=%v len=%d", ok, len(data))
+			}
+			if data, ok := cache.GetView("/mode"); ok || data != nil {
+				t.Fatalf("GetView returned data for missing-dat terminal fence: ok=%v len=%d", ok, len(data))
+			}
+			if recovered := cache.ListPending(); len(recovered) != 0 {
+				t.Fatalf("ListPending returned terminal entry as uploadable work: %+v", recovered)
+			}
+			after, ok := cache.GetMeta("/mode")
+			if !ok || after.Kind != meta.Kind || after.ModeOutcomeUnknown != unknown {
+				t.Fatalf("terminal metadata pruned or mutated: ok=%v meta=%+v", ok, after)
+			}
+			if loss := cache.ViewLoss("/mode"); loss != nil {
+				t.Fatalf("unexpected view loss recorded for terminal metadata: %v", loss)
+			}
+			diskBytes, err := os.ReadFile(cache.MetaFile("/mode"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(raw, diskBytes) {
+				t.Fatal("terminal metadata file changed on disk")
+			}
+		})
+	}
+}

@@ -1365,9 +1365,9 @@ func (c *WriteBackCache) ListPending() []PendingEntry {
 
 	result := make([]PendingEntry, 0, len(c.metas))
 	for path, meta := range c.metas {
-		if meta.Kind == PendingConflict || meta.Kind == PendingChmod {
-			// Not recoverable upload work: a conflict is preserved for manual
-			// recovery and a chmod has no payload.
+		if pendingTerminalError(meta) != nil || meta.Kind == PendingChmod {
+			// Not recoverable upload work: terminal conflicts/unknown mode outcomes
+			// stay fenced for manual recovery and a chmod has no payload.
 			continue
 		}
 		datPath := c.DatFile(path)
@@ -1782,6 +1782,9 @@ func (c *WriteBackCache) getViewStateLocked(remotePath string) ([]byte, StagedVi
 	data, err := os.ReadFile(c.DatFile(remotePath))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if termErr := pendingTerminalError(meta); termErr != nil {
+				return nil, StagedViewTerminal, 0, termErr
+			}
 			gen := meta.Generation
 			c.pruneEntryLocked(remotePath, false)
 			c.notePrunedViewLocked(remotePath, gen)

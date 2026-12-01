@@ -874,7 +874,8 @@ func New(opts Options) (*Writeback, error) {
 			return rev, true
 		}
 		up.LedgerOwned = func(path string) bool {
-			return w.opts.Staging != nil && w.opts.Staging.Pending.HasPending(path)
+			_, track := w.pendingMetaTrack(path)
+			return track == pendingGenQueue || (track == pendingGenCache && w.queue != nil && w.queue.HasPath(path))
 		}
 		up.RecordLanding = func(path string, data []byte, committedRev int64, meta *staging.WriteBackMeta) {
 			// The identity is recorded at the uploader's success point, for
@@ -2747,8 +2748,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// 404). Ledger-owned paths are exempt: the pair under the
 			// ledger entry may be a superseded image, and the queue's own
 			// recovery owns the landing.
-			if w.wbCache != nil && w.uploader != nil &&
-				(w.opts.Staging == nil || !w.opts.Staging.Pending.HasPending(op.Path)) {
+			if w.wbCache != nil && w.uploader != nil && !w.isLedgerOwned(op.Path) {
 				if _, ok := w.wbCache.GetMeta(op.Path); ok {
 					if _, serr := w.opts.Client.StatCtx(ctx, w.remotePath(op.Path)); serr != nil && client.IsNotFound(serr) {
 						if err := w.uploader.UploadSync(ctx, op.Path); err == nil {
@@ -3006,7 +3006,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 									if ferr := w.pathTerminalFailure(op.Path); ferr != nil {
 										return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 									}
-									if w.opts.Staging == nil || !w.opts.Staging.Pending.HasPending(op.Path) {
+									if !w.isLedgerOwned(op.Path) {
 										w.wbCache.RemoveIfPutGeneration(op.Path, putGen)
 									}
 								} else {
@@ -4469,7 +4469,7 @@ func (h *bufferingHandle) Read(ctx context.Context, off int64, dest []byte) (int
 		if isNew && !reopenedNoCreat {
 			return 0, nil // nothing written yet
 		}
-		if !unlinked && h.w.wbCache != nil && (h.w.opts.Staging == nil || !h.w.opts.Staging.Pending.HasPending(path)) {
+		if !unlinked && h.w.wbCache != nil && !h.w.isLedgerOwned(path) {
 			if data, ok := h.w.wbCache.Get(path); ok {
 				if off < 0 || off >= int64(len(data)) {
 					return 0, nil
@@ -4516,7 +4516,7 @@ func (h *bufferingHandle) Read(ctx context.Context, off int64, dest []byte) (int
 		// zero and it has no shadow): it must not answer the read at all —
 		// the remote image under this fd is the data, and the witness only
 		// fails fsync barriers closed.
-		if h.w.opts.Staging != nil && h.w.opts.Staging.Pending.HasPending(path) {
+		if h.w.opts.Staging != nil && h.w.isLedgerOwned(path) {
 			if meta, mok := h.w.pendingImageMeta(path); mok && meta != nil {
 				// The pending image is authoritative for this path: a read AT or
 				// beyond its size is EOF, not a fall-through to the stale
@@ -6659,6 +6659,13 @@ func (w *Writeback) pendingMetaTrack(path string) (*staging.WriteBackMeta, pendi
 		return ledger, pendingGenQueue
 	}
 	return nil, pendingGenNone
+}
+
+// isLedgerOwned reports whether the queue ledger (not a superseding wbCache
+// image) currently owns the authoritative pending entry for path.
+func (w *Writeback) isLedgerOwned(path string) bool {
+	_, track := w.pendingMetaTrack(path)
+	return track == pendingGenQueue
 }
 
 // attrFromPendingMeta builds the overlay reply for a staged image. Only a
@@ -9683,8 +9690,7 @@ func (w *Writeback) registerExistingOpenHandle(h *bufferingHandle, writable bool
 		w.track(h)
 		return
 	}
-	ownerMeta, ownerTrack := w.pendingMetaTrack(h.path)
-	ledgerOwned := ownerMeta != nil && ownerTrack == pendingGenQueue
+	ledgerOwned := w.isLedgerOwned(h.path)
 	unlock := w.pathLocks.lock(h.path)
 	defer unlock()
 	if !ledgerOwned {
@@ -10123,6 +10129,11 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 		}
 		landBoundGen = h.w.wbCache.LossGenerationBound(commitPath, landBoundGen)
 	}
+	pendingMeta, pendingTrack := h.w.pendingMetaTrack(commitPath)
+	h.mu.Lock()
+	origModeSeq := h.modeSeq
+	inheritedMode, hasInherited := h.stagingModeLocked(pendingMeta, pendingTrack)
+	h.mu.Unlock()
 
 	var streamSum [sha256.Size]byte
 	computeStreamSum := func() {
@@ -10223,6 +10234,9 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 		h.retireDirtyLocked(commitGen)
 		if !supersededBySibling {
 			h.trunc = false
+			if hasInherited && !h.hasPendingMode && h.modeSeq == origModeSeq {
+				h.pendingMode, h.hasPendingMode = inheritedMode, true
+			}
 		}
 		h.landed = true
 		h.isNew = false
@@ -11521,15 +11535,21 @@ func (h *bufferingHandle) commitPatched(ctx context.Context) (rev int64, attempt
 	}
 	// Read after the applicability gate and outside h.mu: the loss bound may hit
 	// the disk, and a non-applicable write must not pay for it.
-	patchBoundGen := uint64(0)
+	var patchPutGen, patchBoundGen uint64
 	if h.w.wbCache != nil {
 		if meta, ok := h.w.wbCache.GetMeta(patchPath); ok && meta != nil {
-			// Generation, not PutGen: in-place metadata updates bump it above the
-			// payload generation the loss record is stamped with.
+			// PutGen identifies the payload for RemoveIfPutGeneration; Generation
+			// bounds the loss record, which in-place metadata updates bump above it.
+			patchPutGen = meta.PutGen()
 			patchBoundGen = meta.Generation
 		}
 		patchBoundGen = h.w.wbCache.LossGenerationBound(patchPath, patchBoundGen)
 	}
+	pendingMeta, pendingTrack := h.w.pendingMetaTrack(patchPath)
+	h.mu.Lock()
+	origModeSeq := h.modeSeq
+	inheritedMode, hasInherited := h.stagingModeLocked(pendingMeta, pendingTrack)
+	h.mu.Unlock()
 	rp := h.w.remotePath(patchPath)
 	expected := int64(0)
 	if st, serr := h.w.opts.Client.StatCtx(ctx, rp); serr == nil {
@@ -11573,7 +11593,13 @@ func (h *bufferingHandle) commitPatched(ctx context.Context) (rev int64, attempt
 	// A patch keeps the object on part storage.
 	h.mu.Lock()
 	h.storageClass = client.StorageTypeS3
+	if hasInherited && !h.hasPendingMode && h.modeSeq == origModeSeq {
+		h.pendingMode, h.hasPendingMode = inheritedMode, true
+	}
 	h.mu.Unlock()
+	if patchPutGen != 0 {
+		h.w.wbCache.RemoveIfPutGeneration(patchPath, patchPutGen)
+	}
 	// The patched image is published: a loss record for the name is superseded
 	// up to the generation this patch covers (a newer loss survives).
 	h.w.wbCache.ClearViewLossIfGeneration(patchPath, patchBoundGen)
