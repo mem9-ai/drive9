@@ -1192,10 +1192,29 @@ func (w *Writeback) pathTerminalFailure(path string) error {
 			return err
 		}
 	}
+	if err := w.cacheTerminalFailure(path); err != nil {
+		return err
+	}
 	if w.queue != nil {
 		return w.queue.PathTerminalFailure(path)
 	}
 	return nil
+}
+
+// cacheTerminalFailure keeps idle uploaders from certifying terminal cache state.
+func (w *Writeback) cacheTerminalFailure(path string) error {
+	if w.wbCache == nil {
+		return nil
+	}
+	meta, ok := w.wbCache.GetMeta(path)
+	if !ok || (meta.Kind != staging.PendingConflict && !meta.ModeOutcomeUnknown) {
+		return nil
+	}
+	cause := staging.ErrPendingConflict
+	if meta.ModeOutcomeUnknown {
+		cause = errors.Join(cause, staging.ErrModeUpdateOutcomeUnknown)
+	}
+	return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, path, cause)
 }
 
 // WaitCommitQueueIdle waits the async commit queue — the separate
@@ -1262,6 +1281,14 @@ func (w *Writeback) Drain(ctx context.Context) error {
 			// loss: the drain must not certify it (FS.Drain reports the same
 			// state through DrainPending).
 			firstErr = fmt.Errorf("writeback: %d staged image(s) were lost before they landed: %w", n, staging.ErrStagedViewLost)
+		}
+	}
+	if firstErr == nil && w.wbCache != nil {
+		for _, meta := range w.wbCache.ListByPrefix("/") {
+			if err := w.cacheTerminalFailure(meta.Path); err != nil {
+				firstErr = err
+				break
+			}
 		}
 	}
 	if firstErr == nil && w.rolledBack.Load() {
@@ -2050,7 +2077,7 @@ func (w *Writeback) currentUnlinkContentStamp(p string) unlinkContentStamp {
 	if w.opts.Staging != nil && w.opts.Staging.Pending != nil {
 		if m, ok := w.opts.Staging.Pending.GetMeta(p); ok && m != nil {
 			st.hasPending = true
-			st.pendingGen = m.Generation
+			st.pendingGen = m.PutGen()
 		}
 	}
 	if w.wbCache != nil {
@@ -5609,7 +5636,16 @@ func (h *bufferingHandle) syncOwnState(ctx context.Context) error {
 	if h.w.interactive && h.w.opts.Policy == PolicyWriteBack && h.w.queue != nil && h.w.opts.Staging != nil {
 		// v1 interactive fsync: the staging is unconditionally durable and
 		// a JournalFsync frame fences the async commit's marker ordering.
-		return h.stageAndEnqueueOpt(ctx, true, true, false)
+		if err := h.stageAndEnqueueOpt(ctx, true, true, false); err != nil {
+			return err
+		}
+		h.mu.Lock()
+		path, anonymous := h.path, h.unlinked
+		h.mu.Unlock()
+		if !anonymous {
+			return h.w.cacheTerminalFailure(path)
+		}
+		return nil
 	}
 	if err := h.commitLocked(ctx); err != nil {
 		return err
@@ -9621,7 +9657,7 @@ func (w *Writeback) fileInoOf(path string, hintIno uint64, hintIsFile bool) uint
 
 type pendingOverwriteSnap struct {
 	valid    bool
-	metaGen  uint64
+	putGen   uint64
 	inFlight bool
 }
 
@@ -9632,7 +9668,7 @@ func (w *Writeback) snapshotPendingOverwrite(path string, writable bool) pending
 	if meta, ok := w.wbCache.GetMeta(path); ok && meta != nil && meta.Kind != staging.PendingNew {
 		return pendingOverwriteSnap{
 			valid:    true,
-			metaGen:  meta.Generation,
+			putGen:   meta.PutGen(),
 			inFlight: w.uploader != nil && w.uploader.QueuedOrActive(path),
 		}
 	}
@@ -9653,7 +9689,7 @@ func (w *Writeback) registerExistingOpenHandle(h *bufferingHandle, writable bool
 	defer unlock()
 	if !ledgerOwned {
 		curMeta, curOK := w.wbCache.GetMeta(h.path)
-		if pre.valid && pre.inFlight && (!curOK || (pre.metaGen != 0 && curMeta.Generation != pre.metaGen)) && !w.unverified.Load() {
+		if pre.valid && pre.inFlight && (!curOK || (pre.putGen != 0 && curMeta.PutGen() != pre.putGen)) && !w.unverified.Load() {
 			if rev, _, _, lok := w.landedRecord(h.path); lok && rev > h.baseRev {
 				h.baseRev = rev
 			}
@@ -10874,6 +10910,7 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 				h.mu.Unlock()
 			}
 		}
+		pendingModeMeta, pendingModeSource := w.pendingMetaTrack(stagePath)
 		var cachePutGen uint64
 		if w.wbCache != nil {
 			if meta, ok := w.wbCache.GetMeta(stagePath); ok && meta != nil {
@@ -10924,7 +10961,7 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		// this staging wins. Consuming it here would drop the mode on a failed
 		// staging; dropping it entirely (the older behavior) lost every chmod
 		// deferred onto an open writeback handle (chmod/12: 0777 → 0644).
-		mode, hasMode := h.pendingMode, h.hasPendingMode
+		mode, hasMode := h.stagingModeLocked(pendingModeMeta, pendingModeSource)
 		modeSeq := h.modeSeq
 		// Fresh creates that never carried an explicit chmod still need the
 		// POSIX create mode published. The extent session does not take a mode
@@ -11877,7 +11914,7 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	image := h.buf.Bytes()
 	snapshot := &writeCacheSnapshot{wgen: h.wgen}
 	baseRev := h.baseRev
-	mode, hasMode := h.pendingMode, h.hasPendingMode
+	mode, hasMode := h.stagingModeLocked(pendingMeta, pendingTrack)
 	// Read the supersession fence in the SAME lock window that captured the
 	// image: it describes this handle's content, not whatever staging happens
 	// to be registered at the path when the meta is written.

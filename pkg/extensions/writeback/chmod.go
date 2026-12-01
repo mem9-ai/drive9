@@ -97,6 +97,7 @@ func (w *Writeback) chmodWaitContext(ctx context.Context) (context.Context, cont
 }
 
 func (w *Writeback) waitChmodCommit(ctx context.Context, path string) bool {
+	w.notifyTestGate("chmod:beforeCommitWait")
 	if ctx.Err() != nil {
 		return false
 	}
@@ -221,7 +222,11 @@ func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *buff
 	updated := meta != nil && err == nil
 	if updated {
 		h.modeSeq++
-		h.pendingMode, h.hasPendingMode = op.Mode&0o7777, true
+		if h.dirty || (!h.landed && (h.isNew || h.trunc)) {
+			h.pendingMode, h.hasPendingMode = op.Mode&0o7777, true
+		} else {
+			h.pendingMode, h.hasPendingMode = 0, false
+		}
 	}
 	h.mu.Unlock()
 	if err != nil {
@@ -335,6 +340,7 @@ func (w *Writeback) chmod(ctx context.Context, op *fs.Op, next fs.Next) (fs.Resu
 	// (killpriv SETATTR 0777 replying 04777 — chmod/12).
 	waitCtx, cancelWait := w.chmodWaitContext(ctx)
 	defer cancelWait()
+	retried := false
 resolvePath:
 	h := w.chmodHandleFor(op.Path)
 	if op.Handle != nil {
@@ -396,7 +402,7 @@ resolvePath:
 		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: meta.Size}}, nil
 	}
 	res, err := next(ctx, op)
-	if err != nil && fs.IsNotFound(err) {
+	if !retried && err != nil && fs.IsNotFound(err) {
 		if w.queue != nil && w.queue.HasPath(op.Path) {
 			// The chmod raced the path's own enqueue (RELEASE is
 			// processed asynchronously, so the queue entry can appear
@@ -405,14 +411,17 @@ resolvePath:
 			if !w.waitChmodCommit(waitCtx, op.Path) {
 				return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
 			}
-			res, err = next(ctx, op)
+			retried = true
+			goto resolvePath
 		} else if w.uploader != nil && w.uploader.InFlight(op.Path) {
+			w.notifyTestGate("chmod:beforeUploaderWait")
 			release, waitErr := w.uploader.acquirePathContext(waitCtx, op.Path)
 			if waitErr != nil {
 				return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
 			}
 			release()
-			res, err = next(ctx, op)
+			retried = true
+			goto resolvePath
 		}
 	}
 	if err == nil {
@@ -499,4 +508,18 @@ func (h *bufferingHandle) flushMigratedMode(ctx context.Context) error {
 	}
 	h.mu.Unlock()
 	return nil
+}
+
+// stagingModeLocked keeps a journaled mode with a derived payload without
+// leaving it armed on a clean handle after that pending record is consumed.
+func (h *bufferingHandle) stagingModeLocked(meta *staging.WriteBackMeta, source pendingGenSource) (uint32, bool) {
+	if h.hasPendingMode {
+		return h.pendingMode, true
+	}
+	if meta != nil && meta.Kind != staging.PendingConflict && !meta.ModeOutcomeUnknown &&
+		h.supersededPendingGen != 0 && h.supersededPendingSource == source &&
+		h.supersededPendingGen == meta.PutGen() {
+		return meta.Mode, meta.HasMode
+	}
+	return 0, false
 }

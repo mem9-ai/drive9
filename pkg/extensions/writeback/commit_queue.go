@@ -1350,15 +1350,15 @@ func (cq *CommitQueue) CancelPrefix(prefix string) {
 		if shadowGen == 0 && t.retainedGen != 0 {
 			shadowGen = t.retainedGen
 		}
-		if (meta != nil && meta.Generation > maxPendingAtCancel) ||
+		if (meta != nil && meta.PutGen() > maxPendingAtCancel) ||
 			(shadowGen != 0 && shadowGen > maxShadowAtCancel) {
 			// A newer write staged after CancelPrefix's snapshot owns this path:
 			// keep both its pending metadata and its shadow intact.
 			unlockPath()
 			continue
 		}
-		if meta != nil && meta.Generation != 0 {
-			t.pendingGen = meta.Generation
+		if meta != nil && meta.PutGen() != 0 {
+			t.pendingGen = meta.PutGen()
 			t.hasPending = true
 		}
 		if shadowGen != 0 {
@@ -1373,6 +1373,10 @@ func (cq *CommitQueue) CancelPrefix(prefix string) {
 			heldUnlocks[i]()
 		}
 	}()
+
+	if cq.testGate != nil {
+		cq.testGate("cancelPrefix:afterEligibility")
+	}
 
 	// One fsync for the whole subtree: the markers are only a fence once they
 	// are on disk, and a cancel usually arrives as one rename/rmdir of a tree.
@@ -1409,7 +1413,7 @@ func (cq *CommitQueue) CancelPrefix(prefix string) {
 			}
 		}
 		if cq.index != nil && t.hasPending && t.pendingGen != 0 {
-			cq.index.RemoveIfGeneration(t.path, t.pendingGen)
+			cq.index.RemoveIfPutGeneration(t.path, t.pendingGen)
 		}
 		if t.hasFailure {
 			cq.ClearTerminalFailureIfSeq(t.path, t.failureSeq)
