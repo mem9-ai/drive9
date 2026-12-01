@@ -34,7 +34,7 @@ export PREFIX FILES PROXY_LOG SEED
 # The injector serialises records with serde_json's default (BTreeMap) map, so
 # fields are emitted in sorted order rather than the order they were written.
 # Filter the log line by line instead of assuming field adjacency.
-held_put_recorded() {
+held_commit_recorded() {
     grep -s '"action":"hold"' "$PROXY_LOG" \
         | grep -s '"fault":"inflight-put"' \
         | grep -qs '/uploads/.*/complete'
@@ -52,7 +52,7 @@ trap cleanup EXIT INT TERM
 wd_mount "$WD_WORK/mount-a.log"
 mkdir -p "$FILES"
 
-# Seed the destination so the overwrite below is a payload PUT, not a create.
+# Seed the destination so the overwrite below is a real payload commit, not a create.
 printf "%s\n" "$SEED" > "$FILES/inflight.bin"
 wd_wait_remote_content "$PREFIX/inflight.bin" "$SEED"
 
@@ -64,12 +64,12 @@ arm inflight-put
 # fsync so davfs2 does not sit on its post-close upload debounce timer.
 async --timeout 180s -- sh -c 'dd if=/dev/zero of="$FILES/inflight.bin" bs=1M count=12 && fsync "$FILES/inflight.bin"'
 
-# Wait for this run's held PUT: the fault name and the path must appear on the
-# same proxy record, so a stale or unrelated "hold" entry cannot satisfy it.
+# Wait for this run's held commit: the fault name and the path must appear on
+# the same proxy record, so a stale or unrelated "hold" entry cannot satisfy it.
 deadline=$(( $(date +%s) + 120 ))
-while ! held_put_recorded; do
+while ! held_commit_recorded; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
-        echo "no payload PUT reached the proxy while the file was being written" >&2
+        echo "no upload commit reached the proxy while the file was being written" >&2
         cat "$PROXY_LOG" 2>/dev/null >&2 || true
         exit 1
     fi
@@ -106,7 +106,7 @@ check shell --req 'webdav-inflight-write-not-published' --claim 'webdav-open-wri
             if [ "$size" -eq 0 ]; then
                 echo "inflight-outcome: empty-placeholder"
             elif cmp -s "$body" "$seed"; then
-                # The held PUT never committed, so the seeded object is intact.
+                # The held commit never completed, so the seeded object is intact.
                 echo "inflight-outcome: seed-intact"
             else
                 echo "inflight-outcome: partial-published size=$size"
