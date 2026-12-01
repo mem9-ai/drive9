@@ -50,7 +50,7 @@ wd_wait_remote_content "$PREFIX/closed-b.txt" webdav-closed-b
 # descriptor and only afterwards unmount (an open descriptor must not block the
 # detach).
 wd_kill_bridge
-exec 9>&-
+exec 9>&- 2>/dev/null || true
 wd_detach
 
 # A fresh mount proves the content comes from the server, not local state; the
@@ -61,9 +61,11 @@ check shell --req 'webdav-accepted-data-survives-crash' --claim 'webdav-server-a
     set -eu
     printf "webdav-closed-a\n" | cmp - "$FILES/closed-a.txt"
     printf "webdav-closed-b\n" | cmp - "$FILES/closed-b.txt"
-    # A directory listing fails on EIO/transport errors, so an absent open.txt
-    # here is a real ENOENT rather than a masked lookup failure.
-    if ls -1A "$FILES" | grep -qx open.txt; then
+    # Capture the listing first: a pipeline would hide `ls` failing with EIO,
+    # because the shell reports the status of grep. A standalone assignment
+    # aborts the check on a broken mount, so absence stays a real ENOENT.
+    entries=$(ls -1A "$FILES")
+    if printf "%s\n" "$entries" | grep -qx open.txt; then
         size=$(wc -c < "$FILES/open.txt")
         if [ "$size" -eq 0 ]; then
             echo "open-outcome: empty"

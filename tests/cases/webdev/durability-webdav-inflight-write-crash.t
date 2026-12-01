@@ -35,7 +35,7 @@ export PREFIX FILES PROXY_LOG SEED
 held_put_recorded() {
     grep -s '"action":"hold"' "$PROXY_LOG" \
         | grep -s '"fault":"inflight-put"' \
-        | grep -qs 'inflight[.]bin'
+        | grep -qs '/uploads/.*/complete'
 }
 
 cleanup() {
@@ -54,10 +54,13 @@ mkdir -p "$FILES"
 printf "%s\n" "$SEED" > "$FILES/inflight.bin"
 wd_wait_remote_content "$PREFIX/inflight.bin" "$SEED"
 
-fault inflight-put blackhole --pattern 'PUT /v1/fs' --count 1000 --hold 120s
+# 12 MiB exceeds DefaultPutBufferBytes, so the adapter commits through the
+# multipart endpoint; hold the completion POST, not a data-plane PUT.
+fault inflight-put blackhole --pattern 'POST /*/uploads/*/complete' --count 1 --hold 120s
 arm inflight-put
 
-async --timeout 180s -- dd if=/dev/zero of="$FILES/inflight.bin" bs=1M count=12
+# fsync so davfs2 does not sit on its post-close upload debounce timer.
+async --timeout 180s -- sh -c 'dd if=/dev/zero of="$FILES/inflight.bin" bs=1M count=12 && fsync "$FILES/inflight.bin"'
 
 # Wait for this run's held PUT: the fault name and the path must appear on the
 # same proxy record, so a stale or unrelated "hold" entry cannot satisfy it.
@@ -79,6 +82,11 @@ wd_mount "$WD_WORK/mount-b.log"
 
 check shell --req 'webdav-inflight-write-not-published' --claim 'webdav-open-write-never-publishes-partial-bytes' -- sh -c '
     set -eu
+    # The fresh mount must serve a listing of the prefix; a broken bridge fails
+    # here (assignment aborts on EIO) instead of falling through to the
+    # server-side oracle, which would then pass for the wrong reason.
+    entries=$(ls -1A "$FILES")
+    echo "mount-listing: $entries"
     # A definitive 404 is the only acceptable absence; a 5xx or a transport error
     # makes d9-http exit non-zero and fails the check instead of reading as
     # "never published".

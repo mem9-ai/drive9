@@ -60,6 +60,8 @@ wd_bounded() {
 wd_umount_once() {
     wd_bounded 10 umount -f "$WD_MP" && return 0
     wd_bounded 10 umount -l "$WD_MP" && return 0
+    wd_bounded 10 fusermount3 -uz "$WD_MP" && return 0
+    wd_bounded 10 fusermount -uz "$WD_MP" && return 0
     wd_bounded 10 diskutil unmount force "$WD_MP" && return 0
     return 0
 }
@@ -73,7 +75,11 @@ wd_detach() {
     fi
     deadline=$(( $(date +%s) + 30 ))
     while :; do
-        [ -e "$WD_MP" ] || { mkdir -p "$WD_MP"; return 0; }
+        # Do not probe with `[ -e ]`: after the daemon is killed, stat on a FUSE
+        # mountpoint fails with ENOTCONN and the test would read as "absent"
+        # before anything is unmounted. rmdir inspects the parent dentry and
+        # answers EBUSY for both a live and an ENOTCONN mountpoint.
+        mkdir -p "$WD_MP" 2>/dev/null || true
         if rmdir "$WD_MP" 2>/dev/null; then
             mkdir -p "$WD_MP"
             return 0
@@ -109,7 +115,8 @@ wd_kill_client() {
 # would remove remote workspace content.
 wd_cleanup() {
     wd_kill_client >/dev/null 2>&1 || true
-    if [ -e "$WD_MP" ] && ! rmdir "$WD_MP" 2>/dev/null; then
+    mkdir -p "$WD_MP" 2>/dev/null || true
+    if ! rmdir "$WD_MP" 2>/dev/null; then
         echo "cleanup: $WD_MP is still attached; leaving $WD_WORK in place" >&2
         return 0
     fi
