@@ -129,11 +129,13 @@ func ExampleClient_filesystemCRUDAndMetadata() {
 
 	_, _ = c.SQL("select path, size_bytes from files limit 10")
 	_, _ = c.Grep("deployment checklist", "/workspace/", 20)
+	_, _ = c.GrepCtx(ctx, "deployment checklist", "/workspace/", 20)
 
 	params := url.Values{}
 	params.Set("name", "*.md")
 	params.Set("tag", "kind=note")
 	_, _ = c.Find("/workspace/", params)
+	_, _ = c.FindCtx(ctx, "/workspace/", params)
 
 	_ = c.Delete("/workspace/a-renamed.txt")
 	_ = c.DeleteCtx(ctx, "/workspace/a-renamed-ctx.txt")
@@ -1062,6 +1064,8 @@ var coveredClientMethods = map[string]bool{
 	"WatchAdminMigrationEvents":                             true,
 	"WriteStreamConditionalWithChecksum":                    true,
 	"WriteStreamConditionalWithChecksumAndPreCompleteCheck": true,
+	"FindCtx":                                               true,
+	"GrepCtx":                                               true,
 }
 
 func TestClientMethodExampleCoverage(t *testing.T) {
