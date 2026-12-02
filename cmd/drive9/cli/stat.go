@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
@@ -85,7 +88,13 @@ func Stat(c *client.Client, args []string) error {
 	if m.Mtime != nil {
 		fmt.Printf("mtime: %s\n", time.Unix(*m.Mtime, 0).UTC().Format(time.RFC3339))
 	}
+	if m.Btime != nil {
+		fmt.Printf("btime: %s\n", time.Unix(*m.Btime, 0).UTC().Format(time.RFC3339))
+	}
 	fmt.Printf("content_type: %s\n", m.ContentType)
+	if m.FileType != "" {
+		fmt.Printf("file_type: %s\n", m.FileType)
+	}
 	if m.ContentLayout != "" {
 		fmt.Printf("content_layout: %s\n", m.ContentLayout)
 	}
@@ -95,6 +104,9 @@ func Stat(c *client.Client, args []string) error {
 	}
 	if m.Degraded {
 		fmt.Printf("degraded: true\n")
+	}
+	if m.Media != nil {
+		printStatMediaMetadata(m.Media)
 	}
 
 	keys := make([]string, 0, len(m.Tags))
@@ -106,4 +118,93 @@ func Stat(c *client.Client, args []string) error {
 		fmt.Printf("tags.%s: %s\n", k, m.Tags[k])
 	}
 	return nil
+}
+
+// printStatMediaMetadata renders the technical metadata a server probes for an
+// image, audio or video file: the container summary on media.* keys, then one
+// line per container track.
+func printStatMediaMetadata(m *client.MediaMetadata) {
+	if m.Container != "" {
+		fmt.Printf("media.container: %s\n", m.Container)
+	}
+	if m.Format != "" {
+		fmt.Printf("media.format: %s\n", m.Format)
+	}
+	if m.DurationSeconds != nil {
+		fmt.Printf("media.duration_seconds: %s\n", formatMediaNumber(*m.DurationSeconds))
+	}
+	if m.StartSeconds != nil {
+		fmt.Printf("media.start_seconds: %s\n", formatMediaNumber(*m.StartSeconds))
+	}
+	if m.EndSeconds != nil {
+		fmt.Printf("media.end_seconds: %s\n", formatMediaNumber(*m.EndSeconds))
+	}
+	if m.Resolution != "" {
+		fmt.Printf("media.resolution: %s\n", m.Resolution)
+	}
+	if m.AspectRatio != "" {
+		fmt.Printf("media.aspect_ratio: %s\n", m.AspectRatio)
+	}
+	if m.FrameRate != nil {
+		fmt.Printf("media.frame_rate: %s\n", formatMediaNumber(*m.FrameRate))
+	}
+	if m.BitRate != nil {
+		fmt.Printf("media.bit_rate: %d\n", *m.BitRate)
+	}
+	if m.HasVideo {
+		fmt.Printf("media.has_video: true\n")
+	}
+	if m.HasAudio {
+		fmt.Printf("media.has_audio: true\n")
+	}
+	for _, stream := range m.Streams {
+		fmt.Printf("media.stream[%d]: %s\n", stream.Index, formatMediaStream(stream))
+	}
+}
+
+// formatMediaStream renders one track as space-separated key=value pairs,
+// omitting what the container did not report.
+func formatMediaStream(stream client.MediaStream) string {
+	parts := []string{"type=" + stream.Type}
+	addString := func(key, value string) {
+		if value != "" {
+			parts = append(parts, key+"="+value)
+		}
+	}
+	addNumber := func(key string, value *float64) {
+		if value != nil {
+			parts = append(parts, key+"="+formatMediaNumber(*value))
+		}
+	}
+	addInt := func(key string, value *int) {
+		if value != nil {
+			parts = append(parts, key+"="+strconv.Itoa(*value))
+		}
+	}
+	addInt64 := func(key string, value *int64) {
+		if value != nil {
+			parts = append(parts, key+"="+strconv.FormatInt(*value, 10))
+		}
+	}
+	addString("codec", stream.Codec)
+	addString("profile", stream.Profile)
+	addString("language", stream.Language)
+	addString("resolution", stream.Resolution)
+	addString("aspect_ratio", stream.AspectRatio)
+	addNumber("frame_rate", stream.FrameRate)
+	addInt("sample_rate", stream.SampleRate)
+	addInt("channels", stream.Channels)
+	addInt64("bit_rate", stream.BitRate)
+	addNumber("duration_seconds", stream.DurationSeconds)
+	addNumber("start_seconds", stream.StartSeconds)
+	addNumber("end_seconds", stream.EndSeconds)
+	addInt64("frames", stream.Frames)
+	return strings.Join(parts, " ")
+}
+
+// formatMediaNumber keeps a probed float readable: frame rates arrive as exact
+// ratios (29.97002997002997), and three decimals is more precision than any of
+// these fields is measured to.
+func formatMediaNumber(v float64) string {
+	return strconv.FormatFloat(math.Round(v*1000)/1000, 'f', -1, 64)
 }

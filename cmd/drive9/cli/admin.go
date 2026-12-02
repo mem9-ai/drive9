@@ -61,6 +61,8 @@ func adminTenant(args []string) error {
 		return adminTenantObjectNamespace(args[1:])
 	case "logs":
 		return adminTenantLogs(args[1:])
+	case "events":
+		return adminTenantEvents(args[1:])
 	case "pool":
 		return adminTenantPool(args[1:])
 	default:
@@ -691,6 +693,7 @@ commands:
   tenant embedding-config <get|set>  get or replace embedding config
   tenant object-namespace <get|set|clear>  bind a customer object prefix id
   tenant logs --tenant-id ID        query one tenant's logs
+  tenant events --tenant-id ID      read one filesystem's change event log
   object-backend <add|get|ls|update|rm>  org object-store credentials
   migration <command> [flags]       cross-cloud tenant migration operations
   pool <command> [flags]            manage the tenant pool
@@ -750,16 +753,23 @@ commands:
   embedding-config <get|set>       get or replace embedding config
   object-namespace <get|set|clear> bind customer object prefix id
   logs --tenant-id ID              query one tenant's logs
+  events --tenant-id ID            read one filesystem's change event log
 
 flags:
   --server URL                     server URL (default: active context server)
   --region-code CODE               TiDBCloud Mode region code; ignored when --server is set
-  --tenant-id ID                   drive9 tenant id for get/delete/set-quota/extract-config/embedding-config/object-namespace/logs
+  --tenant-id ID                   drive9 tenant id for get/delete/set-quota/extract-config/embedding-config/object-namespace/logs/events
   --tidbcloud-public-key KEY       TiDB Cloud public key
   --tidbcloud-private-key KEY      TiDB Cloud private key
   --keyword TEXT                   logs: only lines containing this text
   --time-range DURATION            logs: lookback window such as 20m (default 5m, max 30m)
-  --limit N                        logs: maximum entries (default 100, max 1000)
+  --limit N                        logs: maximum entries (default 100, max 1000); events: page size (default 50, max 200)
+  --type EVENT                     events: repeatable or comma-joined event type
+  --status STATUS                  events: started, succeeded, failed, cancelled, skipped
+  --author AUTHOR                  events: exact recorded author, e.g. user@example.com
+  --author-contains TEXT           events: case-insensitive substring of the author
+  --before-id ID                   events: read the page older than this event id
+  --all                            events: follow next_before_id and print the whole log
   --max-storage-size Mi            set-quota: max confirmed+reserved storage size in Mi
   --max-file-size Mi               set-quota: max single file size in Mi
   --max-file-count N               set-quota: max confirmed file count; 0 means unlimited

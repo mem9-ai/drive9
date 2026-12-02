@@ -185,3 +185,157 @@ func TestStatRejectsUnsupportedOutputFormat(t *testing.T) {
 		t.Fatalf("error = %q, want output format rejection", err)
 	}
 }
+
+// statMediaPayload is the stat metadata a media-probing server returns for a
+// video file: a coarse file type plus the ffprobe-derived media object.
+const statMediaPayload = `{
+	"size": 4096,
+	"isdir": false,
+	"revision": 2,
+	"mtime": 1700000000,
+	"btime": 1690000000,
+	"content_type": "video/mp4",
+	"file_type": "video",
+	"semantic_text": "",
+	"media": {
+		"file_type": "video",
+		"container": "mov,mp4,m4a,3gp,3g2,mj2",
+		"format": "QuickTime / MOV",
+		"duration_seconds": 2.5,
+		"start_seconds": 0,
+		"end_seconds": 2.5,
+		"width": 320,
+		"height": 240,
+		"resolution": "320x240",
+		"aspect_ratio": "4:3",
+		"frame_rate": 29.97002997002997,
+		"bit_rate": 128000,
+		"has_video": true,
+		"has_audio": true,
+		"streams": [
+			{"index": 0, "type": "video", "codec": "h264", "profile": "Main", "width": 320, "height": 240, "resolution": "320x240", "aspect_ratio": "4:3", "frame_rate": 29.97002997002997, "bit_rate": 100000},
+			{"index": 1, "type": "audio", "codec": "aac", "language": "eng", "sample_rate": 44100, "channels": 2}
+		]
+	},
+	"tags": {}
+}`
+
+func TestStatPrintsMediaMetadata(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/fs/clip.mp4" || !r.URL.Query().Has("stat") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(statMediaPayload))
+	}))
+	defer srv.Close()
+
+	out, err := captureStdoutE(t, func() error { return Stat(client.New(srv.URL, ""), []string{":/clip.mp4"}) })
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	for _, want := range []string{
+		"file_type: video\n",
+		"btime: 2023-07-22T04:26:40Z\n",
+		"media.container: mov,mp4,m4a,3gp,3g2,mj2\n",
+		"media.format: QuickTime / MOV\n",
+		"media.duration_seconds: 2.5\n",
+		"media.start_seconds: 0\n",
+		"media.end_seconds: 2.5\n",
+		"media.resolution: 320x240\n",
+		"media.aspect_ratio: 4:3\n",
+		"media.frame_rate: 29.97\n",
+		"media.bit_rate: 128000\n",
+		"media.has_video: true\n",
+		"media.has_audio: true\n",
+		"media.stream[0]: type=video codec=h264 profile=Main resolution=320x240 aspect_ratio=4:3 frame_rate=29.97 bit_rate=100000\n",
+		"media.stream[1]: type=audio codec=aac language=eng sample_rate=44100 channels=2\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestStatJSONIncludesMediaMetadata(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/fs/clip.mp4" || !r.URL.Query().Has("stat") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(statMediaPayload))
+	}))
+	defer srv.Close()
+
+	out, err := captureStdoutE(t, func() error { return Stat(client.New(srv.URL, ""), []string{"-o", "json", "/clip.mp4"}) })
+	if err != nil {
+		t.Fatalf("Stat(-o json): %v", err)
+	}
+	var got client.StatMetadataResult
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("json.Unmarshal output: %v\noutput=%q", err, out)
+	}
+	if got.FileType != client.FileTypeVideo {
+		t.Fatalf("file_type = %q, want video", got.FileType)
+	}
+	if got.Btime == nil || *got.Btime != 1690000000 {
+		t.Fatalf("btime = %v", got.Btime)
+	}
+	if got.Media == nil {
+		t.Fatalf("media metadata missing: %+v", got)
+	}
+	if got.Media.Container != "mov,mp4,m4a,3gp,3g2,mj2" || got.Media.Width == nil || *got.Media.Width != 320 {
+		t.Fatalf("media = %+v", got.Media)
+	}
+	if got.Media.DurationSeconds == nil || *got.Media.DurationSeconds != 2.5 {
+		t.Fatalf("duration = %v", got.Media.DurationSeconds)
+	}
+	if len(got.Media.Streams) != 2 {
+		t.Fatalf("streams = %+v", got.Media.Streams)
+	}
+	audio := got.Media.Streams[1]
+	if audio.Type != "audio" || audio.Codec != "aac" || audio.SampleRate == nil || *audio.SampleRate != 44100 || audio.Channels == nil || *audio.Channels != 2 {
+		t.Fatalf("audio stream = %+v", audio)
+	}
+}
+
+func TestStatOmitsMediaForNonMediaFile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/fs/note.txt" || !r.URL.Query().Has("stat") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"size":3,"isdir":false,"revision":1,"content_type":"text/plain","file_type":"document","semantic_text":"hi","tags":{}}`))
+	}))
+	defer srv.Close()
+
+	out, err := captureStdoutE(t, func() error { return Stat(client.New(srv.URL, ""), []string{":/note.txt"}) })
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if !strings.Contains(out, "file_type: document\n") {
+		t.Fatalf("output missing file_type: %q", out)
+	}
+	if strings.Contains(out, "media.") {
+		t.Fatalf("non-media file reported media metadata: %q", out)
+	}
+}
+
+func TestStatKeepsLegacyOutputWithoutFileType(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"size":3,"isdir":false,"revision":1,"content_type":"text/plain","semantic_text":"hi","tags":{}}`))
+	}))
+	defer srv.Close()
+
+	out, err := captureStdoutE(t, func() error { return Stat(client.New(srv.URL, ""), []string{":/note.txt"}) })
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if strings.Contains(out, "file_type:") || strings.Contains(out, "btime:") || strings.Contains(out, "media.") {
+		t.Fatalf("server without classification fields produced them anyway: %q", out)
+	}
+}

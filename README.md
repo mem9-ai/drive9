@@ -98,6 +98,14 @@ drive9 token issue agent-17 \
   --allow /repo/tests:read,list,search
 ```
 
+Rotate a credential without breaking a process that still holds the old one: the
+superseded token keeps working until the grace window closes (24h at most), and
+the local context is updated with the replacement.
+
+```bash
+drive9 token refresh agent-17 --grace 1h
+```
+
 Expected behavior under that token:
 
 ```bash

@@ -445,6 +445,17 @@ type StatMetadataResult struct {
 	Description   string            `json:"description"`
 	Tags          map[string]string `json:"tags"`
 	Degraded      bool              `json:"degraded,omitempty"`
+
+	// Btime is the dentry birth time in Unix seconds. Unlike Mtime it never
+	// changes after creation. Absent on servers that do not record it.
+	Btime *int64 `json:"btime,omitempty"`
+	// FileType is the coarse kind of the file (image, audio, video, document,
+	// archive, other). Empty on servers that do not classify files.
+	FileType FileType `json:"file_type,omitempty"`
+	// Media is the technical metadata the server probes for image, audio and
+	// video files. It is absent for other files, when the probe fails, and on
+	// servers without media probing.
+	Media *MediaMetadata `json:"media,omitempty"`
 }
 
 var errStatMetadataCompatFallback = errors.New("stat metadata fallback to legacy HEAD")
