@@ -32,6 +32,12 @@ func ExampleClient_constructionStatusAndRawRequests() {
 	_ = c.BaseURL()
 	_ = c.APIKey()
 
+	// A one-shot command opts into the bounded pacing retry: an idempotent
+	// request the server refused with 429 (or a 503 that states Retry-After) is
+	// retried after the advertised delay, while writes never are. The SDK default
+	// stays off so a caller (a FUSE mount, say) keeps deciding for itself.
+	c.EnablePacingRetry()
+
 	c.Warm(ctx)
 	_ = c.MaxUploadBytes(ctx)
 	_ = c.SmallFileThreshold(ctx)
@@ -932,6 +938,7 @@ var coveredClientMethods = map[string]bool{
 	"Grep":                                   true,
 	"Hardlink":                               true,
 	"HardlinkCtx":                            true,
+	"EnablePacingRetry":                      true,
 	"IssueScopedToken":                       true,
 	"IssueVaultGrant":                        true,
 	"IssueVaultToken":                        true,

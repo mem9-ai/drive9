@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -445,9 +444,12 @@ func runtimeHTTPStartError(resp *http.Response) error {
 		return runtimeUnknown("", err)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
+		// A zero Retry-After keeps the historical five-second default: the
+		// runtime's start is not idempotent, so it waits longer rather than
+		// retrying immediately.
 		retry := 5 * time.Second
-		if seconds, parseErr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); parseErr == nil && seconds > 0 {
-			retry = time.Duration(seconds) * time.Second
+		if delay := RetryAfterOf(err); delay > 0 {
+			retry = delay
 		}
 		return &RuntimeBusyError{Message: err.Error(), RetryAfter: retry}
 	}
@@ -561,19 +563,25 @@ func readBoundedRuntimeLine(reader *bufio.Reader) ([]byte, bool, error) {
 func readRuntimeHTTPError(resp *http.Response) error {
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRuntimeFrameBytes+1))
 	if readErr != nil {
-		return readErr
+		// The body failing to read must not hide the status or the pacing
+		// contract: a 429 that says Retry-After: 30 is still a 30s refusal, and
+		// the caller retries on that number.
+		return attachPacingHeaders(&StatusError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("HTTP %d (body read error: %v)", resp.StatusCode, readErr),
+		}, resp.Header)
 	}
 	if len(body) > maxRuntimeFrameBytes {
-		return &StatusError{StatusCode: resp.StatusCode, Message: "error response exceeds size limit"}
+		return attachPacingHeaders(&StatusError{StatusCode: resp.StatusCode, Message: "error response exceeds size limit"}, resp.Header)
 	}
 	var result struct {
 		Error string `json:"error"`
 		Code  string `json:"code"`
 	}
 	if json.Unmarshal(body, &result) == nil && result.Error != "" {
-		return &StatusError{StatusCode: resp.StatusCode, Message: result.Error, Code: result.Code}
+		return attachPacingHeaders(&StatusError{StatusCode: resp.StatusCode, Message: result.Error, Code: result.Code}, resp.Header)
 	}
-	return &StatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+	return attachPacingHeaders(&StatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("HTTP %d", resp.StatusCode)}, resp.Header)
 }
 
 func requireJSONEOF(decoder *json.Decoder) error {

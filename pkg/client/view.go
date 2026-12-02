@@ -84,6 +84,9 @@ func (c *Client) cloneShallow() *Client {
 		httpClient:            c.httpClient,
 		smallFileThreshold:    c.smallFileThreshold,
 		multipartAbortTimeout: c.multipartAbortTimeout,
+		// A view-bound client issues the same data-plane reads against the same
+		// budgets, so an opt-in must survive the clone.
+		pacingRetryAttempts: c.pacingRetryAttempts,
 	}
 	if maxB := c.statusMax.Load(); maxB > 0 {
 		cp.statusMax.Store(maxB)

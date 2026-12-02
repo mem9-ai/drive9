@@ -644,7 +644,7 @@ func optionalVaultManagementClientFromEnv() (*client.Client, bool) {
 	if r.Kind != CredentialOwner {
 		return nil, false
 	}
-	return client.New(r.Server, r.APIKey), true
+	return newPacingClient(r.Server, r.APIKey), true
 }
 
 func newVaultManagementClientFromEnv() (*client.Client, error) {
@@ -665,9 +665,9 @@ func newVaultReadClientFromEnv() (*client.Client, bool, error) {
 	r := ResolveCredentials()
 	switch r.Kind {
 	case CredentialDelegated:
-		return client.New(r.Server, r.Token), false, nil
+		return newPacingClient(r.Server, r.Token), false, nil
 	case CredentialOwner:
-		return client.New(r.Server, r.APIKey), true, nil
+		return newPacingClient(r.Server, r.APIKey), true, nil
 	default:
 		return nil, false, fmt.Errorf("no credential available; set %s (delegated) or %s (owner)", EnvVaultToken, EnvAPIKey)
 	}

@@ -510,9 +510,9 @@ func (c *Client) createTransactionLayer(ctx context.Context, req LayerCreateRequ
 		if resp.StatusCode >= 400 {
 			body, readErr := readBoundedControlBody(resp.Body)
 			if readErr != nil {
-				return nil, &StatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("HTTP %d (body read error: %v)", resp.StatusCode, readErr)}
+				return nil, attachPacingHeaders(&StatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("HTTP %d (body read error: %v)", resp.StatusCode, readErr)}, resp.Header)
 			}
-			return nil, statusErrorFromBytes(resp.StatusCode, body)
+			return nil, statusErrorFromBytes(resp.StatusCode, resp.Header, body)
 		}
 		return nil, fmt.Errorf("create layer: unexpected HTTP status %d", resp.StatusCode)
 	}
@@ -582,7 +582,7 @@ func (c *Client) mergeTransactionLayer(ctx context.Context, layerID string) erro
 
 	if readErr != nil {
 		if isUnconditionalPreCommitStatus(resp.StatusCode) {
-			se := &StatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("HTTP %d (body read error: %v)", resp.StatusCode, readErr)}
+			se := attachPacingHeaders(&StatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("HTTP %d (body read error: %v)", resp.StatusCode, readErr)}, resp.Header)
 			return joinCleanupError(se, layerID, c.runCleanupTransactionLayer(layerID))
 		}
 		return &TransactionOutcomeUnknownError{
@@ -598,7 +598,7 @@ func (c *Client) mergeTransactionLayer(ctx context.Context, layerID string) erro
 		}
 	}
 
-	se := statusErrorFromBytes(resp.StatusCode, body)
+	se := statusErrorFromBytes(resp.StatusCode, resp.Header, body)
 	if isDefiniteMergeAbort(resp.StatusCode, se.Code) {
 		return joinCleanupError(se, layerID, c.runCleanupTransactionLayer(layerID))
 	}
@@ -686,7 +686,7 @@ func (c *Client) cleanupTransactionLayer(ctx context.Context, layerID string) er
 	if resp.StatusCode < 400 {
 		return fmt.Errorf("delete layer %s: unexpected HTTP status %d", layerID, resp.StatusCode)
 	}
-	se := statusErrorFromBytes(resp.StatusCode, body)
+	se := statusErrorFromBytes(resp.StatusCode, resp.Header, body)
 	if resp.StatusCode == http.StatusNotFound && se.Code == viewprotocol.CodeLayerNotFound {
 		return nil
 	}
@@ -727,9 +727,13 @@ func decodeSingleJSONBytes(raw []byte, dst any) error {
 	return requireJSONEOF(dec)
 }
 
-func statusErrorFromBytes(statusCode int, raw []byte) *StatusError {
+// statusErrorFromBytes builds the typed error for a layer-control response whose
+// body was already read. The headers travel with it so the pacing contract is
+// available on this path too, not only on readError's.
+func statusErrorFromBytes(statusCode int, header http.Header, raw []byte) *StatusError {
 	err := readError(&http.Response{
 		StatusCode: statusCode,
+		Header:     header,
 		Body:       io.NopCloser(bytes.NewReader(raw)),
 	})
 	var se *StatusError

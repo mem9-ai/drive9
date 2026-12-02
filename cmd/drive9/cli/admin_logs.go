@@ -31,7 +31,7 @@ func adminTenantLogs(args []string) error {
 		}
 		return err
 	}
-	out, err := client.New(server, "").AdminGetTenantLogs(context.Background(), req)
+	out, err := newPacingClient(server, "").AdminGetTenantLogs(context.Background(), req)
 	if err != nil {
 		return quotaAPIError("query tenant logs", err)
 	}
