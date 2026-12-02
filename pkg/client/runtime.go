@@ -563,7 +563,13 @@ func readBoundedRuntimeLine(reader *bufio.Reader) ([]byte, bool, error) {
 func readRuntimeHTTPError(resp *http.Response) error {
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRuntimeFrameBytes+1))
 	if readErr != nil {
-		return readErr
+		// The body failing to read must not hide the status or the pacing
+		// contract: a 429 that says Retry-After: 30 is still a 30s refusal, and
+		// the caller retries on that number.
+		return attachPacingHeaders(&StatusError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("HTTP %d (body read error: %v)", resp.StatusCode, readErr),
+		}, resp.Header)
 	}
 	if len(body) > maxRuntimeFrameBytes {
 		return attachPacingHeaders(&StatusError{StatusCode: resp.StatusCode, Message: "error response exceeds size limit"}, resp.Header)
