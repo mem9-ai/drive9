@@ -1,7 +1,35 @@
 # LayerFS CoW Fork
 
 Date: 2026-08-13
-Status: Canonical
+Status: Historical — superseded by LayerFS v36 (see the note below)
+
+> **Historical document.** This is the pre-v36 LayerFS CoW-fork design. LayerFS v36
+> (`2ebfe4120`, 2026-11-29) replaced the `fs_layer_entries` / `origin_seq` chain /
+> checkpoint–commit–rollback / `still_pins` model described below: `fork` now
+> copies the bounded parent upper rows into the child's own `layer_id` partition,
+> each layer pins main at creation via `snap_gen`, and a 3-way `merge` replaces
+> `commit`. **Do not use the body below as the current contract.**
+>
+> **v36 read/isolation summary.** `POST /v1/layers` allocates `snap_gen = S` and
+> advances main `open_gen` to `S+1`; every later main write stamps
+> `born_gen = open_gen`. A view resolves a main path when the live row or an
+> `fs_undo_*` pre-image is active at `S` (`born_gen <= S < dead_gen`); otherwise
+> the main fallback misses. `POST /v1/layers/{ref}/fork` **inherits the parent's
+> `snap_gen`**. On the main-fallback path (overlay miss, no masking
+> whiteout/opaque ancestor):
+> - a main path **created after** the layer is **404** in every view pinned to
+>   that older `snap_gen` (the parent, the child and their forks); a **root layer
+>   created afterwards**, and a fork of that newer root, do see it;
+> - a main path that **existed at layer creation** keeps its creation-time content
+>   even if main later overwrites, deletes or re-creates it;
+> - an overlay entry or whiteout still wins first: whiteout → 404, upper entry →
+>   the upper content.
+>
+> Current contract lives in `tidbcloud/fs`:
+> [layerfs-architecture.md](https://github.com/tidbcloud/fs/blob/main/docs/specs/layerfs-architecture.md) §5.1/§5.2 and
+> [layerfs-view-api.md](https://github.com/tidbcloud/fs/blob/main/docs/specs/layerfs-view-api.md) §2/§3.
+> Regression: `pkg/server/layer_v36_view_snapshot_test.go` there plus the
+> `layer-fs` smoke case in this repo.
 
 This specification adds **zero-copy layer fork** and **server-side chain reads** to Drive9 LayerFS. Product surface stays **layer** (`fs layer`, `/v1/layers`, `mount --layer`). Checkpoint, commit, and rollback keep their V1 names and meanings.
 
