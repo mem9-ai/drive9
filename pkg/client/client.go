@@ -1564,8 +1564,8 @@ const maxDeleteSuccessDrainTime = time.Second
 func removeAllRetryDelay(retryAfter string, backoff time.Duration) time.Duration {
 	// Honoring 0 as an immediate retry is intentional: the server explicitly
 	// dictates the delay, and the loop is bounded to 1 + removeAllMaxRetries
-	// requests. parseRetryAfter already rejects an absurd header, and the value
-	// is clamped again here to this loop's own ceiling.
+	// requests. parseRetryAfter already bounds an absurd header, and the value is
+	// clamped again here to this loop's own ceiling.
 	if delay, ok := parseRetryAfter(retryAfter); ok {
 		if delay > removeAllMaxRetryDelay {
 			delay = removeAllMaxRetryDelay

@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -34,10 +33,6 @@ const (
 	// remaining deadline: waiting is pointless if the request would time out
 	// before it is sent again.
 	admissionRetryDeadlineSlack = 100 * time.Millisecond
-	// maxPacingRetryDrainBytes bounds what a retried refusal body may cost to
-	// drain. Draining keeps the connection reusable; the cap keeps a large
-	// error body from being read for no reason.
-	maxPacingRetryDrainBytes = 4 << 10
 	// maxRetryAfterSeconds clamps an absurd header before the Duration
 	// multiplication can overflow. A day is already far beyond any window this
 	// client honors, and each caller clamps again to its own ceiling.
@@ -103,10 +98,10 @@ func (c *Client) sendWithRetry(req *http.Request, hc *http.Client) (*http.Respon
 		if !ok || retryWouldOutlastDeadline(req.Context(), delay) {
 			return resp, nil
 		}
-		// The refusal is being replaced by a retry: drain (bounded) and close so
-		// the connection can be reused, then wait out the advertised window
-		// unless the caller gives up first.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxPacingRetryDrainBytes))
+		// The refusal is being replaced by a retry, so its body is dropped
+		// unread: draining it would keep the connection reusable, but a body that
+		// stalls mid-read would also stall the retry, and this client has no
+		// overall body timeout. Losing one connection is the cheaper mistake.
 		_ = resp.Body.Close()
 		timer := time.NewTimer(delay)
 		select {
