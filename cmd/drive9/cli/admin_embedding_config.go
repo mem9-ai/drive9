@@ -161,14 +161,8 @@ func parseAdminTenantEmbeddingConfigFlags(args []string, usage string, allowConf
 	return flags, nil
 }
 
-func (f adminTenantEmbeddingConfigFlags) requestIdentity() (client.QuotaRequest, error) {
-	publicKey, privateKey := adminTiDBCloudKeys(f.publicKeyFlag, f.privateKeyFlag)
-	return quotaRequest(f.tenantID, publicKey, privateKey)
-}
-
-func (f adminTenantEmbeddingConfigFlags) server() (string, error) {
-	r := ResolveCredentials()
-	return quotaServer(f.serverFlag, f.regionCodeFlag, r.Server, true)
+func (f adminTenantEmbeddingConfigFlags) target() (adminTenantTarget, error) {
+	return resolveAdminTenantTarget(f.serverFlag, f.regionCodeFlag, f.tenantID, f.publicKeyFlag, f.privateKeyFlag)
 }
 
 func adminTenantEmbeddingConfigGet(args []string) error {
@@ -179,17 +173,17 @@ func adminTenantEmbeddingConfigGet(args []string) error {
 		}
 		return err
 	}
-	server, err := flags.server()
+	target, err := flags.target()
 	if err != nil {
 		return err
 	}
-	identity, err := flags.requestIdentity()
-	if err != nil {
-		return err
-	}
-	out, err := client.New(server, "").AdminGetTenantEmbeddingConfig(
+	out, err := client.New(target.Server, "").AdminGetTenantEmbeddingConfig(
 		context.Background(),
-		client.AdminTenantEmbeddingConfigGetRequest(identity),
+		client.AdminTenantEmbeddingConfigGetRequest{
+			TenantID:   target.TenantID,
+			PublicKey:  target.PublicKey,
+			PrivateKey: target.PrivateKey,
+		},
 	)
 	if err != nil {
 		return quotaAPIError("get tenant embedding config", err)
@@ -205,16 +199,12 @@ func adminTenantEmbeddingConfigSet(args []string) error {
 		}
 		return err
 	}
-	server, err := flags.server()
+	target, err := flags.target()
 	if err != nil {
 		return err
 	}
-	identity, err := flags.requestIdentity()
-	if err != nil {
-		return err
-	}
-	out, err := client.New(server, "").AdminSetTenantEmbeddingConfig(context.Background(), client.AdminTenantEmbeddingConfigSetRequest{
-		TenantID: identity.TenantID, PublicKey: identity.PublicKey, PrivateKey: identity.PrivateKey,
+	out, err := client.New(target.Server, "").AdminSetTenantEmbeddingConfig(context.Background(), client.AdminTenantEmbeddingConfigSetRequest{
+		TenantID: target.TenantID, PublicKey: target.PublicKey, PrivateKey: target.PrivateKey,
 		Enabled: *flags.enabled, APIBase: flags.apiBase, APIKey: flags.apiKey, Model: flags.model,
 	})
 	if err != nil {

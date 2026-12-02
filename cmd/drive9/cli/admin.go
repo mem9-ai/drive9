@@ -176,18 +176,13 @@ func adminTenantCreate(args []string) error {
 	if err := rejectEmptyFlag("tidbcloud-private-key", strings.TrimSpace(privateKeyFlag), privateKeyGiven); err != nil {
 		return err
 	}
-	r := ResolveCredentials()
-	publicKey, privateKey := adminTiDBCloudKeys(publicKeyFlag, privateKeyFlag)
-	server, err := quotaServer(serverFlag, regionCodeFlag, r.Server, true)
+	controlPlane, err := resolveAdminControlPlane(serverFlag, regionCodeFlag, publicKeyFlag, privateKeyFlag)
 	if err != nil {
 		return err
 	}
-	if _, err := quotaRequest("admin", publicKey, privateKey); err != nil {
-		return err
-	}
-	out, err := client.New(server, "").AdminCreateTenant(context.Background(), client.AdminTenantCreateRequest{
-		PublicKey:              publicKey,
-		PrivateKey:             privateKey,
+	out, err := client.New(controlPlane.Server, "").AdminCreateTenant(context.Background(), client.AdminTenantCreateRequest{
+		PublicKey:              controlPlane.PublicKey,
+		PrivateKey:             controlPlane.PrivateKey,
 		MaxStorageSize:         maxStorageSize,
 		MaxFileSize:            maxFileSize,
 		MaxFileCount:           maxFileCount,
@@ -290,22 +285,17 @@ func adminTenantList(args []string, includeQuotaDefault bool) error {
 	if err := rejectEmptyFlag("tidbcloud-private-key", strings.TrimSpace(privateKeyFlag), privateKeyGiven); err != nil {
 		return err
 	}
-	r := ResolveCredentials()
-	publicKey, privateKey := adminTiDBCloudKeys(publicKeyFlag, privateKeyFlag)
-	server, err := quotaServer(serverFlag, regionCodeFlag, r.Server, true)
+	controlPlane, err := resolveAdminControlPlane(serverFlag, regionCodeFlag, publicKeyFlag, privateKeyFlag)
 	if err != nil {
-		return err
-	}
-	if _, err := quotaRequest("admin", publicKey, privateKey); err != nil {
 		return err
 	}
 	requestQuota := includeQuota
 	if !asJSON {
 		requestQuota = true
 	}
-	out, err := client.New(server, "").AdminListTenants(context.Background(), client.AdminTenantListRequest{
-		PublicKey:    publicKey,
-		PrivateKey:   privateKey,
+	out, err := client.New(controlPlane.Server, "").AdminListTenants(context.Background(), client.AdminTenantListRequest{
+		PublicKey:    controlPlane.PublicKey,
+		PrivateKey:   controlPlane.PrivateKey,
 		PageSize:     pageSize,
 		Page:         page,
 		IncludeQuota: requestQuota,
@@ -565,16 +555,12 @@ func parseAdminTenantPoolCommand(args []string, usage string, allowPoolSize bool
 	if err := rejectEmptyFlag("tidbcloud-private-key", strings.TrimSpace(privateKeyFlag), privateKeyGiven); err != nil {
 		return req, "", false, err
 	}
-	r := ResolveCredentials()
-	server, err = quotaServer(serverFlag, regionCodeFlag, r.Server, true)
+	controlPlane, err := resolveAdminControlPlane(serverFlag, regionCodeFlag, publicKeyFlag, privateKeyFlag)
 	if err != nil {
 		return req, "", false, err
 	}
-	req.PublicKey, req.PrivateKey = adminTiDBCloudKeys(publicKeyFlag, privateKeyFlag)
-	if strings.TrimSpace(req.PublicKey) == "" || strings.TrimSpace(req.PrivateKey) == "" {
-		return req, "", false, fmt.Errorf("TiDB Cloud credentials are required; pass --tidbcloud-public-key and --tidbcloud-private-key or set %s/%s", EnvTiDBCloudPublicKey, EnvTiDBCloudPrivateKey)
-	}
-	return req, server, asJSON, nil
+	req.PublicKey, req.PrivateKey = controlPlane.PublicKey, controlPlane.PrivateKey
+	return req, controlPlane.Server, asJSON, nil
 }
 
 func parseAdminTenantIDCommand(args []string, usage string) (tenantID, server, publicKey, privateKey string, asJSON bool, err error) {
@@ -648,17 +634,11 @@ func parseAdminTenantIDCommand(args []string, usage string) (tenantID, server, p
 	if err := rejectEmptyFlag("tidbcloud-private-key", strings.TrimSpace(privateKeyFlag), privateKeyGiven); err != nil {
 		return "", "", "", "", false, err
 	}
-	r := ResolveCredentials()
-	server, err = quotaServer(serverFlag, regionCodeFlag, r.Server, true)
+	target, err := resolveAdminTenantTarget(serverFlag, regionCodeFlag, tenantID, publicKeyFlag, privateKeyFlag)
 	if err != nil {
 		return "", "", "", "", false, err
 	}
-	publicKey, privateKey = adminTiDBCloudKeys(publicKeyFlag, privateKeyFlag)
-	req, err := quotaRequest(strings.TrimSpace(tenantID), publicKey, privateKey)
-	if err != nil {
-		return "", "", "", "", false, err
-	}
-	return req.TenantID, server, req.PublicKey, req.PrivateKey, asJSON, nil
+	return target.TenantID, target.Server, target.PublicKey, target.PrivateKey, asJSON, nil
 }
 
 func adminTiDBCloudKeys(publicKeyFlag, privateKeyFlag string) (string, string) {

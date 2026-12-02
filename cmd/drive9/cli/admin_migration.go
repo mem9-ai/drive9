@@ -147,20 +147,15 @@ func parseAdminMigrationCommon(args []string) (adminMigrationCommon, []string, e
 }
 
 func (c adminMigrationCommon) target() (string, client.AdminMigrationCredentials, error) {
-	r := ResolveCredentials()
-	publicKey, privateKey := adminTiDBCloudKeys(c.publicKey, c.privateKey)
-	if publicKey == "" || privateKey == "" {
-		return "", client.AdminMigrationCredentials{}, fmt.Errorf("TiDB Cloud credentials are required; pass --tidbcloud-public-key and --tidbcloud-private-key or set %s/%s", EnvTiDBCloudPublicKey, EnvTiDBCloudPrivateKey)
-	}
-	server, err := quotaServer(c.server, c.regionCode, r.Server, true)
+	controlPlane, err := resolveAdminControlPlane(c.server, c.regionCode, c.publicKey, c.privateKey)
 	if err != nil {
 		return "", client.AdminMigrationCredentials{}, err
 	}
-	server = strings.TrimSpace(server)
+	server := strings.TrimSpace(controlPlane.Server)
 	if server == "" {
 		return "", client.AdminMigrationCredentials{}, fmt.Errorf("server URL is required; pass --server or set %s", EnvServer)
 	}
-	return server, client.AdminMigrationCredentials{PublicKey: publicKey, PrivateKey: privateKey}, nil
+	return server, client.AdminMigrationCredentials{PublicKey: controlPlane.PublicKey, PrivateKey: controlPlane.PrivateKey}, nil
 }
 
 func isMigrationHelpArg(arg string) bool {
