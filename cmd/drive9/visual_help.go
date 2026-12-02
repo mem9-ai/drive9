@@ -955,6 +955,22 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 			},
 		},
 		{
+			Name:    "mcp",
+			Args:    "[--context NAME] [--root DIR] [--read-only] [--max-read-bytes N]",
+			Summary: "run a stdio Model Context Protocol (MCP) server for AI agents",
+			Badge:   "STDIO",
+			Flags: []visualHelpFlag{
+				{Name: "--context NAME", Desc: "use a named owner or fs_scoped context"},
+				{Name: "--root DIR", Desc: "scope all MCP file operations under a directory prefix"},
+				{Name: "--read-only", Desc: "expose only read-only tools (ls, stat, read, grep, find)"},
+				{Name: "--max-read-bytes N", Desc: "default byte cap for drive9_read (default 262144)"},
+			},
+			Examples: []visualHelpExample{
+				{Command: "drive9 mcp", Desc: "start stdio MCP server on active context"},
+				{Command: "drive9 mcp --root /workspace --read-only", Desc: "read-only MCP server scoped to /workspace"},
+			},
+		},
+		{
 			Name:    "doctor",
 			Args:    "fuse",
 			Summary: "diagnose local runtime prerequisites",
