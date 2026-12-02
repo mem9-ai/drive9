@@ -60,6 +60,88 @@ export interface Drive9SearchToolResult {
   results: SearchResult[];
 }
 
+type Validator<T> = (value: unknown) => T;
+
+function validatedSchema<T>(schema: Record<string, unknown>, parse: Validator<T>) {
+  return jsonSchema<T>(schema, {
+    validate: (value) => {
+      try {
+        return { success: true as const, value: parse(value) };
+      } catch (err) {
+        return {
+          success: false as const,
+          error: err instanceof Error ? err : new Error(String(err)),
+        };
+      }
+    },
+  });
+}
+
+function asPlainObject(value: unknown, allowedKeys: readonly string[]): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("arguments must be a JSON object");
+  }
+  const obj = value as Record<string, unknown>;
+  const allowed = new Set(allowedKeys);
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw new Error(`unknown argument "${key}"`);
+    }
+  }
+  return obj;
+}
+
+function requireString(obj: Record<string, unknown>, key: string): string {
+  const val = obj[key];
+  if (typeof val !== "string") {
+    throw new Error(`${key} must be a string`);
+  }
+  return val;
+}
+
+function optionalString(obj: Record<string, unknown>, key: string): string | undefined {
+  const val = obj[key];
+  if (val === undefined) return undefined;
+  if (typeof val !== "string") {
+    throw new Error(`${key} must be a string`);
+  }
+  return val;
+}
+
+function optionalInt(obj: Record<string, unknown>, key: string): number | undefined {
+  const val = obj[key];
+  if (val === undefined) return undefined;
+  if (typeof val !== "number" || !Number.isInteger(val)) {
+    throw new Error(`${key} must be an integer`);
+  }
+  return val;
+}
+
+function optionalBool(obj: Record<string, unknown>, key: string): boolean | undefined {
+  const val = obj[key];
+  if (val === undefined) return undefined;
+  if (typeof val !== "boolean") {
+    throw new Error(`${key} must be a boolean`);
+  }
+  return val;
+}
+
+function optionalStringRecord(obj: Record<string, unknown>, key: string): Record<string, string> | undefined {
+  const val = obj[key];
+  if (val === undefined) return undefined;
+  if (typeof val !== "object" || val === null || Array.isArray(val)) {
+    throw new Error(`${key} must be an object mapping strings to strings`);
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (typeof v !== "string") {
+      throw new Error(`${key}.${k} must be a string`);
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
 /**
  * Create a Vercel AI SDK (v5+) compatible ToolSet backed by a Drive9 Client.
  *
@@ -127,11 +209,7 @@ export function createDrive9Tools(client: Client, options: Drive9ToolsOptions = 
 
   const redactError = (op: string, displayPath: string, err: unknown): Error => {
     const rawMsg = err instanceof Error ? err.message : String(err);
-    let msg = rawMsg;
-    if (rootPrefix !== "/") {
-      const noSlash = rootPrefix.slice(0, -1);
-      msg = msg.split(rootPrefix).join("/").split(noSlash).join("/");
-    }
+    const msg = redactRootFromMessage(rawMsg, rootPrefix);
     return new Error(`${op} ${displayPath}: ${msg}`);
   };
 
@@ -146,17 +224,142 @@ export function createDrive9Tools(client: Client, options: Drive9ToolsOptions = 
     return out;
   };
 
+  const parseLs: Validator<{ path?: string }> = (raw) => {
+    const obj = asPlainObject(raw, ["path"]);
+    return { path: optionalString(obj, "path") };
+  };
+
+  const parseStat: Validator<{ path: string }> = (raw) => {
+    const obj = asPlainObject(raw, ["path"]);
+    const path = requireString(obj, "path");
+    if (path === "") throw new Error("path is required");
+    return { path };
+  };
+
+  const parseRead: Validator<{ path: string; max_bytes?: number }> = (raw) => {
+    const obj = asPlainObject(raw, ["path", "max_bytes"]);
+    const path = requireString(obj, "path");
+    if (path === "") throw new Error("path is required");
+    const max_bytes = optionalInt(obj, "max_bytes");
+    if (max_bytes !== undefined && (max_bytes < 1 || max_bytes > maxReadBytes)) {
+      throw new Error(`max_bytes must be an integer between 1 and ${maxReadBytes}`);
+    }
+    return { path, max_bytes };
+  };
+
+  const parseGrep: Validator<{ query: string; path?: string; limit?: number }> = (raw) => {
+    const obj = asPlainObject(raw, ["query", "path", "limit"]);
+    const query = requireString(obj, "query");
+    if (query.trim() === "") throw new Error("query is required");
+    const path = optionalString(obj, "path");
+    const limit = optionalInt(obj, "limit");
+    if (limit !== undefined && (limit < 1 || limit > MAX_GREP_LIMIT)) {
+      throw new Error(`limit must be an integer between 1 and ${MAX_GREP_LIMIT}`);
+    }
+    return { query, path, limit };
+  };
+
+  const parseFind: Validator<{
+    path?: string;
+    name?: string;
+    tag?: string;
+    newer?: string;
+    older?: string;
+    min_size?: number;
+    max_size?: number;
+  }> = (raw) => {
+    const obj = asPlainObject(raw, ["path", "name", "tag", "newer", "older", "min_size", "max_size"]);
+    const min_size = optionalInt(obj, "min_size");
+    if (min_size !== undefined && min_size < 0) {
+      throw new Error("min_size must be a non-negative integer");
+    }
+    const max_size = optionalInt(obj, "max_size");
+    if (max_size !== undefined && max_size < 0) {
+      throw new Error("max_size must be a non-negative integer");
+    }
+    if (min_size !== undefined && max_size !== undefined && min_size > max_size) {
+      throw new Error("min_size cannot exceed max_size");
+    }
+    return {
+      path: optionalString(obj, "path"),
+      name: optionalString(obj, "name"),
+      tag: optionalString(obj, "tag"),
+      newer: optionalString(obj, "newer"),
+      older: optionalString(obj, "older"),
+      min_size,
+      max_size,
+    };
+  };
+
+  const parseWrite: Validator<{
+    path: string;
+    content: string;
+    tags?: Record<string, string>;
+    description?: string;
+  }> = (raw) => {
+    const obj = asPlainObject(raw, ["path", "content", "tags", "description"]);
+    const path = requireString(obj, "path");
+    if (path === "") throw new Error("path is required");
+    const content = requireString(obj, "content");
+    const tags = optionalStringRecord(obj, "tags");
+    const description = optionalString(obj, "description");
+    if (description !== undefined) {
+      if (description === "") {
+        throw new Error("description must be non-empty when provided");
+      }
+      if (Array.from(description).length > MAX_DESCRIPTION_RUNES) {
+        throw new Error(`description exceeds ${MAX_DESCRIPTION_RUNES} characters`);
+      }
+    }
+    return { path, content, tags, description };
+  };
+
+  const parseAppend: Validator<{ path: string; content: string }> = (raw) => {
+    const obj = asPlainObject(raw, ["path", "content"]);
+    const path = requireString(obj, "path");
+    if (path === "") throw new Error("path is required");
+    const content = requireString(obj, "content");
+    return { path, content };
+  };
+
+  const parseMkdir: Validator<{ path: string }> = (raw) => {
+    const obj = asPlainObject(raw, ["path"]);
+    const path = requireString(obj, "path");
+    if (path === "") throw new Error("path is required");
+    return { path };
+  };
+
+  const parseMv: Validator<{ src: string; dst: string }> = (raw) => {
+    const obj = asPlainObject(raw, ["src", "dst"]);
+    const src = requireString(obj, "src");
+    const dst = requireString(obj, "dst");
+    if (src === "" || dst === "") throw new Error("src and dst are required");
+    return { src, dst };
+  };
+
+  const parseRm: Validator<{ path: string; recursive?: boolean }> = (raw) => {
+    const obj = asPlainObject(raw, ["path", "recursive"]);
+    const path = requireString(obj, "path");
+    if (path === "") throw new Error("path is required");
+    const recursive = optionalBool(obj, "recursive");
+    return { path, recursive };
+  };
+
   const tools: ToolSet = {
     drive9_ls: tool({
       description: "List files and subdirectories in a drive9 directory.",
-      inputSchema: jsonSchema<{ path?: string }>({
-        type: "object",
-        properties: {
-          path: { type: "string", description: "Directory path to list (default '/')." },
+      inputSchema: validatedSchema(
+        {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "Directory path to list (default '/')." },
+          },
+          additionalProperties: false,
         },
-        additionalProperties: false,
-      }),
-      execute: async ({ path }): Promise<Drive9ListResult> => {
+        parseLs
+      ),
+      execute: async (rawArgs): Promise<Drive9ListResult> => {
+        const { path } = parseLs(rawArgs);
         const target = scopePath(path, true, true);
         const displayPath = stripRoot(target);
         try {
@@ -170,15 +373,19 @@ export function createDrive9Tools(client: Client, options: Drive9ToolsOptions = 
 
     drive9_stat: tool({
       description: "Inspect metadata for a file or directory (size, revision, mtime, tags, storage layout).",
-      inputSchema: jsonSchema<{ path: string }>({
-        type: "object",
-        properties: {
-          path: { type: "string", description: "Remote file or directory path." },
+      inputSchema: validatedSchema(
+        {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "Remote file or directory path." },
+          },
+          required: ["path"],
+          additionalProperties: false,
         },
-        required: ["path"],
-        additionalProperties: false,
-      }),
-      execute: async ({ path }): Promise<Drive9StatToolResult> => {
+        parseStat
+      ),
+      execute: async (rawArgs): Promise<Drive9StatToolResult> => {
+        const { path } = parseStat(rawArgs);
         const target = scopePath(path, false, false);
         const displayPath = stripRoot(target);
         try {
@@ -202,23 +409,24 @@ export function createDrive9Tools(client: Client, options: Drive9ToolsOptions = 
 
     drive9_read: tool({
       description: `Read a UTF-8 text file from drive9 with a bounded byte limit (default and maximum ${maxReadBytes} bytes).`,
-      inputSchema: jsonSchema<{ path: string; max_bytes?: number }>({
-        type: "object",
-        properties: {
-          path: { type: "string", description: "Remote file path to read." },
-          max_bytes: {
-            type: "integer",
-            description: `Optional byte cap (integer between 1 and ${maxReadBytes}).`,
+      inputSchema: validatedSchema(
+        {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "Remote file path to read." },
+            max_bytes: {
+              type: "integer",
+              description: `Optional byte cap (integer between 1 and ${maxReadBytes}).`,
+            },
           },
+          required: ["path"],
+          additionalProperties: false,
         },
-        required: ["path"],
-        additionalProperties: false,
-      }),
-      execute: async ({ path, max_bytes }): Promise<Drive9ReadResult> => {
+        parseRead
+      ),
+      execute: async (rawArgs): Promise<Drive9ReadResult> => {
+        const { path, max_bytes } = parseRead(rawArgs);
         const cap = max_bytes ?? maxReadBytes;
-        if (!Number.isInteger(cap) || cap < 1 || cap > maxReadBytes) {
-          throw new Error(`max_bytes must be an integer between 1 and ${maxReadBytes}`);
-        }
         const target = scopeFilePath(path);
         const displayPath = stripRoot(target);
         let rawBytes: Uint8Array;
@@ -256,27 +464,25 @@ export function createDrive9Tools(client: Client, options: Drive9ToolsOptions = 
 
     drive9_grep: tool({
       description: "Search file contents in drive9 using hybrid semantic, BM25, and keyword matching.",
-      inputSchema: jsonSchema<{ query: string; path?: string; limit?: number }>({
-        type: "object",
-        properties: {
-          query: { type: "string", description: "Natural-language or keyword search query." },
-          path: { type: "string", description: "Optional directory prefix to scope search (default '/')." },
-          limit: {
-            type: "integer",
-            description: `Maximum number of matches (default ${DEFAULT_GREP_LIMIT}, max ${MAX_GREP_LIMIT}).`,
+      inputSchema: validatedSchema(
+        {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Natural-language or keyword search query." },
+            path: { type: "string", description: "Optional directory prefix to scope search (default '/')." },
+            limit: {
+              type: "integer",
+              description: `Maximum number of matches (default ${DEFAULT_GREP_LIMIT}, max ${MAX_GREP_LIMIT}).`,
+            },
           },
+          required: ["query"],
+          additionalProperties: false,
         },
-        required: ["query"],
-        additionalProperties: false,
-      }),
-      execute: async ({ query, path, limit }): Promise<Drive9SearchToolResult> => {
-        if (!query || query.trim() === "") {
-          throw new Error("query is required");
-        }
+        parseGrep
+      ),
+      execute: async (rawArgs): Promise<Drive9SearchToolResult> => {
+        const { query, path, limit } = parseGrep(rawArgs);
         const maxResults = limit ?? DEFAULT_GREP_LIMIT;
-        if (!Number.isInteger(maxResults) || maxResults < 1 || maxResults > MAX_GREP_LIMIT) {
-          throw new Error(`limit must be an integer between 1 and ${MAX_GREP_LIMIT}`);
-        }
         const prefix = scopePath(path, true, true);
         const displayPrefix = stripRoot(prefix);
         try {
@@ -294,28 +500,24 @@ export function createDrive9Tools(client: Client, options: Drive9ToolsOptions = 
 
     drive9_find: tool({
       description: "Find files in drive9 by filename glob, tag, modification date, or byte size.",
-      inputSchema: jsonSchema<{
-        path?: string;
-        name?: string;
-        tag?: string;
-        newer?: string;
-        older?: string;
-        min_size?: number;
-        max_size?: number;
-      }>({
-        type: "object",
-        properties: {
-          path: { type: "string", description: "Optional directory prefix (default '/')." },
-          name: { type: "string", description: "Optional filename glob pattern (for example '*.md')." },
-          tag: { type: "string", description: "Optional tag filter ('key=value' or 'key')." },
-          newer: { type: "string", description: "Optional lower bound date (YYYY-MM-DD)." },
-          older: { type: "string", description: "Optional upper bound date (YYYY-MM-DD)." },
-          min_size: { type: "integer", description: "Optional minimum file size in bytes." },
-          max_size: { type: "integer", description: "Optional maximum file size in bytes." },
+      inputSchema: validatedSchema(
+        {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "Optional directory prefix (default '/')." },
+            name: { type: "string", description: "Optional filename glob pattern (for example '*.md')." },
+            tag: { type: "string", description: "Optional tag filter ('key=value' or 'key')." },
+            newer: { type: "string", description: "Optional lower bound date (YYYY-MM-DD)." },
+            older: { type: "string", description: "Optional upper bound date (YYYY-MM-DD)." },
+            min_size: { type: "integer", description: "Optional minimum file size in bytes." },
+            max_size: { type: "integer", description: "Optional maximum file size in bytes." },
+          },
+          additionalProperties: false,
         },
-        additionalProperties: false,
-      }),
-      execute: async ({ path, name, tag, newer, older, min_size, max_size }): Promise<Drive9SearchToolResult> => {
+        parseFind
+      ),
+      execute: async (rawArgs): Promise<Drive9SearchToolResult> => {
+        const { path, name, tag, newer, older, min_size, max_size } = parseFind(rawArgs);
         const prefix = scopePath(path, true, true);
         const displayPrefix = stripRoot(prefix);
         const params: Record<string, string> = {};
@@ -323,18 +525,8 @@ export function createDrive9Tools(client: Client, options: Drive9ToolsOptions = 
         if (tag) params.tag = tag;
         if (newer) params.newer = newer;
         if (older) params.older = older;
-        if (min_size !== undefined) {
-          if (!Number.isInteger(min_size) || min_size < 0) {
-            throw new Error("min_size must be a non-negative integer");
-          }
-          params.minsize = String(min_size);
-        }
-        if (max_size !== undefined) {
-          if (!Number.isInteger(max_size) || max_size < 0) {
-            throw new Error("max_size must be a non-negative integer");
-          }
-          params.maxsize = String(max_size);
-        }
+        if (min_size !== undefined) params.minsize = String(min_size);
+        if (max_size !== undefined) params.maxsize = String(max_size);
         try {
           const results = await client.find(prefix, params);
           return {
@@ -354,30 +546,26 @@ export function createDrive9Tools(client: Client, options: Drive9ToolsOptions = 
 
   tools.drive9_write = tool({
     description: "Create or overwrite a UTF-8 text file in drive9 (parent directories are created automatically).",
-    inputSchema: jsonSchema<{
-      path: string;
-      content: string;
-      tags?: Record<string, string>;
-      description?: string;
-    }>({
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Remote file path (must not be '/')." },
-        content: { type: "string", description: "UTF-8 text content to write." },
-        tags: {
-          type: "object",
-          description: "Optional key/value string tags.",
-          additionalProperties: { type: "string" },
+    inputSchema: validatedSchema(
+      {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Remote file path (must not be '/')." },
+          content: { type: "string", description: "UTF-8 text content to write." },
+          tags: {
+            type: "object",
+            description: "Optional key/value string tags.",
+            additionalProperties: { type: "string" },
+          },
+          description: { type: "string", description: "Optional short non-empty file description." },
         },
-        description: { type: "string", description: "Optional short file description." },
+        required: ["path", "content"],
+        additionalProperties: false,
       },
-      required: ["path", "content"],
-      additionalProperties: false,
-    }),
-    execute: async ({ path, content, tags, description }) => {
-      if (description !== undefined && Array.from(description).length > MAX_DESCRIPTION_RUNES) {
-        throw new Error(`description exceeds ${MAX_DESCRIPTION_RUNES} characters`);
-      }
+      parseWrite
+    ),
+    execute: async (rawArgs) => {
+      const { path, content, tags, description } = parseWrite(rawArgs);
       const data = utf8Encoder.encode(content);
       if (data.byteLength > maxWriteBytes) {
         throw new Error(`content exceeds maximum size of ${maxWriteBytes} bytes`);
@@ -387,7 +575,7 @@ export function createDrive9Tools(client: Client, options: Drive9ToolsOptions = 
       try {
         const writeOpts: { tags?: Record<string, string>; description?: string } = {};
         if (tags !== undefined) writeOpts.tags = tags;
-        if (description !== undefined && description !== "") writeOpts.description = description;
+        if (description !== undefined) writeOpts.description = description;
         await client.writeStream(target, data, data.byteLength, writeOpts);
         return { path: displayPath, bytes_written: data.byteLength };
       } catch (err) {
@@ -398,16 +586,20 @@ export function createDrive9Tools(client: Client, options: Drive9ToolsOptions = 
 
   tools.drive9_append = tool({
     description: "Append UTF-8 text to an existing drive9 file (creates the file if missing).",
-    inputSchema: jsonSchema<{ path: string; content: string }>({
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Remote file path to append to." },
-        content: { type: "string", description: "UTF-8 text content to append." },
+    inputSchema: validatedSchema(
+      {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Remote file path to append to." },
+          content: { type: "string", description: "UTF-8 text content to append." },
+        },
+        required: ["path", "content"],
+        additionalProperties: false,
       },
-      required: ["path", "content"],
-      additionalProperties: false,
-    }),
-    execute: async ({ path, content }) => {
+      parseAppend
+    ),
+    execute: async (rawArgs) => {
+      const { path, content } = parseAppend(rawArgs);
       const data = utf8Encoder.encode(content);
       if (data.byteLength > maxWriteBytes) {
         throw new Error(`content exceeds maximum size of ${maxWriteBytes} bytes`);
@@ -425,15 +617,19 @@ export function createDrive9Tools(client: Client, options: Drive9ToolsOptions = 
 
   tools.drive9_mkdir = tool({
     description: "Create a directory in drive9 (parent directories are created automatically).",
-    inputSchema: jsonSchema<{ path: string }>({
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Directory path to create." },
+    inputSchema: validatedSchema(
+      {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Directory path to create." },
+        },
+        required: ["path"],
+        additionalProperties: false,
       },
-      required: ["path"],
-      additionalProperties: false,
-    }),
-    execute: async ({ path }) => {
+      parseMkdir
+    ),
+    execute: async (rawArgs) => {
+      const { path } = parseMkdir(rawArgs);
       const target = scopePath(path, true, false);
       const displayPath = stripRoot(target);
       try {
@@ -447,16 +643,20 @@ export function createDrive9Tools(client: Client, options: Drive9ToolsOptions = 
 
   tools.drive9_mv = tool({
     description: "Move or rename a file or directory within drive9.",
-    inputSchema: jsonSchema<{ src: string; dst: string }>({
-      type: "object",
-      properties: {
-        src: { type: "string", description: "Existing source path." },
-        dst: { type: "string", description: "Destination path." },
+    inputSchema: validatedSchema(
+      {
+        type: "object",
+        properties: {
+          src: { type: "string", description: "Existing source path." },
+          dst: { type: "string", description: "Destination path." },
+        },
+        required: ["src", "dst"],
+        additionalProperties: false,
       },
-      required: ["src", "dst"],
-      additionalProperties: false,
-    }),
-    execute: async ({ src, dst }) => {
+      parseMv
+    ),
+    execute: async (rawArgs) => {
+      const { src, dst } = parseMv(rawArgs);
       const resolvedSrc = scopeFilePath(src);
       const resolvedDst = scopeFilePath(dst);
       const displaySrc = stripRoot(resolvedSrc);
@@ -472,16 +672,20 @@ export function createDrive9Tools(client: Client, options: Drive9ToolsOptions = 
 
   tools.drive9_rm = tool({
     description: "Remove a file (or a directory tree when recursive is true) in drive9.",
-    inputSchema: jsonSchema<{ path: string; recursive?: boolean }>({
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Remote file or directory path to delete (root cannot be deleted)." },
-        recursive: { type: "boolean", description: "Set true to recursively remove a directory tree (default false)." },
+    inputSchema: validatedSchema(
+      {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Remote file or directory path to delete (root cannot be deleted)." },
+          recursive: { type: "boolean", description: "Set true to recursively remove a directory tree (default false)." },
+        },
+        required: ["path"],
+        additionalProperties: false,
       },
-      required: ["path"],
-      additionalProperties: false,
-    }),
-    execute: async ({ path, recursive = false }) => {
+      parseRm
+    ),
+    execute: async (rawArgs) => {
+      const { path, recursive = false } = parseRm(rawArgs);
       const target = scopeFilePath(path);
       const displayPath = stripRoot(target);
       try {
@@ -626,4 +830,18 @@ function isValidIncompleteUTF8Prefix(tail: Uint8Array): boolean {
     if (tail[i] < 0x80 || tail[i] > 0xbf) return false;
   }
   return true;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function redactRootFromMessage(msg: string, rootPrefix: string): string {
+  if (rootPrefix === "/") return msg;
+  const noSlash = rootPrefix.slice(0, -1);
+  // Match rootPrefix or exact noSlash only at path/token boundaries so
+  // unrelated paths like /api, /admin, or /workspace2/foo stay intact.
+  const withSlashRe = new RegExp(`(?<![A-Za-z0-9_.-])${escapeRegExp(rootPrefix)}`, "g");
+  const exactRe = new RegExp(`(?<![A-Za-z0-9_.-])${escapeRegExp(noSlash)}(?![A-Za-z0-9_.-])`, "g");
+  return msg.replace(withSlashRe, "/").replace(exactRe, "/");
 }
