@@ -87,3 +87,17 @@ func TestRunMCPInitializeWithEnvCredentials(t *testing.T) {
 		t.Fatalf("unexpected error response: %+v", resp.Error)
 	}
 }
+
+func TestRunMCPRejectsInvalidServerURL(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	setResolverEnv(t, map[string]string{
+		EnvAPIKey: "placeholder-owner-key",
+		EnvServer: "not-a-valid-url",
+	})
+
+	var stdout, stderr bytes.Buffer
+	err := runMCP(context.Background(), []string{"--read-only"}, strings.NewReader(""), &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "invalid drive9 server URL") {
+		t.Fatalf("err = %v, want invalid server URL error", err)
+	}
+}

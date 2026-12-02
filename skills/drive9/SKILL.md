@@ -40,9 +40,9 @@ drive9 mcp
 Optional safety flags:
 
 - `--context <name>`: pin to a specific owner or `fs_scoped` context
-- `--root <dir>`: jail all file operations under a directory prefix (for example `/workspace`)
+- `--root <dir>`: client-side path prefix for file operations (for example `/workspace`); server-side symlinks follow server resolution, so use an `fs_scoped` token for server-enforced workspace isolation
 - `--read-only`: expose only read-only tools (`drive9_ls`, `drive9_stat`, `drive9_read`, `drive9_grep`, `drive9_find`)
-- `--max-read-bytes <n>`: cap bytes returned per `drive9_read` call (default `262144`)
+- `--max-read-bytes <n>`: default and maximum byte cap enforced on every `drive9_read` call (default `262144`)
 
 Exposed MCP tools: `drive9_ls`, `drive9_stat`, `drive9_read`, `drive9_write`, `drive9_append`, `drive9_mkdir`, `drive9_mv`, `drive9_rm`, `drive9_grep`, `drive9_find`. Vault secrets and admin endpoints are never exposed over MCP.
 

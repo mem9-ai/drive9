@@ -32,8 +32,9 @@ const (
 	// HardMaxWriteBytes bounds single-call UTF-8 write/append payloads.
 	HardMaxWriteBytes = 4 * 1024 * 1024
 
-	// maxFrameBytes caps one inbound JSON-RPC stdio line (allows 4 MiB JSON-escaped payloads).
-	maxFrameBytes = 16 * 1024 * 1024
+	// maxFrameBytes caps one inbound JSON-RPC stdio line. 28 MiB accommodates
+	// worst-case 6x \u00xx JSON escaping of a 4 MiB string plus envelope overhead.
+	maxFrameBytes = 28 * 1024 * 1024
 
 	defaultGrepLimit = 20
 	maxGrepLimit     = 100
@@ -66,7 +67,7 @@ func NewWithConfig(cfg Config) (*Server, error) {
 	}
 
 	root := "/"
-	if strings.TrimSpace(cfg.RootPrefix) != "" {
+	if cfg.RootPrefix != "" {
 		var err error
 		root, err = normalizePath(cfg.RootPrefix, true)
 		if err != nil {
@@ -96,40 +97,65 @@ func NewWithConfig(cfg Config) (*Server, error) {
 	}, nil
 }
 
+type readLineResult struct {
+	line []byte
+	err  error
+}
+
 // Serve reads newline-delimited JSON-RPC 2.0 messages from r and writes
-// responses to w until EOF or ctx cancellation.
+// responses to w until EOF or ctx cancellation. Blocking reads are performed
+// in a helper goroutine so ctx cancellation interrupts an idle stdio loop.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	br := bufio.NewReaderSize(r, 64*1024)
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
+	lineCh := make(chan readLineResult, 1)
+	go func() {
+		defer close(lineCh)
+		for {
+			line, err := readBoundedLine(br, maxFrameBytes)
+			select {
+			case lineCh <- readLineResult{line: line, err: err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil && !errors.Is(err, errFrameTooLarge) {
+				return
+			}
 		}
-		line, err := readBoundedLine(br, maxFrameBytes)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				if len(bytes.TrimSpace(line)) == 0 {
-					return nil
-				}
-				// Process final trailing line without newline before exiting.
-				if writeErr := s.handleLine(ctx, line, w); writeErr != nil {
-					return writeErr
-				}
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case item, ok := <-lineCh:
+			if !ok {
 				return nil
 			}
-			if errors.Is(err, errFrameTooLarge) {
-				resp := errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, err.Error())
-				if writeErr := s.writeResponse(w, resp); writeErr != nil {
-					return writeErr
+			if item.err != nil {
+				if errors.Is(item.err, io.EOF) {
+					if len(bytes.TrimSpace(item.line)) == 0 {
+						return nil
+					}
+					if writeErr := s.handleLine(ctx, item.line, w); writeErr != nil {
+						return writeErr
+					}
+					return nil
 				}
+				if errors.Is(item.err, errFrameTooLarge) {
+					resp := errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, item.err.Error())
+					if writeErr := s.writePayload(w, resp); writeErr != nil {
+						return writeErr
+					}
+					continue
+				}
+				return item.err
+			}
+			if len(bytes.TrimSpace(item.line)) == 0 {
 				continue
 			}
-			return err
-		}
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		if err := s.handleLine(ctx, line, w); err != nil {
-			return err
+			if err := s.handleLine(ctx, item.line, w); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -156,30 +182,90 @@ func readBoundedLine(r *bufio.Reader, limit int) ([]byte, error) {
 }
 
 func (s *Server) handleLine(ctx context.Context, line []byte, w io.Writer) error {
-	var req Request
-	if err := json.Unmarshal(line, &req); err != nil {
-		return s.writeResponse(w, errorResponse(json.RawMessage("null"), ErrCodeParse, fmt.Sprintf("invalid JSON: %v", err)))
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return nil
 	}
-
-	isNotification := len(bytes.TrimSpace(req.ID)) == 0
-	if req.JSONRPC != JSONRPCVersion || strings.TrimSpace(req.Method) == "" {
-		if isNotification {
-			return nil
-		}
-		return s.writeResponse(w, errorResponse(req.ID, ErrCodeInvalidRequest, "request must set jsonrpc \"2.0\" and a non-empty method"))
+	if trimmed[0] == '[' {
+		return s.handleBatch(ctx, trimmed, w)
 	}
-
-	resp := s.dispatch(ctx, &req, isNotification)
+	resp := s.handleSingleRaw(ctx, trimmed)
 	if resp == nil {
 		return nil
 	}
-	return s.writeResponse(w, resp)
+	return s.writePayload(w, resp)
 }
 
-func (s *Server) writeResponse(w io.Writer, resp *Response) error {
-	data, err := json.Marshal(resp)
+func (s *Server) handleBatch(ctx context.Context, raw []byte, w io.Writer) error {
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return s.writePayload(w, errorResponse(json.RawMessage("null"), ErrCodeParse, fmt.Sprintf("invalid JSON batch: %v", err)))
+	}
+	if len(items) == 0 {
+		return s.writePayload(w, errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "empty JSON-RPC batch"))
+	}
+	resps := make([]*Response, 0, len(items))
+	for _, item := range items {
+		if resp := s.handleSingleRaw(ctx, item); resp != nil {
+			resps = append(resps, resp)
+		}
+	}
+	if len(resps) == 0 {
+		return nil
+	}
+	return s.writePayload(w, resps)
+}
+
+func (s *Server) handleSingleRaw(ctx context.Context, raw []byte) *Response {
+	var req Request
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return errorResponse(json.RawMessage("null"), ErrCodeParse, fmt.Sprintf("invalid JSON: %v", err))
+	}
+
+	rawID := bytes.TrimSpace(req.ID)
+	hasID := len(rawID) > 0
+	if hasID && !isValidRequestID(rawID) {
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "request id must be a string or number")
+	}
+	if req.JSONRPC != JSONRPCVersion || strings.TrimSpace(req.Method) == "" {
+		respID := json.RawMessage("null")
+		if hasID {
+			respID = rawID
+		}
+		return errorResponse(respID, ErrCodeInvalidRequest, "request must set jsonrpc \"2.0\" and a non-empty method")
+	}
+
+	isNotification := !hasID
+	req.ID = rawID
+	return s.dispatch(ctx, &req, isNotification)
+}
+
+// isValidRequestID enforces MCP / JSON-RPC 2.0 request ID rules: string or
+// number only (rejecting null, booleans, arrays, and objects).
+func isValidRequestID(raw []byte) bool {
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return true
+	}
+	var n json.Number
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&n); err == nil {
+		// Ensure the entire raw value is a valid JSON number, not a bool/object.
+		if raw[0] == '-' || (raw[0] >= '0' && raw[0] <= '9') {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) writePayload(w io.Writer, payload any) error {
+	data, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("marshal json-rpc response: %w", err)
+		return fmt.Errorf("marshal json-rpc payload: %w", err)
 	}
 	data = append(data, '\n')
 	s.mu.Lock()
@@ -206,7 +292,7 @@ func (s *Server) dispatch(ctx context.Context, req *Request, isNotification bool
 		}
 		instructions := "drive9 persistent network filesystem for AI agents. Files persist across sessions and support hybrid semantic/BM25 search via drive9_grep. Paths use leading '/' (for example '/notes/plan.md')."
 		if s.rootPrefix != "/" {
-			instructions += fmt.Sprintf(" Operations are scoped to root prefix %q.", s.rootPrefix)
+			instructions += " Operations are client-scoped under a configured root prefix; server-side symlinks are resolved by the server (use an fs_scoped token for server-enforced isolation)."
 		}
 		if s.readOnly {
 			instructions += " Server is running in read-only mode."
@@ -279,7 +365,7 @@ func (s *Server) listTools() []Tool {
 			Description: "Read a UTF-8 text file from drive9 with a bounded byte limit.",
 			InputSchema: objectSchema(map[string]any{
 				"path":      stringProp("Remote file path to read."),
-				"max_bytes": integerProp(fmt.Sprintf("Optional byte cap (default %d, max %d).", s.maxReadBytes, HardMaxReadBytes)),
+				"max_bytes": integerProp(fmt.Sprintf("Optional byte cap (default and maximum %d).", s.maxReadBytes)),
 			}, []string{"path"}),
 			Annotations: &ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
 		},
@@ -323,7 +409,7 @@ func (s *Server) listTools() []Tool {
 				"tags":        map[string]any{"type": "object", "description": "Optional key/value string tags.", "additionalProperties": map[string]any{"type": "string"}},
 				"description": stringProp("Optional short file description."),
 			}, []string{"path", "content"}),
-			Annotations: &ToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: true},
+			Annotations: &ToolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true},
 		},
 		Tool{
 			Name:        "drive9_append",
@@ -385,15 +471,16 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		if err != nil {
 			return okResponse(id, toolErrorResult(err.Error()))
 		}
+		displayPath := s.stripRootPrefix(target)
 		entries, err := s.backend.List(ctx, target)
 		if err != nil {
-			return okResponse(id, toolErrorResult(fmt.Sprintf("ls %s: %v", target, err)))
+			return okResponse(id, toolErrorResult(fmt.Sprintf("ls %s: %v", displayPath, err)))
 		}
 		if entries == nil {
 			entries = []client.FileInfo{}
 		}
 		return okResponse(id, toolJSONResult(map[string]any{
-			"path":    s.stripRootPrefix(target),
+			"path":    displayPath,
 			"entries": entries,
 		}))
 
@@ -404,23 +491,24 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		if err := decodeStrictArgs(rawArgs, &args); err != nil {
 			return errorResponse(id, ErrCodeInvalidParams, err.Error())
 		}
-		if strings.TrimSpace(args.Path) == "" {
+		if args.Path == "" {
 			return errorResponse(id, ErrCodeInvalidParams, "path is required")
 		}
 		target, err := s.resolveScopedPath(args.Path, false, false)
 		if err != nil {
 			return okResponse(id, toolErrorResult(err.Error()))
 		}
+		displayPath := s.stripRootPrefix(target)
 		st, err := s.backend.Stat(ctx, target)
 		if err != nil {
-			return okResponse(id, toolErrorResult(fmt.Sprintf("stat %s: %v", target, err)))
+			return okResponse(id, toolErrorResult(fmt.Sprintf("stat %s: %v", displayPath, err)))
 		}
 		tags := st.Tags
 		if tags == nil {
 			tags = map[string]string{}
 		}
 		return okResponse(id, toolJSONResult(map[string]any{
-			"path":           s.stripRootPrefix(target),
+			"path":           displayPath,
 			"is_dir":         st.IsDir,
 			"size":           st.Size,
 			"revision":       st.Revision,
@@ -439,13 +527,13 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		if err := decodeStrictArgs(rawArgs, &args); err != nil {
 			return errorResponse(id, ErrCodeInvalidParams, err.Error())
 		}
-		if strings.TrimSpace(args.Path) == "" {
+		if args.Path == "" {
 			return errorResponse(id, ErrCodeInvalidParams, "path is required")
 		}
 		maxBytes := s.maxReadBytes
 		if args.MaxBytes != nil {
-			if *args.MaxBytes < 1 || *args.MaxBytes > HardMaxReadBytes {
-				return errorResponse(id, ErrCodeInvalidParams, fmt.Sprintf("max_bytes must be between 1 and %d", HardMaxReadBytes))
+			if *args.MaxBytes < 1 || *args.MaxBytes > s.maxReadBytes {
+				return errorResponse(id, ErrCodeInvalidParams, fmt.Sprintf("max_bytes must be between 1 and %d", s.maxReadBytes))
 			}
 			maxBytes = *args.MaxBytes
 		}
@@ -453,28 +541,34 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		if err != nil {
 			return okResponse(id, toolErrorResult(err.Error()))
 		}
+		displayPath := s.stripRootPrefix(target)
 		rc, err := s.backend.ReadStream(ctx, target)
 		if err != nil {
-			return okResponse(id, toolErrorResult(fmt.Sprintf("read %s: %v", target, err)))
+			return okResponse(id, toolErrorResult(fmt.Sprintf("read %s: %v", displayPath, err)))
 		}
 		defer func() { _ = rc.Close() }()
 		data, err := io.ReadAll(io.LimitReader(rc, maxBytes+1))
 		if err != nil {
-			return okResponse(id, toolErrorResult(fmt.Sprintf("read %s: %v", target, err)))
+			return okResponse(id, toolErrorResult(fmt.Sprintf("read %s: %v", displayPath, err)))
 		}
 		truncated := int64(len(data)) > maxBytes
 		if truncated {
 			data = data[:maxBytes]
-			// Only trim trailing bytes when byte truncation split a multi-byte UTF-8 rune.
 			if !utf8.Valid(data) {
-				data = trimIncompleteUTF8Tail(data)
+				trimmed, ok := trimIncompleteUTF8Tail(data)
+				if ok {
+					data = trimmed
+				}
+			}
+			if len(data) == 0 {
+				return okResponse(id, toolErrorResult(fmt.Sprintf("read %s: max_bytes (%d) is smaller than the first UTF-8 character", displayPath, maxBytes)))
 			}
 		}
 		if !utf8.Valid(data) {
-			return okResponse(id, toolErrorResult(fmt.Sprintf("read %s: file is not valid UTF-8 text; use drive9_stat or the drive9 CLI for binary files", s.stripRootPrefix(target))))
+			return okResponse(id, toolErrorResult(fmt.Sprintf("read %s: file is not valid UTF-8 text; use drive9_stat or the drive9 CLI for binary files", displayPath)))
 		}
 		return okResponse(id, toolJSONResult(map[string]any{
-			"path":       s.stripRootPrefix(target),
+			"path":       displayPath,
 			"content":    string(data),
 			"bytes_read": len(data),
 			"truncated":  truncated,
@@ -503,13 +597,14 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		if err != nil {
 			return okResponse(id, toolErrorResult(err.Error()))
 		}
+		displayPrefix := s.stripRootPrefix(prefix)
 		results, err := s.backend.Grep(ctx, args.Query, prefix, limit)
 		if err != nil {
-			return okResponse(id, toolErrorResult(fmt.Sprintf("grep %s: %v", prefix, err)))
+			return okResponse(id, toolErrorResult(fmt.Sprintf("grep %s: %v", displayPrefix, err)))
 		}
 		return okResponse(id, toolJSONResult(map[string]any{
 			"query":   args.Query,
-			"path":    s.stripRootPrefix(prefix),
+			"path":    displayPrefix,
 			"results": s.rewriteSearchResults(results),
 		}))
 
@@ -530,6 +625,7 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		if err != nil {
 			return okResponse(id, toolErrorResult(err.Error()))
 		}
+		displayPrefix := s.stripRootPrefix(prefix)
 		q := url.Values{}
 		if args.Name != "" {
 			q.Set("name", args.Name)
@@ -557,10 +653,10 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		}
 		results, err := s.backend.Find(ctx, prefix, q)
 		if err != nil {
-			return okResponse(id, toolErrorResult(fmt.Sprintf("find %s: %v", prefix, err)))
+			return okResponse(id, toolErrorResult(fmt.Sprintf("find %s: %v", displayPrefix, err)))
 		}
 		return okResponse(id, toolJSONResult(map[string]any{
-			"path":    s.stripRootPrefix(prefix),
+			"path":    displayPrefix,
 			"results": s.rewriteSearchResults(results),
 		}))
 
@@ -574,7 +670,7 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		if err := decodeStrictArgs(rawArgs, &args); err != nil {
 			return errorResponse(id, ErrCodeInvalidParams, err.Error())
 		}
-		if strings.TrimSpace(args.Path) == "" {
+		if args.Path == "" {
 			return errorResponse(id, ErrCodeInvalidParams, "path is required")
 		}
 		if args.Content == nil {
@@ -595,12 +691,13 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		if err != nil {
 			return okResponse(id, toolErrorResult(err.Error()))
 		}
+		displayPath := s.stripRootPrefix(target)
 		data := []byte(*args.Content)
 		if err := s.backend.Write(ctx, target, data, args.Tags, args.Description); err != nil {
-			return okResponse(id, toolErrorResult(fmt.Sprintf("write %s: %v", target, err)))
+			return okResponse(id, toolErrorResult(fmt.Sprintf("write %s: %v", displayPath, err)))
 		}
 		return okResponse(id, toolJSONResult(map[string]any{
-			"path":          s.stripRootPrefix(target),
+			"path":          displayPath,
 			"bytes_written": len(data),
 		}))
 
@@ -612,7 +709,7 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		if err := decodeStrictArgs(rawArgs, &args); err != nil {
 			return errorResponse(id, ErrCodeInvalidParams, err.Error())
 		}
-		if strings.TrimSpace(args.Path) == "" {
+		if args.Path == "" {
 			return errorResponse(id, ErrCodeInvalidParams, "path is required")
 		}
 		if args.Content == nil {
@@ -625,12 +722,13 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		if err != nil {
 			return okResponse(id, toolErrorResult(err.Error()))
 		}
+		displayPath := s.stripRootPrefix(target)
 		data := []byte(*args.Content)
 		if err := s.backend.Append(ctx, target, data); err != nil {
-			return okResponse(id, toolErrorResult(fmt.Sprintf("append %s: %v", target, err)))
+			return okResponse(id, toolErrorResult(fmt.Sprintf("append %s: %v", displayPath, err)))
 		}
 		return okResponse(id, toolJSONResult(map[string]any{
-			"path":           s.stripRootPrefix(target),
+			"path":           displayPath,
 			"bytes_appended": len(data),
 		}))
 
@@ -641,18 +739,19 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		if err := decodeStrictArgs(rawArgs, &args); err != nil {
 			return errorResponse(id, ErrCodeInvalidParams, err.Error())
 		}
-		if strings.TrimSpace(args.Path) == "" {
+		if args.Path == "" {
 			return errorResponse(id, ErrCodeInvalidParams, "path is required")
 		}
 		target, err := s.resolveScopedPath(args.Path, true, false)
 		if err != nil {
 			return okResponse(id, toolErrorResult(err.Error()))
 		}
+		displayPath := s.stripRootPrefix(target)
 		if err := s.backend.Mkdir(ctx, target); err != nil {
-			return okResponse(id, toolErrorResult(fmt.Sprintf("mkdir %s: %v", target, err)))
+			return okResponse(id, toolErrorResult(fmt.Sprintf("mkdir %s: %v", displayPath, err)))
 		}
 		return okResponse(id, toolJSONResult(map[string]any{
-			"path": s.stripRootPrefix(target),
+			"path": displayPath,
 		}))
 
 	case "drive9_mv":
@@ -663,7 +762,7 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		if err := decodeStrictArgs(rawArgs, &args); err != nil {
 			return errorResponse(id, ErrCodeInvalidParams, err.Error())
 		}
-		if strings.TrimSpace(args.Src) == "" || strings.TrimSpace(args.Dst) == "" {
+		if args.Src == "" || args.Dst == "" {
 			return errorResponse(id, ErrCodeInvalidParams, "src and dst are required")
 		}
 		src, err := s.resolveScopedFilePath(args.Src)
@@ -674,12 +773,14 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		if err != nil {
 			return okResponse(id, toolErrorResult(fmt.Sprintf("invalid dst: %v", err)))
 		}
+		displaySrc := s.stripRootPrefix(src)
+		displayDst := s.stripRootPrefix(dst)
 		if err := s.backend.Rename(ctx, src, dst); err != nil {
-			return okResponse(id, toolErrorResult(fmt.Sprintf("mv %s -> %s: %v", src, dst, err)))
+			return okResponse(id, toolErrorResult(fmt.Sprintf("mv %s -> %s: %v", displaySrc, displayDst, err)))
 		}
 		return okResponse(id, toolJSONResult(map[string]any{
-			"src": s.stripRootPrefix(src),
-			"dst": s.stripRootPrefix(dst),
+			"src": displaySrc,
+			"dst": displayDst,
 		}))
 
 	case "drive9_rm":
@@ -690,18 +791,19 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 		if err := decodeStrictArgs(rawArgs, &args); err != nil {
 			return errorResponse(id, ErrCodeInvalidParams, err.Error())
 		}
-		if strings.TrimSpace(args.Path) == "" {
+		if args.Path == "" {
 			return errorResponse(id, ErrCodeInvalidParams, "path is required")
 		}
 		target, err := s.resolveScopedFilePath(args.Path)
 		if err != nil {
 			return okResponse(id, toolErrorResult(err.Error()))
 		}
+		displayPath := s.stripRootPrefix(target)
 		if err := s.backend.Remove(ctx, target, args.Recursive); err != nil {
-			return okResponse(id, toolErrorResult(fmt.Sprintf("rm %s: %v", target, err)))
+			return okResponse(id, toolErrorResult(fmt.Sprintf("rm %s: %v", displayPath, err)))
 		}
 		return okResponse(id, toolJSONResult(map[string]any{
-			"path":      s.stripRootPrefix(target),
+			"path":      displayPath,
 			"recursive": args.Recursive,
 		}))
 
@@ -731,14 +833,13 @@ func (s *Server) resolveScopedFilePath(raw string) (string, error) {
 }
 
 func (s *Server) resolveScopedPath(raw string, isDir bool, allowEmpty bool) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if raw == "" {
 		if !allowEmpty {
 			return "", fmt.Errorf("path is required")
 		}
-		trimmed = "/"
+		raw = "/"
 	}
-	cleaned, err := normalizePath(trimmed, isDir)
+	cleaned, err := normalizePath(raw, isDir)
 	if err != nil {
 		return "", fmt.Errorf("invalid path %q: %w", raw, err)
 	}
@@ -758,6 +859,14 @@ func (s *Server) resolveScopedPath(raw string, isDir bool, allowEmpty bool) (str
 	return pathutil.Canonicalize(combined)
 }
 
+func (s *Server) isWithinRoot(fullPath string) bool {
+	if s.rootPrefix == "/" {
+		return true
+	}
+	prefixNoSlash := strings.TrimSuffix(s.rootPrefix, "/")
+	return fullPath == prefixNoSlash || fullPath == s.rootPrefix || strings.HasPrefix(fullPath, s.rootPrefix)
+}
+
 func (s *Server) stripRootPrefix(fullPath string) string {
 	if s.rootPrefix == "/" {
 		return fullPath
@@ -766,7 +875,7 @@ func (s *Server) stripRootPrefix(fullPath string) string {
 	if fullPath == prefix || fullPath == s.rootPrefix {
 		return "/"
 	}
-	if strings.HasPrefix(fullPath, prefix+"/") {
+	if strings.HasPrefix(fullPath, s.rootPrefix) {
 		return strings.TrimPrefix(fullPath, prefix)
 	}
 	return fullPath
@@ -779,16 +888,20 @@ func (s *Server) rewriteSearchResults(results []client.SearchResult) []client.Se
 	if s.rootPrefix == "/" {
 		return results
 	}
-	out := make([]client.SearchResult, len(results))
-	for i, r := range results {
+	out := make([]client.SearchResult, 0, len(results))
+	for _, r := range results {
+		if !s.isWithinRoot(r.Path) {
+			continue
+		}
 		r.Path = s.stripRootPrefix(r.Path)
-		out[i] = r
+		out = append(out, r)
 	}
 	return out
 }
 
 func normalizePath(raw string, isDir bool) (string, error) {
-	// Accept familiar CLI remote shorthand `:/foo/bar` cleanly.
+	// Accept familiar CLI remote shorthand `:/foo/bar` cleanly without trimming
+	// significant leading or trailing spaces in filenames.
 	if strings.HasPrefix(raw, ":") {
 		raw = strings.TrimPrefix(raw, ":")
 		if raw == "" {
@@ -801,20 +914,75 @@ func normalizePath(raw string, isDir bool) (string, error) {
 	return pathutil.Canonicalize(raw)
 }
 
-func trimIncompleteUTF8Tail(b []byte) []byte {
-	// At most 3 trailing bytes can form an incomplete UTF-8 sequence.
+// trimIncompleteUTF8Tail removes ONLY a genuinely valid partial UTF-8 rune
+// sequence at the tail of a byte-truncated buffer. Invalid lead bytes
+// (0xC0, 0xC1, 0xF5..0xFF) or invalid continuation bytes (such as NUL) are
+// never stripped so binary files remain rejected by utf8.Valid.
+func trimIncompleteUTF8Tail(b []byte) ([]byte, bool) {
 	n := len(b)
 	for cut := 1; cut <= 3 && cut <= n; cut++ {
+		tail := b[n-cut:]
+		if !isValidIncompleteUTF8Prefix(tail) {
+			continue
+		}
 		if utf8.Valid(b[:n-cut]) {
-			// Check whether the trimmed suffix starts a valid multi-byte rune.
-			start := b[n-cut]
-			if start >= 0xC0 {
-				return b[:n-cut]
-			}
-			break
+			return b[:n-cut], true
 		}
 	}
-	return b
+	return b, false
+}
+
+func isValidIncompleteUTF8Prefix(tail []byte) bool {
+	if len(tail) == 0 || len(tail) > 3 {
+		return false
+	}
+	lead := tail[0]
+	var wantLen int
+	switch {
+	case lead >= 0xC2 && lead <= 0xDF:
+		wantLen = 2
+	case lead >= 0xE0 && lead <= 0xEF:
+		wantLen = 3
+	case lead >= 0xF0 && lead <= 0xF4:
+		wantLen = 4
+	default:
+		return false
+	}
+	if len(tail) >= wantLen {
+		return false
+	}
+	// Validate continuation byte ranges per RFC 3629 (reject overlong/surrogate/out-of-range).
+	if len(tail) >= 2 {
+		b1 := tail[1]
+		switch lead {
+		case 0xE0:
+			if b1 < 0xA0 || b1 > 0xBF {
+				return false
+			}
+		case 0xED:
+			if b1 < 0x80 || b1 > 0x9F {
+				return false
+			}
+		case 0xF0:
+			if b1 < 0x90 || b1 > 0xBF {
+				return false
+			}
+		case 0xF4:
+			if b1 < 0x80 || b1 > 0x8F {
+				return false
+			}
+		default:
+			if b1 < 0x80 || b1 > 0xBF {
+				return false
+			}
+		}
+	}
+	for i := 2; i < len(tail); i++ {
+		if tail[i] < 0x80 || tail[i] > 0xBF {
+			return false
+		}
+	}
+	return true
 }
 
 func decodeStrictArgs(raw json.RawMessage, dst any) error {

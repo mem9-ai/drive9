@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -22,9 +24,10 @@ Vault secrets and admin endpoints are never exposed.
 
 flags:
   --context <name>         use a named owner or fs_scoped context from ~/.drive9/config
-  --root <dir>             scope all MCP file operations under a directory prefix (default /)
+  --root <dir>             client-side path prefix for MCP file operations (default /);
+                           use an fs_scoped token for server-enforced workspace isolation
   --read-only              expose only read-only tools (ls, stat, read, grep, find)
-  --max-read-bytes <n>     default byte cap for drive9_read (1..4194304, default 262144)
+  --max-read-bytes <n>     default and maximum byte cap for drive9_read (1..4194304, default 262144)
   -h, --help               show this help
 `
 
@@ -93,15 +96,33 @@ func parsePositiveInt64(raw, flagName string) (int64, error) {
 	return n, nil
 }
 
+func validateMCPServerURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid drive9 server URL %q (expected http:// or https:// host)", raw)
+	}
+	return nil
+}
+
 func resolveMCPClient(contextName string) (*client.Client, error) {
 	if strings.TrimSpace(contextName) != "" {
-		return newFSClientForContext(contextName)
+		c, err := newFSClientForContext(contextName)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateMCPServerURL(c.BaseURL()); err != nil {
+			return nil, err
+		}
+		return c, nil
 	}
 	r := ResolveCredentials()
 	switch r.Kind {
 	case CredentialOwner, CredentialFSScoped:
 		if r.APIKey == "" {
 			return nil, fmt.Errorf("no drive9 API key configured; run 'drive9 create' or set DRIVE9_API_KEY")
+		}
+		if err := validateMCPServerURL(r.Server); err != nil {
+			return nil, err
 		}
 		return client.New(r.Server, r.APIKey), nil
 	case CredentialDelegated:
@@ -115,7 +136,11 @@ func resolveMCPClient(contextName string) (*client.Client, error) {
 func MCP(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runMCP(ctx, args, os.Stdin, os.Stdout, os.Stderr)
+	err := runMCP(ctx, args, os.Stdin, os.Stdout, os.Stderr)
+	if err != nil && ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
 }
 
 func runMCP(ctx context.Context, args []string, in io.Reader, out io.Writer, errOut io.Writer) error {
@@ -131,6 +156,11 @@ func runMCP(ctx context.Context, args []string, in io.Reader, out io.Writer, err
 	c, err := resolveMCPClient(opts.ContextName)
 	if err != nil {
 		return err
+	}
+	if !opts.ReadOnly {
+		warmCtx, cancel := context.WithTimeout(ctx, fsClientWarmTimeout)
+		c.Warm(warmCtx)
+		cancel()
 	}
 	be, err := mcp.NewClientBackend(c)
 	if err != nil {

@@ -10,6 +10,8 @@ import (
 	"github.com/mem9-ai/drive9/pkg/client"
 )
 
+const defaultDirMode uint32 = 0o755
+
 // Backend defines the narrow drive9 filesystem operations exposed by the MCP
 // server. Vault, admin, and raw SQL operations are intentionally excluded.
 type Backend interface {
@@ -51,20 +53,21 @@ func (b *ClientBackend) ReadStream(ctx context.Context, path string) (io.ReadClo
 }
 
 func (b *ClientBackend) Write(ctx context.Context, path string, data []byte, tags map[string]string, description *string) error {
-	if len(tags) > 0 {
-		if err := b.client.WriteStreamWithTags(ctx, path, bytes.NewReader(data), int64(len(data)), nil, tags); err != nil {
-			return err
-		}
-		if description != nil {
-			return b.client.SetMetadataCtx(ctx, path, client.SetMetadataOptions{Description: description})
-		}
-		return nil
+	var opts []client.WriteOption
+	if tags != nil {
+		opts = append(opts, client.WithTags(tags))
 	}
-	if err := b.client.WriteCtx(ctx, path, data); err != nil {
+	if description != nil && *description != "" {
+		opts = append(opts, client.WithDescription(*description))
+	}
+	if _, err := b.client.WriteStreamWithSummary(ctx, path, bytes.NewReader(data), int64(len(data)), nil, opts...); err != nil {
 		return err
 	}
-	if description != nil {
-		return b.client.SetMetadataCtx(ctx, path, client.SetMetadataOptions{Description: description})
+	// Explicitly clearing an existing description with "" requires SetMetadataCtx.
+	if description != nil && *description == "" {
+		if err := b.client.SetMetadataCtx(ctx, path, client.SetMetadataOptions{Description: description}); err != nil {
+			return fmt.Errorf("content written, but clearing description failed: %w", err)
+		}
 	}
 	return nil
 }
@@ -74,7 +77,7 @@ func (b *ClientBackend) Append(ctx context.Context, path string, data []byte) er
 }
 
 func (b *ClientBackend) Mkdir(ctx context.Context, path string) error {
-	return b.client.MkdirCtx(ctx, path, 0)
+	return b.client.MkdirCtx(ctx, path, defaultDirMode)
 }
 
 func (b *ClientBackend) Rename(ctx context.Context, src, dst string) error {
@@ -89,15 +92,9 @@ func (b *ClientBackend) Remove(ctx context.Context, path string, recursive bool)
 }
 
 func (b *ClientBackend) Grep(ctx context.Context, query, pathPrefix string, limit int) ([]client.SearchResult, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return b.client.Grep(query, pathPrefix, limit)
+	return b.client.GrepCtx(ctx, query, pathPrefix, limit)
 }
 
 func (b *ClientBackend) Find(ctx context.Context, pathPrefix string, params url.Values) ([]client.SearchResult, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return b.client.Find(pathPrefix, params)
+	return b.client.FindCtx(ctx, pathPrefix, params)
 }

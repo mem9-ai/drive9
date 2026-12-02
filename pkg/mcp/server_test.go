@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 )
@@ -478,6 +479,11 @@ func TestClientBackendAgainstHTTPTestServer(t *testing.T) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		if r.URL.Path == "/v1/status" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"inline_threshold": 65536})
+			return
+		}
 		path := strings.TrimPrefix(r.URL.Path, "/v1/fs")
 		if path == "" {
 			path = "/"
@@ -486,6 +492,12 @@ func TestClientBackendAgainstHTTPTestServer(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
+		case r.Method == http.MethodHead:
+			if _, ok := store[path]; !ok {
+				http.Error(w, "not found", http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPut:
 			body, _ := io.ReadAll(r.Body)
 			store[path] = body
@@ -520,7 +532,9 @@ func TestClientBackendAgainstHTTPTestServer(t *testing.T) {
 	}))
 	t.Cleanup(ts.Close)
 
-	be, err := NewClientBackend(client.New(ts.URL, "drive9_test_key"))
+	cli := client.New(ts.URL, "drive9_test_key")
+	cli.SetSmallFileThresholdForTests(client.DefaultSmallFileThreshold)
+	be, err := NewClientBackend(cli)
 	if err != nil {
 		t.Fatalf("NewClientBackend: %v", err)
 	}
@@ -543,5 +557,256 @@ func TestClientBackendAgainstHTTPTestServer(t *testing.T) {
 	}
 	if !strings.Contains(decodeToolResult(t, resps[1]).Content[0].Text, "hello world") {
 		t.Fatalf("unexpected read back: %s", decodeToolResult(t, resps[1]).Content[0].Text)
+	}
+}
+
+func TestReadRejectsBinaryTailBypassAndEnforcesMaxReadBytesCeiling(t *testing.T) {
+	fb := newFakeBackend()
+	fb.files["/ff.bin"] = []byte("hello\xffworld")
+	fb.files["/nul.bin"] = []byte("ok\xe4\x00more")
+	fb.files["/zh.txt"] = []byte("你好")
+
+	srv, err := NewWithConfig(Config{Backend: fb, MaxReadBytes: 16})
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+
+	resps := roundTrip(t, srv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drive9_read","arguments":{"path":"/ff.bin","max_bytes":6}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"drive9_read","arguments":{"path":"/nul.bin","max_bytes":4}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"drive9_read","arguments":{"path":"/zh.txt","max_bytes":1}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"drive9_read","arguments":{"path":"/zh.txt","max_bytes":32}}}`,
+	)
+	if len(resps) != 4 {
+		t.Fatalf("got %d responses, want 4", len(resps))
+	}
+
+	for _, idx := range []int{0, 1} {
+		tr := decodeToolResult(t, resps[idx])
+		if !tr.IsError || !strings.Contains(tr.Content[0].Text, "UTF-8") {
+			t.Fatalf("binary bypass test[%d] = %+v, want UTF-8 rejection", idx, tr)
+		}
+	}
+
+	smallRes := decodeToolResult(t, resps[2])
+	if !smallRes.IsError || !strings.Contains(smallRes.Content[0].Text, "smaller than the first UTF-8 character") {
+		t.Fatalf("small max_bytes res = %+v, want explicit character-size error", smallRes)
+	}
+
+	if resps[3].Error == nil || resps[3].Error.Code != ErrCodeInvalidParams {
+		t.Fatalf("max_bytes > operator ceiling error = %+v, want InvalidParams", resps[3].Error)
+	}
+}
+
+func TestRootPrefixFiltersOutOfScopeSearchAndRedactsErrors(t *testing.T) {
+	fb := newFakeBackend()
+	fb.files["/workspace/in.md"] = []byte("secret-needle")
+	fb.files["/workspace2/outside.md"] = []byte("secret-needle")
+	// FakeBackend checks HasPrefix(p, pathPrefix) which matches /workspace/ only;
+	// verify rewriteSearchResults directly against a misbehaving backend returning /workspace2/.
+	srv, err := NewWithConfig(Config{Backend: fb, RootPrefix: "/workspace"})
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+	filtered := srv.rewriteSearchResults([]client.SearchResult{
+		{Path: "/workspace/in.md"},
+		{Path: "/workspace2/outside.md"},
+		{Path: "/etc/passwd"},
+	})
+	if len(filtered) != 1 || filtered[0].Path != "/in.md" {
+		t.Fatalf("filtered search results = %+v, want only [/in.md]", filtered)
+	}
+
+	// Backend error must not leak the real /workspace root prefix.
+	resps := roundTrip(t, srv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drive9_stat","arguments":{"path":"/missing.md"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"drive9_rm","arguments":{"path":"/missing.md"}}}`,
+	)
+	for i, r := range resps {
+		tr := decodeToolResult(t, r)
+		if !tr.IsError {
+			t.Fatalf("step %d expected error", i)
+		}
+		if strings.Contains(tr.Content[0].Text, "/workspace") {
+			t.Errorf("step %d leaked root prefix in error: %s", i, tr.Content[0].Text)
+		}
+	}
+}
+
+func TestSignificantWhitespacePathsPreserved(t *testing.T) {
+	fb := newFakeBackend()
+	fb.files["/notes/report.md"] = []byte("keep-me")
+	fb.files["/notes/report.md "] = []byte("delete-me")
+
+	srv, err := NewWithConfig(Config{Backend: fb})
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+
+	resps := roundTrip(t, srv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drive9_rm","arguments":{"path":"/notes/report.md "}}}`,
+	)
+	tr := decodeToolResult(t, resps[0])
+	if tr.IsError {
+		t.Fatalf("rm trailing-space file failed: %+v", tr)
+	}
+	if _, ok := fb.files["/notes/report.md "]; ok {
+		t.Errorf("expected '/notes/report.md ' to be removed")
+	}
+	if string(fb.files["/notes/report.md"]) != "keep-me" {
+		t.Errorf("trimmed path '/notes/report.md' was unexpectedly modified/deleted")
+	}
+}
+
+func TestServeUnblocksPromptlyOnContextCancel(t *testing.T) {
+	srv, err := NewWithConfig(Config{Backend: newFakeBackend()})
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		var out bytes.Buffer
+		done <- srv.Serve(ctx, pr, &out)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Serve error = %v, want context.Canceled", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Serve did not unblock promptly after context cancellation on idle stdio")
+	}
+}
+
+func TestJSONRPCBatchInvalidObjectsIDValidationAndAnnotations(t *testing.T) {
+	srv, err := NewWithConfig(Config{Backend: newFakeBackend()})
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+
+	// Single-line checks: invalid object without id, invalid id types, tools/list annotations.
+	resps := roundTrip(t, srv,
+		`{"foo":"bar"}`,
+		`{"jsonrpc":"2.0","id":null,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":true,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":{},"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/list"}`,
+	)
+	if len(resps) != 5 {
+		t.Fatalf("got %d responses, want 5", len(resps))
+	}
+	for i := 0; i < 4; i++ {
+		if resps[i].Error == nil || resps[i].Error.Code != ErrCodeInvalidRequest {
+			t.Errorf("resp[%d].Error = %+v, want InvalidRequest", i, resps[i].Error)
+		}
+	}
+
+	listBytes, _ := json.Marshal(resps[4].Result)
+	var listRes ListToolsResult
+	if err := json.Unmarshal(listBytes, &listRes); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	foundWrite := false
+	for _, tool := range listRes.Tools {
+		if tool.Name == "drive9_write" {
+			foundWrite = true
+			if tool.Annotations == nil || !tool.Annotations.DestructiveHint {
+				t.Errorf("drive9_write annotations = %+v, want DestructiveHint=true", tool.Annotations)
+			}
+		}
+	}
+	if !foundWrite {
+		t.Fatal("drive9_write missing from tools/list")
+	}
+
+	// Batch request check.
+	var batchOut bytes.Buffer
+	batchInput := strings.Join([]string{
+		`[]`,
+		`[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":"two","method":"ping"}]`,
+	}, "\n") + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(batchInput), &batchOut); err != nil {
+		t.Fatalf("Serve batch: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(batchOut.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("batch output lines = %d, want 2: %q", len(lines), batchOut.String())
+	}
+	var emptyBatchResp Response
+	if err := json.Unmarshal([]byte(lines[0]), &emptyBatchResp); err != nil || emptyBatchResp.Error == nil || emptyBatchResp.Error.Code != ErrCodeInvalidRequest {
+		t.Fatalf("empty batch resp = %q, want InvalidRequest", lines[0])
+	}
+	var batchResps []Response
+	if err := json.Unmarshal([]byte(lines[1]), &batchResps); err != nil {
+		t.Fatalf("unmarshal batch response array: %v", err)
+	}
+	if len(batchResps) != 2 || string(batchResps[0].ID) != "1" || string(batchResps[1].ID) != `"two"` {
+		t.Fatalf("unexpected batch responses: %+v", batchResps)
+	}
+}
+
+func TestClientBackendMkdirDefaultModeAndClearDescriptionPartialError(t *testing.T) {
+	var mkdirRawQuery string
+	var gotDescHeader string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"inline_threshold": 65536})
+			return
+		}
+		q := r.URL.Query()
+		switch {
+		case r.Method == http.MethodHead:
+			http.Error(w, "not found", http.StatusNotFound)
+		case r.Method == http.MethodPost && q.Has("mkdir"):
+			mkdirRawQuery = r.URL.RawQuery
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPost && q.Has("setmeta"):
+			http.Error(w, "setmeta unavailable", http.StatusInternalServerError)
+		case r.Method == http.MethodPut:
+			gotDescHeader = r.Header.Get("X-Dat9-Description")
+			w.WriteHeader(http.StatusCreated)
+		default:
+			http.Error(w, "unexpected", http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	cli := client.New(ts.URL, "placeholder-key")
+	cli.SetSmallFileThresholdForTests(client.DefaultSmallFileThreshold)
+	be, err := NewClientBackend(cli)
+	if err != nil {
+		t.Fatalf("NewClientBackend: %v", err)
+	}
+	if err := be.Mkdir(context.Background(), "/newdir/"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if strings.Contains(mkdirRawQuery, "mode=0") {
+		t.Fatalf("Mkdir sent rawQuery %q with mode=0; expected default 0755", mkdirRawQuery)
+	}
+
+	desc := "atomic desc"
+	if err := be.Write(context.Background(), "/a.txt", []byte("hi"), map[string]string{"k": "v"}, &desc); err != nil {
+		t.Fatalf("Write with description: %v", err)
+	}
+	if gotDescHeader != "atomic desc" {
+		t.Errorf("X-Dat9-Description = %q, want 'atomic desc'", gotDescHeader)
+	}
+
+	emptyDesc := ""
+	err = be.Write(context.Background(), "/a.txt", []byte("hi"), nil, &emptyDesc)
+	if err == nil || !strings.Contains(err.Error(), "content written") {
+		t.Fatalf("clearing description error = %v, want explicit partial-success message", err)
 	}
 }
