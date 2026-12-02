@@ -205,6 +205,32 @@ func TestAdminTenantEventsAllWalksPages(t *testing.T) {
 	}
 }
 
+func TestAdminTenantEventsAllRejectsANonAdvancingCursor(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearProvisionEnv(t)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Every page claims the same cursor, so a walk that trusted it would
+		// append the same event forever and report a partial log as complete.
+		_, _ = w.Write([]byte(`{"events":[{"id":9,"type":"EventCreateFilesystem","created_at":"2026-11-17T10:00:00Z","status":"succeeded","summary":"Filesystem created: 9."}],"total":5,"next_before_id":9}`))
+	}))
+	defer ts.Close()
+
+	_, err := captureStdoutE(t, func() error {
+		return Admin([]string{
+			"tenant", "events",
+			"--server", ts.URL,
+			"--tenant-id", "tenant-1",
+			"--tidbcloud-public-key", "public-1",
+			"--tidbcloud-private-key", "private-1",
+			"--all",
+		})
+	})
+	if err == nil || !strings.Contains(err.Error(), "pagination did not advance") {
+		t.Fatalf("error = %v, want the non-advancing cursor rejection", err)
+	}
+}
+
 func TestAdminTenantEventsJSONOutputIsRawResponse(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	clearProvisionEnv(t)

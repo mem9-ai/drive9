@@ -100,10 +100,14 @@ func appendAdminTenantEventPages(c *client.Client, first *client.AdminTenantEven
 		if len(page.Events) == 0 {
 			break
 		}
+		// A cursor that does not move would append the same page twice and then
+		// report a partial walk as the whole log, so it is an error rather than a
+		// quiet stop. A zero cursor is the normal end of the log.
+		if page.NextBeforeID >= cursor {
+			return fmt.Errorf("event log pagination did not advance: next cursor %d after %d", page.NextBeforeID, cursor)
+		}
 		first.Events = append(first.Events, page.Events...)
-		// A cursor that does not move (a server bug or a log rewritten under the
-		// walk) would otherwise loop forever.
-		if page.NextBeforeID == 0 || page.NextBeforeID >= cursor {
+		if page.NextBeforeID == 0 {
 			break
 		}
 		cursor = page.NextBeforeID

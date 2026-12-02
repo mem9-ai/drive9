@@ -20,6 +20,9 @@ const maxTokenRefreshGraceSeconds int64 = 24 * 60 * 60
 type refreshTokenTarget struct {
 	Server string
 	APIKey string
+	// Type is the principal kind of APIKey, so a successful rotation only
+	// rewrites the entry that still holds the credential it superseded.
+	Type PrincipalType
 	// ContextName names the local context to update on success. It is empty
 	// when the credential came from the environment, where nothing local can be
 	// rewritten and the caller has to export the new token itself.
@@ -116,13 +119,12 @@ func TokenRefresh(args []string) error {
 	if resp.Token == "" {
 		return fmt.Errorf("token refresh response carries no token")
 	}
+	// The server has already rotated, so the replacement has to reach the caller
+	// even when the local context cannot be rewritten: store it, print the
+	// response, and only then report a save failure.
+	var saveErr error
 	if target.ContextName != "" {
-		// The server has already rotated: a config that still holds the old
-		// token keeps working only until the grace window closes, so report the
-		// failure loudly instead of letting the context rot silently.
-		if err := applyRefreshedToken(target.ContextName, resp); err != nil {
-			return fmt.Errorf("token refreshed but the local context %q could not be saved: %w; run `drive9 token refresh --print` before the grace window closes to capture a usable token", target.ContextName, err)
-		}
+		saveErr = applyRefreshedToken(target, resp)
 	}
 
 	switch {
@@ -141,7 +143,7 @@ func TokenRefresh(args []string) error {
 		if resp.PreviousExpiresAt != nil {
 			_, _ = fmt.Fprintf(os.Stdout, "previous_expires_at=%s\n", resp.PreviousExpiresAt.Format(time.RFC3339))
 		}
-		if target.ContextName != "" {
+		if target.ContextName != "" && saveErr == nil {
 			_, _ = fmt.Fprintf(os.Stdout, "context=%s\n", target.ContextName)
 		}
 	}
@@ -150,6 +152,9 @@ func TokenRefresh(args []string) error {
 	}
 	if graceSeconds > 0 && resp.GraceSeconds == 0 {
 		_, _ = fmt.Fprintln(os.Stderr, "note: the server granted no grace window; the previous token stopped working at the rotation")
+	}
+	if saveErr != nil {
+		return fmt.Errorf("token refreshed but the local context %q could not be saved: %w; the new token was printed above, store it yourself", target.ContextName, saveErr)
 	}
 	return nil
 }
@@ -178,6 +183,11 @@ func parseRefreshGraceSeconds(graceRaw, graceSecondsRaw string) (int64, error) {
 	if grace < 0 {
 		return 0, fmt.Errorf("--grace must not be negative")
 	}
+	// A positive window that truncates to zero would ask the server for no grace
+	// at all, which is the opposite of what the caller asked for.
+	if grace > 0 && grace < time.Second {
+		return 0, fmt.Errorf("--grace must be at least 1s")
+	}
 	if grace > time.Duration(maxTokenRefreshGraceSeconds)*time.Second {
 		return 0, fmt.Errorf("--grace must be at most %s", time.Duration(maxTokenRefreshGraceSeconds)*time.Second)
 	}
@@ -204,13 +214,16 @@ func resolveRefreshTokenTarget(name string) (refreshTokenTarget, error) {
 		if server == "" {
 			server = cfg.ResolveServer()
 		}
-		return refreshTokenTarget{Server: server, APIKey: entry.APIKey, ContextName: name}, nil
+		return refreshTokenTarget{Server: server, APIKey: entry.APIKey, Type: entry.Type, ContextName: name}, nil
 	}
 	resolved := ResolveCredentials()
 	if resolved.Kind != CredentialOwner && resolved.Kind != CredentialFSScoped {
 		return refreshTokenTarget{}, fmt.Errorf("token refresh needs an owner or fs_scoped credential; set %s or select a context with drive9 ctx use", EnvAPIKey)
 	}
-	target := refreshTokenTarget{Server: resolved.Server, APIKey: resolved.APIKey}
+	target := refreshTokenTarget{Server: resolved.Server, APIKey: resolved.APIKey, Type: PrincipalOwner}
+	if resolved.Kind == CredentialFSScoped {
+		target.Type = PrincipalFSScoped
+	}
 	if contextName, ok := strings.CutPrefix(resolved.CredSource, "config:"); ok {
 		target.ContextName = contextName
 	}
@@ -220,11 +233,18 @@ func resolveRefreshTokenTarget(name string) (refreshTokenTarget, error) {
 // applyRefreshedToken rewrites the local context that held the rotated
 // credential. Scopes and the credential kind do not change across a rotation, so
 // only the secret and its expiry move.
-func applyRefreshedToken(name string, resp *client.RefreshTokenResponse) error {
+func applyRefreshedToken(target refreshTokenTarget, resp *client.RefreshTokenResponse) error {
 	cfg := loadConfig()
-	entry := cfg.Contexts[name]
+	entry := cfg.Contexts[target.ContextName]
 	if entry == nil {
-		return fmt.Errorf("context %q is gone", name)
+		return fmt.Errorf("context %q is gone", target.ContextName)
+	}
+	// The context was resolved one round trip ago. Rewrite only the entry that
+	// still holds the credential this rotation superseded, so a concurrent
+	// remove-and-re-add of the same name cannot inherit a token minted for
+	// another server or principal.
+	if entry.APIKey != target.APIKey || entry.Type != target.Type {
+		return fmt.Errorf("context %q changed while the token was being rotated", target.ContextName)
 	}
 	entry.APIKey = resp.Token
 	entry.ExpiresAt = timeValue(resp.ExpiresAt)

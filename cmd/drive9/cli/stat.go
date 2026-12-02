@@ -106,7 +106,7 @@ func Stat(c *client.Client, args []string) error {
 		fmt.Printf("degraded: true\n")
 	}
 	if m.Media != nil {
-		printStatMediaMetadata(m.Media)
+		printStatMediaMetadata(m.FileType, m.Media)
 	}
 
 	keys := make([]string, 0, len(m.Tags))
@@ -123,7 +123,13 @@ func Stat(c *client.Client, args []string) error {
 // printStatMediaMetadata renders the technical metadata a server probes for an
 // image, audio or video file: the container summary on media.* keys, then one
 // line per container track.
-func printStatMediaMetadata(m *client.MediaMetadata) {
+func printStatMediaMetadata(fileType client.FileType, m *client.MediaMetadata) {
+	// The server copies the probe's verdict into the top-level file_type, so the
+	// media one is printed only when a server reports a different classification
+	// (an MP4 stored as video/mp4 that carries audio only, for instance).
+	if m.FileType != "" && m.FileType != fileType {
+		fmt.Printf("media.file_type: %s\n", m.FileType)
+	}
 	if m.Container != "" {
 		fmt.Printf("media.container: %s\n", m.Container)
 	}

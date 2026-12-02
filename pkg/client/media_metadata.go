@@ -15,9 +15,9 @@ const (
 )
 
 // MediaMetadata is the technical metadata the server reports for an image,
-// audio or video file on GET /v1/fs/{path}?stat=1. Every optional field is a
-// pointer so "the container did not report it" stays distinguishable from a
-// real zero.
+// audio or video file on GET /v1/fs/{path}?stat=1. Measured values are pointers
+// so "the container did not report it" stays distinguishable from a real zero;
+// the derived flags are plain bools, and the server omits them when false.
 type MediaMetadata struct {
 	// FileType is the kind the probe itself concluded, which can differ from
 	// the content type the file was stored with: an audio-only MP4 served as

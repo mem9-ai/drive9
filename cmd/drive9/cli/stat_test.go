@@ -301,6 +301,26 @@ func TestStatJSONIncludesMediaMetadata(t *testing.T) {
 	}
 }
 
+func TestStatPrintsAProbeClassificationThatDiffersFromFileType(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// An MP4 stored under video/mp4 that the probe found to be audio only.
+		_, _ = w.Write([]byte(`{"size":8,"isdir":false,"revision":1,"content_type":"video/mp4","file_type":"video","semantic_text":"","media":{"file_type":"audio","container":"mov,mp4,m4a,3gp,3g2,mj2","has_audio":true},"tags":{}}`))
+	}))
+	defer srv.Close()
+
+	out, err := captureStdoutE(t, func() error { return Stat(client.New(srv.URL, ""), []string{":/audio-track.mp4"}) })
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if !strings.Contains(out, "file_type: video\n") {
+		t.Fatalf("output missing the content-type classification: %q", out)
+	}
+	if !strings.Contains(out, "media.file_type: audio\n") {
+		t.Fatalf("output missing the probe classification: %q", out)
+	}
+}
+
 func TestStatOmitsMediaForNonMediaFile(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/v1/fs/note.txt" || !r.URL.Query().Has("stat") {

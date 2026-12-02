@@ -411,10 +411,12 @@ func ExampleClient_tokensAndVault() {
 		GraceSeconds: 3600,
 	})
 	if refreshErr == nil {
-		_ = rotated.Token
 		_ = rotated.ExpiresAt
 		_ = rotated.GraceSeconds
 		_ = rotated.PreviousExpiresAt
+		// The replacement is the credential to keep using; the superseded one
+		// only authenticates for the granted grace window.
+		owner = drive9.New("https://drive9.example.com", rotated.Token)
 	}
 
 	_, _ = owner.CreateVaultSecret(ctx, "prod-db", map[string]string{"DB_URL": "postgres://..."})

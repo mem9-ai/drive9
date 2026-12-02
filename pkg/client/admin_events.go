@@ -41,8 +41,7 @@ type AdminTenantEventsRequest struct {
 	// clamps values above its maximum (200).
 	Limit int
 	// BeforeID is the exclusive cursor: only events older than this id come
-	// back. Zero reads the newest page, and a non-positive cursor is a client
-	// error rather than a silent re-read of the newest page.
+	// back. Zero (the absent cursor) reads the newest page.
 	BeforeID uint64
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -214,6 +215,7 @@ func TestTokenRefreshRejectsBadFlags(t *testing.T) {
 		wantErr string
 	}{
 		{name: "grace over 24h", args: []string{"--grace", "25h"}, wantErr: "--grace must be at most 24h0m0s"},
+		{name: "grace under a second", args: []string{"--grace", "500ms"}, wantErr: "--grace must be at least 1s"},
 		{name: "negative grace", args: []string{"--grace", "-1h"}, wantErr: "--grace must not be negative"},
 		{name: "grace and grace-seconds", args: []string{"--grace", "1h", "--grace-seconds", "60"}, wantErr: "not both"},
 		{name: "negative grace seconds", args: []string{"--grace-seconds", "-1"}, wantErr: "--grace-seconds must be a non-negative integer"},
@@ -284,6 +286,97 @@ func TestTokenRefreshSurfacesAPIError(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error = %q, want it to contain %q", err, want)
 		}
+	}
+}
+
+func TestTokenRefreshPrintsTheTokenWhenTheContextCannotBeSaved(t *testing.T) {
+	srv := refreshTokenTestServer(t, nil)
+	defer srv.Close()
+
+	t.Setenv("HOME", t.TempDir())
+	cfg := &Config{Server: srv.URL, Contexts: map[string]*Context{}}
+	if _, err := ctxAdd(cfg, "owner", &Context{Type: PrincipalOwner, Server: srv.URL, APIKey: "owner-old"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.CurrentContext = "owner"
+	if err := saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	resetCredentialCacheForTest()
+	t.Cleanup(resetCredentialCacheForTest)
+
+	// A config the process can read but not rewrite is exactly the failure the
+	// command has to survive: the server has already rotated by then.
+	if err := os.Chmod(configPath(), 0o400); err != nil {
+		t.Fatalf("chmod config: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(configPath(), 0o600) })
+
+	stdout, err := captureStdoutE(t, func() error { return TokenRefresh([]string{"--grace", "1h"}) })
+	if err == nil {
+		t.Fatal("error = nil, want the save failure")
+	}
+	if !strings.Contains(err.Error(), "could not be saved") || !strings.Contains(err.Error(), "printed above") {
+		t.Fatalf("error = %q, want the save-failure recovery hint", err)
+	}
+	// The replacement must still reach the caller, and only a saved context
+	// claims to have been updated.
+	if !strings.Contains(stdout, "token=dat9_new") {
+		t.Fatalf("stdout = %q, want the replacement token", stdout)
+	}
+	if strings.Contains(stdout, "context=owner") {
+		t.Fatalf("stdout = %q, want no context line when the save failed", stdout)
+	}
+	if got := loadConfig().Contexts["owner"]; got == nil || got.APIKey != "owner-old" {
+		t.Fatalf("context = %+v, want the unchanged old credential", got)
+	}
+}
+
+func TestTokenRefreshDoesNotRewriteAReplacedContext(t *testing.T) {
+	const otherServer = "http://other.invalid"
+	replaced := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/tokens/refresh" {
+			http.NotFound(w, r)
+			return
+		}
+		// Another drive9 process removes the context and adds a new one under the
+		// same name while the rotation is in flight.
+		if err := os.Remove(configPath()); err != nil {
+			t.Errorf("remove config: %v", err)
+		}
+		cfg := &Config{Server: otherServer, Contexts: map[string]*Context{}}
+		if _, err := ctxAdd(cfg, "owner", &Context{Type: PrincipalOwner, Server: otherServer, APIKey: "someone-elses-key"}); err != nil {
+			t.Errorf("ctxAdd replacement: %v", err)
+		}
+		if err := saveConfig(cfg); err != nil {
+			t.Errorf("save replacement config: %v", err)
+		}
+		close(replaced)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":"dat9_new","scope_kind":"owner","expires_at":"2026-12-03T00:00:00Z","grace_seconds":0}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("HOME", t.TempDir())
+	cfg := &Config{Server: srv.URL, Contexts: map[string]*Context{}}
+	if _, err := ctxAdd(cfg, "owner", &Context{Type: PrincipalOwner, Server: srv.URL, APIKey: "owner-old"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.CurrentContext = "owner"
+	if err := saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	resetCredentialCacheForTest()
+	t.Cleanup(resetCredentialCacheForTest)
+
+	_, err := captureStdoutE(t, func() error { return TokenRefresh(nil) })
+	<-replaced
+	if err == nil || !strings.Contains(err.Error(), "changed while the token was being rotated") {
+		t.Fatalf("error = %v, want the replaced-context rejection", err)
+	}
+	if got := loadConfig().Contexts["owner"]; got == nil || got.APIKey != "someone-elses-key" {
+		t.Fatalf("context = %+v, want the replacement left untouched", got)
 	}
 }
 
