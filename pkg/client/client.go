@@ -49,6 +49,11 @@ type Client struct {
 	// raced with concurrent uploads.
 	statusMax    atomic.Int64 // tenant max_upload_bytes from /v1/status; 0 if unavailable
 	statusInline atomic.Int64 // server inline_threshold from /v1/status; 0 if unavailable
+
+	// pacingRetryAttempts is how many extra attempts an idempotent request may
+	// make after the server answered with a pacing refusal. Zero (the default)
+	// returns the typed error to the caller; EnablePacingRetry sets it.
+	pacingRetryAttempts int
 }
 
 // tenantStatusResponse mirrors the server's TenantStatusResponse JSON shape.
@@ -131,6 +136,13 @@ type StatusError struct {
 	StatusCode int
 	Message    string
 	Code       string
+	// RetryAfter is the server's Retry-After hint: how long it asked the caller
+	// to wait before trying again. Zero means no hint was sent.
+	RetryAfter time.Duration
+	// RateLimit is the pacing hint attached to an admission refusal (the budget
+	// the request was measured against and what was left of it). Nil when the
+	// response carried none.
+	RateLimit *RateLimitInfo
 }
 
 func (e *StatusError) Error() string {
@@ -800,7 +812,7 @@ func (c *Client) doWith(req *http.Request, hc *http.Client) (*http.Response, err
 	if c.actor != "" {
 		out.Header.Set("X-Dat9-Actor", c.actor)
 	}
-	return hc.Do(out)
+	return c.sendWithRetry(out, hc)
 }
 
 // Write uploads data to a remote path.
@@ -1550,16 +1562,15 @@ const maxDeleteSuccessDrainTime = time.Second
 // delta-seconds) is honored, clamped to removeAllMaxRetryDelay; a missing or
 // invalid header falls back to the passed backoff.
 func removeAllRetryDelay(retryAfter string, backoff time.Duration) time.Duration {
-	if secs, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && secs >= 0 {
-		// Honoring 0 as an immediate retry is intentional: the server
-		// explicitly dictates the delay, and the loop is bounded to
-		// 1 + removeAllMaxRetries requests.
-		// Clamp in seconds before converting so an absurd header cannot
-		// overflow the Duration multiplication and bypass the cap.
-		if secs > int(removeAllMaxRetryDelay/time.Second) {
-			secs = int(removeAllMaxRetryDelay / time.Second)
+	// Honoring 0 as an immediate retry is intentional: the server explicitly
+	// dictates the delay, and the loop is bounded to 1 + removeAllMaxRetries
+	// requests. parseRetryAfter already rejects an absurd header, and the value
+	// is clamped again here to this loop's own ceiling.
+	if delay, ok := parseRetryAfter(retryAfter); ok {
+		if delay > removeAllMaxRetryDelay {
+			delay = removeAllMaxRetryDelay
 		}
-		return time.Duration(secs) * time.Second
+		return delay
 	}
 	return backoff
 }
@@ -1733,19 +1744,29 @@ func readError(resp *http.Response) error {
 		Error string `json:"error"`
 		Code  string `json:"code"`
 	}
-	if json.Unmarshal(body, &errResp) == nil && errResp.Error != "" {
-		return &StatusError{StatusCode: resp.StatusCode, Message: errResp.Error, Code: errResp.Code}
-	}
 	var nestedErr struct {
 		Error struct {
 			Message string `json:"message"`
 			Code    string `json:"code"`
 		} `json:"error"`
 	}
-	if json.Unmarshal(body, &nestedErr) == nil && nestedErr.Error.Message != "" {
-		return &StatusError{StatusCode: resp.StatusCode, Message: nestedErr.Error.Message, Code: nestedErr.Error.Code}
+	statusErr := &StatusError{StatusCode: resp.StatusCode}
+	switch {
+	case json.Unmarshal(body, &errResp) == nil && errResp.Error != "":
+		statusErr.Message = errResp.Error
+		statusErr.Code = errResp.Code
+	case json.Unmarshal(body, &nestedErr) == nil && nestedErr.Error.Message != "":
+		statusErr.Message = nestedErr.Error.Message
+		statusErr.Code = nestedErr.Error.Code
+	default:
+		statusErr.Message = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(body))
 	}
-	return &StatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(body))}
+	// The pacing contract rides on the headers, not the body, so every error
+	// keeps it: a caller that wants to pace itself does not have to parse the
+	// message string.
+	statusErr.RetryAfter = retryAfterFromHeaders(resp.Header)
+	statusErr.RateLimit = rateLimitInfoFromHeaders(resp.Header)
+	return statusErr
 }
 
 func (c *Client) SQL(query string) ([]map[string]interface{}, error) {

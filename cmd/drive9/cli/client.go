@@ -41,7 +41,18 @@ func NewFromEnv() *client.Client {
 	if r.Kind == CredentialOwner || r.Kind == CredentialFSScoped {
 		apiKey = r.APIKey
 	}
-	return client.New(r.Server, apiKey)
+	return newFSPacingClient(r.Server, apiKey)
+}
+
+// newFSPacingClient builds a client for a one-shot command with the bounded
+// pacing retry enabled. A command has no caller that can act on an
+// admission refusal, so a brief 429/Retry-After on an idempotent request is
+// waited out instead of failing the command; writes are never retried. The
+// FUSE mount builds its own client and keeps retrying at its own layer.
+func newFSPacingClient(server, apiKey string) *client.Client {
+	c := client.New(server, apiKey)
+	c.EnablePacingRetry()
+	return c
 }
 
 // NewFromEnvWithWarm is NewFromEnv plus a synchronous /v1/status warm,
@@ -85,7 +96,7 @@ func newFSClientForContext(name string) (*client.Client, error) {
 		if ctx.APIKey == "" {
 			return nil, fmt.Errorf("context %q has no API key", name)
 		}
-		return client.New(server, ctx.APIKey), nil
+		return newFSPacingClient(server, ctx.APIKey), nil
 	case PrincipalDelegated:
 		return nil, fmt.Errorf("context %q is delegated; fs commands require an owner or fs_scoped context", name)
 	default:

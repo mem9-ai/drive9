@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -445,9 +444,12 @@ func runtimeHTTPStartError(resp *http.Response) error {
 		return runtimeUnknown("", err)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
+		// A zero Retry-After keeps the historical five-second default: the
+		// runtime's start is not idempotent, so it waits longer rather than
+		// retrying immediately.
 		retry := 5 * time.Second
-		if seconds, parseErr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); parseErr == nil && seconds > 0 {
-			retry = time.Duration(seconds) * time.Second
+		if delay, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok && delay > 0 {
+			retry = delay
 		}
 		return &RuntimeBusyError{Message: err.Error(), RetryAfter: retry}
 	}
