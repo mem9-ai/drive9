@@ -24,8 +24,10 @@ const (
 	// admissionRetryAttempts is how many extra attempts one idempotent request
 	// may make after a pacing refusal.
 	admissionRetryAttempts = 2
-	// admissionRetryMaxDelay caps a Retry-After taken from a response, so a
-	// bogus header cannot park a command for minutes.
+	// admissionRetryMaxDelay is the longest window this client waits out. A
+	// refusal that asks for more is declined (the caller is told to wait) rather
+	// than slept for a shorter, useless period, which also keeps a bogus header
+	// from parking a command for minutes.
 	admissionRetryMaxDelay = 5 * time.Second
 	// admissionRetryDefaultDelay covers a 429 that carries no Retry-After, which
 	// is what a proxy in front of the server produces.
@@ -34,9 +36,11 @@ const (
 	// remaining deadline: waiting is pointless if the request would time out
 	// before it is sent again.
 	admissionRetryDeadlineSlack = 100 * time.Millisecond
-	// maxRetryAfterSeconds clamps an absurd header before the Duration
+	// maxRetryAfterSeconds bounds an absurd header before the Duration
 	// multiplication can overflow. A day is already far beyond any window this
-	// client honors, and each caller clamps again to its own ceiling.
+	// client honors; each caller then decides what to do with the parsed value
+	// (the pacing retry declines a window above its ceiling, the recursive-delete
+	// loop caps its own).
 	maxRetryAfterSeconds = 24 * 60 * 60
 )
 
@@ -164,9 +168,11 @@ func retryWouldOutlastDeadline(ctx context.Context, delay time.Duration) bool {
 	return time.Until(deadline) <= delay+admissionRetryDeadlineSlack
 }
 
-// parseRetryAfter parses the delta-seconds form of Retry-After, clamping an
+// parseRetryAfter parses the delta-seconds form of Retry-After, bounding an
 // absurd value to maxRetryAfterSeconds so the Duration multiplication cannot
-// overflow. Callers clamp again to their own ceiling. The HTTP-date form is
+// overflow; callers decide what to do with it (the pacing retry declines a
+// window above its ceiling, the recursive-delete loop caps its own). The
+// HTTP-date form is
 // deliberately not accepted: the server always sends integer seconds, and an
 // absolute deadline learned from a skewed clock is worse than no hint. Zero is a
 // valid value and means "retry immediately".

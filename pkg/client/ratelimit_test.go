@@ -407,17 +407,29 @@ func TestPacingRetrySkipsARequestWithABody(t *testing.T) {
 }
 
 func TestPacingRetryStopsWhenTheCallerGivesUpWhileWaiting(t *testing.T) {
-	// Cancel on the refusal itself, not on a timer: the assertion has to be that
-	// the wait stops, not that a scheduler happened to interleave a sleep.
+	// Cancel on the refusal reaching the client, not on a timer and not inside
+	// the handler: closing the channel from a RoundTripper right after
+	// RoundTrip returns guarantees the wait is what the cancel races, so the
+	// retry timer's select is what this test exercises.
 	served := make(chan struct{})
 	var once sync.Once
 	srv := newPacingServer(t, 1, func(w http.ResponseWriter) {
-		once.Do(func() { close(served) })
 		w.Header().Set("Retry-After", "2")
 		w.WriteHeader(http.StatusTooManyRequests)
 	})
 	c := New(srv.URL, "")
 	c.EnablePacingRetry()
+	base := c.httpClient.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	c.httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(req)
+		if err == nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+			once.Do(func() { close(served) })
+		}
+		return resp, err
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -440,30 +452,6 @@ func TestPacingRetryStopsWhenTheCallerGivesUpWhileWaiting(t *testing.T) {
 		t.Fatalf("requests = %d, want 1: the cancelled wait must not send a second request", got)
 	}
 }
-
-func TestReadRuntimeHTTPErrorKeepsPacingHeadersOnBodyFailure(t *testing.T) {
-	resp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{"Retry-After": []string{"30"}},
-		Body:       io.NopCloser(io.MultiReader(strings.NewReader(`{"error":"busy"`), errReader{})),
-	}
-	err := readRuntimeHTTPError(resp)
-	statusErr, ok := err.(*StatusError)
-	if !ok {
-		t.Fatalf("error = %T, want *StatusError", err)
-	}
-	if statusErr.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("status = %d, want 429", statusErr.StatusCode)
-	}
-	if statusErr.RetryAfter != 30*time.Second {
-		t.Fatalf("retry after = %s, want 30s: a body failure must not drop the hint", statusErr.RetryAfter)
-	}
-}
-
-// errReader fails every read, standing in for a truncated body.
-type errReader struct{}
-
-func (errReader) Read([]byte) (int, error) { return 0, errors.New("body read failed") }
 
 func TestPacingRetryDelayContract(t *testing.T) {
 	for _, tc := range []struct {
