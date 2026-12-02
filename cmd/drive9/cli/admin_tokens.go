@@ -201,29 +201,23 @@ func adminTenantGenerateToken(args []string) error {
 		return fmt.Errorf("--ttl is required when --allow is specified")
 	}
 
-	r := ResolveCredentials()
-	publicKey, privateKey := adminTiDBCloudKeys(publicKeyFlag, privateKeyFlag)
-	if publicKey == "" || privateKey == "" {
-		return fmt.Errorf("TiDB Cloud credentials are required; pass --tidbcloud-public-key and --tidbcloud-private-key or set %s/%s", EnvTiDBCloudPublicKey, EnvTiDBCloudPrivateKey)
-	}
-	server, err := quotaServer(serverFlag, regionCodeFlag, r.Server, true)
+	target, err := resolveAdminTenantTarget(serverFlag, regionCodeFlag, tenantID, publicKeyFlag, privateKeyFlag)
 	if err != nil {
 		return err
 	}
-	server = strings.TrimSpace(server)
-	if server == "" {
+	if target.Server == "" {
 		return fmt.Errorf("server URL is required; pass --server or set %s", EnvServer)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), adminGenerateTokenTimeout)
 	defer cancel()
-	out, err := client.New(server, "").AdminGenerateToken(ctx, client.AdminGenerateTokenRequest{
-		TenantID:   tenantID,
+	out, err := client.New(target.Server, "").AdminGenerateToken(ctx, client.AdminGenerateTokenRequest{
+		TenantID:   target.TenantID,
 		KeyName:    keyName,
 		TTLSeconds: ttlSeconds,
 		Scopes:     scopes,
-		PublicKey:  publicKey,
-		PrivateKey: privateKey,
+		PublicKey:  target.PublicKey,
+		PrivateKey: target.PrivateKey,
 	})
 	if err != nil {
 		return quotaAPIError("generate tenant token", err)

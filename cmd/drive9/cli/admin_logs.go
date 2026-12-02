@@ -160,24 +160,18 @@ func parseAdminTenantLogsCommand(args []string) (client.AdminTenantLogsRequest, 
 	if err := rejectEmptyFlag("tidbcloud-private-key", strings.TrimSpace(privateKeyFlag), privateKeyGiven); err != nil {
 		return client.AdminTenantLogsRequest{}, "", false, err
 	}
-	r := ResolveCredentials()
-	server, err := quotaServer(serverFlag, regionCodeFlag, r.Server, true)
-	if err != nil {
-		return client.AdminTenantLogsRequest{}, "", false, err
-	}
-	publicKey, privateKey := adminTiDBCloudKeys(publicKeyFlag, privateKeyFlag)
-	req, err := quotaRequest(strings.TrimSpace(tenantID), publicKey, privateKey)
+	target, err := resolveAdminTenantTarget(serverFlag, regionCodeFlag, tenantID, publicKeyFlag, privateKeyFlag)
 	if err != nil {
 		return client.AdminTenantLogsRequest{}, "", false, err
 	}
 	return client.AdminTenantLogsRequest{
-		TenantID:   req.TenantID,
-		PublicKey:  req.PublicKey,
-		PrivateKey: req.PrivateKey,
+		TenantID:   target.TenantID,
+		PublicKey:  target.PublicKey,
+		PrivateKey: target.PrivateKey,
 		Keyword:    keyword,
 		TimeRange:  timeRange,
 		Limit:      limit,
-	}, server, asJSON, nil
+	}, target.Server, asJSON, nil
 }
 
 func printAdminTenantLogs(out *client.AdminTenantLogsResponse) error {

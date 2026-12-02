@@ -40,6 +40,8 @@ func Token(args []string) error {
 	switch args[0] {
 	case "issue":
 		return TokenIssue(args[1:])
+	case "refresh":
+		return TokenRefresh(args[1:])
 	case "revoke":
 		return TokenRevoke(args[1:])
 	case "list", "ls":
@@ -66,6 +68,9 @@ func tokenUsage() string {
 commands:
   issue [name] --ttl <duration> --allow <prefix:ops>
                        issue an fs_scoped token; name is local only when set
+  refresh [name] [--ttl <duration>] [--grace <duration>]
+                       rotate the caller's own token, optionally keeping the
+                       superseded one usable for a bounded grace window
   revoke <name>        revoke a locally named fs_scoped token (deletes local name on success)
   revoke -             read a token from stdin and revoke it
   revoke --api-key-file <path>

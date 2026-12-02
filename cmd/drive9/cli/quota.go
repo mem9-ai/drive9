@@ -158,29 +158,14 @@ func quotaSet(args []string) error {
 		return fmt.Errorf("tenant set-quota requires --max-storage-size, --max-file-size, --max-file-count, --max-media-llm-files, --max-video-llm-files, or --tidbcloud-spending-limit")
 	}
 
-	r := ResolveCredentials()
-	envPublicKey := consumeEnv(EnvTiDBCloudPublicKey)
-	envPrivateKey := consumeEnv(EnvTiDBCloudPrivateKey)
-	server, err := quotaServer(serverFlag, regionCodeFlag, r.Server, true)
+	target, err := resolveAdminTenantTarget(serverFlag, regionCodeFlag, tenantID, publicKeyFlag, privateKeyFlag)
 	if err != nil {
 		return err
 	}
-	publicKey := strings.TrimSpace(publicKeyFlag)
-	if publicKey == "" {
-		publicKey = envPublicKey
-	}
-	privateKey := strings.TrimSpace(privateKeyFlag)
-	if privateKey == "" {
-		privateKey = envPrivateKey
-	}
-	cred, err := quotaRequest(strings.TrimSpace(tenantID), publicKey, privateKey)
-	if err != nil {
-		return err
-	}
-	out, err := client.New(server, "").AdminSetTenantQuota(context.Background(), client.QuotaSetRequest{
-		TenantID:               cred.TenantID,
-		PublicKey:              cred.PublicKey,
-		PrivateKey:             cred.PrivateKey,
+	out, err := client.New(target.Server, "").AdminSetTenantQuota(context.Background(), client.QuotaSetRequest{
+		TenantID:               target.TenantID,
+		PublicKey:              target.PublicKey,
+		PrivateKey:             target.PrivateKey,
 		MaxStorageSize:         maxStorageSize,
 		MaxFileSize:            maxFileSize,
 		MaxFileCount:           maxFileCount,

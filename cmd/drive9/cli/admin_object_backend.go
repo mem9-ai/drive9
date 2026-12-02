@@ -555,17 +555,12 @@ func parseAdminObjectCommon(args []string, requireTenant bool) (*client.Client, 
 			return nil, "", "", false, "", fmt.Errorf("unknown flag %q", args[i])
 		}
 	}
-	publicKey, privateKey = adminTiDBCloudKeys(publicKey, privateKey)
-	if publicKey == "" || privateKey == "" {
-		return nil, "", "", false, "", fmt.Errorf("TiDB Cloud public and private keys are required")
-	}
 	if requireTenant && tenantID == "" {
 		return nil, "", "", false, "", fmt.Errorf("--tenant-id is required")
 	}
-	r := ResolveCredentials()
-	server, err := quotaServer(serverFlag, regionCode, r.Server, true)
+	controlPlane, err := resolveAdminControlPlane(serverFlag, regionCode, publicKey, privateKey)
 	if err != nil {
 		return nil, "", "", false, "", err
 	}
-	return client.New(server, ""), publicKey, privateKey, asJSON, tenantID, nil
+	return client.New(controlPlane.Server, ""), controlPlane.PublicKey, controlPlane.PrivateKey, asJSON, tenantID, nil
 }
