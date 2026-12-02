@@ -402,6 +402,21 @@ func ExampleClient_tokensAndVault() {
 		_ = owner.RevokeScopedTokenByAPIKey(ctx, issued.Token)
 	}
 
+	// Rotate the caller's own credential. GraceSeconds keeps the superseded
+	// token authenticating for that long (0..86400) so a live mount survives the
+	// rotation; the response echoes the window actually granted, which the server
+	// clamps to the replaced token's own remaining lifetime.
+	rotated, refreshErr := owner.RefreshToken(ctx, drive9.RefreshTokenRequest{
+		TTLSeconds:   int64((24 * time.Hour).Seconds()),
+		GraceSeconds: 3600,
+	})
+	if refreshErr == nil {
+		_ = rotated.Token
+		_ = rotated.ExpiresAt
+		_ = rotated.GraceSeconds
+		_ = rotated.PreviousExpiresAt
+	}
+
 	_, _ = owner.CreateVaultSecret(ctx, "prod-db", map[string]string{"DB_URL": "postgres://..."})
 	_, _ = owner.UpdateVaultSecret(ctx, "prod-db", map[string]string{"DB_URL": "postgres://rotated"})
 	_, _ = owner.ListVaultSecrets(ctx)
@@ -520,6 +535,29 @@ func ExampleClient_quota() {
 			_ = entry.Timestamp
 			_ = entry.Line
 		}
+	}
+
+	// Tenant events: the filesystem's change log, newest first. Filters combine
+	// and never widen the read beyond the tenant in the path; page with the
+	// previous page's NextBeforeID and read total as the whole matching log.
+	events, eventsErr := credentialClient.AdminListTenantEvents(ctx, drive9.AdminTenantEventsRequest{
+		TenantID:   tenantID,
+		PublicKey:  tidbCloudPublicKey,
+		PrivateKey: tidbCloudPrivateKey,
+		Types:      []string{"EventGenerateFilesystemToken", "EventRevokeFilesystemToken"},
+		Status:     "succeeded",
+		Limit:      50,
+	})
+	if eventsErr == nil {
+		for _, event := range events.Events {
+			_ = event.Type
+			_ = event.Status
+			_ = event.Summary
+			_ = event.Resource
+			_ = event.Detail
+		}
+		_ = events.Total
+		_ = events.NextBeforeID
 	}
 
 	poolSize := 10
@@ -855,6 +893,7 @@ var coveredClientMethods = map[string]bool{
 	"AdminGetTenant":                         true,
 	"AdminGetTenantEmbeddingConfig":          true,
 	"AdminGetTenantLogs":                     true,
+	"AdminListTenantEvents":                  true,
 	"AdminGetTenantPool":                     true,
 	"AdminListTenants":                       true,
 	"AdminSetTenantQuota":                    true,
@@ -986,6 +1025,7 @@ var coveredClientMethods = map[string]bool{
 	"ResumeUploadWithSummary":                true,
 	"ResumeUploadWithSummaryAndTags":         true,
 	"ResumeUploadWithTags":                   true,
+	"RefreshToken":                           true,
 	"RevokeScopedToken":                      true,
 	"RevokeScopedTokenByAPIKey":              true,
 	"RevokeVaultGrant":                       true,
