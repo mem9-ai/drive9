@@ -174,7 +174,7 @@ func formatMediaStream(stream client.MediaStream) string {
 	parts := []string{"type=" + stream.Type}
 	addString := func(key, value string) {
 		if value != "" {
-			parts = append(parts, key+"="+value)
+			parts = append(parts, key+"="+mediaStreamValue(value))
 		}
 	}
 	addNumber := func(key string, value *float64) {
@@ -208,9 +208,23 @@ func formatMediaStream(stream client.MediaStream) string {
 	return strings.Join(parts, " ")
 }
 
+// mediaStreamValue quotes a value that contains whitespace or a quote, so the
+// space-separated key=value line stays unambiguous for `awk` and for a reader.
+func mediaStreamValue(value string) string {
+	if strings.ContainsAny(value, " \t\"") {
+		return strconv.Quote(value)
+	}
+	return value
+}
+
 // formatMediaNumber keeps a probed float readable: frame rates arrive as exact
 // ratios (29.97002997002997), and three decimals is more precision than any of
 // these fields is measured to.
 func formatMediaNumber(v float64) string {
-	return strconv.FormatFloat(math.Round(v*1000)/1000, 'f', -1, 64)
+	rounded := math.Round(v*1000) / 1000
+	if rounded == 0 {
+		// Fold IEEE-754 -0 so a tiny negative start time does not print "-0".
+		rounded = 0
+	}
+	return strconv.FormatFloat(rounded, 'f', -1, 64)
 }

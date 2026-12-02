@@ -69,16 +69,7 @@ func newFSClientForContext(name string) (*client.Client, error) {
 		return nil, fmt.Errorf("context %q not found; run: drive9 ctx ls", name)
 	}
 
-	server := ctx.Server
-	if server == "" {
-		if r.envServer != "" {
-			server = r.envServer
-		} else if cfg.Server != "" {
-			server = cfg.Server
-		} else {
-			server = defaultServerURL
-		}
-	}
+	server := namedContextServer(ctx, r, cfg)
 
 	switch ctx.Type {
 	case PrincipalOwner, PrincipalFSScoped:
@@ -91,6 +82,23 @@ func newFSClientForContext(name string) (*client.Client, error) {
 	default:
 		return nil, fmt.Errorf("context %q has unsupported type %q", name, ctx.Type)
 	}
+}
+
+// namedContextServer resolves the server for a named context. It never falls back
+// to the active context's server: the credential in play belongs to the named
+// context, and sending it where the active context points would hand one
+// context's secret to another context's deployment.
+func namedContextServer(entry *Context, resolved ResolvedCredentials, cfg *Config) string {
+	if entry != nil && entry.Server != "" {
+		return entry.Server
+	}
+	if resolved.envServer != "" {
+		return resolved.envServer
+	}
+	if cfg != nil && cfg.Server != "" {
+		return cfg.Server
+	}
+	return defaultServerURL
 }
 
 func fsClientForRemoteArg(defaultClient *client.Client, raw string) (*client.Client, string, string, bool, error) {

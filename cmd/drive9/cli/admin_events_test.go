@@ -205,6 +205,73 @@ func TestAdminTenantEventsAllWalksPages(t *testing.T) {
 	}
 }
 
+func TestAdminTenantEventsAllAsksForTheLargestPage(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearProvisionEnv(t)
+
+	var gotLimit string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotLimit = r.URL.Query().Get("limit")
+		_, _ = w.Write([]byte(`{"events":[{"id":9,"type":"EventCreateFilesystem","created_at":"2026-11-17T10:00:00Z","status":"succeeded","summary":"Filesystem created: 9."}],"total":1}`))
+	}))
+	defer ts.Close()
+
+	if _, err := captureStdoutE(t, func() error {
+		return Admin([]string{
+			"tenant", "events",
+			"--server", ts.URL,
+			"--tenant-id", "tenant-1",
+			"--tidbcloud-public-key", "public-1",
+			"--tidbcloud-private-key", "private-1",
+			"--all",
+		})
+	}); err != nil {
+		t.Fatalf("Admin tenant events --all: %v", err)
+	}
+	if gotLimit != "200" {
+		t.Fatalf("limit = %q, want the largest page so the walk costs the fewest requests", gotLimit)
+	}
+}
+
+func TestAdminTenantEventsAllWalksFromTheGivenCursor(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearProvisionEnv(t)
+
+	var beforeIDs []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		before := r.URL.Query().Get("before_id")
+		beforeIDs = append(beforeIDs, before)
+		if before == "100" {
+			_, _ = w.Write([]byte(`{"events":[{"id":90,"type":"EventCreateFilesystem","created_at":"2026-11-17T10:00:00Z","status":"succeeded","summary":"Filesystem created: 90."}],"total":2,"next_before_id":90}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"events":[{"id":80,"type":"EventCreateFilesystem","created_at":"2026-11-17T09:00:00Z","status":"succeeded","summary":"Filesystem created: 80."}],"total":2}`))
+	}))
+	defer ts.Close()
+
+	stdout, err := captureStdoutE(t, func() error {
+		return Admin([]string{
+			"tenant", "events",
+			"--server", ts.URL,
+			"--tenant-id", "tenant-1",
+			"--tidbcloud-public-key", "public-1",
+			"--tidbcloud-private-key", "private-1",
+			"--before-id", "100",
+			"--all",
+			"--json",
+		})
+	})
+	if err != nil {
+		t.Fatalf("Admin tenant events --all --before-id: %v", err)
+	}
+	if len(beforeIDs) != 2 || beforeIDs[0] != "100" || beforeIDs[1] != "90" {
+		t.Fatalf("before_id sequence = %v, want [100 90]", beforeIDs)
+	}
+	if !strings.Contains(stdout, `"total": 2`) || strings.Contains(stdout, "next_before_id") {
+		t.Fatalf("stdout = %q, want a drained merged page", stdout)
+	}
+}
+
 func TestAdminTenantEventsAllRejectsANonAdvancingCursor(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	clearProvisionEnv(t)
@@ -350,6 +417,11 @@ func TestAdminTenantEventsRejectsBadFlags(t *testing.T) {
 		{name: "zero cursor", args: []string{"--tenant-id", "t", "--before-id", "0"}, wantErr: "--before-id must be a positive integer"},
 		{name: "bad cursor", args: []string{"--tenant-id", "t", "--before-id", "later"}, wantErr: "--before-id must be a positive integer"},
 		{name: "unknown flag", args: []string{"--tenant-id", "t", "--nope"}, wantErr: "unknown flag"},
+		{name: "empty type", args: []string{"--tenant-id", "t", "--type", ""}, wantErr: "--type must not be empty"},
+		{name: "empty type list", args: []string{"--tenant-id", "t", "--type", " , "}, wantErr: "--type must not be empty"},
+		{name: "empty status", args: []string{"--tenant-id", "t", "--status", ""}, wantErr: "--status must not be empty"},
+		{name: "empty author", args: []string{"--tenant-id", "t", "--author", ""}, wantErr: "--author must not be empty"},
+		{name: "empty author-contains", args: []string{"--tenant-id", "t", "--author-contains", ""}, wantErr: "--author-contains must not be empty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := captureStdoutE(t, func() error {

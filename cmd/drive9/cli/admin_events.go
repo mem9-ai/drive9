@@ -63,18 +63,9 @@ func adminTenantEvents(args []string) error {
 		}
 		return err
 	}
-	c := client.New(opts.Server, "")
-	resp, err := c.AdminListTenantEvents(context.Background(), opts.Request)
+	resp, err := runAdminTenantEventWalk(client.New(opts.Server, ""), opts)
 	if err != nil {
-		return quotaAPIError("list tenant events", err)
-	}
-	if resp == nil {
-		return fmt.Errorf("admin tenant events response is empty")
-	}
-	if opts.All {
-		if err := appendAdminTenantEventPages(c, resp, opts.Request); err != nil {
-			return err
-		}
+		return err
 	}
 	if opts.AsJSON {
 		return writeJSON(resp)
@@ -82,62 +73,76 @@ func adminTenantEvents(args []string) error {
 	return printAdminTenantEvents(resp)
 }
 
-// appendAdminTenantEventPages walks the cursor and merges every page into first.
-// total comes from the first page: it counts the whole matching log and does not
-// depend on the cursor, so the walk needs no re-read of it.
-func appendAdminTenantEventPages(c *client.Client, first *client.AdminTenantEventsResponse, request client.AdminTenantEventsRequest) error {
-	cursor := first.NextBeforeID
-	for cursor > 0 {
+// runAdminTenantEventWalk reads the log, following the cursor when --all is set.
+// One loop serves both modes so the single-page and the walk paths share the same
+// request, error and cursor-progression checks.
+func runAdminTenantEventWalk(c *client.Client, opts adminTenantEventsOptions) (*client.AdminTenantEventsResponse, error) {
+	request := opts.Request
+	if opts.All && request.Limit == 0 {
+		// The walk's cost is the number of pages, so ask for the largest page the
+		// server serves when the caller did not choose one.
+		request.Limit = adminTenantEventMaxLimit
+	}
+	cursor := request.BeforeID
+	var merged *client.AdminTenantEventsResponse
+	for {
 		query := request
 		query.BeforeID = cursor
 		page, err := c.AdminListTenantEvents(context.Background(), query)
 		if err != nil {
-			return quotaAPIError("list tenant events", err)
+			return nil, quotaAPIError("list tenant events", err)
 		}
 		if page == nil {
-			return fmt.Errorf("admin tenant events response is empty")
+			return nil, fmt.Errorf("admin tenant events response is empty")
 		}
-		if len(page.Events) == 0 {
+		if merged == nil {
+			merged = page
+		} else {
+			merged.Events = append(merged.Events, page.Events...)
+		}
+		if !opts.All || page.NextBeforeID == 0 {
 			break
 		}
 		// A cursor that does not move would append the same page twice and then
 		// report a partial walk as the whole log, so it is an error rather than a
-		// quiet stop. A zero cursor is the normal end of the log.
-		if page.NextBeforeID >= cursor {
-			return fmt.Errorf("event log pagination did not advance: next cursor %d after %d", page.NextBeforeID, cursor)
-		}
-		first.Events = append(first.Events, page.Events...)
-		if page.NextBeforeID == 0 {
-			break
+		// quiet stop.
+		if cursor > 0 && page.NextBeforeID >= cursor {
+			return nil, fmt.Errorf("event log pagination did not advance: next cursor %d after %d", page.NextBeforeID, cursor)
 		}
 		cursor = page.NextBeforeID
 	}
-	// The merged page is the whole matching log, so there is no page to follow.
-	first.NextBeforeID = 0
-	return nil
+	if opts.All {
+		// The merged page is the whole matching log, so there is no page to follow.
+		merged.NextBeforeID = 0
+	}
+	return merged, nil
 }
 
 func parseAdminTenantEventsCommand(args []string) (adminTenantEventsOptions, error) {
 	usage := adminTenantEventsUsage()
 	var (
-		serverFlag      string
-		serverGiven     bool
-		regionCodeFlag  string
-		regionCodeGiven bool
-		publicKeyFlag   string
-		publicKeyGiven  bool
-		privateKeyFlag  string
-		privateKeyGiven bool
-		tenantID        string
-		tenantGiven     bool
-		types           []string
-		status          string
-		author          string
-		authorContains  string
-		limit           int
-		beforeID        uint64
-		all             bool
-		asJSON          bool
+		serverFlag          string
+		serverGiven         bool
+		regionCodeFlag      string
+		regionCodeGiven     bool
+		publicKeyFlag       string
+		publicKeyGiven      bool
+		privateKeyFlag      string
+		privateKeyGiven     bool
+		tenantID            string
+		tenantGiven         bool
+		types               []string
+		typeGiven           bool
+		status              string
+		statusGiven         bool
+		author              string
+		authorGiven         bool
+		authorContains      string
+		authorContainsGiven bool
+		limit               int
+		beforeID            uint64
+		all                 bool
+		asJSON              bool
 	)
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -184,6 +189,7 @@ func parseAdminTenantEventsCommand(args []string) (adminTenantEventsOptions, err
 				return adminTenantEventsOptions{}, fmt.Errorf("--type requires an argument")
 			}
 			i++
+			typeGiven = true
 			// Both spellings the server accepts: a repeated flag and one
 			// comma-joined value.
 			for _, part := range strings.Split(args[i], ",") {
@@ -197,18 +203,21 @@ func parseAdminTenantEventsCommand(args []string) (adminTenantEventsOptions, err
 			}
 			i++
 			status = strings.TrimSpace(args[i])
+			statusGiven = true
 		case "--author":
 			if i+1 >= len(args) {
 				return adminTenantEventsOptions{}, fmt.Errorf("--author requires an argument")
 			}
 			i++
 			author = strings.TrimSpace(args[i])
+			authorGiven = true
 		case "--author-contains":
 			if i+1 >= len(args) {
 				return adminTenantEventsOptions{}, fmt.Errorf("--author-contains requires an argument")
 			}
 			i++
 			authorContains = strings.TrimSpace(args[i])
+			authorContainsGiven = true
 		case "--limit":
 			if i+1 >= len(args) {
 				return adminTenantEventsOptions{}, fmt.Errorf("--limit requires an argument")
@@ -240,6 +249,22 @@ func parseAdminTenantEventsCommand(args []string) (adminTenantEventsOptions, err
 			return adminTenantEventsOptions{}, fmt.Errorf("unknown flag %q\n%s", args[i], usage)
 		}
 	}
+	// A flag set to an empty value is a shell bug, not "no filter": treating it as
+	// omitted would return the whole unfiltered log to a script that asked for a
+	// dialed-down view.
+	for _, empty := range []struct {
+		name  string
+		given bool
+	}{
+		{name: "type", given: typeGiven && len(types) == 0},
+		{name: "status", given: statusGiven && status == ""},
+		{name: "author", given: authorGiven && author == ""},
+		{name: "author-contains", given: authorContainsGiven && authorContains == ""},
+	} {
+		if err := rejectEmptyOption(empty.name, "", empty.given); err != nil {
+			return adminTenantEventsOptions{}, err
+		}
+	}
 	if status != "" && !adminTenantEventStatusKnown(status) {
 		return adminTenantEventsOptions{}, fmt.Errorf("--status must be one of %s", strings.Join(adminTenantEventStatuses, ", "))
 	}
@@ -258,21 +283,15 @@ func parseAdminTenantEventsCommand(args []string) (adminTenantEventsOptions, err
 	if err := rejectEmptyFlag("tidbcloud-private-key", strings.TrimSpace(privateKeyFlag), privateKeyGiven); err != nil {
 		return adminTenantEventsOptions{}, err
 	}
-	r := ResolveCredentials()
-	server, err := quotaServer(serverFlag, regionCodeFlag, r.Server, true)
-	if err != nil {
-		return adminTenantEventsOptions{}, err
-	}
-	publicKey, privateKey := adminTiDBCloudKeys(publicKeyFlag, privateKeyFlag)
-	req, err := quotaRequest(strings.TrimSpace(tenantID), publicKey, privateKey)
+	target, err := resolveAdminTenantTarget(serverFlag, regionCodeFlag, tenantID, publicKeyFlag, privateKeyFlag)
 	if err != nil {
 		return adminTenantEventsOptions{}, err
 	}
 	return adminTenantEventsOptions{
 		Request: client.AdminTenantEventsRequest{
-			TenantID:       req.TenantID,
-			PublicKey:      req.PublicKey,
-			PrivateKey:     req.PrivateKey,
+			TenantID:       target.TenantID,
+			PublicKey:      target.PublicKey,
+			PrivateKey:     target.PrivateKey,
 			Types:          types,
 			Status:         status,
 			Author:         author,
@@ -280,7 +299,7 @@ func parseAdminTenantEventsCommand(args []string) (adminTenantEventsOptions, err
 			Limit:          limit,
 			BeforeID:       beforeID,
 		},
-		Server: server,
+		Server: target.Server,
 		All:    all,
 		AsJSON: asJSON,
 	}, nil
@@ -308,7 +327,7 @@ func printAdminTenantEvents(resp *client.AdminTenantEventsResponse) error {
 			event.CreatedAt.UTC().Format(time.RFC3339),
 			event.Type,
 			event.Status,
-			event.Author,
+			emptyAsDash(event.Author),
 			event.Summary,
 		)
 	}

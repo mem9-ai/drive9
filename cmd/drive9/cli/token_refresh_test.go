@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -216,6 +217,12 @@ func TestTokenRefreshRejectsBadFlags(t *testing.T) {
 	}{
 		{name: "grace over 24h", args: []string{"--grace", "25h"}, wantErr: "--grace must be at most 24h0m0s"},
 		{name: "grace under a second", args: []string{"--grace", "500ms"}, wantErr: "--grace must be at least 1s"},
+		{name: "empty grace", args: []string{"--grace", ""}, wantErr: "--grace must not be empty"},
+		{name: "blank grace", args: []string{"--grace", "   "}, wantErr: "--grace must not be empty"},
+		{name: "empty grace seconds", args: []string{"--grace-seconds", ""}, wantErr: "--grace-seconds must not be empty"},
+		{name: "empty ttl", args: []string{"--ttl", ""}, wantErr: "--ttl must not be empty"},
+		{name: "grace plus empty grace-seconds", args: []string{"--grace", "1h", "--grace-seconds", ""}, wantErr: "not both"},
+		{name: "bearer in argv", args: []string{"dat9_secret"}, wantErr: "refusing a token secret in argv"},
 		{name: "negative grace", args: []string{"--grace", "-1h"}, wantErr: "--grace must not be negative"},
 		{name: "grace and grace-seconds", args: []string{"--grace", "1h", "--grace-seconds", "60"}, wantErr: "not both"},
 		{name: "negative grace seconds", args: []string{"--grace-seconds", "-1"}, wantErr: "--grace-seconds must be a non-negative integer"},
@@ -306,7 +313,11 @@ func TestTokenRefreshPrintsTheTokenWhenTheContextCannotBeSaved(t *testing.T) {
 	t.Cleanup(resetCredentialCacheForTest)
 
 	// A config the process can read but not rewrite is exactly the failure the
-	// command has to survive: the server has already rotated by then.
+	// command has to survive: the server has already rotated by then. root ignores
+	// the mode, so there is nothing to pin there.
+	if os.Geteuid() == 0 {
+		t.Skip("root can rewrite a 0400 file")
+	}
 	if err := os.Chmod(configPath(), 0o400); err != nil {
 		t.Fatalf("chmod config: %v", err)
 	}
@@ -316,8 +327,8 @@ func TestTokenRefreshPrintsTheTokenWhenTheContextCannotBeSaved(t *testing.T) {
 	if err == nil {
 		t.Fatal("error = nil, want the save failure")
 	}
-	if !strings.Contains(err.Error(), "could not be saved") || !strings.Contains(err.Error(), "printed above") {
-		t.Fatalf("error = %q, want the save-failure recovery hint", err)
+	if !strings.Contains(err.Error(), "could not be saved") || !strings.Contains(err.Error(), "server-side rotation is committed") {
+		t.Fatalf("error = %q, want the save-failure summary", err)
 	}
 	// The replacement must still reach the caller, and only a saved context
 	// claims to have been updated.
@@ -329,6 +340,87 @@ func TestTokenRefreshPrintsTheTokenWhenTheContextCannotBeSaved(t *testing.T) {
 	}
 	if got := loadConfig().Contexts["owner"]; got == nil || got.APIKey != "owner-old" {
 		t.Fatalf("context = %+v, want the unchanged old credential", got)
+	}
+}
+
+// TestTokenRefreshNamedContextUsesItsOwnServer pins the credential-routing rule: a
+// named context that inherits its server must take it from DRIVE9_SERVER, never
+// from whichever context happens to be active.
+func TestTokenRefreshNamedContextUsesItsOwnServer(t *testing.T) {
+	var decoyHits int32
+	decoy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&decoyHits, 1)
+		http.Error(w, "decoy", http.StatusTeapot)
+	}))
+	defer decoy.Close()
+
+	var gotAuth string
+	realSrv := refreshTokenTestServer(t, func(r *http.Request) { gotAuth = r.Header.Get("Authorization") })
+	defer realSrv.Close()
+
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv(EnvServer, realSrv.URL)
+	cfg := &Config{Contexts: map[string]*Context{}}
+	if _, err := ctxAdd(cfg, "decoy", &Context{Type: PrincipalOwner, Server: decoy.URL, APIKey: "decoy-key"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctxAdd(cfg, "ci", &Context{Type: PrincipalOwner, APIKey: "ci-key"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.CurrentContext = "decoy"
+	if err := saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	resetCredentialCacheForTest()
+	t.Cleanup(resetCredentialCacheForTest)
+
+	stdout, err := captureStdoutE(t, func() error { return TokenRefresh([]string{"ci", "--grace", "1h"}) })
+	if err != nil {
+		t.Fatalf("TokenRefresh: %v", err)
+	}
+	if got := atomic.LoadInt32(&decoyHits); got != 0 {
+		t.Fatalf("active context server received %d requests; the named context's secret must not go there", got)
+	}
+	if gotAuth != "Bearer ci-key" {
+		t.Fatalf("Authorization = %q, want the named context's bearer", gotAuth)
+	}
+	if !strings.Contains(stdout, "context=ci") {
+		t.Fatalf("stdout = %q, want the named context note", stdout)
+	}
+}
+
+func TestTokenRefreshReportsAStdoutFailureAfterRotating(t *testing.T) {
+	srv := refreshTokenTestServer(t, nil)
+	defer srv.Close()
+
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv(EnvServer, srv.URL)
+	t.Setenv(EnvAPIKey, "owner-old")
+	resetCredentialCacheForTest()
+	t.Cleanup(resetCredentialCacheForTest)
+
+	closed, err := os.CreateTemp(t.TempDir(), "closed-stdout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	orig := os.Stdout
+	os.Stdout = closed
+	t.Cleanup(func() { os.Stdout = orig })
+
+	err = TokenRefresh([]string{"--print"})
+	if err == nil {
+		t.Fatal("error = nil, want the stdout write failure")
+	}
+	if !strings.Contains(err.Error(), "writing the replacement token to stdout failed") {
+		t.Fatalf("error = %q, want the write failure", err)
+	}
+	// The documented pipeline redirects stdout to a file; an empty or truncated
+	// secret file must not exit 0.
+	if strings.Contains(err.Error(), "dat9_new") {
+		t.Fatalf("error = %q, must not echo the token", err)
 	}
 }
 

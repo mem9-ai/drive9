@@ -321,6 +321,26 @@ func TestStatPrintsAProbeClassificationThatDiffersFromFileType(t *testing.T) {
 	}
 }
 
+func TestStatQuotesStreamValuesAndFoldsNegativeZero(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// A profile with a space and a tiny negative container start time.
+		_, _ = w.Write([]byte(`{"size":8,"isdir":false,"revision":1,"content_type":"video/mp4","file_type":"video","semantic_text":"","media":{"file_type":"video","start_seconds":-0.0001,"container":"mp4","streams":[{"index":0,"type":"video","codec":"h264","profile":"Constrained Baseline","resolution":"320x240"}]},"tags":{}}`))
+	}))
+	defer srv.Close()
+
+	out, err := captureStdoutE(t, func() error { return Stat(client.New(srv.URL, ""), []string{":/clip.mp4"}) })
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if !strings.Contains(out, `profile="Constrained Baseline"`) {
+		t.Fatalf("output = %q, want the quoted profile so the key=value line stays parseable", out)
+	}
+	if !strings.Contains(out, "media.start_seconds: 0\n") {
+		t.Fatalf("output = %q, want -0 folded to 0", out)
+	}
+}
+
 func TestStatOmitsMediaForNonMediaFile(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/v1/fs/note.txt" || !r.URL.Query().Has("stat") {
