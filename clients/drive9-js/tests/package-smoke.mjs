@@ -11,6 +11,7 @@ for (const format of ["import", "require"]) {
   test(`built ${format} SDK and adapter share error handling`, async (t) => {
     const sdk = format === "import" ? await import("drive9") : require("drive9");
     const { Drive9Fs } = format === "import" ? await import("drive9/just-bash") : require("drive9/just-bash");
+    const { createDrive9Tools } = format === "import" ? await import("drive9/ai") : require("drive9/ai");
     const server = createServer((req, res) => {
       const path = new URL(req.url, "http://localhost").pathname;
       if (path === "/v1/fs/missing") res.statusCode = 404;
@@ -42,5 +43,13 @@ for (const format of ["import", "require"]) {
     await assert.rejects(fs.readFile("/denied"), { code: "EACCES" });
     await assert.rejects(fs.appendFile("/conflict", "new"), { code: "EAGAIN" });
     await fs.rm("/concurrently-removed", { force: true });
+    const roTools = createDrive9Tools(client, { readOnly: true });
+    assert.deepEqual(Object.keys(roTools).sort(), [
+      "drive9_find",
+      "drive9_grep",
+      "drive9_ls",
+      "drive9_read",
+      "drive9_stat",
+    ]);
   });
 }
