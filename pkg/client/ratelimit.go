@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -78,24 +79,19 @@ func (c *Client) EnablePacingRetry() {
 	c.pacingRetryAttempts = admissionRetryAttempts
 }
 
-// sendWithRetry executes req and retries a pacing refusal of an idempotent
-// request. Only GET and HEAD are retried, and only a 429 (always) or a 503 that
-// states Retry-After (so a drain or an exhaustion the server wants the caller to
-// wait out is honored, while a plain 5xx is returned immediately). A request
-// with a body is never retried: the body cannot be replayed, and a
-// non-idempotent method could apply twice.
+// sendWithRetry executes req and retries a pacing refusal, when the client opted
+// in and the request can be replayed at all.
 func (c *Client) sendWithRetry(req *http.Request, hc *http.Client) (*http.Response, error) {
-	attempt := 0
-	for {
+	if !c.pacingRetryEligible(req) {
+		return hc.Do(req)
+	}
+	for attempt := 0; ; attempt++ {
 		resp, err := hc.Do(req)
 		if err != nil {
 			return nil, err
 		}
-		if c.pacingRetryAttempts <= 0 || attempt >= c.pacingRetryAttempts || !pacingRetryApplicable(req, resp) {
-			return resp, nil
-		}
-		delay, ok := pacingRetryDelay(resp)
-		if !ok || retryWouldOutlastDeadline(req.Context(), delay) {
+		delay, paced := pacingRetryDelay(resp)
+		if !paced || attempt >= c.pacingRetryAttempts || retryWouldOutlastDeadline(req.Context(), delay) {
 			return resp, nil
 		}
 		// The refusal is being replaced by a retry, so its body is dropped
@@ -110,47 +106,49 @@ func (c *Client) sendWithRetry(req *http.Request, hc *http.Client) (*http.Respon
 			return nil, req.Context().Err()
 		case <-timer.C:
 		}
-		attempt++
 		// A GET/HEAD carries no body, so replaying it needs no new payload.
 		req = req.Clone(req.Context())
 	}
 }
 
-// pacingRetryApplicable reports whether resp is a refusal worth retrying for
-// this request.
-func pacingRetryApplicable(req *http.Request, resp *http.Response) bool {
+// pacingRetryEligible reports whether the request may be replayed at all: the
+// client opted in, the method is idempotent, and there is no body to replay.
+func (c *Client) pacingRetryEligible(req *http.Request) bool {
+	if c == nil || req == nil || c.pacingRetryAttempts <= 0 {
+		return false
+	}
 	if req.Body != nil && req.Body != http.NoBody {
 		return false
 	}
-	switch req.Method {
-	case http.MethodGet, http.MethodHead:
-	default:
-		return false
-	}
-	switch resp.StatusCode {
-	case http.StatusTooManyRequests:
-		return true
-	case http.StatusServiceUnavailable:
-		// A 503 with no pacing hint may be a genuine outage or a drained server;
-		// retrying it would guess, so it is returned as-is.
-		return resp.Header.Get("Retry-After") != ""
-	default:
-		return false
-	}
+	return req.Method == http.MethodGet || req.Method == http.MethodHead
 }
 
-// pacingRetryDelay returns how long to wait before retrying a refusal.
+// pacingRetryDelay returns how long to wait before retrying a pacing refusal. It
+// is the one place the refusal contract is read: a 429 is always retried (with a
+// 1s fallback when a proxy dropped Retry-After), a 503 only when the server
+// stated Retry-After, and a window longer than admissionRetryMaxDelay is left to
+// the caller rather than slept for a shorter, useless period.
 func pacingRetryDelay(resp *http.Response) (time.Duration, bool) {
-	if delay, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok {
-		if delay > admissionRetryMaxDelay {
-			delay = admissionRetryMaxDelay
+	if resp == nil {
+		return 0, false
+	}
+	advertised, stated := parseRetryAfter(resp.Header.Get("Retry-After"))
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests:
+		if !stated {
+			return admissionRetryDefaultDelay, true
 		}
-		return delay, true
+	case http.StatusServiceUnavailable:
+		if !stated {
+			return 0, false
+		}
+	default:
+		return 0, false
 	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return admissionRetryDefaultDelay, true
+	if advertised > admissionRetryMaxDelay {
+		return 0, false
 	}
-	return 0, false
+	return advertised, true
 }
 
 // retryWouldOutlastDeadline reports whether waiting delay would leave no time to
@@ -212,16 +210,36 @@ func rateLimitInfoFromHeaders(header http.Header) *RateLimitInfo {
 // parseRateLimitFloat parses a RateLimit-Limit/Remaining value. The server
 // writes these as whole numbers today, but they are quantities rather than
 // counts, so a fractional value from a future server is still accepted.
+// strconv accepts "NaN" and "Inf" spellings, which no header can mean as a
+// budget and which would poison numeric comparisons and JSON diagnostics, so a
+// non-finite value is rejected here.
 func parseRateLimitFloat(value string) (float64, bool) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0, false
 	}
 	parsed, err := strconv.ParseFloat(value, 64)
-	if err != nil || parsed < 0 {
+	if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 {
 		return 0, false
 	}
+	if parsed == 0 {
+		// Fold -0 into 0 so a JSON diagnostic cannot print "-0".
+		parsed = 0
+	}
 	return parsed, true
+}
+
+// attachPacingHeaders copies the pacing contract from header onto statusErr, so
+// every *StatusError carries it however it was built. readError is the live
+// response path; the layer and runtime helpers build the error from a body they
+// already read, and must not drop what the headers said.
+func attachPacingHeaders(statusErr *StatusError, header http.Header) *StatusError {
+	if statusErr == nil {
+		return nil
+	}
+	statusErr.RetryAfter = retryAfterFromHeaders(header)
+	statusErr.RateLimit = rateLimitInfoFromHeaders(header)
+	return statusErr
 }
 
 // retryAfterFromHeaders returns the Retry-After delay a response carries, or

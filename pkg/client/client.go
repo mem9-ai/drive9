@@ -1764,9 +1764,7 @@ func readError(resp *http.Response) error {
 	// The pacing contract rides on the headers, not the body, so every error
 	// keeps it: a caller that wants to pace itself does not have to parse the
 	// message string.
-	statusErr.RetryAfter = retryAfterFromHeaders(resp.Header)
-	statusErr.RateLimit = rateLimitInfoFromHeaders(resp.Header)
-	return statusErr
+	return attachPacingHeaders(statusErr, resp.Header)
 }
 
 func (c *Client) SQL(query string) ([]map[string]interface{}, error) {

@@ -448,7 +448,7 @@ func runtimeHTTPStartError(resp *http.Response) error {
 		// runtime's start is not idempotent, so it waits longer rather than
 		// retrying immediately.
 		retry := 5 * time.Second
-		if delay, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok && delay > 0 {
+		if delay := RetryAfterOf(err); delay > 0 {
 			retry = delay
 		}
 		return &RuntimeBusyError{Message: err.Error(), RetryAfter: retry}
@@ -566,16 +566,16 @@ func readRuntimeHTTPError(resp *http.Response) error {
 		return readErr
 	}
 	if len(body) > maxRuntimeFrameBytes {
-		return &StatusError{StatusCode: resp.StatusCode, Message: "error response exceeds size limit"}
+		return attachPacingHeaders(&StatusError{StatusCode: resp.StatusCode, Message: "error response exceeds size limit"}, resp.Header)
 	}
 	var result struct {
 		Error string `json:"error"`
 		Code  string `json:"code"`
 	}
 	if json.Unmarshal(body, &result) == nil && result.Error != "" {
-		return &StatusError{StatusCode: resp.StatusCode, Message: result.Error, Code: result.Code}
+		return attachPacingHeaders(&StatusError{StatusCode: resp.StatusCode, Message: result.Error, Code: result.Code}, resp.Header)
 	}
-	return &StatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+	return attachPacingHeaders(&StatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("HTTP %d", resp.StatusCode)}, resp.Header)
 }
 
 func requireJSONEOF(decoder *json.Decoder) error {
