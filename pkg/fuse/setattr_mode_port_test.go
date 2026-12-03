@@ -5,6 +5,7 @@ package fuse
 
 import (
 	"context"
+	"syscall"
 	"testing"
 	"time"
 
@@ -54,5 +55,32 @@ func TestPortSetAttrModeNonOwnerGate(t *testing.T) {
 	}
 	if _, merr := f.checkSetAttrModeForCaller(owner, entry, mk(0o4777)); merr != nil {
 		t.Fatalf("root chmod rejected: %v", merr)
+	}
+}
+
+func TestLayerSetAttrKeepsLocalSetidBits(t *testing.T) {
+	f, err := New(Options{
+		Extensions: []fs.Handler{fs.HandlerFunc(func(_ context.Context, op *fs.Op, _ fs.Next) (fs.Result, error) {
+			if op.Kind != fs.OpSetAttr {
+				return fs.Result{}, fs.ErrUnsupported
+			}
+			return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: 0o4755}}, nil
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.layerFence = &layerMountBinding{}
+	ino := f.inodes.Lookup("/file", false, 0, time.Now())
+	f.inodes.UpdateMode(ino, syscall.S_IFREG|0o755)
+	in := &gofuse.SetAttrIn{}
+	in.NodeId, in.Valid, in.Mtime = ino, gofuse.FATTR_MTIME, 12345
+	var out gofuse.AttrOut
+	if st := f.SetAttr(nil, in, &out); st != gofuse.OK || out.Mode&0o7777 != 0o755 {
+		t.Fatalf("mtime-only SetAttr status %v, mode %04o, want 0755", st, out.Mode&0o7777)
+	}
+	in.Valid, in.Mode = gofuse.FATTR_MODE, 0o4755
+	if st := f.SetAttr(nil, in, &out); st != gofuse.OK || out.Mode&0o7777 != 0o4755 {
+		t.Fatalf("explicit chmod status %v, mode %04o, want 4755", st, out.Mode&0o7777)
 	}
 }

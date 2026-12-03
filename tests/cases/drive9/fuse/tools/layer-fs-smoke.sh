@@ -436,6 +436,21 @@ if [ "$RUN_LAYER_FUSE_SMOKE" = "1" ]; then
     check_eq "FUSE layer mount acquires odd fence 1" "$(drive9 fs layer inspect --json "$fuse_id" | jq -r '.fence')" "1"
 
     mkdir -p "$MOUNT_POINT/fusedir"
+    check_cmd "FUSE exclusive executable create and two writes" \
+      python3 - "$MOUNT_POINT/fusedir/executable" <<'PY'
+import os
+import stat
+import sys
+
+os.umask(0o022)
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o755)
+try:
+    assert os.write(fd, b"#!/bin/sh\n") == 10
+    assert os.write(fd, b"exit 0\n") == 7
+    assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o755
+finally:
+    os.close(fd)
+PY
     printf 'fuse-layer-write' >"$MOUNT_POINT/fusedir/a.txt"
     mv "$MOUNT_POINT/fusedir/a.txt" "$MOUNT_POINT/fusedir/b.txt"
     ln -s "b.txt" "$MOUNT_POINT/fusedir/s.txt"
@@ -449,6 +464,14 @@ if [ "$RUN_LAYER_FUSE_SMOKE" = "1" ]; then
     wait "$MOUNT_PID"
     MOUNT_PID=""
     check_eq "FUSE umount releases lease to even fence 2" "$(drive9 fs layer inspect --json "$fuse_id" | jq -r '.fence')" "2"
+    executable_path="$TEST_ROOT/fusedir/executable"
+    check_eq "FUSE executable keeps both writes after umount" \
+      "$(drive9 fs --layer "$fuse_id" cat ":$executable_path")" \
+      $'#!/bin/sh\nexit 0'
+    check_eq "FUSE executable keeps mode 0755 after umount" \
+      "$(curl -fsSI -H "Authorization: Bearer $API_KEY" \
+        "$BASE/v1/views/$fuse_id/v1/fs$executable_path" | \
+        awk 'tolower($1) == "x-dat9-mode:" {print $2 + 0}')" "493"
     if grep -E "$LAYER_FUSE_LOG_AUDIT_PATTERN" "$MOUNT_LOG" >/dev/null 2>&1; then
       echo "FAIL FUSE mount log matched audit pattern" >&2
       grep -E "$LAYER_FUSE_LOG_AUDIT_PATTERN" "$MOUNT_LOG" >&2 || true

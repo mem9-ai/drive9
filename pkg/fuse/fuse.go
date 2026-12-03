@@ -2052,8 +2052,14 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	// immutable under setattr: restore it from the entry before settling
 	// the mode anywhere (entry, listing row, reply), or a stripped type
 	// retypes the live kernel inode and every later op on it dies with EIO.
-	if e, eok := f.inodes.GetEntry(input.NodeId); eok && e.HasMode && e.Mode&syscall.S_IFMT != 0 && res.Attr.Mode&syscall.S_IFMT == 0 {
-		res.Attr.Mode = e.Mode&syscall.S_IFMT | res.Attr.Mode&0o7777
+	if e, eok := f.inodes.GetEntry(input.NodeId); eok && e.HasMode {
+		if e.Mode&syscall.S_IFMT != 0 && res.Attr.Mode&syscall.S_IFMT == 0 {
+			res.Attr.Mode = e.Mode&syscall.S_IFMT | res.Attr.Mode&0o7777
+		}
+		if f.layerFence != nil && !op.HasMode && res.Attr.Rev == 0 && e.Mode&syscall.S_IFMT == syscall.S_IFREG {
+			// A synthesized reply may predate the inode's local killpriv update.
+			res.Attr.Mode = res.Attr.Mode&^0o6000 | e.Mode&0o6000
+		}
 	}
 	// v1 settles a setattr in place (UpdateMode/UpdateSize +
 	// cacheEntryForPath): the inode entry and the cached listing entry must
