@@ -1182,3 +1182,24 @@ func TestFatalSilentExitKeepsStderrClean(t *testing.T) {
 		t.Fatalf("code=%d stderr=%q", code, output)
 	}
 }
+
+func TestDispatchMCP(t *testing.T) {
+	orig := mcpHandler
+	t.Cleanup(func() { mcpHandler = orig })
+
+	var gotArgs []string
+	called := false
+	mcpHandler = func(args []string) error {
+		called = true
+		gotArgs = append([]string(nil), args...)
+		return nil
+	}
+
+	dispatch("mcp", []string{"--read-only", "--root", "/workspace"})
+	if !called {
+		t.Fatal("expected mcpHandler to be called")
+	}
+	if len(gotArgs) != 3 || gotArgs[0] != "--read-only" || gotArgs[1] != "--root" || gotArgs[2] != "/workspace" {
+		t.Fatalf("got args = %v, want [--read-only --root /workspace]", gotArgs)
+	}
+}

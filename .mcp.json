@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "drive9": {
+      "command": "drive9",
+      "args": ["mcp"]
+    }
+  }
+}
