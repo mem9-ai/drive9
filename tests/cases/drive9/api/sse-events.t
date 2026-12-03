@@ -275,6 +275,19 @@ def write_backlog(count):
     return f"put ({workers} keep-alive worker(s))"
 
 
+def seed_sequences(captured):
+    """(s1, s2) of the two seed mutations, selected by actor.
+
+    Selecting by actor rather than "the first two file_changed events" keeps the
+    case honest when a retried seed PUT duplicates an event: the extra one is
+    just another actor-1 hint, not evidence that seed-v2 was delivered.
+    """
+    v1 = [d for e, d in captured if e == "file_changed" and d.get("actor") == "sse-actor-1"]
+    v2 = [d for e, d in captured if e == "file_changed" and d.get("actor") == "sse-actor-2"]
+    assert v1 and v2, captured
+    return int(v1[0]["seq"]), int(v2[0]["seq"])
+
+
 mode = sys.argv[1]
 if mode == "initial-sync":
     _ensure_dir(SSE_ROOT)
@@ -305,8 +318,12 @@ elif mode == "live-and-replay":
                     captured.append((cur_ev, d))
                     if cur_ev == "heartbeat":
                         ready.set()
-                    fc = [x for e, x in captured if e == "file_changed"]
-                    if len(fc) >= 2:
+                    # Wait for the second mutation by actor (see seed_sequences),
+                    # not for "two file_changed events".
+                    if any(
+                        e == "file_changed" and x.get("actor") == "sse-actor-2"
+                        for e, x in captured
+                    ):
                         break
         finally:
             conn.close()
@@ -319,11 +336,8 @@ elif mode == "live-and-replay":
     http_req("PUT", f"/v1/fs{SSE_ROOT}/seed.txt", b"seed-v2", headers={"X-Dat9-Actor": "sse-actor-2"})
     t.join(15.0)
 
-    fc = [d for e, d in captured if e == "file_changed"]
-    assert len(fc) >= 2, captured
-    s1, s2 = int(fc[0]["seq"]), int(fc[1]["seq"])
+    s1, s2 = seed_sequences(captured)
     assert s2 > s1, (s1, s2)
-    assert fc[0].get("actor") == "sse-actor-1", fc[0]
 
     # Replay since S1 -> must deliver S2 + heartbeat without seq_too_old/server_restart
     rep, _ = read_sse_until(
@@ -333,8 +347,10 @@ elif mode == "live-and-replay":
     )
     reasons = [d.get("reason") for e, d in rep if e == "reset"]
     assert "seq_too_old" not in reasons and "server_restart" not in reasons, rep
+    # Any duplicate from a retried insert may be sequenced around S2, so require
+    # S2 to be replayed rather than to be the last row in the window.
     rep_fc = [d for e, d in rep if e == "file_changed"]
-    assert int(rep_fc[-1]["seq"]) == s2, rep_fc
+    assert any(int(d["seq"]) == s2 for d in rep_fc), rep_fc
 
     with open(STATE_FILE, "w") as f:
         json.dump({"s1": s1, "s2": s2}, f)
@@ -379,9 +395,12 @@ elif mode == "backlog-1050":
     # cleanup.
     try:
         st, _ = http_req("DELETE", f"/v1/fs{SSE_ROOT}?recursive=1", timeout=120)
-        print(f"cleanup: DELETE {SSE_ROOT} -> {st}")
+        if st == 200:
+            print(f"cleanup: DELETE {SSE_ROOT} -> {st}")
+        else:
+            print(f"cleanup WARNING: DELETE {SSE_ROOT} -> {st}; the backlog may be left on the target")
     except Exception as err:  # cleanup must not decide the claim
-        print(f"cleanup: DELETE {SSE_ROOT} failed: {err!r}")
+        print(f"cleanup WARNING: DELETE {SSE_ROOT} failed: {err!r}; the backlog may be left on the target")
 
 print(f"ok: {mode}")
 PYEOF
