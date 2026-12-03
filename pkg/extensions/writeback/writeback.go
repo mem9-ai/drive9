@@ -10405,19 +10405,12 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 	hasInherited bool,
 ) error {
 	var lockedPath string
-	var uploadRelease func()
-	var pathUnlock func()
-	releaseLocks := func() {
-		if pathUnlock != nil {
-			pathUnlock()
-			pathUnlock = nil
+	var unlockTarget func()
+	defer func() {
+		if unlockTarget != nil {
+			unlockTarget()
 		}
-		if uploadRelease != nil {
-			uploadRelease()
-			uploadRelease = nil
-		}
-	}
-	defer releaseLocks()
+	}()
 
 	for {
 		h.mu.Lock()
@@ -10430,6 +10423,10 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 		if targetPath == "" {
 			targetPath = commitPath
 		}
+		if h.stageNameChanged == nil {
+			h.stageNameChanged = make(chan struct{})
+		}
+		changed := h.stageNameChanged
 		h.mu.Unlock()
 		if targetPath == "" {
 			h.mu.Lock()
@@ -10437,10 +10434,49 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 			h.mu.Unlock()
 			return nil
 		}
-		if h.w.wbCache != nil && h.w.uploader != nil {
-			uploadRelease = h.w.uploader.acquirePath(targetPath)
+
+		waitCtx, cancelWait := context.WithCancel(ctx)
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			select {
+			case <-changed:
+				cancelWait()
+			case <-waitCtx.Done():
+			}
+		}()
+		unlock, lerr := h.w.lockChmodTarget(waitCtx, targetPath)
+		cancelWait()
+		<-stopped
+		if lerr != nil {
+			if ctx.Err() == nil {
+				select {
+				case <-changed:
+					continue
+				default:
+				}
+			}
+			retErr := lerr
+			if cerr := ctx.Err(); cerr != nil {
+				retErr = mapErr(cerr)
+			}
+			if hasOrigModeSeq {
+				h.mu.Lock()
+				fallbackMode, hasFallback := h.pendingMode, h.hasPendingMode
+				if !hasFallback && hasInherited && h.modeSeq == origModeSeq {
+					fallbackMode, hasFallback = inheritedMode&0o7777, true
+				}
+				h.mu.Unlock()
+				effectiveCachePutGen := uint64(0)
+				if targetPath == commitPath {
+					effectiveCachePutGen = cachePutGen
+				}
+				return h.armPostCommitModeRetry(targetPath, effectiveCachePutGen, origCacheGen, landedSize, fallbackMode, hasFallback, origCacheModeGen, retErr)
+			}
+			return retErr
 		}
-		pathUnlock = h.w.pathLocks.lock(targetPath)
+		unlockTarget = unlock
+
 		h.mu.Lock()
 		if h.unlinked {
 			h.clearPostCommitModeLocked()
@@ -10456,7 +10492,8 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 			lockedPath = targetPath
 			break
 		}
-		releaseLocks()
+		unlockTarget()
+		unlockTarget = nil
 	}
 
 	var observedGen, observedModeGen uint64
@@ -10517,7 +10554,11 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 				h.mu.Unlock()
 				return err
 			}
-			return h.armPostCommitModeRetry(commitPath, cachePutGen, origCacheGen, landedSize, modeSnapshot, hasModeSnapshot, origCacheModeGen, err)
+			effectiveCachePutGen := uint64(0)
+			if cacheStillMatches {
+				effectiveCachePutGen = cachePutGen
+			}
+			return h.armPostCommitModeRetry(lockedPath, effectiveCachePutGen, origCacheGen, landedSize, modeSnapshot, hasModeSnapshot, origCacheModeGen, err)
 		}
 	}
 
