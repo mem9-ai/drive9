@@ -30,7 +30,14 @@ timeout = "5m"
 name = "drive9/api/sse-events"
 tier = "pr-no-mount"
 no_mount = true
-timeout = "5m"
+# 1050-event backlog: the case runs under its own wall-clock budget
+# (SSE_CASE_BUDGET_SECONDS, 420s) -- 15s initial sync, 15s live delivery, a 180s
+# write-burst cap, a 180s replay ceiling, and a 135s reserve for the recursive
+# cleanup. The reserve is best effort, not a guarantee: the runner kills the
+# process group when THIS timeout expires with no grace period, and a read can
+# overshoot its ceiling by one socket timeout, so this stays comfortably above
+# the case budget rather than relying on the reserve alone.
+timeout = "8m"
 
 [[case]]
 name = "drive9/cli/cli"
