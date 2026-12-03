@@ -3930,14 +3930,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				h.mu.Lock()
 				migrated := h.extent != nil
 				unlinked := h.unlinked
-				mode, hasMode := h.visibleModeLocked()
+				mode, hasMode, cachedMode := h.visibleModeLocked()
 				h.mu.Unlock()
 				if unlinked && namedHandle {
 					// The named handle is anonymous (its name was
 					// unlinked): truncate only this descriptor's buffer —
 					// the recycled path belongs to another object now.
 					if err := h.truncateLocal(ctx, op.Size); err == nil {
-						return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: modeOr644(mode, hasMode), Size: op.Size}}, nil
+						return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: modeOr644(mode, hasMode), Size: op.Size}, ModeFromHandleCache: cachedMode}, nil
 					}
 				} else if migrated && !unlinked {
 					// A migrated handle's data plane lives on the extent
@@ -3970,7 +3970,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 							mode = w.currentModeOf(ctx, op.Path)
 						}
 						w.invalidate(op.Path, op.Size)
-						return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: mode, Size: op.Size}}, nil
+						return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: mode, Size: op.Size}, ModeFromHandleCache: cachedMode}, nil
 					} else {
 						// A refused admission (dirty sibling, busy set, or
 						// a failed base preload) leaves every image
@@ -4061,14 +4061,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if h := w.handleFor(op.Path); h != nil {
 				h.mu.Lock()
 				unlinked := h.unlinked
-				mode, hasMode := h.visibleModeLocked()
+				mode, hasMode, cachedMode := h.visibleModeLocked()
 				size := h.baseSize
 				if h.buf != nil {
 					size = h.buf.Size()
 				}
 				h.mu.Unlock()
 				if !unlinked {
-					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: modeOr644(mode, hasMode), Size: size, Mtime: op.Mtime}}, nil
+					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: modeOr644(mode, hasMode), Size: size, Mtime: op.Mtime}, ModeFromHandleCache: cachedMode}, nil
 				}
 			}
 			if w.wbCache != nil {
@@ -8503,11 +8503,11 @@ func modeOr644(mode uint32, hasMode bool) uint32 {
 	return mode
 }
 
-func (h *bufferingHandle) visibleModeLocked() (uint32, bool) {
+func (h *bufferingHandle) visibleModeLocked() (mode uint32, present, cached bool) {
 	if h.hasPendingMode {
-		return h.pendingMode, true
+		return h.pendingMode, true, false
 	}
-	return h.knownMode, h.hasKnownMode
+	return h.knownMode, h.hasKnownMode, h.hasKnownMode
 }
 
 // MarkPublished retires a pending creation whose publication another

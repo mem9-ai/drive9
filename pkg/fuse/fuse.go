@@ -2052,20 +2052,29 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	// immutable under setattr: restore it from the entry before settling
 	// the mode anywhere (entry, listing row, reply), or a stripped type
 	// retypes the live kernel inode and every later op on it dies with EIO.
+	preserveInodeMode := false
 	if e, eok := f.inodes.GetEntry(input.NodeId); eok && e.HasMode {
 		if e.Mode&syscall.S_IFMT != 0 && res.Attr.Mode&syscall.S_IFMT == 0 {
 			res.Attr.Mode = e.Mode&syscall.S_IFMT | res.Attr.Mode&0o7777
 		}
-		if f.layerFence != nil && !op.HasMode && res.Attr.Rev == 0 && e.Mode&syscall.S_IFMT == syscall.S_IFREG {
-			// A synthesized reply may predate the inode's local killpriv update.
-			res.Attr.Mode = res.Attr.Mode&^0o6000 | e.Mode&0o6000
+		if f.layerFence != nil && !op.HasMode && e.Mode&syscall.S_IFMT == syscall.S_IFREG {
+			if res.ModeFromHandleCache {
+				// The handle's cached mode may predate a sibling's chmod.
+				res.Attr.Mode = e.Mode
+				preserveInodeMode = true
+			} else if res.Attr.Rev == 0 {
+				// A synthesized reply may predate the inode's local killpriv update.
+				res.Attr.Mode = res.Attr.Mode&^0o6000 | e.Mode&0o6000
+			}
 		}
 	}
 	// v1 settles a setattr in place (UpdateMode/UpdateSize +
 	// cacheEntryForPath): the inode entry and the cached listing entry must
 	// carry the new mode/size immediately, or the next GetAttr inside the
 	// attr TTL serves the pre-setattr values from the namespace cache.
-	f.inodes.UpdateMode(input.NodeId, res.Attr.Mode)
+	if !preserveInodeMode {
+		f.inodes.UpdateMode(input.NodeId, res.Attr.Mode)
+	}
 	if input.Valid&gofuse.FATTR_MODE != 0 {
 		// A successful chmod advances ctime only (v1): bumping the entry
 		// mtime made a pure permission change look like a content change
