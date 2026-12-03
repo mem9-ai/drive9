@@ -28,7 +28,12 @@ SSE_BACKLOG_COUNT="${SSE_BACKLOG_COUNT:-1050}"
 SSE_BATCH_ITEMS="${SSE_BATCH_ITEMS:-128}"
 SSE_WRITE_WORKERS="${SSE_WRITE_WORKERS:-8}"
 SSE_REPLAY_MAX_SECONDS="${SSE_REPLAY_MAX_SECONDS:-90}"
-SSE_REPLAY_CEILING_SECONDS="${SSE_REPLAY_CEILING_SECONDS:-240}"
+# Phases must fit inside the case timeout (suites.toml): 15s initial sync, 15s
+# live delivery, the write burst, this replay ceiling, and the recursive
+# cleanup (90s in the helper). The runner kills the process group when the case
+# budget expires, which would cut the EXIT trap's DELETE mid-flight, so keep the
+# sum well under the timeout rather than relying on a grace period.
+SSE_REPLAY_CEILING_SECONDS="${SSE_REPLAY_CEILING_SECONDS:-180}"
 SSE_ROOT="/sse-contract-$$-$(date +%s)"
 HELPER="$RUN_DIR/sse_helper.py"
 export SSE_BACKLOG_COUNT SSE_BATCH_ITEMS SSE_WRITE_WORKERS SSE_REPLAY_MAX_SECONDS \
@@ -65,8 +70,8 @@ BATCH_ITEMS_MAX = 128
 BATCH_ITEMS = max(1, min(BATCH_ITEMS_MAX, int(os.environ.get("SSE_BATCH_ITEMS", "128"))))
 WRITE_WORKERS = int(os.environ.get("SSE_WRITE_WORKERS", "8"))
 REPLAY_MAX_S = float(os.environ.get("SSE_REPLAY_MAX_SECONDS", "90"))
-REPLAY_CEILING_S = float(os.environ.get("SSE_REPLAY_CEILING_SECONDS", "240"))
-CLEANUP_TIMEOUT_S = 120.0
+REPLAY_CEILING_S = float(os.environ.get("SSE_REPLAY_CEILING_SECONDS", "180"))
+CLEANUP_TIMEOUT_S = 90.0
 STATE_FILE = os.path.join(os.environ["RUN_DIR"], "sse_state.json")
 
 _PARSED = urllib.parse.urlparse(SERVER)
@@ -106,6 +111,10 @@ _CONN_ERRORS = (
     # close_notify raises SSLEOFError, which is an SSLError -> OSError, not a
     # ConnectionError.
     ssl.SSLError,
+    # A mutation can commit and then lose the tail of its HTTP 200 body; that
+    # surfaces as IncompleteRead (an HTTPException), i.e. the same ambiguous
+    # outcome as a dropped response.
+    http.client.IncompleteRead,
 )
 
 
@@ -188,7 +197,7 @@ def _outcome_note(outcome):
         "done": "the stream reached the expected backlog",
         "silent": "the stream sent nothing before the socket read timeout",
         "eof": "the server closed the stream",
-        "deadline": f"the {REPLAY_CEILING_S:.0f}s replay ceiling expired",
+        "deadline": "the read ceiling expired",
     }.get(outcome, outcome)
 
 
@@ -301,10 +310,12 @@ def _batch_write(items, replay=False):
 
 
 def write_backlog(count):
-    """Create `count` distinct files under $SSE_ROOT/backlog; return how.
+    """Create `count` distinct files under $SSE_ROOT/backlog.
 
-    Chunks run on a worker pool because the target's per-item cost is what
-    remains: one serial batch of 128 is roughly as slow as 128 serial writes.
+    Returns (how, expected_paths); the caller matches replay frames against that
+    exact set, so a lookalike path cannot stand in for a missing file. Chunks
+    run on a worker pool because the target's per-item cost is what remains: one
+    serial batch of 128 is roughly as slow as 128 serial writes.
     """
     paths = [f"{SSE_ROOT}/backlog/file-{i}.txt" for i in range(1, count + 1)]
     workers = max(1, min(WRITE_WORKERS, len(paths)))
@@ -323,28 +334,67 @@ def write_backlog(count):
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             list(pool.map(send, chunks))
-        return f"batch-write ({len(chunks)} request(s), {workers} worker(s))"
+        return f"batch-write ({len(chunks)} request(s), {workers} worker(s))", set(paths)
 
     def put(path):
         _mutation("PUT", f"/v1/fs{path}", b"x", {"X-Dat9-Expected-Revision": "0"})
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         list(pool.map(put, paths))
-    return f"put ({workers} keep-alive worker(s))"
+    return f"put ({workers} keep-alive worker(s))", set(paths)
+
+
+def backlog_progress(expected):
+    """O(1)-per-frame progress tracker for the backlog replay.
+
+    Returns (seen, heartbeats, progressed): only a *new* path from the exact set
+    the writer created advances the replay, and a heartbeat only marks the
+    stream current.
+    """
+    seen = set()
+    heartbeats = []
+
+    def progressed(event, data):
+        if event == "heartbeat":
+            heartbeats.append(data)
+            return False
+        if event != "file_changed":
+            return False
+        path = data.get("path")
+        if path not in expected or path in seen:
+            return False
+        seen.add(path)
+        return True
+
+    return seen, heartbeats, progressed
+
+
+def is_seed_event(event, data):
+    """A seed mutation: matched by the run-unique path *and* its actor tag.
+
+    The actor tags are fixed per case, so two runs on the same shared tenant
+    must not be able to read (or stop on) each other's frames.
+    """
+    return event == "file_changed" and data.get("path") == f"{SSE_ROOT}/seed.txt"
 
 
 def seed_sequences(captured):
-    """(s1, s2) of the two seed mutations, selected by actor.
+    """(lo, hi) seqs of the two seed mutations, matched by path + actor.
 
-    Selecting by actor rather than "the first two file_changed events" is what
-    the claim actually says: both mutations must be delivered live and in order.
-    A duplicate actor-1 frame (possible only if a write were replayed without a
-    precondition) is just another actor-1 hint, never evidence of seed-v2.
+    The pair is returned in seq order rather than actor order: fs_events assigns
+    a seq when the insert lands, and an insert that had to be retried is
+    sequenced when it flushes (see docs/design/sse-event-log-retention.md), so
+    seed-v1 may legitimately be sequenced after seed-v2.
     """
-    v1 = [d for e, d in captured if e == "file_changed" and d.get("actor") == "sse-actor-1"]
-    v2 = [d for e, d in captured if e == "file_changed" and d.get("actor") == "sse-actor-2"]
-    assert v1 and v2, captured
-    return int(v1[0]["seq"]), int(v2[0]["seq"])
+    def seq(actor):
+        for event, data in captured:
+            if is_seed_event(event, data) and data.get("actor") == actor:
+                return int(data["seq"])
+        return None
+
+    s1, s2 = seq("sse-actor-1"), seq("sse-actor-2")
+    assert s1 is not None and s2 is not None, captured
+    return min(s1, s2), max(s1, s2)
 
 
 mode = sys.argv[1]
@@ -361,23 +411,24 @@ if mode == "initial-sync":
 elif mode == "live-and-replay":
     captured = []
     ready = threading.Event()
+    delivered = threading.Event()
 
     def subscriber():
-        def release_writers(event, data):
+        def observe(event, data):
+            # Capture inside the reader: a join timeout must not discard the
+            # frames that did arrive.
+            captured.append((event, data))
             if event == "heartbeat":
                 ready.set()
+            if any(is_seed_event(e, d) and d.get("actor") == "sse-actor-1" for e, d in captured) and any(
+                is_seed_event(e, d) and d.get("actor") == "sse-actor-2" for e, d in captured
+            ):
+                delivered.set()
 
-        # Wait for the second mutation by actor (see seed_sequences), not for
-        # "two file_changed events", and reuse the one SSE framing loop.
-        rep, _outcome = read_sse_until(
-            0,
-            lambda es: any(
-                e == "file_changed" and d.get("actor") == "sse-actor-2" for e, d in es
-            ),
-            20.0,
-            on_frame=release_writers,
-        )
-        captured.extend(rep)
+        # The read budget has to outlive the two seed writes (each may use a 60s
+        # socket budget plus one replay), so `delivered` bounds the wait, not
+        # this ceiling.
+        read_sse_until(0, lambda _es: delivered.is_set(), 60.0, on_frame=observe)
 
     t = threading.Thread(target=subscriber, daemon=True)
     t.start()
@@ -394,26 +445,34 @@ elif mode == "live-and-replay":
         "PUT", f"/v1/fs{SSE_ROOT}/seed.txt", b"seed-v2",
         {"X-Dat9-Actor": "sse-actor-2", "X-Dat9-Expected-Revision": "1"},
     )
-    t.join(15.0)
+    assert delivered.wait(15.0), f"both seed mutations must be delivered live, got {captured}"
+    t.join(5.0)
 
-    s1, s2 = seed_sequences(captured)
-    assert s2 > s1, (s1, s2)
+    lo, hi = seed_sequences(captured)
+    assert lo != hi, (lo, hi)
 
-    # Replay since S1 -> must deliver S2 + heartbeat without seq_too_old/server_restart
-    rep, _ = read_sse_until(
-        s1,
-        lambda es: any(e == "file_changed" and int(d["seq"]) >= s2 for e, d in es) and any(e == "heartbeat" for e, _ in es),
+    # Replay from the earlier cursor: the later mutation must be delivered again
+    # with a heartbeat, and without seq_too_old/server_restart.
+    rep, replay_outcome = read_sse_until(
+        lo,
+        lambda es: any(e == "file_changed" and int(d["seq"]) >= hi for e, d in es)
+        and any(e == "heartbeat" for e, _ in es),
         20.0,
     )
     reasons = [d.get("reason") for e, d in rep if e == "reset"]
     assert "seq_too_old" not in reasons and "server_restart" not in reasons, rep
-    # Any duplicate from a retried insert may be sequenced around S2, so require
-    # S2 to be replayed rather than to be the last row in the window.
+    assert replay_outcome == "done", (
+        f"replay since {lo} did not reach {hi} together with a heartbeat: "
+        f"{_outcome_note(replay_outcome)} (outcome={replay_outcome}, events={rep[-3:]})"
+    )
+    # A retried insert may be sequenced around the target seq, so require it to
+    # be present in the window rather than to be the last row.
     rep_fc = [d for e, d in rep if e == "file_changed"]
-    assert any(int(d["seq"]) == s2 for d in rep_fc), rep_fc
+    assert any(int(d["seq"]) == hi for d in rep_fc), rep_fc
 
     with open(STATE_FILE, "w") as f:
-        json.dump({"s1": s1, "s2": s2}, f)
+        # The backlog replays from the later seed event.
+        json.dump({"s2": hi}, f)
 
 elif mode == "backlog-1050":
     assert os.path.exists(STATE_FILE), (
@@ -423,27 +482,13 @@ elif mode == "backlog-1050":
         s2 = int(json.load(f)["s2"])
 
     started = time.time()
-    how = write_backlog(BACKLOG)
+    how, expected = write_backlog(BACKLOG)
     print(f"backlog: {BACKLOG} files via {how} in {time.time() - started:.1f}s")
 
-    # Count distinct paths under our own prefix, O(1) per frame: a duplicated
-    # file_changed frame (or another tenant's write on a shared deployment) must
-    # not stand in for a missing backlog file.
-    prefix = f"{SSE_ROOT}/backlog/"
-    seen = set()
-    heartbeats = []
-
-    def progressed(event, data):
-        if event == "heartbeat":
-            heartbeats.append(data)
-            return False
-        if event != "file_changed":
-            return False
-        path = data.get("path")
-        if not isinstance(path, str) or not path.startswith(prefix) or path in seen:
-            return False
-        seen.add(path)
-        return True
+    # Count distinct paths from the exact set the writer created: a duplicated
+    # frame, a lookalike path, or another tenant's write on a shared deployment
+    # must not stand in for a missing backlog file.
+    seen, heartbeats, progressed = backlog_progress(expected)
 
     def drained(_events):
         return len(seen) >= BACKLOG and bool(heartbeats)
@@ -469,10 +514,12 @@ elif mode == "backlog-1050":
         f"{len(heartbeats)} heartbeat(s), outcome={outcome}, {elapsed:.1f}s"
     )
     assert "seq_too_old" not in reasons and "server_restart" not in reasons, reasons
-    assert len(seen) >= BACKLOG, (
-        f"expected >= {BACKLOG} replayed file_changed paths, got {len(seen)} "
-        f"({frames} frames) after {elapsed:.0f}s: {_outcome_note(outcome)} "
-        f"(outcome={outcome}, last heartbeat seq="
+    # `done` is what proves the stream also reported itself current with a
+    # heartbeat: a pile of events without it is not a finished replay.
+    assert outcome == "done" and len(seen) >= BACKLOG, (
+        f"expected {BACKLOG} replayed backlog paths followed by a heartbeat, got "
+        f"{len(seen)} ({frames} frames, {len(heartbeats)} heartbeat(s)) after "
+        f"{elapsed:.0f}s: {_outcome_note(outcome)} (outcome={outcome}, last heartbeat seq="
         f"{heartbeats[-1].get('seq') if heartbeats else None}, resets={reasons})"
     )
 

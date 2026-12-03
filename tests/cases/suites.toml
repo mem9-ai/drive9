@@ -30,8 +30,10 @@ timeout = "5m"
 name = "drive9/api/sse-events"
 tier = "pr-no-mount"
 no_mount = true
-# 1050-event backlog: writes, a bounded replay wait, and reclaiming >1000
-# nodes are all budgeted by the case itself; 5m left no room for the last one.
+# 1050-event backlog: the case budgets each phase itself -- 15s initial sync,
+# 15s live delivery, the write burst, a 180s replay ceiling, and a 90s recursive
+# cleanup. Keep that sum under this timeout: the runner has no grace period, so
+# an expired case budget would kill the EXIT trap's DELETE mid-flight.
 timeout = "8m"
 
 [[case]]
