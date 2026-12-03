@@ -113,11 +113,18 @@ type WriteBackUploader struct {
 	// row — hands the backend bytes the queue's own recovery is about to
 	// contradict. Callers fall back to the queue track.
 	LedgerOwned func(localPath string) bool
+	// NeedsQueueWait reports whether localPath holds an authoritative wbCache
+	// image while an older/unwinding CommitQueue worker is still active on it.
+	NeedsQueueWait func(localPath string) bool
 	// WaitBeforeSync optionally waits out any superseded or unwinding async
 	// commit-queue work on localPath before UploadSync acquires the uploader
 	// path gate, so a superseding wbCache image orders behind the older
 	// queue worker without falsely reporting errLedgerOwned.
 	WaitBeforeSync func(ctx context.Context, localPath string) error
+	// WaitBeforeBackground waits out any superseded or unwinding async
+	// commit-queue work on localPath before a background worker acquires the
+	// uploader path gate, without imposing foreground FUSE slice timeouts.
+	WaitBeforeBackground func(ctx context.Context, localPath string) bool
 	// RecordLanding observes every successful upload with EXACTLY the
 	// bytes that were published (both the background worker and the sync
 	// path), read under the same generation gate as the upload's meta
@@ -336,6 +343,45 @@ func (u *WriteBackUploader) isSelfFenced() bool {
 	default:
 		return false
 	}
+}
+
+func (u *WriteBackUploader) backgroundWaitContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if u.selfFenced == nil {
+		return ctx, cancel
+	}
+	if u.isSelfFenced() {
+		cancel()
+		return ctx, cancel
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-u.selfFenced:
+			cancel()
+		case <-done:
+		}
+	}()
+	return ctx, func() {
+		close(done)
+		cancel()
+	}
+}
+
+func (u *WriteBackUploader) needsBackgroundQueueWait(localPath string) bool {
+	return u.NeedsQueueWait != nil && (u.WaitBeforeBackground != nil || u.WaitBeforeSync != nil) && u.NeedsQueueWait(localPath)
+}
+
+func (u *WriteBackUploader) waitBeforeBackground(localPath string) bool {
+	waitCtx, waitCancel := u.backgroundWaitContext()
+	defer waitCancel()
+	if u.WaitBeforeBackground != nil {
+		return u.WaitBeforeBackground(waitCtx, localPath)
+	}
+	if u.WaitBeforeSync != nil {
+		return u.WaitBeforeSync(waitCtx, localPath) == nil
+	}
+	return true
 }
 
 // abandonLayer stops dispatching writes but leaves staged images on disk.
@@ -935,6 +981,15 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 
 	for i, localPath := range distinct {
 		rel := releases[i]
+		if u.ledgerOwnedRefused(localPath) {
+			rel()
+			continue
+		}
+		if u.needsBackgroundQueueWait(localPath) {
+			rel()
+			fallback = append(fallback, localPath)
+			continue
+		}
 		var stagingGens StagingGens
 		meta, data, state, viewErr := u.cache.GetMetaAndViewStateWithCallback(localPath, func() {
 			if u.SnapshotStagingGens != nil {
@@ -1149,11 +1204,29 @@ func (u *WriteBackUploader) acquirePathContext(ctx context.Context, localPath st
 }
 
 func (u *WriteBackUploader) uploadOne(localPath string) {
-	release := u.acquirePath(localPath)
-	defer release()
-	if u.isSelfFenced() {
-		return
+	var release func()
+	for {
+		if u.isSelfFenced() || u.ledgerOwnedRefused(localPath) {
+			return
+		}
+		if u.needsBackgroundQueueWait(localPath) {
+			if !u.waitBeforeBackground(localPath) {
+				return
+			}
+			continue
+		}
+		release = u.acquirePath(localPath)
+		if u.isSelfFenced() || u.ledgerOwnedRefused(localPath) {
+			release()
+			return
+		}
+		if u.needsBackgroundQueueWait(localPath) {
+			release()
+			continue
+		}
+		break
 	}
+	defer release()
 
 	// One atomic lookup: the callback captures the staging-store generations
 	// under the same path lock, so a concurrent same-path write cannot leave a

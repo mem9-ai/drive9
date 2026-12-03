@@ -308,66 +308,138 @@ func TestPortCloseSyncEmptyCreatePrefersCreateEndpoint(t *testing.T) {
 }
 
 // v1 TestCloseSyncCombinedModeForbiddenFallsBackWithoutBypassingPermissions,
-// adapted to the new plane: a chmod denied after the content commit fails the
-// flush while the content stays durably committed; the new inline path
-// consumes the deferred mode at that boundary, so a retry neither re-uploads
-// the content nor re-applies the denied mode.
+// adapted to the new plane:
+//   - HTTP 403 Forbidden (token may not chmod): the first flush fails while
+//     preserving committed content, and consumes the impossible deferred mode so
+//     follow-up Flush/Release neither re-uploads content nor re-applies it.
+//   - Transient HTTP 500: content stays committed without re-uploading, retry
+//     Flush continues surfacing the mode error while 500 persists, and once the
+//     endpoint recovers the retry applies only CHMOD without a second PUT.
 func TestPortCloseSyncModeFailureKeepsCommittedContent(t *testing.T) {
-	rec := &methodRecorder{}
-	b := testbackend.NewBackend()
-	ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Has("chmod") {
-			http.Error(w, `{"error":"transient chmod failure"}`, http.StatusInternalServerError)
-			return
+	t.Run("forbidden-403", func(t *testing.T) {
+		rec := &methodRecorder{}
+		b := testbackend.NewBackend()
+		ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Has("chmod") {
+				http.Error(w, `{"error":"chmod is owner-only"}`, http.StatusForbidden)
+				return
+			}
+			b.ServeHTTP(w, r)
+		})))
+		t.Cleanup(ts.Close)
+		cl := client.New(ts.URL, "")
+		wb, err := New(Options{Policy: PolicyCloseSync, Client: cl})
+		if err != nil {
+			t.Fatal(err)
 		}
-		b.ServeHTTP(w, r)
-	})))
-	t.Cleanup(ts.Close)
-	cl := client.New(ts.URL, "")
-	wb, err := New(Options{Policy: PolicyCloseSync, Client: cl})
-	if err != nil {
-		t.Fatal(err)
-	}
-	terminal, err := core.New(cl, core.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ch, err := fs.NewChain(wb, terminal)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
+		terminal, err := core.New(cl, core.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := fs.NewChain(wb, terminal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
 
-	h := createModeFile(t, ch, "/scoped.txt", 0o644)
-	if err := h.Write(ctx, 0, []byte("close-sync content")); err != nil {
-		t.Fatal(err)
-	}
-	// A chmod on the dirty path defers to the commit boundary.
-	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/scoped.txt", Mode: 0o755}); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.Flush(ctx); err == nil {
-		t.Fatal("denied mode returned success")
-	}
-	n, _ := b.Node("/scoped.txt")
-	if string(n.Data) != "close-sync content" {
-		t.Fatalf("denied mode lost committed content: %q", n.Data)
-	}
-	if n.Mode&0o777 != 0o644 {
-		t.Fatalf("denied mode was applied: %o", n.Mode&0o777)
-	}
-	if err := h.Flush(ctx); err != nil {
-		t.Fatalf("retry flush = %v", err)
-	}
-	if got := rec.count("PUT"); got != 1 {
-		t.Fatalf("retry re-uploaded content: PUTs=%d", got)
-	}
-	if got := rec.count("CHMOD"); got != 1 {
-		t.Fatalf("retry re-applied denied mode: CHMODs=%d", got)
-	}
-	if err := h.Release(ctx); err != nil {
-		t.Fatal(err)
-	}
+		h := createModeFile(t, ch, "/scoped.txt", 0o644)
+		if err := h.Write(ctx, 0, []byte("close-sync content")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/scoped.txt", Mode: 0o755}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Flush(ctx); err == nil {
+			t.Fatal("denied mode returned success")
+		}
+		n, _ := b.Node("/scoped.txt")
+		if string(n.Data) != "close-sync content" {
+			t.Fatalf("denied mode lost committed content: %q", n.Data)
+		}
+		if n.Mode&0o777 != 0o644 {
+			t.Fatalf("denied mode was applied: %o", n.Mode&0o777)
+		}
+		if err := h.Flush(ctx); err != nil {
+			t.Fatalf("retry flush = %v", err)
+		}
+		if got := rec.count("PUT"); got != 1 {
+			t.Fatalf("retry re-uploaded content: PUTs=%d", got)
+		}
+		if got := rec.count("CHMOD"); got != 1 {
+			t.Fatalf("retry re-applied denied mode: CHMODs=%d", got)
+		}
+		if err := h.Release(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("transient-500-retries-chmod-only", func(t *testing.T) {
+		rec := &methodRecorder{}
+		b := testbackend.NewBackend()
+		var failChmod atomic.Bool
+		failChmod.Store(true)
+		ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Has("chmod") && failChmod.Load() {
+				http.Error(w, `{"error":"transient chmod failure"}`, http.StatusInternalServerError)
+				return
+			}
+			b.ServeHTTP(w, r)
+		})))
+		t.Cleanup(ts.Close)
+		cl := client.New(ts.URL, "")
+		wb, err := New(Options{Policy: PolicyCloseSync, Client: cl})
+		if err != nil {
+			t.Fatal(err)
+		}
+		terminal, err := core.New(cl, core.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := fs.NewChain(wb, terminal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+
+		h := createModeFile(t, ch, "/transient.txt", 0o644)
+		if err := h.Write(ctx, 0, []byte("close-sync content")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/transient.txt", Mode: 0o755}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Flush(ctx); err == nil {
+			t.Fatal("transient chmod failure returned success")
+		}
+		n, _ := b.Node("/transient.txt")
+		if string(n.Data) != "close-sync content" {
+			t.Fatalf("transient chmod failure lost committed content: %q", n.Data)
+		}
+		if err := h.Flush(ctx); err == nil {
+			t.Fatal("second flush while chmod still 500 returned success")
+		}
+		if got := rec.count("PUT"); got != 1 {
+			t.Fatalf("retry flush re-uploaded content: PUTs=%d", got)
+		}
+
+		failChmod.Store(false)
+		if err := h.Flush(ctx); err != nil {
+			t.Fatalf("recovered retry flush = %v", err)
+		}
+		if got := rec.count("PUT"); got != 1 {
+			t.Fatalf("recovered flush re-uploaded content: PUTs=%d", got)
+		}
+		n, _ = b.Node("/transient.txt")
+		if n.Mode&0o777 != 0o755 {
+			t.Fatalf("recovered flush mode = %o, want 755", n.Mode&0o777)
+		}
+		if err := h.Release(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := rec.count("PUT"); got != 1 {
+			t.Fatalf("release re-uploaded content: PUTs=%d", got)
+		}
+	})
 }
 
 // v1 TestCloseSyncCombinedModePreservesConcurrentChmod and

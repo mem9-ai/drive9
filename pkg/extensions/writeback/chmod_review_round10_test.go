@@ -19,6 +19,7 @@ import (
 
 	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/writebuffer"
@@ -653,12 +654,16 @@ func TestInlineAndPatchedCommitPreserveConcurrentExistingFileChmodAndRetryFailur
 				t.Fatal("timed out waiting for ChmodCtx(0700)")
 			}
 
-			if _, err := w.Do(context.Background(), &fs.Op{Kind: fs.OpSetAttr, Path: "/mode", HasMode: true, Mode: 0o750}, func(context.Context, *fs.Op) (fs.Result, error) {
-				t.Error("unexpected backend fallback during in-flight ChmodCtx")
-				return fs.Result{}, nil
-			}); err != nil {
-				t.Fatalf("pathname chmod(0750) failed: %v", err)
-			}
+			chmod750Done := make(chan error, 1)
+			go func() {
+				_, cerr := w.Do(context.Background(), &fs.Op{Kind: fs.OpSetAttr, Path: "/mode", HasMode: true, Mode: 0o750}, func(ctx context.Context, op *fs.Op) (fs.Result, error) {
+					if err := cl.ChmodCtx(ctx, "/mode", op.Mode&0o777); err != nil {
+						return fs.Result{}, err
+					}
+					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: 9}}, nil
+				})
+				chmod750Done <- cerr
+			}()
 			close(releaseChmod700)
 
 			select {
@@ -668,6 +673,14 @@ func TestInlineAndPatchedCommitPreserveConcurrentExistingFileChmodAndRetryFailur
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("timed out waiting for commitInline completion")
+			}
+			select {
+			case err := <-chmod750Done:
+				if err != nil {
+					t.Fatalf("pathname chmod(0750) failed: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for pathname chmod(0750)")
 			}
 
 			if cache.HasMeta("/mode") {
@@ -847,46 +860,36 @@ func TestInlineAndPatchedCommitPreserveConcurrentExistingFileChmodAndRetryFailur
 				t.Fatal(err)
 			}
 
+			backend := testbackend.NewBackend()
+			backend.Seed("/mode", []byte("v0"))
 			var failChmod atomic.Bool
 			failChmod.Store(true)
-			var remoteMode atomic.Uint32
-			remoteMode.Store(0o644)
 
 			server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-				switch {
-				case r.Method == http.MethodPut:
-					_, _ = io.Copy(io.Discard, r.Body)
-					rw.Header().Set("X-Dat9-Revision", "2")
-					rw.WriteHeader(http.StatusOK)
-				case r.Method == http.MethodPost && r.URL.RawQuery == "chmod":
-					if failChmod.Load() {
-						http.Error(rw, "transient chmod failure", http.StatusInternalServerError)
-						return
-					}
-					var req struct {
-						Mode uint32 `json:"mode"`
-					}
-					if derr := json.NewDecoder(r.Body).Decode(&req); derr != nil {
-						t.Error(derr)
-					}
-					remoteMode.Store(req.Mode)
-					rw.Header().Set("X-Dat9-Revision", "2")
-					rw.WriteHeader(http.StatusOK)
-				default:
-					rw.Header().Set("X-Dat9-Revision", "2")
-					rw.WriteHeader(http.StatusOK)
+				if r.Method == http.MethodPost && r.URL.RawQuery == "chmod" && failChmod.Load() {
+					http.Error(rw, "transient chmod failure", http.StatusInternalServerError)
+					return
 				}
+				backend.ServeHTTP(rw, r)
 			}))
 			t.Cleanup(server.Close)
 
 			cl := newTestClient(server.URL)
 			cl.SetSmallFileThresholdForTests(1 << 20)
-			w := &Writeback{
-				opts:       Options{Client: cl, Policy: PolicyCloseSync, Staging: ledger},
-				wbCache:    cache,
-				preload:    1 << 20,
-				liveByPath: make(map[string]map[*bufferingHandle]struct{}),
-				liveByObj:  make(map[uint64]map[*bufferingHandle]struct{}),
+			w, err := New(Options{Client: cl, Policy: PolicyCloseSync, Staging: ledger, WriteCache: cache})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_ = w.Stop(context.Background())
+			})
+			term, err := core.New(cl, core.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain, err := fs.NewChain(w, term)
+			if err != nil {
+				t.Fatal(err)
 			}
 
 			if err := cache.PutWithBaseRevAndMode("/mode", []byte("v1"), 2, staging.PendingOverwrite, 1, 0o700, true); err != nil {
@@ -908,7 +911,8 @@ func TestInlineAndPatchedCommitPreserveConcurrentExistingFileChmodAndRetryFailur
 			}
 			w.track(h)
 
-			if err := h.Write(context.Background(), 0, []byte("v2")); err != nil {
+			const wantPayload = "v2-longer-contents!"
+			if err := h.Write(context.Background(), 0, []byte(wantPayload)); err != nil {
 				t.Fatal(err)
 			}
 			if err := h.commitInline(context.Background()); err == nil {
@@ -916,11 +920,71 @@ func TestInlineAndPatchedCommitPreserveConcurrentExistingFileChmodAndRetryFailur
 			}
 
 			retained, ok := cache.GetMeta("/mode")
-			if !ok || retained.Kind != staging.PendingChmod || retained.Mode != 0o700 {
-				t.Fatalf("wbCache after ChmodCtx failure = %+v (ok=%v), want PendingChmod 0700", retained, ok)
+			if !ok || retained.Kind != staging.PendingChmod || retained.Mode != 0o700 || retained.Size != int64(len(wantPayload)) {
+				t.Fatalf("wbCache after ChmodCtx failure = %+v (ok=%v), want PendingChmod 0700 size=%d", retained, ok, len(wantPayload))
+			}
+			if _, hasStaleData := cache.Get("/mode"); hasStaleData {
+				t.Fatal("wbCache retained superseded v1 payload after transitioning to PendingChmod")
 			}
 			if h.dirty {
 				t.Fatal("expected h.dirty to be false after payload PUT succeeded")
+			}
+
+			// Clean sibling handle Read must see landed v2, never stale cached v1.
+			siblingReader := &bufferingHandle{
+				w:        w,
+				path:     "/mode",
+				flags:    uint32(syscall.O_RDONLY),
+				landed:   true,
+				baseRev:  2,
+				baseSize: int64(len(wantPayload)),
+			}
+			w.track(siblingReader)
+			readBuf := make([]byte, 64)
+			n, readErr := siblingReader.Read(context.Background(), 0, readBuf)
+			if readErr != nil || string(readBuf[:n]) != wantPayload {
+				t.Fatalf("sibling Read got %q (err=%v), want %q", string(readBuf[:n]), readErr, wantPayload)
+			}
+
+			// Fresh O_RDONLY open via chain must read remote v2 while seeing pending mode 0700 and size 19.
+			openRes, openErr := chain.Dispatch(context.Background(), &fs.Op{Kind: fs.OpCreate, Path: "/mode", Flags: uint32(syscall.O_RDONLY)})
+			if openErr != nil {
+				t.Fatalf("O_RDONLY open failed: %v", openErr)
+			}
+			if openRes.Attr == nil || openRes.Attr.Mode&0o777 != 0o700 || openRes.Attr.Size != int64(len(wantPayload)) {
+				t.Fatalf("O_RDONLY open attr = %+v, want mode 0700 size %d", openRes.Attr, len(wantPayload))
+			}
+			openBuf := make([]byte, 64)
+			on, oerr := openRes.Handle.Read(context.Background(), 0, openBuf)
+			_ = openRes.Handle.Release(context.Background())
+			if oerr != nil || string(openBuf[:on]) != wantPayload {
+				t.Fatalf("O_RDONLY open Read got %q (err=%v), want %q", string(openBuf[:on]), oerr, wantPayload)
+			}
+
+			// GetAttr must report updated size 19 and pending mode 0700.
+			statRes, statErr := chain.Dispatch(context.Background(), &fs.Op{Kind: fs.OpGetAttr, Path: "/mode"})
+			if statErr != nil || statRes.Attr == nil || statRes.Attr.Size != int64(len(wantPayload)) || statRes.Attr.Mode&0o777 != 0o700 {
+				t.Fatalf("OpGetAttr = %+v (err=%v), want mode 0700 size %d", statRes.Attr, statErr, len(wantPayload))
+			}
+
+			// Writable sibling preload (ensureBuffer) must also load v2, never stale v1.
+			if boundary == "Flush" {
+				rwSibling := &bufferingHandle{
+					w:        w,
+					path:     "/mode",
+					flags:    uint32(syscall.O_RDWR),
+					landed:   true,
+					baseRev:  2,
+					baseSize: int64(len(wantPayload)),
+				}
+				w.track(rwSibling)
+				if err := rwSibling.ensureBuffer(context.Background()); err != nil {
+					t.Fatalf("rwSibling ensureBuffer failed: %v", err)
+				}
+				if gotPreload := string(rwSibling.buf.Bytes()); gotPreload != wantPayload {
+					t.Fatalf("rwSibling ensureBuffer preloaded %q, want %q", gotPreload, wantPayload)
+				}
+				_ = rwSibling.Release(context.Background())
 			}
 
 			failChmod.Store(false)
@@ -938,8 +1002,9 @@ func TestInlineAndPatchedCommitPreserveConcurrentExistingFileChmodAndRetryFailur
 			if retryErr != nil {
 				t.Fatalf("%s retry failed: %v", boundary, retryErr)
 			}
-			if got := remoteMode.Load(); got != 0o700 {
-				t.Fatalf("remote mode after %s retry = %04o, want 0700", boundary, got)
+			node, nok := backend.Node("/mode")
+			if !nok || node.Mode&0o777 != 0o700 || string(node.Data) != wantPayload {
+				t.Fatalf("remote node after %s retry = %+v (ok=%v), want mode 0700 data %q", boundary, node, nok, wantPayload)
 			}
 			if cache.HasMeta("/mode") {
 				t.Fatalf("wbCache PendingChmod not retired after %s retry succeeded", boundary)
@@ -1026,6 +1091,590 @@ func TestInlineAndPatchedCommitPreserveConcurrentExistingFileChmodAndRetryFailur
 		hB.mu.Unlock()
 		if !gotHas || gotMode != 0o755 {
 			t.Fatalf("stale applyPendingModeGuarded overwrote newer sibling mode: has=%v mode=%04o, want 0755", gotHas, gotMode)
+		}
+	})
+}
+
+func TestPostCommitModeGenerationPreservesNewerHandleModeAndRecoversConflict(t *testing.T) {
+	t.Run("newer-handle-mode-survives-non-mode-cache-gen-bump-and-chmod-500", func(t *testing.T) {
+		ledger, err := staging.NewStagingWithQuota(t.TempDir(), 0, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ledger.Close)
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		backend := testbackend.NewBackend()
+		var failChmod atomic.Bool
+		failChmod.Store(true)
+		putEntered := make(chan struct{})
+		releasePut := make(chan struct{})
+		var putOnce sync.Once
+
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut {
+				putOnce.Do(func() { close(putEntered) })
+				<-releasePut
+			}
+			if r.Method == http.MethodPost && r.URL.RawQuery == "chmod" && failChmod.Load() {
+				http.Error(rw, "transient chmod failure", http.StatusInternalServerError)
+				return
+			}
+			backend.ServeHTTP(rw, r)
+		}))
+		t.Cleanup(server.Close)
+		t.Cleanup(func() {
+			select {
+			case <-releasePut:
+			default:
+				close(releasePut)
+			}
+		})
+
+		cl := newTestClient(server.URL)
+		cl.SetSmallFileThresholdForTests(1 << 20)
+		w, err := New(Options{Client: cl, Policy: PolicyCloseSync, Staging: ledger, WriteCache: cache})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = w.Stop(context.Background()) })
+
+		if err := cache.PutWithBaseRevAndMode("/mode", []byte("v1"), 2, staging.PendingNew, 0, 0o600, true); err != nil {
+			t.Fatal(err)
+		}
+		meta, _ := cache.GetMeta("/mode")
+
+		h := &bufferingHandle{
+			w:                       w,
+			path:                    "/mode",
+			flags:                   uint32(syscall.O_RDWR),
+			isNew:                   true,
+			baseSize:                2,
+			pendingMode:             0o755,
+			hasPendingMode:          true,
+			modeSeq:                 2,
+			stagedCacheGen:          meta.PutGen(),
+			supersededPendingGen:    meta.PutGen(),
+			supersededPendingSource: pendingGenCache,
+		}
+		w.track(h)
+		if err := h.Write(context.Background(), 0, []byte("v2-exec")); err != nil {
+			t.Fatal(err)
+		}
+
+		commitDone := make(chan error, 1)
+		go func() {
+			commitDone <- h.commitInline(context.Background())
+		}()
+		select {
+		case <-putEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for PUT")
+		}
+
+		// Non-mode Generation bump on the cached entry while PUT is in flight:
+		// must NOT clobber h's newer pendingMode 0755 back to cached 0600.
+		if err := cache.RebasePendingNew("/mode", 1); err != nil {
+			t.Fatal(err)
+		}
+		close(releasePut)
+
+		select {
+		case cerr := <-commitDone:
+			if cerr == nil {
+				t.Fatal("expected commitInline to fail when ChmodCtx returns 500")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for commitInline")
+		}
+
+		retained, ok := cache.GetMeta("/mode")
+		if !ok || retained.Kind != staging.PendingChmod || retained.Mode != 0o755 {
+			t.Fatalf("wbCache after ChmodCtx 500 = %+v (ok=%v), want PendingChmod 0755", retained, ok)
+		}
+
+		failChmod.Store(false)
+		if err := h.Flush(context.Background()); err != nil {
+			t.Fatalf("Flush retry failed: %v", err)
+		}
+		node, nok := backend.Node("/mode")
+		if !nok || node.Mode&0o777 != 0o755 {
+			t.Fatalf("remote node after Flush retry = %+v (ok=%v), want mode 0755", node, nok)
+		}
+		if cache.HasMeta("/mode") {
+			t.Fatal("wbCache PendingChmod should be retired after retry succeeded")
+		}
+	})
+
+	t.Run("uploader-consumes-pending-chmod-then-newer-remote-chmod-not-clobbered", func(t *testing.T) {
+		ledger, err := staging.NewStagingWithQuota(t.TempDir(), 0, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ledger.Close)
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		backend := testbackend.NewBackend()
+		backend.Seed("/mode", []byte("v0"))
+		var failChmod atomic.Bool
+		failChmod.Store(true)
+
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.RawQuery == "chmod" && failChmod.Load() {
+				http.Error(rw, "transient chmod failure", http.StatusInternalServerError)
+				return
+			}
+			backend.ServeHTTP(rw, r)
+		}))
+		t.Cleanup(server.Close)
+
+		cl := newTestClient(server.URL)
+		cl.SetSmallFileThresholdForTests(1 << 20)
+		w, err := New(Options{Client: cl, Policy: PolicyCloseSync, Staging: ledger, WriteCache: cache})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = w.Stop(context.Background()) })
+		term, err := core.New(cl, core.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain, err := fs.NewChain(w, term)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := cache.PutWithBaseRevAndMode("/mode", []byte("v1"), 2, staging.PendingOverwrite, 1, 0o700, true); err != nil {
+			t.Fatal(err)
+		}
+		meta, _ := cache.GetMeta("/mode")
+
+		h := &bufferingHandle{
+			w:                       w,
+			path:                    "/mode",
+			flags:                   uint32(syscall.O_RDWR),
+			landed:                  true,
+			baseRev:                 1,
+			baseSize:                2,
+			stagedCacheGen:          meta.PutGen(),
+			supersededPendingGen:    meta.PutGen(),
+			supersededPendingSource: pendingGenCache,
+		}
+		w.track(h)
+		if err := h.Write(context.Background(), 0, []byte("v2-body")); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.commitInline(context.Background()); err == nil {
+			t.Fatal("expected ChmodCtx 500 failure")
+		}
+
+		// Uploader consumes PendingChmod(0700) and retires wbCache, then a clean
+		// pathname chmod(0644) updates the remote mode to 0644.
+		failChmod.Store(false)
+		if err := w.uploader.UploadSync(context.Background(), "/mode"); err != nil {
+			t.Fatalf("uploader UploadSync failed: %v", err)
+		}
+		if _, err := chain.Dispatch(context.Background(), &fs.Op{Kind: fs.OpSetAttr, Path: "/mode", HasMode: true, Mode: 0o644}); err != nil {
+			t.Fatalf("pathname chmod(0644) failed: %v", err)
+		}
+
+		// Subsequent handle Flush/Sync must NOT overwrite 0644 with stale 0700.
+		if err := h.Flush(context.Background()); err != nil {
+			t.Fatalf("Flush after uploader retirement failed: %v", err)
+		}
+		if err := h.Sync(context.Background()); err != nil {
+			t.Fatalf("Sync after uploader retirement failed: %v", err)
+		}
+		node, nok := backend.Node("/mode")
+		if !nok || node.Mode&0o777 != 0o644 {
+			t.Fatalf("remote mode after handle retry = %+v (ok=%v), want 0644", node, nok)
+		}
+	})
+
+	t.Run("recovering-pending-conflict-transitions-to-pending-chmod-and-retires", func(t *testing.T) {
+		ledger, err := staging.NewStagingWithQuota(t.TempDir(), 0, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ledger.Close)
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		backend := testbackend.NewBackend()
+		backend.Seed("/conflict", []byte("v0"))
+		var failChmod atomic.Bool
+		failChmod.Store(true)
+
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.RawQuery == "chmod" && failChmod.Load() {
+				http.Error(rw, "transient chmod failure", http.StatusInternalServerError)
+				return
+			}
+			backend.ServeHTTP(rw, r)
+		}))
+		t.Cleanup(server.Close)
+
+		cl := newTestClient(server.URL)
+		cl.SetSmallFileThresholdForTests(1 << 20)
+		w, err := New(Options{Client: cl, Policy: PolicyCloseSync, Staging: ledger, WriteCache: cache})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = w.Stop(context.Background()) })
+
+		if err := cache.PutWithBaseRevAndMode("/conflict", []byte("conflicted-v1"), 13, staging.PendingConflict, 1, 0o700, true); err != nil {
+			t.Fatal(err)
+		}
+		conflictMeta, _ := cache.GetMeta("/conflict")
+
+		h := &bufferingHandle{
+			w:                       w,
+			path:                    "/conflict",
+			flags:                   uint32(syscall.O_RDWR),
+			landed:                  true,
+			baseRev:                 1,
+			baseSize:                13,
+			stagedCacheGen:          conflictMeta.PutGen(),
+			supersededPendingGen:    conflictMeta.PutGen(),
+			supersededPendingSource: pendingGenCache,
+		}
+		w.track(h)
+		if err := h.Write(context.Background(), 0, []byte("recovered-v2-full")); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := h.commitInline(context.Background()); err == nil {
+			t.Fatal("expected ChmodCtx 500 failure after recovering PUT")
+		}
+		afterPut, ok := cache.GetMeta("/conflict")
+		if !ok || afterPut.Kind != staging.PendingChmod || afterPut.Mode != 0o700 {
+			t.Fatalf("wbCache after recovering PUT + ChmodCtx 500 = %+v (ok=%v), want PendingChmod 0700", afterPut, ok)
+		}
+
+		failChmod.Store(false)
+		if err := h.Flush(context.Background()); err != nil {
+			t.Fatalf("retry Flush after recovering PendingConflict failed: %v", err)
+		}
+		if cache.HasMeta("/conflict") {
+			t.Fatal("wbCache entry should be retired after retry Flush succeeded")
+		}
+		node, nok := backend.Node("/conflict")
+		if !nok || string(node.Data) != "recovered-v2-full" || node.Mode&0o777 != 0o700 {
+			t.Fatalf("remote node = %+v (ok=%v), want recovered-v2-full mode 0700", node, nok)
+		}
+	})
+}
+
+func TestBackgroundUploaderWaitsForSupersededCommitQueue(t *testing.T) {
+	t.Run("single-worker-release-while-older-queue-entry-pending-and-in-flight", func(t *testing.T) {
+		ledger, err := staging.NewStagingWithQuota(t.TempDir(), 0, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ledger.Close)
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		backend := testbackend.NewBackend()
+		for _, p := range []string{"/f", "/u", "/q"} {
+			backend.Seed(p, []byte("base"))
+		}
+		type gate struct {
+			entered chan struct{}
+			resume  chan struct{}
+			once    sync.Once
+		}
+		gates := map[string]*gate{}
+		for _, p := range []string{"/f", "/u", "/q"} {
+			gates[p] = &gate{entered: make(chan struct{}), resume: make(chan struct{})}
+		}
+		resume := func(p string) {
+			g := gates[p]
+			g.once.Do(func() { close(g.resume) })
+		}
+		waitGate := func(ch chan struct{}, label string) {
+			t.Helper()
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for %s", label)
+			}
+		}
+
+		var fPuts atomic.Int32
+		var conflictSaw atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			g := gates[strings.TrimPrefix(r.URL.Path, "/v1/fs")]
+			if g == nil || r.Method != http.MethodPut {
+				backend.ServeHTTP(rw, r)
+				return
+			}
+			rec := httptest.NewRecorder()
+			backend.ServeHTTP(rec, r)
+			if g != gates["/f"] || fPuts.Add(1) == 1 {
+				close(g.entered)
+				<-g.resume
+			} else if rec.Code == http.StatusConflict {
+				conflictSaw.Add(1)
+			}
+			for k, vs := range rec.Header() {
+				for _, v := range vs {
+					rw.Header().Add(k, v)
+				}
+			}
+			rw.WriteHeader(rec.Code)
+			_, _ = rw.Write(rec.Body.Bytes())
+		}))
+		t.Cleanup(server.Close)
+
+		cl := newTestClient(server.URL)
+		cl.SetSmallFileThresholdForTests(1 << 20)
+		w, err := New(Options{Client: cl, Policy: PolicyWriteBack, Staging: ledger, WriteCache: cache, UploadConcurrency: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			for _, p := range []string{"/q", "/u", "/f"} {
+				resume(p)
+			}
+			w.queue.DrainAll()
+			w.uploader.DrainAll()
+		})
+
+		enqueueOld := func(p string) uint64 {
+			if serr := ledger.Shadow.WriteFull(p, []byte("old"), 1); serr != nil {
+				t.Fatal(serr)
+			}
+			qGen, perr := ledger.Pending.PutWithBaseRev(p, 3, staging.PendingOverwrite, 1)
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			if eerr := w.queue.Enqueue(&CommitEntry{Path: p, Size: 3, Kind: staging.PendingOverwrite, BaseRev: 1, PendingIndexGen: qGen}); eerr != nil {
+				t.Fatal(eerr)
+			}
+			return qGen
+		}
+
+		enqueueOld("/q")
+		waitGate(gates["/q"].entered, "queue /q")
+		if err := cache.PutWithBaseRev("/u", []byte("new"), 3, staging.PendingOverwrite, 1); err != nil {
+			t.Fatal(err)
+		}
+		w.uploader.Submit("/u")
+		waitGate(gates["/u"].entered, "uploader /u")
+
+		q := enqueueOld("/f")
+		if err := cache.PutWithBaseRev("/f", []byte("new"), 3, staging.PendingOverwrite, 1); err != nil {
+			t.Fatal(err)
+		}
+		m, _ := cache.GetMeta("/f")
+		cache.MarkSupersedesPendingGen("/f", q, m.PutGen())
+
+		h := &bufferingHandle{w: w, path: "/f", flags: uint32(syscall.O_RDWR), landed: true, baseRev: 1, stagedToCache: true, stagedCacheGen: m.PutGen()}
+		w.track(h)
+		if err := h.Release(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Let CommitQueue start PUT /f ("old") and hold its HTTP reply while
+		// unblocking WriteBackUploader so it pops /f concurrently.
+		waitEntered := make(chan struct{})
+		var waitOnce sync.Once
+		origWait := w.uploader.WaitBeforeBackground
+		w.uploader.WaitBeforeBackground = func(ctx context.Context, localPath string) bool {
+			if localPath == "/f" {
+				waitOnce.Do(func() { close(waitEntered) })
+			}
+			return origWait(ctx, localPath)
+		}
+
+		resume("/q")
+		waitGate(gates["/f"].entered, "queue /f PUT")
+		resume("/u")
+		waitGate(waitEntered, "uploader waiting on queue /f")
+		resume("/f")
+
+		w.queue.WaitPath("/f")
+		w.uploader.WaitQueuedOrActive("/f")
+
+		got, err := cl.ReadCtx(context.Background(), "/f")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "new" {
+			t.Fatalf("remote /f = %q, want %q (puts=%d conflicts=%d)", string(got), "new", fPuts.Load(), conflictSaw.Load())
+		}
+		if cache.HasMeta("/f") {
+			t.Fatal("wbCache /f should be retired after background uploader converged")
+		}
+		if conflictSaw.Load() != 0 {
+			t.Fatalf("expected 0 premature 409 conflicts on /f, got %d", conflictSaw.Load())
+		}
+	})
+
+	t.Run("batched-worker-defers-queue-dependent-item-without-conflict", func(t *testing.T) {
+		ledger, err := staging.NewStagingWithQuota(t.TempDir(), 0, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ledger.Close)
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		backend := testbackend.NewBackend()
+		for _, p := range []string{"/f", "/g", "/k", "/u"} {
+			backend.Seed(p, []byte("base"))
+		}
+
+		uEntered := make(chan struct{})
+		releaseU := make(chan struct{})
+		fOldEntered := make(chan struct{})
+		releaseFOld := make(chan struct{})
+		var uOnce, fOnce sync.Once
+		var batchCalls atomic.Int32
+
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/batch-write") {
+				batchCalls.Add(1)
+				backend.ServeHTTP(rw, r)
+				return
+			}
+			if r.Method == http.MethodPut {
+				p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+				switch p {
+				case "/u":
+					uOnce.Do(func() { close(uEntered) })
+					<-releaseU
+				case "/f":
+					rec := httptest.NewRecorder()
+					backend.ServeHTTP(rec, r)
+					fOnce.Do(func() {
+						close(fOldEntered)
+						<-releaseFOld
+					})
+					for k, vs := range rec.Header() {
+						for _, v := range vs {
+							rw.Header().Add(k, v)
+						}
+					}
+					rw.WriteHeader(rec.Code)
+					_, _ = rw.Write(rec.Body.Bytes())
+					return
+				}
+			}
+			backend.ServeHTTP(rw, r)
+		}))
+		t.Cleanup(server.Close)
+		t.Cleanup(func() {
+			for _, ch := range []chan struct{}{releaseU, releaseFOld} {
+				select {
+				case <-ch:
+				default:
+					close(ch)
+				}
+			}
+		})
+
+		cl := newTestClient(server.URL)
+		cl.SetSmallFileThresholdForTests(1 << 20)
+		w, err := New(Options{Client: cl, Policy: PolicyWriteBack, Staging: ledger, WriteCache: cache, UploadConcurrency: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.uploader.ConfigureBatchWrite(5*time.Millisecond, 8, 1<<20)
+		t.Cleanup(func() {
+			w.queue.DrainAll()
+			w.uploader.DrainAll()
+		})
+
+		// Occupy the single uploader worker on /u while queueing ["/f", "/g", "/k"].
+		if err := cache.PutWithBaseRev("/u", []byte("u1"), 2, staging.PendingOverwrite, 1); err != nil {
+			t.Fatal(err)
+		}
+		w.uploader.Submit("/u")
+		select {
+		case <-uEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for /u PUT")
+		}
+
+		// Start older CommitQueue entry for /f and hold its HTTP reply.
+		if err := ledger.Shadow.WriteFull("/f", []byte("old"), 1); err != nil {
+			t.Fatal(err)
+		}
+		qGen, err := ledger.Pending.PutWithBaseRev("/f", 3, staging.PendingOverwrite, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.queue.Enqueue(&CommitEntry{Path: "/f", Size: 3, Kind: staging.PendingOverwrite, BaseRev: 1, PendingIndexGen: qGen}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-fOldEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for CommitQueue /f PUT")
+		}
+
+		// Stage superseding wbCache /f plus independent /g and /k for batching.
+		if err := cache.PutWithBaseRev("/f", []byte("new-f"), 5, staging.PendingOverwrite, 1); err != nil {
+			t.Fatal(err)
+		}
+		fm, _ := cache.GetMeta("/f")
+		cache.MarkSupersedesPendingGen("/f", qGen, fm.PutGen())
+		for _, p := range []string{"/g", "/k"} {
+			if err := cache.PutWithBaseRev(p, []byte("batch-"+p[1:]), 7, staging.PendingOverwrite, 1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w.uploader.Submit("/f")
+		w.uploader.Submit("/g")
+		w.uploader.Submit("/k")
+
+		waitEntered := make(chan struct{})
+		var waitOnce sync.Once
+		origWait := w.uploader.WaitBeforeBackground
+		w.uploader.WaitBeforeBackground = func(ctx context.Context, localPath string) bool {
+			if localPath == "/f" {
+				waitOnce.Do(func() { close(waitEntered) })
+			}
+			return origWait(ctx, localPath)
+		}
+
+		close(releaseU)
+		select {
+		case <-waitEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for batched fallback uploadOne(/f) to wait on CommitQueue")
+		}
+		// /g and /k should already be retired before /f's CommitQueue reply is released!
+		if cache.HasMeta("/g") || cache.HasMeta("/k") {
+			t.Fatalf("expected independent batch items /g and /k to finish before /f queue wait resolved")
+		}
+
+		close(releaseFOld)
+		w.queue.WaitPath("/f")
+		w.uploader.WaitQueuedOrActive("/f")
+
+		for p, want := range map[string]string{"/f": "new-f", "/g": "batch-g", "/k": "batch-k"} {
+			got, rerr := cl.ReadCtx(context.Background(), p)
+			if rerr != nil || string(got) != want {
+				t.Fatalf("remote %s = %q (err=%v), want %q", p, string(got), rerr, want)
+			}
+			if cache.HasMeta(p) {
+				t.Fatalf("wbCache %s still pending", p)
+			}
 		}
 	})
 }

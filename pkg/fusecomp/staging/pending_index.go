@@ -1399,6 +1399,7 @@ func (idx *PendingIndex) updateMode(remotePath string, mode uint32, putGen *uint
 	updated.HasMode = true
 	updated.LayerClean = false
 	updated.Generation = idx.nextGen.Add(1)
+	updated.ModeGeneration = updated.Generation
 	updated.Mtime = time.Now()
 
 	metaBytes, err := json.Marshal(&updated)
@@ -1762,6 +1763,9 @@ func (idx *PendingIndex) putInternal(meta WriteBackMeta) (uint64, error) {
 	gen := idx.nextGen.Add(1)
 	meta.Generation = gen
 	meta.PutGeneration = gen
+	if meta.HasMode {
+		meta.ModeGeneration = gen
+	}
 
 	// Durable publication first, then the in-memory publish.
 	metaBytes, err := json.Marshal(meta)
