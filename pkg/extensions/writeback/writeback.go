@@ -2520,11 +2520,20 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		if !hadLocalPending {
 			_, hadLocalPending = w.liveDirtySizeForInode(0, op.Path)
 		}
-		if !hadLocalPending {
-			hadLocalPending = (w.uploader != nil && w.uploader.QueuedOrActive(op.Path)) ||
-				(w.queue != nil && w.queue.HasPath(op.Path))
-		}
 		res, err := next(ctx, op)
+		if err == nil && res.Attr != nil && res.Attr.Kind != fs.KindDir && hadLocalPending {
+			_, stillPending := w.pendingImageMeta(op.Path)
+			_, stillDirty := w.liveDirtySizeForInode(0, op.Path)
+			if !stillPending && !stillDirty {
+				res, err = next(ctx, op)
+				if err != nil {
+					return res, err
+				}
+				if res.Attr == nil {
+					return fs.Result{}, syscall.EIO
+				}
+			}
+		}
 		if err == nil && res.Attr != nil {
 			// An overwrite without a pending mode cannot synthesize the
 			// whole attr (the remote owns the mode), but its SIZE is newer
@@ -2535,18 +2544,6 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// the mount, 22 remotely).
 			if meta, ok := w.pendingImageMeta(op.Path); ok && res.Attr.Kind != fs.KindDir {
 				res.Attr.Size = meta.Size
-				if landedRev, _, _, lok := w.landedRecord(op.Path); lok && landedRev > res.Attr.Rev {
-					res.Attr.Rev = landedRev
-				}
-			} else if hadLocalPending && res.Attr.Kind != fs.KindDir {
-				if landedRev, landedSize, _, lok := w.landedRecord(op.Path); lok && landedRev > 0 && res.Attr.Rev > 0 {
-					if res.Attr.Rev < landedRev {
-						res.Attr.Size = landedSize
-						res.Attr.Rev = landedRev
-					}
-				} else if refetched, rerr := next(ctx, op); rerr == nil && refetched.Attr != nil {
-					res = refetched
-				}
 			}
 			// #984 stat visibility: a live writer's uncommitted image —
 			// an fd-truncate's new size above all — is the path's newest
