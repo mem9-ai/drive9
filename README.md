@@ -271,6 +271,7 @@ cat ~/drive9/run-42.txt
 - [Go SDK vs CLI parity notes](docs/guides/go-sdk-cli-parity.md)
 - [Vault quickstart](docs/guides/vault-quickstart.md)
 - [Remote exec](docs/guides/runtime-exec.md)
+- [Persistent workspaces for bash-tool and AI SDK](docs/guides/bash-tool-integration.md)
 
 ## Development
 
