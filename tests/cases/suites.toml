@@ -30,7 +30,9 @@ timeout = "5m"
 name = "drive9/api/sse-events"
 tier = "pr-no-mount"
 no_mount = true
-timeout = "5m"
+# 1050-event backlog: writes, a bounded replay wait, and reclaiming >1000
+# nodes are all budgeted by the case itself; 5m left no room for the last one.
+timeout = "8m"
 
 [[case]]
 name = "drive9/cli/cli"
