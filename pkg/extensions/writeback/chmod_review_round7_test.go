@@ -448,6 +448,9 @@ func TestCleanHandleInlineAndPatchedCommitKeepAcceptedPendingMode(t *testing.T) 
 			t.Fatal(err)
 		}
 		meta, _ := cache.GetMeta("/mode")
+		if updated, err := cache.MarkChmodPending("/mode", meta.Generation); err != nil || !updated {
+			t.Fatalf("MarkChmodPending: updated=%v err=%v", updated, err)
+		}
 		h.supersededPendingGen, h.supersededPendingSource = meta.PutGen(), pendingGenCache
 		h.stagedCacheGen = meta.PutGen()
 

@@ -113,6 +113,11 @@ type WriteBackUploader struct {
 	// row — hands the backend bytes the queue's own recovery is about to
 	// contradict. Callers fall back to the queue track.
 	LedgerOwned func(localPath string) bool
+	// WaitBeforeSync optionally waits out any superseded or unwinding async
+	// commit-queue work on localPath before UploadSync acquires the uploader
+	// path gate, so a superseding wbCache image orders behind the older
+	// queue worker without falsely reporting errLedgerOwned.
+	WaitBeforeSync func(ctx context.Context, localPath string) error
 	// RecordLanding observes every successful upload with EXACTLY the
 	// bytes that were published (both the background worker and the sync
 	// path), read under the same generation gate as the upload's meta
@@ -542,6 +547,14 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	if u.ledgerOwnedRefused(localPath) {
 		return 0, nil, errLedgerOwned
 	}
+	if u.WaitBeforeSync != nil {
+		if err := u.WaitBeforeSync(ctx, localPath); err != nil {
+			return 0, nil, err
+		}
+		if u.ledgerOwnedRefused(localPath) {
+			return 0, nil, errLedgerOwned
+		}
+	}
 	// Own the gate through cache cleanup, just like uploadOne. A wait alone
 	// leaves a gap in which a background or second synchronous upload can
 	// publish the same generation and trigger a false revision conflict.
@@ -549,6 +562,9 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	defer release()
 	if u.isSelfFenced() {
 		return 0, nil, errLayerRolledBack
+	}
+	if u.ledgerOwnedRefused(localPath) {
+		return 0, nil, errLedgerOwned
 	}
 
 	// One atomic lookup under the path lock: the state carries the reason, so a

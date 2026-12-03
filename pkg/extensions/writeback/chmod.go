@@ -228,6 +228,11 @@ func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *buff
 		} else {
 			h.pendingMode, h.hasPendingMode = 0, false
 		}
+		if h.postCommitModePending && h.postCommitCachePutGen != meta.PutGen() {
+			h.postCommitModePending = false
+			h.postCommitCachePutGen = 0
+			h.postCommitModePath = ""
+		}
 		propagateObjGen = h.objGen
 	}
 	h.mu.Unlock()
@@ -356,10 +361,14 @@ func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireCl
 			h.pendingMode, h.hasPendingMode = previousMode, hadPreviousMode
 		}
 		h.mu.Unlock()
-	} else if requestedMode != nil {
+	} else {
 		h.mu.Lock()
+		if h.modeSeq == mySeq && h.postCommitCachePutGen == 0 {
+			h.postCommitModePending = false
+			h.postCommitModePath = ""
+		}
 		propagateObjGen := uint64(0)
-		if !h.unlinked && h.extent == nil {
+		if requestedMode != nil && h.modeSeq == mySeq && !h.unlinked && h.extent == nil {
 			propagateObjGen = h.objGen
 		}
 		h.mu.Unlock()

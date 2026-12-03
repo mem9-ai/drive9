@@ -1026,6 +1026,51 @@ func (c *WriteBackCache) MarkChmodPending(remotePath string, generation uint64) 
 	return true, nil
 }
 
+// MarkChmodPendingIfPutGeneration transitions the cached payload incarnation
+// matching expectedPutGen to PendingChmod after its data bytes landed via an
+// inline/patched commit whose post-upload ChmodCtx failed. If the entry does
+// not yet carry a mode, fallbackMode/hasFallbackMode seeds it while preserving
+// any newer mode already journaled onto expectedPutGen.
+func (c *WriteBackCache) MarkChmodPendingIfPutGeneration(remotePath string, expectedPutGen uint64, fallbackMode uint32, hasFallbackMode bool) (bool, uint32, bool, error) {
+	if expectedPutGen == 0 {
+		return false, 0, false, nil
+	}
+	pl := c.AcquirePathLock(remotePath)
+	defer c.ReleasePathLock(remotePath, pl)
+
+	c.mu.Lock()
+	meta, ok := c.metas[remotePath]
+	if !ok || meta == nil || meta.PutGen() != expectedPutGen || pendingTerminalError(meta) != nil {
+		c.mu.Unlock()
+		return false, 0, false, nil
+	}
+	updated := cloneWriteBackMeta(meta)
+	updated.PutGeneration = meta.PutGen()
+	updated.Kind = PendingChmod
+	updated.BaseRev = 0
+	if !updated.HasMode && hasFallbackMode {
+		updated.Mode = fallbackMode & posixPermissionModeMask
+		updated.HasMode = true
+	}
+	updated.Generation = c.nextGen.Add(1)
+	metaPath := c.MetaFile(remotePath)
+	c.mu.Unlock()
+
+	metaBytes, err := json.Marshal(updated)
+	if err != nil {
+		return false, 0, false, fmt.Errorf("writeback marshal chmod-pending meta: %w", err)
+	}
+	if err := atomicWrite(metaPath, metaBytes); err != nil {
+		return false, 0, false, fmt.Errorf("writeback update chmod-pending meta: %w", err)
+	}
+
+	c.mu.Lock()
+	cp := updated
+	c.setMetaLocked(remotePath, &cp)
+	c.mu.Unlock()
+	return true, updated.Mode, updated.HasMode, nil
+}
+
 // MarkSupersedesPendingGen records the pending-index generation the entry's
 // image composed over when it was staged. The generation guard prevents an
 // old staging from stamping a newer same-path entry. Acquires the per-path

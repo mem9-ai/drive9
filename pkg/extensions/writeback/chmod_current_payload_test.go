@@ -200,7 +200,7 @@ func TestChmodDoesNotFollowUnlinkedMigratedPathHandle(t *testing.T) {
 }
 
 func TestChmodFenceWaitUsesMetadataBudget(t *testing.T) {
-	for _, kind := range []string{"path", "uploader"} {
+	for _, kind := range []string{"path", "uploader", "path-after-uploader"} {
 		t.Run(kind, func(t *testing.T) {
 			ledger, err := staging.NewStaging(t.TempDir())
 			if err != nil {
@@ -209,6 +209,9 @@ func TestChmodFenceWaitUsesMetadataBudget(t *testing.T) {
 			t.Cleanup(ledger.Close)
 			w, h := chmodTestHandle(t, ledger)
 			w.opts.RemoteCommitWaitTimeout = 10 * time.Millisecond
+			if kind == "path-after-uploader" {
+				w.opts.RemoteCommitWaitTimeout = 30 * time.Millisecond
+			}
 			var up *WriteBackUploader
 			if kind != "path" {
 				cache, err := staging.NewWriteBackCache(t.TempDir())
@@ -239,6 +242,10 @@ func TestChmodFenceWaitUsesMetadataBudget(t *testing.T) {
 			case got = <-done:
 			case <-time.After(250 * time.Millisecond):
 				timed = false
+			}
+			if timed && kind == "path-after-uploader" && up.InFlight("/mode") {
+				release()
+				t.Fatal("path-lock timeout leaked owned uploader gate")
 			}
 			release()
 			if !timed {
