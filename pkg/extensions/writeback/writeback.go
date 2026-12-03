@@ -2516,15 +2516,15 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				return fs.Result{}, fs.ErrNotFound
 			}
 		}
-		_, hadLocalPending := w.pendingImageMeta(op.Path)
+		_, hadLocalPending := w.liveDirtySizeForInode(0, op.Path)
 		if !hadLocalPending {
-			_, hadLocalPending = w.liveDirtySizeForInode(0, op.Path)
+			_, hadLocalPending = w.pendingImageMeta(op.Path)
 		}
 		res, err := next(ctx, op)
-		if err == nil && res.Attr != nil && res.Attr.Kind != fs.KindDir && hadLocalPending {
-			_, stillPending := w.pendingImageMeta(op.Path)
-			_, stillDirty := w.liveDirtySizeForInode(0, op.Path)
-			if !stillPending && !stillDirty {
+		if err == nil && res.Attr != nil {
+			dirtySize, hasDirty := w.liveDirtySizeForInode(0, op.Path)
+			meta, hasPending := w.pendingImageMeta(op.Path)
+			if res.Attr.Kind != fs.KindDir && hadLocalPending && !hasDirty && !hasPending {
 				res, err = next(ctx, op)
 				if err != nil {
 					return res, err
@@ -2532,9 +2532,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				if res.Attr == nil {
 					return fs.Result{}, syscall.EIO
 				}
+				dirtySize, hasDirty = w.liveDirtySizeForInode(0, op.Path)
+				meta, hasPending = w.pendingImageMeta(op.Path)
 			}
-		}
-		if err == nil && res.Attr != nil {
 			// An overwrite without a pending mode cannot synthesize the
 			// whole attr (the remote owns the mode), but its SIZE is newer
 			// than the remote row until the commit lands. The namespace
@@ -2542,7 +2542,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// revalidation the close-time commit race would otherwise pin
 			// the pre-write size for the whole attr TTL (append is 20 on
 			// the mount, 22 remotely).
-			if meta, ok := w.pendingImageMeta(op.Path); ok && res.Attr.Kind != fs.KindDir {
+			if hasPending && res.Attr.Kind != fs.KindDir {
 				res.Attr.Size = meta.Size
 			}
 			// #984 stat visibility: a live writer's uncommitted image —
@@ -2551,8 +2551,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// pre-mutation image until the commit boundary (v1
 			// dirtyHandleSize). Hardlink aliases resolve the writer
 			// through the inode.
-			if size, ok := w.liveDirtySizeForInode(0, op.Path); ok {
-				res.Attr.Size = size
+			if hasDirty {
+				res.Attr.Size = dirtySize
 			}
 			return res, err
 		}

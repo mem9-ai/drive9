@@ -2323,4 +2323,101 @@ func TestLookupDuringPendingOverwriteLandingPreservesCommittedSizeAndRev(t *test
 			}
 		}
 	})
+
+	t.Run("retire-during-post-stat-inode-probe-refetches-committed-attr", func(t *testing.T) {
+		for _, opKind := range []fs.OpKind{fs.OpLookup, fs.OpGetAttr} {
+			backend := testbackend.NewBackend()
+			backend.Seed("/config.lock", []byte{})
+
+			probeEntered := make(chan struct{})
+			allowProbeResume := make(chan struct{})
+			gate := &gatedInodeTable{entered: probeEntered, resume: allowProbeResume}
+			server := httptest.NewServer(backend)
+			t.Cleanup(server.Close)
+			t.Cleanup(func() {
+				select {
+				case <-allowProbeResume:
+				default:
+					close(allowProbeResume)
+				}
+			})
+
+			cache, err := staging.NewWriteBackCache(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			const payload = "[core]\n\trepositoryformatversion = 0\n"
+			if err := cache.PutWithBaseRevAndMode("/config.lock", []byte(payload), int64(len(payload)), staging.PendingOverwrite, 1, 0, false); err != nil {
+				t.Fatal(err)
+			}
+
+			cl := newTestClient(server.URL)
+			w, err := New(Options{Client: cl, Policy: PolicyWriteBack, WriteCache: cache})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = w.Stop(context.Background()) })
+			w.SetInodeTable(gate)
+
+			var armOnce sync.Once
+			type statOut struct {
+				res fs.Result
+				err error
+			}
+			outCh := make(chan statOut, 1)
+			go func() {
+				res, serr := w.Do(context.Background(), &fs.Op{Kind: opKind, Path: "/config.lock"}, func(ctx context.Context, op *fs.Op) (fs.Result, error) {
+					st, rerr := cl.StatCtx(ctx, op.Path)
+					if rerr != nil {
+						return fs.Result{}, rerr
+					}
+					armOnce.Do(func() { gate.armed.Store(true) })
+					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: st.Mode & 0o7777, Size: st.Size, Rev: st.Revision, ResourceID: st.ResourceID}}, nil
+				})
+				outCh <- statOut{res: res, err: serr}
+			}()
+
+			select {
+			case <-probeEntered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for post-stat inode probe")
+			}
+
+			if err := w.uploader.UploadSync(context.Background(), "/config.lock"); err != nil {
+				t.Fatalf("UploadSync failed: %v", err)
+			}
+			node, ok := backend.Node("/config.lock")
+			if !ok || node.Rev <= 1 {
+				t.Fatalf("remote /config.lock = %+v (ok=%v), want committed rev > 1", node, ok)
+			}
+
+			close(allowProbeResume)
+
+			select {
+			case out := <-outCh:
+				if out.err != nil {
+					t.Fatalf("%v failed: %v", opKind, out.err)
+				}
+				if out.res.Attr == nil || out.res.Attr.Size != int64(len(payload)) || out.res.Attr.Rev != node.Rev {
+					t.Fatalf("%v attr = %+v, want Size=%d Rev=%d", opKind, out.res.Attr, len(payload), node.Rev)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for stat completion")
+			}
+		}
+	})
+}
+
+type gatedInodeTable struct {
+	fakeInodeTable
+	armed           atomic.Bool
+	entered, resume chan struct{}
+}
+
+func (g *gatedInodeTable) Ino(p string) (uint64, bool) {
+	if g.armed.CompareAndSwap(true, false) {
+		close(g.entered)
+		<-g.resume
+	}
+	return g.fakeInodeTable.Ino(p)
 }
