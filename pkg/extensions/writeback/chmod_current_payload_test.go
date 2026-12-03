@@ -202,7 +202,7 @@ func TestChmodDoesNotFollowUnlinkedMigratedPathHandle(t *testing.T) {
 func TestChmodFenceWaitUsesMetadataBudget(t *testing.T) {
 	for _, kind := range []string{"path", "uploader", "path-after-uploader"} {
 		t.Run(kind, func(t *testing.T) {
-			ledger, err := staging.NewStaging(t.TempDir())
+			ledger, err := staging.NewStagingWithQuota(t.TempDir(), 0, 1<<20)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -210,7 +210,7 @@ func TestChmodFenceWaitUsesMetadataBudget(t *testing.T) {
 			w, h := chmodTestHandle(t, ledger)
 			w.opts.RemoteCommitWaitTimeout = 10 * time.Millisecond
 			if kind == "path-after-uploader" {
-				w.opts.RemoteCommitWaitTimeout = 30 * time.Millisecond
+				w.opts.RemoteCommitWaitTimeout = -1
 			}
 			var up *WriteBackUploader
 			if kind != "path" {
@@ -231,11 +231,40 @@ func TestChmodFenceWaitUsesMetadataBudget(t *testing.T) {
 			} else {
 				release = w.pathLocks.lock("/mode")
 			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			acquiredUploader := make(chan struct{})
+			if kind == "path-after-uploader" {
+				hook := func(gate string) {
+					if gate == "chmod:afterUploaderLock" {
+						select {
+						case <-acquiredUploader:
+						default:
+							close(acquiredUploader)
+						}
+					}
+				}
+				w.testGateHook.Store(&hook)
+				t.Cleanup(func() { w.testGateHook.Store(nil) })
+			}
 			done := make(chan error, 1)
 			go func() {
-				_, err := w.Do(context.Background(), &fs.Op{Kind: fs.OpSetAttr, Path: "/mode", HasMode: true, Mode: 0o755}, func(context.Context, *fs.Op) (fs.Result, error) { return fs.Result{}, nil })
+				_, err := w.Do(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/mode", HasMode: true, Mode: 0o755}, func(context.Context, *fs.Op) (fs.Result, error) { return fs.Result{}, nil })
 				done <- err
 			}()
+			if kind == "path-after-uploader" {
+				select {
+				case <-acquiredUploader:
+				case <-time.After(5 * time.Second):
+					release()
+					t.Fatal("timed out waiting for chmod to acquire uploader gate")
+				}
+				if !up.InFlight("/mode") {
+					release()
+					t.Fatal("expected uploader gate to be held while waiting on path lock")
+				}
+				cancel()
+			}
 			var got error
 			timed := true
 			select {

@@ -39,6 +39,7 @@ func (w *Writeback) lockChmodTarget(ctx context.Context, path string) (func(), e
 		if err != nil {
 			return nil, fs.StatusErrorOf(gofuse.EAGAIN)
 		}
+		w.notifyTestGate("chmod:afterUploaderLock")
 	}
 	lock := w.pathLocks.forPath(path)
 	select {
@@ -62,27 +63,36 @@ func (w *Writeback) lockChmodTarget(ctx context.Context, path string) (func(), e
 	return unlock, nil
 }
 func (w *Writeback) chmodPendingMode(path string, mode uint32) (*staging.WriteBackMeta, error) {
-	meta, source := w.pendingMetaTrack(path)
-	if meta == nil {
-		return nil, nil
+	var prevSource pendingGenSource
+	var prevPutGen uint64
+	for {
+		meta, source := w.pendingMetaTrack(path)
+		if meta == nil {
+			return nil, nil
+		}
+		if meta.Kind == staging.PendingConflict || meta.ModeOutcomeUnknown {
+			return nil, errCommitTerminalRecovered
+		}
+		putGen := meta.PutGen()
+		if prevSource != pendingGenNone && prevSource == source && prevPutGen == putGen {
+			return nil, fs.StatusErrorOf(gofuse.EAGAIN)
+		}
+		prevSource = source
+		prevPutGen = putGen
+		var updated bool
+		var err error
+		if source == pendingGenCache {
+			updated, err = w.wbCache.UpdateModeIfPutGeneration(path, putGen, mode&0o7777)
+		} else {
+			updated, err = w.opts.Staging.Pending.UpdateModeIfPutGeneration(path, putGen, mode&0o7777)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if updated {
+			return meta, nil
+		}
 	}
-	if meta.Kind == staging.PendingConflict || meta.ModeOutcomeUnknown {
-		return nil, errCommitTerminalRecovered
-	}
-	var updated bool
-	var err error
-	if source == pendingGenCache {
-		updated, err = w.wbCache.UpdateModeIfPutGeneration(path, meta.PutGen(), mode&0o7777)
-	} else {
-		updated, err = w.opts.Staging.Pending.UpdateModeIfPutGeneration(path, meta.PutGen(), mode&0o7777)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if !updated {
-		return nil, fs.StatusErrorOf(gofuse.EAGAIN)
-	}
-	return meta, nil
 }
 
 func (w *Writeback) chmodWaitContext(ctx context.Context) (context.Context, context.CancelFunc) {

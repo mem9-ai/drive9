@@ -1772,14 +1772,7 @@ func TestPostCommitModeContextCancellationAndRetargetSafety(t *testing.T) {
 	t.Run("initial-commitInline-ctx-canceled-at-lock-wait-cleans-stale-cache-and-arms-retry", func(t *testing.T) {
 		backend := testbackend.NewBackend()
 		backend.Seed("/f", []byte("v0"))
-		putDone := make(chan struct{})
-		var putOnce sync.Once
-		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-			backend.ServeHTTP(rw, r)
-			if r.Method == http.MethodPut {
-				putOnce.Do(func() { close(putDone) })
-			}
-		}))
+		server := httptest.NewServer(backend)
 		t.Cleanup(server.Close)
 
 		cache, err := staging.NewWriteBackCache(t.TempDir())
@@ -1793,11 +1786,21 @@ func TestPostCommitModeContextCancellationAndRetargetSafety(t *testing.T) {
 
 		cl := newTestClient(server.URL)
 		cl.SetSmallFileThresholdForTests(1 << 20)
-		w, err := New(Options{Client: cl, Policy: PolicyCloseSync, WriteCache: cache})
+		w, err := New(Options{Client: cl, Policy: PolicyCloseSync, WriteCache: cache, InterruptibleCommits: true})
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = w.Stop(context.Background()) })
+
+		reachedLockWait := make(chan struct{})
+		var gateOnce sync.Once
+		gateHook := func(gate string) {
+			if gate == "chmod:afterUploaderLock" {
+				gateOnce.Do(func() { close(reachedLockWait) })
+			}
+		}
+		w.testGateHook.Store(&gateHook)
+		t.Cleanup(func() { w.testGateHook.Store(nil) })
 
 		h := &bufferingHandle{
 			w:                       w,
@@ -1832,9 +1835,9 @@ func TestPostCommitModeContextCancellationAndRetargetSafety(t *testing.T) {
 			commitErrCh <- h.commitInline(ctx)
 		}()
 		select {
-		case <-putDone:
+		case <-reachedLockWait:
 		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for PUT")
+			t.Fatal("timed out waiting for reconcilePostCommitMode lock wait")
 		}
 		cancel()
 
@@ -1983,6 +1986,116 @@ func TestPostCommitModeContextCancellationAndRetargetSafety(t *testing.T) {
 		movedNode, mok := backend.Node("/moved")
 		if !mok || movedNode.Mode&0o777 != 0o755 {
 			t.Fatalf("remote /moved = %+v (ok=%v), want mode 0755", movedNode, mok)
+		}
+	})
+
+	t.Run("default-non-interruptible-initial-commitInline-with-pending-mode-detaches-from-canceled-caller", func(t *testing.T) {
+		backend := testbackend.NewBackend()
+		backend.Seed("/f", []byte("v0"))
+		server := httptest.NewServer(backend)
+		t.Cleanup(server.Close)
+
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.PutWithBaseRevAndMode("/f", []byte("v1"), 2, staging.PendingOverwrite, 1, 0o755, true); err != nil {
+			t.Fatal(err)
+		}
+		meta, _ := cache.GetMeta("/f")
+
+		cl := newTestClient(server.URL)
+		cl.SetSmallFileThresholdForTests(1 << 20)
+		w, err := New(Options{Client: cl, Policy: PolicyCloseSync, WriteCache: cache})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = w.Stop(context.Background()) })
+
+		h := &bufferingHandle{
+			w:                       w,
+			path:                    "/f",
+			flags:                   uint32(syscall.O_RDWR),
+			landed:                  true,
+			baseRev:                 1,
+			baseSize:                2,
+			stagedCacheGen:          meta.PutGen(),
+			supersededPendingGen:    meta.PutGen(),
+			supersededPendingSource: pendingGenCache,
+		}
+		w.track(h)
+		const want = "durable-with-mode"
+		if err := h.Write(context.Background(), 0, []byte(want)); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := h.commitInline(ctx); err != nil {
+			t.Fatalf("default non-interruptible commitInline failed with canceled caller: %v", err)
+		}
+		node, ok := backend.Node("/f")
+		if !ok || string(node.Data) != want || node.Mode&0o777 != 0o755 {
+			t.Fatalf("remote /f = %+v (ok=%v), want %q mode 0755", node, ok, want)
+		}
+		if cache.HasMeta("/f") {
+			t.Fatal("wbCache entry should be retired after detached non-interruptible commit")
+		}
+	})
+
+	t.Run("commit-queue-reconciles-newer-mode-generation-after-batch-mode-snapshot", func(t *testing.T) {
+		backend := testbackend.NewBackend()
+		backend.Seed("/q", []byte("seed"))
+		server := httptest.NewServer(backend)
+		t.Cleanup(server.Close)
+
+		ledger, err := staging.NewStagingWithQuota(t.TempDir(), 0, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ledger.Close)
+
+		if err := ledger.Shadow.WriteFull("/q", []byte("queued"), 1); err != nil {
+			t.Fatal(err)
+		}
+		putGen, err := ledger.Pending.PutWithBaseRevAndMode("/q", 6, staging.PendingOverwrite, 1, 0o600, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeMeta, _ := ledger.Pending.GetMeta("/q")
+
+		// Simulate a concurrent UpdateModeIfPutGeneration landing after BatchWrite
+		// already captured beforeMeta.ModeGeneration (0600 -> 0644).
+		updated, err := ledger.Pending.UpdateModeIfPutGeneration("/q", putGen, 0o644)
+		if err != nil || !updated {
+			t.Fatalf("UpdateModeIfPutGeneration = (%v, %v), want (true, nil)", updated, err)
+		}
+
+		cl := newTestClient(server.URL)
+		if err := cl.ChmodCtx(context.Background(), "/q", 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cq := NewCommitQueue(cl, ledger.Shadow, ledger.Pending, ledger.Journal, 1, 8)
+		t.Cleanup(cq.DrainAll)
+
+		entry := &CommitEntry{
+			Path:            "/q",
+			BaseRev:         1,
+			Size:            6,
+			Kind:            staging.PendingOverwrite,
+			Mode:            0o600,
+			HasMode:         true,
+			PendingIndexGen: putGen,
+		}
+		if err := cq.onCommitSuccessWithAppliedModeGen(entry, 1, 2, true, beforeMeta.ModeGeneration); err != nil {
+			t.Fatalf("onCommitSuccessWithAppliedModeGen failed: %v", err)
+		}
+		node, ok := backend.Node("/q")
+		if !ok || node.Mode&0o777 != 0o644 {
+			t.Fatalf("remote /q mode = %04o (ok=%v), want 0644", node.Mode&0o777, ok)
+		}
+		if ledger.Pending.HasPending("/q") {
+			t.Fatal("expected /q pending index retired after commit success")
 		}
 	})
 }

@@ -480,7 +480,7 @@ func (cq *CommitQueue) resolveStalePayloadAsIdempotent(ctx context.Context, entr
 	// change the durable mode mid-proof and leave the revision identical, so
 	// checking the mode only on the first stat would accept an entry whose mode
 	// no longer matches.
-	applyMode, applyHasMode := cq.modeForEntry(entry)
+	applyMode, applyHasMode, _, observedModeGen := cq.modeStateForEntry(entry)
 	remoteModeApplied := false
 	modeKnown := false
 	if shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode) {
@@ -510,7 +510,7 @@ func (cq *CommitQueue) resolveStalePayloadAsIdempotent(ctx context.Context, entr
 		return false, nil
 	}
 	safeLogPrintf("commit queue: stale payload for %s is byte-identical to durable rev %d; resolving the rejected entry as an already-landed duplicate", entry.Path, stat.Revision)
-	if err := cq.onCommitSuccessWithOptions(entry, stat.Revision, stat.Revision, remoteModeApplied); err != nil {
+	if err := cq.onCommitSuccessWithAppliedModeGen(entry, stat.Revision, stat.Revision, remoteModeApplied, observedModeGen); err != nil {
 		cq.onCommitPostUploadFailure(entry, err)
 		return true, err
 	}

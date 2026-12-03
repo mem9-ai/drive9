@@ -2711,7 +2711,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					image := w.capturePendingImage(op.Path)
 					shadowGen := w.pinPendingShadow(op.Path)
 					meta, track := w.pendingMetaTrack(op.Path)
-					if meta == nil || meta.Kind != staging.PendingChmod || image != nil || shadowGen != 0 {
+					if image != nil || shadowGen != 0 || (meta != nil && meta.Kind != staging.PendingChmod && meta.Size == 0) {
 						h := &bufferingHandle{w: w, path: op.Path, flags: op.Flags,
 							objGen:   w.activeObjGenAtPath(op.Path),
 							baseSize: attr.Size, forceSync: hasSyncOpenFlag(op.Flags),
@@ -10371,9 +10371,9 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 				h.w.armBypass(commitPath, 0, size, "sync-commit")
 			}
 			h.w.invalidateRev(commitPath, committedRev, size)
-			return h.reconcilePostCommitMode(ctx, commitPath, size, cachePutGen, origCacheGen, origCacheModeGen, true, origModeSeq, inheritedMode, hasInherited)
+			return h.reconcilePostCommitMode(ctx, commitPath, size, cachePutGen, origCacheGen, origCacheModeGen, true, true, origModeSeq, inheritedMode, hasInherited)
 		}
-		return h.reconcilePostCommitMode(ctx, commitPath, size, 0, 0, 0, false, 0, 0, false)
+		return h.reconcilePostCommitMode(ctx, commitPath, size, 0, 0, 0, true, false, 0, 0, false)
 	}
 	return err
 }
@@ -10399,11 +10399,18 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 	commitPath string,
 	landedSize int64,
 	cachePutGen, origCacheGen, origCacheModeGen uint64,
+	initialCommit bool,
 	hasOrigModeSeq bool,
 	origModeSeq uint64,
 	inheritedMode uint32,
 	hasInherited bool,
 ) error {
+	modeCtx := ctx
+	if initialCommit {
+		var detachCancel context.CancelFunc
+		modeCtx, detachCancel = h.w.detachCommitContext(ctx, landedSize)
+		defer detachCancel()
+	}
 	var lockedPath string
 	var unlockTarget func()
 	defer func() {
@@ -10435,7 +10442,7 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 			return nil
 		}
 
-		waitCtx, cancelWait := context.WithCancel(ctx)
+		waitCtx, cancelWait := context.WithCancel(modeCtx)
 		stopped := make(chan struct{})
 		go func() {
 			defer close(stopped)
@@ -10449,7 +10456,7 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 		cancelWait()
 		<-stopped
 		if lerr != nil {
-			if ctx.Err() == nil {
+			if modeCtx.Err() == nil {
 				select {
 				case <-changed:
 					continue
@@ -10457,13 +10464,13 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 				}
 			}
 			retErr := lerr
-			if cerr := ctx.Err(); cerr != nil {
+			if cerr := modeCtx.Err(); cerr != nil {
 				retErr = mapErr(cerr)
 			}
-			if hasOrigModeSeq {
+			if initialCommit {
 				h.mu.Lock()
 				fallbackMode, hasFallback := h.pendingMode, h.hasPendingMode
-				if !hasFallback && hasInherited && h.modeSeq == origModeSeq {
+				if !hasFallback && hasOrigModeSeq && hasInherited && h.modeSeq == origModeSeq {
 					fallbackMode, hasFallback = inheritedMode&0o7777, true
 				}
 				h.mu.Unlock()
@@ -10542,7 +10549,7 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 	}
 
 	if needApply {
-		if err := h.applyPendingMode(ctx); err != nil {
+		if err := h.applyPendingMode(modeCtx); err != nil {
 			if client.IsForbidden(err) {
 				if cacheStillMatches && cachePutGen != 0 && h.w.wbCache != nil {
 					h.w.wbCache.RemoveIfGeneration(commitPath, observedGen)
@@ -10648,7 +10655,7 @@ func (h *bufferingHandle) retryPostCommitModeLocked(ctx context.Context) error {
 		modePath = h.postCommitModePath
 	}
 	h.mu.Unlock()
-	return h.reconcilePostCommitMode(ctx, modePath, landedSize, cachePutGen, origCacheGen, origCacheModeGen, false, 0, 0, false)
+	return h.reconcilePostCommitMode(ctx, modePath, landedSize, cachePutGen, origCacheGen, origCacheModeGen, false, false, 0, 0, false)
 }
 
 // selfLandVerifyWindow bounds each verified read-back REQUEST; the row is
@@ -11896,7 +11903,7 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 		if h.w.queue != nil {
 			h.w.queue.ClearPathCommitErr(pm.path)
 		}
-		return h.reconcilePostCommitMode(ctx, pm.path, size, pm.cachePutGen, pm.origCacheGen, pm.origCacheModeGen, true, pm.origModeSeq, pm.inheritedMode, pm.hasInherited)
+		return h.reconcilePostCommitMode(ctx, pm.path, size, pm.cachePutGen, pm.origCacheGen, pm.origCacheModeGen, true, true, pm.origModeSeq, pm.inheritedMode, pm.hasInherited)
 	}
 	return h.commitInline(ctx)
 }

@@ -2465,7 +2465,7 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 		return
 	}
 
-	remoteItems, err := cq.prepareBatchWriteItems(ctx, entries)
+	remoteItems, batchModeGens, err := cq.prepareBatchWriteItems(ctx, entries)
 	if err != nil {
 		unlockPaths()
 		cancel()
@@ -2559,7 +2559,7 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 			continue
 		}
 		if result.OK() {
-			if err := cq.onCommitSuccessWithOptions(entry, entry.BaseRev, result.Revision, remoteItems[i].HasMode); err != nil {
+			if err := cq.onCommitSuccessWithAppliedModeGen(entry, entry.BaseRev, result.Revision, remoteItems[i].HasMode, batchModeGens[i]); err != nil {
 				safeLogPrintf("commit queue: batch post-upload failed for %s: %v", entry.Path, err)
 				cq.onCommitPostUploadFailure(entry, err)
 			}
@@ -2582,24 +2582,30 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 	}
 }
 
-// modeForEntry accepts metadata-only chmod updates for this payload, but
+// modeStateForEntry accepts metadata-only chmod updates for this payload, but
 // never borrows permissions from a replacement or a terminal conflict.
-func (cq *CommitQueue) modeForEntry(entry *CommitEntry) (uint32, bool) {
+func (cq *CommitQueue) modeStateForEntry(entry *CommitEntry) (mode uint32, hasMode bool, observedGen, observedModeGen uint64) {
 	if cq.index != nil {
-		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.Kind != staging.PendingConflict && !meta.ModeOutcomeUnknown && meta.HasMode &&
+		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta != nil &&
+			meta.Kind != staging.PendingConflict && !meta.ModeOutcomeUnknown &&
 			(entry.PendingIndexGen == 0 || meta.PutGen() == entry.PendingIndexGen) {
-			return meta.Mode, true
+			observedGen = meta.Generation
+			observedModeGen = meta.ModeGeneration
+			if meta.HasMode {
+				return meta.Mode, true, observedGen, observedModeGen
+			}
 		}
 	}
-	return entry.Mode, entry.HasMode
+	return entry.Mode, entry.HasMode, observedGen, observedModeGen
 }
 
-func (cq *CommitQueue) prepareBatchWriteItems(ctx context.Context, entries []*CommitEntry) ([]client.BatchWriteItem, error) {
+func (cq *CommitQueue) prepareBatchWriteItems(ctx context.Context, entries []*CommitEntry) ([]client.BatchWriteItem, []uint64, error) {
 	items := make([]client.BatchWriteItem, len(entries))
+	modeGens := make([]uint64, len(entries))
 	for i, entry := range entries {
 		data, err := cq.readEntryPayloadCtx(ctx, entry)
 		if err != nil {
-			return nil, fmt.Errorf("read shadow %s: %w", entry.Path, err)
+			return nil, nil, fmt.Errorf("read shadow %s: %w", entry.Path, err)
 		}
 		item := client.BatchWriteItem{
 			Path:             cq.remotePath(entry.Path),
@@ -2609,14 +2615,15 @@ func (cq *CommitQueue) prepareBatchWriteItems(ctx context.Context, entries []*Co
 		// Older batch endpoints may accept mode without enforcing chmod's
 		// authorization policy. Without the advertised contract, commit content
 		// only and let onCommitSuccessWithOptions apply the pending chmod.
-		applyMode, applyHasMode := cq.modeForEntry(entry)
+		applyMode, applyHasMode, _, observedModeGen := cq.modeStateForEntry(entry)
 		if cq.client.CachedBatchWriteModeSupported() && shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode) {
 			item.Mode = remoteChmodMode(applyMode & posixPermissionModeMask)
 			item.HasMode = true
+			modeGens[i] = observedModeGen
 		}
 		items[i] = item
 	}
-	return items, nil
+	return items, modeGens, nil
 }
 
 func (cq *CommitQueue) lockBatchPaths(entries []*CommitEntry) func() {
@@ -3054,10 +3061,54 @@ func (cq *CommitQueue) rebuildQueuedIndexLocked() {
 }
 
 func (cq *CommitQueue) onCommitSuccess(entry *CommitEntry, expectedRevision, committedRev int64) error {
-	return cq.onCommitSuccessWithOptions(entry, expectedRevision, committedRev, false)
+	return cq.onCommitSuccessWithAppliedModeGen(entry, expectedRevision, committedRev, false, 0)
 }
 
 func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRevision, committedRev int64, remoteModeAlreadyApplied bool) error {
+	return cq.onCommitSuccessWithAppliedModeGen(entry, expectedRevision, committedRev, remoteModeAlreadyApplied, 0)
+}
+
+func (cq *CommitQueue) applyRemoteEntryMode(entry *CommitEntry, applyMode uint32) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	mode := applyMode & posixPermissionModeMask
+	remoteMode := remoteChmodMode(mode)
+	err := retryPostUploadMode(ctx, func() error {
+		start := time.Now()
+		applyErr := cq.client.ChmodCtx(ctx, cq.remotePath(entry.Path), remoteMode)
+		if cq.perf != nil {
+			cq.perf.recordRemoteOp(perfRemoteMutation, applyErr, time.Since(start), 0)
+		}
+		return applyErr
+	})
+	if err != nil {
+		// Chmod is a best-effort metadata operation. The file data has
+		// already been uploaded successfully. Under concurrent writes to
+		// the same file, the server may have already moved to a newer
+		// revision (or the file may have been replaced), causing the chmod
+		// to fail with "not found". Treating this as a terminal failure
+		// blocks the commit queue path indefinitely and stalls all
+		// subsequent FUSE operations on that path. Instead, log the warning
+		// and proceed — the mode will be applied by the next successful
+		// commit for this path.
+		if client.IsNotFound(err) {
+			safeLogPrintf("commit queue: post-upload chmod not found for %s (concurrent write likely replaced it); proceeding without mode update", entry.Path)
+			return nil
+		}
+		if client.IsForbidden(err) {
+			// chmod is owner-only. A mount authenticated with an fs_scoped key can
+			// write content but may not change permission bits, and retrying cannot
+			// change that: the entry would stay pending and be denied again on every
+			// commit cycle. Content is already durable, so drop the mode and proceed.
+			safeLogPrintf("commit queue: post-upload chmod denied for %s (token may not chmod); proceeding without mode update", entry.Path)
+			return nil
+		}
+		return fmt.Errorf("%w: chmod %s to %o: %w", errCommitPostUpload, entry.Path, mode, err)
+	}
+	return nil
+}
+
+func (cq *CommitQueue) onCommitSuccessWithAppliedModeGen(entry *CommitEntry, expectedRevision, committedRev int64, remoteModeAlreadyApplied bool, appliedModeGen uint64) error {
 	committedRev = committedRevisionForExpectedRevision(expectedRevision, committedRev)
 	cq.rememberLanded(entry.Path, committedRev, entry.Size, cq.checksumLandedPayload(entry), entry.SnapshotID, entry.liveAncestors...)
 	cq.recordCommitSeq(entry.Path)
@@ -3073,42 +3124,26 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 	// setPendingMetadataMode): prefer it over the entry's enqueue-time
 	// snapshot, which a newer chmod on an open handle (killpriv) has since
 	// superseded — applying the stale snapshot would clobber it (chmod/12).
-	applyMode, applyHasMode := cq.modeForEntry(entry)
-	if !remoteModeAlreadyApplied && shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		var err error
-		mode := applyMode & posixPermissionModeMask
-		remoteMode := remoteChmodMode(mode)
-		err = retryPostUploadMode(ctx, func() error {
-			start := time.Now()
-			applyErr := cq.client.ChmodCtx(ctx, cq.remotePath(entry.Path), remoteMode)
-			if cq.perf != nil {
-				cq.perf.recordRemoteOp(perfRemoteMutation, applyErr, time.Since(start), 0)
-			}
-			return applyErr
-		})
-		cancel()
-		if err != nil {
-			// Chmod is a best-effort metadata operation. The file data has
-			// already been uploaded successfully. Under concurrent writes to
-			// the same file, the server may have already moved to a newer
-			// revision (or the file may have been replaced), causing the chmod
-			// to fail with "not found". Treating this as a terminal failure
-			// blocks the commit queue path indefinitely and stalls all
-			// subsequent FUSE operations on that path. Instead, log the warning
-			// and proceed — the mode will be applied by the next successful
-			// commit for this path.
-			if client.IsNotFound(err) {
-				safeLogPrintf("commit queue: post-upload chmod not found for %s (concurrent write likely replaced it); proceeding without mode update", entry.Path)
-			} else if client.IsForbidden(err) {
-				// chmod is owner-only. A mount authenticated with an fs_scoped key can
-				// write content but may not change permission bits, and retrying cannot
-				// change that: the entry would stay pending and be denied again on every
-				// commit cycle. Content is already durable, so drop the mode and proceed.
-				safeLogPrintf("commit queue: post-upload chmod denied for %s (token may not chmod); proceeding without mode update", entry.Path)
-			} else {
-				return fmt.Errorf("%w: chmod %s to %o: %w", errCommitPostUpload, entry.Path, mode, err)
-			}
+	for {
+		applyMode, applyHasMode, _, observedModeGen := cq.modeStateForEntry(entry)
+		needModeApply := false
+		if !remoteModeAlreadyApplied {
+			needModeApply = shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode)
+		} else if applyHasMode && observedModeGen > appliedModeGen {
+			needModeApply = true
+		}
+		if !needModeApply {
+			break
+		}
+		if err := cq.applyRemoteEntryMode(entry, applyMode); err != nil {
+			return err
+		}
+		remoteModeAlreadyApplied = true
+		if observedModeGen > appliedModeGen {
+			appliedModeGen = observedModeGen
+		}
+		if observedModeGen == 0 {
+			break
 		}
 	}
 
