@@ -280,6 +280,7 @@ ts_tag="v36_${RANDOM}_$$"
 l1_name="e2e-l1-${ts_tag}"
 l1_json=$(drive9 fs layer create --name "$l1_name" --tag "run=$ts_tag" --tag "role=primary" --json ":$TEST_ROOT")
 l1_id=$(printf '%s' "$l1_json" | jq -r '.layer_id')
+l1_snap_gen=$(printf '%s' "$l1_json" | jq -r '.snap_gen')
 CREATED_LAYERS+=("$l1_id")
 check_eq "L1 state is active" "$(printf '%s' "$l1_json" | jq -r '.state')" "active"
 check_eq "L1 base_root_path" "$(printf '%s' "$l1_json" | jq -r '.base_root_path')" "$TEST_ROOT"
@@ -290,6 +291,10 @@ r_l2=$(curl_body_code POST "$BASE/v1/layers" "$API_KEY" "$(jq -nc --arg n "$l2_n
 check_eq "POST /v1/layers L2 returns 200" "$(http_code "$r_l2")" "200"
 l2_id=$(json_body "$r_l2" | jq -r '.layer_id')
 CREATED_LAYERS+=("$l2_id")
+# A fresh tenant starts at snap_gen 0, so ">= 0" and "child == parent" alone can
+# pass vacuously if the server omitted snap_gen. Prove the field is real and
+# per-layer: L2 was created after L1, so it must advance past L1 by one.
+check_eq "L2 snap_gen advances past L1" "$(json_body "$r_l2" | jq -r '.snap_gen')" "$((l1_snap_gen + 1))"
 
 printf 'main-v2' >"$WORK_TMP/small-v2.txt"
 drive9 fs cp "$WORK_TMP/small-v2.txt" ":$TEST_ROOT/small.txt"
@@ -299,6 +304,19 @@ check_eq "main sees updated small.txt" "$(drive9 fs cat ":$TEST_ROOT/small.txt")
 check_eq "L1 sees snapshot small.txt via name" "$(drive9 fs --layer "$l1_name" cat ":$TEST_ROOT/small.txt")" "main-v1"
 check_eq "L1 sees snapshot gone.txt via tag:k=v" "$(drive9 fs --layer "tag:run=$ts_tag" cat ":$TEST_ROOT/gone.txt")" "keep-in-layer"
 check_eq "L2 sees snapshot gone.txt via HTTP view" "$(json_body "$(curl_body_code GET "$BASE/v1/views/$l2_id/v1/fs${TEST_ROOT}/gone.txt" "$API_KEY")")" "keep-in-layer"
+
+echo "--- 1b. main snapshot pin: post-create main writes stay invisible to views (v36) ---"
+# v36 pins main at layer creation (snap_gen); a main file created after the
+# layers exist must NOT appear in any existing view. This is the regression for
+# the "parent view 404 on a live-main file after fork" report: the 404 is the
+# contract, not a broken miss/whiteout/fallback branch.
+printf 'main-after-create' >"$WORK_TMP/live-main.txt"
+drive9 fs cp "$WORK_TMP/live-main.txt" ":$TEST_ROOT/live-main.txt"
+check_eq "main sees a file written after layer creation" "$(drive9 fs cat ":$TEST_ROOT/live-main.txt")" "main-after-create"
+check_eq "L1 view pins main at create (post-create main file 404)" "$(http_code "$(curl_body_code GET "$BASE/v1/views/$l1_id/v1/fs${TEST_ROOT}/live-main.txt" "$API_KEY")")" "404"
+check_eq "L2 view pins main at create (post-create main file 404)" "$(http_code "$(curl_body_code GET "$BASE/v1/views/$l2_id/v1/fs${TEST_ROOT}/live-main.txt" "$API_KEY")")" "404"
+check_eq "L1 view still reads a pre-create main file" "$(json_body "$(curl_body_code GET "$BASE/v1/views/$l1_id/v1/fs${TEST_ROOT}/small.txt" "$API_KEY")")" "main-v1"
+check_eq "L2 view still reads a pre-create main file" "$(json_body "$(curl_body_code GET "$BASE/v1/views/$l2_id/v1/fs${TEST_ROOT}/small.txt" "$API_KEY")")" "main-v1"
 
 echo "--- 2. layer discovery & base_root_path 403 boundary ---"
 check_eq "fs layer ls contains L1" "$(drive9 fs layer ls --json | jq -r --arg id "$l1_id" '[.layers[] | select(.layer_id==$id)] | length')" "1"
@@ -336,10 +354,21 @@ child_json=$(drive9 fs layer fork --name "$child_name" --json "$l1_name")
 child_id=$(printf '%s' "$child_json" | jq -r '.layer_id')
 CREATED_LAYERS+=("$child_id")
 check_eq "child parent_layer_id matches L1" "$(printf '%s' "$child_json" | jq -r '.parent_layer_id')" "$l1_id"
+check_eq "forked child inherits parent snap_gen" "$(printf '%s' "$child_json" | jq -r '.snap_gen')" "$l1_snap_gen"
 
 printf 'l1-after-fork' >"$WORK_TMP/after-fork.txt"
 drive9 fs --layer "$l1_name" cp "$WORK_TMP/after-fork.txt" ":$TEST_ROOT/newdir/moved.txt"
 check_eq "forked child preserves pre-mutation moved.txt" "$(drive9 fs --layer "$child_name" cat ":$TEST_ROOT/newdir/moved.txt")" "layer-private"
+check_eq "forked child pins parent snap_gen (post-create main file 404)" "$(http_code "$(curl_body_code GET "$BASE/v1/views/$child_id/v1/fs${TEST_ROOT}/live-main.txt" "$API_KEY")")" "404"
+check_eq "forked child reads a main file present at create time" "$(drive9 fs --layer "$child_name" cat ":$TEST_ROOT/small.txt")" "main-v1"
+
+# A main write *after* the fork is invisible in both the pinned parent and the
+# forked child, not just in the views created before it.
+printf 'main-post-fork' >"$WORK_TMP/post-fork.txt"
+drive9 fs cp "$WORK_TMP/post-fork.txt" ":$TEST_ROOT/post-fork.txt"
+check_eq "main sees a file written after fork" "$(drive9 fs cat ":$TEST_ROOT/post-fork.txt")" "main-post-fork"
+check_eq "parent L1 view pins main at create (post-fork main file 404)" "$(http_code "$(curl_body_code GET "$BASE/v1/views/$l1_id/v1/fs${TEST_ROOT}/post-fork.txt" "$API_KEY")")" "404"
+check_eq "forked child pins parent snap_gen (post-fork main file 404)" "$(http_code "$(curl_body_code GET "$BASE/v1/views/$child_id/v1/fs${TEST_ROOT}/post-fork.txt" "$API_KEY")")" "404"
 
 drive9 fs layer rm "$l1_name" >/dev/null
 check_eq "deleted parent L1 returns 404" "$(http_code "$(curl_body_code GET "$BASE/v1/layers/$l1_id" "$API_KEY")")" "404"
@@ -366,6 +395,10 @@ lease_name="e2e-lease-${ts_tag}"
 lease_json=$(drive9 fs layer create --name "$lease_name" --json ":$TEST_ROOT")
 lease_id=$(printf '%s' "$lease_json" | jq -r '.layer_id')
 CREATED_LAYERS+=("$lease_id")
+# Positive half of the contract: a root layer created after the main write gets a
+# newer snap_gen and can read the post-create file (its forks inherit that).
+check_eq "newer root snap_gen is newer than L1" "$(printf '%s' "$lease_json" | jq -r --argjson s "$l1_snap_gen" '.snap_gen > $s')" "true"
+check_eq "newer root layer reads a post-create main file" "$(json_body "$(curl_body_code GET "$BASE/v1/views/$lease_id/v1/fs${TEST_ROOT}/live-main.txt" "$API_KEY")")" "main-after-create"
 
 r_bind=$(curl_body_code POST "$BASE/v1/layers/$lease_id/bind-mount" "$API_KEY" '{"mount_id":"e2e-mnt-1","operation_id":"e2e-op-1","expected_fence":0}')
 check_eq "bind-mount returns 200" "$(http_code "$r_bind")" "200"

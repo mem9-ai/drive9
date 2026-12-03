@@ -1,5 +1,13 @@
 # Drive9 LayerFS Feature Matrix
 
+> **Status: historical (V1 / PR #507 baseline).** This matrix predates LayerFS v36;
+> its LayerFS rows are not the current contract. v36 pins main per layer at
+> `snap_gen` (a fork inherits it), so a main path created after layer creation is
+> 404 in existing layer views while a path present at creation keeps its
+> creation-time content. Current contract in `tidbcloud/fs`:
+> [layerfs-architecture.md](https://github.com/tidbcloud/fs/blob/main/docs/specs/layerfs-architecture.md),
+> [layerfs-view-api.md](https://github.com/tidbcloud/fs/blob/main/docs/specs/layerfs-view-api.md).
+
 This document is the capability matrix for Drive9 + LayerFS. Future LayerFS work should use it as both the backlog and the acceptance checklist. Any addition, removal, or semantic change must update this file so that layer mode and native Drive9 do not silently diverge.
 
 Current baseline: PR #507 / `feat/layer`, as of `61ee9e4 refactor: rename layer API endpoints`.
