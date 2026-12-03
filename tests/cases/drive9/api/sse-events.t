@@ -22,22 +22,27 @@
 #   * every mutation carries a precondition (CAS revision or ?mkdir=1) and the
 #     EXIT trap reclaims the tree, so an ambiguous retry cannot duplicate an
 #     event and a failed run cannot orphan >1000 nodes on a managed tenant.
+#   * the whole case runs under SSE_CASE_BUDGET_SECONDS, below the suite timeout:
+#     the write burst and every read ceiling clamp to what is left after
+#     reserving the cleanup, because the runner kills the process group when the
+#     suite timeout expires (no grace period for the EXIT trap's DELETE).
 set -eu
 
 SSE_BACKLOG_COUNT="${SSE_BACKLOG_COUNT:-1050}"
 SSE_BATCH_ITEMS="${SSE_BATCH_ITEMS:-128}"
 SSE_WRITE_WORKERS="${SSE_WRITE_WORKERS:-8}"
 SSE_REPLAY_MAX_SECONDS="${SSE_REPLAY_MAX_SECONDS:-90}"
-# Phases must fit inside the case timeout (suites.toml): 15s initial sync, 15s
-# live delivery, the write burst, this replay ceiling, and the recursive
-# cleanup (90s in the helper). The runner kills the process group when the case
-# budget expires, which would cut the EXIT trap's DELETE mid-flight, so keep the
-# sum well under the timeout rather than relying on a grace period.
 SSE_REPLAY_CEILING_SECONDS="${SSE_REPLAY_CEILING_SECONDS:-180}"
+# One wall-clock budget for the whole case, below the suite timeout in
+# suites.toml (8m). Every phase clamps to what is left after reserving the
+# cleanup, so the EXIT trap can always reclaim the backlog before the runner
+# kills the process group -- the runner has no grace period.
+SSE_CASE_BUDGET_SECONDS="${SSE_CASE_BUDGET_SECONDS:-420}"
+SSE_CASE_START="$(date +%s)"
 SSE_ROOT="/sse-contract-$$-$(date +%s)"
 HELPER="$RUN_DIR/sse_helper.py"
 export SSE_BACKLOG_COUNT SSE_BATCH_ITEMS SSE_WRITE_WORKERS SSE_REPLAY_MAX_SECONDS \
-    SSE_REPLAY_CEILING_SECONDS SSE_ROOT HELPER
+    SSE_REPLAY_CEILING_SECONDS SSE_CASE_BUDGET_SECONDS SSE_CASE_START SSE_ROOT HELPER
 
 # Reclaim the backlog even when a check fails: `check shell` reports the failure
 # but the script keeps going, and a managed (--api-key) smoke tenant would
@@ -71,12 +76,38 @@ BATCH_ITEMS = max(1, min(BATCH_ITEMS_MAX, int(os.environ.get("SSE_BATCH_ITEMS", 
 WRITE_WORKERS = int(os.environ.get("SSE_WRITE_WORKERS", "8"))
 REPLAY_MAX_S = float(os.environ.get("SSE_REPLAY_MAX_SECONDS", "90"))
 REPLAY_CEILING_S = float(os.environ.get("SSE_REPLAY_CEILING_SECONDS", "180"))
-CLEANUP_TIMEOUT_S = 90.0
+# A recursive delete is one request whose server-side work is what takes the
+# time (~75ms per node on a shared tenant), so 120s covers the >1000-node trees
+# this case creates on every deployment shape it runs against.
+CLEANUP_TIMEOUT_S = 120.0
+CASE_START = float(os.environ.get("SSE_CASE_START") or time.time())
+CASE_BUDGET_S = float(os.environ.get("SSE_CASE_BUDGET_SECONDS", "420"))
+# The EXIT trap needs its own time: the cleanup budget plus a margin for
+# interpreter startup and the DELETE round trip.
+CLEANUP_RESERVE_S = CLEANUP_TIMEOUT_S + 15.0
+# A write burst that eats the whole budget must still leave the replay a chance
+# to run, otherwise the case fails with a budget message instead of a replay one.
+MIN_REPLAY_S = 20.0
+WRITE_BUDGET_S = 180.0
 STATE_FILE = os.path.join(os.environ["RUN_DIR"], "sse_state.json")
 
 _PARSED = urllib.parse.urlparse(SERVER)
 _CONN_CLS = http.client.HTTPSConnection if _PARSED.scheme == "https" else http.client.HTTPConnection
 _TLS = threading.local()
+
+
+def case_remaining():
+    """Seconds left in the case's self-imposed budget."""
+    return max(0.0, CASE_START + CASE_BUDGET_S - time.time())
+
+
+def phase_budget(limit, reserve=CLEANUP_RESERVE_S):
+    """`limit`, clamped to what remains after reserving `reserve` seconds.
+
+    Never returns 0: a phase that has already overrun still gets a floor so it
+    fails with its own diagnostic instead of hanging.
+    """
+    return max(10.0, min(limit, case_remaining() - reserve))
 
 
 def _conn():
@@ -309,14 +340,58 @@ def _batch_write(items, replay=False):
     assert not bad, f"batch-write rejected {len(bad)}/{len(items)} items, first: {bad[:3]}"
 
 
-def write_backlog(count):
+_WRITE_DEADLINE = [None]
+
+
+def reclaim(deadline):
+    """Best-effort recursive delete of this run's tree; True when it is gone.
+
+    Bounded by `deadline` (the case budget) and retried once: the operation is
+    one long-running request, so its socket timeout is also the bound on the
+    server-side work, and a retry either sees 404 (the first attempt committed)
+    or resumes deleting what is left.
+    """
+    for attempt in (1, 2):
+        remaining = deadline - time.time()
+        if remaining < 15.0:
+            print(f"cleanup WARNING: no case budget left to reclaim {SSE_ROOT} (attempt {attempt})")
+            return False
+        try:
+            st, _ = http_req(
+                "DELETE",
+                f"/v1/fs{SSE_ROOT}?recursive=1",
+                timeout=min(CLEANUP_TIMEOUT_S, remaining),
+            )
+        except Exception as err:  # cleanup must never decide the claim
+            print(f"cleanup WARNING: DELETE {SSE_ROOT} attempt {attempt} failed: {err!r}")
+            continue
+        if st in (200, 404):
+            print(f"cleanup: DELETE {SSE_ROOT} -> {st} (attempt {attempt})")
+            return True
+        print(f"cleanup WARNING: DELETE {SSE_ROOT} -> {st} (attempt {attempt})")
+        return False
+    return False
+
+
+def _check_write_deadline():
+    deadline = _WRITE_DEADLINE[0]
+    assert deadline is None or time.time() < deadline, (
+        f"backlog writes exhausted the case budget; reserving "
+        f"{CLEANUP_RESERVE_S:.0f}s to reclaim the tree"
+    )
+
+
+def write_backlog(count, deadline=None):
     """Create `count` distinct files under $SSE_ROOT/backlog.
 
     Returns (how, expected_paths); the caller matches replay frames against that
     exact set, so a lookalike path cannot stand in for a missing file. Chunks
     run on a worker pool because the target's per-item cost is what remains: one
-    serial batch of 128 is roughly as slow as 128 serial writes.
+    serial batch of 128 is roughly as slow as 128 serial writes. `deadline` is a
+    wall-clock stop, so a slow target cannot consume the time the EXIT trap needs
+    to reclaim the tree.
     """
+    _WRITE_DEADLINE[0] = deadline
     paths = [f"{SSE_ROOT}/backlog/file-{i}.txt" for i in range(1, count + 1)]
     workers = max(1, min(WRITE_WORKERS, len(paths)))
     if _status_capabilities().get("batch_write_mode_v1") is True:
@@ -325,6 +400,7 @@ def write_backlog(count):
         chunks = [items[i:i + BATCH_ITEMS] for i in range(0, len(items), BATCH_ITEMS)]
 
         def send(chunk):
+            _check_write_deadline()
             try:
                 _batch_write(chunk)
             except _CONN_ERRORS:
@@ -337,6 +413,7 @@ def write_backlog(count):
         return f"batch-write ({len(chunks)} request(s), {workers} worker(s))", set(paths)
 
     def put(path):
+        _check_write_deadline()
         _mutation("PUT", f"/v1/fs{path}", b"x", {"X-Dat9-Expected-Revision": "0"})
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -364,18 +441,25 @@ def backlog_progress(expected):
         if path not in expected or path in seen:
             return False
         seen.add(path)
+        # Only a heartbeat *after* the last new path says the stream is current;
+        # a mid-drain heartbeat is an idle-timeout guard, not a caught-up marker.
+        heartbeats.clear()
         return True
 
     return seen, heartbeats, progressed
 
 
-def is_seed_event(event, data):
+def is_seed_event(event, data, actor):
     """A seed mutation: matched by the run-unique path *and* its actor tag.
 
     The actor tags are fixed per case, so two runs on the same shared tenant
     must not be able to read (or stop on) each other's frames.
     """
-    return event == "file_changed" and data.get("path") == f"{SSE_ROOT}/seed.txt"
+    return (
+        event == "file_changed"
+        and data.get("path") == f"{SSE_ROOT}/seed.txt"
+        and data.get("actor") == actor
+    )
 
 
 def seed_sequences(captured):
@@ -388,7 +472,7 @@ def seed_sequences(captured):
     """
     def seq(actor):
         for event, data in captured:
-            if is_seed_event(event, data) and data.get("actor") == actor:
+            if is_seed_event(event, data, actor):
                 return int(data["seq"])
         return None
 
@@ -420,15 +504,21 @@ elif mode == "live-and-replay":
             captured.append((event, data))
             if event == "heartbeat":
                 ready.set()
-            if any(is_seed_event(e, d) and d.get("actor") == "sse-actor-1" for e, d in captured) and any(
-                is_seed_event(e, d) and d.get("actor") == "sse-actor-2" for e, d in captured
+            if any(is_seed_event(e, d, "sse-actor-1") for e, d in captured) and any(
+                is_seed_event(e, d, "sse-actor-2") for e, d in captured
             ):
                 delivered.set()
 
-        # The read budget has to outlive the two seed writes (each may use a 60s
-        # socket budget plus one replay), so `delivered` bounds the wait, not
-        # this ceiling.
-        read_sse_until(0, lambda _es: delivered.is_set(), 60.0, on_frame=observe)
+        # The ceiling has to outlive the two seed writes (each may use a 60s
+        # socket budget plus one replay), so it gets the full replay budget and
+        # `delivered` is what ends the wait in the normal case.
+        read_sse_until(
+            0,
+            lambda _es: delivered.is_set(),
+            60.0,
+            max_s=phase_budget(REPLAY_CEILING_S),
+            on_frame=observe,
+        )
 
     t = threading.Thread(target=subscriber, daemon=True)
     t.start()
@@ -458,6 +548,7 @@ elif mode == "live-and-replay":
         lambda es: any(e == "file_changed" and int(d["seq"]) >= hi for e, d in es)
         and any(e == "heartbeat" for e, _ in es),
         20.0,
+        max_s=phase_budget(REPLAY_CEILING_S),
     )
     reasons = [d.get("reason") for e, d in rep if e == "reset"]
     assert "seq_too_old" not in reasons and "server_restart" not in reasons, rep
@@ -482,7 +573,9 @@ elif mode == "backlog-1050":
         s2 = int(json.load(f)["s2"])
 
     started = time.time()
-    how, expected = write_backlog(BACKLOG)
+    how, expected = write_backlog(
+        BACKLOG, deadline=time.time() + phase_budget(WRITE_BUDGET_S, CLEANUP_RESERVE_S + MIN_REPLAY_S)
+    )
     print(f"backlog: {BACKLOG} files via {how} in {time.time() - started:.1f}s")
 
     # Count distinct paths from the exact set the writer created: a duplicated
@@ -504,7 +597,7 @@ elif mode == "backlog-1050":
         stall_s=REPLAY_MAX_S,
         behind_fn=missing,
         progress_fn=progressed,
-        max_s=REPLAY_CEILING_S,
+        max_s=phase_budget(REPLAY_CEILING_S),
     )
     elapsed = time.time() - replay_start
     reasons = [d.get("reason") for e, d in rep if e == "reset"]
@@ -524,17 +617,11 @@ elif mode == "backlog-1050":
     )
 
 elif mode == "cleanup":
-    # Runs from the script's EXIT trap, so it also reclaims a failed run.
-    # DELETE ?recursive is idempotent: a replay after an applied-but-lost
-    # response is answered 404, which is as good as 200 here.
-    try:
-        st, _ = http_req("DELETE", f"/v1/fs{SSE_ROOT}?recursive=1", timeout=CLEANUP_TIMEOUT_S)
-        if st in (200, 404):
-            print(f"cleanup: DELETE {SSE_ROOT} -> {st}")
-        else:
-            print(f"cleanup WARNING: DELETE {SSE_ROOT} -> {st}; the backlog may be left on the target")
-    except Exception as err:  # cleanup must not decide the claim
-        print(f"cleanup WARNING: DELETE {SSE_ROOT} failed: {err!r}; the backlog may be left on the target")
+    # Runs from the script's EXIT trap, so it also reclaims a failed run. The
+    # DELETE is idempotent, so a retry is safe and also finishes whatever a
+    # timed-out attempt left behind.
+    if not reclaim(CASE_START + CASE_BUDGET_S):
+        print(f"cleanup WARNING: {SSE_ROOT} may be left on the target")
 
 print(f"ok: {mode}")
 PYEOF
