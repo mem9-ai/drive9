@@ -23,9 +23,12 @@
 #     EXIT trap reclaims the tree, so an ambiguous retry cannot duplicate an
 #     event and a failed run cannot orphan >1000 nodes on a managed tenant.
 #   * the whole case runs under SSE_CASE_BUDGET_SECONDS, below the suite timeout:
-#     the write burst and every read ceiling clamp to what is left after
-#     reserving the cleanup, because the runner kills the process group when the
-#     suite timeout expires (no grace period for the EXIT trap's DELETE).
+#     the write burst, every read ceiling and the cleanup timeout derive from it,
+#     reserving time for the EXIT trap. That reserve is best effort: the runner
+#     kills the process group when the suite timeout expires with no grace
+#     period, and a socket read can still overshoot its ceiling by up to one
+#     socket timeout, so a pathological run may leave the tree behind (it warns
+#     instead of failing the claim).
 set -eu
 
 SSE_BACKLOG_COUNT="${SSE_BACKLOG_COUNT:-1050}"
@@ -34,9 +37,9 @@ SSE_WRITE_WORKERS="${SSE_WRITE_WORKERS:-8}"
 SSE_REPLAY_MAX_SECONDS="${SSE_REPLAY_MAX_SECONDS:-90}"
 SSE_REPLAY_CEILING_SECONDS="${SSE_REPLAY_CEILING_SECONDS:-180}"
 # One wall-clock budget for the whole case, below the suite timeout in
-# suites.toml (8m). Every phase clamps to what is left after reserving the
-# cleanup, so the EXIT trap can always reclaim the backlog before the runner
-# kills the process group -- the runner has no grace period.
+# suites.toml (8m). Every phase takes an absolute deadline derived from it,
+# reserving time for the cleanup; the reserve is best effort (the runner kills
+# the process group with no grace period), not a guarantee.
 SSE_CASE_BUDGET_SECONDS="${SSE_CASE_BUDGET_SECONDS:-420}"
 SSE_CASE_START="$(date +%s)"
 SSE_ROOT="/sse-contract-$$-$(date +%s)"
@@ -85,9 +88,10 @@ CASE_BUDGET_S = float(os.environ.get("SSE_CASE_BUDGET_SECONDS", "420"))
 # The EXIT trap needs its own time: the cleanup budget plus a margin for
 # interpreter startup and the DELETE round trip.
 CLEANUP_RESERVE_S = CLEANUP_TIMEOUT_S + 15.0
-# A write burst that eats the whole budget must still leave the replay a chance
-# to run, otherwise the case fails with a budget message instead of a replay one.
-MIN_REPLAY_S = 20.0
+# A replay verdict needs a heartbeat *after* the last backlog path, and the
+# server's live-stream heartbeat interval is 30s: keep at least one interval plus
+# margin for the replay, or a complete backlog could time out waiting for it.
+MIN_REPLAY_S = 45.0
 WRITE_BUDGET_S = 180.0
 STATE_FILE = os.path.join(os.environ["RUN_DIR"], "sse_state.json")
 
@@ -101,13 +105,25 @@ def case_remaining():
     return max(0.0, CASE_START + CASE_BUDGET_S - time.time())
 
 
-def phase_budget(limit, reserve=CLEANUP_RESERVE_S):
-    """`limit`, clamped to what remains after reserving `reserve` seconds.
+def phase_deadline(limit, reserve=CLEANUP_RESERVE_S):
+    """Absolute stop for a phase: at most `limit` from now, never into the time
+    reserved for the EXIT-trap cleanup.
 
-    Never returns 0: a phase that has already overrun still gets a floor so it
-    fails with its own diagnostic instead of hanging.
+    A phase that has already overrun gets a deadline in the past, so it fails
+    with its own budget diagnostic instead of eating the cleanup reserve.
     """
-    return max(10.0, min(limit, case_remaining() - reserve))
+    return min(time.time() + limit, CASE_START + CASE_BUDGET_S - reserve)
+
+
+def _clamp_read_timeout(conn, seconds):
+    """Bound the next blocking read, so a silent socket cannot overshoot the
+    read ceiling by more than one socket timeout."""
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.settimeout(max(0.5, seconds))
+        except OSError:
+            pass
 
 
 def _conn():
@@ -233,7 +249,7 @@ def _outcome_note(outcome):
 
 
 def read_sse_until(since, stop_pred, timeout_s=45.0, stall_s=None, behind_fn=None,
-                   progress_fn=None, max_s=None, on_frame=None):
+                   progress_fn=None, max_s=None, until=None, on_frame=None):
     """Read /v1/events?since=<since> until stop_pred(events) is true.
 
     Returns (events, outcome) with outcome in done | stalled | silent | eof |
@@ -245,31 +261,39 @@ def read_sse_until(since, stop_pred, timeout_s=45.0, stall_s=None, behind_fn=Non
     file_changed frame). `behind_fn()` is consulted on heartbeats -- which the
     server interleaves every 5s while draining and every 30s when current -- and
     `stalled` is reported once it is positive and nothing has advanced for
-    `stall_s`. `max_s` is an independent wall-clock ceiling for the whole read
-    (outcome `deadline`), so a stream that keeps trickling cannot outlive the
-    case timeout. Without `stall_s` the loop keeps the plain wall-clock budget
-    (`timeout_s`). `on_frame(event, data)` is an informational hook for callers
-    that need to observe a frame (e.g. release a writer on the first heartbeat)
-    -- every SSE consumer in this case goes through this one framing loop.
+    `stall_s`. The read always has a wall-clock ceiling (outcome `deadline`):
+    `until` is an absolute one, `max_s` is relative to now, and with neither the
+    socket timeout doubles as the ceiling. The ceiling starts before the
+    connection, so setup and the wait for response headers are inside the
+    budget, and the socket timeout is clamped to the remaining time before each
+    read, so a silent stream cannot overshoot it by a full socket timeout. A
+    read timeout at or past the ceiling is reported as `deadline`, not `silent`.
+    `on_frame(event, data)` is an informational hook for callers that need to
+    observe a frame (e.g. release a writer on the first heartbeat) -- every SSE
+    consumer in this case goes through this one framing loop.
     """
-    conn = _CONN_CLS(_PARSED.hostname, _PARSED.port, timeout=timeout_s)
+    ceiling = until if until is not None else time.time() + (max_s if max_s is not None else timeout_s)
+    conn = _CONN_CLS(
+        _PARSED.hostname, _PARSED.port, timeout=max(0.5, min(timeout_s, ceiling - time.time()))
+    )
     conn.request("GET", f"/v1/events?since={since}", headers={"Authorization": f"Bearer {API_KEY}"})
     resp = conn.getresponse()
     assert resp.status == 200, f"GET /v1/events?since={since} got {resp.status}"
     events = []
     cur_event = None
     outcome = "deadline"
-    ceiling = time.time() + (max_s if max_s is not None else timeout_s)
     last_progress = time.time()
     try:
         while True:
-            if (stall_s is None or max_s is not None) and time.time() >= ceiling:
+            remaining = ceiling - time.time()
+            if remaining <= 0:
                 outcome = "deadline"
                 break
             try:
+                _clamp_read_timeout(conn, min(timeout_s, remaining))
                 raw = resp.readline()
             except socket.timeout:
-                outcome = "silent"
+                outcome = "deadline" if time.time() >= ceiling else "silent"
                 break
             if not raw:
                 outcome = "eof"
@@ -516,7 +540,7 @@ elif mode == "live-and-replay":
             0,
             lambda _es: delivered.is_set(),
             60.0,
-            max_s=phase_budget(REPLAY_CEILING_S),
+            until=phase_deadline(REPLAY_CEILING_S),
             on_frame=observe,
         )
 
@@ -548,7 +572,7 @@ elif mode == "live-and-replay":
         lambda es: any(e == "file_changed" and int(d["seq"]) >= hi for e, d in es)
         and any(e == "heartbeat" for e, _ in es),
         20.0,
-        max_s=phase_budget(REPLAY_CEILING_S),
+        until=phase_deadline(REPLAY_CEILING_S),
     )
     reasons = [d.get("reason") for e, d in rep if e == "reset"]
     assert "seq_too_old" not in reasons and "server_restart" not in reasons, rep
@@ -574,7 +598,7 @@ elif mode == "backlog-1050":
 
     started = time.time()
     how, expected = write_backlog(
-        BACKLOG, deadline=time.time() + phase_budget(WRITE_BUDGET_S, CLEANUP_RESERVE_S + MIN_REPLAY_S)
+        BACKLOG, deadline=phase_deadline(WRITE_BUDGET_S, CLEANUP_RESERVE_S + MIN_REPLAY_S)
     )
     print(f"backlog: {BACKLOG} files via {how} in {time.time() - started:.1f}s")
 
@@ -597,7 +621,7 @@ elif mode == "backlog-1050":
         stall_s=REPLAY_MAX_S,
         behind_fn=missing,
         progress_fn=progressed,
-        max_s=phase_budget(REPLAY_CEILING_S),
+        until=phase_deadline(REPLAY_CEILING_S),
     )
     elapsed = time.time() - replay_start
     reasons = [d.get("reason") for e, d in rep if e == "reset"]

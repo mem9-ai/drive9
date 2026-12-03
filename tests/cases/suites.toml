@@ -33,8 +33,10 @@ no_mount = true
 # 1050-event backlog: the case runs under its own wall-clock budget
 # (SSE_CASE_BUDGET_SECONDS, 420s) -- 15s initial sync, 15s live delivery, a 180s
 # write-burst cap, a 180s replay ceiling, and a 135s reserve for the recursive
-# cleanup -- so the EXIT trap can finish reclaiming >1000 nodes before this
-# timeout expires (the runner kills the process group, with no grace period).
+# cleanup. The reserve is best effort, not a guarantee: the runner kills the
+# process group when THIS timeout expires with no grace period, and a read can
+# overshoot its ceiling by one socket timeout, so this stays comfortably above
+# the case budget rather than relying on the reserve alone.
 timeout = "8m"
 
 [[case]]
