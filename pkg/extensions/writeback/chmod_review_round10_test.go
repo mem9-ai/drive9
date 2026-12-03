@@ -2099,3 +2099,93 @@ func TestPostCommitModeContextCancellationAndRetargetSafety(t *testing.T) {
 		}
 	})
 }
+
+func TestLookupDuringPendingOverwriteLandingPreservesCommittedSizeAndRev(t *testing.T) {
+	backend := testbackend.NewBackend()
+	backend.Seed("/config.lock", []byte{})
+
+	headObservedPrePut := make(chan struct{})
+	allowHeadReturn := make(chan struct{})
+	var headOnce sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		backend.ServeHTTP(rw, r)
+		if r.Method == http.MethodHead && r.URL.Path == "/v1/fs/config.lock" {
+			headOnce.Do(func() {
+				close(headObservedPrePut)
+				<-allowHeadReturn
+			})
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() {
+		select {
+		case <-allowHeadReturn:
+		default:
+			close(allowHeadReturn)
+		}
+	})
+
+	cache, err := staging.NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const payload = "[core]\n\trepositoryformatversion = 0\n"
+	if err := cache.PutWithBaseRevAndMode("/config.lock", []byte(payload), int64(len(payload)), staging.PendingOverwrite, 1, 0, false); err != nil {
+		t.Fatal(err)
+	}
+
+	cl := newTestClient(server.URL)
+	w, err := New(Options{Client: cl, Policy: PolicyWriteBack, WriteCache: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Stop(context.Background()) })
+
+	type lookupOutcome struct {
+		res fs.Result
+		err error
+	}
+	lookupCh := make(chan lookupOutcome, 1)
+	go func() {
+		res, lerr := w.Do(context.Background(), &fs.Op{Kind: fs.OpLookup, Path: "/config.lock"}, func(ctx context.Context, op *fs.Op) (fs.Result, error) {
+			st, serr := cl.StatCtx(ctx, op.Path)
+			if serr != nil {
+				return fs.Result{}, serr
+			}
+			return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: st.Mode & 0o7777, Size: st.Size, Rev: st.Revision}}, nil
+		})
+		lookupCh <- lookupOutcome{res: res, err: lerr}
+	}()
+
+	select {
+	case <-headObservedPrePut:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Lookup HEAD against pre-PUT remote row")
+	}
+
+	if err := w.uploader.UploadSync(context.Background(), "/config.lock"); err != nil {
+		t.Fatalf("UploadSync failed: %v", err)
+	}
+	if cache.HasMeta("/config.lock") {
+		t.Fatal("expected UploadSync to retire /config.lock from wbCache")
+	}
+
+	node, ok := backend.Node("/config.lock")
+	if !ok || node.Rev <= 1 {
+		t.Fatalf("remote /config.lock = %+v (ok=%v), want committed rev > 1", node, ok)
+	}
+
+	close(allowHeadReturn)
+
+	select {
+	case out := <-lookupCh:
+		if out.err != nil {
+			t.Fatalf("OpLookup failed: %v", out.err)
+		}
+		if out.res.Attr == nil || out.res.Attr.Size != int64(len(payload)) || out.res.Attr.Rev != node.Rev {
+			t.Fatalf("OpLookup attr = %+v, want Size=%d Rev=%d", out.res.Attr, len(payload), node.Rev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for OpLookup completion")
+	}
+}
