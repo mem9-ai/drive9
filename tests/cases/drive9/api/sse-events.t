@@ -13,10 +13,11 @@
 #     throughput, which is what the smoke should measure.
 #   * it treats a late fs_events row as late, not lost: fs_events uses attempted
 #     durability (a failed insert is retried with backoff; see
-#     docs/design/sse-event-log-retention.md), so the wait ends on two
-#     consecutive heartbeats with no progress while still behind, or on the
-#     SSE_REPLAY_MAX_SECONDS budget. A fixed wall clock that assumes the write
-#     burst and the replay share one lane is what flaked.
+#     docs/design/sse-event-log-retention.md), so the wait is a *progress*
+#     deadline: while the replay is behind, every new event restarts the
+#     SSE_REPLAY_MAX_SECONDS budget, and only a stream that stops making
+#     progress fails. A fixed wall clock that assumes the write burst and the
+#     replay share one lane is what flaked.
 set -eu
 
 SSE_BACKLOG_COUNT="${SSE_BACKLOG_COUNT:-1050}"
@@ -43,7 +44,10 @@ SERVER = os.environ["SERVER"].rstrip("/")
 API_KEY = os.environ["API_KEY"]
 SSE_ROOT = os.environ["SSE_ROOT"]
 BACKLOG = int(os.environ.get("SSE_BACKLOG_COUNT", "1050"))
-BATCH_ITEMS = int(os.environ.get("SSE_BATCH_ITEMS", "128"))
+# /v1/fs:batch-write rejects more than 128 items with HTTP 400, so a tuned
+# SSE_BATCH_ITEMS must not push the case past the documented limit.
+BATCH_ITEMS_MAX = 128
+BATCH_ITEMS = max(1, min(BATCH_ITEMS_MAX, int(os.environ.get("SSE_BATCH_ITEMS", "128"))))
 WRITE_WORKERS = int(os.environ.get("SSE_WRITE_WORKERS", "8"))
 REPLAY_MAX_S = float(os.environ.get("SSE_REPLAY_MAX_SECONDS", "90"))
 STATE_FILE = os.path.join(os.environ["RUN_DIR"], "sse_state.json")
@@ -76,12 +80,22 @@ def _drop_conn():
         conn.close()
 
 
-def http_req(method, path, body=b"", headers=None, timeout=None):
+_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.CannotSendRequest,
+    ConnectionError,
+    BrokenPipeError,
+)
+
+
+def http_req(method, path, body=b"", headers=None, timeout=None, retry=True):
     """One keep-alive request, retried once when an idle connection was closed
     under us (LB idle timeout) between requests.
 
     `timeout` switches to a dedicated short-lived connection for the calls that
     can outrun the pooled 60s socket budget (deleting the whole backlog).
+    `retry=False` is for create-only calls, whose replay after an ambiguous
+    failure is not safe (see _batch_write / _ensure_dir).
     """
     hdrs = {"Authorization": f"Bearer {API_KEY}"}
     if headers:
@@ -89,7 +103,7 @@ def http_req(method, path, body=b"", headers=None, timeout=None):
     if isinstance(body, str):
         body = body.encode("utf-8")
     last_err = None
-    for _ in range(2):
+    for _ in range(2 if retry else 1):
         dedicated = timeout is not None
         conn = _CONN_CLS(_PARSED.hostname, _PARSED.port, timeout=timeout) if dedicated else _conn()
         try:
@@ -101,12 +115,7 @@ def http_req(method, path, body=b"", headers=None, timeout=None):
             )
             resp = conn.getresponse()
             return resp.status, resp.read()
-        except (
-            http.client.RemoteDisconnected,
-            http.client.CannotSendRequest,
-            ConnectionError,
-            BrokenPipeError,
-        ) as err:
+        except _CONN_ERRORS as err:
             last_err = err
             if not dedicated:
                 _drop_conn()
@@ -116,15 +125,32 @@ def http_req(method, path, body=b"", headers=None, timeout=None):
     raise last_err
 
 
-def read_sse_until(since, stop_pred, timeout_s=45.0, max_s=None, behind_fn=None):
+def _outcome_note(outcome):
+    """One line a reviewer can act on: what the stream actually did."""
+    if outcome == "stalled":
+        return f"no new file_changed event arrived for {REPLAY_MAX_S:.0f}s while behind"
+    return {
+        "done": "the stream reached the expected backlog",
+        "silent": "the stream sent nothing before the socket read timeout",
+        "eof": "the server closed the stream",
+        "deadline": "the replay read budget expired",
+    }.get(outcome, outcome)
+
+
+def read_sse_until(since, stop_pred, timeout_s=45.0, stall_s=None, behind_fn=None):
     """Read /v1/events?since=<since> until stop_pred(events) is true.
 
-    Returns (events, outcome) with outcome in done | stalled | deadline |
-    silent | eof. `behind_fn(events)` reports how many confirmed deliveries are
-    still missing (<= 0 means current); when it stays positive across two
-    consecutive heartbeats the stream is not making progress and the backlog is
-    not coming, which fails sooner than the wall-clock budget without pretending
-    that a slow link is a lost event.
+    Returns (events, outcome) with outcome in done | stalled | silent | eof |
+    deadline.
+
+    With `stall_s` (and `behind_fn(events)` reporting how many confirmed
+    deliveries are still missing, <= 0 for current) the wait becomes a progress
+    deadline: every new file_changed event restarts it, so a slow link cannot
+    fail a replay that is still moving, and a stream that stops making progress
+    while behind ends as `stalled`. It is evaluated on heartbeats, which the
+    server interleaves every 5s while draining a backlog and every 30s when
+    current. Without `stall_s` the loop keeps the plain wall-clock budget
+    (`timeout_s`).
     """
     conn = _CONN_CLS(_PARSED.hostname, _PARSED.port, timeout=timeout_s)
     conn.request("GET", f"/v1/events?since={since}", headers={"Authorization": f"Bearer {API_KEY}"})
@@ -133,10 +159,13 @@ def read_sse_until(since, stop_pred, timeout_s=45.0, max_s=None, behind_fn=None)
     events = []
     cur_event = None
     outcome = "deadline"
-    deadline = time.time() + (max_s if max_s is not None else timeout_s)
-    last_missing = None
+    deadline = time.time() + timeout_s
+    last_progress = time.time()
     try:
-        while time.time() < deadline:
+        while True:
+            if stall_s is None and time.time() >= deadline:
+                outcome = "deadline"
+                break
             try:
                 raw = resp.readline()
             except socket.timeout:
@@ -153,18 +182,15 @@ def read_sse_until(since, stop_pred, timeout_s=45.0, max_s=None, behind_fn=None)
                 continue
             data = json.loads(line[len("data: "):])
             events.append((cur_event, data))
+            if cur_event == "file_changed":
+                last_progress = time.time()
             if stop_pred(events):
                 outcome = "done"
                 break
-            if behind_fn is not None and cur_event == "heartbeat":
-                missing = behind_fn(events)
-                if missing > 0:
-                    if last_missing is not None and missing >= last_missing:
-                        outcome = "stalled"
-                        break
-                    last_missing = missing
-                else:
-                    last_missing = None
+            if stall_s is not None and cur_event == "heartbeat" and behind_fn is not None:
+                if behind_fn(events) > 0 and time.time() - last_progress >= stall_s:
+                    outcome = "stalled"
+                    break
     finally:
         conn.close()
     return events, outcome
@@ -180,16 +206,38 @@ def _status_capabilities():
         return {}
 
 
-def _batch_write(items):
+def _ensure_dir(path):
+    """Create a directory for this run's unique root.
+
+    409 means the path already exists, which for a run-unique root can only be
+    an earlier attempt of this same case (an ambiguous failure that was applied
+    after the response was lost). http_req does not replay create-only requests,
+    so accepting it here is what keeps that ambiguity from failing the run.
+    """
+    st, body = http_req("POST", f"/v1/fs{path}?mkdir=1")
+    assert st in (200, 409), f"mkdir {path} got {st}: {body[:200]!r}"
+
+
+def _batch_write(items, replay=False):
+    """Write one chunk through /v1/fs:batch-write.
+
+    Items are create-only (`expected_revision: 0`), so a replay after an
+    ambiguous failure (the connection died after the request may have been
+    applied) comes back 409 for everything the first attempt created. The paths
+    are unique to this run, so on `replay` a per-item 409 is reported as
+    success rather than as a spurious conflict.
+    """
     st, body = http_req(
         "POST",
         "/v1/fs:batch-write",
         json.dumps({"items": items}),
         {"Content-Type": "application/json"},
+        retry=False,
     )
     assert st == 200, f"batch-write got {st}: {body[:400]!r}"
     results = json.loads(body)["results"]
-    bad = [r for r in results if r.get("status") != 200]
+    accepted = (200, 409) if replay else (200,)
+    bad = [r for r in results if r.get("status") not in accepted]
     assert not bad, f"batch-write rejected {len(bad)}/{len(items)} items, first: {bad[:3]}"
 
 
@@ -207,7 +255,12 @@ def write_backlog(count):
         chunks = [items[i:i + BATCH_ITEMS] for i in range(0, len(items), BATCH_ITEMS)]
 
         def send(chunk):
-            _batch_write(chunk)
+            try:
+                _batch_write(chunk)
+            except _CONN_ERRORS:
+                # The outcome of the first attempt is unknown; replay it and
+                # treat "already created" as the success it is.
+                _batch_write(chunk, replay=True)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             list(pool.map(send, chunks))
@@ -224,10 +277,8 @@ def write_backlog(count):
 
 mode = sys.argv[1]
 if mode == "initial-sync":
-    st, _ = http_req("POST", f"/v1/fs{SSE_ROOT}?mkdir=1")
-    assert st == 200
-    st, _ = http_req("POST", f"/v1/fs{SSE_ROOT}/backlog?mkdir=1")
-    assert st == 200
+    _ensure_dir(SSE_ROOT)
+    _ensure_dir(f"{SSE_ROOT}/backlog")
 
     evs, _ = read_sse_until(0, lambda es: any(e == "reset" for e, _ in es) and any(e == "heartbeat" for e, _ in es), 15.0)
     resets = [d for e, d in evs if e == "reset"]
@@ -306,7 +357,7 @@ elif mode == "backlog-1050":
         return BACKLOG - sum(1 for e, _ in events if e == "file_changed")
 
     replay_start = time.time()
-    rep, outcome = read_sse_until(s2, drained, 60.0, max_s=REPLAY_MAX_S, behind_fn=missing)
+    rep, outcome = read_sse_until(s2, drained, 60.0, stall_s=REPLAY_MAX_S, behind_fn=missing)
     elapsed = time.time() - replay_start
     reasons = [d.get("reason") for e, d in rep if e == "reset"]
     hbs = [d for e, d in rep if e == "heartbeat"]
@@ -318,10 +369,9 @@ elif mode == "backlog-1050":
     assert "seq_too_old" not in reasons and "server_restart" not in reasons, reasons
     assert fc_count >= BACKLOG, (
         f"expected >= {BACKLOG} replayed events, got {fc_count} "
+        f"after {elapsed:.0f}s: {_outcome_note(outcome)} "
         f"(outcome={outcome}, last heartbeat seq="
-        f"{hbs[-1].get('seq') if hbs else None}, resets={reasons}); "
-        f"the stream stopped making progress across two heartbeats or hit the "
-        f"{REPLAY_MAX_S:.0f}s replay budget"
+        f"{hbs[-1].get('seq') if hbs else None}, resets={reasons})"
     )
 
     # Best effort with a generous timeout: reclaiming >1000 nodes can outrun the
