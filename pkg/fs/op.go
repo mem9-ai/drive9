@@ -314,6 +314,9 @@ type Result struct {
 	Offset    int64     // OpLseek result offset
 	Lock      *FileLock // OpGetLk reply
 	Stat      *FsStat   // OpStatFs reply
+
+	// ModeFromHandleCache marks a SetAttr reply using a handle's cached applied mode.
+	ModeFromHandleCache bool
 }
 
 // WriteOptions parameterizes Filesystem.Write.

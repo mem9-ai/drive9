@@ -538,13 +538,14 @@ type bufferingHandle struct {
 	flags uint32
 	// pendingMode defers a chmod past a dirty handle to its commit (
 	// pendingMode: applying it remotely mid-buffer would race the upload).
-	// modeMu + modeSeq serialize remote ChmodCtx calls after extent handle
-	// migration so a concurrent adoption apply can never overwrite a newer
-	// acknowledged chmod.
+	// modeMu serializes remote chmod calls and modeSeq protects newer deferred changes.
 	modeMu         sync.Mutex
 	modeSeq        uint64
 	pendingMode    uint32
 	hasPendingMode bool
+	// knownMode can answer local attributes without arming a remote chmod.
+	knownMode    uint32
+	hasKnownMode bool
 	// baseRev is the remote revision the buffer was opened against.
 	baseRev int64
 	// ino is the kernel inode of the opened file (0 = unresolved; claimed
@@ -2543,7 +2544,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				objGen:   w.nextObjGen.Add(1),
 				baseSize: size, baseRev: rev, forceSync: hasSyncOpenFlag(flags)}
 			mode := op.Mode & 0o7777
-			if mode != 0o644 && mode != 0 {
+			if w.opts.Client.ViewBinding().LayerID != "" && res.Attr != nil {
+				// The terminal already applied the create mode in this Layer.
+				h.knownMode, h.hasKnownMode = res.Attr.Mode&0o7777, true
+			} else if mode != 0o644 && mode != 0 {
 				h.pendingMode = mode
 				h.hasPendingMode = true
 			}
@@ -3926,14 +3930,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				h.mu.Lock()
 				migrated := h.extent != nil
 				unlinked := h.unlinked
-				mode, hasMode := h.pendingMode, h.hasPendingMode
+				mode, hasMode, cachedMode := h.visibleModeLocked()
 				h.mu.Unlock()
 				if unlinked && namedHandle {
 					// The named handle is anonymous (its name was
 					// unlinked): truncate only this descriptor's buffer —
 					// the recycled path belongs to another object now.
 					if err := h.truncateLocal(ctx, op.Size); err == nil {
-						return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: modeOr644(mode, hasMode), Size: op.Size}}, nil
+						return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: modeOr644(mode, hasMode), Size: op.Size}, ModeFromHandleCache: cachedMode}, nil
 					}
 				} else if migrated && !unlinked {
 					// A migrated handle's data plane lives on the extent
@@ -3966,7 +3970,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 							mode = w.currentModeOf(ctx, op.Path)
 						}
 						w.invalidate(op.Path, op.Size)
-						return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: mode, Size: op.Size}}, nil
+						return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: mode, Size: op.Size}, ModeFromHandleCache: cachedMode}, nil
 					} else {
 						// A refused admission (dirty sibling, busy set, or
 						// a failed base preload) leaves every image
@@ -4057,14 +4061,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if h := w.handleFor(op.Path); h != nil {
 				h.mu.Lock()
 				unlinked := h.unlinked
-				mode, hasMode := h.pendingMode, h.hasPendingMode
+				mode, hasMode, cachedMode := h.visibleModeLocked()
 				size := h.baseSize
 				if h.buf != nil {
 					size = h.buf.Size()
 				}
 				h.mu.Unlock()
 				if !unlinked {
-					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: modeOr644(mode, hasMode), Size: size, Mtime: op.Mtime}}, nil
+					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: modeOr644(mode, hasMode), Size: size, Mtime: op.Mtime}, ModeFromHandleCache: cachedMode}, nil
 				}
 			}
 			if w.wbCache != nil {
@@ -4342,6 +4346,9 @@ func (h *bufferingHandle) applyExplicitMigratedMode(ctx context.Context, mode ui
 	}
 	h.mu.Lock()
 	if h.modeSeq == mySeq {
+		if h.hasKnownMode {
+			h.knownMode = mode
+		}
 		h.pendingMode = 0
 		h.hasPendingMode = false
 	}
@@ -4380,6 +4387,9 @@ func (h *bufferingHandle) flushMigratedMode(ctx context.Context) error {
 	}
 	h.mu.Lock()
 	if h.modeSeq == seq {
+		if h.hasKnownMode {
+			h.knownMode = mode
+		}
 		h.pendingMode = 0
 		h.hasPendingMode = false
 	}
@@ -5986,7 +5996,7 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 		emptyCreate := isNew && !landed && !buffered && !reopenedNoCreat &&
 			!h.w.hasPendingLocalState(curPath) && h.w.dirtyLiveWriterAtPath(curPath, h) == nil
 		if (!dirty && !truncPending && !emptyCreate) || unlinked {
-			return nil
+			return h.applyPendingMode(ctx, true)
 		}
 		h.mu.Lock()
 		large := h.buf != nil && h.buf.Size() >= commitInlineStreamThreshold
@@ -6148,7 +6158,7 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 		emptyCreate := isNew && !landed && !buffered && !reopenedNoCreat &&
 			!h.w.hasPendingLocalState(curPath) && h.w.dirtyLiveWriterAtPath(curPath, h) == nil
 		if !dirty && !emptyCreate {
-			return nil // already durable per Write
+			return h.applyPendingMode(ctx, true)
 		}
 		if !dirty {
 			if err := h.ensureBuffer(ctx); err != nil {
@@ -8493,6 +8503,13 @@ func modeOr644(mode uint32, hasMode bool) uint32 {
 	return mode
 }
 
+func (h *bufferingHandle) visibleModeLocked() (mode uint32, present, cached bool) {
+	if h.hasPendingMode {
+		return h.pendingMode, true, false
+	}
+	return h.knownMode, h.hasKnownMode, h.hasKnownMode
+}
+
 // MarkPublished retires a pending creation whose publication another
 // plane owns (the append-log plane uploading the payload itself):
 // forwarding later Flush/Sync/Release to this handle must not
@@ -10377,7 +10394,7 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 			}
 			h.w.invalidateRev(commitPath, committedRev, size)
 		}
-		err = h.applyPendingMode(ctx)
+		err = h.applyPendingMode(ctx, false)
 	}
 	return err
 }
@@ -11233,6 +11250,9 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		// armed, and a chmod that bumped modeSeq while this staging ran must not be
 		// cleared or overwritten by this attempt's snapshot.
 		if h.modeSeq == modeSeq {
+			if h.hasKnownMode && h.hasPendingMode {
+				h.knownMode = h.pendingMode
+			}
 			h.pendingMode, h.hasPendingMode = 0, false
 		}
 		h.lastStageSize = size
@@ -11532,7 +11552,7 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 	h.mu.Lock()
 	if h.closed || !h.dirty || h.buf == nil {
 		h.mu.Unlock()
-		return nil
+		return h.applyPendingMode(ctx, true)
 	}
 	h.mu.Unlock()
 	if err := h.finishStreaming(ctx); err != nil {
@@ -11568,7 +11588,7 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 	h.mu.Lock()
 	if h.closed || h.unlinked || !h.dirty || h.buf == nil {
 		h.mu.Unlock()
-		return nil
+		return h.applyPendingMode(ctx, true)
 	}
 	h.mu.Unlock()
 	// Commit dispatch: a partial edit of an existing large file patches
@@ -11603,7 +11623,7 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 		if h.w.queue != nil {
 			h.w.queue.ClearPathCommitErr(h.path)
 		}
-		return h.applyPendingMode(ctx)
+		return h.applyPendingMode(ctx, false)
 	}
 	return h.commitInline(ctx)
 }
@@ -12187,31 +12207,48 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	return snapshot, nil
 }
 
-// applyPendingMode publishes a deferred chmod once the image it describes
-// has landed (flush-time mode application). The server may briefly 404 a
-// path chmod right after its create upload — retries (postUploadMode).
-func (h *bufferingHandle) applyPendingMode(ctx context.Context) error {
+// applyPendingMode publishes a deferred chmod once its data is remote.
+func (h *bufferingHandle) applyPendingMode(ctx context.Context, onlyIfClean bool) error {
+	layer := h.w.opts.Client.ViewBinding().LayerID != ""
+	h.modeMu.Lock()
+	defer h.modeMu.Unlock()
 	h.mu.Lock()
-	mode, has := h.pendingMode, h.hasPendingMode
-	h.pendingMode, h.hasPendingMode = 0, false
-	h.mu.Unlock()
-	// The presence bit alone gates publication: mode == 0 is a genuine
-	// chmod(000), not "no pending mode" (chmod 000 on a dirty open handle
-	// was silently dropped at this boundary).
-	if !has {
+	// A staged cache image already owns its chmod, even after the upload clears its entry.
+	if !h.hasPendingMode || h.closed || h.unlinked || h.isNew ||
+		(onlyIfClean && (!layer || h.dirty || h.trunc || h.stagedCacheGen != 0 || h.extent != nil)) {
+		h.mu.Unlock()
 		return nil
 	}
+	mode, seq, path := h.pendingMode, h.modeSeq, h.path
+	h.mu.Unlock()
+	if h.w.rolledBack.Load() {
+		return errLayerRolledBack
+	}
+	if onlyIfClean && h.w.hasPendingLocalState(path) {
+		return nil
+	}
+	rp := h.w.remotePath(path)
 	err := retryPostUploadMode(ctx, func() error {
 		// v1 remoteChmodMode: the wire chmod carries permission bits
 		// only; the full 0o7777 stays in the local view.
-		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(h.path), mode&0o777)
+		return h.w.opts.Client.ChmodCtx(ctx, rp, mode&0o777)
 	})
 	if err != nil && client.IsNotFound(err) {
 		// the server can 404 a path
 		// chmod while the node is visible by stat; keep the mode local.
-		if _, serr := h.w.opts.Client.StatCtx(ctx, h.w.remotePath(h.path)); serr == nil {
-			return nil
+		if _, serr := h.w.opts.Client.StatCtx(ctx, rp); serr == nil {
+			err = nil
 		}
+	}
+	if err == nil || !layer || client.IsForbidden(err) || client.IsNotFound(err) {
+		h.mu.Lock()
+		if h.modeSeq == seq {
+			if err == nil && h.hasKnownMode {
+				h.knownMode = mode
+			}
+			h.pendingMode, h.hasPendingMode = 0, false
+		}
+		h.mu.Unlock()
 	}
 	return err
 }
