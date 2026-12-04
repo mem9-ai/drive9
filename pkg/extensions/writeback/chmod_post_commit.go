@@ -4,21 +4,51 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 )
 
-func (w *Writeback) postCommitStopChannel() chan struct{} {
+func (w *Writeback) beginPostCommitReconcile() (chan struct{}, func(), bool) {
+	if w == nil {
+		return nil, nil, false
+	}
 	w.postCommitMu.Lock()
 	defer w.postCommitMu.Unlock()
+	if w.postCommitStopped {
+		return nil, nil, false
+	}
 	if w.postCommitStop == nil {
 		w.postCommitStop = make(chan struct{})
-		if w.postCommitStopped {
-			close(w.postCommitStop)
-		}
 	}
-	return w.postCommitStop
+	if w.postCommitActive == 0 {
+		w.postCommitIdle = make(chan struct{})
+	}
+	w.postCommitActive++
+	stopCh := w.postCommitStop
+	var once sync.Once
+	done := func() {
+		once.Do(func() {
+			w.postCommitMu.Lock()
+			w.postCommitActive--
+			if w.postCommitActive == 0 && w.postCommitIdle != nil {
+				close(w.postCommitIdle)
+				w.postCommitIdle = nil
+			}
+			w.postCommitMu.Unlock()
+		})
+	}
+	return stopCh, done, true
+}
+
+func (w *Writeback) postCommitActiveCount() int {
+	if w == nil {
+		return 0
+	}
+	w.postCommitMu.Lock()
+	defer w.postCommitMu.Unlock()
+	return w.postCommitActive
 }
 
 func (w *Writeback) stopPostCommitReconcile() {
@@ -32,21 +62,27 @@ func (w *Writeback) stopPostCommitReconcile() {
 			close(w.postCommitStop)
 		}
 	}
+	idle := w.postCommitIdle
+	active := w.postCommitActive
 	w.postCommitMu.Unlock()
-	w.postCommitWg.Wait()
+	if active > 0 && idle != nil {
+		<-idle
+	}
 }
 
 func (w *Writeback) waitPostCommitReconcile(ctx context.Context) error {
-	if w == nil || w.postCommitInFlight.Load() == 0 {
+	if w == nil {
 		return nil
 	}
-	done := make(chan struct{})
-	go func() {
-		w.postCommitWg.Wait()
-		close(done)
-	}()
+	w.postCommitMu.Lock()
+	idle := w.postCommitIdle
+	active := w.postCommitActive
+	w.postCommitMu.Unlock()
+	if active == 0 || idle == nil {
+		return nil
+	}
 	select {
-	case <-done:
+	case <-idle:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -358,17 +394,12 @@ func (h *bufferingHandle) scheduleDetachedPostCommitReconcile(landedSize int64, 
 	if h == nil || h.w == nil {
 		return
 	}
-	stopCh := h.w.postCommitStopChannel()
-	select {
-	case <-stopCh:
+	stopCh, done, ok := h.w.beginPostCommitReconcile()
+	if !ok {
 		return
-	default:
 	}
-	h.w.postCommitInFlight.Add(1)
-	h.w.postCommitWg.Add(1)
 	go func() {
-		defer h.w.postCommitWg.Done()
-		defer h.w.postCommitInFlight.Add(-1)
+		defer done()
 		bgCtx, cancel := context.WithTimeout(context.Background(), releaseTimeout(landedSize))
 		defer cancel()
 		stopDone := make(chan struct{})
@@ -380,6 +411,8 @@ func (h *bufferingHandle) scheduleDetachedPostCommitReconcile(landedSize int64, 
 			}
 		}()
 		defer close(stopDone)
+		h.inlineCommitMu.Lock()
+		defer h.inlineCommitMu.Unlock()
 		_ = h.reconcilePostCommitMode(bgCtx, landedSize, snap, false)
 	}()
 }
@@ -495,6 +528,11 @@ func (w *Writeback) rebindMovedCacheGen(path string, fromGen, toGen uint64) {
 			for i, g := range cand.cacheAncestorGens {
 				if g == fromGen {
 					cand.cacheAncestorGens[i] = toGen
+				}
+			}
+			for i, g := range cand.truncExcludedGens {
+				if g == fromGen {
+					cand.truncExcludedGens[i] = toGen
 				}
 			}
 		}

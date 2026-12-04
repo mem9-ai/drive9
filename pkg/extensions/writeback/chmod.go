@@ -729,7 +729,7 @@ func (h *bufferingHandle) containsPendingPayloadLocked(meta *staging.WriteBackMe
 		// this buffer contains a newer payload.
 		return (h.supersededPendingSource == pendingGenCache && h.supersededPendingGen == putGen) ||
 			h.stagedCacheGen == putGen ||
-			cacheGenInList(h.cacheAncestorGens, putGen)
+			(cacheGenInList(h.cacheAncestorGens, putGen) && !cacheGenInList(h.truncExcludedGens, putGen))
 	}
 	return false
 }

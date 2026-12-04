@@ -307,15 +307,15 @@ type Writeback struct {
 	// open(O_TRUNC) sibling rebases across co-open handles sharing an unlanded
 	// creation so concurrent sibling writes and truncations linearize cleanly.
 	coOpenLocks stripedLocks
-	// postCommitWg / postCommitInFlight track detached post-commit mode
-	// reconciliations that could not acquire lockBoundChmodTarget before an
+	// postCommitMu / postCommitActive / postCommitIdle track detached post-commit
+	// mode reconciliations that could not acquire lockBoundChmodTarget before an
 	// interruptible caller context expired, ensuring wbCache is only ever
-	// mutated under lockBoundChmodTarget.
-	postCommitMu       sync.Mutex
-	postCommitStop     chan struct{}
-	postCommitStopped  bool
-	postCommitWg       sync.WaitGroup
-	postCommitInFlight atomic.Int64
+	// mutated under lockBoundChmodTarget without WaitGroup reuse races.
+	postCommitMu      sync.Mutex
+	postCommitStop    chan struct{}
+	postCommitIdle    chan struct{}
+	postCommitStopped bool
+	postCommitActive  int
 	// testGateHook notifies deterministic unit tests when a goroutine reaches a
 	// synchronization gate (nil in production).
 	testGateHook atomic.Pointer[func(string)]
@@ -532,6 +532,10 @@ type bufferingHandle struct {
 	// composed over, newest first. It survives removal of the predecessor's
 	// cache entry before its upload acknowledgement.
 	cacheAncestorGens []uint64
+	// truncExcludedGens records pre-open cacheAncestorGens adopted solely for
+	// CAS revision rebase on an O_TRUNC open whose empty buffer never composed
+	// over those payloads.
+	truncExcludedGens []uint64
 	// pendingFile backs a snapshot larger than the memory bound: the old
 	// object's bytes are streamed to a temp file (closed with the handle),
 	// so a 65MiB anonymous fd keeps its identity instead of falling back
@@ -8320,7 +8324,7 @@ func (w *Writeback) DrainPending() (string, int) {
 	if n := w.DirtyHandleCount(); n > 0 {
 		return "dirty_handles", n
 	}
-	if n := int(w.postCommitInFlight.Load()); n > 0 {
+	if n := w.postCommitActiveCount(); n > 0 {
 		return "post_commit_chmod", n
 	}
 	// A pruned pair whose path no longer has an open handle (closed, or a fresh
@@ -9886,13 +9890,21 @@ func (w *Writeback) registerExistingOpenHandle(h *bufferingHandle, writable bool
 					h.supersededPendingGen = curMeta.PutGen()
 					h.supersededQueueGen = curMeta.SupersedesPendingGen
 					h.supersededPendingSource = pendingGenCache
-					h.cacheAncestorGens = mergeCacheAncestorGens(curMeta.CacheAncestorGens, curMeta.PutGen())
-				}
-				if !h.trunc || curMeta.Kind != staging.PendingChmod {
 					h.cacheLineageGen = curMeta.CacheLineageGen
 					if h.cacheLineageGen == 0 {
 						h.cacheLineageGen = curMeta.PutGen()
 					}
+					h.cacheAncestorGens = mergeCacheAncestorGens(curMeta.CacheAncestorGens, curMeta.PutGen())
+					if h.baseRev == 0 && curMeta.BaseRev > 0 {
+						h.baseRev = curMeta.BaseRev
+					}
+				} else if curMeta.Kind != staging.PendingChmod {
+					h.cacheLineageGen = curMeta.CacheLineageGen
+					if h.cacheLineageGen == 0 {
+						h.cacheLineageGen = curMeta.PutGen()
+					}
+					h.cacheAncestorGens = mergeCacheAncestorGens(curMeta.CacheAncestorGens, curMeta.PutGen())
+					h.truncExcludedGens = append([]uint64(nil), h.cacheAncestorGens...)
 					if h.baseRev == 0 && curMeta.BaseRev > 0 {
 						h.baseRev = curMeta.BaseRev
 					}
@@ -11626,6 +11638,15 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 		// the whole-image tracks (a sparse 2GiB pwrite OOM-killed small
 		// hosts), and close(2) returned after the local durable stage.
 		return h.stageAndEnqueue(ctx)
+	}
+	waitCtx := ctx
+	if !h.w.opts.InterruptibleCommits {
+		var cancel context.CancelFunc
+		waitCtx, cancel = h.w.detachCommitContext(ctx, 0)
+		defer cancel()
+	}
+	if err := h.w.waitPostCommitReconcile(waitCtx); err != nil {
+		return mapErr(err)
 	}
 	h.inlineCommitMu.Lock()
 	defer h.inlineCommitMu.Unlock()

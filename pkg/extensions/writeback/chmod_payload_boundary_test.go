@@ -600,15 +600,16 @@ func TestTruncateOpenAdoptsRebaseLineageWithoutPendingPayloadContainment(t *test
 	}
 	w.registerExistingOpenHandle(h, true, pendingOverwriteSnap{})
 
-	if h.supersededPendingGen != 0 || h.supersededQueueGen != 0 || h.supersededPendingSource != pendingGenNone || len(h.cacheAncestorGens) != 0 {
-		t.Fatalf("truncate handle inherited pending payload containment: gen=%d qgen=%d src=%v ancestors=%v",
-			h.supersededPendingGen, h.supersededQueueGen, h.supersededPendingSource, h.cacheAncestorGens)
+	if h.supersededPendingGen != 0 || h.supersededQueueGen != 0 || h.supersededPendingSource != pendingGenNone {
+		t.Fatalf("truncate handle inherited pending payload containment: gen=%d qgen=%d src=%v",
+			h.supersededPendingGen, h.supersededQueueGen, h.supersededPendingSource)
 	}
 	if h.containsPendingPayloadLocked(meta, pendingGenCache) {
 		t.Fatal("truncate handle falsely claims to contain PendingOverwrite payload")
 	}
-	if h.cacheLineageGen != meta.PutGen() {
-		t.Fatalf("truncate handle cacheLineageGen = %d, want %d for in-flight CAS rebase", h.cacheLineageGen, meta.PutGen())
+	if h.cacheLineageGen != meta.PutGen() || !cacheGenInList(h.cacheAncestorGens, meta.PutGen()) {
+		t.Fatalf("truncate handle rebase lineage = (root=%d, ancestors=%v), want PutGen=%d",
+			h.cacheLineageGen, h.cacheAncestorGens, meta.PutGen())
 	}
 }
 
@@ -639,5 +640,228 @@ func TestPersistFailedPostCommitChmodDoesNotInstallOverRetiredCachePutGen(t *tes
 	}
 	if cache.HasMeta("/f") {
 		t.Fatalf("retired cachePutGen fallback installed stale PendingChmod: %+v", cache)
+	}
+}
+
+func TestPostCommitWaitAdmissionAndStopRace(t *testing.T) {
+	t.Run("concurrent-schedule-wait-and-stop", func(t *testing.T) {
+		for round := 0; round < 20; round++ {
+			w := &Writeback{}
+			h := &bufferingHandle{w: w}
+			var done sync.WaitGroup
+			done.Add(3)
+			go func() {
+				defer done.Done()
+				for i := 0; i < 400; i++ {
+					h.scheduleDetachedPostCommitReconcile(0, postCommitModeSnap{})
+				}
+			}()
+			go func() {
+				defer done.Done()
+				for i := 0; i < 400; i++ {
+					ctx, cancel := context.WithCancel(context.Background())
+					if i%3 == 0 {
+						cancel()
+					}
+					_ = w.waitPostCommitReconcile(ctx)
+					cancel()
+				}
+			}()
+			go func() {
+				defer done.Done()
+				for i := 0; i < 200; i++ {
+					_ = w.waitPostCommitReconcile(context.Background())
+				}
+				w.stopPostCommitReconcile()
+			}()
+			done.Wait()
+			w.stopPostCommitReconcile()
+			h.scheduleDetachedPostCommitReconcile(0, postCommitModeSnap{})
+			if got := w.postCommitActiveCount(); got != 0 {
+				t.Fatalf("postCommitActiveCount after stop = %d, want 0", got)
+			}
+		}
+	})
+
+	t.Run("subsequent-commitLocked-serializes-behind-detached-reconcile", func(t *testing.T) {
+		backend := testbackend.NewBackend()
+		backend.Seed("/f", []byte("v0"))
+		server := httptest.NewServer(backend)
+		t.Cleanup(server.Close)
+
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cl := newTestClient(server.URL)
+		cl.SetSmallFileThresholdForTests(1 << 20)
+		w, err := New(Options{Client: cl, Policy: PolicyCloseSync, WriteCache: cache, InterruptibleCommits: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = w.Stop(context.Background()) })
+
+		reached := make(chan struct{})
+		var gateOnce sync.Once
+		hook := func(g string) {
+			if g == "chmod:afterUploaderLock" {
+				gateOnce.Do(func() { close(reached) })
+			}
+		}
+		w.testGateHook.Store(&hook)
+		t.Cleanup(func() { w.testGateHook.Store(nil) })
+
+		h := &bufferingHandle{w: w, path: "/f", flags: uint32(syscall.O_RDWR), landed: true, baseRev: 1, baseSize: 2, pendingMode: 0o700, hasPendingMode: true}
+		w.track(h)
+		if err := h.Write(context.Background(), 0, []byte("v1")); err != nil {
+			t.Fatal(err)
+		}
+		heldUnlock := w.pathLocks.lock("/f")
+		released := false
+		t.Cleanup(func() {
+			if !released {
+				heldUnlock()
+			}
+		})
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		err1Ch := make(chan error, 1)
+		go func() { err1Ch <- h.commitLocked(ctx1) }()
+		<-reached
+		cancel1()
+		if cerr := <-err1Ch; cerr == nil {
+			t.Fatal("expected first commitLocked to return error on canceled lock wait")
+		}
+
+		// Immediately write v2 and start a second commitLocked while pathLocks is still held:
+		// it must wait behind the detached post-commit reconciliation instead of racing it.
+		if err := h.Write(context.Background(), 0, []byte("v2-final")); err != nil {
+			t.Fatal(err)
+		}
+		err2Ch := make(chan error, 1)
+		go func() { err2Ch <- h.commitLocked(context.Background()) }()
+
+		heldUnlock()
+		released = true
+		if cerr := <-err2Ch; cerr != nil {
+			t.Fatalf("second commitLocked failed: %v", cerr)
+		}
+		node, ok := backend.Node("/f")
+		if !ok || string(node.Data) != "v2-final" || node.Mode&0o777 != 0o700 {
+			t.Fatalf("remote /f = %+v (ok=%v), want v2-final mode 0700", node, ok)
+		}
+	})
+}
+
+func TestMultiStageOverwriteBeforeTruncateRebasesCleanly(t *testing.T) {
+	for _, mode := range []string{"second-flush-same-handle", "queued-middle-handle"} {
+		for _, tc := range []struct {
+			name   string
+			oTrunc bool
+		}{
+			{name: "open-then-setattr-zero", oTrunc: false},
+			{name: "open-o-trunc", oTrunc: true},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+
+				b := testbackend.NewBackend()
+				b.Seed("/alpha/hard.txt", []byte("initial-seed"))
+				entered, allow := make(chan struct{}), make(chan struct{})
+				var enteredOnce, allowOnce sync.Once
+				unblock := func() { allowOnce.Do(func() { close(allow) }) }
+				defer unblock()
+
+				var putCount atomic.Int32
+				srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/alpha/hard.txt") {
+						if putCount.Add(1) == 1 {
+							enteredOnce.Do(func() { close(entered) })
+							select {
+							case <-allow:
+							case <-ctx.Done():
+								return
+							}
+						}
+					}
+					b.ServeHTTP(w, r)
+				})
+				chain, wb := newReviewDrainStack(t, srv, nil)
+
+				h1 := dispatchOpen(t, chain, "/alpha/hard.txt", uint32(syscall.O_WRONLY))
+				if err := h1.Write(ctx, 0, []byte("hardlink-payload")); err != nil {
+					t.Fatal(err)
+				}
+				if err := h1.Flush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "second-flush-same-handle" {
+					if err := h1.Write(ctx, 0, []byte("second-image")); err != nil {
+						t.Fatal(err)
+					}
+					if err := h1.Flush(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := h1.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-entered:
+				case <-ctx.Done():
+					t.Fatal("first overwrite PUT did not start")
+				}
+
+				if mode == "queued-middle-handle" {
+					middle := dispatchOpen(t, chain, "/alpha/hard.txt", uint32(syscall.O_WRONLY))
+					if err := middle.Write(ctx, 0, []byte("middle-image")); err != nil {
+						t.Fatal(err)
+					}
+					if err := middle.Flush(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if err := middle.Release(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				meta, ok := wb.wbCache.GetMeta("/alpha/hard.txt")
+				if !ok || meta.CacheLineageGen == 0 || meta.PutGen() == meta.CacheLineageGen {
+					t.Fatalf("fixture requires distinct PutGen and CacheLineageGen, got %+v", meta)
+				}
+
+				openFlags := uint32(syscall.O_WRONLY)
+				if tc.oTrunc {
+					openFlags |= uint32(syscall.O_TRUNC)
+				}
+				h2 := dispatchOpen(t, chain, "/alpha/hard.txt", openFlags)
+				if !tc.oTrunc {
+					if _, err := chain.Dispatch(ctx, &fs.Op{
+						Kind: fs.OpSetAttr, Path: "/alpha/hard.txt", Size: 0, HasSize: true, Handle: h2,
+					}); err != nil {
+						t.Fatalf("ftruncate to 0: %v", err)
+					}
+				}
+				if err := h2.Flush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := h2.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+
+				unblock()
+				if err := wb.Drain(ctx); err != nil {
+					t.Fatalf("Drain failed (conflicted entry stranded): %v", err)
+				}
+				if pending := wb.wbCache.ListPendingMetas(); len(pending) != 0 {
+					t.Fatalf("uploader_cached entries stranded after Drain: %+v", pending)
+				}
+				node, ok := b.Node("/alpha/hard.txt")
+				if !ok || len(node.Data) != 0 {
+					t.Fatalf("remote /alpha/hard.txt = %q (ok=%v), want 0-byte truncated file", node.Data, ok)
+				}
+			})
+		}
 	}
 }
