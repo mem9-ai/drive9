@@ -889,3 +889,75 @@ func TestShadowedCacheRetryableFailureAndCleanCoOpenModeAdoption(t *testing.T) {
 		}
 	})
 }
+
+func TestTruncateOpenReevaluatesLedgerOwnerUnderPathLock(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		retire bool
+	}{
+		{name: "cache-retired", retire: true},
+		{name: "cache-and-ledger-present", retire: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const path = "/f"
+			st, err := staging.NewStaging(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(st.Close)
+			cache, err := staging.NewWriteBackCache(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := &Writeback{
+				opts:       Options{Staging: st},
+				wbCache:    cache,
+				liveByPath: make(map[string]map[*bufferingHandle]struct{}),
+				liveByObj:  make(map[uint64]map[*bufferingHandle]struct{}),
+			}
+			if err := cache.PutWithBaseRevAndMode(path, []byte("old"), 3, staging.PendingOverwrite, 1, 0o600, true); err != nil {
+				t.Fatal(err)
+			}
+			reachedOpenLock := make(chan struct{})
+			var once sync.Once
+			gateHook := func(gate string) {
+				if gate == "open:beforePathLock" {
+					once.Do(func() { close(reachedOpenLock) })
+				}
+			}
+			w.testGateHook.Store(&gateHook)
+			t.Cleanup(func() { w.testGateHook.Store(nil) })
+
+			h := &bufferingHandle{w: w, path: path, trunc: true, flags: uint32(syscall.O_WRONLY | syscall.O_TRUNC), baseRev: 1}
+			unlock := w.pathLocks.lock(path)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				w.registerExistingOpenHandle(h, true, pendingOverwriteSnap{})
+			}()
+			<-reachedOpenLock
+			if _, err := st.Pending.PutWithBaseRevAndMode(path, 3, staging.PendingOverwrite, 1, 0o750, true); err != nil {
+				unlock()
+				<-done
+				t.Fatal(err)
+			}
+			if tc.retire {
+				before, _ := cache.GetMeta(path)
+				cache.RemoveIfPutGeneration(path, before.PutGen())
+			}
+			unlock()
+			<-done
+
+			meta, source := w.pendingMetaTrack(path)
+			if meta == nil || source != pendingGenQueue || !meta.HasMode || meta.Mode != 0o750 {
+				t.Fatalf("unexpected pending owner = %+v (%v)", meta, source)
+			}
+			h.mu.Lock()
+			mode, ok := h.stagingModeLocked(meta, source)
+			h.mu.Unlock()
+			if !ok || mode != 0o750 {
+				t.Fatalf("truncate staged mode = (%04o, %v), want (0750, true)", mode, ok)
+			}
+		})
+	}
+}

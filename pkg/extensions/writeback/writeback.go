@@ -6252,6 +6252,9 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 	// seeing each other skipped the drop and nobody reclaimed it.
 	defer func() {
 		retireFromRegistry := func() {
+			h.mu.Lock()
+			h.closed = true
+			h.mu.Unlock()
 			last := h.w.untrackAndLast(h)
 			if last {
 				if h.w.unlinkedShadowServed(path) {
@@ -9909,9 +9912,10 @@ func (w *Writeback) registerExistingOpenHandle(h *bufferingHandle, writable bool
 		w.track(h)
 		return
 	}
-	ledgerOwned := w.isLedgerOwned(h.path)
+	w.notifyTestGate("open:beforePathLock")
 	unlock := w.pathLocks.lock(h.path)
 	defer unlock()
+	ledgerOwned := w.isLedgerOwned(h.path)
 	if ledgerOwned {
 		if h.trunc && w.opts.Staging != nil && w.opts.Staging.Pending != nil {
 			if lmeta, lok := w.opts.Staging.Pending.GetMeta(h.path); lok && lmeta != nil &&
