@@ -13,8 +13,22 @@ import (
 )
 
 func (w *Writeback) chmodHandleFor(path string) *bufferingHandle {
+	preferred := w.handleFor(path)
 	w.regMu.Lock()
-	defer w.regMu.Unlock()
+	set := w.liveByPath[path]
+	var cands []*bufferingHandle
+	if len(set) > 0 {
+		cands = make([]*bufferingHandle, 0, len(set))
+		for h := range set {
+			if h != preferred {
+				cands = append(cands, h)
+			}
+		}
+	}
+	w.regMu.Unlock()
+	if preferred == nil && len(cands) == 0 {
+		return nil
+	}
 	var cleanFallback *bufferingHandle
 	inspect := func(h *bufferingHandle) (eligible, uncommitted bool) {
 		h.mu.Lock()
@@ -24,7 +38,7 @@ func (w *Writeback) chmodHandleFor(path string) *bufferingHandle {
 		}
 		return true, h.dirty || h.isNew || (!h.landed && h.trunc)
 	}
-	if preferred := w.handleFor(path); preferred != nil {
+	if preferred != nil {
 		if ok, uncomm := inspect(preferred); ok {
 			if uncomm {
 				return preferred
@@ -32,7 +46,7 @@ func (w *Writeback) chmodHandleFor(path string) *bufferingHandle {
 			cleanFallback = preferred
 		}
 	}
-	for h := range w.liveByPath[path] {
+	for _, h := range cands {
 		if ok, uncomm := inspect(h); ok {
 			if uncomm {
 				return h
@@ -359,7 +373,9 @@ func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireCl
 		return true, nil
 	}
 	mode, has, unlinked := h.pendingMode, h.hasPendingMode, h.unlinked
-	h.pendingMode, h.hasPendingMode = 0, false
+	if !h.dirty {
+		h.pendingMode, h.hasPendingMode = 0, false
+	}
 	h.mu.Unlock()
 	// The presence bit alone gates publication: mode == 0 is a genuine
 	// chmod(000), not "no pending mode" (chmod 000 on a dirty open handle
@@ -635,13 +651,13 @@ func (h *bufferingHandle) flushMigratedMode(ctx context.Context) error {
 // live non-anonymous writable-capable sibling handles sharing objGen or bound
 // to modePath (including existing-file handles with objGen == 0 and hardlink
 // aliases). Callers must not hold any handle mutex.
-func (w *Writeback) propagateSiblingDeferredMode(objGen uint64, modePath string, src *bufferingHandle, mode uint32, settledOrPending bool) {
+func (w *Writeback) collectSiblingHandles(objGen uint64, modePath string, src *bufferingHandle) ([]*bufferingHandle, []string) {
 	if w == nil || (objGen == 0 && modePath == "") {
-		return
+		return nil, nil
 	}
 	var aliasPaths []string
 	if modePath != "" {
-		aliasPaths = w.inodeAliasPaths(0, modePath)
+		aliasPaths = w.inodeAliasPaths(w.fileInoOf(modePath, 0, true), modePath)
 	}
 	w.regMu.Lock()
 	seen := make(map[*bufferingHandle]struct{})
@@ -667,19 +683,24 @@ func (w *Writeback) propagateSiblingDeferredMode(objGen uint64, modePath string,
 		}
 	}
 	w.regMu.Unlock()
+	return siblings, aliasPaths
+}
 
-	pathMatches := func(p string) bool {
-		for _, ap := range aliasPaths {
-			if ap == p {
-				return true
-			}
+func pathInList(p string, paths []string) bool {
+	for _, ap := range paths {
+		if ap == p {
+			return true
 		}
-		return false
 	}
+	return false
+}
+
+func (w *Writeback) propagateSiblingDeferredMode(objGen uint64, modePath string, src *bufferingHandle, mode uint32, settledOrPending bool) {
+	siblings, aliasPaths := w.collectSiblingHandles(objGen, modePath, src)
 	for _, sib := range siblings {
 		sib.mu.Lock()
 		sameObj := objGen != 0 && sib.objGen == objGen
-		samePath := !sameObj && pathMatches(sib.path)
+		samePath := !sameObj && (objGen == 0 || sib.objGen == 0) && pathInList(sib.path, aliasPaths)
 		if (sameObj || samePath) && !sib.unlinked && !sib.closed && sib.extent == nil && sib.isWritableCapableLocked() {
 			sib.modeSeq++
 			clean := !sib.dirty && (sib.landed || (!sib.isNew && !sib.trunc))
@@ -688,6 +709,20 @@ func (w *Writeback) propagateSiblingDeferredMode(objGen uint64, modePath string,
 			} else if !clean || sameObj || sib.hasPendingMode {
 				sib.pendingMode, sib.hasPendingMode = mode, true
 			}
+		}
+		sib.mu.Unlock()
+	}
+}
+
+func (w *Writeback) clearCleanSiblingPendingMode(objGen uint64, modePath string, src *bufferingHandle) {
+	siblings, aliasPaths := w.collectSiblingHandles(objGen, modePath, src)
+	for _, sib := range siblings {
+		sib.mu.Lock()
+		sameObj := objGen != 0 && sib.objGen == objGen
+		samePath := !sameObj && (objGen == 0 || sib.objGen == 0) && pathInList(sib.path, aliasPaths)
+		if (sameObj || samePath) && !sib.unlinked && !sib.closed && sib.extent == nil &&
+			!sib.dirty && (sib.landed || (!sib.isNew && !sib.trunc)) {
+			sib.pendingMode, sib.hasPendingMode = 0, false
 		}
 		sib.mu.Unlock()
 	}

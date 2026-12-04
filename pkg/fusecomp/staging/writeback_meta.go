@@ -1101,40 +1101,27 @@ func (c *WriteBackCache) InstallPendingChmod(remotePath string, landedSize int64
 	defer c.ReleasePathLock(remotePath, pl)
 
 	c.mu.Lock()
-	var updated WriteBackMeta
 	if meta, ok := c.metas[remotePath]; ok && meta != nil {
-		if pendingTerminalError(meta) != nil || meta.Kind != PendingChmod {
-			c.mu.Unlock()
-			return 0, false, nil
-		}
-		updated = cloneWriteBackMeta(meta)
-		updated.PutGeneration = meta.PutGen()
-	} else {
-		gen := c.nextGen.Add(1)
-		updated = WriteBackMeta{
-			Path:          remotePath,
-			Kind:          PendingChmod,
-			PutGeneration: gen,
-		}
+		c.mu.Unlock()
+		return 0, false, nil
 	}
 	gen := c.nextGen.Add(1)
-	if updated.PutGeneration == 0 {
-		updated.PutGeneration = gen
+	updated := WriteBackMeta{
+		Path:                 remotePath,
+		Kind:                 PendingChmod,
+		BaseRev:              0,
+		Size:                 landedSize,
+		Mode:                 mode & posixPermissionModeMask,
+		HasMode:              true,
+		DataBound:            false,
+		DataCRC:              0,
+		WitnessOnly:          false,
+		Generation:           gen,
+		PutGeneration:        gen,
+		ModeGeneration:       gen,
+		SupersedesPendingGen: supersedesPendingGen,
+		Mtime:                time.Now(),
 	}
-	if supersedesPendingGen > updated.SupersedesPendingGen {
-		updated.SupersedesPendingGen = supersedesPendingGen
-	}
-	updated.Kind = PendingChmod
-	updated.BaseRev = 0
-	updated.Size = landedSize
-	updated.Mode = mode & posixPermissionModeMask
-	updated.HasMode = true
-	updated.DataBound = false
-	updated.DataCRC = 0
-	updated.WitnessOnly = false
-	updated.Generation = gen
-	updated.ModeGeneration = gen
-	updated.Mtime = time.Now()
 	metaPath := c.MetaFile(remotePath)
 	datPath := c.DatFile(remotePath)
 	c.mu.Unlock()

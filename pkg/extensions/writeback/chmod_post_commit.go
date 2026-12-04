@@ -293,13 +293,51 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 				if retireShadowedGen != 0 && h.w.wbCache != nil {
 					h.w.wbCache.RemoveIfGeneration(lockedPath, retireShadowedGen)
 				}
+				if lockedPath == snap.commitPath && snap.supersedesQueueGen != 0 && h.w.queue != nil {
+					h.w.queue.ResolveSupersededConflict(lockedPath, snap.supersedesQueueGen)
+				}
 				return err
+			}
+			h.mu.Lock()
+			unlinked = h.unlinked
+			curPath := h.path
+			h.mu.Unlock()
+			if unlinked || curPath == "" {
+				return nil
+			}
+			if curPath != lockedPath {
+				unlockTarget()
+				unlockTarget = nil
+				newPath, newUnlock, relockErr := h.w.lockBoundChmodTarget(modeCtx, h, curPath, false, nil)
+				if relockErr != nil {
+					h.mu.Lock()
+					if !h.unlinked && !h.hasPendingMode && h.modeSeq == seqSnapshot {
+						h.pendingMode, h.hasPendingMode = modeSnapshot&0o7777, true
+					}
+					h.mu.Unlock()
+					if detachCtx {
+						h.scheduleDetachedPostCommitReconcile(landedSize, postCommitModeSnap{
+							commitPath:  curPath,
+							origModeSeq: snap.origModeSeq,
+						})
+					}
+					return err
+				}
+				if newPath == "" {
+					newUnlock()
+					return nil
+				}
+				lockedPath = newPath
+				unlockTarget = newUnlock
+				cacheStillMatches = false
 			}
 			cachePutGen := uint64(0)
 			baselineModeGen := snap.inheritedModeGen
 			if cacheStillMatches {
 				cachePutGen = snap.inheritedPutGen
 				baselineModeGen = observedModeGen
+			} else if lockedPath == snap.commitPath && snap.inheritedTrack == pendingGenCache && snap.inheritedPutGen != 0 {
+				cachePutGen = snap.inheritedPutGen
 			}
 			supersedesQueueGen := uint64(0)
 			if lockedPath == snap.commitPath {
@@ -322,7 +360,7 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 						h.stagedToCache = true
 						h.stagedCacheGen = persistedPutGen
 					}
-				} else if !h.hasPendingMode {
+				} else if !h.hasPendingMode && h.modeSeq == seqSnapshot {
 					h.pendingMode, h.hasPendingMode = modeSnapshot&0o7777, true
 				}
 			}
@@ -334,6 +372,7 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 			}
 			return err
 		}
+		h.w.clearCleanSiblingPendingMode(h.objGen, lockedPath, h)
 	}
 
 	if cacheStillMatches && h.w.wbCache != nil {
@@ -346,6 +385,9 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 	}
 	if retireShadowedGen != 0 && h.w.wbCache != nil {
 		h.w.wbCache.RemoveIfGeneration(lockedPath, retireShadowedGen)
+	}
+	if lockedPath == snap.commitPath && snap.supersedesQueueGen != 0 && h.w.queue != nil {
+		h.w.queue.ResolveSupersededConflict(lockedPath, snap.supersedesQueueGen)
 	}
 	return nil
 }
@@ -394,12 +436,27 @@ func (h *bufferingHandle) scheduleDetachedPostCommitReconcile(landedSize int64, 
 	if h == nil || h.w == nil {
 		return
 	}
-	stopCh, done, ok := h.w.beginPostCommitReconcile()
+	stopCh, doneMount, ok := h.w.beginPostCommitReconcile()
 	if !ok {
 		return
 	}
+	h.mu.Lock()
+	if h.postCommitActive == 0 {
+		h.postCommitIdle = make(chan struct{})
+	}
+	h.postCommitActive++
+	h.mu.Unlock()
 	go func() {
-		defer done()
+		defer func() {
+			h.mu.Lock()
+			h.postCommitActive--
+			if h.postCommitActive == 0 && h.postCommitIdle != nil {
+				close(h.postCommitIdle)
+				h.postCommitIdle = nil
+			}
+			h.mu.Unlock()
+			doneMount()
+		}()
 		bgCtx, cancel := context.WithTimeout(context.Background(), releaseTimeout(landedSize))
 		defer cancel()
 		stopDone := make(chan struct{})
@@ -417,6 +474,48 @@ func (h *bufferingHandle) scheduleDetachedPostCommitReconcile(landedSize int64, 
 	}()
 }
 
+func (h *bufferingHandle) hasDetachedPostCommit() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	active := h.postCommitActive > 0
+	h.mu.Unlock()
+	return active
+}
+
+func (h *bufferingHandle) waitPostCommitReconcile(ctx context.Context) error {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	idle := h.postCommitIdle
+	active := h.postCommitActive
+	h.mu.Unlock()
+	if active == 0 || idle == nil {
+		return nil
+	}
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (h *bufferingHandle) lockInlineCommitAfterDetached(waitCtx context.Context) error {
+	for {
+		if err := h.waitPostCommitReconcile(waitCtx); err != nil {
+			return err
+		}
+		h.inlineCommitMu.Lock()
+		if !h.hasDetachedPostCommit() {
+			return nil
+		}
+		h.inlineCommitMu.Unlock()
+	}
+}
+
 func (h *bufferingHandle) retryPostCommitMode(ctx context.Context, syncCacheUpload, detachCtx bool) error {
 	waitCtx := ctx
 	if detachCtx {
@@ -424,10 +523,9 @@ func (h *bufferingHandle) retryPostCommitMode(ctx context.Context, syncCacheUplo
 		waitCtx, cancel = h.w.detachCommitContext(ctx, 0)
 		defer cancel()
 	}
-	if err := h.w.waitPostCommitReconcile(waitCtx); err != nil {
+	if err := h.lockInlineCommitAfterDetached(waitCtx); err != nil {
 		return mapErr(err)
 	}
-	h.inlineCommitMu.Lock()
 	defer h.inlineCommitMu.Unlock()
 	return h.retryPostCommitModeLocked(ctx, syncCacheUpload, detachCtx)
 }
@@ -541,14 +639,35 @@ func (w *Writeback) rebindMovedCacheGen(path string, fromGen, toGen uint64) {
 }
 
 func (w *Writeback) livePendingHandleMode(path string) (uint32, bool) {
-	h := w.chmodHandleFor(path)
-	if h == nil {
+	if w.handleFor(path) == nil {
 		return 0, false
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed || h.unlinked || h.path != path || !h.hasPendingMode {
-		return 0, false
+	w.regMu.Lock()
+	set := w.liveByPath[path]
+	var cands []*bufferingHandle
+	if len(set) > 0 {
+		cands = make([]*bufferingHandle, 0, len(set))
+		for h := range set {
+			cands = append(cands, h)
+		}
 	}
-	return h.pendingMode & 0o7777, true
+	w.regMu.Unlock()
+	var fallbackMode uint32
+	var hasFallback bool
+	for _, h := range cands {
+		if !h.mu.TryLock() {
+			continue
+		}
+		ok := !h.closed && !h.unlinked && h.path == path && h.isWritableCapableLocked() && h.hasPendingMode
+		uncomm := ok && (h.dirty || h.isNew || (!h.landed && h.trunc))
+		mode := h.pendingMode & 0o7777
+		h.mu.Unlock()
+		if uncomm {
+			return mode, true
+		}
+		if ok && !hasFallback {
+			fallbackMode, hasFallback = mode, true
+		}
+	}
+	return fallbackMode, hasFallback
 }

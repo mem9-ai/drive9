@@ -67,6 +67,12 @@ func TestWriteBackCacheGetViewNeverServesInMemoryDataForPendingChmodOrTerminal(t
 		if !ok || m2.Kind != PendingChmod || m2.Size != 42 || m2.Mode != 0o755 || m2.SupersedesPendingGen != 9 {
 			t.Fatalf("installed PendingChmod meta = %+v (ok=%v)", m2, ok)
 		}
+		if putGen3, installedAgain, err := c.InstallPendingChmod("/fresh", 1, 0o600, 0); err != nil || installedAgain || putGen3 != 0 {
+			t.Fatalf("InstallPendingChmod over existing PendingChmod = (%d, %v, %v), want insert-only rejection", putGen3, installedAgain, err)
+		}
+		if m3, ok := c.GetMeta("/fresh"); !ok || m3.PutGen() != putGen2 || m3.Mode != 0o755 || m3.Size != 42 {
+			t.Fatalf("existing PendingChmod clobbered = %+v (ok=%v)", m3, ok)
+		}
 	})
 
 	t.Run("terminal-conflict-and-mode-outcome-unknown-never-serve-in-memory-data", func(t *testing.T) {

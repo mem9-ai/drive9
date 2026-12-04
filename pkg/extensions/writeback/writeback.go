@@ -620,9 +620,11 @@ type bufferingHandle struct {
 	// commitInline) when DrainFlush and Release overlap without a commit queue.
 	inlineCommitMu sync.Mutex
 
-	mu    sync.Mutex
-	buf   *writebuffer.WriteBuffer
-	dirty bool
+	mu               sync.Mutex
+	postCommitActive int
+	postCommitIdle   chan struct{}
+	buf              *writebuffer.WriteBuffer
+	dirty            bool
 	// landed records that a commit has already published this handle's
 	// image remotely (guards Release's empty materialization).
 	landed bool
@@ -2506,7 +2508,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			h.mu.Unlock()
 			if isNew {
 				if !hasMode {
-					mode = 0o644
+					if pattr, pok := w.pendingAttr(op.Path); pok {
+						mode = pattr.Mode
+					} else {
+						mode = 0o644
+					}
 				}
 				return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: mode, Size: size}}, nil
 			}
@@ -4080,6 +4086,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}
 				h.mu.Unlock()
 				if !unlinked {
+					if !hasMode {
+						if pattr, pok := w.pendingAttr(op.Path); pok {
+							mode, hasMode = pattr.Mode, true
+						}
+					}
 					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: modeOr644(mode, hasMode), Size: size, Mtime: op.Mtime}}, nil
 				}
 			}
@@ -6273,7 +6284,9 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 	materialize := h.isNew && !h.landed && !h.unlinked && !h.reopenedNoCreat
 	staged, unlinked := h.stagedToCache, h.unlinked
 	dirty := h.dirty
-	h.stagedToCache = false
+	if h.w.uploader != nil && h.w.wbCache != nil {
+		h.stagedToCache = false
+	}
 	h.mu.Unlock()
 	if staged && !unlinked && h.w.uploader != nil && h.w.wbCache != nil {
 		var hasStagedMeta bool
@@ -9029,7 +9042,7 @@ func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.R
 			}
 			h.cacheAncestorGens = mergeCacheAncestorGens(meta.CacheAncestorGens, meta.PutGen())
 		}
-		if !h.hasPendingMode && meta.HasMode {
+		if trunc && !h.hasPendingMode && meta.HasMode {
 			h.pendingMode, h.hasPendingMode = meta.Mode, true
 		}
 	}
@@ -9242,6 +9255,9 @@ func (w *Writeback) acknowledgeObjGenStage(objGen, wbGen uint64, exclude *buffer
 		sib.mu.Lock()
 		if !sib.unlinked && !sib.closed && !sib.appendParticipant() {
 			sib.cacheAncestorGens = mergeCacheAncestorGens(sib.cacheAncestorGens, wbGen)
+			if !sib.dirty {
+				sib.pendingMode, sib.hasPendingMode = 0, false
+			}
 		}
 		sib.mu.Unlock()
 	}
@@ -9261,8 +9277,13 @@ func (w *Writeback) acknowledgeObjGenQueueStage(objGen, pendingGen uint64, exclu
 	w.regMu.Unlock()
 	for _, sib := range siblings {
 		sib.mu.Lock()
-		if !sib.unlinked && !sib.closed && !sib.appendParticipant() && pendingGen > sib.supersededQueueGen {
-			sib.supersededQueueGen = pendingGen
+		if !sib.unlinked && !sib.closed && !sib.appendParticipant() {
+			if pendingGen > sib.supersededQueueGen {
+				sib.supersededQueueGen = pendingGen
+			}
+			if !sib.dirty {
+				sib.pendingMode, sib.hasPendingMode = 0, false
+			}
 		}
 		sib.mu.Unlock()
 	}
@@ -9898,15 +9919,20 @@ func (w *Writeback) registerExistingOpenHandle(h *bufferingHandle, writable bool
 					if h.baseRev == 0 && curMeta.BaseRev > 0 {
 						h.baseRev = curMeta.BaseRev
 					}
-				} else if curMeta.Kind != staging.PendingChmod {
-					h.cacheLineageGen = curMeta.CacheLineageGen
-					if h.cacheLineageGen == 0 {
-						h.cacheLineageGen = curMeta.PutGen()
+				} else {
+					if curMeta.HasMode && !h.hasPendingMode {
+						h.pendingMode, h.hasPendingMode = curMeta.Mode&0o7777, true
 					}
-					h.cacheAncestorGens = mergeCacheAncestorGens(curMeta.CacheAncestorGens, curMeta.PutGen())
-					h.truncExcludedGens = append([]uint64(nil), h.cacheAncestorGens...)
-					if h.baseRev == 0 && curMeta.BaseRev > 0 {
-						h.baseRev = curMeta.BaseRev
+					if curMeta.Kind != staging.PendingChmod {
+						h.cacheLineageGen = curMeta.CacheLineageGen
+						if h.cacheLineageGen == 0 {
+							h.cacheLineageGen = curMeta.PutGen()
+						}
+						h.cacheAncestorGens = mergeCacheAncestorGens(curMeta.CacheAncestorGens, curMeta.PutGen())
+						h.truncExcludedGens = append([]uint64(nil), h.cacheAncestorGens...)
+						if h.baseRev == 0 && curMeta.BaseRev > 0 {
+							h.baseRev = curMeta.BaseRev
+						}
 					}
 				}
 			}
@@ -10393,6 +10419,9 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 			h.w.wbCache.ClearViewLossIfGeneration(commitPath, snap.landBoundGen)
 			if committedRev <= 0 && h.w.queue != nil {
 				h.w.queue.ClearPathCommitErr(commitPath)
+				if snap.supersedesQueueGen != 0 {
+					h.w.queue.ResolveSupersededConflict(commitPath, snap.supersedesQueueGen)
+				}
 			}
 			h.w.resolveLandedStaging(commitPath, committedRev, snap.supersedesQueueGen, snap.failureSeq)
 			var crc uint32
@@ -10835,7 +10864,7 @@ func (h *bufferingHandle) ensureBufferLocked(ctx context.Context) error {
 		// h.path): querying the remote name under a RemoteRoot subtree
 		// missed every not-yet-uploaded image and served the stale remote
 		// base as the next overwrite's base.
-		if data, ok := h.w.wbCache.Get(h.path); ok && int64(len(data)) > 0 {
+		if _, data, state, _ := h.w.wbCache.GetMetaAndViewState(h.path); state == staging.StagedViewOK && int64(len(data)) > 0 {
 			// The staged image is newer than the remote (it has not
 			// landed yet): preload from the cache so read-your-writes and
 			// the next commit see the pending bytes (OpenWritable
@@ -10846,6 +10875,13 @@ func (h *bufferingHandle) ensureBufferLocked(ctx context.Context) error {
 			h.buf.ClearDirty()
 			h.baseLoaded = true
 			return nil
+		} else if (state == staging.StagedViewTerminal || state == staging.StagedViewNoData) &&
+			h.stagedCacheGen == 0 && h.supersededPendingSource == pendingGenCache {
+			h.supersededPendingGen = 0
+			h.supersededQueueGen = 0
+			h.supersededPendingSource = pendingGenNone
+			h.cacheLineageGen = 0
+			h.cacheAncestorGens = nil
 		}
 	}
 	if ledgerOwned {
@@ -11563,7 +11599,7 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 	}
 	if h.w.rolledBack.Load() {
 		h.mu.Lock()
-		readOnly := !h.isWritableCapableLocked() && !h.dirty && !h.hasPendingMode && !h.stagedToCache
+		readOnly := !h.isWritableCapableLocked() && !h.dirty && !h.hasPendingMode && !h.stagedToCache && h.postCommitActive == 0
 		h.mu.Unlock()
 		if readOnly {
 			return nil
@@ -11602,7 +11638,7 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 		return nil
 	}
 	if !h.dirty || h.buf == nil {
-		retryMode := !h.unlinked && (h.stagedToCache || (h.landed && !h.isNew && h.hasPendingMode))
+		retryMode := !h.unlinked && (h.stagedToCache || h.postCommitActive > 0 || (h.landed && !h.isNew && h.hasPendingMode))
 		releasing := h.releasing
 		h.mu.Unlock()
 		if retryMode {
@@ -11645,14 +11681,13 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 		waitCtx, cancel = h.w.detachCommitContext(ctx, 0)
 		defer cancel()
 	}
-	if err := h.w.waitPostCommitReconcile(waitCtx); err != nil {
+	if err := h.lockInlineCommitAfterDetached(waitCtx); err != nil {
 		return mapErr(err)
 	}
-	h.inlineCommitMu.Lock()
 	defer h.inlineCommitMu.Unlock()
 	h.mu.Lock()
 	if h.closed || h.unlinked || !h.dirty || h.buf == nil {
-		retryMode := !h.closed && !h.unlinked && (h.stagedToCache || (h.landed && !h.isNew && h.hasPendingMode))
+		retryMode := !h.closed && !h.unlinked && (h.stagedToCache || h.postCommitActive > 0 || (h.landed && !h.isNew && h.hasPendingMode))
 		releasing := h.releasing
 		h.mu.Unlock()
 		if retryMode {
@@ -12142,6 +12177,7 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	snapshot := &writeCacheSnapshot{wgen: h.wgen}
 	baseRev := h.baseRev
 	mode, hasMode := h.stagingModeLocked(pendingMeta, pendingTrack)
+	modeSeq := h.modeSeq
 	// Read the supersession fence in the SAME lock window that captured the
 	// image: it describes this handle's content, not whatever staging happens
 	// to be registered at the path when the meta is written.
@@ -12291,6 +12327,9 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 		}
 	}
 	h.retireDirtyLocked(snapshot.wgen)
+	if !h.unlinked && !h.closed && !h.dirty && h.modeSeq == modeSeq {
+		h.pendingMode, h.hasPendingMode = 0, false
+	}
 	h.mu.Unlock()
 	return snapshot, nil
 }

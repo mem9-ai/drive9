@@ -921,7 +921,6 @@ func TestRegisterExistingOpenHandleSkipsTerminalWitnessAndTruncate(t *testing.T)
 	for _, tc := range []struct {
 		name  string
 		setup func(t *testing.T, dir string, cache *staging.WriteBackCache) *staging.WriteBackCache
-		trunc bool
 	}{
 		{
 			name: "pending-conflict",
@@ -968,7 +967,6 @@ func TestRegisterExistingOpenHandleSkipsTerminalWitnessAndTruncate(t *testing.T)
 				path:    "/f",
 				flags:   uint32(syscall.O_RDWR),
 				baseRev: 2,
-				trunc:   tc.trunc,
 			}
 			w.registerExistingOpenHandle(h, true, pendingOverwriteSnap{})
 			if h.supersededPendingGen != 0 || h.cacheLineageGen != 0 || len(h.cacheAncestorGens) != 0 {
