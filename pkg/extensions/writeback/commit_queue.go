@@ -2622,6 +2622,8 @@ func (cq *CommitQueue) prepareBatchWriteItems(ctx context.Context, entries []*Co
 			item.Mode = remoteChmodMode(applyMode & posixPermissionModeMask)
 			item.HasMode = true
 			modeGens[i] = observedModeGen
+		} else if entry.Kind == staging.PendingNew && applyHasMode && !shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode) {
+			modeGens[i] = observedModeGen
 		}
 		items[i] = item
 	}
@@ -3132,6 +3134,9 @@ func (cq *CommitQueue) onCommitSuccessWithAppliedModeGen(entry *CommitEntry, exp
 		needModeApply := false
 		if !remoteModeAlreadyApplied {
 			needModeApply = shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode)
+			if !needModeApply && entry.Kind == staging.PendingNew && applyHasMode && observedModeGen > appliedModeGen {
+				appliedModeGen = observedModeGen
+			}
 		} else if applyHasMode && observedModeGen > appliedModeGen {
 			needModeApply = true
 		}

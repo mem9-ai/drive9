@@ -522,7 +522,8 @@ type bufferingHandle struct {
 	// marker cannot be retired by an image that never contained its bytes.
 	supersededPendingGen uint64
 	// supersededQueueGen keeps ledger ancestry when the current image is in cache.
-	supersededQueueGen uint64
+	supersededQueueGen       uint64
+	supersededQueueOriginGen uint64
 	// supersededPendingSource binds the generation above to its track.
 	supersededPendingSource pendingGenSource
 	// cacheLineageGen is the write-back-cache generation root this handle's
@@ -3851,12 +3852,18 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					if dstMeta, ok := w.wbCache.GetMeta(target); ok && dstMeta != nil {
 						w.rebindMovedCacheGen(target, oldGen, dstMeta.PutGen())
 					}
+					if w.opts.Staging != nil {
+						_ = w.opts.Staging.Shadow.Rename(entry.Path, target)
+					}
+				} else if srcMeta, ok := w.wbCache.GetMeta(entry.Path); ok && srcMeta != nil &&
+					(srcMeta.ModeOutcomeUnknown || srcMeta.Kind == staging.PendingConflict) {
+					w.recordTransferFailure(target, fmt.Errorf("writeback: a newer cached image already sits at %s; preserved terminal entry at %s", target, entry.Path))
 				}
-				if w.opts.Staging != nil {
-					_ = w.opts.Staging.Shadow.Rename(entry.Path, target)
-				}
-				if moved && w.uploader != nil && !w.hasUnclosedStagedCacheOwner(target) {
-					w.uploader.Submit(target)
+				if w.uploader != nil && !w.hasUnclosedStagedCacheOwner(target) {
+					if dstMeta, ok := w.wbCache.GetMeta(target); ok && dstMeta != nil &&
+						dstMeta.Kind != staging.PendingConflict && !dstMeta.ModeOutcomeUnknown {
+						w.uploader.Submit(target)
+					}
 				}
 			}
 			w.wbCache.RekeyViewLossPrefix(prefix, dstLossPrefix)
@@ -6745,6 +6752,7 @@ func (w *Writeback) acknowledgeUploadedCreateWithMode(path string, rev int64, ge
 			}
 			if h.supersededQueueGen == generation {
 				h.supersededQueueGen = 0
+				h.supersededQueueOriginGen = 0
 			}
 		case h.objGen != 0 && !h.appendParticipant() && rev > h.baseRev:
 			// Co-open handles sharing a creation objGen keep their buffers
@@ -6754,10 +6762,10 @@ func (w *Writeback) acknowledgeUploadedCreateWithMode(path string, rev int64, ge
 		}
 		adoptedCacheMatch := source == pendingGenCache && cacheGeneration != 0 &&
 			h.adoptedModeSource == pendingGenCache && h.adoptedModePutGen == cacheGeneration &&
-			(h.adoptedModeGen == 0 || appliedModeGen == 0 || h.adoptedModeGen <= appliedModeGen)
+			(h.adoptedModeGen == 0 || h.adoptedModeGen <= appliedModeGen)
 		adoptedQueueMatch := source == pendingGenQueue && generation != 0 &&
 			h.adoptedModeSource == pendingGenQueue && h.adoptedModePutGen == generation &&
-			(h.adoptedModeGen == 0 || appliedModeGen == 0 || h.adoptedModeGen <= appliedModeGen)
+			(h.adoptedModeGen == 0 || h.adoptedModeGen <= appliedModeGen)
 		stagedCacheMatch := source == pendingGenCache && cacheGeneration != 0 && h.adoptedModePutGen == 0 && h.modeSeq == 0 &&
 			(h.stagedCacheGen == cacheGeneration || (h.supersededPendingSource == pendingGenCache && h.supersededPendingGen == cacheGeneration) || cacheGenInList(h.cacheAncestorGens, cacheGeneration))
 		stagedQueueMatch := source == pendingGenQueue && generation != 0 && h.adoptedModePutGen == 0 && h.modeSeq == 0 &&
@@ -9520,7 +9528,7 @@ func (w *Writeback) acknowledgeObjGenStage(objGen, wbGen uint64, carriesMode boo
 			if !sib.appendParticipant() {
 				sib.cacheAncestorGens = mergeCacheAncestorGens(sib.cacheAncestorGens, wbGen)
 			}
-			if carriesMode && !sib.dirty && (sib.landed || !sib.trunc) {
+			if carriesMode && !sib.dirty && (sib.landed || (!sib.isNew && !sib.trunc)) {
 				sib.pendingMode, sib.hasPendingMode = 0, false
 				sib.noteSettledModeSeqLocked(sib.modeSeq)
 				sib.adoptedModePutGen = wbGen
@@ -9549,8 +9557,9 @@ func (w *Writeback) acknowledgeObjGenQueueStage(objGen, pendingGen uint64, carri
 		if !sib.unlinked && !sib.closed {
 			if !sib.appendParticipant() && pendingGen > sib.supersededQueueGen {
 				sib.supersededQueueGen = pendingGen
+				sib.supersededQueueOriginGen = pendingGen
 			}
-			if carriesMode && !sib.dirty && (sib.landed || !sib.trunc) {
+			if carriesMode && !sib.dirty && (sib.landed || (!sib.isNew && !sib.trunc)) {
 				sib.pendingMode, sib.hasPendingMode = 0, false
 				sib.noteSettledModeSeqLocked(sib.modeSeq)
 				sib.adoptedModePutGen = pendingGen
@@ -11135,6 +11144,7 @@ func (h *bufferingHandle) ensureBufferLocked(ctx context.Context) error {
 			if h.supersededPendingSource == pendingGenCache {
 				h.supersededPendingGen = 0
 				h.supersededQueueGen = 0
+				h.supersededQueueOriginGen = 0
 				h.supersededPendingSource = pendingGenNone
 				h.cacheLineageGen = 0
 				h.cacheAncestorGens = nil
@@ -11627,6 +11637,7 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		// was never composed over).
 		h.supersededPendingGen = pendingGen
 		h.supersededQueueGen = pendingGen
+		h.supersededQueueOriginGen = pendingGen
 		h.supersededPendingSource = pendingGenQueue
 		h.cacheLineageGen = 0
 		// v1 publishStagedSnapshotLineageLocked: the staged snapshot becomes

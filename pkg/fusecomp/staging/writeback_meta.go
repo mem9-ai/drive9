@@ -1270,6 +1270,18 @@ func (c *WriteBackCache) renamePending(oldPath, newPath string, keepNewerDst boo
 	return c.renamePendingLocked(oldPath, newPath, keepNewerDst)
 }
 
+func hasCacheAncestorGen(gens []uint64, target uint64) bool {
+	if target == 0 {
+		return false
+	}
+	for _, g := range gens {
+		if g == target {
+			return true
+		}
+	}
+	return false
+}
+
 // renamePendingLocked moves the .dat/.meta pair, the in-memory entry and the
 // view-loss record. The caller holds both endpoints' path locks.
 func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerDst bool) bool {
@@ -1283,8 +1295,50 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 		return false
 	}
 	if keepNewerDst {
-		if dst, hasDst := c.metas[newPath]; hasDst && dst != nil && dst.PutGen() > meta.PutGen() &&
-			!meta.ModeOutcomeUnknown && meta.Kind != PendingConflict {
+		if dst, hasDst := c.metas[newPath]; hasDst && dst != nil && dst.PutGen() > meta.PutGen() {
+			uncontainedTerminal := meta.ModeOutcomeUnknown ||
+				(meta.Kind == PendingConflict && !hasCacheAncestorGen(dst.CacheAncestorGens, meta.PutGen()))
+			if uncontainedTerminal {
+				if meta.Kind != PendingConflict {
+					preserved := cloneWriteBackMeta(meta)
+					preserved.PutGeneration = meta.PutGen()
+					preserved.Kind = PendingConflict
+					preserved.Generation = c.nextGen.Add(1)
+					c.mu.Unlock()
+					if b, merr := json.Marshal(preserved); merr == nil {
+						_ = atomicWrite(oldMeta, b)
+					}
+					c.mu.Lock()
+					if cur, ok := c.metas[oldPath]; ok && cur != nil && cur.PutGen() == preserved.PutGeneration {
+						c.setMetaLocked(oldPath, &preserved)
+					}
+				}
+				c.mu.Unlock()
+				return false
+			}
+			if !dst.HasMode && !dst.WitnessOnly && !dst.ModeOutcomeUnknown && dst.Kind != PendingConflict &&
+				meta.HasMode && !meta.WitnessOnly {
+				prevDst := cloneWriteBackMeta(dst)
+				updatedDst := cloneWriteBackMeta(dst)
+				updatedDst.PutGeneration = dst.PutGen()
+				updatedDst.Mode = meta.Mode & posixPermissionModeMask
+				updatedDst.HasMode = true
+				updatedDst.Generation = c.nextGen.Add(1)
+				updatedDst.ModeGeneration = updatedDst.Generation
+				dstMetaPath := c.MetaFile(newPath)
+				c.mu.Unlock()
+				installed, perr := persistModeMeta(dstMetaPath, &prevDst, &updatedDst, atomicWrite)
+				c.mu.Lock()
+				if installed != nil {
+					if curDst, ok := c.metas[newPath]; ok && curDst != nil && curDst.PutGen() == updatedDst.PutGeneration {
+						c.setMetaLocked(newPath, installed)
+					}
+				}
+				if perr != nil {
+					c.mu.Unlock()
+					return false
+				}
+			}
 			c.deleteMetaLocked(oldPath)
 			c.deleteDataLocked(oldPath)
 			c.mu.Unlock()

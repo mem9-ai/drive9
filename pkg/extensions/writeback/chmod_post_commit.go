@@ -133,11 +133,11 @@ func (h *bufferingHandle) inspectPostCommitStaging(lockedPath string, snap postC
 		if h.w.wbCache == nil {
 			return view, nil
 		}
-		recordCache := func(cur *staging.WriteBackMeta, targetPath string, conflictBaseline uint64, atCommitPath bool) error {
+		recordCache := func(cur *staging.WriteBackMeta, targetPath string, atCommitPath bool) error {
 			h.mu.Lock()
 			contained := h.containsPendingPayloadLocked(cur, pendingGenCache)
 			h.mu.Unlock()
-			if cur.ModeOutcomeUnknown || (cur.Kind == staging.PendingConflict && !contained && (snap.inheritedGen == 0 || cur.Generation > conflictBaseline)) {
+			if cur.ModeOutcomeUnknown || (cur.Kind == staging.PendingConflict && !contained) {
 				return postCommitTerminalErr(targetPath, cur.ModeOutcomeUnknown)
 			}
 			if atCommitPath {
@@ -163,7 +163,7 @@ func (h *bufferingHandle) inspectPostCommitStaging(lockedPath string, snap postC
 		if samePath {
 			if !h.w.isLedgerOwned(lockedPath) {
 				if cur, ok := h.w.wbCache.GetMeta(lockedPath); ok && cur != nil && cur.PutGen() == snap.inheritedPutGen {
-					return view, recordCache(cur, lockedPath, snap.inheritedGen, false)
+					return view, recordCache(cur, lockedPath, false)
 				}
 			}
 			return view, nil
@@ -174,12 +174,12 @@ func (h *bufferingHandle) inspectPostCommitStaging(lockedPath string, snap postC
 		}
 		if !h.w.isLedgerOwned(lockedPath) {
 			if cur, ok := h.w.wbCache.GetMeta(lockedPath); ok && cur != nil && cur.OriginPutGen() == wantOrigin {
-				return view, recordCache(cur, lockedPath, cur.PutGen(), false)
+				return view, recordCache(cur, lockedPath, false)
 			}
 		}
 		if !h.w.isLedgerOwned(snap.commitPath) {
 			if oldCur, ok := h.w.wbCache.GetMeta(snap.commitPath); ok && oldCur != nil && oldCur.PutGen() == snap.inheritedPutGen {
-				return view, recordCache(oldCur, snap.commitPath, snap.inheritedGen, true)
+				return view, recordCache(oldCur, snap.commitPath, true)
 			}
 		}
 	case pendingGenQueue:
@@ -191,13 +191,13 @@ func (h *bufferingHandle) inspectPostCommitStaging(lockedPath string, snap postC
 				}
 				matched := cur.PutGen() == snap.inheritedPutGen ||
 					(!samePath && cur.OriginPutGen() == wantOrigin) ||
-					(!samePath && cur.Kind == staging.PendingConflict && cur.SupersedesPendingGen != 0 && cur.SupersedesPendingGen <= snap.inheritedPutGen)
+					(!samePath && cur.Kind == staging.PendingConflict && cur.SupersedesPendingGen != 0 &&
+						(cur.SupersedesPendingGen == snap.inheritedPutGen || cur.SupersedesPendingGen == wantOrigin))
 				if matched {
 					h.mu.Lock()
 					contained := h.containsPendingPayloadLocked(cur, pendingGenQueue)
 					h.mu.Unlock()
-					newerConflict := cur.Kind == staging.PendingConflict && !contained && (snap.inheritedGen == 0 || (samePath && cur.Generation > snap.inheritedGen))
-					if cur.ModeOutcomeUnknown || newerConflict {
+					if cur.ModeOutcomeUnknown || (cur.Kind == staging.PendingConflict && !contained) {
 						return view, postCommitTerminalErr(lockedPath, cur.ModeOutcomeUnknown)
 					}
 					view.observedModeGen = cur.ModeGeneration
@@ -410,7 +410,7 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 					h.mu.Lock()
 					contained := h.containsPendingPayloadLocked(oldMeta, pendingGenCache)
 					h.mu.Unlock()
-					if oldMeta.ModeOutcomeUnknown || (oldMeta.Kind == staging.PendingConflict && !contained && (snap.inheritedGen == 0 || oldMeta.Generation > snap.inheritedGen)) {
+					if oldMeta.ModeOutcomeUnknown || (oldMeta.Kind == staging.PendingConflict && !contained) {
 						oldUnlock()
 						return postCommitTerminalErr(snap.commitPath, oldMeta.ModeOutcomeUnknown)
 					}
@@ -528,7 +528,7 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 	}
 
 	h.mu.Lock()
-	settledAfterApply := h.settledModeSeq > seqSnapshot && seqSnapshot != 0
+	settledAfterApply := h.settledModeSeq > seqSnapshot
 	h.postCommitFailureSeq, h.postCommitSupersedesGen = 0, 0
 	h.mu.Unlock()
 

@@ -430,6 +430,7 @@ func (h *bufferingHandle) adoptAppendImageLocked(image []byte, landedRev int64) 
 	// longer claim to contain it.
 	h.supersededPendingGen = 0
 	h.supersededQueueGen = 0
+	h.supersededQueueOriginGen = 0
 	if landedRev > h.baseRev {
 		h.baseRev = landedRev
 		h.isNew = false

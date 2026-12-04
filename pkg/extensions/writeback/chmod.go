@@ -294,15 +294,40 @@ func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *buff
 	h.mu.Unlock()
 
 	h.modeMu.Lock()
+	w.notifyTestGate("chmod:beforePendingMode")
 	meta, metaSource, err := w.chmodPendingMode(modePath, op.Mode)
 	updated := meta != nil && err == nil
 	var propagateObjGen uint64
+	propagatePath := modePath
 	h.mu.Lock()
 	if updated {
 		size = meta.Size
-		if !h.unlinked && h.path == modePath {
+		curPath := h.path
+		adoptedPutGen := meta.PutGen()
+		if !h.closed && !h.unlinked && curPath != modePath && curPath != "" && metaSource == pendingGenCache && w.wbCache != nil {
+			h.mu.Unlock()
+			if movedMeta, ok := w.wbCache.GetMeta(curPath); ok && movedMeta != nil && movedMeta.OriginPutGen() == meta.OriginPutGen() {
+				adoptedPutGen = movedMeta.PutGen()
+			}
+			h.mu.Lock()
+			curPath = h.path
+		}
+		switch {
+		case op.Handle == nil && (h.closed || h.unlinked):
+			h.mu.Unlock()
+			h.modeMu.Unlock()
+			return fs.Result{}, false, nil
+		case h.closed:
+			h.mu.Unlock()
+			h.modeMu.Unlock()
+			return fs.Result{}, true, fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
+		case h.unlinked:
 			h.modeSeq++
-			h.adoptedModePutGen = meta.PutGen()
+			h.pendingMode, h.hasPendingMode = op.Mode&0o7777, true
+			h.adoptedModePutGen, h.adoptedModeGen, h.adoptedModeSource = 0, 0, pendingGenNone
+		default:
+			h.modeSeq++
+			h.adoptedModePutGen = adoptedPutGen
 			h.adoptedModeGen = meta.ModeGeneration
 			h.adoptedModeSource = metaSource
 			if h.dirty || (!h.landed && (h.isNew || h.trunc)) {
@@ -312,6 +337,14 @@ func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *buff
 				h.noteSettledModeSeqLocked(h.modeSeq)
 			}
 			propagateObjGen = h.objGen
+			if curPath != "" {
+				propagatePath = curPath
+			}
+			if adoptedPutGen != meta.PutGen() {
+				cp := *meta
+				cp.PutGeneration = adoptedPutGen
+				meta = &cp
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -320,7 +353,7 @@ func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *buff
 		return fs.Result{}, true, err
 	}
 	if updated {
-		w.propagateSiblingDeferredModeWithMeta(propagateObjGen, modePath, h, op.Mode&0o7777, true, meta, metaSource)
+		w.propagateSiblingDeferredModeWithMeta(propagateObjGen, propagatePath, h, op.Mode&0o7777, true, meta, metaSource)
 	}
 	if !updated {
 		if w.testBeforeSetAttrApplyMode != nil {
@@ -332,7 +365,7 @@ func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *buff
 		}
 	}
 	if w.opts.Events != nil {
-		w.opts.Events.Emit(fs.Event{Kind: fs.EventWrite, Path: modePath})
+		w.opts.Events.Emit(fs.Event{Kind: fs.EventWrite, Path: propagatePath})
 	}
 	return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, true, nil
 }
@@ -883,6 +916,7 @@ func (h *bufferingHandle) adoptPendingPayloadMetaLocked(meta *staging.WriteBackM
 	case pendingGenQueue:
 		if putGen > h.supersededQueueGen {
 			h.supersededQueueGen = putGen
+			h.supersededQueueOriginGen = meta.OriginPutGen()
 		}
 		if h.supersededPendingSource != pendingGenCache {
 			h.supersededPendingGen = putGen
@@ -929,10 +963,15 @@ func (h *bufferingHandle) containsPendingPayloadLocked(meta *staging.WriteBackMe
 		if qGen == 0 {
 			return false
 		}
+		qOrigin := h.supersededQueueOriginGen
+		if qOrigin == 0 {
+			qOrigin = qGen
+		}
 		originGen := meta.OriginPutGen()
 		return qGen == putGen ||
-			(originGen != 0 && originGen == qGen) ||
-			(meta.Kind == staging.PendingConflict && meta.SupersedesPendingGen != 0 && meta.SupersedesPendingGen <= qGen)
+			(originGen != 0 && (originGen == qGen || originGen == qOrigin)) ||
+			(meta.Kind == staging.PendingConflict && meta.SupersedesPendingGen != 0 &&
+				(meta.SupersedesPendingGen == qGen || meta.SupersedesPendingGen == qOrigin))
 	case pendingGenCache:
 		// Only exact cache payload generations this handle staged or composed
 		// over qualify; a shared CacheLineageGen root alone is not evidence that
