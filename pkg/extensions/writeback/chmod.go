@@ -15,20 +15,34 @@ import (
 func (w *Writeback) chmodHandleFor(path string) *bufferingHandle {
 	w.regMu.Lock()
 	defer w.regMu.Unlock()
-	eligible := func(h *bufferingHandle) bool {
+	var cleanFallback *bufferingHandle
+	inspect := func(h *bufferingHandle) (eligible, uncommitted bool) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		return !h.closed && !h.unlinked && h.path == path && h.isWritableCapableLocked()
+		if h.closed || h.unlinked || h.path != path || !h.isWritableCapableLocked() {
+			return false, false
+		}
+		return true, h.dirty || h.isNew || (!h.landed && h.trunc)
 	}
-	if preferred := w.handleFor(path); preferred != nil && eligible(preferred) {
-		return preferred
-	}
-	for h := range w.liveByPath[path] {
-		if eligible(h) {
-			return h
+	if preferred := w.handleFor(path); preferred != nil {
+		if ok, uncomm := inspect(preferred); ok {
+			if uncomm {
+				return preferred
+			}
+			cleanFallback = preferred
 		}
 	}
-	return nil
+	for h := range w.liveByPath[path] {
+		if ok, uncomm := inspect(h); ok {
+			if uncomm {
+				return h
+			}
+			if cleanFallback == nil {
+				cleanFallback = h
+			}
+		}
+	}
+	return cleanFallback
 }
 
 func (w *Writeback) lockChmodTarget(ctx context.Context, path string) (func(), error) {
@@ -62,6 +76,84 @@ func (w *Writeback) lockChmodTarget(ctx context.Context, path string) (func(), e
 	}
 	return unlock, nil
 }
+
+// lockBoundChmodTarget acquires lockChmodTarget for h's current path (or
+// fallbackPath when h.path is empty), cancelling and retrying whenever a
+// concurrent OpRename retargets h via stageNameChanged. When h is unlinked (or
+// closed when abortOnClose is true), it returns ("", no-op, nil) without
+// holding locks.
+func (w *Writeback) lockBoundChmodTarget(
+	ctx context.Context,
+	h *bufferingHandle,
+	fallbackPath string,
+	abortOnClose bool,
+	afterLock func(path string),
+) (string, func(), error) {
+	for {
+		h.mu.Lock()
+		if h.unlinked || (abortOnClose && h.closed) {
+			h.mu.Unlock()
+			return "", func() {}, nil
+		}
+		path := h.path
+		if path == "" {
+			path = fallbackPath
+		}
+		if path == "" {
+			h.mu.Unlock()
+			return "", func() {}, nil
+		}
+		if h.stageNameChanged == nil {
+			h.stageNameChanged = make(chan struct{})
+		}
+		changed := h.stageNameChanged
+		h.mu.Unlock()
+
+		wait, cancel := context.WithCancel(ctx)
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			select {
+			case <-changed:
+				cancel()
+			case <-wait.Done():
+			}
+		}()
+		unlock, err := w.lockChmodTarget(wait, path)
+		cancel()
+		<-stopped
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", nil, err
+			}
+			select {
+			case <-changed:
+				continue
+			default:
+				return "", nil, err
+			}
+		}
+		if afterLock != nil {
+			afterLock(path)
+		}
+		h.mu.Lock()
+		if h.unlinked || (abortOnClose && h.closed) {
+			h.mu.Unlock()
+			unlock()
+			return "", func() {}, nil
+		}
+		curPath := h.path
+		if curPath == "" {
+			curPath = fallbackPath
+		}
+		h.mu.Unlock()
+		if curPath == path {
+			return path, unlock, nil
+		}
+		unlock()
+	}
+}
+
 func (w *Writeback) chmodPendingMode(path string, mode uint32) (*staging.WriteBackMeta, error) {
 	var prevSource pendingGenSource
 	var prevPutGen uint64
@@ -118,56 +210,6 @@ func (w *Writeback) waitChmodCommit(ctx context.Context, path string) bool {
 	return true
 }
 
-// lockChmodPath follows the uploader -> writeback path order used by Release
-// and upload acknowledgements, and follows descriptor retargets while waiting.
-func (w *Writeback) lockChmodPath(ctx context.Context, h *bufferingHandle, op *fs.Op) (string, func(), error) {
-	if op.Handle == nil {
-		unlock, err := w.lockChmodTarget(ctx, op.Path)
-		return op.Path, unlock, err
-	}
-	for {
-		h.mu.Lock()
-		path := op.Path
-		if op.Handle != nil {
-			if h.unlinked || h.closed {
-				h.mu.Unlock()
-				return "", func() {}, nil
-			}
-			path = h.path
-		}
-		if h.stageNameChanged == nil {
-			h.stageNameChanged = make(chan struct{})
-		}
-		changed := h.stageNameChanged
-		h.mu.Unlock()
-		wait, cancel := context.WithCancel(ctx)
-		stopped := make(chan struct{})
-		go func() {
-			defer close(stopped)
-			select {
-			case <-changed:
-				cancel()
-			case <-wait.Done():
-			}
-		}()
-		unlock, err := w.lockChmodTarget(wait, path)
-		cancel()
-		<-stopped
-		if err != nil {
-			if ctx.Err() != nil {
-				return "", nil, err
-			}
-			select {
-			case <-changed:
-				continue
-			default:
-				return "", nil, err
-			}
-		}
-		return path, unlock, nil
-	}
-}
-
 // chmodHandle accepts a mode only for the still-bound descriptor and current
 // payload. Staging, migration and upload acknowledgements share this path fence.
 // handled=false asks the caller to resolve a pathname again through the backend.
@@ -175,26 +217,26 @@ func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *buff
 	if w.opts.Staging != nil && w.testBeforeSetAttrPendingLock != nil {
 		w.testBeforeSetAttrPendingLock(op.Path)
 	}
-	var lockedPath string
 	var unlock func()
-	for {
+	if op.Handle == nil {
 		var err error
-		lockedPath, unlock, err = w.lockChmodPath(waitCtx, h, op)
+		unlock, err = w.lockChmodTarget(waitCtx, op.Path)
 		if err != nil {
 			return fs.Result{}, true, err
 		}
 		if w.testAfterChmodPathLock != nil {
-			w.testAfterChmodPathLock(lockedPath)
+			w.testAfterChmodPathLock(op.Path)
 		}
-		h.mu.Lock()
-		if op.Handle == nil || h.closed || h.unlinked || h.path == lockedPath {
-			break
+	} else {
+		var err error
+		_, unlock, err = w.lockBoundChmodTarget(waitCtx, h, "", true, w.testAfterChmodPathLock)
+		if err != nil {
+			return fs.Result{}, true, err
 		}
-		h.mu.Unlock()
-		unlock()
 	}
 	defer unlock()
-	var err error
+
+	h.mu.Lock()
 	if op.Handle == nil && (h.closed || h.unlinked || h.path != op.Path) {
 		h.mu.Unlock()
 		return fs.Result{}, false, nil
@@ -217,12 +259,17 @@ func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *buff
 		h.mu.Unlock()
 		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, true, nil
 	}
+	expectedPath := ""
+	if op.Handle == nil {
+		expectedPath = op.Path
+	}
 	if h.extent != nil {
 		h.modeSeq++
 		seq := h.modeSeq
 		h.mu.Unlock()
-		if err := h.applyExplicitMigratedMode(ctx, op.Mode&0o7777, seq); err != nil {
-			return fs.Result{}, true, err
+		handled, err := h.applyExplicitMigratedMode(ctx, op.Mode&0o7777, seq, expectedPath)
+		if err != nil || !handled {
+			return fs.Result{}, handled, err
 		}
 		size = h.sizeForAttr()
 		w.invalidate(modePath, size)
@@ -238,25 +285,18 @@ func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *buff
 		} else {
 			h.pendingMode, h.hasPendingMode = 0, false
 		}
-		if h.postCommitModePending && h.postCommitCachePutGen != meta.PutGen() {
-			h.clearPostCommitModeLocked()
-		}
 		propagateObjGen = h.objGen
 	}
 	h.mu.Unlock()
 	if err != nil {
 		return fs.Result{}, true, err
 	}
-	if updated && propagateObjGen != 0 {
-		w.propagateSiblingDeferredMode(propagateObjGen, h, op.Mode&0o7777, true)
+	if updated {
+		w.propagateSiblingDeferredMode(propagateObjGen, modePath, h, op.Mode&0o7777, true)
 	}
 	if !updated {
 		if w.testBeforeSetAttrApplyMode != nil {
 			w.testBeforeSetAttrApplyMode(modePath)
-		}
-		expectedPath := ""
-		if op.Handle == nil {
-			expectedPath = op.Path
 		}
 		handled, err := h.applyPendingModeGuarded(ctx, true, expectedPath, &op.Mode)
 		if err != nil || !handled {
@@ -302,15 +342,19 @@ func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireCl
 		h.pendingMode, h.hasPendingMode = *requestedMode&0o7777, true
 	}
 	if requireClean && (h.dirty || h.isNew || (!h.landed && h.trunc) || h.unlinked || h.extent != nil) {
+		doPropagate := false
 		propagateObjGen := uint64(0)
+		propagatePath := ""
 		propagateMode := uint32(0)
 		if requestedMode != nil && !h.unlinked && h.extent == nil {
+			doPropagate = true
 			propagateObjGen = h.objGen
+			propagatePath = h.path
 			propagateMode = h.pendingMode
 		}
 		h.mu.Unlock()
-		if propagateObjGen != 0 {
-			h.w.propagateSiblingDeferredMode(propagateObjGen, h, propagateMode, false)
+		if doPropagate {
+			h.w.propagateSiblingDeferredMode(propagateObjGen, propagatePath, h, propagateMode, false)
 		}
 		return true, nil
 	}
@@ -373,16 +417,17 @@ func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireCl
 		}
 	} else {
 		h.mu.Lock()
-		if h.modeSeq == mySeq && h.postCommitCachePutGen == 0 {
-			h.clearPostCommitModeLocked()
-		}
+		doPropagate := false
 		propagateObjGen := uint64(0)
+		propagatePath := ""
 		if requestedMode != nil && h.modeSeq == mySeq && !h.unlinked && h.extent == nil {
+			doPropagate = true
 			propagateObjGen = h.objGen
+			propagatePath = h.path
 		}
 		h.mu.Unlock()
-		if propagateObjGen != 0 {
-			h.w.propagateSiblingDeferredMode(propagateObjGen, h, mode, true)
+		if doPropagate {
+			h.w.propagateSiblingDeferredMode(propagateObjGen, propagatePath, h, mode, true)
 		}
 	}
 	return true, err
@@ -457,6 +502,7 @@ resolvePath:
 		return fs.Result{}, err
 	}
 	if meta != nil {
+		w.propagateSiblingDeferredMode(0, op.Path, nil, op.Mode&0o7777, true)
 		if w.opts.Events != nil {
 			w.opts.Events.Emit(fs.Event{Kind: fs.EventWrite, Path: op.Path})
 		}
@@ -470,7 +516,7 @@ resolvePath:
 			// after the checks above): wait for the landing and retry
 			// the remote chmod once.
 			if !w.waitChmodCommit(waitCtx, op.Path) {
-				return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
+				return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EAGAIN))
 			}
 			retried = true
 			goto resolvePath
@@ -479,7 +525,7 @@ resolvePath:
 			if w.uploader != nil {
 				release, waitErr := w.uploader.acquirePathContext(waitCtx, op.Path)
 				if waitErr != nil {
-					return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
+					return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EAGAIN))
 				}
 				release()
 			}
@@ -488,6 +534,7 @@ resolvePath:
 		}
 	}
 	if err == nil {
+		w.propagateSiblingDeferredMode(0, op.Path, nil, op.Mode&0o7777, true)
 		if res.Attr != nil && !res.Attr.IsDir() {
 			w.invalidateRev(op.Path, res.Attr.Rev, res.Attr.Size)
 		} else if w.opts.Events != nil {
@@ -496,19 +543,30 @@ resolvePath:
 	}
 	return res, err
 }
-func (h *bufferingHandle) applyExplicitMigratedMode(ctx context.Context, mode uint32, mySeq uint64) error {
+
+func (h *bufferingHandle) applyExplicitMigratedMode(ctx context.Context, mode uint32, mySeq uint64, expectedPath string) (bool, error) {
 	if h.w == nil || h.w.opts.Client == nil {
-		return nil
+		return true, nil
 	}
 	h.modeMu.Lock()
 	defer h.modeMu.Unlock()
 	h.mu.Lock()
+	if expectedPath != "" && (h.closed || h.unlinked || h.path != expectedPath) {
+		h.mu.Unlock()
+		return false, nil
+	}
+	if h.closed {
+		h.mu.Unlock()
+		return true, fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
+	}
 	unlinked := h.unlinked
 	path := h.path
-	h.mu.Unlock()
 	if unlinked {
-		return nil
+		h.pendingMode, h.hasPendingMode = mode&0o7777, true
+		h.mu.Unlock()
+		return true, nil
 	}
+	h.mu.Unlock()
 	err := retryPostUploadMode(ctx, func() error {
 		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(path), mode&0o777)
 	})
@@ -524,7 +582,7 @@ func (h *bufferingHandle) applyExplicitMigratedMode(ctx context.Context, mode ui
 			}
 			h.mu.Unlock()
 		}
-		return err
+		return true, err
 	}
 	h.mu.Lock()
 	if h.modeSeq == mySeq {
@@ -532,7 +590,7 @@ func (h *bufferingHandle) applyExplicitMigratedMode(ctx context.Context, mode ui
 		h.hasPendingMode = false
 	}
 	h.mu.Unlock()
-	return nil
+	return true, nil
 }
 
 func (h *bufferingHandle) flushMigratedMode(ctx context.Context) error {
@@ -574,28 +632,60 @@ func (h *bufferingHandle) flushMigratedMode(ctx context.Context) error {
 }
 
 // propagateSiblingDeferredMode keeps deferred chmod state synchronized across
-// live non-anonymous writable-capable sibling handles sharing objGen so closing
-// an unwritten reopened handle does not strand an older mode on its creator.
-// Callers must not hold any handle mutex.
-func (w *Writeback) propagateSiblingDeferredMode(objGen uint64, src *bufferingHandle, mode uint32, fromPendingMeta bool) {
-	if w == nil || objGen == 0 {
+// live non-anonymous writable-capable sibling handles sharing objGen or bound
+// to modePath (including existing-file handles with objGen == 0 and hardlink
+// aliases). Callers must not hold any handle mutex.
+func (w *Writeback) propagateSiblingDeferredMode(objGen uint64, modePath string, src *bufferingHandle, mode uint32, settledOrPending bool) {
+	if w == nil || (objGen == 0 && modePath == "") {
 		return
 	}
+	var aliasPaths []string
+	if modePath != "" {
+		aliasPaths = w.inodeAliasPaths(0, modePath)
+	}
 	w.regMu.Lock()
-	siblings := make([]*bufferingHandle, 0, len(w.liveByObj[objGen]))
-	for sib := range w.liveByObj[objGen] {
-		if sib != src {
-			siblings = append(siblings, sib)
+	seen := make(map[*bufferingHandle]struct{})
+	var siblings []*bufferingHandle
+	add := func(sib *bufferingHandle) {
+		if sib == nil || sib == src {
+			return
+		}
+		if _, dup := seen[sib]; dup {
+			return
+		}
+		seen[sib] = struct{}{}
+		siblings = append(siblings, sib)
+	}
+	if objGen != 0 {
+		for sib := range w.liveByObj[objGen] {
+			add(sib)
+		}
+	}
+	for _, p := range aliasPaths {
+		for sib := range w.liveByPath[p] {
+			add(sib)
 		}
 	}
 	w.regMu.Unlock()
+
+	pathMatches := func(p string) bool {
+		for _, ap := range aliasPaths {
+			if ap == p {
+				return true
+			}
+		}
+		return false
+	}
 	for _, sib := range siblings {
 		sib.mu.Lock()
-		if sib.objGen == objGen && !sib.unlinked && !sib.closed && sib.extent == nil && sib.isWritableCapableLocked() {
+		sameObj := objGen != 0 && sib.objGen == objGen
+		samePath := !sameObj && pathMatches(sib.path)
+		if (sameObj || samePath) && !sib.unlinked && !sib.closed && sib.extent == nil && sib.isWritableCapableLocked() {
 			sib.modeSeq++
-			if fromPendingMeta && !sib.dirty && (sib.landed || (!sib.isNew && !sib.trunc)) {
+			clean := !sib.dirty && (sib.landed || (!sib.isNew && !sib.trunc))
+			if settledOrPending && clean {
 				sib.pendingMode, sib.hasPendingMode = 0, false
-			} else {
+			} else if !clean || sameObj || sib.hasPendingMode {
 				sib.pendingMode, sib.hasPendingMode = mode, true
 			}
 		}
@@ -609,10 +699,13 @@ func (h *bufferingHandle) stagingModeLocked(meta *staging.WriteBackMeta, source 
 	if h.hasPendingMode {
 		return h.pendingMode, true
 	}
-	if meta == nil || meta.Kind == staging.PendingConflict || meta.ModeOutcomeUnknown || !meta.HasMode {
+	if meta == nil || meta.Kind == staging.PendingConflict || meta.WitnessOnly || meta.ModeOutcomeUnknown || !meta.HasMode {
 		return 0, false
 	}
 	if h.containsPendingPayloadLocked(meta, source) {
+		return meta.Mode, true
+	}
+	if source == pendingGenCache && meta.Kind == staging.PendingChmod && !h.isNew {
 		return meta.Mode, true
 	}
 	return 0, false

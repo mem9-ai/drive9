@@ -590,28 +590,45 @@ func (u *WriteBackUploader) UploadSyncWithRevision(ctx context.Context, localPat
 
 // Metadata identifies the completed cache operation; nil means no entry was consumed.
 func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPath string) (int64, *staging.WriteBackMeta, error) {
-	if u.ledgerOwnedRefused(localPath) {
-		return 0, nil, errLedgerOwned
-	}
-	if u.WaitBeforeSync != nil {
-		if err := u.WaitBeforeSync(ctx, localPath); err != nil {
-			return 0, nil, err
+	// Own the gate through cache cleanup, just like uploadOne, re-checking
+	// NeedsQueueWait under the gate so a CommitQueue upload started while this
+	// caller waited on acquirePathContext cannot race an LWW overwrite.
+	var release func()
+	for {
+		if u.isSelfFenced() {
+			return 0, nil, errLayerRolledBack
 		}
 		if u.ledgerOwnedRefused(localPath) {
 			return 0, nil, errLedgerOwned
 		}
+		if u.WaitBeforeSync != nil {
+			if err := u.WaitBeforeSync(ctx, localPath); err != nil {
+				return 0, nil, err
+			}
+			if u.ledgerOwnedRefused(localPath) {
+				return 0, nil, errLedgerOwned
+			}
+		}
+		var err error
+		release, err = u.acquirePathContext(ctx, localPath)
+		if err != nil {
+			return 0, nil, err
+		}
+		if u.isSelfFenced() {
+			release()
+			return 0, nil, errLayerRolledBack
+		}
+		if u.ledgerOwnedRefused(localPath) {
+			release()
+			return 0, nil, errLedgerOwned
+		}
+		if u.NeedsQueueWait != nil && u.WaitBeforeSync != nil && u.NeedsQueueWait(localPath) {
+			release()
+			continue
+		}
+		break
 	}
-	// Own the gate through cache cleanup, just like uploadOne. A wait alone
-	// leaves a gap in which a background or second synchronous upload can
-	// publish the same generation and trigger a false revision conflict.
-	release := u.acquirePath(localPath)
 	defer release()
-	if u.isSelfFenced() {
-		return 0, nil, errLayerRolledBack
-	}
-	if u.ledgerOwnedRefused(localPath) {
-		return 0, nil, errLedgerOwned
-	}
 
 	// One atomic lookup under the path lock: the state carries the reason, so a
 	// PendingChmod record (no .dat by design) is not mistaken for a pruned pair,

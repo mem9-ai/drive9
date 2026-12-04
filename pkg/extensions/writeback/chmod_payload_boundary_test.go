@@ -1,19 +1,28 @@
 package writeback
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/mem9-ai/drive9/internal/testbackend"
+	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/writebuffer"
 )
 
 func TestChmodRechecksLazyReplacementHandle(t *testing.T) {
@@ -242,7 +251,7 @@ func (c *chmodPathWaitContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 func TestChmodPathTimeoutReleasesOwnedUploaderGate(t *testing.T) {
-	w, h := chmodTestHandle(t, nil)
+	w, _ := chmodTestHandle(t, nil)
 	cache, err := staging.NewWriteBackCache(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -257,7 +266,7 @@ func TestChmodPathTimeoutReleasesOwnedUploaderGate(t *testing.T) {
 	ctx := &chmodPathWaitContext{Context: parent, waiting: make(chan struct{})}
 	done := make(chan error, 1)
 	go func() {
-		_, unlock, err := w.lockChmodPath(ctx, h, &fs.Op{Path: "/mode"})
+		unlock, err := w.lockChmodTarget(ctx, "/mode")
 		if unlock != nil {
 			unlock()
 		}
@@ -273,5 +282,215 @@ func TestChmodPathTimeoutReleasesOwnedUploaderGate(t *testing.T) {
 	}
 	if up.InFlight("/mode") {
 		t.Fatal("path timeout leaked owned uploader gate")
+	}
+}
+
+func TestCommitPatchedSkipsUnlandedMultiPartPayloadAndTerminalFence(t *testing.T) {
+	t.Run("multipart-unlanded-wbCache-preserves-untouched-part", func(t *testing.T) {
+		const threshold = int64(1024)
+		const partSize = int64(64 << 10)
+		const fileSize = 2 * partSize
+
+		var patchCalls atomic.Int32
+		backend := testbackend.NewBackend()
+		initial := append(bytes.Repeat([]byte("A"), int(partSize)), bytes.Repeat([]byte("B"), int(partSize))...)
+		backend.Seed("/multi.bin", initial)
+
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPatch {
+				patchCalls.Add(1)
+			}
+			if r.Method == http.MethodHead {
+				rw.Header().Set("X-Dat9-Storage-Type", string(client.StorageTypeS3))
+			}
+			backend.ServeHTTP(rw, r)
+		}))
+		t.Cleanup(server.Close)
+
+		cl := newTestClient(server.URL)
+		cl.SetSmallFileThresholdForTests(threshold)
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := &Writeback{
+			opts:       Options{Client: cl, Policy: PolicyCloseSync},
+			wbCache:    cache,
+			preload:    fileSize,
+			liveByPath: make(map[string]map[*bufferingHandle]struct{}),
+			liveByObj:  make(map[uint64]map[*bufferingHandle]struct{}),
+		}
+
+		// Stage an unuploaded overwrite touching both Part 1 and Part 2 into wbCache,
+		// with buffer dirty bits cleared (matching stageToWriteCache -> ClearDirty).
+		stagedPart1 := bytes.Repeat([]byte("1"), int(partSize))
+		stagedPart2 := bytes.Repeat([]byte("2"), int(partSize))
+		stagedFull := append(append([]byte(nil), stagedPart1...), stagedPart2...)
+		if err := cache.PutWithBaseRevAndMode("/multi.bin", stagedFull, fileSize, staging.PendingOverwrite, 1, 0o640, true); err != nil {
+			t.Fatal(err)
+		}
+		meta, _ := cache.GetMeta("/multi.bin")
+
+		wb := writebuffer.NewWriteBuffer("/multi.bin", 0, partSize)
+		if _, err := wb.Write(0, stagedFull); err != nil {
+			t.Fatal(err)
+		}
+		wb.ClearDirty()
+
+		h := &bufferingHandle{
+			w:                       w,
+			path:                    "/multi.bin",
+			flags:                   uint32(syscall.O_RDWR),
+			isNew:                   false,
+			landed:                  true,
+			baseLoaded:              true,
+			baseRev:                 1,
+			baseSize:                fileSize,
+			storageClass:            client.StorageTypeS3,
+			buf:                     wb,
+			stagedCacheGen:          meta.PutGen(),
+			supersededPendingGen:    meta.PutGen(),
+			supersededPendingSource: pendingGenCache,
+		}
+		w.track(h)
+
+		// Dirty ONLY Part 1, then run commitLocked -> must NOT take commitPatched!
+		if err := h.Write(context.Background(), 0, []byte("part1-edit:")); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.commitLocked(context.Background()); err != nil {
+			t.Fatalf("commitLocked failed: %v", err)
+		}
+		if patchCalls.Load() != 0 {
+			t.Fatalf("commitPatched ran %d times despite unlanded wbCache PendingOverwrite", patchCalls.Load())
+		}
+		if cache.HasMeta("/multi.bin") {
+			t.Fatal("wbCache entry should be retired after full commitInline")
+		}
+		got, err := cl.ReadCtx(context.Background(), "/multi.bin")
+		if err != nil {
+			t.Fatalf("ReadCtx failed: %v", err)
+		}
+		want := append([]byte(nil), stagedFull...)
+		copy(want, []byte("part1-edit:"))
+		if !bytes.Equal(got, want) {
+			t.Fatalf("uploaded file lost Part 2 bytes (got part2[0]=%q want %q)", got[partSize], want[partSize])
+		}
+		st, err := cl.StatCtx(context.Background(), "/multi.bin")
+		if err != nil {
+			t.Fatalf("StatCtx failed: %v", err)
+		}
+		if st.Mode&0o777 != 0o640 {
+			t.Fatalf("mode = %04o, want 0640", st.Mode&0o777)
+		}
+	})
+
+	for _, unknown := range []bool{false, true} {
+		name := "terminal-conflict"
+		if unknown {
+			name = "terminal-mode-outcome-unknown"
+		}
+		t.Run(name, func(t *testing.T) {
+			const threshold = int64(1024)
+			const fileSize = int64(2048)
+			var patchCalls atomic.Int32
+
+			backend := testbackend.NewBackend()
+			// Advance backend to rev=4 (simulating a foreign write past baseRev=3).
+			for i := 0; i < 4; i++ {
+				backend.Seed("/conflict-s3", bytes.Repeat([]byte{byte('a' + i)}, int(fileSize)))
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPatch {
+					patchCalls.Add(1)
+				}
+				if r.Method == http.MethodPost && r.URL.Path == "/v2/uploads/initiate" {
+					bodyBytes, _ := io.ReadAll(r.Body)
+					var req struct {
+						ExpectedRevision *int64 `json:"expected_revision"`
+					}
+					_ = json.Unmarshal(bodyBytes, &req)
+					if req.ExpectedRevision != nil && *req.ExpectedRevision != 4 {
+						http.Error(rw, `{"error":"revision conflict"}`, http.StatusConflict)
+						return
+					}
+					r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+				}
+				if r.Method == http.MethodHead {
+					rw.Header().Set("X-Dat9-Storage-Type", string(client.StorageTypeS3))
+					rw.Header().Set("X-Dat9-Revision", "4")
+					rw.Header().Set("Content-Length", strconv.FormatInt(fileSize, 10))
+					rw.WriteHeader(http.StatusOK)
+					return
+				}
+				backend.ServeHTTP(rw, r)
+			}))
+			t.Cleanup(server.Close)
+
+			cl := newTestClient(server.URL)
+			cl.SetSmallFileThresholdForTests(threshold)
+			cacheDir := t.TempDir()
+			cache, err := staging.NewWriteBackCache(cacheDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cache.PutWithBaseRevAndMode("/conflict-s3", bytes.Repeat([]byte("x"), int(fileSize)), fileSize, staging.PendingConflict, 3, 0o640, true); err != nil {
+				t.Fatal(err)
+			}
+			if unknown {
+				meta, _ := cache.GetMeta("/conflict-s3")
+				meta.ModeOutcomeUnknown = true
+				raw, merr := json.Marshal(meta)
+				if merr != nil {
+					t.Fatal(merr)
+				}
+				if merr := os.WriteFile(filepath.Join(cacheDir, staging.HashPath("/conflict-s3")+".meta"), raw, 0o600); merr != nil {
+					t.Fatal(merr)
+				}
+				cache, err = staging.NewWriteBackCache(cacheDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			w := &Writeback{
+				opts:       Options{Client: cl, Policy: PolicyCloseSync},
+				wbCache:    cache,
+				preload:    fileSize,
+				liveByPath: make(map[string]map[*bufferingHandle]struct{}),
+				liveByObj:  make(map[uint64]map[*bufferingHandle]struct{}),
+			}
+			wb := writebuffer.NewWriteBuffer("/conflict-s3", 0, writebuffer.DefaultPartSize)
+			if _, err := wb.Write(0, bytes.Repeat([]byte("z"), int(fileSize))); err != nil {
+				t.Fatal(err)
+			}
+			h := &bufferingHandle{
+				w:            w,
+				path:         "/conflict-s3",
+				flags:        uint32(syscall.O_RDWR),
+				isNew:        false,
+				landed:       true,
+				baseLoaded:   true,
+				baseRev:      3,
+				baseSize:     fileSize,
+				storageClass: client.StorageTypeS3,
+				buf:          wb,
+			}
+			w.track(h)
+
+			if err := h.Write(context.Background(), 0, []byte("patch-over-foreign")); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.commitLocked(context.Background()); err == nil {
+				t.Fatal("commitLocked succeeded over foreign revision with terminal wbCache fence")
+			}
+			if patchCalls.Load() != 0 {
+				t.Fatalf("commitPatched ran %d times despite terminal wbCache fence", patchCalls.Load())
+			}
+			gotMeta, ok := cache.GetMeta("/conflict-s3")
+			if !ok || gotMeta.Kind != staging.PendingConflict || gotMeta.ModeOutcomeUnknown != unknown {
+				t.Fatalf("terminal wbCache fence lost or mutated: ok=%v meta=%+v", ok, gotMeta)
+			}
+		})
 	}
 }

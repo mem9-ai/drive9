@@ -279,6 +279,10 @@ type Op struct {
 	// move their bookkeeping and return without probing or deleting the
 	// backing namespace.
 	RegistryOnly bool
+	// BypassNamespaceCache forces OpLookup / OpGetAttr to probe the remote
+	// backend instead of answering from DirCache when a local pending image
+	// retired concurrently during an earlier stat.
+	BypassNamespaceCache bool
 	Path2        string    // destination path (rename/link/copy_file_range)
 	Data         []byte    // write payload or xattr value
 	Mtime        time.Time // setattr modification time

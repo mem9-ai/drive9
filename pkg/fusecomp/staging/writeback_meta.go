@@ -148,13 +148,13 @@ type WriteBackMeta struct {
 	// metadata updates (UpdateMode, MarkChmodPending, rebase) bump Generation
 	// while preserving PutGeneration so path-incarnation retirement (OpRename
 	// target replacement) survives concurrent chmods without retiring newer Puts.
-	PutGeneration uint64      `json:"put_generation,omitempty"`
-	Kind          PendingKind `json:"kind"`
-	BaseRev       int64       `json:"base_rev,omitempty"`
-	ShadowSpill   bool        `json:"shadow_spill,omitempty"`
-	Mode           uint32 `json:"mode,omitempty"`
-	HasMode        bool   `json:"has_mode,omitempty"`
-	ModeGeneration uint64 `json:"mode_generation,omitempty"`
+	PutGeneration  uint64      `json:"put_generation,omitempty"`
+	Kind           PendingKind `json:"kind"`
+	BaseRev        int64       `json:"base_rev,omitempty"`
+	ShadowSpill    bool        `json:"shadow_spill,omitempty"`
+	Mode           uint32      `json:"mode,omitempty"`
+	HasMode        bool        `json:"has_mode,omitempty"`
+	ModeGeneration uint64      `json:"mode_generation,omitempty"`
 	// ModeOutcomeUnknown fences only this payload after mode WAL publication
 	// and compensation both fail. Ordinary conflict/rename witnesses leave it
 	// false; a newly installed payload starts without the fence.
@@ -1002,11 +1002,12 @@ func (c *WriteBackCache) MarkChmodPending(remotePath string, generation uint64) 
 
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
-	if !ok || meta.Generation != generation {
+	if !ok || meta == nil || meta.Generation != generation || pendingTerminalError(meta) != nil {
 		c.mu.Unlock()
 		return false, nil
 	}
 	updated := cloneWriteBackMeta(meta)
+	updated.PutGeneration = meta.PutGen()
 	updated.Kind = PendingChmod
 	updated.BaseRev = 0
 	updated.Generation = c.nextGen.Add(1)
@@ -1035,7 +1036,7 @@ func (c *WriteBackCache) MarkChmodPending(remotePath string, generation uint64) 
 // Size is updated to landedSize so readers serve the committed remote bytes.
 // When baselineModeGen >= meta.ModeGeneration, fallbackMode replaces any older
 // cached mode while preserving any strictly newer concurrent mode update.
-func (c *WriteBackCache) MarkChmodPendingIfPutGeneration(remotePath string, expectedPutGen uint64, landedSize int64, fallbackMode uint32, hasFallbackMode bool, baselineModeGen uint64) (bool, uint32, bool, uint64, error) {
+func (c *WriteBackCache) MarkChmodPendingIfPutGeneration(remotePath string, expectedPutGen, allowConflictUpToGen uint64, landedSize int64, fallbackMode uint32, hasFallbackMode bool, baselineModeGen uint64) (bool, uint32, bool, uint64, error) {
 	if expectedPutGen == 0 {
 		return false, 0, false, 0, nil
 	}
@@ -1044,7 +1045,8 @@ func (c *WriteBackCache) MarkChmodPendingIfPutGeneration(remotePath string, expe
 
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
-	if !ok || meta == nil || meta.PutGen() != expectedPutGen || meta.ModeOutcomeUnknown {
+	if !ok || meta == nil || meta.PutGen() != expectedPutGen || meta.ModeOutcomeUnknown ||
+		(meta.Kind == PendingConflict && (allowConflictUpToGen == 0 || meta.Generation > allowConflictUpToGen)) {
 		c.mu.Unlock()
 		return false, 0, false, 0, nil
 	}
@@ -1082,6 +1084,70 @@ func (c *WriteBackCache) MarkChmodPendingIfPutGeneration(remotePath string, expe
 	c.setMetaLocked(remotePath, &cp)
 	c.mu.Unlock()
 	return true, updated.Mode, updated.HasMode, updated.ModeGeneration, nil
+}
+
+// InstallPendingChmod records an unapplied post-commit chmod in the write-back
+// cache when no unlanded payload or terminal fence owns remotePath, allowing
+// WriteBackUploader and subsequent Flush/Sync/Drain barriers to retry CHMOD
+// even after the originating handle closes.
+func (c *WriteBackCache) InstallPendingChmod(remotePath string, landedSize int64, mode uint32, supersedesPendingGen uint64) (uint64, bool, error) {
+	pl := c.AcquirePathLock(remotePath)
+	defer c.ReleasePathLock(remotePath, pl)
+
+	c.mu.Lock()
+	var updated WriteBackMeta
+	if meta, ok := c.metas[remotePath]; ok && meta != nil {
+		if pendingTerminalError(meta) != nil || meta.Kind != PendingChmod {
+			c.mu.Unlock()
+			return 0, false, nil
+		}
+		updated = cloneWriteBackMeta(meta)
+		updated.PutGeneration = meta.PutGen()
+	} else {
+		gen := c.nextGen.Add(1)
+		updated = WriteBackMeta{
+			Path:          remotePath,
+			Kind:          PendingChmod,
+			PutGeneration: gen,
+		}
+	}
+	gen := c.nextGen.Add(1)
+	if updated.PutGeneration == 0 {
+		updated.PutGeneration = gen
+	}
+	if supersedesPendingGen > updated.SupersedesPendingGen {
+		updated.SupersedesPendingGen = supersedesPendingGen
+	}
+	updated.Kind = PendingChmod
+	updated.BaseRev = 0
+	updated.Size = landedSize
+	updated.Mode = mode & posixPermissionModeMask
+	updated.HasMode = true
+	updated.DataBound = false
+	updated.DataCRC = 0
+	updated.WitnessOnly = false
+	updated.Generation = gen
+	updated.ModeGeneration = gen
+	updated.Mtime = time.Now()
+	metaPath := c.MetaFile(remotePath)
+	datPath := c.DatFile(remotePath)
+	c.mu.Unlock()
+
+	metaBytes, err := json.Marshal(updated)
+	if err != nil {
+		return 0, false, fmt.Errorf("writeback marshal chmod-pending meta: %w", err)
+	}
+	if err := atomicWrite(metaPath, metaBytes); err != nil {
+		return 0, false, fmt.Errorf("writeback install chmod-pending meta: %w", err)
+	}
+	_ = os.Remove(datPath)
+
+	c.mu.Lock()
+	c.deleteDataLocked(remotePath)
+	cp := updated
+	c.setMetaLocked(remotePath, &cp)
+	c.mu.Unlock()
+	return updated.PutGeneration, true, nil
 }
 
 // MarkSupersedesPendingGen records the pending-index generation the entry's
@@ -1231,6 +1297,10 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string) bool {
 	updated.Path = newPath
 	updated.Generation = newGen
 	updated.PutGeneration = newGen
+	if kind == PendingChmod {
+		updated.DataBound = false
+		updated.DataCRC = 0
+	}
 	metaBytes, err := json.Marshal(updated)
 	if err != nil {
 		if kind != PendingChmod {
@@ -1829,18 +1899,46 @@ func (c *WriteBackCache) reportViewLoss(remotePath string, prunedGen uint64, err
 // entry and reports 0, so the owner is never told an image is lost while a retry
 // can still publish it.
 func (c *WriteBackCache) getViewStateLocked(remotePath string) ([]byte, StagedViewState, uint64, error) {
+	meta, ok := c.metas[remotePath]
+	if !ok || meta == nil {
+		c.deleteDataLocked(remotePath)
+		return nil, StagedViewNoMeta, 0, nil
+	}
+	if termErr := pendingTerminalError(meta); termErr != nil {
+		return nil, StagedViewTerminal, 0, termErr
+	}
+	if meta.Kind == PendingChmod && !meta.DataBound {
+		c.deleteDataLocked(remotePath)
+		return nil, StagedViewPendingChmod, 0, nil
+	}
 	if data, ok := c.data[remotePath]; ok {
+		if !viewMatchesMeta(meta, data) {
+			gen := meta.Generation
+			c.pruneEntryLocked(remotePath, true)
+			c.notePrunedViewLocked(remotePath, gen)
+			return nil, StagedViewNoData, gen, errStagedViewTorn
+		}
 		c.touchDataLocked(remotePath)
 		return data, StagedViewOK, 0, nil
 	}
-	meta, ok := c.metas[remotePath]
-	if !ok {
-		return nil, StagedViewNoMeta, 0, nil
-	}
 	if meta.Kind == PendingChmod {
-		// Data already landed; only the mode is outstanding, so the .dat is
-		// absent by design. Reading it here would prune a healthy record.
-		return nil, StagedViewPendingChmod, 0, nil
+		// Data already landed; if .dat is still bound and readable, serve it,
+		// otherwise report StagedViewPendingChmod without pruning.
+		data, err := os.ReadFile(c.DatFile(remotePath))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, StagedViewPendingChmod, 0, nil
+			}
+			return nil, StagedViewNoData, 0, err
+		}
+		if !viewMatchesMeta(meta, data) {
+			return nil, StagedViewPendingChmod, 0, nil
+		}
+		c.cacheDataLocked(remotePath, data, meta.Size)
+		if cached, ok := c.data[remotePath]; ok {
+			return cached, StagedViewOK, 0, nil
+		}
+		return data, StagedViewOK, 0, nil
 	}
 	data, err := os.ReadFile(c.DatFile(remotePath))
 	if err != nil {
