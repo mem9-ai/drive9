@@ -86,7 +86,8 @@ type WriteBackCache struct {
 	totalBytes int64
 	// unsynced tracks entries written with wbSyncNone whose .dat/.meta files
 	// have not yet been covered by SyncPending.
-	unsynced map[string]uint64
+	unsynced   map[string]uint64
+	removedGen map[string]uint64
 	// lostGens mirrors the durable view-loss markers (path -> lost generation),
 	// so the common barrier miss does not need a file read.
 	lostGens map[string]uint64
@@ -249,6 +250,7 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 		dir:          dir,
 		metas:        make(map[string]*WriteBackMeta),
 		unsynced:     make(map[string]uint64),
+		removedGen:   make(map[string]uint64),
 		data:         make(map[string][]byte),
 		dataOrder:    list.New(),
 		dataElems:    make(map[string]*list.Element),
@@ -813,11 +815,34 @@ func (c *WriteBackCache) Remove(remotePath string) {
 	pl := c.AcquirePathLock(remotePath)
 	c.mu.Lock()
 	c.pruneEntryLocked(remotePath, true)
+	c.removedGen[remotePath] = c.nextGen.Add(1)
 	c.mu.Unlock()
 	// The path's incarnation ended: a loss record for it would otherwise fail
 	// barriers on a name that was deliberately removed.
 	c.clearViewLossForNewStagingLocked(remotePath)
 	c.ReleasePathLock(remotePath, pl)
+}
+
+func (c *WriteBackCache) ClearRemovedGen(remotePath string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	delete(c.removedGen, remotePath)
+	c.mu.Unlock()
+}
+
+func (c *WriteBackCache) ClearRemovedGenPrefix(prefix string) {
+	if c == nil || prefix == "" {
+		return
+	}
+	c.mu.Lock()
+	for p := range c.removedGen {
+		if strings.HasPrefix(p, prefix) {
+			delete(c.removedGen, p)
+		}
+	}
+	c.mu.Unlock()
 }
 
 // RemoveIfGeneration atomically checks that the current generation matches
@@ -1227,7 +1252,7 @@ func (c *WriteBackCache) MarkCacheLineage(remotePath string, lineage, expectedGe
 // RenamePending moves a staged pair to a new name and carries its view-loss
 // record with the name.
 func (c *WriteBackCache) RenamePending(oldPath, newPath string) bool {
-	return c.renamePending(oldPath, newPath, false)
+	return c.renamePending(oldPath, newPath, false, false)
 }
 
 // RenamePendingIfDstNotNewer moves oldPath onto newPath unless newPath already
@@ -1235,10 +1260,18 @@ func (c *WriteBackCache) RenamePending(oldPath, newPath string) bool {
 // published on newPath after directory-rename retargeting), in which case the
 // superseded oldPath entry is retired in place without clobbering newPath.
 func (c *WriteBackCache) RenamePendingIfDstNotNewer(oldPath, newPath string) bool {
-	return c.renamePending(oldPath, newPath, true)
+	return c.renamePending(oldPath, newPath, true, false)
 }
 
-func (c *WriteBackCache) renamePending(oldPath, newPath string, keepNewerDst bool) bool {
+// RenamePendingDescendant migrates a staged descendant from oldPath to newPath
+// after a parent-directory rename, preserving any newer flush published at
+// newPath while carrying confirmed source modes unless newPath was unlinked in
+// between.
+func (c *WriteBackCache) RenamePendingDescendant(oldPath, newPath string) bool {
+	return c.renamePending(oldPath, newPath, true, true)
+}
+
+func (c *WriteBackCache) renamePending(oldPath, newPath string, keepNewerDst, descendantRename bool) bool {
 	if oldPath == newPath {
 		return false // no-op rename
 	}
@@ -1256,7 +1289,22 @@ func (c *WriteBackCache) renamePending(oldPath, newPath string, keepNewerDst boo
 		c.ReleasePathLock(second, pl2)
 		c.ReleasePathLock(first, pl1)
 	}()
-	return c.renamePendingLocked(oldPath, newPath, keepNewerDst)
+	return c.renamePendingLocked(oldPath, newPath, keepNewerDst, descendantRename)
+}
+
+func persistTerminalFenceMeta(path string, fenced *WriteBackMeta) {
+	b, err := json.Marshal(fenced)
+	if err != nil {
+		return
+	}
+	if err := atomicWrite(path, b); err == nil {
+		return
+	}
+	if f, oerr := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0); oerr == nil {
+		_, _ = f.Write(b)
+		_ = f.Sync()
+		_ = f.Close()
+	}
 }
 
 func hasCacheAncestorGen(gens []uint64, target uint64) bool {
@@ -1273,7 +1321,7 @@ func hasCacheAncestorGen(gens []uint64, target uint64) bool {
 
 // renamePendingLocked moves the .dat/.meta pair, the in-memory entry and the
 // view-loss record. The caller holds both endpoints' path locks.
-func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerDst bool) bool {
+func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerDst, descendantRename bool) bool {
 	oldMeta := c.MetaFile(oldPath)
 	newDat := c.DatFile(newPath)
 
@@ -1301,9 +1349,7 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 					preserved.Kind = PendingConflict
 					preserved.Generation = c.nextGen.Add(1)
 					c.mu.Unlock()
-					if b, merr := json.Marshal(preserved); merr == nil {
-						_ = atomicWrite(oldMeta, b)
-					}
+					persistTerminalFenceMeta(oldMeta, &preserved)
 					c.mu.Lock()
 					if cur, ok := c.metas[oldPath]; ok && cur != nil && cur.PutGen() == srcPutGen {
 						c.setMetaLocked(oldPath, &preserved)
@@ -1321,7 +1367,10 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 					fencedDst.Generation = c.nextGen.Add(1)
 					dstMetaPath := c.MetaFile(newPath)
 					c.mu.Unlock()
-					installed, _ := persistModeMeta(dstMetaPath, &prevDst, &fencedDst, atomicWrite)
+					installed, perr := persistModeMeta(dstMetaPath, &prevDst, &fencedDst, atomicWrite)
+					if perr != nil {
+						persistTerminalFenceMeta(dstMetaPath, &fencedDst)
+					}
 					c.mu.Lock()
 					if installed != nil {
 						fencedDst = *installed
@@ -1343,29 +1392,30 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 				}
 				dstSupersedes = dst.SupersedesPendingGen
 			} else {
-				sameLineage := dst.Kind != PendingNew || meta.Kind == PendingNew ||
-					hasCacheAncestorGen(dst.CacheAncestorGens, meta.PutGen()) ||
+				remGen := c.removedGen[newPath]
+				unlinkedBetween := remGen > meta.PutGen() && remGen < dst.PutGen()
+				hasAncestor := hasCacheAncestorGen(dst.CacheAncestorGens, meta.PutGen()) ||
 					hasCacheAncestorGen(dst.CacheAncestorGens, meta.OriginPutGen())
+				sameLineage := hasAncestor || (!unlinkedBetween && (dst.Kind != PendingNew || (descendantRename && meta.Kind == PendingNew)))
 				carryMode := sameLineage && !dst.HasMode && !dst.WitnessOnly && !dst.IsTerminal() && meta.HasLiveMode()
-				carrySup := !dst.WitnessOnly && !dst.IsTerminal() &&
+				carrySup := sameLineage && !dst.WitnessOnly && !dst.IsTerminal() &&
 					meta.SupersedesPendingGen > dst.SupersedesPendingGen
 				if carryMode || carrySup {
 					prevDst := cloneWriteBackMeta(dst)
 					updatedDst := cloneWriteBackMeta(dst)
 					updatedDst.PutGeneration = dst.PutGen()
+					updatedDst.Generation = c.nextGen.Add(1)
 					if carrySup {
 						updatedDst.SupersedesPendingGen = meta.SupersedesPendingGen
 					}
 					if carryMode {
 						updatedDst.Mode = meta.Mode & posixPermissionModeMask
 						updatedDst.HasMode = true
-						updatedDst.Generation = c.nextGen.Add(1)
 						updatedDst.ModeGeneration = updatedDst.Generation
 					}
 					dstMetaPath := c.MetaFile(newPath)
 					c.mu.Unlock()
 					installed, perr := persistModeMeta(dstMetaPath, &prevDst, &updatedDst, atomicWrite)
-					c.mu.Lock()
 					if perr != nil {
 						fenced := cloneWriteBackMeta(&prevDst)
 						fenced.PutGeneration = prevDst.PutGen()
@@ -1375,19 +1425,27 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 						if installed != nil {
 							fenced = *installed
 						}
+						persistTerminalFenceMeta(dstMetaPath, &fenced)
+						c.mu.Lock()
 						if curDst, ok := c.metas[newPath]; ok && curDst != nil && curDst.PutGen() == updatedDst.PutGeneration {
 							c.setMetaLocked(newPath, &fenced)
 						}
+						var diskSrc *WriteBackMeta
 						if curSrc, ok := c.metas[oldPath]; ok && curSrc != nil && curSrc.PutGen() == meta.PutGen() {
 							preservedSrc := cloneWriteBackMeta(curSrc)
 							preservedSrc.PutGeneration = curSrc.PutGen()
 							preservedSrc.Kind = PendingConflict
 							preservedSrc.Generation = c.nextGen.Add(1)
 							c.setMetaLocked(oldPath, &preservedSrc)
+							diskSrc = &preservedSrc
 						}
 						c.mu.Unlock()
+						if diskSrc != nil {
+							persistTerminalFenceMeta(oldMeta, diskSrc)
+						}
 						return false
 					}
+					c.mu.Lock()
 					if installed != nil {
 						if curDst, ok := c.metas[newPath]; ok && curDst != nil && curDst.PutGen() == updatedDst.PutGeneration {
 							c.setMetaLocked(newPath, installed)

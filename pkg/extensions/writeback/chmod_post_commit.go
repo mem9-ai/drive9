@@ -601,7 +601,8 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 	settledAfterApply := h.settledModeSeq > seqSnapshot
 	armedNewerMode := !h.unlinked && h.hasPendingMode && h.modeSeq > seqSnapshot
 	unmodifiedModeEpoch := !h.hasPendingMode && h.modeSeq == snap.origModeSeq && h.settledModeSeq <= snap.origModeSeq
-	if armedNewerMode && !h.dirty {
+	deferRetireToNewerMode := armedNewerMode && !h.dirty
+	if deferRetireToNewerMode {
 		h.recordDeferredPostCommitLocked(0, false, 0, snap.failureSeq, view.supersedesQueueGen)
 	} else {
 		h.postCommitFailureSeq, h.postCommitSupersedesGen = 0, 0
@@ -663,7 +664,7 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 		}
 		h.mu.Unlock()
 	}
-	if !armedNewerMode || h.dirty {
+	if !deferRetireToNewerMode {
 		h.w.retireSnapQueueState(lockedPath, snap.commitPath, snap.failureSeq, view.supersedesQueueGen)
 	}
 	return nil

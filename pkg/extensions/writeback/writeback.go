@@ -3873,6 +3873,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			}
 			p2Unlock()
 			dstPrefix := strings.TrimSuffix(op.Path2, "/") + "/"
+			w.wbCache.ClearRemovedGen(op.Path2)
+			w.wbCache.ClearRemovedGenPrefix(dstPrefix)
 			for _, entry := range w.wbCache.ListByPrefix(dstPrefix) {
 				w.waitUploaderPath(entry.Path)
 				dUnlock := w.pathLocks.lock(entry.Path)
@@ -4038,7 +4040,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				target := op.Path2 + strings.TrimPrefix(entry.Path, op.Path)
 				cUnlock := w.lockRenamePaths(entry.Path, target)
 				oldGen := entry.PutGen()
-				moved := w.wbCache.RenamePendingIfDstNotNewer(entry.Path, target)
+				moved := w.wbCache.RenamePendingDescendant(entry.Path, target)
 				if moved {
 					if dstMeta, ok := w.wbCache.GetMeta(target); ok && dstMeta != nil {
 						w.rebindMovedCacheGen(target, oldGen, dstMeta.PutGen())

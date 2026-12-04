@@ -3,17 +3,23 @@ package writeback
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 
+	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 )
@@ -294,4 +300,154 @@ func TestChmodFenceWaitUsesMetadataBudget(t *testing.T) {
 
 		})
 	}
+}
+
+func TestReconcileDirtyRaceQueueUnknownFenceAndRestartRenameFence(t *testing.T) {
+	ctx := context.Background()
+	backend := testbackend.NewBackend()
+	srv := httptest.NewServer(backend)
+	t.Cleanup(srv.Close)
+
+	// 1. reconcilePostCommitMode reads h.dirty under h.mu and keeps queue retirement consistent.
+	st, err := staging.NewStaging(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	w, err := New(Options{Client: newTestClient(srv.URL), Policy: PolicyCloseSync, Staging: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Stop(ctx) })
+	hRace := &bufferingHandle{w: w, path: "/race", flags: uint32(syscall.O_RDWR), landed: true, dirty: true, modeSeq: 1, pendingMode: 0o755, hasPendingMode: true}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 2000; i++ {
+			hRace.mu.Lock()
+			hRace.dirty = i%2 == 0
+			hRace.mu.Unlock()
+		}
+	}()
+	close(start)
+	for i := 0; i < 300; i++ {
+		if err := hRace.reconcilePostCommitMode(ctx, 0, postCommitModeSnap{commitPath: "/race"}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+
+	// 2. CommitQueue.onCommitSuccessWithAppliedModeGen preserves concurrent ModeOutcomeUnknown fences.
+	if err := st.Shadow.WriteFull("/q-unk", []byte("x"), 1); err != nil {
+		t.Fatal(err)
+	}
+	qGen, err := st.Pending.PutWithBaseRevAndMode("/q-unk", 1, staging.PendingNew, 0, 0o700, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unkInjected sync.Once
+	w.queue.OnSuccess = func(*CommitEntry, int64) {
+		unkInjected.Do(func() {
+			m, _ := st.Pending.GetMeta("/q-unk")
+			m.Kind, m.ModeOutcomeUnknown, m.Generation = staging.PendingConflict, true, m.Generation+1
+			raw, _ := json.Marshal(m)
+			_ = os.WriteFile(filepath.Join(st.Pending.Dir(), staging.HashPath("/q-unk")+".meta"), raw, 0o600)
+			_ = st.Pending.RecoverFromDisk()
+		})
+	}
+	cerr := w.queue.CommitNow(ctx, &CommitEntry{Path: "/q-unk", Kind: staging.PendingNew, Size: 1, PendingIndexGen: qGen, OriginPutGen: qGen, Mode: 0o700, HasMode: true})
+	if !errors.Is(cerr, staging.ErrModeUpdateOutcomeUnknown) {
+		t.Fatalf("expected ErrModeUpdateOutcomeUnknown on concurrent fence, got %v", cerr)
+	}
+	if m, ok := st.Pending.GetMeta("/q-unk"); !ok || m == nil || !m.ModeOutcomeUnknown || m.Kind != staging.PendingConflict {
+		t.Fatalf("expected ModeOutcomeUnknown fence preserved, got %+v", m)
+	}
+
+	// 3. Unlinked + recreated PendingNew destination does not inherit deleted source mode or SupersedesPendingGen; carrySup bumps Generation.
+	ch, wCache, cache := newWriteCacheStack(t, PolicyWriteBack, backend)
+	defer func() { _ = wCache.Stop(ctx) }()
+	term, err := core.New(wCache.opts.Client, core.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpMkdir, Path: "/u1", Mode: 0o755})
+	oldU := open(t, ch, "/u1/f")
+	_ = oldU.Write(ctx, 0, []byte("secret"))
+	_ = oldU.Flush(ctx)
+	_, _ = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/u1/f", HasMode: true, Mode: 0o700})
+	if sm, ok := cache.GetMeta("/u1/f"); ok {
+		cache.MarkSupersedesPendingGen("/u1/f", 42, sm.Generation)
+	}
+	var fresh fs.Handle
+	_, err = wCache.Do(ctx, &fs.Op{Kind: fs.OpRename, Path: "/u1", Path2: "/u2"}, func(ctx context.Context, op *fs.Op) (fs.Result, error) {
+		res, rerr := term.Do(ctx, op, nil)
+		_, _ = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpUnlink, Path: "/u2/f"})
+		fresh = open(t, ch, "/u2/f")
+		_ = fresh.Write(ctx, 0, []byte("public"))
+		_ = fresh.Flush(ctx)
+		return res, rerr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if um, ok := cache.GetMeta("/u2/f"); !ok || um.HasMode || um.SupersedesPendingGen != 0 {
+		t.Fatalf("unlinked+recreated /u2/f leaked deleted source state: %+v", um)
+	}
+	if err := fresh.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = fresh.Release(ctx)
+	if uNode, ok := backend.Node("/u2/f"); !ok || uNode.Mode&0o777 != 0o644 {
+		t.Fatalf("unlinked+recreated /u2/f remote mode = %+v, want 0644", uNode)
+	}
+	_ = oldU.Release(ctx)
+
+	cSup, _ := staging.NewWriteBackCache(t.TempDir())
+	_ = cSup.Put("/s1", []byte("a"), 1, staging.PendingOverwrite)
+	s1m, _ := cSup.GetMeta("/s1")
+	cSup.MarkSupersedesPendingGen("/s1", 7, s1m.Generation)
+	_ = cSup.Put("/s2", []byte("b"), 1, staging.PendingOverwrite)
+	s2Before, _ := cSup.GetMeta("/s2")
+	_ = cSup.RenamePendingIfDstNotNewer("/s1", "/s2")
+	if s2After, _ := cSup.GetMeta("/s2"); s2After.SupersedesPendingGen != 7 || s2After.Generation <= s2Before.Generation {
+		t.Fatalf("carrySup missed SupersedesPendingGen or Generation bump: before=%+v after=%+v", s2Before, s2After)
+	}
+
+	// 4. Read-only cache-dir mode migration failure persists terminal fence across restart.
+	_, _ = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpMkdir, Path: "/r1", Mode: 0o755})
+	roOld := open(t, ch, "/r1/f")
+	_ = roOld.Write(ctx, 0, []byte("OLD"))
+	_ = roOld.Flush(ctx)
+	_, _ = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/r1/f", HasMode: true, Mode: 0o750})
+	var roChild fs.Handle
+	_, _ = wCache.Do(ctx, &fs.Op{Kind: fs.OpRename, Path: "/r1", Path2: "/r2"}, func(ctx context.Context, op *fs.Op) (fs.Result, error) {
+		res, rerr := term.Do(ctx, op, nil)
+		roChild = open(t, ch, "/r2/f")
+		_ = roChild.Write(ctx, 0, []byte("NEW"))
+		_ = roChild.Flush(ctx)
+		_ = os.Chmod(filepath.Dir(cache.MetaFile("/r2/f")), 0o555)
+		return res, rerr
+	})
+	_ = os.Chmod(filepath.Dir(cache.MetaFile("/r2/f")), 0o755)
+	if os.Geteuid() != 0 {
+		disk, derr := staging.NewWriteBackCache(filepath.Dir(cache.MetaFile("/r2/f")))
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		restarted, rerr := New(Options{Policy: PolicyWriteBack, Client: wCache.opts.Client, WriteCache: disk})
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		defer func() { _ = restarted.Stop(ctx) }()
+		_ = restarted.Start(ctx)
+		_ = restarted.Drain(ctx)
+		if n, exists := backend.Node("/r2/f"); exists && string(n.Data) == "NEW" && n.Mode&0o777 != 0o750 {
+			t.Fatalf("restart uploaded /r2/f with wrong mode %04o", n.Mode&0o777)
+		}
+	}
+	_ = roChild.Release(ctx)
+	_ = roOld.Release(ctx)
 }

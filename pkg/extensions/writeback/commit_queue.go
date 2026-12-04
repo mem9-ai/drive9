@@ -3135,10 +3135,23 @@ func (cq *CommitQueue) onCommitSuccessWithAppliedModeGen(entry *CommitEntry, exp
 	// setPendingMetadataMode): prefer it over the entry's enqueue-time
 	// snapshot, which a newer chmod on an open handle (killpriv) has since
 	// superseded — applying the stale snapshot would clobber it (chmod/12).
+	checkEntryModeUnknown := func() error {
+		if cq.index != nil && entry.PendingIndexGen != 0 {
+			if meta, ok := cq.index.GetMeta(entry.Path); ok && meta != nil &&
+				meta.PutGen() == entry.PendingIndexGen && meta.ModeOutcomeUnknown {
+				return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, entry.Path,
+					errors.Join(staging.ErrPendingConflict, staging.ErrModeUpdateOutcomeUnknown))
+			}
+		}
+		return nil
+	}
 	var retiredGen uint64
 	applyPendingIndexModes := func() (bool, error) {
 		appliedAny := false
 		for {
+			if uerr := checkEntryModeUnknown(); uerr != nil {
+				return appliedAny, uerr
+			}
 			applyMode, applyHasMode, observedGen, observedModeGen := cq.modeStateForEntry(entry)
 			retiredGen = observedGen
 			needModeApply := false
@@ -3258,6 +3271,13 @@ func (cq *CommitQueue) onCommitSuccessWithAppliedModeGen(entry *CommitEntry, exp
 		if retireGen == 0 {
 			meta, ok := cq.index.GetMeta(entry.Path)
 			if !ok || meta == nil || meta.PutGen() != entry.PendingIndexGen {
+				break
+			}
+			if meta.ModeOutcomeUnknown {
+				return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, entry.Path,
+					errors.Join(staging.ErrPendingConflict, staging.ErrModeUpdateOutcomeUnknown))
+			}
+			if meta.Kind == staging.PendingConflict && meta.Generation != meta.PutGen() {
 				break
 			}
 			retireGen = meta.Generation
