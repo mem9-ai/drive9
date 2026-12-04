@@ -19,6 +19,11 @@ func pendingTerminalError(meta *WriteBackMeta) error {
 	return nil
 }
 
+// RestagedOverConflict reports whether this in-memory PendingIndex entry is a
+// live replacement Put that inherited PendingConflict purely as a crash guard.
+func (m *WriteBackMeta) RestagedOverConflict() bool {
+	return m != nil && m.restagedOverConflict
+}
 // IsTerminal reports whether m is fenced as a conflict or unknown mode outcome.
 func (m *WriteBackMeta) IsTerminal() bool {
 	return m != nil && (m.ModeOutcomeUnknown || m.Kind == PendingConflict)
@@ -143,7 +148,7 @@ func persistModeMeta(path string, previous, updated *WriteBackMeta, write func(s
 		return nil, fmt.Errorf("mode metadata sync (compensated): %w", err)
 	}
 	rollback.Kind = PendingConflict
-	rollback.MarkedConflict = true
+	rollback.restagedOverConflict = false
 	rollback.ModeOutcomeUnknown = true
 	fence, fenceEncodeErr := json.Marshal(&rollback)
 	var fenceErr error

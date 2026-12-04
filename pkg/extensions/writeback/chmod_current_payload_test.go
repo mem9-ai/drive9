@@ -761,4 +761,74 @@ func TestRenameWatchPendingChmodRevPostCommitFallbackAndUncontainedFence(t *test
 	if hop3Meta == nil || !hop3Meta.SupersededByQueueGen(hop1Gen, hop1Gen) || !hop3Meta.SupersededByQueueGen(hop2Gen, hop2Gen) {
 		t.Fatalf("multi-hop live-then-conflict lost intermediate PutGen (%d, %d): %+v", hop1Gen, hop2Gen, hop3Meta)
 	}
+
+	// 5. Late 0644 UpdateModeMeta on PendingNew writes post-mode JournalCommit and clears adoptedMode* via AppliedModeGen; PolicyWriteSync lazy O_TRUNC + fchmod publishes at Flush.
+	st644Dir := t.TempDir()
+	st644, err := staging.NewStaging(st644Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st644.Close)
+	w644, err := New(Options{Client: newTestClient(srv.URL), Policy: PolicyCloseSync, Staging: st644})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w644.Stop(ctx) })
+	_ = st644.Shadow.WriteFull("/wal-644", []byte("x"), 1)
+	g644, _ := st644.Pending.PutWithBaseRevAndMode("/wal-644", 1, staging.PendingNew, 0, 0o644, false)
+	w644.queue.RetainShadowForLanding("/wal-644", st644.Shadow.ActiveGeneration("/wal-644"))
+	var hAdopt644 *bufferingHandle
+	var once644 sync.Once
+	w644.queue.OnSuccess = func(*CommitEntry, int64) {
+		once644.Do(func() {
+			upd, _, _ := st644.Pending.UpdateModeMetaIfPutGeneration("/wal-644", g644, 0o644)
+			if upd != nil {
+				hAdopt644 = &bufferingHandle{w: w644, path: "/wal-644", flags: uint32(syscall.O_RDWR), landed: true, adoptedModeSource: pendingGenQueue, adoptedModePutGen: g644, adoptedModeGen: upd.ModeGeneration}
+				w644.track(hAdopt644)
+			}
+		})
+	}
+	if err := w644.queue.CommitNow(ctx, &CommitEntry{Path: "/wal-644", Kind: staging.PendingNew, Size: 1, ShadowGen: st644.Shadow.ActiveGeneration("/wal-644"), PendingIndexGen: g644, OriginPutGen: g644}); err != nil {
+		t.Fatalf("CommitNow /wal-644 failed: %v", err)
+	}
+	if hAdopt644 == nil || hAdopt644.adoptedModePutGen != 0 {
+		t.Fatalf("late 0644 PendingNew commit did not clear adoptedMode*: %+v", hAdopt644)
+	}
+	st644Rec, err := staging.NewStaging(st644Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st644Rec.Close)
+	_ = st644Rec.Pending.RecoverFromDisk()
+	if st644Rec.Pending.HasPending("/wal-644") {
+		t.Fatal("late 0644 PendingNew resurrected on WAL recovery")
+	}
+
+	backend.Seed("/ws-trunc", []byte("NONEMPTY"))
+	wSync, err := New(Options{Client: newTestClient(srv.URL), Policy: PolicyWriteSync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = wSync.Stop(ctx) })
+	termWS, err := core.New(wSync.opts.Client, core.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chWS, err := fs.NewChain(wSync, termWS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resWS, err := chWS.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/ws-trunc", Flags: uint32(syscall.O_WRONLY | syscall.O_TRUNC)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hWS := resWS.Handle
+	_, _ = chWS.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/ws-trunc", Handle: hWS, HasMode: true, Mode: 0o754})
+	if ferr := hWS.Flush(ctx); ferr != nil {
+		t.Fatalf("PolicyWriteSync O_TRUNC Flush failed: %v", ferr)
+	}
+	if nWS, ok := backend.Node("/ws-trunc"); !ok || len(nWS.Data) != 0 || nWS.Mode&0o777 != 0o754 {
+		t.Fatalf("PolicyWriteSync O_TRUNC+fchmod Flush did not publish empty 0754: %+v (ok=%v)", nWS, ok)
+	}
+	_ = hWS.Release(ctx)
 }

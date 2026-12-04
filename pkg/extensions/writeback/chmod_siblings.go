@@ -292,6 +292,8 @@ func (w *Writeback) propagateSiblingDeferredModeWithMeta(objGen uint64, modePath
 					sib.adoptedModeOriginGen = meta.OriginPutGen()
 					sib.adoptedModeGen = meta.ModeGeneration
 					sib.adoptedModeSource = metaSource
+				} else {
+					sib.adoptedModePutGen, sib.adoptedModeOriginGen, sib.adoptedModeGen, sib.adoptedModeSource = 0, 0, 0, pendingGenNone
 				}
 			} else if !sib.closed && (!clean || sameObj || sib.hasPendingMode) {
 				sib.modeSeq++

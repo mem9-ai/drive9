@@ -6175,7 +6175,7 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 	}
 	if h.w.opts.Policy == PolicyWriteSync || h.forceSync {
 		h.mu.Lock()
-		dirty, unlinked := h.dirty, h.unlinked
+		dirty, unlinked, truncPending := h.dirty, h.unlinked, h.trunc && h.buf == nil
 		isNew, landed, buffered := h.isNew, h.landed, h.buf != nil
 		reopenedNoCreat := h.reopenedNoCreat
 		curPath := h.path
@@ -6188,7 +6188,7 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 		// close-sync: close(2) returns with the name existing remotely.
 		emptyCreate := isNew && !landed && !buffered && !reopenedNoCreat &&
 			!h.w.hasPendingLocalState(curPath) && h.w.dirtyLiveWriterAtPath(curPath, h) == nil
-		if !dirty && !emptyCreate {
+		if !dirty && !truncPending && !emptyCreate {
 			return h.retryPostCommitMode(ctx, true, false) // already durable per Write
 		}
 		if !dirty {
@@ -6435,7 +6435,7 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 				h.mu.Unlock()
 				submitPathUnlock()
 				var syncErr error
-				if h.w.opts.Policy != PolicyWriteBack {
+				if h.w.opts.Policy != PolicyWriteBack || h.forceSync {
 					if _, err := h.settleSyncCacheUpload(ctx, submitPath, stagedSize, 0, true, nil); err != nil {
 						syncErr = err
 						if h.w.wbCache.HasMeta(submitPath) {
@@ -6461,7 +6461,7 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 	}
 	h.mu.Lock()
 	lazyWritebackTrunc := !unlinked && h.trunc && h.buf == nil && !h.landed && h.stagedHist == 0 &&
-		h.w.opts.Policy == PolicyWriteBack && h.w.uploader != nil && h.w.wbCache != nil
+		h.w.opts.Policy == PolicyWriteBack && !h.forceSync && h.w.uploader != nil && h.w.wbCache != nil
 	h.mu.Unlock()
 	if lazyWritebackTrunc {
 		if err := h.ensureBuffer(ctx); err != nil {
@@ -6838,10 +6838,10 @@ func (w *Writeback) acknowledgeUploadedCreateWithOrigin(path string, rev int64, 
 				matchGen(h.supersededQueueGen, generation, originGen) ||
 				matchGen(h.supersededQueueOriginGen, generation, originGen))
 		unmodifiedCreateMatch := wasNew && h.objGen != 0 && h.modeSeq == 0 && h.adoptedModePutGen == 0
+		if publishedMode && (adoptedCacheMatch || adoptedQueueMatch) {
+			h.adoptedModePutGen, h.adoptedModeOriginGen, h.adoptedModeGen, h.adoptedModeSource = 0, 0, 0, pendingGenNone
+		}
 		if publishedMode && !h.dirty && (!h.trunc || h.buf != nil) {
-			if adoptedCacheMatch || adoptedQueueMatch {
-				h.adoptedModePutGen, h.adoptedModeOriginGen, h.adoptedModeGen, h.adoptedModeSource = 0, 0, 0, pendingGenNone
-			}
 			if h.hasPendingMode && (adoptedCacheMatch || adoptedQueueMatch || stagedCacheMatch || stagedQueueMatch || unmodifiedCreateMatch) {
 				h.pendingMode, h.hasPendingMode = 0, false
 				h.noteSettledModeSeqLocked(h.modeSeq)

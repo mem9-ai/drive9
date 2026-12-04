@@ -3182,6 +3182,10 @@ func (cq *CommitQueue) onCommitSuccessWithAppliedModeGen(entry *CommitEntry, exp
 	if _, err := applyPendingIndexModes(); err != nil {
 		return err
 	}
+	preJournalGen := retiredGen
+	if preJournalGen == 0 {
+		preJournalGen = entry.PendingIndexGen
+	}
 
 	// Write durable commit record BEFORE cleaning up local state so that
 	// crash recovery never re-uploads an already committed entry.
@@ -3260,22 +3264,6 @@ func (cq *CommitQueue) onCommitSuccessWithAppliedModeGen(entry *CommitEntry, exp
 			_, _ = cq.index.MarkConflictIfPutGeneration(entry.Path, entry.PendingIndexGen)
 			return lerr
 		}
-		if lateApplied {
-			if cq.journal != nil {
-				if jerr := cq.journal.AppendSync(staging.JournalEntry{
-					Op:   staging.JournalCommit,
-					Path: entry.Path,
-				}); jerr != nil {
-					markerErr = jerr
-					safeLogPrintf("commit queue: post-mode journal commit marker not durable for %s: %v (continuing cleanup)", entry.Path, jerr)
-				}
-			}
-			entry.AppliedModeGen = appliedModeGen
-			entry.PublishedMode = true
-			if cq.OnModeApplied != nil {
-				cq.OnModeApplied(entry, committedRev)
-			}
-		}
 		retireGen := retiredGen
 		if retireGen == 0 {
 			meta, ok := cq.index.GetMeta(entry.Path)
@@ -3286,10 +3274,30 @@ func (cq *CommitQueue) onCommitSuccessWithAppliedModeGen(entry *CommitEntry, exp
 				return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, entry.Path,
 					errors.Join(staging.ErrPendingConflict, staging.ErrModeUpdateOutcomeUnknown))
 			}
-			if meta.MarkedConflict || (meta.Kind == staging.PendingConflict && meta.Generation != meta.PutGen()) {
+			if meta.Kind == staging.PendingConflict && !meta.RestagedOverConflict() {
 				break
 			}
 			retireGen = meta.Generation
+		}
+		if lateApplied || (preJournalGen != 0 && retireGen > preJournalGen) {
+			if cq.journal != nil {
+				if jerr := cq.journal.AppendSync(staging.JournalEntry{
+					Op:   staging.JournalCommit,
+					Path: entry.Path,
+				}); jerr != nil {
+					markerErr = jerr
+					safeLogPrintf("commit queue: post-mode journal commit marker not durable for %s: %v (continuing cleanup)", entry.Path, jerr)
+				} else {
+					preJournalGen = retireGen
+				}
+			}
+		}
+		if lateApplied || appliedModeGen > entry.AppliedModeGen {
+			entry.AppliedModeGen = appliedModeGen
+			entry.PublishedMode = true
+			if cq.OnModeApplied != nil {
+				cq.OnModeApplied(entry, committedRev)
+			}
 		}
 		if markerErr != nil {
 			fenceShadowGen := entry.ShadowGen

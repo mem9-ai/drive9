@@ -90,6 +90,7 @@ type WriteBackCache struct {
 	// have not yet been covered by SyncPending.
 	unsynced              map[string]uint64
 	unsyncedFences        map[string]uint64
+	pendingMetaRemovals   map[string]struct{}
 	pendingIntentRemovals map[string]renameIntentRecord
 	removedGen            map[string]uint64
 	activeRenameWatches   int
@@ -166,9 +167,9 @@ type WriteBackMeta struct {
 	// ModeOutcomeUnknown fences only this payload after mode WAL publication
 	// and compensation both fail. Ordinary conflict/rename witnesses leave it
 	// false; a newly installed payload starts without the fence.
-	ModeOutcomeUnknown bool `json:"mode_outcome_unknown,omitempty"`
-	MarkedConflict     bool `json:"marked_conflict,omitempty"`
-	UncontainedFence   bool `json:"uncontained_fence,omitempty"`
+	ModeOutcomeUnknown   bool `json:"mode_outcome_unknown,omitempty"`
+	UncontainedFence     bool `json:"uncontained_fence,omitempty"`
+	restagedOverConflict bool
 	SnapshotID         string `json:"-"`
 	ParentSnapshotID   string `json:"-"`
 	// SupersedesPendingGen records the pending-index generation this image
@@ -259,6 +260,7 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 		metas:                 make(map[string]*WriteBackMeta),
 		unsynced:              make(map[string]uint64),
 		unsyncedFences:        make(map[string]uint64),
+		pendingMetaRemovals:   make(map[string]struct{}),
 		pendingIntentRemovals: make(map[string]renameIntentRecord),
 		removedGen:            make(map[string]uint64),
 		data:         make(map[string][]byte),
@@ -274,7 +276,11 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 	// never be mistaken for the generation that was lost.
 	c.loadViewLossFromDisk()
 	// Populate in-memory index from disk (crash recovery).
-	entries, _ := os.ReadDir(dir)
+	entries, readDirErr := os.ReadDir(dir)
+	if readDirErr != nil {
+		c.lostDirUnreadable = true
+	}
+	unreadableOrInvalidMeta := readDirErr != nil
 	var maxGen uint64
 	for _, e := range entries {
 		name := e.Name()
@@ -283,14 +289,20 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				unreadableOrInvalidMeta = true
+				c.markLostUnknownLocked(strings.TrimSuffix(name, ".meta"))
+			}
 			continue
 		}
 		var meta WriteBackMeta
 		if err := json.Unmarshal(raw, &meta); err != nil {
+			unreadableOrInvalidMeta = true
 			c.pruneScannedEntry(name)
 			continue
 		}
 		if !c.validateScannedMeta(name, &meta) {
+			unreadableOrInvalidMeta = true
 			c.pruneScannedEntry(name)
 			continue
 		}
@@ -305,7 +317,7 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 	if maxGen > c.nextGen.Load() {
 		c.nextGen.Store(maxGen)
 	}
-	c.recoverRenameIntents(entries)
+	c.recoverRenameIntents(entries, unreadableOrInvalidMeta)
 	c.durableGen.Store(c.nextGen.Load())
 	return c, nil
 }
@@ -458,6 +470,7 @@ func (c *WriteBackCache) setMetaLocked(remotePath string, meta *WriteBackMeta) {
 		}
 	}
 	c.metas[remotePath] = meta
+	delete(c.pendingMetaRemovals, remotePath)
 	c.totalBytes += meta.Size
 }
 
@@ -1381,7 +1394,7 @@ func (c *WriteBackCache) tryFlushUnsyncedFencesExcept(skipPath string) {
 		return
 	}
 	c.mu.Lock()
-	if len(c.unsyncedFences) == 0 {
+	if len(c.unsyncedFences) == 0 && len(c.pendingMetaRemovals) == 0 {
 		hasPendingIntents := len(c.pendingIntentRemovals) > 0
 		c.mu.Unlock()
 		if hasPendingIntents {
@@ -1417,6 +1430,7 @@ func (c *WriteBackCache) tryFlushUnsyncedFencesExcept(skipPath string) {
 		}
 		c.mu.Unlock()
 	}
+	c.tryFlushPendingMetaRemovals(skipPath)
 	c.tryCleanupResolvedIntents()
 }
 
@@ -1428,7 +1442,7 @@ func (c *WriteBackCache) FlushUnsyncedFences() error {
 		return nil
 	}
 	c.mu.Lock()
-	if len(c.unsyncedFences) == 0 {
+	if len(c.unsyncedFences) == 0 && len(c.pendingMetaRemovals) == 0 {
 		hasPendingIntents := len(c.pendingIntentRemovals) > 0
 		c.mu.Unlock()
 		if hasPendingIntents {
@@ -1450,6 +1464,9 @@ func (c *WriteBackCache) FlushUnsyncedFences() error {
 		if err != nil {
 			joined = errors.Join(joined, err)
 		}
+	}
+	if rerr := c.flushPendingMetaRemovals(); rerr != nil {
+		joined = errors.Join(joined, rerr)
 	}
 	c.tryCleanupResolvedIntents()
 	return joined
@@ -1486,7 +1503,7 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 	var mergeDstAncestors []uint64
 	if keepNewerDst {
 		if dst, hasDst := c.metas[newPath]; hasDst && dst != nil && dst.PutGen() > meta.PutGen() {
-			uncontainedTerminal := meta.ModeOutcomeUnknown ||
+			uncontainedTerminal := meta.ModeOutcomeUnknown || meta.UncontainedFence ||
 				(meta.Kind == PendingConflict &&
 					!hasCacheAncestorGen(dst.CacheAncestorGens, meta.PutGen()) &&
 					!hasCacheAncestorGen(dst.CacheAncestorGens, meta.OriginPutGen()))
@@ -1508,9 +1525,9 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 					}
 				}
 				if curDst, ok := c.metas[newPath]; ok && curDst != nil && curDst.PutGen() == dst.PutGen() {
-					prevDst := cloneWriteBackMeta(curDst)
+					prevDstPutGen := curDst.PutGen()
 					fencedDst := cloneWriteBackMeta(curDst)
-					fencedDst.PutGeneration = curDst.PutGen()
+					fencedDst.PutGeneration = prevDstPutGen
 					fencedDst.Kind = PendingConflict
 					fencedDst.UncontainedFence = true
 					fencedDst.ModeOutcomeUnknown = curDst.ModeOutcomeUnknown || meta.ModeOutcomeUnknown
@@ -1520,19 +1537,9 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 					fencedDst.Generation = c.nextGen.Add(1)
 					dstMetaPath := c.MetaFile(newPath)
 					c.mu.Unlock()
-					installed, perr := persistModeMeta(dstMetaPath, &prevDst, &fencedDst, atomicWrite)
-					var dstFenceErr error
-					if perr != nil {
-						dstFenceErr = persistTerminalFenceMeta(dstMetaPath, &fencedDst)
-					}
+					dstFenceErr := persistTerminalFenceMeta(dstMetaPath, &fencedDst)
 					c.mu.Lock()
-					if installed != nil {
-						fencedDst = *installed
-						fencedDst.Kind = PendingConflict
-						fencedDst.UncontainedFence = true
-						fencedDst.ModeOutcomeUnknown = fencedDst.ModeOutcomeUnknown || meta.ModeOutcomeUnknown
-					}
-					if latestDst, ok := c.metas[newPath]; ok && latestDst != nil && latestDst.PutGen() == prevDst.PutGen() {
+					if latestDst, ok := c.metas[newPath]; ok && latestDst != nil && latestDst.PutGen() == prevDstPutGen {
 						c.setMetaLocked(newPath, &fencedDst)
 						if dstFenceErr != nil {
 							c.unsyncedFences[newPath] = fencedDst.PutGen()
@@ -1626,8 +1633,15 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 				c.deleteMetaLocked(oldPath)
 				c.deleteDataLocked(oldPath)
 				c.mu.Unlock()
-				_ = os.Remove(oldMeta)
+				rmOldErr := os.Remove(oldMeta)
 				_ = os.Remove(c.DatFile(oldPath))
+				if rmOldErr != nil && !errors.Is(rmOldErr, os.ErrNotExist) {
+					c.mu.Lock()
+					if _, exists := c.metas[oldPath]; !exists {
+						c.pendingMetaRemovals[oldPath] = struct{}{}
+					}
+					c.mu.Unlock()
+				}
 				return false
 			}
 		}
@@ -1646,7 +1660,15 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 	}
 	kind := meta.Kind
 	srcGen := meta.Generation
+	srcPutGen := meta.PutGen()
 	c.mu.Unlock()
+
+	fenceDescendantFailure := func() {
+		if !descendantRename {
+			return
+		}
+		c.fenceFailedDescendantMove(oldPath, newPath, srcPutGen)
+	}
 
 	if kind == PendingChmod {
 		// A chmod-only record has no .dat by design: moving "the payload" would
@@ -1669,6 +1691,8 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 			c.mu.Unlock()
 			c.clearViewLossLocked(oldPath, ^uint64(0))
 			c.reportViewLoss(newPath, srcGen, os.ErrNotExist)
+		} else {
+			fenceDescendantFailure()
 		}
 		return false
 	}
@@ -1690,6 +1714,7 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 		if kind != PendingChmod {
 			_ = os.Rename(newDat, c.DatFile(oldPath))
 		}
+		fenceDescendantFailure()
 		return false
 	}
 	if err := atomicWrite(c.MetaFile(newPath), metaBytes); err != nil {
@@ -1697,6 +1722,7 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 		if kind != PendingChmod {
 			_ = os.Rename(newDat, c.DatFile(oldPath))
 		}
+		fenceDescendantFailure()
 		return false
 	}
 
@@ -1707,9 +1733,12 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 	}
 
 	// Remove old meta and update index.
-	_ = os.Remove(oldMeta)
+	rmOldErr := os.Remove(oldMeta)
 	c.mu.Lock()
 	c.deleteMetaLocked(oldPath)
+	if rmOldErr != nil && !errors.Is(rmOldErr, os.ErrNotExist) {
+		c.pendingMetaRemovals[oldPath] = struct{}{}
+	}
 	cp := updated
 	c.setMetaLocked(newPath, &cp)
 	// The destination's in-memory payload belongs to the incarnation this move
@@ -1864,6 +1893,13 @@ func (c *WriteBackCache) ListPending() []PendingEntry {
 				continue
 			}
 			if _, ok := c.metas[meta.Path]; !ok {
+				if _, pendingRm := c.pendingMetaRemovals[meta.Path]; pendingRm {
+					if rerr := os.Remove(metaPath); rerr == nil || errors.Is(rerr, os.ErrNotExist) {
+						_ = os.Remove(c.DatFile(meta.Path))
+						delete(c.pendingMetaRemovals, meta.Path)
+					}
+					continue
+				}
 				cp := meta
 				c.setMetaLocked(meta.Path, &cp)
 				c.advanceNextGen(meta.Generation)
@@ -1950,6 +1986,13 @@ func (c *WriteBackCache) ListPendingMetas() []WriteBackMeta {
 				continue
 			}
 			if _, ok := c.metas[meta.Path]; !ok {
+				if _, pendingRm := c.pendingMetaRemovals[meta.Path]; pendingRm {
+					if rerr := os.Remove(metaPath); rerr == nil || errors.Is(rerr, os.ErrNotExist) {
+						_ = os.Remove(c.DatFile(meta.Path))
+						delete(c.pendingMetaRemovals, meta.Path)
+					}
+					continue
+				}
 				cp := meta
 				c.setMetaLocked(meta.Path, &cp)
 				c.advanceNextGen(meta.Generation)

@@ -108,7 +108,7 @@ func (cq *CommitQueue) discardLandedAncestor(ctx context.Context, entry *CommitE
 	}
 	if cq.index != nil {
 		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta != nil &&
-			(meta.ModeOutcomeUnknown || meta.MarkedConflict) {
+			(meta.ModeOutcomeUnknown || (meta.Kind == staging.PendingConflict && !meta.RestagedOverConflict())) {
 			return false
 		}
 	}
@@ -126,7 +126,7 @@ func (cq *CommitQueue) discardLandedAncestor(ctx context.Context, entry *CommitE
 	}
 	if cq.index != nil {
 		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta != nil &&
-			(meta.ModeOutcomeUnknown || meta.MarkedConflict ||
+			(meta.ModeOutcomeUnknown || (meta.Kind == staging.PendingConflict && !meta.RestagedOverConflict()) ||
 				((entry.PendingIndexGen == 0 || meta.PutGen() == entry.PendingIndexGen) && shouldApplyRemoteMode(entry.Kind, meta.HasMode, meta.Mode))) {
 			return false
 		}
