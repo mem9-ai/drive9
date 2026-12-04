@@ -433,6 +433,7 @@ func (idx *PendingIndex) RenamePending(oldPath, newPath string) bool {
 	if newMeta.OriginPutGeneration == 0 {
 		newMeta.OriginPutGeneration = meta.OriginPutGen()
 	}
+	recordConflictTransferAncestry(&newMeta, meta)
 	newMeta.Path = newPath
 	newMeta.Generation = gen
 	newMeta.PutGeneration = gen
@@ -593,6 +594,7 @@ func (idx *PendingIndex) prepareConflictTransferLocked(oldPath, newPath string, 
 	if clone.OriginPutGeneration == 0 {
 		clone.OriginPutGeneration = src.OriginPutGen()
 	}
+	recordConflictTransferAncestry(&clone, src)
 	clone.Path = newPath
 	clone.Generation = gen
 	clone.PutGeneration = gen
@@ -1237,6 +1239,7 @@ func (idx *PendingIndex) PrepareRename(oldPath, newPath string) (*WriteBackMeta,
 	if newMeta.OriginPutGeneration == 0 {
 		newMeta.OriginPutGeneration = meta.OriginPutGen()
 	}
+	recordConflictTransferAncestry(&newMeta, meta)
 	newMeta.Path = newPath
 	newMeta.Generation = gen
 	newMeta.PutGeneration = gen
@@ -1371,17 +1374,24 @@ var ErrModeUpdateOutcomeUnknown = errors.New("pending mode update outcome unknow
 // UpdateMode updates the pending mode metadata for an existing entry.
 // Terminal conflicts return ErrPendingConflict without changing the record.
 func (idx *PendingIndex) UpdateMode(remotePath string, mode uint32) error {
-	_, err := idx.updateMode(remotePath, mode, nil)
+	_, _, err := idx.updateMode(remotePath, mode, nil)
 	return err
 }
 
 // UpdateModeIfPutGeneration journals mode only onto the named live payload.
 // A missing, replaced or conflicted payload returns false without changing it.
 func (idx *PendingIndex) UpdateModeIfPutGeneration(remotePath string, putGen uint64, mode uint32) (bool, error) {
+	_, ok, err := idx.updateMode(remotePath, mode, &putGen)
+	return ok, err
+}
+
+// UpdateModeMetaIfPutGeneration journals mode onto the named live payload and
+// returns a cloned snapshot of the updated metadata (with its minted ModeGeneration).
+func (idx *PendingIndex) UpdateModeMetaIfPutGeneration(remotePath string, putGen uint64, mode uint32) (*WriteBackMeta, bool, error) {
 	return idx.updateMode(remotePath, mode, &putGen)
 }
 
-func (idx *PendingIndex) updateMode(remotePath string, mode uint32, putGen *uint64) (bool, error) {
+func (idx *PendingIndex) updateMode(remotePath string, mode uint32, putGen *uint64) (*WriteBackMeta, bool, error) {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
@@ -1394,13 +1404,13 @@ func (idx *PendingIndex) updateMode(remotePath string, mode uint32, putGen *uint
 	}
 	idx.mu.RUnlock()
 	if !ok || (putGen != nil && meta.PutGen() != *putGen) {
-		return false, nil
+		return nil, false, nil
 	}
 	if err := pendingTerminalError(meta); err != nil {
 		if putGen != nil {
-			return false, nil
+			return nil, false, nil
 		}
-		return false, err
+		return nil, false, err
 	}
 	updated := cloneWriteBackMeta(meta)
 	updated.PutGeneration = meta.PutGen()
@@ -1413,14 +1423,14 @@ func (idx *PendingIndex) updateMode(remotePath string, mode uint32, putGen *uint
 
 	metaBytes, err := json.Marshal(&updated)
 	if err != nil {
-		return false, fmt.Errorf("pending index marshal mode: %w", err)
+		return nil, false, fmt.Errorf("pending index marshal mode: %w", err)
 	}
 	if idx.journal != nil {
 		if err := idx.journal.Append(JournalEntry{Op: JournalPendingMeta, Path: remotePath, Meta: metaBytes}); err != nil {
-			return false, fmt.Errorf("pending index journal mode: %w", err)
+			return nil, false, fmt.Errorf("pending index journal mode: %w", err)
 		}
 		if err := idx.journal.FsyncShared(); err != nil {
-			return false, idx.compensateModeSyncFailureLocked(meta, &updated, err)
+			return nil, false, idx.compensateModeSyncFailureLocked(meta, &updated, err)
 		}
 	} else {
 		metaPath := filepath.Join(idx.dir, HashPath(remotePath)+".meta")
@@ -1431,14 +1441,15 @@ func (idx *PendingIndex) updateMode(remotePath string, mode uint32, putGen *uint
 				idx.items[remotePath] = installed
 				idx.mu.Unlock()
 			}
-			return false, fmt.Errorf("pending index update mode: %w", err)
+			return nil, false, fmt.Errorf("pending index update mode: %w", err)
 		}
 	}
 	cp := updated
 	idx.mu.Lock()
 	idx.items[remotePath] = &cp
 	idx.mu.Unlock()
-	return true, nil
+	out := updated
+	return &out, true, nil
 }
 
 // compensateModeSyncFailureLocked runs under the path lock; WAL I/O never holds idx.mu. A full

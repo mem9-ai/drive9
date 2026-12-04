@@ -70,6 +70,7 @@ type CommitEntry struct {
 	// different number space and reject a content generation outright.
 	ShadowGen       staging.ContentGen
 	PendingIndexGen uint64
+	OriginPutGen    uint64
 	WriteBackGen    uint64
 	// DurableWatermarkRev is the newest revision that Dat9FS knows was already
 	// made durable (for example by a strict fsync). Entries whose payload was
@@ -212,6 +213,10 @@ type CommitQueue struct {
 	// OnUploaded is called at the data-commit boundary before fallible mode,
 	// journal, or cleanup bookkeeping.
 	OnUploaded CommitSuccessFunc
+
+	// OnModeApplied is called when a late mode journaled onto entry.PendingIndexGen
+	// after OnSuccess is applied before the PendingIndex entry is retired.
+	OnModeApplied CommitSuccessFunc
 
 	// OnCleanup is called after local commit state has been removed.
 	OnCleanup CommitCleanupFunc
@@ -1750,6 +1755,7 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 		PayloadBaseRev:    meta.BaseRev,
 		PayloadBaseRevSet: true,
 		PendingIndexGen:   meta.PutGen(),
+		OriginPutGen:      meta.OriginPutGen(),
 	}
 	if cq.shadows != nil {
 		entry.ShadowGen = shadowGen
@@ -3129,30 +3135,39 @@ func (cq *CommitQueue) onCommitSuccessWithAppliedModeGen(entry *CommitEntry, exp
 	// setPendingMetadataMode): prefer it over the entry's enqueue-time
 	// snapshot, which a newer chmod on an open handle (killpriv) has since
 	// superseded — applying the stale snapshot would clobber it (chmod/12).
-	for {
-		applyMode, applyHasMode, _, observedModeGen := cq.modeStateForEntry(entry)
-		needModeApply := false
-		if !remoteModeAlreadyApplied {
-			needModeApply = shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode)
-			if !needModeApply && entry.Kind == staging.PendingNew && applyHasMode && observedModeGen > appliedModeGen {
+	var retiredGen uint64
+	applyPendingIndexModes := func() (bool, error) {
+		appliedAny := false
+		for {
+			applyMode, applyHasMode, observedGen, observedModeGen := cq.modeStateForEntry(entry)
+			retiredGen = observedGen
+			needModeApply := false
+			if !remoteModeAlreadyApplied {
+				needModeApply = shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode)
+				if !needModeApply && entry.Kind == staging.PendingNew && applyHasMode && observedModeGen > appliedModeGen {
+					appliedModeGen = observedModeGen
+				}
+			} else if applyHasMode && observedModeGen > appliedModeGen {
+				needModeApply = true
+			}
+			if !needModeApply {
+				return appliedAny, nil
+			}
+			if err := cq.applyRemoteEntryMode(entry, applyMode); err != nil {
+				return appliedAny, err
+			}
+			appliedAny = true
+			remoteModeAlreadyApplied = true
+			if observedModeGen > appliedModeGen {
 				appliedModeGen = observedModeGen
 			}
-		} else if applyHasMode && observedModeGen > appliedModeGen {
-			needModeApply = true
+			if observedModeGen == 0 {
+				return appliedAny, nil
+			}
 		}
-		if !needModeApply {
-			break
-		}
-		if err := cq.applyRemoteEntryMode(entry, applyMode); err != nil {
-			return err
-		}
-		remoteModeAlreadyApplied = true
-		if observedModeGen > appliedModeGen {
-			appliedModeGen = observedModeGen
-		}
-		if observedModeGen == 0 {
-			break
-		}
+	}
+	if _, err := applyPendingIndexModes(); err != nil {
+		return err
 	}
 
 	// Write durable commit record BEFORE cleaning up local state so that
@@ -3226,38 +3241,45 @@ func (cq *CommitQueue) onCommitSuccessWithAppliedModeGen(entry *CommitEntry, exp
 			}
 		}
 	}
-	keepPending := false
-	if markerErr != nil && cq.index != nil && entry.PendingIndexGen != 0 {
-		// The marker is not durable and the local image survived the cleanup:
-		// record a landed replay fence. The fence is a separate durable record,
-		// so the pending entry is retired (readers see the path as clean) while
-		// recovery still refuses to re-upload the landed image from the
-		// surviving shadow. Generation-scoped on both sides: a newer staging
-		// that already replaced this one is never suppressed by it.
-		// Fence whenever the marker is not durable, even when the removal
-		// reported "not removed": a concurrent shadow write may have replaced
-		// the generation, and an unfenced WAL frame beside a live shadow is
-		// exactly what recovery must not resurrect. No-op if a newer Put
-		// already advanced the generation.
-		fenceShadowGen := entry.ShadowGen
-		if !retained && !removalFailed {
-			// The shadow is durably gone, so settle has nothing to remove.
-			fenceShadowGen = 0
+	for cq.index != nil && entry.PendingIndexGen != 0 {
+		lateApplied, lerr := applyPendingIndexModes()
+		if lerr != nil {
+			_, _ = cq.index.MarkConflictIfPutGeneration(entry.Path, entry.PendingIndexGen)
+			return lerr
 		}
-		marked, err := cq.index.MarkCommittedIfPutGeneration(entry.Path, entry.PendingIndexGen, fenceShadowGen)
-		switch {
-		case err != nil:
-			// No durable fence was established, so the pending entry must not be
-			// deleted while its shadow can still replay: keep it for retry.
-			keepPending = true
-			safeLogPrintf("commit queue: replay fence for %s failed: %v (pending entry kept)", entry.Path, err)
-		case marked:
-			safeLogPrintf("commit queue: shadow survived the cleanup for %s after a non-durable commit marker; replay fenced as committed", entry.Path)
+		if lateApplied {
+			entry.AppliedModeGen = appliedModeGen
+			entry.PublishedMode = true
+			if cq.OnModeApplied != nil {
+				cq.OnModeApplied(entry, committedRev)
+			}
 		}
-	}
-	if cq.index != nil && !keepPending {
-		if entry.PendingIndexGen != 0 {
-			cq.index.RemoveIfPutGeneration(entry.Path, entry.PendingIndexGen)
+		retireGen := retiredGen
+		if retireGen == 0 {
+			meta, ok := cq.index.GetMeta(entry.Path)
+			if !ok || meta == nil || meta.PutGen() != entry.PendingIndexGen {
+				break
+			}
+			retireGen = meta.Generation
+		}
+		if markerErr != nil {
+			fenceShadowGen := entry.ShadowGen
+			if !retained && !removalFailed {
+				fenceShadowGen = 0
+			}
+			marked, err := cq.index.MarkCommittedIfGeneration(entry.Path, retireGen, fenceShadowGen)
+			if err != nil {
+				safeLogPrintf("commit queue: replay fence for %s failed: %v (pending entry kept)", entry.Path, err)
+				break
+			}
+			if marked {
+				safeLogPrintf("commit queue: shadow survived the cleanup for %s after a non-durable commit marker; replay fenced as committed", entry.Path)
+				break
+			}
+			continue
+		}
+		if cq.index.RemoveIfGeneration(entry.Path, retireGen) {
+			break
 		}
 	}
 	if cq.OnCleanup != nil {
@@ -4341,13 +4363,26 @@ func (cq *CommitQueue) ResolveSupersededConflict(path string, supersedeGen uint6
 	// superseded EITHER generation recovered that image — most importantly
 	// the source one every retained handle and pre-staged cache snapshot
 	// recorded before the move.
-	if meta.PutGen() > supersedeGen && (meta.SupersedesPendingGen == 0 || meta.SupersedesPendingGen > supersedeGen) {
+	if !meta.SupersededByQueueGen(supersedeGen, 0) {
 		return
 	}
 	if !cq.index.RemoveIfPutGeneration(path, meta.PutGen()) {
 		return
 	}
 	safeLogPrintf("commit queue: resolved conflict marker for %s superseded by a landed image (gen %d <= %d)", path, meta.PutGen(), supersedeGen)
+}
+
+func (cq *CommitQueue) InMemoryTerminalFailureAfterSeq(path string, settledDataSeq uint64) error {
+	if cq == nil {
+		return nil
+	}
+	cq.mu.Lock()
+	failure, ok := cq.terminalFailures[path]
+	cq.mu.Unlock()
+	if ok && (settledDataSeq == 0 || failure.seq > settledDataSeq) {
+		return failure.err
+	}
+	return nil
 }
 
 // PathTerminalFailure returns the most recent terminal commit failure recorded

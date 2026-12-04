@@ -19,6 +19,103 @@ func pendingTerminalError(meta *WriteBackMeta) error {
 	return nil
 }
 
+// IsTerminal reports whether m is fenced as a conflict or unknown mode outcome.
+func (m *WriteBackMeta) IsTerminal() bool {
+	return m != nil && (m.ModeOutcomeUnknown || m.Kind == PendingConflict)
+}
+
+// HasPayload reports whether m is paired with staged payload bytes rather than
+// being a metadata-only chmod retry or a shadowless failure witness.
+func (m *WriteBackMeta) HasPayload() bool {
+	return m != nil && m.Kind != PendingChmod && !m.WitnessOnly
+}
+
+// HasLiveMode reports whether m carries an authoritative, non-terminal mode.
+func (m *WriteBackMeta) HasLiveMode() bool {
+	return m != nil && m.HasMode && !m.WitnessOnly && !m.ModeOutcomeUnknown
+}
+
+// PutGen returns the generation allocated when this payload incarnation was
+// installed at its current path, falling back to Generation for legacy rows.
+func (m *WriteBackMeta) PutGen() uint64 {
+	if m == nil {
+		return 0
+	}
+	if m.PutGeneration != 0 {
+		return m.PutGeneration
+	}
+	return m.Generation
+}
+
+// OriginPutGen returns the original pre-rename installation generation of this
+// payload, falling back to PutGen when never renamed.
+func (m *WriteBackMeta) OriginPutGen() uint64 {
+	if m == nil {
+		return 0
+	}
+	if m.OriginPutGeneration != 0 {
+		return m.OriginPutGeneration
+	}
+	return m.PutGen()
+}
+
+// MatchesPayloadGen reports whether gen matches either this entry's current
+// installation generation or its original pre-rename installation generation.
+func (m *WriteBackMeta) MatchesPayloadGen(gen uint64) bool {
+	return m != nil && gen != 0 && (m.PutGen() == gen || m.OriginPutGen() == gen)
+}
+
+// SupersededByQueueGen reports whether a pending-index entry is matched or
+// superseded by the caller's exact queue generation or origin generation.
+func (m *WriteBackMeta) SupersededByQueueGen(qGen, qOrigin uint64) bool {
+	if m == nil {
+		return false
+	}
+	if m.MatchesPayloadGen(qGen) || m.MatchesPayloadGen(qOrigin) {
+		return true
+	}
+	if m.Kind != PendingConflict {
+		return false
+	}
+	if m.SupersedesPendingGen != 0 &&
+		((qGen != 0 && m.SupersedesPendingGen == qGen) || (qOrigin != 0 && m.SupersedesPendingGen == qOrigin)) {
+		return true
+	}
+	for _, g := range m.ConflictAncestorGens {
+		if g != 0 && (g == qGen || g == qOrigin) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendUniqueGen(gens []uint64, vals ...uint64) []uint64 {
+	for _, v := range vals {
+		if v == 0 {
+			continue
+		}
+		dup := false
+		for _, g := range gens {
+			if g == v {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			gens = append(gens, v)
+		}
+	}
+	return gens
+}
+
+func recordConflictTransferAncestry(dst, src *WriteBackMeta) {
+	if dst == nil || src == nil || src.Kind != PendingConflict {
+		return
+	}
+	dst.ConflictAncestorGens = appendUniqueGen(dst.ConflictAncestorGens, src.ConflictAncestorGens...)
+	dst.ConflictAncestorGens = appendUniqueGen(dst.ConflictAncestorGens, src.OriginPutGen(), src.SupersedesPendingGen, src.PutGen())
+}
+
 var errMetaRenameUncertain = errors.New("metadata installed but directory sync failed")
 
 // persistModeMeta restores the previous image if the candidate was installed

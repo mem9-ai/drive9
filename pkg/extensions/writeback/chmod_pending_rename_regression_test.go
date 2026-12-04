@@ -688,15 +688,14 @@ func TestCoOpenModeRetirementAndStageUnknownOutcomeGuards(t *testing.T) {
 		w.track(hUnabsorbed)
 		w.track(hLazyTrunc)
 
-		w.acknowledgeObjGenStage(9, 77, false, 0, nil)
-		w.acknowledgeObjGenStage(9, 78, true, 78, nil)
+		w.acknowledgeObjGenStageWithMode(9, 77, pendingGenCache, false, 0, 0, false, true, nil)
+		w.acknowledgeObjGenStageWithMode(9, 78, pendingGenCache, true, 0o700, 78, false, true, nil)
 		if !hLazyTrunc.hasPendingMode || hLazyTrunc.pendingMode != 0o752 {
-			t.Fatalf("lazy O_TRUNC pendingMode wiped by acknowledgeObjGenStage: has=%v mode=%04o", hLazyTrunc.hasPendingMode, hLazyTrunc.pendingMode)
+			t.Fatalf("lazy O_TRUNC pendingMode wiped by acknowledgeObjGenStageWithMode: has=%v mode=%04o", hLazyTrunc.hasPendingMode, hLazyTrunc.pendingMode)
 		}
-		hUnabsorbed.mu.Lock()
-		hUnabsorbed.pendingMode, hUnabsorbed.hasPendingMode = 0o751, true
-		hUnabsorbed.adoptedModePutGen, hUnabsorbed.adoptedModeGen, hUnabsorbed.adoptedModeSource = 0, 0, pendingGenNone
-		hUnabsorbed.mu.Unlock()
+		if !hUnabsorbed.hasPendingMode || hUnabsorbed.pendingMode != 0o751 {
+			t.Fatalf("unabsorbed in-memory pendingMode wiped by acknowledgeObjGenStageWithMode: has=%v mode=%04o", hUnabsorbed.hasPendingMode, hUnabsorbed.pendingMode)
+		}
 		w.acknowledgeUploadedCreateWithMode("/f", 2, 79, pendingGenQueue, 0, true, 79)
 		if !hUnabsorbed.hasPendingMode || hUnabsorbed.pendingMode != 0o751 {
 			t.Fatalf("unabsorbed in-memory pendingMode wiped by acknowledgeUploadedCreate: has=%v mode=%04o", hUnabsorbed.hasPendingMode, hUnabsorbed.pendingMode)
@@ -766,11 +765,11 @@ func TestCoOpenModeRetirementAndStageUnknownOutcomeGuards(t *testing.T) {
 		}
 		defer func() { _ = w.Stop(ctx) }()
 
-		// RenamePendingIfDstNotNewer preserves a strictly newer destination PutGen.
+		// RenamePendingIfDstNotNewer preserves a strictly newer data destination PutGen.
 		if err := cache.PutWithBaseRevAndMode("/src", []byte("old"), 3, staging.PendingOverwrite, 1, 0o600, true); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := cache.InstallPendingChmod("/dst", 3, 0o755, 0); err != nil {
+		if err := cache.PutWithBaseRevAndMode("/dst", []byte("newer"), 5, staging.PendingOverwrite, 2, 0o755, true); err != nil {
 			t.Fatal(err)
 		}
 		if cache.RenamePendingIfDstNotNewer("/src", "/dst") {
@@ -779,7 +778,7 @@ func TestCoOpenModeRetirementAndStageUnknownOutcomeGuards(t *testing.T) {
 		if cache.HasMeta("/src") {
 			t.Fatal("expected superseded /src retired")
 		}
-		if dm, ok := cache.GetMeta("/dst"); !ok || dm.Kind != staging.PendingChmod || dm.Mode != 0o755 {
+		if dm, ok := cache.GetMeta("/dst"); !ok || dm.Kind != staging.PendingOverwrite || dm.Mode != 0o755 {
 			t.Fatalf("/dst clobbered: %+v (ok=%v)", dm, ok)
 		}
 

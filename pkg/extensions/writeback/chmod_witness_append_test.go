@@ -77,8 +77,16 @@ func TestStageToWriteCachePreservesTerminalCacheWitness(t *testing.T) {
 			if err := bh.Write(context.Background(), 0, []byte("new-write")); err != nil {
 				t.Fatal(err)
 			}
-			_ = bh.Flush(context.Background())
-			_ = bh.Release(context.Background())
+			flushErr := bh.Flush(context.Background())
+			relErr := bh.Release(context.Background())
+			if unknownOutcome {
+				if !errors.Is(flushErr, staging.ErrModeUpdateOutcomeUnknown) || !errors.Is(relErr, staging.ErrModeUpdateOutcomeUnknown) {
+					t.Fatalf("ModeOutcomeUnknown did not fail closed with ErrModeUpdateOutcomeUnknown: flushErr=%v relErr=%v", flushErr, relErr)
+				}
+				if node, ok := backend.Node("/f"); !ok || string(node.Data) != "remote-base" {
+					t.Fatalf("ModeOutcomeUnknown leaked remote upload: node=%+v ok=%v", node, ok)
+				}
+			}
 
 			after, ok := cache.GetMeta("/f")
 			if !ok || after == nil || after.PutGen() != origPutGen {

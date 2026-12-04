@@ -179,6 +179,9 @@ type WriteBackMeta struct {
 	// entry before ack; this persisted chain still lets the successor prove
 	// the ancestry and rebase.
 	CacheAncestorGens []uint64 `json:"cache_ancestor_gens,omitempty"`
+	// ConflictAncestorGens retains exact pending-index generations across
+	// multi-hop conflict renames/transfers so supersession checks stay exact.
+	ConflictAncestorGens []uint64 `json:"conflict_ancestor_gens,omitempty"`
 	// DataCRC binds the .dat payload to this metadata record (CRC32 of
 	// the staged bytes), guarded by DataBound — zero is a LEGITIMATE
 	// checksum (an empty payload binds with CRC 0 and Size 0), so absence
@@ -440,28 +443,6 @@ func (c *WriteBackCache) setMetaLocked(remotePath string, meta *WriteBackMeta) {
 	}
 	c.metas[remotePath] = meta
 	c.totalBytes += meta.Size
-}
-
-// PutGen returns the generation allocated when this cached payload incarnation
-// was installed at its current path, falling back to Generation for legacy rows.
-func (m *WriteBackMeta) PutGen() uint64 {
-	if m == nil {
-		return 0
-	}
-	if m.PutGeneration != 0 {
-		return m.PutGeneration
-	}
-	return m.Generation
-}
-
-func (m *WriteBackMeta) OriginPutGen() uint64 {
-	if m == nil {
-		return 0
-	}
-	if m.OriginPutGeneration != 0 {
-		return m.OriginPutGeneration
-	}
-	return m.PutGen()
 }
 
 func (c *WriteBackCache) deleteMetaLocked(remotePath string) {
@@ -881,17 +862,24 @@ func (c *WriteBackCache) removeIfMatch(remotePath string, match func(*WriteBackM
 // Terminal conflicts return ErrPendingConflict without changing the record.
 // Acquires per-path lock to serialize .meta writes with concurrent Put.
 func (c *WriteBackCache) UpdateMode(remotePath string, mode uint32) error {
-	_, err := c.updateMode(remotePath, mode, nil)
+	_, _, err := c.updateMode(remotePath, mode, nil)
 	return err
 }
 
 // UpdateModeIfPutGeneration journals mode only onto the named live payload.
 // A missing, replaced or conflicted payload returns false without changing it.
 func (c *WriteBackCache) UpdateModeIfPutGeneration(remotePath string, putGen uint64, mode uint32) (bool, error) {
+	_, ok, err := c.updateMode(remotePath, mode, &putGen)
+	return ok, err
+}
+
+// UpdateModeMetaIfPutGeneration journals mode onto the named live payload and
+// returns a cloned snapshot of the updated metadata (with its minted ModeGeneration).
+func (c *WriteBackCache) UpdateModeMetaIfPutGeneration(remotePath string, putGen uint64, mode uint32) (*WriteBackMeta, bool, error) {
 	return c.updateMode(remotePath, mode, &putGen)
 }
 
-func (c *WriteBackCache) updateMode(remotePath string, mode uint32, putGen *uint64) (bool, error) {
+func (c *WriteBackCache) updateMode(remotePath string, mode uint32, putGen *uint64) (*WriteBackMeta, bool, error) {
 	pl := c.AcquirePathLock(remotePath)
 	defer c.ReleasePathLock(remotePath, pl)
 
@@ -899,14 +887,14 @@ func (c *WriteBackCache) updateMode(remotePath string, mode uint32, putGen *uint
 	meta, ok := c.metas[remotePath]
 	if !ok || (putGen != nil && meta.PutGen() != *putGen) {
 		c.mu.Unlock()
-		return false, nil
+		return nil, false, nil
 	}
 	if err := pendingTerminalError(meta); err != nil {
 		c.mu.Unlock()
 		if putGen != nil {
-			return false, nil
+			return nil, false, nil
 		}
-		return false, err
+		return nil, false, err
 	}
 	previous := cloneWriteBackMeta(meta)
 	meta = &previous
@@ -926,10 +914,11 @@ func (c *WriteBackCache) updateMode(remotePath string, mode uint32, putGen *uint
 		c.mu.Unlock()
 	}
 	if err != nil {
-		return false, fmt.Errorf("writeback update mode meta: %w", err)
+		return nil, false, fmt.Errorf("writeback update mode meta: %w", err)
 	}
 
-	return true, nil
+	out := cloneWriteBackMeta(installed)
+	return &out, true, nil
 }
 
 // RebaseBaseRevIfGeneration advances a staged entry's CAS base to baseRev
@@ -1294,14 +1283,21 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 		c.mu.Unlock()
 		return false
 	}
+	var mergeDstMode bool
+	var dstMode uint32
+	var dstModeGen uint64
+	var dstSupersedes uint64
 	if keepNewerDst {
 		if dst, hasDst := c.metas[newPath]; hasDst && dst != nil && dst.PutGen() > meta.PutGen() {
 			uncontainedTerminal := meta.ModeOutcomeUnknown ||
-				(meta.Kind == PendingConflict && !hasCacheAncestorGen(dst.CacheAncestorGens, meta.PutGen()))
+				(meta.Kind == PendingConflict &&
+					!hasCacheAncestorGen(dst.CacheAncestorGens, meta.PutGen()) &&
+					!hasCacheAncestorGen(dst.CacheAncestorGens, meta.OriginPutGen()))
 			if uncontainedTerminal {
+				srcPutGen := meta.PutGen()
 				if meta.Kind != PendingConflict {
 					preserved := cloneWriteBackMeta(meta)
-					preserved.PutGeneration = meta.PutGen()
+					preserved.PutGeneration = srcPutGen
 					preserved.Kind = PendingConflict
 					preserved.Generation = c.nextGen.Add(1)
 					c.mu.Unlock()
@@ -1309,45 +1305,113 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 						_ = atomicWrite(oldMeta, b)
 					}
 					c.mu.Lock()
-					if cur, ok := c.metas[oldPath]; ok && cur != nil && cur.PutGen() == preserved.PutGeneration {
+					if cur, ok := c.metas[oldPath]; ok && cur != nil && cur.PutGen() == srcPutGen {
 						c.setMetaLocked(oldPath, &preserved)
+					}
+				}
+				if curDst, ok := c.metas[newPath]; ok && curDst != nil && curDst.PutGen() == dst.PutGen() {
+					prevDst := cloneWriteBackMeta(curDst)
+					fencedDst := cloneWriteBackMeta(curDst)
+					fencedDst.PutGeneration = curDst.PutGen()
+					fencedDst.Kind = PendingConflict
+					fencedDst.ModeOutcomeUnknown = curDst.ModeOutcomeUnknown || meta.ModeOutcomeUnknown
+					if meta.SupersedesPendingGen > fencedDst.SupersedesPendingGen {
+						fencedDst.SupersedesPendingGen = meta.SupersedesPendingGen
+					}
+					fencedDst.Generation = c.nextGen.Add(1)
+					dstMetaPath := c.MetaFile(newPath)
+					c.mu.Unlock()
+					installed, _ := persistModeMeta(dstMetaPath, &prevDst, &fencedDst, atomicWrite)
+					c.mu.Lock()
+					if installed != nil {
+						fencedDst = *installed
+						fencedDst.Kind = PendingConflict
+						fencedDst.ModeOutcomeUnknown = fencedDst.ModeOutcomeUnknown || meta.ModeOutcomeUnknown
+					}
+					if latestDst, ok := c.metas[newPath]; ok && latestDst != nil && latestDst.PutGen() == prevDst.PutGen() {
+						c.setMetaLocked(newPath, &fencedDst)
 					}
 				}
 				c.mu.Unlock()
 				return false
 			}
-			if !dst.HasMode && !dst.WitnessOnly && !dst.ModeOutcomeUnknown && dst.Kind != PendingConflict &&
-				meta.HasMode && !meta.WitnessOnly {
-				prevDst := cloneWriteBackMeta(dst)
-				updatedDst := cloneWriteBackMeta(dst)
-				updatedDst.PutGeneration = dst.PutGen()
-				updatedDst.Mode = meta.Mode & posixPermissionModeMask
-				updatedDst.HasMode = true
-				updatedDst.Generation = c.nextGen.Add(1)
-				updatedDst.ModeGeneration = updatedDst.Generation
-				dstMetaPath := c.MetaFile(newPath)
-				c.mu.Unlock()
-				installed, perr := persistModeMeta(dstMetaPath, &prevDst, &updatedDst, atomicWrite)
-				c.mu.Lock()
-				if installed != nil {
-					if curDst, ok := c.metas[newPath]; ok && curDst != nil && curDst.PutGen() == updatedDst.PutGeneration {
-						c.setMetaLocked(newPath, installed)
+			if !dst.HasPayload() && meta.HasPayload() && !dst.IsTerminal() {
+				if dst.HasMode && (!meta.HasMode || dst.ModeGeneration > meta.ModeGeneration) {
+					mergeDstMode = true
+					dstMode = dst.Mode & posixPermissionModeMask
+					dstModeGen = dst.ModeGeneration
+				}
+				dstSupersedes = dst.SupersedesPendingGen
+			} else {
+				sameLineage := dst.Kind != PendingNew || meta.Kind == PendingNew ||
+					hasCacheAncestorGen(dst.CacheAncestorGens, meta.PutGen()) ||
+					hasCacheAncestorGen(dst.CacheAncestorGens, meta.OriginPutGen())
+				carryMode := sameLineage && !dst.HasMode && !dst.WitnessOnly && !dst.IsTerminal() && meta.HasLiveMode()
+				carrySup := !dst.WitnessOnly && !dst.IsTerminal() &&
+					meta.SupersedesPendingGen > dst.SupersedesPendingGen
+				if carryMode || carrySup {
+					prevDst := cloneWriteBackMeta(dst)
+					updatedDst := cloneWriteBackMeta(dst)
+					updatedDst.PutGeneration = dst.PutGen()
+					if carrySup {
+						updatedDst.SupersedesPendingGen = meta.SupersedesPendingGen
+					}
+					if carryMode {
+						updatedDst.Mode = meta.Mode & posixPermissionModeMask
+						updatedDst.HasMode = true
+						updatedDst.Generation = c.nextGen.Add(1)
+						updatedDst.ModeGeneration = updatedDst.Generation
+					}
+					dstMetaPath := c.MetaFile(newPath)
+					c.mu.Unlock()
+					installed, perr := persistModeMeta(dstMetaPath, &prevDst, &updatedDst, atomicWrite)
+					c.mu.Lock()
+					if perr != nil {
+						fenced := cloneWriteBackMeta(&prevDst)
+						fenced.PutGeneration = prevDst.PutGen()
+						fenced.Kind = PendingConflict
+						fenced.ModeOutcomeUnknown = true
+						fenced.Generation = c.nextGen.Add(1)
+						if installed != nil {
+							fenced = *installed
+						}
+						if curDst, ok := c.metas[newPath]; ok && curDst != nil && curDst.PutGen() == updatedDst.PutGeneration {
+							c.setMetaLocked(newPath, &fenced)
+						}
+						if curSrc, ok := c.metas[oldPath]; ok && curSrc != nil && curSrc.PutGen() == meta.PutGen() {
+							preservedSrc := cloneWriteBackMeta(curSrc)
+							preservedSrc.PutGeneration = curSrc.PutGen()
+							preservedSrc.Kind = PendingConflict
+							preservedSrc.Generation = c.nextGen.Add(1)
+							c.setMetaLocked(oldPath, &preservedSrc)
+						}
+						c.mu.Unlock()
+						return false
+					}
+					if installed != nil {
+						if curDst, ok := c.metas[newPath]; ok && curDst != nil && curDst.PutGen() == updatedDst.PutGeneration {
+							c.setMetaLocked(newPath, installed)
+						}
 					}
 				}
-				if perr != nil {
-					c.mu.Unlock()
-					return false
-				}
+				c.deleteMetaLocked(oldPath)
+				c.deleteDataLocked(oldPath)
+				c.mu.Unlock()
+				_ = os.Remove(oldMeta)
+				_ = os.Remove(c.DatFile(oldPath))
+				return false
 			}
-			c.deleteMetaLocked(oldPath)
-			c.deleteDataLocked(oldPath)
-			c.mu.Unlock()
-			_ = os.Remove(oldMeta)
-			_ = os.Remove(c.DatFile(oldPath))
-			return false
 		}
 	}
 	updated := cloneWriteBackMeta(meta)
+	if mergeDstMode {
+		updated.Mode = dstMode
+		updated.HasMode = true
+		updated.ModeGeneration = dstModeGen
+	}
+	if dstSupersedes > updated.SupersedesPendingGen {
+		updated.SupersedesPendingGen = dstSupersedes
+	}
 	kind := meta.Kind
 	srcGen := meta.Generation
 	c.mu.Unlock()
@@ -2123,6 +2187,7 @@ func cloneWriteBackMeta(meta *WriteBackMeta) WriteBackMeta {
 		cp.PutGeneration = cp.Generation
 	}
 	cp.CacheAncestorGens = append([]uint64(nil), meta.CacheAncestorGens...)
+	cp.ConflictAncestorGens = append([]uint64(nil), meta.ConflictAncestorGens...)
 	cp.liveAncestors = append([]string(nil), meta.liveAncestors...)
 	return cp
 }
