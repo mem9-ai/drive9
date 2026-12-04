@@ -88,10 +88,11 @@ type WriteBackCache struct {
 	totalBytes int64
 	// unsynced tracks entries written with wbSyncNone whose .dat/.meta files
 	// have not yet been covered by SyncPending.
-	unsynced            map[string]uint64
-	unsyncedFences      map[string]uint64
-	removedGen          map[string]uint64
-	activeRenameWatches int
+	unsynced              map[string]uint64
+	unsyncedFences        map[string]uint64
+	pendingIntentRemovals map[string]renameIntentRecord
+	removedGen            map[string]uint64
+	activeRenameWatches   int
 	// lostGens mirrors the durable view-loss markers (path -> lost generation),
 	// so the common barrier miss does not need a file read.
 	lostGens map[string]uint64
@@ -254,11 +255,12 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 		return nil, fmt.Errorf("writeback cache dir: %w", err)
 	}
 	c := &WriteBackCache{
-		dir:          dir,
-		metas:          make(map[string]*WriteBackMeta),
-		unsynced:       make(map[string]uint64),
-		unsyncedFences: make(map[string]uint64),
-		removedGen:     make(map[string]uint64),
+		dir:                   dir,
+		metas:                 make(map[string]*WriteBackMeta),
+		unsynced:              make(map[string]uint64),
+		unsyncedFences:        make(map[string]uint64),
+		pendingIntentRemovals: make(map[string]renameIntentRecord),
+		removedGen:            make(map[string]uint64),
 		data:         make(map[string][]byte),
 		dataOrder:    list.New(),
 		dataElems:    make(map[string]*list.Element),
@@ -303,7 +305,8 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 	if maxGen > c.nextGen.Load() {
 		c.nextGen.Store(maxGen)
 	}
-	c.durableGen.Store(maxGen)
+	c.recoverRenameIntents(entries)
+	c.durableGen.Store(c.nextGen.Load())
 	return c, nil
 }
 
@@ -1379,7 +1382,11 @@ func (c *WriteBackCache) tryFlushUnsyncedFencesExcept(skipPath string) {
 	}
 	c.mu.Lock()
 	if len(c.unsyncedFences) == 0 {
+		hasPendingIntents := len(c.pendingIntentRemovals) > 0
 		c.mu.Unlock()
+		if hasPendingIntents {
+			c.tryCleanupResolvedIntents()
+		}
 		return
 	}
 	paths := make([]string, 0, len(c.unsyncedFences))
@@ -1410,6 +1417,7 @@ func (c *WriteBackCache) tryFlushUnsyncedFencesExcept(skipPath string) {
 		}
 		c.mu.Unlock()
 	}
+	c.tryCleanupResolvedIntents()
 }
 
 // FlushUnsyncedFences retries persisting any terminal conflict/unknown fences
@@ -1421,7 +1429,11 @@ func (c *WriteBackCache) FlushUnsyncedFences() error {
 	}
 	c.mu.Lock()
 	if len(c.unsyncedFences) == 0 {
+		hasPendingIntents := len(c.pendingIntentRemovals) > 0
 		c.mu.Unlock()
+		if hasPendingIntents {
+			c.tryCleanupResolvedIntents()
+		}
 		return nil
 	}
 	paths := make([]string, 0, len(c.unsyncedFences))
@@ -1439,6 +1451,7 @@ func (c *WriteBackCache) FlushUnsyncedFences() error {
 			joined = errors.Join(joined, err)
 		}
 	}
+	c.tryCleanupResolvedIntents()
 	return joined
 }
 

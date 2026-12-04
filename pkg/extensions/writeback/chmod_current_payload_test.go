@@ -459,6 +459,54 @@ func TestReconcileDirtyRaceQueueUnknownFenceAndRestartRenameFence(t *testing.T) 
 	}
 	_ = roChild.Release(ctx)
 	_ = roOld.Release(ctx)
+
+	// Direct restart recovery when the old instance never runs again after permissions recover.
+	_, _ = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpMkdir, Path: "/r3", Mode: 0o755})
+	roOld2 := open(t, ch, "/r3/f")
+	_ = roOld2.Write(ctx, 0, []byte("OLD"))
+	_ = roOld2.Flush(ctx)
+	_, _ = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/r3/f", HasMode: true, Mode: 0o750})
+	var roChild2 fs.Handle
+	_, _ = wCache.Do(ctx, &fs.Op{Kind: fs.OpRename, Path: "/r3", Path2: "/r4"}, func(ctx context.Context, op *fs.Op) (fs.Result, error) {
+		res, rerr := term.Do(ctx, op, nil)
+		roChild2 = open(t, ch, "/r4/f")
+		_ = roChild2.Write(ctx, 0, []byte("NEW"))
+		_ = roChild2.Flush(ctx)
+		_ = os.Chmod(cache.MetaFile("/r3/f"), 0o444)
+		_ = os.Chmod(cache.MetaFile("/r4/f"), 0o444)
+		_ = os.Chmod(filepath.Dir(cache.MetaFile("/r4/f")), 0o555)
+		return res, rerr
+	})
+	if os.Geteuid() != 0 {
+		if syncErr := roChild2.Sync(ctx); syncErr == nil {
+			t.Fatal("expected live Sync while read-only to fail closed")
+		}
+		_ = os.Chmod(filepath.Dir(cache.MetaFile("/r4/f")), 0o755)
+		_ = os.Chmod(cache.MetaFile("/r3/f"), 0o600)
+		_ = os.Chmod(cache.MetaFile("/r4/f"), 0o600)
+		disk2, derr := staging.NewWriteBackCache(filepath.Dir(cache.MetaFile("/r4/f")))
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		restarted2, rerr := New(Options{Policy: PolicyWriteBack, Client: wCache.opts.Client, WriteCache: disk2})
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		defer func() { _ = restarted2.Stop(ctx) }()
+		_ = restarted2.Start(ctx)
+		if drainErr := restarted2.Drain(ctx); drainErr == nil {
+			t.Fatal("expected direct-remount Drain to fail closed from durable rename intent")
+		}
+		if n, exists := backend.Node("/r4/f"); exists && string(n.Data) == "NEW" && n.Mode&0o777 != 0o750 {
+			t.Fatalf("direct-remount uploaded /r4/f with wrong mode %04o", n.Mode&0o777)
+		}
+	} else {
+		_ = os.Chmod(filepath.Dir(cache.MetaFile("/r4/f")), 0o755)
+		_ = os.Chmod(cache.MetaFile("/r3/f"), 0o600)
+		_ = os.Chmod(cache.MetaFile("/r4/f"), 0o600)
+	}
+	_ = roChild2.Release(ctx)
+	_ = roOld2.Release(ctx)
 }
 
 func TestCloseSyncAdoptedQueueFlushCleanConflictFenceAndLateModeJournal(t *testing.T) {

@@ -3596,7 +3596,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		// rename: its buffer simply moves (PrepareRename's local
 		// phase). Otherwise the remote rename runs first and the open
 		// writers follow it onto the new path (fh.Path + SetPath).
-		_, statErr := w.opts.Client.StatCtx(ctx, w.remotePath(op.Path))
+		srcStat, statErr := w.opts.Client.StatCtx(ctx, w.remotePath(op.Path))
 		if statErr != nil {
 			if !client.IsNotFound(statErr) {
 				return fs.Result{}, mapErr(statErr)
@@ -3712,6 +3712,27 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				dUnlock()
 			}
 		}
+		var renameIntent *staging.RenameIntent
+		remoteRenamed := false
+		if w.wbCache != nil {
+			srcPrefix := strings.TrimSuffix(op.Path, "/") + "/"
+			if (srcStat != nil && srcStat.IsDir) || len(w.wbCache.ListByPrefix(srcPrefix)) > 0 {
+				var ierr error
+				renameIntent, ierr = w.wbCache.BeginRenameIntent(op.Path, op.Path2)
+				if ierr != nil {
+					rb.Rollback()
+					w.submitOrphanedCacheForRollback(op.Path2, true)
+					return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
+				}
+				defer func() {
+					if remoteRenamed {
+						renameIntent.Complete()
+					} else {
+						renameIntent.Abort()
+					}
+				}()
+			}
+		}
 		res, err := next(ctx, op)
 		if err != nil {
 			// The rename failed: the target's descriptors are still bound
@@ -3721,6 +3742,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			w.submitOrphanedCacheForRollback(op.Path2, true)
 			return res, err
 		}
+		remoteRenamed = true
 		rb.Commit()
 		if w.wbCache != nil {
 			if dstPreCachePutGen != 0 {
@@ -3861,6 +3883,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// loop runs is carried over too instead of stranding its marker on the
 			// dead source name.
 			dstLossPrefix := strings.TrimSuffix(op.Path2, "/") + "/"
+			var submitTargets []string
 			for _, entry := range w.wbCache.ListByPrefix(prefix) {
 				target := op.Path2 + strings.TrimPrefix(entry.Path, op.Path)
 				cUnlock, _ := w.lockChmodTargetPair(context.Background(), entry.Path, target)
@@ -3887,19 +3910,19 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				} else if srcMeta, ok := w.wbCache.GetMeta(entry.Path); ok && srcMeta != nil {
 					w.recordTransferFailure(target, fmt.Errorf("writeback: a newer cached image already sits at %s; preserved source entry at %s", target, entry.Path))
 				}
-				shouldSubmit := false
 				if w.uploader != nil && !w.hasUnclosedStagedCacheOwner(target) {
 					if dstMeta, ok := w.wbCache.GetMeta(target); ok && dstMeta != nil &&
 						dstMeta.Kind != staging.PendingConflict && !dstMeta.ModeOutcomeUnknown {
-						shouldSubmit = true
+						submitTargets = append(submitTargets, target)
 					}
 				}
 				cUnlock()
-				if shouldSubmit {
-					w.uploader.Submit(target)
-				}
 			}
 			w.wbCache.RekeyViewLossPrefix(prefix, dstLossPrefix)
+			renameIntent.Complete()
+			for _, target := range submitTargets {
+				w.uploader.Submit(target)
+			}
 		}
 		// Pending descendants follow the same rule as the renamed path
 		// itself: the write-cache loop above moves the .dat/.meta track,
