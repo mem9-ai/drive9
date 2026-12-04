@@ -311,6 +311,9 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 		if meta.Generation > maxGen {
 			maxGen = meta.Generation
 		}
+		if meta.PutGen() > maxGen {
+			maxGen = meta.PutGen()
+		}
 	}
 	// Never lower what the loss markers already raised: a generation below a
 	// recorded loss would make the next staging look like the lost one.

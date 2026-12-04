@@ -188,8 +188,8 @@ func TestRenameIntentRecoveryPreservesSourceAndDestinationPayloads(t *testing.T)
 	}
 	_ = c3.Put("/d/old", []byte("N"), 1, PendingNew)
 	_ = c3.RenamePendingDescendant("/s/old", "/d/old", 0)
-	_ = c3.Put("/s/later", []byte("LATER"), 5, PendingNew)
 	ri3.Complete()
+	_ = c3.Put("/s/later", []byte("LATER"), 5, PendingNew)
 	if intents3, _ := filepath.Glob(filepath.Join(dir3, "*.intent")); len(intents3) != 0 {
 		t.Fatalf("expected settled terminal conflict pair to clean up .intent, left %v", intents3)
 	}
@@ -244,6 +244,37 @@ func TestRenameIntentRecoveryPreservesSourceAndDestinationPayloads(t *testing.T)
 		}
 		if intents4, _ := filepath.Glob(filepath.Join(dir4, "*.intent")); len(intents4) != 0 {
 			t.Fatalf("expected .intent cleaned up after pendingMetaRemovals flushed, left %v", intents4)
+		}
+
+		// In-flight source restage after BeginRenameIntent (PutGen > IntentGen, CompletedGen == 0) AND unreadable source .meta across FlushUnsyncedFences + second remount.
+		dir5 := t.TempDir()
+		c5, err := NewWriteBackCache(dir5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c5.PutWithBaseRevAndMode("/u1/f", []byte("OLD"), 3, PendingOverwrite, 1, 0o750, true)
+		_, _ = c5.BeginRenameIntent("/u1", "/u2")
+		_ = c5.PutWithBaseRevAndMode("/u1/f", []byte("RESTAGED"), 8, PendingOverwrite, 1, 0o750, true)
+		_ = c5.Put("/u2/f", []byte("NEW"), 3, PendingNew)
+		_ = os.Chmod(c5.MetaFile("/u1/f"), 0o000)
+		rec5a, err := NewWriteBackCache(dir5)
+		if err != nil {
+			_ = os.Chmod(c5.MetaFile("/u1/f"), 0o600)
+			t.Fatal(err)
+		}
+		_ = rec5a.FlushUnsyncedFences()
+		_ = os.Chmod(c5.MetaFile("/u1/f"), 0o600)
+		rec5b, err := NewWriteBackCache(dir5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src5, okSrc := rec5b.GetMeta("/u1/f")
+		dst5, okDst := rec5b.GetMeta("/u2/f")
+		srcBytes, sErr := os.ReadFile(rec5b.DatFile("/u1/f"))
+		dstBytes, dErr := os.ReadFile(rec5b.DatFile("/u2/f"))
+		if !okSrc || src5 == nil || !src5.IsTerminal() || !okDst || dst5 == nil || !dst5.IsTerminal() || !dst5.ModeOutcomeUnknown ||
+			sErr != nil || string(srcBytes) != "RESTAGED" || dErr != nil || string(dstBytes) != "NEW" {
+			t.Fatalf("in-flight restage + unreadable source meta recovery failed: src=%+v (%q,%v) dst=%+v (%q,%v)", src5, srcBytes, sErr, dst5, dstBytes, dErr)
 		}
 	}
 }

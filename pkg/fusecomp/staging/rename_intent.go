@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,11 +13,12 @@ import (
 )
 
 type renameIntentRecord struct {
-	ID        uint64 `json:"id"`
-	SrcPrefix string `json:"src_prefix"`
-	DstPrefix string `json:"dst_prefix"`
-	IntentGen uint64 `json:"intent_gen"`
-	Aborted   bool   `json:"aborted,omitempty"`
+	ID           uint64 `json:"id"`
+	SrcPrefix    string `json:"src_prefix"`
+	DstPrefix    string `json:"dst_prefix"`
+	IntentGen    uint64 `json:"intent_gen"`
+	CompletedGen uint64 `json:"completed_gen,omitempty"`
+	Aborted      bool   `json:"aborted,omitempty"`
 }
 
 // RenameIntent is a durable pre-rename journal marker written before a remote
@@ -92,15 +94,22 @@ func (ri *RenameIntent) Complete() {
 	ri.done.Do(func() {
 		c := ri.cache
 		c.mu.Lock()
+		ri.rec.CompletedGen = c.nextGen.Add(1)
 		incomplete := c.hasIncompleteIntentLocked(ri.rec)
 		if incomplete {
 			c.pendingIntentRemovals[ri.filePath] = ri.rec
 			c.mu.Unlock()
+			if raw, merr := json.Marshal(ri.rec); merr == nil {
+				_ = persistRawInPlace(ri.filePath, raw)
+			}
 			return
 		}
 		c.mu.Unlock()
 		if err := os.Remove(ri.filePath); err == nil || errors.Is(err, os.ErrNotExist) {
 			return
+		}
+		if raw, merr := json.Marshal(ri.rec); merr == nil {
+			_ = persistRawInPlace(ri.filePath, raw)
 		}
 		c.mu.Lock()
 		c.pendingIntentRemovals[ri.filePath] = ri.rec
@@ -109,11 +118,17 @@ func (ri *RenameIntent) Complete() {
 }
 
 func persistRawInPlace(path string, raw []byte) error {
+	if err := atomicWrite(path, raw); err == nil {
+		return nil
+	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
 	if err != nil {
 		return err
 	}
-	_, werr := f.Write(raw)
+	n, werr := f.Write(raw)
+	if werr == nil && n != len(raw) {
+		werr = io.ErrShortWrite
+	}
 	serr := f.Sync()
 	cerr := f.Close()
 	return errors.Join(werr, serr, cerr)
@@ -296,7 +311,7 @@ func (c *WriteBackCache) hasIncompleteIntentLocked(rec renameIntentRecord) bool 
 		if !strings.HasPrefix(p, rec.SrcPrefix) || srcMeta == nil {
 			continue
 		}
-		if rec.IntentGen != 0 && srcMeta.PutGen() > rec.IntentGen {
+		if rec.CompletedGen != 0 && srcMeta.PutGen() > rec.CompletedGen {
 			continue
 		}
 		newPath := rec.DstPrefix + strings.TrimPrefix(p, rec.SrcPrefix)
@@ -367,6 +382,12 @@ func (c *WriteBackCache) fenceAllCachedEntriesUnknownLocked() {
 }
 
 func (c *WriteBackCache) recoverRenameIntents(entries []os.DirEntry, unreadableOrInvalidMeta bool) {
+	type activeIntent struct {
+		path           string
+		rec            renameIntentRecord
+		hasUnpersisted bool
+	}
+	var active []activeIntent
 	for _, e := range entries {
 		name := e.Name()
 		if !strings.HasSuffix(name, ".intent") {
@@ -382,7 +403,8 @@ func (c *WriteBackCache) recoverRenameIntents(entries []os.DirEntry, unreadableO
 			continue
 		}
 		var rec renameIntentRecord
-		if err := json.Unmarshal(raw, &rec); err != nil || (!rec.Aborted && (rec.SrcPrefix == "" || rec.DstPrefix == "")) {
+		if err := json.Unmarshal(raw, &rec); err != nil ||
+			(!rec.Aborted && (rec.SrcPrefix == "" || rec.DstPrefix == "" || rec.SrcPrefix == rec.DstPrefix || strings.HasPrefix(rec.DstPrefix, rec.SrcPrefix))) {
 			c.markLostUnknownLocked(strings.TrimSuffix(name, ".intent"))
 			c.fenceAllCachedEntriesUnknownLocked()
 			continue
@@ -396,18 +418,19 @@ func (c *WriteBackCache) recoverRenameIntents(entries []os.DirEntry, unreadableO
 		if rec.IntentGen > c.nextGen.Load() {
 			c.nextGen.Store(rec.IntentGen)
 		}
-		var srcPaths []string
-		for p, sm := range c.metas {
-			if strings.HasPrefix(p, rec.SrcPrefix) && sm != nil && (rec.IntentGen == 0 || sm.PutGen() <= rec.IntentGen) {
-				srcPaths = append(srcPaths, p)
-			}
+		if rec.CompletedGen > c.nextGen.Load() {
+			c.nextGen.Store(rec.CompletedGen)
 		}
-		sort.Strings(srcPaths)
-		allPersisted := !unreadableOrInvalidMeta
-		if unreadableOrInvalidMeta {
+		active = append(active, activeIntent{path: intentPath, rec: rec, hasUnpersisted: unreadableOrInvalidMeta})
+	}
+	if len(active) == 0 {
+		return
+	}
+	if unreadableOrInvalidMeta {
+		for _, ai := range active {
 			var dstPaths []string
 			for p := range c.metas {
-				if strings.HasPrefix(p, rec.DstPrefix) {
+				if strings.HasPrefix(p, ai.rec.DstPrefix) {
 					dstPaths = append(dstPaths, p)
 				}
 			}
@@ -429,69 +452,103 @@ func (c *WriteBackCache) recoverRenameIntents(entries []os.DirEntry, unreadableO
 				}
 			}
 		}
-		for _, oldPath := range srcPaths {
-			srcMeta := c.metas[oldPath]
-			if srcMeta == nil {
+	}
+	for pass := 0; pass < len(active); pass++ {
+		addedWitness := false
+		for idx := range active {
+			rec := active[idx].rec
+			var srcPaths []string
+			for p, sm := range c.metas {
+				if strings.HasPrefix(p, rec.SrcPrefix) && sm != nil && (rec.CompletedGen == 0 || sm.PutGen() <= rec.CompletedGen) {
+					srcPaths = append(srcPaths, p)
+				}
+			}
+			sort.Strings(srcPaths)
+			for _, oldPath := range srcPaths {
+				srcMeta := c.metas[oldPath]
+				if srcMeta == nil {
+					continue
+				}
+				newPath := rec.DstPrefix + strings.TrimPrefix(oldPath, rec.SrcPrefix)
+				dstMeta := c.metas[newPath]
+				if pass > 0 && dstMeta != nil {
+					continue
+				}
+				fencedSrc := cloneWriteBackMeta(srcMeta)
+				fencedSrc.PutGeneration = srcMeta.PutGen()
+				fencedSrc.Kind = PendingConflict
+				fencedSrc.UncontainedFence = true
+				fencedSrc.ModeOutcomeUnknown = srcMeta.ModeOutcomeUnknown || srcMeta.HasLiveMode()
+				fencedSrc.Generation = c.nextGen.Add(1)
+				c.setMetaLocked(oldPath, &fencedSrc)
+				if perr := persistTerminalFenceMeta(c.MetaFile(oldPath), &fencedSrc); perr != nil {
+					c.unsyncedFences[oldPath] = fencedSrc.PutGen()
+					active[idx].hasUnpersisted = true
+				}
+				if dstMeta != nil {
+					fencedDst := cloneWriteBackMeta(dstMeta)
+					fencedDst.PutGeneration = dstMeta.PutGen()
+					fencedDst.Kind = PendingConflict
+					fencedDst.UncontainedFence = true
+					fencedDst.ModeOutcomeUnknown = dstMeta.ModeOutcomeUnknown || srcMeta.ModeOutcomeUnknown || srcMeta.HasLiveMode()
+					if srcMeta.SupersedesPendingGen > fencedDst.SupersedesPendingGen {
+						fencedDst.SupersedesPendingGen = srcMeta.SupersedesPendingGen
+					}
+					fencedDst.Generation = c.nextGen.Add(1)
+					c.setMetaLocked(newPath, &fencedDst)
+					if perr := persistTerminalFenceMeta(c.MetaFile(newPath), &fencedDst); perr != nil {
+						c.unsyncedFences[newPath] = fencedDst.PutGen()
+						active[idx].hasUnpersisted = true
+					}
+				} else {
+					addedWitness = true
+					wGen := c.nextGen.Add(1)
+					witnessDst := WriteBackMeta{
+						Path:                 newPath,
+						Kind:                 PendingConflict,
+						UncontainedFence:     true,
+						WitnessOnly:          true,
+						ModeOutcomeUnknown:   srcMeta.ModeOutcomeUnknown || srcMeta.HasLiveMode(),
+						SupersedesPendingGen: srcMeta.SupersedesPendingGen,
+						Generation:           wGen,
+						PutGeneration:        wGen,
+						OriginPutGeneration:  srcMeta.OriginPutGen(),
+						Mtime:                srcMeta.Mtime,
+						CreatedAt:            srcMeta.CreatedAt,
+					}
+					c.setMetaLocked(newPath, &witnessDst)
+					if perr := persistTerminalFenceMeta(c.MetaFile(newPath), &witnessDst); perr != nil {
+						c.unsyncedFences[newPath] = witnessDst.PutGen()
+						active[idx].hasUnpersisted = true
+					}
+				}
+			}
+		}
+		if !addedWitness {
+			break
+		}
+	}
+	if unreadableOrInvalidMeta {
+		return
+	}
+	removedAny := false
+	for _, ai := range active {
+		rec := ai.rec
+		if !ai.hasUnpersisted {
+			if rerr := os.Remove(ai.path); rerr == nil || errors.Is(rerr, os.ErrNotExist) {
+				removedAny = true
 				continue
 			}
-			newPath := rec.DstPrefix + strings.TrimPrefix(oldPath, rec.SrcPrefix)
-			dstMeta := c.metas[newPath]
-			fencedSrc := cloneWriteBackMeta(srcMeta)
-			fencedSrc.PutGeneration = srcMeta.PutGen()
-			fencedSrc.Kind = PendingConflict
-			fencedSrc.UncontainedFence = true
-			fencedSrc.ModeOutcomeUnknown = srcMeta.ModeOutcomeUnknown || srcMeta.HasLiveMode()
-			fencedSrc.Generation = c.nextGen.Add(1)
-			c.setMetaLocked(oldPath, &fencedSrc)
-			if perr := persistTerminalFenceMeta(c.MetaFile(oldPath), &fencedSrc); perr != nil {
-				c.unsyncedFences[oldPath] = fencedSrc.PutGen()
-				allPersisted = false
-			}
-			if dstMeta != nil {
-				fencedDst := cloneWriteBackMeta(dstMeta)
-				fencedDst.PutGeneration = dstMeta.PutGen()
-				fencedDst.Kind = PendingConflict
-				fencedDst.UncontainedFence = true
-				fencedDst.ModeOutcomeUnknown = dstMeta.ModeOutcomeUnknown || srcMeta.ModeOutcomeUnknown || srcMeta.HasLiveMode()
-				if srcMeta.SupersedesPendingGen > fencedDst.SupersedesPendingGen {
-					fencedDst.SupersedesPendingGen = srcMeta.SupersedesPendingGen
-				}
-				fencedDst.Generation = c.nextGen.Add(1)
-				c.setMetaLocked(newPath, &fencedDst)
-				if perr := persistTerminalFenceMeta(c.MetaFile(newPath), &fencedDst); perr != nil {
-					c.unsyncedFences[newPath] = fencedDst.PutGen()
-					allPersisted = false
-				}
-			} else {
-				wGen := c.nextGen.Add(1)
-				witnessDst := WriteBackMeta{
-					Path:                 newPath,
-					Kind:                 PendingConflict,
-					UncontainedFence:     true,
-					WitnessOnly:          true,
-					ModeOutcomeUnknown:   srcMeta.ModeOutcomeUnknown || srcMeta.HasLiveMode(),
-					SupersedesPendingGen: srcMeta.SupersedesPendingGen,
-					Generation:           wGen,
-					PutGeneration:        wGen,
-					OriginPutGeneration:  srcMeta.OriginPutGen(),
-					Mtime:                srcMeta.Mtime,
-					CreatedAt:            srcMeta.CreatedAt,
-				}
-				c.setMetaLocked(newPath, &witnessDst)
-				if perr := persistTerminalFenceMeta(c.MetaFile(newPath), &witnessDst); perr != nil {
-					c.unsyncedFences[newPath] = witnessDst.PutGen()
-					allPersisted = false
-				}
+		}
+		if rec.CompletedGen == 0 {
+			rec.CompletedGen = c.nextGen.Add(1)
+			if raw, merr := json.Marshal(rec); merr == nil {
+				_ = persistRawInPlace(ai.path, raw)
 			}
 		}
-		if allPersisted {
-			if rerr := os.Remove(intentPath); rerr == nil || errors.Is(rerr, os.ErrNotExist) {
-				_ = fsyncDir(c.dir)
-			} else {
-				c.pendingIntentRemovals[intentPath] = rec
-			}
-		} else {
-			c.pendingIntentRemovals[intentPath] = rec
-		}
+		c.pendingIntentRemovals[ai.path] = rec
+	}
+	if removedAny {
+		_ = fsyncDir(c.dir)
 	}
 }
