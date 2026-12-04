@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -20,6 +21,7 @@ import (
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/writebuffer"
@@ -492,5 +494,150 @@ func TestCommitPatchedSkipsUnlandedMultiPartPayloadAndTerminalFence(t *testing.T
 				t.Fatalf("terminal wbCache fence lost or mutated: ok=%v meta=%+v", ok, gotMeta)
 			}
 		})
+	}
+}
+
+func TestUploaderPendingChmodReadAfterRemoteUpdate(t *testing.T) {
+	cache, err := staging.NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := testbackend.NewBackend()
+	backend.Seed("/f", []byte("old"))
+	var fail atomic.Bool
+	fail.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if fail.Load() && r.Method == http.MethodPost && r.URL.RawQuery == "chmod" {
+			http.Error(rw, "failed", http.StatusServiceUnavailable)
+			return
+		}
+		backend.ServeHTTP(rw, r)
+	}))
+	defer srv.Close()
+
+	cl := newTestClient(srv.URL)
+	cl.SetSmallFileThresholdForTests(1 << 20)
+	w, err := New(Options{Client: cl, Policy: PolicyCloseSync, WriteCache: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		fail.Store(false)
+		_ = w.Stop(context.Background())
+	}()
+
+	if err = cache.PutWithBaseRevAndMode("/f", []byte("landed"), 6, staging.PendingOverwrite, 1, 0o600, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = w.uploader.uploadSyncWithMetadata(context.Background(), "/f"); err == nil {
+		t.Fatal("expected chmod failure")
+	}
+	m, _ := cache.GetMeta("/f")
+	if m == nil || m.Kind != staging.PendingChmod || m.DataBound {
+		t.Fatalf("expected unbound PendingChmod, got %+v", m)
+	}
+
+	req, err := http.NewRequest(http.MethodPut, srv.URL+"/v1/fs/f", strings.NewReader("newest"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("concurrent update status %d", resp.StatusCode)
+	}
+
+	term, err := core.New(cl, core.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, err := fs.NewChain(w, term)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := chain.Dispatch(context.Background(), &fs.Op{Kind: fs.OpCreate, Path: "/f", Flags: uint32(syscall.O_RDONLY)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Handle.Release(context.Background()) }()
+	buf := make([]byte, 6)
+	n, err := res.Handle.Read(context.Background(), 0, buf)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+	if string(buf[:n]) != "newest" {
+		t.Fatalf("fresh readonly open served stale uploaded bytes %q; want remote newest", buf[:n])
+	}
+}
+
+func TestTruncateOpenAdoptsRebaseLineageWithoutPendingPayloadContainment(t *testing.T) {
+	cache, err := staging.NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.PutWithBaseRevAndMode("/f", []byte("old-payload"), 11, staging.PendingOverwrite, 2, 0o640, true); err != nil {
+		t.Fatal(err)
+	}
+	meta, ok := cache.GetMeta("/f")
+	if !ok || meta == nil {
+		t.Fatal("missing PendingOverwrite meta")
+	}
+	w := &Writeback{
+		wbCache:    cache,
+		liveByPath: make(map[string]map[*bufferingHandle]struct{}),
+		liveByObj:  make(map[uint64]map[*bufferingHandle]struct{}),
+	}
+	h := &bufferingHandle{
+		w:       w,
+		path:    "/f",
+		flags:   uint32(syscall.O_WRONLY | syscall.O_TRUNC),
+		baseRev: 2,
+		trunc:   true,
+	}
+	w.registerExistingOpenHandle(h, true, pendingOverwriteSnap{})
+
+	if h.supersededPendingGen != 0 || h.supersededQueueGen != 0 || h.supersededPendingSource != pendingGenNone || len(h.cacheAncestorGens) != 0 {
+		t.Fatalf("truncate handle inherited pending payload containment: gen=%d qgen=%d src=%v ancestors=%v",
+			h.supersededPendingGen, h.supersededQueueGen, h.supersededPendingSource, h.cacheAncestorGens)
+	}
+	if h.containsPendingPayloadLocked(meta, pendingGenCache) {
+		t.Fatal("truncate handle falsely claims to contain PendingOverwrite payload")
+	}
+	if h.cacheLineageGen != meta.PutGen() {
+		t.Fatalf("truncate handle cacheLineageGen = %d, want %d for in-flight CAS rebase", h.cacheLineageGen, meta.PutGen())
+	}
+}
+
+func TestPersistFailedPostCommitChmodDoesNotInstallOverRetiredCachePutGen(t *testing.T) {
+	cache, err := staging.NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.PutWithBaseRevAndMode("/f", []byte("v1"), 2, staging.PendingOverwrite, 1, 0o600, true); err != nil {
+		t.Fatal(err)
+	}
+	origMeta, _ := cache.GetMeta("/f")
+	retiredPutGen := origMeta.PutGen()
+
+	// Simulate WriteBackUploader / concurrent chmod retiring retiredPutGen cleanly.
+	cache.RemoveIfGeneration("/f", origMeta.Generation)
+
+	w := &Writeback{
+		wbCache:    cache,
+		liveByPath: make(map[string]map[*bufferingHandle]struct{}),
+		liveByObj:  make(map[uint64]map[*bufferingHandle]struct{}),
+	}
+	h := &bufferingHandle{w: w, path: "/f", landed: true}
+
+	persistedGen, perr := h.persistFailedPostCommitChmod("/f", retiredPutGen, origMeta.Generation, 4, 0o600, origMeta.ModeGeneration, 0)
+	if perr != nil || persistedGen != 0 {
+		t.Fatalf("persistFailedPostCommitChmod over retired PutGen = (%d, %v), want (0, nil)", persistedGen, perr)
+	}
+	if cache.HasMeta("/f") {
+		t.Fatalf("retired cachePutGen fallback installed stale PendingChmod: %+v", cache)
 	}
 }

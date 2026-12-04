@@ -1010,8 +1010,12 @@ func (c *WriteBackCache) MarkChmodPending(remotePath string, generation uint64) 
 	updated.PutGeneration = meta.PutGen()
 	updated.Kind = PendingChmod
 	updated.BaseRev = 0
+	updated.DataBound = false
+	updated.DataCRC = 0
+	updated.WitnessOnly = false
 	updated.Generation = c.nextGen.Add(1)
 	metaPath := c.MetaFile(remotePath)
+	datPath := c.DatFile(remotePath)
 	c.mu.Unlock()
 
 	metaBytes, err := json.Marshal(updated)
@@ -1021,10 +1025,12 @@ func (c *WriteBackCache) MarkChmodPending(remotePath string, generation uint64) 
 	if err := atomicWrite(metaPath, metaBytes); err != nil {
 		return false, fmt.Errorf("writeback update chmod-pending meta: %w", err)
 	}
+	_ = os.Remove(datPath)
 
 	c.mu.Lock()
 	cp := updated
 	c.setMetaLocked(remotePath, &cp)
+	c.deleteDataLocked(remotePath)
 	c.mu.Unlock()
 	return true, nil
 }
@@ -1907,7 +1913,7 @@ func (c *WriteBackCache) getViewStateLocked(remotePath string) ([]byte, StagedVi
 	if termErr := pendingTerminalError(meta); termErr != nil {
 		return nil, StagedViewTerminal, 0, termErr
 	}
-	if meta.Kind == PendingChmod && !meta.DataBound {
+	if meta.Kind == PendingChmod {
 		c.deleteDataLocked(remotePath)
 		return nil, StagedViewPendingChmod, 0, nil
 	}
@@ -1919,25 +1925,6 @@ func (c *WriteBackCache) getViewStateLocked(remotePath string) ([]byte, StagedVi
 			return nil, StagedViewNoData, gen, errStagedViewTorn
 		}
 		c.touchDataLocked(remotePath)
-		return data, StagedViewOK, 0, nil
-	}
-	if meta.Kind == PendingChmod {
-		// Data already landed; if .dat is still bound and readable, serve it,
-		// otherwise report StagedViewPendingChmod without pruning.
-		data, err := os.ReadFile(c.DatFile(remotePath))
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, StagedViewPendingChmod, 0, nil
-			}
-			return nil, StagedViewNoData, 0, err
-		}
-		if !viewMatchesMeta(meta, data) {
-			return nil, StagedViewPendingChmod, 0, nil
-		}
-		c.cacheDataLocked(remotePath, data, meta.Size)
-		if cached, ok := c.data[remotePath]; ok {
-			return cached, StagedViewOK, 0, nil
-		}
 		return data, StagedViewOK, 0, nil
 	}
 	data, err := os.ReadFile(c.DatFile(remotePath))

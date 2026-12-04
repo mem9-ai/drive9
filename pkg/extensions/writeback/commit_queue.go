@@ -2991,11 +2991,12 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 
 	// Larger non-ShadowSpill files: multipart upload.
 	start := time.Now()
-	err = uploadBufferedRemoteFile(ctx, cq.client, apiPath, data, expectedRevision)
+	var landedRev int64
+	err = uploadBufferedRemoteFile(client.WithCompletedRevisionSink(ctx, &landedRev), cq.client, apiPath, data, expectedRevision)
 	if cq.perf != nil {
 		cq.perf.recordRemoteOp(perfRemoteWrite, err, time.Since(start), uint64(len(data)))
 	}
-	return 0, err
+	return landedRev, err
 }
 
 func (cq *CommitQueue) removeFromQueue(entry *CommitEntry) {

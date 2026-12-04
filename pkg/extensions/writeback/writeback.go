@@ -307,6 +307,15 @@ type Writeback struct {
 	// open(O_TRUNC) sibling rebases across co-open handles sharing an unlanded
 	// creation so concurrent sibling writes and truncations linearize cleanly.
 	coOpenLocks stripedLocks
+	// postCommitWg / postCommitInFlight track detached post-commit mode
+	// reconciliations that could not acquire lockBoundChmodTarget before an
+	// interruptible caller context expired, ensuring wbCache is only ever
+	// mutated under lockBoundChmodTarget.
+	postCommitMu       sync.Mutex
+	postCommitStop     chan struct{}
+	postCommitStopped  bool
+	postCommitWg       sync.WaitGroup
+	postCommitInFlight atomic.Int64
 	// testGateHook notifies deterministic unit tests when a goroutine reaches a
 	// synchronization gate (nil in production).
 	testGateHook atomic.Pointer[func(string)]
@@ -1026,15 +1035,14 @@ func New(opts Options) (*Writeback, error) {
 			// the .dat/.meta cache; only use it for live-handle lineage, never
 			// to rebase a cache entry that merely shares the number.
 			w.acknowledgeUploadedCreate(entry.Path, committedRev, entry.PendingIndexGen, pendingGenQueue, 0)
-			supersededByCache := false
+			if committedRev > 0 {
+				w.landedAt(entry.Path, committedRev, entry.Size, 0, nil)
+			}
 			if w.wbCache != nil && !w.isLedgerOwned(entry.Path) {
 				if wbMeta, ok := w.wbCache.GetMeta(entry.Path); ok && wbMeta != nil &&
 					wbMeta.Kind != staging.PendingChmod && wbMeta.Kind != staging.PendingConflict && !wbMeta.ModeOutcomeUnknown {
-					supersededByCache = true
+					return
 				}
-			}
-			if supersededByCache {
-				return
 			}
 			w.clearLinkedReaderPendingImages(entry.Path)
 			if w.opts.Policy == PolicyWriteSync || w.opts.Policy == PolicyCloseSync {
@@ -1044,9 +1052,6 @@ func New(opts Options) (*Writeback, error) {
 			// image before cleanup removes it: reads racing the just-landed
 			// revision (row updated, backend replicas still converging) then
 			// serve this mount's own bytes instead of a lagging replica.
-			if committedRev > 0 {
-				w.landedAt(entry.Path, committedRev, entry.Size, 0, nil)
-			}
 			if w.commitSeeder != nil && committedRev > 0 && entry.Size > 0 && w.commitSeedAllowed(entry.Size) {
 				if data, derr := opts.Staging.Shadow.ReadAll(entry.Path); derr == nil && int64(len(data)) == entry.Size {
 					w.commitSeeder(entry.Path, data, committedRev)
@@ -1330,6 +1335,9 @@ func (w *Writeback) Drain(ctx context.Context) error {
 	if w.debounce != nil {
 		w.debounce.FlushAll()
 	}
+	if err := w.waitPostCommitReconcile(ctx); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	if w.uploader != nil {
 		if err := w.uploader.WaitIdle(ctx); err != nil && firstErr == nil {
 			firstErr = err
@@ -1369,6 +1377,7 @@ func (w *Writeback) Stop(ctx context.Context) error {
 	if w.syncerCancel != nil {
 		w.syncerCancel()
 	}
+	w.stopPostCommitReconcile()
 	if w.uploader != nil {
 		w.uploader.DrainAll()
 	}
@@ -8311,6 +8320,9 @@ func (w *Writeback) DrainPending() (string, int) {
 	if n := w.DirtyHandleCount(); n > 0 {
 		return "dirty_handles", n
 	}
+	if n := int(w.postCommitInFlight.Load()); n > 0 {
+		return "post_commit_chmod", n
+	}
 	// A pruned pair whose path no longer has an open handle (closed, or a fresh
 	// process after a restart) is invisible to every counter above: the durable
 	// marker is the only evidence that its bytes never landed.
@@ -9870,16 +9882,20 @@ func (w *Writeback) registerExistingOpenHandle(h *bufferingHandle, writable bool
 			!curMeta.ModeOutcomeUnknown &&
 			(curMeta.BaseRev == 0 || h.baseRev <= curMeta.BaseRev) {
 			if curMeta.BaseRev == 0 || w.uploader == nil || w.uploader.QueuedOrActive(h.path) {
-				h.supersededPendingGen = curMeta.PutGen()
-				h.supersededQueueGen = curMeta.SupersedesPendingGen
-				h.supersededPendingSource = pendingGenCache
-				h.cacheLineageGen = curMeta.CacheLineageGen
-				if h.cacheLineageGen == 0 {
-					h.cacheLineageGen = curMeta.PutGen()
+				if !h.trunc {
+					h.supersededPendingGen = curMeta.PutGen()
+					h.supersededQueueGen = curMeta.SupersedesPendingGen
+					h.supersededPendingSource = pendingGenCache
+					h.cacheAncestorGens = mergeCacheAncestorGens(curMeta.CacheAncestorGens, curMeta.PutGen())
 				}
-				h.cacheAncestorGens = mergeCacheAncestorGens(curMeta.CacheAncestorGens, curMeta.PutGen())
-				if h.baseRev == 0 && curMeta.BaseRev > 0 {
-					h.baseRev = curMeta.BaseRev
+				if !h.trunc || curMeta.Kind != staging.PendingChmod {
+					h.cacheLineageGen = curMeta.CacheLineageGen
+					if h.cacheLineageGen == 0 {
+						h.cacheLineageGen = curMeta.PutGen()
+					}
+					if h.baseRev == 0 && curMeta.BaseRev > 0 {
+						h.baseRev = curMeta.BaseRev
+					}
 				}
 			}
 		}

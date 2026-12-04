@@ -2,6 +2,7 @@ package staging
 
 import (
 	"errors"
+	"os"
 	"testing"
 )
 
@@ -28,8 +29,14 @@ func TestWriteBackCacheGetViewNeverServesInMemoryDataForPendingChmodOrTerminal(t
 			t.Fatalf("MarkChmodPending = %v, %v", updated, err)
 		}
 		m1, ok := c.GetMeta("/f")
-		if !ok || m1.Kind != PendingChmod || m1.PutGen() != origPutGen {
-			t.Fatalf("after MarkChmodPending meta = %+v (ok=%v), want PendingChmod PutGen=%d", m1, ok, origPutGen)
+		if !ok || m1.Kind != PendingChmod || m1.PutGen() != origPutGen || m1.DataBound || m1.DataCRC != 0 {
+			t.Fatalf("after MarkChmodPending meta = %+v (ok=%v), want PendingChmod unbound PutGen=%d", m1, ok, origPutGen)
+		}
+		if _, serr := os.Stat(c.DatFile("/f")); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("MarkChmodPending left .dat file on disk: err=%v", serr)
+		}
+		if data, gotOK := c.Get("/f"); gotOK || data != nil {
+			t.Fatalf("Get(/f) after MarkChmodPending served %q (ok=%v), want nil/false", string(data), gotOK)
 		}
 
 		// MarkChmodPendingIfPutGeneration drops superseded .dat + in-memory data and

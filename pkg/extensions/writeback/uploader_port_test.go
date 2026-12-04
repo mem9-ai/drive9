@@ -624,8 +624,8 @@ func TestWriteBackUploader_ChmodFailureRetainsCache(t *testing.T) {
 	uploader.Submit("/mode-fail.txt")
 	uploader.DrainAll()
 
-	if _, ok := cache.Get("/mode-fail.txt"); !ok {
-		t.Fatal("cache entry should be retained after chmod failure")
+	if _, ok := cache.Get("/mode-fail.txt"); ok {
+		t.Fatal("uploaded payload should not remain readable from cache after transitioning to PendingChmod")
 	}
 	meta, ok := cache.GetMeta("/mode-fail.txt")
 	if !ok {
@@ -724,10 +724,9 @@ func TestWriteBackUploader_PendingChmodWithMissingDat(t *testing.T) {
 		t.Fatalf("MarkChmodPending: updated=%v err=%v", updated, err)
 	}
 
-	// Step 2: Remove the .dat file to simulate the scenario where data was
-	// already uploaded and the .dat is gone.
+	// Step 2: MarkChmodPending already removes .dat; tolerate absent .dat here.
 	datPath := cache.DatFile("/chmod-no-dat.txt")
-	if err := os.Remove(datPath); err != nil {
+	if err := os.Remove(datPath); err != nil && !os.IsNotExist(err) {
 		t.Fatalf("remove .dat: %v", err)
 	}
 
@@ -776,7 +775,7 @@ func TestWriteBackUploader_UploadSyncPendingChmodWithMissingDat(t *testing.T) {
 	}
 
 	datPath := cache.DatFile("/sync-chmod-no-dat.txt")
-	if err := os.Remove(datPath); err != nil {
+	if err := os.Remove(datPath); err != nil && !os.IsNotExist(err) {
 		t.Fatalf("remove .dat: %v", err)
 	}
 	cache.DropInMemoryPayload("/sync-chmod-no-dat.txt")
@@ -853,8 +852,8 @@ func TestWriteBackUploader_UploadSyncChmodFailureReturnsErrorAndRetainsCache(t *
 	if err == nil {
 		t.Fatal("UploadSync should fail when chmod fails")
 	}
-	if _, ok := cache.Get("/mode-sync-fail.txt"); !ok {
-		t.Fatal("cache entry should be retained after UploadSync chmod failure")
+	if _, ok := cache.Get("/mode-sync-fail.txt"); ok {
+		t.Fatal("uploaded payload should not remain readable from cache after UploadSync transitions to PendingChmod")
 	}
 	meta, ok := cache.GetMeta("/mode-sync-fail.txt")
 	if !ok {

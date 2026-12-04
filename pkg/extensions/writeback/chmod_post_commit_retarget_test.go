@@ -461,14 +461,11 @@ func TestPostCommitModeContextCancellationAndRetargetSafety(t *testing.T) {
 			t.Fatal("commitInline blocked on pathLocks despite canceled ctx")
 		}
 
-		// Even though lockChmodTarget was interrupted by ctx, stale v1 must be
-		// dropped and PendingChmod(0700) + postCommitModePending must be armed!
-		if _, hasStale := cache.Get("/f"); hasStale {
-			t.Fatal("stale v1 payload remained in wbCache after initial commitInline lock-wait cancel")
-		}
-		retained, ok := cache.GetMeta("/f")
-		if !ok || retained.Kind != staging.PendingChmod || retained.Mode != 0o700 || retained.Size != int64(len(want)) {
-			t.Fatalf("wbCache after cancel = %+v (ok=%v), want PendingChmod 0700 size=%d", retained, ok, len(want))
+		// While w.pathLocks("/f") is held by another caller, wbCache must NOT
+		// be mutated without holding lockBoundChmodTarget.
+		whileHeld, ok := cache.GetMeta("/f")
+		if !ok || whileHeld.Kind != staging.PendingOverwrite {
+			t.Fatalf("wbCache mutated without pathLocks = %+v (ok=%v), want untouched PendingOverwrite", whileHeld, ok)
 		}
 
 		heldUnlock()
@@ -482,7 +479,7 @@ func TestPostCommitModeContextCancellationAndRetargetSafety(t *testing.T) {
 			t.Fatalf("remote node = %+v (ok=%v), want %q mode 0700", node, nok, want)
 		}
 		if cache.HasMeta("/f") {
-			t.Fatal("wbCache PendingChmod not retired after retry Flush")
+			t.Fatal("wbCache entry not retired after detached post-commit reconciliation + Flush")
 		}
 	})
 

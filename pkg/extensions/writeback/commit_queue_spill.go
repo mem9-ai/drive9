@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+
+	"github.com/mem9-ai/drive9/pkg/client"
 )
 
 // uploadShadowSpill binds only small, generation-checked images. The private
@@ -30,8 +32,9 @@ func (cq *CommitQueue) uploadShadowSpill(ctx context.Context, entry *CommitEntry
 	if entry.Size == 0 || (threshold > 0 && entry.Size < threshold) {
 		return cq.client.WriteCtxConditionalWithRevision(ctx, apiPath, entry.payload, expectedRevision)
 	}
-	err := cq.client.WriteMultipartStreamConditional(ctx, apiPath, bytes.NewReader(entry.payload), entry.Size, nil, expectedRevision)
-	return 0, err
+	var landedRev int64
+	err := cq.client.WriteMultipartStreamConditional(client.WithCompletedRevisionSink(ctx, &landedRev), apiPath, bytes.NewReader(entry.payload), entry.Size, nil, expectedRevision)
+	return landedRev, err
 }
 
 func (cq *CommitQueue) readSmallSpillPayload(entry *CommitEntry) ([]byte, error) {

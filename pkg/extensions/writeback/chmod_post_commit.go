@@ -9,6 +9,50 @@ import (
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 )
 
+func (w *Writeback) postCommitStopChannel() chan struct{} {
+	w.postCommitMu.Lock()
+	defer w.postCommitMu.Unlock()
+	if w.postCommitStop == nil {
+		w.postCommitStop = make(chan struct{})
+		if w.postCommitStopped {
+			close(w.postCommitStop)
+		}
+	}
+	return w.postCommitStop
+}
+
+func (w *Writeback) stopPostCommitReconcile() {
+	if w == nil {
+		return
+	}
+	w.postCommitMu.Lock()
+	if !w.postCommitStopped {
+		w.postCommitStopped = true
+		if w.postCommitStop != nil {
+			close(w.postCommitStop)
+		}
+	}
+	w.postCommitMu.Unlock()
+	w.postCommitWg.Wait()
+}
+
+func (w *Writeback) waitPostCommitReconcile(ctx context.Context) error {
+	if w == nil || w.postCommitInFlight.Load() == 0 {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		w.postCommitWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // postCommitModeSnap records the staging incarnation and handle mode epoch
 // observed before an inline or partial-patch data upload hits the wire.
 type postCommitModeSnap struct {
@@ -115,7 +159,7 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 			retErr = mapErr(cerr)
 		}
 		if detachCtx {
-			return h.persistPostCommitModeOnLockFailure(snap, landedSize, retErr)
+			h.scheduleDetachedPostCommitReconcile(landedSize, snap)
 		}
 		return retErr
 	}
@@ -298,12 +342,10 @@ func (h *bufferingHandle) persistFailedPostCommitChmod(
 	}
 	if cachePutGen != 0 {
 		updated, _, _, _, err := h.w.wbCache.MarkChmodPendingIfPutGeneration(path, cachePutGen, allowConflictUpToGen, landedSize, mode, true, baselineModeGen)
-		if err != nil {
+		if err != nil || !updated {
 			return 0, err
 		}
-		if updated {
-			return cachePutGen, nil
-		}
+		return cachePutGen, nil
 	}
 	putGen, installed, err := h.w.wbCache.InstallPendingChmod(path, landedSize, mode, supersedesQueueGen)
 	if err != nil || !installed {
@@ -312,86 +354,46 @@ func (h *bufferingHandle) persistFailedPostCommitChmod(
 	return putGen, nil
 }
 
-func (h *bufferingHandle) persistPostCommitModeOnLockFailure(
-	snap postCommitModeSnap,
-	landedSize int64,
-	lockErr error,
-) error {
-	h.mu.Lock()
-	if h.unlinked {
-		h.mu.Unlock()
-		return nil
+func (h *bufferingHandle) scheduleDetachedPostCommitReconcile(landedSize int64, snap postCommitModeSnap) {
+	if h == nil || h.w == nil {
+		return
 	}
-	targetPath := h.path
-	if targetPath == "" {
-		targetPath = snap.commitPath
+	stopCh := h.w.postCommitStopChannel()
+	select {
+	case <-stopCh:
+		return
+	default:
 	}
-	fallbackMode, hasFallback := h.pendingMode, h.hasPendingMode
-	seqSnapshot := h.modeSeq
-	canUseInherited := !hasFallback && snap.hasInherited && h.modeSeq == snap.origModeSeq && targetPath == snap.commitPath
-	h.mu.Unlock()
-
-	if canUseInherited && snap.inheritedPutGen != 0 {
-		switch snap.inheritedTrack {
-		case pendingGenCache:
-			if h.w.wbCache != nil && !h.w.isLedgerOwned(targetPath) {
-				if cur, ok := h.w.wbCache.GetMeta(targetPath); ok && cur != nil && cur.PutGen() == snap.inheritedPutGen &&
-					!cur.ModeOutcomeUnknown && !cur.WitnessOnly &&
-					(cur.Kind != staging.PendingConflict || (snap.inheritedGen != 0 && cur.Generation <= snap.inheritedGen)) && cur.HasMode {
-					fallbackMode, hasFallback = cur.Mode, true
-				}
+	h.w.postCommitInFlight.Add(1)
+	h.w.postCommitWg.Add(1)
+	go func() {
+		defer h.w.postCommitWg.Done()
+		defer h.w.postCommitInFlight.Add(-1)
+		bgCtx, cancel := context.WithTimeout(context.Background(), releaseTimeout(landedSize))
+		defer cancel()
+		stopDone := make(chan struct{})
+		go func() {
+			select {
+			case <-stopCh:
+				cancel()
+			case <-stopDone:
 			}
-		case pendingGenQueue:
-			if h.w.opts.Staging != nil && h.w.opts.Staging.Pending != nil {
-				if cur, ok := h.w.opts.Staging.Pending.GetMeta(targetPath); ok && cur != nil && cur.PutGen() == snap.inheritedPutGen &&
-					!cur.ModeOutcomeUnknown && !cur.WitnessOnly &&
-					(cur.Kind != staging.PendingConflict || (snap.inheritedGen != 0 && cur.Generation <= snap.inheritedGen)) && cur.HasMode {
-					fallbackMode, hasFallback = cur.Mode, true
-				}
-			}
-		}
-	}
-	if !hasFallback || targetPath == "" {
-		return lockErr
-	}
-
-	cachePutGen := uint64(0)
-	supersedesQueueGen := uint64(0)
-	if targetPath == snap.commitPath {
-		supersedesQueueGen = snap.supersedesQueueGen
-		if snap.inheritedTrack == pendingGenCache {
-			cachePutGen = snap.inheritedPutGen
-		}
-	}
-	persistedPutGen, persistErr := h.persistFailedPostCommitChmod(targetPath, cachePutGen, snap.inheritedGen, landedSize, fallbackMode, snap.inheritedModeGen, supersedesQueueGen)
-	if persistErr != nil {
-		lockErr = fmt.Errorf("%w; persist chmod pending: %v", lockErr, persistErr)
-	}
-	var shouldSubmit bool
-	h.mu.Lock()
-	if !h.unlinked {
-		if persistedPutGen != 0 {
-			if !h.dirty && (h.landed || (!h.isNew && !h.trunc)) && h.modeSeq == seqSnapshot {
-				h.pendingMode, h.hasPendingMode = 0, false
-			}
-			if h.releasing || h.closed {
-				shouldSubmit = true
-			} else {
-				h.stagedToCache = true
-				h.stagedCacheGen = persistedPutGen
-			}
-		} else if !h.hasPendingMode {
-			h.pendingMode, h.hasPendingMode = fallbackMode&0o7777, true
-		}
-	}
-	h.mu.Unlock()
-	if shouldSubmit && h.w.uploader != nil {
-		h.w.uploader.Submit(targetPath)
-	}
-	return lockErr
+		}()
+		defer close(stopDone)
+		_ = h.reconcilePostCommitMode(bgCtx, landedSize, snap, false)
+	}()
 }
 
 func (h *bufferingHandle) retryPostCommitMode(ctx context.Context, syncCacheUpload, detachCtx bool) error {
+	waitCtx := ctx
+	if detachCtx {
+		var cancel context.CancelFunc
+		waitCtx, cancel = h.w.detachCommitContext(ctx, 0)
+		defer cancel()
+	}
+	if err := h.w.waitPostCommitReconcile(waitCtx); err != nil {
+		return mapErr(err)
+	}
 	h.inlineCommitMu.Lock()
 	defer h.inlineCommitMu.Unlock()
 	return h.retryPostCommitModeLocked(ctx, syncCacheUpload, detachCtx)
