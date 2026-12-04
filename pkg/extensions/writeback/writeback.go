@@ -7788,6 +7788,28 @@ func (w *Writeback) hasUnclosedStagedCacheOwner(path string) bool {
 	return false
 }
 
+func (w *Writeback) hasPendingCacheOwnerOrHandoff(path string, putGen uint64) bool {
+	if w == nil {
+		return false
+	}
+	w.regMu.Lock()
+	handles := make([]*bufferingHandle, 0, len(w.liveByPath[path]))
+	for h := range w.liveByPath[path] {
+		handles = append(handles, h)
+	}
+	w.regMu.Unlock()
+	for _, h := range handles {
+		h.mu.Lock()
+		owns := h.path == path && !h.unlinked &&
+			((!h.releasing && h.stagedToCache) || (h.releasing && !h.closed && putGen != 0 && h.stagedCacheGen == putGen))
+		h.mu.Unlock()
+		if owns {
+			return true
+		}
+	}
+	return false
+}
+
 // submitOrphanedCacheForRollback re-submits any wbCache snapshot at path (or
 // under path+"/" when under is true) whose staging writer closed while marked
 // anonymous during a failed namespace operation.
@@ -9863,7 +9885,7 @@ func (w *Writeback) snapshotPendingOverwrite(path string, writable bool) pending
 		return pendingOverwriteSnap{
 			valid:    true,
 			putGen:   meta.PutGen(),
-			inFlight: (w.uploader != nil && w.uploader.QueuedOrActive(path)) || w.hasUnclosedStagedCacheOwner(path),
+			inFlight: (w.uploader != nil && w.uploader.QueuedOrActive(path)) || w.hasPendingCacheOwnerOrHandoff(path, meta.PutGen()),
 		}
 	}
 	if w.uploader != nil && w.uploader.InFlight(path) {
@@ -9905,7 +9927,7 @@ func (w *Writeback) registerExistingOpenHandle(h *bufferingHandle, writable bool
 			if h.trunc && curMeta.HasMode && !h.hasPendingMode {
 				h.pendingMode, h.hasPendingMode = curMeta.Mode&0o7777, true
 			}
-			if curMeta.BaseRev == 0 || w.uploader == nil || w.uploader.QueuedOrActive(h.path) || w.hasUnclosedStagedCacheOwner(h.path) {
+			if curMeta.BaseRev == 0 || w.uploader == nil || w.uploader.QueuedOrActive(h.path) || w.hasPendingCacheOwnerOrHandoff(h.path, curMeta.PutGen()) {
 				if !h.trunc {
 					h.adoptPendingPayloadMetaLocked(curMeta, pendingGenCache)
 				} else if curMeta.Kind != staging.PendingChmod {

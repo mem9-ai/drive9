@@ -660,7 +660,8 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		}
 		return 0, nil, nil
 	case staging.StagedViewPendingChmod:
-		if err := u.applyPendingChmod(ctx, localPath, meta, meta.Generation, true); err != nil {
+		syncGens.WriteBackGen = meta.Generation
+		if err := u.applyPendingChmod(ctx, localPath, meta, syncGens, true); err != nil {
 			return 0, nil, err
 		}
 		return 0, meta, nil
@@ -1252,6 +1253,10 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 	meta, data, state, viewErr := u.cache.GetMetaAndViewStateWithCallback(localPath, func() {
 		if u.SnapshotStagingGens != nil {
 			stagingGens = u.SnapshotStagingGens(localPath)
+			return
+		}
+		if u.TerminalFailureSeq != nil {
+			stagingGens.TerminalFailureSeq = u.TerminalFailureSeq(localPath)
 		}
 	})
 	switch state {
@@ -1261,7 +1266,8 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 	case staging.StagedViewNoMeta:
 		return // Already uploaded or removed.
 	case staging.StagedViewPendingChmod:
-		_ = u.applyPendingChmod(context.Background(), localPath, meta, meta.Generation, false)
+		stagingGens.WriteBackGen = meta.Generation
+		_ = u.applyPendingChmod(context.Background(), localPath, meta, stagingGens, false)
 		return
 	case staging.StagedViewNoData:
 		_ = u.stagedViewLost(localPath, viewErr)
@@ -1396,7 +1402,7 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 	}
 }
 
-func (u *WriteBackUploader) applyPendingChmod(ctx context.Context, localPath string, meta *staging.WriteBackMeta, gen uint64, sync bool) error {
+func (u *WriteBackUploader) applyPendingChmod(ctx context.Context, localPath string, meta *staging.WriteBackMeta, gens StagingGens, sync bool) error {
 	chmodCtx, chmodCancel := context.WithTimeout(ctx, 30*time.Second)
 	err := u.applyMode(chmodCtx, meta)
 	chmodCancel()
@@ -1411,12 +1417,12 @@ func (u *WriteBackUploader) applyPendingChmod(ctx context.Context, localPath str
 		return nil
 	}
 
-	u.cache.RemoveIfGeneration(localPath, gen)
+	u.cache.RemoveIfGeneration(localPath, gens.WriteBackGen)
 	if u.perf != nil {
 		u.perf.uploaderSuccess.add(1)
 	}
 	if u.OnSuccess != nil {
-		u.OnSuccess(*meta, 0, StagingGens{WriteBackGen: gen})
+		u.OnSuccess(*meta, 0, gens)
 	}
 	return nil
 }

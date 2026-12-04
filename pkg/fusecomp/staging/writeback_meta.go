@@ -778,6 +778,9 @@ func (c *WriteBackCache) getMetaAndView(remotePath string, onLocked func()) (*Wr
 		// The data already landed; only the mode is outstanding, so the .dat is
 		// absent by design and reading it would prune a healthy record.
 		c.mu.Unlock()
+		if onLocked != nil {
+			onLocked()
+		}
 		return &cp, nil, StagedViewPendingChmod, nil
 	}
 	data, state, prunedGen, viewErr := c.getViewStateLocked(remotePath)

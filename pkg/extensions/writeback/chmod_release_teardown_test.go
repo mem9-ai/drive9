@@ -380,7 +380,7 @@ func TestDeferredReleaseTeardownSkipsClosedSnapAndRetiresRenamedShadow(t *testin
 		}
 
 		h.inlineCommitMu.Unlock()
-		if err := h.waitPostCommitReconcile(context.Background()); err != nil {
+		if err := w.waitPostCommitReconcile(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -445,7 +445,7 @@ func TestDeferredReleaseTeardownSkipsClosedSnapAndRetiresRenamedShadow(t *testin
 		w.unlinkedMu.Unlock()
 
 		h.inlineCommitMu.Unlock()
-		if err := h.waitPostCommitReconcile(context.Background()); err != nil {
+		if err := w.waitPostCommitReconcile(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		if w.unlinkedShadowServed("/d2/f") {
@@ -756,5 +756,129 @@ func TestComposeWriteOverFlushedZeroByteFile(t *testing.T) {
 	m, b, s, e := wb.wbCache.GetMetaAndViewState("/f")
 	if e != nil || s != staging.StagedViewOK || string(b) != "X" || m == nil || !m.HasMode || m.Mode != 0o600 {
 		t.Fatalf("after second flush: data=%q meta=%+v state=%v err=%v", b, m, s, e)
+	}
+}
+
+func TestOpenDuringReleaseBeforeUploaderSubmission(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	backend := testbackend.NewBackend()
+	backend.Seed("/f", []byte("start"))
+	chain, wb := newReviewDrainStack(t, backend, nil)
+	first := dispatchOpen(t, chain, "/f", uint32(syscall.O_RDWR))
+	if err := first.Write(ctx, 0, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !wb.hasUnclosedStagedCacheOwner("/f") || wb.uploader.QueuedOrActive("/f") {
+		t.Fatal("expected locally flushed open owner")
+	}
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var unblock sync.Once
+	releaseGate := func() { unblock.Do(func() { close(resume) }) }
+	defer releaseGate()
+	hook := func(g string) {
+		if g == "stage:pathLock" {
+			select {
+			case <-entered:
+				return
+			default:
+				close(entered)
+				<-resume
+			}
+		}
+	}
+	wb.testGateHook.Store(&hook)
+	done := make(chan error, 1)
+	go func() { done <- first.Release(ctx) }()
+	select {
+	case <-ctx.Done():
+		t.Fatal("Release did not reach gate")
+	case <-entered:
+	}
+	trunc := dispatchOpen(t, chain, "/f", uint32(syscall.O_WRONLY|syscall.O_TRUNC))
+	wb.testGateHook.Store(nil)
+	releaseGate()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := wb.uploader.WaitIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, ok := backend.Node("/f")
+	if !ok || string(old.Data) != "first" {
+		t.Fatalf("first image not landed: %+v", old)
+	}
+	if err := trunc.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	drainErr := wb.Drain(ctx)
+	node, _ := backend.Node("/f")
+	if drainErr != nil || len(node.Data) != 0 {
+		t.Fatalf("after first owner landed, truncate release and drain: data=%q err=%v", node.Data, drainErr)
+	}
+}
+
+func TestPendingChmodCompletionClearsObservedTerminalFailureSeq(t *testing.T) {
+	for _, syncMode := range []bool{false, true} {
+		name := "background-uploadOne"
+		if syncMode {
+			name = "sync-uploadSyncWithMetadata"
+		}
+		t.Run(name, func(t *testing.T) {
+			backend := testbackend.NewBackend()
+			backend.Seed("/f", []byte("landed"))
+			server := httptest.NewServer(backend)
+			t.Cleanup(server.Close)
+
+			cache, err := staging.NewWriteBackCache(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ledger, err := staging.NewStaging(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(ledger.Close)
+
+			cl := newTestClient(server.URL)
+			w, err := New(Options{Client: cl, Policy: PolicyWriteBack, WriteCache: cache, Staging: ledger})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = w.Stop(context.Background()) })
+
+			w.queue.recordCommitTerminalFailure(&CommitEntry{Path: "/f"}, errors.New("prior terminal failure"))
+			if w.queue.PathTerminalFailureSeq("/f") == 0 {
+				t.Fatal("fixture: expected non-zero terminal failure seq")
+			}
+			if _, installed, err := cache.InstallPendingChmod("/f", 6, 0o751, 0); err != nil || !installed {
+				t.Fatalf("InstallPendingChmod = (%v, %v)", installed, err)
+			}
+
+			if syncMode {
+				if _, _, err := w.uploader.uploadSyncWithMetadata(context.Background(), "/f"); err != nil {
+					t.Fatalf("uploadSyncWithMetadata failed: %v", err)
+				}
+			} else {
+				w.uploader.Submit("/f")
+				if err := w.uploader.WaitIdle(context.Background()); err != nil {
+					t.Fatalf("WaitIdle failed: %v", err)
+				}
+			}
+
+			if seq := w.queue.PathTerminalFailureSeq("/f"); seq != 0 {
+				t.Fatalf("terminal failure seq after PendingChmod completion = %d, want 0", seq)
+			}
+			if ferr := w.queue.PathTerminalFailure("/f"); ferr != nil {
+				t.Fatalf("PathTerminalFailure(/f) = %v, want nil", ferr)
+			}
+			node, ok := backend.Node("/f")
+			if !ok || node.Mode&0o777 != 0o751 {
+				t.Fatalf("remote /f = %+v (ok=%v), want mode 0751", node, ok)
+			}
+		})
 	}
 }

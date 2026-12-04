@@ -465,7 +465,10 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 	if view.matchedCache && h.w.wbCache != nil {
 		if preApplyModeGen != 0 && view.observedModeGen > preApplyModeGen {
 			var shouldSubmit bool
-			updated, _, _, _, _ := h.w.wbCache.MarkChmodPendingIfPutGeneration(lockedPath, view.cachePutGen, view.allowConflictGen, landedSize, 0, false, preApplyModeGen)
+			updated, _, _, _, merr := h.w.wbCache.MarkChmodPendingIfPutGeneration(lockedPath, view.cachePutGen, view.allowConflictGen, landedSize, 0, false, preApplyModeGen)
+			if merr != nil {
+				return merr
+			}
 			if updated {
 				h.mu.Lock()
 				if h.releasing || h.closed || h.dirty {
@@ -476,6 +479,8 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 				}
 				h.mu.Unlock()
 			}
+			unlockTarget()
+			unlockTarget = nil
 			if shouldSubmit && h.w.uploader != nil {
 				h.w.uploader.Submit(lockedPath)
 			}
