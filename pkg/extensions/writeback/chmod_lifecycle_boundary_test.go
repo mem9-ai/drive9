@@ -362,6 +362,8 @@ func TestStagingModeRequiresMatchingPendingPayload(t *testing.T) {
 		"recorded-current-cache",
 		"sibling-current-cache",
 		"sibling-current-queue",
+		"contained-conflict",
+		"renamed-conflict-queue",
 		"shared-root-only",
 		"queue-with-cache-counter",
 		"newer-payload",
@@ -385,6 +387,14 @@ func TestStagingModeRequiresMatchingPendingPayload(t *testing.T) {
 				source = pendingGenQueue
 				h.supersededPendingSource, h.supersededPendingGen = pendingGenNone, 0
 				h.supersededQueueGen = 10
+			case "contained-conflict":
+				meta.Kind = staging.PendingConflict
+			case "renamed-conflict-queue":
+				source = pendingGenQueue
+				h.supersededPendingSource, h.supersededPendingGen = pendingGenQueue, 10
+				meta.Kind = staging.PendingConflict
+				meta.PutGeneration = 15
+				meta.SupersedesPendingGen = 10
 			case "shared-root-only":
 				meta.PutGeneration, meta.CacheLineageGen = 11, 10
 				h.cacheLineageGen = 10
@@ -399,12 +409,13 @@ func TestStagingModeRequiresMatchingPendingPayload(t *testing.T) {
 			case "unbound":
 				h.supersededPendingGen = 0
 			case "conflict":
+				h.supersededPendingGen = 0
 				meta.Kind = staging.PendingConflict
 			case "unknown":
 				meta.ModeOutcomeUnknown = true
 			}
 			mode, has := h.stagingModeLocked(meta, source)
-			if scenario == "matching" || scenario == "recorded-current-cache" || scenario == "sibling-current-cache" || scenario == "sibling-current-queue" {
+			if scenario == "matching" || scenario == "recorded-current-cache" || scenario == "sibling-current-cache" || scenario == "sibling-current-queue" || scenario == "contained-conflict" || scenario == "renamed-conflict-queue" {
 				if !has || mode != 0o600 {
 					t.Fatal("matching pending permission lost")
 				}

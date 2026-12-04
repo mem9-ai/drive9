@@ -151,11 +151,11 @@ type WriteBackMeta struct {
 	PutGeneration       uint64      `json:"put_generation,omitempty"`
 	OriginPutGeneration uint64      `json:"origin_put_generation,omitempty"`
 	Kind                PendingKind `json:"kind"`
-	BaseRev        int64       `json:"base_rev,omitempty"`
-	ShadowSpill    bool        `json:"shadow_spill,omitempty"`
-	Mode           uint32      `json:"mode,omitempty"`
-	HasMode        bool        `json:"has_mode,omitempty"`
-	ModeGeneration uint64      `json:"mode_generation,omitempty"`
+	BaseRev             int64       `json:"base_rev,omitempty"`
+	ShadowSpill         bool        `json:"shadow_spill,omitempty"`
+	Mode                uint32      `json:"mode,omitempty"`
+	HasMode             bool        `json:"has_mode,omitempty"`
+	ModeGeneration      uint64      `json:"mode_generation,omitempty"`
 	// ModeOutcomeUnknown fences only this payload after mode WAL publication
 	// and compensation both fail. Ordinary conflict/rename witnesses leave it
 	// false; a newly installed payload starts without the fence.
@@ -1238,6 +1238,18 @@ func (c *WriteBackCache) MarkCacheLineage(remotePath string, lineage, expectedGe
 // RenamePending moves a staged pair to a new name and carries its view-loss
 // record with the name.
 func (c *WriteBackCache) RenamePending(oldPath, newPath string) bool {
+	return c.renamePending(oldPath, newPath, false)
+}
+
+// RenamePendingIfDstNotNewer moves oldPath onto newPath unless newPath already
+// holds a strictly newer PutGeneration (for example a flush or PendingChmod
+// published on newPath after directory-rename retargeting), in which case the
+// superseded oldPath entry is retired in place without clobbering newPath.
+func (c *WriteBackCache) RenamePendingIfDstNotNewer(oldPath, newPath string) bool {
+	return c.renamePending(oldPath, newPath, true)
+}
+
+func (c *WriteBackCache) renamePending(oldPath, newPath string, keepNewerDst bool) bool {
 	if oldPath == newPath {
 		return false // no-op rename
 	}
@@ -1255,12 +1267,12 @@ func (c *WriteBackCache) RenamePending(oldPath, newPath string) bool {
 		c.ReleasePathLock(second, pl2)
 		c.ReleasePathLock(first, pl1)
 	}()
-	return c.renamePendingLocked(oldPath, newPath)
+	return c.renamePendingLocked(oldPath, newPath, keepNewerDst)
 }
 
 // renamePendingLocked moves the .dat/.meta pair, the in-memory entry and the
 // view-loss record. The caller holds both endpoints' path locks.
-func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string) bool {
+func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerDst bool) bool {
 	oldMeta := c.MetaFile(oldPath)
 	newDat := c.DatFile(newPath)
 
@@ -1269,6 +1281,17 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string) bool {
 	if !ok {
 		c.mu.Unlock()
 		return false
+	}
+	if keepNewerDst {
+		if dst, hasDst := c.metas[newPath]; hasDst && dst != nil && dst.PutGen() > meta.PutGen() &&
+			!meta.ModeOutcomeUnknown && meta.Kind != PendingConflict {
+			c.deleteMetaLocked(oldPath)
+			c.deleteDataLocked(oldPath)
+			c.mu.Unlock()
+			_ = os.Remove(oldMeta)
+			_ = os.Remove(c.DatFile(oldPath))
+			return false
+		}
 	}
 	updated := cloneWriteBackMeta(meta)
 	kind := meta.Kind
@@ -1674,26 +1697,26 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 	}
 	now := time.Now()
 	meta := WriteBackMeta{
-		Path:              remotePath,
-		CacheLineageGen:   cacheLineage,
-		CacheAncestorGens: append([]uint64(nil), cacheAncestors...),
-		Size:              size,
-		Mtime:             now,
-		CreatedAt:         now,
+		Path:                remotePath,
+		CacheLineageGen:     cacheLineage,
+		CacheAncestorGens:   append([]uint64(nil), cacheAncestors...),
+		Size:                size,
+		Mtime:               now,
+		CreatedAt:           now,
 		Generation:          gen,
 		PutGeneration:       gen,
 		OriginPutGeneration: gen,
 		Kind:                kind,
-		BaseRev:           baseRev,
-		Mode:              mode & posixPermissionModeMask,
-		HasMode:           hasMode,
-		ModeGeneration:    modeGen,
-		DataCRC:           crc32.ChecksumIEEE(data),
-		DataBound:         true,
-		SnapshotID:        snapshotID,
-		ParentSnapshotID:  parentSnapshotID,
-		lineageTrusted:    lineageTrusted,
-		liveAncestors:     append([]string(nil), liveAncestors...),
+		BaseRev:             baseRev,
+		Mode:                mode & posixPermissionModeMask,
+		HasMode:             hasMode,
+		ModeGeneration:      modeGen,
+		DataCRC:             crc32.ChecksumIEEE(data),
+		DataBound:           true,
+		SnapshotID:          snapshotID,
+		ParentSnapshotID:    parentSnapshotID,
+		lineageTrusted:      lineageTrusted,
+		liveAncestors:       append([]string(nil), liveAncestors...),
 	}
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {

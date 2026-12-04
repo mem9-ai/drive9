@@ -106,6 +106,8 @@ type CommitEntry struct {
 	cancelUpload                 context.CancelFunc
 	payload                      []byte
 	payloadBound                 bool
+	AppliedModeGen               uint64
+	PublishedMode                bool
 }
 
 // CommitSuccessFunc is called after a commit queue entry is successfully
@@ -3168,6 +3170,9 @@ func (cq *CommitQueue) onCommitSuccessWithAppliedModeGen(entry *CommitEntry, exp
 			safeLogPrintf("commit queue: journal commit marker not durable for %s: %v (continuing cleanup)", entry.Path, err)
 		}
 	}
+
+	entry.AppliedModeGen = appliedModeGen
+	entry.PublishedMode = remoteModeAlreadyApplied || entry.Kind == staging.PendingNew || entry.HasMode
 
 	// Notify dat9fs to seed readCache + update inode revision before
 	// cleaning up shadow (which is the data source for the cache seed).

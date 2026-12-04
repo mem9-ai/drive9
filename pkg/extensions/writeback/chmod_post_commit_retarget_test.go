@@ -519,10 +519,10 @@ func TestPostCommitModeContextCancellationAndRetargetSafety(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := cache.PutWithBaseRevAndMode("/old", []byte("replacement"), 11, staging.PendingNew, 0, 0o600, true); err != nil {
+		if err := cache.PutWithBaseRevAndMode("/old", []byte("v1"), 2, staging.PendingOverwrite, 1, 0o640, true); err != nil {
 			t.Fatal(err)
 		}
-		oldMeta, _ := cache.GetMeta("/old")
+		origMeta, _ := cache.GetMeta("/old")
 
 		cl := newTestClient(server.URL)
 		cl.SetSmallFileThresholdForTests(1 << 20)
@@ -542,8 +542,8 @@ func TestPostCommitModeContextCancellationAndRetargetSafety(t *testing.T) {
 			pendingMode:             0o755,
 			hasPendingMode:          true,
 			modeSeq:                 1,
-			stagedCacheGen:          oldMeta.PutGen(),
-			supersededPendingGen:    oldMeta.PutGen(),
+			stagedCacheGen:          origMeta.PutGen(),
+			supersededPendingGen:    origMeta.PutGen(),
 			supersededPendingSource: pendingGenCache,
 		}
 		w.track(h)
@@ -561,11 +561,16 @@ func TestPostCommitModeContextCancellationAndRetargetSafety(t *testing.T) {
 			t.Fatal("timed out waiting for PUT")
 		}
 
-		// Simulate h being retargeted to /moved before reconcilePostCommitMode runs,
-		// while /old in wbCache still happens to hold oldMeta.PutGen().
+		// Simulate h being retargeted to /moved while a replacement PendingNew is
+		// staged at /old under /old's path lock before reconcilePostCommitMode runs.
 		h.mu.Lock()
 		h.path = "/moved"
 		h.mu.Unlock()
+		if err := cache.PutWithBaseRevAndMode("/old", []byte("replacement"), 11, staging.PendingNew, 0, 0o600, true); err != nil {
+			t.Fatal(err)
+		}
+		oldLockUnlock := w.pathLocks.lock("/old")
+		defer oldLockUnlock()
 		close(allowAfterPut)
 
 		select {

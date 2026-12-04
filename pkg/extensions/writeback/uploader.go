@@ -40,6 +40,7 @@ type StagingGens struct {
 	PendingIndexGen    uint64
 	ShadowGen          staging.ContentGen
 	TerminalFailureSeq uint64
+	ModePending        bool
 }
 
 // SnapshotStagingGensFunc snapshots the pendingIndex and shadowStore
@@ -754,7 +755,9 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 			return 0, nil, fmt.Errorf("%w; mark chmod pending: %v", err, markErr)
 		}
 		if u.OnSuccess != nil {
-			u.OnSuccess(*meta, committedRev, successGens)
+			pendingGens := successGens
+			pendingGens.ModePending = true
+			u.OnSuccess(*meta, committedRev, pendingGens)
 		}
 		return 0, nil, err
 	}
@@ -1153,7 +1156,9 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 					safeLogPrintf("writeback upload data committed for %s; chmod remains pending", c.path)
 				}
 				if u.OnSuccess != nil {
-					u.OnSuccess(*c.meta, committedRev, c.stagingGens)
+					pendingGens := c.stagingGens
+					pendingGens.ModePending = true
+					u.OnSuccess(*c.meta, committedRev, pendingGens)
 				}
 				c.release()
 				continue
@@ -1383,7 +1388,9 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 			safeLogPrintf("writeback upload data committed for %s; chmod remains pending", localPath)
 		}
 		if u.OnSuccess != nil {
-			u.OnSuccess(*meta, committedRev, stagingGens)
+			pendingGens := stagingGens
+			pendingGens.ModePending = true
+			u.OnSuccess(*meta, committedRev, pendingGens)
 		}
 		safeLogPrintf("%v (will retry on next mount)", modeErr)
 		return

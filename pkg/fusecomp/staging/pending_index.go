@@ -430,6 +430,9 @@ func (idx *PendingIndex) RenamePending(oldPath, newPath string) bool {
 	// Copy fields under read lock.
 	gen := idx.nextGen.Add(1)
 	newMeta := cloneWriteBackMeta(meta)
+	if newMeta.OriginPutGeneration == 0 {
+		newMeta.OriginPutGeneration = meta.OriginPutGen()
+	}
 	newMeta.Path = newPath
 	newMeta.Generation = gen
 	newMeta.PutGeneration = gen
@@ -587,6 +590,9 @@ func (idx *PendingIndex) prepareConflictTransferLocked(oldPath, newPath string, 
 	}
 	gen := idx.nextGen.Add(1)
 	clone := cloneWriteBackMeta(src)
+	if clone.OriginPutGeneration == 0 {
+		clone.OriginPutGeneration = src.OriginPutGen()
+	}
 	clone.Path = newPath
 	clone.Generation = gen
 	clone.PutGeneration = gen
@@ -1228,6 +1234,9 @@ func (idx *PendingIndex) PrepareRename(oldPath, newPath string) (*WriteBackMeta,
 	}
 	gen := idx.nextGen.Add(1)
 	newMeta := cloneWriteBackMeta(meta)
+	if newMeta.OriginPutGeneration == 0 {
+		newMeta.OriginPutGeneration = meta.OriginPutGen()
+	}
 	newMeta.Path = newPath
 	newMeta.Generation = gen
 	newMeta.PutGeneration = gen
@@ -1535,6 +1544,7 @@ func (idx *PendingIndex) EnsureConflictMarker(remotePath string) error {
 	gen := idx.nextGen.Add(1)
 	meta.Generation = gen
 	meta.PutGeneration = gen
+	meta.OriginPutGeneration = gen
 	if err := idx.writeMetaFile(&meta); err != nil {
 		return fmt.Errorf("pending index witness marker for %s: %w", remotePath, err)
 	}
@@ -1763,6 +1773,7 @@ func (idx *PendingIndex) putInternal(meta WriteBackMeta) (uint64, error) {
 	gen := idx.nextGen.Add(1)
 	meta.Generation = gen
 	meta.PutGeneration = gen
+	meta.OriginPutGeneration = gen
 	if meta.HasMode {
 		meta.ModeGeneration = gen
 	}

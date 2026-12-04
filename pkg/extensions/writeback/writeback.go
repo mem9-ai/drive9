@@ -621,14 +621,17 @@ type bufferingHandle struct {
 	// commitInline) when DrainFlush and Release overlap without a commit queue.
 	inlineCommitMu sync.Mutex
 
-	mu                sync.Mutex
-	postCommitActive  int
-	postCommitIdle    chan struct{}
-	postCommitCleanup func()
-	adoptedModePutGen uint64
-	adoptedModeSource pendingGenSource
-	buf               *writebuffer.WriteBuffer
-	dirty             bool
+	mu                      sync.Mutex
+	postCommitActive        int
+	postCommitIdle          chan struct{}
+	postCommitCleanup       func()
+	postCommitFailureSeq    uint64
+	postCommitSupersedesGen uint64
+	adoptedModePutGen       uint64
+	adoptedModeGen          uint64
+	adoptedModeSource       pendingGenSource
+	buf                     *writebuffer.WriteBuffer
+	dirty                   bool
 	// landed records that a commit has already published this handle's
 	// image remotely (guards Release's empty materialization).
 	landed bool
@@ -926,14 +929,15 @@ func New(opts Options) (*Writeback, error) {
 		up.OnSuccess = func(meta staging.WriteBackMeta, committedRev int64, gens StagingGens) {
 			unlock := w.pathLocks.lock(meta.Path)
 			defer unlock()
-			w.acknowledgeUploadedCreate(meta.Path, committedRev, meta.PutGen(), pendingGenCache, meta.PutGen())
+			publishedMode := !gens.ModePending && (meta.Kind == staging.PendingNew || meta.Kind == staging.PendingChmod || meta.HasMode)
+			w.acknowledgeUploadedCreateWithMode(meta.Path, committedRev, meta.PutGen(), pendingGenCache, meta.PutGen(), publishedMode, meta.ModeGeneration)
 			// A landing supersedes a loss record for the path — but only when it
 			// landed a generation at or above the lost one: an older upload
 			// finishing says nothing about an image that died after it. This runs
 			// before the chmod early return: a chmod lands the image too.
 			w.wbCache.ClearViewLossIfGeneration(meta.Path, meta.Generation)
 			if meta.Kind == staging.PendingChmod {
-				if w.queue != nil {
+				if w.queue != nil && !gens.ModePending {
 					w.queue.ClearTerminalFailureIfSeq(meta.Path, gens.TerminalFailureSeq)
 					if meta.SupersedesPendingGen != 0 {
 						w.queue.ResolveSupersededConflict(meta.Path, meta.SupersedesPendingGen)
@@ -971,8 +975,10 @@ func New(opts Options) (*Writeback, error) {
 			// started (a newer queue generation) survives; generation-fenced
 			// on the pending side for the same reason.
 			if w.queue != nil {
-				w.queue.ClearTerminalFailureIfSeq(meta.Path, gens.TerminalFailureSeq)
-				w.queue.ResolveSupersededConflict(meta.Path, meta.SupersedesPendingGen)
+				if !gens.ModePending {
+					w.queue.ClearTerminalFailureIfSeq(meta.Path, gens.TerminalFailureSeq)
+					w.queue.ResolveSupersededConflict(meta.Path, meta.SupersedesPendingGen)
+				}
 				if (w.opts.Staging == nil || !w.opts.Staging.Pending.HasPending(meta.Path)) && !w.hasLiveHandleAtPath(meta.Path) {
 					w.queue.ReclaimRetainedShadow(meta.Path, gens.ShadowGen)
 				}
@@ -1047,7 +1053,7 @@ func New(opts Options) (*Writeback, error) {
 			// Queue entries carry PendingIndexGen, a generation space separate from
 			// the .dat/.meta cache; only use it for live-handle lineage, never
 			// to rebase a cache entry that merely shares the number.
-			w.acknowledgeUploadedCreate(entry.Path, committedRev, entry.PendingIndexGen, pendingGenQueue, 0)
+			w.acknowledgeUploadedCreateWithMode(entry.Path, committedRev, entry.PendingIndexGen, pendingGenQueue, 0, entry.PublishedMode, entry.AppliedModeGen)
 			if committedRev > 0 {
 				w.landedAtRecorded(entry.Path, committedRev, entry.Size, 0, nil, false)
 			}
@@ -1232,6 +1238,10 @@ func (w *Writeback) Start(ctx context.Context) error {
 // failure map is consulted next, so queue-only stacks and transfer records still
 // answer.
 func (w *Writeback) pathTerminalFailure(path string) error {
+	return w.pathTerminalFailureExcludingSeq(path, 0)
+}
+
+func (w *Writeback) pathTerminalFailureExcludingSeq(path string, settledDataSeq uint64) error {
 	if w == nil {
 		return nil
 	}
@@ -1246,7 +1256,16 @@ func (w *Writeback) pathTerminalFailure(path string) error {
 	if err := w.cacheTerminalFailure(path); err != nil {
 		return err
 	}
+	if w.opts.Staging != nil && w.opts.Staging.Pending != nil && w.isLedgerOwned(path) {
+		if meta, ok := w.opts.Staging.Pending.GetMeta(path); ok && meta != nil && meta.ModeOutcomeUnknown {
+			return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, path,
+				errors.Join(staging.ErrPendingConflict, staging.ErrModeUpdateOutcomeUnknown))
+		}
+	}
 	if w.queue != nil {
+		if settledDataSeq != 0 && w.queue.PathTerminalFailureSeq(path) <= settledDataSeq {
+			return nil
+		}
 		return w.queue.PathTerminalFailure(path)
 	}
 	return nil
@@ -2551,11 +2570,15 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		if !hadLocalPending {
 			_, hadLocalPending = w.pendingImageMeta(op.Path)
 		}
+		if !hadLocalPending {
+			_, hadLocalPending = w.livePendingHandleMode(op.Path)
+		}
 		res, err := next(ctx, op)
 		if err == nil && res.Attr != nil {
 			dirtySize, hasDirty := w.liveDirtySizeForInode(0, op.Path)
 			meta, hasPending := w.pendingImageMeta(op.Path)
-			if res.Attr.Kind != fs.KindDir && hadLocalPending && !hasDirty && !hasPending {
+			liveMode, hasLiveMode := w.livePendingHandleMode(op.Path)
+			if res.Attr.Kind != fs.KindDir && hadLocalPending && !hasDirty && !hasPending && !hasLiveMode {
 				refetchOp := *op
 				refetchOp.BypassNamespaceCache = true
 				res, err = next(ctx, &refetchOp)
@@ -2567,6 +2590,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}
 				dirtySize, hasDirty = w.liveDirtySizeForInode(0, op.Path)
 				meta, hasPending = w.pendingImageMeta(op.Path)
+				liveMode, hasLiveMode = w.livePendingHandleMode(op.Path)
 			}
 			// An overwrite without a pending mode cannot synthesize the
 			// whole attr (the remote owns the mode), but its SIZE is newer
@@ -2590,10 +2614,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if hasDirty {
 				res.Attr.Size = dirtySize
 			}
-			if res.Attr.Kind != fs.KindDir {
-				if mode, hasMode := w.livePendingHandleMode(op.Path); hasMode {
-					res.Attr.Mode = (res.Attr.Mode &^ 0o7777) | (mode & 0o7777)
-				}
+			if res.Attr.Kind != fs.KindDir && hasLiveMode {
+				res.Attr.Mode = (res.Attr.Mode &^ 0o7777) | (liveMode & 0o7777)
 			}
 			return res, err
 		}
@@ -3486,7 +3508,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			w.uploader.WaitPath(p)
 			if meta != nil && rev > 0 {
 				landedRev, landedSize = rev, meta.Size
-				w.landedAt(p, rev, meta.Size, 0, nil)
+				w.landedAtRecorded(p, rev, meta.Size, 0, nil, false)
 			}
 			w.resolveLandedStaging(p, rev, supersedesGen, failureSeq)
 			return nil
@@ -3808,7 +3830,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		// conflicted, silently dropping the acknowledged bytes.
 		if landedRev > 0 {
 			w.settleRenamedHandle(op.Path2, landedRev, landedSize)
-			w.landedAt(op.Path2, landedRev, landedSize, 0, nil)
+			w.landedAtRecorded(op.Path2, landedRev, landedSize, 0, nil, false)
 		}
 		// staged descendants migrate to the new
 		// prefix alongside the remote rename.
@@ -3824,7 +3846,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			for _, entry := range w.wbCache.ListByPrefix(prefix) {
 				target := op.Path2 + strings.TrimPrefix(entry.Path, op.Path)
 				oldGen := entry.PutGen()
-				moved := w.wbCache.RenamePending(entry.Path, target)
+				moved := w.wbCache.RenamePendingIfDstNotNewer(entry.Path, target)
 				if moved {
 					if dstMeta, ok := w.wbCache.GetMeta(target); ok && dstMeta != nil {
 						w.rebindMovedCacheGen(target, oldGen, dstMeta.PutGen())
@@ -5062,6 +5084,7 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 		if h.closed {
 			h.mu.Unlock()
 			unlockFlush()
+			_ = h.waitPostCommitReconcile(ctx)
 			if !h.w.waitPathCommitCtx(ctx, curPath) {
 				return fs.StatusErrorOf(gofuse.Status(syscall.EAGAIN))
 			}
@@ -5111,9 +5134,7 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 				h.mu.Unlock()
 				close(myFlight.done)
 			}()
-			supersedesGen, failureSeq := h.stagedLandingFence(uploadPath)
-			unlockFlush()
-			rev, meta, uploadErr := h.w.uploader.uploadSyncWithMetadata(ctx, uploadPath)
+			meta, uploadErr := h.settleSyncCacheUpload(ctx, uploadPath, 0, 0, false, unlockFlush)
 			if uploadErr != nil {
 				landErr = uploadErr
 				return uploadErr
@@ -5122,10 +5143,8 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 				h.mu.Lock()
 				if h.path == uploadPath {
 					h.retireDirtyLocked(stageGen)
-					h.markLandedLocked(rev)
 				}
 				h.mu.Unlock()
-				h.w.resolveLandedStaging(uploadPath, rev, supersedesGen, failureSeq)
 			}
 			return nil
 		}
@@ -5800,22 +5819,9 @@ func (h *bufferingHandle) syncOwnState(ctx context.Context) error {
 	staged, syncPath := h.stagedToCache, h.path
 	h.mu.Unlock()
 	if staged && h.w.uploader != nil {
-		supersedesGen, failureSeq := h.stagedLandingFence(syncPath)
-		rev, meta, err := h.w.uploader.uploadSyncWithMetadata(ctx, syncPath)
-		if err != nil {
+		if _, err := h.settleSyncCacheUpload(ctx, syncPath, 0, 0, false, nil); err != nil {
 			return err
 		}
-		h.mu.Lock()
-		if h.path == syncPath {
-			if meta == nil || h.stagedCacheGen == meta.PutGen() {
-				h.stagedToCache = false
-			}
-			if meta != nil {
-				h.markLandedLocked(rev)
-			}
-		}
-		h.mu.Unlock()
-		h.w.resolveLandedStaging(syncPath, rev, supersedesGen, failureSeq)
 	}
 	// The wait above also ends when the commit terminally failed and was
 	// dropped with local state preserved: an idle path is then
@@ -6011,27 +6017,9 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 			flushPath := h.path
 			h.stagedToCache = true
 			h.mu.Unlock()
-			supersedesGen, failureSeq := h.stagedLandingFence(flushPath)
-			rev, meta, err := h.w.uploader.uploadSyncWithMetadata(ctx, flushPath)
-			if err != nil {
+			if _, err := h.settleSyncCacheUpload(ctx, flushPath, snapshot.size, snapshot.wgen, false, nil); err != nil {
 				return err
 			}
-			// Only metadata consumed by this upload can settle this image;
-			// its landed record was written at the upload's success point
-			// (the uploader's RecordLanding callback). This side retires
-			// exactly the failure state the image superseded.
-			h.w.resolveLandedStaging(flushPath, rev, supersedesGen, failureSeq)
-			h.mu.Lock()
-			if h.path == flushPath {
-				if meta == nil || h.stagedCacheGen == meta.PutGen() {
-					h.stagedToCache = false
-				}
-				h.retireDirtyLocked(snapshot.wgen)
-				if meta != nil {
-					h.markLandedLocked(rev)
-				}
-			}
-			h.mu.Unlock()
 			return nil
 		}
 		if emptyCreate {
@@ -6318,8 +6306,12 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 	h.mu.Unlock()
 	if staged && !unlinked && h.w.uploader != nil && h.w.wbCache != nil {
 		var hasStagedMeta bool
+		var stagedSize int64
 		if checkPath, checkUnlock := h.lockLinkedStagePath(); checkUnlock != nil {
-			_, hasStagedMeta = h.w.wbCache.GetMeta(checkPath)
+			if sm, ok := h.w.wbCache.GetMeta(checkPath); ok && sm != nil {
+				hasStagedMeta = true
+				stagedSize = sm.Size
+			}
 			checkUnlock()
 		}
 		if hasStagedMeta {
@@ -6329,10 +6321,12 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 				// snapshot is stale — refresh it from the current buffer
 				// before submitting (v1: the latest image always wins;
 				// submitting the stale snapshot loses the newer write).
-				if _, err := h.stageToWriteCache(ctx, stageFullDurable); errors.Is(err, errWriteCacheBypass) {
+				if snap, err := h.stageToWriteCache(ctx, stageFullDurable); errors.Is(err, errWriteCacheBypass) {
 					useCache = false
 				} else if err != nil {
 					return err
+				} else if snap != nil {
+					stagedSize = snap.size
 				}
 			}
 			// v1 write-back cache fast path at Release: the Flush snapshot
@@ -6375,26 +6369,11 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 				submitPathUnlock()
 				var syncErr error
 				if h.w.opts.Policy != PolicyWriteBack {
-					upCtx := ctx
-					if !h.w.opts.InterruptibleCommits {
-						var cancel context.CancelFunc
-						upCtx, cancel = h.w.detachCommitContext(ctx, 0)
-						defer cancel()
-					}
-					supersedesGen, failureSeq := h.stagedLandingFence(submitPath)
-					rev, meta, err := h.w.uploader.uploadSyncWithMetadata(upCtx, submitPath)
-					syncErr = err
-					if err == nil {
-						h.w.resolveLandedStaging(submitPath, rev, supersedesGen, failureSeq)
-						if meta != nil {
-							h.mu.Lock()
-							if h.path == submitPath {
-								h.markLandedLocked(rev)
-							}
-							h.mu.Unlock()
+					if _, err := h.settleSyncCacheUpload(ctx, submitPath, stagedSize, 0, true, nil); err != nil {
+						syncErr = err
+						if h.w.wbCache.HasMeta(submitPath) {
+							h.w.uploader.Submit(submitPath)
 						}
-					} else if h.w.wbCache.HasMeta(submitPath) {
-						h.w.uploader.Submit(submitPath)
 					}
 				} else {
 					h.w.uploader.Submit(submitPath)
@@ -6714,6 +6693,10 @@ func (h *bufferingHandle) checkoutDropCleanBuffer() {
 }
 
 func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation uint64, source pendingGenSource, cacheGeneration uint64) {
+	w.acknowledgeUploadedCreateWithMode(path, rev, generation, source, cacheGeneration, true, ^uint64(0))
+}
+
+func (w *Writeback) acknowledgeUploadedCreateWithMode(path string, rev int64, generation uint64, source pendingGenSource, cacheGeneration uint64, publishedMode bool, appliedModeGen uint64) {
 	// Retire the name claim and, for an append opener composed over this
 	// generation, advance its CAS base. A pending-overwrite opener captured
 	// BaseRev R while the upload was in flight; leaving it at R stages its
@@ -6732,6 +6715,7 @@ func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation
 			h.mu.Unlock()
 			continue
 		}
+		wasNew := h.isNew
 		switch {
 		case h.isNew:
 			h.landed = true
@@ -6768,10 +6752,19 @@ func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation
 			// their CAS base to the landed revision.
 			h.baseRev = rev
 		}
-		if !h.dirty && h.hasPendingMode &&
-			((source == pendingGenCache && cacheGeneration != 0 && (h.stagedCacheGen == cacheGeneration || h.supersededPendingGen == cacheGeneration || cacheGenInList(h.cacheAncestorGens, cacheGeneration) || (h.adoptedModeSource == pendingGenCache && h.adoptedModePutGen == cacheGeneration))) ||
-				(source == pendingGenQueue && generation != 0 && (h.supersededPendingGen == generation || h.supersededQueueGen == generation || (h.adoptedModeSource == pendingGenQueue && h.adoptedModePutGen == generation))) ||
-				(h.objGen != 0 && h.adoptedModePutGen == 0)) {
+		adoptedCacheMatch := source == pendingGenCache && cacheGeneration != 0 &&
+			h.adoptedModeSource == pendingGenCache && h.adoptedModePutGen == cacheGeneration &&
+			(h.adoptedModeGen == 0 || appliedModeGen == 0 || h.adoptedModeGen <= appliedModeGen)
+		adoptedQueueMatch := source == pendingGenQueue && generation != 0 &&
+			h.adoptedModeSource == pendingGenQueue && h.adoptedModePutGen == generation &&
+			(h.adoptedModeGen == 0 || appliedModeGen == 0 || h.adoptedModeGen <= appliedModeGen)
+		stagedCacheMatch := source == pendingGenCache && cacheGeneration != 0 && h.adoptedModePutGen == 0 && h.modeSeq == 0 &&
+			(h.stagedCacheGen == cacheGeneration || (h.supersededPendingSource == pendingGenCache && h.supersededPendingGen == cacheGeneration) || cacheGenInList(h.cacheAncestorGens, cacheGeneration))
+		stagedQueueMatch := source == pendingGenQueue && generation != 0 && h.adoptedModePutGen == 0 && h.modeSeq == 0 &&
+			((h.supersededPendingSource == pendingGenQueue && h.supersededPendingGen == generation) || h.supersededQueueGen == generation)
+		unmodifiedCreateMatch := wasNew && h.objGen != 0 && h.modeSeq == 0 && h.adoptedModePutGen == 0
+		if publishedMode && !h.dirty && (!h.trunc || h.buf != nil) && h.hasPendingMode &&
+			(adoptedCacheMatch || adoptedQueueMatch || stagedCacheMatch || stagedQueueMatch || unmodifiedCreateMatch) {
 			h.pendingMode, h.hasPendingMode = 0, false
 			h.noteSettledModeSeqLocked(h.modeSeq)
 		}
@@ -7054,15 +7047,138 @@ func mapErr(err error) error {
 // then a remote stat; a lazy-created file has no remote entry and keeps the
 // create default.
 func (w *Writeback) currentModeOf(ctx context.Context, path string) uint32 {
-	if w.wbCache != nil {
-		if meta, ok := w.wbCache.GetMeta(path); ok && meta.HasMode {
-			return meta.Mode & 0o7777
-		}
+	if mode, ok := w.livePendingHandleMode(path); ok {
+		return mode & 0o7777
+	}
+	if meta, _ := w.pendingMetaTrack(path); meta != nil && !meta.WitnessOnly && meta.HasMode {
+		return meta.Mode & 0o7777
 	}
 	if st, err := w.opts.Client.StatCtx(ctx, w.remotePath(path)); err == nil && st != nil && st.HasMode {
 		return st.Mode & 0o7777
 	}
 	return 0o644
+}
+
+func (w *Writeback) livePendingHandleMode(path string) (uint32, bool) {
+	if w == nil || path == "" {
+		return 0, false
+	}
+	aliasPaths := w.inodeAliasPaths(w.fileInoOf(path, 0, true), path)
+	w.regMu.Lock()
+	seen := make(map[*bufferingHandle]struct{})
+	var cands []*bufferingHandle
+	for _, p := range aliasPaths {
+		for h := range w.liveByPath[p] {
+			if _, dup := seen[h]; dup {
+				continue
+			}
+			seen[h] = struct{}{}
+			cands = append(cands, h)
+		}
+	}
+	w.regMu.Unlock()
+	var bestMode uint32
+	var bestSeq uint64
+	var hasBest bool
+	var fallbackMode uint32
+	var fallbackSeq uint64
+	var hasFallback bool
+	for _, h := range cands {
+		h.mu.Lock()
+		ok := !h.closed && !h.unlinked && pathInList(h.path, aliasPaths) && h.isWritableCapableLocked() && h.hasPendingMode
+		uncomm := ok && (h.dirty || h.isNew || (!h.landed && h.trunc))
+		mode := h.pendingMode & 0o7777
+		seq := h.modeSeq
+		h.mu.Unlock()
+		if uncomm && (!hasBest || seq >= bestSeq) {
+			bestMode, bestSeq, hasBest = mode, seq, true
+		} else if ok && (!hasFallback || seq >= fallbackSeq) {
+			fallbackMode, fallbackSeq, hasFallback = mode, seq, true
+		}
+	}
+	if hasBest {
+		return bestMode, true
+	}
+	return fallbackMode, hasFallback
+}
+
+func (w *Writeback) beginPostCommitReconcile() (chan struct{}, func(), bool) {
+	if w == nil {
+		return nil, nil, false
+	}
+	w.postCommitMu.Lock()
+	defer w.postCommitMu.Unlock()
+	if w.postCommitStopped {
+		return nil, nil, false
+	}
+	if w.postCommitStop == nil {
+		w.postCommitStop = make(chan struct{})
+	}
+	if w.postCommitActive == 0 {
+		w.postCommitIdle = make(chan struct{})
+	}
+	w.postCommitActive++
+	stopCh := w.postCommitStop
+	var once sync.Once
+	done := func() {
+		once.Do(func() {
+			w.postCommitMu.Lock()
+			w.postCommitActive--
+			if w.postCommitActive == 0 && w.postCommitIdle != nil {
+				close(w.postCommitIdle)
+				w.postCommitIdle = nil
+			}
+			w.postCommitMu.Unlock()
+		})
+	}
+	return stopCh, done, true
+}
+
+func (w *Writeback) postCommitActiveCount() int {
+	if w == nil {
+		return 0
+	}
+	w.postCommitMu.Lock()
+	defer w.postCommitMu.Unlock()
+	return w.postCommitActive
+}
+
+func (w *Writeback) stopPostCommitReconcile() {
+	if w == nil {
+		return
+	}
+	w.postCommitMu.Lock()
+	if !w.postCommitStopped {
+		w.postCommitStopped = true
+		if w.postCommitStop != nil {
+			close(w.postCommitStop)
+		}
+	}
+	idle := w.postCommitIdle
+	active := w.postCommitActive
+	w.postCommitMu.Unlock()
+	if active > 0 && idle != nil {
+		<-idle
+	}
+}
+
+func (w *Writeback) waitPostCommitReconcile(ctx context.Context) error {
+	if w == nil {
+		return nil
+	}
+	w.postCommitMu.Lock()
+	idle := w.postCommitIdle
+	active := w.postCommitActive
+	w.postCommitMu.Unlock()
+	if active == 0 || idle == nil {
+		return nil
+	}
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (w *Writeback) statForTruncate(ctx context.Context, path string) (*client.StatResult, bool) {
@@ -7852,13 +7968,95 @@ func (w *Writeback) hasPendingCacheOwnerOrHandoff(path string, putGen uint64) bo
 	for _, h := range handles {
 		h.mu.Lock()
 		owns := h.path == path && !h.unlinked &&
-			((!h.releasing && h.stagedToCache) || (h.releasing && !h.closed && putGen != 0 && h.stagedCacheGen == putGen))
+			((!h.releasing && (h.stagedToCache || (h.drainFlight != nil && !h.closed && (putGen == 0 || h.stagedCacheGen == putGen)))) ||
+				(h.releasing && !h.closed && putGen != 0 && h.stagedCacheGen == putGen))
 		h.mu.Unlock()
 		if owns {
 			return true
 		}
 	}
 	return false
+}
+
+// rebindMovedCacheGen updates every live handle bound to path when
+// wbCache.RenamePending moves an entry and allocates a fresh PutGeneration.
+func (w *Writeback) rebindMovedCacheGen(path string, fromGen, toGen uint64) {
+	if fromGen == 0 || toGen == 0 {
+		return
+	}
+	w.regMu.Lock()
+	cands := make([]*bufferingHandle, 0, len(w.liveByPath[path]))
+	for cand := range w.liveByPath[path] {
+		cands = append(cands, cand)
+	}
+	w.regMu.Unlock()
+	for _, cand := range cands {
+		cand.mu.Lock()
+		if cand.path == path {
+			if cand.stagedCacheGen == fromGen {
+				cand.stagedCacheGen = toGen
+			}
+			if cand.supersededPendingSource == pendingGenCache && cand.supersededPendingGen == fromGen {
+				cand.supersededPendingGen = toGen
+			}
+			if cand.adoptedModeSource == pendingGenCache && cand.adoptedModePutGen == fromGen {
+				cand.adoptedModePutGen = toGen
+			}
+			if cand.cacheLineageGen == fromGen {
+				cand.cacheLineageGen = toGen
+			}
+			for i, g := range cand.cacheAncestorGens {
+				if g == fromGen {
+					cand.cacheAncestorGens[i] = toGen
+				}
+			}
+			for i, g := range cand.truncExcludedGens {
+				if g == fromGen {
+					cand.truncExcludedGens[i] = toGen
+				}
+			}
+		}
+		cand.mu.Unlock()
+	}
+}
+
+func (h *bufferingHandle) settleSyncCacheUpload(
+	ctx context.Context,
+	targetPath string,
+	stagedSize int64,
+	retireWgen uint64,
+	detachIfUninterruptible bool,
+	beforeUpload func(),
+) (*staging.WriteBackMeta, error) {
+	supersedesGen, failureSeq := h.stagedLandingFence(targetPath)
+	if beforeUpload != nil {
+		beforeUpload()
+	}
+	upCtx := ctx
+	if detachIfUninterruptible && !h.w.opts.InterruptibleCommits {
+		var cancel context.CancelFunc
+		upCtx, cancel = h.w.detachCommitContext(ctx, stagedSize)
+		defer cancel()
+	}
+	rev, meta, err := h.w.uploader.uploadSyncWithMetadata(upCtx, targetPath)
+	if err != nil {
+		return nil, err
+	}
+	h.w.resolveLandedStaging(targetPath, rev, supersedesGen, failureSeq)
+	h.mu.Lock()
+	if h.path == targetPath {
+		if meta == nil || h.stagedCacheGen == meta.PutGen() {
+			h.stagedToCache = false
+		}
+		if retireWgen != 0 {
+			h.retireDirtyLocked(retireWgen)
+		}
+		if meta != nil {
+			h.markLandedLocked(rev)
+		}
+	}
+	h.mu.Unlock()
+	return meta, nil
 }
 
 // submitOrphanedCacheForRollback re-submits any wbCache snapshot at path (or
@@ -9104,16 +9302,8 @@ func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.R
 		meta.Kind != staging.PendingConflict && !meta.WitnessOnly && !meta.ModeOutcomeUnknown {
 		if !trunc {
 			h.adoptPendingPayloadMetaLocked(meta, track)
-		} else if track == pendingGenCache && meta.Kind != staging.PendingChmod {
-			h.cacheLineageGen = meta.CacheLineageGen
-			if h.cacheLineageGen == 0 {
-				h.cacheLineageGen = meta.PutGen()
-			}
-			h.cacheAncestorGens = mergeCacheAncestorGens(meta.CacheAncestorGens, meta.PutGen())
-			h.truncExcludedGens = append([]uint64(nil), h.cacheAncestorGens...)
-			if h.baseRev == 0 && meta.BaseRev > 0 {
-				h.baseRev = meta.BaseRev
-			}
+		} else if track == pendingGenCache {
+			h.adoptTruncCacheLineageLocked(meta)
 		}
 		if trunc && !h.hasPendingMode && meta.HasMode {
 			h.pendingMode, h.hasPendingMode = meta.Mode, true
@@ -9312,7 +9502,7 @@ func (w *Writeback) objLandedMutSeq(objGen uint64) uint64 {
 	return seq
 }
 
-func (w *Writeback) acknowledgeObjGenStage(objGen, wbGen uint64, exclude *bufferingHandle) {
+func (w *Writeback) acknowledgeObjGenStage(objGen, wbGen uint64, carriesMode bool, modeGen uint64, exclude *bufferingHandle) {
 	if w == nil || objGen == 0 || wbGen == 0 {
 		return
 	}
@@ -9330,10 +9520,11 @@ func (w *Writeback) acknowledgeObjGenStage(objGen, wbGen uint64, exclude *buffer
 			if !sib.appendParticipant() {
 				sib.cacheAncestorGens = mergeCacheAncestorGens(sib.cacheAncestorGens, wbGen)
 			}
-			if !sib.dirty {
+			if carriesMode && !sib.dirty && (sib.landed || !sib.trunc) {
 				sib.pendingMode, sib.hasPendingMode = 0, false
 				sib.noteSettledModeSeqLocked(sib.modeSeq)
 				sib.adoptedModePutGen = wbGen
+				sib.adoptedModeGen = modeGen
 				sib.adoptedModeSource = pendingGenCache
 			}
 		}
@@ -9341,7 +9532,7 @@ func (w *Writeback) acknowledgeObjGenStage(objGen, wbGen uint64, exclude *buffer
 	}
 }
 
-func (w *Writeback) acknowledgeObjGenQueueStage(objGen, pendingGen uint64, exclude *bufferingHandle) {
+func (w *Writeback) acknowledgeObjGenQueueStage(objGen, pendingGen uint64, carriesMode bool, modeGen uint64, exclude *bufferingHandle) {
 	if w == nil || objGen == 0 || pendingGen == 0 {
 		return
 	}
@@ -9359,10 +9550,11 @@ func (w *Writeback) acknowledgeObjGenQueueStage(objGen, pendingGen uint64, exclu
 			if !sib.appendParticipant() && pendingGen > sib.supersededQueueGen {
 				sib.supersededQueueGen = pendingGen
 			}
-			if !sib.dirty {
+			if carriesMode && !sib.dirty && (sib.landed || !sib.trunc) {
 				sib.pendingMode, sib.hasPendingMode = 0, false
 				sib.noteSettledModeSeqLocked(sib.modeSeq)
 				sib.adoptedModePutGen = pendingGen
+				sib.adoptedModeGen = modeGen
 				sib.adoptedModeSource = pendingGenQueue
 			}
 		}
@@ -10002,16 +10194,8 @@ func (w *Writeback) registerExistingOpenHandle(h *bufferingHandle, writable bool
 			if curMeta.BaseRev == 0 || w.uploader == nil || w.uploader.QueuedOrActive(h.path) || w.hasPendingCacheOwnerOrHandoff(h.path, curMeta.PutGen()) {
 				if !h.trunc {
 					h.adoptPendingPayloadMetaLocked(curMeta, pendingGenCache)
-				} else if curMeta.Kind != staging.PendingChmod {
-					h.cacheLineageGen = curMeta.CacheLineageGen
-					if h.cacheLineageGen == 0 {
-						h.cacheLineageGen = curMeta.PutGen()
-					}
-					h.cacheAncestorGens = mergeCacheAncestorGens(curMeta.CacheAncestorGens, curMeta.PutGen())
-					h.truncExcludedGens = append([]uint64(nil), h.cacheAncestorGens...)
-					if h.baseRev == 0 && curMeta.BaseRev > 0 {
-						h.baseRev = curMeta.BaseRev
-					}
+				} else {
+					h.adoptTruncCacheLineageLocked(curMeta)
 				}
 			}
 		}
@@ -10582,7 +10766,7 @@ func (w *Writeback) verifySelfLanding(ctx context.Context, path string, size int
 	// identity the upload protocol itself defines. The landed record stays
 	// identity-less (no retained bytes): this proof binds the ROW, not a
 	// cache entry, so nothing downstream may rebase on it.
-	w.landedAt(path, st.Revision, size, 0, nil)
+	w.landedAtRecorded(path, st.Revision, size, 0, nil, false)
 	return selfLandingProof{rev: st.Revision}, nil
 }
 
@@ -10947,13 +11131,19 @@ func (h *bufferingHandle) ensureBufferLocked(ctx context.Context) error {
 			h.adoptPendingPayloadMetaLocked(meta, pendingGenCache)
 			h.baseLoaded = true
 			return nil
-		} else if (state == staging.StagedViewTerminal || state == staging.StagedViewNoData) &&
-			h.stagedCacheGen == 0 && h.supersededPendingSource == pendingGenCache {
-			h.supersededPendingGen = 0
-			h.supersededQueueGen = 0
-			h.supersededPendingSource = pendingGenNone
-			h.cacheLineageGen = 0
-			h.cacheAncestorGens = nil
+		} else if (state == staging.StagedViewTerminal || state == staging.StagedViewNoData) && h.stagedCacheGen == 0 {
+			if h.supersededPendingSource == pendingGenCache {
+				h.supersededPendingGen = 0
+				h.supersededQueueGen = 0
+				h.supersededPendingSource = pendingGenNone
+				h.cacheLineageGen = 0
+				h.cacheAncestorGens = nil
+			}
+			if h.adoptedModeSource == pendingGenCache {
+				h.adoptedModePutGen = 0
+				h.adoptedModeGen = 0
+				h.adoptedModeSource = pendingGenNone
+			}
 		}
 	}
 	if ledgerOwned {
@@ -11214,10 +11404,20 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 				h.mu.Unlock()
 			}
 		}
+		if st != nil && st.Pending != nil {
+			if lmeta, lok := st.Pending.GetMeta(stagePath); lok && lmeta != nil && lmeta.ModeOutcomeUnknown {
+				unlock()
+				return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, stagePath, errors.Join(staging.ErrPendingConflict, staging.ErrModeUpdateOutcomeUnknown))
+			}
+		}
 		pendingModeMeta, pendingModeSource := w.pendingMetaTrack(stagePath)
 		var cacheMeta *staging.WriteBackMeta
 		if w.wbCache != nil {
 			if meta, ok := w.wbCache.GetMeta(stagePath); ok && meta != nil {
+				if meta.ModeOutcomeUnknown {
+					unlock()
+					return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, stagePath, errors.Join(staging.ErrPendingConflict, staging.ErrModeUpdateOutcomeUnknown))
+				}
 				cacheMeta = meta
 			}
 		}
@@ -11432,13 +11632,14 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		// v1 publishStagedSnapshotLineageLocked: the staged snapshot becomes
 		// this handle's content identity — the next staging parents on it.
 		h.contentSnapshotID = snapshotID
-		stageObjGen := uint64(0)
-		if !h.appendParticipant() {
-			stageObjGen = h.objGen
-		}
+		stageObjGen := h.objGen
 		h.mu.Unlock()
 		if stageObjGen != 0 {
-			w.acknowledgeObjGenQueueStage(stageObjGen, pendingGen, h)
+			var queuedModeGen uint64
+			if hasMode {
+				queuedModeGen = pendingGen
+			}
+			w.acknowledgeObjGenQueueStage(stageObjGen, pendingGen, hasMode || kind == staging.PendingNew, queuedModeGen, h)
 		}
 		unlock()
 		return nil
@@ -11722,7 +11923,7 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 		return nil
 	}
 	if !h.dirty || h.buf == nil {
-		retryMode := !h.unlinked && (h.stagedToCache || h.postCommitActive > 0 || (h.landed && !h.isNew && h.hasPendingMode))
+		retryMode := !h.unlinked && (h.stagedToCache || h.postCommitActive > 0 || (h.landed && !h.isNew && h.hasPendingMode) || h.postCommitFailureSeq != 0 || h.postCommitSupersedesGen != 0)
 		releasing := h.releasing
 		h.mu.Unlock()
 		if retryMode {
@@ -11771,7 +11972,7 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 	defer h.inlineCommitMu.Unlock()
 	h.mu.Lock()
 	if h.closed || h.unlinked || !h.dirty || h.buf == nil {
-		retryMode := !h.closed && !h.unlinked && (h.stagedToCache || h.postCommitActive > 0 || (h.landed && !h.isNew && h.hasPendingMode))
+		retryMode := !h.closed && !h.unlinked && (h.stagedToCache || h.postCommitActive > 0 || (h.landed && !h.isNew && h.hasPendingMode) || h.postCommitFailureSeq != 0 || h.postCommitSupersedesGen != 0)
 		releasing := h.releasing
 		h.mu.Unlock()
 		if retryMode {
@@ -12046,6 +12247,7 @@ func (h *bufferingHandle) finishStreaming(ctx context.Context) error {
 
 type writeCacheSnapshot struct {
 	wgen uint64
+	size int64
 }
 
 // stageToWriteCache writes the buffered image into the .dat/.meta cache
@@ -12253,7 +12455,7 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 		return nil, err
 	}
 	image := h.buf.Bytes()
-	snapshot := &writeCacheSnapshot{wgen: h.wgen}
+	snapshot := &writeCacheSnapshot{wgen: h.wgen, size: size}
 	baseRev := h.baseRev
 	mode, hasMode := h.stagingModeLocked(pendingMeta, pendingTrack)
 	modeSeq := h.modeSeq
@@ -12388,8 +12590,12 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 		h.cacheAncestorGens = mergeCacheAncestorGens(cacheAncestors, wbGen)
 		h.mu.Unlock()
 	}
-	if h.objGen != 0 && !h.appendParticipant() {
-		h.w.acknowledgeObjGenStage(h.objGen, wbGen, h)
+	if h.objGen != 0 {
+		var stagedModeGen uint64
+		if hasMode {
+			stagedModeGen = wbGen
+		}
+		h.w.acknowledgeObjGenStage(h.objGen, wbGen, hasMode || isNew, stagedModeGen, h)
 	}
 	// v1 seeded the read cache with the staged image at the flush
 	// boundary: readers during the async landing serve these bytes instead

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -615,6 +616,266 @@ func TestCleanAppendAndCoOpenModeRetirementAndHardlinkLiveMode(t *testing.T) {
 		w.track(hDirtyAlias)
 		if gotMode, gotHas := w.livePendingHandleMode("/hl-b"); !gotHas || gotMode != 0o754 {
 			t.Fatalf("livePendingHandleMode(/hl-b) across hardlink alias = (%04o, %v), want (0754, true)", gotMode, gotHas)
+		}
+	})
+}
+
+func TestPostCommitParentDirRenameRacesAndDoubleRenameOrigin(t *testing.T) {
+	t.Run("double-rename-preserves-inherited-cache-origin-and-lands-mode", func(t *testing.T) {
+		ctx := context.Background()
+		backend := testbackend.NewBackend()
+		backend.Seed("/c/f", []byte("v1"))
+		server := httptest.NewServer(backend)
+		defer server.Close()
+
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := New(Options{Client: newTestClient(server.URL), Policy: PolicyCloseSync, WriteCache: cache})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = w.Stop(ctx) }()
+
+		if err := cache.PutWithBaseRevAndMode("/a/f", []byte("v1"), 2, staging.PendingOverwrite, 1, 0o600, true); err != nil {
+			t.Fatal(err)
+		}
+		if !cache.RenamePending("/a/f", "/b/f") {
+			t.Fatal("first rename failed")
+		}
+		bMeta, ok := cache.GetMeta("/b/f")
+		if !ok || bMeta == nil {
+			t.Fatal("missing /b/f meta")
+		}
+		h := &bufferingHandle{
+			w:                       w,
+			path:                    "/b/f",
+			flags:                   uint32(syscall.O_RDWR),
+			landed:                  true,
+			baseRev:                 1,
+			baseSize:                2,
+			stagedCacheGen:          bMeta.PutGen(),
+			stagedToCache:           true,
+			supersededPendingGen:    bMeta.PutGen(),
+			supersededPendingSource: pendingGenCache,
+			cacheAncestorGens:       []uint64{bMeta.PutGen()},
+		}
+		w.track(h)
+		snap := h.capturePostCommitModeSnap("/b/f")
+		if !cache.RenamePending("/b/f", "/c/f") {
+			t.Fatal("second rename failed")
+		}
+		w.retarget("/b", "/c")
+		cMeta, ok := cache.GetMeta("/c/f")
+		if !ok || cMeta == nil {
+			t.Fatal("missing /c/f meta")
+		}
+		w.rebindMovedCacheGen("/c/f", bMeta.PutGen(), cMeta.PutGen())
+
+		if err := h.reconcilePostCommitMode(ctx, 2, snap, false); err != nil {
+			t.Fatalf("reconcilePostCommitMode failed: %v", err)
+		}
+		node, ok := backend.Node("/c/f")
+		if !ok || node.Mode&0o777 != 0o600 {
+			t.Fatalf("remote mode at /c/f = %04o (ok=%v), want 0600", node.Mode&0o777, ok)
+		}
+		if cache.HasMeta("/c/f") {
+			t.Fatal("expected /c/f wbCache entry retired after mode settled")
+		}
+	})
+
+	t.Run("zero-mode-gen-cache-entry-preserves-concurrent-chmod-after-rename", func(t *testing.T) {
+		ctx := context.Background()
+		backend := testbackend.NewBackend()
+		backend.Seed("/d1/f", []byte("v1"))
+		inChmod := make(chan struct{})
+		releaseChmod := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockChmod := func() { releaseOnce.Do(func() { close(releaseChmod) }) }
+		defer unblockChmod()
+		var entered sync.Once
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.RawQuery == "chmod" && strings.HasSuffix(r.URL.Path, "/d1/f") {
+				entered.Do(func() { close(inChmod) })
+				<-releaseChmod
+			}
+			backend.ServeHTTP(rw, r)
+		}))
+		defer server.Close()
+
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := New(Options{Client: newTestClient(server.URL), Policy: PolicyCloseSync, WriteCache: cache})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = w.Stop(ctx) }()
+
+		// Stage without mode so ModeGeneration == 0 (preApplyModeGen == 0).
+		if err := cache.PutWithBaseRevAndMode("/d1/f", []byte("v1"), 2, staging.PendingOverwrite, 1, 0, false); err != nil {
+			t.Fatal(err)
+		}
+		m1, _ := cache.GetMeta("/d1/f")
+		h := &bufferingHandle{
+			w:                       w,
+			path:                    "/d1/f",
+			flags:                   uint32(syscall.O_RDWR),
+			landed:                  true,
+			baseRev:                 1,
+			baseSize:                2,
+			pendingMode:             0o640,
+			hasPendingMode:          true,
+			modeSeq:                 1,
+			stagedCacheGen:          m1.PutGen(),
+			stagedToCache:           true,
+			supersededPendingGen:    m1.PutGen(),
+			supersededPendingSource: pendingGenCache,
+			cacheAncestorGens:       []uint64{m1.PutGen()},
+		}
+		w.track(h)
+		snap := h.capturePostCommitModeSnap("/d1/f")
+		if snap.inheritedModeGen != 0 {
+			t.Fatalf("expected inheritedModeGen=0, got %d", snap.inheritedModeGen)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- h.reconcilePostCommitMode(ctx, 2, snap, false)
+		}()
+		<-inChmod
+
+		if err := newTestClient(server.URL).RenameCtx(ctx, "/d1/f", "/d2/f"); err != nil {
+			t.Fatal(err)
+		}
+		w.retarget("/d1", "/d2")
+		if !cache.RenamePending("/d1/f", "/d2/f") {
+			t.Fatal("RenamePending failed")
+		}
+		m2, _ := cache.GetMeta("/d2/f")
+		w.rebindMovedCacheGen("/d2/f", m1.PutGen(), m2.PutGen())
+		// Concurrent chmod on moved entry transitions ModeGeneration 0 -> >0.
+		if err := cache.UpdateMode("/d2/f", 0o751); err != nil {
+			t.Fatal(err)
+		}
+		unblockChmod()
+		if rerr := <-errCh; rerr != nil {
+			t.Fatalf("reconcilePostCommitMode failed: %v", rerr)
+		}
+
+		after, ok := cache.GetMeta("/d2/f")
+		if !ok || after == nil || after.Kind != staging.PendingChmod || after.Mode != 0o751 {
+			t.Fatalf("concurrent 0->N chmod lost on moved cache entry: %+v (ok=%v)", after, ok)
+		}
+	})
+
+	t.Run("relock-after-503-skips-stale-mode-when-newer-chmod-settled-and-retires-pre-rename-cache", func(t *testing.T) {
+		ctx := context.Background()
+		backend := testbackend.NewBackend()
+		backend.Seed("/d1/f", []byte("v1"))
+		inChmod := make(chan struct{})
+		releaseChmod := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockChmod := func() { releaseOnce.Do(func() { close(releaseChmod) }) }
+		defer unblockChmod()
+		var failChmod atomic.Bool
+		failChmod.Store(true)
+		var entered sync.Once
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.RawQuery == "chmod" && failChmod.Load() {
+				entered.Do(func() { close(inChmod) })
+				<-releaseChmod
+				http.Error(rw, "transient", http.StatusServiceUnavailable)
+				return
+			}
+			backend.ServeHTTP(rw, r)
+		}))
+		defer server.Close()
+
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := New(Options{Client: newTestClient(server.URL), Policy: PolicyCloseSync, WriteCache: cache})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = w.Stop(ctx) }()
+
+		if err := cache.PutWithBaseRevAndMode("/d1/f", []byte("v1"), 2, staging.PendingOverwrite, 1, 0o600, true); err != nil {
+			t.Fatal(err)
+		}
+		m1, _ := cache.GetMeta("/d1/f")
+		h := &bufferingHandle{
+			w:                       w,
+			path:                    "/d1/f",
+			flags:                   uint32(syscall.O_RDWR),
+			landed:                  true,
+			baseRev:                 1,
+			baseSize:                2,
+			stagedCacheGen:          m1.PutGen(),
+			stagedToCache:           true,
+			supersededPendingGen:    m1.PutGen(),
+			supersededPendingSource: pendingGenCache,
+			cacheAncestorGens:       []uint64{m1.PutGen()},
+		}
+		w.track(h)
+		snap := h.capturePostCommitModeSnap("/d1/f")
+
+		// Hold /d2/f lock so reconcilePostCommitMode pauses in relock while a newer chmod settles.
+		d2Unlock := w.pathLocks.lock("/d2/f")
+		d2Held := true
+		defer func() {
+			if d2Held {
+				d2Unlock()
+			}
+		}()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- h.reconcilePostCommitMode(ctx, 2, snap, false)
+		}()
+		<-inChmod
+
+		// Simulate the window between w.retarget and wbCache.RenamePending: /d1/f is still in wbCache!
+		if err := newTestClient(server.URL).RenameCtx(ctx, "/d1/f", "/d2/f"); err != nil {
+			t.Fatal(err)
+		}
+		w.retarget("/d1", "/d2")
+		unblockChmod()
+
+		// Wait until reconcilePostCommitMode finishes failing applyPostCommitMode and unlocks /d1/f.
+		u1 := w.pathLocks.lock("/d1/f")
+		u1()
+		failChmod.Store(false)
+
+		// Settle a newer mode (0755) remotely on /d2/f and advance h.settledModeSeq > seqSnapshot.
+		if err := newTestClient(server.URL).ChmodCtx(ctx, "/d2/f", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		h.mu.Lock()
+		h.modeSeq = 5
+		h.noteSettledModeSeqLocked(5)
+		h.pendingMode, h.hasPendingMode = 0, false
+		h.mu.Unlock()
+
+		d2Unlock()
+		d2Held = false
+		if rerr := <-errCh; rerr != nil {
+			t.Fatalf("expected superseded mode error suppressed, got %v", rerr)
+		}
+		// Pre-RenamePending /d1/f cache entry must already be retired so a subsequent RenamePending is a no-op.
+		if cache.HasMeta("/d1/f") || cache.RenamePending("/d1/f", "/d2/f") {
+			t.Fatal("stale pre-RenamePending cache entry survived at /d1/f")
+		}
+		if m, ok := cache.GetMeta("/d2/f"); ok {
+			t.Fatalf("stale modeSnapshot persisted over newer settled remote chmod: %+v", m)
+		}
+		node, ok := backend.Node("/d2/f")
+		if !ok || node.Mode&0o777 != 0o755 {
+			t.Fatalf("remote mode at /d2/f = %04o (ok=%v), want 0755", node.Mode&0o777, ok)
 		}
 	})
 }
