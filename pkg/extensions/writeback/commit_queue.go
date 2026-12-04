@@ -3261,6 +3261,15 @@ func (cq *CommitQueue) onCommitSuccessWithAppliedModeGen(entry *CommitEntry, exp
 			return lerr
 		}
 		if lateApplied {
+			if cq.journal != nil {
+				if jerr := cq.journal.AppendSync(staging.JournalEntry{
+					Op:   staging.JournalCommit,
+					Path: entry.Path,
+				}); jerr != nil {
+					markerErr = jerr
+					safeLogPrintf("commit queue: post-mode journal commit marker not durable for %s: %v (continuing cleanup)", entry.Path, jerr)
+				}
+			}
 			entry.AppliedModeGen = appliedModeGen
 			entry.PublishedMode = true
 			if cq.OnModeApplied != nil {
@@ -3277,7 +3286,7 @@ func (cq *CommitQueue) onCommitSuccessWithAppliedModeGen(entry *CommitEntry, exp
 				return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, entry.Path,
 					errors.Join(staging.ErrPendingConflict, staging.ErrModeUpdateOutcomeUnknown))
 			}
-			if meta.Kind == staging.PendingConflict && meta.Generation != meta.PutGen() {
+			if meta.MarkedConflict || (meta.Kind == staging.PendingConflict && meta.Generation != meta.PutGen()) {
 				break
 			}
 			retireGen = meta.Generation

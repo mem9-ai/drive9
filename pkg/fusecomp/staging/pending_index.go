@@ -633,6 +633,7 @@ func (idx *PendingIndex) prepareConflictTransferLocked(oldPath, newPath string, 
 func (idx *PendingIndex) writePreparedWitness(prepared *WriteBackMeta) error {
 	witness := cloneWriteBackMeta(prepared)
 	witness.Kind = PendingConflict
+	witness.MarkedConflict = true
 	return idx.writeMetaFile(&witness)
 }
 
@@ -877,6 +878,7 @@ func (idx *PendingIndex) RestoreKindIfGeneration(path string, expectedGen uint64
 	if src, ok := idx.items[path]; ok && src != nil && src.Generation == expectedGen {
 		cp := cloneWriteBackMeta(src)
 		cp.Kind = kind
+		cp.MarkedConflict = false
 		snapshot = &cp
 	}
 	idx.mu.RUnlock()
@@ -889,6 +891,7 @@ func (idx *PendingIndex) RestoreKindIfGeneration(path string, expectedGen uint64
 	idx.mu.Lock()
 	if src, ok := idx.items[path]; ok && src != nil && src.Generation == expectedGen {
 		src.Kind = kind
+		src.MarkedConflict = false
 	}
 	idx.mu.Unlock()
 }
@@ -1507,6 +1510,7 @@ func (idx *PendingIndex) MarkConflict(remotePath string) error {
 	// Build a copy with the conflict marker for disk persistence.
 	conflicted := *meta
 	conflicted.Kind = PendingConflict
+	conflicted.MarkedConflict = true
 	idx.mu.RUnlock()
 
 	// Persist to disk first so crash recovery also sees the conflict marker.
@@ -1523,6 +1527,7 @@ func (idx *PendingIndex) MarkConflict(remotePath string) error {
 	idx.mu.Lock()
 	if m, exists := idx.items[remotePath]; exists {
 		m.Kind = PendingConflict
+		m.MarkedConflict = true
 	}
 	idx.mu.Unlock()
 	return nil
@@ -1547,10 +1552,11 @@ func (idx *PendingIndex) EnsureConflictMarker(remotePath string) error {
 		return nil
 	}
 	meta := WriteBackMeta{
-		Path:        remotePath,
-		Kind:        PendingConflict,
-		WitnessOnly: true,
-		LayerClean:  false,
+		Path:           remotePath,
+		Kind:           PendingConflict,
+		MarkedConflict: true,
+		WitnessOnly:    true,
+		LayerClean:     false,
 	}
 	gen := idx.nextGen.Add(1)
 	meta.Generation = gen
@@ -1609,6 +1615,7 @@ func (idx *PendingIndex) markConflictIfMatch(remotePath string, match func(*Writ
 	}
 	conflicted := *meta
 	conflicted.Kind = PendingConflict
+	conflicted.MarkedConflict = true
 	idx.mu.RUnlock()
 
 	metaBytes, err := json.Marshal(&conflicted)
@@ -1623,6 +1630,7 @@ func (idx *PendingIndex) markConflictIfMatch(remotePath string, match func(*Writ
 	idx.mu.Lock()
 	if m, exists := idx.items[remotePath]; exists && m != nil && match(m) {
 		m.Kind = PendingConflict
+		m.MarkedConflict = true
 		idx.mu.Unlock()
 		return true, nil
 	}
@@ -1778,6 +1786,7 @@ func (idx *PendingIndex) putInternal(meta WriteBackMeta) (uint64, error) {
 	if previous := idx.items[remotePath]; previous != nil && previous.Kind == PendingConflict {
 		meta.Kind = PendingConflict
 	}
+	meta.MarkedConflict = false
 	idx.mu.RUnlock()
 	meta.Mtime = time.Now()
 	meta.CreatedAt = meta.Mtime

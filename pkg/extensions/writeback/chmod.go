@@ -534,12 +534,6 @@ func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireCl
 		h.noteSettledModeSeqLocked(mySeq)
 		retirePath := h.path
 		failSeq, supGen := h.postCommitFailureSeq, h.postCommitSupersedesGen
-		if supGen == 0 && h.landed && !h.dirty {
-			supGen = h.supersededQueueGen
-			if supGen == 0 && h.supersededPendingSource == pendingGenQueue {
-				supGen = h.supersededPendingGen
-			}
-		}
 		h.postCommitFailureSeq, h.postCommitSupersedesGen = 0, 0
 		doPropagate := false
 		propagateObjGen := uint64(0)
@@ -897,7 +891,7 @@ func (h *bufferingHandle) adoptTruncCacheLineageLocked(meta *staging.WriteBackMe
 }
 
 func (h *bufferingHandle) containsPendingPayloadLocked(meta *staging.WriteBackMeta, source pendingGenSource) bool {
-	if meta == nil || meta.PutGen() == 0 {
+	if meta == nil || meta.PutGen() == 0 || meta.UncontainedFence {
 		return false
 	}
 	switch source {

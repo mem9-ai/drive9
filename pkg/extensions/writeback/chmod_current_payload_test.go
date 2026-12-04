@@ -416,7 +416,7 @@ func TestReconcileDirtyRaceQueueUnknownFenceAndRestartRenameFence(t *testing.T) 
 		t.Fatalf("carrySup missed SupersedesPendingGen or Generation bump: before=%+v after=%+v", s2Before, s2After)
 	}
 
-	// 4. Read-only cache-dir mode migration failure persists terminal fence across restart.
+	// 4. Read-only cache-dir and .meta mode migration failure flushes terminal fence once writable across restart.
 	_, _ = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpMkdir, Path: "/r1", Mode: 0o755})
 	roOld := open(t, ch, "/r1/f")
 	_ = roOld.Write(ctx, 0, []byte("OLD"))
@@ -428,11 +428,18 @@ func TestReconcileDirtyRaceQueueUnknownFenceAndRestartRenameFence(t *testing.T) 
 		roChild = open(t, ch, "/r2/f")
 		_ = roChild.Write(ctx, 0, []byte("NEW"))
 		_ = roChild.Flush(ctx)
+		_ = os.Chmod(cache.MetaFile("/r1/f"), 0o444)
+		_ = os.Chmod(cache.MetaFile("/r2/f"), 0o444)
 		_ = os.Chmod(filepath.Dir(cache.MetaFile("/r2/f")), 0o555)
 		return res, rerr
 	})
 	_ = os.Chmod(filepath.Dir(cache.MetaFile("/r2/f")), 0o755)
+	_ = os.Chmod(cache.MetaFile("/r1/f"), 0o600)
+	_ = os.Chmod(cache.MetaFile("/r2/f"), 0o600)
 	if os.Geteuid() != 0 {
+		if syncErr := roChild.Sync(ctx); syncErr == nil {
+			t.Fatal("expected live Sync to fail closed after unwritable mode migration")
+		}
 		disk, derr := staging.NewWriteBackCache(filepath.Dir(cache.MetaFile("/r2/f")))
 		if derr != nil {
 			t.Fatal(derr)
@@ -443,11 +450,267 @@ func TestReconcileDirtyRaceQueueUnknownFenceAndRestartRenameFence(t *testing.T) 
 		}
 		defer func() { _ = restarted.Stop(ctx) }()
 		_ = restarted.Start(ctx)
-		_ = restarted.Drain(ctx)
+		if drainErr := restarted.Drain(ctx); drainErr == nil {
+			t.Fatal("expected restarted Drain to fail closed on repaired terminal fence")
+		}
 		if n, exists := backend.Node("/r2/f"); exists && string(n.Data) == "NEW" && n.Mode&0o777 != 0o750 {
 			t.Fatalf("restart uploaded /r2/f with wrong mode %04o", n.Mode&0o777)
 		}
 	}
 	_ = roChild.Release(ctx)
 	_ = roOld.Release(ctx)
+}
+
+func TestCloseSyncAdoptedQueueFlushCleanConflictFenceAndLateModeJournal(t *testing.T) {
+	ctx := context.Background()
+	backend := testbackend.NewBackend()
+	srv := httptest.NewServer(backend)
+	t.Cleanup(srv.Close)
+
+	stDir := t.TempDir()
+	st, err := staging.NewStaging(stDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	w, err := New(Options{Client: newTestClient(srv.URL), Policy: PolicyCloseSync, Staging: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Stop(ctx) })
+
+	// 1. PolicyCloseSync Flush surfaces terminal failure on adopted pendingGenQueue mode, and acknowledge clears adoptedMode*.
+	w.queue.RecordTerminalFailureForPath("/cs-q", errors.New("queue boom"))
+	hCS := &bufferingHandle{w: w, path: "/cs-q", flags: uint32(syscall.O_RDWR), landed: true, adoptedModeSource: pendingGenQueue, adoptedModePutGen: 5, adoptedModeGen: 6}
+	w.track(hCS)
+	if ferr := hCS.Flush(ctx); ferr == nil {
+		t.Fatal("expected PolicyCloseSync Flush to surface adopted queue terminal failure")
+	}
+	w.acknowledgeUploadedCreateWithOrigin("/cs-q", 2, 5, 5, pendingGenQueue, 0, true, 6)
+	if hCS.adoptedModePutGen != 0 || hCS.adoptedModeSource != pendingGenNone {
+		t.Fatalf("expected settled adoptedMode* cleared, got putGen=%d src=%v", hCS.adoptedModePutGen, hCS.adoptedModeSource)
+	}
+	hRO := &bufferingHandle{w: w, path: "/cs-q", objGen: 99, flags: uint32(syscall.O_RDONLY), landed: true}
+	hKeep := &bufferingHandle{w: w, path: "/cs-q", objGen: 99, flags: uint32(syscall.O_RDWR), landed: true, adoptedModeSource: pendingGenCache, adoptedModePutGen: 10, adoptedModeGen: 12}
+	w.track(hRO)
+	w.track(hKeep)
+	w.acknowledgeObjGenStageWithMode(99, 11, pendingGenCache, false, 0, 0, true, true, nil)
+	if hRO.adoptedModePutGen != 0 || hKeep.adoptedModeGen != 12 || hKeep.adoptedModePutGen != 10 {
+		t.Fatalf("acknowledgeObjGenStageWithMode mutated O_RDONLY or wiped adoptedModeGen: ro=%d keep=(%d,%d)", hRO.adoptedModePutGen, hKeep.adoptedModePutGen, hKeep.adoptedModeGen)
+	}
+
+	// 2. Clean handle with unuploaded supersededQueueGen does NOT bypass or delete PendingConflict.
+	backend.Seed("/clean-conf", []byte("remote"))
+	_ = st.Shadow.WriteFull("/clean-conf", []byte("unlanded"), 1)
+	confGen, err := st.Pending.PutWithBaseRevAndMode("/clean-conf", 8, staging.PendingOverwrite, 1, 0o600, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.Pending.MarkConflictIfGeneration("/clean-conf", confGen)
+	hCleanConf := &bufferingHandle{w: w, path: "/clean-conf", flags: uint32(syscall.O_RDWR), landed: true, supersededQueueGen: confGen, supersededQueueOriginGen: confGen}
+	w.track(hCleanConf)
+	if _, _, cerr := w.chmodHandle(ctx, ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/clean-conf", Handle: hCleanConf, HasMode: true, Mode: 0o755}, hCleanConf); !errors.Is(cerr, errCommitTerminalRecovered) {
+		t.Fatalf("expected clean handle chmod over unuploaded PendingConflict to fail closed, got %v", cerr)
+	}
+	if !st.Pending.HasPending("/clean-conf") {
+		t.Fatal("clean handle chmod deleted unuploaded PendingConflict marker")
+	}
+
+	// 3. Unbumped MarkConflict marker is preserved by onCommitSuccess, and lateApplied writes a post-mode JournalCommit frame.
+	_ = st.Shadow.WriteFull("/unbumped-conf", []byte("u"), 1)
+	uGen, _ := st.Pending.PutWithBaseRevAndMode("/unbumped-conf", 1, staging.PendingNew, 0, 0o644, true)
+	_ = st.Pending.MarkConflict("/unbumped-conf")
+	_ = w.queue.onCommitSuccess(&CommitEntry{Path: "/unbumped-conf", Kind: staging.PendingNew, Size: 1, PendingIndexGen: uGen, OriginPutGen: uGen, Mode: 0o644, HasMode: true}, 0, 1)
+	if !st.Pending.HasPending("/unbumped-conf") {
+		t.Fatal("unbumped MarkConflict marker was deleted by onCommitSuccess")
+	}
+
+	_ = st.Shadow.WriteFull("/wal-late", []byte("w"), 1)
+	wGen, _ := st.Pending.PutWithBaseRevAndMode("/wal-late", 1, staging.PendingNew, 0, 0o700, true)
+	w.queue.RetainShadowForLanding("/wal-late", st.Shadow.ActiveGeneration("/wal-late"))
+	var walOnce sync.Once
+	w.queue.OnSuccess = func(*CommitEntry, int64) {
+		walOnce.Do(func() {
+			_, _, _ = st.Pending.UpdateModeMetaIfPutGeneration("/wal-late", wGen, 0o750)
+		})
+	}
+	if err := w.queue.CommitNow(ctx, &CommitEntry{Path: "/wal-late", Kind: staging.PendingNew, Size: 1, ShadowGen: st.Shadow.ActiveGeneration("/wal-late"), PendingIndexGen: wGen, OriginPutGen: wGen, Mode: 0o700, HasMode: true}); err != nil {
+		t.Fatalf("CommitNow /wal-late failed: %v", err)
+	}
+	st2, err := staging.NewStaging(stDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st2.Close)
+	if err := st2.Pending.RecoverFromDisk(); err != nil {
+		t.Fatal(err)
+	}
+	if st2.Pending.HasPending("/wal-late") {
+		t.Fatal("late-mode JournalPendingMeta resurrected /wal-late on WAL recovery")
+	}
+}
+
+func TestRenameWatchPendingChmodRevPostCommitFallbackAndUncontainedFence(t *testing.T) {
+	ctx := context.Background()
+	backend := testbackend.NewBackend()
+
+	// 1. BeginRenameWatch scopes unlink tracking and PendingChmod LandedRev guards against stale .dat overwrite.
+	c1, err := staging.NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.PutWithBaseRevAndMode("/old/a", []byte("STALE"), 5, staging.PendingOverwrite, 1, 0o600, true); err != nil {
+		t.Fatal(err)
+	}
+	dstChmodGen, ok, err := c1.InstallPendingChmodWithRev("/new/a", 2, 5, 0o755, 0)
+	if err != nil || !ok {
+		t.Fatalf("InstallPendingChmodWithRev = (%d, %v, %v)", dstChmodGen, ok, err)
+	}
+	if c1.RenamePendingDescendant("/old/a", "/new/a", 0) {
+		t.Fatal("expected newer LandedRev PendingChmod destination to reject stale .dat overwrite")
+	}
+	if c1.HasMeta("/old/a") {
+		t.Fatal("stale /old/a survived after newer LandedRev PendingChmod kept")
+	}
+	keptDst, ok := c1.GetMeta("/new/a")
+	if !ok || keptDst == nil || keptDst.Kind != staging.PendingChmod || keptDst.PutGen() != dstChmodGen {
+		t.Fatalf("expected /new/a PendingChmod preserved, got %+v (ok=%v)", keptDst, ok)
+	}
+
+	// Compatible PendingChmod merge records dst.PutGen() in CacheAncestorGens; watchGen isolates in-window unlink.
+	if err := c1.PutWithBaseRevAndMode("/old/b", []byte("MERGED"), 6, staging.PendingOverwrite, 2, 0o600, true); err != nil {
+		t.Fatal(err)
+	}
+	compatGen, ok, err := c1.InstallPendingChmodWithRev("/new/b", 2, 6, 0o751, 0)
+	if err != nil || !ok {
+		t.Fatalf("InstallPendingChmodWithRev /new/b = (%d, %v, %v)", compatGen, ok, err)
+	}
+	if !c1.RenamePendingDescendant("/old/b", "/new/b", 0) {
+		t.Fatal("expected compatible LandedRev<=BaseRev PendingChmod merge to succeed")
+	}
+	mergedMeta, _ := c1.GetMeta("/new/b")
+	if mergedMeta == nil || !cacheGenInList(mergedMeta.CacheAncestorGens, compatGen) || mergedMeta.Mode != 0o751 {
+		t.Fatalf("merged /new/b missing compatGen %d in CacheAncestorGens: %+v", compatGen, mergedMeta)
+	}
+	watchGen, endWatch := c1.BeginRenameWatch()
+	_ = c1.PutWithBaseRevAndMode("/old/u", []byte("U1"), 2, staging.PendingNew, 0, 0o750, true)
+	c1.Remove("/new/u")
+	_ = c1.PutWithBaseRevAndMode("/new/u", []byte("U2"), 2, staging.PendingNew, 0, 0, false)
+	if c1.RenamePendingDescendant("/old/u", "/new/u", watchGen) {
+		t.Fatal("expected newer /new/u preserved")
+	}
+	endWatch()
+	if uMeta, _ := c1.GetMeta("/new/u"); uMeta == nil || uMeta.HasMode {
+		t.Fatalf("unlinked+recreated /new/u leaked mode across BeginRenameWatch: %+v", uMeta)
+	}
+
+	// 2. UncontainedFence prevents pre-existing handle Write+Flush from overwriting fencedDst in wbCache.
+	ch, wCache, cache := newWriteCacheStack(t, PolicyWriteBack, backend)
+	defer func() { _ = wCache.Stop(ctx) }()
+	term, err := core.New(wCache.opts.Client, core.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpMkdir, Path: "/uf1", Mode: 0o755})
+	ufOld := open(t, ch, "/uf1/f")
+	_ = ufOld.Write(ctx, 0, []byte("OLD"))
+	_ = ufOld.Flush(ctx)
+	if m, ok := cache.GetMeta("/uf1/f"); ok && m != nil {
+		m.Kind = staging.PendingConflict
+		cache.PublishMeta(*m)
+	}
+	var ufChild fs.Handle
+	_, _ = wCache.Do(ctx, &fs.Op{Kind: fs.OpRename, Path: "/uf1", Path2: "/uf2"}, func(ctx context.Context, op *fs.Op) (fs.Result, error) {
+		res, rerr := term.Do(ctx, op, nil)
+		ufChild = open(t, ch, "/uf2/f")
+		_ = ufChild.Write(ctx, 0, []byte("NEW1"))
+		_ = ufChild.Flush(ctx)
+		return res, rerr
+	})
+	_ = ufChild.Write(ctx, 0, []byte("NEW2"))
+	_ = ufChild.Flush(ctx)
+	fencedAfter, ok := cache.GetMeta("/uf2/f")
+	if !ok || fencedAfter == nil || fencedAfter.Kind != staging.PendingConflict || !fencedAfter.UncontainedFence {
+		t.Fatalf("subsequent Write+Flush on pre-existing handle erased UncontainedFence: %+v (ok=%v)", fencedAfter, ok)
+	}
+	_ = ufChild.Release(ctx)
+	_ = ufOld.Release(ctx)
+
+	// 3. reconcilePostCommitMode unified putGen==0 fallback: mode-less PendingOverwrite journals mode, dirty handle retains mode, closing handle applies remotely.
+	var failChmod atomic.Bool
+	failChmod.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost && req.URL.RawQuery == "chmod" && failChmod.Load() {
+			http.Error(rw, "chmod 503", http.StatusServiceUnavailable)
+			return
+		}
+		backend.ServeHTTP(rw, req)
+	}))
+	t.Cleanup(srv.Close)
+	wFallback, err := New(Options{Client: newTestClient(srv.URL), Policy: PolicyWriteBack, WriteCache: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = wFallback.Stop(ctx) })
+
+	backend.Seed("/modeless", []byte("m0"))
+	_ = cache.PutWithBaseRevAndMode("/modeless", []byte("m1"), 2, staging.PendingOverwrite, 1, 0, false)
+	hModeless := &bufferingHandle{w: wFallback, path: "/modeless", flags: uint32(syscall.O_RDWR), landed: true, baseRev: 1, baseSize: 2, releasing: true, modeSeq: 1, pendingMode: 0o740, hasPendingMode: true}
+	wFallback.track(hModeless)
+	_ = hModeless.reconcilePostCommitMode(ctx, 2, postCommitModeSnap{commitPath: "/modeless", commitMode: 0o740, hasCommitMode: true, origModeSeq: 1, landedRev: 1}, false)
+	if mm, ok := cache.GetMeta("/modeless"); !ok || mm == nil || !mm.HasMode || mm.Mode&0o777 != 0o740 {
+		t.Fatalf("expected failed post-commit mode journaled onto mode-less PendingOverwrite, got %+v (ok=%v)", mm, ok)
+	}
+
+	backend.Seed("/carry-src", []byte("c0"))
+	backend.Seed("/carry-dst", []byte("c0"))
+	oldCarryGen, _, _ := cache.PutWithBaseRevAndModeAndLineageTimingsCacheLineage("/carry-src", []byte("c0"), 2, staging.PendingOverwrite, 1, 0o600, true, "", "", false, 0, nil)
+	_, _, _ = cache.UpdateModeMetaIfPutGeneration("/carry-src", oldCarryGen, 0o751)
+	_ = cache.PutWithBaseRevAndMode("/carry-dst", []byte("new"), 3, staging.PendingNew, 0, 0, false)
+	hDirtyCarry := &bufferingHandle{w: wFallback, path: "/carry-dst", flags: uint32(syscall.O_RDWR), landed: true, dirty: true, baseRev: 1, baseSize: 2}
+	wFallback.track(hDirtyCarry)
+	if cerr := hDirtyCarry.reconcilePostCommitMode(ctx, 2, postCommitModeSnap{commitPath: "/carry-src", inheritedTrack: pendingGenCache, inheritedPutGen: oldCarryGen, inheritedOriginPutGen: oldCarryGen}, false); cerr == nil {
+		t.Fatal("expected 503 error from dirty carriedOldChmod reconcile")
+	}
+	if !hDirtyCarry.hasPendingMode || hDirtyCarry.pendingMode&0o777 != 0o751 || cache.HasMeta("/carry-src") {
+		t.Fatalf("dirty handle dropped carriedOldMode or left /carry-src behind: has=%v mode=%04o hasOld=%v", hDirtyCarry.hasPendingMode, hDirtyCarry.pendingMode, cache.HasMeta("/carry-src"))
+	}
+
+	oldCloseGen, _, _ := cache.PutWithBaseRevAndModeAndLineageTimingsCacheLineage("/carry-src2", []byte("c0"), 2, staging.PendingOverwrite, 1, 0o600, true, "", "", false, 0, nil)
+	_, _, _ = cache.UpdateModeMetaIfPutGeneration("/carry-src2", oldCloseGen, 0o752)
+	hClosingCarry := &bufferingHandle{w: wFallback, path: "/carry-dst", flags: uint32(syscall.O_RDWR), landed: true, releasing: true, baseRev: 1, baseSize: 2}
+	wFallback.track(hClosingCarry)
+	if cerr := hClosingCarry.reconcilePostCommitMode(ctx, 2, postCommitModeSnap{commitPath: "/carry-src2", inheritedTrack: pendingGenCache, inheritedPutGen: oldCloseGen, inheritedOriginPutGen: oldCloseGen}, false); cerr == nil {
+		t.Fatal("expected closing carriedOldChmod with 503 remote chmod to fail instead of dropping mode")
+	}
+	if !cache.HasMeta("/carry-src2") {
+		t.Fatal("closing carriedOldChmod deleted /carry-src2 before remote chmod succeeded")
+	}
+	failChmod.Store(false)
+	if cerr := hClosingCarry.reconcilePostCommitMode(ctx, 2, postCommitModeSnap{commitPath: "/carry-src2", inheritedTrack: pendingGenCache, inheritedPutGen: oldCloseGen, inheritedOriginPutGen: oldCloseGen}, false); cerr != nil {
+		t.Fatalf("closing carriedOldChmod retry failed: %v", cerr)
+	}
+	if n, ok := backend.Node("/carry-dst"); !ok || n.Mode&0o777 != 0o752 || cache.HasMeta("/carry-src2") {
+		t.Fatalf("closing carriedOldChmod did not apply 0752 or retire /carry-src2: node=%+v hasOld=%v", n, cache.HasMeta("/carry-src2"))
+	}
+
+	// 4. Multi-hop live-then-conflict PendingIndex preserves intermediate PutGen in ConflictAncestorGens, and discardLandedAncestor respects late PendingIndex mode.
+	st, err := staging.NewStaging(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	_ = st.Shadow.WriteFull("/hop1", []byte("h"), 1)
+	hop1Gen, _ := st.Pending.PutWithBaseRevAndMode("/hop1", 1, staging.PendingOverwrite, 1, 0, false)
+	_ = st.Shadow.Rename("/hop1", "/hop2")
+	_ = st.Pending.RenamePending("/hop1", "/hop2")
+	hop2Meta, _ := st.Pending.GetMeta("/hop2")
+	hop2Gen := hop2Meta.PutGen()
+	_ = st.Shadow.Rename("/hop2", "/hop3")
+	_ = st.Pending.RenamePending("/hop2", "/hop3")
+	_ = st.Pending.MarkConflict("/hop3")
+	hop3Meta, _ := st.Pending.GetMeta("/hop3")
+	if hop3Meta == nil || !hop3Meta.SupersededByQueueGen(hop1Gen, hop1Gen) || !hop3Meta.SupersededByQueueGen(hop2Gen, hop2Gen) {
+		t.Fatalf("multi-hop live-then-conflict lost intermediate PutGen (%d, %d): %+v", hop1Gen, hop2Gen, hop3Meta)
+	}
 }

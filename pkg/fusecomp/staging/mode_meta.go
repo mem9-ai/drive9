@@ -109,7 +109,7 @@ func appendUniqueGen(gens []uint64, vals ...uint64) []uint64 {
 }
 
 func recordConflictTransferAncestry(dst, src *WriteBackMeta) {
-	if dst == nil || src == nil || src.Kind != PendingConflict {
+	if dst == nil || src == nil {
 		return
 	}
 	dst.ConflictAncestorGens = appendUniqueGen(dst.ConflictAncestorGens, src.ConflictAncestorGens...)
@@ -143,6 +143,7 @@ func persistModeMeta(path string, previous, updated *WriteBackMeta, write func(s
 		return nil, fmt.Errorf("mode metadata sync (compensated): %w", err)
 	}
 	rollback.Kind = PendingConflict
+	rollback.MarkedConflict = true
 	rollback.ModeOutcomeUnknown = true
 	fence, fenceEncodeErr := json.Marshal(&rollback)
 	var fenceErr error

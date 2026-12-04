@@ -634,7 +634,7 @@ func TestPersistFailedPostCommitChmodDoesNotInstallOverRetiredCachePutGen(t *tes
 	}
 	h := &bufferingHandle{w: w, path: "/f", landed: true}
 
-	persistedGen, perr := h.persistFailedPostCommitChmod("/f", retiredPutGen, origMeta.Generation, 4, 0o600, origMeta.ModeGeneration, 0)
+	persistedGen, perr := h.persistFailedPostCommitChmod("/f", retiredPutGen, origMeta.Generation, 0, 4, 0o600, origMeta.ModeGeneration, 0)
 	if perr != nil || persistedGen != 0 {
 		t.Fatalf("persistFailedPostCommitChmod over retired PutGen = (%d, %v), want (0, nil)", persistedGen, perr)
 	}

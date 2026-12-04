@@ -103,8 +103,17 @@ func entryCanRebaseOntoLandedParent(entry *CommitEntry, proof pathCommitLandmark
 // discardLandedAncestor acknowledges an exact ancestor already superseded by
 // this process's verified remote image. Byte prefixes alone cannot prove this.
 func (cq *CommitQueue) discardLandedAncestor(ctx context.Context, entry *CommitEntry) bool {
-	if entry == nil || entry.recovered || !entry.liveLineageProof || entry.SnapshotID == "" ||
-		shouldApplyRemoteMode(entry.Kind, entry.HasMode, entry.Mode) {
+	if entry == nil || entry.recovered || !entry.liveLineageProof || entry.SnapshotID == "" {
+		return false
+	}
+	if cq.index != nil {
+		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta != nil &&
+			(meta.ModeOutcomeUnknown || meta.MarkedConflict) {
+			return false
+		}
+	}
+	mode, hasMode, _, _ := cq.modeStateForEntry(entry)
+	if shouldApplyRemoteMode(entry.Kind, hasMode, mode) {
 		return false
 	}
 	proof := cq.landedCommit(entry.Path)
@@ -114,6 +123,13 @@ func (cq *CommitQueue) discardLandedAncestor(ctx context.Context, entry *CommitE
 	rev, size, body, err := cq.readRemoteSnapshot(ctx, entry.Path)
 	if err != nil || !landedIdentityMatches(proof, rev, size, body) || ctx.Err() != nil {
 		return false
+	}
+	if cq.index != nil {
+		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta != nil &&
+			(meta.ModeOutcomeUnknown || meta.MarkedConflict ||
+				((entry.PendingIndexGen == 0 || meta.PutGen() == entry.PendingIndexGen) && shouldApplyRemoteMode(entry.Kind, meta.HasMode, meta.Mode))) {
+			return false
+		}
 	}
 	cq.discardEntry(entry)
 	return true
