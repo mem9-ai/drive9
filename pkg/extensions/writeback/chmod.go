@@ -33,7 +33,7 @@ func (w *Writeback) chmodHandleFor(path string) *bufferingHandle {
 	inspect := func(h *bufferingHandle) (eligible, uncommitted bool) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		if h.closed || h.unlinked || h.path != path || !h.isWritableCapableLocked() {
+		if h.closed || h.releasing || h.unlinked || h.path != path || !h.isWritableCapableLocked() {
 			return false, false
 		}
 		return true, h.dirty || h.isNew || (!h.landed && h.trunc)
@@ -168,20 +168,20 @@ func (w *Writeback) lockBoundChmodTarget(
 	}
 }
 
-func (w *Writeback) chmodPendingMode(path string, mode uint32) (*staging.WriteBackMeta, error) {
+func (w *Writeback) chmodPendingMode(path string, mode uint32) (*staging.WriteBackMeta, pendingGenSource, error) {
 	var prevSource pendingGenSource
 	var prevPutGen uint64
 	for {
 		meta, source := w.pendingMetaTrack(path)
 		if meta == nil {
-			return nil, nil
+			return nil, pendingGenNone, nil
 		}
 		if meta.Kind == staging.PendingConflict || meta.ModeOutcomeUnknown {
-			return nil, errCommitTerminalRecovered
+			return nil, pendingGenNone, errCommitTerminalRecovered
 		}
 		putGen := meta.PutGen()
 		if prevSource != pendingGenNone && prevSource == source && prevPutGen == putGen {
-			return nil, fs.StatusErrorOf(gofuse.EAGAIN)
+			return nil, pendingGenNone, fs.StatusErrorOf(gofuse.EAGAIN)
 		}
 		prevSource = source
 		prevPutGen = putGen
@@ -193,10 +193,10 @@ func (w *Writeback) chmodPendingMode(path string, mode uint32) (*staging.WriteBa
 			updated, err = w.opts.Staging.Pending.UpdateModeIfPutGeneration(path, putGen, mode&0o7777)
 		}
 		if err != nil {
-			return nil, err
+			return nil, pendingGenNone, err
 		}
 		if updated {
-			return meta, nil
+			return meta, source, nil
 		}
 	}
 }
@@ -289,7 +289,7 @@ func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *buff
 		w.invalidate(modePath, size)
 		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, true, nil
 	}
-	meta, err := w.chmodPendingMode(modePath, op.Mode)
+	meta, metaSource, err := w.chmodPendingMode(modePath, op.Mode)
 	updated := meta != nil && err == nil
 	var propagateObjGen uint64
 	if updated {
@@ -298,6 +298,8 @@ func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *buff
 			h.pendingMode, h.hasPendingMode = op.Mode&0o7777, true
 		} else {
 			h.pendingMode, h.hasPendingMode = 0, false
+			h.adoptedModePutGen = meta.PutGen()
+			h.adoptedModeSource = metaSource
 		}
 		propagateObjGen = h.objGen
 	}
@@ -306,7 +308,7 @@ func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *buff
 		return fs.Result{}, true, err
 	}
 	if updated {
-		w.propagateSiblingDeferredMode(propagateObjGen, modePath, h, op.Mode&0o7777, true)
+		w.propagateSiblingDeferredModeWithMeta(propagateObjGen, modePath, h, op.Mode&0o7777, true, meta, metaSource)
 	}
 	if !updated {
 		if w.testBeforeSetAttrApplyMode != nil {
@@ -509,7 +511,7 @@ resolvePath:
 		unlockPending()
 		goto resolvePath
 	}
-	meta, err := w.chmodPendingMode(op.Path, op.Mode)
+	meta, metaSource, err := w.chmodPendingMode(op.Path, op.Mode)
 	if err == nil && meta == nil {
 		err = w.pathTerminalFailure(op.Path)
 	}
@@ -518,7 +520,7 @@ resolvePath:
 		return fs.Result{}, err
 	}
 	if meta != nil {
-		w.propagateSiblingDeferredMode(0, op.Path, nil, op.Mode&0o7777, true)
+		w.propagateSiblingDeferredModeWithMeta(0, op.Path, nil, op.Mode&0o7777, true, meta, metaSource)
 		if w.opts.Events != nil {
 			w.opts.Events.Emit(fs.Event{Kind: fs.EventWrite, Path: op.Path})
 		}
@@ -657,7 +659,11 @@ func (w *Writeback) collectSiblingHandles(objGen uint64, modePath string, src *b
 	}
 	var aliasPaths []string
 	if modePath != "" {
-		aliasPaths = w.inodeAliasPaths(w.fileInoOf(modePath, 0, true), modePath)
+		var hintIno uint64
+		if src != nil {
+			hintIno = w.inoOf(src)
+		}
+		aliasPaths = w.inodeAliasPaths(w.fileInoOf(modePath, hintIno, src != nil), modePath)
 	}
 	w.regMu.Lock()
 	seen := make(map[*bufferingHandle]struct{})
@@ -696,17 +702,26 @@ func pathInList(p string, paths []string) bool {
 }
 
 func (w *Writeback) propagateSiblingDeferredMode(objGen uint64, modePath string, src *bufferingHandle, mode uint32, settledOrPending bool) {
+	w.propagateSiblingDeferredModeWithMeta(objGen, modePath, src, mode, settledOrPending, nil, pendingGenNone)
+}
+
+func (w *Writeback) propagateSiblingDeferredModeWithMeta(objGen uint64, modePath string, src *bufferingHandle, mode uint32, settledOrPending bool, meta *staging.WriteBackMeta, metaSource pendingGenSource) {
 	siblings, aliasPaths := w.collectSiblingHandles(objGen, modePath, src)
 	for _, sib := range siblings {
 		sib.mu.Lock()
 		sameObj := objGen != 0 && sib.objGen == objGen
 		samePath := !sameObj && (objGen == 0 || sib.objGen == 0) && pathInList(sib.path, aliasPaths)
-		if (sameObj || samePath) && !sib.unlinked && !sib.closed && sib.extent == nil && sib.isWritableCapableLocked() {
-			sib.modeSeq++
+		if (sameObj || samePath) && !sib.unlinked && sib.extent == nil && sib.isWritableCapableLocked() {
 			clean := !sib.dirty && (sib.landed || (!sib.isNew && !sib.trunc))
 			if settledOrPending && clean {
+				sib.modeSeq++
 				sib.pendingMode, sib.hasPendingMode = 0, false
-			} else if !clean || sameObj || sib.hasPendingMode {
+				if meta != nil && meta.PutGen() != 0 {
+					sib.adoptedModePutGen = meta.PutGen()
+					sib.adoptedModeSource = metaSource
+				}
+			} else if !sib.closed && (!clean || sameObj || sib.hasPendingMode) {
+				sib.modeSeq++
 				sib.pendingMode, sib.hasPendingMode = mode, true
 			}
 		}
@@ -720,7 +735,7 @@ func (w *Writeback) clearCleanSiblingPendingMode(objGen uint64, modePath string,
 		sib.mu.Lock()
 		sameObj := objGen != 0 && sib.objGen == objGen
 		samePath := !sameObj && (objGen == 0 || sib.objGen == 0) && pathInList(sib.path, aliasPaths)
-		if (sameObj || samePath) && !sib.unlinked && !sib.closed && sib.extent == nil &&
+		if (sameObj || samePath) && !sib.unlinked && sib.extent == nil &&
 			!sib.dirty && (sib.landed || (!sib.isNew && !sib.trunc)) {
 			sib.pendingMode, sib.hasPendingMode = 0, false
 		}
@@ -737,13 +752,53 @@ func (h *bufferingHandle) stagingModeLocked(meta *staging.WriteBackMeta, source 
 	if meta == nil || meta.Kind == staging.PendingConflict || meta.WitnessOnly || meta.ModeOutcomeUnknown || !meta.HasMode {
 		return 0, false
 	}
-	if h.containsPendingPayloadLocked(meta, source) {
+	if h.containsPendingPayloadLocked(meta, source) ||
+		(h.adoptedModeSource == source && h.adoptedModePutGen != 0 && h.adoptedModePutGen == meta.PutGen()) {
 		return meta.Mode, true
 	}
-	if source == pendingGenCache && meta.Kind == staging.PendingChmod && !h.isNew {
+	if !h.isNew && (meta.Kind == staging.PendingChmod ||
+		(source == pendingGenCache && cacheGenInList(h.truncExcludedGens, meta.PutGen()))) {
 		return meta.Mode, true
 	}
 	return 0, false
+}
+
+func (h *bufferingHandle) adoptPendingPayloadMetaLocked(meta *staging.WriteBackMeta, source pendingGenSource) {
+	if meta == nil || meta.PutGen() == 0 || meta.WitnessOnly || meta.ModeOutcomeUnknown || meta.Kind == staging.PendingConflict {
+		return
+	}
+	putGen := meta.PutGen()
+	switch source {
+	case pendingGenCache:
+		h.supersededPendingGen = putGen
+		if meta.SupersedesPendingGen > h.supersededQueueGen {
+			h.supersededQueueGen = meta.SupersedesPendingGen
+		}
+		h.supersededPendingSource = pendingGenCache
+		if h.cacheLineageGen == 0 {
+			if meta.CacheLineageGen != 0 {
+				h.cacheLineageGen = meta.CacheLineageGen
+			} else {
+				h.cacheLineageGen = putGen
+			}
+		}
+		h.cacheAncestorGens = mergeCacheAncestorGens(h.cacheAncestorGens, meta.CacheAncestorGens...)
+		h.cacheAncestorGens = mergeCacheAncestorGens(h.cacheAncestorGens, putGen)
+		if h.baseRev == 0 && meta.BaseRev > 0 {
+			h.baseRev = meta.BaseRev
+		}
+	case pendingGenQueue:
+		if putGen > h.supersededQueueGen {
+			h.supersededQueueGen = putGen
+		}
+		if h.supersededPendingSource != pendingGenCache {
+			h.supersededPendingGen = putGen
+			h.supersededPendingSource = pendingGenQueue
+		}
+		if h.baseRev == 0 && meta.BaseRev > 0 {
+			h.baseRev = meta.BaseRev
+		}
+	}
 }
 
 func (h *bufferingHandle) containsPendingPayloadLocked(meta *staging.WriteBackMeta, source pendingGenSource) bool {

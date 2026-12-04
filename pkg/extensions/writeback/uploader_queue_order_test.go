@@ -951,27 +951,30 @@ func TestRegisterExistingOpenHandleSkipsTerminalWitnessAndTruncate(t *testing.T)
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			cache, err := staging.NewWriteBackCache(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cache = tc.setup(t, dir, cache)
-			w := &Writeback{
-				wbCache:    cache,
-				liveByPath: make(map[string]map[*bufferingHandle]struct{}),
-				liveByObj:  make(map[uint64]map[*bufferingHandle]struct{}),
-			}
-			h := &bufferingHandle{
-				w:       w,
-				path:    "/f",
-				flags:   uint32(syscall.O_RDWR),
-				baseRev: 2,
-			}
-			w.registerExistingOpenHandle(h, true, pendingOverwriteSnap{})
-			if h.supersededPendingGen != 0 || h.cacheLineageGen != 0 || len(h.cacheAncestorGens) != 0 {
-				t.Fatalf("handle unexpectedly bound to excluded cache entry: gen=%d lineage=%d ancestors=%v",
-					h.supersededPendingGen, h.cacheLineageGen, h.cacheAncestorGens)
+			for _, trunc := range []bool{false, true} {
+				dir := t.TempDir()
+				cache, err := staging.NewWriteBackCache(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cache = tc.setup(t, dir, cache)
+				w := &Writeback{
+					wbCache:    cache,
+					liveByPath: make(map[string]map[*bufferingHandle]struct{}),
+					liveByObj:  make(map[uint64]map[*bufferingHandle]struct{}),
+				}
+				h := &bufferingHandle{
+					w:       w,
+					path:    "/f",
+					flags:   uint32(syscall.O_RDWR),
+					baseRev: 2,
+					trunc:   trunc,
+				}
+				w.registerExistingOpenHandle(h, true, pendingOverwriteSnap{})
+				if h.supersededPendingGen != 0 || h.cacheLineageGen != 0 || len(h.cacheAncestorGens) != 0 || h.hasPendingMode {
+					t.Fatalf("trunc=%v: handle unexpectedly bound to excluded cache entry: gen=%d lineage=%d ancestors=%v hasMode=%v",
+						trunc, h.supersededPendingGen, h.cacheLineageGen, h.cacheAncestorGens, h.hasPendingMode)
+				}
 			}
 		})
 	}

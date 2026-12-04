@@ -530,3 +530,362 @@ func TestUnloadedTerminalMissTruncateModeAndHardlinkPropagation(t *testing.T) {
 		}
 	})
 }
+
+func TestTruncateAfterStagedChmodAndQueuePendingOverwrite(t *testing.T) {
+	t.Run("non-queued-write-cache-flush-followed-by-truncate-open", func(t *testing.T) {
+		ctx := context.Background()
+		b := testbackend.NewBackend()
+		b.Seed("/f", []byte("base"))
+		chain, wb := newReviewDrainStack(t, b, nil)
+
+		first := dispatchOpen(t, chain, "/f", uint32(syscall.O_RDWR))
+		if err := first.Write(ctx, 0, []byte("first")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := chain.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/f", Mode: 0o600, HasMode: true, Handle: first}); err != nil {
+			t.Fatal(err)
+		}
+		if err := first.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		m, ok := wb.wbCache.GetMeta("/f")
+		node, _ := b.Node("/f")
+		if !ok || !m.HasMode || m.Mode != 0o600 || m.Kind != staging.PendingOverwrite || wb.uploader.QueuedOrActive("/f") || node.Mode&0o777 == 0o600 {
+			t.Fatalf("fixture: cache=%+v remote mode=%#o", m, node.Mode)
+		}
+		h := dispatchOpen(t, chain, "/f", uint32(syscall.O_WRONLY|syscall.O_TRUNC))
+		if err := h.Release(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := first.Release(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatal(err)
+		}
+		node, ok = b.Node("/f")
+		if !ok || len(node.Data) != 0 || node.Mode&0o777 != 0o600 {
+			t.Fatalf("after O_TRUNC, releases and Drain: exists=%v size=%d mode=%#o", ok, len(node.Data), node.Mode)
+		}
+	})
+
+	t.Run("ledger-owned-pending-overwrite-mode-inherited-on-truncate-open", func(t *testing.T) {
+		ledger, err := staging.NewStaging(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ledger.Close)
+		if _, err := ledger.Pending.PutWithBaseRevAndMode("/qf", 4, staging.PendingOverwrite, 1, 0o751, true); err != nil {
+			t.Fatal(err)
+		}
+		w := &Writeback{
+			opts:       Options{Staging: ledger},
+			liveByPath: make(map[string]map[*bufferingHandle]struct{}),
+			liveByObj:  make(map[uint64]map[*bufferingHandle]struct{}),
+		}
+		hq := &bufferingHandle{w: w, path: "/qf", flags: uint32(syscall.O_WRONLY | syscall.O_TRUNC), trunc: true, baseRev: 1}
+		w.registerExistingOpenHandle(hq, true, pendingOverwriteSnap{})
+		if !hq.hasPendingMode || hq.pendingMode != 0o751 {
+			t.Fatalf("ledger-owned O_TRUNC open dropped mode: has=%v mode=%04o, want 0751", hq.hasPendingMode, hq.pendingMode)
+		}
+	})
+}
+
+func TestDetachedReconcileDoesNotPublishNewDirtyModeAndSurvivesReleaseUnlink(t *testing.T) {
+	t.Run("new-dirty-write-fchmod-is-not-published-early-by-prior-detached-worker", func(t *testing.T) {
+		backend := testbackend.NewBackend()
+		backend.Seed("/f", []byte("v0"))
+		server := httptest.NewServer(backend)
+		t.Cleanup(server.Close)
+
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cl := newTestClient(server.URL)
+		cl.SetSmallFileThresholdForTests(1 << 20)
+		w, err := New(Options{Client: cl, Policy: PolicyCloseSync, WriteCache: cache, InterruptibleCommits: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = w.Stop(context.Background()) })
+
+		reachedLockWait := make(chan struct{})
+		var gateOnce sync.Once
+		gateHook := func(gate string) {
+			if gate == "chmod:afterUploaderLock" {
+				gateOnce.Do(func() { close(reachedLockWait) })
+			}
+		}
+		w.testGateHook.Store(&gateHook)
+		t.Cleanup(func() { w.testGateHook.Store(nil) })
+
+		h := &bufferingHandle{
+			w:              w,
+			path:           "/f",
+			flags:          uint32(syscall.O_RDWR),
+			landed:         true,
+			baseRev:        1,
+			baseSize:       2,
+			pendingMode:    0o600,
+			hasPendingMode: true,
+		}
+		w.track(h)
+		if err := h.Write(context.Background(), 0, []byte("v1")); err != nil {
+			t.Fatal(err)
+		}
+
+		heldUnlock := w.pathLocks.lock("/f")
+		heldReleased := false
+		t.Cleanup(func() {
+			if !heldReleased {
+				heldUnlock()
+			}
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		h.inlineCommitMu.Lock()
+		commitDone := make(chan error, 1)
+		go func() { commitDone <- h.commitInline(ctx) }()
+		<-reachedLockWait
+		cancel()
+		if cerr := <-commitDone; cerr == nil {
+			h.inlineCommitMu.Unlock()
+			t.Fatal("expected canceled commitInline error")
+		}
+
+		// While h.inlineCommitMu holds the detached worker back, release pathLocks("/f")
+		// and dirty h with "v2" + fchmod(0755) before letting the detached worker proceed.
+		heldUnlock()
+		heldReleased = true
+		if err := h.Write(context.Background(), 0, []byte("v2-uncommitted")); err != nil {
+			h.inlineCommitMu.Unlock()
+			t.Fatal(err)
+		}
+		if _, err := w.Do(context.Background(), &fs.Op{Kind: fs.OpSetAttr, Path: "/f", Handle: h, HasMode: true, Mode: 0o755}, nil); err != nil {
+			h.inlineCommitMu.Unlock()
+			t.Fatal(err)
+		}
+		h.inlineCommitMu.Unlock()
+		if err := h.waitPostCommitReconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Remote must have v1's 0600, NOT v2's uncommitted 0755, and h must keep 0755 armed for v2.
+		node, ok := backend.Node("/f")
+		if !ok || string(node.Data) != "v1" || node.Mode&0o777 != 0o600 {
+			t.Fatalf("remote /f after v1 detached reconcile = %+v (ok=%v), want v1 mode 0600", node, ok)
+		}
+		h.mu.Lock()
+		stillHas, stillMode := h.hasPendingMode, h.pendingMode
+		h.mu.Unlock()
+		if !stillHas || stillMode != 0o755 {
+			t.Fatalf("v2 pending mode lost: has=%v mode=%04o, want 0755", stillHas, stillMode)
+		}
+
+		if err := h.Release(context.Background()); err != nil {
+			t.Fatalf("v2 Release failed: %v", err)
+		}
+		node, ok = backend.Node("/f")
+		if !ok || string(node.Data) != "v2-uncommitted" || node.Mode&0o777 != 0o755 {
+			t.Fatalf("remote /f after v2 Release = %+v (ok=%v), want v2-uncommitted mode 0755", node, ok)
+		}
+	})
+
+	t.Run("release-canceled-detached-worker-remains-tracked-across-parent-retarget", func(t *testing.T) {
+		backend := testbackend.NewBackend()
+		backend.Seed("/d1/rel-unl", []byte("v0"))
+		var failChmod atomic.Bool
+		failChmod.Store(true)
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.RawQuery == "chmod" && failChmod.Load() {
+				http.Error(rw, "chmod 503", http.StatusServiceUnavailable)
+				return
+			}
+			backend.ServeHTTP(rw, r)
+		}))
+		t.Cleanup(server.Close)
+
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cl := newTestClient(server.URL)
+		cl.SetSmallFileThresholdForTests(1 << 20)
+		w, err := New(Options{Client: cl, Policy: PolicyCloseSync, WriteCache: cache, InterruptibleCommits: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = w.Stop(context.Background()) })
+
+		reachedLockWait := make(chan struct{})
+		var gateOnce sync.Once
+		gateHook := func(gate string) {
+			if gate == "chmod:afterUploaderLock" {
+				gateOnce.Do(func() { close(reachedLockWait) })
+			}
+		}
+		w.testGateHook.Store(&gateHook)
+		t.Cleanup(func() { w.testGateHook.Store(nil) })
+
+		h := &bufferingHandle{
+			w:              w,
+			path:           "/d1/rel-unl",
+			flags:          uint32(syscall.O_RDWR),
+			landed:         true,
+			baseRev:        1,
+			baseSize:       2,
+			pendingMode:    0o700,
+			hasPendingMode: true,
+		}
+		w.track(h)
+		if err := h.Write(context.Background(), 0, []byte("v1")); err != nil {
+			t.Fatal(err)
+		}
+
+		heldUnlock := w.pathLocks.lock("/d1/rel-unl")
+		heldReleased := false
+		t.Cleanup(func() {
+			if !heldReleased {
+				heldUnlock()
+			}
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		relDone := make(chan error, 1)
+		go func() { relDone <- h.Release(ctx) }()
+		<-reachedLockWait
+		cancel()
+		if rerr := <-relDone; rerr == nil {
+			t.Fatal("expected canceled Release error")
+		}
+
+		// Parent-dir rename runs AFTER Release returned while detached worker still waits on pathLocks.
+		w.RetargetPath("/d1", "/d2")
+		heldUnlock()
+		heldReleased = true
+		if err := w.waitPostCommitReconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if cache.HasMeta("/d1/rel-unl") {
+			t.Fatal("detached worker stranded PendingChmod at pre-rename path /d1/rel-unl")
+		}
+		meta, ok := cache.GetMeta("/d2/rel-unl")
+		if !ok || meta.Kind != staging.PendingChmod || meta.Mode != 0o700 {
+			t.Fatalf("PendingChmod at /d2/rel-unl = %+v (ok=%v), want 0700", meta, ok)
+		}
+		if w.handleFor("/d2/rel-unl") != nil {
+			t.Fatal("handle remained registered after detached post-commit worker completed")
+		}
+	})
+}
+
+func TestShadowedCacheRetryableFailureAndCleanCoOpenModeAdoption(t *testing.T) {
+	t.Run("shadowed-cache-retired-before-retryable-503-installs-pending-chmod", func(t *testing.T) {
+		backend := testbackend.NewBackend()
+		backend.Seed("/shad", []byte("v0"))
+		var failChmod atomic.Bool
+		failChmod.Store(true)
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.RawQuery == "chmod" && failChmod.Load() {
+				http.Error(rw, "chmod 503", http.StatusServiceUnavailable)
+				return
+			}
+			backend.ServeHTTP(rw, r)
+		}))
+		t.Cleanup(server.Close)
+
+		ledger, err := staging.NewStaging(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ledger.Close)
+		if err := ledger.Shadow.WriteFull("/shad", []byte("prev"), 1); err != nil {
+			t.Fatal(err)
+		}
+		qGen, err := ledger.Pending.PutWithBaseRevAndMode("/shad", 4, staging.PendingOverwrite, 1, 0o750, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.PutWithBaseRevAndMode("/shad", []byte("stale-cache"), 11, staging.PendingOverwrite, 1, 0o600, true); err != nil {
+			t.Fatal(err)
+		}
+
+		cl := newTestClient(server.URL)
+		cl.SetSmallFileThresholdForTests(1 << 20)
+		w, err := New(Options{Client: cl, Policy: PolicyCloseSync, Staging: ledger, WriteCache: cache})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = w.Stop(context.Background()) })
+
+		h := &bufferingHandle{
+			w:                       w,
+			path:                    "/shad",
+			flags:                   uint32(syscall.O_RDWR),
+			landed:                  true,
+			baseRev:                 1,
+			baseSize:                4,
+			supersededQueueGen:      qGen,
+			supersededPendingGen:    qGen,
+			supersededPendingSource: pendingGenQueue,
+		}
+		w.track(h)
+		if err := h.Write(context.Background(), 0, []byte("fresh")); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.commitInline(context.Background()); err == nil {
+			t.Fatal("expected commitInline to report 503 chmod failure")
+		}
+		meta, ok := cache.GetMeta("/shad")
+		if !ok || meta.Kind != staging.PendingChmod || meta.Mode != 0o750 {
+			t.Fatalf("wbCache /shad after shadowed 503 = %+v (ok=%v), want PendingChmod 0750", meta, ok)
+		}
+		failChmod.Store(false)
+		if err := h.Release(context.Background()); err != nil {
+			t.Fatalf("Release retry failed: %v", err)
+		}
+	})
+
+	t.Run("clean-existing-coopen-handle-adopts-chmod-mode-on-later-write", func(t *testing.T) {
+		ctx := context.Background()
+		b := testbackend.NewBackend()
+		b.Seed("/co", []byte("init"))
+		chain, wb := newReviewDrainStack(t, b, nil)
+
+		hEarly := dispatchOpen(t, chain, "/co", uint32(syscall.O_RDWR))
+		hWriter := dispatchOpen(t, chain, "/co", uint32(syscall.O_RDWR))
+		if err := hWriter.Write(ctx, 0, []byte("mid")); err != nil {
+			t.Fatal(err)
+		}
+		if err := hWriter.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := chain.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/co", Mode: 0o750, HasMode: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := hEarly.Write(ctx, 0, []byte("final")); err != nil {
+			t.Fatal(err)
+		}
+		if err := hEarly.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := hWriter.Release(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := hEarly.Release(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatal(err)
+		}
+		node, ok := b.Node("/co")
+		if !ok || string(node.Data) != "final" || node.Mode&0o777 != 0o750 {
+			t.Fatalf("remote /co = %+v (ok=%v), want final mode 0750", node, ok)
+		}
+	})
+}

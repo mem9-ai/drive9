@@ -93,6 +93,8 @@ func (w *Writeback) waitPostCommitReconcile(ctx context.Context) error {
 // observed before an inline or partial-patch data upload hits the wire.
 type postCommitModeSnap struct {
 	commitPath         string
+	commitMode         uint32
+	hasCommitMode      bool
 	shadowedPutGen     uint64
 	shadowedCacheGen   uint64
 	inheritedTrack     pendingGenSource
@@ -127,6 +129,8 @@ func (h *bufferingHandle) capturePostCommitModeSnap(commitPath string) postCommi
 	defer h.mu.Unlock()
 	snap := postCommitModeSnap{
 		commitPath:         commitPath,
+		commitMode:         h.pendingMode & 0o7777,
+		hasCommitMode:      !h.unlinked && h.hasPendingMode,
 		origModeSeq:        h.modeSeq,
 		supersedesQueueGen: h.supersededQueueGen,
 		failureSeq:         failureSeq,
@@ -173,11 +177,12 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 	h.mu.Lock()
 	unlinked := h.unlinked
 	hasHandleMode := !unlinked && h.hasPendingMode
+	curModeSeq := h.modeSeq
 	h.mu.Unlock()
 	if unlinked {
 		return nil
 	}
-	if !hasHandleMode && !snap.hasInherited && snap.inheritedPutGen == 0 && snap.shadowedPutGen == 0 {
+	if !hasHandleMode && !snap.hasCommitMode && curModeSeq == snap.origModeSeq && !snap.hasInherited && snap.inheritedPutGen == 0 && snap.shadowedPutGen == 0 {
 		return nil
 	}
 
@@ -209,12 +214,11 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 		}
 	}()
 
-	var retireShadowedGen uint64
 	if lockedPath == snap.commitPath && snap.shadowedPutGen != 0 && h.w.wbCache != nil {
 		if sm, ok := h.w.wbCache.GetMeta(lockedPath); ok && sm != nil &&
 			sm.PutGen() == snap.shadowedPutGen && sm.Generation == snap.shadowedCacheGen &&
 			!sm.ModeOutcomeUnknown && sm.Kind != staging.PendingConflict {
-			retireShadowedGen = sm.Generation
+			h.w.wbCache.RemoveIfGeneration(lockedPath, sm.Generation)
 		}
 	}
 
@@ -263,38 +267,20 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 		}
 	}
 
-	h.mu.Lock()
-	unlinked = h.unlinked
-	if !unlinked {
-		if hasLiveInherited && observedModeGen > snap.inheritedModeGen {
-			if !h.hasPendingMode || h.modeSeq == snap.origModeSeq {
-				h.modeSeq++
-				h.pendingMode, h.hasPendingMode = liveInheritedMode&0o7777, true
-			}
-		} else if snap.hasInherited && hasLiveInherited && !h.hasPendingMode && h.modeSeq == snap.origModeSeq {
-			h.pendingMode, h.hasPendingMode = liveInheritedMode&0o7777, true
-		}
-	}
-	needApply := !unlinked && h.hasPendingMode
-	modeSnapshot := h.pendingMode
-	seqSnapshot := h.modeSeq
-	h.mu.Unlock()
-
-	if unlinked {
-		return nil
-	}
-
+	needApply, modeSnapshot, seqSnapshot, err := h.applyPostCommitMode(modeCtx, snap, hasLiveInherited, liveInheritedMode, observedModeGen)
 	if needApply {
-		if err := h.applyPendingMode(modeCtx); err != nil {
+		if err != nil {
 			if client.IsForbidden(err) {
 				if cacheStillMatches && h.w.wbCache != nil {
 					h.w.wbCache.RemoveIfGeneration(lockedPath, observedCacheGen)
 				}
-				if retireShadowedGen != 0 && h.w.wbCache != nil {
-					h.w.wbCache.RemoveIfGeneration(lockedPath, retireShadowedGen)
-				}
-				if lockedPath == snap.commitPath && snap.supersedesQueueGen != 0 && h.w.queue != nil {
-					h.w.queue.ResolveSupersededConflict(lockedPath, snap.supersedesQueueGen)
+				if lockedPath == snap.commitPath && h.w.queue != nil {
+					if cacheStillMatches {
+						h.w.queue.ClearTerminalFailureIfSeq(lockedPath, snap.failureSeq)
+					}
+					if snap.supersedesQueueGen != 0 {
+						h.w.queue.ResolveSupersededConflict(lockedPath, snap.supersedesQueueGen)
+					}
 				}
 				return err
 			}
@@ -311,14 +297,16 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 				newPath, newUnlock, relockErr := h.w.lockBoundChmodTarget(modeCtx, h, curPath, false, nil)
 				if relockErr != nil {
 					h.mu.Lock()
-					if !h.unlinked && !h.hasPendingMode && h.modeSeq == seqSnapshot {
+					if !h.unlinked && !h.dirty && !h.hasPendingMode && h.modeSeq == seqSnapshot {
 						h.pendingMode, h.hasPendingMode = modeSnapshot&0o7777, true
 					}
 					h.mu.Unlock()
 					if detachCtx {
 						h.scheduleDetachedPostCommitReconcile(landedSize, postCommitModeSnap{
-							commitPath:  curPath,
-							origModeSeq: snap.origModeSeq,
+							commitPath:    curPath,
+							commitMode:    modeSnapshot & 0o7777,
+							hasCommitMode: true,
+							origModeSeq:   snap.origModeSeq,
 						})
 					}
 					return err
@@ -360,7 +348,7 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 						h.stagedToCache = true
 						h.stagedCacheGen = persistedPutGen
 					}
-				} else if !h.hasPendingMode && h.modeSeq == seqSnapshot {
+				} else if !h.dirty && !h.hasPendingMode && h.modeSeq == seqSnapshot {
 					h.pendingMode, h.hasPendingMode = modeSnapshot&0o7777, true
 				}
 			}
@@ -383,13 +371,96 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 		}
 		h.mu.Unlock()
 	}
-	if retireShadowedGen != 0 && h.w.wbCache != nil {
-		h.w.wbCache.RemoveIfGeneration(lockedPath, retireShadowedGen)
-	}
-	if lockedPath == snap.commitPath && snap.supersedesQueueGen != 0 && h.w.queue != nil {
-		h.w.queue.ResolveSupersededConflict(lockedPath, snap.supersedesQueueGen)
+	if lockedPath == snap.commitPath && h.w.queue != nil {
+		if cacheStillMatches {
+			h.w.queue.ClearTerminalFailureIfSeq(lockedPath, snap.failureSeq)
+		}
+		if snap.supersedesQueueGen != 0 {
+			h.w.queue.ResolveSupersededConflict(lockedPath, snap.supersedesQueueGen)
+		}
 	}
 	return nil
+}
+
+func (h *bufferingHandle) applyPostCommitMode(
+	ctx context.Context,
+	snap postCommitModeSnap,
+	hasLiveInherited bool,
+	liveInheritedMode uint32,
+	observedModeGen uint64,
+) (bool, uint32, uint64, error) {
+	h.modeMu.Lock()
+	defer h.modeMu.Unlock()
+	h.mu.Lock()
+	if h.unlinked {
+		h.mu.Unlock()
+		return false, 0, 0, nil
+	}
+	var needApply bool
+	var modeSnapshot uint32
+	var seqSnapshot uint64
+	if h.dirty {
+		switch {
+		case hasLiveInherited && observedModeGen > snap.inheritedModeGen:
+			modeSnapshot, needApply = liveInheritedMode&0o7777, true
+		case h.hasPendingMode && h.modeSeq == snap.origModeSeq:
+			modeSnapshot, needApply = h.pendingMode&0o7777, true
+		case snap.hasCommitMode:
+			modeSnapshot, needApply = snap.commitMode&0o7777, true
+		case snap.hasInherited && hasLiveInherited:
+			modeSnapshot, needApply = liveInheritedMode&0o7777, true
+		}
+		seqSnapshot = snap.origModeSeq
+	} else {
+		if hasLiveInherited && observedModeGen > snap.inheritedModeGen {
+			if !h.hasPendingMode || h.modeSeq == snap.origModeSeq {
+				h.modeSeq++
+				h.pendingMode, h.hasPendingMode = liveInheritedMode&0o7777, true
+			}
+		} else if snap.hasInherited && hasLiveInherited && !h.hasPendingMode && h.modeSeq == snap.origModeSeq {
+			h.pendingMode, h.hasPendingMode = liveInheritedMode&0o7777, true
+		} else if snap.hasCommitMode && !h.hasPendingMode && h.modeSeq == snap.origModeSeq {
+			h.pendingMode, h.hasPendingMode = snap.commitMode&0o7777, true
+		}
+		needApply = h.hasPendingMode
+		modeSnapshot = h.pendingMode & 0o7777
+		seqSnapshot = h.modeSeq
+		if needApply {
+			h.pendingMode, h.hasPendingMode = 0, false
+		}
+	}
+	h.mu.Unlock()
+	if !needApply {
+		return false, 0, seqSnapshot, nil
+	}
+	err := retryPostUploadMode(ctx, func() error {
+		h.mu.Lock()
+		curPath, curUnlinked := h.path, h.unlinked
+		h.mu.Unlock()
+		if curUnlinked {
+			return nil
+		}
+		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(curPath), modeSnapshot&0o777)
+	})
+	if err != nil && client.IsNotFound(err) {
+		h.mu.Lock()
+		curPath, curUnlinked := h.path, h.unlinked
+		h.mu.Unlock()
+		if curUnlinked {
+			return true, modeSnapshot, seqSnapshot, nil
+		}
+		if stat, serr := h.w.opts.Client.StatCtx(ctx, h.w.remotePath(curPath)); serr == nil && stat.HasMode && stat.Mode&0o777 == modeSnapshot&0o777 {
+			err = nil
+		}
+	}
+	if err != nil && !client.IsForbidden(err) {
+		h.mu.Lock()
+		if !h.dirty && !h.hasPendingMode && h.modeSeq == seqSnapshot {
+			h.pendingMode, h.hasPendingMode = modeSnapshot, true
+		}
+		h.mu.Unlock()
+	}
+	return true, modeSnapshot, seqSnapshot, err
 }
 
 func (h *bufferingHandle) persistFailedPostCommitChmod(
@@ -448,13 +519,24 @@ func (h *bufferingHandle) scheduleDetachedPostCommitReconcile(landedSize int64, 
 	h.mu.Unlock()
 	go func() {
 		defer func() {
+			var cleanup func()
 			h.mu.Lock()
 			h.postCommitActive--
-			if h.postCommitActive == 0 && h.postCommitIdle != nil {
-				close(h.postCommitIdle)
-				h.postCommitIdle = nil
+			if h.postCommitActive == 0 {
+				if h.postCommitIdle != nil {
+					close(h.postCommitIdle)
+					h.postCommitIdle = nil
+				}
+				if h.postCommitCleanup != nil {
+					h.closed = true
+					cleanup = h.postCommitCleanup
+					h.postCommitCleanup = nil
+				}
 			}
 			h.mu.Unlock()
+			if cleanup != nil {
+				cleanup()
+			}
 			doneMount()
 		}()
 		bgCtx, cancel := context.WithTimeout(context.Background(), releaseTimeout(landedSize))
@@ -472,6 +554,26 @@ func (h *bufferingHandle) scheduleDetachedPostCommitReconcile(landedSize int64, 
 		defer h.inlineCommitMu.Unlock()
 		_ = h.reconcilePostCommitMode(bgCtx, landedSize, snap, false)
 	}()
+}
+
+func (h *bufferingHandle) deferCloseUntilDetachedDone(cleanup func()) bool {
+	if h == nil || cleanup == nil {
+		return false
+	}
+	h.mu.Lock()
+	if h.postCommitActive > 0 {
+		prev := h.postCommitCleanup
+		h.postCommitCleanup = func() {
+			if prev != nil {
+				prev()
+			}
+			cleanup()
+		}
+		h.mu.Unlock()
+		return true
+	}
+	h.mu.Unlock()
+	return false
 }
 
 func (h *bufferingHandle) hasDetachedPostCommit() bool {
@@ -552,6 +654,10 @@ func (h *bufferingHandle) retryPostCommitModeLocked(ctx context.Context, syncCac
 	if h.w.wbCache != nil && !h.w.isLedgerOwned(curPath) {
 		if meta, ok := h.w.wbCache.GetMeta(curPath); ok && meta != nil {
 			if meta.Kind == staging.PendingChmod {
+				var failureSeq uint64
+				if h.w.queue != nil {
+					failureSeq = h.w.queue.PathTerminalFailureSeq(curPath)
+				}
 				snap := postCommitModeSnap{
 					commitPath:         curPath,
 					inheritedTrack:     pendingGenCache,
@@ -562,6 +668,7 @@ func (h *bufferingHandle) retryPostCommitModeLocked(ctx context.Context, syncCac
 					hasInherited:       meta.HasMode,
 					origModeSeq:        curModeSeq,
 					supersedesQueueGen: meta.SupersedesPendingGen,
+					failureSeq:         failureSeq,
 				}
 				return h.reconcilePostCommitMode(ctx, meta.Size, snap, detachCtx)
 			}
@@ -619,6 +726,9 @@ func (w *Writeback) rebindMovedCacheGen(path string, fromGen, toGen uint64) {
 			}
 			if cand.supersededPendingSource == pendingGenCache && cand.supersededPendingGen == fromGen {
 				cand.supersededPendingGen = toGen
+			}
+			if cand.adoptedModeSource == pendingGenCache && cand.adoptedModePutGen == fromGen {
+				cand.adoptedModePutGen = toGen
 			}
 			if cand.cacheLineageGen == fromGen {
 				cand.cacheLineageGen = toGen
