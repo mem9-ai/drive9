@@ -1,8 +1,10 @@
 package staging
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -276,5 +278,258 @@ func TestRenameIntentRecoveryPreservesSourceAndDestinationPayloads(t *testing.T)
 			sErr != nil || string(srcBytes) != "RESTAGED" || dErr != nil || string(dstBytes) != "NEW" {
 			t.Fatalf("in-flight restage + unreadable source meta recovery failed: src=%+v (%q,%v) dst=%+v (%q,%v)", src5, srcBytes, sErr, dst5, dstBytes, dErr)
 		}
+	}
+}
+
+func TestRenameIntentChainedAndConcurrentCleanup(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		for _, completedBC := range []bool{false, true} {
+			dir := t.TempDir()
+			c, err := NewWriteBackCache(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.PutWithBaseRevAndMode("/a/f", []byte("OLD"), 3, PendingOverwrite, 1, 0o750, true); err != nil {
+				t.Fatal(err)
+			}
+			var riBC *RenameIntent
+			if reverse {
+				riBC, err = c.BeginRenameIntent("/b", "/c")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.BeginRenameIntent("/a", "/b"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := c.BeginRenameIntent("/a", "/b"); err != nil {
+					t.Fatal(err)
+				}
+				riBC, err = c.BeginRenameIntent("/b", "/c")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var savedBC []byte
+			if completedBC && os.Geteuid() != 0 {
+				if err := os.Chmod(dir, 0o555); err != nil {
+					t.Fatal(err)
+				}
+				riBC.Complete()
+				var rerr error
+				savedBC, rerr = os.ReadFile(riBC.filePath)
+				if rerr != nil {
+					_ = os.Chmod(dir, 0o755)
+					t.Fatal(rerr)
+				}
+				if err := os.Chmod(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Put("/b/later", []byte("LATER"), 5, PendingNew); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := c.Put("/c/f", []byte("NEW"), 3, PendingNew); err != nil {
+				t.Fatal(err)
+			}
+			if len(savedBC) > 0 {
+				if err := os.WriteFile(riBC.filePath, savedBC, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if intentsBefore, _ := filepath.Glob(filepath.Join(dir, "*.intent")); len(intentsBefore) != 2 {
+				t.Fatalf("expected 2 active .intent files before recovery, got %v", intentsBefore)
+			}
+			rec, err := NewWriteBackCache(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range []string{"/a/f", "/b/f", "/c/f"} {
+				m, ok := rec.GetMeta(p)
+				if !ok || m == nil || !m.IsTerminal() || !m.UncontainedFence || !m.ModeOutcomeUnknown {
+					t.Fatalf("reverse=%v completedBC=%v left %s unprotected: %+v", reverse, completedBC, p, m)
+				}
+			}
+			aBytes, aErr := os.ReadFile(rec.DatFile("/a/f"))
+			cBytes, cErr := os.ReadFile(rec.DatFile("/c/f"))
+			if aErr != nil || string(aBytes) != "OLD" || cErr != nil || string(cBytes) != "NEW" {
+				t.Fatalf("payloads lost: a=(%q,%v) c=(%q,%v)", aBytes, aErr, cBytes, cErr)
+			}
+			if completedBC && os.Geteuid() != 0 {
+				if later, ok := rec.GetMeta("/b/later"); !ok || later == nil || later.IsTerminal() {
+					t.Fatalf("post-Complete /b/later falsely fenced: %+v", later)
+				}
+			}
+			if intents, _ := filepath.Glob(filepath.Join(dir, "*.intent")); len(intents) != 0 {
+				t.Fatalf("expected chained .intent files cleaned up, left %v", intents)
+			}
+		}
+	}
+
+	if err := persistRawInPlace(filepath.Join(t.TempDir(), "missing.intent"), []byte("{}")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("persistRawInPlace on missing file = %v, want os.ErrNotExist", err)
+	}
+	if os.Geteuid() != 0 {
+		for i := 0; i < 32; i++ {
+			dir := t.TempDir()
+			c, err := NewWriteBackCache(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.PutWithBaseRevAndMode("/r1/f", []byte("V"), 1, PendingOverwrite, 1, 0o755, true); err != nil {
+				t.Fatal(err)
+			}
+			ri, err := c.BeginRenameIntent("/r1", "/r2")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			_ = c.RenamePendingDescendant("/r1/f", "/r2/f", 0)
+			if err := os.Chmod(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				ri.Complete()
+			}()
+			go func() {
+				defer wg.Done()
+				_ = c.FlushUnsyncedFences()
+			}()
+			wg.Wait()
+			if err := c.FlushUnsyncedFences(); err != nil {
+				t.Fatal(err)
+			}
+			if intents, _ := filepath.Glob(filepath.Join(dir, "*.intent")); len(intents) != 0 {
+				t.Fatalf("iter %d: resurrected or leaked .intent: %v", i, intents)
+			}
+		}
+
+		// Corrupt .meta + empty-destination .intent fails ViewLoss/HasUnattributableLoss/ViewLossCount across remounts.
+		dirCorrupt := t.TempDir()
+		cCorrupt, err := NewWriteBackCache(dirCorrupt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cCorrupt.PutWithBaseRevAndMode("/cs/f", []byte("OLD"), 3, PendingOverwrite, 1, 0o750, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cCorrupt.BeginRenameIntent("/cs", "/cd"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cCorrupt.MetaFile("/cs/f"), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for round := 0; round < 2; round++ {
+			recC, err := NewWriteBackCache(dirCorrupt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if recC.ViewLoss("/cd/f") == nil || !recC.HasUnattributableLoss("/cd/f") || recC.ViewLossCount() == 0 {
+				t.Fatalf("round %d: corrupt .meta empty-dst barriers failed open: loss=%v unattr=%v count=%d",
+					round, recC.ViewLoss("/cd/f"), recC.HasUnattributableLoss("/cd/f"), recC.ViewLossCount())
+			}
+			if intents, _ := filepath.Glob(filepath.Join(dirCorrupt, "*.intent")); len(intents) != 1 {
+				t.Fatalf("round %d: expected .intent retained after corrupt .meta, got %v", round, intents)
+			}
+		}
+
+		// Unreadable .intent fails ViewLoss/HasUnattributableLoss on arbitrary empty destination paths.
+		dirUnreadableIntent := t.TempDir()
+		cUI, err := NewWriteBackCache(dirUnreadableIntent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		riUI, err := cUI.BeginRenameIntent("/uis", "/uid")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(riUI.filePath, 0o000)
+		t.Cleanup(func() { _ = os.Chmod(riUI.filePath, 0o600) })
+		recUI, err := NewWriteBackCache(dirUnreadableIntent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recUI.ViewLoss("/uid/empty") == nil || !recUI.HasUnattributableLoss("/uid/empty") || recUI.ViewLossCount() == 0 {
+			t.Fatalf("unreadable .intent empty-dst barrier failed open: loss=%v unattr=%v count=%d",
+				recUI.ViewLoss("/uid/empty"), recUI.HasUnattributableLoss("/uid/empty"), recUI.ViewLossCount())
+		}
+
+		// pendingMetaRemovals under 0555 RemoveIfPutGeneration (DstPrefix) + concurrent Put vs ListPendingMetas after 0755 recovery.
+		dirRm := t.TempDir()
+		cRm, err := NewWriteBackCache(dirRm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cRm.Put("/rmd/inc", []byte("INC"), 3, PendingNew); err != nil {
+			t.Fatal(err)
+		}
+		incMeta, _ := cRm.GetMeta("/rmd/inc")
+		riRm, err := cRm.BeginRenameIntent("/rms", "/rmd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(dirRm, 0o555)
+		if !cRm.RemoveIfPutGeneration("/rmd/inc", incMeta.PutGen()) {
+			_ = os.Chmod(dirRm, 0o755)
+			t.Fatal("RemoveIfPutGeneration returned false")
+		}
+		riRm.Complete()
+		if intents, _ := filepath.Glob(filepath.Join(dirRm, "*.intent")); len(intents) != 1 {
+			_ = os.Chmod(dirRm, 0o755)
+			t.Fatalf("expected DstPrefix pendingMetaRemovals to retain .intent, got %v", intents)
+		}
+		_ = os.Chmod(dirRm, 0o755)
+		var wgRm sync.WaitGroup
+		wgRm.Add(2)
+		go func() {
+			defer wgRm.Done()
+			for i := 0; i < 16; i++ {
+				_ = cRm.Put("/rmd/inc", []byte("FRESH"), 5, PendingNew)
+			}
+		}()
+		go func() {
+			defer wgRm.Done()
+			for i := 0; i < 16; i++ {
+				_ = cRm.ListPendingMetas()
+				_ = cRm.ListPending()
+			}
+		}()
+		wgRm.Wait()
+		if data, rerr := os.ReadFile(cRm.DatFile("/rmd/inc")); rerr != nil || string(data) != "FRESH" {
+			t.Fatalf("concurrent ListPendingMetas/ListPending deleted live Put payload: (%q,%v)", data, rerr)
+		}
+		if err := cRm.FlushUnsyncedFences(); err != nil {
+			t.Fatal(err)
+		}
+		if intents, _ := filepath.Glob(filepath.Join(dirRm, "*.intent")); len(intents) != 0 {
+			t.Fatalf("expected .intent cleaned up after DstPrefix replacement, got %v", intents)
+		}
+	}
+
+	// PendingIndex PublishDestination clears restagedOverConflict and persists PendingConflict.
+	pidx, err := NewPendingIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pidx.Close)
+	_, _ = pidx.Put("/pc-src", 1, PendingConflict)
+	restagedGen, _ := pidx.Put("/pc-src", 2, PendingOverwrite)
+	if m, ok := pidx.GetMeta("/pc-src"); !ok || !m.RestagedOverConflict() {
+		t.Fatalf("expected RestagedOverConflict on restaged source, got %+v", m)
+	}
+	tr, _, err := pidx.BeginConflictTransfer("/pc-src", "/pc-dst", restagedGen, 0, nil)
+	if err != nil || tr == nil {
+		t.Fatalf("BeginConflictTransfer: %v, %v", tr, err)
+	}
+	if err := tr.PublishDestination(); err != nil {
+		t.Fatalf("PublishDestination: %v", err)
+	}
+	if dstM, ok := pidx.GetMeta("/pc-dst"); !ok || dstM.Kind != PendingConflict || dstM.RestagedOverConflict() {
+		t.Fatalf("PublishDestination left unexpected meta: %+v (ok=%v)", dstM, ok)
 	}
 }

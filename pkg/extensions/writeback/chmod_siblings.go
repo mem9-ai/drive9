@@ -98,6 +98,9 @@ func (w *Writeback) modeOutcomeUnknownError(path string) error {
 		if meta, ok := w.wbCache.GetMeta(path); ok && meta != nil && meta.ModeOutcomeUnknown {
 			return postCommitTerminalErr(path, true)
 		}
+		if w.wbCache.HasUnattributableLoss(path) {
+			return postCommitTerminalErr(path, true)
+		}
 	}
 	return nil
 }

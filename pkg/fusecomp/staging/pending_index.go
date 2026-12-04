@@ -602,6 +602,7 @@ func (idx *PendingIndex) prepareConflictTransferLocked(oldPath, newPath string, 
 	// re-drive the old name; the prepared clone keeps the LIVE kind the
 	// destination must carry.
 	clone.Kind = keepKind
+	clone.restagedOverConflict = false
 	if src.Kind == PendingConflict {
 		// The moved marker describes the same failed image the source entry
 		// described: remember that image's generation, so a landing which
@@ -1160,15 +1161,21 @@ func (t *PendingConflictTransfer) PublishDestination() error {
 		return nil
 	}
 	defer t.release()
-	if !t.destMetaPersisted {
+	needWrite := !t.destMetaPersisted || t.prepared.Kind != PendingConflict
+	t.prepared.Kind = PendingConflict
+	t.prepared.restagedOverConflict = false
+	if needWrite {
 		if err := t.idx.writeMetaFile(t.prepared); err != nil {
 			t.discardDstBackupLocked()
 			return err
 		}
+		t.destMetaPersisted = true
 	}
 	t.discardDstBackupLocked()
 	t.idx.mu.Lock()
 	cp := *t.prepared
+	cp.Kind = PendingConflict
+	cp.restagedOverConflict = false
 	t.idx.items[t.newPath] = &cp
 	// The destination's previous incarnation is replaced by this marker, so a
 	// landed fence (or an undecodable one) for the name must go — Commit does the

@@ -3604,7 +3604,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if w.handleFor(op.Path) == nil {
 				return fs.Result{}, fs.ErrNotFound
 			}
-			w.retarget(op.Path, op.Path2)
+			retargetedChildren := w.retarget(op.Path, op.Path2)
+		for _, oldChild := range retargetedChildren {
+			fUnlock := w.pathLocks.lock(oldChild)
+			fUnlock()
+		}
 			return fs.Result{}, nil
 		}
 		// The commit-stamp obligation window opens here and closes when the
@@ -3839,7 +3843,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// record dies with its replaced incarnation.
 			w.queue.RenameTerminalFailure(op.Path, op.Path2, dstLandedSnaps)
 		}
-		w.retarget(op.Path, op.Path2)
+		retargetedChildren := w.retarget(op.Path, op.Path2)
+		for _, oldChild := range retargetedChildren {
+			fUnlock := w.pathLocks.lock(oldChild)
+			fUnlock()
+		}
 		// The object moved: the source's obligation follows the name — a prune of
 		// the source inside this window must not read as a landed image at the
 		// destination. (The replaced destination's records were cleared with the
@@ -8815,8 +8823,9 @@ func (w *Writeback) applyDeferredRetargets(handles []*bufferingHandle) {
 
 // retarget moves live handles onto the renamed path (renames fh.Path and
 // retargets its streamer), including handles nested under a renamed
-// directory, and re-keys the per-path writer index.
-func (w *Writeback) retarget(oldPath, newPath string) {
+// directory, and re-keys the per-path writer index. It returns the sorted
+// unique old paths of non-unlinked descendant handles whose path changed.
+func (w *Writeback) retarget(oldPath, newPath string) []string {
 	prefix := strings.TrimSuffix(oldPath, "/") + "/"
 	// The WHOLE move — identity rewrite and slot migration — runs under
 	// one regMu section (lock order regMu → handle mutex everywhere, so
@@ -8826,6 +8835,7 @@ func (w *Writeback) retarget(oldPath, newPath string) {
 	// the new name pointing at a releasing handle.
 	w.regMu.Lock()
 	defer w.regMu.Unlock()
+	var retargetedChildSet map[string]struct{}
 	w.liveSet.Range(func(key, _ any) bool {
 		h := key.(*bufferingHandle)
 		h.mu.Lock()
@@ -8855,6 +8865,12 @@ func (w *Writeback) retarget(oldPath, newPath string) {
 				}
 				h.mu.Unlock()
 				return true
+			}
+			if strings.HasPrefix(slotOld, prefix) {
+				if retargetedChildSet == nil {
+					retargetedChildSet = make(map[string]struct{})
+				}
+				retargetedChildSet[slotOld] = struct{}{}
 			}
 			h.path = next
 			h.wakeStageNameWaitersLocked()
@@ -8890,6 +8906,15 @@ func (w *Writeback) retarget(oldPath, newPath string) {
 		}
 		return true
 	})
+	if len(retargetedChildSet) == 0 {
+		return nil
+	}
+	retargetedChildren := make([]string, 0, len(retargetedChildSet))
+	for p := range retargetedChildSet {
+		retargetedChildren = append(retargetedChildren, p)
+	}
+	sort.Strings(retargetedChildren)
+	return retargetedChildren
 }
 
 // writebackHandleOf resolves the write plane's own handle from a chain
@@ -12421,152 +12446,127 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 			h.mu.Unlock()
 		}
 	}
-	path, unlock := h.lockLinkedStagePath()
-	if unlock == nil {
-		return nil, nil
-	}
-	defer unlock()
-	if unknownErr := h.w.modeOutcomeUnknownError(path); unknownErr != nil {
-		return nil, unknownErr
-	}
-	pendingMeta, pendingTrack := h.w.pendingMetaTrack(path)
-	hasPending := pendingMeta != nil && pendingTrack == pendingGenQueue
-	h.mu.Lock()
-	if h.unlinked || h.closed {
-		h.mu.Unlock()
-		return nil, nil
-	}
-	// A pending upload for a reused name (or an uncontained terminal cache
-	// witness) must not have its .dat/.meta overwritten by stageToWriteCache.
-	if hasPending || (pendingMeta != nil && pendingTrack == pendingGenCache &&
-		pendingMeta.Kind == staging.PendingConflict && !h.containsPendingPayloadLocked(pendingMeta, pendingGenCache)) {
-		h.mu.Unlock()
-		return nil, errWriteCacheBypass
-	}
-	if dur == stageV1Ladder && !h.dirty {
-		h.mu.Unlock()
-		return nil, nil
-	}
-	// Captured under h.mu, and re-checked after the materialization below: the
-	// create-only path must see the state the publish callbacks would have set.
-	isNew := h.isNew
-	if h.buf == nil {
-		if !h.isNew {
+	var (
+		path               string
+		unlock             func()
+		image              []byte
+		snapshot           *writeCacheSnapshot
+		baseRev            int64
+		mode               uint32
+		hasMode            bool
+		modeSeq            uint64
+		supersedesGen      uint64
+		supersedesQueueGen uint64
+		supersedesSource   pendingGenSource
+		cacheLineage       uint64
+		cacheAncestors     []uint64
+		isNew              bool
+		kind               staging.PendingKind
+	)
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	for {
+		path, unlock = h.lockLinkedStagePath()
+		if unlock == nil {
+			return nil, nil
+		}
+		if unknownErr := h.w.modeOutcomeUnknownError(path); unknownErr != nil {
+			return nil, unknownErr
+		}
+		pendingMeta, pendingTrack := h.w.pendingMetaTrack(path)
+		hasPending := pendingMeta != nil && pendingTrack == pendingGenQueue
+		h.mu.Lock()
+		if h.unlinked || h.closed {
 			h.mu.Unlock()
 			return nil, nil
 		}
-		if h.landed {
-			// The handle's image already landed (a streamed inline commit, or a
-			// queue landing that published it). Materializing the empty buffer
-			// now would stage a zero-byte image over the real content — the same
-			// reason Release keys its empty materialization on landed — and if it
-			// landed it would truncate the file; if it did not, it stranded a
-			// bogus pending entry that failed the unmount drain.
+		if h.path != path {
+			h.mu.Unlock()
+			unlock()
+			unlock = nil
+			continue
+		}
+		// A pending upload for a reused name (or an uncontained terminal cache
+		// witness) must not have its .dat/.meta overwritten by stageToWriteCache.
+		if hasPending || (pendingMeta != nil && pendingTrack == pendingGenCache &&
+			pendingMeta.Kind == staging.PendingConflict && !h.containsPendingPayloadLocked(pendingMeta, pendingGenCache)) {
+			h.mu.Unlock()
+			return nil, errWriteCacheBypass
+		}
+		if dur == stageV1Ladder && !h.dirty {
 			h.mu.Unlock()
 			return nil, nil
 		}
-		// An O_CREAT claim that never wrote stages as a zero-byte image
-		// (v1 createEmptyHandleRemote): its existence must land at the
-		// durability boundary, not only at Release.
-		//
-		// Materialize under h.mu: MarkPublished, acknowledgeUploadedCreate and
-		// completeStagedLanding retire an empty create using only h.mu, so
-		// dropping it across ensureBuffer would let one of them publish this
-		// handle's image and then have a 0-byte PendingNew staged over it.
-		if err := h.ensureBufferLocked(ctx); err != nil {
+		// Captured under h.mu, and re-checked after the materialization below: the
+		// create-only path must see the state the publish callbacks would have set.
+		isNew = h.isNew
+		if h.buf == nil {
+			if !h.isNew && (!h.hasPendingMode || !h.trunc || h.landed) {
+				h.mu.Unlock()
+				return nil, nil
+			}
+			if h.landed {
+				h.mu.Unlock()
+				return nil, nil
+			}
+			if err := h.ensureBufferLocked(ctx); err != nil {
+				h.mu.Unlock()
+				return nil, err
+			}
+			if h.unlinked || h.closed || h.buf == nil || h.landed {
+				h.mu.Unlock()
+				return nil, nil
+			}
+			isNew = h.isNew
+		}
+		size := h.buf.Size()
+		promoteToExtent := h.w.extentRouteAllowed(path, size)
+		if size >= commitInlineStreamThreshold || promoteToExtent {
+			h.mu.Unlock()
+			return nil, errWriteCacheBypass
+		}
+		if h.w.wbCacheMaxBytes > 0 && h.w.wbCache != nil && h.w.wbCache.PendingBytes()+size > h.w.wbCacheMaxBytes && !h.w.wbCache.HasMeta(path) {
+			h.mu.Unlock()
+			return nil, errWriteCacheBypass
+		}
+		if err := h.buf.LoadMissingParts(); err != nil {
 			h.mu.Unlock()
 			return nil, err
 		}
-		if h.unlinked || h.closed || h.buf == nil || h.landed {
-			h.mu.Unlock()
-			return nil, nil
+		image = h.buf.Bytes()
+		snapshot = &writeCacheSnapshot{wgen: h.wgen, size: size}
+		baseRev = h.baseRev
+		mode, hasMode = h.stagingModeLocked(pendingMeta, pendingTrack)
+		modeSeq = h.modeSeq
+		supersedesGen = h.supersededPendingGen
+		supersedesQueueGen = h.supersededQueueGen
+		if pendingTrack == pendingGenCache && pendingMeta != nil && pendingMeta.SupersedesPendingGen != 0 &&
+			h.containsPendingPayloadLocked(pendingMeta, pendingTrack) {
+			supersedesQueueGen = pendingMeta.SupersedesPendingGen
 		}
-		isNew = h.isNew
-	}
-	// A promotion-sized EXTENT image must bypass the small-file write-cache
-	// track at whatever cutoff the extent rules name — not only at the fixed
-	// 10 MiB one. With a server inline threshold below 10 MiB (50 KiB by
-	// default) a 100 KiB image would otherwise ride the write cache and land
-	// as classic multipart, never reaching the extent queue. The extent
-	// decision is the more specific rule, so it wins in either direction.
-	size := h.buf.Size()
-	promoteToExtent := h.w.extentRouteAllowed(path, size)
-	if size >= commitInlineStreamThreshold || promoteToExtent {
+		supersedesSource = h.supersededPendingSource
+		cacheLineage = h.cacheLineageGen
+		cacheAncestors = append([]uint64(nil), h.cacheAncestorGens...)
+		if supersedesSource == pendingGenCache {
+			cacheAncestors = mergeCacheAncestorGens(cacheAncestors, supersedesGen)
+		}
 		h.mu.Unlock()
-		return nil, errWriteCacheBypass
-	}
-	if h.w.wbCacheMaxBytes > 0 && h.w.wbCache != nil && h.w.wbCache.PendingBytes()+size > h.w.wbCacheMaxBytes && !h.w.wbCache.HasMeta(path) {
-		h.mu.Unlock()
-		return nil, errWriteCacheBypass
-	}
-	if err := h.buf.LoadMissingParts(); err != nil {
-		h.mu.Unlock()
-		return nil, err
-	}
-	image := h.buf.Bytes()
-	snapshot := &writeCacheSnapshot{wgen: h.wgen, size: size}
-	baseRev := h.baseRev
-	mode, hasMode := h.stagingModeLocked(pendingMeta, pendingTrack)
-	modeSeq := h.modeSeq
-	// Read the supersession fence in the SAME lock window that captured the
-	// image: it describes this handle's content, not whatever staging happens
-	// to be registered at the path when the meta is written.
-	supersedesGen := h.supersededPendingGen
-	supersedesQueueGen := h.supersededQueueGen
-	if pendingTrack == pendingGenCache && pendingMeta != nil && pendingMeta.SupersedesPendingGen != 0 &&
-		h.containsPendingPayloadLocked(pendingMeta, pendingTrack) {
-		supersedesQueueGen = pendingMeta.SupersedesPendingGen
-	}
-	supersedesSource := h.supersededPendingSource
-	cacheLineage := h.cacheLineageGen
-	cacheAncestors := append([]uint64(nil), h.cacheAncestorGens...)
-	if supersedesSource == pendingGenCache {
-		cacheAncestors = mergeCacheAncestorGens(cacheAncestors, supersedesGen)
-	}
-	h.mu.Unlock()
-	if isNew {
-		baseRev = 0
-	} else {
-		// No watermark advancement here, by design. Even a byte-carrying
-		// landed record cannot prove THIS buffer derives from its revision:
-		// a prefix match is not lineage (a handle over the pre-truncation
-		// image of a landing that shrank the file passes the prefix test,
-		// and adopting the landing's revision would let its upload restore
-		// the truncated-away bytes without ever surfacing a 409). A handle
-		// that produced a landing has its own base set at that boundary;
-		// every other handle keeps its open-time base, stages against it,
-		// and lets the conflict path decide (the repair there IS byte-
-		// exact, on the uploader's own payload). While the event stream is
-		// UNVERIFIED the table proves nothing anyway — an unobserved
-		// foreign delete+recreate may sit above the recorded incarnation.
-		if baseRev <= 0 {
-			// Lineage is MISSING: a second writable open of a live writer's
-			// path answers Attr.Rev 0 (#984 stat visibility zeroes the
-			// revision), so the handle carries no base and neither the
-			// open-time probe nor the watermark can recover one. v1
-			// discovered the authoritative revision at exactly this seam
-			// ("If BaseRev is still 0... fetch the authoritative revision");
-			// without it the writeback tier strands the entry (a
-			// PendingOverwrite without a base is rejected before upload,
-			// and recovery skips it) while close-sync degrades to an
-			// UNCONDITIONAL put that overwrites even a known-foreign row.
-			// One remote HEAD, only on this rare lineage-less path — and a
-			// failed or unusable discovery must not stage: persisting an
-			// unguarded PendingOverwrite would route close-sync through
-			// that same unconditional fallback. A 404 means the row is
-			// gone; the image stages as an expect-absent create instead.
+		if isNew {
+			baseRev = 0
+		} else if baseRev <= 0 {
 			st, serr := h.w.opts.Client.StatCtx(ctx, h.w.remotePath(path))
 			switch {
 			case serr == nil && st != nil && st.Revision > 0:
 				h.mu.Lock()
-				h.baseRev = st.Revision
+				if h.path == path && !h.unlinked && !h.closed {
+					h.baseRev = st.Revision
+				}
 				h.mu.Unlock()
 				baseRev = st.Revision
 			case serr == nil:
-				// A stat without a usable revision (header missing or
-				// unparsable) is an unusable answer, not a success: staging
-				// anyway would silently skip both the local snapshot and
-				// the remote write below while reporting success.
 				return nil, fs.ErrUnsupported
 			case client.IsNotFound(serr):
 				isNew = true
@@ -12575,17 +12575,24 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 				return nil, serr
 			}
 		}
-	}
-	kind := staging.PendingOverwrite
-	if isNew {
-		kind = staging.PendingNew
-	}
-	h.mu.Lock()
-	if h.unlinked || h.closed {
+		kind = staging.PendingOverwrite
+		if isNew {
+			kind = staging.PendingNew
+		}
+		h.mu.Lock()
+		if h.unlinked || h.closed {
+			h.mu.Unlock()
+			return nil, nil
+		}
+		if h.path != path {
+			h.mu.Unlock()
+			unlock()
+			unlock = nil
+			continue
+		}
 		h.mu.Unlock()
-		return nil, nil
+		break
 	}
-	h.mu.Unlock()
 	// supersedesGen was read under the image-capture lock above: the staged
 	// image composed over every pending generation this handle's content
 	// actually includes — recorded when the handle staged through the queue

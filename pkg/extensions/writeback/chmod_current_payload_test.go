@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -831,4 +832,126 @@ func TestRenameWatchPendingChmodRevPostCommitFallbackAndUncontainedFence(t *test
 		t.Fatalf("PolicyWriteSync O_TRUNC+fchmod Flush did not publish empty 0754: %+v (ok=%v)", nWS, ok)
 	}
 	_ = hWS.Release(ctx)
+
+	// 6. PolicyCloseSync + WriteCache lazy O_TRUNC + deferred fchmod publishes both on Flush (close(2)) before Release.
+	backend.Seed("/cs-wc-trunc", []byte("NONEMPTY"))
+	csCache, err := staging.NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wCS, err := New(Options{Client: newTestClient(srv.URL), Policy: PolicyCloseSync, WriteCache: csCache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = wCS.Stop(ctx) })
+	termCS, err := core.New(wCS.opts.Client, core.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chCS, err := fs.NewChain(wCS, termCS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resCS, err := chCS.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/cs-wc-trunc", Flags: uint32(syscall.O_WRONLY | syscall.O_TRUNC)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hCS := resCS.Handle
+	_, _ = chCS.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/cs-wc-trunc", Handle: hCS, HasMode: true, Mode: 0o750})
+	if ferr := hCS.Flush(ctx); ferr != nil {
+		t.Fatalf("PolicyCloseSync+WriteCache O_TRUNC Flush failed: %v", ferr)
+	}
+	if nCS, ok := backend.Node("/cs-wc-trunc"); !ok || len(nCS.Data) != 0 || nCS.Mode&0o777 != 0o750 {
+		t.Fatalf("PolicyCloseSync+WriteCache O_TRUNC+fchmod Flush did not publish empty 0750: %+v (ok=%v)", nCS, ok)
+	}
+	_ = hCS.Release(ctx)
+
+	// 7. stageToWriteCache child Flush paused in StatCtx across OpRename retargets to destination instead of stranding under SrcPrefix.
+	if _, merr := chCS.Dispatch(ctx, &fs.Op{Kind: fs.OpMkdir, Path: "/rt-src", Mode: 0o755}); merr != nil {
+		t.Fatal(merr)
+	}
+	backend.Seed("/rt-src/f", []byte("INIT"))
+	statEntered := make(chan struct{})
+	statRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockStat := func() { releaseOnce.Do(func() { close(statRelease) }) }
+	var pauseStat atomic.Bool
+	rtSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodHead && strings.HasSuffix(req.URL.Path, "/rt-src/f") && pauseStat.CompareAndSwap(true, false) {
+			close(statEntered)
+			<-statRelease
+		}
+		backend.ServeHTTP(rw, req)
+	}))
+	t.Cleanup(rtSrv.Close)
+	t.Cleanup(unblockStat)
+	rtCacheDir := t.TempDir()
+	rtCache, err := staging.NewWriteBackCache(rtCacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wRT, err := New(Options{Client: newTestClient(rtSrv.URL), Policy: PolicyWriteBack, WriteCache: rtCache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = wRT.Stop(ctx) })
+	termRT, err := core.New(wRT.opts.Client, core.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chRT, err := fs.NewChain(wRT, termRT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resKeep, err := chRT.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/rt-src/f", Flags: uint32(syscall.O_WRONLY)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resChild, err := chRT.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/rt-src/f", Flags: uint32(syscall.O_WRONLY)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bhChild := writebackHandleOf(resChild.Handle)
+	bhChild.mu.Lock()
+	bhChild.baseRev = 0
+	if bhChild.stageNameChanged == nil {
+		bhChild.stageNameChanged = make(chan struct{})
+	}
+	retargetedSig := bhChild.stageNameChanged
+	bhChild.mu.Unlock()
+	if werr := resChild.Handle.Write(ctx, 0, []byte("RETARGETED")); werr != nil {
+		t.Fatal(werr)
+	}
+	pauseStat.Store(true)
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- resChild.Handle.Flush(ctx)
+	}()
+	<-statEntered
+	renameDone := make(chan error, 1)
+	go func() {
+		_, rerr := chRT.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: "/rt-src", Path2: "/rt-dst"})
+		renameDone <- rerr
+	}()
+	<-retargetedSig
+	unblockStat()
+	if rerr := <-renameDone; rerr != nil {
+		t.Fatalf("OpRename /rt-src -> /rt-dst failed: %v", rerr)
+	}
+	if ferr := <-flushDone; ferr != nil {
+		t.Fatalf("retargeted child Flush failed: %v", ferr)
+	}
+	if leftSrc := rtCache.ListByPrefix("/rt-src/"); len(leftSrc) != 0 {
+		t.Fatalf("retargeted child Flush stranded entry under dead /rt-src/: %+v", leftSrc)
+	}
+	_ = resKeep.Handle.Release(ctx)
+	if rerr := resChild.Handle.Release(ctx); rerr != nil {
+		t.Fatalf("retargeted child Release failed: %v", rerr)
+	}
+	if derr := wRT.Drain(ctx); derr != nil {
+		t.Fatalf("wRT.Drain failed: %v", derr)
+	}
+	if nRT, ok := backend.Node("/rt-dst/f"); !ok || string(nRT.Data) != "RETARGETED" {
+		t.Fatalf("expected RETARGETED landed at /rt-dst/f, got %+v (ok=%v)", nRT, ok)
+	}
 }
