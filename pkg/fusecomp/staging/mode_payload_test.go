@@ -409,32 +409,57 @@ func TestRenameIntentChainedAndConcurrentCleanup(t *testing.T) {
 			}
 		}
 
-		// Corrupt .meta + empty-destination .intent fails ViewLoss/HasUnattributableLoss/ViewLossCount across remounts.
-		dirCorrupt := t.TempDir()
-		cCorrupt, err := NewWriteBackCache(dirCorrupt)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := cCorrupt.PutWithBaseRevAndMode("/cs/f", []byte("OLD"), 3, PendingOverwrite, 1, 0o750, true); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := cCorrupt.BeginRenameIntent("/cs", "/cd"); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(cCorrupt.MetaFile("/cs/f"), []byte("{corrupt"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		for round := 0; round < 2; round++ {
-			recC, err := NewWriteBackCache(dirCorrupt)
+		// Corrupt .meta + empty-destination .intent fails ViewLoss/HasUnattributableLoss/ViewLossCount across remounts,
+		// including when .intent is temporarily unreadable (0000) or unwritable (0400 under 0555 dir) on the first mount.
+		for _, modeCase := range []string{"readable", "unreadable-intent", "readonly-dir-and-intent"} {
+			dirCorrupt := t.TempDir()
+			cCorrupt, err := NewWriteBackCache(dirCorrupt)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if recC.ViewLoss("/cd/f") == nil || !recC.HasUnattributableLoss("/cd/f") || recC.ViewLossCount() == 0 {
-				t.Fatalf("round %d: corrupt .meta empty-dst barriers failed open: loss=%v unattr=%v count=%d",
-					round, recC.ViewLoss("/cd/f"), recC.HasUnattributableLoss("/cd/f"), recC.ViewLossCount())
+			if err := cCorrupt.PutWithBaseRevAndMode("/cs/f", []byte("OLD"), 3, PendingOverwrite, 1, 0o750, true); err != nil {
+				t.Fatal(err)
+			}
+			riC, err := cCorrupt.BeginRenameIntent("/cs", "/cd")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cCorrupt.MetaFile("/cs/f"), []byte("{corrupt"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			switch modeCase {
+			case "unreadable-intent":
+				_ = os.Chmod(riC.filePath, 0o000)
+			case "readonly-dir-and-intent":
+				_ = os.Chmod(riC.filePath, 0o400)
+				_ = os.Chmod(dirCorrupt, 0o555)
+			}
+			t.Cleanup(func() {
+				_ = os.Chmod(dirCorrupt, 0o755)
+				_ = os.Chmod(riC.filePath, 0o600)
+			})
+			recC1, err := NewWriteBackCache(dirCorrupt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if recC1.ViewLoss("/cd/f") == nil || !recC1.HasUnattributableLoss("/cd/f") || recC1.ViewLossCount() == 0 {
+				t.Fatalf("%s round 1: corrupt .meta empty-dst barriers failed open: loss=%v unattr=%v count=%d",
+					modeCase, recC1.ViewLoss("/cd/f"), recC1.HasUnattributableLoss("/cd/f"), recC1.ViewLossCount())
+			}
+			_ = recC1.ListPendingMetas()
+			_ = recC1.ListPending()
+			_ = os.Chmod(dirCorrupt, 0o755)
+			_ = os.Chmod(riC.filePath, 0o600)
+			recC2, err := NewWriteBackCache(dirCorrupt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if recC2.ViewLoss("/cd/f") == nil || !recC2.HasUnattributableLoss("/cd/f") || recC2.ViewLossCount() == 0 {
+				t.Fatalf("%s round 2: corrupt .meta empty-dst barriers forgot loss: loss=%v unattr=%v count=%d",
+					modeCase, recC2.ViewLoss("/cd/f"), recC2.HasUnattributableLoss("/cd/f"), recC2.ViewLossCount())
 			}
 			if intents, _ := filepath.Glob(filepath.Join(dirCorrupt, "*.intent")); len(intents) != 1 {
-				t.Fatalf("round %d: expected .intent retained after corrupt .meta, got %v", round, intents)
+				t.Fatalf("%s round 2: expected .intent retained after corrupt .meta, got %v", modeCase, intents)
 			}
 		}
 

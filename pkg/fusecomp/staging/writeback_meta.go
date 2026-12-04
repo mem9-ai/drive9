@@ -283,15 +283,10 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 	if readDirErr != nil {
 		c.lostDirUnreadable = true
 	}
-	hasIntentFiles := false
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".intent") {
-			hasIntentFiles = true
-			break
-		}
-	}
-	unreadableOrInvalidMeta := readDirErr != nil
-	corruptMetaPruned := false
+	hasIntentFiles := dirEntriesHaveIntent(entries)
+	_, hasIntentMetaLoss := c.lostUnknown["intent-meta-loss"]
+	unreadableOrInvalidMeta := readDirErr != nil || hasIntentMetaLoss
+	corruptMetaPruned := hasIntentMetaLoss
 	var maxGen uint64
 	for _, e := range entries {
 		name := e.Name()
@@ -312,8 +307,11 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 			corruptMetaPruned = true
 			if hasIntentFiles {
 				c.markLostUnknownLocked(strings.TrimSuffix(name, ".meta"))
+				c.markLostUnknownLocked("intent-meta-loss")
+				_ = atomicWrite(filepath.Join(dir, "intent-meta-loss.lost"), []byte(`{"error":"corrupt staged metadata during rename recovery"}`))
+			} else {
+				c.pruneScannedEntry(name)
 			}
-			c.pruneScannedEntry(name)
 			continue
 		}
 		if !c.validateScannedMeta(name, &meta) {
@@ -321,8 +319,11 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 			corruptMetaPruned = true
 			if hasIntentFiles {
 				c.markLostUnknownLocked(strings.TrimSuffix(name, ".meta"))
+				c.markLostUnknownLocked("intent-meta-loss")
+				_ = atomicWrite(filepath.Join(dir, "intent-meta-loss.lost"), []byte(`{"error":"corrupt staged metadata during rename recovery"}`))
+			} else {
+				c.pruneScannedEntry(name)
 			}
-			c.pruneScannedEntry(name)
 			continue
 		}
 		cp := meta
@@ -1851,6 +1852,7 @@ func (c *WriteBackCache) ListPending() []PendingEntry {
 
 	entries, err := os.ReadDir(c.dir)
 	if err == nil {
+		keepCorruptForIntent := dirEntriesHaveIntent(entries) || c.lostAllPaths || len(c.lostPrefixes) > 0
 		for _, e := range entries {
 			name := e.Name()
 			if !strings.HasSuffix(name, ".meta") {
@@ -1863,11 +1865,19 @@ func (c *WriteBackCache) ListPending() []PendingEntry {
 			}
 			var meta WriteBackMeta
 			if err := json.Unmarshal(raw, &meta); err != nil {
-				c.pruneScannedEntry(name)
+				if keepCorruptForIntent {
+					c.markLostUnknownLocked(strings.TrimSuffix(name, ".meta"))
+				} else {
+					c.pruneScannedEntry(name)
+				}
 				continue
 			}
 			if !c.validateScannedMeta(name, &meta) {
-				c.pruneScannedEntry(name)
+				if keepCorruptForIntent {
+					c.markLostUnknownLocked(strings.TrimSuffix(name, ".meta"))
+				} else {
+					c.pruneScannedEntry(name)
+				}
 				continue
 			}
 			if _, ok := c.metas[meta.Path]; !ok {
@@ -1940,6 +1950,7 @@ func (c *WriteBackCache) ListPendingMetas() []WriteBackMeta {
 
 	entries, err := os.ReadDir(c.dir)
 	if err == nil {
+		keepCorruptForIntent := dirEntriesHaveIntent(entries) || c.lostAllPaths || len(c.lostPrefixes) > 0
 		for _, e := range entries {
 			name := e.Name()
 			if !strings.HasSuffix(name, ".meta") {
@@ -1952,11 +1963,19 @@ func (c *WriteBackCache) ListPendingMetas() []WriteBackMeta {
 			}
 			var meta WriteBackMeta
 			if err := json.Unmarshal(raw, &meta); err != nil {
-				c.pruneScannedEntry(name)
+				if keepCorruptForIntent {
+					c.markLostUnknownLocked(strings.TrimSuffix(name, ".meta"))
+				} else {
+					c.pruneScannedEntry(name)
+				}
 				continue
 			}
 			if !c.validateScannedMeta(name, &meta) {
-				c.pruneScannedEntry(name)
+				if keepCorruptForIntent {
+					c.markLostUnknownLocked(strings.TrimSuffix(name, ".meta"))
+				} else {
+					c.pruneScannedEntry(name)
+				}
 				continue
 			}
 			if _, ok := c.metas[meta.Path]; !ok {
@@ -1978,6 +1997,15 @@ func (c *WriteBackCache) ListPendingMetas() []WriteBackMeta {
 		result = append(result, *meta)
 	}
 	return result
+}
+
+func dirEntriesHaveIntent(entries []os.DirEntry) bool {
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".intent") {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *WriteBackCache) pruneScannedEntry(scannedMetaName string) {
