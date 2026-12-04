@@ -489,6 +489,7 @@ func TestUnloadedTerminalMissTruncateModeAndHardlinkPropagation(t *testing.T) {
 		if bh.supersededPendingGen != 0 || bh.supersededPendingSource != pendingGenNone {
 			t.Fatalf("supersededPendingGen remained armed (%d, %v) after terminal cache miss", bh.supersededPendingGen, bh.supersededPendingSource)
 		}
+		_ = bh.Flush(context.Background())
 		_ = bh.Release(context.Background())
 		meta, ok := cache.GetMeta("/term-miss")
 		if !ok || meta.Kind != staging.PendingConflict {

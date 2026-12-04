@@ -4322,7 +4322,7 @@ func (cq *CommitQueue) ResolveSupersededConflict(path string, supersedeGen uint6
 		return
 	}
 	meta, ok := cq.index.GetMeta(path)
-	if !ok || meta == nil || meta.Kind != staging.PendingConflict {
+	if !ok || meta == nil || meta.Kind != staging.PendingConflict || meta.ModeOutcomeUnknown {
 		return
 	}
 	// A moved marker carries its own minted generation AND the source

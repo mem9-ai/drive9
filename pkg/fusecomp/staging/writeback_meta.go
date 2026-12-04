@@ -148,8 +148,9 @@ type WriteBackMeta struct {
 	// metadata updates (UpdateMode, MarkChmodPending, rebase) bump Generation
 	// while preserving PutGeneration so path-incarnation retirement (OpRename
 	// target replacement) survives concurrent chmods without retiring newer Puts.
-	PutGeneration  uint64      `json:"put_generation,omitempty"`
-	Kind           PendingKind `json:"kind"`
+	PutGeneration       uint64      `json:"put_generation,omitempty"`
+	OriginPutGeneration uint64      `json:"origin_put_generation,omitempty"`
+	Kind                PendingKind `json:"kind"`
 	BaseRev        int64       `json:"base_rev,omitempty"`
 	ShadowSpill    bool        `json:"shadow_spill,omitempty"`
 	Mode           uint32      `json:"mode,omitempty"`
@@ -451,6 +452,16 @@ func (m *WriteBackMeta) PutGen() uint64 {
 		return m.PutGeneration
 	}
 	return m.Generation
+}
+
+func (m *WriteBackMeta) OriginPutGen() uint64 {
+	if m == nil {
+		return 0
+	}
+	if m.OriginPutGeneration != 0 {
+		return m.OriginPutGeneration
+	}
+	return m.PutGen()
 }
 
 func (c *WriteBackCache) deleteMetaLocked(remotePath string) {
@@ -1121,6 +1132,7 @@ func (c *WriteBackCache) InstallPendingChmod(remotePath string, landedSize int64
 		WitnessOnly:          false,
 		Generation:           gen,
 		PutGeneration:        gen,
+		OriginPutGeneration:  gen,
 		ModeGeneration:       gen,
 		SupersedesPendingGen: supersedesPendingGen,
 		Mtime:                time.Now(),
@@ -1290,6 +1302,9 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string) bool {
 
 	// Write new .meta with updated path and fresh generation.
 	newGen := c.nextGen.Add(1)
+	if updated.OriginPutGeneration == 0 {
+		updated.OriginPutGeneration = meta.PutGen()
+	}
 	updated.Path = newPath
 	updated.Generation = newGen
 	updated.PutGeneration = newGen
@@ -1665,9 +1680,10 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 		Size:              size,
 		Mtime:             now,
 		CreatedAt:         now,
-		Generation:        gen,
-		PutGeneration:     gen,
-		Kind:              kind,
+		Generation:          gen,
+		PutGeneration:       gen,
+		OriginPutGeneration: gen,
+		Kind:                kind,
 		BaseRev:           baseRev,
 		Mode:              mode & posixPermissionModeMask,
 		HasMode:           hasMode,

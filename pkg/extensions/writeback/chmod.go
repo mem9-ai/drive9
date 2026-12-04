@@ -2,6 +2,7 @@ package writeback
 
 import (
 	"context"
+	"errors"
 	"syscall"
 	"time"
 
@@ -402,29 +403,9 @@ func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireCl
 			return true, ferr
 		}
 	}
-	err := retryPostUploadMode(ctx, func() error {
-		h.mu.Lock()
-		curPath, curUnlinked := h.path, h.unlinked
-		h.mu.Unlock()
-		if curUnlinked {
-			return nil
-		}
-		// v1 remoteChmodMode: the wire chmod carries permission bits
-		// only; the full 0o7777 stays in the local view.
-		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(curPath), mode&0o777)
-	})
-	if err != nil && client.IsNotFound(err) {
-		h.mu.Lock()
-		curPath, curUnlinked := h.path, h.unlinked
-		h.mu.Unlock()
-		if curUnlinked {
-			return true, nil
-		}
-		// Existence alone cannot confirm chmod. A retry may have landed,
-		// but only an explicit matching remote mode proves that outcome.
-		if stat, serr := h.w.opts.Client.StatCtx(ctx, h.w.remotePath(curPath)); serr == nil && stat.HasMode && stat.Mode&0o777 == mode&0o777 {
-			err = nil
-		}
+	err := h.applyRemoteModeForHandle(ctx, mode)
+	if errors.Is(err, errHandleUnlinkedDuringChmod) {
+		return true, nil
 	}
 	if err != nil {
 		if requestedMode != nil || !client.IsForbidden(err) {
@@ -568,6 +549,39 @@ resolvePath:
 	return res, err
 }
 
+var errHandleUnlinkedDuringChmod = errors.New("handle unlinked during remote chmod")
+
+func (h *bufferingHandle) applyRemoteModeForHandle(ctx context.Context, mode uint32) error {
+	err := retryPostUploadMode(ctx, func() error {
+		h.mu.Lock()
+		curPath, curUnlinked := h.path, h.unlinked
+		h.mu.Unlock()
+		if curUnlinked {
+			return errHandleUnlinkedDuringChmod
+		}
+		// v1 remoteChmodMode: the wire chmod carries permission bits
+		// only; the full 0o7777 stays in the local view.
+		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(curPath), mode&0o777)
+	})
+	if errors.Is(err, errHandleUnlinkedDuringChmod) {
+		return errHandleUnlinkedDuringChmod
+	}
+	if err != nil && client.IsNotFound(err) {
+		h.mu.Lock()
+		curPath, curUnlinked := h.path, h.unlinked
+		h.mu.Unlock()
+		if curUnlinked {
+			return errHandleUnlinkedDuringChmod
+		}
+		// Existence alone cannot confirm chmod. A retry may have landed,
+		// but only an explicit matching remote mode proves that outcome.
+		if stat, serr := h.w.opts.Client.StatCtx(ctx, h.w.remotePath(curPath)); serr == nil && stat.HasMode && stat.Mode&0o777 == mode&0o777 {
+			return nil
+		}
+	}
+	return err
+}
+
 func (h *bufferingHandle) applyExplicitMigratedMode(ctx context.Context, mode uint32, mySeq uint64, expectedPath string) (bool, error) {
 	if h.w == nil || h.w.opts.Client == nil {
 		return true, nil
@@ -583,17 +597,21 @@ func (h *bufferingHandle) applyExplicitMigratedMode(ctx context.Context, mode ui
 		h.mu.Unlock()
 		return true, fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
 	}
-	unlinked := h.unlinked
-	path := h.path
-	if unlinked {
+	if h.unlinked {
 		h.pendingMode, h.hasPendingMode = mode&0o7777, true
 		h.mu.Unlock()
 		return true, nil
 	}
 	h.mu.Unlock()
-	err := retryPostUploadMode(ctx, func() error {
-		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(path), mode&0o777)
-	})
+	err := h.applyRemoteModeForHandle(ctx, mode)
+	if errors.Is(err, errHandleUnlinkedDuringChmod) {
+		h.mu.Lock()
+		if h.modeSeq == mySeq {
+			h.pendingMode, h.hasPendingMode = mode&0o7777, true
+		}
+		h.mu.Unlock()
+		return true, nil
+	}
 	if err != nil {
 		if client.IsForbidden(err) {
 			// A token that cannot chmod can never satisfy an older pre-migration
@@ -628,14 +646,14 @@ func (h *bufferingHandle) flushMigratedMode(ctx context.Context) error {
 	h.mu.Lock()
 	mode, has, seq := h.pendingMode, h.hasPendingMode, h.modeSeq
 	unlinked := h.unlinked
-	path := h.path
 	h.mu.Unlock()
 	if !has || unlinked {
 		return nil
 	}
-	err := retryPostUploadMode(ctx, func() error {
-		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(path), mode&0o777)
-	})
+	err := h.applyRemoteModeForHandle(ctx, mode)
+	if errors.Is(err, errHandleUnlinkedDuringChmod) {
+		return nil
+	}
 	if err != nil {
 		if client.IsForbidden(err) {
 			h.mu.Lock()
@@ -771,7 +789,9 @@ func (h *bufferingHandle) stagingModeLocked(meta *staging.WriteBackMeta, source 
 		return 0, false
 	}
 	if h.containsPendingPayloadLocked(meta, source) ||
-		(h.adoptedModeSource == source && h.adoptedModePutGen != 0 && h.adoptedModePutGen == meta.PutGen()) {
+		(h.adoptedModeSource == source && h.adoptedModePutGen != 0 &&
+			(h.adoptedModePutGen == meta.PutGen() ||
+				(source == pendingGenCache && cacheGenInList(meta.CacheAncestorGens, h.adoptedModePutGen)))) {
 		return meta.Mode, true
 	}
 	if !h.isNew && (meta.Kind == staging.PendingChmod ||
