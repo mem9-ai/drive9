@@ -300,6 +300,7 @@ func (w *Writeback) chmodHandle(ctx, waitCtx context.Context, op *fs.Op, h *buff
 			h.pendingMode, h.hasPendingMode = 0, false
 			h.adoptedModePutGen = meta.PutGen()
 			h.adoptedModeSource = metaSource
+			h.noteSettledModeSeqLocked(h.modeSeq)
 		}
 		propagateObjGen = h.objGen
 	}
@@ -432,9 +433,14 @@ func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireCl
 				h.pendingMode, h.hasPendingMode = previousMode, hadPreviousMode
 			}
 			h.mu.Unlock()
+		} else {
+			h.mu.Lock()
+			h.noteSettledModeSeqLocked(mySeq)
+			h.mu.Unlock()
 		}
 	} else {
 		h.mu.Lock()
+		h.noteSettledModeSeqLocked(mySeq)
 		doPropagate := false
 		propagateObjGen := uint64(0)
 		propagatePath := ""
@@ -594,6 +600,7 @@ func (h *bufferingHandle) applyExplicitMigratedMode(ctx context.Context, mode ui
 			// deferred mode either, so clear that stale obligation, but ALWAYS
 			// propagate the 403 denial to the explicit chmod caller.
 			h.mu.Lock()
+			h.noteSettledModeSeqLocked(mySeq)
 			if h.modeSeq == mySeq {
 				h.pendingMode = 0
 				h.hasPendingMode = false
@@ -603,6 +610,7 @@ func (h *bufferingHandle) applyExplicitMigratedMode(ctx context.Context, mode ui
 		return true, err
 	}
 	h.mu.Lock()
+	h.noteSettledModeSeqLocked(mySeq)
 	if h.modeSeq == mySeq {
 		h.pendingMode = 0
 		h.hasPendingMode = false
@@ -631,6 +639,7 @@ func (h *bufferingHandle) flushMigratedMode(ctx context.Context) error {
 	if err != nil {
 		if client.IsForbidden(err) {
 			h.mu.Lock()
+			h.noteSettledModeSeqLocked(seq)
 			if h.modeSeq == seq {
 				h.pendingMode = 0
 				h.hasPendingMode = false
@@ -641,6 +650,7 @@ func (h *bufferingHandle) flushMigratedMode(ctx context.Context) error {
 		return err
 	}
 	h.mu.Lock()
+	h.noteSettledModeSeqLocked(seq)
 	if h.modeSeq == seq {
 		h.pendingMode = 0
 		h.hasPendingMode = false
@@ -716,6 +726,7 @@ func (w *Writeback) propagateSiblingDeferredModeWithMeta(objGen uint64, modePath
 			if settledOrPending && clean {
 				sib.modeSeq++
 				sib.pendingMode, sib.hasPendingMode = 0, false
+				sib.noteSettledModeSeqLocked(sib.modeSeq)
 				if meta != nil && meta.PutGen() != 0 {
 					sib.adoptedModePutGen = meta.PutGen()
 					sib.adoptedModeSource = metaSource
@@ -738,8 +749,15 @@ func (w *Writeback) clearCleanSiblingPendingMode(objGen uint64, modePath string,
 		if (sameObj || samePath) && !sib.unlinked && sib.extent == nil &&
 			!sib.dirty && (sib.landed || (!sib.isNew && !sib.trunc)) {
 			sib.pendingMode, sib.hasPendingMode = 0, false
+			sib.noteSettledModeSeqLocked(sib.modeSeq)
 		}
 		sib.mu.Unlock()
+	}
+}
+
+func (h *bufferingHandle) noteSettledModeSeqLocked(seq uint64) {
+	if seq > h.settledModeSeq {
+		h.settledModeSeq = seq
 	}
 }
 
@@ -764,7 +782,7 @@ func (h *bufferingHandle) stagingModeLocked(meta *staging.WriteBackMeta, source 
 }
 
 func (h *bufferingHandle) adoptPendingPayloadMetaLocked(meta *staging.WriteBackMeta, source pendingGenSource) {
-	if meta == nil || meta.PutGen() == 0 || meta.WitnessOnly || meta.ModeOutcomeUnknown || meta.Kind == staging.PendingConflict {
+	if meta == nil || meta.PutGen() == 0 || meta.WitnessOnly || meta.ModeOutcomeUnknown {
 		return
 	}
 	putGen := meta.PutGen()
