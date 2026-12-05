@@ -80,9 +80,9 @@ class HttpTest(unittest.TestCase):
             calls.append("issue")
             return jsonify(token="project-fixture")
 
-        @upstream.delete("/v1/tenant")
+        @upstream.delete("/v1/admin/tenants/tenant")
         def delete():
-            self.assertEqual(request.headers["Authorization"], "Bearer owner-fixture")
+            self.assertNotIn("Authorization", request.headers)
             self.assertEqual(request.json["private_key"], "private-fixture")
             calls.append("delete")
             return jsonify(status="deleting"), 202
@@ -111,5 +111,5 @@ class HttpTest(unittest.TestCase):
             self.assertEqual(resource.status_code, 200)
             self.assertEqual(resource.json()["secrets"][1]["value"], "project-fixture")
             removed = requests.delete(installation, headers=headers, timeout=5, json={"cascadeResourceDeletion": True})
-            self.assertEqual(removed.status_code, 204)
+            self.assertEqual(removed.json(), {"finalized": True})
             self.assertEqual(calls, ["provision", "issue", "delete"])

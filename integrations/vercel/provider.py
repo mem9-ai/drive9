@@ -1,12 +1,14 @@
 """Drive9 native Marketplace provider for a private free-plan preview."""
 
+import fcntl
+import hashlib
 import os
 import re
 import sqlite3
 import time
 import uuid
 from contextlib import closing
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import jwt
 import requests
@@ -23,6 +25,10 @@ class Failure(Exception):
     def __init__(self, status, message):
         self.status = status
         self.message = message
+
+
+class RejectedProvision(Failure):
+    """Drive9 explicitly declined the allocation."""
 
 
 def require(condition, status, message):
@@ -72,6 +78,20 @@ class Drive:
         try:
             response = requests.request(method, self.url + path, json=data, headers=headers,
                                         timeout=(5, 25), allow_redirects=False)
+            if not response.ok:
+                try:
+                    error = response.json()
+                except ValueError:
+                    error = {}
+                message = error.get("error") if isinstance(error, dict) else None
+                if path == "/v1/provision" and isinstance(message, str):
+                    if response.status_code in (400, 401, 403, 429) or (
+                        response.status_code == 503 and message == "free tenant quota check is busy; retry later"
+                    ):
+                        raise RejectedProvision(503, "Provisioning request declined by Drive9")
+                if (method == "DELETE" and path.startswith("/v1/admin/tenants/")
+                        and response.status_code == 404 and message == "tenant not found"):
+                    return {"status": "deleted"}
             if response.status_code == 503:
                 raise Failure(503, "Drive9 is temporarily unavailable")
             require(200 <= response.status_code < 300, 502, "Drive9 rejected the operation")
@@ -97,15 +117,15 @@ class Drive:
         require(isinstance(token, str) and token, 502, "Missing project credential")
         return token
 
-    def remove(self, owner):
-        result = self.call("DELETE", "/v1/tenant", owner, self.credentials)
+    def remove(self, tenant):
+        result = self.call("DELETE", "/v1/admin/tenants/" + quote(tenant, safe=""), data=self.credentials)
         require(result.get("status") in {"deleted", "deleting", "ok"}, 502,
                 "Unconfirmed tenant deletion")
 
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installations (
-    id TEXT PRIMARY KEY, account TEXT NOT NULL, token BLOB NOT NULL
+    id TEXT PRIMARY KEY, account TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS resources (
     id TEXT PRIMARY KEY, installation TEXT NOT NULL, name TEXT NOT NULL,
@@ -121,6 +141,13 @@ def make_app(database, cipher, identity, drive):
     app.config["MAX_CONTENT_LENGTH"] = 65536
     with closing(sqlite3.connect(database)) as db:
         db.executescript(SCHEMA)
+        if any(row[1] == "token" for row in db.execute("PRAGMA table_info(installations)")):
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute("ALTER TABLE installations DROP COLUMN token")
+            db.commit()
+        if not any(row[1] == 'removing' for row in db.execute('PRAGMA table_info(resources)')):
+            db.execute('ALTER TABLE resources ADD COLUMN removing INTEGER NOT NULL DEFAULT 0')
+            db.commit()
 
     @app.before_request
     def begin():
@@ -129,7 +156,7 @@ def make_app(database, cipher, identity, drive):
         if request.url_rule is None:
             return
         header = request.headers.get("Authorization", "")
-        require(header.startswith("Bearer ") and len(header) < 16384, 401, "Bearer token required")
+        require(header[:7].lower() == "bearer " and len(header) < 16384, 401, "Bearer token required")
         claims = identity(header[7:])
         require(claims.get("type") in (None, "access_token"), 403, "Access token required")
         args = request.view_args or {}
@@ -137,7 +164,9 @@ def make_app(database, cipher, identity, drive):
         subject = claims.get("sub") or ""
         require(isinstance(subject, str), 403, "Invalid subject")
         user = bool(re.fullmatch(r"account:[0-9a-fA-F]+:user:[0-9a-fA-F]+", subject))
-        system = bool(re.fullmatch(r"account:[0-9a-fA-F]+", subject))
+        system = (bool(re.fullmatch(r"account:[0-9a-fA-F]+", subject)) or
+                  ("sub" in claims and claims["sub"] is None)) and not (
+                      "user_id" in claims or "user_role" in claims)
         if inst is None:
             require(request.endpoint == "plans" and not user and not claims.get("user_id")
                     and (system or not subject), 403, "System authentication required")
@@ -154,28 +183,41 @@ def make_app(database, cipher, identity, drive):
             require(system, 403, "System authentication required")
         g.db = sqlite3.connect(database, timeout=35)
         g.db.row_factory = sqlite3.Row
-        lock()
+        if request.method in ("POST", "PUT", "DELETE"):
+            # The preview runs on one persistent POSIX host. Serialize only mutations
+            # to the same installation; process exit automatically releases flock.
+            suffix = hashlib.sha256(inst.encode()).hexdigest()
+            g.guard = open(f"{database}.{suffix}.lock", "a+b")
+            try:
+                fcntl.flock(g.guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Failure(503, "Installation operation in progress") from None
         row = g.db.execute("SELECT account FROM installations WHERE id=?", (inst,)).fetchone()
         if row:
             require(row["account"] == claims["account_id"], 403, "Installation mismatch")
         elif request.endpoint != "install":
             if request.endpoint == "uninstall":
-                return "", 204
+                return jsonify(finalized=True)
             raise Failure(404, "Installation missing")
         g.account = claims["account_id"]
-
-    def lock():
-        g.db.execute("BEGIN IMMEDIATE")
 
     @app.teardown_request
     def close(_error):
         if "db" in g:
             g.db.close()
+        if "guard" in g:
+            g.guard.close()
 
     @app.after_request
     def no_cache(response):
         response.headers["Cache-Control"] = "no-store"
         return response
+
+    @app.errorhandler(sqlite3.OperationalError)
+    def database_error(error):
+        if getattr(error, "sqlite_errorcode", 0) & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return failure(Failure(503, "Provider database is busy"))
+        raise error
 
     @app.errorhandler(Failure)
     def failure(error):
@@ -192,10 +234,9 @@ def make_app(database, cipher, identity, drive):
         require(isinstance(credentials, dict) and isinstance(payload.get("account"), dict)
                 and isinstance(payload.get("acceptedPolicies"), dict) and isinstance(payload.get("scopes"), list),
                 400, "Incomplete installation")
-        key = text_field(credentials, "access_token")
+        text_field(credentials, "access_token")
         require(str(credentials.get("token_type")).lower() == "bearer", 400, "Expected Bearer credential")
-        g.db.execute("INSERT INTO installations VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET token=excluded.token",
-                     (inst, g.account, cipher.encrypt(key.encode())))
+        g.db.execute("INSERT OR IGNORE INTO installations(id,account) VALUES(?,?)", (inst, g.account))
         g.db.commit()
         return "", 204
 
@@ -214,16 +255,22 @@ def make_app(database, cipher, identity, drive):
         name = text_field(payload, "name")
         require(payload.get("productId") == "drive9" and payload.get("billingPlanId") == PLAN["id"]
                 and payload.get("metadata") == {}, 400, "Unsupported product, plan or metadata")
-        # Name is the retry identity when Vercel omits its optional key.
         supplied = request.headers.get("Idempotency-Key")
         require(supplied is None or 0 < len(supplied) <= 1024, 400, "Invalid idempotency key")
-        if supplied:
-            key = "key:" + supplied
-        else:
-            key_row = g.db.execute("SELECT request_key FROM resources WHERE installation=? AND name=? AND deleted=0",
-                                   (inst, name)).fetchone()
-            key = key_row[0] if key_row else "name:" + str(uuid.uuid4())
+        key = "key:" + supplied if supplied else "unkeyed:" + str(uuid.uuid4())
         row = g.db.execute("SELECT * FROM resources WHERE installation=? AND request_key=?", (inst, key)).fetchone()
+        if not row:
+            # An unfinished allocation has never returned a project secret. Resume it
+            # even when a new UI attempt has a different key, before allocating more.
+            pending = g.db.execute("SELECT * FROM resources WHERE installation=? AND project IS NULL "
+                                   "AND deleted=0 LIMIT 1", (inst,)).fetchone()
+            if pending:
+                require(not pending["removing"], 409, "Resource deletion in progress")
+                require(pending["name"] == name, 409, "Finish the pending resource: " + pending["name"])
+                require(pending["owner"], 503, "Allocation requires reconciliation")
+                g.db.execute("UPDATE resources SET request_key=? WHERE id=?", (key, pending["id"]))
+                g.db.commit()
+                row = pending
         if not row:
             rid = str(uuid.uuid4())
             try:
@@ -233,14 +280,17 @@ def make_app(database, cipher, identity, drive):
                 raise Failure(409, "Resource name already exists") from None
             # Drive9 cannot replay provisioning. Reserve durably before the outbound POST.
             g.db.commit()
-            tenant, owner = drive.provision()
-            lock()
+            try:
+                tenant, owner = drive.provision()
+            except RejectedProvision:
+                g.db.execute("DELETE FROM resources WHERE id=?", (rid,))
+                g.db.commit()
+                raise
             g.db.execute("UPDATE resources SET tenant=?, owner=? WHERE id=?",
                          (tenant, cipher.encrypt(owner.encode()), rid))
             g.db.commit()
-            lock()
             row = resource(inst, rid)
-        require(not row["deleted"] and row["name"] == name, 409, "Request key conflicts with prior resource")
+        require(not row["removing"] and not row["deleted"] and row["name"] == name, 409, "Request key conflicts with prior resource")
         require(row["owner"], 503, "Provisioning pending or requires reconciliation")
         project = row["project"]
         if not project:
@@ -266,7 +316,9 @@ def make_app(database, cipher, identity, drive):
         row = resource(inst, rid)
         require(not row["deleted"], 404, "Resource deleted")
         result = details(row)
-        if not row["project"]:
+        if row["removing"]:
+            result["status"] = "suspended"
+        elif not row["project"]:
             result["status"] = "pending"
         return jsonify(result)
 
@@ -274,7 +326,9 @@ def make_app(database, cipher, identity, drive):
         if row["deleted"]:
             return
         require(row["owner"], 409, "Unresolved provisioning operation")
-        drive.remove(cipher.decrypt(row["owner"]).decode())
+        g.db.execute("UPDATE resources SET removing=1 WHERE id=?", (row["id"],))
+        g.db.commit()
+        drive.remove(row["tenant"])
         g.db.execute("UPDATE resources SET deleted=1, owner=NULL, project=NULL WHERE id=?", (row["id"],))
         g.db.commit()
 
@@ -293,11 +347,10 @@ def make_app(database, cipher, identity, drive):
                 break
             require(options.get("cascadeResourceDeletion") is True, 409, "Delete resources before uninstall")
             remove(row)
-            lock()
         g.db.execute("DELETE FROM resources WHERE installation=?", (inst,))
         g.db.execute("DELETE FROM installations WHERE id=?", (inst,))
         g.db.commit()
-        return "", 204
+        return jsonify(finalized=True)
 
     return app
 

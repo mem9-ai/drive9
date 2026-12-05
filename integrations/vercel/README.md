@@ -4,7 +4,7 @@ This provider implements the native Storage integration. Installing records the 
 
 ## Run the provider
 
-Use Python 3.11 or later and one persistent host with a writable SQLite volume. Run from this directory:
+Use Python 3.11 or later and one persistent POSIX host with a writable SQLite volume. Run from this directory:
 
 ```sh
 python3 -m venv .venv
@@ -36,9 +36,9 @@ The free plan sets the dedicated tenant spending-limit request to zero. Shared t
 
 ## Retries and recovery
 
-The SQLite ledger binds every resource to one installation and every installation to a signed Vercel account. A repeated create with the same idempotency key returns the same resource. Without the header, a live resource name identifies a retry. Drive9 allocates the tenant before it becomes ready; retrying the same request after a 503 resumes scoped credential issuance.
+Per-installation file locks serialize mutations on the host. A concurrent mutation can receive a retryable 503. Other installations and read-only requests can continue during Drive9 calls. The SQLite ledger binds every resource to one installation and every installation to a signed Vercel account. A repeated create with the same idempotency key returns the same resource. Once a credential has been published, creating the same name without its original idempotency key returns 409. Drive9 allocates the tenant before it becomes ready; retrying the unfinished name after a 503 resumes scoped credential issuance, including when the UI supplies a new key. The installation must finish or remove this pending allocation before creating another name. Explicit provisioning rejections release the reservation.
 
-If the provider loses the response to `POST /v1/provision`, it preserves the reservation and declines to allocate again. Before releasing such a reservation, an operator must reconcile the test organization's tenant inventory with the request, including cleaning up any orphaned tenant. If Drive9 accepts deletion but its response is lost, retain the ledger entry until remote deletion has been confirmed. Back up state before manual reconciliation.
+If the provider loses the response to `POST /v1/provision`, it preserves the reservation and declines to allocate again. Before releasing such a reservation, an operator must reconcile the test organization's tenant inventory with the request, including cleaning up any orphaned tenant. Deletion uses the provider organization credentials and the recorded tenant ID. After a lost deletion response, retrying reconciles an accepted delete or Drive9’s tenant-not-found response. Authorization failures and unrelated 404s retain the ledger entry. An empty free-plan installation returns finalized immediately. Back up state before manual reconciliation.
 
 The tests use signed local JWTs and a loopback TLS Drive9 fixture. A Vercel private installation verifies the external callbacks, project variable injection, deployed filesystem access and provider permissions.
 
