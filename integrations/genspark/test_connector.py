@@ -207,6 +207,37 @@ class ConnectorTest(unittest.TestCase):
         self.grant("A")
         self.assertEqual(self.drive.calls, 1)
 
+    def test_concurrent_exchange_retries_after_slow_credential_issue(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+
+        a, b = self.code("A"), self.code("B")
+        issuing, release = threading.Event(), threading.Event()
+        original = self.drive.project_key
+
+        def slow_issue(owner, **scope):
+            issuing.set()
+            if not release.wait(20):
+                raise TimeoutError("test did not release issuance")
+            return original(owner, **scope)
+
+        other_client = self.client.application.test_client()
+        with (
+            patch.object(self.drive, "project_key", slow_issue),
+            ThreadPoolExecutor(1) as pool,
+        ):
+            first = pool.submit(
+                other_client.post, "/token", base_url=self.origin, data=a
+            )
+            try:
+                self.assertTrue(issuing.wait(5))
+                self.assertEqual(self.post("/token", data=b).status_code, 503)
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=5).status_code, 200)
+        self.assertEqual(self.post("/token", data=b).status_code, 200)
+        self.assertEqual(self.drive.calls, 2)
+
     def test_transport_and_login_boundaries(self):
         self.assertEqual(
             self.client.get(

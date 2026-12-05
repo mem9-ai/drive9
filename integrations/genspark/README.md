@@ -45,6 +45,10 @@ Configure these process variables through the service's secret/config manager.
 
 Set a private process umask, protect the database and backups, and retain both
 keys across restarts. Set provider-side quotas and bound WSGI concurrency.
+Credential issuance and renewal hold the SQLite writer lock during Drive9
+directory setup and token issuance. A concurrent writer waits up to five
+seconds, then returns 503. Retry after the upstream operation completes;
+a lock timeout leaves an unconsumed code or refresh token available until expiry.
 The CLI child receives only its server URL, scoped key and isolated HOME;
 arguments are fixed and file paths are JSON data. Each call has a 45-second
 deadline and an 8 MiB output limit. The private pilot supports the CLI's
@@ -72,6 +76,12 @@ previous pair becomes invalid. A scoped Drive9 credential is replaced on
 use after 29 days, ahead of the 30-day expiry. Idle refresh grants expire
 after 30 days; a new consent for the same subject reuses the tenant.
 POST /revoke with client_id and either current token revokes that grant.
+Verify that disconnect in Genspark actually calls /revoke and that both
+previous tokens are rejected. Simply dropping a token on the client leaves
+the server grant active until expiry. If Genspark omits revocation, provide a
+user-authenticated revocation flow before relying on its disconnect action.
+A rotated Drive9 credential remains valid on Drive9 until its own expiry;
+the connector keeps it server-side and switches to the replacement.
 Other independent grants remain active. Revocation preserves all files.
 No deletion, billing, public listing, or platform-specific uninstall callback
 is implemented here.
@@ -86,5 +96,7 @@ TEST_DRIVE9_MCP_BINARY=/absolute/path/to/drive9 python -m unittest integrations.
 
 The suite exercises two authenticated fixture users, the HTTP transport and a
 real MCP CLI against a loopback Drive9 API fixture. Before live use, test the
-host's OIDC login, two separate Genspark users, disconnect/revocation and a
+host's OIDC login and whether Genspark calls /token and /mcp server-side.
+Requests with an Origin other than the connector origin receive 403. Test
+two separate Genspark users, disconnect/revocation and a
 second client reading the same file against an authorized test organization.
