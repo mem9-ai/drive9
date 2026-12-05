@@ -154,7 +154,7 @@ func (w *Writeback) visibleImageOwner(ino uint64, path string, skip *bufferingHa
 			}
 			continue
 		}
-		cand := h.dirty && h.buf != nil && !h.unlinked
+		cand := !h.closed && h.dirty && h.buf != nil && !h.unlinked
 		seq := h.mutSeq
 		h.mu.Unlock()
 		if cand && (best == nil || seq > bestSeq) {

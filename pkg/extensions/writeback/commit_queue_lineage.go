@@ -103,8 +103,17 @@ func entryCanRebaseOntoLandedParent(entry *CommitEntry, proof pathCommitLandmark
 // discardLandedAncestor acknowledges an exact ancestor already superseded by
 // this process's verified remote image. Byte prefixes alone cannot prove this.
 func (cq *CommitQueue) discardLandedAncestor(ctx context.Context, entry *CommitEntry) bool {
-	if entry == nil || entry.recovered || !entry.liveLineageProof || entry.SnapshotID == "" ||
-		shouldApplyRemoteMode(entry.Kind, entry.HasMode, entry.Mode) {
+	if entry == nil || entry.recovered || !entry.liveLineageProof || entry.SnapshotID == "" {
+		return false
+	}
+	if cq.index != nil {
+		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta != nil &&
+			(meta.ModeOutcomeUnknown || (meta.Kind == staging.PendingConflict && !meta.RestagedOverConflict())) {
+			return false
+		}
+	}
+	mode, hasMode, _, _ := cq.modeStateForEntry(entry)
+	if shouldApplyRemoteMode(entry.Kind, hasMode, mode) {
 		return false
 	}
 	proof := cq.landedCommit(entry.Path)
@@ -114,6 +123,13 @@ func (cq *CommitQueue) discardLandedAncestor(ctx context.Context, entry *CommitE
 	rev, size, body, err := cq.readRemoteSnapshot(ctx, entry.Path)
 	if err != nil || !landedIdentityMatches(proof, rev, size, body) || ctx.Err() != nil {
 		return false
+	}
+	if cq.index != nil {
+		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta != nil &&
+			(meta.ModeOutcomeUnknown || (meta.Kind == staging.PendingConflict && !meta.RestagedOverConflict()) ||
+				((entry.PendingIndexGen == 0 || meta.PutGen() == entry.PendingIndexGen) && shouldApplyRemoteMode(entry.Kind, meta.HasMode, meta.Mode))) {
+			return false
+		}
 	}
 	cq.discardEntry(entry)
 	return true
@@ -134,7 +150,7 @@ func (cq *CommitQueue) reparentQueuedSnapshotLocked(entry *CommitEntry, oldParen
 	// Lineage is intentionally process-local: mutable staging.ShadowStore bytes and
 	// their JSON metadata are not atomically replaced across a crash. Recovery
 	// therefore loses this proof and fails closed rather than trusting it.
-	ok, err := cq.index.ReparentSnapshotIfGeneration(entry.Path, entry.PendingIndexGen, entry.SnapshotID, oldParentID, newParentID)
+	ok, err := cq.index.ReparentSnapshotIfPutGeneration(entry.Path, entry.PendingIndexGen, entry.SnapshotID, oldParentID, newParentID)
 	if err != nil {
 		safeLogPrintf("commit queue: direct-parent compression failed for %s: %v", entry.Path, err)
 		return false
@@ -480,10 +496,11 @@ func (cq *CommitQueue) resolveStalePayloadAsIdempotent(ctx context.Context, entr
 	// change the durable mode mid-proof and leave the revision identical, so
 	// checking the mode only on the first stat would accept an entry whose mode
 	// no longer matches.
+	applyMode, applyHasMode, _, observedModeGen := cq.modeStateForEntry(entry)
 	remoteModeApplied := false
 	modeKnown := false
-	if shouldApplyRemoteMode(entry.Kind, entry.HasMode, entry.Mode) {
-		if !stat.HasMode || stat.Mode&posixPermissionModeMask != entry.Mode&posixPermissionModeMask {
+	if shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode) {
+		if !stat.HasMode || stat.Mode&posixPermissionModeMask != applyMode&posixPermissionModeMask {
 			return false, nil
 		}
 		// The durable mode already satisfies this entry; skip the redundant
@@ -498,7 +515,7 @@ func (cq *CommitQueue) resolveStalePayloadAsIdempotent(ctx context.Context, entr
 		return false, nil
 	}
 	if modeKnown {
-		want := entry.Mode & posixPermissionModeMask
+		want := applyMode & posixPermissionModeMask
 		if !confirm.HasMode || confirm.Mode&posixPermissionModeMask != want {
 			return false, nil
 		}
@@ -509,7 +526,7 @@ func (cq *CommitQueue) resolveStalePayloadAsIdempotent(ctx context.Context, entr
 		return false, nil
 	}
 	safeLogPrintf("commit queue: stale payload for %s is byte-identical to durable rev %d; resolving the rejected entry as an already-landed duplicate", entry.Path, stat.Revision)
-	if err := cq.onCommitSuccessWithOptions(entry, stat.Revision, stat.Revision, remoteModeApplied); err != nil {
+	if err := cq.onCommitSuccessWithAppliedModeGen(entry, stat.Revision, stat.Revision, remoteModeApplied, observedModeGen); err != nil {
 		cq.onCommitPostUploadFailure(entry, err)
 		return true, err
 	}

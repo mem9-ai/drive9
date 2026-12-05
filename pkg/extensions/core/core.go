@@ -299,9 +299,9 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 		// GetAttr never did (the attr reply feeds size/revision decisions).
 		// Keep that split: lookups may answer from listing observations,
 		// stats revalidate unless this mount itself wrote the row.
-		return c.statOp(ctx, op.Path, true)
+		return c.statOpMode(ctx, op.Path, true, op.BypassNamespaceCache)
 	case fs.OpGetAttr:
-		return c.statOp(ctx, op.Path, false)
+		return c.statOpMode(ctx, op.Path, false, op.BypassNamespaceCache)
 	case fs.OpList:
 		return c.listOp(ctx, op.Path)
 	case fs.OpRead:
@@ -860,21 +860,27 @@ func (c *Core) retargetSyncHandles(oldPath, newPath string) {
 // and negative rows), then a remote stat with transient-retry absorption,
 // with the legacy parent-listing fallback as the last resort.
 func (c *Core) statOp(ctx context.Context, path string, allowListing bool) (fs.Result, error) {
+	return c.statOpMode(ctx, path, allowListing, false)
+}
+
+func (c *Core) statOpMode(ctx context.Context, path string, allowListing, bypassCache bool) (fs.Result, error) {
 	epoch := c.viewEpoch.Load()
-	if attr, ok := c.statFromNamespaceCacheMode(path, allowListing); ok {
-		if attr == nil {
-			// Cached-negative rows (negative entry, complete miss, session
-			// miss) answer ENOENT without a remote stat. Returning a nil
-			// attr as success here would render the missing name as an
-			// empty file.
-			return fs.Result{}, fs.ErrNotFound
+	if !bypassCache {
+		if attr, ok := c.statFromNamespaceCacheMode(path, allowListing); ok {
+			if attr == nil {
+				// Cached-negative rows (negative entry, complete miss, session
+				// miss) answer ENOENT without a remote stat. Returning a nil
+				// attr as success here would render the missing name as an
+				// empty file.
+				return fs.Result{}, fs.ErrNotFound
+			}
+			return fs.Result{Attr: attr}, nil
 		}
-		return fs.Result{Attr: attr}, nil
 	}
 	var obs namespaceObservationCache
 	var obsToken fs.Observation
 	parent, name := splitDirBase(path)
-	if allowListing && parent != "" && name != "" && !strings.HasSuffix(name, ".lock") {
+	if (allowListing || bypassCache) && parent != "" && name != "" && !strings.HasSuffix(name, ".lock") {
 		if o, ok := c.dirCache.(namespaceObservationCache); ok {
 			obs = o
 			obsToken = o.BeginObservation(parent)
@@ -956,7 +962,7 @@ func (c *Core) statOp(ctx context.Context, path string, allowListing bool) (fs.R
 		return fs.Result{}, c.mapErr(err)
 	}
 	attr := attrOf(st)
-	if allowListing && obs != nil {
+	if (allowListing || bypassCache) && obs != nil {
 		obs.ObserveObservation(parent, dirEntryInfoFromAttr(name, attr), obsToken)
 	}
 	return fs.Result{Attr: attr}, nil

@@ -115,6 +115,42 @@ func (c *WriteBackCache) markLostUnknownLocked(hash string) {
 	c.lostUnknown[hash] = struct{}{}
 }
 
+func (c *WriteBackCache) recordLostPrefixLocked(prefix string) {
+	if prefix == "" {
+		return
+	}
+	if c.lostPrefixes == nil {
+		c.lostPrefixes = make(map[string]struct{})
+	}
+	c.lostPrefixes[prefix] = struct{}{}
+}
+
+func (c *WriteBackCache) hasScopedUnattributableLossLocked(remotePath string) bool {
+	if c.lostAllPaths {
+		return true
+	}
+	for prefix := range c.lostPrefixes {
+		exact := strings.TrimSuffix(prefix, "/")
+		if remotePath == exact || strings.HasPrefix(remotePath, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasUnattributableLoss reports whether remotePath falls under an unreadable or
+// corrupt recovery scope whose prior mode/payload obligations cannot be proven
+// clean.
+func (c *WriteBackCache) HasUnattributableLoss(remotePath string) bool {
+	if c == nil || remotePath == "" {
+		return false
+	}
+	c.mu.Lock()
+	ok := c.hasScopedUnattributableLossLocked(remotePath)
+	c.mu.Unlock()
+	return ok
+}
+
 // ViewLoss reports the recorded loss for a path, if any: from the in-process
 // map first, then from the durable marker a previous process may have left.
 func (c *WriteBackCache) ViewLoss(remotePath string) error {
@@ -124,8 +160,12 @@ func (c *WriteBackCache) ViewLoss(remotePath string) error {
 	c.mu.Lock()
 	gen, ok := c.lostGens[remotePath]
 	_, unkOK := c.lostUnknown[lostHash(remotePath)]
+	scopedLoss := c.hasScopedUnattributableLossLocked(remotePath)
 	dirUnreadable := c.lostDirUnreadable
 	c.mu.Unlock()
+	if scopedLoss {
+		return fmt.Errorf("%w: unattributable rename recovery loss (%s)", ErrStagedViewLost, remotePath)
+	}
 	if ok {
 		return fmt.Errorf("%w: staged image for %s (generation %d) was pruned", ErrStagedViewLost, remotePath, gen)
 	}
@@ -302,7 +342,7 @@ func (c *WriteBackCache) HasViewLossPrefix(prefix string) bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.lostDirUnreadable || len(c.lostUnknown) > 0 {
+	if c.lostDirUnreadable || c.lostAllPaths || len(c.lostUnknown) > 0 || len(c.lostPrefixes) > 0 {
 		return true
 	}
 	for path := range c.lostGens {
@@ -347,10 +387,11 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 	c.mu.Lock()
 	gen, ok := c.lostGens[oldPath]
 	_, unkOK := c.lostUnknown[lostHash(oldPath)]
+	scopedLoss := c.hasScopedUnattributableLossLocked(oldPath)
 	dirUnreadable := c.lostDirUnreadable
 	c.mu.Unlock()
-	unattributable := unkOK
-	if !ok && !unkOK {
+	unattributable := unkOK || scopedLoss
+	if !ok && !unattributable {
 		if !dirUnreadable {
 			return
 		}
@@ -425,6 +466,11 @@ func (c *WriteBackCache) RekeyViewLossPrefix(oldPrefix, newPrefix string) {
 			pairs[path] = newPrefix + strings.TrimPrefix(path, oldPrefix)
 		}
 	}
+	for p := range c.lostPrefixes {
+		if strings.HasPrefix(p, oldPrefix) {
+			c.recordLostPrefixLocked(newPrefix + strings.TrimPrefix(p, oldPrefix))
+		}
+	}
 	c.mu.Unlock()
 	for oldPath, newPath := range pairs {
 		c.RekeyViewLoss(oldPath, newPath)
@@ -446,8 +492,8 @@ func (c *WriteBackCache) ViewLossCount() int {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	count := len(c.lostGens) + len(c.lostUnknown)
-	if c.lostDirUnreadable && count == 0 {
+	count := len(c.lostGens) + len(c.lostUnknown) + len(c.lostPrefixes)
+	if (c.lostDirUnreadable || c.lostAllPaths) && count == 0 {
 		count = 1
 	}
 	return count
@@ -511,8 +557,12 @@ func (c *WriteBackCache) LossGenerationBound(remotePath string, bound uint64) ui
 	c.mu.Lock()
 	gen, ok := c.lostGens[remotePath]
 	_, unkOK := c.lostUnknown[lostHash(remotePath)]
+	scopedLoss := c.hasScopedUnattributableLossLocked(remotePath)
 	dirUnreadable := c.lostDirUnreadable
 	c.mu.Unlock()
+	if scopedLoss {
+		return 0
+	}
 	if ok && gen > bound {
 		return gen
 	}
