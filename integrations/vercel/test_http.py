@@ -66,7 +66,7 @@ class HttpTest(unittest.TestCase):
         def keys():
             return jsonify(keys=[dict(jwk, kid="test", alg="RS256")])
 
-        @upstream.post("/v1/provision")
+        @upstream.post("/v1/admin/tenants")
         def provision():
             self.assertEqual(request.json, {"public_key": "public-fixture", "private_key": "private-fixture",
                                             "tidbcloud_spending_limit": 0})

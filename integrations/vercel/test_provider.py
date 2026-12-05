@@ -188,6 +188,20 @@ class MarketplaceTest(unittest.TestCase):
         self.assertEqual(self.drive.project_key.call_count, 2)
         self.drive.provision.assert_called_once()
 
+    @patch("provider.requests.request")
+    def test_free_provider_org_rejected_before_allocation_and_can_uninstall(self, http):
+        self.install()
+        self.drive.provision.side_effect = Drive(self.drive.url, "test-public", "test-private").provision
+        http.return_value.ok = False
+        http.return_value.status_code = 403
+        http.return_value.json.return_value = {"error": "admin API is not available for free TiDB Cloud organizations"}
+        rejected = self.create()
+        self.assertEqual(rejected.status_code, 503)
+        self.assertIn("billing-enabled", rejected.json["error"]["message"])
+        self.assertEqual(http.call_args.args, ("POST", self.drive.url + "/v1/admin/tenants"))
+        self.assertEqual(self.client.delete(self.inst, headers=self.auth()).json, {"finalized": True})
+        self.drive.remove.assert_not_called()
+
     def test_null_subject_system_callbacks_and_conflicting_user(self):
         self.install()
         url = self.resources + "/" + self.create().json["id"]
@@ -226,9 +240,9 @@ class DriveContractTest(unittest.TestCase):
         drive = Drive("https://drive9.example", "test-public", "test-private")
         response = http.return_value
         response.ok = False
-        for status, message in [(401, "provisioning requires authentication"),
-                                (403, "free TiDB Cloud tenant limit reached"),
-                                (503, "free tenant quota check is busy; retry later")]:
+        for status, message in [(400, "public_key and private_key are required"),
+                                (400, "both public_key and private_key must be provided together"),
+                                (404, "admin tenant API not enabled")]:
             response.status_code = status
             response.json.return_value = {"error": message}
             with self.assertRaises(RejectedProvision):

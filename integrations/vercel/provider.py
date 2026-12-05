@@ -30,11 +30,9 @@ class Failure(Exception):
 # These Drive9 errors are returned before allocating a tenant. HTTP status
 # alone is ambiguous: the cloud provider can return 4xx after allocation.
 PREALLOCATION_ERRORS = {
-    (400, "TiDBCloud Mode requires public_key and private_key when quota settings are provided"),
-    (401, "TiDB Cloud public_key and private_key are required"),
-    (401, "provisioning requires authentication"),
-    (403, "free TiDB Cloud tenant limit reached"),
-    (503, "free tenant quota check is busy; retry later"),
+    (400, "public_key and private_key are required"),
+    (400, "both public_key and private_key must be provided together"),
+    (404, "admin tenant API not enabled"),
 }
 
 
@@ -95,7 +93,9 @@ class Drive:
                 except ValueError:
                     error = {}
                 message = error.get("error") if isinstance(error, dict) else None
-                if path == "/v1/provision" and isinstance(message, str):
+                if path == "/v1/admin/tenants" and isinstance(message, str):
+                    if response.status_code == 403 and message == "admin API is not available for free TiDB Cloud organizations":
+                        raise RejectedProvision(503, "Drive9 provider requires a billing-enabled TiDB Cloud organization")
                     if (response.status_code, message) in PREALLOCATION_ERRORS:
                         raise RejectedProvision(503, "Provisioning request declined by Drive9")
                 if (method == "DELETE" and path.startswith("/v1/admin/tenants/")
@@ -111,7 +111,7 @@ class Drive:
             raise Failure(502, "Drive9 response unavailable") from None
 
     def provision(self):
-        result = self.call("POST", "/v1/provision",
+        result = self.call("POST", "/v1/admin/tenants",
                            data={**self.credentials, "tidbcloud_spending_limit": 0})
         key = result.get("api_key")
         require(isinstance(key, str) and key and result.get("tenant_id"), 502,
