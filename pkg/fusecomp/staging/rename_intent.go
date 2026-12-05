@@ -21,6 +21,10 @@ type renameIntentRecord struct {
 	RecoverySealed bool   `json:"recovery_sealed,omitempty"`
 	MetaLoss       bool   `json:"meta_loss,omitempty"`
 	Aborted        bool   `json:"aborted,omitempty"`
+	// ExcludeSrcExact marks the entry left at the exact source path as an
+	// independent replacement's, not the moved object's: completion and
+	// recovery ignore it.
+	ExcludeSrcExact bool `json:"exclude_src_exact,omitempty"`
 }
 
 // RenameIntent is a durable pre-rename journal marker written before a remote
@@ -64,6 +68,16 @@ func (c *WriteBackCache) BeginRenameIntent(srcPath, dstPath string) (*RenameInte
 		filePath: filePath,
 		rec:      rec,
 	}, nil
+}
+
+// ExcludeSourceExact records that the entry at the exact source path belongs
+// to an independent replacement installed after the move. Call it before
+// Complete so a persisted record carries it.
+func (ri *RenameIntent) ExcludeSourceExact() {
+	if ri == nil {
+		return
+	}
+	ri.rec.ExcludeSrcExact = true
 }
 
 // Abort retires the rename intent after the remote rename RPC failed.
@@ -349,6 +363,9 @@ func (c *WriteBackCache) flushPendingMetaRemovals() error {
 func mapIntentSrcToDst(p string, rec renameIntentRecord) (string, bool) {
 	srcExact := strings.TrimSuffix(rec.SrcPrefix, "/")
 	if p == srcExact {
+		if rec.ExcludeSrcExact {
+			return "", false
+		}
 		return strings.TrimSuffix(rec.DstPrefix, "/"), true
 	}
 	if strings.HasPrefix(p, rec.SrcPrefix) {
@@ -379,7 +396,7 @@ func neededAsIntentSource(p string, putGen uint64, other renameIntentRecord, com
 	if other.IntentGen > completedGen {
 		return false
 	}
-	return other.CompletedGen == 0 || other.RecoverySealed || putGen <= other.CompletedGen
+	return other.CompletedGen == 0 || putGen <= other.CompletedGen
 }
 
 func (c *WriteBackCache) hasIncompleteIntentLocked(rec renameIntentRecord) bool {
@@ -387,14 +404,17 @@ func (c *WriteBackCache) hasIncompleteIntentLocked(rec renameIntentRecord) bool 
 		return false
 	}
 	srcExact := strings.TrimSuffix(rec.SrcPrefix, "/")
+	if rec.ExcludeSrcExact {
+		srcExact = ""
+	}
 	dstExact := strings.TrimSuffix(rec.DstPrefix, "/")
 	for p := range c.unsyncedFences {
-		if p == srcExact || p == dstExact || strings.HasPrefix(p, rec.SrcPrefix) || strings.HasPrefix(p, rec.DstPrefix) {
+		if (srcExact != "" && p == srcExact) || p == dstExact || strings.HasPrefix(p, rec.SrcPrefix) || strings.HasPrefix(p, rec.DstPrefix) {
 			return true
 		}
 	}
 	for p := range c.pendingMetaRemovals {
-		if p == srcExact || p == dstExact || strings.HasPrefix(p, rec.SrcPrefix) || strings.HasPrefix(p, rec.DstPrefix) {
+		if (srcExact != "" && p == srcExact) || p == dstExact || strings.HasPrefix(p, rec.SrcPrefix) || strings.HasPrefix(p, rec.DstPrefix) {
 			return true
 		}
 	}

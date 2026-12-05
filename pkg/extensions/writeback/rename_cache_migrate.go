@@ -56,26 +56,29 @@ func (w *Writeback) liveHandlesAt(path string) map[*bufferingHandle]struct{} {
 	return out
 }
 
-// movedHandleOwnsCacheGen reports whether a live handle now at newPath staged
-// the write-cache generation putGen, i.e. the image left at the old name is
-// that moved handle's own write.
-func (w *Writeback) movedHandleOwnsCacheGen(newPath string, putGen uint64) bool {
-	if putGen == 0 {
-		return false
+// seedOpenResourceIDs stamps srcResourceID on the handles open at path before
+// a rename whose opened identity is unknown, so images they stage while the
+// rename is in flight are attributed to the moved object.
+func (w *Writeback) seedOpenResourceIDs(handles map[*bufferingHandle]struct{}, path, srcResourceID string) {
+	if srcResourceID == "" {
+		return
 	}
-	w.regMu.Lock()
-	handles := make([]*bufferingHandle, 0, len(w.liveByPath[newPath]))
-	for h := range w.liveByPath[newPath] {
-		handles = append(handles, h)
-	}
-	w.regMu.Unlock()
-	for _, h := range handles {
+	for h := range handles {
 		h.mu.Lock()
-		owns := h.path == newPath && !h.unlinked && h.stagedCacheGen == putGen
-		h.mu.Unlock()
-		if owns {
-			return true
+		if h.path == path && h.openResourceID == "" {
+			h.openResourceID = srcResourceID
 		}
+		h.mu.Unlock()
 	}
-	return false
+}
+
+// replacementCacheEntry reports whether an image left at a renamed file's
+// exact old name provably belongs to a replacement rather than the moved
+// object: its staging writer opened a different object, or, with either
+// identity unknown, it is a fresh create although the source existed.
+func replacementCacheEntry(m *staging.WriteBackMeta, srcResourceID string) bool {
+	if m.OriginResourceID != "" && srcResourceID != "" {
+		return m.OriginResourceID != srcResourceID
+	}
+	return m.Kind == staging.PendingNew
 }

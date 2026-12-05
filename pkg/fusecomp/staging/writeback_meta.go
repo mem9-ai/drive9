@@ -227,6 +227,10 @@ type WriteBackMeta struct {
 	// LiveChecksum binds only the actual uploader payload to this live
 	// snapshot id (main's liveChecksum): process-local, never serialized.
 	LiveChecksum string `json:"-"`
+	// OriginResourceID is the server object identity the staging writer had
+	// opened ("" = unknown): process-local, never serialized. A rename uses it
+	// to tell the moved object's image from a replacement's at the old name.
+	OriginResourceID string `json:"-"`
 }
 
 // LineageTrusted reports whether the meta's snapshot lineage is
@@ -1241,6 +1245,24 @@ func (c *WriteBackCache) InstallPendingChmodWithRev(remotePath string, landedRev
 	c.setMetaLocked(remotePath, &cp)
 	c.mu.Unlock()
 	return updated.PutGeneration, true, nil
+}
+
+// SetOriginResourceID stamps the process-local origin object identity on the
+// entry at remotePath while its PutGen is still putGen. Nothing is persisted:
+// recovery treats the origin as unknown.
+func (c *WriteBackCache) SetOriginResourceID(remotePath string, putGen uint64, resourceID string) {
+	if c == nil || putGen == 0 || resourceID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	meta, ok := c.metas[remotePath]
+	if !ok || meta == nil || meta.PutGen() != putGen {
+		return
+	}
+	updated := cloneWriteBackMeta(meta)
+	updated.OriginResourceID = resourceID
+	c.setMetaLocked(remotePath, &updated)
 }
 
 // MarkSupersedesPendingGen records the pending-index generation the entry's

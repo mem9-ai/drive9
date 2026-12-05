@@ -102,3 +102,26 @@ func TestRecoverRenameIntentPrunesReplacedChmodIncumbent(t *testing.T) {
 		run(t, true)
 	})
 }
+
+// A sealed intent's source only covers entries written before the seal: a
+// later-mount entry under its source prefix is not its unmigrated source.
+func TestNeededAsIntentSourceIgnoresPostSealEntries(t *testing.T) {
+	sealed := renameIntentRecord{SrcPrefix: "/b/", DstPrefix: "/d/", IntentGen: 5, CompletedGen: 10, RecoverySealed: true}
+	if !neededAsIntentSource("/b/f", 7, sealed, 30) {
+		t.Fatal("pre-seal entry must stay needed by the sealed intent")
+	}
+	if neededAsIntentSource("/b/f", 20, sealed, 30) {
+		t.Fatal("post-seal entry must not be treated as the sealed intent's source")
+	}
+	unfinished := renameIntentRecord{SrcPrefix: "/b/", DstPrefix: "/d/", IntentGen: 5}
+	if !neededAsIntentSource("/b/f", 20, unfinished, 30) {
+		t.Fatal("an unfinished intent needs every entry under its source")
+	}
+	if neededAsIntentSource("/b/f", 7, renameIntentRecord{SrcPrefix: "/b/", DstPrefix: "/d/", IntentGen: 40}, 30) {
+		t.Fatal("an intent begun after the confirmed rename completed cannot need the entry")
+	}
+	excluded := renameIntentRecord{SrcPrefix: "/a/", DstPrefix: "/z/", IntentGen: 5, ExcludeSrcExact: true}
+	if neededAsIntentSource("/a", 7, excluded, 30) {
+		t.Fatal("an excluded exact source belongs to a replacement")
+	}
+}

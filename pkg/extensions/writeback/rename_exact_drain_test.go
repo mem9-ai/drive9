@@ -124,8 +124,6 @@ func TestDrainFlushQueueTailWaitsOnRetargetedPath(t *testing.T) {
 		backend.ServeHTTP(rw, req)
 	}))
 	t.Cleanup(srv.Close)
-	t.Cleanup(unblockStat)
-	t.Cleanup(unblockUpload)
 
 	ledger, err := staging.NewStaging(t.TempDir())
 	if err != nil {
@@ -154,6 +152,9 @@ func TestDrainFlushQueueTailWaitsOnRetargetedPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = res.Handle.Release(ctx) })
+	// Registered last so LIFO teardown releases paused HTTP handlers first.
+	t.Cleanup(unblockStat)
+	t.Cleanup(unblockUpload)
 	if err := res.Handle.Write(ctx, 0, []byte("Q_RETARGETED")); err != nil {
 		t.Fatal(err)
 	}
