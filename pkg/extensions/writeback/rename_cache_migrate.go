@@ -43,3 +43,39 @@ func (w *Writeback) migrateRenamedCacheEntry(entry *staging.WriteBackMeta, targe
 	dstMeta, ok := w.wbCache.GetMeta(target)
 	return ok && dstMeta != nil && dstMeta.Kind != staging.PendingConflict && !dstMeta.ModeOutcomeUnknown
 }
+
+// liveHandlesAt snapshots the handles currently registered at path. The
+// result is never nil.
+func (w *Writeback) liveHandlesAt(path string) map[*bufferingHandle]struct{} {
+	w.regMu.Lock()
+	defer w.regMu.Unlock()
+	out := make(map[*bufferingHandle]struct{}, len(w.liveByPath[path]))
+	for h := range w.liveByPath[path] {
+		out[h] = struct{}{}
+	}
+	return out
+}
+
+// movedHandleOwnsCacheGen reports whether a live handle now at newPath staged
+// the write-cache generation putGen, i.e. the image left at the old name is
+// that moved handle's own write.
+func (w *Writeback) movedHandleOwnsCacheGen(newPath string, putGen uint64) bool {
+	if putGen == 0 {
+		return false
+	}
+	w.regMu.Lock()
+	handles := make([]*bufferingHandle, 0, len(w.liveByPath[newPath]))
+	for h := range w.liveByPath[newPath] {
+		handles = append(handles, h)
+	}
+	w.regMu.Unlock()
+	for _, h := range handles {
+		h.mu.Lock()
+		owns := h.path == newPath && !h.unlinked && h.stagedCacheGen == putGen
+		h.mu.Unlock()
+		if owns {
+			return true
+		}
+	}
+	return false
+}

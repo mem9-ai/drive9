@@ -571,6 +571,10 @@ type bufferingHandle struct {
 	// lazily from the facade's table). Sibling visibility is keyed by
 	// inode — hardlink aliases share it (#984).
 	ino uint64
+	// openResourceID is the server object identity the handle opened ("" =
+	// unknown). A rename tells a descriptor on the moved object from one on a
+	// replacement installed at the old name by it.
+	openResourceID string
 	// mutSeq is the mutation epoch of this handle's newest change (v1
 	// fh.DirtySeq): the sibling-visibility tiers compare epochs across
 	// handles to serve an inode's newest uncommitted image.
@@ -2918,7 +2922,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			h := &bufferingHandle{w: w, path: op.Path, inner: res.Handle, flags: op.Flags,
 				objGen:   w.activeObjGenAtPath(op.Path),
 				baseSize: attrSize(res), baseRev: attrRev(res), trunc: trunc,
-				forceSync: hasSyncOpenFlag(op.Flags)}
+				openResourceID: attrResourceID(res),
+				forceSync:      hasSyncOpenFlag(op.Flags)}
 			if h.baseRev == 0 {
 				// A pending image (not yet landed) is this mount's own base:
 				// adopt its CAS lineage so the eventual overwrite commits.
@@ -3040,7 +3045,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			h := &bufferingHandle{w: w, path: op.Path, inner: res.Handle, flags: op.Flags,
 				objGen:   w.activeObjGenAtPath(op.Path),
 				baseSize: st.Size, baseRev: st.Rev, trunc: trunc,
-				forceSync: hasSyncOpenFlag(op.Flags)}
+				openResourceID: st.ResourceID,
+				forceSync:      hasSyncOpenFlag(op.Flags)}
 			if h.baseRev == 0 {
 				if pb, ok := w.pendingBaseRevOf(op.Path); ok {
 					h.baseRev = pb
@@ -3617,7 +3623,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// The never-landed writer may have staged at the old name after the
 			// pre-drain: its image moves with the handle.
 			if w.wbCache != nil {
-				if m, ok := w.wbCache.GetMeta(op.Path); ok && m != nil {
+				if m, ok := w.wbCache.GetMeta(op.Path); ok && m != nil && w.movedHandleOwnsCacheGen(op.Path2, m.PutGen()) {
 					if w.migrateRenamedCacheEntry(m, op.Path2, localWatchGen) {
 						w.uploader.Submit(op.Path2)
 					}
@@ -3752,6 +3758,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}()
 			}
 		}
+		// Descriptors open at the old name before the RPC follow the moved
+		// object. One opened meanwhile follows too unless it provably opened a
+		// different object (a replacement another client installed at the old
+		// name after the server-side move): it then stays there.
+		exactFollowers := w.liveHandlesAt(op.Path)
 		res, err := next(ctx, op)
 		if err != nil {
 			// The rename failed: the target's descriptors are still bound
@@ -3858,7 +3869,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// record dies with its replaced incarnation.
 			w.queue.RenameTerminalFailure(op.Path, op.Path2, dstLandedSnaps)
 		}
-		for _, oldPath := range w.retarget(op.Path, op.Path2) {
+		retargetedOld, exactStayed := w.retargetExactFollowers(op.Path, op.Path2, exactFollowers, srcStat.ResourceID)
+		for _, oldPath := range retargetedOld {
 			fUnlock := w.pathLocks.lock(oldPath)
 			fUnlock()
 		}
@@ -3883,7 +3895,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		// records answer EIO at the new name.
 		secondFence := renameFence{movedAt: movedAt, preGen: dstPreGen, ownGen: installedGen}
 		secondWork := w.renameWindowWork(op.Path, pathCommitSeq)
-		if _, terr := w.retargetConflictMarkers(ctx, op.Path, op.Path2, secondFence, secondWork); terr != nil {
+		if exactStayed {
+			// A descriptor that stayed at the old name publishes there legitimately:
+			// nothing pending at the old name is provably stranded.
+			safeLogPrintf("writeback: rename %s -> %s left an independent writer at the old name; skipping the late old-name pass", op.Path, op.Path2)
+		} else if _, terr := w.retargetConflictMarkers(ctx, op.Path, op.Path2, secondFence, secondWork); terr != nil {
 			safeLogPrintf("writeback: rename %s -> %s could not carry a late old-name publication: %v", op.Path, op.Path2, terr)
 		}
 		// The landed image's revision is the new base for every retargeted
@@ -3907,9 +3923,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			dstLossPrefix := strings.TrimSuffix(op.Path2, "/") + "/"
 			// An image staged at the exact old name while the RPC was in flight
 			// (an open writer flushing between the pre-drain and the handle move)
-			// follows the retargeted handle like any descendant.
+			// follows the retargeted handle like any descendant — but only when a
+			// moved handle staged it; anything else belongs to the old name.
 			entries := w.wbCache.ListByPrefix(prefix)
-			if m, ok := w.wbCache.GetMeta(op.Path); ok && m != nil {
+			if m, ok := w.wbCache.GetMeta(op.Path); ok && m != nil && w.movedHandleOwnsCacheGen(op.Path2, m.PutGen()) {
 				entries = append(entries, m)
 			}
 			var submitTargets []string
@@ -7171,6 +7188,13 @@ func (w *Writeback) pendingNamesUnder(dir string, seen map[string]struct{}) []st
 	return names
 }
 
+func attrResourceID(res fs.Result) string {
+	if res.Attr != nil {
+		return res.Attr.ResourceID
+	}
+	return ""
+}
+
 func attrRev(res fs.Result) int64 {
 	if res.Attr != nil {
 		return res.Attr.Rev
@@ -8893,7 +8917,18 @@ func (w *Writeback) applyDeferredRetargets(handles []*bufferingHandle) {
 // unique old paths (oldPath itself and descendants) of non-unlinked handles
 // whose path changed, so callers can drain stagings still in flight there.
 func (w *Writeback) retarget(oldPath, newPath string) []string {
+	moved, _ := w.retargetExactFollowers(oldPath, newPath, nil, "")
+	return moved
+}
+
+// retargetExactFollowers is retarget where, when preRename is non-nil, a
+// handle at exactly oldPath that is not in preRename and opened an object
+// other than srcResourceID (both known) stays at oldPath: it names a
+// replacement, not the moved object. It also reports whether one stayed.
+func (w *Writeback) retargetExactFollowers(oldPath, newPath string, preRename map[*bufferingHandle]struct{}, srcResourceID string) ([]string, bool) {
 	prefix := strings.TrimSuffix(oldPath, "/") + "/"
+	stayed := false
+	var stayer *bufferingHandle
 	// The WHOLE move — identity rewrite and slot migration — runs under
 	// one regMu section (lock order regMu → handle mutex everywhere, so
 	// the release-side survivor scan cannot invert against it). With the
@@ -8916,6 +8951,14 @@ func (w *Writeback) retarget(oldPath, newPath string) []string {
 		var slotOld string
 		switch {
 		case basePath == oldPath:
+			if _, pre := preRename[h]; preRename != nil && !pre && !h.unlinked &&
+				srcResourceID != "" && h.openResourceID != "" && h.openResourceID != srcResourceID {
+				stayed = true
+				if !closed && !releasing {
+					stayer = h
+				}
+				break
+			}
 			next = newPath
 			slotOld = h.path
 		case strings.HasPrefix(basePath, prefix):
@@ -8973,15 +9016,20 @@ func (w *Writeback) retarget(oldPath, newPath string) []string {
 		}
 		return true
 	})
+	// A staying handle keeps the old name's writer slot if a moved follower
+	// vacated it.
+	if stayer != nil {
+		w.live.LoadOrStore(oldPath, stayer)
+	}
 	if len(retargetedChildSet) == 0 {
-		return nil
+		return nil, stayed
 	}
 	retargetedChildren := make([]string, 0, len(retargetedChildSet))
 	for p := range retargetedChildSet {
 		retargetedChildren = append(retargetedChildren, p)
 	}
 	sort.Strings(retargetedChildren)
-	return retargetedChildren
+	return retargetedChildren, stayed
 }
 
 // writebackHandleOf resolves the write plane's own handle from a chain

@@ -201,3 +201,117 @@ func TestDrainFlushQueueTailWaitsOnRetargetedPath(t *testing.T) {
 		t.Fatalf("retargeted commit did not land at /dq-dst/f: node=%+v ok=%v", node, ok)
 	}
 }
+
+// A path-addressed rename /a -> /b whose RPC window sees another client move
+// /other onto /a: a descriptor opened at /a during that window names the
+// replacement, keeps its own write at /a, and never overwrites /b.
+func TestRenameLeavesIndependentOldNameWriterInPlace(t *testing.T) {
+	ctx := context.Background()
+	backend := testbackend.NewBackend()
+	ch, w, cache := newWriteCacheStack(t, PolicyWriteBack, backend)
+	defer func() { _ = w.Stop(ctx) }()
+	term, err := core.New(w.opts.Client, core.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.Seed("/a", []byte("ORIGINAL"))
+	backend.Seed("/other", []byte("SEPARATE"))
+	var writer fs.Handle
+	_, err = w.Do(ctx, &fs.Op{Kind: fs.OpRename, Path: "/a", Path2: "/b"}, func(ctx context.Context, op *fs.Op) (fs.Result, error) {
+		res, err := term.Do(ctx, op, nil)
+		if err != nil {
+			return res, err
+		}
+		if _, err := term.Do(ctx, &fs.Op{Kind: fs.OpRename, Path: "/other", Path2: "/a"}, nil); err != nil {
+			return res, err
+		}
+		opened, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/a", Flags: uint32(syscall.O_RDWR)})
+		if err != nil {
+			return res, err
+		}
+		writer = opened.Handle
+		if err := writer.Write(ctx, 0, []byte("EDITED_A")); err != nil {
+			return res, err
+		}
+		if err := writer.Flush(ctx); err != nil {
+			return res, err
+		}
+		if _, ok := cache.GetMeta("/a"); !ok {
+			t.Error("replacement write was not staged at /a")
+		}
+		return res, nil
+	})
+	if err != nil {
+		t.Fatalf("rename with interleaved replacement failed: %v", err)
+	}
+	bh := writebackHandleOf(writer)
+	bh.mu.Lock()
+	gotPath := bh.path
+	bh.mu.Unlock()
+	if gotPath != "/a" {
+		t.Fatalf("independent writer moved to %q, want /a", gotPath)
+	}
+	if err := bh.DrainFlush(ctx); err != nil {
+		t.Fatalf("DrainFlush on independent writer failed: %v", err)
+	}
+	a, _ := backend.Node("/a")
+	b, _ := backend.Node("/b")
+	if string(a.Data) != "EDITED_A" || string(b.Data) != "ORIGINAL" {
+		t.Fatalf("expected /a=EDITED_A /b=ORIGINAL; got /a=%q /b=%q", a.Data, b.Data)
+	}
+	if err := writer.Release(ctx); err != nil {
+		t.Fatalf("Release independent writer: %v", err)
+	}
+}
+
+// The mirror of the case above: a descriptor opened at /a after the
+// path-addressed rename was issued but before the server moved the object
+// opened the moved object itself, so its write follows the rename to /b.
+func TestRenameMovesWindowWriterOfSourceObject(t *testing.T) {
+	ctx := context.Background()
+	backend := testbackend.NewBackend()
+	ch, w, _ := newWriteCacheStack(t, PolicyWriteBack, backend)
+	defer func() { _ = w.Stop(ctx) }()
+	term, err := core.New(w.opts.Client, core.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.Seed("/a", []byte("ORIGINAL"))
+	var writer fs.Handle
+	_, err = w.Do(ctx, &fs.Op{Kind: fs.OpRename, Path: "/a", Path2: "/b"}, func(ctx context.Context, op *fs.Op) (fs.Result, error) {
+		opened, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/a", Flags: uint32(syscall.O_RDWR)})
+		if err != nil {
+			return fs.Result{}, err
+		}
+		writer = opened.Handle
+		if err := writer.Write(ctx, 0, []byte("EDITED_A")); err != nil {
+			return fs.Result{}, err
+		}
+		if err := writer.Flush(ctx); err != nil {
+			return fs.Result{}, err
+		}
+		return term.Do(ctx, op, nil)
+	})
+	if err != nil {
+		t.Fatalf("rename with window writer failed: %v", err)
+	}
+	bh := writebackHandleOf(writer)
+	bh.mu.Lock()
+	gotPath := bh.path
+	bh.mu.Unlock()
+	if gotPath != "/b" {
+		t.Fatalf("window writer of the moved object stayed at %q, want /b", gotPath)
+	}
+	if err := bh.DrainFlush(ctx); err != nil {
+		t.Fatalf("DrainFlush on moved writer failed: %v", err)
+	}
+	if b, ok := backend.Node("/b"); !ok || string(b.Data) != "EDITED_A" {
+		t.Fatalf("expected /b=EDITED_A, got %+v (ok=%v)", b, ok)
+	}
+	if a, ok := backend.Node("/a"); ok {
+		t.Fatalf("old name resurrected: %+v", a)
+	}
+	if err := writer.Release(ctx); err != nil {
+		t.Fatalf("Release moved writer: %v", err)
+	}
+}
