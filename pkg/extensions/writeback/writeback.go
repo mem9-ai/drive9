@@ -3614,6 +3614,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if w.handleFor(op.Path) == nil {
 				return fs.Result{}, fs.ErrNotFound
 			}
+			if op.Path == op.Path2 {
+				// Renaming the never-landed file onto itself is a no-op: its
+				// handles and staged image are both source and target.
+				return fs.Result{}, nil
+			}
 			var localWatchGen uint64
 			if w.wbCache != nil {
 				var endLocalWatch func()

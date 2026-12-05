@@ -295,3 +295,34 @@ func TestLocalOnlyRenameRetiresTargetIncumbent(t *testing.T) {
 		t.Fatalf("Release: %v", err)
 	}
 }
+
+// Renaming a never-landed file onto its own name is a no-op: the target
+// cleanup must not anonymize the source's own handle.
+func TestLocalOnlyRenameToSameNameKeepsWriter(t *testing.T) {
+	ctx := context.Background()
+	backend := testbackend.NewBackend()
+	ch, w, _ := newWriteCacheStack(t, PolicyWriteBack, backend)
+	defer func() { _ = w.Stop(ctx) }()
+	h := open(t, ch, "/self")
+	if _, ok := backend.Node("/self"); ok {
+		t.Fatal("expected a never-landed file")
+	}
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: "/self", Path2: "/self"}); err != nil {
+		t.Fatalf("self rename: %v", err)
+	}
+	if err := h.Write(ctx, 0, []byte("kept")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writebackHandleOf(h).DrainFlush(ctx); err != nil {
+		t.Fatalf("DrainFlush: %v", err)
+	}
+	if err := h.Release(ctx); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if err := w.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if n, ok := backend.Node("/self"); !ok || string(n.Data) != "kept" {
+		t.Fatalf("self-renamed writer's data lost: node=%+v ok=%v", n, ok)
+	}
+}
