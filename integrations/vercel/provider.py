@@ -27,6 +27,17 @@ class Failure(Exception):
         self.message = message
 
 
+# These Drive9 errors are returned before allocating a tenant. HTTP status
+# alone is ambiguous: the cloud provider can return 4xx after allocation.
+PREALLOCATION_ERRORS = {
+    (400, "TiDBCloud Mode requires public_key and private_key when quota settings are provided"),
+    (401, "TiDB Cloud public_key and private_key are required"),
+    (401, "provisioning requires authentication"),
+    (403, "free TiDB Cloud tenant limit reached"),
+    (503, "free tenant quota check is busy; retry later"),
+}
+
+
 class RejectedProvision(Failure):
     """Drive9 explicitly declined the allocation."""
 
@@ -85,9 +96,7 @@ class Drive:
                     error = {}
                 message = error.get("error") if isinstance(error, dict) else None
                 if path == "/v1/provision" and isinstance(message, str):
-                    if response.status_code in (400, 401, 403, 429) or (
-                        response.status_code == 503 and message == "free tenant quota check is busy; retry later"
-                    ):
+                    if (response.status_code, message) in PREALLOCATION_ERRORS:
                         raise RejectedProvision(503, "Provisioning request declined by Drive9")
                 if (method == "DELETE" and path.startswith("/v1/admin/tenants/")
                         and response.status_code == 404 and message == "tenant not found"):
@@ -131,6 +140,10 @@ CREATE TABLE IF NOT EXISTS resources (
     id TEXT PRIMARY KEY, installation TEXT NOT NULL, name TEXT NOT NULL,
     request_key TEXT NOT NULL, tenant TEXT, owner BLOB, project BLOB,
     deleted INTEGER NOT NULL DEFAULT 0, UNIQUE(installation, request_key)
+);
+CREATE TABLE IF NOT EXISTS resumed_requests (
+    installation TEXT NOT NULL, request_key TEXT NOT NULL, resource TEXT NOT NULL,
+    PRIMARY KEY(installation, request_key)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS live_names ON resources(installation, name) WHERE deleted=0;
 """
@@ -259,6 +272,10 @@ def make_app(database, cipher, identity, drive):
         require(supplied is None or 0 < len(supplied) <= 1024, 400, "Invalid idempotency key")
         key = "key:" + supplied if supplied else "unkeyed:" + str(uuid.uuid4())
         row = g.db.execute("SELECT * FROM resources WHERE installation=? AND request_key=?", (inst, key)).fetchone()
+        if not row and supplied:
+            row = g.db.execute("SELECT r.* FROM resumed_requests AS k JOIN resources AS r ON r.id=k.resource "
+                               "AND r.installation=k.installation WHERE k.installation=? AND k.request_key=?",
+                               (inst, key)).fetchone()
         if not row:
             # An unfinished allocation has never returned a project secret. Resume it
             # even when a new UI attempt has a different key, before allocating more.
@@ -268,8 +285,9 @@ def make_app(database, cipher, identity, drive):
                 require(not pending["removing"], 409, "Resource deletion in progress")
                 require(pending["name"] == name, 409, "Finish the pending resource: " + pending["name"])
                 require(pending["owner"], 503, "Allocation requires reconciliation")
-                g.db.execute("UPDATE resources SET request_key=? WHERE id=?", (key, pending["id"]))
-                g.db.commit()
+                if supplied:
+                    g.db.execute("INSERT INTO resumed_requests VALUES(?,?,?)", (inst, key, pending["id"]))
+                    g.db.commit()
                 row = pending
         if not row:
             rid = str(uuid.uuid4())
@@ -347,6 +365,7 @@ def make_app(database, cipher, identity, drive):
                 break
             require(options.get("cascadeResourceDeletion") is True, 409, "Delete resources before uninstall")
             remove(row)
+        g.db.execute("DELETE FROM resumed_requests WHERE installation=?", (inst,))
         g.db.execute("DELETE FROM resources WHERE installation=?", (inst,))
         g.db.execute("DELETE FROM installations WHERE id=?", (inst,))
         g.db.commit()

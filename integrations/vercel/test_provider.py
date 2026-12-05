@@ -178,9 +178,14 @@ class MarketplaceTest(unittest.TestCase):
         self.request["name"] = "other"
         self.assertEqual(self.create().status_code, 409)
         self.request["name"] = "files"
-        self.assertEqual(self.create(**{"Idempotency-Key": "second"}).status_code, 200)
+        resumed = self.create(**{"Idempotency-Key": "second"})
+        self.assertEqual(resumed.status_code, 200)
+        self.restart()
+        self.assertEqual(self.create(**{"Idempotency-Key": "second"}).json, resumed.json)
         self.assertEqual(self.create().status_code, 409)
-        self.assertEqual(self.create(**{"Idempotency-Key": "first"}).status_code, 409)
+        self.assertEqual(self.create(**{"Idempotency-Key": "first"}).json, resumed.json)
+        self.drive.project_key.assert_called_with("owner-fixture")
+        self.assertEqual(self.drive.project_key.call_count, 2)
         self.drive.provision.assert_called_once()
 
     def test_null_subject_system_callbacks_and_conflicting_user(self):
@@ -221,16 +226,19 @@ class DriveContractTest(unittest.TestCase):
         drive = Drive("https://drive9.example", "test-public", "test-private")
         response = http.return_value
         response.ok = False
-        for status, message in [(400, "invalid quota"), (401, "invalid credentials"), (403, "quota limit"),
-                                (429, "rate limit"), (503, "free tenant quota check is busy; retry later")]:
+        for status, message in [(401, "provisioning requires authentication"),
+                                (403, "free TiDB Cloud tenant limit reached"),
+                                (503, "free tenant quota check is busy; retry later")]:
             response.status_code = status
             response.json.return_value = {"error": message}
             with self.assertRaises(RejectedProvision):
                 drive.provision()
-        response.json.return_value = {"error": "unknown"}
-        with self.assertRaises(Failure) as caught:
-            drive.provision()
-        self.assertNotIsInstance(caught.exception, RejectedProvision)
+        for status in (400, 401, 403, 429, 503):
+            response.status_code = status
+            response.json.return_value = {"error": "provision tenant cluster failed"}
+            with self.assertRaises(Failure) as caught:
+                drive.provision()
+            self.assertNotIsInstance(caught.exception, RejectedProvision)
 
     @patch("provider.requests.request")
     def test_control_and_project_credentials(self, http):
