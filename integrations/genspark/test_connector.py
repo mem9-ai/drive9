@@ -1,0 +1,378 @@
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import tempfile
+import threading
+import unittest
+from contextlib import closing
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from cryptography.fernet import Fernet
+from flask import Flask, jsonify, request
+from werkzeug.serving import make_server
+
+from integrations.genspark.connector import (
+    Failure,
+    RejectedProvision,
+    make_app,
+    stdio_tool,
+)
+
+
+class DriveFixture:
+    def __init__(self):
+        self.calls = 0
+        self.keys = {}
+        self.files = {}
+        self.error = None
+
+    def provision(self):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return str(self.calls), secrets.token_urlsafe()
+
+    def project_key(self, owner, *, subject, prefix):
+        assert (subject, prefix) == ("genspark", "/genspark")
+        key = secrets.token_urlsafe()
+        self.keys[key] = owner
+        return key
+
+    def dispatch(self, key, msg):
+        files = self.files.setdefault(self.keys[key], {})
+        params = msg["params"]
+        args = params["arguments"]
+        if params["name"] == "drive9_write":
+            files[args["path"]] = args["content"]
+        return {"jsonrpc": "2.0", "id": msg["id"], "result": files.get(args["path"])}
+
+
+class ConnectorTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.db = str(Path(temp.name) / "connector.db")
+        self.drive = DriveFixture()
+        self.origin = "https://connector.example"
+        self.callback = "https://client.example/cb"
+        self.cipher = Fernet(Fernet.generate_key())
+        self.client = make_app(
+            self.db,
+            self.cipher,
+            secrets.token_urlsafe(),
+            self.origin,
+            "pilot",
+            self.callback,
+            self.drive,
+            self.drive.dispatch,
+        ).test_client()
+
+    def post(self, path, **kwargs):
+        return self.client.post(path, base_url=self.origin, **kwargs)
+
+    def code(self, user):
+        verifier = secrets.token_urlsafe(48)
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .decode()
+            .rstrip("=")
+        )
+        args = {
+            "client_id": "pilot",
+            "redirect_uri": self.callback,
+            "response_type": "code",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": "opaque",
+        }
+        login = {"REMOTE_USER": user}
+        page = self.client.get(
+            "/authorize",
+            base_url=self.origin,
+            query_string=args,
+            environ_overrides=login,
+        )
+        self.assertEqual(page.status_code, 200)
+        csrf = re.search(r'name="csrf" value="([^"]+)"', page.text)[1]
+        approved = self.post("/authorize", data={"csrf": csrf}, environ_overrides=login)
+        self.assertEqual(approved.status_code, 302)
+        params = parse_qs(urlsplit(approved.location).query)
+        self.assertEqual(params["state"], ["opaque"])
+        return {
+            "client_id": "pilot",
+            "redirect_uri": self.callback,
+            "grant_type": "authorization_code",
+            "code": params["code"][0],
+            "code_verifier": verifier,
+        }
+
+    def grant(self, user):
+        r = self.post("/token", data=self.code(user))
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json
+
+    def call(self, token, content=None, path="/sample"):
+        headers = {"Authorization": "Bearer " + token}
+        args = {"path": path}
+        if content is not None:
+            args["content"] = content
+        name = "drive9_read" if content is None else "drive9_write"
+        return self.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "id": 1,
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            },
+        )
+
+    def refresh(self, token):
+        return self.post(
+            "/token",
+            data={
+                "client_id": "pilot",
+                "grant_type": "refresh_token",
+                "refresh_token": token,
+            },
+        )
+
+    def test_two_users_and_reauthorization(self):
+        a = self.grant("A")["access_token"]
+        self.assertEqual(self.call(a, "proof").status_code, 200)
+        b = self.grant("B")["access_token"]
+        self.assertIsNone(self.call(b).json["result"])
+        self.assertEqual(
+            self.call(self.grant("A")["access_token"]).json["result"], "proof"
+        )
+        self.assertEqual(self.drive.calls, 2)
+        self.assertEqual(self.call(b, path="../other").status_code, 403)
+
+    def test_pkce_and_one_time_code(self):
+        f = self.code("A")
+        self.assertEqual(
+            self.post(
+                "/token", data=dict(f, code_verifier=secrets.token_urlsafe(48))
+            ).status_code,
+            400,
+        )
+        self.assertEqual(self.drive.calls, 0)
+        self.assertEqual(self.post("/token", data=f).status_code, 200)
+        self.assertEqual(self.post("/token", data=f).status_code, 400)
+
+    def test_allocation_unknown_not_replayed(self):
+        self.drive.error = Failure(502, "ambiguous")
+        f = self.code("A")
+        self.assertEqual(self.post("/token", data=f).status_code, 502)
+        self.drive.error = None
+        self.assertEqual(self.post("/token", data=f).status_code, 503)
+        self.assertEqual(self.drive.calls, 1)
+
+    def test_definitive_decline_is_retryable(self):
+        self.drive.error = RejectedProvision(
+            503, "billing-enabled organization required"
+        )
+        f = self.code("A")
+        r = self.post("/token", data=f)
+        self.assertEqual(r.status_code, 503)
+        self.assertIn("billing-enabled", r.json["error"])
+        self.drive.error = None
+        self.assertEqual(self.post("/token", data=f).status_code, 200)
+
+    def test_expiry_rotation_and_revoke(self):
+        first = self.grant("A")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE spaces SET renew_at=0")
+            db.execute("UPDATE grants SET access_until=0")
+            db.commit()
+        self.assertEqual(self.call(first["access_token"]).status_code, 401)
+        second = self.refresh(first["refresh_token"]).json
+        self.assertEqual(len(self.drive.keys), 2)
+        self.assertEqual(self.refresh(first["refresh_token"]).status_code, 400)
+        third = self.refresh(second["refresh_token"]).json
+        self.assertEqual(self.call(second["access_token"]).status_code, 401)
+        self.assertEqual(self.call(third["access_token"]).status_code, 200)
+        r = self.post(
+            "/revoke", data={"token": third["refresh_token"], "client_id": "pilot"}
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.call(third["access_token"]).status_code, 401)
+        self.assertEqual(self.refresh(third["refresh_token"]).status_code, 400)
+        self.grant("A")
+        self.assertEqual(self.drive.calls, 1)
+
+    def test_transport_and_login_boundaries(self):
+        self.assertEqual(
+            self.client.get(
+                "/authorize", base_url=self.origin, headers={"Remote-User": "A"}
+            ).status_code,
+            401,
+        )
+        self.assertEqual(self.post("/mcp").status_code, 401)
+        self.assertEqual(self.call("unknown").status_code, 401)
+        self.assertEqual(
+            self.client.post("/mcp", base_url="http://connector.example").status_code,
+            400,
+        )
+        self.assertEqual(
+            self.post(
+                "/mcp", headers={"Origin": "https://untrusted.example"}
+            ).status_code,
+            403,
+        )
+
+    @unittest.skipUnless(
+        os.environ.get("TEST_DRIVE9_MCP_BINARY"), "requires the MCP-enabled CLI"
+    )
+    def test_real_stdio_cli_through_http(self):
+        binary = os.environ["TEST_DRIVE9_MCP_BINARY"]
+        upstream = Flask("drive9-fixture")
+
+        @upstream.get("/v1/status")
+        def status():
+            return jsonify(inline_threshold=65536, max_upload_bytes=4194304)
+
+        @upstream.route("/v1/fs/genspark/<path:name>", methods=["GET", "PUT"])
+        def file(name):
+            bearer = request.headers.get("Authorization", "").removeprefix("Bearer ")
+            if bearer not in self.drive.keys:
+                return "", 401
+            files = self.drive.files.setdefault(self.drive.keys[bearer], {})
+            if request.method == "PUT":
+                files[name] = request.get_data()
+                return jsonify(status="ok")
+            return (files[name], 200) if name in files else ("missing", 404)
+
+        server = make_server("127.0.0.1", 0, upstream)
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}"
+        app = make_app(
+            self.db,
+            self.cipher,
+            secrets.token_urlsafe(),
+            self.origin,
+            "pilot",
+            self.callback,
+            self.drive,
+            lambda key, msg: stdio_tool(binary, url, key, msg),
+        )
+        self.client = app.test_client()
+        headers = {
+            "Authorization": "Bearer " + self.grant("A")["access_token"],
+            "Accept": "application/json, text/event-stream",
+        }
+        for method in ("initialize", "notifications/initialized", "tools/list"):
+            msg = {"jsonrpc": "2.0", "method": method}
+            if method != "notifications/initialized":
+                msg["id"] = 1
+            r = self.post("/mcp", headers=headers, json=msg)
+            if method == "notifications/initialized":
+                self.assertEqual(r.status_code, 202)
+            else:
+                self.assertEqual(r.status_code, 200)
+                self.assertIn("result", r.json)
+        names = {t["name"] for t in r.json["result"]["tools"]}
+        self.assertTrue(
+            {"drive9_read", "drive9_write", "drive9_rm", "drive9_grep", "drive9_ls"}
+            <= names
+        )
+
+        a = headers["Authorization"].split()[1]
+        path = "/-example"
+        written = self.call(a, "cross-session proof", path)
+        self.assertFalse(written.json["result"].get("isError"), written.json)
+        r = self.call(self.grant("A")["access_token"], path=path)
+        self.assertEqual(
+            json.loads(r.json["result"]["content"][0]["text"])["content"],
+            "cross-session proof",
+        )
+        b = self.call(self.grant("B")["access_token"], path=path)
+        self.assertTrue(b.json["result"]["isError"])
+
+
+class CLIBoundaryTest(unittest.TestCase):
+    def script(self, source):
+        import sys
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "cli"
+        path.write_text("#!" + sys.executable + "\n" + source)
+        path.chmod(0o700)
+        return str(path)
+
+    def test_only_fixed_arguments_and_private_environment(self):
+        binary = self.script(
+            "import sys,json,os\nprint(json.dumps([sys.argv[1:], sorted(os.environ),json.load(sys.stdin)]))"
+        )
+        key = secrets.token_urlsafe()
+        message = {"params": {"arguments": {"path": "--config", "content": "hello"}}}
+        argv, variables, frame = stdio_tool(
+            binary, "https://backend.example", key, message
+        )
+        self.assertEqual(argv, ["mcp", "--root", "/genspark"])
+        self.assertIn("DRIVE9_API_KEY", variables)
+        self.assertEqual(frame, message)
+
+    def test_timeout_terminates_process(self):
+        with self.assertRaises(Failure) as caught:
+            stdio_tool(
+                self.script("import time\ntime.sleep(30)"),
+                "",
+                secrets.token_urlsafe(),
+                {},
+                timeout=0.2,
+            )
+        self.assertEqual(caught.exception.status, 504)
+
+    def test_oversized_stdout(self):
+        with self.assertRaises(Failure) as caught:
+            stdio_tool(
+                self.script("print('x'*1000000)"),
+                "",
+                secrets.token_urlsafe(),
+                {},
+                output_limit=1024,
+            )
+        self.assertEqual(caught.exception.status, 502)
+
+
+class WorkspaceDriveTest(unittest.TestCase):
+    def test_verified_existing_directory_and_scoped_issue(self):
+        from unittest.mock import Mock, patch
+
+        from integrations.genspark.connector import WorkspaceDrive
+
+        drive = WorkspaceDrive(
+            "https://api.example", secrets.token_urlsafe(), secrets.token_urlsafe()
+        )
+        owner = secrets.token_urlsafe()
+        token = secrets.token_urlsafe()
+        with (
+            patch("requests.post", return_value=Mock(status_code=409)),
+            patch("requests.head") as head,
+            patch.object(drive, "call", return_value={"token": token}) as call,
+        ):
+            head.return_value = Mock(status_code=200, headers={"X-Dat9-IsDir": "false"})
+            with self.assertRaises(Failure):
+                drive.project_key(owner, subject="genspark", prefix="/genspark")
+            call.assert_not_called()
+            head.return_value.headers["X-Dat9-IsDir"] = "true"
+            self.assertEqual(
+                drive.project_key(owner, subject="genspark", prefix="/genspark"), token
+            )
+            method, path, sent_owner, payload = call.call_args.args
+            self.assertEqual((method, path, sent_owner), ("POST", "/v1/tokens", owner))
+            self.assertEqual(payload["subject"], "genspark")
+            self.assertEqual(payload["scopes"][0]["prefix"], "/genspark")
+            self.assertEqual(payload["ttl_seconds"], 30 * 86400)
