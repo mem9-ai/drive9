@@ -45,10 +45,8 @@ Configure these process variables through the service's secret/config manager.
 
 Set a private process umask, protect the database and backups, and retain both
 keys across restarts. Set provider-side quotas and bound WSGI concurrency.
-Credential issuance and renewal hold the SQLite writer lock during Drive9
-directory setup and token issuance. A concurrent writer waits up to five
-seconds, then returns 503. Retry after the upstream operation completes;
-a lock timeout leaves an unconsumed code or refresh token available until expiry.
+Remote credential issuance runs outside SQLite write transactions. Concurrent
+renewals compare and update the cached credential; only the winner is used.
 The CLI child receives only its server URL, scoped key and isolated HOME;
 arguments are fixed and file paths are JSON data. Each call has a 45-second
 deadline and an 8 MiB output limit. The private pilot supports the CLI's
@@ -72,7 +70,7 @@ allocation with the ledger before clearing an unresolved reservation.
 Retrying after a known tenant allocation reuses its stored owner credential.
 
 Access tokens last one hour. Refresh rotates both tokens atomically and the
-previous pair becomes invalid. A scoped Drive9 credential is replaced on
+previous pair becomes invalid. Reuse of a spent refresh token revokes its whole grant family. Separate consents remain valid. Upgrading from the earlier pilot ledger requires fresh consent and preserves tenants and files. A scoped Drive9 credential is replaced on
 use after 29 days, ahead of the 30-day expiry. Idle refresh grants expire
 after 30 days; a new consent for the same subject reuses the tenant.
 POST /revoke with client_id and either current token revokes that grant.

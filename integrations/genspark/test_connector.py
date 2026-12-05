@@ -194,7 +194,6 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(self.call(first["access_token"]).status_code, 401)
         second = self.refresh(first["refresh_token"]).json
         self.assertEqual(len(self.drive.keys), 2)
-        self.assertEqual(self.refresh(first["refresh_token"]).status_code, 400)
         third = self.refresh(second["refresh_token"]).json
         self.assertEqual(self.call(second["access_token"]).status_code, 401)
         self.assertEqual(self.call(third["access_token"]).status_code, 200)
@@ -207,10 +206,24 @@ class ConnectorTest(unittest.TestCase):
         self.grant("A")
         self.assertEqual(self.drive.calls, 1)
 
-    def test_concurrent_exchange_retries_after_slow_credential_issue(self):
+    def test_refresh_reuse_invalidates_only_its_grant(self):
+        first = self.grant("A")
+        independent = self.grant("A")
+        self.assertEqual(self.call(first["access_token"], "saved").status_code, 200)
+        second = self.refresh(first["refresh_token"]).json
+        third = self.refresh(second["refresh_token"]).json
+        self.assertEqual(self.refresh(first["refresh_token"]).status_code, 400)
+        self.assertEqual(self.call(third["access_token"]).status_code, 401)
+        self.assertEqual(self.refresh(third["refresh_token"]).status_code, 400)
+        self.assertEqual(self.refresh(second["refresh_token"]).status_code, 400)
+        self.assertEqual(self.call(independent["access_token"]).json["result"], "saved")
+        self.assertEqual(self.refresh(independent["refresh_token"]).status_code, 200)
+
+    def test_concurrent_revoke_and_exchange_during_slow_credential_issue(self):
         from concurrent.futures import ThreadPoolExecutor
         from unittest.mock import patch
 
+        existing = self.grant("B")
         a, b = self.code("A"), self.code("B")
         issuing, release = threading.Event(), threading.Event()
         original = self.drive.project_key
@@ -231,12 +244,98 @@ class ConnectorTest(unittest.TestCase):
             )
             try:
                 self.assertTrue(issuing.wait(5))
-                self.assertEqual(self.post("/token", data=b).status_code, 503)
+                revoked = self.post(
+                    "/revoke",
+                    data={"client_id": "pilot", "token": existing["access_token"]},
+                )
+                self.assertEqual(revoked.status_code, 200)
+                self.assertEqual(self.call(existing["access_token"]).status_code, 401)
+                self.assertEqual(self.post("/token", data=b).status_code, 200)
             finally:
                 release.set()
             self.assertEqual(first.result(timeout=5).status_code, 200)
-        self.assertEqual(self.post("/token", data=b).status_code, 200)
         self.assertEqual(self.drive.calls, 2)
+
+    def test_parallel_renewals_use_same_winning_credential(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+
+        a = self.grant("A")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE spaces SET renew_at=0")
+            db.commit()
+        keys = []
+        meet = threading.Barrier(2)
+        original = self.drive.project_key
+
+        def issue(owner, **scope):
+            meet.wait(timeout=5)
+            return original(owner, **scope)
+
+        def dispatch(key, msg):
+            keys.append(key)
+            return {"jsonrpc": "2.0", "id": msg["id"], "result": {}}
+
+        app = make_app(
+            self.db,
+            self.cipher,
+            secrets.token_urlsafe(),
+            self.origin,
+            "pilot",
+            self.callback,
+            self.drive,
+            dispatch,
+        )
+
+        def read():
+            return (
+                app.test_client()
+                .post(
+                    "/mcp",
+                    base_url=self.origin,
+                    headers={"Authorization": "Bearer " + a["access_token"]},
+                    json={"jsonrpc": "2.0", "method": "ping", "id": 1},
+                )
+                .status_code
+            )
+
+        with (
+            patch.object(self.drive, "project_key", issue),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            calls = [pool.submit(read) for _ in range(2)]
+            self.assertEqual([f.result(timeout=8) for f in calls], [200, 200])
+        self.assertEqual(len(set(keys)), 1)
+
+    def test_old_grant_schema_requires_fresh_consent(self):
+        old = self.grant("A")
+        self.call(old["access_token"], "existing file")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executescript("""
+                DROP TABLE spent_refresh;
+                ALTER TABLE grants RENAME TO original_grants;
+                CREATE TABLE grants(access TEXT PRIMARY KEY, refresh TEXT UNIQUE NOT NULL,
+                    subject TEXT NOT NULL, access_until INTEGER NOT NULL, refresh_until INTEGER NOT NULL);
+                INSERT INTO grants SELECT access,refresh,subject,access_until,refresh_until FROM original_grants;
+                DROP TABLE original_grants;
+            """)
+        self.client = make_app(
+            self.db,
+            self.cipher,
+            secrets.token_urlsafe(),
+            self.origin,
+            "pilot",
+            self.callback,
+            self.drive,
+            self.drive.dispatch,
+        ).test_client()
+        self.assertEqual(self.refresh(old["refresh_token"]).status_code, 400)
+        self.assertEqual(self.call(old["access_token"]).status_code, 401)
+        current = self.grant("A")
+        self.assertEqual(
+            self.call(current["access_token"]).json["result"], "existing file"
+        )
+        self.assertEqual(self.drive.calls, 1)
 
     def test_transport_and_login_boundaries(self):
         self.assertEqual(

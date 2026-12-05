@@ -30,7 +30,11 @@ CREATE TABLE IF NOT EXISTS spaces(subject TEXT PRIMARY KEY, tenant TEXT UNIQUE,
 CREATE TABLE IF NOT EXISTS codes(digest TEXT PRIMARY KEY, subject TEXT NOT NULL,
   challenge TEXT NOT NULL, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS grants(access TEXT PRIMARY KEY, refresh TEXT UNIQUE NOT NULL,
-  subject TEXT NOT NULL, access_until INTEGER NOT NULL, refresh_until INTEGER NOT NULL);
+  subject TEXT NOT NULL, access_until INTEGER NOT NULL, refresh_until INTEGER NOT NULL,
+  family TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS spent_refresh(digest TEXT PRIMARY KEY,
+  family TEXT NOT NULL REFERENCES grants(family) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS spent_family ON spent_refresh(family);
 """
 
 
@@ -118,6 +122,14 @@ def make_app(database, cipher, signing_key, issuer, client_id, callback, drive, 
     )
     with closing(sqlite3.connect(database)) as db:
         db.executescript(SCHEMA)
+        db.execute("BEGIN IMMEDIATE")
+        if "family" not in {r[1] for r in db.execute("PRAGMA table_info(grants)")}:
+            # Earlier pilot versions discarded refresh history. Require new consent
+            # for those grants; keep all tenant ownership and file data.
+            db.execute("DELETE FROM grants")
+            db.execute("ALTER TABLE grants ADD COLUMN family TEXT")
+            db.execute("CREATE UNIQUE INDEX grant_family ON grants(family)")
+        db.commit()
 
     @app.before_request
     def begin():
@@ -125,6 +137,7 @@ def make_app(database, cipher, signing_key, issuer, client_id, callback, drive, 
         origin = request.headers.get("Origin")
         require(origin is None or origin == issuer, 403, "Untrusted origin")
         g.db = sqlite3.connect(database, timeout=5)
+        g.db.execute("PRAGMA foreign_keys=ON")
         g.db.row_factory = sqlite3.Row
 
     @app.teardown_request
@@ -262,18 +275,40 @@ def make_app(database, cipher, signing_key, issuer, client_id, callback, drive, 
             "SELECT * FROM spaces WHERE subject=?", (subject,)
         ).fetchone()
         require(row and row["owner"], 503, "Tenant allocation pending reconciliation")
-        if not row["credential"] or row["renew_at"] <= time.time():
-            if not g.db.in_transaction:
-                g.db.execute("BEGIN IMMEDIATE")
-                return credential(subject)
-            owner = cipher.decrypt(row["owner"]).decode()
-            key = drive.project_key(owner, subject="genspark", prefix=PREFIX)
-            g.db.execute(
-                "UPDATE spaces SET credential=?,renew_at=? WHERE subject=?",
-                (cipher.encrypt(key.encode()), time.time() + 29 * DAY, subject),
-            )
+        if row["credential"] and row["renew_at"] > time.time():
+            return cipher.decrypt(row["credential"]).decode()
+        owner = cipher.decrypt(row["owner"]).decode()
+        key = drive.project_key(owner, subject="genspark", prefix=PREFIX)
+        won = g.db.execute(
+            "UPDATE spaces SET credential=?,renew_at=? WHERE subject=? AND credential IS ?",
+            (
+                cipher.encrypt(key.encode()),
+                time.time() + 29 * DAY,
+                subject,
+                row["credential"],
+            ),
+        ).rowcount
+        g.db.commit()
+        if won:
             return key
-        return cipher.decrypt(row["credential"]).decode()
+        winner = g.db.execute(
+            "SELECT credential FROM spaces WHERE subject=?", (subject,)
+        ).fetchone()
+        return cipher.decrypt(winner["credential"]).decode()
+
+    def refresh_grant(value):
+        row = g.db.execute(
+            "SELECT subject,family FROM grants WHERE refresh=? AND refresh_until>?",
+            (value, time.time()),
+        ).fetchone()
+        if row is None:
+            g.db.execute(
+                "DELETE FROM grants WHERE family=(SELECT family FROM spent_refresh WHERE digest=?)",
+                (value,),
+            )
+            g.db.commit()
+            raise Failure(400, "invalid_grant")
+        return row
 
     @app.post("/token")
     def token():
@@ -313,6 +348,8 @@ def make_app(database, cipher, signing_key, issuer, client_id, callback, drive, 
             )
             subject = row["subject"]
             allocate(subject)
+            credential(subject)
+            family = secrets.token_urlsafe(32)
             g.db.execute("BEGIN IMMEDIATE")
             require(
                 g.db.execute(
@@ -323,29 +360,30 @@ def make_app(database, cipher, signing_key, issuer, client_id, callback, drive, 
                 "invalid_grant",
             )
         elif f.get("grant_type") == "refresh_token":
+            old = digest(f.get("refresh_token", ""))
+            current = refresh_grant(old)
+            subject, family = current["subject"], current["family"]
+            credential(subject)
             g.db.execute("BEGIN IMMEDIATE")
-            refresh = digest(f.get("refresh_token", ""))
-            row = g.db.execute(
-                "SELECT subject FROM grants WHERE refresh=? AND refresh_until>?",
-                (refresh, now),
-            ).fetchone()
-            require(row, 400, "invalid_grant")
-            subject = row["subject"]
-            g.db.execute("DELETE FROM grants WHERE refresh=?", (refresh,))
+            refresh_grant(old)  # Recheck after any remote work or concurrent revoke.
         else:
             raise Failure(400, "unsupported_grant_type")
-        credential(subject)
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
-        g.db.execute(
-            "INSERT INTO grants VALUES(?,?,?,?,?)",
-            (
-                digest(access),
-                digest(refresh),
-                subject,
-                now + ACCESS_TTL,
-                now + 30 * DAY,
-            ),
-        )
+        now = time.time()
+        values = (digest(access), digest(refresh), now + ACCESS_TTL, now + 30 * DAY)
+        if f["grant_type"] == "refresh_token":
+            g.db.execute(
+                "UPDATE grants SET access=?,refresh=?,access_until=?,refresh_until=? WHERE family=?",
+                (*values, family),
+            )
+            g.db.execute(
+                "INSERT INTO spent_refresh(digest,family) VALUES(?,?)", (old, family)
+            )
+        else:
+            g.db.execute(
+                "INSERT INTO grants(access,refresh,access_until,refresh_until,subject,family) VALUES(?,?,?,?,?,?)",
+                (*values, subject, family),
+            )
         g.db.commit()
         return jsonify(
             access_token=access,
@@ -411,6 +449,14 @@ def make_app(database, cipher, signing_key, issuer, client_id, callback, drive, 
                 )
         key = credential(grant["subject"])
         g.db.commit()
+        require(
+            g.db.execute(
+                "SELECT 1 FROM grants WHERE access=? AND access_until>?",
+                (digest(auth.token), time.time()),
+            ).fetchone(),
+            401,
+            "invalid_token",
+        )
         result = tool(key, message)
         if message["method"] == "tools/list" and result and "result" in result:
             catalog = result["result"]
