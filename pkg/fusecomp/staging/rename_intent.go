@@ -368,6 +368,20 @@ func mapIntentDstToSrc(p string, rec renameIntentRecord) (string, bool) {
 	return "", false
 }
 
+// neededAsIntentSource reports whether p, a pre-intent destination incumbent
+// of a confirmed rename completed at completedGen, is still the unmigrated
+// source of other. Such an entry must be fenced, not pruned, so its payload
+// and other's destination witness survive recovery.
+func neededAsIntentSource(p string, putGen uint64, other renameIntentRecord, completedGen uint64) bool {
+	if _, ok := mapIntentSrcToDst(p, other); !ok {
+		return false
+	}
+	if other.IntentGen > completedGen {
+		return false
+	}
+	return other.CompletedGen == 0 || other.RecoverySealed || putGen <= other.CompletedGen
+}
+
 func (c *WriteBackCache) hasIncompleteIntentLocked(rec renameIntentRecord) bool {
 	if rec.Aborted {
 		return false
@@ -572,13 +586,17 @@ func (c *WriteBackCache) recoverRenameIntents(entries []os.DirEntry, unreadableO
 			if dstMeta == nil {
 				continue
 			}
-			hasMappedSrc := false
-			if srcPath, ok := mapIntentDstToSrc(p, rec); ok {
-				if sm := c.metas[srcPath]; sm != nil && (rec.CompletedGen == 0 || sm.PutGen() <= rec.CompletedGen) {
-					hasMappedSrc = true
+			neededAsSource := false
+			for otherIdx := range active {
+				if otherIdx == idx {
+					continue
+				}
+				if neededAsIntentSource(p, dstMeta.PutGen(), active[otherIdx].rec, rec.CompletedGen) {
+					neededAsSource = true
+					break
 				}
 			}
-			if remoteConfirmed && !hasMappedSrc && !dstMeta.ModeOutcomeUnknown {
+			if remoteConfirmed && !neededAsSource && !dstMeta.ModeOutcomeUnknown {
 				c.pruneEntryLocked(p, true)
 				delete(effGen, p)
 				continue

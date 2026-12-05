@@ -560,98 +560,103 @@ func TestRenameIntentChainedAndConcurrentCleanup(t *testing.T) {
 }
 
 func TestPreIntentDstIncumbentRecoveryAndKeepNewerDstRace(t *testing.T) {
-	// 1. Uncompleted intent (CompletedGen == 0) fences pre-intent destination
-	// incumbent without a matching source .meta and preserves its .dat across
-	// RecoverySealed remounts.
-	dir1 := t.TempDir()
-	c1, err := NewWriteBackCache(dir1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := c1.PutWithBaseRevAndMode("/dst-only/inc", []byte("OLD_DST"), 7, PendingOverwrite, 1, 0o750, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c1.BeginRenameIntent("/empty-src", "/dst-only"); err != nil {
-		t.Fatal(err)
-	}
-	metaFile1 := c1.MetaFile("/dst-only/inc")
-	_ = os.Chmod(metaFile1, 0o400)
-	_ = os.Chmod(dir1, 0o555)
-	r1a, err := NewWriteBackCache(dir1)
-	if err != nil {
+	t.Run("permission-faults", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory permission faults")
+		}
+		// 1. Uncompleted intent (CompletedGen == 0) fences pre-intent destination
+		// incumbent without a matching source .meta and preserves its .dat across
+		// RecoverySealed remounts.
+		dir1 := t.TempDir()
+		c1, err := NewWriteBackCache(dir1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c1.PutWithBaseRevAndMode("/dst-only/inc", []byte("OLD_DST"), 7, PendingOverwrite, 1, 0o750, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c1.BeginRenameIntent("/empty-src", "/dst-only"); err != nil {
+			t.Fatal(err)
+		}
+		metaFile1 := c1.MetaFile("/dst-only/inc")
+		_ = os.Chmod(metaFile1, 0o400)
+		_ = os.Chmod(dir1, 0o555)
+		r1a, err := NewWriteBackCache(dir1)
+		if err != nil {
+			_ = os.Chmod(dir1, 0o755)
+			_ = os.Chmod(metaFile1, 0o600)
+			t.Fatal(err)
+		}
+		m1a, ok := r1a.GetMeta("/dst-only/inc")
+		if !ok || m1a.Kind != PendingConflict || !m1a.ModeOutcomeUnknown || !m1a.UncontainedFence {
+			_ = os.Chmod(dir1, 0o755)
+			_ = os.Chmod(metaFile1, 0o600)
+			t.Fatalf("expected uncompleted pre-intent destination fenced on remount 1, got %+v (ok=%v)", m1a, ok)
+		}
 		_ = os.Chmod(dir1, 0o755)
 		_ = os.Chmod(metaFile1, 0o600)
-		t.Fatal(err)
-	}
-	m1a, ok := r1a.GetMeta("/dst-only/inc")
-	if !ok || m1a.Kind != PendingConflict || !m1a.ModeOutcomeUnknown || !m1a.UncontainedFence {
-		_ = os.Chmod(dir1, 0o755)
-		_ = os.Chmod(metaFile1, 0o600)
-		t.Fatalf("expected uncompleted pre-intent destination fenced on remount 1, got %+v (ok=%v)", m1a, ok)
-	}
-	_ = os.Chmod(dir1, 0o755)
-	_ = os.Chmod(metaFile1, 0o600)
-	r1b, err := NewWriteBackCache(dir1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m1b, ok := r1b.GetMeta("/dst-only/inc")
-	if !ok || m1b.Kind != PendingConflict || !m1b.ModeOutcomeUnknown || m1b.WitnessOnly {
-		t.Fatalf("expected RecoverySealed remount 2 to keep destination fenced with payload, got %+v (ok=%v)", m1b, ok)
-	}
-	if gotDat, rerr := os.ReadFile(r1b.DatFile("/dst-only/inc")); rerr != nil || string(gotDat) != "OLD_DST" {
-		t.Fatalf("expected destination .dat preserved across RecoverySealed remount, got (%q,%v)", gotDat, rerr)
-	}
-	if intents, _ := filepath.Glob(filepath.Join(dir1, "*.intent")); len(intents) != 0 {
-		t.Fatalf("expected .intent cleaned up after fence persisted on remount 2, got %v", intents)
-	}
+		r1b, err := NewWriteBackCache(dir1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m1b, ok := r1b.GetMeta("/dst-only/inc")
+		if !ok || m1b.Kind != PendingConflict || !m1b.ModeOutcomeUnknown || m1b.WitnessOnly {
+			t.Fatalf("expected RecoverySealed remount 2 to keep destination fenced with payload, got %+v (ok=%v)", m1b, ok)
+		}
+		if gotDat, rerr := os.ReadFile(r1b.DatFile("/dst-only/inc")); rerr != nil || string(gotDat) != "OLD_DST" {
+			t.Fatalf("expected destination .dat preserved across RecoverySealed remount, got (%q,%v)", gotDat, rerr)
+		}
+		if intents, _ := filepath.Glob(filepath.Join(dir1, "*.intent")); len(intents) != 0 {
+			t.Fatalf("expected .intent cleaned up after fence persisted on remount 2, got %v", intents)
+		}
 
-	// 2. Completed intent (CompletedGen > 0) prunes dead non-unknown pre-intent
-	// destination incumbent without poisoning clean destination, retaining .intent
-	// while cache dir stays 0555.
-	dir2 := t.TempDir()
-	c2, err := NewWriteBackCache(dir2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := c2.Put("/dst-done/inc", []byte("DEAD_INC"), 8, PendingNew); err != nil {
-		t.Fatal(err)
-	}
-	incM2, _ := c2.GetMeta("/dst-done/inc")
-	ri2, err := c2.BeginRenameIntent("/clean-src", "/dst-done")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Chmod(dir2, 0o555)
-	if !c2.RemoveIfPutGeneration("/dst-done/inc", incM2.PutGen()) {
+		// 2. Completed intent (CompletedGen > 0) prunes dead non-unknown pre-intent
+		// destination incumbent without poisoning clean destination, retaining .intent
+		// while cache dir stays 0555.
+		dir2 := t.TempDir()
+		c2, err := NewWriteBackCache(dir2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c2.Put("/dst-done/inc", []byte("DEAD_INC"), 8, PendingNew); err != nil {
+			t.Fatal(err)
+		}
+		incM2, _ := c2.GetMeta("/dst-done/inc")
+		ri2, err := c2.BeginRenameIntent("/clean-src", "/dst-done")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(dir2, 0o555)
+		if !c2.RemoveIfPutGeneration("/dst-done/inc", incM2.PutGen()) {
+			_ = os.Chmod(dir2, 0o755)
+			t.Fatal("RemoveIfPutGeneration returned false")
+		}
+		ri2.Complete()
+		r2a, err := NewWriteBackCache(dir2)
+		if err != nil {
+			_ = os.Chmod(dir2, 0o755)
+			t.Fatal(err)
+		}
+		if m2a, still := r2a.GetMeta("/dst-done/inc"); still {
+			_ = os.Chmod(dir2, 0o755)
+			t.Fatalf("dead pre-intent incumbent resurrected in memory on 0555 remount: %+v", m2a)
+		}
+		if intents, _ := filepath.Glob(filepath.Join(dir2, "*.intent")); len(intents) != 1 {
+			_ = os.Chmod(dir2, 0o755)
+			t.Fatalf("expected .intent retained while 0555 blocks dead incumbent unlink, got %v", intents)
+		}
 		_ = os.Chmod(dir2, 0o755)
-		t.Fatal("RemoveIfPutGeneration returned false")
-	}
-	ri2.Complete()
-	r2a, err := NewWriteBackCache(dir2)
-	if err != nil {
-		_ = os.Chmod(dir2, 0o755)
-		t.Fatal(err)
-	}
-	if m2a, still := r2a.GetMeta("/dst-done/inc"); still {
-		_ = os.Chmod(dir2, 0o755)
-		t.Fatalf("dead pre-intent incumbent resurrected in memory on 0555 remount: %+v", m2a)
-	}
-	if intents, _ := filepath.Glob(filepath.Join(dir2, "*.intent")); len(intents) != 1 {
-		_ = os.Chmod(dir2, 0o755)
-		t.Fatalf("expected .intent retained while 0555 blocks dead incumbent unlink, got %v", intents)
-	}
-	_ = os.Chmod(dir2, 0o755)
-	r2b, err := NewWriteBackCache(dir2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m2b, still := r2b.GetMeta("/dst-done/inc"); still {
-		t.Fatalf("clean destination poisoned or dead incumbent left on writable remount: %+v", m2b)
-	}
-	if intents, _ := filepath.Glob(filepath.Join(dir2, "*.intent")); len(intents) != 0 {
-		t.Fatalf("expected .intent unlinked after writable remount pruned dead incumbent, got %v", intents)
-	}
+		r2b, err := NewWriteBackCache(dir2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m2b, still := r2b.GetMeta("/dst-done/inc"); still {
+			t.Fatalf("clean destination poisoned or dead incumbent left on writable remount: %+v", m2b)
+		}
+		if intents, _ := filepath.Glob(filepath.Join(dir2, "*.intent")); len(intents) != 0 {
+			t.Fatalf("expected .intent unlinked after writable remount pruned dead incumbent, got %v", intents)
+		}
+	})
 
 	// 3. keepNewerDst pre-arms pendingMetaRemovals before dropping c.mu so
 	// concurrent ListPendingMetas / ListPending never resurrects oldPath.

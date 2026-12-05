@@ -3604,10 +3604,24 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if w.handleFor(op.Path) == nil {
 				return fs.Result{}, fs.ErrNotFound
 			}
-			retargetedChildren := w.retarget(op.Path, op.Path2)
-			for _, oldChild := range retargetedChildren {
-				fUnlock := w.pathLocks.lock(oldChild)
+			var localWatchGen uint64
+			if w.wbCache != nil {
+				var endLocalWatch func()
+				localWatchGen, endLocalWatch = w.wbCache.BeginRenameWatch()
+				defer endLocalWatch()
+			}
+			for _, oldPath := range w.retarget(op.Path, op.Path2) {
+				fUnlock := w.pathLocks.lock(oldPath)
 				fUnlock()
+			}
+			// The never-landed writer may have staged at the old name after the
+			// pre-drain: its image moves with the handle.
+			if w.wbCache != nil {
+				if m, ok := w.wbCache.GetMeta(op.Path); ok && m != nil {
+					if w.migrateRenamedCacheEntry(m, op.Path2, localWatchGen) {
+						w.uploader.Submit(op.Path2)
+					}
+				}
 			}
 			return fs.Result{}, nil
 		}
@@ -3720,7 +3734,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		remoteRenamed := false
 		if w.wbCache != nil {
 			srcPrefix := strings.TrimSuffix(op.Path, "/") + "/"
-			if (srcStat != nil && srcStat.IsDir) || len(w.wbCache.ListByPrefix(srcPrefix)) > 0 || dstPreCachePutGen != 0 || len(dstPreCacheDescendants) > 0 {
+			if (srcStat != nil && srcStat.IsDir) || len(w.wbCache.ListByPrefix(srcPrefix)) > 0 || dstPreCachePutGen != 0 || len(dstPreCacheDescendants) > 0 ||
+				w.handleFor(op.Path) != nil || w.wbCache.HasMeta(op.Path) {
 				var ierr error
 				renameIntent, ierr = w.wbCache.BeginRenameIntent(op.Path, op.Path2)
 				if ierr != nil {
@@ -3843,9 +3858,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// record dies with its replaced incarnation.
 			w.queue.RenameTerminalFailure(op.Path, op.Path2, dstLandedSnaps)
 		}
-		retargetedChildren := w.retarget(op.Path, op.Path2)
-		for _, oldChild := range retargetedChildren {
-			fUnlock := w.pathLocks.lock(oldChild)
+		for _, oldPath := range w.retarget(op.Path, op.Path2) {
+			fUnlock := w.pathLocks.lock(oldPath)
 			fUnlock()
 		}
 		// The object moved: the source's obligation follows the name — a prune of
@@ -3891,40 +3905,19 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// loop runs is carried over too instead of stranding its marker on the
 			// dead source name.
 			dstLossPrefix := strings.TrimSuffix(op.Path2, "/") + "/"
+			// An image staged at the exact old name while the RPC was in flight
+			// (an open writer flushing between the pre-drain and the handle move)
+			// follows the retargeted handle like any descendant.
+			entries := w.wbCache.ListByPrefix(prefix)
+			if m, ok := w.wbCache.GetMeta(op.Path); ok && m != nil {
+				entries = append(entries, m)
+			}
 			var submitTargets []string
-			for _, entry := range w.wbCache.ListByPrefix(prefix) {
+			for _, entry := range entries {
 				target := op.Path2 + strings.TrimPrefix(entry.Path, op.Path)
-				cUnlock, _ := w.lockChmodTargetPair(context.Background(), entry.Path, target)
-				if cUnlock == nil {
-					cUnlock = w.lockRenamePaths(entry.Path, target)
+				if w.migrateRenamedCacheEntry(entry, target, renameWatchGen) {
+					submitTargets = append(submitTargets, target)
 				}
-				oldGen := entry.PutGen()
-				var prevDstGen uint64
-				if prevDst, ok := w.wbCache.GetMeta(target); ok && prevDst != nil && prevDst.PutGen() > oldGen {
-					prevDstGen = prevDst.PutGen()
-				}
-				moved := w.wbCache.RenamePendingDescendant(entry.Path, target, renameWatchGen)
-				if moved {
-					if dstMeta, ok := w.wbCache.GetMeta(target); ok && dstMeta != nil {
-						newPutGen := dstMeta.PutGen()
-						w.rebindMovedCacheGen(target, oldGen, newPutGen)
-						if prevDstGen != 0 && prevDstGen != newPutGen {
-							w.rebindMovedCacheGen(target, prevDstGen, newPutGen)
-						}
-					}
-					if w.opts.Staging != nil {
-						_ = w.opts.Staging.Shadow.Rename(entry.Path, target)
-					}
-				} else if srcMeta, ok := w.wbCache.GetMeta(entry.Path); ok && srcMeta != nil {
-					w.recordTransferFailure(target, fmt.Errorf("writeback: a newer cached image already sits at %s; preserved source entry at %s", target, entry.Path))
-				}
-				if w.uploader != nil && !w.hasUnclosedStagedCacheOwner(target) {
-					if dstMeta, ok := w.wbCache.GetMeta(target); ok && dstMeta != nil &&
-						dstMeta.Kind != staging.PendingConflict && !dstMeta.ModeOutcomeUnknown {
-						submitTargets = append(submitTargets, target)
-					}
-				}
-				cUnlock()
 			}
 			w.wbCache.RekeyViewLossPrefix(prefix, dstLossPrefix)
 			renameIntent.Complete()
@@ -5181,10 +5174,18 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 			var landErr error
 			defer func() {
 				if landErr != nil && h.w.wbCache != nil {
-					if _, ok := h.w.wbCache.GetMeta(uploadPath); ok {
+					// A rename may have moved the handle and its staged image while
+					// the upload ran: restore the obligation at the current name.
+					h.mu.Lock()
+					curPath, curUnlinked := h.path, h.unlinked
+					h.mu.Unlock()
+					if curPath == "" {
+						curPath = uploadPath
+					}
+					if _, ok := h.w.wbCache.GetMeta(curPath); ok && !curUnlinked {
 						submit := false
 						h.mu.Lock()
-						if h.path == uploadPath && !h.unlinked {
+						if h.path == curPath && !h.unlinked {
 							if !h.closed && !h.releasing {
 								h.stagedToCache = true
 							} else {
@@ -5193,7 +5194,7 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 						}
 						h.mu.Unlock()
 						if submit && h.w.uploader != nil {
-							h.w.uploader.Submit(uploadPath)
+							h.w.uploader.Submit(curPath)
 						}
 					}
 				}
@@ -5296,16 +5297,43 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 		if err != nil {
 			return err
 		}
-		if !h.w.waitPathCommitCtx(ctx, uploadPath) {
+		return h.waitDrainCommit(ctx, uploadPath)
+	}
+}
+
+// waitDrainCommit waits out the queue at the handle's current name and reports
+// a terminal failure there: "finished" includes a terminal failure, and
+// reporting success would certify an image that never landed. A rename during
+// the wait moves the obligation to the new name; an unlinked handle no longer
+// owns the entry or failure at its old name.
+func (h *bufferingHandle) waitDrainCommit(ctx context.Context, fallbackPath string) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		h.mu.Lock()
+		path, unlinked := h.path, h.unlinked
+		h.mu.Unlock()
+		if unlinked {
+			return nil
+		}
+		if path == "" {
+			path = fallbackPath
+		}
+		if !h.w.waitPathCommitCtx(ctx, path) {
 			return fs.StatusErrorOf(gofuse.Status(syscall.EAGAIN))
 		}
-		// The queue finished the path, but "finished" includes a terminal
-		// failure: reporting success here would certify a file whose image never
-		// landed.
-		if ferr := h.w.pathTerminalFailure(uploadPath); ferr != nil {
-			return ferr
+		failure := h.w.pathTerminalFailure(path)
+		h.mu.Lock()
+		same := h.path == path || h.path == ""
+		unlinked = h.unlinked
+		h.mu.Unlock()
+		if unlinked {
+			return nil
 		}
-		return nil
+		if same {
+			return failure
+		}
 	}
 }
 
@@ -8862,7 +8890,8 @@ func (w *Writeback) applyDeferredRetargets(handles []*bufferingHandle) {
 // retarget moves live handles onto the renamed path (renames fh.Path and
 // retargets its streamer), including handles nested under a renamed
 // directory, and re-keys the per-path writer index. It returns the sorted
-// unique old paths of non-unlinked descendant handles whose path changed.
+// unique old paths (oldPath itself and descendants) of non-unlinked handles
+// whose path changed, so callers can drain stagings still in flight there.
 func (w *Writeback) retarget(oldPath, newPath string) []string {
 	prefix := strings.TrimSuffix(oldPath, "/") + "/"
 	// The WHOLE move — identity rewrite and slot migration — runs under
@@ -8904,7 +8933,7 @@ func (w *Writeback) retarget(oldPath, newPath string) []string {
 				h.mu.Unlock()
 				return true
 			}
-			if strings.HasPrefix(slotOld, prefix) {
+			if slotOld == oldPath || strings.HasPrefix(slotOld, prefix) {
 				if retargetedChildSet == nil {
 					retargetedChildSet = make(map[string]struct{})
 				}

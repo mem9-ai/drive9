@@ -117,6 +117,11 @@ func TestDrainFlushRetargetedUploadPathAndPreIntentDstOnly(t *testing.T) {
 		t.Fatalf("DrainFlush did not settle retargeted uploadPath /df-dst/f: node=%+v ok=%v", node, ok)
 	}
 
+	if os.Geteuid() == 0 {
+		// Root bypasses the 0555 cache-directory fault below.
+		return
+	}
+
 	// 2. File rename over a destination with a pre-intent wbCache entry records
 	// a RenameIntent even when the source has no cached descendants.
 	backend.Seed("/fsrc", []byte("SRC_CLEAN"))
