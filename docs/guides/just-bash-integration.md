@@ -13,21 +13,31 @@ requires Node.js >=20.19; the core SDK retains its existing Node.js support.
 
 ## Run the example
 
-Start a local Drive9 server or use a provisioned tenant, then:
+Use Node.js 20.19 or later. With the
+[Drive9 CLI installed](https://drive9.ai/), run `drive9 create` if you do not
+already have a workspace. This provisions a workspace and saves its credentials
+to `~/.drive9/config`, which the SDK reads automatically. No local server or
+FUSE mount is needed for this HTTP adapter.
+
+From a checkout of this repository, run:
 
 ```bash
 cd clients/drive9-js
 npm install
-export DRIVE9_SERVER=http://127.0.0.1:9009
-export DRIVE9_API_KEY='<provisioned tenant token>'
 npm run example:just-bash -- --cleanup
 ```
 
-The example also accepts the SDK's usual `~/.drive9/config` configuration.
+For an existing server, set `DRIVE9_SERVER` and `DRIVE9_API_KEY` in the trusted
+host environment instead. Those values override the SDK's config file.
 It creates a unique `/just-bash-example-<uuid>/` directory, demonstrates
 redirects, append, pipes, grep, copy, rename and relative symlinks, and reconnects
 with a fresh runtime to check persistence. A scratch file under `/tmp` does not
 survive that fresh runtime. Omit `--cleanup` to inspect the persisted files.
+
+To expose the same filesystem through AI SDK tools, use the
+[bash-tool integration](bash-tool-integration.md). That guide also describes
+moving project files to a managed TiDB Cloud Filesystem; the services use
+different endpoints and credentials.
 
 Expected output includes:
 
