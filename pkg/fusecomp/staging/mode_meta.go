@@ -24,6 +24,7 @@ func pendingTerminalError(meta *WriteBackMeta) error {
 func (m *WriteBackMeta) RestagedOverConflict() bool {
 	return m != nil && m.restagedOverConflict
 }
+
 // IsTerminal reports whether m is fenced as a conflict or unknown mode outcome.
 func (m *WriteBackMeta) IsTerminal() bool {
 	return m != nil && (m.ModeOutcomeUnknown || m.Kind == PendingConflict)

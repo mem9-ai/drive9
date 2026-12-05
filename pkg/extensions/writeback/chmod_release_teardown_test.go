@@ -40,8 +40,8 @@ func (th *trackingInnerHandle) Write(_ context.Context, _ int64, data []byte) er
 	return nil
 }
 
-func (th *trackingInnerHandle) Flush(context.Context) error  { return nil }
-func (th *trackingInnerHandle) Sync(context.Context) error   { return nil }
+func (th *trackingInnerHandle) Flush(context.Context) error { return nil }
+func (th *trackingInnerHandle) Sync(context.Context) error  { return nil }
 func (th *trackingInnerHandle) Release(context.Context) error {
 	th.released.Store(true)
 	return nil

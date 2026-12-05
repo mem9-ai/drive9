@@ -172,8 +172,8 @@ type WriteBackMeta struct {
 	ModeOutcomeUnknown   bool `json:"mode_outcome_unknown,omitempty"`
 	UncontainedFence     bool `json:"uncontained_fence,omitempty"`
 	restagedOverConflict bool
-	SnapshotID         string `json:"-"`
-	ParentSnapshotID   string `json:"-"`
+	SnapshotID           string `json:"-"`
+	ParentSnapshotID     string `json:"-"`
 	// SupersedesPendingGen records the pending-index generation this image
 	// composed over at staging time (0 = unknown/legacy). A later landing of
 	// this entry may retire failure state whose pending generation is at or
@@ -1595,20 +1595,21 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 				if curOld := c.metas[oldPath]; curOld != nil && curOld.Generation > rmGen {
 					rmGen = curOld.Generation
 				}
+				if rmGen == 0 {
+					rmGen = c.nextGen.Add(1)
+				}
 				c.deleteMetaLocked(oldPath)
 				c.deleteDataLocked(oldPath)
+				if rmGen > c.pendingMetaRemovals[oldPath] {
+					c.pendingMetaRemovals[oldPath] = rmGen
+				}
 				c.mu.Unlock()
 				rmOldErr := os.Remove(oldMeta)
 				_ = os.Remove(c.DatFile(oldPath))
-				if rmOldErr != nil && !errors.Is(rmOldErr, os.ErrNotExist) {
+				if rmOldErr == nil || errors.Is(rmOldErr, os.ErrNotExist) {
 					c.mu.Lock()
-					if _, exists := c.metas[oldPath]; !exists {
-						if rmGen == 0 {
-							rmGen = c.nextGen.Add(1)
-						}
-						if rmGen > c.pendingMetaRemovals[oldPath] {
-							c.pendingMetaRemovals[oldPath] = rmGen
-						}
+					if _, exists := c.metas[oldPath]; !exists && c.pendingMetaRemovals[oldPath] == rmGen {
+						delete(c.pendingMetaRemovals, oldPath)
 					}
 					c.mu.Unlock()
 				}

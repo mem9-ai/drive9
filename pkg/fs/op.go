@@ -283,9 +283,9 @@ type Op struct {
 	// backend instead of answering from DirCache when a local pending image
 	// retired concurrently during an earlier stat.
 	BypassNamespaceCache bool
-	Path2        string    // destination path (rename/link/copy_file_range)
-	Data         []byte    // write payload or xattr value
-	Mtime        time.Time // setattr modification time
+	Path2                string    // destination path (rename/link/copy_file_range)
+	Data                 []byte    // write payload or xattr value
+	Mtime                time.Time // setattr modification time
 	// Setattr owner change (v1 chown): pointer semantics — nil/absent
 	// means "do not change"; &^uint32(0) is the kernel's preserve sentinel,
 	// normalized away by the facade before dispatch.

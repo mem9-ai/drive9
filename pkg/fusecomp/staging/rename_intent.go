@@ -13,13 +13,14 @@ import (
 )
 
 type renameIntentRecord struct {
-	ID           uint64 `json:"id"`
-	SrcPrefix    string `json:"src_prefix"`
-	DstPrefix    string `json:"dst_prefix"`
-	IntentGen    uint64 `json:"intent_gen"`
-	CompletedGen uint64 `json:"completed_gen,omitempty"`
-	MetaLoss     bool   `json:"meta_loss,omitempty"`
-	Aborted      bool   `json:"aborted,omitempty"`
+	ID             uint64 `json:"id"`
+	SrcPrefix      string `json:"src_prefix"`
+	DstPrefix      string `json:"dst_prefix"`
+	IntentGen      uint64 `json:"intent_gen"`
+	CompletedGen   uint64 `json:"completed_gen,omitempty"`
+	RecoverySealed bool   `json:"recovery_sealed,omitempty"`
+	MetaLoss       bool   `json:"meta_loss,omitempty"`
+	Aborted        bool   `json:"aborted,omitempty"`
 }
 
 // RenameIntent is a durable pre-rename journal marker written before a remote
@@ -345,6 +346,28 @@ func (c *WriteBackCache) flushPendingMetaRemovals() error {
 	return joined
 }
 
+func mapIntentSrcToDst(p string, rec renameIntentRecord) (string, bool) {
+	srcExact := strings.TrimSuffix(rec.SrcPrefix, "/")
+	if p == srcExact {
+		return strings.TrimSuffix(rec.DstPrefix, "/"), true
+	}
+	if strings.HasPrefix(p, rec.SrcPrefix) {
+		return rec.DstPrefix + strings.TrimPrefix(p, rec.SrcPrefix), true
+	}
+	return "", false
+}
+
+func mapIntentDstToSrc(p string, rec renameIntentRecord) (string, bool) {
+	dstExact := strings.TrimSuffix(rec.DstPrefix, "/")
+	if p == dstExact {
+		return strings.TrimSuffix(rec.SrcPrefix, "/"), true
+	}
+	if strings.HasPrefix(p, rec.DstPrefix) {
+		return rec.SrcPrefix + strings.TrimPrefix(p, rec.DstPrefix), true
+	}
+	return "", false
+}
+
 func (c *WriteBackCache) hasIncompleteIntentLocked(rec renameIntentRecord) bool {
 	if rec.Aborted {
 		return false
@@ -361,14 +384,23 @@ func (c *WriteBackCache) hasIncompleteIntentLocked(rec renameIntentRecord) bool 
 			return true
 		}
 	}
+	for p, dstMeta := range c.metas {
+		if _, ok := mapIntentDstToSrc(p, rec); !ok || dstMeta == nil {
+			continue
+		}
+		if rec.IntentGen == 0 || dstMeta.PutGen() > rec.IntentGen || dstMeta.IsTerminal() {
+			continue
+		}
+		return true
+	}
 	for p, srcMeta := range c.metas {
-		if !strings.HasPrefix(p, rec.SrcPrefix) || srcMeta == nil {
+		newPath, ok := mapIntentSrcToDst(p, rec)
+		if !ok || srcMeta == nil {
 			continue
 		}
 		if rec.CompletedGen != 0 && srcMeta.PutGen() > rec.CompletedGen {
 			continue
 		}
-		newPath := rec.DstPrefix + strings.TrimPrefix(p, rec.SrcPrefix)
 		dstMeta := c.metas[newPath]
 		if srcMeta.IsTerminal() && dstMeta != nil && dstMeta.IsTerminal() {
 			continue
@@ -484,21 +516,32 @@ func (c *WriteBackCache) recoverRenameIntents(entries []os.DirEntry, unreadableO
 	if len(active) == 0 {
 		return
 	}
+	sort.Slice(active, func(i, j int) bool {
+		if active[i].rec.IntentGen != active[j].rec.IntentGen {
+			return active[i].rec.IntentGen < active[j].rec.IntentGen
+		}
+		if active[i].rec.ID != active[j].rec.ID {
+			return active[i].rec.ID < active[j].rec.ID
+		}
+		return active[i].path < active[j].path
+	})
 	for _, ai := range active {
 		if !ai.keepOnDisk {
 			continue
 		}
 		c.recordLostPrefixLocked(ai.rec.SrcPrefix)
 		c.recordLostPrefixLocked(ai.rec.DstPrefix)
-		var dstPaths []string
+		var scopedPaths []string
 		for p := range c.metas {
-			if strings.HasPrefix(p, ai.rec.DstPrefix) {
-				dstPaths = append(dstPaths, p)
+			_, inSrc := mapIntentSrcToDst(p, ai.rec)
+			_, inDst := mapIntentDstToSrc(p, ai.rec)
+			if inSrc || inDst {
+				scopedPaths = append(scopedPaths, p)
 			}
 		}
-		sort.Strings(dstPaths)
-		for _, dstPath := range dstPaths {
-			c.fenceCachedEntryLocked(dstPath, true, true, 0)
+		sort.Strings(scopedPaths)
+		for _, sp := range scopedPaths {
+			c.fenceCachedEntryLocked(sp, true, true, 0)
 		}
 	}
 	effGen := make(map[string]uint64, len(c.metas))
@@ -507,13 +550,51 @@ func (c *WriteBackCache) recoverRenameIntents(entries []os.DirEntry, unreadableO
 			effGen[p] = sm.PutGen()
 		}
 	}
+	for idx := range active {
+		if active[idx].keepOnDisk {
+			continue
+		}
+		rec := active[idx].rec
+		if rec.IntentGen == 0 {
+			continue
+		}
+		remoteConfirmed := rec.CompletedGen > 0 && !rec.RecoverySealed
+		var preDstPaths []string
+		for p, dstMeta := range c.metas {
+			if _, ok := mapIntentDstToSrc(p, rec); !ok || dstMeta == nil || dstMeta.PutGen() > rec.IntentGen {
+				continue
+			}
+			preDstPaths = append(preDstPaths, p)
+		}
+		sort.Strings(preDstPaths)
+		for _, p := range preDstPaths {
+			dstMeta := c.metas[p]
+			if dstMeta == nil {
+				continue
+			}
+			hasMappedSrc := false
+			if srcPath, ok := mapIntentDstToSrc(p, rec); ok {
+				if sm := c.metas[srcPath]; sm != nil && (rec.CompletedGen == 0 || sm.PutGen() <= rec.CompletedGen) {
+					hasMappedSrc = true
+				}
+			}
+			if remoteConfirmed && !hasMappedSrc && !dstMeta.ModeOutcomeUnknown {
+				c.pruneEntryLocked(p, true)
+				delete(effGen, p)
+				continue
+			}
+			if !c.fenceCachedEntryLocked(p, true, dstMeta.ModeOutcomeUnknown || dstMeta.HasLiveMode(), 0) {
+				active[idx].hasUnpersisted = true
+			}
+		}
+	}
 	for pass := 0; pass <= len(active); pass++ {
 		progressed := false
 		for idx := range active {
 			rec := active[idx].rec
 			var srcPaths []string
 			for p, sm := range c.metas {
-				if !strings.HasPrefix(p, rec.SrcPrefix) || sm == nil {
+				if _, ok := mapIntentSrcToDst(p, rec); !ok || sm == nil {
 					continue
 				}
 				eg, ok := effGen[p]
@@ -538,7 +619,7 @@ func (c *WriteBackCache) recoverRenameIntents(entries []os.DirEntry, unreadableO
 				if rec.CompletedGen == 0 && rec.IntentGen != 0 && rec.IntentGen < propEff {
 					propEff = rec.IntentGen
 				}
-				newPath := rec.DstPrefix + strings.TrimPrefix(oldPath, rec.SrcPrefix)
+				newPath, _ := mapIntentSrcToDst(oldPath, rec)
 				dstMeta := c.metas[newPath]
 				wantSrcUnknown := srcMeta.ModeOutcomeUnknown || srcMeta.HasLiveMode()
 				srcSup := srcMeta.SupersedesPendingGen
@@ -614,6 +695,7 @@ func (c *WriteBackCache) recoverRenameIntents(entries []os.DirEntry, unreadableO
 		}
 		if rec.CompletedGen == 0 {
 			rec.CompletedGen = c.nextGen.Add(1)
+			rec.RecoverySealed = true
 			if raw, merr := json.Marshal(rec); merr == nil {
 				_ = persistRawInPlace(ai.path, raw)
 			}

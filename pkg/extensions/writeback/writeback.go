@@ -3605,10 +3605,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				return fs.Result{}, fs.ErrNotFound
 			}
 			retargetedChildren := w.retarget(op.Path, op.Path2)
-		for _, oldChild := range retargetedChildren {
-			fUnlock := w.pathLocks.lock(oldChild)
-			fUnlock()
-		}
+			for _, oldChild := range retargetedChildren {
+				fUnlock := w.pathLocks.lock(oldChild)
+				fUnlock()
+			}
 			return fs.Result{}, nil
 		}
 		// The commit-stamp obligation window opens here and closes when the
@@ -3720,7 +3720,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		remoteRenamed := false
 		if w.wbCache != nil {
 			srcPrefix := strings.TrimSuffix(op.Path, "/") + "/"
-			if (srcStat != nil && srcStat.IsDir) || len(w.wbCache.ListByPrefix(srcPrefix)) > 0 {
+			if (srcStat != nil && srcStat.IsDir) || len(w.wbCache.ListByPrefix(srcPrefix)) > 0 || dstPreCachePutGen != 0 || len(dstPreCacheDescendants) > 0 {
 				var ierr error
 				renameIntent, ierr = w.wbCache.BeginRenameIntent(op.Path, op.Path2)
 				if ierr != nil {
@@ -5206,6 +5206,15 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 				close(myFlight.done)
 			}()
 			meta, uploadErr := h.settleSyncCacheUpload(ctx, uploadPath, 0, 0, false, unlockFlush)
+			if uploadErr == nil && meta == nil {
+				h.mu.Lock()
+				curPath, curUnlinked := h.path, h.unlinked
+				h.mu.Unlock()
+				if !curUnlinked && curPath != "" && curPath != uploadPath {
+					uploadPath = curPath
+					meta, uploadErr = h.settleSyncCacheUpload(ctx, uploadPath, 0, 0, false, nil)
+				}
+			}
 			if uploadErr != nil {
 				landErr = uploadErr
 				return uploadErr
@@ -5233,18 +5242,37 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 					useCache = false
 					retainBuffer = true
 				} else if stageErr != nil {
-					if _, stillOK := h.w.wbCache.GetMeta(uploadPath); stillOK {
-						h.mu.Lock()
-						if h.path == uploadPath && !h.unlinked && !h.closed && !h.releasing {
-							h.stagedToCache = true
+					h.mu.Lock()
+					curPath, curUnlinked, curClosed, curReleasing := h.path, h.unlinked, h.closed, h.releasing
+					h.mu.Unlock()
+					if curPath == "" {
+						curPath = uploadPath
+					}
+					if !curUnlinked && !curClosed && !curReleasing {
+						if _, stillOK := h.w.wbCache.GetMeta(curPath); stillOK {
+							h.mu.Lock()
+							if h.path == curPath && !h.unlinked && !h.closed && !h.releasing {
+								h.stagedToCache = true
+							}
+							h.mu.Unlock()
 						}
-						h.mu.Unlock()
 					}
 					unlockFlush()
 					return stageErr
-				}
-				if snapshot != nil {
+				} else if snapshot == nil {
+					h.mu.Lock()
+					unlinkedOrClosed := h.unlinked || h.closed
+					if h.path != "" {
+						uploadPath = h.path
+					}
+					h.mu.Unlock()
+					if unlinkedOrClosed {
+						unlockFlush()
+						return nil
+					}
+				} else {
 					uploadGen = snapshot.wgen
+					uploadPath = snapshot.path
 				}
 			}
 			if useCache {
@@ -6074,6 +6102,16 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 			}
 			snapshot, err := h.stageToWriteCache(ctx, stageFullDurable)
 			if errors.Is(err, errWriteCacheBypass) {
+				if !dirty && (truncPending || emptyCreate) {
+					if err := h.ensureBuffer(ctx); err != nil {
+						return err
+					}
+					h.mu.Lock()
+					if !h.unlinked && !h.closed && h.buf != nil && !h.landed {
+						h.dirty = true
+					}
+					h.mu.Unlock()
+				}
 				if h.w.queue != nil && h.w.opts.Staging != nil {
 					if err := h.stageAndEnqueueOpt(ctx, true, false, false); err != nil {
 						return err
@@ -11476,26 +11514,20 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		if needRevProbe && w.opts.Client != nil {
 			if rst, rerr := w.opts.Client.StatCtx(ctx, w.remotePath(stagePath)); rerr == nil && rst != nil && rst.Revision > 0 {
 				h.mu.Lock()
-				if h.baseRev <= 0 {
+				if h.path == stagePath && !h.unlinked && !h.closed && h.baseRev <= 0 {
 					h.baseRev = rst.Revision
 				}
 				h.mu.Unlock()
 			}
 		}
-		if st != nil && st.Pending != nil {
-			if lmeta, lok := st.Pending.GetMeta(stagePath); lok && lmeta != nil && lmeta.ModeOutcomeUnknown {
-				unlock()
-				return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, stagePath, errors.Join(staging.ErrPendingConflict, staging.ErrModeUpdateOutcomeUnknown))
-			}
+		if unknownErr := w.modeOutcomeUnknownError(stagePath); unknownErr != nil {
+			unlock()
+			return unknownErr
 		}
 		pendingModeMeta, pendingModeSource := w.pendingMetaTrack(stagePath)
 		var cacheMeta *staging.WriteBackMeta
 		if w.wbCache != nil {
 			if meta, ok := w.wbCache.GetMeta(stagePath); ok && meta != nil {
-				if meta.ModeOutcomeUnknown {
-					unlock()
-					return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, stagePath, errors.Join(staging.ErrPendingConflict, staging.ErrModeUpdateOutcomeUnknown))
-				}
 				cacheMeta = meta
 			}
 		}
@@ -11509,6 +11541,12 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 			h.mu.Unlock()
 			unlock()
 			return nil
+		}
+		if !h.unlinked && h.path != stagePath {
+			h.mu.Unlock()
+			unlock()
+			quotaAttempt--
+			continue
 		}
 		if h.unlinked {
 			h.dirty = false
@@ -12119,6 +12157,9 @@ func (h *bufferingHandle) commitPatched(ctx context.Context) (pm postCommitModeS
 	if !applicable {
 		return postCommitModeSnap{}, false, nil
 	}
+	if unknownErr := h.w.modeOutcomeUnknownError(patchPath); unknownErr != nil {
+		return postCommitModeSnap{}, true, unknownErr
+	}
 	// Only PendingChmod (whose payload bytes already landed remotely) may ride
 	// the partial-patch path: any unlanded payload (PendingNew/PendingOverwrite)
 	// or terminal fence (PendingConflict/ModeOutcomeUnknown) must fall back to
@@ -12317,6 +12358,7 @@ func (h *bufferingHandle) finishStreaming(ctx context.Context) error {
 }
 
 type writeCacheSnapshot struct {
+	path string
 	wgen uint64
 	size int64
 }
@@ -12504,6 +12546,9 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 		// create-only path must see the state the publish callbacks would have set.
 		isNew = h.isNew
 		if h.buf == nil {
+			// Real FUSE O_TRUNC dispatches a separate SETATTR(size=0) that
+			// materializes h.buf; component-only direct O_TRUNC without SETATTR
+			// or fchmod defers upload to Release.
 			if !h.isNew && (!h.hasPendingMode || !h.trunc || h.landed) {
 				h.mu.Unlock()
 				return nil, nil
@@ -12537,7 +12582,7 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 			return nil, err
 		}
 		image = h.buf.Bytes()
-		snapshot = &writeCacheSnapshot{wgen: h.wgen, size: size}
+		snapshot = &writeCacheSnapshot{path: path, wgen: h.wgen, size: size}
 		baseRev = h.baseRev
 		mode, hasMode = h.stagingModeLocked(pendingMeta, pendingTrack)
 		modeSeq = h.modeSeq
