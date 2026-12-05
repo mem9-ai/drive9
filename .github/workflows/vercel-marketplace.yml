@@ -1,0 +1,20 @@
+name: Vercel Marketplace provider
+on:
+  pull_request:
+    paths:
+      - integrations/vercel/**
+      - .github/workflows/vercel-marketplace.yml
+permissions:
+  contents: read
+jobs:
+  provider:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - working-directory: integrations/vercel
+        run: |
+          python -m pip install -r requirements.txt
+          python -m unittest discover -v
