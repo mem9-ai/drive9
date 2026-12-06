@@ -46,15 +46,47 @@ class PackageTest(unittest.TestCase):
                 self.assertEqual(config["cwd"], "${PLUGIN_ROOT}")
                 self.assertEqual(archive.read("bin/drive9"), binary.read_bytes())
                 self.assertTrue(archive.getinfo("bin/drive9").external_attr >> 16 & 0o111)
-            build(output, endpoint="https://filesystem.example/mcp", client_id="pilot", scope="files")
+            build(output, endpoint="https://filesystem.example:8443/mcp", client_id=" pilot ID ", scope="files")
             with ZipFile(output) as archive:
                 self.assertEqual(set(archive.namelist()), {"plugin.json", "mcp.json", "assets/icon.png", "skills/drive9/SKILL.md"})
                 config = json.loads(archive.read("mcp.json"))["mcpServers"]["drive9"]
                 self.assertEqual(config["type"], "streamable-http")
-                self.assertEqual(config["extensions"]["com.openai"]["auth"]["client"]["clientId"], "pilot")
+                self.assertEqual(config["extensions"]["com.openai"]["auth"]["client"]["clientId"], " pilot ID ")
                 self.assertIn(b"authorization screen", archive.read("skills/drive9/SKILL.md"))
                 self.assertEqual(config["extensions"]["com.openai"]["auth"]["baseScopes"], ["files"])
                 self.assertNotIn("command", config)
+
+    def test_windows_executable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "drive9.EXE"
+            binary.write_bytes(b"windows fixture")
+            output = root / "plugin.zip"
+            build(output, binary=binary)
+            with ZipFile(output) as archive:
+                server = json.loads(archive.read("mcp.json"))["mcpServers"]["drive9"]
+                self.assertEqual(server["command"], "./bin/drive9.exe")
+                self.assertEqual(archive.read("bin/drive9.exe"), binary.read_bytes())
+
+    def test_invalid_desktop_configuration_preserves_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "drive9"
+            binary.write_bytes(b"executable")
+            output = root / "plugin.zip"
+            output.write_bytes(b"previous")
+            cases = [
+                {}, {"binary": root / "missing"}, {"binary": root},
+                {"binary": output}, {"binary": binary, "client_id": "pilot"},
+                {"binary": binary, "scope": "files"},
+                {"binary": binary, "endpoint": "https://fs.example/mcp",
+                 "client_id": "pilot", "scope": "files"},
+            ]
+            for args in cases:
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    build(output, **args)
+                self.assertEqual(output.read_bytes(), b"previous")
+                self.assertEqual(binary.read_bytes(), b"executable")
 
     def test_incomplete_configuration_preserves_existing_archive(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -68,8 +100,17 @@ class PackageTest(unittest.TestCase):
                 ("https://filesystem.example/mcp", "pilot", ""),
                 ("https://filesystem.example/mcp", "pilot", "two scopes"),
             ]
+            endpoint = "https://filesystem.example/mcp"
+            for suffix in ("?", "#", "\x00", "\x1f", "\x7f", " "):
+                invalid.append((endpoint + suffix, "pilot", "files"))
+            for port in ("abc", "99999", "0", ""):
+                invalid.append((f"https://filesystem.example:{port}/mcp", "pilot", "files"))
+            for client in ("   ", "pilot\tid", "pilot\nid", "pilot\x00", "pilot\x7f"):
+                invalid.append((endpoint, client, "files"))
+            for scope in ('a"b', "a\\b", "a\x00"):
+                invalid.append((endpoint, "pilot", scope))
             for url, client, scope in invalid:
-                with self.subTest(url=url, scope=scope), self.assertRaises(ValueError):
+                with self.subTest(url=url, client=client, scope=scope), self.assertRaises(ValueError):
                     build(output, endpoint=url, client_id=client, scope=scope)
                 self.assertEqual(output.read_bytes(), b"previous")
 

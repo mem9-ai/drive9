@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -21,13 +22,16 @@ def build(output, *, binary=None, endpoint=None, client_id=None, scope=None):
         url = urlsplit(endpoint)
         if (
             url.scheme != "https" or not url.hostname or url.username is not None
-            or url.password is not None or url.query or url.fragment
-            or any(char.isspace() for char in endpoint)
+            or url.port == 0 or url.netloc.endswith(":")
+            or any(c in endpoint for c in ("?", "#", "\\"))
+            or not endpoint.isprintable() or any(c.isspace() for c in endpoint)
         ):
             raise ValueError("provide an HTTPS MCP URL without credentials, query, or fragment")
-        if not client_id or not client_id.strip() or binary is not None:
+        # Client IDs are opaque. RFC 6749 allows ASCII spaces in a registered ID.
+        if not re.fullmatch(r"[ -~]+", client_id or "") or not client_id.strip() or binary is not None:
             raise ValueError("the hosted package requires a public client ID and no binary")
-        if not scope or len(scope.split()) != 1 or scope.strip() != scope:
+        # RFC 6749 scope-token is visible ASCII excluding double quote and backslash.
+        if not re.fullmatch(r"[!#-\x5b\x5d-~]+", scope or ""):
             raise ValueError("provide the registered OAuth scope")
         config["mcpServers"]["drive9"] = {
             "type": "streamable-http",
