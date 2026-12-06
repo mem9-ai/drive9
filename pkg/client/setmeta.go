@@ -48,6 +48,9 @@ func (c *Client) SetMetadataCtx(ctx context.Context, path string, opts SetMetada
 	if c.view.LayerID != "" && opts.Description != nil {
 		return viewprotocol.ErrUnsupportedInLayerView
 	}
+	if opts.ExpectedRevision < 0 {
+		return fmt.Errorf("setmeta: expected revision must be positive")
+	}
 	if err := validateTags(opts.Tags); err != nil {
 		return err
 	}

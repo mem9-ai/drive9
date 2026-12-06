@@ -13,6 +13,8 @@ import (
 	"github.com/mem9-ai/drive9/pkg/pathutil"
 )
 
+const maxSanitizedErrorBytes = 4096
+
 type endpointProvider interface {
 	backendEndpoints() []string
 }
@@ -131,14 +133,23 @@ func (s *Server) sanitizeBackendError(err error) string {
 	}
 	msg := unwrapTransportErrorText(err)
 	msg = redactInlineHTTPURLs(msg)
+	// Strip scoped --root paths BEFORE endpoint-token replacement so a --root
+	// containing the backend hostname (e.g. /files.example.test/private/) still
+	// matches intact and reduces cleanly to '/...'.
+	msg = s.redactRootPrefix(msg)
 	if ep, ok := s.backend.(endpointProvider); ok {
 		for _, tok := range ep.backendEndpoints() {
 			if tok != "" {
-				msg = strings.ReplaceAll(msg, tok, "[redacted]")
+				msg = redactEndpointToken(msg, tok)
 			}
 		}
 	}
-	return s.redactRootPrefix(msg)
+	return truncateUTF8Bytes(msg, maxSanitizedErrorBytes)
+}
+
+func hasNilCertHostnameError(err error) bool {
+	var hostCheck x509.HostnameError
+	return errors.As(err, &hostCheck) && hostCheck.Certificate == nil
 }
 
 func unwrapTransportErrorText(err error) string {
@@ -152,15 +163,22 @@ func unwrapTransportErrorText(err error) string {
 		if urlErr.Err != nil {
 			inner = unwrapTransportErrorText(urlErr.Err)
 		}
-		if err == urlErr {
-			return inner
-		}
-		// Safely format outer wrapper without panicking if an inner HostnameError has nil Certificate.
-		var hostCheck x509.HostnameError
-		if errors.As(urlErr.Err, &hostCheck) && hostCheck.Certificate == nil {
+		if err == urlErr || hasNilCertHostnameError(urlErr.Err) {
 			return inner
 		}
 		return strings.ReplaceAll(err.Error(), urlErr.Error(), inner)
+	}
+
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		inner := opErr.Op + " failed"
+		if opErr.Err != nil {
+			inner = unwrapTransportErrorText(opErr.Err)
+		}
+		if err == opErr || hasNilCertHostnameError(opErr.Err) {
+			return inner
+		}
+		return strings.ReplaceAll(err.Error(), opErr.Error(), inner)
 	}
 
 	var hostErr x509.HostnameError
@@ -171,44 +189,152 @@ func unwrapTransportErrorText(err error) string {
 		return strings.ReplaceAll(err.Error(), hostErr.Error(), "tls certificate hostname mismatch")
 	}
 
-	msg := err.Error()
-
-	var opErr *net.OpError
-	if errors.As(err, &opErr) {
-		inner := opErr.Op + " failed"
-		if opErr.Err != nil {
-			inner = unwrapTransportErrorText(opErr.Err)
-		}
-		return strings.ReplaceAll(msg, opErr.Error(), inner)
+	var uaErr x509.UnknownAuthorityError
+	if errors.As(err, &uaErr) {
+		return "tls certificate signed by unknown authority"
 	}
+
+	var ciErr x509.CertificateInvalidError
+	if errors.As(err, &ciErr) {
+		return "tls certificate invalid"
+	}
+
+	msg := err.Error()
 
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
-		cause := strings.TrimSpace(dnsErr.Err)
-		if cause == "" {
-			cause = "lookup failed"
-		}
-		return strings.ReplaceAll(msg, dnsErr.Error(), "dns lookup: "+cause)
+		return strings.ReplaceAll(msg, dnsErr.Error(), classifyDNSError(dnsErr))
+	}
+
+	var addrErr *net.AddrError
+	if errors.As(err, &addrErr) {
+		return strings.ReplaceAll(msg, addrErr.Error(), "invalid network address")
 	}
 
 	return msg
 }
 
+// classifyDNSError maps *net.DNSError to a closed set of safe category labels.
+// Go's net.newDNSError flattens underlying UDP/TCP socket errors (including
+// local and resolver IP:port endpoints) directly into dnsErr.Err, so raw
+// dnsErr.Err, dnsErr.Name, and dnsErr.Server must never be echoed.
+func classifyDNSError(dnsErr *net.DNSError) string {
+	if dnsErr == nil {
+		return "dns lookup: lookup failed"
+	}
+	if dnsErr.IsNotFound {
+		return "dns lookup: no such host"
+	}
+	if dnsErr.IsTimeout || dnsErr.Timeout() {
+		return "dns lookup: i/o timeout"
+	}
+	switch strings.ToLower(strings.TrimSpace(dnsErr.Err)) {
+	case "no such host":
+		return "dns lookup: no such host"
+	case "i/o timeout":
+		return "dns lookup: i/o timeout"
+	case "server misbehaving":
+		return "dns lookup: server misbehaving"
+	case "temporary failure in name resolution":
+		return "dns lookup: temporary failure"
+	case "operation was canceled", "lookup canceled":
+		return "dns lookup: operation canceled"
+	}
+	if dnsErr.IsTemporary {
+		return "dns lookup: temporary failure"
+	}
+	return "dns lookup: lookup failed"
+}
+
+func redactEndpointToken(msg, tok string) string {
+	if tok == "" || !strings.Contains(msg, tok) {
+		return msg
+	}
+	var b strings.Builder
+	b.Grow(len(msg))
+	cursor := 0
+	for {
+		rel := strings.Index(msg[cursor:], tok)
+		if rel < 0 {
+			b.WriteString(msg[cursor:])
+			break
+		}
+		idx := cursor + rel
+		afterIdx := idx + len(tok)
+		leftOK := idx == 0 || !isASCIIAlphaNum(msg[idx-1])
+		rightOK := afterIdx == len(msg) || !isASCIIAlphaNum(msg[afterIdx])
+		if leftOK && rightOK {
+			b.WriteString(msg[cursor:idx])
+			b.WriteString("[redacted]")
+			cursor = afterIdx
+			continue
+		}
+		b.WriteString(msg[cursor:afterIdx])
+		cursor = afterIdx
+	}
+	return b.String()
+}
+
+func isASCIIAlphaNum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	const ellipsis = "..."
+	budget := maxBytes - len(ellipsis)
+	if budget <= 0 {
+		return ellipsis[:maxBytes]
+	}
+	for budget > 0 && !utf8.RuneStart(s[budget]) {
+		budget--
+	}
+	return s[:budget] + ellipsis
+}
+
 func redactInlineHTTPURLs(msg string) string {
-	for _, scheme := range []string{"https://", "http://"} {
-		for {
-			idx := strings.Index(msg, scheme)
-			if idx < 0 {
-				break
-			}
-			end := idx + len(scheme)
-			for end < len(msg) && !isURLStopByte(msg[end]) {
+	for {
+		idx, schemeLen := indexInlineHTTPScheme(msg)
+		if idx < 0 {
+			break
+		}
+		end := idx + schemeLen
+		// Allow IPv6 bracketed literal in the authority (e.g. https://[fd00::2]:9443/p)
+		// without treating the closing ']' of the IPv6 host as outer punctuation.
+		if end < len(msg) && msg[end] == '[' {
+			end++
+			for end < len(msg) && isIPv6LiteralByte(msg[end]) {
 				end++
 			}
-			msg = msg[:idx] + "[redacted-url]" + msg[end:]
+			if end < len(msg) && msg[end] == ']' {
+				end++
+			}
 		}
+		for end < len(msg) && !isURLStopByte(msg[end]) {
+			end++
+		}
+		msg = msg[:idx] + "[redacted-url]" + msg[end:]
 	}
 	return msg
+}
+
+func indexInlineHTTPScheme(s string) (int, int) {
+	lower := strings.ToLower(s)
+	bestIdx := -1
+	bestLen := 0
+	for _, scheme := range []string{"https://", "http://"} {
+		if idx := strings.Index(lower, scheme); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+			bestIdx = idx
+			bestLen = len(scheme)
+		}
+	}
+	return bestIdx, bestLen
+}
+
+func isIPv6LiteralByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.' || c == '%'
 }
 
 func isURLStopByte(c byte) bool {

@@ -78,9 +78,22 @@ func (b *ClientBackend) backendEndpoints() []string {
 	return b.redactTokens
 }
 
+type boundedListBackend interface {
+	ListBounded(ctx context.Context, path string, maxEntries int) ([]client.FileInfo, error)
+}
+
 func (b *ClientBackend) List(ctx context.Context, path string) ([]client.FileInfo, error) {
+	return b.ListBounded(ctx, path, DefaultMaxListEntries+1)
+}
+
+// ListBounded fetches up to maxEntries directory items while capping each HTTP
+// response body at maxListResponseBytes.
+func (b *ClientBackend) ListBounded(ctx context.Context, path string, maxEntries int) ([]client.FileInfo, error) {
+	if maxEntries < 1 {
+		maxEntries = DefaultMaxListEntries + 1
+	}
 	res, err := b.client.ListWithOptionsCtx(ctx, path, client.ListOptions{
-		Limit:            DefaultMaxListEntries + 1,
+		Limit:            maxEntries,
 		MaxResponseBytes: maxListResponseBytes,
 	})
 	return res.Entries, err
@@ -122,6 +135,9 @@ func (b *ClientBackend) Write(ctx context.Context, path string, data []byte, tag
 	// bound to the revision and resource_id committed by this Write so a
 	// concurrent overwrite or replacement file's description is never wiped.
 	if description != nil && *description == "" {
+		if committedRevision <= 0 || strings.TrimSpace(committedResourceID) == "" {
+			return fmt.Errorf("content written, but clearing description aborted: write response missing revision or resource_id precondition")
+		}
 		metaOpts := client.SetMetadataOptions{
 			Description:        description,
 			ExpectedRevision:   committedRevision,

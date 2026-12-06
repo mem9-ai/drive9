@@ -108,7 +108,7 @@ func TestClientBackendWriteDescriptionAcrossThresholdsAndControlChars(t *testing
 			}
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"revision": 2})
+			_ = json.NewEncoder(w).Encode(map[string]any{"revision": 2, "resource_id": "inode-v2"})
 			return
 		}
 
@@ -132,7 +132,7 @@ func TestClientBackendWriteDescriptionAcrossThresholdsAndControlChars(t *testing
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(map[string]any{"revision": 1})
+			_ = json.NewEncoder(w).Encode(map[string]any{"revision": 1, "resource_id": "inode-put"})
 
 		case r.Method == http.MethodPost && q.Has("setmeta"):
 			mutationCount.Add(1)
@@ -573,21 +573,23 @@ func TestNotificationsCancelledUnblocksBlockedWriteAndRMNullRecursive(t *testing
 
 	// 2. Blocked stdout write unblocks promptly when Serve ctx is canceled.
 	prIn, pwIn := io.Pipe()
-	prOut, pwOut := io.Pipe()
+	bwOut := &blockingWriteSink{started: make(chan struct{}), release: make(chan struct{})}
 	t.Cleanup(func() {
+		close(bwOut.release)
 		_ = pwIn.Close()
 		_ = prIn.Close()
-		_ = prOut.Close()
-		_ = pwOut.Close()
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	writeDone := make(chan error, 1)
 	go func() {
-		writeDone <- srv.Serve(ctx, prIn, pwOut)
+		writeDone <- srv.Serve(ctx, prIn, bwOut)
 	}()
 	_, _ = io.WriteString(pwIn, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n")
-	// Give Serve a brief moment or cancel directly while pwOut has no reader (pwOut.Write blocks immediately on unbuffered io.Pipe).
-	time.Sleep(10 * time.Millisecond)
+	select {
+	case <-bwOut.started:
+	case <-time.After(time.Second):
+		t.Fatal("Serve did not enter stdout Write before timeout")
+	}
 	cancel()
 	select {
 	case err := <-writeDone:

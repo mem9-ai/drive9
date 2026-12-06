@@ -29,13 +29,15 @@ func TestParseMCPArgs(t *testing.T) {
 		t.Errorf("unexpected opts: %+v", opts)
 	}
 
-	// Explicit '/' and hyphenated directory names must continue to succeed.
+	// Explicit '/', hyphenated directory names, and dash-prefixed non-option operands must succeed.
 	for _, valid := range [][]string{
 		{"--root", "/", "--read-only"},
 		{"--root=/", "--read-only"},
 		{"--root", "/team-alpha/sub-dir", "--read-only"},
 		{"--root", "/-leading-dash", "--read-only"},
+		{"--root", "-leading-dash", "--read-only"},
 		{"--root=-leading-dash", "--read-only"},
+		{"--context", "-work", "--root", "/", "--read-only"},
 	} {
 		got, err := parseMCPArgs(valid)
 		if err != nil {
@@ -51,7 +53,9 @@ func TestParseMCPArgs(t *testing.T) {
 		{"--max-read-bytes", "0"},
 		{"--context"},
 		{"--context", ""},
+		{"--context", "   "},
 		{"--context="},
+		{"--context=   "},
 		{"--context", "--read-only"},
 		{"--context", "-h"},
 		{"--root"},
@@ -89,7 +93,9 @@ func TestRunMCPRejectsMalformedScopeAndContextBeforeCredentialsOrNetwork(t *test
 		{"--root="},
 		{"--context", "--read-only"},
 		{"--context", ""},
+		{"--context", "   "},
 		{"--context="},
+		{"--context=   "},
 	} {
 		var stdout, stderr bytes.Buffer
 		err := runMCP(context.Background(), argv, strings.NewReader(""), &stdout, &stderr)

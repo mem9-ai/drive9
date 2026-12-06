@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/mem9-ai/drive9/pkg/buildinfo"
 )
@@ -52,9 +53,11 @@ type Server struct {
 	maxReadBytes  int64
 	serverVersion string
 
-	mu         sync.Mutex
-	inflightMu sync.Mutex
-	inflight   map[string]context.CancelFunc
+	mu           sync.Mutex
+	inflightMu   sync.Mutex
+	inflight     map[string][]*inflightEntry
+	queuedFrames atomic.Int64
+	queuedBytes  atomic.Int64
 }
 
 // NewWithConfig validates cfg and returns an initialized MCP Server.
@@ -91,7 +94,7 @@ func NewWithConfig(cfg Config) (*Server, error) {
 		readOnly:      cfg.ReadOnly,
 		maxReadBytes:  maxRead,
 		serverVersion: ver,
-		inflight:      make(map[string]context.CancelFunc),
+		inflight:      make(map[string][]*inflightEntry),
 	}, nil
 }
 
@@ -134,6 +137,9 @@ func (s *Server) dispatch(ctx context.Context, req *Request, isNotification bool
 		return nil
 
 	case "notifications/cancelled":
+		if !isNotification {
+			return errorResponse(req.ID, ErrCodeInvalidRequest, "notifications/cancelled must not include an id")
+		}
 		var params CancelledParams
 		if len(req.Params) > 0 && json.Unmarshal(req.Params, &params) == nil {
 			s.cancelInflight(params.RequestID)

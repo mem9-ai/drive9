@@ -111,10 +111,10 @@ func (c *Client) ListWithOptionsCtx(ctx context.Context, path string, opts ListO
 		page, err := c.listOnePageCtx(ctx, path, rawQuery, opts)
 		totalBytes += page.bytes
 		if err != nil {
-			if pageSize == 0 && c.view.LayerID == "" && isListRefusal(err) {
-				// The directory is above the server's single-response bound: walk it
-				// in pages. Servers without that bound answer the bare request
-				// completely and never reach this arm.
+			if pageSize == 0 && c.view.LayerID == "" && (isListRefusal(err) || (opts.Limit > 0 && isOversizedListBody(err))) {
+				// The directory is above the server's single-response bound (or the bare
+				// 200 body exceeded MaxResponseBytes when the caller only wants Limit
+				// entries): walk it in bounded pages.
 				pageSize = listPageSize
 				continue
 			}
@@ -207,7 +207,7 @@ func (c *Client) listOnePageCtx(ctx context.Context, path, rawQuery string, opts
 	decoder := json.NewDecoder(counted)
 	if err := decoder.Decode(&result); err != nil {
 		if opts.MaxResponseBytes > 0 && counted.bytes > opts.MaxResponseBytes {
-			return listPage{bytes: counted.bytes}, fmt.Errorf("%w: limit %d bytes", ErrListResponseTooLarge, opts.MaxResponseBytes)
+			return listPage{bytes: counted.bytes}, oversizedListBodyError{err: fmt.Errorf("%w: limit %d bytes", ErrListResponseTooLarge, opts.MaxResponseBytes)}
 		}
 		return listPage{bytes: counted.bytes}, fmt.Errorf("decode: %w", err)
 	}
@@ -215,7 +215,7 @@ func (c *Client) listOnePageCtx(ctx context.Context, path, rawQuery string, opts
 		var extra any
 		err := decoder.Decode(&extra)
 		if counted.bytes > opts.MaxResponseBytes {
-			return listPage{bytes: counted.bytes}, fmt.Errorf("%w: limit %d bytes", ErrListResponseTooLarge, opts.MaxResponseBytes)
+			return listPage{bytes: counted.bytes}, oversizedListBodyError{err: fmt.Errorf("%w: limit %d bytes", ErrListResponseTooLarge, opts.MaxResponseBytes)}
 		}
 		if !errors.Is(err, io.EOF) {
 			if err == nil {
@@ -224,7 +224,7 @@ func (c *Client) listOnePageCtx(ctx context.Context, path, rawQuery string, opts
 			return listPage{bytes: counted.bytes}, fmt.Errorf("decode: %w", err)
 		}
 		if limited != nil && limited.N == 0 {
-			return listPage{bytes: counted.bytes}, fmt.Errorf("%w: limit %d bytes", ErrListResponseTooLarge, opts.MaxResponseBytes)
+			return listPage{bytes: counted.bytes}, oversizedListBodyError{err: fmt.Errorf("%w: limit %d bytes", ErrListResponseTooLarge, opts.MaxResponseBytes)}
 		}
 	}
 	return listPage{entries: result.Entries, next: result.Next, nextCursor: result.NextCursor, bytes: counted.bytes}, nil
@@ -240,6 +240,18 @@ const listRefusalStatus = http.StatusRequestEntityTooLarge
 func isListRefusal(err error) bool {
 	var statusErr *StatusError
 	return errors.As(err, &statusErr) && statusErr.StatusCode == listRefusalStatus
+}
+
+type oversizedListBodyError struct {
+	err error
+}
+
+func (e oversizedListBodyError) Error() string { return e.err.Error() }
+func (e oversizedListBodyError) Unwrap() error { return e.err }
+
+func isOversizedListBody(err error) bool {
+	var target oversizedListBodyError
+	return errors.As(err, &target)
 }
 
 type countingReader struct {

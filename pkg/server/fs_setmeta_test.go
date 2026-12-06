@@ -367,6 +367,24 @@ func TestSetMetaExpectedRevisionAndResourcePrecondition(t *testing.T) {
 		t.Fatalf("replacement description wiped by stale resource setmeta: got %q", got)
 	}
 
+	// Explicit non-positive or malformed X-Dat9-Expected-Revision headers must 400 and never silently bypass CAS.
+	for _, badHeader := range []string{"0", "-1", "not-a-number"} {
+		badReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/fs/fenced.txt?setmeta=1", strings.NewReader(`{"description":""}`))
+		badReq.Header.Set("Content-Type", "application/json")
+		badReq.Header.Set("X-Dat9-Expected-Revision", badHeader)
+		badResp, err := http.DefaultClient.Do(badReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = badResp.Body.Close()
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("X-Dat9-Expected-Revision=%q status = %d, want 400", badHeader, badResp.StatusCode)
+		}
+		if got := statMetadata(t, ts, "/fenced.txt").Description; got != "replacement-desc" {
+			t.Fatalf("description mutated on rejected Expected-Revision=%q: got %q", badHeader, got)
+		}
+	}
+
 	// Stale revision on matching resource_id must also 409.
 	staleRevReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/fs/fenced.txt?setmeta=1", strings.NewReader(`{"description":""}`))
 	staleRevReq.Header.Set("Content-Type", "application/json")

@@ -41,6 +41,10 @@ type mcpOptions struct {
 	ShowHelp     bool
 }
 
+func isMCPFlagToken(s string) bool {
+	return IsHelpArg(s) || s == "--" || strings.HasPrefix(s, "--")
+}
+
 func parseMCPArgs(args []string) (mcpOptions, error) {
 	var opts mcpOptions
 	for i := 0; i < len(args); i++ {
@@ -56,10 +60,10 @@ func parseMCPArgs(args []string) (mcpOptions, error) {
 				return opts, fmt.Errorf("--context requires argument")
 			}
 			next := args[i+1]
-			if next == "" {
+			if strings.TrimSpace(next) == "" {
 				return opts, fmt.Errorf("--context requires a non-empty context name")
 			}
-			if strings.HasPrefix(next, "-") {
+			if isMCPFlagToken(next) {
 				return opts, fmt.Errorf("--context requires a context name, got option %q", next)
 			}
 			i++
@@ -67,7 +71,7 @@ func parseMCPArgs(args []string) (mcpOptions, error) {
 			opts.ContextSet = true
 		case strings.HasPrefix(arg, "--context="):
 			val := strings.TrimPrefix(arg, "--context=")
-			if val == "" {
+			if strings.TrimSpace(val) == "" {
 				return opts, fmt.Errorf("--context requires a non-empty context name")
 			}
 			opts.ContextName = val
@@ -80,7 +84,7 @@ func parseMCPArgs(args []string) (mcpOptions, error) {
 			if strings.TrimSpace(next) == "" {
 				return opts, fmt.Errorf("--root requires a non-empty directory path")
 			}
-			if strings.HasPrefix(next, "-") {
+			if isMCPFlagToken(next) {
 				return opts, fmt.Errorf("--root requires a directory path, got option %q", next)
 			}
 			i++
@@ -134,7 +138,7 @@ func validateMCPServerURL(raw string) error {
 
 func resolveMCPClient(contextName string, contextSet bool) (*client.Client, error) {
 	if contextSet || contextName != "" {
-		if contextName == "" {
+		if strings.TrimSpace(contextName) == "" {
 			return nil, fmt.Errorf("--context requires a non-empty context name")
 		}
 		c, err := newFSClientForContext(contextName)

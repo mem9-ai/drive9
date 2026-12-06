@@ -253,7 +253,12 @@ func handleToolLS(ctx context.Context, s *Server, rawArgs json.RawMessage) (Call
 		return toolErrorResult(err.Error()), nil
 	}
 	displayPath := s.stripRootPrefix(target)
-	entries, err := s.backend.List(ctx, target)
+	var entries []client.FileInfo
+	if lb, ok := s.backend.(boundedListBackend); ok {
+		entries, err = lb.ListBounded(ctx, target, limit+1)
+	} else {
+		entries, err = s.backend.List(ctx, target)
+	}
 	if err != nil {
 		return s.formatBackendError("ls "+displayPath, err), nil
 	}

@@ -10,11 +10,24 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
-	maxBatchResponseBytes  = maxFrameBytes
-	batchItemHeadroomBytes = 6 * 1024 * 1024
+	// maxBatchResponseBytes reserves 1 byte for the trailing newline so a
+	// serialized batch response line never exceeds maxFrameBytes (28 MiB).
+	maxBatchResponseBytes  = maxFrameBytes - 1
+	maxBatchItems          = 1024
+	maxRequestIDBytes      = 4096
+	maxGuaranteedItemBytes = 64 * 1024
+
+	// maxQueuedFrames and maxQueuedBytes bound in-memory request pipelining
+	// while an active request executes or stdout is blocked, applying stdio
+	// backpressure once reached while still accepting notifications/cancelled
+	// within normal pipelining depth.
+	lineChanBuffer  = 4
+	maxQueuedFrames = 12
+	maxQueuedBytes  = 4 * 1024 * 1024
 )
 
 type readLineResult struct {
@@ -22,13 +35,28 @@ type readLineResult struct {
 	err  error
 }
 
+type inflightEntry struct {
+	key      string
+	ctx      context.Context
+	cancel   context.CancelFunc
+	once     sync.Once
+	released bool
+}
+
+type queuedFrame struct {
+	line    []byte
+	err     error
+	entries []*inflightEntry
+}
+
 // Serve reads newline-delimited JSON-RPC 2.0 messages from r and writes
 // responses to w until EOF or ctx cancellation. Requests execute in strict FIFO
 // order while the control loop remains responsive to ctx cancellation (even
-// during a blocked stdout write) and notifications/cancelled frames.
+// during a blocked stdout write) and notifications/cancelled frames (including
+// immediate post-request and queued-request cancellations).
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	br := bufio.NewReaderSize(r, 64*1024)
-	lineCh := make(chan readLineResult, 4)
+	lineCh := make(chan readLineResult, lineChanBuffer)
 	go func() {
 		defer close(lineCh)
 		for {
@@ -45,29 +73,56 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	}()
 
 	var (
-		queue      []readLineResult
-		inputEOF   bool
-		activeDone chan error
+		queue       []queuedFrame
+		queuedBytes int
+		inputEOF    bool
+		activeDone  chan error
 	)
+
+	updateStats := func() {
+		s.queuedFrames.Store(int64(len(queue)))
+		s.queuedBytes.Store(int64(queuedBytes))
+	}
+	defer func() {
+		for _, qf := range queue {
+			s.releaseFrameEntries(qf.entries)
+		}
+		queue = nil
+		queuedBytes = 0
+		updateStats()
+	}()
+
+	popQueue := func() queuedFrame {
+		item := queue[0]
+		queue[0] = queuedFrame{}
+		queue = queue[1:]
+		if len(queue) == 0 {
+			queue = nil
+		}
+		queuedBytes -= len(item.line)
+		updateStats()
+		return item
+	}
 
 	startNext := func() {
 		for activeDone == nil && len(queue) > 0 {
-			item := queue[0]
-			queue = queue[1:]
+			item := popQueue()
 
 			if item.err != nil {
 				if errors.Is(item.err, io.EOF) {
 					inputEOF = true
 					if len(bytes.TrimSpace(item.line)) == 0 {
+						s.releaseFrameEntries(item.entries)
 						continue
 					}
 					ch := make(chan error, 1)
 					activeDone = ch
-					go func(ln []byte) {
-						ch <- s.handleLine(ctx, ln, w)
-					}(item.line)
+					go func(qf queuedFrame) {
+						ch <- s.handleLineWithEntries(ctx, qf.line, qf.entries, w)
+					}(item)
 					return
 				}
+				s.releaseFrameEntries(item.entries)
 				if errors.Is(item.err, errFrameTooLarge) {
 					ch := make(chan error, 1)
 					activeDone = ch
@@ -83,21 +138,74 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 			}
 
 			if len(bytes.TrimSpace(item.line)) == 0 {
+				s.releaseFrameEntries(item.entries)
 				continue
 			}
 			ch := make(chan error, 1)
 			activeDone = ch
-			go func(ln []byte) {
-				ch <- s.handleLine(ctx, ln, w)
-			}(item.line)
+			go func(qf queuedFrame) {
+				ch <- s.handleLineWithEntries(ctx, qf.line, qf.entries, w)
+			}(item)
 			return
 		}
 	}
 
+	canAcceptMore := func() bool {
+		return lineCh != nil && len(queue) < maxQueuedFrames && queuedBytes < maxQueuedBytes
+	}
+
+	ingestItem := func(item readLineResult, ok bool) {
+		if !ok {
+			lineCh = nil
+			inputEOF = true
+			return
+		}
+		if item.err == nil || errors.Is(item.err, io.EOF) {
+			if targetID, isCancel := parseCancelNotificationLine(item.line); isCancel {
+				s.cancelInflight(targetID)
+				if errors.Is(item.err, io.EOF) {
+					inputEOF = true
+				}
+				return
+			}
+		}
+		var entries []*inflightEntry
+		if item.err == nil || errors.Is(item.err, io.EOF) {
+			entries = s.preRegisterFrame(ctx, item.line)
+		}
+		queue = append(queue, queuedFrame{
+			line:    item.line,
+			err:     item.err,
+			entries: entries,
+		})
+		queuedBytes += len(item.line)
+		updateStats()
+	}
+
+	drainReady := func() {
+		for canAcceptMore() {
+			select {
+			case item, ok := <-lineCh:
+				ingestItem(item, ok)
+			default:
+				return
+			}
+		}
+	}
+
 	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		drainReady()
 		startNext()
 		if activeDone == nil && inputEOF && len(queue) == 0 {
 			return nil
+		}
+
+		var recvCh <-chan readLineResult
+		if canAcceptMore() {
+			recvCh = lineCh
 		}
 
 		select {
@@ -113,22 +221,11 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 				return ctx.Err()
 			}
 
-		case item, ok := <-lineCh:
-			if !ok {
-				lineCh = nil
-				inputEOF = true
-				continue
-			}
+		case item, ok := <-recvCh:
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if item.err == nil {
-				if targetID, isCancel := parseCancelNotificationLine(item.line); isCancel {
-					s.cancelInflight(targetID)
-					continue
-				}
-			}
-			queue = append(queue, item)
+			ingestItem(item, ok)
 		}
 	}
 }
@@ -156,6 +253,55 @@ func parseCancelNotificationLine(line []byte) (json.RawMessage, bool) {
 	return params.RequestID, true
 }
 
+func (s *Server) preRegisterFrame(ctx context.Context, line []byte) []*inflightEntry {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		return nil
+	}
+	if trimmed[0] == '{' {
+		if entry := s.preRegisterSingleEnvelope(ctx, trimmed); entry != nil {
+			return []*inflightEntry{entry}
+		}
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var items []json.RawMessage
+		if json.Unmarshal(trimmed, &items) != nil || len(items) == 0 || len(items) > maxBatchItems {
+			return nil
+		}
+		entries := make([]*inflightEntry, len(items))
+		for i, item := range items {
+			entries[i] = s.preRegisterSingleEnvelope(ctx, item)
+		}
+		return entries
+	}
+	return nil
+}
+
+func (s *Server) preRegisterSingleEnvelope(ctx context.Context, raw []byte) *inflightEntry {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return nil
+	}
+	var env rawRequestEnvelope
+	if json.Unmarshal(trimmed, &env) != nil {
+		return nil
+	}
+	rawID := bytes.TrimSpace(env.ID)
+	if len(rawID) == 0 || !isValidRequestID(rawID) {
+		return nil
+	}
+	var ver, method string
+	if len(env.JSONRPC) == 0 || json.Unmarshal(env.JSONRPC, &ver) != nil || ver != JSONRPCVersion {
+		return nil
+	}
+	if len(env.Method) == 0 || json.Unmarshal(env.Method, &method) != nil || strings.TrimSpace(method) == "" {
+		return nil
+	}
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	return s.registerInflightEntry(rawID, reqCtx, reqCancel)
+}
+
 func canonicalIDKey(raw json.RawMessage) (string, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if !isValidRequestID(trimmed) {
@@ -172,24 +318,52 @@ func canonicalIDKey(raw json.RawMessage) (string, bool) {
 	return "n:" + strconv.FormatInt(n, 10), true
 }
 
-func (s *Server) registerInflight(rawID json.RawMessage, cancel context.CancelFunc) string {
+func (s *Server) registerInflightEntry(rawID json.RawMessage, reqCtx context.Context, cancel context.CancelFunc) *inflightEntry {
 	key, ok := canonicalIDKey(rawID)
 	if !ok {
-		return ""
+		cancel()
+		return nil
+	}
+	entry := &inflightEntry{
+		key:    key,
+		ctx:    reqCtx,
+		cancel: cancel,
 	}
 	s.inflightMu.Lock()
-	s.inflight[key] = cancel
+	s.inflight[key] = append(s.inflight[key], entry)
 	s.inflightMu.Unlock()
-	return key
+	return entry
 }
 
-func (s *Server) unregisterInflight(key string) {
-	if key == "" {
+func (s *Server) releaseInflightEntry(entry *inflightEntry) {
+	if entry == nil {
 		return
 	}
-	s.inflightMu.Lock()
-	delete(s.inflight, key)
-	s.inflightMu.Unlock()
+	entry.once.Do(func() {
+		s.inflightMu.Lock()
+		list := s.inflight[entry.key]
+		for i, cur := range list {
+			if cur == entry {
+				list[i] = nil
+				list = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(list) == 0 {
+			delete(s.inflight, entry.key)
+		} else {
+			s.inflight[entry.key] = list
+		}
+		entry.released = true
+		s.inflightMu.Unlock()
+		entry.cancel()
+	})
+}
+
+func (s *Server) releaseFrameEntries(entries []*inflightEntry) {
+	for _, e := range entries {
+		s.releaseInflightEntry(e)
+	}
 }
 
 func (s *Server) cancelInflight(rawID json.RawMessage) {
@@ -198,11 +372,20 @@ func (s *Server) cancelInflight(rawID json.RawMessage) {
 		return
 	}
 	s.inflightMu.Lock()
-	cancel := s.inflight[key]
+	snapshot := append([]*inflightEntry(nil), s.inflight[key]...)
 	s.inflightMu.Unlock()
-	if cancel != nil {
-		cancel()
+	for _, entry := range snapshot {
+		if entry != nil {
+			entry.cancel()
+		}
 	}
+}
+
+func entryAt(entries []*inflightEntry, i int) *inflightEntry {
+	if i < 0 || i >= len(entries) {
+		return nil
+	}
+	return entries[i]
 }
 
 var errFrameTooLarge = errors.New("json-rpc frame exceeds maximum size")
@@ -226,22 +409,24 @@ func readBoundedLine(r *bufio.Reader, limit int) ([]byte, error) {
 	}
 }
 
-func (s *Server) handleLine(ctx context.Context, line []byte, w io.Writer) error {
+func (s *Server) handleLineWithEntries(ctx context.Context, line []byte, entries []*inflightEntry, w io.Writer) error {
+	defer s.releaseFrameEntries(entries)
+
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 {
 		return nil
 	}
 	if trimmed[0] == '[' {
-		return s.handleBatch(ctx, trimmed, w)
+		return s.handleBatchWithEntries(ctx, trimmed, entries, w)
 	}
-	resp := s.handleSingleRaw(ctx, trimmed)
+	resp := s.handleSingleRawWithEntry(ctx, trimmed, entryAt(entries, 0))
 	if resp == nil {
 		return nil
 	}
-	return s.writePayload(w, resp)
+	return s.writeBoundedResponse(w, resp)
 }
 
-func (s *Server) handleBatch(ctx context.Context, raw []byte, w io.Writer) error {
+func (s *Server) handleBatchWithEntries(ctx context.Context, raw []byte, entries []*inflightEntry, w io.Writer) error {
 	if !json.Valid(raw) {
 		return s.writePayload(w, errorResponse(json.RawMessage("null"), ErrCodeParse, "invalid JSON batch"))
 	}
@@ -252,16 +437,51 @@ func (s *Server) handleBatch(ctx context.Context, raw []byte, w io.Writer) error
 	if len(items) == 0 {
 		return s.writePayload(w, errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "empty JSON-RPC batch"))
 	}
+	if len(items) > maxBatchItems {
+		return s.writePayload(w, errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, fmt.Sprintf("JSON-RPC batch exceeds maximum %d items", maxBatchItems)))
+	}
+
+	// Precompute exact rejection payloads and suffix byte budgets so the
+	// serialized batch array is mathematically guaranteed <= maxBatchResponseBytes
+	// regardless of double-JSON control-char escaping, oversized IDs, or
+	// trailing rejected items, while never dropping an executed mutation's reply.
+	rejectResps := make([][]byte, len(items))
+	suffixCost := make([]int, len(items)+1)
+	for i := len(items) - 1; i >= 0; i-- {
+		rej := rejectBatchItemOverBudget(items[i])
+		if rej == nil {
+			suffixCost[i] = suffixCost[i+1]
+			continue
+		}
+		rb, err := json.Marshal(rej)
+		if err != nil {
+			return fmt.Errorf("marshal batch rejection item: %w", err)
+		}
+		rejectResps[i] = rb
+		suffixCost[i] = suffixCost[i+1] + len(rb) + 1
+	}
 
 	encodedResps := make([]json.RawMessage, 0, len(items))
-	usedBytes := 2 // '[' and ']'
+	// For m >= 1 elements, len(json.Marshal(encodedResps)) == 1 + sum(len(r_k)+1).
+	usedPlusOne := 1
+	budgetExceeded := false
+
 	for i, item := range items {
-		var resp *Response
-		if i > 0 && usedBytes > maxBatchResponseBytes-batchItemHeadroomBytes {
-			resp = rejectBatchItemOverBudget(item)
-		} else {
-			resp = s.handleSingleRaw(ctx, item)
+		minExecCost := maxGuaranteedItemBytes + 1
+		if rejCost := len(rejectResps[i]) + 1; rejCost > minExecCost {
+			minExecCost = rejCost
 		}
+		if budgetExceeded || usedPlusOne+minExecCost+suffixCost[i+1] > maxBatchResponseBytes {
+			budgetExceeded = true
+			s.releaseInflightEntry(entryAt(entries, i))
+			if rb := rejectResps[i]; rb != nil {
+				usedPlusOne += len(rb) + 1
+				encodedResps = append(encodedResps, json.RawMessage(rb))
+			}
+			continue
+		}
+
+		resp := s.handleSingleRawWithEntry(ctx, item, entryAt(entries, i))
 		if resp == nil {
 			continue
 		}
@@ -269,9 +489,25 @@ func (s *Server) handleBatch(ctx context.Context, raw []byte, w io.Writer) error
 		if err != nil {
 			return fmt.Errorf("marshal batch response item: %w", err)
 		}
-		usedBytes += len(b) + 1
+		if usedPlusOne+len(b)+1+suffixCost[i+1] > maxBatchResponseBytes {
+			// Only read-only responses can exceed maxGuaranteedItemBytes (64 KiB);
+			// substitute the pre-sized rejection so total output stays <= 28 MiB.
+			budgetExceeded = true
+			rb := rejectResps[i]
+			if rb == nil {
+				rb, err = json.Marshal(errorResponse(resp.ID, ErrCodeInvalidRequest, "batch response size budget exceeded"))
+				if err != nil {
+					return fmt.Errorf("marshal batch fallback item: %w", err)
+				}
+			}
+			usedPlusOne += len(rb) + 1
+			encodedResps = append(encodedResps, json.RawMessage(rb))
+			continue
+		}
+		usedPlusOne += len(b) + 1
 		encodedResps = append(encodedResps, json.RawMessage(b))
 	}
+
 	if len(encodedResps) == 0 {
 		return nil
 	}
@@ -298,7 +534,7 @@ func rejectBatchItemOverBudget(raw []byte) *Response {
 		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "batch response size budget exceeded")
 	}
 	if !isValidRequestID(rawID) {
-		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "request id must be a string or number")
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "request id must be a string or integer")
 	}
 	return errorResponse(rawID, ErrCodeInvalidRequest, "batch response size budget exceeded")
 }
@@ -310,7 +546,9 @@ type rawRequestEnvelope struct {
 	Params  json.RawMessage `json:"params"`
 }
 
-func (s *Server) handleSingleRaw(ctx context.Context, raw []byte) *Response {
+func (s *Server) handleSingleRawWithEntry(ctx context.Context, raw []byte, preEntry *inflightEntry) *Response {
+	defer s.releaseInflightEntry(preEntry)
+
 	trimmed := bytes.TrimSpace(raw)
 	if !json.Valid(trimmed) {
 		return errorResponse(json.RawMessage("null"), ErrCodeParse, "invalid JSON")
@@ -353,19 +591,29 @@ func (s *Server) handleSingleRaw(ctx context.Context, raw []byte) *Response {
 		return s.dispatch(ctx, &req, true)
 	}
 
-	reqCtx, reqCancel := context.WithCancel(ctx)
-	key := s.registerInflight(rawID, reqCancel)
-	defer func() {
-		s.unregisterInflight(key)
-		reqCancel()
-	}()
-	return s.dispatch(reqCtx, &req, false)
+	entry := preEntry
+	if entry == nil {
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		entry = s.registerInflightEntry(rawID, reqCtx, reqCancel)
+		defer s.releaseInflightEntry(entry)
+	}
+	if entry != nil && entry.ctx.Err() != nil {
+		// Request was canceled before execution started (e.g. immediate
+		// notifications/cancelled or canceled while waiting in the FIFO queue).
+		return errorResponse(rawID, ErrCodeInternal, "request canceled")
+	}
+	execCtx := ctx
+	if entry != nil {
+		execCtx = entry.ctx
+	}
+	return s.dispatch(execCtx, &req, false)
 }
 
-// isValidRequestID enforces MCP request ID rules: string or integer only
-// (rejecting null, booleans, fractional/exponent floats, arrays, and objects).
+// isValidRequestID enforces MCP request ID rules: string or integer syntax
+// (<= 4 KiB raw JSON; rejecting null, booleans, fractional/exponent floats,
+// oversized IDs, arrays, and objects).
 func isValidRequestID(raw []byte) bool {
-	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+	if len(raw) == 0 || len(raw) > maxRequestIDBytes || bytes.Equal(raw, []byte("null")) {
 		return false
 	}
 	var s string
@@ -376,9 +624,10 @@ func isValidRequestID(raw []byte) bool {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err := dec.Decode(&n); err == nil {
-		ns := string(n)
-		if (raw[0] == '-' || (raw[0] >= '0' && raw[0] <= '9')) && !strings.ContainsAny(ns, ".eE") {
-			if _, parseErr := strconv.ParseInt(ns, 10, 64); parseErr == nil {
+		var extra any
+		if dec.Decode(&extra) == io.EOF {
+			ns := string(n)
+			if (raw[0] == '-' || (raw[0] >= '0' && raw[0] <= '9')) && !strings.ContainsAny(ns, ".eE") {
 				return true
 			}
 		}
@@ -386,15 +635,34 @@ func isValidRequestID(raw []byte) bool {
 	return false
 }
 
+func (s *Server) writeBoundedResponse(w io.Writer, resp *Response) error {
+	data, err := json.Marshal(resp)
+	if err != nil {
+		return fmt.Errorf("marshal json-rpc response: %w", err)
+	}
+	if len(data)+1 > maxFrameBytes {
+		fallback := errorResponse(resp.ID, ErrCodeInvalidRequest, "response exceeds maximum frame size")
+		data, err = json.Marshal(fallback)
+		if err != nil {
+			return fmt.Errorf("marshal json-rpc fallback response: %w", err)
+		}
+	}
+	return s.writeRawFrame(w, data)
+}
+
 func (s *Server) writePayload(w io.Writer, payload any) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal json-rpc payload: %w", err)
 	}
-	data = append(data, '\n')
+	return s.writeRawFrame(w, data)
+}
+
+func (s *Server) writeRawFrame(w io.Writer, data []byte) error {
+	frame := append(data, '\n')
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err = w.Write(data)
+	_, err := w.Write(frame)
 	return err
 }
 

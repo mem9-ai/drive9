@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/mem9-ai/drive9/pkg/backend"
@@ -64,19 +65,27 @@ func (s *Server) handleSetMeta(w http.ResponseWriter, r *http.Request, path stri
 		errJSON(w, http.StatusBadRequest, fmt.Sprintf("description exceeds %d characters", backend.MaxDescriptionLen))
 		return
 	}
-	expectedRev, revErr := parseExpectedRevisionHeader(r.Header.Get("X-Dat9-Expected-Revision"))
-	if revErr != nil {
-		errJSON(w, http.StatusBadRequest, "invalid X-Dat9-Expected-Revision header")
-		return
+	var expRevPtr *int64
+	if rawExpRev := strings.TrimSpace(r.Header.Get("X-Dat9-Expected-Revision")); rawExpRev != "" {
+		expectedRev, revErr := parseExpectedRevisionHeader(rawExpRev)
+		if revErr != nil || expectedRev <= 0 {
+			errJSON(w, http.StatusBadRequest, "invalid X-Dat9-Expected-Revision header")
+			return
+		}
+		expRevPtr = &expectedRev
 	}
 	expectedResource := r.Header.Get("X-Dat9-Expected-Resource")
 	revision, err := b.SetFileMetadataCtx(r.Context(), path, backend.FileMetadataUpdate{
 		Tags:               req.Tags,
 		Description:        req.Description,
-		ExpectedRevision:   expectedRev,
+		ExpectedRevision:   expRevPtr,
 		ExpectedResourceID: expectedResource,
 	})
 	if err != nil {
+		if errors.Is(err, backend.ErrInvalidExpectedRevision) {
+			errJSON(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if errors.Is(err, datastore.ErrNotFound) {
 			errJSON(w, http.StatusNotFound, "not found")
 			return

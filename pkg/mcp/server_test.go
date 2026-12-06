@@ -908,7 +908,9 @@ func TestClientBackendMkdirDefaultModeAndClearDescriptionPartialError(t *testing
 			obsMu.Lock()
 			gotDescHeader = r.Header.Get("X-Dat9-Description")
 			obsMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "revision": 1, "resource_id": "res-1"})
 		default:
 			http.Error(w, "unexpected", http.StatusMethodNotAllowed)
 		}
