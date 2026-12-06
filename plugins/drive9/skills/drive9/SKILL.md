@@ -13,9 +13,10 @@ TiDB Cloud Filesystem is a persistent, searchable network filesystem for AI agen
 
 ## Setup
 
-Start with the installed plugin's list tool. If it can list `/`, the workspace is ready. Otherwise run `drive9 mcp --help` in the local terminal to check that the installed CLI supports MCP. Install a compatible CLI from [Drive9](https://drive9.ai) or build it from the repository root with `make build-cli` and add the checkout’s `bin` directory to the start of PATH. Restart the host after changing PATH.
-
-Check the active workspace with `drive9 ctx show` in the terminal. If the user needs a new workspace, explain that `drive9 create` provisions one and stores credentials locally, and get their agreement before creating it. Run `drive9 ctx use <name>` with the new context name before starting the host in that workspace. Keep credentials in the local CLI configuration; never request or display raw keys in chat. Confirm setup by listing the root directory again.
+1. Check the CLI used by the plugin. For a repository install, run `drive9 mcp --help`. If the subcommand is missing, run `make build-cli` in a Drive9 checkout and prepend its `bin` directory to the host’s PATH. For a desktop ZIP, run `./bin/drive9 mcp --help` from the extracted plugin directory (`bin/drive9.exe` on Windows). If that binary lacks MCP, install an updated package for your platform, or rebuild the package with a compatible binary in its place. Use that same executable for the context commands below.
+2. Check the local workspace with `drive9 ctx show`. If the user needs a new workspace, explain that `drive9 create` provisions one and stores its credentials locally, and get their agreement before creating it. Select the intended workspace with `drive9 ctx use <name>`.
+3. To use the selected context, remove `DRIVE9_API_KEY` and `DRIVE9_VAULT_TOKEN` from the host’s launch environment and MCP configuration. If you configure the MCP command yourself, you can pin the workspace with `drive9 mcp --context <name>`. Keep raw credentials out of chat.
+4. Start or restart the host after selecting a context. The running MCP server keeps its startup credentials. Ask it to list `/` and check the result against the intended workspace before writing.
 
 ## Native MCP Server
 

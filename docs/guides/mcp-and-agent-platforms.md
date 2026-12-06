@@ -4,9 +4,10 @@ TiDB Cloud Filesystem ships a zero-dependency stdio **Model Context Protocol (MC
 
 ## Prerequisites
 
-1. Run `drive9 mcp --help` to check your installed CLI. If the subcommand is missing, clone `https://github.com/mem9-ai/drive9.git` and run `make build-cli` from the repository root. From that same directory, run `export PATH="$PWD/bin:$PATH"`, check `drive9 mcp --help` again, and launch your host from that shell.
+1. Run `drive9 mcp --help` to check your installed CLI. If the subcommand is missing, clone `https://github.com/mem9-ai/drive9.git` and run `make build-cli` from the repository root. From that same directory, run `export PATH="$PWD/bin:$PATH"`, and check `drive9 mcp --help` again.
 2. Check the selected workspace with `drive9 ctx show`. Select an existing context with `drive9 ctx use <name>`. To provision and select a new workspace, run `drive9 create --name my-workspace` followed by `drive9 ctx use my-workspace`. Creating a context preserves any previously active one. Keep the resulting credentials in the CLI configuration.
-3. After installation, ask the host to list `/`. Success confirms both the MCP connection and access to the selected workspace.
+3. To use the selected context, remove `DRIVE9_API_KEY` and `DRIVE9_VAULT_TOKEN` from the host’s launch environment and MCP configuration. Environment credentials take precedence over the active context. If you configure the MCP command yourself, you can pin it to a named context with `drive9 mcp --context <name>`.
+4. After installing the plugin and selecting the workspace, start or restart the host from the prepared shell. A running MCP server keeps its startup credentials. Ask the host to list `/` and check for a file you recognize before writing.
 
 > **Security boundary:** `drive9 mcp` exposes filesystem and search tools only (`drive9_ls`, `drive9_stat`, `drive9_read`, `drive9_write`, `drive9_append`, `drive9_mkdir`, `drive9_mv`, `drive9_rm`, `drive9_grep`, `drive9_find`). Vault secrets, admin endpoints, and delegated vault tokens are rejected. `--root <dir>` applies a client-side path prefix (server-side symlinks are still resolved by the server); for server-enforced workspace isolation, issue an `fs_scoped` token (`drive9 token issue`). Use `--read-only` to disable all write tools and `--max-read-bytes <n>` to set the hard per-call read ceiling.
 
@@ -14,13 +15,13 @@ TiDB Cloud Filesystem ships a zero-dependency stdio **Model Context Protocol (MC
 
 ## 1. Claude Code (Plugin Marketplace & Skills)
 
-From your terminal, install the Claude Code plugin from this repository:
+On Claude Code 2.1.292 or later, run this command in your terminal:
 
 ```bash
 claude plugin install drive9 --marketplace mem9-ai/drive9
 ```
 
-Inside a Claude Code session, `/plugin install drive9 --marketplace mem9-ai/drive9` opens the plugin details. See the [in-session command reference](https://code.claude.com/docs/en/plugins/cli-reference#plugin-in-a-session).
+Inside a Claude Code 2.1.275 or later session, `/plugin install drive9 --marketplace mem9-ai/drive9` opens the plugin details. See the [in-session command reference](https://code.claude.com/docs/en/plugins/cli-reference#plugin-in-a-session).
 
 Or add the MCP server directly:
 
