@@ -257,7 +257,7 @@ func TestInitializePingNotificationAndToolsList(t *testing.T) {
 	if initRes.ProtocolVersion != "2024-11-05" {
 		t.Errorf("protocolVersion = %q, want 2024-11-05", initRes.ProtocolVersion)
 	}
-	if !strings.Contains(initRes.Instructions, "TiDB Cloud FileSystem") {
+	if !strings.Contains(initRes.Instructions, "TiDB Cloud Filesystem") {
 		t.Errorf("missing product name in initialize instructions: %q", initRes.Instructions)
 	}
 	if initRes.ServerInfo.Name != "drive9" || initRes.ServerInfo.Version != "0.9.0" {

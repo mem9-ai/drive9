@@ -4,13 +4,13 @@
     "name": "mem9-ai"
   },
   "metadata": {
-    "description": "Official TiDB Cloud FileSystem plugin marketplace providing the persistent agent filesystem skill and native stdio MCP server."
+    "description": "Official TiDB Cloud Filesystem plugin marketplace providing the persistent agent filesystem skill and native stdio MCP server."
   },
   "plugins": [
     {
       "name": "drive9",
       "source": "./",
-      "description": "TiDB Cloud FileSystem for AI agents (CLI skill + native drive9 mcp server)."
+      "description": "TiDB Cloud Filesystem for AI agents (CLI skill + native drive9 mcp server)."
     }
   ]
 }

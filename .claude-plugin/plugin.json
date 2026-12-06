@@ -1,7 +1,7 @@
 {
   "name": "drive9",
   "version": "0.2.0",
-  "description": "TiDB Cloud FileSystem for AI agents with native stdio MCP server and Agent Skill.",
+  "description": "TiDB Cloud Filesystem for AI agents with native stdio MCP server and Agent Skill.",
   "author": {
     "name": "mem9-ai"
   },

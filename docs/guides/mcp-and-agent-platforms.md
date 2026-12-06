@@ -1,6 +1,6 @@
-# Integrating TiDB Cloud FileSystem with MCP Hosts and Agent Skill Platforms
+# Integrating TiDB Cloud Filesystem with MCP Hosts and Agent Skill Platforms
 
-TiDB Cloud FileSystem ships a zero-dependency stdio **Model Context Protocol (MCP)** server (`drive9 mcp`) directly inside the `drive9` CLI binary alongside standard **Agent Skills** (`skills/drive9/SKILL.md`) and **Claude Code Plugin** manifests (`.claude-plugin/`).
+TiDB Cloud Filesystem ships a zero-dependency stdio **Model Context Protocol (MCP)** server (`drive9 mcp`) directly inside the `drive9` CLI binary alongside standard **Agent Skills** (`skills/drive9/SKILL.md`) and **Claude Code Plugin** manifests (`.claude-plugin/`).
 
 ## Prerequisites
 
@@ -40,7 +40,7 @@ claude mcp add drive9-ro -- drive9 mcp --root /workspace --read-only
 
 ## 2. Cursor, Claude Desktop, and Windsurf
 
-Add TiDB Cloud FileSystem to your MCP host configuration (`~/.cursor/mcp.json`, `claude_desktop_config.json`, or Windsurf's MCP config):
+Add TiDB Cloud Filesystem to your MCP host configuration (`~/.cursor/mcp.json`, `claude_desktop_config.json`, or Windsurf's MCP config):
 
 ```json
 {

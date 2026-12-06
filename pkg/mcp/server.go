@@ -290,7 +290,7 @@ func (s *Server) dispatch(ctx context.Context, req *Request, isNotification bool
 		if supportedProtocolVersions[params.ProtocolVersion] {
 			proto = params.ProtocolVersion
 		}
-		instructions := "TiDB Cloud FileSystem provides persistent network storage for AI agents. Files persist across sessions and support hybrid semantic/BM25 search via drive9_grep. Paths use leading '/' (for example '/notes/plan.md')."
+		instructions := "TiDB Cloud Filesystem provides persistent network storage for AI agents. Files persist across sessions and support hybrid semantic/BM25 search via drive9_grep. Paths use leading '/' (for example '/notes/plan.md')."
 		if s.rootPrefix != "/" {
 			instructions += " Operations are client-scoped under a configured root prefix; server-side symlinks are resolved by the server (use an fs_scoped token for server-enforced isolation)."
 		}
@@ -346,7 +346,7 @@ func (s *Server) listTools() []Tool {
 	tools := []Tool{
 		{
 			Name:        "drive9_ls",
-			Description: "List files and subdirectories in a TiDB Cloud FileSystem directory.",
+			Description: "List files and subdirectories in a TiDB Cloud Filesystem directory.",
 			InputSchema: objectSchema(map[string]any{
 				"path": stringProp("Directory path to list (default '/')."),
 			}, nil),
@@ -362,7 +362,7 @@ func (s *Server) listTools() []Tool {
 		},
 		{
 			Name:        "drive9_read",
-			Description: "Read a UTF-8 text file from TiDB Cloud FileSystem with a bounded byte limit.",
+			Description: "Read a UTF-8 text file from TiDB Cloud Filesystem with a bounded byte limit.",
 			InputSchema: objectSchema(map[string]any{
 				"path":      stringProp("Remote file path to read."),
 				"max_bytes": integerProp(fmt.Sprintf("Optional byte cap (default and maximum %d).", s.maxReadBytes)),
@@ -371,7 +371,7 @@ func (s *Server) listTools() []Tool {
 		},
 		{
 			Name:        "drive9_grep",
-			Description: "Search file contents in TiDB Cloud FileSystem using hybrid semantic, BM25, and keyword matching.",
+			Description: "Search file contents in TiDB Cloud Filesystem using hybrid semantic, BM25, and keyword matching.",
 			InputSchema: objectSchema(map[string]any{
 				"query": stringProp("Natural-language or keyword search query."),
 				"path":  stringProp("Optional directory prefix to scope search (default '/')."),
@@ -381,7 +381,7 @@ func (s *Server) listTools() []Tool {
 		},
 		{
 			Name:        "drive9_find",
-			Description: "Find files in TiDB Cloud FileSystem by filename glob, tag, modification date, or byte size.",
+			Description: "Find files in TiDB Cloud Filesystem by filename glob, tag, modification date, or byte size.",
 			InputSchema: objectSchema(map[string]any{
 				"path":     stringProp("Optional directory prefix (default '/')."),
 				"name":     stringProp("Optional filename glob pattern (for example '*.md')."),
@@ -402,7 +402,7 @@ func (s *Server) listTools() []Tool {
 	return append(tools,
 		Tool{
 			Name:        "drive9_write",
-			Description: "Create or overwrite a UTF-8 text file in TiDB Cloud FileSystem (parent directories are created automatically).",
+			Description: "Create or overwrite a UTF-8 text file in TiDB Cloud Filesystem (parent directories are created automatically).",
 			InputSchema: objectSchema(map[string]any{
 				"path":        stringProp("Remote file path (must not be '/')."),
 				"content":     stringProp("UTF-8 text content to write."),
@@ -413,7 +413,7 @@ func (s *Server) listTools() []Tool {
 		},
 		Tool{
 			Name:        "drive9_append",
-			Description: "Append UTF-8 text to an existing TiDB Cloud FileSystem file (creates the file if missing).",
+			Description: "Append UTF-8 text to an existing TiDB Cloud Filesystem file (creates the file if missing).",
 			InputSchema: objectSchema(map[string]any{
 				"path":    stringProp("Remote file path to append to."),
 				"content": stringProp("UTF-8 text content to append."),
@@ -422,7 +422,7 @@ func (s *Server) listTools() []Tool {
 		},
 		Tool{
 			Name:        "drive9_mkdir",
-			Description: "Create a directory in TiDB Cloud FileSystem (parent directories are created automatically).",
+			Description: "Create a directory in TiDB Cloud Filesystem (parent directories are created automatically).",
 			InputSchema: objectSchema(map[string]any{
 				"path": stringProp("Directory path to create."),
 			}, []string{"path"}),
@@ -430,7 +430,7 @@ func (s *Server) listTools() []Tool {
 		},
 		Tool{
 			Name:        "drive9_mv",
-			Description: "Move or rename a file or directory within TiDB Cloud FileSystem.",
+			Description: "Move or rename a file or directory within TiDB Cloud Filesystem.",
 			InputSchema: objectSchema(map[string]any{
 				"src": stringProp("Existing source path."),
 				"dst": stringProp("Destination path."),
@@ -439,7 +439,7 @@ func (s *Server) listTools() []Tool {
 		},
 		Tool{
 			Name:        "drive9_rm",
-			Description: "Remove a file (or a directory tree when recursive is true) in TiDB Cloud FileSystem.",
+			Description: "Remove a file (or a directory tree when recursive is true) in TiDB Cloud Filesystem.",
 			InputSchema: objectSchema(map[string]any{
 				"path":      stringProp("Remote file or directory path to delete (root cannot be deleted)."),
 				"recursive": map[string]any{"type": "boolean", "description": "Set true to recursively remove a directory tree (default false)."},
