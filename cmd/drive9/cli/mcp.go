@@ -18,7 +18,7 @@ import (
 
 const mcpUsageText = `usage: drive9 mcp [flags]
 
-Run a stdio Model Context Protocol (MCP) server exposing drive9 filesystem
+Run a stdio Model Context Protocol (MCP) server exposing TiDB Cloud FileSystem file
 and semantic search tools (ls, stat, read, write, append, mkdir, mv, rm, grep, find).
 Vault secrets and admin endpoints are never exposed.
 

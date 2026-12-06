@@ -1,15 +1,15 @@
 ---
 name: drive9
-description: Persistent searchable network filesystem for AI agents. Store, read, mount, and semantically search files across sessions and agent handoffs using the drive9 CLI or native drive9 MCP server.
+description: TiDB Cloud FileSystem provides persistent, searchable storage for AI agents. Store, read, mount, and semantically search files across sessions and agent handoffs using the drive9 CLI or native drive9 MCP server.
 metadata:
   version: 0.2.0
   homepage: https://drive9.ai
   repository: https://github.com/mem9-ai/drive9
 ---
 
-# drive9
+# TiDB Cloud FileSystem
 
-`drive9` is a persistent, searchable network filesystem for AI agents built on TiDB and S3. Files written to drive9 survive context resets, container restarts, and cross-agent handoffs.
+TiDB Cloud FileSystem is a persistent, searchable network filesystem for AI agents built on TiDB and S3. Files written to TiDB Cloud FileSystem survive context resets, container restarts, and cross-agent handoffs.
 
 ## Setup
 
@@ -77,6 +77,6 @@ drive9 umount ~/drive9-workspace
 
 ## When to Use drive9
 
-- **Persist deliverables and handoff state**: Save reports, configs, plans, or intermediate artifacts to drive9 so later sessions or other agents can continue without redoing work.
+- **Persist deliverables and handoff state**: Save reports, configs, plans, or intermediate artifacts to TiDB Cloud FileSystem so later sessions or other agents can continue without redoing work.
 - **Retrieve prior work**: Prefer `drive9_grep` / `drive9 fs grep` for conceptual natural-language lookup and `drive9_find` / `drive9 fs find` for filename, tag, date, or size filters.
 - **Keep scopes narrow**: When running unattended agents, prefer an `fs_scoped` token (`drive9 token issue`) or `drive9 mcp --root <dir> [--read-only]`.
