@@ -285,10 +285,6 @@ type ExchangeMCPOAuthCodeInput struct {
 func (s *Store) ExchangeMCPOAuthCode(ctx context.Context, in ExchangeMCPOAuthCodeInput) (out *MCPOAuthGrant, apiKey *APIKey, err error) {
 	start := time.Now()
 	defer observeMeta(ctx, "exchange_mcp_oauth_code", start, &err)
-	now := in.Now.UTC()
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
 
 	var (
 		replayed         bool
@@ -328,6 +324,10 @@ func (s *Store) ExchangeMCPOAuthCode(ctx context.Context, in ExchangeMCPOAuthCod
 				return nil
 			}
 			return err
+		}
+		now := in.Now.UTC()
+		if now.IsZero() {
+			now = time.Now().UTC()
 		}
 		if maxExp.Valid {
 			t := maxExp.Time.UTC()
@@ -463,10 +463,6 @@ type RotateMCPOAuthRefreshInput struct {
 func (s *Store) RotateMCPOAuthRefresh(ctx context.Context, in RotateMCPOAuthRefreshInput) (out *MCPOAuthGrant, apiKey *APIKey, err error) {
 	start := time.Now()
 	defer observeMeta(ctx, "rotate_mcp_oauth_refresh", start, &err)
-	now := in.Now.UTC()
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
 
 	var (
 		reused           bool
@@ -494,6 +490,10 @@ func (s *Store) RotateMCPOAuthRefresh(ctx context.Context, in RotateMCPOAuthRefr
 			&rec.FamilyID, &rec.ClientID, &rec.TenantID, &rec.SubjectKey, &rec.Scope, &rec.FSPrefix, &rec.FSOps, &rec.RootPrefix,
 			&rec.Resource, &maxExp, &rec.ActiveAPIKeyID, &rec.CurrentRefreshHash, &rec.RefreshExpiresAt, &revoked, &rec.CreatedAt, &rec.UpdatedAt,
 		)
+		now := in.Now.UTC()
+		if now.IsZero() {
+			now = time.Now().UTC()
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			var spentFamily, spentClient, spentTenant string
 			spentErr := tx.QueryRowContext(ctx, `SELECT family_id, client_id, tenant_id

@@ -712,6 +712,9 @@ func (s *Server) provisionOrReuseMCPOIDCTenant(ctx context.Context, sess mcpOIDC
 					tenantID = t.ID
 					return nil
 				case meta.TenantProvisioning:
+					if err := s.ensureMCPOIDCRecoveredTenantMetadata(lockCtx, t.ID, source); err != nil {
+						return err
+					}
 					if t.DBHost != "" && len(t.DBPasswordCipher) > 0 {
 						s.startTenantSchemaInitResume(lockCtx, *t)
 					}
@@ -723,17 +726,33 @@ func (s *Server) provisionOrReuseMCPOIDCTenant(ctx context.Context, sess mcpOIDC
 				case meta.TenantPending:
 					// If cluster connection metadata was already persisted before a
 					// crash (between UpdateTenantConnection and UpdateTenantStatus),
-					// promote to provisioning and resume schema initialization without
-					// discarding the workspace.
+					// ensure quota/owner-key metadata is present, promote to
+					// provisioning, and resume schema initialization.
 					if pendingTenantConnectionReady(*t) {
+						if err := s.ensureMCPOIDCRecoveredTenantMetadata(lockCtx, t.ID, source); err != nil {
+							return err
+						}
 						promoted, pErr := s.meta.UpdateTenantStatusIf(lockCtx, t.ID, meta.TenantPending, meta.TenantProvisioning)
 						if pErr != nil {
 							return pErr
 						}
 						if promoted {
 							t.Status = meta.TenantProvisioning
+							s.startTenantSchemaInitResume(lockCtx, *t)
+						} else {
+							reloaded, rErr := s.meta.GetTenant(lockCtx, t.ID)
+							if rErr != nil {
+								return rErr
+							}
+							if reloaded.Status == meta.TenantActive {
+								tenantID = reloaded.ID
+								return nil
+							}
+							if reloaded.Status != meta.TenantProvisioning {
+								return fmt.Errorf("tenant %s transitioned to %s during promotion", t.ID, reloaded.Status)
+							}
+							s.startTenantSchemaInitResume(lockCtx, *reloaded)
 						}
-						s.startTenantSchemaInitResume(lockCtx, *t)
 						if waitedID, ready := s.waitTenantReady(lockCtx, t.ID, 8*time.Second); ready {
 							tenantID = waitedID
 							return nil
@@ -834,6 +853,24 @@ func mcpTenantHasClusterReference(t *meta.Tenant) bool {
 		strings.TrimSpace(t.DBName) != ""
 }
 
+func (s *Server) ensureMCPOIDCRecoveredTenantMetadata(ctx context.Context, tenantID string, source apiKeyIssueSource) error {
+	if qCfg, qErr := s.meta.GetQuotaConfig(ctx, tenantID); qErr != nil {
+		return qErr
+	} else if qCfg.CreatedAt.IsZero() {
+		if sErr := s.meta.SetQuotaConfigPatch(ctx, tenantID, meta.QuotaConfigPatch{}); sErr != nil {
+			return sErr
+		}
+	}
+	if _, kErr := s.meta.GetActiveAPIKeyByIssuer(ctx, tenantID, source.Provider, source.SubjectKey); errors.Is(kErr, meta.ErrNotFound) {
+		if _, _, iErr := s.issueOwnerAPIKey(ctx, tenantID, "mcp-oidc", 1, source); iErr != nil {
+			return iErr
+		}
+	} else if kErr != nil {
+		return kErr
+	}
+	return nil
+}
+
 // cleanupBoundStaleMCPOIDCTenant synchronously deprovisions any persisted
 // cluster reference on a stale pending or failed tenant BEFORE allowing the
 // caller to delete external_bindings or reprovision. If credentials are missing
@@ -844,32 +881,37 @@ func (s *Server) cleanupBoundStaleMCPOIDCTenant(ctx context.Context, t *meta.Ten
 		return nil
 	}
 	if mcpTenantHasClusterReference(t) {
-		var credReq tenant.CredentialProvisionRequest
-		if tenant.UsesTiDBCloudNativeCredentials(t.Provider) {
-			defaultCred := resolveDefaultCredentials(s.provisioner, t.Provider)
-			if defaultCred == nil {
+		expiredZero := t.Provider == tenant.ProviderTiDBZero &&
+			t.ClaimExpiresAt != nil &&
+			!t.ClaimExpiresAt.After(time.Now().UTC())
+		if !expiredZero {
+			var credReq tenant.CredentialProvisionRequest
+			if tenant.UsesTiDBCloudNativeCredentials(t.Provider) {
+				defaultCred := resolveDefaultCredentials(s.provisioner, t.Provider)
+				if defaultCred == nil {
+					return newProvisionTenantError(
+						http.StatusServiceUnavailable,
+						"interrupted workspace cleanup requires provider credentials before retry",
+						fmt.Errorf("missing credentials to deprovision cluster %s for tenant %s", t.ClusterID, t.ID),
+					)
+				}
+				credReq = *defaultCred
+			}
+			if err := s.deprovisionTenantCluster(ctx, t, credReq); err != nil && !errors.Is(err, meta.ErrNotFound) {
 				return newProvisionTenantError(
 					http.StatusServiceUnavailable,
-					"interrupted workspace cleanup requires provider credentials before retry",
-					fmt.Errorf("missing credentials to deprovision cluster %s for tenant %s", t.ClusterID, t.ID),
+					"interrupted workspace cleanup is incomplete; please retry later",
+					err,
 				)
 			}
-			credReq = *defaultCred
-		}
-		if err := s.deprovisionTenantCluster(ctx, t, credReq); err != nil {
-			return newProvisionTenantError(
-				http.StatusServiceUnavailable,
-				"interrupted workspace cleanup is incomplete; please retry later",
-				err,
-			)
 		}
 		if err := s.meta.ClearTenantProvisionMetadata(ctx, t.ID); err != nil {
 			return err
 		}
 	}
 	s.releaseFreeTenantReservation(ctx, t.ID, t.Provider)
-	if t.Status != meta.TenantFailed {
-		if err := s.meta.UpdateTenantStatus(ctx, t.ID, meta.TenantFailed); err != nil {
+	if t.Status == meta.TenantPending {
+		if _, err := s.meta.UpdateTenantStatusIf(ctx, t.ID, meta.TenantPending, meta.TenantFailed); err != nil {
 			return err
 		}
 	}

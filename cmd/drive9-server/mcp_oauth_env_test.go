@@ -287,11 +287,31 @@ func TestMCPOAuthFromEnvValidationAndDefaults(t *testing.T) {
 	if _, err := mcpOAuthFromEnv("https://api.drive9.example"); err == nil {
 		t.Fatal("expected managed_pool without OIDC config to fail closed")
 	}
-	setEnv(t, "DRIVE9_MCP_OAUTH_TENANT_MODE", "byo_only")
+
+	// Configure valid OIDC settings: hybrid + tidb_oidc succeeds (control), whereas byo_only + tidb_oidc fails mode compatibility.
+	setEnv(t, "DRIVE9_MCP_OIDC_ISSUER", "https://idp.example.com")
+	setEnv(t, "DRIVE9_MCP_OIDC_AUTH_URL", "https://idp.example.com/authorize")
+	setEnv(t, "DRIVE9_MCP_OIDC_TOKEN_URL", "https://idp.example.com/token")
+	setEnv(t, "DRIVE9_MCP_OIDC_USERINFO_URL", "https://idp.example.com/userinfo")
+	setEnv(t, "DRIVE9_MCP_OIDC_CLIENT_ID", "cid")
+	setEnv(t, "DRIVE9_MCP_OIDC_CLIENT_SECRET", "csec")
+	setEnv(t, "DRIVE9_MCP_OAUTH_TENANT_MODE", "hybrid")
 	setEnv(t, "DRIVE9_MCP_OAUTH_LOGIN_MODE", "tidb_oidc")
-	if _, err := mcpOAuthFromEnv("https://api.drive9.example"); err == nil {
-		t.Fatal("expected conflicting byo_only + tidb_oidc modes to fail closed")
+	if _, err := mcpOAuthFromEnv("https://api.drive9.example"); err != nil {
+		t.Fatalf("expected hybrid + tidb_oidc with valid OIDC to pass: %v", err)
 	}
+	setEnv(t, "DRIVE9_MCP_OAUTH_TENANT_MODE", "byo_only")
+	if _, err := mcpOAuthFromEnv("https://api.drive9.example"); err == nil {
+		t.Fatal("expected conflicting byo_only + tidb_oidc modes to fail closed even with OIDC configured")
+	}
+	unsetEnv(t, []string{
+		"DRIVE9_MCP_OIDC_ISSUER",
+		"DRIVE9_MCP_OIDC_AUTH_URL",
+		"DRIVE9_MCP_OIDC_TOKEN_URL",
+		"DRIVE9_MCP_OIDC_USERINFO_URL",
+		"DRIVE9_MCP_OIDC_CLIENT_ID",
+		"DRIVE9_MCP_OIDC_CLIENT_SECRET",
+	})
 	setEnv(t, "DRIVE9_MCP_OAUTH_LOGIN_MODE", "apikey_only")
 
 	// Incomplete OIDC env fails closed.

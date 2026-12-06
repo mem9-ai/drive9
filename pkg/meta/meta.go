@@ -3933,8 +3933,8 @@ func (s *Store) UpdateTenantBranch(ctx context.Context, id string, cluster *Tena
 func (s *Store) RevokeTenantAPIKeys(ctx context.Context, tenantID string) (err error) {
 	start := time.Now()
 	defer observeMeta(ctx, "revoke_tenant_api_keys", start, &err)
-	now := time.Now().UTC()
-	err = s.InTx(ctx, func(tx *sql.Tx) error {
+	err = s.inRetryableMCPOAuthTx(ctx, func(tx *sql.Tx) error {
+		now := time.Now().UTC()
 		if _, err := tx.ExecContext(ctx, `UPDATE mcp_oauth_codes
 			SET revoked_at = COALESCE(revoked_at, ?)
 			WHERE tenant_id = ? AND consumed_at IS NULL AND revoked_at IS NULL`,
@@ -3973,9 +3973,10 @@ func (s *Store) RevokeTenantAPIKeys(ctx context.Context, tenantID string) (err e
 func (s *Store) RevokeAPIKey(ctx context.Context, tenantID, apiKeyID string) (err error) {
 	start := time.Now()
 	defer observeMeta(ctx, "revoke_api_key", start, &err)
-	now := time.Now().UTC()
 	updated := false
-	err = s.InTx(ctx, func(tx *sql.Tx) error {
+	err = s.inRetryableMCPOAuthTx(ctx, func(tx *sql.Tx) error {
+		updated = false
+		now := time.Now().UTC()
 		res, err := tx.ExecContext(ctx, `UPDATE tenant_api_keys
 			SET status = ?, revoked_at = COALESCE(revoked_at, ?), updated_at = ?
 			WHERE tenant_id = ? AND id = ? AND status = ?`,
@@ -4009,8 +4010,8 @@ func (s *Store) RevokeAPIKey(ctx context.Context, tenantID, apiKeyID string) (er
 func (s *Store) RevokeAPIKeysByIssuer(ctx context.Context, tenantID, provider, subjectKey, exceptAPIKeyID string) (err error) {
 	start := time.Now()
 	defer observeMeta(ctx, "revoke_api_keys_by_issuer", start, &err)
-	now := time.Now().UTC()
-	err = s.InTx(ctx, func(tx *sql.Tx) error {
+	err = s.inRetryableMCPOAuthTx(ctx, func(tx *sql.Tx) error {
+		now := time.Now().UTC()
 		rows, qErr := tx.QueryContext(ctx, `SELECT id FROM tenant_api_keys
 			WHERE tenant_id = ? AND issued_by_provider = ? AND issued_by_subject_key = ? AND status = ?
 				AND (? = '' OR id <> ?)

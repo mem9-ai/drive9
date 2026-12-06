@@ -94,11 +94,13 @@ func TestExchangeMCPOAuthCodeDeterministicRevokeInterleavingAndCollation(t *test
 		}
 	}
 
-	// Seed active tenant + parent fs_scoped API key.
+	// Seed active tenant on a utf8mb4_general_ci database too? Even on case-insensitive
+	// default collations, use primary key IDs that are unique regardless of collation
+	// for the parent API key rows, AND test case-only subject_key differences directly!
 	const (
 		tenantID    = "mcp-race-tenant"
-		parentKeyID = "ParentKeyAbCd"
-		caseTwinID  = "parentkeyabcd"
+		parentKeyID = "pk-target-1"
+		otherKeyID  = "pk-other-2"
 	)
 	if err := s.InsertTenant(ctx, &Tenant{
 		ID:               tenantID,
@@ -115,7 +117,7 @@ func TestExchangeMCPOAuthCodeDeterministicRevokeInterleavingAndCollation(t *test
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, kid := range []string{parentKeyID, caseTwinID} {
+	for _, kid := range []string{parentKeyID, otherKeyID} {
 		if err := s.InsertAPIKey(ctx, &APIKey{
 			ID:            kid,
 			TenantID:      tenantID,
@@ -133,16 +135,18 @@ func TestExchangeMCPOAuthCodeDeterministicRevokeInterleavingAndCollation(t *test
 		}
 	}
 
-	// Seed two unconsumed codes: one bound to "apikey:ParentKeyAbCd" and one to lowercase twin "apikey:parentkeyabcd".
+	// Seed two unconsumed codes: one bound to "apikey:pk-target-1", and one whose
+	// subject_key differs ONLY in ASCII case ("apikey:PK-TARGET-1") to verify
+	// utf8mb4_bin prevents case-insensitive revocation bleed even on utf8mb4_general_ci!
 	const challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
-	insertCode := func(rawCode, famID, parentID string) {
+	insertCode := func(rawCode, famID, subjectKey string) {
 		t.Helper()
 		if err := s.InsertMCPOAuthCode(ctx, &MCPOAuthCode{
 			CodeHash:      HashMCPOAuthValue(rawCode),
 			ClientID:      "client-1",
 			RedirectURI:   "https://claude.ai/cb",
 			TenantID:      tenantID,
-			SubjectKey:    MCPOAuthAPIKeySubjectPrefix + parentID,
+			SubjectKey:    subjectKey,
 			Scope:         "files:read",
 			FSPrefix:      "/docs",
 			FSOps:         "read,list,search",
@@ -156,14 +160,17 @@ func TestExchangeMCPOAuthCodeDeterministicRevokeInterleavingAndCollation(t *test
 			t.Fatal(err)
 		}
 	}
-	insertCode("raw-code-race-1", "fam-race-1", parentKeyID)
-	insertCode("raw-code-case-twin", "fam-case-twin", caseTwinID)
+	insertCode("raw-code-race-1", "fam-race-1", MCPOAuthAPIKeySubjectPrefix+parentKeyID)
+	insertCode("raw-code-case-oidc", "fam-case-oidc", "oidc:SubJectOne")
+	insertCode("raw-code-case-oidc-lower", "fam-case-oidc-lower", "oidc:subjectone")
+	insertCode("raw-code-case-api-upper", "fam-case-api-upper", MCPOAuthAPIKeySubjectPrefix+"PK-TARGET-1")
 
 	// 2. Deterministic interleaving #1:
 	// T1 fixes `Now` BEFORE T2 and pins its MVCC `start_ts` inside `tx`;
-	// T2 (`RevokeAPIKey` on `ParentKeyAbCd`) runs and COMMITS before T1 acquires `FOR UPDATE` on `mcp_oauth_codes`.
-	// T1 MUST reject the exchange (`ErrMCPOAuthInvalidGrant`), while lowercase `caseTwinID` stays untouched!
-	var hookRan atomic.Bool
+	// T2 (`RevokeAPIKey` on `pk-target-1`) runs and COMMITS before T1 acquires `FOR UPDATE` on `mcp_oauth_codes`.
+	// Verify immediately inside the hook that `raw-code-race-1` has `revoked_at IS NOT NULL` while
+	// case-variant `apikey:PK-TARGET-1` still has `revoked_at IS NULL`!
+	var hookAttempts atomic.Int32
 	_, _, exErr := s.ExchangeMCPOAuthCode(ctx, ExchangeMCPOAuthCodeInput{
 		CodeHash:       HashMCPOAuthValue("raw-code-race-1"),
 		ClientID:       "client-1",
@@ -188,7 +195,7 @@ func TestExchangeMCPOAuthCodeDeterministicRevokeInterleavingAndCollation(t *test
 			}, nil
 		},
 		beforeCodeLock: func(tx *sql.Tx) {
-			if hookRan.Swap(true) {
+			if hookAttempts.Add(1) > 1 {
 				return
 			}
 			// Pin tx's MVCC snapshot start_ts while parentKeyID is still active.
@@ -199,6 +206,13 @@ func TestExchangeMCPOAuthCodeDeterministicRevokeInterleavingAndCollation(t *test
 			// Commit RevokeAPIKey on a separate connection before T1 locks mcp_oauth_codes.
 			if err := s.RevokeAPIKey(ctx, tenantID, parentKeyID); err != nil {
 				t.Errorf("concurrent RevokeAPIKey failed: %v", err)
+			}
+			var targetRevoked, upperTwinRevoked sql.NullTime
+			if err := s.DB().QueryRow(`SELECT revoked_at FROM mcp_oauth_codes WHERE code_hash = ?`, HashMCPOAuthValue("raw-code-race-1")).Scan(&targetRevoked); err != nil || !targetRevoked.Valid {
+				t.Errorf("expected target code revoked_at to be non-NULL after RevokeAPIKey, got valid=%v err=%v", targetRevoked.Valid, err)
+			}
+			if err := s.DB().QueryRow(`SELECT revoked_at FROM mcp_oauth_codes WHERE code_hash = ?`, HashMCPOAuthValue("raw-code-case-api-upper")).Scan(&upperTwinRevoked); err != nil || upperTwinRevoked.Valid {
+				t.Errorf("expected uppercase subject_key twin revoked_at to remain NULL under utf8mb4_bin, got valid=%v err=%v", upperTwinRevoked.Valid, err)
 			}
 		},
 	})
@@ -211,40 +225,42 @@ func TestExchangeMCPOAuthCodeDeterministicRevokeInterleavingAndCollation(t *test
 		t.Fatalf("expected 0 grants persisted for revoked parent key, got %d", leakedGrants)
 	}
 
-	// Lowercase twin code ("parentkeyabcd" != "ParentKeyAbCd" under utf8mb4_bin) MUST still exchange cleanly!
-	grantTwin, _, twinErr := s.ExchangeMCPOAuthCode(ctx, ExchangeMCPOAuthCodeInput{
-		CodeHash:       HashMCPOAuthValue("raw-code-case-twin"),
-		ClientID:       "client-1",
-		RedirectURI:    "https://claude.ai/cb",
-		ExpectedS256:   challenge,
-		Resource:       "https://mcp.example/mcp",
-		RefreshHash:    HashMCPOAuthValue("refresh-twin"),
-		RefreshExpires: now.Add(24 * time.Hour),
-		Now:            now,
-		MintAccessToken: func(code MCPOAuthCode) (*APIKey, error) {
-			return &APIKey{
-				ID:                 "minted-twin",
-				TenantID:           code.TenantID,
-				KeyName:            "mcp-oauth",
-				JWTCiphertext:      []byte("cipher-twin"),
-				JWTHash:            HashMCPOAuthValue("minted-jwt-twin"),
-				TokenVersion:       1,
-				Status:             APIKeyActive,
-				ScopeKind:          APIKeyScopeKindFS,
-				IssuedByProvider:   MCPOAuthIssuerProvider,
-				IssuedBySubjectKey: code.FamilyID,
-			}, nil
-		},
-	})
-	if twinErr != nil || grantTwin == nil {
-		t.Fatalf("utf8mb4_bin case-twin code should not have been revoked by ParentKeyAbCd: err=%v", twinErr)
+	// Both case-distinct OIDC codes ("oidc:SubJectOne" and "oidc:subjectone") exchange cleanly without colliding.
+	for i, rawCode := range []string{"raw-code-case-oidc", "raw-code-case-oidc-lower"} {
+		grantOut, _, gErr := s.ExchangeMCPOAuthCode(ctx, ExchangeMCPOAuthCodeInput{
+			CodeHash:       HashMCPOAuthValue(rawCode),
+			ClientID:       "client-1",
+			RedirectURI:    "https://claude.ai/cb",
+			ExpectedS256:   challenge,
+			Resource:       "https://mcp.example/mcp",
+			RefreshHash:    HashMCPOAuthValue(fmt.Sprintf("refresh-oidc-%d", i)),
+			RefreshExpires: now.Add(24 * time.Hour),
+			Now:            now,
+			MintAccessToken: func(code MCPOAuthCode) (*APIKey, error) {
+				return &APIKey{
+					ID:                 fmt.Sprintf("minted-oidc-%d", i),
+					TenantID:           code.TenantID,
+					KeyName:            "mcp-oauth",
+					JWTCiphertext:      []byte("cipher"),
+					JWTHash:            HashMCPOAuthValue(fmt.Sprintf("minted-oidc-jwt-%d", i)),
+					TokenVersion:       1,
+					Status:             APIKeyActive,
+					ScopeKind:          APIKeyScopeKindFS,
+					IssuedByProvider:   MCPOAuthIssuerProvider,
+					IssuedBySubjectKey: code.FamilyID,
+				}, nil
+			},
+		})
+		if gErr != nil || grantOut == nil {
+			t.Fatalf("exchange %s failed: %v", rawCode, gErr)
+		}
 	}
 
 	// 3. Deterministic interleaving #2:
 	// Verify verifyTenantAndParentKeyActiveTx's FOR UPDATE catches a concurrent UpdateTenantStatus(TenantDeleted)
-	// committed after T1's MVCC snapshot start_ts (without touching mcp_oauth_codes.revoked_at).
-	insertCode("raw-code-tenant-del", "fam-tenant-del", caseTwinID)
-	var tenantHookRan atomic.Bool
+	// committed after T1's MVCC snapshot start_ts (while plain SELECT in T1 still sees "active").
+	insertCode("raw-code-tenant-del", "fam-tenant-del", MCPOAuthAPIKeySubjectPrefix+otherKeyID)
+	var tenantHookAttempts atomic.Int32
 	_, _, delErr := s.ExchangeMCPOAuthCode(ctx, ExchangeMCPOAuthCodeInput{
 		CodeHash:       HashMCPOAuthValue("raw-code-tenant-del"),
 		ClientID:       "client-1",
@@ -269,16 +285,27 @@ func TestExchangeMCPOAuthCodeDeterministicRevokeInterleavingAndCollation(t *test
 			}, nil
 		},
 		beforeCodeLock: func(tx *sql.Tx) {
-			if tenantHookRan.Swap(true) {
+			attempt := tenantHookAttempts.Add(1)
+			if attempt > 1 {
+				t.Errorf("unexpected retry attempt %d in deterministic tenant deletion test", attempt)
 				return
 			}
-			var snapTenantStatus string
-			_ = tx.QueryRowContext(ctx, `SELECT status FROM tenants WHERE id = ?`, tenantID).Scan(&snapTenantStatus)
+			var beforeStatus string
+			if err := tx.QueryRowContext(ctx, `SELECT status FROM tenants WHERE id = ?`, tenantID).Scan(&beforeStatus); err != nil || beforeStatus != string(TenantActive) {
+				t.Errorf("initial snapshot status = %q (err=%v), want active", beforeStatus, err)
+			}
 			if err := s.UpdateTenantStatus(ctx, tenantID, TenantDeleted); err != nil {
 				t.Errorf("UpdateTenantStatus: %v", err)
 			}
+			var retainedSnap string
+			if err := tx.QueryRowContext(ctx, `SELECT status FROM tenants WHERE id = ?`, tenantID).Scan(&retainedSnap); err != nil || retainedSnap != string(TenantActive) {
+				t.Errorf("expected MVCC plain SELECT inside tx to still see active, got %q (err=%v)", retainedSnap, err)
+			}
 		},
 	})
+	if tenantHookAttempts.Load() != 1 {
+		t.Fatalf("tenantHookAttempts = %d, want 1", tenantHookAttempts.Load())
+	}
 	if !errors.Is(delErr, ErrMCPOAuthInvalidGrant) {
 		t.Fatalf("ExchangeMCPOAuthCode after concurrent UpdateTenantStatus(deleted) = %v, want ErrMCPOAuthInvalidGrant", delErr)
 	}
