@@ -93,6 +93,7 @@ func (c *WriteBackCache) installPropagatedViewLossPathLocked(dstPath string, gen
 		c.mu.Lock()
 		delete(c.lostGens, dstPath)
 		delete(c.lostOrigins, dstPath)
+		delete(c.pendingLossRemovals, dstPath)
 		c.markLostUnknownLocked(lostHash(dstPath))
 		if written {
 			c.clearUnsyncedLossAtOrBelowLocked(dstPath, ^uint64(0))
@@ -237,23 +238,47 @@ func (c *WriteBackCache) flushUnsyncedLosses() error {
 	return joined
 }
 
-func (c *WriteBackCache) recordPendingLossRemovalLocked(remotePath string) {
+func (c *WriteBackCache) recordPendingLossRemovalLocked(remotePath string, gen uint64) {
 	if remotePath == "" {
 		return
 	}
-	if c.pendingLossRemovals == nil {
-		c.pendingLossRemovals = make(map[string]struct{})
+	if gen == 0 {
+		gen = ^uint64(0)
 	}
-	c.pendingLossRemovals[remotePath] = struct{}{}
+	if c.pendingLossRemovals == nil {
+		c.pendingLossRemovals = make(map[string]uint64)
+	}
+	if prev, ok := c.pendingLossRemovals[remotePath]; !ok || (prev != ^uint64(0) && (gen == ^uint64(0) || gen > prev)) {
+		c.pendingLossRemovals[remotePath] = gen
+	}
 }
 
 func (c *WriteBackCache) flushSinglePendingLossRemovalLocked(remotePath string) error {
 	c.mu.Lock()
-	if _, pending := c.pendingLossRemovals[remotePath]; !pending {
+	rmGen, pending := c.pendingLossRemovals[remotePath]
+	if !pending {
+		c.mu.Unlock()
+		return nil
+	}
+	liveGen, hasLive := c.lostGens[remotePath]
+	_, hasUnk := c.lostUnknown[lostHash(remotePath)]
+	if rmGen != ^uint64(0) && ((hasLive && liveGen > rmGen) || hasUnk) {
+		delete(c.pendingLossRemovals, remotePath)
 		c.mu.Unlock()
 		return nil
 	}
 	c.mu.Unlock()
+
+	if rmGen != ^uint64(0) {
+		if diskLoss, hasDisk := c.readViewLoss(remotePath); hasDisk && (diskLoss.Generation == ^uint64(0) || diskLoss.Generation > rmGen) {
+			c.mu.Lock()
+			if curRm, ok := c.pendingLossRemovals[remotePath]; ok && curRm == rmGen {
+				delete(c.pendingLossRemovals, remotePath)
+			}
+			c.mu.Unlock()
+			return nil
+		}
+	}
 
 	err := os.Remove(c.lostFile(remotePath))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -261,7 +286,13 @@ func (c *WriteBackCache) flushSinglePendingLossRemovalLocked(remotePath string) 
 	}
 	_ = fsyncDir(c.dir)
 	c.mu.Lock()
-	c.forgetViewLossLocked(remotePath)
+	liveGen, hasLive = c.lostGens[remotePath]
+	_, hasUnk = c.lostUnknown[lostHash(remotePath)]
+	if (!hasLive || rmGen == ^uint64(0) || liveGen <= rmGen) && (!hasUnk || rmGen == ^uint64(0)) {
+		c.forgetViewLossLocked(remotePath)
+	} else if curRm, ok := c.pendingLossRemovals[remotePath]; ok && curRm == rmGen {
+		delete(c.pendingLossRemovals, remotePath)
+	}
 	c.mu.Unlock()
 	return nil
 }
@@ -615,7 +646,7 @@ func (c *WriteBackCache) recoverIntentViewLossesLocked(rec renameIntentRecord, r
 			if err := os.Remove(c.lostFile(oldPath)); err == nil || errors.Is(err, os.ErrNotExist) {
 				c.forgetViewLossLocked(oldPath)
 			} else {
-				c.recordPendingLossRemovalLocked(oldPath)
+				c.recordPendingLossRemovalLocked(oldPath, gen)
 				allPersisted = false
 			}
 		}
@@ -643,6 +674,7 @@ func (c *WriteBackCache) persistRecoveredViewLossLocked(dstPath string, gen uint
 		}
 		delete(c.lostGens, dstPath)
 		delete(c.lostOrigins, dstPath)
+		delete(c.pendingLossRemovals, dstPath)
 		c.markLostUnknownLocked(lostHash(dstPath))
 		if written {
 			c.clearUnsyncedLossAtOrBelowLocked(dstPath, ^uint64(0))

@@ -966,13 +966,24 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
 		n := b.files[p]
 		var data []byte
+		var isDir bool
+		var resourceID string
 		if n != nil {
+			isDir = n.IsDir
 			data = n.Data
+			if !isDir && n.ResourceID == "" {
+				b.nextObject++
+				n.ResourceID = "res-" + strconv.FormatInt(b.nextObject, 10)
+			}
+			resourceID = n.ResourceID
 		}
 		b.mu.Unlock()
-		if n == nil || n.IsDir {
+		if n == nil || isDir {
 			b.writeErr(w, http.StatusNotFound, "not found")
 			return
+		}
+		if resourceID != "" {
+			w.Header().Set("X-Dat9-Resource-ID", resourceID)
 		}
 		if rng := r.Header.Get("Range"); rng != "" {
 			lo, hi, ok := parseRange(rng, int64(len(data)))

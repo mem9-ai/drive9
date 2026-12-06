@@ -1612,6 +1612,8 @@ type ReadPlan struct {
 	InlineData []byte
 	// PresignURL is non-empty for S3-stored files — the 302 redirect target.
 	PresignURL string
+	// ResourceID is the stable object identity from the same metadata query.
+	ResourceID string
 	// Size is the file size in bytes.
 	Size int64
 	// Revision is the file revision observed by the same metadata query.
@@ -1674,12 +1676,17 @@ func (b *Dat9Backend) ReadPlanCtx(ctx context.Context, path string) (plan *ReadP
 	}
 	storageType = string(nf.File.StorageType)
 	size = nf.File.SizeBytes
+	resourceID := nf.File.FileID
+	if resourceID == "" {
+		resourceID = nf.Node.InodeID
+	}
 
 	switch nf.File.StorageType {
 	case datastore.StorageDB9:
 		phase = "inline"
 		return &ReadPlan{
 			InlineData: nf.File.ContentBlob,
+			ResourceID: resourceID,
 			Size:       nf.File.SizeBytes,
 			Revision:   nf.File.Revision,
 			Mtime:      fileMtime(nf.File),
@@ -1699,6 +1706,7 @@ func (b *Dat9Backend) ReadPlanCtx(ctx context.Context, path string) (plan *ReadP
 		phase = "redirect"
 		return &ReadPlan{
 			PresignURL: url,
+			ResourceID: resourceID,
 			Size:       nf.File.SizeBytes,
 			Revision:   nf.File.Revision,
 			Mtime:      fileMtime(nf.File),

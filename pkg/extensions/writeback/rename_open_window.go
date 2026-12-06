@@ -16,6 +16,7 @@ type openWindow struct {
 	id              uint64
 	startEpoch      uint64
 	cursorEpoch     uint64
+	probedEpoch     uint64
 	origPath        string
 	dirDecisions    map[uint64]exactOriginVerdict
 	targetDecisions map[uint64]targetOverwriteVerdict
@@ -201,21 +202,14 @@ func (w *Writeback) capturePreRenameTargetSnap(ctx context.Context, dstPath stri
 		return nil
 	}
 	probeCtx := context.WithoutCancel(ctx)
-	st, err := w.opts.Client.StatCtx(probeCtx, w.remotePath(dstPath))
-	if err != nil || st == nil || st.IsDir {
+	data, resID, tooLarge, err := w.opts.Client.ReadIdentifiedBoundedCtx(probeCtx, w.remotePath(dstPath), maxPreTargetSnapBytes)
+	if err != nil || resID == "" {
 		return nil
 	}
-	if st.Size == 0 {
-		return &replacedTargetSnap{resID: st.ResourceID, data: []byte{}, captured: true}
+	if tooLarge {
+		return &replacedTargetSnap{resID: resID}
 	}
-	if st.Size > maxPreTargetSnapBytes {
-		return &replacedTargetSnap{resID: st.ResourceID}
-	}
-	data, rerr := w.opts.Client.ReadAtCtx(probeCtx, w.remotePath(dstPath), 0, st.Size)
-	if rerr != nil || int64(len(data)) != st.Size {
-		return &replacedTargetSnap{resID: st.ResourceID}
-	}
-	return &replacedTargetSnap{resID: st.ResourceID, data: data, captured: true}
+	return &replacedTargetSnap{resID: resID, data: data, captured: true}
 }
 
 func (w *Writeback) recordRecentRenameLocked(oldPath, newPath string, scope *exactRenameScope, landedRev int64, targetSnap *replacedTargetSnap) {
@@ -338,22 +332,30 @@ func (w *Writeback) probeLateDirRename(
 	return originUnknown
 }
 
-func (w *Writeback) probeLateTargetOverwrite(ctx context.Context, curPath string, resID string) targetOverwriteVerdict {
+func (w *Writeback) probeLateTargetOverwrite(ctx context.Context, curPath string, later []recentRenameEntry, resID string) targetOverwriteVerdict {
 	if resID == "" || w == nil || w.opts.Client == nil {
 		return targetAmbiguous
 	}
+	cands := downstreamCandidates(curPath, later)
 	probeCtx := context.WithoutCancel(ctx)
-	st, err := w.opts.Client.StatCtx(probeCtx, w.remotePath(curPath))
-	if err == nil && st != nil && !st.IsDir {
-		if st.Nlink <= 1 && st.ResourceID == resID {
+	var curStat *client.StatResult
+	var curErr error
+	for idx, dc := range cands {
+		st, err := w.opts.Client.StatCtx(probeCtx, w.remotePath(dc))
+		if idx == 0 {
+			curStat, curErr = st, err
+		}
+		if err == nil && st != nil && !st.IsDir && st.Nlink <= 1 && st.ResourceID == resID {
 			return targetSurvived
 		}
-		if st.ResourceID != "" && st.ResourceID != resID {
+	}
+	if curErr == nil && curStat != nil && !curStat.IsDir {
+		if curStat.ResourceID != "" && curStat.ResourceID != resID {
 			return targetOverwritten
 		}
 		return targetAmbiguous
 	}
-	if client.IsNotFound(err) {
+	if client.IsNotFound(curErr) {
 		return targetOverwritten
 	}
 	return targetAmbiguous
@@ -396,6 +398,7 @@ func (w *Writeback) prepareLateOpenDirProbes(ctx context.Context, h *bufferingHa
 			w.regMu.Unlock()
 			return
 		}
+		snapEpoch := w.renameEpoch
 		var pending []recentRenameEntry
 		for _, entry := range w.recentRenames {
 			if entry.epoch > ow.cursorEpoch {
@@ -405,6 +408,19 @@ func (w *Writeback) prepareLateOpenDirProbes(ctx context.Context, h *bufferingHa
 		w.regMu.Unlock()
 		if len(pending) == 0 {
 			return
+		}
+		if ow.probedEpoch != snapEpoch {
+			for ep, d := range ow.dirDecisions {
+				if d == originUnknown {
+					delete(ow.dirDecisions, ep)
+				}
+			}
+			for ep, td := range ow.targetDecisions {
+				if td != targetSurvived {
+					delete(ow.targetDecisions, ep)
+				}
+			}
+			ow.probedEpoch = snapEpoch
 		}
 
 		h.mu.Lock()
@@ -456,7 +472,7 @@ func (w *Writeback) prepareLateOpenDirProbes(ctx context.Context, h *bufferingHa
 						if ow.targetDecisions == nil {
 							ow.targetDecisions = make(map[uint64]targetOverwriteVerdict)
 						}
-						tv = w.probeLateTargetOverwrite(ctx, simPath, origin.ResourceID)
+						tv = w.probeLateTargetOverwrite(ctx, simPath, pending[i+1:], origin.ResourceID)
 						ow.targetDecisions[entry.epoch] = tv
 						probed = true
 					}
@@ -522,7 +538,7 @@ func (w *Writeback) applyLateRenamesLocked(h *bufferingHandle, ow *openWindow) (
 			prefix := strings.TrimSuffix(entry.oldPath, "/") + "/"
 			if strings.HasPrefix(curPath, prefix) {
 				verdict, ok := ow.dirDecisions[entry.epoch]
-				if !ok {
+				if !ok || (verdict == originUnknown && ow.probedEpoch != w.renameEpoch) {
 					h.path = curPath
 					if rt, ok := h.inner.(interface{ RetargetTo(newPath string) }); ok {
 						rt.RetargetTo(curPath)
@@ -550,7 +566,7 @@ func (w *Writeback) applyLateRenamesLocked(h *bufferingHandle, ow *openWindow) (
 			if !decided {
 				var ok bool
 				tv, ok = ow.targetDecisions[entry.epoch]
-				if !ok {
+				if !ok || (tv != targetSurvived && ow.probedEpoch != w.renameEpoch) {
 					h.path = curPath
 					if rt, ok := h.inner.(interface{ RetargetTo(newPath string) }); ok {
 						rt.RetargetTo(curPath)
@@ -571,7 +587,7 @@ func (w *Writeback) applyLateRenamesLocked(h *bufferingHandle, ow *openWindow) (
 						h.pendingImage = []byte{}
 					}
 				} else if curPath == entry.newPath && entry.targetSnap != nil && entry.targetSnap.captured &&
-					(entry.targetSnap.resID == "" || entry.targetSnap.resID == origin.ResourceID) {
+					entry.targetSnap.resID != "" && entry.targetSnap.resID == origin.ResourceID {
 					h.pendingImage = append([]byte(nil), entry.targetSnap.data...)
 				} else {
 					h.ambiguousRenameFence = true

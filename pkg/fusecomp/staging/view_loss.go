@@ -105,6 +105,7 @@ func (c *WriteBackCache) recordViewLossLocked(remotePath string, gen uint64) {
 }
 
 func (c *WriteBackCache) recordViewLossWithOriginLocked(remotePath string, gen uint64, origin OriginProvenance) {
+	delete(c.pendingLossRemovals, remotePath)
 	if gen == 0 || gen == ^uint64(0) {
 		if _, ok := c.lostGens[remotePath]; !ok {
 			c.markLostUnknownLocked(lostHash(remotePath))
@@ -522,6 +523,7 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 	c.mu.Lock()
 	delete(c.lostGens, newPath)
 	delete(c.lostOrigins, newPath)
+	delete(c.pendingLossRemovals, newPath)
 	if unattributable {
 		c.markLostUnknownLocked(lostHash(newPath))
 	} else {
@@ -542,7 +544,7 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 		_ = fsyncDir(c.dir)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		c.mu.Lock()
-		c.recordPendingLossRemovalLocked(oldPath)
+		c.recordPendingLossRemovalLocked(oldPath, effGen)
 		c.mu.Unlock()
 	}
 	if _, err := os.Stat(c.lostFile(oldPath)); errors.Is(err, os.ErrNotExist) {

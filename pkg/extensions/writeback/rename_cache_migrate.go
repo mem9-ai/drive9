@@ -82,8 +82,8 @@ func (h *bufferingHandle) compatibleOriginLocked(o staging.OriginProvenance, ent
 	if h.lazyBirthGen != 0 && o.LazyBirthGen != 0 && h.lazyBirthGen != o.LazyBirthGen {
 		return false
 	}
-	if (h.openResourceID != "" && o.LazyBirthGen != 0 && o.ResourceID == "") ||
-		(o.ResourceID != "" && h.lazyBirthGen != 0 && h.openResourceID == "") {
+	if (h.openResourceID != "" && o.UnlandedNew && o.ResourceID == "") ||
+		(o.ResourceID != "" && h.isUnlandedNewLocked() && h.openResourceID == "") {
 		return false
 	}
 	if h.isNew && !h.landed && !h.reopenedNoCreat {
@@ -97,7 +97,8 @@ func (h *bufferingHandle) compatibleOriginLocked(o staging.OriginProvenance, ent
 			return false
 		}
 	}
-	if h.openResourceID != "" && o.ResourceID == "" && h.bornAfterCacheGen != 0 && entryPutGen != 0 && entryPutGen <= h.bornAfterCacheGen {
+	if h.bornAfterCacheGen != 0 && entryPutGen != 0 && entryPutGen <= h.bornAfterCacheGen &&
+		((h.openResourceID != "" && o.ResourceID == "") || (h.lazyBirthGen != 0 && o.LazyBirthGen == 0)) {
 		return false
 	}
 	return true

@@ -2312,6 +2312,9 @@ func (s *Server) handleRead(w http.ResponseWriter, r *http.Request, path string)
 		return
 	}
 
+	if plan.ResourceID != "" {
+		w.Header().Set("X-Dat9-Resource-ID", plan.ResourceID)
+	}
 	if plan.PresignURL != "" {
 		logger.InfoBenchTiming(r.Context(), "server_read_timing",
 			zap.String("path", path),

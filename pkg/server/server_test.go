@@ -1774,6 +1774,19 @@ func TestCreateFileActionCreatesEmptyFileAndConflicts(t *testing.T) {
 		t.Fatalf("stat status = %d, want 200", resp.StatusCode)
 	}
 
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/v1/fs/empty.txt", nil)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Header.Get("X-Dat9-Resource-ID") != createOut.ResourceID {
+		t.Fatalf("GET X-Dat9-Resource-ID = %q, want %q", resp.Header.Get("X-Dat9-Resource-ID"), createOut.ResourceID)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", resp.StatusCode)
+	}
+
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/fs/empty.txt?create", nil)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {

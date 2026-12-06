@@ -1828,6 +1828,65 @@ func (c *Client) ReadStream(ctx context.Context, path string) (io.ReadCloser, er
 	}
 }
 
+// ReadIdentifiedBoundedCtx reads up to maxBytes of a remote file in a single
+// GET request and returns the X-Dat9-Resource-ID echoed on that same GET
+// response. When the file exceeds maxBytes, tooLarge is true and data is nil.
+func (c *Client) ReadIdentifiedBoundedCtx(ctx context.Context, path string, maxBytes int64) (data []byte, resourceID string, tooLarge bool, err error) {
+	if maxBytes < 0 {
+		return nil, "", false, fmt.Errorf("maxBytes must be >= 0")
+	}
+	resp, err := c.readWithoutRedirectOptIn(ctx, path, "", true)
+	if err != nil {
+		return nil, "", false, err
+	}
+	resID := resp.Header.Get("X-Dat9-Resource-ID")
+	var rc io.ReadCloser
+	switch {
+	case resp.StatusCode < 300 && ContentLayout(resp.Header.Get("X-Dat9-Content-Layout")) == ContentLayoutExtent:
+		rc, err = c.serveExtentPlan(ctx, path, resp, -1, -1)
+		if err != nil {
+			return nil, resID, false, err
+		}
+	case resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect:
+		_ = resp.Body.Close()
+		location := resp.Header.Get("Location")
+		if location == "" {
+			return nil, resID, false, fmt.Errorf("302 without Location header")
+		}
+		resp2, rerr := c.doObjectLocation(ctx, resp.Request.URL, location, nil)
+		if rerr != nil {
+			return nil, resID, false, rerr
+		}
+		if resp2.StatusCode >= 300 {
+			defer func() { _ = resp2.Body.Close() }()
+			return nil, resID, false, readError(resp2)
+		}
+		if resp2.ContentLength > maxBytes {
+			_ = resp2.Body.Close()
+			return nil, resID, true, nil
+		}
+		rc = resp2.Body
+	case resp.StatusCode >= 300:
+		defer func() { _ = resp.Body.Close() }()
+		return nil, "", false, readError(resp)
+	default:
+		if resp.ContentLength > maxBytes {
+			_ = resp.Body.Close()
+			return nil, resID, true, nil
+		}
+		rc = resp.Body
+	}
+	defer func() { _ = rc.Close() }()
+	buf, rerr := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+	if rerr != nil {
+		return nil, resID, false, rerr
+	}
+	if int64(len(buf)) > maxBytes {
+		return nil, resID, true, nil
+	}
+	return buf, resID, false, nil
+}
+
 // readWithoutRedirectOptIn additionally declares support for the extent
 // block-plan representation (X-Dat9-Extent-Read-Plan): an extent read MUST
 // opt in to be answered with a plan rather than the bytes inline; classic

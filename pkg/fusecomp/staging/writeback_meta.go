@@ -91,7 +91,7 @@ type WriteBackCache struct {
 	unsynced              map[string]uint64
 	unsyncedFences        map[string]uint64
 	unsyncedLosses        map[string]uint64
-	pendingLossRemovals   map[string]struct{}
+	pendingLossRemovals   map[string]uint64
 	pendingMetaRemovals   map[string]uint64
 	pendingIntentRemovals map[string]renameIntentRecord
 	removedGen            map[string]uint64
@@ -318,7 +318,7 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 		unsynced:              make(map[string]uint64),
 		unsyncedFences:        make(map[string]uint64),
 		unsyncedLosses:        make(map[string]uint64),
-		pendingLossRemovals:   make(map[string]struct{}),
+		pendingLossRemovals:   make(map[string]uint64),
 		pendingMetaRemovals:   make(map[string]uint64),
 		pendingIntentRemovals: make(map[string]renameIntentRecord),
 		removedGen:            make(map[string]uint64),
