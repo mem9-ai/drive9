@@ -467,8 +467,8 @@ func TestMCPOAuthProductionClockRechecksExpiryAfterLockWait(t *testing.T) {
 		t.Fatalf("production clock refresh rotation crossing RefreshExpiresAt during lock wait = %v, want ErrMCPOAuthInvalidGrant", refExpErr)
 	}
 
-	// 3. Code live when mcp_oauth_codes row is locked, then crosses ExpiresAt while
-	// verifyTenantAndParentKeyActiveTx waits on tenants FOR UPDATE lock!
+	// 3. Code live when mcp_oauth_codes row is locked AND initial validation passes,
+	// then crosses ExpiresAt while verifyTenantAndParentKeyActiveTx waits on tenants FOR UPDATE!
 	codeTenantWaitExp := time.Now().UTC().Add(800 * time.Millisecond)
 	if err := s.InsertMCPOAuthCode(ctx, &MCPOAuthCode{
 		CodeHash:      HashMCPOAuthValue("code-expiring-on-tenant-lock"),
@@ -497,16 +497,13 @@ func TestMCPOAuthProductionClockRechecksExpiryAfterLockWait(t *testing.T) {
 	if err := holdTx.QueryRowContext(ctx, `SELECT status FROM tenants WHERE id = ? FOR UPDATE`, tenantID).Scan(&heldStatus); err != nil {
 		t.Fatal(err)
 	}
-	enteredCodeLock := make(chan struct{})
+	enteredEligibilityLock := make(chan struct{})
 	go func() {
-		<-enteredCodeLock
+		<-enteredEligibilityLock
 		waitUntilAfter(codeTenantWaitExp)
 		_ = holdTx.Rollback()
 	}()
-	if !time.Now().UTC().Before(codeTenantWaitExp) {
-		t.Fatalf("setup raced past codeTenantWaitExp (%s)", codeTenantWaitExp)
-	}
-	var notifyOnce bool
+	var eligibilityAttempts atomic.Int32
 	_, _, tenantLockExpErr := s.ExchangeMCPOAuthCode(ctx, ExchangeMCPOAuthCodeInput{
 		CodeHash:     HashMCPOAuthValue("code-expiring-on-tenant-lock"),
 		ClientID:     "client-clock",
@@ -529,13 +526,21 @@ func TestMCPOAuthProductionClockRechecksExpiryAfterLockWait(t *testing.T) {
 				IssuedBySubjectKey: code.FamilyID,
 			}, nil
 		},
-		beforeCodeLock: func(*sql.Tx) {
-			if !notifyOnce {
-				notifyOnce = true
-				close(enteredCodeLock)
+		beforeEligibilityLock: func() {
+			n := eligibilityAttempts.Add(1)
+			if n > 1 {
+				t.Errorf("unexpected retry attempt %d; expected single post-eligibility-lock check", n)
+				return
 			}
+			if !time.Now().UTC().Before(codeTenantWaitExp) {
+				t.Errorf("code already expired (%s) before verifyTenantAndParentKeyActiveTx started", codeTenantWaitExp)
+			}
+			close(enteredEligibilityLock)
 		},
 	})
+	if eligibilityAttempts.Load() != 1 {
+		t.Fatalf("eligibilityAttempts = %d, want 1", eligibilityAttempts.Load())
+	}
 	if !errors.Is(tenantLockExpErr, ErrMCPOAuthInvalidGrant) {
 		t.Fatalf("code expiring during tenant FOR UPDATE lock wait = %v, want ErrMCPOAuthInvalidGrant", tenantLockExpErr)
 	}

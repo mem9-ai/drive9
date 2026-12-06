@@ -147,7 +147,7 @@ func (s *Server) provisionOrReuseMCPOIDCTenant(ctx context.Context, sess mcpOIDC
 						return delErr
 					}
 				case meta.TenantDeleted:
-					if tenant.UsesTiDBCloudNativeCredentials(t.Provider) && !mcpTenantHasClusterReference(t) {
+					if tenant.UsesTiDBCloudNativeCredentials(t.Provider) {
 						if rErr := s.reconcileUnknownMCPOIDCClusterOutcome(lockCtx, t); rErr != nil {
 							return rErr
 						}

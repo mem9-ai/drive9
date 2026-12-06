@@ -268,16 +268,17 @@ func (s *Store) InsertMCPOAuthCode(ctx context.Context, code *MCPOAuthCode) (err
 // Production calls always evaluate expiration against time.Now().UTC() AFTER
 // acquiring the FOR UPDATE row lock on mcp_oauth_codes.
 type ExchangeMCPOAuthCodeInput struct {
-	CodeHash        string
-	ClientID        string
-	RedirectURI     string
-	ExpectedS256    string
-	Resource        string
-	RefreshHash     string
-	RefreshTTL      time.Duration
-	MintAccessToken func(code MCPOAuthCode, now time.Time) (*APIKey, error)
-	testNow         time.Time
-	beforeCodeLock  func(tx *sql.Tx)
+	CodeHash              string
+	ClientID              string
+	RedirectURI           string
+	ExpectedS256          string
+	Resource              string
+	RefreshHash           string
+	RefreshTTL            time.Duration
+	MintAccessToken       func(code MCPOAuthCode, now time.Time) (*APIKey, error)
+	testNow               time.Time
+	beforeCodeLock        func(tx *sql.Tx)
+	beforeEligibilityLock func()
 }
 
 func mcpOAuthCurrentTime(testNow time.Time) time.Time {
@@ -363,6 +364,10 @@ func (s *Store) ExchangeMCPOAuthCode(ctx context.Context, in ExchangeMCPOAuthCod
 			(in.Resource != "" && !constantTimeEqualString(rec.Resource, in.Resource)) {
 			validationFailed = true
 			return nil
+		}
+
+		if in.beforeEligibilityLock != nil {
+			in.beforeEligibilityLock()
 		}
 
 		ok, err := verifyTenantAndParentKeyActiveTx(ctx, tx, rec.TenantID, rec.SubjectKey)
@@ -467,15 +472,16 @@ func (s *Store) ExchangeMCPOAuthCode(ctx context.Context, in ExchangeMCPOAuthCod
 // Production calls always evaluate expiration against time.Now().UTC() AFTER
 // acquiring the FOR UPDATE row lock on mcp_oauth_grants.
 type RotateMCPOAuthRefreshInput struct {
-	OldRefreshHash    string
-	NewRefreshHash    string
-	RefreshTTL        time.Duration
-	ClientID          string
-	RequestedScope    string
-	RequestedResource string
-	MintAccessToken   func(grant MCPOAuthGrant, now time.Time) (*APIKey, error)
-	testNow           time.Time
-	beforeGrantLock   func(tx *sql.Tx)
+	OldRefreshHash        string
+	NewRefreshHash        string
+	RefreshTTL            time.Duration
+	ClientID              string
+	RequestedScope        string
+	RequestedResource     string
+	MintAccessToken       func(grant MCPOAuthGrant, now time.Time) (*APIKey, error)
+	testNow               time.Time
+	beforeGrantLock       func(tx *sql.Tx)
+	beforeEligibilityLock func()
 }
 
 // RotateMCPOAuthRefresh atomically rotates a refresh token, revoking the prior
@@ -560,6 +566,10 @@ func (s *Store) RotateMCPOAuthRefresh(ctx context.Context, in RotateMCPOAuthRefr
 		if in.RequestedResource != "" && !constantTimeEqualString(rec.Resource, in.RequestedResource) {
 			validationFailed = true
 			return nil
+		}
+
+		if in.beforeEligibilityLock != nil {
+			in.beforeEligibilityLock()
 		}
 
 		ok, err := verifyTenantAndParentKeyActiveTx(ctx, tx, rec.TenantID, rec.SubjectKey)

@@ -524,6 +524,17 @@ func TestMCPOIDCUnknownCreateOutcomeRetainsBindingUntilUpstreamReconciled(t *tes
 		},
 	}
 	prov.mu.Unlock()
+	// First retry fails deprovision after recording ClusterID -> binding MUST remain retained!
+	prov.failDeprovision.Store(true)
+	stFreeFail, _, bodyFreeFail := attemptOIDCManagedAuthorizePostForTest(t, env, clientID, cb, challenge, user3)
+	if stFreeFail != http.StatusServiceUnavailable {
+		t.Fatalf("TenantDeleted failed-deprovision status = %d, want 503 (%s)", stFreeFail, bodyFreeFail)
+	}
+	if b3, gErr := metaStore.GetExternalBinding(ctx, mcpOIDCExternalProvider, subKey3); gErr != nil || b3.TenantID != deletedFreeID {
+		t.Fatalf("TenantDeleted binding must remain retained after failed deprovision: %+v err=%v", b3, gErr)
+	}
+	// Second retry (now with recorded ClusterID on TenantDeleted) still deprovisions before releasing binding!
+	prov.failDeprovision.Store(false)
 	_ = completeOIDCManagedAuthorizeForTest(t, env, clientID, cb, challenge, user3)
 	prov.mu.Lock()
 	_, freeLeak := prov.cloudClustersByID["unrecorded-deleted-free-cluster"]
