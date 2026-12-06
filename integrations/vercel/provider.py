@@ -34,6 +34,7 @@ PREALLOCATION_ERRORS = {
     (400, "public_key and private_key are required"),
     (400, "both public_key and private_key must be provided together"),
     (404, "admin tenant API not enabled"),
+    (502, "TiDB Cloud billing plan lookup failed"),
 }
 
 
@@ -156,10 +157,10 @@ class Drive:
                 "Incomplete provisioning response")
         return result["tenant_id"], key
 
-    def project_key(self, owner):
+    def project_key(self, owner, *, subject="vercel-project", prefix="/"):
         result = self.call("POST", "/v1/tokens", owner, {
-            "subject": "vercel-project", "ttl_seconds": 30 * 86400,
-            "scopes": [{"prefix": "/", "ops": ["read", "list", "write", "delete", "search"]}]})
+            "subject": subject, "ttl_seconds": 30 * 86400,
+            "scopes": [{"prefix": prefix, "ops": ["read", "list", "write", "delete", "search"]}]})
         token = result.get("token")
         require(isinstance(token, str) and token, 502, "Missing project credential")
         return token
