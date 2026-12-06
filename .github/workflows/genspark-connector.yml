@@ -1,0 +1,30 @@
+name: Genspark connector
+on:
+  pull_request:
+    paths:
+      - cmd/drive9/**
+      - pkg/mcp/**
+      - go.mod
+      - go.sum
+      - integrations/genspark/**
+      - integrations/vercel/provider.py
+      - integrations/vercel/requirements.txt
+      - .github/workflows/genspark-connector.yml
+permissions:
+  contents: read
+jobs:
+  connector:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: go build -o "$RUNNER_TEMP/drive9" ./cmd/drive9
+      - run: |
+          python -m pip install -r integrations/vercel/requirements.txt
+          TEST_DRIVE9_MCP_BINARY="$RUNNER_TEMP/drive9" python -m unittest integrations.genspark.test_connector -v
