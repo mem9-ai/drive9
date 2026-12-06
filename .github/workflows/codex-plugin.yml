@@ -1,0 +1,22 @@
+name: Codex plugin
+on:
+  pull_request:
+    paths:
+      - .github/workflows/codex-plugin.yml
+      - .agents/plugins/marketplace.json
+      - .mcp.json
+      - plugins/drive9/**
+      - skills/drive9/**
+      - tests/plugins/test_codex_plugin.py
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --global @openai/codex@0.167.0
+      - run: python3 tests/plugins/test_codex_plugin.py

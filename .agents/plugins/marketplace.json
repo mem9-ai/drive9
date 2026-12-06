@@ -1,0 +1,20 @@
+{
+  "name": "drive9",
+  "interface": {
+    "displayName": "TiDB Cloud Filesystem"
+  },
+  "plugins": [
+    {
+      "name": "drive9",
+      "source": {
+        "source": "local",
+        "path": "./plugins/drive9"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
