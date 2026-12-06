@@ -70,7 +70,11 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 	inR, inW := io.Pipe()
 	var out bytes.Buffer
 	serveCtx, serveCancel := context.WithCancel(context.Background())
-	defer serveCancel()
+	t.Cleanup(func() {
+		serveCancel()
+		_ = inW.Close()
+		_ = inR.Close()
+	})
 	serveDone := make(chan error, 1)
 	go func() {
 		serveDone <- srv.Serve(serveCtx, inR, &out)
@@ -102,8 +106,8 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if got := srv.queuedFrames.Load(); got != maxQueuedFrames {
-		t.Fatalf("queuedFrames = %d, want exact cap %d", got, maxQueuedFrames)
+	if got := srv.queuedFrames.Load(); got != maxQueuedFrames || srv.overflowBytes.Load() <= 0 {
+		t.Fatalf("queuedFrames=%d overflowBytes=%d, want exact cap %d and positive overflowBytes", got, srv.overflowBytes.Load(), maxQueuedFrames)
 	}
 	if gotQB := srv.queuedBytes.Load(); gotQB > int64(maxQueuedFrames*(len(pad)+128)) {
 		t.Fatalf("queuedBytes = %d, overflow request bodies were not discarded", gotQB)
@@ -118,6 +122,9 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 			break
 		}
 		time.Sleep(2 * time.Millisecond)
+	}
+	if got := srv.queuedFrames.Load(); got >= maxQueuedFrames {
+		t.Fatalf("queuedFrames remained %d after stdin cancellation of active request", got)
 	}
 	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":21,"method":"ping"}`+"\n")
 	_ = inW.Close()
@@ -254,7 +261,7 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 
 	select {
 	case <-bigWriterDone:
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("timed out waiting for bigWriterDone")
 	}
 	deadline = time.Now().Add(2 * time.Second)

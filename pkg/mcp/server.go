@@ -53,13 +53,14 @@ type Server struct {
 	maxReadBytes  int64
 	serverVersion string
 
-	mu              sync.Mutex
-	inflightMu      sync.Mutex
-	inflight        map[string][]*inflightEntry
-	queuedFrames    atomic.Int64
-	queuedBytes     atomic.Int64
-	overflowBytes   atomic.Int64
-	prefetchedBytes atomic.Int64
+	mu                  sync.Mutex
+	inflightMu          sync.Mutex
+	inflight            map[string][]*inflightEntry
+	queuedFrames        atomic.Int64
+	queuedBytes         atomic.Int64
+	overflowBytes       atomic.Int64
+	prefetchedBytes     atomic.Int64 // live reader-buffered bytes in lineCh (gated at >=2 frames once >=maxQueuedBytes, and 0 new reads once overflowBytes>=maxOverflowBytes)
+	peakPrefetchedBytes atomic.Int64 // high-water mark of prefetchedBytes observed during Serve
 }
 
 // NewWithConfig validates cfg and returns an initialized MCP Server.

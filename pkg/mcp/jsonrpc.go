@@ -93,7 +93,14 @@ func (g *prefetchGate) recordPrefetch(cost int) bool {
 	}
 	g.prefetchedFrames++
 	g.prefetchedBytes += cost
-	g.srv.prefetchedBytes.Store(int64(g.prefetchedBytes))
+	cur := int64(g.prefetchedBytes)
+	g.srv.prefetchedBytes.Store(cur)
+	for {
+		prev := g.srv.peakPrefetchedBytes.Load()
+		if cur <= prev || g.srv.peakPrefetchedBytes.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
 	return true
 }
 
@@ -133,6 +140,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	readerCtx, stopReader := context.WithCancel(ctx)
 	defer stopReader()
 
+	s.peakPrefetchedBytes.Store(0)
 	gate := newPrefetchGate(s)
 	stopWake := context.AfterFunc(readerCtx, gate.close)
 	defer func() {
@@ -237,14 +245,6 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 					return
 				}
 				s.releaseFrameEntries(item.entries)
-				if errors.Is(item.err, errFrameTooLarge) {
-					ch := make(chan error, 1)
-					activeDone = ch
-					go func(msg string) {
-						ch <- s.writePayload(w, errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, msg))
-					}(item.err.Error())
-					return
-				}
 				ch := make(chan error, 1)
 				ch <- item.err
 				activeDone = ch
@@ -320,7 +320,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 			if len(bytes.TrimSpace(item.line)) == 0 {
 				return
 			}
-			preEncoded := buildQueueOverflowPayload(item.line)
+			preEncoded := buildQueueOverflowPayload(item.line, maxOverflowBytes-overflowBytes)
 			if preEncoded == nil {
 				return
 			}

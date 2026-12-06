@@ -347,10 +347,12 @@ func TestExtentLayoutWriteClearDescriptionAllBranchesAndMissingReceipts(t *testi
 }
 
 func TestReaderPrefetchBoundedAndPreEncodedHeadDoesNotUndercount(t *testing.T) {
-	// 1. Reader prefetch stays bounded while main loop is blocked in a slow tool handler
-	// or blocked on stdout, instead of buffering 16 multi-MiB frames in lineCh.
-	bg := &blockingGrepBackend{fakeBackend: *newFakeBackend(), started: make(chan struct{})}
-	srv, err := NewWithConfig(Config{Backend: bg})
+	// 1. Prove reader prefetch is actively gated WHILE blocked (not merely sampled after drain):
+	//    (a) during multi-MiB shedding, peakPrefetchedBytes never exceeds 2 frames;
+	//    (b) once overflowBytes >= maxOverflowBytes pauses recvCh = nil, the reader blocks
+	//        BEFORE readBoundedLine so 10 x 2.5 MiB frames cannot rush into 16-slot lineCh.
+	fb := newFakeBackend()
+	srv, err := NewWithConfig(Config{Backend: fb})
 	if err != nil {
 		t.Fatalf("NewWithConfig: %v", err)
 	}
@@ -370,58 +372,75 @@ func TestReaderPrefetchBoundedAndPreEncodedHeadDoesNotUndercount(t *testing.T) {
 		done <- srv.Serve(ctx, inR, outW)
 	}()
 
-	// Pre-encoded head (errFrameTooLarge > 28 MiB) blocks on outW while activeDone != nil;
-	// verify queue accounting and reader prefetch stay strictly bounded.
-	chunk1M := bytes.Repeat([]byte("x"), 1024*1024)
+	// Block activeDone on outW with id=1, fill 2 x 2.2 MiB exec frames (>= maxQueuedBytes),
+	// then push enough shed requests with 3.5 KiB IDs to reach overflowBytes >= maxOverflowBytes (4 MiB).
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n")
+	pad22M := strings.Repeat("p", 2200*1024)
+	for i := 2; i <= 4; i++ {
+		frame := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"ping","params":{"pad":%q}}`+"\n", i, pad22M)
+		if _, err := io.WriteString(inW, frame); err != nil {
+			t.Fatalf("write 2.2 MiB frame %d: %v", i, err)
+		}
+	}
+	// Each 3500-byte '<' ID produces ~24.5 KiB busy JSON; ~170 shed frames cross maxOverflowBytes (4 MiB).
+	// Once overflowBytes >= maxOverflowBytes, prefetchGate blocks the reader BEFORE readBoundedLine,
+	// stalling the pipe writer immediately instead of buffering 10 x 2.5 MiB frames in 16-slot lineCh!
+	heavyID := `"` + strings.Repeat("<", 3500) + `"`
+	shedLine := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"method":"ping"}`+"\n", heavyID)
+	pad25M := strings.Repeat("q", 2500*1024)
+	postCapFrame := fmt.Sprintf(`{"jsonrpc":"2.0","id":900,"method":"ping","params":{"pad":%q}}`+"\n", pad25M)
+	var postCapFramesWritten atomic.Int64
 	writerDone := make(chan struct{})
-	var framesWritten atomic.Int64
+	reachedCap := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		for m := 0; m < 28; m++ {
-			if _, err := inW.Write(chunk1M); err != nil {
+		for srv.overflowBytes.Load() < maxOverflowBytes {
+			if _, err := io.WriteString(inW, shedLine); err != nil {
 				return
 			}
 		}
-		if _, err := inW.Write([]byte("over-limit\n")); err != nil {
-			return
-		}
-		framesWritten.Add(1)
-
-		// Now stream 2.2 MiB frames; once exec queue holds 2 frames (~4.4 MiB >= 4 MiB) and
-		// subsequent frames are shed, prefetchedBytes must never grow across 16 slots.
-		pad := strings.Repeat("p", 2200*1024)
-		for i := 1; i <= 8; i++ {
-			frame := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"ping","params":{"pad":%q}}`+"\n", i, pad)
-			if _, err := io.WriteString(inW, frame); err != nil {
+		<-reachedCap
+		for i := 0; i < 10; i++ {
+			if _, err := io.WriteString(inW, postCapFrame); err != nil {
 				return
 			}
-			framesWritten.Add(1)
+			postCapFramesWritten.Add(1)
 		}
 		_ = inW.Close()
 	}()
 
-	select {
-	case <-writerDone:
-	case <-time.After(15 * time.Second):
-		t.Fatalf("timed out writing frames (wrote %d)", framesWritten.Load())
-	}
-
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if srv.overflowBytes.Load() >= 400 {
+	capDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(capDeadline) {
+		if srv.overflowBytes.Load() >= maxOverflowBytes {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if pb := srv.prefetchedBytes.Load(); pb > 5*1024*1024 {
-		t.Fatalf("prefetchedBytes = %d, reader buffered unbounded multi-MiB frames", pb)
+	if srv.overflowBytes.Load() < maxOverflowBytes {
+		t.Fatalf("did not reach maxOverflowBytes: got %d", srv.overflowBytes.Load())
 	}
-	if qf := srv.queuedFrames.Load(); qf > 2 {
-		t.Fatalf("queuedFrames = %d, want <= 2 when 3 MiB frames exceed maxQueuedBytes", qf)
+	close(reachedCap)
+
+	// Give the writer 100ms WHILE outW IS STILL BLOCKED: without prefetchGate, 2.5 MiB frames
+	// would fill 16-slot lineCh; with prefetchGate, waitBeforeRead blocks BEFORE readBoundedLine!
+	time.Sleep(100 * time.Millisecond)
+	if got := postCapFramesWritten.Load(); got != 0 {
+		t.Fatalf("reader failed to block at maxOverflowBytes: accepted %d x 2.5 MiB frames while stalled", got)
+	}
+	if peak := srv.peakPrefetchedBytes.Load(); peak > 5*1024*1024 {
+		t.Fatalf("peakPrefetchedBytes while stalled = %d (> 5 MiB), reader prefetch was not bounded", peak)
+	}
+	if qf := srv.queuedFrames.Load(); qf != 2 {
+		t.Fatalf("queuedFrames while stalled = %d, want 2", qf)
 	}
 
-	var drained bytes.Buffer
-	_, _ = io.Copy(&drained, outR)
+	// Now unblock outR and verify clean completion AND bounded lifetime peakPrefetchedBytes.
+	_, _ = io.Copy(io.Discard, outR)
+	select {
+	case <-writerDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for writer after draining outR")
+	}
 	select {
 	case serr := <-done:
 		if serr != nil {
@@ -430,11 +449,15 @@ func TestReaderPrefetchBoundedAndPreEncodedHeadDoesNotUndercount(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for Serve")
 	}
+	if peak := srv.peakPrefetchedBytes.Load(); peak > 6*1024*1024 {
+		t.Fatalf("lifetime peakPrefetchedBytes = %d (> 6 MiB), reader buffered unbounded multi-MiB frames", peak)
+	}
 
 	// 2. Specifically test queue[0].preEncoded != nil with activeDone == nil:
 	// Hold head grep #0 active while queuing [preEncoded (>28 MiB), exec 4.6 MiB (/ok.txt)],
 	// then under GOMAXPROCS=1 send cancel(#0) + write(/must-shed.txt) together so #0 finishes
 	// (activeDone = nil) and drainReady() evaluates canQueueExec() before startNext() pops queue[0].
+	chunk1M := bytes.Repeat([]byte("x"), 1024*1024)
 	bgHead := &blockingGrepBackend{fakeBackend: *newFakeBackend(), started: make(chan struct{})}
 	srvHead, err := NewWithConfig(Config{Backend: bgHead})
 	if err != nil {
@@ -465,7 +488,7 @@ func TestReaderPrefetchBoundedAndPreEncodedHeadDoesNotUndercount(t *testing.T) {
 	content := strings.Repeat("a", 3000*1024) // ~4.6 MiB >= maxQueuedBytes (4 MiB)
 	_, _ = fmt.Fprintf(hInW, `{"jsonrpc":"2.0","id":10,"method":"tools/call",%s"params":{"name":"drive9_write","arguments":{"path":"/ok.txt","content":%q}}}`+"\n", ws, content)
 
-	deadline = time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if srvHead.queuedFrames.Load() == 1 && srvHead.overflowBytes.Load() > 0 {
 			break
@@ -583,4 +606,92 @@ func TestDrainReadyBoundedUnderContinuousNotificationFloodAndContextCancel(t *te
 		t.Fatal("Serve did not honor context cancellation promptly under notification flood")
 	}
 	closeFlood()
+}
+
+func TestSingleBatchQueueOverflowBoundedByMaxOverflowBytes(t *testing.T) {
+	bg := &blockingGrepBackend{fakeBackend: *newFakeBackend(), started: make(chan struct{})}
+	srv, err := NewWithConfig(Config{Backend: bg})
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	inR, inW := io.Pipe()
+	t.Cleanup(func() {
+		cancel()
+		_ = inW.Close()
+		_ = inR.Close()
+	})
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(ctx, inR, &out)
+	}()
+
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"hold"}}}`+"\n")
+	awaitStarted(t, bg.started, "head grep")
+
+	// Fill all 12 pending slots so the next incoming frame takes buildQueueOverflowPayload.
+	for i := 1; i <= maxQueuedFrames; i++ {
+		_, _ = fmt.Fprintf(inW, `{"jsonrpc":"2.0","id":%d,"method":"ping"}`+"\n", i)
+	}
+
+	// Build a single 1,024-item batch where every item has a distinct 4,096-byte raw JSON
+	// string ID filled with '<' (~4.23 MiB raw batch, ~25.2 MiB if naively HTML-escaped per item).
+	var batchBuf bytes.Buffer
+	batchBuf.WriteByte('[')
+	for i := 0; i < maxBatchItems; i++ {
+		if i > 0 {
+			batchBuf.WriteByte(',')
+		}
+		prefix := fmt.Sprintf("%04d", i)
+		idContent := prefix + strings.Repeat("<", maxRequestIDBytes-2-len(prefix))
+		idRaw := `"` + idContent + `"`
+		if len(idRaw) != maxRequestIDBytes {
+			t.Fatalf("item %d idRaw len = %d, want %d", i, len(idRaw), maxRequestIDBytes)
+		}
+		fmt.Fprintf(&batchBuf, `{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"drive9_write","arguments":{"path":"/batch-overflow-never.txt","content":"x"}}}`, idRaw)
+	}
+	batchBuf.WriteString("]\n")
+
+	if _, err := inW.Write(batchBuf.Bytes()); err != nil {
+		t.Fatalf("write 1024-item < batch: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.overflowBytes.Load() > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	ob := srv.overflowBytes.Load()
+	if ob <= 0 || ob > 512 {
+		t.Fatalf("overflowBytes = %d, want compact <= 512 bytes (never ~25.2 MiB > maxOverflowBytes)", ob)
+	}
+
+	// Release head #0 and verify clean recovery.
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0,"reason":"release"}}`+"\n")
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":9999,"method":"ping"}`+"\n")
+	_ = inW.Close()
+	awaitServeDone(t, done, "Serve single-batch overflow")
+
+	bg.mu.Lock()
+	_, wrote := bg.files["/batch-overflow-never.txt"]
+	bg.mu.Unlock()
+	if wrote {
+		t.Fatal("shed 1024-item batch executed write")
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != maxQueuedFrames+3 {
+		t.Fatalf("got %d responses, want %d", len(lines), maxQueuedFrames+3)
+	}
+	var batchResp Response
+	if err := json.Unmarshal([]byte(lines[maxQueuedFrames+1]), &batchResp); err != nil {
+		t.Fatalf("unmarshal collapsed batch busy response %q: %v", lines[maxQueuedFrames+1], err)
+	}
+	if batchResp.Error == nil || batchResp.Error.Code != ErrCodeServerBusy || len(lines[maxQueuedFrames+1]) > 256 {
+		t.Fatalf("unexpected collapsed batch busy response (len=%d): %+v", len(lines[maxQueuedFrames+1]), batchResp)
+	}
 }

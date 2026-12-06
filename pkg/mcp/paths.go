@@ -301,16 +301,26 @@ func redactInlineHTTPURLs(msg string) string {
 			break
 		}
 		end := idx + schemeLen
-		// Allow IPv6 bracketed literal in the authority (e.g. https://[fd00::2]:9443/p)
-		// without treating the closing ']' of the IPv6 host as outer punctuation.
-		if end < len(msg) && msg[end] == '[' {
+		// Scan the authority segment first (up to '/', '?', '#', or an outer stop
+		// byte) so bracketed IPv6 hosts — including after userinfo@ and with RFC 6874
+		// %25zone identifiers — consume their matching ']' instead of truncating early
+		// and leaking ":port/path".
+		for end < len(msg) {
+			c := msg[end]
+			if c == '/' || c == '?' || c == '#' || isURLStopByte(c) {
+				break
+			}
+			if c == '[' && (end == idx+schemeLen || msg[end-1] == '@') {
+				end++
+				for end < len(msg) && isIPv6HostZoneByte(msg[end]) {
+					end++
+				}
+				if end < len(msg) && msg[end] == ']' {
+					end++
+				}
+				continue
+			}
 			end++
-			for end < len(msg) && isIPv6LiteralByte(msg[end]) {
-				end++
-			}
-			if end < len(msg) && msg[end] == ']' {
-				end++
-			}
 		}
 		for end < len(msg) && !isURLStopByte(msg[end]) {
 			end++
@@ -351,8 +361,11 @@ func asciiLower(s string) string {
 	return s
 }
 
-func isIPv6LiteralByte(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.' || c == '%'
+func isIPv6HostZoneByte(c byte) bool {
+	return (c >= '0' && c <= '9') ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z') ||
+		c == ':' || c == '.' || c == '%' || c == '-' || c == '_' || c == '~'
 }
 
 func isURLStopByte(c byte) bool {

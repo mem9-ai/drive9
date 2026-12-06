@@ -56,6 +56,24 @@ func TestRedactInlineHTTPURLsNonASCIIByteExpansionAndContraction(t *testing.T) {
 			wantPrefix: "KKK [redacted-url] trailing-note",
 			forbidden:  []string{"vault.corp.internal", "8443", "token", "Https://"},
 		},
+		{
+			name:       "ipv6_userinfo_authority",
+			rawErr:     "upstream https://user:pass@[fd00::2]:9443/private/object failed",
+			wantPrefix: "upstream [redacted-url] failed",
+			forbidden:  []string{"user", "pass", "fd00::2", "]:9443", "9443", "private/object"},
+		},
+		{
+			name:       "ipv6_rfc6874_zone_id",
+			rawErr:     "dial https://[fe80::1%25eth0]:9443/private/object refused",
+			wantPrefix: "dial [redacted-url] refused",
+			forbidden:  []string{"fe80::1", "eth0", "]:9443", "9443", "private/object"},
+		},
+		{
+			name:       "bracketed_ipv6_userinfo_and_complex_zone_id",
+			rawErr:     "proxy [HTTPS://admin:secret@[fe80::1%25en0_1.vlan-2~x]:9443/private/object] error",
+			wantPrefix: "proxy [[redacted-url]] error",
+			forbidden:  []string{"admin", "secret", "fe80::1", "en0_1", "vlan-2", "]:9443", "9443", "private/object"},
+		},
 	}
 
 	for _, tc := range cases {

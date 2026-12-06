@@ -695,7 +695,7 @@ async fn fs_put(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response 
         return err_code_resp(409, "path_conflict", "is a directory");
     }
 
-    let (rev, _inode) = match t
+    let (rev, inode) = match t
         .clone()
         .put_file_async(state.s3.clone(), p.clone(), req.body.to_vec(), expected)
         .await
@@ -721,7 +721,7 @@ async fn fs_put(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response 
     state.hubs.for_tenant(&t.id).publish(&p, "write", &req.actor());
     json_resp(
         200,
-        json!({ "status": "ok", "revision": rev, "size_bytes": req.body.len() }),
+        json!({ "status": "ok", "revision": rev, "resource_id": inode, "size_bytes": req.body.len() }),
     )
 }
 
@@ -1149,6 +1149,46 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             if p0 == "/" || req.path.ends_with('/') {
                 return err_resp(400, "setmeta is only supported on files");
             }
+            let body: Value = match serde_json::from_slice::<Value>(&req.body) {
+                Ok(v) if v.is_object() => v,
+                _ => return err_resp(400, "invalid request body"),
+            };
+            let exp_rev_vals: Vec<_> = req.headers.get_all("x-dat9-expected-revision").iter().collect();
+            let expected_rev: Option<i64> = if exp_rev_vals.is_empty() {
+                None
+            } else {
+                if exp_rev_vals.len() > 1 {
+                    return err_resp(400, "invalid X-Dat9-Expected-Revision header");
+                }
+                let Ok(raw) = exp_rev_vals[0].to_str() else {
+                    return err_resp(400, "invalid X-Dat9-Expected-Revision header");
+                };
+                match raw.trim().parse::<i64>() {
+                    Ok(v) if v > 0 => Some(v),
+                    _ => return err_resp(400, "invalid X-Dat9-Expected-Revision header"),
+                }
+            };
+            let exp_res_vals: Vec<_> = req.headers.get_all("x-dat9-expected-resource").iter().collect();
+            let expected_res: Option<String> = if exp_res_vals.is_empty() {
+                None
+            } else {
+                if exp_res_vals.len() > 1 {
+                    return err_resp(400, "invalid X-Dat9-Expected-Resource header");
+                }
+                let Ok(raw) = exp_res_vals[0].to_str() else {
+                    return err_resp(400, "invalid X-Dat9-Expected-Resource header");
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return err_resp(400, "invalid X-Dat9-Expected-Resource header");
+                }
+                Some(trimmed.to_string())
+            };
+            let has_tags = body.get("tags").is_some() && !body["tags"].is_null();
+            let has_desc = body.get("description").is_some() && !body["description"].is_null();
+            if !has_tags && !has_desc {
+                return err_resp(400, "setmeta requires tags or description");
+            }
             let (p, n) = match lookup(&t, &t.resolve(&p0)) {
                 Ok(v) => v,
                 Err(_) => return err_resp(404, "not found"),
@@ -1156,14 +1196,15 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             if n.is_dir() {
                 return err_resp(400, "setmeta is only supported on files");
             }
-            let body: Value = match serde_json::from_slice::<Value>(&req.body) {
-                Ok(v) if v.is_object() => v,
-                _ => return err_resp(400, "invalid request body"),
-            };
-            let has_tags = body.get("tags").is_some() && !body["tags"].is_null();
-            let has_desc = body.get("description").is_some() && !body["description"].is_null();
-            if !has_tags && !has_desc {
-                return err_resp(400, "setmeta requires tags or description");
+            if let Some(want_res) = expected_res.as_deref()
+                && n.inode != want_res
+            {
+                return err_code_resp(412, "resource_mismatch", "resource mismatch");
+            }
+            if let Some(want_rev) = expected_rev
+                && n.revision != want_rev
+            {
+                return err_code_resp(409, "revision_conflict", "revision conflict");
             }
             if has_desc {
                 let Some(desc) = body["description"].as_str() else {

@@ -51,13 +51,26 @@ func (s *Server) handleSetMeta(w http.ResponseWriter, r *http.Request, path stri
 		return
 	}
 	var expRevPtr *int64
-	if rawExpRev := strings.TrimSpace(r.Header.Get("X-Dat9-Expected-Revision")); rawExpRev != "" {
+	if revHeaders := r.Header.Values("X-Dat9-Expected-Revision"); len(revHeaders) > 0 {
+		if len(revHeaders) > 1 {
+			errJSON(w, http.StatusBadRequest, "invalid X-Dat9-Expected-Revision header")
+			return
+		}
+		rawExpRev := strings.TrimSpace(revHeaders[0])
 		expectedRev, revErr := parseExpectedRevisionHeader(rawExpRev)
-		if revErr != nil || expectedRev <= 0 {
+		if rawExpRev == "" || revErr != nil || expectedRev <= 0 {
 			errJSON(w, http.StatusBadRequest, "invalid X-Dat9-Expected-Revision header")
 			return
 		}
 		expRevPtr = &expectedRev
+	}
+	var expectedResource string
+	if resHeaders := r.Header.Values("X-Dat9-Expected-Resource"); len(resHeaders) > 0 {
+		if len(resHeaders) > 1 || strings.TrimSpace(resHeaders[0]) == "" {
+			errJSON(w, http.StatusBadRequest, "invalid X-Dat9-Expected-Resource header")
+			return
+		}
+		expectedResource = strings.TrimSpace(resHeaders[0])
 	}
 	if req.Tags == nil && req.Description == nil {
 		errJSON(w, http.StatusBadRequest, "nothing to update: provide tags and/or description")
@@ -74,7 +87,6 @@ func (s *Server) handleSetMeta(w http.ResponseWriter, r *http.Request, path stri
 		errJSON(w, http.StatusBadRequest, fmt.Sprintf("description exceeds %d characters", backend.MaxDescriptionLen))
 		return
 	}
-	expectedResource := r.Header.Get("X-Dat9-Expected-Resource")
 	revision, err := b.SetFileMetadataCtx(r.Context(), path, backend.FileMetadataUpdate{
 		Tags:               req.Tags,
 		Description:        req.Description,

@@ -120,7 +120,7 @@ func rejectBatchItemOverBudget(raw []byte) *Response {
 	return errorResponse(rawID, ErrCodeInvalidRequest, "batch response size budget exceeded")
 }
 
-func buildQueueOverflowPayload(line []byte) []byte {
+func buildQueueOverflowPayload(line []byte, maxBytes int) []byte {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 {
 		return nil
@@ -129,22 +129,39 @@ func buildQueueOverflowPayload(line []byte) []byte {
 		b, _ := json.Marshal(errorResponse(json.RawMessage("null"), ErrCodeParse, "invalid JSON"))
 		return b
 	}
+	compactBusy := func() []byte {
+		b, _ := json.Marshal(errorResponse(json.RawMessage("null"), ErrCodeServerBusy, "pending request queue full"))
+		return b
+	}
 	if trimmed[0] == '[' {
 		var items []json.RawMessage
 		if json.Unmarshal(trimmed, &items) != nil || len(items) == 0 || len(items) > maxBatchItems {
 			b, _ := json.Marshal(errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "invalid or oversized JSON-RPC batch"))
 			return b
 		}
-		resps := make([]*Response, 0, len(items))
+		encoded := make([]json.RawMessage, 0, len(items))
+		usedPlusOne := 1 // len(json.Marshal(encoded)) == 1 + sum(len(item_k)+1)
+		anyReply := false
 		for _, item := range items {
-			if r := rejectItemQueueFull(item); r != nil {
-				resps = append(resps, r)
+			r := rejectItemQueueFull(item)
+			if r == nil {
+				continue
 			}
+			anyReply = true
+			rb, err := json.Marshal(r)
+			if err != nil || maxBytes <= 0 || usedPlusOne+len(rb)+1 > maxBytes {
+				// Collapse to a single compact busy envelope when per-item replies
+				// (e.g. 1,024 HTML-escaped 4 KiB IDs -> ~25.2 MiB) would exceed the
+				// remaining maxOverflowBytes budget.
+				return compactBusy()
+			}
+			usedPlusOne += len(rb) + 1
+			encoded = append(encoded, json.RawMessage(rb))
 		}
-		if len(resps) == 0 {
+		if !anyReply {
 			return nil
 		}
-		b, _ := json.Marshal(resps)
+		b, _ := json.Marshal(encoded)
 		return b
 	}
 	r := rejectItemQueueFull(trimmed)
@@ -152,6 +169,9 @@ func buildQueueOverflowPayload(line []byte) []byte {
 		return nil
 	}
 	b, _ := json.Marshal(r)
+	if maxBytes <= 0 || len(b) > maxBytes {
+		return compactBusy()
+	}
 	return b
 }
 

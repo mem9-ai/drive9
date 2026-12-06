@@ -188,6 +188,39 @@ func TestSetMetaErrors(t *testing.T) {
 			t.Fatalf("setmeta oversized body: status = %d, want 413", resp.StatusCode)
 		}
 	})
+
+	t.Run("explicit blank or duplicate conditional headers fail closed", func(t *testing.T) {
+		for _, hdrFn := range []func(*http.Request){
+			func(r *http.Request) { r.Header.Set("X-Dat9-Expected-Revision", "") },
+			func(r *http.Request) { r.Header.Set("X-Dat9-Expected-Revision", "   ") },
+			func(r *http.Request) { r.Header.Set("X-Dat9-Expected-Revision", "0") },
+			func(r *http.Request) { r.Header.Set("X-Dat9-Expected-Revision", "-1") },
+			func(r *http.Request) {
+				r.Header.Add("X-Dat9-Expected-Revision", "1")
+				r.Header.Add("X-Dat9-Expected-Revision", "2")
+			},
+			func(r *http.Request) { r.Header.Set("X-Dat9-Expected-Resource", "") },
+			func(r *http.Request) { r.Header.Set("X-Dat9-Expected-Resource", "   ") },
+			func(r *http.Request) {
+				r.Header.Add("X-Dat9-Expected-Resource", "res-1")
+				r.Header.Add("X-Dat9-Expected-Resource", "res-2")
+			},
+		} {
+			req, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/fs/exists.txt?setmeta=1", strings.NewReader(`{"description":"x"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hdrFn(req)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("headers %v: status = %d, want 400", req.Header, resp.StatusCode)
+			}
+		}
+	})
 }
 
 // Scoped tokens may setmeta only within their write-scoped zones.
