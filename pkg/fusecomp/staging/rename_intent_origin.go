@@ -6,6 +6,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 )
 
 func cloneRenameIntentRecord(rec renameIntentRecord) renameIntentRecord {
@@ -50,6 +51,35 @@ func (ri *RenameIntent) ApplyDisplacedLosses() {
 	}
 }
 
+func (c *WriteBackCache) recordUnsyncedLossLocked(remotePath string, gen uint64) {
+	if remotePath == "" {
+		return
+	}
+	if gen == 0 {
+		gen = ^uint64(0)
+	}
+	if c.unsyncedLosses == nil {
+		c.unsyncedLosses = make(map[string]uint64)
+	}
+	prev, exists := c.unsyncedLosses[remotePath]
+	if !exists || (prev != ^uint64(0) && (gen == ^uint64(0) || gen > prev)) {
+		c.unsyncedLosses[remotePath] = gen
+	}
+}
+
+func (c *WriteBackCache) clearUnsyncedLossAtOrBelowLocked(remotePath string, gen uint64) {
+	if c.unsyncedLosses == nil {
+		return
+	}
+	prev, exists := c.unsyncedLosses[remotePath]
+	if !exists {
+		return
+	}
+	if gen == ^uint64(0) || (prev != ^uint64(0) && prev <= gen) {
+		delete(c.unsyncedLosses, remotePath)
+	}
+}
+
 func (c *WriteBackCache) installPropagatedViewLossPathLocked(dstPath string, gen uint64) bool {
 	if gen == ^uint64(0) || gen == 0 {
 		marker := ViewLoss{Path: dstPath, Error: "unreadable view loss marker"}
@@ -57,18 +87,27 @@ func (c *WriteBackCache) installPropagatedViewLossPathLocked(dstPath string, gen
 		if raw, merr := json.Marshal(&marker); merr == nil {
 			written = atomicWrite(c.lostFile(dstPath), raw) == nil
 		}
+		if written {
+			_ = fsyncDir(c.dir)
+		}
 		c.mu.Lock()
 		delete(c.lostGens, dstPath)
 		delete(c.lostOrigins, dstPath)
 		c.markLostUnknownLocked(lostHash(dstPath))
+		if written {
+			c.clearUnsyncedLossAtOrBelowLocked(dstPath, ^uint64(0))
+		} else {
+			c.recordUnsyncedLossLocked(dstPath, ^uint64(0))
+		}
 		c.mu.Unlock()
 		return written
 	}
 	c.mu.Lock()
 	curGen, hasCur := c.lostGens[dstPath]
 	_, hasUnk := c.lostUnknown[lostHash(dstPath)]
+	_, unsynced := c.unsyncedLosses[dstPath]
 	c.mu.Unlock()
-	if hasUnk || (hasCur && curGen >= gen) {
+	if !unsynced && (hasUnk || (hasCur && curGen >= gen)) {
 		return true
 	}
 	loss := ViewLoss{Path: dstPath, Generation: gen, Error: os.ErrNotExist.Error()}
@@ -76,12 +115,125 @@ func (c *WriteBackCache) installPropagatedViewLossPathLocked(dstPath string, gen
 	if raw, merr := json.Marshal(&loss); merr == nil {
 		written = atomicWrite(c.lostFile(dstPath), raw) == nil
 	}
+	if written {
+		_ = fsyncDir(c.dir)
+	}
 	c.mu.Lock()
 	if cur, ok := c.lostGens[dstPath]; !ok || cur < gen {
 		c.recordViewLossLocked(dstPath, gen)
 	}
+	if written {
+		c.clearUnsyncedLossAtOrBelowLocked(dstPath, gen)
+	} else {
+		c.recordUnsyncedLossLocked(dstPath, gen)
+	}
 	c.mu.Unlock()
 	return written
+}
+
+func (c *WriteBackCache) flushSingleUnsyncedLossLocked(remotePath string) error {
+	c.mu.Lock()
+	uGen, pending := c.unsyncedLosses[remotePath]
+	if !pending {
+		c.mu.Unlock()
+		return nil
+	}
+	liveGen, hasLive := c.lostGens[remotePath]
+	origin := c.lostOrigins[remotePath]
+	_, hasUnk := c.lostUnknown[lostHash(remotePath)]
+	if !hasLive && !hasUnk {
+		delete(c.unsyncedLosses, remotePath)
+		c.mu.Unlock()
+		return nil
+	}
+	var marker ViewLoss
+	effGen := liveGen
+	if hasUnk || uGen == ^uint64(0) || liveGen == 0 {
+		effGen = ^uint64(0)
+		marker = ViewLoss{Path: remotePath, Error: "unreadable view loss marker"}
+	} else {
+		marker = ViewLoss{
+			Path:                    remotePath,
+			Generation:              liveGen,
+			Error:                   os.ErrNotExist.Error(),
+			OriginResourceID:        origin.ResourceID,
+			OriginBornAfterCacheGen: origin.BornAfterCacheGen,
+		}
+	}
+	c.mu.Unlock()
+
+	raw, merr := json.Marshal(&marker)
+	if merr != nil {
+		return merr
+	}
+	if werr := atomicWrite(c.lostFile(remotePath), raw); werr != nil {
+		return werr
+	}
+	_ = fsyncDir(c.dir)
+	c.mu.Lock()
+	c.clearUnsyncedLossAtOrBelowLocked(remotePath, effGen)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *WriteBackCache) tryFlushUnsyncedLosses(skipPath string) {
+	c.mu.Lock()
+	if len(c.unsyncedLosses) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	paths := make([]string, 0, len(c.unsyncedLosses))
+	for p := range c.unsyncedLosses {
+		if p != skipPath {
+			paths = append(paths, p)
+		}
+	}
+	c.mu.Unlock()
+	sort.Strings(paths)
+	for _, p := range paths {
+		c.mu.Lock()
+		pl, ok := c.pathLocks[p]
+		if !ok {
+			pl = &PathLockEntry{}
+			c.pathLocks[p] = pl
+		}
+		pl.waiters++
+		c.mu.Unlock()
+		if pl.mu.TryLock() {
+			_ = c.flushSingleUnsyncedLossLocked(p)
+			pl.mu.Unlock()
+		}
+		c.mu.Lock()
+		pl.waiters--
+		if pl.waiters == 0 {
+			delete(c.pathLocks, p)
+		}
+		c.mu.Unlock()
+	}
+}
+
+func (c *WriteBackCache) flushUnsyncedLosses() error {
+	c.mu.Lock()
+	if len(c.unsyncedLosses) == 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	paths := make([]string, 0, len(c.unsyncedLosses))
+	for p := range c.unsyncedLosses {
+		paths = append(paths, p)
+	}
+	c.mu.Unlock()
+	sort.Strings(paths)
+	var joined error
+	for _, p := range paths {
+		pl := c.AcquirePathLock(p)
+		err := c.flushSingleUnsyncedLossLocked(p)
+		c.ReleasePathLock(p, pl)
+		if err != nil {
+			joined = errors.Join(joined, err)
+		}
+	}
+	return joined
 }
 
 func isIntentReplacementOrigin(origin OriginProvenance, rec renameIntentRecord, preRenameObjGen uint64) bool {
@@ -193,11 +345,12 @@ func (c *WriteBackCache) preserveDisplacedIntentLoss(
 	}
 }
 
-// FenceAmbiguousRenameEntry fences both oldPath and newPath when an in-window
-// cache entry at oldPath has unknown object provenance across a completed
-// rename, preserving oldPath's staged bytes as PendingConflict.
-func (c *WriteBackCache) FenceAmbiguousRenameEntry(oldPath, newPath string, srcPutGen uint64) {
-	if c == nil || oldPath == newPath || srcPutGen == 0 {
+// FenceAmbiguousRenamePaths fences both oldPath and newPath when an in-window
+// handle or cache entry at oldPath has unknown object provenance across a
+// completed rename, preserving any existing cached payload as PendingConflict
+// and installing a durable WitnessOnly conflict marker on any empty endpoint.
+func (c *WriteBackCache) FenceAmbiguousRenamePaths(oldPath, newPath string, modeUnknown bool) {
+	if c == nil || oldPath == "" || newPath == "" || oldPath == newPath {
 		return
 	}
 	first, second := oldPath, newPath
@@ -208,13 +361,68 @@ func (c *WriteBackCache) FenceAmbiguousRenameEntry(oldPath, newPath string, srcP
 	ps := c.AcquirePathLock(second)
 	defer c.ReleasePathLock(second, ps)
 	defer c.ReleasePathLock(first, pf)
-	c.fenceFailedDescendantMove(oldPath, newPath, srcPutGen)
+
+	c.mu.Lock()
+	var srcSup, srcOrigin uint64
+	unk := modeUnknown
+	if curSrc := c.metas[oldPath]; curSrc != nil {
+		if curSrc.ModeOutcomeUnknown || curSrc.HasLiveMode() {
+			unk = true
+		}
+		srcSup = curSrc.SupersedesPendingGen
+		srcOrigin = curSrc.OriginPutGen()
+	}
+	c.mu.Unlock()
+
+	c.fenceAmbiguousEndpointLocked(oldPath, unk, 0, 0)
+	c.fenceAmbiguousEndpointLocked(newPath, unk, srcSup, srcOrigin)
+}
+
+func (c *WriteBackCache) fenceAmbiguousEndpointLocked(remotePath string, modeUnknown bool, minSupersedes, originGen uint64) {
+	c.mu.Lock()
+	if cur, ok := c.metas[remotePath]; ok && cur != nil {
+		putGen := cur.PutGen()
+		unk := modeUnknown || cur.ModeOutcomeUnknown || cur.HasLiveMode()
+		c.mu.Unlock()
+		c.fenceCachedEntryIfPutGen(remotePath, putGen, true, unk, minSupersedes)
+		return
+	}
+	now := time.Now()
+	wGen := c.nextGen.Add(1)
+	if originGen == 0 {
+		originGen = wGen
+	}
+	witness := WriteBackMeta{
+		Path:                 remotePath,
+		Kind:                 PendingConflict,
+		UncontainedFence:     true,
+		WitnessOnly:          true,
+		ModeOutcomeUnknown:   modeUnknown,
+		SupersedesPendingGen: minSupersedes,
+		Generation:           wGen,
+		PutGeneration:        wGen,
+		OriginPutGeneration:  originGen,
+		Mtime:                now,
+		CreatedAt:            now,
+	}
+	c.setMetaLocked(remotePath, &witness)
+	metaPath := c.MetaFile(remotePath)
+	c.mu.Unlock()
+
+	if err := persistTerminalFenceMeta(metaPath, &witness); err != nil {
+		c.mu.Lock()
+		if latest, ok := c.metas[remotePath]; ok && latest != nil && latest.PutGen() == wGen {
+			c.unsyncedFences[remotePath] = wGen
+		}
+		c.mu.Unlock()
+	}
 }
 
 // CanExcludeSourceExact reports whether srcPath has no remaining unsynced
-// terminal fence, deferred metadata removal, or moved-source metadata entry, so
-// RenameIntent.ExcludeSourceExact may safely decouple future replacements at
-// srcPath from the rename intent before Complete runs.
+// terminal fence, unsynced view loss, deferred metadata removal, or
+// moved-source metadata entry, so RenameIntent.ExcludeSourceExact may safely
+// decouple future replacements at srcPath from the rename intent before
+// Complete runs.
 func (c *WriteBackCache) CanExcludeSourceExact(srcPath string, isMovedSource func(*WriteBackMeta) bool) bool {
 	if c == nil || srcPath == "" {
 		return false
@@ -224,6 +432,9 @@ func (c *WriteBackCache) CanExcludeSourceExact(srcPath string, isMovedSource fun
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, hasFence := c.unsyncedFences[srcPath]; hasFence {
+		return false
+	}
+	if _, hasLoss := c.unsyncedLosses[srcPath]; hasLoss {
 		return false
 	}
 	if _, hasRm := c.pendingMetaRemovals[srcPath]; hasRm {

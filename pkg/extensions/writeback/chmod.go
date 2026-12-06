@@ -34,7 +34,7 @@ func (w *Writeback) chmodHandleFor(path string) *bufferingHandle {
 	inspect := func(h *bufferingHandle) (eligible, uncommitted bool) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		if h.closed || h.releasing || h.unlinked || h.path != path || !h.isWritableCapableLocked() {
+		if h.closed || h.releasing || h.unlinked || h.ambiguousRenameFence || h.path != path || !h.isWritableCapableLocked() {
 			return false, false
 		}
 		return true, h.dirty || h.isNew || (!h.landed && h.trunc)
@@ -574,6 +574,9 @@ resolvePath:
 		// chmod'd the replacement through the old descriptor.
 		if own, ok := op.Handle.(fs.Handle); ok {
 			if bh := writebackHandleOf(own); bh != nil {
+				if bh.isAmbiguousRenameFenced() {
+					return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
+				}
 				h = bh
 			}
 		}

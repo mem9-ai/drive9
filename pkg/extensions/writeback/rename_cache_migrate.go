@@ -3,6 +3,7 @@ package writeback
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
@@ -19,15 +20,59 @@ const (
 type exactRenameScope struct {
 	isDir           bool
 	srcID           string
+	srcNlink        uint32
 	preRenameObjGen uint64
 	followers       map[*bufferingHandle]struct{}
 	followerSeqs    map[uint64]struct{}
 
-	probed      bool
-	dstKnown    bool
-	dstID       string
-	dstNotFound bool
-	curSrcID    string
+	probed         bool
+	dstKnown       bool
+	dstID          string
+	dstNlink       uint32
+	dstNotFound    bool
+	curSrcKnown    bool
+	curSrcID       string
+	curSrcNlink    uint32
+	curSrcNotFound bool
+}
+
+type openWindow struct {
+	w            *Writeback
+	id           uint64
+	startEpoch   uint64
+	cursorEpoch  uint64
+	origPath     string
+	dirDecisions map[uint64]exactOriginVerdict
+}
+
+type openWindowEntry struct {
+	startEpoch uint64
+	path       string
+}
+
+type recentRenameEntry struct {
+	epoch     uint64
+	oldPath   string
+	newPath   string
+	isDir     bool
+	landedRev int64
+	scope     *exactRenameScope
+}
+
+type ambiguousEndpointPair struct {
+	oldPath     string
+	newPath     string
+	modeUnknown bool
+}
+
+func (h *bufferingHandle) isAmbiguousRenameFenced() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	fenced := h.ambiguousRenameFence
+	h.mu.Unlock()
+	return fenced
 }
 
 func (h *bufferingHandle) originProvenanceLocked() staging.OriginProvenance {
@@ -118,6 +163,7 @@ func newExactRenameScope(srcStat *client.StatResult, preRenameObjGen uint64, fol
 		s.isDir = srcStat.IsDir
 		if !srcStat.IsDir {
 			s.srcID = srcStat.ResourceID
+			s.srcNlink = srcStat.Nlink
 		}
 	}
 	return s
@@ -152,57 +198,52 @@ func (s *exactRenameScope) probeDst(ctx context.Context, w *Writeback, srcPath, 
 	s.probed = true
 	probeCtx := context.WithoutCancel(ctx)
 	dstStat, dstErr := w.opts.Client.StatCtx(probeCtx, w.remotePath(dstPath))
-	if dstErr == nil && dstStat != nil {
+	if dstErr == nil && dstStat != nil && !dstStat.IsDir {
 		s.dstKnown = true
 		s.dstID = dstStat.ResourceID
-		return
-	}
-	if client.IsNotFound(dstErr) {
+		s.dstNlink = dstStat.Nlink
+	} else if client.IsNotFound(dstErr) {
 		s.dstNotFound = true
-		if curSrc, serr := w.opts.Client.StatCtx(probeCtx, w.remotePath(srcPath)); serr == nil && curSrc != nil && curSrc.Nlink <= 1 {
+	}
+	if !s.dstKnown || s.srcID == "" || s.dstID != s.srcID || s.dstNlink > 1 {
+		if curSrc, serr := w.opts.Client.StatCtx(probeCtx, w.remotePath(srcPath)); serr == nil && curSrc != nil && !curSrc.IsDir {
+			s.curSrcKnown = true
 			s.curSrcID = curSrc.ResourceID
+			s.curSrcNlink = curSrc.Nlink
+		} else if client.IsNotFound(serr) {
+			s.curSrcNotFound = true
 		}
 	}
 }
 
 func (s *exactRenameScope) classifyOrigin(origin staging.OriginProvenance, isPreHandle, unlandedNew bool) exactOriginVerdict {
-	if s == nil || s.isDir {
-		return originMoved
-	}
-	if isPreHandle {
-		if s.dstKnown && s.dstID != "" && origin.ResourceID != "" {
-			if origin.ResourceID == s.dstID {
-				return originMoved
-			}
-			return originReplacement
-		}
+	if s == nil || s.isDir || isPreHandle {
 		return originMoved
 	}
 	if origin.ResourceID != "" {
-		if s.dstKnown && s.dstID != "" {
-			if origin.ResourceID == s.dstID {
+		if s.dstKnown && s.dstNlink <= 1 && s.dstID != "" && origin.ResourceID == s.dstID {
+			return originMoved
+		}
+		if s.srcID != "" && s.srcNlink <= 1 && origin.ResourceID == s.srcID {
+			if !s.curSrcKnown || s.curSrcID != s.srcID {
 				return originMoved
 			}
+		}
+		if s.dstKnown && s.dstNlink <= 1 && s.srcID != "" && s.dstID == s.srcID && origin.ResourceID != s.dstID {
 			return originReplacement
 		}
-		if s.dstNotFound && s.srcID != "" {
-			if s.curSrcID != "" && origin.ResourceID == s.curSrcID && origin.ResourceID != s.srcID {
-				return originReplacement
-			}
-			if origin.ResourceID == s.srcID {
-				return originMoved
-			}
+		if s.curSrcKnown && s.curSrcNlink <= 1 && s.curSrcID != "" && origin.ResourceID == s.curSrcID && origin.ResourceID != s.srcID {
+			return originReplacement
 		}
 		return originUnknown
 	}
-	if origin.LazyBirthGen > 0 {
+	if origin.LazyBirthGen > 0 && origin.LazyBirthGen > s.preRenameObjGen {
 		if unlandedNew {
 			return originReplacement
 		}
-		if origin.LazyBirthGen > s.preRenameObjGen && s.srcID != "" && s.dstKnown && s.dstID == s.srcID {
+		if s.srcID != "" && s.dstKnown && s.dstNlink <= 1 && s.dstID == s.srcID {
 			return originReplacement
 		}
-		return originUnknown
 	}
 	return originUnknown
 }
@@ -254,6 +295,292 @@ func (w *Writeback) migrateRenamedCacheEntryLocked(entry *staging.WriteBackMeta,
 	return ok && dstMeta != nil && dstMeta.Kind != staging.PendingConflict && !dstMeta.ModeOutcomeUnknown
 }
 
+func (w *Writeback) beginOpenWindow(path string) *openWindow {
+	if w == nil {
+		return nil
+	}
+	w.regMu.Lock()
+	w.nextOpenWinID++
+	id := w.nextOpenWinID
+	epoch := w.renameEpoch
+	if w.activeOpenWins == nil {
+		w.activeOpenWins = make(map[uint64]openWindowEntry)
+	}
+	w.activeOpenWins[id] = openWindowEntry{startEpoch: epoch, path: path}
+	w.regMu.Unlock()
+	return &openWindow{
+		w:           w,
+		id:          id,
+		startEpoch:  epoch,
+		cursorEpoch: epoch,
+		origPath:    path,
+	}
+}
+
+func (ow *openWindow) End() {
+	if ow == nil || ow.w == nil {
+		return
+	}
+	w := ow.w
+	w.regMu.Lock()
+	delete(w.activeOpenWins, ow.id)
+	if len(w.activeOpenWins) == 0 {
+		w.recentRenames = nil
+		w.regMu.Unlock()
+		return
+	}
+	minEpoch := ^uint64(0)
+	for _, entry := range w.activeOpenWins {
+		if entry.startEpoch < minEpoch {
+			minEpoch = entry.startEpoch
+		}
+	}
+	cut := 0
+	for cut < len(w.recentRenames) && w.recentRenames[cut].epoch <= minEpoch {
+		cut++
+	}
+	if cut > 0 {
+		w.recentRenames = append([]recentRenameEntry(nil), w.recentRenames[cut:]...)
+	}
+	w.regMu.Unlock()
+}
+
+func (w *Writeback) hasActiveOpenWindowAt(path string) bool {
+	if w == nil || path == "" {
+		return false
+	}
+	w.regMu.Lock()
+	defer w.regMu.Unlock()
+	for _, entry := range w.activeOpenWins {
+		if entry.path == path {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Writeback) recordRecentRenameLocked(oldPath, newPath string, scope *exactRenameScope, landedRev int64) {
+	if scope == nil || oldPath == "" || newPath == "" || oldPath == newPath {
+		return
+	}
+	w.renameEpoch++
+	if len(w.activeOpenWins) == 0 {
+		return
+	}
+	w.recentRenames = append(w.recentRenames, recentRenameEntry{
+		epoch:     w.renameEpoch,
+		oldPath:   oldPath,
+		newPath:   newPath,
+		isDir:     scope.isDir,
+		landedRev: landedRev,
+		scope:     scope,
+	})
+}
+
+func (w *Writeback) fenceAmbiguousRenameEndpoints(oldPath, newPath string, modeUnknown bool) {
+	if w == nil || oldPath == "" || newPath == "" || oldPath == newPath {
+		return
+	}
+	ambiguousErr := fmt.Errorf("writeback: ambiguous in-window handle provenance across rename %s -> %s", oldPath, newPath)
+	if w.wbCache != nil {
+		w.wbCache.FenceAmbiguousRenamePaths(oldPath, newPath, modeUnknown)
+	}
+	w.recordTransferFailure(oldPath, ambiguousErr)
+	w.recordTransferFailure(newPath, ambiguousErr)
+}
+
+func (w *Writeback) probeLateDirRename(ctx context.Context, curPath string, entry recentRenameEntry, resID string) exactOriginVerdict {
+	if resID == "" || w == nil || w.opts.Client == nil {
+		return originUnknown
+	}
+	cand := entry.newPath + strings.TrimPrefix(curPath, entry.oldPath)
+	probeCtx := context.WithoutCancel(ctx)
+	dstStat, dstErr := w.opts.Client.StatCtx(probeCtx, w.remotePath(cand))
+	if dstErr == nil && dstStat != nil && !dstStat.IsDir && dstStat.Nlink <= 1 && dstStat.ResourceID == resID {
+		return originMoved
+	}
+	srcStat, srcErr := w.opts.Client.StatCtx(probeCtx, w.remotePath(curPath))
+	if srcErr == nil && srcStat != nil && !srcStat.IsDir && srcStat.Nlink <= 1 && srcStat.ResourceID == resID {
+		return originReplacement
+	}
+	if client.IsNotFound(srcErr) && client.IsNotFound(dstErr) {
+		return originMoved
+	}
+	return originUnknown
+}
+
+func (w *Writeback) prepareLateOpenDirProbes(ctx context.Context, h *bufferingHandle, ow *openWindow) {
+	if w == nil || h == nil || ow == nil {
+		return
+	}
+	for {
+		w.regMu.Lock()
+		if w.renameEpoch <= ow.cursorEpoch || len(w.recentRenames) == 0 {
+			w.regMu.Unlock()
+			return
+		}
+		var pending []recentRenameEntry
+		for _, entry := range w.recentRenames {
+			if entry.epoch > ow.cursorEpoch {
+				pending = append(pending, entry)
+			}
+		}
+		w.regMu.Unlock()
+		if len(pending) == 0 {
+			return
+		}
+
+		h.mu.Lock()
+		simPath := h.path
+		origin := h.originProvenanceLocked()
+		unlandedNew := h.isNew && !h.landed
+		h.mu.Unlock()
+
+		probedDir := false
+		for _, entry := range pending {
+			if !entry.isDir {
+				if simPath == entry.oldPath && entry.scope.classifyOrigin(origin, false, unlandedNew) == originMoved {
+					simPath = entry.newPath
+				}
+				continue
+			}
+			prefix := strings.TrimSuffix(entry.oldPath, "/") + "/"
+			if !strings.HasPrefix(simPath, prefix) {
+				continue
+			}
+			if _, ok := ow.dirDecisions[entry.epoch]; !ok {
+				if ow.dirDecisions == nil {
+					ow.dirDecisions = make(map[uint64]exactOriginVerdict)
+				}
+				ow.dirDecisions[entry.epoch] = w.probeLateDirRename(ctx, simPath, entry, origin.ResourceID)
+				probedDir = true
+			}
+			if ow.dirDecisions[entry.epoch] == originMoved {
+				simPath = entry.newPath + strings.TrimPrefix(simPath, entry.oldPath)
+			}
+		}
+		if !probedDir {
+			return
+		}
+	}
+}
+
+func (w *Writeback) applyLateRenamesLocked(h *bufferingHandle, ow *openWindow) (needDirProbe bool, fences []ambiguousEndpointPair) {
+	if w == nil || h == nil || ow == nil || w.renameEpoch <= ow.cursorEpoch || len(w.recentRenames) == 0 {
+		return false, nil
+	}
+	h.mu.Lock()
+	curPath := h.path
+	origin := h.originProvenanceLocked()
+	unlandedNew := h.isNew && !h.landed
+	writable := h.isWritableCapableLocked() || h.dirty || h.hasPendingMode
+	hasMode := h.hasPendingMode
+	for _, entry := range w.recentRenames {
+		if entry.epoch <= ow.cursorEpoch {
+			continue
+		}
+		if !entry.isDir {
+			if curPath != entry.oldPath {
+				ow.cursorEpoch = entry.epoch
+				continue
+			}
+			switch entry.scope.classifyOrigin(origin, false, unlandedNew) {
+			case originMoved:
+				curPath = entry.newPath
+				if entry.landedRev > h.baseRev {
+					h.baseRev = entry.landedRev
+				}
+			case originReplacement:
+				// Replacement stays at curPath.
+			case originUnknown:
+				h.ambiguousRenameFence = true
+				if writable {
+					fences = append(fences, ambiguousEndpointPair{oldPath: curPath, newPath: entry.newPath, modeUnknown: hasMode})
+				}
+			}
+			ow.cursorEpoch = entry.epoch
+			continue
+		}
+		prefix := strings.TrimSuffix(entry.oldPath, "/") + "/"
+		if !strings.HasPrefix(curPath, prefix) {
+			ow.cursorEpoch = entry.epoch
+			continue
+		}
+		verdict, ok := ow.dirDecisions[entry.epoch]
+		if !ok {
+			h.path = curPath
+			if rt, ok := h.inner.(interface{ RetargetTo(newPath string) }); ok {
+				rt.RetargetTo(curPath)
+			}
+			h.mu.Unlock()
+			return true, fences
+		}
+		cand := entry.newPath + strings.TrimPrefix(curPath, entry.oldPath)
+		switch verdict {
+		case originMoved:
+			curPath = cand
+		case originReplacement:
+		case originUnknown:
+			h.ambiguousRenameFence = true
+			if writable {
+				fences = append(fences, ambiguousEndpointPair{oldPath: curPath, newPath: cand, modeUnknown: hasMode})
+			}
+		}
+		ow.cursorEpoch = entry.epoch
+	}
+	h.path = curPath
+	if rt, ok := h.inner.(interface{ RetargetTo(newPath string) }); ok {
+		rt.RetargetTo(curPath)
+	}
+	h.mu.Unlock()
+	return false, fences
+}
+
+func (w *Writeback) trackOpenHandleWithFences(ctx context.Context, h *bufferingHandle, ow *openWindow) (string, []ambiguousEndpointPair) {
+	var allFences []ambiguousEndpointPair
+	for {
+		w.prepareLateOpenDirProbes(ctx, h, ow)
+		w.regMu.Lock()
+		needDirProbe, fences := w.applyLateRenamesLocked(h, ow)
+		allFences = append(allFences, fences...)
+		if needDirProbe {
+			w.regMu.Unlock()
+			continue
+		}
+		w.trackLocked(h)
+		effPath := h.infoSnapshot().path
+		w.regMu.Unlock()
+		return effPath, allFences
+	}
+}
+
+func (w *Writeback) trackOpenHandle(ctx context.Context, h *bufferingHandle, ow *openWindow) string {
+	effPath, fences := w.trackOpenHandleWithFences(ctx, h, ow)
+	for _, f := range fences {
+		w.fenceAmbiguousRenameEndpoints(f.oldPath, f.newPath, f.modeUnknown)
+	}
+	return effPath
+}
+
+func (w *Writeback) reconcileOpenHandlePath(ctx context.Context, h *bufferingHandle, ow *openWindow) ([]ambiguousEndpointPair, string) {
+	var allFences []ambiguousEndpointPair
+	for {
+		w.prepareLateOpenDirProbes(ctx, h, ow)
+		w.regMu.Lock()
+		needDirProbe, fences := w.applyLateRenamesLocked(h, ow)
+		allFences = append(allFences, fences...)
+		if needDirProbe {
+			w.regMu.Unlock()
+			continue
+		}
+		h.mu.Lock()
+		effPath := h.path
+		h.mu.Unlock()
+		w.regMu.Unlock()
+		return allFences, effPath
+	}
+}
+
 // settleExactRenamedCachePath atomically classifies and migrates (or conflict-
 // fences) any write-cache entry at oldPath under the (oldPath, newPath) lock
 // pair, propagates moved-object view-loss records onto newPath independently of
@@ -266,6 +593,7 @@ func (w *Writeback) settleExactRenamedCachePath(
 	renameIntent *staging.RenameIntent,
 	scope *exactRenameScope,
 	ambiguousHandle bool,
+	ambiguousMode bool,
 ) bool {
 	if w.wbCache == nil {
 		return false
@@ -307,6 +635,7 @@ func (w *Writeback) settleExactRenamedCachePath(
 	}()
 
 	submitDst := false
+	fencedAmbiguous := false
 	if m, ok := w.wbCache.GetMeta(oldPath); ok && m != nil {
 		switch scope.classifyMeta(m) {
 		case originMoved:
@@ -314,13 +643,17 @@ func (w *Writeback) settleExactRenamedCachePath(
 		case originReplacement:
 			// Replacement entry stays at oldPath.
 		case originUnknown:
+			fencedAmbiguous = true
 			ambiguousErr := fmt.Errorf("writeback: ambiguous in-window cache entry provenance across rename %s -> %s", oldPath, newPath)
-			w.wbCache.FenceAmbiguousRenameEntry(oldPath, newPath, m.PutGen())
+			w.wbCache.FenceAmbiguousRenamePaths(oldPath, newPath, ambiguousMode || m.ModeOutcomeUnknown || m.HasLiveMode())
 			w.recordTransferFailure(oldPath, ambiguousErr)
 			w.recordTransferFailure(newPath, ambiguousErr)
 		}
-	} else if ambiguousHandle {
+	}
+	if ambiguousHandle && !fencedAmbiguous {
+		submitDst = false
 		ambiguousErr := fmt.Errorf("writeback: ambiguous in-window handle provenance across rename %s -> %s", oldPath, newPath)
+		w.wbCache.FenceAmbiguousRenamePaths(oldPath, newPath, ambiguousMode)
 		w.recordTransferFailure(oldPath, ambiguousErr)
 		w.recordTransferFailure(newPath, ambiguousErr)
 	}
@@ -328,13 +661,17 @@ func (w *Writeback) settleExactRenamedCachePath(
 	if renameIntent != nil {
 		renameIntent.ApplyDisplacedLosses()
 	}
+	movedLossStayedOnSrc := false
 	if lossOrigin, hasLoss := w.wbCache.ViewLossOrigin(oldPath); hasLoss {
 		isPre := scope == nil || scope.hasFollowerSeq(lossOrigin.HandleBirthSeq)
 		if scope == nil || scope.classifyOrigin(lossOrigin, isPre, false) != originReplacement {
 			w.wbCache.RekeyViewLoss(oldPath, newPath)
+			if _, stillHas := w.wbCache.ViewLossOrigin(oldPath); stillHas {
+				movedLossStayedOnSrc = true
+			}
 		}
 	}
-	if renameIntent != nil && (scope == nil || !scope.isDir) {
+	if renameIntent != nil && !ambiguousHandle && !fencedAmbiguous && !movedLossStayedOnSrc && (scope == nil || !scope.isDir) {
 		if w.wbCache.CanExcludeSourceExact(oldPath, func(cur *staging.WriteBackMeta) bool {
 			return scope == nil || scope.classifyMeta(cur) != originReplacement
 		}) {

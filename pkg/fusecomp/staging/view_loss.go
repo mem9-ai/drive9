@@ -324,6 +324,7 @@ func (c *WriteBackCache) clearViewLossWithOriginLocked(remotePath string, gen ui
 		_, liveUnkOK := c.lostUnknown[lostHash(remotePath)]
 		if (!liveOK || liveGen <= gen) && (!liveUnkOK || gen == ^uint64(0)) {
 			c.forgetViewLossLocked(remotePath)
+			c.clearUnsyncedLossAtOrBelowLocked(remotePath, gen)
 		}
 		c.mu.Unlock()
 		return
@@ -348,6 +349,7 @@ func (c *WriteBackCache) clearViewLossWithOriginLocked(remotePath string, gen ui
 	_, liveUnkOK := c.lostUnknown[lostHash(remotePath)]
 	if (!liveOK || liveGen <= gen) && (!liveUnkOK || gen == ^uint64(0)) {
 		c.forgetViewLossLocked(remotePath)
+		c.clearUnsyncedLossAtOrBelowLocked(remotePath, gen)
 	}
 	c.mu.Unlock()
 	// The removal must survive a crash: a resurrected marker would fail barriers
@@ -484,6 +486,10 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 
 	// The mirrors are mutually exclusive: the destination is either recorded with
 	// a finite generation or unknown, never both.
+	effGen := gen
+	if unattributable {
+		effGen = ^uint64(0)
+	}
 	c.mu.Lock()
 	delete(c.lostGens, newPath)
 	delete(c.lostOrigins, newPath)
@@ -491,6 +497,11 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 		c.markLostUnknownLocked(lostHash(newPath))
 	} else {
 		c.recordViewLossWithOriginLocked(newPath, gen, origin)
+	}
+	if written {
+		c.clearUnsyncedLossAtOrBelowLocked(newPath, effGen)
+	} else {
+		c.recordUnsyncedLossLocked(newPath, effGen)
 	}
 	c.mu.Unlock()
 	if !written {

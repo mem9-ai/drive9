@@ -457,6 +457,16 @@ func (c *WriteBackCache) hasIncompleteIntentLocked(rec renameIntentRecord) bool 
 			return true
 		}
 	}
+	for p := range c.unsyncedLosses {
+		if (srcExact != "" && p == srcExact) || p == dstExact || strings.HasPrefix(p, rec.SrcPrefix) || strings.HasPrefix(p, rec.DstPrefix) {
+			return true
+		}
+	}
+	for dstPath := range rec.DisplacedLosses {
+		if _, ok := c.unsyncedLosses[dstPath]; ok {
+			return true
+		}
+	}
 	for p := range c.pendingMetaRemovals {
 		if (srcExact != "" && p == srcExact) || p == dstExact || strings.HasPrefix(p, rec.SrcPrefix) || strings.HasPrefix(p, rec.DstPrefix) {
 			return true

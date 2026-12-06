@@ -90,6 +90,7 @@ type WriteBackCache struct {
 	// have not yet been covered by SyncPending.
 	unsynced              map[string]uint64
 	unsyncedFences        map[string]uint64
+	unsyncedLosses        map[string]uint64
 	pendingMetaRemovals   map[string]uint64
 	pendingIntentRemovals map[string]renameIntentRecord
 	removedGen            map[string]uint64
@@ -313,6 +314,7 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 		metas:                 make(map[string]*WriteBackMeta),
 		unsynced:              make(map[string]uint64),
 		unsyncedFences:        make(map[string]uint64),
+		unsyncedLosses:        make(map[string]uint64),
 		pendingMetaRemovals:   make(map[string]uint64),
 		pendingIntentRemovals: make(map[string]renameIntentRecord),
 		removedGen:            make(map[string]uint64),
@@ -1491,7 +1493,7 @@ func (c *WriteBackCache) tryFlushUnsyncedFencesExcept(skipPath string) {
 		return
 	}
 	c.mu.Lock()
-	if len(c.unsyncedFences) == 0 && len(c.pendingMetaRemovals) == 0 {
+	if len(c.unsyncedFences) == 0 && len(c.unsyncedLosses) == 0 && len(c.pendingMetaRemovals) == 0 {
 		hasPendingIntents := len(c.pendingIntentRemovals) > 0
 		c.mu.Unlock()
 		if hasPendingIntents {
@@ -1527,6 +1529,7 @@ func (c *WriteBackCache) tryFlushUnsyncedFencesExcept(skipPath string) {
 		}
 		c.mu.Unlock()
 	}
+	c.tryFlushUnsyncedLosses(skipPath)
 	c.tryFlushPendingMetaRemovals(skipPath)
 	c.tryCleanupResolvedIntents()
 }
@@ -1539,7 +1542,7 @@ func (c *WriteBackCache) FlushUnsyncedFences() error {
 		return nil
 	}
 	c.mu.Lock()
-	if len(c.unsyncedFences) == 0 && len(c.pendingMetaRemovals) == 0 {
+	if len(c.unsyncedFences) == 0 && len(c.unsyncedLosses) == 0 && len(c.pendingMetaRemovals) == 0 {
 		hasPendingIntents := len(c.pendingIntentRemovals) > 0
 		c.mu.Unlock()
 		if hasPendingIntents {
@@ -1561,6 +1564,9 @@ func (c *WriteBackCache) FlushUnsyncedFences() error {
 		if err != nil {
 			joined = errors.Join(joined, err)
 		}
+	}
+	if lerr := c.flushUnsyncedLosses(); lerr != nil {
+		joined = errors.Join(joined, lerr)
 	}
 	if rerr := c.flushPendingMetaRemovals(); rerr != nil {
 		joined = errors.Join(joined, rerr)
