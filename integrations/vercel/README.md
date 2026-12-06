@@ -43,3 +43,9 @@ If the provider loses the response to `POST /v1/admin/tenants`, it preserves the
 The tests use signed local JWTs and a loopback TLS TiDB Cloud Filesystem fixture. A Vercel private installation verifies the external callbacks, project variable injection, deployed filesystem access and provider permissions.
 
 [Native integration setup](https://vercel.com/docs/integrations/create-integration/marketplace-product) · [Partner API reference](https://vercel.com/docs/integrations/create-integration/marketplace-api/reference/partner)
+
+## Open the private preview dashboard
+
+Configure `VERCEL_INTEGRATION_CLIENT_SECRET` through the service secret manager and set **Redirect Login URL** to the public HTTPS origin plus `/callback`. Use **Open in Provider** in Vercel. The server exchanges the authorization code with Vercel, verifies the user token and opens a read-only status page for administrators of the installed integration. Without this setting both browser routes return 503. Resource API callbacks continue to use their existing bearer authentication.
+
+Only the callback accepts Vercel login codes. The browser receives an encrypted, authenticated dashboard cookie valid for at most ten minutes and bounded by the Vercel identity token's expiration. The provider discards the upstream tokens. Terminate TLS at the trusted proxy and configure every access log and tracing layer to omit callback query strings, cookies and token exchange payloads. Verify a real installation, a specific resource and isolation between installations before distributing the integration.

@@ -1,3 +1,5 @@
+import sqlite3
+import requests
 import threading
 import tempfile
 import time
@@ -79,6 +81,102 @@ class MarketplaceTest(unittest.TestCase):
                                             headers=self.auth()).json, {"finalized": True})
         self.drive.remove.assert_called_once_with("test-tenant")
         self.assertEqual(self.client.delete(self.inst, headers=self.auth()).json, {"finalized": True})
+
+    def enable_sso(self):
+        self.client = make_app(self.db, self.cipher, self.identity, self.drive,
+                               sso_secret="fixture-secret").test_client()
+        self.install()
+
+    @patch("provider.requests.post")
+    def test_sso_callback_and_dashboard(self, exchange):
+        self.enable_sso()
+        self.request["name"] = "<b>notes</b>"
+        rid = self.create().json["id"]
+        for changes in ({}, {"type": "id_token"}):
+            token = self.auth(**changes)["Authorization"].split()[1]
+            exchange.return_value.status_code = 200
+            exchange.return_value.json.return_value = {"id_token": token}
+            result = self.client.get("/callback", query_string=dict(mode="sso", code="one-use",
+                                     state="opaque", resource_id=rid, url="https://ignored.example"))
+            exchange.assert_called_with("https://api.vercel.com/v1/integrations/sso/token",
+                                        json=dict(client_id="test-integration", client_secret="fixture-secret",
+                                                  code="one-use", state="opaque"), timeout=(3, 5), allow_redirects=False)
+            self.assertEqual(result.status_code, 303)
+            self.assertEqual(result.location, "/dashboard?resource_id=" + rid)
+            cookie = result.headers["Set-Cookie"]
+            for attr in ("Secure", "HttpOnly", "SameSite=Lax", "Path=/dashboard"):
+                self.assertIn(attr, cookie)
+            self.assertNotIn(token, cookie)
+            page = self.client.get(result.location)
+            self.assertEqual(page.status_code, 200)
+            self.assertIn("&lt;b&gt;notes&lt;/b&gt; (Ready)", page.text)
+            self.assertNotIn("project-fixture", page.text)
+            self.assertEqual(self.client.get("/dashboard?resource_id=absent").status_code, 404)
+            self.assertNotIn(token.encode(), Path(self.db).read_bytes())
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE installations SET account='other'")
+        self.assertEqual(self.client.get("/dashboard").status_code, 404)
+
+    @patch("provider.requests.post")
+    def test_sso_rejects_untrusted_identity_and_arguments(self, exchange):
+        self.assertEqual(self.client.get("/callback").status_code, 503)
+        self.enable_sso()
+        for query in ("", "mode=sso", "mode=other&code=c", "mode=sso&code=c&code=d",
+                      "mode=sso&code=%00", "mode=sso&code=" + "a" * 4097):
+            self.assertEqual(self.client.get("/callback?" + query).status_code, 400)
+        exchange.assert_not_called()
+        for claims, status in [({"exp": 1}, 401), ({"aud": "other"}, 401), ({"iss": "other"}, 401),
+                               ({"type": "access_token"}, 401), ({"system": True}, 403),
+                               ({"user_role": "USER"}, 403), ({"account_id": "other"}, 404),
+                               ({"installation_id": "missing"}, 404)]:
+            token = self.auth(**claims)["Authorization"].split()[1]
+            exchange.return_value.status_code = 200
+            exchange.return_value.json.return_value = {"id_token": token}
+            result = self.client.get("/callback?mode=sso&code=c")
+            self.assertEqual(result.status_code, status)
+            self.assertNotIn("Set-Cookie", result.headers)
+            self.assertNotIn("Location", result.headers)
+            self.assertEqual(result.headers["Cache-Control"], "no-store")
+            self.assertEqual(result.headers["Referrer-Policy"], "no-referrer")
+            self.assertNotIn("state", exchange.call_args.kwargs["json"])
+        self.client.set_cookie("marketplace_sso", token, path="/dashboard")
+        self.assertEqual(self.client.get("/dashboard").status_code, 401)
+
+    @patch("provider.requests.post")
+    def test_sso_cross_installation_and_session_boundaries(self, exchange):
+        self.enable_sso()
+        rid = self.create().json["id"]
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO installations VALUES (?,?)", ("another", "abc"))
+        exchange.return_value.status_code = 200
+        exchange.return_value.json.return_value = {"id_token": self.auth(
+            installation_id="another")["Authorization"].split()[1]}
+        callback = "/callback?mode=sso&code=c"
+        response = self.client.get(callback + "&resource_id=" + rid)
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn("Set-Cookie", response.headers)
+        self.assertEqual(self.client.get(callback).status_code, 303)
+        self.assertNotIn("files (Ready)", self.client.get("/dashboard").text)
+        self.assertEqual(self.client.get("/dashboard?resource_id=" + rid).status_code, 404)
+        for plaintext in (b"existing-owner-key", b'["other","another","abc","def",9999999999]',
+                          b'["dashboard-v1","another","abc","def",1]'):
+            self.client.set_cookie("marketplace_sso", self.cipher.encrypt(plaintext).decode(),
+                                   path="/dashboard")
+            self.assertEqual(self.client.get("/dashboard").status_code, 401)
+
+    @patch("provider.requests.post")
+    def test_sso_exchange_failures(self, exchange):
+        self.enable_sso()
+        for upstream, data, expected in [(400, {"error": "invalid_grant"}, 401),
+                                         (401, {"error": "invalid_client"}, 502), (302, {}, 502),
+                                         (429, {}, 503), (500, {}, 503), (200, {}, 502)]:
+            exchange.return_value.status_code = upstream
+            exchange.return_value.json.return_value = data
+            response = self.client.get("/callback?mode=sso&code=spent")
+            self.assertEqual(response.status_code, expected)
+            self.assertNotIn("Set-Cookie", response.headers)
+        exchange.side_effect = requests.Timeout()
+        self.assertEqual(self.client.get("/callback?mode=sso&code=c").status_code, 503)
 
     def test_authentication_and_isolation(self):
         self.install()

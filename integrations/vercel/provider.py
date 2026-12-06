@@ -2,6 +2,7 @@
 
 import fcntl
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -12,8 +13,8 @@ from urllib.parse import quote, urlsplit
 
 import jwt
 import requests
-from cryptography.fernet import Fernet
-from flask import Flask, g, jsonify, request
+from cryptography.fernet import Fernet, InvalidToken
+from flask import Flask, g, jsonify, redirect, render_template_string, request, url_for
 
 ISSUER = "https://marketplace.vercel.com"
 PLAN = dict(id="free-test", type="subscription", name="Free test",
@@ -72,6 +73,43 @@ class Identity:
             raise Failure(503, "Vercel signing keys unavailable") from None
         except jwt.PyJWTError:
             raise Failure(401, "Invalid Marketplace token") from None
+
+
+def sso_arg(name, limit):
+    values = request.args.getlist(name)
+    if not values:
+        return None
+    value = values[0]
+    require(len(values) == 1 and len(value.encode("utf-8")) <= limit
+            and all(c.isprintable() for c in value), 400, "Invalid login parameter")
+    return value
+
+
+def exchange_sso(code, state, client_id, secret):
+    payload = dict(code=code, client_id=client_id, client_secret=secret)
+    if state is not None:
+        payload["state"] = state
+    try:
+        response = requests.post("https://api.vercel.com/v1/integrations/sso/token",
+                                 json=payload, timeout=(3, 5), allow_redirects=False)
+    except requests.RequestException:
+        raise Failure(503, "Login service unavailable") from None
+    require(response.status_code != 429 and response.status_code < 500, 503, "Login service unavailable")
+    try:
+        result = response.json()
+    except ValueError:
+        result = None
+    if response.status_code in (400, 401, 403):
+        error = result.get("error") if isinstance(result, dict) else None
+        reason = error.get("code") if isinstance(error, dict) else error
+        if reason in ("invalid_client", "invalid_client_secret"):
+            raise Failure(502, "Login configuration error")
+        raise Failure(401, "Login code rejected")
+    require(response.status_code == 200 and isinstance(result, dict), 502, "Invalid login response")
+    token = result.get("id_token")
+    require(isinstance(token, str) and 0 < len(token) <= 16384 and token.isascii(),
+            502, "Invalid login token")
+    return token
 
 
 class Drive:
@@ -149,7 +187,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS live_names ON resources(installation, name) WH
 """
 
 
-def make_app(database, cipher, identity, drive):
+def make_app(database, cipher, identity, drive, *, sso_secret=None):
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 65536
     with closing(sqlite3.connect(database)) as db:
@@ -166,7 +204,7 @@ def make_app(database, cipher, identity, drive):
     def begin():
         if request.method == "OPTIONS":
             return "", 204
-        if request.url_rule is None:
+        if request.url_rule is None or request.endpoint in ("callback", "dashboard"):
             return
         header = request.headers.get("Authorization", "")
         require(header[:7].lower() == "bearer " and len(header) < 16384, 401, "Bearer token required")
@@ -224,6 +262,9 @@ def make_app(database, cipher, identity, drive):
     @app.after_request
     def no_cache(response):
         response.headers["Cache-Control"] = "no-store"
+        if request.path in ("/callback", "/dashboard"):
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'"
         return response
 
     @app.errorhandler(sqlite3.OperationalError)
@@ -235,6 +276,68 @@ def make_app(database, cipher, identity, drive):
     @app.errorhandler(Failure)
     def failure(error):
         return jsonify(error={"code": str(error.status), "message": error.message}), error.status
+
+    def sso_resources(installation, account, resource_id):
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            require(db.execute("SELECT 1 FROM installations WHERE id=? AND account=?",
+                               (installation, account)).fetchone(), 404, "Not found")
+            query = """SELECT name, CASE WHEN removing THEN 'Removing' WHEN project IS NULL THEN 'Pending'
+                       ELSE 'Ready' END FROM resources WHERE installation=? AND deleted=0"""
+            params = [installation]
+            if resource_id is not None:
+                query += " AND id=?"
+                params.append(resource_id)
+            rows = db.execute(query + " ORDER BY name", params).fetchall()
+            require(resource_id is None or rows, 404, "Not found")
+        return rows
+
+    @app.get("/callback")
+    def callback():
+        require(sso_secret, 503, "SSO is not configured")
+        require(request.method == "GET", 405, "GET required")
+        require(sso_arg("mode", 3) == "sso", 400, "Invalid mode")
+        code = sso_arg("code", 4096)
+        require(code, 400, "Missing code")
+        state = sso_arg("state", 4096)
+        rid = sso_arg("resource_id", 256)
+        token = exchange_sso(code, state, identity.audience, sso_secret)
+        claims = identity(token)
+        require(claims.get("type") in (None, "id_token"), 401, "ID token required")
+        subject = claims.get("sub")
+        require(isinstance(subject, str) and re.fullmatch(r"account:[0-9a-fA-F]+:user:[0-9a-fA-F]+", subject)
+                and claims.get("user_role") == "ADMIN"
+                and all(isinstance(claims.get(k), str) and 0 < len(claims[k].encode()) <= 256 and claims[k].strip()
+                        for k in ("account_id", "installation_id", "user_id")),
+                403, "Installation administrator required")
+        now = int(time.time())
+        expires = min(now + 600, int(claims["exp"]))
+        require(expires > now, 401, "Login expired")
+        inst, account = claims["installation_id"], claims["account_id"]
+        sso_resources(inst, account, rid)
+        session = cipher.encrypt(json.dumps(["dashboard-v1", inst, account, claims["user_id"], expires],
+                                            ensure_ascii=False).encode()).decode()
+        response = redirect(url_for("dashboard", resource_id=rid), code=303)
+        response.set_cookie("marketplace_sso", session, max_age=expires - now, secure=True, httponly=True,
+                            samesite="Lax", path="/dashboard")
+        return response
+
+    @app.get("/dashboard")
+    def dashboard():
+        require(sso_secret, 503, "SSO is not configured")
+        try:
+            payload = cipher.decrypt(request.cookies.get("marketplace_sso", "").encode(), ttl=600)
+            purpose, inst, account, uid, expires = json.loads(payload)
+            require(purpose == "dashboard-v1" and isinstance(expires, int)
+                    and expires > time.time(), 401, "Login expired")
+        except (InvalidToken, ValueError, TypeError):
+            raise Failure(401, "Login required") from None
+        rows = sso_resources(inst, account, sso_arg("resource_id", 256))
+        return render_template_string("""<!doctype html><html lang="en"><title>TiDB Cloud Filesystem</title>
+            <h1>TiDB Cloud Filesystem</h1>{% if rows %}<ul>
+            {% for name, status in rows %}<li>{{ name }} ({{ status }})</li>{% endfor %}</ul>
+            {% else %}<p>No filesystems in this installation.</p>{% endif %}</html>""", rows=rows)
 
     @app.get("/v1/products/drive9/plans")
     def plans():
@@ -378,4 +481,5 @@ def from_env():
     return make_app(os.environ["MARKETPLACE_DATABASE"], Fernet(os.environ["MARKETPLACE_ENCRYPTION_KEY"]),
                     Identity(os.environ["VERCEL_INTEGRATION_ID"]),
                     Drive(os.environ["DRIVE9_SERVER"], os.environ["DRIVE9_PUBLIC_KEY"],
-                          os.environ["DRIVE9_PRIVATE_KEY"]))
+                          os.environ["DRIVE9_PRIVATE_KEY"]),
+                    sso_secret=os.environ.get("VERCEL_INTEGRATION_CLIENT_SECRET"))
