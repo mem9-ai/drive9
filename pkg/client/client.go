@@ -1073,19 +1073,24 @@ func (c *Client) writeCtxConditionalDirectOnly(ctx context.Context, path string,
 	}
 	// Parse committed revision from response body.
 	var result struct {
-		Revision int64 `json:"revision"`
+		Revision   int64  `json:"revision"`
+		ResourceID string `json:"resource_id"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		// If response doesn't contain revision (old server), return 0.
 		return 0, nil
 	}
-	// Publish the revision to a bound sink: the direct-PUT path is a
-	// publication like the V2 completion, and callers that must attribute a
-	// revision to exactly this write (the extent meta layer's CAS base)
-	// cannot rely on a follow-up Stat, which may observe a later writer.
+	// Publish the revision and resource_id to bound sinks: the direct-PUT path
+	// is a publication like the V2 completion, and callers that must attribute a
+	// revision/identity to exactly this write cannot rely on a follow-up Stat.
 	if result.Revision > 0 {
 		if out := completedRevisionSinkOf(ctx); out != nil {
 			*out = result.Revision
+		}
+	}
+	if result.ResourceID != "" {
+		if out := completedResourceSinkOf(ctx); out != nil {
+			*out = result.ResourceID
 		}
 	}
 	return result.Revision, nil

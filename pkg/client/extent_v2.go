@@ -611,9 +611,24 @@ func (c *Client) TruncateExtentConditional(ctx context.Context, path string, st 
 		return nil, &StatusError{StatusCode: http.StatusConflict, Message: "content layout mismatch: the file's layout is sticky for the life of the inode"}
 	}
 	if st.Size == newSize {
+		if st.Size == 0 && st.ContentLayout == ContentLayoutExtent {
+			if sink := zeroExtentNoopIdentitySinkOf(ctx); sink != nil {
+				if sink.matched != nil {
+					*sink.matched = true
+				}
+				if sink.rev != nil && st.Revision > 0 {
+					*sink.rev = st.Revision
+				}
+				if sink.res != nil && st.ResourceID != "" {
+					*sink.res = st.ResourceID
+				}
+			}
+		}
 		return st, nil
 	}
 	callerSink := completedRevisionSinkOf(ctx)
+	callerResSink := completedResourceSinkOf(ctx)
+	noopSink := zeroExtentNoopIdentitySinkOf(ctx)
 	origResID := st.ResourceID
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 || st.Revision <= 0 {
@@ -627,15 +642,32 @@ func (c *Client) TruncateExtentConditional(ctx context.Context, path string, st 
 			if st.ContentLayout != "" && st.ContentLayout != ContentLayoutExtent {
 				return nil, &StatusError{StatusCode: http.StatusConflict, Message: "content layout mismatch: the file's layout is sticky for the life of the inode"}
 			}
-			if st.Size == newSize {
+			if st.Size == newSize && (attempt == 0 || noopSink == nil) {
+				if attempt == 0 && st.Size == 0 && st.ContentLayout == ContentLayoutExtent && noopSink != nil {
+					if noopSink.matched != nil {
+						*noopSink.matched = true
+					}
+					if noopSink.rev != nil && st.Revision > 0 {
+						*noopSink.rev = st.Revision
+					}
+					if noopSink.res != nil && st.ResourceID != "" {
+						*noopSink.res = st.ResourceID
+					}
+				}
 				return st, nil
 			}
 		}
 		if st.Revision <= 0 {
 			return nil, fmt.Errorf("%s: missing revision for extent truncate", path)
 		}
-		var landedRev int64
-		pctx := WithCompletedRevisionSink(ctx, &landedRev)
+		var (
+			landedRev int64
+			landedRes string
+		)
+		pctx := WithCompletedRevisionSink(
+			WithCompletedResourceSink(ctx, &landedRes),
+			&landedRev,
+		)
 		err = c.CommitExtentPatchExpectedResource(pctx, path, newSize, nil, st.Revision, st.ResourceID)
 		if err == nil {
 			updated := *st
@@ -643,11 +675,19 @@ func (c *Client) TruncateExtentConditional(ctx context.Context, path string, st 
 			updated.ContentLayout = ContentLayoutExtent
 			if landedRev > 0 {
 				updated.Revision = landedRev
+				if landedRes != "" {
+					updated.ResourceID = landedRes
+				}
 				if callerSink != nil {
 					*callerSink = landedRev
 				}
 			} else if fresh, serr := c.StatCtx(ctx, path); serr == nil && fresh != nil {
+				// Keep fallback StatCtx cohesive as a single snapshot (do not overwrite
+				// fresh.ResourceID if a replacement occupied path before StatCtx).
 				updated = *fresh
+			}
+			if landedRes != "" && callerResSink != nil {
+				*callerResSink = landedRes
 			}
 			return &updated, nil
 		}
@@ -1092,6 +1132,34 @@ func extentPartBytes(ra io.ReaderAt, partSize int64, n int, total int64) ([]byte
 	return buf, nil
 }
 
+type zeroExtentNoopIdentitySinkKey struct{}
+
+type zeroExtentNoopIdentitySink struct {
+	rev     *int64
+	res     *string
+	matched *bool
+}
+
+// WithZeroExtentNoopIdentitySink records the observed (revision, resource_id)
+// when an unconditional 0-byte extent write finds an already-0-byte extent
+// file and performs no server mutation. Unlike WithCompletedRevisionSink —
+// which only fires when the server echoes a newly committed revision — this
+// sink lets callers CAS-bind a subsequent metadata update to the exact 0-byte
+// state without ever using a post-mutation Stat to impersonate a missing
+// upload receipt.
+func WithZeroExtentNoopIdentitySink(ctx context.Context, rev *int64, res *string, matched *bool) context.Context {
+	return context.WithValue(ctx, zeroExtentNoopIdentitySinkKey{}, &zeroExtentNoopIdentitySink{
+		rev:     rev,
+		res:     res,
+		matched: matched,
+	})
+}
+
+func zeroExtentNoopIdentitySinkOf(ctx context.Context) *zeroExtentNoopIdentitySink {
+	v, _ := ctx.Value(zeroExtentNoopIdentitySinkKey{}).(*zeroExtentNoopIdentitySink)
+	return v
+}
+
 // writeExtentBytesConditional writes an in-memory payload (including 0 bytes)
 // through the extent upload plane, returning the committed revision when the
 // server echoes one. Used when the caller requests ContentLayoutExtent on a
@@ -1101,8 +1169,23 @@ func (c *Client) writeExtentBytesConditional(ctx context.Context, path string, d
 		return 0, err
 	}
 	callerSink := completedRevisionSinkOf(ctx)
-	var landedRev int64
-	rctx := WithCompletedRevisionSink(ctx, &landedRev)
+	callerResSink := completedResourceSinkOf(ctx)
+	callerNoopSink := zeroExtentNoopIdentitySinkOf(ctx)
+	var (
+		landedRev   int64
+		landedRes   string
+		noopRev     int64
+		noopRes     string
+		noopMatched bool
+	)
+	baseCtx := ctx
+	if callerNoopSink != nil || tags != nil || description != "" {
+		baseCtx = WithZeroExtentNoopIdentitySink(ctx, &noopRev, &noopRes, &noopMatched)
+	}
+	rctx := WithCompletedRevisionSink(
+		WithCompletedResourceSink(baseCtx, &landedRes),
+		&landedRev,
+	)
 	size := int64(len(data))
 
 	initiateStart := time.Now()
@@ -1117,8 +1200,33 @@ func (c *Client) writeExtentBytesConditional(ctx context.Context, path string, d
 			if ferr != nil {
 				return 0, ferr
 			}
+			if noopMatched && callerNoopSink != nil {
+				if callerNoopSink.matched != nil {
+					*callerNoopSink.matched = true
+				}
+				if callerNoopSink.rev != nil && noopRev > 0 {
+					*callerNoopSink.rev = noopRev
+				}
+				if callerNoopSink.res != nil && noopRes != "" {
+					*callerNoopSink.res = noopRes
+				}
+			}
 			if tags != nil || description != "" {
-				metaOpts := SetMetadataOptions{Tags: tags}
+				// Note: ordinary SDK 0-byte extent writes with tags or a non-empty
+				// description attach (ExpectedRevision, ExpectedResourceID) on a
+				// best-effort basis when echoed by the server so older servers without
+				// receipt echoes still accept additive metadata; callers clearing
+				// description="" (such as MCP ClientBackend.Write) enforce strict
+				// dual-precondition fail-closed separately.
+				metaRev, metaRes := landedRev, landedRes
+				if metaRev == 0 && metaRes == "" && noopMatched {
+					metaRev, metaRes = noopRev, noopRes
+				}
+				metaOpts := SetMetadataOptions{
+					Tags:               tags,
+					ExpectedRevision:   metaRev,
+					ExpectedResourceID: metaRes,
+				}
 				if description != "" {
 					desc := description
 					metaOpts.Description = &desc
@@ -1129,6 +1237,9 @@ func (c *Client) writeExtentBytesConditional(ctx context.Context, path string, d
 			}
 			if landedRev > 0 && callerSink != nil {
 				*callerSink = landedRev
+			}
+			if landedRes != "" && callerResSink != nil {
+				*callerResSink = landedRes
 			}
 			return rev, nil
 		}
@@ -1147,6 +1258,9 @@ func (c *Client) writeExtentBytesConditional(ctx context.Context, path string, d
 	}
 	if landedRev > 0 && callerSink != nil {
 		*callerSink = landedRev
+	}
+	if landedRes != "" && callerResSink != nil {
+		*callerResSink = landedRes
 	}
 	return landedRev, nil
 }
@@ -1260,6 +1374,11 @@ func (c *Client) createNativeExtentFileCtx(ctx context.Context, path string) (in
 			_ = c.DeleteFileConditionalCtx(ctx, path, result.Revision, result.ResourceID)
 		}
 		return 0, fmt.Errorf("server does not support 0-byte extent file creation on %s", path)
+	}
+	if result.ResourceID != "" {
+		if out := completedResourceSinkOf(ctx); out != nil {
+			*out = result.ResourceID
+		}
 	}
 	return result.Revision, nil
 }

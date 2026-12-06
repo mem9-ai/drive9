@@ -24,8 +24,10 @@ Vault secrets and admin endpoints are never exposed.
 
 flags:
   --context <name>         use a named owner or fs_scoped context from ~/.drive9/config
+                           (use --context=<name> for names starting with --)
   --root <dir>             client-side path prefix for MCP file operations (default /);
                            use an fs_scoped token for server-enforced workspace isolation
+                           (use --root=<dir> for directory names starting with --)
   --read-only              expose only read-only tools (ls, stat, read, grep, find)
   --max-read-bytes <n>     default and maximum byte cap for drive9_read (1..4194304, default 262144)
   -h, --help               show this help
@@ -38,6 +40,10 @@ type mcpOptions struct {
 	ReadOnly     bool
 	MaxReadBytes int64
 	ShowHelp     bool
+}
+
+func isMCPFlagToken(s string) bool {
+	return s == "-h" || s == "-help" || s == "--" || strings.HasPrefix(s, "--")
 }
 
 func parseMCPArgs(args []string) (mcpOptions, error) {
@@ -54,32 +60,52 @@ func parseMCPArgs(args []string) (mcpOptions, error) {
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("--context requires argument")
 			}
+			next := args[i+1]
+			if strings.TrimSpace(next) == "" {
+				return opts, fmt.Errorf("--context requires a non-empty context name")
+			}
+			if isMCPFlagToken(next) {
+				return opts, fmt.Errorf("--context requires a context name, got option %q", next)
+			}
 			i++
-			opts.ContextName = args[i]
+			opts.ContextName = next
 			opts.ContextSet = true
-			if strings.TrimSpace(opts.ContextName) == "" {
-				return opts, fmt.Errorf("--context requires a non-empty context name")
-			}
 		case strings.HasPrefix(arg, "--context="):
-			opts.ContextName = strings.TrimPrefix(arg, "--context=")
-			opts.ContextSet = true
-			if strings.TrimSpace(opts.ContextName) == "" {
+			val := strings.TrimPrefix(arg, "--context=")
+			if strings.TrimSpace(val) == "" {
 				return opts, fmt.Errorf("--context requires a non-empty context name")
 			}
+			opts.ContextName = val
+			opts.ContextSet = true
 		case arg == "--root":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("--root requires argument")
 			}
+			next := args[i+1]
+			if strings.TrimSpace(next) == "" {
+				return opts, fmt.Errorf("--root requires a non-empty directory path")
+			}
+			if isMCPFlagToken(next) {
+				return opts, fmt.Errorf("--root requires a directory path, got option %q", next)
+			}
 			i++
-			opts.RootPrefix = args[i]
+			opts.RootPrefix = next
 		case strings.HasPrefix(arg, "--root="):
-			opts.RootPrefix = strings.TrimPrefix(arg, "--root=")
+			val := strings.TrimPrefix(arg, "--root=")
+			if strings.TrimSpace(val) == "" {
+				return opts, fmt.Errorf("--root requires a non-empty directory path")
+			}
+			opts.RootPrefix = val
 		case arg == "--max-read-bytes":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("--max-read-bytes requires argument")
 			}
+			next := args[i+1]
+			if isMCPFlagToken(next) {
+				return opts, fmt.Errorf("--max-read-bytes requires an integer argument, got option %q", next)
+			}
 			i++
-			n, err := parsePositiveInt64(args[i], "--max-read-bytes")
+			n, err := parsePositiveInt64(next, "--max-read-bytes")
 			if err != nil {
 				return opts, err
 			}
@@ -114,7 +140,7 @@ func validateMCPServerURL(raw string) error {
 }
 
 func resolveMCPClient(contextName string, contextSet bool) (*client.Client, error) {
-	if contextSet || strings.TrimSpace(contextName) != "" {
+	if contextSet || contextName != "" {
 		if strings.TrimSpace(contextName) == "" {
 			return nil, fmt.Errorf("--context requires a non-empty context name")
 		}
@@ -136,7 +162,7 @@ func resolveMCPClient(contextName string, contextSet bool) (*client.Client, erro
 		if err := validateMCPServerURL(r.Server); err != nil {
 			return nil, err
 		}
-		return client.New(r.Server, r.APIKey), nil
+		return newPacingClient(r.Server, r.APIKey), nil
 	case CredentialDelegated:
 		return nil, fmt.Errorf("mcp requires an owner or fs_scoped context (delegated vault tokens are not supported)")
 	default:

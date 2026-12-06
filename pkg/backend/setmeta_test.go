@@ -223,4 +223,10 @@ func TestSetFileMetadataErrors(t *testing.T) {
 	if _, err := b.SetFileMetadataCtx(ctx, "/dir", FileMetadataUpdate{Tags: map[string]string{"a": "b"}}); !errors.Is(err, ErrSetMetadataOnDirectory) {
 		t.Fatalf("directory err = %v, want ErrSetMetadataOnDirectory", err)
 	}
+	for _, badRev := range []int64{0, -1} {
+		rev := badRev
+		if _, err := b.SetFileMetadataCtx(ctx, "/f.txt", FileMetadataUpdate{Tags: map[string]string{"a": "b"}, ExpectedRevision: &rev}); !errors.Is(err, ErrInvalidExpectedRevision) {
+			t.Fatalf("ExpectedRevision=%d err = %v, want ErrInvalidExpectedRevision", badRev, err)
+		}
+	}
 }

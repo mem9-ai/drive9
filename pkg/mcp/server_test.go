@@ -300,9 +300,10 @@ func TestReadOnlyModeOmitsAndBlocksWriteTools(t *testing.T) {
 	if len(listRes.Tools) != 5 {
 		t.Fatalf("read-only tools count = %d, want 5", len(listRes.Tools))
 	}
-	for _, tool := range listRes.Tools {
-		if isWriteTool(tool.Name) {
-			t.Errorf("write tool %q advertised in read-only mode", tool.Name)
+	wantRO := []string{"drive9_ls", "drive9_stat", "drive9_read", "drive9_grep", "drive9_find"}
+	for i, wantName := range wantRO {
+		if listRes.Tools[i].Name != wantName {
+			t.Errorf("read-only tool[%d] = %q, want %q", i, listRes.Tools[i].Name, wantName)
 		}
 	}
 
@@ -635,11 +636,18 @@ func TestRootPrefixFiltersOutOfScopeSearchAndRedactsErrors(t *testing.T) {
 		}
 	}
 
-	// Real ClientBackend HTTP transport errors (*url.Error) across all 10 tools +
-	// mid-stream body read error (all 11 backend error paths) must drop origin URL
-	// and scoped /v1/fs/workspace/... path while preserving the underlying cause.
+	// Real ClientBackend HTTP transport errors (*url.Error / *net.OpError) across all
+	// 10 tools must strip origin URL, host, IP, port, and scoped /v1/fs/workspace/...
+	// path while preserving the underlying failure category.
 	closedTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	closedURL := closedTS.URL
+	parsedClosed, err := url.Parse(closedURL)
+	if err != nil {
+		t.Fatalf("parse closedURL: %v", err)
+	}
+	closedHostPort := parsedClosed.Host
+	closedHostname := parsedClosed.Hostname()
+	closedPort := parsedClosed.Port()
 	closedTS.Close()
 
 	closedCli := client.New(closedURL, "drive9_test_key")
@@ -673,8 +681,10 @@ func TestRootPrefixFiltersOutOfScopeSearchAndRedactsErrors(t *testing.T) {
 			t.Fatalf("transport step %d expected tool error", i+1)
 		}
 		txt := tr.Content[0].Text
-		if strings.Contains(txt, closedURL) || strings.Contains(txt, "/workspace") || strings.Contains(txt, "/v1/fs") {
-			t.Errorf("transport step %d leaked backend URL or scoped root in %q", i+1, txt)
+		for _, forbidden := range []string{closedURL, closedHostPort, closedHostname, closedPort, "/workspace", "/v1/fs"} {
+			if forbidden != "" && strings.Contains(txt, forbidden) {
+				t.Errorf("transport step %d leaked %q in %q", i+1, forbidden, txt)
+			}
 		}
 		if !strings.Contains(txt, "connect") && !strings.Contains(txt, "refused") {
 			t.Errorf("transport step %d lost underlying transport cause in %q", i+1, txt)
@@ -790,14 +800,19 @@ func TestJSONRPCBatchInvalidObjectsIDValidationAndAnnotations(t *testing.T) {
 		`{"jsonrpc":"2.0","id":7,"method":123}`,
 		`{"jsonrpc":2,"id":"bad-ver","method":"ping"}`,
 		`{"jsonrpc":"2.0","method":123}`,
+		`{"jsonrpc":"2.0","id":1.5,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":1e2,"method":"ping"}`,
 	)
-	if len(resps) != 10 {
-		t.Fatalf("got %d responses, want 10", len(resps))
+	if len(resps) != 12 {
+		t.Fatalf("got %d responses, want 12", len(resps))
 	}
-	for _, idx := range []int{0, 1, 2, 3, 5, 6, 7, 8, 9} {
+	for _, idx := range []int{0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11} {
 		if resps[idx].Error == nil || resps[idx].Error.Code != ErrCodeInvalidRequest {
 			t.Errorf("resp[%d].Error = %+v, want InvalidRequest (-32600)", idx, resps[idx].Error)
 		}
+	}
+	if string(resps[10].ID) != "null" || string(resps[11].ID) != "null" {
+		t.Errorf("fractional/exponent ids must report id=null, got %s and %s", resps[10].ID, resps[11].ID)
 	}
 	if string(resps[5].ID) != "null" || string(resps[6].ID) != "null" || string(resps[9].ID) != "null" {
 		t.Errorf("scalar/missing-id invalid requests must report id=null: %s, %s, %s", resps[5].ID, resps[6].ID, resps[9].ID)
@@ -867,8 +882,11 @@ func TestJSONRPCBatchInvalidObjectsIDValidationAndAnnotations(t *testing.T) {
 }
 
 func TestClientBackendMkdirDefaultModeAndClearDescriptionPartialError(t *testing.T) {
-	var mkdirRawQuery string
-	var gotDescHeader string
+	var (
+		obsMu         sync.Mutex
+		mkdirRawQuery string
+		gotDescHeader string
+	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/status" {
 			w.Header().Set("Content-Type", "application/json")
@@ -880,13 +898,28 @@ func TestClientBackendMkdirDefaultModeAndClearDescriptionPartialError(t *testing
 		case r.Method == http.MethodHead:
 			http.Error(w, "not found", http.StatusNotFound)
 		case r.Method == http.MethodPost && q.Has("mkdir"):
+			obsMu.Lock()
 			mkdirRawQuery = r.URL.RawQuery
+			obsMu.Unlock()
 			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodPost && q.Has("setmeta"):
+			if r.Header.Get("X-Dat9-Expected-Revision") == "0" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid X-Dat9-Expected-Revision header"})
+				return
+			}
+			obsMu.Lock()
+			mkdirRawQuery = "setmeta-called"
+			obsMu.Unlock()
 			http.Error(w, "setmeta unavailable", http.StatusInternalServerError)
 		case r.Method == http.MethodPut:
+			obsMu.Lock()
 			gotDescHeader = r.Header.Get("X-Dat9-Description")
+			obsMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "revision": 1, "resource_id": "res-1"})
 		default:
 			http.Error(w, "unexpected", http.StatusMethodNotAllowed)
 		}
@@ -902,21 +935,33 @@ func TestClientBackendMkdirDefaultModeAndClearDescriptionPartialError(t *testing
 	if err := be.Mkdir(context.Background(), "/newdir/"); err != nil {
 		t.Fatalf("Mkdir: %v", err)
 	}
-	if strings.Contains(mkdirRawQuery, "mode=0") {
-		t.Fatalf("Mkdir sent rawQuery %q with mode=0; expected default 0755", mkdirRawQuery)
+	obsMu.Lock()
+	gotMkdirQuery := mkdirRawQuery
+	obsMu.Unlock()
+	if strings.Contains(gotMkdirQuery, "mode=0") {
+		t.Fatalf("Mkdir sent rawQuery %q with mode=0; expected default 0755", gotMkdirQuery)
 	}
 
 	desc := "atomic desc"
 	if err := be.Write(context.Background(), "/a.txt", []byte("hi"), map[string]string{"k": "v"}, &desc); err != nil {
 		t.Fatalf("Write with description: %v", err)
 	}
-	if gotDescHeader != "atomic desc" {
-		t.Errorf("X-Dat9-Description = %q, want 'atomic desc'", gotDescHeader)
+	obsMu.Lock()
+	observedDesc := gotDescHeader
+	obsMu.Unlock()
+	if observedDesc != "atomic desc" {
+		t.Errorf("X-Dat9-Description = %q, want 'atomic desc'", observedDesc)
 	}
 
 	emptyDesc := ""
 	err = be.Write(context.Background(), "/a.txt", []byte("hi"), nil, &emptyDesc)
-	if err == nil || !strings.Contains(err.Error(), "content written") {
-		t.Fatalf("clearing description error = %v, want explicit partial-success message", err)
+	if err == nil || !strings.Contains(err.Error(), "clearing description failed") {
+		t.Fatalf("clearing description error = %v, want explicit clearing description failed message", err)
+	}
+	obsMu.Lock()
+	setmetaMarker := mkdirRawQuery
+	obsMu.Unlock()
+	if setmetaMarker != "setmeta-called" {
+		t.Fatalf("setmeta handler was not invoked; marker = %q", setmetaMarker)
 	}
 }

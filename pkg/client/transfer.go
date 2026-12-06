@@ -1252,12 +1252,18 @@ func (c *Client) completeUploadWithOptions(ctx context.Context, uploadID string,
 	if resp.StatusCode >= 300 {
 		return markCommitAttempt(readError(resp))
 	}
-	// The server may echo the landed object's resource identity: publish
-	// it to any bound writer so a post-upload stat outage cannot lose the
-	// ownership proof.
-	if id, _ := completedEchoOf(resp); id != "" {
+	// The server may echo the landed object's resource identity and committed
+	// revision: publish both to any bound writer so a post-upload stat outage
+	// cannot lose ownership or CAS preconditions.
+	id, rev := completedEchoOf(resp)
+	if id != "" {
 		if out := completedResourceSinkOf(ctx); out != nil {
 			*out = id
+		}
+	}
+	if rev > 0 {
+		if out := completedRevisionSinkOf(ctx); out != nil {
+			*out = rev
 		}
 	}
 	return nil

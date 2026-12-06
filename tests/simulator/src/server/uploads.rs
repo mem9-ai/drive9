@@ -315,7 +315,7 @@ pub async fn v1_complete(
         )
         .await
     {
-        Ok((rev, _inode)) => {
+        Ok((rev, inode)) => {
             if let Some(tags) = tags_opt
                 && !tags.is_empty()
             {
@@ -325,7 +325,7 @@ pub async fn v1_complete(
             t.drop_parts(&id);
             state.meta.drop_upload_owner(&id);
             state.hubs.for_tenant(&t.id).publish(&row.path, "write", &actor);
-            json_resp(200, json!({"status": "ok", "revision": rev}))
+            json_resp(200, json!({"status": "ok", "revision": rev, "resource_id": inode}))
         }
         Err(StoreError::PathConflict) => err_code_resp(409, "revision_conflict", "path conflict"),
         Err(e) => err_resp(500, &format!("commit upload: {e:?}")),

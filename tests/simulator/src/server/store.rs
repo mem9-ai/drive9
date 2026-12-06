@@ -1095,6 +1095,63 @@ impl TenantDb {
         Ok(())
     }
 
+    /// Atomically resolves `p`, verifies it is a non-directory node matching
+    /// `expected_res` and `expected_rev` (returning `PathConflict` on mismatch,
+    /// mirroring Go's `SetFileMetadataCtx` -> `409 Conflict`), and applies any
+    /// requested `tags` and/or `description` under a single SQLite mutex +
+    /// transaction without changing `revision`.
+    pub fn set_metadata_conditional(
+        &self,
+        p: &str,
+        tags: Option<&BTreeMap<String, String>>,
+        desc: Option<&str>,
+        expected_rev: Option<i64>,
+        expected_res: Option<&str>,
+    ) -> Result<(String, i64, bool), StoreError> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction().map_err(StoreError::Db)?;
+        let resolved = Self::resolve_conn(&tx, p);
+        let node = match Self::get_node_conn(&tx, &resolved) {
+            Ok(n) => n,
+            Err(StoreError::NotFound) => {
+                if Self::get_node_conn(&tx, &format!("{resolved}/")).is_ok() {
+                    return Ok((resolved, 0, true));
+                }
+                return Err(StoreError::NotFound);
+            }
+            Err(e) => return Err(e),
+        };
+        if node.is_dir() {
+            return Ok((resolved, 0, true));
+        }
+        if let Some(want_res) = expected_res
+            && node.inode != want_res
+        {
+            return Err(StoreError::PathConflict);
+        }
+        if let Some(want_rev) = expected_rev
+            && node.revision != want_rev
+        {
+            return Err(StoreError::PathConflict);
+        }
+        if let Some(tmap) = tags {
+            tx.execute(
+                "UPDATE file_nodes SET tags = ?1 WHERE path = ?2",
+                rusqlite::params![encode_tags(tmap), &resolved],
+            )
+            .map_err(StoreError::Db)?;
+        }
+        if let Some(d) = desc {
+            tx.execute(
+                "UPDATE file_nodes SET description = ?1 WHERE path = ?2",
+                rusqlite::params![d, &resolved],
+            )
+            .map_err(StoreError::Db)?;
+        }
+        tx.commit().map_err(StoreError::Db)?;
+        Ok((resolved, node.revision, false))
+    }
+
     // ------------------------------------------------------- extent layout
 
     pub fn extent_slices(&self, path: &str, chunk: i64) -> Vec<Slice> {

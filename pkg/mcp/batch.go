@@ -1,0 +1,276 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+)
+
+func (s *Server) handleBatchWithEntries(ctx context.Context, raw []byte, entries []*inflightEntry, w io.Writer) error {
+	if !json.Valid(raw) {
+		return s.writePayload(w, errorResponse(json.RawMessage("null"), ErrCodeParse, "invalid JSON batch"))
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return s.writePayload(w, errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, fmt.Sprintf("invalid JSON-RPC batch: %v", err)))
+	}
+	if len(items) == 0 {
+		return s.writePayload(w, errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "empty JSON-RPC batch"))
+	}
+	if len(items) > maxBatchItems {
+		return s.writePayload(w, errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, fmt.Sprintf("JSON-RPC batch exceeds maximum %d items", maxBatchItems)))
+	}
+
+	// Parse each batch item's JSON-RPC envelope once and reuse it across
+	// rejection sizing, mutation response budgeting, and dispatch.
+	parsedItems := make([]parsedEnvelope, len(items))
+	for i, item := range items {
+		parsedItems[i] = parseEnvelope(item)
+	}
+
+	// Precompute exact rejection payloads and suffix byte budgets so the
+	// serialized batch array is mathematically guaranteed <= maxBatchResponseBytes
+	// regardless of double-JSON control-char escaping, oversized IDs, or
+	// trailing rejected items, while never dropping an executed mutation's reply.
+	rejectResps := make([][]byte, len(items))
+	suffixCost := make([]int, len(items)+1)
+	for i := len(items) - 1; i >= 0; i-- {
+		rej := rejectBatchItemOverBudget(parsedItems[i])
+		if rej == nil {
+			suffixCost[i] = suffixCost[i+1]
+			continue
+		}
+		rb, err := json.Marshal(rej)
+		if err != nil {
+			return fmt.Errorf("marshal batch rejection item: %w", err)
+		}
+		rejectResps[i] = rb
+		suffixCost[i] = suffixCost[i+1] + len(rb) + 1
+	}
+
+	encodedResps := make([]json.RawMessage, 0, len(items))
+	// For m >= 1 elements, len(json.Marshal(encodedResps)) == 1 + sum(len(r_k)+1).
+	usedPlusOne := 1
+	budgetExceeded := false
+
+	for i, item := range items {
+		minExecCost, isMutation := mutationResponseBoundsFromParsed(parsedItems[i], len(rejectResps[i]))
+		if budgetExceeded || usedPlusOne+minExecCost+suffixCost[i+1] > maxBatchResponseBytes {
+			budgetExceeded = true
+			s.releaseInflightEntry(entryAt(entries, i))
+			if rb := rejectResps[i]; rb != nil {
+				usedPlusOne += len(rb) + 1
+				encodedResps = append(encodedResps, json.RawMessage(rb))
+			}
+			continue
+		}
+
+		resp := s.handleSingleRawWithEntry(ctx, item, entryAt(entries, i))
+		if resp == nil {
+			continue
+		}
+		b, err := json.Marshal(resp)
+		if err != nil {
+			return fmt.Errorf("marshal batch item response: %w", err)
+		}
+		if usedPlusOne+len(b)+1+suffixCost[i+1] > maxBatchResponseBytes {
+			if isMutation {
+				// Never discard or replace an already-executed mutation's receipt;
+				// reject remaining trailing items instead (whose suffixCost is guaranteed
+				// to fit because minExecCost reserved an upper bound for this item).
+				budgetExceeded = true
+			} else {
+				budgetExceeded = true
+				if rb := rejectResps[i]; rb != nil {
+					b = rb
+				}
+			}
+		}
+		usedPlusOne += len(b) + 1
+		encodedResps = append(encodedResps, json.RawMessage(b))
+	}
+
+	if len(encodedResps) == 0 {
+		return nil
+	}
+	return s.writePayload(w, encodedResps)
+}
+
+func rejectBatchItemOverBudget(pe parsedEnvelope) *Response {
+	switch pe.status {
+	case envNotification:
+		return nil
+	case envInvalidID:
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "request id must be a string or integer")
+	case envRequest:
+		return errorResponse(pe.rawID, ErrCodeInvalidRequest, "batch response size budget exceeded")
+	case envInvalidVersionOrMethod:
+		if len(pe.rawID) > 0 {
+			return errorResponse(pe.rawID, ErrCodeInvalidRequest, "batch response size budget exceeded")
+		}
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "batch response size budget exceeded")
+	default:
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "batch response size budget exceeded")
+	}
+}
+
+// marshalJSONNoEscape serializes v as single-line JSON without HTML-escaping
+// '<', '>', or '&', keeping valid 4 KiB request IDs at 1x raw size (~4.07 MiB
+// worst-case for a 1,024-item batch instead of ~25.2 MiB under json.Marshal)
+// while preserving every valid request ID and JSON-RPC batch response shape.
+func marshalJSONNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func buildQueueOverflowPayload(line []byte, _ int) []byte {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if !json.Valid(trimmed) {
+		b, _ := marshalJSONNoEscape(errorResponse(json.RawMessage("null"), ErrCodeParse, "invalid JSON"))
+		return b
+	}
+	if trimmed[0] == '[' {
+		var items []json.RawMessage
+		if json.Unmarshal(trimmed, &items) != nil || len(items) == 0 || len(items) > maxBatchItems {
+			b, _ := marshalJSONNoEscape(errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "invalid or oversized JSON-RPC batch"))
+			return b
+		}
+		resps := make([]*Response, 0, len(items))
+		for _, item := range items {
+			if r := rejectItemQueueFull(parseEnvelope(item)); r != nil {
+				resps = append(resps, r)
+			}
+		}
+		if len(resps) == 0 {
+			return nil
+		}
+		b, _ := marshalJSONNoEscape(resps)
+		return b
+	}
+	r := rejectItemQueueFull(parseEnvelope(trimmed))
+	if r == nil {
+		return nil
+	}
+	b, _ := marshalJSONNoEscape(r)
+	return b
+}
+
+func rejectItemQueueFull(pe parsedEnvelope) *Response {
+	switch pe.status {
+	case envNotification:
+		return nil
+	case envInvalidJSON, envNotObject:
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "JSON-RPC request must be an object")
+	case envInvalidEnvelope:
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "invalid JSON-RPC request")
+	case envInvalidID:
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "request id must be a string or integer")
+	case envInvalidVersionOrMethod:
+		respID := json.RawMessage("null")
+		if len(pe.rawID) > 0 {
+			respID = pe.rawID
+		}
+		return errorResponse(respID, ErrCodeInvalidRequest, "request must set jsonrpc \"2.0\" and a non-empty method")
+	default:
+		return errorResponse(pe.rawID, ErrCodeServerBusy, "pending request queue full")
+	}
+}
+
+// mutationResponseBoundsFromParsed computes a strict pre-execution byte upper
+// bound on len(json.Marshal(resp))+1 for any mutating tools/call item (derived
+// directly from toolRegistry's !spec.readOnly metadata), accounting for
+// double-JSON escaping of echoed path / src+dst strings regardless of path length.
+func mutationResponseBoundsFromParsed(pe parsedEnvelope, rejLen int) (int, bool) {
+	minBound := minReadItemBudget
+	if rejLen+1 > minBound {
+		minBound = rejLen + 1
+	}
+	if pe.status != envRequest || pe.method != "tools/call" {
+		return minBound, false
+	}
+	var params CallToolParams
+	if json.Unmarshal(pe.params, &params) != nil {
+		return minBound, false
+	}
+	spec, ok := lookupToolSpec(params.Name)
+	if !ok || spec.readOnly {
+		return minBound, false
+	}
+	if spec.receiptBound == nil {
+		// Fail closed if a future mutating tool is added without a receipt bound.
+		return maxFrameBytes + 1, true
+	}
+	idBytes := marshaledRawIDBytes(pe.rawID)
+	pathCost := spec.receiptBound(params.Arguments)
+	total := idBytes + pathCost + 7*maxSanitizedErrorBytes + 4096
+	if rejLen+1 > total {
+		total = rejLen + 1
+	}
+	return total, true
+}
+
+func singlePathReceiptBound(rawArgs json.RawMessage) int {
+	argTrim := bytes.TrimSpace(rawArgs)
+	var a struct {
+		Path string `json:"path"`
+	}
+	if len(argTrim) == 0 || argTrim[0] != '{' || json.Unmarshal(argTrim, &a) != nil {
+		return 0
+	}
+	return escapedDisplayPathBound(a.Path)
+}
+
+func pairPathReceiptBound(rawArgs json.RawMessage) int {
+	argTrim := bytes.TrimSpace(rawArgs)
+	var a struct {
+		Src string `json:"src"`
+		Dst string `json:"dst"`
+	}
+	if len(argTrim) == 0 || argTrim[0] != '{' || json.Unmarshal(argTrim, &a) != nil {
+		return 0
+	}
+	return escapedDisplayPathBound(a.Src) + escapedDisplayPathBound(a.Dst)
+}
+
+func marshaledRawIDBytes(rawID []byte) int {
+	if encoded, err := json.Marshal(json.RawMessage(rawID)); err == nil {
+		return len(encoded)
+	}
+	return 6 * len(rawID)
+}
+
+func escapedDisplayPathBound(raw string) int {
+	if raw == "" {
+		return 16
+	}
+	cleaned, err := normalizePath(raw, true)
+	if err != nil {
+		// Invalid paths fail before any Backend mutation and are truncated to maxSanitizedErrorBytes.
+		return 16
+	}
+	n := 16
+	for i := 0; i < len(cleaned); i++ {
+		b := cleaned[i]
+		switch {
+		case b == '"' || b == '\\':
+			n += 4
+		case b == '\n' || b == '\r' || b == '\t':
+			n += 3
+		case b < 0x20 || b == '<' || b == '>' || b == '&' || b >= 0x80:
+			n += 7
+		default:
+			n++
+		}
+	}
+	return n
+}

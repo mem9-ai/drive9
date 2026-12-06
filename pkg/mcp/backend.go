@@ -3,9 +3,12 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
+	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/mem9-ai/drive9/pkg/backend"
@@ -13,6 +16,11 @@ import (
 )
 
 const defaultDirMode uint32 = 0o755
+
+// errPartialWrite marks errors returned after file bytes have already landed
+// (for example, post-write conditional metadata clear failure) so JSON-RPC
+// cancellation handling never replaces a partial-write report with -32800.
+var errPartialWrite = errors.New("content written")
 
 // Backend defines the narrow drive9 filesystem operations exposed by the MCP
 // server. Vault, admin, and raw SQL operations are intentionally excluded.
@@ -49,7 +57,9 @@ func validateDescription(desc string) error {
 
 // ClientBackend adapts *client.Client to Backend.
 type ClientBackend struct {
-	client *client.Client
+	client        *client.Client
+	redactTokens  []string
+	condSetMetaOK atomic.Bool
 }
 
 // NewClientBackend wraps a drive9 HTTP client for MCP tool execution.
@@ -57,11 +67,44 @@ func NewClientBackend(c *client.Client) (*ClientBackend, error) {
 	if c == nil {
 		return nil, fmt.Errorf("drive9 client is required")
 	}
-	return &ClientBackend{client: c}, nil
+	var tokens []string
+	if raw := strings.TrimSpace(c.BaseURL()); raw != "" {
+		tokens = append(tokens, raw)
+		if u, err := url.Parse(raw); err == nil {
+			if u.Host != "" {
+				tokens = append(tokens, u.Host)
+			}
+			if h := u.Hostname(); h != "" {
+				tokens = append(tokens, h)
+			}
+		}
+	}
+	return &ClientBackend{client: c, redactTokens: tokens}, nil
+}
+
+func (b *ClientBackend) backendEndpoints() []string {
+	return b.redactTokens
+}
+
+type boundedListBackend interface {
+	ListBounded(ctx context.Context, path string, maxEntries int) ([]client.FileInfo, error)
 }
 
 func (b *ClientBackend) List(ctx context.Context, path string) ([]client.FileInfo, error) {
-	return b.client.ListCtx(ctx, path)
+	return b.ListBounded(ctx, path, DefaultMaxListEntries+1)
+}
+
+// ListBounded fetches up to maxEntries directory items while capping each HTTP
+// response body at maxListResponseBytes.
+func (b *ClientBackend) ListBounded(ctx context.Context, path string, maxEntries int) ([]client.FileInfo, error) {
+	if maxEntries < 1 {
+		maxEntries = DefaultMaxListEntries + 1
+	}
+	res, err := b.client.ListWithOptionsCtx(ctx, path, client.ListOptions{
+		Limit:            maxEntries,
+		MaxResponseBytes: maxListResponseBytes,
+	})
+	return res.Entries, err
 }
 
 func (b *ClientBackend) Stat(ctx context.Context, path string) (*client.StatMetadataResult, error) {
@@ -78,6 +121,12 @@ func (b *ClientBackend) Write(ctx context.Context, path string, data []byte, tag
 			return err
 		}
 	}
+	if description != nil && *description == "" && !b.condSetMetaOK.Load() {
+		if err := client.ProbeConditionalSetMetaCtx(ctx, b.client, path); err != nil {
+			return err
+		}
+		b.condSetMetaOK.Store(true)
+	}
 	var opts []client.WriteOption
 	if tags != nil {
 		opts = append(opts, client.WithTags(tags))
@@ -85,13 +134,42 @@ func (b *ClientBackend) Write(ctx context.Context, path string, data []byte, tag
 	if description != nil && *description != "" {
 		opts = append(opts, client.WithDescription(*description))
 	}
-	if _, err := b.client.WriteStreamWithSummary(ctx, path, bytes.NewReader(data), int64(len(data)), nil, opts...); err != nil {
+	var (
+		committedRevision   int64
+		committedResourceID string
+		noopZeroRev         int64
+		noopZeroRes         string
+		noopZeroMatched     bool
+	)
+	writeCtx := client.WithCompletedRevisionSink(
+		client.WithCompletedResourceSink(ctx, &committedResourceID),
+		&committedRevision,
+	)
+	if len(data) == 0 && description != nil && *description == "" {
+		writeCtx = client.WithZeroExtentNoopIdentitySink(writeCtx, &noopZeroRev, &noopZeroRes, &noopZeroMatched)
+	}
+	if _, err := b.client.WriteStreamWithSummary(writeCtx, path, bytes.NewReader(data), int64(len(data)), nil, opts...); err != nil {
 		return err
 	}
-	// Explicitly clearing an existing description with "" requires SetMetadataCtx.
+	// Explicitly clearing an existing description with "" requires SetMetadataCtx,
+	// bound to the revision and resource_id committed by this Write (or observed on
+	// a zero-mutation 0-byte extent no-op) so a concurrent overwrite or replacement
+	// file's description is never wiped.
 	if description != nil && *description == "" {
-		if err := b.client.SetMetadataCtx(ctx, path, client.SetMetadataOptions{Description: description}); err != nil {
-			return fmt.Errorf("content written, but clearing description failed: %w", err)
+		if noopZeroMatched && committedRevision == 0 && committedResourceID == "" {
+			committedRevision = noopZeroRev
+			committedResourceID = noopZeroRes
+		}
+		if committedRevision <= 0 || strings.TrimSpace(committedResourceID) == "" {
+			return fmt.Errorf("%w, but clearing description aborted: write response missing revision or resource_id precondition", errPartialWrite)
+		}
+		metaOpts := client.SetMetadataOptions{
+			Description:        description,
+			ExpectedRevision:   committedRevision,
+			ExpectedResourceID: committedResourceID,
+		}
+		if err := b.client.SetMetadataCtx(ctx, path, metaOpts); err != nil {
+			return fmt.Errorf("%w, but clearing description failed: %w", errPartialWrite, err)
 		}
 	}
 	return nil

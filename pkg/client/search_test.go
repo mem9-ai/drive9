@@ -9,16 +9,23 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"testing"
 )
 
 func TestGrepCtxAndFindCtx(t *testing.T) {
-	var lastRawQuery string
-	var failStatus bool
+	var (
+		mu           sync.Mutex
+		lastRawQuery string
+		failStatus   bool
+	)
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		lastRawQuery = r.URL.RawQuery
-		if failStatus {
+		shouldFail := failStatus
+		mu.Unlock()
+		if shouldFail {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "bad search query"})
@@ -40,8 +47,11 @@ func TestGrepCtxAndFindCtx(t *testing.T) {
 	if len(grepOut) != 1 || grepOut[0].Path != "/docs/a.md" {
 		t.Fatalf("GrepCtx results = %+v", grepOut)
 	}
-	if lastRawQuery != "grep=hello+world&limit=15" {
-		t.Errorf("GrepCtx rawQuery = %q, want grep=hello+world&limit=15", lastRawQuery)
+	mu.Lock()
+	gotGrepQuery := lastRawQuery
+	mu.Unlock()
+	if gotGrepQuery != "grep=hello+world&limit=15" {
+		t.Errorf("GrepCtx rawQuery = %q, want grep=hello+world&limit=15", gotGrepQuery)
 	}
 
 	callerParams := url.Values{"name": {"*.md"}}
@@ -55,11 +65,14 @@ func TestGrepCtxAndFindCtx(t *testing.T) {
 	if callerParams.Has("find") {
 		t.Fatalf("FindCtx mutated caller url.Values: %+v", callerParams)
 	}
-	if lastRawQuery != "find=&name=%2A.md" {
-		t.Errorf("FindCtx rawQuery = %q, want find=&name=%%2A.md", lastRawQuery)
+	mu.Lock()
+	gotFindQuery := lastRawQuery
+	failStatus = true
+	mu.Unlock()
+	if gotFindQuery != "find=&name=%2A.md" {
+		t.Errorf("FindCtx rawQuery = %q, want find=&name=%%2A.md", gotFindQuery)
 	}
 
-	failStatus = true
 	if _, err := c.GrepCtx(context.Background(), "bad", "/", 0); err == nil {
 		t.Fatal("expected GrepCtx HTTP 400 error")
 	}

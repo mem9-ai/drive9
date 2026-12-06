@@ -16,24 +16,26 @@ import (
 )
 
 type toolSpec struct {
-	name        string
-	description string
-	readOnly    bool
-	destructive bool
-	idempotent  bool
-	schema      func(s *Server) map[string]any
-	handler     func(ctx context.Context, s *Server, rawArgs json.RawMessage) (CallToolResult, *RPCError)
+	name         string
+	description  string
+	readOnly     bool
+	destructive  bool
+	idempotent   bool
+	receiptBound func(rawArgs json.RawMessage) int
+	schema       func(s *Server) map[string]any
+	handler      func(ctx context.Context, s *Server, rawArgs json.RawMessage) (CallToolResult, *RPCError)
 }
 
 var toolRegistry = []toolSpec{
 	{
 		name:        "drive9_ls",
-		description: "List files and subdirectories in a TiDB Cloud Filesystem directory.",
+		description: "List files and subdirectories in a TiDB Cloud Filesystem directory. When truncated is true, narrow path to a subdirectory or raise limit (up to 1000).",
 		readOnly:    true,
 		idempotent:  true,
 		schema: func(_ *Server) map[string]any {
 			return objectSchema(map[string]any{
-				"path": stringProp("Directory path to list (default '/')."),
+				"path":  stringProp("Directory path to list (default '/')."),
+				"limit": integerProp(fmt.Sprintf("Optional maximum entries to return (1..%d, default %d).", DefaultMaxListEntries, DefaultMaxListEntries)),
 			}, nil)
 		},
 		handler: handleToolLS,
@@ -96,11 +98,12 @@ var toolRegistry = []toolSpec{
 		handler: handleToolFind,
 	},
 	{
-		name:        "drive9_write",
-		description: "Create or overwrite a UTF-8 text file in TiDB Cloud Filesystem (parent directories are created automatically).",
-		readOnly:    false,
-		destructive: true,
-		idempotent:  true,
+		name:         "drive9_write",
+		description:  "Create or overwrite a UTF-8 text file in TiDB Cloud Filesystem (parent directories are created automatically).",
+		readOnly:     false,
+		destructive:  true,
+		idempotent:   true,
+		receiptBound: singlePathReceiptBound,
 		schema: func(_ *Server) map[string]any {
 			return objectSchema(map[string]any{
 				"path":        stringProp("Remote file path (must not be '/')."),
@@ -112,11 +115,12 @@ var toolRegistry = []toolSpec{
 		handler: handleToolWrite,
 	},
 	{
-		name:        "drive9_append",
-		description: "Append UTF-8 text to an existing TiDB Cloud Filesystem file (creates the file if missing).",
-		readOnly:    false,
-		destructive: false,
-		idempotent:  false,
+		name:         "drive9_append",
+		description:  "Append UTF-8 text to an existing TiDB Cloud Filesystem file (creates the file if missing).",
+		readOnly:     false,
+		destructive:  false,
+		idempotent:   false,
+		receiptBound: singlePathReceiptBound,
 		schema: func(_ *Server) map[string]any {
 			return objectSchema(map[string]any{
 				"path":    stringProp("Remote file path to append to."),
@@ -126,11 +130,12 @@ var toolRegistry = []toolSpec{
 		handler: handleToolAppend,
 	},
 	{
-		name:        "drive9_mkdir",
-		description: "Create a directory in TiDB Cloud Filesystem (parent directories are created automatically).",
-		readOnly:    false,
-		destructive: false,
-		idempotent:  true,
+		name:         "drive9_mkdir",
+		description:  "Create a directory in TiDB Cloud Filesystem (parent directories are created automatically).",
+		readOnly:     false,
+		destructive:  false,
+		idempotent:   true,
+		receiptBound: singlePathReceiptBound,
 		schema: func(_ *Server) map[string]any {
 			return objectSchema(map[string]any{
 				"path": stringProp("Directory path to create."),
@@ -139,11 +144,12 @@ var toolRegistry = []toolSpec{
 		handler: handleToolMkdir,
 	},
 	{
-		name:        "drive9_mv",
-		description: "Move or rename a file or directory within TiDB Cloud Filesystem.",
-		readOnly:    false,
-		destructive: true,
-		idempotent:  false,
+		name:         "drive9_mv",
+		description:  "Move or rename a file or directory within TiDB Cloud Filesystem.",
+		readOnly:     false,
+		destructive:  true,
+		idempotent:   false,
+		receiptBound: pairPathReceiptBound,
 		schema: func(_ *Server) map[string]any {
 			return objectSchema(map[string]any{
 				"src": stringProp("Existing source path."),
@@ -153,11 +159,12 @@ var toolRegistry = []toolSpec{
 		handler: handleToolMV,
 	},
 	{
-		name:        "drive9_rm",
-		description: "Remove a file (or a directory tree when recursive is true) in TiDB Cloud Filesystem.",
-		readOnly:    false,
-		destructive: true,
-		idempotent:  false,
+		name:         "drive9_rm",
+		description:  "Remove a file (or a directory tree when recursive is true) in TiDB Cloud Filesystem.",
+		readOnly:     false,
+		destructive:  true,
+		idempotent:   false,
+		receiptBound: singlePathReceiptBound,
 		schema: func(_ *Server) map[string]any {
 			return objectSchema(map[string]any{
 				"path":      stringProp("Remote file or directory path to delete (root cannot be deleted)."),
@@ -175,11 +182,6 @@ func lookupToolSpec(name string) (toolSpec, bool) {
 		}
 	}
 	return toolSpec{}, false
-}
-
-func isWriteTool(name string) bool {
-	spec, ok := lookupToolSpec(name)
-	return ok && !spec.readOnly
 }
 
 func (s *Server) listTools() []Tool {
@@ -239,27 +241,45 @@ func decodeToolArgs[T any](raw json.RawMessage) (T, *RPCError) {
 
 func handleToolLS(ctx context.Context, s *Server, rawArgs json.RawMessage) (CallToolResult, *RPCError) {
 	args, rpcErr := decodeToolArgs[struct {
-		Path string `json:"path"`
+		Path  string `json:"path"`
+		Limit *int   `json:"limit"`
 	}](rawArgs)
 	if rpcErr != nil {
 		return CallToolResult{}, rpcErr
+	}
+	limit := DefaultMaxListEntries
+	if args.Limit != nil {
+		if *args.Limit < 1 || *args.Limit > DefaultMaxListEntries {
+			return CallToolResult{}, invalidParamsError(fmt.Sprintf("limit must be between 1 and %d", DefaultMaxListEntries))
+		}
+		limit = *args.Limit
 	}
 	target, err := s.resolveScopedPath(args.Path, true, true)
 	if err != nil {
 		return toolErrorResult(err.Error()), nil
 	}
 	displayPath := s.stripRootPrefix(target)
-	entries, err := s.backend.List(ctx, target)
+	var entries []client.FileInfo
+	if lb, ok := s.backend.(boundedListBackend); ok {
+		entries, err = lb.ListBounded(ctx, target, limit+1)
+	} else {
+		entries, err = s.backend.List(ctx, target)
+	}
 	if err != nil {
 		return s.formatBackendError("ls "+displayPath, err), nil
 	}
 	if entries == nil {
 		entries = []client.FileInfo{}
 	}
-	return toolJSONResult(map[string]any{
-		"path":    displayPath,
-		"entries": entries,
-	}), nil
+	out := map[string]any{
+		"path": displayPath,
+	}
+	if len(entries) > limit {
+		entries = entries[:limit]
+		out["truncated"] = true
+	}
+	out["entries"] = entries
+	return toolJSONResult(out), nil
 }
 
 func handleToolStat(ctx context.Context, s *Server, rawArgs json.RawMessage) (CallToolResult, *RPCError) {
@@ -332,9 +352,10 @@ func handleToolRead(ctx context.Context, s *Server, rawArgs json.RawMessage) (Ca
 	}
 	truncated := int64(len(data)) > maxBytes
 	if truncated {
+		lookahead := data[maxBytes]
 		data = data[:maxBytes]
 		if !utf8.Valid(data) {
-			if trimmed, ok := trimIncompleteUTF8Tail(data); ok {
+			if trimmed, ok := trimIncompleteUTF8Tail(data, &lookahead); ok {
 				data = trimmed
 			}
 		}
@@ -572,8 +593,8 @@ func handleToolMV(ctx context.Context, s *Server, rawArgs json.RawMessage) (Call
 
 func handleToolRM(ctx context.Context, s *Server, rawArgs json.RawMessage) (CallToolResult, *RPCError) {
 	args, rpcErr := decodeToolArgs[struct {
-		Path      string `json:"path"`
-		Recursive bool   `json:"recursive"`
+		Path      string          `json:"path"`
+		Recursive json.RawMessage `json:"recursive"`
 	}](rawArgs)
 	if rpcErr != nil {
 		return CallToolResult{}, rpcErr
@@ -581,17 +602,23 @@ func handleToolRM(ctx context.Context, s *Server, rawArgs json.RawMessage) (Call
 	if args.Path == "" {
 		return CallToolResult{}, invalidParamsError("path is required")
 	}
+	recursive := false
+	if rawRec := bytes.TrimSpace(args.Recursive); len(rawRec) > 0 {
+		if bytes.Equal(rawRec, []byte("null")) || json.Unmarshal(rawRec, &recursive) != nil {
+			return CallToolResult{}, invalidParamsError("recursive must be a boolean")
+		}
+	}
 	target, err := s.resolveScopedFilePath(args.Path)
 	if err != nil {
 		return toolErrorResult(err.Error()), nil
 	}
 	displayPath := s.stripRootPrefix(target)
-	if err := s.backend.Remove(ctx, target, args.Recursive); err != nil {
+	if err := s.backend.Remove(ctx, target, recursive); err != nil {
 		return s.formatBackendError("rm "+displayPath, err), nil
 	}
 	return toolJSONResult(map[string]any{
 		"path":      displayPath,
-		"recursive": args.Recursive,
+		"recursive": recursive,
 	}), nil
 }
 

@@ -685,6 +685,13 @@ func (b *Dat9Backend) WriteCtxIfRevisionWithTags(ctx context.Context, path strin
 // WriteCtxIfRevisionWithTagsResult is like WriteCtxIfRevisionWithTags but also
 // returns the committed revision of the file after a successful write.
 func (b *Dat9Backend) WriteCtxIfRevisionWithTagsResult(ctx context.Context, path string, data []byte, offset int64, flags filesystem.WriteFlag, expectedRevision int64, tags map[string]string, description string) (n int64, committedRevision int64, err error) {
+	n, committedRevision, _, err = b.WriteCtxIfRevisionWithTagsIdentityResult(ctx, path, data, offset, flags, expectedRevision, tags, description)
+	return n, committedRevision, err
+}
+
+// WriteCtxIfRevisionWithTagsIdentityResult writes inline content and returns
+// both the committed revision and the landed object's InodeID (resource_id).
+func (b *Dat9Backend) WriteCtxIfRevisionWithTagsIdentityResult(ctx context.Context, path string, data []byte, offset int64, flags filesystem.WriteFlag, expectedRevision int64, tags map[string]string, description string) (n int64, committedRevision int64, resourceID string, err error) {
 	start := time.Now()
 	timingEnabled := logger.BenchTimingLogEnabled()
 	rawPath := path
@@ -735,36 +742,40 @@ func (b *Dat9Backend) WriteCtxIfRevisionWithTagsResult(ctx context.Context, path
 		canonicalizeDuration = time.Since(canonicalizeStart)
 	}
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, "", err
 	}
 	if err := rejectRootFileNodePath(path); err != nil {
-		return 0, 0, err
+		return 0, 0, "", err
 	}
 
 	if isCreateIfAbsentWrite(offset, flags, expectedRevision) {
 		operation = "create"
 		exists, err := b.store.NodeExists(ctx, path)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, "", err
 		}
 		if exists {
-			return 0, 0, datastore.ErrRevisionConflict
+			return 0, 0, "", datastore.ErrRevisionConflict
 		}
 		implementationStart := time.Time{}
 		if timingEnabled {
 			implementationStart = time.Now()
 		}
-		n, _, err := b.createAndWriteCtx(ctx, path, data, tags, description)
+		n, createdIDs, err := b.createAndWriteCtx(ctx, path, data, tags, description)
 		if timingEnabled {
 			implementationDuration = time.Since(implementationStart)
 		}
 		if errors.Is(err, datastore.ErrPathConflict) {
-			return 0, 0, datastore.ErrRevisionConflict
+			return 0, 0, "", datastore.ErrRevisionConflict
 		}
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, "", err
 		}
-		return n, 1, nil
+		var resID string
+		if len(createdIDs) > 0 {
+			resID = createdIDs[len(createdIDs)-1]
+		}
+		return n, 1, resID, nil
 	}
 
 	statStart := time.Time{}
@@ -778,44 +789,48 @@ func (b *Dat9Backend) WriteCtxIfRevisionWithTagsResult(ctx context.Context, path
 	if err == datastore.ErrNotFound {
 		operation = "create"
 		if expectedRevision > 0 {
-			return 0, 0, datastore.ErrRevisionConflict
+			return 0, 0, "", datastore.ErrRevisionConflict
 		}
 		if flags&filesystem.WriteFlagCreate == 0 {
 			if expectedRevision == 0 {
-				return 0, 0, datastore.ErrRevisionConflict
+				return 0, 0, "", datastore.ErrRevisionConflict
 			}
-			return 0, 0, datastore.ErrNotFound
+			return 0, 0, "", datastore.ErrNotFound
 		}
 		implementationStart := time.Time{}
 		if timingEnabled {
 			implementationStart = time.Now()
 		}
-		n, _, err := b.createAndWriteCtx(ctx, path, data, tags, description)
+		n, createdIDs, err := b.createAndWriteCtx(ctx, path, data, tags, description)
 		if timingEnabled {
 			implementationDuration = time.Since(implementationStart)
 		}
 		if expectedRevision == 0 && errors.Is(err, datastore.ErrPathConflict) {
-			return 0, 0, datastore.ErrRevisionConflict
+			return 0, 0, "", datastore.ErrRevisionConflict
 		}
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, "", err
 		}
-		return n, 1, nil // create always produces revision 1
+		var resID string
+		if len(createdIDs) > 0 {
+			resID = createdIDs[len(createdIDs)-1]
+		}
+		return n, 1, resID, nil // create always produces revision 1
 	}
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, "", err
 	}
 	if expectedRevision == 0 {
-		return 0, 0, datastore.ErrRevisionConflict
+		return 0, 0, "", datastore.ErrRevisionConflict
 	}
 	if existing.Node.IsDirectory {
-		return 0, 0, fmt.Errorf("is a directory: %s", path)
+		return 0, 0, "", fmt.Errorf("is a directory: %s", path)
 	}
 	if flags&filesystem.WriteFlagExclusive != 0 {
-		return 0, 0, fmt.Errorf("file already exists: %s", path)
+		return 0, 0, "", fmt.Errorf("file already exists: %s", path)
 	}
 	if expectedRevision > 0 && (existing.File == nil || existing.File.Revision != expectedRevision) {
-		return 0, 0, datastore.ErrRevisionConflict
+		return 0, 0, "", datastore.ErrRevisionConflict
 	}
 	operation = "overwrite"
 	implementationStart := time.Time{}
@@ -826,7 +841,11 @@ func (b *Dat9Backend) WriteCtxIfRevisionWithTagsResult(ctx context.Context, path
 	if timingEnabled {
 		implementationDuration = time.Since(implementationStart)
 	}
-	return n, rev, err
+	resID := existing.Node.InodeID
+	if resID == "" {
+		resID = existing.Node.FileID
+	}
+	return n, rev, resID, err
 }
 
 func isCreateIfAbsentWrite(offset int64, flags filesystem.WriteFlag, expectedRevision int64) bool {

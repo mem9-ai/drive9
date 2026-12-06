@@ -695,7 +695,7 @@ async fn fs_put(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response 
         return err_code_resp(409, "path_conflict", "is a directory");
     }
 
-    let (rev, _inode) = match t
+    let (rev, inode) = match t
         .clone()
         .put_file_async(state.s3.clone(), p.clone(), req.body.to_vec(), expected)
         .await
@@ -721,7 +721,7 @@ async fn fs_put(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response 
     state.hubs.for_tenant(&t.id).publish(&p, "write", &req.actor());
     json_resp(
         200,
-        json!({ "status": "ok", "revision": rev, "size_bytes": req.body.len() }),
+        json!({ "status": "ok", "revision": rev, "resource_id": inode, "size_bytes": req.body.len() }),
     )
 }
 
@@ -1149,32 +1149,58 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             if p0 == "/" || req.path.ends_with('/') {
                 return err_resp(400, "setmeta is only supported on files");
             }
-            let (p, n) = match lookup(&t, &t.resolve(&p0)) {
-                Ok(v) => v,
-                Err(_) => return err_resp(404, "not found"),
-            };
-            if n.is_dir() {
-                return err_resp(400, "setmeta is only supported on files");
-            }
             let body: Value = match serde_json::from_slice::<Value>(&req.body) {
                 Ok(v) if v.is_object() => v,
                 _ => return err_resp(400, "invalid request body"),
+            };
+            let exp_rev_vals: Vec<_> = req.headers.get_all("x-dat9-expected-revision").iter().collect();
+            let expected_rev: Option<i64> = if exp_rev_vals.is_empty() {
+                None
+            } else {
+                if exp_rev_vals.len() > 1 {
+                    return err_code_resp(400, "invalid_expected_revision", "invalid X-Dat9-Expected-Revision header");
+                }
+                let Ok(raw) = exp_rev_vals[0].to_str() else {
+                    return err_code_resp(400, "invalid_expected_revision", "invalid X-Dat9-Expected-Revision header");
+                };
+                match raw.trim().parse::<i64>() {
+                    Ok(v) if v > 0 => Some(v),
+                    _ => return err_code_resp(400, "invalid_expected_revision", "invalid X-Dat9-Expected-Revision header"),
+                }
+            };
+            let exp_res_vals: Vec<_> = req.headers.get_all("x-dat9-expected-resource").iter().collect();
+            let expected_res: Option<String> = if exp_res_vals.is_empty() {
+                None
+            } else {
+                if exp_res_vals.len() > 1 {
+                    return err_resp(400, "invalid X-Dat9-Expected-Resource header");
+                }
+                let Ok(raw) = exp_res_vals[0].to_str() else {
+                    return err_resp(400, "invalid X-Dat9-Expected-Resource header");
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return err_resp(400, "invalid X-Dat9-Expected-Resource header");
+                }
+                Some(trimmed.to_string())
             };
             let has_tags = body.get("tags").is_some() && !body["tags"].is_null();
             let has_desc = body.get("description").is_some() && !body["description"].is_null();
             if !has_tags && !has_desc {
                 return err_resp(400, "setmeta requires tags or description");
             }
-            if has_desc {
+            let parsed_desc: Option<&str> = if has_desc {
                 let Some(desc) = body["description"].as_str() else {
                     return err_resp(400, "description must be a string");
                 };
                 if desc.chars().count() > MAX_DESCRIPTION_RUNES {
                     return err_resp(400, "description exceeds 2000 characters");
                 }
-                let _ = t.set_description(&p, desc);
-            }
-            if has_tags {
+                Some(desc)
+            } else {
+                None
+            };
+            let parsed_tags: Option<BTreeMap<String, String>> = if has_tags {
                 let Some(tags_obj) = body["tags"].as_object() else {
                     return err_resp(400, "tags must be an object");
                 };
@@ -1188,10 +1214,26 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
                     };
                     map.insert(k.clone(), vs.to_string());
                 }
-                let _ = t.set_tags_map(&p, &map);
+                Some(map)
+            } else {
+                None
+            };
+            match t.set_metadata_conditional(
+                &p0,
+                parsed_tags.as_ref(),
+                parsed_desc,
+                expected_rev,
+                expected_res.as_deref(),
+            ) {
+                Ok((_, _, true)) => err_resp(400, "setmeta is only supported on files"),
+                Ok((resolved, rev, false)) => {
+                    state.hubs.for_tenant(&t.id).publish(&resolved, "write", &actor);
+                    json_resp(200, json!({ "status": "ok", "revision": rev }))
+                }
+                Err(StoreError::NotFound) => err_resp(404, "not found"),
+                Err(StoreError::PathConflict) => err_code_resp(409, "revision_conflict", "revision conflict"),
+                Err(e) => store_err(e),
             }
-            state.hubs.for_tenant(&t.id).publish(&p, "write", &actor);
-            json_resp(200, json!({ "status": "ok" }))
         }
         "symlink" => {
             let dst = match fs_path(&req, false) {

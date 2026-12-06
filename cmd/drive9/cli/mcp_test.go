@@ -4,54 +4,120 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mem9-ai/drive9/pkg/mcp"
 )
 
+func setIsolatedHome(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+}
+
 func TestParseMCPArgs(t *testing.T) {
-	opts, err := parseMCPArgs([]string{"--context", "work", "--root=/workspace", "--read-only", "--max-read-bytes", "4096"})
+	opts, err := parseMCPArgs([]string{"--context", "work", "--root=/workspace-1", "--read-only", "--max-read-bytes", "4096"})
 	if err != nil {
 		t.Fatalf("parseMCPArgs: %v", err)
 	}
-	if opts.ContextName != "work" || opts.RootPrefix != "/workspace" || !opts.ReadOnly || opts.MaxReadBytes != 4096 {
-		t.Fatalf("unexpected opts: %+v", opts)
+	if opts.ContextName != "work" || !opts.ContextSet || opts.RootPrefix != "/workspace-1" || !opts.ReadOnly || opts.MaxReadBytes != 4096 {
+		t.Errorf("unexpected opts: %+v", opts)
 	}
 
-	if _, err := parseMCPArgs([]string{"--max-read-bytes", "0"}); err == nil {
-		t.Fatalf("expected error for --max-read-bytes 0")
+	// Explicit '/', hyphenated directory names, dash-prefixed non-option operands,
+	// and =form double-dash names must succeed.
+	for _, valid := range [][]string{
+		{"--root", "/", "--read-only"},
+		{"--root=/", "--read-only"},
+		{"--root", "/team-alpha/sub-dir", "--read-only"},
+		{"--root", "/-leading-dash", "--read-only"},
+		{"--root", "-leading-dash", "--read-only"},
+		{"--root=-leading-dash", "--read-only"},
+		{"--root=--double-dash", "--read-only"},
+		{"--root", "help", "--read-only"},
+		{"--context", "-work", "--root", "/", "--read-only"},
+		{"--context=--double-dash", "--root", "/", "--read-only"},
+		{"--context", "help", "--root", "/", "--read-only"},
+	} {
+		got, err := parseMCPArgs(valid)
+		if err != nil {
+			t.Errorf("parseMCPArgs(%v) unexpected error: %v", valid, err)
+			continue
+		}
+		if !got.ReadOnly || got.RootPrefix == "" {
+			t.Errorf("parseMCPArgs(%v) = %+v, want ReadOnly=true and non-empty RootPrefix", valid, got)
+		}
 	}
-	if _, err := parseMCPArgs([]string{"--context", ""}); err == nil {
-		t.Fatalf("expected error for empty --context \"\"")
+
+	for _, bad := range [][]string{
+		{"--max-read-bytes", "0"},
+		{"--max-read-bytes", "--read-only"},
+		{"--max-read-bytes", "-h"},
+		{"--context"},
+		{"--context", ""},
+		{"--context", "   "},
+		{"--context="},
+		{"--context=   "},
+		{"--context", "--read-only"},
+		{"--context", "-h"},
+		{"--root"},
+		{"--root", ""},
+		{"--root", "   "},
+		{"--root="},
+		{"--root=   "},
+		{"--root", "--read-only"},
+		{"--root", "-h"},
+		{"--unknown"},
+	} {
+		if _, err := parseMCPArgs(bad); err == nil {
+			t.Errorf("expected error for invalid args %v", bad)
+		}
 	}
-	if _, err := parseMCPArgs([]string{"--context="}); err == nil {
-		t.Fatalf("expected error for empty --context=")
-	}
-	if _, err := parseMCPArgs([]string{"--context=   "}); err == nil {
-		t.Fatalf("expected error for whitespace --context")
-	}
-	if _, err := parseMCPArgs([]string{"--unknown"}); err == nil {
-		t.Fatalf("expected error for unknown flag")
+	if _, err := parseMCPArgs([]string{"--max-read-bytes", "--read-only"}); err == nil || !strings.Contains(err.Error(), "got option") {
+		t.Errorf("--max-read-bytes --read-only err = %v, want swallowed-option diagnostic", err)
 	}
 }
 
-func TestRunMCPRejectsExplicitEmptyContextWithoutFallback(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+func TestRunMCPRejectsMalformedScopeAndContextBeforeCredentialsOrNetwork(t *testing.T) {
+	setIsolatedHome(t)
+	var hits atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(ts.Close)
+
 	setResolverEnv(t, map[string]string{
 		EnvAPIKey: "placeholder-owner-key",
-		EnvServer: "http://127.0.0.1:9009",
+		EnvServer: ts.URL,
 	})
 
-	for _, argv := range [][]string{{"--context", ""}, {"--context="}} {
+	for _, argv := range [][]string{
+		{"--root", "--read-only"},
+		{"--root", ""},
+		{"--root="},
+		{"--context", "--read-only"},
+		{"--context", ""},
+		{"--context", "   "},
+		{"--context="},
+		{"--context=   "},
+	} {
 		var stdout, stderr bytes.Buffer
 		err := runMCP(context.Background(), argv, strings.NewReader(""), &stdout, &stderr)
-		if err == nil || !strings.Contains(err.Error(), "non-empty context name") {
-			t.Fatalf("runMCP(%v) err = %v, want non-empty context error without env fallback", argv, err)
+		if err == nil {
+			t.Errorf("runMCP(%v) unexpectedly succeeded", argv)
 		}
 	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("malformed flags triggered %d network requests before failing", got)
+	}
 	if _, err := resolveMCPClient("", true); err == nil || !strings.Contains(err.Error(), "non-empty context name") {
-		t.Fatalf("resolveMCPClient(\"\", true) err = %v, want non-empty context error", err)
+		t.Errorf("resolveMCPClient(\"\", true) err = %v, want non-empty context error", err)
 	}
 }
 
@@ -69,7 +135,7 @@ func TestRunMCPHelpWritesToStderrNotStdout(t *testing.T) {
 }
 
 func TestRunMCPFailsClosedWithoutCredentials(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setIsolatedHome(t)
 	setResolverEnv(t, nil)
 
 	var stdout, stderr bytes.Buffer
@@ -83,7 +149,7 @@ func TestRunMCPFailsClosedWithoutCredentials(t *testing.T) {
 }
 
 func TestRunMCPRejectsDelegatedVaultToken(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setIsolatedHome(t)
 	setResolverEnv(t, map[string]string{
 		EnvVaultToken: "jwt-placeholder-delegated-token",
 	})
@@ -96,7 +162,7 @@ func TestRunMCPRejectsDelegatedVaultToken(t *testing.T) {
 }
 
 func TestRunMCPInitializeWithEnvCredentials(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setIsolatedHome(t)
 	setResolverEnv(t, map[string]string{
 		EnvAPIKey: "placeholder-owner-key",
 		EnvServer: "http://127.0.0.1:9009",
@@ -114,10 +180,24 @@ func TestRunMCPInitializeWithEnvCredentials(t *testing.T) {
 	if resp.Error != nil {
 		t.Fatalf("unexpected error response: %+v", resp.Error)
 	}
+	if resp.JSONRPC != mcp.JSONRPCVersion || string(resp.ID) != "1" {
+		t.Fatalf("unexpected envelope: jsonrpc=%q id=%s", resp.JSONRPC, resp.ID)
+	}
+	resBytes, err := json.Marshal(resp.Result)
+	if err != nil {
+		t.Fatalf("marshal result: %v", err)
+	}
+	var initRes mcp.InitializeResult
+	if err := json.Unmarshal(resBytes, &initRes); err != nil {
+		t.Fatalf("unmarshal InitializeResult: %v", err)
+	}
+	if initRes.ProtocolVersion != "2025-03-26" {
+		t.Errorf("protocolVersion = %q, want 2025-03-26", initRes.ProtocolVersion)
+	}
 }
 
 func TestRunMCPRejectsInvalidServerURL(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setIsolatedHome(t)
 	setResolverEnv(t, map[string]string{
 		EnvAPIKey: "placeholder-owner-key",
 		EnvServer: "not-a-valid-url",

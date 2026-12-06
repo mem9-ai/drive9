@@ -21,15 +21,23 @@ const setmetaAfterResolveFailpoint = "setmetaAfterResolve"
 // is set on a directory. Only regular files carry tags and descriptions.
 var ErrSetMetadataOnDirectory = errors.New("cannot set file metadata on a directory")
 
+// ErrInvalidExpectedRevision is returned when a caller explicitly specifies a
+// non-positive ExpectedRevision for SetFileMetadataCtx (existing files always
+// have revision >= 1).
+var ErrInvalidExpectedRevision = errors.New("expected revision for setmeta must be positive")
+
 // FileMetadataUpdate describes a metadata-only update of an existing file.
 // A nil Tags map leaves the tag set unchanged; a non-nil map (including an
 // empty one) replaces all tags (this store has no tag provenance column, so
 // the replace covers every tag row, matching upload-time semantics). A nil
 // Description leaves the description unchanged; a non-nil pointer sets it
-// (empty string clears).
+// (empty string clears). A non-nil ExpectedRevision (> 0) requires the file to
+// still be at that exact revision.
 type FileMetadataUpdate struct {
-	Tags        map[string]string
-	Description *string
+	Tags               map[string]string
+	Description        *string
+	ExpectedRevision   *int64
+	ExpectedResourceID string
 }
 
 // SetFileMetadataCtx updates tags and/or description of an existing file
@@ -48,6 +56,9 @@ func (b *Dat9Backend) SetFileMetadataCtx(ctx context.Context, path string, upd F
 	}
 	if path == "/" {
 		return 0, datastore.ErrInvalidRootDentry
+	}
+	if upd.ExpectedRevision != nil && *upd.ExpectedRevision <= 0 {
+		return 0, ErrInvalidExpectedRevision
 	}
 	resolvedPath, node, err := b.resolveNodePath(ctx, path)
 	if err != nil {
@@ -78,9 +89,15 @@ func (b *Dat9Backend) SetFileMetadataCtx(ctx context.Context, path string, upd F
 		if liveID != fileID {
 			return datastore.ErrRevisionConflict
 		}
+		if upd.ExpectedResourceID != "" && liveID != upd.ExpectedResourceID {
+			return datastore.ErrRevisionConflict
+		}
 		rev, err := b.store.LockConfirmedFileRevisionTx(tx, fileID)
 		if err != nil {
 			return err
+		}
+		if upd.ExpectedRevision != nil && rev != *upd.ExpectedRevision {
+			return datastore.ErrRevisionConflict
 		}
 		revision = rev
 		if upd.Tags != nil {
