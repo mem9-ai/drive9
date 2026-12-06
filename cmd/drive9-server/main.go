@@ -425,6 +425,10 @@ func main() {
 	} else {
 		logger.Info(context.Background(), "slock_oauth_disabled")
 	}
+	mcpOAuthCfg, err := mcpOAuthFromEnv(publicBaseURL(addr))
+	if err != nil {
+		die(err)
+	}
 
 	// Unified tenant outbox notification configuration. The outbox poller reads
 	// the central tenant_notify_outbox (always-provisioned meta DB) at 200ms and
@@ -479,6 +483,8 @@ func main() {
 		SemanticEmbedder:                semanticEmbedder,
 		TenantWorkers:                   tenantWorkerOpts,
 		SlockOAuth:                      slockOAuth,
+		MCPOAuth:                        mcpOAuthCfg,
+		MCPExecutor:                     serverMCPExecutor,
 		TiDBAutoEmbeddingConfig:         autoEmbeddingConfig,
 		TiDBAutoEmbeddingAPIKey:         autoEmbeddingAPIKey,
 		TiDBAutoEmbeddingAPIBase:        autoEmbeddingAPIBase,

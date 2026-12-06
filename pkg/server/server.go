@@ -93,6 +93,8 @@ type Config struct {
 	SemanticEmbedder embedding.Client
 	TenantWorkers    TenantWorkerOptions
 	SlockOAuth       SlockOAuthClient
+	MCPOAuth         MCPOAuthConfig
+	MCPExecutor      MCPExecutorFunc
 
 	TiDBAutoEmbeddingConfig  tenantschema.TiDBAutoEmbeddingConfig
 	TiDBAutoEmbeddingAPIKey  string
@@ -230,6 +232,11 @@ type Server struct {
 	journalCursorSecret       []byte
 	objectGCWorker            *objectGCWorker
 	slockOAuth                SlockOAuthClient
+	mcpOAuth                  *mcpOAuthRuntime
+	mcpExecutor               MCPExecutorFunc
+	mcpAllowedOrigins         map[string]bool
+	mcpHTTPSem                chan struct{}
+	mcpOutboundTransport      *http.Transport
 	tidbAutoEmbedding         tenantAutoEmbeddingDefault
 	disableDBAutoEmbed        bool
 	forkWorkerCtx             context.Context
@@ -443,6 +450,8 @@ func NewWithConfig(cfg Config) *Server {
 	if defaultTenantProvider == "" && cfg.Provisioner != nil {
 		defaultTenantProvider = cfg.Provisioner.ProviderType()
 	}
+	publicURLTrimmed := strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
+	mcpOAuthRT, mcpOrigins, mcpSem := buildMCPOAuthRuntime(cfg.MCPOAuth, publicURLTrimmed)
 	forkWorkerCtx, forkWorkerCancel := context.WithCancel(context.Background())
 	sweepCtx, sweepCancel := context.WithCancel(backgroundWithTrace(context.Background()))
 	s := &Server{
@@ -453,7 +462,7 @@ func NewWithConfig(cfg Config) *Server {
 		localTenantAPIKey:       strings.TrimSpace(cfg.LocalTenantAPIKey),
 		vaultMK:                 vaultMK,
 		vaultIssuerURL:          strings.TrimSpace(cfg.VaultIssuerURL),
-		publicURL:               strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
+		publicURL:               publicURLTrimmed,
 		provisioner:             cfg.Provisioner,
 		defaultTenantProvider:   defaultTenantProvider,
 		allowAnonymousProvision: cfg.AllowAnonymousProvision,
@@ -469,6 +478,11 @@ func NewWithConfig(cfg Config) *Server {
 		logger:                    srvLog,
 		events:                    newEventBuses(),
 		slockOAuth:                cfg.SlockOAuth,
+		mcpOAuth:                  mcpOAuthRT,
+		mcpExecutor:               cfg.MCPExecutor,
+		mcpAllowedOrigins:         mcpOrigins,
+		mcpHTTPSem:                mcpSem,
+		mcpOutboundTransport:      newMCPOutboundTransport(),
 		tidbAutoEmbedding: tenantAutoEmbeddingDefault{
 			config:  defaultTiDBAutoEmbeddingConfig(cfg.TiDBAutoEmbeddingConfig),
 			apiKey:  strings.TrimSpace(cfg.TiDBAutoEmbeddingAPIKey),
@@ -586,6 +600,26 @@ func NewWithConfig(cfg Config) *Server {
 	mux.HandleFunc("/v1/auth/slock/login", s.handleSlockLogin)
 	mux.HandleFunc("/v1/auth/slock/callback", s.handleSlockCallback)
 	mux.HandleFunc("/healthz", s.handleHealthz)
+
+	var mcpAuthed http.Handler = http.HandlerFunc(s.handleMCP)
+	if cfg.Meta != nil && cfg.Pool != nil && len(cfg.TokenSecret) > 0 {
+		mcpAuthed = tenantAuthMiddleware(cfg.Meta, cfg.Pool, cfg.TokenSecret, mcpAuthed)
+	} else if cfg.Backend != nil {
+		mcpAuthed = injectFallbackBackend(cfg.Backend, mcpAuthed)
+	}
+	mcpHandler := s.mcpRouteHandler(mcpAuthed)
+	mux.Handle("/mcp", mcpHandler)
+	mux.Handle("/v1/mcp", mcpHandler)
+	mux.HandleFunc("/.well-known/oauth-protected-resource", s.handleOAuthProtectedResource)
+	mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", s.handleOAuthProtectedResource)
+	mux.HandleFunc("/.well-known/oauth-protected-resource/v1/mcp", s.handleOAuthProtectedResource)
+	mux.HandleFunc("/.well-known/oauth-authorization-server", s.handleOAuthAuthorizationServer)
+	mux.HandleFunc("/oauth/register", s.handleOAuthRegister)
+	mux.HandleFunc("/oauth/authorize", s.handleOAuthAuthorize)
+	mux.HandleFunc("/oauth/oidc/login", s.handleMCPOIDCLogin)
+	mux.HandleFunc("/oauth/oidc/callback", s.handleMCPOIDCCallback)
+	mux.HandleFunc("/oauth/token", s.handleOAuthToken)
+	mux.HandleFunc("/oauth/revoke", s.handleOAuthRevoke)
 
 	local := cfg.LocalS3
 	if local == nil && cfg.Backend != nil {
@@ -952,6 +986,9 @@ func (s *Server) Close() {
 	// are stopped, so the stale-pod sweep (which dereferences s.podRegistry)
 	// cannot race with clearing podRegistry during shutdown.
 	s.stopNotifyInfrastructure()
+	if s.mcpOutboundTransport != nil {
+		s.mcpOutboundTransport.CloseIdleConnections()
+	}
 }
 
 // startLeaderWorkers launches the background schedulers that should run only

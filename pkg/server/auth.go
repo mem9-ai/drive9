@@ -32,17 +32,19 @@ type TenantScope struct {
 	// parent's StorageNamespaceID, so object keys are shared across the fork
 	// boundary and checks that trust namespace ownership must fall back to
 	// metadata ownership.
-	IsFork             bool
-	ParentTenantID     string
-	APIKeyID           string
-	TokenVersion       int
-	Provider           string
-	TiDBCloudOrgID     string
-	Backend            *backend.Dat9Backend
-	JournalPermissions map[string]bool
-	ScopeKind          meta.APIKeyScopeKind
-	IsScoped           bool
-	FSScopes           []FSScope
+	IsFork               bool
+	ParentTenantID       string
+	APIKeyID             string
+	TokenVersion         int
+	Provider             string
+	TiDBCloudOrgID       string
+	Backend              *backend.Dat9Backend
+	JournalPermissions   map[string]bool
+	ScopeKind            meta.APIKeyScopeKind
+	IsScoped             bool
+	FSScopes             []FSScope
+	IssuedByProvider     string
+	IssuedByMetadataJSON []byte
 }
 
 const chmodOwnerOnlyMessage = "chmod is owner-only"
@@ -444,18 +446,20 @@ func tenantAuthMiddlewareWithFSScopeLoader(metaStore *meta.Store, pool *tenant.P
 		)
 
 		scope := &TenantScope{
-			TenantID:           resolved.Tenant.ID,
-			IsFork:             resolved.Tenant.Kind == meta.TenantKindFork,
-			ParentTenantID:     resolved.Tenant.ParentTenantID,
-			APIKeyID:           resolved.APIKey.ID,
-			TokenVersion:       resolved.APIKey.TokenVersion,
-			Provider:           resolved.Tenant.Provider,
-			TiDBCloudOrgID:     b.TiDBCloudOrgID(),
-			Backend:            b,
-			JournalPermissions: journalPermissionsFromClaimsForScope(scopeKind, claims),
-			ScopeKind:          scopeKind,
-			IsScoped:           isScoped,
-			FSScopes:           fsScopes,
+			TenantID:             resolved.Tenant.ID,
+			IsFork:               resolved.Tenant.Kind == meta.TenantKindFork,
+			ParentTenantID:       resolved.Tenant.ParentTenantID,
+			APIKeyID:             resolved.APIKey.ID,
+			TokenVersion:         resolved.APIKey.TokenVersion,
+			Provider:             resolved.Tenant.Provider,
+			TiDBCloudOrgID:       b.TiDBCloudOrgID(),
+			Backend:              b,
+			JournalPermissions:   journalPermissionsFromClaimsForScope(scopeKind, claims),
+			ScopeKind:            scopeKind,
+			IsScoped:             isScoped,
+			FSScopes:             fsScopes,
+			IssuedByProvider:     resolved.APIKey.IssuedByProvider,
+			IssuedByMetadataJSON: append([]byte(nil), resolved.APIKey.IssuedByMetadataJSON...),
 		}
 		setRequestMetricScope(r.Context(), scope, classifyTenantRequest(r))
 		next.ServeHTTP(w, r.WithContext(withScope(r.Context(), scope)))

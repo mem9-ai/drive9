@@ -869,6 +869,60 @@ func metaInitSchemaStatements() []string {
 			updated_at  DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
 			PRIMARY KEY (pod_id)
 		)`,
+		`CREATE TABLE IF NOT EXISTS mcp_oauth_clients (
+			client_id_hash             CHAR(64) PRIMARY KEY,
+			client_id                  VARCHAR(128) NOT NULL,
+			client_name                VARCHAR(255) NOT NULL DEFAULT '',
+			client_secret_hash         VARCHAR(128) NOT NULL DEFAULT '',
+			token_endpoint_auth_method VARCHAR(32) NOT NULL DEFAULT 'none',
+			redirect_uris_json         JSON NOT NULL,
+			created_at                 DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+			updated_at                 DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
+		)`,
+		`CREATE TABLE IF NOT EXISTS mcp_oauth_codes (
+			code_hash      CHAR(64) PRIMARY KEY,
+			client_id      VARCHAR(128) NOT NULL,
+			redirect_uri   VARCHAR(2048) NOT NULL,
+			tenant_id      VARCHAR(64) NOT NULL,
+			subject_key    VARCHAR(512) NOT NULL DEFAULT '',
+			scope          VARCHAR(255) NOT NULL,
+			fs_prefix      VARCHAR(1024) NOT NULL DEFAULT '/',
+			fs_ops         VARCHAR(255) NOT NULL,
+			root_prefix    VARCHAR(1024) NOT NULL DEFAULT '/',
+			code_challenge CHAR(43) NOT NULL,
+			resource       VARCHAR(1024) NOT NULL,
+			family_id      VARCHAR(64) NOT NULL,
+			consumed_at    DATETIME(3) NULL,
+			expires_at     DATETIME(3) NOT NULL,
+			created_at     DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+			INDEX idx_mcp_oauth_codes_expires (expires_at)
+		)`,
+		`CREATE TABLE IF NOT EXISTS mcp_oauth_grants (
+			family_id            VARCHAR(64) PRIMARY KEY,
+			client_id            VARCHAR(128) NOT NULL,
+			tenant_id            VARCHAR(64) NOT NULL,
+			subject_key          VARCHAR(512) NOT NULL DEFAULT '',
+			scope                VARCHAR(255) NOT NULL,
+			fs_prefix            VARCHAR(1024) NOT NULL DEFAULT '/',
+			fs_ops               VARCHAR(255) NOT NULL,
+			root_prefix          VARCHAR(1024) NOT NULL DEFAULT '/',
+			active_api_key_id    VARCHAR(64) NOT NULL,
+			current_refresh_hash CHAR(64) NOT NULL,
+			refresh_expires_at   DATETIME(3) NOT NULL,
+			revoked_at           DATETIME(3) NULL,
+			created_at           DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+			updated_at           DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			UNIQUE INDEX uk_mcp_oauth_refresh_hash (current_refresh_hash),
+			INDEX idx_mcp_oauth_grants_tenant (tenant_id, revoked_at)
+		)`,
+		`CREATE TABLE IF NOT EXISTS mcp_oauth_spent_refresh (
+			refresh_hash CHAR(64) PRIMARY KEY,
+			family_id    VARCHAR(64) NOT NULL,
+			client_id    VARCHAR(128) NOT NULL,
+			tenant_id    VARCHAR(64) NOT NULL,
+			created_at   DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+			INDEX idx_mcp_oauth_spent_family (family_id)
+		)`,
 	}
 }
 

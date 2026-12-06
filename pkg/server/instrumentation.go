@@ -482,6 +482,17 @@ func requestRoute(path string) string {
 		return sseEventsRoute
 	case path == "/v1/fork":
 		return "/v1/fork"
+	case path == "/mcp" || path == "/v1/mcp":
+		return path
+	case path == "/.well-known/oauth-protected-resource" ||
+		path == "/.well-known/oauth-protected-resource/mcp" ||
+		path == "/.well-known/oauth-protected-resource/v1/mcp" ||
+		path == "/.well-known/oauth-authorization-server":
+		return path
+	case path == "/oauth/register" || path == "/oauth/authorize" ||
+		path == "/oauth/oidc/login" || path == "/oauth/oidc/callback" ||
+		path == "/oauth/token" || path == "/oauth/revoke":
+		return path
 	case path == "/v1/fs:batch-stat":
 		return "/v1/fs:batch-stat"
 	case path == "/v1/fs:batch-read-small":
@@ -524,6 +535,8 @@ func classifyTenantRequest(r *http.Request) tenantRequestClass {
 	}
 	path := r.URL.Path
 	switch {
+	case path == "/mcp" || path == "/v1/mcp":
+		return tenantRequestClass{surface: "mcp", action: metrics.BoundedMethodLabel(r.Method)}
 	case path == "/v1/fs:batch-stat":
 		return tenantRequestClass{surface: "fs", action: "batch_stat"}
 	case path == "/v1/fs:batch-read-small":
