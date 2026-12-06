@@ -1,20 +1,31 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/c4pt0r/agfs/agfs-server/pkg/filesystem"
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/mem9-ai/drive9/internal/testtidb"
 	"github.com/mem9-ai/drive9/pkg/backend"
+	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/datastore"
+	"github.com/mem9-ai/drive9/pkg/encrypt"
+	"github.com/mem9-ai/drive9/pkg/mcp"
+	"github.com/mem9-ai/drive9/pkg/meta"
 	"github.com/mem9-ai/drive9/pkg/s3client"
+	"github.com/mem9-ai/drive9/pkg/tenant"
+	"github.com/mem9-ai/drive9/pkg/tenant/token"
 )
 
 func setMetaRequest(t *testing.T, ts *httptest.Server, path, body string) *http.Response {
@@ -414,5 +425,315 @@ func TestSetMetaExpectedRevisionAndResourcePrecondition(t *testing.T) {
 	}
 	if got := statMetadata(t, ts, "/fenced.txt").Description; got != "" {
 		t.Fatalf("description after matching clear = %q, want empty", got)
+	}
+}
+
+func TestRealServerMultipartCompleteReceiptsAndScopedMCPWriteAndPagedList(t *testing.T) {
+	if testDSN == "" {
+		t.Skip("no test database available")
+	}
+
+	// 1. Verify V1 /v1/uploads/{id}/complete returns positive revision and resource_id.
+	sV1, s3V1 := newTestServerWithS3(t)
+	tsV1 := httptest.NewServer(sV1)
+	t.Cleanup(tsV1.Close)
+
+	v1Body := bytes.Repeat([]byte("v"), 1<<20)
+	v1InitReq, _ := http.NewRequest(http.MethodPut, tsV1.URL+"/v1/fs/v1-complete-receipt.bin", bytes.NewReader(v1Body))
+	v1InitReq.ContentLength = int64(len(v1Body))
+	v1InitReq.Header.Set("X-Dat9-Part-Checksums", partChecksumHeader(v1Body))
+	v1InitResp, err := http.DefaultClient.Do(v1InitReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v1Plan backend.UploadPlan
+	if err := json.NewDecoder(v1InitResp.Body).Decode(&v1Plan); err != nil {
+		t.Fatalf("decode v1 plan: %v", err)
+	}
+	_ = v1InitResp.Body.Close()
+	v1Upload, err := sV1.fallback.GetUpload(context.Background(), v1Plan.UploadID)
+	if err != nil {
+		t.Fatalf("GetUpload: %v", err)
+	}
+	for _, p := range v1Plan.Parts {
+		start := int64(p.Number-1) * v1Plan.PartSize
+		end := start + p.Size
+		if _, err := s3V1.UploadPart(context.Background(), v1Upload.S3UploadID, p.Number, bytes.NewReader(v1Body[start:end])); err != nil {
+			t.Fatalf("UploadPart %d: %v", p.Number, err)
+		}
+	}
+	v1CompReq, _ := http.NewRequest(http.MethodPost, tsV1.URL+"/v1/uploads/"+v1Plan.UploadID+"/complete", nil)
+	v1CompResp, err := http.DefaultClient.Do(v1CompReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v1CompBody struct {
+		Status     string `json:"status"`
+		Revision   int64  `json:"revision"`
+		ResourceID string `json:"resource_id"`
+	}
+	if err := json.NewDecoder(v1CompResp.Body).Decode(&v1CompBody); err != nil {
+		t.Fatalf("decode v1 complete body: %v", err)
+	}
+	_ = v1CompResp.Body.Close()
+	if v1CompResp.StatusCode != http.StatusOK || v1CompBody.Status != "ok" || v1CompBody.Revision != 1 || v1CompBody.ResourceID == "" {
+		t.Fatalf("unexpected v1 complete receipt: status=%d body=%+v", v1CompResp.StatusCode, v1CompBody)
+	}
+
+	// 2. Real multi-tenant Server + LocalS3 (/s3/) + issued fs_scoped token + MCP Server:
+	//    Verify V2 multipart write (> InlineThreshold, AND fs_scoped default multipart path)
+	//    with description="" clears existing description cleanly AND paged ?list=1&limit=&after= works.
+	metaStore, err := meta.Open(testDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = metaStore.Close() })
+	_, _ = metaStore.DB().Exec("DELETE FROM tenant_api_key_fs_scopes")
+	_, _ = metaStore.DB().Exec("DELETE FROM tenant_api_keys")
+	_, _ = metaStore.DB().Exec("DELETE FROM tenants")
+
+	ts := httptest.NewUnstartedServer(nil)
+	ts.Start()
+	t.Cleanup(ts.Close)
+
+	master := make([]byte, 32)
+	_, _ = rand.Read(master)
+	enc, err := encrypt.NewLocalAESEncryptor(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3Dir := mustTempDir(t)
+	pool := tenant.NewPool(tenant.PoolConfig{S3Dir: s3Dir, PublicURL: ts.URL}, enc)
+	t.Cleanup(pool.Close)
+
+	tokenSecret := make([]byte, 32)
+	_, _ = rand.Read(tokenSecret)
+
+	parsed, err := mysql.ParseDSN(testDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, port := "127.0.0.1", 3306
+	if parsed.Addr != "" {
+		h, p, _ := strings.Cut(parsed.Addr, ":")
+		if h != "" {
+			host = h
+		}
+		if p != "" {
+			_, _ = fmt.Sscanf(p, "%d", &port)
+		}
+	}
+	tenantID := token.NewID()
+	tenantDSN := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true", parsed.User, parsed.Passwd, host, port, parsed.DBName)
+	initServerTenantSchema(t, tenantDSN)
+	tStore, err := datastore.Open(tenantDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testtidb.ResetDB(t, tStore.DB())
+	_ = tStore.Close()
+
+	passCipher, err := pool.Encrypt(context.Background(), []byte(parsed.Passwd))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerTok, err := token.IssueToken(tokenSecret, tenantID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokCipher, err := pool.Encrypt(context.Background(), []byte(ownerTok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := metaStore.InsertTenant(context.Background(), &meta.Tenant{
+		ID:               tenantID,
+		Status:           meta.TenantActive,
+		DBHost:           host,
+		DBPort:           port,
+		DBUser:           parsed.User,
+		DBPasswordCipher: passCipher,
+		DBName:           parsed.DBName,
+		DBTLS:            false,
+		Provider:         tenant.ProviderDB9,
+		SchemaVersion:    1,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}); err != nil {
+		t.Fatalf("InsertTenant: %v", err)
+	}
+	if err := metaStore.InsertAPIKey(context.Background(), &meta.APIKey{
+		ID:            token.NewID(),
+		TenantID:      tenantID,
+		KeyName:       "default",
+		JWTHash:       token.HashToken(ownerTok),
+		JWTCiphertext: tokCipher,
+		TokenVersion:  1,
+		Status:        meta.APIKeyActive,
+		IssuedAt:      now,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("InsertAPIKey: %v", err)
+	}
+
+	srv := NewWithConfig(Config{
+		Meta:            metaStore,
+		Pool:            pool,
+		S3Dir:           s3Dir,
+		TokenSecret:     tokenSecret,
+		InlineThreshold: 64,
+	})
+	t.Cleanup(srv.Close)
+	ts.Config.Handler = srv
+
+	// Mint a real fs_scoped token restricted to :/workspace/.
+	mintReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/tokens",
+		strings.NewReader(`{"ttl_seconds":3600,"scopes":[{"prefix":":/workspace/","ops":["read","list","write","delete"]}]}`))
+	mintReq.Header.Set("Authorization", "Bearer "+ownerTok)
+	mintReq.Header.Set("Content-Type", "application/json")
+	mintResp, err := http.DefaultClient.Do(mintReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var minted scopedTokenResponse
+	if err := json.NewDecoder(mintResp.Body).Decode(&minted); err != nil {
+		t.Fatalf("decode minted scoped token: %v", err)
+	}
+	_ = mintResp.Body.Close()
+	if mintResp.StatusCode != http.StatusCreated || minted.Token == "" {
+		t.Fatalf("mint scoped token status=%d body=%+v", mintResp.StatusCode, minted)
+	}
+
+	scopedCli := client.New(ts.URL, minted.Token)
+	mcpBe, err := mcp.NewClientBackend(scopedCli)
+	if err != nil {
+		t.Fatalf("mcp.NewClientBackend: %v", err)
+	}
+	mcpSrv, err := mcp.NewWithConfig(mcp.Config{
+		Backend:    mcpBe,
+		RootPrefix: "/workspace",
+	})
+	if err != nil {
+		t.Fatalf("mcp.NewWithConfig: %v", err)
+	}
+
+	callMCPTool := func(id int, name string, args map[string]any) mcp.CallToolResult {
+		t.Helper()
+		reqBytes, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      name,
+				"arguments": args,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := mcpSrv.Serve(context.Background(), bytes.NewReader(append(reqBytes, '\n')), &out); err != nil {
+			t.Fatalf("mcp Serve(%s): %v", name, err)
+		}
+		var rpcResp mcp.Response
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &rpcResp); err != nil {
+			t.Fatalf("decode rpc response %q: %v", out.String(), err)
+		}
+		if rpcResp.Error != nil {
+			t.Fatalf("unexpected rpc error for %s: %+v", name, rpcResp.Error)
+		}
+		rawRes, _ := json.Marshal(rpcResp.Result)
+		var toolRes mcp.CallToolResult
+		if err := json.Unmarshal(rawRes, &toolRes); err != nil {
+			t.Fatalf("decode CallToolResult: %v", err)
+		}
+		return toolRes
+	}
+
+	// Write > InlineThreshold (512 bytes) via V2 multipart under fs_scoped token with non-empty description.
+	initialContent := strings.Repeat("A", 512)
+	res1 := callMCPTool(1, "drive9_write", map[string]any{
+		"path":        "/report.md",
+		"content":     initialContent,
+		"description": "multipart initial description",
+		"tags":        map[string]string{"stage": "v1"},
+	})
+	if res1.IsError {
+		t.Fatalf("initial multipart drive9_write failed: %s", res1.Content[0].Text)
+	}
+	st1, err := scopedCli.StatMetadataCtx(context.Background(), "/workspace/report.md")
+	if err != nil {
+		t.Fatalf("StatMetadataCtx after initial multipart write: %v", err)
+	}
+	if st1.StorageType != client.StorageTypeS3 || st1.Description != "multipart initial description" || st1.Revision != 1 {
+		t.Fatalf("unexpected stat after initial multipart write: %+v", st1)
+	}
+
+	// Overwrite (> InlineThreshold, 640 bytes) via V2 multipart with description="" to clear description!
+	updatedContent := strings.Repeat("B", 640)
+	res2 := callMCPTool(2, "drive9_write", map[string]any{
+		"path":        "/report.md",
+		"content":     updatedContent,
+		"description": "",
+	})
+	if res2.IsError {
+		t.Fatalf("multipart overwrite clearing description failed: %s", res2.Content[0].Text)
+	}
+	st2, err := scopedCli.StatMetadataCtx(context.Background(), "/workspace/report.md")
+	if err != nil {
+		t.Fatalf("StatMetadataCtx after multipart clear description: %v", err)
+	}
+	if st2.Description != "" || st2.Revision != 2 || st2.Size != int64(len(updatedContent)) {
+		t.Fatalf("description was not cleared on multipart overwrite: %+v", st2)
+	}
+
+	// Verify native handleList pagination (?list=1&limit=2&after=...) works end-to-end under fs_scoped token.
+	for _, name := range []string{"/a.txt", "/b.txt", "/c.txt"} {
+		r := callMCPTool(10, "drive9_write", map[string]any{"path": name, "content": "item"})
+		if r.IsError {
+			t.Fatalf("seed %s failed: %s", name, r.Content[0].Text)
+		}
+	}
+	lsRes := callMCPTool(11, "drive9_ls", map[string]any{"path": "/", "limit": 2})
+	if lsRes.IsError || !strings.Contains(lsRes.Content[0].Text, `"truncated": true`) {
+		t.Fatalf("scoped drive9_ls with limit=2 failed: %+v", lsRes)
+	}
+
+	// Direct HTTP verification of ?list=1&limit=2 and ?list=1&limit=2&after=b.txt under fs_scoped token.
+	page1Req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/fs/workspace/?list=1&limit=2", nil)
+	page1Req.Header.Set("Authorization", "Bearer "+minted.Token)
+	page1Resp, err := http.DefaultClient.Do(page1Req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page1 struct {
+		Entries []client.FileInfo `json:"entries"`
+		Next    string            `json:"next"`
+	}
+	if err := json.NewDecoder(page1Resp.Body).Decode(&page1); err != nil {
+		t.Fatalf("decode page1: %v", err)
+	}
+	_ = page1Resp.Body.Close()
+	if page1Resp.StatusCode != http.StatusOK || len(page1.Entries) != 2 || page1.Entries[0].Name != "a.txt" || page1.Entries[1].Name != "b.txt" || page1.Next != "b.txt" {
+		t.Fatalf("unexpected scoped paged list page1: status=%d body=%+v", page1Resp.StatusCode, page1)
+	}
+
+	page2Req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/fs/workspace/?list=1&limit=2&after="+page1.Next, nil)
+	page2Req.Header.Set("Authorization", "Bearer "+minted.Token)
+	page2Resp, err := http.DefaultClient.Do(page2Req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page2 struct {
+		Entries []client.FileInfo `json:"entries"`
+		Next    string            `json:"next"`
+	}
+	if err := json.NewDecoder(page2Resp.Body).Decode(&page2); err != nil {
+		t.Fatalf("decode page2: %v", err)
+	}
+	_ = page2Resp.Body.Close()
+	if page2Resp.StatusCode != http.StatusOK || len(page2.Entries) != 2 || page2.Entries[0].Name != "c.txt" || page2.Entries[1].Name != "report.md" || page2.Next != "" {
+		t.Fatalf("unexpected scoped paged list page2: status=%d body=%+v", page2Resp.StatusCode, page2)
 	}
 }

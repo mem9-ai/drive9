@@ -37,7 +37,9 @@ func TestParseMCPArgs(t *testing.T) {
 		{"--root", "/-leading-dash", "--read-only"},
 		{"--root", "-leading-dash", "--read-only"},
 		{"--root=-leading-dash", "--read-only"},
+		{"--root", "help", "--read-only"},
 		{"--context", "-work", "--root", "/", "--read-only"},
+		{"--context", "help", "--root", "/", "--read-only"},
 	} {
 		got, err := parseMCPArgs(valid)
 		if err != nil {

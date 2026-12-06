@@ -36,6 +36,27 @@ func (b *blockingWriteSink) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func awaitServeDone(t *testing.T, done <-chan error, label string) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: timed out after 5s", label)
+	}
+}
+
+func awaitStarted(t *testing.T, started <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: timed out after 5s", label)
+	}
+}
+
 func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 	// 1. Frame-count cap (maxQueuedFrames=12): fill all 12 queue slots + 8 overflow frames
 	// (including a write), then unblock Request #0 strictly via a REAL stdin
@@ -100,10 +121,7 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 	}
 	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":21,"method":"ping"}`+"\n")
 	_ = inW.Close()
-
-	if serr := <-serveDone; serr != nil {
-		t.Fatalf("Serve error: %v", serr)
-	}
+	awaitServeDone(t, serveDone, "Serve error")
 	bg.mu.Lock()
 	_, overflowCountWrote := bg.files["/overflow-count-never.txt"]
 	bg.mu.Unlock()
@@ -152,7 +170,7 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 		sDone <- srvSingle.Serve(context.Background(), sInR, &sOut)
 	}()
 	_, _ = io.WriteString(sInW, `{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"hold"}}}`+"\n")
-	<-bgSingle.started
+	awaitStarted(t, bgSingle.started, "srvSingle head grep")
 
 	// 3.5 MiB content + ~1.6 MiB whitespace = ~5.1 MiB single frame (> maxQueuedBytes=4 MiB, < HardMaxWriteBytes=4 MiB).
 	threeHalfMiB := strings.Repeat("w", 3584*1024)
@@ -183,9 +201,7 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 	}
 	_, _ = io.WriteString(sInW, `{"jsonrpc":"2.0","id":3,"method":"ping"}`+"\n")
 	_ = sInW.Close()
-	if err := <-sDone; err != nil {
-		t.Fatalf("Serve single >4MiB: %v", err)
-	}
+	awaitServeDone(t, sDone, "Serve single >4MiB")
 	bgSingle.mu.Lock()
 	_, okFive := bgSingle.files["/five-mib.txt"]
 	_, okAfter := bgSingle.files["/after-5m-never.txt"]
@@ -239,9 +255,7 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 
 	var drained bytes.Buffer
 	_, _ = io.Copy(&drained, bOutR)
-	if err := <-bDone; err != nil {
-		t.Fatalf("Serve byte-bound: %v", err)
-	}
+	awaitServeDone(t, bDone, "Serve byte-bound")
 	if gotLines := strings.Split(strings.TrimSpace(drained.String()), "\n"); len(gotLines) != 10 {
 		t.Fatalf("drained %d lines, want 10", len(gotLines))
 	}
@@ -260,7 +274,7 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 		oDone <- srvOver.Serve(context.Background(), oInR, &oOut)
 	}()
 	_, _ = io.WriteString(oInW, `{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"hold"}}}`+"\n")
-	<-bgOver.started
+	awaitStarted(t, bgOver.started, "srvOver head grep")
 
 	const oversizedCount = maxQueuedFrames + 3 // 15 > maxQueuedFrames (12)
 	chunk1M := bytes.Repeat([]byte("z"), 1024*1024)
@@ -286,9 +300,7 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 	_, _ = io.WriteString(oInW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0}}`+"\n")
 	_, _ = io.WriteString(oInW, `{"jsonrpc":"2.0","id":99,"method":"ping"}`+"\n")
 	_ = oInW.Close()
-	if err := <-oDone; err != nil {
-		t.Fatalf("Serve continuous oversized frames: %v", err)
-	}
+	awaitServeDone(t, oDone, "Serve continuous oversized frames")
 	oLines := strings.Split(strings.TrimSpace(oOut.String()), "\n")
 	if len(oLines) != oversizedCount+2 {
 		t.Fatalf("got %d lines after oversized burst, want %d", len(oLines), oversizedCount+2)
@@ -320,10 +332,7 @@ func TestImmediateAndQueuedRequestCancellation(t *testing.T) {
 		}, "\n") + "\n"
 		_, _ = io.WriteString(inW, burst)
 		_ = inW.Close()
-
-		if err := <-done; err != nil {
-			t.Fatalf("iter %d Serve: %v", iter, err)
-		}
+		awaitServeDone(t, done, fmt.Sprintf("iter %d Serve", iter))
 		if _, exists := fb.files["/immediate-never.txt"]; exists {
 			t.Fatalf("iter %d: immediate cancelled write still executed", iter)
 		}
@@ -426,10 +435,7 @@ func TestImmediateAndQueuedRequestCancellation(t *testing.T) {
 		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":201,"reason":"unblock head"}}`,
 	}, "\n")+"\n")
 	_ = inW.Close()
-
-	if err := <-doneQ; err != nil {
-		t.Fatalf("Serve queued cancel: %v", err)
-	}
+	awaitServeDone(t, doneQ, "Serve queued cancel")
 	bg.mu.Lock()
 	_, queuedWrote := bg.files["/queued-never.txt"]
 	bg.mu.Unlock()
@@ -862,13 +868,11 @@ func TestProtocolEdgeCasesEOFCancelIDBearingCancelUint64IDAndOversizedBareLS(t *
 		done <- srv.Serve(context.Background(), inR, &out)
 	}()
 	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":9223372036854775808,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"eof"}}}`+"\n")
-	<-bg.started
+	awaitStarted(t, bg.started, "EOF cancel head grep")
 	// No trailing newline before EOF, and requestId > math.MaxInt64!
 	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9223372036854775808}}`)
 	_ = inW.Close()
-	if err := <-done; err != nil {
-		t.Fatalf("Serve EOF cancel: %v", err)
-	}
+	awaitServeDone(t, done, "Serve EOF cancel")
 	var eofResp Response
 	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &eofResp); err != nil || string(eofResp.ID) != "9223372036854775808" {
 		t.Fatalf("uint64 ID / EOF cancel response = %q (err=%v)", out.String(), err)

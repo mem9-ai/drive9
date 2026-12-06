@@ -321,7 +321,7 @@ func redactInlineHTTPURLs(msg string) string {
 }
 
 func indexInlineHTTPScheme(s string) (int, int) {
-	lower := strings.ToLower(s)
+	lower := asciiLower(s)
 	bestIdx := -1
 	bestLen := 0
 	for _, scheme := range []string{"https://", "http://"} {
@@ -331,6 +331,24 @@ func indexInlineHTTPScheme(s string) (int, int) {
 		}
 	}
 	return bestIdx, bestLen
+}
+
+// asciiLower lowercases ASCII 'A'..'Z' byte-for-byte while leaving all non-ASCII
+// bytes untouched, preserving exact 1-to-1 byte offsets with s (unlike
+// strings.ToLower on UTF-8 runes whose lowercase form changes byte length).
+func asciiLower(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			b := []byte(s)
+			for ; i < len(b); i++ {
+				if b[i] >= 'A' && b[i] <= 'Z' {
+					b[i] += 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
 }
 
 func isIPv6LiteralByte(c byte) bool {

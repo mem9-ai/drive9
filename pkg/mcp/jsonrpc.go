@@ -674,6 +674,11 @@ func (s *Server) handleSingleRawWithEntry(ctx context.Context, raw []byte, preEn
 		// notifications/cancelled or canceled while waiting in the FIFO queue).
 		return errorResponse(rawID, ErrCodeInternal, "request canceled")
 	}
+	if cost, isMutation := mutationResponseUpperBound(trimmed, 0); isMutation && cost > maxFrameBytes {
+		// Reject oversized-response mutations before dispatching so a committed
+		// write never has its success receipt replaced in writeBoundedResponse.
+		return errorResponse(rawID, ErrCodeInvalidParams, "mutation response exceeds maximum frame size")
+	}
 	execCtx := ctx
 	if entry != nil {
 		execCtx = entry.ctx

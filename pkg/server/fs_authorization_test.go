@@ -155,6 +155,7 @@ func TestIsScopedBusinessRequestAllowed(t *testing.T) {
 		}{
 			{http.MethodGet, "/v1/fs/main.txt", ""},
 			{http.MethodGet, "/v1/fs/dir/", "list=1"},
+			{http.MethodGet, "/v1/fs/dir/", "list=1&limit=100&after=a.txt"},
 			{http.MethodGet, "/v1/fs/dir/file.txt", "stat=1"},
 			{http.MethodGet, "/v1/fs/dir/", "grep=hello"},
 			// Regression for @adversary-1 msg 00efe734: grep + limit must
@@ -223,7 +224,8 @@ func TestIsScopedBusinessRequestAllowed(t *testing.T) {
 			{"grep=hello&newer=2026-01-01", "newer is a find-arm key, not a grep-arm key → grep arm rejects"},
 			{"find=&secret=value", "unknown filter param on find arm → deny"},
 			{"stat=1&extra=x", "stat arm only accepts ?stat → deny"},
-			{"list=1&filter=foo", "list arm only accepts ?list (no filters today) → deny"},
+			{"list=1&filter=foo", "list arm only accepts ?list, ?limit, ?after → deny"},
+			{"after=a.txt", "after param without ?list selector → handleRead arm rejects"},
 		}
 		for _, tc := range cases {
 			r := newScopedRequest(t, http.MethodGet, "/v1/fs/dir/", tc.query)

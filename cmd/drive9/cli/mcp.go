@@ -42,7 +42,7 @@ type mcpOptions struct {
 }
 
 func isMCPFlagToken(s string) bool {
-	return IsHelpArg(s) || s == "--" || strings.HasPrefix(s, "--")
+	return s == "-h" || s == "-help" || s == "--" || strings.HasPrefix(s, "--")
 }
 
 func parseMCPArgs(args []string) (mcpOptions, error) {

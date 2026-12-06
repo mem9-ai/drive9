@@ -903,6 +903,9 @@ func TestClientBackendMkdirDefaultModeAndClearDescriptionPartialError(t *testing
 			obsMu.Unlock()
 			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodPost && q.Has("setmeta"):
+			obsMu.Lock()
+			mkdirRawQuery = "setmeta-called"
+			obsMu.Unlock()
 			http.Error(w, "setmeta unavailable", http.StatusInternalServerError)
 		case r.Method == http.MethodPut:
 			obsMu.Lock()
@@ -946,7 +949,13 @@ func TestClientBackendMkdirDefaultModeAndClearDescriptionPartialError(t *testing
 
 	emptyDesc := ""
 	err = be.Write(context.Background(), "/a.txt", []byte("hi"), nil, &emptyDesc)
-	if err == nil || !strings.Contains(err.Error(), "content written") {
-		t.Fatalf("clearing description error = %v, want explicit partial-success message", err)
+	if err == nil || !strings.Contains(err.Error(), "clearing description failed") {
+		t.Fatalf("clearing description error = %v, want explicit clearing description failed message", err)
+	}
+	obsMu.Lock()
+	setmetaMarker := mkdirRawQuery
+	obsMu.Unlock()
+	if setmetaMarker != "setmeta-called" {
+		t.Fatalf("setmeta handler was not invoked; marker = %q", setmetaMarker)
 	}
 }

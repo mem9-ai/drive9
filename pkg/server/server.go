@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1998,8 +1999,8 @@ func isScopedFSGetQueryAllowed(q url.Values) bool {
 			"minsize", "maxsize", "limit", "layer",
 		})
 	case q.Has("list"):
-		// handleList reads only ?list. (No filter params today.)
-		return queryKeysSubsetOf(q, []string{"list"})
+		// handleList reads ?list and optional pagination params ?limit and ?after.
+		return queryKeysSubsetOf(q, []string{"list", "limit", "after"})
 	default:
 		// No action selector → handleRead, which does not consume query
 		// params. Any unknown key on a read request is rejected to prevent
@@ -2352,6 +2353,19 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request, path string)
 		errJSON(w, http.StatusUnauthorized, "missing tenant scope")
 		return
 	}
+	q := r.URL.Query()
+	var (
+		limit int
+		after = q.Get("after")
+	)
+	if q.Has("limit") {
+		parsedLimit, err := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+		if err != nil || parsedLimit <= 0 {
+			errJSON(w, http.StatusBadRequest, "invalid limit")
+			return
+		}
+		limit = parsedLimit
+	}
 	logger.InfoBenchTiming(r.Context(), "server_list_start", zap.String("path", path))
 	readDirStart := time.Now()
 	entries, err := b.ReadDirCtx(r.Context(), path)
@@ -2371,6 +2385,22 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request, path string)
 		metricEvent(r.Context(), "userdb_query", "api", "list", "result", "error")
 		writeBackendError(w, r, err)
 		return
+	}
+	var next string
+	if after != "" || limit > 0 {
+		sort.Slice(entries, func(i, j int) bool {
+			return entries[i].Name < entries[j].Name
+		})
+		if after != "" {
+			idx := sort.Search(len(entries), func(i int) bool {
+				return entries[i].Name > after
+			})
+			entries = entries[idx:]
+		}
+		if limit > 0 && len(entries) > limit {
+			entries = entries[:limit]
+			next = entries[limit-1].Name
+		}
 	}
 	metricEvent(r.Context(), "userdb_query", "api", "list", "result", "ok")
 	logger.InfoBenchTiming(r.Context(), "server_list_timing",
@@ -2421,8 +2451,12 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request, path string)
 			Nlink:      nlink,
 		})
 	}
+	respBody := map[string]any{"entries": out}
+	if next != "" {
+		respBody["next"] = next
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"entries": out})
+	_ = json.NewEncoder(w).Encode(respBody)
 }
 
 func (s *Server) handleStatMetadata(w http.ResponseWriter, r *http.Request, path string) {
@@ -4337,7 +4371,8 @@ func (s *Server) handleUploadComplete(w http.ResponseWriter, r *http.Request, up
 		errJSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := b.ConfirmUploadWithTags(r.Context(), uploadID, tags); err != nil {
+	res, err := b.ConfirmUploadWithTagsResult(r.Context(), uploadID, tags)
+	if err != nil {
 		if errors.Is(err, datastore.ErrNotFound) {
 			logger.Warn(r.Context(), "server_event", eventFields(r.Context(), "upload_complete_not_found", "upload_id", uploadID)...)
 			metricEvent(r.Context(), "upload_complete", "result", "error")
@@ -4375,7 +4410,16 @@ func (s *Server) handleUploadComplete(w http.ResponseWriter, r *http.Request, up
 	metricEvent(r.Context(), "upload_complete", "result", "ok")
 	recordTenantFileBytes(r.Context(), "upload", "complete", "write", upload.TotalSize)
 	s.publishEvent(r, upload.TargetPath, "upload_complete")
-	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(struct {
+		Status     string `json:"status"`
+		Revision   int64  `json:"revision"`
+		ResourceID string `json:"resource_id"`
+	}{
+		Status:     "ok",
+		Revision:   res.Revision,
+		ResourceID: res.ResourceID,
+	})
 }
 
 func (s *Server) handleUploadResume(w http.ResponseWriter, r *http.Request, uploadID string) {
@@ -4895,7 +4939,8 @@ func (s *Server) handleV2UploadComplete(w http.ResponseWriter, r *http.Request, 
 		errJSONInternalStorage(w, r, err)
 		return
 	}
-	if err := b.ConfirmUploadV2WithTags(r.Context(), uploadID, req.Parts, req.Tags); err != nil {
+	res, err := b.ConfirmUploadV2WithTagsResult(r.Context(), uploadID, req.Parts, req.Tags)
+	if err != nil {
 		if errors.Is(err, datastore.ErrNotFound) {
 			errJSON(w, http.StatusNotFound, "upload not found")
 			return
@@ -4940,7 +4985,16 @@ func (s *Server) handleV2UploadComplete(w http.ResponseWriter, r *http.Request, 
 	metricEvent(r.Context(), "v2_upload_complete", "result", "ok")
 	recordTenantFileBytes(r.Context(), "upload", "complete", "write", upload.TotalSize)
 	s.publishEvent(r, upload.TargetPath, "upload_complete")
-	_ = json.NewEncoder(w).Encode(map[string]string{"status": "completed"})
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(struct {
+		Status     string `json:"status"`
+		Revision   int64  `json:"revision"`
+		ResourceID string `json:"resource_id"`
+	}{
+		Status:     "completed",
+		Revision:   res.Revision,
+		ResourceID: res.ResourceID,
+	})
 }
 
 func (s *Server) handleV2UploadAbort(w http.ResponseWriter, r *http.Request, uploadID string) {

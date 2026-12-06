@@ -798,6 +798,13 @@ func (b *Dat9Backend) PresignParts(ctx context.Context, uploadID string, entries
 	return urls, nil
 }
 
+// UploadCompleteResult reports the file revision and resource identity
+// committed by a multipart upload completion transaction.
+type UploadCompleteResult struct {
+	Revision   int64
+	ResourceID string
+}
+
 // CompletePart is a client-supplied part reference for v2 complete.
 type CompletePart struct {
 	Number int    `json:"number"`
@@ -815,6 +822,13 @@ func (b *Dat9Backend) ConfirmUploadV2(ctx context.Context, uploadID string, clie
 // completion transaction. Passing nil preserves any existing tags on the file;
 // passing a non-nil empty map clears all existing tags.
 func (b *Dat9Backend) ConfirmUploadV2WithTags(ctx context.Context, uploadID string, clientParts []CompletePart, tags map[string]string) error {
+	_, err := b.ConfirmUploadV2WithTagsResult(ctx, uploadID, clientParts, tags)
+	return err
+}
+
+// ConfirmUploadV2WithTagsResult completes a v2 multipart upload and returns the
+// committed file revision and resource identity from the completion transaction.
+func (b *Dat9Backend) ConfirmUploadV2WithTagsResult(ctx context.Context, uploadID string, clientParts []CompletePart, tags map[string]string) (UploadCompleteResult, error) {
 	start := time.Now()
 	tags = cloneFileTags(tags)
 
@@ -822,24 +836,24 @@ func (b *Dat9Backend) ConfirmUploadV2WithTags(ctx context.Context, uploadID stri
 	upload, err := b.store.GetUpload(ctx, uploadID)
 	if err != nil {
 		b.recordTenantOperation("backend", "confirm_upload_v2", "error", time.Since(start))
-		return err
+		return UploadCompleteResult{}, err
 	}
 	getUploadDurationMs := uploadPhaseMs(getUploadStart)
 	if upload.Status != datastore.UploadUploading {
 		b.recordTenantOperation("backend", "confirm_upload_v2", "not_active", time.Since(start))
-		return datastore.ErrUploadNotActive
+		return UploadCompleteResult{}, datastore.ErrUploadNotActive
 	}
 	if time.Now().After(upload.ExpiresAt) {
 		_ = b.AbortUploadV2(ctx, uploadID)
 		b.recordTenantOperation("backend", "confirm_upload_v2", "expired", time.Since(start))
-		return datastore.ErrUploadExpired
+		return UploadCompleteResult{}, datastore.ErrUploadExpired
 	}
 
 	// Validate client-supplied part count
 	clientValidationStart := time.Now()
 	if len(clientParts) != upload.PartsTotal {
 		b.recordTenantOperation("backend", "confirm_upload_v2", "error", time.Since(start))
-		return uploadClientProtocolErrorf("part count mismatch: client sent %d, expected %d", len(clientParts), upload.PartsTotal)
+		return UploadCompleteResult{}, uploadClientProtocolErrorf("part count mismatch: client sent %d, expected %d", len(clientParts), upload.PartsTotal)
 	}
 
 	// Reject duplicate part numbers and validate completeness (all 1..N present)
@@ -847,11 +861,11 @@ func (b *Dat9Backend) ConfirmUploadV2WithTags(ctx context.Context, uploadID stri
 	for _, cp := range clientParts {
 		if _, dup := clientPartMap[cp.Number]; dup {
 			b.recordTenantOperation("backend", "confirm_upload_v2", "error", time.Since(start))
-			return uploadClientProtocolErrorf("duplicate part number %d in complete request", cp.Number)
+			return UploadCompleteResult{}, uploadClientProtocolErrorf("duplicate part number %d in complete request", cp.Number)
 		}
 		if cp.Number < 1 || cp.Number > upload.PartsTotal {
 			b.recordTenantOperation("backend", "confirm_upload_v2", "error", time.Since(start))
-			return uploadClientProtocolErrorf("invalid part number %d: must be between 1 and %d", cp.Number, upload.PartsTotal)
+			return UploadCompleteResult{}, uploadClientProtocolErrorf("invalid part number %d: must be between 1 and %d", cp.Number, upload.PartsTotal)
 		}
 		clientPartMap[cp.Number] = cp.ETag
 	}
@@ -863,7 +877,7 @@ func (b *Dat9Backend) ConfirmUploadV2WithTags(ctx context.Context, uploadID stri
 	if err != nil {
 		logger.Error(ctx, "backend_confirm_upload_v2_list_parts_failed", zap.String("upload_id", uploadID), zap.Error(err))
 		b.recordTenantOperation("backend", "confirm_upload_v2", "error", time.Since(start))
-		return fmt.Errorf("list parts: %w", err)
+		return UploadCompleteResult{}, fmt.Errorf("list parts: %w", err)
 	}
 	listPartsDurationMs := uploadPhaseMs(listPartsStart)
 
@@ -877,11 +891,11 @@ func (b *Dat9Backend) ConfirmUploadV2WithTags(ctx context.Context, uploadID stri
 		s3ETag, ok := s3PartMap[partNum]
 		if !ok {
 			b.recordTenantOperation("backend", "confirm_upload_v2", "error", time.Since(start))
-			return uploadClientProtocolErrorf("part %d not found in S3", partNum)
+			return UploadCompleteResult{}, uploadClientProtocolErrorf("part %d not found in S3", partNum)
 		}
 		if normalizeETag(clientETag) != normalizeETag(s3ETag) {
 			b.recordTenantOperation("backend", "confirm_upload_v2", "error", time.Since(start))
-			return uploadClientProtocolErrorf("part %d ETag mismatch: client=%q, S3=%q", partNum, clientETag, s3ETag)
+			return UploadCompleteResult{}, uploadClientProtocolErrorf("part %d ETag mismatch: client=%q, S3=%q", partNum, clientETag, s3ETag)
 		}
 	}
 	etagValidationDurationMs := uploadPhaseMs(etagValidationStart)
@@ -891,20 +905,21 @@ func (b *Dat9Backend) ConfirmUploadV2WithTags(ctx context.Context, uploadID stri
 	expectedParts := s3client.CalcParts(upload.TotalSize, upload.PartSize)
 	if len(s3Parts) != len(expectedParts) {
 		b.recordTenantOperation("backend", "confirm_upload_v2", "incomplete", time.Since(start))
-		return uploadClientProtocolErrorf("incomplete upload: S3 has %d parts, expected %d", len(s3Parts), len(expectedParts))
+		return UploadCompleteResult{}, uploadClientProtocolErrorf("incomplete upload: S3 has %d parts, expected %d", len(s3Parts), len(expectedParts))
 	}
 	for i, p := range s3Parts {
 		if p.Size != expectedParts[i].Size {
 			b.recordTenantOperation("backend", "confirm_upload_v2", "error", time.Since(start))
-			return uploadClientProtocolErrorf("part %d size mismatch: got %d, expected %d", p.Number, p.Size, expectedParts[i].Size)
+			return UploadCompleteResult{}, uploadClientProtocolErrorf("part %d size mismatch: got %d, expected %d", p.Number, p.Size, expectedParts[i].Size)
 		}
 	}
 	sizeValidationDurationMs := uploadPhaseMs(sizeValidationStart)
 
 	// Complete using the already-validated parts — no second ListParts.
 	finalizeStart := time.Now()
-	if err := b.finalizeUpload(ctx, upload, s3Parts, tags); err != nil {
-		return err
+	res, err := b.finalizeUploadResult(ctx, upload, s3Parts, tags)
+	if err != nil {
+		return UploadCompleteResult{}, err
 	}
 	finalizeDurationMs := uploadPhaseMs(finalizeStart)
 	logger.InfoBenchTiming(ctx, "backend_confirm_upload_v2_timing",
@@ -919,7 +934,7 @@ func (b *Dat9Backend) ConfirmUploadV2WithTags(ctx context.Context, uploadID stri
 		zap.Float64("total_ms", uploadPhaseMs(start)),
 	)
 	b.recordTenantOperation("backend", "confirm_upload_v2", "ok", time.Since(start))
-	return nil
+	return res, nil
 }
 
 // ConfirmUpload completes the multipart upload and creates the file node.
@@ -934,17 +949,24 @@ func (b *Dat9Backend) ConfirmUpload(ctx context.Context, uploadID string) error 
 // existing tags on the file; passing a non-nil empty map clears all existing
 // tags.
 func (b *Dat9Backend) ConfirmUploadWithTags(ctx context.Context, uploadID string, tags map[string]string) error {
+	_, err := b.ConfirmUploadWithTagsResult(ctx, uploadID, tags)
+	return err
+}
+
+// ConfirmUploadWithTagsResult completes a v1 multipart upload and returns the
+// committed file revision and resource identity from the completion transaction.
+func (b *Dat9Backend) ConfirmUploadWithTagsResult(ctx context.Context, uploadID string, tags map[string]string) (UploadCompleteResult, error) {
 	start := time.Now()
 	tags = cloneFileTags(tags)
 
 	upload, err := b.store.GetUpload(ctx, uploadID)
 	if err != nil {
 		b.recordTenantOperation("backend", "confirm_upload", "error", time.Since(start))
-		return err
+		return UploadCompleteResult{}, err
 	}
 	if upload.Status != datastore.UploadUploading {
 		b.recordTenantOperation("backend", "confirm_upload", "not_active", time.Since(start))
-		return datastore.ErrUploadNotActive
+		return UploadCompleteResult{}, datastore.ErrUploadNotActive
 	}
 
 	// List uploaded parts from S3
@@ -952,32 +974,33 @@ func (b *Dat9Backend) ConfirmUploadWithTags(ctx context.Context, uploadID string
 	if err != nil {
 		logger.Error(ctx, "backend_confirm_upload_list_parts_failed", zap.String("upload_id", uploadID), zap.Error(err))
 		b.recordTenantOperation("backend", "confirm_upload", "error", time.Since(start))
-		return fmt.Errorf("list parts: %w", err)
+		return UploadCompleteResult{}, fmt.Errorf("list parts: %w", err)
 	}
 
 	// Verify all parts are present, correctly sized, and have ETags
 	if len(parts) != upload.PartsTotal {
 		b.recordTenantOperation("backend", "confirm_upload", "incomplete", time.Since(start))
-		return uploadClientProtocolErrorf("incomplete upload: got %d parts, expected %d", len(parts), upload.PartsTotal)
+		return UploadCompleteResult{}, uploadClientProtocolErrorf("incomplete upload: got %d parts, expected %d", len(parts), upload.PartsTotal)
 	}
 	expectedParts := s3client.CalcParts(upload.TotalSize, upload.PartSize)
 	for i, p := range parts {
 		if p.Size != expectedParts[i].Size {
 			b.recordTenantOperation("backend", "confirm_upload", "error", time.Since(start))
-			return uploadClientProtocolErrorf("part %d size mismatch: got %d, expected %d", p.Number, p.Size, expectedParts[i].Size)
+			return UploadCompleteResult{}, uploadClientProtocolErrorf("part %d size mismatch: got %d, expected %d", p.Number, p.Size, expectedParts[i].Size)
 		}
 		if p.ETag == "" {
 			b.recordTenantOperation("backend", "confirm_upload", "error", time.Since(start))
-			return uploadClientProtocolErrorf("part %d missing ETag", p.Number)
+			return UploadCompleteResult{}, uploadClientProtocolErrorf("part %d missing ETag", p.Number)
 		}
 	}
 
-	if err := b.finalizeUpload(ctx, upload, parts, tags); err != nil {
+	res, err := b.finalizeUploadResult(ctx, upload, parts, tags)
+	if err != nil {
 		b.recordTenantOperation("backend", "confirm_upload", "error", time.Since(start))
-		return err
+		return UploadCompleteResult{}, err
 	}
 	b.recordTenantOperation("backend", "confirm_upload", "ok", time.Since(start))
-	return nil
+	return res, nil
 }
 
 // finalizeUpload completes the S3 multipart upload and creates the file node.
@@ -987,11 +1010,16 @@ func (b *Dat9Backend) ConfirmUploadWithTags(ctx context.Context, uploadID string
 // tasks are registered in the same transaction via enqueueExtractSemanticTasksTx,
 // matching create/overwrite semantics (MP3/WAV closed set, runtime gates, payloads).
 func (b *Dat9Backend) finalizeUpload(ctx context.Context, upload *datastore.Upload, parts []s3client.Part, tags map[string]string) error {
+	_, err := b.finalizeUploadResult(ctx, upload, parts, tags)
+	return err
+}
+
+func (b *Dat9Backend) finalizeUploadResult(ctx context.Context, upload *datastore.Upload, parts []s3client.Part, tags map[string]string) (UploadCompleteResult, error) {
 	start := time.Now()
 	uploadID := upload.UploadID
 	if err := rejectRootFileNodePath(upload.TargetPath); err != nil {
 		b.recordTenantOperation("backend", "finalize_upload", "error", time.Since(start))
-		return err
+		return UploadCompleteResult{}, err
 	}
 	expectedRevision := uploadExpectedRevision(upload)
 	if b.UseServerQuota() {
@@ -1001,7 +1029,7 @@ func (b *Dat9Backend) finalizeUpload(ctx context.Context, upload *datastore.Uplo
 				zap.String("upload_id", uploadID),
 				zap.Error(err))
 			b.recordTenantOperation("central_quota", "upload_mark_completing", "error", time.Since(start))
-			return fmt.Errorf("mark central quota upload completing: %w", err)
+			return UploadCompleteResult{}, fmt.Errorf("mark central quota upload completing: %w", err)
 		}
 		b.recordTenantOperation("central_quota", "upload_mark_completing", "ok", 0)
 	}
@@ -1023,7 +1051,7 @@ func (b *Dat9Backend) finalizeUpload(ctx context.Context, upload *datastore.Uplo
 			cancelCleanup()
 		}
 		b.recordTenantOperation("backend", "finalize_upload", "error", time.Since(start))
-		return fmt.Errorf("complete multipart: %w", err)
+		return UploadCompleteResult{}, fmt.Errorf("complete multipart: %w", err)
 	}
 	completeMultipartDurationMs := uploadPhaseMs(completeMultipartStart)
 	finalizeCtx, cancelFinalize := postS3UploadFinalizeContext(ctx)
@@ -1238,7 +1266,7 @@ func (b *Dat9Backend) finalizeUpload(ctx context.Context, upload *datastore.Uplo
 		b.abortUploadReservation(quotaCleanupCtx, uploadID, upload.TotalSize)
 		cancelQuotaCleanup()
 		b.recordTenantOperation("backend", "finalize_upload", "error", time.Since(start))
-		return err
+		return UploadCompleteResult{}, err
 	}
 	txDurationMs := uploadPhaseMs(txStart)
 	if semanticTaskEnqueued {
@@ -1248,7 +1276,7 @@ func (b *Dat9Backend) finalizeUpload(ctx context.Context, upload *datastore.Uplo
 	defer cancelQuota()
 	if err := b.completeUploadReservation(quotaCtx, uploadID, upload.TotalSize, confirmedFileID, oldSizeBytes, oldIsMedia, upload.TotalSize, newIsMedia); err != nil {
 		b.recordTenantOperation("backend", "finalize_upload", "error", time.Since(start))
-		return postCommitQuotaMutationError("record central quota upload complete", err)
+		return UploadCompleteResult{}, postCommitQuotaMutationError("record central quota upload complete", err)
 	}
 
 	if isOverwrite {
@@ -1274,7 +1302,10 @@ func (b *Dat9Backend) finalizeUpload(ctx context.Context, upload *datastore.Uplo
 		zap.Float64("total_ms", uploadPhaseMs(start)),
 	)
 	b.recordTenantOperation("backend", "finalize_upload", "ok", time.Since(start))
-	return nil
+	return UploadCompleteResult{
+		Revision:   confirmedRevision,
+		ResourceID: confirmedFileID,
+	}, nil
 }
 
 // ResumeUpload returns presigned URLs for the missing parts of an in-progress upload.
