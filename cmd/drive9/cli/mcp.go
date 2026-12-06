@@ -33,6 +33,7 @@ flags:
 
 type mcpOptions struct {
 	ContextName  string
+	ContextSet   bool
 	RootPrefix   string
 	ReadOnly     bool
 	MaxReadBytes int64
@@ -55,8 +56,16 @@ func parseMCPArgs(args []string) (mcpOptions, error) {
 			}
 			i++
 			opts.ContextName = args[i]
+			opts.ContextSet = true
+			if strings.TrimSpace(opts.ContextName) == "" {
+				return opts, fmt.Errorf("--context requires a non-empty context name")
+			}
 		case strings.HasPrefix(arg, "--context="):
 			opts.ContextName = strings.TrimPrefix(arg, "--context=")
+			opts.ContextSet = true
+			if strings.TrimSpace(opts.ContextName) == "" {
+				return opts, fmt.Errorf("--context requires a non-empty context name")
+			}
 		case arg == "--root":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("--root requires argument")
@@ -104,8 +113,11 @@ func validateMCPServerURL(raw string) error {
 	return nil
 }
 
-func resolveMCPClient(contextName string) (*client.Client, error) {
-	if strings.TrimSpace(contextName) != "" {
+func resolveMCPClient(contextName string, contextSet bool) (*client.Client, error) {
+	if contextSet || strings.TrimSpace(contextName) != "" {
+		if strings.TrimSpace(contextName) == "" {
+			return nil, fmt.Errorf("--context requires a non-empty context name")
+		}
 		c, err := newFSClientForContext(contextName)
 		if err != nil {
 			return nil, err
@@ -153,7 +165,7 @@ func runMCP(ctx context.Context, args []string, in io.Reader, out io.Writer, err
 		return nil
 	}
 
-	c, err := resolveMCPClient(opts.ContextName)
+	c, err := resolveMCPClient(opts.ContextName, opts.ContextSet)
 	if err != nil {
 		return err
 	}

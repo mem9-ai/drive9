@@ -634,6 +634,69 @@ func TestRootPrefixFiltersOutOfScopeSearchAndRedactsErrors(t *testing.T) {
 			t.Errorf("step %d leaked root prefix in error: %s", i, tr.Content[0].Text)
 		}
 	}
+
+	// Real ClientBackend HTTP transport errors (*url.Error) across all 10 tools +
+	// mid-stream body read error (all 11 backend error paths) must drop origin URL
+	// and scoped /v1/fs/workspace/... path while preserving the underlying cause.
+	closedTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := closedTS.URL
+	closedTS.Close()
+
+	closedCli := client.New(closedURL, "drive9_test_key")
+	closedCli.SetSmallFileThresholdForTests(client.DefaultSmallFileThreshold)
+	closedBE, err := NewClientBackend(closedCli)
+	if err != nil {
+		t.Fatalf("NewClientBackend: %v", err)
+	}
+	transportSrv, err := NewWithConfig(Config{Backend: closedBE, RootPrefix: "/workspace"})
+	if err != nil {
+		t.Fatalf("NewWithConfig transportSrv: %v", err)
+	}
+	transportResps := roundTrip(t, transportSrv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drive9_ls","arguments":{"path":"/sub"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"drive9_stat","arguments":{"path":"/secret.md"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"drive9_read","arguments":{"path":"/secret.md"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"needle","path":"/sub"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"drive9_find","arguments":{"path":"/sub","name":"*.md"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"drive9_write","arguments":{"path":"/secret.md","content":"hi"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"drive9_append","arguments":{"path":"/secret.md","content":"hi"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"drive9_mkdir","arguments":{"path":"/sub"}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"drive9_mv","arguments":{"src":"/a.md","dst":"/b.md"}}}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"drive9_rm","arguments":{"path":"/secret.md"}}}`,
+	)
+	if len(transportResps) != 10 {
+		t.Fatalf("got %d transport responses, want 10", len(transportResps))
+	}
+	for i, r := range transportResps {
+		tr := decodeToolResult(t, r)
+		if !tr.IsError {
+			t.Fatalf("transport step %d expected tool error", i+1)
+		}
+		txt := tr.Content[0].Text
+		if strings.Contains(txt, closedURL) || strings.Contains(txt, "/workspace") || strings.Contains(txt, "/v1/fs") {
+			t.Errorf("transport step %d leaked backend URL or scoped root in %q", i+1, txt)
+		}
+		if !strings.Contains(txt, "connect") && !strings.Contains(txt, "refused") {
+			t.Errorf("transport step %d lost underlying transport cause in %q", i+1, txt)
+		}
+	}
+
+	// Path-bearing client errors and short-prefix boundary safety (--root /err).
+	shortRootSrv, err := NewWithConfig(Config{Backend: fb, RootPrefix: "/err"})
+	if err != nil {
+		t.Fatalf("NewWithConfig shortRootSrv: %v", err)
+	}
+	fb.grepErr = errors.New("internal /err_handler failure on /err/secret.txt and /err")
+	grepResp := roundTrip(t, shortRootSrv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"x"}}}`,
+	)
+	grepErrText := decodeToolResult(t, grepResp[0]).Content[0].Text
+	if !strings.Contains(grepErrText, "/err_handler") {
+		t.Errorf("short root redaction corrupted unrelated token /err_handler: %q", grepErrText)
+	}
+	if strings.Contains(grepErrText, "/err/secret.txt") || !strings.Contains(grepErrText, "/secret.txt") {
+		t.Errorf("short root redaction failed to strip /err/secret.txt: %q", grepErrText)
+	}
 }
 
 func TestSignificantWhitespacePathsPreserved(t *testing.T) {
@@ -661,6 +724,17 @@ func TestSignificantWhitespacePathsPreserved(t *testing.T) {
 	}
 }
 
+type notifyFirstRead struct {
+	r     io.Reader
+	once  sync.Once
+	ready chan struct{}
+}
+
+func (n *notifyFirstRead) Read(p []byte) (int, error) {
+	n.once.Do(func() { close(n.ready) })
+	return n.r.Read(p)
+}
+
 func TestServeUnblocksPromptlyOnContextCancel(t *testing.T) {
 	srv, err := NewWithConfig(Config{Backend: newFakeBackend()})
 	if err != nil {
@@ -672,14 +746,19 @@ func TestServeUnblocksPromptlyOnContextCancel(t *testing.T) {
 		_ = pr.Close()
 	})
 
+	nr := &notifyFirstRead{r: pr, ready: make(chan struct{})}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
 		var out bytes.Buffer
-		done <- srv.Serve(ctx, pr, &out)
+		done <- srv.Serve(ctx, nr, &out)
 	}()
 
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-nr.ready:
+	case <-time.After(time.Second):
+		t.Fatal("Serve did not enter initial Read")
+	}
 	cancel()
 
 	select {
@@ -698,21 +777,33 @@ func TestJSONRPCBatchInvalidObjectsIDValidationAndAnnotations(t *testing.T) {
 		t.Fatalf("NewWithConfig: %v", err)
 	}
 
-	// Single-line checks: invalid object without id, invalid id types, tools/list annotations.
+	// Single-line checks: invalid object without id, invalid id types, non-object
+	// scalars, type-mismatched fields preserving valid id, and tools/list annotations.
 	resps := roundTrip(t, srv,
 		`{"foo":"bar"}`,
 		`{"jsonrpc":"2.0","id":null,"method":"ping"}`,
 		`{"jsonrpc":"2.0","id":true,"method":"ping"}`,
 		`{"jsonrpc":"2.0","id":{},"method":"ping"}`,
 		`{"jsonrpc":"2.0","id":10,"method":"tools/list"}`,
+		`123`,
+		`"ping"`,
+		`{"jsonrpc":"2.0","id":7,"method":123}`,
+		`{"jsonrpc":2,"id":"bad-ver","method":"ping"}`,
+		`{"jsonrpc":"2.0","method":123}`,
 	)
-	if len(resps) != 5 {
-		t.Fatalf("got %d responses, want 5", len(resps))
+	if len(resps) != 10 {
+		t.Fatalf("got %d responses, want 10", len(resps))
 	}
-	for i := 0; i < 4; i++ {
-		if resps[i].Error == nil || resps[i].Error.Code != ErrCodeInvalidRequest {
-			t.Errorf("resp[%d].Error = %+v, want InvalidRequest", i, resps[i].Error)
+	for _, idx := range []int{0, 1, 2, 3, 5, 6, 7, 8, 9} {
+		if resps[idx].Error == nil || resps[idx].Error.Code != ErrCodeInvalidRequest {
+			t.Errorf("resp[%d].Error = %+v, want InvalidRequest (-32600)", idx, resps[idx].Error)
 		}
+	}
+	if string(resps[5].ID) != "null" || string(resps[6].ID) != "null" || string(resps[9].ID) != "null" {
+		t.Errorf("scalar/missing-id invalid requests must report id=null: %s, %s, %s", resps[5].ID, resps[6].ID, resps[9].ID)
+	}
+	if string(resps[7].ID) != "7" || string(resps[8].ID) != `"bad-ver"` {
+		t.Errorf("type-mismatched requests must preserve valid id: got %s and %s", resps[7].ID, resps[8].ID)
 	}
 
 	listBytes, _ := json.Marshal(resps[4].Result)
@@ -733,18 +824,20 @@ func TestJSONRPCBatchInvalidObjectsIDValidationAndAnnotations(t *testing.T) {
 		t.Fatal("drive9_write missing from tools/list")
 	}
 
-	// Batch request check.
+	// Batch request check: empty batch, [1] non-object item -> -32600, mixed valid+invalid batch, malformed batch -> -32700.
 	var batchOut bytes.Buffer
 	batchInput := strings.Join([]string{
 		`[]`,
 		`[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":"two","method":"ping"}]`,
+		`[1,{"jsonrpc":"2.0","id":9,"method":123}]`,
+		`[1,`,
 	}, "\n") + "\n"
 	if err := srv.Serve(context.Background(), strings.NewReader(batchInput), &batchOut); err != nil {
 		t.Fatalf("Serve batch: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(batchOut.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("batch output lines = %d, want 2: %q", len(lines), batchOut.String())
+	if len(lines) != 4 {
+		t.Fatalf("batch output lines = %d, want 4: %q", len(lines), batchOut.String())
 	}
 	var emptyBatchResp Response
 	if err := json.Unmarshal([]byte(lines[0]), &emptyBatchResp); err != nil || emptyBatchResp.Error == nil || emptyBatchResp.Error.Code != ErrCodeInvalidRequest {
@@ -756,6 +849,20 @@ func TestJSONRPCBatchInvalidObjectsIDValidationAndAnnotations(t *testing.T) {
 	}
 	if len(batchResps) != 2 || string(batchResps[0].ID) != "1" || string(batchResps[1].ID) != `"two"` {
 		t.Fatalf("unexpected batch responses: %+v", batchResps)
+	}
+	var invalidBatchItems []Response
+	if err := json.Unmarshal([]byte(lines[2]), &invalidBatchItems); err != nil || len(invalidBatchItems) != 2 {
+		t.Fatalf("unmarshal invalidBatchItems %q: %v", lines[2], err)
+	}
+	if invalidBatchItems[0].Error == nil || invalidBatchItems[0].Error.Code != ErrCodeInvalidRequest || string(invalidBatchItems[0].ID) != "null" {
+		t.Errorf("batch [1] item[0] = %+v, want -32600 with id=null", invalidBatchItems[0])
+	}
+	if invalidBatchItems[1].Error == nil || invalidBatchItems[1].Error.Code != ErrCodeInvalidRequest || string(invalidBatchItems[1].ID) != "9" {
+		t.Errorf("batch invalid-method item[1] = %+v, want -32600 with id=9", invalidBatchItems[1])
+	}
+	var malformedBatchResp Response
+	if err := json.Unmarshal([]byte(lines[3]), &malformedBatchResp); err != nil || malformedBatchResp.Error == nil || malformedBatchResp.Error.Code != ErrCodeParse {
+		t.Fatalf("malformed batch resp = %q, want ParseError (-32700)", lines[3])
 	}
 }
 
