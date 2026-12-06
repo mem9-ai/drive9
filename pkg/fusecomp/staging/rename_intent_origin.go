@@ -158,6 +158,7 @@ func (c *WriteBackCache) flushSingleUnsyncedLossLocked(remotePath string) error 
 			Error:                   os.ErrNotExist.Error(),
 			OriginResourceID:        origin.ResourceID,
 			OriginBornAfterCacheGen: origin.BornAfterCacheGen,
+			OriginUnlandedNew:       origin.UnlandedNew,
 		}
 	}
 	c.mu.Unlock()
@@ -236,6 +237,95 @@ func (c *WriteBackCache) flushUnsyncedLosses() error {
 	return joined
 }
 
+func (c *WriteBackCache) recordPendingLossRemovalLocked(remotePath string) {
+	if remotePath == "" {
+		return
+	}
+	if c.pendingLossRemovals == nil {
+		c.pendingLossRemovals = make(map[string]struct{})
+	}
+	c.pendingLossRemovals[remotePath] = struct{}{}
+}
+
+func (c *WriteBackCache) flushSinglePendingLossRemovalLocked(remotePath string) error {
+	c.mu.Lock()
+	if _, pending := c.pendingLossRemovals[remotePath]; !pending {
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
+
+	err := os.Remove(c.lostFile(remotePath))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	_ = fsyncDir(c.dir)
+	c.mu.Lock()
+	c.forgetViewLossLocked(remotePath)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *WriteBackCache) tryFlushPendingLossRemovals(skipPath string) {
+	c.mu.Lock()
+	if len(c.pendingLossRemovals) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	paths := make([]string, 0, len(c.pendingLossRemovals))
+	for p := range c.pendingLossRemovals {
+		if p != skipPath {
+			paths = append(paths, p)
+		}
+	}
+	c.mu.Unlock()
+	sort.Strings(paths)
+	for _, p := range paths {
+		c.mu.Lock()
+		pl, ok := c.pathLocks[p]
+		if !ok {
+			pl = &PathLockEntry{}
+			c.pathLocks[p] = pl
+		}
+		pl.waiters++
+		c.mu.Unlock()
+		if pl.mu.TryLock() {
+			_ = c.flushSinglePendingLossRemovalLocked(p)
+			pl.mu.Unlock()
+		}
+		c.mu.Lock()
+		pl.waiters--
+		if pl.waiters == 0 {
+			delete(c.pathLocks, p)
+		}
+		c.mu.Unlock()
+	}
+}
+
+func (c *WriteBackCache) flushPendingLossRemovals() error {
+	c.mu.Lock()
+	if len(c.pendingLossRemovals) == 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	paths := make([]string, 0, len(c.pendingLossRemovals))
+	for p := range c.pendingLossRemovals {
+		paths = append(paths, p)
+	}
+	c.mu.Unlock()
+	sort.Strings(paths)
+	var joined error
+	for _, p := range paths {
+		pl := c.AcquirePathLock(p)
+		err := c.flushSinglePendingLossRemovalLocked(p)
+		c.ReleasePathLock(p, pl)
+		if err != nil {
+			joined = errors.Join(joined, err)
+		}
+	}
+	return joined
+}
+
 func isIntentReplacementOrigin(origin OriginProvenance, rec renameIntentRecord, preRenameObjGen uint64) bool {
 	if rec.SrcResourceID == "" {
 		return false
@@ -243,19 +333,41 @@ func isIntentReplacementOrigin(origin OriginProvenance, rec renameIntentRecord, 
 	if origin.ResourceID != "" {
 		return origin.ResourceID != rec.SrcResourceID
 	}
-	if preRenameObjGen != 0 && origin.LazyBirthGen > preRenameObjGen {
-		return true
+	if !origin.UnlandedNew {
+		return false
+	}
+	if preRenameObjGen != 0 && origin.LazyBirthGen != 0 {
+		return origin.LazyBirthGen > preRenameObjGen
 	}
 	return rec.IntentGen != 0 && origin.BornAfterCacheGen >= rec.IntentGen
 }
 
+func sameSelfRecoveryOrigin(lossOrigin, clearOrigin OriginProvenance) bool {
+	if lossOrigin.ResourceID != "" && clearOrigin.ResourceID != "" {
+		return lossOrigin.ResourceID == clearOrigin.ResourceID
+	}
+	if lossOrigin.ResourceID != "" || clearOrigin.ResourceID != "" {
+		return false
+	}
+	if lossOrigin.LazyBirthGen != 0 && clearOrigin.LazyBirthGen != 0 {
+		return lossOrigin.LazyBirthGen == clearOrigin.LazyBirthGen
+	}
+	if lossOrigin.HandleBirthSeq != 0 && clearOrigin.HandleBirthSeq != 0 {
+		return lossOrigin.HandleBirthSeq == clearOrigin.HandleBirthSeq
+	}
+	return false
+}
+
 func isIntentMovedOrigin(origin OriginProvenance, ri *RenameIntent) bool {
+	if ri.rec.SrcResourceID != "" && origin.ResourceID != "" {
+		return origin.ResourceID == ri.rec.SrcResourceID
+	}
 	if origin.HandleBirthSeq != 0 && ri.followerSeqs != nil {
 		if _, ok := ri.followerSeqs[origin.HandleBirthSeq]; ok {
 			return true
 		}
 	}
-	return ri.rec.SrcResourceID != "" && origin.ResourceID != "" && origin.ResourceID == ri.rec.SrcResourceID
+	return false
 }
 
 func isIntentReplacementMeta(meta *WriteBackMeta, rec renameIntentRecord) bool {
@@ -264,9 +376,6 @@ func isIntentReplacementMeta(meta *WriteBackMeta, rec renameIntentRecord) bool {
 	}
 	if meta.OriginResourceID != "" {
 		return meta.OriginResourceID != rec.SrcResourceID
-	}
-	if rec.IntentGen != 0 && meta.OriginBornAfterCacheGen >= rec.IntentGen {
-		return true
 	}
 	return meta.Kind == PendingNew
 }
@@ -303,10 +412,11 @@ func (c *WriteBackCache) preserveDisplacedIntentLoss(
 	default:
 		return
 	}
-	if lossOrigin == (OriginProvenance{}) && diskOK && (diskLoss.OriginResourceID != "" || diskLoss.OriginBornAfterCacheGen != 0) {
+	if lossOrigin == (OriginProvenance{}) && diskOK && (diskLoss.OriginResourceID != "" || diskLoss.OriginBornAfterCacheGen != 0 || diskLoss.OriginUnlandedNew) {
 		lossOrigin = OriginProvenance{
 			ResourceID:        diskLoss.OriginResourceID,
 			BornAfterCacheGen: diskLoss.OriginBornAfterCacheGen,
+			UnlandedNew:       diskLoss.OriginUnlandedNew,
 		}
 	}
 	for _, ri := range intents {
@@ -325,7 +435,7 @@ func (c *WriteBackCache) preserveDisplacedIntentLoss(
 			ri.mu.Unlock()
 			continue
 		}
-		if hasClearOrigin && isIntentMovedOrigin(clearOrigin, ri) {
+		if hasClearOrigin && (isIntentMovedOrigin(clearOrigin, ri) || sameSelfRecoveryOrigin(lossOrigin, clearOrigin)) {
 			ri.mu.Unlock()
 			continue
 		}
@@ -343,6 +453,18 @@ func (c *WriteBackCache) preserveDisplacedIntentLoss(
 		}
 		ri.mu.Unlock()
 	}
+}
+
+// FenceAmbiguousPath fences remotePath when an in-window handle at that path
+// has unknown object provenance, preserving any existing cached payload as
+// PendingConflict or installing a durable WitnessOnly conflict marker.
+func (c *WriteBackCache) FenceAmbiguousPath(remotePath string, modeUnknown bool) {
+	if c == nil || remotePath == "" {
+		return
+	}
+	pl := c.AcquirePathLock(remotePath)
+	defer c.ReleasePathLock(remotePath, pl)
+	c.fenceAmbiguousEndpointLocked(remotePath, modeUnknown, 0, 0)
 }
 
 // FenceAmbiguousRenamePaths fences both oldPath and newPath when an in-window
@@ -437,6 +559,12 @@ func (c *WriteBackCache) CanExcludeSourceExact(srcPath string, isMovedSource fun
 	if _, hasLoss := c.unsyncedLosses[srcPath]; hasLoss {
 		return false
 	}
+	if _, hasLossRm := c.pendingLossRemovals[srcPath]; hasLossRm {
+		return false
+	}
+	if _, unk := c.lostUnknown[lostHash(srcPath)]; unk {
+		return false
+	}
 	if _, hasRm := c.pendingMetaRemovals[srcPath]; hasRm {
 		return false
 	}
@@ -486,6 +614,9 @@ func (c *WriteBackCache) recoverIntentViewLossesLocked(rec renameIntentRecord, r
 		if remoteConfirmed || (oldPath == srcExact && isIntentReplacementMeta(c.metas[oldPath], rec)) {
 			if err := os.Remove(c.lostFile(oldPath)); err == nil || errors.Is(err, os.ErrNotExist) {
 				c.forgetViewLossLocked(oldPath)
+			} else {
+				c.recordPendingLossRemovalLocked(oldPath)
+				allPersisted = false
 			}
 		}
 	}
@@ -507,15 +638,24 @@ func (c *WriteBackCache) persistRecoveredViewLossLocked(dstPath string, gen uint
 		if raw, merr := json.Marshal(&marker); merr == nil {
 			written = atomicWrite(c.lostFile(dstPath), raw) == nil
 		}
+		if written {
+			_ = fsyncDir(c.dir)
+		}
 		delete(c.lostGens, dstPath)
 		delete(c.lostOrigins, dstPath)
 		c.markLostUnknownLocked(lostHash(dstPath))
+		if written {
+			c.clearUnsyncedLossAtOrBelowLocked(dstPath, ^uint64(0))
+		} else {
+			c.recordUnsyncedLossLocked(dstPath, ^uint64(0))
+		}
 		return written
 	}
-	if cur, ok := c.lostGens[dstPath]; ok && cur >= gen {
+	_, unsynced := c.unsyncedLosses[dstPath]
+	if cur, ok := c.lostGens[dstPath]; ok && cur >= gen && !unsynced {
 		return true
 	}
-	if _, hasUnk := c.lostUnknown[lostHash(dstPath)]; hasUnk {
+	if _, hasUnk := c.lostUnknown[lostHash(dstPath)]; hasUnk && !unsynced {
 		return true
 	}
 	loss := ViewLoss{Path: dstPath, Generation: gen, Error: os.ErrNotExist.Error()}
@@ -523,6 +663,16 @@ func (c *WriteBackCache) persistRecoveredViewLossLocked(dstPath string, gen uint
 	if raw, merr := json.Marshal(&loss); merr == nil {
 		written = atomicWrite(c.lostFile(dstPath), raw) == nil
 	}
-	c.recordViewLossLocked(dstPath, gen)
+	if written {
+		_ = fsyncDir(c.dir)
+	}
+	if cur, ok := c.lostGens[dstPath]; !ok || cur < gen {
+		c.recordViewLossLocked(dstPath, gen)
+	}
+	if written {
+		c.clearUnsyncedLossAtOrBelowLocked(dstPath, gen)
+	} else {
+		c.recordUnsyncedLossLocked(dstPath, gen)
+	}
 	return written
 }

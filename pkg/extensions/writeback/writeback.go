@@ -950,7 +950,7 @@ func New(opts Options) (*Writeback, error) {
 			// landed a generation at or above the lost one: an older upload
 			// finishing says nothing about an image that died after it. This runs
 			// before the chmod early return: a chmod lands the image too.
-			w.wbCache.ClearViewLossIfGeneration(meta.Path, meta.Generation)
+			w.wbCache.ClearViewLossIfGenerationWithOrigin(meta.Path, meta.Generation, meta.Origin())
 			if meta.Kind == staging.PendingChmod {
 				if w.queue != nil && !gens.ModePending {
 					w.queue.ClearTerminalFailureIfSeq(meta.Path, gens.TerminalFailureSeq)
@@ -2700,6 +2700,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		}
 		openWin := w.beginOpenWindow(op.Path)
 		defer openWin.End()
+		var createBirthGen, createBornAfterGen uint64
+		if flags&uint32(syscall.O_CREAT) != 0 {
+			createBirthGen = w.nextObjGen.Add(1)
+			createBornAfterGen = w.wbCache.CurrentGen()
+		}
 		// When an active unlanded creation (PendingNew / live bufferingHandle)
 		// owns op.Path and has not yet been flushed to wbCache (or carries
 		// newer dirty bytes), a second open without O_CREAT (O_RDONLY,
@@ -2707,7 +2712,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		// locally instead of falling through to a remote 404 ENOENT or
 		// blocking open(2) on a synchronous remote PUT.
 		if flags&uint32(syscall.O_CREAT) == 0 {
-			if res, ok, lerr := w.openLiveUnlandedHandle(ctx, op); lerr != nil {
+			if res, ok, lerr := w.openLiveUnlandedHandleWithWindow(ctx, op, openWin); lerr != nil {
 				return fs.Result{}, lerr
 			} else if ok {
 				return res, nil
@@ -2717,7 +2722,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		// image, not probe the remote and wait for the previous upload. v1
 		// loaded the write-back cache here; #1026 dropped it, so append/reopen
 		// paid a 404 HEAD plus waitPathCommit/UploadSync per close.
-		if res, ok := w.openPendingWritable(op); ok {
+		if res, ok := w.openPendingWritableWithWindow(ctx, op, openWin); ok {
 			return res, nil
 		}
 		if op.KernelCreate() && flags&uint32(syscall.O_EXCL) != 0 {
@@ -2725,6 +2730,12 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// syscall reports success. The lazy PendingNew path returns a
 			// handle immediately and only discovers an existing row when the
 			// uploader runs, long after open(2).
+			birthGen := createBirthGen
+			bornAfterGen := createBornAfterGen
+			if birthGen == 0 {
+				birthGen = w.nextObjGen.Add(1)
+				bornAfterGen = w.wbCache.CurrentGen()
+			}
 			res, err := next(ctx, op)
 			if err != nil || res.Handle == nil {
 				return res, err
@@ -2735,8 +2746,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				rev = res.Attr.Rev
 			}
 			h := &bufferingHandle{w: w, path: op.Path, inner: res.Handle, flags: flags,
-				objGen:   w.nextObjGen.Add(1),
-				baseSize: size, baseRev: rev, openResourceID: attrResourceID(res),
+				objGen:            birthGen,
+				lazyBirthGen:      birthGen,
+				bornAfterCacheGen: bornAfterGen,
+				baseSize:          size, baseRev: rev, openResourceID: attrResourceID(res),
 				forceSync: hasSyncOpenFlag(flags)}
 			mode := op.Mode & 0o7777
 			if mode != 0o644 && mode != 0 {
@@ -2819,21 +2832,24 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					meta, track := w.pendingMetaTrack(op.Path)
 					if image != nil || shadowGen != 0 || (meta != nil && meta.Kind != staging.PendingChmod && meta.Size == 0) {
 						h := &bufferingHandle{w: w, path: op.Path, flags: op.Flags,
-							objGen:   w.activeObjGenAtPath(op.Path),
 							baseSize: attr.Size, forceSync: hasSyncOpenFlag(op.Flags),
 							pendingImage:     image,
 							pendingShadowGen: shadowGen}
 						// The handle serves this pending generation's image, so a
 						// later staging through it contains that generation — and
 						// only it.
+						if meta != nil {
+							h.adoptOriginLocked(meta.Origin())
+						}
 						h.adoptPendingPayloadMetaLocked(meta, track)
-						if h.openResourceID == "" && h.lazyBirthGen == 0 {
+						if track != pendingGenCache && h.openResourceID == "" && h.lazyBirthGen == 0 {
 							h.adoptOriginLocked(w.liveOriginAtPath(op.Path))
 						}
 						if pb, ok := w.pendingBaseRevOf(op.Path); ok {
 							h.baseRev = pb
 						}
-						w.track(h)
+						effPath := w.trackOpenHandle(ctx, h, openWin)
+						w.bindOpenObjGen(effPath, h)
 						attrCopy := attr
 						return fs.Result{Attr: &attrCopy, Handle: h}, nil
 					}
@@ -2858,19 +2874,22 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					image := w.capturePendingImage(op.Path)
 					if image != nil || shadowGen != 0 {
 						h := &bufferingHandle{w: w, path: op.Path, flags: op.Flags,
-							objGen:   w.activeObjGenAtPath(op.Path),
 							baseSize: size, forceSync: hasSyncOpenFlag(op.Flags),
 							pendingImage: image, pendingShadowGen: shadowGen}
 						// Same fence as the pendingAttr open above: the
 						// captured image IS this generation's content.
+						if meta != nil {
+							h.adoptOriginLocked(meta.Origin())
+						}
 						h.adoptPendingPayloadMetaLocked(meta, track)
-						if h.openResourceID == "" && h.lazyBirthGen == 0 {
+						if track != pendingGenCache && h.openResourceID == "" && h.lazyBirthGen == 0 {
 							h.adoptOriginLocked(w.liveOriginAtPath(op.Path))
 						}
 						if pb, ok := w.pendingBaseRevOf(op.Path); ok {
 							h.baseRev = pb
 						}
-						w.track(h)
+						effPath := w.trackOpenHandle(ctx, h, openWin)
+						w.bindOpenObjGen(effPath, h)
 						return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: 0o644, Size: size}, Handle: h}, nil
 					}
 					if shadowGen != 0 && w.opts.Staging != nil {
@@ -2920,36 +2939,15 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if err != nil || res.Handle == nil {
 				return res, err
 			}
-			if res.Attr != nil {
-				if pattr, pok := w.pendingAttr(op.Path); pok {
-					res.Attr.Mode = pattr.Mode
-				}
-				// #984: the open-time stat must not pin the pre-truncate
-				// remote row — the inode's live writer (the truncating fd,
-				// possibly on a hardlink alias pathname) owns the newest
-				// size, and the kernel would otherwise cache it for the
-				// attr TTL.
-				if size, ok := w.liveDirtySizeForInode(0, op.Path); ok {
-					res.Attr.Size = size
-					res.Attr.Rev = 0
-				}
-			}
 			// open(O_TRUNC) without O_CREAT truncates locally.
 			trunc := flags&uint32(syscall.O_TRUNC) != 0 &&
 				flags&(uint32(syscall.O_WRONLY)|uint32(syscall.O_RDWR)) != 0
 			h := &bufferingHandle{w: w, path: op.Path, inner: res.Handle, flags: op.Flags,
-				objGen:   w.activeObjGenAtPath(op.Path),
 				baseSize: attrSize(res), baseRev: attrRev(res), trunc: trunc,
 				openResourceID: attrResourceID(res),
 				forceSync:      hasSyncOpenFlag(op.Flags)}
-			if h.baseRev == 0 {
-				// A pending image (not yet landed) is this mount's own base:
-				// adopt its CAS lineage so the eventual overwrite commits.
-				if pb, ok := w.pendingBaseRevOf(op.Path); ok {
-					h.baseRev = pb
-				}
-			}
 			effPath := w.registerExistingOpenHandleWithWindow(ctx, h, isWritableOpen, preOverwrite, openWin)
+			w.bindExistingOpenPostWindow(effPath, h, res.Attr)
 			res.Handle = h
 			if w.openDirectIO(effPath, flags, h.baseSize) {
 				// v1 remoteOpenFlagsForHandle: shadow-backed/sqlite paths and
@@ -3061,19 +3059,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			trunc := flags&uint32(syscall.O_TRUNC) != 0 &&
 				flags&(uint32(syscall.O_WRONLY)|uint32(syscall.O_RDWR)) != 0
 			h := &bufferingHandle{w: w, path: op.Path, inner: res.Handle, flags: op.Flags,
-				objGen:   w.activeObjGenAtPath(op.Path),
 				baseSize: st.Size, baseRev: st.Rev, trunc: trunc,
 				openResourceID: st.ResourceID,
 				forceSync:      hasSyncOpenFlag(op.Flags)}
 			if id := attrResourceID(res); id != "" {
 				h.openResourceID = id
 			}
-			if h.baseRev == 0 {
-				if pb, ok := w.pendingBaseRevOf(op.Path); ok {
-					h.baseRev = pb
-				}
-			}
 			effPath := w.registerExistingOpenHandleWithWindow(ctx, h, isWritableOpen, preOverwrite, openWin)
+			w.bindExistingOpenPostWindow(effPath, h, nil)
 			res.Handle = h
 			if w.openDirectIO(effPath, flags, h.baseSize) {
 				res.OpenFlags |= gofuse.FOPEN_DIRECT_IO
@@ -3096,17 +3089,31 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		// explicit zero-mode SetAttr still publishes (applyPendingMode keys
 		// on the presence bit alone).
 		mode := op.Mode & 0o7777
-		objGen := w.nextObjGen.Add(1)
+		objGen := createBirthGen
+		lazyBirth := createBirthGen
+		bornAfter := createBornAfterGen
+		if objGen == 0 {
+			objGen = w.nextObjGen.Add(1)
+			lazyBirth = objGen
+			bornAfter = w.wbCache.CurrentGen()
+		}
+		if flags&uint32(syscall.O_EXCL) == 0 {
+			if coObj, coBirth, coBornAfter, ok := w.liveUnlandedCreateLineageAtPath(op.Path); ok {
+				objGen = coObj
+				lazyBirth = coBirth
+				bornAfter = coBornAfter
+			}
+		}
 		h := &bufferingHandle{w: w, path: op.Path, flags: op.Flags, isNew: true, baseRev: 0,
 			objGen:            objGen,
-			lazyBirthGen:      objGen,
-			bornAfterCacheGen: w.wbCache.CurrentGen(),
+			lazyBirthGen:      lazyBirth,
+			bornAfterCacheGen: bornAfter,
 			forceSync:         hasSyncOpenFlag(op.Flags)}
 		if mode != 0o644 && mode != 0 {
 			h.pendingMode = mode
 			h.hasPendingMode = true
 		}
-		w.track(h)
+		w.trackOpenHandle(ctx, h, openWin)
 		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: mode}, Handle: h}, nil
 	case fs.OpUnlink, fs.OpRmdir:
 		// unlink orchestration: drain in-flight commits for the path,
@@ -3765,6 +3772,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			w.submitOrphanedCacheForRollback(op.Path2, true)
 			return fs.Result{}, serr
 		}
+		var preTargetSnap *replacedTargetSnap
+		if w.hasActiveOpenWindowTouchingDst(op.Path2) {
+			preTargetSnap = w.capturePreRenameTargetSnap(ctx, op.Path2)
+		}
 		w.waitUploaderPath(op.Path2)
 		var dstPreCachePutGen uint64
 		var dstPreCacheDescendants map[string]uint64
@@ -3925,10 +3936,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			w.queue.RenameTerminalFailure(op.Path, op.Path2, dstLandedSnaps)
 		}
 		exactScope := newExactRenameScope(srcStat, preRenameObjGen, exactFollowers, exactFollowerSeqs)
-		if exactScope.hasNonPreHandle(w, op.Path) || w.hasActiveOpenWindowAt(op.Path) {
+		if exactScope.hasNonPreHandle(w, op.Path) || w.hasActiveOpenWindowForRename(op.Path, op.Path2) {
 			exactScope.probeDst(ctx, w, op.Path, op.Path2)
 		}
-		retargetedOld, exactStayed, ambiguousHandle, ambiguousMode := w.retargetExactFollowers(op.Path, op.Path2, exactScope, landedRev)
+		retargetedOld, exactStayed, ambiguousHandle, ambiguousMode := w.retargetExactFollowers(op.Path, op.Path2, exactScope, landedRev, preTargetSnap)
 		for _, oldPath := range retargetedOld {
 			fUnlock := w.pathLocks.lock(oldPath)
 			fUnlock()
@@ -4094,9 +4105,15 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				releasing := h.releasing
 				migrated := h.extent != nil
 				unlinked := h.unlinked
+				fenced := h.ambiguousRenameFence
 				mode, hasMode := h.pendingMode, h.hasPendingMode
 				h.mu.Unlock()
-				if closed {
+				if fenced {
+					if namedHandle {
+						return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
+					}
+					h = nil
+				} else if closed {
 					if namedHandle {
 						return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
 					}
@@ -4616,6 +4633,9 @@ func (h *bufferingHandle) endLinkedRead() {
 
 // Read implements fs.Handle.
 func (h *bufferingHandle) Read(ctx context.Context, off int64, dest []byte) (int, error) {
+	if h.isAmbiguousRenameFenced() {
+		return 0, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
+	}
 	// A migrated descriptor reads through the engine: its bytes are the
 	// engine's, and the local buffer was drained at migration time.
 	if e := h.extentHandle(); e != nil {
@@ -4984,6 +5004,11 @@ func (h *bufferingHandle) write(ctx context.Context, off int64, data []byte) err
 			h.mu.Unlock()
 			releaseCoOpen()
 			return fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
+		}
+		if h.ambiguousRenameFence {
+			h.mu.Unlock()
+			releaseCoOpen()
+			return fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 		}
 		if e := h.migratedLocked(); e != nil {
 			h.mu.Unlock()
@@ -6505,7 +6530,9 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 	}
 	if h.isAmbiguousRenameFenced() {
 		h.mu.Lock()
-		hadUnsettled := h.dirty || h.hasPendingMode || h.stagedToCache || (h.isNew && !h.landed && !h.unlinked && !h.reopenedNoCreat)
+		hadUnsettled := h.dirty || h.hasPendingMode || h.stagedToCache ||
+			(!h.unlinked && h.trunc && !h.landed) ||
+			(h.isNew && !h.landed && !h.unlinked && !h.reopenedNoCreat)
 		h.dirty = false
 		h.visTrunc = false
 		h.hasPendingMode = false
@@ -7617,7 +7644,7 @@ func (w *Writeback) trackLocked(h *bufferingHandle) {
 	if h.birthSeq == 0 {
 		h.birthSeq = w.nextHandleSeq.Add(1)
 	}
-	writable := h.isWritableCapableLocked()
+	writable := !h.unlinked && !h.ambiguousRenameFence && h.isWritableCapableLocked()
 	h.mu.Unlock()
 	if writable {
 		w.live.Store(h.path, h)
@@ -8994,7 +9021,7 @@ func (w *Writeback) applyDeferredRetargets(handles []*bufferingHandle) {
 // unique old paths (oldPath itself and descendants) of non-unlinked handles
 // whose path changed, so callers can drain stagings still in flight there.
 func (w *Writeback) retarget(oldPath, newPath string) []string {
-	moved, _, _, _ := w.retargetExactFollowers(oldPath, newPath, nil, 0)
+	moved, _, _, _ := w.retargetExactFollowers(oldPath, newPath, nil, 0, nil)
 	return moved
 }
 
@@ -9002,7 +9029,7 @@ func (w *Writeback) retarget(oldPath, newPath string) []string {
 // exactly oldPath that is not in scope.followers and whose provenance does not
 // belong to the moved object stays at oldPath. It reports whether a handle
 // stayed and whether any staying handle had unknown provenance.
-func (w *Writeback) retargetExactFollowers(oldPath, newPath string, scope *exactRenameScope, landedRev int64) ([]string, bool, bool, bool) {
+func (w *Writeback) retargetExactFollowers(oldPath, newPath string, scope *exactRenameScope, landedRev int64, targetSnap *replacedTargetSnap) ([]string, bool, bool, bool) {
 	prefix := strings.TrimSuffix(oldPath, "/") + "/"
 	stayed := false
 	ambiguous := false
@@ -9016,7 +9043,7 @@ func (w *Writeback) retargetExactFollowers(oldPath, newPath string, scope *exact
 	// the new name pointing at a releasing handle.
 	w.regMu.Lock()
 	defer w.regMu.Unlock()
-	w.recordRecentRenameLocked(oldPath, newPath, scope, landedRev)
+	w.recordRecentRenameLocked(oldPath, newPath, scope, landedRev, targetSnap)
 	var retargetedChildSet map[string]struct{}
 	w.liveSet.Range(func(key, _ any) bool {
 		h := key.(*bufferingHandle)
@@ -9032,8 +9059,10 @@ func (w *Writeback) retargetExactFollowers(oldPath, newPath string, scope *exact
 		switch {
 		case basePath == oldPath:
 			if scope != nil && !scope.isDir && !h.unlinked {
-				_, pre := scope.followers[h]
-				verdict := scope.classifyOrigin(h.originProvenanceLocked(), pre, h.isNew && !h.landed)
+				_, prePtr := scope.followers[h]
+				pre := (prePtr || scope.hasFollowerSeq(h.birthSeq)) &&
+					(h.openResourceID == "" || scope.srcID == "" || h.openResourceID == scope.srcID)
+				verdict := scope.classifyOrigin(h.originProvenanceLocked(), pre, h.isUnlandedNewLocked())
 				if verdict != originMoved {
 					stayed = true
 					switch verdict {
@@ -9046,6 +9075,7 @@ func (w *Writeback) retargetExactFollowers(oldPath, newPath string, scope *exact
 						}
 					case originUnknown:
 						h.ambiguousRenameFence = true
+						w.live.CompareAndDelete(oldPath, h)
 						if !closed && !releasing && (h.isWritableCapableLocked() || h.dirty || h.hasPendingMode) {
 							ambiguous = true
 							if h.hasPendingMode {
@@ -9117,6 +9147,9 @@ func (w *Writeback) retargetExactFollowers(oldPath, newPath string, scope *exact
 	// vacated it.
 	if stayer != nil {
 		w.live.LoadOrStore(oldPath, stayer)
+	}
+	if scope != nil {
+		scope.followers = nil
 	}
 	if len(retargetedChildSet) == 0 {
 		return nil, stayed, ambiguous, ambiguousMode
@@ -9254,6 +9287,10 @@ func (w *Writeback) probeRemoteAuthoritative(ctx context.Context, path string) (
 // did this; without it an append over a still-uploading close paid a 404
 // HEAD and then waited for the previous commit (or forced UploadSync).
 func (w *Writeback) openPendingWritable(op *fs.Op) (fs.Result, bool) {
+	return w.openPendingWritableWithWindow(context.Background(), op, nil)
+}
+
+func (w *Writeback) openPendingWritableWithWindow(ctx context.Context, op *fs.Op, openWin *openWindow) (fs.Result, bool) {
 	if w == nil || op == nil || !w.hasPendingLocalState(op.Path) {
 		return fs.Result{}, false
 	}
@@ -9329,17 +9366,18 @@ func (w *Writeback) openPendingWritable(op *fs.Op) (fs.Result, bool) {
 		attr = fs.Attr{Kind: fs.KindFile, Mode: 0o644, Size: size}
 	}
 	h := &bufferingHandle{w: w, path: op.Path, flags: flags,
-		objGen:   w.activeObjGenAtPath(op.Path),
 		baseSize: size, forceSync: hasSyncOpenFlag(flags),
 		pendingImage: image, pendingShadowGen: shadowGen}
 	if meta != nil {
+		h.adoptOriginLocked(meta.Origin())
 		h.adoptPendingPayloadMetaLocked(meta, track)
 		h.isNew = meta.Kind == staging.PendingNew
 	}
 	if pb, ok := w.pendingBaseRevOf(op.Path); ok {
 		h.baseRev = pb
 	}
-	w.track(h)
+	effPath := w.trackOpenHandle(ctx, h, openWin)
+	w.bindOpenObjGen(effPath, h)
 	attrCopy := attr
 	return fs.Result{Attr: &attrCopy, Handle: h}, true
 }
@@ -9501,6 +9539,10 @@ func (w *Writeback) readRemoteRangeFallback(ctx context.Context, path string, of
 // first, then serves O_RDONLY, O_WRONLY, and O_RDWR (including O_TRUNC and
 // O_APPEND) purely locally without remote 404s or synchronous uploads.
 func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.Result, bool, error) {
+	return w.openLiveUnlandedHandleWithWindow(ctx, op, nil)
+}
+
+func (w *Writeback) openLiveUnlandedHandleWithWindow(ctx context.Context, op *fs.Op, openWin *openWindow) (fs.Result, bool, error) {
 	if w == nil || op == nil || w.rolledBack.Load() {
 		return fs.Result{}, false, nil
 	}
@@ -9656,8 +9698,8 @@ func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.R
 		h.baseRev = pb
 		h.isNew = false
 	}
-	w.track(h)
 	unlock()
+	w.trackOpenHandle(ctx, h, openWin)
 
 	if trunc {
 		// Serialize with co-open sibling Write + propagation by object identity
@@ -9799,7 +9841,7 @@ func objLockKey(objGen uint64) string {
 	return strconv.FormatUint(objGen, 10)
 }
 
-func (w *Writeback) activeObjGenAtPath(path string) uint64 {
+func (w *Writeback) activeObjGenAtPathForOrigin(path string, origin staging.OriginProvenance) uint64 {
 	if w == nil || path == "" {
 		return 0
 	}
@@ -9811,7 +9853,8 @@ func (w *Writeback) activeObjGenAtPath(path string) uint64 {
 	w.regMu.Unlock()
 	for _, h := range handles {
 		h.mu.Lock()
-		ok := h.path == path && !h.unlinked && !h.closed && h.objGen != 0
+		ok := h.path == path && !h.unlinked && !h.closed && !h.ambiguousRenameFence &&
+			h.objGen != 0 && h.compatibleOriginLocked(origin, 0)
 		gen := h.objGen
 		h.mu.Unlock()
 		if ok {
@@ -9819,6 +9862,70 @@ func (w *Writeback) activeObjGenAtPath(path string) uint64 {
 		}
 	}
 	return 0
+}
+
+func (w *Writeback) bindOpenObjGen(effPath string, h *bufferingHandle) {
+	if w == nil || h == nil || effPath == "" {
+		return
+	}
+	h.mu.Lock()
+	already := h.objGen != 0 || h.unlinked || h.ambiguousRenameFence
+	origin := h.originProvenanceLocked()
+	h.mu.Unlock()
+	if already {
+		return
+	}
+	gen := w.activeObjGenAtPathForOrigin(effPath, origin)
+	if gen == 0 {
+		return
+	}
+	h.mu.Lock()
+	if h.objGen == 0 && !h.unlinked && !h.ambiguousRenameFence {
+		h.objGen = gen
+	}
+	h.mu.Unlock()
+}
+
+func (w *Writeback) bindExistingOpenPostWindow(effPath string, h *bufferingHandle, attrOut *fs.Attr) {
+	if w == nil || h == nil || effPath == "" {
+		return
+	}
+	h.mu.Lock()
+	skip := h.unlinked || h.ambiguousRenameFence
+	needBaseRev := h.baseRev == 0
+	h.mu.Unlock()
+	if skip {
+		return
+	}
+	w.bindOpenObjGen(effPath, h)
+	meta, track := w.pendingMetaTrack(effPath)
+	if meta != nil {
+		h.mu.Lock()
+		compat := track != pendingGenCache || h.compatibleCacheMetaLocked(meta)
+		if compat && needBaseRev && h.baseRev == 0 && meta.BaseRev > 0 {
+			h.baseRev = meta.BaseRev
+		}
+		h.mu.Unlock()
+		if compat && attrOut != nil {
+			if pattr, pok := attrFromPendingMeta(meta); pok {
+				attrOut.Mode = pattr.Mode
+			}
+		}
+	}
+	if attrOut != nil {
+		if size, ok := w.liveDirtySizeForInode(0, effPath); ok {
+			if owner := w.handleFor(effPath); owner != nil {
+				ownerOrigin := owner.originProvenance()
+				h.mu.Lock()
+				compat := h.compatibleOriginLocked(ownerOrigin, 0)
+				h.mu.Unlock()
+				if compat {
+					attrOut.Size = size
+					attrOut.Rev = 0
+				}
+			}
+		}
+	}
 }
 
 func (w *Writeback) recordObjLandedSeq(objGen, seq uint64) {
@@ -10453,46 +10560,91 @@ func (w *Writeback) registerExistingOpenHandleWithWindow(ctx context.Context, h 
 	if ow != nil && ow.origPath != "" {
 		origPath = ow.origPath
 	}
-	fences, lockPath := w.reconcileOpenHandlePath(ctx, h, ow)
-	w.notifyTestGate("open:beforePathLock")
-	unlock := w.pathLocks.lock(lockPath)
-	ledgerOwned := w.isLedgerOwned(lockPath)
-	if ledgerOwned {
-		if h.trunc && w.opts.Staging != nil && w.opts.Staging.Pending != nil {
-			if lmeta, lok := w.opts.Staging.Pending.GetMeta(lockPath); lok && lmeta != nil &&
-				lmeta.Kind != staging.PendingConflict && !lmeta.WitnessOnly && !lmeta.ModeOutcomeUnknown &&
-				lmeta.HasMode && !h.hasPendingMode {
-				h.pendingMode, h.hasPendingMode = lmeta.Mode&0o7777, true
+	var allFences []ambiguousEndpointPair
+	var effPath string
+	for {
+		fences, lockPath, seenEpoch := w.reconcileOpenHandlePath(ctx, h, ow)
+		allFences = append(allFences, fences...)
+		w.notifyTestGate("open:beforePathLock")
+		unlock := w.pathLocks.lock(lockPath)
+		if ow != nil && w.currentRenameEpoch() != seenEpoch {
+			unlock()
+			continue
+		}
+		var (
+			adoptQueueMode bool
+			queueMode      uint32
+			newBaseRev     int64
+			adoptCurMeta   *staging.WriteBackMeta
+			adoptLineage   bool
+		)
+		ledgerOwned := w.isLedgerOwned(lockPath)
+		if ledgerOwned {
+			if h.trunc && w.opts.Staging != nil && w.opts.Staging.Pending != nil {
+				if lmeta, lok := w.opts.Staging.Pending.GetMeta(lockPath); lok && lmeta != nil &&
+					lmeta.Kind != staging.PendingConflict && !lmeta.WitnessOnly && !lmeta.ModeOutcomeUnknown &&
+					lmeta.HasMode {
+					adoptQueueMode = true
+					queueMode = lmeta.Mode & 0o7777
+				}
+			}
+		} else if w.wbCache != nil {
+			curMeta, curOK := w.wbCache.GetMeta(lockPath)
+			if lockPath == origPath && pre.valid && pre.inFlight && (!curOK || (pre.putGen != 0 && curMeta.PutGen() != pre.putGen)) && !w.unverified.Load() {
+				if rev, _, _, lok := w.landedRecord(lockPath); lok {
+					newBaseRev = rev
+				}
+			}
+			h.mu.Lock()
+			effBaseRev := h.baseRev
+			if newBaseRev > effBaseRev {
+				effBaseRev = newBaseRev
+			}
+			compatibleCur := curOK && curMeta != nil && h.compatibleCacheMetaLocked(curMeta)
+			h.mu.Unlock()
+			if compatibleCur &&
+				curMeta.Kind != staging.PendingNew &&
+				curMeta.Kind != staging.PendingConflict &&
+				!curMeta.WitnessOnly &&
+				!curMeta.ModeOutcomeUnknown &&
+				(curMeta.BaseRev == 0 || effBaseRev <= curMeta.BaseRev) {
+				adoptCurMeta = curMeta
+				adoptLineage = curMeta.BaseRev == 0 || w.uploader == nil || w.uploader.QueuedOrActive(lockPath) || w.hasPendingCacheOwnerOrHandoff(lockPath, curMeta.PutGen())
 			}
 		}
-	} else if w.wbCache != nil {
-		curMeta, curOK := w.wbCache.GetMeta(lockPath)
-		if lockPath == origPath && pre.valid && pre.inFlight && (!curOK || (pre.putGen != 0 && curMeta.PutGen() != pre.putGen)) && !w.unverified.Load() {
-			if rev, _, _, lok := w.landedRecord(lockPath); lok && rev > h.baseRev {
-				h.baseRev = rev
-			}
+		w.regMu.Lock()
+		if ow != nil && w.renameEpoch != seenEpoch {
+			w.regMu.Unlock()
+			unlock()
+			continue
 		}
-		if curOK && curMeta != nil &&
-			curMeta.Kind != staging.PendingNew &&
-			curMeta.Kind != staging.PendingConflict &&
-			!curMeta.WitnessOnly &&
-			!curMeta.ModeOutcomeUnknown &&
-			(curMeta.BaseRev == 0 || h.baseRev <= curMeta.BaseRev) {
-			if h.trunc && curMeta.HasMode && !h.hasPendingMode {
-				h.pendingMode, h.hasPendingMode = curMeta.Mode&0o7777, true
+		h.mu.Lock()
+		if newBaseRev > h.baseRev {
+			h.baseRev = newBaseRev
+		}
+		if adoptQueueMode && !h.hasPendingMode {
+			h.pendingMode, h.hasPendingMode = queueMode, true
+		}
+		if adoptCurMeta != nil {
+			if h.trunc && adoptCurMeta.HasMode && !h.hasPendingMode {
+				h.pendingMode, h.hasPendingMode = adoptCurMeta.Mode&0o7777, true
 			}
-			if curMeta.BaseRev == 0 || w.uploader == nil || w.uploader.QueuedOrActive(lockPath) || w.hasPendingCacheOwnerOrHandoff(lockPath, curMeta.PutGen()) {
+			if adoptLineage {
 				if !h.trunc {
-					h.adoptPendingPayloadMetaLocked(curMeta, pendingGenCache)
+					h.adoptPendingPayloadMetaLocked(adoptCurMeta, pendingGenCache)
 				} else {
-					h.adoptTruncCacheLineageLocked(curMeta)
+					h.adoptTruncCacheLineageLocked(adoptCurMeta)
 				}
 			}
 		}
+		h.mu.Unlock()
+		w.trackLocked(h)
+		effPath = h.infoSnapshot().path
+		w.regMu.Unlock()
+		unlock()
+		break
 	}
-	effPath, lateFences := w.trackOpenHandleWithFences(ctx, h, ow)
-	unlock()
-	for _, f := range append(fences, lateFences...) {
+	for _, f := range allFences {
 		w.fenceAmbiguousRenameEndpoints(f.oldPath, f.newPath, f.modeUnknown)
 	}
 	return effPath
@@ -10870,6 +11022,10 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 		return fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 	}
 	h.mu.Lock()
+	if h.ambiguousRenameFence {
+		h.mu.Unlock()
+		return fs.StatusErrorOf(gofuse.Status(syscall.EIO))
+	}
 	commitPath := h.path
 	size := int64(0)
 	if h.buf != nil {
@@ -10978,7 +11134,7 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 	}
 	if err == nil {
 		if !supersededBySibling {
-			h.w.wbCache.ClearViewLossIfGeneration(commitPath, snap.landBoundGen)
+			h.w.wbCache.ClearViewLossIfGenerationWithOrigin(commitPath, snap.landBoundGen, h.originProvenance())
 			var crc uint32
 			var img []byte
 			if image != nil {
@@ -11425,19 +11581,21 @@ func (h *bufferingHandle) ensureBufferLocked(ctx context.Context) error {
 		// missed every not-yet-uploaded image and served the stale remote
 		// base as the next overwrite's base.
 		if meta, data, state, _ := h.w.wbCache.GetMetaAndViewState(h.path); state == staging.StagedViewOK {
-			// The staged image is newer than the remote (it has not
-			// landed yet): preload from the cache so read-your-writes and
-			// the next commit see the pending bytes (OpenWritable
-			// preload).
-			if len(data) > 0 {
-				if _, err := h.buf.Write(0, data); err != nil {
-					return err
+			if h.compatibleCacheMetaLocked(meta) {
+				// The staged image is newer than the remote (it has not
+				// landed yet): preload from the cache so read-your-writes and
+				// the next commit see the pending bytes (OpenWritable
+				// preload).
+				if len(data) > 0 {
+					if _, err := h.buf.Write(0, data); err != nil {
+						return err
+					}
+					h.buf.ClearDirty()
 				}
-				h.buf.ClearDirty()
+				h.adoptPendingPayloadMetaLocked(meta, pendingGenCache)
+				h.baseLoaded = true
+				return nil
 			}
-			h.adoptPendingPayloadMetaLocked(meta, pendingGenCache)
-			h.baseLoaded = true
-			return nil
 		} else if (state == staging.StagedViewTerminal || state == staging.StagedViewNoData) && h.stagedCacheGen == 0 {
 			if h.supersededPendingSource == pendingGenCache {
 				h.supersededPendingGen = 0
@@ -11729,9 +11887,14 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		}
 		var cachePutGen uint64
 		h.mu.Lock()
-		if cacheMeta != nil && !cacheMeta.ModeOutcomeUnknown &&
+		if cacheMeta != nil && !cacheMeta.ModeOutcomeUnknown && h.compatibleCacheMetaLocked(cacheMeta) &&
 			(cacheMeta.Kind != staging.PendingConflict || h.containsPendingPayloadLocked(cacheMeta, pendingGenCache)) {
 			cachePutGen = cacheMeta.PutGen()
+		}
+		if h.ambiguousRenameFence {
+			h.mu.Unlock()
+			unlock()
+			return fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 		}
 		if h.closed {
 			h.mu.Unlock()
@@ -11782,7 +11945,11 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		// this staging wins. Consuming it here would drop the mode on a failed
 		// staging; dropping it entirely (the older behavior) lost every chmod
 		// deferred onto an open writeback handle (chmod/12: 0777 → 0644).
-		mode, hasMode := h.stagingModeLocked(pendingModeMeta, pendingModeSource)
+		effModeMeta := pendingModeMeta
+		if pendingModeSource == pendingGenCache && effModeMeta != nil && !h.compatibleCacheMetaLocked(effModeMeta) {
+			effModeMeta = nil
+		}
+		mode, hasMode := h.stagingModeLocked(effModeMeta, pendingModeSource)
 		modeSeq := h.modeSeq
 		// Fresh creates that never carried an explicit chmod still need the
 		// POSIX create mode published. The extent session does not take a mode
@@ -11897,7 +12064,7 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		// This staging publishes the path's newest image, so a loss record from an
 		// earlier pruned pair is superseded — cacheGen == 0 means exactly that the
 		// pruned pair had no .meta left to gate the clear.
-		w.wbCache.ClearViewLoss(stagePath)
+		w.wbCache.ClearViewLossWithOrigin(stagePath, h.originProvenance())
 		entry := &CommitEntry{
 			Path:             stagePath,
 			Size:             size,
@@ -12272,6 +12439,10 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 	}
 	defer h.inlineCommitMu.Unlock()
 	h.mu.Lock()
+	if h.ambiguousRenameFence {
+		h.mu.Unlock()
+		return fs.StatusErrorOf(gofuse.Status(syscall.EIO))
+	}
 	if h.closed || h.unlinked || !h.dirty || h.buf == nil {
 		syncBarrier := h.releasing && (h.w.opts.Policy != PolicyWriteBack || h.forceSync)
 		hasAdoptedQueue := syncBarrier && h.w.queue != nil && h.adoptedModeSource == pendingGenQueue && h.adoptedModePutGen != 0
@@ -12325,6 +12496,10 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 func (h *bufferingHandle) commitPatched(ctx context.Context) (pm postCommitModeSnap, attempted bool, err error) {
 	threshold := h.w.opts.Client.CachedSmallFileThreshold()
 	h.mu.Lock()
+	if h.ambiguousRenameFence {
+		h.mu.Unlock()
+		return postCommitModeSnap{}, true, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
+	}
 	size := h.buf.Size()
 	directPUT := size == 0 || (threshold > 0 && size < threshold)
 	applicable := !directPUT && threshold > 0 && !h.isNew &&
@@ -12427,7 +12602,7 @@ func (h *bufferingHandle) commitPatched(ctx context.Context) (pm postCommitModeS
 	snap.landedRev = patchBaseRev + 1
 	// The patched image is published: a loss record for the name is superseded
 	// up to the generation this patch covers (a newer loss survives).
-	h.w.wbCache.ClearViewLossIfGeneration(patchPath, snap.landBoundGen)
+	h.w.wbCache.ClearViewLossIfGenerationWithOrigin(patchPath, snap.landBoundGen, h.originProvenance())
 	return snap, true, nil
 }
 
@@ -12719,6 +12894,10 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 		pendingMeta, pendingTrack := h.w.pendingMetaTrack(path)
 		hasPending := pendingMeta != nil && pendingTrack == pendingGenQueue
 		h.mu.Lock()
+		if h.ambiguousRenameFence {
+			h.mu.Unlock()
+			return nil, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
+		}
 		if h.unlinked || h.closed {
 			h.mu.Unlock()
 			return nil, nil
@@ -12732,7 +12911,8 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 		// A pending upload for a reused name (or an uncontained terminal cache
 		// witness) must not have its .dat/.meta overwritten by stageToWriteCache.
 		if hasPending || (pendingMeta != nil && pendingTrack == pendingGenCache &&
-			pendingMeta.Kind == staging.PendingConflict && !h.containsPendingPayloadLocked(pendingMeta, pendingGenCache)) {
+			(!h.compatibleCacheMetaLocked(pendingMeta) ||
+				(pendingMeta.Kind == staging.PendingConflict && !h.containsPendingPayloadLocked(pendingMeta, pendingGenCache)))) {
 			h.mu.Unlock()
 			return nil, errWriteCacheBypass
 		}
@@ -12828,6 +13008,10 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 			kind = staging.PendingNew
 		}
 		h.mu.Lock()
+		if h.ambiguousRenameFence {
+			h.mu.Unlock()
+			return nil, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
+		}
 		if h.unlinked || h.closed {
 			h.mu.Unlock()
 			return nil, nil

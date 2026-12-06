@@ -154,7 +154,7 @@ func (w *Writeback) visibleImageOwner(ino uint64, path string, skip *bufferingHa
 			}
 			continue
 		}
-		cand := !h.closed && h.dirty && h.buf != nil && !h.unlinked
+		cand := !h.closed && h.dirty && h.buf != nil && !h.unlinked && !h.ambiguousRenameFence
 		seq := h.mutSeq
 		h.mu.Unlock()
 		if cand && (best == nil || seq > bestSeq) {
@@ -199,7 +199,7 @@ func (w *Writeback) readVisibleSiblingImage(ctx context.Context, reader *bufferi
 			time.Sleep(samePathDirtyWaitInterval)
 			continue
 		}
-		if !src.dirty || src.buf == nil || src.unlinked {
+		if !src.dirty || src.buf == nil || src.unlinked || src.ambiguousRenameFence {
 			src.mu.Unlock()
 			return 0, false, nil
 		}
@@ -513,7 +513,7 @@ func (w *Writeback) liveDirtySizeForInode(ino uint64, path string) (int64, bool)
 			// (v1 readdir's busy row).
 			continue
 		}
-		ok := h.dirty && h.buf != nil && !h.unlinked
+		ok := h.dirty && h.buf != nil && !h.unlinked && !h.ambiguousRenameFence
 		size := int64(0)
 		if ok {
 			size = h.buf.Size()

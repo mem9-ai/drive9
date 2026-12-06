@@ -37,6 +37,7 @@ type ViewLoss struct {
 	Error                   string `json:"error,omitempty"`
 	OriginResourceID        string `json:"origin_resource_id,omitempty"`
 	OriginBornAfterCacheGen uint64 `json:"origin_born_after_gen,omitempty"`
+	OriginUnlandedNew       bool   `json:"origin_unlanded_new,omitempty"`
 }
 
 // lostFile is the on-disk view-loss marker for a remote path.
@@ -65,6 +66,7 @@ func (c *WriteBackCache) writeViewLossWithOrigin(remotePath string, gen uint64, 
 		Generation:              gen,
 		OriginResourceID:        origin.ResourceID,
 		OriginBornAfterCacheGen: origin.BornAfterCacheGen,
+		OriginUnlandedNew:       origin.UnlandedNew,
 	}
 	if err != nil {
 		loss.Error = err.Error()
@@ -138,6 +140,7 @@ func (c *WriteBackCache) recordViewLossWithOriginLocked(remotePath string, gen u
 func (c *WriteBackCache) forgetViewLossLocked(remotePath string) {
 	delete(c.lostGens, remotePath)
 	delete(c.lostOrigins, remotePath)
+	delete(c.pendingLossRemovals, remotePath)
 	if c.lostUnknown != nil {
 		delete(c.lostUnknown, lostHash(remotePath))
 	}
@@ -257,6 +260,18 @@ func (c *WriteBackCache) ClearViewLossIfGeneration(remotePath string, gen uint64
 	c.clearViewLossLocked(remotePath, gen)
 }
 
+// ClearViewLossIfGenerationWithOrigin is ClearViewLossIfGeneration carrying the
+// landing image's provenance so self-recovery by the moved object across an
+// overlapping rename is not misrecorded as a foreign displacement.
+func (c *WriteBackCache) ClearViewLossIfGenerationWithOrigin(remotePath string, gen uint64, origin OriginProvenance) {
+	if c == nil {
+		return
+	}
+	pl := c.AcquirePathLock(remotePath)
+	defer c.ReleasePathLock(remotePath, pl)
+	c.clearViewLossWithOriginLocked(remotePath, gen, origin, true)
+}
+
 // ClearViewLoss drops any loss record for a path unconditionally. It is for
 // callers that just published the path's image themselves (a queue staging, an
 // explicit removal, a rename destination): their image is the newest one this
@@ -270,6 +285,18 @@ func (c *WriteBackCache) ClearViewLoss(remotePath string) {
 	pl := c.AcquirePathLock(remotePath)
 	defer c.ReleasePathLock(remotePath, pl)
 	c.clearViewLossLocked(remotePath, ^uint64(0))
+}
+
+// ClearViewLossWithOrigin is ClearViewLoss carrying the staging handle's
+// provenance so self-recovery by the moved object across an overlapping rename
+// does not leave a stale DisplacedLosses marker on the destination.
+func (c *WriteBackCache) ClearViewLossWithOrigin(remotePath string, origin OriginProvenance) {
+	if c == nil {
+		return
+	}
+	pl := c.AcquirePathLock(remotePath)
+	defer c.ReleasePathLock(remotePath, pl)
+	c.clearViewLossWithOriginLocked(remotePath, ^uint64(0), origin, true)
 }
 
 // clearViewLossForNewStagingLocked drops any record for the path: a fresh
@@ -455,6 +482,7 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 			origin = OriginProvenance{
 				ResourceID:        loss.OriginResourceID,
 				BornAfterCacheGen: loss.OriginBornAfterCacheGen,
+				UnlandedNew:       loss.OriginUnlandedNew,
 			}
 		}
 	}
@@ -471,6 +499,7 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 		Generation:              gen,
 		OriginResourceID:        origin.ResourceID,
 		OriginBornAfterCacheGen: origin.BornAfterCacheGen,
+		OriginUnlandedNew:       origin.UnlandedNew,
 	}
 	if unattributable {
 		marker = ViewLoss{Path: newPath, Error: "unreadable view loss marker"}
@@ -511,6 +540,10 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 	}
 	if err := os.Remove(c.lostFile(oldPath)); err == nil {
 		_ = fsyncDir(c.dir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		c.mu.Lock()
+		c.recordPendingLossRemovalLocked(oldPath)
+		c.mu.Unlock()
 	}
 	if _, err := os.Stat(c.lostFile(oldPath)); errors.Is(err, os.ErrNotExist) {
 		// Only forget the source once its marker is gone: a surviving file would
@@ -547,6 +580,7 @@ func (c *WriteBackCache) ViewLossOrigin(remotePath string) (OriginProvenance, bo
 	return OriginProvenance{
 		ResourceID:        loss.OriginResourceID,
 		BornAfterCacheGen: loss.OriginBornAfterCacheGen,
+		UnlandedNew:       loss.OriginUnlandedNew,
 	}, true
 }
 
@@ -638,13 +672,14 @@ func (c *WriteBackCache) loadViewLossFromDisk() {
 			c.lostGens = make(map[string]uint64)
 		}
 		c.lostGens[loss.Path] = loss.Generation
-		if loss.OriginResourceID != "" || loss.OriginBornAfterCacheGen != 0 {
+		if loss.OriginResourceID != "" || loss.OriginBornAfterCacheGen != 0 || loss.OriginUnlandedNew {
 			if c.lostOrigins == nil {
 				c.lostOrigins = make(map[string]OriginProvenance)
 			}
 			c.lostOrigins[loss.Path] = OriginProvenance{
 				ResourceID:        loss.OriginResourceID,
 				BornAfterCacheGen: loss.OriginBornAfterCacheGen,
+				UnlandedNew:       loss.OriginUnlandedNew,
 			}
 		}
 		c.mu.Unlock()

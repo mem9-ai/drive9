@@ -39,15 +39,27 @@ func (w *Writeback) chmodHandleFor(path string) *bufferingHandle {
 		}
 		return true, h.dirty || h.isNew || (!h.landed && h.trunc)
 	}
+	var prefOrigin staging.OriginProvenance
+	hasPrefOrigin := false
 	if preferred != nil {
 		if ok, uncomm := inspect(preferred); ok {
 			if uncomm {
 				return preferred
 			}
 			cleanFallback = preferred
+			prefOrigin = preferred.originProvenance()
+			hasPrefOrigin = true
 		}
 	}
 	for _, h := range cands {
+		if hasPrefOrigin {
+			h.mu.Lock()
+			sameInc := h.compatibleOriginLocked(prefOrigin, 0)
+			h.mu.Unlock()
+			if !sameInc {
+				continue
+			}
+		}
 		if ok, uncomm := inspect(h); ok {
 			if uncomm {
 				return h
@@ -169,13 +181,21 @@ func (w *Writeback) lockBoundChmodTarget(
 	}
 }
 
-func (w *Writeback) chmodPendingMode(path string, mode uint32) (*staging.WriteBackMeta, pendingGenSource, error) {
+func (w *Writeback) chmodPendingMode(path string, mode uint32, h *bufferingHandle) (*staging.WriteBackMeta, pendingGenSource, error) {
 	var prevSource pendingGenSource
 	var prevPutGen uint64
 	for {
 		meta, source := w.pendingMetaTrack(path)
 		if meta == nil {
 			return nil, pendingGenNone, nil
+		}
+		if source == pendingGenCache && h != nil {
+			h.mu.Lock()
+			compat := h.containsPendingPayloadLocked(meta, pendingGenCache) || h.compatibleCacheMetaLocked(meta)
+			h.mu.Unlock()
+			if !compat {
+				return nil, pendingGenNone, nil
+			}
 		}
 		if meta.IsTerminal() {
 			return nil, pendingGenNone, errCommitTerminalRecovered
@@ -334,7 +354,7 @@ relockHandle:
 		var metaSource pendingGenSource
 		var err error
 		if !h.canBypassPendingConflictForChmod(modePath) {
-			meta, metaSource, err = w.chmodPendingMode(modePath, op.Mode)
+			meta, metaSource, err = w.chmodPendingMode(modePath, op.Mode, h)
 		}
 		updated := meta != nil && err == nil
 		var propagateObjGen uint64
@@ -617,7 +637,7 @@ resolvePath:
 		unlockPending()
 		goto resolvePath
 	}
-	meta, metaSource, err := w.chmodPendingMode(op.Path, op.Mode)
+	meta, metaSource, err := w.chmodPendingMode(op.Path, op.Mode, nil)
 	if err == nil && meta == nil {
 		err = w.pathTerminalFailure(op.Path)
 	}
@@ -831,9 +851,10 @@ func (h *bufferingHandle) stagingModeLocked(meta *staging.WriteBackMeta, source 
 					(h.adoptedModeOriginGen != 0 && cacheGenInList(meta.CacheAncestorGens, h.adoptedModeOriginGen)))))) {
 		return meta.Mode, true
 	}
-	if !h.isNew && (meta.Kind == staging.PendingChmod ||
-		(meta.Kind != staging.PendingConflict && source == pendingGenCache &&
-			(cacheGenInList(h.truncExcludedGens, meta.PutGen()) || cacheGenInList(h.truncExcludedGens, meta.OriginPutGen())))) {
+	if !h.isNew && (source != pendingGenCache || h.compatibleCacheMetaLocked(meta)) &&
+		(meta.Kind == staging.PendingChmod ||
+			(meta.Kind != staging.PendingConflict && source == pendingGenCache &&
+				(cacheGenInList(h.truncExcludedGens, meta.PutGen()) || cacheGenInList(h.truncExcludedGens, meta.OriginPutGen())))) {
 		return meta.Mode, true
 	}
 	return 0, false
@@ -846,7 +867,7 @@ func (h *bufferingHandle) adoptPendingPayloadMetaLocked(meta *staging.WriteBackM
 	putGen := meta.PutGen()
 	switch source {
 	case pendingGenCache:
-		h.adoptOriginLocked(meta.Origin())
+		h.adoptObjectOriginLocked(meta.Origin())
 		h.supersededPendingGen = putGen
 		if meta.SupersedesPendingGen > h.supersededQueueGen {
 			h.supersededQueueGen = meta.SupersedesPendingGen
@@ -883,7 +904,7 @@ func (h *bufferingHandle) adoptTruncCacheLineageLocked(meta *staging.WriteBackMe
 	if meta == nil || meta.PutGen() == 0 || meta.Kind == staging.PendingChmod || meta.WitnessOnly || meta.ModeOutcomeUnknown {
 		return
 	}
-	h.adoptOriginLocked(meta.Origin())
+	h.adoptObjectOriginLocked(meta.Origin())
 	h.cacheLineageGen = meta.CacheLineageGen
 	if h.cacheLineageGen == 0 {
 		h.cacheLineageGen = meta.OriginPutGen()

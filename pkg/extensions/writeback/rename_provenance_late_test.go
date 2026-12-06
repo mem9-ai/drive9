@@ -311,6 +311,11 @@ func TestRenameAmbiguousUnflushedHandleFencesWriteCacheStack(t *testing.T) {
 					ambig = opened.Handle
 					failProbes.Store(true)
 				} else {
+					// External replacement at /b makes dstID != srcID, so a legacy
+					// ?create=1 without resource_id cannot be proven via dstID == srcID.
+					if _, err = st.term.Do(ctx, &fs.Op{Kind: fs.OpRename, Path: "/other", Path2: "/b"}, nil); err != nil {
+						return res, err
+					}
 					opened, err := st.ch.Dispatch(ctx, &fs.Op{
 						Kind:   fs.OpCreate,
 						Path:   "/a",
@@ -356,10 +361,12 @@ func TestRenameAmbiguousUnflushedHandleFencesWriteCacheStack(t *testing.T) {
 			na, hasA := b.Node("/a")
 			nb, hasB := b.Node("/b")
 			wantA := "REPL_A"
+			wantB := "OLD_A"
 			if tc == "missing-create-resource-id" {
 				wantA = ""
+				wantB = "REPL_A"
 			}
-			if !hasA || string(na.Data) != wantA || !hasB || string(nb.Data) != "OLD_A" {
+			if !hasA || string(na.Data) != wantA || !hasB || string(nb.Data) != wantB {
 				t.Fatalf("ambiguous handle leaked to remote: /a=%+v /b=%+v", na, nb)
 			}
 			cold, cerr := staging.NewWriteBackCache(st.cacheDir)
@@ -514,7 +521,7 @@ func TestRenameDisplacedLossPersistsBeforeIntentCleanup(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("requires non-root permissions for 0555 directory fault")
 	}
-	for _, tc := range []string{"writable", "readonly-then-flush", "readonly-crash-before-flush"} {
+	for _, tc := range []string{"writable", "readonly-then-flush", "readonly-crash-before-flush", "readonly-cold-recovery-then-flush"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := context.Background()
 			b := testbackend.NewBackend()
@@ -579,6 +586,33 @@ func TestRenameDisplacedLossPersistsBeforeIntentCleanup(t *testing.T) {
 			}
 			if st.cache.ViewLoss("/b") == nil {
 				t.Fatal("missing in-process destination loss")
+			}
+			if tc == "readonly-cold-recovery-then-flush" {
+				first, ferr := staging.NewWriteBackCache(st.cacheDir)
+				if ferr != nil {
+					t.Fatal(ferr)
+				}
+				if first.ViewLoss("/b") == nil {
+					t.Fatal("first cold recovery while readonly forgot /b")
+				}
+				if cerr := os.Chmod(st.cacheDir, 0o755); cerr != nil {
+					t.Fatal(cerr)
+				}
+				if ferr := first.FlushUnsyncedFences(); ferr != nil {
+					t.Fatalf("first.FlushUnsyncedFences: %v", ferr)
+				}
+				second, serr := staging.NewWriteBackCache(st.cacheDir)
+				if serr != nil {
+					t.Fatal(serr)
+				}
+				if second.ViewLoss("/b") == nil {
+					t.Fatal("readonly cold recovery + FlushUnsyncedFences retired intent without persisting /b.lost")
+				}
+				data, ok := second.Get("/a")
+				if !ok || string(data) != "NEW_A_DATA" {
+					t.Fatalf("replacement lost after second cold recovery: %q %v", data, ok)
+				}
+				return
 			}
 			if tc == "readonly-crash-before-flush" {
 				crashDir := t.TempDir()

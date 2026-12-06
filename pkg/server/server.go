@@ -3992,7 +3992,8 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request, path strin
 		errJSON(w, http.StatusUnauthorized, "missing tenant scope")
 		return
 	}
-	if err := b.CreateCtx(r.Context(), path); err != nil {
+	fileID, err := b.CreateFileCreatedCtx(r.Context(), path)
+	if err != nil {
 		if errors.Is(err, datastore.ErrPathConflict) {
 			logger.Warn(r.Context(), "server_event", eventFields(r.Context(), "create_conflict", "path", path, "detail", err.Error())...)
 			errJSON(w, http.StatusConflict, err.Error())
@@ -4008,7 +4009,11 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request, path strin
 	logger.Info(r.Context(), "server_event", eventFields(r.Context(), "create_ok", "path", path)...)
 	s.publishEvent(r, path, "create")
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "revision": int64(1)})
+	resp := map[string]any{"status": "ok", "revision": int64(1)}
+	if fileID != "" {
+		resp["resource_id"] = fileID
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // Worst-case JSON escaping can expand one target byte to six bytes (\u00XX),

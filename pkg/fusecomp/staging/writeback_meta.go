@@ -91,6 +91,7 @@ type WriteBackCache struct {
 	unsynced              map[string]uint64
 	unsyncedFences        map[string]uint64
 	unsyncedLosses        map[string]uint64
+	pendingLossRemovals   map[string]struct{}
 	pendingMetaRemovals   map[string]uint64
 	pendingIntentRemovals map[string]renameIntentRecord
 	removedGen            map[string]uint64
@@ -253,6 +254,7 @@ type OriginProvenance struct {
 	BornAfterCacheGen uint64
 	LazyBirthGen      uint64
 	HandleBirthSeq    uint64
+	UnlandedNew       bool
 }
 
 // Origin returns m's staging provenance.
@@ -262,6 +264,7 @@ func (m WriteBackMeta) Origin() OriginProvenance {
 		BornAfterCacheGen: m.OriginBornAfterCacheGen,
 		LazyBirthGen:      m.OriginLazyBirthGen,
 		HandleBirthSeq:    m.OriginHandleBirthSeq,
+		UnlandedNew:       m.Kind == PendingNew && m.OriginResourceID == "",
 	}
 }
 
@@ -315,6 +318,7 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 		unsynced:              make(map[string]uint64),
 		unsyncedFences:        make(map[string]uint64),
 		unsyncedLosses:        make(map[string]uint64),
+		pendingLossRemovals:   make(map[string]struct{}),
 		pendingMetaRemovals:   make(map[string]uint64),
 		pendingIntentRemovals: make(map[string]renameIntentRecord),
 		removedGen:            make(map[string]uint64),
@@ -1493,7 +1497,7 @@ func (c *WriteBackCache) tryFlushUnsyncedFencesExcept(skipPath string) {
 		return
 	}
 	c.mu.Lock()
-	if len(c.unsyncedFences) == 0 && len(c.unsyncedLosses) == 0 && len(c.pendingMetaRemovals) == 0 {
+	if len(c.unsyncedFences) == 0 && len(c.unsyncedLosses) == 0 && len(c.pendingLossRemovals) == 0 && len(c.pendingMetaRemovals) == 0 {
 		hasPendingIntents := len(c.pendingIntentRemovals) > 0
 		c.mu.Unlock()
 		if hasPendingIntents {
@@ -1530,6 +1534,7 @@ func (c *WriteBackCache) tryFlushUnsyncedFencesExcept(skipPath string) {
 		c.mu.Unlock()
 	}
 	c.tryFlushUnsyncedLosses(skipPath)
+	c.tryFlushPendingLossRemovals(skipPath)
 	c.tryFlushPendingMetaRemovals(skipPath)
 	c.tryCleanupResolvedIntents()
 }
@@ -1542,7 +1547,7 @@ func (c *WriteBackCache) FlushUnsyncedFences() error {
 		return nil
 	}
 	c.mu.Lock()
-	if len(c.unsyncedFences) == 0 && len(c.unsyncedLosses) == 0 && len(c.pendingMetaRemovals) == 0 {
+	if len(c.unsyncedFences) == 0 && len(c.unsyncedLosses) == 0 && len(c.pendingLossRemovals) == 0 && len(c.pendingMetaRemovals) == 0 {
 		hasPendingIntents := len(c.pendingIntentRemovals) > 0
 		c.mu.Unlock()
 		if hasPendingIntents {
@@ -1567,6 +1572,9 @@ func (c *WriteBackCache) FlushUnsyncedFences() error {
 	}
 	if lerr := c.flushUnsyncedLosses(); lerr != nil {
 		joined = errors.Join(joined, lerr)
+	}
+	if lrmErr := c.flushPendingLossRemovals(); lrmErr != nil {
+		joined = errors.Join(joined, lrmErr)
 	}
 	if rerr := c.flushPendingMetaRemovals(); rerr != nil {
 		joined = errors.Join(joined, rerr)

@@ -61,7 +61,7 @@ func (h *bufferingHandle) capturePostCommitModeSnap(commitPath string) postCommi
 	if snap.supersedesQueueGen == 0 && h.supersededPendingSource == pendingGenQueue {
 		snap.supersedesQueueGen = h.supersededPendingGen
 	}
-	if cacheMeta != nil && !cacheMeta.ModeOutcomeUnknown &&
+	if cacheMeta != nil && !cacheMeta.ModeOutcomeUnknown && h.compatibleCacheMetaLocked(cacheMeta) &&
 		(cacheMeta.Kind != staging.PendingConflict || h.containsPendingPayloadLocked(cacheMeta, pendingGenCache)) {
 		if pendingTrack != pendingGenCache {
 			snap.shadowedPutGen = cacheMeta.PutGen()
@@ -69,6 +69,7 @@ func (h *bufferingHandle) capturePostCommitModeSnap(commitPath string) postCommi
 		}
 	}
 	if pendingMeta != nil && !pendingMeta.ModeOutcomeUnknown &&
+		(pendingTrack != pendingGenCache || h.compatibleCacheMetaLocked(pendingMeta)) &&
 		(pendingMeta.Kind != staging.PendingConflict || h.containsPendingPayloadLocked(pendingMeta, pendingTrack)) {
 		snap.inheritedTrack = pendingTrack
 		snap.inheritedPutGen = pendingMeta.PutGen()
@@ -144,12 +145,7 @@ func (h *bufferingHandle) commitPathNeedsCacheRetirement(snap postCommitModeSnap
 	return snap.inheritedPutGen != 0 && cur.MatchesPayloadGen(snap.inheritedPutGen)
 }
 
-func (h *bufferingHandle) finalizePersistedPostCommitChmod(
-	lockedPath, commitPath string,
-	putGen, failureSeq uint64,
-	retireCommitPath func(),
-	unlockTarget *func(),
-) {
+func (h *bufferingHandle) finalizePersistedPostCommitChmod(lockedPath, commitPath string, putGen, failureSeq uint64, retireCommitPath func(), unlockTarget *func()) {
 	if retireCommitPath != nil {
 		retireCommitPath()
 	}
@@ -686,26 +682,23 @@ func (h *bufferingHandle) applyPostCommitMode(
 	return true, modeSnapshot, seqSnapshot, err
 }
 
-func (h *bufferingHandle) tryJournalPostCommitModeToDst(
-	lockedPath string,
-	mode uint32,
-	minDstModeGen uint64,
-	baselineModeGen uint64,
-	supersedesQueueGen uint64,
-	ownMode bool,
-) (uint64, pendingGenSource, bool, error) {
+func (h *bufferingHandle) tryJournalPostCommitModeToDst(lockedPath string, mode uint32, minDstModeGen, baselineModeGen, supersedesQueueGen uint64, ownMode bool) (uint64, pendingGenSource, bool, error) {
 	dstMeta, dstTrack := h.w.pendingMetaTrack(lockedPath)
 	if dstMeta == nil {
 		return 0, pendingGenNone, false, nil
 	}
 	h.mu.Lock()
 	dstContained := h.containsPendingPayloadLocked(dstMeta, dstTrack)
+	dstCompatible := dstContained || dstTrack != pendingGenCache || h.compatibleCacheMetaLocked(dstMeta)
 	h.mu.Unlock()
 	if !dstContained && dstTrack == pendingGenQueue && supersedesQueueGen != 0 {
 		dstContained = dstMeta.SupersededByQueueGen(supersedesQueueGen, 0)
 	}
 	if dstMeta.ModeOutcomeUnknown || (dstMeta.Kind == staging.PendingConflict && !dstContained) {
 		return 0, dstTrack, false, postCommitTerminalErr(lockedPath, dstMeta.ModeOutcomeUnknown)
+	}
+	if !dstCompatible {
+		return 0, dstTrack, false, nil
 	}
 	if !dstMeta.IsTerminal() && dstMeta.HasLiveMode() {
 		if (minDstModeGen != 0 && dstMeta.ModeGeneration >= minDstModeGen) ||

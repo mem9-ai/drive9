@@ -467,6 +467,26 @@ func (c *WriteBackCache) hasIncompleteIntentLocked(rec renameIntentRecord) bool 
 			return true
 		}
 	}
+	for p := range c.pendingLossRemovals {
+		if (srcExact != "" && p == srcExact) || p == dstExact || strings.HasPrefix(p, rec.SrcPrefix) || strings.HasPrefix(p, rec.DstPrefix) {
+			return true
+		}
+	}
+	rawSrcExact := strings.TrimSuffix(rec.SrcPrefix, "/")
+	for p := range c.lostGens {
+		if _, ok := mapIntentSrcToDst(p, rec); !ok {
+			continue
+		}
+		if p == rawSrcExact && isIntentReplacementOrigin(c.lostOrigins[p], rec, 0) {
+			continue
+		}
+		return true
+	}
+	if srcExact != "" {
+		if _, unk := c.lostUnknown[lostHash(srcExact)]; unk {
+			return true
+		}
+	}
 	for p := range c.pendingMetaRemovals {
 		if (srcExact != "" && p == srcExact) || p == dstExact || strings.HasPrefix(p, rec.SrcPrefix) || strings.HasPrefix(p, rec.DstPrefix) {
 			return true

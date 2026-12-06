@@ -65,12 +65,12 @@ const (
 	// payload instead of allowing generic upload-sized blobs.
 	MaxSymlinkTargetBytes = 4 << 10
 
-	symlinkMode        uint32 = 0o120000 | 0o777
+	symlinkMode uint32 = 0o120000 | 0o777
 	// SymlinkPermissionBits is the permission part of symlinkMode: what a symlink inode
 	// reports from a stat. Kept next to symlinkMode so the two cannot drift, and read by the
 	// server when it models a creation the apply step performs with the symlink mode.
 	SymlinkPermissionBits uint32 = symlinkMode & 0o777
-	symlinkContentType        = "application/x-symlink"
+	symlinkContentType           = "application/x-symlink"
 )
 
 // Work mask aliases for the unified tenant notify outbox. The persisted bit
@@ -273,19 +273,27 @@ func (b *Dat9Backend) Create(path string) error {
 	return b.CreateCtx(backgroundWithTrace(), path)
 }
 
-func (b *Dat9Backend) CreateCtx(ctx context.Context, path string) (err error) {
+func (b *Dat9Backend) CreateCtx(ctx context.Context, path string) error {
+	_, err := b.CreateFileCreatedCtx(ctx, path)
+	return err
+}
+
+// CreateFileCreatedCtx creates an empty file and returns the newly minted
+// server file ID so ?create=1 responses can echo resource_id without a second
+// stat round trip.
+func (b *Dat9Backend) CreateFileCreatedCtx(ctx context.Context, path string) (fileID string, err error) {
 	start := time.Now()
 	defer func() { observeBackend(ctx, b.tenantID, b.tidbCloudOrgID, "create", err, start) }()
 
 	path, err = pathutil.Canonicalize(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := rejectRootFileNodePath(path); err != nil {
-		return err
+		return "", err
 	}
 
-	fileID := b.genID()
+	fileID = b.genID()
 	now := time.Now()
 	storageType := datastore.StorageDB9
 	storageRef := "inline"
@@ -296,7 +304,7 @@ func (b *Dat9Backend) CreateCtx(ctx context.Context, path string) (err error) {
 		contentBlob = []byte{}
 	} else {
 		if b.s3 == nil {
-			return fmt.Errorf("s3 client not configured")
+			return "", fmt.Errorf("s3 client not configured")
 		}
 		storageType = datastore.StorageS3
 		storageRef = "blobs/" + fileID
@@ -305,7 +313,7 @@ func (b *Dat9Backend) CreateCtx(ctx context.Context, path string) (err error) {
 		storageEncryptionKeyID = encKeyID
 		if err := b.s3.PutObject(ctx, storageRef, bytes.NewReader(nil), 0, encOpts); err != nil {
 			logger.Error(ctx, "backend_create_put_object_failed", zap.String("path", path), zap.String("storage_ref", storageRef), zap.Error(err))
-			return fmt.Errorf("put object: %w", err)
+			return "", fmt.Errorf("put object: %w", err)
 		}
 	}
 
@@ -338,14 +346,14 @@ func (b *Dat9Backend) CreateCtx(ctx context.Context, path string) (err error) {
 		if storageType == datastore.StorageS3 {
 			b.deleteBlobCtx(ctx, storageRef)
 		}
-		return err
+		return "", err
 	}
 	quotaCtx, cancelQuota := postCommitQuotaMutationContext()
 	defer cancelQuota()
 	if err := b.recordCentralFileCreateMutation(quotaCtx, fileID, 0, ""); err != nil {
-		return postCommitQuotaMutationError("record central quota file create", err)
+		return "", postCommitQuotaMutationError("record central quota file create", err)
 	}
-	return nil
+	return fileID, nil
 }
 
 // CreateSymlinkCtx creates a symbolic link whose target is stored as the file
