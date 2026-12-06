@@ -21,6 +21,7 @@
 //	exec    run a command in a sandbox with the workspace mounted at /workspace
 //	mount   mount drive9 as a local filesystem, or mount vault secrets
 //	umount  unmount a drive9 local mount
+//	mcp     run a stdio Model Context Protocol (MCP) server for AI agents
 //	doctor  diagnose local drive9 runtime prerequisites
 //	update  update the drive9 CLI binary in place
 package main
@@ -61,6 +62,7 @@ var packHandler = cli.PackCommand
 var unpackHandler = cli.UnpackCommand
 var profileHandler = cli.Profile
 var umountHandler = cli.UmountCmd
+var mcpHandler = cli.MCP
 var updateHandler = cli.Update
 var execHandler = cli.Exec
 
@@ -279,6 +281,13 @@ func dispatch(cmd string, args []string) {
 		}
 		if err := umountHandler(args); err != nil {
 			fatal("umount", err)
+		}
+	case "mcp":
+		if cliLogger != nil {
+			logger.Info(context.Background(), "cli_command", zap.String("command", "mcp"))
+		}
+		if err := mcpHandler(args); err != nil {
+			fatal("mcp", err)
 		}
 	case "doctor":
 		if cliLogger != nil {
@@ -534,6 +543,8 @@ func usage(code int) {
 			"  mount vault [flags] <mountpoint>\n"+
 			"                         mount vault secrets read-only\n"+
 			"  umount <mountpoint>    unmount a drive9 mount\n"+
+			"  mcp [--context NAME] [--root DIR] [--read-only] [--max-read-bytes N]\n"+
+			"                         run a stdio MCP server for AI agents\n"+
 			"  doctor fuse            diagnose local FUSE prerequisites\n"+
 			"  update [--check]       update drive9 CLI in place\n"+
 			"  help [--plain] [--no-pager] [--color=auto|always|never]\n"+

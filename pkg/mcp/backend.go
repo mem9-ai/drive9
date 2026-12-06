@@ -1,0 +1,125 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/url"
+	"unicode/utf8"
+
+	"github.com/mem9-ai/drive9/pkg/backend"
+	"github.com/mem9-ai/drive9/pkg/client"
+)
+
+const defaultDirMode uint32 = 0o755
+
+// Backend defines the narrow drive9 filesystem operations exposed by the MCP
+// server. Vault, admin, and raw SQL operations are intentionally excluded.
+type Backend interface {
+	List(ctx context.Context, path string) ([]client.FileInfo, error)
+	Stat(ctx context.Context, path string) (*client.StatMetadataResult, error)
+	ReadStream(ctx context.Context, path string) (io.ReadCloser, error)
+	Write(ctx context.Context, path string, data []byte, tags map[string]string, description *string) error
+	Append(ctx context.Context, path string, data []byte) error
+	Mkdir(ctx context.Context, path string) error
+	Rename(ctx context.Context, src, dst string) error
+	Remove(ctx context.Context, path string, recursive bool) error
+	Grep(ctx context.Context, query, pathPrefix string, limit int) ([]client.SearchResult, error)
+	Find(ctx context.Context, pathPrefix string, params url.Values) ([]client.SearchResult, error)
+}
+
+// validateDescription enforces a single contract across MCP argument checking
+// and direct/multipart HTTP uploads so small inline PUTs (X-Dat9-Description
+// header) and larger multipart initiates behave identically.
+func validateDescription(desc string) error {
+	if !utf8.ValidString(desc) {
+		return fmt.Errorf("description must be valid UTF-8")
+	}
+	if utf8.RuneCountInString(desc) > backend.MaxDescriptionLen {
+		return fmt.Errorf("description exceeds %d characters", backend.MaxDescriptionLen)
+	}
+	for _, r := range desc {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("description must not contain control characters")
+		}
+	}
+	return nil
+}
+
+// ClientBackend adapts *client.Client to Backend.
+type ClientBackend struct {
+	client *client.Client
+}
+
+// NewClientBackend wraps a drive9 HTTP client for MCP tool execution.
+func NewClientBackend(c *client.Client) (*ClientBackend, error) {
+	if c == nil {
+		return nil, fmt.Errorf("drive9 client is required")
+	}
+	return &ClientBackend{client: c}, nil
+}
+
+func (b *ClientBackend) List(ctx context.Context, path string) ([]client.FileInfo, error) {
+	return b.client.ListCtx(ctx, path)
+}
+
+func (b *ClientBackend) Stat(ctx context.Context, path string) (*client.StatMetadataResult, error) {
+	return b.client.StatMetadataCompatCtx(ctx, path)
+}
+
+func (b *ClientBackend) ReadStream(ctx context.Context, path string) (io.ReadCloser, error) {
+	return b.client.ReadStream(ctx, path)
+}
+
+func (b *ClientBackend) Write(ctx context.Context, path string, data []byte, tags map[string]string, description *string) error {
+	if description != nil {
+		if err := validateDescription(*description); err != nil {
+			return err
+		}
+	}
+	var opts []client.WriteOption
+	if tags != nil {
+		opts = append(opts, client.WithTags(tags))
+	}
+	if description != nil && *description != "" {
+		opts = append(opts, client.WithDescription(*description))
+	}
+	if _, err := b.client.WriteStreamWithSummary(ctx, path, bytes.NewReader(data), int64(len(data)), nil, opts...); err != nil {
+		return err
+	}
+	// Explicitly clearing an existing description with "" requires SetMetadataCtx.
+	if description != nil && *description == "" {
+		if err := b.client.SetMetadataCtx(ctx, path, client.SetMetadataOptions{Description: description}); err != nil {
+			return fmt.Errorf("content written, but clearing description failed: %w", err)
+		}
+	}
+	return nil
+}
+
+func (b *ClientBackend) Append(ctx context.Context, path string, data []byte) error {
+	return b.client.AppendStream(ctx, path, bytes.NewReader(data), int64(len(data)), nil)
+}
+
+func (b *ClientBackend) Mkdir(ctx context.Context, path string) error {
+	return b.client.MkdirCtx(ctx, path, defaultDirMode)
+}
+
+func (b *ClientBackend) Rename(ctx context.Context, src, dst string) error {
+	return b.client.RenameCtx(ctx, src, dst)
+}
+
+func (b *ClientBackend) Remove(ctx context.Context, path string, recursive bool) error {
+	if recursive {
+		return b.client.RemoveAllCtx(ctx, path)
+	}
+	return b.client.DeleteCtx(ctx, path)
+}
+
+func (b *ClientBackend) Grep(ctx context.Context, query, pathPrefix string, limit int) ([]client.SearchResult, error) {
+	return b.client.GrepCtx(ctx, query, pathPrefix, limit)
+}
+
+func (b *ClientBackend) Find(ctx context.Context, pathPrefix string, params url.Values) ([]client.SearchResult, error) {
+	return b.client.FindCtx(ctx, pathPrefix, params)
+}
