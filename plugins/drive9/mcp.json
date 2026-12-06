@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "drive9": {
+      "type": "stdio",
+      "command": "drive9",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

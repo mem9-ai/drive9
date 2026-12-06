@@ -32,6 +32,10 @@ drive9 mount --mode=fuse :/repo ./work
 cat ./work/notes/run-42.txt
 ```
 
+## Claude Code and OpenAI Codex
+
+Install the TiDB Cloud Filesystem plugin in Claude Code with `/plugin install drive9 --marketplace mem9-ai/drive9`. For Codex installation, CLI prerequisites, and the first read from your workspace, see the [plugin setup guide](docs/guides/mcp-and-agent-platforms.md).
+
 ## Why Drive9
 
 Agents now clone repositories, edit files, install dependencies, run tests,

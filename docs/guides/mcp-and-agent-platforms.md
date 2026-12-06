@@ -4,14 +4,9 @@ TiDB Cloud Filesystem ships a zero-dependency stdio **Model Context Protocol (MC
 
 ## Prerequisites
 
-1. Install the `drive9` CLI (`curl -fsSL https://drive9.ai/install.sh | sh`) or build from source (`make build-cli`).
-2. Provision or select an owner or `fs_scoped` context:
-
-```bash
-drive9 create
-# or verify an existing context:
-drive9 ctx show
-```
+1. Run `drive9 mcp --help` to check your installed CLI. If the subcommand is missing, build the CLI with `make build-cli` and put `bin/drive9` on PATH before starting the host.
+2. Check the selected workspace with `drive9 ctx show`. Select an existing context with `drive9 ctx use <name>`. To provision a new workspace, run `drive9 create` in your terminal. Keep the resulting credentials in the CLI configuration.
+3. After installation, ask the host to list `/`. Success confirms both the MCP connection and access to the selected workspace.
 
 > **Security boundary:** `drive9 mcp` exposes filesystem and search tools only (`drive9_ls`, `drive9_stat`, `drive9_read`, `drive9_write`, `drive9_append`, `drive9_mkdir`, `drive9_mv`, `drive9_rm`, `drive9_grep`, `drive9_find`). Vault secrets, admin endpoints, and delegated vault tokens are rejected. `--root <dir>` applies a client-side path prefix (server-side symlinks are still resolved by the server); for server-enforced workspace isolation, issue an `fs_scoped` token (`drive9 token issue`). Use `--read-only` to disable all write tools and `--max-read-bytes <n>` to set the hard per-call read ceiling.
 
@@ -19,11 +14,10 @@ drive9 ctx show
 
 ## 1. Claude Code (Plugin Marketplace & Skills)
 
-Install directly from this repository once published:
+Install from the repository in Claude Code:
 
 ```bash
-/plugin marketplace add mem9-ai/drive9
-/plugin install drive9@drive9
+/plugin install drive9 --marketplace mem9-ai/drive9
 ```
 
 Or add the MCP server directly:

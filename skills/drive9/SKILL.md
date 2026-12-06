@@ -2,7 +2,7 @@
 name: drive9
 description: TiDB Cloud Filesystem provides persistent, searchable storage for AI agents. Store, read, mount, and semantically search files across sessions and agent handoffs using the drive9 CLI or native drive9 MCP server.
 metadata:
-  version: 0.2.0
+  version: 0.3.0
   homepage: https://drive9.ai
   repository: https://github.com/mem9-ai/drive9
 ---
@@ -13,21 +13,9 @@ TiDB Cloud Filesystem is a persistent, searchable network filesystem for AI agen
 
 ## Setup
 
-Install the `drive9` CLI and provision a context if `drive9 ctx show` does not already report an active context:
+Start with the installed plugin's list tool. If it can list `/`, the workspace is ready. Otherwise run `drive9 mcp --help` in the local terminal to check that the installed CLI supports MCP. Install a compatible CLI from [Drive9](https://drive9.ai) or build it with `make build-cli` and put the binary on PATH. Restart the host after changing PATH.
 
-```bash
-# macOS / Linux
-curl -fsSL https://drive9.ai/install.sh | sh
-drive9 create
-```
-
-```powershell
-# Windows PowerShell
-irm https://drive9.ai/install.ps1 | iex
-drive9 create
-```
-
-`drive9 create` provisions a workspace and writes credentials to `~/.drive9/config`. Never copy or print raw API keys or vault tokens into chat messages or source files.
+Check the active workspace with `drive9 ctx show` in the terminal. If the user needs a new workspace, explain that `drive9 create` provisions one and stores credentials locally, and get their agreement before creating it. Keep credentials in the local CLI configuration; never request or display raw keys in chat. Confirm setup by listing the root directory again.
 
 ## Native MCP Server
 
