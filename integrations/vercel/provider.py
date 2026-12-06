@@ -1,4 +1,4 @@
-"""Drive9 native Marketplace provider for a private free-plan preview."""
+"""TiDB Cloud FileSystem native Marketplace provider for a private free-plan preview."""
 
 import fcntl
 import hashlib
@@ -17,7 +17,7 @@ from flask import Flask, g, jsonify, request
 
 ISSUER = "https://marketplace.vercel.com"
 PLAN = dict(id="free-test", type="subscription", name="Free test",
-            description="A test filesystem with a 30-day project credential.",
+            description="A TiDB Cloud FileSystem test workspace with a 30-day project credential.",
             paymentMethodRequired=False, cost="$0")
 
 
@@ -27,7 +27,7 @@ class Failure(Exception):
         self.message = message
 
 
-# These Drive9 errors are returned before allocating a tenant. HTTP status
+# These TiDB Cloud FileSystem errors are returned before allocating a tenant. HTTP status
 # alone is ambiguous: the cloud provider can return 4xx after allocation.
 PREALLOCATION_ERRORS = {
     (400, "public_key and private_key are required"),
@@ -37,7 +37,7 @@ PREALLOCATION_ERRORS = {
 
 
 class RejectedProvision(Failure):
-    """Drive9 explicitly declined the allocation."""
+    """TiDB Cloud FileSystem explicitly declined the allocation."""
 
 
 def require(condition, status, message):
@@ -95,20 +95,20 @@ class Drive:
                 message = error.get("error") if isinstance(error, dict) else None
                 if path == "/v1/admin/tenants" and isinstance(message, str):
                     if response.status_code == 403 and message == "admin API is not available for free TiDB Cloud organizations":
-                        raise RejectedProvision(503, "Drive9 provider requires a billing-enabled TiDB Cloud organization")
+                        raise RejectedProvision(503, "TiDB Cloud FileSystem provider requires a billing-enabled TiDB Cloud organization")
                     if (response.status_code, message) in PREALLOCATION_ERRORS:
-                        raise RejectedProvision(503, "Provisioning request declined by Drive9")
+                        raise RejectedProvision(503, "Provisioning request declined by TiDB Cloud FileSystem")
                 if (method == "DELETE" and path.startswith("/v1/admin/tenants/")
                         and response.status_code == 404 and message == "tenant not found"):
                     return {"status": "deleted"}
             if response.status_code == 503:
-                raise Failure(503, "Drive9 is temporarily unavailable")
-            require(200 <= response.status_code < 300, 502, "Drive9 rejected the operation")
+                raise Failure(503, "TiDB Cloud FileSystem is temporarily unavailable")
+            require(200 <= response.status_code < 300, 502, "TiDB Cloud FileSystem rejected the operation")
             result = response.json()
-            require(isinstance(result, dict), 502, "Malformed Drive9 response")
+            require(isinstance(result, dict), 502, "Malformed TiDB Cloud FileSystem response")
             return result
         except (ValueError, requests.RequestException):
-            raise Failure(502, "Drive9 response unavailable") from None
+            raise Failure(502, "TiDB Cloud FileSystem response unavailable") from None
 
     def provision(self):
         result = self.call("POST", "/v1/admin/tenants",
@@ -296,7 +296,7 @@ def make_app(database, cipher, identity, drive):
                              (rid, inst, name, key))
             except sqlite3.IntegrityError:
                 raise Failure(409, "Resource name already exists") from None
-            # Drive9 cannot replay provisioning. Reserve durably before the outbound POST.
+            # TiDB Cloud FileSystem cannot replay provisioning. Reserve durably before the outbound POST.
             g.db.commit()
             try:
                 tenant, owner = drive.provision()
