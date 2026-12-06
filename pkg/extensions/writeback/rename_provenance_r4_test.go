@@ -3,6 +3,7 @@ package writeback
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fs"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/writebuffer"
 )
 
 // TestRenameTargetWindowChainedMoveNotMistakenForOverwrite verifies that when
@@ -476,5 +479,322 @@ func TestReadIdentifiedBoundedExtentContinuationResourceID(t *testing.T) {
 	page2ResID.Store("res-replaced-same-rev")
 	if _, _, _, err := cl.ReadIdentifiedBoundedCtx(ctx, "/ext", 1024); err == nil {
 		t.Fatal("expected extent continuation with mismatched X-Dat9-Resource-ID (same revision) to fail closed")
+	}
+}
+
+func TestCrossIncarnationLiveByPathChmodAndUploadAckIsolation(t *testing.T) {
+	ctx := context.Background()
+	b := testbackend.NewBackend()
+	st := newRenameTestStack(t, b)
+
+	preH := &bufferingHandle{
+		w:              st.w,
+		path:           "/a",
+		flags:          uint32(syscall.O_RDWR),
+		openResourceID: "res-1",
+		dirty:          true,
+		pendingMode:    0o600,
+		hasPendingMode: true,
+	}
+	replExisting := &bufferingHandle{
+		w:              st.w,
+		path:           "/a",
+		flags:          uint32(syscall.O_RDWR),
+		openResourceID: "res-2",
+	}
+	replUnlanded := &bufferingHandle{
+		w:                 st.w,
+		path:              "/a",
+		flags:             uint32(syscall.O_RDWR),
+		isNew:             true,
+		lazyBirthGen:      42,
+		bornAfterCacheGen: 1,
+		objGen:            42,
+		pendingMode:       0o640,
+		hasPendingMode:    true,
+	}
+	replReopen := &bufferingHandle{
+		w:                 st.w,
+		path:              "/a",
+		flags:             uint32(syscall.O_RDWR),
+		isNew:             true,
+		reopenedNoCreat:   true,
+		lazyBirthGen:      42,
+		bornAfterCacheGen: 1,
+		objGen:            42,
+	}
+	for _, h := range []*bufferingHandle{preH, replExisting, replUnlanded, replReopen} {
+		st.w.track(h)
+	}
+	defer func() {
+		for _, h := range []*bufferingHandle{preH, replExisting, replUnlanded, replReopen} {
+			st.w.untrack(h)
+		}
+	}()
+
+	if replReopen.compatibleOriginLocked(staging.OriginProvenance{ResourceID: "res-1"}, 0) {
+		t.Fatal("reopenedNoCreat unlanded handle must reject foreign ResourceID")
+	}
+	st.w.snapshotPreRenameFollowers("/a", &client.StatResult{ResourceID: "res-1"})
+	if replUnlanded.openResourceID != "" || replReopen.openResourceID != "" {
+		t.Fatalf("snapshotPreRenameFollowers stamped unlanded handles: unlanded=%q reopen=%q", replUnlanded.openResourceID, replReopen.openResourceID)
+	}
+
+	st.w.propagateSiblingDeferredMode(0, "/a", replExisting, 0o755, false)
+	if preH.pendingMode != 0o600 || !preH.hasPendingMode {
+		t.Fatalf("cross-incarnation sibling chmod overwrote preH mode: has=%v mode=%04o", preH.hasPendingMode, preH.pendingMode)
+	}
+	preH.dirty = false
+	st.w.clearCleanSiblingPendingMode(0, "/a", replExisting)
+	if !preH.hasPendingMode || preH.pendingMode != 0o600 {
+		t.Fatalf("cross-incarnation clearCleanSiblingPendingMode wiped preH mode: has=%v mode=%04o", preH.hasPendingMode, preH.pendingMode)
+	}
+
+	putGen, err := st.w.wbCache.PutCacheLineageWithOrigin("/a", []byte("NEW"), 3, staging.PendingNew, 0, 0o640, true, 0, nil, false, false, replUnlanded.originProvenance())
+	if err != nil || putGen == 0 {
+		t.Fatalf("PutWithOrigin failed: gen=%d err=%v", putGen, err)
+	}
+	st.w.acknowledgeUploadedCreateWithProvenance("/a", 9, 1, 1, pendingGenCache, 1, true, 1, staging.OriginProvenance{ResourceID: "res-1"})
+	if replUnlanded.landed || !replUnlanded.isNew || !replUnlanded.hasPendingMode {
+		t.Fatalf("moved object's upload ack mutated unlanded replacement: landed=%v isNew=%v hasMode=%v", replUnlanded.landed, replUnlanded.isNew, replUnlanded.hasPendingMode)
+	}
+	meta, ok := st.w.wbCache.GetMeta("/a")
+	if !ok || meta == nil || meta.Kind != staging.PendingNew || meta.BaseRev != 0 {
+		t.Fatalf("moved object's upload ack rebased replacement PendingNew: ok=%v meta=%+v", ok, meta)
+	}
+	_ = ctx
+}
+
+func TestInFlightSecondMove404FailsClosedInsteadOfSilentDetach(t *testing.T) {
+	ctx := context.Background()
+	b := testbackend.NewBackend()
+
+	enterCreate := make(chan struct{})
+	allowServerCreate := make(chan struct{})
+	createdOnServer := make(chan struct{})
+	releaseCreateResp := make(chan struct{})
+	secondMovedOnServer := make(chan struct{})
+	releaseSecondRename := make(chan struct{})
+	var enterOnce, createdOnce, allowOnce, releaseCreateOnce, secondMovedOnce, releaseSecondOnce sync.Once
+	defer allowOnce.Do(func() { close(allowServerCreate) })
+	defer releaseCreateOnce.Do(func() { close(releaseCreateResp) })
+	defer releaseSecondOnce.Do(func() { close(releaseSecondRename) })
+
+	st := newRenameTestStack(t, http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost && req.URL.Query().Has("create") && strings.HasSuffix(req.URL.Path, "/dirB/f") {
+			enterOnce.Do(func() { close(enterCreate) })
+			<-allowServerCreate
+			rec := httptest.NewRecorder()
+			b.ServeHTTP(rec, req)
+			createdOnce.Do(func() { close(createdOnServer) })
+			<-releaseCreateResp
+			for k, vals := range rec.Header() {
+				for _, v := range vals {
+					rw.Header().Add(k, v)
+				}
+			}
+			rw.WriteHeader(rec.Code)
+			_, _ = rw.Write(rec.Body.Bytes())
+			return
+		}
+		if req.Method == http.MethodPost && req.URL.Query().Has("rename") && strings.HasSuffix(req.URL.Path, "/dirC") {
+			rec := httptest.NewRecorder()
+			b.ServeHTTP(rec, req)
+			secondMovedOnce.Do(func() { close(secondMovedOnServer) })
+			<-releaseSecondRename
+			for k, vals := range rec.Header() {
+				for _, v := range vals {
+					rw.Header().Add(k, v)
+				}
+			}
+			rw.WriteHeader(rec.Code)
+			_, _ = rw.Write(rec.Body.Bytes())
+			return
+		}
+		b.ServeHTTP(rw, req)
+	}))
+	if _, err := st.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpMkdir, Path: "/dirA", Mode: 0o755}); err != nil {
+		t.Fatal(err)
+	}
+
+	openCh := make(chan fs.Handle, 1)
+	go func() {
+		res, err := st.ch.Dispatch(ctx, &fs.Op{
+			Kind:   fs.OpCreate,
+			Path:   "/dirB/f",
+			Flags:  uint32(syscall.O_RDWR | syscall.O_CREAT | syscall.O_EXCL),
+			Mode:   0o644,
+			Kernel: &gofuse.CreateIn{},
+		})
+		if err != nil {
+			t.Errorf("OpCreate /dirB/f failed: %v", err)
+		}
+		openCh <- res.Handle
+	}()
+
+	<-enterCreate
+	if _, err := st.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: "/dirA", Path2: "/dirB"}); err != nil {
+		t.Fatal(err)
+	}
+	allowOnce.Do(func() { close(allowServerCreate) })
+	<-createdOnServer
+
+	rename2Done := make(chan error, 1)
+	go func() {
+		_, err := st.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: "/dirB", Path2: "/dirC"})
+		rename2Done <- err
+	}()
+	<-secondMovedOnServer
+
+	// Release OpCreate while /dirB/f is already 404 on the server and renameEpoch
+	// has not yet recorded /dirB -> /dirC.
+	releaseCreateOnce.Do(func() { close(releaseCreateResp) })
+	h := <-openCh
+	releaseSecondOnce.Do(func() { close(releaseSecondRename) })
+	if rerr := <-rename2Done; rerr != nil {
+		t.Fatalf("second rename failed: %v", rerr)
+	}
+	if h == nil {
+		t.Fatal("nil handle")
+	}
+	defer func() { _ = h.Release(ctx) }()
+
+	werr := h.Write(ctx, 0, []byte("MUST_NOT_DROP"))
+	ferr := h.Flush(ctx)
+	if werr == nil && ferr == nil {
+		t.Fatal("in-flight second move 404 silently detached 0-byte create as unlinked instead of failing closed")
+	}
+}
+
+func TestAmbiguousRenameFenceGuardsChmodLivePromotionAndFtruncate(t *testing.T) {
+	ctx := context.Background()
+	b := testbackend.NewBackend()
+	b.Seed("/f", []byte("HELLO_WORLD"))
+	st := newRenameTestStack(t, b)
+
+	res, err := st.ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/f",
+		Flags: uint32(syscall.O_RDWR),
+		Ino:   101,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := res.Handle
+	bh := writebackHandleOf(h)
+
+	// Fence bh during lock acquisition for both fchmod and pathname chmod.
+	st.w.testAfterChmodPathLock = func(string) {
+		bh.mu.Lock()
+		bh.ambiguousRenameFence = true
+		bh.mu.Unlock()
+	}
+	if _, cerr := st.ch.Dispatch(ctx, &fs.Op{
+		Kind:    fs.OpSetAttr,
+		Path:    "/f",
+		Handle:  h,
+		HasMode: true,
+		Mode:    0o600,
+	}); cerr == nil {
+		t.Fatal("expected in-flight fchmod on fenced handle to fail with EIO")
+	}
+	st.w.testAfterChmodPathLock = nil
+
+	// Reset fence once, make dirty, then fence during pathname chmod lock wait:
+	// pathname chmod must re-resolve /f remotely instead of absorbing onto dead bh.
+	bh.mu.Lock()
+	bh.ambiguousRenameFence = false
+	bh.buf = writebuffer.NewWriteBuffer("/f", 0, 0)
+	_, _ = bh.buf.Write(0, []byte("DIRTY"))
+	bh.dirty = true
+	bh.mu.Unlock()
+
+	fencedOnce := false
+	st.w.testAfterChmodPathLock = func(string) {
+		if !fencedOnce {
+			fencedOnce = true
+			bh.mu.Lock()
+			bh.ambiguousRenameFence = true
+			bh.mu.Unlock()
+			st.w.live.CompareAndDelete("/f", bh)
+		}
+	}
+	if _, cerr := st.ch.Dispatch(ctx, &fs.Op{
+		Kind:    fs.OpSetAttr,
+		Path:    "/f",
+		HasMode: true,
+		Mode:    0o751,
+	}); cerr != nil {
+		t.Fatalf("pathname chmod over fenced handle failed to fall through to remote /f: %v", cerr)
+	}
+	st.w.testAfterChmodPathLock = nil
+	if node, ok := b.Node("/f"); !ok || node.Mode&0o777 != 0o751 {
+		t.Fatalf("expected remote /f mode 0751, got ok=%v node=%+v", ok, node)
+	}
+
+	// Open a healthy sibling h2 on /f: dirty fenced bh must NOT block ftruncate on h2,
+	// and closing h2 must NOT promote fenced bh back into w.live["/f"].
+	res2, err := st.ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/f",
+		Flags: uint32(syscall.O_RDWR),
+		Ino:   101,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, terr := st.ch.Dispatch(ctx, &fs.Op{
+		Kind:   fs.OpSetAttr,
+		Path:   "/f",
+		Handle: res2.Handle,
+		Ino:    101,
+		Size:   5,
+	}); terr != nil {
+		t.Fatalf("ftruncate on healthy handle blocked by dirty fenced handle: %v", terr)
+	}
+	_ = res2.Handle.Release(ctx)
+	if got := st.w.handleFor("/f"); got == bh {
+		t.Fatal("closing healthy handle promoted fenced handle back into w.live")
+	}
+	_ = h.Release(ctx)
+}
+
+func TestReadIdentifiedBoundedMissingResourceIDConsistentAndNo302Download(t *testing.T) {
+	ctx := context.Background()
+	var objectHits atomic.Int32
+	var mode atomic.Value
+	mode.Store("classic-200")
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/obj" {
+			objectHits.Add(1)
+			_, _ = rw.Write([]byte("SECRET_S3_BYTES"))
+			return
+		}
+		switch mode.Load().(string) {
+		case "classic-200":
+			_, _ = rw.Write([]byte("INLINE"))
+		case "redirect-302":
+			rw.Header().Set("Location", srv.URL+"/obj")
+			rw.WriteHeader(http.StatusFound)
+		case "extent":
+			rw.Header().Set("X-Dat9-Content-Layout", "extent")
+			_ = json.NewEncoder(rw).Encode(client.ExtentReadPlan{Size: 0, Revision: 1})
+		}
+	}))
+	defer srv.Close()
+
+	cl := newTestClient(srv.URL)
+	for _, tc := range []string{"classic-200", "redirect-302", "extent"} {
+		mode.Store(tc)
+		data, resID, tooLarge, err := cl.ReadIdentifiedBoundedCtx(ctx, "/unidentified", 1024)
+		if !errors.Is(err, client.ErrMissingResourceID) || data != nil || resID != "" || tooLarge {
+			t.Fatalf("mode=%s: got data=%q resID=%q tooLarge=%v err=%v, want ErrMissingResourceID", tc, data, resID, tooLarge, err)
+		}
+	}
+	if got := objectHits.Load(); got != 0 {
+		t.Fatalf("expected 0 object-storage downloads when X-Dat9-Resource-ID is missing, got %d", got)
 	}
 }

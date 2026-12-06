@@ -417,11 +417,15 @@ func (c *Client) serveExtentPlanIdentified(ctx context.Context, path string, res
 			}
 		}
 	}
-	if plan.ResourceID == "" {
-		plan.ResourceID = resp.Header.Get("X-Dat9-Resource-ID")
+	hdrResID := resp.Header.Get("X-Dat9-Resource-ID")
+	if plan.ResourceID != "" && hdrResID != "" && plan.ResourceID != hdrResID {
+		return nil, "", false, fmt.Errorf("extent read plan resource_id %q mismatches header %q", plan.ResourceID, hdrResID)
 	}
 	if plan.ResourceID == "" {
-		return nil, "", false, nil
+		plan.ResourceID = hdrResID
+	}
+	if plan.ResourceID == "" {
+		return nil, "", false, ErrMissingResourceID
 	}
 	if plan.Size > maxBytes {
 		return nil, plan.ResourceID, true, nil

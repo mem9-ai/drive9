@@ -118,7 +118,7 @@ func (w *Writeback) lockBoundChmodTarget(
 ) (string, func(), error) {
 	for {
 		h.mu.Lock()
-		if h.unlinked || (abortOnClose && h.closed) {
+		if h.unlinked || h.ambiguousRenameFence || (abortOnClose && h.closed) {
 			h.mu.Unlock()
 			return "", func() {}, nil
 		}
@@ -164,7 +164,7 @@ func (w *Writeback) lockBoundChmodTarget(
 			afterLock(path)
 		}
 		h.mu.Lock()
-		if h.unlinked || (abortOnClose && h.closed) {
+		if h.unlinked || h.ambiguousRenameFence || (abortOnClose && h.closed) {
 			h.mu.Unlock()
 			unlock()
 			return "", func() {}, nil
@@ -189,9 +189,10 @@ func (w *Writeback) chmodPendingMode(path string, mode uint32, h *bufferingHandl
 		if meta == nil {
 			return nil, pendingGenNone, nil
 		}
-		if source == pendingGenCache && h != nil {
+		if h != nil {
 			h.mu.Lock()
-			compat := h.containsPendingPayloadLocked(meta, pendingGenCache) || h.compatibleCacheMetaLocked(meta)
+			fenced := h.ambiguousRenameFence
+			compat := !fenced && (source != pendingGenCache || h.containsPendingPayloadLocked(meta, pendingGenCache) || h.compatibleCacheMetaLocked(meta))
 			h.mu.Unlock()
 			if !compat {
 				return nil, pendingGenNone, nil
@@ -275,11 +276,14 @@ relockHandle:
 	}
 
 	checkHandleIdentityLocked := func() (fs.Result, bool, bool, error) {
-		if op.Handle == nil && (h.closed || h.unlinked || h.path != op.Path) {
+		if op.Handle == nil && (!h.isLinkedActiveLocked() || h.path != op.Path) {
 			return fs.Result{}, false, true, nil
 		}
 		if h.closed {
 			return fs.Result{}, true, true, fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
+		}
+		if h.ambiguousRenameFence {
+			return fs.Result{}, true, true, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 		}
 		size := h.baseSize
 		if h.buf != nil {
@@ -363,7 +367,7 @@ relockHandle:
 		if updated {
 			size = meta.Size
 			switch {
-			case op.Handle == nil && (h.closed || h.unlinked || h.path != modePath):
+			case op.Handle == nil && (!h.isLinkedActiveLocked() || h.path != modePath):
 				h.mu.Unlock()
 				h.modeMu.Unlock()
 				unlock()
@@ -373,6 +377,11 @@ relockHandle:
 				h.modeMu.Unlock()
 				unlock()
 				return fs.Result{}, true, fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
+			case h.ambiguousRenameFence:
+				h.mu.Unlock()
+				h.modeMu.Unlock()
+				unlock()
+				return fs.Result{}, true, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 			case h.unlinked:
 				h.modeSeq++
 				h.pendingMode, h.hasPendingMode = op.Mode&0o7777, true
@@ -453,13 +462,17 @@ func (h *bufferingHandle) applyPendingModeGuarded(ctx context.Context, requireCl
 	// A pathname chmod must resolve the path again if its selected handle
 	// lost the name. Check while consuming the mode, so Release cannot slip
 	// between an earlier identity check and a silent clean-mode skip.
-	if expectedPath != "" && (h.closed || h.unlinked || h.path != expectedPath) {
+	if expectedPath != "" && (!h.isLinkedActiveLocked() || h.path != expectedPath) {
 		h.mu.Unlock()
 		return false, nil
 	}
 	if requireClean && h.closed {
 		h.mu.Unlock()
 		return true, fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
+	}
+	if h.ambiguousRenameFence {
+		h.mu.Unlock()
+		return true, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 	}
 	previousMode, hadPreviousMode := h.pendingMode, h.hasPendingMode
 	prevAdoptedPutGen, prevAdoptedOriginGen, prevAdoptedGen, prevAdoptedSource := h.adoptedModePutGen, h.adoptedModeOriginGen, h.adoptedModeGen, h.adoptedModeSource
@@ -696,10 +709,13 @@ var (
 func (h *bufferingHandle) applyRemoteModeForHandle(ctx context.Context, mode uint32, expectedPath string) error {
 	err := retryPostUploadMode(ctx, func() error {
 		h.mu.Lock()
-		curPath, curUnlinked := h.path, h.unlinked
+		curPath, curUnlinked, curFenced := h.path, h.unlinked, h.ambiguousRenameFence
 		h.mu.Unlock()
-		if expectedPath != "" && (curUnlinked || curPath != expectedPath) {
+		if expectedPath != "" && (curUnlinked || curFenced || curPath != expectedPath) {
 			return errHandleLostExpectedPath
+		}
+		if curFenced {
+			return fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 		}
 		if curUnlinked {
 			return errHandleUnlinkedDuringChmod
@@ -713,10 +729,13 @@ func (h *bufferingHandle) applyRemoteModeForHandle(ctx context.Context, mode uin
 	}
 	if err != nil && client.IsNotFound(err) {
 		h.mu.Lock()
-		curPath, curUnlinked := h.path, h.unlinked
+		curPath, curUnlinked, curFenced := h.path, h.unlinked, h.ambiguousRenameFence
 		h.mu.Unlock()
-		if expectedPath != "" && (curUnlinked || curPath != expectedPath) {
+		if expectedPath != "" && (curUnlinked || curFenced || curPath != expectedPath) {
 			return errHandleLostExpectedPath
+		}
+		if curFenced {
+			return fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 		}
 		if curUnlinked {
 			return errHandleUnlinkedDuringChmod
@@ -737,13 +756,17 @@ func (h *bufferingHandle) applyExplicitMigratedMode(ctx context.Context, mode ui
 	h.modeMu.Lock()
 	defer h.modeMu.Unlock()
 	h.mu.Lock()
-	if expectedPath != "" && (h.closed || h.unlinked || h.path != expectedPath) {
+	if expectedPath != "" && (!h.isLinkedActiveLocked() || h.path != expectedPath) {
 		h.mu.Unlock()
 		return false, nil
 	}
 	if h.closed {
 		h.mu.Unlock()
 		return true, fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
+	}
+	if h.ambiguousRenameFence {
+		h.mu.Unlock()
+		return true, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 	}
 	if h.unlinked {
 		h.pendingMode, h.hasPendingMode = mode&0o7777, true

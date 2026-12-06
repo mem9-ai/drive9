@@ -77,6 +77,11 @@ type PathLockEntry struct {
 // (.dat/.meta atomicWrite) in PutWithBaseRevAndModeTimings runs outside mu,
 // serialized per-path by pathLocks. This allows different files to write
 // concurrently while keeping same-path operations safe.
+type pendingLossRemoval struct {
+	gen      uint64
+	afterDst string
+}
+
 type WriteBackCache struct {
 	dir     string // e.g. ~/.cache/drive9/{mount-hash}/pending
 	mu      sync.Mutex
@@ -91,7 +96,7 @@ type WriteBackCache struct {
 	unsynced              map[string]uint64
 	unsyncedFences        map[string]uint64
 	unsyncedLosses        map[string]uint64
-	pendingLossRemovals   map[string]uint64
+	pendingLossRemovals   map[string]pendingLossRemoval
 	pendingMetaRemovals   map[string]uint64
 	pendingIntentRemovals map[string]renameIntentRecord
 	removedGen            map[string]uint64
@@ -318,7 +323,7 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 		unsynced:              make(map[string]uint64),
 		unsyncedFences:        make(map[string]uint64),
 		unsyncedLosses:        make(map[string]uint64),
-		pendingLossRemovals:   make(map[string]uint64),
+		pendingLossRemovals:   make(map[string]pendingLossRemoval),
 		pendingMetaRemovals:   make(map[string]uint64),
 		pendingIntentRemovals: make(map[string]renameIntentRecord),
 		removedGen:            make(map[string]uint64),
@@ -1125,6 +1130,12 @@ func (c *WriteBackCache) RebaseBaseRevIfGeneration(remotePath string, generation
 
 // RebasePendingNew carries a real create's revision to a newer pending image.
 func (c *WriteBackCache) RebasePendingNew(remotePath string, baseRev int64) error {
+	return c.RebasePendingNewWithOrigin(remotePath, baseRev, OriginProvenance{}, 0)
+}
+
+// RebasePendingNewWithOrigin rebases a same-incarnation PendingNew entry onto
+// baseRev while leaving unrelated replacement creates untouched.
+func (c *WriteBackCache) RebasePendingNewWithOrigin(remotePath string, baseRev int64, ackOrigin OriginProvenance, ackCacheGen uint64) error {
 	if baseRev <= 0 {
 		return nil
 	}
@@ -1134,6 +1145,19 @@ func (c *WriteBackCache) RebasePendingNew(remotePath string, baseRev int64) erro
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
 	if !ok || meta.Kind != PendingNew || meta.BaseRev != 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	if ackOrigin.ResourceID != "" && meta.OriginResourceID == "" &&
+		(ackOrigin.LazyBirthGen == 0 || meta.OriginLazyBirthGen != ackOrigin.LazyBirthGen) {
+		c.mu.Unlock()
+		return nil
+	}
+	if ackOrigin.LazyBirthGen != 0 && meta.OriginLazyBirthGen != 0 && ackOrigin.LazyBirthGen != meta.OriginLazyBirthGen {
+		c.mu.Unlock()
+		return nil
+	}
+	if ackCacheGen != 0 && meta.OriginBornAfterCacheGen != 0 && ackCacheGen <= meta.OriginBornAfterCacheGen {
 		c.mu.Unlock()
 		return nil
 	}
@@ -1492,6 +1516,63 @@ func (c *WriteBackCache) flushUnsyncedFencePathLocked(remotePath string) error {
 	return nil
 }
 
+func collectMapKeysExcept[V any](m map[string]V, skipPath string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	paths := make([]string, 0, len(m))
+	for p := range m {
+		if p != skipPath {
+			paths = append(paths, p)
+		}
+	}
+	return paths
+}
+
+func (c *WriteBackCache) tryFlushPathSet(paths []string, fn func(string) error) {
+	if len(paths) == 0 {
+		return
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		c.mu.Lock()
+		pl, ok := c.pathLocks[p]
+		if !ok {
+			pl = &PathLockEntry{}
+			c.pathLocks[p] = pl
+		}
+		pl.waiters++
+		c.mu.Unlock()
+		if pl.mu.TryLock() {
+			_ = fn(p)
+			pl.mu.Unlock()
+		}
+		c.mu.Lock()
+		pl.waiters--
+		if pl.waiters == 0 {
+			delete(c.pathLocks, p)
+		}
+		c.mu.Unlock()
+	}
+}
+
+func (c *WriteBackCache) flushPathSet(paths []string, fn func(string) error) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	sort.Strings(paths)
+	var joined error
+	for _, p := range paths {
+		pl := c.AcquirePathLock(p)
+		err := fn(p)
+		c.ReleasePathLock(p, pl)
+		if err != nil {
+			joined = errors.Join(joined, err)
+		}
+	}
+	return joined
+}
+
 func (c *WriteBackCache) tryFlushUnsyncedFencesExcept(skipPath string) {
 	if c == nil {
 		return
@@ -1505,34 +1586,9 @@ func (c *WriteBackCache) tryFlushUnsyncedFencesExcept(skipPath string) {
 		}
 		return
 	}
-	paths := make([]string, 0, len(c.unsyncedFences))
-	for p := range c.unsyncedFences {
-		if p != skipPath {
-			paths = append(paths, p)
-		}
-	}
+	paths := collectMapKeysExcept(c.unsyncedFences, skipPath)
 	c.mu.Unlock()
-	sort.Strings(paths)
-	for _, p := range paths {
-		c.mu.Lock()
-		pl, ok := c.pathLocks[p]
-		if !ok {
-			pl = &PathLockEntry{}
-			c.pathLocks[p] = pl
-		}
-		pl.waiters++
-		c.mu.Unlock()
-		if pl.mu.TryLock() {
-			_ = c.flushUnsyncedFencePathLocked(p)
-			pl.mu.Unlock()
-		}
-		c.mu.Lock()
-		pl.waiters--
-		if pl.waiters == 0 {
-			delete(c.pathLocks, p)
-		}
-		c.mu.Unlock()
-	}
+	c.tryFlushPathSet(paths, c.flushUnsyncedFencePathLocked)
 	c.tryFlushUnsyncedLosses(skipPath)
 	c.tryFlushPendingLossRemovals(skipPath)
 	c.tryFlushPendingMetaRemovals(skipPath)
@@ -1555,21 +1611,9 @@ func (c *WriteBackCache) FlushUnsyncedFences() error {
 		}
 		return nil
 	}
-	paths := make([]string, 0, len(c.unsyncedFences))
-	for p := range c.unsyncedFences {
-		paths = append(paths, p)
-	}
+	paths := collectMapKeysExcept(c.unsyncedFences, "")
 	c.mu.Unlock()
-	sort.Strings(paths)
-	var joined error
-	for _, p := range paths {
-		pl := c.AcquirePathLock(p)
-		err := c.flushUnsyncedFencePathLocked(p)
-		c.ReleasePathLock(p, pl)
-		if err != nil {
-			joined = errors.Join(joined, err)
-		}
-	}
+	joined := c.flushPathSet(paths, c.flushUnsyncedFencePathLocked)
 	if lerr := c.flushUnsyncedLosses(); lerr != nil {
 		joined = errors.Join(joined, lerr)
 	}

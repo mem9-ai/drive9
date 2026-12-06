@@ -48,6 +48,10 @@ func (h *bufferingHandle) isAmbiguousRenameFenced() bool {
 	return fenced
 }
 
+func (h *bufferingHandle) isLinkedActiveLocked() bool {
+	return !h.unlinked && !h.closed && !h.ambiguousRenameFence
+}
+
 func (h *bufferingHandle) isUnlandedNewLocked() bool {
 	return (h.isNew || (h.lazyBirthGen > 0 && h.baseRev == 0 && h.openResourceID == "")) && !h.landed
 }
@@ -72,6 +76,28 @@ func isUnstampedOrigin(o staging.OriginProvenance) bool {
 	return o.ResourceID == "" && o.LazyBirthGen == 0 && o.HandleBirthSeq == 0 && o.BornAfterCacheGen == 0
 }
 
+func compatibleMetaAckOrigin(meta *staging.WriteBackMeta, ackOrigin staging.OriginProvenance) bool {
+	if meta == nil || isUnstampedOrigin(ackOrigin) {
+		return true
+	}
+	mo := meta.Origin()
+	if isUnstampedOrigin(mo) {
+		return true
+	}
+	if mo.ResourceID != "" && ackOrigin.ResourceID != "" && mo.ResourceID != ackOrigin.ResourceID {
+		return false
+	}
+	if mo.LazyBirthGen != 0 && ackOrigin.LazyBirthGen != 0 && mo.LazyBirthGen != ackOrigin.LazyBirthGen {
+		return false
+	}
+	sameLazy := mo.LazyBirthGen != 0 && ackOrigin.LazyBirthGen != 0 && mo.LazyBirthGen == ackOrigin.LazyBirthGen
+	if !sameLazy && ((mo.UnlandedNew && mo.ResourceID == "" && ackOrigin.ResourceID != "") ||
+		(ackOrigin.UnlandedNew && ackOrigin.ResourceID == "" && mo.ResourceID != "")) {
+		return false
+	}
+	return true
+}
+
 func (h *bufferingHandle) compatibleOriginLocked(o staging.OriginProvenance, entryPutGen uint64) bool {
 	if isUnstampedOrigin(o) {
 		return true
@@ -82,20 +108,23 @@ func (h *bufferingHandle) compatibleOriginLocked(o staging.OriginProvenance, ent
 	if h.lazyBirthGen != 0 && o.LazyBirthGen != 0 && h.lazyBirthGen != o.LazyBirthGen {
 		return false
 	}
-	if (h.openResourceID != "" && o.UnlandedNew && o.ResourceID == "") ||
-		(o.ResourceID != "" && h.isUnlandedNewLocked() && h.openResourceID == "") {
-		return false
+	sameLazyLineage := h.lazyBirthGen != 0 && o.LazyBirthGen != 0 && h.lazyBirthGen == o.LazyBirthGen
+	if !sameLazyLineage {
+		if (h.openResourceID != "" && o.UnlandedNew && o.ResourceID == "") ||
+			(o.ResourceID != "" && h.isUnlandedNewLocked() && h.openResourceID == "") {
+			return false
+		}
+		if h.isUnlandedNewLocked() {
+			if o.ResourceID != "" {
+				return false
+			}
+			if h.lazyBirthGen != 0 && o.LazyBirthGen != h.lazyBirthGen {
+				return false
+			}
+		}
 	}
-	if h.isNew && !h.landed && !h.reopenedNoCreat {
-		if o.ResourceID != "" {
-			return false
-		}
-		if h.lazyBirthGen != 0 && o.LazyBirthGen != h.lazyBirthGen {
-			return false
-		}
-		if h.bornAfterCacheGen != 0 && entryPutGen != 0 && entryPutGen <= h.bornAfterCacheGen {
-			return false
-		}
+	if h.isUnlandedNewLocked() && h.bornAfterCacheGen != 0 && entryPutGen != 0 && entryPutGen <= h.bornAfterCacheGen {
+		return false
 	}
 	if h.bornAfterCacheGen != 0 && entryPutGen != 0 && entryPutGen <= h.bornAfterCacheGen &&
 		((h.openResourceID != "" && o.ResourceID == "") || (h.lazyBirthGen != 0 && o.LazyBirthGen == 0)) {
@@ -141,17 +170,28 @@ func (w *Writeback) liveOriginAtPath(path string) staging.OriginProvenance {
 		return staging.OriginProvenance{}
 	}
 	if h := w.handleFor(path); h != nil {
-		return h.originProvenance()
+		h.mu.Lock()
+		ok := h.path == path && h.isLinkedActiveLocked()
+		o := h.originProvenanceLocked()
+		h.mu.Unlock()
+		if ok {
+			return o
+		}
 	}
 	w.regMu.Lock()
-	var anyH *bufferingHandle
+	cands := make([]*bufferingHandle, 0, len(w.liveByPath[path]))
 	for h := range w.liveByPath[path] {
-		anyH = h
-		break
+		cands = append(cands, h)
 	}
 	w.regMu.Unlock()
-	if anyH != nil {
-		return anyH.originProvenance()
+	for _, h := range cands {
+		h.mu.Lock()
+		ok := h.path == path && h.isLinkedActiveLocked()
+		o := h.originProvenanceLocked()
+		h.mu.Unlock()
+		if ok {
+			return o
+		}
 	}
 	return staging.OriginProvenance{}
 }
@@ -168,7 +208,7 @@ func (w *Writeback) liveUnlandedCreateLineageAtPath(path string) (objGen, lazyBi
 	w.regMu.Unlock()
 	for _, h := range cands {
 		h.mu.Lock()
-		match := h.path == path && !h.unlinked && !h.closed && !h.ambiguousRenameFence &&
+		match := h.path == path && h.isLinkedActiveLocked() &&
 			h.isUnlandedNewLocked() && h.objGen != 0 && h.lazyBirthGen != 0
 		if match {
 			objGen = h.objGen
@@ -212,7 +252,7 @@ func (w *Writeback) snapshotPreRenameFollowers(path string, srcStat *client.Stat
 	for h := range handles {
 		h.mu.Lock()
 		if h.path == path {
-			if srcID != "" && h.openResourceID == "" {
+			if srcID != "" && h.openResourceID == "" && !h.isUnlandedNewLocked() {
 				h.openResourceID = srcID
 			}
 			if h.birthSeq != 0 {

@@ -332,7 +332,7 @@ func (w *Writeback) probeLateDirRename(
 	return originUnknown
 }
 
-func (w *Writeback) probeLateTargetOverwrite(ctx context.Context, curPath string, later []recentRenameEntry, resID string) targetOverwriteVerdict {
+func (w *Writeback) probeLateTargetOverwrite(ctx context.Context, curPath string, entry recentRenameEntry, later []recentRenameEntry, resID string) targetOverwriteVerdict {
 	if resID == "" || w == nil || w.opts.Client == nil {
 		return targetAmbiguous
 	}
@@ -362,13 +362,10 @@ func (w *Writeback) probeLateTargetOverwrite(ctx context.Context, curPath string
 	if downstreamUncertain {
 		return targetAmbiguous
 	}
-	if curErr == nil && curStat != nil && !curStat.IsDir {
-		if curStat.ResourceID != "" && curStat.ResourceID != resID {
-			return targetOverwritten
-		}
-		return targetAmbiguous
-	}
-	if client.IsNotFound(curErr) {
+	if !entry.isDir && curPath == entry.newPath &&
+		entry.scope != nil && entry.scope.srcID != "" && entry.scope.srcNlink <= 1 &&
+		curErr == nil && curStat != nil && !curStat.IsDir && curStat.Nlink <= 1 &&
+		curStat.ResourceID == entry.scope.srcID && resID != entry.scope.srcID {
 		return targetOverwritten
 	}
 	return targetAmbiguous
@@ -485,7 +482,7 @@ func (w *Writeback) prepareLateOpenDirProbes(ctx context.Context, h *bufferingHa
 						if ow.targetDecisions == nil {
 							ow.targetDecisions = make(map[uint64]targetOverwriteVerdict)
 						}
-						tv = w.probeLateTargetOverwrite(ctx, simPath, pending[i+1:], origin.ResourceID)
+						tv = w.probeLateTargetOverwrite(ctx, simPath, entry, pending[i+1:], origin.ResourceID)
 						ow.targetDecisions[entry.epoch] = tv
 						probed = true
 					}
@@ -591,16 +588,19 @@ func (w *Writeback) applyLateRenamesLocked(h *bufferingHandle, ow *openWindow) (
 			switch tv {
 			case targetSurvived:
 			case targetOverwritten:
+				provenTarget := !entry.isDir && curPath == entry.newPath && origin.ResourceID != "" &&
+					((entry.targetSnap != nil && entry.targetSnap.resID == origin.ResourceID) ||
+						(entry.scope != nil && entry.scope.srcID != "" && entry.scope.srcNlink <= 1 && origin.ResourceID != entry.scope.srcID))
 				h.unlinked = true
 				h.wakeStageNameWaitersLocked()
 				detachedInner = h.inner
 				h.inner = nil
-				if h.baseSize == 0 || h.trunc {
+				if (h.baseSize == 0 || h.trunc) && provenTarget {
 					if h.pendingImage == nil {
 						h.pendingImage = []byte{}
 					}
-				} else if curPath == entry.newPath && entry.targetSnap != nil && entry.targetSnap.captured &&
-					entry.targetSnap.resID != "" && entry.targetSnap.resID == origin.ResourceID {
+				} else if provenTarget && entry.targetSnap != nil && entry.targetSnap.captured &&
+					entry.targetSnap.resID == origin.ResourceID {
 					h.pendingImage = append([]byte(nil), entry.targetSnap.data...)
 				} else {
 					h.ambiguousRenameFence = true

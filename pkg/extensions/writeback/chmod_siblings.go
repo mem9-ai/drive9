@@ -279,12 +279,22 @@ func (w *Writeback) propagateSiblingDeferredMode(objGen uint64, modePath string,
 }
 
 func (w *Writeback) propagateSiblingDeferredModeWithMeta(objGen uint64, modePath string, src *bufferingHandle, mode uint32, settledOrPending bool, meta *staging.WriteBackMeta, metaSource pendingGenSource) {
+	var matchOrigin staging.OriginProvenance
+	hasMatchOrigin := false
+	if src != nil {
+		matchOrigin = src.originProvenance()
+		hasMatchOrigin = !isUnstampedOrigin(matchOrigin)
+	} else if meta != nil {
+		matchOrigin = meta.Origin()
+		hasMatchOrigin = !isUnstampedOrigin(matchOrigin)
+	}
 	siblings, aliasPaths := w.collectSiblingHandles(objGen, modePath, src)
 	for _, sib := range siblings {
 		sib.mu.Lock()
 		sameObj := objGen != 0 && sib.objGen == objGen
-		samePath := !sameObj && (objGen == 0 || sib.objGen == 0) && pathInList(sib.path, aliasPaths)
-		if (sameObj || samePath) && !sib.unlinked && sib.extent == nil && sib.isWritableCapableLocked() {
+		samePath := !sameObj && (objGen == 0 || sib.objGen == 0) && pathInList(sib.path, aliasPaths) &&
+			(!hasMatchOrigin || sib.compatibleOriginLocked(matchOrigin, 0))
+		if (sameObj || samePath) && !sib.unlinked && !sib.ambiguousRenameFence && sib.extent == nil && sib.isWritableCapableLocked() {
 			clean := !sib.dirty && (sib.landed || (!sib.isNew && !sib.trunc))
 			if settledOrPending && clean {
 				sib.modeSeq++
@@ -316,12 +326,19 @@ func (w *Writeback) propagateSiblingDeferredModeWithMeta(objGen uint64, modePath
 }
 
 func (w *Writeback) clearCleanSiblingPendingMode(objGen uint64, modePath string, src *bufferingHandle) {
+	var matchOrigin staging.OriginProvenance
+	hasMatchOrigin := false
+	if src != nil {
+		matchOrigin = src.originProvenance()
+		hasMatchOrigin = !isUnstampedOrigin(matchOrigin)
+	}
 	siblings, aliasPaths := w.collectSiblingHandles(objGen, modePath, src)
 	for _, sib := range siblings {
 		sib.mu.Lock()
 		sameObj := objGen != 0 && sib.objGen == objGen
-		samePath := !sameObj && (objGen == 0 || sib.objGen == 0) && pathInList(sib.path, aliasPaths)
-		if (sameObj || samePath) && !sib.unlinked && sib.extent == nil &&
+		samePath := !sameObj && (objGen == 0 || sib.objGen == 0) && pathInList(sib.path, aliasPaths) &&
+			(!hasMatchOrigin || sib.compatibleOriginLocked(matchOrigin, 0))
+		if (sameObj || samePath) && !sib.unlinked && !sib.ambiguousRenameFence && sib.extent == nil &&
 			!sib.dirty && (sib.landed || (!sib.isNew && !sib.trunc)) {
 			sib.pendingMode, sib.hasPendingMode = 0, false
 			sib.noteSettledModeSeqLocked(sib.modeSeq)

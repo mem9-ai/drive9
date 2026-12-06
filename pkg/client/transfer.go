@@ -1828,6 +1828,12 @@ func (c *Client) ReadStream(ctx context.Context, path string) (io.ReadCloser, er
 	}
 }
 
+// ErrMissingResourceID is returned by ReadIdentifiedBoundedCtx when the server
+// response omits the object's resource_id, so callers never confuse an
+// unidentified response with a 0-byte file or download object-storage payloads
+// without provenance.
+var ErrMissingResourceID = errors.New("missing X-Dat9-Resource-ID header")
+
 // ReadIdentifiedBoundedCtx reads up to maxBytes of a remote file in a single
 // GET request and returns the X-Dat9-Resource-ID echoed on that same GET
 // response. When the file exceeds maxBytes, tooLarge is true and data is nil.
@@ -1839,16 +1845,35 @@ func (c *Client) ReadIdentifiedBoundedCtx(ctx context.Context, path string, maxB
 	if err != nil {
 		return nil, "", false, err
 	}
-	resID := resp.Header.Get("X-Dat9-Resource-ID")
-	var rc io.ReadCloser
-	switch {
-	case resp.StatusCode < 300 && ContentLayout(resp.Header.Get("X-Dat9-Content-Layout")) == ContentLayoutExtent:
+	if resp.StatusCode >= 300 && resp.StatusCode != http.StatusFound && resp.StatusCode != http.StatusTemporaryRedirect {
+		defer func() { _ = resp.Body.Close() }()
+		return nil, "", false, readError(resp)
+	}
+	if resp.StatusCode < 300 && ContentLayout(resp.Header.Get("X-Dat9-Content-Layout")) == ContentLayoutExtent {
+		var rc io.ReadCloser
 		var planTooLarge bool
-		rc, resID, planTooLarge, err = c.serveExtentPlanIdentified(ctx, path, resp, maxBytes)
+		rc, resourceID, planTooLarge, err = c.serveExtentPlanIdentified(ctx, path, resp, maxBytes)
 		if err != nil || planTooLarge || rc == nil {
-			return nil, resID, planTooLarge, err
+			return nil, resourceID, planTooLarge, err
 		}
-	case resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect:
+		defer func() { _ = rc.Close() }()
+		buf, rerr := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+		if rerr != nil {
+			return nil, resourceID, false, rerr
+		}
+		if int64(len(buf)) > maxBytes {
+			return nil, resourceID, true, nil
+		}
+		return buf, resourceID, false, nil
+	}
+	resID := resp.Header.Get("X-Dat9-Resource-ID")
+	if resID == "" {
+		_ = resp.Body.Close()
+		return nil, "", false, ErrMissingResourceID
+	}
+	var rc io.ReadCloser
+	switch resp.StatusCode {
+	case http.StatusFound, http.StatusTemporaryRedirect:
 		_ = resp.Body.Close()
 		location := resp.Header.Get("Location")
 		if location == "" {
@@ -1867,9 +1892,6 @@ func (c *Client) ReadIdentifiedBoundedCtx(ctx context.Context, path string, maxB
 			return nil, resID, true, nil
 		}
 		rc = resp2.Body
-	case resp.StatusCode >= 300:
-		defer func() { _ = resp.Body.Close() }()
-		return nil, "", false, readError(resp)
 	default:
 		if resp.ContentLength > maxBytes {
 			_ = resp.Body.Close()

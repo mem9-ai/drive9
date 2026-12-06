@@ -141,6 +141,7 @@ func (c *WriteBackCache) recordViewLossWithOriginLocked(remotePath string, gen u
 func (c *WriteBackCache) forgetViewLossLocked(remotePath string) {
 	delete(c.lostGens, remotePath)
 	delete(c.lostOrigins, remotePath)
+	delete(c.unsyncedLosses, remotePath)
 	delete(c.pendingLossRemovals, remotePath)
 	if c.lostUnknown != nil {
 		delete(c.lostUnknown, lostHash(remotePath))
@@ -533,11 +534,13 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 		c.clearUnsyncedLossAtOrBelowLocked(newPath, effGen)
 	} else {
 		c.recordUnsyncedLossLocked(newPath, effGen)
+		c.recordPendingLossRemovalAfterLocked(oldPath, effGen, newPath)
 	}
 	c.mu.Unlock()
 	if !written {
-		// The source's durable marker stays: this process fails closed at the
-		// destination, and a restart falls back to the source file.
+		// The source's durable marker stays until newPath syncs: this process
+		// fails closed at the destination, and FlushUnsyncedFences cleans up
+		// oldPath once newPath's marker is durable.
 		return
 	}
 	if err := os.Remove(c.lostFile(oldPath)); err == nil {

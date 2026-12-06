@@ -346,62 +346,16 @@ func (c *WriteBackCache) flushSinglePendingMetaRemovalLocked(remotePath string) 
 
 func (c *WriteBackCache) tryFlushPendingMetaRemovals(skipPath string) {
 	c.mu.Lock()
-	if len(c.pendingMetaRemovals) == 0 {
-		c.mu.Unlock()
-		return
-	}
-	paths := make([]string, 0, len(c.pendingMetaRemovals))
-	for p := range c.pendingMetaRemovals {
-		if p != skipPath {
-			paths = append(paths, p)
-		}
-	}
+	paths := collectMapKeysExcept(c.pendingMetaRemovals, skipPath)
 	c.mu.Unlock()
-	sort.Strings(paths)
-	for _, p := range paths {
-		c.mu.Lock()
-		pl, ok := c.pathLocks[p]
-		if !ok {
-			pl = &PathLockEntry{}
-			c.pathLocks[p] = pl
-		}
-		pl.waiters++
-		c.mu.Unlock()
-		if pl.mu.TryLock() {
-			_ = c.flushSinglePendingMetaRemovalLocked(p)
-			pl.mu.Unlock()
-		}
-		c.mu.Lock()
-		pl.waiters--
-		if pl.waiters == 0 {
-			delete(c.pathLocks, p)
-		}
-		c.mu.Unlock()
-	}
+	c.tryFlushPathSet(paths, c.flushSinglePendingMetaRemovalLocked)
 }
 
 func (c *WriteBackCache) flushPendingMetaRemovals() error {
 	c.mu.Lock()
-	if len(c.pendingMetaRemovals) == 0 {
-		c.mu.Unlock()
-		return nil
-	}
-	paths := make([]string, 0, len(c.pendingMetaRemovals))
-	for p := range c.pendingMetaRemovals {
-		paths = append(paths, p)
-	}
+	paths := collectMapKeysExcept(c.pendingMetaRemovals, "")
 	c.mu.Unlock()
-	sort.Strings(paths)
-	var joined error
-	for _, p := range paths {
-		pl := c.AcquirePathLock(p)
-		err := c.flushSinglePendingMetaRemovalLocked(p)
-		c.ReleasePathLock(p, pl)
-		if err != nil {
-			joined = errors.Join(joined, err)
-		}
-	}
-	return joined
+	return c.flushPathSet(paths, c.flushSinglePendingMetaRemovalLocked)
 }
 
 func mapIntentSrcToDst(p string, rec renameIntentRecord) (string, bool) {
@@ -472,19 +426,21 @@ func (c *WriteBackCache) hasIncompleteIntentLocked(rec renameIntentRecord) bool 
 			return true
 		}
 	}
-	rawSrcExact := strings.TrimSuffix(rec.SrcPrefix, "/")
-	for p := range c.lostGens {
-		if _, ok := mapIntentSrcToDst(p, rec); !ok {
-			continue
-		}
-		if p == rawSrcExact && isIntentReplacementOrigin(c.lostOrigins[p], rec, 0) {
-			continue
-		}
-		return true
-	}
-	if srcExact != "" {
-		if _, unk := c.lostUnknown[lostHash(srcExact)]; unk {
+	if rec.CompletedGen > 0 && !rec.RecoverySealed {
+		rawSrcExact := strings.TrimSuffix(rec.SrcPrefix, "/")
+		for p := range c.lostGens {
+			if _, ok := mapIntentSrcToDst(p, rec); !ok {
+				continue
+			}
+			if p == rawSrcExact && isIntentReplacementOrigin(c.lostOrigins[p], rec, 0) {
+				continue
+			}
 			return true
+		}
+		if srcExact != "" {
+			if _, unk := c.lostUnknown[lostHash(srcExact)]; unk {
+				return true
+			}
 		}
 	}
 	for p := range c.pendingMetaRemovals {

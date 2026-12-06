@@ -945,7 +945,7 @@ func New(opts Options) (*Writeback, error) {
 			unlock := w.pathLocks.lock(meta.Path)
 			defer unlock()
 			publishedMode := !gens.ModePending && (meta.Kind == staging.PendingNew || meta.Kind == staging.PendingChmod || meta.HasMode)
-			w.acknowledgeUploadedCreateWithOrigin(meta.Path, committedRev, meta.PutGen(), meta.OriginPutGen(), pendingGenCache, meta.PutGen(), publishedMode, meta.ModeGeneration)
+			w.acknowledgeUploadedCreateWithProvenance(meta.Path, committedRev, meta.PutGen(), meta.OriginPutGen(), pendingGenCache, meta.PutGen(), publishedMode, meta.ModeGeneration, meta.Origin())
 			// A landing supersedes a loss record for the path — but only when it
 			// landed a generation at or above the lost one: an older upload
 			// finishing says nothing about an image that died after it. This runs
@@ -6958,6 +6958,10 @@ func (w *Writeback) acknowledgeUploadedCreateWithMode(path string, rev int64, ge
 }
 
 func (w *Writeback) acknowledgeUploadedCreateWithOrigin(path string, rev int64, generation, originGen uint64, source pendingGenSource, cacheGeneration uint64, publishedMode bool, appliedModeGen uint64) {
+	w.acknowledgeUploadedCreateWithProvenance(path, rev, generation, originGen, source, cacheGeneration, publishedMode, appliedModeGen, staging.OriginProvenance{})
+}
+
+func (w *Writeback) acknowledgeUploadedCreateWithProvenance(path string, rev int64, generation, originGen uint64, source pendingGenSource, cacheGeneration uint64, publishedMode bool, appliedModeGen uint64, ackOrigin staging.OriginProvenance) {
 	matchGen := func(val, cur, orig uint64) bool {
 		return val != 0 && (val == cur || (orig != 0 && val == orig))
 	}
@@ -6969,7 +6973,7 @@ func (w *Writeback) acknowledgeUploadedCreateWithOrigin(path string, rev int64, 
 	w.regMu.Unlock()
 	for _, h := range handles {
 		h.mu.Lock()
-		if h.path != path || h.unlinked {
+		if h.path != path || h.unlinked || h.ambiguousRenameFence || !h.compatibleOriginLocked(ackOrigin, cacheGeneration) {
 			h.mu.Unlock()
 			continue
 		}
@@ -7040,7 +7044,7 @@ func (w *Writeback) acknowledgeUploadedCreateWithOrigin(path string, rev int64, 
 		h.mu.Unlock()
 	}
 	if w.wbCache != nil {
-		if err := w.wbCache.RebasePendingNew(path, rev); err != nil {
+		if err := w.wbCache.RebasePendingNewWithOrigin(path, rev, ackOrigin, cacheGeneration); err != nil {
 			safeLogPrintf("writeback: rebase pending create %s on revision %d: %v", path, rev, err)
 		}
 		if source == pendingGenQueue && generation != 0 && rev > 0 {
@@ -7050,7 +7054,7 @@ func (w *Writeback) acknowledgeUploadedCreateWithOrigin(path string, rev int64, 
 			}
 		}
 		if cacheGeneration != 0 && rev > 0 {
-			if meta, ok := w.wbCache.GetMeta(path); ok && meta != nil {
+			if meta, ok := w.wbCache.GetMeta(path); ok && meta != nil && compatibleMetaAckOrigin(meta, ackOrigin) {
 				lineage := meta.CacheLineageGen
 				if lineage == 0 {
 					lineage = meta.PutGen()
@@ -7717,7 +7721,7 @@ func (w *Writeback) evictClosedFromPrimaryLive(h *bufferingHandle) {
 				continue
 			}
 			other.mu.Lock()
-			eligible := !other.unlinked && !other.closed && !other.releasing && other.isWritableCapableLocked()
+			eligible := other.isLinkedActiveLocked() && !other.releasing && other.isWritableCapableLocked()
 			other.mu.Unlock()
 			if eligible {
 				w.live.Store(path, other)
@@ -7746,7 +7750,7 @@ func (w *Writeback) retireLocked(h *bufferingHandle) string {
 	if w.live.CompareAndDelete(path, h) {
 		for other := range set {
 			other.mu.Lock()
-			eligible := !other.unlinked && !other.closed && !other.releasing && other.isWritableCapableLocked()
+			eligible := other.isLinkedActiveLocked() && !other.releasing && other.isWritableCapableLocked()
 			other.mu.Unlock()
 			if eligible {
 				w.live.Store(path, other)
@@ -9050,6 +9054,7 @@ func (w *Writeback) retargetExactFollowers(oldPath, newPath string, scope *exact
 		h.mu.Lock()
 		closed := h.closed
 		releasing := h.releasing
+		fenced := h.ambiguousRenameFence
 		basePath := h.path
 		if h.unlinked && h.pendingRetarget != "" {
 			basePath = h.pendingRetarget
@@ -9070,11 +9075,13 @@ func (w *Writeback) retargetExactFollowers(oldPath, newPath string, scope *exact
 						if rt, ok := h.inner.(interface{ RetargetTo(newPath string) }); ok {
 							rt.RetargetTo(oldPath)
 						}
-						if !closed && !releasing && h.isWritableCapableLocked() {
+						if !closed && !releasing && !fenced && h.isWritableCapableLocked() {
 							stayer = h
 						}
 					case originUnknown:
 						h.ambiguousRenameFence = true
+						fenced = true
+						h.wakeStageNameWaitersLocked()
 						w.live.CompareAndDelete(oldPath, h)
 						if !closed && !releasing && (h.isWritableCapableLocked() || h.dirty || h.hasPendingMode) {
 							ambiguous = true
@@ -9137,7 +9144,7 @@ func (w *Writeback) retargetExactFollowers(oldPath, newPath string, scope *exact
 			dstSet[h] = struct{}{}
 			// Compare-and-delete: a newer claim that took the slot is
 			// never evicted by an older fd's rename.
-			if w.live.CompareAndDelete(slotOld, h) && !closed && !releasing {
+			if w.live.CompareAndDelete(slotOld, h) && !closed && !releasing && !fenced {
 				w.live.Store(next, h)
 			}
 		}
@@ -9410,7 +9417,7 @@ func (w *Writeback) hasLiveUnlandedCreate(path string) bool {
 	w.regMu.Unlock()
 	for _, h := range handles {
 		h.mu.Lock()
-		match := h.path == path && h.isNew && !h.landed && !h.unlinked && !h.closed
+		match := h.path == path && h.isNew && !h.landed && h.isLinkedActiveLocked()
 		h.mu.Unlock()
 		if match {
 			return true
@@ -9437,7 +9444,7 @@ func (w *Writeback) dirtyLiveWriterAtPath(path string, skip *bufferingHandle) *b
 	var bestSeq uint64
 	for _, h := range handles {
 		h.mu.Lock()
-		ok := h.path == path && h.dirty && h.buf != nil && !h.unlinked && !h.closed
+		ok := h.path == path && h.dirty && h.buf != nil && h.isLinkedActiveLocked()
 		seq := h.mutSeq
 		h.mu.Unlock()
 		if ok && (best == nil || seq >= bestSeq) {
@@ -9470,7 +9477,7 @@ func (w *Writeback) snapshotDirtySiblingBytes(path string, skip *bufferingHandle
 		if !sib.mu.TryLock() {
 			return true
 		}
-		if sib.path == path && sib.dirty && sib.buf != nil && !sib.unlinked && !sib.closed {
+		if sib.path == path && sib.dirty && sib.buf != nil && sib.isLinkedActiveLocked() {
 			sibSize := sib.buf.Size()
 			if sib.buf.CanMaterializeFull() {
 				if !found || sib.mutSeq >= bestSeq {
@@ -9578,7 +9585,7 @@ func (w *Writeback) openLiveUnlandedHandleWithWindow(ctx context.Context, op *fs
 		hasPendingBefore := w.hasPendingLocalState(op.Path)
 		for _, cand := range candidates {
 			cand.mu.Lock()
-			eligible := cand.path == op.Path && cand.isNew && !cand.landed && !cand.unlinked && !cand.closed
+			eligible := cand.path == op.Path && cand.isNew && !cand.landed && cand.isLinkedActiveLocked()
 			dirty := cand.dirty && cand.buf != nil
 			seq := cand.mutSeq
 			stagedClean := cand.stagedToCache && !dirty && hasPendingBefore
@@ -9610,7 +9617,7 @@ func (w *Writeback) openLiveUnlandedHandleWithWindow(ctx context.Context, op *fs
 				}
 				if snap != nil {
 					src.mu.Lock()
-					if src.path == op.Path && !src.unlinked && !src.closed {
+					if src.path == op.Path && src.isLinkedActiveLocked() {
 						src.stagedToCache = true
 					}
 					src.mu.Unlock()
@@ -9623,7 +9630,7 @@ func (w *Writeback) openLiveUnlandedHandleWithWindow(ctx context.Context, op *fs
 		_, stillRegistered := w.liveByPath[op.Path][src]
 		w.regMu.Unlock()
 		src.mu.Lock()
-		if !stillRegistered || src.path != op.Path || src.unlinked || src.closed {
+		if !stillRegistered || src.path != op.Path || !src.isLinkedActiveLocked() {
 			src.mu.Unlock()
 			unlock()
 			if attempt == 0 {

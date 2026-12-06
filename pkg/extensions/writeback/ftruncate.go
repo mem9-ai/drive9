@@ -14,6 +14,9 @@ import (
 	"syscall"
 	"time"
 
+	gofuse "github.com/hanwen/go-fuse/v2/fuse"
+
+	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/writebuffer"
 )
 
@@ -363,7 +366,7 @@ func (w *Writeback) admitFtruncate(ctx context.Context, owner *bufferingHandle, 
 		}
 	}()
 	for _, sib := range locked {
-		if sib.dirty && sib.buf != nil && !sib.unlinked {
+		if sib.dirty && sib.buf != nil && sib.isLinkedActiveLocked() {
 			return syscall.EAGAIN
 		}
 	}
@@ -385,7 +388,7 @@ func (w *Writeback) admitFtruncate(ctx context.Context, owner *bufferingHandle, 
 			// the visibility tiers — keeping it served the old tail
 			// (ftruncate(5) on one fd left the other reading "Hello
 			// world"). Drop it so the next read reloads the truncated base.
-			if sib.buf != nil && !sib.dirty && !sib.unlinked {
+			if sib.buf != nil && !sib.dirty && sib.isLinkedActiveLocked() {
 				sf, sq := sib.discardBufferTakeSnapshotLocked()
 				sib.releaseSnapshotFile(sf, sq)
 				sib.baseLoaded = false
@@ -395,7 +398,7 @@ func (w *Writeback) admitFtruncate(ctx context.Context, owner *bufferingHandle, 
 			continue
 		}
 		switch {
-		case sib.buf != nil && !sib.unlinked && sib.buf.Size() != size:
+		case sib.buf != nil && sib.isLinkedActiveLocked() && sib.buf.Size() != size:
 			// A hardlink alias's buffered handle rebases AND becomes a
 			// publisher of the truncated image (v1
 			// syncOpenHandlesAfterPathTruncate): its flush would otherwise
@@ -430,6 +433,9 @@ func (w *Writeback) truncateOwnerUnderSiblings(ctx context.Context, owner *buffe
 	ino := w.inoOf(owner)
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
+	if owner.ambiguousRenameFence {
+		return fs.StatusErrorOf(gofuse.Status(syscall.EIO))
+	}
 	if owner.buf == nil {
 		// The truncation base is the file's NEWEST image — a flushed
 		// sibling's staged bytes included (v1: truncating a lazy handle
