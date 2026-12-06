@@ -340,14 +340,27 @@ func (w *Writeback) probeLateTargetOverwrite(ctx context.Context, curPath string
 	probeCtx := context.WithoutCancel(ctx)
 	var curStat *client.StatResult
 	var curErr error
+	downstreamUncertain := false
 	for idx, dc := range cands {
 		st, err := w.opts.Client.StatCtx(probeCtx, w.remotePath(dc))
 		if idx == 0 {
 			curStat, curErr = st, err
 		}
-		if err == nil && st != nil && !st.IsDir && st.Nlink <= 1 && st.ResourceID == resID {
-			return targetSurvived
+		if err == nil && st != nil && !st.IsDir {
+			if st.ResourceID == resID {
+				if st.Nlink <= 1 {
+					return targetSurvived
+				}
+				return targetAmbiguous
+			}
+			continue
 		}
+		if err != nil && !client.IsNotFound(err) && idx > 0 {
+			downstreamUncertain = true
+		}
+	}
+	if downstreamUncertain {
+		return targetAmbiguous
 	}
 	if curErr == nil && curStat != nil && !curStat.IsDir {
 		if curStat.ResourceID != "" && curStat.ResourceID != resID {

@@ -107,11 +107,17 @@ func (c *WriteBackCache) installPropagatedViewLossPathLocked(dstPath string, gen
 	curGen, hasCur := c.lostGens[dstPath]
 	_, hasUnk := c.lostUnknown[lostHash(dstPath)]
 	_, unsynced := c.unsyncedLosses[dstPath]
+	_, hadPendingRm := c.pendingLossRemovals[dstPath]
+	delete(c.pendingLossRemovals, dstPath)
 	c.mu.Unlock()
-	if !unsynced && (hasUnk || (hasCur && curGen >= gen)) {
+	if !unsynced && !hadPendingRm && (hasUnk || (hasCur && curGen >= gen)) {
 		return true
 	}
-	loss := ViewLoss{Path: dstPath, Generation: gen, Error: os.ErrNotExist.Error()}
+	writeGen := gen
+	if hasCur && curGen > writeGen {
+		writeGen = curGen
+	}
+	loss := ViewLoss{Path: dstPath, Generation: writeGen, Error: os.ErrNotExist.Error()}
 	written := false
 	if raw, merr := json.Marshal(&loss); merr == nil {
 		written = atomicWrite(c.lostFile(dstPath), raw) == nil
@@ -120,13 +126,14 @@ func (c *WriteBackCache) installPropagatedViewLossPathLocked(dstPath string, gen
 		_ = fsyncDir(c.dir)
 	}
 	c.mu.Lock()
-	if cur, ok := c.lostGens[dstPath]; !ok || cur < gen {
-		c.recordViewLossLocked(dstPath, gen)
+	delete(c.pendingLossRemovals, dstPath)
+	if cur, ok := c.lostGens[dstPath]; !ok || cur < writeGen {
+		c.recordViewLossLocked(dstPath, writeGen)
 	}
 	if written {
-		c.clearUnsyncedLossAtOrBelowLocked(dstPath, gen)
+		c.clearUnsyncedLossAtOrBelowLocked(dstPath, writeGen)
 	} else {
-		c.recordUnsyncedLossLocked(dstPath, gen)
+		c.recordUnsyncedLossLocked(dstPath, writeGen)
 	}
 	c.mu.Unlock()
 	return written
@@ -684,13 +691,19 @@ func (c *WriteBackCache) persistRecoveredViewLossLocked(dstPath string, gen uint
 		return written
 	}
 	_, unsynced := c.unsyncedLosses[dstPath]
-	if cur, ok := c.lostGens[dstPath]; ok && cur >= gen && !unsynced {
+	_, hadPendingRm := c.pendingLossRemovals[dstPath]
+	delete(c.pendingLossRemovals, dstPath)
+	if cur, ok := c.lostGens[dstPath]; ok && cur >= gen && !unsynced && !hadPendingRm {
 		return true
 	}
-	if _, hasUnk := c.lostUnknown[lostHash(dstPath)]; hasUnk && !unsynced {
+	if _, hasUnk := c.lostUnknown[lostHash(dstPath)]; hasUnk && !unsynced && !hadPendingRm {
 		return true
 	}
-	loss := ViewLoss{Path: dstPath, Generation: gen, Error: os.ErrNotExist.Error()}
+	writeGen := gen
+	if cur, ok := c.lostGens[dstPath]; ok && cur > writeGen {
+		writeGen = cur
+	}
+	loss := ViewLoss{Path: dstPath, Generation: writeGen, Error: os.ErrNotExist.Error()}
 	written := false
 	if raw, merr := json.Marshal(&loss); merr == nil {
 		written = atomicWrite(c.lostFile(dstPath), raw) == nil
@@ -698,13 +711,14 @@ func (c *WriteBackCache) persistRecoveredViewLossLocked(dstPath string, gen uint
 	if written {
 		_ = fsyncDir(c.dir)
 	}
-	if cur, ok := c.lostGens[dstPath]; !ok || cur < gen {
-		c.recordViewLossLocked(dstPath, gen)
+	delete(c.pendingLossRemovals, dstPath)
+	if cur, ok := c.lostGens[dstPath]; !ok || cur < writeGen {
+		c.recordViewLossLocked(dstPath, writeGen)
 	}
 	if written {
-		c.clearUnsyncedLossAtOrBelowLocked(dstPath, gen)
+		c.clearUnsyncedLossAtOrBelowLocked(dstPath, writeGen)
 	} else {
-		c.recordUnsyncedLossLocked(dstPath, gen)
+		c.recordUnsyncedLossLocked(dstPath, writeGen)
 	}
 	return written
 }

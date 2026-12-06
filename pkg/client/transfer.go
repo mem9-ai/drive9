@@ -1843,9 +1843,10 @@ func (c *Client) ReadIdentifiedBoundedCtx(ctx context.Context, path string, maxB
 	var rc io.ReadCloser
 	switch {
 	case resp.StatusCode < 300 && ContentLayout(resp.Header.Get("X-Dat9-Content-Layout")) == ContentLayoutExtent:
-		rc, err = c.serveExtentPlan(ctx, path, resp, -1, -1)
-		if err != nil {
-			return nil, resID, false, err
+		var planTooLarge bool
+		rc, resID, planTooLarge, err = c.serveExtentPlanIdentified(ctx, path, resp, maxBytes)
+		if err != nil || planTooLarge || rc == nil {
+			return nil, resID, planTooLarge, err
 		}
 	case resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect:
 		_ = resp.Body.Close()

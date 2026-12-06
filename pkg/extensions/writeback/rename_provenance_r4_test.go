@@ -2,6 +2,7 @@ package writeback
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 
 	"github.com/mem9-ai/drive9/internal/testbackend"
+	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fs"
 )
 
@@ -330,5 +332,149 @@ func TestRenameTargetSnapshotMissingResourceIDHeaderFailsClosed(t *testing.T) {
 	buf := make([]byte, 16)
 	if _, rerr := h.Read(ctx, 0, buf); rerr == nil {
 		t.Fatal("expected Read on overwritten target without GET X-Dat9-Resource-ID proof to fail closed")
+	}
+}
+
+func TestRenameTargetWindowDownstreamErrorAndHardlinkFailClosed(t *testing.T) {
+	for _, tc := range []string{"downstream-5xx", "downstream-hardlink"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := context.Background()
+			b := testbackend.NewBackend()
+
+			enterCreate := make(chan struct{})
+			allowServerCreate := make(chan struct{})
+			createdOnServer := make(chan struct{})
+			releaseCreateResp := make(chan struct{})
+			var enterOnce, createdOnce, allowOnce, releaseOnce sync.Once
+			defer allowOnce.Do(func() { close(allowServerCreate) })
+			defer releaseOnce.Do(func() { close(releaseCreateResp) })
+
+			var faultDownstream atomic.Bool
+			st := newRenameTestStack(t, http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+				if req.Method == http.MethodPost && req.URL.Query().Has("create") && strings.HasSuffix(req.URL.Path, "/dirB/f") {
+					enterOnce.Do(func() { close(enterCreate) })
+					<-allowServerCreate
+					rec := httptest.NewRecorder()
+					b.ServeHTTP(rec, req)
+					createdOnce.Do(func() { close(createdOnServer) })
+					<-releaseCreateResp
+					for k, vals := range rec.Header() {
+						for _, v := range vals {
+							rw.Header().Add(k, v)
+						}
+					}
+					rw.WriteHeader(rec.Code)
+					_, _ = rw.Write(rec.Body.Bytes())
+					return
+				}
+				if faultDownstream.Load() && req.Method == http.MethodHead && strings.HasSuffix(req.URL.Path, "/dirC/f") {
+					http.Error(rw, "downstream stat fault", http.StatusInternalServerError)
+					return
+				}
+				b.ServeHTTP(rw, req)
+			}))
+			if _, err := st.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpMkdir, Path: "/dirA", Mode: 0o755}); err != nil {
+				t.Fatal(err)
+			}
+
+			openCh := make(chan fs.Handle, 1)
+			go func() {
+				res, err := st.ch.Dispatch(ctx, &fs.Op{
+					Kind:   fs.OpCreate,
+					Path:   "/dirB/f",
+					Flags:  uint32(syscall.O_RDWR | syscall.O_CREAT | syscall.O_EXCL),
+					Mode:   0o644,
+					Kernel: &gofuse.CreateIn{},
+				})
+				if err != nil {
+					t.Errorf("OpCreate /dirB/f failed: %v", err)
+				}
+				openCh <- res.Handle
+			}()
+
+			<-enterCreate
+			if _, err := st.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: "/dirA", Path2: "/dirB"}); err != nil {
+				t.Fatal(err)
+			}
+			allowOnce.Do(func() { close(allowServerCreate) })
+			<-createdOnServer
+			if _, err := st.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: "/dirB", Path2: "/dirC"}); err != nil {
+				t.Fatal(err)
+			}
+			if tc == "downstream-5xx" {
+				faultDownstream.Store(true)
+			} else {
+				if err := st.w.opts.Client.HardlinkCtx(ctx, "/dirC/f", "/dirC/f_link"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			releaseOnce.Do(func() { close(releaseCreateResp) })
+
+			h := <-openCh
+			faultDownstream.Store(false)
+			if h == nil {
+				t.Fatal("nil handle")
+			}
+			defer func() { _ = h.Release(ctx) }()
+
+			// Must fail closed (EIO), NOT succeed silently as a detached anonymous handle!
+			werr := h.Write(ctx, 0, []byte("MUST_NOT_DROP_SILENTLY"))
+			ferr := h.Flush(ctx)
+			if werr == nil && ferr == nil {
+				t.Fatalf("mode=%s silently accepted Write+Flush as targetOverwritten instead of failing closed", tc)
+			}
+		})
+	}
+}
+
+func TestReadIdentifiedBoundedExtentContinuationResourceID(t *testing.T) {
+	ctx := context.Background()
+	var page2ResID atomic.Value
+	page2ResID.Store("res-same")
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/blk1":
+			_, _ = rw.Write([]byte("AAAA"))
+			return
+		case "/blk2":
+			_, _ = rw.Write([]byte("BBBB"))
+			return
+		}
+		rw.Header().Set("X-Dat9-Content-Layout", "extent")
+		rw.Header().Set("X-Dat9-Revision", "1")
+		if strings.HasPrefix(req.Header.Get("Range"), "bytes=4-") {
+			rw.Header().Set("X-Dat9-Resource-ID", page2ResID.Load().(string))
+			_ = json.NewEncoder(rw).Encode(client.ExtentReadPlan{
+				Size:     8,
+				Revision: 1,
+				Blocks: []client.ExtentReadPlanBlock{
+					{FileOffset: 4, Length: 4, URL: srv.URL + "/blk2"},
+				},
+			})
+			return
+		}
+		rw.Header().Set("X-Dat9-Resource-ID", "res-same")
+		_ = json.NewEncoder(rw).Encode(client.ExtentReadPlan{
+			Size:       8,
+			Revision:   1,
+			NextOffset: 4,
+			Blocks: []client.ExtentReadPlanBlock{
+				{FileOffset: 0, Length: 4, URL: srv.URL + "/blk1"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	cl := newTestClient(srv.URL)
+	data, resID, tooLarge, err := cl.ReadIdentifiedBoundedCtx(ctx, "/ext", 1024)
+	if err != nil || tooLarge || resID != "res-same" || string(data) != "AAAABBBB" {
+		t.Fatalf("matching continuation failed: data=%q resID=%q tooLarge=%v err=%v", data, resID, tooLarge, err)
+	}
+
+	page2ResID.Store("res-replaced-same-rev")
+	if _, _, _, err := cl.ReadIdentifiedBoundedCtx(ctx, "/ext", 1024); err == nil {
+		t.Fatal("expected extent continuation with mismatched X-Dat9-Resource-ID (same revision) to fail closed")
 	}
 }
