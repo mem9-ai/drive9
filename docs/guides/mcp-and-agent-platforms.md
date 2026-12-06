@@ -1,6 +1,6 @@
 # Integrating TiDB Cloud Filesystem with MCP Hosts and Agent Skill Platforms
 
-TiDB Cloud Filesystem ships a zero-dependency stdio **Model Context Protocol (MCP)** server (`drive9 mcp`) directly inside the `drive9` CLI binary alongside standard **Agent Skills** (`skills/drive9/SKILL.md`) and **Claude Code Plugin** manifests (`.claude-plugin/`).
+TiDB Cloud Filesystem ships a zero-dependency stdio **Model Context Protocol (MCP)** server (`drive9 mcp`) directly inside the `drive9` CLI binary alongside standard **Agent Skills** (`skills/drive9/SKILL.md`) and installable plugins for Claude Code and OpenAI Codex.
 
 ## Prerequisites
 
@@ -37,6 +37,22 @@ For scoped or read-only sessions:
 ```bash
 claude mcp add drive9-ro -- drive9 mcp --root /workspace --read-only
 ```
+
+## OpenAI Codex plugin
+
+Install a CLI build that includes `drive9 mcp` on your PATH and select a
+TiDB Cloud Filesystem context as described above. In Codex CLI 0.167.0, add the
+Git marketplace and install its plugin:
+
+```bash
+codex plugin marketplace add mem9-ai/drive9
+codex plugin add drive9@drive9
+```
+
+During development, pass the absolute path to your checkout in place of
+`mem9-ai/drive9`. Start a new Codex session. The installed plugin loads the
+`drive9:drive9` skill and starts the `drive9` MCP server over stdio. Ask Codex
+to list a directory in your selected filesystem or read an existing file.
 
 ## 2. Cursor, Claude Desktop, and Windsurf
 
