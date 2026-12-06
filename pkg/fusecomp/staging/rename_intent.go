@@ -16,6 +16,7 @@ type renameIntentRecord struct {
 	ID             uint64 `json:"id"`
 	SrcPrefix      string `json:"src_prefix"`
 	DstPrefix      string `json:"dst_prefix"`
+	SrcResourceID  string `json:"src_resource_id,omitempty"`
 	IntentGen      uint64 `json:"intent_gen"`
 	CompletedGen   uint64 `json:"completed_gen,omitempty"`
 	RecoverySealed bool   `json:"recovery_sealed,omitempty"`
@@ -25,21 +26,41 @@ type renameIntentRecord struct {
 	// independent replacement's, not the moved object's: completion and
 	// recovery ignore it.
 	ExcludeSrcExact bool `json:"exclude_src_exact,omitempty"`
+	// DisplacedLosses records destination paths -> lost generations when an
+	// active source path's view-loss marker was cleared by a replacement Put or
+	// Remove before the rename completed (^uint64(0) = unattributable loss).
+	DisplacedLosses map[string]uint64 `json:"displaced_losses,omitempty"`
 }
 
 // RenameIntent is a durable pre-rename journal marker written before a remote
-// directory rename runs so a crash or read-only metadata failure before child
-// cache migration completes is detected fail-closed by the next mount.
+// directory or regular-file rename runs so a crash or read-only metadata
+// failure before cache migration completes is detected fail-closed by the next
+// mount.
 type RenameIntent struct {
-	cache    *WriteBackCache
-	filePath string
-	rec      renameIntentRecord
-	done     sync.Once
+	cache           *WriteBackCache
+	filePath        string
+	mu              sync.Mutex
+	rec             renameIntentRecord
+	preRenameObjGen uint64
+	followerSeqs    map[uint64]struct{}
+	done            sync.Once
 }
 
 // BeginRenameIntent durably records an in-flight subtree rename from srcPath to
 // dstPath before the remote rename RPC executes.
 func (c *WriteBackCache) BeginRenameIntent(srcPath, dstPath string) (*RenameIntent, error) {
+	return c.BeginRenameIntentWithSource(srcPath, dstPath, "", 0, nil)
+}
+
+// BeginRenameIntentWithSource is BeginRenameIntent carrying the pre-rename
+// source object's ResourceID, lazy-birth cutoff, and pre-existing handle birth
+// sequences so displaced source view-losses and post-intent replacements at the
+// exact source path are attributed across crashes.
+func (c *WriteBackCache) BeginRenameIntentWithSource(
+	srcPath, dstPath, srcResourceID string,
+	preRenameObjGen uint64,
+	followerSeqs map[uint64]struct{},
+) (*RenameIntent, error) {
 	if c == nil {
 		return nil, nil
 	}
@@ -50,10 +71,11 @@ func (c *WriteBackCache) BeginRenameIntent(srcPath, dstPath string) (*RenameInte
 	}
 	id := c.nextGen.Add(1)
 	rec := renameIntentRecord{
-		ID:        id,
-		SrcPrefix: srcPrefix,
-		DstPrefix: dstPrefix,
-		IntentGen: id,
+		ID:            id,
+		SrcPrefix:     srcPrefix,
+		DstPrefix:     dstPrefix,
+		SrcResourceID: srcResourceID,
+		IntentGen:     id,
 	}
 	raw, err := json.Marshal(rec)
 	if err != nil {
@@ -63,21 +85,32 @@ func (c *WriteBackCache) BeginRenameIntent(srcPath, dstPath string) (*RenameInte
 	if err := atomicWrite(filePath, raw); err != nil {
 		return nil, err
 	}
-	return &RenameIntent{
-		cache:    c,
-		filePath: filePath,
-		rec:      rec,
-	}, nil
+	ri := &RenameIntent{
+		cache:           c,
+		filePath:        filePath,
+		rec:             rec,
+		preRenameObjGen: preRenameObjGen,
+		followerSeqs:    followerSeqs,
+	}
+	c.mu.Lock()
+	if c.activeIntents == nil {
+		c.activeIntents = make(map[uint64]*RenameIntent)
+	}
+	c.activeIntents[id] = ri
+	c.mu.Unlock()
+	return ri, nil
 }
 
-// ExcludeSourceExact records that the entry at the exact source path belongs
-// to an independent replacement installed after the move. Call it before
-// Complete so a persisted record carries it.
+// ExcludeSourceExact records that no moved-object entry or unsynced fence
+// remains at the exact source path. Call it before Complete so a persisted
+// record carries it.
 func (ri *RenameIntent) ExcludeSourceExact() {
 	if ri == nil {
 		return
 	}
+	ri.mu.Lock()
 	ri.rec.ExcludeSrcExact = true
+	ri.mu.Unlock()
 }
 
 // Abort retires the rename intent after the remote rename RPC failed.
@@ -86,16 +119,23 @@ func (ri *RenameIntent) Abort() {
 		return
 	}
 	ri.done.Do(func() {
+		c := ri.cache
+		ri.mu.Lock()
 		ri.rec.Aborted = true
+		rec := cloneRenameIntentRecord(ri.rec)
+		ri.mu.Unlock()
+		c.mu.Lock()
+		delete(c.activeIntents, rec.ID)
+		c.mu.Unlock()
 		if err := os.Remove(ri.filePath); err == nil || errors.Is(err, os.ErrNotExist) {
 			return
 		}
-		if raw, merr := json.Marshal(ri.rec); merr == nil {
+		if raw, merr := json.Marshal(rec); merr == nil {
 			_ = persistRawInPlace(ri.filePath, raw)
 		}
-		ri.cache.mu.Lock()
-		ri.cache.pendingIntentRemovals[ri.filePath] = ri.rec
-		ri.cache.mu.Unlock()
+		c.mu.Lock()
+		c.pendingIntentRemovals[ri.filePath] = rec
+		c.mu.Unlock()
 	})
 }
 
@@ -109,20 +149,24 @@ func (ri *RenameIntent) Complete() {
 	}
 	ri.done.Do(func() {
 		c := ri.cache
+		ri.mu.Lock()
 		c.mu.Lock()
+		delete(c.activeIntents, ri.rec.ID)
 		ri.rec.CompletedGen = c.nextGen.Add(1)
-		incomplete := c.hasIncompleteIntentLocked(ri.rec)
+		rec := cloneRenameIntentRecord(ri.rec)
+		incomplete := c.hasIncompleteIntentLocked(rec)
 		c.mu.Unlock()
+		ri.mu.Unlock()
 		if !incomplete {
 			if err := os.Remove(ri.filePath); err == nil || errors.Is(err, os.ErrNotExist) {
 				return
 			}
 		}
-		if raw, merr := json.Marshal(ri.rec); merr == nil {
+		if raw, merr := json.Marshal(rec); merr == nil {
 			_ = persistRawInPlace(ri.filePath, raw)
 		}
 		c.mu.Lock()
-		stillIncomplete := c.hasIncompleteIntentLocked(ri.rec)
+		stillIncomplete := c.hasIncompleteIntentLocked(rec)
 		c.mu.Unlock()
 		if !stillIncomplete {
 			if err := os.Remove(ri.filePath); err == nil || errors.Is(err, os.ErrNotExist) {
@@ -130,8 +174,8 @@ func (ri *RenameIntent) Complete() {
 			}
 		}
 		c.mu.Lock()
-		c.pendingIntentRemovals[ri.filePath] = ri.rec
-		stillIncomplete = c.hasIncompleteIntentLocked(ri.rec)
+		c.pendingIntentRemovals[ri.filePath] = rec
+		stillIncomplete = c.hasIncompleteIntentLocked(rec)
 		c.mu.Unlock()
 		if !stillIncomplete {
 			c.tryCleanupResolvedIntents()
@@ -432,6 +476,9 @@ func (c *WriteBackCache) hasIncompleteIntentLocked(rec renameIntentRecord) bool 
 		if !ok || srcMeta == nil {
 			continue
 		}
+		if p == strings.TrimSuffix(rec.SrcPrefix, "/") && isIntentReplacementMeta(srcMeta, rec) {
+			continue
+		}
 		if rec.CompletedGen != 0 && srcMeta.PutGen() > rec.CompletedGen {
 			continue
 		}
@@ -625,14 +672,21 @@ func (c *WriteBackCache) recoverRenameIntents(entries []os.DirEntry, unreadableO
 				active[idx].hasUnpersisted = true
 			}
 		}
+		if !c.recoverIntentViewLossesLocked(rec, remoteConfirmed) {
+			active[idx].hasUnpersisted = true
+		}
 	}
 	for pass := 0; pass <= len(active); pass++ {
 		progressed := false
 		for idx := range active {
 			rec := active[idx].rec
+			srcExact := strings.TrimSuffix(rec.SrcPrefix, "/")
 			var srcPaths []string
 			for p, sm := range c.metas {
 				if _, ok := mapIntentSrcToDst(p, rec); !ok || sm == nil {
+					continue
+				}
+				if p == srcExact && isIntentReplacementMeta(sm, rec) {
 					continue
 				}
 				eg, ok := effGen[p]

@@ -236,10 +236,11 @@ type Writeback struct {
 	// liveByObj indexes open handles sharing a creation-lineage objGen (under
 	// regMu) so co-open sibling write propagation and O_TRUNC sweeps bind to
 	// object identity across landings and renames.
-	liveByObj    map[uint64]map[*bufferingHandle]struct{}
-	nextObjGen   atomic.Uint64
-	objLandedMu  sync.Mutex
-	objLandedSeq map[uint64]uint64
+	liveByObj     map[uint64]map[*bufferingHandle]struct{}
+	nextObjGen    atomic.Uint64
+	nextHandleSeq atomic.Uint64
+	objLandedMu   sync.Mutex
+	objLandedSeq  map[uint64]uint64
 	// landedMu/landed is the recently-landed table (landedAt).
 	landedMu    sync.Mutex
 	landed      map[string]landedInfo
@@ -574,7 +575,10 @@ type bufferingHandle struct {
 	// openResourceID is the server object identity the handle opened ("" =
 	// unknown). A rename tells a descriptor on the moved object from one on a
 	// replacement installed at the old name by it.
-	openResourceID string
+	openResourceID    string
+	lazyBirthGen      uint64
+	bornAfterCacheGen uint64
+	birthSeq          uint64
 	// mutSeq is the mutation epoch of this handle's newest change (v1
 	// fh.DirtySeq): the sibling-visibility tiers compare epochs across
 	// handles to serve an inode's newest uncommitted image.
@@ -2816,6 +2820,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						// later staging through it contains that generation — and
 						// only it.
 						h.adoptPendingPayloadMetaLocked(meta, track)
+						if h.openResourceID == "" && h.lazyBirthGen == 0 {
+							h.adoptOriginLocked(w.liveOriginAtPath(op.Path))
+						}
 						if pb, ok := w.pendingBaseRevOf(op.Path); ok {
 							h.baseRev = pb
 						}
@@ -2850,6 +2857,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						// Same fence as the pendingAttr open above: the
 						// captured image IS this generation's content.
 						h.adoptPendingPayloadMetaLocked(meta, track)
+						if h.openResourceID == "" && h.lazyBirthGen == 0 {
+							h.adoptOriginLocked(w.liveOriginAtPath(op.Path))
+						}
 						if pb, ok := w.pendingBaseRevOf(op.Path); ok {
 							h.baseRev = pb
 						}
@@ -3079,9 +3089,12 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		// explicit zero-mode SetAttr still publishes (applyPendingMode keys
 		// on the presence bit alone).
 		mode := op.Mode & 0o7777
+		objGen := w.nextObjGen.Add(1)
 		h := &bufferingHandle{w: w, path: op.Path, flags: op.Flags, isNew: true, baseRev: 0,
-			objGen:    w.nextObjGen.Add(1),
-			forceSync: hasSyncOpenFlag(op.Flags)}
+			objGen:            objGen,
+			lazyBirthGen:      objGen,
+			bornAfterCacheGen: w.wbCache.CurrentGen(),
+			forceSync:         hasSyncOpenFlag(op.Flags)}
 		if mode != 0o644 && mode != 0 {
 			h.pendingMode = mode
 			h.hasPendingMode = true
@@ -3665,6 +3678,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			}
 			return fs.Result{}, nil
 		}
+		preRenameObjGen := w.nextObjGen.Load()
 		// The commit-stamp obligation window opens here and closes when the
 		// flow's LAST stamp comparison runs (settleOldPrefixAfterMove): every
 		// stamp snapshot below and every landing recorded inside the window's
@@ -3770,14 +3784,23 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				dUnlock()
 			}
 		}
+		// Descriptors open at the old name before the RPC follow the moved
+		// object. One opened meanwhile follows too unless its immutable creation
+		// or server object provenance proves it belongs to a replacement (or is
+		// fenced on ambiguous provenance).
+		exactFollowers, exactFollowerSeqs := w.snapshotPreRenameFollowers(op.Path, srcStat)
 		var renameIntent *staging.RenameIntent
 		remoteRenamed := false
 		if w.wbCache != nil {
 			srcPrefix := strings.TrimSuffix(op.Path, "/") + "/"
 			if (srcStat != nil && srcStat.IsDir) || len(w.wbCache.ListByPrefix(srcPrefix)) > 0 || dstPreCachePutGen != 0 || len(dstPreCacheDescendants) > 0 ||
-				w.handleFor(op.Path) != nil || w.wbCache.HasMeta(op.Path) {
+				len(exactFollowers) > 0 || w.handleFor(op.Path) != nil || w.wbCache.HasMeta(op.Path) || w.wbCache.ViewLoss(op.Path) != nil {
+				var srcIntentID string
+				if srcStat != nil && !srcStat.IsDir {
+					srcIntentID = srcStat.ResourceID
+				}
 				var ierr error
-				renameIntent, ierr = w.wbCache.BeginRenameIntent(op.Path, op.Path2)
+				renameIntent, ierr = w.wbCache.BeginRenameIntentWithSource(op.Path, op.Path2, srcIntentID, preRenameObjGen, exactFollowerSeqs)
 				if ierr != nil {
 					rb.Rollback()
 					w.submitOrphanedCacheForRollback(op.Path2, true)
@@ -3792,12 +3815,6 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}()
 			}
 		}
-		// Descriptors open at the old name before the RPC follow the moved
-		// object. One opened meanwhile follows too unless it provably opened a
-		// different object (a replacement another client installed at the old
-		// name after the server-side move): it then stays there.
-		exactFollowers := w.liveHandlesAt(op.Path)
-		w.seedOpenResourceIDs(exactFollowers, op.Path, srcStat.ResourceID)
 		res, err := next(ctx, op)
 		if err != nil {
 			// The rename failed: the target's descriptors are still bound
@@ -3904,10 +3921,19 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// record dies with its replaced incarnation.
 			w.queue.RenameTerminalFailure(op.Path, op.Path2, dstLandedSnaps)
 		}
-		retargetedOld, exactStayed := w.retargetExactFollowers(op.Path, op.Path2, exactFollowers, srcStat.ResourceID)
+		exactScope := newExactRenameScope(srcStat, preRenameObjGen, exactFollowers, exactFollowerSeqs)
+		if exactScope.hasNonPreHandle(w, op.Path) {
+			exactScope.probeDst(ctx, w, op.Path, op.Path2)
+		}
+		retargetedOld, exactStayed, ambiguousHandle := w.retargetExactFollowers(op.Path, op.Path2, exactScope)
 		for _, oldPath := range retargetedOld {
 			fUnlock := w.pathLocks.lock(oldPath)
 			fUnlock()
+		}
+		if ambiguousHandle && w.wbCache == nil {
+			ambiguousErr := fmt.Errorf("writeback: ambiguous in-window handle provenance across rename %s -> %s", op.Path, op.Path2)
+			w.recordTransferFailure(op.Path, ambiguousErr)
+			w.recordTransferFailure(op.Path2, ambiguousErr)
 		}
 		// The final publication fence: between the transition above and the
 		// handle move just done, an open writer could still stage (and
@@ -3949,19 +3975,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// loop runs is carried over too instead of stranding its marker on the
 			// dead source name.
 			dstLossPrefix := strings.TrimSuffix(op.Path2, "/") + "/"
-			// An image staged at the exact old name while the RPC was in flight
-			// (an open writer flushing between the pre-drain and the handle move)
-			// follows the moved object like any descendant, unless it provably
-			// belongs to a replacement installed at the old name after the move.
 			entries := w.wbCache.ListByPrefix(prefix)
 			w.notifyTestGate("rename:cacheMigrate")
-			keepExact := exactStayed
-			if m, ok := w.wbCache.GetMeta(op.Path); ok && m != nil {
-				keepExact = replacementCacheEntry(m, srcStat.ResourceID)
-				if !keepExact {
-					entries = append(entries, m)
-				}
-			}
 			var submitTargets []string
 			for _, entry := range entries {
 				target := op.Path2 + strings.TrimPrefix(entry.Path, op.Path)
@@ -3970,18 +3985,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}
 			}
 			w.wbCache.RekeyViewLossPrefix(prefix, dstLossPrefix)
-			if keepExact {
-				// The old name belongs to a replacement: its entry and loss
-				// records stay, and the intent must not treat them as the moved
-				// object's unmigrated source.
-				renameIntent.ExcludeSourceExact()
-			} else {
-				// The object moved: the source's obligation follows the name, so
-				// a prune of the source inside this window never reads as a landed
-				// image at the destination. It runs after the migration, whose
-				// destination clear would otherwise wipe the rekeyed record.
-				w.wbCache.RekeyViewLoss(op.Path, op.Path2)
+			if w.settleExactRenamedCachePath(ctx, op.Path, op.Path2, renameWatchGen, renameIntent, exactScope, ambiguousHandle) {
+				submitTargets = append(submitTargets, op.Path2)
 			}
+			w.notifyTestGate("rename:beforeIntentComplete")
 			renameIntent.Complete()
 			for _, target := range submitTargets {
 				w.uploader.Submit(target)
@@ -7575,6 +7582,9 @@ func (h *bufferingHandle) isWritableCapableLocked() bool {
 // sweeps, while w.live maps each path strictly to its newest writable owner.
 func (w *Writeback) trackLocked(h *bufferingHandle) {
 	h.mu.Lock()
+	if h.birthSeq == 0 {
+		h.birthSeq = w.nextHandleSeq.Add(1)
+	}
 	writable := h.isWritableCapableLocked()
 	h.mu.Unlock()
 	if writable {
@@ -8499,6 +8509,7 @@ func (h *bufferingHandle) openFencedReader(ctx context.Context, op *fs.Op, next 
 		mode = h.pendingMode
 	}
 	newFile := h.isNew
+	fencedOrigin := h.originProvenanceLocked()
 	h.mu.Unlock()
 
 	res := fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: mode}}
@@ -8519,6 +8530,7 @@ func (h *bufferingHandle) openFencedReader(ctx context.Context, op *fs.Op, next 
 	reader := &bufferingHandle{w: h.w, path: op.Path, inner: res.Handle, flags: op.Flags,
 		fencedSnap: true,
 		baseSize:   size, pendingImage: image, pendingFile: file, pendingFileSize: size}
+	reader.adoptOriginLocked(fencedOrigin)
 	h.w.track(reader)
 	res.Handle = reader
 	if res.Attr != nil {
@@ -8950,18 +8962,18 @@ func (w *Writeback) applyDeferredRetargets(handles []*bufferingHandle) {
 // unique old paths (oldPath itself and descendants) of non-unlinked handles
 // whose path changed, so callers can drain stagings still in flight there.
 func (w *Writeback) retarget(oldPath, newPath string) []string {
-	moved, _ := w.retargetExactFollowers(oldPath, newPath, nil, "")
+	moved, _, _ := w.retargetExactFollowers(oldPath, newPath, nil)
 	return moved
 }
 
-// retargetExactFollowers is retarget where, when preRename is non-nil, a
-// handle at exactly oldPath that is not in preRename and either created a new
-// file there or opened an object other than srcResourceID (both known) stays
-// at oldPath: it names a replacement, not the moved object. It also reports
-// whether one stayed.
-func (w *Writeback) retargetExactFollowers(oldPath, newPath string, preRename map[*bufferingHandle]struct{}, srcResourceID string) ([]string, bool) {
+// retargetExactFollowers is retarget where, when scope is non-nil, a handle at
+// exactly oldPath that is not in scope.followers and whose provenance does not
+// belong to the moved object stays at oldPath. It reports whether a handle
+// stayed and whether any staying handle had unknown provenance.
+func (w *Writeback) retargetExactFollowers(oldPath, newPath string, scope *exactRenameScope) ([]string, bool, bool) {
 	prefix := strings.TrimSuffix(oldPath, "/") + "/"
 	stayed := false
+	ambiguous := false
 	var stayer *bufferingHandle
 	// The WHOLE move — identity rewrite and slot migration — runs under
 	// one regMu section (lock order regMu → handle mutex everywhere, so
@@ -8985,13 +8997,19 @@ func (w *Writeback) retargetExactFollowers(oldPath, newPath string, preRename ma
 		var slotOld string
 		switch {
 		case basePath == oldPath:
-			if _, pre := preRename[h]; preRename != nil && !pre && !h.unlinked &&
-				(h.isNew || (srcResourceID != "" && h.openResourceID != "" && h.openResourceID != srcResourceID)) {
-				stayed = true
-				if !closed && !releasing && h.isWritableCapableLocked() {
-					stayer = h
+			if scope != nil && !scope.isDir && !h.unlinked {
+				_, pre := scope.followers[h]
+				verdict := scope.classifyOrigin(h.originProvenanceLocked(), pre, h.isNew && !h.landed)
+				if verdict != originMoved {
+					stayed = true
+					if verdict == originUnknown {
+						ambiguous = true
+					}
+					if !closed && !releasing && h.isWritableCapableLocked() {
+						stayer = h
+					}
+					break
 				}
-				break
 			}
 			next = newPath
 			slotOld = h.path
@@ -9056,14 +9074,14 @@ func (w *Writeback) retargetExactFollowers(oldPath, newPath string, preRename ma
 		w.live.LoadOrStore(oldPath, stayer)
 	}
 	if len(retargetedChildSet) == 0 {
-		return nil, stayed
+		return nil, stayed, ambiguous
 	}
 	retargetedChildren := make([]string, 0, len(retargetedChildSet))
 	for p := range retargetedChildSet {
 		retargetedChildren = append(retargetedChildren, p)
 	}
 	sort.Strings(retargetedChildren)
-	return retargetedChildren, stayed
+	return retargetedChildren, stayed, ambiguous
 }
 
 // writebackHandleOf resolves the write plane's own handle from a chain
@@ -9454,6 +9472,7 @@ func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.R
 		mode      uint32
 		hasMode   bool
 		srcObjGen uint64
+		srcOrigin staging.OriginProvenance
 	)
 	for attempt := 0; ; attempt++ {
 		w.regMu.Lock()
@@ -9541,6 +9560,7 @@ func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.R
 			srcObjGen = w.nextObjGen.Add(1)
 			src.objGen = srcObjGen
 		}
+		srcOrigin = src.originProvenanceLocked()
 		src.mu.Unlock()
 		break
 	}
@@ -9575,6 +9595,7 @@ func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.R
 	if hasMode && !isReadOnly {
 		h.pendingMode, h.hasPendingMode = mode, true
 	}
+	h.adoptOriginLocked(srcOrigin)
 	if meta, track := w.pendingMetaTrack(op.Path); meta != nil &&
 		meta.Kind != staging.PendingConflict && !meta.WitnessOnly && !meta.ModeOutcomeUnknown {
 		if !trunc {
@@ -12506,21 +12527,15 @@ const (
 // durability: the v1 ladder uses the three-barrier stage put (both file
 // contents + one directory sync); full durability keeps the four-barrier
 // put for the boundaries where the pair is the only authority.
-func (w *Writeback) putWriteCacheSnapshot(path string, image []byte, kind staging.PendingKind, baseRev int64, mode uint32, hasMode bool, cacheLineage uint64, cacheAncestors []uint64, dur stageDurability) (uint64, error) {
+func (w *Writeback) putWriteCacheSnapshot(path string, image []byte, kind staging.PendingKind, baseRev int64, mode uint32, hasMode bool, cacheLineage uint64, cacheAncestors []uint64, dur stageDurability, origin staging.OriginProvenance) (uint64, error) {
 	size := int64(len(image))
 	if dur == stageV1Ladder {
 		if w.lazy {
-			gen, _, err := w.wbCache.PutWithBaseRevAndModeAndLineageTimingsNoSyncCacheLineage(path, image, size, kind, baseRev, mode, hasMode, "", "", false, cacheLineage, cacheAncestors)
-			return gen, err
+			return w.wbCache.PutCacheLineageWithOrigin(path, image, size, kind, baseRev, mode, hasMode, cacheLineage, cacheAncestors, false, true, origin)
 		}
-		gen, _, err := w.wbCache.PutWithBaseRevAndModeAndLineageTimingsDirSyncCacheLineage(path, image, size, kind, baseRev, mode, hasMode, "", "", false, cacheLineage, cacheAncestors)
-		return gen, err
+		return w.wbCache.PutCacheLineageWithOrigin(path, image, size, kind, baseRev, mode, hasMode, cacheLineage, cacheAncestors, true, false, origin)
 	}
-	// The full-sync lineage put is the plain put's durability with the
-	// generation returned (same wbSyncFull path; the supersession mark and
-	// snapshot bookkeeping need the generation).
-	gen, _, err := w.wbCache.PutWithBaseRevAndModeAndLineageTimingsCacheLineage(path, image, size, kind, baseRev, mode, hasMode, "", "", false, cacheLineage, cacheAncestors)
-	return gen, err
+	return w.wbCache.PutCacheLineageWithOrigin(path, image, size, kind, baseRev, mode, hasMode, cacheLineage, cacheAncestors, false, false, origin)
 }
 
 func (h *bufferingHandle) wakeStageNameWaitersLocked() {
@@ -12616,7 +12631,7 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 		cacheAncestors     []uint64
 		isNew              bool
 		kind               staging.PendingKind
-		originID           string
+		origin             staging.OriginProvenance
 	)
 	defer func() {
 		if unlock != nil {
@@ -12696,7 +12711,7 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 		}
 		image = h.buf.Bytes()
 		snapshot = &writeCacheSnapshot{path: path, wgen: h.wgen, size: size}
-		originID = h.openResourceID
+		origin = h.originProvenanceLocked()
 		baseRev = h.baseRev
 		mode, hasMode = h.stagingModeLocked(pendingMeta, pendingTrack)
 		modeSeq = h.modeSeq
@@ -12722,6 +12737,10 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 				h.mu.Lock()
 				if h.path == path && !h.unlinked && !h.closed {
 					h.baseRev = st.Revision
+					if h.openResourceID == "" && st.ResourceID != "" {
+						h.openResourceID = st.ResourceID
+						origin.ResourceID = st.ResourceID
+					}
 				}
 				h.mu.Unlock()
 				baseRev = st.Revision
@@ -12763,11 +12782,10 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	// remote name itself (a remote key here made every subtree mount's
 	// upload silently no-op — the git-ops clone's config.lock never
 	// landed).
-	wbGen, err := h.w.putWriteCacheSnapshot(path, image, kind, baseRev, mode, hasMode, cacheLineage, cacheAncestors, dur)
+	wbGen, err := h.w.putWriteCacheSnapshot(path, image, kind, baseRev, mode, hasMode, cacheLineage, cacheAncestors, dur, origin)
 	if err != nil {
 		return nil, err
 	}
-	h.w.wbCache.SetOriginResourceID(path, wbGen, originID)
 	if supersedesQueueGen == 0 && supersedesSource == pendingGenQueue {
 		supersedesQueueGen = supersedesGen
 	}

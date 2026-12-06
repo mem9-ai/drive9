@@ -883,7 +883,7 @@ func (h *bufferingHandle) persistFailedPostCommitChmod(
 		}
 		return cachePutGen, nil
 	}
-	putGen, installed, err := h.w.wbCache.InstallPendingChmodWithRev(path, landedRev, landedSize, mode, supersedesQueueGen)
+	putGen, installed, err := h.w.wbCache.InstallPendingChmodWithRevAndOrigin(path, landedRev, landedSize, mode, supersedesQueueGen, h.originProvenance())
 	if err != nil || !installed {
 		return 0, err
 	}

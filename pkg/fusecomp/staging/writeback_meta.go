@@ -96,7 +96,12 @@ type WriteBackCache struct {
 	activeRenameWatches   int
 	// lostGens mirrors the durable view-loss markers (path -> lost generation),
 	// so the common barrier miss does not need a file read.
-	lostGens map[string]uint64
+	lostGens    map[string]uint64
+	lostOrigins map[string]OriginProvenance
+	// activeIntents tracks live in-flight RenameIntents before Complete/Abort so
+	// clearing a source path's view-loss marker for a replacement preserves the
+	// moved object's loss witness on the intent record first.
+	activeIntents map[uint64]*RenameIntent
 	// lostUnknown holds the hashes of markers that could not be decoded, and
 	// lostDirUnreadable records that the one-time scan itself failed: both keep
 	// the drain (and prefix queries) failing closed instead of certifying a mount
@@ -228,9 +233,51 @@ type WriteBackMeta struct {
 	// snapshot id (main's liveChecksum): process-local, never serialized.
 	LiveChecksum string `json:"-"`
 	// OriginResourceID is the server object identity the staging writer had
-	// opened ("" = unknown): process-local, never serialized. A rename uses it
-	// to tell the moved object's image from a replacement's at the old name.
-	OriginResourceID string `json:"-"`
+	// opened or created ("" = unknown or never-landed lazy create).
+	OriginResourceID string `json:"origin_resource_id,omitempty"`
+	// OriginBornAfterCacheGen is the WriteBackCache generation observed when a
+	// lazy O_CREAT handle was born (0 = not a lazy create).
+	OriginBornAfterCacheGen uint64 `json:"origin_born_after_gen,omitempty"`
+	// OriginLazyBirthGen and OriginHandleBirthSeq are process-local birth stamps
+	// of the staging handle.
+	OriginLazyBirthGen   uint64 `json:"-"`
+	OriginHandleBirthSeq uint64 `json:"-"`
+}
+
+// OriginProvenance identifies the object incarnation a staged cache entry or
+// view-loss marker came from, so an overlapping rename can separate the moved
+// object's state from a replacement installed at the old pathname.
+type OriginProvenance struct {
+	ResourceID        string
+	BornAfterCacheGen uint64
+	LazyBirthGen      uint64
+	HandleBirthSeq    uint64
+}
+
+// Origin returns m's staging provenance.
+func (m WriteBackMeta) Origin() OriginProvenance {
+	return OriginProvenance{
+		ResourceID:        m.OriginResourceID,
+		BornAfterCacheGen: m.OriginBornAfterCacheGen,
+		LazyBirthGen:      m.OriginLazyBirthGen,
+		HandleBirthSeq:    m.OriginHandleBirthSeq,
+	}
+}
+
+func applyOriginProvenance(m *WriteBackMeta, o OriginProvenance) {
+	m.OriginResourceID = o.ResourceID
+	m.OriginBornAfterCacheGen = o.BornAfterCacheGen
+	m.OriginLazyBirthGen = o.LazyBirthGen
+	m.OriginHandleBirthSeq = o.HandleBirthSeq
+}
+
+// CurrentGen returns the current monotonic cache generation watermark without
+// advancing it.
+func (c *WriteBackCache) CurrentGen() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.nextGen.Load()
 }
 
 // LineageTrusted reports whether the meta's snapshot lineage is
@@ -275,6 +322,8 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 		dataMaxBytes:          defaultWriteBackDataCacheMaxSize,
 		pathLocks:             make(map[string]*PathLockEntry),
 		lostGens:              make(map[string]uint64),
+		lostOrigins:           make(map[string]OriginProvenance),
+		activeIntents:         make(map[uint64]*RenameIntent),
 		lostUnknown:           make(map[string]struct{}),
 		lostPrefixes:          make(map[string]struct{}),
 	}
@@ -668,6 +717,19 @@ func (c *WriteBackCache) PutWithBaseRevAndModeAndLineageTimingsNoSyncCacheLineag
 	return c.putWithBaseRevAndModeAndLineage(remotePath, data, size, kind, baseRev, mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, cacheLineage, cacheAncestors, wbSyncNone, liveAncestors)
 }
 
+// PutCacheLineageWithOrigin atomically stages a .dat/.meta pair carrying the
+// staging handle's immutable OriginProvenance in the initial metadata write.
+func (c *WriteBackCache) PutCacheLineageWithOrigin(remotePath string, data []byte, size int64, kind PendingKind, baseRev int64, mode uint32, hasMode bool, cacheLineage uint64, cacheAncestors []uint64, dirSyncOnly, noSync bool, origin OriginProvenance) (uint64, error) {
+	syncMode := wbSyncFull
+	if noSync {
+		syncMode = wbSyncNone
+	} else if dirSyncOnly {
+		syncMode = wbSyncDirOnce
+	}
+	gen, _, err := c.putWithBaseRevAndModeAndLineageWithOrigin(remotePath, data, size, kind, baseRev, mode, hasMode, "", "", false, cacheLineage, cacheAncestors, syncMode, nil, origin)
+	return gen, err
+}
+
 // Get reads the cached data for remotePath. Returns nil, false if not cached.
 // Acquires per-path lock to prevent reading a .dat file that is being
 // overwritten by a concurrent Put (which writes .dat outside c.mu).
@@ -936,12 +998,13 @@ func (c *WriteBackCache) removeIfMatch(remotePath string, match func(*WriteBackM
 	meta, ok := c.metas[remotePath]
 	if ok && meta != nil && match(meta) {
 		removedGen := meta.Generation
+		removedOrigin := meta.Origin()
 		c.pruneEntryLocked(remotePath, true)
 		c.mu.Unlock()
 		// Generation-fenced like RemoveIfGeneration: a newer image's loss (or an
 		// unattributable one) must survive a landing that only replaced this
 		// payload.
-		c.clearViewLossLocked(remotePath, removedGen)
+		c.clearViewLossWithOriginLocked(remotePath, removedGen, removedOrigin, true)
 		c.ReleasePathLock(remotePath, pl)
 		return true
 	}
@@ -1199,6 +1262,12 @@ func (c *WriteBackCache) InstallPendingChmod(remotePath string, landedSize int64
 // (when > 0) so descendant rename recovery never overwrites an already-landed
 // newer revision with older cached .dat bytes.
 func (c *WriteBackCache) InstallPendingChmodWithRev(remotePath string, landedRev, landedSize int64, mode uint32, supersedesPendingGen uint64) (uint64, bool, error) {
+	return c.InstallPendingChmodWithRevAndOrigin(remotePath, landedRev, landedSize, mode, supersedesPendingGen, OriginProvenance{})
+}
+
+// InstallPendingChmodWithRevAndOrigin is like InstallPendingChmodWithRev and
+// stamps the originating handle's provenance atomically with the record.
+func (c *WriteBackCache) InstallPendingChmodWithRevAndOrigin(remotePath string, landedRev, landedSize int64, mode uint32, supersedesPendingGen uint64, origin OriginProvenance) (uint64, bool, error) {
 	pl := c.AcquirePathLock(remotePath)
 	defer c.ReleasePathLock(remotePath, pl)
 
@@ -1226,6 +1295,7 @@ func (c *WriteBackCache) InstallPendingChmodWithRev(remotePath string, landedRev
 		SupersedesPendingGen: supersedesPendingGen,
 		Mtime:                time.Now(),
 	}
+	applyOriginProvenance(&updated, origin)
 	metaPath := c.MetaFile(remotePath)
 	datPath := c.DatFile(remotePath)
 	c.mu.Unlock()
@@ -1245,24 +1315,6 @@ func (c *WriteBackCache) InstallPendingChmodWithRev(remotePath string, landedRev
 	c.setMetaLocked(remotePath, &cp)
 	c.mu.Unlock()
 	return updated.PutGeneration, true, nil
-}
-
-// SetOriginResourceID stamps the process-local origin object identity on the
-// entry at remotePath while its PutGen is still putGen. Nothing is persisted:
-// recovery treats the origin as unknown.
-func (c *WriteBackCache) SetOriginResourceID(remotePath string, putGen uint64, resourceID string) {
-	if c == nil || putGen == 0 || resourceID == "" {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	meta, ok := c.metas[remotePath]
-	if !ok || meta == nil || meta.PutGen() != putGen {
-		return
-	}
-	updated := cloneWriteBackMeta(meta)
-	updated.OriginResourceID = resourceID
-	c.setMetaLocked(remotePath, &updated)
 }
 
 // MarkSupersedesPendingGen records the pending-index generation the entry's
@@ -1654,6 +1706,7 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 	kind := meta.Kind
 	srcGen := meta.Generation
 	srcPutGen := meta.PutGen()
+	srcOrigin := meta.Origin()
 	c.mu.Unlock()
 
 	fenceDescendantFailure := func() {
@@ -1680,9 +1733,9 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerD
 			// section as the prune: a drain reading PendingSummary and
 			// ViewLossCount under this lock must not see both at zero while the
 			// marker is still being written.
-			c.notePrunedViewLocked(newPath, srcGen)
+			c.notePrunedViewWithOriginLocked(newPath, srcGen, srcOrigin)
 			c.mu.Unlock()
-			c.clearViewLossLocked(oldPath, ^uint64(0))
+			c.clearViewLossWithOriginLocked(oldPath, ^uint64(0), srcOrigin, true)
 			c.reportViewLoss(newPath, srcGen, os.ErrNotExist)
 		} else {
 			fenceDescendantFailure()
@@ -1938,8 +1991,9 @@ func (c *WriteBackCache) ListPending() []PendingEntry {
 			// loss so a barrier that later finds nothing staged does not read
 			// it as success.
 			gen := meta.Generation
+			origin := meta.Origin()
 			c.pruneEntryLocked(path, false)
-			c.notePrunedViewLocked(path, gen)
+			c.notePrunedViewWithOriginLocked(path, gen, origin)
 			pruned = append(pruned, prunedView{path: path, gen: gen, err: os.ErrNotExist})
 			continue
 		}
@@ -1950,8 +2004,9 @@ func (c *WriteBackCache) ListPending() []PendingEntry {
 		// new base revision instead of pruning the pair.
 		if !viewMatchesMeta(meta, data) {
 			gen := meta.Generation
+			origin := meta.Origin()
 			c.pruneEntryLocked(path, true)
-			c.notePrunedViewLocked(path, gen)
+			c.notePrunedViewWithOriginLocked(path, gen, origin)
 			pruned = append(pruned, prunedView{path: path, gen: gen, err: errStagedViewTorn})
 			continue
 		}
@@ -2066,6 +2121,10 @@ const (
 )
 
 func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data []byte, size int64, kind PendingKind, baseRev int64, mode uint32, hasMode bool, snapshotID, parentSnapshotID string, lineageTrusted bool, cacheLineage uint64, cacheAncestors []uint64, syncMode wbSyncMode, liveAncestors []string) (uint64, WriteBackPutTimings, error) {
+	return c.putWithBaseRevAndModeAndLineageWithOrigin(remotePath, data, size, kind, baseRev, mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, cacheLineage, cacheAncestors, syncMode, liveAncestors, OriginProvenance{})
+}
+
+func (c *WriteBackCache) putWithBaseRevAndModeAndLineageWithOrigin(remotePath string, data []byte, size int64, kind PendingKind, baseRev int64, mode uint32, hasMode bool, snapshotID, parentSnapshotID string, lineageTrusted bool, cacheLineage uint64, cacheAncestors []uint64, syncMode wbSyncMode, liveAncestors []string, origin OriginProvenance) (uint64, WriteBackPutTimings, error) {
 	var t WriteBackPutTimings
 
 	// Phase 1: acquire per-path lock (serializes same-path Put/Remove/etc.)
@@ -2132,6 +2191,7 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 		lineageTrusted:      lineageTrusted,
 		liveAncestors:       append([]string(nil), liveAncestors...),
 	}
+	applyOriginProvenance(&meta, origin)
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
 		c.ReleasePathLock(remotePath, pl)
@@ -2177,7 +2237,7 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 	c.cacheDataLocked(remotePath, data, size)
 	c.mu.Unlock()
 	// A fresh staged image supersedes any recorded loss for the path.
-	c.clearViewLossForNewStagingLocked(remotePath)
+	c.clearViewLossForNewStagingWithOriginLocked(remotePath, origin)
 
 	c.ReleasePathLock(remotePath, pl)
 	return gen, t, nil
@@ -2376,8 +2436,9 @@ func (c *WriteBackCache) getViewStateLocked(remotePath string) ([]byte, StagedVi
 	if data, ok := c.data[remotePath]; ok {
 		if !viewMatchesMeta(meta, data) {
 			gen := meta.Generation
+			origin := meta.Origin()
 			c.pruneEntryLocked(remotePath, true)
-			c.notePrunedViewLocked(remotePath, gen)
+			c.notePrunedViewWithOriginLocked(remotePath, gen, origin)
 			return nil, StagedViewNoData, gen, errStagedViewTorn
 		}
 		c.touchDataLocked(remotePath)
@@ -2390,8 +2451,9 @@ func (c *WriteBackCache) getViewStateLocked(remotePath string) ([]byte, StagedVi
 				return nil, StagedViewTerminal, 0, termErr
 			}
 			gen := meta.Generation
+			origin := meta.Origin()
 			c.pruneEntryLocked(remotePath, false)
-			c.notePrunedViewLocked(remotePath, gen)
+			c.notePrunedViewWithOriginLocked(remotePath, gen, origin)
 			return nil, StagedViewNoData, gen, os.ErrNotExist
 		}
 		// Kept: a transient read error is not evidence the image is gone.
@@ -2401,8 +2463,9 @@ func (c *WriteBackCache) getViewStateLocked(remotePath string) ([]byte, StagedVi
 		// Torn pair: drop it — losing the entry cleanly beats serving or
 		// uploading stale bytes at the new base.
 		gen := meta.Generation
+		origin := meta.Origin()
 		c.pruneEntryLocked(remotePath, true)
-		c.notePrunedViewLocked(remotePath, gen)
+		c.notePrunedViewWithOriginLocked(remotePath, gen, origin)
 		return nil, StagedViewNoData, gen, errStagedViewTorn
 	}
 	c.cacheDataLocked(remotePath, data, meta.Size)

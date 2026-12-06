@@ -1358,7 +1358,7 @@ func (c *Core) resizeExtentFile(ctx context.Context, rp string, st *client.StatR
 // request mode (v1 Create answered from the inode it had just built).
 func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*client.StatResult, error) {
 	commitCtx, cancel := c.namespaceMutationCommitContext(ctx)
-	rev, err := c.cl.CreateFileCtx(commitCtx, rp)
+	rev, resourceID, err := c.cl.CreateFileCreatedCtx(commitCtx, rp)
 	cancel()
 	if err != nil {
 		if !errors.Is(err, client.ErrConflict) {
@@ -1390,7 +1390,7 @@ func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*cli
 		for range 12 {
 			if _, serr := c.remoteStatDetached(rp); serr != nil && client.IsNotFound(serr) {
 				retryCtx, rcancel := c.namespaceMutationCommitContext(ctx)
-				rev, err = c.cl.CreateFileCtx(retryCtx, rp)
+				rev, resourceID, err = c.cl.CreateFileCreatedCtx(retryCtx, rp)
 				rcancel()
 				if err == nil {
 					break
@@ -1421,7 +1421,7 @@ func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*cli
 	if rev > 0 {
 		return &client.StatResult{
 			Size: 0, Revision: rev, Mtime: time.Now().Truncate(time.Second),
-			Mode: mode, HasMode: true, Nlink: 1,
+			Mode: mode, HasMode: true, Nlink: 1, ResourceID: resourceID,
 		}, nil
 	}
 	// Old servers answered create without a revision; fall back to the stat

@@ -843,6 +843,7 @@ func (h *bufferingHandle) adoptPendingPayloadMetaLocked(meta *staging.WriteBackM
 	putGen := meta.PutGen()
 	switch source {
 	case pendingGenCache:
+		h.adoptOriginLocked(meta.Origin())
 		h.supersededPendingGen = putGen
 		if meta.SupersedesPendingGen > h.supersededQueueGen {
 			h.supersededQueueGen = meta.SupersedesPendingGen
@@ -879,6 +880,7 @@ func (h *bufferingHandle) adoptTruncCacheLineageLocked(meta *staging.WriteBackMe
 	if meta == nil || meta.PutGen() == 0 || meta.Kind == staging.PendingChmod || meta.WitnessOnly || meta.ModeOutcomeUnknown {
 		return
 	}
+	h.adoptOriginLocked(meta.Origin())
 	h.cacheLineageGen = meta.CacheLineageGen
 	if h.cacheLineageGen == 0 {
 		h.cacheLineageGen = meta.OriginPutGen()
