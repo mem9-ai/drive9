@@ -147,6 +147,11 @@ func (s *Server) provisionOrReuseMCPOIDCTenant(ctx context.Context, sess mcpOIDC
 						return delErr
 					}
 				case meta.TenantDeleted:
+					if tenant.UsesTiDBCloudNativeCredentials(t.Provider) && !mcpTenantHasClusterReference(t) {
+						if rErr := s.reconcileUnknownMCPOIDCClusterOutcome(lockCtx, t); rErr != nil {
+							return rErr
+						}
+					}
 					if delErr := s.meta.DeleteExternalBinding(lockCtx, mcpOIDCExternalProvider, subjectKey); delErr != nil && !errors.Is(delErr, meta.ErrNotFound) {
 						return delErr
 					}
@@ -255,6 +260,11 @@ func (s *Server) cleanupBoundStaleMCPOIDCTenant(ctx context.Context, t *meta.Ten
 		if err := s.deprovisionRecordedMCPOIDCTenant(ctx, t); err != nil {
 			return err
 		}
+		if _, hasLister := s.provisioner.(tenant.ManagedClusterLister); hasLister {
+			if err := s.reconcileUnknownMCPOIDCClusterOutcome(ctx, t); err != nil {
+				return err
+			}
+		}
 	} else {
 		if err := s.reconcileUnknownMCPOIDCClusterOutcome(ctx, t); err != nil {
 			return err
@@ -270,29 +280,40 @@ func (s *Server) cleanupBoundStaleMCPOIDCTenant(ctx context.Context, t *meta.Ten
 }
 
 func (s *Server) deprovisionRecordedMCPOIDCTenant(ctx context.Context, t *meta.Tenant) error {
-	expiredZero := t.Provider == tenant.ProviderTiDBZero &&
-		t.ClaimExpiresAt != nil &&
-		!t.ClaimExpiresAt.After(time.Now().UTC())
-	if !expiredZero {
-		var credReq tenant.CredentialProvisionRequest
-		if tenant.UsesTiDBCloudNativeCredentials(t.Provider) {
-			defaultCred := resolveDefaultCredentials(s.provisioner, t.Provider)
-			if defaultCred == nil {
+	if t.Provider == tenant.ProviderTiDBZero {
+		if t.ClaimExpiresAt != nil {
+			if t.ClaimExpiresAt.After(time.Now().UTC()) {
 				return newProvisionTenantError(
 					http.StatusServiceUnavailable,
-					"interrupted workspace cleanup requires provider credentials before retry",
-					fmt.Errorf("missing credentials to deprovision cluster %s for tenant %s", t.ClusterID, t.ID),
+					"previous ephemeral workspace is still active; retry after expiration",
+					fmt.Errorf("tidb_zero claim for tenant %s has not expired", t.ID),
 				)
 			}
-			credReq = *defaultCred
+			return s.meta.ClearTenantProvisionMetadata(ctx, t.ID)
 		}
-		if err := s.deprovisionTenantCluster(ctx, t, credReq); err != nil && !errors.Is(err, meta.ErrNotFound) {
+		if err := verifyZeroUnknownOutcomeWindowElapsed(t); err != nil {
+			return err
+		}
+		return s.meta.ClearTenantProvisionMetadata(ctx, t.ID)
+	}
+	var credReq tenant.CredentialProvisionRequest
+	if tenant.UsesTiDBCloudNativeCredentials(t.Provider) {
+		defaultCred := resolveDefaultCredentials(s.provisioner, t.Provider)
+		if defaultCred == nil {
 			return newProvisionTenantError(
 				http.StatusServiceUnavailable,
-				"interrupted workspace cleanup is incomplete; please retry later",
-				err,
+				"interrupted workspace cleanup requires provider credentials before retry",
+				fmt.Errorf("missing credentials to deprovision cluster %s for tenant %s", t.ClusterID, t.ID),
 			)
 		}
+		credReq = *defaultCred
+	}
+	if err := s.deprovisionTenantCluster(ctx, t, credReq); err != nil && !errors.Is(err, meta.ErrNotFound) {
+		return newProvisionTenantError(
+			http.StatusServiceUnavailable,
+			"interrupted workspace cleanup is incomplete; please retry later",
+			err,
+		)
 	}
 	return s.meta.ClearTenantProvisionMetadata(ctx, t.ID)
 }
@@ -342,6 +363,8 @@ func (s *Server) reconcileUnknownMCPOIDCClusterOutcome(ctx context.Context, t *m
 					dErr,
 				)
 			}
+		}
+		if len(matched) > 0 {
 			if cErr := s.meta.ClearTenantProvisionMetadata(ctx, t.ID); cErr != nil {
 				return cErr
 			}
@@ -371,18 +394,7 @@ func (s *Server) reconcileUnknownMCPOIDCClusterOutcome(ctx context.Context, t *m
 		}
 		return nil
 	case tenant.ProviderTiDBZero:
-		last := t.UpdatedAt
-		if last.IsZero() {
-			last = t.CreatedAt
-		}
-		if last.IsZero() || time.Since(last) < mcpZeroUnknownOutcomeWindow {
-			return newProvisionTenantError(
-				http.StatusServiceUnavailable,
-				"previous ephemeral workspace creation outcome is unverified; retry after expiration",
-				fmt.Errorf("unverified tidb_zero create outcome for tenant %s", t.ID),
-			)
-		}
-		return nil
+		return verifyZeroUnknownOutcomeWindowElapsed(t)
 	default:
 		return newProvisionTenantError(
 			http.StatusServiceUnavailable,
@@ -390,6 +402,21 @@ func (s *Server) reconcileUnknownMCPOIDCClusterOutcome(ctx context.Context, t *m
 			fmt.Errorf("provider %s does not support upstream tenant_id reconciliation", t.Provider),
 		)
 	}
+}
+
+func verifyZeroUnknownOutcomeWindowElapsed(t *meta.Tenant) error {
+	last := t.UpdatedAt
+	if last.IsZero() {
+		last = t.CreatedAt
+	}
+	if last.IsZero() || time.Since(last) < mcpZeroUnknownOutcomeWindow {
+		return newProvisionTenantError(
+			http.StatusServiceUnavailable,
+			"previous ephemeral workspace creation outcome is unverified; retry after expiration",
+			fmt.Errorf("unverified tidb_zero create outcome for tenant %s", t.ID),
+		)
+	}
+	return nil
 }
 
 func listManagedClusterIDsForTenant(
@@ -443,7 +470,7 @@ func mcpLocalTenantDBName(tenantID string) string {
 	if b.Len() == 0 {
 		return ""
 	}
-	name := "d9_" + b.String()
+	name := "drive9_" + b.String()
 	if len(name) > 64 {
 		name = name[:64]
 	}

@@ -170,7 +170,6 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		var (
 			rawAccessToken string
 			accessExpires  time.Time
-			mintedNow      time.Time
 		)
 		grant, _, err := s.meta.ExchangeMCPOAuthCode(r.Context(), meta.ExchangeMCPOAuthCodeInput{
 			CodeHash:     meta.HashMCPOAuthValue(code),
@@ -190,7 +189,6 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 				}
 				rawAccessToken = rawTok
 				accessExpires = expAt
-				mintedNow = attemptNow
 				return keyRec, nil
 			},
 		})
@@ -203,10 +201,7 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		expiresIn := accessExpires.Unix() - mintedNow.Unix()
-		if expiresIn < 1 {
-			expiresIn = 1
-		}
+		expiresIn := oauthRemainingSeconds(accessExpires)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"access_token":  rawAccessToken,
@@ -232,7 +227,6 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		var (
 			rawAccessToken string
 			accessExpires  time.Time
-			mintedNow      time.Time
 		)
 		grant, _, err := s.meta.RotateMCPOAuthRefresh(r.Context(), meta.RotateMCPOAuthRefreshInput{
 			OldRefreshHash:    meta.HashMCPOAuthValue(oldRefresh),
@@ -251,7 +245,6 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 				}
 				rawAccessToken = rawTok
 				accessExpires = expAt
-				mintedNow = attemptNow
 				return keyRec, nil
 			},
 		})
@@ -264,10 +257,7 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		expiresIn := accessExpires.Unix() - mintedNow.Unix()
-		if expiresIn < 1 {
-			expiresIn = 1
-		}
+		expiresIn := oauthRemainingSeconds(accessExpires)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"access_token":  rawAccessToken,
@@ -280,6 +270,14 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type", "supported grant_types are authorization_code and refresh_token")
 	}
+}
+
+func oauthRemainingSeconds(expiresAt time.Time) int64 {
+	rem := time.Until(expiresAt)
+	if rem <= 0 {
+		return 0
+	}
+	return int64(rem / time.Second)
 }
 
 // handleOAuthRevoke implements RFC 7009 POST /oauth/revoke for access and refresh tokens.

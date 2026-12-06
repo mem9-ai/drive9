@@ -280,6 +280,13 @@ type ExchangeMCPOAuthCodeInput struct {
 	beforeCodeLock  func(tx *sql.Tx)
 }
 
+func mcpOAuthCurrentTime(testNow time.Time) time.Time {
+	if !testNow.IsZero() {
+		return testNow.UTC()
+	}
+	return time.Now().UTC()
+}
+
 // ExchangeMCPOAuthCode atomically consumes a single-use authorization code,
 // verifies client_id, redirect_uri, PKCE S256 challenge, resource indicator,
 // and parent API key status, and persists both the fs_scoped API key and the
@@ -327,10 +334,7 @@ func (s *Store) ExchangeMCPOAuthCode(ctx context.Context, in ExchangeMCPOAuthCod
 			}
 			return err
 		}
-		now := in.testNow.UTC()
-		if now.IsZero() {
-			now = time.Now().UTC()
-		}
+		now := mcpOAuthCurrentTime(in.testNow)
 		if maxExp.Valid {
 			t := maxExp.Time.UTC()
 			rec.MaxExpiresAt = &t
@@ -366,6 +370,15 @@ func (s *Store) ExchangeMCPOAuthCode(ctx context.Context, in ExchangeMCPOAuthCod
 			return err
 		}
 		if !ok {
+			validationFailed = true
+			return nil
+		}
+
+		// Re-read the production clock after locking tenant and parent-key rows
+		// so lock contention inside verifyTenantAndParentKeyActiveTx cannot allow
+		// an authorization code that expired during that wait to be consumed.
+		now = mcpOAuthCurrentTime(in.testNow)
+		if !rec.ExpiresAt.After(now) || (rec.MaxExpiresAt != nil && !rec.MaxExpiresAt.After(now)) {
 			validationFailed = true
 			return nil
 		}
@@ -503,10 +516,7 @@ func (s *Store) RotateMCPOAuthRefresh(ctx context.Context, in RotateMCPOAuthRefr
 			&rec.FamilyID, &rec.ClientID, &rec.TenantID, &rec.SubjectKey, &rec.Scope, &rec.FSPrefix, &rec.FSOps, &rec.RootPrefix,
 			&rec.Resource, &maxExp, &rec.ActiveAPIKeyID, &rec.CurrentRefreshHash, &rec.RefreshExpiresAt, &revoked, &rec.CreatedAt, &rec.UpdatedAt,
 		)
-		now := in.testNow.UTC()
-		if now.IsZero() {
-			now = time.Now().UTC()
-		}
+		now := mcpOAuthCurrentTime(in.testNow)
 		if errors.Is(err, sql.ErrNoRows) {
 			var spentFamily, spentClient, spentTenant string
 			spentErr := tx.QueryRowContext(ctx, `SELECT family_id, client_id, tenant_id
@@ -557,6 +567,15 @@ func (s *Store) RotateMCPOAuthRefresh(ctx context.Context, in RotateMCPOAuthRefr
 			return err
 		}
 		if !ok {
+			validationFailed = true
+			return nil
+		}
+
+		// Re-read the production clock after locking tenant and parent-key rows
+		// so lock contention inside verifyTenantAndParentKeyActiveTx cannot allow
+		// a refresh token that expired during that wait to rotate.
+		now = mcpOAuthCurrentTime(in.testNow)
+		if !rec.RefreshExpiresAt.After(now) || (rec.MaxExpiresAt != nil && !rec.MaxExpiresAt.After(now)) {
 			validationFailed = true
 			return nil
 		}

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -46,6 +47,8 @@ type nativeUnknownOutcomeProvisioner struct {
 	dropCreateResp    atomic.Bool
 	failList          atomic.Bool
 	failDeprovision   atomic.Bool
+	sysUserCleanup    sync.Once
+	sysAuth           string
 	mu                sync.Mutex
 	cloudClustersByID map[string]tenant.CloudClusterInfo
 	dbNameByClusterID map[string]string
@@ -97,17 +100,38 @@ func (p *nativeUnknownOutcomeProvisioner) EnsureSystemUser(ctx context.Context, 
 	}
 	adminCfg := *cfg
 	adminCfg.DBName = ""
-	adminDB, err := sql.Open("mysql", adminCfg.FormatDSN())
+	adminDSN := adminCfg.FormatDSN()
+	adminDB, err := sql.Open("mysql", adminDSN)
 	if err != nil {
 		return "", "", false, err
 	}
 	defer func() { _ = adminDB.Close() }()
 	sysUser := "mcp_sys_" + p.runID
-	sysAuth := "test-only-placeholder"
+	p.mu.Lock()
+	if p.sysAuth == "" {
+		buf := make([]byte, 16)
+		_, _ = rand.Read(buf)
+		p.sysAuth = hex.EncodeToString(buf)
+	}
+	sysAuth := p.sysAuth
+	p.mu.Unlock()
+
+	p.sysUserCleanup.Do(func() {
+		p.t.Cleanup(func() {
+			cdb, oerr := sql.Open("mysql", adminDSN)
+			if oerr == nil {
+				_, _ = cdb.Exec(fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", sysUser))
+				_, _ = cdb.Exec("FLUSH PRIVILEGES")
+				_ = cdb.Close()
+			}
+		})
+	})
+
 	if _, err := adminDB.ExecContext(ctx, fmt.Sprintf("CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s'", sysUser, sysAuth)); err != nil {
 		return "", "", false, err
 	}
-	if _, err := adminDB.ExecContext(ctx, fmt.Sprintf("GRANT ALL PRIVILEGES ON *.* TO '%s'@'%%'", sysUser)); err != nil {
+	if _, err := adminDB.ExecContext(ctx, fmt.Sprintf("GRANT ALL PRIVILEGES ON `mcp_nat_%s_%%`.* TO '%s'@'%%'", p.runID, sysUser)); err != nil {
+		_, _ = adminDB.ExecContext(ctx, fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", sysUser))
 		return "", "", false, err
 	}
 	_, _ = adminDB.ExecContext(ctx, "FLUSH PRIVILEGES")
@@ -464,6 +488,54 @@ func TestMCPOIDCUnknownCreateOutcomeRetainsBindingUntilUpstreamReconciled(t *tes
 	if stMCP, _, _ := callHostedMCP(t, ts.URL+"/mcp", tokUser2, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil); stMCP != http.StatusOK {
 		t.Fatalf("recovered user2 POST /mcp status = %d, want 200", stMCP)
 	}
+
+	// === Scenario 3: TenantDeleted free-plan reservation with empty ClusterID still reconciles upstream ===
+	user3 := MCPOIDCPrincipal{Issuer: "https://idp.example.test", Subject: "deleted-free-reservation-user"}
+	subKey3 := base64.RawURLEncoding.EncodeToString([]byte(user3.Issuer)) + "." +
+		base64.RawURLEncoding.EncodeToString([]byte(user3.Subject))
+	deletedFreeID := token.NewID()
+	if err := metaStore.InsertTenant(ctx, &meta.Tenant{
+		ID:               deletedFreeID,
+		Status:           meta.TenantDeleted,
+		DBPasswordCipher: []byte{},
+		Provider:         tenant.ProviderTiDBCloudNative,
+		SchemaVersion:    1,
+		CreatedAt:        staleAt,
+		UpdatedAt:        staleAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := metaStore.InsertExternalBinding(ctx, &meta.ExternalBinding{
+		Provider:   mcpOIDCExternalProvider,
+		SubjectKey: subKey3,
+		TenantID:   deletedFreeID,
+		CreatedAt:  staleAt,
+		UpdatedAt:  staleAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	prov.mu.Lock()
+	prov.cloudClustersByID["unrecorded-deleted-free-cluster"] = tenant.CloudClusterInfo{
+		ClusterID:      "unrecorded-deleted-free-cluster",
+		OrganizationID: "org-mcp-test",
+		Labels: map[string]string{
+			"drive9.ai/managed":    "true",
+			mcpDrive9TenantIDLabel: deletedFreeID,
+		},
+	}
+	prov.mu.Unlock()
+	_ = completeOIDCManagedAuthorizeForTest(t, env, clientID, cb, challenge, user3)
+	prov.mu.Lock()
+	_, freeLeak := prov.cloudClustersByID["unrecorded-deleted-free-cluster"]
+	prov.mu.Unlock()
+	if freeLeak {
+		t.Fatal("expected unrecorded cluster on TenantDeleted native reservation to be deprovisioned")
+	}
+
+	// Verify mcpLocalTenantDBName matches local.Provisioner's drive9_ prefix.
+	if got := mcpLocalTenantDBName("1234-abcd"); got != "drive9_1234abcd" {
+		t.Fatalf("mcpLocalTenantDBName = %q, want drive9_1234abcd", got)
+	}
 }
 
 func TestMCPOAuthNonMCPRESTRoutesRejectedAndTokenRevokeCascadesGrantFamily(t *testing.T) {
@@ -513,12 +585,21 @@ func TestMCPOAuthNonMCPRESTRoutesRejectedAndTokenRevokeCascadesGrantFamily(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
+	if ex1.StatusCode != http.StatusOK {
+		t.Fatalf("exchange code1 status = %d, want 200", ex1.StatusCode)
+	}
 	var oauth1 struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
 	}
-	_ = json.NewDecoder(ex1.Body).Decode(&oauth1)
+	if err := json.NewDecoder(ex1.Body).Decode(&oauth1); err != nil {
+		_ = ex1.Body.Close()
+		t.Fatalf("decode oauth1: %v", err)
+	}
 	_ = ex1.Body.Close()
+	if oauth1.AccessToken == "" || oauth1.RefreshToken == "" {
+		t.Fatalf("expected non-empty access and refresh tokens, got %+v", oauth1)
+	}
 
 	writeMCP := `{"jsonrpc":"2.0","id":"w1","method":"tools/call","params":{"name":"drive9_write","arguments":{"path":"/mcp-only.txt","content":"via-mcp"}}}`
 	if stMCP, _, raw := callHostedMCP(t, env.ts.URL+"/mcp", oauth1.AccessToken, writeMCP, nil); stMCP != http.StatusOK || strings.Contains(string(raw), `"isError":true`) {
@@ -591,26 +672,39 @@ func TestMCPOAuthNonMCPRESTRoutesRejectedAndTokenRevokeCascadesGrantFamily(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
+	refAfterByKeyBody, _ := io.ReadAll(refAfterByKey.Body)
 	_ = refAfterByKey.Body.Close()
-	if refAfterByKey.StatusCode != http.StatusBadRequest {
-		t.Fatalf("refresh_token after POST /v1/tokens/revoke on access_token status = %d, want 400", refAfterByKey.StatusCode)
+	if refAfterByKey.StatusCode != http.StatusBadRequest || !strings.Contains(string(refAfterByKeyBody), "invalid_grant") {
+		t.Fatalf("refresh_token after POST /v1/tokens/revoke on access_token = %d (%s), want 400 invalid_grant", refAfterByKey.StatusCode, refAfterByKeyBody)
 	}
 
 	// 4. Owner revoking OAuth access_token via DELETE /v1/tokens/{id} ALSO revokes its grant family & refresh_token!
 	_, code2 := authorizeTestOAuthWithAPIKey(t, env.ts.URL, clientID, cb, "files", env.ts.URL+"/mcp", challenge, ownerKey, "/", "rw")
-	ex2, _ := http.PostForm(env.ts.URL+"/oauth/token", url.Values{
+	ex2, err := http.PostForm(env.ts.URL+"/oauth/token", url.Values{
 		"grant_type":    {"authorization_code"},
 		"client_id":     {clientID},
 		"code":          {code2},
 		"redirect_uri":  {cb},
 		"code_verifier": {verifier},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ex2.StatusCode != http.StatusOK {
+		t.Fatalf("exchange code2 status = %d, want 200", ex2.StatusCode)
+	}
 	var oauth2 struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
 	}
-	_ = json.NewDecoder(ex2.Body).Decode(&oauth2)
+	if err := json.NewDecoder(ex2.Body).Decode(&oauth2); err != nil {
+		_ = ex2.Body.Close()
+		t.Fatalf("decode oauth2: %v", err)
+	}
 	_ = ex2.Body.Close()
+	if oauth2.AccessToken == "" || oauth2.RefreshToken == "" {
+		t.Fatalf("expected non-empty access and refresh tokens for oauth2, got %+v", oauth2)
+	}
 
 	resolved2, err := env.meta.ResolveByAPIKeyHash(context.Background(), token.HashToken(oauth2.AccessToken))
 	if err != nil {
@@ -634,13 +728,16 @@ func TestMCPOAuthNonMCPRESTRoutesRejectedAndTokenRevokeCascadesGrantFamily(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
+	refAfterDelIDBody, _ := io.ReadAll(refAfterDelID.Body)
 	_ = refAfterDelID.Body.Close()
-	if refAfterDelID.StatusCode != http.StatusBadRequest {
-		t.Fatalf("refresh_token after DELETE /v1/tokens/{id} on access_token status = %d, want 400", refAfterDelID.StatusCode)
+	if refAfterDelID.StatusCode != http.StatusBadRequest || !strings.Contains(string(refAfterDelIDBody), "invalid_grant") {
+		t.Fatalf("refresh_token after DELETE /v1/tokens/{id} on access_token = %d (%s), want 400 invalid_grant", refAfterDelID.StatusCode, refAfterDelIDBody)
 	}
 
-	// 5. Server without TokenSecret does NOT advertise a broken 404 resource_metadata URL on /mcp!
+	// 5. Server with Meta and Pool ready, missing ONLY TokenSecret, returns 401 and does NOT advertise a broken 404 resource_metadata URL on /mcp!
 	noSecretSrv := NewWithConfig(Config{
+		Meta:      env.meta,
+		Pool:      env.srv.pool,
 		PublicURL: "https://mcp.drive9.example",
 		MCPOAuth: MCPOAuthConfig{
 			Enabled: true,
@@ -651,6 +748,9 @@ func TestMCPOAuthNonMCPRESTRoutesRejectedAndTokenRevokeCascadesGrantFamily(t *te
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "https://mcp.drive9.example/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
 	noSecretSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /mcp without TokenSecret status = %d, want 401", rec.Code)
+	}
 	if strings.Contains(rec.Header().Get("WWW-Authenticate"), "resource_metadata") {
 		t.Fatalf("WWW-Authenticate must not advertise 404 resource_metadata without TokenSecret: %q", rec.Header().Get("WWW-Authenticate"))
 	}

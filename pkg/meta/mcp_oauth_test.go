@@ -338,6 +338,7 @@ func TestMCPOAuthProductionClockRechecksExpiryAfterLockWait(t *testing.T) {
 
 	// 1. Authorization code NOT expired when ExchangeMCPOAuthCode starts, yet crosses
 	// ExpiresAt while waiting before acquiring FOR UPDATE (production clock: testNow zero!).
+	codeExpAt := time.Now().UTC().Add(800 * time.Millisecond)
 	if err := s.InsertMCPOAuthCode(ctx, &MCPOAuthCode{
 		CodeHash:      HashMCPOAuthValue("code-expiring-during-wait"),
 		ClientID:      "client-clock",
@@ -351,10 +352,13 @@ func TestMCPOAuthProductionClockRechecksExpiryAfterLockWait(t *testing.T) {
 		CodeChallenge: challenge,
 		Resource:      "https://mcp.example/mcp",
 		FamilyID:      "fam-expiring-code",
-		ExpiresAt:     time.Now().UTC().Add(150 * time.Millisecond),
+		ExpiresAt:     codeExpAt,
 		CreatedAt:     time.Now().UTC(),
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if !time.Now().UTC().Before(codeExpAt) {
+		t.Fatalf("setup raced past code ExpiresAt (%s) before ExchangeMCPOAuthCode started", codeExpAt)
 	}
 	_, _, codeExpErr := s.ExchangeMCPOAuthCode(ctx, ExchangeMCPOAuthCodeInput{
 		CodeHash:     HashMCPOAuthValue("code-expiring-during-wait"),
@@ -379,7 +383,7 @@ func TestMCPOAuthProductionClockRechecksExpiryAfterLockWait(t *testing.T) {
 			}, nil
 		},
 		beforeCodeLock: func(*sql.Tx) {
-			time.Sleep(240 * time.Millisecond)
+			waitUntilAfter(codeExpAt)
 		},
 	})
 	if !errors.Is(codeExpErr, ErrMCPOAuthInvalidGrant) {
@@ -387,7 +391,7 @@ func TestMCPOAuthProductionClockRechecksExpiryAfterLockWait(t *testing.T) {
 	}
 
 	// 2. Code exchange whose lock wait completes BEFORE ExpiresAt succeeds, then
-	// RotateMCPOAuthRefresh with short RefreshTTL (150ms) crossing RefreshExpiresAt during lock wait fails!
+	// RotateMCPOAuthRefresh with short RefreshTTL crossing RefreshExpiresAt during lock wait fails!
 	if err := s.InsertMCPOAuthCode(ctx, &MCPOAuthCode{
 		CodeHash:      HashMCPOAuthValue("code-valid-before-exp"),
 		ClientID:      "client-clock",
@@ -413,7 +417,7 @@ func TestMCPOAuthProductionClockRechecksExpiryAfterLockWait(t *testing.T) {
 		ExpectedS256: challenge,
 		Resource:     "https://mcp.example/mcp",
 		RefreshHash:  HashMCPOAuthValue("short-refresh-tok"),
-		RefreshTTL:   150 * time.Millisecond,
+		RefreshTTL:   800 * time.Millisecond,
 		MintAccessToken: func(code MCPOAuthCode, _ time.Time) (*APIKey, error) {
 			return &APIKey{
 				ID:                 "key-ok-1",
@@ -428,12 +432,12 @@ func TestMCPOAuthProductionClockRechecksExpiryAfterLockWait(t *testing.T) {
 				IssuedBySubjectKey: code.FamilyID,
 			}, nil
 		},
-		beforeCodeLock: func(*sql.Tx) {
-			time.Sleep(20 * time.Millisecond)
-		},
 	})
 	if okErr != nil || grant == nil {
 		t.Fatalf("expected exchange before expiry to succeed, got err=%v", okErr)
+	}
+	if !time.Now().UTC().Before(grant.RefreshExpiresAt) {
+		t.Fatalf("setup raced past RefreshExpiresAt (%s) before RotateMCPOAuthRefresh started", grant.RefreshExpiresAt)
 	}
 
 	_, _, refExpErr := s.RotateMCPOAuthRefresh(ctx, RotateMCPOAuthRefreshInput{
@@ -456,10 +460,94 @@ func TestMCPOAuthProductionClockRechecksExpiryAfterLockWait(t *testing.T) {
 			}, nil
 		},
 		beforeGrantLock: func(*sql.Tx) {
-			time.Sleep(240 * time.Millisecond)
+			waitUntilAfter(grant.RefreshExpiresAt)
 		},
 	})
 	if !errors.Is(refExpErr, ErrMCPOAuthInvalidGrant) {
 		t.Fatalf("production clock refresh rotation crossing RefreshExpiresAt during lock wait = %v, want ErrMCPOAuthInvalidGrant", refExpErr)
+	}
+
+	// 3. Code live when mcp_oauth_codes row is locked, then crosses ExpiresAt while
+	// verifyTenantAndParentKeyActiveTx waits on tenants FOR UPDATE lock!
+	codeTenantWaitExp := time.Now().UTC().Add(800 * time.Millisecond)
+	if err := s.InsertMCPOAuthCode(ctx, &MCPOAuthCode{
+		CodeHash:      HashMCPOAuthValue("code-expiring-on-tenant-lock"),
+		ClientID:      "client-clock",
+		RedirectURI:   "https://claude.ai/cb",
+		TenantID:      tenantID,
+		SubjectKey:    "oidc:clock-user",
+		Scope:         "files",
+		FSPrefix:      "/",
+		FSOps:         "read,list,search,write,delete",
+		RootPrefix:    "/",
+		CodeChallenge: challenge,
+		Resource:      "https://mcp.example/mcp",
+		FamilyID:      "fam-tenant-lock-exp",
+		ExpiresAt:     codeTenantWaitExp,
+		CreatedAt:     time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	holdTx, err := s.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holdTx.Rollback() }()
+	var heldStatus string
+	if err := holdTx.QueryRowContext(ctx, `SELECT status FROM tenants WHERE id = ? FOR UPDATE`, tenantID).Scan(&heldStatus); err != nil {
+		t.Fatal(err)
+	}
+	enteredCodeLock := make(chan struct{})
+	go func() {
+		<-enteredCodeLock
+		waitUntilAfter(codeTenantWaitExp)
+		_ = holdTx.Rollback()
+	}()
+	if !time.Now().UTC().Before(codeTenantWaitExp) {
+		t.Fatalf("setup raced past codeTenantWaitExp (%s)", codeTenantWaitExp)
+	}
+	var notifyOnce bool
+	_, _, tenantLockExpErr := s.ExchangeMCPOAuthCode(ctx, ExchangeMCPOAuthCodeInput{
+		CodeHash:     HashMCPOAuthValue("code-expiring-on-tenant-lock"),
+		ClientID:     "client-clock",
+		RedirectURI:  "https://claude.ai/cb",
+		ExpectedS256: challenge,
+		Resource:     "https://mcp.example/mcp",
+		RefreshHash:  HashMCPOAuthValue("ref-tenant-lock-exp"),
+		RefreshTTL:   time.Hour,
+		MintAccessToken: func(code MCPOAuthCode, _ time.Time) (*APIKey, error) {
+			return &APIKey{
+				ID:                 "key-should-not-mint-3",
+				TenantID:           code.TenantID,
+				KeyName:            "mcp-oauth",
+				JWTCiphertext:      []byte("c3"),
+				JWTHash:            HashMCPOAuthValue("jwt-should-not-mint-3"),
+				TokenVersion:       1,
+				Status:             APIKeyActive,
+				ScopeKind:          APIKeyScopeKindFS,
+				IssuedByProvider:   MCPOAuthIssuerProvider,
+				IssuedBySubjectKey: code.FamilyID,
+			}, nil
+		},
+		beforeCodeLock: func(*sql.Tx) {
+			if !notifyOnce {
+				notifyOnce = true
+				close(enteredCodeLock)
+			}
+		},
+	})
+	if !errors.Is(tenantLockExpErr, ErrMCPOAuthInvalidGrant) {
+		t.Fatalf("code expiring during tenant FOR UPDATE lock wait = %v, want ErrMCPOAuthInvalidGrant", tenantLockExpErr)
+	}
+}
+
+func waitUntilAfter(deadline time.Time) {
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return
+		}
+		timer := time.NewTimer(rem + 10*time.Millisecond)
+		<-timer.C
 	}
 }
