@@ -56,7 +56,7 @@ class MarketplaceTest(unittest.TestCase):
     def test_lifecycle_restart_replay_and_cascade(self):
         plans = self.client.get("/v1/products/drive9/plans",
                                 headers=self.auth(system=True, sub=None, account_id=None))
-        self.assertIn("TiDB Cloud FileSystem", plans.json["plans"][0]["description"])
+        self.assertIn("TiDB Cloud Filesystem", plans.json["plans"][0]["description"])
         self.assertEqual(plans.json["plans"][0]["paymentMethodRequired"], False)
         self.install()
         replay = {"Idempotency-Key": "create-once"}
