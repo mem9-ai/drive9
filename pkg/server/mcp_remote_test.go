@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -120,6 +121,7 @@ type mcpOAuthTestEnv struct {
 	ts          *httptest.Server
 	srv         *Server
 	meta        *meta.Store
+	prov        *isolatedTenantProvisioner
 	oidc        *fakeMCPOIDC
 	tokenSecret []byte
 }
@@ -143,12 +145,15 @@ func newMCPOAuthTestEnv(t *testing.T, modifyCfg func(*MCPOAuthConfig)) *mcpOAuth
 	}
 	host, port := "127.0.0.1", 4000
 	if parsed.Addr != "" {
-		h, pStr, _ := strings.Cut(parsed.Addr, ":")
-		if h != "" {
-			host = h
-		}
-		if pStr != "" {
-			_, _ = fmt.Sscanf(pStr, "%d", &port)
+		if h, pStr, splitErr := net.SplitHostPort(parsed.Addr); splitErr == nil {
+			if h != "" {
+				host = h
+			}
+			if pStr != "" {
+				_, _ = fmt.Sscanf(pStr, "%d", &port)
+			}
+		} else {
+			host = parsed.Addr
 		}
 	}
 
@@ -238,6 +243,7 @@ func newMCPOAuthTestEnv(t *testing.T, modifyCfg func(*MCPOAuthConfig)) *mcpOAuth
 		ts:          ts,
 		srv:         srv,
 		meta:        metaStore,
+		prov:        prov,
 		oidc:        oidcFake,
 		tokenSecret: tokenSecret,
 	}

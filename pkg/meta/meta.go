@@ -892,10 +892,12 @@ func metaInitSchemaStatements() []string {
 			code_challenge CHAR(43) NOT NULL,
 			resource       VARCHAR(1024) NOT NULL,
 			family_id      VARCHAR(64) NOT NULL,
+			max_expires_at DATETIME(3) NULL,
 			consumed_at    DATETIME(3) NULL,
 			expires_at     DATETIME(3) NOT NULL,
 			created_at     DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-			INDEX idx_mcp_oauth_codes_expires (expires_at)
+			INDEX idx_mcp_oauth_codes_expires (expires_at),
+			INDEX idx_mcp_oauth_codes_tenant_subject (tenant_id, subject_key)
 		)`,
 		`CREATE TABLE IF NOT EXISTS mcp_oauth_grants (
 			family_id            VARCHAR(64) PRIMARY KEY,
@@ -906,6 +908,8 @@ func metaInitSchemaStatements() []string {
 			fs_prefix            VARCHAR(1024) NOT NULL DEFAULT '/',
 			fs_ops               VARCHAR(255) NOT NULL,
 			root_prefix          VARCHAR(1024) NOT NULL DEFAULT '/',
+			resource             VARCHAR(1024) NOT NULL DEFAULT '',
+			max_expires_at       DATETIME(3) NULL,
 			active_api_key_id    VARCHAR(64) NOT NULL,
 			current_refresh_hash CHAR(64) NOT NULL,
 			refresh_expires_at   DATETIME(3) NOT NULL,
@@ -913,7 +917,8 @@ func metaInitSchemaStatements() []string {
 			created_at           DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
 			updated_at           DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
 			UNIQUE INDEX uk_mcp_oauth_refresh_hash (current_refresh_hash),
-			INDEX idx_mcp_oauth_grants_tenant (tenant_id, revoked_at)
+			INDEX idx_mcp_oauth_grants_tenant (tenant_id, revoked_at),
+			INDEX idx_mcp_oauth_grants_tenant_subject (tenant_id, subject_key)
 		)`,
 		`CREATE TABLE IF NOT EXISTS mcp_oauth_spent_refresh (
 			refresh_hash CHAR(64) PRIMARY KEY,
@@ -3924,6 +3929,18 @@ func (s *Store) RevokeTenantAPIKeys(ctx context.Context, tenantID string) (err e
 	defer observeMeta(ctx, "revoke_tenant_api_keys", start, &err)
 	now := time.Now().UTC()
 	err = s.InTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE mcp_oauth_codes
+			SET expires_at = ?
+			WHERE tenant_id = ? AND consumed_at IS NULL AND expires_at > ?`,
+			now, tenantID, now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE mcp_oauth_grants
+			SET revoked_at = COALESCE(revoked_at, ?), updated_at = ?
+			WHERE tenant_id = ? AND revoked_at IS NULL`,
+			now, now, tenantID); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `UPDATE tenant_api_keys
 			SET status = ?, revoked_at = COALESCE(revoked_at, ?), updated_at = ?
 			WHERE tenant_id = ? AND status = ?`,
@@ -3968,6 +3985,9 @@ func (s *Store) RevokeAPIKey(ctx context.Context, tenantID, apiKeyID string) (er
 		if !updated {
 			return nil
 		}
+		if _, err := revokeDerivedMCPOAuthByParentKeysTx(ctx, tx, tenantID, []string{apiKeyID}, now); err != nil {
+			return err
+		}
 		return insertTenantNotifyTx(ctx, tx, tenantID, TenantNotifyWorkAPIKeyCacheCleanup)
 	})
 	if err != nil {
@@ -3985,6 +4005,31 @@ func (s *Store) RevokeAPIKeysByIssuer(ctx context.Context, tenantID, provider, s
 	defer observeMeta(ctx, "revoke_api_keys_by_issuer", start, &err)
 	now := time.Now().UTC()
 	err = s.InTx(ctx, func(tx *sql.Tx) error {
+		rows, qErr := tx.QueryContext(ctx, `SELECT id FROM tenant_api_keys
+			WHERE tenant_id = ? AND issued_by_provider = ? AND issued_by_subject_key = ? AND status = ?
+				AND (? = '' OR id <> ?)
+			FOR UPDATE`,
+			tenantID, provider, subjectKey, APIKeyActive, exceptAPIKeyID, exceptAPIKeyID)
+		if qErr != nil {
+			return qErr
+		}
+		var revokedIDs []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			revokedIDs = append(revokedIDs, id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+		if len(revokedIDs) == 0 {
+			return nil
+		}
 		res, err := tx.ExecContext(ctx, `UPDATE tenant_api_keys
 			SET status = ?, revoked_at = COALESCE(revoked_at, ?), updated_at = ?
 			WHERE tenant_id = ? AND issued_by_provider = ? AND issued_by_subject_key = ? AND status = ?
@@ -3997,7 +4042,11 @@ func (s *Store) RevokeAPIKeysByIssuer(ctx context.Context, tenantID, provider, s
 		if err != nil {
 			return err
 		}
-		if n == 0 {
+		derivedRevoked, err := revokeDerivedMCPOAuthByParentKeysTx(ctx, tx, tenantID, revokedIDs, now)
+		if err != nil {
+			return err
+		}
+		if n == 0 && derivedRevoked == 0 {
 			return nil
 		}
 		return insertTenantNotifyTx(ctx, tx, tenantID, TenantNotifyWorkAPIKeyCacheCleanup)

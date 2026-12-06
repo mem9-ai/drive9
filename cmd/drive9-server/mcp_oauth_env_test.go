@@ -1,11 +1,19 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func makeUnsignedTestIDToken(t *testing.T, claims map[string]any) string {
 	t.Helper()
@@ -18,11 +26,11 @@ func makeUnsignedTestIDToken(t *testing.T, claims map[string]any) string {
 		base64.RawURLEncoding.EncodeToString(pay) + ".sig"
 }
 
-func TestVerifyDirectTLSOIDCIDToken(t *testing.T) {
+func TestVerifyDirectTLSOIDCIDTokenExactIssuerAndSub(t *testing.T) {
 	now := time.Unix(1800000000, 0)
 	tok := makeUnsignedTestIDToken(t, map[string]any{
-		"iss":   "https://idp.example.com/",
-		"sub":   "user-123",
+		"iss":   "https://idp.example.com",
+		"sub":   " alice ",
 		"aud":   []string{"other-client", "drive9-mcp-client"},
 		"azp":   "drive9-mcp-client",
 		"exp":   now.Add(5 * time.Minute).Unix(),
@@ -32,27 +40,38 @@ func TestVerifyDirectTLSOIDCIDToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid id_token rejected: %v", err)
 	}
-	if sub != "user-123" {
-		t.Fatalf("sub = %q, want user-123", sub)
+	if sub != " alice " {
+		t.Fatalf("sub = %q, want verbatim %q", sub, " alice ")
 	}
 
-	// Wrong nonce -> fail.
+	// Trailing-slash difference in issuer MUST fail per OIDC Core 1.0 §3.1.3.7 Rule 2.
+	if _, err := verifyDirectTLSOIDCIDToken(tok, "https://idp.example.com/", "drive9-mcp-client", "nonce-abc", now); err == nil {
+		t.Fatal("expected trailing-slash issuer mismatch rejection")
+	}
+	slashIssTok := makeUnsignedTestIDToken(t, map[string]any{
+		"iss":   "https://tenant.auth0.example/",
+		"sub":   "user-1",
+		"aud":   "drive9-mcp-client",
+		"exp":   now.Add(5 * time.Minute).Unix(),
+		"nonce": "nonce-abc",
+	})
+	if _, err := verifyDirectTLSOIDCIDToken(slashIssTok, "https://tenant.auth0.example", "drive9-mcp-client", "nonce-abc", now); err == nil {
+		t.Fatal("expected missing trailing-slash issuer mismatch rejection")
+	}
+	if gotSub, err := verifyDirectTLSOIDCIDToken(slashIssTok, "https://tenant.auth0.example/", "drive9-mcp-client", "nonce-abc", now); err != nil || gotSub != "user-1" {
+		t.Fatalf("exact trailing-slash issuer should pass, got sub=%q err=%v", gotSub, err)
+	}
+
+	// Wrong nonce, wrong audience, expired, missing azp, alg=none -> fail.
 	if _, err := verifyDirectTLSOIDCIDToken(tok, "https://idp.example.com", "drive9-mcp-client", "wrong-nonce", now); err == nil {
 		t.Fatal("expected nonce mismatch error")
 	}
-	// Wrong issuer -> fail.
-	if _, err := verifyDirectTLSOIDCIDToken(tok, "https://evil.example.com", "drive9-mcp-client", "nonce-abc", now); err == nil {
-		t.Fatal("expected issuer mismatch error")
-	}
-	// Wrong audience -> fail.
 	if _, err := verifyDirectTLSOIDCIDToken(tok, "https://idp.example.com", "wrong-aud", "nonce-abc", now); err == nil {
 		t.Fatal("expected audience mismatch error")
 	}
-	// Expired -> fail.
 	if _, err := verifyDirectTLSOIDCIDToken(tok, "https://idp.example.com", "drive9-mcp-client", "nonce-abc", now.Add(10*time.Minute)); err == nil {
 		t.Fatal("expected expiration error")
 	}
-	// Multi-aud without azp -> fail.
 	noAzpTok := makeUnsignedTestIDToken(t, map[string]any{
 		"iss":   "https://idp.example.com",
 		"sub":   "user-123",
@@ -63,7 +82,6 @@ func TestVerifyDirectTLSOIDCIDToken(t *testing.T) {
 	if _, err := verifyDirectTLSOIDCIDToken(noAzpTok, "https://idp.example.com", "drive9-mcp-client", "nonce-abc", now); err == nil {
 		t.Fatal("expected missing azp rejection on multi-audience id_token")
 	}
-	// alg: none -> fail.
 	noneHdr, _ := json.Marshal(map[string]string{"alg": "none", "typ": "JWT"})
 	pay, _ := json.Marshal(map[string]any{
 		"iss":   "https://idp.example.com",
@@ -78,12 +96,100 @@ func TestVerifyDirectTLSOIDCIDToken(t *testing.T) {
 	}
 }
 
-func TestMCPOAuthFromEnvValidation(t *testing.T) {
+func TestStandardOIDCClientRejectsRedirectsAndSubWhitespaceMismatch(t *testing.T) {
+	idTok := makeUnsignedTestIDToken(t, map[string]any{
+		"iss":   "https://idp.example.com",
+		"sub":   "alice",
+		"aud":   "cid",
+		"exp":   time.Now().Add(5 * time.Minute).Unix(),
+		"nonce": "n1",
+	})
+
+	// 1. 302 redirect from token endpoint must NOT be followed.
+	redirectCalls := 0
+	redirClient := newStandardOIDCClient(
+		"https://idp.example.com",
+		"https://idp.example.com/authorize",
+		"https://idp.example.com/token",
+		"https://idp.example.com/userinfo",
+		"cid", "csec", "https://mcp.drive9.example/oauth/oidc/callback",
+		roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			redirectCalls++
+			hdr := make(http.Header)
+			hdr.Set("Location", "http://evil.attacker.example/token")
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     hdr,
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    r,
+			}, nil
+		}),
+	)
+	if _, err := redirClient.ExchangeAndVerify(context.Background(), "code1", "n1"); err == nil {
+		t.Fatal("expected 302 token redirect to fail")
+	}
+	if redirectCalls != 1 {
+		t.Fatalf("redirectCalls = %d, want 1 (must not follow Location)", redirectCalls)
+	}
+
+	// 2. userinfo.sub = " alice" vs id_token.sub = "alice" MUST fail (no TrimSpace).
+	mismatchClient := newStandardOIDCClient(
+		"https://idp.example.com",
+		"https://idp.example.com/authorize",
+		"https://idp.example.com/token",
+		"https://idp.example.com/userinfo",
+		"cid", "csec", "https://mcp.drive9.example/oauth/oidc/callback",
+		roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/token" {
+				body, _ := json.Marshal(map[string]string{"access_token": "at-1", "id_token": idTok})
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body))), Request: r}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"sub":" alice","email":"a@example.com"}`)), Request: r}, nil
+		}),
+	)
+	if _, err := mismatchClient.ExchangeAndVerify(context.Background(), "code1", "n1"); err == nil {
+		t.Fatal("expected userinfo sub whitespace mismatch to fail")
+	}
+
+	// 3. Exact matching padded sub (" alice" in both id_token and userinfo) is preserved verbatim.
+	paddedIDTok := makeUnsignedTestIDToken(t, map[string]any{
+		"iss":   "https://idp.example.com",
+		"sub":   " alice",
+		"aud":   "cid",
+		"exp":   time.Now().Add(5 * time.Minute).Unix(),
+		"nonce": "n1",
+	})
+	exactClient := newStandardOIDCClient(
+		"https://idp.example.com",
+		"https://idp.example.com/authorize",
+		"https://idp.example.com/token",
+		"https://idp.example.com/userinfo",
+		"cid", "csec", "https://mcp.drive9.example/oauth/oidc/callback",
+		roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/token" {
+				body, _ := json.Marshal(map[string]string{"access_token": "at-1", "id_token": paddedIDTok})
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body))), Request: r}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"sub":" alice","email":"a@example.com"}`)), Request: r}, nil
+		}),
+	)
+	principal, err := exactClient.ExchangeAndVerify(context.Background(), "code1", "n1")
+	if err != nil {
+		t.Fatalf("exact padded sub failed: %v", err)
+	}
+	if principal.Subject != " alice" || principal.Issuer != "https://idp.example.com" {
+		t.Fatalf("principal = %+v, want verbatim Subject=%q", principal, " alice")
+	}
+}
+
+func TestMCPOAuthFromEnvValidationAndDefaults(t *testing.T) {
 	keys := []string{
 		"DRIVE9_MCP_OAUTH_ENABLED",
 		"DRIVE9_MCP_OAUTH_ISSUER",
 		"DRIVE9_MCP_OAUTH_TENANT_MODE",
 		"DRIVE9_MCP_OAUTH_LOGIN_MODE",
+		"DRIVE9_MCP_OAUTH_ALLOW_DCR",
+		"DRIVE9_MCP_OAUTH_STATIC_CLIENTS_JSON",
 		"DRIVE9_MCP_ALLOWED_ORIGINS",
 		"DRIVE9_MCP_OIDC_ISSUER",
 		"DRIVE9_MCP_OIDC_AUTH_URL",
@@ -109,6 +215,30 @@ func TestMCPOAuthFromEnvValidation(t *testing.T) {
 	if !cfg.Enabled || cfg.Issuer != "https://mcp.drive9.example" || len(cfg.AllowedOrigins) != 2 {
 		t.Fatalf("unexpected cfg: %+v", cfg)
 	}
+	if cfg.AllowDynamicClientRegistration {
+		t.Fatal("AllowDynamicClientRegistration must default to false when DRIVE9_MCP_OAUTH_ALLOW_DCR is unset")
+	}
+
+	// Misspelled tenant mode ("byo-only") must fail closed at startup.
+	setEnv(t, "DRIVE9_MCP_OAUTH_TENANT_MODE", "byo-only")
+	if _, err := mcpOAuthFromEnv("https://api.drive9.example"); err == nil {
+		t.Fatal("expected misspelled DRIVE9_MCP_OAUTH_TENANT_MODE to fail closed")
+	}
+	setEnv(t, "DRIVE9_MCP_OAUTH_TENANT_MODE", "byo_only")
+
+	// Trailing-slash allowed origin must fail closed at startup.
+	setEnv(t, "DRIVE9_MCP_ALLOWED_ORIGINS", "https://claude.ai/")
+	if _, err := mcpOAuthFromEnv("https://api.drive9.example"); err == nil {
+		t.Fatal("expected trailing-slash DRIVE9_MCP_ALLOWED_ORIGINS to fail closed")
+	}
+	setEnv(t, "DRIVE9_MCP_ALLOWED_ORIGINS", "https://claude.ai")
+
+	// Invalid static client (public method "none" with non-empty secret) fails closed.
+	setEnv(t, "DRIVE9_MCP_OAUTH_STATIC_CLIENTS_JSON", `[{"ClientID":"c1","ClientSecret":"sec","TokenEndpointAuthMethod":"none","RedirectURIs":["https://claude.ai/cb"]}]`)
+	if _, err := mcpOAuthFromEnv("https://api.drive9.example"); err == nil {
+		t.Fatal("expected inconsistent static client auth method to fail closed")
+	}
+	unsetEnv(t, []string{"DRIVE9_MCP_OAUTH_STATIC_CLIENTS_JSON"})
 
 	// Incomplete OIDC env fails closed.
 	setEnv(t, "DRIVE9_MCP_OIDC_ISSUER", "https://idp.example.com")
@@ -116,13 +246,24 @@ func TestMCPOAuthFromEnvValidation(t *testing.T) {
 		t.Fatal("expected incomplete OIDC env error")
 	}
 
-	// Non-HTTPS OIDC URL fails closed.
-	setEnv(t, "DRIVE9_MCP_OIDC_AUTH_URL", "http://idp.example.com/authorize")
-	setEnv(t, "DRIVE9_MCP_OIDC_TOKEN_URL", "https://idp.example.com/token")
+	// Non-HTTPS, userinfo, fragment, or query-bearing issuer OIDC URLs fail closed.
+	setEnv(t, "DRIVE9_MCP_OIDC_AUTH_URL", "https://idp.example.com/authorize")
+	setEnv(t, "DRIVE9_MCP_OIDC_TOKEN_URL", "https://user:pass@idp.example.com/token")
 	setEnv(t, "DRIVE9_MCP_OIDC_USERINFO_URL", "https://idp.example.com/userinfo")
 	setEnv(t, "DRIVE9_MCP_OIDC_CLIENT_ID", "cid")
 	setEnv(t, "DRIVE9_MCP_OIDC_CLIENT_SECRET", "csec")
 	if _, err := mcpOAuthFromEnv("https://mcp.drive9.example"); err == nil {
-		t.Fatal("expected HTTP OIDC endpoint rejection")
+		t.Fatal("expected OIDC URL with userinfo to fail closed")
+	}
+
+	setEnv(t, "DRIVE9_MCP_OIDC_TOKEN_URL", "https://idp.example.com/token#frag")
+	if _, err := mcpOAuthFromEnv("https://mcp.drive9.example"); err == nil {
+		t.Fatal("expected OIDC URL with fragment to fail closed")
+	}
+
+	setEnv(t, "DRIVE9_MCP_OIDC_TOKEN_URL", "https://idp.example.com/token")
+	setEnv(t, "DRIVE9_MCP_OIDC_ISSUER", "https://idp.example.com?foo=bar")
+	if _, err := mcpOAuthFromEnv("https://mcp.drive9.example"); err == nil {
+		t.Fatal("expected OIDC issuer with query string to fail closed")
 	}
 }

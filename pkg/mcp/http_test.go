@@ -156,6 +156,8 @@ func TestHTTPHandlerSecurityGuardsAndConcurrency(t *testing.T) {
 	for _, origins := range [][]string{
 		{"https://evil.example"},
 		{"null"},
+		{"https://claude.ai/"},
+		{" https://claude.ai"},
 		{"https://claude.ai", "https://evil.example"},
 		{"https://user@claude.ai"},
 	} {

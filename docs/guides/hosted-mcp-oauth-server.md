@@ -24,8 +24,10 @@
 | `DRIVE9_MCP_OAUTH_ISSUER` | `DRIVE9_PUBLIC_URL` | Canonical HTTPS issuer origin (no path, query, or fragment) |
 | `DRIVE9_MCP_OAUTH_TENANT_MODE` | `hybrid` | `hybrid` (connect existing filesystem key + OIDC managed workspace), `byo_only` (existing filesystem key only), or `managed_pool` (OIDC per-user managed workspace only) |
 | `DRIVE9_MCP_OAUTH_LOGIN_MODE` | `oidc_and_key` | `oidc_and_key`, `apikey_only`, or `tidb_oidc` |
-| `DRIVE9_MCP_OAUTH_ALLOW_DCR` | `true` | Enables `POST /oauth/register` Dynamic Client Registration |
-| `DRIVE9_MCP_OAUTH_STATIC_CLIENTS_JSON` | — | Optional JSON array of pre-registered clients (`[{"ClientID":"...","ClientName":"...","RedirectURIs":["https://..."]}]`) |
+| `DRIVE9_MCP_OAUTH_ALLOW_DCR` | `false` | Opt-in enablement for `POST /oauth/register` Dynamic Client Registration |
+| `DRIVE9_MCP_OAUTH_MAX_DCR_CLIENTS` | `1000` | Maximum dynamically registered OAuth clients retained in `mcp_oauth_clients` |
+| `DRIVE9_MCP_OAUTH_DCR_PER_IP_PER_MINUTE` | `10` | Per-IP rate ceiling on `POST /oauth/register` |
+| `DRIVE9_MCP_OAUTH_STATIC_CLIENTS_JSON` | — | Optional JSON array of pre-registered clients (`[{"ClientID":"...","ClientName":"...","ClientSecret":"...","TokenEndpointAuthMethod":"client_secret_basic","RedirectURIs":["https://..."]}]`) |
 | `DRIVE9_MCP_ALLOWED_ORIGINS` | — | Comma-separated browser `Origin` allowlist for `/mcp` (e.g. `https://chatgpt.com,https://claude.ai`) |
 | `DRIVE9_MCP_MAX_CONCURRENT_REQUESTS` | `64` | Per-pod concurrency ceiling for simultaneous in-flight `/mcp` HTTP requests |
 | `DRIVE9_MCP_OIDC_ISSUER`, `DRIVE9_MCP_OIDC_AUTH_URL`, `DRIVE9_MCP_OIDC_TOKEN_URL`, `DRIVE9_MCP_OIDC_USERINFO_URL`, `DRIVE9_MCP_OIDC_CLIENT_ID`, `DRIVE9_MCP_OIDC_CLIENT_SECRET` | — | Optional HTTPS upstream OpenID Connect provider settings |
@@ -34,4 +36,5 @@
 
 - **Same security perimeter as `drive9 mcp`**: Only the 10 filesystem and search tools (`drive9_ls`, `drive9_stat`, `drive9_read`, `drive9_write`, `drive9_append`, `drive9_mkdir`, `drive9_mv`, `drive9_rm`, `drive9_grep`, `drive9_find`) are exposed. Delegated vault tokens (`vt_` / `vault_`), vault secret endpoints, and admin APIs are unreachable.
 - **Native `fs_scoped` enforcement & cluster-wide revocation**: Every OAuth `access_token` is persisted as a real `fs_scoped` `tenant_api_keys` credential (`issued_by_provider = "mcp_oauth"`), inheriting tenant storage quotas, path-prefix authorization (`pkg/server/fs_authorization.go`), and cross-pod outbox cache invalidation (`TenantNotifyWorkAPIKeyCacheCleanup`) immediately upon refresh rotation, replay detection, or `POST /oauth/revoke`.
-- **Privilege-escalation protection**: Authorizing with an existing `fs_scoped` API key enforces that the requested workspace prefix and read/write operations are a subset of the presented key's permissions.
+- **Privilege-escalation & lifetime-extension protection**: OAuth-minted access tokens cannot authorize nested OAuth grants. Authorizing with an existing `fs_scoped` or expiring API key enforces that the requested workspace prefix and read/write operations are a subset of the source key's permissions, caps derived `access_token` and `refresh_token` lifetimes to the source key's expiration, and cascades source-key revocation immediately to all derived OAuth codes, grants, and access tokens.
+- **Idempotent OIDC workspace provisioning**: Managed OIDC workspace creation reserves `tenant_external_bindings` before cluster provisioning and repairs or resumes any interrupted `provisioning` tenant on retry so transient failures or process restarts never allocate duplicate workspaces.

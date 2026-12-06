@@ -5468,6 +5468,7 @@ type apiKeyIssueSource struct {
 }
 
 type provisionTenantOptions struct {
+	TenantID              string
 	KeyName               string
 	TokenVersion          int
 	APIKeySource          apiKeyIssueSource
@@ -5779,7 +5780,10 @@ func (s *Server) provisionTenant(ctx context.Context, opts provisionTenantOption
 			opts.Quota = normalizedQuota
 		}
 	}
-	tenantID := token.NewID()
+	tenantID := strings.TrimSpace(opts.TenantID)
+	if tenantID == "" {
+		tenantID = token.NewID()
+	}
 	provisionStarted := time.Now()
 	logger.Info(ctx, "server_event", eventFields(ctx, "provision_requested", "tenant_id", tenantID, "provider", provider)...)
 	setRequestMetricTenant(ctx, tenantID, "", provider, "", tenantRequestClass{surface: "provision", action: "post"})

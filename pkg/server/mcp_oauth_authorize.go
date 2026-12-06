@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/meta"
+	"github.com/mem9-ai/drive9/pkg/tenant"
 	"github.com/mem9-ai/drive9/pkg/tenant/token"
 )
 
@@ -331,8 +332,9 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 
 	authSource := r.PostForm.Get("auth_source")
 	var (
-		tenantID   string
-		subjectKey string
+		tenantID     string
+		subjectKey   string
+		maxExpiresAt *time.Time
 	)
 
 	switch authSource {
@@ -342,9 +344,9 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 			return
 		}
 		rawKey := strings.TrimSpace(r.PostForm.Get("api_key"))
-		parentScope, authErr := s.verifySubmittedAPIKeyForOAuth(r.Context(), rawKey)
+		parentScope, parentExp, authErr := s.verifySubmittedAPIKeyForOAuth(r.Context(), rawKey)
 		if authErr != nil {
-			writeOAuthError(w, http.StatusUnauthorized, "access_denied", "invalid or inactive API key")
+			writeOAuthError(w, http.StatusUnauthorized, "access_denied", "invalid, inactive, or non-delegable API key")
 			return
 		}
 		// Prevent privilege escalation: a scoped API key cannot mint an OAuth
@@ -358,7 +360,8 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 			}
 		}
 		tenantID = parentScope.TenantID
-		subjectKey = "apikey:" + parentScope.APIKeyID
+		subjectKey = meta.MCPOAuthAPIKeySubjectPrefix + parentScope.APIKeyID
+		maxExpiresAt = parentExp
 
 	case "oidc_managed":
 		if s.mcpOAuth.oidc == nil || s.mcpOAuth.tenantMode == MCPOAuthTenantModeBYOOnly || s.mcpOAuth.loginMode == MCPOAuthLoginModeAPIKeyOnly {
@@ -411,6 +414,7 @@ func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request
 		CodeChallenge: consent.CodeChallenge,
 		Resource:      consent.Resource,
 		FamilyID:      token.NewID(),
+		MaxExpiresAt:  maxExpiresAt,
 		ExpiresAt:     now.Add(s.mcpOAuth.codeTTL),
 		CreatedAt:     now,
 	}
@@ -505,7 +509,8 @@ func (s *Server) handleMCPOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	principal, err := s.mcpOAuth.oidc.ExchangeAndVerify(r.Context(), code, st.Nonce)
-	if err != nil || principal == nil || strings.TrimSpace(principal.Issuer) == "" || strings.TrimSpace(principal.Subject) == "" {
+	if err != nil || principal == nil || principal.Issuer == "" || principal.Subject == "" ||
+		hasASCIIControl(principal.Issuer) || hasASCIIControl(principal.Subject) {
 		writeOAuthError(w, http.StatusBadGateway, "access_denied", "OIDC authentication failed")
 		return
 	}
@@ -517,9 +522,11 @@ func (s *Server) handleMCPOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	if display == "" {
 		display = principal.Subject
 	}
+	// Preserve principal.Issuer and principal.Subject verbatim without TrimSpace
+	// so distinct OIDC opaque identifiers never collide.
 	sess := mcpOIDCSessionState{
-		Issuer:      strings.TrimSpace(principal.Issuer),
-		Subject:     strings.TrimSpace(principal.Subject),
+		Issuer:      principal.Issuer,
+		Subject:     principal.Subject,
 		Display:     display,
 		ExpiresUnix: time.Now().Add(mcpOIDCSessionTTL).Unix(),
 	}
@@ -568,31 +575,54 @@ func (s *Server) redirectOAuthAuthorizeError(w http.ResponseWriter, r *http.Requ
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
-func (s *Server) verifySubmittedAPIKeyForOAuth(ctx context.Context, rawKey string) (*TenantScope, error) {
+func hasASCIIControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) verifySubmittedAPIKeyForOAuth(ctx context.Context, rawKey string) (*TenantScope, *time.Time, error) {
 	if rawKey == "" {
-		return nil, errors.New("empty api key")
+		return nil, nil, errors.New("empty api key")
 	}
 	hash := token.HashToken(rawKey)
 	resolved, err := s.meta.ResolveByAPIKeyHash(ctx, hash)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if subtle.ConstantTimeCompare([]byte(hash), []byte(resolved.APIKey.JWTHash)) != 1 {
-		return nil, errors.New("hash mismatch")
+		return nil, nil, errors.New("hash mismatch")
 	}
 	if resolved.APIKey.Status != meta.APIKeyActive {
-		return nil, errors.New("inactive api key")
+		return nil, nil, errors.New("inactive api key")
+	}
+	// Critical boundary: an OAuth-minted access token must never be re-submitted
+	// to /oauth/authorize to mint an independent refresh-token grant family that
+	// survives revocation or outlives the original OAuth grant.
+	if resolved.APIKey.IssuedByProvider == meta.MCPOAuthIssuerProvider {
+		return nil, nil, errors.New("oauth access token cannot authorize new grants")
 	}
 	plain, err := poolDecryptToken(ctx, s.pool, resolved.APIKey.JWTCiphertext)
 	if err != nil || subtle.ConstantTimeCompare([]byte(rawKey), plain) != 1 {
-		return nil, errors.New("ciphertext mismatch")
+		return nil, nil, errors.New("ciphertext mismatch")
 	}
 	claims, err := token.ParseAndVerifyToken(s.tokenSecret, rawKey)
 	if err != nil || claims.TenantID != resolved.Tenant.ID || claims.TokenVersion != resolved.APIKey.TokenVersion {
-		return nil, errors.New("invalid token claims")
+		return nil, nil, errors.New("invalid token claims")
 	}
 	if resolved.Tenant.Status != meta.TenantActive {
-		return nil, errors.New("tenant is not active")
+		return nil, nil, errors.New("tenant is not active")
+	}
+	var parentExpires *time.Time
+	if claims.ExpiresAt > 0 {
+		exp := time.Unix(claims.ExpiresAt, 0).UTC()
+		if exp.Unix() <= time.Now().UTC().Unix() {
+			return nil, nil, errors.New("api key is expired")
+		}
+		parentExpires = &exp
 	}
 
 	scopeKind := resolved.APIKey.ScopeKind
@@ -606,21 +636,21 @@ func (s *Server) verifySubmittedAPIKeyForOAuth(ctx context.Context, rawKey strin
 	}
 	switch scopeKind {
 	case meta.APIKeyScopeKindOwner:
-		return out, nil
+		return out, parentExpires, nil
 	case meta.APIKeyScopeKindFS:
 		rows, err := s.meta.ListAPIKeyFSScopes(ctx, resolved.Tenant.ID, resolved.APIKey.ID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		scopes, err := fsScopesFromMeta(rows)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out.IsScoped = true
 		out.FSScopes = scopes
-		return out, nil
+		return out, parentExpires, nil
 	default:
-		return nil, errors.New("unsupported scope kind")
+		return nil, nil, errors.New("unsupported scope kind")
 	}
 }
 
@@ -645,6 +675,35 @@ func (s *Server) provisionOrReuseMCPOIDCTenant(ctx context.Context, sess mcpOIDC
 
 	err = s.meta.WithExternalBindingLock(ctx, mcpOIDCExternalProvider, subjectKey, func(lockCtx context.Context) error {
 		binding, getErr := s.meta.GetExternalBinding(lockCtx, mcpOIDCExternalProvider, subjectKey)
+		if errors.Is(getErr, meta.ErrNotFound) {
+			// Crash-recovery path: if a prior run provisioned the tenant and owner
+			// API key (tagged with APIKeySource) before external_bindings was
+			// persisted, repair the binding and reuse that tenant instead of
+			// provisioning a duplicate workspace.
+			orphanTenantID, findErr := s.meta.FindTenantByIssuedKeySource(lockCtx, mcpOIDCExternalProvider, subjectKey)
+			if findErr != nil && !errors.Is(findErr, meta.ErrNotFound) {
+				return findErr
+			}
+			if findErr == nil && orphanTenantID != "" {
+				now := time.Now().UTC()
+				repaired := &meta.ExternalBinding{
+					Provider:     mcpOIDCExternalProvider,
+					SubjectKey:   subjectKey,
+					TenantID:     orphanTenantID,
+					MetadataJSON: metadata,
+					CreatedAt:    now,
+					UpdatedAt:    now,
+				}
+				if insErr := s.meta.InsertExternalBinding(lockCtx, repaired); insErr != nil {
+					return insErr
+				}
+				binding = repaired
+				getErr = nil
+			}
+		}
+
+		reservedTenantID := ""
+		alreadyBound := false
 		if getErr == nil {
 			t, tErr := s.meta.GetTenant(lockCtx, binding.TenantID)
 			if tErr == nil {
@@ -652,19 +711,45 @@ func (s *Server) provisionOrReuseMCPOIDCTenant(ctx context.Context, sess mcpOIDC
 				case meta.TenantActive:
 					tenantID = t.ID
 					return nil
-				case meta.TenantPending, meta.TenantProvisioning:
+				case meta.TenantProvisioning:
+					if t.DBHost != "" && len(t.DBPasswordCipher) > 0 {
+						s.startTenantSchemaInitResume(lockCtx, *t)
+					}
 					if waitedID, ready := s.waitTenantReady(lockCtx, t.ID, 8*time.Second); ready {
 						tenantID = waitedID
 						return nil
 					}
 					return fmt.Errorf("tenant %s still provisioning", t.ID)
+				case meta.TenantPending:
+					if waitedID, ready := s.waitTenantReady(lockCtx, t.ID, time.Second); ready {
+						tenantID = waitedID
+						return nil
+					}
+					s.cleanupProvisionedClusterAfterProvisionFailure(lockCtx, t.ID, t.Provider, &tenant.ClusterInfo{
+						ClusterID:      t.ClusterID,
+						BranchID:       t.BranchID,
+						Host:           t.DBHost,
+						Port:           t.DBPort,
+						Username:       t.DBUser,
+						DBName:         t.DBName,
+						ClaimURL:       t.ClaimURL,
+						ClaimExpiresAt: t.ClaimExpiresAt,
+					}, nil, "interrupted_mcp_oidc_pending")
+					if delErr := s.meta.DeleteExternalBinding(lockCtx, mcpOIDCExternalProvider, subjectKey); delErr != nil && !errors.Is(delErr, meta.ErrNotFound) {
+						return delErr
+					}
 				case meta.TenantFailed, meta.TenantDeleted:
-					_ = s.meta.DeleteExternalBinding(lockCtx, mcpOIDCExternalProvider, subjectKey)
+					if delErr := s.meta.DeleteExternalBinding(lockCtx, mcpOIDCExternalProvider, subjectKey); delErr != nil && !errors.Is(delErr, meta.ErrNotFound) {
+						return delErr
+					}
 				default:
 					return newProvisionTenantError(http.StatusForbidden, "bound workspace is unavailable", nil)
 				}
 			} else if errors.Is(tErr, meta.ErrNotFound) {
-				_ = s.meta.DeleteExternalBinding(lockCtx, mcpOIDCExternalProvider, subjectKey)
+				// Write-ahead reservation exists and InsertTenant never ran before
+				// the prior process exited; reuse the reserved tenant_id directly.
+				reservedTenantID = binding.TenantID
+				alreadyBound = true
 			} else {
 				return tErr
 			}
@@ -672,25 +757,36 @@ func (s *Server) provisionOrReuseMCPOIDCTenant(ctx context.Context, sess mcpOIDC
 			return getErr
 		}
 
+		// Write-ahead external_binding reservation BEFORE provisionTenant so a
+		// process exit at any point after cluster creation remains durably bound
+		// to this exact tenant_id on retry.
+		if !alreadyBound {
+			reservedTenantID = token.NewID()
+			now := time.Now().UTC()
+			if insErr := s.meta.InsertExternalBinding(lockCtx, &meta.ExternalBinding{
+				Provider:     mcpOIDCExternalProvider,
+				SubjectKey:   subjectKey,
+				TenantID:     reservedTenantID,
+				MetadataJSON: metadata,
+				CreatedAt:    now,
+				UpdatedAt:    now,
+			}); insErr != nil {
+				return insErr
+			}
+		}
+
 		res, provErr := s.provisionTenant(lockCtx, provisionTenantOptions{
+			TenantID:     reservedTenantID,
 			KeyName:      "mcp-oidc",
 			TokenVersion: 1,
 			APIKeySource: source,
 		})
 		if provErr != nil {
+			if tCheck, gErr := s.meta.GetTenant(context.Background(), reservedTenantID); errors.Is(gErr, meta.ErrNotFound) ||
+				(gErr == nil && (tCheck.Status == meta.TenantFailed || tCheck.Status == meta.TenantDeleted)) {
+				_ = s.meta.DeleteExternalBinding(context.Background(), mcpOIDCExternalProvider, subjectKey)
+			}
 			return provErr
-		}
-		now := time.Now().UTC()
-		if insErr := s.meta.InsertExternalBinding(lockCtx, &meta.ExternalBinding{
-			Provider:     mcpOIDCExternalProvider,
-			SubjectKey:   subjectKey,
-			TenantID:     res.TenantID,
-			MetadataJSON: metadata,
-			CreatedAt:    now,
-			UpdatedAt:    now,
-		}); insErr != nil {
-			_ = s.meta.UpdateTenantStatus(context.Background(), res.TenantID, meta.TenantDeleted)
-			return insErr
 		}
 		s.startProvisionedTenantSchemaInit(lockCtx, res)
 		if res.Status == meta.TenantActive {

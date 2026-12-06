@@ -2,10 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,10 +10,11 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mem9-ai/drive9/pkg/meta"
-	"github.com/mem9-ai/drive9/pkg/tenant/token"
 )
 
 // MCPOAuthTenantMode controls how web OAuth authorizations bind or provision tenants.
@@ -43,9 +40,14 @@ const (
 	defaultMCPOAuthRefreshTTL = 30 * 24 * time.Hour
 	defaultMCPOAuthCodeTTL    = 2 * time.Minute
 	defaultMCPHTTPConcurrency = 64
+	defaultMaxDCRClients      = 1000
+	defaultDCRPerIPPerMinute  = 10
+	maxDCRTrackedIPs          = 4096
 	maxOAuthFormBodyBytes     = 64 * 1024
 	maxDCRBodyBytes           = 64 * 1024
 	maxDCRRedirectURIs        = 16
+	maxDCRClientNameRunes     = 128
+	maxDCRClientNameBytes     = 255
 	mcpOIDCExternalProvider   = "mcp_oidc"
 )
 
@@ -65,10 +67,11 @@ type MCPOIDCClient interface {
 
 // MCPOAuthStaticClient pre-registers a known OAuth 2.1 client without DB writes.
 type MCPOAuthStaticClient struct {
-	ClientID     string
-	ClientSecret string
-	ClientName   string
-	RedirectURIs []string
+	ClientID                string   `json:"ClientID"`
+	ClientSecret            string   `json:"ClientSecret,omitempty"`
+	ClientName              string   `json:"ClientName,omitempty"`
+	TokenEndpointAuthMethod string   `json:"TokenEndpointAuthMethod,omitempty"`
+	RedirectURIs            []string `json:"RedirectURIs"`
 }
 
 // MCPOAuthConfig configures hosted Streamable HTTP MCP and OAuth 2.1 endpoints on Server.
@@ -79,6 +82,8 @@ type MCPOAuthConfig struct {
 	TenantMode                     MCPOAuthTenantMode
 	LoginMode                      MCPOAuthLoginMode
 	AllowDynamicClientRegistration bool
+	MaxDynamicClients              int
+	DCRPerIPPerMinute              int
 	StaticClients                  []MCPOAuthStaticClient
 	AllowedOrigins                 []string
 	OIDC                           MCPOIDCClient
@@ -95,11 +100,175 @@ type mcpOAuthRuntime struct {
 	tenantMode        MCPOAuthTenantMode
 	loginMode         MCPOAuthLoginMode
 	allowDCR          bool
+	maxDCRClients     int
+	dcrLimiter        *mcpIPRateLimiter
 	staticClients     map[string]meta.MCPOAuthClient
 	oidc              MCPOIDCClient
 	accessTTL         time.Duration
 	refreshTTL        time.Duration
 	codeTTL           time.Duration
+}
+
+type mcpIPRateLimiter struct {
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	buckets map[string]mcpIPBucket
+}
+
+type mcpIPBucket struct {
+	windowStart time.Time
+	count       int
+}
+
+func newMCPIPRateLimiter(perMinute int) *mcpIPRateLimiter {
+	if perMinute <= 0 {
+		perMinute = defaultDCRPerIPPerMinute
+	}
+	return &mcpIPRateLimiter{
+		limit:   perMinute,
+		window:  time.Minute,
+		buckets: make(map[string]mcpIPBucket),
+	}
+}
+
+func (l *mcpIPRateLimiter) allow(ip string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, ok := l.buckets[ip]
+	if !ok || now.Sub(b.windowStart) >= l.window {
+		if !ok && len(l.buckets) >= maxDCRTrackedIPs {
+			for k, existing := range l.buckets {
+				if now.Sub(existing.windowStart) >= l.window {
+					delete(l.buckets, k)
+				}
+			}
+			if len(l.buckets) >= maxDCRTrackedIPs {
+				return false
+			}
+		}
+		l.buckets[ip] = mcpIPBucket{windowStart: now, count: 1}
+		return true
+	}
+	if b.count >= l.limit {
+		return false
+	}
+	b.count++
+	l.buckets[ip] = b
+	return true
+}
+
+// ValidateMCPOAuthConfig fails closed on any unrecognized mode, malformed
+// origin, invalid issuer, or inconsistent static OAuth client definition.
+func ValidateMCPOAuthConfig(cfg MCPOAuthConfig, publicURL string) error {
+	if _, err := resolveMCPOAuthTenantMode(cfg.TenantMode); err != nil {
+		return err
+	}
+	if _, err := resolveMCPOAuthLoginMode(cfg.LoginMode); err != nil {
+		return err
+	}
+	for _, raw := range cfg.AllowedOrigins {
+		if _, err := normalizeOriginURL(raw); err != nil {
+			return fmt.Errorf("invalid MCP allowed origin %q: %w", raw, err)
+		}
+	}
+	if cfg.MaxDynamicClients < 0 {
+		return fmt.Errorf("MaxDynamicClients must be >= 0")
+	}
+	if cfg.DCRPerIPPerMinute < 0 {
+		return fmt.Errorf("DCRPerIPPerMinute must be >= 0")
+	}
+	for i, sc := range cfg.StaticClients {
+		if _, err := normalizeStaticOAuthClient(sc); err != nil {
+			return fmt.Errorf("invalid static OAuth client[%d]: %w", i, err)
+		}
+	}
+	if !cfg.Enabled {
+		return nil
+	}
+	rawIssuer := strings.TrimSpace(cfg.Issuer)
+	if rawIssuer == "" {
+		rawIssuer = strings.TrimRight(strings.TrimSpace(publicURL), "/")
+	}
+	if _, err := validateMCPIssuerOrigin(rawIssuer, cfg.AllowInsecureHTTP); err != nil {
+		return fmt.Errorf("invalid MCP OAuth issuer %q: %w", rawIssuer, err)
+	}
+	return nil
+}
+
+func resolveMCPOAuthTenantMode(raw MCPOAuthTenantMode) (MCPOAuthTenantMode, error) {
+	switch raw {
+	case "", MCPOAuthTenantModeHybrid:
+		return MCPOAuthTenantModeHybrid, nil
+	case MCPOAuthTenantModeBYOOnly, MCPOAuthTenantModeManagedPool:
+		return raw, nil
+	default:
+		return "", fmt.Errorf("unsupported MCP OAuth tenant mode %q", raw)
+	}
+}
+
+func resolveMCPOAuthLoginMode(raw MCPOAuthLoginMode) (MCPOAuthLoginMode, error) {
+	switch raw {
+	case "", MCPOAuthLoginModeOIDCAndKey:
+		return MCPOAuthLoginModeOIDCAndKey, nil
+	case MCPOAuthLoginModeAPIKeyOnly, MCPOAuthLoginModeTIDBOIDC:
+		return raw, nil
+	default:
+		return "", fmt.Errorf("unsupported MCP OAuth login mode %q", raw)
+	}
+}
+
+func normalizeStaticOAuthClient(sc MCPOAuthStaticClient) (meta.MCPOAuthClient, error) {
+	cid := strings.TrimSpace(sc.ClientID)
+	if cid == "" || len(cid) > 128 || cid != sc.ClientID {
+		return meta.MCPOAuthClient{}, fmt.Errorf("client_id must be 1..128 trimmed characters")
+	}
+	if len(sc.RedirectURIs) == 0 || len(sc.RedirectURIs) > maxDCRRedirectURIs {
+		return meta.MCPOAuthClient{}, fmt.Errorf("client %q requires 1..%d redirect_uris", cid, maxDCRRedirectURIs)
+	}
+	validURIs := make([]string, 0, len(sc.RedirectURIs))
+	for _, u := range sc.RedirectURIs {
+		clean, err := validateMCPRedirectURI(u)
+		if err != nil {
+			return meta.MCPOAuthClient{}, fmt.Errorf("client %q redirect_uri %q: %w", cid, u, err)
+		}
+		validURIs = append(validURIs, clean)
+	}
+	name, err := validateOAuthClientName(sc.ClientName)
+	if err != nil {
+		return meta.MCPOAuthClient{}, fmt.Errorf("client %q client_name: %w", cid, err)
+	}
+	authMethod := strings.TrimSpace(sc.TokenEndpointAuthMethod)
+	if authMethod == "" {
+		if sc.ClientSecret != "" {
+			authMethod = "client_secret_basic"
+		} else {
+			authMethod = "none"
+		}
+	}
+	switch authMethod {
+	case "none":
+		if sc.ClientSecret != "" {
+			return meta.MCPOAuthClient{}, fmt.Errorf("client %q with auth method none must not set client_secret", cid)
+		}
+	case "client_secret_basic", "client_secret_post":
+		if sc.ClientSecret == "" {
+			return meta.MCPOAuthClient{}, fmt.Errorf("client %q with auth method %s requires client_secret", cid, authMethod)
+		}
+	default:
+		return meta.MCPOAuthClient{}, fmt.Errorf("client %q unsupported token_endpoint_auth_method %q", cid, authMethod)
+	}
+	secretHash := ""
+	if sc.ClientSecret != "" {
+		secretHash = meta.HashMCPOAuthValue(sc.ClientSecret)
+	}
+	return meta.MCPOAuthClient{
+		ClientID:                cid,
+		ClientName:              name,
+		ClientSecretHash:        secretHash,
+		TokenEndpointAuthMethod: authMethod,
+		RedirectURIs:            validURIs,
+	}, nil
 }
 
 func buildMCPOAuthRuntime(cfg MCPOAuthConfig, publicURL string) (*mcpOAuthRuntime, map[string]bool, chan struct{}) {
@@ -116,7 +285,16 @@ func buildMCPOAuthRuntime(cfg MCPOAuthConfig, publicURL string) (*mcpOAuthRuntim
 		}
 	}
 
-	rawIssuer := strings.TrimRight(strings.TrimSpace(cfg.Issuer), "/")
+	// Fail closed whenever ValidateMCPOAuthConfig detects an invalid mode,
+	// issuer, origin, or static client definition.
+	if err := ValidateMCPOAuthConfig(cfg, publicURL); err != nil {
+		return &mcpOAuthRuntime{enabled: false}, origins, sem
+	}
+
+	tenantMode, _ := resolveMCPOAuthTenantMode(cfg.TenantMode)
+	loginMode, _ := resolveMCPOAuthLoginMode(cfg.LoginMode)
+
+	rawIssuer := strings.TrimSpace(cfg.Issuer)
 	if rawIssuer == "" {
 		rawIssuer = strings.TrimRight(strings.TrimSpace(publicURL), "/")
 	}
@@ -126,22 +304,8 @@ func buildMCPOAuthRuntime(cfg MCPOAuthConfig, publicURL string) (*mcpOAuthRuntim
 		if normOrigin, err := normalizeOriginURL(normIssuer); err == nil {
 			origins[normOrigin] = true
 		}
-	} else if normPub, err := normalizeOriginURL(publicURL); err == nil {
+	} else if normPub, err := normalizeOriginURL(strings.TrimRight(strings.TrimSpace(publicURL), "/")); err == nil {
 		origins[normPub] = true
-	}
-
-	tenantMode := cfg.TenantMode
-	switch tenantMode {
-	case MCPOAuthTenantModeHybrid, MCPOAuthTenantModeBYOOnly, MCPOAuthTenantModeManagedPool:
-	default:
-		tenantMode = MCPOAuthTenantModeHybrid
-	}
-
-	loginMode := cfg.LoginMode
-	switch loginMode {
-	case MCPOAuthLoginModeOIDCAndKey, MCPOAuthLoginModeAPIKeyOnly, MCPOAuthLoginModeTIDBOIDC:
-	default:
-		loginMode = MCPOAuthLoginModeOIDCAndKey
 	}
 
 	accessTTL := cfg.AccessTokenTTL
@@ -156,34 +320,15 @@ func buildMCPOAuthRuntime(cfg MCPOAuthConfig, publicURL string) (*mcpOAuthRuntim
 	if codeTTL <= 0 {
 		codeTTL = defaultMCPOAuthCodeTTL
 	}
+	maxDCR := cfg.MaxDynamicClients
+	if maxDCR <= 0 {
+		maxDCR = defaultMaxDCRClients
+	}
 
 	staticMap := make(map[string]meta.MCPOAuthClient, len(cfg.StaticClients))
 	for _, sc := range cfg.StaticClients {
-		cid := strings.TrimSpace(sc.ClientID)
-		if cid == "" || len(sc.RedirectURIs) == 0 {
-			continue
-		}
-		validURIs := make([]string, 0, len(sc.RedirectURIs))
-		for _, u := range sc.RedirectURIs {
-			if clean, err := validateMCPRedirectURI(u); err == nil {
-				validURIs = append(validURIs, clean)
-			}
-		}
-		if len(validURIs) == 0 {
-			continue
-		}
-		authMethod := "none"
-		secretHash := ""
-		if sc.ClientSecret != "" {
-			authMethod = "client_secret_post"
-			secretHash = meta.HashMCPOAuthValue(sc.ClientSecret)
-		}
-		staticMap[cid] = meta.MCPOAuthClient{
-			ClientID:                cid,
-			ClientName:              strings.TrimSpace(sc.ClientName),
-			ClientSecretHash:        secretHash,
-			TokenEndpointAuthMethod: authMethod,
-			RedirectURIs:            validURIs,
+		if rec, err := normalizeStaticOAuthClient(sc); err == nil {
+			staticMap[rec.ClientID] = rec
 		}
 	}
 
@@ -194,6 +339,8 @@ func buildMCPOAuthRuntime(cfg MCPOAuthConfig, publicURL string) (*mcpOAuthRuntim
 		tenantMode:        tenantMode,
 		loginMode:         loginMode,
 		allowDCR:          cfg.AllowDynamicClientRegistration,
+		maxDCRClients:     maxDCR,
+		dcrLimiter:        newMCPIPRateLimiter(cfg.DCRPerIPPerMinute),
 		staticClients:     staticMap,
 		oidc:              cfg.OIDC,
 		accessTTL:         accessTTL,
@@ -212,11 +359,11 @@ func (s *Server) mcpIssuerOrigin() string {
 
 func validateMCPIssuerOrigin(raw string, allowLoopbackHTTP bool) (string, error) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", fmt.Errorf("empty issuer")
+	if trimmed == "" || trimmed != raw || strings.HasSuffix(trimmed, "/") || strings.ContainsAny(trimmed, "?#") {
+		return "", fmt.Errorf("issuer must be a bare origin without trailing slash, path, query, or fragment")
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return "", fmt.Errorf("issuer must be a bare origin without path, query, fragment, or userinfo")
 	}
 	switch strings.ToLower(u.Scheme) {
@@ -252,6 +399,22 @@ func validateMCPRedirectURI(raw string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported redirect_uri scheme")
 	}
+}
+
+func validateOAuthClientName(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", fmt.Errorf("client_name must be valid UTF-8")
+	}
+	name := strings.TrimSpace(raw)
+	if len(name) > maxDCRClientNameBytes || utf8.RuneCountInString(name) > maxDCRClientNameRunes {
+		return "", fmt.Errorf("client_name exceeds %d characters", maxDCRClientNameRunes)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f || r == utf8.RuneError {
+			return "", fmt.Errorf("client_name must not contain control or replacement characters")
+		}
+	}
+	return name, nil
 }
 
 func isLoopbackHost(host string) bool {
@@ -347,6 +510,13 @@ func (s *Server) handleOAuthAuthorizationServer(w http.ResponseWriter, r *http.R
 	_ = json.NewEncoder(w).Encode(doc)
 }
 
+func clientRemoteIP(remoteAddr string) string {
+	if host, _, err := net.SplitHostPort(remoteAddr); err == nil && host != "" {
+		return host
+	}
+	return remoteAddr
+}
+
 // handleOAuthRegister implements RFC 7591 Dynamic Client Registration for MCP hosts.
 func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	setOAuthNoStoreHeaders(w)
@@ -362,10 +532,15 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusForbidden, "access_denied", "dynamic client registration is disabled")
 		return
 	}
+	now := time.Now().UTC()
+	if s.mcpOAuth.dcrLimiter != nil && !s.mcpOAuth.dcrLimiter.allow(clientRemoteIP(r.RemoteAddr), now) {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "dynamic client registration rate limit exceeded")
+		return
+	}
 
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxDCRBodyBytes+1))
-	if err != nil || len(rawBody) > maxDCRBodyBytes {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "invalid or oversized registration payload")
+	if err != nil || len(rawBody) > maxDCRBodyBytes || !utf8.Valid(rawBody) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "invalid, non-UTF-8, or oversized registration payload")
 		return
 	}
 	var req struct {
@@ -396,9 +571,10 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 			cleanURIs = append(cleanURIs, clean)
 		}
 	}
-	clientName := strings.TrimSpace(req.ClientName)
-	if len(clientName) > 200 {
-		clientName = clientName[:200]
+	clientName, err := validateOAuthClientName(req.ClientName)
+	if err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", err.Error())
+		return
 	}
 
 	authMethod := strings.TrimSpace(req.TokenEndpointAuthMethod)
@@ -437,7 +613,6 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		secretHash = meta.HashMCPOAuthValue(clientSecret)
 	}
 
-	now := time.Now().UTC()
 	rec := &meta.MCPOAuthClient{
 		ClientID:                clientID,
 		ClientName:              clientName,
@@ -447,7 +622,11 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:               now,
 		UpdatedAt:               now,
 	}
-	if err := s.meta.InsertMCPOAuthClient(r.Context(), rec); err != nil {
+	if err := s.meta.InsertMCPOAuthClient(r.Context(), rec, s.mcpOAuth.maxDCRClients); err != nil {
+		if errors.Is(err, meta.ErrMCPOAuthClientLimitReached) {
+			writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "maximum registered client capacity reached")
+			return
+		}
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to persist client registration")
 		return
 	}
@@ -468,389 +647,4 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(resp)
-}
-
-func (s *Server) lookupMCPOAuthClient(ctx context.Context, clientID string) (*meta.MCPOAuthClient, error) {
-	if strings.TrimSpace(clientID) == "" {
-		return nil, meta.ErrNotFound
-	}
-	if sc, ok := s.mcpOAuth.staticClients[clientID]; ok {
-		cp := sc
-		cp.RedirectURIs = append([]string(nil), sc.RedirectURIs...)
-		return &cp, nil
-	}
-	return s.meta.GetMCPOAuthClient(ctx, clientID)
-}
-
-func (s *Server) authenticateOAuthClientRequest(r *http.Request) (*meta.MCPOAuthClient, error) {
-	basicID, basicSecret, hasBasic := parseOAuthBasicCredentials(r)
-	formID := r.PostForm.Get("client_id")
-	formSecret := r.PostForm.Get("client_secret")
-
-	// RFC 6749 §2.3: reject requests attempting multiple client authentication mechanisms.
-	if hasBasic && (formSecret != "" || (formID != "" && formID != basicID)) {
-		return nil, fmt.Errorf("conflicting client authentication credentials")
-	}
-
-	clientID := formID
-	secret := formSecret
-	if hasBasic {
-		clientID = basicID
-		secret = basicSecret
-	}
-	client, err := s.lookupMCPOAuthClient(r.Context(), clientID)
-	if err != nil {
-		return nil, err
-	}
-
-	if client.TokenEndpointAuthMethod == "none" {
-		if hasBasic || secret != "" {
-			return nil, fmt.Errorf("public client must not present client_secret")
-		}
-		return client, nil
-	}
-	if client.TokenEndpointAuthMethod == "client_secret_basic" && !hasBasic {
-		return nil, fmt.Errorf("client_secret_basic required")
-	}
-	if client.TokenEndpointAuthMethod == "client_secret_post" && hasBasic {
-		return nil, fmt.Errorf("client_secret_post required")
-	}
-	if secret == "" || subtle.ConstantTimeCompare([]byte(meta.HashMCPOAuthValue(secret)), []byte(client.ClientSecretHash)) != 1 {
-		return nil, fmt.Errorf("invalid client_secret")
-	}
-	return client, nil
-}
-
-func parseOAuthBasicCredentials(r *http.Request) (clientID, clientSecret string, ok bool) {
-	auth := r.Header.Get("Authorization")
-	if auth == "" {
-		return "", "", false
-	}
-	const prefix = "Basic "
-	if len(auth) < len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
-		return "", "", false
-	}
-	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(auth[len(prefix):]))
-	if err != nil {
-		return "", "", false
-	}
-	rawID, rawSec, found := strings.Cut(string(decoded), ":")
-	if !found {
-		return "", "", false
-	}
-	// RFC 6749 §2.3.1: client_id and client_secret in Basic auth are application/x-www-form-urlencoded.
-	cid, err1 := url.QueryUnescape(rawID)
-	sec, err2 := url.QueryUnescape(rawSec)
-	if err1 != nil || err2 != nil {
-		return "", "", false
-	}
-	return cid, sec, true
-}
-
-func (s *Server) validateMCPResourceParam(rawResource string) (string, bool) {
-	trimmed := strings.TrimSpace(rawResource)
-	defaultRes := s.mcpOAuth.issuer + "/mcp"
-	if trimmed == "" {
-		return defaultRes, true
-	}
-	if trimmed == defaultRes || trimmed == s.mcpOAuth.issuer+"/v1/mcp" {
-		return trimmed, true
-	}
-	return "", false
-}
-
-// handleOAuthToken implements OAuth 2.1 POST /oauth/token (authorization_code + S256 PKCE & refresh_token rotation).
-func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
-	setOAuthNoStoreHeaders(w)
-	if !s.ensureMCPOAuthEnabled(w) {
-		return
-	}
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		errJSON(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthFormBodyBytes)
-	if err := r.ParseForm(); err != nil {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "malformed form body")
-		return
-	}
-
-	client, err := s.authenticateOAuthClientRequest(r)
-	if err != nil {
-		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "client authentication failed")
-		return
-	}
-
-	rawRes := r.PostForm.Get("resource")
-	if rawRes != "" {
-		if _, ok := s.validateMCPResourceParam(rawRes); !ok {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_target", "unsupported resource indicator")
-			return
-		}
-	}
-
-	now := time.Now().UTC()
-	grantType := r.PostForm.Get("grant_type")
-
-	switch grantType {
-	case "authorization_code":
-		code := r.PostForm.Get("code")
-		redirectURI := r.PostForm.Get("redirect_uri")
-		verifier := r.PostForm.Get("code_verifier")
-		if code == "" || redirectURI == "" || !isValidPKCEVerifier(verifier) {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "code, redirect_uri, and valid S256 code_verifier are required")
-			return
-		}
-
-		refreshToken, err := randomURLSafeToken(48)
-		if err != nil {
-			writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to generate refresh token")
-			return
-		}
-		var rawAccessToken string
-		grant, _, err := s.meta.ExchangeMCPOAuthCode(r.Context(), meta.ExchangeMCPOAuthCodeInput{
-			CodeHash:       meta.HashMCPOAuthValue(code),
-			ClientID:       client.ClientID,
-			RedirectURI:    redirectURI,
-			ExpectedS256:   pkceS256Challenge(verifier),
-			Resource:       rawRes,
-			RefreshHash:    meta.HashMCPOAuthValue(refreshToken),
-			RefreshExpires: now.Add(s.mcpOAuth.refreshTTL),
-			Now:            now,
-			MintAccessToken: func(codeRec meta.MCPOAuthCode) (*meta.APIKey, error) {
-				rawTok, keyRec, err := s.mintMCPOAuthAccessAPIKey(r.Context(), codeRec.TenantID, codeRec.FamilyID, codeRec.ClientID, codeRec.Scope, codeRec.RootPrefix, codeRec.FSOps, now)
-				if err != nil {
-					return nil, err
-				}
-				rawAccessToken = rawTok
-				return keyRec, nil
-			},
-		})
-		if err != nil {
-			if errors.Is(err, meta.ErrMCPOAuthInvalidGrant) || errors.Is(err, meta.ErrMCPOAuthCodeReplayed) {
-				writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "invalid, expired, or replayed authorization code")
-				return
-			}
-			writeOAuthError(w, http.StatusInternalServerError, "server_error", "token exchange failed")
-			return
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token":  rawAccessToken,
-			"token_type":    "Bearer",
-			"expires_in":    int64(s.mcpOAuth.accessTTL.Seconds()),
-			"refresh_token": refreshToken,
-			"scope":         grant.Scope,
-		})
-
-	case "refresh_token":
-		oldRefresh := r.PostForm.Get("refresh_token")
-		reqScope := strings.TrimSpace(r.PostForm.Get("scope"))
-		if oldRefresh == "" {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "refresh_token is required")
-			return
-		}
-
-		newRefresh, err := randomURLSafeToken(48)
-		if err != nil {
-			writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to generate refresh token")
-			return
-		}
-		var rawAccessToken string
-		grant, _, err := s.meta.RotateMCPOAuthRefresh(r.Context(), meta.RotateMCPOAuthRefreshInput{
-			OldRefreshHash:    meta.HashMCPOAuthValue(oldRefresh),
-			NewRefreshHash:    meta.HashMCPOAuthValue(newRefresh),
-			NewRefreshExpires: now.Add(s.mcpOAuth.refreshTTL),
-			ClientID:          client.ClientID,
-			RequestedScope:    reqScope,
-			Now:               now,
-			MintAccessToken: func(g meta.MCPOAuthGrant) (*meta.APIKey, error) {
-				rawTok, keyRec, err := s.mintMCPOAuthAccessAPIKey(r.Context(), g.TenantID, g.FamilyID, g.ClientID, g.Scope, g.RootPrefix, g.FSOps, now)
-				if err != nil {
-					return nil, err
-				}
-				rawAccessToken = rawTok
-				return keyRec, nil
-			},
-		})
-		if err != nil {
-			if errors.Is(err, meta.ErrMCPOAuthInvalidGrant) || errors.Is(err, meta.ErrMCPOAuthRefreshReused) {
-				writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "invalid, expired, or reused refresh token")
-				return
-			}
-			writeOAuthError(w, http.StatusInternalServerError, "server_error", "token refresh failed")
-			return
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token":  rawAccessToken,
-			"token_type":    "Bearer",
-			"expires_in":    int64(s.mcpOAuth.accessTTL.Seconds()),
-			"refresh_token": newRefresh,
-			"scope":         grant.Scope,
-		})
-
-	default:
-		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type", "supported grant_types are authorization_code and refresh_token")
-	}
-}
-
-// handleOAuthRevoke implements RFC 7009 POST /oauth/revoke for access and refresh tokens.
-func (s *Server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
-	setOAuthNoStoreHeaders(w)
-	if !s.ensureMCPOAuthEnabled(w) {
-		return
-	}
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		errJSON(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthFormBodyBytes)
-	if err := r.ParseForm(); err != nil {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "malformed form body")
-		return
-	}
-
-	client, err := s.authenticateOAuthClientRequest(r)
-	if err != nil {
-		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "client authentication failed")
-		return
-	}
-
-	rawToken := strings.TrimSpace(r.PostForm.Get("token"))
-	if rawToken == "" {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-
-	if err := s.meta.RevokeMCPOAuthToken(
-		r.Context(),
-		client.ClientID,
-		meta.HashMCPOAuthValue(rawToken),
-		token.HashToken(rawToken),
-	); err != nil {
-		writeOAuthError(w, http.StatusInternalServerError, "server_error", "revocation failed")
-		return
-	}
-	w.WriteHeader(http.StatusOK)
-}
-
-func (s *Server) mintMCPOAuthAccessAPIKey(ctx context.Context, tenantID, familyID, clientID, oauthScope, rootPrefix, fsOps string, now time.Time) (string, *meta.APIKey, error) {
-	tokenVer, err := newScopedTokenVersion()
-	if err != nil {
-		return "", nil, err
-	}
-	expiresAt := now.Add(s.mcpOAuth.accessTTL)
-	rawToken, err := token.IssueTokenWithExpiry(s.tokenSecret, tenantID, tokenVer, expiresAt)
-	if err != nil {
-		return "", nil, err
-	}
-	cipherToken, err := s.pool.Encrypt(ctx, []byte(rawToken))
-	if err != nil {
-		return "", nil, err
-	}
-	readOnly := !strings.Contains(fsOps, "write") && !strings.Contains(fsOps, "delete")
-	metaJSON, err := json.Marshal(mcpIssuedKeyMetadata{
-		RootPrefix: rootPrefix,
-		ReadOnly:   readOnly,
-		ClientID:   clientID,
-		Scope:      oauthScope,
-	})
-	if err != nil {
-		return "", nil, err
-	}
-	return rawToken, &meta.APIKey{
-		ID:                   token.NewID(),
-		TenantID:             tenantID,
-		KeyName:              "mcp-oauth",
-		JWTCiphertext:        cipherToken,
-		JWTHash:              token.HashToken(rawToken),
-		TokenVersion:         tokenVer,
-		Status:               meta.APIKeyActive,
-		ScopeKind:            meta.APIKeyScopeKindFS,
-		IssuedByProvider:     meta.MCPOAuthIssuerProvider,
-		IssuedBySubjectKey:   familyID,
-		IssuedByMetadataJSON: metaJSON,
-		IssuedAt:             now,
-		CreatedAt:            now,
-		UpdatedAt:            now,
-	}, nil
-}
-
-func randomURLSafeToken(byteLen int) (string, error) {
-	buf := make([]byte, byteLen)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(buf), nil
-}
-
-func isValidPKCEChallenge(ch string) bool {
-	if len(ch) != 43 {
-		return false
-	}
-	for i := 0; i < len(ch); i++ {
-		if !isBase64URLByte(ch[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func isValidPKCEVerifier(v string) bool {
-	if len(v) < 43 || len(v) > 128 {
-		return false
-	}
-	for i := 0; i < len(v); i++ {
-		if !isRFC7636VerifierByte(v[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func isBase64URLByte(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
-}
-
-func isRFC7636VerifierByte(b byte) bool {
-	return isBase64URLByte(b) || b == '.' || b == '~'
-}
-
-func pkceS256Challenge(verifier string) string {
-	sum := sha256.Sum256([]byte(verifier))
-	return base64.RawURLEncoding.EncodeToString(sum[:])
-}
-
-func isValidDCRGrantTypes(grantTypes []string) bool {
-	if len(grantTypes) == 0 {
-		return true
-	}
-	hasAuthCode := false
-	for _, g := range grantTypes {
-		switch g {
-		case "authorization_code":
-			hasAuthCode = true
-		case "refresh_token":
-		default:
-			return false
-		}
-	}
-	return hasAuthCode
-}
-
-func isValidDCRResponseTypes(responseTypes []string) bool {
-	if len(responseTypes) == 0 {
-		return true
-	}
-	for _, rt := range responseTypes {
-		if rt != "code" {
-			return false
-		}
-	}
-	return true
 }

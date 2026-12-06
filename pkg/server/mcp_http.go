@@ -42,6 +42,7 @@ type mcpIssuedKeyMetadata struct {
 	ReadOnly   bool   `json:"read_only,omitempty"`
 	ClientID   string `json:"client_id,omitempty"`
 	Scope      string `json:"scope,omitempty"`
+	Resource   string `json:"resource,omitempty"`
 }
 
 func newMCPOutboundTransport() *http.Transport {
@@ -104,16 +105,24 @@ func (s *Server) mcpRouteHandler(authedBusiness http.Handler) http.Handler {
 		// only when a token is already present? No: per MCP Authorization spec,
 		// unauthenticated probes to /mcp (POST or GET) expect 401 + WWW-Authenticate
 		// so clients discover /.well-known/oauth-protected-resource/mcp first.
-		metaURL := ""
-		if issuer := s.mcpIssuerOrigin(); issuer != "" {
-			metaURL = issuer + "/.well-known/oauth-protected-resource/mcp"
-		}
+		metaURL := s.mcpProtectedResourceMetadataURL(r.URL.Path)
 		uw := &mcpUnauthorizedWriter{
 			ResponseWriter:  w,
 			resourceMetaURL: metaURL,
 		}
 		authedBusiness.ServeHTTP(uw, r)
 	})
+}
+
+func (s *Server) mcpProtectedResourceMetadataURL(reqPath string) string {
+	issuer := s.mcpIssuerOrigin()
+	if issuer == "" {
+		return ""
+	}
+	if reqPath == "/v1/mcp" {
+		return issuer + "/.well-known/oauth-protected-resource/v1/mcp"
+	}
+	return issuer + "/.well-known/oauth-protected-resource/mcp"
 }
 
 func (s *Server) validateMCPRequestOrigin(r *http.Request) bool {
@@ -133,14 +142,17 @@ func (s *Server) validateMCPRequestOrigin(r *http.Request) bool {
 
 func normalizeOriginURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.EqualFold(trimmed, "null") {
-		return "", fmt.Errorf("empty or null origin")
+	if trimmed == "" || trimmed != raw || strings.EqualFold(trimmed, "null") {
+		return "", fmt.Errorf("empty, padded, or null origin")
+	}
+	if strings.HasSuffix(trimmed, "/") || strings.ContainsAny(trimmed, "?#") {
+		return "", fmt.Errorf("origin must not contain trailing slash, path, query, or fragment")
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return "", fmt.Errorf("origin must specify http(s) scheme and host")
 	}
-	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return "", fmt.Errorf("origin must not contain userinfo, path, query, or fragment")
 	}
 	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), nil
@@ -150,6 +162,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	scope := ScopeFromContext(r.Context())
 	if scope == nil || scope.Backend == nil {
 		errJSON(w, http.StatusUnauthorized, "missing tenant scope")
+		return
+	}
+	if !s.validateMCPOAuthTokenResource(scope, r.URL.Path) {
+		errJSON(w, http.StatusUnauthorized, "token audience does not match requested MCP resource")
 		return
 	}
 
@@ -190,6 +206,21 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		ServerVersion:  buildinfo.Version,
 		AllowedOrigins: allowedOrigins,
 	})
+}
+
+func (s *Server) validateMCPOAuthTokenResource(scope *TenantScope, reqPath string) bool {
+	if scope == nil || scope.IssuedByProvider != meta.MCPOAuthIssuerProvider || len(scope.IssuedByMetadataJSON) == 0 {
+		return true
+	}
+	issuer := s.mcpIssuerOrigin()
+	if issuer == "" {
+		return true
+	}
+	var metaCfg mcpIssuedKeyMetadata
+	if json.Unmarshal(scope.IssuedByMetadataJSON, &metaCfg) != nil || metaCfg.Resource == "" {
+		return true
+	}
+	return metaCfg.Resource == issuer+reqPath
 }
 
 func resolveMCPSessionPolicy(scope *TenantScope) (rootPrefix string, readOnly bool) {

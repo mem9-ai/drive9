@@ -105,14 +105,17 @@ func NewHTTPHandler(cfg HTTPConfig) (*HTTPHandler, error) {
 
 func normalizeHTTPOrigin(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.EqualFold(trimmed, "null") {
+	if trimmed == "" || trimmed != raw || strings.EqualFold(trimmed, "null") {
 		return "", fmt.Errorf("origin must be a non-empty scheme://host")
+	}
+	if strings.HasSuffix(trimmed, "/") || strings.ContainsAny(trimmed, "?#") {
+		return "", fmt.Errorf("origin must not include trailing slash, path, query, or fragment")
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return "", fmt.Errorf("origin must include http(s) scheme and host")
 	}
-	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return "", fmt.Errorf("origin must not include userinfo, path, query, or fragment")
 	}
 	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), nil

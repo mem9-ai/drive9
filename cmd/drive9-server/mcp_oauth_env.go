@@ -30,17 +30,20 @@ func serverMCPExecutor(w http.ResponseWriter, r *http.Request, req server.MCPInp
 
 func mcpOAuthFromEnv(defaultPublicURL string) (server.MCPOAuthConfig, error) {
 	enabled := envBool("DRIVE9_MCP_OAUTH_ENABLED", false)
-	issuer := strings.TrimSpace(os.Getenv("DRIVE9_MCP_OAUTH_ISSUER"))
-	if issuer == "" {
-		issuer = strings.TrimSpace(defaultPublicURL)
+	rawIssuer := strings.TrimSpace(os.Getenv("DRIVE9_MCP_OAUTH_ISSUER"))
+	effectiveIssuer := rawIssuer
+	if effectiveIssuer == "" {
+		effectiveIssuer = strings.TrimRight(strings.TrimSpace(defaultPublicURL), "/")
 	}
 
 	var allowedOrigins []string
 	if raw := strings.TrimSpace(os.Getenv("DRIVE9_MCP_ALLOWED_ORIGINS")); raw != "" {
 		for _, part := range strings.Split(raw, ",") {
-			if p := strings.TrimSpace(part); p != "" {
-				allowedOrigins = append(allowedOrigins, p)
+			p := strings.TrimSpace(part)
+			if p == "" {
+				return server.MCPOAuthConfig{}, fmt.Errorf("DRIVE9_MCP_ALLOWED_ORIGINS must not contain empty entries")
 			}
+			allowedOrigins = append(allowedOrigins, p)
 		}
 	}
 
@@ -51,17 +54,19 @@ func mcpOAuthFromEnv(defaultPublicURL string) (server.MCPOAuthConfig, error) {
 		}
 	}
 
-	oidcClient, err := mcpOIDCFromEnv(issuer)
+	oidcClient, err := mcpOIDCFromEnv(effectiveIssuer)
 	if err != nil {
 		return server.MCPOAuthConfig{}, err
 	}
 
-	return server.MCPOAuthConfig{
+	cfg := server.MCPOAuthConfig{
 		Enabled:                        enabled,
-		Issuer:                         issuer,
+		Issuer:                         rawIssuer,
 		TenantMode:                     server.MCPOAuthTenantMode(strings.TrimSpace(os.Getenv("DRIVE9_MCP_OAUTH_TENANT_MODE"))),
 		LoginMode:                      server.MCPOAuthLoginMode(strings.TrimSpace(os.Getenv("DRIVE9_MCP_OAUTH_LOGIN_MODE"))),
-		AllowDynamicClientRegistration: envBool("DRIVE9_MCP_OAUTH_ALLOW_DCR", true),
+		AllowDynamicClientRegistration: envBool("DRIVE9_MCP_OAUTH_ALLOW_DCR", false),
+		MaxDynamicClients:              envInt("DRIVE9_MCP_OAUTH_MAX_DCR_CLIENTS", 0),
+		DCRPerIPPerMinute:              envInt("DRIVE9_MCP_OAUTH_DCR_PER_IP_PER_MINUTE", 0),
 		StaticClients:                  staticClients,
 		AllowedOrigins:                 allowedOrigins,
 		OIDC:                           oidcClient,
@@ -69,7 +74,11 @@ func mcpOAuthFromEnv(defaultPublicURL string) (server.MCPOAuthConfig, error) {
 		RefreshTokenTTL:                envDuration("DRIVE9_MCP_OAUTH_REFRESH_TTL", 0),
 		AuthCodeTTL:                    envDuration("DRIVE9_MCP_OAUTH_CODE_TTL", 0),
 		MaxConcurrentRequests:          envInt("DRIVE9_MCP_MAX_CONCURRENT_REQUESTS", 0),
-	}, nil
+	}
+	if err := server.ValidateMCPOAuthConfig(cfg, defaultPublicURL); err != nil {
+		return server.MCPOAuthConfig{}, err
+	}
+	return cfg, nil
 }
 
 type standardOIDCClient struct {
@@ -83,9 +92,23 @@ type standardOIDCClient struct {
 	httpClient   *http.Client
 }
 
+func validateOIDCHTTPSEndpoint(raw string, isIssuer bool) error {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("OIDC endpoint %q must be a non-empty URL without leading or trailing whitespace", raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return fmt.Errorf("MCP OIDC endpoint %q must be a valid https URL without userinfo or fragment", raw)
+	}
+	if isIssuer && u.RawQuery != "" {
+		return fmt.Errorf("MCP OIDC issuer %q must not contain query parameters", raw)
+	}
+	return nil
+}
+
 func mcpOIDCFromEnv(mcpIssuer string) (server.MCPOIDCClient, error) {
-	oidcIssuer := strings.TrimRight(strings.TrimSpace(os.Getenv("DRIVE9_MCP_OIDC_ISSUER")), "/")
-	if oidcIssuer == "" {
+	rawOIDCIssuer := os.Getenv("DRIVE9_MCP_OIDC_ISSUER")
+	if rawOIDCIssuer == "" {
 		return nil, nil
 	}
 	authURL := strings.TrimSpace(os.Getenv("DRIVE9_MCP_OIDC_AUTH_URL"))
@@ -93,25 +116,41 @@ func mcpOIDCFromEnv(mcpIssuer string) (server.MCPOIDCClient, error) {
 	userinfoURL := strings.TrimSpace(os.Getenv("DRIVE9_MCP_OIDC_USERINFO_URL"))
 	clientID := strings.TrimSpace(os.Getenv("DRIVE9_MCP_OIDC_CLIENT_ID"))
 	clientSecret := strings.TrimSpace(os.Getenv("DRIVE9_MCP_OIDC_CLIENT_SECRET"))
+	if err := validateOIDCHTTPSEndpoint(rawOIDCIssuer, true); err != nil {
+		return nil, err
+	}
 	if authURL == "" || tokenURL == "" || userinfoURL == "" || clientID == "" || clientSecret == "" || mcpIssuer == "" {
 		return nil, fmt.Errorf("DRIVE9_MCP_OIDC_ISSUER requires DRIVE9_MCP_OIDC_AUTH_URL, DRIVE9_MCP_OIDC_TOKEN_URL, DRIVE9_MCP_OIDC_USERINFO_URL, DRIVE9_MCP_OIDC_CLIENT_ID, DRIVE9_MCP_OIDC_CLIENT_SECRET, and a valid public issuer URL")
 	}
-	for _, endpoint := range []string{oidcIssuer, authURL, tokenURL, userinfoURL} {
-		u, err := url.Parse(endpoint)
-		if err != nil || u.Scheme != "https" || u.Host == "" {
-			return nil, fmt.Errorf("MCP OIDC endpoint %q must be a valid HTTPS URL", endpoint)
+	for _, endpoint := range []string{authURL, tokenURL, userinfoURL} {
+		if err := validateOIDCHTTPSEndpoint(endpoint, false); err != nil {
+			return nil, err
 		}
 	}
+	return newStandardOIDCClient(rawOIDCIssuer, authURL, tokenURL, userinfoURL, clientID, clientSecret, strings.TrimRight(mcpIssuer, "/")+"/oauth/oidc/callback", nil), nil
+}
+
+func newStandardOIDCClient(issuer, authURL, tokenURL, userinfoURL, clientID, clientSecret, redirectURI string, transport http.RoundTripper) *standardOIDCClient {
+	hc := &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: transport,
+		// OIDC Core 1.0 §3.1.3.7 direct-TLS ID Token validation relies on
+		// communicating directly with the configured HTTPS token/userinfo host;
+		// never follow HTTP redirects across hosts or schemes.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	return &standardOIDCClient{
-		issuer:       oidcIssuer,
+		issuer:       issuer,
 		authorizeURL: authURL,
 		tokenURL:     tokenURL,
 		userinfoURL:  userinfoURL,
 		clientID:     clientID,
 		clientSecret: clientSecret,
-		redirectURI:  strings.TrimRight(mcpIssuer, "/") + "/oauth/oidc/callback",
-		httpClient:   &http.Client{Timeout: 15 * time.Second},
-	}, nil
+		redirectURI:  redirectURI,
+		httpClient:   hc,
+	}
 }
 
 func (c *standardOIDCClient) AuthorizationURL(state, nonce string) string {
@@ -185,10 +224,11 @@ func (c *standardOIDCClient) ExchangeAndVerify(ctx context.Context, code, expect
 		Email string `json:"email"`
 		Name  string `json:"name"`
 	}
-	if err := json.Unmarshal(uRaw, &info); err != nil || strings.TrimSpace(info.Sub) == "" {
+	if err := json.Unmarshal(uRaw, &info); err != nil || info.Sub == "" {
 		return nil, fmt.Errorf("oidc userinfo missing sub")
 	}
-	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(info.Sub)), []byte(idSub)) != 1 {
+	// Compare sub verbatim (no TrimSpace) so distinct upstream subjects cannot merge.
+	if len(info.Sub) != len(idSub) || subtle.ConstantTimeCompare([]byte(info.Sub), []byte(idSub)) != 1 {
 		return nil, fmt.Errorf("oidc userinfo sub does not match id_token sub")
 	}
 	return &server.MCPOIDCPrincipal{
@@ -200,8 +240,8 @@ func (c *standardOIDCClient) ExchangeAndVerify(ctx context.Context, code, expect
 }
 
 // verifyDirectTLSOIDCIDToken validates ID Token claims returned directly from
-// the provider's HTTPS token endpoint per OIDC Core 1.0 §3.1.3.7 (iss, aud,
-// exp, sub, and nonce binding).
+// the provider's HTTPS token endpoint per OIDC Core 1.0 §3.1.3.7 (alg, iss,
+// aud, azp, exp, sub, and nonce binding).
 func verifyDirectTLSOIDCIDToken(idToken, expectedIssuer, expectedClientID, expectedNonce string, now time.Time) (string, error) {
 	parts := strings.Split(idToken, ".")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
@@ -232,13 +272,18 @@ func verifyDirectTLSOIDCIDToken(idToken, expectedIssuer, expectedClientID, expec
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return "", fmt.Errorf("parse oidc id_token claims: %w", err)
 	}
-	iss := strings.TrimRight(strings.TrimSpace(claims.Iss), "/")
-	if iss != expectedIssuer {
+	// OIDC Core 1.0 §3.1.3.7 Rule 2: iss claim MUST exactly match expectedIssuer
+	// without trailing-slash or whitespace normalization.
+	if expectedIssuer == "" || claims.Iss == "" || len(claims.Iss) != len(expectedIssuer) || subtle.ConstantTimeCompare([]byte(claims.Iss), []byte(expectedIssuer)) != 1 {
 		return "", fmt.Errorf("oidc id_token issuer mismatch")
 	}
-	sub := strings.TrimSpace(claims.Sub)
-	if sub == "" {
+	if claims.Sub == "" {
 		return "", fmt.Errorf("oidc id_token missing sub")
+	}
+	for i := 0; i < len(claims.Sub); i++ {
+		if claims.Sub[i] < 0x20 || claims.Sub[i] == 0x7f {
+			return "", fmt.Errorf("oidc id_token sub contains control characters")
+		}
 	}
 	if claims.Exp <= now.Unix() {
 		return "", fmt.Errorf("oidc id_token expired")
@@ -250,13 +295,13 @@ func verifyDirectTLSOIDCIDToken(idToken, expectedIssuer, expectedClientID, expec
 	if !audMatched {
 		return "", fmt.Errorf("oidc id_token audience mismatch")
 	}
-	if audCount > 1 && strings.TrimSpace(claims.Azp) == "" {
+	if audCount > 1 && claims.Azp == "" {
 		return "", fmt.Errorf("oidc id_token with multiple audiences requires azp")
 	}
-	if strings.TrimSpace(claims.Azp) != "" && strings.TrimSpace(claims.Azp) != expectedClientID {
+	if claims.Azp != "" && claims.Azp != expectedClientID {
 		return "", fmt.Errorf("oidc id_token azp mismatch")
 	}
-	return sub, nil
+	return claims.Sub, nil
 }
 
 func oidcAudienceMatch(raw json.RawMessage, clientID string) (count int, matched bool) {
