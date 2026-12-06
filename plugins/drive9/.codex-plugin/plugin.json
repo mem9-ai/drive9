@@ -1,0 +1,17 @@
+{
+  "name": "drive9",
+  "version": "0.2.0",
+  "description": "TiDB Cloud Filesystem for AI agents with native stdio MCP server and Agent Skill.",
+  "author": {
+    "name": "mem9-ai"
+  },
+  "homepage": "https://drive9.ai",
+  "repository": "https://github.com/mem9-ai/drive9",
+  "license": "Apache-2.0",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "TiDB Cloud Filesystem",
+    "shortDescription": "Work with persistent files from Codex."
+  }
+}
