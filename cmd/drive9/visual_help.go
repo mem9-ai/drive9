@@ -963,7 +963,7 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 				{Name: "--context NAME", Desc: "use a named owner or fs_scoped context"},
 				{Name: "--root DIR", Desc: "scope all MCP file operations under a directory prefix"},
 				{Name: "--read-only", Desc: "expose only read-only tools (ls, stat, read, grep, find)"},
-				{Name: "--max-read-bytes N", Desc: "default byte cap for drive9_read (default 262144)"},
+				{Name: "--max-read-bytes N", Desc: "default and maximum byte cap for drive9_read (default 262144)"},
 			},
 			Examples: []visualHelpExample{
 				{Command: "drive9 mcp", Desc: "start stdio MCP server on active context"},

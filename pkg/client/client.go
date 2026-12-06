@@ -1789,23 +1789,7 @@ func (c *Client) GrepCtx(ctx context.Context, query, pathPrefix string, limit in
 	if limit > 0 {
 		rawQuery += "&limit=" + strconv.Itoa(limit)
 	}
-	req, err := c.newFSRequest(ctx, http.MethodGet, pathPrefix, rawQuery, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode >= 300 {
-		return nil, readError(resp)
-	}
-	var results []SearchResult
-	if err := json.NewDecoder(resp.Body).Decode(&results); err != nil {
-		return nil, err
-	}
-	return results, nil
+	return c.getSearchResults(ctx, pathPrefix, rawQuery)
 }
 
 func (c *Client) Find(pathPrefix string, params url.Values) ([]SearchResult, error) {
@@ -1818,7 +1802,11 @@ func (c *Client) FindCtx(ctx context.Context, pathPrefix string, params url.Valu
 		q[k] = append([]string(nil), vals...)
 	}
 	q.Set("find", "")
-	req, err := c.newFSRequest(ctx, http.MethodGet, pathPrefix, "?"+q.Encode(), nil)
+	return c.getSearchResults(ctx, pathPrefix, "?"+q.Encode())
+}
+
+func (c *Client) getSearchResults(ctx context.Context, pathPrefix, rawQuery string) ([]SearchResult, error) {
+	req, err := c.newFSRequest(ctx, http.MethodGet, pathPrefix, rawQuery, nil)
 	if err != nil {
 		return nil, err
 	}

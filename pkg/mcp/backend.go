@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"unicode/utf8"
 
+	"github.com/mem9-ai/drive9/pkg/backend"
 	"github.com/mem9-ai/drive9/pkg/client"
 )
 
@@ -25,6 +27,24 @@ type Backend interface {
 	Remove(ctx context.Context, path string, recursive bool) error
 	Grep(ctx context.Context, query, pathPrefix string, limit int) ([]client.SearchResult, error)
 	Find(ctx context.Context, pathPrefix string, params url.Values) ([]client.SearchResult, error)
+}
+
+// validateDescription enforces a single contract across MCP argument checking
+// and direct/multipart HTTP uploads so small inline PUTs (X-Dat9-Description
+// header) and larger multipart initiates behave identically.
+func validateDescription(desc string) error {
+	if !utf8.ValidString(desc) {
+		return fmt.Errorf("description must be valid UTF-8")
+	}
+	if utf8.RuneCountInString(desc) > backend.MaxDescriptionLen {
+		return fmt.Errorf("description exceeds %d characters", backend.MaxDescriptionLen)
+	}
+	for _, r := range desc {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("description must not contain control characters")
+		}
+	}
+	return nil
 }
 
 // ClientBackend adapts *client.Client to Backend.
@@ -53,6 +73,11 @@ func (b *ClientBackend) ReadStream(ctx context.Context, path string) (io.ReadClo
 }
 
 func (b *ClientBackend) Write(ctx context.Context, path string, data []byte, tags map[string]string, description *string) error {
+	if description != nil {
+		if err := validateDescription(*description); err != nil {
+			return err
+		}
+	}
 	var opts []client.WriteOption
 	if tags != nil {
 		opts = append(opts, client.WithTags(tags))

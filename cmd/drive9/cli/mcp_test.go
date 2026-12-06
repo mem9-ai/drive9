@@ -22,8 +22,36 @@ func TestParseMCPArgs(t *testing.T) {
 	if _, err := parseMCPArgs([]string{"--max-read-bytes", "0"}); err == nil {
 		t.Fatalf("expected error for --max-read-bytes 0")
 	}
+	if _, err := parseMCPArgs([]string{"--context", ""}); err == nil {
+		t.Fatalf("expected error for empty --context \"\"")
+	}
+	if _, err := parseMCPArgs([]string{"--context="}); err == nil {
+		t.Fatalf("expected error for empty --context=")
+	}
+	if _, err := parseMCPArgs([]string{"--context=   "}); err == nil {
+		t.Fatalf("expected error for whitespace --context")
+	}
 	if _, err := parseMCPArgs([]string{"--unknown"}); err == nil {
 		t.Fatalf("expected error for unknown flag")
+	}
+}
+
+func TestRunMCPRejectsExplicitEmptyContextWithoutFallback(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	setResolverEnv(t, map[string]string{
+		EnvAPIKey: "placeholder-owner-key",
+		EnvServer: "http://127.0.0.1:9009",
+	})
+
+	for _, argv := range [][]string{{"--context", ""}, {"--context="}} {
+		var stdout, stderr bytes.Buffer
+		err := runMCP(context.Background(), argv, strings.NewReader(""), &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "non-empty context name") {
+			t.Fatalf("runMCP(%v) err = %v, want non-empty context error without env fallback", argv, err)
+		}
+	}
+	if _, err := resolveMCPClient("", true); err == nil || !strings.Contains(err.Error(), "non-empty context name") {
+		t.Fatalf("resolveMCPClient(\"\", true) err = %v, want non-empty context error", err)
 	}
 }
 
