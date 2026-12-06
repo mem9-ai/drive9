@@ -37,7 +37,9 @@ func (b *blockingWriteSink) Write(p []byte) (int, error) {
 }
 
 func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
-	// 1. Frame-count bound while an active request is blocked in backend execution.
+	// 1. Frame-count cap (maxQueuedFrames=12): fill all 12 queue slots + 8 overflow frames
+	// (including a write), then unblock Request #0 strictly via a REAL stdin
+	// notifications/cancelled frame (no internal cancelInflight call).
 	bg := &blockingGrepBackend{fakeBackend: *newFakeBackend(), started: make(chan struct{})}
 	srv, err := NewWithConfig(Config{Backend: bg})
 	if err != nil {
@@ -60,28 +62,21 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 		t.Fatal("initial blocking grep did not start")
 	}
 
-	// Each frame is 80 KiB (> 64 KiB bufio buffer) so unbuffered io.Pipe exerts
-	// deterministic backpressure once queue + lineCh capacity is full.
 	pad := strings.Repeat("p", 80*1024)
-	const totalPings = 28
-	var writtenPings atomic.Int64
-	writerDone := make(chan error, 1)
-	go func() {
-		for i := 1; i <= totalPings; i++ {
-			line := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"ping","params":{"pad":%q}}`+"\n", i, pad)
-			if _, werr := io.WriteString(inW, line); werr != nil {
-				writerDone <- werr
-				return
-			}
-			writtenPings.Store(int64(i))
+	for i := 1; i <= 19; i++ {
+		line := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"ping","params":{"pad":%q}}`+"\n", i, pad)
+		if _, werr := io.WriteString(inW, line); werr != nil {
+			t.Fatalf("write ping %d: %v", i, werr)
 		}
-		_ = inW.Close()
-		writerDone <- nil
-	}()
+	}
+	// Frame 20 is an overflowed write while the 12-slot pending queue is already full.
+	if _, werr := io.WriteString(inW, `{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"drive9_write","arguments":{"path":"/overflow-count-never.txt","content":"bad"}}}`+"\n"); werr != nil {
+		t.Fatalf("write overflow mutation: %v", werr)
+	}
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if srv.queuedFrames.Load() == maxQueuedFrames {
+		if srv.queuedFrames.Load() == maxQueuedFrames && srv.overflowBytes.Load() > 0 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -89,29 +84,37 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 	if got := srv.queuedFrames.Load(); got != maxQueuedFrames {
 		t.Fatalf("queuedFrames = %d, want exact cap %d", got, maxQueuedFrames)
 	}
-	// Verify writer stays blocked and cannot push all 28 frames while request #0 is held.
-	time.Sleep(25 * time.Millisecond)
-	if got := srv.queuedFrames.Load(); got > maxQueuedFrames {
-		t.Fatalf("queuedFrames exceeded cap: %d > %d", got, maxQueuedFrames)
-	}
-	if gotWritten := writtenPings.Load(); gotWritten >= totalPings {
-		t.Fatalf("writer pushed all %d frames despite blocked request (got %d)", totalPings, gotWritten)
+	if gotQB := srv.queuedBytes.Load(); gotQB > int64(maxQueuedFrames*(len(pad)+128)) {
+		t.Fatalf("queuedBytes = %d, overflow request bodies were not discarded", gotQB)
 	}
 
-	// Cancel only request #0? Even better: writer is mid-stream, so release request #0 via cancelInflight(0)
-	// to let all 28 pipelined pings drain in exact FIFO order!
-	srv.cancelInflight(json.RawMessage("0"))
-	if werr := <-writerDone; werr != nil {
-		t.Fatalf("pipelined writer error: %v", werr)
+	// Send REAL stdin notifications/cancelled for id=0 AFTER the queue overflowed;
+	// wait for at least one slot to drain, then verify post-recovery ping id=21 succeeds.
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0,"reason":"stdin cancel on full queue"}}`+"\n")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.queuedFrames.Load() < maxQueuedFrames {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":21,"method":"ping"}`+"\n")
+	_ = inW.Close()
+
 	if serr := <-serveDone; serr != nil {
 		t.Fatalf("Serve error: %v", serr)
 	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != totalPings+1 {
-		t.Fatalf("got %d responses, want %d", len(lines), totalPings+1)
+	bg.mu.Lock()
+	_, overflowCountWrote := bg.files["/overflow-count-never.txt"]
+	bg.mu.Unlock()
+	if overflowCountWrote {
+		t.Fatal("overflowed write executed despite full pending queue")
 	}
-	for i := 0; i <= totalPings; i++ {
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 22 {
+		t.Fatalf("got %d responses, want 22: %q", len(lines), out.String())
+	}
+	for i := 0; i <= 21; i++ {
 		var r Response
 		if err := json.Unmarshal([]byte(lines[i]), &r); err != nil {
 			t.Fatalf("decode response[%d]: %v", i, err)
@@ -119,9 +122,79 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 		if string(r.ID) != fmt.Sprintf("%d", i) {
 			t.Fatalf("response[%d] id = %s, want %d (FIFO violated)", i, r.ID, i)
 		}
+		switch {
+		case i >= 1 && i <= maxQueuedFrames:
+			if r.Error != nil {
+				t.Fatalf("admitted queued request %d failed unexpectedly: %+v", i, r.Error)
+			}
+		case i > maxQueuedFrames && i <= 20:
+			if r.Error == nil || r.Error.Code != ErrCodeServerBusy {
+				t.Fatalf("overflowed request %d = %+v, want ErrCodeServerBusy", i, r.Error)
+			}
+		case i == 21:
+			if r.Error != nil {
+				t.Fatalf("post-recovery ping 21 failed: %+v", r.Error)
+			}
+		}
 	}
 
-	// 2. Byte bound while stdout is blocked (fewer than maxQueuedFrames large frames).
+	// 2. Single >4 MiB queued write (triggering maxQueuedBytes at depth=1) + overflowed write,
+	// recovered strictly via REAL stdin notifications/cancelled.
+	bgSingle := &blockingGrepBackend{fakeBackend: *newFakeBackend(), started: make(chan struct{})}
+	srvSingle, err := NewWithConfig(Config{Backend: bgSingle})
+	if err != nil {
+		t.Fatalf("NewWithConfig srvSingle: %v", err)
+	}
+	sInR, sInW := io.Pipe()
+	var sOut bytes.Buffer
+	sDone := make(chan error, 1)
+	go func() {
+		sDone <- srvSingle.Serve(context.Background(), sInR, &sOut)
+	}()
+	_, _ = io.WriteString(sInW, `{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"hold"}}}`+"\n")
+	<-bgSingle.started
+
+	// 3.5 MiB content + ~1.6 MiB whitespace = ~5.1 MiB single frame (> maxQueuedBytes=4 MiB, < HardMaxWriteBytes=4 MiB).
+	threeHalfMiB := strings.Repeat("w", 3584*1024)
+	wsPad := strings.Repeat(" ", 1600*1024)
+	fiveMiBWrite := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call",%s"params":{"name":"drive9_write","arguments":{"path":"/five-mib.txt","content":%q}}}`+"\n", wsPad, threeHalfMiB)
+	_, _ = io.WriteString(sInW, fiveMiBWrite)
+	_, _ = io.WriteString(sInW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"drive9_write","arguments":{"path":"/after-5m-never.txt","content":"bad"}}}`+"\n")
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srvSingle.queuedBytes.Load() >= maxQueuedBytes && srvSingle.overflowBytes.Load() > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if srvSingle.queuedFrames.Load() != 1 || srvSingle.queuedBytes.Load() < maxQueuedBytes {
+		t.Fatalf("expected 1 >4MiB frame to trip byte cap: frames=%d bytes=%d", srvSingle.queuedFrames.Load(), srvSingle.queuedBytes.Load())
+	}
+
+	// Unblock active Request #0 via REAL stdin notifications/cancelled despite queuedBytes >= maxQueuedBytes!
+	_, _ = io.WriteString(sInW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0,"reason":"unblock after >4MiB queued frame"}}`+"\n")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srvSingle.queuedBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	_, _ = io.WriteString(sInW, `{"jsonrpc":"2.0","id":3,"method":"ping"}`+"\n")
+	_ = sInW.Close()
+	if err := <-sDone; err != nil {
+		t.Fatalf("Serve single >4MiB: %v", err)
+	}
+	bgSingle.mu.Lock()
+	_, okFive := bgSingle.files["/five-mib.txt"]
+	_, okAfter := bgSingle.files["/after-5m-never.txt"]
+	bgSingle.mu.Unlock()
+	if !okFive || okAfter {
+		t.Fatalf("expected /five-mib.txt written=true (%v) and /after-5m-never.txt written=false (%v)", okFive, okAfter)
+	}
+
+	// 3. Blocked stdout pipe still caps queuedBytes without buffering excess 2.5 MiB request bodies.
 	fb := newFakeBackend()
 	srvBytes, err := NewWithConfig(Config{Backend: fb})
 	if err != nil {
@@ -136,41 +209,29 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 	}()
 
 	bigPad := strings.Repeat("b", 2500*1024) // ~2.5 MiB per frame; 2 queued frames (~5 MiB) cross maxQueuedBytes (4 MiB).
-	var bigWritten atomic.Int64
 	bigWriterDone := make(chan struct{})
 	go func() {
 		defer close(bigWriterDone)
-		// Frame 1 executes and blocks writing its response to bOutW.
 		_, _ = io.WriteString(bInW, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n")
 		for i := 2; i <= 10; i++ {
 			line := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"ping","params":{"pad":%q}}`+"\n", i, bigPad)
 			if _, werr := io.WriteString(bInW, line); werr != nil {
 				return
 			}
-			bigWritten.Store(int64(i))
 		}
 		_ = bInW.Close()
 	}()
 
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if srvBytes.queuedBytes.Load() >= maxQueuedBytes {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+	<-bigWriterDone
+	if qf := srvBytes.queuedFrames.Load(); qf != 2 {
+		t.Fatalf("expected exactly 2 frames retained before byte shedding: queuedFrames=%d queuedBytes=%d", qf, srvBytes.queuedBytes.Load())
 	}
-	if qf := srvBytes.queuedFrames.Load(); qf >= maxQueuedFrames || qf == 0 {
-		t.Fatalf("expected byte cap to trigger before frame cap: queuedFrames=%d queuedBytes=%d", qf, srvBytes.queuedBytes.Load())
-	}
-	time.Sleep(25 * time.Millisecond)
-	if got := bigWritten.Load(); got >= 10 {
-		t.Fatalf("expected byte backpressure while stdout blocked, but writer reached frame %d", got)
+	if qb := srvBytes.queuedBytes.Load(); qb > 6*1024*1024 {
+		t.Fatalf("queuedBytes = %d (> 6 MiB), excess 2.5 MiB bodies were not discarded", qb)
 	}
 
-	// Drain stdout so all 10 frames finish cleanly.
 	var drained bytes.Buffer
 	_, _ = io.Copy(&drained, bOutR)
-	<-bigWriterDone
 	if err := <-bDone; err != nil {
 		t.Fatalf("Serve byte-bound: %v", err)
 	}
@@ -404,6 +465,75 @@ func TestBatchStrict28MiBBudgetEscapingOversizedIDAndManyRejects(t *testing.T) {
 	}
 	if _, exists := fb.files["/never-1025.txt"]; exists {
 		t.Fatal("item 0 write executed in >maxBatchItems batch")
+	}
+
+	// 5. Near-budget preceding reads + long-path drive9_write on fakeBackend:
+	//    (a) 120 KiB path (> 64 KiB) that fits remaining ~250 KiB budget executes and keeps its intact success receipt;
+	//    (b) 100 KiB path with '"' and '\n' (~350 KiB double-escaped > ~250 KiB remaining) is rejected BEFORE execution without writing.
+	fb.files["/fill-4m.txt"] = bytes.Repeat([]byte("x"), 4*1024*1024)
+	fb.files["/fill-3750k.txt"] = bytes.Repeat([]byte("x"), 3840*1024) // 6*4MiB + 3.75MiB = 27.75 MiB (~256 KiB left under 28 MiB).
+	makeNearFullReads := func() []map[string]any {
+		var out []map[string]any
+		for i := 1; i <= 6; i++ {
+			out = append(out, map[string]any{
+				"jsonrpc": "2.0", "id": i, "method": "tools/call",
+				"params": map[string]any{"name": "drive9_read", "arguments": map[string]any{"path": "/fill-4m.txt", "max_bytes": 4 * 1024 * 1024}},
+			})
+		}
+		out = append(out, map[string]any{
+			"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+			"params": map[string]any{"name": "drive9_read", "arguments": map[string]any{"path": "/fill-3750k.txt", "max_bytes": 4 * 1024 * 1024}},
+		})
+		return out
+	}
+
+	longFitPath := "/" + strings.Repeat("p", 120*1024)
+	fitBatch := append(makeNearFullReads(), map[string]any{
+		"jsonrpc": "2.0", "id": 88, "method": "tools/call",
+		"params": map[string]any{"name": "drive9_write", "arguments": map[string]any{"path": longFitPath, "content": "ok"}},
+	})
+	rawFit, _ := json.Marshal(fitBatch)
+	var fitBuf bytes.Buffer
+	if err := srv.Serve(context.Background(), bytes.NewReader(append(rawFit, '\n')), &fitBuf); err != nil {
+		t.Fatalf("Serve near-budget fitting long-path write: %v", err)
+	}
+	if fitBuf.Len() > maxFrameBytes {
+		t.Fatalf("fitting long-path batch output = %d > %d", fitBuf.Len(), maxFrameBytes)
+	}
+	var fitResps []Response
+	if err := json.Unmarshal(bytes.TrimSpace(fitBuf.Bytes()), &fitResps); err != nil || len(fitResps) != 8 {
+		t.Fatalf("decode fitResps (len=%d): %v", len(fitResps), err)
+	}
+	fitWriteTR := decodeToolResult(t, fitResps[7])
+	if fitResps[7].Error != nil || fitWriteTR.IsError {
+		t.Fatalf("committed 120 KiB path write lost its success receipt: resp=%+v tr=%+v", fitResps[7], fitWriteTR)
+	}
+	if _, exists := fb.files[longFitPath]; !exists {
+		t.Fatal("expected 120 KiB path write to commit in fakeBackend")
+	}
+
+	longEscOverPath := "/" + strings.Repeat("\"\n", 50*1024) // 100 KiB raw -> ~350 KiB double-JSON escaped > ~256 KiB remaining.
+	overPathBatch := append(makeNearFullReads(), map[string]any{
+		"jsonrpc": "2.0", "id": 89, "method": "tools/call",
+		"params": map[string]any{"name": "drive9_write", "arguments": map[string]any{"path": longEscOverPath, "content": "must-not-commit"}},
+	})
+	rawOverPath, _ := json.Marshal(overPathBatch)
+	var overPathBuf bytes.Buffer
+	if err := srv.Serve(context.Background(), bytes.NewReader(append(rawOverPath, '\n')), &overPathBuf); err != nil {
+		t.Fatalf("Serve near-budget over-budget escaped long-path write: %v", err)
+	}
+	if overPathBuf.Len() > maxFrameBytes {
+		t.Fatalf("over-budget long-path batch output = %d > %d", overPathBuf.Len(), maxFrameBytes)
+	}
+	var overPathResps []Response
+	if err := json.Unmarshal(bytes.TrimSpace(overPathBuf.Bytes()), &overPathResps); err != nil || len(overPathResps) != 8 {
+		t.Fatalf("decode overPathResps (len=%d): %v", len(overPathResps), err)
+	}
+	if overPathResps[7].Error == nil || overPathResps[7].Error.Code != ErrCodeInvalidRequest {
+		t.Fatalf("expected pre-execution budget rejection for 350 KiB escaped write receipt, got %+v", overPathResps[7])
+	}
+	if _, exists := fb.files[longEscOverPath]; exists {
+		t.Fatal("escaped long-path write executed despite insufficient batch response budget")
 	}
 }
 

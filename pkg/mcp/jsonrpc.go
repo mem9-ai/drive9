@@ -16,18 +16,21 @@ import (
 const (
 	// maxBatchResponseBytes reserves 1 byte for the trailing newline so a
 	// serialized batch response line never exceeds maxFrameBytes (28 MiB).
-	maxBatchResponseBytes  = maxFrameBytes - 1
-	maxBatchItems          = 1024
-	maxRequestIDBytes      = 4096
-	maxGuaranteedItemBytes = 64 * 1024
+	maxBatchResponseBytes = maxFrameBytes - 1
+	maxBatchItems         = 1024
+	maxRequestIDBytes     = 4096
+	minReadItemBudget     = maxRequestIDBytes + 1024
 
-	// maxQueuedFrames and maxQueuedBytes bound in-memory request pipelining
-	// while an active request executes or stdout is blocked, applying stdio
-	// backpressure once reached while still accepting notifications/cancelled
-	// within normal pipelining depth.
-	lineChanBuffer  = 4
-	maxQueuedFrames = 12
-	maxQueuedBytes  = 4 * 1024 * 1024
+	// maxQueuedFrames and maxQueuedBytes bound pending executable requests while
+	// an active request runs or stdout is blocked. When full, Serve keeps reading
+	// stdin so notifications/cancelled always reaches active/queued requests:
+	// excess non-cancel requests are shed immediately into compact pre-encoded
+	// busy responses (discarding request bodies) up to maxOverflowBytes before
+	// applying OS pipe backpressure.
+	lineChanBuffer   = 4
+	maxQueuedFrames  = 12
+	maxQueuedBytes   = 4 * 1024 * 1024
+	maxOverflowBytes = 4 * 1024 * 1024
 )
 
 type readLineResult struct {
@@ -44,9 +47,10 @@ type inflightEntry struct {
 }
 
 type queuedFrame struct {
-	line    []byte
-	err     error
-	entries []*inflightEntry
+	line       []byte
+	err        error
+	entries    []*inflightEntry
+	preEncoded []byte
 }
 
 // Serve reads newline-delimited JSON-RPC 2.0 messages from r and writes
@@ -73,22 +77,27 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	}()
 
 	var (
-		queue       []queuedFrame
-		queuedBytes int
-		inputEOF    bool
-		activeDone  chan error
+		queue         []queuedFrame
+		execFrames    int
+		execBytes     int
+		overflowBytes int
+		inputEOF      bool
+		activeDone    chan error
 	)
 
 	updateStats := func() {
-		s.queuedFrames.Store(int64(len(queue)))
-		s.queuedBytes.Store(int64(queuedBytes))
+		s.queuedFrames.Store(int64(execFrames))
+		s.queuedBytes.Store(int64(execBytes))
+		s.overflowBytes.Store(int64(overflowBytes))
 	}
 	defer func() {
 		for _, qf := range queue {
 			s.releaseFrameEntries(qf.entries)
 		}
 		queue = nil
-		queuedBytes = 0
+		execFrames = 0
+		execBytes = 0
+		overflowBytes = 0
 		updateStats()
 	}()
 
@@ -99,7 +108,12 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		if len(queue) == 0 {
 			queue = nil
 		}
-		queuedBytes -= len(item.line)
+		if item.preEncoded != nil {
+			overflowBytes -= len(item.preEncoded)
+		} else {
+			execFrames--
+			execBytes -= len(item.line)
+		}
 		updateStats()
 		return item
 	}
@@ -107,6 +121,15 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	startNext := func() {
 		for activeDone == nil && len(queue) > 0 {
 			item := popQueue()
+
+			if item.preEncoded != nil {
+				ch := make(chan error, 1)
+				activeDone = ch
+				go func(payload []byte) {
+					ch <- s.writeRawFrame(w, payload)
+				}(item.preEncoded)
+				return
+			}
 
 			if item.err != nil {
 				if errors.Is(item.err, io.EOF) {
@@ -150,8 +173,11 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		}
 	}
 
-	canAcceptMore := func() bool {
-		return lineCh != nil && len(queue) < maxQueuedFrames && queuedBytes < maxQueuedBytes
+	canQueueExec := func() bool {
+		return execFrames < maxQueuedFrames && execBytes < maxQueuedBytes
+	}
+	canReadLine := func() bool {
+		return lineCh != nil && overflowBytes < maxOverflowBytes
 	}
 
 	ingestItem := func(item readLineResult, ok bool) {
@@ -169,6 +195,26 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 				return
 			}
 		}
+		// When the pending execution queue is full (by frame count or byte cap),
+		// shed incoming ordinary requests immediately into compact busy responses
+		// without retaining their raw request bodies or executing mutations, so
+		// Serve continues reading stdin and notifications/cancelled remains live.
+		if !canQueueExec() && (item.err == nil || errors.Is(item.err, io.EOF)) {
+			if errors.Is(item.err, io.EOF) {
+				inputEOF = true
+			}
+			if len(bytes.TrimSpace(item.line)) == 0 {
+				return
+			}
+			preEncoded := buildQueueOverflowPayload(item.line)
+			if preEncoded == nil {
+				return
+			}
+			queue = append(queue, queuedFrame{preEncoded: preEncoded})
+			overflowBytes += len(preEncoded)
+			updateStats()
+			return
+		}
 		var entries []*inflightEntry
 		if item.err == nil || errors.Is(item.err, io.EOF) {
 			entries = s.preRegisterFrame(ctx, item.line)
@@ -178,12 +224,13 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 			err:     item.err,
 			entries: entries,
 		})
-		queuedBytes += len(item.line)
+		execFrames++
+		execBytes += len(item.line)
 		updateStats()
 	}
 
 	drainReady := func() {
-		for canAcceptMore() {
+		for lineCh != nil && canQueueExec() {
 			select {
 			case item, ok := <-lineCh:
 				ingestItem(item, ok)
@@ -204,7 +251,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		}
 
 		var recvCh <-chan readLineResult
-		if canAcceptMore() {
+		if canReadLine() {
 			recvCh = lineCh
 		}
 
@@ -467,10 +514,7 @@ func (s *Server) handleBatchWithEntries(ctx context.Context, raw []byte, entries
 	budgetExceeded := false
 
 	for i, item := range items {
-		minExecCost := maxGuaranteedItemBytes + 1
-		if rejCost := len(rejectResps[i]) + 1; rejCost > minExecCost {
-			minExecCost = rejCost
-		}
+		minExecCost, isMutation := mutationResponseUpperBound(item, len(rejectResps[i]))
 		if budgetExceeded || usedPlusOne+minExecCost+suffixCost[i+1] > maxBatchResponseBytes {
 			budgetExceeded = true
 			s.releaseInflightEntry(entryAt(entries, i))
@@ -489,9 +533,10 @@ func (s *Server) handleBatchWithEntries(ctx context.Context, raw []byte, entries
 		if err != nil {
 			return fmt.Errorf("marshal batch response item: %w", err)
 		}
-		if usedPlusOne+len(b)+1+suffixCost[i+1] > maxBatchResponseBytes {
-			// Only read-only responses can exceed maxGuaranteedItemBytes (64 KiB);
-			// substitute the pre-sized rejection so total output stays <= 28 MiB.
+		if !isMutation && usedPlusOne+len(b)+1+suffixCost[i+1] > maxBatchResponseBytes {
+			// Read-only responses exceeding remaining budget fall back to the
+			// pre-sized rejection; mutating requests already reserved their exact
+			// worst-case response bound above so their receipts are never replaced.
 			budgetExceeded = true
 			rb := rejectResps[i]
 			if rb == nil {
@@ -691,6 +736,150 @@ func errorResponse(id json.RawMessage, code int, msg string) *Response {
 func invalidParamsError(msg string) *RPCError {
 	return &RPCError{
 		Code:    ErrCodeInvalidParams,
-		Message: msg,
+		Message: truncateUTF8Bytes(msg, maxSanitizedErrorBytes),
 	}
+}
+
+func buildQueueOverflowPayload(line []byte) []byte {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if !json.Valid(trimmed) {
+		b, _ := json.Marshal(errorResponse(json.RawMessage("null"), ErrCodeParse, "invalid JSON"))
+		return b
+	}
+	if trimmed[0] == '[' {
+		var items []json.RawMessage
+		if json.Unmarshal(trimmed, &items) != nil || len(items) == 0 || len(items) > maxBatchItems {
+			b, _ := json.Marshal(errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "invalid or oversized JSON-RPC batch"))
+			return b
+		}
+		resps := make([]*Response, 0, len(items))
+		for _, item := range items {
+			if r := rejectItemQueueFull(item); r != nil {
+				resps = append(resps, r)
+			}
+		}
+		if len(resps) == 0 {
+			return nil
+		}
+		b, _ := json.Marshal(resps)
+		return b
+	}
+	r := rejectItemQueueFull(trimmed)
+	if r == nil {
+		return nil
+	}
+	b, _ := json.Marshal(r)
+	return b
+}
+
+func rejectItemQueueFull(raw []byte) *Response {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "JSON-RPC request must be an object")
+	}
+	var env rawRequestEnvelope
+	if json.Unmarshal(trimmed, &env) != nil {
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "invalid JSON-RPC request")
+	}
+	rawID := bytes.TrimSpace(env.ID)
+	if len(rawID) == 0 {
+		var ver, method string
+		if json.Unmarshal(env.JSONRPC, &ver) == nil && ver == JSONRPCVersion &&
+			json.Unmarshal(env.Method, &method) == nil && strings.TrimSpace(method) != "" {
+			return nil
+		}
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "request must set jsonrpc \"2.0\" and a non-empty method")
+	}
+	if !isValidRequestID(rawID) {
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "request id must be a string or integer")
+	}
+	return errorResponse(rawID, ErrCodeServerBusy, "pending request queue full")
+}
+
+// mutationResponseUpperBound computes a strict pre-execution byte upper bound on
+// len(json.Marshal(resp))+1 for any mutating tools/call item, accounting for
+// double-JSON escaping of echoed path / src+dst strings regardless of path length.
+func mutationResponseUpperBound(raw []byte, rejLen int) (int, bool) {
+	minBound := minReadItemBudget
+	if rejLen+1 > minBound {
+		minBound = rejLen + 1
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return minBound, false
+	}
+	var env rawRequestEnvelope
+	if json.Unmarshal(trimmed, &env) != nil {
+		return minBound, false
+	}
+	rawID := bytes.TrimSpace(env.ID)
+	if len(rawID) == 0 || !isValidRequestID(rawID) {
+		return minBound, false
+	}
+	var ver, method string
+	if json.Unmarshal(env.JSONRPC, &ver) != nil || ver != JSONRPCVersion {
+		return minBound, false
+	}
+	if json.Unmarshal(env.Method, &method) != nil || method != "tools/call" {
+		return minBound, false
+	}
+	var params CallToolParams
+	if json.Unmarshal(env.Params, &params) != nil {
+		return minBound, false
+	}
+	switch params.Name {
+	case "drive9_write", "drive9_append", "drive9_mkdir", "drive9_mv", "drive9_rm":
+	default:
+		return minBound, false
+	}
+	var pathArgs struct {
+		Path string `json:"path"`
+		Src  string `json:"src"`
+		Dst  string `json:"dst"`
+	}
+	argTrim := bytes.TrimSpace(params.Arguments)
+	if len(argTrim) == 0 || argTrim[0] != '{' || json.Unmarshal(argTrim, &pathArgs) != nil {
+		total := len(rawID) + 7*maxSanitizedErrorBytes + 4096
+		if rejLen+1 > total {
+			total = rejLen + 1
+		}
+		return total, true
+	}
+	pathCost := escapedDisplayPathBound(pathArgs.Path) +
+		escapedDisplayPathBound(pathArgs.Src) +
+		escapedDisplayPathBound(pathArgs.Dst)
+	total := len(rawID) + pathCost + 7*maxSanitizedErrorBytes + 4096
+	if rejLen+1 > total {
+		total = rejLen + 1
+	}
+	return total, true
+}
+
+func escapedDisplayPathBound(raw string) int {
+	if raw == "" {
+		return 16
+	}
+	cleaned, err := normalizePath(raw, true)
+	if err != nil {
+		// Invalid paths fail before any Backend mutation and are truncated to maxSanitizedErrorBytes.
+		return 16
+	}
+	n := 16
+	for i := 0; i < len(cleaned); i++ {
+		b := cleaned[i]
+		switch {
+		case b == '"' || b == '\\':
+			n += 4
+		case b == '\n' || b == '\r' || b == '\t':
+			n += 3
+		case b < 0x20 || b == '<' || b == '>' || b == '&' || b >= 0x80:
+			n += 7
+		default:
+			n++
+		}
+	}
+	return n
 }

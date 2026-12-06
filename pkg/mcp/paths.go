@@ -39,7 +39,7 @@ func (s *Server) resolveScopedPath(raw string, isDir bool, allowEmpty bool) (str
 	}
 	cleaned, err := normalizePath(raw, isDir)
 	if err != nil {
-		return "", fmt.Errorf("invalid path %q: %w", raw, err)
+		return "", errors.New(truncateUTF8Bytes(fmt.Sprintf("invalid path %q: %v", raw, err), maxSanitizedErrorBytes))
 	}
 	if s.rootPrefix == "/" {
 		return cleaned, nil
@@ -54,13 +54,13 @@ func (s *Server) resolveScopedPath(raw string, isDir bool, allowEmpty bool) (str
 	if isDir {
 		out, err := pathutil.CanonicalizeDir(combined)
 		if err != nil {
-			return "", errors.New(s.redactRootPrefix(err.Error()))
+			return "", errors.New(truncateUTF8Bytes(s.redactRootPrefix(err.Error()), maxSanitizedErrorBytes))
 		}
 		return out, nil
 	}
 	out, err := pathutil.Canonicalize(combined)
 	if err != nil {
-		return "", errors.New(s.redactRootPrefix(err.Error()))
+		return "", errors.New(truncateUTF8Bytes(s.redactRootPrefix(err.Error()), maxSanitizedErrorBytes))
 	}
 	return out, nil
 }

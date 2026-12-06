@@ -18,6 +18,7 @@ const (
 	ErrCodeMethodNotFound = -32601
 	ErrCodeInvalidParams  = -32602
 	ErrCodeInternal       = -32603
+	ErrCodeServerBusy     = -32000
 )
 
 var supportedProtocolVersions = map[string]bool{

@@ -53,11 +53,12 @@ type Server struct {
 	maxReadBytes  int64
 	serverVersion string
 
-	mu           sync.Mutex
-	inflightMu   sync.Mutex
-	inflight     map[string][]*inflightEntry
-	queuedFrames atomic.Int64
-	queuedBytes  atomic.Int64
+	mu            sync.Mutex
+	inflightMu    sync.Mutex
+	inflight      map[string][]*inflightEntry
+	queuedFrames  atomic.Int64
+	queuedBytes   atomic.Int64
+	overflowBytes atomic.Int64
 }
 
 // NewWithConfig validates cfg and returns an initialized MCP Server.
