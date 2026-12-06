@@ -22,13 +22,14 @@ const (
 	minReadItemBudget     = maxRequestIDBytes + 1024
 
 	// maxQueuedFrames and maxQueuedBytes bound pending executable requests while
-	// an active request runs or stdout is blocked. When full, Serve keeps reading
-	// stdin so notifications/cancelled always reaches active/queued requests:
-	// excess non-cancel requests are shed immediately into compact pre-encoded
-	// busy responses (discarding request bodies) up to maxOverflowBytes before
-	// applying OS pipe backpressure.
-	lineChanBuffer   = 4
+	// an active request runs or stdout is blocked. When the executable queue is
+	// full, Serve continues reading stdin so notifications/cancelled still reaches
+	// active/queued requests while shedding excess ordinary or oversized-frame
+	// errors into compact pre-encoded responses up to maxOverflowBytes (4 MiB).
+	// Once overflowBytes >= maxOverflowBytes, stdin reading pauses (recvCh = nil)
+	// as the terminal backpressure bound until responses drain or ctx cancels.
 	maxQueuedFrames  = 12
+	lineChanBuffer   = maxQueuedFrames + 4
 	maxQueuedBytes   = 4 * 1024 * 1024
 	maxOverflowBytes = 4 * 1024 * 1024
 )
@@ -57,7 +58,8 @@ type queuedFrame struct {
 // responses to w until EOF or ctx cancellation. Requests execute in strict FIFO
 // order while the control loop remains responsive to ctx cancellation (even
 // during a blocked stdout write) and notifications/cancelled frames (including
-// immediate post-request and queued-request cancellations).
+// immediate post-request, queued-request, and full-exec-queue cancellations up
+// to the maxOverflowBytes backpressure ceiling).
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	br := bufio.NewReaderSize(r, 64*1024)
 	lineCh := make(chan readLineResult, lineChanBuffer)
@@ -174,7 +176,21 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	}
 
 	canQueueExec := func() bool {
-		return execFrames < maxQueuedFrames && execBytes < maxQueuedBytes
+		pendingFrames := execFrames
+		pendingBytes := execBytes
+		if activeDone == nil && execFrames > 0 {
+			// When idle, the head executable frame is about to be dispatched by
+			// startNext(); count only frames queued behind that head against the
+			// pending queue cap.
+			pendingFrames--
+			for i := range queue {
+				if queue[i].preEncoded == nil {
+					pendingBytes -= len(queue[i].line)
+					break
+				}
+			}
+		}
+		return pendingFrames < maxQueuedFrames && pendingBytes < maxQueuedBytes
 	}
 	canReadLine := func() bool {
 		return lineCh != nil && overflowBytes < maxOverflowBytes
@@ -186,20 +202,34 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 			inputEOF = true
 			return
 		}
-		if item.err == nil || errors.Is(item.err, io.EOF) {
-			if targetID, isCancel := parseCancelNotificationLine(item.line); isCancel {
-				s.cancelInflight(targetID)
-				if errors.Is(item.err, io.EOF) {
-					inputEOF = true
-				}
+		if item.err != nil && !errors.Is(item.err, io.EOF) {
+			if errors.Is(item.err, errFrameTooLarge) {
+				preEncoded, _ := json.Marshal(errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, item.err.Error()))
+				queue = append(queue, queuedFrame{preEncoded: preEncoded})
+				overflowBytes += len(preEncoded)
+				updateStats()
 				return
 			}
+			// Terminal reader error: reader goroutine exits after sending this once.
+			lineCh = nil
+			inputEOF = true
+			queue = append(queue, queuedFrame{err: item.err})
+			execFrames++
+			updateStats()
+			return
+		}
+		if targetID, isCancel := parseCancelNotificationLine(item.line); isCancel {
+			s.cancelInflight(targetID)
+			if errors.Is(item.err, io.EOF) {
+				inputEOF = true
+			}
+			return
 		}
 		// When the pending execution queue is full (by frame count or byte cap),
 		// shed incoming ordinary requests immediately into compact busy responses
 		// without retaining their raw request bodies or executing mutations, so
-		// Serve continues reading stdin and notifications/cancelled remains live.
-		if !canQueueExec() && (item.err == nil || errors.Is(item.err, io.EOF)) {
+		// Serve continues reading stdin up to maxOverflowBytes.
+		if !canQueueExec() {
 			if errors.Is(item.err, io.EOF) {
 				inputEOF = true
 			}
@@ -215,10 +245,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 			updateStats()
 			return
 		}
-		var entries []*inflightEntry
-		if item.err == nil || errors.Is(item.err, io.EOF) {
-			entries = s.preRegisterFrame(ctx, item.line)
-		}
+		entries := s.preRegisterFrame(ctx, item.line)
 		queue = append(queue, queuedFrame{
 			line:    item.line,
 			err:     item.err,
@@ -230,7 +257,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	}
 
 	drainReady := func() {
-		for lineCh != nil && canQueueExec() {
+		for canReadLine() {
 			select {
 			case item, ok := <-lineCh:
 				ingestItem(item, ok)
@@ -835,6 +862,7 @@ func mutationResponseUpperBound(raw []byte, rejLen int) (int, bool) {
 	default:
 		return minBound, false
 	}
+	idBytes := marshaledRawIDBytes(rawID)
 	var pathArgs struct {
 		Path string `json:"path"`
 		Src  string `json:"src"`
@@ -842,7 +870,7 @@ func mutationResponseUpperBound(raw []byte, rejLen int) (int, bool) {
 	}
 	argTrim := bytes.TrimSpace(params.Arguments)
 	if len(argTrim) == 0 || argTrim[0] != '{' || json.Unmarshal(argTrim, &pathArgs) != nil {
-		total := len(rawID) + 7*maxSanitizedErrorBytes + 4096
+		total := idBytes + 7*maxSanitizedErrorBytes + 4096
 		if rejLen+1 > total {
 			total = rejLen + 1
 		}
@@ -851,11 +879,18 @@ func mutationResponseUpperBound(raw []byte, rejLen int) (int, bool) {
 	pathCost := escapedDisplayPathBound(pathArgs.Path) +
 		escapedDisplayPathBound(pathArgs.Src) +
 		escapedDisplayPathBound(pathArgs.Dst)
-	total := len(rawID) + pathCost + 7*maxSanitizedErrorBytes + 4096
+	total := idBytes + pathCost + 7*maxSanitizedErrorBytes + 4096
 	if rejLen+1 > total {
 		total = rejLen + 1
 	}
 	return total, true
+}
+
+func marshaledRawIDBytes(rawID []byte) int {
+	if encoded, err := json.Marshal(json.RawMessage(rawID)); err == nil {
+		return len(encoded)
+	}
+	return 6 * len(rawID)
 }
 
 func escapedDisplayPathBound(raw string) int {

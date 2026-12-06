@@ -223,6 +223,13 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 	}()
 
 	<-bigWriterDone
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srvBytes.queuedFrames.Load() == 2 && srvBytes.overflowBytes.Load() > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if qf := srvBytes.queuedFrames.Load(); qf != 2 {
 		t.Fatalf("expected exactly 2 frames retained before byte shedding: queuedFrames=%d queuedBytes=%d", qf, srvBytes.queuedBytes.Load())
 	}
@@ -237,6 +244,54 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 	}
 	if gotLines := strings.Split(strings.TrimSpace(drained.String()), "\n"); len(gotLines) != 10 {
 		t.Fatalf("drained %d lines, want 10", len(gotLines))
+	}
+
+	// 4. Continuous oversized (>28 MiB, errFrameTooLarge) frames while Request #0 is blocked
+	// must be accounted under overflowBytes (never growing execFrames) and keep stdin cancel live.
+	bgOver := &blockingGrepBackend{fakeBackend: *newFakeBackend(), started: make(chan struct{})}
+	srvOver, err := NewWithConfig(Config{Backend: bgOver})
+	if err != nil {
+		t.Fatalf("NewWithConfig srvOver: %v", err)
+	}
+	oInR, oInW := io.Pipe()
+	var oOut bytes.Buffer
+	oDone := make(chan error, 1)
+	go func() {
+		oDone <- srvOver.Serve(context.Background(), oInR, &oOut)
+	}()
+	_, _ = io.WriteString(oInW, `{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"hold"}}}`+"\n")
+	<-bgOver.started
+
+	const oversizedCount = maxQueuedFrames + 3 // 15 > maxQueuedFrames (12)
+	chunk1M := bytes.Repeat([]byte("z"), 1024*1024)
+	for i := 0; i < oversizedCount; i++ {
+		for m := 0; m < 28; m++ {
+			_, _ = oInW.Write(chunk1M)
+		}
+		_, _ = oInW.Write([]byte("extra-over-28mib\n"))
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srvOver.overflowBytes.Load() >= int64(oversizedCount*60) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if qf := srvOver.queuedFrames.Load(); qf != 0 {
+		t.Fatalf("oversized frames incremented exec queuedFrames = %d, want 0", qf)
+	}
+	if ob := srvOver.overflowBytes.Load(); ob <= 0 || ob > 4096 {
+		t.Fatalf("unexpected overflowBytes for %d oversized frames: %d", oversizedCount, ob)
+	}
+	_, _ = io.WriteString(oInW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0}}`+"\n")
+	_, _ = io.WriteString(oInW, `{"jsonrpc":"2.0","id":99,"method":"ping"}`+"\n")
+	_ = oInW.Close()
+	if err := <-oDone; err != nil {
+		t.Fatalf("Serve continuous oversized frames: %v", err)
+	}
+	oLines := strings.Split(strings.TrimSpace(oOut.String()), "\n")
+	if len(oLines) != oversizedCount+2 {
+		t.Fatalf("got %d lines after oversized burst, want %d", len(oLines), oversizedCount+2)
 	}
 }
 
@@ -281,6 +336,64 @@ func TestImmediateAndQueuedRequestCancellation(t *testing.T) {
 		_ = json.Unmarshal([]byte(lines[1]), &r1)
 		if string(r0.ID) != "101" || r0.Error == nil || string(r1.ID) != "102" || r1.Error != nil {
 			t.Fatalf("iter %d unexpected responses: r0=%+v r1=%+v", iter, r0, r1)
+		}
+	}
+
+	// 1b. Single >= 5 MiB write request (> maxQueuedBytes=4 MiB) immediately followed by
+	// notifications/cancelled under GOMAXPROCS=1 (20 runs) must drain cancel before startNext().
+	largeContent := strings.Repeat("m", 3584*1024)
+	largeWS := strings.Repeat(" ", 1600*1024)
+	largeBurst := strings.Join([]string{
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":101,"method":"tools/call",%s"params":{"name":"drive9_write","arguments":{"path":"/immediate-5m-never.txt","content":%q}}}`, largeWS, largeContent),
+		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":101,"reason":"immediate >4MiB"}}`,
+		`{"jsonrpc":"2.0","id":102,"method":"ping"}`,
+	}, "\n") + "\n"
+	for iter := 0; iter < 10; iter++ {
+		fb := newFakeBackend()
+		srv, err := NewWithConfig(Config{Backend: fb})
+		if err != nil {
+			t.Fatalf("NewWithConfig: %v", err)
+		}
+		var out bytes.Buffer
+		if err := srv.Serve(context.Background(), strings.NewReader(largeBurst), &out); err != nil {
+			t.Fatalf("largeBurst iter %d Serve: %v", iter, err)
+		}
+		if _, exists := fb.files["/immediate-5m-never.txt"]; exists {
+			t.Fatalf("largeBurst iter %d: >=5 MiB write executed despite immediate cancellation", iter)
+		}
+		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("largeBurst iter %d: got %d responses, want 2", iter, len(lines))
+		}
+		var lr0, lr1 Response
+		_ = json.Unmarshal([]byte(lines[0]), &lr0)
+		_ = json.Unmarshal([]byte(lines[1]), &lr1)
+		if lr0.Error == nil || lr1.Error != nil {
+			t.Fatalf("largeBurst iter %d: lr0=%+v lr1=%+v", iter, lr0, lr1)
+		}
+	}
+
+	// 1c. 13-request burst (head write + 12 queued pings filling maxQueuedFrames) immediately
+	// followed by notifications/cancelled for id=1 under GOMAXPROCS=1 (20 runs).
+	var burst13Lines []string
+	burst13Lines = append(burst13Lines, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drive9_write","arguments":{"path":"/burst13-never.txt","content":"bad"}}}`)
+	for id := 2; id <= maxQueuedFrames+1; id++ {
+		burst13Lines = append(burst13Lines, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"ping"}`, id))
+	}
+	burst13Lines = append(burst13Lines, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"burst13"}}`)
+	burst13Input := strings.Join(burst13Lines, "\n") + "\n"
+	for iter := 0; iter < 20; iter++ {
+		fb := newFakeBackend()
+		srv, err := NewWithConfig(Config{Backend: fb})
+		if err != nil {
+			t.Fatalf("NewWithConfig: %v", err)
+		}
+		var out bytes.Buffer
+		if err := srv.Serve(context.Background(), strings.NewReader(burst13Input), &out); err != nil {
+			t.Fatalf("burst13 iter %d Serve: %v", iter, err)
+		}
+		if _, exists := fb.files["/burst13-never.txt"]; exists {
+			t.Fatalf("burst13 iter %d: head write executed despite immediate cancellation after 12-item burst", iter)
 		}
 	}
 
@@ -534,6 +647,52 @@ func TestBatchStrict28MiBBudgetEscapingOversizedIDAndManyRejects(t *testing.T) {
 	}
 	if _, exists := fb.files[longEscOverPath]; exists {
 		t.Fatal("escaped long-path write executed despite insufficient batch response budget")
+	}
+
+	// 6. Near-budget (~44 KiB remaining, inside [36912, 49003]) + literal '<' 4096-byte string ID
+	// (6x HTML-escaped by Go json.Marshal to 24,566 bytes) + write InvalidParams with '<' unknown field (~24.4 KiB):
+	// must NOT breach 28 MiB!
+	var sixBuf bytes.Buffer
+	sixOnly, _ := json.Marshal(makeNearFullReads()[:6])
+	if err := srv.Serve(context.Background(), bytes.NewReader(append(sixOnly, '\n')), &sixBuf); err != nil {
+		t.Fatalf("measure 6 reads: %v", err)
+	}
+	// Choose 7th file size so 7 reads leave ~44,000 bytes (< 49,003 actual error size, > 36,912 old underestimate).
+	sevenTargetRemaining := 44000
+	seventhContentLen := (maxBatchResponseBytes - sevenTargetRemaining) - (sixBuf.Len() - 1) - 160
+	fb.files["/fill-44k-gap.txt"] = bytes.Repeat([]byte("x"), seventhContentLen)
+
+	var rawItems []string
+	for i := 1; i <= 6; i++ {
+		rawItems = append(rawItems, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"drive9_read","arguments":{"path":"/fill-4m.txt","max_bytes":4194304}}}`, i))
+	}
+	rawItems = append(rawItems, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"drive9_read","arguments":{"path":"/fill-44k-gap.txt","max_bytes":4194304}}}`)
+	// Raw JSON wire ID is 4096 bytes ("<" * 4094 inside quotes), valid per maxRequestIDBytes, expanding 6x on output.
+	angleID := strings.Repeat("<", 4094)
+	angleUnknownField := strings.Repeat("<", 4500)
+	rawItems = append(rawItems, fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":"%s","method":"tools/call","params":{"name":"drive9_write","arguments":{"path":"/angle-never.txt","content":"x","%s":1}}}`,
+		angleID, angleUnknownField,
+	))
+	rawAngleBatch := "[" + strings.Join(rawItems, ",") + "]\n"
+	var angleBuf bytes.Buffer
+	if err := srv.Serve(context.Background(), strings.NewReader(rawAngleBatch), &angleBuf); err != nil {
+		t.Fatalf("Serve angle-ID batch: %v", err)
+	}
+	if angleBuf.Len() > maxFrameBytes {
+		t.Fatalf("angle-ID batch output = %d bytes, breached 28 MiB (%d)", angleBuf.Len(), maxFrameBytes)
+	}
+	var angleResps []Response
+	if err := json.Unmarshal(bytes.TrimSpace(angleBuf.Bytes()), &angleResps); err != nil || len(angleResps) != 8 {
+		t.Fatalf("decode angleResps (len=%d): %v", len(angleResps), err)
+	}
+	var echoedAngleID string
+	_ = json.Unmarshal(angleResps[7].ID, &echoedAngleID)
+	if echoedAngleID != angleID || angleResps[7].Error == nil {
+		t.Fatalf("angle-ID trailing item unexpected response: idMatch=%v err=%+v", echoedAngleID == angleID, angleResps[7].Error)
+	}
+	if _, exists := fb.files["/angle-never.txt"]; exists {
+		t.Fatal("/angle-never.txt should not be written")
 	}
 }
 
