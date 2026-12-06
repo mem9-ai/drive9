@@ -4588,9 +4588,21 @@ func (h *bufferingHandle) IsRemoteNamespaceReadable() bool {
 // treated as a local image: fail closed, the tier below decides.
 func (w *Writeback) pathHasLocalImage(h *bufferingHandle) bool {
 	ino, path := w.identityOf(h)
+	hID := h.snapshotIdentity()
+	if ino != 0 && hID.ino == 0 {
+		hID.ino = ino
+	}
+	if hID.path == "" {
+		hID.path = path
+	}
 	if w.wbCache != nil {
-		if _, ok := w.wbCache.GetMeta(path); ok {
-			return true
+		if meta, ok := w.wbCache.GetMeta(path); ok && meta != nil {
+			h.mu.Lock()
+			compat := h.containsPendingPayloadLocked(meta, pendingGenCache) || h.compatibleCacheMetaLocked(meta)
+			h.mu.Unlock()
+			if compat {
+				return true
+			}
 		}
 	}
 	for _, sib := range w.inodeHandles(ino, path) {
@@ -4600,7 +4612,7 @@ func (w *Writeback) pathHasLocalImage(h *bufferingHandle) bool {
 		if !sib.mu.TryLock() {
 			return true
 		}
-		dirty := sib.dirty && sib.buf != nil && sib.isLinkedActiveLocked()
+		dirty := sib.dirty && sib.buf != nil && sib.matchesSiblingIdentityLocked(hID)
 		sib.mu.Unlock()
 		if dirty {
 			return true
@@ -4711,7 +4723,9 @@ func (h *bufferingHandle) Read(ctx context.Context, off int64, dest []byte) (int
 			// reads always consult live sibling writers first. Never acquire
 			// sibling handle mutexes while h.mu is held.
 			if h.w.wbCache != nil {
-				if _, ok := h.w.wbCache.GetMeta(path); ok && !h.w.hasDirtySiblingTry(path, h) {
+				if meta, ok := h.w.wbCache.GetMeta(path); ok && meta != nil &&
+					(h.containsPendingPayloadLocked(meta, pendingGenCache) || h.compatibleCacheMetaLocked(meta)) &&
+					!h.w.hasDirtySiblingTryForIdentity(path, h, h.snapshotIdentityLocked()) {
 					if err := h.ensureBufferLocked(ctx); err == nil && h.buf != nil {
 						if err := h.buf.EnsurePartsForWrite(off, int64(len(dest))); err != nil {
 							h.mu.Unlock()
@@ -4756,11 +4770,16 @@ func (h *bufferingHandle) Read(ctx context.Context, off int64, dest []byte) (int
 			return 0, nil // nothing written yet
 		}
 		if !unlinked && h.w.wbCache != nil && !h.w.isLedgerOwned(path) {
-			if data, ok := h.w.wbCache.Get(path); ok {
-				if off < 0 || off >= int64(len(data)) {
-					return 0, nil
+			if meta, data, ok := h.w.wbCache.GetMetaAndView(path); ok && meta != nil {
+				h.mu.Lock()
+				compat := h.containsPendingPayloadLocked(meta, pendingGenCache) || h.compatibleCacheMetaLocked(meta)
+				h.mu.Unlock()
+				if compat {
+					if off < 0 || off >= int64(len(data)) {
+						return 0, nil
+					}
+					return copy(dest, data[off:]), nil
 				}
-				return copy(dest, data[off:]), nil
 			}
 		}
 		// An ANONYMOUS fd (its name was unlinked or overwritten) reads its
@@ -4929,28 +4948,19 @@ func (h *bufferingHandle) Read(ctx context.Context, off int64, dest []byte) (int
 // a dirty buffer (fall through to the staged/remote tiers).
 func (h *bufferingHandle) readLiveWriter(ctx context.Context, off int64, dest []byte) (int, bool, error) {
 	h.mu.Lock()
-	path := h.path
 	unlinked := h.unlinked
-	myObjGen := h.objGen
-	myOrigin := h.originProvenanceLocked()
+	myID := h.snapshotIdentityLocked()
 	h.mu.Unlock()
 	if unlinked {
 		return 0, false, nil
 	}
-	hasMyOrigin := !isUnstampedOrigin(myOrigin)
-	writer := h.w.dirtyLiveWriterAtPath(path, h)
+	writer := h.w.dirtyLiveWriterAtPath(myID.path, h)
 	if writer == nil {
 		return 0, false, nil
 	}
 	writer.mu.Lock()
 	defer writer.mu.Unlock()
-	if !writer.dirty || writer.buf == nil || !writer.isLinkedActiveLocked() {
-		return 0, false, nil
-	}
-	if myObjGen != 0 && writer.objGen != 0 && writer.objGen != myObjGen {
-		return 0, false, nil
-	}
-	if hasMyOrigin && !writer.compatibleOriginLocked(myOrigin, 0) {
+	if !writer.dirty || writer.buf == nil || !writer.matchesSiblingIdentityLocked(myID) {
 		return 0, false, nil
 	}
 	if err := writer.ensureBufferLocked(ctx); err != nil || writer.buf == nil {
@@ -9471,6 +9481,12 @@ func (w *Writeback) dirtyLiveWriterAtPath(path string, skip *bufferingHandle) *b
 	if w == nil {
 		return nil
 	}
+	hasSkip := skip != nil
+	var skipID handleIdentitySnap
+	if hasSkip {
+		skipID = skip.snapshotIdentity()
+		skipID.path = path
+	}
 	w.regMu.Lock()
 	handles := make([]*bufferingHandle, 0, len(w.liveByPath[path]))
 	for h := range w.liveByPath[path] {
@@ -9483,7 +9499,8 @@ func (w *Writeback) dirtyLiveWriterAtPath(path string, skip *bufferingHandle) *b
 	var bestSeq uint64
 	for _, h := range handles {
 		h.mu.Lock()
-		ok := h.path == path && h.dirty && h.buf != nil && h.isLinkedActiveLocked()
+		ok := h.path == path && h.dirty && h.buf != nil &&
+			((!hasSkip && h.isLinkedActiveLocked()) || (hasSkip && h.matchesSiblingIdentityLocked(skipID)))
 		seq := h.mutSeq
 		h.mu.Unlock()
 		if ok && (best == nil || seq >= bestSeq) {
@@ -9494,14 +9511,16 @@ func (w *Writeback) dirtyLiveWriterAtPath(path string, skip *bufferingHandle) *b
 	return best
 }
 
-// snapshotDirtySiblingBytes copies the newest dirty sibling buffer at path when
-// it can be materialized in memory, enumerating w.liveSet lock-free and using
-// non-blocking TryLock so callers holding h.mu (or admitFtruncate holding all
-// sibling mutexes) never acquire regMu or invert lock order.
-func (w *Writeback) snapshotDirtySiblingBytes(path string, skip *bufferingHandle) ([]byte, bool) {
+// snapshotDirtySiblingBytesForIdentity copies the newest compatible dirty sibling
+// buffer at path when it can be materialized in memory, enumerating w.liveSet
+// lock-free and using non-blocking TryLock so callers holding h.mu never acquire
+// regMu or invert lock order.
+func (w *Writeback) snapshotDirtySiblingBytesForIdentity(path string, skip *bufferingHandle, skipID handleIdentitySnap) ([]byte, bool) {
 	if w == nil || path == "" {
 		return nil, false
 	}
+	hasSkip := skip != nil
+	skipID.path = path
 	var best []byte
 	var bestSeq uint64
 	found := false
@@ -9516,7 +9535,8 @@ func (w *Writeback) snapshotDirtySiblingBytes(path string, skip *bufferingHandle
 		if !sib.mu.TryLock() {
 			return true
 		}
-		if sib.path == path && sib.dirty && sib.buf != nil && sib.isLinkedActiveLocked() {
+		if sib.path == path && sib.dirty && sib.buf != nil &&
+			((!hasSkip && sib.isLinkedActiveLocked()) || (hasSkip && sib.matchesSiblingIdentityLocked(skipID))) {
 			sibSize := sib.buf.Size()
 			if sib.buf.CanMaterializeFull() {
 				if !found || sib.mutSeq >= bestSeq {
@@ -9841,10 +9861,12 @@ func (w *Writeback) hasPendingNewState(path string) bool {
 // hasDirtySiblingTry performs a non-blocking check (safe while another handle's
 // mutex is held, without acquiring regMu) for whether any sibling handle at
 // path currently holds a dirty buffer.
-func (w *Writeback) hasDirtySiblingTry(path string, exclude *bufferingHandle) bool {
+func (w *Writeback) hasDirtySiblingTryForIdentity(path string, exclude *bufferingHandle, excludeID handleIdentitySnap) bool {
 	if w == nil || path == "" {
 		return false
 	}
+	hasExclude := exclude != nil
+	excludeID.path = path
 	foundDirty := false
 	w.liveSet.Range(func(key, val any) bool {
 		sib, ok := key.(*bufferingHandle)
@@ -9858,7 +9880,8 @@ func (w *Writeback) hasDirtySiblingTry(path string, exclude *bufferingHandle) bo
 			foundDirty = true
 			return false
 		}
-		dirty := sib.path == path && sib.isLinkedActiveLocked() && sib.dirty && sib.buf != nil
+		dirty := sib.path == path && sib.dirty && sib.buf != nil &&
+			((!hasExclude && sib.isLinkedActiveLocked()) || (hasExclude && sib.matchesSiblingIdentityLocked(excludeID)))
 		sib.mu.Unlock()
 		if dirty {
 			foundDirty = true
@@ -11630,7 +11653,7 @@ func (h *bufferingHandle) ensureBufferLocked(ctx context.Context) error {
 		return nil
 	}
 	if h.reopenedNoCreat && !h.unlinked {
-		if sibImg, ok := h.w.snapshotDirtySiblingBytes(h.path, h); ok && len(sibImg) > 0 {
+		if sibImg, ok := h.w.snapshotDirtySiblingBytesForIdentity(h.path, h, h.snapshotIdentityLocked()); ok && len(sibImg) > 0 {
 			if _, err := h.buf.Write(0, sibImg); err != nil {
 				return err
 			}

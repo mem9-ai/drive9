@@ -52,6 +52,51 @@ func (h *bufferingHandle) isLinkedActiveLocked() bool {
 	return !h.unlinked && !h.closed && !h.ambiguousRenameFence
 }
 
+type handleIdentitySnap struct {
+	path      string
+	ino       uint64
+	objGen    uint64
+	origin    staging.OriginProvenance
+	hasOrigin bool
+}
+
+func (h *bufferingHandle) snapshotIdentityLocked() handleIdentitySnap {
+	o := h.originProvenanceLocked()
+	return handleIdentitySnap{
+		path:      h.path,
+		ino:       h.ino,
+		objGen:    h.objGen,
+		origin:    o,
+		hasOrigin: !isUnstampedOrigin(o),
+	}
+}
+
+func (h *bufferingHandle) snapshotIdentity() handleIdentitySnap {
+	if h == nil {
+		return handleIdentitySnap{}
+	}
+	h.mu.Lock()
+	s := h.snapshotIdentityLocked()
+	h.mu.Unlock()
+	return s
+}
+
+func (sib *bufferingHandle) matchesSiblingIdentityLocked(id handleIdentitySnap) bool {
+	if !sib.isLinkedActiveLocked() {
+		return false
+	}
+	if sib.path != id.path {
+		return true
+	}
+	if id.ino != 0 && sib.ino != 0 && sib.ino != id.ino {
+		return false
+	}
+	if id.objGen != 0 && sib.objGen != 0 && id.objGen != sib.objGen {
+		return false
+	}
+	return !id.hasOrigin || sib.compatibleOriginLocked(id.origin, 0)
+}
+
 func (h *bufferingHandle) currentObjGen() uint64 {
 	if h == nil {
 		return 0

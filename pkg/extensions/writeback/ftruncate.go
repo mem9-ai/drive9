@@ -114,7 +114,7 @@ func (w *Writeback) inodeHandles(ino uint64, path string) []*bufferingHandle {
 		if _, dup := seen[h]; dup {
 			return true
 		}
-		if (ino != 0 && hino == ino) || hpath == path {
+		if (ino != 0 && hino == ino) || (hpath == path && (ino == 0 || hino == 0 || hino == ino)) {
 			seen[h] = struct{}{}
 			out = append(out, h)
 			return true
@@ -126,15 +126,23 @@ func (w *Writeback) inodeHandles(ino uint64, path string) []*bufferingHandle {
 		return true
 	})
 	if h := w.handleFor(path); h != nil {
-		if _, dup := seen[h]; dup {
-			for i, cur := range out {
-				if cur == h {
-					out = append(out[:i], out[i+1:]...)
-					break
-				}
+		hinfo := h.infoSnapshot()
+		if v, ok := w.liveSet.Load(h); ok {
+			if snap, iok := v.(*handleInfo); iok && snap != nil {
+				hinfo = snap
 			}
 		}
-		out = append([]*bufferingHandle{h}, out...)
+		if ino == 0 || hinfo.ino == 0 || hinfo.ino == ino {
+			if _, dup := seen[h]; dup {
+				for i, cur := range out {
+					if cur == h {
+						out = append(out[:i], out[i+1:]...)
+						break
+					}
+				}
+			}
+			out = append([]*bufferingHandle{h}, out...)
+		}
 	}
 	return out
 }
@@ -146,7 +154,8 @@ func (w *Writeback) inodeHandles(ino uint64, path string) []*bufferingHandle {
 // and the caller must retry within its budget rather than serve an older
 // image. nil without busy means every handle is clean: the staged/remote
 // tiers own the reads.
-func (w *Writeback) visibleImageOwner(ino uint64, path string, skip *bufferingHandle) (best *bufferingHandle, bestSeq uint64, busy bool) {
+func (w *Writeback) visibleImageOwner(ino uint64, path string, skip *bufferingHandle, skipID handleIdentitySnap) (best *bufferingHandle, bestSeq uint64, busy bool) {
+	hasSkip := skip != nil
 	for _, h := range w.inodeHandles(ino, path) {
 		if h == skip {
 			continue
@@ -157,7 +166,8 @@ func (w *Writeback) visibleImageOwner(ino uint64, path string, skip *bufferingHa
 			}
 			continue
 		}
-		cand := !h.closed && h.dirty && h.buf != nil && !h.unlinked && !h.ambiguousRenameFence
+		cand := h.dirty && h.buf != nil &&
+			((!hasSkip && h.isLinkedActiveLocked()) || (hasSkip && h.matchesSiblingIdentityLocked(skipID)))
 		seq := h.mutSeq
 		h.mu.Unlock()
 		if cand && (best == nil || seq > bestSeq) {
@@ -179,12 +189,17 @@ func (w *Writeback) readVisibleSiblingImage(ctx context.Context, reader *bufferi
 	if ino == 0 {
 		return 0, false, nil
 	}
+	readerID := reader.snapshotIdentity()
+	readerID.ino = ino
+	if readerID.path == "" {
+		readerID.path = path
+	}
 	deadline := time.Now().Add(samePathDirtyWaitTimeout)
 	for {
 		if err := ctx.Err(); err != nil {
 			return 0, false, err
 		}
-		src, _, busy := w.visibleImageOwner(ino, path, reader)
+		src, _, busy := w.visibleImageOwner(ino, path, reader, readerID)
 		if busy {
 			if time.Now().After(deadline) {
 				return 0, false, syscall.EAGAIN
@@ -202,7 +217,7 @@ func (w *Writeback) readVisibleSiblingImage(ctx context.Context, reader *bufferi
 			time.Sleep(samePathDirtyWaitInterval)
 			continue
 		}
-		if !src.dirty || src.buf == nil || src.unlinked || src.ambiguousRenameFence {
+		if !src.dirty || src.buf == nil || !src.matchesSiblingIdentityLocked(readerID) {
 			src.mu.Unlock()
 			return 0, false, nil
 		}
@@ -355,6 +370,13 @@ type siblingKey struct {
 // every image byte-identical), then truncate the owner and rebase every
 // clean sibling so the whole inode observes the new image at once.
 func (w *Writeback) admitFtruncate(ctx context.Context, owner *bufferingHandle, ino uint64, path string, size int64) error {
+	ownerID := owner.snapshotIdentity()
+	if ino != 0 && ownerID.ino == 0 {
+		ownerID.ino = ino
+	}
+	if ownerID.path == "" {
+		ownerID.path = path
+	}
 	siblings := w.inodeHandles(ino, path)
 	locked, err := w.lockSiblingsOrdered(siblings, owner)
 	if err != nil {
@@ -366,7 +388,7 @@ func (w *Writeback) admitFtruncate(ctx context.Context, owner *bufferingHandle, 
 		}
 	}()
 	for _, sib := range locked {
-		if sib.dirty && sib.buf != nil && sib.isLinkedActiveLocked() {
+		if sib.dirty && sib.buf != nil && sib.matchesSiblingIdentityLocked(ownerID) {
 			return syscall.EAGAIN
 		}
 	}
@@ -379,6 +401,9 @@ func (w *Writeback) admitFtruncate(ctx context.Context, owner *bufferingHandle, 
 		owner.mu.Unlock()
 	}
 	for _, sib := range locked {
+		if !sib.matchesSiblingIdentityLocked(ownerID) {
+			continue
+		}
 		// The admission's path (not a bare owner.path read — the owner's
 		// mutex is not held here, and rename writes the field under it).
 		if sib.path == path {
@@ -519,7 +544,7 @@ func (w *Writeback) liveDirtySizeForInode(ino uint64, path string) (int64, bool)
 			// (v1 readdir's busy row).
 			continue
 		}
-		ok := h.dirty && h.buf != nil && !h.unlinked && !h.ambiguousRenameFence
+		ok := h.dirty && h.buf != nil && h.isLinkedActiveLocked()
 		size := int64(0)
 		if ok {
 			size = h.buf.Size()
