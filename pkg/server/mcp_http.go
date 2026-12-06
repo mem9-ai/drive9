@@ -32,6 +32,19 @@ type MCPInprocRequest struct {
 // MCPExecutorFunc serves one authenticated Streamable HTTP MCP request.
 type MCPExecutorFunc func(w http.ResponseWriter, r *http.Request, req MCPInprocRequest)
 
+type mcpRouteContextKey struct{}
+
+func withMCPRouteContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mcpRouteContextKey{}, true)
+}
+
+func isMCPRouteContext(ctx context.Context) bool {
+	v, _ := ctx.Value(mcpRouteContextKey{}).(bool)
+	return v
+}
+
+const mcpOutboundReadTimeout = 2 * time.Minute
+
 const (
 	inprocMCPHost    = "drive9.inproc"
 	inprocMCPBaseURL = "http://" + inprocMCPHost
@@ -110,7 +123,7 @@ func (s *Server) mcpRouteHandler(authedBusiness http.Handler) http.Handler {
 			ResponseWriter:  w,
 			resourceMetaURL: metaURL,
 		}
-		authedBusiness.ServeHTTP(uw, r)
+		authedBusiness.ServeHTTP(uw, r.WithContext(withMCPRouteContext(r.Context())))
 	})
 }
 
@@ -278,13 +291,21 @@ func (t *inprocMCPTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if t.isLocalS3PresignURL(req.URL) {
 		return t.dispatchInproc(req, false)
 	}
-	outReq := req.Clone(req.Context())
+	outCtx, outCancel := context.WithTimeout(req.Context(), mcpOutboundReadTimeout)
+	outReq := req.Clone(outCtx)
 	outReq.Header.Del("Authorization")
 	outReq.Header.Del("X-API-Key")
-	if t.outbound != nil {
-		return t.outbound.RoundTrip(outReq)
+	rt := t.outbound
+	if rt == nil {
+		rt = http.DefaultTransport
 	}
-	return http.DefaultTransport.RoundTrip(outReq)
+	resp, err := rt.RoundTrip(outReq)
+	if err != nil {
+		outCancel()
+		return nil, err
+	}
+	resp.Body = &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: outCancel}
+	return resp, nil
 }
 
 func (t *inprocMCPTransport) isLocalS3PresignURL(u *url.URL) bool {

@@ -150,7 +150,6 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		requestedRes = canonicalRes
 	}
 
-	now := time.Now().UTC()
 	grantType := r.PostForm.Get("grant_type")
 
 	switch grantType {
@@ -171,26 +170,27 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		var (
 			rawAccessToken string
 			accessExpires  time.Time
+			mintedNow      time.Time
 		)
 		grant, _, err := s.meta.ExchangeMCPOAuthCode(r.Context(), meta.ExchangeMCPOAuthCodeInput{
-			CodeHash:       meta.HashMCPOAuthValue(code),
-			ClientID:       client.ClientID,
-			RedirectURI:    redirectURI,
-			ExpectedS256:   pkceS256Challenge(verifier),
-			Resource:       requestedRes,
-			RefreshHash:    meta.HashMCPOAuthValue(refreshToken),
-			RefreshExpires: now.Add(s.mcpOAuth.refreshTTL),
-			Now:            now,
-			MintAccessToken: func(codeRec meta.MCPOAuthCode) (*meta.APIKey, error) {
+			CodeHash:     meta.HashMCPOAuthValue(code),
+			ClientID:     client.ClientID,
+			RedirectURI:  redirectURI,
+			ExpectedS256: pkceS256Challenge(verifier),
+			Resource:     requestedRes,
+			RefreshHash:  meta.HashMCPOAuthValue(refreshToken),
+			RefreshTTL:   s.mcpOAuth.refreshTTL,
+			MintAccessToken: func(codeRec meta.MCPOAuthCode, attemptNow time.Time) (*meta.APIKey, error) {
 				rawTok, expAt, keyRec, err := s.mintMCPOAuthAccessAPIKey(
 					r.Context(), codeRec.TenantID, codeRec.FamilyID, codeRec.ClientID,
-					codeRec.Scope, codeRec.RootPrefix, codeRec.FSOps, codeRec.Resource, codeRec.MaxExpiresAt, now,
+					codeRec.Scope, codeRec.RootPrefix, codeRec.FSOps, codeRec.Resource, codeRec.MaxExpiresAt, attemptNow,
 				)
 				if err != nil {
 					return nil, err
 				}
 				rawAccessToken = rawTok
 				accessExpires = expAt
+				mintedNow = attemptNow
 				return keyRec, nil
 			},
 		})
@@ -203,7 +203,7 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		expiresIn := accessExpires.Unix() - now.Unix()
+		expiresIn := accessExpires.Unix() - mintedNow.Unix()
 		if expiresIn < 1 {
 			expiresIn = 1
 		}
@@ -232,25 +232,26 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		var (
 			rawAccessToken string
 			accessExpires  time.Time
+			mintedNow      time.Time
 		)
 		grant, _, err := s.meta.RotateMCPOAuthRefresh(r.Context(), meta.RotateMCPOAuthRefreshInput{
 			OldRefreshHash:    meta.HashMCPOAuthValue(oldRefresh),
 			NewRefreshHash:    meta.HashMCPOAuthValue(newRefresh),
-			NewRefreshExpires: now.Add(s.mcpOAuth.refreshTTL),
+			RefreshTTL:        s.mcpOAuth.refreshTTL,
 			ClientID:          client.ClientID,
 			RequestedScope:    reqScope,
 			RequestedResource: requestedRes,
-			Now:               now,
-			MintAccessToken: func(g meta.MCPOAuthGrant) (*meta.APIKey, error) {
+			MintAccessToken: func(g meta.MCPOAuthGrant, attemptNow time.Time) (*meta.APIKey, error) {
 				rawTok, expAt, keyRec, err := s.mintMCPOAuthAccessAPIKey(
 					r.Context(), g.TenantID, g.FamilyID, g.ClientID,
-					g.Scope, g.RootPrefix, g.FSOps, g.Resource, g.MaxExpiresAt, now,
+					g.Scope, g.RootPrefix, g.FSOps, g.Resource, g.MaxExpiresAt, attemptNow,
 				)
 				if err != nil {
 					return nil, err
 				}
 				rawAccessToken = rawTok
 				accessExpires = expAt
+				mintedNow = attemptNow
 				return keyRec, nil
 			},
 		})
@@ -263,7 +264,7 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		expiresIn := accessExpires.Unix() - now.Unix()
+		expiresIn := accessExpires.Unix() - mintedNow.Unix()
 		if expiresIn < 1 {
 			expiresIn = 1
 		}

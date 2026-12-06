@@ -302,6 +302,14 @@ func tenantAuthMiddlewareWithFSScopeLoader(metaStore *meta.Store, pool *tenant.P
 			errJSON(w, http.StatusUnauthorized, "invalid API key")
 			return
 		}
+		// Enforce RFC 8707 resource audience boundary: tokens minted via MCP OAuth
+		// are strictly bound to /mcp or /v1/mcp and rejected on all non-MCP routes.
+		if resolved.APIKey.IssuedByProvider == meta.MCPOAuthIssuerProvider && !isMCPRouteContext(r.Context()) {
+			logger.Warn(r.Context(), "server_event", eventFields(r.Context(), "auth_mcp_oauth_non_mcp_route", "tenant_id", resolved.Tenant.ID, "api_key_id", resolved.APIKey.ID, "path", r.URL.Path)...)
+			metricEvent(r.Context(), "auth", "result", "mcp_oauth_audience_mismatch")
+			errJSON(w, http.StatusUnauthorized, "OAuth MCP access token is only valid on /mcp endpoints")
+			return
+		}
 
 		decryptStart := time.Now()
 		plain, err := poolDecryptToken(r.Context(), pool, resolved.APIKey.JWTCiphertext)

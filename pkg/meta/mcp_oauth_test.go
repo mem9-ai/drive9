@@ -172,15 +172,15 @@ func TestExchangeMCPOAuthCodeDeterministicRevokeInterleavingAndCollation(t *test
 	// case-variant `apikey:PK-TARGET-1` still has `revoked_at IS NULL`!
 	var hookAttempts atomic.Int32
 	_, _, exErr := s.ExchangeMCPOAuthCode(ctx, ExchangeMCPOAuthCodeInput{
-		CodeHash:       HashMCPOAuthValue("raw-code-race-1"),
-		ClientID:       "client-1",
-		RedirectURI:    "https://claude.ai/cb",
-		ExpectedS256:   challenge,
-		Resource:       "https://mcp.example/mcp",
-		RefreshHash:    HashMCPOAuthValue("refresh-1"),
-		RefreshExpires: now.Add(24 * time.Hour),
-		Now:            now.Add(-2 * time.Second), // strictly earlier than RevokeAPIKey's clock
-		MintAccessToken: func(code MCPOAuthCode) (*APIKey, error) {
+		CodeHash:     HashMCPOAuthValue("raw-code-race-1"),
+		ClientID:     "client-1",
+		RedirectURI:  "https://claude.ai/cb",
+		ExpectedS256: challenge,
+		Resource:     "https://mcp.example/mcp",
+		RefreshHash:  HashMCPOAuthValue("refresh-1"),
+		RefreshTTL:   24 * time.Hour,
+		testNow:      now.Add(-2 * time.Second), // strictly earlier than RevokeAPIKey's clock
+		MintAccessToken: func(code MCPOAuthCode, _ time.Time) (*APIKey, error) {
 			return &APIKey{
 				ID:                 "minted-should-not-persist",
 				TenantID:           code.TenantID,
@@ -228,15 +228,15 @@ func TestExchangeMCPOAuthCodeDeterministicRevokeInterleavingAndCollation(t *test
 	// Both case-distinct OIDC codes ("oidc:SubJectOne" and "oidc:subjectone") exchange cleanly without colliding.
 	for i, rawCode := range []string{"raw-code-case-oidc", "raw-code-case-oidc-lower"} {
 		grantOut, _, gErr := s.ExchangeMCPOAuthCode(ctx, ExchangeMCPOAuthCodeInput{
-			CodeHash:       HashMCPOAuthValue(rawCode),
-			ClientID:       "client-1",
-			RedirectURI:    "https://claude.ai/cb",
-			ExpectedS256:   challenge,
-			Resource:       "https://mcp.example/mcp",
-			RefreshHash:    HashMCPOAuthValue(fmt.Sprintf("refresh-oidc-%d", i)),
-			RefreshExpires: now.Add(24 * time.Hour),
-			Now:            now,
-			MintAccessToken: func(code MCPOAuthCode) (*APIKey, error) {
+			CodeHash:     HashMCPOAuthValue(rawCode),
+			ClientID:     "client-1",
+			RedirectURI:  "https://claude.ai/cb",
+			ExpectedS256: challenge,
+			Resource:     "https://mcp.example/mcp",
+			RefreshHash:  HashMCPOAuthValue(fmt.Sprintf("refresh-oidc-%d", i)),
+			RefreshTTL:   24 * time.Hour,
+			testNow:      now,
+			MintAccessToken: func(code MCPOAuthCode, _ time.Time) (*APIKey, error) {
 				return &APIKey{
 					ID:                 fmt.Sprintf("minted-oidc-%d", i),
 					TenantID:           code.TenantID,
@@ -262,15 +262,15 @@ func TestExchangeMCPOAuthCodeDeterministicRevokeInterleavingAndCollation(t *test
 	insertCode("raw-code-tenant-del", "fam-tenant-del", MCPOAuthAPIKeySubjectPrefix+otherKeyID)
 	var tenantHookAttempts atomic.Int32
 	_, _, delErr := s.ExchangeMCPOAuthCode(ctx, ExchangeMCPOAuthCodeInput{
-		CodeHash:       HashMCPOAuthValue("raw-code-tenant-del"),
-		ClientID:       "client-1",
-		RedirectURI:    "https://claude.ai/cb",
-		ExpectedS256:   challenge,
-		Resource:       "https://mcp.example/mcp",
-		RefreshHash:    HashMCPOAuthValue("refresh-del"),
-		RefreshExpires: now.Add(24 * time.Hour),
-		Now:            now,
-		MintAccessToken: func(code MCPOAuthCode) (*APIKey, error) {
+		CodeHash:     HashMCPOAuthValue("raw-code-tenant-del"),
+		ClientID:     "client-1",
+		RedirectURI:  "https://claude.ai/cb",
+		ExpectedS256: challenge,
+		Resource:     "https://mcp.example/mcp",
+		RefreshHash:  HashMCPOAuthValue("refresh-del"),
+		RefreshTTL:   24 * time.Hour,
+		testNow:      now,
+		MintAccessToken: func(code MCPOAuthCode, _ time.Time) (*APIKey, error) {
 			return &APIKey{
 				ID:                 "minted-del",
 				TenantID:           code.TenantID,
@@ -308,5 +308,158 @@ func TestExchangeMCPOAuthCodeDeterministicRevokeInterleavingAndCollation(t *test
 	}
 	if !errors.Is(delErr, ErrMCPOAuthInvalidGrant) {
 		t.Fatalf("ExchangeMCPOAuthCode after concurrent UpdateTenantStatus(deleted) = %v, want ErrMCPOAuthInvalidGrant", delErr)
+	}
+}
+
+func TestMCPOAuthProductionClockRechecksExpiryAfterLockWait(t *testing.T) {
+	s := newControlStore(t)
+	ctx := context.Background()
+	startNow := time.Now().UTC()
+
+	const (
+		tenantID  = "mcp-prod-clock-tenant"
+		challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+	)
+	if err := s.InsertTenant(ctx, &Tenant{
+		ID:               tenantID,
+		Status:           TenantActive,
+		DBHost:           "127.0.0.1",
+		DBPort:           4000,
+		DBUser:           "root",
+		DBPasswordCipher: []byte("cipher"),
+		DBName:           "mcp_clock_db",
+		Provider:         "local",
+		SchemaVersion:    1,
+		CreatedAt:        startNow,
+		UpdatedAt:        startNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Authorization code NOT expired when ExchangeMCPOAuthCode starts, yet crosses
+	// ExpiresAt while waiting before acquiring FOR UPDATE (production clock: testNow zero!).
+	if err := s.InsertMCPOAuthCode(ctx, &MCPOAuthCode{
+		CodeHash:      HashMCPOAuthValue("code-expiring-during-wait"),
+		ClientID:      "client-clock",
+		RedirectURI:   "https://claude.ai/cb",
+		TenantID:      tenantID,
+		SubjectKey:    "oidc:clock-user",
+		Scope:         "files",
+		FSPrefix:      "/",
+		FSOps:         "read,list,search,write,delete",
+		RootPrefix:    "/",
+		CodeChallenge: challenge,
+		Resource:      "https://mcp.example/mcp",
+		FamilyID:      "fam-expiring-code",
+		ExpiresAt:     time.Now().UTC().Add(150 * time.Millisecond),
+		CreatedAt:     time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, codeExpErr := s.ExchangeMCPOAuthCode(ctx, ExchangeMCPOAuthCodeInput{
+		CodeHash:     HashMCPOAuthValue("code-expiring-during-wait"),
+		ClientID:     "client-clock",
+		RedirectURI:  "https://claude.ai/cb",
+		ExpectedS256: challenge,
+		Resource:     "https://mcp.example/mcp",
+		RefreshHash:  HashMCPOAuthValue("ref-should-not-persist"),
+		RefreshTTL:   time.Hour,
+		MintAccessToken: func(code MCPOAuthCode, _ time.Time) (*APIKey, error) {
+			return &APIKey{
+				ID:                 "key-should-not-persist",
+				TenantID:           code.TenantID,
+				KeyName:            "mcp-oauth",
+				JWTCiphertext:      []byte("c"),
+				JWTHash:            HashMCPOAuthValue("jwt-should-not-persist"),
+				TokenVersion:       1,
+				Status:             APIKeyActive,
+				ScopeKind:          APIKeyScopeKindFS,
+				IssuedByProvider:   MCPOAuthIssuerProvider,
+				IssuedBySubjectKey: code.FamilyID,
+			}, nil
+		},
+		beforeCodeLock: func(*sql.Tx) {
+			time.Sleep(240 * time.Millisecond)
+		},
+	})
+	if !errors.Is(codeExpErr, ErrMCPOAuthInvalidGrant) {
+		t.Fatalf("production clock code exchange crossing ExpiresAt during lock wait = %v, want ErrMCPOAuthInvalidGrant", codeExpErr)
+	}
+
+	// 2. Code exchange whose lock wait completes BEFORE ExpiresAt succeeds, then
+	// RotateMCPOAuthRefresh with short RefreshTTL (150ms) crossing RefreshExpiresAt during lock wait fails!
+	if err := s.InsertMCPOAuthCode(ctx, &MCPOAuthCode{
+		CodeHash:      HashMCPOAuthValue("code-valid-before-exp"),
+		ClientID:      "client-clock",
+		RedirectURI:   "https://claude.ai/cb",
+		TenantID:      tenantID,
+		SubjectKey:    "oidc:clock-user",
+		Scope:         "files",
+		FSPrefix:      "/",
+		FSOps:         "read,list,search,write,delete",
+		RootPrefix:    "/",
+		CodeChallenge: challenge,
+		Resource:      "https://mcp.example/mcp",
+		FamilyID:      "fam-short-refresh",
+		ExpiresAt:     time.Now().UTC().Add(5 * time.Second),
+		CreatedAt:     time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	grant, _, okErr := s.ExchangeMCPOAuthCode(ctx, ExchangeMCPOAuthCodeInput{
+		CodeHash:     HashMCPOAuthValue("code-valid-before-exp"),
+		ClientID:     "client-clock",
+		RedirectURI:  "https://claude.ai/cb",
+		ExpectedS256: challenge,
+		Resource:     "https://mcp.example/mcp",
+		RefreshHash:  HashMCPOAuthValue("short-refresh-tok"),
+		RefreshTTL:   150 * time.Millisecond,
+		MintAccessToken: func(code MCPOAuthCode, _ time.Time) (*APIKey, error) {
+			return &APIKey{
+				ID:                 "key-ok-1",
+				TenantID:           code.TenantID,
+				KeyName:            "mcp-oauth",
+				JWTCiphertext:      []byte("c1"),
+				JWTHash:            HashMCPOAuthValue("jwt-ok-1"),
+				TokenVersion:       1,
+				Status:             APIKeyActive,
+				ScopeKind:          APIKeyScopeKindFS,
+				IssuedByProvider:   MCPOAuthIssuerProvider,
+				IssuedBySubjectKey: code.FamilyID,
+			}, nil
+		},
+		beforeCodeLock: func(*sql.Tx) {
+			time.Sleep(20 * time.Millisecond)
+		},
+	})
+	if okErr != nil || grant == nil {
+		t.Fatalf("expected exchange before expiry to succeed, got err=%v", okErr)
+	}
+
+	_, _, refExpErr := s.RotateMCPOAuthRefresh(ctx, RotateMCPOAuthRefreshInput{
+		OldRefreshHash: HashMCPOAuthValue("short-refresh-tok"),
+		NewRefreshHash: HashMCPOAuthValue("short-refresh-tok-2"),
+		RefreshTTL:     time.Hour,
+		ClientID:       "client-clock",
+		MintAccessToken: func(g MCPOAuthGrant, _ time.Time) (*APIKey, error) {
+			return &APIKey{
+				ID:                 "key-should-not-mint-2",
+				TenantID:           g.TenantID,
+				KeyName:            "mcp-oauth",
+				JWTCiphertext:      []byte("c2"),
+				JWTHash:            HashMCPOAuthValue("jwt-should-not-mint-2"),
+				TokenVersion:       1,
+				Status:             APIKeyActive,
+				ScopeKind:          APIKeyScopeKindFS,
+				IssuedByProvider:   MCPOAuthIssuerProvider,
+				IssuedBySubjectKey: g.FamilyID,
+			}, nil
+		},
+		beforeGrantLock: func(*sql.Tx) {
+			time.Sleep(240 * time.Millisecond)
+		},
+	})
+	if !errors.Is(refExpErr, ErrMCPOAuthInvalidGrant) {
+		t.Fatalf("production clock refresh rotation crossing RefreshExpiresAt during lock wait = %v, want ErrMCPOAuthInvalidGrant", refExpErr)
 	}
 }

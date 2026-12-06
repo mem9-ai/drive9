@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -61,6 +62,7 @@ type isolatedTenantProvisioner struct {
 	port             int
 	user             string
 	pass             string
+	runID            string
 	seq              atomic.Int32
 	failDeprovision  atomic.Bool
 	deprovisionCalls atomic.Int32
@@ -70,7 +72,7 @@ func (p *isolatedTenantProvisioner) ProviderType() string { return tenant.Provid
 
 func (p *isolatedTenantProvisioner) Provision(ctx context.Context, _ string) (*tenant.ClusterInfo, error) {
 	n := p.seq.Add(1)
-	dbName := fmt.Sprintf("mcp_iso_tenant_%d", n)
+	dbName := fmt.Sprintf("mcp_iso_%s_%d", p.runID, n)
 
 	cfg, err := mysql.ParseDSN(p.baseDSN)
 	if err != nil {
@@ -83,9 +85,6 @@ func (p *isolatedTenantProvisioner) Provision(ctx context.Context, _ string) (*t
 		return nil, err
 	}
 	defer func() { _ = adminDB.Close() }()
-	if _, err := adminDB.ExecContext(ctx, "DROP DATABASE IF EXISTS "+dbName); err != nil {
-		return nil, err
-	}
 	if _, err := adminDB.ExecContext(ctx, "CREATE DATABASE "+dbName); err != nil {
 		return nil, err
 	}
@@ -197,6 +196,10 @@ func newMCPOAuthTestEnv(t *testing.T, modifyCfg func(*MCPOAuthConfig)) *mcpOAuth
 	if _, err := rand.Read(tokenSecret); err != nil {
 		t.Fatal(err)
 	}
+	runBytes := make([]byte, 6)
+	if _, err := rand.Read(runBytes); err != nil {
+		t.Fatal(err)
+	}
 	oidcFake := &fakeMCPOIDC{}
 	prov := &isolatedTenantProvisioner{
 		t:       t,
@@ -205,6 +208,7 @@ func newMCPOAuthTestEnv(t *testing.T, modifyCfg func(*MCPOAuthConfig)) *mcpOAuth
 		port:    port,
 		user:    parsed.User,
 		pass:    parsed.Passwd,
+		runID:   hex.EncodeToString(runBytes),
 	}
 
 	oauthCfg := MCPOAuthConfig{

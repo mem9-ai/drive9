@@ -374,7 +374,7 @@ func buildMCPOAuthRuntime(cfg MCPOAuthConfig, publicURL string) (*mcpOAuthRuntim
 }
 
 func (s *Server) mcpIssuerOrigin() string {
-	if s.mcpOAuth != nil && s.mcpOAuth.enabled {
+	if s.mcpOAuth != nil && s.mcpOAuth.enabled && s.meta != nil && s.pool != nil && len(s.tokenSecret) > 0 {
 		return s.mcpOAuth.issuer
 	}
 	return ""

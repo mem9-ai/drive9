@@ -265,6 +265,8 @@ func (s *Store) InsertMCPOAuthCode(ctx context.Context, code *MCPOAuthCode) (err
 
 // ExchangeMCPOAuthCodeInput supplies verification and token-minting callbacks
 // for an atomic authorization_code -> (access_token, refresh_token) exchange.
+// Production calls always evaluate expiration against time.Now().UTC() AFTER
+// acquiring the FOR UPDATE row lock on mcp_oauth_codes.
 type ExchangeMCPOAuthCodeInput struct {
 	CodeHash        string
 	ClientID        string
@@ -272,9 +274,9 @@ type ExchangeMCPOAuthCodeInput struct {
 	ExpectedS256    string
 	Resource        string
 	RefreshHash     string
-	RefreshExpires  time.Time
-	Now             time.Time
-	MintAccessToken func(code MCPOAuthCode) (*APIKey, error)
+	RefreshTTL      time.Duration
+	MintAccessToken func(code MCPOAuthCode, now time.Time) (*APIKey, error)
+	testNow         time.Time
 	beforeCodeLock  func(tx *sql.Tx)
 }
 
@@ -325,7 +327,7 @@ func (s *Store) ExchangeMCPOAuthCode(ctx context.Context, in ExchangeMCPOAuthCod
 			}
 			return err
 		}
-		now := in.Now.UTC()
+		now := in.testNow.UTC()
 		if now.IsZero() {
 			now = time.Now().UTC()
 		}
@@ -381,12 +383,16 @@ func (s *Store) ExchangeMCPOAuthCode(ctx context.Context, in ExchangeMCPOAuthCod
 			return nil
 		}
 
-		refreshExp := in.RefreshExpires.UTC()
+		refreshTTL := in.RefreshTTL
+		if refreshTTL <= 0 {
+			refreshTTL = 24 * time.Hour
+		}
+		refreshExp := now.Add(refreshTTL)
 		if rec.MaxExpiresAt != nil && refreshExp.After(*rec.MaxExpiresAt) {
 			refreshExp = *rec.MaxExpiresAt
 		}
 
-		key, err := in.MintAccessToken(rec)
+		key, err := in.MintAccessToken(rec, now)
 		if err != nil {
 			return err
 		}
@@ -445,15 +451,18 @@ func (s *Store) ExchangeMCPOAuthCode(ctx context.Context, in ExchangeMCPOAuthCod
 }
 
 // RotateMCPOAuthRefreshInput configures an atomic refresh_token rotation.
+// Production calls always evaluate expiration against time.Now().UTC() AFTER
+// acquiring the FOR UPDATE row lock on mcp_oauth_grants.
 type RotateMCPOAuthRefreshInput struct {
 	OldRefreshHash    string
 	NewRefreshHash    string
-	NewRefreshExpires time.Time
+	RefreshTTL        time.Duration
 	ClientID          string
 	RequestedScope    string
 	RequestedResource string
-	Now               time.Time
-	MintAccessToken   func(grant MCPOAuthGrant) (*APIKey, error)
+	MintAccessToken   func(grant MCPOAuthGrant, now time.Time) (*APIKey, error)
+	testNow           time.Time
+	beforeGrantLock   func(tx *sql.Tx)
 }
 
 // RotateMCPOAuthRefresh atomically rotates a refresh token, revoking the prior
@@ -479,6 +488,10 @@ func (s *Store) RotateMCPOAuthRefresh(ctx context.Context, in RotateMCPOAuthRefr
 		mintedKey = nil
 		updatedGrant = nil
 
+		if in.beforeGrantLock != nil {
+			in.beforeGrantLock(tx)
+		}
+
 		var rec MCPOAuthGrant
 		var maxExp, revoked sql.NullTime
 		err := tx.QueryRowContext(ctx, `SELECT
@@ -490,7 +503,7 @@ func (s *Store) RotateMCPOAuthRefresh(ctx context.Context, in RotateMCPOAuthRefr
 			&rec.FamilyID, &rec.ClientID, &rec.TenantID, &rec.SubjectKey, &rec.Scope, &rec.FSPrefix, &rec.FSOps, &rec.RootPrefix,
 			&rec.Resource, &maxExp, &rec.ActiveAPIKeyID, &rec.CurrentRefreshHash, &rec.RefreshExpiresAt, &revoked, &rec.CreatedAt, &rec.UpdatedAt,
 		)
-		now := in.Now.UTC()
+		now := in.testNow.UTC()
 		if now.IsZero() {
 			now = time.Now().UTC()
 		}
@@ -555,12 +568,16 @@ func (s *Store) RotateMCPOAuthRefresh(ctx context.Context, in RotateMCPOAuthRefr
 			return err
 		}
 
-		refreshExp := in.NewRefreshExpires.UTC()
+		refreshTTL := in.RefreshTTL
+		if refreshTTL <= 0 {
+			refreshTTL = 24 * time.Hour
+		}
+		refreshExp := now.Add(refreshTTL)
 		if rec.MaxExpiresAt != nil && refreshExp.After(*rec.MaxExpiresAt) {
 			refreshExp = *rec.MaxExpiresAt
 		}
 
-		key, err := in.MintAccessToken(rec)
+		key, err := in.MintAccessToken(rec, now)
 		if err != nil {
 			return err
 		}

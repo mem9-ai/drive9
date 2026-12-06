@@ -3977,6 +3977,17 @@ func (s *Store) RevokeAPIKey(ctx context.Context, tenantID, apiKeyID string) (er
 	err = s.inRetryableMCPOAuthTx(ctx, func(tx *sql.Tx) error {
 		updated = false
 		now := time.Now().UTC()
+		var keyProvider, keySubject string
+		qErr := tx.QueryRowContext(ctx, `SELECT issued_by_provider, issued_by_subject_key
+			FROM tenant_api_keys
+			WHERE tenant_id = ? AND id = ? AND status = ?
+			FOR UPDATE`, tenantID, apiKeyID, APIKeyActive).Scan(&keyProvider, &keySubject)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return nil
+		}
+		if qErr != nil {
+			return qErr
+		}
 		res, err := tx.ExecContext(ctx, `UPDATE tenant_api_keys
 			SET status = ?, revoked_at = COALESCE(revoked_at, ?), updated_at = ?
 			WHERE tenant_id = ? AND id = ? AND status = ?`,
@@ -3991,6 +4002,13 @@ func (s *Store) RevokeAPIKey(ctx context.Context, tenantID, apiKeyID string) (er
 		updated = n > 0
 		if !updated {
 			return nil
+		}
+		// If the revoked key is itself an OAuth access token, revoke its owning
+		// grant family so its refresh_token cannot mint replacement tokens.
+		if keyProvider == MCPOAuthIssuerProvider && keySubject != "" {
+			if err := revokeGrantFamilyTx(ctx, tx, tenantID, keySubject, now); err != nil {
+				return err
+			}
 		}
 		if _, err := revokeDerivedMCPOAuthByParentKeysTx(ctx, tx, tenantID, []string{apiKeyID}, now); err != nil {
 			return err

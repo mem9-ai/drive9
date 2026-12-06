@@ -2121,6 +2121,11 @@ func (s *Server) handleTenantStatus(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusUnauthorized, "invalid API key")
 		return
 	}
+	if resolved.APIKey.IssuedByProvider == meta.MCPOAuthIssuerProvider {
+		metricEvent(r.Context(), "auth", "result", "mcp_oauth_audience_mismatch")
+		errJSON(w, http.StatusUnauthorized, "OAuth MCP access token is only valid on /mcp endpoints")
+		return
+	}
 	setRequestMetricTenantForAuthStatus(r.Context(), resolved.Tenant.ID, resolved.APIKey.ID, resolved.Tenant.Provider, resolved.TiDBCloudOrgID, resolved.Tenant.Status, classifyTenantRequest(r))
 	plain, err := poolDecryptToken(r.Context(), s.pool, resolved.APIKey.JWTCiphertext)
 	if err != nil {

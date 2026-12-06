@@ -165,15 +165,29 @@ func mcpOAuthFromEnv(defaultPublicURL string) (server.MCPOAuthConfig, error) {
 	return cfg, nil
 }
 
+func validateMCPOAuthRuntimePrerequisites(cfg server.MCPOAuthConfig, hasMeta, hasPool bool, tokenSecret []byte) error {
+	if !cfg.Enabled {
+		return nil
+	}
+	if len(tokenSecret) == 0 {
+		return fmt.Errorf("DRIVE9_MCP_OAUTH_ENABLED requires DRIVE9_TOKEN_SIGNING_KEY")
+	}
+	if !hasMeta || !hasPool {
+		return fmt.Errorf("DRIVE9_MCP_OAUTH_ENABLED requires control-plane database (DRIVE9_META_DSN) and tenant pool")
+	}
+	return nil
+}
+
 type standardOIDCClient struct {
-	issuer       string
-	authorizeURL string
-	tokenURL     string
-	userinfoURL  string
-	clientID     string
-	clientSecret string
-	redirectURI  string
-	httpClient   *http.Client
+	issuer          string
+	authorizeURL    string
+	tokenURL        string
+	userinfoURL     string
+	clientID        string
+	clientSecret    string
+	tokenAuthMethod string
+	redirectURI     string
+	httpClient      *http.Client
 }
 
 func validateOIDCHTTPSEndpoint(raw string, isIssuer bool) error {
@@ -206,12 +220,21 @@ func mcpOIDCFromEnv(mcpIssuer string) (server.MCPOIDCClient, error) {
 	if authURL == "" || tokenURL == "" || userinfoURL == "" || clientID == "" || clientSecret == "" || mcpIssuer == "" {
 		return nil, fmt.Errorf("DRIVE9_MCP_OIDC_ISSUER requires DRIVE9_MCP_OIDC_AUTH_URL, DRIVE9_MCP_OIDC_TOKEN_URL, DRIVE9_MCP_OIDC_USERINFO_URL, DRIVE9_MCP_OIDC_CLIENT_ID, DRIVE9_MCP_OIDC_CLIENT_SECRET, and a valid public issuer URL")
 	}
+	authMethod := strings.TrimSpace(os.Getenv("DRIVE9_MCP_OIDC_TOKEN_AUTH_METHOD"))
+	if authMethod == "" {
+		authMethod = "client_secret_post"
+	}
+	if authMethod != "client_secret_post" && authMethod != "client_secret_basic" {
+		return nil, fmt.Errorf("DRIVE9_MCP_OIDC_TOKEN_AUTH_METHOD=%q must be client_secret_basic or client_secret_post", authMethod)
+	}
 	for _, endpoint := range []string{authURL, tokenURL, userinfoURL} {
 		if err := validateOIDCHTTPSEndpoint(endpoint, false); err != nil {
 			return nil, err
 		}
 	}
-	return newStandardOIDCClient(rawOIDCIssuer, authURL, tokenURL, userinfoURL, clientID, clientSecret, strings.TrimRight(mcpIssuer, "/")+"/oauth/oidc/callback", nil), nil
+	c := newStandardOIDCClient(rawOIDCIssuer, authURL, tokenURL, userinfoURL, clientID, clientSecret, strings.TrimRight(mcpIssuer, "/")+"/oauth/oidc/callback", nil)
+	c.tokenAuthMethod = authMethod
+	return c, nil
 }
 
 func newStandardOIDCClient(issuer, authURL, tokenURL, userinfoURL, clientID, clientSecret, redirectURI string, transport http.RoundTripper) *standardOIDCClient {
@@ -226,14 +249,15 @@ func newStandardOIDCClient(issuer, authURL, tokenURL, userinfoURL, clientID, cli
 		},
 	}
 	return &standardOIDCClient{
-		issuer:       issuer,
-		authorizeURL: authURL,
-		tokenURL:     tokenURL,
-		userinfoURL:  userinfoURL,
-		clientID:     clientID,
-		clientSecret: clientSecret,
-		redirectURI:  redirectURI,
-		httpClient:   hc,
+		issuer:          issuer,
+		authorizeURL:    authURL,
+		tokenURL:        tokenURL,
+		userinfoURL:     userinfoURL,
+		clientID:        clientID,
+		clientSecret:    clientSecret,
+		tokenAuthMethod: "client_secret_post",
+		redirectURI:     redirectURI,
+		httpClient:      hc,
 	}
 }
 
@@ -255,15 +279,21 @@ func (c *standardOIDCClient) AuthorizationURL(state, nonce string) string {
 
 func (c *standardOIDCClient) ExchangeAndVerify(ctx context.Context, code, expectedNonce string) (*server.MCPOIDCPrincipal, error) {
 	form := url.Values{
-		"grant_type":    {"authorization_code"},
-		"code":          {code},
-		"redirect_uri":  {c.redirectURI},
-		"client_id":     {c.clientID},
-		"client_secret": {c.clientSecret},
+		"grant_type":   {"authorization_code"},
+		"code":         {code},
+		"redirect_uri": {c.redirectURI},
+	}
+	if c.tokenAuthMethod != "client_secret_basic" {
+		form.Set("client_id", c.clientID)
+		form.Set("client_secret", c.clientSecret)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
+	}
+	if c.tokenAuthMethod == "client_secret_basic" {
+		encodedCreds := base64.StdEncoding.EncodeToString([]byte(url.QueryEscape(c.clientID) + ":" + url.QueryEscape(c.clientSecret)))
+		req.Header.Set("Authorization", "Basic "+encodedCreds)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")

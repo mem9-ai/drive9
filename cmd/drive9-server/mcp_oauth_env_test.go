@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mem9-ai/drive9/pkg/server"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -339,5 +341,66 @@ func TestMCPOAuthFromEnvValidationAndDefaults(t *testing.T) {
 	setEnv(t, "DRIVE9_MCP_OIDC_ISSUER", "https://idp.example.com?foo=bar")
 	if _, err := mcpOAuthFromEnv("https://mcp.drive9.example"); err == nil {
 		t.Fatal("expected OIDC issuer with query string to fail closed")
+	}
+}
+
+func TestValidateMCPOAuthRuntimePrerequisitesAndOIDCBasicAuth(t *testing.T) {
+	// 1. Disabled OAuth does not require signing key or meta/pool.
+	if err := validateMCPOAuthRuntimePrerequisites(server.MCPOAuthConfig{Enabled: false}, false, false, nil); err != nil {
+		t.Fatalf("disabled OAuth should pass prerequisites: %v", err)
+	}
+	// 2. Enabled OAuth without signing key fails closed with DRIVE9_TOKEN_SIGNING_KEY error.
+	err := validateMCPOAuthRuntimePrerequisites(server.MCPOAuthConfig{Enabled: true}, true, true, nil)
+	if err == nil || !strings.Contains(err.Error(), "DRIVE9_TOKEN_SIGNING_KEY") {
+		t.Fatalf("expected missing DRIVE9_TOKEN_SIGNING_KEY error, got %v", err)
+	}
+	// 3. Enabled OAuth without meta or pool fails closed.
+	if err := validateMCPOAuthRuntimePrerequisites(server.MCPOAuthConfig{Enabled: true}, false, true, []byte("secret")); err == nil {
+		t.Fatal("expected missing meta DB error")
+	}
+	if err := validateMCPOAuthRuntimePrerequisites(server.MCPOAuthConfig{Enabled: true}, true, false, []byte("secret")); err == nil {
+		t.Fatal("expected missing tenant pool error")
+	}
+	if err := validateMCPOAuthRuntimePrerequisites(server.MCPOAuthConfig{Enabled: true}, true, true, []byte("secret")); err != nil {
+		t.Fatalf("valid prerequisites rejected: %v", err)
+	}
+
+	// 4. Upstream OIDC client_secret_basic sends Basic header and omits client_secret from body.
+	idTok := makeUnsignedTestIDToken(t, map[string]any{
+		"iss":   "https://idp.example.com",
+		"sub":   "basic-user",
+		"aud":   "cid-basic",
+		"exp":   time.Now().Add(5 * time.Minute).Unix(),
+		"nonce": "n-basic",
+	})
+	var sawBasicAuth string
+	var sawTokenBody string
+	basicClient := newStandardOIDCClient(
+		"https://idp.example.com",
+		"https://idp.example.com/authorize",
+		"https://idp.example.com/token",
+		"https://idp.example.com/userinfo",
+		"cid-basic", "sec-basic", "https://mcp.drive9.example/oauth/oidc/callback",
+		roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/token" {
+				sawBasicAuth = r.Header.Get("Authorization")
+				b, _ := io.ReadAll(r.Body)
+				sawTokenBody = string(b)
+				respJSON, _ := json.Marshal(map[string]string{"access_token": "at-b", "id_token": idTok})
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(respJSON))), Request: r}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"sub":"basic-user"}`)), Request: r}, nil
+		}),
+	)
+	basicClient.tokenAuthMethod = "client_secret_basic"
+	if _, err := basicClient.ExchangeAndVerify(context.Background(), "c1", "n-basic"); err != nil {
+		t.Fatalf("client_secret_basic ExchangeAndVerify: %v", err)
+	}
+	wantBasic := "Basic " + base64.StdEncoding.EncodeToString([]byte("cid-basic:sec-basic"))
+	if sawBasicAuth != wantBasic {
+		t.Fatalf("Authorization = %q, want %q", sawBasicAuth, wantBasic)
+	}
+	if strings.Contains(sawTokenBody, "client_secret") {
+		t.Fatalf("client_secret must not be sent in form body when using client_secret_basic: %s", sawTokenBody)
 	}
 }

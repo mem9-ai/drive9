@@ -156,7 +156,7 @@ func (s *Server) resolveQuotaAPIKey(ctx context.Context, r *http.Request) (*meta
 	if subtle.ConstantTimeCompare([]byte(hash), []byte(resolved.APIKey.JWTHash)) != 1 {
 		return nil, errQuotaAPIKeyInvalid
 	}
-	if resolved.APIKey.Status != meta.APIKeyActive {
+	if resolved.APIKey.Status != meta.APIKeyActive || resolved.APIKey.IssuedByProvider == meta.MCPOAuthIssuerProvider {
 		return nil, errQuotaAPIKeyInvalid
 	}
 	plain, err := poolDecryptToken(ctx, s.pool, resolved.APIKey.JWTCiphertext)

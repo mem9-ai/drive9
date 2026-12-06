@@ -429,6 +429,9 @@ func main() {
 	if err != nil {
 		die(err)
 	}
+	if err := validateMCPOAuthRuntimePrerequisites(mcpOAuthCfg, store != nil, pool != nil, tokenSecret); err != nil {
+		die(err)
+	}
 
 	// Unified tenant outbox notification configuration. The outbox poller reads
 	// the central tenant_notify_outbox (always-provisioned meta DB) at 200ms and
