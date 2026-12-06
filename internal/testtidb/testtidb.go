@@ -158,6 +158,7 @@ func ResetMetaDB(t *testing.T, db *sql.DB) {
 		"DELETE FROM mcp_oauth_grants",
 		"DELETE FROM mcp_oauth_codes",
 		"DELETE FROM mcp_oauth_clients",
+		"DELETE FROM mcp_oauth_client_quota",
 		"DELETE FROM tenant_api_key_fs_scopes",
 		"DELETE FROM tenant_api_keys",
 		"DELETE FROM tenant_external_bindings",

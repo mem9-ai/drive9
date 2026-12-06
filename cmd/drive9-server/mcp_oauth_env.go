@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,8 +29,90 @@ func serverMCPExecutor(w http.ResponseWriter, r *http.Request, req server.MCPInp
 	})
 }
 
+func strictEnvBool(name string, defaultVal bool) (bool, error) {
+	raw, ok := os.LookupEnv(name)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return defaultVal, nil
+	}
+	v, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return false, fmt.Errorf("invalid boolean %s=%q: %w", name, raw, err)
+	}
+	return v, nil
+}
+
+func strictEnvPositiveInt(name string) (int, error) {
+	raw, ok := os.LookupEnv(name)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return 0, nil
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("%s=%q must be a positive integer", name, raw)
+	}
+	return v, nil
+}
+
+func strictEnvPositiveDuration(name string) (time.Duration, error) {
+	raw, ok := os.LookupEnv(name)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%s=%q must be a positive Go duration (e.g. 15m, 1h)", name, raw)
+	}
+	return d, nil
+}
+
+func decodeStrictStaticClientsJSON(raw string) ([]server.MCPOAuthStaticClient, error) {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var clients []server.MCPOAuthStaticClient
+	if err := dec.Decode(&clients); err != nil {
+		return nil, fmt.Errorf("invalid DRIVE9_MCP_OAUTH_STATIC_CLIENTS_JSON: %w", err)
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("invalid DRIVE9_MCP_OAUTH_STATIC_CLIENTS_JSON: trailing tokens after JSON array")
+	}
+	return clients, nil
+}
+
 func mcpOAuthFromEnv(defaultPublicURL string) (server.MCPOAuthConfig, error) {
-	enabled := envBool("DRIVE9_MCP_OAUTH_ENABLED", false)
+	enabled, err := strictEnvBool("DRIVE9_MCP_OAUTH_ENABLED", false)
+	if err != nil {
+		return server.MCPOAuthConfig{}, err
+	}
+	allowDCR, err := strictEnvBool("DRIVE9_MCP_OAUTH_ALLOW_DCR", false)
+	if err != nil {
+		return server.MCPOAuthConfig{}, err
+	}
+	maxDCRClients, err := strictEnvPositiveInt("DRIVE9_MCP_OAUTH_MAX_DCR_CLIENTS")
+	if err != nil {
+		return server.MCPOAuthConfig{}, err
+	}
+	dcrPerIP, err := strictEnvPositiveInt("DRIVE9_MCP_OAUTH_DCR_PER_IP_PER_MINUTE")
+	if err != nil {
+		return server.MCPOAuthConfig{}, err
+	}
+	maxConc, err := strictEnvPositiveInt("DRIVE9_MCP_MAX_CONCURRENT_REQUESTS")
+	if err != nil {
+		return server.MCPOAuthConfig{}, err
+	}
+	accessTTL, err := strictEnvPositiveDuration("DRIVE9_MCP_OAUTH_ACCESS_TTL")
+	if err != nil {
+		return server.MCPOAuthConfig{}, err
+	}
+	refreshTTL, err := strictEnvPositiveDuration("DRIVE9_MCP_OAUTH_REFRESH_TTL")
+	if err != nil {
+		return server.MCPOAuthConfig{}, err
+	}
+	codeTTL, err := strictEnvPositiveDuration("DRIVE9_MCP_OAUTH_CODE_TTL")
+	if err != nil {
+		return server.MCPOAuthConfig{}, err
+	}
+
 	rawIssuer := strings.TrimSpace(os.Getenv("DRIVE9_MCP_OAUTH_ISSUER"))
 	effectiveIssuer := rawIssuer
 	if effectiveIssuer == "" {
@@ -49,8 +132,9 @@ func mcpOAuthFromEnv(defaultPublicURL string) (server.MCPOAuthConfig, error) {
 
 	var staticClients []server.MCPOAuthStaticClient
 	if raw := strings.TrimSpace(os.Getenv("DRIVE9_MCP_OAUTH_STATIC_CLIENTS_JSON")); raw != "" {
-		if err := json.Unmarshal([]byte(raw), &staticClients); err != nil {
-			return server.MCPOAuthConfig{}, fmt.Errorf("invalid DRIVE9_MCP_OAUTH_STATIC_CLIENTS_JSON: %w", err)
+		staticClients, err = decodeStrictStaticClientsJSON(raw)
+		if err != nil {
+			return server.MCPOAuthConfig{}, err
 		}
 	}
 
@@ -64,16 +148,16 @@ func mcpOAuthFromEnv(defaultPublicURL string) (server.MCPOAuthConfig, error) {
 		Issuer:                         rawIssuer,
 		TenantMode:                     server.MCPOAuthTenantMode(strings.TrimSpace(os.Getenv("DRIVE9_MCP_OAUTH_TENANT_MODE"))),
 		LoginMode:                      server.MCPOAuthLoginMode(strings.TrimSpace(os.Getenv("DRIVE9_MCP_OAUTH_LOGIN_MODE"))),
-		AllowDynamicClientRegistration: envBool("DRIVE9_MCP_OAUTH_ALLOW_DCR", false),
-		MaxDynamicClients:              envInt("DRIVE9_MCP_OAUTH_MAX_DCR_CLIENTS", 0),
-		DCRPerIPPerMinute:              envInt("DRIVE9_MCP_OAUTH_DCR_PER_IP_PER_MINUTE", 0),
+		AllowDynamicClientRegistration: allowDCR,
+		MaxDynamicClients:              maxDCRClients,
+		DCRPerIPPerMinute:              dcrPerIP,
 		StaticClients:                  staticClients,
 		AllowedOrigins:                 allowedOrigins,
 		OIDC:                           oidcClient,
-		AccessTokenTTL:                 envDuration("DRIVE9_MCP_OAUTH_ACCESS_TTL", 0),
-		RefreshTokenTTL:                envDuration("DRIVE9_MCP_OAUTH_REFRESH_TTL", 0),
-		AuthCodeTTL:                    envDuration("DRIVE9_MCP_OAUTH_CODE_TTL", 0),
-		MaxConcurrentRequests:          envInt("DRIVE9_MCP_MAX_CONCURRENT_REQUESTS", 0),
+		AccessTokenTTL:                 accessTTL,
+		RefreshTokenTTL:                refreshTTL,
+		AuthCodeTTL:                    codeTTL,
+		MaxConcurrentRequests:          maxConc,
 	}
 	if err := server.ValidateMCPOAuthConfig(cfg, defaultPublicURL); err != nil {
 		return server.MCPOAuthConfig{}, err

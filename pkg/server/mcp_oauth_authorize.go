@@ -185,7 +185,7 @@ func (s *Server) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request)
 		s.redirectOAuthAuthorizeError(w, r, redirectURI, state, "invalid_scope")
 		return
 	}
-	resource, resOK := s.validateMCPResourceParam(q.Get("resource"))
+	resource, _, resOK := s.extractAndValidateMCPResourceValues(q["resource"])
 	if !resOK {
 		s.redirectOAuthAuthorizeError(w, r, redirectURI, state, "invalid_target")
 		return
@@ -721,24 +721,44 @@ func (s *Server) provisionOrReuseMCPOIDCTenant(ctx context.Context, sess mcpOIDC
 					}
 					return fmt.Errorf("tenant %s still provisioning", t.ID)
 				case meta.TenantPending:
-					if waitedID, ready := s.waitTenantReady(lockCtx, t.ID, time.Second); ready {
-						tenantID = waitedID
-						return nil
+					// If cluster connection metadata was already persisted before a
+					// crash (between UpdateTenantConnection and UpdateTenantStatus),
+					// promote to provisioning and resume schema initialization without
+					// discarding the workspace.
+					if pendingTenantConnectionReady(*t) {
+						promoted, pErr := s.meta.UpdateTenantStatusIf(lockCtx, t.ID, meta.TenantPending, meta.TenantProvisioning)
+						if pErr != nil {
+							return pErr
+						}
+						if promoted {
+							t.Status = meta.TenantProvisioning
+						}
+						s.startTenantSchemaInitResume(lockCtx, *t)
+						if waitedID, ready := s.waitTenantReady(lockCtx, t.ID, 8*time.Second); ready {
+							tenantID = waitedID
+							return nil
+						}
+						return fmt.Errorf("tenant %s still provisioning", t.ID)
 					}
-					s.cleanupProvisionedClusterAfterProvisionFailure(lockCtx, t.ID, t.Provider, &tenant.ClusterInfo{
-						ClusterID:      t.ClusterID,
-						BranchID:       t.BranchID,
-						Host:           t.DBHost,
-						Port:           t.DBPort,
-						Username:       t.DBUser,
-						DBName:         t.DBName,
-						ClaimURL:       t.ClaimURL,
-						ClaimExpiresAt: t.ClaimExpiresAt,
-					}, nil, "interrupted_mcp_oidc_pending")
+					if !isStalePendingTenant(time.Now().UTC(), *t) {
+						if waitedID, ready := s.waitTenantReady(lockCtx, t.ID, 2*time.Second); ready {
+							tenantID = waitedID
+							return nil
+						}
+						return fmt.Errorf("tenant %s still pending", t.ID)
+					}
+					if cleanErr := s.cleanupBoundStaleMCPOIDCTenant(lockCtx, t); cleanErr != nil {
+						return cleanErr
+					}
 					if delErr := s.meta.DeleteExternalBinding(lockCtx, mcpOIDCExternalProvider, subjectKey); delErr != nil && !errors.Is(delErr, meta.ErrNotFound) {
 						return delErr
 					}
 				case meta.TenantFailed, meta.TenantDeleted:
+					if t.Status == meta.TenantFailed && mcpTenantHasClusterReference(t) {
+						if cleanErr := s.cleanupBoundStaleMCPOIDCTenant(lockCtx, t); cleanErr != nil {
+							return cleanErr
+						}
+					}
 					if delErr := s.meta.DeleteExternalBinding(lockCtx, mcpOIDCExternalProvider, subjectKey); delErr != nil && !errors.Is(delErr, meta.ErrNotFound) {
 						return delErr
 					}
@@ -783,7 +803,7 @@ func (s *Server) provisionOrReuseMCPOIDCTenant(ctx context.Context, sess mcpOIDC
 		})
 		if provErr != nil {
 			if tCheck, gErr := s.meta.GetTenant(context.Background(), reservedTenantID); errors.Is(gErr, meta.ErrNotFound) ||
-				(gErr == nil && (tCheck.Status == meta.TenantFailed || tCheck.Status == meta.TenantDeleted)) {
+				(gErr == nil && (tCheck.Status == meta.TenantFailed || tCheck.Status == meta.TenantDeleted) && !mcpTenantHasClusterReference(tCheck)) {
 				_ = s.meta.DeleteExternalBinding(context.Background(), mcpOIDCExternalProvider, subjectKey)
 			}
 			return provErr
@@ -803,6 +823,57 @@ func (s *Server) provisionOrReuseMCPOIDCTenant(ctx context.Context, sess mcpOIDC
 		return "", "", err
 	}
 	return tenantID, subjectKey, nil
+}
+
+func mcpTenantHasClusterReference(t *meta.Tenant) bool {
+	if t == nil {
+		return false
+	}
+	return strings.TrimSpace(t.ClusterID) != "" ||
+		strings.TrimSpace(t.DBHost) != "" ||
+		strings.TrimSpace(t.DBName) != ""
+}
+
+// cleanupBoundStaleMCPOIDCTenant synchronously deprovisions any persisted
+// cluster reference on a stale pending or failed tenant BEFORE allowing the
+// caller to delete external_bindings or reprovision. If credentials are missing
+// or deprovision fails, the binding is preserved so the orphaned resource stays
+// auditable and no duplicate cluster is created.
+func (s *Server) cleanupBoundStaleMCPOIDCTenant(ctx context.Context, t *meta.Tenant) error {
+	if t == nil {
+		return nil
+	}
+	if mcpTenantHasClusterReference(t) {
+		var credReq tenant.CredentialProvisionRequest
+		if tenant.UsesTiDBCloudNativeCredentials(t.Provider) {
+			defaultCred := resolveDefaultCredentials(s.provisioner, t.Provider)
+			if defaultCred == nil {
+				return newProvisionTenantError(
+					http.StatusServiceUnavailable,
+					"interrupted workspace cleanup requires provider credentials before retry",
+					fmt.Errorf("missing credentials to deprovision cluster %s for tenant %s", t.ClusterID, t.ID),
+				)
+			}
+			credReq = *defaultCred
+		}
+		if err := s.deprovisionTenantCluster(ctx, t, credReq); err != nil {
+			return newProvisionTenantError(
+				http.StatusServiceUnavailable,
+				"interrupted workspace cleanup is incomplete; please retry later",
+				err,
+			)
+		}
+		if err := s.meta.ClearTenantProvisionMetadata(ctx, t.ID); err != nil {
+			return err
+		}
+	}
+	s.releaseFreeTenantReservation(ctx, t.ID, t.Provider)
+	if t.Status != meta.TenantFailed {
+		if err := s.meta.UpdateTenantStatus(ctx, t.ID, meta.TenantFailed); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Server) waitTenantReady(ctx context.Context, tenantID string, maxWait time.Duration) (string, bool) {

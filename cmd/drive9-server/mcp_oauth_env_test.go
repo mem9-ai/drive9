@@ -189,6 +189,12 @@ func TestMCPOAuthFromEnvValidationAndDefaults(t *testing.T) {
 		"DRIVE9_MCP_OAUTH_TENANT_MODE",
 		"DRIVE9_MCP_OAUTH_LOGIN_MODE",
 		"DRIVE9_MCP_OAUTH_ALLOW_DCR",
+		"DRIVE9_MCP_OAUTH_MAX_DCR_CLIENTS",
+		"DRIVE9_MCP_OAUTH_DCR_PER_IP_PER_MINUTE",
+		"DRIVE9_MCP_MAX_CONCURRENT_REQUESTS",
+		"DRIVE9_MCP_OAUTH_ACCESS_TTL",
+		"DRIVE9_MCP_OAUTH_REFRESH_TTL",
+		"DRIVE9_MCP_OAUTH_CODE_TTL",
 		"DRIVE9_MCP_OAUTH_STATIC_CLIENTS_JSON",
 		"DRIVE9_MCP_ALLOWED_ORIGINS",
 		"DRIVE9_MCP_OIDC_ISSUER",
@@ -238,7 +244,55 @@ func TestMCPOAuthFromEnvValidationAndDefaults(t *testing.T) {
 	if _, err := mcpOAuthFromEnv("https://api.drive9.example"); err == nil {
 		t.Fatal("expected inconsistent static client auth method to fail closed")
 	}
+	// Unknown snake_case field (e.g. token_endpoint_auth_method) must fail closed via DisallowUnknownFields.
+	setEnv(t, "DRIVE9_MCP_OAUTH_STATIC_CLIENTS_JSON", `[{"ClientID":"c1","ClientSecret":"sec","token_endpoint_auth_method":"client_secret_post","RedirectURIs":["https://claude.ai/cb"]}]`)
+	if _, err := mcpOAuthFromEnv("https://api.drive9.example"); err == nil {
+		t.Fatal("expected unknown JSON field in DRIVE9_MCP_OAUTH_STATIC_CLIENTS_JSON to fail closed")
+	}
+	// Duplicate ClientID in static clients must fail closed.
+	setEnv(t, "DRIVE9_MCP_OAUTH_STATIC_CLIENTS_JSON", `[{"ClientID":"dup","RedirectURIs":["https://claude.ai/cb"]},{"ClientID":"dup","RedirectURIs":["https://chatgpt.com/cb"]}]`)
+	if _, err := mcpOAuthFromEnv("https://api.drive9.example"); err == nil {
+		t.Fatal("expected duplicate static ClientID to fail closed")
+	}
 	unsetEnv(t, []string{"DRIVE9_MCP_OAUTH_STATIC_CLIENTS_JSON"})
+
+	// Malformed booleans, integers, and durations must fail closed instead of silently falling back to defaults.
+	badEnvCases := [][2]string{
+		{"DRIVE9_MCP_OAUTH_ENABLED", "maybe"},
+		{"DRIVE9_MCP_OAUTH_ALLOW_DCR", "notabool"},
+		{"DRIVE9_MCP_OAUTH_MAX_DCR_CLIENTS", "50abc"},
+		{"DRIVE9_MCP_OAUTH_MAX_DCR_CLIENTS", "0"},
+		{"DRIVE9_MCP_OAUTH_DCR_PER_IP_PER_MINUTE", "-5"},
+		{"DRIVE9_MCP_MAX_CONCURRENT_REQUESTS", "many"},
+		{"DRIVE9_MCP_OAUTH_ACCESS_TTL", "15mins"},
+		{"DRIVE9_MCP_OAUTH_ACCESS_TTL", "-5m"},
+		{"DRIVE9_MCP_OAUTH_REFRESH_TTL", "0s"},
+		{"DRIVE9_MCP_OAUTH_CODE_TTL", "invalid"},
+	}
+	for _, tc := range badEnvCases {
+		setEnv(t, tc[0], tc[1])
+		if _, err := mcpOAuthFromEnv("https://api.drive9.example"); err == nil {
+			t.Fatalf("expected %s=%q to fail closed", tc[0], tc[1])
+		}
+		if tc[0] == "DRIVE9_MCP_OAUTH_ENABLED" {
+			setEnv(t, tc[0], "true")
+		} else {
+			unsetEnv(t, []string{tc[0]})
+		}
+	}
+
+	// Enabled=true with incompatible or unconfigured login modes must fail closed at startup.
+	setEnv(t, "DRIVE9_MCP_OAUTH_TENANT_MODE", "managed_pool")
+	setEnv(t, "DRIVE9_MCP_OAUTH_LOGIN_MODE", "oidc_and_key")
+	if _, err := mcpOAuthFromEnv("https://api.drive9.example"); err == nil {
+		t.Fatal("expected managed_pool without OIDC config to fail closed")
+	}
+	setEnv(t, "DRIVE9_MCP_OAUTH_TENANT_MODE", "byo_only")
+	setEnv(t, "DRIVE9_MCP_OAUTH_LOGIN_MODE", "tidb_oidc")
+	if _, err := mcpOAuthFromEnv("https://api.drive9.example"); err == nil {
+		t.Fatal("expected conflicting byo_only + tidb_oidc modes to fail closed")
+	}
+	setEnv(t, "DRIVE9_MCP_OAUTH_LOGIN_MODE", "apikey_only")
 
 	// Incomplete OIDC env fails closed.
 	setEnv(t, "DRIVE9_MCP_OIDC_ISSUER", "https://idp.example.com")

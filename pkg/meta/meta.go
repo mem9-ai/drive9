@@ -869,6 +869,11 @@ func metaInitSchemaStatements() []string {
 			updated_at  DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
 			PRIMARY KEY (pod_id)
 		)`,
+		`CREATE TABLE IF NOT EXISTS mcp_oauth_client_quota (
+			scope_id     VARCHAR(32) PRIMARY KEY,
+			client_count BIGINT NOT NULL DEFAULT 0,
+			updated_at   DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
+		)`,
 		`CREATE TABLE IF NOT EXISTS mcp_oauth_clients (
 			client_id_hash             CHAR(64) PRIMARY KEY,
 			client_id                  VARCHAR(128) NOT NULL,
@@ -884,7 +889,7 @@ func metaInitSchemaStatements() []string {
 			client_id      VARCHAR(128) NOT NULL,
 			redirect_uri   VARCHAR(2048) NOT NULL,
 			tenant_id      VARCHAR(64) NOT NULL,
-			subject_key    VARCHAR(512) NOT NULL DEFAULT '',
+			subject_key    VARCHAR(512) COLLATE utf8mb4_bin NOT NULL DEFAULT '',
 			scope          VARCHAR(255) NOT NULL,
 			fs_prefix      VARCHAR(1024) NOT NULL DEFAULT '/',
 			fs_ops         VARCHAR(255) NOT NULL,
@@ -893,6 +898,7 @@ func metaInitSchemaStatements() []string {
 			resource       VARCHAR(1024) NOT NULL,
 			family_id      VARCHAR(64) NOT NULL,
 			max_expires_at DATETIME(3) NULL,
+			revoked_at     DATETIME(3) NULL,
 			consumed_at    DATETIME(3) NULL,
 			expires_at     DATETIME(3) NOT NULL,
 			created_at     DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
@@ -903,7 +909,7 @@ func metaInitSchemaStatements() []string {
 			family_id            VARCHAR(64) PRIMARY KEY,
 			client_id            VARCHAR(128) NOT NULL,
 			tenant_id            VARCHAR(64) NOT NULL,
-			subject_key          VARCHAR(512) NOT NULL DEFAULT '',
+			subject_key          VARCHAR(512) COLLATE utf8mb4_bin NOT NULL DEFAULT '',
 			scope                VARCHAR(255) NOT NULL,
 			fs_prefix            VARCHAR(1024) NOT NULL DEFAULT '/',
 			fs_ops               VARCHAR(255) NOT NULL,
@@ -3930,9 +3936,9 @@ func (s *Store) RevokeTenantAPIKeys(ctx context.Context, tenantID string) (err e
 	now := time.Now().UTC()
 	err = s.InTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE mcp_oauth_codes
-			SET expires_at = ?
-			WHERE tenant_id = ? AND consumed_at IS NULL AND expires_at > ?`,
-			now, tenantID, now); err != nil {
+			SET revoked_at = COALESCE(revoked_at, ?)
+			WHERE tenant_id = ? AND consumed_at IS NULL AND revoked_at IS NULL`,
+			now, tenantID); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE mcp_oauth_grants

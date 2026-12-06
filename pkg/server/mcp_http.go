@@ -209,16 +209,21 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) validateMCPOAuthTokenResource(scope *TenantScope, reqPath string) bool {
-	if scope == nil || scope.IssuedByProvider != meta.MCPOAuthIssuerProvider || len(scope.IssuedByMetadataJSON) == 0 {
+	if scope == nil {
+		return false
+	}
+	if scope.IssuedByProvider != meta.MCPOAuthIssuerProvider {
 		return true
 	}
+	// Fail closed for all OAuth-issued tokens: missing issuer, empty/corrupt
+	// metadata JSON, or empty resource indicator must reject the request.
 	issuer := s.mcpIssuerOrigin()
-	if issuer == "" {
-		return true
+	if issuer == "" || len(scope.IssuedByMetadataJSON) == 0 {
+		return false
 	}
 	var metaCfg mcpIssuedKeyMetadata
 	if json.Unmarshal(scope.IssuedByMetadataJSON, &metaCfg) != nil || metaCfg.Resource == "" {
-		return true
+		return false
 	}
 	return metaCfg.Resource == issuer+reqPath
 }

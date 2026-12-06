@@ -159,12 +159,15 @@ func (l *mcpIPRateLimiter) allow(ip string, now time.Time) bool {
 }
 
 // ValidateMCPOAuthConfig fails closed on any unrecognized mode, malformed
-// origin, invalid issuer, or inconsistent static OAuth client definition.
+// origin, invalid issuer, negative limit/TTL, duplicate static client_id, or
+// incompatible login/tenant mode combination.
 func ValidateMCPOAuthConfig(cfg MCPOAuthConfig, publicURL string) error {
-	if _, err := resolveMCPOAuthTenantMode(cfg.TenantMode); err != nil {
+	tenantMode, err := resolveMCPOAuthTenantMode(cfg.TenantMode)
+	if err != nil {
 		return err
 	}
-	if _, err := resolveMCPOAuthLoginMode(cfg.LoginMode); err != nil {
+	loginMode, err := resolveMCPOAuthLoginMode(cfg.LoginMode)
+	if err != nil {
 		return err
 	}
 	for _, raw := range cfg.AllowedOrigins {
@@ -178,10 +181,22 @@ func ValidateMCPOAuthConfig(cfg MCPOAuthConfig, publicURL string) error {
 	if cfg.DCRPerIPPerMinute < 0 {
 		return fmt.Errorf("DCRPerIPPerMinute must be >= 0")
 	}
+	if cfg.MaxConcurrentRequests < 0 {
+		return fmt.Errorf("MaxConcurrentRequests must be >= 0")
+	}
+	if cfg.AccessTokenTTL < 0 || cfg.RefreshTokenTTL < 0 || cfg.AuthCodeTTL < 0 {
+		return fmt.Errorf("MCP OAuth token and code TTLs must be >= 0")
+	}
+	seenStaticIDs := make(map[string]bool, len(cfg.StaticClients))
 	for i, sc := range cfg.StaticClients {
-		if _, err := normalizeStaticOAuthClient(sc); err != nil {
+		rec, err := normalizeStaticOAuthClient(sc)
+		if err != nil {
 			return fmt.Errorf("invalid static OAuth client[%d]: %w", i, err)
 		}
+		if seenStaticIDs[rec.ClientID] {
+			return fmt.Errorf("duplicate static OAuth client_id %q", rec.ClientID)
+		}
+		seenStaticIDs[rec.ClientID] = true
 	}
 	if !cfg.Enabled {
 		return nil
@@ -192,6 +207,14 @@ func ValidateMCPOAuthConfig(cfg MCPOAuthConfig, publicURL string) error {
 	}
 	if _, err := validateMCPIssuerOrigin(rawIssuer, cfg.AllowInsecureHTTP); err != nil {
 		return fmt.Errorf("invalid MCP OAuth issuer %q: %w", rawIssuer, err)
+	}
+	if (tenantMode == MCPOAuthTenantModeManagedPool || loginMode == MCPOAuthLoginModeTIDBOIDC) && cfg.OIDC == nil {
+		return fmt.Errorf("MCP OAuth tenant_mode=%q login_mode=%q requires OIDC configuration", tenantMode, loginMode)
+	}
+	allowAPIKey := tenantMode != MCPOAuthTenantModeManagedPool && loginMode != MCPOAuthLoginModeTIDBOIDC
+	allowOIDC := cfg.OIDC != nil && tenantMode != MCPOAuthTenantModeBYOOnly && loginMode != MCPOAuthLoginModeAPIKeyOnly
+	if !allowAPIKey && !allowOIDC {
+		return fmt.Errorf("MCP OAuth tenant_mode=%q and login_mode=%q leave no compatible login method enabled", tenantMode, loginMode)
 	}
 	return nil
 }

@@ -68,6 +68,7 @@ type MCPOAuthCode struct {
 	Resource      string
 	FamilyID      string
 	MaxExpiresAt  *time.Time
+	RevokedAt     *time.Time
 	ConsumedAt    *time.Time
 	ExpiresAt     time.Time
 	CreatedAt     time.Time
@@ -108,7 +109,8 @@ func constantTimeEqualString(a, b string) bool {
 }
 
 // InsertMCPOAuthClient persists a newly registered OAuth 2.1 client, enforcing
-// maxClients > 0 atomically when specified.
+// maxClients > 0 atomically across concurrent connections via a pessimistic row
+// lock on mcp_oauth_client_quota.
 func (s *Store) InsertMCPOAuthClient(ctx context.Context, c *MCPOAuthClient, maxClients int) (err error) {
 	start := time.Now()
 	defer observeMeta(ctx, "insert_mcp_oauth_client", start, &err)
@@ -131,15 +133,24 @@ func (s *Store) InsertMCPOAuthClient(ctx context.Context, c *MCPOAuthClient, max
 		now = time.Now().UTC()
 	}
 
-	err = s.InTx(ctx, func(tx *sql.Tx) error {
-		if maxClients > 0 {
-			var total int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM mcp_oauth_clients`).Scan(&total); err != nil {
-				return err
-			}
-			if total >= maxClients {
-				return ErrMCPOAuthClientLimitReached
-			}
+	// Ensure the committed singleton quota gate row exists before acquiring
+	// FOR UPDATE so concurrent transactions serialize on an existing PK row
+	// rather than reading non-locking MVCC snapshots.
+	if _, err := s.db.ExecContext(ctx, `INSERT IGNORE INTO mcp_oauth_client_quota (scope_id, client_count, updated_at)
+		SELECT 'global', COUNT(*), ? FROM mcp_oauth_clients`, now.UTC()); err != nil {
+		return err
+	}
+
+	err = s.inRetryableMCPOAuthTx(ctx, func(tx *sql.Tx) error {
+		var currentCount int64
+		if err := tx.QueryRowContext(ctx, `SELECT client_count
+			FROM mcp_oauth_client_quota
+			WHERE scope_id = 'global'
+			FOR UPDATE`).Scan(&currentCount); err != nil {
+			return err
+		}
+		if maxClients > 0 && currentCount >= int64(maxClients) {
+			return ErrMCPOAuthClientLimitReached
 		}
 		_, execErr := tx.ExecContext(ctx, `INSERT INTO mcp_oauth_clients
 			(client_id_hash, client_id, client_name, client_secret_hash, token_endpoint_auth_method, redirect_uris_json, created_at, updated_at)
@@ -148,9 +159,41 @@ func (s *Store) InsertMCPOAuthClient(ctx context.Context, c *MCPOAuthClient, max
 		if isDuplicateEntry(execErr) {
 			return ErrDuplicate
 		}
-		return execErr
+		if execErr != nil {
+			return execErr
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE mcp_oauth_client_quota
+			SET client_count = client_count + 1, updated_at = ?
+			WHERE scope_id = 'global'`, now.UTC())
+		return err
 	})
 	return err
+}
+
+func isRetryableMCPOAuthTxError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "deadlock") ||
+		strings.Contains(msg, "write conflict") ||
+		strings.Contains(msg, "try again later")
+}
+
+func (s *Store) inRetryableMCPOAuthTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		lastErr = s.InTx(ctx, fn)
+		if !isRetryableMCPOAuthTxError(lastErr) {
+			return lastErr
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt+1) * 5 * time.Millisecond):
+		}
+	}
+	return lastErr
 }
 
 // GetMCPOAuthClient loads a registered OAuth 2.1 client by exact case-sensitive client_id.
@@ -209,8 +252,8 @@ func (s *Store) InsertMCPOAuthCode(ctx context.Context, code *MCPOAuthCode) (err
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO mcp_oauth_codes
 		(code_hash, client_id, redirect_uri, tenant_id, subject_key, scope, fs_prefix, fs_ops, root_prefix,
-		 code_challenge, resource, family_id, max_expires_at, consumed_at, expires_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+		 code_challenge, resource, family_id, max_expires_at, revoked_at, consumed_at, expires_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
 		code.CodeHash, code.ClientID, code.RedirectURI, code.TenantID, code.SubjectKey, code.Scope,
 		fsPrefix, code.FSOps, rootPrefix, code.CodeChallenge, code.Resource, code.FamilyID,
 		maxExp, code.ExpiresAt.UTC(), now.UTC())
@@ -232,6 +275,7 @@ type ExchangeMCPOAuthCodeInput struct {
 	RefreshExpires  time.Time
 	Now             time.Time
 	MintAccessToken func(code MCPOAuthCode) (*APIKey, error)
+	beforeCodeLock  func(tx *sql.Tx)
 }
 
 // ExchangeMCPOAuthCode atomically consumes a single-use authorization code,
@@ -254,19 +298,29 @@ func (s *Store) ExchangeMCPOAuthCode(ctx context.Context, in ExchangeMCPOAuthCod
 		validationFailed bool
 	)
 
-	txErr := s.InTx(ctx, func(tx *sql.Tx) error {
+	txErr := s.inRetryableMCPOAuthTx(ctx, func(tx *sql.Tx) error {
+		replayed = false
+		evictTenantID = ""
+		mintedKey = nil
+		persistedGrant = nil
+		validationFailed = false
+
+		if in.beforeCodeLock != nil {
+			in.beforeCodeLock(tx)
+		}
+
 		var rec MCPOAuthCode
-		var maxExp, consumed sql.NullTime
+		var maxExp, revoked, consumed sql.NullTime
 		err := tx.QueryRowContext(ctx, `SELECT
 				code_hash, client_id, redirect_uri, tenant_id, subject_key, scope,
 				fs_prefix, fs_ops, root_prefix, code_challenge, resource, family_id,
-				max_expires_at, consumed_at, expires_at, created_at
+				max_expires_at, revoked_at, consumed_at, expires_at, created_at
 			FROM mcp_oauth_codes
 			WHERE code_hash = ?
 			FOR UPDATE`, in.CodeHash).Scan(
 			&rec.CodeHash, &rec.ClientID, &rec.RedirectURI, &rec.TenantID, &rec.SubjectKey, &rec.Scope,
 			&rec.FSPrefix, &rec.FSOps, &rec.RootPrefix, &rec.CodeChallenge, &rec.Resource, &rec.FamilyID,
-			&maxExp, &consumed, &rec.ExpiresAt, &rec.CreatedAt,
+			&maxExp, &revoked, &consumed, &rec.ExpiresAt, &rec.CreatedAt,
 		)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -297,7 +351,8 @@ func (s *Store) ExchangeMCPOAuthCode(ctx context.Context, in ExchangeMCPOAuthCod
 			return revokeGrantFamilyTx(ctx, tx, rec.TenantID, rec.FamilyID, now)
 		}
 
-		if !rec.ExpiresAt.After(now) ||
+		if revoked.Valid ||
+			!rec.ExpiresAt.After(now) ||
 			(rec.MaxExpiresAt != nil && !rec.MaxExpiresAt.After(now)) ||
 			(in.Resource != "" && !constantTimeEqualString(rec.Resource, in.Resource)) {
 			validationFailed = true
@@ -315,7 +370,7 @@ func (s *Store) ExchangeMCPOAuthCode(ctx context.Context, in ExchangeMCPOAuthCod
 
 		res, err := tx.ExecContext(ctx, `UPDATE mcp_oauth_codes
 			SET consumed_at = ?
-			WHERE code_hash = ? AND consumed_at IS NULL`, now, in.CodeHash)
+			WHERE code_hash = ? AND consumed_at IS NULL AND revoked_at IS NULL`, now, in.CodeHash)
 		if err != nil {
 			return err
 		}
@@ -421,7 +476,13 @@ func (s *Store) RotateMCPOAuthRefresh(ctx context.Context, in RotateMCPOAuthRefr
 		updatedGrant     *MCPOAuthGrant
 	)
 
-	txErr := s.InTx(ctx, func(tx *sql.Tx) error {
+	txErr := s.inRetryableMCPOAuthTx(ctx, func(tx *sql.Tx) error {
+		reused = false
+		validationFailed = false
+		evictTenantID = ""
+		mintedKey = nil
+		updatedGrant = nil
+
 		var rec MCPOAuthGrant
 		var maxExp, revoked sql.NullTime
 		err := tx.QueryRowContext(ctx, `SELECT
@@ -549,8 +610,11 @@ func (s *Store) RotateMCPOAuthRefresh(ctx context.Context, in RotateMCPOAuthRefr
 }
 
 func verifyTenantAndParentKeyActiveTx(ctx context.Context, tx *sql.Tx, tenantID, subjectKey string) (bool, error) {
+	// Use FOR UPDATE so TiDB pessimistic transactions read the latest committed
+	// tenant and parent-key status (for_update_ts) and serialize cleanly with
+	// concurrent RevokeAPIKey / RevokeTenantAPIKeys transactions.
 	var tenantStatus string
-	if err := tx.QueryRowContext(ctx, `SELECT status FROM tenants WHERE id = ?`, tenantID).Scan(&tenantStatus); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM tenants WHERE id = ? FOR UPDATE`, tenantID).Scan(&tenantStatus); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
@@ -564,7 +628,8 @@ func verifyTenantAndParentKeyActiveTx(ctx context.Context, tx *sql.Tx, tenantID,
 		var parentStatus, parentProvider string
 		if err := tx.QueryRowContext(ctx, `SELECT status, issued_by_provider
 			FROM tenant_api_keys
-			WHERE tenant_id = ? AND id = ?`, tenantID, parentKeyID).Scan(&parentStatus, &parentProvider); err != nil {
+			WHERE tenant_id = ? AND id = ?
+			FOR UPDATE`, tenantID, parentKeyID).Scan(&parentStatus, &parentProvider); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return false, nil
 			}
@@ -689,9 +754,9 @@ func revokeDerivedMCPOAuthByParentKeysTx(ctx context.Context, tx *sql.Tx, tenant
 		}
 		subjectKey := MCPOAuthAPIKeySubjectPrefix + parentID
 		if _, err := tx.ExecContext(ctx, `UPDATE mcp_oauth_codes
-			SET expires_at = ?
-			WHERE tenant_id = ? AND subject_key = ? AND consumed_at IS NULL AND expires_at > ?`,
-			now, tenantID, subjectKey, now); err != nil {
+			SET revoked_at = COALESCE(revoked_at, ?)
+			WHERE tenant_id = ? AND subject_key = ? AND consumed_at IS NULL AND revoked_at IS NULL`,
+			now, tenantID, subjectKey); err != nil {
 			return totalRevoked, err
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT family_id

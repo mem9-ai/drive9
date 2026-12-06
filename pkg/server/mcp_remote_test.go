@@ -55,13 +55,15 @@ func (f *fakeMCPOIDC) ExchangeAndVerify(_ context.Context, code, expectedNonce s
 // isolatedTenantProvisioner creates a separate SQL database per provisioned
 // tenant on testDSN so multi-user isolation tests exercise true DB + S3 separation.
 type isolatedTenantProvisioner struct {
-	t       *testing.T
-	baseDSN string
-	host    string
-	port    int
-	user    string
-	pass    string
-	seq     atomic.Int32
+	t                *testing.T
+	baseDSN          string
+	host             string
+	port             int
+	user             string
+	pass             string
+	seq              atomic.Int32
+	failDeprovision  atomic.Bool
+	deprovisionCalls atomic.Int32
 }
 
 func (p *isolatedTenantProvisioner) ProviderType() string { return tenant.ProviderLocal }
@@ -110,6 +112,10 @@ func (p *isolatedTenantProvisioner) Provision(ctx context.Context, _ string) (*t
 }
 
 func (p *isolatedTenantProvisioner) Deprovision(context.Context, *tenant.ClusterInfo) error {
+	p.deprovisionCalls.Add(1)
+	if p.failDeprovision.Load() {
+		return fmt.Errorf("simulated cloud cluster deprovision failure")
+	}
 	return nil
 }
 

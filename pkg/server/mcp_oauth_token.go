@@ -94,16 +94,27 @@ func parseOAuthBasicCredentials(r *http.Request) (clientID, clientSecret string,
 	return cid, sec, true
 }
 
-func (s *Server) validateMCPResourceParam(rawResource string) (string, bool) {
-	trimmed := strings.TrimSpace(rawResource)
+// extractAndValidateMCPResourceValues enforces single-value, non-whitespace-padded
+// RFC 8707 resource indicators matching either <issuer>/mcp or <issuer>/v1/mcp.
+func (s *Server) extractAndValidateMCPResourceValues(vals []string) (canonical string, present bool, ok bool) {
 	defaultRes := s.mcpOAuth.issuer + "/mcp"
-	if trimmed == "" {
-		return defaultRes, true
+	if len(vals) == 0 {
+		return defaultRes, false, true
 	}
-	if trimmed == defaultRes || trimmed == s.mcpOAuth.issuer+"/v1/mcp" {
-		return trimmed, true
+	if len(vals) > 1 {
+		return "", true, false
 	}
-	return "", false
+	raw := vals[0]
+	if raw == "" {
+		return defaultRes, false, true
+	}
+	if strings.TrimSpace(raw) != raw {
+		return "", true, false
+	}
+	if raw == defaultRes || raw == s.mcpOAuth.issuer+"/v1/mcp" {
+		return raw, true, true
+	}
+	return "", true, false
 }
 
 // handleOAuthToken implements OAuth 2.1 POST /oauth/token (authorization_code + S256 PKCE & refresh_token rotation).
@@ -129,12 +140,14 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawRes := r.PostForm.Get("resource")
-	if rawRes != "" {
-		if _, ok := s.validateMCPResourceParam(rawRes); !ok {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_target", "unsupported resource indicator")
-			return
-		}
+	canonicalRes, hasRes, resOK := s.extractAndValidateMCPResourceValues(r.PostForm["resource"])
+	if !resOK {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_target", "unsupported, duplicate, or malformed resource indicator")
+		return
+	}
+	requestedRes := ""
+	if hasRes {
+		requestedRes = canonicalRes
 	}
 
 	now := time.Now().UTC()
@@ -164,7 +177,7 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 			ClientID:       client.ClientID,
 			RedirectURI:    redirectURI,
 			ExpectedS256:   pkceS256Challenge(verifier),
-			Resource:       rawRes,
+			Resource:       requestedRes,
 			RefreshHash:    meta.HashMCPOAuthValue(refreshToken),
 			RefreshExpires: now.Add(s.mcpOAuth.refreshTTL),
 			Now:            now,
@@ -226,7 +239,7 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 			NewRefreshExpires: now.Add(s.mcpOAuth.refreshTTL),
 			ClientID:          client.ClientID,
 			RequestedScope:    reqScope,
-			RequestedResource: rawRes,
+			RequestedResource: requestedRes,
 			Now:               now,
 			MintAccessToken: func(g meta.MCPOAuthGrant) (*meta.APIKey, error) {
 				rawTok, expAt, keyRec, err := s.mintMCPOAuthAccessAPIKey(
