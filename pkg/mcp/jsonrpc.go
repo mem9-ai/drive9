@@ -26,10 +26,11 @@ const (
 	// blocked. One legal frame up to maxFrameBytes is always admitted when
 	// pendingFrames == 0; subsequent queued frames are capped once queued bytes
 	// reach 4 MiB. When the executable queue is full, Serve continues reading
-	// stdin (at most one prefetched frame at a time) so notifications/cancelled
-	// still reaches active/queued requests while shedding excess ordinary or
-	// oversized-frame errors into compact pre-encoded responses up to
-	// maxOverflowBytes (4 MiB), after which stdin reading pauses completely.
+	// stdin (gating reader prefetch at >=2 frames once queued+prefetched bytes
+	// reach maxQueuedBytes) so notifications/cancelled still reaches active and
+	// queued requests while shedding excess ordinary or oversized-frame errors
+	// into compact pre-encoded responses up to maxOverflowBytes (4 MiB), after
+	// which stdin reading pauses completely (zero new reads).
 	maxQueuedFrames  = 12
 	lineChanBuffer   = maxQueuedFrames + 4
 	maxDrainPerCycle = maxQueuedFrames + 4
@@ -106,6 +107,10 @@ func (g *prefetchGate) recordPrefetch(cost int) bool {
 
 func (g *prefetchGate) releasePrefetch(cost int) {
 	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return
+	}
 	g.prefetchedFrames--
 	g.prefetchedBytes -= cost
 	g.srv.prefetchedBytes.Store(int64(g.prefetchedBytes))
@@ -125,6 +130,9 @@ func (g *prefetchGate) close() {
 	g.mu.Lock()
 	if !g.closed {
 		g.closed = true
+		g.prefetchedFrames = 0
+		g.prefetchedBytes = 0
+		g.srv.prefetchedBytes.Store(0)
 		g.cond.Broadcast()
 	}
 	g.mu.Unlock()
@@ -146,7 +154,6 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	defer func() {
 		stopWake()
 		gate.close()
-		s.prefetchedBytes.Store(0)
 	}()
 
 	br := bufio.NewReaderSize(r, 64*1024)
@@ -397,24 +404,68 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	}
 }
 
-func parseCancelNotificationLine(line []byte) (json.RawMessage, bool) {
-	trimmed := bytes.TrimSpace(line)
-	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
-		return nil, false
+type envelopeStatus uint8
+
+const (
+	envInvalidJSON envelopeStatus = iota
+	envNotObject
+	envInvalidEnvelope
+	envInvalidID
+	envInvalidVersionOrMethod
+	envNotification
+	envRequest
+)
+
+type parsedEnvelope struct {
+	status envelopeStatus
+	errMsg string
+	rawID  json.RawMessage
+	ver    string
+	method string
+	params json.RawMessage
+}
+
+// parseEnvelope validates and decodes a single JSON-RPC 2.0 object envelope in
+// one pass so ingestion, cancellation pre-registration, overflow shedding,
+// batch budgeting, and request dispatch share one parser without re-scanning.
+func parseEnvelope(raw []byte) parsedEnvelope {
+	trimmed := bytes.TrimSpace(raw)
+	if !json.Valid(trimmed) {
+		return parsedEnvelope{status: envInvalidJSON}
+	}
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return parsedEnvelope{status: envNotObject}
 	}
 	var env rawRequestEnvelope
-	if json.Unmarshal(trimmed, &env) != nil || len(bytes.TrimSpace(env.ID)) != 0 {
-		return nil, false
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return parsedEnvelope{status: envInvalidEnvelope, errMsg: err.Error()}
 	}
-	var ver, method string
-	if json.Unmarshal(env.JSONRPC, &ver) != nil || ver != JSONRPCVersion {
-		return nil, false
+	rawID := bytes.TrimSpace(env.ID)
+	hasID := len(rawID) > 0
+	if hasID && !isValidRequestID(rawID) {
+		return parsedEnvelope{status: envInvalidID}
 	}
-	if json.Unmarshal(env.Method, &method) != nil || method != "notifications/cancelled" {
+	var ver string
+	if len(env.JSONRPC) == 0 || json.Unmarshal(env.JSONRPC, &ver) != nil || ver != JSONRPCVersion {
+		return parsedEnvelope{status: envInvalidVersionOrMethod, rawID: rawID}
+	}
+	var method string
+	if len(env.Method) == 0 || json.Unmarshal(env.Method, &method) != nil || strings.TrimSpace(method) == "" {
+		return parsedEnvelope{status: envInvalidVersionOrMethod, rawID: rawID}
+	}
+	if !hasID {
+		return parsedEnvelope{status: envNotification, ver: ver, method: method, params: env.Params}
+	}
+	return parsedEnvelope{status: envRequest, rawID: rawID, ver: ver, method: method, params: env.Params}
+}
+
+func parseCancelNotificationLine(line []byte) (json.RawMessage, bool) {
+	pe := parseEnvelope(line)
+	if pe.status != envNotification || pe.method != "notifications/cancelled" {
 		return nil, false
 	}
 	var params CancelledParams
-	if len(env.Params) == 0 || json.Unmarshal(env.Params, &params) != nil {
+	if len(pe.params) == 0 || json.Unmarshal(pe.params, &params) != nil {
 		return nil, true
 	}
 	return params.RequestID, true
@@ -446,27 +497,12 @@ func (s *Server) preRegisterFrame(ctx context.Context, line []byte) []*inflightE
 }
 
 func (s *Server) preRegisterSingleEnvelope(ctx context.Context, raw []byte) *inflightEntry {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
-		return nil
-	}
-	var env rawRequestEnvelope
-	if json.Unmarshal(trimmed, &env) != nil {
-		return nil
-	}
-	rawID := bytes.TrimSpace(env.ID)
-	if len(rawID) == 0 || !isValidRequestID(rawID) {
-		return nil
-	}
-	var ver, method string
-	if len(env.JSONRPC) == 0 || json.Unmarshal(env.JSONRPC, &ver) != nil || ver != JSONRPCVersion {
-		return nil
-	}
-	if len(env.Method) == 0 || json.Unmarshal(env.Method, &method) != nil || strings.TrimSpace(method) == "" {
+	pe := parseEnvelope(raw)
+	if pe.status != envRequest {
 		return nil
 	}
 	reqCtx, reqCancel := context.WithCancel(ctx)
-	return s.registerInflightEntry(rawID, reqCtx, reqCancel)
+	return s.registerInflightEntry(pe.rawID, reqCtx, reqCancel)
 }
 
 func canonicalIDKey(raw json.RawMessage) (string, bool) {
@@ -602,46 +638,37 @@ type rawRequestEnvelope struct {
 func (s *Server) handleSingleRawWithEntry(ctx context.Context, raw []byte, preEntry *inflightEntry) *Response {
 	defer s.releaseInflightEntry(preEntry)
 
-	trimmed := bytes.TrimSpace(raw)
-	if !json.Valid(trimmed) {
+	pe := parseEnvelope(raw)
+	switch pe.status {
+	case envInvalidJSON:
 		return errorResponse(json.RawMessage("null"), ErrCodeParse, "invalid JSON")
-	}
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	case envNotObject:
 		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "JSON-RPC request must be an object")
-	}
-
-	var env rawRequestEnvelope
-	if err := json.Unmarshal(trimmed, &env); err != nil {
-		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, fmt.Sprintf("invalid JSON-RPC request: %v", err))
-	}
-
-	rawID := bytes.TrimSpace(env.ID)
-	hasID := len(rawID) > 0
-	if hasID && !isValidRequestID(rawID) {
+	case envInvalidEnvelope:
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, fmt.Sprintf("invalid JSON-RPC request: %s", pe.errMsg))
+	case envInvalidID:
 		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "request id must be a string or integer")
-	}
-	respID := json.RawMessage("null")
-	if hasID {
-		respID = rawID
-	}
-
-	var ver string
-	if len(env.JSONRPC) == 0 || json.Unmarshal(env.JSONRPC, &ver) != nil || ver != JSONRPCVersion {
+	case envInvalidVersionOrMethod:
+		respID := json.RawMessage("null")
+		if len(pe.rawID) > 0 {
+			respID = pe.rawID
+		}
 		return errorResponse(respID, ErrCodeInvalidRequest, "request must set jsonrpc \"2.0\" and a non-empty method")
-	}
-	var method string
-	if len(env.Method) == 0 || json.Unmarshal(env.Method, &method) != nil || strings.TrimSpace(method) == "" {
-		return errorResponse(respID, ErrCodeInvalidRequest, "request must set jsonrpc \"2.0\" and a non-empty method")
-	}
-
-	req := Request{
-		JSONRPC: ver,
-		ID:      rawID,
-		Method:  method,
-		Params:  env.Params,
-	}
-	if !hasID {
+	case envNotification:
+		req := Request{
+			JSONRPC: pe.ver,
+			Method:  pe.method,
+			Params:  pe.params,
+		}
 		return s.dispatch(ctx, &req, true)
+	}
+
+	rawID := pe.rawID
+	req := Request{
+		JSONRPC: pe.ver,
+		ID:      rawID,
+		Method:  pe.method,
+		Params:  pe.params,
 	}
 
 	entry := preEntry
@@ -655,7 +682,7 @@ func (s *Server) handleSingleRawWithEntry(ctx context.Context, raw []byte, preEn
 		// notifications/cancelled or canceled while waiting in the FIFO queue).
 		return errorResponse(rawID, ErrCodeRequestCancelled, "request canceled")
 	}
-	if cost, isMutation := mutationResponseUpperBound(trimmed, 0); isMutation && cost > maxFrameBytes {
+	if cost, isMutation := mutationResponseBoundsFromParsed(pe, 0); isMutation && cost > maxFrameBytes {
 		// Reject oversized-response mutations before dispatching so a committed
 		// write never has its success receipt replaced in writeBoundedResponse.
 		return errorResponse(rawID, ErrCodeInvalidParams, "mutation response exceeds maximum frame size")
@@ -666,7 +693,7 @@ func (s *Server) handleSingleRawWithEntry(ctx context.Context, raw []byte, preEn
 	}
 	resp := s.dispatch(execCtx, &req, false)
 	if entry != nil && errors.Is(entry.ctx.Err(), context.Canceled) && resp != nil && resp.Error == nil {
-		if tr, ok := resp.Result.(CallToolResult); ok && tr.IsError && (len(tr.Content) == 0 || !strings.Contains(tr.Content[0].Text, "content written")) {
+		if tr, ok := resp.Result.(CallToolResult); ok && tr.canceled {
 			return errorResponse(rawID, ErrCodeRequestCancelled, "request canceled")
 		}
 	}

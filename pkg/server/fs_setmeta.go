@@ -50,16 +50,28 @@ func (s *Server) handleSetMeta(w http.ResponseWriter, r *http.Request, path stri
 		errJSON(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
+	// Contract with client.ProbeConditionalSetMetaCtx: conditional headers MUST be
+	// validated BEFORE the empty-body ("nothing to update") check and path lookup,
+	// returning machine code "invalid_expected_revision" on X-Dat9-Expected-Revision <= 0
+	// so callers can preflight conditional-setmeta support with zero side effects.
+	rejectInvalidExpRev := func() {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"code":  "invalid_expected_revision",
+			"error": "invalid X-Dat9-Expected-Revision header",
+		})
+	}
 	var expRevPtr *int64
 	if revHeaders := r.Header.Values("X-Dat9-Expected-Revision"); len(revHeaders) > 0 {
 		if len(revHeaders) > 1 {
-			errJSON(w, http.StatusBadRequest, "invalid X-Dat9-Expected-Revision header")
+			rejectInvalidExpRev()
 			return
 		}
 		rawExpRev := strings.TrimSpace(revHeaders[0])
 		expectedRev, revErr := parseExpectedRevisionHeader(rawExpRev)
 		if rawExpRev == "" || revErr != nil || expectedRev <= 0 {
-			errJSON(w, http.StatusBadRequest, "invalid X-Dat9-Expected-Revision header")
+			rejectInvalidExpRev()
 			return
 		}
 		expRevPtr = &expectedRev

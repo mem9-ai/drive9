@@ -280,3 +280,144 @@ func TestClientBackendV1MultipartCompletePopulatesRevisionAndResourceID(t *testi
 		t.Fatalf("setmeta headers rev=%v res=%v, want rev=4 res=v1-res-9", gotRevHeader.Load(), gotResHeader.Load())
 	}
 }
+
+func TestCaseInsensitiveEndpointTokenRedactionAndTruncateFallbackStatCohesive(t *testing.T) {
+	// 1. Mixed-case configured backend host lowered in proxy/TLS error text must still be redacted.
+	cli := client.New("https://MixedCase.Internal.Corp:8443", "placeholder-key")
+	be, err := NewClientBackend(cli)
+	if err != nil {
+		t.Fatalf("NewClientBackend: %v", err)
+	}
+	srv, err := NewWithConfig(Config{Backend: be})
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+	got := srv.formatBackendError("stat /doc.md", errors.New("upstream mixedcase.internal.corp:8443 via MIXEDCASE.INTERNAL.CORP failed")).Content[0].Text
+	if strings.Contains(strings.ToLower(got), "mixedcase.internal.corp") || strings.Contains(got, "8443") {
+		t.Fatalf("mixed-case endpoint token leaked in %q", got)
+	}
+
+	// 2. Late notifications/cancelled must NOT overwrite unrelated tool errors or partial-write errors,
+	//    while genuine context.Canceled backend errors still become -32800.
+	partialErr := srv.formatBackendError("write /doc.md", fmt.Errorf("%w: setmeta: %w", errPartialWrite, context.Canceled))
+	if partialErr.canceled {
+		t.Fatal("partial-write error must never set CallToolResult.canceled")
+	}
+	notFoundErr := srv.formatBackendError("read /doc.md", errors.New("not found"))
+	if notFoundErr.canceled {
+		t.Fatal("non-canceled backend error must not set CallToolResult.canceled")
+	}
+	realCancel := srv.formatBackendError("grep /", context.Canceled)
+	if !realCancel.canceled {
+		t.Fatal("genuine context.Canceled error must set CallToolResult.canceled")
+	}
+
+	// 3. TruncateExtentConditional: when /complete returns resource_id "res-A" without revision (0)
+	//    and fallback StatCtx observes replacement "res-B" at revision 9, returned StatResult keeps
+	//    "res-B" cohesive while completedResourceSink still receives "res-A".
+	var headStep atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/v1/fs/splice.bin":
+			if headStep.Add(1) == 1 {
+				w.Header().Set("Content-Length", "64")
+				w.Header().Set("X-Dat9-Revision", "2")
+				w.Header().Set("X-Dat9-Resource-Id", "res-A")
+				w.Header().Set("X-Dat9-Content-Layout", "extent")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			// Replacement file B appeared before post-commit fallback StatCtx.
+			w.Header().Set("Content-Length", "128")
+			w.Header().Set("X-Dat9-Revision", "9")
+			w.Header().Set("X-Dat9-Resource-Id", "res-B")
+			w.Header().Set("X-Dat9-Content-Layout", "extent")
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/fs/splice.bin":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(client.ExtentWritePlan{UploadID: "up-splice", NewSize: 0})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/uploads/up-splice/complete":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "completed", "resource_id": "res-A"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	extCli := client.New(ts.URL, "placeholder-key")
+	var sinkRev int64
+	var sinkRes string
+	ctx := client.WithCompletedRevisionSink(client.WithCompletedResourceSink(context.Background(), &sinkRes), &sinkRev)
+	updated, err := extCli.TruncateExtentConditional(ctx, "/splice.bin", nil, 0)
+	if err != nil {
+		t.Fatalf("TruncateExtentConditional: %v", err)
+	}
+	if sinkRev != 0 || sinkRes != "res-A" {
+		t.Fatalf("sinks = (rev=%d, res=%q), want (0, \"res-A\")", sinkRev, sinkRes)
+	}
+	if updated.Revision != 9 || updated.ResourceID != "res-B" || updated.Size != 128 {
+		t.Fatalf("fallback StatResult spliced across files: %+v, want cohesive replacement {Rev:9 Res:res-B Size:128}", updated)
+	}
+}
+
+func TestClearDescriptionAbortsWithoutSetMetaWhenPreconditionsMissing(t *testing.T) {
+	var (
+		putCount     atomic.Int64
+		setmetaCalls atomic.Int64
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"inline_threshold": 65536})
+			return
+		}
+		q := r.URL.Query()
+		switch {
+		case r.Method == http.MethodPut:
+			n := putCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				// Missing resource_id.
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "revision": 7})
+				return
+			}
+			// Missing revision.
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "resource_id": "inode-8"})
+		case r.Method == http.MethodPost && q.Has("setmeta"):
+			if r.Header.Get("X-Dat9-Expected-Revision") == "0" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid X-Dat9-Expected-Revision header"})
+				return
+			}
+			setmetaCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.Error(w, "unexpected", http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	cli := client.New(ts.URL, "placeholder-key")
+	cli.Warm(context.Background())
+	be, err := NewClientBackend(cli)
+	if err != nil {
+		t.Fatalf("NewClientBackend: %v", err)
+	}
+
+	empty := ""
+	for i := 1; i <= 2; i++ {
+		err := be.Write(context.Background(), "/legacy.md", []byte("payload"), nil, &empty)
+		if err == nil || !strings.Contains(err.Error(), "content written") || !strings.Contains(err.Error(), "missing revision or resource_id") {
+			t.Fatalf("attempt %d err = %v, want explicit content-written precondition abort", i, err)
+		}
+	}
+	if got := putCount.Load(); got != 2 {
+		t.Fatalf("putCount = %d, want 2", got)
+	}
+	if got := setmetaCalls.Load(); got != 0 {
+		t.Fatalf("unconditional setmeta was sent %d times despite missing write preconditions", got)
+	}
+}

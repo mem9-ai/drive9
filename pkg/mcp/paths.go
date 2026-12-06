@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -124,7 +125,9 @@ func normalizePath(raw string, isDir bool) (string, error) {
 // *net.DNSError addresses and configured backend endpoints stripped, and any
 // configured --root prefix redacted from path-bearing errors.
 func (s *Server) formatBackendError(action string, err error) CallToolResult {
-	return toolErrorResult(fmt.Sprintf("%s: %s", action, s.sanitizeBackendError(err)))
+	res := toolErrorResult(fmt.Sprintf("%s: %s", action, s.sanitizeBackendError(err)))
+	res.canceled = err != nil && !errors.Is(err, errPartialWrite) && errors.Is(err, context.Canceled)
+	return res
 }
 
 func (s *Server) sanitizeBackendError(err error) string {
@@ -247,20 +250,25 @@ func classifyDNSError(dnsErr *net.DNSError) string {
 }
 
 func redactEndpointToken(msg, tok string) string {
-	if tok == "" || !strings.Contains(msg, tok) {
+	if tok == "" || msg == "" {
+		return msg
+	}
+	lowerMsg := asciiLower(msg)
+	lowerTok := asciiLower(tok)
+	if !strings.Contains(lowerMsg, lowerTok) {
 		return msg
 	}
 	var b strings.Builder
 	b.Grow(len(msg))
 	cursor := 0
 	for {
-		rel := strings.Index(msg[cursor:], tok)
+		rel := strings.Index(lowerMsg[cursor:], lowerTok)
 		if rel < 0 {
 			b.WriteString(msg[cursor:])
 			break
 		}
 		idx := cursor + rel
-		afterIdx := idx + len(tok)
+		afterIdx := idx + len(lowerTok)
 		leftOK := idx == 0 || !isASCIIAlphaNum(msg[idx-1])
 		rightOK := afterIdx == len(msg) || !isASCIIAlphaNum(msg[afterIdx])
 		if leftOK && rightOK {

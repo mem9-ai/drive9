@@ -106,13 +106,15 @@ func TestClearDescriptionRejectedBeforeWriteAgainstLegacyServer(t *testing.T) {
 
 func TestExtentLayoutWriteClearDescriptionAllBranchesAndMissingReceipts(t *testing.T) {
 	var (
-		mu             sync.Mutex
-		gotRevByPath   = map[string]string{}
-		gotResByPath   = map[string]string{}
-		setmetaByPath  = map[string]int{}
-		truncHeadCount atomic.Int64
-		missHeadCount  atomic.Int64
-		goneHeadCount  atomic.Int64
+		mu                    sync.Mutex
+		gotRevByPath          = map[string]string{}
+		gotResByPath          = map[string]string{}
+		setmetaByPath         = map[string]int{}
+		extSmallPutBytes      atomic.Value
+		extSmallCompleteParts atomic.Int64
+		truncHeadCount        atomic.Int64
+		missHeadCount         atomic.Int64
+		goneHeadCount         atomic.Int64
 	)
 
 	var ts *httptest.Server
@@ -176,26 +178,36 @@ func TestExtentLayoutWriteClearDescriptionAllBranchesAndMissingReceipts(t *testi
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusAccepted)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"upload_id": "up-ext-small",
-				"part_size": 4194304,
+				"upload_id":   "up-ext-small",
+				"part_size":   4194304,
+				"total_parts": 1,
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v2/uploads/up-ext-small/presign-batch":
 			var req struct {
-				Blocks []client.ExtentDirtyBlock `json:"blocks"`
+				Parts []struct {
+					PartNumber int `json:"part_number"`
+				} `json:"parts"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			out := make([]client.ExtentWritePlanBlock, len(req.Blocks))
-			for i, b := range req.Blocks {
-				out[i] = client.ExtentWritePlanBlock{
-					Chunk: b.Chunk, Off: b.Off, Size: b.Size, Checksum: b.Checksum,
-					URL: ts.URL + "/s3/ext-block-1",
+			out := make([]map[string]any, len(req.Parts))
+			for i, p := range req.Parts {
+				out[i] = map[string]any{
+					"number": p.PartNumber,
+					"url":    ts.URL + "/s3/ext-block-1",
 				}
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"blocks": out})
+			_ = json.NewEncoder(w).Encode(map[string]any{"parts": out})
 		case r.Method == http.MethodPut && r.URL.Path == "/s3/ext-block-1":
+			raw, _ := io.ReadAll(r.Body)
+			extSmallPutBytes.Store(string(raw))
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPost && r.URL.Path == "/v2/uploads/up-ext-small/complete":
+			var comp struct {
+				Parts []map[string]any `json:"parts"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&comp)
+			extSmallCompleteParts.Store(int64(len(comp.Parts)))
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status":      "completed",
@@ -303,6 +315,9 @@ func TestExtentLayoutWriteClearDescriptionAllBranchesAndMissingReceipts(t *testi
 	empty := ""
 	if err := be.Write(context.Background(), "/ext-small.bin", []byte("small-extent"), nil, &empty); err != nil {
 		t.Fatalf("small extent Write(description=\"\"): %v", err)
+	}
+	if extSmallPutBytes.Load() != "small-extent" || extSmallCompleteParts.Load() != 1 {
+		t.Fatalf("small extent block upload did not execute: putBytes=%v completeParts=%d", extSmallPutBytes.Load(), extSmallCompleteParts.Load())
 	}
 	if err := be.Write(context.Background(), "/ext-trunc.bin", nil, nil, &empty); err != nil {
 		t.Fatalf("non-empty->0B extent Write(description=\"\"): %v", err)
@@ -499,14 +514,16 @@ func TestReaderPrefetchBoundedAndPreEncodedHeadDoesNotUndercount(t *testing.T) {
 		t.Fatalf("expected [preEncoded, exec] in queue: queuedFrames=%d overflowBytes=%d", srvHead.queuedFrames.Load(), srvHead.overflowBytes.Load())
 	}
 
-	prevProcs := runtime.GOMAXPROCS(1)
-	_, _ = io.WriteString(hInW, strings.Join([]string{
-		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0,"reason":"release head"}}`,
-		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"drive9_write","arguments":{"path":"/must-shed.txt","content":"bad"}}}`,
-	}, "\n")+"\n")
-	_ = hInW.Close()
-	awaitServeDone(t, hDone, "srvHead Serve")
-	runtime.GOMAXPROCS(prevProcs)
+	func() {
+		prevProcs := runtime.GOMAXPROCS(1)
+		defer runtime.GOMAXPROCS(prevProcs)
+		_, _ = io.WriteString(hInW, strings.Join([]string{
+			`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0,"reason":"release head"}}`,
+			`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"drive9_write","arguments":{"path":"/must-shed.txt","content":"bad"}}}`,
+		}, "\n")+"\n")
+		_ = hInW.Close()
+		awaitServeDone(t, hDone, "srvHead Serve")
+	}()
 
 	bgHead.mu.Lock()
 	_, okExec := bgHead.files["/ok.txt"]

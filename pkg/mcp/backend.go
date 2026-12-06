@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -15,6 +16,11 @@ import (
 )
 
 const defaultDirMode uint32 = 0o755
+
+// errPartialWrite marks errors returned after file bytes have already landed
+// (for example, post-write conditional metadata clear failure) so JSON-RPC
+// cancellation handling never replaces a partial-write report with -32800.
+var errPartialWrite = errors.New("content written")
 
 // Backend defines the narrow drive9 filesystem operations exposed by the MCP
 // server. Vault, admin, and raw SQL operations are intentionally excluded.
@@ -116,7 +122,7 @@ func (b *ClientBackend) Write(ctx context.Context, path string, data []byte, tag
 		}
 	}
 	if description != nil && *description == "" && !b.condSetMetaOK.Load() {
-		if err := b.client.ProbeConditionalSetMetaCtx(ctx, path); err != nil {
+		if err := client.ProbeConditionalSetMetaCtx(ctx, b.client, path); err != nil {
 			return err
 		}
 		b.condSetMetaOK.Store(true)
@@ -155,7 +161,7 @@ func (b *ClientBackend) Write(ctx context.Context, path string, data []byte, tag
 			committedResourceID = noopZeroRes
 		}
 		if committedRevision <= 0 || strings.TrimSpace(committedResourceID) == "" {
-			return fmt.Errorf("content written, but clearing description aborted: write response missing revision or resource_id precondition")
+			return fmt.Errorf("%w, but clearing description aborted: write response missing revision or resource_id precondition", errPartialWrite)
 		}
 		metaOpts := client.SetMetadataOptions{
 			Description:        description,
@@ -163,7 +169,7 @@ func (b *ClientBackend) Write(ctx context.Context, path string, data []byte, tag
 			ExpectedResourceID: committedResourceID,
 		}
 		if err := b.client.SetMetadataCtx(ctx, path, metaOpts); err != nil {
-			return fmt.Errorf("content written, but clearing description failed: %w", err)
+			return fmt.Errorf("%w, but clearing description failed: %w", errPartialWrite, err)
 		}
 	}
 	return nil

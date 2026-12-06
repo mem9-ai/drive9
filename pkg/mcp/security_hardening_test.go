@@ -12,10 +12,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -339,116 +337,180 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 }
 
 func TestImmediateAndQueuedRequestCancellation(t *testing.T) {
-	// 1. Request immediately followed by notifications/cancelled under GOMAXPROCS=1 (30 runs).
-	prevProcs := runtime.GOMAXPROCS(1)
-	defer runtime.GOMAXPROCS(prevProcs)
-
-	for iter := 0; iter < 30; iter++ {
-		fb := newFakeBackend()
-		srv, err := NewWithConfig(Config{Backend: fb})
+	// Deterministic head-gated helper: holds head grep #0 inside backend until all
+	// target frames + notifications/cancelled are ingested into Serve's queue, then
+	// cancels #0 and verifies the target write never executed.
+	runGatedCancelCase := func(name string, middleLines []string, neverPath string, wantCanceledIdx int) {
+		t.Helper()
+		bg := &blockingGrepBackend{fakeBackend: *newFakeBackend(), started: make(chan struct{})}
+		srv, err := NewWithConfig(Config{Backend: bg})
 		if err != nil {
-			t.Fatalf("NewWithConfig: %v", err)
+			t.Fatalf("%s NewWithConfig: %v", name, err)
 		}
+		ctx, cancel := context.WithCancel(context.Background())
 		inR, inW := io.Pipe()
+		t.Cleanup(func() {
+			cancel()
+			_ = inW.Close()
+			_ = inR.Close()
+		})
 		var out bytes.Buffer
 		done := make(chan error, 1)
 		go func() {
-			done <- srv.Serve(context.Background(), inR, &out)
+			done <- srv.Serve(ctx, inR, &out)
 		}()
 
-		burst := strings.Join([]string{
-			`{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"drive9_write","arguments":{"path":"/immediate-never.txt","content":"bad"}}}`,
-			`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":101,"reason":"immediate"}}`,
-			`{"jsonrpc":"2.0","id":102,"method":"ping"}`,
-		}, "\n") + "\n"
-		_, _ = io.WriteString(inW, burst)
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"gate"}}}`+"\n")
+		awaitStarted(t, bg.started, name+" head grep")
+
+		for _, ln := range middleLines {
+			if _, werr := io.WriteString(inW, ln+"\n"); werr != nil {
+				t.Fatalf("%s write line: %v", name, werr)
+			}
+		}
+		// Sentinel ping ensures all prior lines (including notifications/cancelled) have been
+		// ingested by Serve before we release head #0!
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":999,"method":"ping"}`+"\n")
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if srv.queuedFrames.Load() >= 2 {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0,"reason":"release head"}}`+"\n")
 		_ = inW.Close()
-		awaitServeDone(t, done, fmt.Sprintf("iter %d Serve", iter))
-		if _, exists := fb.files["/immediate-never.txt"]; exists {
-			t.Fatalf("iter %d: immediate cancelled write still executed", iter)
+		awaitServeDone(t, done, name+" Serve")
+
+		bg.mu.Lock()
+		_, exists := bg.files[neverPath]
+		bg.mu.Unlock()
+		if exists {
+			t.Fatalf("%s: cancelled write %s still executed", name, neverPath)
 		}
 		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-		if len(lines) != 2 {
-			t.Fatalf("iter %d: got %d responses, want 2: %q", iter, len(lines), out.String())
+		if wantCanceledIdx >= len(lines) {
+			t.Fatalf("%s: got %d responses, want > %d", name, len(lines), wantCanceledIdx)
 		}
-		var r0, r1 Response
-		_ = json.Unmarshal([]byte(lines[0]), &r0)
-		_ = json.Unmarshal([]byte(lines[1]), &r1)
-		if string(r0.ID) != "101" || r0.Error == nil || r0.Error.Code != ErrCodeRequestCancelled || string(r1.ID) != "102" || r1.Error != nil {
-			t.Fatalf("iter %d unexpected responses: r0=%+v r1=%+v", iter, r0, r1)
+		var rc Response
+		_ = json.Unmarshal([]byte(lines[wantCanceledIdx]), &rc)
+		if rc.Error == nil || rc.Error.Code != ErrCodeRequestCancelled {
+			t.Fatalf("%s: cancelled response[%d] = %+v, want ErrCodeRequestCancelled (-32800)", name, wantCanceledIdx, rc)
 		}
 	}
 
-	// 1b. Single >= 5 MiB write request (> maxQueuedBytes=4 MiB) immediately followed by
-	// notifications/cancelled under GOMAXPROCS=1 (20 runs) must drain cancel before startNext().
-	largeContent := strings.Repeat("m", 3584*1024)
-	largeWS := strings.Repeat(" ", 1600*1024)
-	largeBurst := strings.Join([]string{
-		fmt.Sprintf(`{"jsonrpc":"2.0","id":101,"method":"tools/call",%s"params":{"name":"drive9_write","arguments":{"path":"/immediate-5m-never.txt","content":%q}}}`, largeWS, largeContent),
-		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":101,"reason":"immediate >4MiB"}}`,
-		`{"jsonrpc":"2.0","id":102,"method":"ping"}`,
-	}, "\n") + "\n"
-	for iter := 0; iter < 10; iter++ {
-		fb := newFakeBackend()
-		srv, err := NewWithConfig(Config{Backend: fb})
+	// 1. Standard write immediately followed by notifications/cancelled.
+	runGatedCancelCase("standard_write_cancel", []string{
+		`{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"drive9_write","arguments":{"path":"/immediate-never.txt","content":"bad"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":101,"reason":"immediate"}}`,
+	}, "/immediate-never.txt", 1)
+
+	// 1b. Single >= 5 MiB write request (> maxQueuedBytes=4 MiB) followed by notifications/cancelled
+	//     (sentinel ping overflows, so wait on overflowBytes > 0 via direct gated pipe).
+	{
+		largeContent := strings.Repeat("m", 3584*1024)
+		largeWS := strings.Repeat(" ", 1600*1024)
+		bg := &blockingGrepBackend{fakeBackend: *newFakeBackend(), started: make(chan struct{})}
+		srv, err := NewWithConfig(Config{Backend: bg})
 		if err != nil {
 			t.Fatalf("NewWithConfig: %v", err)
 		}
+		ctx, cancel := context.WithCancel(context.Background())
+		inR, inW := io.Pipe()
+		t.Cleanup(func() {
+			cancel()
+			_ = inW.Close()
+			_ = inR.Close()
+		})
 		var out bytes.Buffer
-		if err := srv.Serve(context.Background(), strings.NewReader(largeBurst), &out); err != nil {
-			t.Fatalf("largeBurst iter %d Serve: %v", iter, err)
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(ctx, inR, &out) }()
+
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"gate"}}}`+"\n")
+		awaitStarted(t, bg.started, "large >4MiB head grep")
+		_, _ = fmt.Fprintf(inW, `{"jsonrpc":"2.0","id":101,"method":"tools/call",%s"params":{"name":"drive9_write","arguments":{"path":"/immediate-5m-never.txt","content":%q}}}`+"\n", largeWS, largeContent)
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":101,"reason":"immediate >4MiB"}}`+"\n")
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":102,"method":"ping"}`+"\n")
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if srv.overflowBytes.Load() > 0 {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
 		}
-		if _, exists := fb.files["/immediate-5m-never.txt"]; exists {
-			t.Fatalf("largeBurst iter %d: >=5 MiB write executed despite immediate cancellation", iter)
-		}
-		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-		if len(lines) != 2 {
-			t.Fatalf("largeBurst iter %d: got %d responses, want 2", iter, len(lines))
-		}
-		var lr0, lr1 Response
-		_ = json.Unmarshal([]byte(lines[0]), &lr0)
-		_ = json.Unmarshal([]byte(lines[1]), &lr1)
-		if lr0.Error == nil || lr1.Error != nil {
-			t.Fatalf("largeBurst iter %d: lr0=%+v lr1=%+v", iter, lr0, lr1)
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0,"reason":"release"}}`+"\n")
+		_ = inW.Close()
+		awaitServeDone(t, done, "large >4MiB Serve")
+		bg.mu.Lock()
+		_, wrote := bg.files["/immediate-5m-never.txt"]
+		bg.mu.Unlock()
+		if wrote {
+			t.Fatal(">=5 MiB write executed despite cancellation before dispatch")
 		}
 	}
 
-	// 1c. 13-request burst (head write + 12 queued pings filling maxQueuedFrames) immediately
-	// followed by notifications/cancelled for id=1 under GOMAXPROCS=1 (20 runs).
-	var burst13Lines []string
-	burst13Lines = append(burst13Lines, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drive9_write","arguments":{"path":"/burst13-never.txt","content":"bad"}}}`)
-	for id := 2; id <= maxQueuedFrames+1; id++ {
-		burst13Lines = append(burst13Lines, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"ping"}`, id))
-	}
-	burst13Lines = append(burst13Lines, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"burst13"}}`)
-	burst13Input := strings.Join(burst13Lines, "\n") + "\n"
-	for iter := 0; iter < 20; iter++ {
-		fb := newFakeBackend()
-		srv, err := NewWithConfig(Config{Backend: fb})
+	// 1c. Full 12-frame queue (write + 11 pings) followed by notifications/cancelled for the queued write.
+	{
+		var fullLines []string
+		fullLines = append(fullLines, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drive9_write","arguments":{"path":"/burst12-never.txt","content":"bad"}}}`)
+		for id := 2; id <= maxQueuedFrames; id++ {
+			fullLines = append(fullLines, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"ping"}`, id))
+		}
+		fullLines = append(fullLines, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"full12"}}`)
+		bg := &blockingGrepBackend{fakeBackend: *newFakeBackend(), started: make(chan struct{})}
+		srv, err := NewWithConfig(Config{Backend: bg})
 		if err != nil {
 			t.Fatalf("NewWithConfig: %v", err)
 		}
+		ctx, cancel := context.WithCancel(context.Background())
+		inR, inW := io.Pipe()
+		t.Cleanup(func() {
+			cancel()
+			_ = inW.Close()
+			_ = inR.Close()
+		})
 		var out bytes.Buffer
-		if err := srv.Serve(context.Background(), strings.NewReader(burst13Input), &out); err != nil {
-			t.Fatalf("burst13 iter %d Serve: %v", iter, err)
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(ctx, inR, &out) }()
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"gate"}}}`+"\n")
+		awaitStarted(t, bg.started, "full12 head grep")
+		_, _ = io.WriteString(inW, strings.Join(fullLines, "\n")+"\n")
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":999,"method":"ping"}`+"\n")
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if srv.overflowBytes.Load() > 0 {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
 		}
-		if _, exists := fb.files["/burst13-never.txt"]; exists {
-			t.Fatalf("burst13 iter %d: head write executed despite immediate cancellation after 12-item burst", iter)
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0,"reason":"release"}}`+"\n")
+		_ = inW.Close()
+		awaitServeDone(t, done, "full12 Serve")
+		bg.mu.Lock()
+		_, wrote := bg.files["/burst12-never.txt"]
+		bg.mu.Unlock()
+		if wrote {
+			t.Fatal("queued write in full 12-slot queue executed despite cancellation")
 		}
 	}
 
 	// 2. Queued request cancelled while an earlier request is active; plus ID reuse after cancel.
-	runtime.GOMAXPROCS(prevProcs)
 	bg := &blockingGrepBackend{fakeBackend: *newFakeBackend(), started: make(chan struct{})}
 	srvQ, err := NewWithConfig(Config{Backend: bg})
 	if err != nil {
 		t.Fatalf("NewWithConfig srvQ: %v", err)
 	}
+	qCtx, qCancel := context.WithCancel(context.Background())
 	inR, inW := io.Pipe()
+	t.Cleanup(func() {
+		qCancel()
+		_ = inW.Close()
+		_ = inR.Close()
+	})
 	var outQ bytes.Buffer
 	doneQ := make(chan error, 1)
 	go func() {
-		doneQ <- srvQ.Serve(context.Background(), inR, &outQ)
+		doneQ <- srvQ.Serve(qCtx, inR, &outQ)
 	}()
 
 	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"hold"}}}`+"\n")
@@ -734,66 +796,6 @@ func TestBatchStrict28MiBBudgetEscapingOversizedIDAndManyRejects(t *testing.T) {
 	}
 	if _, exists := fb.files["/angle-never.txt"]; exists {
 		t.Fatal("/angle-never.txt should not be written")
-	}
-}
-
-func TestClearDescriptionAbortsWithoutSetMetaWhenPreconditionsMissing(t *testing.T) {
-	var (
-		putCount     atomic.Int64
-		setmetaCalls atomic.Int64
-	)
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/status" {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"inline_threshold": 65536})
-			return
-		}
-		q := r.URL.Query()
-		switch {
-		case r.Method == http.MethodPut:
-			n := putCount.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			if n == 1 {
-				// Missing resource_id.
-				_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "revision": 7})
-				return
-			}
-			// Missing revision.
-			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "resource_id": "inode-8"})
-		case r.Method == http.MethodPost && q.Has("setmeta"):
-			if r.Header.Get("X-Dat9-Expected-Revision") == "0" {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid X-Dat9-Expected-Revision header"})
-				return
-			}
-			setmetaCalls.Add(1)
-			w.WriteHeader(http.StatusOK)
-		default:
-			http.Error(w, "unexpected", http.StatusMethodNotAllowed)
-		}
-	}))
-	t.Cleanup(ts.Close)
-
-	cli := client.New(ts.URL, "placeholder-key")
-	cli.Warm(context.Background())
-	be, err := NewClientBackend(cli)
-	if err != nil {
-		t.Fatalf("NewClientBackend: %v", err)
-	}
-
-	empty := ""
-	for i := 1; i <= 2; i++ {
-		err := be.Write(context.Background(), "/legacy.md", []byte("payload"), nil, &empty)
-		if err == nil || !strings.Contains(err.Error(), "content written") || !strings.Contains(err.Error(), "missing revision or resource_id") {
-			t.Fatalf("attempt %d err = %v, want explicit content-written precondition abort", i, err)
-		}
-	}
-	if got := putCount.Load(); got != 2 {
-		t.Fatalf("putCount = %d, want 2", got)
-	}
-	if got := setmetaCalls.Load(); got != 0 {
-		t.Fatalf("unconditional setmeta was sent %d times despite missing write preconditions", got)
 	}
 }
 

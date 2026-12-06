@@ -6,9 +6,11 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -509,8 +511,12 @@ func TestRealServerMultipartCompleteReceiptsAndScopedMCPWriteAndPagedList(t *tes
 		t.Fatalf("decode v1 complete body: %v", err)
 	}
 	_ = v1CompResp.Body.Close()
-	if v1CompResp.StatusCode != http.StatusOK || v1CompBody.Status != "ok" || v1CompBody.Revision != 1 || v1CompBody.ResourceID == "" {
-		t.Fatalf("unexpected v1 complete receipt: status=%d body=%+v", v1CompResp.StatusCode, v1CompBody)
+	v1Stat, err := client.New(tsV1.URL, "").StatCtx(context.Background(), "/v1-complete-receipt.bin")
+	if err != nil {
+		t.Fatalf("StatCtx v1-multi.bin: %v", err)
+	}
+	if v1CompResp.StatusCode != http.StatusOK || v1CompBody.Status != "ok" || v1CompBody.Revision != 1 || v1CompBody.ResourceID == "" || v1CompBody.ResourceID != v1Stat.ResourceID {
+		t.Fatalf("unexpected v1 complete receipt: status=%d body=%+v statRes=%q", v1CompResp.StatusCode, v1CompBody, v1Stat.ResourceID)
 	}
 
 	// 2. Real multi-tenant Server + LocalS3 (/s3/) + issued fs_scoped token + MCP Server:
@@ -548,16 +554,21 @@ func TestRealServerMultipartCompleteReceiptsAndScopedMCPWriteAndPagedList(t *tes
 	}
 	host, port := "127.0.0.1", 3306
 	if parsed.Addr != "" {
-		h, p, _ := strings.Cut(parsed.Addr, ":")
+		h, p, splitErr := net.SplitHostPort(parsed.Addr)
+		if splitErr != nil {
+			t.Fatalf("SplitHostPort(%q): %v", parsed.Addr, splitErr)
+		}
+		pNum, convErr := strconv.Atoi(p)
+		if convErr != nil {
+			t.Fatalf("Atoi port %q: %v", p, convErr)
+		}
 		if h != "" {
 			host = h
 		}
-		if p != "" {
-			_, _ = fmt.Sscanf(p, "%d", &port)
-		}
+		port = pNum
 	}
 	tenantID := token.NewID()
-	tenantDSN := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true", parsed.User, parsed.Passwd, host, port, parsed.DBName)
+	tenantDSN := fmt.Sprintf("%s:%s@tcp(%s)/%s?parseTime=true", parsed.User, parsed.Passwd, net.JoinHostPort(host, strconv.Itoa(port)), parsed.DBName)
 	initServerTenantSchema(t, tenantDSN)
 	tStore, err := datastore.Open(tenantDSN)
 	if err != nil {

@@ -127,6 +127,7 @@ type TextContent struct {
 
 // CallToolResult is the response payload for tools/call.
 type CallToolResult struct {
-	Content []TextContent `json:"content"`
-	IsError bool          `json:"isError,omitempty"`
+	Content  []TextContent `json:"content"`
+	IsError  bool          `json:"isError,omitempty"`
+	canceled bool          `json:"-"`
 }

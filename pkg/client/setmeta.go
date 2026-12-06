@@ -90,13 +90,22 @@ func (c *Client) SetMetadataCtx(ctx context.Context, path string, opts SetMetada
 	return nil
 }
 
+// ErrCodeInvalidExpectedRevision is the machine-readable error code returned
+// by capable servers when X-Dat9-Expected-Revision is malformed or <= 0.
+const ErrCodeInvalidExpectedRevision = "invalid_expected_revision"
+
 // ProbeConditionalSetMetaCtx performs a zero-mutation preflight against
 // POST /v1/fs/{path}?setmeta=1 with an empty JSON object and
 // X-Dat9-Expected-Revision: 0. Capable servers validate Expected-Revision
-// before checking for empty update fields and reply HTTP 400 mentioning
-// Expected-Revision; older servers reply HTTP 400 "nothing to update..." (or
-// 404/405/501) without mutating any state.
-func (c *Client) ProbeConditionalSetMetaCtx(ctx context.Context, path string) error {
+// before checking for empty update fields and reply HTTP 400 with code
+// "invalid_expected_revision" (or message mentioning Expected-Revision); older
+// servers reply HTTP 400 "nothing to update..." (or 404/405/501) without
+// mutating any state. Exposed as a package-level helper rather than a *Client
+// method because it is an internal capability preflight for callers like MCP.
+func ProbeConditionalSetMetaCtx(ctx context.Context, c *Client, path string) error {
+	if c == nil {
+		return errors.New("client is nil")
+	}
 	if c.view.LayerID != "" {
 		return viewprotocol.ErrUnsupportedInLayerView
 	}
@@ -114,7 +123,8 @@ func (c *Client) ProbeConditionalSetMetaCtx(ctx context.Context, path string) er
 	if resp.StatusCode == http.StatusBadRequest {
 		err := readError(resp)
 		var statusErr *StatusError
-		if errors.As(err, &statusErr) && strings.Contains(statusErr.Message, "Expected-Revision") {
+		if errors.As(err, &statusErr) &&
+			(statusErr.Code == ErrCodeInvalidExpectedRevision || strings.Contains(statusErr.Message, "Expected-Revision")) {
 			return nil
 		}
 		return ErrConditionalSetMetaUnsupported

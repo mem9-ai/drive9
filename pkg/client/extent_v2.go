@@ -675,17 +675,19 @@ func (c *Client) TruncateExtentConditional(ctx context.Context, path string, st 
 			updated.ContentLayout = ContentLayoutExtent
 			if landedRev > 0 {
 				updated.Revision = landedRev
+				if landedRes != "" {
+					updated.ResourceID = landedRes
+				}
 				if callerSink != nil {
 					*callerSink = landedRev
 				}
 			} else if fresh, serr := c.StatCtx(ctx, path); serr == nil && fresh != nil {
+				// Keep fallback StatCtx cohesive as a single snapshot (do not overwrite
+				// fresh.ResourceID if a replacement occupied path before StatCtx).
 				updated = *fresh
 			}
-			if landedRes != "" {
-				updated.ResourceID = landedRes
-				if callerResSink != nil {
-					*callerResSink = landedRes
-				}
+			if landedRes != "" && callerResSink != nil {
+				*callerResSink = landedRes
 			}
 			return &updated, nil
 		}
@@ -1176,11 +1178,12 @@ func (c *Client) writeExtentBytesConditional(ctx context.Context, path string, d
 		noopRes     string
 		noopMatched bool
 	)
+	baseCtx := ctx
+	if callerNoopSink != nil || tags != nil || description != "" {
+		baseCtx = WithZeroExtentNoopIdentitySink(ctx, &noopRev, &noopRes, &noopMatched)
+	}
 	rctx := WithCompletedRevisionSink(
-		WithCompletedResourceSink(
-			WithZeroExtentNoopIdentitySink(ctx, &noopRev, &noopRes, &noopMatched),
-			&landedRes,
-		),
+		WithCompletedResourceSink(baseCtx, &landedRes),
 		&landedRev,
 	)
 	size := int64(len(data))
@@ -1209,6 +1212,12 @@ func (c *Client) writeExtentBytesConditional(ctx context.Context, path string, d
 				}
 			}
 			if tags != nil || description != "" {
+				// Note: ordinary SDK 0-byte extent writes with tags or a non-empty
+				// description attach (ExpectedRevision, ExpectedResourceID) on a
+				// best-effort basis when echoed by the server so older servers without
+				// receipt echoes still accept additive metadata; callers clearing
+				// description="" (such as MCP ClientBackend.Write) enforce strict
+				// dual-precondition fail-closed separately.
 				metaRev, metaRes := landedRev, landedRes
 				if metaRev == 0 && metaRes == "" && noopMatched {
 					metaRev, metaRes = noopRev, noopRes

@@ -1720,3 +1720,101 @@ fn read_guard_answers_the_selected_generation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn setmeta_conditional_atomic_and_concurrent_replacement() {
+    let (state, t, dir) = test_app("setmeta-cas", "ten", "secret-key");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let addr = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = format!("http://{}", listener.local_addr().unwrap());
+        let st = state.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, router(st)).await.unwrap();
+        });
+        a
+    });
+
+    // 1. Direct PUT echoes non-empty resource_id matching node inode.
+    let (st, _, pb) = http(
+        &addr,
+        req(
+            "PUT",
+            "/v1/fs/doc.md",
+            Some("secret-key"),
+            &[("X-Dat9-Description", "initial")],
+            b"v1",
+        ),
+        b"v1",
+    );
+    assert_eq!(st, 200);
+    let pv: Value = serde_json::from_slice(&pb).unwrap();
+    let orig_res = pv["resource_id"].as_str().unwrap().to_string();
+    assert!(!orig_res.is_empty());
+
+    // 2. Zero-mutation preflight (Expected-Revision: 0 + {}) returns 400 invalid_expected_revision.
+    let (st, _, prb) = http(
+        &addr,
+        req(
+            "POST",
+            "/v1/fs/nonexistent.md?setmeta=1",
+            Some("secret-key"),
+            &[("X-Dat9-Expected-Revision", "0")],
+            b"{}",
+        ),
+        b"{}",
+    );
+    assert_eq!(st, 400);
+    let prv: Value = serde_json::from_slice(&prb).unwrap();
+    assert_eq!(prv["code"], "invalid_expected_revision");
+
+    // 3. Delete + recreate at rev=1 with a new inode and description="replacement-must-survive",
+    //    then race 8 concurrent stale setmeta(description="") calls bound to orig_res.
+    let _ = http(&addr, req("DELETE", "/v1/fs/doc.md", Some("secret-key"), &[], &[]), &[]);
+    let (st2, _, pb2) = http(
+        &addr,
+        req(
+            "PUT",
+            "/v1/fs/doc.md",
+            Some("secret-key"),
+            &[("X-Dat9-Description", "replacement-must-survive")],
+            b"v2",
+        ),
+        b"v2",
+    );
+    assert_eq!(st2, 200);
+    let pv2: Value = serde_json::from_slice(&pb2).unwrap();
+    let new_res = pv2["resource_id"].as_str().unwrap().to_string();
+    assert_ne!(new_res, orig_res);
+
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            let a = addr.clone();
+            let stale_res = orig_res.clone();
+            s.spawn(move || {
+                let body = br#"{"description":""}"#;
+                let (code, _, _) = http(
+                    &a,
+                    req(
+                        "POST",
+                        "/v1/fs/doc.md?setmeta=1",
+                        Some("secret-key"),
+                        &[
+                            ("X-Dat9-Expected-Revision", "1"),
+                            ("X-Dat9-Expected-Resource", &stale_res),
+                        ],
+                        body,
+                    ),
+                    body,
+                );
+                assert_eq!(code, 409, "stale resource_id must fail with 409 Conflict");
+            });
+        }
+    });
+
+    let live = t.get_node("/doc.md").unwrap();
+    assert_eq!(live.description, "replacement-must-survive");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
