@@ -25,11 +25,12 @@ func TestParseMCPArgs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseMCPArgs: %v", err)
 	}
-	if opts.ContextName != "work" || !opts.ContextSet || opts.RootPrefix != "/workspace-1" || !opts.RootSet || !opts.ReadOnly || opts.MaxReadBytes != 4096 {
+	if opts.ContextName != "work" || !opts.ContextSet || opts.RootPrefix != "/workspace-1" || !opts.ReadOnly || opts.MaxReadBytes != 4096 {
 		t.Errorf("unexpected opts: %+v", opts)
 	}
 
-	// Explicit '/', hyphenated directory names, and dash-prefixed non-option operands must succeed.
+	// Explicit '/', hyphenated directory names, dash-prefixed non-option operands,
+	// and =form double-dash names must succeed.
 	for _, valid := range [][]string{
 		{"--root", "/", "--read-only"},
 		{"--root=/", "--read-only"},
@@ -37,8 +38,10 @@ func TestParseMCPArgs(t *testing.T) {
 		{"--root", "/-leading-dash", "--read-only"},
 		{"--root", "-leading-dash", "--read-only"},
 		{"--root=-leading-dash", "--read-only"},
+		{"--root=--double-dash", "--read-only"},
 		{"--root", "help", "--read-only"},
 		{"--context", "-work", "--root", "/", "--read-only"},
+		{"--context=--double-dash", "--root", "/", "--read-only"},
 		{"--context", "help", "--root", "/", "--read-only"},
 	} {
 		got, err := parseMCPArgs(valid)
@@ -46,13 +49,15 @@ func TestParseMCPArgs(t *testing.T) {
 			t.Errorf("parseMCPArgs(%v) unexpected error: %v", valid, err)
 			continue
 		}
-		if !got.ReadOnly || !got.RootSet {
-			t.Errorf("parseMCPArgs(%v) = %+v, want ReadOnly=true RootSet=true", valid, got)
+		if !got.ReadOnly || got.RootPrefix == "" {
+			t.Errorf("parseMCPArgs(%v) = %+v, want ReadOnly=true and non-empty RootPrefix", valid, got)
 		}
 	}
 
 	for _, bad := range [][]string{
 		{"--max-read-bytes", "0"},
+		{"--max-read-bytes", "--read-only"},
+		{"--max-read-bytes", "-h"},
 		{"--context"},
 		{"--context", ""},
 		{"--context", "   "},
@@ -72,6 +77,9 @@ func TestParseMCPArgs(t *testing.T) {
 		if _, err := parseMCPArgs(bad); err == nil {
 			t.Errorf("expected error for invalid args %v", bad)
 		}
+	}
+	if _, err := parseMCPArgs([]string{"--max-read-bytes", "--read-only"}); err == nil || !strings.Contains(err.Error(), "got option") {
+		t.Errorf("--max-read-bytes --read-only err = %v, want swallowed-option diagnostic", err)
 	}
 }
 

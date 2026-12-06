@@ -24,8 +24,10 @@ Vault secrets and admin endpoints are never exposed.
 
 flags:
   --context <name>         use a named owner or fs_scoped context from ~/.drive9/config
+                           (use --context=<name> for names starting with --)
   --root <dir>             client-side path prefix for MCP file operations (default /);
                            use an fs_scoped token for server-enforced workspace isolation
+                           (use --root=<dir> for directory names starting with --)
   --read-only              expose only read-only tools (ls, stat, read, grep, find)
   --max-read-bytes <n>     default and maximum byte cap for drive9_read (1..4194304, default 262144)
   -h, --help               show this help
@@ -35,7 +37,6 @@ type mcpOptions struct {
 	ContextName  string
 	ContextSet   bool
 	RootPrefix   string
-	RootSet      bool
 	ReadOnly     bool
 	MaxReadBytes int64
 	ShowHelp     bool
@@ -89,20 +90,22 @@ func parseMCPArgs(args []string) (mcpOptions, error) {
 			}
 			i++
 			opts.RootPrefix = next
-			opts.RootSet = true
 		case strings.HasPrefix(arg, "--root="):
 			val := strings.TrimPrefix(arg, "--root=")
 			if strings.TrimSpace(val) == "" {
 				return opts, fmt.Errorf("--root requires a non-empty directory path")
 			}
 			opts.RootPrefix = val
-			opts.RootSet = true
 		case arg == "--max-read-bytes":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("--max-read-bytes requires argument")
 			}
+			next := args[i+1]
+			if isMCPFlagToken(next) {
+				return opts, fmt.Errorf("--max-read-bytes requires an integer argument, got option %q", next)
+			}
 			i++
-			n, err := parsePositiveInt64(args[i], "--max-read-bytes")
+			n, err := parsePositiveInt64(next, "--max-read-bytes")
 			if err != nil {
 				return opts, err
 			}

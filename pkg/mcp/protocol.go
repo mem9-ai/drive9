@@ -19,6 +19,12 @@ const (
 	ErrCodeInvalidParams  = -32602
 	ErrCodeInternal       = -32603
 	ErrCodeServerBusy     = -32000
+
+	// ErrCodeRequestCancelled (-32800, outside JSON-RPC 2.0's reserved
+	// -32768..-32000 range) is drive9's explicit convention for cancelled
+	// requests so hosts never mistake cancellation for -32603 InternalError
+	// (MCP itself specifies that senders ignore late responses for cancelled IDs).
+	ErrCodeRequestCancelled = -32800
 )
 
 var supportedProtocolVersions = map[string]bool{
@@ -28,6 +34,8 @@ var supportedProtocolVersions = map[string]bool{
 }
 
 // Request is an inbound JSON-RPC 2.0 message. Notifications have a nil/empty ID.
+// Per MCP request-ID rules, ID must be a string or integer syntax (null, booleans,
+// fractional/exponent numbers, arrays, and objects are intentionally rejected as InvalidRequest).
 type Request struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`

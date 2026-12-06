@@ -135,6 +135,12 @@ func TestClientBackendWriteDescriptionAcrossThresholdsAndControlChars(t *testing
 			_ = json.NewEncoder(w).Encode(map[string]any{"revision": 1, "resource_id": "inode-put"})
 
 		case r.Method == http.MethodPost && q.Has("setmeta"):
+			if r.Header.Get("X-Dat9-Expected-Revision") == "0" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid X-Dat9-Expected-Revision header"})
+				return
+			}
 			mutationCount.Add(1)
 			if failSetMetaNet.Load() {
 				hj, ok := w.(http.Hijacker)
@@ -224,11 +230,11 @@ func TestClientBackendWriteDescriptionAcrossThresholdsAndControlChars(t *testing
 		"has\ttab",
 	}
 	sizePayloads := []string{
-		"",                                      // 0 bytes (direct PUT)
-		"small-inline",                          // < inlineThreshold (direct PUT)
-		strings.Repeat("x", inlineThreshold-1),  // threshold - 1 (direct PUT upper bound)
-		strings.Repeat("y", inlineThreshold),    // == inlineThreshold (multipart V2 lower bound)
-		strings.Repeat("z", inlineThreshold*2),  // > inlineThreshold (multipart V2)
+		"",                                     // 0 bytes (direct PUT)
+		"small-inline",                         // < inlineThreshold (direct PUT)
+		strings.Repeat("x", inlineThreshold-1), // threshold - 1 (direct PUT upper bound)
+		strings.Repeat("y", inlineThreshold),   // == inlineThreshold (multipart V2 lower bound)
+		strings.Repeat("z", inlineThreshold*2), // > inlineThreshold (multipart V2)
 	}
 	for _, bad := range badDescs {
 		for _, payload := range sizePayloads {
@@ -728,6 +734,12 @@ func TestClientBackendListBoundsPagesAndClearDescriptionPreconditions(t *testing
 
 		case r.Method == http.MethodPost && q.Has("setmeta"):
 			expRev := r.Header.Get("X-Dat9-Expected-Revision")
+			if expRev == "0" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid X-Dat9-Expected-Revision header"})
+				return
+			}
 			expRes := r.Header.Get("X-Dat9-Expected-Resource")
 			var req struct {
 				Description *string `json:"description"`

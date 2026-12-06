@@ -16,19 +16,20 @@ import (
 )
 
 type toolSpec struct {
-	name        string
-	description string
-	readOnly    bool
-	destructive bool
-	idempotent  bool
-	schema      func(s *Server) map[string]any
-	handler     func(ctx context.Context, s *Server, rawArgs json.RawMessage) (CallToolResult, *RPCError)
+	name         string
+	description  string
+	readOnly     bool
+	destructive  bool
+	idempotent   bool
+	receiptBound func(rawArgs json.RawMessage) int
+	schema       func(s *Server) map[string]any
+	handler      func(ctx context.Context, s *Server, rawArgs json.RawMessage) (CallToolResult, *RPCError)
 }
 
 var toolRegistry = []toolSpec{
 	{
 		name:        "drive9_ls",
-		description: "List files and subdirectories in a TiDB Cloud Filesystem directory.",
+		description: "List files and subdirectories in a TiDB Cloud Filesystem directory. When truncated is true, narrow path to a subdirectory or raise limit (up to 1000).",
 		readOnly:    true,
 		idempotent:  true,
 		schema: func(_ *Server) map[string]any {
@@ -97,11 +98,12 @@ var toolRegistry = []toolSpec{
 		handler: handleToolFind,
 	},
 	{
-		name:        "drive9_write",
-		description: "Create or overwrite a UTF-8 text file in TiDB Cloud Filesystem (parent directories are created automatically).",
-		readOnly:    false,
-		destructive: true,
-		idempotent:  true,
+		name:         "drive9_write",
+		description:  "Create or overwrite a UTF-8 text file in TiDB Cloud Filesystem (parent directories are created automatically).",
+		readOnly:     false,
+		destructive:  true,
+		idempotent:   true,
+		receiptBound: singlePathReceiptBound,
 		schema: func(_ *Server) map[string]any {
 			return objectSchema(map[string]any{
 				"path":        stringProp("Remote file path (must not be '/')."),
@@ -113,11 +115,12 @@ var toolRegistry = []toolSpec{
 		handler: handleToolWrite,
 	},
 	{
-		name:        "drive9_append",
-		description: "Append UTF-8 text to an existing TiDB Cloud Filesystem file (creates the file if missing).",
-		readOnly:    false,
-		destructive: false,
-		idempotent:  false,
+		name:         "drive9_append",
+		description:  "Append UTF-8 text to an existing TiDB Cloud Filesystem file (creates the file if missing).",
+		readOnly:     false,
+		destructive:  false,
+		idempotent:   false,
+		receiptBound: singlePathReceiptBound,
 		schema: func(_ *Server) map[string]any {
 			return objectSchema(map[string]any{
 				"path":    stringProp("Remote file path to append to."),
@@ -127,11 +130,12 @@ var toolRegistry = []toolSpec{
 		handler: handleToolAppend,
 	},
 	{
-		name:        "drive9_mkdir",
-		description: "Create a directory in TiDB Cloud Filesystem (parent directories are created automatically).",
-		readOnly:    false,
-		destructive: false,
-		idempotent:  true,
+		name:         "drive9_mkdir",
+		description:  "Create a directory in TiDB Cloud Filesystem (parent directories are created automatically).",
+		readOnly:     false,
+		destructive:  false,
+		idempotent:   true,
+		receiptBound: singlePathReceiptBound,
 		schema: func(_ *Server) map[string]any {
 			return objectSchema(map[string]any{
 				"path": stringProp("Directory path to create."),
@@ -140,11 +144,12 @@ var toolRegistry = []toolSpec{
 		handler: handleToolMkdir,
 	},
 	{
-		name:        "drive9_mv",
-		description: "Move or rename a file or directory within TiDB Cloud Filesystem.",
-		readOnly:    false,
-		destructive: true,
-		idempotent:  false,
+		name:         "drive9_mv",
+		description:  "Move or rename a file or directory within TiDB Cloud Filesystem.",
+		readOnly:     false,
+		destructive:  true,
+		idempotent:   false,
+		receiptBound: pairPathReceiptBound,
 		schema: func(_ *Server) map[string]any {
 			return objectSchema(map[string]any{
 				"src": stringProp("Existing source path."),
@@ -154,11 +159,12 @@ var toolRegistry = []toolSpec{
 		handler: handleToolMV,
 	},
 	{
-		name:        "drive9_rm",
-		description: "Remove a file (or a directory tree when recursive is true) in TiDB Cloud Filesystem.",
-		readOnly:    false,
-		destructive: true,
-		idempotent:  false,
+		name:         "drive9_rm",
+		description:  "Remove a file (or a directory tree when recursive is true) in TiDB Cloud Filesystem.",
+		readOnly:     false,
+		destructive:  true,
+		idempotent:   false,
+		receiptBound: singlePathReceiptBound,
 		schema: func(_ *Server) map[string]any {
 			return objectSchema(map[string]any{
 				"path":      stringProp("Remote file or directory path to delete (root cannot be deleted)."),

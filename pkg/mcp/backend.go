@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/mem9-ai/drive9/pkg/backend"
@@ -50,8 +51,9 @@ func validateDescription(desc string) error {
 
 // ClientBackend adapts *client.Client to Backend.
 type ClientBackend struct {
-	client       *client.Client
-	redactTokens []string
+	client        *client.Client
+	redactTokens  []string
+	condSetMetaOK atomic.Bool
 }
 
 // NewClientBackend wraps a drive9 HTTP client for MCP tool execution.
@@ -113,6 +115,12 @@ func (b *ClientBackend) Write(ctx context.Context, path string, data []byte, tag
 			return err
 		}
 	}
+	if description != nil && *description == "" && !b.condSetMetaOK.Load() {
+		if err := b.client.ProbeConditionalSetMetaCtx(ctx, path); err != nil {
+			return err
+		}
+		b.condSetMetaOK.Store(true)
+	}
 	var opts []client.WriteOption
 	if tags != nil {
 		opts = append(opts, client.WithTags(tags))
@@ -123,18 +131,29 @@ func (b *ClientBackend) Write(ctx context.Context, path string, data []byte, tag
 	var (
 		committedRevision   int64
 		committedResourceID string
+		noopZeroRev         int64
+		noopZeroRes         string
+		noopZeroMatched     bool
 	)
 	writeCtx := client.WithCompletedRevisionSink(
 		client.WithCompletedResourceSink(ctx, &committedResourceID),
 		&committedRevision,
 	)
+	if len(data) == 0 && description != nil && *description == "" {
+		writeCtx = client.WithZeroExtentNoopIdentitySink(writeCtx, &noopZeroRev, &noopZeroRes, &noopZeroMatched)
+	}
 	if _, err := b.client.WriteStreamWithSummary(writeCtx, path, bytes.NewReader(data), int64(len(data)), nil, opts...); err != nil {
 		return err
 	}
 	// Explicitly clearing an existing description with "" requires SetMetadataCtx,
-	// bound to the revision and resource_id committed by this Write so a
-	// concurrent overwrite or replacement file's description is never wiped.
+	// bound to the revision and resource_id committed by this Write (or observed on
+	// a zero-mutation 0-byte extent no-op) so a concurrent overwrite or replacement
+	// file's description is never wiped.
 	if description != nil && *description == "" {
+		if noopZeroMatched && committedRevision == 0 && committedResourceID == "" {
+			committedRevision = noopZeroRev
+			committedResourceID = noopZeroRes
+		}
 		if committedRevision <= 0 || strings.TrimSpace(committedResourceID) == "" {
 			return fmt.Errorf("content written, but clearing description aborted: write response missing revision or resource_id precondition")
 		}

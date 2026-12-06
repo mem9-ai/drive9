@@ -229,6 +229,12 @@ func TestClientBackendV1MultipartCompletePopulatesRevisionAndResourceID(t *testi
 				"resource_id": "v1-res-9",
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/fs/v1-multi.bin" && q.Has("setmeta"):
+			if r.Header.Get("X-Dat9-Expected-Revision") == "0" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid X-Dat9-Expected-Revision header"})
+				return
+			}
 			setmetaCalls.Add(1)
 			gotRevHeader.Store(r.Header.Get("X-Dat9-Expected-Revision"))
 			gotResHeader.Store(r.Header.Get("X-Dat9-Expected-Resource"))

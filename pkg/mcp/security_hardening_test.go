@@ -163,11 +163,17 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWithConfig srvSingle: %v", err)
 	}
+	sCtx, sCancel := context.WithCancel(context.Background())
 	sInR, sInW := io.Pipe()
+	t.Cleanup(func() {
+		sCancel()
+		_ = sInW.Close()
+		_ = sInR.Close()
+	})
 	var sOut bytes.Buffer
 	sDone := make(chan error, 1)
 	go func() {
-		sDone <- srvSingle.Serve(context.Background(), sInR, &sOut)
+		sDone <- srvSingle.Serve(sCtx, sInR, &sOut)
 	}()
 	_, _ = io.WriteString(sInW, `{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"hold"}}}`+"\n")
 	awaitStarted(t, bgSingle.started, "srvSingle head grep")
@@ -216,12 +222,20 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWithConfig srvBytes: %v", err)
 	}
+	bCtx, bCancel := context.WithCancel(context.Background())
 	bInR, bInW := io.Pipe()
 	bOutR, bOutW := io.Pipe()
+	t.Cleanup(func() {
+		bCancel()
+		_ = bInW.Close()
+		_ = bInR.Close()
+		_ = bOutW.Close()
+		_ = bOutR.Close()
+	})
 	bDone := make(chan error, 1)
 	go func() {
 		defer func() { _ = bOutW.Close() }()
-		bDone <- srvBytes.Serve(context.Background(), bInR, bOutW)
+		bDone <- srvBytes.Serve(bCtx, bInR, bOutW)
 	}()
 
 	bigPad := strings.Repeat("b", 2500*1024) // ~2.5 MiB per frame; 2 queued frames (~5 MiB) cross maxQueuedBytes (4 MiB).
@@ -238,7 +252,11 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 		_ = bInW.Close()
 	}()
 
-	<-bigWriterDone
+	select {
+	case <-bigWriterDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for bigWriterDone")
+	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if srvBytes.queuedFrames.Load() == 2 && srvBytes.overflowBytes.Load() > 0 {
@@ -267,11 +285,17 @@ func TestServeBoundedPendingQueueCountAndBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWithConfig srvOver: %v", err)
 	}
+	oCtx, oCancel := context.WithCancel(context.Background())
 	oInR, oInW := io.Pipe()
+	t.Cleanup(func() {
+		oCancel()
+		_ = oInW.Close()
+		_ = oInR.Close()
+	})
 	var oOut bytes.Buffer
 	oDone := make(chan error, 1)
 	go func() {
-		oDone <- srvOver.Serve(context.Background(), oInR, &oOut)
+		oDone <- srvOver.Serve(oCtx, oInR, &oOut)
 	}()
 	_, _ = io.WriteString(oInW, `{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"hold"}}}`+"\n")
 	awaitStarted(t, bgOver.started, "srvOver head grep")
@@ -343,7 +367,7 @@ func TestImmediateAndQueuedRequestCancellation(t *testing.T) {
 		var r0, r1 Response
 		_ = json.Unmarshal([]byte(lines[0]), &r0)
 		_ = json.Unmarshal([]byte(lines[1]), &r1)
-		if string(r0.ID) != "101" || r0.Error == nil || string(r1.ID) != "102" || r1.Error != nil {
+		if string(r0.ID) != "101" || r0.Error == nil || r0.Error.Code != ErrCodeRequestCancelled || string(r1.ID) != "102" || r1.Error != nil {
 			t.Fatalf("iter %d unexpected responses: r0=%+v r1=%+v", iter, r0, r1)
 		}
 	}
@@ -446,11 +470,15 @@ func TestImmediateAndQueuedRequestCancellation(t *testing.T) {
 	if len(qLines) != 3 {
 		t.Fatalf("got %d responses, want 3: %q", len(qLines), outQ.String())
 	}
-	var qr1, qr2 Response
+	var qr0, qr1, qr2 Response
+	_ = json.Unmarshal([]byte(qLines[0]), &qr0)
 	_ = json.Unmarshal([]byte(qLines[1]), &qr1)
 	_ = json.Unmarshal([]byte(qLines[2]), &qr2)
-	if qr1.Error == nil || !strings.Contains(qr1.Error.Message, "canceled") {
-		t.Fatalf("cancelled queued write response = %+v, want canceled error", qr1)
+	if qr0.Error == nil || qr0.Error.Code != ErrCodeRequestCancelled {
+		t.Fatalf("cancelled active grep response = %+v, want ErrCodeRequestCancelled (-32800)", qr0)
+	}
+	if qr1.Error == nil || qr1.Error.Code != ErrCodeRequestCancelled || !strings.Contains(qr1.Error.Message, "canceled") {
+		t.Fatalf("cancelled queued write response = %+v, want ErrCodeRequestCancelled (-32800)", qr1)
 	}
 	if qr2.Error != nil {
 		t.Fatalf("subsequent request reusing id=202 was erroneously cancelled: %+v", qr2)
@@ -726,6 +754,12 @@ func TestClearDescriptionAbortsWithoutSetMetaWhenPreconditionsMissing(t *testing
 			// Missing revision.
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "resource_id": "inode-8"})
 		case r.Method == http.MethodPost && q.Has("setmeta"):
+			if r.Header.Get("X-Dat9-Expected-Revision") == "0" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid X-Dat9-Expected-Revision header"})
+				return
+			}
 			setmetaCalls.Add(1)
 			w.WriteHeader(http.StatusOK)
 		default:

@@ -883,9 +883,9 @@ func TestJSONRPCBatchInvalidObjectsIDValidationAndAnnotations(t *testing.T) {
 
 func TestClientBackendMkdirDefaultModeAndClearDescriptionPartialError(t *testing.T) {
 	var (
-		obsMu          sync.Mutex
-		mkdirRawQuery  string
-		gotDescHeader  string
+		obsMu         sync.Mutex
+		mkdirRawQuery string
+		gotDescHeader string
 	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/status" {
@@ -903,6 +903,12 @@ func TestClientBackendMkdirDefaultModeAndClearDescriptionPartialError(t *testing
 			obsMu.Unlock()
 			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodPost && q.Has("setmeta"):
+			if r.Header.Get("X-Dat9-Expected-Revision") == "0" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid X-Dat9-Expected-Revision header"})
+				return
+			}
 			obsMu.Lock()
 			mkdirRawQuery = "setmeta-called"
 			obsMu.Unlock()

@@ -4,12 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
+
+// ErrConditionalSetMetaUnsupported indicates that the target server predates
+// conditional setmeta preconditions (X-Dat9-Expected-Revision / X-Dat9-Expected-Resource).
+var ErrConditionalSetMetaUnsupported = errors.New("clearing description requires a drive9 server that supports conditional setmeta preconditions")
 
 // SetMetadataOptions selects which file metadata fields to update. A nil
 // Tags map leaves the tag set unchanged; a non-nil map (including an empty
@@ -82,4 +88,43 @@ func (c *Client) SetMetadataCtx(ctx context.Context, path string, opts SetMetada
 		return readError(resp)
 	}
 	return nil
+}
+
+// ProbeConditionalSetMetaCtx performs a zero-mutation preflight against
+// POST /v1/fs/{path}?setmeta=1 with an empty JSON object and
+// X-Dat9-Expected-Revision: 0. Capable servers validate Expected-Revision
+// before checking for empty update fields and reply HTTP 400 mentioning
+// Expected-Revision; older servers reply HTTP 400 "nothing to update..." (or
+// 404/405/501) without mutating any state.
+func (c *Client) ProbeConditionalSetMetaCtx(ctx context.Context, path string) error {
+	if c.view.LayerID != "" {
+		return viewprotocol.ErrUnsupportedInLayerView
+	}
+	req, err := c.newFSRequest(ctx, http.MethodPost, path, "?setmeta=1", bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Dat9-Expected-Revision", "0")
+	resp, err := c.do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusBadRequest {
+		err := readError(resp)
+		var statusErr *StatusError
+		if errors.As(err, &statusErr) && strings.Contains(statusErr.Message, "Expected-Revision") {
+			return nil
+		}
+		return ErrConditionalSetMetaUnsupported
+	}
+	switch resp.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return ErrConditionalSetMetaUnsupported
+	}
+	if resp.StatusCode < 300 {
+		return ErrConditionalSetMetaUnsupported
+	}
+	return readError(resp)
 }

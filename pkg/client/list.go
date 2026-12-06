@@ -69,7 +69,12 @@ func (c *Client) ListCtx(ctx context.Context, path string) ([]FileInfo, error) {
 //
 // MaxResponseBytes bounds each response, not the walk; ResponseBytes reports
 // what the whole walk consumed, refusals included. Limit is the only cap on how
-// much a walk fetches, and SinglePage stops the walk after the first page.
+// much a walk fetches, and SinglePage stops the walk after the first page. When
+// Limit > 0 and the initial bare ?list=1 HTTP 200 body exceeds MaxResponseBytes,
+// ListWithOptionsCtx falls back to bounded ?limit/?after pages (enforcing
+// MaxResponseBytes per page) rather than surfacing ErrListResponseTooLarge, so
+// Limit callers that need to distinguish partial from complete listings should
+// request limit+1 entries and report truncation.
 //
 // Walking a directory above that bound costs 1 + ceil(n/10000) requests: the
 // refused bare request, for which the server reads 10001 rows and discards them,
