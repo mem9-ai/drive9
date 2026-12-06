@@ -397,24 +397,39 @@ func TestReaderPrefetchBoundedAndPreEncodedHeadDoesNotUndercount(t *testing.T) {
 			t.Fatalf("write 2.2 MiB frame %d: %v", i, err)
 		}
 	}
-	// Each 3500-byte '<' ID produces ~24.5 KiB busy JSON; ~170 shed frames cross maxOverflowBytes (4 MiB).
-	// Once overflowBytes >= maxOverflowBytes, prefetchGate blocks the reader BEFORE readBoundedLine,
-	// stalling the pipe writer immediately instead of buffering 10 x 2.5 MiB frames in 16-slot lineCh!
+	initDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(initDeadline) {
+		if srv.queuedFrames.Load() == 2 && srv.overflowBytes.Load() > 0 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	initialOverflow := srv.overflowBytes.Load()
+
+	// Compute exact deterministic count of shed frames needed to cross maxOverflowBytes (4 MiB),
+	// avoiding any dynamic overflowBytes loop condition that could re-trigger as outR drains!
 	heavyID := `"` + strings.Repeat("<", 3500) + `"`
 	shedLine := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"method":"ping"}`+"\n", heavyID)
+	perShedBytes := len(buildQueueOverflowPayload([]byte(shedLine), maxOverflowBytes))
+	if perShedBytes <= 0 {
+		t.Fatalf("unexpected perShedBytes = %d", perShedBytes)
+	}
+	exactShedCount := ((maxOverflowBytes - int(initialOverflow)) / perShedBytes) + 1
+	wantOverflowBytes := initialOverflow + int64(exactShedCount*perShedBytes)
+
 	pad25M := strings.Repeat("q", 2500*1024)
 	postCapFrame := fmt.Sprintf(`{"jsonrpc":"2.0","id":900,"method":"ping","params":{"pad":%q}}`+"\n", pad25M)
 	var postCapFramesWritten atomic.Int64
 	writerDone := make(chan struct{})
-	reachedCap := make(chan struct{})
+	startPostCap := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		for srv.overflowBytes.Load() < maxOverflowBytes {
+		for i := 0; i < exactShedCount; i++ {
 			if _, err := io.WriteString(inW, shedLine); err != nil {
 				return
 			}
 		}
-		<-reachedCap
+		<-startPostCap
 		for i := 0; i < 10; i++ {
 			if _, err := io.WriteString(inW, postCapFrame); err != nil {
 				return
@@ -424,26 +439,37 @@ func TestReaderPrefetchBoundedAndPreEncodedHeadDoesNotUndercount(t *testing.T) {
 		_ = inW.Close()
 	}()
 
-	capDeadline := time.Now().Add(5 * time.Second)
+	// Wait until ALL exactShedCount frames have been ingested by Serve (zero stray shedLine in pipe!).
+	capDeadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(capDeadline) {
-		if srv.overflowBytes.Load() >= maxOverflowBytes {
+		if srv.overflowBytes.Load() == wantOverflowBytes {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if srv.overflowBytes.Load() < maxOverflowBytes {
-		t.Fatalf("did not reach maxOverflowBytes: got %d", srv.overflowBytes.Load())
+	if got := srv.overflowBytes.Load(); got != wantOverflowBytes || got < maxOverflowBytes {
+		t.Fatalf("overflowBytes = %d, want exact %d (>= %d)", got, wantOverflowBytes, maxOverflowBytes)
 	}
-	close(reachedCap)
 
-	// Give the writer 100ms WHILE outW IS STILL BLOCKED: without prefetchGate, 2.5 MiB frames
-	// would fill 16-slot lineCh; with prefetchGate, waitBeforeRead blocks BEFORE readBoundedLine!
-	time.Sleep(100 * time.Millisecond)
-	if got := postCapFramesWritten.Load(); got != 0 {
-		t.Fatalf("reader failed to block at maxOverflowBytes: accepted %d x 2.5 MiB frames while stalled", got)
+	// Because the reader goroutine may have called waitBeforeRead() right before the last shedLine
+	// pushed overflowBytes >= maxOverflowBytes, wait deterministically until readerGated == true
+	// (either immediately before postCapFrame[0] or right after at most 1 in-flight postCapFrame[0]).
+	close(startPostCap)
+	gateDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(gateDeadline) {
+		if srv.readerGated.Load() {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
-	if peak := srv.peakPrefetchedBytes.Load(); peak > 5*1024*1024 {
-		t.Fatalf("peakPrefetchedBytes while stalled = %d (> 5 MiB), reader prefetch was not bounded", peak)
+	if !srv.readerGated.Load() {
+		t.Fatal("reader did not park in prefetchGate.waitBeforeRead at maxOverflowBytes")
+	}
+	if got := postCapFramesWritten.Load(); got > 1 {
+		t.Fatalf("reader failed to block at maxOverflowBytes: accepted %d x 2.5 MiB frames while stalled (want <= 1)", got)
+	}
+	if peak := srv.peakPrefetchedBytes.Load(); peak > 6*1024*1024 {
+		t.Fatalf("peakPrefetchedBytes while stalled = %d (> 6 MiB), reader prefetch was not bounded", peak)
 	}
 	if qf := srv.queuedFrames.Load(); qf != 2 {
 		t.Fatalf("queuedFrames while stalled = %d, want 2", qf)
@@ -648,13 +674,22 @@ func TestSingleBatchQueueOverflowBoundedByMaxOverflowBytes(t *testing.T) {
 	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"drive9_grep","arguments":{"query":"hold"}}}`+"\n")
 	awaitStarted(t, bg.started, "head grep")
 
-	// Fill all 12 pending slots so the next incoming frame takes buildQueueOverflowPayload.
+	// Fill all 12 pending slots so subsequent frames take buildQueueOverflowPayload.
 	for i := 1; i <= maxQueuedFrames; i++ {
 		_, _ = fmt.Fprintf(inW, `{"jsonrpc":"2.0","id":%d,"method":"ping"}`+"\n", i)
 	}
 
-	// Build a single 1,024-item batch where every item has a distinct 4,096-byte raw JSON
-	// string ID filled with '<' (~4.23 MiB raw batch, ~25.2 MiB if naively HTML-escaped per item).
+	// 1. Shed a single request with a 4,096-byte '<'-filled string ID: must preserve exact ID without 6x escaping.
+	singleLongID := "SINGLE-" + strings.Repeat("<", maxRequestIDBytes-2-len("SINGLE-"))
+	singleLongFrame := fmt.Sprintf(`{"jsonrpc":"2.0","id":%q,"method":"tools/call","params":{"name":"drive9_write","arguments":{"path":"/single-overflow-never.txt","content":"x"}}}`+"\n", singleLongID)
+	if _, err := io.WriteString(inW, singleLongFrame); err != nil {
+		t.Fatalf("write single long-ID overflow frame: %v", err)
+	}
+
+	// 2. Shed a 1,024-item batch where every item has a distinct 4,096-byte raw JSON '<' string ID:
+	//    must preserve all 1,024 request IDs in a JSON-RPC batch response array while keeping
+	//    encoded size at ~4.07 MiB (never ~25.2 MiB HTML-escaped, and never nulling IDs).
+	wantBatchIDs := make([]string, maxBatchItems)
 	var batchBuf bytes.Buffer
 	batchBuf.WriteByte('[')
 	for i := 0; i < maxBatchItems; i++ {
@@ -663,6 +698,7 @@ func TestSingleBatchQueueOverflowBoundedByMaxOverflowBytes(t *testing.T) {
 		}
 		prefix := fmt.Sprintf("%04d", i)
 		idContent := prefix + strings.Repeat("<", maxRequestIDBytes-2-len(prefix))
+		wantBatchIDs[i] = idContent
 		idRaw := `"` + idContent + `"`
 		if len(idRaw) != maxRequestIDBytes {
 			t.Fatalf("item %d idRaw len = %d, want %d", i, len(idRaw), maxRequestIDBytes)
@@ -671,44 +707,93 @@ func TestSingleBatchQueueOverflowBoundedByMaxOverflowBytes(t *testing.T) {
 	}
 	batchBuf.WriteString("]\n")
 
-	if _, err := inW.Write(batchBuf.Bytes()); err != nil {
-		t.Fatalf("write 1024-item < batch: %v", err)
-	}
+	// Because single + 1,024-item batch (~4.08 MiB) crosses maxOverflowBytes (4 MiB), write the
+	// trailing release cancel from a goroutine after verifying bounded overflowBytes!
+	postWriteDone := make(chan struct{})
+	go func() {
+		defer close(postWriteDone)
+		_, _ = inW.Write(batchBuf.Bytes())
+	}()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if srv.overflowBytes.Load() > 0 {
+		if srv.overflowBytes.Load() >= 4*1024*1024 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 	ob := srv.overflowBytes.Load()
-	if ob <= 0 || ob > 512 {
-		t.Fatalf("overflowBytes = %d, want compact <= 512 bytes (never ~25.2 MiB > maxOverflowBytes)", ob)
+	if ob <= 0 || ob > 4500*1024 {
+		t.Fatalf("overflowBytes = %d, want bounded ~4.08 MiB (<= 4.5 MiB, never ~25.2 MiB)", ob)
+	}
+	select {
+	case <-postWriteDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out writing batchBuf")
 	}
 
-	// Release head #0 and verify clean recovery.
-	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0,"reason":"release"}}`+"\n")
+	// Unblock active #0 via server cancelInflight (since overflowBytes >= maxOverflowBytes
+	// intentionally paused stdin reading until #0 finishes and overflow drains below 4 MiB!),
+	// then send post-recovery ping #9999 over stdin!
+	srv.cancelInflight(json.RawMessage("0"))
 	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":9999,"method":"ping"}`+"\n")
 	_ = inW.Close()
 	awaitServeDone(t, done, "Serve single-batch overflow")
 
 	bg.mu.Lock()
-	_, wrote := bg.files["/batch-overflow-never.txt"]
+	_, singleWrote := bg.files["/single-overflow-never.txt"]
+	_, batchWrote := bg.files["/batch-overflow-never.txt"]
 	bg.mu.Unlock()
-	if wrote {
-		t.Fatal("shed 1024-item batch executed write")
+	if singleWrote || batchWrote {
+		t.Fatalf("shed requests executed mutations: single=%v batch=%v", singleWrote, batchWrote)
 	}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != maxQueuedFrames+3 {
-		t.Fatalf("got %d responses, want %d", len(lines), maxQueuedFrames+3)
+	if len(lines) != maxQueuedFrames+4 {
+		t.Fatalf("got %d responses, want %d", len(lines), maxQueuedFrames+4)
 	}
-	var batchResp Response
-	if err := json.Unmarshal([]byte(lines[maxQueuedFrames+1]), &batchResp); err != nil {
-		t.Fatalf("unmarshal collapsed batch busy response %q: %v", lines[maxQueuedFrames+1], err)
+
+	// Verify single shed request preserved its exact 4 KiB ID without HTML escaping.
+	singleLine := lines[maxQueuedFrames+1]
+	if len(singleLine) > 4300 {
+		t.Fatalf("single long-ID busy line len = %d, want unescaped <= 4300", len(singleLine))
 	}
-	if batchResp.Error == nil || batchResp.Error.Code != ErrCodeServerBusy || len(lines[maxQueuedFrames+1]) > 256 {
-		t.Fatalf("unexpected collapsed batch busy response (len=%d): %+v", len(lines[maxQueuedFrames+1]), batchResp)
+	var singleResp Response
+	if err := json.Unmarshal([]byte(singleLine), &singleResp); err != nil {
+		t.Fatalf("unmarshal single busy response: %v", err)
+	}
+	var gotSingleID string
+	_ = json.Unmarshal(singleResp.ID, &gotSingleID)
+	if gotSingleID != singleLongID || singleResp.Error == nil || singleResp.Error.Code != ErrCodeServerBusy {
+		t.Fatalf("single busy response lost ID or code: gotIDLen=%d err=%+v", len(gotSingleID), singleResp.Error)
+	}
+
+	// Verify 1,024-item shed batch preserved array shape and EVERY item's exact 4 KiB ID!
+	batchLine := lines[maxQueuedFrames+2]
+	if len(batchLine) > 4400*1024 {
+		t.Fatalf("batch busy line len = %d, want unescaped <= 4.4 MiB", len(batchLine))
+	}
+	var batchResps []Response
+	if err := json.Unmarshal([]byte(batchLine), &batchResps); err != nil || len(batchResps) != maxBatchItems {
+		t.Fatalf("unmarshal batch busy array (len=%d): %v", len(batchResps), err)
+	}
+	for i, br := range batchResps {
+		var gotID string
+		if err := json.Unmarshal(br.ID, &gotID); err != nil || gotID != wantBatchIDs[i] || br.Error == nil || br.Error.Code != ErrCodeServerBusy {
+			t.Fatalf("batch busy item %d mismatch: gotIDMatch=%v err=%+v", i, gotID == wantBatchIDs[i], br.Error)
+		}
+	}
+
+	// 3. Direct unit check on near-full overflow quota (remaining = 50 bytes < single/batch reply):
+	//    must still preserve integer/string IDs and batch array shape (never nulling IDs).
+	nearFullSingle := buildQueueOverflowPayload([]byte(`{"jsonrpc":"2.0","id":42,"method":"ping"}`), 50)
+	var nfSingle Response
+	if err := json.Unmarshal(nearFullSingle, &nfSingle); err != nil || string(nfSingle.ID) != "42" || nfSingle.Error == nil || nfSingle.Error.Code != ErrCodeServerBusy {
+		t.Fatalf("near-full single overflow response lost ID=42: %s (err=%v)", string(nearFullSingle), err)
+	}
+	nearFullBatch := buildQueueOverflowPayload([]byte(`[{"jsonrpc":"2.0","id":43,"method":"ping"},{"jsonrpc":"2.0","id":"req-44","method":"ping"}]`), 50)
+	var nfBatch []Response
+	if err := json.Unmarshal(nearFullBatch, &nfBatch); err != nil || len(nfBatch) != 2 || string(nfBatch[0].ID) != "43" || string(nfBatch[1].ID) != `"req-44"` {
+		t.Fatalf("near-full batch overflow response lost IDs or array shape: %s (err=%v)", string(nearFullBatch), err)
 	}
 }

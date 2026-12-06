@@ -61,6 +61,7 @@ type Server struct {
 	overflowBytes       atomic.Int64
 	prefetchedBytes     atomic.Int64 // live reader-buffered bytes in lineCh (gated at >=2 frames once >=maxQueuedBytes, and 0 new reads once overflowBytes>=maxOverflowBytes)
 	peakPrefetchedBytes atomic.Int64 // high-water mark of prefetchedBytes observed during Serve
+	readerGated         atomic.Bool  // true while the reader goroutine is parked inside prefetchGate.waitBeforeRead
 }
 
 // NewWithConfig validates cfg and returns an initialized MCP Server.

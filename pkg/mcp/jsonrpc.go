@@ -29,8 +29,9 @@ const (
 	// stdin (gating reader prefetch at >=2 frames once queued+prefetched bytes
 	// reach maxQueuedBytes) so notifications/cancelled still reaches active and
 	// queued requests while shedding excess ordinary or oversized-frame errors
-	// into compact pre-encoded responses up to maxOverflowBytes (4 MiB), after
-	// which stdin reading pauses completely (zero new reads).
+	// into unescaped pre-encoded JSON-RPC responses (preserving every valid
+	// request ID and batch array shape without 6x HTML-escaping blowup), pausing
+	// stdin reading completely (zero new reads) once overflowBytes >= maxOverflowBytes.
 	maxQueuedFrames  = 12
 	lineChanBuffer   = maxQueuedFrames + 4
 	maxDrainPerCycle = maxQueuedFrames + 4
@@ -81,8 +82,10 @@ func (g *prefetchGate) waitBeforeRead() bool {
 	for !g.closed && (g.overflowBytes >= maxOverflowBytes ||
 		g.prefetchedFrames >= lineChanBuffer ||
 		(g.prefetchedFrames >= 2 && g.prefetchedBytes+g.execBytes >= maxQueuedBytes)) {
+		g.srv.readerGated.Store(true)
 		g.cond.Wait()
 	}
+	g.srv.readerGated.Store(false)
 	return !g.closed
 }
 
@@ -133,6 +136,7 @@ func (g *prefetchGate) close() {
 		g.prefetchedFrames = 0
 		g.prefetchedBytes = 0
 		g.srv.prefetchedBytes.Store(0)
+		g.srv.readerGated.Store(false)
 		g.cond.Broadcast()
 	}
 	g.mu.Unlock()

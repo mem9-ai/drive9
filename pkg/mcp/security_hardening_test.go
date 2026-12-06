@@ -540,17 +540,23 @@ func TestImmediateAndQueuedRequestCancellation(t *testing.T) {
 		t.Fatalf("got %d responses, want 3: %q", len(qLines), outQ.String())
 	}
 	var qr0, qr1, qr2 Response
-	_ = json.Unmarshal([]byte(qLines[0]), &qr0)
-	_ = json.Unmarshal([]byte(qLines[1]), &qr1)
-	_ = json.Unmarshal([]byte(qLines[2]), &qr2)
-	if qr0.Error == nil || qr0.Error.Code != ErrCodeRequestCancelled {
-		t.Fatalf("cancelled active grep response = %+v, want ErrCodeRequestCancelled (-32800)", qr0)
+	if err := json.Unmarshal([]byte(qLines[0]), &qr0); err != nil {
+		t.Fatalf("unmarshal qr0: %v", err)
 	}
-	if qr1.Error == nil || qr1.Error.Code != ErrCodeRequestCancelled || !strings.Contains(qr1.Error.Message, "canceled") {
-		t.Fatalf("cancelled queued write response = %+v, want ErrCodeRequestCancelled (-32800)", qr1)
+	if err := json.Unmarshal([]byte(qLines[1]), &qr1); err != nil {
+		t.Fatalf("unmarshal qr1: %v", err)
 	}
-	if qr2.Error != nil {
-		t.Fatalf("subsequent request reusing id=202 was erroneously cancelled: %+v", qr2)
+	if err := json.Unmarshal([]byte(qLines[2]), &qr2); err != nil {
+		t.Fatalf("unmarshal qr2: %v", err)
+	}
+	if string(qr0.ID) != "201" || qr0.Error == nil || qr0.Error.Code != ErrCodeRequestCancelled {
+		t.Fatalf("cancelled active grep response = %+v, want id=201 ErrCodeRequestCancelled (-32800)", qr0)
+	}
+	if string(qr1.ID) != "202" || qr1.Error == nil || qr1.Error.Code != ErrCodeRequestCancelled || !strings.Contains(qr1.Error.Message, "canceled") {
+		t.Fatalf("cancelled queued write response = %+v, want id=202 ErrCodeRequestCancelled (-32800)", qr1)
+	}
+	if string(qr2.ID) != "202" || qr2.Error != nil {
+		t.Fatalf("subsequent request reusing id=202 unexpected response: %+v", qr2)
 	}
 }
 

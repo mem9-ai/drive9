@@ -116,58 +116,52 @@ func rejectBatchItemOverBudget(pe parsedEnvelope) *Response {
 	}
 }
 
-func buildQueueOverflowPayload(line []byte, maxBytes int) []byte {
+// marshalJSONNoEscape serializes v as single-line JSON without HTML-escaping
+// '<', '>', or '&', keeping valid 4 KiB request IDs at 1x raw size (~4.07 MiB
+// worst-case for a 1,024-item batch instead of ~25.2 MiB under json.Marshal)
+// while preserving every valid request ID and JSON-RPC batch response shape.
+func marshalJSONNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func buildQueueOverflowPayload(line []byte, _ int) []byte {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 {
 		return nil
 	}
 	if !json.Valid(trimmed) {
-		b, _ := json.Marshal(errorResponse(json.RawMessage("null"), ErrCodeParse, "invalid JSON"))
-		return b
-	}
-	compactBusy := func() []byte {
-		b, _ := json.Marshal(errorResponse(json.RawMessage("null"), ErrCodeServerBusy, "pending request queue full"))
+		b, _ := marshalJSONNoEscape(errorResponse(json.RawMessage("null"), ErrCodeParse, "invalid JSON"))
 		return b
 	}
 	if trimmed[0] == '[' {
 		var items []json.RawMessage
 		if json.Unmarshal(trimmed, &items) != nil || len(items) == 0 || len(items) > maxBatchItems {
-			b, _ := json.Marshal(errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "invalid or oversized JSON-RPC batch"))
+			b, _ := marshalJSONNoEscape(errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "invalid or oversized JSON-RPC batch"))
 			return b
 		}
-		encoded := make([]json.RawMessage, 0, len(items))
-		usedPlusOne := 1 // len(json.Marshal(encoded)) == 1 + sum(len(item_k)+1)
-		anyReply := false
+		resps := make([]*Response, 0, len(items))
 		for _, item := range items {
-			r := rejectItemQueueFull(parseEnvelope(item))
-			if r == nil {
-				continue
+			if r := rejectItemQueueFull(parseEnvelope(item)); r != nil {
+				resps = append(resps, r)
 			}
-			anyReply = true
-			rb, err := json.Marshal(r)
-			if err != nil || maxBytes <= 0 || usedPlusOne+len(rb)+1 > maxBytes {
-				// Collapse to a single compact busy envelope when per-item replies
-				// (e.g. 1,024 HTML-escaped 4 KiB IDs -> ~25.2 MiB) would exceed the
-				// remaining maxOverflowBytes budget.
-				return compactBusy()
-			}
-			usedPlusOne += len(rb) + 1
-			encoded = append(encoded, json.RawMessage(rb))
 		}
-		if !anyReply {
+		if len(resps) == 0 {
 			return nil
 		}
-		b, _ := json.Marshal(encoded)
+		b, _ := marshalJSONNoEscape(resps)
 		return b
 	}
 	r := rejectItemQueueFull(parseEnvelope(trimmed))
 	if r == nil {
 		return nil
 	}
-	b, _ := json.Marshal(r)
-	if maxBytes <= 0 || len(b) > maxBytes {
-		return compactBusy()
-	}
+	b, _ := marshalJSONNoEscape(r)
 	return b
 }
 
