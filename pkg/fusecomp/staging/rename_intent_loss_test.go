@@ -257,3 +257,97 @@ func TestFailedDstLossWriteCleansSourceAfterFlushAndConfirmedUnknownLoss(t *test
 		}
 	})
 }
+
+func TestPendingLossRemovalAfterDstSurvivesClearAndChainedRekey(t *testing.T) {
+	t.Run("clear-source-keeps-witness-until-dst-syncs", func(t *testing.T) {
+		dir := t.TempDir()
+		c, err := NewWriteBackCache(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.writeViewLoss("/a", 10, os.ErrNotExist)
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(dir, 0o755) }()
+
+		c.RekeyViewLoss("/a", "/b")
+		// Clearing /a while /b is still unsynced must NOT unlink /a.lost.
+		c.ClearViewLoss("/a")
+		if _, serr := os.Stat(c.lostFile("/a")); serr != nil {
+			t.Fatalf("ClearViewLoss(/a) unlinked /a.lost while /b.lost was still unsynced: %v", serr)
+		}
+
+		// Once writable, Put(/a) opportunistically flushes /b.lost first, then unlinks /a.lost.
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Put("/a", []byte("REPL"), 4, PendingNew); err != nil {
+			t.Fatalf("Put(/a): %v", err)
+		}
+		if c.ViewLoss("/a") != nil || c.ViewLoss("/b") == nil {
+			t.Fatalf("after Put(/a): /a=%v /b=%v", c.ViewLoss("/a"), c.ViewLoss("/b"))
+		}
+		if _, serr := os.Stat(c.lostFile("/a")); !os.IsNotExist(serr) {
+			t.Fatalf("expected /a.lost unlinked after /b.lost synced, stat err=%v", serr)
+		}
+		fresh, err := NewWriteBackCache(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fresh.ViewLoss("/a") != nil || fresh.ViewLoss("/b") == nil {
+			t.Fatalf("cold restart mismatch: /a=%v /b=%v", fresh.ViewLoss("/a"), fresh.ViewLoss("/b"))
+		}
+	})
+
+	t.Run("replacement-rekey-and-chained-rekey-preserve-afterDst", func(t *testing.T) {
+		dir := t.TempDir()
+		c, err := NewWriteBackCache(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.writeViewLoss("/a", 10, os.ErrNotExist)
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(dir, 0o755) }()
+
+		c.RekeyViewLoss("/a", "/b")
+		// Renaming an unbuffered replacement /a -> /d must NOT copy /b's loss to /d.
+		c.RekeyViewLoss("/a", "/d")
+		if c.ViewLoss("/d") != nil {
+			t.Fatalf("replacement rekey /a -> /d copied moved loss onto /d: %v", c.ViewLoss("/d"))
+		}
+		// Chained rekey /b -> /c followed by ClearViewLoss(/b) must retarget /a's afterDst to /c.
+		c.RekeyViewLoss("/b", "/c")
+		c.ClearViewLoss("/b")
+		if _, serr := os.Stat(c.lostFile("/a")); serr != nil {
+			t.Fatalf("/a.lost unlinked while chained destination /c remained unsynced: %v", serr)
+		}
+
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := c.GetMeta("/nonexistent"); ok {
+			t.Fatal("unexpected metadata for /nonexistent")
+		}
+		if c.ViewLoss("/a") != nil || c.ViewLoss("/b") != nil || c.ViewLoss("/d") != nil || c.ViewLoss("/c") == nil {
+			t.Fatalf("after opportunistic GetMeta flush: /a=%v /b=%v /d=%v /c=%v", c.ViewLoss("/a"), c.ViewLoss("/b"), c.ViewLoss("/d"), c.ViewLoss("/c"))
+		}
+
+		// Also verify RebasePendingNewWithOrigin rejects mismatched non-empty OriginResourceID.
+		c.PublishMeta(WriteBackMeta{
+			Path:             "/rn",
+			Kind:             PendingNew,
+			Generation:       50,
+			PutGeneration:    50,
+			OriginResourceID: "res-new",
+		})
+		if err := c.RebasePendingNewWithOrigin("/rn", 7, OriginProvenance{ResourceID: "res-old"}, 0); err != nil {
+			t.Fatal(err)
+		}
+		if m, ok := c.GetMeta("/rn"); !ok || m.Kind != PendingNew || m.BaseRev != 0 {
+			t.Fatalf("mismatched OriginResourceID rebased /rn: ok=%v meta=%+v", ok, m)
+		}
+	})
+}

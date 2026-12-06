@@ -555,10 +555,10 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 				)
 			}
 		} else {
-			h.w.clearCleanSiblingPendingMode(h.objGen, lockedPath, h)
+			h.w.clearCleanSiblingPendingMode(h.currentObjGen(), lockedPath, h)
 		}
-	} else if h.objGen != 0 {
-		h.w.clearCleanSiblingPendingMode(h.objGen, lockedPath, h)
+	} else if objGen := h.currentObjGen(); objGen != 0 {
+		h.w.clearCleanSiblingPendingMode(objGen, lockedPath, h)
 	}
 
 	h.mu.Lock()

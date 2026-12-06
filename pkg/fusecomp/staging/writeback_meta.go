@@ -792,12 +792,16 @@ func (c *WriteBackCache) GetMeta(remotePath string) (*WriteBackMeta, bool) {
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
 	if !ok {
+		hasOther := c.hasUnsyncedDeferredWorkLocked()
 		c.mu.Unlock()
 		c.ReleasePathLock(remotePath, pl)
+		if hasOther {
+			c.tryFlushUnsyncedFencesExcept(remotePath)
+		}
 		return nil, false
 	}
 	cp := cloneWriteBackMeta(meta)
-	hasOtherFences := len(c.unsyncedFences) > 0
+	hasOtherFences := c.hasUnsyncedDeferredWorkLocked()
 	c.mu.Unlock()
 	c.ReleasePathLock(remotePath, pl)
 	if hasOtherFences {
@@ -957,6 +961,9 @@ func (c *WriteBackCache) Remove(remotePath string) {
 	// barriers on a name that was deliberately removed.
 	c.clearViewLossForNewStagingLocked(remotePath)
 	c.ReleasePathLock(remotePath, pl)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
 }
 
 // BeginRenameWatch opens an active rename-watch window and returns its fence
@@ -1017,6 +1024,9 @@ func (c *WriteBackCache) removeIfMatch(remotePath string, match func(*WriteBackM
 		// payload.
 		c.clearViewLossWithOriginLocked(remotePath, removedGen, removedOrigin, true)
 		c.ReleasePathLock(remotePath, pl)
+		if c.hasUnsyncedDeferredWork() {
+			c.tryFlushUnsyncedFencesExcept("")
+		}
 		return true
 	}
 	c.mu.Unlock()
@@ -1145,6 +1155,10 @@ func (c *WriteBackCache) RebasePendingNewWithOrigin(remotePath string, baseRev i
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
 	if !ok || meta.Kind != PendingNew || meta.BaseRev != 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	if ackOrigin.ResourceID != "" && meta.OriginResourceID != "" && ackOrigin.ResourceID != meta.OriginResourceID {
 		c.mu.Unlock()
 		return nil
 	}
@@ -1460,11 +1474,13 @@ func (c *WriteBackCache) renamePending(oldPath, newPath string, keepNewerDst, de
 	}
 	pl1 := c.AcquirePathLock(first)
 	pl2 := c.AcquirePathLock(second)
-	defer func() {
-		c.ReleasePathLock(second, pl2)
-		c.ReleasePathLock(first, pl1)
-	}()
-	return c.renamePendingLocked(oldPath, newPath, keepNewerDst, descendantRename, watchGen)
+	ok := c.renamePendingLocked(oldPath, newPath, keepNewerDst, descendantRename, watchGen)
+	c.ReleasePathLock(second, pl2)
+	c.ReleasePathLock(first, pl1)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
+	return ok
 }
 
 func persistTerminalFenceMeta(path string, fenced *WriteBackMeta) error {
@@ -1571,6 +1587,22 @@ func (c *WriteBackCache) flushPathSet(paths []string, fn func(string) error) err
 		}
 	}
 	return joined
+}
+
+func (c *WriteBackCache) hasUnsyncedDeferredWorkLocked() bool {
+	return len(c.unsyncedFences) > 0 || len(c.unsyncedLosses) > 0 ||
+		len(c.pendingLossRemovals) > 0 || len(c.pendingMetaRemovals) > 0 ||
+		len(c.pendingIntentRemovals) > 0
+}
+
+func (c *WriteBackCache) hasUnsyncedDeferredWork() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	has := c.hasUnsyncedDeferredWorkLocked()
+	c.mu.Unlock()
+	return has
 }
 
 func (c *WriteBackCache) tryFlushUnsyncedFencesExcept(skipPath string) {
@@ -2298,6 +2330,9 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineageWithOrigin(remotePath st
 	c.clearViewLossForNewStagingWithOriginLocked(remotePath, origin)
 
 	c.ReleasePathLock(remotePath, pl)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
 	return gen, t, nil
 }
 

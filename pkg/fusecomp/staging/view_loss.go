@@ -258,8 +258,11 @@ func (c *WriteBackCache) ClearViewLossIfGeneration(remotePath string, gen uint64
 		return
 	}
 	pl := c.AcquirePathLock(remotePath)
-	defer c.ReleasePathLock(remotePath, pl)
 	c.clearViewLossLocked(remotePath, gen)
+	c.ReleasePathLock(remotePath, pl)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
 }
 
 // ClearViewLossIfGenerationWithOrigin is ClearViewLossIfGeneration carrying the
@@ -270,8 +273,11 @@ func (c *WriteBackCache) ClearViewLossIfGenerationWithOrigin(remotePath string, 
 		return
 	}
 	pl := c.AcquirePathLock(remotePath)
-	defer c.ReleasePathLock(remotePath, pl)
 	c.clearViewLossWithOriginLocked(remotePath, gen, origin, true)
+	c.ReleasePathLock(remotePath, pl)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
 }
 
 // ClearViewLoss drops any loss record for a path unconditionally. It is for
@@ -285,8 +291,11 @@ func (c *WriteBackCache) ClearViewLoss(remotePath string) {
 		return
 	}
 	pl := c.AcquirePathLock(remotePath)
-	defer c.ReleasePathLock(remotePath, pl)
 	c.clearViewLossLocked(remotePath, ^uint64(0))
+	c.ReleasePathLock(remotePath, pl)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
 }
 
 // ClearViewLossWithOrigin is ClearViewLoss carrying the staging handle's
@@ -297,8 +306,11 @@ func (c *WriteBackCache) ClearViewLossWithOrigin(remotePath string, origin Origi
 		return
 	}
 	pl := c.AcquirePathLock(remotePath)
-	defer c.ReleasePathLock(remotePath, pl)
 	c.clearViewLossWithOriginLocked(remotePath, ^uint64(0), origin, true)
+	c.ReleasePathLock(remotePath, pl)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
 }
 
 // clearViewLossForNewStagingLocked drops any record for the path: a fresh
@@ -347,6 +359,26 @@ func (c *WriteBackCache) clearViewLossWithOriginLocked(remotePath string, gen ui
 		return
 	}
 	c.preserveDisplacedIntentLoss(remotePath, diskOK, loss, clearOrigin, hasClearOrigin)
+	c.mu.Lock()
+	if rm, hasRm := c.pendingLossRemovals[remotePath]; hasRm && rm.afterDst != "" {
+		if _, dstUnsynced := c.unsyncedLosses[rm.afterDst]; dstUnsynced {
+			targetGen := rm.gen
+			if unkOK || (diskOK && loss.Generation == ^uint64(0)) {
+				targetGen = ^uint64(0)
+			} else {
+				if memOK && memGen <= gen && memGen > targetGen {
+					targetGen = memGen
+				}
+				if diskOK && loss.Generation <= gen && loss.Generation > targetGen {
+					targetGen = loss.Generation
+				}
+			}
+			c.recordPendingLossRemovalAfterLocked(remotePath, targetGen, rm.afterDst)
+			c.mu.Unlock()
+			return
+		}
+	}
+	c.mu.Unlock()
 	if !diskOK {
 		c.mu.Lock()
 		liveGen, liveOK := c.lostGens[remotePath]
@@ -449,9 +481,21 @@ func (c *WriteBackCache) RekeyViewLoss(oldPath, newPath string) {
 	}
 	pf := c.AcquirePathLock(first)
 	ps := c.AcquirePathLock(second)
-	defer c.ReleasePathLock(second, ps)
-	defer c.ReleasePathLock(first, pf)
 	c.rekeyViewLoss(oldPath, newPath)
+	c.ReleasePathLock(second, ps)
+	c.ReleasePathLock(first, pf)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
+}
+
+func (c *WriteBackCache) retargetPendingLossAfterDstLocked(oldDst, newDst string) {
+	for srcPath, rm := range c.pendingLossRemovals {
+		if rm.afterDst == oldDst && srcPath != newDst {
+			rm.afterDst = newDst
+			c.pendingLossRemovals[srcPath] = rm
+		}
+	}
 }
 
 // rekeyViewLoss is RekeyViewLoss for a caller that already holds both sorted
@@ -467,6 +511,11 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 	_, unkOK := c.lostUnknown[lostHash(oldPath)]
 	scopedLoss := c.hasScopedUnattributableLossLocked(oldPath)
 	dirUnreadable := c.lostDirUnreadable
+	if rm, hasRm := c.pendingLossRemovals[oldPath]; hasRm && rm.afterDst != "" && !scopedLoss &&
+		(rm.gen == ^uint64(0) || (!unkOK && (!ok || gen <= rm.gen))) {
+		c.mu.Unlock()
+		return
+	}
 	c.mu.Unlock()
 	unattributable := unkOK || scopedLoss
 	if !ok && !unattributable {
@@ -525,6 +574,7 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 	delete(c.lostGens, newPath)
 	delete(c.lostOrigins, newPath)
 	delete(c.pendingLossRemovals, newPath)
+	c.retargetPendingLossAfterDstLocked(oldPath, newPath)
 	if unattributable {
 		c.markLostUnknownLocked(lostHash(newPath))
 	} else {
@@ -598,6 +648,11 @@ func (c *WriteBackCache) RekeyViewLossPrefix(oldPrefix, newPrefix string) {
 	c.mu.Lock()
 	pairs := make(map[string]string)
 	for path := range c.lostGens {
+		if strings.HasPrefix(path, oldPrefix) {
+			pairs[path] = newPrefix + strings.TrimPrefix(path, oldPrefix)
+		}
+	}
+	for path := range c.unsyncedLosses {
 		if strings.HasPrefix(path, oldPrefix) {
 			pairs[path] = newPrefix + strings.TrimPrefix(path, oldPrefix)
 		}

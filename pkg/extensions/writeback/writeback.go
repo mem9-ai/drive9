@@ -2236,7 +2236,7 @@ func (w *Writeback) prepareUnlinkSnapshots(p string) ([]*bufferingHandle, []prep
 			}
 			if !h.unlinked {
 				handles = append(handles, h)
-				if !h.releasing && !h.closed && h.buf == nil && (!h.isNew || h.reopenedNoCreat) && !h.dirty && h.pendingImage == nil && h.pendingFile == nil && h.pendingShadowGen == 0 {
+				if !h.releasing && !h.closed && !h.ambiguousRenameFence && h.buf == nil && (!h.isNew || h.reopenedNoCreat) && !h.dirty && h.pendingImage == nil && h.pendingFile == nil && h.pendingShadowGen == 0 {
 					clean = append(clean, cleanSnapTarget{
 						h:        h,
 						path:     h.path,
@@ -4157,7 +4157,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 								// A size-only SETATTR must preserve the object's
 								// permissions: 0644 here overwrote a 0600 file's
 								// mode in the facade's inode write-back.
-								mode = w.currentModeOf(ctx, op.Path)
+								mode = w.currentModeOfForHandle(ctx, op.Path, h)
 							}
 							w.invalidate(op.Path, op.Size)
 							return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: mode, Size: op.Size}}, nil
@@ -4568,7 +4568,7 @@ func (h *bufferingHandle) Anonymous() bool {
 func (h *bufferingHandle) IsRemoteNamespaceReadable() bool {
 	h.mu.Lock()
 	inner := h.inner
-	local := inner == nil || h.buf != nil || h.dirty || h.isNew || h.trunc || h.unlinked ||
+	local := inner == nil || h.buf != nil || h.dirty || h.isNew || h.trunc || h.unlinked || h.ambiguousRenameFence ||
 		h.pendingImage != nil || h.pendingFile != nil || h.pendingShadowGen != 0
 	h.mu.Unlock()
 	if local || h.w.pathHasLocalImage(h) {
@@ -4600,7 +4600,7 @@ func (w *Writeback) pathHasLocalImage(h *bufferingHandle) bool {
 		if !sib.mu.TryLock() {
 			return true
 		}
-		dirty := sib.dirty && sib.buf != nil && !sib.unlinked
+		dirty := sib.dirty && sib.buf != nil && sib.isLinkedActiveLocked()
 		sib.mu.Unlock()
 		if dirty {
 			return true
@@ -4932,20 +4932,25 @@ func (h *bufferingHandle) readLiveWriter(ctx context.Context, off int64, dest []
 	path := h.path
 	unlinked := h.unlinked
 	myObjGen := h.objGen
+	myOrigin := h.originProvenanceLocked()
 	h.mu.Unlock()
 	if unlinked {
 		return 0, false, nil
 	}
+	hasMyOrigin := !isUnstampedOrigin(myOrigin)
 	writer := h.w.dirtyLiveWriterAtPath(path, h)
 	if writer == nil {
 		return 0, false, nil
 	}
 	writer.mu.Lock()
 	defer writer.mu.Unlock()
-	if !writer.dirty || writer.buf == nil || writer.unlinked {
+	if !writer.dirty || writer.buf == nil || !writer.isLinkedActiveLocked() {
 		return 0, false, nil
 	}
 	if myObjGen != 0 && writer.objGen != 0 && writer.objGen != myObjGen {
+		return 0, false, nil
+	}
+	if hasMyOrigin && !writer.compatibleOriginLocked(myOrigin, 0) {
 		return 0, false, nil
 	}
 	if err := writer.ensureBufferLocked(ctx); err != nil || writer.buf == nil {
@@ -7329,11 +7334,27 @@ func mapErr(err error) error {
 // then a remote stat; a lazy-created file has no remote entry and keeps the
 // create default.
 func (w *Writeback) currentModeOf(ctx context.Context, path string) uint32 {
-	if mode, ok := w.livePendingHandleMode(path); ok {
+	return w.currentModeOfForHandle(ctx, path, nil)
+}
+
+func (w *Writeback) currentModeOfForHandle(ctx context.Context, path string, owner *bufferingHandle) uint32 {
+	var matchOrigin staging.OriginProvenance
+	if owner != nil {
+		matchOrigin = owner.originProvenance()
+	}
+	if mode, ok := w.livePendingHandleModeForOrigin(path, matchOrigin); ok {
 		return mode & 0o7777
 	}
-	if meta, _ := w.pendingMetaTrack(path); meta != nil && !meta.WitnessOnly && meta.HasMode {
-		return meta.Mode & 0o7777
+	if meta, source := w.pendingMetaTrack(path); meta != nil && !meta.WitnessOnly && meta.HasMode {
+		compat := true
+		if owner != nil && source == pendingGenCache {
+			owner.mu.Lock()
+			compat = owner.containsPendingPayloadLocked(meta, pendingGenCache) || owner.compatibleCacheMetaLocked(meta)
+			owner.mu.Unlock()
+		}
+		if compat {
+			return meta.Mode & 0o7777
+		}
 	}
 	if st, err := w.opts.Client.StatCtx(ctx, w.remotePath(path)); err == nil && st != nil && st.HasMode {
 		return st.Mode & 0o7777
@@ -7342,9 +7363,23 @@ func (w *Writeback) currentModeOf(ctx context.Context, path string) uint32 {
 }
 
 func (w *Writeback) livePendingHandleMode(path string) (uint32, bool) {
+	return w.livePendingHandleModeForOrigin(path, staging.OriginProvenance{})
+}
+
+func (w *Writeback) livePendingHandleModeForOrigin(path string, matchOrigin staging.OriginProvenance) (uint32, bool) {
 	if w == nil || path == "" {
 		return 0, false
 	}
+	if isUnstampedOrigin(matchOrigin) {
+		if preferred := w.handleFor(path); preferred != nil {
+			preferred.mu.Lock()
+			if preferred.path == path && preferred.isLinkedActiveLocked() && !preferred.releasing && preferred.isWritableCapableLocked() {
+				matchOrigin = preferred.originProvenanceLocked()
+			}
+			preferred.mu.Unlock()
+		}
+	}
+	hasMatchOrigin := !isUnstampedOrigin(matchOrigin)
 	aliasPaths := w.inodeAliasPaths(w.fileInoOf(path, 0, true), path)
 	w.regMu.Lock()
 	seen := make(map[*bufferingHandle]struct{})
@@ -7367,7 +7402,8 @@ func (w *Writeback) livePendingHandleMode(path string) (uint32, bool) {
 	var hasFallback bool
 	for _, h := range cands {
 		h.mu.Lock()
-		ok := !h.closed && !h.unlinked && pathInList(h.path, aliasPaths) && h.isWritableCapableLocked() && h.hasPendingMode
+		ok := h.isLinkedActiveLocked() && pathInList(h.path, aliasPaths) && h.isWritableCapableLocked() && h.hasPendingMode &&
+			(!hasMatchOrigin || h.path != path || h.compatibleOriginLocked(matchOrigin, 0))
 		uncomm := ok && (h.dirty || h.isNew || (!h.landed && h.trunc))
 		mode := h.pendingMode & 0o7777
 		seq := h.modeSeq
@@ -7649,22 +7685,24 @@ func (w *Writeback) trackLocked(h *bufferingHandle) {
 		h.birthSeq = w.nextHandleSeq.Add(1)
 	}
 	writable := !h.unlinked && !h.ambiguousRenameFence && h.isWritableCapableLocked()
+	hPath := h.path
+	hObjGen := h.objGen
 	h.mu.Unlock()
 	if writable {
-		w.live.Store(h.path, h)
+		w.live.Store(hPath, h)
 	}
 	w.liveSet.Store(h, h.infoSnapshot())
-	set := w.liveByPath[h.path]
+	set := w.liveByPath[hPath]
 	if set == nil {
 		set = make(map[*bufferingHandle]struct{})
-		w.liveByPath[h.path] = set
+		w.liveByPath[hPath] = set
 	}
 	set[h] = struct{}{}
-	if h.objGen != 0 {
-		oset := w.liveByObj[h.objGen]
+	if hObjGen != 0 {
+		oset := w.liveByObj[hObjGen]
 		if oset == nil {
 			oset = make(map[*bufferingHandle]struct{})
-			w.liveByObj[h.objGen] = oset
+			w.liveByObj[hObjGen] = oset
 		}
 		oset[h] = struct{}{}
 	}
@@ -7741,6 +7779,7 @@ func (w *Writeback) retireLocked(h *bufferingHandle) string {
 	// handle). retarget also runs under regMu, so the read is stable.
 	h.mu.Lock()
 	path := h.path
+	objGen := h.objGen
 	h.mu.Unlock()
 	set := w.liveByPath[path]
 	delete(set, h)
@@ -7758,13 +7797,13 @@ func (w *Writeback) retireLocked(h *bufferingHandle) string {
 			}
 		}
 	}
-	if h.objGen != 0 {
-		if oset := w.liveByObj[h.objGen]; oset != nil {
+	if objGen != 0 {
+		if oset := w.liveByObj[objGen]; oset != nil {
 			delete(oset, h)
 			if len(oset) == 0 {
-				delete(w.liveByObj, h.objGen)
+				delete(w.liveByObj, objGen)
 				w.objLandedMu.Lock()
-				delete(w.objLandedSeq, h.objGen)
+				delete(w.objLandedSeq, objGen)
 				w.objLandedMu.Unlock()
 			}
 		}
@@ -8028,7 +8067,7 @@ func (w *Writeback) markUnlinkedSnapshotCtx(ctx context.Context, p string, under
 				h.wakeStageNameWaitersLocked()
 				rb.marked = append(rb.marked, h)
 				attemptMarked = append(attemptMarked, h)
-				if !h.releasing && !h.closed && h.buf == nil && (!h.isNew || h.reopenedNoCreat) && !h.dirty && h.pendingImage == nil && h.pendingFile == nil && h.pendingShadowGen == 0 {
+				if !h.releasing && !h.closed && !h.ambiguousRenameFence && h.buf == nil && (!h.isNew || h.reopenedNoCreat) && !h.dirty && h.pendingImage == nil && h.pendingFile == nil && h.pendingShadowGen == 0 {
 					clean = append(clean, cleanSnapTarget{
 						h:        h,
 						path:     h.path,
@@ -9628,10 +9667,10 @@ func (w *Writeback) openLiveUnlandedHandleWithWindow(ctx context.Context, op *fs
 		unlock = w.pathLocks.lock(op.Path)
 		w.regMu.Lock()
 		_, stillRegistered := w.liveByPath[op.Path][src]
-		w.regMu.Unlock()
 		src.mu.Lock()
-		if !stillRegistered || src.path != op.Path || !src.isLinkedActiveLocked() {
+		if !stillRegistered || src.path != op.Path || !src.isLinkedActiveLocked() || src.releasing {
 			src.mu.Unlock()
+			w.regMu.Unlock()
 			unlock()
 			if attempt == 0 {
 				continue
@@ -9641,6 +9680,7 @@ func (w *Writeback) openLiveUnlandedHandleWithWindow(ctx context.Context, op *fs
 		if src.landed || !src.isNew {
 			// Landed concurrently; let the normal open path serve the committed file.
 			src.mu.Unlock()
+			w.regMu.Unlock()
 			unlock()
 			return fs.Result{}, false, nil
 		}
@@ -9653,9 +9693,16 @@ func (w *Writeback) openLiveUnlandedHandleWithWindow(ctx context.Context, op *fs
 		if srcObjGen == 0 {
 			srcObjGen = w.nextObjGen.Add(1)
 			src.objGen = srcObjGen
+			oset := w.liveByObj[srcObjGen]
+			if oset == nil {
+				oset = make(map[*bufferingHandle]struct{})
+				w.liveByObj[srcObjGen] = oset
+			}
+			oset[src] = struct{}{}
 		}
 		srcOrigin = src.originProvenanceLocked()
 		src.mu.Unlock()
+		w.regMu.Unlock()
 		break
 	}
 
@@ -9713,7 +9760,7 @@ func (w *Writeback) openLiveUnlandedHandleWithWindow(ctx context.Context, op *fs
 		// (h.objGen) so only handles belonging to the truncated object discard
 		// pre-truncate bytes — even if a concurrent rename moves h/src and a
 		// new file replaces op.Path before coOpenLocks is acquired.
-		coUnlock := w.coOpenLocks.lock(objLockKey(h.objGen))
+		coUnlock := w.coOpenLocks.lock(objLockKey(srcObjGen))
 		w.notifyTestGate("openTrunc:coOpenLocked")
 		if err := h.ensureBuffer(ctx); err != nil {
 			coUnlock()
@@ -9726,12 +9773,12 @@ func (w *Writeback) openLiveUnlandedHandleWithWindow(ctx context.Context, op *fs
 		h.wgen++
 		h.mutSeq = w.nextMutSeq()
 		h.mu.Unlock()
-		w.rebaseSiblingsOnOpenTrunc(h.objGen, h)
+		w.rebaseSiblingsOnOpenTrunc(srcObjGen, h)
 		coUnlock()
 		if w.opts.Policy == PolicyWriteBack && w.wbCache != nil {
 			if _, serr := h.stageToWriteCache(ctx, stageFullDurable); serr == nil {
 				h.mu.Lock()
-				if !h.unlinked && !h.closed {
+				if h.isLinkedActiveLocked() {
 					h.stagedToCache = true
 				}
 				h.mu.Unlock()
@@ -9811,7 +9858,7 @@ func (w *Writeback) hasDirtySiblingTry(path string, exclude *bufferingHandle) bo
 			foundDirty = true
 			return false
 		}
-		dirty := sib.path == path && !sib.unlinked && !sib.closed && sib.dirty && sib.buf != nil
+		dirty := sib.path == path && sib.isLinkedActiveLocked() && sib.dirty && sib.buf != nil
 		sib.mu.Unlock()
 		if dirty {
 			foundDirty = true
@@ -9837,7 +9884,7 @@ func (w *Writeback) clearLinkedReaderPendingImages(path string) {
 	w.regMu.Unlock()
 	for _, h := range handles {
 		h.mu.Lock()
-		if h.path == path && !h.unlinked && h.flags&uint32(syscall.O_ACCMODE) == uint32(syscall.O_RDONLY) {
+		if h.path == path && !h.unlinked && !h.ambiguousRenameFence && h.flags&uint32(syscall.O_ACCMODE) == uint32(syscall.O_RDONLY) {
 			h.pendingImage = nil
 		}
 		h.mu.Unlock()
@@ -9876,7 +9923,7 @@ func (w *Writeback) bindOpenObjGen(effPath string, h *bufferingHandle) {
 		return
 	}
 	h.mu.Lock()
-	already := h.objGen != 0 || h.unlinked || h.ambiguousRenameFence
+	already := h.objGen != 0 || !h.isLinkedActiveLocked() || h.releasing
 	origin := h.originProvenanceLocked()
 	h.mu.Unlock()
 	if already {
@@ -9886,11 +9933,21 @@ func (w *Writeback) bindOpenObjGen(effPath string, h *bufferingHandle) {
 	if gen == 0 {
 		return
 	}
-	h.mu.Lock()
-	if h.objGen == 0 && !h.unlinked && !h.ambiguousRenameFence {
-		h.objGen = gen
+	w.regMu.Lock()
+	oset := w.liveByObj[gen]
+	if len(oset) > 0 {
+		_, stillTracked := w.liveByPath[effPath][h]
+		h.mu.Lock()
+		if !stillTracked && h.path != "" {
+			_, stillTracked = w.liveByPath[h.path][h]
+		}
+		if stillTracked && h.objGen == 0 && h.isLinkedActiveLocked() && !h.releasing {
+			h.objGen = gen
+			oset[h] = struct{}{}
+		}
+		h.mu.Unlock()
 	}
-	h.mu.Unlock()
+	w.regMu.Unlock()
 }
 
 func (w *Writeback) bindExistingOpenPostWindow(effPath string, h *bufferingHandle, attrOut *fs.Attr) {
@@ -9972,7 +10029,7 @@ func (w *Writeback) acknowledgeObjGenLanding(objGen uint64, rev int64, seq uint6
 	w.regMu.Unlock()
 	for _, sib := range siblings {
 		sib.mu.Lock()
-		if !sib.unlinked && !sib.closed && !sib.appendParticipant() {
+		if sib.isLinkedActiveLocked() && !sib.appendParticipant() {
 			sib.landed = true
 			sib.isNew = false
 			if rev > sib.baseRev {
@@ -10016,7 +10073,7 @@ func readFromSiblingHandle(ctx context.Context, sib *bufferingHandle, off int64,
 	}
 	sib.mu.Lock()
 	defer sib.mu.Unlock()
-	if sib.closed || sib.buf == nil {
+	if sib.closed || sib.ambiguousRenameFence || sib.buf == nil {
 		return 0, false, nil
 	}
 	total := sib.buf.Size()
@@ -10051,7 +10108,7 @@ func (w *Writeback) newestBufferedSiblingByObj(objGen uint64, skip *bufferingHan
 	var bestSize int64
 	for _, sib := range handles {
 		sib.mu.Lock()
-		if !sib.closed && sib.buf != nil && (sib.dirty || sib.isNew) {
+		if !sib.closed && !sib.ambiguousRenameFence && sib.buf != nil && (sib.dirty || sib.isNew) {
 			if best == nil || sib.mutSeq >= bestSeq {
 				best = sib
 				bestSeq = sib.mutSeq
@@ -10084,7 +10141,7 @@ func (w *Writeback) readDirtySiblingByObj(ctx context.Context, objGen uint64, sk
 	var bestSeq uint64
 	for _, sib := range handles {
 		sib.mu.Lock()
-		if !sib.closed && sib.dirty && sib.buf != nil {
+		if !sib.closed && !sib.ambiguousRenameFence && sib.dirty && sib.buf != nil {
 			if best == nil || sib.mutSeq >= bestSeq {
 				best = sib
 				bestSeq = sib.mutSeq
@@ -10322,7 +10379,7 @@ func (w *Writeback) propagateSiblingWriteByObj(objGen uint64, writer *bufferingH
 		var sf *os.File
 		var sq int64
 		sib.mu.Lock()
-		eligible := sib.objGen == objGen && !sib.unlinked && !sib.closed &&
+		eligible := sib.objGen == objGen && sib.isLinkedActiveLocked() &&
 			sib.extent == nil && sib.buf != nil && !sib.appendParticipant() &&
 			sib.flags&uint32(syscall.O_ACCMODE) != uint32(syscall.O_RDONLY)
 		if eligible {
@@ -10379,7 +10436,7 @@ func (w *Writeback) rebaseSiblingsOnOpenTrunc(objGen uint64, owner *bufferingHan
 		var sf *os.File
 		var sq int64
 		sib.mu.Lock()
-		if sib.objGen == objGen && !sib.unlinked && !sib.closed {
+		if sib.objGen == objGen && sib.isLinkedActiveLocked() {
 			sf, sq = sib.discardBufferTakeSnapshotLocked()
 			sib.baseLoaded = false
 			sib.dirty = false

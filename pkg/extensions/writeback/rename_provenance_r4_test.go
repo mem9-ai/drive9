@@ -798,3 +798,136 @@ func TestReadIdentifiedBoundedMissingResourceIDConsistentAndNo302Download(t *tes
 		t.Fatalf("expected 0 object-storage downloads when X-Dat9-Resource-ID is missing, got %d", got)
 	}
 }
+
+func TestBindOpenObjGenRegistersLiveByObjAndRetiresCleanly(t *testing.T) {
+	ctx := context.Background()
+	b := testbackend.NewBackend()
+	st := newRenameTestStack(t, b)
+
+	h1 := &bufferingHandle{
+		w:              st.w,
+		path:           "/co",
+		flags:          uint32(syscall.O_RDWR),
+		openResourceID: "res-co",
+		landed:         true,
+		objGen:         st.w.nextObjGen.Add(1),
+		buf:            writebuffer.NewWriteBuffer("/co", 0, 0),
+	}
+	h2 := &bufferingHandle{
+		w:              st.w,
+		path:           "/co",
+		flags:          uint32(syscall.O_RDWR),
+		openResourceID: "res-co",
+		landed:         true,
+		buf:            writebuffer.NewWriteBuffer("/co", 0, 0),
+	}
+	st.w.track(h1)
+	st.w.track(h2)
+	st.w.bindOpenObjGen("/co", h2)
+
+	if got := h2.currentObjGen(); got != h1.currentObjGen() || got == 0 {
+		t.Fatalf("bindOpenObjGen got objGen=%d, want %d", got, h1.currentObjGen())
+	}
+	objGen := h1.currentObjGen()
+	st.w.regMu.Lock()
+	_, inLiveByObj := st.w.liveByObj[objGen][h2]
+	st.w.regMu.Unlock()
+	if !inLiveByObj {
+		t.Fatal("bindOpenObjGen did not register h2 in w.liveByObj")
+	}
+
+	_, _ = h1.buf.Write(0, []byte("COOPEN"))
+	st.w.propagateSiblingWriteByObj(objGen, h1, 0, []byte("COOPEN"), 1)
+	if string(h2.buf.Bytes()) != "COOPEN" {
+		t.Fatalf("propagateSiblingWriteByObj missed h2: got %q", h2.buf.Bytes())
+	}
+
+	st.w.propagateSiblingDeferredMode(objGen, "/co", h1, 0o640, false)
+	if !h2.hasPendingMode {
+		t.Fatal("expected h2 pendingMode armed")
+	}
+	st.w.acknowledgeObjGenStageWithMode(objGen, 11, pendingGenCache, true, 0o640, 12, false, true, h1)
+	if h2.adoptedModePutGen != 11 {
+		t.Fatalf("acknowledgeObjGenStageWithMode missed h2: adoptedModePutGen=%d", h2.adoptedModePutGen)
+	}
+
+	st.w.recordObjLandedSeq(objGen, 77)
+	st.w.untrack(h1)
+	st.w.objLandedMu.Lock()
+	landedSeq := st.w.objLandedSeq[objGen]
+	st.w.objLandedMu.Unlock()
+	if landedSeq != 77 {
+		t.Fatalf("retiring h1 deleted objLandedSeq while h2 still held objGen: got %d", landedSeq)
+	}
+	st.w.untrack(h2)
+	_ = ctx
+}
+
+func TestAppendRefreshAndLivePendingModeIgnoreFencedAndForeignIncarnations(t *testing.T) {
+	ctx := context.Background()
+	b := testbackend.NewBackend()
+	b.Seed("/ap", []byte("NEW_REMOTE"))
+	st := newRenameTestStack(t, b)
+
+	oldFenced := &bufferingHandle{
+		w:                    st.w,
+		path:                 "/ap",
+		flags:                uint32(syscall.O_RDWR | syscall.O_APPEND),
+		openResourceID:       "res-old-fenced",
+		dirty:                true,
+		visTrunc:             true,
+		mutSeq:               99,
+		ambiguousRenameFence: true,
+		pendingMode:          0o600,
+		hasPendingMode:       true,
+		buf:                  writebuffer.NewWriteBuffer("/ap", 0, 0),
+	}
+	_, _ = oldFenced.buf.Write(0, []byte("FENCED_PREFIX_"))
+
+	oldForeign := &bufferingHandle{
+		w:              st.w,
+		path:           "/ap",
+		flags:          uint32(syscall.O_RDWR | syscall.O_APPEND),
+		openResourceID: "res-foreign",
+		dirty:          true,
+		visTrunc:       true,
+		mutSeq:         100,
+		pendingMode:    0o611,
+		hasPendingMode: true,
+		buf:            writebuffer.NewWriteBuffer("/ap", 0, 0),
+	}
+	_, _ = oldForeign.buf.Write(0, []byte("FOREIGN_PREFIX_"))
+
+	appH := &bufferingHandle{
+		w:              st.w,
+		path:           "/ap",
+		flags:          uint32(syscall.O_WRONLY | syscall.O_APPEND),
+		openResourceID: "res-current",
+		landed:         true,
+		buf:            writebuffer.NewWriteBuffer("/ap", 0, 0),
+	}
+	for _, h := range []*bufferingHandle{oldFenced, oldForeign, appH} {
+		st.w.track(h)
+	}
+	defer func() {
+		for _, h := range []*bufferingHandle{oldFenced, oldForeign, appH} {
+			st.w.untrack(h)
+		}
+	}()
+
+	if got := st.w.newestLiveAppendImage(appH, nil); got != nil {
+		t.Fatalf("newestLiveAppendImage adopted fenced/foreign bytes: %q", got)
+	}
+	if img, ok := st.w.newerVisibleTruncateImage(appH, 1); ok || img != nil {
+		t.Fatalf("newerVisibleTruncateImage adopted fenced/foreign truncate: ok=%v img=%q", ok, img)
+	}
+	if _, _, err := st.w.fenceCheckUnmaterializableAppend(ctx, appH, 999, false, 1); err != nil {
+		t.Fatalf("fenceCheckUnmaterializableAppend blocked on fenced/foreign sibling: %v", err)
+	}
+	if gotMode := st.w.currentModeOfForHandle(ctx, "/ap", appH); gotMode&0o777 == 0o600 || gotMode&0o777 == 0o611 {
+		t.Fatalf("currentModeOfForHandle leaked fenced/foreign pendingMode: %04o", gotMode)
+	}
+	if oldFenced.IsRemoteNamespaceReadable() {
+		t.Fatal("fenced handle must not report IsRemoteNamespaceReadable")
+	}
+}

@@ -52,6 +52,16 @@ func (h *bufferingHandle) isLinkedActiveLocked() bool {
 	return !h.unlinked && !h.closed && !h.ambiguousRenameFence
 }
 
+func (h *bufferingHandle) currentObjGen() uint64 {
+	if h == nil {
+		return 0
+	}
+	h.mu.Lock()
+	gen := h.objGen
+	h.mu.Unlock()
+	return gen
+}
+
 func (h *bufferingHandle) isUnlandedNewLocked() bool {
 	return (h.isNew || (h.lazyBirthGen > 0 && h.baseRev == 0 && h.openResourceID == "")) && !h.landed
 }

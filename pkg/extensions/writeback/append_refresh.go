@@ -17,6 +17,7 @@ import (
 	"syscall"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/writebuffer"
 )
 
@@ -32,15 +33,40 @@ func (h *bufferingHandle) appendParticipant() bool {
 	return h.flags&uint32(syscall.O_APPEND) != 0 || h.appendSnapshot
 }
 
+func (h *bufferingHandle) snapshotAppendIdentity() (path string, objGen uint64, origin staging.OriginProvenance, hasOrigin bool) {
+	h.mu.Lock()
+	path = h.path
+	objGen = h.objGen
+	origin = h.originProvenanceLocked()
+	h.mu.Unlock()
+	return path, objGen, origin, !isUnstampedOrigin(origin)
+}
+
+func appendSiblingEligibleLocked(sib *bufferingHandle, hPath string, hObjGen uint64, hOrigin staging.OriginProvenance, hasHOrigin bool) bool {
+	if !sib.isLinkedActiveLocked() {
+		return false
+	}
+	if sib.path != hPath {
+		return true
+	}
+	if hObjGen != 0 && sib.objGen != 0 && hObjGen != sib.objGen {
+		return false
+	}
+	return !hasHOrigin || sib.compatibleOriginLocked(hOrigin, 0)
+}
+
 // appendCandidatePaths lists the paths whose newest state this handle's
 // appends must compose onto: its own path plus every still-linked alias
 // of the same inode (hardlinks share one file).
-func (w *Writeback) appendCandidatePaths(h *bufferingHandle) []string {
-	paths := []string{h.path}
+func (w *Writeback) appendCandidatePaths(hPath string) []string {
+	if hPath == "" {
+		return nil
+	}
+	paths := []string{hPath}
 	if w.inodes == nil {
 		return paths
 	}
-	ino, ok := w.inodes.Ino(h.path)
+	ino, ok := w.inodes.Ino(hPath)
 	if !ok || ino == 0 {
 		return paths
 	}
@@ -49,7 +75,7 @@ func (w *Writeback) appendCandidatePaths(h *bufferingHandle) []string {
 		return paths
 	}
 	for _, alias := range aliaser.Aliases(ino) {
-		if alias != h.path && alias != "" {
+		if alias != hPath && alias != "" {
 			paths = append(paths, alias)
 		}
 	}
@@ -61,8 +87,9 @@ func (w *Writeback) appendCandidatePaths(h *bufferingHandle) []string {
 // descriptor), or nil when no sibling carries state newer than mine.
 // The comparison is the append-prefix rule over materialized images.
 func (w *Writeback) newestLiveAppendImage(h *bufferingHandle, mine []byte) []byte {
+	hPath, hObjGen, hOrigin, hasHOrigin := h.snapshotAppendIdentity()
 	candidates := make(map[string]struct{})
-	for _, path := range w.appendCandidatePaths(h) {
+	for _, path := range w.appendCandidatePaths(hPath) {
 		candidates[path] = struct{}{}
 	}
 	var best []byte
@@ -74,7 +101,8 @@ func (w *Writeback) newestLiveAppendImage(h *bufferingHandle, mine []byte) []byt
 			return true
 		}
 		sib.mu.Lock()
-		eligible := !sib.unlinked && sib.buf != nil && sib.buf.Size() > 0 && sib.buf.CanMaterializeFull()
+		eligible := appendSiblingEligibleLocked(sib, hPath, hObjGen, hOrigin, hasHOrigin) &&
+			sib.buf != nil && sib.buf.Size() > 0 && sib.buf.CanMaterializeFull()
 		var img []byte
 		if eligible {
 			img = append([]byte(nil), sib.buf.Bytes()...)
@@ -141,7 +169,8 @@ func (w *Writeback) landedAppendImage(ctx context.Context, path string, baseRev 
 // advances surface at the upload CAS and are resolved by the refresh
 // there.
 func (w *Writeback) landedAdvanced(ctx context.Context, h *bufferingHandle, baseRev int64) (string, int64, bool) {
-	for _, path := range w.appendCandidatePaths(h) {
+	hPath, _, _, _ := h.snapshotAppendIdentity()
+	for _, path := range w.appendCandidatePaths(hPath) {
 		if attr, ok := w.landedAttr(path); ok && attr.Rev > baseRev {
 			return path, attr.Rev, true
 		}
@@ -157,7 +186,7 @@ func (w *Writeback) landedAdvanced(ctx context.Context, h *bufferingHandle, base
 // rejects further composition (diverged images: v1's retain-and-reject).
 func (w *Writeback) refreshAppendBase(ctx context.Context, h *bufferingHandle) ([]byte, int64, error) {
 	h.mu.Lock()
-	if h.unlinked || h.buf == nil {
+	if h.unlinked || h.ambiguousRenameFence || h.buf == nil {
 		h.mu.Unlock()
 		return nil, 0, nil
 	}
@@ -224,15 +253,16 @@ func (w *Writeback) refreshAppendBase(ctx context.Context, h *bufferingHandle) (
 // truncates shrink images, so the append prefix rule cannot order them —
 // the mutation epoch does.
 func (w *Writeback) newerVisibleTruncateImage(h *bufferingHandle, ownSeq uint64) ([]byte, bool) {
-	_, hpath := w.identityOf(h)
-	for _, cand := range w.inodeHandles(0, hpath) {
+	hPath, hObjGen, hOrigin, hasHOrigin := h.snapshotAppendIdentity()
+	for _, cand := range w.inodeHandles(0, hPath) {
 		if cand == h {
 			continue
 		}
 		if !cand.mu.TryLock() {
 			continue
 		}
-		ok := cand.visTrunc && cand.dirty && cand.buf != nil && !cand.unlinked &&
+		ok := appendSiblingEligibleLocked(cand, hPath, hObjGen, hOrigin, hasHOrigin) &&
+			cand.visTrunc && cand.dirty && cand.buf != nil &&
 			cand.mutSeq > ownSeq && cand.buf.CanMaterializeFull()
 		var img []byte
 		if ok {
@@ -255,7 +285,7 @@ func (w *Writeback) newerVisibleTruncateImage(h *bufferingHandle, ownSeq uint64)
 // fence).
 func (w *Writeback) fenceRefreshAppendBase(ctx context.Context, h *bufferingHandle) ([]byte, int64, error) {
 	h.mu.Lock()
-	if h.unlinked || h.buf == nil {
+	if h.unlinked || h.ambiguousRenameFence || h.buf == nil {
 		h.mu.Unlock()
 		return nil, 0, nil
 	}
@@ -295,7 +325,9 @@ func (w *Writeback) fenceRefreshAppendBase(ctx context.Context, h *bufferingHand
 		}
 	}
 	newestRev := int64(0)
-	for _, path := range w.appendCandidatePaths(h) {
+	hPath, _, _, _ := h.snapshotAppendIdentity()
+	candPaths := w.appendCandidatePaths(hPath)
+	for _, path := range candPaths {
 		if attr, ok := w.landedAttr(path); ok && attr.Rev > baseRev {
 			data, lrev, ok := w.landedAppendImage(ctx, path, baseRev)
 			if ok {
@@ -314,7 +346,7 @@ func (w *Writeback) fenceRefreshAppendBase(ctx context.Context, h *bufferingHand
 	// table, and the staging's own base refresh would otherwise adopt its
 	// revision silently.
 	if w.opts.Client != nil {
-		for _, path := range w.appendCandidatePaths(h) {
+		for _, path := range candPaths {
 			st, err := w.opts.Client.StatCtx(ctx, w.remotePath(path))
 			if err != nil || st == nil || st.IsDir {
 				continue
@@ -353,7 +385,8 @@ func (w *Writeback) fenceCheckUnmaterializableAppend(ctx context.Context, h *buf
 	if ownTrunc {
 		return nil, 0, nil
 	}
-	candPaths := w.appendCandidatePaths(h)
+	hPath, hObjGen, hOrigin, hasHOrigin := h.snapshotAppendIdentity()
+	candPaths := w.appendCandidatePaths(hPath)
 	candidates := make(map[string]struct{}, len(candPaths))
 	for _, p := range candPaths {
 		candidates[p] = struct{}{}
@@ -366,7 +399,8 @@ func (w *Writeback) fenceCheckUnmaterializableAppend(ctx context.Context, h *buf
 		}
 		sib.mu.Lock()
 		_, relevant := candidates[sib.path]
-		advanced := relevant && !sib.unlinked && !sib.closed && sib.buf != nil && sib.dirty && sib.mutSeq > ownSeq
+		advanced := relevant && appendSiblingEligibleLocked(sib, hPath, hObjGen, hOrigin, hasHOrigin) &&
+			sib.buf != nil && sib.dirty && sib.mutSeq > ownSeq
 		sib.mu.Unlock()
 		if advanced {
 			sibAdvanced = true
