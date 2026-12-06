@@ -8,7 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+)
+
+const (
+	maxBatchResponseBytes  = maxFrameBytes
+	batchItemHeadroomBytes = 6 * 1024 * 1024
 )
 
 type readLineResult struct {
@@ -17,11 +23,12 @@ type readLineResult struct {
 }
 
 // Serve reads newline-delimited JSON-RPC 2.0 messages from r and writes
-// responses to w until EOF or ctx cancellation. Blocking reads are performed
-// in a helper goroutine so ctx cancellation interrupts an idle stdio loop.
+// responses to w until EOF or ctx cancellation. Requests execute in strict FIFO
+// order while the control loop remains responsive to ctx cancellation (even
+// during a blocked stdout write) and notifications/cancelled frames.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	br := bufio.NewReaderSize(r, 64*1024)
-	lineCh := make(chan readLineResult, 1)
+	lineCh := make(chan readLineResult, 4)
 	go func() {
 		defer close(lineCh)
 		for {
@@ -37,40 +44,164 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		}
 	}()
 
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case item, ok := <-lineCh:
-			if !ok {
-				return nil
-			}
+	var (
+		queue      []readLineResult
+		inputEOF   bool
+		activeDone chan error
+	)
+
+	startNext := func() {
+		for activeDone == nil && len(queue) > 0 {
+			item := queue[0]
+			queue = queue[1:]
+
 			if item.err != nil {
 				if errors.Is(item.err, io.EOF) {
+					inputEOF = true
 					if len(bytes.TrimSpace(item.line)) == 0 {
-						return nil
+						continue
 					}
-					if writeErr := s.handleLine(ctx, item.line, w); writeErr != nil {
-						return writeErr
-					}
-					return nil
+					ch := make(chan error, 1)
+					activeDone = ch
+					go func(ln []byte) {
+						ch <- s.handleLine(ctx, ln, w)
+					}(item.line)
+					return
 				}
 				if errors.Is(item.err, errFrameTooLarge) {
-					resp := errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, item.err.Error())
-					if writeErr := s.writePayload(w, resp); writeErr != nil {
-						return writeErr
-					}
-					continue
+					ch := make(chan error, 1)
+					activeDone = ch
+					go func(msg string) {
+						ch <- s.writePayload(w, errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, msg))
+					}(item.err.Error())
+					return
 				}
-				return item.err
+				ch := make(chan error, 1)
+				ch <- item.err
+				activeDone = ch
+				return
 			}
+
 			if len(bytes.TrimSpace(item.line)) == 0 {
 				continue
 			}
-			if err := s.handleLine(ctx, item.line, w); err != nil {
+			ch := make(chan error, 1)
+			activeDone = ch
+			go func(ln []byte) {
+				ch <- s.handleLine(ctx, ln, w)
+			}(item.line)
+			return
+		}
+	}
+
+	for {
+		startNext()
+		if activeDone == nil && inputEOF && len(queue) == 0 {
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+
+		case err := <-activeDone:
+			activeDone = nil
+			if err != nil {
 				return err
 			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+
+		case item, ok := <-lineCh:
+			if !ok {
+				lineCh = nil
+				inputEOF = true
+				continue
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if item.err == nil {
+				if targetID, isCancel := parseCancelNotificationLine(item.line); isCancel {
+					s.cancelInflight(targetID)
+					continue
+				}
+			}
+			queue = append(queue, item)
 		}
+	}
+}
+
+func parseCancelNotificationLine(line []byte) (json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return nil, false
+	}
+	var env rawRequestEnvelope
+	if json.Unmarshal(trimmed, &env) != nil || len(bytes.TrimSpace(env.ID)) != 0 {
+		return nil, false
+	}
+	var ver, method string
+	if json.Unmarshal(env.JSONRPC, &ver) != nil || ver != JSONRPCVersion {
+		return nil, false
+	}
+	if json.Unmarshal(env.Method, &method) != nil || method != "notifications/cancelled" {
+		return nil, false
+	}
+	var params CancelledParams
+	if len(env.Params) == 0 || json.Unmarshal(env.Params, &params) != nil {
+		return nil, true
+	}
+	return params.RequestID, true
+}
+
+func canonicalIDKey(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if !isValidRequestID(trimmed) {
+		return "", false
+	}
+	var str string
+	if json.Unmarshal(trimmed, &str) == nil {
+		return "s:" + str, true
+	}
+	n, err := strconv.ParseInt(string(trimmed), 10, 64)
+	if err != nil {
+		return "n:" + string(trimmed), true
+	}
+	return "n:" + strconv.FormatInt(n, 10), true
+}
+
+func (s *Server) registerInflight(rawID json.RawMessage, cancel context.CancelFunc) string {
+	key, ok := canonicalIDKey(rawID)
+	if !ok {
+		return ""
+	}
+	s.inflightMu.Lock()
+	s.inflight[key] = cancel
+	s.inflightMu.Unlock()
+	return key
+}
+
+func (s *Server) unregisterInflight(key string) {
+	if key == "" {
+		return
+	}
+	s.inflightMu.Lock()
+	delete(s.inflight, key)
+	s.inflightMu.Unlock()
+}
+
+func (s *Server) cancelInflight(rawID json.RawMessage) {
+	key, ok := canonicalIDKey(rawID)
+	if !ok {
+		return
+	}
+	s.inflightMu.Lock()
+	cancel := s.inflight[key]
+	s.inflightMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -121,16 +252,55 @@ func (s *Server) handleBatch(ctx context.Context, raw []byte, w io.Writer) error
 	if len(items) == 0 {
 		return s.writePayload(w, errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "empty JSON-RPC batch"))
 	}
-	resps := make([]*Response, 0, len(items))
-	for _, item := range items {
-		if resp := s.handleSingleRaw(ctx, item); resp != nil {
-			resps = append(resps, resp)
+
+	encodedResps := make([]json.RawMessage, 0, len(items))
+	usedBytes := 2 // '[' and ']'
+	for i, item := range items {
+		var resp *Response
+		if i > 0 && usedBytes > maxBatchResponseBytes-batchItemHeadroomBytes {
+			resp = rejectBatchItemOverBudget(item)
+		} else {
+			resp = s.handleSingleRaw(ctx, item)
 		}
+		if resp == nil {
+			continue
+		}
+		b, err := json.Marshal(resp)
+		if err != nil {
+			return fmt.Errorf("marshal batch response item: %w", err)
+		}
+		usedBytes += len(b) + 1
+		encodedResps = append(encodedResps, json.RawMessage(b))
 	}
-	if len(resps) == 0 {
+	if len(encodedResps) == 0 {
 		return nil
 	}
-	return s.writePayload(w, resps)
+	return s.writePayload(w, encodedResps)
+}
+
+func rejectBatchItemOverBudget(raw []byte) *Response {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "batch response size budget exceeded")
+	}
+	var env rawRequestEnvelope
+	if json.Unmarshal(trimmed, &env) != nil {
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "batch response size budget exceeded")
+	}
+	rawID := bytes.TrimSpace(env.ID)
+	if len(rawID) == 0 {
+		// Notification: produce no response and execute no side effects.
+		var ver, method string
+		if json.Unmarshal(env.JSONRPC, &ver) == nil && ver == JSONRPCVersion &&
+			json.Unmarshal(env.Method, &method) == nil && strings.TrimSpace(method) != "" {
+			return nil
+		}
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "batch response size budget exceeded")
+	}
+	if !isValidRequestID(rawID) {
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "request id must be a string or number")
+	}
+	return errorResponse(rawID, ErrCodeInvalidRequest, "batch response size budget exceeded")
 }
 
 type rawRequestEnvelope struct {
@@ -157,7 +327,7 @@ func (s *Server) handleSingleRaw(ctx context.Context, raw []byte) *Response {
 	rawID := bytes.TrimSpace(env.ID)
 	hasID := len(rawID) > 0
 	if hasID && !isValidRequestID(rawID) {
-		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "request id must be a string or number")
+		return errorResponse(json.RawMessage("null"), ErrCodeInvalidRequest, "request id must be a string or integer")
 	}
 	respID := json.RawMessage("null")
 	if hasID {
@@ -179,11 +349,21 @@ func (s *Server) handleSingleRaw(ctx context.Context, raw []byte) *Response {
 		Method:  method,
 		Params:  env.Params,
 	}
-	return s.dispatch(ctx, &req, !hasID)
+	if !hasID {
+		return s.dispatch(ctx, &req, true)
+	}
+
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	key := s.registerInflight(rawID, reqCancel)
+	defer func() {
+		s.unregisterInflight(key)
+		reqCancel()
+	}()
+	return s.dispatch(reqCtx, &req, false)
 }
 
-// isValidRequestID enforces MCP / JSON-RPC 2.0 request ID rules: string or
-// number only (rejecting null, booleans, arrays, and objects).
+// isValidRequestID enforces MCP request ID rules: string or integer only
+// (rejecting null, booleans, fractional/exponent floats, arrays, and objects).
 func isValidRequestID(raw []byte) bool {
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return false
@@ -196,9 +376,11 @@ func isValidRequestID(raw []byte) bool {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err := dec.Decode(&n); err == nil {
-		// Ensure the entire raw value is a valid JSON number, not a bool/object.
-		if raw[0] == '-' || (raw[0] >= '0' && raw[0] <= '9') {
-			return true
+		ns := string(n)
+		if (raw[0] == '-' || (raw[0] >= '0' && raw[0] <= '9')) && !strings.ContainsAny(ns, ".eE") {
+			if _, parseErr := strconv.ParseInt(ns, 10, 64); parseErr == nil {
+				return true
+			}
 		}
 	}
 	return false

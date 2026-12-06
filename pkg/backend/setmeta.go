@@ -28,8 +28,10 @@ var ErrSetMetadataOnDirectory = errors.New("cannot set file metadata on a direct
 // Description leaves the description unchanged; a non-nil pointer sets it
 // (empty string clears).
 type FileMetadataUpdate struct {
-	Tags        map[string]string
-	Description *string
+	Tags               map[string]string
+	Description        *string
+	ExpectedRevision   int64
+	ExpectedResourceID string
 }
 
 // SetFileMetadataCtx updates tags and/or description of an existing file
@@ -78,9 +80,15 @@ func (b *Dat9Backend) SetFileMetadataCtx(ctx context.Context, path string, upd F
 		if liveID != fileID {
 			return datastore.ErrRevisionConflict
 		}
+		if upd.ExpectedResourceID != "" && liveID != upd.ExpectedResourceID {
+			return datastore.ErrRevisionConflict
+		}
 		rev, err := b.store.LockConfirmedFileRevisionTx(tx, fileID)
 		if err != nil {
 			return err
+		}
+		if upd.ExpectedRevision > 0 && rev != upd.ExpectedRevision {
+			return datastore.ErrRevisionConflict
 		}
 		revision = rev
 		if upd.Tags != nil {

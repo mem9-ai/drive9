@@ -35,6 +35,7 @@ type mcpOptions struct {
 	ContextName  string
 	ContextSet   bool
 	RootPrefix   string
+	RootSet      bool
 	ReadOnly     bool
 	MaxReadBytes int64
 	ShowHelp     bool
@@ -54,26 +55,44 @@ func parseMCPArgs(args []string) (mcpOptions, error) {
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("--context requires argument")
 			}
+			next := args[i+1]
+			if next == "" {
+				return opts, fmt.Errorf("--context requires a non-empty context name")
+			}
+			if strings.HasPrefix(next, "-") {
+				return opts, fmt.Errorf("--context requires a context name, got option %q", next)
+			}
 			i++
-			opts.ContextName = args[i]
+			opts.ContextName = next
 			opts.ContextSet = true
-			if strings.TrimSpace(opts.ContextName) == "" {
-				return opts, fmt.Errorf("--context requires a non-empty context name")
-			}
 		case strings.HasPrefix(arg, "--context="):
-			opts.ContextName = strings.TrimPrefix(arg, "--context=")
-			opts.ContextSet = true
-			if strings.TrimSpace(opts.ContextName) == "" {
+			val := strings.TrimPrefix(arg, "--context=")
+			if val == "" {
 				return opts, fmt.Errorf("--context requires a non-empty context name")
 			}
+			opts.ContextName = val
+			opts.ContextSet = true
 		case arg == "--root":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("--root requires argument")
 			}
+			next := args[i+1]
+			if strings.TrimSpace(next) == "" {
+				return opts, fmt.Errorf("--root requires a non-empty directory path")
+			}
+			if strings.HasPrefix(next, "-") {
+				return opts, fmt.Errorf("--root requires a directory path, got option %q", next)
+			}
 			i++
-			opts.RootPrefix = args[i]
+			opts.RootPrefix = next
+			opts.RootSet = true
 		case strings.HasPrefix(arg, "--root="):
-			opts.RootPrefix = strings.TrimPrefix(arg, "--root=")
+			val := strings.TrimPrefix(arg, "--root=")
+			if strings.TrimSpace(val) == "" {
+				return opts, fmt.Errorf("--root requires a non-empty directory path")
+			}
+			opts.RootPrefix = val
+			opts.RootSet = true
 		case arg == "--max-read-bytes":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("--max-read-bytes requires argument")
@@ -114,8 +133,8 @@ func validateMCPServerURL(raw string) error {
 }
 
 func resolveMCPClient(contextName string, contextSet bool) (*client.Client, error) {
-	if contextSet || strings.TrimSpace(contextName) != "" {
-		if strings.TrimSpace(contextName) == "" {
+	if contextSet || contextName != "" {
+		if contextName == "" {
 			return nil, fmt.Errorf("--context requires a non-empty context name")
 		}
 		c, err := newFSClientForContext(contextName)
@@ -136,7 +155,7 @@ func resolveMCPClient(contextName string, contextSet bool) (*client.Client, erro
 		if err := validateMCPServerURL(r.Server); err != nil {
 			return nil, err
 		}
-		return client.New(r.Server, r.APIKey), nil
+		return newPacingClient(r.Server, r.APIKey), nil
 	case CredentialDelegated:
 		return nil, fmt.Errorf("mcp requires an owner or fs_scoped context (delegated vault tokens are not supported)")
 	default:

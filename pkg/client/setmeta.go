@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 
 	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
@@ -14,9 +15,14 @@ import (
 // Tags map leaves the tag set unchanged; a non-nil map (including an empty
 // one) replaces the user-owned tag set. A nil Description leaves the
 // description unchanged; a non-nil pointer sets it (empty string clears).
+// Optional ExpectedRevision (> 0) and ExpectedResourceID bind the metadata
+// update to a specific object version/identity so concurrent overwrites or
+// delete+recreate replacements are never clobbered.
 type SetMetadataOptions struct {
-	Tags        map[string]string
-	Description *string
+	Tags               map[string]string
+	Description        *string
+	ExpectedRevision   int64
+	ExpectedResourceID string
 }
 
 // setMetadataRequest is the wire body for POST /v1/fs/{path}?setmeta=1.
@@ -58,6 +64,12 @@ func (c *Client) SetMetadataCtx(ctx context.Context, path string, opts SetMetada
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if opts.ExpectedRevision > 0 {
+		req.Header.Set("X-Dat9-Expected-Revision", strconv.FormatInt(opts.ExpectedRevision, 10))
+	}
+	if opts.ExpectedResourceID != "" {
+		req.Header.Set("X-Dat9-Expected-Resource", opts.ExpectedResourceID)
+	}
 	resp, err := c.do(req)
 	if err != nil {
 		return err

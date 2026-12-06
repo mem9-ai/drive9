@@ -28,6 +28,11 @@ const (
 
 	defaultGrepLimit = 20
 	maxGrepLimit     = 100
+
+	// DefaultMaxListEntries bounds a single drive9_ls response so large
+	// directories cannot exhaust host or server memory.
+	DefaultMaxListEntries = 1000
+	maxListResponseBytes  = 8 * 1024 * 1024
 )
 
 // Config configures a drive9 MCP server instance.
@@ -47,7 +52,9 @@ type Server struct {
 	maxReadBytes  int64
 	serverVersion string
 
-	mu sync.Mutex
+	mu         sync.Mutex
+	inflightMu sync.Mutex
+	inflight   map[string]context.CancelFunc
 }
 
 // NewWithConfig validates cfg and returns an initialized MCP Server.
@@ -84,6 +91,7 @@ func NewWithConfig(cfg Config) (*Server, error) {
 		readOnly:      cfg.ReadOnly,
 		maxReadBytes:  maxRead,
 		serverVersion: ver,
+		inflight:      make(map[string]context.CancelFunc),
 	}, nil
 }
 
@@ -122,7 +130,14 @@ func (s *Server) dispatch(ctx context.Context, req *Request, isNotification bool
 			Instructions: instructions,
 		})
 
-	case "notifications/initialized", "notifications/cancelled":
+	case "notifications/initialized":
+		return nil
+
+	case "notifications/cancelled":
+		var params CancelledParams
+		if len(req.Params) > 0 && json.Unmarshal(req.Params, &params) == nil {
+			s.cancelInflight(params.RequestID)
+		}
 		return nil
 
 	case "ping":

@@ -64,7 +64,18 @@ func (s *Server) handleSetMeta(w http.ResponseWriter, r *http.Request, path stri
 		errJSON(w, http.StatusBadRequest, fmt.Sprintf("description exceeds %d characters", backend.MaxDescriptionLen))
 		return
 	}
-	revision, err := b.SetFileMetadataCtx(r.Context(), path, backend.FileMetadataUpdate{Tags: req.Tags, Description: req.Description})
+	expectedRev, revErr := parseExpectedRevisionHeader(r.Header.Get("X-Dat9-Expected-Revision"))
+	if revErr != nil {
+		errJSON(w, http.StatusBadRequest, "invalid X-Dat9-Expected-Revision header")
+		return
+	}
+	expectedResource := r.Header.Get("X-Dat9-Expected-Resource")
+	revision, err := b.SetFileMetadataCtx(r.Context(), path, backend.FileMetadataUpdate{
+		Tags:               req.Tags,
+		Description:        req.Description,
+		ExpectedRevision:   expectedRev,
+		ExpectedResourceID: expectedResource,
+	})
 	if err != nil {
 		if errors.Is(err, datastore.ErrNotFound) {
 			errJSON(w, http.StatusNotFound, "not found")

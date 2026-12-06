@@ -2768,7 +2768,7 @@ func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request, path string
 	if timingEnabled {
 		backendWriteStart = time.Now()
 	}
-	_, committedRevision, err := b.WriteCtxIfRevisionWithTagsResult(r.Context(), path, data, 0, filesystem.WriteFlagCreate|filesystem.WriteFlagTruncate, expectedRevision, writeTags, description)
+	_, committedRevision, committedResourceID, err := b.WriteCtxIfRevisionWithTagsIdentityResult(r.Context(), path, data, 0, filesystem.WriteFlagCreate|filesystem.WriteFlagTruncate, expectedRevision, writeTags, description)
 	if timingEnabled {
 		backendWriteDuration = time.Since(backendWriteStart)
 	}
@@ -2811,7 +2811,11 @@ func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request, path string
 		responseStart = time.Now()
 	}
 	s.publishEvent(r, path, "write")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "revision": committedRevision})
+	respPayload := map[string]interface{}{"status": "ok", "revision": committedRevision}
+	if committedResourceID != "" {
+		respPayload["resource_id"] = committedResourceID
+	}
+	_ = json.NewEncoder(w).Encode(respPayload)
 	if timingEnabled {
 		responseDuration = time.Since(responseStart)
 		logServerWriteTiming(r.Context(), path, len(data), expectedRevision, committedRevision, "ok", bodyReadDuration, backendWriteDuration, responseDuration, time.Since(timingStart), nil)

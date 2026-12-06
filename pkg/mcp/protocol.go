@@ -53,6 +53,12 @@ type InitializeParams struct {
 	ProtocolVersion string `json:"protocolVersion"`
 }
 
+// CancelledParams matches MCP notifications/cancelled params.
+type CancelledParams struct {
+	RequestID json.RawMessage `json:"requestId"`
+	Reason    string          `json:"reason,omitempty"`
+}
+
 // InitializeResult matches MCP initialize response result.
 type InitializeResult struct {
 	ProtocolVersion string             `json:"protocolVersion"`

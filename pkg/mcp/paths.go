@@ -1,8 +1,10 @@
 package mcp
 
 import (
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"unicode/utf8"
@@ -10,6 +12,10 @@ import (
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/pathutil"
 )
+
+type endpointProvider interface {
+	backendEndpoints() []string
+}
 
 func (s *Server) resolveScopedFilePath(raw string) (string, error) {
 	resolved, err := s.resolveScopedPath(raw, false, false)
@@ -112,8 +118,9 @@ func normalizePath(raw string, isDir bool) (string, error) {
 	return pathutil.Canonicalize(raw)
 }
 
-// formatBackendError builds a tool error message with *url.Error origin/URL
-// stripped and any configured --root prefix redacted from path-bearing errors.
+// formatBackendError builds a tool error message with *url.Error / *net.OpError /
+// *net.DNSError addresses and configured backend endpoints stripped, and any
+// configured --root prefix redacted from path-bearing errors.
 func (s *Server) formatBackendError(action string, err error) CallToolResult {
 	return toolErrorResult(fmt.Sprintf("%s: %s", action, s.sanitizeBackendError(err)))
 }
@@ -122,24 +129,95 @@ func (s *Server) sanitizeBackendError(err error) string {
 	if err == nil {
 		return ""
 	}
-	msg := unwrapURLErrorText(err)
+	msg := unwrapTransportErrorText(err)
+	msg = redactInlineHTTPURLs(msg)
+	if ep, ok := s.backend.(endpointProvider); ok {
+		for _, tok := range ep.backendEndpoints() {
+			if tok != "" {
+				msg = strings.ReplaceAll(msg, tok, "[redacted]")
+			}
+		}
+	}
 	return s.redactRootPrefix(msg)
 }
 
-func unwrapURLErrorText(err error) string {
+func unwrapTransportErrorText(err error) string {
 	if err == nil {
 		return ""
 	}
-	msg := err.Error()
+
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		inner := "transport error"
 		if urlErr.Err != nil {
-			inner = unwrapURLErrorText(urlErr.Err)
+			inner = unwrapTransportErrorText(urlErr.Err)
 		}
-		msg = strings.ReplaceAll(msg, urlErr.Error(), inner)
+		if err == urlErr {
+			return inner
+		}
+		// Safely format outer wrapper without panicking if an inner HostnameError has nil Certificate.
+		var hostCheck x509.HostnameError
+		if errors.As(urlErr.Err, &hostCheck) && hostCheck.Certificate == nil {
+			return inner
+		}
+		return strings.ReplaceAll(err.Error(), urlErr.Error(), inner)
+	}
+
+	var hostErr x509.HostnameError
+	if errors.As(err, &hostErr) {
+		if hostErr.Certificate == nil {
+			return "tls certificate hostname mismatch"
+		}
+		return strings.ReplaceAll(err.Error(), hostErr.Error(), "tls certificate hostname mismatch")
+	}
+
+	msg := err.Error()
+
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		inner := opErr.Op + " failed"
+		if opErr.Err != nil {
+			inner = unwrapTransportErrorText(opErr.Err)
+		}
+		return strings.ReplaceAll(msg, opErr.Error(), inner)
+	}
+
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		cause := strings.TrimSpace(dnsErr.Err)
+		if cause == "" {
+			cause = "lookup failed"
+		}
+		return strings.ReplaceAll(msg, dnsErr.Error(), "dns lookup: "+cause)
+	}
+
+	return msg
+}
+
+func redactInlineHTTPURLs(msg string) string {
+	for _, scheme := range []string{"https://", "http://"} {
+		for {
+			idx := strings.Index(msg, scheme)
+			if idx < 0 {
+				break
+			}
+			end := idx + len(scheme)
+			for end < len(msg) && !isURLStopByte(msg[end]) {
+				end++
+			}
+			msg = msg[:idx] + "[redacted-url]" + msg[end:]
+		}
 	}
 	return msg
+}
+
+func isURLStopByte(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r', '"', '\'', ')', ']', '}', ',', ';':
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) redactRootPrefix(msg string) string {
@@ -213,15 +291,23 @@ func isPathRightBoundary(c byte) bool {
 }
 
 // trimIncompleteUTF8Tail removes ONLY a genuinely valid partial UTF-8 rune
-// sequence at the tail of a byte-truncated buffer. Invalid lead bytes
-// (0xC0, 0xC1, 0xF5..0xFF) or invalid continuation bytes (such as NUL) report
-// utf8.FullRune(tail) == true and are never stripped, keeping binary files
-// rejected by utf8.Valid.
-func trimIncompleteUTF8Tail(b []byte) ([]byte, bool) {
+// sequence at the tail of a byte-truncated buffer. When lookahead is non-nil
+// (the first byte past max_bytes), the tail + lookahead byte must also remain a
+// valid complete or incomplete UTF-8 sequence so corrupt continuations such as
+// 0xC2 0x41 are rejected rather than masked by truncation.
+func trimIncompleteUTF8Tail(b []byte, lookahead *byte) ([]byte, bool) {
 	n := len(b)
 	for cut := 1; cut <= 3 && cut <= n; cut++ {
 		tail := b[n-cut:]
 		if !utf8.FullRune(tail) && utf8.Valid(b[:n-cut]) {
+			if lookahead != nil {
+				ext := make([]byte, len(tail)+1)
+				copy(ext, tail)
+				ext[len(tail)] = *lookahead
+				if utf8.FullRune(ext) && !utf8.Valid(ext) {
+					return b, false
+				}
+			}
 			return b[:n-cut], true
 		}
 	}

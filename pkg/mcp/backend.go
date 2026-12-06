@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/mem9-ai/drive9/pkg/backend"
@@ -49,7 +50,8 @@ func validateDescription(desc string) error {
 
 // ClientBackend adapts *client.Client to Backend.
 type ClientBackend struct {
-	client *client.Client
+	client       *client.Client
+	redactTokens []string
 }
 
 // NewClientBackend wraps a drive9 HTTP client for MCP tool execution.
@@ -57,11 +59,31 @@ func NewClientBackend(c *client.Client) (*ClientBackend, error) {
 	if c == nil {
 		return nil, fmt.Errorf("drive9 client is required")
 	}
-	return &ClientBackend{client: c}, nil
+	var tokens []string
+	if raw := strings.TrimSpace(c.BaseURL()); raw != "" {
+		tokens = append(tokens, raw)
+		if u, err := url.Parse(raw); err == nil {
+			if u.Host != "" {
+				tokens = append(tokens, u.Host)
+			}
+			if h := u.Hostname(); h != "" {
+				tokens = append(tokens, h)
+			}
+		}
+	}
+	return &ClientBackend{client: c, redactTokens: tokens}, nil
+}
+
+func (b *ClientBackend) backendEndpoints() []string {
+	return b.redactTokens
 }
 
 func (b *ClientBackend) List(ctx context.Context, path string) ([]client.FileInfo, error) {
-	return b.client.ListCtx(ctx, path)
+	res, err := b.client.ListWithOptionsCtx(ctx, path, client.ListOptions{
+		Limit:            DefaultMaxListEntries + 1,
+		MaxResponseBytes: maxListResponseBytes,
+	})
+	return res.Entries, err
 }
 
 func (b *ClientBackend) Stat(ctx context.Context, path string) (*client.StatMetadataResult, error) {
@@ -85,12 +107,27 @@ func (b *ClientBackend) Write(ctx context.Context, path string, data []byte, tag
 	if description != nil && *description != "" {
 		opts = append(opts, client.WithDescription(*description))
 	}
-	if _, err := b.client.WriteStreamWithSummary(ctx, path, bytes.NewReader(data), int64(len(data)), nil, opts...); err != nil {
+	var (
+		committedRevision   int64
+		committedResourceID string
+	)
+	writeCtx := client.WithCompletedRevisionSink(
+		client.WithCompletedResourceSink(ctx, &committedResourceID),
+		&committedRevision,
+	)
+	if _, err := b.client.WriteStreamWithSummary(writeCtx, path, bytes.NewReader(data), int64(len(data)), nil, opts...); err != nil {
 		return err
 	}
-	// Explicitly clearing an existing description with "" requires SetMetadataCtx.
+	// Explicitly clearing an existing description with "" requires SetMetadataCtx,
+	// bound to the revision and resource_id committed by this Write so a
+	// concurrent overwrite or replacement file's description is never wiped.
 	if description != nil && *description == "" {
-		if err := b.client.SetMetadataCtx(ctx, path, client.SetMetadataOptions{Description: description}); err != nil {
+		metaOpts := client.SetMetadataOptions{
+			Description:        description,
+			ExpectedRevision:   committedRevision,
+			ExpectedResourceID: committedResourceID,
+		}
+		if err := b.client.SetMetadataCtx(ctx, path, metaOpts); err != nil {
 			return fmt.Errorf("content written, but clearing description failed: %w", err)
 		}
 	}

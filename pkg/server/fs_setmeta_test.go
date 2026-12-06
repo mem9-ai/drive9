@@ -305,3 +305,96 @@ func TestStatMetadataIncludesStorageTypeAndContentLayout(t *testing.T) {
 		t.Fatalf("dir stat=1 unexpectedly included content_layout: %+v", dirBody)
 	}
 }
+
+func TestSetMetaExpectedRevisionAndResourcePrecondition(t *testing.T) {
+	s := newTestServer(t)
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/v1/fs/fenced.txt", strings.NewReader("v1"))
+	putReq.Header.Set("X-Dat9-Description", "v1-desc")
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var putBody struct {
+		Revision   int64  `json:"revision"`
+		ResourceID string `json:"resource_id"`
+	}
+	if err := json.NewDecoder(putResp.Body).Decode(&putBody); err != nil {
+		t.Fatalf("decode put body: %v", err)
+	}
+	_ = putResp.Body.Close()
+	if putBody.Revision != 1 || putBody.ResourceID == "" {
+		t.Fatalf("unexpected put body: %+v", putBody)
+	}
+
+	// Delete and recreate at revision 1 with a new resource_id and description.
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/v1/fs/fenced.txt", nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = delResp.Body.Close()
+
+	put2Req, _ := http.NewRequest(http.MethodPut, ts.URL+"/v1/fs/fenced.txt", strings.NewReader("replacement"))
+	put2Req.Header.Set("X-Dat9-Description", "replacement-desc")
+	put2Resp, err := http.DefaultClient.Do(put2Req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var put2Body struct {
+		Revision   int64  `json:"revision"`
+		ResourceID string `json:"resource_id"`
+	}
+	_ = json.NewDecoder(put2Resp.Body).Decode(&put2Body)
+	_ = put2Resp.Body.Close()
+
+	// Stale resource_id (even though revision is also 1!) must 409 and preserve replacement-desc.
+	staleResReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/fs/fenced.txt?setmeta=1", strings.NewReader(`{"description":""}`))
+	staleResReq.Header.Set("Content-Type", "application/json")
+	staleResReq.Header.Set("X-Dat9-Expected-Revision", "1")
+	staleResReq.Header.Set("X-Dat9-Expected-Resource", putBody.ResourceID)
+	staleResResp, err := http.DefaultClient.Do(staleResReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = staleResResp.Body.Close()
+	if staleResResp.StatusCode != http.StatusConflict {
+		t.Fatalf("stale resource setmeta status = %d, want 409", staleResResp.StatusCode)
+	}
+	if got := statMetadata(t, ts, "/fenced.txt").Description; got != "replacement-desc" {
+		t.Fatalf("replacement description wiped by stale resource setmeta: got %q", got)
+	}
+
+	// Stale revision on matching resource_id must also 409.
+	staleRevReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/fs/fenced.txt?setmeta=1", strings.NewReader(`{"description":""}`))
+	staleRevReq.Header.Set("Content-Type", "application/json")
+	staleRevReq.Header.Set("X-Dat9-Expected-Revision", "99")
+	staleRevReq.Header.Set("X-Dat9-Expected-Resource", put2Body.ResourceID)
+	staleRevResp, err := http.DefaultClient.Do(staleRevReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = staleRevResp.Body.Close()
+	if staleRevResp.StatusCode != http.StatusConflict {
+		t.Fatalf("stale revision setmeta status = %d, want 409", staleRevResp.StatusCode)
+	}
+
+	// Matching revision and resource_id clears description cleanly.
+	okReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/fs/fenced.txt?setmeta=1", strings.NewReader(`{"description":""}`))
+	okReq.Header.Set("Content-Type", "application/json")
+	okReq.Header.Set("X-Dat9-Expected-Revision", "1")
+	okReq.Header.Set("X-Dat9-Expected-Resource", put2Body.ResourceID)
+	okResp, err := http.DefaultClient.Do(okReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("matching precondition setmeta status = %d, want 200", okResp.StatusCode)
+	}
+	if got := statMetadata(t, ts, "/fenced.txt").Description; got != "" {
+		t.Fatalf("description after matching clear = %q, want empty", got)
+	}
+}
