@@ -120,7 +120,10 @@ class ConnectorTest(unittest.TestCase):
         return r.json
 
     def call(self, token, content=None, path="/sample"):
-        headers = {"Authorization": "Bearer " + token}
+        headers = {
+            "Authorization": "Bearer " + token,
+            "MCP-Protocol-Version": "2025-06-18",
+        }
         args = {"path": path}
         if content is not None:
             args["content"] = content
@@ -253,6 +256,33 @@ class ConnectorTest(unittest.TestCase):
         self.drive.error = None
         self.assertEqual(self.post("/token", data=f).status_code, 200)
 
+    def test_billing_precheck_response_allows_new_consent(self):
+        provisioned, issued = self.setup_workspace_exchange()
+        declined = Mock(status_code=502, ok=False)
+        declined.json.return_value = {"error": "TiDB Cloud billing plan lookup failed"}
+        with (
+            patch(
+                "requests.request", side_effect=[declined, provisioned, issued]
+            ) as api,
+            patch("requests.post", return_value=Mock(status_code=200)),
+        ):
+            first = self.post("/token", data=self.code("A"))
+            self.assertEqual(first.status_code, 503)
+            self.grant("A")
+        self.assertEqual(
+            [urlsplit(c.args[1]).path for c in api.call_args_list],
+            ["/v1/admin/tenants", "/v1/admin/tenants", "/v1/tokens"],
+        )
+
+    def test_unknown_bad_gateway_keeps_allocation_reserved(self):
+        self.setup_workspace_exchange()
+        unknown = Mock(status_code=502, ok=False)
+        unknown.json.return_value = {"error": "upstream unavailable"}
+        with patch("requests.request", return_value=unknown) as api:
+            self.assertEqual(self.post("/token", data=self.code("A")).status_code, 502)
+            self.assertEqual(self.post("/token", data=self.code("A")).status_code, 503)
+            api.assert_called_once()
+
     def test_expiry_rotation_and_revoke(self):
         first = self.grant("A")
         with closing(sqlite3.connect(self.db)) as db:
@@ -273,6 +303,65 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(self.refresh(third["refresh_token"]).status_code, 400)
         self.grant("A")
         self.assertEqual(self.drive.calls, 1)
+
+    def test_disconnect_with_previous_refresh_revokes_only_that_consent(self):
+        original = self.grant("A")
+        other = self.grant("A")
+        self.assertEqual(self.call(original["access_token"], "saved").status_code, 200)
+        next_pair = self.refresh(original["refresh_token"]).json
+        current = self.refresh(next_pair["refresh_token"]).json
+
+        disconnect = {"client_id": "pilot", "token": original["refresh_token"]}
+        self.assertEqual(self.post("/revoke", data=disconnect).status_code, 200)
+        self.assertEqual(self.post("/revoke", data=disconnect).status_code, 200)
+        self.assertEqual(self.call(current["access_token"]).status_code, 401)
+        self.assertEqual(self.refresh(current["refresh_token"]).status_code, 400)
+        self.assertEqual(self.call(other["access_token"]).json["result"], "saved")
+        self.assertEqual(self.refresh(other["refresh_token"]).status_code, 200)
+        self.assertEqual(self.drive.calls, 1)
+
+    def test_disconnect_before_refresh_commit_blocks_renewal(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        original = self.grant("A")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE spaces SET renew_at=0")
+            db.commit()
+        issuing, release = threading.Event(), threading.Event()
+        issue = self.drive.project_key
+
+        def slow_issue(owner, **scope):
+            issuing.set()
+            if not release.wait(10):
+                raise TimeoutError("test did not release issuance")
+            return issue(owner, **scope)
+
+        token = original["refresh_token"]
+        client = self.client.application.test_client()
+        with (
+            patch.object(self.drive, "project_key", slow_issue),
+            ThreadPoolExecutor(1) as pool,
+        ):
+            renewal = pool.submit(
+                client.post,
+                "/token",
+                base_url=self.origin,
+                data={
+                    "client_id": "pilot",
+                    "grant_type": "refresh_token",
+                    "refresh_token": token,
+                },
+            )
+            try:
+                self.assertTrue(issuing.wait(5))
+                result = self.post(
+                    "/revoke", data={"client_id": "pilot", "token": token}
+                )
+                self.assertEqual(result.status_code, 200)
+            finally:
+                release.set()
+            self.assertEqual(renewal.result(timeout=5).json["error"], "invalid_grant")
+        self.assertEqual(self.call(original["access_token"]).status_code, 401)
 
     def test_refresh_reuse_invalidates_only_its_grant(self):
         first = self.grant("A")
@@ -361,7 +450,10 @@ class ConnectorTest(unittest.TestCase):
                 .post(
                     "/mcp",
                     base_url=self.origin,
-                    headers={"Authorization": "Bearer " + a["access_token"]},
+                    headers={
+                        "Authorization": "Bearer " + a["access_token"],
+                        "MCP-Protocol-Version": "2025-06-18",
+                    },
                     json={"jsonrpc": "2.0", "method": "ping", "id": 1},
                 )
                 .status_code
@@ -469,20 +561,35 @@ class ConnectorTest(unittest.TestCase):
             "Authorization": "Bearer " + self.grant("A")["access_token"],
             "Accept": "application/json, text/event-stream",
         }
-        for method in ("initialize", "notifications/initialized", "tools/list"):
-            msg = {"jsonrpc": "2.0", "method": method}
-            if method != "notifications/initialized":
-                msg["id"] = 1
-            r = self.post("/mcp", headers=headers, json=msg)
-            if method == "notifications/initialized":
-                self.assertEqual(r.status_code, 202)
-            else:
-                self.assertEqual(r.status_code, 200)
-                self.assertIn("result", r.json)
-        names = {t["name"] for t in r.json["result"]["tools"]}
-        self.assertTrue(
-            {"drive9_read", "drive9_write", "drive9_rm", "drive9_grep", "drive9_ls"}
-            <= names
+        for requested in ("2025-03-26", "2025-06-18", "2024-11-05"):
+            initialization = {
+                "id": 1,
+                "jsonrpc": "2.0",
+                "method": "initialize",
+                "params": {"protocolVersion": requested},
+            }
+            r = self.post("/mcp", headers=headers, json=initialization)
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json["result"]["protocolVersion"], "2025-06-18")
+
+        ping = {"id": 2, "jsonrpc": "2.0", "method": "ping"}
+        self.assertEqual(self.post("/mcp", headers=headers, json=ping).status_code, 400)
+        march = headers | {"MCP-Protocol-Version": "2025-03-26"}
+        self.assertEqual(self.post("/mcp", headers=march, json=ping).status_code, 400)
+        headers["MCP-Protocol-Version"] = "2025-06-18"
+        self.assertEqual(
+            self.post("/mcp", headers=headers, json=[ping]).status_code, 400
+        )
+        self.assertEqual(self.post("/mcp", headers=headers, json=ping).json["id"], 2)
+        notice = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        self.assertEqual(
+            self.post("/mcp", headers=headers, json=notice).status_code, 202
+        )
+        listing = {"id": 3, "jsonrpc": "2.0", "method": "tools/list"}
+        r = self.post("/mcp", headers=headers, json=listing)
+        self.assertEqual(
+            {t["name"] for t in r.json["result"]["tools"]},
+            {"drive9_read", "drive9_write", "drive9_rm", "drive9_grep", "drive9_ls"},
         )
 
         a = headers["Authorization"].split()[1]

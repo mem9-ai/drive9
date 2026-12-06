@@ -34,6 +34,7 @@ PREALLOCATION_ERRORS = {
     (400, "public_key and private_key are required"),
     (400, "both public_key and private_key must be provided together"),
     (404, "admin tenant API not enabled"),
+    (502, "TiDB Cloud billing plan lookup failed"),
 }
 
 

@@ -49,8 +49,9 @@ Remote credential issuance runs outside SQLite write transactions. Concurrent
 renewals compare and update the cached credential; only the winner is used.
 The CLI child receives only its server URL, scoped key and isolated HOME;
 arguments are fixed and file paths are JSON data. Each call has a 45-second
-deadline and an 8 MiB output limit. The private pilot supports the CLI's
-2025-03-26 and 2025-06-18 protocol revisions, one JSON response per request.
+deadline and an 8 MiB output limit. The private HTTP pilot negotiates MCP 2025-06-18
+and accepts a single JSON-RPC message per POST. Initialization may omit the
+version header; subsequent POSTs require `MCP-Protocol-Version: 2025-06-18`.
 
 ## Connect and disconnect
 
@@ -77,7 +78,8 @@ Access tokens last one hour. Refresh rotates both tokens atomically and the
 previous pair becomes invalid. Reuse of a spent refresh token revokes its whole grant family. Separate consents remain valid. Upgrading from the earlier pilot ledger requires fresh consent and preserves tenants and files. A scoped TiDB Cloud Filesystem credential is replaced on
 use after 29 days, ahead of the 30-day expiry. Idle refresh grants expire
 after 30 days; a new consent for the same subject reuses the tenant.
-POST /revoke with client_id and either current token revokes that grant.
+POST /revoke with client_id and either current token or any previously rotated
+refresh token from the same consent revokes that grant.
 Verify that disconnect in Genspark actually calls /revoke and that both
 previous tokens are rejected. Simply dropping a token on the client leaves
 the server grant active until expiry. If Genspark omits revocation, provide a

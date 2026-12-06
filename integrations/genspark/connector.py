@@ -22,6 +22,7 @@ from integrations.vercel.provider import Drive, Failure, RejectedProvision, requ
 
 DAY = 86400
 ACCESS_TTL = 3600
+PROTOCOL_VERSION = "2025-06-18"
 PREFIX = "/genspark"
 TOOLS = {"drive9_ls", "drive9_read", "drive9_write", "drive9_rm", "drive9_grep"}
 SCHEMA = """
@@ -397,7 +398,11 @@ def make_app(database, cipher, signing_key, issuer, client_id, callback, drive, 
     def revoke():
         require(request.form.get("client_id") == client_id, 400, "invalid_client")
         value = digest(request.form.get("token", ""))
-        g.db.execute("DELETE FROM grants WHERE access=? OR refresh=?", (value, value))
+        g.db.execute(
+            """DELETE FROM grants WHERE access=? OR refresh=? OR family=(
+                   SELECT family FROM spent_refresh WHERE digest=?)""",
+            (value, value, value),
+        )
         g.db.commit()
         return "", 200
 
@@ -417,12 +422,6 @@ def make_app(database, cipher, signing_key, issuer, client_id, callback, drive, 
         require(
             request.mimetype == "application/json", 415, "Expected application/json"
         )
-        require(
-            request.headers.get("MCP-Protocol-Version", "2025-03-26")
-            in ("2025-03-26", "2025-06-18"),
-            400,
-            "Unsupported protocol version",
-        )
         message = request.get_json(silent=True)
         require(
             isinstance(message, dict)
@@ -430,6 +429,13 @@ def make_app(database, cipher, signing_key, issuer, client_id, callback, drive, 
             and isinstance(message.get("method"), str),
             400,
             "Invalid JSON-RPC message",
+        )
+        initializing = message["method"] == "initialize"
+        version = request.headers.get("MCP-Protocol-Version")
+        require(
+            version == PROTOCOL_VERSION or (initializing and version is None),
+            400,
+            "Unsupported or missing MCP-Protocol-Version",
         )
         if message["method"] == "tools/call":
             params = message.get("params", {})
@@ -458,6 +464,10 @@ def make_app(database, cipher, signing_key, issuer, client_id, callback, drive, 
             "invalid_token",
         )
         result = tool(key, message)
+        if initializing and result and "result" in result:
+            # The stdio CLI supports older revisions; negotiate only this HTTP
+            # connector's single-message transport with the remote client.
+            result["result"]["protocolVersion"] = PROTOCOL_VERSION
         if message["method"] == "tools/list" and result and "result" in result:
             catalog = result["result"]
             catalog["tools"] = [
