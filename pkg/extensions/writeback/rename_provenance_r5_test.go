@@ -688,4 +688,84 @@ func TestGetAttrReplacementDirtyIsolationAppendStalledUnrelatedAndBusyOpenRev(t 
 		}
 		bh1.mu.Unlock()
 	})
+
+	t.Run("busy-registered-objgen-owner-still-binds-reopen-and-shares-writes", func(t *testing.T) {
+		b := testbackend.NewBackend()
+		b.Seed("/f", []byte("base"))
+		st := newRenameTestStack(t, b)
+
+		first, err := st.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/f", Flags: uint32(syscall.O_RDWR)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = first.Handle.Release(ctx) }()
+		h1 := writebackHandleOf(first.Handle)
+		// Model a landed creator handle retaining its assigned objGen in w.liveByObj.
+		st.w.untrack(h1)
+		gen := st.w.nextObjGen.Add(1)
+		h1.objGen = gen
+		st.w.track(h1)
+
+		// Hold h1.mu past samePathDirtyWaitTimeout while a second O_RDWR open runs:
+		// bindOpenObjGen must wait out the busy candidate rather than folding busy
+		// into "no match" and permanently dropping objGen binding.
+		h1.mu.Lock()
+		unlocked := make(chan struct{})
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			h1.mu.Unlock()
+			close(unlocked)
+		}()
+		second, err := st.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/f", Flags: uint32(syscall.O_RDWR)})
+		<-unlocked
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = second.Handle.Release(ctx) }()
+
+		h2 := writebackHandleOf(second.Handle)
+		if got := h2.currentObjGen(); got != gen {
+			t.Fatalf("reopened handle objGen = %d, want %d", got, gen)
+		}
+		if err := second.Handle.Write(ctx, 0, []byte("base")); err != nil {
+			t.Fatal(err)
+		}
+		st.w.propagateSiblingWriteByObj(gen, h1, 0, []byte("next"), 1)
+		buf := make([]byte, 4)
+		n, err := second.Handle.Read(ctx, 0, buf)
+		if err != nil || string(buf[:n]) != "next" {
+			t.Fatalf("after propagateSiblingWriteByObj read = (%q, %v), want next", string(buf[:n]), err)
+		}
+
+		// When an unlocked sibling in w.liveByObj[gen] is already available at /f
+		// (h2), a subsequent writable reopen binds gen immediately via the
+		// non-blocking TryLock pass without blocking indefinitely on stalled h1.
+		h1.mu.Lock()
+		thirdCh := make(chan fs.Result, 1)
+		thirdErrCh := make(chan error, 1)
+		go func() {
+			r, oerr := st.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/f", Flags: uint32(syscall.O_RDWR)})
+			thirdCh <- r
+			thirdErrCh <- oerr
+		}()
+		var third fs.Result
+		select {
+		case third = <-thirdCh:
+			if oerr := <-thirdErrCh; oerr != nil {
+				h1.mu.Unlock()
+				t.Fatalf("third open failed: %v", oerr)
+			}
+		case <-time.After(2 * time.Second):
+			h1.mu.Unlock()
+			t.Fatal("third open hung despite unlocked w.liveByObj sibling")
+		}
+		h1.mu.Unlock()
+		defer func() { _ = third.Handle.Release(ctx) }()
+		if third.Attr == nil || third.Attr.Rev != 0 {
+			t.Fatalf("third open attr under busy sibling = %+v, want Rev=0", third.Attr)
+		}
+		if got := writebackHandleOf(third.Handle).currentObjGen(); got != gen {
+			t.Fatalf("third handle objGen = %d, want %d", got, gen)
+		}
+	})
 }

@@ -10013,16 +10013,34 @@ func (w *Writeback) activeObjGenAtPathForOrigin(path string, origin staging.Orig
 			continue
 		}
 		for h := range oset {
-			if _, atPath := w.liveByPath[path][h]; atPath {
-				handles = append(handles, h)
+			if _, atPath := w.liveByPath[path][h]; !atPath {
+				continue
 			}
+			if v, ok := w.liveSet.Load(h); ok {
+				if snap, iok := v.(*handleInfo); iok && snap != nil && snap.path != "" && snap.path != path {
+					continue
+				}
+			}
+			handles = append(handles, h)
 		}
 	}
 	w.regMu.Unlock()
+	var busy []*bufferingHandle
 	for _, h := range handles {
 		if !h.mu.TryLock() {
+			busy = append(busy, h)
 			continue
 		}
+		ok := h.path == path && !h.unlinked && !h.closed && !h.ambiguousRenameFence &&
+			h.objGen != 0 && h.compatibleOriginLocked(origin, 0)
+		gen := h.objGen
+		h.mu.Unlock()
+		if ok {
+			return gen
+		}
+	}
+	for _, h := range busy {
+		h.mu.Lock()
 		ok := h.path == path && !h.unlinked && !h.closed && !h.ambiguousRenameFence &&
 			h.objGen != 0 && h.compatibleOriginLocked(origin, 0)
 		gen := h.objGen
@@ -10038,32 +10056,46 @@ func (w *Writeback) bindOpenObjGen(effPath string, h *bufferingHandle) {
 	if w == nil || h == nil || effPath == "" {
 		return
 	}
-	h.mu.Lock()
-	already := h.objGen != 0 || !h.isLinkedActiveLocked() || h.releasing
-	origin := h.originProvenanceLocked()
-	h.mu.Unlock()
-	if already {
-		return
-	}
-	gen := w.activeObjGenAtPathForOrigin(effPath, origin)
-	if gen == 0 {
-		return
-	}
-	w.regMu.Lock()
-	oset := w.liveByObj[gen]
-	if len(oset) > 0 {
-		_, stillTracked := w.liveByPath[effPath][h]
+	targetPath := effPath
+	for attempt := 0; attempt < 2; attempt++ {
 		h.mu.Lock()
-		if !stillTracked && h.path != "" {
-			_, stillTracked = w.liveByPath[h.path][h]
+		already := h.objGen != 0 || !h.isLinkedActiveLocked() || h.releasing
+		if h.path != "" {
+			targetPath = h.path
 		}
-		if stillTracked && h.objGen == 0 && h.isLinkedActiveLocked() && !h.releasing {
-			h.objGen = gen
-			oset[h] = struct{}{}
-		}
+		origin := h.originProvenanceLocked()
 		h.mu.Unlock()
+		if already || targetPath == "" {
+			return
+		}
+		gen := w.activeObjGenAtPathForOrigin(targetPath, origin)
+		if gen != 0 {
+			w.regMu.Lock()
+			oset := w.liveByObj[gen]
+			if len(oset) > 0 {
+				_, stillTracked := w.liveByPath[targetPath][h]
+				h.mu.Lock()
+				if !stillTracked && h.path != "" {
+					_, stillTracked = w.liveByPath[h.path][h]
+				}
+				if stillTracked && h.objGen == 0 && h.isLinkedActiveLocked() && !h.releasing {
+					h.objGen = gen
+					oset[h] = struct{}{}
+				}
+				h.mu.Unlock()
+			}
+			w.regMu.Unlock()
+			return
+		}
+		h.mu.Lock()
+		curPath := h.path
+		active := h.objGen == 0 && h.isLinkedActiveLocked() && !h.releasing
+		h.mu.Unlock()
+		if !active || curPath == "" || curPath == targetPath {
+			return
+		}
+		targetPath = curPath
 	}
-	w.regMu.Unlock()
 }
 
 func (w *Writeback) bindExistingOpenPostWindow(effPath string, h *bufferingHandle, attrOut *fs.Attr) {
