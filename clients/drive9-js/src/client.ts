@@ -632,14 +632,23 @@ export class Client {
   }
 
   async stat(path: string): Promise<StatResult> {
-    const resp = await clientFetch(this, this.fsUrl(path), { method: "HEAD", headers: this.authHeaders() });
+    // A compressing proxy in front of the server may answer HEAD with Content-Encoding
+    // and no Content-Length (fetch asks for gzip/br by default), so ask for the bytes as
+    // they are; where the header cannot be set (browsers), the JSON stat fills in the size.
+    const resp = await clientFetch(this, this.fsUrl(path), {
+      method: "HEAD", headers: this.authHeaders({ "Accept-Encoding": "identity" }),
+    });
     if (resp.status === 404) {
       throw new Drive9Error(`not found: ${path}`);
     }
     if (!resp.ok) {
       throw new StatusError(`HTTP ${resp.status}`, resp.status);
     }
-    const size = Number(resp.headers.get("content-length") || "0");
+    const length = resp.headers.get("content-length");
+    let size = Number(length || "0");
+    if (length === null && resp.headers.get("x-dat9-isdir") !== "true" && resp.headers.get("content-encoding")) {
+      size = (await this.statMetadata(path)).size;
+    }
     const revision = Number(resp.headers.get("x-dat9-revision") || "0");
     const mtimeHeader = resp.headers.get("x-dat9-mtime");
     const modeHeader = resp.headers.get("x-dat9-mode");

@@ -13,7 +13,7 @@ interface Node {
  * differences from a POSIX filesystem: raw symlink reads, automatic parents and
  * aliasing server-side copies. Tests exercise the real SDK across this boundary.
  */
-export function drive9HTTP() {
+export function drive9HTTP(options: { compressHead?: boolean } = {}) {
   const base = "http://drive9.test";
   const nodes = new Map<string, Node>();
   const calls: Array<{ method: string; path: string; query: string }> = [];
@@ -54,8 +54,11 @@ export function drive9HTTP() {
       const entry = nodes.get(path);
       if (request.method === "HEAD") {
         if (!entry) return new HttpResponse(null, { status: 404 });
+        // A compressing proxy answers HEAD with Content-Encoding and no Content-Length.
+        const length: Record<string, string> = options.compressHead && !entry.directory
+          ? { "Content-Encoding": "br" } : { "Content-Length": String(entry.data.length) };
         return new HttpResponse(null, { headers: {
-          "Content-Length": String(entry.data.length),
+          ...length,
           "X-Dat9-IsDir": String(entry.directory),
           "X-Dat9-Mode": String(entry.mode),
           "X-Dat9-Revision": String(entry.revision),
@@ -75,7 +78,17 @@ export function drive9HTTP() {
             }));
           return HttpResponse.json({ entries });
         }
+        if (query.has("stat")) {
+          return HttpResponse.json({ size: entry.data.length, isdir: entry.directory, revision: entry.revision,
+            resource_id: entry.id, mtime: 1700000000, content_type: "application/octet-stream", semantic_text: "", tags: {} });
+        }
         if (entry.directory) return error(400, "is a directory");
+        const range = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get("Range") ?? "");
+        if (range) {
+          const part = entry.data.slice(Number(range[1]), Number(range[2]) + 1);
+          return new HttpResponse(Uint8Array.from(part).buffer, { status: 206, headers: {
+            "Content-Range": `bytes ${range[1]}-${Number(range[1]) + part.length - 1}/${entry.data.length}` } });
+        }
         return HttpResponse.arrayBuffer(Uint8Array.from(entry.data).buffer);
       }
       if (request.method === "PUT") {
@@ -100,6 +113,11 @@ export function drive9HTTP() {
       }
       if (request.method === "POST") {
         if (query.has("append")) return error(400, "file is not s3-stored");
+        if (query.has("create")) {
+          if (entry) return error(409, "path conflict");
+          put(path, new Uint8Array());
+          return HttpResponse.json({ revision: 1 });
+        }
         if (query.has("mkdir")) {
           if (entry) return error(409, "path conflict");
           parents(path);
