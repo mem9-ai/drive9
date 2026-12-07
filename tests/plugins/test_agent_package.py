@@ -58,9 +58,7 @@ class PackageTest(unittest.TestCase):
                 self.assertNotIn("bin/drive9", archive.namelist())
                 server = json.loads(archive.read("mcp.json"))["mcpServers"]["drive9"]
                 self.assertEqual(server["url"], "https://region.example/mcp")
-                self.assertEqual(server["extensions"]["com.openai"]["auth"], {
-                    "type": "oauth", "client": {"mode": "dcr"}, "defaultScopes": ["files"],
-                })
+                self.assertEqual(server, {"type": "streamable-http", "url": "https://region.example/mcp"})
             build(output, endpoint="https://filesystem.example:8443/mcp", client_id=" pilot ID ", scope="files")
             with ZipFile(output) as archive:
                 self.assertEqual(set(archive.namelist()), {"plugin.json", "mcp.json", "assets/icon.png", "skills/drive9/SKILL.md"})

@@ -35,9 +35,7 @@ def build(output, *, binary=None, endpoint=None, client_id=None, scope=None):
             raise ValueError("choose a local binary or a hosted endpoint")
         server = config["mcpServers"]["drive9"]
         server["url"] = endpoint
-        # The directory ZIP declares OAuth. Installed Codex marketplaces discover it from the server.
         auth = {"type": "oauth", "client": {"mode": "dcr"}}
-        server["extensions"] = {"com.openai": {"auth": auth}}
         if client_id is not None:
             # RFC 6749 permits spaces in an opaque registered client ID.
             if not re.fullmatch(r"[ -~]+", client_id) or not client_id.strip():
@@ -47,8 +45,9 @@ def build(output, *, binary=None, endpoint=None, client_id=None, scope=None):
             if not re.fullmatch(r'[!#-\x5b\x5d-~]+', scope):
                 raise ValueError("provide the registered OAuth scope")
             auth["baseScopes"] = [scope]
-        else:
-            auth["defaultScopes"] = ["files"]
+        if client_id is not None or scope is not None:
+            # Explicit portal overrides use the OpenAI extension. The default also loads in Codex CLI.
+            server["extensions"] = {"com.openai": {"auth": auth}}
     elif binary is None or not binary.is_file() or client_id is not None or scope is not None:
         raise ValueError("provide a built CLI for the target desktop operating system and architecture")
     else:

@@ -32,7 +32,7 @@ python3 integrations/agent-plugins/package.py filesystem-hosted.zip \
   --endpoint "$MCP_ENDPOINT"
 ```
 
-The hosted ZIP includes the remote server and a skill that guides users through account authorization. Confirm that the login, workspace selection, tool calls, and revocation work with the service. In the Plugins dashboard choose **With MCP**, upload the ZIP, complete the domain challenge, connect the account, and inspect the scanned tools. See the [submission guide](https://developers.openai.com/plugins/deploy/submission).
+The hosted ZIP includes the remote server and a skill that guides users through account authorization. Confirm that the login, workspace selection, tool calls, and revocation work with the service. In the Plugins dashboard choose **With MCP**, upload the ZIP, select OAuth with dynamic registration for the default package, complete the domain challenge, connect the account, and inspect the scanned tools. See the [submission guide](https://developers.openai.com/plugins/deploy/submission).
 
 ## Reviewer workspace
 
