@@ -32,6 +32,42 @@ func (h *bufferingHandle) appendParticipant() bool {
 	return h.flags&uint32(syscall.O_APPEND) != 0 || h.appendSnapshot
 }
 
+// appendSiblingCandidates lists open handles that can belong to h's file
+// without scanning or locking unrelated paths in the mount: same-inode /
+// hardlink-alias candidates from lock-free inodeHandles plus same-objGen
+// handles from w.liveByObj.
+func (w *Writeback) appendSiblingCandidates(h *bufferingHandle, hID handleIdentitySnap) []*bufferingHandle {
+	base := w.inodeHandles(hID.ino, hID.path)
+	seen := make(map[*bufferingHandle]struct{}, len(base)+1)
+	seen[h] = struct{}{}
+	out := make([]*bufferingHandle, 0, len(base))
+	for _, cand := range base {
+		if cand == nil {
+			continue
+		}
+		if _, dup := seen[cand]; dup {
+			continue
+		}
+		seen[cand] = struct{}{}
+		out = append(out, cand)
+	}
+	if hID.objGen != 0 {
+		w.regMu.Lock()
+		for cand := range w.liveByObj[hID.objGen] {
+			if cand == nil {
+				continue
+			}
+			if _, dup := seen[cand]; dup {
+				continue
+			}
+			seen[cand] = struct{}{}
+			out = append(out, cand)
+		}
+		w.regMu.Unlock()
+	}
+	return out
+}
+
 // newestLiveAppendImage returns the newest dirty image among this path's
 // live handles (any handle of the same file — a sibling writer, an alias
 // descriptor), or nil when no sibling carries state newer than mine.
@@ -43,21 +79,7 @@ func (w *Writeback) newestLiveAppendImage(h *bufferingHandle, mine []byte) []byt
 		candidates[path] = struct{}{}
 	}
 	var best []byte
-	// liveSet holds EVERY open handle (w.live keeps only the newest per
-	// path — a later open would otherwise hide the sibling writer).
-	w.liveSet.Range(func(key, val any) bool {
-		sib, ok := key.(*bufferingHandle)
-		if !ok || sib == h {
-			return true
-		}
-		if info, iok := val.(*handleInfo); iok && info != nil {
-			if hID.ino != 0 && info.ino != 0 && info.ino != hID.ino {
-				return true
-			}
-			if _, relevant := candidates[info.path]; !relevant && hID.objGen == 0 {
-				return true
-			}
-		}
+	for _, sib := range w.appendSiblingCandidates(h, hID) {
 		sib.mu.Lock()
 		_, relevant := candidates[sib.path]
 		if !relevant && hID.objGen != 0 && sib.objGen == hID.objGen {
@@ -71,13 +93,12 @@ func (w *Writeback) newestLiveAppendImage(h *bufferingHandle, mine []byte) []byt
 		}
 		sib.mu.Unlock()
 		if len(img) == 0 {
-			return true
+			continue
 		}
 		if appendImageNewer(img, best) {
 			best = img
 		}
-		return true
-	})
+	}
 	if len(mine) == 0 {
 		return best
 	}
@@ -212,10 +233,7 @@ func (w *Writeback) refreshAppendBase(ctx context.Context, h *bufferingHandle) (
 // the mutation epoch does.
 func (w *Writeback) newerVisibleTruncateImage(h *bufferingHandle, ownSeq uint64) ([]byte, bool) {
 	hID := w.snapshotHandleIdentity(h, 0, "")
-	for _, cand := range w.inodeHandles(hID.ino, hID.path) {
-		if cand == h {
-			continue
-		}
+	for _, cand := range w.appendSiblingCandidates(h, hID) {
 		if !cand.mu.TryLock() {
 			continue
 		}
@@ -349,19 +367,7 @@ func (w *Writeback) fenceCheckUnmaterializableAppend(ctx context.Context, h *buf
 		candidates[p] = struct{}{}
 	}
 	sibAdvanced := false
-	w.liveSet.Range(func(key, val any) bool {
-		sib, ok := key.(*bufferingHandle)
-		if !ok || sib == h {
-			return true
-		}
-		if info, iok := val.(*handleInfo); iok && info != nil {
-			if hID.ino != 0 && info.ino != 0 && info.ino != hID.ino {
-				return true
-			}
-			if _, relevant := candidates[info.path]; !relevant && hID.objGen == 0 {
-				return true
-			}
-		}
+	for _, sib := range w.appendSiblingCandidates(h, hID) {
 		sib.mu.Lock()
 		_, relevant := candidates[sib.path]
 		if !relevant && hID.objGen != 0 && sib.objGen == hID.objGen {
@@ -372,10 +378,9 @@ func (w *Writeback) fenceCheckUnmaterializableAppend(ctx context.Context, h *buf
 		sib.mu.Unlock()
 		if advanced {
 			sibAdvanced = true
-			return false
+			break
 		}
-		return true
-	})
+	}
 	if sibAdvanced {
 		return nil, 0, syscall.EAGAIN
 	}

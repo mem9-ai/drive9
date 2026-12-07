@@ -17,6 +17,7 @@ import (
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 
 	"github.com/mem9-ai/drive9/pkg/fs"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/writebuffer"
 )
 
@@ -96,7 +97,7 @@ func (w *Writeback) tryRefreshLiveSetInfo(h *bufferingHandle) {
 	}
 	if _, ok := w.liveSet.Load(h); ok {
 		h.mu.Lock()
-		info := &handleInfo{path: h.path, ino: h.ino}
+		info := &handleInfo{path: h.path, ino: h.ino, mayBeUnlandedNew: h.isNew && !h.landed}
 		h.mu.Unlock()
 		w.liveSet.Store(h, info)
 	}
@@ -110,7 +111,7 @@ func (w *Writeback) refreshLiveSetInfo(h *bufferingHandle) {
 	w.regMu.Lock()
 	if _, ok := w.liveSet.Load(h); ok {
 		h.mu.Lock()
-		info := &handleInfo{path: h.path, ino: h.ino}
+		info := &handleInfo{path: h.path, ino: h.ino, mayBeUnlandedNew: h.isNew && !h.landed}
 		h.mu.Unlock()
 		w.liveSet.Store(h, info)
 	}
@@ -124,11 +125,11 @@ func (w *Writeback) tryHandleInfo(h *bufferingHandle, fallbackPath string) (*han
 		}
 	}
 	if h.mu.TryLock() {
-		snap := &handleInfo{path: h.path, ino: h.ino}
+		snap := &handleInfo{path: h.path, ino: h.ino, mayBeUnlandedNew: h.isNew && !h.landed}
 		h.mu.Unlock()
 		return snap, true
 	}
-	return &handleInfo{path: fallbackPath}, false
+	return &handleInfo{path: fallbackPath, mayBeUnlandedNew: true}, false
 }
 
 // inodeHandles lists every live handle of the inode: same-path fds beyond
@@ -581,10 +582,32 @@ func (w *Writeback) newestStagedInodeImage(ino uint64, path string) []byte {
 // Create carry the PARENT's). ok=false when every handle is clean — the
 // staged/remote tiers own the stat.
 func (w *Writeback) liveDirtySizeForInode(ino uint64, path string) (int64, bool) {
-	if ino == 0 && w.inodes != nil {
+	return w.liveDirtySizeForInodeForOrigin(ino, path, staging.OriginProvenance{})
+}
+
+func (w *Writeback) liveDirtySizeForInodeForOrigin(ino uint64, path string, matchOrigin staging.OriginProvenance) (int64, bool) {
+	if ino == 0 && !matchOrigin.UnlandedNew && w.inodes != nil {
 		if resolved, ok := w.inodes.Ino(path); ok {
 			ino = resolved
 		}
+	}
+	if isUnstampedOrigin(matchOrigin) {
+		if preferred := w.handleFor(path); preferred != nil {
+			if preferred.mu.TryLock() {
+				if preferred.path == path && preferred.isLinkedActiveLocked() && !preferred.releasing && preferred.isWritableCapableLocked() &&
+					(ino == 0 || preferred.ino == 0 || preferred.ino == ino) {
+					matchOrigin = preferred.originProvenanceLocked()
+				}
+				preferred.mu.Unlock()
+			}
+		}
+	}
+	hasMatchOrigin := !isUnstampedOrigin(matchOrigin)
+	var aliasPaths []string
+	if matchOrigin.UnlandedNew {
+		aliasPaths = []string{path}
+	} else {
+		aliasPaths = w.inodeAliasPaths(ino, path)
 	}
 	var bestSize int64
 	var bestSeq uint64
@@ -596,7 +619,10 @@ func (w *Writeback) liveDirtySizeForInode(ino uint64, path string) (int64, bool)
 			// (v1 readdir's busy row).
 			continue
 		}
-		ok := h.dirty && h.buf != nil && h.isLinkedActiveLocked()
+		ok := h.dirty && h.buf != nil && h.isLinkedActiveLocked() &&
+			hasPathInSlice(aliasPaths, h.path) &&
+			(ino == 0 || h.ino == 0 || h.ino == ino) &&
+			(!hasMatchOrigin || h.path != path || h.compatibleOriginLocked(matchOrigin, 0))
 		var size int64
 		seq := h.mutSeq
 		if ok {

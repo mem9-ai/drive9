@@ -303,12 +303,15 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 	detachCtx bool,
 ) error {
 	h.mu.Lock()
-	unlinked := h.unlinked || h.ambiguousRenameFence
+	unlinked := h.unlinked
 	hasHandleMode := !unlinked && h.hasPendingMode
 	curModeSeq := h.modeSeq
 	h.mu.Unlock()
 	if unlinked {
 		return nil
+	}
+	if fenced, ferr := h.fencedPostCommitReconcileErr(snap, detachCtx); fenced {
+		return ferr
 	}
 	if !hasHandleMode && !snap.hasCommitMode && curModeSeq == snap.origModeSeq &&
 		!snap.hasInherited && snap.inheritedPutGen == 0 && snap.shadowedPutGen == 0 &&
@@ -340,6 +343,9 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 	}
 	if lockedPath == "" {
 		unlockTarget()
+		if fenced, ferr := h.fencedPostCommitReconcileErr(snap, detachCtx); fenced {
+			return ferr
+		}
 		return nil
 	}
 	defer func() {
@@ -369,8 +375,11 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 
 	needApply, modeSnapshot, seqSnapshot, err := h.applyPostCommitMode(modeCtx, snap, view.hasLiveInherited, view.liveInheritedMode, preApplyModeGen)
 
+	if fenced, ferr := h.fencedPostCommitReconcileErr(snap, detachCtx); fenced {
+		return ferr
+	}
 	h.mu.Lock()
-	unlinked = h.unlinked || h.ambiguousRenameFence
+	unlinked = h.unlinked
 	curPath := h.path
 	h.mu.Unlock()
 	if unlinked || curPath == "" {
@@ -430,7 +439,8 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 		}
 		if newPath == "" {
 			newUnlock()
-			return false, nil
+			_, ferr := h.fencedPostCommitReconcileErr(snap, detachCtx)
+			return false, ferr
 		}
 		lockedPath = newPath
 		unlockTarget = newUnlock
@@ -458,8 +468,12 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 			if pairErr != nil {
 				return handleRelockFailure(pairErr)
 			}
+			if fenced, ferr := h.fencedPostCommitReconcileErr(snap, detachCtx); fenced {
+				pairUnlock()
+				return ferr
+			}
 			h.mu.Lock()
-			unlinked = h.unlinked || h.ambiguousRenameFence
+			unlinked = h.unlinked
 			curPath = h.path
 			h.mu.Unlock()
 			if unlinked || curPath == "" {
@@ -619,9 +633,13 @@ func (h *bufferingHandle) applyPostCommitMode(
 	h.modeMu.Lock()
 	defer h.modeMu.Unlock()
 	h.mu.Lock()
-	if h.unlinked || h.ambiguousRenameFence {
+	if h.unlinked {
 		h.mu.Unlock()
 		return false, 0, 0, nil
+	}
+	if h.ambiguousRenameFence {
+		h.mu.Unlock()
+		return false, 0, 0, errFencedPostCommitMode()
 	}
 	var needApply bool
 	var modeSnapshot uint32

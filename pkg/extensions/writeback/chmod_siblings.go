@@ -193,12 +193,37 @@ func (h *bufferingHandle) hasUnlandedCacheObligationLocked() bool {
 		len(h.cacheAncestorGens) > 0
 }
 
+func errFencedPostCommitMode() error {
+	return fs.StatusErrorOf(gofuse.Status(syscall.EIO))
+}
+
 func (h *bufferingHandle) checkFencedPostCommitModeLocked(syncCacheUpload bool) (bool, error) {
 	if !h.ambiguousRenameFence {
 		return false, nil
 	}
 	unsettled := !h.releasing || syncCacheUpload || h.dirty || h.hasPendingMode || h.stagedToCache ||
 		h.hasUnlandedCacheObligationLocked() || h.postCommitFailureSeq != 0 || h.postCommitSupersedesGen != 0
+	if unsettled {
+		return true, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
+	}
+	return true, nil
+}
+
+func (h *bufferingHandle) fencedPostCommitReconcileErr(snap postCommitModeSnap, detachCtx bool) (bool, error) {
+	h.mu.Lock()
+	if !h.ambiguousRenameFence {
+		h.mu.Unlock()
+		return false, nil
+	}
+	if h.unlinked {
+		h.mu.Unlock()
+		return true, nil
+	}
+	unsettled := !h.releasing || !detachCtx || h.dirty || h.hasPendingMode || h.stagedToCache ||
+		h.hasUnlandedCacheObligationLocked() || h.postCommitFailureSeq != 0 || h.postCommitSupersedesGen != 0 ||
+		snap.hasCommitMode || snap.hasInherited || snap.inheritedPutGen != 0 || snap.shadowedPutGen != 0 ||
+		snap.failureSeq != 0 || snap.supersedesQueueGen != 0
+	h.mu.Unlock()
 	if unsettled {
 		return true, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 	}

@@ -2576,10 +2576,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		// a default 0644 reply would clobber it (chmod/12: chmod 0777, write,
 		// fstat → 0644).
 		if attr, ok := w.pendingAttr(op.Path); ok {
-			if dirtySize, hasDirty := w.liveDirtySizeForInode(0, op.Path); hasDirty {
+			var pendOrigin staging.OriginProvenance
+			if pmeta, ptrack := w.pendingMetaTrack(op.Path); pmeta != nil && ptrack == pendingGenCache {
+				pendOrigin = pmeta.Origin()
+			}
+			if dirtySize, hasDirty := w.liveDirtySizeForInodeForOrigin(0, op.Path, pendOrigin); hasDirty {
 				attr.Size = dirtySize
 			}
-			if mode, hasMode := w.livePendingHandleMode(op.Path); hasMode {
+			if mode, hasMode := w.livePendingHandleModeForOrigin(op.Path, pendOrigin); hasMode {
 				attr.Mode = (attr.Mode &^ 0o7777) | (mode & 0o7777)
 			}
 			return fs.Result{Attr: &attr}, nil
@@ -2598,9 +2602,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		}
 		res, err := next(ctx, op)
 		if err == nil && res.Attr != nil {
-			dirtySize, hasDirty := w.liveDirtySizeForInode(0, op.Path)
-			meta, hasPending := w.pendingImageMeta(op.Path)
-			liveMode, hasLiveMode := w.livePendingHandleMode(op.Path)
+			attrOrigin := staging.OriginProvenance{ResourceID: res.Attr.ResourceID}
+			dirtySize, hasDirty := w.liveDirtySizeForInodeForOrigin(0, op.Path, attrOrigin)
+			meta, hasPending := w.pendingImageMetaForOrigin(op.Path, attrOrigin)
+			liveMode, hasLiveMode := w.livePendingHandleModeForOrigin(op.Path, attrOrigin)
 			if res.Attr.Kind != fs.KindDir && hadLocalPending && !hasDirty && !hasPending && !hasLiveMode {
 				refetchOp := *op
 				refetchOp.BypassNamespaceCache = true
@@ -2611,9 +2616,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				if res.Attr == nil {
 					return fs.Result{}, syscall.EIO
 				}
-				dirtySize, hasDirty = w.liveDirtySizeForInode(0, op.Path)
-				meta, hasPending = w.pendingImageMeta(op.Path)
-				liveMode, hasLiveMode = w.livePendingHandleMode(op.Path)
+				attrOrigin = staging.OriginProvenance{ResourceID: res.Attr.ResourceID}
+				dirtySize, hasDirty = w.liveDirtySizeForInodeForOrigin(0, op.Path, attrOrigin)
+				meta, hasPending = w.pendingImageMetaForOrigin(op.Path, attrOrigin)
+				liveMode, hasLiveMode = w.livePendingHandleModeForOrigin(op.Path, attrOrigin)
 			}
 			// An overwrite without a pending mode cannot synthesize the
 			// whole attr (the remote owns the mode), but its SIZE is newer
@@ -2800,16 +2806,18 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// concurrent fd just wrote). Flush the writer BEFORE checking
 			// pendingAttr/hasPendingLocalState so the pending serve below
 			// immediately sees the staged image and updated size.
-			if h := w.dirtyLiveWriterAtPath(op.Path, nil); h != nil && op.Flags&uint32(syscall.O_ACCMODE) == uint32(syscall.O_RDONLY) && !w.rolledBack.Load() {
-				if ferr := h.Flush(ctx); ferr != nil {
-					if errors.Is(ferr, errLayerRolledBack) && w.rolledBack.Load() {
-						return w.dispatch(ctx, op, next)
+			if op.Flags&uint32(syscall.O_ACCMODE) == uint32(syscall.O_RDONLY) && !w.rolledBack.Load() {
+				if h := w.dirtyLiveWriterAtPath(op.Path, nil); h != nil {
+					if ferr := h.Flush(ctx); ferr != nil {
+						if errors.Is(ferr, errLayerRolledBack) && w.rolledBack.Load() {
+							return w.dispatch(ctx, op, next)
+						}
+						// The flush is what makes the writer's newest bytes
+						// visible to this read; continuing would serve the
+						// stale remote image as success (ENOSPC staging, a
+						// failed journal append, an upload error).
+						return fs.Result{}, ferr
 					}
-					// The flush is what makes the writer's newest bytes
-					// visible to this read; continuing would serve the
-					// stale remote image as success (ENOSPC staging, a
-					// failed journal append, an upload error).
-					return fs.Result{}, ferr
 				}
 			}
 			// v1 close-to-open: a read-only re-open of a path whose image
@@ -7229,12 +7237,33 @@ func (w *Writeback) overlayPendingListAttrs(dir string, entries []fs.Entry) []fs
 // evidence — no payload, Size deliberately zero) must not masquerade as a
 // staged image and overwrite the remote's real size in stat/list replies.
 func (w *Writeback) pendingImageMeta(path string) (*staging.WriteBackMeta, bool) {
-	meta, ok := w.pendingMeta(path)
-	if !ok || meta == nil {
+	return w.pendingImageMetaForOrigin(path, staging.OriginProvenance{})
+}
+
+func (w *Writeback) pendingImageMetaForOrigin(path string, matchOrigin staging.OriginProvenance) (*staging.WriteBackMeta, bool) {
+	meta, track := w.pendingMetaTrack(path)
+	if meta == nil {
 		return nil, false
 	}
 	if meta.Kind == staging.PendingConflict && meta.WitnessOnly {
 		return nil, false
+	}
+	if track == pendingGenCache {
+		if matchOrigin.ResourceID != "" && meta.OriginResourceID != "" && matchOrigin.ResourceID != meta.OriginResourceID {
+			return nil, false
+		}
+		if matchOrigin.ResourceID == "" {
+			if preferred := w.handleFor(path); preferred != nil {
+				if preferred.mu.TryLock() {
+					incompatible := preferred.path == path && preferred.isLinkedActiveLocked() && !preferred.releasing &&
+						!preferred.compatibleCacheMetaLocked(meta)
+					preferred.mu.Unlock()
+					if incompatible {
+						return nil, false
+					}
+				}
+			}
+		}
 	}
 	return meta, true
 }
@@ -7741,8 +7770,9 @@ func (w *Writeback) trackLocked(h *bufferingHandle) {
 	hPath := h.path
 	hIno := h.ino
 	hObjGen := h.objGen
+	unlandedNew := h.isNew && !h.landed
 	h.mu.Unlock()
-	w.liveSet.Store(h, &handleInfo{path: hPath, ino: hIno})
+	w.liveSet.Store(h, &handleInfo{path: hPath, ino: hIno, mayBeUnlandedNew: unlandedNew})
 	if writable {
 		w.live.Store(hPath, h)
 	}
@@ -7778,14 +7808,15 @@ func (w *Writeback) hasOtherTrackedHandle(path string, except *bufferingHandle) 
 // stalled holder must not hang an enumeration), so identity fields are
 // read from this atomically-swapped pointer instead of the handle.
 type handleInfo struct {
-	path string
-	ino  uint64
+	path             string
+	ino              uint64
+	mayBeUnlandedNew bool
 }
 
 func (h *bufferingHandle) infoSnapshot() *handleInfo {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return &handleInfo{path: h.path, ino: h.ino}
+	return &handleInfo{path: h.path, ino: h.ino, mayBeUnlandedNew: h.isNew && !h.landed}
 }
 
 // untrackAndLast removes h from the registry and reports whether it was
@@ -9089,7 +9120,7 @@ func (w *Writeback) applyDeferredRetargets(handles []*bufferingHandle) {
 		slotOld := h.path
 		h.path = next
 		h.wakeStageNameWaitersLocked()
-		w.liveSet.Store(h, &handleInfo{path: next, ino: h.ino})
+		w.liveSet.Store(h, &handleInfo{path: next, ino: h.ino, mayBeUnlandedNew: h.isNew && !h.landed})
 		if rt, ok := h.inner.(interface{ RetargetTo(newPath string) }); ok {
 			rt.RetargetTo(next)
 		}
@@ -9213,7 +9244,7 @@ func (w *Writeback) retargetExactFollowers(oldPath, newPath string, scope *exact
 			h.wakeStageNameWaitersLocked()
 			// Refresh the registry snapshot under the same lock: the
 			// lock-free sibling sweeps read identity from it.
-			w.liveSet.Store(h, &handleInfo{path: next, ino: h.ino})
+			w.liveSet.Store(h, &handleInfo{path: next, ino: h.ino, mayBeUnlandedNew: h.isNew && !h.landed})
 			// The wrapped read handle is path-bound too (core's SyncHandle
 			// fetches by its own path): rebind it or the fd keeps reading
 			// the doomed name — which a later replacement owns (#1029).
@@ -9675,6 +9706,11 @@ func (w *Writeback) openLiveUnlandedHandleWithWindow(ctx context.Context, op *fs
 		w.regMu.Lock()
 		candidates := make([]*bufferingHandle, 0, len(w.liveByPath[op.Path]))
 		for h := range w.liveByPath[op.Path] {
+			if v, ok := w.liveSet.Load(h); ok {
+				if snap, iok := v.(*handleInfo); iok && snap != nil && !snap.mayBeUnlandedNew {
+					continue
+				}
+			}
 			candidates = append(candidates, h)
 		}
 		w.regMu.Unlock()
@@ -9967,13 +10003,26 @@ func (w *Writeback) activeObjGenAtPathForOrigin(path string, origin staging.Orig
 		return 0
 	}
 	w.regMu.Lock()
-	handles := make([]*bufferingHandle, 0, len(w.liveByPath[path]))
-	for h := range w.liveByPath[path] {
-		handles = append(handles, h)
+	if len(w.liveByObj) == 0 || len(w.liveByPath[path]) == 0 {
+		w.regMu.Unlock()
+		return 0
+	}
+	var handles []*bufferingHandle
+	for gen, oset := range w.liveByObj {
+		if gen == 0 {
+			continue
+		}
+		for h := range oset {
+			if _, atPath := w.liveByPath[path][h]; atPath {
+				handles = append(handles, h)
+			}
+		}
 	}
 	w.regMu.Unlock()
 	for _, h := range handles {
-		h.mu.Lock()
+		if !h.mu.TryLock() {
+			continue
+		}
 		ok := h.path == path && !h.unlinked && !h.closed && !h.ambiguousRenameFence &&
 			h.objGen != 0 && h.compatibleOriginLocked(origin, 0)
 		gen := h.objGen
@@ -10052,6 +10101,7 @@ func (w *Writeback) bindExistingOpenPostWindow(effPath string, h *bufferingHandl
 			owner, _, busy := w.visibleImageOwner(hID.ino, effPath, h, hID)
 			if busy {
 				if time.Now().After(deadline) {
+					attrOut.Rev = 0
 					break
 				}
 				time.Sleep(samePathDirtyWaitInterval)
@@ -10062,6 +10112,7 @@ func (w *Writeback) bindExistingOpenPostWindow(effPath string, h *bufferingHandl
 			}
 			if !owner.mu.TryLock() {
 				if time.Now().After(deadline) {
+					attrOut.Rev = 0
 					break
 				}
 				time.Sleep(samePathDirtyWaitInterval)
@@ -10081,6 +10132,7 @@ func (w *Writeback) bindExistingOpenPostWindow(effPath string, h *bufferingHandl
 			if time.Now().After(deadline) {
 				break
 			}
+			time.Sleep(samePathDirtyWaitInterval)
 		}
 	}
 }
