@@ -15,6 +15,13 @@ import (
 
 const DefaultDrainTimeout = 30 * time.Second
 
+const OpBindingRefresh = "binding-refresh"
+
+type BindingRefreshRequest struct {
+	TenantID string `json:"tenant_id"`
+	Path     string `json:"path"`
+}
+
 type DrainRequest struct {
 	// Op is "" or "drain" (default), "status"/"ping", "switch", or "switch-operation".
 	Op        string `json:"op,omitempty"`
@@ -134,11 +141,31 @@ func RequestDrain(ctx context.Context, socketPath string, timeout time.Duration)
 // RequestStatus pings the mount control socket with Op=status/ping.
 // This does not touch FUSE readdir and never reaches the remote backend.
 func RequestStatus(ctx context.Context, socketPath string, timeout time.Duration) (*StatusResponse, error) {
-	if socketPath == "" {
-		return nil, fmt.Errorf("missing mount control socket")
-	}
 	if timeout <= 0 {
 		timeout = 5 * time.Second
+	}
+	return exchangeStatus(ctx, socketPath, timeout, DrainRequest{Op: "ping", TimeoutMS: timeout.Milliseconds()})
+}
+
+// RequestBindingRefresh waits for the ordinary mount of the specified tenant to refresh Path.
+func RequestBindingRefresh(ctx context.Context, socketPath string, req BindingRefreshRequest) error {
+	request := struct {
+		DrainRequest
+		BindingRefreshRequest
+	}{
+		DrainRequest:          DrainRequest{Op: OpBindingRefresh},
+		BindingRefreshRequest: req,
+	}
+	_, err := exchangeStatus(ctx, socketPath, DefaultDrainTimeout, request)
+	if err != nil {
+		return fmt.Errorf("refresh binding via %s: %w", socketPath, err)
+	}
+	return nil
+}
+
+func exchangeStatus(ctx context.Context, socketPath string, timeout time.Duration, req any) (*StatusResponse, error) {
+	if socketPath == "" {
+		return nil, fmt.Errorf("missing mount control socket")
 	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
@@ -154,7 +181,6 @@ func RequestStatus(ctx context.Context, socketPath string, timeout time.Duration
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
-	req := DrainRequest{Op: "ping", TimeoutMS: timeout.Milliseconds()}
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
 		return nil, fmt.Errorf("write status request: %w", err)
 	}

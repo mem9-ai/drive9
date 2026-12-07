@@ -537,6 +537,9 @@ func buildViewRuntime(
 		}
 	}
 	f.mountPt, f.rootTag, f.srvTag = localCfg.MountPoint, remoteRoot, localCfg.Server
+	if binding.LayerID == "" {
+		f.publishedReadClient = cl
+	}
 	f.viewLocalState = localCfg.LocalRoot != ""
 	if sseExt != nil {
 		sseExt.Attach(f.Ctx.Inodes, f.Ctx.Notify)

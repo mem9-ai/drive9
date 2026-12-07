@@ -171,7 +171,7 @@ func (m *InodeToPath) LookupWithIdentity(path, resourceID string, nlink uint32, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if ino := m.reusableInoAtLocked(path, isDir); ino != 0 {
+	if ino := m.reusableInoAtLocked(path, resourceID, isDir); ino != 0 {
 		entry := m.byInode[ino]
 		entry.Nlookup++
 		m.updateEntryLocked(entry, path, resourceID, nlink, isDir, size, mtime)
@@ -226,7 +226,7 @@ func (m *InodeToPath) EnsureInodeWithIdentity(path, resourceID string, nlink uin
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if ino := m.reusableInoAtLocked(path, isDir); ino != 0 {
+	if ino := m.reusableInoAtLocked(path, resourceID, isDir); ino != 0 {
 		entry := m.byInode[ino]
 		m.updateEntryLocked(entry, path, resourceID, nlink, isDir, size, mtime)
 		return ino
@@ -552,7 +552,7 @@ func (m *InodeToPath) EnsureInodeNoUpdate(path string, isDir bool, size int64, m
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if ino := m.reusableInoAtLocked(path, isDir); ino != 0 {
+	if ino := m.reusableInoAtLocked(path, "", isDir); ino != 0 {
 		return ino
 	}
 
@@ -1432,6 +1432,17 @@ func (m *InodeToPath) Remove(path string) {
 	m.removePathLocked(path, false, false)
 }
 
+// detachBindingPaths separates new directory lookups from inodes still held by old descriptors.
+func (m *InodeToPath) detachBindingPaths(paths []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, path := range paths {
+		if entry := m.byInode[m.byPath[path]]; entry != nil {
+			m.detachPathLocked(entry, path)
+		}
+	}
+}
+
 // SurvivorOfInode returns a remaining path of ino other than doomed: the
 // unlink-survivor target for handles keyed at the doomed name. byPath may
 // already have dropped doomed; the inode's path set still knows its
@@ -1559,7 +1570,7 @@ func inodeResourceKey(resourceID string, isDir bool) string {
 // CREATE/MKNOD/SYMLINK/MKDIR reply that hands that nodeid back with a
 // different file type is rejected with EIO — so the name is detached from
 // the old entry and the caller allocates a fresh inode.
-func (m *InodeToPath) reusableInoAtLocked(path string, isDir bool) uint64 {
+func (m *InodeToPath) reusableInoAtLocked(path, resourceID string, isDir bool) uint64 {
 	ino, ok := m.byPath[path]
 	if !ok {
 		return 0
@@ -1569,7 +1580,7 @@ func (m *InodeToPath) reusableInoAtLocked(path string, isDir bool) uint64 {
 		delete(m.byPath, path)
 		return 0
 	}
-	if ino != 1 && entry.IsDir != isDir {
+	if ino != 1 && (entry.IsDir != isDir || publishedIdentityChanged(entry.ResourceID, resourceID)) {
 		m.detachPathLocked(entry, path)
 		return 0
 	}
