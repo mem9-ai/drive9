@@ -2,16 +2,12 @@
 
 TiDB Cloud Filesystem ships a zero-dependency stdio **Model Context Protocol (MCP)** server (`drive9 mcp`) directly inside the `drive9` CLI binary alongside standard **Agent Skills** (`skills/drive9/SKILL.md`) and installable plugins for Claude Code and OpenAI Codex.
 
-## Prerequisites
+## Local CLI prerequisites (Claude Code and stdio hosts)
 
-1. Install the `drive9` CLI (`curl -fsSL https://drive9.ai/install.sh | sh`) or build from source (`make build-cli`).
-2. Provision or select an owner or `fs_scoped` context:
-
-```bash
-drive9 create
-# or verify an existing context:
-drive9 ctx show
-```
+1. Run `drive9 mcp --help` to check your installed CLI. If the subcommand is missing, clone `https://github.com/mem9-ai/drive9.git` and run `make build-cli` from the repository root. From that same directory, run `export PATH="$PWD/bin:$PATH"`, and check `drive9 mcp --help` again.
+2. Check the selected workspace with `drive9 ctx show`. Select an existing context with `drive9 ctx use <name>`. To provision and select a new workspace, run `drive9 create --name my-workspace` followed by `drive9 ctx use my-workspace`. Creating a context preserves any previously active one. Keep the resulting credentials in the CLI configuration.
+3. To use the selected context, remove `DRIVE9_API_KEY` and `DRIVE9_VAULT_TOKEN` from the host’s launch environment and MCP configuration. Environment credentials take precedence over the active context. If you configure the MCP command yourself, you can pin it to a named context with `drive9 mcp --context <name>`.
+4. After installing the plugin and selecting the workspace, start or restart the host from the prepared shell. A running MCP server keeps its startup credentials. Ask the host to list `/` and check for a file you recognize before writing.
 
 > **Security boundary:** `drive9 mcp` exposes filesystem and search tools only (`drive9_ls`, `drive9_stat`, `drive9_read`, `drive9_write`, `drive9_append`, `drive9_mkdir`, `drive9_mv`, `drive9_rm`, `drive9_grep`, `drive9_find`). Vault secrets, admin endpoints, and delegated vault tokens are rejected. `--root <dir>` applies a client-side path prefix (server-side symlinks are still resolved by the server); for server-enforced workspace isolation, issue an `fs_scoped` token (`drive9 token issue`). Use `--read-only` to disable all write tools and `--max-read-bytes <n>` to set the hard per-call read ceiling.
 
@@ -19,12 +15,13 @@ drive9 ctx show
 
 ## 1. Claude Code (Plugin Marketplace & Skills)
 
-Install directly from this repository once published:
+On Claude Code 2.1.292 or later, run this command in your terminal:
 
 ```bash
-/plugin marketplace add mem9-ai/drive9
-/plugin install drive9@drive9
+claude plugin install drive9 --marketplace mem9-ai/drive9
 ```
+
+Inside a Claude Code 2.1.275 or later session, `/plugin install drive9 --marketplace mem9-ai/drive9` opens the plugin details. See the [in-session command reference](https://code.claude.com/docs/en/plugins/cli-reference#plugin-in-a-session).
 
 Or add the MCP server directly:
 
@@ -40,19 +37,35 @@ claude mcp add drive9-ro -- drive9 mcp --root /workspace --read-only
 
 ## OpenAI Codex plugin
 
-Install a CLI build that includes `drive9 mcp` on your PATH and select a
-TiDB Cloud Filesystem context as described above. In Codex CLI 0.167.0, add the
-Git marketplace and install its plugin:
+The Codex plugin connects directly to a regional HTTPS MCP endpoint using OAuth.
+Install the package for the region that holds your workspace. It does not require
+the Drive9 CLI or use its selected context.
 
-```bash
+**AWS US West (Oregon)** uses `https://aws-us-west-2.drive9.ai/mcp`. Install
+the repository plugin in Codex CLI 0.167.0 or later:
+
+```sh
 codex plugin marketplace add mem9-ai/drive9
 codex plugin add drive9@drive9
 ```
 
-During development, pass the absolute path to your checkout in place of
-`mem9-ai/drive9`. Start a new Codex session. The installed plugin loads the
-`drive9:drive9` skill and starts the `drive9` MCP server over stdio. Ask Codex
-to list a directory in your selected filesystem or read an existing file.
+**Another region:** get the HTTPS MCP endpoint for your workspace from its operator.
+From a checkout of this repository, build a local marketplace in a new directory and
+install it in place of the US West marketplace:
+
+```sh
+python3 integrations/agent-plugins/package.py ./drive9-regional --marketplace --endpoint "$MCP_ENDPOINT"
+codex plugin marketplace add "$PWD/drive9-regional"
+codex plugin add drive9@drive9
+```
+
+When switching an existing installation, remove the old plugin and marketplace
+with `codex plugin remove drive9@drive9` and `codex plugin marketplace remove drive9`
+before adding the new marketplace. Keep the regional marketplace directory for updates.
+Run `codex mcp login drive9`, then start a new Codex session. Check the
+regional host in the browser before granting filesystem access. Ask Codex to list
+`/` and confirm a familiar file before writing. Switching the endpoint changes
+where you connect; it does not move files between regions.
 
 ## 2. Cursor, Claude Desktop, and Windsurf
 

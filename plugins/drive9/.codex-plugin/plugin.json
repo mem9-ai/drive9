@@ -1,7 +1,7 @@
 {
   "name": "drive9",
-  "version": "0.2.0",
-  "description": "TiDB Cloud Filesystem for AI agents with native stdio MCP server and Agent Skill.",
+  "version": "0.4.0",
+  "description": "Read, write, and search files in your TiDB Cloud Filesystem workspace.",
   "author": {
     "name": "mem9-ai"
   },
@@ -12,6 +12,25 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "TiDB Cloud Filesystem",
-    "shortDescription": "Work with persistent files from Codex."
+    "shortDescription": "Read and search project files",
+    "longDescription": "Use your selected TiDB Cloud Filesystem workspace to keep notes, search project files, and pick up work in a later session.",
+    "category": "Productivity",
+    "websiteURL": "https://www.pingcap.com/tidb/tidb-cloud-filesystem/",
+    "logo": "./assets/icon.png",
+    "defaultPrompt": [
+      "List the files at the root of my workspace.",
+      "Search /review for the phrase launch date.",
+      "Read /review/notes.txt."
+    ],
+    "developerName": "PingCAP",
+    "capabilities": [
+      "Read files",
+      "Write files",
+      "Search files"
+    ],
+    "supportURL": "https://docs.pingcap.com/tidbcloud/tidb-cloud-support/",
+    "privacyPolicyURL": "https://www.pingcap.com/privacy-policy/",
+    "termsOfServiceURL": "https://www.pingcap.com/legal/tidb-cloud-services-agreement/",
+    "composerIcon": "./assets/icon.png"
   }
 }

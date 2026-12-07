@@ -1,0 +1,9 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "drive9": {
+      "type": "streamable-http",
+      "url": "https://aws-us-west-2.drive9.ai/mcp"
+    }
+  }
+}
