@@ -33,6 +33,10 @@ func Layer(c *client.Client, args []string) error {
 		return LayerInspect(c, args[1:])
 	case "fork":
 		return LayerFork(c, args[1:])
+	case "publish":
+		return layerPublish(c, args[1:])
+	case "bind", "binding", "unbind":
+		return layerBinding(c, args[0], args[1:])
 	case "merge":
 		return LayerMerge(c, args[1:])
 	case "rm", "delete":
@@ -43,7 +47,7 @@ func Layer(c *client.Client, args []string) error {
 }
 
 func layerUsage() string {
-	return "usage: drive9 fs layer <create|ls|inspect|fork|merge|rm>"
+	return "usage: drive9 fs layer <create|ls|inspect|fork|publish|bind|binding|unbind|merge|rm>"
 }
 
 func LayerCreate(c *client.Client, args []string) error {

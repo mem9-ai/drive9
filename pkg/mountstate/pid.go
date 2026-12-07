@@ -81,6 +81,36 @@ func controlSocketPathForCanonical(canonical string) string {
 	return filepath.Join(controlSocketDir(uid), "drive9-mount-"+hex.EncodeToString(sum[:8])+".sock")
 }
 
+// ListControlSockets discovers sockets in the current user's private mount state directory.
+func ListControlSockets() ([]string, error) {
+	dir := stateDir()
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := checkStateDirInfo(dir, info); err != nil {
+		return nil, err
+	}
+	if _, ok := stateDirOwnerUID(info); ok && info.Mode().Perm() != 0o700 {
+		return nil, fmt.Errorf("mount state directory %s must have mode 0700", dir)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var sockets []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.Type()&os.ModeSocket != 0 && strings.HasPrefix(name, "drive9-mount-") && strings.HasSuffix(name, ".sock") {
+			sockets = append(sockets, filepath.Join(dir, name))
+		}
+	}
+	return sockets, nil
+}
+
 // ControlSocketPathCandidates is the write path plus, only if that socket is
 // missing, a bounded EvalSymlinks fallback for pre-upgrade binaries.
 func ControlSocketPathCandidates(mountPoint string) []string {

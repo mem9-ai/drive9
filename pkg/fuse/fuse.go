@@ -2,9 +2,7 @@
 // pkg/fs composition framework. It owns kernel request translation, the
 // inode and handle tables, and fs.Context assembly: namespace operations
 // dispatch through the fs.Chain, data operations dispatch through fs.Handle
-// decorator chains captured at open time. The engine (remote transport) and
-// every policy arrive as fs.Handler plugins; nothing drive9-specific lives
-// here.
+// decorator chains captured at open time.
 package fuse
 
 import (
@@ -29,6 +27,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/text/unicode/norm"
 
+	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/dircache"
@@ -113,6 +112,7 @@ type Options struct {
 type FS struct {
 	layerFence           *layerMountBinding
 	gofuse.RawFileSystem // ENOSYS defaults for opcodes outside the fs vocabulary
+	publishedReadClient  *client.Client
 
 	chain *fs.Chain
 	// Ctx is the framework Context shared with every plugin. Its Inodes,
@@ -1281,6 +1281,9 @@ type dirHandle struct {
 	entries     []fs.Entry // stable snapshot for one enumeration sequence
 	snapshotSeq uint64     // inode metadata sequence captured before snapshot load
 
+	// A retired snapshot may still supply names, but cannot populate current dentries.
+	bindingChanged atomic.Bool
+
 	// stale records a reset that could not take the read token: the next
 	// enumeration (which holds it) must drop the snapshot.
 	staleMu sync.Mutex
@@ -1775,7 +1778,12 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	// An unlinked-while-open inode serves attrs from the entry (v1): the
 	// name is gone (negative row), but the open fd's fstat must keep
 	// answering with nlink=0 and the remembered size/mode.
-	if entry, ok := f.inodes.GetEntry(input.NodeId); ok && entry.Unlinked {
+	handle, hasHandle := f.handles.get(input.Fh())
+	pinned := false
+	if hasHandle && handle.ino == input.NodeId {
+		_, pinned = handle.h.(*publishedFileHandle)
+	}
+	if entry, ok := f.inodes.GetEntry(input.NodeId); ok && (entry.Unlinked || pinned) {
 		f.fillAttr(entryToAttr(entry), input.NodeId, &out.Attr)
 		out.SetTimeout(f.attrTTL)
 		return gofuse.OK
@@ -1815,6 +1823,9 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	}
 	if res.Attr == nil {
 		return gofuse.EIO
+	}
+	if entry, ok := f.inodes.GetEntry(input.NodeId); ok && publishedIdentityChanged(entry.ResourceID, res.Attr.ResourceID) {
+		return gofuse.Status(syscall.ESTALE)
 	}
 	// v1 getAttrOnce wrote the fresh stat back into the inode entry: size,
 	// revision, mode, and identity update so later listing-driven views
@@ -3240,7 +3251,8 @@ func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 		}
 	}
 	var openAttr *fs.Attr
-	if entry, eok := f.inodes.GetEntry(input.NodeId); eok && entry.HasMode && !entry.Unlinked {
+	entry, hasEntry := f.inodes.GetEntry(input.NodeId)
+	if hasEntry && entry.HasMode && !entry.Unlinked {
 		kind := fs.KindFile
 		if entry.IsDir {
 			kind = fs.KindDir
@@ -3255,7 +3267,13 @@ func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 		}
 	}
 	start := time.Now()
-	res, err := f.dispatchErr(ctx, &fs.Op{Kind: fs.OpCreate, Path: path, Flags: input.Flags, Ino: input.NodeId, Kernel: input, Caller: caller, OpenAttr: openAttr})
+	var res fs.Result
+	var err error
+	if f.publishedReadClient != nil && hasEntry && client.IsPublishedResourceID(entry.ResourceID) {
+		res, err = f.openPublishedFile(ctx, path, entry, input.Flags)
+	} else {
+		res, err = f.dispatchErr(ctx, &fs.Op{Kind: fs.OpCreate, Path: path, Flags: input.Flags, Ino: input.NodeId, Kernel: input, Caller: caller, OpenAttr: openAttr})
+	}
 	st := openInterruptStatus(cancel, input.Flags, fs.StatusOf(err))
 	f.recordFuseOp(fs.OpCreate.String(), st, time.Since(start), 0)
 	if err != nil {
@@ -3857,6 +3875,9 @@ func childPathOf(dir, name string) string {
 //
 // The caller holds the handle's read token.
 func (f *FS) dirHandlePath(dh *dirHandle) (string, bool) {
+	if dh.bindingChanged.Load() && dh.entries != nil {
+		return dh.path, true
+	}
 	return f.inodes.GetPath(dh.ino)
 }
 
@@ -3871,14 +3892,15 @@ func (f *FS) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.D
 		return gofuse.EINTR
 	}
 	defer dh.unlockRead()
+	if dh.takeStale() {
+		dh.entries = nil
+	}
 	dirPath, ok := f.dirHandlePath(dh)
 	if !ok {
 		return gofuse.ENOENT
 	}
-	if dh.takeStale() {
-		dh.entries = nil
-	}
-	if dh.entries == nil || (f.gvisorCompat && input.Offset == 0) {
+	retired := dh.bindingChanged.Load() && dh.entries != nil
+	if dh.entries == nil || (!retired && f.gvisorCompat && input.Offset == 0) {
 		// gVisor rewinds one host FD: treat offset-zero as a new
 		// enumeration sequence and refetch (v1 loadDirHandleEntriesForRead
 		// with refresh) — drop the cached snapshot too, or the TTL window
@@ -3890,6 +3912,7 @@ func (f *FS) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.D
 		if st := f.loadDirEntries(cancel, input, dh, dirPath); st != gofuse.OK {
 			return st
 		}
+		dh.bindingChanged.Store(false)
 	}
 	// POSIX readdir yields "." and ".." first: they occupy offsets 1 and 2,
 	// real entry i occupies i+3, so the kernel can resume past the synthetic
@@ -3907,6 +3930,12 @@ func (f *FS) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.D
 	for i := realStart; i < len(dh.entries); i++ {
 		e := &dh.entries[i]
 		if !validDirEntryName(e.Name) {
+			continue
+		}
+		if retired {
+			if !out.AddDirEntry(gofuse.DirEntry{Name: e.Name, Mode: modeBitsOf(e.Attr), Off: uint64(i + len(dots) + 1)}) {
+				break
+			}
 			continue
 		}
 		// Plain READDIR does not pin kernel lookups: observe-only inodes.
@@ -3957,14 +3986,15 @@ func (f *FS) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofu
 		return gofuse.EINTR
 	}
 	defer dh.unlockRead()
+	if dh.takeStale() {
+		dh.entries = nil
+	}
 	dirPath, ok := f.dirHandlePath(dh)
 	if !ok {
 		return gofuse.ENOENT
 	}
-	if dh.takeStale() {
-		dh.entries = nil
-	}
-	if dh.entries == nil || (f.gvisorCompat && input.Offset == 0) {
+	retired := dh.bindingChanged.Load() && dh.entries != nil
+	if dh.entries == nil || (!retired && f.gvisorCompat && input.Offset == 0) {
 		if f.gvisorCompat && input.Offset == 0 && f.Ctx.DirCache != nil {
 			f.Ctx.DirCache.Invalidate(dirPath)
 		}
@@ -3972,6 +4002,7 @@ func (f *FS) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofu
 		if st := f.loadDirEntries(cancel, input, dh, dirPath); st != gofuse.OK {
 			return st
 		}
+		dh.bindingChanged.Store(false)
 	}
 	// READDIRPLUS treats a known inode as a lookup reference the kernel will
 	// FORGET later. Emit "." / ".." with FUSE_UNKNOWN_INO and no attributes
@@ -3994,6 +4025,12 @@ func (f *FS) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofu
 	for i := realStart; i < len(dh.entries); i++ {
 		e := &dh.entries[i]
 		if !validDirEntryName(e.Name) {
+			continue
+		}
+		if retired {
+			if out.AddDirLookupEntry(gofuse.DirEntry{Name: e.Name, Mode: modeBitsOf(e.Attr), Off: uint64(i + len(dots) + 1)}) == nil {
+				break
+			}
 			continue
 		}
 		// READDIRPLUS responses pin kernel lookups, like LOOKUP. The

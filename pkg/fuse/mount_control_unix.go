@@ -173,7 +173,7 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 		_ = json.NewEncoder(conn).Encode(response)
 		return
 	}
-	if op != "" && op != "drain" {
+	if op != "" && op != "drain" && op != mountcontrol.OpBindingRefresh {
 		s.writeControlError(conn, "unsupported_operation", fmt.Errorf("unsupported mount operation %q", op))
 		return
 	}
@@ -181,6 +181,18 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 	_ = conn.SetDeadline(time.Now().Add(timeout + 5*time.Second))
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+	if op == mountcontrol.OpBindingRefresh {
+		if s.view == nil {
+			s.writeControlError(conn, "unsupported_operation", errors.New("binding refresh requires an ordinary mount runtime"))
+			return
+		}
+		if err := s.view.refreshLayerBinding(ctx, req.BindingRefreshRequest); err != nil {
+			s.writeControlError(conn, "binding_refresh_failed", err)
+			return
+		}
+		_ = json.NewEncoder(conn).Encode(mountcontrol.StatusResponse{OK: true})
+		return
+	}
 	var resp mountcontrol.DrainResponse
 	if s.view != nil {
 		resp = s.view.drain(ctx)
@@ -198,6 +210,7 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 type mountControlFrame struct {
 	mountcontrol.DrainRequest
 	mountcontrol.SwitchRequest
+	mountcontrol.BindingRefreshRequest
 }
 
 func readMountControlFrame(reader *bufio.Reader) (mountControlFrame, error) {

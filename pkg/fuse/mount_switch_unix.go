@@ -13,6 +13,7 @@ import (
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/mountcontrol"
+	"github.com/mem9-ai/drive9/pkg/mountpath"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
@@ -64,6 +65,45 @@ func (s *mountViewSwitch) currentRuntime() *mountRuntime {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.current
+}
+
+func (s *mountViewSwitch) refreshLayerBinding(ctx context.Context, req mountcontrol.BindingRefreshRequest) (err error) {
+	path, err := viewprotocol.CanonicalizeViewPath(req.Path)
+	if err != nil || path == "/" || req.TenantID == "" {
+		return errors.New("invalid binding refresh request")
+	}
+	local, inside := mountpath.ToLocal(s.remoteRoot, path)
+	if !inside {
+		if !viewprotocol.PathWithinBaseRoot(path, s.remoteRoot) {
+			return nil
+		}
+		local = "/"
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.current.binding.LayerID != "" || s.cfg.Token != "" {
+		return nil
+	}
+	tenantID, err := s.baseClient.GetMigrationTenantID(ctx)
+	if err != nil || tenantID != req.TenantID {
+		return err
+	}
+	pause, err := s.adapter.admission.pause()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, pause.resume()) }()
+	if err := pause.wait(ctx); err != nil {
+		return err
+	}
+	f := s.current.fs
+	plan, paths := f.prepareBindingRefresh(local)
+	if err := plan.invalidate(ctx, s.notifier); err != nil {
+		return err
+	}
+	f.refreshBindingCaches(local, paths)
+	return ctx.Err()
 }
 
 func (s *mountViewSwitch) executeUnbind(ctx context.Context, item mountstate.PendingUnbind) error {

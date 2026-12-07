@@ -147,6 +147,10 @@ type ExtentWritePlan struct {
 // responses fail with ErrExtentNotServed so callers can fall back to the
 // classic read path.
 func (c *Client) GetExtentReadPlan(ctx context.Context, path string, start, end int64) (*ExtentReadPlan, error) {
+	return c.getExtentReadPlan(ctx, path, start, end, nil)
+}
+
+func (c *Client) getExtentReadPlan(ctx context.Context, path string, start, end int64, pinned *readSelection) (*ExtentReadPlan, error) {
 	rng := fmt.Sprintf("bytes=%d-", start)
 	if end >= 0 {
 		rng = fmt.Sprintf("bytes=%d-%d", start, end)
@@ -154,7 +158,7 @@ func (c *Client) GetExtentReadPlan(ctx context.Context, path string, start, end 
 	// Opt in to the block-plan representation: every plan request
 	// (first page and continuations) must declare support, because a
 	// non-opting read is answered with the bytes inline instead of a plan.
-	resp, err := c.readWithoutRedirectOptIn(ctx, path, rng, true)
+	resp, selection, err := c.requestFileRead(ctx, path, rng, pinned)
 	if err != nil {
 		return nil, err
 	}
@@ -168,6 +172,10 @@ func (c *Client) GetExtentReadPlan(ctx context.Context, path string, start, end 
 	if resp.StatusCode >= 300 {
 		return nil, readError(resp)
 	}
+	return decodeExtentReadPlan(resp, selection, start, end)
+}
+
+func decodeExtentReadPlan(resp *http.Response, selection readSelection, start, end int64) (*ExtentReadPlan, error) {
 	var plan ExtentReadPlan
 	if err := json.NewDecoder(resp.Body).Decode(&plan); err != nil {
 		return nil, fmt.Errorf("decode extent read plan: %w", err)
@@ -187,24 +195,53 @@ func (c *Client) GetExtentReadPlan(ctx context.Context, path string, start, end 
 			}
 		}
 	}
+	if selection.token != "" {
+		windowEnd := plan.Size
+		if end >= 0 && end < plan.Size {
+			windowEnd = end + 1
+		}
+		if start < 0 || start > windowEnd {
+			return nil, fmt.Errorf("invalid published extent window at offset %d", start)
+		}
+		cursor := start
+		for _, blk := range plan.Blocks {
+			if blk.FileOffset != cursor || blk.Length <= 0 || blk.Length > windowEnd-cursor {
+				return nil, fmt.Errorf("invalid published extent block at offset %d", cursor)
+			}
+			cursor += blk.Length
+		}
+		if (plan.NextOffset == 0 && cursor != windowEnd) ||
+			(plan.NextOffset != 0 && (plan.NextOffset != cursor || cursor == start || cursor >= windowEnd)) {
+			return nil, fmt.Errorf("incomplete published extent plan at offset %d", cursor)
+		}
+	}
 	return &plan, nil
 }
 
+func (c *Client) continueExtentReadPlan(ctx context.Context, path string, start, end, revision int64, selection *readSelection) (*ExtentReadPlan, error) {
+	plan, err := c.getExtentReadPlan(ctx, path, start, end, selection)
+	if err != nil {
+		return nil, err
+	}
+	if revision > 0 && plan.Revision > 0 && plan.Revision != revision {
+		return nil, fmt.Errorf("extent file changed during read: revision %d -> %d", revision, plan.Revision)
+	}
+	return plan, nil
+}
+
 // extentPlanReader serves an extent file sequentially from a read plan,
-// fetching continuation plans via next_offset as it advances. Whole blocks
-// are fetched per block URL; random-access sub-block reads belong to the
-// FUSE read handle, not this streaming reader.
+// fetching continuation plans via next_offset as it advances.
 type extentPlanReader struct {
-	ctx  context.Context
-	c    *Client
-	path string
+	ctx       context.Context
+	c         *Client
+	path      string
+	selection readSelection
 
 	mu     sync.Mutex
 	closed bool
 
 	plan *ExtentReadPlan
-	bi   int   // index into plan.Blocks
-	off  int64 // logical offset served so far
+	bi   int // index into plan.Blocks
 	cur  io.ReadCloser
 	// zeroLeft tracks the REMAINING length of the current zero run; zeros
 	// are synthesized on demand instead of pre-allocated, so arbitrarily
@@ -243,7 +280,6 @@ func (r *extentPlanReader) Read(p []byte) (int, error) {
 			}
 			clear(p[:n])
 			r.zeroLeft -= int64(n)
-			r.off += int64(n)
 			if n > 0 {
 				r.refreshOffset = -1
 				r.refreshCount = 0
@@ -257,7 +293,6 @@ func (r *extentPlanReader) Read(p []byte) (int, error) {
 		}
 		if r.cur != nil {
 			n, err := r.cur.Read(p)
-			r.off += int64(n)
 			if n > 0 {
 				r.refreshOffset = -1
 				r.refreshCount = 0
@@ -310,10 +345,11 @@ func (r *extentPlanReader) Read(p []byte) (int, error) {
 							end = lim
 						}
 					}
-					if fresh, perr := r.c.GetExtentReadPlan(r.ctx, r.path, blk.FileOffset, end); perr == nil && len(fresh.Blocks) > 0 {
-						if r.plan.Revision > 0 && fresh.Revision > 0 && fresh.Revision != r.plan.Revision {
-							return total, fmt.Errorf("extent file changed during read: revision %d -> %d", r.plan.Revision, fresh.Revision)
-						}
+					fresh, planErr := r.c.continueExtentReadPlan(r.ctx, r.path, blk.FileOffset, end, r.plan.Revision, &r.selection)
+					if planErr != nil {
+						return total, fmt.Errorf("refresh extent read plan: %w", planErr)
+					}
+					if len(fresh.Blocks) > 0 {
 						r.plan = fresh
 						r.bi = 0
 						continue
@@ -334,12 +370,9 @@ func (r *extentPlanReader) Read(p []byte) (int, error) {
 					end = lim
 				}
 			}
-			plan, err := r.c.GetExtentReadPlan(r.ctx, r.path, prevNext, end)
+			plan, err := r.c.continueExtentReadPlan(r.ctx, r.path, prevNext, end, r.plan.Revision, &r.selection)
 			if err != nil {
 				return total, err
-			}
-			if r.plan.Revision > 0 && plan.Revision > 0 && plan.Revision != r.plan.Revision {
-				return total, fmt.Errorf("extent file changed during read: revision %d -> %d", r.plan.Revision, plan.Revision)
 			}
 			if (plan.NextOffset > 0 && plan.NextOffset <= prevNext) || (len(plan.Blocks) == 0 && plan.NextOffset <= 0 && prevNext < plan.Size) {
 				return total, fmt.Errorf("extent read plan continuation did not advance at offset %d", prevNext)
@@ -374,20 +407,15 @@ func (r *extentPlanReader) Close() error {
 // carry the extent content-layout header) and serves it sequentially.
 // limit bounds the bytes served (ranged reads); end caps continuation
 // fetches to the caller's window. Pass limit < 0 / end < 0 for unbounded.
-func (c *Client) serveExtentPlan(ctx context.Context, path string, resp *http.Response, limit, end int64) (io.ReadCloser, error) {
+func (c *Client) serveExtentPlan(ctx context.Context, path string, resp *http.Response, selection readSelection, start, limit, end int64) (io.ReadCloser, error) {
 	defer func() { _ = resp.Body.Close() }()
-	var plan ExtentReadPlan
-	if err := json.NewDecoder(resp.Body).Decode(&plan); err != nil {
-		return nil, fmt.Errorf("decode extent read plan: %w", err)
+	plan, err := decodeExtentReadPlan(resp, selection, start, end)
+	if err != nil {
+		return nil, err
 	}
-	if plan.Revision <= 0 {
-		if revHeader := resp.Header.Get("X-Dat9-Revision"); revHeader != "" {
-			if parsed, err := strconv.ParseInt(revHeader, 10, 64); err == nil && parsed > 0 {
-				plan.Revision = parsed
-			}
-		}
-	}
-	return &extentPlanReader{ctx: ctx, c: c, path: path, plan: &plan, limit: limit, rangeEnd: end, refreshOffset: -1}, nil
+	return &extentPlanReader{
+		ctx: ctx, c: c, path: path, selection: selection, plan: plan, limit: limit, rangeEnd: end, refreshOffset: -1,
+	}, nil
 }
 
 // FetchExtentBlockRange fetches [offset, offset+length) of the object behind
@@ -407,7 +435,7 @@ func (c *Client) FetchExtentBlockRange(ctx context.Context, blockURL string, off
 	}
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
-		return resp.Body, nil
+		return &cappedBody{rc: resp.Body, remaining: length}, nil
 	case http.StatusOK:
 		// The object server ignored Range and returned the whole object:
 		// skip to the requested offset and cap at the requested length.
@@ -1616,7 +1644,7 @@ func (c *Client) putExtentAppendSlices(ctx context.Context, plan *ExtentWritePla
 // already-fetched initial read plan (plus any NextOffset continuations),
 // preallocating sparse zero runs via Truncate and writing data blocks in
 // parallel via WriteAt.
-func (c *Client) downloadExtentToFileParallel(ctx context.Context, remotePath, localPath string, out *os.File, firstPlan *ExtentReadPlan) (*DownloadSummary, error) {
+func (c *Client) downloadExtentToFileParallel(ctx context.Context, remotePath, localPath string, out *os.File, firstPlan *ExtentReadPlan, selection readSelection) (*DownloadSummary, error) {
 	startedAt := time.Now()
 	var dataBlocks []ExtentReadPlanBlock
 	cur := firstPlan
@@ -1631,12 +1659,9 @@ func (c *Client) downloadExtentToFileParallel(ctx context.Context, remotePath, l
 			break
 		}
 		prevNext := cur.NextOffset
-		next, err := c.GetExtentReadPlan(ctx, remotePath, prevNext, -1)
+		next, err := c.continueExtentReadPlan(ctx, remotePath, prevNext, -1, firstPlan.Revision, &selection)
 		if err != nil {
 			return nil, err
-		}
-		if firstPlan.Revision > 0 && next.Revision > 0 && next.Revision != firstPlan.Revision {
-			return nil, fmt.Errorf("extent file changed during read: revision %d -> %d", firstPlan.Revision, next.Revision)
 		}
 		if (next.NextOffset > 0 && next.NextOffset <= prevNext) || (len(next.Blocks) == 0 && next.NextOffset <= 0 && prevNext < next.Size) {
 			return nil, fmt.Errorf("extent read plan continuation did not advance at offset %d", prevNext)
@@ -1660,18 +1685,16 @@ func (c *Client) downloadExtentToFileParallel(ctx context.Context, remotePath, l
 				}
 				rc, err := c.FetchExtentBlockRange(gctx, blk.URL, blk.BlockOffset, blk.Length)
 				if IsPresignExpired(err) {
-					fresh, perr := c.GetExtentReadPlan(gctx, remotePath, blk.FileOffset, blk.FileOffset+blk.Length-1)
+					end := blk.FileOffset + blk.Length - 1
+					fresh, perr := c.continueExtentReadPlan(gctx, remotePath, blk.FileOffset, end, firstPlan.Revision, &selection)
 					if perr != nil {
 						return fmt.Errorf("refresh extent read plan for %s: %w", remotePath, perr)
 					}
-					if firstPlan.Revision > 0 && fresh.Revision > 0 && fresh.Revision != firstPlan.Revision {
-						return fmt.Errorf("extent file changed during read: revision %d -> %d", firstPlan.Revision, fresh.Revision)
+					rc = &extentPlanReader{
+						ctx: gctx, c: c, path: remotePath, selection: selection, plan: fresh, limit: blk.Length, rangeEnd: end,
+						refreshOffset: blk.FileOffset, refreshCount: 1,
 					}
-					if len(fresh.Blocks) == 0 || fresh.Blocks[0].Zero || fresh.Blocks[0].URL == "" {
-						return fmt.Errorf("refreshed extent read plan for %s missing data block at %d", remotePath, blk.FileOffset)
-					}
-					fb := fresh.Blocks[0]
-					rc, err = c.FetchExtentBlockRange(gctx, fb.URL, fb.BlockOffset, blk.Length)
+					err = nil
 				}
 				if err != nil {
 					return err

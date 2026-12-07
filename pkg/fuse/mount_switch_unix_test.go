@@ -16,6 +16,28 @@ import (
 	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
 
+func TestBindingRefreshControlScopesToTenant(t *testing.T) {
+	sw, _, _, _ := viewSwitchFixture(t)
+	ctrl := startViewControlFixture(t, sw)
+	inodes := sw.current.fs.inodes
+	inodes.Lookup("/deps", true, 0, time.Now())
+	bindingIno := inodes.Lookup("/deps/go", true, 0, time.Now())
+	siblingIno := inodes.Lookup("/deps/go2", true, 0, time.Now())
+	req := mountcontrol.BindingRefreshRequest{TenantID: "consumer-B", Path: "/deps/go"}
+	require.NoError(t, mountcontrol.RequestBindingRefresh(context.Background(), ctrl.SocketPath(), req))
+	got, ok := inodes.GetInode(req.Path)
+	require.True(t, ok)
+	require.Equal(t, bindingIno, got)
+
+	req.TenantID = "consumer-C"
+	require.NoError(t, mountcontrol.RequestBindingRefresh(context.Background(), ctrl.SocketPath(), req))
+	_, ok = inodes.GetInode(req.Path)
+	require.False(t, ok)
+	got, ok = inodes.GetInode("/deps/go2")
+	require.True(t, ok)
+	require.Equal(t, siblingIno, got)
+}
+
 func TestMountViewSwitchEndToEndAndIdempotentReplay(t *testing.T) {
 	sw, fb, _, mb := viewSwitchFixture(t)
 	ctrl := startViewControlFixture(t, sw)
