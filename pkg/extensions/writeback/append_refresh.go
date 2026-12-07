@@ -17,7 +17,6 @@ import (
 	"syscall"
 
 	"github.com/mem9-ai/drive9/pkg/client"
-	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/writebuffer"
 )
 
@@ -33,86 +32,45 @@ func (h *bufferingHandle) appendParticipant() bool {
 	return h.flags&uint32(syscall.O_APPEND) != 0 || h.appendSnapshot
 }
 
-func (h *bufferingHandle) snapshotAppendIdentity() (path string, objGen uint64, origin staging.OriginProvenance, hasOrigin bool) {
-	h.mu.Lock()
-	path = h.path
-	objGen = h.objGen
-	origin = h.originProvenanceLocked()
-	h.mu.Unlock()
-	return path, objGen, origin, !isUnstampedOrigin(origin)
-}
-
-func appendSiblingEligibleLocked(sib *bufferingHandle, hPath string, hObjGen uint64, hOrigin staging.OriginProvenance, hasHOrigin bool) bool {
-	if !sib.isLinkedActiveLocked() {
-		return false
-	}
-	if sib.path != hPath {
-		return true
-	}
-	if hObjGen != 0 && sib.objGen != 0 && hObjGen != sib.objGen {
-		return false
-	}
-	return !hasHOrigin || sib.compatibleOriginLocked(hOrigin, 0)
-}
-
-// appendCandidatePaths lists the paths whose newest state this handle's
-// appends must compose onto: its own path plus every still-linked alias
-// of the same inode (hardlinks share one file).
-func (w *Writeback) appendCandidatePaths(hPath string) []string {
-	if hPath == "" {
-		return nil
-	}
-	paths := []string{hPath}
-	if w.inodes == nil {
-		return paths
-	}
-	ino, ok := w.inodes.Ino(hPath)
-	if !ok || ino == 0 {
-		return paths
-	}
-	aliaser, ok := w.inodes.(interface{ Aliases(ino uint64) []string })
-	if !ok {
-		return paths
-	}
-	for _, alias := range aliaser.Aliases(ino) {
-		if alias != hPath && alias != "" {
-			paths = append(paths, alias)
-		}
-	}
-	return paths
-}
-
 // newestLiveAppendImage returns the newest dirty image among this path's
 // live handles (any handle of the same file — a sibling writer, an alias
 // descriptor), or nil when no sibling carries state newer than mine.
 // The comparison is the append-prefix rule over materialized images.
 func (w *Writeback) newestLiveAppendImage(h *bufferingHandle, mine []byte) []byte {
-	hPath, hObjGen, hOrigin, hasHOrigin := h.snapshotAppendIdentity()
-	candidates := make(map[string]struct{})
-	for _, path := range w.appendCandidatePaths(hPath) {
+	hID := w.snapshotHandleIdentity(h, 0, "")
+	candidates := make(map[string]struct{}, len(hID.aliasPaths))
+	for _, path := range hID.aliasPaths {
 		candidates[path] = struct{}{}
 	}
 	var best []byte
 	// liveSet holds EVERY open handle (w.live keeps only the newest per
 	// path — a later open would otherwise hide the sibling writer).
-	w.liveSet.Range(func(key, _ any) bool {
+	w.liveSet.Range(func(key, val any) bool {
 		sib, ok := key.(*bufferingHandle)
 		if !ok || sib == h {
 			return true
 		}
+		if info, iok := val.(*handleInfo); iok && info != nil {
+			if hID.ino != 0 && info.ino != 0 && info.ino != hID.ino {
+				return true
+			}
+			if _, relevant := candidates[info.path]; !relevant && hID.objGen == 0 {
+				return true
+			}
+		}
 		sib.mu.Lock()
-		eligible := appendSiblingEligibleLocked(sib, hPath, hObjGen, hOrigin, hasHOrigin) &&
+		_, relevant := candidates[sib.path]
+		if !relevant && hID.objGen != 0 && sib.objGen == hID.objGen {
+			relevant = true
+		}
+		eligible := relevant && sib.matchesSiblingIdentityLocked(hID) &&
 			sib.buf != nil && sib.buf.Size() > 0 && sib.buf.CanMaterializeFull()
 		var img []byte
 		if eligible {
 			img = append([]byte(nil), sib.buf.Bytes()...)
 		}
-		path := sib.path
 		sib.mu.Unlock()
 		if len(img) == 0 {
-			return true
-		}
-		if _, relevant := candidates[path]; !relevant {
 			return true
 		}
 		if appendImageNewer(img, best) {
@@ -169,8 +127,8 @@ func (w *Writeback) landedAppendImage(ctx context.Context, path string, baseRev 
 // advances surface at the upload CAS and are resolved by the refresh
 // there.
 func (w *Writeback) landedAdvanced(ctx context.Context, h *bufferingHandle, baseRev int64) (string, int64, bool) {
-	hPath, _, _, _ := h.snapshotAppendIdentity()
-	for _, path := range w.appendCandidatePaths(hPath) {
+	hID := w.snapshotHandleIdentity(h, 0, "")
+	for _, path := range hID.aliasPaths {
 		if attr, ok := w.landedAttr(path); ok && attr.Rev > baseRev {
 			return path, attr.Rev, true
 		}
@@ -253,15 +211,15 @@ func (w *Writeback) refreshAppendBase(ctx context.Context, h *bufferingHandle) (
 // truncates shrink images, so the append prefix rule cannot order them —
 // the mutation epoch does.
 func (w *Writeback) newerVisibleTruncateImage(h *bufferingHandle, ownSeq uint64) ([]byte, bool) {
-	hPath, hObjGen, hOrigin, hasHOrigin := h.snapshotAppendIdentity()
-	for _, cand := range w.inodeHandles(0, hPath) {
+	hID := w.snapshotHandleIdentity(h, 0, "")
+	for _, cand := range w.inodeHandles(hID.ino, hID.path) {
 		if cand == h {
 			continue
 		}
 		if !cand.mu.TryLock() {
 			continue
 		}
-		ok := appendSiblingEligibleLocked(cand, hPath, hObjGen, hOrigin, hasHOrigin) &&
+		ok := cand.matchesSiblingIdentityLocked(hID) &&
 			cand.visTrunc && cand.dirty && cand.buf != nil &&
 			cand.mutSeq > ownSeq && cand.buf.CanMaterializeFull()
 		var img []byte
@@ -325,8 +283,7 @@ func (w *Writeback) fenceRefreshAppendBase(ctx context.Context, h *bufferingHand
 		}
 	}
 	newestRev := int64(0)
-	hPath, _, _, _ := h.snapshotAppendIdentity()
-	candPaths := w.appendCandidatePaths(hPath)
+	candPaths := w.snapshotHandleIdentity(h, 0, "").aliasPaths
 	for _, path := range candPaths {
 		if attr, ok := w.landedAttr(path); ok && attr.Rev > baseRev {
 			data, lrev, ok := w.landedAppendImage(ctx, path, baseRev)
@@ -385,21 +342,32 @@ func (w *Writeback) fenceCheckUnmaterializableAppend(ctx context.Context, h *buf
 	if ownTrunc {
 		return nil, 0, nil
 	}
-	hPath, hObjGen, hOrigin, hasHOrigin := h.snapshotAppendIdentity()
-	candPaths := w.appendCandidatePaths(hPath)
+	hID := w.snapshotHandleIdentity(h, 0, "")
+	candPaths := hID.aliasPaths
 	candidates := make(map[string]struct{}, len(candPaths))
 	for _, p := range candPaths {
 		candidates[p] = struct{}{}
 	}
 	sibAdvanced := false
-	w.liveSet.Range(func(key, _ any) bool {
+	w.liveSet.Range(func(key, val any) bool {
 		sib, ok := key.(*bufferingHandle)
 		if !ok || sib == h {
 			return true
 		}
+		if info, iok := val.(*handleInfo); iok && info != nil {
+			if hID.ino != 0 && info.ino != 0 && info.ino != hID.ino {
+				return true
+			}
+			if _, relevant := candidates[info.path]; !relevant && hID.objGen == 0 {
+				return true
+			}
+		}
 		sib.mu.Lock()
 		_, relevant := candidates[sib.path]
-		advanced := relevant && appendSiblingEligibleLocked(sib, hPath, hObjGen, hOrigin, hasHOrigin) &&
+		if !relevant && hID.objGen != 0 && sib.objGen == hID.objGen {
+			relevant = true
+		}
+		advanced := relevant && sib.matchesSiblingIdentityLocked(hID) &&
 			sib.buf != nil && sib.dirty && sib.mutSeq > ownSeq
 		sib.mu.Unlock()
 		if advanced {

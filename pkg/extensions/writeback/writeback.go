@@ -2942,8 +2942,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// open(O_TRUNC) without O_CREAT truncates locally.
 			trunc := flags&uint32(syscall.O_TRUNC) != 0 &&
 				flags&(uint32(syscall.O_WRONLY)|uint32(syscall.O_RDWR)) != 0
+			origRev := attrRev(res)
 			h := &bufferingHandle{w: w, path: op.Path, inner: res.Handle, flags: op.Flags,
-				baseSize: attrSize(res), baseRev: attrRev(res), trunc: trunc,
+				baseSize: attrSize(res), baseRev: origRev, trunc: trunc,
 				openResourceID: attrResourceID(res),
 				forceSync:      hasSyncOpenFlag(op.Flags)}
 			effPath := w.registerExistingOpenHandleWithWindow(ctx, h, isWritableOpen, preOverwrite, openWin)
@@ -2959,7 +2960,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				res.Attr.Size = 0
 			}
 			if trunc {
-				w.armBypass(effPath, attrRev(res), 0, "open-truncate")
+				w.armBypass(effPath, origRev, 0, "open-truncate")
 			}
 			if res.Attr != nil && w.hasPendingLocalState(effPath) {
 				// The authoritative image is local staging, not the remote
@@ -3066,7 +3067,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				h.openResourceID = id
 			}
 			effPath := w.registerExistingOpenHandleWithWindow(ctx, h, isWritableOpen, preOverwrite, openWin)
-			w.bindExistingOpenPostWindow(effPath, h, nil)
+			var attrOut *fs.Attr
+			if !trunc {
+				attrOut = res.Attr
+			}
+			w.bindExistingOpenPostWindow(effPath, h, attrOut)
 			res.Handle = h
 			if w.openDirectIO(effPath, flags, h.baseSize) {
 				res.OpenFlags |= gofuse.FOPEN_DIRECT_IO
@@ -4106,6 +4111,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				migrated := h.extent != nil
 				unlinked := h.unlinked
 				fenced := h.ambiguousRenameFence
+				hPath := h.path
+				hIno := h.ino
 				mode, hasMode := h.pendingMode, h.hasPendingMode
 				h.mu.Unlock()
 				if fenced {
@@ -4118,7 +4125,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EBADF))
 					}
 					h = nil
-				} else if !namedHandle && releasing {
+				} else if !namedHandle && (releasing || (hPath != "" && hPath != op.Path)) {
 					h = nil
 				}
 				if h != nil {
@@ -4138,13 +4145,21 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						}
 						return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EAGAIN))
 					} else if !unlinked {
+						effPath := hPath
+						if effPath == "" {
+							effPath = op.Path
+						}
+						effIno := hIno
+						if effIno == 0 {
+							effIno = w.fileInoOf(effPath, op.Ino, !namedHandle || effPath == op.Path)
+						}
 						// #984 fd-truncate admission: refuse while an
 						// independently dirty sibling holds the inode (two
 						// uncommitted branches cannot merge), then truncate the
 						// owner and rebase every clean sibling handle — the
 						// whole inode, hardlink aliases included, observes the
 						// new image at once instead of at the commit boundary.
-						if aerr := w.admitFtruncate(ctx, h, op.Ino, op.Path, op.Size); aerr == nil {
+						if aerr := w.admitFtruncate(ctx, h, effIno, effPath, op.Size); aerr == nil {
 							// Publish the new size (UpdateSize +
 							// cacheFileForPath at setattr-on-handle): the FUSE
 							// SETATTR reply reflects it, and the kernel drops
@@ -4157,9 +4172,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 								// A size-only SETATTR must preserve the object's
 								// permissions: 0644 here overwrote a 0600 file's
 								// mode in the facade's inode write-back.
-								mode = w.currentModeOfForHandle(ctx, op.Path, h)
+								mode = w.currentModeOfForHandle(ctx, effPath, h)
 							}
-							w.invalidate(op.Path, op.Size)
+							w.invalidate(effPath, op.Size)
 							return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: mode, Size: op.Size}}, nil
 						} else {
 							// A refused admission (dirty sibling, busy set, or
@@ -4588,13 +4603,7 @@ func (h *bufferingHandle) IsRemoteNamespaceReadable() bool {
 // treated as a local image: fail closed, the tier below decides.
 func (w *Writeback) pathHasLocalImage(h *bufferingHandle) bool {
 	ino, path := w.identityOf(h)
-	hID := h.snapshotIdentity()
-	if ino != 0 && hID.ino == 0 {
-		hID.ino = ino
-	}
-	if hID.path == "" {
-		hID.path = path
-	}
+	hID := w.snapshotHandleIdentity(h, ino, path)
 	if w.wbCache != nil {
 		if meta, ok := w.wbCache.GetMeta(path); ok && meta != nil {
 			h.mu.Lock()
@@ -6581,8 +6590,13 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 		var stagedSize int64
 		if checkPath, checkUnlock := h.lockLinkedStagePath(); checkUnlock != nil {
 			if sm, ok := h.w.wbCache.GetMeta(checkPath); ok && sm != nil {
-				hasStagedMeta = true
-				stagedSize = sm.Size
+				h.mu.Lock()
+				compat := h.containsPendingPayloadLocked(sm, pendingGenCache) || h.compatibleCacheMetaLocked(sm)
+				h.mu.Unlock()
+				if compat {
+					hasStagedMeta = true
+					stagedSize = sm.Size
+				}
 			}
 			checkUnlock()
 		}
@@ -7349,10 +7363,13 @@ func (w *Writeback) currentModeOf(ctx context.Context, path string) uint32 {
 
 func (w *Writeback) currentModeOfForHandle(ctx context.Context, path string, owner *bufferingHandle) uint32 {
 	var matchOrigin staging.OriginProvenance
+	var ownerIno uint64
 	if owner != nil {
-		matchOrigin = owner.originProvenance()
+		id := w.snapshotHandleIdentity(owner, 0, path)
+		matchOrigin = id.origin
+		ownerIno = id.ino
 	}
-	if mode, ok := w.livePendingHandleModeForOrigin(path, matchOrigin); ok {
+	if mode, ok := w.livePendingHandleModeForOriginAndIno(path, matchOrigin, ownerIno); ok {
 		return mode & 0o7777
 	}
 	if meta, source := w.pendingMetaTrack(path); meta != nil && !meta.WitnessOnly && meta.HasMode {
@@ -7377,26 +7394,51 @@ func (w *Writeback) livePendingHandleMode(path string) (uint32, bool) {
 }
 
 func (w *Writeback) livePendingHandleModeForOrigin(path string, matchOrigin staging.OriginProvenance) (uint32, bool) {
+	return w.livePendingHandleModeForOriginAndIno(path, matchOrigin, 0)
+}
+
+func (w *Writeback) livePendingHandleModeForOriginAndIno(path string, matchOrigin staging.OriginProvenance, targetIno uint64) (uint32, bool) {
 	if w == nil || path == "" {
 		return 0, false
 	}
-	if isUnstampedOrigin(matchOrigin) {
-		if preferred := w.handleFor(path); preferred != nil {
-			preferred.mu.Lock()
-			if preferred.path == path && preferred.isLinkedActiveLocked() && !preferred.releasing && preferred.isWritableCapableLocked() {
-				matchOrigin = preferred.originProvenanceLocked()
+	if targetIno == 0 && !matchOrigin.UnlandedNew {
+		targetIno = w.fileInoOf(path, 0, true)
+	}
+	skipMismatchedIno := func(h *bufferingHandle) bool {
+		if targetIno == 0 {
+			return false
+		}
+		if v, ok := w.liveSet.Load(h); ok {
+			if snap, iok := v.(*handleInfo); iok && snap != nil && snap.ino != 0 && snap.ino != targetIno {
+				return true
 			}
-			preferred.mu.Unlock()
+		}
+		return false
+	}
+	if isUnstampedOrigin(matchOrigin) {
+		if preferred := w.handleFor(path); preferred != nil && !skipMismatchedIno(preferred) {
+			if preferred.mu.TryLock() {
+				if preferred.path == path && preferred.isLinkedActiveLocked() && !preferred.releasing && preferred.isWritableCapableLocked() &&
+					(targetIno == 0 || preferred.ino == 0 || preferred.ino == targetIno) {
+					matchOrigin = preferred.originProvenanceLocked()
+				}
+				preferred.mu.Unlock()
+			}
 		}
 	}
 	hasMatchOrigin := !isUnstampedOrigin(matchOrigin)
-	aliasPaths := w.inodeAliasPaths(w.fileInoOf(path, 0, true), path)
+	var aliasPaths []string
+	if matchOrigin.UnlandedNew {
+		aliasPaths = []string{path}
+	} else {
+		aliasPaths = w.inodeAliasPaths(targetIno, path)
+	}
 	w.regMu.Lock()
 	seen := make(map[*bufferingHandle]struct{})
 	var cands []*bufferingHandle
 	for _, p := range aliasPaths {
 		for h := range w.liveByPath[p] {
-			if _, dup := seen[h]; dup {
+			if _, dup := seen[h]; dup || skipMismatchedIno(h) {
 				continue
 			}
 			seen[h] = struct{}{}
@@ -7413,6 +7455,7 @@ func (w *Writeback) livePendingHandleModeForOrigin(path string, matchOrigin stag
 	for _, h := range cands {
 		h.mu.Lock()
 		ok := h.isLinkedActiveLocked() && pathInList(h.path, aliasPaths) && h.isWritableCapableLocked() && h.hasPendingMode &&
+			(targetIno == 0 || h.ino == 0 || h.ino == targetIno) &&
 			(!hasMatchOrigin || h.path != path || h.compatibleOriginLocked(matchOrigin, 0))
 		uncomm := ok && (h.dirty || h.isNew || (!h.landed && h.trunc))
 		mode := h.pendingMode & 0o7777
@@ -7696,12 +7739,13 @@ func (w *Writeback) trackLocked(h *bufferingHandle) {
 	}
 	writable := !h.unlinked && !h.ambiguousRenameFence && h.isWritableCapableLocked()
 	hPath := h.path
+	hIno := h.ino
 	hObjGen := h.objGen
 	h.mu.Unlock()
+	w.liveSet.Store(h, &handleInfo{path: hPath, ino: hIno})
 	if writable {
 		w.live.Store(hPath, h)
 	}
-	w.liveSet.Store(h, h.infoSnapshot())
 	set := w.liveByPath[hPath]
 	if set == nil {
 		set = make(map[*bufferingHandle]struct{})
@@ -9980,6 +10024,7 @@ func (w *Writeback) bindExistingOpenPostWindow(effPath string, h *bufferingHandl
 	h.mu.Lock()
 	skip := h.unlinked || h.ambiguousRenameFence
 	needBaseRev := h.baseRev == 0
+	isTrunc := h.trunc
 	h.mu.Unlock()
 	if skip {
 		return
@@ -9997,19 +10042,44 @@ func (w *Writeback) bindExistingOpenPostWindow(effPath string, h *bufferingHandl
 			if pattr, pok := attrFromPendingMeta(meta); pok {
 				attrOut.Mode = pattr.Mode
 			}
+			attrOut.Rev = 0
 		}
 	}
-	if attrOut != nil {
-		if size, ok := w.liveDirtySizeForInode(0, effPath); ok {
-			if owner := w.handleFor(effPath); owner != nil {
-				ownerOrigin := owner.originProvenance()
-				h.mu.Lock()
-				compat := h.compatibleOriginLocked(ownerOrigin, 0)
-				h.mu.Unlock()
-				if compat {
-					attrOut.Size = size
-					attrOut.Rev = 0
+	if attrOut != nil && !isTrunc {
+		hID := w.snapshotHandleIdentity(h, 0, effPath)
+		deadline := time.Now().Add(samePathDirtyWaitTimeout)
+		for {
+			owner, _, busy := w.visibleImageOwner(hID.ino, effPath, h, hID)
+			if busy {
+				if time.Now().After(deadline) {
+					break
 				}
+				time.Sleep(samePathDirtyWaitInterval)
+				continue
+			}
+			if owner == nil {
+				break
+			}
+			if !owner.mu.TryLock() {
+				if time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(samePathDirtyWaitInterval)
+				continue
+			}
+			ok := owner.dirty && owner.buf != nil && owner.matchesSiblingIdentityLocked(hID)
+			var size int64
+			if ok {
+				size = owner.buf.Size()
+			}
+			owner.mu.Unlock()
+			if ok {
+				attrOut.Size = size
+				attrOut.Rev = 0
+				break
+			}
+			if time.Now().After(deadline) {
+				break
 			}
 		}
 	}
@@ -12490,6 +12560,10 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 	}
 	if !h.dirty || h.buf == nil {
 		syncBarrier := h.releasing && (h.w.opts.Policy != PolicyWriteBack || h.forceSync)
+		if fenced, ferr := h.checkFencedPostCommitModeLocked(syncBarrier); fenced {
+			h.mu.Unlock()
+			return ferr
+		}
 		hasAdoptedQueue := syncBarrier && h.w.queue != nil && h.adoptedModeSource == pendingGenQueue && h.adoptedModePutGen != 0
 		retryMode := !h.unlinked && (h.hasUnlandedCacheObligationLocked() || hasAdoptedQueue || h.postCommitActive > 0 || (h.landed && !h.isNew && h.hasPendingMode) || h.postCommitFailureSeq != 0 || h.postCommitSupersedesGen != 0)
 		releasing := h.releasing

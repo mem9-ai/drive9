@@ -2,8 +2,10 @@ package writeback
 
 import (
 	"context"
+	"errors"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/fs"
@@ -182,5 +184,335 @@ func TestAdmitFtruncateSamePathForeignHandleIsolation(t *testing.T) {
 	}
 	if foreignClean.buf == nil || string(foreignClean.buf.Bytes()) != "FOREIGN_CLEAN" {
 		t.Fatalf("admitFtruncate wiped foreign clean sibling buffer: buf=%v", foreignClean.buf)
+	}
+}
+
+func TestInodeHandlesLockFreeOnStalledSamePathPrimaryAndMismatchedInode(t *testing.T) {
+	ctx := context.Background()
+	b := testbackend.NewBackend()
+	b.Seed("/a", []byte("hello world"))
+	ch, wb := newWritebackStack(t, b)
+	wb.SetInodeTable(&fakeInodeTable{
+		byPath:  map[string]uint64{"/a": 7},
+		aliases: map[uint64][]string{7: {"/a"}},
+	})
+
+	res1, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/a", Flags: uint32(syscall.O_RDWR)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res1.Handle.Release(ctx) }()
+	res2, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/a", Flags: uint32(syscall.O_RDWR)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res2.Handle.Release(ctx) }()
+	resRO, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/a", Flags: uint32(syscall.O_RDONLY)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resRO.Handle.Release(ctx) }()
+
+	h1 := writebackHandleOf(res1.Handle)
+	h2 := writebackHandleOf(res2.Handle)
+	hRO := writebackHandleOf(resRO.Handle)
+	if wb.handleFor("/a") != h2 {
+		t.Fatalf("expected newest writable handle h2 to lead w.live[/a]")
+	}
+
+	// Hold the primary live handle's mutex (stalled hydration on same path).
+	h2.mu.Lock()
+	enumDone := make(chan []*bufferingHandle, 1)
+	go func() {
+		enumDone <- wb.inodeHandles(7, "/a")
+	}()
+	select {
+	case list := <-enumDone:
+		if len(list) < 2 {
+			h2.mu.Unlock()
+			t.Fatalf("inodeHandles count = %d, want >= 2", len(list))
+		}
+	case <-time.After(2 * time.Second):
+		h2.mu.Unlock()
+		t.Fatal("inodeHandles blocked on stalled primary same-path handle mutex")
+	}
+
+	if h1.IsRemoteNamespaceReadable() {
+		h2.mu.Unlock()
+		t.Fatal("expected IsRemoteNamespaceReadable=false while sibling mutex is held")
+	}
+
+	truncDone := make(chan error, 1)
+	go func() {
+		_, terr := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/a", Size: 5, Handle: res1.Handle, Ino: 7})
+		truncDone <- terr
+	}()
+	select {
+	case terr := <-truncDone:
+		if !errors.Is(terr, syscall.EAGAIN) {
+			h2.mu.Unlock()
+			t.Fatalf("OpSetAttr under stalled same-path primary = %v, want EAGAIN", terr)
+		}
+	case <-time.After(5 * time.Second):
+		h2.mu.Unlock()
+		t.Fatal("OpSetAttr hung on stalled same-path primary handle")
+	}
+
+	readDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 8)
+		_, _, rerr := wb.readVisibleSiblingImage(ctx, hRO, 0, buf)
+		readDone <- rerr
+	}()
+	select {
+	case rerr := <-readDone:
+		if !errors.Is(rerr, syscall.EAGAIN) {
+			h2.mu.Unlock()
+			t.Fatalf("readVisibleSiblingImage under stalled same-path primary = %v, want EAGAIN", rerr)
+		}
+	case <-time.After(5 * time.Second):
+		h2.mu.Unlock()
+		t.Fatal("readVisibleSiblingImage hung on stalled same-path primary handle")
+	}
+	h2.mu.Unlock()
+
+	// A busy handle with a mismatched non-zero inode at the same path must be
+	// filtered out by inodeHandles rather than falling through paths[hpath].
+	foreignInoBusy := &bufferingHandle{
+		w:              wb,
+		path:           "/a",
+		ino:            99,
+		openResourceID: "foreign-ino-99",
+		landed:         true,
+		flags:          uint32(syscall.O_RDWR),
+	}
+	wb.track(foreignInoBusy)
+	defer wb.untrack(foreignInoBusy)
+	foreignInoBusy.mu.Lock()
+	defer foreignInoBusy.mu.Unlock()
+
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/a", Size: 5, Handle: res1.Handle, Ino: 7}); err != nil {
+		t.Fatalf("ftruncate tripped on busy mismatched-inode handle: %v", err)
+	}
+}
+
+func TestRenamedDescriptorFtruncateAndNonAliasSiblingIsolation(t *testing.T) {
+	ctx := context.Background()
+	b := testbackend.NewBackend()
+	b.Seed("/f", []byte("hello world"))
+	st := newRenameTestStack(t, b)
+
+	resMoved, err := st.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/f", Flags: uint32(syscall.O_RDWR)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resMoved.Handle.Release(ctx) }()
+	if _, err := st.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/f", HasMode: true, Mode: 0o600}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: "/f", Path2: "/moved"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open dirty and clean replacement handles at "/f" (ino == 0 on create).
+	resReplDirty, err := st.ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/f",
+		Flags: uint32(syscall.O_CREAT | syscall.O_RDWR),
+		Mode:  0o644,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resReplDirty.Handle.Release(ctx) }()
+	if err := resReplDirty.Handle.Write(ctx, 0, []byte("REPL_DIRTY")); err != nil {
+		t.Fatal(err)
+	}
+
+	replClean := &bufferingHandle{
+		w:      st.w,
+		path:   "/f",
+		isNew:  true,
+		objGen: writebackHandleOf(resReplDirty.Handle).objGen,
+		flags:  uint32(syscall.O_RDWR),
+		buf:    writebuffer.NewWriteBuffer("/f", 0, 0),
+	}
+	_, _ = replClean.buf.Write(0, []byte("REPL_CLEAN"))
+	replClean.buf.ClearDirty()
+	st.w.track(replClean)
+	defer st.w.untrack(replClean)
+
+	// Descriptor ftruncate arriving with stale op.Path="/f" after move to "/moved"
+	// must target "/moved" and leave "/f" replacement handles untouched.
+	sres, err := st.ch.Dispatch(ctx, &fs.Op{
+		Kind:   fs.OpSetAttr,
+		Path:   "/f",
+		Handle: resMoved.Handle,
+		Size:   5,
+		Ino:    41,
+	})
+	if err != nil {
+		t.Fatalf("descriptor ftruncate after rename failed: %v", err)
+	}
+	if sres.Attr == nil || sres.Attr.Size != 5 || sres.Attr.Mode&0o777 != 0o600 {
+		t.Fatalf("descriptor ftruncate attr = %+v, want size=5 mode=0600", sres.Attr)
+	}
+	if replClean.buf == nil || string(replClean.buf.Bytes()) != "REPL_CLEAN" {
+		t.Fatalf("renamed descriptor ftruncate wiped replacement clean buffer: %v", replClean.buf)
+	}
+	gotMoved := make([]byte, 16)
+	n, err := resMoved.Handle.Read(ctx, 0, gotMoved)
+	if err != nil || string(gotMoved[:n]) != "hello" {
+		t.Fatalf("moved handle read = %q err=%v, want %q", gotMoved[:n], err, "hello")
+	}
+
+	// An O_APPEND handle at "/other" must not adopt dirty bytes from "/moved" or "/f".
+	resAppend, err := st.ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/other",
+		Flags: uint32(syscall.O_CREAT | syscall.O_WRONLY | syscall.O_APPEND),
+		Mode:  0o644,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resAppend.Handle.Release(ctx) }()
+	if err := resAppend.Handle.Write(ctx, 0, []byte("OWN")); err != nil {
+		t.Fatal(err)
+	}
+	abh := writebackHandleOf(resAppend.Handle)
+	if got := string(abh.buf.Bytes()); got != "OWN" {
+		t.Fatalf("O_APPEND adopted unrelated cross-path buffer: got=%q want=%q", got, "OWN")
+	}
+}
+
+func TestBindExistingOpenPostWindowDirtySizeOnWritableHardlinkAndOCreat(t *testing.T) {
+	ctx := context.Background()
+	b := testbackend.NewBackend()
+	b.Seed("/f", []byte("hello world"))
+	b.Seed("/alias", []byte("hello world"))
+	ch, wb := newWritebackStack(t, b)
+	wb.SetInodeTable(&fakeInodeTable{
+		byPath:  map[string]uint64{"/f": 7, "/alias": 7},
+		aliases: map[uint64][]string{7: {"/f", "/alias"}},
+	})
+
+	resW, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/f", Flags: uint32(syscall.O_RDWR)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resW.Handle.Release(ctx) }()
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/f", Size: 5, Handle: resW.Handle, Ino: 7}); err != nil {
+		t.Fatal(err)
+	}
+
+	openSpecs := []struct {
+		name  string
+		path  string
+		flags uint32
+	}{
+		{"same-path-writable", "/f", uint32(syscall.O_RDWR)},
+		{"same-path-ocreat-existing", "/f", uint32(syscall.O_CREAT | syscall.O_RDWR)},
+		{"hardlink-rdonly", "/alias", uint32(syscall.O_RDONLY)},
+		{"hardlink-writable", "/alias", uint32(syscall.O_RDWR)},
+	}
+	for _, tc := range openSpecs {
+		res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: tc.path, Flags: tc.flags, Mode: 0o644})
+		if err != nil {
+			t.Fatalf("%s open: %v", tc.name, err)
+		}
+		if res.Attr == nil || res.Attr.Size != 5 || res.Attr.Rev != 0 {
+			_ = res.Handle.Release(ctx)
+			t.Fatalf("%s open attr = %+v, want Size=5 Rev=0", tc.name, res.Attr)
+		}
+		_ = res.Handle.Release(ctx)
+	}
+}
+
+func TestForeignPendingChmodAndFencedHandlePostCommitIsolation(t *testing.T) {
+	ctx := context.Background()
+	b := testbackend.NewBackend()
+	b.Seed("/a", []byte("NEW_A"))
+	st := newRenameTestStack(t, b)
+
+	// Prior incarnation ("res-old") left a PendingChmod(0700) in wbCache["/a"].
+	putGen, ok, err := st.w.wbCache.InstallPendingChmodWithRevAndOrigin(
+		"/a", 1, 5, 0o700, 0, staging.OriginProvenance{ResourceID: "res-old"},
+	)
+	if err != nil || !ok {
+		t.Fatalf("InstallPendingChmodWithRevAndOrigin: gen=%d ok=%v err=%v", putGen, ok, err)
+	}
+
+	// Clean replacement handle on "/a" (current remote ResourceID != "res-old")
+	// must NOT adopt, apply, or delete "res-old"'s PendingChmod on Flush/Sync/Release.
+	resRepl, err := st.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/a", Flags: uint32(syscall.O_RDWR)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replBH := writebackHandleOf(resRepl.Handle)
+	if replBH.needsSyncCacheSettlement("/a") {
+		t.Fatal("replacement handle unexpectedly claimed foreign PendingChmod for sync settlement")
+	}
+	if err := resRepl.Handle.Flush(ctx); err != nil {
+		t.Fatalf("Flush on clean replacement handle: %v", err)
+	}
+	if err := resRepl.Handle.Sync(ctx); err != nil {
+		t.Fatalf("Sync on clean replacement handle: %v", err)
+	}
+	if err := resRepl.Handle.Release(ctx); err != nil {
+		t.Fatalf("Release on clean replacement handle: %v", err)
+	}
+	meta, stillThere := st.w.wbCache.GetMeta("/a")
+	if !stillThere || meta == nil || meta.Kind != staging.PendingChmod || meta.PutGen() != putGen {
+		t.Fatalf("foreign PendingChmod was consumed by replacement handle: ok=%v meta=%+v", stillThere, meta)
+	}
+	if node, ok := b.Node("/a"); !ok || node.Mode&0o777 != 0o644 {
+		t.Fatalf("remote /a mode mutated by foreign PendingChmod: node=%+v", node)
+	}
+
+	// Unlanded O_CREAT handle at "/b" must also ignore a prior PendingChmod at "/b".
+	genB, ok, err := st.w.wbCache.InstallPendingChmodWithRevAndOrigin(
+		"/b", 1, 3, 0o750, 0, staging.OriginProvenance{ResourceID: "res-old-b"},
+	)
+	if err != nil || !ok {
+		t.Fatalf("InstallPendingChmodWithRevAndOrigin /b: %v", err)
+	}
+	unlanded := &bufferingHandle{
+		w:            st.w,
+		path:         "/b",
+		isNew:        true,
+		objGen:       st.w.nextObjGen.Add(1),
+		lazyBirthGen: 777,
+		flags:        uint32(syscall.O_CREAT | syscall.O_RDWR),
+	}
+	if unlanded.needsSyncCacheSettlement("/b") {
+		t.Fatal("unlanded isNew handle claimed foreign PendingChmod")
+	}
+	if err := unlanded.retryPostCommitMode(ctx, true, false); err != nil {
+		t.Fatalf("unlanded retryPostCommitMode: %v", err)
+	}
+	if metaB, ok := st.w.wbCache.GetMeta("/b"); !ok || metaB == nil || metaB.PutGen() != genB {
+		t.Fatalf("unlanded handle consumed foreign PendingChmod at /b: ok=%v meta=%+v", ok, metaB)
+	}
+
+	// Fenced handle on "/a" with matching ResourceID must fail closed with EIO on
+	// sync retry and never apply or remove the PendingChmod.
+	fenced := &bufferingHandle{
+		w:                    st.w,
+		path:                 "/a",
+		openResourceID:       "res-old",
+		landed:               true,
+		ambiguousRenameFence: true,
+		flags:                uint32(syscall.O_RDWR),
+	}
+	if fenced.needsSyncCacheSettlement("/a") || fenced.matchesCacheObligation(meta) {
+		t.Fatal("fenced handle matched cache obligation or sync settlement")
+	}
+	var se *fs.StatusError
+	if err := fenced.retryPostCommitMode(ctx, true, false); !errors.As(err, &se) || syscall.Errno(se.Status) != syscall.EIO {
+		t.Fatalf("fenced retryPostCommitMode(sync=true) = %v, want StatusError(EIO)", err)
+	}
+	if metaAfter, ok := st.w.wbCache.GetMeta("/a"); !ok || metaAfter == nil || metaAfter.PutGen() != putGen {
+		t.Fatalf("fenced handle removed PendingChmod: ok=%v meta=%+v", ok, metaAfter)
 	}
 }

@@ -303,7 +303,7 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 	detachCtx bool,
 ) error {
 	h.mu.Lock()
-	unlinked := h.unlinked
+	unlinked := h.unlinked || h.ambiguousRenameFence
 	hasHandleMode := !unlinked && h.hasPendingMode
 	curModeSeq := h.modeSeq
 	h.mu.Unlock()
@@ -370,7 +370,7 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 	needApply, modeSnapshot, seqSnapshot, err := h.applyPostCommitMode(modeCtx, snap, view.hasLiveInherited, view.liveInheritedMode, preApplyModeGen)
 
 	h.mu.Lock()
-	unlinked = h.unlinked
+	unlinked = h.unlinked || h.ambiguousRenameFence
 	curPath := h.path
 	h.mu.Unlock()
 	if unlinked || curPath == "" {
@@ -459,7 +459,7 @@ func (h *bufferingHandle) reconcilePostCommitMode(
 				return handleRelockFailure(pairErr)
 			}
 			h.mu.Lock()
-			unlinked = h.unlinked
+			unlinked = h.unlinked || h.ambiguousRenameFence
 			curPath = h.path
 			h.mu.Unlock()
 			if unlinked || curPath == "" {
@@ -619,7 +619,7 @@ func (h *bufferingHandle) applyPostCommitMode(
 	h.modeMu.Lock()
 	defer h.modeMu.Unlock()
 	h.mu.Lock()
-	if h.unlinked {
+	if h.unlinked || h.ambiguousRenameFence {
 		h.mu.Unlock()
 		return false, 0, 0, nil
 	}
@@ -899,11 +899,14 @@ func (h *bufferingHandle) retryPostCommitMode(ctx context.Context, syncCacheUplo
 
 func (h *bufferingHandle) retryPostCommitModeLocked(ctx context.Context, syncCacheUpload, detachCtx bool) error {
 	h.mu.Lock()
+	if fenced, ferr := h.checkFencedPostCommitModeLocked(syncCacheUpload); fenced {
+		h.mu.Unlock()
+		return ferr
+	}
 	if h.closed || h.unlinked {
 		h.mu.Unlock()
 		return nil
 	}
-	staged := h.stagedToCache
 	releasing := h.releasing
 	curPath := h.path
 	curModeSeq := h.modeSeq
@@ -928,44 +931,19 @@ func (h *bufferingHandle) retryPostCommitModeLocked(ctx context.Context, syncCac
 	if h.w.wbCache != nil && !h.w.isLedgerOwned(curPath) {
 		if meta, ok := h.w.wbCache.GetMeta(curPath); ok && meta != nil {
 			if meta.Kind == staging.PendingChmod {
-				var failureSeq uint64
-				if h.w.queue != nil {
-					failureSeq = h.w.queue.PathTerminalFailureSeq(curPath)
+				if h.matchesPendingChmodMeta(meta) {
+					snap := h.buildPendingChmodRetrySnap(curPath, meta, curModeSeq, memFailureSeq, memSupersedesGen, memLandedRev)
+					return h.reconcilePostCommitMode(ctx, meta.Size, snap, detachCtx)
 				}
-				if memFailureSeq > failureSeq {
-					failureSeq = memFailureSeq
+			} else {
+				matchesCache := h.matchesCacheObligation(meta)
+				if syncCacheUpload && matchesCache && h.w.uploader != nil {
+					_, err := h.settleSyncCacheUpload(ctx, curPath, size, 0, detachCtx, nil)
+					return err
 				}
-				supersedesGen := meta.SupersedesPendingGen
-				if memSupersedesGen > supersedesGen {
-					supersedesGen = memSupersedesGen
+				if !syncCacheUpload && releasing && matchesCache && h.w.uploader != nil && !h.w.hasUnclosedStagedCacheOwner(curPath) {
+					h.w.uploader.Submit(curPath)
 				}
-				landedRev := meta.LandedRev
-				if landedRev == 0 {
-					landedRev = memLandedRev
-				}
-				snap := postCommitModeSnap{
-					commitPath:            curPath,
-					inheritedTrack:        pendingGenCache,
-					inheritedPutGen:       meta.PutGen(),
-					inheritedOriginPutGen: meta.OriginPutGen(),
-					inheritedGen:          meta.Generation,
-					inheritedModeGen:      meta.ModeGeneration,
-					inheritedMode:         meta.Mode,
-					hasInherited:          meta.HasMode,
-					origModeSeq:           curModeSeq,
-					supersedesQueueGen:    supersedesGen,
-					failureSeq:            failureSeq,
-					landedRev:             landedRev,
-				}
-				return h.reconcilePostCommitMode(ctx, meta.Size, snap, detachCtx)
-			}
-			matchesCache := staged || h.matchesCacheObligation(meta)
-			if syncCacheUpload && matchesCache && h.w.uploader != nil {
-				_, err := h.settleSyncCacheUpload(ctx, curPath, size, 0, detachCtx, nil)
-				return err
-			}
-			if !syncCacheUpload && releasing && matchesCache && h.w.uploader != nil && !h.w.hasUnclosedStagedCacheOwner(curPath) {
-				h.w.uploader.Submit(curPath)
 			}
 		}
 	}

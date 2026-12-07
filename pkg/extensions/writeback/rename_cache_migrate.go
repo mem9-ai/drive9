@@ -53,21 +53,36 @@ func (h *bufferingHandle) isLinkedActiveLocked() bool {
 }
 
 type handleIdentitySnap struct {
-	path      string
-	ino       uint64
-	objGen    uint64
-	origin    staging.OriginProvenance
-	hasOrigin bool
+	path       string
+	ino        uint64
+	objGen     uint64
+	origin     staging.OriginProvenance
+	hasOrigin  bool
+	aliasPaths []string
+}
+
+func hasPathInSlice(paths []string, target string) bool {
+	for _, p := range paths {
+		if p == target {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *bufferingHandle) snapshotIdentityLocked() handleIdentitySnap {
 	o := h.originProvenanceLocked()
+	var aliases []string
+	if h.path != "" {
+		aliases = []string{h.path}
+	}
 	return handleIdentitySnap{
-		path:      h.path,
-		ino:       h.ino,
-		objGen:    h.objGen,
-		origin:    o,
-		hasOrigin: !isUnstampedOrigin(o),
+		path:       h.path,
+		ino:        h.ino,
+		objGen:     h.objGen,
+		origin:     o,
+		hasOrigin:  !isUnstampedOrigin(o),
+		aliasPaths: aliases,
 	}
 }
 
@@ -81,18 +96,55 @@ func (h *bufferingHandle) snapshotIdentity() handleIdentitySnap {
 	return s
 }
 
+func (w *Writeback) snapshotHandleIdentity(h *bufferingHandle, hintIno uint64, hintPath string) handleIdentitySnap {
+	if h == nil {
+		var effIno uint64
+		var aliases []string
+		if w != nil && hintPath != "" {
+			effIno = w.fileInoOf(hintPath, hintIno, hintIno != 0)
+			aliases = w.inodeAliasPaths(effIno, hintPath)
+		}
+		return handleIdentitySnap{path: hintPath, ino: effIno, aliasPaths: aliases}
+	}
+	id := h.snapshotIdentity()
+	if id.path == "" {
+		id.path = hintPath
+	}
+	if id.ino == 0 && !id.origin.UnlandedNew && w != nil {
+		if id.path != "" && w.inodes != nil {
+			if resolved, ok := w.inodes.Ino(id.path); ok && resolved != 0 {
+				id.ino = resolved
+			}
+		}
+		if id.ino == 0 && hintIno != 0 && (hintPath == "" || id.path == hintPath) {
+			id.ino = hintIno
+		}
+	}
+	if w != nil && id.path != "" {
+		if id.origin.UnlandedNew {
+			id.aliasPaths = []string{id.path}
+		} else {
+			id.aliasPaths = w.inodeAliasPaths(id.ino, id.path)
+		}
+	}
+	return id
+}
+
 func (sib *bufferingHandle) matchesSiblingIdentityLocked(id handleIdentitySnap) bool {
 	if !sib.isLinkedActiveLocked() {
 		return false
 	}
-	if sib.path != id.path {
-		return true
-	}
 	if id.ino != 0 && sib.ino != 0 && sib.ino != id.ino {
 		return false
 	}
-	if id.objGen != 0 && sib.objGen != 0 && id.objGen != sib.objGen {
-		return false
+	if id.objGen != 0 && sib.objGen != 0 {
+		return id.objGen == sib.objGen
+	}
+	if sib.path != id.path {
+		if id.origin.UnlandedNew || sib.isUnlandedNewLocked() {
+			return false
+		}
+		return sib.path != "" && hasPathInSlice(id.aliasPaths, sib.path)
 	}
 	return !id.hasOrigin || sib.compatibleOriginLocked(id.origin, 0)
 }

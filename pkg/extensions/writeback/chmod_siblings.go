@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"syscall"
 
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 
@@ -192,16 +193,83 @@ func (h *bufferingHandle) hasUnlandedCacheObligationLocked() bool {
 		len(h.cacheAncestorGens) > 0
 }
 
+func (h *bufferingHandle) checkFencedPostCommitModeLocked(syncCacheUpload bool) (bool, error) {
+	if !h.ambiguousRenameFence {
+		return false, nil
+	}
+	unsettled := !h.releasing || syncCacheUpload || h.dirty || h.hasPendingMode || h.stagedToCache ||
+		h.hasUnlandedCacheObligationLocked() || h.postCommitFailureSeq != 0 || h.postCommitSupersedesGen != 0
+	if unsettled {
+		return true, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
+	}
+	return true, nil
+}
+
+func (h *bufferingHandle) matchesPendingChmodMeta(meta *staging.WriteBackMeta) bool {
+	if h == nil || meta == nil || meta.Kind != staging.PendingChmod {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.isLinkedActiveLocked() {
+		return false
+	}
+	if h.containsPendingPayloadLocked(meta, pendingGenCache) {
+		return true
+	}
+	if h.adoptedModeSource == pendingGenCache && (meta.MatchesPayloadGen(h.adoptedModePutGen) || meta.MatchesPayloadGen(h.adoptedModeOriginGen) ||
+		cacheGenInList(meta.CacheAncestorGens, h.adoptedModePutGen) ||
+		(h.adoptedModeOriginGen != 0 && cacheGenInList(meta.CacheAncestorGens, h.adoptedModeOriginGen))) {
+		return true
+	}
+	return !h.isNew && h.compatibleCacheMetaLocked(meta)
+}
+
+func (h *bufferingHandle) buildPendingChmodRetrySnap(curPath string, meta *staging.WriteBackMeta, curModeSeq, memFailureSeq, memSupersedesGen uint64, memLandedRev int64) postCommitModeSnap {
+	var failureSeq uint64
+	if h.w.queue != nil {
+		failureSeq = h.w.queue.PathTerminalFailureSeq(curPath)
+	}
+	if memFailureSeq > failureSeq {
+		failureSeq = memFailureSeq
+	}
+	supersedesGen := meta.SupersedesPendingGen
+	if memSupersedesGen > supersedesGen {
+		supersedesGen = memSupersedesGen
+	}
+	landedRev := meta.LandedRev
+	if landedRev == 0 {
+		landedRev = memLandedRev
+	}
+	return postCommitModeSnap{
+		commitPath:            curPath,
+		inheritedTrack:        pendingGenCache,
+		inheritedPutGen:       meta.PutGen(),
+		inheritedOriginPutGen: meta.OriginPutGen(),
+		inheritedGen:          meta.Generation,
+		inheritedModeGen:      meta.ModeGeneration,
+		inheritedMode:         meta.Mode,
+		hasInherited:          meta.HasMode,
+		origModeSeq:           curModeSeq,
+		supersedesQueueGen:    supersedesGen,
+		failureSeq:            failureSeq,
+		landedRev:             landedRev,
+	}
+}
+
 func (h *bufferingHandle) matchesCacheObligation(meta *staging.WriteBackMeta) bool {
 	if h == nil || meta == nil {
 		return false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.unlinked {
+	if !h.isLinkedActiveLocked() {
 		return false
 	}
-	if h.stagedToCache || h.containsPendingPayloadLocked(meta, pendingGenCache) {
+	if h.containsPendingPayloadLocked(meta, pendingGenCache) {
+		return true
+	}
+	if h.stagedToCache && h.compatibleCacheMetaLocked(meta) {
 		return true
 	}
 	if h.adoptedModeSource == pendingGenCache && (meta.MatchesPayloadGen(h.adoptedModePutGen) || meta.MatchesPayloadGen(h.adoptedModeOriginGen) ||
@@ -221,7 +289,7 @@ func (h *bufferingHandle) needsSyncCacheSettlement(path string) bool {
 		return false
 	}
 	if meta.Kind == staging.PendingChmod {
-		return true
+		return h.matchesPendingChmodMeta(meta)
 	}
 	return h.matchesCacheObligation(meta)
 }

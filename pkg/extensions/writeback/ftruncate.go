@@ -49,11 +49,16 @@ func (w *Writeback) identityOf(h *bufferingHandle) (uint64, string) {
 		return ino, path
 	}
 	if resolved, ok := w.inodes.Ino(path); ok {
+		stamped := false
 		h.mu.Lock()
 		if h.ino == 0 {
 			h.ino = resolved
+			stamped = true
 		}
 		h.mu.Unlock()
+		if stamped {
+			w.tryRefreshLiveSetInfo(h)
+		}
 		return resolved, path
 	}
 	return 0, path
@@ -85,6 +90,47 @@ func (w *Writeback) inodeAliasPaths(ino uint64, path string) []string {
 	return out
 }
 
+func (w *Writeback) tryRefreshLiveSetInfo(h *bufferingHandle) {
+	if w == nil || h == nil || !w.regMu.TryLock() {
+		return
+	}
+	if _, ok := w.liveSet.Load(h); ok {
+		h.mu.Lock()
+		info := &handleInfo{path: h.path, ino: h.ino}
+		h.mu.Unlock()
+		w.liveSet.Store(h, info)
+	}
+	w.regMu.Unlock()
+}
+
+func (w *Writeback) refreshLiveSetInfo(h *bufferingHandle) {
+	if w == nil || h == nil {
+		return
+	}
+	w.regMu.Lock()
+	if _, ok := w.liveSet.Load(h); ok {
+		h.mu.Lock()
+		info := &handleInfo{path: h.path, ino: h.ino}
+		h.mu.Unlock()
+		w.liveSet.Store(h, info)
+	}
+	w.regMu.Unlock()
+}
+
+func (w *Writeback) tryHandleInfo(h *bufferingHandle, fallbackPath string) (*handleInfo, bool) {
+	if v, ok := w.liveSet.Load(h); ok {
+		if snap, iok := v.(*handleInfo); iok && snap != nil {
+			return snap, true
+		}
+	}
+	if h.mu.TryLock() {
+		snap := &handleInfo{path: h.path, ino: h.ino}
+		h.mu.Unlock()
+		return snap, true
+	}
+	return &handleInfo{path: fallbackPath}, false
+}
+
 // inodeHandles lists every live handle of the inode: same-path fds beyond
 // the newest one (liveSet keeps them all) plus every hardlink alias's live
 // writer (v1 OpenHandleIndex.SnapshotInode + the alias path set). The
@@ -107,14 +153,25 @@ func (w *Writeback) inodeHandles(ino uint64, path string) []*bufferingHandle {
 			return true
 		}
 		info, iok := v.(*handleInfo)
-		if !iok {
-			info = h.infoSnapshot()
+		if !iok || info == nil {
+			var okInfo bool
+			info, okInfo = w.tryHandleInfo(h, "")
+			if !okInfo {
+				if _, dup := seen[h]; !dup {
+					seen[h] = struct{}{}
+					out = append(out, h)
+				}
+				return true
+			}
 		}
 		hpath, hino := info.path, info.ino
 		if _, dup := seen[h]; dup {
 			return true
 		}
-		if (ino != 0 && hino == ino) || (hpath == path && (ino == 0 || hino == 0 || hino == ino)) {
+		if ino != 0 && hino != 0 && hino != ino {
+			return true
+		}
+		if (ino != 0 && hino == ino) || hpath == path {
 			seen[h] = struct{}{}
 			out = append(out, h)
 			return true
@@ -126,12 +183,7 @@ func (w *Writeback) inodeHandles(ino uint64, path string) []*bufferingHandle {
 		return true
 	})
 	if h := w.handleFor(path); h != nil {
-		hinfo := h.infoSnapshot()
-		if v, ok := w.liveSet.Load(h); ok {
-			if snap, iok := v.(*handleInfo); iok && snap != nil {
-				hinfo = snap
-			}
-		}
+		hinfo, _ := w.tryHandleInfo(h, path)
 		if ino == 0 || hinfo.ino == 0 || hinfo.ino == ino {
 			if _, dup := seen[h]; dup {
 				for i, cur := range out {
@@ -189,11 +241,7 @@ func (w *Writeback) readVisibleSiblingImage(ctx context.Context, reader *bufferi
 	if ino == 0 {
 		return 0, false, nil
 	}
-	readerID := reader.snapshotIdentity()
-	readerID.ino = ino
-	if readerID.path == "" {
-		readerID.path = path
-	}
+	readerID := w.snapshotHandleIdentity(reader, ino, path)
 	deadline := time.Now().Add(samePathDirtyWaitTimeout)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -370,35 +418,32 @@ type siblingKey struct {
 // every image byte-identical), then truncate the owner and rebase every
 // clean sibling so the whole inode observes the new image at once.
 func (w *Writeback) admitFtruncate(ctx context.Context, owner *bufferingHandle, ino uint64, path string, size int64) error {
-	ownerID := owner.snapshotIdentity()
-	if ino != 0 && ownerID.ino == 0 {
-		ownerID.ino = ino
+	ownerID := w.snapshotHandleIdentity(owner, ino, path)
+	if ownerID.path != "" {
+		path = ownerID.path
 	}
-	if ownerID.path == "" {
-		ownerID.path = path
+	if ownerID.ino != 0 {
+		ino = ownerID.ino
 	}
 	siblings := w.inodeHandles(ino, path)
 	locked, err := w.lockSiblingsOrdered(siblings, owner)
 	if err != nil {
 		return err
 	}
-	defer func() {
+	unlockSiblings := func() {
 		for i := len(locked) - 1; i >= 0; i-- {
 			locked[i].mu.Unlock()
 		}
-	}()
+		locked = nil
+	}
+	defer unlockSiblings()
 	for _, sib := range locked {
 		if sib.dirty && sib.buf != nil && sib.matchesSiblingIdentityLocked(ownerID) {
 			return syscall.EAGAIN
 		}
 	}
-	if err := w.truncateOwnerUnderSiblings(ctx, owner, size); err != nil {
+	if err := w.truncateOwnerUnderSiblings(ctx, owner, ino, size); err != nil {
 		return err
-	}
-	if ino != 0 {
-		owner.mu.Lock()
-		owner.ino = ino
-		owner.mu.Unlock()
 	}
 	for _, sib := range locked {
 		if !sib.matchesSiblingIdentityLocked(ownerID) {
@@ -446,6 +491,16 @@ func (w *Writeback) admitFtruncate(ctx context.Context, owner *bufferingHandle, 
 			sib.pendingImage = nil
 		}
 	}
+	unlockSiblings()
+	if ino != 0 {
+		owner.mu.Lock()
+		changed := owner.ino != ino
+		owner.ino = ino
+		owner.mu.Unlock()
+		if changed {
+			w.refreshLiveSetInfo(owner)
+		}
+	}
 	return nil
 }
 
@@ -453,9 +508,7 @@ func (w *Writeback) admitFtruncate(ctx context.Context, owner *bufferingHandle, 
 // admission's sibling locks (v1 truncateWritableHandleLocked + SetAttr's
 // ordering): buffer, streaming state, dirty flag and mutation epoch move
 // together, and the image is flagged as the inode's visible truncate.
-func (w *Writeback) truncateOwnerUnderSiblings(ctx context.Context, owner *bufferingHandle, size int64) error {
-	// Resolve identity before taking owner.mu — inoOf locks the handle.
-	ino := w.inoOf(owner)
+func (w *Writeback) truncateOwnerUnderSiblings(ctx context.Context, owner *bufferingHandle, ino uint64, size int64) error {
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
 	if owner.ambiguousRenameFence {
@@ -533,11 +586,10 @@ func (w *Writeback) liveDirtySizeForInode(ino uint64, path string) (int64, bool)
 			ino = resolved
 		}
 	}
-	for _, p := range w.inodeAliasPaths(ino, path) {
-		h := w.handleFor(p)
-		if h == nil {
-			continue
-		}
+	var bestSize int64
+	var bestSeq uint64
+	found := false
+	for _, h := range w.inodeHandles(ino, path) {
 		if !h.mu.TryLock() {
 			// The writer is mid-mutation (its own Write holds the lock):
 			// skip rather than block the stat — the next stat re-checks
@@ -545,14 +597,17 @@ func (w *Writeback) liveDirtySizeForInode(ino uint64, path string) (int64, bool)
 			continue
 		}
 		ok := h.dirty && h.buf != nil && h.isLinkedActiveLocked()
-		size := int64(0)
+		var size int64
+		seq := h.mutSeq
 		if ok {
 			size = h.buf.Size()
 		}
 		h.mu.Unlock()
-		if ok {
-			return size, true
+		if ok && (!found || seq >= bestSeq) {
+			bestSize = size
+			bestSeq = seq
+			found = true
 		}
 	}
-	return 0, false
+	return bestSize, found
 }
