@@ -10,7 +10,7 @@ The Claude Code and Codex repository plugin ID is `drive9@drive9`. The listing n
 
 The repository bundle starts a local CLI. For a hosted server, submit the HTTPS endpoint separately as an **MCP connector** after testing it in Claude. See the [plugin submission guide](https://claude.com/docs/plugins/submit) and [connector guide](https://claude.com/docs/connectors/building/submission).
 
-## OpenAI desktop package
+## Optional OpenAI desktop package with bundled CLI
 
 From the repository root, build the CLI for the target operating system and architecture. Package that executable with the portable manifest and skill:
 
@@ -25,11 +25,11 @@ OpenAI limits local MCP submissions to allowlisted partners. Once OpenAI confirm
 
 ## OpenAI hosted package
 
-After the provider deploys a publicly reachable HTTPS MCP service, register the redirect URI shown by OpenAI for a public OAuth client using PKCE. The provider must expose discovery and the scopes requested by the package. Build the ZIP with the registered values:
+The repository Codex plugin connects to AWS US West over HTTPS. For a hosted ZIP, set `MCP_ENDPOINT` to the regional HTTPS MCP URL. By default the host discovers OAuth and registers its client dynamically (DCR). If your deployment uses a pre-registered public client instead, register the callback shown by the host and pass `--client-id` and the appropriate `--scope`.
 
 ```sh
 python3 integrations/agent-plugins/package.py filesystem-hosted.zip \
-  --endpoint "$MCP_ENDPOINT" --client-id "$PUBLIC_CLIENT_ID" --scope "$OAUTH_SCOPE"
+  --endpoint "$MCP_ENDPOINT"
 ```
 
 The hosted ZIP includes the remote server and a skill that guides users through account authorization. Confirm that the login, workspace selection, tool calls, and revocation work with the service. In the Plugins dashboard choose **With MCP**, upload the ZIP, complete the domain challenge, connect the account, and inspect the scanned tools. See the [submission guide](https://developers.openai.com/plugins/deploy/submission).

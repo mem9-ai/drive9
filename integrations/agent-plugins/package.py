@@ -1,4 +1,4 @@
-"""Build a portable directory ZIP with a local binary or a registered HTTPS server."""
+"""Build a portable directory ZIP with a local binary or a regional HTTPS server."""
 
 import argparse
 import json
@@ -14,42 +14,51 @@ HERE = Path(__file__).resolve().parent
 PLUGIN = HERE.parents[1] / "plugins/drive9"
 
 
+def validate_endpoint(endpoint):
+    url = urlsplit(endpoint)
+    if (
+        url.scheme != "https" or not url.hostname or url.username is not None
+        or url.port == 0 or url.netloc.endswith(":")
+        or any(c in endpoint for c in ("?", "#", "\\"))
+        or not endpoint.isprintable() or any(c.isspace() for c in endpoint)
+    ):
+        raise ValueError("provide an HTTPS MCP URL without credentials, query, or fragment")
+
+
 def build(output, *, binary=None, endpoint=None, client_id=None, scope=None):
     manifest = json.loads((PLUGIN / "plugin.json").read_text())
     config = json.loads((PLUGIN / "mcp.json").read_text())
     skill = PLUGIN / "skills/drive9/SKILL.md"
     if endpoint is not None:
-        url = urlsplit(endpoint)
-        if (
-            url.scheme != "https" or not url.hostname or url.username is not None
-            or url.port == 0 or url.netloc.endswith(":")
-            or any(c in endpoint for c in ("?", "#", "\\"))
-            or not endpoint.isprintable() or any(c.isspace() for c in endpoint)
-        ):
-            raise ValueError("provide an HTTPS MCP URL without credentials, query, or fragment")
-        # Client IDs are opaque. RFC 6749 allows ASCII spaces in a registered ID.
-        if not re.fullmatch(r"[ -~]+", client_id or "") or not client_id.strip() or binary is not None:
-            raise ValueError("the hosted package requires a public client ID and no binary")
-        # RFC 6749 scope-token is visible ASCII excluding double quote and backslash.
-        if not re.fullmatch(r"[!#-\x5b\x5d-~]+", scope or ""):
-            raise ValueError("provide the registered OAuth scope")
-        config["mcpServers"]["drive9"] = {
-            "type": "streamable-http",
-            "url": endpoint,
-            "extensions": {"com.openai": {"auth": {
-                "type": "oauth",
-                "client": {"mode": "provided", "clientId": client_id, "tokenEndpointAuthMethod": "none"},
-                "baseScopes": [scope],
-            }}},
-        }
-        skill = HERE / "web-skill/SKILL.md"
+        validate_endpoint(endpoint)
+        if binary is not None:
+            raise ValueError("choose a local binary or a hosted endpoint")
+        server = config["mcpServers"]["drive9"]
+        server["url"] = endpoint
+        # The directory ZIP declares OAuth. Installed Codex marketplaces discover it from the server.
+        auth = {"type": "oauth", "client": {"mode": "dcr"}}
+        server["extensions"] = {"com.openai": {"auth": auth}}
+        if client_id is not None:
+            # RFC 6749 permits spaces in an opaque registered client ID.
+            if not re.fullmatch(r"[ -~]+", client_id) or not client_id.strip():
+                raise ValueError("provide a valid public client ID")
+            auth["client"] = {"mode": "provided", "clientId": client_id, "tokenEndpointAuthMethod": "none"}
+        if scope is not None:
+            if not re.fullmatch(r'[!#-\x5b\x5d-~]+', scope):
+                raise ValueError("provide the registered OAuth scope")
+            auth["baseScopes"] = [scope]
+        else:
+            auth["defaultScopes"] = ["files"]
     elif binary is None or not binary.is_file() or client_id is not None or scope is not None:
         raise ValueError("provide a built CLI for the target desktop operating system and architecture")
     else:
         if binary.resolve() == output.resolve():
             raise ValueError("choose a ZIP path different from the executable")
         name = "drive9.exe" if binary.suffix.lower() == ".exe" else "drive9"
-        config["mcpServers"]["drive9"].update(command="./bin/" + name, cwd="${PLUGIN_ROOT}")
+        config["mcpServers"]["drive9"] = {
+            "type": "stdio", "command": "./bin/" + name, "args": ["mcp"], "cwd": "${PLUGIN_ROOT}",
+        }
+        skill = HERE.parents[1] / "skills/drive9/SKILL.md"
 
     # Explicit members keep worktree metadata and local credentials out of the ZIP.
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
@@ -68,6 +77,27 @@ def build(output, *, binary=None, endpoint=None, client_id=None, scope=None):
         os.replace(candidate, output)
 
 
+def regional_marketplace(output, *, endpoint):
+    """Create a local Codex marketplace using the selected HTTPS endpoint."""
+    validate_endpoint(endpoint)
+    if output.exists():
+        raise ValueError("choose a new directory for the regional marketplace")
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        marketplace = Path(temp) / "marketplace"
+        index = marketplace / ".agents/plugins"
+        index.mkdir(parents=True)
+        shutil.copyfile(HERE.parents[1] / ".agents/plugins/marketplace.json", index / "marketplace.json")
+        package = marketplace / "plugins/drive9"
+        for filename in ("plugin.json", "skills/drive9/SKILL.md", "assets/icon.png"):
+            dest = package / filename
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(PLUGIN / filename, dest)
+        config = json.loads((PLUGIN / "mcp.json").read_text())
+        config["mcpServers"]["drive9"]["url"] = endpoint
+        (package / "mcp.json").write_text(json.dumps(config, indent=2) + "\n")
+        marketplace.rename(output)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -76,8 +106,16 @@ if __name__ == "__main__":
     mode.add_argument("--endpoint", help="actual registered public HTTPS MCP URL")
     parser.add_argument("--client-id", help="public OAuth client ID for this host")
     parser.add_argument("--scope", help="registered filesystem access scope for the hosted service")
+    parser.add_argument("--marketplace", action="store_true", help="write a local Codex marketplace directory for a remote endpoint")
     args = parser.parse_args()
     try:
-        build(args.output, binary=args.binary, endpoint=args.endpoint, client_id=args.client_id, scope=args.scope)
+        if args.marketplace:
+            if args.endpoint is None:
+                parser.error("--marketplace requires --endpoint")
+            if args.client_id is not None or args.scope is not None:
+                parser.error("regional marketplaces use OAuth discovery; omit --client-id and --scope")
+            regional_marketplace(args.output, endpoint=args.endpoint)
+        else:
+            build(args.output, binary=args.binary, endpoint=args.endpoint, client_id=args.client_id, scope=args.scope)
     except (OSError, ValueError) as exc:
         parser.exit(2, f"{exc}\n")

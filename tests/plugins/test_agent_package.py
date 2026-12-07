@@ -18,7 +18,11 @@ class PackageTest(unittest.TestCase):
             value = portable["extensions"]["com.openai"] if field == "interface" else portable
             self.assertEqual(value[field], legacy[field])
         servers = json.loads((PLUGIN / "mcp.json").read_text())["mcpServers"]
-        self.assertEqual(servers["drive9"], {"type": "stdio", **json.loads((ROOT / ".mcp.json").read_text())["mcpServers"]["drive9"]})
+        legacy_server = json.loads((PLUGIN / ".mcp.json").read_text())["mcpServers"]["drive9"]
+        self.assertEqual(legacy_server, {"url": "https://aws-us-west-2.drive9.ai/mcp"})
+        self.assertEqual(servers["drive9"], {
+            "type": "streamable-http", **legacy_server,
+        })
 
     def test_directory_fields(self):
         manifest = json.loads((PLUGIN / "plugin.json").read_text())
@@ -42,10 +46,21 @@ class PackageTest(unittest.TestCase):
             build(output, binary=binary)
             with ZipFile(output) as archive:
                 config = json.loads(archive.read("mcp.json"))["mcpServers"]["drive9"]
+                self.assertEqual(set(config), {"type", "command", "args", "cwd"})
+                self.assertEqual(config["type"], "stdio")
+                self.assertEqual(config["args"], ["mcp"])
                 self.assertEqual(config["command"], "./bin/drive9")
                 self.assertEqual(config["cwd"], "${PLUGIN_ROOT}")
                 self.assertEqual(archive.read("bin/drive9"), binary.read_bytes())
                 self.assertTrue(archive.getinfo("bin/drive9").external_attr >> 16 & 0o111)
+            build(output, endpoint="https://region.example/mcp")
+            with ZipFile(output) as archive:
+                self.assertNotIn("bin/drive9", archive.namelist())
+                server = json.loads(archive.read("mcp.json"))["mcpServers"]["drive9"]
+                self.assertEqual(server["url"], "https://region.example/mcp")
+                self.assertEqual(server["extensions"]["com.openai"]["auth"], {
+                    "type": "oauth", "client": {"mode": "dcr"}, "defaultScopes": ["files"],
+                })
             build(output, endpoint="https://filesystem.example:8443/mcp", client_id=" pilot ID ", scope="files")
             with ZipFile(output) as archive:
                 self.assertEqual(set(archive.namelist()), {"plugin.json", "mcp.json", "assets/icon.png", "skills/drive9/SKILL.md"})

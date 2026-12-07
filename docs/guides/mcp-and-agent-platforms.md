@@ -2,7 +2,7 @@
 
 TiDB Cloud Filesystem ships a zero-dependency stdio **Model Context Protocol (MCP)** server (`drive9 mcp`) directly inside the `drive9` CLI binary alongside standard **Agent Skills** (`skills/drive9/SKILL.md`) and installable plugins for Claude Code and OpenAI Codex.
 
-## Prerequisites
+## Local CLI prerequisites (Claude Code and stdio hosts)
 
 1. Run `drive9 mcp --help` to check your installed CLI. If the subcommand is missing, clone `https://github.com/mem9-ai/drive9.git` and run `make build-cli` from the repository root. From that same directory, run `export PATH="$PWD/bin:$PATH"`, and check `drive9 mcp --help` again.
 2. Check the selected workspace with `drive9 ctx show`. Select an existing context with `drive9 ctx use <name>`. To provision and select a new workspace, run `drive9 create --name my-workspace` followed by `drive9 ctx use my-workspace`. Creating a context preserves any previously active one. Keep the resulting credentials in the CLI configuration.
@@ -37,19 +37,35 @@ claude mcp add drive9-ro -- drive9 mcp --root /workspace --read-only
 
 ## OpenAI Codex plugin
 
-Install a CLI build that includes `drive9 mcp` on your PATH and select a
-TiDB Cloud Filesystem context as described above. In Codex CLI 0.167.0, add the
-Git marketplace and install its plugin:
+The Codex plugin connects directly to a regional HTTPS MCP endpoint using OAuth.
+Install the package for the region that holds your workspace. It does not require
+the Drive9 CLI or use its selected context.
 
-```bash
+**AWS US West (Oregon)** uses `https://aws-us-west-2.drive9.ai/mcp`. Install
+the repository plugin in Codex CLI 0.167.0 or later:
+
+```sh
 codex plugin marketplace add mem9-ai/drive9
 codex plugin add drive9@drive9
 ```
 
-During development, pass the absolute path to your checkout in place of
-`mem9-ai/drive9`. Start a new Codex session. The installed plugin loads the
-`drive9:drive9` skill and starts the `drive9` MCP server over stdio. Ask Codex
-to list a directory in your selected filesystem or read an existing file.
+**Another region:** get the HTTPS MCP endpoint for your workspace from its operator.
+From a checkout of this repository, build a local marketplace in a new directory and
+install it in place of the US West marketplace:
+
+```sh
+python3 integrations/agent-plugins/package.py ./drive9-regional --marketplace --endpoint "$MCP_ENDPOINT"
+codex plugin marketplace add "$PWD/drive9-regional"
+codex plugin add drive9@drive9
+```
+
+When switching an existing installation, remove the old plugin and marketplace
+with `codex plugin remove drive9@drive9` and `codex plugin marketplace remove drive9`
+before adding the new marketplace. Keep the regional marketplace directory for updates.
+Run `codex mcp login drive9`, then start a new Codex session. Check the
+regional host in the browser before granting filesystem access. Ask Codex to list
+`/` and confirm a familiar file before writing. Switching the endpoint changes
+where you connect; it does not move files between regions.
 
 ## 2. Cursor, Claude Desktop, and Windsurf
 

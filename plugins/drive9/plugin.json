@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "drive9",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Read, write, and search files in your TiDB Cloud Filesystem workspace.",
   "author": {
     "name": "mem9-ai"
@@ -86,7 +86,7 @@
         }
       },
       "publication": {
-        "release_notes": "Adds portable plugin packaging and workspace setup instructions."
+        "release_notes": "Connect directly to a regional TiDB Cloud Filesystem endpoint with OAuth."
       }
     }
   }
