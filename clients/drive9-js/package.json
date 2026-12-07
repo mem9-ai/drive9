@@ -44,7 +44,7 @@
   "license": "Apache-2.0",
   "peerDependencies": {
     "just-bash": "^3.6.0",
-    "unkernel": ">=0.3.0-0"
+    "unkernel": "^0.3.0-0"
   },
   "peerDependenciesMeta": {
     "just-bash": {
@@ -60,7 +60,7 @@
     "msw": "^2.7",
     "tsup": "^8.4",
     "typescript": "^5.8",
-    "unkernel": "^0.3.0-261202-b033dc7",
+    "unkernel": "0.3.0-261202-b033dc7",
     "vitest": "^3.1"
   },
   "engines": {

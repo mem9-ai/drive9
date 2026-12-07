@@ -3,7 +3,7 @@ import { posix } from "node:path";
 import type { Fs, FsAttr, FsDirEntry, FsFile, FsOpenFlags, FsSetAttr, FsStatFs } from "unkernel";
 
 import type { Client } from "./client.js";
-import { ConflictError, Drive9Error, StatusError } from "./error.js";
+import { errnoOf, hasInvalidPathChars, isEntryName, remotePath, removeEmptyDir, within } from "./fs-common.js";
 import type { StatResult } from "./models.js";
 import { writeStreamImpl } from "./transfer.js";
 
@@ -30,14 +30,19 @@ export class Drive9UnkernelFsError extends Error {
   }
 }
 
+/** Attribute cache entries kept at most; expired ones go first. */
+const MAX_CACHED_ATTRS = 4096;
+
 /**
  * Drive9 (TiDB Cloud Filesystem) as an unkernel file system, for `createKernel({ mounts })`
  * or `vm.mount(path, fs)`: the guest sees the remote directory over 9p.
  *
  * The guest's kernel resolves paths and symbolic links; this adapter answers for one
- * path at a time. Reads go to the server by range. A file opened for writing is held in
- * memory from its first write and uploaded whole at fsync and close (Drive9 writes whole
- * files), so other clients see a write when the guest's program syncs or closes the file.
+ * path at a time. Reads go to the server by range. All handles open on one file share
+ * its state: from the first change the file is held in memory and uploaded whole at
+ * fsync and close (Drive9 writes whole files), so other clients see a write when the
+ * guest's program syncs or closes the file. An open file keeps working after its name
+ * is removed or replaced (from memory; its changes are then no longer uploaded).
  * Timestamps and owners cannot be set and are ignored (so `touch` and `cp -p` work).
  */
 export class Drive9UnkernelFs implements Fs {
@@ -46,21 +51,43 @@ export class Drive9UnkernelFs implements Fs {
   private readonly attrCacheMs: number;
   private readonly maxBuffered: number;
   private readonly attrs = new Map<string, { attr: FsAttr; until: number }>();
-  /** Open files by their current path, so a rename or remove reaches them. */
-  private readonly open_ = new Map<string, Set<Drive9File>>();
+  /** Open files by every name they are open by, so a rename or remove reaches them. */
+  private readonly files = new Map<string, OpenFile>();
+  /** Shared: I/O by an open file's name. Exclusive: changing names (remove, rename, link). */
+  private readonly gate = new Gate();
+  private readonly host: FileHost;
 
   constructor(private readonly client: Client, options: Drive9UnkernelFsOptions = {}) {
     const root = options.root ?? "/";
-    if (!root.startsWith("/")) throw new Drive9UnkernelFsError("EINVAL", "root must be an absolute Drive9 directory");
-    this.root = posix.normalize(root).replace(/\/+$/, "") || "/";
+    if (!root.startsWith("/") || hasInvalidPathChars(root)) {
+      throw new Drive9UnkernelFsError("EINVAL", "root must be an absolute Drive9 directory");
+    }
+    this.root = posix.normalize(root).replace(/\/+$/, "").normalize("NFC") || "/";
     this.readOnly = options.readOnly ?? false;
     this.attrCacheMs = options.attrCacheMs ?? 1000;
+    if (!Number.isFinite(this.attrCacheMs) || this.attrCacheMs < 0) {
+      throw new Drive9UnkernelFsError("EINVAL", "attrCacheMs must be a finite number >= 0");
+    }
     this.maxBuffered = options.maxBufferedBytes ?? 256 << 20;
+    if (!Number.isSafeInteger(this.maxBuffered) || this.maxBuffered < 0) {
+      throw new Drive9UnkernelFsError("EINVAL", "maxBufferedBytes must be an integer >= 0");
+    }
+    this.host = {
+      client,
+      maxBuffered: this.maxBuffered,
+      remote: (path) => this.remote(path),
+      io: (path, operation) => this.io(path, operation),
+      shared: (operation) => this.gate.run(false, operation),
+      writable: (path) => this.writable(path),
+      uploaded: (path) => this.forget(path),
+      release: (file) => this.release(file),
+    };
   }
 
   async getattr(path: string): Promise<FsAttr> {
-    const files = this.open_.get(path);
-    if (files) for (const f of files) if (f.dirty) return f.attr();
+    path = canonical(path);
+    const file = this.files.get(path);
+    if (file?.dirty) return file.attr();
     const cached = this.attrs.get(path);
     if (cached && cached.until > Date.now()) return cached.attr;
     const attr = toAttr(await this.io(path, () => this.client.stat(this.remote(path))));
@@ -69,51 +96,65 @@ export class Drive9UnkernelFs implements Fs {
   }
 
   async readdir(path: string): Promise<FsDirEntry[]> {
+    path = canonical(path);
     const entries = await this.io(path, () => this.client.list(this.remote(path, true)));
     return entries.map((e) => {
       // Never let a malformed listing name a path outside this directory.
-      if (!e.name || e.name === "." || e.name === ".." || e.name.includes("/") || e.name.includes("\0")) {
-        throw new Drive9UnkernelFsError("EIO", `invalid directory entry in '${path}'`);
-      }
-      const attr = toAttr({ size: e.size, isDir: e.isDir, revision: 0, mtime: e.mtime, mode: e.mode });
-      // A listing has no inode or revision: cache only what it has, and let getattr
-      // fill in the rest for files (version would otherwise change with every listing).
-      delete attr.version;
-      this.remember(posix.join(path, e.name), attr);
-      return { name: e.name, type: attr.type };
+      if (!isEntryName(e.name)) throw new Drive9UnkernelFsError("EIO", `invalid directory entry in '${path}'`);
+      const attr = toAttr({ ...e, revision: e.revision ?? 0 });
+      // A listing that carries the identity answers getattr like a stat would. Without it
+      // (old servers) the inode would differ from getattr's, so it is not cached.
+      if (e.resource_id) this.remember(posix.join(path, e.name), attr);
+      return attr.ino === undefined ? { name: e.name, type: attr.type } : { name: e.name, type: attr.type, ino: attr.ino };
     });
   }
 
   async open(path: string, flags: FsOpenFlags): Promise<FsFile> {
+    path = canonical(path);
     const attr = await this.getattr(path);
     if (attr.type === "dir") throw new Drive9UnkernelFsError("EISDIR", `is a directory '${path}'`);
+    // The guest's kernel follows links before it opens; never write a link's payload.
+    if (attr.type !== "file") throw new Drive9UnkernelFsError("ELOOP", `a symbolic link '${path}'`);
     if (flags.write || flags.truncate) this.writable(path);
-    const file = new Drive9File(this, path, attr, flags.append);
-    if (flags.truncate && (attr.size ?? 0) > 0) file.load(new Uint8Array(0));   // uploaded at fsync/close
-    this.track(file);
-    return file;
+    const file = this.acquire(path, attr);
+    try {
+      if (flags.truncate) await file.resize(0);   // uploaded at fsync/close
+    } catch (error) {
+      this.release(file);
+      throw error;
+    }
+    return new Drive9File(this.host, file, flags.write, flags.append);
   }
 
   async create(path: string, mode: number): Promise<FsFile> {
+    path = canonical(path);
     this.writable(path);
-    if (await this.exists(path)) throw new Drive9UnkernelFsError("EEXIST", `file exists '${path}'`);
+    // The server answers an existing name with 409 (EEXIST).
     await this.io(path, () => this.client.createFile(this.remote(path)));
-    if ((mode & 0o7777) !== 0o644) await this.io(path, () => this.client.chmod(this.remote(path), mode & 0o7777));
     this.forget(path);
-    const file = new Drive9File(this, path, { type: "file", mode: mode & 0o7777, size: 0, mtimeMs: Date.now() }, false);
-    file.load(new Uint8Array(0));
-    file.dirty = false;   // the server already has the empty file
-    this.track(file);
-    return file;
+    try {
+      if ((mode & 0o7777) !== 0o644) await this.io(path, () => this.client.chmod(this.remote(path), mode & 0o7777));
+    } catch (error) {
+      // Scoped tokens cannot chmod: do not leave a file the guest was told was not created.
+      await this.client.deleteFile(this.remote(path)).catch(() => {});
+      throw error;
+    }
+    // An open file still known by this name is gone from the server: not this new one.
+    if (this.files.has(path)) await this.gate.run(true, async () => this.detach(path));
+    // Stat it for its identity, so the inode does not change once the attributes expire.
+    const file = this.acquire(path, await this.getattr(path));
+    return new Drive9File(this.host, file, true, false);
   }
 
   async mkdir(path: string, mode: number): Promise<void> {
+    path = canonical(path);
     this.writable(path);
     await this.io(path, () => this.client.mkdir(this.remote(path, true), mode & 0o7777));
     this.forget(path);
   }
 
   async symlink(path: string, target: string): Promise<void> {
+    path = canonical(path);
     this.writable(path);
     if (!target || target.includes("\0")) throw new Drive9UnkernelFsError("EINVAL", "invalid symbolic link target");
     await this.io(path, () => this.client.symlink(target, this.remote(path)));
@@ -121,77 +162,90 @@ export class Drive9UnkernelFs implements Fs {
   }
 
   async readlink(path: string): Promise<string> {
+    path = canonical(path);
+    if ((await this.getattr(path)).type !== "symlink") throw new Drive9UnkernelFsError("EINVAL", `not a symbolic link '${path}'`);
     // Drive9 keeps a link's target as its content.
     return new TextDecoder().decode(await this.io(path, () => this.client.read(this.remote(path))));
   }
 
   async remove(path: string, dir: boolean): Promise<void> {
+    path = canonical(path);
     this.writable(path);
     if (path === "/") throw new Drive9UnkernelFsError("EBUSY", "cannot remove the mount's root");
-    await this.io(path, async () => {
-      if (!dir) return this.client.deleteFile(this.remote(path));
-      if ((await this.client.list(this.remote(path, true))).length) {
-        throw new Drive9UnkernelFsError("ENOTEMPTY", `directory not empty '${path}'`);
-      }
-      try {
-        await this.client.deleteDir(this.remote(path, true));
-      } catch (error) {
-        if (error instanceof StatusError && error.statusCode === 409) {
-          throw new Drive9UnkernelFsError("ENOTEMPTY", `directory not empty '${path}'`, { cause: error });
-        }
-        throw error;
-      }
-    });
-    this.forget(path, true);
-    // Open files keep working from memory, but no longer write back to a path.
-    for (const f of this.open_.get(path) ?? []) f.orphan();
-    this.open_.delete(path);
+    await this.gate.run(true, () => this.unlink(path, dir));
   }
 
   async rename(from: string, to: string): Promise<void> {
+    from = canonical(from);
+    to = canonical(to);
     this.writable(from);
     if (from === "/" || to === "/") throw new Drive9UnkernelFsError("EBUSY", "cannot rename the mount's root");
-    const source = await this.getattr(from);
-    const target = await this.exists(to);
-    if (target) {
-      const t = await this.getattr(to);
-      if (source.type === "dir" && t.type !== "dir") throw new Drive9UnkernelFsError("ENOTDIR", `not a directory '${to}'`);
-      if (source.type !== "dir" && t.type === "dir") throw new Drive9UnkernelFsError("EISDIR", `is a directory '${to}'`);
-      // POSIX rename replaces an empty directory; Drive9's rename does not replace one.
-      if (t.type === "dir") await this.remove(to, true);
-    }
-    const isDir = source.type === "dir";
-    await this.io(to, () => this.client.rename(this.remote(from, isDir), this.remote(to, isDir)));
-    this.forget(from, true);
-    this.forget(to, true);
-    for (const [path, files] of [...this.open_]) {
-      if (path !== from && !path.startsWith(from + "/")) continue;
-      const moved = to + path.slice(from.length);
-      this.open_.delete(path);
-      for (const f of files) { f.path = moved; this.track(f); }
-    }
+    await this.gate.run(true, async () => {
+      const source = await this.getattr(from);
+      if (from === to) return;
+      if (source.type === "dir" && within(from, to)) {
+        throw new Drive9UnkernelFsError("EINVAL", `cannot move '${from}' into itself '${to}'`);
+      }
+      const target = await this.statOrNull(to);
+      if (target) {
+        // Two names of one file: POSIX rename does nothing.
+        if (source.ino !== undefined && source.ino === target.ino) return;
+        if (source.type === "dir" && target.type !== "dir") throw new Drive9UnkernelFsError("ENOTDIR", `not a directory '${to}'`);
+        if (source.type !== "dir" && target.type === "dir") throw new Drive9UnkernelFsError("EISDIR", `is a directory '${to}'`);
+        // POSIX rename replaces an empty directory; Drive9's rename does not replace one.
+        if (target.type === "dir") await this.unlink(to, true);
+        else await this.files.get(to)?.keep(to);   // the replaced file stays readable by its open handles
+      }
+      const isDir = source.type === "dir";
+      await this.io(to, () => this.client.rename(this.remote(from, isDir), this.remote(to, isDir)));
+      this.forget(from, true);
+      this.forget(to, true);
+      this.detach(to);
+      for (const [path, file] of [...this.files]) {
+        if (path !== from && !within(from, path)) continue;
+        this.detach(path);
+        this.attach(to + path.slice(from.length), file);
+      }
+    });
   }
 
   async link(target: string, path: string): Promise<void> {
+    target = canonical(target);
+    path = canonical(path);
     this.writable(path);
-    const t = await this.getattr(target);
-    if (t.type !== "file") throw new Drive9UnkernelFsError("EPERM", `not a regular file '${target}'`);
-    await this.io(path, () => this.client.hardlink(this.remote(target), this.remote(path)));
-    this.forget(target);
-    this.forget(path);
+    await this.gate.run(true, async () => {
+      const t = await this.getattr(target);
+      if (t.type !== "file") throw new Drive9UnkernelFsError("EPERM", `not a regular file '${target}'`);
+      await this.io(path, () => this.client.hardlink(this.remote(target), this.remote(path)));
+      this.forget(target);
+      this.forget(path);
+      const file = this.files.get(target);
+      if (file) this.attach(path, file);
+    });
   }
 
   async setattr(path: string, attr: FsSetAttr): Promise<void> {
-    if (attr.mode !== undefined || attr.size !== undefined) this.writable(path);
+    path = canonical(path);
+    this.writable(path);
+    if (attr.size !== undefined) {
+      const size = checkCount(attr.size);
+      // truncate(2) by name: through the open file if there is one, so no handle undoes it.
+      const current = await this.getattr(path);
+      if (current.type === "dir") throw new Drive9UnkernelFsError("EISDIR", `is a directory '${path}'`);
+      if (current.type !== "file") throw new Drive9UnkernelFsError("EINVAL", `not a regular file '${path}'`);
+      const file = this.acquire(path, current);
+      try {
+        await file.resize(size);
+        await file.sync();
+      } finally {
+        this.release(file);
+      }
+    }
     if (attr.mode !== undefined) {
       const current = await this.getattr(path);
       await this.io(path, () => this.client.chmod(this.remote(path, current.type === "dir"), attr.mode! & 0o7777));
       this.forget(path);
-    }
-    if (attr.size !== undefined) {
-      // truncate(2) by name: a temporary open file does the resize.
-      const file = await this.open(path, { read: true, write: true, truncate: false, append: false });
-      try { await file.setattr!({ size: attr.size }); } finally { await file.close!(); }
+      this.files.get(path)?.setMode(attr.mode);
     }
     // Timestamps and owners: Drive9 has no API to set them; ignored rather than failing.
   }
@@ -201,64 +255,88 @@ export class Drive9UnkernelFs implements Fs {
     return { bsize: 4096, blocks: 1 << 30, bfree: 1 << 29, files: 1 << 30, ffree: 1 << 29, namelen: 255 };
   }
 
-  // ---- used by Drive9File ----
+  // ---- open files ----
 
-  /** @internal */ async readRange(path: string, offset: number, length: number): Promise<Uint8Array> {
-    return this.io(path, () => this.client.readAt(this.remote(path), offset, length));
+  /** The open file at `path` (one per file, shared by every handle), with one more reference. */
+  private acquire(path: string, attr: FsAttr): OpenFile {
+    let file = this.files.get(path);
+    if (!file && attr.ino !== undefined) {
+      // Another name of a file already open (a hard link): the same state.
+      for (const f of this.files.values()) if (f.base.ino === attr.ino) { file = f; break; }
+    }
+    if (!file) file = new OpenFile(this.host, attr, this.maxBuffered);
+    this.attach(path, file);
+    file.refs++;
+    return file;
   }
 
-  /** @internal */ async readAll(path: string): Promise<Uint8Array> {
-    return this.io(path, () => this.client.read(this.remote(path)));
+  private release(file: OpenFile): void {
+    if (--file.refs > 0) return;
+    for (const name of [...file.names]) this.detach(name);
+    file.drop();
   }
 
-  /** @internal */ async upload(path: string, data: Uint8Array): Promise<void> {
-    await this.io(path, () => writeStreamImpl(this.client, this.remote(path), data, data.length));
-    this.forget(path);
+  private attach(path: string, file: OpenFile): void {
+    this.detach(path);
+    this.files.set(path, file);
+    file.names.add(path);
   }
 
-  /** @internal */ checkSize(path: string, size: number): void {
-    if (size > this.maxBuffered) throw new Drive9UnkernelFsError("EFBIG", `file larger than the write buffer '${path}'`);
+  private detach(path: string): void {
+    const file = this.files.get(path);
+    if (!file) return;
+    this.files.delete(path);
+    file.names.delete(path);
   }
 
-  /** @internal */ untrack(file: Drive9File): void {
-    const files = this.open_.get(file.path);
-    if (!files) return;
-    files.delete(file);
-    if (!files.size) this.open_.delete(file.path);
+  /** Remove a name; the caller holds the gate exclusively. */
+  private async unlink(path: string, dir: boolean): Promise<void> {
+    if (dir) {
+      const empty = await this.io(path, () => removeEmptyDir(this.client, this.remote(path, true)));
+      if (!empty) throw new Drive9UnkernelFsError("ENOTEMPTY", `directory not empty '${path}'`);
+    } else {
+      await this.files.get(path)?.keep(path);   // open handles keep reading it from memory
+      await this.io(path, () => this.client.deleteFile(this.remote(path)));
+    }
+    this.forget(path, true);
+    this.detach(path);
   }
 
   // ---- helpers ----
 
-  private track(file: Drive9File): void {
-    let files = this.open_.get(file.path);
-    if (!files) this.open_.set(file.path, (files = new Set()));
-    files.add(file);
-  }
-
-  private async exists(path: string): Promise<boolean> {
+  private async statOrNull(path: string): Promise<FsAttr | undefined> {
     try {
-      await this.getattr(path);
-      return true;
+      return await this.getattr(path);
     } catch (error) {
-      if (error instanceof Drive9UnkernelFsError && error.code === "ENOENT") return false;
+      if (error instanceof Drive9UnkernelFsError && error.code === "ENOENT") return undefined;
       throw error;
     }
   }
 
   private remember(path: string, attr: FsAttr): void {
-    if (this.attrCacheMs > 0) this.attrs.set(path, { attr, until: Date.now() + this.attrCacheMs });
+    if (this.attrCacheMs <= 0) return;
+    const now = Date.now();
+    if (this.attrs.size >= MAX_CACHED_ATTRS) {
+      for (const [p, e] of this.attrs) if (e.until <= now) this.attrs.delete(p);
+      // Still full: the oldest go (a Map iterates in insertion order).
+      for (const p of this.attrs.keys()) {
+        if (this.attrs.size < MAX_CACHED_ATTRS) break;
+        this.attrs.delete(p);
+      }
+    }
+    this.attrs.delete(path);
+    this.attrs.set(path, { attr, until: now + this.attrCacheMs });
   }
 
   /** Drop cached attributes of a changed path (and what is under it) and of its directory. */
   private forget(path: string, tree = false): void {
     this.attrs.delete(path);
     this.attrs.delete(posix.dirname(path));
-    if (tree) for (const p of this.attrs.keys()) if (p.startsWith(path + "/")) this.attrs.delete(p);
+    if (tree) for (const p of this.attrs.keys()) if (within(path, p)) this.attrs.delete(p);
   }
 
   private remote(path: string, directory = false): string {
-    const remote = this.root === "/" ? path : this.root + (path === "/" ? "" : path);
-    return directory && remote !== "/" ? `${remote}/` : remote;
+    return remotePath(this.root, path, directory);
   }
 
   private writable(path: string): void {
@@ -270,119 +348,305 @@ export class Drive9UnkernelFs implements Fs {
       return await operation();
     } catch (error) {
       if (error instanceof Drive9UnkernelFsError) throw error;
-      let code = "EIO";
-      if (error instanceof StatusError) {
-        code = ({
-          400: "EINVAL", 401: "EACCES", 403: "EACCES", 404: "ENOENT",
-          409: "EEXIST", 413: "EFBIG", 429: "EAGAIN", 507: "ENOSPC",
-        } as Record<number, string>)[error.statusCode] ?? "EIO";
-        if (error instanceof ConflictError && error.serverRevision !== undefined) code = "EAGAIN";
-      } else if (error instanceof Drive9Error && error.message.startsWith("not found: ")) {
-        code = "ENOENT";   // Client.stat's 404 carries no status code
-      }
       // Never show the guest host URLs, credentials or server internals.
-      throw new Drive9UnkernelFsError(code, `Drive9 operation failed '${path}'`, { cause: error });
+      throw new Drive9UnkernelFsError(errnoOf(error), `Drive9 operation failed '${path}'`, { cause: error });
     }
   }
 }
 
-/** An open regular file. Reads go to the server until the first write; then the file lives in memory until close. */
-class Drive9File implements FsFile {
-  private data?: Uint8Array;   // the whole file, once written to
-  private size: number;
-  dirty = false;
-  private orphaned = false;
-  private loading?: Promise<void>;
+/** What an open file needs from its file system. */
+interface FileHost {
+  readonly client: Client;
+  readonly maxBuffered: number;
+  remote(path: string): string;
+  io<T>(path: string, operation: () => Promise<T>): Promise<T>;
+  /** Run while no name changes (the gate's shared side). */
+  shared<T>(operation: () => Promise<T>): Promise<T>;
+  writable(path: string): void;
+  uploaded(path: string): void;
+  release(file: OpenFile): void;
+}
 
-  constructor(private readonly fs: Drive9UnkernelFs, public path: string, private base: FsAttr, private readonly append: boolean) {
+/**
+ * One open file, shared by every handle open on it. Reads go to the server by range
+ * until the file is loaded (at its first change); then it lives in memory until the
+ * last handle closes. Changes count up `written`; an upload sends a snapshot and marks
+ * what it sent as `synced`, so a change made during an upload is sent by the next one.
+ */
+class OpenFile {
+  /** The names it is open by. Empty once all were removed or replaced: then nothing is uploaded. */
+  readonly names = new Set<string>();
+  refs = 0;
+  base: FsAttr;
+  private size: number;
+  private data?: Uint8Array;   // the whole file once loaded; bytes past `size` are zero
+  private written = 0;
+  private synced = 0;
+  private loading?: Promise<void>;
+  private syncing: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly host: FileHost, base: FsAttr, private readonly maxBuffered: number) {
+    this.base = base;
     this.size = base.size ?? 0;
   }
 
-  load(data: Uint8Array): void {
-    this.data = data;
-    this.size = data.length;
-    this.dirty = true;
-  }
-
-  orphan(): void {
-    this.orphaned = true;
+  get dirty(): boolean {
+    return this.synced < this.written;
   }
 
   attr(): FsAttr {
+    if (!this.dirty) return { ...this.base, size: this.size };
     // version 0: the guest must not cache data the server has not seen yet.
-    return { ...this.base, size: this.size, mtimeMs: this.dirty ? Date.now() : this.base.mtimeMs, version: this.dirty ? 0 : this.base.version };
+    return { ...this.base, size: this.size, mtimeMs: Date.now(), version: 0 };
   }
 
   async read(offset: number, length: number): Promise<Uint8Array> {
-    if (offset >= this.size || length <= 0) return new Uint8Array(0);
+    if (!this.data && offset < this.size && length > 0) {
+      const n = Math.min(length, this.size - offset);
+      const bytes = await this.byName((remote) => this.host.client.readAt(remote, offset, n));
+      if (bytes) return bytes;
+      // Loaded meanwhile: memory has the latest bytes.
+    }
     const n = Math.min(length, this.size - offset);
-    if (this.data) return this.data.slice(offset, offset + n);
-    return this.fs.readRange(this.path, offset, n);
+    return n > 0 ? this.data!.slice(offset, offset + n) : new Uint8Array(0);
   }
 
-  async write(offset: number, chunk: Uint8Array): Promise<number> {
-    await this.ensureLoaded();
-    const at = this.append ? this.size : offset;
-    const end = at + chunk.length;
-    this.fs.checkSize(this.path, end);
-    if (end > this.data!.length) this.grow(end);
+  async write(offset: number, chunk: Uint8Array, append: boolean): Promise<number> {
+    if (!chunk.length) return 0;
+    await this.load();
+    const at = append ? this.size : offset;
+    this.reserve(at + chunk.length);
     this.data!.set(chunk, at);
-    this.size = Math.max(this.size, end);
-    this.dirty = true;
+    this.size = Math.max(this.size, at + chunk.length);
+    this.written++;
     return chunk.length;
   }
 
-  getattr(): FsAttr {
-    return this.attr();
-  }
-
-  async setattr(attr: FsSetAttr): Promise<void> {
-    if (attr.size !== undefined && attr.size !== this.size) {
-      this.fs.checkSize(this.path, attr.size);
-      await this.ensureLoaded();
-      if (attr.size > this.data!.length) this.grow(attr.size);
-      else this.data = this.data!.slice(0, attr.size);
-      if (attr.size > this.size) this.data!.fill(0, this.size, attr.size);
-      this.size = attr.size;
-      this.dirty = true;
+  async resize(size: number): Promise<void> {
+    if (size === this.size) return;
+    this.checkSize(size);
+    // Shrinking needs only what stays: nothing for 0, else the prefix.
+    while (!this.data) {
+      if (size === 0) this.data = new Uint8Array(0);
+      else if (size < this.size) {
+        const prefix = await this.byName((remote) => this.host.client.readAt(remote, 0, size));
+        if (prefix && !this.data) {
+          this.data = new Uint8Array(size);
+          this.data.set(prefix.subarray(0, size));
+        }
+      } else await this.load();
     }
-    if (attr.mode !== undefined) await this.fs.setattr(this.path, { mode: attr.mode });
+    if (size > this.size) this.reserve(size);   // a new buffer, or zeros past `size` already
+    else this.data = this.data.slice(0, size);
+    this.size = size;
+    this.written++;
   }
 
-  async fsync(): Promise<void> {
-    if (!this.dirty || this.orphaned) return;
-    const bytes = this.data!.subarray(0, this.size);
-    await this.fs.upload(this.path, bytes);
-    this.dirty = false;
-    this.base = { ...this.base, size: this.size, mtimeMs: Date.now(), version: versionOf(bytes) };
+  /** EROFS on a read-only mount (handles check before they change anything). */
+  checkWritable(): void {
+    this.host.writable(this.name ?? "(removed file)");
   }
 
-  async close(): Promise<void> {
-    try {
-      await this.fsync();
-    } finally {
-      this.fs.untrack(this);
-      this.data = undefined;
+  setMode(mode: number): void {
+    this.base = { ...this.base, mode: mode & 0o7777 };
+  }
+
+  async chmod(mode: number): Promise<void> {
+    const name = this.name;
+    if (name !== undefined) {
+      this.host.writable(name);
+      await this.host.shared(() => this.host.io(name, () => this.host.client.chmod(this.host.remote(name), mode & 0o7777)));
+      this.host.uploaded(name);
     }
+    this.setMode(mode);
   }
 
-  private ensureLoaded(): Promise<void> {
+  /** Upload what changed (one upload at a time, in order). */
+  sync(): Promise<void> {
+    const run = this.syncing.then(() => this.upload());
+    this.syncing = run.catch(() => {});
+    return run;
+  }
+
+  /** Before its last name goes (the caller holds the gate exclusively): load it so open handles keep it. */
+  async keep(name: string): Promise<void> {
+    if (this.names.size > 1 || this.data || this.size > this.maxBuffered) return;   // too large: reads get ESTALE
+    const data = this.size ? await this.host.io(name, () => this.host.client.read(this.host.remote(name))) : new Uint8Array(0);
+    if (!this.data) this.loaded(data);
+  }
+
+  drop(): void {
+    this.data = undefined;
+  }
+
+  private get name(): string | undefined {
+    for (const name of this.names) return name;
+    return undefined;
+  }
+
+  private async upload(): Promise<void> {
+    if (!this.dirty) return;
+    await this.host.shared(async () => {
+      const name = this.name;
+      if (name === undefined || !this.dirty) return;   // unlinked: nowhere to write back
+      this.host.writable(name);
+      const written = this.written;
+      const snapshot = this.data!.slice(0, this.size);   // later changes must not reach this upload
+      await this.host.io(name, () => writeStreamImpl(this.host.client, this.host.remote(name), snapshot, snapshot.length));
+      this.synced = Math.max(this.synced, written);
+      // The server's revision is not known here; the guest derives a version from mtime and size.
+      this.base = { ...this.base, size: snapshot.length, mtimeMs: Date.now() };
+      delete this.base.version;
+      this.host.uploaded(name);
+    });
+  }
+
+  /** Server I/O by the current name, never while a name changes; undefined if loaded meanwhile. */
+  private byName<T>(operation: (remote: string) => Promise<T>): Promise<T | undefined> {
+    return this.host.shared(async () => {
+      if (this.data) return undefined;
+      const name = this.name;
+      if (name === undefined) throw new Drive9UnkernelFsError("ESTALE", "the file was removed while open, and was too large to keep");
+      return this.host.io(name, () => operation(this.host.remote(name)));
+    });
+  }
+
+  private load(): Promise<void> {
     if (this.data) return Promise.resolve();
-    // One download however many writes arrive at once.
+    // One download however many changes arrive at once.
     this.loading ??= (async () => {
-      this.fs.checkSize(this.path, this.size);
-      const data = this.size ? await this.fs.readAll(this.path) : new Uint8Array(0);
-      this.data ??= data;
-      this.size = this.data.length;
+      this.checkSize(this.size);
+      const data = this.size ? await this.byName((remote) => this.host.client.read(remote)) : new Uint8Array(0);
+      if (data && !this.data) this.loaded(data);
     })().finally(() => { this.loading = undefined; });
     return this.loading;
   }
 
-  private grow(min: number): void {
-    const next = new Uint8Array(Math.max(min, Math.min(this.data!.length * 2, min + (64 << 20))));
+  private loaded(data: Uint8Array): void {
+    this.checkSize(data.length);
+    this.data = data;
+    this.size = data.length;
+  }
+
+  /** Room for `size` bytes (new bytes are zero). */
+  private reserve(size: number): void {
+    this.checkSize(size);
+    if (size <= this.data!.length) return;
+    const capacity = Math.min(this.maxBuffered, Math.max(size, Math.min(this.data!.length * 2, size + (64 << 20))));
+    const next = new Uint8Array(capacity);
     next.set(this.data!.subarray(0, this.size));
     this.data = next;
   }
+
+  private checkSize(size: number): void {
+    if (size > this.maxBuffered) throw new Drive9UnkernelFsError("EFBIG", `file larger than the write buffer (${this.maxBuffered} bytes)`);
+  }
+}
+
+/** One open of a file (a guest file descriptor's fid): what it may do, over the shared state. */
+class Drive9File implements FsFile {
+  /** Present only when opened for writing: unkernel answers a write through any other fid EBADF. */
+  readonly write?: (offset: number, data: Uint8Array) => Promise<number>;
+  private closed = false;
+
+  constructor(private readonly host: FileHost, private readonly file: OpenFile, private readonly canWrite: boolean, append: boolean) {
+    if (canWrite) {
+      this.write = async (offset, data) => {
+        this.check();
+        this.file.checkWritable();
+        return this.file.write(checkCount(offset), data, append);
+      };
+    }
+  }
+
+  async read(offset: number, length: number): Promise<Uint8Array> {
+    this.check();
+    return this.file.read(checkCount(offset), checkCount(length));
+  }
+
+  getattr(): FsAttr {
+    this.check();
+    return this.file.attr();
+  }
+
+  async setattr(attr: FsSetAttr): Promise<void> {
+    this.check();
+    this.file.checkWritable();
+    if (attr.size !== undefined) {
+      if (!this.canWrite) throw new Drive9UnkernelFsError("EBADF", "file not open for writing");
+      await this.file.resize(checkCount(attr.size));
+    }
+    if (attr.mode !== undefined) await this.file.chmod(attr.mode);
+    // Timestamps and owners: ignored, as for Drive9UnkernelFs.setattr.
+  }
+
+  async fsync(): Promise<void> {
+    this.check();
+    await this.file.sync();
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      await this.file.sync();
+    } finally {
+      this.host.release(this.file);
+    }
+  }
+
+  private check(): void {
+    if (this.closed) throw new Drive9UnkernelFsError("EBADF", "file is closed");
+  }
+}
+
+/** Many shared holders or one exclusive holder, first come first served. */
+class Gate {
+  private shared = 0;
+  private exclusive = false;
+  private readonly waiting: Array<{ exclusive: boolean; enter: () => void }> = [];
+
+  async run<T>(exclusive: boolean, operation: () => Promise<T>): Promise<T> {
+    if (this.waiting.length || !this.admits(exclusive)) {
+      await new Promise<void>((enter) => this.waiting.push({ exclusive, enter }));
+    } else this.take(exclusive);
+    try {
+      return await operation();
+    } finally {
+      if (exclusive) this.exclusive = false;
+      else this.shared--;
+      while (this.waiting.length && this.admits(this.waiting[0].exclusive)) {
+        const next = this.waiting.shift()!;
+        this.take(next.exclusive);
+        next.enter();
+      }
+    }
+  }
+
+  private admits(exclusive: boolean): boolean {
+    return !this.exclusive && !(exclusive && this.shared);
+  }
+
+  private take(exclusive: boolean): void {
+    if (exclusive) this.exclusive = true;
+    else this.shared++;
+  }
+}
+
+/** A path as unkernel gives it ("/" or "/a/b"); anything else is refused, so nothing escapes the root. */
+function canonical(path: string): string {
+  if (typeof path !== "string" || !path.startsWith("/") || hasInvalidPathChars(path)) {
+    throw new Drive9UnkernelFsError("EINVAL", "invalid path");
+  }
+  const parts = path.split("/").filter(Boolean);
+  if (parts.some((p) => p === "." || p === "..")) throw new Drive9UnkernelFsError("EINVAL", "invalid path");
+  return ("/" + parts.join("/")).normalize("NFC");
+}
+
+/** An offset, length or size: a non-negative integer. */
+function checkCount(n: number): number {
+  if (!Number.isInteger(n) || n < 0) throw new Drive9UnkernelFsError("EINVAL", `invalid offset or size ${n}`);
+  return n;
 }
 
 function toAttr(info: StatResult): FsAttr {
@@ -404,8 +668,4 @@ function toAttr(info: StatResult): FsAttr {
 function inodeOf(resourceId: string): bigint {
   const h = createHash("sha256").update(resourceId).digest();
   return h.readBigUInt64BE(0) & 0x7fffffffffffffffn;
-}
-
-function versionOf(bytes: Uint8Array): number {
-  return createHash("sha256").update(bytes).digest().readUInt32BE(0) || 1;
 }

@@ -11,6 +11,12 @@ export interface FileInfo {
   mode?: number;
   /** True when the server returned a mode header/value. */
   hasMode?: boolean;
+  /** The file's identity, shared by its hard links (as Client.stat reports it). Absent on old servers. */
+  resource_id?: string;
+  /** The content revision of a file. Absent on old servers and for directories. */
+  revision?: number;
+  /** Number of names (hard links) of a file. Absent on old servers. */
+  nlink?: number;
 }
 
 export interface StatResult {

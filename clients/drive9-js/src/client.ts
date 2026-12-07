@@ -505,19 +505,26 @@ export class Client {
         const resp = await clientFetch(this, `${this.fsUrl(path)}${query}`, { headers: this.authHeaders() });
         await checkError(resp);
         const body = (await resp.json()) as {
-          entries?: Array<{ name: string; size: number; isDir: boolean; mtime?: number; mode?: number; hasMode?: boolean }>;
+          entries?: Array<{
+            name: string; size: number; isDir: boolean; mtime?: number; mode?: number; hasMode?: boolean;
+            resource_id?: string; revision?: number; nlink?: number;
+          }>;
           next?: string;
           next_cursor?: string;
         };
         for (const e of body.entries || []) {
-          out.push({
+          const info: FileInfo = {
             name: e.name,
             size: e.size,
             isDir: e.isDir,
             mtime: e.mtime != null ? new Date(e.mtime * 1000) : undefined,
             mode: e.mode,
             hasMode: e.hasMode,
-          });
+          };
+          if (e.resource_id) info.resource_id = e.resource_id;
+          if (e.revision) info.revision = e.revision;
+          if (e.nlink) info.nlink = e.nlink;
+          out.push(info);
         }
         if (body.next_cursor) {
           // The view walk uses its own cursor, and it spins the same way when the
@@ -632,9 +639,10 @@ export class Client {
   }
 
   async stat(path: string): Promise<StatResult> {
-    // A compressing proxy in front of the server may answer HEAD with Content-Encoding
-    // and no Content-Length (fetch asks for gzip/br by default), so ask for the bytes as
-    // they are; where the header cannot be set (browsers), the JSON stat fills in the size.
+    // A compressing proxy in front of the server may answer HEAD with Content-Encoding and
+    // the compressed length, or with no Content-Length at all (fetch asks for gzip/br by
+    // default), so ask for the bytes as they are. Where the header cannot be set (browsers)
+    // or is ignored, the JSON stat answers instead.
     const resp = await clientFetch(this, this.fsUrl(path), {
       method: "HEAD", headers: this.authHeaders({ "Accept-Encoding": "identity" }),
     });
@@ -644,24 +652,37 @@ export class Client {
     if (!resp.ok) {
       throw new StatusError(`HTTP ${resp.status}`, resp.status);
     }
-    const length = resp.headers.get("content-length");
-    let size = Number(length || "0");
-    if (length === null && resp.headers.get("x-dat9-isdir") !== "true" && resp.headers.get("content-encoding")) {
-      size = (await this.statMetadata(path)).size;
+    const isDir = resp.headers.get("x-dat9-isdir") === "true";
+    const modeHeader = resp.headers.get("x-dat9-mode");
+    const mode = { mode: modeHeader ? Number(modeHeader) : undefined, hasMode: modeHeader != null };
+    const length = resp.headers.get("content-length")?.trim();
+    const encoding = resp.headers.get("content-encoding")?.trim().toLowerCase();
+    if (!isDir && (!length || !/^\d+$/.test(length) || (encoding && encoding !== "identity"))) {
+      // Everything but the mode from that one observation, so size and identity agree.
+      const meta = await this.statMetadata(path);
+      return {
+        size: meta.size,
+        isDir: meta.isdir,
+        revision: meta.revision || 0,
+        mtime: meta.mtime != null ? new Date(meta.mtime * 1000) : undefined,
+        ...mode,
+        resource_id: meta.resource_id || undefined,
+        nlink: meta.nlink || undefined,
+        storage_type: meta.storage_type,
+        content_layout: meta.content_layout,
+      };
     }
     const revision = Number(resp.headers.get("x-dat9-revision") || "0");
     const mtimeHeader = resp.headers.get("x-dat9-mtime");
-    const modeHeader = resp.headers.get("x-dat9-mode");
     const nlinkHeader = resp.headers.get("x-dat9-nlink");
     const storageTypeHeader = resp.headers.get("x-dat9-storage-type");
     const contentLayoutHeader = resp.headers.get("x-dat9-content-layout");
     return {
-      size,
-      isDir: resp.headers.get("x-dat9-isdir") === "true",
+      size: Number(length || "0"),
+      isDir,
       revision,
       mtime: mtimeHeader ? new Date(Number(mtimeHeader) * 1000) : undefined,
-      mode: modeHeader ? Number(modeHeader) : undefined,
-      hasMode: modeHeader != null,
+      ...mode,
       resource_id: resp.headers.get("x-dat9-resource-id") || undefined,
       nlink: nlinkHeader ? Number(nlinkHeader) : undefined,
       storage_type: (storageTypeHeader as StorageType | null) || undefined,

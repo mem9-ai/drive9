@@ -96,16 +96,24 @@ How it behaves:
 
 - Reads go to the server by byte range. A listing answers the guest's attribute lookups for
   `attrCacheMs` (default 1000 ms), so `ls -l` costs one request.
-- A file opened for writing is held in memory from its first write and uploaded whole when the
+- A file opened for writing is held in memory from its first change and uploaded whole when the
   guest program calls `fsync` or closes it (Drive9 stores whole files). Other clients see the change
-  then. `maxBufferedBytes` (default 256 MiB) bounds one open file.
-- Timestamps and owners cannot be set and are ignored, so `touch` and `cp -p` succeed.
+  then. `maxBufferedBytes` (default 256 MiB) bounds one open file; truncating a larger file still
+  works, since only the part that stays is read.
+- Every handle open on a file (also through its hard links) shares one copy, so writes through one
+  are seen by the others and none undoes another's. An open file keeps working after it is removed
+  or replaced by a rename, from memory; its changes are then no longer uploaded. A removed file
+  larger than `maxBufferedBytes` that was never written answers reads with `ESTALE`.
+- Timestamps and owners cannot be set and are ignored, so `touch` and `cp -p` succeed. Creating a
+  file with a mode other than 0644 needs `chmod`, which scoped tokens may not do: such a create fails
+  (`EACCES`) and leaves no file behind.
+- With `readOnly: true` every change, including through open files, answers `EROFS`.
 - Node only for now (`node:crypto`, and Drive9 does not answer cross-origin requests from browsers).
   unkernel itself needs Node 24+.
 
 `npm run build && node examples/unkernel.mjs --cleanup` with `DRIVE9_SERVER` and `DRIVE9_API_KEY`
 set boots five VMs in turn: one writes, the next reads it back, one works on a layer while the base
-stays unchanged, and the last sees the merged result.
+stays unchanged, and the last sees the merged result. It checks each step and fails if one is wrong.
 
 ## Config auto-loading
 

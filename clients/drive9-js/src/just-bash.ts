@@ -3,7 +3,10 @@ import { posix } from "node:path";
 import type { BufferEncoding, CpOptions, FileContent, FsStat, IFileSystem, MkdirOptions, RmOptions } from "just-bash";
 
 import type { Client } from "./client.js";
-import { ConflictError, Drive9Error, StatusError } from "./error.js";
+import { StatusError } from "./error.js";
+import {
+  errnoOf, hasInvalidPathChars, isEntryName, isSymlink, remotePath, removeEmptyDir, within,
+} from "./fs-common.js";
 import type { StatResult } from "./models.js";
 import { writeStreamImpl } from "./transfer.js";
 
@@ -151,10 +154,7 @@ export class Drive9Fs implements IFileSystem {
     const entries = await this.io(path, () => this.client.list(this.remote(resolved.path, true)));
     return entries.map((entry) => {
       // Never let a malformed listing turn a recursive copy into a traversal.
-      if (!entry.name || entry.name === "." || entry.name === ".." || entry.name.includes("/")) {
-        throw new Drive9FsError("EIO", `invalid directory entry in '${path}'`);
-      }
-      this.validate(entry.name);
+      if (!isEntryName(entry.name)) throw new Drive9FsError("EIO", `invalid directory entry in '${path}'`);
       const isSymbolicLink = isSymlink(entry);
       return {
         name: entry.name,
@@ -180,18 +180,8 @@ export class Drive9Fs implements IFileSystem {
       try {
         if (resolved.info!.isDir) {
           if (options?.recursive) await this.client.removeAll(remote);
-          else {
-            if ((await this.readdir(path)).length) {
-              throw new Drive9FsError("ENOTEMPTY", `directory not empty '${path}'`);
-            }
-            try {
-              await this.client.deleteDir(remote);
-            } catch (error) {
-              if (error instanceof StatusError && error.statusCode === 409) {
-                throw new Drive9FsError("ENOTEMPTY", `directory not empty '${path}'`, { cause: error });
-              }
-              throw error;
-            }
+          else if (!(await removeEmptyDir(this.client, remote))) {
+            throw new Drive9FsError("ENOTEMPTY", `directory not empty '${path}'`);
           }
         } else {
           await this.client.deleteFile(remote);
@@ -305,9 +295,7 @@ export class Drive9Fs implements IFileSystem {
   }
 
   private validate(path: string): void {
-    if (path.includes("\0") || path.includes("\\") || /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(path)) {
-      throw new Drive9FsError("EINVAL", "invalid Drive9 path");
-    }
+    if (hasInvalidPathChars(path)) throw new Drive9FsError("EINVAL", "invalid Drive9 path");
   }
 
   private normalize(path: string): string {
@@ -316,8 +304,7 @@ export class Drive9Fs implements IFileSystem {
   }
 
   private remote(path: string, directory = false): string {
-    const remote = this.root === "/" ? path : this.root + (path === "/" ? "" : path);
-    return directory && remote !== "/" ? `${remote}/` : remote;
+    return remotePath(this.root, path, directory);
   }
 
   private writable(path: string): void {
@@ -414,19 +401,8 @@ export class Drive9Fs implements IFileSystem {
       return await this.ioContext.runInAsyncScope(operation);
     } catch (error) {
       if (error instanceof Drive9FsError) throw error;
-      let code = "EIO";
-      if (error instanceof StatusError) {
-        code = ({
-          400: "EINVAL", 401: "EACCES", 403: "EACCES", 404: "ENOENT",
-          409: "EEXIST", 413: "EFBIG", 429: "EAGAIN", 507: "ENOSPC",
-        } as Record<number, string>)[error.statusCode] ?? "EIO";
-        if (error instanceof ConflictError && error.serverRevision !== undefined) code = "EAGAIN";
-      } else if (error instanceof Drive9Error && error.message.startsWith("not found: ")) {
-        // Client.stat's historical 404 error does not carry a status code.
-        code = "ENOENT";
-      }
       // Avoid exposing host URLs, credentials, or server internals to guest scripts.
-      throw new Drive9FsError(code, `Drive9 operation failed '${path}'`, { cause: error });
+      throw new Drive9FsError(errnoOf(error), `Drive9 operation failed '${path}'`, { cause: error });
     }
   }
 }
@@ -436,16 +412,8 @@ interface Resolved {
   info?: StatResult;
 }
 
-function isSymlink(info: { mode?: number }): boolean {
-  return ((info.mode ?? 0) & 0o170000) === 0o120000;
-}
-
 function isCode(error: unknown, code: string): boolean {
   return error instanceof Drive9FsError && error.code === code;
-}
-
-function within(parent: string, path: string): boolean {
-  return parent === "/" || path.startsWith(parent + "/");
 }
 
 function encoding(options: ReadOptions | WriteOptions): BufferEncoding {
