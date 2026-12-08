@@ -16,6 +16,20 @@ const bytes = (s: string) => new TextEncoder().encode(s);
 const rw = { read: true, write: true, truncate: false, append: false };
 const ro = { read: true, write: false, truncate: false, append: false };
 const remote = (path: string) => text(fixture.nodes.get("/tenant/work" + path)!.data);
+/** Hold the first request `match` picks in flight until `release()`. */
+function hold(match: (call: { method: string; path: string; query: string; range: string | null }) => boolean) {
+  let reached!: () => void;
+  let release!: () => void;
+  const arrived = new Promise<void>((r) => { reached = r; });
+  const released = new Promise<void>((r) => { release = r; });
+  fixture.hooks.before = async (call) => {
+    if (!match(call)) return;
+    fixture.hooks.before = undefined;
+    reached();
+    await released;
+  };
+  return { arrived, release };
+}
 const fullGets = (path: string) => fixture.calls.filter((c) => c.method === "GET" && c.path === "/tenant/work" + path && !c.query && !c.range).length;
 
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
@@ -445,6 +459,170 @@ describe("Drive9UnkernelFs shared open files", () => {
   });
 });
 
+describe("Drive9UnkernelFs operations in flight", () => {
+  it("uploads a write that close overtakes on the last handle", async () => {
+    const f = await fs.open("/seed.txt", rw);
+    const download = hold((c) => c.method === "GET" && c.path === "/tenant/work/seed.txt");
+    const writing = f.write!(0, bytes("HELLO"));
+    await download.arrived;
+    const closing = f.close!();
+    await expect(f.write!(0, bytes("late"))).rejects.toMatchObject({ code: "EBADF" });
+    download.release();
+    expect(await writing).toBe(5);
+    await closing;
+    expect(remote("/seed.txt")).toBe("HELLO world");
+  });
+
+  it("uploads a resize that close overtakes on the last handle", async () => {
+    const f = await fs.open("/seed.txt", rw);
+    const prefix = hold((c) => c.method === "GET" && c.path === "/tenant/work/seed.txt");
+    const resizing = f.setattr!({ size: 5 });
+    await prefix.arrived;
+    const closing = f.close!();
+    prefix.release();
+    await resizing;
+    await closing;
+    expect(remote("/seed.txt")).toBe("hello");
+  });
+
+  it("chmods an open file by its name after a rename it waited for", async () => {
+    const f = await fs.open("/seed.txt", rw);
+    const renamed = hold((c) => c.method === "POST" && c.query.includes("rename"));
+    const renaming = fs.rename("/seed.txt", "/moved.txt");
+    await renamed.arrived;
+    const chmod = f.setattr!({ mode: 0o600 });
+    renamed.release();
+    await renaming;
+    await chmod;
+    expect(fixture.nodes.get("/tenant/work/moved.txt")!.mode).toBe(0o600);
+    await f.close!();
+  });
+
+  it("never chmods a file that took the name of a removed open file", async () => {
+    const f = await fs.open("/seed.txt", rw);
+    let release!: () => void;
+    let reached!: () => void;
+    const arrived = new Promise<void>((r) => { reached = r; });
+    server.use(http.delete(`${fixture.base}/v1/fs/tenant/work/seed.txt`, async () => {
+      reached();
+      await new Promise<void>((r) => { release = r; });
+      fixture.nodes.delete("/tenant/work/seed.txt");
+      fixture.put("/tenant/work/seed.txt", "another file");   // another client takes the name at once
+      return HttpResponse.json({ status: "ok" });
+    }));
+    const removing = fs.remove("/seed.txt", false);
+    await arrived;
+    const chmod = f.setattr!({ mode: 0o600 });
+    release();
+    await removing;
+    await chmod;
+    expect(fixture.nodes.get("/tenant/work/seed.txt")!.mode).toBe(0o644);
+    expect(await f.getattr!()).toMatchObject({ mode: 0o600 });
+    await f.close!();
+  });
+
+  it("registers an open before a rename can replace the file", async () => {
+    fixture.put("/tenant/work/b.txt", "old b");
+    const old = fixture.nodes.get("/tenant/work/b.txt")!;
+    let release!: () => void;
+    let reached!: () => void;
+    const arrived = new Promise<void>((r) => { reached = r; });
+    // open's lookup sees the old b.txt, and its answer arrives late.
+    server.use(http.head(`${fixture.base}/v1/fs/tenant/work/b.txt`, async () => {
+      reached();
+      await new Promise<void>((r) => { release = r; });
+      return new HttpResponse(null, { headers: { "Content-Length": "5", "X-Dat9-IsDir": "false", "X-Dat9-Mode": "420",
+        "X-Dat9-Revision": "1", "X-Dat9-Resource-ID": old.id, "X-Dat9-Nlink": "1" } });
+    }, { once: true }));
+    const opening = fs.open("/b.txt", rw);
+    await arrived;
+    const renaming = fs.rename("/seed.txt", "/b.txt");
+    await Promise.race([renaming, new Promise((r) => setTimeout(r, 20))]);
+    release();
+    const f = await opening;
+    await renaming;
+    expect(text(await f.read(0, 5))).toBe("old b");   // the file it opened, not the replacement
+    await f.close!();
+    expect(remote("/b.txt")).toBe("hello world");
+  });
+
+  it("hands out a created file whose identity lookup fails", async () => {
+    server.use(http.head(`${fixture.base}/v1/fs/tenant/work/new.txt`, () => new HttpResponse(null, { status: 500 }), { once: true }));
+    const f = await fs.create("/new.txt", 0o644);
+    await f.write!(0, bytes("x"));
+    await f.close!();
+    expect(remote("/new.txt")).toBe("x");
+  });
+
+  it("keeps the destination directory when a rename onto it fails", async () => {
+    await fs.mkdir("/d", 0o755);
+    await fs.mkdir("/e", 0o755);
+    server.use(http.post(`${fixture.base}/v1/fs/tenant/work/e/`, () => HttpResponse.json({ error: "boom" }, { status: 500 }), { once: true }));
+    await expect(fs.rename("/d", "/e")).rejects.toMatchObject({ code: "EIO" });
+    expect(fixture.nodes.get("/tenant/work/e")?.directory).toBe(true);
+    expect(fixture.nodes.get("/tenant/work/d")?.directory).toBe(true);
+    await (await fs.create("/e/x", 0o644)).close!();
+    await expect(fs.rename("/d", "/e")).rejects.toMatchObject({ code: "ENOTEMPTY" });
+    expect(fixture.nodes.has("/tenant/work/e/x")).toBe(true);
+  });
+});
+
+describe("Drive9UnkernelFs attribute cache", () => {
+  const cachedFs = () => new Drive9UnkernelFs(client, { root: "/tenant/work", attrCacheMs: 60_000 });
+
+  it("drops every hard link's cached attributes when the file changes", async () => {
+    const c = cachedFs();
+    await c.link("/seed.txt", "/alias.txt");
+    expect(await c.getattr("/alias.txt")).toMatchObject({ size: 11, nlink: 2 });
+    const f = await c.open("/seed.txt", rw);
+    await f.write!(11, bytes("!"));
+    await f.fsync!();
+    expect(await c.getattr("/alias.txt")).toMatchObject({ size: 12 });
+    await f.setattr!({ mode: 0o640 });
+    expect(await c.getattr("/alias.txt")).toMatchObject({ mode: 0o640 });
+    await f.close!();
+    await c.setattr("/seed.txt", { mode: 0o600 });
+    expect(await c.getattr("/alias.txt")).toMatchObject({ mode: 0o600 });
+    await c.getattr("/seed.txt");   // as rm does before it unlinks
+    await c.remove("/seed.txt", false);
+    expect(await c.getattr("/alias.txt")).toMatchObject({ nlink: 1 });
+  });
+
+  it("does not cache a listing that a remove or rename overtook", async () => {
+    for (const change of [(c: Drive9UnkernelFs) => c.remove("/seed.txt", false), (c: Drive9UnkernelFs) => c.rename("/seed.txt", "/moved.txt")]) {
+      fixture.nodes.delete("/tenant/work/moved.txt");
+      fixture.put("/tenant/work/seed.txt", "hello world");
+      const node = fixture.nodes.get("/tenant/work/seed.txt")!;
+      let release!: () => void;
+      let reached!: () => void;
+      const arrived = new Promise<void>((r) => { reached = r; });
+      // The listing is taken before the change and answered after it.
+      server.use(http.get(`${fixture.base}/v1/fs/tenant/work/`, async () => {
+        reached();
+        await new Promise<void>((r) => { release = r; });
+        return HttpResponse.json({ entries: [{ name: "seed.txt", isDir: false, size: 11, mode: 0o644, hasMode: true,
+          mtime: 1700000000, resource_id: node.id, revision: 1, nlink: 1 }] });
+      }, { once: true }));
+      const c = cachedFs();
+      const listing = c.readdir("/");
+      await arrived;
+      await change(c);
+      release();
+      await listing;
+      await expect(c.getattr("/seed.txt")).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  });
+
+  it("keeps a listed mode of 0 (the listing omits it)", async () => {
+    server.use(http.get(`${fixture.base}/v1/fs/tenant/work/`, () => HttpResponse.json({ entries: [
+      { name: "locked.txt", isDir: false, size: 1, hasMode: true, mtime: 1700000000, resource_id: "locked", revision: 1, nlink: 1 },
+    ] }), { once: true }));
+    const c = cachedFs();
+    expect(await c.readdir("/")).toHaveLength(1);
+    expect(await c.getattr("/locked.txt")).toMatchObject({ type: "file", mode: 0 });
+  });
+});
+
 describe("Client.stat behind a compressing proxy", () => {
   const big = "x".repeat(70000);
   const statOf = async (headProxy: HeadProxy) => {
@@ -472,13 +650,61 @@ describe("Client.stat behind a compressing proxy", () => {
   it("takes size and identity from the same answer", async () => {
     const proxied = drive9HTTP({ headProxy: "br-no-length" });
     proxied.put("/f.txt", "old");
-    // The file changes between HEAD and the JSON stat.
+    const id = proxied.nodes.get("/f.txt")!.id;
+    // The file is rewritten between HEAD and the JSON stat.
     server.use(http.get(`${proxied.base}/v1/fs/f.txt`, ({ request }) =>
       new URL(request.url).searchParams.has("stat")
-        ? HttpResponse.json({ size: 20, isdir: false, revision: 7, resource_id: "new-id", nlink: 3, mtime: 1800000000, content_type: "", semantic_text: "", tags: {} })
+        ? HttpResponse.json({ size: 20, isdir: false, revision: 7, resource_id: id, nlink: 3, mtime: 1800000000, content_type: "", semantic_text: "", tags: {} })
         : undefined), ...proxied.handlers);
     expect(await new Client(proxied.base, "test-key").stat("/f.txt")).toMatchObject({
-      size: 20, revision: 7, resource_id: "new-id", nlink: 3, mtime: new Date(1800000000 * 1000),
+      size: 20, revision: 7, resource_id: id, nlink: 3, mtime: new Date(1800000000 * 1000), mode: 0o644,
+    });
+  });
+
+  it("never pairs one object's mode with another's metadata", async () => {
+    const proxied = drive9HTTP({ headProxy: "br-no-length" });
+    proxied.put("/f", "target", 0o120777);
+    let replaced = false;
+    server.use(http.get(`${proxied.base}/v1/fs/f`, ({ request }) => {
+      if (new URL(request.url).searchParams.has("stat") && !replaced) {
+        replaced = true;
+        proxied.put("/f", "a regular file");   // a link replaced by a file between HEAD and the JSON stat
+      }
+      return undefined;
+    }), ...proxied.handlers);
+    expect(await new Client(proxied.base, "test-key").stat("/f")).toMatchObject({
+      size: 14, mode: 0o644, resource_id: proxied.nodes.get("/f")!.id,
+    });
+
+    // Still changing after three tries: an error, not a mix.
+    server.use(http.get(`${proxied.base}/v1/fs/f`, ({ request }) => {
+      if (new URL(request.url).searchParams.has("stat")) proxied.put("/f", "again");
+      return undefined;
+    }), ...proxied.handlers);
+    await expect(new Client(proxied.base, "test-key").stat("/f")).rejects.toThrow(/kept changing/);
+  });
+
+  it("keeps HEAD's content layout when the JSON stat omits it", async () => {
+    const proxied = drive9HTTP();
+    proxied.put("/x.bin", "extent data");
+    const id = proxied.nodes.get("/x.bin")!.id;
+    server.use(http.head(`${proxied.base}/v1/fs/x.bin`, () => new HttpResponse(null, { headers: {
+      "Content-Encoding": "br", "X-Dat9-IsDir": "false", "X-Dat9-Mode": "420", "X-Dat9-Revision": "1",
+      "X-Dat9-Resource-ID": id, "X-Dat9-Content-Layout": "extent", "X-Dat9-Storage-Type": "s3",
+    } })), ...proxied.handlers);
+    expect(await new Client(proxied.base, "test-key").stat("/x.bin")).toMatchObject({
+      size: 11, content_layout: "extent", storage_type: "s3", mode: 0o644,
+    });
+  });
+
+  it("answers statMetadataCompat from HEAD alone when the JSON stat is unsupported", async () => {
+    const proxied = drive9HTTP({ headProxy: "no-length" });
+    proxied.put("/legacy.txt", "legacy");
+    server.use(http.get(`${proxied.base}/v1/fs/legacy.txt`, ({ request }) =>
+      new URL(request.url).searchParams.has("stat") ? HttpResponse.json({ error: "unsupported" }, { status: 501 }) : undefined),
+    ...proxied.handlers);
+    expect(await new Client(proxied.base, "test-key").statMetadataCompat("/legacy.txt")).toMatchObject({
+      isdir: false, degraded: true, resource_id: proxied.nodes.get("/legacy.txt")!.id,
     });
   });
 

@@ -42,7 +42,8 @@ const MAX_CACHED_ATTRS = 4096;
  * its state: from the first change the file is held in memory and uploaded whole at
  * fsync and close (Drive9 writes whole files), so other clients see a write when the
  * guest's program syncs or closes the file. An open file keeps working after its name
- * is removed or replaced (from memory; its changes are then no longer uploaded).
+ * is removed or replaced (from memory; its changes are then no longer uploaded, even when
+ * another hard link the guest never used still names it: Drive9 writes only by name).
  * Timestamps and owners cannot be set and are ignored (so `touch` and `cp -p` work).
  */
 export class Drive9UnkernelFs implements Fs {
@@ -51,6 +52,8 @@ export class Drive9UnkernelFs implements Fs {
   private readonly attrCacheMs: number;
   private readonly maxBuffered: number;
   private readonly attrs = new Map<string, { attr: FsAttr; until: number }>();
+  /** Counts changes; a lookup that overlapped one does not fill the cache (it may predate it). */
+  private generation = 0;
   /** Open files by every name they are open by, so a rename or remove reaches them. */
   private readonly files = new Map<string, OpenFile>();
   /** Shared: I/O by an open file's name. Exclusive: changing names (remove, rename, link). */
@@ -79,7 +82,7 @@ export class Drive9UnkernelFs implements Fs {
       io: (path, operation) => this.io(path, operation),
       shared: (operation) => this.gate.run(false, operation),
       writable: (path) => this.writable(path),
-      uploaded: (path) => this.forget(path),
+      changed: (file) => { for (const name of file.names) this.forget(name, false, file.base.ino); },
       release: (file) => this.release(file),
     };
   }
@@ -90,13 +93,15 @@ export class Drive9UnkernelFs implements Fs {
     if (file?.dirty) return file.attr();
     const cached = this.attrs.get(path);
     if (cached && cached.until > Date.now()) return cached.attr;
+    const since = this.generation;
     const attr = toAttr(await this.io(path, () => this.client.stat(this.remote(path))));
-    this.remember(path, attr);
+    this.remember(path, attr, since);
     return attr;
   }
 
   async readdir(path: string): Promise<FsDirEntry[]> {
     path = canonical(path);
+    const since = this.generation;
     const entries = await this.io(path, () => this.client.list(this.remote(path, true)));
     return entries.map((e) => {
       // Never let a malformed listing name a path outside this directory.
@@ -104,19 +109,21 @@ export class Drive9UnkernelFs implements Fs {
       const attr = toAttr({ ...e, revision: e.revision ?? 0 });
       // A listing that carries the identity answers getattr like a stat would. Without it
       // (old servers) the inode would differ from getattr's, so it is not cached.
-      if (e.resource_id) this.remember(posix.join(path, e.name), attr);
+      if (e.resource_id) this.remember(posix.join(path, e.name), attr, since);
       return attr.ino === undefined ? { name: e.name, type: attr.type } : { name: e.name, type: attr.type, ino: attr.ino };
     });
   }
 
   async open(path: string, flags: FsOpenFlags): Promise<FsFile> {
     path = canonical(path);
-    const attr = await this.getattr(path);
-    if (attr.type === "dir") throw new Drive9UnkernelFsError("EISDIR", `is a directory '${path}'`);
-    // The guest's kernel follows links before it opens; never write a link's payload.
-    if (attr.type !== "file") throw new Drive9UnkernelFsError("ELOOP", `a symbolic link '${path}'`);
-    if (flags.write || flags.truncate) this.writable(path);
-    const file = this.acquire(path, attr);
+    const file = await this.lookup(path, async () => {
+      const attr = await this.getattr(path);
+      if (attr.type === "dir") throw new Drive9UnkernelFsError("EISDIR", `is a directory '${path}'`);
+      // The guest's kernel follows links before it opens; never write a link's payload.
+      if (attr.type !== "file") throw new Drive9UnkernelFsError("ELOOP", `a symbolic link '${path}'`);
+      if (flags.write || flags.truncate) this.writable(path);
+      return attr;
+    });
     try {
       if (flags.truncate) await file.resize(0);   // uploaded at fsync/close
     } catch (error) {
@@ -142,7 +149,15 @@ export class Drive9UnkernelFs implements Fs {
     // An open file still known by this name is gone from the server: not this new one.
     if (this.files.has(path)) await this.gate.run(true, async () => this.detach(path));
     // Stat it for its identity, so the inode does not change once the attributes expire.
-    const file = this.acquire(path, await this.getattr(path));
+    const file = await this.lookup(path, async () => {
+      try {
+        return await this.getattr(path);
+      } catch (error) {
+        if (error instanceof Drive9UnkernelFsError && error.code === "ENOENT") throw error;   // already gone
+        // The file is created: still the guest's, though its inode may change once known.
+        return { type: "file", mode: mode & 0o7777, size: 0, mtimeMs: Date.now(), nlink: 1 };
+      }
+    });
     return new Drive9File(this.host, file, true, false);
   }
 
@@ -192,12 +207,18 @@ export class Drive9UnkernelFs implements Fs {
         if (source.ino !== undefined && source.ino === target.ino) return;
         if (source.type === "dir" && target.type !== "dir") throw new Drive9UnkernelFsError("ENOTDIR", `not a directory '${to}'`);
         if (source.type !== "dir" && target.type === "dir") throw new Drive9UnkernelFsError("EISDIR", `is a directory '${to}'`);
-        // POSIX rename replaces an empty directory; Drive9's rename does not replace one.
-        if (target.type === "dir") await this.unlink(to, true);
-        else await this.files.get(to)?.keep(to);   // the replaced file stays readable by its open handles
+        if (target.type !== "dir") await this.files.get(to)?.keep(to);   // the replaced file stays readable by its open handles
       }
       const isDir = source.type === "dir";
-      await this.io(to, () => this.client.rename(this.remote(from, isDir), this.remote(to, isDir)));
+      try {
+        await this.io(to, () => this.client.rename(this.remote(from, isDir), this.remote(to, isDir)));
+      } catch (error) {
+        // Drive9 replaces an empty directory in the rename itself and refuses one with entries.
+        if (target?.type === "dir" && error instanceof Drive9UnkernelFsError && error.code === "EEXIST") {
+          throw new Drive9UnkernelFsError("ENOTEMPTY", `directory not empty '${to}'`, { cause: error });
+        }
+        throw error;
+      }
       this.forget(from, true);
       this.forget(to, true);
       this.detach(to);
@@ -217,7 +238,7 @@ export class Drive9UnkernelFs implements Fs {
       const t = await this.getattr(target);
       if (t.type !== "file") throw new Drive9UnkernelFsError("EPERM", `not a regular file '${target}'`);
       await this.io(path, () => this.client.hardlink(this.remote(target), this.remote(path)));
-      this.forget(target);
+      this.forget(target, false, t.ino);   // every name of it: the link count changed
       this.forget(path);
       const file = this.files.get(target);
       if (file) this.attach(path, file);
@@ -230,10 +251,12 @@ export class Drive9UnkernelFs implements Fs {
     if (attr.size !== undefined) {
       const size = checkCount(attr.size);
       // truncate(2) by name: through the open file if there is one, so no handle undoes it.
-      const current = await this.getattr(path);
-      if (current.type === "dir") throw new Drive9UnkernelFsError("EISDIR", `is a directory '${path}'`);
-      if (current.type !== "file") throw new Drive9UnkernelFsError("EINVAL", `not a regular file '${path}'`);
-      const file = this.acquire(path, current);
+      const file = await this.lookup(path, async () => {
+        const current = await this.getattr(path);
+        if (current.type === "dir") throw new Drive9UnkernelFsError("EISDIR", `is a directory '${path}'`);
+        if (current.type !== "file") throw new Drive9UnkernelFsError("EINVAL", `not a regular file '${path}'`);
+        return current;
+      });
       try {
         await file.resize(size);
         await file.sync();
@@ -244,8 +267,8 @@ export class Drive9UnkernelFs implements Fs {
     if (attr.mode !== undefined) {
       const current = await this.getattr(path);
       await this.io(path, () => this.client.chmod(this.remote(path, current.type === "dir"), attr.mode! & 0o7777));
-      this.forget(path);
-      this.files.get(path)?.setMode(attr.mode);
+      this.forget(path, false, current.ino);
+      this.find(path, current.ino)?.setMode(attr.mode);
     }
     // Timestamps and owners: Drive9 has no API to set them; ignored rather than failing.
   }
@@ -257,17 +280,28 @@ export class Drive9UnkernelFs implements Fs {
 
   // ---- open files ----
 
+  /**
+   * The open file at `path` as `stat` finds it, with one more reference. No rename runs
+   * in between: it would not see the file before it is registered under that name.
+   */
+  private lookup(path: string, stat: () => Promise<FsAttr>): Promise<OpenFile> {
+    return this.gate.run(false, async () => this.acquire(path, await stat()));
+  }
+
   /** The open file at `path` (one per file, shared by every handle), with one more reference. */
   private acquire(path: string, attr: FsAttr): OpenFile {
-    let file = this.files.get(path);
-    if (!file && attr.ino !== undefined) {
-      // Another name of a file already open (a hard link): the same state.
-      for (const f of this.files.values()) if (f.base.ino === attr.ino) { file = f; break; }
-    }
-    if (!file) file = new OpenFile(this.host, attr, this.maxBuffered);
+    const file = this.find(path, attr.ino) ?? new OpenFile(this.host, attr, this.maxBuffered);
     this.attach(path, file);
     file.refs++;
     return file;
+  }
+
+  /** The open file by this name, or by another name of the same file (a hard link). */
+  private find(path: string, ino: FsAttr["ino"]): OpenFile | undefined {
+    const file = this.files.get(path);
+    if (file || ino === undefined) return file;
+    for (const f of this.files.values()) if (f.base.ino === ino) return f;
+    return undefined;
   }
 
   private release(file: OpenFile): void {
@@ -313,8 +347,9 @@ export class Drive9UnkernelFs implements Fs {
     }
   }
 
-  private remember(path: string, attr: FsAttr): void {
-    if (this.attrCacheMs <= 0) return;
+  /** Cache what a lookup begun at generation `since` found, unless something changed meanwhile. */
+  private remember(path: string, attr: FsAttr, since: number): void {
+    if (this.attrCacheMs <= 0 || since !== this.generation) return;
     const now = Date.now();
     if (this.attrs.size >= MAX_CACHED_ATTRS) {
       for (const [p, e] of this.attrs) if (e.until <= now) this.attrs.delete(p);
@@ -328,11 +363,17 @@ export class Drive9UnkernelFs implements Fs {
     this.attrs.set(path, { attr, until: now + this.attrCacheMs });
   }
 
-  /** Drop cached attributes of a changed path (and what is under it) and of its directory. */
-  private forget(path: string, tree = false): void {
+  /**
+   * Drop cached attributes of a changed path (and what is under it), of its directory and
+   * of every other name of the same file `ino` (hard links), and fence off lookups in flight.
+   */
+  private forget(path: string, tree = false, ino = this.files.get(path)?.base.ino ?? this.attrs.get(path)?.attr.ino): void {
+    this.generation++;
     this.attrs.delete(path);
     this.attrs.delete(posix.dirname(path));
-    if (tree) for (const p of this.attrs.keys()) if (within(path, p)) this.attrs.delete(p);
+    for (const [p, e] of this.attrs) {
+      if ((tree && within(path, p)) || (ino !== undefined && e.attr.ino === ino)) this.attrs.delete(p);
+    }
   }
 
   private remote(path: string, directory = false): string {
@@ -363,7 +404,8 @@ interface FileHost {
   /** Run while no name changes (the gate's shared side). */
   shared<T>(operation: () => Promise<T>): Promise<T>;
   writable(path: string): void;
-  uploaded(path: string): void;
+  /** Its data or mode changed on the server: drop what is cached for any of its names. */
+  changed(file: OpenFile): void;
   release(file: OpenFile): void;
 }
 
@@ -452,13 +494,15 @@ class OpenFile {
   }
 
   async chmod(mode: number): Promise<void> {
-    const name = this.name;
-    if (name !== undefined) {
-      this.host.writable(name);
-      await this.host.shared(() => this.host.io(name, () => this.host.client.chmod(this.host.remote(name), mode & 0o7777)));
-      this.host.uploaded(name);
-    }
-    this.setMode(mode);
+    await this.host.shared(async () => {
+      const name = this.name;   // the name now, not the one before a rename or remove
+      if (name !== undefined) {
+        this.host.writable(name);
+        await this.host.io(name, () => this.host.client.chmod(this.host.remote(name), mode & 0o7777));
+        this.host.changed(this);
+      }
+      this.setMode(mode);
+    });
   }
 
   /** Upload what changed (one upload at a time, in order). */
@@ -475,6 +519,7 @@ class OpenFile {
     if (!this.data) this.loaded(data);
   }
 
+  /** After the last handle closed (each waits for its operations first). */
   drop(): void {
     this.data = undefined;
   }
@@ -497,7 +542,7 @@ class OpenFile {
       // The server's revision is not known here; the guest derives a version from mtime and size.
       this.base = { ...this.base, size: snapshot.length, mtimeMs: Date.now() };
       delete this.base.version;
-      this.host.uploaded(name);
+      this.host.changed(this);
     });
   }
 
@@ -548,20 +593,22 @@ class Drive9File implements FsFile {
   /** Present only when opened for writing: unkernel answers a write through any other fid EBADF. */
   readonly write?: (offset: number, data: Uint8Array) => Promise<number>;
   private closed = false;
+  private closing?: Promise<void>;
+  /** Operations in flight: close waits for them, so none outlives its file. */
+  private busy = 0;
+  private idle?: () => void;
 
   constructor(private readonly host: FileHost, private readonly file: OpenFile, private readonly canWrite: boolean, append: boolean) {
     if (canWrite) {
-      this.write = async (offset, data) => {
-        this.check();
+      this.write = (offset, data) => this.run(() => {
         this.file.checkWritable();
         return this.file.write(checkCount(offset), data, append);
-      };
+      });
     }
   }
 
-  async read(offset: number, length: number): Promise<Uint8Array> {
-    this.check();
-    return this.file.read(checkCount(offset), checkCount(length));
+  read(offset: number, length: number): Promise<Uint8Array> {
+    return this.run(() => this.file.read(checkCount(offset), checkCount(length)));
   }
 
   getattr(): FsAttr {
@@ -569,29 +616,43 @@ class Drive9File implements FsFile {
     return this.file.attr();
   }
 
-  async setattr(attr: FsSetAttr): Promise<void> {
-    this.check();
-    this.file.checkWritable();
-    if (attr.size !== undefined) {
-      if (!this.canWrite) throw new Drive9UnkernelFsError("EBADF", "file not open for writing");
-      await this.file.resize(checkCount(attr.size));
-    }
-    if (attr.mode !== undefined) await this.file.chmod(attr.mode);
-    // Timestamps and owners: ignored, as for Drive9UnkernelFs.setattr.
+  setattr(attr: FsSetAttr): Promise<void> {
+    return this.run(async () => {
+      this.file.checkWritable();
+      if (attr.size !== undefined) {
+        if (!this.canWrite) throw new Drive9UnkernelFsError("EBADF", "file not open for writing");
+        await this.file.resize(checkCount(attr.size));
+      }
+      if (attr.mode !== undefined) await this.file.chmod(attr.mode);
+      // Timestamps and owners: ignored, as for Drive9UnkernelFs.setattr.
+    });
   }
 
-  async fsync(): Promise<void> {
-    this.check();
-    await this.file.sync();
+  fsync(): Promise<void> {
+    return this.run(() => this.file.sync());
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
+  close(): Promise<void> {
+    this.closed = true;   // from now on EBADF
+    this.closing ??= (async () => {
+      // A change still in flight is uploaded below, never dropped after it was acknowledged.
+      if (this.busy) await new Promise<void>((resolve) => { this.idle = resolve; });
+      try {
+        await this.file.sync();
+      } finally {
+        this.host.release(this.file);
+      }
+    })();
+    return this.closing;
+  }
+
+  private async run<T>(operation: () => Promise<T>): Promise<T> {
+    this.check();
+    this.busy++;
     try {
-      await this.file.sync();
+      return await operation();
     } finally {
-      this.host.release(this.file);
+      if (--this.busy === 0) this.idle?.();
     }
   }
 
@@ -654,7 +715,8 @@ function toAttr(info: StatResult): FsAttr {
   const type = info.isDir ? "dir" : (mode & 0o170000) === 0o120000 ? "symlink" : "file";
   const attr: FsAttr = {
     type,
-    mode: info.mode !== undefined ? mode & 0o7777 : type === "dir" ? 0o755 : 0o644,
+    // A listing omits a mode of 0 but still says it has one.
+    mode: info.mode !== undefined || info.hasMode ? mode & 0o7777 : type === "dir" ? 0o755 : 0o644,
     size: info.size,
     mtimeMs: info.mtime ? info.mtime.getTime() : 0,
     nlink: info.nlink || (type === "dir" ? 2 : 1),

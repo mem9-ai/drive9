@@ -643,6 +643,34 @@ export class Client {
     // the compressed length, or with no Content-Length at all (fetch asks for gzip/br by
     // default), so ask for the bytes as they are. Where the header cannot be set (browsers)
     // or is ignored, the JSON stat answers instead.
+    for (let attempt = 1; ; attempt++) {
+      const head = await this.#head(path);
+      if (head.sized) return head.result;
+      // Everything from the JSON stat's one observation, so size and identity agree; it
+      // has no mode, which HEAD gives only if both requests saw the same object.
+      const meta = await this.statMetadata(path);
+      const id = head.result.resource_id;
+      if (meta.isdir === head.result.isDir && (!meta.resource_id || !id || meta.resource_id === id)) {
+        return {
+          size: meta.size,
+          isDir: meta.isdir,
+          revision: meta.revision || 0,
+          mtime: meta.mtime != null ? new Date(meta.mtime * 1000) : undefined,
+          mode: head.result.mode,
+          hasMode: head.result.hasMode,
+          resource_id: meta.resource_id || undefined,
+          nlink: meta.nlink || undefined,
+          storage_type: meta.storage_type || head.result.storage_type,
+          content_layout: meta.content_layout || head.result.content_layout,
+        };
+      }
+      // The name was replaced between the two requests: observe it again.
+      if (attempt === 3) throw new Drive9Error(`stat: ${path} kept changing while it was read`);
+    }
+  }
+
+  /** The HEAD stat; `sized` is false when its size cannot be trusted (see stat). */
+  async #head(path: string): Promise<{ result: StatResult; sized: boolean }> {
     const resp = await clientFetch(this, this.fsUrl(path), {
       method: "HEAD", headers: this.authHeaders({ "Accept-Encoding": "identity" }),
     });
@@ -654,39 +682,27 @@ export class Client {
     }
     const isDir = resp.headers.get("x-dat9-isdir") === "true";
     const modeHeader = resp.headers.get("x-dat9-mode");
-    const mode = { mode: modeHeader ? Number(modeHeader) : undefined, hasMode: modeHeader != null };
     const length = resp.headers.get("content-length")?.trim();
     const encoding = resp.headers.get("content-encoding")?.trim().toLowerCase();
-    if (!isDir && (!length || !/^\d+$/.test(length) || (encoding && encoding !== "identity"))) {
-      // Everything but the mode from that one observation, so size and identity agree.
-      const meta = await this.statMetadata(path);
-      return {
-        size: meta.size,
-        isDir: meta.isdir,
-        revision: meta.revision || 0,
-        mtime: meta.mtime != null ? new Date(meta.mtime * 1000) : undefined,
-        ...mode,
-        resource_id: meta.resource_id || undefined,
-        nlink: meta.nlink || undefined,
-        storage_type: meta.storage_type,
-        content_layout: meta.content_layout,
-      };
-    }
     const revision = Number(resp.headers.get("x-dat9-revision") || "0");
     const mtimeHeader = resp.headers.get("x-dat9-mtime");
     const nlinkHeader = resp.headers.get("x-dat9-nlink");
     const storageTypeHeader = resp.headers.get("x-dat9-storage-type");
     const contentLayoutHeader = resp.headers.get("x-dat9-content-layout");
     return {
-      size: Number(length || "0"),
-      isDir,
-      revision,
-      mtime: mtimeHeader ? new Date(Number(mtimeHeader) * 1000) : undefined,
-      ...mode,
-      resource_id: resp.headers.get("x-dat9-resource-id") || undefined,
-      nlink: nlinkHeader ? Number(nlinkHeader) : undefined,
-      storage_type: (storageTypeHeader as StorageType | null) || undefined,
-      content_layout: (contentLayoutHeader as ContentLayout | null) || undefined,
+      sized: isDir || (!!length && /^\d+$/.test(length) && (!encoding || encoding === "identity")),
+      result: {
+        size: Number(length || "0"),
+        isDir,
+        revision,
+        mtime: mtimeHeader ? new Date(Number(mtimeHeader) * 1000) : undefined,
+        mode: modeHeader ? Number(modeHeader) : undefined,
+        hasMode: modeHeader != null,
+        resource_id: resp.headers.get("x-dat9-resource-id") || undefined,
+        nlink: nlinkHeader ? Number(nlinkHeader) : undefined,
+        storage_type: (storageTypeHeader as StorageType | null) || undefined,
+        content_layout: (contentLayoutHeader as ContentLayout | null) || undefined,
+      },
     };
   }
 
@@ -711,7 +727,8 @@ export class Client {
       const out = await this.statMetadata(path);
       if (!out.isdir && out.resource_id && (!out.content_layout || !out.storage_type)) {
         try {
-          const head = await this.stat(path);
+          // HEAD only: its headers are what is missing, not a size.
+          const { result: head } = await this.#head(path);
           if (!head.isDir && head.resource_id && head.resource_id === out.resource_id) {
             if (!out.storage_type && head.storage_type) {
               out.storage_type = head.storage_type;
@@ -733,7 +750,8 @@ export class Client {
         status === 501 ||
         (err instanceof Error && err.message.includes("stat metadata fallback"));
       if (!fallback) throw err;
-      const st = await this.stat(path);
+      // HEAD only: stat() could ask the JSON endpoint that just failed again.
+      const { result: st } = await this.#head(path);
       return {
         size: st.size,
         isdir: st.isDir,

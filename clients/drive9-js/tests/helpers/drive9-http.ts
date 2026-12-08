@@ -26,8 +26,14 @@ export function drive9HTTP(options: { headProxy?: HeadProxy } = {}) {
   const base = "http://drive9.test";
   const nodes = new Map<string, Node>();
   const calls: Array<{ method: string; path: string; query: string; range: string | null; acceptEncoding: string | null }> = [];
-  /** beforeWrite: awaited before a PUT is applied (to hold an upload in flight). */
-  const hooks: { beforeWrite?: (path: string) => Promise<void> } = {};
+  /**
+   * beforeWrite: awaited before a PUT is applied (to hold an upload in flight).
+   * before: awaited before any request is answered (to hold it in flight).
+   */
+  const hooks: {
+    beforeWrite?: (path: string) => Promise<void>;
+    before?: (call: { method: string; path: string; query: string; range: string | null }) => Promise<void> | void;
+  } = {};
   let nextID = 0;
   const node = (directory: boolean, data = new Uint8Array(), mode = directory ? 0o755 : 0o644): Node =>
     ({ directory, data, mode, revision: 1, id: String(++nextID) });
@@ -64,12 +70,13 @@ export function drive9HTTP(options: { headProxy?: HeadProxy } = {}) {
         method: request.method, path, query: url.search,
         range: request.headers.get("Range"), acceptEncoding: request.headers.get("Accept-Encoding"),
       });
+      await hooks.before?.(calls[calls.length - 1]);
       if (request.headers.get("Authorization") !== "Bearer test-key") return error(401, "unauthorized");
       const entry = nodes.get(path);
       if (request.method === "HEAD") {
         if (!entry) return new HttpResponse(null, { status: 404 });
         let length: Record<string, string> = { "Content-Length": String(entry.data.length) };
-        const proxy = entry.directory ? undefined : options.headProxy;
+        const proxy = options.headProxy;   // a proxy does not tell directories from files
         if (proxy === "br-no-length") length = { "Content-Encoding": "br" };
         else if (proxy === "br-compressed-length") length = { "Content-Encoding": "br", "Content-Length": "123" };
         else if (proxy === "no-length") length = {};
@@ -165,6 +172,9 @@ export function drive9HTTP(options: { headProxy?: HeadProxy } = {}) {
           const src = source(request, "X-Dat9-Rename-Source").replace(/\/+$/, "");
           const original = nodes.get(src);
           if (!original) return error(404, "not found");
+          // Like the server: a file replaces a file, a directory replaces an empty directory.
+          if (entry && entry !== original && (entry.directory !== original.directory
+            || [...nodes.keys()].some((key) => key.startsWith(path + "/")))) return error(409, "path conflict");
           parents(path);
           for (const [key, value] of [...nodes]) {
             if (key === src || key.startsWith(src + "/")) {
