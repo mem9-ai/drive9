@@ -30,6 +30,11 @@ export interface StatResult {
   nlink?: number;
   storage_type?: StorageType;
   content_layout?: ContentLayout;
+  /**
+   * The size is unreliable: a proxy hid HEAD's Content-Length and the server has no
+   * JSON stat (GET ?stat=1) to ask instead. The other fields are HEAD's.
+   */
+  degraded?: boolean;
 }
 
 export interface StatMetadataResult {

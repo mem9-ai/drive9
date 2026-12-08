@@ -648,7 +648,14 @@ export class Client {
       if (head.sized) return head.result;
       // Everything from the JSON stat's one observation, so size and identity agree; it
       // has no mode, which HEAD gives only if both requests saw the same object.
-      const meta = await this.statMetadata(path);
+      let meta: StatMetadataResult;
+      try {
+        meta = await this.statMetadata(path);
+      } catch (err) {
+        // A server without the JSON stat: HEAD's answer, its size marked unreliable.
+        if (isUnsupportedStatMetadata(err)) return { ...head.result, degraded: true };
+        throw err;
+      }
       const id = head.result.resource_id;
       if (meta.isdir === head.result.isDir && (!meta.resource_id || !id || meta.resource_id === id)) {
         return {
@@ -743,13 +750,7 @@ export class Client {
       }
       return out;
     } catch (err) {
-      const status = err instanceof StatusError ? err.statusCode : 0;
-      const fallback =
-        status === 400 ||
-        status === 405 ||
-        status === 501 ||
-        (err instanceof Error && err.message.includes("stat metadata fallback"));
-      if (!fallback) throw err;
+      if (!isUnsupportedStatMetadata(err)) throw err;
       // HEAD only: stat() could ask the JSON endpoint that just failed again.
       const { result: st } = await this.#head(path);
       return {
@@ -1357,4 +1358,11 @@ function preflightLocalDestinations(paths: string[]): void {
 // exist" from other stat/lstat failures.
 function isNodeError(err: unknown, code: string): boolean {
   return err instanceof Error && (err as NodeJS.ErrnoException).code === code;
+}
+
+/** A failure of GET ?stat=1 that means the server (or a proxy) does not offer it. */
+function isUnsupportedStatMetadata(err: unknown): boolean {
+  const status = err instanceof StatusError ? err.statusCode : 0;
+  return status === 400 || status === 405 || status === 501
+    || (err instanceof Error && err.message.includes("stat metadata fallback"));
 }

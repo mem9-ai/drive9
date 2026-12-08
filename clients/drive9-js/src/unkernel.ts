@@ -82,7 +82,7 @@ export class Drive9UnkernelFs implements Fs {
       io: (path, operation) => this.io(path, operation),
       shared: (operation) => this.gate.run(false, operation),
       writable: (path) => this.writable(path),
-      changed: (file) => { for (const name of file.names) this.forget(name, false, file.base.ino); },
+      changed: (file) => { for (const name of file.names) this.forget(name, false, file.base); },
       release: (file) => this.release(file),
     };
   }
@@ -94,7 +94,11 @@ export class Drive9UnkernelFs implements Fs {
     const cached = this.attrs.get(path);
     if (cached && cached.until > Date.now()) return cached.attr;
     const since = this.generation;
-    const attr = toAttr(await this.io(path, () => this.client.stat(this.remote(path))));
+    const info = await this.io(path, () => this.client.stat(this.remote(path)));
+    // HEAD's size is unreliable (an old server behind a compressing proxy): never let it
+    // end the file early; the directory listing has the size.
+    if (info.degraded && !info.isDir) info.size = await this.listedSize(path);
+    const attr = toAttr(info);
     this.remember(path, attr, since);
     return attr;
   }
@@ -136,27 +140,31 @@ export class Drive9UnkernelFs implements Fs {
   async create(path: string, mode: number): Promise<FsFile> {
     path = canonical(path);
     this.writable(path);
-    // The server answers an existing name with 409 (EEXIST).
-    await this.io(path, () => this.client.createFile(this.remote(path)));
-    this.forget(path);
-    try {
-      if ((mode & 0o7777) !== 0o644) await this.io(path, () => this.client.chmod(this.remote(path), mode & 0o7777));
-    } catch (error) {
-      // Scoped tokens cannot chmod: do not leave a file the guest was told was not created.
-      await this.client.deleteFile(this.remote(path)).catch(() => {});
-      throw error;
-    }
-    // An open file still known by this name is gone from the server: not this new one.
-    if (this.files.has(path)) await this.gate.run(true, async () => this.detach(path));
-    // Stat it for its identity, so the inode does not change once the attributes expire.
-    const file = await this.lookup(path, async () => {
+    // From the create to the registered handle no rename or remove on this mount runs.
+    const file = await this.gate.run(false, async () => {
+      // The server answers an existing name with 409 (EEXIST).
+      await this.io(path, () => this.client.createFile(this.remote(path)));
+      this.forget(path);
       try {
-        return await this.getattr(path);
+        if ((mode & 0o7777) !== 0o644) await this.io(path, () => this.client.chmod(this.remote(path), mode & 0o7777));
+      } catch (error) {
+        // Scoped tokens cannot chmod: do not leave a file the guest was told was not created.
+        await this.client.deleteFile(this.remote(path)).catch(() => {});
+        throw error;
+      }
+      // Stat it for its identity, so the inode does not change once the attributes expire.
+      let attr: FsAttr;
+      try {
+        attr = await this.getattr(path);
       } catch (error) {
         if (error instanceof Drive9UnkernelFsError && error.code === "ENOENT") throw error;   // already gone
         // The file is created: still the guest's, though its inode may change once known.
-        return { type: "file", mode: mode & 0o7777, size: 0, mtimeMs: Date.now(), nlink: 1 };
+        attr = { type: "file", mode: mode & 0o7777, size: 0, mtimeMs: Date.now(), nlink: 1 };
       }
+      // An open file still known by this name is gone from the server: not this new one.
+      const stale = this.files.get(path);
+      if (stale && (attr.ino === undefined || stale.base.ino !== attr.ino)) this.detach(path);
+      return this.acquire(path, attr);
     });
     return new Drive9File(this.host, file, true, false);
   }
@@ -209,6 +217,7 @@ export class Drive9UnkernelFs implements Fs {
         if (source.type !== "dir" && target.type === "dir") throw new Drive9UnkernelFsError("EISDIR", `is a directory '${to}'`);
         if (target.type !== "dir") await this.files.get(to)?.keep(to);   // the replaced file stays readable by its open handles
       }
+      const replaced = target?.type === "file" ? this.find(to, target.ino) : undefined;
       const isDir = source.type === "dir";
       try {
         await this.io(to, () => this.client.rename(this.remote(from, isDir), this.remote(to, isDir)));
@@ -220,8 +229,9 @@ export class Drive9UnkernelFs implements Fs {
         throw error;
       }
       this.forget(from, true);
-      this.forget(to, true);
+      this.forget(to, true, target);
       this.detach(to);
+      replaced?.relink(-1);
       for (const [path, file] of [...this.files]) {
         if (path !== from && !within(from, path)) continue;
         this.detach(path);
@@ -238,10 +248,13 @@ export class Drive9UnkernelFs implements Fs {
       const t = await this.getattr(target);
       if (t.type !== "file") throw new Drive9UnkernelFsError("EPERM", `not a regular file '${target}'`);
       await this.io(path, () => this.client.hardlink(this.remote(target), this.remote(path)));
-      this.forget(target, false, t.ino);   // every name of it: the link count changed
+      this.forget(target, false, t);   // every name of it: the link count changed
       this.forget(path);
-      const file = this.files.get(target);
-      if (file) this.attach(path, file);
+      const file = this.find(target, t.ino);
+      if (file) {
+        this.attach(path, file);
+        file.relink(1);
+      }
     });
   }
 
@@ -265,10 +278,18 @@ export class Drive9UnkernelFs implements Fs {
       }
     }
     if (attr.mode !== undefined) {
-      const current = await this.getattr(path);
-      await this.io(path, () => this.client.chmod(this.remote(path, current.type === "dir"), attr.mode! & 0o7777));
-      this.forget(path, false, current.ino);
-      this.find(path, current.ino)?.setMode(attr.mode);
+      const mode = attr.mode & 0o7777;
+      // From the lookup to the open file's mode no name changes; in order with its handles' chmods.
+      await this.gate.run(false, async () => {
+        const current = await this.getattr(path);
+        const chmod = async () => {
+          await this.io(path, () => this.client.chmod(this.remote(path, current.type === "dir"), mode));
+          this.forget(path, false, current);
+        };
+        const file = this.find(path, current.ino);
+        if (file && (current.ino === undefined || file.base.ino === current.ino)) await file.changeMode(mode, chmod);
+        else await chmod();
+      });
     }
     // Timestamps and owners: Drive9 has no API to set them; ignored rather than failing.
   }
@@ -328,15 +349,28 @@ export class Drive9UnkernelFs implements Fs {
     if (dir) {
       const empty = await this.io(path, () => removeEmptyDir(this.client, this.remote(path, true)));
       if (!empty) throw new Drive9UnkernelFsError("ENOTEMPTY", `directory not empty '${path}'`);
+      this.forget(path, true);
     } else {
+      // Its identity, for its other names; unknown: every file may be one.
+      const attr = await this.getattr(path).catch((): FsAttr => ({ type: "file" }));
+      const file = this.find(path, attr.ino);
       await this.files.get(path)?.keep(path);   // open handles keep reading it from memory
       await this.io(path, () => this.client.deleteFile(this.remote(path)));
+      this.forget(path, false, attr);
+      file?.relink(-1);
     }
-    this.forget(path, true);
     this.detach(path);
   }
 
   // ---- helpers ----
+
+  private async listedSize(path: string): Promise<number> {
+    const name = posix.basename(path);
+    const entries = await this.io(path, () => this.client.list(this.remote(posix.dirname(path), true)));
+    const entry = entries.find((e) => e.name === name);
+    if (!entry) throw new Drive9UnkernelFsError("ENOENT", `no such file '${path}'`);
+    return entry.size;
+  }
 
   private async statOrNull(path: string): Promise<FsAttr | undefined> {
     try {
@@ -364,15 +398,19 @@ export class Drive9UnkernelFs implements Fs {
   }
 
   /**
-   * Drop cached attributes of a changed path (and what is under it), of its directory and
-   * of every other name of the same file `ino` (hard links), and fence off lookups in flight.
+   * Drop cached attributes of a changed path (and what is under it) and of its directory,
+   * and fence off lookups in flight. When the change shows through every name of a file
+   * (`of`: data, mode, link count), its other names (hard links) go too: those with its
+   * inode, or every file when the server gives no inode.
    */
-  private forget(path: string, tree = false, ino = this.files.get(path)?.base.ino ?? this.attrs.get(path)?.attr.ino): void {
+  private forget(path: string, tree = false, of?: FsAttr): void {
     this.generation++;
     this.attrs.delete(path);
     this.attrs.delete(posix.dirname(path));
+    const links = of?.type === "file";
     for (const [p, e] of this.attrs) {
-      if ((tree && within(path, p)) || (ino !== undefined && e.attr.ino === ino)) this.attrs.delete(p);
+      const alias = links && e.attr.type === "file" && (of.ino === undefined || e.attr.ino === of.ino);
+      if (alias || (tree && within(path, p))) this.attrs.delete(p);
     }
   }
 
@@ -426,6 +464,7 @@ class OpenFile {
   private synced = 0;
   private loading?: Promise<void>;
   private syncing: Promise<unknown> = Promise.resolve();
+  private modes: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly host: FileHost, base: FsAttr, private readonly maxBuffered: number) {
     this.base = base;
@@ -489,20 +528,33 @@ class OpenFile {
     this.host.writable(this.name ?? "(removed file)");
   }
 
-  setMode(mode: number): void {
-    this.base = { ...this.base, mode: mode & 0o7777 };
+  /** A link to it was made (+1) or removed (-1) on this mount. */
+  relink(delta: number): void {
+    this.base = { ...this.base, nlink: Math.max(0, (this.base.nlink ?? 1) + delta) };
   }
 
-  async chmod(mode: number): Promise<void> {
-    await this.host.shared(async () => {
-      const name = this.name;   // the name now, not the one before a rename or remove
-      if (name !== undefined) {
-        this.host.writable(name);
-        await this.host.io(name, () => this.host.client.chmod(this.host.remote(name), mode & 0o7777));
-        this.host.changed(this);
-      }
-      this.setMode(mode);
+  /**
+   * Set the mode by `chmod`, one change at a time, so the mode it reports is the one the
+   * server applied last. The caller holds the gate shared.
+   */
+  changeMode(mode: number, chmod: () => Promise<void>): Promise<void> {
+    const run = this.modes.then(async () => {
+      await chmod();
+      this.base = { ...this.base, mode: mode & 0o7777 };
     });
+    this.modes = run.catch(() => {});
+    return run;
+  }
+
+  /** fchmod: by its name now (not the one before a rename or remove); only here once it has none. */
+  chmod(mode: number): Promise<void> {
+    return this.host.shared(() => this.changeMode(mode, async () => {
+      const name = this.name;
+      if (name === undefined) return;
+      this.host.writable(name);
+      await this.host.io(name, () => this.host.client.chmod(this.host.remote(name), mode & 0o7777));
+      this.host.changed(this);
+    }));
   }
 
   /** Upload what changed (one upload at a time, in order). */

@@ -16,20 +16,25 @@ const bytes = (s: string) => new TextEncoder().encode(s);
 const rw = { read: true, write: true, truncate: false, append: false };
 const ro = { read: true, write: false, truncate: false, append: false };
 const remote = (path: string) => text(fixture.nodes.get("/tenant/work" + path)!.data);
-/** Hold the first request `match` picks in flight until `release()`. */
-function hold(match: (call: { method: string; path: string; query: string; range: string | null }) => boolean) {
+/**
+ * Hold the first request `match` picks in flight until `release()`: before it takes effect,
+ * or ("after") once it took effect, so its answer arrives late.
+ */
+function hold(match: (call: { method: string; path: string; query: string; range: string | null }) => boolean, when: "before" | "after" = "before") {
   let reached!: () => void;
   let release!: () => void;
   const arrived = new Promise<void>((r) => { reached = r; });
   const released = new Promise<void>((r) => { release = r; });
-  fixture.hooks.before = async (call) => {
+  fixture.hooks[when] = async (call) => {
     if (!match(call)) return;
-    fixture.hooks.before = undefined;
+    fixture.hooks[when] = undefined;
     reached();
     await released;
   };
   return { arrived, release };
 }
+/** Let whatever can run meanwhile run (an operation that should wait does not finish). */
+const settle = (p: Promise<unknown>) => Promise.race([p, new Promise((r) => setTimeout(r, 20))]);
 const fullGets = (path: string) => fixture.calls.filter((c) => c.method === "GET" && c.path === "/tenant/work" + path && !c.query && !c.range).length;
 
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
@@ -567,6 +572,66 @@ describe("Drive9UnkernelFs operations in flight", () => {
   });
 });
 
+describe("Drive9UnkernelFs namespace ordering", () => {
+  it("registers a created file before a rename can move it", async () => {
+    const created = hold((c) => c.method === "POST" && c.query.includes("create"), "after");
+    const creating = fs.create("/x", 0o644);
+    await created.arrived;
+    const renaming = fs.rename("/x", "/saved");
+    await settle(renaming);
+    created.release();
+    const f = await creating;
+    await renaming;
+    await f.write!(0, bytes("mine"));
+    await f.close!();
+    expect(remote("/saved")).toBe("mine");   // the handle followed its file
+    expect(fixture.nodes.has("/tenant/work/x")).toBe(false);
+  });
+
+  it("updates the link count open handles report", async () => {
+    const f = await fs.open("/seed.txt", rw);
+    await fs.link("/seed.txt", "/alias");
+    expect(await f.getattr!()).toMatchObject({ nlink: 2 });
+    await fs.remove("/alias", false);
+    expect(await f.getattr!()).toMatchObject({ nlink: 1 });
+    await fs.remove("/seed.txt", false);
+    expect(await f.getattr!()).toMatchObject({ nlink: 0 });
+    await f.close!();
+  });
+
+  it("gives a by-name chmod's mode only to the file it changed", async () => {
+    const chmodded = hold((c) => c.method === "POST" && c.query.includes("chmod"), "after");
+    const chmod = fs.setattr("/seed.txt", { mode: 0o600 });
+    await chmodded.arrived;
+    const renaming = fs.rename("/seed.txt", "/moved.txt");
+    const creating = fs.create("/seed.txt", 0o644);
+    await settle(Promise.all([renaming, creating]));
+    chmodded.release();
+    await chmod;
+    await renaming;
+    const g = await creating;
+    expect(await g.getattr!()).toMatchObject({ mode: 0o644 });
+    expect(fixture.nodes.get("/tenant/work/moved.txt")!.mode).toBe(0o600);
+    await g.close!();
+  });
+
+  it("applies one file's chmods in order", async () => {
+    const a = await fs.open("/seed.txt", rw);
+    const b = await fs.open("/seed.txt", rw);
+    const first = hold((c) => c.method === "POST" && c.query.includes("chmod"), "after");
+    const chmodA = a.setattr!({ mode: 0o600 });
+    await first.arrived;
+    const chmodB = b.setattr!({ mode: 0o640 });
+    await settle(chmodB);
+    first.release();
+    await Promise.all([chmodA, chmodB]);
+    expect(fixture.nodes.get("/tenant/work/seed.txt")!.mode).toBe(0o640);
+    expect(await a.getattr!()).toMatchObject({ mode: 0o640 });
+    await a.close!();
+    await b.close!();
+  });
+});
+
 describe("Drive9UnkernelFs attribute cache", () => {
   const cachedFs = () => new Drive9UnkernelFs(client, { root: "/tenant/work", attrCacheMs: 60_000 });
 
@@ -583,8 +648,7 @@ describe("Drive9UnkernelFs attribute cache", () => {
     await f.close!();
     await c.setattr("/seed.txt", { mode: 0o600 });
     expect(await c.getattr("/alias.txt")).toMatchObject({ mode: 0o600 });
-    await c.getattr("/seed.txt");   // as rm does before it unlinks
-    await c.remove("/seed.txt", false);
+    await c.remove("/seed.txt", false);   // only /alias.txt is cached
     expect(await c.getattr("/alias.txt")).toMatchObject({ nlink: 1 });
   });
 
@@ -695,6 +759,24 @@ describe("Client.stat behind a compressing proxy", () => {
     expect(await new Client(proxied.base, "test-key").stat("/x.bin")).toMatchObject({
       size: 11, content_layout: "extent", storage_type: "s3", mode: 0o644,
     });
+  });
+
+  it("answers stat from HEAD, its size marked unreliable, when the JSON stat is unsupported", async () => {
+    const proxied = drive9HTTP({ headProxy: "no-length" });
+    proxied.put("/legacy.txt", "legacy");
+    server.use(http.get(`${proxied.base}/v1/fs/legacy.txt`, ({ request }) =>
+      new URL(request.url).searchParams.has("stat") ? HttpResponse.json({ error: "unsupported" }, { status: 501 }) : undefined),
+    ...proxied.handlers);
+    const legacy = new Client(proxied.base, "test-key");
+    expect(await legacy.stat("/legacy.txt")).toMatchObject({
+      isDir: false, mode: 0o644, resource_id: proxied.nodes.get("/legacy.txt")!.id, degraded: true,
+    });
+    // The unkernel adapter takes the size from the listing instead.
+    const ufs = new Drive9UnkernelFs(legacy, { attrCacheMs: 0 });
+    expect(await ufs.getattr("/legacy.txt")).toMatchObject({ type: "file", size: 6 });
+    const f = await ufs.open("/legacy.txt", ro);
+    expect(text(await f.read(0, 100))).toBe("legacy");
+    await f.close!();
   });
 
   it("answers statMetadataCompat from HEAD alone when the JSON stat is unsupported", async () => {
