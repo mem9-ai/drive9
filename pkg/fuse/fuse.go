@@ -3081,7 +3081,19 @@ func (f *FS) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name string,
 	return gofuse.OK
 }
 
-func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut) gofuse.Status {
+func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut) (status gofuse.Status) {
+	defer func() {
+		if status != gofuse.EAGAIN || input.Flags&uint32(syscall.O_ACCMODE|syscall.O_CREAT|syscall.O_TRUNC) != syscall.O_RDONLY {
+			return
+		}
+		// An EINTR reply lets the caller retry an interrupted read-only OPEN.
+		select {
+		case <-cancel:
+			status = gofuse.EINTR
+		default:
+		}
+	}()
+
 	path, ok := f.inodes.GetPath(input.NodeId)
 	for ok {
 		gate := f.openNameLock(path)

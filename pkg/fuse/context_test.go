@@ -8,8 +8,13 @@ package fuse
 
 import (
 	"context"
+	"syscall"
 	"testing"
 	"time"
+
+	gofuse "github.com/hanwen/go-fuse/v2/fuse"
+
+	"github.com/mem9-ai/drive9/pkg/fs"
 )
 
 func TestFuseCtxNilCancel(t *testing.T) {
@@ -43,5 +48,51 @@ func TestFuseCtxCancelChannel(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("cancel channel did not cancel fuseCtx")
+	}
+}
+
+func TestOpenInterruptReply(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		kind      fs.OpKind
+		flags     uint32
+		interrupt bool
+		err       error
+		want      gofuse.Status
+	}{
+		{"read-only open", fs.OpCreate, syscall.O_RDONLY, true, context.Canceled, gofuse.EINTR},
+		{"ancestor check", fs.OpGetAttr, syscall.O_RDONLY, true, context.Canceled, gofuse.EINTR},
+		{"ordinary EAGAIN", fs.OpCreate, syscall.O_RDONLY, false, syscall.EAGAIN, gofuse.EAGAIN},
+		{"permission failure", fs.OpCreate, syscall.O_RDONLY, true, syscall.EACCES, gofuse.EACCES},
+		{"writable open", fs.OpCreate, syscall.O_RDWR, true, context.Canceled, gofuse.EAGAIN},
+		{"truncating open", fs.OpCreate, syscall.O_RDONLY | syscall.O_TRUNC, true, context.Canceled, gofuse.EAGAIN},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core := newMemCore()
+			core.paths["/d"] = &memEntry{isDir: true, mode: 0o755}
+			core.paths["/d/f"] = &memEntry{mode: 0o644}
+			interrupt := make(chan struct{})
+			f := newTestFS(t, core, fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+				if op.Kind != tc.kind {
+					return next(ctx, op)
+				}
+				if tc.interrupt {
+					close(interrupt)
+					select {
+					case <-ctx.Done():
+					case <-time.After(5 * time.Second):
+						t.Fatal("in-flight OPEN did not observe the FUSE interrupt")
+					}
+				}
+				return fs.Result{}, tc.err
+			}))
+			// Seed only the file's inode so OPEN can reach the ancestor stat.
+			ino := f.inodes.Lookup("/d/f", false, 0, time.Time{})
+			f.inodes.UpdateMode(ino, syscall.S_IFREG|0o644)
+			in := &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: ino}, Flags: tc.flags}
+			if got := f.Open(interrupt, in, &gofuse.OpenOut{}); got != tc.want {
+				t.Fatalf("OPEN reply = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
