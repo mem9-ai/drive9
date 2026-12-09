@@ -41,6 +41,7 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 		tailSize      = 24 << 10
 		checkpoint    = 4
 		large         = fileCount - 1
+		missing       = "missing.go"
 		revision      = 5
 		contextHeader = "X-Drive9-Read-Context"
 		readContext   = "selected-runtime-version"
@@ -358,6 +359,26 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 		t.Fatalf("published walk finished in %v; fixture must exceed the old five-second limit", elapsed)
 	}
 
+	// An inode still held by the kernel can receive pathname GETATTR.
+	missingIno := f.inodes.Lookup(dir+"/"+missing, false, 0, time.Time{})
+	checkMissing := func() {
+		t.Helper()
+		before, _ := snapshot()
+		for range 3 {
+			if entry, st := lookup(ino, missing); st != gofuse.ENOENT || entry.EntryTimeout() != 0 {
+				t.Fatalf("missing LOOKUP = %v (kernel TTL %v), want ENOENT without a kernel negative entry", st, entry.EntryTimeout())
+			}
+			in := gofuse.GetAttrIn{InHeader: header(missingIno)}
+			if st := callbacks.GetAttr(nil, &in, &gofuse.AttrOut{}); st != gofuse.ENOENT {
+				t.Fatalf("missing GETATTR = %v, want ENOENT", st)
+			}
+		}
+		if after, _ := snapshot(); !slices.Equal(after, before) {
+			t.Fatalf("versioned miss used HTTP: %v", after[len(before):])
+		}
+	}
+	checkMissing()
+
 	lastChunk := (large / batchSize) * batchSize
 	readOK(lastChunk)
 	readOK(large)
@@ -380,6 +401,7 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 	}
 
 	time.Sleep(oldTTL + time.Second)
+	checkMissing()
 	checkDir(openDir())
 	readOK(0)
 	readOK(lastChunk)

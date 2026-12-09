@@ -318,6 +318,9 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 		}
 	}
 	if hint := op.PublishedAttr; hint != nil && hint.Path == op.Path && (op.Kind == fs.OpLookup || op.Kind == fs.OpGetAttr) {
+		if hint.Missing {
+			return fs.Result{}, fs.ErrNotFound
+		}
 		attr := hint.Attr
 		return fs.Result{Attr: &attr}, nil
 	}

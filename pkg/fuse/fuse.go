@@ -1771,19 +1771,26 @@ func (f *FS) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string
 	}
 	var res fs.Result
 	var err error
+	negTTL := f.negEntryTTL
 	deadline := time.Now().Add(namespaceViewQuietWait)
 	for attempt := 0; ; attempt++ {
 		gen := f.viewGen.Load()
 		op := fs.Op{Kind: fs.OpLookup, Path: child, Ino: header.NodeId, Kernel: header, Caller: fs.CallerFrom(*header)}
 		epoch := f.epoch.Epoch(child)
+		var parentEpoch uint64
 		if f.publishedBatch != nil && cache != nil {
-			op.PublishedAttr = f.publishedPathAttr(child, 0)
+			op.PublishedAttr, parentEpoch = f.publishedPathAttr(child, 0)
 		}
 		res, err = f.dispatchErr(ctx, &op)
 		if cache != nil {
 			f.viewMu.Lock()
 		}
-		if gen == f.viewGen.Load() && (!routed || f.epoch.Epoch(child) == epoch) {
+		if gen == f.viewGen.Load() && (!routed || f.epoch.Epoch(child) == epoch) &&
+			f.publishedMissCurrent(op.PublishedAttr, parentEpoch) {
+			if op.PublishedAttr != nil && op.PublishedAttr.Missing {
+				// Recheck the binding and overlay on the next kernel lookup.
+				negTTL = 0
+			}
 			if cache != nil {
 				defer f.viewMu.Unlock()
 			}
@@ -1811,7 +1818,7 @@ func (f *FS) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string
 		// v1 cached the negative entry only for genuine misses; other
 		// failures must not poison the name for the negative TTL.
 		if fs.IsNotFound(err) {
-			out.SetEntryTimeout(f.negEntryTTL)
+			out.SetEntryTimeout(negTTL)
 		}
 		return fs.StatusOf(err)
 	}
@@ -1876,14 +1883,16 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 		gen := f.viewGen.Load()
 		op := fs.Op{Kind: fs.OpGetAttr, Path: path, Ino: input.NodeId, Fh: input.Fh(), Kernel: input, Caller: fs.CallerFrom(input.InHeader)}
 		epoch := f.epoch.Epoch(path)
+		var parentEpoch uint64
 		if f.publishedBatch != nil && cachePathAttrs {
-			op.PublishedAttr = f.publishedPathAttr(path, input.NodeId)
+			op.PublishedAttr, parentEpoch = f.publishedPathAttr(path, input.NodeId)
 		}
 		res, st = f.dispatch(ctx, &op)
 		if cachePathAttrs {
 			f.viewMu.Lock()
 		}
-		if gen == f.viewGen.Load() && (!routed || f.epoch.Epoch(path) == epoch) {
+		if gen == f.viewGen.Load() && (!routed || f.epoch.Epoch(path) == epoch) &&
+			f.publishedMissCurrent(op.PublishedAttr, parentEpoch) {
 			// This attempt dispatched against the CURRENT view: its
 			// result OR error (ENOENT/EACCES) is the answer.
 			var retired []string

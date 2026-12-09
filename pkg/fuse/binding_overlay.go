@@ -15,27 +15,38 @@ func (f *FS) overlayPublishedPath(path string) bool {
 	return f.publishedBatchPath(path) && f.publishedBatch.overlay
 }
 
-func (f *FS) publishedPathAttr(path string, ino uint64) *fs.PathAttr {
+func (f *FS) publishedPathAttr(path string, ino uint64) (*fs.PathAttr, uint64) {
 	if !f.publishedBatchPath(path) {
-		return nil
+		return nil, 0
 	}
 	f.viewMu.Lock()
 	defer f.viewMu.Unlock()
 	if mapped, ok := f.inodes.GetInode(path); ino != 0 && (!ok || mapped != ino) {
-		return nil
+		return nil, 0
 	}
 	if attr, ok := f.publishedAttrsLocked(path, ino); ok {
-		return &fs.PathAttr{Path: path, Attr: attr}
+		return &fs.PathAttr{Path: path, Attr: attr}, 0
 	}
-	if b := f.publishedBatch; b != nil && f.publishedOpens.available() {
-		if d := b.dirs[parentDir(path)]; d != nil && d.gen == f.viewGen.Load() &&
-			d.epoch == f.epoch.Epoch(parentDir(path)) {
-			if attr, ok := d.attrs[pathutil.BaseName(path)]; ok {
-				return &fs.PathAttr{Path: path, Attr: attr}
-			}
+	parent, name := parentDir(path), pathutil.BaseName(path)
+	d := f.publishedBatch.dirs[parent]
+	if d == nil || d.gen != f.viewGen.Load() || d.epoch != f.epoch.Epoch(parent) || !f.publishedOpens.available() {
+		return nil, 0
+	}
+	if attr, ok := d.attrs[name]; ok {
+		return &fs.PathAttr{Path: path, Attr: attr}, 0
+	}
+	// The bounded memo proves absence at this layer ID and relative path.
+	// regular contains every remote name, including rows claimed by overlay.
+	if _, listed := d.regular[name]; d.complete && !listed {
+		if canonical, err := pathutil.Canonicalize(path); err == nil && canonical == path {
+			return &fs.PathAttr{Path: path, Missing: true}, d.epoch
 		}
 	}
-	return nil
+	return nil, 0
+}
+
+func (f *FS) publishedMissCurrent(hint *fs.PathAttr, parentEpoch uint64) bool {
+	return hint == nil || !hint.Missing || f.epoch.Epoch(parentDir(hint.Path)) == parentEpoch
 }
 
 func (f *FS) boundInodeAt(path string) *InodeEntry {
