@@ -43,7 +43,9 @@ const MAX_CACHED_ATTRS = 4096;
  * fsync and close (Drive9 writes whole files), so other clients see a write when the
  * guest's program syncs or closes the file. An open file keeps working after its name
  * is removed or replaced (from memory; its changes are then no longer uploaded, even when
- * another hard link the guest never used still names it: Drive9 writes only by name).
+ * another hard link the guest never used still names it: Drive9 writes only by name). So
+ * does one that a create on this mount finds another client removed: closing it succeeds
+ * and writes nowhere, never into the file that took its name.
  * Timestamps and owners cannot be set and are ignored (so `touch` and `cp -p` work).
  */
 export class Drive9UnkernelFs implements Fs {
@@ -93,14 +95,7 @@ export class Drive9UnkernelFs implements Fs {
     if (file?.dirty) return file.attr();
     const cached = this.attrs.get(path);
     if (cached && cached.until > Date.now()) return cached.attr;
-    const since = this.generation;
-    const info = await this.io(path, () => this.client.stat(this.remote(path)));
-    // HEAD's size is unreliable (an old server behind a compressing proxy): never let it
-    // end the file early; the directory listing has the size.
-    if (info.degraded && !info.isDir) info.size = await this.listedSize(path);
-    const attr = toAttr(info);
-    this.remember(path, attr, since);
-    return attr;
+    return this.fetchAttr(path);
   }
 
   async readdir(path: string): Promise<FsDirEntry[]> {
@@ -140,28 +135,40 @@ export class Drive9UnkernelFs implements Fs {
   async create(path: string, mode: number): Promise<FsFile> {
     path = canonical(path);
     this.writable(path);
-    // From the create to the registered handle no rename or remove on this mount runs.
-    const file = await this.gate.run(false, async () => {
+    const perm = mode & 0o7777;
+    const chmod = perm !== 0o644;
+    // From the create to the registered handle no rename or remove on this mount runs. A create
+    // that may have to undo itself (its chmod can fail) holds the gate exclusively, so no open,
+    // read or upload on this mount reaches the file before it is the guest's or removed again.
+    const file = await this.gate.run(chmod, async () => {
       // The server answers an existing name with 409 (EEXIST).
       await this.io(path, () => this.client.createFile(this.remote(path)));
       this.forget(path);
-      try {
-        if ((mode & 0o7777) !== 0o644) await this.io(path, () => this.client.chmod(this.remote(path), mode & 0o7777));
-      } catch (error) {
-        // Scoped tokens cannot chmod: do not leave a file the guest was told was not created.
-        await this.client.deleteFile(this.remote(path)).catch(() => {});
-        throw error;
+      if (chmod) {
+        try {
+          await this.io(path, () => this.client.chmod(this.remote(path), perm));
+        } catch (error) {
+          // Scoped tokens cannot chmod: do not leave a file the guest was told was not created.
+          await this.client.deleteFile(this.remote(path)).catch(() => {});
+          this.forget(path);
+          // The name was free on the server, so an open file still known by it is a removed one.
+          this.detach(path);
+          throw error;
+        }
       }
-      // Stat it for its identity, so the inode does not change once the attributes expire.
+      // Its identity from the server, not from an open file's state under this name (that may
+      // be a removed predecessor), so the inode does not change once the attributes expire.
       let attr: FsAttr;
       try {
-        attr = await this.getattr(path);
+        attr = await this.fetchAttr(path);
       } catch (error) {
         if (error instanceof Drive9UnkernelFsError && error.code === "ENOENT") throw error;   // already gone
         // The file is created: still the guest's, though its inode may change once known.
-        attr = { type: "file", mode: mode & 0o7777, size: 0, mtimeMs: Date.now(), nlink: 1 };
+        attr = { type: "file", mode: perm, size: 0, mtimeMs: Date.now(), nlink: 1 };
       }
-      // An open file still known by this name is gone from the server: not this new one.
+      // An open file still known by this name, but not provably this new file, was removed by
+      // another client: it keeps its handles (from memory) and no longer writes by this name.
+      // One opened meanwhile on the new file (same inode) is kept.
       const stale = this.files.get(path);
       if (stale && (attr.ino === undefined || stale.base.ino !== attr.ino)) this.detach(path);
       return this.acquire(path, attr);
@@ -363,6 +370,18 @@ export class Drive9UnkernelFs implements Fs {
   }
 
   // ---- helpers ----
+
+  /** Attributes from the server: neither an open file's state nor the cache. */
+  private async fetchAttr(path: string): Promise<FsAttr> {
+    const since = this.generation;
+    const info = await this.io(path, () => this.client.stat(this.remote(path)));
+    // HEAD's size is unreliable (an old server behind a compressing proxy): never let it
+    // end the file early; the directory listing has the size.
+    if (info.degraded && !info.isDir) info.size = await this.listedSize(path);
+    const attr = toAttr(info);
+    this.remember(path, attr, since);
+    return attr;
+  }
 
   private async listedSize(path: string): Promise<number> {
     const name = posix.basename(path);

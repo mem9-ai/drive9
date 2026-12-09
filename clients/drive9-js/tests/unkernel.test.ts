@@ -588,6 +588,52 @@ describe("Drive9UnkernelFs namespace ordering", () => {
     expect(fixture.nodes.has("/tenant/work/x")).toBe(false);
   });
 
+  it("never hands a created file the state of a dirty handle whose file another client removed", async () => {
+    fixture.put("/tenant/work/x", "");
+    const old = await fs.open("/x", rw);
+    await old.write!(0, bytes("old"));
+    fixture.nodes.delete("/tenant/work/x");   // another client removes it
+    const g = await fs.create("/x", 0o644);
+    expect((await g.getattr!()).ino).not.toBe((await old.getattr!()).ino);
+    expect(text(await g.read(0, 10))).toBe("");
+    await g.write!(0, bytes("new"));
+    await g.close!();
+    expect(remote("/x")).toBe("new");
+    expect(text(await old.read(0, 10))).toBe("old");   // still its own file, from memory
+    await old.close!();   // detached: writes nowhere
+    expect(remote("/x")).toBe("new");
+  });
+
+  it("keeps opens off a created file until its chmod succeeds or is rolled back", async () => {
+    let reached!: () => void;
+    let release!: () => void;
+    const arrived = new Promise<void>((r) => { reached = r; });
+    const released = new Promise<void>((r) => { release = r; });
+    // Scoped tokens cannot chmod; the refusal arrives late.
+    server.use(http.post(`${fixture.base}/v1/fs/tenant/work/x`, async ({ request }) => {
+      if (!new URL(request.url).searchParams.has("chmod")) return undefined;
+      reached();
+      await released;
+      return HttpResponse.json({ error: "owner only" }, { status: 403 });
+    }));
+    const creating = fs.create("/x", 0o600);
+    await arrived;
+    const opened = fs.open("/x", rw).then(async (f) => {
+      await f.write!(0, bytes("old"));
+      return f;
+    }, () => undefined);
+    await settle(opened);
+    release();
+    await expect(creating).rejects.toMatchObject({ code: "EACCES" });
+    expect(fixture.nodes.has("/tenant/work/x")).toBe(false);
+    const f = await opened;   // the rollback removed the file it would have opened
+    const g = await fs.create("/x", 0o644);
+    expect(text(await g.read(0, 10))).toBe("");
+    await g.close!();
+    await f?.close!();
+    expect(remote("/x")).toBe("");
+  });
+
   it("updates the link count open handles report", async () => {
     const f = await fs.open("/seed.txt", rw);
     await fs.link("/seed.txt", "/alias");
