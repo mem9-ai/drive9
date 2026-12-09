@@ -3173,7 +3173,7 @@ func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 		// for us, so a caller could open a file it cannot traverse to
 		// (v1 checked each ancestor before dispatching the open).
 		if st := f.checkAncestorSearch(ctx, path, caller); st != gofuse.OK {
-			return st
+			return openInterruptStatus(cancel, input.Flags, st)
 		}
 	}
 	var openAttr *fs.Attr
@@ -3193,9 +3193,10 @@ func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 	}
 	start := time.Now()
 	res, err := f.dispatchErr(ctx, &fs.Op{Kind: fs.OpCreate, Path: path, Flags: input.Flags, Ino: input.NodeId, Kernel: input, Caller: caller, OpenAttr: openAttr})
-	f.recordHandleOp(fs.OpCreate, start, err, 0)
+	st := openInterruptStatus(cancel, input.Flags, fs.StatusOf(err))
+	f.recordFuseOp(fs.OpCreate.String(), st, time.Since(start), 0)
 	if err != nil {
-		return fs.StatusOf(err)
+		return st
 	}
 	var hnd *fileHandle
 	if res.Handle != nil {
@@ -3226,6 +3227,19 @@ func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 		hnd.direct = out.OpenFlags&gofuse.FOPEN_DIRECT_IO != 0
 	}
 	return gofuse.OK
+}
+
+func openInterruptStatus(cancel <-chan struct{}, flags uint32, st gofuse.Status) gofuse.Status {
+	if st != gofuse.EAGAIN || flags&uint32(syscall.O_ACCMODE|syscall.O_CREAT|syscall.O_TRUNC) != syscall.O_RDONLY {
+		return st
+	}
+	// An EINTR reply lets the caller retry an interrupted read-only OPEN.
+	select {
+	case <-cancel:
+		return gofuse.EINTR
+	default:
+		return st
+	}
 }
 
 // openHandle returns the handle chain head for fh, or nil to fall back to
