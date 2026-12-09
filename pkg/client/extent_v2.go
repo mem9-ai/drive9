@@ -145,7 +145,8 @@ type ExtentWritePlan struct {
 // GetExtentReadPlan fetches the block read plan covering [start, end] (end
 // inclusive; end < 0 means open-ended) of an extent-layout file. Non-extent
 // responses fail with ErrExtentNotServed so callers can fall back to the
-// classic read path.
+// classic read path. Published files require OpenPublishedRead followed by
+// PublishedRead.GetExtentReadPlan so all pages use the same binding.
 func (c *Client) GetExtentReadPlan(ctx context.Context, path string, start, end int64) (*ExtentReadPlan, error) {
 	return c.getExtentReadPlan(ctx, path, start, end, nil)
 }
@@ -171,6 +172,9 @@ func (c *Client) getExtentReadPlan(ctx context.Context, path string, start, end 
 	}
 	if resp.StatusCode >= 300 {
 		return nil, readError(resp)
+	}
+	if pinned == nil && selection.token != "" {
+		return nil, fmt.Errorf("%w: use OpenPublishedRead to fetch extent plans for a published file", ErrReadContext)
 	}
 	return decodeExtentReadPlan(resp, selection, start, end)
 }

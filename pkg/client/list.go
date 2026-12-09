@@ -113,7 +113,7 @@ func (c *Client) ListWithOptionsCtx(ctx context.Context, path string, opts ListO
 				rawQuery += "&after=" + url.QueryEscape(after)
 			}
 		}
-		page, err := c.listOnePageCtx(ctx, path, rawQuery, opts)
+		page, err := c.listOnePageCtx(ctx, path, rawQuery, opts, false)
 		totalBytes += page.bytes
 		if err != nil {
 			if pageSize == 0 && c.view.LayerID == "" && (isListRefusal(err) || (opts.Limit > 0 && isOversizedListBody(err))) {
@@ -166,10 +166,13 @@ type listPage struct {
 	bytes      int64
 }
 
-func (c *Client) listOnePageCtx(ctx context.Context, path, rawQuery string, opts ListOptions) (listPage, error) {
+func (c *Client) listOnePageCtx(ctx context.Context, path, rawQuery string, opts ListOptions, fresh bool) (listPage, error) {
 	req, err := c.newFSRequest(ctx, http.MethodGet, path, rawQuery, nil)
 	if err != nil {
 		return listPage{}, err
+	}
+	if fresh {
+		req.Header.Set("Cache-Control", "no-cache")
 	}
 	resp, err := c.do(req)
 	if err != nil {

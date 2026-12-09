@@ -171,18 +171,21 @@ func (f *Localize) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, 
 	switch op.Kind {
 	case fs.OpLookup, fs.OpGetAttr:
 		if attr, ok := f.localSpecial(op.Path); ok {
-			return fs.Result{Attr: &attr}, nil
+			return fs.Result{Attr: &attr, OverlayClaimed: true}, nil
 		}
 		// LOOKUP claims with the same StatLocal shadow as GETATTR (v1
 		// serves LOOKUP of a LocalOnly path from the overlay): without
 		// the claim a re-lookup of an overlay-only file leaks to the
 		// remote and returns ENOENT after the entry TTL.
 		st, claimed, err := f.StatLocal(ctx, inner, op.Path)
+		if claimed {
+			if err != nil {
+				return fs.Result{OverlayClaimed: true}, err
+			}
+			return fs.Result{Attr: &st, OverlayClaimed: true}, nil
+		}
 		if err != nil {
 			return fs.Result{}, err
-		}
-		if claimed {
-			return fs.Result{Attr: &st}, nil
 		}
 
 	case fs.OpReadlink:

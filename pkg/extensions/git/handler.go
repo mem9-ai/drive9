@@ -114,13 +114,13 @@ func (g *Git) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error
 							w.noteTreeSize(rel, n.ObjectSHA, size)
 						}
 					}
-					return fs.Result{Attr: &attr}, nil
+					return fs.Result{Attr: &attr, OverlayClaimed: true}, nil
 				}
 			}
 			return next(ctx, op)
 		}
 		if e.Op == "whiteout" {
-			return fs.Result{}, fs.ErrNotFound
+			return fs.Result{OverlayClaimed: true}, fs.ErrNotFound
 		}
 		kind := kindOf(e)
 		mode := parseMode(e.Mode)
@@ -137,7 +137,7 @@ func (g *Git) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error
 		if e.remote {
 			size = e.size
 		}
-		return fs.Result{Attr: &fs.Attr{Kind: kind, Mode: mode, Size: size}}, nil
+		return fs.Result{Attr: &fs.Attr{Kind: kind, Mode: mode, Size: size}, OverlayClaimed: true}, nil
 
 	case fs.OpReadlink:
 		if e, hit := w.lookup(rel); hit {
@@ -212,7 +212,7 @@ func (g *Git) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error
 		return next(ctx, op)
 
 	case fs.OpList:
-		return g.listMerged(ctx, w, op.Path, next)
+		return g.listMerged(ctx, w, op, next)
 
 	case fs.OpWrite:
 		// Merge at op.Offset over the current image: the kernel delivers
@@ -587,14 +587,15 @@ func (g *Git) renameOverlay(ctx context.Context, oldPath, newPath string) error 
 }
 
 // listMerged overlays the workspace's children on the base listing.
-func (g *Git) listMerged(ctx context.Context, w *workspace, dir string, next fs.Next) (fs.Result, error) {
+func (g *Git) listMerged(ctx context.Context, w *workspace, op *fs.Op, next fs.Next) (fs.Result, error) {
+	dir := op.Path
 	if dir == w.rootPath() && g.localRoot != "" && !w.isRestoreLatched() {
 		_ = g.ensureWorkspaceState(ctx, w)
 		if err := ctx.Err(); err != nil {
 			return fs.Result{}, err
 		}
 	}
-	res, err := next(ctx, &fs.Op{Kind: fs.OpList, Path: dir})
+	res, err := next(ctx, op)
 	if err != nil && !fs.IsNotFound(err) {
 		return res, err
 	}

@@ -143,6 +143,10 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 		s.writeControlError(conn, "bad_request", err)
 		return
 	}
+	if req.bindingProbe != nil {
+		s.handleBindingRefresh(parent, conn, reader, req.bindingProbe.BindingRefreshScope)
+		return
+	}
 	op := strings.ToLower(strings.TrimSpace(req.Op))
 	if op == "status" || op == "ping" {
 		status := s.status(op)
@@ -173,7 +177,7 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 		_ = json.NewEncoder(conn).Encode(response)
 		return
 	}
-	if op != "" && op != "drain" && op != mountcontrol.OpBindingRefresh {
+	if op != "" && op != "drain" {
 		s.writeControlError(conn, "unsupported_operation", fmt.Errorf("unsupported mount operation %q", op))
 		return
 	}
@@ -181,18 +185,6 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 	_ = conn.SetDeadline(time.Now().Add(timeout + 5*time.Second))
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	if op == mountcontrol.OpBindingRefresh {
-		if s.view == nil {
-			s.writeControlError(conn, "unsupported_operation", errors.New("binding refresh requires an ordinary mount runtime"))
-			return
-		}
-		if err := s.view.refreshLayerBinding(ctx, req.BindingRefreshRequest); err != nil {
-			s.writeControlError(conn, "binding_refresh_failed", err)
-			return
-		}
-		_ = json.NewEncoder(conn).Encode(mountcontrol.StatusResponse{OK: true})
-		return
-	}
 	var resp mountcontrol.DrainResponse
 	if s.view != nil {
 		resp = s.view.drain(ctx)
@@ -207,10 +199,46 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 	_ = json.NewEncoder(conn).Encode(resp)
 }
 
+func (s *mountControlServer) handleBindingRefresh(parent context.Context, conn net.Conn, reader *bufio.Reader, scope mountcontrol.BindingRefreshScope) {
+	ctx, cancel := context.WithTimeout(parent, mountcontrol.DefaultDrainTimeout)
+	defer cancel()
+	response := mountcontrol.BindingRefreshCapability{Version: mountcontrol.BindingRefreshV1}
+	if s.view != nil {
+		const identityTimeout = 3 * time.Second
+		identityCtx, stop := context.WithTimeout(ctx, identityTimeout)
+		tenant, err := s.view.bindingRefreshTenant(identityCtx, scope)
+		stop()
+		if err != nil {
+			response.Error = "mount could not confirm its filesystem identity"
+		} else {
+			response.TenantID = tenant
+		}
+	}
+	if err := json.NewEncoder(conn).Encode(response); err != nil || response.TenantID == "" {
+		return
+	}
+
+	frame, err := readMountControlFrame(reader)
+	if err != nil {
+		return
+	}
+	req := frame.BindingRefreshRequest
+	if frame.Op != mountcontrol.OpBindingRefresh || req.BindingRefreshScope != scope || req.TenantID != response.TenantID {
+		s.writeControlError(conn, "bad_request", errors.New("refresh differs from negotiated binding scope"))
+		return
+	}
+	if err := s.view.refreshLayerBinding(ctx, req); err != nil {
+		s.writeControlError(conn, "binding_refresh_failed", err)
+		return
+	}
+	_ = json.NewEncoder(conn).Encode(mountcontrol.StatusResponse{OK: true})
+}
+
 type mountControlFrame struct {
 	mountcontrol.DrainRequest
 	mountcontrol.SwitchRequest
 	mountcontrol.BindingRefreshRequest
+	bindingProbe *mountcontrol.BindingRefreshProbe
 }
 
 func readMountControlFrame(reader *bufio.Reader) (mountControlFrame, error) {
@@ -219,7 +247,12 @@ func readMountControlFrame(reader *bufio.Reader) (mountControlFrame, error) {
 	if err != nil {
 		return req, err
 	}
-	err = json.Unmarshal(frame, &req)
+	if err = json.Unmarshal(frame, &req); err != nil {
+		var probe mountcontrol.BindingRefreshProbe
+		if json.Unmarshal(frame, &probe) == nil && probe.Version == mountcontrol.BindingRefreshV1 {
+			return mountControlFrame{bindingProbe: &probe}, nil
+		}
+	}
 	return req, err
 }
 

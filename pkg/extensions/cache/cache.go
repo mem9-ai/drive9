@@ -837,6 +837,37 @@ func (c *Cache) ReadCached(path string, revision int64) ([]byte, bool) {
 	return c.mem.Get(path, revision)
 }
 
+// ReadPublishedCached returns immutable bytes at the caller's pinned revision.
+// Use a key distinct from mutable path keys and known to name that file or block.
+// The caller must treat the returned slice as read-only.
+func (c *Cache) ReadPublishedCached(key string, revision int64) ([]byte, bool) {
+	if c == nil || c.mem == nil || revision <= 0 {
+		return nil, false
+	}
+	return c.mem.Get(key, revision)
+}
+
+// StorePublishedOwned retains verified immutable bytes without a TTL, up to
+// the existing cache limits. The caller must stop mutating data after storing.
+func (c *Cache) StorePublishedOwned(key string, data []byte, revision int64) {
+	if c != nil && c.mem != nil && revision > 0 && int64(len(data)) <= c.mem.maxSize {
+		c.mem.put(key, data, revision, false, readCacheNoExpiryTTL)
+	}
+}
+
+// PublishedBlockSize is the largest block that fits the configured block size
+// and memory cache limits, up to the standard block size.
+func (c *Cache) PublishedBlockSize() int64 {
+	if c == nil || c.mem == nil {
+		return 0
+	}
+	block := c.opts.ParallelReadBlockSize
+	if block <= 0 {
+		block = defaultParallelReadBlockSize
+	}
+	return min(block, defaultParallelReadBlockSize, c.mem.MaxFileSize(), c.mem.maxSize)
+}
+
 // MaxFileSize reports the read cache's per-file admission bound (the commit
 // seeder checks it before materializing an image).
 func (c *Cache) MaxFileSize() int64 {
@@ -955,6 +986,9 @@ func (c *Cache) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, err
 		res, err := next(ctx, op)
 		if err != nil {
 			return res, err
+		}
+		if snapshot := op.ListSnapshot; snapshot != nil && (snapshot.Used || snapshot.PositiveOnly) && snapshot.Path == op.Path {
+			return res, nil
 		}
 		// trio triggers after a listing: sibling directory listings load
 		// in the background, and (gated) small file contents batch-read

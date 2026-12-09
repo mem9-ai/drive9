@@ -27,6 +27,7 @@ import (
 	"github.com/mem9-ai/drive9/pkg/fusecomp/perf"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 	"github.com/mem9-ai/drive9/pkg/logger"
+	"github.com/mem9-ai/drive9/pkg/mountpath"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
 
@@ -539,6 +540,15 @@ func buildViewRuntime(
 	f.mountPt, f.rootTag, f.srvTag = localCfg.MountPoint, remoteRoot, localCfg.Server
 	if binding.LayerID == "" {
 		f.publishedReadClient = cl
+		root := os.Getenv(stagingPublishedSmallBindingEnv)
+		if localCfg.Token == "" && readCache != nil && coreExt != nil && root != "" && root != "/" {
+			if normalized, err := mountpath.NormalizeRoot(root); err == nil && normalized == root {
+				f.publishedBatch = &publishedSmallBatch{
+					root: root, cache: readCache, overlay: viewLocalRoot != "" || wantExt["specials"] || gitExt != nil,
+					slots: make(chan struct{}, max(1, min(localCfg.ReadConcurrency, 4))),
+				}
+			}
+		}
 	}
 	f.viewLocalState = localCfg.LocalRoot != ""
 	if sseExt != nil {
