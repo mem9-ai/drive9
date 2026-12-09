@@ -117,6 +117,13 @@ func (r *PublishedRead) ReadAt(ctx context.Context, dst []byte, off int64) (int,
 	return io.ReadFull(body, dst)
 }
 
+// GetExtentReadPlan fetches a page of [start, end] from the selected published
+// file. Follow NextOffset or refresh a block's URL on the same handle. The
+// range end is inclusive and a negative end reads through EOF.
+func (r *PublishedRead) GetExtentReadPlan(ctx context.Context, start, end int64) (*ExtentReadPlan, error) {
+	return r.client.getExtentReadPlan(ctx, r.path, start, end, &r.selection)
+}
+
 func (c *Client) openReadRedirect(ctx context.Context, path, byteRange string, resp *http.Response, selected readSelection) (*http.Response, error) {
 	for attempt := 0; ; attempt++ {
 		_ = resp.Body.Close()

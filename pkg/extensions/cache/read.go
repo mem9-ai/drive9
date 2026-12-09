@@ -169,8 +169,7 @@ func (rc *ReadCache) Get(path string, currentRevision int64) ([]byte, bool) {
 		return nil, false
 	}
 
-	// Check TTL expiration. A negative TTL means no time-based expiry.
-	if rc.ttl > 0 && time.Now().After(entry.expires) {
+	if !entry.expires.IsZero() && time.Now().After(entry.expires) {
 		rc.evict(entry)
 		return nil, false
 	}
@@ -202,7 +201,7 @@ func (rc *ReadCache) GetPending(path string) ([]byte, bool) {
 	if !ok || !entry.pending {
 		return nil, false
 	}
-	if rc.ttl > 0 && time.Now().After(entry.expires) {
+	if !entry.expires.IsZero() && time.Now().After(entry.expires) {
 		rc.evict(entry)
 		return nil, false
 	}
@@ -218,19 +217,19 @@ func (rc *ReadCache) GetPending(path string) ([]byte, bool) {
 // exists it is updated in place. After insertion, LRU eviction runs until
 // the total cached size is within maxSize.
 func (rc *ReadCache) Put(path string, data []byte, revision int64) {
-	rc.put(path, data, revision, true)
+	rc.put(path, data, revision, true, rc.ttl)
 }
 
 // PutOwned stores data in the cache without cloning it.
 // Callers must pass a fresh slice that will not be mutated after this call.
 func (rc *ReadCache) PutOwned(path string, data []byte, revision int64) {
-	rc.put(path, data, revision, false)
+	rc.put(path, data, revision, false, rc.ttl)
 }
 
 // PutPendingOwned stores the path's unversioned pending seed, bypassing
 // the whole-file admission cap.
 func (rc *ReadCache) PutPendingOwned(path string, data []byte) {
-	rc.putUncapped(path, data, 0, false, true)
+	rc.putUncapped(path, data, 0, false, true, rc.ttl)
 }
 
 // Rename moves cached images along a rename: the objects under oldPath (and
@@ -340,17 +339,17 @@ func (rc *ReadCache) InvalidateAll() {
 	rc.size = 0
 }
 
-func (rc *ReadCache) put(path string, data []byte, revision int64, clone bool) {
+func (rc *ReadCache) put(path string, data []byte, revision int64, clone bool, ttl time.Duration) {
 	if int64(len(data)) > rc.MaxFileSize() {
 		return
 	}
-	rc.putUncapped(path, data, revision, clone, false)
+	rc.putUncapped(path, data, revision, clone, false, ttl)
 }
 
 // putUncapped stores without the whole-file admission cap: the write
 // plane's pending seed is authoritative bytes, not a heuristic admission
 // (its memory bound is the staging's, which already caps the image).
-func (rc *ReadCache) putUncapped(path string, data []byte, revision int64, clone bool, pending bool) {
+func (rc *ReadCache) putUncapped(path string, data []byte, revision int64, clone, pending bool, ttl time.Duration) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 
@@ -369,7 +368,10 @@ func (rc *ReadCache) putUncapped(path string, data []byte, revision int64, clone
 		copy(stored, data)
 	}
 
-	now := time.Now()
+	var expires time.Time
+	if ttl > 0 {
+		expires = time.Now().Add(ttl)
+	}
 
 	if existing, ok := rc.items[path]; ok {
 		// Update existing entry.
@@ -379,7 +381,7 @@ func (rc *ReadCache) putUncapped(path string, data []byte, revision int64, clone
 		existing.data = stored
 		existing.revision = revision
 		existing.pending = pending
-		existing.expires = now.Add(rc.ttl)
+		existing.expires = expires
 		rc.size += dataLen
 		rc.order.MoveToFront(existing.elem)
 	} else {
@@ -389,7 +391,7 @@ func (rc *ReadCache) putUncapped(path string, data []byte, revision int64, clone
 			data:     stored,
 			revision: revision,
 			pending:  pending,
-			expires:  now.Add(rc.ttl),
+			expires:  expires,
 		}
 		entry.elem = rc.order.PushFront(entry)
 		rc.items[path] = entry

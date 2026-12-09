@@ -222,6 +222,12 @@ func (c *Cache) prefetchDirContents(ctx context.Context, dir string, entries []f
 	}
 }
 
+// PublishedSmallLimits shares the directory-prefetch and read-cache limits.
+func (c *Cache) PublishedSmallLimits() (int, int64, int64) {
+	p := c.dirs
+	return min(p.contentMaxFiles, client.MaxBatchReadSmallPaths), min(p.contentMaxFile, c.MaxFileSize()), min(p.contentMaxBytes, 1<<20)
+}
+
 func (p *dirPrefetcher) remotePath(local string) string {
 	if p.root == "" || p.root == "/" {
 		return local

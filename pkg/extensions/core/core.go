@@ -317,6 +317,10 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 			ctx = mctx
 		}
 	}
+	if hint := op.PublishedAttr; hint != nil && hint.Path == op.Path && (op.Kind == fs.OpLookup || op.Kind == fs.OpGetAttr) {
+		attr := hint.Attr
+		return fs.Result{Attr: &attr}, nil
+	}
 	switch op.Kind {
 	case fs.OpLookup:
 		// v1 Lookup served a fresh listing row without revalidating it;
@@ -327,6 +331,12 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 	case fs.OpGetAttr:
 		return c.statOp(ctx, op.Path, false)
 	case fs.OpList:
+		if snapshot := op.ListSnapshot; snapshot != nil && snapshot.Path == op.Path {
+			if entries := snapshot.Load(ctx); entries != nil {
+				snapshot.Used = true
+				return fs.Result{Entries: entries}, nil
+			}
+		}
 		return c.listOp(ctx, op.Path)
 	case fs.OpRead:
 		return c.readOp(ctx, op.Path, op.Offset, op.Limit)
@@ -1135,7 +1145,7 @@ func (c *Core) statFromNamespaceCacheMode(path string, allowListing bool) (*fs.A
 		} else {
 			mode &= 0o7777
 		}
-		return &fs.Attr{Kind: itemKind, Mode: mode, Size: item.Size, Rev: item.Rev, Mtime: item.Mtime,
+		return &fs.Attr{Kind: itemKind, Mode: mode, HasMode: item.HasMode, Size: item.Size, Rev: item.Rev, Mtime: item.Mtime,
 			Nlink: item.Nlink, ResourceID: item.ResourceID,
 			Uid: item.Uid, Gid: item.Gid,
 			// Keep the two presence flags apart: a row written by a
@@ -1202,7 +1212,7 @@ func (c *Core) listOp(ctx context.Context, dir string) (fs.Result, error) {
 	}
 	entries := make([]fs.Entry, 0, len(infos))
 	for _, fi := range infos {
-		attr, ok := attrFromFileInfo(fi)
+		attr, ok := AttrFromFileInfo(fi)
 		if !ok {
 			continue
 		}
@@ -1211,13 +1221,13 @@ func (c *Core) listOp(ctx context.Context, dir string) (fs.Result, error) {
 	return fs.Result{Entries: entries}, nil
 }
 
-// attrFromFileInfo classifies one listing row. Unusable names are rejected.
-func attrFromFileInfo(fi client.FileInfo) (fs.Attr, bool) {
+// AttrFromFileInfo classifies one listing row. Unusable names are rejected.
+func AttrFromFileInfo(fi client.FileInfo) (fs.Attr, bool) {
 	if fi.Name == "" || fi.Name == "." || fi.Name == ".." ||
 		strings.ContainsRune(fi.Name, '/') || strings.ContainsRune(fi.Name, 0) {
 		return fs.Attr{}, false
 	}
-	attr := fs.Attr{Size: fi.Size, Rev: fi.Revision, Mode: fi.Mode & 0o7777, Mtime: time.Unix(fi.Mtime, 0), Nlink: fi.Nlink, ResourceID: fi.ResourceID, ExtentIno: fi.ExtentIno}
+	attr := fs.Attr{Size: fi.Size, Rev: fi.Revision, Mode: fi.Mode & 0o7777, HasMode: fi.HasMode, Mtime: time.Unix(fi.Mtime, 0), Nlink: fi.Nlink, ResourceID: fi.ResourceID, ExtentIno: fi.ExtentIno}
 	if fi.IsDir {
 		attr.Kind = fs.KindDir
 		if !fi.HasMode {
@@ -1239,7 +1249,7 @@ func attrFromFileInfo(fi client.FileInfo) (fs.Attr, bool) {
 func dirEntryInfos(infos []client.FileInfo) []fs.DirEntryInfo {
 	out := make([]fs.DirEntryInfo, 0, len(infos))
 	for _, fi := range infos {
-		attr, ok := attrFromFileInfo(fi)
+		attr, ok := AttrFromFileInfo(fi)
 		if !ok {
 			continue
 		}
@@ -1255,7 +1265,7 @@ func dirEntryInfoFromAttr(name string, attr *fs.Attr) fs.DirEntryInfo {
 	}
 	item := fs.DirEntryInfo{
 		Name: name, IsDir: attr.IsDir(), Size: attr.Size, Mode: attr.Mode,
-		HasMode: true, Mtime: attr.Mtime, Rev: attr.Rev,
+		HasMode: attr.HasMode || !client.IsPublishedResourceID(attr.ResourceID), Mtime: attr.Mtime, Rev: attr.Rev,
 		ResourceID: attr.ResourceID, Nlink: attr.Nlink, ExtentIno: attr.ExtentIno,
 		Uid: attr.Uid, HasUID: attr.HasUID, Gid: attr.Gid, HasGID: attr.HasGID,
 	}
@@ -2203,5 +2213,5 @@ func attrOf(st *client.StatResult) *fs.Attr {
 			mode = 0o755
 		}
 	}
-	return &fs.Attr{Kind: kind, Mode: mode, Size: st.Size, Rev: st.Revision, Mtime: st.Mtime, Nlink: st.Nlink, ResourceID: st.ResourceID}
+	return &fs.Attr{Kind: kind, Mode: mode, HasMode: st.HasMode, Size: st.Size, Rev: st.Revision, Mtime: st.Mtime, Nlink: st.Nlink, ResourceID: st.ResourceID}
 }

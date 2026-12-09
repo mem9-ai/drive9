@@ -1,0 +1,171 @@
+package fuse
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+
+	gofuse "github.com/hanwen/go-fuse/v2/fuse"
+
+	"github.com/mem9-ai/drive9/internal/testbackend"
+	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fs"
+	"github.com/mem9-ai/drive9/pkg/mountstate"
+)
+
+func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
+	const (
+		binding     = "/deps/go"
+		boundParent = binding + "/bin"
+		name        = "plain-create"
+		flags       = uint32(syscall.O_CREAT | syscall.O_WRONLY | syscall.O_TRUNC)
+		apiKey      = "test-owner-key"
+	)
+
+	b := testbackend.NewBackend()
+	for _, dir := range []string{"/deps", binding, boundParent, "/src"} {
+		b.SeedDir(dir, 0o755)
+	}
+	b.Seed(boundParent+"/tool", []byte("published"))
+	var boundUploads atomic.Int32
+	var sourceDeleted atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/layer-bindings"+binding {
+			if r.Header.Get("Authorization") != "Bearer "+apiKey {
+				t.Error("binding query did not use the consumer mount credential")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", "\"consumer-binding\"")
+			_, _ = io.WriteString(w, "{\"path\":\"/deps/go\",\"layer_id\":\"layer_01arz3ndektsv4rrffq69g5fav\"}")
+			return
+		}
+		path, fsRequest := strings.CutPrefix(r.URL.Path, "/v1/fs")
+		if fsRequest && (path == binding || strings.HasPrefix(path, binding+"/")) {
+			switch r.Method {
+			case http.MethodHead:
+				if sourceDeleted.Load() {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if n, ok := b.Node(path); ok {
+					w.Header().Set("X-Dat9-IsDir", strconv.FormatBool(n.IsDir))
+					w.Header().Set("X-Dat9-Resource-ID", fmt.Sprintf("bound_%x", sha256.Sum256([]byte(path))))
+					w.Header().Set("X-Dat9-Revision", strconv.FormatInt(n.Rev, 10))
+					w.Header().Set("X-Dat9-Mode", strconv.FormatUint(uint64(n.Mode), 10))
+					w.Header().Set("Content-Length", strconv.Itoa(len(n.Data)))
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+			case http.MethodPost, http.MethodPut, http.MethodPatch:
+				if r.Method != http.MethodPost || !r.URL.Query().Has("create") {
+					boundUploads.Add(1)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, "{\"error\":\"layer is read-only\",\"code\":\"LAYER_READ_ONLY\"}")
+				return
+			}
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	rt, err := buildViewRuntime(MountConfig{
+		MountPoint: t.TempDir(),
+		CacheDir:   t.TempDir(),
+		Server:     server.URL,
+		SyncMode:   "strict",
+		Extensions: []string{"core", "writeback"},
+	}, client.New(server.URL, apiKey), "/", "binding-create-test", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.stop(context.Background()) })
+	f := rt.fs
+	f.Init2(context.Background())
+	if err := f.StartErr(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The server lists a direct binding under its consumer parent as a synthetic directory.
+	f.Ctx.DirCache.Put("/deps", []fs.DirEntryInfo{{Name: "go", IsDir: true, Nlink: 2}})
+	for _, tc := range []struct {
+		name, parent             string
+		synthetic, sourceDeleted bool
+	}{
+		{name: "synthetic listing entry", parent: binding, synthetic: true},
+		{name: "published parent identity", parent: boundParent},
+		{name: "deleted source with live binding", parent: binding, synthetic: true, sourceDeleted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sourceDeleted.Store(tc.sourceDeleted)
+			t.Cleanup(func() { sourceDeleted.Store(false) })
+			parent := gofuse.InHeader{NodeId: lookupForTest(t, f, tc.parent).NodeId}
+			entry, ok := f.inodes.GetEntry(parent.NodeId)
+			if !ok || (tc.synthetic && entry.ResourceID != "") ||
+				(!tc.synthetic && !client.IsPublishedResourceID(entry.ResourceID)) {
+				t.Fatalf("unexpected parent inode identity: %+v", entry)
+			}
+			var rejected gofuse.CreateOut
+			if st := f.Create(nil, &gofuse.CreateIn{InHeader: parent, Flags: flags, Mode: 0o644}, name, &rejected); st != gofuse.Status(syscall.EROFS) {
+				t.Fatalf("nonexclusive Create under binding = %v (fh=%d), want EROFS", st, rejected.Fh)
+			}
+			if rejected.Fh != 0 || rejected.NodeId != 0 || f.HandleCount() != 0 {
+				t.Fatalf("rejected Create published fh=%d, inode=%d, open handles=%d", rejected.Fh, rejected.NodeId, f.HandleCount())
+			}
+			if st := f.Lookup(nil, &parent, name, &gofuse.EntryOut{}); st != gofuse.ENOENT {
+				t.Fatalf("Lookup after rejected Create = %v, want ENOENT", st)
+			}
+			child := tc.parent + "/" + name
+			if _, ok := f.inodes.GetInode(child); ok {
+				t.Fatal("rejected Create installed an inode mapping")
+			}
+			if _, ok := b.Node(child); ok || rt.staging.Pending.HasPending(child) || boundUploads.Load() != 0 {
+				t.Fatal("rejected Create left a remote entry, staged work, or upload")
+			}
+		})
+	}
+	if t.Failed() {
+		return
+	}
+
+	tool := gofuse.InHeader{NodeId: lookupForTest(t, f, boundParent+"/tool").NodeId}
+	if st := f.Open(nil, &gofuse.OpenIn{InHeader: tool, Flags: syscall.O_WRONLY | syscall.O_TRUNC}, &gofuse.OpenOut{}); st != gofuse.Status(syscall.EROFS) {
+		t.Fatalf("write open of published file = %v, want EROFS", st)
+	}
+
+	src := gofuse.InHeader{NodeId: lookupForTest(t, f, "/src").NodeId}
+	var created gofuse.CreateOut
+	if st := f.Create(nil, &gofuse.CreateIn{InHeader: src, Flags: flags, Mode: 0o644}, name, &created); st != gofuse.OK || created.Fh == 0 {
+		t.Fatalf("nonexclusive Create under /src = %v (fh=%d), want writable handle", st, created.Fh)
+	}
+	if _, ok := b.Node("/src/" + name); ok {
+		t.Fatal("ordinary nonexclusive Create landed before writeback")
+	}
+	createdHeader := gofuse.InHeader{NodeId: created.NodeId}
+	data := []byte("ordinary")
+	n, st := f.Write(nil, &gofuse.WriteIn{InHeader: createdHeader, Fh: created.Fh, Size: uint32(len(data))}, data)
+	if st != gofuse.OK || int(n) != len(data) {
+		t.Fatalf("Write ordinary file = (%d, %v)", n, st)
+	}
+	if st := f.Fsync(nil, &gofuse.FsyncIn{InHeader: createdHeader, Fh: created.Fh}); st != gofuse.OK {
+		t.Fatalf("Fsync ordinary file = %v", st)
+	}
+	f.Release(nil, &gofuse.ReleaseIn{InHeader: createdHeader, Fh: created.Fh})
+	if err := rt.writeback.Drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if node, ok := b.Node("/src/" + name); !ok || string(node.Data) != string(data) {
+		t.Fatalf("ordinary file contents = %q, want %q", node.Data, data)
+	}
+}

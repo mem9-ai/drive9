@@ -75,6 +75,12 @@ func (f *FS) refreshBindingCaches(path string, retired []string) {
 	f.events.Emit(fs.Event{Kind: fs.EventInvalidated, Path: path})
 	f.viewMu.Lock()
 	f.viewGen.Add(1)
+	if f.publishedBatch != nil {
+		clear(f.publishedBatch.dirs)
+	}
+	if f.publishedOpens != nil {
+		clear(f.publishedOpens.entries)
+	}
 	if f.Ctx.DirCache != nil {
 		for ancestor := parentDir(path); ; ancestor = parentDir(ancestor) {
 			f.Ctx.DirCache.Invalidate(ancestor)
@@ -84,10 +90,16 @@ func (f *FS) refreshBindingCaches(path string, retired []string) {
 		}
 	}
 	f.viewMu.Unlock()
-	f.inodes.detachBindingPaths(retired)
 	for _, dh := range f.dirs.snapshot() {
-		if bindingContains(path, dh.path) || bindingContains(dh.path, path) {
-			dh.bindingChanged.Store(true)
+		dir, live := f.inodes.GetPath(dh.ino)
+		if !live {
+			continue
+		}
+		if bindingContains(path, dir) {
+			dh.bindingChange.Store(dirBindingRetired)
+		} else if bindingContains(dir, path) && dh.bindingChange.Load() != dirBindingRetired {
+			dh.bindingChange.Store(dirBindingChildrenChanged)
 		}
 	}
+	f.inodes.detachBindingPaths(retired)
 }

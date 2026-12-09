@@ -776,6 +776,35 @@ func applyExtentCapabilityGate(cfg *MountConfig, cl *client.Client, wantExt map[
 	delete(wantExt, "extent")
 }
 
+func registerBindingWorker(cfg MountConfig, server string) (string, error) {
+	if os.Getenv(mountstate.StagingPublishedOpenEnv) != "1" {
+		return "", nil
+	}
+	pid := os.Getpid()
+	creation, err := mountstate.ProcessCreationTime(pid)
+	if err != nil {
+		return "", err
+	}
+	mountPoint, err := filepath.Abs(cfg.MountPoint)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(mountPoint); err == nil {
+		mountPoint = resolved
+	}
+	socket, err := filepath.Abs(mountstate.ControlSocketPath(cfg.MountPoint))
+	if err != nil {
+		return "", err
+	}
+	return mountstate.WriteBindingWorker(mountstate.ProcessState{
+		PID:           pid,
+		CreationTime:  creation,
+		MountPoint:    mountPoint,
+		RemoteRoot:    cfg.RemoteRoot,
+		ControlSocket: socket,
+	}, mountcontrol.BindingRefreshEndpoint(server))
+}
+
 func mountWithConfig(cfg MountConfig) error {
 	if cfg.APIKey != "" && cfg.Token != "" {
 		return fmt.Errorf("fuse: APIKey and Token are mutually exclusive")
@@ -844,10 +873,32 @@ func mountWithConfig(cfg MountConfig) error {
 	})
 	defer perfRecorder.Stop()
 
+	var bindingListenerReady atomic.Bool
+	if cfg.Token == "" && rt.binding.LayerID == "" {
+		record, err := registerBindingWorker(cfg, baseClient.BaseURL())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "drive9: binding worker registration failed: %v (continuing)\n", err)
+		} else if record != "" {
+			defer func() { _ = os.Remove(record) }()
+			if original, err := os.Lstat(record); err == nil {
+				f.publishedOpens = &publishedOpenCache{
+					now: time.Now,
+					registered: func() bool {
+						if !bindingListenerReady.Load() {
+							return false
+						}
+						current, err := os.Lstat(record)
+						return err == nil && current.Mode() == original.Mode() && os.SameFile(original, current)
+					},
+				}
+			}
+		}
+	}
 	ctrl, cerr := startMountViewControlServer(cfg.MountPoint, mv.switcher)
 	if cerr != nil {
 		fmt.Fprintf(os.Stderr, "drive9: mount control server failed: %v (continuing)\n", cerr)
 	} else if ctrl != nil {
+		bindingListenerReady.Store(true)
 		defer ctrl.Close()
 	}
 	if !cfg.SkipProcessState {

@@ -1193,6 +1193,10 @@ func (c *Client) BatchStatWithOptionsCtx(ctx context.Context, paths []string, op
 // (anything the server would reject with HTTP 400, e.g. backslashes or ".."
 // segments) fails the whole call before any request is sent.
 func (c *Client) BatchReadSmallCtx(ctx context.Context, paths []string, maxBytes int64) ([]BatchReadSmallResult, error) {
+	return c.batchReadSmallCtx(ctx, paths, maxBytes, 0)
+}
+
+func (c *Client) batchReadSmallCtx(ctx context.Context, paths []string, maxBytes, maxResponseBytes int64) ([]BatchReadSmallResult, error) {
 	if len(paths) == 0 {
 		return []BatchReadSmallResult{}, nil
 	}
@@ -1220,15 +1224,32 @@ func (c *Client) BatchReadSmallCtx(ctx context.Context, paths []string, maxBytes
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	responseBody := resp.Body
+	defer func() { _ = responseBody.Close() }()
+	if maxResponseBytes > 0 {
+		raw, err := io.ReadAll(io.LimitReader(responseBody, maxResponseBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(raw)) > maxResponseBytes {
+			return nil, fmt.Errorf("batch read-small: response exceeds %d bytes", maxResponseBytes)
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+	}
 	if resp.StatusCode >= 300 {
 		return nil, readError(resp)
 	}
 	var out struct {
 		Results []BatchReadSmallResult `json:"results"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	decoder := json.NewDecoder(resp.Body)
+	if err := decoder.Decode(&out); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
+	}
+	if maxResponseBytes > 0 {
+		if err := requireJSONEOF(decoder); err != nil {
+			return nil, fmt.Errorf("decode: %w", err)
+		}
 	}
 	if len(out.Results) != len(paths) {
 		return nil, fmt.Errorf("batch read-small: got %d results for %d paths", len(out.Results), len(paths))

@@ -18,6 +18,76 @@ import (
 	"time"
 )
 
+func TestPublishedExtentPlanRequiresReadHandle(t *testing.T) {
+	const path = "/deps/go/bin/go"
+	var switched atomic.Bool
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/fs"+path || r.Header.Get("Authorization") != "Bearer C" {
+			t.Errorf("unexpected published read: %s", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		version, token := 1, "C-1"
+		switch r.Header.Get(readContextHeader) {
+		case "new":
+			if switched.Load() {
+				version, token = 2, "C-2"
+			}
+		case "C-1":
+			token = "C-1-reissued"
+		default:
+			t.Errorf("unexpected context %q", r.Header.Get(readContextHeader))
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		plan := ExtentReadPlan{Size: 8, Revision: 7}
+		block := ExtentReadPlanBlock{Length: 4, URL: fmt.Sprintf("http://%s/objects/version-%d", r.Host, version)}
+		switch r.Header.Get("Range") {
+		case "bytes=0-0":
+			block.Length = 1
+		case "bytes=0-":
+			plan.NextOffset = 4
+		case "bytes=4-":
+			block.FileOffset = 4
+		default:
+			t.Errorf("unexpected range %q", r.Header.Get("Range"))
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		plan.Blocks = []ExtentReadPlanBlock{block}
+		w.Header().Set(readContextHeader, token)
+		w.Header().Set("X-Dat9-Resource-ID", fmt.Sprintf("bound_%d", version))
+		w.Header().Set("X-Dat9-Content-Layout", "extent")
+		w.WriteHeader(http.StatusPartialContent)
+		_ = json.NewEncoder(w).Encode(plan)
+	}))
+	defer s.Close()
+
+	ctx := context.Background()
+	c := New(s.URL, "C")
+	page, err := c.GetExtentReadPlan(ctx, path, 0, -1)
+	if page != nil || !errors.Is(err, ErrReadContext) {
+		t.Fatalf("published plan without handle = %+v, %v", page, err)
+	}
+	read, err := c.OpenPublishedRead(ctx, path, "bound_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := read.GetExtentReadPlan(ctx, 0, -1)
+	if err != nil || first == nil || first.NextOffset != 4 || len(first.Blocks) != 1 || !strings.HasSuffix(first.Blocks[0].URL, "/version-1") {
+		t.Fatalf("first page = %+v, %v", first, err)
+	}
+	switched.Store(true)
+	next, err := read.GetExtentReadPlan(ctx, first.NextOffset, -1)
+	if err != nil || next == nil || next.NextOffset != 0 || len(next.Blocks) != 1 || !strings.HasSuffix(next.Blocks[0].URL, "/version-1") {
+		t.Fatalf("continuation after switch = %+v, %v", next, err)
+	}
+	page, err = c.GetExtentReadPlan(ctx, path, first.NextOffset, -1)
+	if page != nil || !errors.Is(err, ErrReadContext) {
+		t.Fatalf("published continuation without handle = %+v, %v", page, err)
+	}
+}
+
 func TestPublishedExtentStreamAndDownloadKeepSelection(t *testing.T) {
 	const path = "/deps/go/bin/go"
 	versions := map[int32]string{1: "aaaabbbbcccc", 2: "DDDDEEEEFFFF"}

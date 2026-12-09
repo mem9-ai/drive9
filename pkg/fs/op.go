@@ -51,11 +51,12 @@ func (k Kind) String() string {
 // Attr is the unified node-attribute vocabulary the facade and every
 // handler exchange.
 type Attr struct {
-	Kind  Kind      // node classification
-	Mode  uint32    // permission bits
-	Size  int64     // file size in bytes
-	Rev   int64     // server revision token (compare-and-set identity); 0 = unknown
-	Mtime time.Time // modification time
+	Kind    Kind      // node classification
+	Mode    uint32    // permission bits
+	HasMode bool      // Mode is known, including an explicit zero
+	Size    int64     // file size in bytes
+	Rev     int64     // server revision token (compare-and-set identity); 0 = unknown
+	Mtime   time.Time // modification time
 
 	// Identity/ownership. Nlink/Rdev ride server stats when the backend
 	// reports them (zero = unknown); Uid/Gid apply only when HasOwner is
@@ -237,6 +238,20 @@ func (k OpKind) String() string {
 	return fmt.Sprintf("op(%d)", uint32(k))
 }
 
+// PathAttr carries an attribute hint for an exact path through routing.
+type PathAttr struct {
+	Path string
+	Attr Attr
+}
+
+// ListSnapshot supplies a verified remote listing only when the terminal needs it.
+type ListSnapshot struct {
+	Path         string
+	Load         func(context.Context) []Entry
+	Used         bool
+	PositiveOnly bool // confirmed prefix is eligible for batch reads, never a complete listing
+}
+
 // Op is the operation value that travels the namespace chain: one struct
 // covers every OpKind, with fields repurposed per kind.
 type Op struct {
@@ -264,6 +279,10 @@ type Op struct {
 	// When false (e.g. a transient StatLocal 503), writeback retries the extent
 	// claim instead of silently opening an extent file as classic.
 	ExtentClassicConfirmed bool
+	// ListSnapshot supplies remote rows while leaving the listing overlays in the chain.
+	ListSnapshot *ListSnapshot
+	// PublishedAttr is a remote-only hint; overlays run before Core can consume it.
+	PublishedAttr *PathAttr
 
 	// Kind-dependent payloads: which fields apply depends on OpKind.
 	Offset int64  // read/write/fallocate start offset
@@ -312,17 +331,18 @@ type Result struct {
 	// AttrAuthoritative reports that Attr came from a fresh remote stat/HEAD
 	// rather than a cached directory listing row.
 	AttrAuthoritative bool
-	Entries           []Entry // OpList reply
-	Data      []byte    // OpRead / OpReadlink reply
-	Handle    Handle    // OpCreate claim: head of the handle decorator chain
-	NodeId    uint64    // engine-assigned kernel inode, when the terminal owns identity (bridge mode); 0 = caller allocates
-	Rev       int64     // post-commit revision (OpCreate / OpWrite replies)
-	Fh        uint64    // driver-side handle id
-	OpenFlags uint32    // normalized open flags of the claimed handle
-	Written   uint32    // byte count for OpWrite / OpCopyFileRange
-	Offset    int64     // OpLseek result offset
-	Lock      *FileLock // OpGetLk reply
-	Stat      *FsStat   // OpStatFs reply
+	OverlayClaimed    bool      // OpLookup/OpGetAttr, including an authoritative local ENOENT
+	Entries           []Entry   // OpList reply
+	Data              []byte    // OpRead / OpReadlink reply
+	Handle            Handle    // OpCreate claim: head of the handle decorator chain
+	NodeId            uint64    // engine-assigned kernel inode, when the terminal owns identity (bridge mode); 0 = caller allocates
+	Rev               int64     // post-commit revision (OpCreate / OpWrite replies)
+	Fh                uint64    // driver-side handle id
+	OpenFlags         uint32    // normalized open flags of the claimed handle
+	Written           uint32    // byte count for OpWrite / OpCopyFileRange
+	Offset            int64     // OpLseek result offset
+	Lock              *FileLock // OpGetLk reply
+	Stat              *FsStat   // OpStatFs reply
 }
 
 // WriteOptions parameterizes Filesystem.Write.

@@ -67,37 +67,68 @@ func (s *mountViewSwitch) currentRuntime() *mountRuntime {
 	return s.current
 }
 
-func (s *mountViewSwitch) refreshLayerBinding(ctx context.Context, req mountcontrol.BindingRefreshRequest) (err error) {
-	path, err := viewprotocol.CanonicalizeViewPath(req.Path)
-	if err != nil || path == "/" || req.TenantID == "" {
-		return errors.New("invalid binding refresh request")
+func (s *mountViewSwitch) bindingRefreshPath(scope mountcontrol.BindingRefreshScope) (string, bool) {
+	if s.cfg.Token != "" || scope.Endpoint != mountcontrol.BindingRefreshEndpoint(s.baseClient.BaseURL()) {
+		return "", false
 	}
-	local, inside := mountpath.ToLocal(s.remoteRoot, path)
-	if !inside {
-		if !viewprotocol.PathWithinBaseRoot(path, s.remoteRoot) {
-			return nil
-		}
-		local = "/"
+	path, err := viewprotocol.CanonicalizeViewPath(scope.Path)
+	if err != nil || path == "/" || path != scope.Path {
+		return "", false
+	}
+	if local, inside := mountpath.ToLocal(s.remoteRoot, path); inside {
+		return local, true
+	}
+	if viewprotocol.PathWithinBaseRoot(path, s.remoteRoot) {
+		return "/", true
+	}
+	return "", false
+}
+
+func (s *mountViewSwitch) bindingRefreshTenant(ctx context.Context, scope mountcontrol.BindingRefreshScope) (string, error) {
+	if _, ok := s.bindingRefreshPath(scope); !ok {
+		return "", nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.current.binding.LayerID != "" {
+		return "", nil
+	}
+	return s.baseClient.GetMigrationTenantID(ctx)
+}
+
+func (s *mountViewSwitch) refreshLayerBinding(ctx context.Context, req mountcontrol.BindingRefreshRequest) (err error) {
+	local, ok := s.bindingRefreshPath(req.BindingRefreshScope)
+	if !ok || req.TenantID == "" {
+		return errors.New("invalid binding refresh scope")
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.current.binding.LayerID != "" || s.cfg.Token != "" {
-		return nil
+	if s.current.binding.LayerID != "" {
+		return errors.New("mount view changed during binding refresh")
 	}
 	tenantID, err := s.baseClient.GetMigrationTenantID(ctx)
-	if err != nil || tenantID != req.TenantID {
+	if err != nil {
 		return err
 	}
+	if tenantID != req.TenantID {
+		return errors.New("mount filesystem changed during binding refresh")
+	}
+	f := s.current.fs
+	resumePublished := f.blockPublishedOpens()
 	pause, err := s.adapter.admission.pause()
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, pause.resume()) }()
+	defer func() {
+		err = errors.Join(err, pause.resume())
+		if err == nil && resumePublished {
+			f.resumePublishedOpens()
+		}
+	}()
 	if err := pause.wait(ctx); err != nil {
 		return err
 	}
-	f := s.current.fs
 	plan, paths := f.prepareBindingRefresh(local)
 	if err := plan.invalidate(ctx, s.notifier); err != nil {
 		return err

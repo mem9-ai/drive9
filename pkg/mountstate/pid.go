@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -84,18 +85,12 @@ func controlSocketPathForCanonical(canonical string) string {
 // ListControlSockets discovers sockets in the current user's private mount state directory.
 func ListControlSockets() ([]string, error) {
 	dir := stateDir()
-	info, err := os.Lstat(dir)
+	err := checkControlSocketDir(dir)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
-	}
-	if err := checkStateDirInfo(dir, info); err != nil {
-		return nil, err
-	}
-	if _, ok := stateDirOwnerUID(info); ok && info.Mode().Perm() != 0o700 {
-		return nil, fmt.Errorf("mount state directory %s must have mode 0700", dir)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -109,6 +104,38 @@ func ListControlSockets() ([]string, error) {
 		}
 	}
 	return sockets, nil
+}
+
+// CheckRegisteredControlSocket validates a socket from a mount process record.
+func CheckRegisteredControlSocket(socket string) error {
+	if !filepath.IsAbs(socket) {
+		return fmt.Errorf("control socket path is not absolute")
+	}
+	if err := checkControlSocketDir(filepath.Dir(socket)); err != nil {
+		return err
+	}
+	info, err := os.Lstat(socket)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("registered control path is not a socket")
+	}
+	return nil
+}
+
+func checkControlSocketDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if err := checkStateDirInfo(dir, info); err != nil {
+		return err
+	}
+	if _, ok := stateDirOwnerUID(info); ok && info.Mode().Perm() != 0o700 {
+		return fmt.Errorf("mount state directory %s must have mode 0700", dir)
+	}
+	return nil
 }
 
 // ControlSocketPathCandidates is the write path plus, only if that socket is
@@ -454,6 +481,69 @@ func ReadPID(mountPoint string) (int, string, error) {
 		return 0, path, err
 	}
 	return state.PID, path, nil
+}
+
+// LiveMountProcess is a trusted registration with its observed worker identity.
+type LiveMountProcess struct {
+	ProcessState
+	WorkerProcessID int
+	WorkerStarted   uint64
+	BindingEndpoint string
+}
+
+// WorkerStillLive checks the PID incarnation observed when the registration was read.
+func (s LiveMountProcess) WorkerStillLive() bool {
+	now, ok := liveMountProcessStart(s.WorkerProcessID)
+	return ok && now == s.WorkerStarted
+}
+
+func liveMountProcessStart(pid int) (uint64, bool) {
+	started, err := ProcessCreationTime(pid)
+	// A successful /proc read can yield a zero start tick on Linux.
+	return started, err == nil && (started != 0 || runtime.GOOS == "linux")
+}
+
+// ListLiveMountProcessStates returns trusted registrations with a live worker.
+func ListLiveMountProcessStates() ([]LiveMountProcess, error) {
+	dir := os.TempDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var states []LiveMountProcess
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "drive9-mount-") || !strings.HasSuffix(name, ".pid") {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		data, err := readTrustedFile(path)
+		if err != nil {
+			continue
+		}
+		state, _, err := parseProcessState(data, path)
+		if err != nil || !filepath.IsAbs(state.MountPoint) {
+			continue
+		}
+		creation, ok := liveMountProcessStart(state.PID)
+		if !ok || (state.CreationTime != 0 && state.CreationTime != creation) {
+			continue
+		}
+		live := LiveMountProcess{ProcessState: state, WorkerProcessID: state.PID, WorkerStarted: creation}
+		if state.Role == RoleSupervisor {
+			if state.WorkerPID <= 0 {
+				continue
+			}
+			worker, ok := liveMountProcessStart(state.WorkerPID)
+			if !ok {
+				continue
+			}
+			live.WorkerProcessID = state.WorkerPID
+			live.WorkerStarted = worker
+		}
+		states = append(states, live)
+	}
+	return states, nil
 }
 
 func ReadProcessState(mountPoint string) (ProcessState, string, error) {
