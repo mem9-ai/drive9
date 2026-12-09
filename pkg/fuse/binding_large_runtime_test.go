@@ -50,6 +50,7 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 		revision      = 5
 		contextHeader = "X-Drive9-Read-Context"
 		selected      = "selected-runtime-l1"
+		missing       = "not-in-confirmed-prefix.go"
 	)
 	cursors := []string{"", "d9pub/opaque+page=2", "d9pub/opaque?next=3", "d9pub/opaque%page/4"}
 	prefixCount, requestedPages := fileCount, len(cursors)
@@ -168,6 +169,8 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 				return
 			}
 			writeJSON(map[string]any{"results": items})
+		case partial && r.Method == http.MethodHead && r.URL.Path == listURL+"/"+missing:
+			http.NotFound(w, r)
 		case partial && strings.HasPrefix(r.URL.Path, listURL+"/"):
 			index := slices.Index(paths, strings.TrimPrefix(r.URL.Path, "/v1/fs"))
 			if index < prefixCount || (r.Method != http.MethodHead && r.Method != http.MethodGet) {
@@ -341,6 +344,12 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 		if kind == fs.LookupNegative || kind == fs.LookupCompleteMiss || kind == fs.LookupSessionMiss {
 			t.Fatalf("unknown suffix became a cached miss during partial listing: %v", kind)
 		}
+		var absent gofuse.EntryOut
+		if st := callbacks.Lookup(nil, &dirHeader, missing, &absent); st != gofuse.ENOENT {
+			t.Fatalf("LOOKUP of an unknown name after a partial listing = %v, want server ENOENT", st)
+		}
+		want = append(want, "HEAD "+listURL+"/"+missing)
+		expectRequests(want)
 		prefixRead := make(chan error, 1)
 		go func() { prefixRead <- read(0) }()
 		select {

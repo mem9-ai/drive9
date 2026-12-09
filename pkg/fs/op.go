@@ -238,10 +238,11 @@ func (k OpKind) String() string {
 	return fmt.Sprintf("op(%d)", uint32(k))
 }
 
-// PathAttr carries an attribute hint for an exact path through routing.
+// PathAttr carries metadata or verified absence for an exact path through routing.
 type PathAttr struct {
-	Path string
-	Attr Attr
+	Path    string
+	Attr    Attr
+	Missing bool
 }
 
 // ListSnapshot supplies a verified remote listing only when the terminal needs it.
