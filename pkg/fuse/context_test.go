@@ -57,21 +57,30 @@ func TestOpenInterruptReply(t *testing.T) {
 		kind      fs.OpKind
 		flags     uint32
 		interrupt bool
+		nilCancel bool
 		err       error
 		want      gofuse.Status
 	}{
-		{"read-only open", fs.OpCreate, syscall.O_RDONLY, true, context.Canceled, gofuse.EINTR},
-		{"ancestor check", fs.OpGetAttr, syscall.O_RDONLY, true, context.Canceled, gofuse.EINTR},
-		{"ordinary EAGAIN", fs.OpCreate, syscall.O_RDONLY, false, syscall.EAGAIN, gofuse.EAGAIN},
-		{"permission failure", fs.OpCreate, syscall.O_RDONLY, true, syscall.EACCES, gofuse.EACCES},
-		{"writable open", fs.OpCreate, syscall.O_RDWR, true, context.Canceled, gofuse.EAGAIN},
-		{"truncating open", fs.OpCreate, syscall.O_RDONLY | syscall.O_TRUNC, true, context.Canceled, gofuse.EAGAIN},
+		{"read-only open", fs.OpCreate, syscall.O_RDONLY, true, false, context.Canceled, gofuse.EINTR},
+		{"read-only open with close-on-exec", fs.OpCreate, syscall.O_RDONLY | syscall.O_CLOEXEC, true, false, context.Canceled, gofuse.EINTR},
+		{"wrapped EAGAIN", fs.OpCreate, syscall.O_RDONLY, true, false, fs.StatusErrorOf(gofuse.EAGAIN), gofuse.EINTR},
+		{"ancestor check", fs.OpGetAttr, syscall.O_RDONLY, true, false, context.Canceled, gofuse.EINTR},
+		{"ordinary EAGAIN", fs.OpCreate, syscall.O_RDONLY, false, false, syscall.EAGAIN, gofuse.EAGAIN},
+		{"nil cancel channel", fs.OpCreate, syscall.O_RDONLY, false, true, syscall.EAGAIN, gofuse.EAGAIN},
+		{"permission failure", fs.OpCreate, syscall.O_RDONLY, true, false, syscall.EACCES, gofuse.EACCES},
+		{"read-write open", fs.OpCreate, syscall.O_RDWR, true, false, context.Canceled, gofuse.EAGAIN},
+		{"write-only open", fs.OpCreate, syscall.O_WRONLY, true, false, context.Canceled, gofuse.EAGAIN},
+		{"creating open", fs.OpCreate, syscall.O_RDONLY | syscall.O_CREAT, true, false, context.Canceled, gofuse.EAGAIN},
+		{"truncating open", fs.OpCreate, syscall.O_RDONLY | syscall.O_TRUNC, true, false, context.Canceled, gofuse.EAGAIN},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			core := newMemCore()
 			core.paths["/d"] = &memEntry{isDir: true, mode: 0o755}
 			core.paths["/d/f"] = &memEntry{mode: 0o644}
-			interrupt := make(chan struct{})
+			var interrupt chan struct{}
+			if !tc.nilCancel {
+				interrupt = make(chan struct{})
+			}
 			f := newTestFS(t, core, fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
 				if op.Kind != tc.kind {
 					return next(ctx, op)
