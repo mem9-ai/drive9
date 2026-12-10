@@ -46,7 +46,7 @@ func TestPortLookupServesFreshListingRow(t *testing.T) {
 	dc.EndRequest(req)
 
 	ctx := context.Background()
-	if _, err := c.statOp(ctx, "/d/f", true); err != nil {
+	if _, err := c.statOp(ctx, "/d/f", true, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := headCount(b, "/d/f"); got != 0 {
@@ -64,14 +64,14 @@ func TestPortLookupStatObservesForNextLookup(t *testing.T) {
 	c.Attach(dircache.NewNamespaceCache(10*time.Second, time.Second, 1000))
 
 	ctx := context.Background()
-	if _, err := c.statOp(ctx, "/d/f", true); err != nil {
+	if _, err := c.statOp(ctx, "/d/f", true, false); err != nil {
 		t.Fatal(err)
 	}
 	first := headCount(b, "/d/f")
 	if first != 1 {
 		t.Fatalf("first lookup HEADs = %d, want 1", first)
 	}
-	if _, err := c.statOp(ctx, "/d/f", true); err != nil {
+	if _, err := c.statOp(ctx, "/d/f", true, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := headCount(b, "/d/f"); got != first {
@@ -91,7 +91,7 @@ func TestPortGetAttrRevalidatesObservedRow(t *testing.T) {
 	c.Attach(dc)
 	dc.ObserveRemote("/d", fs.DirEntryInfo{Name: "f", Size: 1, Rev: 1, Mode: 0o644, HasMode: true})
 
-	if _, err := c.statOp(context.Background(), "/d/f", false); err != nil {
+	if _, err := c.statOp(context.Background(), "/d/f", false, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := headCount(b, "/d/f"); got != 1 {
@@ -110,7 +110,7 @@ func TestPortStormListingInstalls(t *testing.T) {
 
 	ctx := context.Background()
 	for i := 0; i < 5; i++ {
-		_, _ = c.statOp(ctx, fmt.Sprintf("/d/new-%d", i), true)
+		_, _ = c.statOp(ctx, fmt.Sprintf("/d/new-%d", i), true, false)
 	}
 	if got := b.Requests()["GET /v1/fs/d"]; got != 1 {
 		t.Fatalf("parent LISTs = %d, want 1", got)

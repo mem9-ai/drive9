@@ -1771,22 +1771,18 @@ func (f *FS) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string
 	}
 	var res fs.Result
 	var err error
+	var checkedBinding, retriedBinding bool
 	negTTL := f.negEntryTTL
 	deadline := time.Now().Add(namespaceViewQuietWait)
 	for attempt := 0; ; attempt++ {
-		gen := f.viewGen.Load()
 		op := fs.Op{Kind: fs.OpLookup, Path: child, Ino: header.NodeId, Kernel: header, Caller: fs.CallerFrom(*header)}
-		epoch := f.epoch.Epoch(child)
-		var parentEpoch uint64
-		if f.publishedBatch != nil && cache != nil {
-			op.PublishedAttr, parentEpoch = f.publishedPathAttr(child, 0)
-		}
-		res, err = f.dispatchErr(ctx, &op)
+		var evidence pathAttrEvidence
+		res, evidence, err = f.dispatchPathAttr(ctx, &op, cache != nil, &checkedBinding)
 		if cache != nil {
 			f.viewMu.Lock()
 		}
-		if gen == f.viewGen.Load() && (!routed || f.epoch.Epoch(child) == epoch) &&
-			f.publishedMissCurrent(op.PublishedAttr, parentEpoch) {
+		if evidence.currentLocked(f, &op, routed) {
+			evidence.rememberLocked(f.publishedBatch)
 			if op.PublishedAttr != nil && op.PublishedAttr.Missing {
 				// Recheck the binding and overlay on the next kernel lookup.
 				negTTL = 0
@@ -1805,12 +1801,13 @@ func (f *FS) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string
 		// A stale reply is retried regardless of its status: a delayed 404
 		// from the replaced view must not be cached as a negative entry
 		// while the new view has the file.
-		if attempt >= 120 || (attempt >= statViewRetries && time.Now().After(deadline)) {
+		if (evidence.stale && retriedBinding) || attempt >= 120 || (attempt >= statViewRetries && time.Now().After(deadline)) {
 			// The reply kept describing a replaced view: EAGAIN so the
 			// caller retries instead of caching pre-reset identity.
 			f.recordHandleOp(fs.OpLookup, start, nil, 0)
 			return gofuse.EAGAIN
 		}
+		retriedBinding = retriedBinding || (evidence.stale && checkedBinding)
 		time.Sleep(2 * time.Millisecond)
 	}
 	f.recordHandleOp(fs.OpLookup, start, err, 0)
@@ -1878,21 +1875,18 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	defer cf()
 	var res fs.Result
 	var st gofuse.Status
+	var checkedBinding, retriedBinding bool
 	deadline := time.Now().Add(namespaceViewQuietWait)
 	for attempt := 0; ; attempt++ {
-		gen := f.viewGen.Load()
 		op := fs.Op{Kind: fs.OpGetAttr, Path: path, Ino: input.NodeId, Fh: input.Fh(), Kernel: input, Caller: fs.CallerFrom(input.InHeader)}
-		epoch := f.epoch.Epoch(path)
-		var parentEpoch uint64
-		if f.publishedBatch != nil && cachePathAttrs {
-			op.PublishedAttr, parentEpoch = f.publishedPathAttr(path, input.NodeId)
-		}
-		res, st = f.dispatch(ctx, &op)
+		start := time.Now()
+		result, evidence, err := f.dispatchPathAttr(ctx, &op, cachePathAttrs, &checkedBinding)
+		res, st = result, fs.StatusOf(err)
+		f.recordFuseOp(fs.OpGetAttr.String(), st, time.Since(start), 0)
 		if cachePathAttrs {
 			f.viewMu.Lock()
 		}
-		if gen == f.viewGen.Load() && (!routed || f.epoch.Epoch(path) == epoch) &&
-			f.publishedMissCurrent(op.PublishedAttr, parentEpoch) {
+		if evidence.currentLocked(f, &op, routed) {
 			// This attempt dispatched against the CURRENT view: its
 			// result OR error (ENOENT/EACCES) is the answer.
 			var retired []string
@@ -1902,11 +1896,14 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 					f.notifyOverlayAliases(retired)
 				}()
 			}
-			if routed && cachePathAttrs {
-				if mapped, ok := f.inodes.GetInode(path); !ok || mapped != input.NodeId {
-					return gofuse.Status(syscall.ESTALE)
+			if cachePathAttrs {
+				if routed || (op.PublishedAttr != nil && op.PublishedAttr.Missing) {
+					if mapped, ok := f.inodes.GetInode(path); !ok || mapped != input.NodeId {
+						return gofuse.Status(syscall.ESTALE)
+					}
 				}
-				if res.OverlayClaimed {
+				evidence.rememberLocked(f.publishedBatch)
+				if routed && res.OverlayClaimed {
 					retired = f.noteOverlayClaimLocked(path)
 					if len(retired) != 0 {
 						return gofuse.Status(syscall.ESTALE)
@@ -1920,9 +1917,10 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 		}
 		// A stale reply is retried regardless of its status: a delayed 404
 		// from the replaced view must not hide the new view's file.
-		if attempt >= 120 || (attempt >= statViewRetries && time.Now().After(deadline)) {
+		if (evidence.stale && retriedBinding) || attempt >= 120 || (attempt >= statViewRetries && time.Now().After(deadline)) {
 			return gofuse.EAGAIN
 		}
+		retriedBinding = retriedBinding || (evidence.stale && checkedBinding)
 		time.Sleep(2 * time.Millisecond)
 	}
 	if st != gofuse.OK {

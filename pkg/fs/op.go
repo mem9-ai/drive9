@@ -293,6 +293,8 @@ type Op struct {
 	ListSnapshot *ListSnapshot
 	// PublishedAttr is a remote-only hint; overlays run before Core can consume it.
 	PublishedAttr *PathAttr
+	// WantPublishedPathMiss lets the facade verify a remote HEAD miss.
+	WantPublishedPathMiss bool
 
 	// Kind-dependent payloads: which fields apply depends on OpKind.
 	Offset int64  // read/write/fallocate start offset
@@ -336,6 +338,13 @@ type Op struct {
 	Lock    FileLock // OpGetLk / OpSetLk / OpSetLkw payload
 }
 
+// PublishedPathMiss is the proof from a remote HEAD at the full remote Path.
+type PublishedPathMiss struct {
+	Path        string
+	LayerID     string
+	BindingETag string
+}
+
 // Result is the operation reply; which fields are meaningful depends on
 // the OpKind.
 type Result struct {
@@ -355,6 +364,9 @@ type Result struct {
 	Offset            int64     // OpLseek result offset
 	Lock              *FileLock // OpGetLk reply
 	Stat              *FsStat   // OpStatFs reply
+
+	PublishedPathMiss *PublishedPathMiss // OpLookup/OpGetAttr with ErrNotFound
+	UsedPublishedMiss bool               // Terminal consumed the exact-path negative hint.
 }
 
 // WriteOptions parameterizes Filesystem.Write.

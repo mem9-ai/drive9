@@ -35,7 +35,8 @@ type publishedSmallBatch struct {
 	flight  singleflight.Group
 	dirs    map[string]*publishedDir
 
-	planBytes int64 // bounded handle-local plan storage, protected by FS.viewMu
+	headMisses publishedHeadMisses
+	planBytes  int64 // bounded handle-local plan storage, protected by FS.viewMu
 }
 
 type publishedDir struct {
@@ -223,7 +224,7 @@ func (r *publishedDirRequest) publish(ctx context.Context, raw *publishedDir, vi
 	}
 	d := b.dirs[path]
 	current := d != nil && d.gen == r.gen && d.epoch == r.epoch
-	if current && d.binding != raw.binding {
+	if !b.headMisses.confirm(raw.binding, r.gen) || (current && d.binding != raw.binding) {
 		f.invalidatePublishedBatchLocked()
 		return nil, false
 	}
@@ -250,6 +251,7 @@ func (r *publishedDirRequest) publish(ctx context.Context, raw *publishedDir, vi
 		for _, dir := range b.dirs {
 			total += dir.cost
 		}
+		b.headMisses.trim(publishedDirectoryMemoBudget - total)
 		for name, dir := range b.dirs {
 			if total <= publishedDirectoryMemoBudget {
 				break
@@ -368,6 +370,7 @@ func (f *FS) fetchPublishedSmallOpen(ctx context.Context, path string, entry *In
 func (f *FS) invalidatePublishedBatchLocked() {
 	b := f.publishedBatch
 	clear(b.dirs)
+	b.headMisses = publishedHeadMisses{}
 	clear(f.publishedOpens.entries)
 	f.viewGen.Add(1)
 	root, ok := mountpath.ToLocal(f.rootTag, b.root)

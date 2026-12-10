@@ -319,7 +319,7 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 	}
 	if hint := op.PublishedAttr; hint != nil && hint.Path == op.Path && (op.Kind == fs.OpLookup || op.Kind == fs.OpGetAttr) {
 		if hint.Missing {
-			return fs.Result{}, fs.ErrNotFound
+			return fs.Result{UsedPublishedMiss: true}, fs.ErrNotFound
 		}
 		attr := hint.Attr
 		return fs.Result{Attr: &attr}, nil
@@ -330,9 +330,9 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 		// GetAttr never did (the attr reply feeds size/revision decisions).
 		// Keep that split: lookups may answer from listing observations,
 		// stats revalidate unless this mount itself wrote the row.
-		return c.statOp(ctx, op.Path, true)
+		return c.statOp(ctx, op.Path, true, op.WantPublishedPathMiss)
 	case fs.OpGetAttr:
-		return c.statOp(ctx, op.Path, false)
+		return c.statOp(ctx, op.Path, false, op.WantPublishedPathMiss)
 	case fs.OpList:
 		if snapshot := op.ListSnapshot; snapshot != nil && snapshot.Path == op.Path {
 			if entries := snapshot.Load(ctx); entries != nil {
@@ -896,7 +896,7 @@ func (c *Core) retargetSyncHandles(oldPath, newPath string) {
 // statOp serves OpLookup / OpGetAttr: the namespace cache first (positive
 // and negative rows), then a remote stat with transient-retry absorption,
 // with the legacy parent-listing fallback as the last resort.
-func (c *Core) statOp(ctx context.Context, path string, allowListing bool) (fs.Result, error) {
+func (c *Core) statOp(ctx context.Context, path string, allowListing, wantPublishedPathMiss bool) (fs.Result, error) {
 	if path == "/" && c.exclusive {
 		if attr, ok := c.cachedRootAttr(); ok {
 			return fs.Result{Attr: attr}, nil
@@ -943,6 +943,16 @@ func (c *Core) statOp(ctx context.Context, path string, allowListing bool) (fs.R
 				return fs.Result{}, fs.ErrNotFound
 			}
 			defer c.viewMu.RUnlock()
+			if wantPublishedPathMiss {
+				var status *client.StatusError
+				if errors.As(err, &status) && status.PublishedPathMiss != nil {
+					miss := status.PublishedPathMiss
+					// FUSE checks the binding before admitting the miss.
+					return fs.Result{PublishedPathMiss: &fs.PublishedPathMiss{
+						Path: c.remotePath(path), LayerID: miss.LayerID, BindingETag: miss.BindingETag,
+					}}, fs.ErrNotFound
+				}
+			}
 			if rec, ok := c.dirCache.(interface {
 				RecordRemoteNotFound(parent, name string) bool
 			}); ok {
@@ -1284,7 +1294,7 @@ func dirEntryInfoFromAttr(name string, attr *fs.Attr) fs.DirEntryInfo {
 // uploader ("missing base revision for overwrite"). The row is still the
 // read-your-writes answer, so keep it unless a revision is required.
 func (c *Core) statForWrite(ctx context.Context, path string) (fs.Result, error) {
-	res, err := c.statOp(ctx, path, false)
+	res, err := c.statOp(ctx, path, false, false)
 	if err != nil || res.Attr == nil || res.Attr.Rev > 0 {
 		return res, err
 	}
@@ -1531,7 +1541,7 @@ func (c *Core) setAttrOp(ctx context.Context, op *fs.Op) (fs.Result, error) {
 		// on return so subsequent exclusive root stats observe the updated mode.
 		defer c.clearRootAttr()
 	}
-	probe, statErr := c.statOp(ctx, op.Path, false)
+	probe, statErr := c.statOp(ctx, op.Path, false, false)
 	if statErr != nil {
 		return fs.Result{}, statErr
 	}
@@ -1672,7 +1682,7 @@ func (c *Core) mknodRegular(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	// The existence probe goes through statOp so this mount's own negative
 	// rows answer first: a recreate right after this mount deleted the name
 	// must not race backend replica lag on the stale remote stat.
-	_, statErr := c.statOp(ctx, op.Path, false)
+	_, statErr := c.statOp(ctx, op.Path, false, false)
 	if statErr == nil {
 		return fs.Result{}, syscall.EEXIST
 	} else if !fs.IsNotFound(statErr) {
