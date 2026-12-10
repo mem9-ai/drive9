@@ -210,6 +210,21 @@ type Writeback struct {
 	survivorOf func(path string) (string, bool)
 	// inodes is the facade's identity table (alias-truncate sync; optional).
 	inodes fs.InodeTable
+	// namespace is the facade's directory-listing cache (attached via
+	// SetNamespaceCache); used to recognize session-created directories for
+	// local O_CREAT|O_EXCL deferral.
+	namespace fs.DirListingCache
+	// classicObsMu guards classicEpochFn and classicLandedObserver, which notify
+	// the extent plane when a non-extent (classic) commit lands at an observation
+	// epoch captured before the upload RPC so delayed callbacks are fenced
+	// against intervening invalidations.
+	classicObsMu          sync.RWMutex
+	classicEpochFn        func() uint64
+	classicLandedObserver func(path string, rev int64, resourceID string, epoch uint64)
+	// promotedMu/promotedAt tracks paths recently promoted to extent layout so
+	// an open racing between extent.Do and writeback.Do still re-checks extent.
+	promotedMu sync.Mutex
+	promotedAt map[string]time.Time
 	// budget is the process-wide memory budget the per-handle write buffers
 	// charge (nil disables the charge).
 	budget *membudget.Budget
@@ -828,6 +843,7 @@ func New(opts Options) (*Writeback, error) {
 			if w.queue != nil {
 				gens.TerminalFailureSeq = w.queue.PathTerminalFailureSeq(path)
 			}
+			gens.ClassicEpoch = w.currentClassicEpoch()
 			return gens
 		}
 		up.ResolveConflict = func(path string, meta *staging.WriteBackMeta, data []byte, conflictedBase int64) (int64, bool) {
@@ -905,6 +921,9 @@ func New(opts Options) (*Writeback, error) {
 				if current, data, ok := w.wbCache.GetMetaAndView(meta.Path); ok && current.Generation == meta.Generation && int64(len(data)) == meta.Size {
 					w.commitSeeder(meta.Path, data, committedRev)
 				}
+			}
+			if committedRev > 0 {
+				w.observeClassicLanded(meta.Path, committedRev, "", gens.ClassicEpoch)
 			}
 			if opts.Events != nil {
 				// a local commit settle updates
@@ -1014,6 +1033,12 @@ func New(opts Options) (*Writeback, error) {
 					w.commitSeeder(entry.Path, data, committedRev)
 				}
 			}
+			if entry.ExtentCommitted {
+				w.notePromoted(entry.Path)
+			}
+			if !entry.ExtentCommitted && committedRev > 0 {
+				w.observeClassicLanded(entry.Path, committedRev, entry.LandedResourceID, entry.ClassicObsEpoch)
+			}
 			if opts.Events != nil {
 				// a local async commit completion is not an external
 				// change — no kernel notify, no listing invalidation.
@@ -1021,6 +1046,7 @@ func New(opts Options) (*Writeback, error) {
 			}
 		}
 		q.PathLock = w.pathLocks.lock
+		q.ClassicEpoch = w.currentClassicEpoch
 		q.testGate = w.notifyTestGate
 		w.queue = q
 		if opts.LazyStaging {
@@ -1096,6 +1122,86 @@ func (w *Writeback) commitSeedAllowed(size int64) bool {
 // extension's SeedPending).
 func (w *Writeback) SetPendingSeeder(fn func(path string, data []byte)) {
 	w.pendingSeeder = fn
+}
+
+// SetNamespaceCache wires the facade-owned directory-listing cache.
+func (w *Writeback) SetNamespaceCache(nc fs.DirListingCache) {
+	w.namespace = nc
+}
+
+// SetClassicLandedObserver wires an epoch-fenced callback invoked after a
+// classic (non-extent) upload lands with a positive revision. epochFn is
+// sampled before each upload RPC and passed to fn on landing so intervening
+// invalidations reject delayed layout observations.
+func (w *Writeback) SetClassicLandedObserver(epochFn func() uint64, fn func(path string, rev int64, resourceID string, epoch uint64)) {
+	w.classicObsMu.Lock()
+	w.classicEpochFn = epochFn
+	w.classicLandedObserver = fn
+	w.classicObsMu.Unlock()
+}
+
+func (w *Writeback) currentClassicEpoch() uint64 {
+	if w == nil {
+		return 0
+	}
+	w.classicObsMu.RLock()
+	fn := w.classicEpochFn
+	w.classicObsMu.RUnlock()
+	if fn == nil {
+		return 0
+	}
+	return fn()
+}
+
+func (w *Writeback) observeClassicLanded(path string, rev int64, resourceID string, epoch uint64) {
+	if w == nil || path == "" || rev <= 0 {
+		return
+	}
+	w.classicObsMu.RLock()
+	epochFn := w.classicEpochFn
+	obs := w.classicLandedObserver
+	w.classicObsMu.RUnlock()
+	if obs == nil || (epochFn != nil && epoch == 0) {
+		return
+	}
+	obs(path, rev, resourceID, epoch)
+}
+
+const recentPromotionWindow = 5 * time.Second
+
+func (w *Writeback) notePromoted(path string) {
+	if w == nil || path == "" {
+		return
+	}
+	now := time.Now()
+	w.promotedMu.Lock()
+	if w.promotedAt == nil {
+		w.promotedAt = make(map[string]time.Time)
+	}
+	w.promotedAt[path] = now
+	if len(w.promotedAt) > 64 {
+		for p, ts := range w.promotedAt {
+			if now.Sub(ts) > recentPromotionWindow {
+				delete(w.promotedAt, p)
+			}
+		}
+	}
+	w.promotedMu.Unlock()
+}
+
+func (w *Writeback) wasRecentlyPromoted(path string) bool {
+	if w == nil || path == "" {
+		return false
+	}
+	now := time.Now()
+	w.promotedMu.Lock()
+	ts, ok := w.promotedAt[path]
+	if ok && now.Sub(ts) > recentPromotionWindow {
+		delete(w.promotedAt, path)
+		ok = false
+	}
+	w.promotedMu.Unlock()
+	return ok
 }
 
 // SetMemoryBudget wires the process-wide memory budget the handle write
@@ -2527,9 +2633,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		}
 		if op.KernelCreate() && flags&uint32(syscall.O_EXCL) != 0 {
 			// O_EXCL must let the server arbitrate the create before the
-			// syscall reports success. The lazy PendingNew path returns a
-			// handle immediately and only discovers an existing row when the
-			// uploader runs, long after open(2).
+			// syscall reports success in default multi-mount mode.
 			res, err := next(ctx, op)
 			if err != nil || res.Handle == nil {
 				return res, err
@@ -2551,6 +2655,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			res.Handle = h
 			return res, nil
 		}
+		waitedForCommit := false
 		isWritableOpen := flags&(uint32(syscall.O_WRONLY)|uint32(syscall.O_RDWR)) != 0 ||
 			flags&uint32(syscall.O_TRUNC) != 0
 		if !op.KernelCreate() && flags&uint32(syscall.O_CREAT) == 0 && flags&uint32(syscall.O_APPEND) != 0 &&
@@ -2564,6 +2669,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				if err := w.uploader.UploadSync(ctx, op.Path); err != nil && !w.uploader.IsLedgerOwnedError(err) {
 					return fs.Result{}, err
 				}
+				waitedForCommit = true
 			}
 		}
 		if isWritableOpen {
@@ -2575,6 +2681,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			landedAlias, err := w.landSiblingAliasOverwriteForWrite(ctx, fileIno, op.Path)
 			if err != nil {
 				return fs.Result{}, err
+			}
+			if landedAlias {
+				waitedForCommit = true
 			}
 			if landedAlias && op.OpenAttr != nil {
 				cp := *op
@@ -2696,8 +2805,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if w.queue != nil && w.queue.HasPath(op.Path) {
 				if _, serr := w.opts.Client.StatCtx(ctx, w.remotePath(op.Path)); serr != nil && client.IsNotFound(serr) {
 					w.waitPathCommitCtx(ctx, op.Path)
+					waitedForCommit = true
 				} else if w.opts.ExtentOpener != nil && flags&(uint32(syscall.O_WRONLY)|uint32(syscall.O_RDWR)) != 0 {
 					w.waitPathCommitCtx(ctx, op.Path)
+					waitedForCommit = true
 				}
 			}
 			// Same visibility for the .dat/.meta track: a staged image is
@@ -2714,16 +2825,21 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						if err := w.uploader.UploadSync(ctx, op.Path); err == nil {
 							// Landed; fall through so the chain below opens
 							// the fresh remote image.
+							waitedForCommit = true
 							_ = serr
 						}
 					}
 				}
 			}
-			// If an asynchronous promotion just landed the file as extent
-			// layout while waiting above (or concurrently), hand the open to
-			// the extent engine instead of opening a classic bufferingHandle.
-			if res, claimed, cerr := w.tryClaimExtentOpen(ctx, op); claimed || cerr != nil {
-				return res, cerr
+			// Re-probe extent layout when we waited on a local commit, a
+			// promotion just landed on this mount, or the outer extent plane
+			// could not confirm a classic layout (e.g. transient 503 on its
+			// initial StatLocal). Skip only when extent.Handler positively
+			// confirmed classic layout.
+			if waitedForCommit || w.wasRecentlyPromoted(op.Path) || !op.ExtentClassicConfirmed {
+				if res, claimed, cerr := w.tryClaimExtentOpen(ctx, op); claimed || cerr != nil {
+					return res, cerr
+				}
 			}
 			// open of an existing file: the chain below serves it, wrap
 			// the returned handle with buffering on first write
@@ -2800,6 +2916,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		} else {
 			if w.opts.ExtentOpener != nil && w.queue != nil && w.queue.HasPath(op.Path) {
 				w.waitPathCommitCtx(ctx, op.Path)
+				waitedForCommit = true
 			}
 			// A nonexclusive kernel CREATE goes through the chain first so
 			// dircache negative rows, complete listings, and session-created
@@ -2822,6 +2939,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// this mount's own data) instead of claiming a fresh empty
 			// create that would race the queued image.
 			if w.waitPathCommitCtx(ctx, op.Path) {
+				waitedForCommit = true
 				st, statErr = w.probeExisting(ctx, next, op.Path)
 			}
 		}
@@ -2831,6 +2949,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// claiming a fresh create that would double-own the name.
 			if _, ok := w.wbCache.GetMeta(op.Path); ok {
 				if err := w.uploader.UploadSync(ctx, op.Path); err == nil {
+					waitedForCommit = true
 					st, statErr = w.probeExisting(ctx, next, op.Path)
 				}
 			}
@@ -2842,8 +2961,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			return fs.Result{}, statErr
 		}
 		if statErr == nil {
-			if res, claimed, cerr := w.tryClaimExtentOpen(ctx, op); claimed || cerr != nil {
-				return res, cerr
+			extentSkippedStat := op.OpenAttr == nil && op.KernelCreate() &&
+				flags&uint32(syscall.O_CREAT) != 0 &&
+				flags&uint32(syscall.O_EXCL) == 0 &&
+				flags&uint32(syscall.O_TRUNC) != 0
+			if waitedForCommit || w.wasRecentlyPromoted(op.Path) || extentSkippedStat {
+				if res, claimed, cerr := w.tryClaimExtentOpen(ctx, op); claimed || cerr != nil {
+					return res, cerr
+				}
 			}
 			nextOp := op
 			if op.KernelCreate() {

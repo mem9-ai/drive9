@@ -82,6 +82,13 @@ type CommitEntry struct {
 	// which is stronger than comparing revisions: a revision can legitimately
 	// advance for reasons unrelated to who wrote the bytes.
 	LandedResourceID string
+	// ExtentCommitted reports that this entry landed through the extent
+	// content-layout path (promotion or incremental PATCH), not classic PUT.
+	ExtentCommitted bool
+	// ClassicObsEpoch snapshots the extent plane's classic-layout invalidation
+	// epoch immediately before a classic upload RPC so delayed OnSuccess
+	// callbacks cannot seed classic layout after an intervening invalidation.
+	ClassicObsEpoch uint64
 	// DirtyRanges carries the write buffer's dirty part ranges at enqueue
 	// time, coalesced and clipped to Size. Extent-layout commits upload only
 	// these ranges as dirty blocks (incremental PATCH); classic commits
@@ -234,6 +241,9 @@ type CommitQueue struct {
 	// held so an entry that was fresh at enqueue time cannot LWW-rebase stale
 	// payload bytes after a sibling strict fsync advances the same path.
 	DurableWatermark func(path string) int64
+	// ClassicEpoch returns the current classic-layout invalidation epoch from
+	// the extent plane (optional) for fencing delayed classic OnSuccess seeding.
+	ClassicEpoch func() uint64
 
 	// workCh dispatches entries to upload workers. The buffer is always
 	// larger than maxPending so Enqueue never blocks.
@@ -2500,6 +2510,10 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 	var results []client.BatchWriteResult
 	err = cq.rejectAbandonedLayer()
 	if err == nil {
+		obsEpoch := cq.currentClassicEpoch()
+		for _, entry := range entries {
+			entry.ClassicObsEpoch = obsEpoch
+		}
 		results, err = cq.client.BatchWriteCtx(ctx, remoteItems)
 	}
 	if cq.perf != nil {
@@ -2906,9 +2920,11 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 	// plane before the classic direct-PUT/multipart decision. Fresh
 	// large files are taken over by extent sessions here; existing extent
 	// files commit incrementally through PATCH dirty blocks.
+	entry.ClassicObsEpoch = 0
 	if committedRev, handled, err := cq.uploadExtentEntry(ctx, entry, apiPath, expectedRevision); handled {
 		return committedRev, err
 	}
+	entry.ClassicObsEpoch = cq.currentClassicEpoch()
 
 	// ShadowSpill entries: stream directly from shadow file to avoid loading
 	// multi-GiB files into memory. Uses io.SectionReader over the shadow fd.
@@ -3286,6 +3302,7 @@ func (cq *CommitQueue) tryAutoResolveConflict(entryCtx context.Context, entry *C
 			uploadStart := time.Now()
 			var committedRev int64
 			var uploadErr error
+			entry.ClassicObsEpoch = cq.currentClassicEpoch()
 			if len(localData) == 0 {
 				committedRev, uploadErr = cq.client.WriteCtxConditionalWithRevision(uploadCtx, apiPath, localData, 0)
 			} else {
@@ -3378,6 +3395,7 @@ func (cq *CommitQueue) tryAutoResolveConflict(entryCtx context.Context, entry *C
 		return
 	}
 	uploadStart := time.Now()
+	entry.ClassicObsEpoch = cq.currentClassicEpoch()
 	err = uploadBufferedRemoteFile(uploadCtx, cq.client, apiPath, localData, serverRev)
 	uploadCancel()
 	if cq.perf != nil {
@@ -3448,6 +3466,7 @@ func (cq *CommitQueue) tryResolveShadowSpillIdempotent(entryCtx context.Context,
 				return
 			}
 			uploadStart := time.Now()
+			entry.ClassicObsEpoch = cq.currentClassicEpoch()
 			committedRev, uploadErr := cq.uploadShadowSpill(uploadCtx, entry, 0)
 			uploadCancel()
 			if cq.perf != nil {
@@ -3584,9 +3603,19 @@ func (cq *CommitQueue) finishIdempotentCommit(ctx context.Context, entry *Commit
 		cq.removeFromQueue(entry)
 		return
 	}
+	// Idempotent conflict resolution verified content bytes without proving the
+	// server object is still in classic layout; do not seed classic cache here.
+	entry.ClassicObsEpoch = 0
 	if err := cq.onCommitSuccess(entry, rev, rev); err != nil {
 		cq.onCommitPostUploadFailure(entry, err)
 	}
+}
+
+func (cq *CommitQueue) currentClassicEpoch() uint64 {
+	if cq == nil || cq.ClassicEpoch == nil {
+		return 0
+	}
+	return cq.ClassicEpoch()
 }
 
 func (cq *CommitQueue) onCommitPostUploadFailure(entry *CommitEntry, err error) {

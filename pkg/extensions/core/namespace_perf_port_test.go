@@ -170,8 +170,8 @@ func TestPortReadOnlyOpenSkipsProbe(t *testing.T) {
 	if res.Handle == nil {
 		t.Fatal("read-only open returned no handle")
 	}
-	if res.Attr == nil || res.Attr.Size != 0 {
-		t.Fatalf("read-only open attr = %+v, want size 0 (unknown)", res.Attr)
+	if res.Attr == nil || res.Attr.Size != 1 || res.Attr.Rev != 1 {
+		t.Fatalf("read-only open attr = %+v, want size 1 rev 1", res.Attr)
 	}
 	if got := headCount(b, "/f"); got != 0 {
 		t.Fatalf("read-only open HEADs = %d, want 0", got)

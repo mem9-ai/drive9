@@ -489,6 +489,15 @@ func (f *FS) onRemovedPath(e fs.Event) {
 	if e.Path == "" {
 		return
 	}
+	if e.Kind == fs.EventInvalidated {
+		if ino, ok := f.inodes.GetInode(e.Path); ok {
+			// Clear the cached revision and record an invalidation sequence so
+			// neither a racing read-only Open nor an older directory-listing
+			// snapshot can restore a stale (rev, size) pair across a remote
+			// change or rename replacement.
+			f.inodes.InvalidateRevision(ino)
+		}
+	}
 	if f.Ctx.DirCache != nil {
 		f.Ctx.DirCache.Invalidate(parentDirOf(e.Path))
 		f.Ctx.DirCache.InvalidatePrefix(e.Path)
@@ -1232,12 +1241,13 @@ func (t *handleTable) drop(fh uint64) (*fileHandle, bool) {
 }
 
 type dirHandle struct {
-	readOnce  sync.Once
-	readToken chan struct{}
-	path      string
-	ino       uint64
-	attr      fs.Attr
-	entries   []fs.Entry // stable snapshot for one enumeration sequence
+	readOnce    sync.Once
+	readToken   chan struct{}
+	path        string
+	ino         uint64
+	attr        fs.Attr
+	entries     []fs.Entry // stable snapshot for one enumeration sequence
+	snapshotSeq uint64     // inode metadata sequence captured before snapshot load
 
 	// stale records a reset that could not take the read token: the next
 	// enumeration (which holds it) must drop the snapshot.
@@ -2916,6 +2926,9 @@ func (f *FS) checkAncestorSearch(ctx context.Context, path string, caller fs.Cal
 			if res.Attr == nil {
 				return gofuse.EIO
 			}
+			if ino, iok := f.inodes.GetInode(dir); iok {
+				f.inodes.ApplyObservedAttr(ino, res.Attr)
+			}
 			if res.Attr.HasUID || res.Attr.HasGID {
 				if res.Attr.HasUID && !uidSet {
 					uid = res.Attr.Uid
@@ -3128,21 +3141,16 @@ func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 			// v1 entryOwner fell back to the mount's uid/gid, and re-statting
 			// on every open of a remote file added a HEAD the kernel had
 			// already resolved.
+			beforeSeq := f.inodes.CurrentMetaSeq()
 			if st, serr := f.dispatchErr(ctx, &fs.Op{Kind: fs.OpGetAttr, Path: path, Ino: input.NodeId, Kernel: input, Caller: caller}); serr == nil && st.Attr != nil {
 				// A successful stat is authoritative — including a real
 				// chmod(000) answer of zero (requiring nonzero would skip
-				// the gate for exactly the mode it exists to enforce).
-				mode, modeKnown = st.Attr.Mode&0o777, true
-				hasUID, hasGID := ownerPresence(st.Attr)
-				if hasUID {
-					ownerUid = st.Attr.Uid
-				}
-				if hasGID {
-					ownerGid = st.Attr.Gid
-				}
-				if hasUID || hasGID {
-					f.inodes.UpdateOwner(input.NodeId, ownerUid, ownerGid, hasUID, hasGID)
-				}
+				// the gate for exactly the mode it exists to enforce). Apply
+				// size, revision, and mode atomically so a delayed GetAttr
+				// cannot overwrite a newer committed size while keeping the
+				// newer revision.
+				mode, ownerUid, ownerGid = f.inodes.ApplyObservedOpenStat(input.NodeId, st.Attr, beforeSeq, ownerUid, ownerGid)
+				modeKnown = true
 			}
 		}
 		if modeKnown {
@@ -3698,6 +3706,10 @@ func (f *FS) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.O
 // an offset-0 restart — gVisor rewinds one host fd this way — replays the
 // same snapshot instead of appending a second copy of every entry.
 func (f *FS) loadDirEntries(cancel <-chan struct{}, input *gofuse.ReadIn, dh *dirHandle, dirPath string) gofuse.Status {
+	// Capture the inode metadata sequence BEFORE reading DirCache or listing
+	// the backend so a later replay of this snapshot cannot overwrite a chmod
+	// or local commit that completed after the snapshot was taken.
+	dh.snapshotSeq = f.inodes.CurrentMetaSeq()
 	// The snapshot holds REAL entries only (v1 DirHandle.Entries): "." and
 	// ".." are synthesized at emit time with their fixed offsets, so index
 	// math and the v1 offset scheme (dots at 1/2, entry i at i+3) stay
@@ -3852,8 +3864,7 @@ func (f *FS) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.D
 			// sharing a ResourceID must land on one FUSE inode even on the
 			// first plain READDIR, or st_ino disagrees between aliases and
 			// the alias/kernel caches split.
-			e.Ino = f.inodes.EnsureInodeWithIdentity(childPathOf(dirPath, e.Name), e.Attr.ResourceID, e.Attr.Nlink, e.Attr.IsDir(), e.Attr.Size, e.Attr.Mtime)
-			f.syncEntrySize(e.Ino, e)
+			f.ensureListingInode(childPathOf(dirPath, e.Name), e, dh.snapshotSeq)
 		}
 		if !out.AddDirEntry(gofuse.DirEntry{Name: e.Name, Ino: e.Ino, Mode: modeBitsOf(e.Attr), Off: uint64(i + len(dots) + 1)}) {
 			break
@@ -3862,15 +3873,21 @@ func (f *FS) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.D
 	return gofuse.OK
 }
 
-// syncEntrySize ports v1 cachedToDirEntries' size rule: a listing that lags
-// the open writer must not publish i_size=0 (the kernel would return EOF
-// without a FUSE READ), so a live inode's known size wins over a zero row.
-func (f *FS) syncEntrySize(ino uint64, e *fs.Entry) {
+// ensureListingInode resolves e's inode and synchronizes its observed metadata
+// atomically against dh.snapshotSeq so a stale listing replay cannot split
+// Size and Revision or clobber a newer local chmod.
+func (f *FS) ensureListingInode(childPath string, e *fs.Entry, snapshotSeq uint64) {
+	ino, size, rev, mode, hasMode := f.inodes.EnsureInodeFromListing(childPath, &e.Attr, snapshotSeq)
+	e.Ino = ino
 	if ino == 0 {
 		return
 	}
-	if entry, ok := f.inodes.GetEntry(ino); ok && e.Attr.Size == 0 && entry.Size > 0 {
-		e.Attr.Size = entry.Size
+	e.Attr.Size = size
+	if rev > 0 {
+		e.Attr.Rev = rev
+	}
+	if hasMode {
+		e.Attr.Mode = mode
 	}
 }
 
@@ -3942,13 +3959,11 @@ func (f *FS) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofu
 		// incremented after every successful AddDirLookupEntry). The
 		// identity-aware ensure keeps hardlink aliases on one inode.
 		if e.Ino == 0 {
-			e.Ino = f.inodes.EnsureInodeWithIdentity(childP, e.Attr.ResourceID, e.Attr.Nlink, e.Attr.IsDir(), e.Attr.Size, e.Attr.Mtime)
-			f.syncEntrySize(e.Ino, e)
+			f.ensureListingInode(childP, e, dh.snapshotSeq)
 		} else if _, live := f.inodes.GetEntry(e.Ino); !live {
 			// The pinned mapping was forgotten mid-enumeration: re-resolve
 			// so this and later pages hand the kernel a live nodeid.
-			e.Ino = f.inodes.EnsureInodeWithIdentity(childP, e.Attr.ResourceID, e.Attr.Nlink, e.Attr.IsDir(), e.Attr.Size, e.Attr.Mtime)
-			f.syncEntrySize(e.Ino, e)
+			f.ensureListingInode(childP, e, dh.snapshotSeq)
 		}
 		ino := e.Ino
 		eo := out.AddDirLookupEntry(gofuse.DirEntry{Name: e.Name, Ino: ino, Mode: modeBitsOf(e.Attr), Off: uint64(i + len(dots) + 1)})

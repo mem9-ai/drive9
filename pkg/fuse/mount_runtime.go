@@ -311,6 +311,13 @@ func buildViewRuntime(
 		built["localize"] = localizeExt
 	}
 
+	// Classic-layout open skips require foreign-change invalidation coverage
+	// (SSE stream) or an isolated layer view so a foreign classic->extent
+	// replacement cannot stay hidden behind a cached classic entry. When
+	// backed by SSE, keep classic caching unverified until the first stream
+	// catch-up emits EventVerified.
+	sseBacked := wantExt["sse"] && binding.LayerID == ""
+	classicCacheEnabled := sseBacked || binding.LayerID != ""
 	var extentPlane *extent.Handler
 	if wantExt["extent"] {
 		var engine *extent.Engine
@@ -336,11 +343,13 @@ func buildViewRuntime(
 			}
 		}
 		extentPlane = extent.New(extent.Options{
-			Engine:    engine,
-			Threshold: 1,
-			Patterns:  localCfg.ExtentPaths,
-			Events:    bus,
-			WriteSync: localCfg.WritePolicy == string(WritePolicyWriteSync),
+			Engine:                 engine,
+			Threshold:              1,
+			Patterns:               localCfg.ExtentPaths,
+			Events:                 bus,
+			WriteSync:              localCfg.WritePolicy == string(WritePolicyWriteSync),
+			DisableClassicCache:    !classicCacheEnabled,
+			StartClassicUnverified: sseBacked,
 		})
 		built["extent"] = extentPlane
 		if syncMode != "strict" {
@@ -426,11 +435,25 @@ func buildViewRuntime(
 		wb.SetPendingSeeder(readCache.SeedPending)
 		wb.SetBaseReader(func(path string) ([]byte, bool) { return readCache.ReadCached(path, 0) })
 	}
+	if extentPlane != nil && classicCacheEnabled {
+		if coreExt != nil {
+			coreExt.SetStatObserver(extentPlane.ClassicEpoch, extentPlane.ObserveRemoteStat)
+		}
+		if readCache != nil {
+			readCache.SetClassicPrefetchObserver(extentPlane.MarkClassic)
+		}
+		if wb != nil {
+			wb.SetClassicLandedObserver(extentPlane.ClassicEpoch, extentPlane.MarkClassicLandedAt)
+		}
+	}
 	var sseExt *sse.SSE
 	if wantExt["sse"] && binding.LayerID == "" {
 		sseExt, err = sse.New(sse.Options{Client: cl, Actor: actorID, RemoteRoot: remoteRoot, Events: bus})
 		if err != nil {
 			return nil, fmt.Errorf("fuse: sse extension: %w", err)
+		}
+		if extentPlane != nil && sseBacked {
+			sseExt.SetCurrentObserver(extentPlane.MarkClassicVerified)
 		}
 		built["sse"] = sseExt
 	}

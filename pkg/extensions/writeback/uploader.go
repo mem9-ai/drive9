@@ -40,6 +40,7 @@ type StagingGens struct {
 	PendingIndexGen    uint64
 	ShadowGen          staging.ContentGen
 	TerminalFailureSeq uint64
+	ClassicEpoch       uint64
 }
 
 // SnapshotStagingGensFunc snapshots the pendingIndex and shadowStore

@@ -143,9 +143,10 @@ func (c *Cache) prefetchDirContents(ctx context.Context, dir string, entries []f
 		return
 	}
 	type candidate struct {
-		local  string
-		remote string
-		rev    int64
+		local      string
+		remote     string
+		rev        int64
+		resourceID string
 	}
 	var candidates []candidate
 	totalBytes := int64(0)
@@ -166,7 +167,7 @@ func (c *Cache) prefetchDirContents(ctx context.Context, dir string, entries []f
 		if totalBytes+e.Attr.Size > p.contentMaxBytes {
 			continue
 		}
-		candidates = append(candidates, candidate{local: local, remote: p.remotePath(local), rev: e.Attr.Rev})
+		candidates = append(candidates, candidate{local: local, remote: p.remotePath(local), rev: e.Attr.Rev, resourceID: e.Attr.ResourceID})
 		totalBytes += e.Attr.Size
 	}
 	if len(candidates) == 0 {
@@ -203,11 +204,20 @@ func (c *Cache) prefetchDirContents(ctx context.Context, dir string, entries []f
 				continue
 			}
 			rev := chunk[i].rev
+			resID := chunk[i].resourceID
 			if result.Revision > 0 {
+				if chunk[i].rev > 0 && result.Revision != chunk[i].rev {
+					resID = ""
+				}
 				rev = result.Revision
 			}
 			local, data := chunk[i].local, result.Data
-			c.publishIfCurrent(gen, func() { c.mem.PutOwned(local, data, rev) })
+			c.publishIfCurrent(gen, func() {
+				c.mem.PutOwned(local, data, rev)
+				if c.classicPrefetchObserver != nil && rev > 0 {
+					c.classicPrefetchObserver(local, rev, resID)
+				}
+			})
 		}
 	}
 }

@@ -85,6 +85,7 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 			if landedID != "" {
 				entry.LandedResourceID = landedID
 			}
+			entry.ExtentCommitted = true
 			return landedRev, true, nil
 		}
 		return 0, false, nil
@@ -173,6 +174,7 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	if landedID != "" {
 		entry.LandedResourceID = landedID
 	}
+	entry.ExtentCommitted = true
 	return landedRev, true, nil
 }
 

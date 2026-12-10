@@ -52,6 +52,7 @@ type cacheEntry struct {
 	path     string
 	data     []byte
 	revision int64 // dat9 file revision for invalidation
+	pending  bool  // true only for locally staged pending seeds (PutPendingOwned)
 	expires  time.Time
 	elem     *list.Element // position in LRU list
 }
@@ -191,14 +192,14 @@ func (rc *ReadCache) Get(path string, currentRevision int64) ([]byte, bool) {
 	return entry.data, true
 }
 
-// GetPending returns the path's unversioned pending seed (revision 0):
-// this mount's newest staged image, planted at the write plane's flush
-// boundary. It outranks any revision a handle pinned.
+// GetPending returns the path's locally staged pending seed planted by
+// PutPendingOwned. It outranks any revision a handle pinned, and excludes
+// ordinary remote revision-0 entries cached by path-addressed reads.
 func (rc *ReadCache) GetPending(path string) ([]byte, bool) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 	entry, ok := rc.items[path]
-	if !ok || entry.revision != 0 {
+	if !ok || !entry.pending {
 		return nil, false
 	}
 	if rc.ttl > 0 && time.Now().After(entry.expires) {
@@ -229,7 +230,7 @@ func (rc *ReadCache) PutOwned(path string, data []byte, revision int64) {
 // PutPendingOwned stores the path's unversioned pending seed, bypassing
 // the whole-file admission cap.
 func (rc *ReadCache) PutPendingOwned(path string, data []byte) {
-	rc.putUncapped(path, data, 0, false)
+	rc.putUncapped(path, data, 0, false, true)
 }
 
 // Rename moves cached images along a rename: the objects under oldPath (and
@@ -300,6 +301,18 @@ func (rc *ReadCache) Invalidate(path string) {
 	}
 }
 
+// InvalidateStable removes any non-pending cached entry for path (both
+// revision-keyed images and ordinary rev-0 path reads), while preserving
+// locally staged pending seeds planted by PutPendingOwned.
+func (rc *ReadCache) InvalidateStable(path string) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+
+	if entry, ok := rc.items[path]; ok && !entry.pending {
+		rc.evict(entry)
+	}
+}
+
 // InvalidatePrefix removes all entries whose path starts with prefix.
 // This is useful for directory-level invalidation (e.g. after a rename or
 // delete of an entire subtree).
@@ -331,13 +344,13 @@ func (rc *ReadCache) put(path string, data []byte, revision int64, clone bool) {
 	if int64(len(data)) > rc.MaxFileSize() {
 		return
 	}
-	rc.putUncapped(path, data, revision, clone)
+	rc.putUncapped(path, data, revision, clone, false)
 }
 
 // putUncapped stores without the whole-file admission cap: the write
 // plane's pending seed is authoritative bytes, not a heuristic admission
 // (its memory bound is the staging's, which already caps the image).
-func (rc *ReadCache) putUncapped(path string, data []byte, revision int64, clone bool) {
+func (rc *ReadCache) putUncapped(path string, data []byte, revision int64, clone bool, pending bool) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 
@@ -365,6 +378,7 @@ func (rc *ReadCache) putUncapped(path string, data []byte, revision int64, clone
 		rc.releaseLocked(oldLen)
 		existing.data = stored
 		existing.revision = revision
+		existing.pending = pending
 		existing.expires = now.Add(rc.ttl)
 		rc.size += dataLen
 		rc.order.MoveToFront(existing.elem)
@@ -374,6 +388,7 @@ func (rc *ReadCache) putUncapped(path string, data []byte, revision int64, clone
 			path:     path,
 			data:     stored,
 			revision: revision,
+			pending:  pending,
 			expires:  now.Add(rc.ttl),
 		}
 		entry.elem = rc.order.PushFront(entry)
