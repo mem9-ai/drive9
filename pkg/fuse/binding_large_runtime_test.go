@@ -187,7 +187,7 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 			if r.Method == http.MethodGet {
 				switch token := r.Header.Get(contextHeader); token {
 				case "new":
-					if r.Header.Get("Range") != "bytes=0-0" {
+					if r.Header.Get("Range") != fmt.Sprintf("bytes=0-%d", len(payloads[index])-1) {
 						t.Errorf("OPEN probe range = %q", r.Header.Get("Range"))
 					}
 				case selected:
@@ -408,7 +408,7 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 	if partial {
 		readOK(prefixCount)
 		suffix := "/v1/fs" + paths[prefixCount]
-		want = append(want, "HEAD "+suffix, "GET "+suffix, "GET "+suffix)
+		want = append(want, "HEAD "+suffix, "GET "+suffix)
 		expectRequests(want)
 	}
 }

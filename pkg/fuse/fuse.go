@@ -2118,6 +2118,25 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	if f.layerFenced() {
 		return gofuse.EIO
 	}
+	uid, hasUID, gid, hasGID := resolveSetAttrOwner(input)
+	guarded := false
+	var issued *fs.Op
+	var dispatchOK, settled bool
+	var localOutcome fs.LocalSetAttrOutcome
+	var permissionGen uint64
+	if f.tracksOverlayPermissions() && (hasUID || hasGID || input.Valid&gofuse.FATTR_MODE != 0) {
+		scoped, ordinary, st := f.beginPermissionSetAttr(ctx, input.NodeId, path)
+		if st != gofuse.OK {
+			return st
+		}
+		if scoped != nil {
+			guarded, entry = true, scoped
+			permissionGen = f.viewGen.Load()
+			defer func() { f.finishPermissionSetAttr(entry, permissionGen, issued, dispatchOK, settled) }()
+		} else if ordinary != nil {
+			defer f.inodes.endUnscopedPermissionWrite(ordinary)
+		}
+	}
 	// v1: times and ownership are mount-local (the backend derives mtimes
 	// from writes and has no chown verb). Apply them before anything else
 	// so utimensat/chown never wait behind remote work, arming the local
@@ -2128,21 +2147,23 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	if atime, ok := input.GetATime(); ok {
 		f.inodes.SetLocalAtime(input.NodeId, atime)
 	}
-	if uid, hasUID, gid, hasGID := resolveSetAttrOwner(input); hasUID || hasGID {
+	if hasUID || hasGID {
 		if err := f.checkSetAttrOwnerForCaller(caller, entry, uid, hasUID, gid, hasGID); err != nil {
 			return gofuse.Status(err.(syscall.Errno))
 		}
-		f.inodes.UpdateOwner(input.NodeId, uid, gid, hasUID, hasGID)
-		// Ownership is mount-local (v1): chown must also refresh the cached
-		// listing entry so chain-level stats (renameguard class checks)
-		// resolve the entry's class by its real owner, not the mount's.
-		if e, ok := f.inodes.GetEntry(input.NodeId); ok {
-			f.Ctx.DirCache.Upsert(parentDirOf(e.Path), fs.DirEntryInfo{
-				Name: pathpkg.Base(e.Path), IsDir: e.IsDir, Size: e.Size,
-				Mtime: time.Now(), Mode: e.Mode, HasMode: e.HasMode,
-				Uid: uid, Gid: gid, HasUID: hasUID, HasGID: hasGID,
-				LocalMutation: true,
-			})
+		if !guarded {
+			f.inodes.UpdateOwner(input.NodeId, uid, gid, hasUID, hasGID)
+			// Ownership is mount-local (v1): chown must also refresh the cached
+			// listing entry so chain-level stats (renameguard class checks)
+			// resolve the entry's class by its real owner, not the mount's.
+			if e, ok := f.inodes.GetEntry(input.NodeId); ok {
+				f.Ctx.DirCache.Upsert(parentDirOf(e.Path), fs.DirEntryInfo{
+					Name: pathpkg.Base(e.Path), IsDir: e.IsDir, Size: e.Size,
+					Mtime: time.Now(), Mode: e.Mode, HasMode: e.HasMode,
+					Uid: uid, Gid: gid, HasUID: hasUID, HasGID: hasGID,
+					LocalMutation: true,
+				})
+			}
 		}
 	}
 	op := &fs.Op{Kind: fs.OpSetAttr, Path: path, Ino: input.NodeId, Fh: input.Fh, Kernel: input, Caller: fs.CallerFrom(input.InHeader), Size: -1}
@@ -2154,7 +2175,7 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		op.Handle = owner
 	}
 
-	if uid, hasUID, gid, hasGID := resolveSetAttrOwner(input); hasUID || hasGID {
+	if hasUID || hasGID {
 		op.SetUID, op.SetGID, op.HasSetUID, op.HasSetGID = uid, gid, hasUID, hasGID
 	}
 	if input.Valid&gofuse.FATTR_MODE != 0 {
@@ -2201,10 +2222,23 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 			op.Mtime = time.Unix(int64(input.Mtime), int64(input.Mtimensec))
 		}
 	}
+	if guarded {
+		if ctx.Err() != nil {
+			return gofuse.EAGAIN
+		}
+		if op.HasMode {
+			op.LocalSetAttr = &localOutcome
+		}
+		if !f.stagePermissionSetAttr(entry, permissionGen, op) {
+			return gofuse.Status(syscall.ESTALE)
+		}
+		issued = op
+	}
 	res, st := f.dispatch(ctx, op)
 	if st != gofuse.OK {
 		return st
 	}
+	dispatchOK = true
 	f.mutated(fs.EventWrite, path)
 	if res.Attr == nil {
 		if res, st = f.dispatch(ctx, &fs.Op{Kind: fs.OpGetAttr, Path: path, Ino: input.NodeId}); st != gofuse.OK {
@@ -2213,6 +2247,19 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	}
 	if res.Attr == nil {
 		return gofuse.EIO
+	}
+	if guarded {
+		f.viewMu.RLock()
+		defer f.viewMu.RUnlock()
+		live, _ := f.inodes.GetEntry(input.NodeId)
+		ino, _ := f.inodes.GetInode(path)
+		readID := res.Attr.ResourceID
+		if ino != input.NodeId || f.viewGen.Load() != permissionGen || !samePermissionInode(entry, live) ||
+			publishedIdentityChanged(entry.ResourceID, readID) ||
+			(f.overlayPublishedPath(path) && client.IsPublishedResourceID(readID) && entry.ResourceID != readID) {
+			return gofuse.Status(syscall.ESTALE)
+		}
+		settled = true
 	}
 	// A chmod — or the mode the kernel merges into a chown for its
 	// kill-priv — arrives as permission bits, and the chain's probe reply
@@ -2243,7 +2290,9 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		// (v1 updates ctime on truncate).
 		f.inodes.UpdateMtime(input.NodeId, time.Now().Truncate(time.Second))
 	}
-	f.dirCacheUpsert(path, res.Attr)
+	if !guarded {
+		f.dirCacheUpsert(path, res.Attr)
+	}
 	f.fillAttr(*res.Attr, input.NodeId, &out.Attr)
 	out.SetTimeout(f.attrTTL)
 	return gofuse.OK
@@ -2996,23 +3045,28 @@ func hasPOSIXAccess(caller fs.Caller, ownerUid, ownerGid uint32, mode uint32, ma
 func (f *FS) Access(cancel <-chan struct{}, input *gofuse.AccessIn) gofuse.Status {
 	path, ok := f.inodes.GetPath(input.NodeId)
 	if !ok {
-		return gofuse.ENOENT
+		return f.overlayRetiredStatus(input.NodeId)
 	}
 	ctx, cf := fuseCtx(cancel)
 	defer cf()
+	entry, scoped := f.accessPermissionEntry(input.NodeId, path)
+	if scoped {
+		return f.accessPublished(ctx, input)
+	}
 	// Local directory attrs are owned by the inode entry (GetAttr's
 	// localDirAttrs rule): dispatching a remote stat for ACCESS on a
 	// directory some deployments reject/route elsewhere returned EACCES or
 	// ENOENT for a perfectly readable directory.
 	var attr fs.Attr
-	haveAttr := false
-	if f.localDirAttrs {
-		if entry, ok := f.inodes.GetEntry(input.NodeId); ok && (input.NodeId == 1 || entry.IsDir) {
-			attr, haveAttr = entryToAttr(entry), true
+	caller := fs.CallerFrom(input.InHeader)
+	if f.localDirAttrs && entry != nil && (input.NodeId == 1 || entry.IsDir) {
+		attr = entryToAttr(entry)
+	} else {
+		res, st := f.dispatch(ctx, &fs.Op{Kind: fs.OpGetAttr, Path: path, Mask: input.Mask, Ino: input.NodeId, Kernel: input, Caller: caller})
+		entry, scoped = f.accessPermissionEntry(input.NodeId, path)
+		if scoped {
+			return f.accessPublished(ctx, input)
 		}
-	}
-	if !haveAttr {
-		res, st := f.dispatch(ctx, &fs.Op{Kind: fs.OpGetAttr, Path: path, Mask: input.Mask, Ino: input.NodeId, Kernel: input, Caller: fs.CallerFrom(input.InHeader)})
 		if st != gofuse.OK {
 			return st
 		}
@@ -3021,18 +3075,19 @@ func (f *FS) Access(cancel <-chan struct{}, input *gofuse.AccessIn) gofuse.Statu
 		}
 		attr = *res.Attr
 	}
+	return f.checkAccess(caller, input.Mask, attr, entry)
+}
+
+func (f *FS) checkAccess(caller fs.Caller, mask uint32, attr fs.Attr, entry *InodeEntry) gofuse.Status {
 	ownerUid, ownerGid := f.uid, f.gid
-	if attr.HasUID || attr.HasGID {
-		if attr.HasUID {
-			ownerUid = attr.Uid
-		}
-		if attr.HasGID {
-			ownerGid = attr.Gid
-		}
-	} else if attr.HasOwner {
-		ownerUid, ownerGid = attr.Uid, attr.Gid
+	hasUID, hasGID := ownerPresence(&attr)
+	if hasUID {
+		ownerUid = attr.Uid
 	}
-	if entry, ok := f.inodes.GetEntry(input.NodeId); ok {
+	if hasGID {
+		ownerGid = attr.Gid
+	}
+	if entry != nil {
 		if entry.HasUID {
 			ownerUid = entry.Uid
 		}
@@ -3040,8 +3095,7 @@ func (f *FS) Access(cancel <-chan struct{}, input *gofuse.AccessIn) gofuse.Statu
 			ownerGid = entry.Gid
 		}
 	}
-	caller := fs.CallerFrom(input.InHeader)
-	if !hasPOSIXAccess(caller, ownerUid, ownerGid, attr.Mode&0o777, input.Mask) {
+	if !hasPOSIXAccess(caller, ownerUid, ownerGid, attr.Mode&0o777, mask) {
 		return gofuse.EACCES
 	}
 	return gofuse.OK

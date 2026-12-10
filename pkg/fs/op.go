@@ -253,6 +253,15 @@ type ListSnapshot struct {
 	PositiveOnly bool // confirmed prefix is eligible for batch reads, never a complete listing
 }
 
+// LocalSetAttrOutcome records the backing chmod in a guarded SETATTR.
+// A zero value means the ordinary Localize backing path did not handle it.
+type LocalSetAttrOutcome uint8
+
+const (
+	LocalSetAttrModePending LocalSetAttrOutcome = iota + 1
+	LocalSetAttrModeApplied
+)
+
 // Op is the operation value that travels the namespace chain: one struct
 // covers every OpKind, with fields repurposed per kind.
 type Op struct {
@@ -315,6 +324,8 @@ type Op struct {
 	SetGID    uint32
 	HasSetUID bool
 	HasSetGID bool
+	// LocalSetAttr is shared by operation copies, even if a later step fails.
+	LocalSetAttr *LocalSetAttrOutcome
 
 	// Extended vocabulary payloads.
 	Name    string   // xattr name for Op{Get,Set,Remove}Xattr

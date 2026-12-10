@@ -34,6 +34,8 @@ type publishedSmallBatch struct {
 	slots   chan struct{}
 	flight  singleflight.Group
 	dirs    map[string]*publishedDir
+
+	planBytes int64 // bounded handle-local plan storage, protected by FS.viewMu
 }
 
 type publishedDir struct {

@@ -66,6 +66,7 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 	cache := f.publishedOpens
 	var key publishedOpenKey
 	var started time.Time
+	var readDeadline time.Time
 	if cache != nil {
 		f.viewMu.Lock()
 		if mapped, ok := f.inodes.GetInode(path); !ok || mapped != entry.Ino {
@@ -82,7 +83,7 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 			cached.deadline.Sub(started) >= minPublishedOpenRemaining &&
 			cached.deadline.Round(0).Sub(started.Round(0)) >= minPublishedOpenRemaining && cache.available() {
 			f.viewMu.Unlock()
-			h := f.pinnedPublishedHandle(path, entry, cached.read, key.generation)
+			h := f.pinnedPublishedHandle(path, entry, cached.read, key.generation, cached.deadline)
 			if h.fs != nil {
 				h.retryBatch = func(ctx context.Context) {
 					f.fetchPublishedSmallOpen(ctx, path, entry, caller, key.generation)
@@ -98,12 +99,28 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 			return fs.Result{}, syscall.ESTALE
 		}
 		h := f.openPublishedSmallLocked(path, entry, key.generation)
+		if f.publishedBatchPath(path) && cache.available() {
+			readDeadline = started.Add(stagingPublishedReadWindow)
+		}
 		f.viewMu.Unlock()
 		if h != nil {
 			return fs.Result{Handle: h}, nil
 		}
 	}
-	read, err := f.publishedReadClient.OpenPublishedRead(ctx, remote, entry.ResourceID)
+	var read *client.PublishedRead
+	var seed client.PublishedReadSeed
+	var err error
+	var first int64
+	if !readDeadline.IsZero() {
+		first = min(entry.Size, f.publishedBatch.cache.PublishedBlockSize())
+	}
+	if !readDeadline.IsZero() && (first > 0 || entry.Size == 0) &&
+		f.budget.Charge(membudget.ClassReadCache, first) == nil {
+		read, seed, err = f.publishedReadClient.OpenPublishedReadRange(ctx, remote, entry.ResourceID, entry.Size, first)
+		f.budget.Release(membudget.ClassReadCache, first)
+	} else {
+		read, err = f.publishedReadClient.OpenPublishedRead(ctx, remote, entry.ResourceID)
+	}
 	switch {
 	case errors.Is(err, client.ErrReadContext), client.IsNotFound(err):
 		return fs.Result{}, syscall.ESTALE
@@ -112,26 +129,38 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 	case err != nil:
 		return fs.Result{}, err
 	}
+	h := f.pinnedPublishedHandle(path, entry, read, key.generation, readDeadline)
 	if cache != nil {
 		f.viewMu.Lock()
-		defer f.viewMu.Unlock()
 		live, ok := f.inodes.GetInode(path)
 		if key.generation != f.viewGen.Load() || !ok || live != entry.Ino {
+			f.viewMu.Unlock()
 			return fs.Result{}, syscall.ESTALE
 		}
-		if cached, ok := cache.entries[key]; ok && cached.ino == live && cache.available() {
-			cached.read = read
-			cached.deadline = started.Add(stagingPublishedReadWindow)
-			cache.entries[key] = cached
+		if cache.available() {
+			if cached, ok := cache.entries[key]; ok && cached.ino == live {
+				cached.read = read
+				cached.deadline = started.Add(stagingPublishedReadWindow)
+				cache.entries[key] = cached
+			}
+			if first > 0 && int64(len(seed.Inline)) == first {
+				f.publishedBatch.cache.StorePublishedOwned(h.blockKey(0, first), seed.Inline, h.revision)
+			}
 		}
+		f.viewMu.Unlock()
 	}
-	return fs.Result{Handle: f.pinnedPublishedHandle(path, entry, read, key.generation)}, nil
+	if seed.Plan != nil {
+		_, _ = h.cacheExtentPage(seed.Plan, 0)
+	}
+	h.redirect = seed.Redirect
+	return fs.Result{Handle: h}, nil
 }
 
-func (f *FS) pinnedPublishedHandle(path string, entry *InodeEntry, read *client.PublishedRead, gen uint64) *publishedFileHandle {
+func (f *FS) pinnedPublishedHandle(path string, entry *InodeEntry, read *client.PublishedRead, gen uint64, deadline time.Time) *publishedFileHandle {
 	h := &publishedFileHandle{read: read, size: entry.Size}
 	if f.publishedBatchPath(path) {
 		h.fs = f
+		h.readDeadline = deadline
 		h.gen, h.revision = gen, entry.Revision
 		h.cacheKey = f.publishedSmallCacheKey(path, entry.ResourceID, gen)
 	}
@@ -149,6 +178,13 @@ type publishedFileHandle struct {
 	cacheKey   string
 	retryOnce  sync.Once
 	retryBatch func(context.Context)
+
+	// viewMu protects the handle's optional plan and redirect, independent of viewGen.
+	readDeadline time.Time
+	page         *publishedExtentPage
+	redirect     *client.PublishedReadRedirect
+	pageSerial   uint64
+	released     bool
 }
 
 func (h *publishedFileHandle) Read(ctx context.Context, off int64, dst []byte) (int, error) {
@@ -180,10 +216,7 @@ func (h *publishedFileHandle) readCached(ctx context.Context, off int64, dst []b
 	for len(dst) > 0 {
 		start := off / block * block
 		size := min(block, h.size-start)
-		key := h.cacheKey
-		if size != h.size {
-			key += "\x00range:" + strconv.FormatInt(start, 10)
-		}
+		key := h.blockKey(start, size)
 		data, hit := cache.ReadPublishedCached(key, h.revision)
 		if !hit || int64(len(data)) != size {
 			if h.fs.budget.Charge(membudget.ClassReadCache, size) != nil {
@@ -211,8 +244,15 @@ func (h *publishedFileHandle) readCached(ctx context.Context, off int64, dst []b
 	return n, nil
 }
 
+func (h *publishedFileHandle) blockKey(start, size int64) string {
+	if size == h.size {
+		return h.cacheKey
+	}
+	return h.cacheKey + "\x00range:" + strconv.FormatInt(start, 10)
+}
+
 func (h *publishedFileHandle) readPinned(ctx context.Context, off int64, dst []byte) (int, error) {
-	n, err := h.read.ReadAt(ctx, dst, off)
+	n, err := h.readWithPlan(ctx, off, dst)
 	if errors.Is(err, client.ErrReadContext) {
 		return n, syscall.ESTALE
 	}
@@ -228,6 +268,12 @@ func (*publishedFileHandle) Flush(context.Context) error                { return
 func (h *publishedFileHandle) Release(context.Context) error {
 	if h.read == nil {
 		h.budget.Release(membudget.ClassReadCache, h.size)
+	} else if h.fs != nil {
+		h.fs.viewMu.Lock()
+		h.released = true
+		h.discardExtentPageLocked()
+		h.redirect = nil
+		h.fs.viewMu.Unlock()
 	}
 	return nil
 }
