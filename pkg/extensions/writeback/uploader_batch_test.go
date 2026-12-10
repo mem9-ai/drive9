@@ -90,9 +90,17 @@ func TestWriteBackUploader_AutoBatchWriteWithAtomicMode(t *testing.T) {
 
 	uploader := NewWriteBackUploader(cl, cache, 1)
 	uploader.ConfigureBatchWrite(25*time.Millisecond, 64, client.MaxBatchWriteBytes)
+	// Queue the complete wave before the worker can take it. Submitting one
+	// path at a time permits a valid singleton tail with a separate chmod,
+	// which does not test atomic mode application in the batch endpoint.
+	uploader.queueMu.Lock()
 	for i := 0; i < total; i++ {
-		uploader.Submit(fmt.Sprintf("/uz/f%03d.txt", i))
+		path := fmt.Sprintf("/uz/f%03d.txt", i)
+		uploader.queuedSet[path] = struct{}{}
+		uploader.queue = append(uploader.queue, path)
 	}
+	uploader.queueCond.Signal()
+	uploader.queueMu.Unlock()
 	uploader.DrainAll()
 
 	if batchCalls.Load() == 0 {

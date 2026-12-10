@@ -415,6 +415,7 @@ func TestPortRenameDirectoryMigratesPendingDescendants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
 	terminal, _ := core.New(cl, core.Options{})
 	ch, _ := fs.NewChain(wb, terminal)
 	ctx := context.Background()
@@ -425,7 +426,9 @@ func TestPortRenameDirectoryMigratesPendingDescendants(t *testing.T) {
 	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: "/old", Path2: "/new"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := cache.GetMeta("/new/nested/file.txt"); !ok {
+	_, inCache := cache.GetMeta("/new/nested/file.txt")
+	_, onRemote := b.Node("/new/nested/file.txt")
+	if !inCache && !onRemote {
 		t.Fatal("staged descendant did not migrate to the new prefix")
 	}
 	if _, ok := cache.GetMeta("/old/nested/file.txt"); ok {

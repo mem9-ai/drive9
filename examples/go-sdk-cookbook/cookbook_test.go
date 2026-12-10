@@ -101,6 +101,7 @@ func ExampleClient_filesystemCRUDAndMetadata() {
 
 	_, _ = c.Read("/workspace/a.txt")
 	_, _ = c.ReadCtx(ctx, "/workspace/b.txt")
+	_, _, _, _ = c.ReadIdentifiedBoundedCtx(ctx, "/workspace/b.txt", 1<<20)
 	_, _ = c.ReadAt("/workspace/big.bin", 0, 1024)
 	_, _ = c.ReadAtCtx(ctx, "/workspace/big.bin", 1024, 2048)
 
@@ -1016,6 +1017,7 @@ var coveredClientMethods = map[string]bool{
 	"ReadAt":                                 true,
 	"ReadAtCtx":                              true,
 	"ReadCtx":                                true,
+	"ReadIdentifiedBoundedCtx":               true,
 	"ReadJournalEntries":                     true,
 	"ReadObjectRange":                        true,
 	"ReadStream":                             true,

@@ -342,10 +342,24 @@ func (idx *PendingIndex) Remove(remotePath string) {
 // the disk .meta removal, so a concurrent same-path Put cannot publish its new
 // generation in between and have its fresh .meta deleted by this stale remove.
 func (idx *PendingIndex) RemoveIfGeneration(remotePath string, expectedGen uint64) bool {
+	return idx.removeIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.Generation == expectedGen })
+}
+
+// RemoveIfPutGeneration atomically removes the entry at remotePath if its
+// payload-installation generation (PutGen) matches expectedPutGen, even when an
+// in-place metadata update (e.g. UpdateMode) bumped Generation afterwards.
+func (idx *PendingIndex) RemoveIfPutGeneration(remotePath string, expectedPutGen uint64) bool {
+	if expectedPutGen == 0 {
+		return false
+	}
+	return idx.removeIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.PutGen() == expectedPutGen })
+}
+
+func (idx *PendingIndex) removeIfMatch(remotePath string, match func(*WriteBackMeta) bool) bool {
 	pl := idx.acquirePathLock(remotePath)
 	idx.mu.Lock()
 	meta, ok := idx.items[remotePath]
-	if !ok || meta.Generation != expectedGen {
+	if !ok || meta == nil || !match(meta) {
 		idx.mu.Unlock()
 		idx.releasePathLock(remotePath, pl)
 		return false
@@ -380,18 +394,21 @@ func (idx *PendingIndex) MaxGeneration() uint64 {
 	return idx.nextGen.Load()
 }
 
-// ReparentSnapshotIfGeneration path-compresses one exact process-local
+// ReparentSnapshotIfPutGeneration path-compresses one exact process-local
 // pending snapshot after its direct queued parent is coalesced. The generation
 // and snapshot checks prevent an older queue entry from rewriting newer
 // in-memory metadata. Lineage is deliberately not persisted across restart.
-func (idx *PendingIndex) ReparentSnapshotIfGeneration(remotePath string, expectedGen uint64, snapshotID, expectedParentID, newParentID string) (bool, error) {
+func (idx *PendingIndex) ReparentSnapshotIfPutGeneration(remotePath string, expectedGen uint64, snapshotID, expectedParentID, newParentID string) (bool, error) {
 	if idx == nil || remotePath == "" || expectedGen == 0 || snapshotID == "" || expectedParentID == "" {
 		return false, nil
 	}
+	pl := idx.acquirePathLock(remotePath)
+	defer idx.releasePathLock(remotePath, pl)
+
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	meta, ok := idx.items[remotePath]
-	if !ok || meta.Generation != expectedGen || meta.SnapshotID != snapshotID || meta.ParentSnapshotID != expectedParentID {
+	if !ok || meta.PutGen() != expectedGen || meta.SnapshotID != snapshotID || meta.ParentSnapshotID != expectedParentID {
 		return false, nil
 	}
 	meta.ParentSnapshotID = newParentID
@@ -413,8 +430,13 @@ func (idx *PendingIndex) RenamePending(oldPath, newPath string) bool {
 	// Copy fields under read lock.
 	gen := idx.nextGen.Add(1)
 	newMeta := cloneWriteBackMeta(meta)
+	if newMeta.OriginPutGeneration == 0 {
+		newMeta.OriginPutGeneration = meta.OriginPutGen()
+	}
+	recordConflictTransferAncestry(&newMeta, meta)
 	newMeta.Path = newPath
 	newMeta.Generation = gen
+	newMeta.PutGeneration = gen
 	idx.mu.RUnlock()
 
 	// Persist new meta to disk BEFORE updating memory so that crash
@@ -569,19 +591,28 @@ func (idx *PendingIndex) prepareConflictTransferLocked(oldPath, newPath string, 
 	}
 	gen := idx.nextGen.Add(1)
 	clone := cloneWriteBackMeta(src)
+	if clone.OriginPutGeneration == 0 {
+		clone.OriginPutGeneration = src.OriginPutGen()
+	}
+	recordConflictTransferAncestry(&clone, src)
 	clone.Path = newPath
 	clone.Generation = gen
+	clone.PutGeneration = gen
 	// A live source was flipped to a marker at Begin so recovery cannot
 	// re-drive the old name; the prepared clone keeps the LIVE kind the
 	// destination must carry.
 	clone.Kind = keepKind
+	clone.restagedOverConflict = false
 	if src.Kind == PendingConflict {
 		// The moved marker describes the same failed image the source entry
 		// described: remember that image's generation, so a landing which
 		// superseded the SOURCE generation — what every retained handle and
 		// pre-staged cache snapshot recorded before the move — recovers the
 		// marker even though the move itself minted a newer generation.
-		clone.SupersedesPendingGen = src.Generation
+		clone.SupersedesPendingGen = src.PutGen()
+		if src.SupersedesPendingGen != 0 && src.SupersedesPendingGen < clone.SupersedesPendingGen {
+			clone.SupersedesPendingGen = src.SupersedesPendingGen
+		}
 	}
 	prepared := &clone
 	if !hasDst {
@@ -603,6 +634,7 @@ func (idx *PendingIndex) prepareConflictTransferLocked(oldPath, newPath string, 
 func (idx *PendingIndex) writePreparedWitness(prepared *WriteBackMeta) error {
 	witness := cloneWriteBackMeta(prepared)
 	witness.Kind = PendingConflict
+	witness.restagedOverConflict = false
 	return idx.writeMetaFile(&witness)
 }
 
@@ -847,6 +879,7 @@ func (idx *PendingIndex) RestoreKindIfGeneration(path string, expectedGen uint64
 	if src, ok := idx.items[path]; ok && src != nil && src.Generation == expectedGen {
 		cp := cloneWriteBackMeta(src)
 		cp.Kind = kind
+		cp.restagedOverConflict = false
 		snapshot = &cp
 	}
 	idx.mu.RUnlock()
@@ -859,6 +892,7 @@ func (idx *PendingIndex) RestoreKindIfGeneration(path string, expectedGen uint64
 	idx.mu.Lock()
 	if src, ok := idx.items[path]; ok && src != nil && src.Generation == expectedGen {
 		src.Kind = kind
+		src.restagedOverConflict = false
 	}
 	idx.mu.Unlock()
 }
@@ -993,9 +1027,11 @@ func (t *PendingConflictTransfer) rollbackReversibleLocked() {
 				if t.prepared != nil {
 					cp := cloneWriteBackMeta(t.prepared)
 					cp.Kind = PendingConflict
+					cp.restagedOverConflict = false
 					t.idx.items[t.newPath] = &cp
 				} else if cur, ok := t.idx.items[t.newPath]; ok && cur != nil {
 					cur.Kind = PendingConflict
+					cur.restagedOverConflict = false
 				}
 				t.idx.mu.Unlock()
 			}
@@ -1011,6 +1047,7 @@ func (t *PendingConflictTransfer) rollbackReversibleLocked() {
 		t.idx.mu.Lock()
 		cp := cloneWriteBackMeta(t.prepared)
 		cp.Kind = PendingConflict
+		cp.restagedOverConflict = false
 		t.idx.items[t.newPath] = &cp
 		t.idx.mu.Unlock()
 	}
@@ -1124,15 +1161,21 @@ func (t *PendingConflictTransfer) PublishDestination() error {
 		return nil
 	}
 	defer t.release()
-	if !t.destMetaPersisted {
+	needWrite := !t.destMetaPersisted || t.prepared.Kind != PendingConflict
+	t.prepared.Kind = PendingConflict
+	t.prepared.restagedOverConflict = false
+	if needWrite {
 		if err := t.idx.writeMetaFile(t.prepared); err != nil {
 			t.discardDstBackupLocked()
 			return err
 		}
+		t.destMetaPersisted = true
 	}
 	t.discardDstBackupLocked()
 	t.idx.mu.Lock()
 	cp := *t.prepared
+	cp.Kind = PendingConflict
+	cp.restagedOverConflict = false
 	t.idx.items[t.newPath] = &cp
 	// The destination's previous incarnation is replaced by this marker, so a
 	// landed fence (or an undecodable one) for the name must go — Commit does the
@@ -1206,8 +1249,13 @@ func (idx *PendingIndex) PrepareRename(oldPath, newPath string) (*WriteBackMeta,
 	}
 	gen := idx.nextGen.Add(1)
 	newMeta := cloneWriteBackMeta(meta)
+	if newMeta.OriginPutGeneration == 0 {
+		newMeta.OriginPutGeneration = meta.OriginPutGen()
+	}
+	recordConflictTransferAncestry(&newMeta, meta)
 	newMeta.Path = newPath
 	newMeta.Generation = gen
+	newMeta.PutGeneration = gen
 	idx.mu.RUnlock()
 
 	metaBytes, err := json.Marshal(&newMeta)
@@ -1275,7 +1323,7 @@ func (idx *PendingIndex) ListUncommittedPaths() map[string]struct{} {
 	defer idx.mu.RUnlock()
 	paths := make(map[string]struct{})
 	for path, meta := range idx.items {
-		if !meta.LayerClean || meta.Kind == PendingConflict {
+		if !meta.LayerClean || pendingTerminalError(meta) != nil {
 			paths[path] = struct{}{}
 		}
 	}
@@ -1291,7 +1339,7 @@ func (idx *PendingIndex) ConflictSummary() (count int, bytes int64, firstPath st
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	for path, meta := range idx.items {
-		if meta == nil || meta.Kind != PendingConflict {
+		if meta == nil || pendingTerminalError(meta) == nil {
 			continue
 		}
 		if firstPath == "" {
@@ -1320,6 +1368,8 @@ func (idx *PendingIndex) ListByPrefix(prefix string) []*WriteBackMeta {
 
 // UpdateSize updates only the size field for an existing entry.
 func (idx *PendingIndex) UpdateSize(remotePath string, size int64) {
+	pl := idx.acquirePathLock(remotePath)
+	defer idx.releasePathLock(remotePath, pl)
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
@@ -1329,45 +1379,129 @@ func (idx *PendingIndex) UpdateSize(remotePath string, size int64) {
 	}
 }
 
+// ErrModeUpdateOutcomeUnknown means a failed mode publication could not be
+// durably compensated. The entry stops progressing in this process; persistence
+// of the conflict marker is best-effort when storage itself is failing.
+var ErrModeUpdateOutcomeUnknown = errors.New("pending mode update outcome unknown")
+
 // UpdateMode updates the pending mode metadata for an existing entry.
+// Terminal conflicts return ErrPendingConflict without changing the record.
 func (idx *PendingIndex) UpdateMode(remotePath string, mode uint32) error {
+	_, _, err := idx.updateMode(remotePath, mode, nil)
+	return err
+}
+
+// UpdateModeIfPutGeneration journals mode only onto the named live payload.
+// A missing, replaced or conflicted payload returns false without changing it.
+func (idx *PendingIndex) UpdateModeIfPutGeneration(remotePath string, putGen uint64, mode uint32) (bool, error) {
+	_, ok, err := idx.updateMode(remotePath, mode, &putGen)
+	return ok, err
+}
+
+// UpdateModeMetaIfPutGeneration journals mode onto the named live payload and
+// returns a cloned snapshot of the updated metadata (with its minted ModeGeneration).
+func (idx *PendingIndex) UpdateModeMetaIfPutGeneration(remotePath string, putGen uint64, mode uint32) (*WriteBackMeta, bool, error) {
+	return idx.updateMode(remotePath, mode, &putGen)
+}
+
+func (idx *PendingIndex) updateMode(remotePath string, mode uint32, putGen *uint64) (*WriteBackMeta, bool, error) {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
+	idx.mu.RLock()
 
 	meta, ok := idx.items[remotePath]
-	if !ok {
-		return nil
+	if ok {
+		cp := cloneWriteBackMeta(meta)
+		meta = &cp
+	}
+	idx.mu.RUnlock()
+	if !ok || (putGen != nil && meta.PutGen() != *putGen) {
+		return nil, false, nil
+	}
+	if err := pendingTerminalError(meta); err != nil {
+		if putGen != nil {
+			return nil, false, nil
+		}
+		return nil, false, err
 	}
 	updated := cloneWriteBackMeta(meta)
+	updated.PutGeneration = meta.PutGen()
 	updated.Mode = mode & posixPermissionModeMask
 	updated.HasMode = true
 	updated.LayerClean = false
 	updated.Generation = idx.nextGen.Add(1)
+	updated.ModeGeneration = updated.Generation
 	updated.Mtime = time.Now()
 
 	metaBytes, err := json.Marshal(&updated)
 	if err != nil {
-		return fmt.Errorf("pending index marshal mode: %w", err)
+		return nil, false, fmt.Errorf("pending index marshal mode: %w", err)
 	}
 	if idx.journal != nil {
 		if err := idx.journal.Append(JournalEntry{Op: JournalPendingMeta, Path: remotePath, Meta: metaBytes}); err != nil {
-			return fmt.Errorf("pending index journal mode: %w", err)
+			return nil, false, fmt.Errorf("pending index journal mode: %w", err)
 		}
 		if err := idx.journal.FsyncShared(); err != nil {
-			return fmt.Errorf("pending index sync mode: %w", err)
+			return nil, false, idx.compensateModeSyncFailureLocked(meta, &updated, err)
 		}
 	} else {
 		metaPath := filepath.Join(idx.dir, HashPath(remotePath)+".meta")
-		if err := idx.writeFile(metaPath, metaBytes); err != nil {
-			return fmt.Errorf("pending index update mode: %w", err)
+		installed, err := persistModeMeta(metaPath, meta, &updated, idx.writeFile)
+		if err != nil {
+			if installed != nil {
+				idx.mu.Lock()
+				idx.items[remotePath] = installed
+				idx.mu.Unlock()
+			}
+			return nil, false, fmt.Errorf("pending index update mode: %w", err)
 		}
 	}
 	cp := updated
+	idx.mu.Lock()
 	idx.items[remotePath] = &cp
-	return nil
+	idx.mu.Unlock()
+	out := updated
+	return &out, true, nil
+}
+
+// compensateModeSyncFailureLocked runs under the path lock; WAL I/O never holds idx.mu. A full
+// candidate frame may have survived the failed sync. Only a confirmed durable
+// compensation makes rejection definite; a crash before that point is unknown.
+// Never truncate this WAL: other paths share its append and group-commit tail.
+func (idx *PendingIndex) compensateModeSyncFailureLocked(previous, attempted *WriteBackMeta, syncErr error) error {
+	rollback := cloneWriteBackMeta(previous)
+	rollback.PutGeneration = previous.PutGen()
+	rollback.Generation = idx.nextGen.Add(1)
+	rollback.Mtime = time.Now()
+	if !rollback.Mtime.After(attempted.Mtime) {
+		rollback.Mtime = attempted.Mtime.Add(time.Nanosecond)
+	}
+
+	raw, err := json.Marshal(&rollback)
+	if err == nil {
+		err = idx.journal.Append(JournalEntry{Op: JournalPendingMeta, Path: rollback.Path, Meta: raw})
+	}
+	if err == nil {
+		err = idx.journal.FsyncShared()
+	}
+	if err == nil {
+		idx.mu.Lock()
+		idx.items[rollback.Path] = &rollback
+		idx.mu.Unlock()
+		return fmt.Errorf("pending index sync mode (compensated): %w", syncErr)
+	}
+	// Runtime progress stops even if the additional durable conflict write
+	// fails. Its failure remains explicit: restart safety cannot be promised
+	// when neither the compensation nor the conflict fence is confirmed.
+	rollback.Kind = PendingConflict
+	rollback.restagedOverConflict = false
+	rollback.ModeOutcomeUnknown = true
+	idx.mu.Lock()
+	idx.items[rollback.Path] = &rollback
+	idx.mu.Unlock()
+	conflictErr := idx.writeMetaFile(&rollback)
+	return fmt.Errorf("pending index compensate mode: %w", errors.Join(ErrModeUpdateOutcomeUnknown, syncErr, err, conflictErr))
 }
 
 // MarkConflict marks a pending entry as conflicted so that RecoverPending
@@ -1387,6 +1521,7 @@ func (idx *PendingIndex) MarkConflict(remotePath string) error {
 	// Build a copy with the conflict marker for disk persistence.
 	conflicted := *meta
 	conflicted.Kind = PendingConflict
+	conflicted.restagedOverConflict = false
 	idx.mu.RUnlock()
 
 	// Persist to disk first so crash recovery also sees the conflict marker.
@@ -1403,6 +1538,7 @@ func (idx *PendingIndex) MarkConflict(remotePath string) error {
 	idx.mu.Lock()
 	if m, exists := idx.items[remotePath]; exists {
 		m.Kind = PendingConflict
+		m.restagedOverConflict = false
 	}
 	idx.mu.Unlock()
 	return nil
@@ -1434,6 +1570,8 @@ func (idx *PendingIndex) EnsureConflictMarker(remotePath string) error {
 	}
 	gen := idx.nextGen.Add(1)
 	meta.Generation = gen
+	meta.PutGeneration = gen
+	meta.OriginPutGeneration = gen
 	if err := idx.writeMetaFile(&meta); err != nil {
 		return fmt.Errorf("pending index witness marker for %s: %w", remotePath, err)
 	}
@@ -1458,6 +1596,20 @@ func (idx *PendingIndex) MarkConflictIfGeneration(remotePath string, expectedGen
 	if expectedGen == 0 {
 		return true, idx.MarkConflict(remotePath)
 	}
+	return idx.markConflictIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.Generation == expectedGen })
+}
+
+// MarkConflictIfPutGeneration is MarkConflictIfGeneration matched against the
+// payload-installation generation (PutGen), so an in-place UpdateMode bump does
+// not prevent marking a terminally failed payload as conflicted.
+func (idx *PendingIndex) MarkConflictIfPutGeneration(remotePath string, expectedPutGen uint64) (bool, error) {
+	if expectedPutGen == 0 {
+		return true, idx.MarkConflict(remotePath)
+	}
+	return idx.markConflictIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.PutGen() == expectedPutGen })
+}
+
+func (idx *PendingIndex) markConflictIfMatch(remotePath string, match func(*WriteBackMeta) bool) (bool, error) {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
@@ -1467,12 +1619,13 @@ func (idx *PendingIndex) MarkConflictIfGeneration(remotePath string, expectedGen
 		idx.mu.RUnlock()
 		return true, nil
 	}
-	if meta.Generation != expectedGen {
+	if meta == nil || !match(meta) {
 		idx.mu.RUnlock()
 		return false, nil
 	}
 	conflicted := *meta
 	conflicted.Kind = PendingConflict
+	conflicted.restagedOverConflict = false
 	idx.mu.RUnlock()
 
 	metaBytes, err := json.Marshal(&conflicted)
@@ -1485,8 +1638,9 @@ func (idx *PendingIndex) MarkConflictIfGeneration(remotePath string, expectedGen
 	}
 
 	idx.mu.Lock()
-	if m, exists := idx.items[remotePath]; exists && m.Generation == expectedGen {
+	if m, exists := idx.items[remotePath]; exists && m != nil && match(m) {
 		m.Kind = PendingConflict
+		m.restagedOverConflict = false
 		idx.mu.Unlock()
 		return true, nil
 	}
@@ -1507,17 +1661,32 @@ func (idx *PendingIndex) MarkCommittedIfGeneration(remotePath string, expectedGe
 	if expectedGen == 0 {
 		return false, nil
 	}
+	return idx.markCommittedIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.Generation == expectedGen }, shadowGen)
+}
+
+// MarkCommittedIfPutGeneration is MarkCommittedIfGeneration matched against the
+// payload-installation generation (PutGen). The persisted fence records the
+// entry's current Generation so crash recovery also eclipses any WAL frames
+// written by in-place metadata updates (e.g. UpdateMode) on this payload.
+func (idx *PendingIndex) MarkCommittedIfPutGeneration(remotePath string, expectedPutGen uint64, shadowGen ContentGen) (bool, error) {
+	if expectedPutGen == 0 {
+		return false, nil
+	}
+	return idx.markCommittedIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.PutGen() == expectedPutGen }, shadowGen)
+}
+
+func (idx *PendingIndex) markCommittedIfMatch(remotePath string, match func(*WriteBackMeta) bool, shadowGen ContentGen) (bool, error) {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
 	idx.mu.Lock()
 	idx.ensureCommittedFencesLoadedLocked()
 	meta, ok := idx.items[remotePath]
-	if !ok || meta.Generation != expectedGen {
+	if !ok || meta == nil || !match(meta) {
 		idx.mu.Unlock()
 		return false, nil
 	}
-	fence := CommittedFence{Path: remotePath, Generation: expectedGen, ShadowGen: shadowGen}
+	fence := CommittedFence{Path: remotePath, Generation: meta.Generation, ShadowGen: shadowGen}
 	journal := idx.journal
 	idx.mu.Unlock()
 
@@ -1533,17 +1702,13 @@ func (idx *PendingIndex) MarkCommittedIfGeneration(remotePath string, expectedGe
 	}
 
 	idx.mu.Lock()
-	if m, exists := idx.items[remotePath]; exists && m.Generation == expectedGen {
+	if m, exists := idx.items[remotePath]; exists && m != nil && match(m) {
 		delete(idx.items, remotePath)
-		// This fence replaces whatever an earlier (unreadable) file described for
-		// the hash, so the mask must not survive it.
 		if idx.fenceMask != nil {
 			delete(idx.fenceMask, HashPath(remotePath))
 		}
 		idx.fences[remotePath] = fence
 		idx.mu.Unlock()
-		// The entry is gone from memory under the same path lock the fence
-		// write took, so this disk removal cannot race a newer .meta.
 		_ = os.Remove(filepath.Join(idx.dir, HashPath(remotePath)+".meta"))
 		return true, nil
 	}
@@ -1628,14 +1793,23 @@ func (idx *PendingIndex) putInternal(meta WriteBackMeta) (uint64, error) {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 	idx.mu.RLock()
-	if previous := idx.items[remotePath]; previous != nil && previous.Kind == PendingConflict {
-		meta.Kind = PendingConflict
+	meta.restagedOverConflict = false
+	if meta.Kind != PendingConflict {
+		if previous := idx.items[remotePath]; previous != nil && previous.Kind == PendingConflict {
+			meta.Kind = PendingConflict
+			meta.restagedOverConflict = true
+		}
 	}
 	idx.mu.RUnlock()
 	meta.Mtime = time.Now()
 	meta.CreatedAt = meta.Mtime
 	gen := idx.nextGen.Add(1)
 	meta.Generation = gen
+	meta.PutGeneration = gen
+	meta.OriginPutGeneration = gen
+	if meta.HasMode {
+		meta.ModeGeneration = gen
+	}
 
 	// Durable publication first, then the in-memory publish.
 	metaBytes, err := json.Marshal(meta)

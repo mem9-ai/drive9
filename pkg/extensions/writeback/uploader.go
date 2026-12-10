@@ -40,6 +40,7 @@ type StagingGens struct {
 	PendingIndexGen    uint64
 	ShadowGen          staging.ContentGen
 	TerminalFailureSeq uint64
+	ModePending        bool
 }
 
 // SnapshotStagingGensFunc snapshots the pendingIndex and shadowStore
@@ -113,6 +114,18 @@ type WriteBackUploader struct {
 	// row — hands the backend bytes the queue's own recovery is about to
 	// contradict. Callers fall back to the queue track.
 	LedgerOwned func(localPath string) bool
+	// NeedsQueueWait reports whether localPath holds an authoritative wbCache
+	// image while an older/unwinding CommitQueue worker is still active on it.
+	NeedsQueueWait func(localPath string) bool
+	// WaitBeforeSync optionally waits out any superseded or unwinding async
+	// commit-queue work on localPath before UploadSync acquires the uploader
+	// path gate, so a superseding wbCache image orders behind the older
+	// queue worker without falsely reporting errLedgerOwned.
+	WaitBeforeSync func(ctx context.Context, localPath string) error
+	// WaitBeforeBackground waits out any superseded or unwinding async
+	// commit-queue work on localPath before a background worker acquires the
+	// uploader path gate, without imposing foreground FUSE slice timeouts.
+	WaitBeforeBackground func(ctx context.Context, localPath string) bool
 	// RecordLanding observes every successful upload with EXACTLY the
 	// bytes that were published (both the background worker and the sync
 	// path), read under the same generation gate as the upload's meta
@@ -333,6 +346,45 @@ func (u *WriteBackUploader) isSelfFenced() bool {
 	}
 }
 
+func (u *WriteBackUploader) backgroundWaitContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if u.selfFenced == nil {
+		return ctx, cancel
+	}
+	if u.isSelfFenced() {
+		cancel()
+		return ctx, cancel
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-u.selfFenced:
+			cancel()
+		case <-done:
+		}
+	}()
+	return ctx, func() {
+		close(done)
+		cancel()
+	}
+}
+
+func (u *WriteBackUploader) needsBackgroundQueueWait(localPath string) bool {
+	return u.NeedsQueueWait != nil && (u.WaitBeforeBackground != nil || u.WaitBeforeSync != nil) && u.NeedsQueueWait(localPath)
+}
+
+func (u *WriteBackUploader) waitBeforeBackground(localPath string) bool {
+	waitCtx, waitCancel := u.backgroundWaitContext()
+	defer waitCancel()
+	if u.WaitBeforeBackground != nil {
+		return u.WaitBeforeBackground(waitCtx, localPath)
+	}
+	if u.WaitBeforeSync != nil {
+		return u.WaitBeforeSync(waitCtx, localPath) == nil
+	}
+	return true
+}
+
 // abandonLayer stops dispatching writes but leaves staged images on disk.
 func (u *WriteBackUploader) abandonLayer() {
 	u.queueMu.Lock()
@@ -539,17 +591,45 @@ func (u *WriteBackUploader) UploadSyncWithRevision(ctx context.Context, localPat
 
 // Metadata identifies the completed cache operation; nil means no entry was consumed.
 func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPath string) (int64, *staging.WriteBackMeta, error) {
-	if u.ledgerOwnedRefused(localPath) {
-		return 0, nil, errLedgerOwned
+	// Own the gate through cache cleanup, just like uploadOne, re-checking
+	// NeedsQueueWait under the gate so a CommitQueue upload started while this
+	// caller waited on acquirePathContext cannot race an LWW overwrite.
+	var release func()
+	for {
+		if u.isSelfFenced() {
+			return 0, nil, errLayerRolledBack
+		}
+		if u.ledgerOwnedRefused(localPath) {
+			return 0, nil, errLedgerOwned
+		}
+		if u.WaitBeforeSync != nil {
+			if err := u.WaitBeforeSync(ctx, localPath); err != nil {
+				return 0, nil, err
+			}
+			if u.ledgerOwnedRefused(localPath) {
+				return 0, nil, errLedgerOwned
+			}
+		}
+		var err error
+		release, err = u.acquirePathContext(ctx, localPath)
+		if err != nil {
+			return 0, nil, err
+		}
+		if u.isSelfFenced() {
+			release()
+			return 0, nil, errLayerRolledBack
+		}
+		if u.ledgerOwnedRefused(localPath) {
+			release()
+			return 0, nil, errLedgerOwned
+		}
+		if u.NeedsQueueWait != nil && u.WaitBeforeSync != nil && u.NeedsQueueWait(localPath) {
+			release()
+			continue
+		}
+		break
 	}
-	// Own the gate through cache cleanup, just like uploadOne. A wait alone
-	// leaves a gap in which a background or second synchronous upload can
-	// publish the same generation and trigger a false revision conflict.
-	release := u.acquirePath(localPath)
 	defer release()
-	if u.isSelfFenced() {
-		return 0, nil, errLayerRolledBack
-	}
 
 	// One atomic lookup under the path lock: the state carries the reason, so a
 	// PendingChmod record (no .dat by design) is not mistaken for a pruned pair,
@@ -570,6 +650,8 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		}
 	})
 	switch viewState {
+	case staging.StagedViewTerminal:
+		return 0, nil, fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, localPath, viewErr)
 	case staging.StagedViewNoMeta:
 		// Nothing staged. Either the background upload we waited for consumed
 		// it, or its only copy was pruned earlier: the terminal-failure record
@@ -579,7 +661,8 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		}
 		return 0, nil, nil
 	case staging.StagedViewPendingChmod:
-		if err := u.applyPendingChmod(ctx, localPath, meta, meta.Generation, true); err != nil {
+		syncGens.WriteBackGen = meta.Generation
+		if err := u.applyPendingChmod(ctx, localPath, meta, syncGens, true); err != nil {
 			return 0, nil, err
 		}
 		return 0, meta, nil
@@ -672,7 +755,9 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 			return 0, nil, fmt.Errorf("%w; mark chmod pending: %v", err, markErr)
 		}
 		if u.OnSuccess != nil {
-			u.OnSuccess(*meta, committedRev, successGens)
+			pendingGens := successGens
+			pendingGens.ModePending = true
+			u.OnSuccess(*meta, committedRev, pendingGens)
 		}
 		return 0, nil, err
 	}
@@ -692,6 +777,9 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 func expectedRevisionForWriteBack(meta *staging.WriteBackMeta) (int64, error) {
 	if meta == nil {
 		return -1, fmt.Errorf("missing writeback metadata")
+	}
+	if meta.Kind == staging.PendingConflict || meta.ModeOutcomeUnknown {
+		return -1, fmt.Errorf("%w: %s has terminal pending metadata", errCommitTerminalRecovered, meta.Path)
 	}
 	if meta.Kind == staging.PendingChmod {
 		return -1, fmt.Errorf("data already uploaded for %s; chmod pending", meta.Path)
@@ -914,6 +1002,15 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 
 	for i, localPath := range distinct {
 		rel := releases[i]
+		if u.ledgerOwnedRefused(localPath) {
+			rel()
+			continue
+		}
+		if u.needsBackgroundQueueWait(localPath) {
+			rel()
+			fallback = append(fallback, localPath)
+			continue
+		}
 		var stagingGens StagingGens
 		meta, data, state, viewErr := u.cache.GetMetaAndViewStateWithCallback(localPath, func() {
 			if u.SnapshotStagingGens != nil {
@@ -921,6 +1018,10 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 			}
 		})
 		switch state {
+		case staging.StagedViewTerminal:
+			safeLogPrintf("writeback upload skipped for %s: %v", localPath, viewErr)
+			rel()
+			continue
 		case staging.StagedViewNoMeta:
 			rel()
 			continue
@@ -1055,7 +1156,9 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 					safeLogPrintf("writeback upload data committed for %s; chmod remains pending", c.path)
 				}
 				if u.OnSuccess != nil {
-					u.OnSuccess(*c.meta, committedRev, c.stagingGens)
+					pendingGens := c.stagingGens
+					pendingGens.ModePending = true
+					u.OnSuccess(*c.meta, committedRev, pendingGens)
 				}
 				c.release()
 				continue
@@ -1083,8 +1186,20 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 // ensuring per-path serialization. Returns a release function that the caller
 // must call when the upload is done.
 func (u *WriteBackUploader) acquirePath(localPath string) func() {
+	release, _ := u.acquirePathContext(context.Background(), localPath)
+	return release
+}
+
+func (u *WriteBackUploader) acquirePathContext(ctx context.Context, localPath string) (func(), error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		u.inflightMu.Lock()
+		if err := ctx.Err(); err != nil {
+			u.inflightMu.Unlock()
+			return nil, err
+		}
 		ps, ok := u.inflight[localPath]
 		if !ok {
 			// No in-flight upload — register ours.
@@ -1099,20 +1214,42 @@ func (u *WriteBackUploader) acquirePath(localPath string) func() {
 				}
 				u.inflightMu.Unlock()
 				close(ps.done)
-			}
+			}, nil
 		}
 		u.inflightMu.Unlock()
 		// Wait for existing upload to finish, then retry.
-		<-ps.done
+		select {
+		case <-ps.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 
 func (u *WriteBackUploader) uploadOne(localPath string) {
-	release := u.acquirePath(localPath)
-	defer release()
-	if u.isSelfFenced() {
-		return
+	var release func()
+	for {
+		if u.isSelfFenced() || u.ledgerOwnedRefused(localPath) {
+			return
+		}
+		if u.needsBackgroundQueueWait(localPath) {
+			if !u.waitBeforeBackground(localPath) {
+				return
+			}
+			continue
+		}
+		release = u.acquirePath(localPath)
+		if u.isSelfFenced() || u.ledgerOwnedRefused(localPath) {
+			release()
+			return
+		}
+		if u.needsBackgroundQueueWait(localPath) {
+			release()
+			continue
+		}
+		break
 	}
+	defer release()
 
 	// One atomic lookup: the callback captures the staging-store generations
 	// under the same path lock, so a concurrent same-path write cannot leave a
@@ -1121,13 +1258,21 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 	meta, data, state, viewErr := u.cache.GetMetaAndViewStateWithCallback(localPath, func() {
 		if u.SnapshotStagingGens != nil {
 			stagingGens = u.SnapshotStagingGens(localPath)
+			return
+		}
+		if u.TerminalFailureSeq != nil {
+			stagingGens.TerminalFailureSeq = u.TerminalFailureSeq(localPath)
 		}
 	})
 	switch state {
+	case staging.StagedViewTerminal:
+		safeLogPrintf("writeback upload skipped for %s: %v", localPath, viewErr)
+		return
 	case staging.StagedViewNoMeta:
 		return // Already uploaded or removed.
 	case staging.StagedViewPendingChmod:
-		_ = u.applyPendingChmod(context.Background(), localPath, meta, meta.Generation, false)
+		stagingGens.WriteBackGen = meta.Generation
+		_ = u.applyPendingChmod(context.Background(), localPath, meta, stagingGens, false)
 		return
 	case staging.StagedViewNoData:
 		_ = u.stagedViewLost(localPath, viewErr)
@@ -1243,7 +1388,9 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 			safeLogPrintf("writeback upload data committed for %s; chmod remains pending", localPath)
 		}
 		if u.OnSuccess != nil {
-			u.OnSuccess(*meta, committedRev, stagingGens)
+			pendingGens := stagingGens
+			pendingGens.ModePending = true
+			u.OnSuccess(*meta, committedRev, pendingGens)
 		}
 		safeLogPrintf("%v (will retry on next mount)", modeErr)
 		return
@@ -1262,7 +1409,7 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 	}
 }
 
-func (u *WriteBackUploader) applyPendingChmod(ctx context.Context, localPath string, meta *staging.WriteBackMeta, gen uint64, sync bool) error {
+func (u *WriteBackUploader) applyPendingChmod(ctx context.Context, localPath string, meta *staging.WriteBackMeta, gens StagingGens, sync bool) error {
 	chmodCtx, chmodCancel := context.WithTimeout(ctx, 30*time.Second)
 	err := u.applyMode(chmodCtx, meta)
 	chmodCancel()
@@ -1277,12 +1424,12 @@ func (u *WriteBackUploader) applyPendingChmod(ctx context.Context, localPath str
 		return nil
 	}
 
-	u.cache.RemoveIfGeneration(localPath, gen)
+	u.cache.RemoveIfGeneration(localPath, gens.WriteBackGen)
 	if u.perf != nil {
 		u.perf.uploaderSuccess.add(1)
 	}
 	if u.OnSuccess != nil {
-		u.OnSuccess(*meta, 0, StagingGens{WriteBackGen: gen})
+		u.OnSuccess(*meta, 0, gens)
 	}
 	return nil
 }

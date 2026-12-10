@@ -32,9 +32,12 @@ var ErrStagedViewLost = errors.New("staged image was lost")
 // process left. That is what keeps ViewLossCount O(1) on the syncfs path and the
 // prefix helpers off the directory on every rename.
 type ViewLoss struct {
-	Path       string `json:"path"`
-	Generation uint64 `json:"generation"`
-	Error      string `json:"error,omitempty"`
+	Path                    string `json:"path"`
+	Generation              uint64 `json:"generation"`
+	Error                   string `json:"error,omitempty"`
+	OriginResourceID        string `json:"origin_resource_id,omitempty"`
+	OriginBornAfterCacheGen uint64 `json:"origin_born_after_gen,omitempty"`
+	OriginUnlandedNew       bool   `json:"origin_unlanded_new,omitempty"`
 }
 
 // lostFile is the on-disk view-loss marker for a remote path.
@@ -48,7 +51,23 @@ func lostHash(remotePath string) string { return HashPath(remotePath) }
 // writeViewLoss persists a loss for the path and reminds this process about it.
 // The caller holds the path lock.
 func (c *WriteBackCache) writeViewLoss(remotePath string, gen uint64, err error) {
-	loss := ViewLoss{Path: remotePath, Generation: gen}
+	c.mu.Lock()
+	var origin OriginProvenance
+	if prevGen, ok := c.lostGens[remotePath]; ok && prevGen == gen {
+		origin = c.lostOrigins[remotePath]
+	}
+	c.mu.Unlock()
+	c.writeViewLossWithOrigin(remotePath, gen, origin, err)
+}
+
+func (c *WriteBackCache) writeViewLossWithOrigin(remotePath string, gen uint64, origin OriginProvenance, err error) {
+	loss := ViewLoss{
+		Path:                    remotePath,
+		Generation:              gen,
+		OriginResourceID:        origin.ResourceID,
+		OriginBornAfterCacheGen: origin.BornAfterCacheGen,
+		OriginUnlandedNew:       origin.UnlandedNew,
+	}
 	if err != nil {
 		loss.Error = err.Error()
 	}
@@ -60,17 +79,17 @@ func (c *WriteBackCache) writeViewLoss(remotePath string, gen uint64, err error)
 		}
 	}
 	c.mu.Lock()
-	c.recordViewLossLocked(remotePath, gen)
+	c.recordViewLossWithOriginLocked(remotePath, gen, origin)
 	c.mu.Unlock()
 }
 
-// notePrunedViewLocked installs the in-process loss record for a pair this
-// critical section just pruned. It must be called while still holding c.mu
+// notePrunedViewWithOriginLocked installs the in-process loss record for a pair
+// this critical section just pruned. It must be called while still holding c.mu
 // (together with the prune) so a concurrent drain — which reads PendingSummary
 // and ViewLossCount under that same lock — never observes both counters at zero
 // while the durable marker is still being written.
-func (c *WriteBackCache) notePrunedViewLocked(remotePath string, gen uint64) {
-	c.recordViewLossLocked(remotePath, gen)
+func (c *WriteBackCache) notePrunedViewWithOriginLocked(remotePath string, gen uint64, origin OriginProvenance) {
+	c.recordViewLossWithOriginLocked(remotePath, gen, origin)
 }
 
 // recordViewLossLocked installs the in-process record for a path and drops any
@@ -82,16 +101,36 @@ func (c *WriteBackCache) notePrunedViewLocked(remotePath string, gen uint64) {
 // rekeyViewLoss treat it as a real value. Such a record keeps the path failing
 // closed through lostUnknown instead.
 func (c *WriteBackCache) recordViewLossLocked(remotePath string, gen uint64) {
+	c.recordViewLossWithOriginLocked(remotePath, gen, OriginProvenance{})
+}
+
+func (c *WriteBackCache) recordViewLossWithOriginLocked(remotePath string, gen uint64, origin OriginProvenance) {
+	delete(c.pendingLossRemovals, remotePath)
 	if gen == 0 || gen == ^uint64(0) {
 		if _, ok := c.lostGens[remotePath]; !ok {
 			c.markLostUnknownLocked(lostHash(remotePath))
+			if origin != (OriginProvenance{}) {
+				if c.lostOrigins == nil {
+					c.lostOrigins = make(map[string]OriginProvenance)
+				}
+				c.lostOrigins[remotePath] = origin
+			}
 		}
 		return
 	}
+	prevGen, hadPrev := c.lostGens[remotePath]
 	if c.lostGens == nil {
 		c.lostGens = make(map[string]uint64)
 	}
 	c.lostGens[remotePath] = gen
+	if c.lostOrigins == nil {
+		c.lostOrigins = make(map[string]OriginProvenance)
+	}
+	if origin != (OriginProvenance{}) {
+		c.lostOrigins[remotePath] = origin
+	} else if !hadPrev || prevGen != gen {
+		delete(c.lostOrigins, remotePath)
+	}
 	if c.lostUnknown != nil {
 		delete(c.lostUnknown, lostHash(remotePath))
 	}
@@ -101,6 +140,9 @@ func (c *WriteBackCache) recordViewLossLocked(remotePath string, gen uint64) {
 // c.mu.
 func (c *WriteBackCache) forgetViewLossLocked(remotePath string) {
 	delete(c.lostGens, remotePath)
+	delete(c.lostOrigins, remotePath)
+	delete(c.unsyncedLosses, remotePath)
+	delete(c.pendingLossRemovals, remotePath)
 	if c.lostUnknown != nil {
 		delete(c.lostUnknown, lostHash(remotePath))
 	}
@@ -115,6 +157,42 @@ func (c *WriteBackCache) markLostUnknownLocked(hash string) {
 	c.lostUnknown[hash] = struct{}{}
 }
 
+func (c *WriteBackCache) recordLostPrefixLocked(prefix string) {
+	if prefix == "" {
+		return
+	}
+	if c.lostPrefixes == nil {
+		c.lostPrefixes = make(map[string]struct{})
+	}
+	c.lostPrefixes[prefix] = struct{}{}
+}
+
+func (c *WriteBackCache) hasScopedUnattributableLossLocked(remotePath string) bool {
+	if c.lostAllPaths {
+		return true
+	}
+	for prefix := range c.lostPrefixes {
+		exact := strings.TrimSuffix(prefix, "/")
+		if remotePath == exact || strings.HasPrefix(remotePath, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasUnattributableLoss reports whether remotePath falls under an unreadable or
+// corrupt recovery scope whose prior mode/payload obligations cannot be proven
+// clean.
+func (c *WriteBackCache) HasUnattributableLoss(remotePath string) bool {
+	if c == nil || remotePath == "" {
+		return false
+	}
+	c.mu.Lock()
+	ok := c.hasScopedUnattributableLossLocked(remotePath)
+	c.mu.Unlock()
+	return ok
+}
+
 // ViewLoss reports the recorded loss for a path, if any: from the in-process
 // map first, then from the durable marker a previous process may have left.
 func (c *WriteBackCache) ViewLoss(remotePath string) error {
@@ -124,8 +202,12 @@ func (c *WriteBackCache) ViewLoss(remotePath string) error {
 	c.mu.Lock()
 	gen, ok := c.lostGens[remotePath]
 	_, unkOK := c.lostUnknown[lostHash(remotePath)]
+	scopedLoss := c.hasScopedUnattributableLossLocked(remotePath)
 	dirUnreadable := c.lostDirUnreadable
 	c.mu.Unlock()
+	if scopedLoss {
+		return fmt.Errorf("%w: unattributable rename recovery loss (%s)", ErrStagedViewLost, remotePath)
+	}
 	if ok {
 		return fmt.Errorf("%w: staged image for %s (generation %d) was pruned", ErrStagedViewLost, remotePath, gen)
 	}
@@ -176,8 +258,26 @@ func (c *WriteBackCache) ClearViewLossIfGeneration(remotePath string, gen uint64
 		return
 	}
 	pl := c.AcquirePathLock(remotePath)
-	defer c.ReleasePathLock(remotePath, pl)
 	c.clearViewLossLocked(remotePath, gen)
+	c.ReleasePathLock(remotePath, pl)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
+}
+
+// ClearViewLossIfGenerationWithOrigin is ClearViewLossIfGeneration carrying the
+// landing image's provenance so self-recovery by the moved object across an
+// overlapping rename is not misrecorded as a foreign displacement.
+func (c *WriteBackCache) ClearViewLossIfGenerationWithOrigin(remotePath string, gen uint64, origin OriginProvenance) {
+	if c == nil {
+		return
+	}
+	pl := c.AcquirePathLock(remotePath)
+	c.clearViewLossWithOriginLocked(remotePath, gen, origin, true)
+	c.ReleasePathLock(remotePath, pl)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
 }
 
 // ClearViewLoss drops any loss record for a path unconditionally. It is for
@@ -191,14 +291,36 @@ func (c *WriteBackCache) ClearViewLoss(remotePath string) {
 		return
 	}
 	pl := c.AcquirePathLock(remotePath)
-	defer c.ReleasePathLock(remotePath, pl)
 	c.clearViewLossLocked(remotePath, ^uint64(0))
+	c.ReleasePathLock(remotePath, pl)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
+}
+
+// ClearViewLossWithOrigin is ClearViewLoss carrying the staging handle's
+// provenance so self-recovery by the moved object across an overlapping rename
+// does not leave a stale DisplacedLosses marker on the destination.
+func (c *WriteBackCache) ClearViewLossWithOrigin(remotePath string, origin OriginProvenance) {
+	if c == nil {
+		return
+	}
+	pl := c.AcquirePathLock(remotePath)
+	c.clearViewLossWithOriginLocked(remotePath, ^uint64(0), origin, true)
+	c.ReleasePathLock(remotePath, pl)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
 }
 
 // clearViewLossForNewStagingLocked drops any record for the path: a fresh
 // staging supersedes it. The caller holds the path lock.
 func (c *WriteBackCache) clearViewLossForNewStagingLocked(remotePath string) {
-	c.clearViewLossLocked(remotePath, ^uint64(0))
+	c.clearViewLossWithOriginLocked(remotePath, ^uint64(0), OriginProvenance{}, false)
+}
+
+func (c *WriteBackCache) clearViewLossForNewStagingWithOriginLocked(remotePath string, origin OriginProvenance) {
+	c.clearViewLossWithOriginLocked(remotePath, ^uint64(0), origin, true)
 }
 
 // clearViewLossLocked drops the record when the lost generation is at or below
@@ -208,6 +330,10 @@ func (c *WriteBackCache) clearViewLossForNewStagingLocked(remotePath string) {
 // at or below gen and unlinked): dropping it first would let a concurrent drain
 // observe ViewLossCount() == 0 over a marker that is still on disk.
 func (c *WriteBackCache) clearViewLossLocked(remotePath string, gen uint64) {
+	c.clearViewLossWithOriginLocked(remotePath, gen, OriginProvenance{}, false)
+}
+
+func (c *WriteBackCache) clearViewLossWithOriginLocked(remotePath string, gen uint64, clearOrigin OriginProvenance, hasClearOrigin bool) {
 	c.mu.Lock()
 	memGen, memOK := c.lostGens[remotePath]
 	_, unkOK := c.lostUnknown[lostHash(remotePath)]
@@ -232,12 +358,34 @@ func (c *WriteBackCache) clearViewLossLocked(remotePath string, gen uint64) {
 	if unkOK && gen != ^uint64(0) {
 		return
 	}
+	c.preserveDisplacedIntentLoss(remotePath, diskOK, loss, clearOrigin, hasClearOrigin)
+	c.mu.Lock()
+	if rm, hasRm := c.pendingLossRemovals[remotePath]; hasRm && rm.afterDst != "" {
+		if _, dstUnsynced := c.unsyncedLosses[rm.afterDst]; dstUnsynced {
+			targetGen := rm.gen
+			if unkOK || (diskOK && loss.Generation == ^uint64(0)) {
+				targetGen = ^uint64(0)
+			} else {
+				if memOK && memGen <= gen && memGen > targetGen {
+					targetGen = memGen
+				}
+				if diskOK && loss.Generation <= gen && loss.Generation > targetGen {
+					targetGen = loss.Generation
+				}
+			}
+			c.recordPendingLossRemovalAfterLocked(remotePath, targetGen, rm.afterDst)
+			c.mu.Unlock()
+			return
+		}
+	}
+	c.mu.Unlock()
 	if !diskOK {
 		c.mu.Lock()
 		liveGen, liveOK := c.lostGens[remotePath]
 		_, liveUnkOK := c.lostUnknown[lostHash(remotePath)]
 		if (!liveOK || liveGen <= gen) && (!liveUnkOK || gen == ^uint64(0)) {
 			c.forgetViewLossLocked(remotePath)
+			c.clearUnsyncedLossAtOrBelowLocked(remotePath, gen)
 		}
 		c.mu.Unlock()
 		return
@@ -262,6 +410,7 @@ func (c *WriteBackCache) clearViewLossLocked(remotePath string, gen uint64) {
 	_, liveUnkOK := c.lostUnknown[lostHash(remotePath)]
 	if (!liveOK || liveGen <= gen) && (!liveUnkOK || gen == ^uint64(0)) {
 		c.forgetViewLossLocked(remotePath)
+		c.clearUnsyncedLossAtOrBelowLocked(remotePath, gen)
 	}
 	c.mu.Unlock()
 	// The removal must survive a crash: a resurrected marker would fail barriers
@@ -302,7 +451,7 @@ func (c *WriteBackCache) HasViewLossPrefix(prefix string) bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.lostDirUnreadable || len(c.lostUnknown) > 0 {
+	if c.lostDirUnreadable || c.lostAllPaths || len(c.lostUnknown) > 0 || len(c.lostPrefixes) > 0 {
 		return true
 	}
 	for path := range c.lostGens {
@@ -332,9 +481,21 @@ func (c *WriteBackCache) RekeyViewLoss(oldPath, newPath string) {
 	}
 	pf := c.AcquirePathLock(first)
 	ps := c.AcquirePathLock(second)
-	defer c.ReleasePathLock(second, ps)
-	defer c.ReleasePathLock(first, pf)
 	c.rekeyViewLoss(oldPath, newPath)
+	c.ReleasePathLock(second, ps)
+	c.ReleasePathLock(first, pf)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
+}
+
+func (c *WriteBackCache) retargetPendingLossAfterDstLocked(oldDst, newDst string) {
+	for srcPath, rm := range c.pendingLossRemovals {
+		if rm.afterDst == oldDst && srcPath != newDst {
+			rm.afterDst = newDst
+			c.pendingLossRemovals[srcPath] = rm
+		}
+	}
 }
 
 // rekeyViewLoss is RekeyViewLoss for a caller that already holds both sorted
@@ -346,11 +507,18 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 	}
 	c.mu.Lock()
 	gen, ok := c.lostGens[oldPath]
+	origin := c.lostOrigins[oldPath]
 	_, unkOK := c.lostUnknown[lostHash(oldPath)]
+	scopedLoss := c.hasScopedUnattributableLossLocked(oldPath)
 	dirUnreadable := c.lostDirUnreadable
+	if rm, hasRm := c.pendingLossRemovals[oldPath]; hasRm && rm.afterDst != "" && !scopedLoss &&
+		(rm.gen == ^uint64(0) || (!unkOK && (!ok || gen <= rm.gen))) {
+		c.mu.Unlock()
+		return
+	}
 	c.mu.Unlock()
-	unattributable := unkOK
-	if !ok && !unkOK {
+	unattributable := unkOK || scopedLoss
+	if !ok && !unattributable {
 		if !dirUnreadable {
 			return
 		}
@@ -362,6 +530,11 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 			unattributable = true
 		} else {
 			gen = loss.Generation
+			origin = OriginProvenance{
+				ResourceID:        loss.OriginResourceID,
+				BornAfterCacheGen: loss.OriginBornAfterCacheGen,
+				UnlandedNew:       loss.OriginUnlandedNew,
+			}
 		}
 	}
 
@@ -372,7 +545,13 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 	// One payload for both cases: an unattributable marker is persisted with a
 	// zero generation, which both readers already treat as unattributable (and it
 	// never advances nextGen).
-	marker := ViewLoss{Path: newPath, Generation: gen}
+	marker := ViewLoss{
+		Path:                    newPath,
+		Generation:              gen,
+		OriginResourceID:        origin.ResourceID,
+		OriginBornAfterCacheGen: origin.BornAfterCacheGen,
+		OriginUnlandedNew:       origin.UnlandedNew,
+	}
 	if unattributable {
 		marker = ViewLoss{Path: newPath, Error: "unreadable view loss marker"}
 	}
@@ -387,21 +566,39 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 
 	// The mirrors are mutually exclusive: the destination is either recorded with
 	// a finite generation or unknown, never both.
+	effGen := gen
+	if unattributable {
+		effGen = ^uint64(0)
+	}
 	c.mu.Lock()
 	delete(c.lostGens, newPath)
+	delete(c.lostOrigins, newPath)
+	delete(c.pendingLossRemovals, newPath)
+	c.retargetPendingLossAfterDstLocked(oldPath, newPath)
 	if unattributable {
 		c.markLostUnknownLocked(lostHash(newPath))
 	} else {
-		c.recordViewLossLocked(newPath, gen)
+		c.recordViewLossWithOriginLocked(newPath, gen, origin)
+	}
+	if written {
+		c.clearUnsyncedLossAtOrBelowLocked(newPath, effGen)
+	} else {
+		c.recordUnsyncedLossLocked(newPath, effGen)
+		c.recordPendingLossRemovalAfterLocked(oldPath, effGen, newPath)
 	}
 	c.mu.Unlock()
 	if !written {
-		// The source's durable marker stays: this process fails closed at the
-		// destination, and a restart falls back to the source file.
+		// The source's durable marker stays until newPath syncs: this process
+		// fails closed at the destination, and FlushUnsyncedFences cleans up
+		// oldPath once newPath's marker is durable.
 		return
 	}
 	if err := os.Remove(c.lostFile(oldPath)); err == nil {
 		_ = fsyncDir(c.dir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		c.mu.Lock()
+		c.recordPendingLossRemovalLocked(oldPath, effGen)
+		c.mu.Unlock()
 	}
 	if _, err := os.Stat(c.lostFile(oldPath)); errors.Is(err, os.ErrNotExist) {
 		// Only forget the source once its marker is gone: a surviving file would
@@ -410,6 +607,36 @@ func (c *WriteBackCache) rekeyViewLoss(oldPath, newPath string) {
 		c.forgetViewLossLocked(oldPath)
 		c.mu.Unlock()
 	}
+}
+
+// ViewLossOrigin reports whether remotePath currently carries a view-loss
+// record and returns its recorded provenance when available.
+func (c *WriteBackCache) ViewLossOrigin(remotePath string) (OriginProvenance, bool) {
+	if c == nil || remotePath == "" {
+		return OriginProvenance{}, false
+	}
+	c.mu.Lock()
+	_, ok := c.lostGens[remotePath]
+	origin := c.lostOrigins[remotePath]
+	_, unkOK := c.lostUnknown[lostHash(remotePath)]
+	scopedLoss := c.hasScopedUnattributableLossLocked(remotePath)
+	dirUnreadable := c.lostDirUnreadable
+	c.mu.Unlock()
+	if ok || unkOK || scopedLoss {
+		return origin, true
+	}
+	if !dirUnreadable {
+		return OriginProvenance{}, false
+	}
+	loss, has := c.readViewLoss(remotePath)
+	if !has {
+		return OriginProvenance{}, false
+	}
+	return OriginProvenance{
+		ResourceID:        loss.OriginResourceID,
+		BornAfterCacheGen: loss.OriginBornAfterCacheGen,
+		UnlandedNew:       loss.OriginUnlandedNew,
+	}, true
 }
 
 // RekeyViewLossPrefix moves every recorded loss under oldPrefix to newPrefix,
@@ -423,6 +650,16 @@ func (c *WriteBackCache) RekeyViewLossPrefix(oldPrefix, newPrefix string) {
 	for path := range c.lostGens {
 		if strings.HasPrefix(path, oldPrefix) {
 			pairs[path] = newPrefix + strings.TrimPrefix(path, oldPrefix)
+		}
+	}
+	for path := range c.unsyncedLosses {
+		if strings.HasPrefix(path, oldPrefix) {
+			pairs[path] = newPrefix + strings.TrimPrefix(path, oldPrefix)
+		}
+	}
+	for p := range c.lostPrefixes {
+		if strings.HasPrefix(p, oldPrefix) {
+			c.recordLostPrefixLocked(newPrefix + strings.TrimPrefix(p, oldPrefix))
 		}
 	}
 	c.mu.Unlock()
@@ -446,8 +683,8 @@ func (c *WriteBackCache) ViewLossCount() int {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	count := len(c.lostGens) + len(c.lostUnknown)
-	if c.lostDirUnreadable && count == 0 {
+	count := len(c.lostGens) + len(c.lostUnknown) + len(c.lostPrefixes)
+	if (c.lostDirUnreadable || c.lostAllPaths) && count == 0 {
 		count = 1
 	}
 	return count
@@ -495,6 +732,16 @@ func (c *WriteBackCache) loadViewLossFromDisk() {
 			c.lostGens = make(map[string]uint64)
 		}
 		c.lostGens[loss.Path] = loss.Generation
+		if loss.OriginResourceID != "" || loss.OriginBornAfterCacheGen != 0 || loss.OriginUnlandedNew {
+			if c.lostOrigins == nil {
+				c.lostOrigins = make(map[string]OriginProvenance)
+			}
+			c.lostOrigins[loss.Path] = OriginProvenance{
+				ResourceID:        loss.OriginResourceID,
+				BornAfterCacheGen: loss.OriginBornAfterCacheGen,
+				UnlandedNew:       loss.OriginUnlandedNew,
+			}
+		}
 		c.mu.Unlock()
 		c.advanceNextGen(loss.Generation)
 	}
@@ -511,8 +758,12 @@ func (c *WriteBackCache) LossGenerationBound(remotePath string, bound uint64) ui
 	c.mu.Lock()
 	gen, ok := c.lostGens[remotePath]
 	_, unkOK := c.lostUnknown[lostHash(remotePath)]
+	scopedLoss := c.hasScopedUnattributableLossLocked(remotePath)
 	dirUnreadable := c.lostDirUnreadable
 	c.mu.Unlock()
+	if scopedLoss {
+		return 0
+	}
 	if ok && gen > bound {
 		return gen
 	}

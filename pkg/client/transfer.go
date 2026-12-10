@@ -1834,6 +1834,88 @@ func (c *Client) ReadStream(ctx context.Context, path string) (io.ReadCloser, er
 	}
 }
 
+// ErrMissingResourceID is returned by ReadIdentifiedBoundedCtx when the server
+// response omits the object's resource_id, so callers never confuse an
+// unidentified response with a 0-byte file or download object-storage payloads
+// without provenance.
+var ErrMissingResourceID = errors.New("missing X-Dat9-Resource-ID header")
+
+// ReadIdentifiedBoundedCtx reads up to maxBytes of a remote file in a single
+// GET request and returns the X-Dat9-Resource-ID echoed on that same GET
+// response. When the file exceeds maxBytes, tooLarge is true and data is nil.
+func (c *Client) ReadIdentifiedBoundedCtx(ctx context.Context, path string, maxBytes int64) (data []byte, resourceID string, tooLarge bool, err error) {
+	if maxBytes < 0 {
+		return nil, "", false, fmt.Errorf("maxBytes must be >= 0")
+	}
+	resp, err := c.readWithoutRedirectOptIn(ctx, path, "", true)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode != http.StatusFound && resp.StatusCode != http.StatusTemporaryRedirect {
+		defer func() { _ = resp.Body.Close() }()
+		return nil, "", false, readError(resp)
+	}
+	if resp.StatusCode < 300 && ContentLayout(resp.Header.Get("X-Dat9-Content-Layout")) == ContentLayoutExtent {
+		var rc io.ReadCloser
+		var planTooLarge bool
+		rc, resourceID, planTooLarge, err = c.serveExtentPlanIdentified(ctx, path, resp, maxBytes)
+		if err != nil || planTooLarge || rc == nil {
+			return nil, resourceID, planTooLarge, err
+		}
+		defer func() { _ = rc.Close() }()
+		buf, rerr := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+		if rerr != nil {
+			return nil, resourceID, false, rerr
+		}
+		if int64(len(buf)) > maxBytes {
+			return nil, resourceID, true, nil
+		}
+		return buf, resourceID, false, nil
+	}
+	resID := resp.Header.Get("X-Dat9-Resource-ID")
+	if resID == "" {
+		_ = resp.Body.Close()
+		return nil, "", false, ErrMissingResourceID
+	}
+	var rc io.ReadCloser
+	switch resp.StatusCode {
+	case http.StatusFound, http.StatusTemporaryRedirect:
+		_ = resp.Body.Close()
+		location := resp.Header.Get("Location")
+		if location == "" {
+			return nil, resID, false, fmt.Errorf("302 without Location header")
+		}
+		resp2, rerr := c.doObjectLocation(ctx, resp.Request.URL, location, nil)
+		if rerr != nil {
+			return nil, resID, false, rerr
+		}
+		if resp2.StatusCode >= 300 {
+			defer func() { _ = resp2.Body.Close() }()
+			return nil, resID, false, readError(resp2)
+		}
+		if resp2.ContentLength > maxBytes {
+			_ = resp2.Body.Close()
+			return nil, resID, true, nil
+		}
+		rc = resp2.Body
+	default:
+		if resp.ContentLength > maxBytes {
+			_ = resp.Body.Close()
+			return nil, resID, true, nil
+		}
+		rc = resp.Body
+	}
+	defer func() { _ = rc.Close() }()
+	buf, rerr := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+	if rerr != nil {
+		return nil, resID, false, rerr
+	}
+	if int64(len(buf)) > maxBytes {
+		return nil, resID, true, nil
+	}
+	return buf, resID, false, nil
+}
+
 // readWithoutRedirectOptIn additionally declares support for the extent
 // block-plan representation (X-Dat9-Extent-Read-Plan): an extent read MUST
 // opt in to be answered with a plan rather than the bytes inline; classic

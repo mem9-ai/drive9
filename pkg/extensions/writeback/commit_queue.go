@@ -70,6 +70,7 @@ type CommitEntry struct {
 	// different number space and reject a content generation outright.
 	ShadowGen       staging.ContentGen
 	PendingIndexGen uint64
+	OriginPutGen    uint64
 	WriteBackGen    uint64
 	// DurableWatermarkRev is the newest revision that Dat9FS knows was already
 	// made durable (for example by a strict fsync). Entries whose payload was
@@ -106,6 +107,8 @@ type CommitEntry struct {
 	cancelUpload                 context.CancelFunc
 	payload                      []byte
 	payloadBound                 bool
+	AppliedModeGen               uint64
+	PublishedMode                bool
 }
 
 // CommitSuccessFunc is called after a commit queue entry is successfully
@@ -210,6 +213,10 @@ type CommitQueue struct {
 	// OnUploaded is called at the data-commit boundary before fallible mode,
 	// journal, or cleanup bookkeeping.
 	OnUploaded CommitSuccessFunc
+
+	// OnModeApplied is called when a late mode journaled onto entry.PendingIndexGen
+	// after OnSuccess is applied before the PendingIndex entry is retired.
+	OnModeApplied CommitSuccessFunc
 
 	// OnCleanup is called after local commit state has been removed.
 	OnCleanup CommitCleanupFunc
@@ -642,7 +649,7 @@ func (cq *CommitQueue) AbandonLayer() {
 	cq.mu.Unlock()
 	for _, entry := range dropped {
 		if cq.index != nil && entry.PendingIndexGen != 0 {
-			if _, err := cq.index.MarkConflictIfGeneration(entry.Path, entry.PendingIndexGen); err != nil {
+			if _, err := cq.index.MarkConflictIfPutGeneration(entry.Path, entry.PendingIndexGen); err != nil {
 				safeLogPrintf("commit queue: preserving fenced write for %s: %v", entry.Path, err)
 			}
 		}
@@ -1350,15 +1357,15 @@ func (cq *CommitQueue) CancelPrefix(prefix string) {
 		if shadowGen == 0 && t.retainedGen != 0 {
 			shadowGen = t.retainedGen
 		}
-		if (meta != nil && meta.Generation > maxPendingAtCancel) ||
+		if (meta != nil && meta.PutGen() > maxPendingAtCancel) ||
 			(shadowGen != 0 && shadowGen > maxShadowAtCancel) {
 			// A newer write staged after CancelPrefix's snapshot owns this path:
 			// keep both its pending metadata and its shadow intact.
 			unlockPath()
 			continue
 		}
-		if meta != nil && meta.Generation != 0 {
-			t.pendingGen = meta.Generation
+		if meta != nil && meta.PutGen() != 0 {
+			t.pendingGen = meta.PutGen()
 			t.hasPending = true
 		}
 		if shadowGen != 0 {
@@ -1373,6 +1380,10 @@ func (cq *CommitQueue) CancelPrefix(prefix string) {
 			heldUnlocks[i]()
 		}
 	}()
+
+	if cq.testGate != nil {
+		cq.testGate("cancelPrefix:afterEligibility")
+	}
 
 	// One fsync for the whole subtree: the markers are only a fence once they
 	// are on disk, and a cancel usually arrives as one rename/rmdir of a tree.
@@ -1409,7 +1420,7 @@ func (cq *CommitQueue) CancelPrefix(prefix string) {
 			}
 		}
 		if cq.index != nil && t.hasPending && t.pendingGen != 0 {
-			cq.index.RemoveIfGeneration(t.path, t.pendingGen)
+			cq.index.RemoveIfPutGeneration(t.path, t.pendingGen)
 		}
 		if t.hasFailure {
 			cq.ClearTerminalFailureIfSeq(t.path, t.failureSeq)
@@ -1700,7 +1711,7 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 	if !ok || meta.LayerClean {
 		return nil
 	}
-	if meta.Kind == staging.PendingConflict {
+	if meta.Kind == staging.PendingConflict || meta.ModeOutcomeUnknown {
 		// A conflict marker is preserved even without a shadow: the
 		// transfer transaction stages one at the destination deliberately
 		// (a crash mid-move must leave the renamed name refusing to certify
@@ -1743,7 +1754,8 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 		HasMode:           meta.HasMode,
 		PayloadBaseRev:    meta.BaseRev,
 		PayloadBaseRevSet: true,
-		PendingIndexGen:   meta.Generation,
+		PendingIndexGen:   meta.PutGen(),
+		OriginPutGen:      meta.OriginPutGen(),
 	}
 	if cq.shadows != nil {
 		entry.ShadowGen = shadowGen
@@ -2015,7 +2027,7 @@ func (cq *CommitQueue) discardEntry(entry *CommitEntry) {
 		return
 	}
 	if cq.index != nil && entry.PendingIndexGen != 0 {
-		cq.index.RemoveIfGeneration(entry.Path, entry.PendingIndexGen)
+		cq.index.RemoveIfPutGeneration(entry.Path, entry.PendingIndexGen)
 	}
 	if cq.shadows != nil && entry.ShadowGen != 0 {
 		cq.shadows.RemoveIfGeneration(entry.Path, entry.ShadowGen)
@@ -2260,6 +2272,11 @@ func (cq *CommitQueue) commitOne(entry *CommitEntry) {
 			safeLogPrintf("commit queue: entry for %s was canceled during upload", entry.Path)
 			return
 		}
+		if errors.Is(err, errCommitTerminalRecovered) {
+			cq.onCommitTerminalFailure(entry, err)
+			unlockPath()
+			return
+		}
 		if errors.Is(err, errCommitPayloadStale) {
 			// The resolver holds the path lock (taken above and kept through
 			// this point), so a synchronous same-path writer cannot commit
@@ -2456,11 +2473,11 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 		return
 	}
 
-	remoteItems, err := cq.prepareBatchWriteItems(ctx, entries)
+	remoteItems, batchModeGens, err := cq.prepareBatchWriteItems(ctx, entries)
 	if err != nil {
 		unlockPaths()
 		cancel()
-		if errors.Is(err, errCommitPayloadStale) {
+		if errors.Is(err, errCommitPayloadStale) || errors.Is(err, errCommitTerminalRecovered) {
 			for _, entry := range entries {
 				if entry == nil {
 					continue
@@ -2468,6 +2485,11 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 				verr := cq.validateEntryPayloadFreshCtx(entryCtx, entry)
 				if cq.isEntryCanceled(entry) {
 					cq.removeFromQueue(entry)
+					cq.endInFlight(entry)
+					continue
+				}
+				if errors.Is(verr, errCommitTerminalRecovered) {
+					cq.onCommitTerminalFailure(entry, verr)
 					cq.endInFlight(entry)
 					continue
 				}
@@ -2545,7 +2567,7 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 			continue
 		}
 		if result.OK() {
-			if err := cq.onCommitSuccessWithOptions(entry, entry.BaseRev, result.Revision, remoteItems[i].HasMode); err != nil {
+			if err := cq.onCommitSuccessWithAppliedModeGen(entry, entry.BaseRev, result.Revision, remoteItems[i].HasMode, batchModeGens[i]); err != nil {
 				safeLogPrintf("commit queue: batch post-upload failed for %s: %v", entry.Path, err)
 				cq.onCommitPostUploadFailure(entry, err)
 			}
@@ -2568,12 +2590,30 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 	}
 }
 
-func (cq *CommitQueue) prepareBatchWriteItems(ctx context.Context, entries []*CommitEntry) ([]client.BatchWriteItem, error) {
+// modeStateForEntry accepts metadata-only chmod updates for this payload, but
+// never borrows permissions from a replacement or a terminal conflict.
+func (cq *CommitQueue) modeStateForEntry(entry *CommitEntry) (mode uint32, hasMode bool, observedGen, observedModeGen uint64) {
+	if cq.index != nil {
+		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta != nil &&
+			meta.Kind != staging.PendingConflict && !meta.ModeOutcomeUnknown &&
+			(entry.PendingIndexGen == 0 || meta.PutGen() == entry.PendingIndexGen) {
+			observedGen = meta.Generation
+			observedModeGen = meta.ModeGeneration
+			if meta.HasMode {
+				return meta.Mode, true, observedGen, observedModeGen
+			}
+		}
+	}
+	return entry.Mode, entry.HasMode, observedGen, observedModeGen
+}
+
+func (cq *CommitQueue) prepareBatchWriteItems(ctx context.Context, entries []*CommitEntry) ([]client.BatchWriteItem, []uint64, error) {
 	items := make([]client.BatchWriteItem, len(entries))
+	modeGens := make([]uint64, len(entries))
 	for i, entry := range entries {
 		data, err := cq.readEntryPayloadCtx(ctx, entry)
 		if err != nil {
-			return nil, fmt.Errorf("read shadow %s: %w", entry.Path, err)
+			return nil, nil, fmt.Errorf("read shadow %s: %w", entry.Path, err)
 		}
 		item := client.BatchWriteItem{
 			Path:             cq.remotePath(entry.Path),
@@ -2583,13 +2623,17 @@ func (cq *CommitQueue) prepareBatchWriteItems(ctx context.Context, entries []*Co
 		// Older batch endpoints may accept mode without enforcing chmod's
 		// authorization policy. Without the advertised contract, commit content
 		// only and let onCommitSuccessWithOptions apply the pending chmod.
-		if cq.client.CachedBatchWriteModeSupported() && shouldApplyRemoteMode(entry.Kind, entry.HasMode, entry.Mode) {
-			item.Mode = remoteChmodMode(entry.Mode & posixPermissionModeMask)
+		applyMode, applyHasMode, _, observedModeGen := cq.modeStateForEntry(entry)
+		if cq.client.CachedBatchWriteModeSupported() && shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode) {
+			item.Mode = remoteChmodMode(applyMode & posixPermissionModeMask)
 			item.HasMode = true
+			modeGens[i] = observedModeGen
+		} else if entry.Kind == staging.PendingNew && applyHasMode && !shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode) {
+			modeGens[i] = observedModeGen
 		}
 		items[i] = item
 	}
-	return items, nil
+	return items, modeGens, nil
 }
 
 func (cq *CommitQueue) lockBatchPaths(entries []*CommitEntry) func() {
@@ -2629,6 +2673,12 @@ func (cq *CommitQueue) fallbackBatchEntries(entries []*CommitEntry) {
 func (cq *CommitQueue) validateEntryPayloadFreshCtx(ctx context.Context, entry *CommitEntry) error {
 	if entry == nil {
 		return nil
+	}
+	if cq.index != nil {
+		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.ModeOutcomeUnknown &&
+			entry.PendingIndexGen != 0 && meta.PutGen() == entry.PendingIndexGen {
+			return fmt.Errorf("%w: %s pending mode outcome is unknown", errCommitTerminalRecovered, entry.Path)
+		}
 	}
 	payloadBaseRev := entry.payloadBaseRevision()
 	watermark := cq.effectiveDurableWatermark(entry)
@@ -2951,11 +3001,12 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 
 	// Larger non-ShadowSpill files: multipart upload.
 	start := time.Now()
-	err = uploadBufferedRemoteFile(ctx, cq.client, apiPath, data, expectedRevision)
+	var landedRev int64
+	err = uploadBufferedRemoteFile(client.WithCompletedRevisionSink(ctx, &landedRev), cq.client, apiPath, data, expectedRevision)
 	if cq.perf != nil {
 		cq.perf.recordRemoteOp(perfRemoteWrite, err, time.Since(start), uint64(len(data)))
 	}
-	return 0, err
+	return landedRev, err
 }
 
 func (cq *CommitQueue) removeFromQueue(entry *CommitEntry) {
@@ -3021,10 +3072,54 @@ func (cq *CommitQueue) rebuildQueuedIndexLocked() {
 }
 
 func (cq *CommitQueue) onCommitSuccess(entry *CommitEntry, expectedRevision, committedRev int64) error {
-	return cq.onCommitSuccessWithOptions(entry, expectedRevision, committedRev, false)
+	return cq.onCommitSuccessWithAppliedModeGen(entry, expectedRevision, committedRev, false, 0)
 }
 
 func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRevision, committedRev int64, remoteModeAlreadyApplied bool) error {
+	return cq.onCommitSuccessWithAppliedModeGen(entry, expectedRevision, committedRev, remoteModeAlreadyApplied, 0)
+}
+
+func (cq *CommitQueue) applyRemoteEntryMode(entry *CommitEntry, applyMode uint32) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	mode := applyMode & posixPermissionModeMask
+	remoteMode := remoteChmodMode(mode)
+	err := retryPostUploadMode(ctx, func() error {
+		start := time.Now()
+		applyErr := cq.client.ChmodCtx(ctx, cq.remotePath(entry.Path), remoteMode)
+		if cq.perf != nil {
+			cq.perf.recordRemoteOp(perfRemoteMutation, applyErr, time.Since(start), 0)
+		}
+		return applyErr
+	})
+	if err != nil {
+		// Chmod is a best-effort metadata operation. The file data has
+		// already been uploaded successfully. Under concurrent writes to
+		// the same file, the server may have already moved to a newer
+		// revision (or the file may have been replaced), causing the chmod
+		// to fail with "not found". Treating this as a terminal failure
+		// blocks the commit queue path indefinitely and stalls all
+		// subsequent FUSE operations on that path. Instead, log the warning
+		// and proceed — the mode will be applied by the next successful
+		// commit for this path.
+		if client.IsNotFound(err) {
+			safeLogPrintf("commit queue: post-upload chmod not found for %s (concurrent write likely replaced it); proceeding without mode update", entry.Path)
+			return nil
+		}
+		if client.IsForbidden(err) {
+			// chmod is owner-only. A mount authenticated with an fs_scoped key can
+			// write content but may not change permission bits, and retrying cannot
+			// change that: the entry would stay pending and be denied again on every
+			// commit cycle. Content is already durable, so drop the mode and proceed.
+			safeLogPrintf("commit queue: post-upload chmod denied for %s (token may not chmod); proceeding without mode update", entry.Path)
+			return nil
+		}
+		return fmt.Errorf("%w: chmod %s to %o: %w", errCommitPostUpload, entry.Path, mode, err)
+	}
+	return nil
+}
+
+func (cq *CommitQueue) onCommitSuccessWithAppliedModeGen(entry *CommitEntry, expectedRevision, committedRev int64, remoteModeAlreadyApplied bool, appliedModeGen uint64) error {
 	committedRev = committedRevisionForExpectedRevision(expectedRevision, committedRev)
 	cq.rememberLanded(entry.Path, committedRev, entry.Size, cq.checksumLandedPayload(entry), entry.SnapshotID, entry.liveAncestors...)
 	cq.recordCommitSeq(entry.Path)
@@ -3040,48 +3135,56 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 	// setPendingMetadataMode): prefer it over the entry's enqueue-time
 	// snapshot, which a newer chmod on an open handle (killpriv) has since
 	// superseded — applying the stale snapshot would clobber it (chmod/12).
-	applyMode, applyHasMode := entry.Mode, entry.HasMode
-	if cq.index != nil {
-		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.HasMode {
-			applyMode, applyHasMode = meta.Mode, true
+	checkEntryModeUnknown := func() error {
+		if cq.index != nil && entry.PendingIndexGen != 0 {
+			if meta, ok := cq.index.GetMeta(entry.Path); ok && meta != nil &&
+				meta.PutGen() == entry.PendingIndexGen && meta.ModeOutcomeUnknown {
+				return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, entry.Path,
+					errors.Join(staging.ErrPendingConflict, staging.ErrModeUpdateOutcomeUnknown))
+			}
+		}
+		return nil
+	}
+	var retiredGen uint64
+	applyPendingIndexModes := func() (bool, error) {
+		appliedAny := false
+		for {
+			if uerr := checkEntryModeUnknown(); uerr != nil {
+				return appliedAny, uerr
+			}
+			applyMode, applyHasMode, observedGen, observedModeGen := cq.modeStateForEntry(entry)
+			retiredGen = observedGen
+			needModeApply := false
+			if !remoteModeAlreadyApplied {
+				needModeApply = shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode)
+				if !needModeApply && entry.Kind == staging.PendingNew && applyHasMode && observedModeGen > appliedModeGen {
+					appliedModeGen = observedModeGen
+				}
+			} else if applyHasMode && observedModeGen > appliedModeGen {
+				needModeApply = true
+			}
+			if !needModeApply {
+				return appliedAny, nil
+			}
+			if err := cq.applyRemoteEntryMode(entry, applyMode); err != nil {
+				return appliedAny, err
+			}
+			appliedAny = true
+			remoteModeAlreadyApplied = true
+			if observedModeGen > appliedModeGen {
+				appliedModeGen = observedModeGen
+			}
+			if observedModeGen == 0 {
+				return appliedAny, nil
+			}
 		}
 	}
-	if !remoteModeAlreadyApplied && shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		var err error
-		mode := applyMode & posixPermissionModeMask
-		remoteMode := remoteChmodMode(mode)
-		err = retryPostUploadMode(ctx, func() error {
-			start := time.Now()
-			applyErr := cq.client.ChmodCtx(ctx, cq.remotePath(entry.Path), remoteMode)
-			if cq.perf != nil {
-				cq.perf.recordRemoteOp(perfRemoteMutation, applyErr, time.Since(start), 0)
-			}
-			return applyErr
-		})
-		cancel()
-		if err != nil {
-			// Chmod is a best-effort metadata operation. The file data has
-			// already been uploaded successfully. Under concurrent writes to
-			// the same file, the server may have already moved to a newer
-			// revision (or the file may have been replaced), causing the chmod
-			// to fail with "not found". Treating this as a terminal failure
-			// blocks the commit queue path indefinitely and stalls all
-			// subsequent FUSE operations on that path. Instead, log the warning
-			// and proceed — the mode will be applied by the next successful
-			// commit for this path.
-			if client.IsNotFound(err) {
-				safeLogPrintf("commit queue: post-upload chmod not found for %s (concurrent write likely replaced it); proceeding without mode update", entry.Path)
-			} else if client.IsForbidden(err) {
-				// chmod is owner-only. A mount authenticated with an fs_scoped key can
-				// write content but may not change permission bits, and retrying cannot
-				// change that: the entry would stay pending and be denied again on every
-				// commit cycle. Content is already durable, so drop the mode and proceed.
-				safeLogPrintf("commit queue: post-upload chmod denied for %s (token may not chmod); proceeding without mode update", entry.Path)
-			} else {
-				return fmt.Errorf("%w: chmod %s to %o: %w", errCommitPostUpload, entry.Path, mode, err)
-			}
-		}
+	if _, err := applyPendingIndexModes(); err != nil {
+		return err
+	}
+	preJournalGen := retiredGen
+	if preJournalGen == 0 {
+		preJournalGen = entry.PendingIndexGen
 	}
 
 	// Write durable commit record BEFORE cleaning up local state so that
@@ -3104,6 +3207,9 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 			safeLogPrintf("commit queue: journal commit marker not durable for %s: %v (continuing cleanup)", entry.Path, err)
 		}
 	}
+
+	entry.AppliedModeGen = appliedModeGen
+	entry.PublishedMode = remoteModeAlreadyApplied || entry.Kind == staging.PendingNew || entry.HasMode
 
 	// Notify dat9fs to seed readCache + update inode revision before
 	// cleaning up shadow (which is the data source for the cache seed).
@@ -3152,38 +3258,65 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 			}
 		}
 	}
-	keepPending := false
-	if markerErr != nil && cq.index != nil && entry.PendingIndexGen != 0 {
-		// The marker is not durable and the local image survived the cleanup:
-		// record a landed replay fence. The fence is a separate durable record,
-		// so the pending entry is retired (readers see the path as clean) while
-		// recovery still refuses to re-upload the landed image from the
-		// surviving shadow. Generation-scoped on both sides: a newer staging
-		// that already replaced this one is never suppressed by it.
-		// Fence whenever the marker is not durable, even when the removal
-		// reported "not removed": a concurrent shadow write may have replaced
-		// the generation, and an unfenced WAL frame beside a live shadow is
-		// exactly what recovery must not resurrect. No-op if a newer Put
-		// already advanced the generation.
-		fenceShadowGen := entry.ShadowGen
-		if !retained && !removalFailed {
-			// The shadow is durably gone, so settle has nothing to remove.
-			fenceShadowGen = 0
+	for cq.index != nil && entry.PendingIndexGen != 0 {
+		lateApplied, lerr := applyPendingIndexModes()
+		if lerr != nil {
+			_, _ = cq.index.MarkConflictIfPutGeneration(entry.Path, entry.PendingIndexGen)
+			return lerr
 		}
-		marked, err := cq.index.MarkCommittedIfGeneration(entry.Path, entry.PendingIndexGen, fenceShadowGen)
-		switch {
-		case err != nil:
-			// No durable fence was established, so the pending entry must not be
-			// deleted while its shadow can still replay: keep it for retry.
-			keepPending = true
-			safeLogPrintf("commit queue: replay fence for %s failed: %v (pending entry kept)", entry.Path, err)
-		case marked:
-			safeLogPrintf("commit queue: shadow survived the cleanup for %s after a non-durable commit marker; replay fenced as committed", entry.Path)
+		retireGen := retiredGen
+		if retireGen == 0 {
+			meta, ok := cq.index.GetMeta(entry.Path)
+			if !ok || meta == nil || meta.PutGen() != entry.PendingIndexGen {
+				break
+			}
+			if meta.ModeOutcomeUnknown {
+				return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, entry.Path,
+					errors.Join(staging.ErrPendingConflict, staging.ErrModeUpdateOutcomeUnknown))
+			}
+			if meta.Kind == staging.PendingConflict && !meta.RestagedOverConflict() {
+				break
+			}
+			retireGen = meta.Generation
 		}
-	}
-	if cq.index != nil && !keepPending {
-		if entry.PendingIndexGen != 0 {
-			cq.index.RemoveIfGeneration(entry.Path, entry.PendingIndexGen)
+		if lateApplied || (preJournalGen != 0 && retireGen > preJournalGen) {
+			if cq.journal != nil {
+				if jerr := cq.journal.AppendSync(staging.JournalEntry{
+					Op:   staging.JournalCommit,
+					Path: entry.Path,
+				}); jerr != nil {
+					markerErr = jerr
+					safeLogPrintf("commit queue: post-mode journal commit marker not durable for %s: %v (continuing cleanup)", entry.Path, jerr)
+				} else {
+					preJournalGen = retireGen
+				}
+			}
+		}
+		if lateApplied || appliedModeGen > entry.AppliedModeGen {
+			entry.AppliedModeGen = appliedModeGen
+			entry.PublishedMode = true
+			if cq.OnModeApplied != nil {
+				cq.OnModeApplied(entry, committedRev)
+			}
+		}
+		if markerErr != nil {
+			fenceShadowGen := entry.ShadowGen
+			if !retained && !removalFailed {
+				fenceShadowGen = 0
+			}
+			marked, err := cq.index.MarkCommittedIfGeneration(entry.Path, retireGen, fenceShadowGen)
+			if err != nil {
+				safeLogPrintf("commit queue: replay fence for %s failed: %v (pending entry kept)", entry.Path, err)
+				break
+			}
+			if marked {
+				safeLogPrintf("commit queue: shadow survived the cleanup for %s after a non-durable commit marker; replay fenced as committed", entry.Path)
+				break
+			}
+			continue
+		}
+		if cq.index.RemoveIfGeneration(entry.Path, retireGen) {
+			break
 		}
 	}
 	if cq.OnCleanup != nil {
@@ -3630,7 +3763,7 @@ func (cq *CommitQueue) onCommitTerminalFailure(entry *CommitEntry, lastErr error
 	// otherwise a restart could re-enqueue the same upload.
 	if cq.index != nil {
 		if entry.PendingIndexGen != 0 {
-			marked, err := cq.index.MarkConflictIfGeneration(entry.Path, entry.PendingIndexGen)
+			marked, err := cq.index.MarkConflictIfPutGeneration(entry.Path, entry.PendingIndexGen)
 			if err != nil {
 				safeLogPrintf("commit queue: failed to mark conflict for %s: %v (pending data preserved; in-memory queue entry removed)", entry.Path, err)
 				cq.removeFromQueue(entry)
@@ -3762,7 +3895,7 @@ func (cq *CommitQueue) pruneTerminalFailuresLocked() {
 		first := true
 		for path, failure := range cq.terminalFailures {
 			meta, hasMeta := cq.index.GetMeta(path)
-			if hasMeta && meta != nil && meta.Kind != staging.PendingConflict {
+			if hasMeta && meta != nil && meta.Kind != staging.PendingConflict && !meta.ModeOutcomeUnknown {
 				continue // live non-conflict entry: the record is the only witness
 			}
 			markerBacked := hasMeta && meta != nil
@@ -4258,7 +4391,7 @@ func (cq *CommitQueue) ResolveSupersededConflict(path string, supersedeGen uint6
 		return
 	}
 	meta, ok := cq.index.GetMeta(path)
-	if !ok || meta == nil || meta.Kind != staging.PendingConflict {
+	if !ok || meta == nil || meta.Kind != staging.PendingConflict || meta.ModeOutcomeUnknown {
 		return
 	}
 	// A moved marker carries its own minted generation AND the source
@@ -4267,11 +4400,26 @@ func (cq *CommitQueue) ResolveSupersededConflict(path string, supersedeGen uint6
 	// superseded EITHER generation recovered that image — most importantly
 	// the source one every retained handle and pre-staged cache snapshot
 	// recorded before the move.
-	if meta.Generation > supersedeGen && (meta.SupersedesPendingGen == 0 || meta.SupersedesPendingGen > supersedeGen) {
+	if !meta.SupersededByQueueGen(supersedeGen, 0) {
 		return
 	}
-	cq.index.RemoveIfGeneration(path, meta.Generation)
-	safeLogPrintf("commit queue: resolved conflict marker for %s superseded by a landed image (gen %d <= %d)", path, meta.Generation, supersedeGen)
+	if !cq.index.RemoveIfPutGeneration(path, meta.PutGen()) {
+		return
+	}
+	safeLogPrintf("commit queue: resolved conflict marker for %s superseded by a landed image (gen %d <= %d)", path, meta.PutGen(), supersedeGen)
+}
+
+func (cq *CommitQueue) InMemoryTerminalFailureAfterSeq(path string, settledDataSeq uint64) error {
+	if cq == nil {
+		return nil
+	}
+	cq.mu.Lock()
+	failure, ok := cq.terminalFailures[path]
+	cq.mu.Unlock()
+	if ok && (settledDataSeq == 0 || failure.seq > settledDataSeq) {
+		return failure.err
+	}
+	return nil
 }
 
 // PathTerminalFailure returns the most recent terminal commit failure recorded
@@ -4294,8 +4442,13 @@ func (cq *CommitQueue) PathTerminalFailure(path string) error {
 		return failure.err
 	}
 	if cq.index != nil {
-		if meta, found := cq.index.GetMeta(path); found && meta != nil && meta.Kind == staging.PendingConflict {
-			return errCommitTerminalRecovered
+		if meta, found := cq.index.GetMeta(path); found && meta != nil &&
+			(meta.Kind == staging.PendingConflict || meta.ModeOutcomeUnknown) {
+			cause := staging.ErrPendingConflict
+			if meta.ModeOutcomeUnknown {
+				cause = errors.Join(cause, staging.ErrModeUpdateOutcomeUnknown)
+			}
+			return fmt.Errorf("%w: %s: %w", errCommitTerminalRecovered, path, cause)
 		}
 	}
 	return nil

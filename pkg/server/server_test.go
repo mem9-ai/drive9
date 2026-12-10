@@ -1735,12 +1735,24 @@ func TestCreateFileActionCreatesEmptyFileAndConflicts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var createOut struct {
+		Status     string `json:"status"`
+		Revision   int64  `json:"revision"`
+		ResourceID string `json:"resource_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&createOut); err != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("decode create response: %v", err)
+	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("create status = %d, want 200", resp.StatusCode)
 	}
 	if got := resp.Header.Get("Content-Type"); !strings.Contains(got, "application/json") {
 		t.Fatalf("create Content-Type = %q, want application/json", got)
+	}
+	if createOut.Status != "ok" || createOut.Revision != 1 || createOut.ResourceID == "" {
+		t.Fatalf("create response = %+v, want status=ok revision=1 non-empty resource_id", createOut)
 	}
 
 	req, _ = http.NewRequest(http.MethodHead, ts.URL+"/v1/fs/empty.txt", nil)
@@ -1754,9 +1766,25 @@ func TestCreateFileActionCreatesEmptyFileAndConflicts(t *testing.T) {
 	if resp.Header.Get("X-Dat9-Revision") != "1" {
 		t.Fatalf("X-Dat9-Revision = %q, want 1", resp.Header.Get("X-Dat9-Revision"))
 	}
+	if resp.Header.Get("X-Dat9-Resource-Id") != createOut.ResourceID {
+		t.Fatalf("X-Dat9-Resource-Id = %q, want %q", resp.Header.Get("X-Dat9-Resource-Id"), createOut.ResourceID)
+	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("stat status = %d, want 200", resp.StatusCode)
+	}
+
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/v1/fs/empty.txt", nil)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Header.Get("X-Dat9-Resource-ID") != createOut.ResourceID {
+		t.Fatalf("GET X-Dat9-Resource-ID = %q, want %q", resp.Header.Get("X-Dat9-Resource-ID"), createOut.ResourceID)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", resp.StatusCode)
 	}
 
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/v1/fs/empty.txt?create", nil)

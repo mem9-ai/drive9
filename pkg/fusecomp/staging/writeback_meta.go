@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,6 +77,11 @@ type PathLockEntry struct {
 // (.dat/.meta atomicWrite) in PutWithBaseRevAndModeTimings runs outside mu,
 // serialized per-path by pathLocks. This allows different files to write
 // concurrently while keeping same-path operations safe.
+type pendingLossRemoval struct {
+	gen      uint64
+	afterDst string
+}
+
 type WriteBackCache struct {
 	dir     string // e.g. ~/.cache/drive9/{mount-hash}/pending
 	mu      sync.Mutex
@@ -86,15 +93,29 @@ type WriteBackCache struct {
 	totalBytes int64
 	// unsynced tracks entries written with wbSyncNone whose .dat/.meta files
 	// have not yet been covered by SyncPending.
-	unsynced map[string]uint64
+	unsynced              map[string]uint64
+	unsyncedFences        map[string]uint64
+	unsyncedLosses        map[string]uint64
+	pendingLossRemovals   map[string]pendingLossRemoval
+	pendingMetaRemovals   map[string]uint64
+	pendingIntentRemovals map[string]renameIntentRecord
+	removedGen            map[string]uint64
+	activeRenameWatches   int
 	// lostGens mirrors the durable view-loss markers (path -> lost generation),
 	// so the common barrier miss does not need a file read.
-	lostGens map[string]uint64
+	lostGens    map[string]uint64
+	lostOrigins map[string]OriginProvenance
+	// activeIntents tracks live in-flight RenameIntents before Complete/Abort so
+	// clearing a source path's view-loss marker for a replacement preserves the
+	// moved object's loss witness on the intent record first.
+	activeIntents map[uint64]*RenameIntent
 	// lostUnknown holds the hashes of markers that could not be decoded, and
 	// lostDirUnreadable records that the one-time scan itself failed: both keep
 	// the drain (and prefix queries) failing closed instead of certifying a mount
 	// whose records cannot be read.
 	lostUnknown       map[string]struct{}
+	lostPrefixes      map[string]struct{}
+	lostAllPaths      bool
 	lostDirUnreadable bool
 	// OnViewLost is an optional observer of a pruned staged pair: the durable
 	// <hash>.lost marker owns failure persistence (a barrier reads it through
@@ -148,14 +169,23 @@ type WriteBackMeta struct {
 	// metadata updates (UpdateMode, MarkChmodPending, rebase) bump Generation
 	// while preserving PutGeneration so path-incarnation retirement (OpRename
 	// target replacement) survives concurrent chmods without retiring newer Puts.
-	PutGeneration    uint64      `json:"put_generation,omitempty"`
-	Kind             PendingKind `json:"kind"`
-	BaseRev          int64       `json:"base_rev,omitempty"`
-	ShadowSpill      bool        `json:"shadow_spill,omitempty"`
-	Mode             uint32      `json:"mode,omitempty"`
-	HasMode          bool        `json:"has_mode,omitempty"`
-	SnapshotID       string      `json:"-"`
-	ParentSnapshotID string      `json:"-"`
+	PutGeneration       uint64      `json:"put_generation,omitempty"`
+	OriginPutGeneration uint64      `json:"origin_put_generation,omitempty"`
+	Kind                PendingKind `json:"kind"`
+	BaseRev             int64       `json:"base_rev,omitempty"`
+	LandedRev           int64       `json:"landed_rev,omitempty"`
+	ShadowSpill         bool        `json:"shadow_spill,omitempty"`
+	Mode                uint32      `json:"mode,omitempty"`
+	HasMode             bool        `json:"has_mode,omitempty"`
+	ModeGeneration      uint64      `json:"mode_generation,omitempty"`
+	// ModeOutcomeUnknown fences only this payload after mode WAL publication
+	// and compensation both fail. Ordinary conflict/rename witnesses leave it
+	// false; a newly installed payload starts without the fence.
+	ModeOutcomeUnknown   bool `json:"mode_outcome_unknown,omitempty"`
+	UncontainedFence     bool `json:"uncontained_fence,omitempty"`
+	restagedOverConflict bool
+	SnapshotID           string `json:"-"`
+	ParentSnapshotID     string `json:"-"`
 	// SupersedesPendingGen records the pending-index generation this image
 	// composed over at staging time (0 = unknown/legacy). A later landing of
 	// this entry may retire failure state whose pending generation is at or
@@ -173,6 +203,9 @@ type WriteBackMeta struct {
 	// entry before ack; this persisted chain still lets the successor prove
 	// the ancestry and rebase.
 	CacheAncestorGens []uint64 `json:"cache_ancestor_gens,omitempty"`
+	// ConflictAncestorGens retains exact pending-index generations across
+	// multi-hop conflict renames/transfers so supersession checks stay exact.
+	ConflictAncestorGens []uint64 `json:"conflict_ancestor_gens,omitempty"`
 	// DataCRC binds the .dat payload to this metadata record (CRC32 of
 	// the staged bytes), guarded by DataBound — zero is a LEGITIMATE
 	// checksum (an empty payload binds with CRC 0 and Size 0), so absence
@@ -206,6 +239,54 @@ type WriteBackMeta struct {
 	// LiveChecksum binds only the actual uploader payload to this live
 	// snapshot id (main's liveChecksum): process-local, never serialized.
 	LiveChecksum string `json:"-"`
+	// OriginResourceID is the server object identity the staging writer had
+	// opened or created ("" = unknown or never-landed lazy create).
+	OriginResourceID string `json:"origin_resource_id,omitempty"`
+	// OriginBornAfterCacheGen is the WriteBackCache generation observed when a
+	// lazy O_CREAT handle was born (0 = not a lazy create).
+	OriginBornAfterCacheGen uint64 `json:"origin_born_after_gen,omitempty"`
+	// OriginLazyBirthGen and OriginHandleBirthSeq are process-local birth stamps
+	// of the staging handle.
+	OriginLazyBirthGen   uint64 `json:"-"`
+	OriginHandleBirthSeq uint64 `json:"-"`
+}
+
+// OriginProvenance identifies the object incarnation a staged cache entry or
+// view-loss marker came from, so an overlapping rename can separate the moved
+// object's state from a replacement installed at the old pathname.
+type OriginProvenance struct {
+	ResourceID        string
+	BornAfterCacheGen uint64
+	LazyBirthGen      uint64
+	HandleBirthSeq    uint64
+	UnlandedNew       bool
+}
+
+// Origin returns m's staging provenance.
+func (m WriteBackMeta) Origin() OriginProvenance {
+	return OriginProvenance{
+		ResourceID:        m.OriginResourceID,
+		BornAfterCacheGen: m.OriginBornAfterCacheGen,
+		LazyBirthGen:      m.OriginLazyBirthGen,
+		HandleBirthSeq:    m.OriginHandleBirthSeq,
+		UnlandedNew:       m.Kind == PendingNew && m.OriginResourceID == "",
+	}
+}
+
+func applyOriginProvenance(m *WriteBackMeta, o OriginProvenance) {
+	m.OriginResourceID = o.ResourceID
+	m.OriginBornAfterCacheGen = o.BornAfterCacheGen
+	m.OriginLazyBirthGen = o.LazyBirthGen
+	m.OriginHandleBirthSeq = o.HandleBirthSeq
+}
+
+// CurrentGen returns the current monotonic cache generation watermark without
+// advancing it.
+func (c *WriteBackCache) CurrentGen() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.nextGen.Load()
 }
 
 // LineageTrusted reports whether the meta's snapshot lineage is
@@ -237,23 +318,39 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 		return nil, fmt.Errorf("writeback cache dir: %w", err)
 	}
 	c := &WriteBackCache{
-		dir:          dir,
-		metas:        make(map[string]*WriteBackMeta),
-		unsynced:     make(map[string]uint64),
-		data:         make(map[string][]byte),
-		dataOrder:    list.New(),
-		dataElems:    make(map[string]*list.Element),
-		dataMaxBytes: defaultWriteBackDataCacheMaxSize,
-		pathLocks:    make(map[string]*PathLockEntry),
-		lostGens:     make(map[string]uint64),
-		lostUnknown:  make(map[string]struct{}),
+		dir:                   dir,
+		metas:                 make(map[string]*WriteBackMeta),
+		unsynced:              make(map[string]uint64),
+		unsyncedFences:        make(map[string]uint64),
+		unsyncedLosses:        make(map[string]uint64),
+		pendingLossRemovals:   make(map[string]pendingLossRemoval),
+		pendingMetaRemovals:   make(map[string]uint64),
+		pendingIntentRemovals: make(map[string]renameIntentRecord),
+		removedGen:            make(map[string]uint64),
+		data:                  make(map[string][]byte),
+		dataOrder:             list.New(),
+		dataElems:             make(map[string]*list.Element),
+		dataMaxBytes:          defaultWriteBackDataCacheMaxSize,
+		pathLocks:             make(map[string]*PathLockEntry),
+		lostGens:              make(map[string]uint64),
+		lostOrigins:           make(map[string]OriginProvenance),
+		activeIntents:         make(map[uint64]*RenameIntent),
+		lostUnknown:           make(map[string]struct{}),
+		lostPrefixes:          make(map[string]struct{}),
 	}
 	// A view-loss marker left by a previous process must be honored from the
 	// start: it also advances the generation counter, so a fresh staging can
 	// never be mistaken for the generation that was lost.
 	c.loadViewLossFromDisk()
 	// Populate in-memory index from disk (crash recovery).
-	entries, _ := os.ReadDir(dir)
+	entries, readDirErr := os.ReadDir(dir)
+	if readDirErr != nil {
+		c.lostDirUnreadable = true
+	}
+	hasIntentFiles := dirEntriesHaveIntent(entries)
+	_, hasIntentMetaLoss := c.lostUnknown["intent-meta-loss"]
+	unreadableOrInvalidMeta := readDirErr != nil || hasIntentMetaLoss
+	corruptMetaPruned := hasIntentMetaLoss
 	var maxGen uint64
 	for _, e := range entries {
 		name := e.Name()
@@ -262,15 +359,35 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				unreadableOrInvalidMeta = true
+				c.markLostUnknownLocked(strings.TrimSuffix(name, ".meta"))
+			}
 			continue
 		}
 		var meta WriteBackMeta
 		if err := json.Unmarshal(raw, &meta); err != nil {
-			c.pruneScannedEntry(name)
+			unreadableOrInvalidMeta = true
+			corruptMetaPruned = true
+			if hasIntentFiles {
+				c.markLostUnknownLocked(strings.TrimSuffix(name, ".meta"))
+				c.markLostUnknownLocked("intent-meta-loss")
+				_ = atomicWrite(filepath.Join(dir, "intent-meta-loss.lost"), []byte(`{"error":"corrupt staged metadata during rename recovery"}`))
+			} else {
+				c.pruneScannedEntry(name)
+			}
 			continue
 		}
 		if !c.validateScannedMeta(name, &meta) {
-			c.pruneScannedEntry(name)
+			unreadableOrInvalidMeta = true
+			corruptMetaPruned = true
+			if hasIntentFiles {
+				c.markLostUnknownLocked(strings.TrimSuffix(name, ".meta"))
+				c.markLostUnknownLocked("intent-meta-loss")
+				_ = atomicWrite(filepath.Join(dir, "intent-meta-loss.lost"), []byte(`{"error":"corrupt staged metadata during rename recovery"}`))
+			} else {
+				c.pruneScannedEntry(name)
+			}
 			continue
 		}
 		cp := meta
@@ -278,13 +395,17 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 		if meta.Generation > maxGen {
 			maxGen = meta.Generation
 		}
+		if meta.PutGen() > maxGen {
+			maxGen = meta.PutGen()
+		}
 	}
 	// Never lower what the loss markers already raised: a generation below a
 	// recorded loss would make the next staging look like the lost one.
 	if maxGen > c.nextGen.Load() {
 		c.nextGen.Store(maxGen)
 	}
-	c.durableGen.Store(maxGen)
+	c.recoverRenameIntents(entries, unreadableOrInvalidMeta, corruptMetaPruned)
+	c.durableGen.Store(c.nextGen.Load())
 	return c, nil
 }
 
@@ -431,21 +552,13 @@ func (c *WriteBackCache) setMetaLocked(remotePath string, meta *WriteBackMeta) {
 	}
 	if prev, ok := c.metas[remotePath]; ok && prev != nil {
 		c.totalBytes -= prev.Size
+		if prev.PutGen() != meta.PutGen() || !meta.IsTerminal() {
+			delete(c.unsyncedFences, remotePath)
+		}
 	}
 	c.metas[remotePath] = meta
+	delete(c.pendingMetaRemovals, remotePath)
 	c.totalBytes += meta.Size
-}
-
-// PutGen returns the generation allocated when this cached payload incarnation
-// was installed at its current path, falling back to Generation for legacy rows.
-func (m *WriteBackMeta) PutGen() uint64 {
-	if m == nil {
-		return 0
-	}
-	if m.PutGeneration != 0 {
-		return m.PutGeneration
-	}
-	return m.Generation
 }
 
 func (c *WriteBackCache) deleteMetaLocked(remotePath string) {
@@ -454,6 +567,7 @@ func (c *WriteBackCache) deleteMetaLocked(remotePath string) {
 	}
 	delete(c.metas, remotePath)
 	delete(c.unsynced, remotePath)
+	delete(c.unsyncedFences, remotePath)
 }
 
 // HasMeta reports whether remotePath currently has an in-memory pending record.
@@ -614,6 +728,19 @@ func (c *WriteBackCache) PutWithBaseRevAndModeAndLineageTimingsNoSyncCacheLineag
 	return c.putWithBaseRevAndModeAndLineage(remotePath, data, size, kind, baseRev, mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, cacheLineage, cacheAncestors, wbSyncNone, liveAncestors)
 }
 
+// PutCacheLineageWithOrigin atomically stages a .dat/.meta pair carrying the
+// staging handle's immutable OriginProvenance in the initial metadata write.
+func (c *WriteBackCache) PutCacheLineageWithOrigin(remotePath string, data []byte, size int64, kind PendingKind, baseRev int64, mode uint32, hasMode bool, cacheLineage uint64, cacheAncestors []uint64, dirSyncOnly, noSync bool, origin OriginProvenance) (uint64, error) {
+	syncMode := wbSyncFull
+	if noSync {
+		syncMode = wbSyncNone
+	} else if dirSyncOnly {
+		syncMode = wbSyncDirOnce
+	}
+	gen, _, err := c.putWithBaseRevAndModeAndLineageWithOrigin(remotePath, data, size, kind, baseRev, mode, hasMode, "", "", false, cacheLineage, cacheAncestors, syncMode, nil, origin)
+	return gen, err
+}
+
 // Get reads the cached data for remotePath. Returns nil, false if not cached.
 // Acquires per-path lock to prevent reading a .dat file that is being
 // overwritten by a concurrent Put (which writes .dat outside c.mu).
@@ -661,16 +788,25 @@ func (c *WriteBackCache) GetView(remotePath string) ([]byte, bool) {
 // where new data is on disk but metadata hasn't been published yet.
 func (c *WriteBackCache) GetMeta(remotePath string) (*WriteBackMeta, bool) {
 	pl := c.AcquirePathLock(remotePath)
+	_ = c.flushUnsyncedFencePathLocked(remotePath)
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
 	if !ok {
+		hasOther := c.hasUnsyncedDeferredWorkLocked()
 		c.mu.Unlock()
 		c.ReleasePathLock(remotePath, pl)
+		if hasOther {
+			c.tryFlushUnsyncedFencesExcept(remotePath)
+		}
 		return nil, false
 	}
 	cp := cloneWriteBackMeta(meta)
+	hasOtherFences := c.hasUnsyncedDeferredWorkLocked()
 	c.mu.Unlock()
 	c.ReleasePathLock(remotePath, pl)
+	if hasOtherFences {
+		c.tryFlushUnsyncedFencesExcept(remotePath)
+	}
 	return &cp, true
 }
 
@@ -724,6 +860,8 @@ const (
 	// chmod is outstanding: the .dat file is legitimately absent, so the caller
 	// must apply the chmod instead of reading (and pruning) a view.
 	StagedViewPendingChmod
+	// StagedViewTerminal preserves a conflict record without reading or pruning its data.
+	StagedViewTerminal
 )
 
 // GetMetaAndViewState is GetMetaAndView with the miss reason and the read
@@ -749,6 +887,7 @@ func (c *WriteBackCache) GetMetaAndViewStateWithCallback(remotePath string, onLo
 func (c *WriteBackCache) getMetaAndView(remotePath string, onLocked func()) (*WriteBackMeta, []byte, StagedViewState, error) {
 	pl := c.AcquirePathLock(remotePath)
 	defer c.ReleasePathLock(remotePath, pl)
+	_ = c.flushUnsyncedFencePathLocked(remotePath)
 
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
@@ -763,10 +902,17 @@ func (c *WriteBackCache) getMetaAndView(remotePath string, onLocked func()) (*Wr
 		return nil, nil, StagedViewNoMeta, nil
 	}
 	cp := cloneWriteBackMeta(meta)
+	if err := pendingTerminalError(&cp); err != nil {
+		c.mu.Unlock()
+		return &cp, nil, StagedViewTerminal, err
+	}
 	if cp.Kind == PendingChmod {
 		// The data already landed; only the mode is outstanding, so the .dat is
 		// absent by design and reading it would prune a healthy record.
 		c.mu.Unlock()
+		if onLocked != nil {
+			onLocked()
+		}
 		return &cp, nil, StagedViewPendingChmod, nil
 	}
 	data, state, prunedGen, viewErr := c.getViewStateLocked(remotePath)
@@ -807,11 +953,43 @@ func (c *WriteBackCache) Remove(remotePath string) {
 	pl := c.AcquirePathLock(remotePath)
 	c.mu.Lock()
 	c.pruneEntryLocked(remotePath, true)
+	if c.activeRenameWatches > 0 {
+		c.removedGen[remotePath] = c.nextGen.Add(1)
+	}
 	c.mu.Unlock()
 	// The path's incarnation ended: a loss record for it would otherwise fail
 	// barriers on a name that was deliberately removed.
 	c.clearViewLossForNewStagingLocked(remotePath)
 	c.ReleasePathLock(remotePath, pl)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
+}
+
+// BeginRenameWatch opens an active rename-watch window and returns its fence
+// generation plus an idempotent cleanup callback. Remove records unlinked path
+// generations only while at least one rename watch is active, clearing the map
+// when the last active watch ends.
+func (c *WriteBackCache) BeginRenameWatch() (uint64, func()) {
+	if c == nil {
+		return 0, func() {}
+	}
+	c.mu.Lock()
+	c.activeRenameWatches++
+	watchGen := c.nextGen.Add(1)
+	c.mu.Unlock()
+	var once sync.Once
+	return watchGen, func() {
+		once.Do(func() {
+			c.mu.Lock()
+			c.activeRenameWatches--
+			if c.activeRenameWatches <= 0 {
+				c.activeRenameWatches = 0
+				clear(c.removedGen)
+			}
+			c.mu.Unlock()
+		})
+	}
 }
 
 // RemoveIfGeneration atomically checks that the current generation matches
@@ -819,21 +997,7 @@ func (c *WriteBackCache) Remove(remotePath string) {
 // This prevents a stale upload from accidentally removing a fresher cache entry
 // that was written between the generation check and the remove call.
 func (c *WriteBackCache) RemoveIfGeneration(remotePath string, expectedGen uint64) bool {
-	pl := c.AcquirePathLock(remotePath)
-	c.mu.Lock()
-	meta, ok := c.metas[remotePath]
-	if ok && meta.Generation == expectedGen {
-		c.pruneEntryLocked(remotePath, true)
-		c.mu.Unlock()
-		// Generation-fenced: this removal supersedes only the generation it
-		// removed, so a newer (or unattributable) loss record survives.
-		c.clearViewLossLocked(remotePath, expectedGen)
-		c.ReleasePathLock(remotePath, pl)
-		return true
-	}
-	c.mu.Unlock()
-	c.ReleasePathLock(remotePath, pl)
-	return false
+	return c.removeIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.Generation == expectedGen })
 }
 
 // RemoveIfPutGeneration atomically removes the entry at remotePath if its
@@ -843,18 +1007,26 @@ func (c *WriteBackCache) RemoveIfPutGeneration(remotePath string, expectedPutGen
 	if expectedPutGen == 0 {
 		return false
 	}
+	return c.removeIfMatch(remotePath, func(meta *WriteBackMeta) bool { return meta.PutGen() == expectedPutGen })
+}
+
+func (c *WriteBackCache) removeIfMatch(remotePath string, match func(*WriteBackMeta) bool) bool {
 	pl := c.AcquirePathLock(remotePath)
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
-	if ok && meta != nil && meta.PutGen() == expectedPutGen {
+	if ok && meta != nil && match(meta) {
 		removedGen := meta.Generation
+		removedOrigin := meta.Origin()
 		c.pruneEntryLocked(remotePath, true)
 		c.mu.Unlock()
 		// Generation-fenced like RemoveIfGeneration: a newer image's loss (or an
 		// unattributable one) must survive a landing that only replaced this
 		// payload.
-		c.clearViewLossLocked(remotePath, removedGen)
+		c.clearViewLossWithOriginLocked(remotePath, removedGen, removedOrigin, true)
 		c.ReleasePathLock(remotePath, pl)
+		if c.hasUnsyncedDeferredWork() {
+			c.tryFlushUnsyncedFencesExcept("")
+		}
 		return true
 	}
 	c.mu.Unlock()
@@ -863,37 +1035,66 @@ func (c *WriteBackCache) RemoveIfPutGeneration(remotePath string, expectedPutGen
 }
 
 // UpdateMode updates the pending mode metadata for an existing cache entry.
+// Terminal conflicts return ErrPendingConflict without changing the record.
 // Acquires per-path lock to serialize .meta writes with concurrent Put.
 func (c *WriteBackCache) UpdateMode(remotePath string, mode uint32) error {
+	_, _, err := c.updateMode(remotePath, mode, nil)
+	return err
+}
+
+// UpdateModeIfPutGeneration journals mode only onto the named live payload.
+// A missing, replaced or conflicted payload returns false without changing it.
+func (c *WriteBackCache) UpdateModeIfPutGeneration(remotePath string, putGen uint64, mode uint32) (bool, error) {
+	_, ok, err := c.updateMode(remotePath, mode, &putGen)
+	return ok, err
+}
+
+// UpdateModeMetaIfPutGeneration journals mode onto the named live payload and
+// returns a cloned snapshot of the updated metadata (with its minted ModeGeneration).
+func (c *WriteBackCache) UpdateModeMetaIfPutGeneration(remotePath string, putGen uint64, mode uint32) (*WriteBackMeta, bool, error) {
+	return c.updateMode(remotePath, mode, &putGen)
+}
+
+func (c *WriteBackCache) updateMode(remotePath string, mode uint32, putGen *uint64) (*WriteBackMeta, bool, error) {
 	pl := c.AcquirePathLock(remotePath)
 	defer c.ReleasePathLock(remotePath, pl)
 
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
-	if !ok {
+	if !ok || (putGen != nil && meta.PutGen() != *putGen) {
 		c.mu.Unlock()
-		return nil
+		return nil, false, nil
 	}
+	if err := pendingTerminalError(meta); err != nil {
+		c.mu.Unlock()
+		if putGen != nil {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	previous := cloneWriteBackMeta(meta)
+	meta = &previous
 	updated := cloneWriteBackMeta(meta)
+	updated.PutGeneration = meta.PutGen()
 	updated.Mode = mode & posixPermissionModeMask
 	updated.HasMode = true
 	updated.Generation = c.nextGen.Add(1)
+	updated.ModeGeneration = updated.Generation
 	metaPath := c.MetaFile(remotePath)
 	c.mu.Unlock()
 
-	metaBytes, err := json.Marshal(updated)
-	if err != nil {
-		return fmt.Errorf("writeback marshal mode meta: %w", err)
+	installed, err := persistModeMeta(metaPath, meta, &updated, atomicWrite)
+	if installed != nil {
+		c.mu.Lock()
+		c.setMetaLocked(remotePath, installed)
+		c.mu.Unlock()
 	}
-	if err := atomicWrite(metaPath, metaBytes); err != nil {
-		return fmt.Errorf("writeback update mode meta: %w", err)
+	if err != nil {
+		return nil, false, fmt.Errorf("writeback update mode meta: %w", err)
 	}
 
-	c.mu.Lock()
-	cp := updated
-	c.setMetaLocked(remotePath, &cp)
-	c.mu.Unlock()
-	return nil
+	out := cloneWriteBackMeta(installed)
+	return &out, true, nil
 }
 
 // RebaseBaseRevIfGeneration advances a staged entry's CAS base to baseRev
@@ -939,6 +1140,12 @@ func (c *WriteBackCache) RebaseBaseRevIfGeneration(remotePath string, generation
 
 // RebasePendingNew carries a real create's revision to a newer pending image.
 func (c *WriteBackCache) RebasePendingNew(remotePath string, baseRev int64) error {
+	return c.RebasePendingNewWithOrigin(remotePath, baseRev, OriginProvenance{}, 0)
+}
+
+// RebasePendingNewWithOrigin rebases a same-incarnation PendingNew entry onto
+// baseRev while leaving unrelated replacement creates untouched.
+func (c *WriteBackCache) RebasePendingNewWithOrigin(remotePath string, baseRev int64, ackOrigin OriginProvenance, ackCacheGen uint64) error {
 	if baseRev <= 0 {
 		return nil
 	}
@@ -948,6 +1155,23 @@ func (c *WriteBackCache) RebasePendingNew(remotePath string, baseRev int64) erro
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
 	if !ok || meta.Kind != PendingNew || meta.BaseRev != 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	if ackOrigin.ResourceID != "" && meta.OriginResourceID != "" && ackOrigin.ResourceID != meta.OriginResourceID {
+		c.mu.Unlock()
+		return nil
+	}
+	if ackOrigin.ResourceID != "" && meta.OriginResourceID == "" &&
+		(ackOrigin.LazyBirthGen == 0 || meta.OriginLazyBirthGen != ackOrigin.LazyBirthGen) {
+		c.mu.Unlock()
+		return nil
+	}
+	if ackOrigin.LazyBirthGen != 0 && meta.OriginLazyBirthGen != 0 && ackOrigin.LazyBirthGen != meta.OriginLazyBirthGen {
+		c.mu.Unlock()
+		return nil
+	}
+	if ackCacheGen != 0 && meta.OriginBornAfterCacheGen != 0 && ackCacheGen <= meta.OriginBornAfterCacheGen {
 		c.mu.Unlock()
 		return nil
 	}
@@ -980,15 +1204,20 @@ func (c *WriteBackCache) MarkChmodPending(remotePath string, generation uint64) 
 
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
-	if !ok || meta.Generation != generation {
+	if !ok || meta == nil || meta.Generation != generation || pendingTerminalError(meta) != nil {
 		c.mu.Unlock()
 		return false, nil
 	}
 	updated := cloneWriteBackMeta(meta)
+	updated.PutGeneration = meta.PutGen()
 	updated.Kind = PendingChmod
 	updated.BaseRev = 0
+	updated.DataBound = false
+	updated.DataCRC = 0
+	updated.WitnessOnly = false
 	updated.Generation = c.nextGen.Add(1)
 	metaPath := c.MetaFile(remotePath)
+	datPath := c.DatFile(remotePath)
 	c.mu.Unlock()
 
 	metaBytes, err := json.Marshal(updated)
@@ -998,12 +1227,138 @@ func (c *WriteBackCache) MarkChmodPending(remotePath string, generation uint64) 
 	if err := atomicWrite(metaPath, metaBytes); err != nil {
 		return false, fmt.Errorf("writeback update chmod-pending meta: %w", err)
 	}
+	_ = os.Remove(datPath)
 
 	c.mu.Lock()
 	cp := updated
 	c.setMetaLocked(remotePath, &cp)
+	c.deleteDataLocked(remotePath)
 	c.mu.Unlock()
 	return true, nil
+}
+
+// MarkChmodPendingIfPutGeneration transitions the cached payload incarnation
+// matching expectedPutGen to PendingChmod after its data bytes were superseded
+// and landed remotely via an inline/patched commit whose post-upload ChmodCtx
+// failed. The superseded cached payload (.dat + in-memory data) is dropped and
+// Size is updated to landedSize so readers serve the committed remote bytes.
+// When baselineModeGen >= meta.ModeGeneration, fallbackMode replaces any older
+// cached mode while preserving any strictly newer concurrent mode update.
+func (c *WriteBackCache) MarkChmodPendingIfPutGeneration(remotePath string, expectedPutGen, allowConflictUpToGen uint64, landedSize int64, fallbackMode uint32, hasFallbackMode bool, baselineModeGen uint64) (bool, uint32, bool, uint64, error) {
+	if expectedPutGen == 0 {
+		return false, 0, false, 0, nil
+	}
+	pl := c.AcquirePathLock(remotePath)
+	defer c.ReleasePathLock(remotePath, pl)
+
+	c.mu.Lock()
+	meta, ok := c.metas[remotePath]
+	if !ok || meta == nil || meta.PutGen() != expectedPutGen || meta.ModeOutcomeUnknown ||
+		(meta.Kind == PendingConflict && (allowConflictUpToGen == 0 || meta.Generation > allowConflictUpToGen)) {
+		c.mu.Unlock()
+		return false, 0, false, 0, nil
+	}
+	updated := cloneWriteBackMeta(meta)
+	updated.PutGeneration = meta.PutGen()
+	updated.Kind = PendingChmod
+	updated.BaseRev = 0
+	updated.Size = landedSize
+	updated.DataBound = false
+	updated.DataCRC = 0
+	updated.WitnessOnly = false
+	gen := c.nextGen.Add(1)
+	updated.Generation = gen
+	if hasFallbackMode && (meta.ModeGeneration <= baselineModeGen || !updated.HasMode) {
+		updated.Mode = fallbackMode & posixPermissionModeMask
+		updated.HasMode = true
+		updated.ModeGeneration = gen
+	}
+	metaPath := c.MetaFile(remotePath)
+	datPath := c.DatFile(remotePath)
+	c.mu.Unlock()
+
+	metaBytes, err := json.Marshal(updated)
+	if err != nil {
+		return false, 0, false, 0, fmt.Errorf("writeback marshal chmod-pending meta: %w", err)
+	}
+	if err := atomicWrite(metaPath, metaBytes); err != nil {
+		return false, 0, false, 0, fmt.Errorf("writeback update chmod-pending meta: %w", err)
+	}
+	_ = os.Remove(datPath)
+
+	c.mu.Lock()
+	c.deleteDataLocked(remotePath)
+	cp := updated
+	c.setMetaLocked(remotePath, &cp)
+	c.mu.Unlock()
+	return true, updated.Mode, updated.HasMode, updated.ModeGeneration, nil
+}
+
+// InstallPendingChmod records an unapplied post-commit chmod in the write-back
+// cache when no unlanded payload or terminal fence owns remotePath, allowing
+// WriteBackUploader and subsequent Flush/Sync/Drain barriers to retry CHMOD
+// even after the originating handle closes.
+func (c *WriteBackCache) InstallPendingChmod(remotePath string, landedSize int64, mode uint32, supersedesPendingGen uint64) (uint64, bool, error) {
+	return c.InstallPendingChmodWithRev(remotePath, 0, landedSize, mode, supersedesPendingGen)
+}
+
+// InstallPendingChmodWithRev is like InstallPendingChmod and records landedRev
+// (when > 0) so descendant rename recovery never overwrites an already-landed
+// newer revision with older cached .dat bytes.
+func (c *WriteBackCache) InstallPendingChmodWithRev(remotePath string, landedRev, landedSize int64, mode uint32, supersedesPendingGen uint64) (uint64, bool, error) {
+	return c.InstallPendingChmodWithRevAndOrigin(remotePath, landedRev, landedSize, mode, supersedesPendingGen, OriginProvenance{})
+}
+
+// InstallPendingChmodWithRevAndOrigin is like InstallPendingChmodWithRev and
+// stamps the originating handle's provenance atomically with the record.
+func (c *WriteBackCache) InstallPendingChmodWithRevAndOrigin(remotePath string, landedRev, landedSize int64, mode uint32, supersedesPendingGen uint64, origin OriginProvenance) (uint64, bool, error) {
+	pl := c.AcquirePathLock(remotePath)
+	defer c.ReleasePathLock(remotePath, pl)
+
+	c.mu.Lock()
+	if meta, ok := c.metas[remotePath]; ok && meta != nil {
+		c.mu.Unlock()
+		return 0, false, nil
+	}
+	gen := c.nextGen.Add(1)
+	updated := WriteBackMeta{
+		Path:                 remotePath,
+		Kind:                 PendingChmod,
+		BaseRev:              0,
+		LandedRev:            landedRev,
+		Size:                 landedSize,
+		Mode:                 mode & posixPermissionModeMask,
+		HasMode:              true,
+		DataBound:            false,
+		DataCRC:              0,
+		WitnessOnly:          false,
+		Generation:           gen,
+		PutGeneration:        gen,
+		OriginPutGeneration:  gen,
+		ModeGeneration:       gen,
+		SupersedesPendingGen: supersedesPendingGen,
+		Mtime:                time.Now(),
+	}
+	applyOriginProvenance(&updated, origin)
+	metaPath := c.MetaFile(remotePath)
+	datPath := c.DatFile(remotePath)
+	c.mu.Unlock()
+
+	metaBytes, err := json.Marshal(updated)
+	if err != nil {
+		return 0, false, fmt.Errorf("writeback marshal chmod-pending meta: %w", err)
+	}
+	if err := atomicWrite(metaPath, metaBytes); err != nil {
+		return 0, false, fmt.Errorf("writeback install chmod-pending meta: %w", err)
+	}
+	_ = os.Remove(datPath)
+
+	c.mu.Lock()
+	c.deleteDataLocked(remotePath)
+	cp := updated
+	c.setMetaLocked(remotePath, &cp)
+	c.mu.Unlock()
+	return updated.PutGeneration, true, nil
 }
 
 // MarkSupersedesPendingGen records the pending-index generation the entry's
@@ -1086,6 +1441,26 @@ func (c *WriteBackCache) MarkCacheLineage(remotePath string, lineage, expectedGe
 // RenamePending moves a staged pair to a new name and carries its view-loss
 // record with the name.
 func (c *WriteBackCache) RenamePending(oldPath, newPath string) bool {
+	return c.renamePending(oldPath, newPath, false, false, 0)
+}
+
+// RenamePendingIfDstNotNewer moves oldPath onto newPath unless newPath already
+// holds a strictly newer PutGeneration (for example a flush or PendingChmod
+// published on newPath after directory-rename retargeting), in which case the
+// superseded oldPath entry is retired in place without clobbering newPath.
+func (c *WriteBackCache) RenamePendingIfDstNotNewer(oldPath, newPath string) bool {
+	return c.renamePending(oldPath, newPath, true, false, 0)
+}
+
+// RenamePendingDescendant migrates a staged descendant from oldPath to newPath
+// after a parent-directory rename, preserving any newer flush published at
+// newPath while carrying confirmed source modes unless newPath was unlinked in
+// between (after watchGen).
+func (c *WriteBackCache) RenamePendingDescendant(oldPath, newPath string, watchGen uint64) bool {
+	return c.renamePending(oldPath, newPath, true, true, watchGen)
+}
+
+func (c *WriteBackCache) renamePending(oldPath, newPath string, keepNewerDst, descendantRename bool, watchGen uint64) bool {
 	if oldPath == newPath {
 		return false // no-op rename
 	}
@@ -1099,16 +1474,206 @@ func (c *WriteBackCache) RenamePending(oldPath, newPath string) bool {
 	}
 	pl1 := c.AcquirePathLock(first)
 	pl2 := c.AcquirePathLock(second)
-	defer func() {
-		c.ReleasePathLock(second, pl2)
-		c.ReleasePathLock(first, pl1)
-	}()
-	return c.renamePendingLocked(oldPath, newPath)
+	ok := c.renamePendingLocked(oldPath, newPath, keepNewerDst, descendantRename, watchGen)
+	c.ReleasePathLock(second, pl2)
+	c.ReleasePathLock(first, pl1)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
+	return ok
+}
+
+func persistTerminalFenceMeta(path string, fenced *WriteBackMeta) error {
+	b, err := json.Marshal(fenced)
+	if err != nil {
+		return err
+	}
+	if err := atomicWrite(path, b); err == nil {
+		return nil
+	}
+	f, oerr := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if oerr != nil {
+		return oerr
+	}
+	n, werr := f.Write(b)
+	if werr == nil && n != len(b) {
+		werr = io.ErrShortWrite
+	}
+	serr := f.Sync()
+	cerr := f.Close()
+	return errors.Join(werr, serr, cerr)
+}
+
+func (c *WriteBackCache) flushUnsyncedFencePathLocked(remotePath string) error {
+	c.mu.Lock()
+	wantPutGen, pending := c.unsyncedFences[remotePath]
+	if !pending {
+		c.mu.Unlock()
+		return nil
+	}
+	cur, ok := c.metas[remotePath]
+	if !ok || cur == nil || cur.PutGen() != wantPutGen || !cur.IsTerminal() {
+		delete(c.unsyncedFences, remotePath)
+		c.mu.Unlock()
+		return nil
+	}
+	fenced := cloneWriteBackMeta(cur)
+	metaPath := c.MetaFile(remotePath)
+	c.mu.Unlock()
+
+	if err := persistTerminalFenceMeta(metaPath, &fenced); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	if latest, ok := c.metas[remotePath]; ok && latest != nil && latest.PutGen() == wantPutGen {
+		delete(c.unsyncedFences, remotePath)
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+func collectMapKeysExcept[V any](m map[string]V, skipPath string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	paths := make([]string, 0, len(m))
+	for p := range m {
+		if p != skipPath {
+			paths = append(paths, p)
+		}
+	}
+	return paths
+}
+
+func (c *WriteBackCache) tryFlushPathSet(paths []string, fn func(string) error) {
+	if len(paths) == 0 {
+		return
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		c.mu.Lock()
+		pl, ok := c.pathLocks[p]
+		if !ok {
+			pl = &PathLockEntry{}
+			c.pathLocks[p] = pl
+		}
+		pl.waiters++
+		c.mu.Unlock()
+		if pl.mu.TryLock() {
+			_ = fn(p)
+			pl.mu.Unlock()
+		}
+		c.mu.Lock()
+		pl.waiters--
+		if pl.waiters == 0 {
+			delete(c.pathLocks, p)
+		}
+		c.mu.Unlock()
+	}
+}
+
+func (c *WriteBackCache) flushPathSet(paths []string, fn func(string) error) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	sort.Strings(paths)
+	var joined error
+	for _, p := range paths {
+		pl := c.AcquirePathLock(p)
+		err := fn(p)
+		c.ReleasePathLock(p, pl)
+		if err != nil {
+			joined = errors.Join(joined, err)
+		}
+	}
+	return joined
+}
+
+func (c *WriteBackCache) hasUnsyncedDeferredWorkLocked() bool {
+	return len(c.unsyncedFences) > 0 || len(c.unsyncedLosses) > 0 ||
+		len(c.pendingLossRemovals) > 0 || len(c.pendingMetaRemovals) > 0 ||
+		len(c.pendingIntentRemovals) > 0
+}
+
+func (c *WriteBackCache) hasUnsyncedDeferredWork() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	has := c.hasUnsyncedDeferredWorkLocked()
+	c.mu.Unlock()
+	return has
+}
+
+func (c *WriteBackCache) tryFlushUnsyncedFencesExcept(skipPath string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if len(c.unsyncedFences) == 0 && len(c.unsyncedLosses) == 0 && len(c.pendingLossRemovals) == 0 && len(c.pendingMetaRemovals) == 0 {
+		hasPendingIntents := len(c.pendingIntentRemovals) > 0
+		c.mu.Unlock()
+		if hasPendingIntents {
+			c.tryCleanupResolvedIntents()
+		}
+		return
+	}
+	paths := collectMapKeysExcept(c.unsyncedFences, skipPath)
+	c.mu.Unlock()
+	c.tryFlushPathSet(paths, c.flushUnsyncedFencePathLocked)
+	c.tryFlushUnsyncedLosses(skipPath)
+	c.tryFlushPendingLossRemovals(skipPath)
+	c.tryFlushPendingMetaRemovals(skipPath)
+	c.tryCleanupResolvedIntents()
+}
+
+// FlushUnsyncedFences retries persisting any terminal conflict/unknown fences
+// whose initial .meta write failed while the cache directory or metadata file
+// was temporarily unwritable.
+func (c *WriteBackCache) FlushUnsyncedFences() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if len(c.unsyncedFences) == 0 && len(c.unsyncedLosses) == 0 && len(c.pendingLossRemovals) == 0 && len(c.pendingMetaRemovals) == 0 {
+		hasPendingIntents := len(c.pendingIntentRemovals) > 0
+		c.mu.Unlock()
+		if hasPendingIntents {
+			c.tryCleanupResolvedIntents()
+		}
+		return nil
+	}
+	paths := collectMapKeysExcept(c.unsyncedFences, "")
+	c.mu.Unlock()
+	joined := c.flushPathSet(paths, c.flushUnsyncedFencePathLocked)
+	if lerr := c.flushUnsyncedLosses(); lerr != nil {
+		joined = errors.Join(joined, lerr)
+	}
+	if lrmErr := c.flushPendingLossRemovals(); lrmErr != nil {
+		joined = errors.Join(joined, lrmErr)
+	}
+	if rerr := c.flushPendingMetaRemovals(); rerr != nil {
+		joined = errors.Join(joined, rerr)
+	}
+	c.tryCleanupResolvedIntents()
+	return joined
+}
+
+func hasCacheAncestorGen(gens []uint64, target uint64) bool {
+	if target == 0 {
+		return false
+	}
+	for _, g := range gens {
+		if g == target {
+			return true
+		}
+	}
+	return false
 }
 
 // renamePendingLocked moves the .dat/.meta pair, the in-memory entry and the
 // view-loss record. The caller holds both endpoints' path locks.
-func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string) bool {
+func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, keepNewerDst, descendantRename bool, watchGen uint64) bool {
 	oldMeta := c.MetaFile(oldPath)
 	newDat := c.DatFile(newPath)
 
@@ -1118,10 +1683,128 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string) bool {
 		c.mu.Unlock()
 		return false
 	}
+	var mergeDstMode bool
+	var dstMode uint32
+	var dstModeGen uint64
+	var dstSupersedes uint64
+	var mergeDstAncestors []uint64
+	if keepNewerDst {
+		if dst, hasDst := c.metas[newPath]; hasDst && dst != nil && dst.PutGen() > meta.PutGen() {
+			uncontainedTerminal := meta.ModeOutcomeUnknown || meta.UncontainedFence ||
+				(meta.Kind == PendingConflict &&
+					!hasCacheAncestorGen(dst.CacheAncestorGens, meta.PutGen()) &&
+					!hasCacheAncestorGen(dst.CacheAncestorGens, meta.OriginPutGen()))
+			if uncontainedTerminal {
+				srcPutGen := meta.PutGen()
+				dstPutGen := dst.PutGen()
+				srcNeedsFence := meta.Kind != PendingConflict
+				srcUnknown := meta.ModeOutcomeUnknown
+				srcSup := meta.SupersedesPendingGen
+				c.mu.Unlock()
+				if srcNeedsFence {
+					c.fenceCachedEntryIfPutGen(oldPath, srcPutGen, false, false, 0)
+				}
+				c.fenceCachedEntryIfPutGen(newPath, dstPutGen, true, srcUnknown, srcSup)
+				return false
+			}
+			remGen := c.removedGen[newPath]
+			unlinkedBetween := remGen > meta.PutGen() && remGen > watchGen && remGen < dst.PutGen()
+			canMergePendingChmod := !unlinkedBetween && !dst.HasPayload() && meta.HasPayload() &&
+				!dst.IsTerminal() && dst.CacheLineageGen == 0 && meta.Kind != PendingNew &&
+				(dst.LandedRev == 0 || dst.LandedRev <= meta.BaseRev)
+			if canMergePendingChmod {
+				if dst.HasMode && (!meta.HasMode || dst.ModeGeneration > meta.ModeGeneration) {
+					mergeDstMode = true
+					dstMode = dst.Mode & posixPermissionModeMask
+					dstModeGen = dst.ModeGeneration
+				}
+				dstSupersedes = dst.SupersedesPendingGen
+				mergeDstAncestors = appendUniqueGen(dst.CacheAncestorGens, dst.OriginPutGen(), dst.PutGen())
+			} else {
+				hasAncestor := hasCacheAncestorGen(dst.CacheAncestorGens, meta.PutGen()) ||
+					hasCacheAncestorGen(dst.CacheAncestorGens, meta.OriginPutGen())
+				sameLineage := hasAncestor || (!unlinkedBetween && (dst.Kind != PendingNew || (descendantRename && meta.Kind == PendingNew)))
+				carryMode := sameLineage && !dst.HasMode && !dst.WitnessOnly && !dst.IsTerminal() && meta.HasLiveMode()
+				carrySup := sameLineage && !dst.WitnessOnly && !dst.IsTerminal() &&
+					meta.SupersedesPendingGen > dst.SupersedesPendingGen
+				if carryMode || carrySup {
+					prevDst := cloneWriteBackMeta(dst)
+					updatedDst := cloneWriteBackMeta(dst)
+					updatedDst.PutGeneration = dst.PutGen()
+					updatedDst.Generation = c.nextGen.Add(1)
+					if carrySup {
+						updatedDst.SupersedesPendingGen = meta.SupersedesPendingGen
+					}
+					if carryMode {
+						updatedDst.Mode = meta.Mode & posixPermissionModeMask
+						updatedDst.HasMode = true
+						updatedDst.ModeGeneration = updatedDst.Generation
+					}
+					dstMetaPath := c.MetaFile(newPath)
+					c.mu.Unlock()
+					installed, perr := persistModeMeta(dstMetaPath, &prevDst, &updatedDst, atomicWrite)
+					if perr != nil {
+						c.fenceCachedEntryIfPutGen(newPath, updatedDst.PutGeneration, true, true, meta.SupersedesPendingGen)
+						c.fenceCachedEntryIfPutGen(oldPath, meta.PutGen(), false, false, 0)
+						return false
+					}
+					c.mu.Lock()
+					if installed != nil {
+						if curDst, ok := c.metas[newPath]; ok && curDst != nil && curDst.PutGen() == updatedDst.PutGeneration {
+							c.setMetaLocked(newPath, installed)
+						}
+					}
+				}
+				rmGen := meta.Generation
+				if curOld := c.metas[oldPath]; curOld != nil && curOld.Generation > rmGen {
+					rmGen = curOld.Generation
+				}
+				if rmGen == 0 {
+					rmGen = c.nextGen.Add(1)
+				}
+				c.deleteMetaLocked(oldPath)
+				c.deleteDataLocked(oldPath)
+				if rmGen > c.pendingMetaRemovals[oldPath] {
+					c.pendingMetaRemovals[oldPath] = rmGen
+				}
+				c.mu.Unlock()
+				rmOldErr := os.Remove(oldMeta)
+				_ = os.Remove(c.DatFile(oldPath))
+				if rmOldErr == nil || errors.Is(rmOldErr, os.ErrNotExist) {
+					c.mu.Lock()
+					if _, exists := c.metas[oldPath]; !exists && c.pendingMetaRemovals[oldPath] == rmGen {
+						delete(c.pendingMetaRemovals, oldPath)
+					}
+					c.mu.Unlock()
+				}
+				return false
+			}
+		}
+	}
 	updated := cloneWriteBackMeta(meta)
+	if mergeDstMode {
+		updated.Mode = dstMode
+		updated.HasMode = true
+		updated.ModeGeneration = dstModeGen
+	}
+	if dstSupersedes > updated.SupersedesPendingGen {
+		updated.SupersedesPendingGen = dstSupersedes
+	}
+	if len(mergeDstAncestors) > 0 {
+		updated.CacheAncestorGens = appendUniqueGen(updated.CacheAncestorGens, mergeDstAncestors...)
+	}
 	kind := meta.Kind
 	srcGen := meta.Generation
+	srcPutGen := meta.PutGen()
+	srcOrigin := meta.Origin()
 	c.mu.Unlock()
+
+	fenceDescendantFailure := func() {
+		if !descendantRename {
+			return
+		}
+		c.fenceFailedDescendantMove(oldPath, newPath, srcPutGen)
+	}
 
 	if kind == PendingChmod {
 		// A chmod-only record has no .dat by design: moving "the payload" would
@@ -1140,24 +1823,34 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string) bool {
 			// section as the prune: a drain reading PendingSummary and
 			// ViewLossCount under this lock must not see both at zero while the
 			// marker is still being written.
-			c.notePrunedViewLocked(newPath, srcGen)
+			c.notePrunedViewWithOriginLocked(newPath, srcGen, srcOrigin)
 			c.mu.Unlock()
-			c.clearViewLossLocked(oldPath, ^uint64(0))
+			c.clearViewLossWithOriginLocked(oldPath, ^uint64(0), srcOrigin, true)
 			c.reportViewLoss(newPath, srcGen, os.ErrNotExist)
+		} else {
+			fenceDescendantFailure()
 		}
 		return false
 	}
 
 	// Write new .meta with updated path and fresh generation.
 	newGen := c.nextGen.Add(1)
+	if updated.OriginPutGeneration == 0 {
+		updated.OriginPutGeneration = meta.PutGen()
+	}
 	updated.Path = newPath
 	updated.Generation = newGen
 	updated.PutGeneration = newGen
+	if kind == PendingChmod {
+		updated.DataBound = false
+		updated.DataCRC = 0
+	}
 	metaBytes, err := json.Marshal(updated)
 	if err != nil {
 		if kind != PendingChmod {
 			_ = os.Rename(newDat, c.DatFile(oldPath))
 		}
+		fenceDescendantFailure()
 		return false
 	}
 	if err := atomicWrite(c.MetaFile(newPath), metaBytes); err != nil {
@@ -1165,6 +1858,7 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string) bool {
 		if kind != PendingChmod {
 			_ = os.Rename(newDat, c.DatFile(oldPath))
 		}
+		fenceDescendantFailure()
 		return false
 	}
 
@@ -1175,9 +1869,21 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string) bool {
 	}
 
 	// Remove old meta and update index.
-	_ = os.Remove(oldMeta)
+	rmOldErr := os.Remove(oldMeta)
 	c.mu.Lock()
+	rmGen := meta.Generation
+	if curOld := c.metas[oldPath]; curOld != nil && curOld.Generation > rmGen {
+		rmGen = curOld.Generation
+	}
 	c.deleteMetaLocked(oldPath)
+	if rmOldErr != nil && !errors.Is(rmOldErr, os.ErrNotExist) {
+		if rmGen == 0 {
+			rmGen = c.nextGen.Add(1)
+		}
+		if rmGen > c.pendingMetaRemovals[oldPath] {
+			c.pendingMetaRemovals[oldPath] = rmGen
+		}
+	}
 	cp := updated
 	c.setMetaLocked(newPath, &cp)
 	// The destination's in-memory payload belongs to the incarnation this move
@@ -1312,6 +2018,7 @@ func (c *WriteBackCache) ListPending() []PendingEntry {
 
 	entries, err := os.ReadDir(c.dir)
 	if err == nil {
+		keepCorruptForIntent := dirEntriesHaveIntent(entries) || c.lostAllPaths || len(c.lostPrefixes) > 0
 		for _, e := range entries {
 			name := e.Name()
 			if !strings.HasSuffix(name, ".meta") {
@@ -1324,14 +2031,25 @@ func (c *WriteBackCache) ListPending() []PendingEntry {
 			}
 			var meta WriteBackMeta
 			if err := json.Unmarshal(raw, &meta); err != nil {
-				c.pruneScannedEntry(name)
+				if keepCorruptForIntent {
+					c.markLostUnknownLocked(strings.TrimSuffix(name, ".meta"))
+				} else {
+					c.pruneScannedEntry(name)
+				}
 				continue
 			}
 			if !c.validateScannedMeta(name, &meta) {
-				c.pruneScannedEntry(name)
+				if keepCorruptForIntent {
+					c.markLostUnknownLocked(strings.TrimSuffix(name, ".meta"))
+				} else {
+					c.pruneScannedEntry(name)
+				}
 				continue
 			}
 			if _, ok := c.metas[meta.Path]; !ok {
+				if rmGen, pendingRm := c.pendingMetaRemovals[meta.Path]; pendingRm && meta.Generation <= rmGen {
+					continue
+				}
 				cp := meta
 				c.setMetaLocked(meta.Path, &cp)
 				c.advanceNextGen(meta.Generation)
@@ -1345,9 +2063,9 @@ func (c *WriteBackCache) ListPending() []PendingEntry {
 
 	result := make([]PendingEntry, 0, len(c.metas))
 	for path, meta := range c.metas {
-		if meta.Kind == PendingConflict || meta.Kind == PendingChmod {
-			// Not recoverable upload work: a conflict is preserved for manual
-			// recovery and a chmod has no payload.
+		if pendingTerminalError(meta) != nil || meta.Kind == PendingChmod {
+			// Not recoverable upload work: terminal conflicts/unknown mode outcomes
+			// stay fenced for manual recovery and a chmod has no payload.
 			continue
 		}
 		datPath := c.DatFile(path)
@@ -1363,8 +2081,9 @@ func (c *WriteBackCache) ListPending() []PendingEntry {
 			// loss so a barrier that later finds nothing staged does not read
 			// it as success.
 			gen := meta.Generation
+			origin := meta.Origin()
 			c.pruneEntryLocked(path, false)
-			c.notePrunedViewLocked(path, gen)
+			c.notePrunedViewWithOriginLocked(path, gen, origin)
 			pruned = append(pruned, prunedView{path: path, gen: gen, err: os.ErrNotExist})
 			continue
 		}
@@ -1375,8 +2094,9 @@ func (c *WriteBackCache) ListPending() []PendingEntry {
 		// new base revision instead of pruning the pair.
 		if !viewMatchesMeta(meta, data) {
 			gen := meta.Generation
+			origin := meta.Origin()
 			c.pruneEntryLocked(path, true)
-			c.notePrunedViewLocked(path, gen)
+			c.notePrunedViewWithOriginLocked(path, gen, origin)
 			pruned = append(pruned, prunedView{path: path, gen: gen, err: errStagedViewTorn})
 			continue
 		}
@@ -1398,6 +2118,7 @@ func (c *WriteBackCache) ListPendingMetas() []WriteBackMeta {
 
 	entries, err := os.ReadDir(c.dir)
 	if err == nil {
+		keepCorruptForIntent := dirEntriesHaveIntent(entries) || c.lostAllPaths || len(c.lostPrefixes) > 0
 		for _, e := range entries {
 			name := e.Name()
 			if !strings.HasSuffix(name, ".meta") {
@@ -1410,14 +2131,25 @@ func (c *WriteBackCache) ListPendingMetas() []WriteBackMeta {
 			}
 			var meta WriteBackMeta
 			if err := json.Unmarshal(raw, &meta); err != nil {
-				c.pruneScannedEntry(name)
+				if keepCorruptForIntent {
+					c.markLostUnknownLocked(strings.TrimSuffix(name, ".meta"))
+				} else {
+					c.pruneScannedEntry(name)
+				}
 				continue
 			}
 			if !c.validateScannedMeta(name, &meta) {
-				c.pruneScannedEntry(name)
+				if keepCorruptForIntent {
+					c.markLostUnknownLocked(strings.TrimSuffix(name, ".meta"))
+				} else {
+					c.pruneScannedEntry(name)
+				}
 				continue
 			}
 			if _, ok := c.metas[meta.Path]; !ok {
+				if rmGen, pendingRm := c.pendingMetaRemovals[meta.Path]; pendingRm && meta.Generation <= rmGen {
+					continue
+				}
 				cp := meta
 				c.setMetaLocked(meta.Path, &cp)
 				c.advanceNextGen(meta.Generation)
@@ -1427,12 +2159,21 @@ func (c *WriteBackCache) ListPendingMetas() []WriteBackMeta {
 
 	result := make([]WriteBackMeta, 0, len(c.metas))
 	for _, meta := range c.metas {
-		if meta.Kind == PendingConflict {
+		if pendingTerminalError(meta) != nil {
 			continue
 		}
 		result = append(result, *meta)
 	}
 	return result
+}
+
+func dirEntriesHaveIntent(entries []os.DirEntry) bool {
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".intent") {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *WriteBackCache) pruneScannedEntry(scannedMetaName string) {
@@ -1470,6 +2211,10 @@ const (
 )
 
 func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data []byte, size int64, kind PendingKind, baseRev int64, mode uint32, hasMode bool, snapshotID, parentSnapshotID string, lineageTrusted bool, cacheLineage uint64, cacheAncestors []uint64, syncMode wbSyncMode, liveAncestors []string) (uint64, WriteBackPutTimings, error) {
+	return c.putWithBaseRevAndModeAndLineageWithOrigin(remotePath, data, size, kind, baseRev, mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, cacheLineage, cacheAncestors, syncMode, liveAncestors, OriginProvenance{})
+}
+
+func (c *WriteBackCache) putWithBaseRevAndModeAndLineageWithOrigin(remotePath string, data []byte, size int64, kind PendingKind, baseRev int64, mode uint32, hasMode bool, snapshotID, parentSnapshotID string, lineageTrusted bool, cacheLineage uint64, cacheAncestors []uint64, syncMode wbSyncMode, liveAncestors []string, origin OriginProvenance) (uint64, WriteBackPutTimings, error) {
 	var t WriteBackPutTimings
 
 	// Phase 1: acquire per-path lock (serializes same-path Put/Remove/etc.)
@@ -1509,27 +2254,34 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 	if cacheLineage == 0 {
 		cacheLineage = gen
 	}
+	var modeGen uint64
+	if hasMode {
+		modeGen = gen
+	}
 	now := time.Now()
 	meta := WriteBackMeta{
-		Path:              remotePath,
-		CacheLineageGen:   cacheLineage,
-		CacheAncestorGens: append([]uint64(nil), cacheAncestors...),
-		Size:              size,
-		Mtime:             now,
-		CreatedAt:         now,
-		Generation:        gen,
-		PutGeneration:     gen,
-		Kind:              kind,
-		BaseRev:           baseRev,
-		Mode:              mode & posixPermissionModeMask,
-		HasMode:           hasMode,
-		DataCRC:           crc32.ChecksumIEEE(data),
-		DataBound:         true,
-		SnapshotID:        snapshotID,
-		ParentSnapshotID:  parentSnapshotID,
-		lineageTrusted:    lineageTrusted,
-		liveAncestors:     append([]string(nil), liveAncestors...),
+		Path:                remotePath,
+		CacheLineageGen:     cacheLineage,
+		CacheAncestorGens:   append([]uint64(nil), cacheAncestors...),
+		Size:                size,
+		Mtime:               now,
+		CreatedAt:           now,
+		Generation:          gen,
+		PutGeneration:       gen,
+		OriginPutGeneration: gen,
+		Kind:                kind,
+		BaseRev:             baseRev,
+		Mode:                mode & posixPermissionModeMask,
+		HasMode:             hasMode,
+		ModeGeneration:      modeGen,
+		DataCRC:             crc32.ChecksumIEEE(data),
+		DataBound:           true,
+		SnapshotID:          snapshotID,
+		ParentSnapshotID:    parentSnapshotID,
+		lineageTrusted:      lineageTrusted,
+		liveAncestors:       append([]string(nil), liveAncestors...),
 	}
+	applyOriginProvenance(&meta, origin)
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
 		c.ReleasePathLock(remotePath, pl)
@@ -1575,9 +2327,12 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 	c.cacheDataLocked(remotePath, data, size)
 	c.mu.Unlock()
 	// A fresh staged image supersedes any recorded loss for the path.
-	c.clearViewLossForNewStagingLocked(remotePath)
+	c.clearViewLossForNewStagingWithOriginLocked(remotePath, origin)
 
 	c.ReleasePathLock(remotePath, pl)
+	if c.hasUnsyncedDeferredWork() {
+		c.tryFlushUnsyncedFencesExcept("")
+	}
 	return gen, t, nil
 }
 
@@ -1610,13 +2365,14 @@ func (c *WriteBackCache) SyncPending() error {
 	if c == nil {
 		return nil
 	}
+	fenceErr := c.FlushUnsyncedFences()
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
 
 	c.mu.Lock()
 	if len(c.unsynced) == 0 {
 		c.mu.Unlock()
-		return nil
+		return fenceErr
 	}
 	snapshot := make(map[string]uint64, len(c.unsynced))
 	var maxGen uint64
@@ -1658,7 +2414,7 @@ func (c *WriteBackCache) SyncPending() error {
 		}
 	}
 	c.mu.Unlock()
-	return nil
+	return fenceErr
 }
 
 // SyncLoop periodically calls SyncPending to bound the power-loss window of
@@ -1696,12 +2452,24 @@ func syncExistingFile(path string) error {
 }
 
 func (c *WriteBackCache) pruneEntryLocked(remotePath string, removeDataFile bool) {
+	var rmGen uint64
+	if prev := c.metas[remotePath]; prev != nil {
+		rmGen = prev.Generation
+	}
 	if removeDataFile {
 		_ = os.Remove(c.DatFile(remotePath))
 	}
-	_ = os.Remove(c.MetaFile(remotePath))
+	rmErr := os.Remove(c.MetaFile(remotePath))
 	c.deleteMetaLocked(remotePath)
 	c.deleteDataLocked(remotePath)
+	if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		if rmGen == 0 {
+			rmGen = c.nextGen.Add(1)
+		}
+		if rmGen > c.pendingMetaRemovals[remotePath] {
+			c.pendingMetaRemovals[remotePath] = rmGen
+		}
+	}
 }
 
 // reportViewLoss forwards a prune to the owner. The caller holds the path
@@ -1746,25 +2514,39 @@ func (c *WriteBackCache) reportViewLoss(remotePath string, prunedGen uint64, err
 // entry and reports 0, so the owner is never told an image is lost while a retry
 // can still publish it.
 func (c *WriteBackCache) getViewStateLocked(remotePath string) ([]byte, StagedViewState, uint64, error) {
-	if data, ok := c.data[remotePath]; ok {
-		c.touchDataLocked(remotePath)
-		return data, StagedViewOK, 0, nil
-	}
 	meta, ok := c.metas[remotePath]
-	if !ok {
+	if !ok || meta == nil {
+		c.deleteDataLocked(remotePath)
 		return nil, StagedViewNoMeta, 0, nil
 	}
+	if termErr := pendingTerminalError(meta); termErr != nil {
+		return nil, StagedViewTerminal, 0, termErr
+	}
 	if meta.Kind == PendingChmod {
-		// Data already landed; only the mode is outstanding, so the .dat is
-		// absent by design. Reading it here would prune a healthy record.
+		c.deleteDataLocked(remotePath)
 		return nil, StagedViewPendingChmod, 0, nil
+	}
+	if data, ok := c.data[remotePath]; ok {
+		if !viewMatchesMeta(meta, data) {
+			gen := meta.Generation
+			origin := meta.Origin()
+			c.pruneEntryLocked(remotePath, true)
+			c.notePrunedViewWithOriginLocked(remotePath, gen, origin)
+			return nil, StagedViewNoData, gen, errStagedViewTorn
+		}
+		c.touchDataLocked(remotePath)
+		return data, StagedViewOK, 0, nil
 	}
 	data, err := os.ReadFile(c.DatFile(remotePath))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if termErr := pendingTerminalError(meta); termErr != nil {
+				return nil, StagedViewTerminal, 0, termErr
+			}
 			gen := meta.Generation
+			origin := meta.Origin()
 			c.pruneEntryLocked(remotePath, false)
-			c.notePrunedViewLocked(remotePath, gen)
+			c.notePrunedViewWithOriginLocked(remotePath, gen, origin)
 			return nil, StagedViewNoData, gen, os.ErrNotExist
 		}
 		// Kept: a transient read error is not evidence the image is gone.
@@ -1774,8 +2556,9 @@ func (c *WriteBackCache) getViewStateLocked(remotePath string) ([]byte, StagedVi
 		// Torn pair: drop it — losing the entry cleanly beats serving or
 		// uploading stale bytes at the new base.
 		gen := meta.Generation
+		origin := meta.Origin()
 		c.pruneEntryLocked(remotePath, true)
-		c.notePrunedViewLocked(remotePath, gen)
+		c.notePrunedViewWithOriginLocked(remotePath, gen, origin)
 		return nil, StagedViewNoData, gen, errStagedViewTorn
 	}
 	c.cacheDataLocked(remotePath, data, meta.Size)
@@ -1869,6 +2652,7 @@ func cloneWriteBackMeta(meta *WriteBackMeta) WriteBackMeta {
 		cp.PutGeneration = cp.Generation
 	}
 	cp.CacheAncestorGens = append([]uint64(nil), meta.CacheAncestorGens...)
+	cp.ConflictAncestorGens = append([]uint64(nil), meta.ConflictAncestorGens...)
 	cp.liveAncestors = append([]string(nil), meta.liveAncestors...)
 	return cp
 }
@@ -1938,7 +2722,10 @@ func atomicWriteMode(path string, data []byte, syncFile, syncDir bool) error {
 		return nil
 	}
 	// Fsync parent directory so the rename is durable across power loss.
-	return fsyncDir(dir)
+	if err := fsyncDir(dir); err != nil {
+		return errors.Join(errMetaRenameUncertain, err)
+	}
+	return nil
 }
 
 // fsyncDir fsyncs a directory to ensure directory entry changes (renames)

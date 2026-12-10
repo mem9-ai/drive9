@@ -104,6 +104,7 @@ type ExtentReadPlanBlock struct {
 type ExtentReadPlan struct {
 	Size       int64                 `json:"size"`
 	Revision   int64                 `json:"revision"`
+	ResourceID string                `json:"resource_id,omitempty"`
 	Blocks     []ExtentReadPlanBlock `json:"blocks"`
 	NextOffset int64                 `json:"next_offset,omitempty"`
 }
@@ -187,6 +188,9 @@ func (c *Client) GetExtentReadPlan(ctx context.Context, path string, start, end 
 			}
 		}
 	}
+	if plan.ResourceID == "" {
+		plan.ResourceID = resp.Header.Get("X-Dat9-Resource-ID")
+	}
 	return &plan, nil
 }
 
@@ -213,10 +217,11 @@ type extentPlanReader struct {
 	// limit bounds the total bytes the reader may serve (-1 = unbounded);
 	// ranged reads must never stream past the caller's requested length.
 	// rangeEnd caps continuation fetches to the original window end.
-	limit         int64
-	rangeEnd      int64
-	refreshOffset int64
-	refreshCount  int
+	limit            int64
+	rangeEnd         int64
+	refreshOffset    int64
+	refreshCount     int
+	strictResourceID string
 }
 
 func (r *extentPlanReader) Read(p []byte) (int, error) {
@@ -311,6 +316,9 @@ func (r *extentPlanReader) Read(p []byte) (int, error) {
 						}
 					}
 					if fresh, perr := r.c.GetExtentReadPlan(r.ctx, r.path, blk.FileOffset, end); perr == nil && len(fresh.Blocks) > 0 {
+						if r.strictResourceID != "" && fresh.ResourceID != r.strictResourceID {
+							return total, fmt.Errorf("extent file resource_id changed during read: %q -> %q", r.strictResourceID, fresh.ResourceID)
+						}
 						if r.plan.Revision > 0 && fresh.Revision > 0 && fresh.Revision != r.plan.Revision {
 							return total, fmt.Errorf("extent file changed during read: revision %d -> %d", r.plan.Revision, fresh.Revision)
 						}
@@ -337,6 +345,9 @@ func (r *extentPlanReader) Read(p []byte) (int, error) {
 			plan, err := r.c.GetExtentReadPlan(r.ctx, r.path, prevNext, end)
 			if err != nil {
 				return total, err
+			}
+			if r.strictResourceID != "" && plan.ResourceID != r.strictResourceID {
+				return total, fmt.Errorf("extent file resource_id changed during read: %q -> %q", r.strictResourceID, plan.ResourceID)
 			}
 			if r.plan.Revision > 0 && plan.Revision > 0 && plan.Revision != r.plan.Revision {
 				return total, fmt.Errorf("extent file changed during read: revision %d -> %d", r.plan.Revision, plan.Revision)
@@ -387,7 +398,48 @@ func (c *Client) serveExtentPlan(ctx context.Context, path string, resp *http.Re
 			}
 		}
 	}
+	if plan.ResourceID == "" {
+		plan.ResourceID = resp.Header.Get("X-Dat9-Resource-ID")
+	}
 	return &extentPlanReader{ctx: ctx, c: c, path: path, plan: &plan, limit: limit, rangeEnd: end, refreshOffset: -1}, nil
+}
+
+func (c *Client) serveExtentPlanIdentified(ctx context.Context, path string, resp *http.Response, maxBytes int64) (io.ReadCloser, string, bool, error) {
+	defer func() { _ = resp.Body.Close() }()
+	var plan ExtentReadPlan
+	if err := json.NewDecoder(resp.Body).Decode(&plan); err != nil {
+		return nil, "", false, fmt.Errorf("decode extent read plan: %w", err)
+	}
+	if plan.Revision <= 0 {
+		if revHeader := resp.Header.Get("X-Dat9-Revision"); revHeader != "" {
+			if parsed, err := strconv.ParseInt(revHeader, 10, 64); err == nil && parsed > 0 {
+				plan.Revision = parsed
+			}
+		}
+	}
+	hdrResID := resp.Header.Get("X-Dat9-Resource-ID")
+	if plan.ResourceID != "" && hdrResID != "" && plan.ResourceID != hdrResID {
+		return nil, "", false, fmt.Errorf("extent read plan resource_id %q mismatches header %q", plan.ResourceID, hdrResID)
+	}
+	if plan.ResourceID == "" {
+		plan.ResourceID = hdrResID
+	}
+	if plan.ResourceID == "" {
+		return nil, "", false, ErrMissingResourceID
+	}
+	if plan.Size > maxBytes {
+		return nil, plan.ResourceID, true, nil
+	}
+	return &extentPlanReader{
+		ctx:              ctx,
+		c:                c,
+		path:             path,
+		plan:             &plan,
+		limit:            maxBytes + 1,
+		rangeEnd:         maxBytes,
+		refreshOffset:    -1,
+		strictResourceID: plan.ResourceID,
+	}, plan.ResourceID, false, nil
 }
 
 // FetchExtentBlockRange fetches [offset, offset+length) of the object behind
