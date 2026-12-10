@@ -1504,6 +1504,8 @@ func (c *Core) setAttrOp(ctx context.Context, op *fs.Op) (fs.Result, error) {
 			if !st.IsDir {
 				attr.Size = st.Size
 			}
+		} else {
+			attr.Rev = 0
 		}
 	}
 	if op.Size >= 0 && attr.Size != op.Size {
@@ -1587,6 +1589,8 @@ func (c *Core) setAttrOp(ctx context.Context, op *fs.Op) (fs.Result, error) {
 		attr.Size = op.Size
 		if st, serr := c.remoteStatDetached(rp); serr == nil && st != nil {
 			attr.Rev = st.Revision
+		} else {
+			attr.Rev = 0
 		}
 		c.emitLanded(op.Path, attr.Rev, op.Size)
 	}

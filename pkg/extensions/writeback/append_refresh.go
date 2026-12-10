@@ -156,7 +156,7 @@ func (w *Writeback) canSkipRemoteAppendFence(h *bufferingHandle) bool {
 	h.mu.Lock()
 	ep := h.landedEpoch
 	h.mu.Unlock()
-	return ep == w.landedClearEpoch.Load()
+	return ep > 0 && ep == w.landedClearEpoch.Load()
 }
 
 // landedAdvanced reports whether any candidate path's image moved past

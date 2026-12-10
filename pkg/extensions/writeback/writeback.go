@@ -743,6 +743,9 @@ func New(opts Options) (*Writeback, error) {
 	w.extentGlobs = extentGlobs
 	w.extentMatchCutoff = opts.ExtentThreshold
 	w.perfShim.enabled.Store(true)
+	// Start landedClearEpoch at 1 so 0 uniquely denotes a handle whose
+	// observation epoch was not verified before baseRev was captured.
+	w.landedClearEpoch.Store(1)
 	// A view checkout (layer restore/switch, SSE reset) retargets the base:
 	// open handles with CLEAN buffers would keep serving the abandoned
 	// view's bytes forever. Drop clean buffers so the next read reloads
@@ -777,7 +780,10 @@ func New(opts Options) (*Writeback, error) {
 		// not end the unverified suspension; only a real SSE catch-up does
 		// (the reset path emits EventVerified once its revalidation
 		// completes).
-		opts.Events.On(fs.EventInvalidated, func(ev fs.Event) { w.forgetLanded(ev.Path) })
+		opts.Events.On(fs.EventInvalidated, func(ev fs.Event) {
+			w.forgetLanded(ev.Path)
+			w.landedClearEpoch.Add(1)
+		})
 		opts.Events.On(fs.EventDelete, func(ev fs.Event) { w.forgetLanded(ev.Path) })
 		opts.Events.On(fs.EventCheckout, func(fs.Event) { w.clearLanded() })
 		// Stream continuity lost: ordinary file API keeps working while
@@ -2658,6 +2664,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		if op.KernelCreate() && flags&uint32(syscall.O_EXCL) != 0 && !w.canDeferExclusiveCreate(flags) {
 			// O_EXCL must let the server arbitrate the create before the
 			// syscall reports success unless running in --exclusive mode.
+			createEpoch := w.landedClearEpoch.Load()
 			res, err := next(ctx, op)
 			if err != nil || res.Handle == nil {
 				return res, err
@@ -2669,7 +2676,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			}
 			h := &bufferingHandle{w: w, path: op.Path, inner: res.Handle, flags: flags,
 				objGen:   w.nextObjGen.Add(1),
-				baseSize: size, baseRev: rev, forceSync: hasSyncOpenFlag(flags)}
+				baseSize: size, baseRev: rev, landedEpoch: createEpoch, forceSync: hasSyncOpenFlag(flags)}
 			mode := op.Mode & 0o7777
 			if mode != 0o644 && mode != 0 {
 				h.pendingMode = mode
@@ -2879,7 +2886,15 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}
 			}
 			// open of an existing file: the chain below serves it, wrap
-			// the returned handle with buffering on first write
+			// the returned handle with buffering on first write. Snapshot
+			// landedClearEpoch BEFORE calling next(ctx, op) so any epoch bump
+			// between observing baseRev and registering h invalidates skipping
+			// the remote append fence. When next reuses FS.Open's cached
+			// OpenAttr (captured before writeback.Do), trust it without a
+			// remote check only if no clear/forget/rev-less landing has ever
+			// occurred (probeEpoch == 1).
+			probeEpoch := w.landedClearEpoch.Load()
+			reusedCachedOpenAttr := op.OpenAttr != nil && op.OpenAttr.Rev > 0
 			res, err := next(ctx, op)
 			if err != nil || res.Handle == nil {
 				return res, err
@@ -2902,12 +2917,19 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				objGen:   w.activeObjGenAtPath(op.Path),
 				baseSize: attrSize(res), baseRev: attrRev(res), trunc: trunc,
 				forceSync: hasSyncOpenFlag(op.Flags)}
+			adoptedPendingRev := false
 			if h.baseRev == 0 {
 				// A pending image (not yet landed) is this mount's own base:
 				// adopt its CAS lineage so the eventual overwrite commits.
 				if pb, ok := w.pendingBaseRevOf(op.Path); ok {
 					h.baseRev = pb
+					adoptedPendingRev = true
 				}
+			}
+			if !reusedCachedOpenAttr && !adoptedPendingRev && h.baseRev > 0 {
+				h.landedEpoch = probeEpoch
+			} else if probeEpoch == 1 {
+				h.landedEpoch = 1
 			}
 			w.registerExistingOpenHandle(h, isWritableOpen, preOverwrite)
 			res.Handle = h
@@ -2944,6 +2966,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		// (unlink/14's re-create).
 		var st fs.Attr
 		var statErr error
+		probeEpoch := w.landedClearEpoch.Load()
+		remoteProbed := false
 		if op.OpenAttr != nil && op.OpenAttr.Rev > 0 {
 			// An outer plane (e.g. extent.Handler on a pattern-matched kernel
 			// CREATE) already probed the remote and observed a live classic or
@@ -2955,6 +2979,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				w.waitPathCommitCtx(ctx, op.Path)
 				waitedForCommit = true
 			}
+			probeEpoch = w.landedClearEpoch.Load()
 			// A nonexclusive kernel CREATE goes through the chain first so
 			// dircache negative rows, complete listings, and session-created
 			// directories (unzip/tar/cp) answer locally with zero remote HEADs,
@@ -2962,9 +2987,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			st, statErr = w.probeExisting(ctx, next, op.Path)
 			if !w.opts.Exclusive && op.KernelCreate() && flags&uint32(syscall.O_EXCL) == 0 && flags&uint32(syscall.O_TRUNC) == 0 &&
 				statErr != nil && fs.IsNotFound(statErr) {
+				probeEpoch = w.landedClearEpoch.Load()
 				if rst, rerr := w.probeRemoteAuthoritative(ctx, op.Path); rerr == nil {
 					w.invalidateRev(op.Path, rst.Rev, rst.Size)
 					st, statErr = rst, nil
+					remoteProbed = true
 				} else if !fs.IsNotFound(rerr) {
 					statErr = rerr
 				}
@@ -2977,6 +3004,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// create that would race the queued image.
 			if w.waitPathCommitCtx(ctx, op.Path) {
 				waitedForCommit = true
+				probeEpoch = w.landedClearEpoch.Load()
+				remoteProbed = false
 				st, statErr = w.probeExisting(ctx, next, op.Path)
 			}
 		}
@@ -2987,6 +3016,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if _, ok := w.wbCache.GetMeta(op.Path); ok {
 				if err := w.uploader.UploadSync(ctx, op.Path); err == nil {
 					waitedForCommit = true
+					probeEpoch = w.landedClearEpoch.Load()
+					remoteProbed = false
 					st, statErr = w.probeExisting(ctx, next, op.Path)
 				}
 			}
@@ -3037,10 +3068,17 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				objGen:   w.activeObjGenAtPath(op.Path),
 				baseSize: st.Size, baseRev: st.Rev, trunc: trunc,
 				forceSync: hasSyncOpenFlag(op.Flags)}
+			adoptedPendingRev := false
 			if h.baseRev == 0 {
 				if pb, ok := w.pendingBaseRevOf(op.Path); ok {
 					h.baseRev = pb
+					adoptedPendingRev = true
 				}
+			}
+			if remoteProbed && !adoptedPendingRev && h.baseRev > 0 {
+				h.landedEpoch = probeEpoch
+			} else if probeEpoch == 1 {
+				h.landedEpoch = 1
 			}
 			w.registerExistingOpenHandle(h, isWritableOpen, preOverwrite)
 			res.Handle = h
@@ -3066,8 +3104,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		// on the presence bit alone).
 		mode := op.Mode & 0o7777
 		h := &bufferingHandle{w: w, path: op.Path, flags: op.Flags, isNew: true, baseRev: 0,
-			objGen:    w.nextObjGen.Add(1),
-			forceSync: hasSyncOpenFlag(op.Flags)}
+			objGen:      w.nextObjGen.Add(1),
+			landedEpoch: probeEpoch,
+			forceSync:   hasSyncOpenFlag(op.Flags)}
 		if mode != 0o644 && mode != 0 {
 			h.pendingMode = mode
 			h.hasPendingMode = true
@@ -4061,9 +4100,15 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			}
 			if err == nil {
 				if res.Attr != nil && !res.Attr.IsDir() {
+					w.landedAt(op.Path, res.Attr.Rev, res.Attr.Size, 0, nil)
 					w.invalidateRev(op.Path, res.Attr.Rev, res.Attr.Size)
-				} else if w.opts.Events != nil {
-					w.opts.Events.Emit(fs.Event{Kind: fs.EventWrite, Path: op.Path})
+				} else {
+					if res.Attr == nil {
+						w.landedClearEpoch.Add(1)
+					}
+					if w.opts.Events != nil {
+						w.opts.Events.Emit(fs.Event{Kind: fs.EventWrite, Path: op.Path})
+					}
 				}
 			}
 			return res, err
@@ -4192,6 +4237,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						if updated != nil {
 							rev = updated.Revision
 						}
+						w.landedAt(op.Path, rev, op.Size, 0, nil)
 						w.invalidateRev(op.Path, rev, op.Size)
 						var mode uint32
 						if st.HasMode {
@@ -4204,6 +4250,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					if err := uploadRemoteTruncateFile(ctx, w.opts.Client, w.remotePath(op.Path), st.Size, op.Size, -1); err != nil {
 						return fs.Result{}, mapErr(err)
 					}
+					w.landedAt(op.Path, 0, op.Size, 0, nil)
 					w.invalidate(op.Path, op.Size)
 					// Same rule on the streamed branch: a Mode-less reply
 					// let the facade record 0000 and the owner's next open
@@ -4215,6 +4262,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			}
 			res, err := next(ctx, op)
 			if err == nil {
+				rev := int64(0)
+				if res.Attr != nil {
+					rev = res.Attr.Rev
+				}
+				w.landedAt(op.Path, rev, op.Size, 0, nil)
 				w.invalidate(op.Path, op.Size)
 			}
 			return res, err
@@ -7344,7 +7396,6 @@ func (h *bufferingHandle) isWritableCapableLocked() bool {
 func (w *Writeback) trackLocked(h *bufferingHandle) {
 	h.mu.Lock()
 	writable := h.isWritableCapableLocked()
-	h.landedEpoch = w.landedClearEpoch.Load()
 	h.mu.Unlock()
 	if writable {
 		w.live.Store(h.path, h)
@@ -8783,6 +8834,7 @@ func (w *Writeback) openPendingWritable(op *fs.Op) (fs.Result, bool) {
 	// opener with isNew=true and no committed base revision.
 	unlock := w.pathLocks.lock(op.Path)
 	defer unlock()
+	openEpoch := w.landedClearEpoch.Load()
 	if !w.hasPendingLocalState(op.Path) {
 		return fs.Result{}, false
 	}
@@ -8853,6 +8905,11 @@ func (w *Writeback) openPendingWritable(op *fs.Op) (fs.Result, bool) {
 	}
 	if pb, ok := w.pendingBaseRevOf(op.Path); ok {
 		h.baseRev = pb
+	}
+	if h.isNew && h.baseRev == 0 {
+		h.landedEpoch = openEpoch
+	} else if openEpoch == 1 {
+		h.landedEpoch = 1
 	}
 	w.track(h)
 	attrCopy := attr
@@ -9032,6 +9089,7 @@ func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.R
 		mode      uint32
 		hasMode   bool
 		srcObjGen uint64
+		openEpoch uint64
 	)
 	for attempt := 0; ; attempt++ {
 		w.regMu.Lock()
@@ -9091,6 +9149,7 @@ func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.R
 		}
 
 		unlock = w.pathLocks.lock(op.Path)
+		openEpoch = w.landedClearEpoch.Load()
 		w.regMu.Lock()
 		_, stillRegistered := w.liveByPath[op.Path][src]
 		w.regMu.Unlock()
@@ -9170,6 +9229,11 @@ func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.R
 	if pb, ok := w.pendingBaseRevOf(op.Path); ok && pb > 0 {
 		h.baseRev = pb
 		h.isNew = false
+	}
+	if h.isNew && h.baseRev == 0 {
+		h.landedEpoch = openEpoch
+	} else if openEpoch == 1 {
+		h.landedEpoch = 1
 	}
 	w.track(h)
 	unlock()
