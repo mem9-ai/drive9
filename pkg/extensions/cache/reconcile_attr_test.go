@@ -164,3 +164,40 @@ func TestDelayedGetAttrAfterEventLandedDoesNotRewindReader(t *testing.T) {
 		t.Fatalf("seeded Rev=5 bytes after delayed GetAttr = (%v, %q), want (true, OLDXYZ)", ok, string(gotBytes))
 	}
 }
+
+// TestUnrelatedLandingDoesNotDiscardFreshGetAttrReconciliation verifies that a
+// local commit/landing on an unrelated path /b while GetAttr(/a) is in flight
+// does not suppress reconciliation of /a's fresh foreign attributes.
+func TestUnrelatedLandingDoesNotDiscardFreshGetAttrReconciliation(t *testing.T) {
+	bus := fs.NewEventBus()
+	c, err := New(Options{Events: bus, MaxSize: 1 << 20, MaxFileSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := &gatedHandle{gate: make(chan struct{}), release: make(chan struct{}), data: []byte("OLDXYZ")}
+	close(gh.release)
+	h := &cachingHandle{cache: c, inner: gh, path: "/a", rev: 4, size: 3, objectID: "obj-a"}
+	c.open.Store(h, struct{}{})
+	defer c.open.Delete(h)
+	c.mem.PutOwned("/a", []byte("OLD"), 4)
+
+	_, err = c.Do(context.Background(), &fs.Op{Kind: fs.OpGetAttr, Path: "/a"}, func(context.Context, *fs.Op) (fs.Result, error) {
+		// Unrelated path /b commits locally while /a's GetAttr is in flight.
+		c.SeedCommit("/b", []byte("other"), 2)
+		bus.Emit(fs.Event{Kind: fs.EventLanded, Path: "/b", Rev: 2, Size: 5, HasSize: true})
+		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Size: 6, Rev: 5, ResourceID: "obj-a"}}, nil
+	})
+	if err != nil {
+		t.Fatalf("getattr /a: %v", err)
+	}
+
+	h.mu.Lock()
+	gotRev, gotSize := h.rev, h.size
+	h.mu.Unlock()
+	if gotRev != 5 || gotSize != 6 {
+		t.Errorf("handle /a after unrelated /b landing = (rev=%d size=%d), want (5, 6)", gotRev, gotSize)
+	}
+	if _, ok := c.mem.Get("/a", 4); ok {
+		t.Errorf("stale Rev=4 image for /a was not swept after foreign GetAttr")
+	}
+}

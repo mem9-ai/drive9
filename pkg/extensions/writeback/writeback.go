@@ -2793,10 +2793,12 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					}
 				}
 			}
-			// Only re-probe extent layout when we waited on a local commit or
-			// a promotion just landed on this mount; otherwise the extent plane
-			// sitting above writeback already handled layout routing.
-			if waitedForCommit || w.wasRecentlyPromoted(op.Path) {
+			// Re-probe extent layout when we waited on a local commit, a
+			// promotion just landed on this mount, or the outer extent plane
+			// could not confirm a classic layout (e.g. transient 503 on its
+			// initial StatLocal). Skip only when extent.Handler positively
+			// confirmed classic layout.
+			if waitedForCommit || w.wasRecentlyPromoted(op.Path) || !op.ExtentClassicConfirmed {
 				if res, claimed, cerr := w.tryClaimExtentOpen(ctx, op); claimed || cerr != nil {
 					return res, cerr
 				}

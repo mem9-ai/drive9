@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	pathpkg "path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -95,13 +96,25 @@ type Cache struct {
 	// retarget them (and their prefetchers) onto the new path — the
 	// handle keeps serving, but its block requests must follow the name.
 	open sync.Map // *cachingHandle → struct{}
-	// epoch advances on every whole-view reset: a read dispatched before a
-	// checkout must not admit its pre-reset bytes when it completes after.
+	// epoch advances on every cache sweep: a read dispatched before a sweep
+	// must not admit its pre-sweep bytes when it completes after.
 	epoch atomic.Uint64
-	// resetMu orders the epoch check with the tier sweep: a publication
+	// viewEpoch advances ONLY on whole-view resets (checkout, unverified,
+	// root invalidation, Stop, InvalidateAll) so per-path GetAttr
+	// reconciliation is fenced against view resets without being discarded
+	// by unrelated single-path writes or landings.
+	viewEpoch atomic.Uint64
+	// resetMu orders the epoch checks with the tier sweeps: a publication
 	// that passed the check must not land after a reset cleared the cache
 	// (the plain Load/Put pair had exactly that window).
 	resetMu sync.RWMutex
+	// reconcileClock/reconcileSeq track per-path (and alias/prefix) writes,
+	// landings, and invalidations under resetMu so delayed GetAttr replies
+	// for path A are fenced against intervening landings on A (or its
+	// hardlink aliases) while unrelated landings on B do not discard fresh
+	// attributes for A.
+	reconcileClock uint64
+	reconcileSeq   map[string]uint64
 	// sidecars tracks open -wal/-journal handles (v1 sqlite routing).
 	sidecars sidecarTracker
 	// dirty counts HANDLES with unflushed writes per path: stable tiers
@@ -172,7 +185,72 @@ func (c *Cache) noteHit(kind string, hit bool) {
 // while the attribute request was in flight, the observation may describe
 // pre-event remote state and must not sweep freshly seeded bytes or rewind
 // handles backward.
-func (c *Cache) reconcileObservedAttr(path string, attr *fs.Attr, authoritative bool, reqEpoch uint64) {
+func (c *Cache) bumpPathReconcileLocked(paths ...string) {
+	if c == nil || len(paths) == 0 {
+		return
+	}
+	if c.reconcileSeq == nil {
+		c.reconcileSeq = map[string]uint64{}
+	}
+	c.reconcileClock++
+	seq := c.reconcileClock
+	for _, p := range paths {
+		if p != "" {
+			c.reconcileSeq[p] = seq
+		}
+	}
+}
+
+func (c *Cache) bumpAliasReconcileLocked(aliases map[string]struct{}, extra ...string) {
+	if c == nil {
+		return
+	}
+	if c.reconcileSeq == nil {
+		c.reconcileSeq = map[string]uint64{}
+	}
+	c.reconcileClock++
+	seq := c.reconcileClock
+	for a := range aliases {
+		if a != "" {
+			c.reconcileSeq[a] = seq
+		}
+	}
+	for _, p := range extra {
+		if p != "" {
+			c.reconcileSeq[p] = seq
+		}
+	}
+}
+
+func (c *Cache) maxReconcileSeqLocked(aliases map[string]struct{}) uint64 {
+	if c == nil || len(c.reconcileSeq) == 0 {
+		return 0
+	}
+	var best uint64
+	for p := range aliases {
+		for cur := p; cur != "" && cur != "."; {
+			if s, ok := c.reconcileSeq[cur]; ok && s > best {
+				best = s
+			}
+			if cur == "/" {
+				break
+			}
+			cur = pathpkg.Dir(cur)
+		}
+	}
+	return best
+}
+
+func (c *Cache) captureReconcileToken(path string) (viewEpoch uint64, pathSeq uint64) {
+	aliases := c.aliasSet(path)
+	c.resetMu.RLock()
+	viewEpoch = c.viewEpoch.Load()
+	pathSeq = c.maxReconcileSeqLocked(aliases)
+	c.resetMu.RUnlock()
+	return viewEpoch, pathSeq
+}
+
+func (c *Cache) reconcileObservedAttr(path string, attr *fs.Attr, authoritative bool, reqViewEpoch, reqPathSeq uint64) {
 	if c == nil || attr == nil || attr.Rev <= 0 {
 		return
 	}
@@ -224,15 +302,17 @@ func (c *Cache) reconcileObservedAttr(path string, attr *fs.Attr, authoritative 
 	detached := func() []detachedDiskReadCacheEntry {
 		c.resetMu.Lock()
 		defer c.resetMu.Unlock()
-		if c.epoch.Load() != reqEpoch {
-			// An intervening landing, write, or invalidation superseded this
-			// in-flight stat; do not sweep freshly seeded bytes or rewind handles.
+		if c.viewEpoch.Load() != reqViewEpoch || c.maxReconcileSeqLocked(aliases) != reqPathSeq {
+			// An intervening whole-view reset or landing/invalidation on this
+			// path (or its hardlink alias) superseded this in-flight stat; do
+			// not sweep freshly seeded bytes or rewind handles.
 			return nil
 		}
 		if !checkNeedsSweep() {
 			return nil
 		}
 		c.epoch.Add(1)
+		c.bumpAliasReconcileLocked(aliases)
 		var d []detachedDiskReadCacheEntry
 		for alias := range aliases {
 			c.mem.Invalidate(alias)
@@ -336,7 +416,9 @@ func New(opts Options) (*Cache, error) {
 			if c.dirs != nil {
 				c.dirs.noteWrite(e.Path)
 			}
+			aliases := c.aliasSet(e.Path)
 			c.fencedSweep(func() []detachedDiskReadCacheEntry {
+				c.bumpAliasReconcileLocked(aliases, e.Path)
 				c.mem.Invalidate(e.Path)
 				return c.invalidateDiskPath(e.Path)
 			})
@@ -379,6 +461,7 @@ func New(opts Options) (*Cache, error) {
 			// the image its readers hold under their open-time revision too.
 			aliases := c.aliasSet(e.Path)
 			c.fencedSweep(func() []detachedDiskReadCacheEntry {
+				c.bumpAliasReconcileLocked(aliases, e.Path)
 				var detached []detachedDiskReadCacheEntry
 				for alias := range aliases {
 					if e.Rev <= 0 {
@@ -438,10 +521,11 @@ func New(opts Options) (*Cache, error) {
 // tiers, so a per-file SSE change that skipped them kept answering the old
 // bytes until a full checkout.
 func (c *Cache) invalidatePathTiers(path string) {
+	aliases := c.aliasSet(path)
 	c.fencedSweep(func() []detachedDiskReadCacheEntry {
+		c.bumpAliasReconcileLocked(aliases, path)
 		var detached []detachedDiskReadCacheEntry
 		// Hardlink aliases name the same object: the change is theirs too.
-		aliases := c.aliasSet(path)
 		for alias := range aliases {
 			c.mem.Invalidate(alias)
 			detached = append(detached, c.invalidateDiskPath(alias)...)
@@ -508,7 +592,11 @@ func (c *Cache) invalidateDiskPaths(paths ...string) []detachedDiskReadCacheEntr
 // and the facade's deferred-unlink survivor retarget call it: a rename that
 // recycles a name must not leave a pre-rename fetch able to republish.
 func (c *Cache) renameTiers(oldPath, newPath string) {
+	oldAliases := c.aliasSet(oldPath)
+	newAliases := c.aliasSet(newPath)
 	c.fencedSweep(func() []detachedDiskReadCacheEntry {
+		c.bumpAliasReconcileLocked(oldAliases, oldPath)
+		c.bumpAliasReconcileLocked(newAliases, newPath)
 		c.mem.Rename(oldPath, newPath)
 		return c.invalidateDiskPaths(oldPath, newPath)
 	})
@@ -539,6 +627,7 @@ func (c *Cache) markUnverified() {
 		return
 	}
 	c.fencedSweep(func() []detachedDiskReadCacheEntry {
+		c.viewEpoch.Add(1)
 		c.unverified.Store(true)
 		c.mem.InvalidateAll()
 		c.open.Range(func(key, _ any) bool {
@@ -572,6 +661,8 @@ func (c *Cache) markUnverified() {
 // invalidated each handle's Prefetch, cancelling in-flight fetches).
 func (c *Cache) invalidateAllTiers() {
 	c.fencedSweep(func() []detachedDiskReadCacheEntry {
+		c.viewEpoch.Add(1)
+		clear(c.reconcileSeq)
 		// A checkout/reset re-synchronizes the whole view: every tier is
 		// swept and every handle re-pins through a fresh open, so the stream
 		// is continuous again from here. SSE's reset path clears its own
@@ -707,8 +798,9 @@ func (c *Cache) SeedCommit(path string, data []byte, rev int64) {
 	if rev <= 0 || !c.admits(data) || sqliteJournalPath(path) {
 		return
 	}
+	aliases := c.aliasSet(path)
 	c.resetMu.Lock()
-	c.epoch.Add(1)
+	c.bumpAliasReconcileLocked(aliases, path)
 	c.mem.PutOwned(path, data, rev)
 	c.resetMu.Unlock()
 }
@@ -727,7 +819,9 @@ func (c *Cache) StoreOwned(path string, data []byte, revision int64) {
 
 // Invalidate drops one path's cached image.
 func (c *Cache) Invalidate(path string) {
+	aliases := c.aliasSet(path)
 	c.fencedSweep(func() []detachedDiskReadCacheEntry {
+		c.bumpAliasReconcileLocked(aliases, path)
 		c.mem.Invalidate(path)
 		return nil
 	})
@@ -736,6 +830,7 @@ func (c *Cache) Invalidate(path string) {
 // InvalidatePrefix drops every cached image under a prefix.
 func (c *Cache) InvalidatePrefix(prefix string) {
 	c.fencedSweep(func() []detachedDiskReadCacheEntry {
+		c.bumpPathReconcileLocked(prefix)
 		c.mem.InvalidatePrefix(prefix)
 		return c.invalidateDiskPath(prefix)
 	})
@@ -747,6 +842,8 @@ func (c *Cache) InvalidatePrefix(prefix string) {
 // memory flush is what makes warm re-reads survive.
 func (c *Cache) InvalidateAll() {
 	c.fencedSweep(func() []detachedDiskReadCacheEntry {
+		c.viewEpoch.Add(1)
+		clear(c.reconcileSeq)
 		c.mem.InvalidateAll()
 		return nil
 	})
@@ -760,6 +857,8 @@ func (c *Cache) Drain(ctx context.Context) error { return nil }
 
 func (c *Cache) Stop(ctx context.Context) error {
 	c.fencedSweep(func() []detachedDiskReadCacheEntry {
+		c.viewEpoch.Add(1)
+		clear(c.reconcileSeq)
 		if c.mem != nil {
 			c.mem.InvalidateAll()
 		}
@@ -786,7 +885,7 @@ func (c *Cache) Stop(ctx context.Context) error {
 func (c *Cache) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
 	switch op.Kind {
 	case fs.OpLookup, fs.OpGetAttr:
-		reqEpoch := c.publicationEpoch()
+		reqViewEpoch, reqPathSeq := c.captureReconcileToken(op.Path)
 		res, err := next(ctx, op)
 		if err != nil {
 			// attribute-prefetch trigger: a lookup miss counts toward
@@ -798,7 +897,7 @@ func (c *Cache) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, err
 			return res, err
 		}
 		if res.Attr != nil && !res.Attr.IsDir() && res.Attr.Rev > 0 {
-			c.reconcileObservedAttr(op.Path, res.Attr, op.Kind == fs.OpGetAttr, reqEpoch)
+			c.reconcileObservedAttr(op.Path, res.Attr, op.Kind == fs.OpGetAttr, reqViewEpoch, reqPathSeq)
 		}
 		return res, nil
 	case fs.OpList:

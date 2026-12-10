@@ -258,6 +258,12 @@ type Op struct {
 	// answer the open from it instead of re-stating the remote; nil means the
 	// facade has no usable row and the terminal must probe.
 	OpenAttr *Attr
+	// ExtentClassicConfirmed is set by extent.Handler when it positively
+	// verified (via remote StatLocal or its classic cache) that an existing
+	// open targets a classic/multipart object rather than an extent object.
+	// When false (e.g. a transient StatLocal 503), writeback retries the extent
+	// claim instead of silently opening an extent file as classic.
+	ExtentClassicConfirmed bool
 
 	// Kind-dependent payloads: which fields apply depends on OpKind.
 	Offset int64  // read/write/fallocate start offset

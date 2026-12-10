@@ -491,10 +491,11 @@ func (f *FS) onRemovedPath(e fs.Event) {
 	}
 	if e.Kind == fs.EventInvalidated {
 		if ino, ok := f.inodes.GetInode(e.Path); ok {
-			// Clear the cached revision so a read-only Open racing before the
-			// kernel's follow-up Lookup/GetAttr cannot reuse a stale (rev, size)
-			// pair across a remote change or rename replacement.
-			f.inodes.UpdateRevision(ino, 0)
+			// Clear the cached revision and record an invalidation sequence so
+			// neither a racing read-only Open nor an older directory-listing
+			// snapshot can restore a stale (rev, size) pair across a remote
+			// change or rename replacement.
+			f.inodes.InvalidateRevision(ino)
 		}
 	}
 	if f.Ctx.DirCache != nil {

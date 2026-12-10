@@ -57,6 +57,10 @@ type InodeEntry struct {
 	// on this inode so stale directory-listing snapshots cannot overwrite a
 	// completed chmod, append, or commit that occurred after the snapshot.
 	metaSeq uint64
+	// invalidatedSeq records the metaClock when EventInvalidated cleared
+	// Revision to 0 so directory snapshots captured before the invalidation
+	// cannot restore the pre-invalidation revision or size.
+	invalidatedSeq uint64
 }
 
 // InodeToPath provides a bidirectional mapping between inode numbers and
@@ -105,10 +109,11 @@ func NewInodeToPath() *InodeToPath {
 		Nlookup: 1,
 	}
 	return &InodeToPath{
-		byInode: map[uint64]*InodeEntry{1: root},
-		byPath:  map[string]uint64{"/": 1},
-		byID:    make(map[string]uint64),
-		nextIno: 2,
+		byInode:   map[uint64]*InodeEntry{1: root},
+		byPath:    map[string]uint64{"/": 1},
+		byID:      make(map[string]uint64),
+		nextIno:   2,
+		metaClock: 1, // non-zero so the first listing captures a fenceable sequence (> 0)
 	}
 }
 
@@ -314,7 +319,8 @@ func (m *InodeToPath) EnsureInodeFromListing(path string, a *fs.Attr, snapshotSe
 		sameObj := entry.IsDir == isDir && !identityReplacedLocked(entry, resKey)
 		revStale := sameObj && entry.Revision > 0 && (a.Rev == 0 || a.Rev < entry.Revision)
 		seqStale := sameObj && snapshotSeq > 0 && entry.metaSeq > snapshotSeq && (a.Rev == 0 || a.Rev <= entry.Revision)
-		if revStale || seqStale {
+		invStale := sameObj && snapshotSeq > 0 && entry.invalidatedSeq > snapshotSeq
+		if revStale || seqStale || invStale {
 			// Preserve coherent (Size, Revision, Mode, Mtime) on the inode;
 			// only fill missing owner/extent metadata and keep path alias linked.
 			m.addPathLocked(entry, path)
@@ -325,9 +331,12 @@ func (m *InodeToPath) EnsureInodeFromListing(path string, a *fs.Attr, snapshotSe
 			return ino, entry.Size, entry.Revision, entry.Mode, entry.HasMode
 		}
 
-		// Preserve live non-zero inode size over a lagging zero-size listing row.
+		// Preserve live non-zero inode size over a lagging zero-size listing row,
+		// except when the row carries a strictly newer verified revision (such
+		// as a truncate from rev 4 size 6 to rev 5 size 0).
 		applySize := a.Size
-		if sameObj && applySize == 0 && entry.Size > 0 {
+		newerVerifiedRev := sameObj && entry.Revision > 0 && a.Rev > entry.Revision
+		if sameObj && applySize == 0 && entry.Size > 0 && !newerVerifiedRev {
 			applySize = entry.Size
 		}
 		m.updateEntryLocked(entry, path, a.ResourceID, a.Nlink, isDir, applySize, a.Mtime)
@@ -1203,6 +1212,20 @@ func (m *InodeToPath) UpdateRevision(ino uint64, revision int64) {
 		if revision > 0 {
 			m.bumpMetaLocked(entry)
 		}
+	}
+}
+
+// InvalidateRevision clears an inode's cached revision on EventInvalidated and
+// records an invalidation sequence so directory snapshots captured before the
+// invalidation cannot restore stale pre-invalidation revisions or sizes.
+func (m *InodeToPath) InvalidateRevision(ino uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if entry, ok := m.byInode[ino]; ok {
+		entry.Revision = 0
+		m.bumpMetaLocked(entry)
+		entry.invalidatedSeq = entry.metaSeq
 	}
 }
 

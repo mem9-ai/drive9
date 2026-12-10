@@ -741,11 +741,13 @@ func (h *Handler) tryClaimOpen(ctx context.Context, op *fs.Op) (fs.Result, *fs.O
 		op.Flags&uint32(syscall.O_EXCL) == 0 &&
 		op.Flags&uint32(syscall.O_TRUNC) != 0 &&
 		!claimsFresh
+	classicCacheHit := false
 	if !skipRemoteStat && op.Flags&uint32(syscall.O_CREAT) == 0 &&
 		op.OpenAttr != nil && op.OpenAttr.Rev > 0 && op.OpenAttr.ExtentIno == 0 &&
 		!h.opts.Engine.Bridge.EmptyPlaceholderFor(op.Path) &&
 		h.classic.matches(op.Path, op.OpenAttr.Rev, op.OpenAttr.ResourceID) {
 		skipRemoteStat = true
+		classicCacheHit = true
 	}
 	res, claimed, remoteClassic, nextOp, err := h.tryClaimExistingLocked(ctx, op, skipRemoteStat)
 	if claimed {
@@ -755,7 +757,17 @@ func (h *Handler) tryClaimOpen(ctx context.Context, op *fs.Op) (fs.Result, *fs.O
 		// An existing classic/multipart file must remain on the classic
 		// plane even when opened with O_CREAT (e.g. sqlite3 O_RDWR|O_CREAT,
 		// O_CREAT|O_TRUNC behind a cached negative lookup, or --profile extent).
+		if nextOp == nil {
+			cp := *op
+			nextOp = &cp
+		}
+		nextOp.ExtentClassicConfirmed = true
 		return fs.Result{}, nextOp, nil, false
+	}
+	if classicCacheHit {
+		cp := *op
+		cp.ExtentClassicConfirmed = true
+		return fs.Result{}, &cp, nil, false
 	}
 	// Fresh path: claim creates in full JuiceFS mode, or when the path
 	// matches an explicit --extent / [extent] pattern; otherwise creation

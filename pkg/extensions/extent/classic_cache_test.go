@@ -177,11 +177,12 @@ func TestKernelExclusiveCreateProbesRemoteWhileTruncateCreateSkips(t *testing.T)
 		t.Fatal("non-matching O_CREAT|O_TRUNC should pass through to classic plane")
 	}
 	if got := heads.Load(); got != 0 {
-		t.Fatalf("non-matching O_CREAT|O_TRUNC HEADs = %d, want 0", got)
+		t.Errorf("non-matching O_CREAT|O_TRUNC HEADs = %d, want 0", got)
 	}
 
 	// Default multi-mount O_CREAT|O_EXCL must still probe remote StatLocal to
 	// detect foreign extent occupants before returning success.
+	heads.Store(0)
 	passed = false
 	_, err = h.Do(context.Background(), &fs.Op{
 		Kind:    fs.OpCreate,
@@ -202,7 +203,7 @@ func TestKernelExclusiveCreateProbesRemoteWhileTruncateCreateSkips(t *testing.T)
 		t.Fatal("non-matching O_CREAT|O_EXCL on absent file should pass through to classic plane")
 	}
 	if got := heads.Load(); got != 1 {
-		t.Fatalf("multi-mount O_CREAT|O_EXCL HEADs = %d, want 1", got)
+		t.Errorf("multi-mount O_CREAT|O_EXCL HEADs = %d, want 1", got)
 	}
 
 	// A still-local bridge file must still return EEXIST on O_CREAT|O_EXCL.
@@ -224,5 +225,58 @@ func TestKernelExclusiveCreateProbesRemoteWhileTruncateCreateSkips(t *testing.T)
 	})
 	if !errors.Is(err, syscall.EEXIST) {
 		t.Fatalf("O_EXCL on still-local bridge file = %v, want EEXIST", err)
+	}
+}
+
+func TestTransient503LeavesExtentClassicUnconfirmed(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/flaky.bin", []byte("payload"))
+	var failFirst atomic.Bool
+	failFirst.Store(true)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && r.URL.Path == "/v1/fs/flaky.bin" && failFirst.CompareAndSwap(true, false) {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		b.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	eng := NewEngine(EngineConfig{Client: client.New(ts.URL, ""), RemoteRoot: "/"})
+	h := New(Options{Engine: eng, Threshold: 1, Events: fs.NewEventBus()})
+
+	var gotConfirmed bool
+	_, err := h.Do(context.Background(), &fs.Op{
+		Kind:   fs.OpCreate,
+		Path:   "/flaky.bin",
+		Flags:  uint32(syscall.O_RDONLY),
+		Kernel: &gofuse.OpenIn{},
+		Caller: fs.Caller{Pid: 1},
+	}, func(_ context.Context, nextOp *fs.Op) (fs.Result, error) {
+		gotConfirmed = nextOp.ExtentClassicConfirmed
+		return fs.Result{}, nil
+	})
+	if err != nil {
+		t.Fatalf("transient 503 open: %v", err)
+	}
+	if gotConfirmed {
+		t.Errorf("ExtentClassicConfirmed = true after transient 503 StatLocal, want false")
+	}
+
+	_, err = h.Do(context.Background(), &fs.Op{
+		Kind:   fs.OpCreate,
+		Path:   "/flaky.bin",
+		Flags:  uint32(syscall.O_RDONLY),
+		Kernel: &gofuse.OpenIn{},
+		Caller: fs.Caller{Pid: 1},
+	}, func(_ context.Context, nextOp *fs.Op) (fs.Result, error) {
+		gotConfirmed = nextOp.ExtentClassicConfirmed
+		return fs.Result{}, nil
+	})
+	if err != nil {
+		t.Fatalf("recovered classic open: %v", err)
+	}
+	if !gotConfirmed {
+		t.Errorf("ExtentClassicConfirmed = false after confirmed classic StatLocal, want true")
 	}
 }

@@ -794,3 +794,96 @@ func TestClassicCacheInvalidatedOnRemoteReplacementAndUnverified(t *testing.T) {
 		t.Fatal("Open after EventUnverified skipped remote HEAD probe")
 	}
 }
+
+// TestListingSnapshotInitialSeqZeroEventInvalidatedAndZeroSizeTruncate covers:
+//  1. A first root listing taken before any lookup/mutation captures a non-zero
+//     sequence so a subsequent chmod(0000) is never clobbered by replaying it.
+//  2. EventInvalidated clearing an inode's revision prevents an earlier
+//     directory snapshot from restoring the pre-invalidation revision or size.
+//  3. A fresh listing carrying a strictly newer revision with size 0 (remote
+//     truncate) adopts size 0 instead of keeping the old positive size.
+func TestListingSnapshotInitialSeqZeroEventInvalidatedAndZeroSizeTruncate(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/secret.txt", []byte("topsecret"))
+	b.Seed("/trunc.txt", []byte("abcdef"))
+	rt, _ := newDefaultStackTestRuntime(t, b, 0)
+	f := rt.fs
+
+	// 1. Capture root directory snapshot BEFORE any lookup or mutation on f.
+	// Using a 128-byte buffer at offset 0 loads the snapshot while only emitting
+	// "." and "..", leaving /secret.txt and /trunc.txt unresolved in the handle.
+	var openDirOut gofuse.OpenOut
+	if st := f.OpenDir(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: 1, Caller: testCaller()}}, &openDirOut); st != gofuse.OK {
+		t.Fatalf("OpenDir(/) = %v", st)
+	}
+	defer f.ReleaseDir(&gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: 1, Caller: testCaller()}, Fh: openDirOut.Fh})
+	if f.inodes.CurrentMetaSeq() == 0 {
+		t.Fatal("initial CurrentMetaSeq() = 0, want > 0 so first root snapshot is fenceable")
+	}
+	tinyBuf := make([]byte, 128)
+	tinyList := gofuse.NewDirEntryList(tinyBuf, 0)
+	if st := f.ReadDirPlus(nil, &gofuse.ReadIn{
+		InHeader: gofuse.InHeader{NodeId: 1, Caller: testCaller()},
+		Fh:       openDirOut.Fh,
+		Offset:   0,
+		Size:     uint32(len(tinyBuf)),
+	}, tinyList); st != gofuse.OK {
+		t.Fatalf("initial partial ReadDirPlus(/) = %v", st)
+	}
+
+	// Now Lookup /secret.txt and chmod(0000) AFTER the snapshot was captured.
+	var secOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: testCaller()}, "secret.txt", &secOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/secret.txt) = %v", st)
+	}
+	var setOut gofuse.AttrOut
+	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: secOut.NodeId, Caller: testCaller()},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0,
+		},
+	}, &setOut); st != gofuse.OK {
+		t.Fatalf("SetAttr(0000) = %v", st)
+	}
+
+	// Also Lookup /trunc.txt and then emit EventInvalidated (clearing Revision to 0).
+	var trOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: testCaller()}, "trunc.txt", &trOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/trunc.txt) = %v", st)
+	}
+	f.events.Emit(fs.Event{Kind: fs.EventInvalidated, Path: "/trunc.txt"})
+
+	// Replaying the pre-lookup / pre-invalidation snapshot from offset 2 must
+	// neither restore mode 0644 on /secret.txt nor restore the invalidated
+	// revision on /trunc.txt.
+	dl := gofuse.NewDirEntryList(make([]byte, 64<<10), 2)
+	if st := f.ReadDirPlus(nil, &gofuse.ReadIn{
+		InHeader: gofuse.InHeader{NodeId: 1, Caller: testCaller()},
+		Fh:       openDirOut.Fh,
+		Offset:   2,
+		Size:     64 << 10,
+	}, dl); st != gofuse.OK {
+		t.Fatalf("ReadDirPlus replay = %v", st)
+	}
+	if e, ok := f.inodes.GetEntry(secOut.NodeId); !ok || !e.HasMode || e.Mode&0o777 != 0 {
+		t.Errorf("replayed initial root snapshot clobbered chmod(0000): ok=%v entry=%+v", ok, e)
+	}
+	if e, ok := f.inodes.GetEntry(trOut.NodeId); !ok || e.Revision != 0 {
+		t.Errorf("replayed pre-invalidation snapshot restored Revision on /trunc.txt: ok=%v rev=%d", ok, e.Revision)
+	}
+
+	// 3. A fresh listing carrying a strictly newer revision with size 0 adopts size 0.
+	ino, size, rev, _, _ := f.inodes.EnsureInodeFromListing("/zero.txt", &fs.Attr{
+		Kind: fs.KindFile, Size: 6, Rev: 4, Mode: 0o644,
+	}, f.inodes.CurrentMetaSeq())
+	if ino == 0 || size != 6 || rev != 4 {
+		t.Fatalf("initial /zero.txt = (ino=%d size=%d rev=%d), want (nonzero, 6, 4)", ino, size, rev)
+	}
+	_, size2, rev2, _, _ := f.inodes.EnsureInodeFromListing("/zero.txt", &fs.Attr{
+		Kind: fs.KindFile, Size: 0, Rev: 5, Mode: 0o644,
+	}, f.inodes.CurrentMetaSeq())
+	if size2 != 0 || rev2 != 5 {
+		t.Errorf("truncated /zero.txt from newer rev listing = (size=%d rev=%d), want (0, 5)", size2, rev2)
+	}
+}
