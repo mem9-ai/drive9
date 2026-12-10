@@ -74,6 +74,10 @@ type Options struct {
 	// event bookkeeping cannot see other servers' writes, and the cached
 	// row then hides foreign revisions.
 	TrustLocalEvents bool
+	// Exclusive enables single-mount sole-writer mode: trusts the mount's
+	// namespace cache for GetAttr and *.lock lookups, and reuses revision-bound
+	// inode attributes on writable opens instead of issuing a statForWrite HEAD.
+	Exclusive bool
 	// RemoteRoot prefixes every engine path before it reaches the client.
 	RemoteRoot string
 
@@ -130,6 +134,7 @@ type Core struct {
 	// trustLocalEvents mirrors Options.TrustLocalEvents (namespace-cache
 	// stat shortcut).
 	trustLocalEvents bool
+	exclusive        bool
 
 	statRetryCount   int
 	statRetryTimeout time.Duration
@@ -229,7 +234,8 @@ func New(cl *client.Client, opts Options) (*Core, error) {
 		readSlots:                    make(chan struct{}, readConcurrency),
 		legacyDirStatFallback:        opts.LegacyDirStatFallback,
 		legacyInterruptibleMutations: opts.LegacyInterruptibleMutations,
-		trustLocalEvents:             trustLocal}, nil
+		trustLocalEvents:             trustLocal,
+		exclusive:                    opts.Exclusive}, nil
 }
 
 // AttachEvents wires the mount's event bus: an HTTP 401 means the
@@ -886,7 +892,7 @@ func (c *Core) statOp(ctx context.Context, path string, allowListing bool) (fs.R
 	var obs namespaceObservationCache
 	var obsToken fs.Observation
 	parent, name := splitDirBase(path)
-	if allowListing && parent != "" && name != "" && !strings.HasSuffix(name, ".lock") {
+	if allowListing && parent != "" && name != "" && (c.exclusive || !strings.HasSuffix(name, ".lock")) {
 		if o, ok := c.dirCache.(namespaceObservationCache); ok {
 			obs = o
 			obsToken = o.BeginObservation(parent)
@@ -1049,13 +1055,13 @@ func (c *Core) statFromNamespaceCacheMode(path string, allowListing bool) (*fs.A
 		return nil, false
 	}
 	parent, name := splitDirBase(path)
-	if parent == "" || name == "" || name == "." || name == ".." || strings.HasSuffix(name, ".lock") {
+	if parent == "" || name == "" || name == "." || name == ".." || (!c.exclusive && strings.HasSuffix(name, ".lock")) {
 		return nil, false
 	}
 	item, kind := c.dirCache.LookupNamespace(parent, name)
 	switch kind {
 	case fs.LookupPositive:
-		if !allowListing && !c.trustLocalEvents && !item.LocalMutation {
+		if !allowListing && !c.trustLocalEvents && !c.exclusive && !item.LocalMutation {
 			// Listing-observed rows do not serve stats without
 			// revalidation on multi-server mounts (default): only the
 			// process-local trust flag — or a row this mount itself wrote
@@ -1268,15 +1274,15 @@ func (c *Core) createOp(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	exists := false
 	var st *client.StatResult
 	if !kernelCreate {
-		// Writable opens keep the terminal probe: the inode's cached
-		// revision can trail a local commit (a hardlink write updates the
-		// shared object but not every alias's entry), and staging a
-		// truncation at that stale base silently loses the commit to a CAS
-		// conflict. Read-only opens above may use the cached row because
-		// they never stage a write. A synthesized open carrying OpenAttr
-		// (writeback's fresh conflict probe) is the one exception: that row
-		// was just observed, not cached on the inode.
-		if op.Kernel == nil && op.OpenAttr != nil && op.OpenAttr.Rev > 0 {
+		// Writable opens keep the terminal probe in multi-mount mode: the
+		// inode's cached revision can trail a foreign write or hardlink alias
+		// commit. In --exclusive single-mount mode (no external writers) a
+		// non-hardlinked revision-bound OpenAttr is authoritative and skips the
+		// extra statForWrite HEAD. A synthesized open carrying OpenAttr
+		// (writeback's fresh conflict probe) also reuses its observed row.
+		reuseOpenAttr := op.OpenAttr != nil && op.OpenAttr.Rev > 0 &&
+			(op.Kernel == nil || (c.exclusive && op.KernelOpenExisting() && flags&uint32(syscall.O_CREAT) == 0 && op.OpenAttr.Nlink <= 1))
+		if reuseOpenAttr {
 			exists = true
 			st = &client.StatResult{
 				IsDir: op.OpenAttr.IsDir(), Size: op.OpenAttr.Size,
@@ -1498,6 +1504,8 @@ func (c *Core) setAttrOp(ctx context.Context, op *fs.Op) (fs.Result, error) {
 			if !st.IsDir {
 				attr.Size = st.Size
 			}
+		} else {
+			attr.Rev = 0
 		}
 	}
 	if op.Size >= 0 && attr.Size != op.Size {
@@ -1581,6 +1589,8 @@ func (c *Core) setAttrOp(ctx context.Context, op *fs.Op) (fs.Result, error) {
 		attr.Size = op.Size
 		if st, serr := c.remoteStatDetached(rp); serr == nil && st != nil {
 			attr.Rev = st.Revision
+		} else {
+			attr.Rev = 0
 		}
 		c.emitLanded(op.Path, attr.Rev, op.Size)
 	}

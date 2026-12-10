@@ -66,6 +66,7 @@ func mountFuseImpl(opts *mountFuseOptions) error {
 		PrefetchMaxBytes:            opts.PrefetchMaxBytes,
 		PrefetchTimeout:             opts.PrefetchTimeout,
 		TrustLocalEvents:            opts.TrustLocalEvents,
+		Exclusive:                   opts.Exclusive,
 		SyncMode:                    mode,
 		WritePolicy:                 writePolicy,
 		WritebackLazyStaging:        opts.WritebackLazyStaging,

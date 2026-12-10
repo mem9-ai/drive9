@@ -53,6 +53,7 @@ type mountFuseOptions struct {
 	PrefetchMaxBytes             int64
 	PrefetchTimeout              time.Duration
 	TrustLocalEvents             bool
+	Exclusive                    bool
 	SyncMode                     fuseSyncMode
 	WritePolicy                  fuseWritePolicy
 	Extensions                   []string

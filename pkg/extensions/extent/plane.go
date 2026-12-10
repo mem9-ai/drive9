@@ -46,6 +46,10 @@ type Options struct {
 	// StartClassicUnverified keeps the classic-layout cache unverified until
 	// the first EventVerified arrives (SSE initial catch-up).
 	StartClassicUnverified bool
+	// Exclusive enables single-mount sole-writer optimizations: non-matching
+	// kernel creates skip remote existence probes because no external writer
+	// can race a fresh Lookup miss.
+	Exclusive bool
 }
 
 // Handler routes extent files onto the engine plane.
@@ -748,8 +752,7 @@ func (h *Handler) tryClaimOpen(ctx context.Context, op *fs.Op) (fs.Result, *fs.O
 	// non-creating opens whose exact (rev, resourceID) was already verified as
 	// classic also skip StatLocal.
 	skipRemoteStat := op.KernelCreate() && op.Flags&uint32(syscall.O_CREAT) != 0 &&
-		op.Flags&uint32(syscall.O_EXCL) == 0 &&
-		op.Flags&uint32(syscall.O_TRUNC) != 0 &&
+		(h.opts.Exclusive || (op.Flags&uint32(syscall.O_EXCL) == 0 && op.Flags&uint32(syscall.O_TRUNC) != 0)) &&
 		!claimsFresh
 	classicCacheHit := false
 	if !skipRemoteStat && op.Flags&uint32(syscall.O_CREAT) == 0 &&

@@ -79,6 +79,7 @@ type MountConfig struct {
 	PrefetchTimeout       time.Duration
 
 	TrustLocalEvents bool
+	Exclusive        bool
 	SyncMode         string
 	WritePolicy      string
 
@@ -415,6 +416,7 @@ type MountOptions struct {
 	PrefetchTimeout              time.Duration
 	DirCacheMaxEntries           int
 	TrustLocalEvents             bool
+	Exclusive                    bool
 	AllowOther                   bool
 	ReadOnly                     bool
 	Debug                        bool
@@ -493,6 +495,7 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		PrefetchMaxBytes:              opts.PrefetchMaxBytes,
 		PrefetchTimeout:               opts.PrefetchTimeout,
 		TrustLocalEvents:              opts.TrustLocalEvents,
+		Exclusive:                     opts.Exclusive,
 		SyncMode:                      opts.SyncMode.configString(),
 		WritePolicy:                   opts.WritePolicy.String(),
 		WritebackLazyStaging:          opts.WritebackLazyStaging,
@@ -551,11 +554,32 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 	}
 }
 
+// exclusiveCacheTTL is the default cache TTL for --exclusive single-mount
+// mode, keeping warm metadata and read caches resident across a session while
+// LRU caps and memory budgets still bound footprint.
+const exclusiveCacheTTL = time.Hour
+
 // resolveKernelTTLDefaults ports v1 setDefaults' profile-dependent kernel
 // cache TTLs (kept as a named function so white-box tests pin the profile
 // rows): 60s attr/entry, 30s attr on coding-agent, interactive drops
 // attr/entry to 1s and listings to 2s; explicit (positive) values win.
 func resolveKernelTTLDefaults(profile string, attrTTL, entryTTL, dirTTL time.Duration) (time.Duration, time.Duration, time.Duration) {
+	return resolveKernelTTLDefaultsFor(profile, false, attrTTL, entryTTL, dirTTL)
+}
+
+func resolveKernelTTLDefaultsFor(profile string, exclusive bool, attrTTL, entryTTL, dirTTL time.Duration) (time.Duration, time.Duration, time.Duration) {
+	if exclusive {
+		if attrTTL <= 0 {
+			attrTTL = exclusiveCacheTTL
+		}
+		if entryTTL <= 0 {
+			entryTTL = exclusiveCacheTTL
+		}
+		if dirTTL <= 0 {
+			dirTTL = exclusiveCacheTTL
+		}
+		return attrTTL, entryTTL, dirTTL
+	}
 	if attrTTL <= 0 {
 		attrTTL = 60 * time.Second
 		if profile == "coding-agent" {

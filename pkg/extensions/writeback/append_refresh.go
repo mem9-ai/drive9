@@ -134,6 +134,31 @@ func (w *Writeback) landedAppendImage(ctx context.Context, path string, baseRev 
 	return data, st.Revision, true
 }
 
+// landedRevForAppend returns the newest local landing revision for path.
+// In --exclusive mode, w.landed retains revision metadata without the 30s
+// lookup-rescue TTL (cleared only on unlink/invalidation/checkout), so a
+// long-lived append descriptor detects another local descriptor's commit
+// even after >30s idle without paying a remote HEAD on every flush.
+func (w *Writeback) landedRevForAppend(path string) (int64, bool) {
+	if w.opts.Exclusive {
+		return w.landedRevision(path)
+	}
+	if attr, ok := w.landedAttr(path); ok {
+		return attr.Rev, true
+	}
+	return 0, false
+}
+
+func (w *Writeback) canSkipRemoteAppendFence(h *bufferingHandle) bool {
+	if !w.opts.Exclusive {
+		return false
+	}
+	h.mu.Lock()
+	ep := h.landedEpoch
+	h.mu.Unlock()
+	return ep > 0 && ep == w.landedClearEpoch.Load()
+}
+
 // landedAdvanced reports whether any candidate path's image moved past
 // baseRev. The process-local landed table answers first (v1's
 // latestCommittedRevision watermark — a remote stat per append write
@@ -142,8 +167,8 @@ func (w *Writeback) landedAppendImage(ctx context.Context, path string, baseRev 
 // there.
 func (w *Writeback) landedAdvanced(ctx context.Context, h *bufferingHandle, baseRev int64) (string, int64, bool) {
 	for _, path := range w.appendCandidatePaths(h) {
-		if attr, ok := w.landedAttr(path); ok && attr.Rev > baseRev {
-			return path, attr.Rev, true
+		if rev, ok := w.landedRevForAppend(path); ok && rev > baseRev {
+			return path, rev, true
 		}
 	}
 	return "", 0, false
@@ -296,7 +321,7 @@ func (w *Writeback) fenceRefreshAppendBase(ctx context.Context, h *bufferingHand
 	}
 	newestRev := int64(0)
 	for _, path := range w.appendCandidatePaths(h) {
-		if attr, ok := w.landedAttr(path); ok && attr.Rev > baseRev {
+		if rev, ok := w.landedRevForAppend(path); ok && rev > baseRev {
 			data, lrev, ok := w.landedAppendImage(ctx, path, baseRev)
 			if ok {
 				if len(mine) == 0 || bytes.HasPrefix(data, mine) {
@@ -312,11 +337,20 @@ func (w *Writeback) fenceRefreshAppendBase(ctx context.Context, h *bufferingHand
 	}
 	// The remote check: a foreign commit is invisible to every local
 	// table, and the staging's own base refresh would otherwise adopt its
-	// revision silently.
-	if w.opts.Client != nil {
+	// revision silently. Skipped in --exclusive single-mount mode while the
+	// mount's non-expiring local landed table covers all commits since h opened.
+	if w.opts.Client != nil && !w.canSkipRemoteAppendFence(h) {
+		epochBefore := w.landedClearEpoch.Load()
+		allChecked := true
 		for _, path := range w.appendCandidatePaths(h) {
 			st, err := w.opts.Client.StatCtx(ctx, w.remotePath(path))
-			if err != nil || st == nil || st.IsDir {
+			if err != nil {
+				if !client.IsNotFound(err) {
+					allChecked = false
+				}
+				continue
+			}
+			if st == nil || st.IsDir {
 				continue
 			}
 			if st.Revision <= baseRev {
@@ -324,6 +358,7 @@ func (w *Writeback) fenceRefreshAppendBase(ctx context.Context, h *bufferingHand
 			}
 			data, lrev, ok := w.landedAppendImage(ctx, path, baseRev)
 			if !ok {
+				allChecked = false
 				continue
 			}
 			if len(mine) == 0 || bytes.HasPrefix(data, mine) {
@@ -334,6 +369,13 @@ func (w *Writeback) fenceRefreshAppendBase(ctx context.Context, h *bufferingHand
 				newestRev = lrev
 			}
 			break
+		}
+		if w.opts.Exclusive && allChecked {
+			h.mu.Lock()
+			if epochBefore > h.landedEpoch {
+				h.landedEpoch = epochBefore
+			}
+			h.mu.Unlock()
 		}
 	}
 	return mine, newestRev, nil
@@ -378,11 +420,12 @@ func (w *Writeback) fenceCheckUnmaterializableAppend(ctx context.Context, h *buf
 		return nil, 0, syscall.EAGAIN
 	}
 	for _, path := range candPaths {
-		if attr, ok := w.landedAttr(path); ok && attr.Rev > baseRev {
+		if rev, ok := w.landedRevForAppend(path); ok && rev > baseRev {
 			return nil, 0, syscall.EAGAIN
 		}
 	}
-	if w.opts.Client != nil {
+	if w.opts.Client != nil && !w.canSkipRemoteAppendFence(h) {
+		epochBefore := w.landedClearEpoch.Load()
 		for _, path := range candPaths {
 			st, err := w.opts.Client.StatCtx(ctx, w.remotePath(path))
 			if err != nil {
@@ -394,6 +437,13 @@ func (w *Writeback) fenceCheckUnmaterializableAppend(ctx context.Context, h *buf
 			if st != nil && !st.IsDir && st.Revision > baseRev {
 				return nil, 0, syscall.EAGAIN
 			}
+		}
+		if w.opts.Exclusive {
+			h.mu.Lock()
+			if epochBefore > h.landedEpoch {
+				h.landedEpoch = epochBefore
+			}
+			h.mu.Unlock()
 		}
 	}
 	return nil, 0, nil

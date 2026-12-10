@@ -384,6 +384,15 @@ func (c *Cache) SetMemoryBudget(b *membudget.Budget) {
 	c.mem.SetMemoryBudget(b)
 }
 
+// TTL returns the configured TTL of the in-memory read cache. A negative
+// duration indicates time-based expiry is disabled.
+func (c *Cache) TTL() time.Duration {
+	if c == nil || c.mem == nil {
+		return 0
+	}
+	return c.mem.ttl
+}
+
 // New constructs the read-plane cache.
 func New(opts Options) (*Cache, error) {
 	c := &Cache{opts: opts,

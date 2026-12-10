@@ -117,9 +117,10 @@ type dirCacheEntry struct {
 type DirCache struct {
 	mu          sync.Mutex
 	entries     map[string]*dirCacheEntry // keyed by directory path
-	ttl         time.Duration
-	negativeTTL time.Duration
-	maxEntries  int
+	ttl            time.Duration
+	negativeTTL    time.Duration
+	maxEntries     int
+	cacheLockFiles bool
 	// now is the clock this cache reads, held in a field so tests can advance
 	// time explicitly instead of sleeping and hoping a deadline passed while the
 	// scheduler looked elsewhere. Production always leaves it as time.Now.
@@ -928,13 +929,31 @@ func (dc *DirCache) MarkSessionCreatedDir(dirPath string) {
 	dc.bumpMutationGenerationLocked(dirPath)
 }
 
+// SetCacheLockFiles controls whether *.lock misses are recorded as negative
+// entries (enabled in --exclusive single-mount mode).
+func (dc *DirCache) SetCacheLockFiles(allow bool) {
+	if dc == nil {
+		return
+	}
+	dc.mu.Lock()
+	dc.cacheLockFiles = allow
+	dc.mu.Unlock()
+}
+
 // RecordRemoteNotFound records one remote-observed miss for parent/name
 // (v1 cacheRemoteNotFoundPath): the name seeds a short-lived negative row
 // the next lookup consumes locally, and the miss counts toward the
-// storm-escalation window (RecordRemoteNegative). Lock files never seed —
-// an O_CREAT|O_EXCL probe must always revalidate.
+// storm-escalation window (RecordRemoteNegative). Lock files never seed
+// unless exclusive mode enabled SetCacheLockFiles — an O_CREAT|O_EXCL probe
+// must otherwise always revalidate.
 func (dc *DirCache) RecordRemoteNotFound(parentPath, name string) bool {
-	if name == "" || strings.HasSuffix(name, ".lock") {
+	if name == "" {
+		return false
+	}
+	dc.mu.Lock()
+	allowLock := dc.cacheLockFiles
+	dc.mu.Unlock()
+	if !allowLock && strings.HasSuffix(name, ".lock") {
 		return false
 	}
 	dc.MarkNegative(parentPath, name)
