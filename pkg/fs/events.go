@@ -69,6 +69,11 @@ type Event struct {
 	// credential may now address a different namespace). A plain SSE
 	// reconnect/reset leaves it false — pages stay valid there.
 	KernelInvalidate bool
+	// PreserveParentListing lets an exclusive-mode local Rename preserve the
+	// destination parent's complete/session-created DirCache state across its
+	// EventInvalidated sweep because the caller immediately upserts the moved
+	// entry into that parent.
+	PreserveParentListing bool
 }
 
 // EventBus delivers typed events between plugins and the kernel facade.

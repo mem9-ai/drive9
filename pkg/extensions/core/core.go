@@ -183,6 +183,11 @@ type Core struct {
 	// content_layout) fenced by statEpochFn captured before the request.
 	statEpochFn  func() uint64
 	statObserver func(path string, st *client.StatResult, epoch uint64)
+
+	// rootAttr caches the root "/" stat in exclusive mode so renameguard's
+	// parent stat on "/" does not pay a remote HEAD on every root rename.
+	rootAttrMu sync.RWMutex
+	rootAttr   *fs.Attr
 }
 
 // SetRemoteOpRecorder wires the facade-owned perf feed.
@@ -250,6 +255,7 @@ func (c *Core) AttachEvents(bus *fs.EventBus) {
 				c.viewMu.Lock()
 				c.viewEpoch.Add(1)
 				c.viewMu.Unlock()
+				c.clearRootAttr()
 			})
 		}
 	}
@@ -878,6 +884,11 @@ func (c *Core) retargetSyncHandles(oldPath, newPath string) {
 // and negative rows), then a remote stat with transient-retry absorption,
 // with the legacy parent-listing fallback as the last resort.
 func (c *Core) statOp(ctx context.Context, path string, allowListing bool) (fs.Result, error) {
+	if path == "/" && c.exclusive {
+		if attr, ok := c.cachedRootAttr(); ok {
+			return fs.Result{Attr: attr}, nil
+		}
+	}
 	epoch := c.viewEpoch.Load()
 	if attr, ok := c.statFromNamespaceCacheMode(path, allowListing); ok {
 		if attr == nil {
@@ -965,7 +976,11 @@ func (c *Core) statOp(ctx context.Context, path string, allowListing bool) (fs.R
 		}
 		if path == "/" && shouldFallbackRootStatToList(err) {
 			if _, lerr := c.cl.ListWithOptionsCtx(ctx, c.remotePath("/"), client.ListOptions{Limit: 1, SinglePage: true}); lerr == nil {
-				return fs.Result{Attr: &fs.Attr{Kind: fs.KindDir, Mode: 0o755}}, nil
+				attr := &fs.Attr{Kind: fs.KindDir, Mode: 0o755}
+				if c.exclusive {
+					c.cacheRootAttr(attr)
+				}
+				return fs.Result{Attr: attr}, nil
 			}
 		}
 		if attr, ok := c.statFromParentListing(ctx, path, err); ok {
@@ -974,10 +989,40 @@ func (c *Core) statOp(ctx context.Context, path string, allowListing bool) (fs.R
 		return fs.Result{}, c.mapErr(err)
 	}
 	attr := attrOf(st)
+	if path == "/" && c.exclusive && attr != nil {
+		c.cacheRootAttr(attr)
+	}
 	if allowListing && obs != nil {
 		obs.ObserveObservation(parent, dirEntryInfoFromAttr(name, attr), obsToken)
 	}
 	return fs.Result{Attr: attr, AttrAuthoritative: true}, nil
+}
+
+func (c *Core) cachedRootAttr() (*fs.Attr, bool) {
+	c.rootAttrMu.RLock()
+	a := c.rootAttr
+	c.rootAttrMu.RUnlock()
+	if a == nil {
+		return nil, false
+	}
+	cp := *a
+	return &cp, true
+}
+
+func (c *Core) cacheRootAttr(attr *fs.Attr) {
+	if attr == nil {
+		return
+	}
+	cp := *attr
+	c.rootAttrMu.Lock()
+	c.rootAttr = &cp
+	c.rootAttrMu.Unlock()
+}
+
+func (c *Core) clearRootAttr() {
+	c.rootAttrMu.Lock()
+	c.rootAttr = nil
+	c.rootAttrMu.Unlock()
 }
 
 func shouldFallbackRootStatToList(err error) bool {
@@ -1467,6 +1512,12 @@ func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*cli
 // trailing-slash form), the truncate base revision, and the reply
 // attributes — no extra remote stat follows the mutations.
 func (c *Core) setAttrOp(ctx context.Context, op *fs.Op) (fs.Result, error) {
+	if op.Path == "/" {
+		c.clearRootAttr()
+		// statOp below re-caches the pre-mutation root attributes; clear again
+		// on return so subsequent exclusive root stats observe the updated mode.
+		defer c.clearRootAttr()
+	}
 	probe, statErr := c.statOp(ctx, op.Path, false)
 	if statErr != nil {
 		return fs.Result{}, statErr

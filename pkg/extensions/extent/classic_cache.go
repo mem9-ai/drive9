@@ -333,6 +333,15 @@ func (h *Handler) MarkClassicLandedAt(path string, rev int64, resourceID string,
 	h.classic.markLandedAtEpoch(path, rev, resourceID, epoch)
 }
 
+// IsKnownClassic reports whether path at rev was authoritatively observed as a
+// non-extent (classic) file since the last invalidation.
+func (h *Handler) IsKnownClassic(path string, rev int64) bool {
+	if h == nil || h.classic == nil {
+		return false
+	}
+	return h.classic.matches(path, rev, "")
+}
+
 // ForgetClassic drops any cached classic-layout entry for path.
 func (h *Handler) ForgetClassic(path string) {
 	if h == nil {
