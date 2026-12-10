@@ -226,6 +226,12 @@ type Writeback struct {
 	classicObsMu          sync.RWMutex
 	classicEpochFn        func() uint64
 	classicLandedObserver func(path string, rev int64, resourceID string, epoch uint64)
+	// classicTargetChecker optionally verifies whether path at rev is known
+	// to use classic (non-extent) layout for exclusive rename coalescing.
+	classicTargetChecker func(path string, rev int64) bool
+	// asyncNS executes exclusive-mode namespace mutations (Mkdir/Unlink/Rmdir)
+	// asynchronously with strict causal ordering; nil unless Exclusive && PolicyWriteBack.
+	asyncNS *asyncNamespaceQueue
 	// promotedMu/promotedAt tracks paths recently promoted to extent layout so
 	// an open racing between extent.Do and writeback.Do still re-checks extent.
 	promotedMu sync.Mutex
@@ -824,6 +830,9 @@ func New(opts Options) (*Writeback, error) {
 			w.wbCache = cache
 		}
 	}
+	if opts.Exclusive && opts.Policy == PolicyWriteBack && opts.Client != nil {
+		w.asyncNS = newAsyncNamespaceQueue(opts.Client, root, opts.UploadConcurrency, w.perfShim)
+	}
 	if w.wbCache != nil {
 		// A staged pair dropped by a plain read (Get/GetView/ListPending) is the
 		// same loss a barrier must not report as success. The cache writes the
@@ -964,6 +973,7 @@ func New(opts Options) (*Writeback, error) {
 			}
 		}
 		w.uploader = up
+		up.BeforeUpload = w.beforeAsyncUpload
 		up.SetPerfCounters(w.perfShim)
 		if opts.BatchWindow > 0 || opts.BatchMaxFiles > 0 || opts.BatchMaxBytes > 0 {
 			up.ConfigureBatchWrite(opts.BatchWindow, opts.BatchMaxFiles, opts.BatchMaxBytes)
@@ -980,6 +990,7 @@ func New(opts Options) (*Writeback, error) {
 		// session (or an incremental PATCH) instead of a classic upload.
 		q.SetExtentTakeover(opts.ExtentTakeover)
 		q.SetExtentRouting(opts.ExtentPatterns, opts.ExtentThreshold, opts.ExtentMinSize)
+		q.BeforeUpload = w.beforeAsyncUpload
 		q.SetPerfCounters(w.perfShim)
 		if opts.BatchWindow > 0 || opts.BatchMaxFiles > 0 || opts.BatchMaxBytes > 0 {
 			q.ConfigureBatchWrite(opts.BatchWindow, opts.BatchMaxFiles, opts.BatchMaxBytes)
@@ -1114,6 +1125,9 @@ func (w *Writeback) AbandonLayerForRollback() {
 	}
 	if w.queue != nil {
 		w.queue.AbandonLayer()
+	}
+	if w.asyncNS != nil {
+		w.asyncNS.Abandon()
 	}
 }
 
@@ -1372,10 +1386,16 @@ func (w *Writeback) Drain(ctx context.Context) error {
 		}
 		return true
 	})
-	// drain order: flush debounced uploads first, then the uploader and
+	// drain order: flush debounced uploads first, then async namespace ops
+	// (which uploads may depend on via BeforeUpload), then the uploader and
 	// the commit queue.
 	if w.debounce != nil {
 		w.debounce.FlushAll()
+	}
+	if w.asyncNS != nil {
+		if err := w.asyncNS.WaitIdle(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	if w.uploader != nil {
 		if err := w.uploader.WaitIdle(ctx); err != nil && firstErr == nil {
@@ -1384,6 +1404,11 @@ func (w *Writeback) Drain(ctx context.Context) error {
 	}
 	if w.queue != nil {
 		if err := w.queue.WaitIdle(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if w.asyncNS != nil {
+		if err := w.asyncNS.WaitIdle(ctx); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -1408,11 +1433,17 @@ func (w *Writeback) Stop(ctx context.Context) error {
 	if w.syncerCancel != nil {
 		w.syncerCancel()
 	}
+	if w.asyncNS != nil {
+		_ = w.asyncNS.WaitIdle(ctx)
+	}
 	if w.uploader != nil {
 		w.uploader.DrainAll()
 	}
 	if w.queue != nil {
 		w.queue.DrainAll()
+	}
+	if w.asyncNS != nil {
+		w.asyncNS.Stop()
 	}
 	if w.wbCache != nil {
 		_ = w.wbCache.SyncPending()
@@ -2557,6 +2588,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		if attr, ok := w.pendingAttr(op.Path); ok {
 			return fs.Result{Attr: &attr}, nil
 		}
+		if w.exclusiveAsyncNS() {
+			if mode, ok := w.asyncNS.IsPendingDir(op.Path); ok {
+				return fs.Result{Attr: &fs.Attr{Kind: fs.KindDir, Mode: mode}}, nil
+			}
+			if w.asyncNS.IsTombstoned(op.Path) {
+				return fs.Result{}, fs.ErrNotFound
+			}
+		}
 		if op.Path != "/" {
 			if _, cerr := pathutil.Canonicalize(op.Path); cerr != nil {
 				return fs.Result{}, fs.ErrNotFound
@@ -2599,9 +2638,22 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		}
 		return res, err
 	case fs.OpList:
+		if w.exclusiveAsyncNS() {
+			if w.asyncNS.IsTombstoned(op.Path) {
+				return fs.Result{}, fs.ErrNotFound
+			}
+			if _, ok := w.asyncNS.IsPendingDir(op.Path); ok {
+				entries := w.overlayAsyncNSList(op.Path, nil)
+				entries = w.overlayPendingListAttrs(op.Path, entries)
+				return fs.Result{Entries: entries}, nil
+			}
+		}
 		res, err := next(ctx, op)
 		if err != nil {
 			return res, err
+		}
+		if w.exclusiveAsyncNS() {
+			res.Entries = w.overlayAsyncNSList(op.Path, res.Entries)
 		}
 		// v1/#918 resolve-dirty-and-pending-before-publication: a listing
 		// row describes the remote image, but a file whose newest image is
@@ -2621,6 +2673,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			canonDir = strings.TrimSuffix(canonDir, "/")
 		}
 		op.Path = canonDir
+		if w.exclusiveAsyncNS() {
+			return w.handleExclusiveAsyncMkdir(op, canonDir)
+		}
 		return next(ctx, op)
 	case fs.OpMknod, fs.OpSymlink:
 		canon, cerr := pathutil.Canonicalize(op.Path)
@@ -2628,6 +2683,17 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			return fs.Result{}, syscall.EINVAL
 		}
 		op.Path = canon
+		if w.exclusiveAsyncNS() {
+			if err := w.asyncNS.WaitPath(ctx, op.Path); err != nil {
+				return fs.Result{}, mapErr(err)
+			}
+			res, err := next(ctx, op)
+			if err == nil {
+				w.asyncNS.ClearTombstone(op.Path)
+				w.asyncNS.MarkAncestorsRemoteMayExist(op.Path)
+			}
+			return res, err
+		}
 		return next(ctx, op)
 	case fs.OpCreate:
 		flags := op.Flags
@@ -2639,6 +2705,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			op.Path = canon
 			if flags&uint32(syscall.O_EXCL) != 0 && (w.hasLiveUnlandedCreate(op.Path) || w.hasPendingNewState(op.Path)) {
 				return fs.Result{}, syscall.EEXIST
+			}
+			if w.exclusiveAsyncNS() {
+				if _, isDir := w.asyncNS.IsPendingDir(op.Path); isDir {
+					if flags&uint32(syscall.O_EXCL) != 0 {
+						return fs.Result{}, syscall.EEXIST
+					}
+					return fs.Result{}, syscall.EISDIR
+				}
 			}
 		}
 		// When an active unlanded creation (PendingNew / live bufferingHandle)
@@ -2664,10 +2738,19 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		if op.KernelCreate() && flags&uint32(syscall.O_EXCL) != 0 && !w.canDeferExclusiveCreate(flags) {
 			// O_EXCL must let the server arbitrate the create before the
 			// syscall reports success unless running in --exclusive mode.
+			if w.exclusiveAsyncNS() {
+				if err := w.asyncNS.WaitPath(ctx, op.Path); err != nil {
+					return fs.Result{}, mapErr(err)
+				}
+			}
 			createEpoch := w.landedClearEpoch.Load()
 			res, err := next(ctx, op)
 			if err != nil || res.Handle == nil {
 				return res, err
+			}
+			if w.exclusiveAsyncNS() {
+				w.asyncNS.ClearTombstone(op.Path)
+				w.asyncNS.MarkAncestorsRemoteMayExist(op.Path)
 			}
 			size := attrSize(res)
 			rev := int64(0)
@@ -2833,6 +2916,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					}
 				}
 			}
+			if w.exclusiveAsyncNS() && w.asyncNS.IsTombstoned(op.Path) && !w.hasPendingLocalState(op.Path) {
+				return fs.Result{}, fs.ErrNotFound
+			}
 			// pending-cache visibility (plain opens too): a path flushed
 			// into the async queue but not yet landed waits for its own
 			// image before the chain below stats it. When extent takeover
@@ -2980,20 +3066,26 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				waitedForCommit = true
 			}
 			probeEpoch = w.landedClearEpoch.Load()
-			// A nonexclusive kernel CREATE goes through the chain first so
-			// dircache negative rows, complete listings, and session-created
-			// directories (unzip/tar/cp) answer locally with zero remote HEADs,
-			// while uncached existing rows reconcile onto their real base.
-			st, statErr = w.probeExisting(ctx, next, op.Path)
-			if !w.opts.Exclusive && op.KernelCreate() && flags&uint32(syscall.O_EXCL) == 0 && flags&uint32(syscall.O_TRUNC) == 0 &&
-				statErr != nil && fs.IsNotFound(statErr) {
-				probeEpoch = w.landedClearEpoch.Load()
-				if rst, rerr := w.probeRemoteAuthoritative(ctx, op.Path); rerr == nil {
-					w.invalidateRev(op.Path, rst.Rev, rst.Size)
-					st, statErr = rst, nil
-					remoteProbed = true
-				} else if !fs.IsNotFound(rerr) {
-					statErr = rerr
+			if w.exclusiveAsyncNS() && w.asyncNS.IsTombstoned(op.Path) {
+				// Deleted asynchronously on this exclusive mount; skip remote
+				// probe so recreate never races the queued DELETE.
+				statErr = fs.ErrNotFound
+			} else {
+				// A nonexclusive kernel CREATE goes through the chain first so
+				// dircache negative rows, complete listings, and session-created
+				// directories (unzip/tar/cp) answer locally with zero remote HEADs,
+				// while uncached existing rows reconcile onto their real base.
+				st, statErr = w.probeExisting(ctx, next, op.Path)
+				if !w.opts.Exclusive && op.KernelCreate() && flags&uint32(syscall.O_EXCL) == 0 && flags&uint32(syscall.O_TRUNC) == 0 &&
+					statErr != nil && fs.IsNotFound(statErr) {
+					probeEpoch = w.landedClearEpoch.Load()
+					if rst, rerr := w.probeRemoteAuthoritative(ctx, op.Path); rerr == nil {
+						w.invalidateRev(op.Path, rst.Rev, rst.Size)
+						st, statErr = rst, nil
+						remoteProbed = true
+					} else if !fs.IsNotFound(rerr) {
+						statErr = rerr
+					}
 				}
 			}
 		}
@@ -3111,9 +3203,23 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			h.pendingMode = mode
 			h.hasPendingMode = true
 		}
+		if w.exclusiveAsyncNS() {
+			w.asyncNS.ClearTombstone(op.Path)
+		}
 		w.track(h)
 		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: mode}, Handle: h}, nil
 	case fs.OpUnlink, fs.OpRmdir:
+		if w.exclusiveAsyncNS() {
+			if op.Kind == fs.OpUnlink {
+				if res, err, handled := w.handleExclusiveAsyncUnlink(ctx, op); handled {
+					return res, err
+				}
+			} else {
+				if res, err, handled := w.handleExclusiveAsyncRmdir(ctx, op); handled {
+					return res, err
+				}
+			}
+		}
 		// unlink orchestration: drain in-flight commits for the path,
 		// mark open handles anonymous (the fd keeps serving its buffer but
 		// Release must not resurrect the name), DELETE remotely, then
@@ -3519,7 +3625,22 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}
 			}
 		}
-		return next(ctx, op)
+		if w.exclusiveAsyncNS() {
+			for _, p := range srcAliases {
+				if err := w.asyncNS.WaitPath(ctx, p); err != nil {
+					return fs.Result{}, mapErr(err)
+				}
+			}
+			if err := w.asyncNS.WaitPath(ctx, op.Path2); err != nil {
+				return fs.Result{}, mapErr(err)
+			}
+		}
+		res, err := next(ctx, op)
+		if err == nil && w.exclusiveAsyncNS() {
+			w.asyncNS.ClearTombstone(op.Path2)
+			w.asyncNS.MarkAncestorsRemoteMayExist(op.Path2)
+		}
+		return res, err
 
 	case fs.OpRename:
 		if op.Path2 != "/" && strings.HasSuffix(op.Path2, "/") {
@@ -3534,6 +3655,17 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				return fs.Result{}, syscall.EINVAL
 			}
 			op.Path2 = canon2
+		}
+		if w.exclusiveAsyncNS() {
+			if res, err, handled := w.tryExclusiveCoalescedRename(op); handled {
+				return res, err
+			}
+			if err := w.asyncNS.WaitPath(ctx, op.Path); err != nil {
+				return fs.Result{}, mapErr(err)
+			}
+			if err := w.asyncNS.WaitPath(ctx, op.Path2); err != nil {
+				return fs.Result{}, mapErr(err)
+			}
 		}
 		// A staged .dat/.meta image for the old path lands there first,
 		// then the remote rename moves it. In-flight uploads drain, the
@@ -4083,6 +4215,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					releaseUpload()
 				}
 			}
+			if w.exclusiveAsyncNS() {
+				if w.asyncNS.UpdatePendingDirMode(op.Path, op.Mode&0o7777) {
+					return fs.Result{Attr: &fs.Attr{Kind: fs.KindDir, Mode: op.Mode & 0o7777}}, nil
+				}
+				if err := w.asyncNS.WaitPath(ctx, op.Path); err != nil {
+					return fs.Result{}, mapErr(err)
+				}
+			}
 			res, err := next(ctx, op)
 			if err != nil && fs.IsNotFound(err) {
 				if w.queue != nil && w.queue.HasPath(op.Path) {
@@ -4295,6 +4435,17 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: modeOr644(meta.Mode, meta.HasMode), Size: meta.Size, Mtime: op.Mtime}}, nil
 				}
 			}
+			if w.exclusiveAsyncNS() {
+				if mode, ok := w.asyncNS.IsPendingDir(op.Path); ok {
+					return fs.Result{Attr: &fs.Attr{Kind: fs.KindDir, Mode: mode, Mtime: op.Mtime}}, nil
+				}
+			}
+		}
+	case fs.OpFsync:
+		if w.asyncNS != nil {
+			if err := w.asyncNS.WaitPath(ctx, op.Path); err != nil {
+				return fs.Result{}, mapErr(err)
+			}
 		}
 	}
 	return next(ctx, op)
@@ -4305,6 +4456,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 func (w *Writeback) KeepForgotten(path string) bool {
 	if w.handleFor(path) != nil {
 		return true
+	}
+	if w.asyncNS != nil {
+		if _, ok := w.asyncNS.IsPendingDir(path); ok {
+			return true
+		}
 	}
 	return w.queue != nil && w.queue.HasPath(path)
 }
@@ -6078,6 +6234,11 @@ func (h *bufferingHandle) syncOwnState(ctx context.Context) error {
 		select {
 		case <-migDone:
 		case <-ctx.Done():
+		}
+	}
+	if h.w.asyncNS != nil {
+		if err := h.w.asyncNS.WaitPath(ctx, syncPath); err != nil {
+			return mapErr(err)
 		}
 	}
 	return nil
@@ -8526,6 +8687,14 @@ func (w *Writeback) DrainPending() (string, int) {
 	if w.wbCache != nil {
 		if n := w.wbCache.ViewLossCount(); n > 0 {
 			return "lost_staged_images", n
+		}
+	}
+	if w.asyncNS != nil {
+		if n := w.asyncNS.PendingCount(); n > 0 {
+			return "async_namespace_pending", n
+		}
+		if n := w.asyncNS.FailedCount(); n > 0 {
+			return "async_namespace_errors", n
 		}
 	}
 	if w.rolledBack.Load() && w.opts.Staging != nil && w.opts.Staging.Pending != nil {

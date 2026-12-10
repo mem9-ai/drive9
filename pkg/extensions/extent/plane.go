@@ -65,6 +65,14 @@ type Handler struct {
 	// --extent /[extent] routing for fresh creates.
 	patterns []pathfilter.Pattern
 
+	// waitNamespace optionally waits for pending exclusive async namespace
+	// mutations (such as an unlanded parent Mkdir) before creating a new
+	// extent file on the engine.
+	waitNamespace func(ctx context.Context, path string) error
+	// hasPendingClassic optionally reports whether writeback currently holds
+	// an unlanded classic staged image for path (exclusive mode only).
+	hasPendingClassic func(path string) bool
+
 	// onSentinelWait is an optional unit-test hook invoked once when
 	// waitClosingSentinelsInDir observes an active/dropping sentinel and enters
 	// its wait path.
@@ -762,6 +770,11 @@ func (h *Handler) tryClaimOpen(ctx context.Context, op *fs.Op) (fs.Result, *fs.O
 		skipRemoteStat = true
 		classicCacheHit = true
 	}
+	if !skipRemoteStat && h.opts.Exclusive && !claimsFresh &&
+		h.hasPendingClassic != nil && h.hasPendingClassic(op.Path) &&
+		!h.opts.Engine.Bridge.EmptyPlaceholderFor(op.Path) {
+		skipRemoteStat = true
+	}
 	res, claimed, remoteClassic, nextOp, err := h.tryClaimExistingLocked(ctx, op, skipRemoteStat)
 	if claimed {
 		return res, nil, err, true
@@ -927,6 +940,24 @@ func (h *Handler) tryClaimExistingLocked(ctx context.Context, op *fs.Op, skipRem
 	return fs.Result{}, false, false, nil, nil
 }
 
+// SetNamespaceWaiter wires a callback invoked before creating a new extent
+// file so unlanded exclusive async parent directories are flushed first.
+func (h *Handler) SetNamespaceWaiter(fn func(ctx context.Context, path string) error) {
+	if h == nil {
+		return
+	}
+	h.waitNamespace = fn
+}
+
+// SetPendingClassicChecker wires a predicate reporting whether the classic
+// writeback cache currently owns an unlanded image at path.
+func (h *Handler) SetPendingClassicChecker(fn func(path string) bool) {
+	if h == nil {
+		return
+	}
+	h.hasPendingClassic = fn
+}
+
 // createOnEngine claims the name as a fresh engine create: the bridge
 // registers a local mapping (the server sees nothing until the first
 // commit) and the descriptor must establish an attributable identity at
@@ -934,6 +965,11 @@ func (h *Handler) tryClaimExistingLocked(ctx context.Context, op *fs.Op, skipRem
 // the reclaim of this bridge's own zero-byte classic placeholder.
 func (h *Handler) createOnEngine(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	parent, name := SplitParent(op.Path)
+	if h.waitNamespace != nil {
+		if err := h.waitNamespace(ctx, parent); err != nil {
+			return fs.Result{}, err
+		}
+	}
 	parentIno, errno := h.opts.Engine.ResolvePath(ctx, parent)
 	if errno != 0 {
 		return fs.Result{}, errno
@@ -1170,10 +1206,6 @@ func (h *Handler) tryRenameOverOpen(ctx context.Context, op *fs.Op, next fs.Next
 	// replacement lands — taken before the check, the lock holds for the
 	// no-open-destination branch too, so that Open waits for the outcome.
 	defer h.lockPaths(op.Path, op.Path2)()
-	br := h.opts.Engine.Bridge
-	// The source's identity, to recognize a rename that committed without
-	// a response.
-	srcID := resourceIDOf(ctx, br, op.Path)
 	h.mu.Lock()
 	_, destOpen := h.handles[op.Path2]
 	h.mu.Unlock()
@@ -1186,6 +1218,10 @@ func (h *Handler) tryRenameOverOpen(ctx context.Context, op *fs.Op, next fs.Next
 		res, nerr := next(ctx, op)
 		return res, nerr, true
 	}
+	br := h.opts.Engine.Bridge
+	// The source's identity, to recognize a rename that committed without
+	// a response (only needed when retaining an open destination alias).
+	srcID := resourceIDOf(ctx, br, op.Path)
 	sentinel, err := br.RetainOpenAlias(op.Path2)
 	if err != nil {
 		// Retention failed: refuse the rename rather than risk the open

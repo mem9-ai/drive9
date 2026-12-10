@@ -1,0 +1,638 @@
+package writeback
+
+import (
+	"context"
+	pathpkg "path"
+	"strings"
+	"syscall"
+
+	"github.com/mem9-ai/drive9/pkg/fs"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
+	"github.com/mem9-ai/drive9/pkg/pathutil"
+)
+
+type exclusiveLookupCache interface {
+	LookupNamespace(parentPath, name string) (fs.DirEntryInfo, fs.LookupKind)
+}
+
+type exclusiveRmdirCache interface {
+	CanAnswerMisses(dirPath string) bool
+	HasPositiveEntriesExceptTombstones(dirPath string, tombstones map[string]struct{}) bool
+}
+
+func (w *Writeback) exclusiveAsyncNS() bool {
+	return w != nil && w.opts.Exclusive && w.opts.Policy == PolicyWriteBack && w.asyncNS != nil
+}
+
+// SetClassicTargetChecker wires a predicate reporting whether path at rev was
+// recently verified as a non-extent (classic) file. Used by exclusive-mode
+// atomic-replace rename coalescing to verify overwrite targets safely.
+func (w *Writeback) SetClassicTargetChecker(fn func(path string, rev int64) bool) {
+	if w == nil {
+		return
+	}
+	w.classicTargetChecker = fn
+}
+
+// WaitAsyncNamespacePath blocks until every queued or in-flight exclusive async
+// namespace operation overlapping path completes. Safe to call when exclusive
+// async namespace mode is disabled (no-op).
+func (w *Writeback) WaitAsyncNamespacePath(ctx context.Context, path string) error {
+	if w == nil || w.asyncNS == nil {
+		return nil
+	}
+	return w.asyncNS.WaitPath(ctx, path)
+}
+
+// HasPendingClassicImage reports whether the classic small-file writeback cache
+// currently holds an unlanded staged image for path (not promoted to extent).
+// Used in exclusive mode so extent.Handler skips redundant remote layout HEADs
+// when immediately reopening a locally staged or coalesced-renamed file.
+func (w *Writeback) HasPendingClassicImage(path string) bool {
+	if w == nil || w.wbCache == nil || w.wasRecentlyPromoted(path) {
+		return false
+	}
+	meta, ok := w.wbCache.GetMeta(path)
+	if !ok || meta == nil {
+		return false
+	}
+	return !w.extentRouteAllowed(path, meta.Size)
+}
+
+func (w *Writeback) beforeAsyncUpload(ctx context.Context, localPath string) error {
+	if w == nil || w.asyncNS == nil {
+		return nil
+	}
+	return w.asyncNS.WaitBeforeUpload(ctx, localPath)
+}
+
+func splitParentBaseLocal(p string) (string, string) {
+	clean := nsCleanPath(p)
+	if clean == "/" {
+		return "", ""
+	}
+	dir := pathpkg.Dir(clean)
+	if dir == "." || dir == "" {
+		dir = "/"
+	}
+	return dir, pathpkg.Base(clean)
+}
+
+func (w *Writeback) handleExclusiveAsyncMkdir(op *fs.Op, canonDir string) (fs.Result, error) {
+	if w.rolledBack.Load() {
+		return fs.Result{}, errLayerRolledBack
+	}
+	if canonDir == "/" {
+		return fs.Result{}, syscall.EEXIST
+	}
+	if w.hasLiveUnlandedCreate(canonDir) || w.hasPendingNewState(canonDir) {
+		return fs.Result{}, syscall.EEXIST
+	}
+	if _, ok := w.asyncNS.IsPendingDir(canonDir); ok {
+		return fs.Result{}, syscall.EEXIST
+	}
+	parent, base := splitParentBaseLocal(canonDir)
+	if parent != "" && parent != "/" {
+		if w.hasLiveUnlandedCreate(parent) || w.hasPendingNewState(parent) {
+			return fs.Result{}, syscall.ENOTDIR
+		}
+	}
+	if nc, ok := w.namespace.(exclusiveLookupCache); ok {
+		if base != "" {
+			if _, kind := nc.LookupNamespace(parent, base); kind == fs.LookupPositive && !w.asyncNS.IsTombstoned(canonDir) {
+				return fs.Result{}, syscall.EEXIST
+			}
+		}
+		if parent != "" && parent != "/" {
+			gp, pbase := splitParentBaseLocal(parent)
+			if pbase != "" {
+				if item, kind := nc.LookupNamespace(gp, pbase); kind == fs.LookupPositive && !item.IsDir && !w.asyncNS.IsTombstoned(parent) {
+					return fs.Result{}, syscall.ENOTDIR
+				}
+			}
+		}
+	}
+	mode := op.Mode & 0o7777
+	if mode == 0 {
+		mode = 0o755
+	}
+	if err := w.asyncNS.EnqueueMkdir(canonDir, mode); err != nil {
+		return fs.Result{}, mapErr(err)
+	}
+	return fs.Result{Attr: &fs.Attr{Kind: fs.KindDir, Mode: mode}}, nil
+}
+
+func (w *Writeback) handleExclusiveAsyncUnlink(ctx context.Context, op *fs.Op) (fs.Result, error, bool) {
+	if op.Path != "/" {
+		if _, cerr := pathutil.Canonicalize(op.Path); cerr != nil {
+			return fs.Result{}, nil, false
+		}
+	}
+	if w.rolledBack.Load() {
+		return fs.Result{}, errLayerRolledBack, true
+	}
+	if w.survivorOf != nil {
+		if surv, ok := w.survivorOf(op.Path); ok && surv != "" {
+			if err := w.asyncNS.WaitPath(ctx, op.Path); err != nil {
+				return fs.Result{}, mapErr(err), true
+			}
+			if err := w.asyncNS.WaitPath(ctx, surv); err != nil {
+				return fs.Result{}, mapErr(err), true
+			}
+			return fs.Result{}, nil, false
+		}
+	}
+	if w.hasLiveHandleAtPath(op.Path) {
+		if err := w.asyncNS.WaitPath(ctx, op.Path); err != nil {
+			return fs.Result{}, mapErr(err), true
+		}
+		return fs.Result{}, nil, false
+	}
+	if w.debounce != nil {
+		w.debounce.Cancel(op.Path)
+	}
+	// If already tombstoned with no local recreation staged, this is an
+	// idempotent delete of an already-deleted entry (0 HTTP calls).
+	if w.asyncNS.IsTombstoned(op.Path) && !w.hasPendingLocalState(op.Path) {
+		return fs.Result{}, nil, true
+	}
+
+	// Cancel any queued CommitQueue work outside pathLocks (matching sync
+	// unlink's lock order) and detect whether the queue held an unlanded
+	// PendingNew entry that never committed.
+	canceledQueueUnlandedNew := false
+	if w.queue != nil && w.queue.HasPath(op.Path) {
+		preSeq := w.queue.CommitSeq(op.Path)
+		wasQueueNew := false
+		if w.opts.Staging != nil && w.opts.Staging.Pending != nil {
+			if pm, ok := w.opts.Staging.Pending.GetMeta(op.Path); ok && pm != nil && pm.Kind == staging.PendingNew {
+				wasQueueNew = true
+			}
+		}
+		if err := w.queue.CancelPath(op.Path); err != nil {
+			return fs.Result{}, err, true
+		}
+		w.queue.ReclaimOrphanRetainedShadow(op.Path)
+		if wasQueueNew && w.queue.CommitSeq(op.Path) == preSeq {
+			canceledQueueUnlandedNew = true
+		}
+	}
+
+	// Claim the uploader's per-path gate BEFORE pathLocks (matching OnSuccess's
+	// lock order: inflight gate -> pathLocks). Succeeding here proves no worker
+	// has begun reading or uploading op.Path even if it already popped op.Path
+	// into a batch-collection window.
+	releaseUp, gotGate := w.uploader.TryAcquirePath(op.Path)
+	if gotGate {
+		uUnlock := w.pathLocks.lock(op.Path)
+		if w.rolledBack.Load() {
+			uUnlock()
+			releaseUp()
+			return fs.Result{}, errLayerRolledBack, true
+		}
+		if w.uploader != nil {
+			w.uploader.CancelQueued(op.Path)
+		}
+		var cacheMeta *staging.WriteBackMeta
+		var hasCacheMeta bool
+		if w.wbCache != nil {
+			cacheMeta, hasCacheMeta = w.wbCache.GetMeta(op.Path)
+		}
+		// Coalesce create+unlink when the file was created locally as PendingNew
+		// and never landed or began uploading remotely: 0 PUTs, 0 HEADs, 0 DELETEs.
+		if !w.everLanded(op.Path) &&
+			((hasCacheMeta && cacheMeta != nil && cacheMeta.Kind == staging.PendingNew) || canceledQueueUnlandedNew) {
+			if w.wbCache != nil {
+				w.wbCache.Remove(op.Path)
+				w.wbCache.ClearViewLoss(op.Path)
+			}
+			if seq := w.asyncNS.LatestPendingDeleteSeq(op.Path); seq > 0 {
+				w.asyncNS.RearmTombstone(op.Path, seq)
+			}
+			uUnlock()
+			releaseUp()
+			if !w.hasLiveHandleAtPath(op.Path) && w.unlinkedShadowServed(op.Path) {
+				w.dropUnlinkedShadow(op.Path)
+			}
+			return fs.Result{}, nil, true
+		}
+		if w.wbCache != nil {
+			w.wbCache.Remove(op.Path)
+			w.wbCache.ClearViewLoss(op.Path)
+		}
+		w.forgetLanded(op.Path)
+		err := w.asyncNS.EnqueueDelete(op.Path)
+		uUnlock()
+		releaseUp()
+		if !w.hasLiveHandleAtPath(op.Path) && w.unlinkedShadowServed(op.Path) {
+			w.dropUnlinkedShadow(op.Path)
+		}
+		if err != nil {
+			return fs.Result{}, mapErr(err), true
+		}
+		return fs.Result{}, nil, true
+	}
+
+	// An upload for op.Path is genuinely in flight on the wire: wait for it to
+	// settle so its OnSuccess callback cannot resurrect landed/cache state
+	// after Unlink returns, then enqueue the remote DELETE asynchronously.
+	w.waitUploaderPath(op.Path)
+	uUnlock := w.pathLocks.lock(op.Path)
+	if w.rolledBack.Load() {
+		uUnlock()
+		return fs.Result{}, errLayerRolledBack, true
+	}
+	if w.wbCache != nil {
+		w.wbCache.Remove(op.Path)
+		w.wbCache.ClearViewLoss(op.Path)
+	}
+	w.forgetLanded(op.Path)
+	err := w.asyncNS.EnqueueDelete(op.Path)
+	uUnlock()
+	if !w.hasLiveHandleAtPath(op.Path) && w.unlinkedShadowServed(op.Path) {
+		w.dropUnlinkedShadow(op.Path)
+	}
+	if err != nil {
+		return fs.Result{}, mapErr(err), true
+	}
+	return fs.Result{}, nil, true
+}
+
+func (w *Writeback) hasLiveHandleUnderPrefix(prefix string) bool {
+	w.regMu.Lock()
+	defer w.regMu.Unlock()
+	for p, set := range w.liveByPath {
+		if len(set) > 0 && strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Writeback) hasPendingUnderPrefix(prefix string) bool {
+	if w.wbCache != nil && len(w.wbCache.ListByPrefix(prefix)) > 0 {
+		return true
+	}
+	if w.opts.Staging != nil && w.opts.Staging.Pending != nil {
+		for p := range w.opts.Staging.Pending.ListPendingPaths() {
+			if strings.HasPrefix(p, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (w *Writeback) handleExclusiveAsyncRmdir(ctx context.Context, op *fs.Op) (fs.Result, error, bool) {
+	dir := nsCleanPath(op.Path)
+	if dir == "/" {
+		return fs.Result{}, nil, false
+	}
+	if _, cerr := pathutil.CanonicalizeDir(dir); cerr != nil {
+		return fs.Result{}, nil, false
+	}
+	if w.rolledBack.Load() {
+		return fs.Result{}, errLayerRolledBack, true
+	}
+	if w.asyncNS.IsTombstoned(dir) {
+		return fs.Result{}, nil, true
+	}
+	prefix := dir + "/"
+	if w.hasLiveHandleUnderPrefix(prefix) || w.hasPendingUnderPrefix(prefix) || w.asyncNS.HasPendingDirUnderPrefix(dir) {
+		return fs.Result{}, syscall.ENOTEMPTY, true
+	}
+
+	_, isPendingDir := w.asyncNS.IsPendingDir(dir)
+	if dc, ok := w.namespace.(exclusiveRmdirCache); ok {
+		tombstones := w.asyncNS.TombstoneSetUnder(dir)
+		if dc.HasPositiveEntriesExceptTombstones(dir, tombstones) {
+			return fs.Result{}, syscall.ENOTEMPTY, true
+		}
+		if !isPendingDir && !dc.CanAnswerMisses(dir) {
+			// Unknown cold remote directory: cannot prove emptiness locally,
+			// so drain overlapping async ops and fall back to synchronous rmdir.
+			if err := w.asyncNS.WaitPath(ctx, dir); err != nil {
+				return fs.Result{}, mapErr(err), true
+			}
+			return fs.Result{}, nil, false
+		}
+	} else if !isPendingDir {
+		if err := w.asyncNS.WaitPath(ctx, dir); err != nil {
+			return fs.Result{}, mapErr(err), true
+		}
+		return fs.Result{}, nil, false
+	}
+
+	// Coalesce mkdir+rmdir before the mkdir even started when nothing under
+	// the directory touched the server: 0 HTTP requests.
+	if canceled, needRemote := w.asyncNS.TryCancelPendingMkdir(dir); canceled && !needRemote {
+		return fs.Result{}, nil, true
+	}
+
+	if err := w.asyncNS.EnqueueRmdir(dir); err != nil {
+		return fs.Result{}, mapErr(err), true
+	}
+	return fs.Result{}, nil, true
+}
+
+func (w *Writeback) allLiveHandlesPureNew(path string) bool {
+	w.regMu.Lock()
+	set := w.liveByPath[path]
+	handles := make([]*bufferingHandle, 0, len(set))
+	for h := range set {
+		handles = append(handles, h)
+	}
+	w.regMu.Unlock()
+	if len(handles) == 0 {
+		return false
+	}
+	for _, h := range handles {
+		h.mu.Lock()
+		pure := h.isNew && !h.landed && !h.unlinked && h.extent == nil
+		h.mu.Unlock()
+		if !pure {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *Writeback) isExclusiveRenameTargetAbsent(newPath string) bool {
+	if w.everLanded(newPath) {
+		return false
+	}
+	if w.asyncNS.IsTombstoned(newPath) {
+		return true
+	}
+	parent, base := splitParentBaseLocal(newPath)
+	if parent != "" {
+		if _, ok := w.asyncNS.IsPendingDir(parent); ok {
+			return true
+		}
+	}
+	if nc, ok := w.namespace.(exclusiveLookupCache); ok && base != "" {
+		_, kind := nc.LookupNamespace(parent, base)
+		return kind == fs.LookupNegative || kind == fs.LookupCompleteMiss || kind == fs.LookupSessionMiss
+	}
+	return false
+}
+
+// provableSingleLinkClassicBaseRev returns the remote revision of newPath when
+// this mount can prove locally that newPath is an existing single-link classic
+// regular file (not a directory, symlink, hardlink, extent file, or append-log).
+func (w *Writeback) provableSingleLinkClassicBaseRev(newPath string) (int64, bool) {
+	if w.wasRecentlyPromoted(newPath) {
+		return 0, false
+	}
+	if w.survivorOf != nil {
+		if surv, ok := w.survivorOf(newPath); ok && surv != "" {
+			return 0, false
+		}
+	}
+	parent, base := splitParentBaseLocal(newPath)
+	var (
+		hasItem bool
+		item    fs.DirEntryInfo
+	)
+	if nc, ok := w.namespace.(exclusiveLookupCache); ok && base != "" {
+		var kind fs.LookupKind
+		item, kind = nc.LookupNamespace(parent, base)
+		if kind == fs.LookupPositive {
+			hasItem = true
+			if item.IsDir || (item.HasMode && item.Mode&uint32(syscall.S_IFMT) == uint32(syscall.S_IFLNK)) || item.Nlink > 1 {
+				return 0, false
+			}
+		}
+	}
+	if w.wbCache != nil {
+		if dstMeta, ok := w.wbCache.GetMeta(newPath); ok && dstMeta != nil {
+			if dstMeta.Kind == staging.PendingOverwrite && dstMeta.BaseRev > 0 {
+				return dstMeta.BaseRev, true
+			}
+			return 0, false
+		}
+	}
+	if rev, _, _, ok := w.landedRecord(newPath); ok && rev > 0 {
+		// This mount's classic writeback landed newPath itself.
+		return rev, true
+	}
+	if hasItem && item.Rev > 0 {
+		if w.classicTargetChecker != nil {
+			if w.classicTargetChecker(newPath, item.Rev) {
+				return item.Rev, true
+			}
+			return 0, false
+		}
+		if w.opts.ExtentOpener == nil {
+			return item.Rev, true
+		}
+	}
+	return 0, false
+}
+
+// tryExclusiveCoalescedRename rekeys an unlanded local PendingNew file directly
+// onto newPath in wbCache (saving PUT(oldPath) + HEAD(oldPath) + POST ?rename).
+//
+// Two safe cases are coalesced:
+//  1. Target absent (or itself an unlanded PendingNew): rekey PendingNew to newPath.
+//  2. Target is a provably single-link classic regular file with known BaseRev:
+//     rekey as PendingOverwrite(BaseRev) with the source's mode (1 atomic PUT).
+//
+// Everything else (already-landed sources, directories, open destination fds,
+// hardlinks, extent files, unknown remote targets) returns handled=false so
+// OpRename drains overlapping async ops and executes synchronously.
+func (w *Writeback) tryExclusiveCoalescedRename(op *fs.Op) (fs.Result, error, bool) {
+	if w.rolledBack.Load() {
+		return fs.Result{}, errLayerRolledBack, true
+	}
+	oldPath := nsCleanPath(op.Path)
+	newPath := nsCleanPath(op.Path2)
+	if oldPath == newPath || oldPath == "/" || newPath == "/" {
+		return fs.Result{}, nil, false
+	}
+	if w.wbCache == nil || w.uploader == nil {
+		return fs.Result{}, nil, false
+	}
+	if w.hasLiveHandleAtPath(newPath) {
+		return fs.Result{}, nil, false
+	}
+	if w.survivorOf != nil {
+		if surv, ok := w.survivorOf(oldPath); ok && surv != "" {
+			return fs.Result{}, nil, false
+		}
+		if surv, ok := w.survivorOf(newPath); ok && surv != "" {
+			return fs.Result{}, nil, false
+		}
+	}
+	if w.queue != nil && (w.queue.HasPath(oldPath) || w.queue.HasPath(newPath)) {
+		return fs.Result{}, nil, false
+	}
+	if w.opts.Staging != nil && w.opts.Staging.Pending != nil &&
+		(w.opts.Staging.Pending.HasPending(oldPath) || w.opts.Staging.Pending.HasPending(newPath)) {
+		return fs.Result{}, nil, false
+	}
+	if _, ok := w.asyncNS.IsPendingDir(oldPath); ok {
+		return fs.Result{}, nil, false
+	}
+	if _, ok := w.asyncNS.IsPendingDir(newPath); ok {
+		return fs.Result{}, nil, false
+	}
+	if w.debounce != nil {
+		w.debounce.Cancel(oldPath)
+		w.debounce.Cancel(newPath)
+	}
+
+	tryAcquirePair := func(a, b string) (func(), bool) {
+		first, second := a, b
+		if second < first {
+			first, second = second, first
+		}
+		rel1, ok1 := w.uploader.TryAcquirePath(first)
+		if !ok1 {
+			return nil, false
+		}
+		rel2, ok2 := w.uploader.TryAcquirePath(second)
+		if !ok2 {
+			rel1()
+			return nil, false
+		}
+		return func() {
+			rel2()
+			rel1()
+		}, true
+	}
+
+	// Open unlanded create renamed onto an absent target before close.
+	if w.hasLiveHandleAtPath(oldPath) {
+		if w.everLanded(oldPath) || !w.allLiveHandlesPureNew(oldPath) || !w.isExclusiveRenameTargetAbsent(newPath) {
+			return fs.Result{}, nil, false
+		}
+		releaseGates, gotGates := tryAcquirePair(oldPath, newPath)
+		if !gotGates {
+			return fs.Result{}, nil, false
+		}
+		unlock := w.lockRenamePaths(oldPath, newPath)
+		w.uploader.CancelQueued(oldPath)
+		if w.everLanded(oldPath) {
+			unlock()
+			releaseGates()
+			return fs.Result{}, nil, false
+		}
+		if oldMeta, ok := w.wbCache.GetMeta(oldPath); ok && oldMeta != nil {
+			if oldMeta.Kind != staging.PendingNew || w.extentRouteAllowed(newPath, oldMeta.Size) {
+				unlock()
+				releaseGates()
+				return fs.Result{}, nil, false
+			}
+			w.uploader.CancelQueued(newPath)
+			if !w.wbCache.RenamePending(oldPath, newPath) {
+				unlock()
+				releaseGates()
+				return fs.Result{}, nil, false
+			}
+			w.retarget(oldPath, newPath)
+			w.asyncNS.ClearTombstone(newPath)
+			shouldSubmit := !w.hasUnclosedStagedCacheOwner(newPath)
+			unlock()
+			releaseGates()
+			if shouldSubmit {
+				w.uploader.Submit(newPath)
+			}
+			return fs.Result{}, nil, true
+		}
+		w.retarget(oldPath, newPath)
+		w.asyncNS.ClearTombstone(newPath)
+		unlock()
+		releaseGates()
+		return fs.Result{}, nil, true
+	}
+
+	// Closed unlanded PendingNew in wbCache. Claim uploader gates BEFORE
+	// pathLocks so workers waiting in a batch window do not start uploading
+	// oldPath while we rekey it onto newPath.
+	releaseGates, gotGates := tryAcquirePair(oldPath, newPath)
+	if !gotGates {
+		return fs.Result{}, nil, false
+	}
+	unlock := w.lockRenamePaths(oldPath, newPath)
+	w.uploader.CancelQueued(oldPath)
+	oldMeta, ok := w.wbCache.GetMeta(oldPath)
+	if !ok || oldMeta == nil || oldMeta.Kind != staging.PendingNew || w.everLanded(oldPath) {
+		unlock()
+		releaseGates()
+		return fs.Result{}, nil, false
+	}
+	if w.extentRouteAllowed(newPath, oldMeta.Size) {
+		unlock()
+		releaseGates()
+		return fs.Result{}, nil, false
+	}
+
+	// Subcase A: destination is absent remotely or is itself an unlanded PendingNew.
+	dstMeta, dstHasMeta := w.wbCache.GetMeta(newPath)
+	dstIsUnlandedNew := dstHasMeta && dstMeta != nil && dstMeta.Kind == staging.PendingNew && !w.everLanded(newPath)
+	if dstIsUnlandedNew || (!dstHasMeta && w.isExclusiveRenameTargetAbsent(newPath)) {
+		w.uploader.CancelQueued(newPath)
+		if !w.wbCache.RenamePending(oldPath, newPath) {
+			unlock()
+			releaseGates()
+			return fs.Result{}, nil, false
+		}
+		w.asyncNS.ClearTombstone(newPath)
+		unlock()
+		releaseGates()
+		w.uploader.Submit(newPath)
+		return fs.Result{}, nil, true
+	}
+
+	// Subcase B: destination exists remotely and is provably a single-link
+	// classic file with known revision. Convert the rename into a single
+	// atomic PendingOverwrite PUT on newPath (0 POST ?rename, 0 PUT oldPath).
+	if baseRev, ok := w.provableSingleLinkClassicBaseRev(newPath); ok && baseRev > 0 {
+		srcMode := uint32(0o644)
+		if oldMeta.HasMode {
+			srcMode = oldMeta.Mode & 0o7777
+		}
+		w.uploader.CancelQueued(newPath)
+		if !w.wbCache.RenamePendingAsOverwrite(oldPath, newPath, baseRev, srcMode) {
+			unlock()
+			releaseGates()
+			return fs.Result{}, nil, false
+		}
+		w.asyncNS.ClearTombstone(newPath)
+		unlock()
+		releaseGates()
+		w.uploader.Submit(newPath)
+		return fs.Result{}, nil, true
+	}
+
+	unlock()
+	releaseGates()
+	return fs.Result{}, nil, false
+}
+
+// overlayAsyncNSList filters out tombstoned remote entries and merges locally
+// pending directories before overlayPendingListAttrs overlays pending files.
+func (w *Writeback) overlayAsyncNSList(dir string, entries []fs.Entry) []fs.Entry {
+	if w.asyncNS == nil {
+		return entries
+	}
+	out := make([]fs.Entry, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		childPath := pathutil.JoinPath(dir, e.Name)
+		if w.asyncNS.IsTombstoned(childPath) && !w.hasPendingLocalState(childPath) && !w.hasLiveUnlandedCreate(childPath) {
+			continue
+		}
+		seen[e.Name] = struct{}{}
+		out = append(out, e)
+	}
+	for _, pd := range w.asyncNS.PendingDirsUnder(dir) {
+		if _, dup := seen[pd.Name]; dup {
+			continue
+		}
+		seen[pd.Name] = struct{}{}
+		out = append(out, pd)
+	}
+	return out
+}

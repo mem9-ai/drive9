@@ -1086,6 +1086,31 @@ func (c *WriteBackCache) MarkCacheLineage(remotePath string, lineage, expectedGe
 // RenamePending moves a staged pair to a new name and carries its view-loss
 // record with the name.
 func (c *WriteBackCache) RenamePending(oldPath, newPath string) bool {
+	return c.renamePending(oldPath, newPath, nil)
+}
+
+// RenamePendingAsOverwrite atomically moves a staged entry from oldPath to
+// newPath while re-binding it as a PendingOverwrite against baseRev with mode.
+// Used by exclusive-mode atomic-replace coalescing (write tmp -> rename dst).
+func (c *WriteBackCache) RenamePendingAsOverwrite(oldPath, newPath string, baseRev int64, mode uint32) bool {
+	if baseRev <= 0 {
+		return false
+	}
+	return c.renamePending(oldPath, newPath, func(m *WriteBackMeta) {
+		m.Kind = PendingOverwrite
+		m.BaseRev = baseRev
+		m.Mode = mode & 0o7777
+		m.HasMode = true
+		m.SnapshotID = ""
+		m.ParentSnapshotID = ""
+		m.lineageTrusted = false
+		m.SupersedesPendingGen = 0
+		m.CacheLineageGen = 0
+		m.CacheAncestorGens = nil
+	})
+}
+
+func (c *WriteBackCache) renamePending(oldPath, newPath string, mutate func(*WriteBackMeta)) bool {
 	if oldPath == newPath {
 		return false // no-op rename
 	}
@@ -1103,12 +1128,12 @@ func (c *WriteBackCache) RenamePending(oldPath, newPath string) bool {
 		c.ReleasePathLock(second, pl2)
 		c.ReleasePathLock(first, pl1)
 	}()
-	return c.renamePendingLocked(oldPath, newPath)
+	return c.renamePendingLocked(oldPath, newPath, mutate)
 }
 
 // renamePendingLocked moves the .dat/.meta pair, the in-memory entry and the
 // view-loss record. The caller holds both endpoints' path locks.
-func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string) bool {
+func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, mutate func(*WriteBackMeta)) bool {
 	oldMeta := c.MetaFile(oldPath)
 	newDat := c.DatFile(newPath)
 
@@ -1153,6 +1178,9 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string) bool {
 	updated.Path = newPath
 	updated.Generation = newGen
 	updated.PutGeneration = newGen
+	if mutate != nil {
+		mutate(&updated)
+	}
 	metaBytes, err := json.Marshal(updated)
 	if err != nil {
 		if kind != PendingChmod {

@@ -122,6 +122,10 @@ type WriteBackUploader struct {
 	// it outside this gate can pair one generation's identity with
 	// another's revision.
 	RecordLanding func(localPath string, data []byte, committedRev int64, meta *staging.WriteBackMeta)
+	// BeforeUpload optionally waits for causal async-namespace prerequisites
+	// (such as an earlier queued DELETE on the same path or an ancestor) and
+	// marks ancestor pending directories before issuing a remote write.
+	BeforeUpload func(ctx context.Context, localPath string) error
 }
 
 // resolveConflict consults ResolveConflict and rebases the staged entry's
@@ -414,6 +418,104 @@ func (u *WriteBackUploader) IsQueuedOrActive(localPath string) bool {
 	return u.InFlight(localPath)
 }
 
+// IsActiveOrInFlight reports whether localPath has already been popped by a
+// worker or is currently holding the per-path upload gate.
+func (u *WriteBackUploader) IsActiveOrInFlight(localPath string) bool {
+	if u == nil {
+		return false
+	}
+	u.queueMu.Lock()
+	active := u.activePaths[localPath] > 0
+	u.queueMu.Unlock()
+	if active {
+		return true
+	}
+	return u.InFlight(localPath)
+}
+
+// TryAcquirePath attempts to claim the per-path upload gate without blocking.
+// When ok is true, no worker has started reading or uploading localPath (even
+// if a worker already popped it into a batch wait window); the caller must
+// invoke release when done. When ok is false, an upload is genuinely in flight.
+func (u *WriteBackUploader) TryAcquirePath(localPath string) (func(), bool) {
+	if u == nil {
+		return func() {}, true
+	}
+	u.inflightMu.Lock()
+	if _, busy := u.inflight[localPath]; busy {
+		u.inflightMu.Unlock()
+		return nil, false
+	}
+	ps := &pathState{done: make(chan struct{})}
+	u.inflight[localPath] = ps
+	u.inflightMu.Unlock()
+	return func() {
+		u.inflightMu.Lock()
+		if cur, ok := u.inflight[localPath]; ok && cur == ps {
+			delete(u.inflight, localPath)
+		}
+		u.inflightMu.Unlock()
+		close(ps.done)
+	}, true
+}
+
+// CancelQueued atomically removes localPath from the pending upload FIFO if it
+// has not yet been popped by a worker. It returns true when a queued entry was
+// removed; callers that also need to know whether an upload is already running
+// should check IsActiveOrInFlight.
+func (u *WriteBackUploader) CancelQueued(localPath string) bool {
+	if u == nil {
+		return false
+	}
+	u.queueMu.Lock()
+	defer u.queueMu.Unlock()
+	if _, queued := u.queuedSet[localPath]; !queued {
+		return false
+	}
+	delete(u.queuedSet, localPath)
+	writeIdx := u.queueHead
+	for i := u.queueHead; i < len(u.queue); i++ {
+		if u.queue[i] == localPath {
+			continue
+		}
+		u.queue[writeIdx] = u.queue[i]
+		writeIdx++
+	}
+	clear(u.queue[writeIdx:])
+	u.queue = u.queue[:writeIdx]
+	if u.queueHead == len(u.queue) {
+		u.queue = u.queue[:0]
+		u.queueHead = 0
+	}
+	if u.stateCond != nil {
+		u.stateCond.Broadcast()
+	}
+	return true
+}
+
+func (u *WriteBackUploader) waitBeforeUpload(ctx context.Context, localPath string) error {
+	if u == nil || u.BeforeUpload == nil {
+		return nil
+	}
+	return u.BeforeUpload(ctx, localPath)
+}
+
+func (u *WriteBackUploader) waitBeforeUploadBG(localPath string) error {
+	if u == nil || u.BeforeUpload == nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-u.selfFenced:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return u.BeforeUpload(ctx, localPath)
+}
+
 // WaitQueuedOrActive blocks until localPath is neither queued in the
 // background uploader nor held by an active worker or path gate.
 func (u *WriteBackUploader) WaitQueuedOrActive(localPath string) {
@@ -542,6 +644,9 @@ func (u *WriteBackUploader) UploadSyncWithRevision(ctx context.Context, localPat
 func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPath string) (int64, *staging.WriteBackMeta, error) {
 	if u.ledgerOwnedRefused(localPath) {
 		return 0, nil, errLedgerOwned
+	}
+	if err := u.waitBeforeUpload(ctx, localPath); err != nil {
+		return 0, nil, err
 	}
 	// Own the gate through cache cleanup, just like uploadOne. A wait alone
 	// leaves a gap in which a background or second synchronous upload can
@@ -903,6 +1008,13 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 	// Lock distinct paths in sorted order so concurrent batch workers can
 	// never deadlock on overlapping path gates.
 	sort.Strings(distinct)
+	if u.BeforeUpload != nil {
+		for _, p := range distinct {
+			if err := u.waitBeforeUploadBG(p); err != nil {
+				return true
+			}
+		}
+	}
 	releases := make([]func(), len(distinct))
 	for i, p := range distinct {
 		releases[i] = u.acquirePath(p)
@@ -1109,6 +1221,9 @@ func (u *WriteBackUploader) acquirePath(localPath string) func() {
 }
 
 func (u *WriteBackUploader) uploadOne(localPath string) {
+	if err := u.waitBeforeUploadBG(localPath); err != nil {
+		return
+	}
 	release := u.acquirePath(localPath)
 	defer release()
 	if u.isSelfFenced() {

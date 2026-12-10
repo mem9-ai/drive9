@@ -510,8 +510,25 @@ func (f *FS) onRemovedPath(e fs.Event) {
 		}
 	}
 	if f.Ctx.DirCache != nil {
-		f.Ctx.DirCache.Invalidate(parentDirOf(e.Path))
-		f.Ctx.DirCache.InvalidatePrefix(e.Path)
+		if f.exclusive && !e.KernelInvalidate {
+			// Exclusive single-mount mode has no foreign writers, so local
+			// unlink/rename updates the parent listing surgically instead of
+			// wiping the entire directory's complete/session-created state.
+			if dc, ok := f.Ctx.DirCache.(*dircache.DirCache); ok {
+				if e.Kind == fs.EventDelete {
+					if parent, name := parentDirOf(e.Path), pathpkg.Base(e.Path); name != "" && name != "/" && name != "." {
+						dc.Remove(parent, name)
+					}
+				}
+				dc.InvalidatePrefix(e.Path)
+			} else {
+				f.Ctx.DirCache.Invalidate(parentDirOf(e.Path))
+				f.Ctx.DirCache.InvalidatePrefix(e.Path)
+			}
+		} else {
+			f.Ctx.DirCache.Invalidate(parentDirOf(e.Path))
+			f.Ctx.DirCache.InvalidatePrefix(e.Path)
+		}
 	}
 }
 

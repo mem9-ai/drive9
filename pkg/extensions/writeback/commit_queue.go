@@ -229,6 +229,10 @@ type CommitQueue struct {
 	// recovery entries remain unfiltered by the Dat9FS implementation.
 	IsSuperseded CommitSupersededFunc
 
+	// BeforeUpload optionally waits for causal async-namespace prerequisites
+	// before issuing a remote write.
+	BeforeUpload func(ctx context.Context, localPath string) error
+
 	// serializeMutationInodes enables gVisor's newer-mutation supersession.
 	// Live content commits always order by inode, including hardlink aliases.
 	serializeMutationInodes bool
@@ -2509,6 +2513,14 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 	start := time.Now()
 	var results []client.BatchWriteResult
 	err = cq.rejectAbandonedLayer()
+	if err == nil && cq.BeforeUpload != nil {
+		for _, entry := range entries {
+			if berr := cq.BeforeUpload(ctx, entry.Path); berr != nil {
+				err = berr
+				break
+			}
+		}
+	}
 	if err == nil {
 		obsEpoch := cq.currentClassicEpoch()
 		for _, entry := range entries {
@@ -2895,6 +2907,11 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 		return 0, fmt.Errorf("no shadow store")
 	}
 
+	if cq.BeforeUpload != nil {
+		if err := cq.BeforeUpload(ctx, entry.Path); err != nil {
+			return 0, err
+		}
+	}
 	apiPath := cq.remotePath(entry.Path)
 	if err := cq.validateEntryPayloadFreshCtx(ctx, entry); err != nil {
 		return 0, err

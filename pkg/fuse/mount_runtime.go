@@ -454,7 +454,18 @@ func buildViewRuntime(
 		}
 		if wb != nil {
 			wb.SetClassicLandedObserver(extentPlane.ClassicEpoch, extentPlane.MarkClassicLandedAt)
+			extentPlane.SetNamespaceWaiter(wb.WaitAsyncNamespacePath)
+			if localCfg.Exclusive {
+				extentPlane.SetPendingClassicChecker(wb.HasPendingClassicImage)
+			}
+			if len(localCfg.AppendLogPatterns) == 0 {
+				wb.SetClassicTargetChecker(extentPlane.IsKnownClassic)
+			}
 		}
+	} else if wb != nil && len(localCfg.AppendLogPatterns) > 0 {
+		// Append-log mounts without an extent plane must not overwrite
+		// append-log files via classic PUT during rename coalescing.
+		wb.SetClassicTargetChecker(func(string, int64) bool { return false })
 	}
 	var sseExt *sse.SSE
 	// Exclusive single-mount mode assumes no concurrent external writers, so
