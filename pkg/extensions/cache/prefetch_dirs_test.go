@@ -522,3 +522,30 @@ func TestSiblingDirectoryPrefetchCandidateLimit(t *testing.T) {
 	close(done)
 	waitForDirPrefetchIdle(t, p)
 }
+
+func TestMetaPrefetchIgnoresPublishedMissEvidence(t *testing.T) {
+	p, _, _ := newUnitDirPrefetcher(t)
+	c := &Cache{dirs: p}
+	for _, tc := range []struct {
+		path   string
+		hint   *fs.PathAttr
+		result fs.Result
+	}{
+		{path: "/d/head", result: fs.Result{PublishedPathMiss: &fs.PublishedPathMiss{Path: "/d/head"}}},
+		{path: "/d/hint", hint: &fs.PathAttr{Path: "/d/hint", Missing: true}},
+		{path: "/d/local", hint: &fs.PathAttr{Path: "/d/local", Missing: true}, result: fs.Result{OverlayClaimed: true}},
+		{path: "/d/other", hint: &fs.PathAttr{Path: "/other", Missing: true}},
+	} {
+		_, _ = c.Do(t.Context(), &fs.Op{Kind: fs.OpLookup, Path: tc.path, PublishedAttr: tc.hint},
+			func(context.Context, *fs.Op) (fs.Result, error) {
+				return tc.result, fs.ErrNotFound
+			})
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if state := p.metaDirs["/d"]; state == nil || len(state.misses) != 1 {
+		t.Fatalf("miss window = %+v, want only the ordinary miss", state)
+	} else if _, ok := state.misses["/d/other"]; !ok {
+		t.Fatalf("miss window received wrong paths %v", state.misses)
+	}
+}

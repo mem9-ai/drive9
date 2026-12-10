@@ -973,7 +973,9 @@ func (c *Cache) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, err
 			// attribute-prefetch trigger: a lookup miss counts toward
 			// the directory's miss window; two misses within a second
 			// batch-stat the siblings into the namespace cache.
-			if fs.IsNotFound(err) {
+			hint := op.PublishedAttr
+			if fs.IsNotFound(err) && res.PublishedPathMiss == nil &&
+				(hint == nil || hint.Path != op.Path || !hint.Missing) {
 				c.dirs.noteMiss(ctx, op.Path)
 			}
 			return res, err

@@ -77,6 +77,7 @@ func (f *FS) refreshBindingCaches(path string, retired []string) {
 	f.viewGen.Add(1)
 	if f.publishedBatch != nil {
 		clear(f.publishedBatch.dirs)
+		f.publishedBatch.headMisses = publishedHeadMisses{}
 	}
 	if f.publishedOpens != nil {
 		clear(f.publishedOpens.entries)

@@ -61,7 +61,7 @@ func (c *Client) ListPublishedSmallDir(ctx context.Context, binding, dir string,
 	if err := c.validatePublishedSmallDirPath(binding, dir); err != nil {
 		return PublishedSmallDir{}, err
 	}
-	before, err := c.readBindingFence(ctx, binding)
+	before, err := c.GetLayerBindingFresh(ctx, binding)
 	if err != nil {
 		return PublishedSmallDir{}, err
 	}
@@ -206,7 +206,7 @@ func (c *Client) validatePublishedSmallDirPath(binding, dir string) error {
 }
 
 func (c *Client) confirmPublishedBinding(ctx context.Context, before LayerBinding) error {
-	after, err := c.readBindingFence(ctx, before.Path)
+	after, err := c.GetLayerBindingFresh(ctx, before.Path)
 	if IsNotFound(err) {
 		return fmt.Errorf("%w: %q: %w", ErrPublishedBindingChanged, before.Path, err)
 	}
@@ -227,7 +227,8 @@ func validPublishedDirName(name string) bool {
 	return err == nil && path == "/"+name
 }
 
-func (c *Client) readBindingFence(ctx context.Context, path string) (LayerBinding, error) {
+// GetLayerBindingFresh fetches and validates the current binding for a cache fence.
+func (c *Client) GetLayerBindingFresh(ctx context.Context, path string) (LayerBinding, error) {
 	endpoint, err := layerBindingEndpoint(path)
 	if err != nil {
 		return LayerBinding{}, err

@@ -143,6 +143,8 @@ type StatusError struct {
 	// the request was measured against and what was left of it). Nil when the
 	// response carried none.
 	RateLimit *RateLimitInfo
+	// PublishedPathMiss is set for a HEAD miss with verified proof headers.
+	PublishedPathMiss *PublishedPathMiss
 }
 
 func (e *StatusError) Error() string {
@@ -1358,7 +1360,14 @@ func (c *Client) StatCtx(ctx context.Context, path string) (*StatResult, error) 
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
-		return nil, readError(resp)
+		err := readError(resp)
+		// A redirected HEAD may describe a different namespace path.
+		if status, ok := err.(*StatusError); ok && resp.StatusCode == http.StatusNotFound &&
+			!strings.HasSuffix(path, "/") && resp.Request != nil &&
+			resp.Request.Method == http.MethodHead && resp.Request.URL.String() == req.URL.String() {
+			status.PublishedPathMiss = publishedPathMiss(resp.Header)
+		}
+		return nil, err
 	}
 	s := &StatResult{
 		IsDir: resp.Header.Get("X-Dat9-IsDir") == "true",

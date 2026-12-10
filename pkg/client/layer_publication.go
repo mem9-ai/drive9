@@ -24,6 +24,24 @@ type LayerBinding struct {
 	ETag    string `json:"etag,omitempty"`
 }
 
+// PublishedPathMiss identifies the immutable binding selected by a missing HEAD.
+type PublishedPathMiss struct {
+	LayerID     string
+	BindingETag string
+}
+
+func publishedPathMiss(header http.Header) *PublishedPathMiss {
+	code := header.Values("X-Drive9-Error-Code")
+	layer := header.Values("X-Drive9-Published-Layer-ID")
+	etag := header.Values("X-Drive9-Binding-ETag")
+	if len(code) != 1 || code[0] != "PUBLISHED_PATH_NOT_FOUND" ||
+		len(layer) != 1 || !viewprotocol.IsCanonicalLayerID(layer[0]) ||
+		len(etag) != 1 || !strongBindingETag(etag[0]) {
+		return nil
+	}
+	return &PublishedPathMiss{LayerID: layer[0], BindingETag: etag[0]}
+}
+
 type LayerBindingRequest struct {
 	LayerID         string  `json:"layer_id"`
 	ExpectedLayerID *string `json:"expected_layer_id"`
