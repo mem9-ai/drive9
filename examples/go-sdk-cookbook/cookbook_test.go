@@ -616,6 +616,47 @@ func ExampleClient_quota() {
 		})
 		_ = credentialClient.AdminDeleteObjectBackend(ctx, created.ID, tidbCloudPublicKey, tidbCloudPrivateKey)
 	}
+	// Backups are metadata snapshots with a pinned object set; a restore rebuilds an
+	// existing empty tenant from one. Both need TiDB Cloud control-plane credentials.
+	backup, backupErr := credentialClient.AdminCreateBackup(ctx, tenantID, tidbCloudPublicKey, tidbCloudPrivateKey)
+	if backupErr == nil && backup != nil {
+		_ = backup.BackupID
+		_ = backup.Status
+		_ = backup.RowCount
+		_ = backup.ObjectCount
+		_ = backup.ObjectBytes
+		if backup.ExpiresAt != nil {
+			_ = *backup.ExpiresAt
+		}
+		if done, ok := drive9.AdminBackupDone(backup.Status); done {
+			_ = ok
+		}
+		_, _ = credentialClient.AdminListBackups(ctx, tenantID, tidbCloudPublicKey, tidbCloudPrivateKey, 10, time.Time{})
+		_, _ = credentialClient.AdminGetBackup(ctx, tenantID, backup.BackupID, tidbCloudPublicKey, tidbCloudPrivateKey)
+		restore, restoreErr := credentialClient.AdminCreateRestore(ctx, tenantID, backup.BackupID, "target-tenant-id", tidbCloudPublicKey, tidbCloudPrivateKey)
+		if restoreErr == nil && restore != nil {
+			_ = restore.RestoreID
+			_ = restore.Status
+			if done, ok := drive9.AdminRestoreDone(restore.Status); done {
+				_ = ok
+			}
+			_, _ = credentialClient.AdminListRestores(ctx, tenantID, backup.BackupID, tidbCloudPublicKey, tidbCloudPrivateKey)
+			_, _ = credentialClient.AdminGetRestore(ctx, tenantID, backup.BackupID, restore.RestoreID, tidbCloudPublicKey, tidbCloudPrivateKey)
+		}
+		_ = credentialClient.AdminDeleteBackup(ctx, tenantID, backup.BackupID, tidbCloudPublicKey, tidbCloudPrivateKey)
+	}
+	setting, settingErr := credentialClient.AdminGetBackupSetting(ctx, tenantID, tidbCloudPublicKey, tidbCloudPrivateKey)
+	if settingErr == nil && setting != nil {
+		_ = setting.Retention.Days
+		_ = setting.Retention.Source
+		_ = setting.Retention.DefaultDays
+		if setting.Retention.TenantDays != nil {
+			_ = *setting.Retention.TenantDays
+		}
+	}
+	_, _ = credentialClient.AdminSetBackupRetention(ctx, tenantID, 30, tidbCloudPublicKey, tidbCloudPrivateKey)
+	_ = credentialClient.AdminClearBackupSetting(ctx, tenantID, tidbCloudPublicKey, tidbCloudPrivateKey)
+
 	_, _ = credentialClient.AdminGetObjectNamespace(ctx, tenantID, tidbCloudPublicKey, tidbCloudPrivateKey)
 	_, _ = credentialClient.AdminSetObjectNamespace(ctx, tenantID, "customer-prefix", tidbCloudPublicKey, tidbCloudPrivateKey)
 	_ = credentialClient.AdminClearObjectNamespace(ctx, tenantID, tidbCloudPublicKey, tidbCloudPrivateKey)
@@ -896,6 +937,16 @@ func ExampleClient_adminMigration() {
 }
 
 var coveredClientMethods = map[string]bool{
+	"AdminCreateBackup":                      true,
+	"AdminListBackups":                       true,
+	"AdminGetBackup":                         true,
+	"AdminDeleteBackup":                      true,
+	"AdminCreateRestore":                     true,
+	"AdminListRestores":                      true,
+	"AdminGetRestore":                        true,
+	"AdminGetBackupSetting":                  true,
+	"AdminSetBackupRetention":                true,
+	"AdminClearBackupSetting":                true,
 	"AdminCreateTenant":                      true,
 	"AdminCreateTenantPool":                  true,
 	"AdminDeleteTenant":                      true,
@@ -1113,8 +1164,8 @@ var coveredClientMethods = map[string]bool{
 	"WatchAdminMigrationEvents":                             true,
 	"WriteStreamConditionalWithChecksum":                    true,
 	"WriteStreamConditionalWithChecksumAndPreCompleteCheck": true,
-	"FindCtx":                                               true,
-	"GrepCtx":                                               true,
+	"FindCtx": true,
+	"GrepCtx": true,
 }
 
 func TestClientMethodExampleCoverage(t *testing.T) {

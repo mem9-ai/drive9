@@ -61,6 +61,8 @@ func adminTenant(args []string) error {
 		return adminTenantObjectNamespace(args[1:])
 	case "logs":
 		return adminTenantLogs(args[1:])
+	case "backup":
+		return adminTenantBackup(args[1:])
 	case "events":
 		return adminTenantEvents(args[1:])
 	case "pool":
@@ -674,6 +676,7 @@ commands:
   tenant object-namespace <get|set|clear>  bind a customer object prefix id
   tenant logs --tenant-id ID        query one tenant's logs
   tenant events --tenant-id ID      read one filesystem's change event log
+  tenant backup <command>           backup and restore a tenant (see: drive9 admin tenant backup help)
   object-backend <add|get|ls|update|rm>  org object-store credentials
   migration <command> [flags]       cross-cloud tenant migration operations
   pool <command> [flags]            manage the tenant pool
@@ -734,11 +737,12 @@ commands:
   object-namespace <get|set|clear> bind customer object prefix id
   logs --tenant-id ID              query one tenant's logs
   events --tenant-id ID            read one filesystem's change event log
+  backup <command>                 backup and restore a tenant; run: drive9 admin tenant backup help
 
 flags:
   --server URL                     server URL (default: active context server)
   --region-code CODE               TiDBCloud Mode region code; ignored when --server is set
-  --tenant-id ID                   drive9 tenant id for get/delete/set-quota/extract-config/embedding-config/object-namespace/logs/events
+  --tenant-id ID                   drive9 tenant id for get/delete/set-quota/extract-config/embedding-config/object-namespace/logs/events/backup
   --tidbcloud-public-key KEY       TiDB Cloud public key
   --tidbcloud-private-key KEY      TiDB Cloud private key
   --keyword TEXT                   logs: only lines containing this text
