@@ -313,7 +313,7 @@ describe("Drive9Fs over HTTP", () => {
     expect(fixture.calls).toEqual([]);
   });
 
-  it.each([[403, "EACCES"], [429, "EAGAIN"], [500, "EIO"]])(
+  it.each([[403, "EACCES"], [429, "EAGAIN"], [500, "EIO"], [501, "ENOTSUP"]])(
     "does not turn HTTP %i failures into missing files", async (status, code) => {
       server.use(http.head(`${fixture.base}/v1/fs/tenant/work/seed.txt`, () => new HttpResponse(null, { status })));
       await expect(fs.exists("/seed.txt")).rejects.toMatchObject({ code });

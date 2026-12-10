@@ -62,6 +62,59 @@ See the [integration guide](../../docs/guides/just-bash-integration.md) for
 capabilities, limitations, credentials, and test commands, and the
 [runnable example](examples/just-bash.mjs).
 
+## unkernel
+
+`Drive9UnkernelFs` mounts a Drive9 directory into [unkernel](https://unkernel.dev/), a Linux kernel
+compiled to WebAssembly: programs in the guest (Alpine, Debian) see it as an ordinary directory, over
+9p. Import it from the optional `drive9/unkernel` entry point.
+
+```typescript
+import { createKernel, fetchDistro } from "unkernel";
+import { Client } from "drive9";
+import { Drive9UnkernelFs } from "drive9/unkernel";
+
+const client = Client.defaultClient();
+// /agent-work/ must already exist on Drive9.
+const vm = await createKernel({
+  distro: await fetchDistro("alpine"),
+  mounts: { "/mnt/drive9": new Drive9UnkernelFs(client, { root: "/agent-work" }) },
+});
+await vm.exec("sh", ["-c", "echo hi > /mnt/drive9/hello.txt"]);
+```
+
+Give each sandbox its own copy-on-write view by passing a layer-bound client: the base directory
+is unchanged until the layer is merged.
+
+```typescript
+const layer = await client.createLayer({ base_root_path: "/agent-work/", name: "attempt-1" });
+const fs = new Drive9UnkernelFs(client.withView({ layerId: layer.layer_id, fence: layer.fence }), { root: "/agent-work" });
+// ... run the VM ...
+await client.mergeLayer(layer.layer_id);   // or client.deleteLayer(layer.layer_id) to discard
+```
+
+How it behaves:
+
+- Reads go to the server by byte range. A listing answers the guest's attribute lookups for
+  `attrCacheMs` (default 1000 ms), so `ls -l` costs one request.
+- A file opened for writing is held in memory from its first change and uploaded whole when the
+  guest program calls `fsync` or closes it (Drive9 stores whole files). Other clients see the change
+  then. `maxBufferedBytes` (default 256 MiB) bounds one open file; truncating a larger file still
+  works, since only the part that stays is read.
+- Every handle open on a file (also through its hard links) shares one copy, so writes through one
+  are seen by the others and none undoes another's. An open file keeps working after it is removed
+  or replaced by a rename, from memory; its changes are then no longer uploaded. A removed file
+  larger than `maxBufferedBytes` that was never written answers reads with `ESTALE`.
+- Timestamps and owners cannot be set and are ignored, so `touch` and `cp -p` succeed. Creating a
+  file with a mode other than 0644 needs `chmod`, which scoped tokens may not do: such a create fails
+  (`EACCES`) and leaves no file behind.
+- With `readOnly: true` every change, including through open files, answers `EROFS`.
+- Node only for now (`node:crypto`, and Drive9 does not answer cross-origin requests from browsers).
+  unkernel itself needs Node 24+.
+
+`npm run build && node examples/unkernel.mjs --cleanup` with `DRIVE9_SERVER` and `DRIVE9_API_KEY`
+set boots five VMs in turn: one writes, the next reads it back, one works on a layer while the base
+stays unchanged, and the last sees the merged result. It checks each step and fails if one is wrong.
+
 ## Config auto-loading
 
 `Client.defaultClient()` reads `~/.drive9/config` automatically:

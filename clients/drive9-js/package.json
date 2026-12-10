@@ -16,19 +16,25 @@
       "types": "./dist/just-bash.d.ts",
       "import": "./dist/just-bash.js",
       "require": "./dist/just-bash.cjs"
+    },
+    "./unkernel": {
+      "types": "./dist/unkernel.d.ts",
+      "import": "./dist/unkernel.js",
+      "require": "./dist/unkernel.cjs"
     }
   },
   "files": [
     "dist"
   ],
   "scripts": {
-    "build": "tsup src/index.ts src/just-bash.ts --format cjs,esm --dts --clean --platform node --splitting",
+    "build": "tsup src/index.ts src/just-bash.ts src/unkernel.ts --format cjs,esm --dts --clean --platform node --splitting",
     "prepublishOnly": "npm run build",
     "example:just-bash": "npm run build && node examples/just-bash.mjs",
     "test": "vitest run && npm run test:package",
     "test:package": "npm run build && node --test tests/package-smoke.mjs",
     "test:watch": "vitest",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "example:unkernel": "npm run build && node examples/unkernel.mjs"
   },
   "keywords": [
     "drive9",
@@ -37,10 +43,14 @@
   ],
   "license": "Apache-2.0",
   "peerDependencies": {
-    "just-bash": "^3.6.0"
+    "just-bash": "^3.6.0",
+    "unkernel": "^0.3.0-0"
   },
   "peerDependenciesMeta": {
     "just-bash": {
+      "optional": true
+    },
+    "unkernel": {
       "optional": true
     }
   },
@@ -50,6 +60,7 @@
     "msw": "^2.7",
     "tsup": "^8.4",
     "typescript": "^5.8",
+    "unkernel": "0.3.0-261202-b033dc7",
     "vitest": "^3.1"
   },
   "engines": {

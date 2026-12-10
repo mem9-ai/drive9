@@ -505,19 +505,26 @@ export class Client {
         const resp = await clientFetch(this, `${this.fsUrl(path)}${query}`, { headers: this.authHeaders() });
         await checkError(resp);
         const body = (await resp.json()) as {
-          entries?: Array<{ name: string; size: number; isDir: boolean; mtime?: number; mode?: number; hasMode?: boolean }>;
+          entries?: Array<{
+            name: string; size: number; isDir: boolean; mtime?: number; mode?: number; hasMode?: boolean;
+            resource_id?: string; revision?: number; nlink?: number;
+          }>;
           next?: string;
           next_cursor?: string;
         };
         for (const e of body.entries || []) {
-          out.push({
+          const info: FileInfo = {
             name: e.name,
             size: e.size,
             isDir: e.isDir,
             mtime: e.mtime != null ? new Date(e.mtime * 1000) : undefined,
             mode: e.mode,
             hasMode: e.hasMode,
-          });
+          };
+          if (e.resource_id) info.resource_id = e.resource_id;
+          if (e.revision) info.revision = e.revision;
+          if (e.nlink) info.nlink = e.nlink;
+          out.push(info);
         }
         if (body.next_cursor) {
           // The view walk uses its own cursor, and it spins the same way when the
@@ -632,31 +639,77 @@ export class Client {
   }
 
   async stat(path: string): Promise<StatResult> {
-    const resp = await clientFetch(this, this.fsUrl(path), { method: "HEAD", headers: this.authHeaders() });
+    // A compressing proxy in front of the server may answer HEAD with Content-Encoding and
+    // the compressed length, or with no Content-Length at all (fetch asks for gzip/br by
+    // default), so ask for the bytes as they are. Where the header cannot be set (browsers)
+    // or is ignored, the JSON stat answers instead.
+    for (let attempt = 1; ; attempt++) {
+      const head = await this.#head(path);
+      if (head.sized) return head.result;
+      // Everything from the JSON stat's one observation, so size and identity agree; it
+      // has no mode, which HEAD gives only if both requests saw the same object.
+      let meta: StatMetadataResult;
+      try {
+        meta = await this.statMetadata(path);
+      } catch (err) {
+        // A server without the JSON stat: HEAD's answer, its size marked unreliable.
+        if (isUnsupportedStatMetadata(err)) return { ...head.result, degraded: true };
+        throw err;
+      }
+      const id = head.result.resource_id;
+      if (meta.isdir === head.result.isDir && (!meta.resource_id || !id || meta.resource_id === id)) {
+        return {
+          size: meta.size,
+          isDir: meta.isdir,
+          revision: meta.revision || 0,
+          mtime: meta.mtime != null ? new Date(meta.mtime * 1000) : undefined,
+          mode: head.result.mode,
+          hasMode: head.result.hasMode,
+          resource_id: meta.resource_id || undefined,
+          nlink: meta.nlink || undefined,
+          storage_type: meta.storage_type || head.result.storage_type,
+          content_layout: meta.content_layout || head.result.content_layout,
+        };
+      }
+      // The name was replaced between the two requests: observe it again.
+      if (attempt === 3) throw new Drive9Error(`stat: ${path} kept changing while it was read`);
+    }
+  }
+
+  /** The HEAD stat; `sized` is false when its size cannot be trusted (see stat). */
+  async #head(path: string): Promise<{ result: StatResult; sized: boolean }> {
+    const resp = await clientFetch(this, this.fsUrl(path), {
+      method: "HEAD", headers: this.authHeaders({ "Accept-Encoding": "identity" }),
+    });
     if (resp.status === 404) {
       throw new Drive9Error(`not found: ${path}`);
     }
     if (!resp.ok) {
       throw new StatusError(`HTTP ${resp.status}`, resp.status);
     }
-    const size = Number(resp.headers.get("content-length") || "0");
+    const isDir = resp.headers.get("x-dat9-isdir") === "true";
+    const modeHeader = resp.headers.get("x-dat9-mode");
+    const length = resp.headers.get("content-length")?.trim();
+    const encoding = resp.headers.get("content-encoding")?.trim().toLowerCase();
     const revision = Number(resp.headers.get("x-dat9-revision") || "0");
     const mtimeHeader = resp.headers.get("x-dat9-mtime");
-    const modeHeader = resp.headers.get("x-dat9-mode");
     const nlinkHeader = resp.headers.get("x-dat9-nlink");
     const storageTypeHeader = resp.headers.get("x-dat9-storage-type");
     const contentLayoutHeader = resp.headers.get("x-dat9-content-layout");
     return {
-      size,
-      isDir: resp.headers.get("x-dat9-isdir") === "true",
-      revision,
-      mtime: mtimeHeader ? new Date(Number(mtimeHeader) * 1000) : undefined,
-      mode: modeHeader ? Number(modeHeader) : undefined,
-      hasMode: modeHeader != null,
-      resource_id: resp.headers.get("x-dat9-resource-id") || undefined,
-      nlink: nlinkHeader ? Number(nlinkHeader) : undefined,
-      storage_type: (storageTypeHeader as StorageType | null) || undefined,
-      content_layout: (contentLayoutHeader as ContentLayout | null) || undefined,
+      sized: isDir || (!!length && /^\d+$/.test(length) && (!encoding || encoding === "identity")),
+      result: {
+        size: Number(length || "0"),
+        isDir,
+        revision,
+        mtime: mtimeHeader ? new Date(Number(mtimeHeader) * 1000) : undefined,
+        mode: modeHeader ? Number(modeHeader) : undefined,
+        hasMode: modeHeader != null,
+        resource_id: resp.headers.get("x-dat9-resource-id") || undefined,
+        nlink: nlinkHeader ? Number(nlinkHeader) : undefined,
+        storage_type: (storageTypeHeader as StorageType | null) || undefined,
+        content_layout: (contentLayoutHeader as ContentLayout | null) || undefined,
+      },
     };
   }
 
@@ -681,7 +734,8 @@ export class Client {
       const out = await this.statMetadata(path);
       if (!out.isdir && out.resource_id && (!out.content_layout || !out.storage_type)) {
         try {
-          const head = await this.stat(path);
+          // HEAD only: its headers are what is missing, not a size.
+          const { result: head } = await this.#head(path);
           if (!head.isDir && head.resource_id && head.resource_id === out.resource_id) {
             if (!out.storage_type && head.storage_type) {
               out.storage_type = head.storage_type;
@@ -696,14 +750,9 @@ export class Client {
       }
       return out;
     } catch (err) {
-      const status = err instanceof StatusError ? err.statusCode : 0;
-      const fallback =
-        status === 400 ||
-        status === 405 ||
-        status === 501 ||
-        (err instanceof Error && err.message.includes("stat metadata fallback"));
-      if (!fallback) throw err;
-      const st = await this.stat(path);
+      if (!isUnsupportedStatMetadata(err)) throw err;
+      // HEAD only: stat() could ask the JSON endpoint that just failed again.
+      const { result: st } = await this.#head(path);
       return {
         size: st.size,
         isdir: st.isDir,
@@ -1309,4 +1358,11 @@ function preflightLocalDestinations(paths: string[]): void {
 // exist" from other stat/lstat failures.
 function isNodeError(err: unknown, code: string): boolean {
   return err instanceof Error && (err as NodeJS.ErrnoException).code === code;
+}
+
+/** A failure of GET ?stat=1 that means the server (or a proxy) does not offer it. */
+function isUnsupportedStatMetadata(err: unknown): boolean {
+  const status = err instanceof StatusError ? err.statusCode : 0;
+  return status === 400 || status === 405 || status === 501
+    || (err instanceof Error && err.message.includes("stat metadata fallback"));
 }
