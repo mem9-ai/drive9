@@ -7,9 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -35,16 +36,19 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 		apiKey        = "consumer-key"
 	)
 	for _, tc := range []struct {
-		name        string
-		forgetFirst bool
-		missing     bool
+		name          string
+		forgetFirst   bool
+		missing       bool
+		accessFirst   bool
+		aliasInFlight bool
 	}{
 		{name: "release then forget"},
-		{name: "forget then release", forgetFirst: true},
-		{name: "routed absence", forgetFirst: true, missing: true},
+		{name: "access then forget then release", forgetFirst: true, accessFirst: true},
+		{name: "access with routed absence", forgetFirst: true, missing: true, accessFirst: true},
+		{name: "live alias added during access", accessFirst: true, aliasInFlight: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var remoteA, selectedReads atomic.Int32
+			var remoteA, headB, headDir, selectedReads atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "Bearer "+apiKey {
 					t.Errorf("unexpected credentials for %s %s", r.Method, r.URL.Path)
@@ -68,13 +72,16 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 					w.Header().Set("X-Dat9-IsDir", "true")
 					w.Header().Set("X-Dat9-Mode", "365") // 0555
 					if r.URL.Path == "/v1/fs"+binding {
+						headDir.Add(1)
 						w.Header().Set("X-Dat9-Resource-ID", "bound_directory")
 					}
 				case "/v1/fs" + binding + "/a", "/v1/fs" + binding + "/b":
 					if r.URL.Path == "/v1/fs"+binding+"/a" {
 						remoteA.Add(1)
+					} else if r.Method == http.MethodHead {
+						headB.Add(1)
 					}
-					w.Header().Set("X-Dat9-Mode", "292") // 0444
+					w.Header().Set("X-Dat9-Mode", "288") // 0440
 					w.Header().Set("X-Dat9-Resource-ID", identity)
 					w.Header().Set("X-Dat9-Nlink", "2")
 					w.Header().Set("X-Dat9-Revision", "7")
@@ -82,9 +89,18 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 					if r.Method == http.MethodGet {
 						switch r.Header.Get(contextHeader) {
 						case "new":
-							if r.Header.Get("Range") != "bytes=0-0" {
-								t.Errorf("selection Range = %q", r.Header.Get("Range"))
+							wantRange := "bytes=0-" + strconv.Itoa(len(remoteContent)-1)
+							if got := r.Header.Get("Range"); got != wantRange {
+								t.Errorf("selection Range = %q, want %q", got, wantRange)
 							}
+							// A short reply supplies the pin and leaves the full
+							// first cache block cold for the unread-descriptor check.
+							w.Header().Set("Content-Range", "bytes 0-0/"+strconv.Itoa(len(remoteContent)))
+							w.Header().Set("Content-Length", "1")
+							w.Header().Set(contextHeader, token)
+							w.WriteHeader(http.StatusPartialContent)
+							_, _ = io.WriteString(w, remoteContent[:1])
+							return
 						case token:
 							selectedReads.Add(1)
 							if r.Header.Get("If-Match") != strconv.Quote(identity) {
@@ -117,7 +133,7 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !tc.missing {
-				image, err := localize.NewOverlay(localRoot).OpenFile(binding+"/a", syscall.O_CREAT|syscall.O_EXCL|syscall.O_WRONLY, 0o600)
+				image, err := localize.NewOverlay(localRoot).OpenFile(binding+"/a", syscall.O_CREAT|syscall.O_EXCL|syscall.O_WRONLY, 0o640)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -138,9 +154,20 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			user := gofuse.Owner{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid())}
+			user := gofuse.Owner{Uid: 1001, Gid: 2001}
+			var holdAccess atomic.Bool
+			accessReached, accessContinue := make(chan struct{}), make(chan struct{})
+			resumeAccess := sync.OnceFunc(func() { close(accessContinue) })
+			t.Cleanup(resumeAccess)
+			gate := fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+				if op.Kind == fs.OpGetAttr && op.Path == binding+"/b" && holdAccess.Swap(false) {
+					close(accessReached)
+					<-accessContinue
+				}
+				return next(ctx, op)
+			})
 			f, err := New(Options{
-				Extensions: []fs.Handler{readCache, local, base},
+				Extensions: []fs.Handler{gate, readCache, local, base},
 				Events:     bus, OwnerSet: true, Uid: user.Uid, Gid: user.Gid,
 				AttrTTL: time.Second, EntryTTL: time.Second,
 			})
@@ -156,6 +183,17 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 
 			header := func(ino uint64) gofuse.InHeader {
 				return gofuse.InHeader{NodeId: ino, Caller: gofuse.Caller{Owner: user}}
+			}
+			access := func(ino uint64, caller gofuse.Owner, mask uint32, want gofuse.Status) {
+				t.Helper()
+				in := &gofuse.AccessIn{
+					InHeader: gofuse.InHeader{NodeId: ino, Caller: gofuse.Caller{Owner: caller}},
+					Mask:     mask,
+				}
+				if got := callbacks.Access(nil, in); got != want {
+					t.Fatalf("ACCESS inode %d as %d:%d with mask %#o = %v, want %v",
+						ino, caller.Uid, caller.Gid, mask, got, want)
+				}
 			}
 			lookup := func(parent uint64, name string, want gofuse.Status) gofuse.EntryOut {
 				t.Helper()
@@ -197,12 +235,24 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 
 			deps := lookup(gofuse.FUSE_ROOT_ID, "deps", gofuse.OK).NodeId
 			dir := lookup(deps, "go", gofuse.OK).NodeId
-			b := lookup(dir, "b", gofuse.OK)
-			a := lookup(dir, "a", gofuse.OK)
-			if a.NodeId == 0 || b.NodeId != a.NodeId || a.Nlink != 2 || b.Nlink != 2 {
-				t.Fatalf("before takeover: a=%d (nlink %d), b=%d (nlink %d), expected one shared inode", a.NodeId, a.Nlink, b.NodeId, b.Nlink)
+			if tc.accessFirst {
+				before := headDir.Load()
+				for range 4 {
+					access(dir, user, 0b101, gofuse.OK)
+					access(dir, user, 0b010, gofuse.EACCES)
+				}
+				if got := headDir.Load() - before; got != 0 {
+					t.Fatalf("8 warm directory ACCESS callbacks issued %d target HEADs", got)
+				}
 			}
-			old := a.NodeId
+			b := lookup(dir, "b", gofuse.OK)
+			if !tc.aliasInFlight {
+				a := lookup(dir, "a", gofuse.OK)
+				if a.NodeId == 0 || b.NodeId != a.NodeId || a.Nlink != 2 || b.Nlink != 2 {
+					t.Fatalf("before takeover: a=%d (nlink %d), b=%d (nlink %d), expected one shared inode", a.NodeId, a.Nlink, b.NodeId, b.Nlink)
+				}
+			}
+			old := b.NodeId
 			if path, ok := f.inodes.GetPath(old); !ok || path != binding+"/b" {
 				t.Fatalf("old shared inode path = %q, want untouched alias b", path)
 			}
@@ -212,11 +262,66 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 					release(old, oldFH)
 				}
 			})
+			oldOwner := gofuse.Owner{Uid: 9001, Gid: 9901}
+			f.inodes.UpdateOwner(old, oldOwner.Uid, oldOwner.Gid, true, true)
 			before := remoteA.Load()
+			var invalidated []string
+			f.onInvalidateEntry = func(parent uint64, name string) {
+				if parent == dir {
+					invalidated = append(invalidated, name)
+				}
+			}
 			routeLocal.Store(true)
 
-			// A warm kernel dentry can still submit OPEN for this old node ID.
-			open(old, gofuse.Status(syscall.ESTALE))
+			// The caller supplies the former shared node ID. The preferred
+			// remote alias is still b when the first post-takeover operation runs.
+			if tc.accessFirst {
+				headBefore := headB.Load()
+				if tc.aliasInFlight {
+					holdAccess.Store(true)
+					result := make(chan gofuse.Status, 1)
+					go func() {
+						result <- callbacks.Access(nil, &gofuse.AccessIn{InHeader: header(old), Mask: 0b100})
+					}()
+					select {
+					case <-accessReached:
+					case got := <-result:
+						t.Fatalf("ACCESS returned %v before seeing the changed live alias set", got)
+					case <-time.After(5 * time.Second):
+						t.Fatal("ACCESS did not reach the alias-fence fixture")
+					}
+					if ino := f.inodes.LookupWithIdentity(binding+"/a", identity, 2, false, int64(len(remoteContent)), time.Time{}); ino != old {
+						t.Fatalf("adding alias a produced node %d, want old node %d", ino, old)
+					}
+					resumeAccess()
+					select {
+					case got := <-result:
+						if got != gofuse.Status(syscall.ESTALE) {
+							t.Fatalf("ACCESS after adding a live alias = %v, want ESTALE", got)
+						}
+					case <-time.After(5 * time.Second):
+						t.Fatal("ACCESS did not finish after checking the new alias")
+					}
+				} else {
+					access(old, user, 0b100, gofuse.Status(syscall.ESTALE))
+				}
+				if got := headB.Load() - headBefore; got != 0 {
+					t.Fatalf("first ACCESS on old shared inode issued %d HEADs for warm b", got)
+				}
+			} else {
+				open(old, gofuse.Status(syscall.ESTALE))
+			}
+			f.onInvalidateEntry = nil
+			slices.Sort(invalidated)
+			if !slices.Equal(invalidated, []string{"a", "b"}) {
+				t.Fatalf("after first operation invalidated %v, want both aliases", invalidated)
+			}
+			f.inodes.mu.RLock()
+			indexA, indexB, indexID := f.inodes.byPath[binding+"/a"], f.inodes.byPath[binding+"/b"], f.inodes.byID[identity]
+			f.inodes.mu.RUnlock()
+			if indexA != 0 || indexB != 0 || indexID != 0 {
+				t.Fatalf("after first operation old inode points remain: a=%d b=%d identity=%d", indexA, indexB, indexID)
+			}
 			if tc.missing {
 				lookup(dir, "a", gofuse.ENOENT)
 			} else {
@@ -227,6 +332,31 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 				fh := open(a.NodeId, gofuse.OK)
 				defer release(a.NodeId, fh)
 				read(a.NodeId, fh, localContent)
+				if tc.accessFirst {
+					access(a.NodeId, user, 0b100, gofuse.OK)
+					access(a.NodeId, oldOwner, 0b100, gofuse.EACCES)
+
+					localOwner := gofuse.Owner{Uid: 1201, Gid: 2201}
+					localGroup := gofuse.Owner{Uid: 1202, Gid: localOwner.Gid}
+					f.inodes.UpdateOwner(a.NodeId, localOwner.Uid, localOwner.Gid, true, true)
+					access(a.NodeId, localOwner, 0b100, gofuse.OK)
+					access(a.NodeId, localGroup, 0b100, gofuse.OK)
+					access(a.NodeId, user, 0b100, gofuse.EACCES)
+					access(a.NodeId, oldOwner, 0b100, gofuse.EACCES)
+
+					backing := localize.NewOverlay(localRoot)
+					if err := backing.Chmod(binding+"/a", 0); err != nil {
+						t.Fatal(err)
+					}
+					access(a.NodeId, localOwner, 0b100, gofuse.EACCES)
+					access(a.NodeId, localGroup, 0b100, gofuse.EACCES)
+
+					if err := backing.Remove(binding + "/a"); err != nil {
+						t.Fatal(err)
+					}
+					access(a.NodeId, localOwner, 0b100, gofuse.ENOENT)
+					lookup(dir, "a", gofuse.ENOENT)
+				}
 			}
 			if got := remoteA.Load(); got != before {
 				t.Fatalf("an overlay-owned name fell through to remote: %d extra requests", got-before)
@@ -241,6 +371,15 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 			if fresh == 0 || fresh == old {
 				t.Fatalf("non-overlaid alias b still uses retired inode %d", old)
 			}
+			if tc.accessFirst {
+				before := headB.Load()
+				access(fresh, user, 0b100, gofuse.OK)
+				access(fresh, gofuse.Owner{Uid: 3001, Gid: user.Gid}, 0b100, gofuse.OK)
+				access(fresh, oldOwner, 0b100, gofuse.EACCES)
+				if got := headB.Load() - before; got != 0 {
+					t.Fatalf("warm ACCESS of b issued %d extra HEADs", got)
+				}
+			}
 			freshFH := open(fresh, gofuse.OK)
 			defer release(fresh, freshFH)
 			read(fresh, freshFH, remoteContent)
@@ -254,7 +393,7 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 			var attr gofuse.AttrOut
 			if status := callbacks.GetAttr(nil, &gofuse.GetAttrIn{
 				InHeader: header(old), Flags_: gofuse.FUSE_GETATTR_FH, Fh_: oldFH,
-			}, &attr); status != gofuse.OK || attr.Size != uint64(len(remoteContent)) || attr.Mode&0o777 != 0o444 {
+			}, &attr); status != gofuse.OK || attr.Size != uint64(len(remoteContent)) || attr.Mode&0o777 != 0o440 {
 				t.Fatalf("GETATTR on the retired fd = %v, size %d, mode %#o", status, attr.Size, attr.Mode)
 			}
 			read(old, oldFH, remoteContent)

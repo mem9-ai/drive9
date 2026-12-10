@@ -2141,7 +2141,7 @@ func (c *Client) DownloadToFileWithSummary(ctx context.Context, remotePath, loca
 		return nil, err
 	}
 	if extent {
-		extentPlan, err := decodeExtentReadPlan(resp, selection, 0, -1)
+		extentPlan, err := decodeExtentReadPlan(resp, selection, 0, -1, false)
 		_ = resp.Body.Close()
 		if err != nil {
 			return nil, err

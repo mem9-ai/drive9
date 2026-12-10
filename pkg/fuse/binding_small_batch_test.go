@@ -186,7 +186,7 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 			}
 			switch selected := r.Header.Get(contextHeader); selected {
 			case "new":
-				if got := r.Header.Get("Range"); got != "bytes=0-0" {
+				if got := r.Header.Get("Range"); got != fmt.Sprintf("bytes=0-%d", min(len(payload(v, name)), 50_000)-1) {
 					t.Errorf("OPEN probe range = %q", got)
 				}
 			case "version-1":
@@ -358,9 +358,9 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	read(open(l1.NodeId, "b.go"), payload(1, "b.go"))
 	expectRequests()
 	read(open(l1.NodeId, "external.go"), payload(1, "external.go"))
-	expectRequests("POST "+batchURL, "GET "+bindURL, "GET "+listURL+"/external.go new", "GET "+listURL+"/external.go version-1")
+	expectRequests("POST "+batchURL, "GET "+bindURL, "GET "+listURL+"/external.go new")
 	read(open(l1.NodeId, "large.go"), payload(1, "large.go")[:32])
-	expectRequests("GET "+listURL+"/large.go new", "GET "+listURL+"/large.go version-1")
+	expectRequests("GET " + listURL + "/large.go new")
 
 	// The open-but-unread descriptor must survive loss of the directory's shared bytes.
 	cacheKey := f.publishedSmallCacheKey(binding+"/a.go", resource(1, "a.go"), f.viewGen.Load())

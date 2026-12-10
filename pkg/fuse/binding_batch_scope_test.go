@@ -221,16 +221,18 @@ func TestPublishedSmallBatchRetriesAfterFailureAndEviction(t *testing.T) {
 	if st := f.callbacks.Open(nil, &gofuse.OpenIn{InHeader: header}, &out); st != gofuse.OK || out.Fh == 0 {
 		t.Fatalf("fallback OPEN = %v, handle %d", st, out.Fh)
 	}
-	// Releasing an unread fallback fd leaves a hot signed context but no bytes.
+	// Evict the cold OPEN seed while the same signed context is still hot.
 	f.callbacks.Release(nil, &gofuse.ReleaseIn{InHeader: header, Fh: out.Fh})
+	cache := f.fs.publishedBatch.cache
+	key := f.fs.publishedSmallCacheKey(batchScopeB, batchScopeIdentity(batchScopeB), f.fs.viewGen.Load())
+	cache.Invalidate(key)
 	if st := f.callbacks.Open(nil, &gofuse.OpenIn{InHeader: header}, &out); st != gofuse.OK || out.Fh == 0 {
 		t.Fatalf("hot unread OPEN = %v, handle %d", st, out.Fh)
 	}
 	f.expectBatches(batchScopeA, batchScopeB)
 	f.callbacks.Release(nil, &gofuse.ReleaseIn{InHeader: header, Fh: out.Fh})
 	f.expectOpenBytes(b.NodeId, "remote-b")
-	cache := f.fs.publishedBatch.cache
-	cache.Invalidate(f.fs.publishedSmallCacheKey(batchScopeB, batchScopeIdentity(batchScopeB), f.fs.viewGen.Load()))
+	cache.Invalidate(key)
 	f.expectOpenBytes(b.NodeId, "remote-b")
 	f.batchMu.Lock()
 	defer f.batchMu.Unlock()

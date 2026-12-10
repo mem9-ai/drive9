@@ -31,9 +31,15 @@ type InodeEntry struct {
 	HasGID     bool
 	Mode       uint32 // permission bits
 	HasMode    bool   // true when mode is explicitly known (including 0)
-	Rdev       uint32
-	Revision   int64 // server-side revision for cache validation
-	Unlinked   bool  // path was removed while open handles still reference this inode
+	// PermissionSeq is odd while a guarded SETATTR is unsettled.
+	PermissionSeq uint64
+	// Ordinary writes may still be active when LINK adds a protected alias.
+	unscopedPermissionSeq    uint64
+	unscopedPermissionWrites uint32
+
+	Rdev     uint32
+	Revision int64 // server-side revision for cache validation
+	Unlinked bool  // path was removed while open handles still reference this inode
 	// Detached marks a name taken over by a different-kind object while
 	// this inode may still be referenced (tombstone). Pathname resolution
 	// refuses the entry: the recorded Path names an object this inode no
@@ -1327,17 +1333,21 @@ func (m *InodeToPath) UpdateOwner(ino uint64, uid, gid uint32, hasUID, hasGID bo
 	defer m.mu.Unlock()
 
 	if entry, ok := m.byInode[ino]; ok {
-		if hasUID {
-			entry.Uid = uid
-			entry.HasUID = true
-		}
-		if hasGID {
-			entry.Gid = gid
-			entry.HasGID = true
-		}
-		if hasUID || hasGID {
-			m.bumpMetaLocked(entry)
-		}
+		m.updateInodeOwnerLocked(entry, uid, gid, hasUID, hasGID)
+	}
+}
+
+func (m *InodeToPath) updateInodeOwnerLocked(entry *InodeEntry, uid, gid uint32, hasUID, hasGID bool) {
+	if hasUID {
+		entry.Uid = uid
+		entry.HasUID = true
+	}
+	if hasGID {
+		entry.Gid = gid
+		entry.HasGID = true
+	}
+	if hasUID || hasGID {
+		m.bumpMetaLocked(entry)
 	}
 }
 
@@ -1497,7 +1507,10 @@ func (m *InodeToPath) detachBindingPaths(paths []string) {
 func (m *InodeToPath) retirePublishedForOverlay(path string, ino uint64, resourceID string) []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.retirePublishedForOverlayLocked(path, ino, resourceID)
+}
 
+func (m *InodeToPath) retirePublishedForOverlayLocked(path string, ino uint64, resourceID string) []string {
 	entry := m.byInode[ino]
 	if ino == 1 || m.byPath[path] != ino || entry == nil || entry.OverlayRetired ||
 		entry.ResourceID != resourceID || !client.IsPublishedResourceID(resourceID) {

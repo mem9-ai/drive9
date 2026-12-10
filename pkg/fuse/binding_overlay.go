@@ -81,8 +81,13 @@ func (f *FS) retireOverlayLocked(path string, old *InodeEntry) []string {
 		return nil
 	}
 	aliases := f.inodes.retirePublishedForOverlay(path, old.Ino, old.ResourceID)
+	f.invalidateOverlayAliasesLocked(aliases)
+	return aliases
+}
+
+func (f *FS) invalidateOverlayAliasesLocked(aliases []string) {
 	if len(aliases) == 0 {
-		return nil
+		return
 	}
 	f.viewGen.Add(1)
 	clear(f.publishedOpens.entries)
@@ -93,7 +98,6 @@ func (f *FS) retireOverlayLocked(path string, old *InodeEntry) []string {
 			f.Ctx.DirCache.Invalidate(parentDir(p))
 		}
 	}
-	return aliases
 }
 
 func (f *FS) notifyOverlayAliases(aliases []string) {

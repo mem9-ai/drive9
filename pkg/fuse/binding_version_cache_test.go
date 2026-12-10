@@ -178,7 +178,7 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 			w.Header().Set(contextHeader, readContext)
 			switch token := r.Header.Get(contextHeader); token {
 			case "new":
-				if got := r.Header.Get("Range"); got != "bytes=0-0" {
+				if got := r.Header.Get("Range"); got != fmt.Sprintf("bytes=0-%d", blockSize-1) {
 					t.Errorf("large file selection range = %q", got)
 				}
 			case readContext:
@@ -389,15 +389,15 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 	largeRequests := slices.DeleteFunc(slices.Clone(requests), func(request wireRequest) bool {
 		return request.path != largeURL
 	})
-	wantLarge := []wireRequest{{http.MethodGet, largeURL, "new", "bytes=0-0"}}
-	for start := int64(0); start < rows[large].Size; start += blockSize {
+	wantLarge := []wireRequest{{http.MethodGet, largeURL, "new", fmt.Sprintf("bytes=0-%d", blockSize-1)}}
+	for start := int64(blockSize); start < rows[large].Size; start += blockSize {
 		end := min(start+blockSize, rows[large].Size) - 1
 		wantLarge = append(wantLarge, wireRequest{
 			http.MethodGet, largeURL, readContext, fmt.Sprintf("bytes=%d-%d", start, end),
 		})
 	}
 	if !slices.Equal(largeRequests, wantLarge) {
-		t.Fatalf("large file requests = %+v, want one probe and three pinned blocks %+v", largeRequests, wantLarge)
+		t.Fatalf("large file requests = %+v, want the first block at OPEN and two pinned blocks %+v", largeRequests, wantLarge)
 	}
 
 	time.Sleep(oldTTL + time.Second)

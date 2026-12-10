@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -89,6 +90,11 @@ func isOpaqueInternalStorageMessage(msg string) bool {
 // read path.
 var ErrExtentNotServed = errors.New("extent read plan not served")
 
+// ErrExtentReadPlanTooLarge reports a plan exceeding the reusable page budget.
+var ErrExtentReadPlanTooLarge = errors.New("extent read plan exceeds reusable page limit")
+
+const maxPublishedExtentPlanBytes = 1 << 20
+
 // ExtentReadPlanBlock is one piece of a read plan: a byte range of the file
 // served from one presigned object GET, or a zero run for a hole.
 type ExtentReadPlanBlock struct {
@@ -102,10 +108,11 @@ type ExtentReadPlanBlock struct {
 
 // ExtentReadPlan answers a ranged GET on an extent file.
 type ExtentReadPlan struct {
-	Size       int64                 `json:"size"`
-	Revision   int64                 `json:"revision"`
-	Blocks     []ExtentReadPlanBlock `json:"blocks"`
-	NextOffset int64                 `json:"next_offset,omitempty"`
+	Size         int64                 `json:"size"`
+	Revision     int64                 `json:"revision"`
+	Blocks       []ExtentReadPlanBlock `json:"blocks"`
+	NextOffset   int64                 `json:"next_offset,omitempty"`
+	URLExpiresAt string                `json:"url_expires_at,omitempty"`
 }
 
 // ExtentDirtyBlock declares one dirty block of a patch: the size bytes at
@@ -148,10 +155,10 @@ type ExtentWritePlan struct {
 // classic read path. Published files require OpenPublishedRead followed by
 // PublishedRead.GetExtentReadPlan so all pages use the same binding.
 func (c *Client) GetExtentReadPlan(ctx context.Context, path string, start, end int64) (*ExtentReadPlan, error) {
-	return c.getExtentReadPlan(ctx, path, start, end, nil)
+	return c.getExtentReadPlan(ctx, path, start, end, nil, false)
 }
 
-func (c *Client) getExtentReadPlan(ctx context.Context, path string, start, end int64, pinned *readSelection) (*ExtentReadPlan, error) {
+func (c *Client) getExtentReadPlan(ctx context.Context, path string, start, end int64, pinned *readSelection, bounded bool) (*ExtentReadPlan, error) {
 	rng := fmt.Sprintf("bytes=%d-", start)
 	if end >= 0 {
 		rng = fmt.Sprintf("bytes=%d-%d", start, end)
@@ -176,12 +183,28 @@ func (c *Client) getExtentReadPlan(ctx context.Context, path string, start, end 
 	if pinned == nil && selection.token != "" {
 		return nil, fmt.Errorf("%w: use OpenPublishedRead to fetch extent plans for a published file", ErrReadContext)
 	}
-	return decodeExtentReadPlan(resp, selection, start, end)
+	return decodeExtentReadPlan(resp, selection, start, end, bounded)
 }
 
-func decodeExtentReadPlan(resp *http.Response, selection readSelection, start, end int64) (*ExtentReadPlan, error) {
+func decodeExtentReadPlan(resp *http.Response, selection readSelection, start, end int64, bounded bool) (*ExtentReadPlan, error) {
 	var plan ExtentReadPlan
-	if err := json.NewDecoder(resp.Body).Decode(&plan); err != nil {
+	var err error
+	if bounded {
+		if resp.ContentLength > maxPublishedExtentPlanBytes {
+			return nil, ErrExtentReadPlanTooLarge
+		}
+		var data []byte
+		data, err = io.ReadAll(io.LimitReader(resp.Body, maxPublishedExtentPlanBytes+1))
+		if len(data) > maxPublishedExtentPlanBytes {
+			return nil, ErrExtentReadPlanTooLarge
+		}
+		if err == nil {
+			err = json.Unmarshal(data, &plan)
+		}
+	} else {
+		err = json.NewDecoder(resp.Body).Decode(&plan)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("decode extent read plan: %w", err)
 	}
 	// The revision a plan represents travels in the RESPONSE HEADER, not in
@@ -212,6 +235,10 @@ func decodeExtentReadPlan(resp *http.Response, selection readSelection, start, e
 			if blk.FileOffset != cursor || blk.Length <= 0 || blk.Length > windowEnd-cursor {
 				return nil, fmt.Errorf("invalid published extent block at offset %d", cursor)
 			}
+			if bounded && !blk.Zero && (blk.BlockOffset < 0 || blk.BlockOffset > math.MaxInt64-(blk.Length-1) ||
+				!validPublishedObjectURL(blk.URL)) {
+				return nil, fmt.Errorf("invalid published extent object at offset %d", cursor)
+			}
 			cursor += blk.Length
 		}
 		if (plan.NextOffset == 0 && cursor != windowEnd) ||
@@ -223,7 +250,7 @@ func decodeExtentReadPlan(resp *http.Response, selection readSelection, start, e
 }
 
 func (c *Client) continueExtentReadPlan(ctx context.Context, path string, start, end, revision int64, selection *readSelection) (*ExtentReadPlan, error) {
-	plan, err := c.getExtentReadPlan(ctx, path, start, end, selection)
+	plan, err := c.getExtentReadPlan(ctx, path, start, end, selection, false)
 	if err != nil {
 		return nil, err
 	}
@@ -413,7 +440,7 @@ func (r *extentPlanReader) Close() error {
 // fetches to the caller's window. Pass limit < 0 / end < 0 for unbounded.
 func (c *Client) serveExtentPlan(ctx context.Context, path string, resp *http.Response, selection readSelection, start, limit, end int64) (io.ReadCloser, error) {
 	defer func() { _ = resp.Body.Close() }()
-	plan, err := decodeExtentReadPlan(resp, selection, start, end)
+	plan, err := decodeExtentReadPlan(resp, selection, start, end, false)
 	if err != nil {
 		return nil, err
 	}
