@@ -312,8 +312,9 @@ func (w *Writeback) fenceRefreshAppendBase(ctx context.Context, h *bufferingHand
 	}
 	// The remote check: a foreign commit is invisible to every local
 	// table, and the staging's own base refresh would otherwise adopt its
-	// revision silently.
-	if w.opts.Client != nil {
+	// revision silently. Skipped in --exclusive single-mount mode where no
+	// external writer exists (local siblings and landed records are checked above).
+	if w.opts.Client != nil && !w.opts.Exclusive {
 		for _, path := range w.appendCandidatePaths(h) {
 			st, err := w.opts.Client.StatCtx(ctx, w.remotePath(path))
 			if err != nil || st == nil || st.IsDir {
@@ -382,7 +383,7 @@ func (w *Writeback) fenceCheckUnmaterializableAppend(ctx context.Context, h *buf
 			return nil, 0, syscall.EAGAIN
 		}
 	}
-	if w.opts.Client != nil {
+	if w.opts.Client != nil && !w.opts.Exclusive {
 		for _, path := range candPaths {
 			st, err := w.opts.Client.StatCtx(ctx, w.remotePath(path))
 			if err != nil {

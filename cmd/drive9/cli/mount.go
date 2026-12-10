@@ -220,6 +220,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	prefetchMaxBytes := fs.Int64("readdir-prefetch-max-bytes", 1<<20, "maximum aggregate bytes prefetched per directory read")
 	prefetchTimeout := fs.Duration("readdir-prefetch-timeout", time.Second, "timeout for one readdir prefetch batch")
 	trustProcessLocalEvents := fs.Bool("trust-process-local-events", false, "allow revision-bound GetAttr dir-cache hits using process-local SSE freshness; only safe for single-server/sticky routing or cluster-wide event streams")
+	exclusive := fs.Bool("exclusive", false, "single-mount sole-writer mode: extends cache TTLs, disables remote SSE, enables readdir prefetch, and skips multi-mount open/create probes (unsafe with concurrent external writers)")
 	durability := fs.String("durability", string(fuseDurabilityAuto), "write durability: auto, interactive, fsync, close-sync, or write-sync")
 	extensions := fs.String("extensions", "", "comma-separated fs extensions in build-up order (core first, each entry wrapping the previous ones; chain assembly is the reverse, core the terminal; default: the full set). e.g. --extensions core for a minimal write-sync fs, or --extensions core,sse,cache,writeback for the durability stack")
 	wbSyncWindow := fs.String("writeback-sync-window", "1s", "write-back close staging durability: a duration bounds the power-loss window via a background WAL syncer (default 1s); \"0\"/\"off\" defers all fsyncs to fsync(2)/umount; \"close\" restores fsync-at-close staging (legacy power-loss-safe behavior; see issue #964)")
@@ -465,6 +466,10 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	lookupRetryTimeoutGiven := flagProvided(fs, "lookup-retry-timeout")
 	readCacheTTLGiven := flagProvided(fs, "read-cache-ttl")
 	trustProcessLocalEventsGiven := flagProvided(fs, "trust-process-local-events")
+	exclusiveGiven := flagProvided(fs, "exclusive")
+	readDirPrefetchGiven := flagProvided(fs, "readdir-prefetch")
+	prefetchMaxFilesGiven := flagProvided(fs, "readdir-prefetch-max-files")
+	prefetchMaxBytesGiven := flagProvided(fs, "readdir-prefetch-max-bytes")
 	perfDirGiven := flagProvided(fs, "perf-dir")
 	perfIntervalGiven := flagProvided(fs, "perf-interval")
 	perfMaxSamplesGiven := flagProvided(fs, "perf-max-samples")
@@ -689,6 +694,9 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	}
 	if resolved == MountModeWebDAV && trustProcessLocalEventsGiven {
 		return fmt.Errorf("drive9 mount: --trust-process-local-events is only supported with --mode=fuse")
+	}
+	if resolved == MountModeWebDAV && exclusiveGiven {
+		return fmt.Errorf("drive9 mount: --exclusive is only supported with --mode=fuse")
 	}
 	if resolved == MountModeWebDAV && readCacheTTLGiven {
 		return fmt.Errorf("drive9 mount: --read-cache-ttl is only supported with --mode=fuse")
@@ -951,6 +959,24 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		})
 	}
 
+	effectiveReadDirPrefetch := *readDirPrefetch
+	effectivePrefetchMaxFiles := *prefetchMaxFiles
+	effectivePrefetchMaxBytes := *prefetchMaxBytes
+	if *exclusive {
+		if !*supervised {
+			fmt.Fprintf(os.Stderr, "drive9: exclusive single-mount mode enabled (assumes no concurrent external writers)\n")
+		}
+		if !readDirPrefetchGiven {
+			effectiveReadDirPrefetch = true
+		}
+		if !prefetchMaxFilesGiven {
+			effectivePrefetchMaxFiles = 128
+		}
+		if !prefetchMaxBytesGiven {
+			effectivePrefetchMaxBytes = 4 << 20
+		}
+	}
+
 	// FUSE path (existing behavior).
 	opts := &mountFuseOptions{
 		Server:                       *server,
@@ -973,12 +999,13 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		LookupRetryCount:             normalizedLookupRetryCount,
 		LookupRetryTimeout:           normalizedLookupRetryTimeout,
 		LegacyDirStatFallback:        *legacyDirStatFallback,
-		ReadDirPrefetch:              *readDirPrefetch,
-		PrefetchMaxFiles:             *prefetchMaxFiles,
+		ReadDirPrefetch:              effectiveReadDirPrefetch,
+		PrefetchMaxFiles:             effectivePrefetchMaxFiles,
 		PrefetchMaxFileBytes:         *prefetchMaxFileBytes,
-		PrefetchMaxBytes:             *prefetchMaxBytes,
+		PrefetchMaxBytes:             effectivePrefetchMaxBytes,
 		PrefetchTimeout:              *prefetchTimeout,
 		TrustLocalEvents:             *trustProcessLocalEvents,
+		Exclusive:                    *exclusive,
 		SyncMode:                     syncModeVal,
 		WritePolicy:                  writePolicyVal,
 		Extensions:                   parseExtensionsFlag(*extensions),

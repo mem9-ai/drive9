@@ -150,6 +150,11 @@ type Options struct {
 	// the syncer entirely.
 	LazyStaging bool
 	SyncWindow  time.Duration
+	// Exclusive enables single-mount sole-writer mode: all directories and
+	// *.lock files may use local O_CREAT|O_EXCL arbitration + PendingNew, and
+	// non-truncating O_CREAT skips redundant remote re-probing after a local
+	// DirCache ENOENT.
+	Exclusive bool
 
 	// WriteCacheDir arms the small-file writeback track: flushes stage
 	// .dat/.meta images on disk and a 16-worker WriteBackUploader lands
@@ -1204,6 +1209,20 @@ func (w *Writeback) wasRecentlyPromoted(path string) bool {
 	return ok
 }
 
+// canDeferExclusiveCreate reports whether a kernel O_CREAT|O_EXCL create may
+// use the lazy PendingNew path (deduped locally and uploaded with
+// expected_revision=0) instead of a synchronous server POST ?create.
+//
+// Only --exclusive single-mount mode (where the caller guarantees no concurrent
+// external writers) qualifies; pre-existing occupants are still caught by local
+// probeExisting / EEXIST. Default multi-mount mode, O_SYNC/O_DSYNC opens, and
+// write-sync mounts always keep synchronous server arbitration.
+func (w *Writeback) canDeferExclusiveCreate(flags uint32) bool {
+	if w == nil || !w.opts.Exclusive || w.opts.Policy == PolicyWriteSync || hasSyncOpenFlag(flags) {
+		return false
+	}
+	return true
+}
 // SetMemoryBudget wires the process-wide memory budget the handle write
 // buffers charge their retained bytes to. It must be called before the mount
 // serves requests (the mount does this at stack construction).
@@ -2631,9 +2650,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		if res, ok := w.openPendingWritable(op); ok {
 			return res, nil
 		}
-		if op.KernelCreate() && flags&uint32(syscall.O_EXCL) != 0 {
+		if op.KernelCreate() && flags&uint32(syscall.O_EXCL) != 0 && !w.canDeferExclusiveCreate(flags) {
 			// O_EXCL must let the server arbitrate the create before the
-			// syscall reports success in default multi-mount mode.
+			// syscall reports success unless running in --exclusive mode.
 			res, err := next(ctx, op)
 			if err != nil || res.Handle == nil {
 				return res, err
@@ -2923,7 +2942,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// directories (unzip/tar/cp) answer locally with zero remote HEADs,
 			// while uncached existing rows reconcile onto their real base.
 			st, statErr = w.probeExisting(ctx, next, op.Path)
-			if op.KernelCreate() && flags&uint32(syscall.O_EXCL) == 0 && flags&uint32(syscall.O_TRUNC) == 0 &&
+			if !w.opts.Exclusive && op.KernelCreate() && flags&uint32(syscall.O_EXCL) == 0 && flags&uint32(syscall.O_TRUNC) == 0 &&
 				statErr != nil && fs.IsNotFound(statErr) {
 				if rst, rerr := w.probeRemoteAuthoritative(ctx, op.Path); rerr == nil {
 					w.invalidateRev(op.Path, rst.Rev, rst.Size)
@@ -2963,8 +2982,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		if statErr == nil {
 			extentSkippedStat := op.OpenAttr == nil && op.KernelCreate() &&
 				flags&uint32(syscall.O_CREAT) != 0 &&
-				flags&uint32(syscall.O_EXCL) == 0 &&
-				flags&uint32(syscall.O_TRUNC) != 0
+				(w.opts.Exclusive || (flags&uint32(syscall.O_EXCL) == 0 && flags&uint32(syscall.O_TRUNC) != 0))
 			if waitedForCommit || w.wasRecentlyPromoted(op.Path) || extentSkippedStat {
 				if res, claimed, cerr := w.tryClaimExtentOpen(ctx, op); claimed || cerr != nil {
 					return res, cerr

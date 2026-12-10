@@ -97,6 +97,11 @@ type Options struct {
 	// consulted instead, so mount clears it for those stacks.
 	LocalDirAttrs bool
 
+	// Exclusive enables single-mount sole-writer behavior in the facade:
+	// keeps full kernel TTLs on extent and *.lock entries and allows caching
+	// *.lock misses in DirCache.
+	Exclusive bool
+
 	// MemoryBudget is the process-wide memory budget. The facade charges the
 	// inode table to it and injects it into every extension that retains
 	// in-memory write buffers. Nil disables the budget.
@@ -179,6 +184,7 @@ type FS struct {
 	epoch       *epochTable
 
 	localDirAttrs bool
+	exclusive     bool
 	// defaultPermissions mirrors the kernel mount option: when the kernel
 	// enforces permission checks, the daemon's open gate is redundant.
 	defaultPermissions bool
@@ -294,6 +300,7 @@ func New(opts Options) (*FS, error) {
 		dirTTL = defaultDirTTL
 	}
 	f.localDirAttrs = opts.LocalDirAttrs
+	f.exclusive = opts.Exclusive
 	f.defaultPermissions = opts.DefaultPermissions
 	f.gvisorCompat = opts.GVisorCompat
 	f.debug = opts.Debug
@@ -302,6 +309,10 @@ func New(opts Options) (*FS, error) {
 		f.perf = perf.NewCounters(opts.Perf)
 	}
 	f.epoch = &epochTable{m: f.inodes, epoch: map[string]uint64{}}
+	dc := dircache.NewNamespaceCache(dirTTL, f.negEntryTTL, opts.DirCacheMaxEntries)
+	if opts.Exclusive {
+		dc.SetCacheLockFiles(true)
+	}
 	f.Ctx = &fs.Context{
 		Inodes:  f.epoch,
 		Locks:   f.pathLocks,
@@ -311,7 +322,7 @@ func New(opts Options) (*FS, error) {
 		// v1 always ran one namespace-listing cache (per-name freshness,
 		// negative entries, bounded LRU); owners may swap it through the
 		// Context slot.
-		DirCache: dircache.NewNamespaceCache(dirTTL, f.negEntryTTL, opts.DirCacheMaxEntries),
+		DirCache: dc,
 		Bypass:   f,
 	}
 	// Extensions carrying truncate/commit boundaries arm the kernel-cache
@@ -1521,6 +1532,9 @@ func (f *FS) fillAttr(a fs.Attr, ino uint64, out *gofuse.Attr) {
 // ~1s hint must not lengthen what the user configured, and the mount TTL
 // stays the upper bound).
 func (f *FS) attrTTLFor(path string) time.Duration {
+	if f.exclusive {
+		return f.attrTTL
+	}
 	for _, h := range f.ttlHinters {
 		if ttl, ok := h.EntryTTLHint(path); ok {
 			if ttl > 0 && ttl < f.attrTTL {
@@ -1624,7 +1638,7 @@ func (f *FS) fillEntryOut(path string, a *fs.Attr, isDir bool, out *gofuse.Entry
 		}
 	}
 	entryTTL := f.entryTTL
-	if isLockFilePath(path) {
+	if !f.exclusive && isLockFilePath(path) {
 		// v1: lock files carry no entry cache — O_CREAT|O_EXCL probes must
 		// revalidate immediately instead of trusting a cached ENOENT.
 		entryTTL = 0
@@ -1644,7 +1658,7 @@ func isLockFilePath(p string) bool {
 
 // entryTTLFor is fillEntryOut's rule for per-name listings.
 func (f *FS) entryTTLFor(name string) time.Duration {
-	if strings.HasSuffix(name, ".lock") {
+	if !f.exclusive && strings.HasSuffix(name, ".lock") {
 		return 0
 	}
 	return f.entryTTL

@@ -162,6 +162,7 @@ func buildViewRuntime(
 			ReadConcurrency:              localCfg.ReadConcurrency,
 			LegacyDirStatFallback:        localCfg.LegacyDirStatFallback,
 			TrustLocalEvents:             localCfg.TrustLocalEvents,
+			Exclusive:                    localCfg.Exclusive,
 			LegacyInterruptibleMutations: localCfg.LegacyInterruptibleMutations && !localCfg.GVisorCompat,
 		})
 		if err != nil {
@@ -174,12 +175,16 @@ func buildViewRuntime(
 		coreExt.AttachEvents(bus)
 	}
 
+	readCacheTTL := localCfg.ReadCacheTTL
+	if localCfg.Exclusive && readCacheTTL <= 0 {
+		readCacheTTL = exclusiveCacheTTL
+	}
 	var readCache *cache.Cache
 	if wantExt["cache"] {
 		rc, cerr := cache.New(cache.Options{
 			Events:                  bus,
 			MaxSize:                 localCfg.CacheSize,
-			TTL:                     localCfg.ReadCacheTTL,
+			TTL:                     readCacheTTL,
 			MaxFileSize:             localCfg.ReadCacheMaxFileBytes,
 			MemoryBudget:            memoryBudget,
 			SequentialPrefetch:      true,
@@ -312,12 +317,12 @@ func buildViewRuntime(
 	}
 
 	// Classic-layout open skips require foreign-change invalidation coverage
-	// (SSE stream) or an isolated layer view so a foreign classic->extent
-	// replacement cannot stay hidden behind a cached classic entry. When
-	// backed by SSE, keep classic caching unverified until the first stream
-	// catch-up emits EventVerified.
-	sseBacked := wantExt["sse"] && binding.LayerID == ""
-	classicCacheEnabled := sseBacked || binding.LayerID != ""
+	// (SSE stream), an isolated layer view, or the --exclusive single-mount
+	// contract so a foreign classic->extent replacement cannot stay hidden
+	// behind a cached classic entry. When backed by SSE, keep classic caching
+	// unverified until the first stream catch-up marks it verified.
+	sseBacked := wantExt["sse"] && binding.LayerID == "" && !localCfg.Exclusive
+	classicCacheEnabled := sseBacked || binding.LayerID != "" || localCfg.Exclusive
 	var extentPlane *extent.Handler
 	if wantExt["extent"] {
 		var engine *extent.Engine
@@ -350,6 +355,7 @@ func buildViewRuntime(
 			WriteSync:              localCfg.WritePolicy == string(WritePolicyWriteSync),
 			DisableClassicCache:    !classicCacheEnabled,
 			StartClassicUnverified: sseBacked,
+			Exclusive:              localCfg.Exclusive,
 		})
 		built["extent"] = extentPlane
 		if syncMode != "strict" {
@@ -423,6 +429,7 @@ func buildViewRuntime(
 			RemoteCommitWaitTimeout: localCfg.RemoteCommitWaitTimeout,
 			LazyStaging:             localCfg.WritebackLazyStaging,
 			SyncWindow:              localCfg.WritebackSyncWindow,
+			Exclusive:               localCfg.Exclusive,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("fuse: writeback extension: %w", err)
@@ -447,7 +454,10 @@ func buildViewRuntime(
 		}
 	}
 	var sseExt *sse.SSE
-	if wantExt["sse"] && binding.LayerID == "" {
+	// Exclusive single-mount mode assumes no concurrent external writers, so
+	// skip the remote SSE stream (and avoid transient disconnect unverified
+	// cache sweeps). Local events still flow over the mount's EventBus.
+	if wantExt["sse"] && binding.LayerID == "" && !localCfg.Exclusive {
 		sseExt, err = sse.New(sse.Options{Client: cl, Actor: actorID, RemoteRoot: remoteRoot, Events: bus})
 		if err != nil {
 			return nil, fmt.Errorf("fuse: sse extension: %w", err)
@@ -458,7 +468,11 @@ func buildViewRuntime(
 		built["sse"] = sseExt
 	}
 
-	attrTTL, entryTTL, dirTTL := resolveKernelTTLDefaults(localCfg.Profile, localCfg.AttrTTL, localCfg.EntryTTL, localCfg.DirTTL)
+	attrTTL, entryTTL, dirTTL := resolveKernelTTLDefaultsFor(localCfg.Profile, localCfg.Exclusive, localCfg.AttrTTL, localCfg.EntryTTL, localCfg.DirTTL)
+	negEntryTTL := localCfg.NegativeEntryTTL
+	if localCfg.Exclusive && negEntryTTL <= 0 {
+		negEntryTTL = exclusiveCacheTTL
+	}
 	localDirAttrs := viewLocalRoot == "" && binding.LayerID == ""
 	fuseOpts := newGoFuseMountOptions(localCfg)
 	defaultPermissions := slices.Contains(fuseOpts.Options, "default_permissions")
@@ -474,11 +488,12 @@ func buildViewRuntime(
 		Events:             bus,
 		AttrTTL:            attrTTL,
 		EntryTTL:           entryTTL,
-		NegEntryTTL:        localCfg.NegativeEntryTTL,
+		NegEntryTTL:        negEntryTTL,
 		DirTTL:             dirTTL,
 		DirCacheMaxEntries: localCfg.DirCacheMaxEntries,
 		LocalDirAttrs:      localDirAttrs,
 		DefaultPermissions: defaultPermissions,
+		Exclusive:          localCfg.Exclusive,
 		Perf:               localCfg.PerfCounters || localCfg.PerfSamplesPath != "",
 		PerfCounters:       sharedCounters,
 		Debug:              localCfg.Debug,

@@ -806,6 +806,7 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 					{Name: "--fuse-sync-read", Desc: "disable kernel async read dispatch"},
 					{Name: "--legacy-dir-stat-fallback", Desc: "list parent on Lookup stat 404 for legacy servers without directory stat"},
 					{Name: "--trust-process-local-events", Desc: "allow revision-bound dir-cache hits using process-local SSE freshness"},
+					{Name: "--exclusive", Desc: "single-mount sole-writer mode: long TTLs, no SSE, readdir prefetch, local open/create arbitration"},
 				}},
 				{Title: "Prefetch", Flags: []visualHelpFlag{
 					{Name: "--readdir-prefetch", Desc: "prefetch small files after directory reads into read cache"},
