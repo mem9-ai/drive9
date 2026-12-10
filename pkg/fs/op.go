@@ -253,6 +253,12 @@ type ListSnapshot struct {
 	PositiveOnly bool // confirmed prefix is eligible for batch reads, never a complete listing
 }
 
+// LookupSnapshot lets Core try a combined lookup on a cold, exact remote path.
+type LookupSnapshot struct {
+	Path, RemotePath string
+	Load             func(context.Context) (Result, bool, error)
+}
+
 // LocalSetAttrOutcome records the backing chmod in a guarded SETATTR.
 // A zero value means the ordinary Localize backing path did not handle it.
 type LocalSetAttrOutcome uint8
@@ -290,7 +296,8 @@ type Op struct {
 	// claim instead of silently opening an extent file as classic.
 	ExtentClassicConfirmed bool
 	// ListSnapshot supplies remote rows while leaving the listing overlays in the chain.
-	ListSnapshot *ListSnapshot
+	ListSnapshot   *ListSnapshot
+	LookupSnapshot *LookupSnapshot
 	// PublishedAttr is a remote-only hint; overlays run before Core can consume it.
 	PublishedAttr *PathAttr
 	// WantPublishedPathMiss lets the facade verify a remote HEAD miss.
@@ -352,7 +359,7 @@ type Result struct {
 	// AttrAuthoritative reports that Attr came from a fresh remote stat/HEAD
 	// rather than a cached directory listing row.
 	AttrAuthoritative bool
-	OverlayClaimed    bool      // OpLookup/OpGetAttr, including an authoritative local ENOENT
+	OverlayClaimed    bool      // Local namespace result, including an authoritative ENOENT
 	Entries           []Entry   // OpList reply
 	Data              []byte    // OpRead / OpReadlink reply
 	Handle            Handle    // OpCreate claim: head of the handle decorator chain

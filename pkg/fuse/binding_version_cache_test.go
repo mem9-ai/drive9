@@ -224,6 +224,7 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 	if f.publishedBatch == nil || !f.publishedBatch.overlay {
 		t.Fatal("coding-agent runtime has no published overlay cache")
 	}
+	f.publishedBatch.coldLookup = false // Exercise the legacy paginated LIST path.
 	f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
 	callbacks := &viewRequestFS{inner: f}
 	header := func(ino uint64) gofuse.InHeader {

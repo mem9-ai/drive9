@@ -199,30 +199,7 @@ func (f *Localize) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, 
 
 	case fs.OpList:
 		if o := f.overlayFor(ctx, inner, op.Path, false); o != nil {
-			entries, err := o.ReadDir(op.Path)
-			if err != nil {
-				return fs.Result{}, err
-			}
-			out := make([]fs.Entry, 0, len(entries))
-			for _, e := range entries {
-				info, err := e.Info()
-				if err != nil {
-					return fs.Result{}, err
-				}
-				childPath := joinDir(op.Path, e.Name())
-				// A child that does not itself route local belongs to the
-				// remote view at its own path and must not be listed here.
-				if !f.classifiesLocal(ctx, inner, childPath, info.IsDir()) && f.transientFor(childPath, info.IsDir()) == nil {
-					continue
-				}
-				out = append(out, fs.Entry{Name: e.Name(), Attr: attrOfLocalInfo(info)})
-			}
-			// Metadata-only local nodes (FIFO/device) live in
-			// localSpecials, not in the backing directory: a readdir that
-			// skipped them listed the parent as empty although lookups
-			// resolved the child.
-			out = append(out, f.localSpecialEntries(op.Path)...)
-			return fs.Result{Entries: out}, nil
+			return f.listLocalDirectory(ctx, inner, o, op.Path)
 		}
 		// A remotely routed directory may still hold LOCAL children (a
 		// *.tmp file under a remote-routed parent): merge every overlay
@@ -230,7 +207,16 @@ func (f *Localize) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, 
 		// mergeLocalDirEntries merged eligible children regardless of the
 		// parent's route — skipping them hid readable files from
 		// readdir).
-		if res, err := next(ctx, op); err == nil {
+		res, err := next(ctx, op)
+		if op.ListSnapshot != nil {
+			// A published continuation can be in flight while the directory
+			// itself becomes local. Resolve ownership again before merging.
+			if o := f.overlayFor(ctx, inner, op.Path, false); o != nil {
+				op.ListSnapshot.Used = false
+				return f.listLocalDirectory(ctx, inner, o, op.Path)
+			}
+		}
+		if err == nil {
 			// The local overlay owns any name it holds (v1's
 			// mergeOverlayDirEntries REPLACED matching rows): keeping the
 			// remote row listed a stale size/type through READDIRPLUS
@@ -297,6 +283,9 @@ func (f *Localize) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, 
 			}
 			res.Entries = merged
 			return res, nil
+		}
+		if op.ListSnapshot != nil {
+			return res, err
 		}
 
 	case fs.OpCreate:
@@ -836,6 +825,33 @@ func (f *Localize) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, 
 		}
 	}
 	return next(ctx, op)
+}
+
+func (f *Localize) listLocalDirectory(ctx context.Context, inner fs.Filesystem, o *Overlay, path string) (fs.Result, error) {
+	entries, err := o.ReadDir(path)
+	if err != nil {
+		return fs.Result{OverlayClaimed: true}, err
+	}
+	out := make([]fs.Entry, 0, len(entries))
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil {
+			return fs.Result{OverlayClaimed: true}, err
+		}
+		childPath := joinDir(path, e.Name())
+		// A child that does not itself route local belongs to the
+		// remote view at its own path and must not be listed here.
+		if !f.classifiesLocal(ctx, inner, childPath, info.IsDir()) && f.transientFor(childPath, info.IsDir()) == nil {
+			continue
+		}
+		out = append(out, fs.Entry{Name: e.Name(), Attr: attrOfLocalInfo(info)})
+	}
+	// Metadata-only local nodes (FIFO/device) live in
+	// localSpecials, not in the backing directory: a readdir that
+	// skipped them listed the parent as empty although lookups
+	// resolved the child.
+	out = append(out, f.localSpecialEntries(path)...)
+	return fs.Result{Entries: out, OverlayClaimed: true}, nil
 }
 
 // StatLocal stats a local-classified path from the overlay. A path that

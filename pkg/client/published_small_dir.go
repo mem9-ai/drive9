@@ -65,6 +65,18 @@ func (c *Client) ListPublishedSmallDir(ctx context.Context, binding, dir string,
 	if err != nil {
 		return PublishedSmallDir{}, err
 	}
+	query := url.Values{"list": {"1"}, "limit": {strconv.Itoa(publishedSmallDirPageSize)}}
+	return c.walkPublishedDirectory(ctx, dir, before, nil, func(ctx context.Context, after string, limit int64) (listPage, error) {
+		if after != "" {
+			query.Set("after", after)
+		}
+		return c.listOnePageCtx(ctx, dir, "?"+query.Encode(), ListOptions{MaxResponseBytes: limit}, true)
+	}, onPrefix)
+}
+
+func (c *Client) walkPublishedDirectory(ctx context.Context, dir string, before LayerBinding, first *listPage,
+	load func(context.Context, string, int64) (listPage, error), onPrefix []func(PublishedSmallDir),
+) (PublishedSmallDir, error) {
 	listCtx := ctx
 	if deadline, ok := ctx.Deadline(); ok {
 		reserve := min(publishedSmallDirFenceReserve, max(0, time.Until(deadline))/4)
@@ -72,20 +84,34 @@ func (c *Client) ListPublishedSmallDir(ctx context.Context, binding, dir string,
 		listCtx, cancel = context.WithDeadline(ctx, deadline.Add(-reserve))
 		defer cancel()
 	}
-	query := url.Values{"list": {"1"}, "limit": {strconv.Itoa(publishedSmallDirPageSize)}}
 	remaining := int64(publishedSmallDirMaxListBytes)
 	result := PublishedSmallDir{Binding: before, Entries: make([]FileInfo, 0)}
 	names := make(map[string]bool)
 	cursors := make(map[string]bool)
 	checkpoints := slices.ContainsFunc(onPrefix, func(fn func(PublishedSmallDir)) bool { return fn != nil })
+	var after string
+	retried := false
+	readPage := func() (listPage, error) {
+		pageCtx, cancel := context.WithTimeout(listCtx, publishedSmallDirPageTimeout)
+		defer cancel()
+		return load(pageCtx, after, min(remaining, publishedSmallDirMaxPageBytes))
+	}
 	for pageIndex := range publishedSmallDirMaxPages {
 		if remaining <= 0 {
 			break
 		}
-		opts := ListOptions{MaxResponseBytes: min(remaining, publishedSmallDirMaxPageBytes)}
-		pageCtx, cancel := context.WithTimeout(listCtx, publishedSmallDirPageTimeout)
-		page, err := c.listOnePageCtx(pageCtx, dir, "?"+query.Encode(), opts, true)
-		cancel()
+		var page listPage
+		var err error
+		if pageIndex == 0 && first != nil {
+			page = *first
+		} else {
+			page, err = readPage()
+			if first != nil && !retried && listCtx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+				// Retry a timed-out continuation once, at the same cursor.
+				retried = true
+				page, err = readPage()
+			}
+		}
 		if err != nil {
 			if len(result.Entries) == 0 || !publishedSmallDirInterrupted(err) {
 				return PublishedSmallDir{}, err
@@ -106,13 +132,16 @@ func (c *Client) ListPublishedSmallDir(ctx context.Context, binding, dir string,
 		}
 		if page.next == "" {
 			result.Complete = true
+			if first != nil && pageIndex == 0 {
+				return result, nil // The combined response selected the whole directory atomically.
+			}
 			break
 		}
 		if cursors[page.next] {
 			return PublishedSmallDir{}, fmt.Errorf("repeated listing cursor in published directory %q", dir)
 		}
 		cursors[page.next] = true
-		query.Set("after", page.next)
+		after = page.next
 		if checkpoints && pageIndex+1 == publishedSmallDirCheckpointPage {
 			fenceCtx, cancel := context.WithTimeout(listCtx, publishedSmallDirPageTimeout)
 			err := c.confirmPublishedBinding(fenceCtx, before)

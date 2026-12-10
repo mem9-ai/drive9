@@ -246,6 +246,7 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 		t.Fatal("coding-agent runtime did not enable the published overlay path")
 	}
 	// No mount or control socket is needed for the callback test.
+	f.publishedBatch.coldLookup = false // Exercise the legacy paginated LIST path.
 	f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
 	callbacks := &viewRequestFS{inner: f}
 

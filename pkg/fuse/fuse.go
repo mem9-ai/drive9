@@ -1771,12 +1771,12 @@ func (f *FS) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string
 	}
 	var res fs.Result
 	var err error
+	var evidence pathAttrEvidence
 	var checkedBinding, retriedBinding bool
 	negTTL := f.negEntryTTL
 	deadline := time.Now().Add(namespaceViewQuietWait)
 	for attempt := 0; ; attempt++ {
 		op := fs.Op{Kind: fs.OpLookup, Path: child, Ino: header.NodeId, Kernel: header, Caller: fs.CallerFrom(*header)}
-		var evidence pathAttrEvidence
 		res, evidence, err = f.dispatchPathAttr(ctx, &op, cache != nil, &checkedBinding)
 		if cache != nil {
 			f.viewMu.Lock()
@@ -1823,6 +1823,7 @@ func (f *FS) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string
 	f.fillEntryOut(child, res.Attr, isDir, out)
 	if cache != nil {
 		f.rememberPublishedAttrsLocked(child, out.NodeId, res.Attr)
+		f.rememberLookupPageLocked(child, out.NodeId, evidence.lookup, evidence)
 	}
 	f.recordUnicodeSpelling(header.NodeId, name, child)
 	return gofuse.OK
@@ -4043,8 +4044,9 @@ func (f *FS) loadDirEntries(ctx context.Context, dh *dirHandle, op fs.Op) gofuse
 		}
 		res, st := f.dispatch(ctx, &request)
 		if published != nil {
-			used := request.ListSnapshot.Used && st == gofuse.OK
-			if accepted := published.finish(ctx, used, st == gofuse.OK, res.Entries); used && !accepted {
+			ok := st == gofuse.OK && !res.OverlayClaimed
+			used := request.ListSnapshot.Used && ok
+			if accepted := published.finish(ctx, used, ok, res.Entries); used && !accepted {
 				return gofuse.EAGAIN
 			}
 		}

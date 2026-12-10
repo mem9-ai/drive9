@@ -545,7 +545,8 @@ func buildViewRuntime(
 			if normalized, err := mountpath.NormalizeRoot(root); err == nil && normalized == root {
 				f.publishedBatch = &publishedSmallBatch{
 					root: root, cache: readCache, overlay: viewLocalRoot != "" || wantExt["specials"] || gitExt != nil,
-					slots: make(chan struct{}, max(1, min(localCfg.ReadConcurrency, 4))),
+					coldLookup: true,
+					slots:      make(chan struct{}, max(1, min(localCfg.ReadConcurrency, 4))),
 				}
 			}
 		}

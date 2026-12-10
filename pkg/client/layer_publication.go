@@ -42,6 +42,21 @@ func publishedPathMiss(header http.Header) *PublishedPathMiss {
 	return &PublishedPathMiss{LayerID: layer[0], BindingETag: etag[0]}
 }
 
+func publishedBindingHeaders(header http.Header, expectedPath string) (LayerBinding, error) {
+	path := header.Values("X-Drive9-Binding-Path")
+	layer := header.Values("X-Drive9-Published-Layer-ID")
+	etag := header.Values("X-Drive9-Binding-ETag")
+	if len(path) == 0 || len(layer) == 0 || len(etag) == 0 {
+		return LayerBinding{}, ErrPublishedLookupUnsupported
+	}
+	if len(path) != 1 || path[0] != expectedPath ||
+		len(layer) != 1 || !viewprotocol.IsCanonicalLayerID(layer[0]) ||
+		len(etag) != 1 || !strongBindingETag(etag[0]) {
+		return LayerBinding{}, fmt.Errorf("invalid published lookup binding for %q", expectedPath)
+	}
+	return LayerBinding{Path: path[0], LayerID: layer[0], ETag: etag[0]}, nil
+}
+
 type LayerBindingRequest struct {
 	LayerID         string  `json:"layer_id"`
 	ExpectedLayerID *string `json:"expected_layer_id"`

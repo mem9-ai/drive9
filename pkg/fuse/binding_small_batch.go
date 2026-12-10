@@ -28,12 +28,13 @@ const (
 )
 
 type publishedSmallBatch struct {
-	root    string
-	cache   *cache.Cache
-	overlay bool
-	slots   chan struct{}
-	flight  singleflight.Group
-	dirs    map[string]*publishedDir
+	root       string
+	coldLookup bool // disabled after the server returns a legacy LIST
+	cache      *cache.Cache
+	overlay    bool
+	slots      chan struct{}
+	flight     singleflight.Group
+	dirs       map[string]*publishedDir
 
 	headMisses publishedHeadMisses
 	planBytes  int64 // bounded handle-local plan storage, protected by FS.viewMu
@@ -49,6 +50,8 @@ type publishedDir struct {
 	regular  map[string]bool
 	files    map[string]*publishedChunk
 	attrs    map[string]fs.Attr
+	first    *client.PublishedLookupPage // installed by LOOKUP before directory routing
+	identity lookupIdentity
 }
 
 type publishedChunk struct {
@@ -93,19 +96,38 @@ func (r *publishedDirRequest) load(ctx context.Context) []fs.Entry {
 	dc := f.Ctx.DirCache.(*dircache.DirCache)
 	r.observation = dc.BeginObservation(path)
 	r.raw = b.dirs[path]
-	if r.raw != nil && (r.raw.gen != gen || r.raw.epoch != r.epoch || !r.raw.complete) {
-		r.raw = nil
+	var first *client.PublishedLookupPage
+	var identity lookupIdentity
+	if raw := r.raw; raw != nil {
+		if raw.gen != gen || raw.epoch != r.epoch ||
+			(raw.identity.ino != 0 && raw.identity != f.lookupIdentity(path)) {
+			r.raw = nil
+		} else if !raw.complete {
+			if raw.first != nil && raw.identity.ino == r.ino && b.headMisses.bindingAt(gen) == raw.binding {
+				first, identity = raw.first, raw.identity
+			}
+			r.raw = nil
+		}
 	}
 	f.viewMu.Unlock()
 
 	if r.raw == nil {
 		value := b.fetch(ctx, 25*time.Second, fmt.Sprintf("dir:%d:%d:%s", gen, r.epoch, path), func(ctx context.Context) (any, error) {
 			var checkpoint *publishedDir
-			snapshot, err := f.publishedReadClient.ListPublishedSmallDir(ctx, b.root, mountpath.ToRemote(f.rootTag, path), func(prefix client.PublishedSmallDir) {
+			var snapshot client.PublishedSmallDir
+			var err error
+			remote := mountpath.ToRemote(f.rootTag, path)
+			onPrefix := func(prefix client.PublishedSmallDir) {
 				if d := r.directory(prefix); d != nil {
+					d.identity = identity
 					checkpoint, _ = r.publish(ctx, d, d.entries, nil)
 				}
-			})
+			}
+			if first != nil {
+				snapshot, err = f.publishedReadClient.CompletePublishedLookup(ctx, remote, *first, onPrefix)
+			} else {
+				snapshot, err = f.publishedReadClient.ListPublishedSmallDir(ctx, b.root, remote, onPrefix)
+			}
 			if err != nil {
 				changed := errors.Is(err, client.ErrPublishedBindingChanged)
 				if checkpoint != nil || changed {
@@ -118,13 +140,18 @@ func (r *publishedDirRequest) load(ctx context.Context) []fs.Entry {
 				}
 				return nil, err
 			}
-			return r.directory(snapshot), nil
+			d := r.directory(snapshot)
+			if d != nil {
+				d.identity = identity
+			}
+			return d, nil
 		})
 		r.raw, _ = value.(*publishedDir)
 	}
 	f.viewMu.RLock()
 	current := r.raw != nil && r.raw.gen == gen && r.raw.epoch == r.epoch &&
-		f.viewGen.Load() == gen && f.epoch.Epoch(path) == r.epoch
+		f.viewGen.Load() == gen && f.epoch.Epoch(path) == r.epoch &&
+		(r.raw.identity.ino == 0 || f.lookupIdentity(path) == r.raw.identity)
 	f.viewMu.RUnlock()
 	if !current {
 		return nil
@@ -219,7 +246,8 @@ func (r *publishedDirRequest) publish(ctx context.Context, raw *publishedDir, vi
 	defer f.viewMu.Unlock()
 	live, ok := f.inodes.GetInode(path)
 	if ctx.Err() != nil || raw.gen != r.gen || raw.epoch != r.epoch || r.gen != f.viewGen.Load() ||
-		r.epoch != f.epoch.Epoch(path) || !ok || live != r.ino || !f.publishedOpens.available() {
+		r.epoch != f.epoch.Epoch(path) || !ok || live != r.ino || !f.publishedOpens.available() ||
+		(raw.identity.ino != 0 && f.lookupIdentity(path) != raw.identity) {
 		return nil, false
 	}
 	d := b.dirs[path]
@@ -236,33 +264,40 @@ func (r *publishedDirRequest) publish(ctx context.Context, raw *publishedDir, vi
 		dc.InstallListing(path, dirEntriesFrom(agreed), observation)
 		observation = nil
 	}
-	if b.dirs == nil {
-		b.dirs = make(map[string]*publishedDir)
-	}
 	if !current || d.complete != raw.complete || !maps.Equal(d.attrs, attrs) {
 		filtered := *raw
 		filtered.files = b.chunks(agreed, raw.regular)
 		filtered.attrs = attrs
-		if filtered.cost > publishedDirectoryMemoBudget {
-			return nil, true
+		if b.memoDirectoryLocked(path, &filtered) {
+			return &filtered, true
 		}
-		delete(b.dirs, path)
-		total := filtered.cost
-		for _, dir := range b.dirs {
-			total += dir.cost
-		}
-		b.headMisses.trim(publishedDirectoryMemoBudget - total)
-		for name, dir := range b.dirs {
-			if total <= publishedDirectoryMemoBudget {
-				break
-			}
-			total -= dir.cost
-			delete(b.dirs, name)
-		}
-		b.dirs[path] = &filtered
-		return &filtered, true
 	}
 	return nil, true
+}
+
+// memoDirectoryLocked shares the namespace budget with verified misses.
+func (b *publishedSmallBatch) memoDirectoryLocked(path string, directory *publishedDir) bool {
+	if directory.cost > publishedDirectoryMemoBudget {
+		return false
+	}
+	if b.dirs == nil {
+		b.dirs = make(map[string]*publishedDir)
+	}
+	delete(b.dirs, path)
+	total := directory.cost
+	for _, dir := range b.dirs {
+		total += dir.cost
+	}
+	b.headMisses.trim(publishedDirectoryMemoBudget - total)
+	for name, dir := range b.dirs {
+		if total <= publishedDirectoryMemoBudget {
+			break
+		}
+		total -= dir.cost
+		delete(b.dirs, name)
+	}
+	b.dirs[path] = directory
+	return true
 }
 
 func (b *publishedSmallBatch) chunks(entries []fs.Entry, regular map[string]bool) map[string]*publishedChunk {

@@ -160,6 +160,8 @@ func (c *Client) ListWithOptionsCtx(ctx context.Context, path string, opts ListO
 // empty when the response is complete), the layer-view cursor ("next_cursor")
 // and the bytes consumed decoding it.
 type listPage struct {
+	entry      json.RawMessage
+	headers    http.Header
 	entries    []FileInfo
 	next       string
 	nextCursor string
@@ -191,7 +193,7 @@ func (c *Client) listOnePageCtx(ctx context.Context, path, rawQuery string, opts
 				return listPage{bytes: responseBytes}, fmt.Errorf("%w: limit %d bytes", ErrListResponseTooLarge, opts.MaxResponseBytes)
 			}
 			resp.Body = io.NopCloser(bytes.NewReader(body))
-			return listPage{bytes: responseBytes}, readError(resp)
+			return listPage{bytes: responseBytes, headers: resp.Header}, readError(resp)
 		}
 		// Unbounded: readError drains the body, so count it through the reader
 		// instead of reading it twice.
@@ -201,9 +203,10 @@ func (c *Client) listOnePageCtx(ctx context.Context, path, rawQuery string, opts
 		return listPage{bytes: counted.bytes}, err
 	}
 	var result struct {
-		Entries    []FileInfo `json:"entries"`
-		Next       string     `json:"next"`
-		NextCursor string     `json:"next_cursor"`
+		Entry      json.RawMessage `json:"entry"`
+		Entries    []FileInfo      `json:"entries"`
+		Next       string          `json:"next"`
+		NextCursor string          `json:"next_cursor"`
 	}
 	reader := io.Reader(respBody)
 	var limited *io.LimitedReader
@@ -235,7 +238,7 @@ func (c *Client) listOnePageCtx(ctx context.Context, path, rawQuery string, opts
 			return listPage{bytes: counted.bytes}, oversizedListBodyError{err: fmt.Errorf("%w: limit %d bytes", ErrListResponseTooLarge, opts.MaxResponseBytes)}
 		}
 	}
-	return listPage{entries: result.Entries, next: result.Next, nextCursor: result.NextCursor, bytes: counted.bytes}, nil
+	return listPage{entry: result.Entry, headers: resp.Header, entries: result.Entries, next: result.Next, nextCursor: result.NextCursor, bytes: counted.bytes}, nil
 }
 
 // listRefusalStatus is the status a server answers when a directory is above its
