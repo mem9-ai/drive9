@@ -66,6 +66,24 @@ func TestMountCmdExclusiveDefaultsAndOverrides(t *testing.T) {
 		t.Fatalf("--exclusive override opts: Exclusive=%v ReadDirPrefetch=%v MaxFiles=%d",
 			got.Exclusive, got.ReadDirPrefetch, got.PrefetchMaxFiles)
 	}
+
+	// Explicit --read-cache-ttl=0 with --exclusive preserves negative no-expiry sentinel.
+	got = nil
+	if err := MountCmd([]string{
+		"--foreground",
+		"--mode", "fuse",
+		"--server", "https://drive9.example",
+		"--api-key", "sk-test",
+		"--exclusive",
+		"--read-cache-ttl", "0",
+		t.TempDir(),
+	}); err != nil {
+		t.Fatalf("--exclusive --read-cache-ttl=0 MountCmd: %v", err)
+	}
+	if got == nil || !got.Exclusive || got.ReadCacheTTL >= 0 {
+		t.Fatalf("--exclusive --read-cache-ttl=0 opts: Exclusive=%v ReadCacheTTL=%v, want negative no-expiry sentinel",
+			got.Exclusive, got.ReadCacheTTL)
+	}
 }
 
 func TestMountCmdRejectsExclusiveWithWebDAV(t *testing.T) {

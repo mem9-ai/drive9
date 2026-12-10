@@ -34,6 +34,7 @@ type mountRuntime struct {
 	binding    mountstate.SwitchBinding
 	layerLease *layerMountBinding
 	fs         *FS
+	readCache  *cache.Cache
 	writeback  *writeback.Writeback
 	staging    *staging.Staging
 	syncMode   string
@@ -176,7 +177,9 @@ func buildViewRuntime(
 	}
 
 	readCacheTTL := localCfg.ReadCacheTTL
-	if localCfg.Exclusive && readCacheTTL <= 0 {
+	// Only default when unset (0); preserve negative no-expiry sentinels
+	// produced by an explicit --read-cache-ttl=0 override.
+	if localCfg.Exclusive && readCacheTTL == 0 {
 		readCacheTTL = exclusiveCacheTTL
 	}
 	var readCache *cache.Cache
@@ -528,6 +531,7 @@ func buildViewRuntime(
 		binding:    binding,
 		layerLease: layerLease,
 		fs:         f,
+		readCache:  readCache,
 		writeback:  wb,
 		staging:    stagingLedger,
 		syncMode:   syncMode,

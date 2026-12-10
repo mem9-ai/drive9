@@ -258,9 +258,10 @@ type Writeback struct {
 	objLandedMu  sync.Mutex
 	objLandedSeq map[uint64]uint64
 	// landedMu/landed is the recently-landed table (landedAt).
-	landedMu    sync.Mutex
-	landed      map[string]landedInfo
-	landedBytes int64
+	landedMu         sync.Mutex
+	landed           map[string]landedInfo
+	landedBytes      int64
+	landedClearEpoch atomic.Uint64
 	// mutEpoch orders handle mutations mount-wide (v1 fs.dirtySeq): the
 	// sibling-visibility tiers pick an inode's newest uncommitted image by
 	// it, no matter which fd produced the image.
@@ -479,6 +480,10 @@ type bufferingHandle struct {
 	// later writes and staging boundaries must keep composing onto the
 	// file's newest image (#1023).
 	appendSnapshot bool
+	// landedEpoch captures w.landedClearEpoch at open/rebase so exclusive-mode
+	// append fences know whether w.landed still holds every local landing
+	// since this descriptor opened.
+	landedEpoch uint64
 	// wgen fences flush completion against mutations acknowledged while
 	// an upload was in flight (Drain flushes without the per-FH write
 	// lock): a completion from an older buffer must not clear the newer
@@ -2689,6 +2694,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					return fs.Result{}, err
 				}
 				waitedForCommit = true
+				if op.OpenAttr != nil {
+					cp := *op
+					cp.OpenAttr = nil
+					op = &cp
+				}
 			}
 		}
 		if isWritableOpen {
@@ -2850,6 +2860,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					}
 				}
 			}
+			// A local commit we waited on above advanced the remote revision
+			// and size past the pre-open OpenAttr captured by FS.Open; drop
+			// the stale OpenAttr before extent re-check or core reuseOpenAttr.
+			if waitedForCommit && op.OpenAttr != nil {
+				cp := *op
+				cp.OpenAttr = nil
+				op = &cp
+			}
 			// Re-probe extent layout when we waited on a local commit, a
 			// promotion just landed on this mount, or the outer extent plane
 			// could not confirm a classic layout (e.g. transient 503 on its
@@ -2980,6 +2998,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			return fs.Result{}, statErr
 		}
 		if statErr == nil {
+			if waitedForCommit && op.OpenAttr != nil {
+				cp := *op
+				cp.OpenAttr = nil
+				op = &cp
+			}
 			extentSkippedStat := op.OpenAttr == nil && op.KernelCreate() &&
 				flags&uint32(syscall.O_CREAT) != 0 &&
 				(w.opts.Exclusive || (flags&uint32(syscall.O_EXCL) == 0 && flags&uint32(syscall.O_TRUNC) != 0))
@@ -7321,6 +7344,7 @@ func (h *bufferingHandle) isWritableCapableLocked() bool {
 func (w *Writeback) trackLocked(h *bufferingHandle) {
 	h.mu.Lock()
 	writable := h.isWritableCapableLocked()
+	h.landedEpoch = w.landedClearEpoch.Load()
 	h.mu.Unlock()
 	if writable {
 		w.live.Store(h.path, h)
@@ -10019,6 +10043,7 @@ func (w *Writeback) landSiblingAliasOverwriteForWrite(ctx context.Context, fileI
 func (w *Writeback) landedAt(path string, rev, size int64, crc uint32, image []byte) {
 	w.bumpUnlinkWatchSeq(path)
 	if rev <= 0 {
+		w.landedClearEpoch.Add(1)
 		return
 	}
 	if len(image) > landedImageBudget {
@@ -10079,8 +10104,9 @@ func (w *Writeback) forgetLanded(path string) {
 	w.landedMu.Lock()
 	if info, ok := w.landed[path]; ok {
 		w.landedBytes -= int64(len(info.image))
+		delete(w.landed, path)
+		w.landedClearEpoch.Add(1)
 	}
-	delete(w.landed, path)
 	w.landedMu.Unlock()
 }
 
@@ -10090,6 +10116,7 @@ func (w *Writeback) clearLanded() {
 	w.landedMu.Lock()
 	w.landed = nil
 	w.landedBytes = 0
+	w.landedClearEpoch.Add(1)
 	w.landedMu.Unlock()
 }
 
@@ -10125,10 +10152,16 @@ func (w *Writeback) landedPathsUnderPrefix(prefix string) map[string]bool {
 // provably an in-window landing.
 func (w *Writeback) forgetLandedPrefix(prefix string) {
 	w.landedMu.Lock()
-	for path := range w.landed {
+	removed := false
+	for path, info := range w.landed {
 		if strings.HasPrefix(path, prefix) {
+			w.landedBytes -= int64(len(info.image))
 			delete(w.landed, path)
+			removed = true
 		}
+	}
+	if removed {
+		w.landedClearEpoch.Add(1)
 	}
 	w.landedMu.Unlock()
 }
@@ -11736,7 +11769,9 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 			h.w.armBypass(h.path, 0, size, "sync-commit")
 		}
 		// A patch reply carries no revision; caches invalidate without a
-		// read-cache seed.
+		// read-cache seed, and open exclusive append handles must fall back
+		// to the remote fence because w.landed has no entry for this landing.
+		h.w.landedClearEpoch.Add(1)
 		h.w.invalidateRev(h.path, 0, size)
 		// This publication SUCCEEDED, so a failure remembered for an earlier
 		// publication of the same name must not keep surfacing: the PATCH

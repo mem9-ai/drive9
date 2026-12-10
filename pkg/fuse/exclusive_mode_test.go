@@ -304,3 +304,234 @@ func TestExclusiveModeSkipsWriteOpenHeadLockAndAppendProbes(t *testing.T) {
 			counts.batchWrite.Load(), counts.puts.Load())
 	}
 }
+
+func TestExclusiveReadCacheTTLZeroPreservesNoExpiry(t *testing.T) {
+	b := testbackend.NewBackend()
+	ts := httptest.NewServer(b)
+	t.Cleanup(ts.Close)
+	cl := client.New(ts.URL, "")
+
+	baseCfg := MountConfig{
+		Server:              ts.URL,
+		MountPoint:          t.TempDir(),
+		CacheDir:            t.TempDir(),
+		Extensions:          []string{"core", "cache"},
+		Exclusive:           true,
+		WriteCacheFreeRatio: -1,
+		DiskReadCacheSize:   0,
+		ExtentCacheSize:     0,
+	}
+
+	// Unset ReadCacheTTL (0) gets the exclusive 1h default.
+	rtDefault, err := buildViewRuntime(baseCfg, cl, "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime default: %v", err)
+	}
+	t.Cleanup(func() { _ = rtDefault.stop(context.Background()) })
+	if got := rtDefault.readCache.TTL(); got != exclusiveCacheTTL {
+		t.Fatalf("exclusive unset ReadCacheTTL = %v, want %v", got, exclusiveCacheTTL)
+	}
+
+	// Explicit --read-cache-ttl=0 sentinel (< 0) must not be overwritten with 1h.
+	noExpiryCfg := baseCfg
+	noExpiryCfg.MountPoint = t.TempDir()
+	noExpiryCfg.CacheDir = t.TempDir()
+	noExpiryCfg.ReadCacheTTL = -time.Nanosecond
+	rtNoExpiry, err := buildViewRuntime(noExpiryCfg, cl, "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime no-expiry: %v", err)
+	}
+	t.Cleanup(func() { _ = rtNoExpiry.stop(context.Background()) })
+	if got := rtNoExpiry.readCache.TTL(); got >= 0 {
+		t.Fatalf("exclusive --read-cache-ttl=0 sentinel overwritten: got %v, want < 0", got)
+	}
+}
+
+func TestExclusiveWritableOpenAfterLocalCommitWaitRefreshesOpenAttr(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.SeedDir("/existing", 0o755)
+	b.Seed("/existing/data.txt", []byte("v1"))
+
+	firstPutEntered := make(chan struct{})
+	releaseFirstPut := make(chan struct{})
+	headWhilePutInFlight := make(chan struct{})
+	var putCount atomic.Int32
+	var putInFlight atomic.Bool
+	var conflicts atomic.Int32
+	var headOnce sync.Once
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/status" && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":           "ok",
+				"max_upload_bytes": 1 << 30,
+				"inline_threshold": 50000,
+				"storage_capabilities": map[string]any{
+					"extent_content_layout_v2": true,
+					"batch_write_mode_v1":      true,
+				},
+			})
+			return
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/fs/existing/data.txt":
+			n := putCount.Add(1)
+			if n == 1 {
+				putInFlight.Store(true)
+				close(firstPutEntered)
+				<-releaseFirstPut
+				putInFlight.Store(false)
+			}
+			rec := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			b.ServeHTTP(rec, r)
+			if rec.status == http.StatusConflict {
+				conflicts.Add(1)
+			}
+			return
+		case r.Method == http.MethodHead && r.URL.Path == "/v1/fs/existing/data.txt":
+			if putInFlight.Load() {
+				headOnce.Do(func() { close(headWhilePutInFlight) })
+			}
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	cfg := MountConfig{
+		Server:              ts.URL,
+		MountPoint:          t.TempDir(),
+		CacheDir:            t.TempDir(),
+		Extensions:          []string{"core", "sse", "writeback", "xattr", "specials", "extent", "renameguard", "cache"},
+		WritePolicy:         "writeback",
+		SyncMode:            "interactive",
+		Exclusive:           true,
+		WriteCacheFreeRatio: -1,
+		DiskReadCacheSize:   0,
+		ExtentCacheSize:     0,
+		DefaultOwner:        &Owner{UID: 1000, GID: 1000},
+	}
+	rt, err := buildViewRuntime(cfg, cl, "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.stop(context.Background()) })
+	f := rt.fs
+
+	// Cache /existing/data.txt at Rev 1 in DirCache + inode table.
+	runReadDirPlus(t, f, 1)
+	dirIno, ok := f.inodes.GetInode("/existing")
+	if !ok {
+		t.Fatal("/existing not mapped")
+	}
+	runReadDirPlus(t, f, dirIno)
+	fileIno, ok := f.inodes.GetInode("/existing/data.txt")
+	if !ok {
+		t.Fatal("/existing/data.txt not mapped")
+	}
+
+	// Handle A overwrites /existing/data.txt and queues its commit via interactive Fsync.
+	var openA gofuse.OpenOut
+	if st := f.Open(nil, &gofuse.OpenIn{
+		InHeader: gofuse.InHeader{NodeId: fileIno, Caller: testCaller()},
+		Flags:    uint32(syscall.O_RDWR | syscall.O_TRUNC),
+	}, &openA); st != gofuse.OK {
+		t.Fatalf("Open A = %v", st)
+	}
+	if _, st := f.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: fileIno, Caller: testCaller()},
+		Fh:       openA.Fh,
+	}, []byte("v2-updated")); st != gofuse.OK {
+		t.Fatalf("Write A = %v", st)
+	}
+	if st := f.Fsync(nil, &gofuse.FsyncIn{
+		InHeader: gofuse.InHeader{NodeId: fileIno, Caller: testCaller()},
+		Fh:       openA.Fh,
+	}); st != gofuse.OK {
+		t.Fatalf("Fsync A = %v", st)
+	}
+	f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: fileIno, Caller: testCaller()}, Fh: openA.Fh})
+
+	// Wait until Handle A's CommitQueue PUT is in flight while inode still has pre-commit Rev 1.
+	select {
+	case <-firstPutEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Handle A's PUT to start")
+	}
+
+	// Start Handle B's writable Open while Handle A's commit is in flight.
+	// FS.Open captures pre-commit OpenAttr(Rev=1) before writeback waits on CommitQueue.
+	type openRes struct {
+		out gofuse.OpenOut
+		st  gofuse.Status
+	}
+	openBCh := make(chan openRes, 1)
+	go func() {
+		var out gofuse.OpenOut
+		st := f.Open(nil, &gofuse.OpenIn{
+			InHeader: gofuse.InHeader{NodeId: fileIno, Caller: testCaller()},
+			Flags:    uint32(syscall.O_RDWR | syscall.O_TRUNC),
+		}, &out)
+		openBCh <- openRes{out: out, st: st}
+	}()
+
+	// Wait for Handle B to enter writeback's CommitQueue wait check, then release Handle A's PUT.
+	select {
+	case <-headWhilePutInFlight:
+	case <-time.After(5 * time.Second):
+		close(releaseFirstPut)
+		t.Fatal("timed out waiting for Handle B to reach writeback commit wait")
+	}
+	close(releaseFirstPut)
+
+	var openB openRes
+	select {
+	case openB = <-openBCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Handle B Open to finish")
+	}
+	if openB.st != gofuse.OK {
+		t.Fatalf("Open B = %v", openB.st)
+	}
+
+	// Handle B writes v3 and commits; because stale pre-commit OpenAttr was dropped after
+	// waitPathCommitCtx, Handle B must stage against Handle A's landed Rev 2 with 0 CAS conflicts.
+	if _, st := f.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: fileIno, Caller: testCaller()},
+		Fh:       openB.out.Fh,
+	}, []byte("v3-from-B!")); st != gofuse.OK {
+		t.Fatalf("Write B = %v", st)
+	}
+	if st := f.Flush(nil, &gofuse.FlushIn{
+		InHeader: gofuse.InHeader{NodeId: fileIno, Caller: testCaller()},
+		Fh:       openB.out.Fh,
+	}); st != gofuse.OK {
+		t.Fatalf("Flush B = %v", st)
+	}
+	f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: fileIno, Caller: testCaller()}, Fh: openB.out.Fh})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if node, ok := b.Node("/existing/data.txt"); ok && string(node.Data) == "v3-from-B!" {
+			break
+		}
+		if time.Now().After(deadline) {
+			node, _ := b.Node("/existing/data.txt")
+			t.Fatalf("timed out waiting for Handle B upload; remote=%q", string(node.Data))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if conflicts.Load() != 0 {
+		t.Fatalf("expected 0 CAS conflicts on Handle B write after local commit wait, got %d", conflicts.Load())
+	}
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
