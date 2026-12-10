@@ -300,6 +300,18 @@ func (rc *ReadCache) Invalidate(path string) {
 	}
 }
 
+// InvalidateStable removes a cached entry for path only when it holds a
+// revision-keyed stable image (revision > 0), preserving revision-0 pending
+// writeback seeds planted by SeedPending.
+func (rc *ReadCache) InvalidateStable(path string) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+
+	if entry, ok := rc.items[path]; ok && entry.revision > 0 {
+		rc.evict(entry)
+	}
+}
+
 // InvalidatePrefix removes all entries whose path starts with prefix.
 // This is useful for directory-level invalidation (e.g. after a rename or
 // delete of an entire subtree).

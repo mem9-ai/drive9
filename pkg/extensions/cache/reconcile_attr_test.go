@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"sync"
 	"syscall"
@@ -397,5 +398,161 @@ func TestSeedCommitBumpsReadPublicationEpoch(t *testing.T) {
 	got, ok := c.mem.Get("/f", 5)
 	if !ok || string(got) != "NEW-COMMITTED" {
 		t.Errorf("c.mem.Get(/f, 5) after stale read publication = (%v, %q), want (true, NEW-COMMITTED)", ok, string(got))
+	}
+}
+
+// TestReconcileObservedAttrPreservesPendingSeed verifies that attribute
+// reconciliation sweeps only revision-keyed stable entries and leaves a
+// revision-0 pending seed (SeedPending) intact in memory.
+func TestReconcileObservedAttrPreservesPendingSeed(t *testing.T) {
+	c, err := New(Options{MaxSize: 1 << 20, MaxFileSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := &gatedHandle{gate: make(chan struct{}), release: make(chan struct{}), data: []byte("STAGED")}
+	close(gh.release)
+	h := &cachingHandle{cache: c, inner: gh, path: "/f", rev: 4, size: 3}
+	c.open.Store(h, struct{}{})
+	defer c.open.Delete(h)
+
+	// Plant a revision-0 pending seed (e.g. staged 6-byte overwrite of a 3-byte file).
+	c.SeedPending("/f", []byte("STAGED"))
+
+	// Writeback overlays size=6 on top of remote rev=4; reconciliation runs.
+	_, err = c.Do(context.Background(), &fs.Op{Kind: fs.OpGetAttr, Path: "/f"}, func(context.Context, *fs.Op) (fs.Result, error) {
+		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Size: 6, Rev: 4}}, nil
+	})
+	if err != nil {
+		t.Fatalf("getattr: %v", err)
+	}
+	got, ok := c.mem.Get("/f", 0)
+	if !ok || string(got) != "STAGED" {
+		t.Errorf("pending seed after reconcileObservedAttr = (%v, %q), want (true, STAGED)", ok, string(got))
+	}
+}
+
+// TestEventLandedDoesNotRollBackHandleWithNewerObservedRev verifies that an
+// EventLanded carrying rev=5 does not roll back an open handle that already
+// observed a newer rev=6 (e.g. a post-commit foreign append).
+func TestEventLandedDoesNotRollBackHandleWithNewerObservedRev(t *testing.T) {
+	bus := fs.NewEventBus()
+	c, err := New(Options{Events: bus, MaxSize: 1 << 20, MaxFileSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := &gatedHandle{gate: make(chan struct{}), release: make(chan struct{}), data: []byte("123456789")}
+	close(gh.release)
+	h := &cachingHandle{cache: c, inner: gh, path: "/f", rev: 6, size: 9, objectID: "obj-1"}
+	c.open.Store(h, struct{}{})
+	defer c.open.Delete(h)
+
+	bus.Emit(fs.Event{Kind: fs.EventLanded, Path: "/f", Rev: 5, Size: 6, HasSize: true})
+
+	h.mu.Lock()
+	gotRev, gotSize := h.rev, h.size
+	h.mu.Unlock()
+	if gotRev != 6 || gotSize != 9 {
+		t.Errorf("handle after older EventLanded = (rev=%d size=%d), want (6, 9)", gotRev, gotSize)
+	}
+}
+
+// TestNonAuthoritativeLookupDoesNotRepinReaderToDifferentResourceID verifies
+// that a stale cached OpLookup row for an older replaced object (objectID="A",
+// rev=4, size=3) cannot repin an open reader already pinned to replacement
+// object B (objectID="B", rev=1, size=6).
+func TestNonAuthoritativeLookupDoesNotRepinReaderToDifferentResourceID(t *testing.T) {
+	c, err := New(Options{MaxSize: 1 << 20, MaxFileSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := &gatedHandle{gate: make(chan struct{}), release: make(chan struct{}), data: []byte("NEWOBJ")}
+	close(gh.release)
+	h := &cachingHandle{cache: c, inner: gh, path: "/f", rev: 1, size: 6, objectID: "obj-B"}
+	c.open.Store(h, struct{}{})
+	defer c.open.Delete(h)
+	c.mem.PutOwned("/f", []byte("NEWOBJ"), 1)
+
+	_, err = c.Do(context.Background(), &fs.Op{Kind: fs.OpLookup, Path: "/f"}, func(context.Context, *fs.Op) (fs.Result, error) {
+		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Size: 3, Rev: 4, ResourceID: "obj-A"}}, nil
+	})
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+
+	h.mu.Lock()
+	gotRev, gotSize, gotObj := h.rev, h.size, h.objectID
+	h.mu.Unlock()
+	if gotRev != 1 || gotSize != 6 || gotObj != "obj-B" {
+		t.Errorf("handle after stale cross-object OpLookup = (rev=%d size=%d obj=%q), want (1, 6, obj-B)", gotRev, gotSize, gotObj)
+	}
+	if _, ok := c.mem.Get("/f", 1); !ok {
+		t.Errorf("stale cross-object OpLookup swept cached image for obj-B")
+	}
+}
+
+// TestRevalidateRevisionAdvancesIdentityGenAgainstParallelStaleHead verifies
+// that when two parallel revalidateRevision HEADs start with the same
+// identityGen and the newer (rev=6, size=6) commits first, identityGen advances
+// so the delayed (rev=5, size=3) HEAD cannot overwrite the newer pin.
+func TestRevalidateRevisionAdvancesIdentityGenAgainstParallelStaleHead(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var callMu sync.Mutex
+	calls := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callMu.Lock()
+		calls++
+		n := calls
+		callMu.Unlock()
+		if n == 1 {
+			close(firstStarted)
+			<-releaseFirst
+			w.Header().Set("X-Dat9-Revision", "5")
+			w.Header().Set("Content-Length", "3")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("X-Dat9-Revision", "6")
+		w.Header().Set("Content-Length", "6")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	cl := client.New(ts.URL, "")
+	c, err := New(Options{MaxSize: 1 << 20, MaxFileSize: 1 << 20, PrefetchClient: cl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := &gatedHandle{gate: make(chan struct{}), release: make(chan struct{}), data: []byte("123456")}
+	close(gh.release)
+	h := &cachingHandle{cache: c, inner: gh, path: "/f", rev: 4, size: 3, revalidate: true}
+	c.open.Store(h, struct{}{})
+	defer c.open.Delete(h)
+
+	firstDone := make(chan bool, 1)
+	go func() {
+		pinned, _ := h.revalidateRevision(context.Background(), "/f")
+		firstDone <- pinned
+	}()
+	<-firstStarted
+
+	// Second HEAD starts with the same initial identityGen and finishes first.
+	pinned2, err := h.revalidateRevision(context.Background(), "/f")
+	if err != nil || !pinned2 {
+		t.Fatalf("second revalidateRevision = (%v, %v), want (true, nil)", pinned2, err)
+	}
+
+	// Now release the delayed first HEAD (rev=5, size=3): it must see the
+	// bumped identityGen and refuse to overwrite (rev=6, size=6).
+	close(releaseFirst)
+	if pinned1 := <-firstDone; pinned1 {
+		t.Errorf("delayed first revalidateRevision returned pinned=true, want false")
+	}
+
+	h.mu.Lock()
+	gotRev, gotSize := h.rev, h.size
+	h.mu.Unlock()
+	if gotRev != 6 || gotSize != 6 {
+		t.Errorf("handle after delayed parallel revalidateRevision = (rev=%d size=%d), want (6, 6)", gotRev, gotSize)
 	}
 }

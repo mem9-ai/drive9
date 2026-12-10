@@ -343,6 +343,12 @@ func (m *InodeToPath) EnsureInodeFromListing(path string, a *fs.Attr, snapshotSe
 			applySize = entry.Size
 		}
 		m.updateEntryLocked(entry, path, a.ResourceID, a.Nlink, isDir, applySize, a.Mtime)
+		if !isDir && (newerVerifiedRev || !sameObj) {
+			// updateEntryLocked refuses to shrink extent-backed inodes against
+			// lagging size=0 rows, so explicitly apply accepted newer-revision
+			// or replaced-object sizes (including remote shrink/zero-truncate).
+			entry.Size = applySize
+		}
 		applyMissingOwnerLocked(entry, a)
 		if a.Rev > 0 {
 			entry.Revision = a.Rev
@@ -442,6 +448,12 @@ func (m *InodeToPath) ApplyObservedOpenStat(ino uint64, a *fs.Attr, beforeSeq ui
 	}
 
 	m.updateEntryLocked(entry, entry.Path, a.ResourceID, a.Nlink, isDir, a.Size, a.Mtime)
+	if !isDir {
+		// This observation already passed staleness checks; apply its exact
+		// size even when shrinking an extent-backed inode so OpenAttr pairs
+		// the accepted revision with its matching size.
+		entry.Size = a.Size
+	}
 	if a.Rev > 0 {
 		entry.Revision = a.Rev
 	}

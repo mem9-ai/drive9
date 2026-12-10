@@ -106,6 +106,14 @@ func newDefaultStackTestRuntime(t *testing.T, b *testbackend.Backend, batchWindo
 			counts.heads.Add(1)
 		case r.Method == http.MethodGet && r.URL.Query().Has("list"):
 			counts.lists.Add(1)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+			return
 		case r.Method == http.MethodGet && r.URL.Path != "/v1/events":
 			counts.gets.Add(1)
 		case r.Method == http.MethodPost && r.URL.Query().Has("create"):
@@ -122,7 +130,7 @@ func newDefaultStackTestRuntime(t *testing.T, b *testbackend.Backend, batchWindo
 		Server:                 ts.URL,
 		MountPoint:             t.TempDir(),
 		CacheDir:               t.TempDir(),
-		Extensions:             []string{"core", "writeback", "xattr", "specials", "extent", "renameguard", "cache"},
+		Extensions:             []string{"core", "writeback", "xattr", "specials", "extent", "renameguard", "cache", "sse"},
 		WritePolicy:            "writeback",
 		SyncMode:               "strict",
 		ReadDirPrefetch:        true,
@@ -532,7 +540,7 @@ func TestNonExclusiveCreateInSessionDirUsesPendingNewAndBatchWrite(t *testing.T)
 		Server:                 ts.URL,
 		MountPoint:             t.TempDir(),
 		CacheDir:               t.TempDir(),
-		Extensions:             []string{"core", "writeback", "xattr", "specials", "extent", "renameguard", "cache"},
+		Extensions:             []string{"core", "writeback", "xattr", "specials", "extent", "renameguard", "cache", "sse"},
 		WritePolicy:            "writeback",
 		SyncMode:               "strict",
 		WriteCacheFreeRatio:    -1,
@@ -1001,4 +1009,155 @@ func TestFallbackOpenGetAttrRejectsStaleSizeAfterConcurrentLanding(t *testing.T)
 		t.Errorf("inode after fallback Open = (ok=%v rev=%d size=%d hasMode=%v), want (true, 5, 6, true)",
 			ok, entry.Revision, entry.Size, entry.HasMode)
 	}
+}
+
+// TestClassicCacheDisabledWithoutForeignInvalidationCoverage verifies that
+// mounts without foreign-change invalidation coverage (no sse extension and
+// no pinned layer view) do not enable classic-layout open-skips, so opens
+// continue probing the server instead of trusting stale classic entries.
+func TestClassicCacheDisabledWithoutForeignInvalidationCoverage(t *testing.T) {
+	b := testbackend.NewBackend()
+	payload := bytes.Repeat([]byte("N"), 64*1024)
+	b.Seed("/no-sse.bin", payload)
+	var heads atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/status" && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":           "ok",
+				"max_upload_bytes": 1 << 30,
+				"inline_threshold": 50000,
+				"storage_capabilities": map[string]any{
+					"extent_content_layout_v2": true,
+				},
+			})
+			return
+		case r.Method == http.MethodHead && r.URL.Path == "/v1/fs/no-sse.bin":
+			heads.Add(1)
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	rt, err := buildViewRuntime(MountConfig{
+		Server:              ts.URL,
+		MountPoint:          t.TempDir(),
+		CacheDir:            t.TempDir(),
+		Extensions:          []string{"core", "writeback", "extent", "cache"},
+		WritePolicy:         "writeback",
+		SyncMode:            "strict",
+		WriteCacheFreeRatio: -1,
+		DiskReadCacheSize:   0,
+		ExtentCacheSize:     0,
+		DefaultOwner:        &Owner{UID: 1000, GID: 1000},
+	}, cl, "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.stop(context.Background()) })
+	f := rt.fs
+
+	var lout gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: testCaller()}, "no-sse.bin", &lout); st != gofuse.OK {
+		t.Fatalf("Lookup = %v", st)
+	}
+	heads.Store(0)
+	openReadRelease(t, f, lout.NodeId, payload)
+	if got := heads.Load(); got == 0 {
+		t.Errorf("first Open without SSE skipped remote HEAD probe (HEADs=%d)", got)
+	}
+	heads.Store(0)
+	openReadRelease(t, f, lout.NodeId, payload)
+	if got := heads.Load(); got == 0 {
+		t.Errorf("second Open without SSE skipped remote HEAD probe (HEADs=%d)", got)
+	}
+}
+
+// TestExtentInodeAcceptedShrinkInFallbackOpenAndPostInvalidationListing
+// verifies that authoritative shrinking observations (both FS.Open's fallback
+// OpGetAttr and post-invalidation EnsureInodeFromListing zero-length truncates)
+// update size atomically with revision on extent-backed inodes (ExtentIno != 0)
+// as well as classic inodes.
+func TestExtentInodeAcceptedShrinkInFallbackOpenAndPostInvalidationListing(t *testing.T) {
+	t.Run("fallback-open-shrink-extent-inode", func(t *testing.T) {
+		var seenOpenAttr *fs.Attr
+		probe := &openFallbackProbeHandler{
+			onGetAttr: func(_ context.Context, _ *fs.Op) (fs.Result, error) {
+				return fs.Result{Attr: &fs.Attr{
+					Kind:      fs.KindFile,
+					Mode:      0o644,
+					Size:      3,
+					Rev:       5,
+					ExtentIno: 42,
+				}}, nil
+			},
+			onCreate: func(_ context.Context, op *fs.Op) (fs.Result, error) {
+				if op.OpenAttr != nil {
+					cp := *op.OpenAttr
+					seenOpenAttr = &cp
+				}
+				return fs.Result{Handle: noopProbeHandle{}}, nil
+			},
+		}
+		f, err := New(Options{
+			Extensions:         []fs.Handler{probe},
+			Events:             fs.NewEventBus(),
+			DefaultPermissions: false,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		// Clean, mode-less extent inode at (rev=4, size=6, ExtentIno=42).
+		ino := f.inodes.EnsureInode("/ext.bin", false, 6, time.Now())
+		f.inodes.UpdateRevision(ino, 4)
+		f.inodes.SetExtentIno(ino, 42)
+
+		var out gofuse.OpenOut
+		if st := f.Open(nil, &gofuse.OpenIn{
+			InHeader: gofuse.InHeader{NodeId: ino, Caller: testCaller()},
+			Flags:    uint32(syscall.O_RDONLY),
+		}, &out); st != gofuse.OK {
+			t.Fatalf("Open = %v", st)
+		}
+		defer f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: ino, Caller: testCaller()}, Fh: out.Fh})
+
+		if seenOpenAttr == nil || seenOpenAttr.Rev != 5 || seenOpenAttr.Size != 3 {
+			t.Errorf("OpenAttr for shrunk extent inode = %+v, want (Rev=5, Size=3)", seenOpenAttr)
+		}
+		if entry, ok := f.inodes.GetEntry(ino); !ok || entry.Revision != 5 || entry.Size != 3 {
+			t.Errorf("extent inode after fallback Open shrink = (ok=%v rev=%d size=%d), want (true, 5, 3)",
+				ok, entry.Revision, entry.Size)
+		}
+	})
+
+	t.Run("post-invalidation-zero-truncate-extent-inode", func(t *testing.T) {
+		inodes := NewInodeToPath()
+		ino, size, rev, _, _ := inodes.EnsureInodeFromListing("/ext-trunc.bin", &fs.Attr{
+			Kind: fs.KindFile, Size: 6, Rev: 4, Mode: 0o644, ExtentIno: 42,
+		}, inodes.CurrentMetaSeq())
+		if ino == 0 || size != 6 || rev != 4 {
+			t.Fatalf("initial extent inode = (ino=%d size=%d rev=%d), want (nonzero, 6, 4)", ino, size, rev)
+		}
+
+		// Lagging same-rev size=0 listing must still preserve live extent size=6.
+		_, lagSize, lagRev, _, _ := inodes.EnsureInodeFromListing("/ext-trunc.bin", &fs.Attr{
+			Kind: fs.KindFile, Size: 0, Rev: 4, Mode: 0o644, ExtentIno: 42,
+		}, inodes.CurrentMetaSeq())
+		if lagSize != 6 || lagRev != 4 {
+			t.Errorf("lagging same-rev extent listing = (size=%d rev=%d), want (6, 4)", lagSize, lagRev)
+		}
+
+		// After InvalidateRevision, a fresh post-invalidation (rev=5, size=0)
+		// listing must adopt size=0 and rev=5 on the extent inode too.
+		inodes.InvalidateRevision(ino)
+		_, truncSize, truncRev, _, _ := inodes.EnsureInodeFromListing("/ext-trunc.bin", &fs.Attr{
+			Kind: fs.KindFile, Size: 0, Rev: 5, Mode: 0o644, ExtentIno: 42,
+		}, inodes.CurrentMetaSeq())
+		if truncSize != 0 || truncRev != 5 {
+			t.Errorf("post-invalidation zero-truncate extent listing = (size=%d rev=%d), want (0, 5)", truncSize, truncRev)
+		}
+	})
 }

@@ -189,6 +189,11 @@ func (c *classicLayoutCache) onLanded(path string, rev int64) {
 	defer c.mu.Unlock()
 	if entry, ok := c.items[path]; ok && entry.fromLanded && rev > 0 && entry.rev == rev {
 		entry.fromLanded = false
+		// Advance the path fence without evicting the freshly landed entry so
+		// a delayed pre-landing HEAD for an older revision cannot overwrite it.
+		seq := c.nextSeq.Load() + 1
+		c.bucketSeq[classicPathBucket(path)] = seq
+		c.nextSeq.Store(seq)
 		return
 	}
 	c.forgetLocked(path, false)

@@ -39,6 +39,10 @@ type Options struct {
 	Events *fs.EventBus
 	// WriteSync enforces remote publication before Write returns (--durability write-sync).
 	WriteSync bool
+	// DisableClassicCache turns off the classic-layout open-skip cache (for
+	// mounts without foreign-change invalidation coverage such as SSE or a
+	// pinned layer / exclusive single-mount contract).
+	DisableClassicCache bool
 }
 
 // Handler routes extent files onto the engine plane.
@@ -65,7 +69,7 @@ type Handler struct {
 // New builds the engine-plane handler.
 func New(opts Options) *Handler {
 	var classic *classicLayoutCache
-	if opts.Events != nil {
+	if opts.Events != nil && !opts.DisableClassicCache {
 		// Only cache observed classic layout when an EventBus fences local
 		// mutations, SSE invalidations, and stream disconnects.
 		classic = newClassicLayoutCache(maxKnownClassicEntries)

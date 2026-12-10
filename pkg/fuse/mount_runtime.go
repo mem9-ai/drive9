@@ -311,6 +311,10 @@ func buildViewRuntime(
 		built["localize"] = localizeExt
 	}
 
+	// Classic-layout open skips require foreign-change invalidation coverage
+	// (SSE stream) or an isolated layer view so a foreign classic->extent
+	// replacement cannot stay hidden behind a cached classic entry.
+	classicCacheEnabled := wantExt["sse"] || binding.LayerID != ""
 	var extentPlane *extent.Handler
 	if wantExt["extent"] {
 		var engine *extent.Engine
@@ -336,11 +340,12 @@ func buildViewRuntime(
 			}
 		}
 		extentPlane = extent.New(extent.Options{
-			Engine:    engine,
-			Threshold: 1,
-			Patterns:  localCfg.ExtentPaths,
-			Events:    bus,
-			WriteSync: localCfg.WritePolicy == string(WritePolicyWriteSync),
+			Engine:              engine,
+			Threshold:           1,
+			Patterns:            localCfg.ExtentPaths,
+			Events:              bus,
+			WriteSync:           localCfg.WritePolicy == string(WritePolicyWriteSync),
+			DisableClassicCache: !classicCacheEnabled,
 		})
 		built["extent"] = extentPlane
 		if syncMode != "strict" {
@@ -426,7 +431,7 @@ func buildViewRuntime(
 		wb.SetPendingSeeder(readCache.SeedPending)
 		wb.SetBaseReader(func(path string) ([]byte, bool) { return readCache.ReadCached(path, 0) })
 	}
-	if extentPlane != nil {
+	if extentPlane != nil && classicCacheEnabled {
 		if coreExt != nil {
 			coreExt.SetStatObserver(extentPlane.ClassicEpoch, extentPlane.ObserveRemoteStat)
 		}

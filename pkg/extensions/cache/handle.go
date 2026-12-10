@@ -411,7 +411,7 @@ func (h *cachingHandle) revalidateRevision(ctx context.Context, path string) (pi
 		// The pinning pair is (revision, object): a replacement that inherited
 		// the old revision (a per-file counter restarting at 1) still describes
 		// a different object, and every tier keyed below must see the change.
-		moved := st.Revision <= 0 || st.Revision != h.rev ||
+		moved := st.Revision <= 0 || st.Revision != h.rev || st.Size != h.size ||
 			(st.ResourceID != "" && h.objectID != "" && st.ResourceID != h.objectID)
 		if moved && h.prefetch != nil {
 			h.prefetch.invalidateWithSize(st.Size)
@@ -424,6 +424,7 @@ func (h *cachingHandle) revalidateRevision(ctx context.Context, path string) (pi
 		}
 		h.revalidate = false
 		if moved {
+			h.identityGen++
 			c.epoch.Add(1)
 			c.supersedeReconcileLocked(aliases, false, nil, path)
 			c.mem.Invalidate(path)

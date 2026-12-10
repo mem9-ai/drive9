@@ -282,20 +282,24 @@ func TestTransient503LeavesExtentClassicUnconfirmed(t *testing.T) {
 }
 
 func TestMarkClassicLandedAtFencedAgainstInterveningInvalidation(t *testing.T) {
-	b := testbackend.NewBackend()
-	b.Seed("/a.txt", []byte("hello"))
-	var heads atomic.Int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead && r.URL.Path == "/v1/fs/a.txt" {
-			heads.Add(1)
-		}
-		b.ServeHTTP(w, r)
-	}))
-	defer ts.Close()
+	newHarness := func(t *testing.T) (*Handler, *fs.EventBus, *atomic.Int32) {
+		t.Helper()
+		b := testbackend.NewBackend()
+		b.Seed("/a.txt", []byte("hello"))
+		var heads atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead && r.URL.Path == "/v1/fs/a.txt" {
+				heads.Add(1)
+			}
+			b.ServeHTTP(w, r)
+		}))
+		t.Cleanup(ts.Close)
 
-	bus := fs.NewEventBus()
-	eng := NewEngine(EngineConfig{Client: client.New(ts.URL, ""), RemoteRoot: "/"})
-	h := New(Options{Engine: eng, Threshold: 1, Events: bus})
+		bus := fs.NewEventBus()
+		eng := NewEngine(EngineConfig{Client: client.New(ts.URL, ""), RemoteRoot: "/"})
+		h := New(Options{Engine: eng, Threshold: 1, Events: bus})
+		return h, bus, &heads
+	}
 	passNext := func(context.Context, *fs.Op) (fs.Result, error) { return fs.Result{}, nil }
 	openOp := func(rev int64) *fs.Op {
 		return &fs.Op{
@@ -307,35 +311,46 @@ func TestMarkClassicLandedAtFencedAgainstInterveningInvalidation(t *testing.T) {
 		}
 	}
 
-	// 1. Happy path: MarkClassicLandedAt followed immediately by its matching
-	// EventLanded preserves the classic entry so the next writable open skips HEAD.
-	epoch := h.ClassicEpoch()
-	h.MarkClassicLandedAt("/a.txt", 2, "", epoch)
-	bus.Emit(fs.Event{Kind: fs.EventLanded, Path: "/a.txt", Rev: 2, Size: 5, HasSize: true})
-	if !h.classic.matches("/a.txt", 2, "") {
-		t.Fatal("fresh classic landing was not preserved across matching EventLanded")
-	}
-	if _, err := h.Do(context.Background(), openOp(2), passNext); err != nil {
-		t.Fatalf("warm writable open after classic landing: %v", err)
-	}
-	if got := heads.Load(); got != 0 {
-		t.Errorf("warm writable open HEADs = %d, want 0", got)
-	}
+	t.Run("fresh-landing-preserved-and-fences-delayed-head", func(t *testing.T) {
+		h, bus, heads := newHarness(t)
+		preLandHeadEpoch := h.ClassicEpoch()
+		uploadEpoch := h.ClassicEpoch()
 
-	// 2. Intervening EventInvalidated (e.g. foreign extent replacement arriving
-	// between upload completion and delayed OnSuccess) must reject the delayed
-	// MarkClassicLandedAt so the next writable open probes the server.
-	staleEpoch := h.ClassicEpoch()
-	bus.Emit(fs.Event{Kind: fs.EventInvalidated, Path: "/a.txt"})
-	h.MarkClassicLandedAt("/a.txt", 3, "", staleEpoch)
-	bus.Emit(fs.Event{Kind: fs.EventLanded, Path: "/a.txt", Rev: 3, Size: 5, HasSize: true})
-	if h.classic.matches("/a.txt", 3, "") {
-		t.Fatal("delayed classic landing after EventInvalidated was admitted into classic cache")
-	}
-	if _, err := h.Do(context.Background(), openOp(3), passNext); err != nil {
-		t.Fatalf("writable open after fenced delayed landing: %v", err)
-	}
-	if got := heads.Load(); got != 1 {
-		t.Errorf("writable open after fenced delayed landing HEADs = %d, want 1", got)
-	}
+		h.MarkClassicLandedAt("/a.txt", 2, "", uploadEpoch)
+		bus.Emit(fs.Event{Kind: fs.EventLanded, Path: "/a.txt", Rev: 2, Size: 5, HasSize: true})
+		if !h.classic.matches("/a.txt", 2, "") {
+			t.Errorf("fresh classic landing was not preserved across matching EventLanded")
+		}
+
+		// A delayed pre-landing HEAD observing rev=1 must be rejected by the
+		// path fence advanced when EventLanded preserved rev=2.
+		h.MarkClassicAt("/a.txt", 1, "", preLandHeadEpoch)
+		if !h.classic.matches("/a.txt", 2, "") {
+			t.Errorf("delayed pre-landing HEAD overwrote preserved rev=2 classic entry")
+		}
+
+		if _, err := h.Do(context.Background(), openOp(2), passNext); err != nil {
+			t.Fatalf("warm writable open after classic landing: %v", err)
+		}
+		if got := heads.Load(); got != 0 {
+			t.Errorf("warm writable open HEADs = %d, want 0", got)
+		}
+	})
+
+	t.Run("intervening-invalidation-rejects-delayed-landing", func(t *testing.T) {
+		h, bus, heads := newHarness(t)
+		staleEpoch := h.ClassicEpoch()
+		bus.Emit(fs.Event{Kind: fs.EventInvalidated, Path: "/a.txt"})
+		h.MarkClassicLandedAt("/a.txt", 3, "", staleEpoch)
+		bus.Emit(fs.Event{Kind: fs.EventLanded, Path: "/a.txt", Rev: 3, Size: 5, HasSize: true})
+		if h.classic.matches("/a.txt", 3, "") {
+			t.Errorf("delayed classic landing after EventInvalidated was admitted into classic cache")
+		}
+		if _, err := h.Do(context.Background(), openOp(3), passNext); err != nil {
+			t.Fatalf("writable open after fenced delayed landing: %v", err)
+		}
+		if got := heads.Load(); got != 1 {
+			t.Errorf("writable open after fenced delayed landing HEADs = %d, want 1", got)
+		}
+	})
 }

@@ -273,7 +273,10 @@ func (c *Cache) reconcileObservedAttr(path string, attr *fs.Attr, authoritative 
 			return false
 		}
 		if attr.ResourceID != "" && h.objectID != "" && attr.ResourceID != h.objectID {
-			return true
+			// Only an authoritative stat (GetAttr) may repin a reader to a
+			// different resource identity; a stale cached listing row from
+			// OpLookup must not revert a reader back to an older replaced object.
+			return authoritative
 		}
 		if attr.Rev > h.rev {
 			return true
@@ -333,7 +336,7 @@ func (c *Cache) reconcileObservedAttr(path string, attr *fs.Attr, authoritative 
 		c.supersedeReconcileLocked(aliases, false, req, path)
 		var d []detachedDiskReadCacheEntry
 		for alias := range aliases {
-			c.mem.Invalidate(alias)
+			c.mem.InvalidateStable(alias)
 			d = append(d, c.invalidateDiskPath(alias)...)
 		}
 		c.open.Range(func(key, _ any) bool {
@@ -485,6 +488,7 @@ func New(opts Options) (*Cache, error) {
 			// A hardlink alias names the same object: the landing replaces
 			// the image its readers hold under their open-time revision too.
 			aliases := c.aliasSet(e.Path)
+			prefix := strings.TrimSuffix(e.Path, "/") + "/"
 			c.fencedSweep(func() []detachedDiskReadCacheEntry {
 				c.supersedeReconcileLocked(aliases, true, nil, e.Path)
 				var detached []detachedDiskReadCacheEntry
@@ -497,43 +501,49 @@ func New(opts Options) (*Cache, error) {
 					}
 					detached = append(detached, c.invalidateDiskPath(alias)...)
 				}
-				return detached
-			})
-			prefix := strings.TrimSuffix(e.Path, "/") + "/"
-			c.open.Range(func(key, _ any) bool {
-				h, ok := key.(*cachingHandle)
-				if !ok {
-					return true
-				}
-				p := h.identity()
-				if _, aliased := aliases[p]; !aliased && p != e.Path && !strings.HasPrefix(p, prefix) {
-					return true
-				}
-				h.mu.Lock()
-				if h.prefetch != nil {
-					// The prefetcher clips its last block to ITS file size:
-					// left at the open-time length, a reader crossing the
-					// old EOF after the file grew got a short block that
-					// Get took for EOF. Move it onto the landed size too.
-					if e.HasSize {
-						h.prefetch.invalidateWithSize(e.Size)
-					} else {
-						h.prefetch.Invalidate()
+				c.open.Range(func(key, _ any) bool {
+					h, ok := key.(*cachingHandle)
+					if !ok {
+						return true
 					}
-				}
-				if e.Rev > 0 {
-					h.rev = e.Rev
-				}
-				if e.HasSize {
-					// Adopt the LANDED size: a reader that kept its
-					// open-time size answered EOF past the old end after
-					// the file grew (a disk range key clips against it).
-					h.size = e.Size
-				}
-				h.grown = false
-				h.identityGen++
-				h.mu.Unlock()
-				return true
+					p := h.identity()
+					if _, aliased := aliases[p]; !aliased && p != e.Path && !strings.HasPrefix(p, prefix) {
+						return true
+					}
+					h.mu.Lock()
+					if e.Rev > 0 && h.rev > e.Rev && !h.grown {
+						// A fresher observation already moved this handle past
+						// e.Rev; keep its newer pinned revision/size rather than
+						// rolling back to an older landing.
+						h.mu.Unlock()
+						return true
+					}
+					if h.prefetch != nil {
+						// The prefetcher clips its last block to ITS file size:
+						// left at the open-time length, a reader crossing the
+						// old EOF after the file grew got a short block that
+						// Get took for EOF. Move it onto the landed size too.
+						if e.HasSize {
+							h.prefetch.invalidateWithSize(e.Size)
+						} else {
+							h.prefetch.Invalidate()
+						}
+					}
+					if e.Rev > 0 {
+						h.rev = e.Rev
+					}
+					if e.HasSize {
+						// Adopt the LANDED size: a reader that kept its
+						// open-time size answered EOF past the old end after
+						// the file grew (a disk range key clips against it).
+						h.size = e.Size
+					}
+					h.grown = false
+					h.identityGen++
+					h.mu.Unlock()
+					return true
+				})
+				return detached
 			})
 		})
 	}
