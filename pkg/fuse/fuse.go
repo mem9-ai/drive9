@@ -489,6 +489,14 @@ func (f *FS) onRemovedPath(e fs.Event) {
 	if e.Path == "" {
 		return
 	}
+	if e.Kind == fs.EventInvalidated {
+		if ino, ok := f.inodes.GetInode(e.Path); ok {
+			// Clear the cached revision so a read-only Open racing before the
+			// kernel's follow-up Lookup/GetAttr cannot reuse a stale (rev, size)
+			// pair across a remote change or rename replacement.
+			f.inodes.UpdateRevision(ino, 0)
+		}
+	}
 	if f.Ctx.DirCache != nil {
 		f.Ctx.DirCache.Invalidate(parentDirOf(e.Path))
 		f.Ctx.DirCache.InvalidatePrefix(e.Path)
@@ -2916,6 +2924,9 @@ func (f *FS) checkAncestorSearch(ctx context.Context, path string, caller fs.Cal
 			if res.Attr == nil {
 				return gofuse.EIO
 			}
+			if ino, iok := f.inodes.GetInode(dir); iok {
+				f.persistObservedAttr(ino, res.Attr, false)
+			}
 			if res.Attr.HasUID || res.Attr.HasGID {
 				if res.Attr.HasUID && !uidSet {
 					uid = res.Attr.Uid
@@ -3132,6 +3143,8 @@ func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 				// A successful stat is authoritative — including a real
 				// chmod(000) answer of zero (requiring nonzero would skip
 				// the gate for exactly the mode it exists to enforce).
+				f.inodes.UpdateSize(input.NodeId, st.Attr.Size)
+				f.persistObservedAttr(input.NodeId, st.Attr, false)
 				mode, modeKnown = st.Attr.Mode&0o777, true
 				hasUID, hasGID := ownerPresence(st.Attr)
 				if hasUID {
@@ -3139,9 +3152,6 @@ func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 				}
 				if hasGID {
 					ownerGid = st.Attr.Gid
-				}
-				if hasUID || hasGID {
-					f.inodes.UpdateOwner(input.NodeId, ownerUid, ownerGid, hasUID, hasGID)
 				}
 			}
 		}
@@ -3854,6 +3864,7 @@ func (f *FS) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.D
 			// the alias/kernel caches split.
 			e.Ino = f.inodes.EnsureInodeWithIdentity(childPathOf(dirPath, e.Name), e.Attr.ResourceID, e.Attr.Nlink, e.Attr.IsDir(), e.Attr.Size, e.Attr.Mtime)
 			f.syncEntrySize(e.Ino, e)
+			f.persistObservedAttr(e.Ino, &e.Attr, true)
 		}
 		if !out.AddDirEntry(gofuse.DirEntry{Name: e.Name, Ino: e.Ino, Mode: modeBitsOf(e.Attr), Off: uint64(i + len(dots) + 1)}) {
 			break
@@ -3872,6 +3883,61 @@ func (f *FS) syncEntrySize(ino uint64, e *fs.Entry) {
 	if entry, ok := f.inodes.GetEntry(ino); ok && e.Attr.Size == 0 && entry.Size > 0 {
 		e.Attr.Size = entry.Size
 	}
+}
+
+// persistObservedAttr records mode, revision, extent inode, and any missing
+// ownership from an observed listing or stat onto an existing inode entry so
+// subsequent Open and ancestor-search checks do not re-stat an already-known
+// inode. When conservativeRev is true (directory listings that can lag a local
+// commit), a lower revision does not rewind a newer recorded revision.
+func (f *FS) persistObservedAttr(ino uint64, a *fs.Attr, conservativeRev bool) {
+	if ino == 0 || a == nil {
+		return
+	}
+	entry, hasEntry := f.inodes.GetEntry(ino)
+	hasUID, hasGID := ownerPresence(a)
+	if hasUID || hasGID {
+		setUID := hasUID && (!hasEntry || !entry.HasUID)
+		setGID := hasGID && (!hasEntry || !entry.HasGID)
+		if setUID || setGID {
+			f.inodes.UpdateOwner(ino, a.Uid, a.Gid, setUID, setGID)
+		}
+	}
+	if a.Rev > 0 && (!conservativeRev || !hasEntry || entry.Revision == 0 || a.Rev >= entry.Revision) {
+		f.inodes.UpdateRevision(ino, a.Rev)
+	}
+	if a.ExtentIno != 0 {
+		f.inodes.SetExtentIno(ino, a.ExtentIno)
+	}
+	mode := a.Mode
+	if mode&syscall.S_IFMT == 0 || mode&syscall.S_IFMT == syscall.S_IFREG {
+		if a.Kind == fs.KindSymlink {
+			mode = syscall.S_IFLNK | mode&0o777
+		}
+	}
+	if mode&syscall.S_IFMT == 0 {
+		if hasEntry && entry.HasMode && entry.Mode&syscall.S_IFMT != 0 {
+			mode |= entry.Mode & syscall.S_IFMT
+		} else if a.IsDir() {
+			mode |= syscall.S_IFDIR
+		} else if a.Kind == fs.KindSymlink {
+			mode |= syscall.S_IFLNK
+		} else {
+			mode |= syscall.S_IFREG
+		}
+	} else if mode&syscall.S_IFMT == syscall.S_IFREG && hasEntry && entry.HasMode {
+		switch entry.Mode & syscall.S_IFMT {
+		case syscall.S_IFLNK, syscall.S_IFIFO, syscall.S_IFCHR,
+			syscall.S_IFBLK, syscall.S_IFSOCK, syscall.S_IFDIR:
+			mode = entry.Mode&syscall.S_IFMT | mode&0o777
+		}
+	}
+	// Preserve mount-local SUID/SGID/sticky bits when the server's 0o777
+	// permission bits still match the recorded entry.
+	if hasEntry && entry.HasMode && entry.Mode&0o7000 != 0 && mode&0o7000 == 0 && entry.Mode&0o777 == mode&0o777 {
+		mode |= entry.Mode & 0o7000
+	}
+	f.inodes.UpdateMode(ino, mode)
 }
 
 func (f *FS) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.DirEntryList) gofuse.Status {
@@ -3944,11 +4010,13 @@ func (f *FS) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofu
 		if e.Ino == 0 {
 			e.Ino = f.inodes.EnsureInodeWithIdentity(childP, e.Attr.ResourceID, e.Attr.Nlink, e.Attr.IsDir(), e.Attr.Size, e.Attr.Mtime)
 			f.syncEntrySize(e.Ino, e)
+			f.persistObservedAttr(e.Ino, &e.Attr, true)
 		} else if _, live := f.inodes.GetEntry(e.Ino); !live {
 			// The pinned mapping was forgotten mid-enumeration: re-resolve
 			// so this and later pages hand the kernel a live nodeid.
 			e.Ino = f.inodes.EnsureInodeWithIdentity(childP, e.Attr.ResourceID, e.Attr.Nlink, e.Attr.IsDir(), e.Attr.Size, e.Attr.Mtime)
 			f.syncEntrySize(e.Ino, e)
+			f.persistObservedAttr(e.Ino, &e.Attr, true)
 		}
 		ino := e.Ino
 		eo := out.AddDirLookupEntry(gofuse.DirEntry{Name: e.Name, Ino: ino, Mode: modeBitsOf(e.Attr), Off: uint64(i + len(dots) + 1)})

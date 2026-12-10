@@ -48,6 +48,7 @@ type Handler struct {
 	mu        sync.Mutex
 	handles   map[string][]*engineHandle
 	pathLocks sync.Map // mount-local path -> *sync.Mutex
+	classic   *classicLayoutCache
 
 	// patterns (compiled once from opts.Patterns) — explicit
 	// --extent /[extent] routing for fresh creates.
@@ -63,7 +64,17 @@ type Handler struct {
 
 // New builds the engine-plane handler.
 func New(opts Options) *Handler {
-	h := &Handler{opts: opts, handles: make(map[string][]*engineHandle)}
+	var classic *classicLayoutCache
+	if opts.Events != nil {
+		// Only cache observed classic layout when an EventBus fences local
+		// mutations, SSE invalidations, and stream disconnects.
+		classic = newClassicLayoutCache(maxKnownClassicEntries)
+	}
+	h := &Handler{
+		opts:    opts,
+		handles: make(map[string][]*engineHandle),
+		classic: classic,
+	}
 	if opts.Engine != nil && opts.Engine.Bridge != nil {
 		opts.Engine.Bridge.onRetireClosed = func(localPath string, ino meta.Ino) bool {
 			unlock := h.lockPaths(localPath)
@@ -93,13 +104,30 @@ func New(opts Options) *Handler {
 		// and only forgets the (now unmapped) old path.
 		opts.Events.On(fs.EventWrite, func(ev fs.Event) {
 			if ev.Path != "" && ev.RenamedTo != "" {
+				h.classic.forgetPrefix(ev.Path)
+				h.classic.forgetPrefix(ev.RenamedTo)
 				h.retarget(ev.Path, ev.RenamedTo)
+				return
+			}
+			if ev.Path != "" {
+				h.classic.forget(ev.Path)
+			}
+		})
+		opts.Events.On(fs.EventStaged, func(ev fs.Event) {
+			if ev.Path != "" {
+				h.classic.forget(ev.Path)
+			}
+		})
+		opts.Events.On(fs.EventLanded, func(ev fs.Event) {
+			if ev.Path != "" {
+				h.classic.forget(ev.Path)
 			}
 		})
 		opts.Events.On(fs.EventDelete, func(ev fs.Event) {
 			if ev.Path == "" || ev.RenamedTo != "" {
 				return
 			}
+			h.classic.forgetPrefix(ev.Path)
 			h.mu.Lock()
 			_, open := h.handles[ev.Path]
 			h.mu.Unlock()
@@ -111,12 +139,22 @@ func New(opts Options) *Handler {
 			if ev.Path == "" {
 				return
 			}
+			h.classic.forgetPrefix(ev.Path)
 			h.mu.Lock()
 			_, open := h.handles[ev.Path]
 			h.mu.Unlock()
 			if !open && h.opts.Engine != nil && h.opts.Engine.Bridge != nil {
 				h.opts.Engine.Bridge.ForgetInvalidatedPath(ev.Path)
 			}
+		})
+		opts.Events.On(fs.EventCheckout, func(fs.Event) {
+			h.classic.clear()
+		})
+		opts.Events.On(fs.EventUnverified, func(fs.Event) {
+			h.classic.setUnverified(true)
+		})
+		opts.Events.On(fs.EventVerified, func(fs.Event) {
+			h.classic.setUnverified(false)
 		})
 	}
 	return h
@@ -691,16 +729,24 @@ func (h *Handler) tryClaimOpen(ctx context.Context, op *fs.Op) (fs.Result, *fs.O
 	defer h.lockPaths(op.Path)()
 	claimsFresh := op.Flags&uint32(syscall.O_CREAT) != 0 &&
 		(h.opts.Threshold == 0 || h.claimsPattern(op.Path))
-	// Bulk extraction of ordinary non-matching files (unzip, tar, cp) passes
-	// O_CREAT|O_TRUNC without O_EXCL and stays on the classic plane, so this
-	// plane skips its remote StatLocal there. Whenever this plane WOULD claim a
-	// fresh create on the engine (full extent mode or an explicit/profile
-	// pattern such as SQLite), or on non-truncating / O_EXCL creates, we must
-	// probe remote state first so an occupant created behind a cached negative
-	// lookup keeps its true layout and CAS identity.
+	// Bulk extraction and recursive copy of ordinary non-matching files
+	// (unzip, tar, cp -r) pass O_CREAT|O_TRUNC or O_CREAT|O_EXCL and stay on
+	// the classic plane, so this plane skips its remote StatLocal there (still
+	// checking Bridge.LocalResolve for still-local engine files). Existing
+	// non-creating opens whose exact (rev, resourceID) was already verified as
+	// classic also skip StatLocal. Whenever this plane WOULD claim a fresh
+	// create on the engine (full extent mode or an explicit/profile pattern
+	// such as SQLite), or on non-truncating non-exclusive creates, we probe
+	// remote state first so an occupant keeps its true layout and CAS identity.
 	skipRemoteStat := op.KernelCreate() && op.Flags&uint32(syscall.O_CREAT) != 0 &&
-		op.Flags&uint32(syscall.O_EXCL) == 0 && op.Flags&uint32(syscall.O_TRUNC) != 0 &&
+		(op.Flags&uint32(syscall.O_EXCL) != 0 || op.Flags&uint32(syscall.O_TRUNC) != 0) &&
 		!claimsFresh
+	if !skipRemoteStat && op.Flags&uint32(syscall.O_CREAT) == 0 &&
+		op.OpenAttr != nil && op.OpenAttr.Rev > 0 && op.OpenAttr.ExtentIno == 0 &&
+		!h.opts.Engine.Bridge.EmptyPlaceholderFor(op.Path) &&
+		h.classic.matches(op.Path, op.OpenAttr.Rev, op.OpenAttr.ResourceID) {
+		skipRemoteStat = true
+	}
 	res, claimed, remoteClassic, nextOp, err := h.tryClaimExistingLocked(ctx, op, skipRemoteStat)
 	if claimed {
 		return res, nil, err, true
@@ -751,6 +797,7 @@ func attrFromClassicStat(st *client.StatResult) fs.Attr {
 // the bridge or remotely with extent layout. Caller holds h.lockPaths(op.Path).
 func (h *Handler) tryClaimExistingLocked(ctx context.Context, op *fs.Op, skipRemoteStat bool) (fs.Result, bool, bool, *fs.Op, error) {
 	if !skipRemoteStat {
+		obsEpoch := h.classic.currentEpoch()
 		st, err := h.opts.Engine.Bridge.StatLocal(ctx, op.Path)
 		if err == nil {
 			if st.ContentLayout != client.ContentLayoutExtent {
@@ -775,6 +822,10 @@ func (h *Handler) tryClaimExistingLocked(ctx context.Context, op *fs.Op, skipRem
 					// second handle joins the existing inode without resetting
 					// freshCreate.
 				} else {
+					if !st.IsDir && st.Revision > 0 &&
+						(st.Size != 0 || !h.opts.Engine.Bridge.MatchesEmptyPlaceholder(op.Path, st)) {
+						h.classic.markAtEpoch(op.Path, st.Revision, st.ResourceID, obsEpoch)
+					}
 					var nextOp *fs.Op
 					if op.KernelCreate() {
 						if h.opts.Events != nil {
@@ -790,6 +841,7 @@ func (h *Handler) tryClaimExistingLocked(ctx context.Context, op *fs.Op, skipRem
 					return fs.Result{}, false, true, nextOp, nil
 				}
 			} else {
+				h.classic.forget(op.Path)
 				if op.Flags&uint32(syscall.O_CREAT) != 0 && op.Flags&uint32(syscall.O_EXCL) != 0 {
 					return fs.Result{}, true, false, nil, syscall.EEXIST
 				}

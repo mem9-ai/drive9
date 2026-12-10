@@ -82,6 +82,9 @@ type CommitEntry struct {
 	// which is stronger than comparing revisions: a revision can legitimately
 	// advance for reasons unrelated to who wrote the bytes.
 	LandedResourceID string
+	// ExtentCommitted reports that this entry landed through the extent
+	// content-layout path (promotion or incremental PATCH), not classic PUT.
+	ExtentCommitted bool
 	// DirtyRanges carries the write buffer's dirty part ranges at enqueue
 	// time, coalesced and clipped to Size. Extent-layout commits upload only
 	// these ranges as dirty blocks (incremental PATCH); classic commits

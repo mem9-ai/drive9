@@ -936,18 +936,35 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				rest := cp[len(prefix):]
 				name := rest
 				isDir := child.IsDir
+				entryNode := child
 				if i := strings.IndexByte(rest, '/'); i >= 0 {
 					name, isDir = rest[:i], true
+					entryNode = b.files[prefix+name]
 				}
 				if name == "" || seen[name] {
 					continue
 				}
 				seen[name] = true
-				mode := child.Mode
-				if mode == 0 {
-					mode = 0o644
+				mode := uint32(0)
+				rev := int64(1)
+				mtime := int64(1)
+				size := int64(0)
+				if entryNode != nil {
+					mode = entryNode.Mode
+					rev = entryNode.Rev
+					mtime = entryNode.Mtime
+					if !isDir {
+						size = int64(len(entryNode.Data))
+					}
 				}
-				out = append(out, listEntry{Name: name, Size: int64(len(child.Data)), IsDir: isDir, Revision: child.Rev, Mtime: child.Mtime, Mode: mode, HasMode: true})
+				if mode == 0 {
+					if isDir {
+						mode = 0o755
+					} else {
+						mode = 0o644
+					}
+				}
+				out = append(out, listEntry{Name: name, Size: size, IsDir: isDir, Revision: rev, Mtime: mtime, Mode: mode, HasMode: true})
 			}
 		}
 		b.mu.Unlock()

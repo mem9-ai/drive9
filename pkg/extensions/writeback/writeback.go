@@ -210,6 +210,17 @@ type Writeback struct {
 	survivorOf func(path string) (string, bool)
 	// inodes is the facade's identity table (alias-truncate sync; optional).
 	inodes fs.InodeTable
+	// namespace is the facade's directory-listing cache (attached via
+	// SetNamespaceCache); used to recognize session-created directories for
+	// local O_CREAT|O_EXCL deferral.
+	namespace fs.DirListingCache
+	// classicLandedObserver notifies the extent plane when a non-extent
+	// (classic) commit lands so subsequent opens skip redundant layout HEADs.
+	classicLandedObserver func(path string, rev int64, resourceID string)
+	// promotedMu/promotedAt tracks paths recently promoted to extent layout so
+	// an open racing between extent.Do and writeback.Do still re-checks extent.
+	promotedMu sync.Mutex
+	promotedAt map[string]time.Time
 	// budget is the process-wide memory budget the per-handle write buffers
 	// charge (nil disables the charge).
 	budget *membudget.Budget
@@ -913,6 +924,9 @@ func New(opts Options) (*Writeback, error) {
 				// kernel view, or unrelated cached data.
 				opts.Events.Emit(fs.Event{Kind: fs.EventLanded, Path: meta.Path, Rev: committedRev, Size: meta.Size, HasSize: true})
 			}
+			if w.classicLandedObserver != nil && committedRev > 0 {
+				w.classicLandedObserver(meta.Path, committedRev, "")
+			}
 			// The write-back track's async landing (Release submits the Flush
 			// snapshot) is a real remote landing of the path's newest image:
 			// it must retire a terminal failure the commit queue recorded for
@@ -1014,10 +1028,16 @@ func New(opts Options) (*Writeback, error) {
 					w.commitSeeder(entry.Path, data, committedRev)
 				}
 			}
+			if entry.ExtentCommitted {
+				w.notePromoted(entry.Path)
+			}
 			if opts.Events != nil {
 				// a local async commit completion is not an external
 				// change — no kernel notify, no listing invalidation.
 				opts.Events.Emit(fs.Event{Kind: fs.EventLanded, Path: entry.Path, Rev: committedRev, Size: entry.Size, HasSize: true})
+			}
+			if !entry.ExtentCommitted && w.classicLandedObserver != nil && committedRev > 0 {
+				w.classicLandedObserver(entry.Path, committedRev, entry.LandedResourceID)
 			}
 		}
 		q.PathLock = w.pathLocks.lock
@@ -1096,6 +1116,80 @@ func (w *Writeback) commitSeedAllowed(size int64) bool {
 // extension's SeedPending).
 func (w *Writeback) SetPendingSeeder(fn func(path string, data []byte)) {
 	w.pendingSeeder = fn
+}
+
+// SetNamespaceCache wires the facade-owned directory-listing cache.
+func (w *Writeback) SetNamespaceCache(nc fs.DirListingCache) {
+	w.namespace = nc
+}
+
+// SetClassicLandedObserver wires a callback invoked after a classic
+// (non-extent) upload lands with a positive revision.
+func (w *Writeback) SetClassicLandedObserver(fn func(path string, rev int64, resourceID string)) {
+	w.classicLandedObserver = fn
+}
+
+const recentPromotionWindow = 5 * time.Second
+
+func (w *Writeback) notePromoted(path string) {
+	if w == nil || path == "" {
+		return
+	}
+	now := time.Now()
+	w.promotedMu.Lock()
+	if w.promotedAt == nil {
+		w.promotedAt = make(map[string]time.Time)
+	}
+	w.promotedAt[path] = now
+	if len(w.promotedAt) > 64 {
+		for p, ts := range w.promotedAt {
+			if now.Sub(ts) > recentPromotionWindow {
+				delete(w.promotedAt, p)
+			}
+		}
+	}
+	w.promotedMu.Unlock()
+}
+
+func (w *Writeback) wasRecentlyPromoted(path string) bool {
+	if w == nil || path == "" {
+		return false
+	}
+	now := time.Now()
+	w.promotedMu.Lock()
+	ts, ok := w.promotedAt[path]
+	if ok && now.Sub(ts) > recentPromotionWindow {
+		delete(w.promotedAt, path)
+		ok = false
+	}
+	w.promotedMu.Unlock()
+	return ok
+}
+
+// canDeferExclusiveCreate reports whether a kernel O_CREAT|O_EXCL create may
+// use the lazy PendingNew path (deduped locally and uploaded with
+// expected_revision=0) instead of a synchronous server POST ?create.
+//
+// Only non-.lock files inside a fresh session-created directory (a directory
+// created by this mount via Mkdir that has not expired or been invalidated by
+// SSE) qualify. Pre-existing directories, all *.lock files, O_SYNC/O_DSYNC
+// opens, and write-sync mounts always keep synchronous server arbitration.
+func (w *Writeback) canDeferExclusiveCreate(path string, flags uint32) bool {
+	if w == nil || w.opts.Policy == PolicyWriteSync || hasSyncOpenFlag(flags) || w.namespace == nil {
+		return false
+	}
+	parent, base := pathutil.SplitParent(path)
+	if base == "" || strings.HasSuffix(base, ".lock") {
+		return false
+	}
+	looker, ok := w.namespace.(interface {
+		LookupNamespace(parent, name string) (fs.DirEntryInfo, fs.LookupKind)
+	})
+	if !ok {
+		return false
+	}
+	_, kind := looker.LookupNamespace(parent, base)
+	return kind == fs.LookupSessionMiss
 }
 
 // SetMemoryBudget wires the process-wide memory budget the handle write
@@ -2525,11 +2619,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		if res, ok := w.openPendingWritable(op); ok {
 			return res, nil
 		}
-		if op.KernelCreate() && flags&uint32(syscall.O_EXCL) != 0 {
+		if op.KernelCreate() && flags&uint32(syscall.O_EXCL) != 0 && !w.canDeferExclusiveCreate(op.Path, flags) {
 			// O_EXCL must let the server arbitrate the create before the
-			// syscall reports success. The lazy PendingNew path returns a
-			// handle immediately and only discovers an existing row when the
-			// uploader runs, long after open(2).
+			// syscall reports success, except for non-.lock files inside a
+			// fresh session-created directory (where this mount owns the empty
+			// namespace and local dedup + expected_revision=0 preserves safety).
 			res, err := next(ctx, op)
 			if err != nil || res.Handle == nil {
 				return res, err
@@ -2551,6 +2645,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			res.Handle = h
 			return res, nil
 		}
+		waitedForCommit := false
 		isWritableOpen := flags&(uint32(syscall.O_WRONLY)|uint32(syscall.O_RDWR)) != 0 ||
 			flags&uint32(syscall.O_TRUNC) != 0
 		if !op.KernelCreate() && flags&uint32(syscall.O_CREAT) == 0 && flags&uint32(syscall.O_APPEND) != 0 &&
@@ -2564,6 +2659,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				if err := w.uploader.UploadSync(ctx, op.Path); err != nil && !w.uploader.IsLedgerOwnedError(err) {
 					return fs.Result{}, err
 				}
+				waitedForCommit = true
 			}
 		}
 		if isWritableOpen {
@@ -2575,6 +2671,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			landedAlias, err := w.landSiblingAliasOverwriteForWrite(ctx, fileIno, op.Path)
 			if err != nil {
 				return fs.Result{}, err
+			}
+			if landedAlias {
+				waitedForCommit = true
 			}
 			if landedAlias && op.OpenAttr != nil {
 				cp := *op
@@ -2696,8 +2795,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if w.queue != nil && w.queue.HasPath(op.Path) {
 				if _, serr := w.opts.Client.StatCtx(ctx, w.remotePath(op.Path)); serr != nil && client.IsNotFound(serr) {
 					w.waitPathCommitCtx(ctx, op.Path)
+					waitedForCommit = true
 				} else if w.opts.ExtentOpener != nil && flags&(uint32(syscall.O_WRONLY)|uint32(syscall.O_RDWR)) != 0 {
 					w.waitPathCommitCtx(ctx, op.Path)
+					waitedForCommit = true
 				}
 			}
 			// Same visibility for the .dat/.meta track: a staged image is
@@ -2714,16 +2815,19 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						if err := w.uploader.UploadSync(ctx, op.Path); err == nil {
 							// Landed; fall through so the chain below opens
 							// the fresh remote image.
+							waitedForCommit = true
 							_ = serr
 						}
 					}
 				}
 			}
-			// If an asynchronous promotion just landed the file as extent
-			// layout while waiting above (or concurrently), hand the open to
-			// the extent engine instead of opening a classic bufferingHandle.
-			if res, claimed, cerr := w.tryClaimExtentOpen(ctx, op); claimed || cerr != nil {
-				return res, cerr
+			// Only re-probe extent layout when we waited on a local commit or
+			// a promotion just landed on this mount; otherwise the extent plane
+			// sitting above writeback already handled layout routing.
+			if waitedForCommit || w.wasRecentlyPromoted(op.Path) {
+				if res, claimed, cerr := w.tryClaimExtentOpen(ctx, op); claimed || cerr != nil {
+					return res, cerr
+				}
 			}
 			// open of an existing file: the chain below serves it, wrap
 			// the returned handle with buffering on first write
@@ -2800,6 +2904,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		} else {
 			if w.opts.ExtentOpener != nil && w.queue != nil && w.queue.HasPath(op.Path) {
 				w.waitPathCommitCtx(ctx, op.Path)
+				waitedForCommit = true
 			}
 			// A nonexclusive kernel CREATE goes through the chain first so
 			// dircache negative rows, complete listings, and session-created
@@ -2822,6 +2927,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// this mount's own data) instead of claiming a fresh empty
 			// create that would race the queued image.
 			if w.waitPathCommitCtx(ctx, op.Path) {
+				waitedForCommit = true
 				st, statErr = w.probeExisting(ctx, next, op.Path)
 			}
 		}
@@ -2831,6 +2937,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// claiming a fresh create that would double-own the name.
 			if _, ok := w.wbCache.GetMeta(op.Path); ok {
 				if err := w.uploader.UploadSync(ctx, op.Path); err == nil {
+					waitedForCommit = true
 					st, statErr = w.probeExisting(ctx, next, op.Path)
 				}
 			}
@@ -2842,8 +2949,13 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			return fs.Result{}, statErr
 		}
 		if statErr == nil {
-			if res, claimed, cerr := w.tryClaimExtentOpen(ctx, op); claimed || cerr != nil {
-				return res, cerr
+			extentSkippedStat := op.OpenAttr == nil && op.KernelCreate() &&
+				flags&uint32(syscall.O_CREAT) != 0 &&
+				(flags&uint32(syscall.O_EXCL) != 0 || flags&uint32(syscall.O_TRUNC) != 0)
+			if waitedForCommit || w.wasRecentlyPromoted(op.Path) || extentSkippedStat {
+				if res, claimed, cerr := w.tryClaimExtentOpen(ctx, op); claimed || cerr != nil {
+					return res, cerr
+				}
 			}
 			nextOp := op
 			if op.KernelCreate() {

@@ -426,6 +426,17 @@ func buildViewRuntime(
 		wb.SetPendingSeeder(readCache.SeedPending)
 		wb.SetBaseReader(func(path string) ([]byte, bool) { return readCache.ReadCached(path, 0) })
 	}
+	if extentPlane != nil {
+		if coreExt != nil {
+			coreExt.SetStatObserver(extentPlane.ClassicEpoch, extentPlane.ObserveRemoteStat)
+		}
+		if readCache != nil {
+			readCache.SetClassicPrefetchObserver(extentPlane.MarkClassic)
+		}
+		if wb != nil {
+			wb.SetClassicLandedObserver(extentPlane.MarkClassic)
+		}
+	}
 	var sseExt *sse.SSE
 	if wantExt["sse"] && binding.LayerID == "" {
 		sseExt, err = sse.New(sse.Options{Client: cl, Actor: actorID, RemoteRoot: remoteRoot, Events: bus})

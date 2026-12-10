@@ -173,11 +173,23 @@ type Core struct {
 	// remotePerf reports HTTP families to the facade's perf counters (v1
 	// perfRecordRemote; attached after assembly, nil-safe).
 	remotePerf func(name string, err error, dur time.Duration, bytes uint64)
+
+	// statObserver receives server-authoritative HEAD observations (e.g.
+	// content_layout) fenced by statEpochFn captured before the request.
+	statEpochFn  func() uint64
+	statObserver func(path string, st *client.StatResult, epoch uint64)
 }
 
 // SetRemoteOpRecorder wires the facade-owned perf feed.
 func (c *Core) SetRemoteOpRecorder(fn func(name string, err error, dur time.Duration, bytes uint64)) {
 	c.remotePerf = fn
+}
+
+// SetStatObserver wires an observer notified after successful remote HEAD
+// requests with the epoch captured before the request began.
+func (c *Core) SetStatObserver(epochFn func() uint64, fn func(path string, st *client.StatResult, epoch uint64)) {
+	c.statEpochFn = epochFn
+	c.statObserver = fn
 }
 
 func (c *Core) recordRemote(name string, start time.Time, err error, bytes uint64) {
@@ -1091,19 +1103,38 @@ func (c *Core) statFromNamespaceCacheMode(path string, allowListing bool) (*fs.A
 // cancel the absorb window.
 func (c *Core) statWithTransientRetry(ctx context.Context, path string) (*client.StatResult, error) {
 	rp := c.remotePath(path)
+	var epoch uint64
+	if c.statEpochFn != nil {
+		epoch = c.statEpochFn()
+	}
 	start := time.Now()
 	st, err := c.cl.StatCtx(ctx, rp)
 	c.recordRemote("stat", start, err, 0)
-	if err == nil || client.IsNotFound(err) || !isTransientStatErr(err) || c.statRetryCount <= 0 {
+	if err == nil {
+		if c.statObserver != nil && st != nil {
+			c.statObserver(path, st, epoch)
+		}
+		return st, nil
+	}
+	if client.IsNotFound(err) || !isTransientStatErr(err) || c.statRetryCount <= 0 {
 		return st, err
 	}
 	for range c.statRetryCount {
+		if c.statEpochFn != nil {
+			epoch = c.statEpochFn()
+		}
 		retryCtx, cancel := context.WithTimeout(context.Background(), c.statRetryTimeout)
 		start := time.Now()
 		st, err = c.cl.StatCtx(retryCtx, rp)
 		c.recordRemote("stat", start, err, 0)
 		cancel()
-		if err == nil || client.IsNotFound(err) || !isTransientStatErr(err) {
+		if err == nil {
+			if c.statObserver != nil && st != nil {
+				c.statObserver(path, st, epoch)
+			}
+			return st, nil
+		}
+		if client.IsNotFound(err) || !isTransientStatErr(err) {
 			return st, err
 		}
 	}
@@ -1223,14 +1254,13 @@ func (c *Core) createOp(ctx context.Context, op *fs.Op) (fs.Result, error) {
 		// still revalidate; only a revision-bound remote row is safe to
 		// answer without the terminal probe.
 		//
-		// The OPEN reply carries no attributes. Do not publish the inode's
-		// cached size as authoritative: a missed event can leave it behind a
-		// foreign append, and a read plane treating that prefix as the whole
-		// file returns EOF for the new tail even after GetAttr refreshed the
-		// inode. Size 0 means "unknown" to the read cache; the revision-bound
-		// range path still reads the remote.
+		// Preserve the inode's revision-paired size so the read cache (mem,
+		// disk, batch-read-small prefetch, and sequential read-ahead) can
+		// serve the opened revision without an extra HEAD. A post-open
+		// GetAttr or Lookup that discovers a newer revision/size reconciles
+		// open caching handles and sweeps stale entries, while an SSE
+		// disconnect/invalidation revalidates or clears the cached revision.
 		attr := *op.OpenAttr
-		attr.Size = 0
 		return fs.Result{Attr: &attr, Handle: c.newSyncHandle(op.Path)}, nil
 	}
 

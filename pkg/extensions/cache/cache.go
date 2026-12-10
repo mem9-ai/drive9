@@ -72,6 +72,10 @@ type Options struct {
 	PrefetchMaxFileBytes int64
 	PrefetchMaxBytes     int64
 	PrefetchTimeout      time.Duration
+
+	// OnClassicPrefetch, when set, is invoked under the cache publication
+	// fence whenever batch-read-small succeeds for an inline classic file.
+	OnClassicPrefetch func(path string, rev int64, resourceID string)
 }
 
 // Cache is the fs.Handler middleware composing the read caches into the
@@ -84,6 +88,9 @@ type Cache struct {
 	dirs *dirPrefetcher
 	// hitRecorder feeds the read-tier hit/miss counters (facade-attached).
 	hitRecorder func(kind string, hit bool)
+	// classicPrefetchObserver notifies the extent plane when batch-read-small
+	// proves a small file uses inline classic storage.
+	classicPrefetchObserver func(path string, rev int64, resourceID string)
 	// open tracks live caching handles by pointer so a rename can
 	// retarget them (and their prefetchers) onto the new path — the
 	// handle keeps serving, but its block requests must follow the name.
@@ -119,6 +126,12 @@ type Cache struct {
 // SetCacheHitRecorder wires the facade-owned hit/miss perf feed.
 func (c *Cache) SetCacheHitRecorder(fn func(kind string, hit bool)) { c.hitRecorder = fn }
 
+// SetClassicPrefetchObserver wires a callback notified under the publication
+// fence whenever batch-read-small fetches an inline classic file.
+func (c *Cache) SetClassicPrefetchObserver(fn func(path string, rev int64, resourceID string)) {
+	c.classicPrefetchObserver = fn
+}
+
 // SetInodeTable is called by the facade before the mount serves.
 func (c *Cache) SetInodeTable(t fs.InodeTable) { c.inodes = t }
 
@@ -149,6 +162,85 @@ func (c *Cache) noteHit(kind string, hit bool) {
 	}
 }
 
+// reconcileObservedAttr updates live read-cache handles when a fresh
+// Lookup/GetAttr observes a newer revision, size, or object identity (for
+// example after a missed foreign append), sweeping stale memory/disk tiers so
+// an open descriptor never serves a truncated prefix as EOF.
+func (c *Cache) reconcileObservedAttr(path string, attr *fs.Attr, authoritative bool) {
+	if c == nil || attr == nil || attr.Rev <= 0 {
+		return
+	}
+	aliases := c.aliasSet(path)
+	shouldMove := func(h *cachingHandle) bool {
+		if h.grown || h.rev <= 0 {
+			return false
+		}
+		if attr.ResourceID != "" && h.objectID != "" && attr.ResourceID != h.objectID {
+			return true
+		}
+		if attr.Rev > h.rev {
+			return true
+		}
+		if attr.Rev == h.rev && h.size > 0 && attr.Size != h.size {
+			return true
+		}
+		return authoritative && attr.Rev != h.rev && (c.dirs == nil || !c.dirs.hasLocalWriteState(path))
+	}
+	needsSweep := false
+	c.open.Range(func(key, _ any) bool {
+		h, ok := key.(*cachingHandle)
+		if !ok {
+			return true
+		}
+		if _, match := aliases[h.identity()]; !match {
+			return true
+		}
+		h.mu.Lock()
+		moved := shouldMove(h)
+		h.mu.Unlock()
+		if moved {
+			needsSweep = true
+			return false
+		}
+		return true
+	})
+	if !needsSweep {
+		return
+	}
+	c.fencedSweep(func() []detachedDiskReadCacheEntry {
+		var detached []detachedDiskReadCacheEntry
+		for alias := range aliases {
+			c.mem.Invalidate(alias)
+			detached = append(detached, c.invalidateDiskPath(alias)...)
+		}
+		c.open.Range(func(key, _ any) bool {
+			h, ok := key.(*cachingHandle)
+			if !ok {
+				return true
+			}
+			if _, match := aliases[h.identity()]; !match {
+				return true
+			}
+			h.mu.Lock()
+			if shouldMove(h) {
+				h.rev = attr.Rev
+				h.size = attr.Size
+				if attr.ResourceID != "" {
+					h.objectID = attr.ResourceID
+				}
+				h.revalidate = false
+				h.identityGen++
+				if h.prefetch != nil {
+					h.prefetch.invalidateWithSize(attr.Size)
+				}
+			}
+			h.mu.Unlock()
+			return true
+		})
+		return detached
+	})
+}
+
 // SetMemoryBudget wires the process-wide memory budget this extension's
 // in-memory read cache charges its retained payloads to.
 func (c *Cache) SetMemoryBudget(b *membudget.Budget) {
@@ -161,8 +253,9 @@ func (c *Cache) SetMemoryBudget(b *membudget.Budget) {
 // New constructs the read-plane cache.
 func New(opts Options) (*Cache, error) {
 	c := &Cache{opts: opts,
-		dirty: map[string]int{},
-		mem:   NewReadCacheWithMaxFileSize(opts.MaxSize, opts.TTL, opts.MaxFileSize),
+		classicPrefetchObserver: opts.OnClassicPrefetch,
+		dirty:                   map[string]int{},
+		mem:                     NewReadCacheWithMaxFileSize(opts.MaxSize, opts.TTL, opts.MaxFileSize),
 	}
 	c.mem.SetMemoryBudget(opts.MemoryBudget)
 	if opts.Disk.Dir != "" {
@@ -673,6 +766,9 @@ func (c *Cache) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, err
 				c.dirs.noteMiss(ctx, op.Path)
 			}
 			return res, err
+		}
+		if res.Attr != nil && !res.Attr.IsDir() && res.Attr.Rev > 0 {
+			c.reconcileObservedAttr(op.Path, res.Attr, op.Kind == fs.OpGetAttr)
 		}
 		return res, nil
 	case fs.OpList:
