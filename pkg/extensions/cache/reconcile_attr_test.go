@@ -124,3 +124,43 @@ func TestLookupDoesNotRewindOpenHandleRevision(t *testing.T) {
 		t.Fatal("stale lookup swept newer cached revision")
 	}
 }
+
+// TestDelayedGetAttrAfterEventLandedDoesNotRewindReader verifies that an
+// in-flight OpGetAttr which observed pre-commit (Rev=4, Size=3) and completes
+// AFTER a local append lands (EventLanded + SeedCommit advancing open handles
+// to Rev=5, Size=6) does not rewind the reader or sweep the freshly seeded bytes.
+func TestDelayedGetAttrAfterEventLandedDoesNotRewindReader(t *testing.T) {
+	bus := fs.NewEventBus()
+	c, err := New(Options{Events: bus, MaxSize: 1 << 20, MaxFileSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := &gatedHandle{gate: make(chan struct{}), release: make(chan struct{}), data: []byte("OLDXYZ")}
+	close(gh.release)
+	h := &cachingHandle{cache: c, inner: gh, path: "/f", rev: 4, size: 3, objectID: "obj-1"}
+	c.open.Store(h, struct{}{})
+	defer c.open.Delete(h)
+	c.mem.PutOwned("/f", []byte("OLD"), 4)
+
+	// Start OpGetAttr BEFORE the local commit lands, then land (Rev=5, Size=6)
+	// while the remote GetAttr is still in flight.
+	_, err = c.Do(context.Background(), &fs.Op{Kind: fs.OpGetAttr, Path: "/f"}, func(context.Context, *fs.Op) (fs.Result, error) {
+		c.SeedCommit("/f", []byte("OLDXYZ"), 5)
+		bus.Emit(fs.Event{Kind: fs.EventLanded, Path: "/f", Rev: 5, Size: 6, HasSize: true})
+		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Size: 3, Rev: 4, ResourceID: "obj-1"}}, nil
+	})
+	if err != nil {
+		t.Fatalf("delayed getattr: %v", err)
+	}
+
+	h.mu.Lock()
+	gotRev, gotSize := h.rev, h.size
+	h.mu.Unlock()
+	if gotRev != 5 || gotSize != 6 {
+		t.Fatalf("handle after delayed GetAttr = (rev=%d size=%d), want (5, 6)", gotRev, gotSize)
+	}
+	gotBytes, ok := c.mem.Get("/f", 5)
+	if !ok || string(gotBytes) != "OLDXYZ" {
+		t.Fatalf("seeded Rev=5 bytes after delayed GetAttr = (%v, %q), want (true, OLDXYZ)", ok, string(gotBytes))
+	}
+}

@@ -140,7 +140,7 @@ func TestClassicLayoutCacheEpochFencingAndRenamePrefix(t *testing.T) {
 	}
 }
 
-func TestKernelExclusiveCreateNonMatchingSkipsRemoteStatButChecksLocalBridge(t *testing.T) {
+func TestKernelExclusiveCreateProbesRemoteWhileTruncateCreateSkips(t *testing.T) {
 	f := newFakeV2(t)
 	f.setDir("/d", true)
 	var heads atomic.Int32
@@ -156,10 +156,36 @@ func TestKernelExclusiveCreateNonMatchingSkipsRemoteStatButChecksLocalBridge(t *
 	eng := NewEngine(EngineConfig{Client: client.New(f.URL, ""), RemoteRoot: "/"})
 	h := New(Options{Engine: eng, Threshold: 1, Patterns: []string{"*.db"}, Events: bus})
 
+	// Non-matching O_CREAT|O_TRUNC skips remote StatLocal and passes to classic.
 	var passed bool
 	_, err := h.Do(context.Background(), &fs.Op{
 		Kind:    fs.OpCreate,
 		Path:    "/d/copied.txt",
+		Flags:   uint32(syscall.O_WRONLY | syscall.O_CREAT | syscall.O_TRUNC),
+		Mode:    0o644,
+		HasMode: true,
+		Kernel:  &gofuse.CreateIn{},
+		Caller:  fs.Caller{Pid: 1},
+	}, func(context.Context, *fs.Op) (fs.Result, error) {
+		passed = true
+		return fs.Result{}, nil
+	})
+	if err != nil {
+		t.Fatalf("non-matching O_CREAT|O_TRUNC: %v", err)
+	}
+	if !passed {
+		t.Fatal("non-matching O_CREAT|O_TRUNC should pass through to classic plane")
+	}
+	if got := heads.Load(); got != 0 {
+		t.Fatalf("non-matching O_CREAT|O_TRUNC HEADs = %d, want 0", got)
+	}
+
+	// Default multi-mount O_CREAT|O_EXCL must still probe remote StatLocal to
+	// detect foreign extent occupants before returning success.
+	passed = false
+	_, err = h.Do(context.Background(), &fs.Op{
+		Kind:    fs.OpCreate,
+		Path:    "/d/exclusive.txt",
 		Flags:   uint32(syscall.O_WRONLY | syscall.O_CREAT | syscall.O_EXCL),
 		Mode:    0o644,
 		HasMode: true,
@@ -173,18 +199,16 @@ func TestKernelExclusiveCreateNonMatchingSkipsRemoteStatButChecksLocalBridge(t *
 		t.Fatalf("non-matching O_CREAT|O_EXCL: %v", err)
 	}
 	if !passed {
-		t.Fatal("non-matching O_CREAT|O_EXCL should pass through to classic plane")
+		t.Fatal("non-matching O_CREAT|O_EXCL on absent file should pass through to classic plane")
 	}
-	if got := heads.Load(); got != 0 {
-		t.Fatalf("non-matching O_CREAT|O_EXCL HEADs = %d, want 0", got)
+	if got := heads.Load(); got != 1 {
+		t.Fatalf("multi-mount O_CREAT|O_EXCL HEADs = %d, want 1", got)
 	}
 
 	// A still-local bridge file must still return EEXIST on O_CREAT|O_EXCL.
 	if _, cerr, p := dispatchCreate(context.Background(), h, "/d/local.db", syscall.O_RDWR|syscall.O_CREAT); cerr != nil || p {
 		t.Fatalf("create local.db: err=%v passed=%v", cerr, p)
 	}
-	// Open a non-matching path registered directly in the bridge via LocalResolve
-	// using a pattern-less handler sharing the same engine.
 	hNoPat := New(Options{Engine: eng, Threshold: 1, Events: bus})
 	_, err = hNoPat.Do(context.Background(), &fs.Op{
 		Kind:    fs.OpCreate,

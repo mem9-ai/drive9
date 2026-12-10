@@ -166,7 +166,13 @@ func (c *Cache) noteHit(kind string, hit bool) {
 // Lookup/GetAttr observes a newer revision, size, or object identity (for
 // example after a missed foreign append), sweeping stale memory/disk tiers so
 // an open descriptor never serves a truncated prefix as EOF.
-func (c *Cache) reconcileObservedAttr(path string, attr *fs.Attr, authoritative bool) {
+//
+// reqEpoch is the publication epoch captured BEFORE dispatching next(ctx, op).
+// If any cache-sweeping event (EventLanded, EventWrite, SeedCommit, etc.) ran
+// while the attribute request was in flight, the observation may describe
+// pre-event remote state and must not sweep freshly seeded bytes or rewind
+// handles backward.
+func (c *Cache) reconcileObservedAttr(path string, attr *fs.Attr, authoritative bool, reqEpoch uint64) {
 	if c == nil || attr == nil || attr.Rev <= 0 {
 		return
 	}
@@ -184,34 +190,53 @@ func (c *Cache) reconcileObservedAttr(path string, attr *fs.Attr, authoritative 
 		if attr.Rev == h.rev && h.size > 0 && attr.Size != h.size {
 			return true
 		}
-		return authoritative && attr.Rev != h.rev && (c.dirs == nil || !c.dirs.hasLocalWriteState(path))
-	}
-	needsSweep := false
-	c.open.Range(func(key, _ any) bool {
-		h, ok := key.(*cachingHandle)
-		if !ok {
-			return true
-		}
-		if _, match := aliases[h.identity()]; !match {
-			return true
-		}
-		h.mu.Lock()
-		moved := shouldMove(h)
-		h.mu.Unlock()
-		if moved {
-			needsSweep = true
+		// Same-resource revisions are monotonic: never rewind a known same
+		// object to an older revision on a delayed/stale attribute reply.
+		if attr.ResourceID != "" && h.objectID != "" && attr.ResourceID == h.objectID && attr.Rev < h.rev {
 			return false
 		}
-		return true
-	})
-	if !needsSweep {
+		return authoritative && attr.Rev != h.rev && (c.dirs == nil || !c.dirs.hasLocalWriteState(path))
+	}
+	checkNeedsSweep := func() bool {
+		found := false
+		c.open.Range(func(key, _ any) bool {
+			h, ok := key.(*cachingHandle)
+			if !ok {
+				return true
+			}
+			if _, match := aliases[h.identity()]; !match {
+				return true
+			}
+			h.mu.Lock()
+			moved := shouldMove(h)
+			h.mu.Unlock()
+			if moved {
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+	if !checkNeedsSweep() {
 		return
 	}
-	c.fencedSweep(func() []detachedDiskReadCacheEntry {
-		var detached []detachedDiskReadCacheEntry
+	detached := func() []detachedDiskReadCacheEntry {
+		c.resetMu.Lock()
+		defer c.resetMu.Unlock()
+		if c.epoch.Load() != reqEpoch {
+			// An intervening landing, write, or invalidation superseded this
+			// in-flight stat; do not sweep freshly seeded bytes or rewind handles.
+			return nil
+		}
+		if !checkNeedsSweep() {
+			return nil
+		}
+		c.epoch.Add(1)
+		var d []detachedDiskReadCacheEntry
 		for alias := range aliases {
 			c.mem.Invalidate(alias)
-			detached = append(detached, c.invalidateDiskPath(alias)...)
+			d = append(d, c.invalidateDiskPath(alias)...)
 		}
 		c.open.Range(func(key, _ any) bool {
 			h, ok := key.(*cachingHandle)
@@ -237,8 +262,9 @@ func (c *Cache) reconcileObservedAttr(path string, attr *fs.Attr, authoritative 
 			h.mu.Unlock()
 			return true
 		})
-		return detached
-	})
+		return d
+	}()
+	c.dsk.removeDetached(detached)
 }
 
 // SetMemoryBudget wires the process-wide memory budget this extension's
@@ -681,7 +707,10 @@ func (c *Cache) SeedCommit(path string, data []byte, rev int64) {
 	if rev <= 0 || !c.admits(data) || sqliteJournalPath(path) {
 		return
 	}
+	c.resetMu.Lock()
+	c.epoch.Add(1)
 	c.mem.PutOwned(path, data, rev)
+	c.resetMu.Unlock()
 }
 
 // SeedPending plants the path's pending seed: the flush-time staged image
@@ -757,6 +786,7 @@ func (c *Cache) Stop(ctx context.Context) error {
 func (c *Cache) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
 	switch op.Kind {
 	case fs.OpLookup, fs.OpGetAttr:
+		reqEpoch := c.publicationEpoch()
 		res, err := next(ctx, op)
 		if err != nil {
 			// attribute-prefetch trigger: a lookup miss counts toward
@@ -768,7 +798,7 @@ func (c *Cache) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, err
 			return res, err
 		}
 		if res.Attr != nil && !res.Attr.IsDir() && res.Attr.Rev > 0 {
-			c.reconcileObservedAttr(op.Path, res.Attr, op.Kind == fs.OpGetAttr)
+			c.reconcileObservedAttr(op.Path, res.Attr, op.Kind == fs.OpGetAttr, reqEpoch)
 		}
 		return res, nil
 	case fs.OpList:

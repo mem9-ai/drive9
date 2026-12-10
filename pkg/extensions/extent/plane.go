@@ -729,17 +729,17 @@ func (h *Handler) tryClaimOpen(ctx context.Context, op *fs.Op) (fs.Result, *fs.O
 	defer h.lockPaths(op.Path)()
 	claimsFresh := op.Flags&uint32(syscall.O_CREAT) != 0 &&
 		(h.opts.Threshold == 0 || h.claimsPattern(op.Path))
-	// Bulk extraction and recursive copy of ordinary non-matching files
-	// (unzip, tar, cp -r) pass O_CREAT|O_TRUNC or O_CREAT|O_EXCL and stay on
-	// the classic plane, so this plane skips its remote StatLocal there (still
-	// checking Bridge.LocalResolve for still-local engine files). Existing
+	// Bulk extraction and overwrite creates of ordinary non-matching files
+	// (unzip, tar, redirect) pass O_CREAT|O_TRUNC and stay on the classic
+	// plane, so this plane skips its remote StatLocal there (still checking
+	// Bridge.LocalResolve for still-local engine files). Exclusive creates
+	// (O_CREAT|O_EXCL) keep remote arbitration in default multi-mount mode so
+	// foreign occupants are detected before open(2) returns. Existing
 	// non-creating opens whose exact (rev, resourceID) was already verified as
-	// classic also skip StatLocal. Whenever this plane WOULD claim a fresh
-	// create on the engine (full extent mode or an explicit/profile pattern
-	// such as SQLite), or on non-truncating non-exclusive creates, we probe
-	// remote state first so an occupant keeps its true layout and CAS identity.
+	// classic also skip StatLocal.
 	skipRemoteStat := op.KernelCreate() && op.Flags&uint32(syscall.O_CREAT) != 0 &&
-		(op.Flags&uint32(syscall.O_EXCL) != 0 || op.Flags&uint32(syscall.O_TRUNC) != 0) &&
+		op.Flags&uint32(syscall.O_EXCL) == 0 &&
+		op.Flags&uint32(syscall.O_TRUNC) != 0 &&
 		!claimsFresh
 	if !skipRemoteStat && op.Flags&uint32(syscall.O_CREAT) == 0 &&
 		op.OpenAttr != nil && op.OpenAttr.Rev > 0 && op.OpenAttr.ExtentIno == 0 &&

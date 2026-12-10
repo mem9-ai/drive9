@@ -1166,32 +1166,6 @@ func (w *Writeback) wasRecentlyPromoted(path string) bool {
 	return ok
 }
 
-// canDeferExclusiveCreate reports whether a kernel O_CREAT|O_EXCL create may
-// use the lazy PendingNew path (deduped locally and uploaded with
-// expected_revision=0) instead of a synchronous server POST ?create.
-//
-// Only non-.lock files inside a fresh session-created directory (a directory
-// created by this mount via Mkdir that has not expired or been invalidated by
-// SSE) qualify. Pre-existing directories, all *.lock files, O_SYNC/O_DSYNC
-// opens, and write-sync mounts always keep synchronous server arbitration.
-func (w *Writeback) canDeferExclusiveCreate(path string, flags uint32) bool {
-	if w == nil || w.opts.Policy == PolicyWriteSync || hasSyncOpenFlag(flags) || w.namespace == nil {
-		return false
-	}
-	parent, base := pathutil.SplitParent(path)
-	if base == "" || strings.HasSuffix(base, ".lock") {
-		return false
-	}
-	looker, ok := w.namespace.(interface {
-		LookupNamespace(parent, name string) (fs.DirEntryInfo, fs.LookupKind)
-	})
-	if !ok {
-		return false
-	}
-	_, kind := looker.LookupNamespace(parent, base)
-	return kind == fs.LookupSessionMiss
-}
-
 // SetMemoryBudget wires the process-wide memory budget the handle write
 // buffers charge their retained bytes to. It must be called before the mount
 // serves requests (the mount does this at stack construction).
@@ -2619,11 +2593,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		if res, ok := w.openPendingWritable(op); ok {
 			return res, nil
 		}
-		if op.KernelCreate() && flags&uint32(syscall.O_EXCL) != 0 && !w.canDeferExclusiveCreate(op.Path, flags) {
+		if op.KernelCreate() && flags&uint32(syscall.O_EXCL) != 0 {
 			// O_EXCL must let the server arbitrate the create before the
-			// syscall reports success, except for non-.lock files inside a
-			// fresh session-created directory (where this mount owns the empty
-			// namespace and local dedup + expected_revision=0 preserves safety).
+			// syscall reports success in default multi-mount mode.
 			res, err := next(ctx, op)
 			if err != nil || res.Handle == nil {
 				return res, err
@@ -2951,7 +2923,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		if statErr == nil {
 			extentSkippedStat := op.OpenAttr == nil && op.KernelCreate() &&
 				flags&uint32(syscall.O_CREAT) != 0 &&
-				(flags&uint32(syscall.O_EXCL) != 0 || flags&uint32(syscall.O_TRUNC) != 0)
+				flags&uint32(syscall.O_EXCL) == 0 &&
+				flags&uint32(syscall.O_TRUNC) != 0
 			if waitedForCommit || w.wasRecentlyPromoted(op.Path) || extentSkippedStat {
 				if res, claimed, cerr := w.tryClaimExtentOpen(ctx, op); claimed || cerr != nil {
 					return res, cerr

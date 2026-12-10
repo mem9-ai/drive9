@@ -7,6 +7,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 )
 
@@ -52,16 +53,21 @@ type InodeEntry struct {
 	// mutate through it.
 	MtimeOverride *time.Time
 	AtimeOverride *time.Time
+	// metaSeq tracks the latest local/authoritative metadata mutation sequence
+	// on this inode so stale directory-listing snapshots cannot overwrite a
+	// completed chmod, append, or commit that occurred after the snapshot.
+	metaSeq uint64
 }
 
 // InodeToPath provides a bidirectional mapping between inode numbers and
 // filesystem paths. It is safe for concurrent use.
 type InodeToPath struct {
-	mu      sync.RWMutex
-	byInode map[uint64]*InodeEntry
-	byPath  map[string]uint64
-	byID    map[string]uint64
-	nextIno uint64
+	mu        sync.RWMutex
+	byInode   map[uint64]*InodeEntry
+	byPath    map[string]uint64
+	byID      map[string]uint64
+	nextIno   uint64
+	metaClock uint64
 
 	// HasLiveUse, when set, vetoes releasing a detached unreferenced entry
 	// while something still resolves through the inode: an open descriptor
@@ -253,6 +259,190 @@ func (m *InodeToPath) EnsureInodeWithIdentity(path, resourceID string, nlink uin
 	}
 	m.chargeEntry()
 	return ino
+}
+
+// CurrentMetaSeq returns the current monotonic metadata mutation sequence.
+// Directory handles capture this before building a listing snapshot so later
+// replays of that snapshot cannot clobber newer revisions, sizes, or chmods.
+func (m *InodeToPath) CurrentMetaSeq() uint64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	seq := m.metaClock
+	m.mu.RUnlock()
+	return seq
+}
+
+func (m *InodeToPath) bumpMetaLocked(entry *InodeEntry) {
+	if entry == nil {
+		return
+	}
+	m.metaClock++
+	entry.metaSeq = m.metaClock
+}
+
+// EnsureInodeFromListing atomically resolves or allocates the inode for a
+// directory listing entry and applies its observed metadata under a single
+// lock acquisition. When an existing inode for the same object already carries
+// a newer committed revision or a metadata mutation newer than snapshotSeq
+// (for example a local append or chmod after the listing snapshot was taken),
+// the stale listing row's size, revision, mode, and mtime are rejected as a
+// unit so size and revision can never split into a mismatched pair.
+func (m *InodeToPath) EnsureInodeFromListing(path string, a *fs.Attr, snapshotSeq uint64) (ino uint64, size int64, rev int64, mode uint32, hasMode bool) {
+	if m == nil || a == nil {
+		return 0, 0, 0, 0, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	isDir := a.IsDir()
+	resKey := inodeResourceKey(a.ResourceID, isDir)
+	var entry *InodeEntry
+	if existing := m.reusableInoAtLocked(path, isDir); existing != 0 {
+		ino = existing
+		entry = m.byInode[ino]
+	} else if resKey != "" {
+		if existing, ok := m.byID[resKey]; ok {
+			ino = existing
+			entry = m.byInode[ino]
+			m.addPathLocked(entry, path)
+		}
+	}
+
+	if entry != nil {
+		sameObj := entry.IsDir == isDir && !identityReplacedLocked(entry, resKey)
+		revStale := sameObj && entry.Revision > 0 && (a.Rev == 0 || a.Rev < entry.Revision)
+		seqStale := sameObj && snapshotSeq > 0 && entry.metaSeq > snapshotSeq && (a.Rev == 0 || a.Rev <= entry.Revision)
+		if revStale || seqStale {
+			// Preserve coherent (Size, Revision, Mode, Mtime) on the inode;
+			// only fill missing owner/extent metadata and keep path alias linked.
+			m.addPathLocked(entry, path)
+			applyMissingOwnerLocked(entry, a)
+			if entry.ExtentIno == 0 && a.ExtentIno != 0 {
+				entry.ExtentIno = a.ExtentIno
+			}
+			return ino, entry.Size, entry.Revision, entry.Mode, entry.HasMode
+		}
+
+		// Preserve live non-zero inode size over a lagging zero-size listing row.
+		applySize := a.Size
+		if sameObj && applySize == 0 && entry.Size > 0 {
+			applySize = entry.Size
+		}
+		m.updateEntryLocked(entry, path, a.ResourceID, a.Nlink, isDir, applySize, a.Mtime)
+		applyMissingOwnerLocked(entry, a)
+		if a.Rev > 0 {
+			entry.Revision = a.Rev
+		}
+		if a.ExtentIno != 0 {
+			entry.ExtentIno = a.ExtentIno
+		}
+		entry.Mode = normalizeObservedModeLocked(entry, true, a)
+		entry.HasMode = true
+		return ino, entry.Size, entry.Revision, entry.Mode, entry.HasMode
+	}
+
+	ino = m.nextIno
+	m.nextIno++
+	entry = &InodeEntry{
+		Ino:        ino,
+		Path:       path,
+		Paths:      map[string]struct{}{path: {}},
+		ResourceID: resKey,
+		Nlink:      a.Nlink,
+		IsDir:      isDir,
+		Nlookup:    0,
+		Size:       a.Size,
+		Mtime:      a.Mtime,
+		Revision:   a.Rev,
+		ExtentIno:  a.ExtentIno,
+	}
+	if entry.Nlink == 0 && !entry.IsDir {
+		entry.Nlink = 1
+	}
+	applyMissingOwnerLocked(entry, a)
+	entry.Mode = normalizeObservedModeLocked(entry, false, a)
+	entry.HasMode = true
+	m.byInode[ino] = entry
+	m.byPath[path] = ino
+	if entry.ResourceID != "" {
+		m.byID[entry.ResourceID] = ino
+	}
+	m.chargeEntry()
+	return ino, entry.Size, entry.Revision, entry.Mode, entry.HasMode
+}
+
+// ApplyObservedAttr atomically persists mode, revision, extent inode, and
+// missing ownership from an authoritative stat (Lookup/GetAttr/Open) under one
+// lock acquisition so concurrent commits cannot be overwritten by a stale copy.
+func (m *InodeToPath) ApplyObservedAttr(ino uint64, a *fs.Attr) {
+	if m == nil || ino == 0 || a == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	entry, ok := m.byInode[ino]
+	if !ok {
+		return
+	}
+	applyMissingOwnerLocked(entry, a)
+	if a.Rev > 0 {
+		sameObj := entry.IsDir == a.IsDir() && !identityReplacedLocked(entry, inodeResourceKey(a.ResourceID, a.IsDir()))
+		if !sameObj || entry.Revision == 0 || a.Rev >= entry.Revision {
+			entry.Revision = a.Rev
+		}
+	}
+	if a.ExtentIno != 0 {
+		entry.ExtentIno = a.ExtentIno
+	}
+	entry.Mode = normalizeObservedModeLocked(entry, true, a)
+	entry.HasMode = true
+}
+
+func applyMissingOwnerLocked(entry *InodeEntry, a *fs.Attr) {
+	hasUID, hasGID := ownerPresence(a)
+	if hasUID && !entry.HasUID {
+		entry.Uid = a.Uid
+		entry.HasUID = true
+	}
+	if hasGID && !entry.HasGID {
+		entry.Gid = a.Gid
+		entry.HasGID = true
+	}
+}
+
+func normalizeObservedModeLocked(entry *InodeEntry, hasEntry bool, a *fs.Attr) uint32 {
+	mode := a.Mode
+	if mode&syscall.S_IFMT == 0 || mode&syscall.S_IFMT == syscall.S_IFREG {
+		if a.Kind == fs.KindSymlink {
+			mode = syscall.S_IFLNK | mode&0o777
+		}
+	}
+	if mode&syscall.S_IFMT == 0 {
+		if hasEntry && entry.HasMode && entry.Mode&syscall.S_IFMT != 0 {
+			mode |= entry.Mode & syscall.S_IFMT
+		} else if a.IsDir() {
+			mode |= syscall.S_IFDIR
+		} else if a.Kind == fs.KindSymlink {
+			mode |= syscall.S_IFLNK
+		} else {
+			mode |= syscall.S_IFREG
+		}
+	} else if mode&syscall.S_IFMT == syscall.S_IFREG && hasEntry && entry.HasMode {
+		switch entry.Mode & syscall.S_IFMT {
+		case syscall.S_IFLNK, syscall.S_IFIFO, syscall.S_IFCHR,
+			syscall.S_IFBLK, syscall.S_IFSOCK, syscall.S_IFDIR:
+			mode = entry.Mode&syscall.S_IFMT | mode&0o777
+		}
+	}
+	// Preserve mount-local SUID/SGID/sticky bits when the server's 0o777
+	// permission bits still match the recorded entry.
+	if hasEntry && entry.HasMode && entry.Mode&0o7000 != 0 && mode&0o7000 == 0 && entry.Mode&0o777 == mode&0o777 {
+		mode |= entry.Mode & 0o7000
+	}
+	return mode
 }
 
 // EnsureInodeNoUpdate returns the inode for path, allocating one if needed.
@@ -585,6 +775,7 @@ func (m *InodeToPath) SetExtentIno(ino uint64, extentIno uint64) {
 	defer m.mu.Unlock()
 	if entry, ok := m.byInode[ino]; ok {
 		entry.ExtentIno = extentIno
+		m.bumpMetaLocked(entry)
 	}
 }
 
@@ -729,6 +920,7 @@ func (m *InodeToPath) UpdateSize(ino uint64, size int64) {
 
 	if entry, ok := m.byInode[ino]; ok {
 		entry.Size = size
+		m.bumpMetaLocked(entry)
 	}
 }
 
@@ -862,6 +1054,7 @@ func (m *InodeToPath) MarkDataMutation(ino uint64) {
 		entry.Mtime = time.Time{}
 	}
 	clearTimeOverridesLocked(entry)
+	m.bumpMetaLocked(entry)
 }
 
 // clearTimeOverridesLocked drops both local time overrides on an entry the
@@ -994,6 +1187,9 @@ func (m *InodeToPath) UpdateOwner(ino uint64, uid, gid uint32, hasUID, hasGID bo
 			entry.Gid = gid
 			entry.HasGID = true
 		}
+		if hasUID || hasGID {
+			m.bumpMetaLocked(entry)
+		}
 	}
 }
 
@@ -1004,6 +1200,9 @@ func (m *InodeToPath) UpdateRevision(ino uint64, revision int64) {
 
 	if entry, ok := m.byInode[ino]; ok {
 		entry.Revision = revision
+		if revision > 0 {
+			m.bumpMetaLocked(entry)
+		}
 	}
 }
 
@@ -1030,6 +1229,7 @@ func (m *InodeToPath) SetModeState(ino uint64, mode uint32, hasMode bool) {
 	if entry, ok := m.byInode[ino]; ok {
 		entry.Mode = mode
 		entry.HasMode = hasMode
+		m.bumpMetaLocked(entry)
 	}
 }
 
