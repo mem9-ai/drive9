@@ -971,7 +971,7 @@ func (c *Core) statOp(ctx context.Context, path string, allowListing bool) (fs.R
 	if allowListing && obs != nil {
 		obs.ObserveObservation(parent, dirEntryInfoFromAttr(name, attr), obsToken)
 	}
-	return fs.Result{Attr: attr}, nil
+	return fs.Result{Attr: attr, AttrAuthoritative: true}, nil
 }
 
 func shouldFallbackRootStatToList(err error) bool {

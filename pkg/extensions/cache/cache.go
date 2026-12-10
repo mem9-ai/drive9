@@ -512,9 +512,17 @@ func New(opts Options) (*Cache, error) {
 					}
 					h.mu.Lock()
 					if e.Rev > 0 && h.rev > e.Rev && !h.grown {
-						// A fresher observation already moved this handle past
-						// e.Rev; keep its newer pinned revision/size rather than
-						// rolling back to an older landing.
+						// EventLanded carries no object identity: e.Rev < h.rev
+						// could be a delayed landing on the same object after a
+						// newer foreign observation OR a path-addressed write
+						// onto a lower-rev foreign replacement. Keep the current
+						// pin without rolling back, drop prefetched blocks, and
+						// force read-time revalidation before trusting old size.
+						if h.prefetch != nil {
+							h.prefetch.Invalidate()
+						}
+						h.revalidate = true
+						h.identityGen++
 						h.mu.Unlock()
 						return true
 					}
@@ -931,7 +939,7 @@ func (c *Cache) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, err
 			return res, err
 		}
 		if res.Attr != nil && !res.Attr.IsDir() && res.Attr.Rev > 0 {
-			c.reconcileObservedAttr(op.Path, res.Attr, op.Kind == fs.OpGetAttr, req)
+			c.reconcileObservedAttr(op.Path, res.Attr, op.Kind == fs.OpGetAttr || res.AttrAuthoritative, req)
 		}
 		return res, nil
 	case fs.OpList:

@@ -425,15 +425,36 @@ func TestReconcileObservedAttrPreservesPendingSeed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getattr: %v", err)
 	}
-	got, ok := c.mem.Get("/f", 0)
+	got, ok := c.mem.GetPending("/f")
 	if !ok || string(got) != "STAGED" {
 		t.Errorf("pending seed after reconcileObservedAttr = (%v, %q), want (true, STAGED)", ok, string(got))
+	}
+
+	// Ordinary revision-0 remote read entries (Put(..., 0), not PutPendingOwned)
+	// must NOT be treated as pending seeds and MUST be evicted by reconciliation.
+	h2 := &cachingHandle{cache: c, inner: gh, path: "/f2", rev: 4, size: 3}
+	c.open.Store(h2, struct{}{})
+	defer c.open.Delete(h2)
+	c.mem.Put("/f2", []byte("OLD"), 0)
+	if _, pending := c.mem.GetPending("/f2"); pending {
+		t.Errorf("GetPending(/f2) = true for ordinary rev-0 Put entry, want false")
+	}
+	_, err = c.Do(context.Background(), &fs.Op{Kind: fs.OpGetAttr, Path: "/f2"}, func(context.Context, *fs.Op) (fs.Result, error) {
+		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Size: 6, Rev: 5}}, nil
+	})
+	if err != nil {
+		t.Fatalf("getattr /f2: %v", err)
+	}
+	if _, ok := c.mem.Get("/f2", 0); ok {
+		t.Errorf("ordinary rev-0 remote cache entry survived reconcileObservedAttr")
 	}
 }
 
 // TestEventLandedDoesNotRollBackHandleWithNewerObservedRev verifies that an
 // EventLanded carrying rev=5 does not roll back an open handle that already
-// observed a newer rev=6 (e.g. a post-commit foreign append).
+// observed a newer rev=6 (e.g. a post-commit foreign append), and forces
+// read-time revalidation so a lower-rev commit onto a foreign replacement
+// cannot keep serving a stale size.
 func TestEventLandedDoesNotRollBackHandleWithNewerObservedRev(t *testing.T) {
 	bus := fs.NewEventBus()
 	c, err := New(Options{Events: bus, MaxSize: 1 << 20, MaxFileSize: 1 << 20})
@@ -449,17 +470,18 @@ func TestEventLandedDoesNotRollBackHandleWithNewerObservedRev(t *testing.T) {
 	bus.Emit(fs.Event{Kind: fs.EventLanded, Path: "/f", Rev: 5, Size: 6, HasSize: true})
 
 	h.mu.Lock()
-	gotRev, gotSize := h.rev, h.size
+	gotRev, gotSize, gotReval := h.rev, h.size, h.revalidate
 	h.mu.Unlock()
-	if gotRev != 6 || gotSize != 9 {
-		t.Errorf("handle after older EventLanded = (rev=%d size=%d), want (6, 9)", gotRev, gotSize)
+	if gotRev != 6 || gotSize != 9 || !gotReval {
+		t.Errorf("handle after older EventLanded = (rev=%d size=%d reval=%v), want (6, 9, true)", gotRev, gotSize, gotReval)
 	}
 }
 
 // TestNonAuthoritativeLookupDoesNotRepinReaderToDifferentResourceID verifies
 // that a stale cached OpLookup row for an older replaced object (objectID="A",
 // rev=4, size=3) cannot repin an open reader already pinned to replacement
-// object B (objectID="B", rev=1, size=6).
+// object B (objectID="B", rev=1, size=6), while an authoritative remote
+// OpLookup (AttrAuthoritative=true from a remote HEAD) DOES repin the reader.
 func TestNonAuthoritativeLookupDoesNotRepinReaderToDifferentResourceID(t *testing.T) {
 	c, err := New(Options{MaxSize: 1 << 20, MaxFileSize: 1 << 20})
 	if err != nil {
@@ -476,7 +498,7 @@ func TestNonAuthoritativeLookupDoesNotRepinReaderToDifferentResourceID(t *testin
 		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Size: 3, Rev: 4, ResourceID: "obj-A"}}, nil
 	})
 	if err != nil {
-		t.Fatalf("lookup: %v", err)
+		t.Fatalf("cached lookup: %v", err)
 	}
 
 	h.mu.Lock()
@@ -487,6 +509,27 @@ func TestNonAuthoritativeLookupDoesNotRepinReaderToDifferentResourceID(t *testin
 	}
 	if _, ok := c.mem.Get("/f", 1); !ok {
 		t.Errorf("stale cross-object OpLookup swept cached image for obj-B")
+	}
+
+	// An authoritative remote HEAD OpLookup reporting a real replacement object
+	// C (rev=1, size=9) must repin the reader and sweep obj-B's cached image.
+	_, err = c.Do(context.Background(), &fs.Op{Kind: fs.OpLookup, Path: "/f"}, func(context.Context, *fs.Op) (fs.Result, error) {
+		return fs.Result{
+			Attr:              &fs.Attr{Kind: fs.KindFile, Size: 9, Rev: 1, ResourceID: "obj-C"},
+			AttrAuthoritative: true,
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("remote lookup: %v", err)
+	}
+	h.mu.Lock()
+	gotRev, gotSize, gotObj = h.rev, h.size, h.objectID
+	h.mu.Unlock()
+	if gotRev != 1 || gotSize != 9 || gotObj != "obj-C" {
+		t.Errorf("handle after authoritative remote OpLookup = (rev=%d size=%d obj=%q), want (1, 9, obj-C)", gotRev, gotSize, gotObj)
+	}
+	if _, ok := c.mem.Get("/f", 1); ok {
+		t.Errorf("authoritative remote replacement OpLookup did not sweep stale obj-B image")
 	}
 }
 
@@ -517,6 +560,9 @@ func TestRevalidateRevisionAdvancesIdentityGenAgainstParallelStaleHead(t *testin
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer ts.Close()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	defer release()
 
 	cl := client.New(ts.URL, "")
 	c, err := New(Options{MaxSize: 1 << 20, MaxFileSize: 1 << 20, PrefetchClient: cl})
@@ -544,7 +590,7 @@ func TestRevalidateRevisionAdvancesIdentityGenAgainstParallelStaleHead(t *testin
 
 	// Now release the delayed first HEAD (rev=5, size=3): it must see the
 	// bumped identityGen and refuse to overwrite (rev=6, size=6).
-	close(releaseFirst)
+	release()
 	if pinned1 := <-firstDone; pinned1 {
 		t.Errorf("delayed first revalidateRevision returned pinned=true, want false")
 	}

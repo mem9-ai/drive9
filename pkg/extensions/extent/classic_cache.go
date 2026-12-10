@@ -254,6 +254,21 @@ func (c *classicLayoutCache) setUnverified(unverified bool) {
 	c.nextSeq.Store(seq)
 }
 
+func (c *classicLayoutCache) markVerifiedIfUnverified() {
+	if c == nil || !c.unverified.Load() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.unverified.Load() {
+		return
+	}
+	c.unverified.Store(false)
+	seq := c.nextSeq.Load() + 1
+	c.globalSeq = seq
+	c.nextSeq.Store(seq)
+}
+
 // ClassicEpoch returns the current invalidation epoch for fencing external
 // classic-layout observations (such as core.Core HEAD stats).
 func (h *Handler) ClassicEpoch() uint64 {
@@ -261,6 +276,22 @@ func (h *Handler) ClassicEpoch() uint64 {
 		return 0
 	}
 	return h.classic.currentEpoch()
+}
+
+// MarkClassicVerified marks an SSE-backed classic-layout cache verified after
+// the stream's initial catch-up completes. Steady-state calls while already
+// verified are lock-free no-ops.
+func (h *Handler) MarkClassicVerified() {
+	if h == nil {
+		return
+	}
+	h.classic.markVerifiedIfUnverified()
+}
+
+// ClassicVerified reports whether the classic-layout cache is enabled and
+// currently verified against foreign invalidations.
+func (h *Handler) ClassicVerified() bool {
+	return h != nil && h.classic != nil && !h.classic.unverified.Load()
 }
 
 // MarkClassic records that path at (rev, resourceID) was authoritatively

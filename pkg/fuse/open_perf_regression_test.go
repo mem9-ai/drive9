@@ -149,6 +149,9 @@ func newDefaultStackTestRuntime(t *testing.T, b *testbackend.Backend, batchWindo
 	t.Cleanup(func() {
 		_ = rt.stop(context.Background())
 	})
+	// buildViewRuntime does not call rt.start(ctx); mark initial SSE catch-up
+	// complete for steady-state default-stack performance tests.
+	rt.fs.events.Emit(fs.Event{Kind: fs.EventVerified, Path: "/"})
 	return rt, counts
 }
 
@@ -1160,4 +1163,149 @@ func TestExtentInodeAcceptedShrinkInFallbackOpenAndPostInvalidationListing(t *te
 			t.Errorf("post-invalidation zero-truncate extent listing = (size=%d rev=%d), want (0, 5)", truncSize, truncRev)
 		}
 	})
+
+	t.Run("local-growth-after-listing-snapshot-not-shrunk-by-newer-rev-row", func(t *testing.T) {
+		inodes := NewInodeToPath()
+		ino, _, _, _, _ := inodes.EnsureInodeFromListing("/ext-grow.bin", &fs.Attr{
+			Kind: fs.KindFile, Size: 6, Rev: 4, Mode: 0o644, ExtentIno: 42,
+		}, inodes.CurrentMetaSeq())
+
+		// Listing snapshot captured before a local write raised size from 6 to 9.
+		snapSeq := inodes.CurrentMetaSeq()
+		inodes.UpdateSize(ino, 9)
+
+		_, gotSize, _, _, _ := inodes.EnsureInodeFromListing("/ext-grow.bin", &fs.Attr{
+			Kind: fs.KindFile, Size: 6, Rev: 5, Mode: 0o644, ExtentIno: 42,
+		}, snapSeq)
+		if gotSize != 9 {
+			t.Errorf("listing row with newer rev shrunk post-snapshot local write size: got %d, want 9", gotSize)
+		}
+	})
+}
+
+// TestSSEClassicCacheStaysUnverifiedUntilFirstCatchup verifies that an
+// SSE-backed mount keeps its classic-layout open-skip cache unverified until
+// the first SSE catch-up heartbeat emits EventVerified: while the initial
+// /v1/events response is held open before catch-up, opens continue probing the
+// server; after catch-up completes, warm opens take the classic shortcut.
+func TestSSEClassicCacheStaysUnverifiedUntilFirstCatchup(t *testing.T) {
+	b := testbackend.NewBackend()
+	payload := bytes.Repeat([]byte("S"), 64*1024)
+	b.Seed("/catchup.bin", payload)
+
+	var heads atomic.Int32
+	sseConnected := make(chan struct{})
+	releaseCatchup := make(chan struct{})
+	var connOnce, relOnce sync.Once
+	release := func() { relOnce.Do(func() { close(releaseCatchup) }) }
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/status" && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":           "ok",
+				"max_upload_bytes": 1 << 30,
+				"inline_threshold": 50000,
+				"storage_capabilities": map[string]any{
+					"extent_content_layout_v2": true,
+				},
+			})
+			return
+		case r.URL.Path == "/v1/events" && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			connOnce.Do(func() { close(sseConnected) })
+			select {
+			case <-releaseCatchup:
+				_, _ = w.Write([]byte("event: heartbeat\ndata: {\"seq\":1}\n\n"))
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				<-r.Context().Done()
+			case <-r.Context().Done():
+			}
+			return
+		case r.Method == http.MethodHead && r.URL.Path == "/v1/fs/catchup.bin":
+			heads.Add(1)
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	t.Cleanup(release)
+
+	cl := client.New(ts.URL, "")
+	rt, err := buildViewRuntime(MountConfig{
+		Server:              ts.URL,
+		MountPoint:          t.TempDir(),
+		CacheDir:            t.TempDir(),
+		Extensions:          []string{"core", "writeback", "extent", "cache", "sse"},
+		WritePolicy:         "writeback",
+		SyncMode:            "strict",
+		WriteCacheFreeRatio: -1,
+		DiskReadCacheSize:   0,
+		ExtentCacheSize:     0,
+		DefaultOwner:        &Owner{UID: 1000, GID: 1000},
+	}, cl, "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.stop(context.Background()) })
+
+	var classicVerifier interface{ ClassicVerified() bool }
+	for _, h := range rt.fs.chain.Handlers() {
+		if cv, ok := h.(interface{ ClassicVerified() bool }); ok {
+			classicVerifier = cv
+			break
+		}
+	}
+	if classicVerifier == nil {
+		t.Fatal("extent handler missing ClassicVerified probe")
+	}
+	if err := rt.fs.chain.Start(context.Background()); err != nil {
+		t.Fatalf("rt.fs.chain.Start: %v", err)
+	}
+	select {
+	case <-sseConnected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SSE stream connection")
+	}
+
+	if classicVerifier.ClassicVerified() {
+		t.Errorf("ClassicVerified() = true before first SSE catch-up, want false")
+	}
+	f := rt.fs
+	var lout gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: testCaller()}, "catchup.bin", &lout); st != gofuse.OK {
+		t.Fatalf("Lookup before catch-up = %v", st)
+	}
+	// Before the first SSE catch-up heartbeat arrives, classic cache must stay
+	// unverified so Open continues probing the server.
+	heads.Store(0)
+	openReadRelease(t, f, lout.NodeId, payload)
+	if got := heads.Load(); got == 0 {
+		t.Errorf("Open before first SSE catch-up skipped remote HEAD (HEADs=%d)", got)
+	}
+
+	// Release the first catch-up heartbeat and wait for ClassicVerified().
+	release()
+	deadline := time.Now().Add(3 * time.Second)
+	for !classicVerifier.ClassicVerified() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for ClassicVerified() after initial SSE catch-up")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// After initial catch-up, first Open seeds classic cache and second skips HEAD.
+	heads.Store(0)
+	openReadRelease(t, f, lout.NodeId, payload)
+	heads.Store(0)
+	openReadRelease(t, f, lout.NodeId, payload)
+	if got := heads.Load(); got != 0 {
+		t.Errorf("warm Open after initial SSE catch-up HEADs = %d, want 0", got)
+	}
 }

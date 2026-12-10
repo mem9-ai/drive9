@@ -308,8 +308,11 @@ type Op struct {
 // Result is the operation reply; which fields are meaningful depends on
 // the OpKind.
 type Result struct {
-	Attr      *Attr     // OpLookup / OpGetAttr reply
-	Entries   []Entry   // OpList reply
+	Attr *Attr // OpLookup / OpGetAttr reply
+	// AttrAuthoritative reports that Attr came from a fresh remote stat/HEAD
+	// rather than a cached directory listing row.
+	AttrAuthoritative bool
+	Entries           []Entry // OpList reply
 	Data      []byte    // OpRead / OpReadlink reply
 	Handle    Handle    // OpCreate claim: head of the handle decorator chain
 	NodeId    uint64    // engine-assigned kernel inode, when the terminal owns identity (bridge mode); 0 = caller allocates

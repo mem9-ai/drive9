@@ -34,6 +34,15 @@ type SSE struct {
 	cancel     context.CancelFunc
 	doneCh     chan struct{}
 	unverified bool // caches may have filled while the stream was disconnected
+	onCurrent  func()
+}
+
+// SetCurrentObserver wires a callback invoked whenever the SSE stream reaches
+// an OnCurrent catch-up point (including the initial connect catch-up).
+func (w *SSE) SetCurrentObserver(fn func()) {
+	if w != nil {
+		w.onCurrent = fn
+	}
 }
 
 func New(opts Options) (*SSE, error) {
@@ -88,6 +97,9 @@ func (w *SSE) handleCurrent() {
 		w.emit(fs.Event{Kind: fs.EventUnverified, Path: "/"})
 		w.unverified = false
 		w.emit(fs.Event{Kind: fs.EventVerified, Path: "/"})
+	}
+	if w.onCurrent != nil {
+		w.onCurrent()
 	}
 }
 

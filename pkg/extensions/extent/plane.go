@@ -43,6 +43,9 @@ type Options struct {
 	// mounts without foreign-change invalidation coverage such as SSE or a
 	// pinned layer / exclusive single-mount contract).
 	DisableClassicCache bool
+	// StartClassicUnverified keeps the classic-layout cache unverified until
+	// the first EventVerified arrives (SSE initial catch-up).
+	StartClassicUnverified bool
 }
 
 // Handler routes extent files onto the engine plane.
@@ -73,6 +76,9 @@ func New(opts Options) *Handler {
 		// Only cache observed classic layout when an EventBus fences local
 		// mutations, SSE invalidations, and stream disconnects.
 		classic = newClassicLayoutCache(maxKnownClassicEntries)
+		if opts.StartClassicUnverified {
+			classic.setUnverified(true)
+		}
 	}
 	h := &Handler{
 		opts:    opts,

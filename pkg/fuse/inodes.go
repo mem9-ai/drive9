@@ -339,14 +339,21 @@ func (m *InodeToPath) EnsureInodeFromListing(path string, a *fs.Attr, snapshotSe
 		newerVerifiedRev := sameObj && a.Rev > 0 &&
 			((entry.Revision > 0 && a.Rev > entry.Revision) ||
 				(entry.Revision == 0 && entry.invalidatedSeq > 0 && (snapshotSeq == 0 || snapshotSeq >= entry.invalidatedSeq)))
+		localMutatedAfterSnap := sameObj && snapshotSeq > 0 && entry.metaSeq > snapshotSeq
 		if sameObj && applySize == 0 && entry.Size > 0 && !newerVerifiedRev {
 			applySize = entry.Size
 		}
+		if localMutatedAfterSnap && applySize < entry.Size {
+			// A local mutation (such as UpdateSize on an uncommitted write)
+			// raised entry.Size after this listing snapshot was taken; do not
+			// let the pre-write listing shrink it back down.
+			applySize = entry.Size
+		}
 		m.updateEntryLocked(entry, path, a.ResourceID, a.Nlink, isDir, applySize, a.Mtime)
-		if !isDir && (newerVerifiedRev || !sameObj) {
+		if !isDir && (newerVerifiedRev || !sameObj) && (!localMutatedAfterSnap || applySize >= entry.Size) {
 			// updateEntryLocked refuses to shrink extent-backed inodes against
 			// lagging size=0 rows, so explicitly apply accepted newer-revision
-			// or replaced-object sizes (including remote shrink/zero-truncate).
+			// or replaced-object sizes when no later local mutation raised it.
 			entry.Size = applySize
 		}
 		applyMissingOwnerLocked(entry, a)
