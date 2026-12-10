@@ -645,14 +645,16 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	if u.ledgerOwnedRefused(localPath) {
 		return 0, nil, errLedgerOwned
 	}
+	// Own the gate BEFORE checking namespace prerequisites and through cache
+	// cleanup, just like uploadOne. Checking BeforeUpload before acquiring the
+	// gate leaves a window where handleExclusiveAsyncUnlink can claim the gate,
+	// enqueue an async DELETE, and let a recreated staged image be uploaded by
+	// this worker without waiting for the DELETE.
+	release := u.acquirePath(localPath)
+	defer release()
 	if err := u.waitBeforeUpload(ctx, localPath); err != nil {
 		return 0, nil, err
 	}
-	// Own the gate through cache cleanup, just like uploadOne. A wait alone
-	// leaves a gap in which a background or second synchronous upload can
-	// publish the same generation and trigger a false revision conflict.
-	release := u.acquirePath(localPath)
-	defer release()
 	if u.isSelfFenced() {
 		return 0, nil, errLayerRolledBack
 	}
@@ -1006,15 +1008,10 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 	}
 
 	// Lock distinct paths in sorted order so concurrent batch workers can
-	// never deadlock on overlapping path gates.
+	// never deadlock on overlapping path gates. Acquire the per-path gates
+	// BEFORE checking BeforeUpload so an unlink/recreate cannot slip between
+	// the namespace barrier and gate acquisition.
 	sort.Strings(distinct)
-	if u.BeforeUpload != nil {
-		for _, p := range distinct {
-			if err := u.waitBeforeUploadBG(p); err != nil {
-				return true
-			}
-		}
-	}
 	releases := make([]func(), len(distinct))
 	for i, p := range distinct {
 		releases[i] = u.acquirePath(p)
@@ -1027,6 +1024,21 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 
 	for i, localPath := range distinct {
 		rel := releases[i]
+		if u.BeforeUpload != nil {
+			if err := u.waitBeforeUploadBG(localPath); err != nil {
+				rel()
+				if u.isSelfFenced() {
+					for j := len(distinct) - 1; j > i; j-- {
+						releases[j]()
+					}
+					for j := len(cands) - 1; j >= 0; j-- {
+						cands[j].release()
+					}
+					return true
+				}
+				continue
+			}
+		}
 		var stagingGens StagingGens
 		meta, data, state, viewErr := u.cache.GetMetaAndViewStateWithCallback(localPath, func() {
 			if u.SnapshotStagingGens != nil {
@@ -1221,11 +1233,11 @@ func (u *WriteBackUploader) acquirePath(localPath string) func() {
 }
 
 func (u *WriteBackUploader) uploadOne(localPath string) {
+	release := u.acquirePath(localPath)
+	defer release()
 	if err := u.waitBeforeUploadBG(localPath); err != nil {
 		return
 	}
-	release := u.acquirePath(localPath)
-	defer release()
 	if u.isSelfFenced() {
 		return
 	}

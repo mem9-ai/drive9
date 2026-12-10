@@ -530,3 +530,446 @@ func TestWriteBackCacheRenamePendingAsOverwrite(t *testing.T) {
 			meta.Kind, meta.BaseRev, meta.HasMode, meta.Mode, string(data))
 	}
 }
+
+func TestUploaderBeforeUploadRunsInsidePathGateDuringUnlinkRecreate(t *testing.T) {
+	b := testbackend.NewBackend()
+	var (
+		mu       sync.Mutex
+		timeline []string
+		putSeq   atomic.Int32
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+		if r.URL.Path == "/v1/status" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "inline_threshold": 50000})
+			return
+		}
+		if p == "/churn.txt" && r.Method == http.MethodPut {
+			n := putSeq.Add(1)
+			mu.Lock()
+			timeline = append(timeline, fmt.Sprintf("PUT-%d", n))
+			mu.Unlock()
+		}
+		if p == "/churn.txt" && r.Method == http.MethodDelete {
+			mu.Lock()
+			timeline = append(timeline, "DELETE")
+			mu.Unlock()
+		}
+		b.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	cl := client.New(ts.URL, "")
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/", Exclusive: true})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	dc := dircache.New(time.Hour)
+	dc.MarkSessionCreatedDir("/")
+	coreExt.Attach(dc)
+
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		Client:              cl,
+		RemoteRoot:          "/",
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		UploadConcurrency:   1,
+		LazyStaging:         true,
+		Exclusive:           true,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	wb.SetNamespaceCache(dc)
+	defer func() { _ = wb.Stop(context.Background()) }()
+
+	// Intercept BeforeUpload on the first call to verify the worker already
+	// holds the per-path upload gate while paused in BeforeUpload.
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+	var gateHeldDuringHook atomic.Bool
+	origBefore := wb.uploader.BeforeUpload
+	wb.uploader.BeforeUpload = func(ctx context.Context, localPath string) error {
+		if localPath == "/churn.txt" {
+			firstOnce.Do(func() {
+				if rel, got := wb.uploader.TryAcquirePath(localPath); got {
+					rel()
+					gateHeldDuringHook.Store(false)
+				} else {
+					gateHeldDuringHook.Store(true)
+				}
+				close(firstEntered)
+				<-releaseFirst
+			})
+		}
+		return origBefore(ctx, localPath)
+	}
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+
+	// Create and close v1 so the background uploader pops /churn.txt.
+	res1, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/churn.txt",
+		Flags: uint32(syscall.O_CREAT | syscall.O_EXCL | syscall.O_WRONLY),
+		Mode:  0o644,
+	})
+	if err != nil {
+		t.Fatalf("create v1: %v", err)
+	}
+	if err := res1.Handle.Write(ctx, 0, []byte("v1")); err != nil {
+		t.Fatalf("write v1: %v", err)
+	}
+	if err := res1.Handle.Flush(ctx); err != nil {
+		t.Fatalf("flush v1: %v", err)
+	}
+	if err := res1.Handle.Release(ctx); err != nil {
+		t.Fatalf("release v1: %v", err)
+	}
+
+	select {
+	case <-firstEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for uploader to enter BeforeUpload")
+	}
+	if !gateHeldDuringHook.Load() {
+		close(releaseFirst)
+		t.Fatal("uploader entered BeforeUpload without holding per-path gate")
+	}
+
+	// Unlink concurrently while the worker is paused inside BeforeUpload:
+	// because the worker holds the path gate, Unlink must wait for v1's upload
+	// to finish before enqueuing DELETE rather than racing ahead.
+	unlinkDone := make(chan error, 1)
+	go func() {
+		_, uerr := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpUnlink, Path: "/churn.txt"})
+		unlinkDone <- uerr
+	}()
+
+	select {
+	case uerr := <-unlinkDone:
+		close(releaseFirst)
+		t.Fatalf("Unlink returned early (%v) while worker held path gate in BeforeUpload", uerr)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(releaseFirst)
+	select {
+	case uerr := <-unlinkDone:
+		if uerr != nil {
+			t.Fatalf("Unlink: %v", uerr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Unlink after releasing BeforeUpload")
+	}
+
+	// Recreate v2 immediately after Unlink; its PUT must strictly follow DELETE.
+	res2, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/churn.txt",
+		Flags: uint32(syscall.O_CREAT | syscall.O_EXCL | syscall.O_WRONLY),
+		Mode:  0o644,
+	})
+	if err != nil {
+		t.Fatalf("create v2: %v", err)
+	}
+	if err := res2.Handle.Write(ctx, 0, []byte("v2-recreated")); err != nil {
+		t.Fatalf("write v2: %v", err)
+	}
+	if err := res2.Handle.Flush(ctx); err != nil {
+		t.Fatalf("flush v2: %v", err)
+	}
+	if err := res2.Handle.Release(ctx); err != nil {
+		t.Fatalf("release v2: %v", err)
+	}
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+
+	mu.Lock()
+	gotTimeline := append([]string(nil), timeline...)
+	mu.Unlock()
+	if strings.Join(gotTimeline, ",") != "PUT-1,DELETE,PUT-2" {
+		t.Fatalf("causal timeline = %v, want [PUT-1 DELETE PUT-2]", gotTimeline)
+	}
+	if node, ok := b.Node("/churn.txt"); !ok || string(node.Data) != "v2-recreated" {
+		t.Fatalf("remote /churn.txt = (%v, %q), want v2-recreated", ok, string(node.Data))
+	}
+}
+
+func TestTryUploadBatchBeforeUploadErrorDoesNotDropSiblingPaths(t *testing.T) {
+	b := testbackend.NewBackend()
+	var batchCalls atomic.Int32
+	var bwMu sync.Mutex
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/status":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":           "ok",
+				"inline_threshold": 50000,
+				"storage_capabilities": map[string]any{
+					"batch_write_mode_v1": true,
+				},
+			})
+			return
+		case r.URL.Path == "/v1/fs:batch-write" && r.Method == http.MethodPost:
+			batchCalls.Add(1)
+			var req struct {
+				Items []struct {
+					Path string `json:"path"`
+					Data []byte `json:"data"`
+				} `json:"items"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			type itemRes struct {
+				Path     string `json:"path"`
+				Status   int    `json:"status"`
+				Revision int64  `json:"revision"`
+			}
+			bwMu.Lock()
+			res := make([]itemRes, 0, len(req.Items))
+			for _, it := range req.Items {
+				b.Seed(it.Path, it.Data)
+				node, _ := b.Node(it.Path)
+				res = append(res, itemRes{Path: it.Path, Status: http.StatusOK, Revision: node.Rev})
+			}
+			bwMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": res})
+			return
+		}
+		b.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	cl := client.New(ts.URL, "")
+	cache, err := staging.NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewWriteBackCache: %v", err)
+	}
+	for _, p := range []string{"/b1.txt", "/b2.txt", "/b3.txt"} {
+		if err := cache.PutWithBaseRev(p, []byte("body-"+p), 0, staging.PendingNew, 0); err != nil {
+			t.Fatalf("Put(%s): %v", p, err)
+		}
+	}
+
+	up := NewWriteBackUploader(cl, cache, 1, "/")
+	up.ConfigureBatchWrite(80*time.Millisecond, 16, 1<<20)
+	up.BeforeUpload = func(_ context.Context, localPath string) error {
+		if localPath == "/b1.txt" {
+			return fmt.Errorf("simulated barrier error for %s", localPath)
+		}
+		return nil
+	}
+	defer up.DrainAll()
+
+	up.Submit("/b1.txt")
+	up.Submit("/b2.txt")
+	up.Submit("/b3.txt")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		n2, ok2 := b.Node("/b2.txt")
+		n3, ok3 := b.Node("/b3.txt")
+		if ok2 && ok3 && string(n2.Data) == "body-/b2.txt" && string(n3.Data) == "body-/b3.txt" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sibling batch paths were dropped after /b1.txt BeforeUpload error (ok2=%v ok3=%v)", ok2, ok3)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok1 := b.Node("/b1.txt"); ok1 {
+		t.Fatal("/b1.txt should not have uploaded after BeforeUpload returned error")
+	}
+	if batchCalls.Load() == 0 {
+		t.Fatalf("expected /b2.txt and /b3.txt to land via batch-write")
+	}
+}
+
+func TestOpListPendingDirIncludesAlreadyLandedChildren(t *testing.T) {
+	b := testbackend.NewBackend()
+	mkdirStarted := make(chan struct{})
+	releaseMkdir := make(chan struct{})
+	var mkdirOnce sync.Once
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+		if r.URL.Path == "/v1/status" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "inline_threshold": 50000})
+			return
+		}
+		if p == "/pdir" && r.Method == http.MethodPost && r.URL.Query().Has("mkdir") {
+			mkdirOnce.Do(func() { close(mkdirStarted) })
+			<-releaseMkdir
+		}
+		b.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	defer func() {
+		select {
+		case <-releaseMkdir:
+		default:
+			close(releaseMkdir)
+		}
+	}()
+
+	cl := client.New(ts.URL, "")
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/", Exclusive: true})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	dc := dircache.New(time.Hour)
+	dc.MarkSessionCreatedDir("/")
+	coreExt.Attach(dc)
+
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		Client:              cl,
+		RemoteRoot:          "/",
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		UploadConcurrency:   1,
+		LazyStaging:         true,
+		Exclusive:           true,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	wb.SetNamespaceCache(dc)
+	defer func() { _ = wb.Stop(context.Background()) }()
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+
+	// Async Mkdir("/pdir") stays in pendingDirs while POST ?mkdir is blocked.
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpMkdir, Path: "/pdir", Mode: 0o755}); err != nil {
+		t.Fatalf("OpMkdir(/pdir): %v", err)
+	}
+	select {
+	case <-mkdirStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async mkdir /pdir to start")
+	}
+
+	// Create and close /pdir/child.txt; its upload lands past the pending ancestor mkdir.
+	res, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/pdir/child.txt",
+		Flags: uint32(syscall.O_CREAT | syscall.O_EXCL | syscall.O_WRONLY),
+		Mode:  0o644,
+	})
+	if err != nil {
+		t.Fatalf("OpCreate(/pdir/child.txt): %v", err)
+	}
+	if err := res.Handle.Write(ctx, 0, []byte("landed-bytes")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := res.Handle.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := res.Handle.Release(ctx); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	// Wait until /pdir/child.txt lands remotely and its staged wbCache entry is removed,
+	// while /pdir is still pending.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, remoteOK := b.Node("/pdir/child.txt")
+		stillCached := wb.wbCache.HasMeta("/pdir/child.txt")
+		if remoteOK && !stillCached {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for child upload to land (remoteOK=%v stillCached=%v)", remoteOK, stillCached)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, pending := wb.asyncNS.IsPendingDir("/pdir"); !pending {
+		t.Fatal("expected /pdir to still be pending while mkdir is blocked")
+	}
+
+	// OpList("/pdir") must include already-landed child.txt despite /pdir being pending.
+	listRes, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpList, Path: "/pdir"})
+	if err != nil {
+		t.Fatalf("OpList(/pdir): %v", err)
+	}
+	foundChild := false
+	for _, e := range listRes.Entries {
+		if e.Name == "child.txt" && e.Attr.Size == int64(len("landed-bytes")) {
+			foundChild = true
+			break
+		}
+	}
+	if !foundChild {
+		t.Fatalf("OpList(/pdir) omitted already-landed child.txt: entries=%+v", listRes.Entries)
+	}
+
+	close(releaseMkdir)
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+}
+
+func TestAsyncNamespaceNewerSuccessRetiresOlderInFlightFailure(t *testing.T) {
+	deleteStarted := make(chan struct{})
+	releaseDelete := make(chan struct{})
+	var delOnce sync.Once
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+		if p == "/flaky" && r.Method == http.MethodDelete {
+			delOnce.Do(func() { close(deleteStarted) })
+			<-releaseDelete
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	cl := client.New(ts.URL, "")
+	q := newAsyncNamespaceQueue(cl, "/", 2, nil)
+	defer q.Stop()
+
+	// Op 1: Rmdir("/flaky") starts and blocks in flight.
+	if err := q.EnqueueRmdir("/flaky"); err != nil {
+		t.Fatalf("EnqueueRmdir: %v", err)
+	}
+	select {
+	case <-deleteStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Rmdir to start")
+	}
+
+	// Op 2: while Op 1 is in flight, enqueue Mkdir("/flaky") which will run after Op 1 fails.
+	if err := q.EnqueueMkdir("/flaky", 0o755); err != nil {
+		t.Fatalf("EnqueueMkdir: %v", err)
+	}
+
+	// Release Op 1 to fail permanently; Op 2 then runs and succeeds.
+	close(releaseDelete)
+	if err := q.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle returned obsolete error after newer op succeeded: %v", err)
+	}
+	if err := q.WaitPath(context.Background(), "/flaky"); err != nil {
+		t.Fatalf("WaitPath(/flaky) = %v, want nil", err)
+	}
+	if n := q.FailedCount(); n != 0 {
+		t.Fatalf("FailedCount = %d, want 0", n)
+	}
+	if err := q.TerminalError(); err != nil {
+		t.Fatalf("TerminalError = %v, want nil", err)
+	}
+}

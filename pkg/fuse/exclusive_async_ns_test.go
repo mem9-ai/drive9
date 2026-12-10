@@ -17,6 +17,8 @@ import (
 
 	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fs"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/dircache"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
 
@@ -246,6 +248,12 @@ func TestExclusiveAsyncMkdirAndCpRTree(t *testing.T) {
 		})
 	}
 
+	// Mirror kernel VFS: Lookup before Mkdir establishes negative cache on cold root.
+	var preLookup gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "tree", &preLookup); st != gofuse.ENOENT {
+		t.Fatalf("Lookup(/tree) = %v, want ENOENT", st)
+	}
+
 	counts.reset()
 	treeIno := mkdir(1, "tree", 0o755)
 	sub1Ino := mkdir(treeIno, "sub1", 0o700)
@@ -320,6 +328,10 @@ func TestExclusiveTempFileCreateRenameCoalescingAbsentAndOverwrite(t *testing.T)
 	f := rt.fs
 	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
 
+	var workLookup gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "work", &workLookup); st != gofuse.ENOENT {
+		t.Fatalf("Lookup(/work) = %v, want ENOENT", st)
+	}
 	var workOut gofuse.EntryOut
 	if st := f.Mkdir(nil, &gofuse.MkdirIn{
 		InHeader: gofuse.InHeader{NodeId: 1, Caller: caller},
@@ -561,8 +573,21 @@ func TestExclusiveFsyncDirWaitsForAsyncNamespace(t *testing.T) {
 	}
 
 	rt, _ := newExclusiveAsyncNSTestRuntime(t, b, 0, 0, hook)
+	defer func() {
+		select {
+		case <-releaseMkdir:
+		default:
+			close(releaseMkdir)
+		}
+	}()
 	f := rt.fs
 	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+
+	// Mirror kernel VFS Lookup before Mkdir so cold root proves /syncdir absent.
+	var lookupOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "syncdir", &lookupOut); st != gofuse.ENOENT {
+		t.Fatalf("Lookup(/syncdir) = %v, want ENOENT", st)
+	}
 
 	var out gofuse.EntryOut
 	if st := f.Mkdir(nil, &gofuse.MkdirIn{
@@ -598,4 +623,372 @@ func TestExclusiveFsyncDirWaitsForAsyncNamespace(t *testing.T) {
 	if node, ok := b.Node("/syncdir"); !ok || !node.IsDir {
 		t.Fatalf("expected /syncdir remotely after FsyncDir")
 	}
+}
+
+func TestExclusiveAsyncMkdirZeroModeTombstonedParentAndColdEExist(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/coldfile", []byte("keep"))
+	b.SetNodeMode("/coldfile", 0o640)
+	b.SeedDir("/colddir", 0o700)
+	b.SeedDir("/tombparent", 0o755)
+
+	rmdirStarted := make(chan struct{})
+	releaseRmdir := make(chan struct{})
+	var rmdirOnce sync.Once
+	hook := func(w http.ResponseWriter, r *http.Request) bool {
+		p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+		if r.Method == http.MethodPost && r.URL.Query().Has("mkdir") {
+			if _, exists := b.Node(p); exists {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "already exists"})
+				return true
+			}
+		}
+		if r.Method == http.MethodDelete && p == "/tombparent" {
+			rmdirOnce.Do(func() { close(rmdirStarted) })
+			<-releaseRmdir
+		}
+		return false
+	}
+
+	rt, counts := newExclusiveAsyncNSTestRuntime(t, b, 0, 0, hook)
+	defer func() {
+		select {
+		case <-releaseRmdir:
+		default:
+			close(releaseRmdir)
+		}
+	}()
+	f := rt.fs
+	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+
+	// 1. Cold remote existing file and dir without prior listing must return EEXIST
+	// and must not chmod the existing remote nodes.
+	var coldFileOut gofuse.EntryOut
+	if st := f.Mkdir(nil, &gofuse.MkdirIn{
+		InHeader: gofuse.InHeader{NodeId: 1, Caller: caller},
+		Mode:     0o755,
+	}, "coldfile", &coldFileOut); st != gofuse.Status(syscall.EEXIST) {
+		t.Fatalf("Mkdir(/coldfile) on cold existing file = %v, want EEXIST", st)
+	}
+	var coldDirOut gofuse.EntryOut
+	if st := f.Mkdir(nil, &gofuse.MkdirIn{
+		InHeader: gofuse.InHeader{NodeId: 1, Caller: caller},
+		Mode:     0o755,
+	}, "colddir", &coldDirOut); st != gofuse.Status(syscall.EEXIST) {
+		t.Fatalf("Mkdir(/colddir) on cold existing dir = %v, want EEXIST", st)
+	}
+	if counts.chmods.Load() != 0 {
+		t.Fatalf("expected 0 chmods on cold EEXIST mkdir, got %d", counts.chmods.Load())
+	}
+	if n, ok := b.Node("/coldfile"); !ok || n.IsDir || n.Mode&0o777 != 0o640 {
+		t.Fatalf("/coldfile corrupted after EEXIST mkdir: ok=%v node=%+v", ok, n)
+	}
+	if n, ok := b.Node("/colddir"); !ok || !n.IsDir || n.Mode&0o777 != 0o700 {
+		t.Fatalf("/colddir mode corrupted after EEXIST mkdir: ok=%v node=%+v", ok, n)
+	}
+
+	// 2. Explicit mkdir(path, 0000) preserves zero mode locally and remotely.
+	var negLookup gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "locked", &negLookup); st != gofuse.ENOENT {
+		t.Fatalf("Lookup(/locked) = %v, want ENOENT", st)
+	}
+	var lockedOut gofuse.EntryOut
+	if st := f.Mkdir(nil, &gofuse.MkdirIn{
+		InHeader: gofuse.InHeader{NodeId: 1, Caller: caller},
+		Mode:     0,
+	}, "locked", &lockedOut); st != gofuse.OK {
+		t.Fatalf("Mkdir(/locked, 0000) = %v", st)
+	}
+	if lockedOut.Mode&0o777 != 0 {
+		t.Fatalf("immediate Mkdir(/locked, 0000) mode = %o, want 0", lockedOut.Mode&0o777)
+	}
+
+	// 3. Mkdir under a tombstoned parent must fail with ENOENT.
+	var tpLookup gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "tombparent", &tpLookup); st != gofuse.OK {
+		t.Fatalf("Lookup(/tombparent) = %v", st)
+	}
+	runReadDirPlus(t, f, tpLookup.NodeId)
+	if st := f.Rmdir(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "tombparent"); st != gofuse.OK {
+		t.Fatalf("Rmdir(/tombparent) = %v", st)
+	}
+	select {
+	case <-rmdirStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async Rmdir(/tombparent)")
+	}
+	if _, err := f.chain.Dispatch(context.Background(), &fs.Op{
+		Kind: fs.OpMkdir,
+		Path: "/tombparent/child",
+		Mode: 0o755,
+	}); fs.StatusOf(err) != gofuse.ENOENT {
+		t.Fatalf("OpMkdir under tombstoned parent = %v, want ENOENT", err)
+	}
+
+	close(releaseRmdir)
+	if resp := f.Drain(context.Background()); !resp.OK {
+		t.Fatalf("Drain failed: %+v", resp)
+	}
+	if n, ok := b.Node("/locked"); !ok || !n.IsDir || n.Mode&0o777 != 0 {
+		t.Fatalf("remote /locked after Drain = (ok=%v, node=%+v), want dir mode 0000", ok, n)
+	}
+}
+
+func TestExclusiveRenameInCachedDirUpdatesDirCacheAndBlocksRmdir(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.SeedDir("/d", 0o755)
+	b.Seed("/d/a", []byte("alpha"))
+	b.SetNodeMode("/d/a", 0o640)
+	b.SeedDir("/d2", 0o755)
+	b.Seed("/d2/src", []byte("new-small"))
+	b.SetNodeMode("/d2/src", 0o644)
+	b.Seed("/d2/dst", []byte("old-much-larger-body"))
+	b.SetNodeMode("/d2/dst", 0o600)
+	b.SeedDir("/d3", 0o755)
+	b.Seed("/d3/x", []byte("xxx"))
+
+	hook := func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodDelete && r.URL.Query().Get("kind") == "dir" {
+			p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+			prefix := strings.TrimSuffix(p, "/") + "/"
+			for k := range b.Snapshot() {
+				if strings.HasPrefix(k, prefix) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": "directory not empty"})
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	rt, _ := newExclusiveAsyncNSTestRuntime(t, b, 0, 0, hook)
+	f := rt.fs
+	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+
+	// Case 1: rename /d/a -> /d/b inside complete-listed /d.
+	var dOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "d", &dOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/d) = %v", st)
+	}
+	runReadDirPlus(t, f, dOut.NodeId)
+	if st := f.Rename(nil, &gofuse.RenameIn{
+		InHeader: gofuse.InHeader{NodeId: dOut.NodeId, Caller: caller},
+		Newdir:   dOut.NodeId,
+	}, "a", "b"); st != gofuse.OK {
+		t.Fatalf("Rename(/d/a -> /d/b) = %v", st)
+	}
+	var bOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: dOut.NodeId, Caller: caller}, "b", &bOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/d/b) after rename = %v, want OK", st)
+	}
+	if bOut.Size != uint64(len("alpha")) || bOut.Mode&0o777 != 0o640 {
+		t.Fatalf("Lookup(/d/b) attr = (size=%d mode=%o), want (size=%d mode=640)", bOut.Size, bOut.Mode&0o777, len("alpha"))
+	}
+	if st := f.Rmdir(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "d"); st != gofuse.Status(syscall.ENOTEMPTY) {
+		t.Fatalf("Rmdir(/d) with renamed /d/b present = %v, want ENOTEMPTY", st)
+	}
+	if st := f.Unlink(nil, &gofuse.InHeader{NodeId: dOut.NodeId, Caller: caller}, "b"); st != gofuse.OK {
+		t.Fatalf("Unlink(/d/b) = %v", st)
+	}
+	if st := f.Rmdir(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "d"); st != gofuse.OK {
+		t.Fatalf("Rmdir(/d) after removing /d/b = %v, want OK", st)
+	}
+
+	// Case 2: rename /d2/src replacing existing /d2/dst updates cached attrs.
+	var d2Out gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "d2", &d2Out); st != gofuse.OK {
+		t.Fatalf("Lookup(/d2) = %v", st)
+	}
+	runReadDirPlus(t, f, d2Out.NodeId)
+	if st := f.Rename(nil, &gofuse.RenameIn{
+		InHeader: gofuse.InHeader{NodeId: d2Out.NodeId, Caller: caller},
+		Newdir:   d2Out.NodeId,
+	}, "src", "dst"); st != gofuse.OK {
+		t.Fatalf("Rename(/d2/src -> /d2/dst) = %v", st)
+	}
+	var dstOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: d2Out.NodeId, Caller: caller}, "dst", &dstOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/d2/dst) after replacement rename = %v, want OK", st)
+	}
+	if dstOut.Size != uint64(len("new-small")) || dstOut.Mode&0o777 != 0o644 {
+		t.Fatalf("replaced /d2/dst attr = (size=%d mode=%o), want (size=%d mode=644)",
+			dstOut.Size, dstOut.Mode&0o777, len("new-small"))
+	}
+
+	// Case 3: inode-less rename AND non-rename EventInvalidated invalidate parent DirCache.
+	var d3Out gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "d3", &d3Out); st != gofuse.OK {
+		t.Fatalf("Lookup(/d3) = %v", st)
+	}
+	dc := f.Ctx.DirCache.(*dircache.DirCache)
+	tok := dc.BeginObservation("/d3")
+	dc.InstallListing("/d3", []fs.DirEntryInfo{{Name: "x", Size: 3, Mode: 0o644, HasMode: true}}, tok)
+	if !dc.CanAnswerMisses("/d3") {
+		t.Fatal("expected /d3 to be complete after InstallListing")
+	}
+	// /d3/x has no inode entry in f.inodes; Rename must invalidate /d3 instead of hiding /d3/y.
+	if st := f.Rename(nil, &gofuse.RenameIn{
+		InHeader: gofuse.InHeader{NodeId: d3Out.NodeId, Caller: caller},
+		Newdir:   d3Out.NodeId,
+	}, "x", "y"); st != gofuse.OK {
+		t.Fatalf("inode-less Rename(/d3/x -> /d3/y) = %v", st)
+	}
+	var yOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: d3Out.NodeId, Caller: caller}, "y", &yOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/d3/y) after inode-less rename = %v, want OK", st)
+	}
+	if st := f.Rmdir(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "d3"); st != gofuse.Status(syscall.ENOTEMPTY) {
+		t.Fatalf("Rmdir(/d3) after inode-less rename = %v, want ENOTEMPTY", st)
+	}
+
+	// Non-rename EventInvalidated must still invalidate parent DirCache.
+	runReadDirPlus(t, f, d3Out.NodeId)
+	if !dc.CanAnswerMisses("/d3") {
+		t.Fatal("expected /d3 complete after ReadDirPlus")
+	}
+	f.events.Emit(fs.Event{Kind: fs.EventInvalidated, Path: "/d3/y"})
+	if dc.CanAnswerMisses("/d3") {
+		t.Fatal("non-rename EventInvalidated left parent /d3 DirCache complete")
+	}
+}
+
+func TestExclusiveRenameDoesNotCoalesceOverwriteOntoAppendLogTarget(t *testing.T) {
+	runCase := func(t *testing.T, withExtent bool) {
+		t.Helper()
+		b := testbackend.NewBackend()
+		counts := &asyncNSTraffic{}
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/v1/status" && r.Method == http.MethodGet:
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status":           "ok",
+					"max_upload_bytes": 1 << 30,
+					"inline_threshold": 50000,
+					"storage_capabilities": map[string]any{
+						"extent_content_layout_v2": withExtent,
+						"batch_write_mode_v1":      true,
+					},
+				})
+				return
+			case r.Method == http.MethodPost && r.URL.Query().Has("rename"):
+				counts.renames.Add(1)
+			case r.Method == http.MethodPut:
+				counts.puts.Add(1)
+			}
+			b.ServeHTTP(w, r)
+		}))
+		defer ts.Close()
+
+		exts := []string{"core", "writeback", "appendlog", "xattr", "specials", "renameguard", "cache"}
+		if withExtent {
+			exts = append(exts, "extent")
+		}
+		cl := client.New(ts.URL, "")
+		cfg := MountConfig{
+			Server:                 ts.URL,
+			MountPoint:             t.TempDir(),
+			CacheDir:               t.TempDir(),
+			Extensions:             exts,
+			WritePolicy:            "writeback",
+			SyncMode:               "strict",
+			Exclusive:              true,
+			AppendLogPatterns:      []string{"**/*.log"},
+			WriteCacheFreeRatio:    -1,
+			DiskReadCacheSize:      0,
+			ExtentCacheSize:        0,
+			WriteBackBatchWindow:   150 * time.Millisecond,
+			WriteBackBatchMaxFiles: 32,
+			WriteBackBatchMaxBytes: 1 << 20,
+			WritebackLazyStaging:   true,
+			UploadConcurrency:      1,
+			DefaultOwner:           &Owner{UID: 1000, GID: 1000},
+		}
+		rt, err := buildViewRuntime(cfg, cl, "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("buildViewRuntime: %v", err)
+		}
+		t.Cleanup(func() { _ = rt.stop(context.Background()) })
+		f := rt.fs
+		caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+
+		// Create /work and a landed classic/append-log target /work/app.log.
+		var wLookup gofuse.EntryOut
+		if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "work", &wLookup); st != gofuse.ENOENT {
+			t.Fatalf("Lookup(/work) = %v", st)
+		}
+		var workOut gofuse.EntryOut
+		if st := f.Mkdir(nil, &gofuse.MkdirIn{
+			InHeader: gofuse.InHeader{NodeId: 1, Caller: caller},
+			Mode:     0o755,
+		}, "work", &workOut); st != gofuse.OK {
+			t.Fatalf("Mkdir(/work) = %v", st)
+		}
+		workIno := workOut.NodeId
+
+		createWriteClose := func(name string, body []byte) {
+			t.Helper()
+			var out gofuse.CreateOut
+			if st := f.Create(nil, &gofuse.CreateIn{
+				InHeader: gofuse.InHeader{NodeId: workIno, Caller: caller},
+				Flags:    uint32(syscall.O_CREAT | syscall.O_EXCL | syscall.O_WRONLY),
+				Mode:     0o644,
+			}, name, &out); st != gofuse.OK {
+				t.Fatalf("Create(%q) = %v", name, st)
+			}
+			if _, st := f.Write(nil, &gofuse.WriteIn{
+				InHeader: gofuse.InHeader{NodeId: out.NodeId, Caller: caller},
+				Fh:       out.Fh,
+			}, body); st != gofuse.OK {
+				t.Fatalf("Write(%q) = %v", name, st)
+			}
+			if st := f.Flush(nil, &gofuse.FlushIn{
+				InHeader: gofuse.InHeader{NodeId: out.NodeId, Caller: caller},
+				Fh:       out.Fh,
+			}); st != gofuse.OK {
+				t.Fatalf("Flush(%q) = %v", name, st)
+			}
+			f.Release(nil, &gofuse.ReleaseIn{
+				InHeader: gofuse.InHeader{NodeId: out.NodeId, Caller: caller},
+				Fh:       out.Fh,
+			})
+		}
+
+		// Seed /work/app.log and drain so landedRecord + DirCache know it.
+		createWriteClose("app.log", []byte("orig-log\n"))
+		if resp := f.Drain(context.Background()); !resp.OK {
+			t.Fatalf("Drain seed failed: %+v", resp)
+		}
+
+		// Rename an unlanded temp file onto /work/app.log; must NOT coalesce
+		// into a classic PUT overwrite (must execute synchronous POST ?rename).
+		counts.reset()
+		createWriteClose("app.tmp", []byte("replaced-log\n"))
+		if st := f.Rename(nil, &gofuse.RenameIn{
+			InHeader: gofuse.InHeader{NodeId: workIno, Caller: caller},
+			Newdir:   workIno,
+		}, "app.tmp", "app.log"); st != gofuse.OK {
+			t.Fatalf("Rename(app.tmp -> app.log) = %v", st)
+		}
+		if resp := f.Drain(context.Background()); !resp.OK {
+			t.Fatalf("Drain after rename failed: %+v", resp)
+		}
+		if counts.renames.Load() == 0 {
+			t.Fatalf("expected synchronous POST ?rename for append-log target (withExtent=%v), got renames=0", withExtent)
+		}
+		if n, ok := b.Node("/work/app.log"); !ok || string(n.Data) != "replaced-log\n" {
+			t.Fatalf("remote /work/app.log = (%v, %q), want replaced-log\\n", ok, string(n.Data))
+		}
+	}
+
+	t.Run("with-extent-plane", func(t *testing.T) {
+		runCase(t, true)
+	})
+	t.Run("without-extent-plane", func(t *testing.T) {
+		runCase(t, false)
+	})
 }

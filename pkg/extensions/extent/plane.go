@@ -774,6 +774,7 @@ func (h *Handler) tryClaimOpen(ctx context.Context, op *fs.Op) (fs.Result, *fs.O
 		h.hasPendingClassic != nil && h.hasPendingClassic(op.Path) &&
 		!h.opts.Engine.Bridge.EmptyPlaceholderFor(op.Path) {
 		skipRemoteStat = true
+		classicCacheHit = true
 	}
 	res, claimed, remoteClassic, nextOp, err := h.tryClaimExistingLocked(ctx, op, skipRemoteStat)
 	if claimed {

@@ -458,14 +458,15 @@ func buildViewRuntime(
 			if localCfg.Exclusive {
 				extentPlane.SetPendingClassicChecker(wb.HasPendingClassicImage)
 			}
-			if len(localCfg.AppendLogPatterns) == 0 {
-				wb.SetClassicTargetChecker(extentPlane.IsKnownClassic)
-			}
+			wb.SetClassicTargetChecker(extentPlane.IsKnownClassic)
 		}
-	} else if wb != nil && len(localCfg.AppendLogPatterns) > 0 {
-		// Append-log mounts without an extent plane must not overwrite
-		// append-log files via classic PUT during rename coalescing.
-		wb.SetClassicTargetChecker(func(string, int64) bool { return false })
+	}
+	if wb != nil && len(localCfg.AppendLogPatterns) > 0 {
+		// Append-log targets must never be overwritten via classic PUT during
+		// exclusive-mode rename coalescing (both with and without extentPlane),
+		// even when recently written or landed locally.
+		matcher := appendlog.NewAppendLogMatcher(localCfg.AppendLogPatterns)
+		wb.SetDisallowClassicOverwrite(matcher.Matches)
 	}
 	var sseExt *sse.SSE
 	// Exclusive single-mount mode assumes no concurrent external writers, so

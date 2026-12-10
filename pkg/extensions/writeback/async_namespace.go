@@ -57,6 +57,11 @@ type pendingDirState struct {
 // Lock hierarchy: file uploaders (WriteBackUploader, CommitQueue) may wait on
 // asyncNamespaceQueue via WaitBeforeUpload, while asyncNamespaceQueue workers
 // never wait on uploaders. That one-way dependency prevents deadlocks.
+type asyncNSFailure struct {
+	seq uint64
+	err error
+}
+
 type asyncNamespaceQueue struct {
 	client     *client.Client
 	remoteRoot string
@@ -69,7 +74,7 @@ type asyncNamespaceQueue struct {
 	inFlight     []*asyncNSOp
 	pendingDirs  map[string]*pendingDirState
 	tombstones   map[string]uint64
-	failedByPath map[string]error
+	failedByPath map[string]asyncNSFailure
 	lastErrPath  string
 	lastErr      error
 	stopped      bool
@@ -99,7 +104,7 @@ func newAsyncNamespaceQueue(cl *client.Client, remoteRoot string, workers int, p
 		perf:         perf,
 		pendingDirs:  make(map[string]*pendingDirState),
 		tombstones:   make(map[string]uint64),
-		failedByPath: make(map[string]error),
+		failedByPath: make(map[string]asyncNSFailure),
 	}
 	q.cond = sync.NewCond(&q.mu)
 	for range workers {
@@ -149,9 +154,6 @@ func (q *asyncNamespaceQueue) EnqueueMkdir(path string, mode uint32) error {
 	}
 	p := nsCleanPath(path)
 	m := mode & 0o7777
-	if m == 0 {
-		m = 0o755
-	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.abandoned {
@@ -343,16 +345,21 @@ func (q *asyncNamespaceQueue) UpdatePendingDirMode(path string, mode uint32) boo
 }
 
 func (q *asyncNamespaceQueue) IsPendingDir(path string) (uint32, bool) {
+	mode, _, ok := q.PendingDirState(path)
+	return mode, ok
+}
+
+func (q *asyncNamespaceQueue) PendingDirState(path string) (mode uint32, remoteMayExist bool, ok bool) {
 	if q == nil {
-		return 0, false
+		return 0, false, false
 	}
 	p := nsCleanPath(path)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if st, ok := q.pendingDirs[p]; ok && !q.isTombstonedLocked(p) {
-		return st.mode, true
+	if st, exists := q.pendingDirs[p]; exists && !q.isTombstonedLocked(p) {
+		return st.mode, st.remoteMayExist, true
 	}
-	return 0, false
+	return 0, false, false
 }
 
 func (q *asyncNamespaceQueue) HasPendingDirUnderPrefix(prefix string) bool {
@@ -648,9 +655,9 @@ func (q *asyncNamespaceQueue) WaitPath(ctx context.Context, path string) error {
 	}); err != nil {
 		return err
 	}
-	for fp, ferr := range q.failedByPath {
+	for fp, f := range q.failedByPath {
 		if nsPathsOverlap(fp, p) {
-			return ferr
+			return f.err
 		}
 	}
 	return nil
@@ -679,14 +686,15 @@ func (q *asyncNamespaceQueue) terminalErrorLocked() error {
 		return nil
 	}
 	if q.lastErr != nil && q.lastErrPath != "" {
-		if _, ok := q.failedByPath[q.lastErrPath]; ok {
-			return q.lastErr
+		if f, ok := q.failedByPath[q.lastErrPath]; ok {
+			q.lastErr = f.err
+			return f.err
 		}
 	}
-	for p, err := range q.failedByPath {
+	for p, f := range q.failedByPath {
 		q.lastErrPath = p
-		q.lastErr = err
-		return err
+		q.lastErr = f.err
+		return f.err
 	}
 	return nil
 }
@@ -823,12 +831,22 @@ func (q *asyncNamespaceQueue) worker() {
 			}
 		}
 		if err != nil && !q.abandoned {
-			q.failedByPath[op.path] = err
+			if prev, ok := q.failedByPath[op.path]; !ok || op.seq >= prev.seq {
+				q.failedByPath[op.path] = asyncNSFailure{seq: op.seq, err: err}
+			}
 			if q.lastErr == nil {
 				q.lastErrPath = op.path
 				q.lastErr = err
 			}
 			safeLogPrintf("writeback async namespace op failed (kind=%d path=%s): %v", op.kind, op.path, err)
+		} else if err == nil {
+			if prev, ok := q.failedByPath[op.path]; ok && op.seq > prev.seq {
+				delete(q.failedByPath, op.path)
+				if q.lastErrPath == op.path {
+					q.lastErrPath = ""
+					q.lastErr = nil
+				}
+			}
 		}
 		q.cond.Broadcast()
 		q.mu.Unlock()

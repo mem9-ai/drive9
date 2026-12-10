@@ -34,6 +34,16 @@ func (w *Writeback) SetClassicTargetChecker(fn func(path string, rev int64) bool
 	w.classicTargetChecker = fn
 }
 
+// SetDisallowClassicOverwrite wires a predicate identifying paths (such as
+// append-log patterns) that must never be overwritten via classic PUT during
+// exclusive-mode rename coalescing, even when present in wbCache or landed.
+func (w *Writeback) SetDisallowClassicOverwrite(fn func(path string) bool) {
+	if w == nil {
+		return
+	}
+	w.disallowClassicOverwrite = fn
+}
+
 // WaitAsyncNamespacePath blocks until every queued or in-flight exclusive async
 // namespace operation overlapping path completes. Safe to call when exclusive
 // async namespace mode is disabled (no-op).
@@ -78,7 +88,7 @@ func splitParentBaseLocal(p string) (string, string) {
 	return dir, pathpkg.Base(clean)
 }
 
-func (w *Writeback) handleExclusiveAsyncMkdir(op *fs.Op, canonDir string) (fs.Result, error) {
+func (w *Writeback) handleExclusiveAsyncMkdir(ctx context.Context, op *fs.Op, canonDir string, next fs.Next) (fs.Result, error) {
 	if w.rolledBack.Load() {
 		return fs.Result{}, errLayerRolledBack
 	}
@@ -92,30 +102,60 @@ func (w *Writeback) handleExclusiveAsyncMkdir(op *fs.Op, canonDir string) (fs.Re
 		return fs.Result{}, syscall.EEXIST
 	}
 	parent, base := splitParentBaseLocal(canonDir)
+	nc, _ := w.namespace.(exclusiveLookupCache)
+	parentPending := false
+	parentRemoteMayExist := false
 	if parent != "" && parent != "/" {
+		if w.asyncNS.IsTombstoned(parent) {
+			return fs.Result{}, syscall.ENOENT
+		}
 		if w.hasLiveUnlandedCreate(parent) || w.hasPendingNewState(parent) {
 			return fs.Result{}, syscall.ENOTDIR
 		}
+		_, parentRemoteMayExist, parentPending = w.asyncNS.PendingDirState(parent)
 	}
-	if nc, ok := w.namespace.(exclusiveLookupCache); ok {
+	if nc != nil {
 		if base != "" {
 			if _, kind := nc.LookupNamespace(parent, base); kind == fs.LookupPositive && !w.asyncNS.IsTombstoned(canonDir) {
 				return fs.Result{}, syscall.EEXIST
 			}
 		}
-		if parent != "" && parent != "/" {
+		if parent != "" && parent != "/" && !parentPending {
 			gp, pbase := splitParentBaseLocal(parent)
 			if pbase != "" {
-				if item, kind := nc.LookupNamespace(gp, pbase); kind == fs.LookupPositive && !item.IsDir && !w.asyncNS.IsTombstoned(parent) {
+				item, kind := nc.LookupNamespace(gp, pbase)
+				if kind == fs.LookupPositive && !item.IsDir {
 					return fs.Result{}, syscall.ENOTDIR
+				}
+				if kind == fs.LookupNegative || kind == fs.LookupCompleteMiss || kind == fs.LookupSessionMiss {
+					return fs.Result{}, syscall.ENOENT
 				}
 			}
 		}
 	}
-	mode := op.Mode & 0o7777
-	if mode == 0 {
-		mode = 0o755
+
+	// Only enqueue asynchronously when canonDir is provably absent locally; on
+	// a cold unlisted parent, fall back synchronously so pre-existing remote
+	// files or directories return EEXIST instead of being swallowed or chmodded.
+	provablyAbsent := w.asyncNS.IsTombstoned(canonDir) || (parentPending && !parentRemoteMayExist)
+	if !provablyAbsent && nc != nil && base != "" {
+		if _, kind := nc.LookupNamespace(parent, base); kind == fs.LookupNegative || kind == fs.LookupCompleteMiss || kind == fs.LookupSessionMiss {
+			provablyAbsent = true
+		}
 	}
+	if !provablyAbsent {
+		if err := w.asyncNS.WaitPath(ctx, canonDir); err != nil {
+			return fs.Result{}, mapErr(err)
+		}
+		res, err := next(ctx, op)
+		if err == nil {
+			w.asyncNS.ClearTombstone(canonDir)
+			w.asyncNS.MarkAncestorsRemoteMayExist(canonDir)
+		}
+		return res, err
+	}
+
+	mode := op.Mode & 0o7777
 	if err := w.asyncNS.EnqueueMkdir(canonDir, mode); err != nil {
 		return fs.Result{}, mapErr(err)
 	}
@@ -381,6 +421,9 @@ func (w *Writeback) isExclusiveRenameTargetAbsent(newPath string) bool {
 // this mount can prove locally that newPath is an existing single-link classic
 // regular file (not a directory, symlink, hardlink, extent file, or append-log).
 func (w *Writeback) provableSingleLinkClassicBaseRev(newPath string) (int64, bool) {
+	if w.disallowClassicOverwrite != nil && w.disallowClassicOverwrite(newPath) {
+		return 0, false
+	}
 	if w.wasRecentlyPromoted(newPath) {
 		return 0, false
 	}
@@ -448,6 +491,9 @@ func (w *Writeback) tryExclusiveCoalescedRename(op *fs.Op) (fs.Result, error, bo
 	oldPath := nsCleanPath(op.Path)
 	newPath := nsCleanPath(op.Path2)
 	if oldPath == newPath || oldPath == "/" || newPath == "/" {
+		return fs.Result{}, nil, false
+	}
+	if w.disallowClassicOverwrite != nil && w.disallowClassicOverwrite(newPath) {
 		return fs.Result{}, nil, false
 	}
 	if w.wbCache == nil || w.uploader == nil {

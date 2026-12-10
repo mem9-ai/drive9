@@ -510,10 +510,14 @@ func (f *FS) onRemovedPath(e fs.Event) {
 		}
 	}
 	if f.Ctx.DirCache != nil {
-		if f.exclusive && !e.KernelInvalidate {
+		if f.exclusive && !e.KernelInvalidate && (e.Kind == fs.EventDelete || e.PreserveParentListing) {
 			// Exclusive single-mount mode has no foreign writers, so local
-			// unlink/rename updates the parent listing surgically instead of
-			// wiping the entire directory's complete/session-created state.
+			// unlink (EventDelete) and inode-backed local rename
+			// (EventInvalidated with PreserveParentListing) update the parent
+			// listing surgically instead of wiping the directory's complete or
+			// session-created state. Any other EventInvalidated (extent
+			// promotion, git, remote, or inode-less rename) still invalidates
+			// parentDirOf(e.Path).
 			if dc, ok := f.Ctx.DirCache.(*dircache.DirCache); ok {
 				if e.Kind == fs.EventDelete {
 					if parent, name := parentDirOf(e.Path), pathpkg.Base(e.Path); name != "" && name != "/" && name != "." {
@@ -2605,13 +2609,28 @@ func (f *FS) Rename(cancel <-chan struct{}, input *gofuse.RenameIn, oldName stri
 	// (xattr subscribers), losing the attributes entirely.
 	f.mutatedRename(oldPath, newPath)
 	f.mutated(fs.EventDelete, oldPath)
+	// Capture the renamed inode before EventInvalidated so we know whether we
+	// can surgically upsert the destination into DirCache (preserving exclusive
+	// parent completeness) or must let EventInvalidated invalidate the parent.
+	var renamedEntry *InodeEntry
+	if ino, iok := f.inodes.GetInode(newPath); iok {
+		if e, eok := f.inodes.GetEntry(ino); eok {
+			renamedEntry = e
+		}
+	}
 	// A rename that REPLACED a destination swaps the object behind the
 	// name: the read caches (whole-file and attribute tiers) still hold
 	// the replaced file's images under that path, so a post-close read
 	// would serve the old bytes instead of the new extent source (the
 	// rename suite's H2). EventInvalidated sweeps the path's tiers
 	// without bumping the namespace epoch.
-	f.mutated(fs.EventInvalidated, newPath)
+	if f.exclusive && renamedEntry != nil {
+		if f.events != nil {
+			f.events.Emit(fs.Event{Kind: fs.EventInvalidated, Path: newPath, PreserveParentListing: true})
+		}
+	} else {
+		f.mutated(fs.EventInvalidated, newPath)
+	}
 	// v1 notifyRenameTarget: invalidate ONLY the rename TARGET — the kernel
 	// moves the old name's dentry natively, and dropping it from userspace
 	// disturbs the bookkeeping for the next create of the same name in
@@ -2647,18 +2666,23 @@ func (f *FS) Rename(cancel <-chan struct{}, input *gofuse.RenameIn, oldName stri
 		oldParent, oldName := parentDirOf(oldPath), pathpkg.Base(oldPath)
 		dc.Remove(oldParent, oldName)
 		dc.MarkNegative(oldParent, oldName)
-		if ino, iok := f.inodes.GetInode(newPath); iok {
-			if e, eok := f.inodes.GetEntry(ino); eok {
-				dc.Upsert(parentDirOf(newPath), fs.DirEntryInfo{
-					Name: pathpkg.Base(newPath), IsDir: e.IsDir, Size: e.Size,
-					Mtime: time.Now(), Mode: e.Mode, HasMode: e.HasMode,
-					Uid: e.Uid, Gid: e.Gid, HasUID: e.HasUID, HasGID: e.HasGID,
-					Nlink: e.Nlink,
-				})
-				if e.IsDir {
-					dc.InvalidatePrefix(oldPath)
-				}
+		newParent, newBase := parentDirOf(newPath), pathpkg.Base(newPath)
+		if renamedEntry != nil {
+			// Drop any replaced destination row first so stale Uid/Gid/Rev/ResourceID
+			// from an overwritten target cannot bleed through mergeCachedOwner.
+			dc.Remove(newParent, newBase)
+			dc.Upsert(newParent, fs.DirEntryInfo{
+				Name: newBase, IsDir: renamedEntry.IsDir, Size: renamedEntry.Size,
+				Mtime: time.Now(), Mode: renamedEntry.Mode, HasMode: renamedEntry.HasMode,
+				Uid: renamedEntry.Uid, Gid: renamedEntry.Gid,
+				HasUID: renamedEntry.HasUID, HasGID: renamedEntry.HasGID,
+				Nlink: renamedEntry.Nlink, ResourceID: renamedEntry.ResourceID,
+			})
+			if renamedEntry.IsDir {
+				dc.InvalidatePrefix(oldPath)
 			}
+		} else {
+			dc.Invalidate(newParent)
 		}
 	}
 	return gofuse.OK

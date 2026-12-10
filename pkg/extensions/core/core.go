@@ -1514,6 +1514,9 @@ func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*cli
 func (c *Core) setAttrOp(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	if op.Path == "/" {
 		c.clearRootAttr()
+		// statOp below re-caches the pre-mutation root attributes; clear again
+		// on return so subsequent exclusive root stats observe the updated mode.
+		defer c.clearRootAttr()
 	}
 	probe, statErr := c.statOp(ctx, op.Path, false)
 	if statErr != nil {

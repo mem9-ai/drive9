@@ -228,7 +228,8 @@ type Writeback struct {
 	classicLandedObserver func(path string, rev int64, resourceID string, epoch uint64)
 	// classicTargetChecker optionally verifies whether path at rev is known
 	// to use classic (non-extent) layout for exclusive rename coalescing.
-	classicTargetChecker func(path string, rev int64) bool
+	classicTargetChecker     func(path string, rev int64) bool
+	disallowClassicOverwrite func(path string) bool
 	// asyncNS executes exclusive-mode namespace mutations (Mkdir/Unlink/Rmdir)
 	// asynchronously with strict causal ordering; nil unless Exclusive && PolicyWriteBack.
 	asyncNS *asyncNamespaceQueue
@@ -2642,10 +2643,28 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if w.asyncNS.IsTombstoned(op.Path) {
 				return fs.Result{}, fs.ErrNotFound
 			}
-			if _, ok := w.asyncNS.IsPendingDir(op.Path); ok {
-				entries := w.overlayAsyncNSList(op.Path, nil)
-				entries = w.overlayPendingListAttrs(op.Path, entries)
-				return fs.Result{Entries: entries}, nil
+			if _, remoteMayExist, ok := w.asyncNS.PendingDirState(op.Path); ok {
+				if !remoteMayExist {
+					entries := w.overlayAsyncNSList(op.Path, nil)
+					entries = w.overlayPendingListAttrs(op.Path, entries)
+					return fs.Result{Entries: entries}, nil
+				}
+				// A child upload may have already materialized the directory
+				// remotely and removed its staged metadata from wbCache; query
+				// the remote so landed children stay visible, falling back to
+				// local overlays only if the directory still returns 404.
+				res, err := next(ctx, op)
+				if err != nil {
+					if fs.IsNotFound(err) {
+						entries := w.overlayAsyncNSList(op.Path, nil)
+						entries = w.overlayPendingListAttrs(op.Path, entries)
+						return fs.Result{Entries: entries}, nil
+					}
+					return res, err
+				}
+				res.Entries = w.overlayAsyncNSList(op.Path, res.Entries)
+				res.Entries = w.overlayPendingListAttrs(op.Path, res.Entries)
+				return res, nil
 			}
 		}
 		res, err := next(ctx, op)
@@ -2674,7 +2693,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		}
 		op.Path = canonDir
 		if w.exclusiveAsyncNS() {
-			return w.handleExclusiveAsyncMkdir(op, canonDir)
+			return w.handleExclusiveAsyncMkdir(ctx, op, canonDir, next)
 		}
 		return next(ctx, op)
 	case fs.OpMknod, fs.OpSymlink:
@@ -10275,6 +10294,9 @@ func (w *Writeback) landSiblingAliasOverwriteForWrite(ctx context.Context, fileI
 // their ENOENT counts).
 func (w *Writeback) landedAt(path string, rev, size int64, crc uint32, image []byte) {
 	w.bumpUnlinkWatchSeq(path)
+	if w.asyncNS != nil {
+		w.asyncNS.MarkAncestorsRemoteMayExist(path)
+	}
 	if rev <= 0 {
 		w.landedClearEpoch.Add(1)
 		return
