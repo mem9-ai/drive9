@@ -342,21 +342,24 @@ func (w *Writeback) handleExclusiveAsyncRmdir(ctx context.Context, op *fs.Op) (f
 		return fs.Result{}, syscall.ENOTEMPTY, true
 	}
 
-	_, isPendingDir := w.asyncNS.IsPendingDir(dir)
+	_, remoteMayExist, isPendingDir := w.asyncNS.PendingDirState(dir)
+	pureLocalPendingDir := isPendingDir && !remoteMayExist
 	if dc, ok := w.namespace.(exclusiveRmdirCache); ok {
 		tombstones := w.asyncNS.TombstoneSetUnder(dir)
 		if dc.HasPositiveEntriesExceptTombstones(dir, tombstones) {
 			return fs.Result{}, syscall.ENOTEMPTY, true
 		}
-		if !isPendingDir && !dc.CanAnswerMisses(dir) {
-			// Unknown cold remote directory: cannot prove emptiness locally,
-			// so drain overlapping async ops and fall back to synchronous rmdir.
+		if !pureLocalPendingDir && !dc.CanAnswerMisses(dir) {
+			// Unknown cold remote directory (including a pending directory
+			// materialized remotely by a landed child): cannot prove emptiness
+			// locally, so drain overlapping async ops and fall back to
+			// synchronous rmdir.
 			if err := w.asyncNS.WaitPath(ctx, dir); err != nil {
 				return fs.Result{}, mapErr(err), true
 			}
 			return fs.Result{}, nil, false
 		}
-	} else if !isPendingDir {
+	} else if !pureLocalPendingDir {
 		if err := w.asyncNS.WaitPath(ctx, dir); err != nil {
 			return fs.Result{}, mapErr(err), true
 		}
@@ -405,14 +408,19 @@ func (w *Writeback) isExclusiveRenameTargetAbsent(newPath string) bool {
 		return true
 	}
 	parent, base := splitParentBaseLocal(newPath)
-	if parent != "" {
-		if _, ok := w.asyncNS.IsPendingDir(parent); ok {
+	if nc, ok := w.namespace.(exclusiveLookupCache); ok && base != "" {
+		_, kind := nc.LookupNamespace(parent, base)
+		switch kind {
+		case fs.LookupPositive:
+			return false
+		case fs.LookupNegative, fs.LookupCompleteMiss, fs.LookupSessionMiss:
 			return true
 		}
 	}
-	if nc, ok := w.namespace.(exclusiveLookupCache); ok && base != "" {
-		_, kind := nc.LookupNamespace(parent, base)
-		return kind == fs.LookupNegative || kind == fs.LookupCompleteMiss || kind == fs.LookupSessionMiss
+	if parent != "" {
+		if _, remoteMayExist, ok := w.asyncNS.PendingDirState(parent); ok && !remoteMayExist {
+			return true
+		}
 	}
 	return false
 }

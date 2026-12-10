@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	gofuse "github.com/hanwen/go-fuse/v2/fuse"
+
 	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
@@ -405,7 +407,9 @@ func TestExclusiveCreateUnlinkCoalescingZeroHTTP(t *testing.T) {
 		WriteCacheDir:       t.TempDir(),
 		WriteCacheFreeRatio: -1,
 		UploadConcurrency:   1,
-		FlushDebounce:       500 * time.Millisecond,
+		BatchWindow:         500 * time.Millisecond,
+		BatchMaxFiles:       32,
+		BatchMaxBytes:       1 << 20,
 		LazyStaging:         true,
 		Exclusive:           true,
 	})
@@ -972,4 +976,360 @@ func TestAsyncNamespaceNewerSuccessRetiresOlderInFlightFailure(t *testing.T) {
 	if err := q.TerminalError(); err != nil {
 		t.Fatalf("TerminalError = %v, want nil", err)
 	}
+}
+
+func TestExclusiveAsyncRmdirRejectsPendingDirWithRemoteLandedChildWhenDirCacheCold(t *testing.T) {
+	b := testbackend.NewBackend()
+	mkdirStarted := make(chan struct{})
+	releaseMkdir := make(chan struct{})
+	var mkdirOnce sync.Once
+	var syncDeleteDirCalls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+		if r.Method == http.MethodPost && r.URL.Query().Has("mkdir") && (p == "/pdir" || p == "/pdir/") {
+			mkdirOnce.Do(func() { close(mkdirStarted) })
+			<-releaseMkdir
+		}
+		if r.Method == http.MethodDelete && (p == "/pdir" || p == "/pdir/") {
+			if _, hasChild := b.Node("/pdir/child.txt"); hasChild {
+				syncDeleteDirCalls.Add(1)
+				http.Error(w, `{"error":"directory not empty"}`, http.StatusConflict)
+				return
+			}
+		}
+		b.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	cl := client.New(ts.URL, "")
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/", Exclusive: true})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	dc := dircache.New(time.Hour)
+	dc.MarkSessionCreatedDir("/")
+	coreExt.Attach(dc)
+
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		Client:              cl,
+		RemoteRoot:          "/",
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		UploadConcurrency:   1,
+		LazyStaging:         true,
+		Exclusive:           true,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	wb.SetNamespaceCache(dc)
+	defer func() { _ = wb.Stop(context.Background()) }()
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. Enqueue async Mkdir("/pdir") and wait until it is blocked in flight.
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpMkdir, Path: "/pdir", Mode: 0o755}); err != nil {
+		t.Fatalf("OpMkdir(/pdir): %v", err)
+	}
+	select {
+	case <-mkdirStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Mkdir(/pdir) to start")
+	}
+
+	// 2. Create and land /pdir/child.txt remotely while /pdir is still pending.
+	res, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/pdir/child.txt",
+		Flags: uint32(syscall.O_CREAT | syscall.O_EXCL | syscall.O_WRONLY),
+		Mode:  0o644,
+	})
+	if err != nil {
+		t.Fatalf("OpCreate(/pdir/child.txt): %v", err)
+	}
+	if err := res.Handle.Write(ctx, 0, []byte("keep-me")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := res.Handle.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := res.Handle.Release(ctx); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, remoteOK := b.Node("/pdir/child.txt")
+		stillCached := wb.wbCache.HasMeta("/pdir/child.txt")
+		if remoteOK && !stillCached {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for child upload to land (remoteOK=%v stillCached=%v)", remoteOK, stillCached)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, remoteMayExist, pending := wb.asyncNS.PendingDirState("/pdir")
+	if !pending || !remoteMayExist {
+		t.Fatalf("PendingDirState(/pdir) = (remoteMayExist=%v pending=%v), want (true, true)", remoteMayExist, pending)
+	}
+
+	// 3. Drop /pdir from DirCache so DirCache is cold (!CanAnswerMisses).
+	dc.Invalidate("/pdir")
+	if dc.CanAnswerMisses("/pdir") {
+		t.Fatal("expected cold DirCache for /pdir after Invalidate")
+	}
+
+	// 4. Rmdir("/pdir") must NOT assume a pending dir with remoteMayExist==true is
+	// empty: it must wait for the in-flight Mkdir, fall back synchronously, and
+	// return ENOTEMPTY without tombstoning /pdir.
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		close(releaseMkdir)
+	}()
+	_, err = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRmdir, Path: "/pdir"})
+	if fs.StatusOf(err) != gofuse.Status(syscall.ENOTEMPTY) {
+		t.Fatalf("OpRmdir(/pdir) with landed child and cold DirCache = %v (status=%v), want ENOTEMPTY", err, fs.StatusOf(err))
+	}
+	if syncDeleteDirCalls.Load() == 0 {
+		t.Fatal("expected OpRmdir(/pdir) to fall back to synchronous remote DELETE")
+	}
+	if wb.asyncNS.IsTombstoned("/pdir") {
+		t.Fatal("/pdir was falsely tombstoned after ENOTEMPTY")
+	}
+	if n, ok := b.Node("/pdir/child.txt"); !ok || string(n.Data) != "keep-me" {
+		t.Fatalf("/pdir/child.txt missing or corrupted: ok=%v data=%q", ok, string(n.Data))
+	}
+}
+
+func TestExclusiveRenameTargetAbsentRespectsRemoteMayExistAndDirCachePositive(t *testing.T) {
+	t.Run("existing-remote-file-under-pending-dir", func(t *testing.T) {
+		b := testbackend.NewBackend()
+		mkdirStarted := make(chan struct{})
+		releaseMkdir := make(chan struct{})
+		var mkdirOnce sync.Once
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+			if r.Method == http.MethodPost && r.URL.Query().Has("mkdir") && (p == "/pdir" || p == "/pdir/") {
+				mkdirOnce.Do(func() { close(mkdirStarted) })
+				<-releaseMkdir
+			}
+			b.ServeHTTP(w, r)
+		}))
+		defer ts.Close()
+
+		cl := client.New(ts.URL, "")
+		coreExt, err := core.New(cl, core.Options{RemoteRoot: "/", Exclusive: true})
+		if err != nil {
+			t.Fatalf("core.New: %v", err)
+		}
+		dc := dircache.New(time.Hour)
+		dc.MarkSessionCreatedDir("/")
+		coreExt.Attach(dc)
+
+		wb, err := New(Options{
+			Policy:              PolicyWriteBack,
+			Client:              cl,
+			RemoteRoot:          "/",
+			WriteCacheDir:       t.TempDir(),
+			WriteCacheFreeRatio: -1,
+			UploadConcurrency:   1,
+			BatchWindow:         500 * time.Millisecond,
+			BatchMaxFiles:       32,
+			BatchMaxBytes:       1 << 20,
+			LazyStaging:         true,
+			Exclusive:           true,
+		})
+		if err != nil {
+			t.Fatalf("writeback.New: %v", err)
+		}
+		wb.SetNamespaceCache(dc)
+		defer func() { _ = wb.Stop(context.Background()) }()
+
+		ch, err := fs.NewChain(wb, coreExt)
+		if err != nil {
+			t.Fatalf("fs.NewChain: %v", err)
+		}
+		ctx := context.Background()
+
+		if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpMkdir, Path: "/pdir", Mode: 0o755}); err != nil {
+			t.Fatalf("OpMkdir(/pdir): %v", err)
+		}
+		select {
+		case <-mkdirStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Mkdir(/pdir) to start")
+		}
+
+		// Simulate a child already landed remotely under pending /pdir, then
+		// forgotten from w.landed (e.g. via rename/invalidation) while positive
+		// in DirCache.
+		b.Seed("/pdir/b", []byte("old-target"))
+		wb.asyncNS.MarkAncestorsRemoteMayExist("/pdir/b")
+		dc.Upsert("/pdir", fs.DirEntryInfo{Name: "b", Size: 10, Rev: 1, Mode: 0o644, HasMode: true})
+		wb.forgetLanded("/pdir/b")
+
+		if wb.isExclusiveRenameTargetAbsent("/pdir/b") {
+			t.Fatal("isExclusiveRenameTargetAbsent(/pdir/b) = true for positive DirCache row under remoteMayExist pending dir")
+		}
+		// Even if DirCache is cold, remoteMayExist==true must also return false.
+		dc.Invalidate("/pdir")
+		if wb.isExclusiveRenameTargetAbsent("/pdir/b") {
+			t.Fatal("isExclusiveRenameTargetAbsent(/pdir/b) = true for cold DirCache under remoteMayExist pending dir")
+		}
+
+		// Create closed unlanded PendingNew /pdir/tmp and rename onto /pdir/b.
+		res, err := ch.Dispatch(ctx, &fs.Op{
+			Kind:  fs.OpCreate,
+			Path:  "/pdir/tmp",
+			Flags: uint32(syscall.O_CREAT | syscall.O_EXCL | syscall.O_WRONLY),
+			Mode:  0o644,
+		})
+		if err != nil {
+			t.Fatalf("OpCreate(/pdir/tmp): %v", err)
+		}
+		if err := res.Handle.Write(ctx, 0, []byte("new-target")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := res.Handle.Flush(ctx); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if err := res.Handle.Release(ctx); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			close(releaseMkdir)
+		}()
+		if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: "/pdir/tmp", Path2: "/pdir/b"}); err != nil {
+			t.Fatalf("OpRename(/pdir/tmp -> /pdir/b): %v", err)
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+		if n, ok := b.Node("/pdir/b"); !ok || string(n.Data) != "new-target" {
+			t.Fatalf("remote /pdir/b = (ok=%v data=%q), want (true, new-target)", ok, string(n.Data))
+		}
+		if wb.wbCache.HasMeta("/pdir/b") {
+			t.Fatal("/pdir/b remained stranded in wbCache after rename")
+		}
+	})
+
+	t.Run("remote-dir-target-under-pending-dir-falls-back-sync", func(t *testing.T) {
+		b := testbackend.NewBackend()
+		mkdirStarted := make(chan struct{})
+		releaseMkdir := make(chan struct{})
+		var mkdirOnce sync.Once
+		var syncRenameCalls atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+			if r.Method == http.MethodPost && r.URL.Query().Has("mkdir") && (p == "/pdir" || p == "/pdir/") {
+				mkdirOnce.Do(func() { close(mkdirStarted) })
+				<-releaseMkdir
+			}
+			if r.Method == http.MethodPost && r.URL.Query().Has("rename") && (p == "/pdir/sub" || p == "/pdir/sub/") {
+				if dst, ok := b.Node("/pdir/sub"); ok && dst.IsDir {
+					syncRenameCalls.Add(1)
+					http.Error(w, `{"error":"cannot overwrite directory with file"}`, http.StatusConflict)
+					return
+				}
+			}
+			b.ServeHTTP(w, r)
+		}))
+		defer ts.Close()
+
+		cl := client.New(ts.URL, "")
+		coreExt, err := core.New(cl, core.Options{RemoteRoot: "/", Exclusive: true})
+		if err != nil {
+			t.Fatalf("core.New: %v", err)
+		}
+		dc := dircache.New(time.Hour)
+		dc.MarkSessionCreatedDir("/")
+		coreExt.Attach(dc)
+
+		wb, err := New(Options{
+			Policy:              PolicyWriteBack,
+			Client:              cl,
+			RemoteRoot:          "/",
+			WriteCacheDir:       t.TempDir(),
+			WriteCacheFreeRatio: -1,
+			UploadConcurrency:   1,
+			BatchWindow:         500 * time.Millisecond,
+			BatchMaxFiles:       32,
+			BatchMaxBytes:       1 << 20,
+			LazyStaging:         true,
+			Exclusive:           true,
+		})
+		if err != nil {
+			t.Fatalf("writeback.New: %v", err)
+		}
+		wb.SetNamespaceCache(dc)
+		defer func() { _ = wb.Stop(context.Background()) }()
+
+		ch, err := fs.NewChain(wb, coreExt)
+		if err != nil {
+			t.Fatalf("fs.NewChain: %v", err)
+		}
+		ctx := context.Background()
+
+		if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpMkdir, Path: "/pdir", Mode: 0o755}); err != nil {
+			t.Fatalf("OpMkdir(/pdir): %v", err)
+		}
+		select {
+		case <-mkdirStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Mkdir(/pdir) to start")
+		}
+
+		// Remote directory /pdir/sub exists under pending /pdir (remoteMayExist=true).
+		b.SeedDir("/pdir/sub", 0o755)
+		wb.asyncNS.MarkAncestorsRemoteMayExist("/pdir/sub")
+		dc.Invalidate("/pdir")
+
+		if wb.isExclusiveRenameTargetAbsent("/pdir/sub") {
+			t.Fatal("isExclusiveRenameTargetAbsent(/pdir/sub) = true under remoteMayExist pending dir")
+		}
+
+		res, err := ch.Dispatch(ctx, &fs.Op{
+			Kind:  fs.OpCreate,
+			Path:  "/pdir/tmp",
+			Flags: uint32(syscall.O_CREAT | syscall.O_EXCL | syscall.O_WRONLY),
+			Mode:  0o644,
+		})
+		if err != nil {
+			t.Fatalf("OpCreate(/pdir/tmp): %v", err)
+		}
+		if err := res.Handle.Write(ctx, 0, []byte("file-body")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := res.Handle.Flush(ctx); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if err := res.Handle.Release(ctx); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			close(releaseMkdir)
+		}()
+		_, err = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: "/pdir/tmp", Path2: "/pdir/sub"})
+		if err == nil {
+			t.Fatal("OpRename(file -> existing remote dir under pending dir) = nil, want conflict error")
+		}
+		if syncRenameCalls.Load() == 0 {
+			t.Fatal("expected OpRename onto remote dir under pending dir to fall back synchronously")
+		}
+		if dst, ok := b.Node("/pdir/sub"); !ok || !dst.IsDir {
+			t.Fatalf("/pdir/sub should remain a remote directory: ok=%v isDir=%v", ok, dst.IsDir)
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+	})
 }
