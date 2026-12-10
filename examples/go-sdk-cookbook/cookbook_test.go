@@ -791,6 +791,93 @@ func ExampleClient_eventsLayersGitAndJournal() {
 	}
 }
 
+func ExampleClient_publishAndBindTools() {
+	ctx := context.Background()
+	const bindingPath = "/deps/go"
+	producer := drive9.New("https://drive9.example.com", "producer-api-key")
+	consumer := drive9.New("https://drive9.example.com", "consumer-api-key")
+
+	publication, err := producer.PublishLayer(ctx, "layer_01arz3ndektsv4rrffq69g5fav")
+	if err != nil {
+		return
+	}
+	// Leave ExpectedLayerID nil when creating a binding.
+	if _, err := consumer.PutLayerBinding(ctx, bindingPath, drive9.LayerBindingRequest{
+		LayerID: publication.LayerID,
+	}); err != nil {
+		return
+	}
+	current, err := consumer.GetLayerBinding(ctx, bindingPath)
+	if err != nil || current.LayerID != publication.LayerID {
+		return
+	}
+	// Switch to an already published version only if the old version still matches.
+	switched, err := consumer.PutLayerBinding(ctx, bindingPath, drive9.LayerBindingRequest{
+		LayerID:         "layer_01arz3ndektsv4rrffq69g5faw",
+		ExpectedLayerID: &current.LayerID,
+	})
+	if err != nil {
+		return
+	}
+	if fresh, err := consumer.GetLayerBindingFresh(ctx, bindingPath); err == nil && fresh == *switched {
+		_ = consumer.DeleteLayerBinding(ctx, bindingPath, switched.ETag)
+	}
+}
+
+func ExampleClient_listPublishedTools() {
+	ctx := context.Background()
+	c := drive9.New("https://drive9.example.com", "consumer-api-key")
+	const binding, dir = "/deps/go", "/deps/go/src"
+
+	page, err := c.LookupPublished(ctx, binding, dir)
+	var listing drive9.PublishedSmallDir
+	switch {
+	case err == nil && page.Entry.IsDir:
+		listing, err = c.CompletePublishedLookup(ctx, dir, page, nil)
+	case errors.Is(err, drive9.ErrPublishedLookupUnsupported):
+		listing, err = c.ListPublishedSmallDir(ctx, binding, dir)
+	default:
+		return
+	}
+	if err != nil {
+		return
+	}
+	for _, entry := range listing.Entries {
+		if entry.Name != "go.mod" || entry.IsDir || entry.Size > 50_000 {
+			continue
+		}
+		files, err := c.ReadPublishedSmallBatch(ctx, listing.Binding, dir, []drive9.FileInfo{entry}, 50_000, 50_000)
+		if err != nil {
+			return
+		}
+		for _, file := range files {
+			if file.Complete {
+				fmt.Print(string(file.Data))
+			}
+		}
+		break
+	}
+}
+
+func ExampleClient_openPublishedFile() {
+	ctx := context.Background()
+	c := drive9.New("https://drive9.example.com", "consumer-api-key")
+	const path = "/deps/go/VERSION"
+
+	info, err := c.StatCtx(ctx, path)
+	if err != nil {
+		return
+	}
+	if read, err := c.OpenPublishedRead(ctx, path, info.ResourceID); err == nil {
+		buf := make([]byte, 4096)
+		_, _ = read.ReadAt(ctx, buf, 0)
+	}
+	// OpenPublishedReadRange also retains any verified initial data the response supplies.
+	if _, seed, err := c.OpenPublishedReadRange(ctx, path, info.ResourceID, info.Size, 4096); err == nil && len(seed.Inline) > 0 {
+		fmt.Print(string(seed.Inline))
+	}
+}
+
 func Example_errorHelpers() {
 	var err error = &drive9.StatusError{StatusCode: http.StatusNotFound, Message: "not found"}
 	_ = drive9.IsNotFound(err)
@@ -1166,6 +1253,18 @@ var coveredClientMethods = map[string]bool{
 	"WriteStreamConditionalWithChecksumAndPreCompleteCheck": true,
 	"FindCtx": true,
 	"GrepCtx": true,
+
+	"CompletePublishedLookup": true,
+	"DeleteLayerBinding":      true,
+	"GetLayerBinding":         true,
+	"GetLayerBindingFresh":    true,
+	"ListPublishedSmallDir":   true,
+	"LookupPublished":         true,
+	"OpenPublishedRead":       true,
+	"OpenPublishedReadRange":  true,
+	"PublishLayer":            true,
+	"PutLayerBinding":         true,
+	"ReadPublishedSmallBatch": true,
 }
 
 func TestClientMethodExampleCoverage(t *testing.T) {
