@@ -214,9 +214,13 @@ type Writeback struct {
 	// SetNamespaceCache); used to recognize session-created directories for
 	// local O_CREAT|O_EXCL deferral.
 	namespace fs.DirListingCache
-	// classicLandedObserver notifies the extent plane when a non-extent
-	// (classic) commit lands so subsequent opens skip redundant layout HEADs.
-	classicLandedObserver func(path string, rev int64, resourceID string)
+	// classicObsMu guards classicEpochFn and classicLandedObserver, which notify
+	// the extent plane when a non-extent (classic) commit lands at an observation
+	// epoch captured before the upload RPC so delayed callbacks are fenced
+	// against intervening invalidations.
+	classicObsMu          sync.RWMutex
+	classicEpochFn        func() uint64
+	classicLandedObserver func(path string, rev int64, resourceID string, epoch uint64)
 	// promotedMu/promotedAt tracks paths recently promoted to extent layout so
 	// an open racing between extent.Do and writeback.Do still re-checks extent.
 	promotedMu sync.Mutex
@@ -839,6 +843,7 @@ func New(opts Options) (*Writeback, error) {
 			if w.queue != nil {
 				gens.TerminalFailureSeq = w.queue.PathTerminalFailureSeq(path)
 			}
+			gens.ClassicEpoch = w.currentClassicEpoch()
 			return gens
 		}
 		up.ResolveConflict = func(path string, meta *staging.WriteBackMeta, data []byte, conflictedBase int64) (int64, bool) {
@@ -917,15 +922,15 @@ func New(opts Options) (*Writeback, error) {
 					w.commitSeeder(meta.Path, data, committedRev)
 				}
 			}
+			if committedRev > 0 {
+				w.observeClassicLanded(meta.Path, committedRev, "", gens.ClassicEpoch)
+			}
 			if opts.Events != nil {
 				// a local commit settle updates
 				// the committed entry in place (inode size + dir cache via
 				// Landed carrying the size) — never the parent listing, the
 				// kernel view, or unrelated cached data.
 				opts.Events.Emit(fs.Event{Kind: fs.EventLanded, Path: meta.Path, Rev: committedRev, Size: meta.Size, HasSize: true})
-			}
-			if w.classicLandedObserver != nil && committedRev > 0 {
-				w.classicLandedObserver(meta.Path, committedRev, "")
 			}
 			// The write-back track's async landing (Release submits the Flush
 			// snapshot) is a real remote landing of the path's newest image:
@@ -1031,16 +1036,17 @@ func New(opts Options) (*Writeback, error) {
 			if entry.ExtentCommitted {
 				w.notePromoted(entry.Path)
 			}
+			if !entry.ExtentCommitted && committedRev > 0 {
+				w.observeClassicLanded(entry.Path, committedRev, entry.LandedResourceID, entry.ClassicObsEpoch)
+			}
 			if opts.Events != nil {
 				// a local async commit completion is not an external
 				// change — no kernel notify, no listing invalidation.
 				opts.Events.Emit(fs.Event{Kind: fs.EventLanded, Path: entry.Path, Rev: committedRev, Size: entry.Size, HasSize: true})
 			}
-			if !entry.ExtentCommitted && w.classicLandedObserver != nil && committedRev > 0 {
-				w.classicLandedObserver(entry.Path, committedRev, entry.LandedResourceID)
-			}
 		}
 		q.PathLock = w.pathLocks.lock
+		q.ClassicEpoch = w.currentClassicEpoch
 		q.testGate = w.notifyTestGate
 		w.queue = q
 		if opts.LazyStaging {
@@ -1123,10 +1129,42 @@ func (w *Writeback) SetNamespaceCache(nc fs.DirListingCache) {
 	w.namespace = nc
 }
 
-// SetClassicLandedObserver wires a callback invoked after a classic
-// (non-extent) upload lands with a positive revision.
-func (w *Writeback) SetClassicLandedObserver(fn func(path string, rev int64, resourceID string)) {
+// SetClassicLandedObserver wires an epoch-fenced callback invoked after a
+// classic (non-extent) upload lands with a positive revision. epochFn is
+// sampled before each upload RPC and passed to fn on landing so intervening
+// invalidations reject delayed layout observations.
+func (w *Writeback) SetClassicLandedObserver(epochFn func() uint64, fn func(path string, rev int64, resourceID string, epoch uint64)) {
+	w.classicObsMu.Lock()
+	w.classicEpochFn = epochFn
 	w.classicLandedObserver = fn
+	w.classicObsMu.Unlock()
+}
+
+func (w *Writeback) currentClassicEpoch() uint64 {
+	if w == nil {
+		return 0
+	}
+	w.classicObsMu.RLock()
+	fn := w.classicEpochFn
+	w.classicObsMu.RUnlock()
+	if fn == nil {
+		return 0
+	}
+	return fn()
+}
+
+func (w *Writeback) observeClassicLanded(path string, rev int64, resourceID string, epoch uint64) {
+	if w == nil || path == "" || rev <= 0 {
+		return
+	}
+	w.classicObsMu.RLock()
+	epochFn := w.classicEpochFn
+	obs := w.classicLandedObserver
+	w.classicObsMu.RUnlock()
+	if obs == nil || (epochFn != nil && epoch == 0) {
+		return
+	}
+	obs(path, rev, resourceID, epoch)
 }
 
 const recentPromotionWindow = 5 * time.Second

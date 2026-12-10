@@ -2,7 +2,9 @@ package cache
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -199,5 +201,201 @@ func TestUnrelatedLandingDoesNotDiscardFreshGetAttrReconciliation(t *testing.T) 
 	}
 	if _, ok := c.mem.Get("/a", 4); ok {
 		t.Errorf("stale Rev=4 image for /a was not swept after foreign GetAttr")
+	}
+}
+
+// TestActiveReconcileBoundedMemoryAfterChurn verifies that reconciliation
+// tracking retains zero per-path metadata once requests complete, even after
+// thousands of distinct create/seed/invalidate/delete paths.
+func TestActiveReconcileBoundedMemoryAfterChurn(t *testing.T) {
+	bus := fs.NewEventBus()
+	c, err := New(Options{Events: bus, MaxSize: 1024, MaxFileSize: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2000 {
+		p := fmt.Sprintf("/churn/file-%d.txt", i)
+		c.SeedCommit(p, []byte("x"), 1)
+		bus.Emit(fs.Event{Kind: fs.EventWrite, Path: p})
+		bus.Emit(fs.Event{Kind: fs.EventLanded, Path: p, Rev: 2, Size: 1, HasSize: true})
+		c.Invalidate(p)
+		bus.Emit(fs.Event{Kind: fs.EventDelete, Path: p})
+		if i%100 == 0 {
+			_, _ = c.Do(context.Background(), &fs.Op{Kind: fs.OpGetAttr, Path: p}, func(context.Context, *fs.Op) (fs.Result, error) {
+				return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Size: 1, Rev: 2}}, nil
+			})
+		}
+	}
+	c.resetMu.RLock()
+	active := len(c.activeReconcile)
+	c.resetMu.RUnlock()
+	if active != 0 {
+		t.Errorf("retained activeReconcile entries after churn = %d, want 0", active)
+	}
+}
+
+// TestDelayedGetAttrWithoutResourceIDAfterReadTimeRevalidationDoesNotRewind
+// verifies that when read-time revalidateRevision advances an invalidated
+// handle to (rev=5, size=6) while a delayed GetAttr observing (rev=4, size=3)
+// without ResourceID is in flight, the delayed GetAttr does not rewind the
+// handle back to (rev=4, size=3).
+func TestDelayedGetAttrWithoutResourceIDAfterReadTimeRevalidationDoesNotRewind(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/f", []byte("OLD"))
+	ts := httptest.NewServer(b)
+	defer ts.Close()
+
+	bus := fs.NewEventBus()
+	cl := client.New(ts.URL, "")
+	c, err := New(Options{Events: bus, MaxSize: 1 << 20, MaxFileSize: 1 << 20, PrefetchClient: cl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminal, err := core.New(cl, core.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := fs.NewChain(c, terminal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	openRes, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:     fs.OpCreate,
+		Path:     "/f",
+		Flags:    uint32(syscall.O_RDONLY),
+		Kernel:   &gofuse.OpenIn{},
+		OpenAttr: &fs.Attr{Kind: fs.KindFile, Mode: 0o644, Size: 3, Rev: 1},
+	})
+	if err != nil || openRes.Handle == nil {
+		t.Fatalf("open: res=%+v err=%v", openRes, err)
+	}
+	defer func() { _ = openRes.Handle.Release(ctx) }()
+
+	// Simulate SSE invalidation and remote advance from Rev=1 to Rev=2, Size=6.
+	bus.Emit(fs.Event{Kind: fs.EventInvalidated, Path: "/f"})
+	if err := cl.WriteCtx(ctx, "/f", []byte("OLDXYZ")); err != nil {
+		t.Fatalf("remote write: %v", err)
+	}
+	wantRev := int64(2)
+	if n, ok := b.Node("/f"); ok {
+		wantRev = n.Rev
+	}
+
+	// Start OpGetAttr AFTER invalidation; while it is in flight, Read triggers
+	// revalidateRevision to advance the handle to (wantRev, Size=6). Then the
+	// delayed GetAttr returns pre-update (Rev=1, Size=3) with empty ResourceID.
+	_, err = c.Do(ctx, &fs.Op{Kind: fs.OpGetAttr, Path: "/f"}, func(context.Context, *fs.Op) (fs.Result, error) {
+		buf := make([]byte, 16)
+		n, rerr := openRes.Handle.Read(ctx, 0, buf)
+		if rerr != nil {
+			t.Errorf("revalidating read failed: %v", rerr)
+		} else if got := string(buf[:n]); got != "OLDXYZ" {
+			t.Errorf("revalidating read = %q, want OLDXYZ", got)
+		}
+		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Size: 3, Rev: 1}}, nil
+	})
+	if err != nil {
+		t.Fatalf("delayed getattr: %v", err)
+	}
+
+	h := openRes.Handle.(*cachingHandle)
+	h.mu.Lock()
+	gotRev, gotSize, gotReval := h.rev, h.size, h.revalidate
+	h.mu.Unlock()
+	if gotRev != wantRev || gotSize != 6 || gotReval {
+		t.Errorf("handle after delayed GetAttr = (rev=%d size=%d reval=%v), want (%d, 6, false)", gotRev, gotSize, gotReval, wantRev)
+	}
+	buf := make([]byte, 16)
+	n, err := openRes.Handle.Read(ctx, 0, buf)
+	if err != nil {
+		t.Fatalf("post-getattr read: %v", err)
+	}
+	if got := string(buf[:n]); got != "OLDXYZ" {
+		t.Errorf("post-getattr read = %q, want OLDXYZ", got)
+	}
+}
+
+// TestConcurrentGetAttrRev5ThenRev6DoesNotDropNewerObservation verifies that
+// when two concurrent GetAttr calls start against a rev=4 handle and rev=5
+// finishes first, the subsequent rev=6 observation is still adopted (not
+// discarded by rev=5's reconciliation fence).
+func TestConcurrentGetAttrRev5ThenRev6DoesNotDropNewerObservation(t *testing.T) {
+	c, err := New(Options{MaxSize: 1 << 20, MaxFileSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := &gatedHandle{gate: make(chan struct{}), release: make(chan struct{}), data: []byte("123456789")}
+	close(gh.release)
+	h := &cachingHandle{cache: c, inner: gh, path: "/f", rev: 4, size: 3}
+	c.open.Store(h, struct{}{})
+	defer c.open.Delete(h)
+	c.mem.PutOwned("/f", []byte("123"), 4)
+
+	bothInFlight := make(chan struct{})
+	rev5Done := make(chan struct{})
+	var entered sync.WaitGroup
+	entered.Add(2)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, gerr := c.Do(context.Background(), &fs.Op{Kind: fs.OpGetAttr, Path: "/f"}, func(context.Context, *fs.Op) (fs.Result, error) {
+			entered.Done()
+			<-bothInFlight
+			return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Size: 6, Rev: 5}}, nil
+		})
+		if gerr != nil {
+			t.Errorf("getattr rev=5: %v", gerr)
+		}
+		// Simulate rev=5 image cached before rev=6 arrives.
+		c.mem.PutOwned("/f", []byte("123456"), 5)
+		close(rev5Done)
+	}()
+	go func() {
+		defer wg.Done()
+		_, gerr := c.Do(context.Background(), &fs.Op{Kind: fs.OpGetAttr, Path: "/f"}, func(context.Context, *fs.Op) (fs.Result, error) {
+			entered.Done()
+			<-rev5Done
+			return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Size: 9, Rev: 6}}, nil
+		})
+		if gerr != nil {
+			t.Errorf("getattr rev=6: %v", gerr)
+		}
+	}()
+
+	entered.Wait()
+	close(bothInFlight)
+	wg.Wait()
+
+	h.mu.Lock()
+	gotRev, gotSize, gotReval := h.rev, h.size, h.revalidate
+	h.mu.Unlock()
+	if gotRev != 6 || gotSize != 9 || gotReval {
+		t.Errorf("handle after concurrent rev=5 then rev=6 = (rev=%d size=%d reval=%v), want (6, 9, false)", gotRev, gotSize, gotReval)
+	}
+	if _, ok := c.mem.Get("/f", 5); ok {
+		t.Errorf("stale rev=5 cached bytes survived rev=6 reconciliation")
+	}
+}
+
+// TestSeedCommitBumpsReadPublicationEpoch verifies that SeedCommit advances
+// c.epoch so an earlier in-flight read cannot overwrite the committed seed
+// via publishIfCurrent.
+func TestSeedCommitBumpsReadPublicationEpoch(t *testing.T) {
+	c, err := New(Options{MaxSize: 1 << 20, MaxFileSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleEpoch := c.epoch.Load()
+	c.SeedCommit("/f", []byte("NEW-COMMITTED"), 5)
+	c.publishIfCurrent(staleEpoch, func() {
+		c.mem.PutOwned("/f", []byte("OLD-READ"), 4)
+	})
+	got, ok := c.mem.Get("/f", 5)
+	if !ok || string(got) != "NEW-COMMITTED" {
+		t.Errorf("c.mem.Get(/f, 5) after stale read publication = (%v, %q), want (true, NEW-COMMITTED)", ok, string(got))
 	}
 }

@@ -389,40 +389,50 @@ func (h *cachingHandle) revalidateRevision(ctx context.Context, path string) (pi
 	gen := h.identityGen
 	h.mu.Unlock()
 	st, err := c.opts.PrefetchClient.StatCtx(ctx, c.remotePathOf(path))
-	h.mu.Lock()
-	if err != nil || h.identityGen != gen {
-		// Unconditional, not only when the mover itself flags: an identity
-		// change from EventLanded, a retarget or a concurrent write does not
-		// set the flag, and a gap-mode revalidation runs with it unset —
-		// one extra stat after a raced revalidation is cheaper than
-		// trusting an identity that moved under an in-flight stat.
-		h.revalidate = true
-		h.mu.Unlock()
-		return false, nil
-	}
-	// The pinning pair is (revision, object): a replacement that inherited
-	// the old revision (a per-file counter restarting at 1) still describes
-	// a different object, and every tier keyed below must see the change.
-	moved := st.Revision <= 0 || st.Revision != h.rev ||
-		(st.ResourceID != "" && h.objectID != "" && st.ResourceID != h.objectID)
-	if moved && h.prefetch != nil {
-		h.prefetch.invalidateWithSize(st.Size)
-	}
-	if st.Revision > 0 {
-		h.rev, h.size, h.objectID = st.Revision, st.Size, st.ResourceID
-	} else {
-		// An old server reports no revision: nothing keys the tiers safely.
-		h.rev, h.size, h.objectID = 0, 0, ""
-	}
-	h.revalidate = false
-	h.mu.Unlock()
-	if moved {
-		c.fencedSweep(func() []detachedDiskReadCacheEntry {
+	aliases := c.aliasSet(path)
+	var (
+		detached []detachedDiskReadCacheEntry
+		ok       bool
+	)
+	func() {
+		c.resetMu.Lock()
+		defer c.resetMu.Unlock()
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if err != nil || h.identityGen != gen {
+			// Unconditional, not only when the mover itself flags: an identity
+			// change from EventLanded, a retarget or a concurrent write does not
+			// set the flag, and a gap-mode revalidation runs with it unset —
+			// one extra stat after a raced revalidation is cheaper than
+			// trusting an identity that moved under an in-flight stat.
+			h.revalidate = true
+			return
+		}
+		// The pinning pair is (revision, object): a replacement that inherited
+		// the old revision (a per-file counter restarting at 1) still describes
+		// a different object, and every tier keyed below must see the change.
+		moved := st.Revision <= 0 || st.Revision != h.rev ||
+			(st.ResourceID != "" && h.objectID != "" && st.ResourceID != h.objectID)
+		if moved && h.prefetch != nil {
+			h.prefetch.invalidateWithSize(st.Size)
+		}
+		if st.Revision > 0 {
+			h.rev, h.size, h.objectID = st.Revision, st.Size, st.ResourceID
+		} else {
+			// An old server reports no revision: nothing keys the tiers safely.
+			h.rev, h.size, h.objectID = 0, 0, ""
+		}
+		h.revalidate = false
+		if moved {
+			c.epoch.Add(1)
+			c.supersedeReconcileLocked(aliases, false, nil, path)
 			c.mem.Invalidate(path)
-			return c.invalidateDiskPath(path)
-		})
-	}
-	return true, nil
+			detached = c.invalidateDiskPath(path)
+		}
+		ok = true
+	}()
+	c.dsk.removeDetached(detached)
+	return ok, nil
 }
 
 // invalidateSiblingPrefetch drops the prefetched blocks of every OTHER open

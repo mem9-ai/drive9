@@ -120,7 +120,7 @@ func New(opts Options) *Handler {
 		})
 		opts.Events.On(fs.EventLanded, func(ev fs.Event) {
 			if ev.Path != "" {
-				h.classic.forget(ev.Path)
+				h.classic.onLanded(ev.Path, ev.Rev)
 			}
 		})
 		opts.Events.On(fs.EventDelete, func(ev fs.Event) {
@@ -853,7 +853,7 @@ func (h *Handler) tryClaimExistingLocked(ctx context.Context, op *fs.Op, skipRem
 					return fs.Result{}, false, true, nextOp, nil
 				}
 			} else {
-				h.classic.forget(op.Path)
+				h.classic.forgetExtent(op.Path)
 				if op.Flags&uint32(syscall.O_CREAT) != 0 && op.Flags&uint32(syscall.O_EXCL) != 0 {
 					return fs.Result{}, true, false, nil, syscall.EEXIST
 				}

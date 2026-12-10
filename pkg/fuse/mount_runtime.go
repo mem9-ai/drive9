@@ -434,7 +434,7 @@ func buildViewRuntime(
 			readCache.SetClassicPrefetchObserver(extentPlane.MarkClassic)
 		}
 		if wb != nil {
-			wb.SetClassicLandedObserver(extentPlane.MarkClassic)
+			wb.SetClassicLandedObserver(extentPlane.ClassicEpoch, extentPlane.MarkClassicLandedAt)
 		}
 	}
 	var sseExt *sse.SSE

@@ -887,3 +887,118 @@ func TestListingSnapshotInitialSeqZeroEventInvalidatedAndZeroSizeTruncate(t *tes
 		t.Errorf("truncated /zero.txt from newer rev listing = (size=%d rev=%d), want (0, 5)", size2, rev2)
 	}
 }
+
+// TestEnsureInodeFromListingAdoptsZeroSizeAfterInvalidateRevision verifies that
+// after InvalidateRevision clears Revision to 0 (leaving the pre-truncate
+// positive size), a fresh post-invalidation listing row with (rev=5, size=0)
+// adopts size 0 instead of preserving the pre-truncate positive size, while a
+// pre-invalidation snapshot is still rejected.
+func TestEnsureInodeFromListingAdoptsZeroSizeAfterInvalidateRevision(t *testing.T) {
+	inodes := NewInodeToPath()
+	ino, size, rev, _, _ := inodes.EnsureInodeFromListing("/trunc-inv.txt", &fs.Attr{
+		Kind: fs.KindFile, Size: 6, Rev: 4, Mode: 0o644,
+	}, inodes.CurrentMetaSeq())
+	if ino == 0 || size != 6 || rev != 4 {
+		t.Fatalf("initial = (ino=%d size=%d rev=%d), want (nonzero, 6, 4)", ino, size, rev)
+	}
+
+	preInvSeq := inodes.CurrentMetaSeq()
+	inodes.InvalidateRevision(ino)
+
+	// Stale pre-invalidation snapshot must not restore rev=4.
+	_, staleSize, staleRev, _, _ := inodes.EnsureInodeFromListing("/trunc-inv.txt", &fs.Attr{
+		Kind: fs.KindFile, Size: 6, Rev: 4, Mode: 0o644,
+	}, preInvSeq)
+	if staleRev != 0 || staleSize != 6 {
+		t.Errorf("pre-invalidation replay = (size=%d rev=%d), want (6, 0)", staleSize, staleRev)
+	}
+
+	// Fresh post-invalidation listing carrying remote truncate (rev=5, size=0)
+	// must adopt size=0 and rev=5.
+	_, freshSize, freshRev, _, _ := inodes.EnsureInodeFromListing("/trunc-inv.txt", &fs.Attr{
+		Kind: fs.KindFile, Size: 0, Rev: 5, Mode: 0o644,
+	}, inodes.CurrentMetaSeq())
+	if freshSize != 0 || freshRev != 5 {
+		t.Errorf("post-invalidation truncate listing = (size=%d rev=%d), want (0, 5)", freshSize, freshRev)
+	}
+}
+
+type openFallbackProbeHandler struct {
+	onGetAttr func(ctx context.Context, op *fs.Op) (fs.Result, error)
+	onCreate  func(ctx context.Context, op *fs.Op) (fs.Result, error)
+}
+
+func (h *openFallbackProbeHandler) Name() string { return "open-fallback-probe" }
+func (h *openFallbackProbeHandler) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+	if op.Kind == fs.OpGetAttr && h.onGetAttr != nil {
+		return h.onGetAttr(ctx, op)
+	}
+	if op.Kind == fs.OpCreate && h.onCreate != nil {
+		return h.onCreate(ctx, op)
+	}
+	return next(ctx, op)
+}
+
+type noopProbeHandle struct{}
+
+func (noopProbeHandle) Read(context.Context, int64, []byte) (int, error) { return 0, nil }
+func (noopProbeHandle) Write(context.Context, int64, []byte) error       { return nil }
+func (noopProbeHandle) Sync(context.Context) error                       { return nil }
+func (noopProbeHandle) Flush(context.Context) error                      { return nil }
+func (noopProbeHandle) Release(context.Context) error                    { return nil }
+
+// TestFallbackOpenGetAttrRejectsStaleSizeAfterConcurrentLanding verifies that
+// FS.Open's mode-less fallback OpGetAttr applies size and revision atomically:
+// when a concurrent local landing advances the inode to (rev=5, size=6) before
+// the fallback GetAttr returns stale (rev=4, size=3), Open preserves coherent
+// (rev=5, size=6) instead of pairing rev=5 with size=3 on OpenAttr.
+func TestFallbackOpenGetAttrRejectsStaleSizeAfterConcurrentLanding(t *testing.T) {
+	bus := fs.NewEventBus()
+	var seenOpenAttr *fs.Attr
+	var f *FS
+	probe := &openFallbackProbeHandler{
+		onGetAttr: func(_ context.Context, _ *fs.Op) (fs.Result, error) {
+			// Concurrent local append lands (rev=5, size=6) while fallback
+			// OpGetAttr is still returning pre-landing (rev=4, size=3).
+			bus.Emit(fs.Event{Kind: fs.EventLanded, Path: "/ml.txt", Rev: 5, Size: 6, HasSize: true})
+			return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: 0o644, Size: 3, Rev: 4}}, nil
+		},
+		onCreate: func(_ context.Context, op *fs.Op) (fs.Result, error) {
+			if op.OpenAttr != nil {
+				cp := *op.OpenAttr
+				seenOpenAttr = &cp
+			}
+			return fs.Result{Handle: noopProbeHandle{}}, nil
+		},
+	}
+	var err error
+	f, err = New(Options{
+		Extensions:         []fs.Handler{probe},
+		Events:             bus,
+		DefaultPermissions: false,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Seed a mode-less inode (HasMode == false) at (rev=4, size=3).
+	ino := f.inodes.EnsureInode("/ml.txt", false, 3, time.Now())
+	f.inodes.UpdateRevision(ino, 4)
+
+	var out gofuse.OpenOut
+	if st := f.Open(nil, &gofuse.OpenIn{
+		InHeader: gofuse.InHeader{NodeId: ino, Caller: testCaller()},
+		Flags:    uint32(syscall.O_RDONLY),
+	}, &out); st != gofuse.OK {
+		t.Fatalf("Open = %v", st)
+	}
+	defer f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: ino, Caller: testCaller()}, Fh: out.Fh})
+
+	if seenOpenAttr == nil || seenOpenAttr.Rev != 5 || seenOpenAttr.Size != 6 {
+		t.Errorf("OpenAttr = %+v, want coherent (Rev=5, Size=6)", seenOpenAttr)
+	}
+	if entry, ok := f.inodes.GetEntry(ino); !ok || entry.Revision != 5 || entry.Size != 6 || !entry.HasMode {
+		t.Errorf("inode after fallback Open = (ok=%v rev=%d size=%d hasMode=%v), want (true, 5, 6, true)",
+			ok, entry.Revision, entry.Size, entry.HasMode)
+	}
+}

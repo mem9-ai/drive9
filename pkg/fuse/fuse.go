@@ -3141,20 +3141,16 @@ func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 			// v1 entryOwner fell back to the mount's uid/gid, and re-statting
 			// on every open of a remote file added a HEAD the kernel had
 			// already resolved.
+			beforeSeq := f.inodes.CurrentMetaSeq()
 			if st, serr := f.dispatchErr(ctx, &fs.Op{Kind: fs.OpGetAttr, Path: path, Ino: input.NodeId, Kernel: input, Caller: caller}); serr == nil && st.Attr != nil {
 				// A successful stat is authoritative — including a real
 				// chmod(000) answer of zero (requiring nonzero would skip
-				// the gate for exactly the mode it exists to enforce).
-				f.inodes.UpdateSize(input.NodeId, st.Attr.Size)
-				f.inodes.ApplyObservedAttr(input.NodeId, st.Attr)
-				mode, modeKnown = st.Attr.Mode&0o777, true
-				hasUID, hasGID := ownerPresence(st.Attr)
-				if hasUID {
-					ownerUid = st.Attr.Uid
-				}
-				if hasGID {
-					ownerGid = st.Attr.Gid
-				}
+				// the gate for exactly the mode it exists to enforce). Apply
+				// size, revision, and mode atomically so a delayed GetAttr
+				// cannot overwrite a newer committed size while keeping the
+				// newer revision.
+				mode, ownerUid, ownerGid = f.inodes.ApplyObservedOpenStat(input.NodeId, st.Attr, beforeSeq, ownerUid, ownerGid)
+				modeKnown = true
 			}
 		}
 		if modeKnown {

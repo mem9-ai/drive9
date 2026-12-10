@@ -332,10 +332,13 @@ func (m *InodeToPath) EnsureInodeFromListing(path string, a *fs.Attr, snapshotSe
 		}
 
 		// Preserve live non-zero inode size over a lagging zero-size listing row,
-		// except when the row carries a strictly newer verified revision (such
-		// as a truncate from rev 4 size 6 to rev 5 size 0).
+		// except when the row carries a verified newer revision (either strictly
+		// above a positive stored revision, or a fresh post-invalidation listing
+		// carrying a positive revision after InvalidateRevision cleared Revision to 0).
 		applySize := a.Size
-		newerVerifiedRev := sameObj && entry.Revision > 0 && a.Rev > entry.Revision
+		newerVerifiedRev := sameObj && a.Rev > 0 &&
+			((entry.Revision > 0 && a.Rev > entry.Revision) ||
+				(entry.Revision == 0 && entry.invalidatedSeq > 0 && (snapshotSeq == 0 || snapshotSeq >= entry.invalidatedSeq)))
 		if sameObj && applySize == 0 && entry.Size > 0 && !newerVerifiedRev {
 			applySize = entry.Size
 		}
@@ -380,6 +383,75 @@ func (m *InodeToPath) EnsureInodeFromListing(path string, a *fs.Attr, snapshotSe
 	}
 	m.chargeEntry()
 	return ino, entry.Size, entry.Revision, entry.Mode, entry.HasMode
+}
+
+// ApplyObservedOpenStat atomically persists size, revision, mode, extent inode,
+// and missing ownership from FS.Open's fallback OpGetAttr under one lock
+// acquisition. When an intervening commit/landing or invalidation superseded
+// beforeSeq (or the inode already holds a newer revision for the same object),
+// the stale size/revision pair is rejected as a unit so OpenAttr never pairs
+// an older size with a newer revision.
+func (m *InodeToPath) ApplyObservedOpenStat(ino uint64, a *fs.Attr, beforeSeq uint64, fallbackUid, fallbackGid uint32) (mode uint32, uid, gid uint32) {
+	uid, gid = fallbackUid, fallbackGid
+	if a != nil {
+		mode = a.Mode & 0o777
+		if a.HasUID || (a.HasOwner && !a.HasGID) {
+			uid = a.Uid
+		}
+		if a.HasGID || (a.HasOwner && !a.HasUID) {
+			gid = a.Gid
+		}
+	}
+	if m == nil || ino == 0 || a == nil {
+		return mode, uid, gid
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	entry, ok := m.byInode[ino]
+	if !ok {
+		return mode, uid, gid
+	}
+	isDir := a.IsDir()
+	resKey := inodeResourceKey(a.ResourceID, isDir)
+	sameObj := entry.IsDir == isDir && !identityReplacedLocked(entry, resKey)
+	revStale := sameObj && entry.Revision > 0 && (a.Rev == 0 || a.Rev < entry.Revision)
+	seqStale := sameObj && beforeSeq > 0 && entry.metaSeq > beforeSeq && (a.Rev == 0 || a.Rev <= entry.Revision)
+	invStale := sameObj && beforeSeq > 0 && entry.invalidatedSeq > beforeSeq
+
+	applyMissingOwnerLocked(entry, a)
+	if entry.HasUID {
+		uid = entry.Uid
+	}
+	if entry.HasGID {
+		gid = entry.Gid
+	}
+	if revStale || seqStale || invStale {
+		if entry.ExtentIno == 0 && a.ExtentIno != 0 {
+			entry.ExtentIno = a.ExtentIno
+		}
+		if entry.HasMode {
+			return entry.Mode & 0o777, uid, gid
+		}
+		if invStale {
+			return normalizeObservedModeLocked(entry, true, a) & 0o777, uid, gid
+		}
+		entry.Mode = normalizeObservedModeLocked(entry, true, a)
+		entry.HasMode = true
+		return entry.Mode & 0o777, uid, gid
+	}
+
+	m.updateEntryLocked(entry, entry.Path, a.ResourceID, a.Nlink, isDir, a.Size, a.Mtime)
+	if a.Rev > 0 {
+		entry.Revision = a.Rev
+	}
+	if a.ExtentIno != 0 {
+		entry.ExtentIno = a.ExtentIno
+	}
+	entry.Mode = normalizeObservedModeLocked(entry, true, a)
+	entry.HasMode = true
+	m.bumpMetaLocked(entry)
+	return entry.Mode & 0o777, uid, gid
 }
 
 // ApplyObservedAttr atomically persists mode, revision, extent inode, and
