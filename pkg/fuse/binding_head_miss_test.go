@@ -64,7 +64,8 @@ func writeHeadMissFile(w http.ResponseWriter, r *http.Request, content string) {
 	http.ServeContent(w, r, "tool", time.Time{}, strings.NewReader(content))
 }
 
-func newHeadMissFixture(t *testing.T, head func(*headMissFixture, http.ResponseWriter, *http.Request)) *headMissFixture {
+func newHeadMissFixture(t *testing.T, head func(*headMissFixture, http.ResponseWriter, *http.Request),
+	combined ...func(*headMissFixture, http.ResponseWriter, *http.Request)) *headMissFixture {
 	t.Helper()
 	const key = "consumer-test-key"
 	f := &headMissFixture{nextBinding: client.LayerBinding{LayerID: headMissLayer2, ETag: headMissTag2}}
@@ -75,6 +76,9 @@ func newHeadMissFixture(t *testing.T, head func(*headMissFixture, http.ResponseW
 			return
 		}
 		switch {
+		case len(combined) != 0 && (r.Method == http.MethodGet && r.URL.Query().Get("lookup") == "1" ||
+			r.Method == http.MethodPost && r.URL.Path == "/v1/fs:batch-read-small"):
+			combined[0](f, w, r)
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
 			_, _ = io.WriteString(w, `{"tenant_id":"`+headMissTenant+`"}`)
 		case r.URL.Path == "/v1/layer-bindings"+headMissBinding:
@@ -143,7 +147,7 @@ func newHeadMissFixture(t *testing.T, head func(*headMissFixture, http.ResponseW
 	local, err := localize.New(localize.Options{
 		LocalRoot: localRoot, Profile: "coding-agent", ApplyBuiltinDefaults: true,
 		DeclarativeLocal: func(_ context.Context, path string) bool {
-			return path == headMissTarget && f.ownsLocal.Load()
+			return f.ownsLocal.Load() && (path == headMissTarget || strings.HasPrefix(path, headMissTarget+"/"))
 		},
 	})
 	if err != nil {
@@ -164,7 +168,7 @@ func newHeadMissFixture(t *testing.T, head func(*headMissFixture, http.ResponseW
 	base.Attach(mount.Ctx.DirCache.(core.NamespaceCache))
 	mount.rootTag, mount.publishedReadClient = "/", cl
 	mount.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
-	mount.publishedBatch = &publishedSmallBatch{root: headMissBinding, cache: readCache, overlay: true}
+	mount.publishedBatch = &publishedSmallBatch{root: headMissBinding, cache: readCache, overlay: true, coldLookup: len(combined) != 0}
 	mount.viewLocalState = true
 	cb := &viewRequestFS{inner: mount}
 	f.batchScopeFixture = &batchScopeFixture{t: t, client: cl, fs: mount, owner: owner, callbacks: cb}

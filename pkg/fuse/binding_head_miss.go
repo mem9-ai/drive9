@@ -67,11 +67,20 @@ type pathAttrEvidence struct {
 	head                               client.LayerBinding
 	key                                publishedHeadMissKey
 	stale, storeHead                   bool
+	lookup                             *client.PublishedLookupPage
+	original                           lookupIdentity
 }
 
 func (e pathAttrEvidence) currentLocked(f *FS, op *fs.Op, routed bool) bool {
 	if e.stale || f.viewGen.Load() != e.gen {
 		return false
+	}
+	if e.lookup != nil {
+		known := f.publishedBatch.headMisses.bindingAt(e.gen)
+		if (known.Path != "" && known != e.lookup.Binding) || !e.headPathCurrent(f, op.Path) ||
+			f.lookupIdentity(op.Path) != e.original || !f.publishedOpens.available() {
+			return false
+		}
 	}
 	missing := op.PublishedAttr != nil && op.PublishedAttr.Missing
 	if (routed || missing) && f.epoch.Epoch(op.Path) != e.epoch ||
@@ -83,6 +92,9 @@ func (e pathAttrEvidence) currentLocked(f *FS, op *fs.Op, routed bool) bool {
 }
 
 func (e pathAttrEvidence) rememberLocked(b *publishedSmallBatch) {
+	if e.lookup != nil {
+		b.headMisses.confirm(e.lookup.Binding, e.gen)
+	}
 	if !e.storeHead {
 		return
 	}
@@ -118,6 +130,7 @@ func (f *FS) dispatchPathAttr(ctx context.Context, op *fs.Op, cacheAttrs bool, c
 		}
 		op.PublishedAttr, e.hintEpoch = f.publishedPathAttr(path, ino)
 		if op.PublishedAttr == nil && op.Fh == 0 {
+			f.preparePublishedLookup(ctx, op, &e, checkedBinding)
 			var eligible bool
 			remote, relative, eligible = f.publishedHeadPath(path)
 			if eligible {
@@ -128,6 +141,10 @@ func (f *FS) dispatchPathAttr(ctx context.Context, op *fs.Op, cacheAttrs bool, c
 		}
 	}
 	res, err := f.dispatchErr(ctx, op)
+	if e.lookup != nil {
+		res, err = f.finishPublishedLookup(ctx, op, res, err, &e, checkedBinding)
+		return res, e, err
+	}
 	proof := res.PublishedPathMiss
 	if !op.WantPublishedPathMiss || proof == nil || proof.Path != remote || res.OverlayClaimed || !fs.IsNotFound(err) {
 		return res, e, err
