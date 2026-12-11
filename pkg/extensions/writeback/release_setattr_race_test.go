@@ -13,6 +13,7 @@ import (
 	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fs"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/writebuffer"
 )
 
@@ -292,7 +293,7 @@ func TestPathnameTruncateRechecksLiveDirtySiblingAfterReleaseWait(t *testing.T) 
 	t.Cleanup(ts.Close)
 
 	cl := client.New(ts.URL, "")
-	_, ch := newExclusiveAppendTestChain(t, cl, PolicyWriteBack)
+	wb, ch := newExclusiveAppendTestChain(t, cl, PolicyWriteBack)
 	ctx := context.Background()
 
 	// Handle A opens and writes 6 unflushed bytes.
@@ -309,14 +310,27 @@ func TestPathnameTruncateRechecksLiveDirtySiblingAfterReleaseWait(t *testing.T) 
 		t.Fatalf("open B: %v", err)
 	}
 
-	// Simulate B mid-Release while pathname truncate(2) runs: waitReleaseDone
-	// must wait for B's untrackAndLast to promote A and then run admitFtruncate
-	// against A rather than falling through to a remote truncate.
+	// Pause bhB inside bhB.inner.Release(ctx) — deterministically holding
+	// execution right after finishWritebackClose() so untrackAndLast MUST have
+	// promoted sibling A BEFORE releaseDone closed.
 	bhB := writebackHandleOf(resB.Handle)
 	if bhB == nil {
 		t.Fatal("expected *bufferingHandle for B")
 	}
+	enteredInner := make(chan struct{})
+	allowInner := make(chan struct{})
+	var enterOnce, allowOnce sync.Once
+	unblockInner := func() { allowOnce.Do(func() { close(allowInner) }) }
+	t.Cleanup(unblockInner)
+
 	bhB.mu.Lock()
+	bhB.inner = releaseBlockingHandle{
+		Handle: bhB.inner,
+		onRelease: func() {
+			enterOnce.Do(func() { close(enteredInner) })
+			<-allowInner
+		},
+	}
 	bhB.releasing = true
 	bhB.releaseDone = make(chan struct{})
 	bhB.mu.Unlock()
@@ -327,14 +341,27 @@ func TestPathnameTruncateRechecksLiveDirtySiblingAfterReleaseWait(t *testing.T) 
 		truncDone <- terr
 	}()
 
-	// Release B asynchronously: once untrackAndLast promotes A and closes
-	// releaseDone, truncate must complete against A.
-	time.Sleep(20 * time.Millisecond)
-	if err := resB.Handle.Release(ctx); err != nil {
-		t.Fatalf("release B: %v", err)
+	relBDone := make(chan error, 1)
+	go func() {
+		relBDone <- resB.Handle.Release(ctx)
+	}()
+
+	// Wait until B has passed finishWritebackClose() and is paused inside
+	// inner.Release; truncate MUST wake up, see promoted sibling A, and
+	// truncate A's live buffer before inner.Release even resumes.
+	select {
+	case <-enteredInner:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for B to enter inner.Release")
 	}
-	if err := <-truncDone; err != nil {
-		t.Fatalf("pathname truncate(2): %v", err)
+
+	select {
+	case terr := <-truncDone:
+		if terr != nil {
+			t.Fatalf("pathname truncate(2): %v", terr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("pathname truncate(2) blocked behind inner.Release")
 	}
 
 	buf := make([]byte, 8)
@@ -345,8 +372,191 @@ func TestPathnameTruncateRechecksLiveDirtySiblingAfterReleaseWait(t *testing.T) 
 	if got := string(buf[:n]); got != "ab" {
 		t.Errorf("live sibling A read = %q, want %q", got, "ab")
 	}
+
+	unblockInner()
+	if err := <-relBDone; err != nil {
+		t.Fatalf("release B: %v", err)
+	}
 	if err := resA.Handle.Release(ctx); err != nil {
 		t.Fatalf("release A: %v", err)
+	}
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if node, ok := b.Node("/sib.txt"); !ok || string(node.Data) != "ab" {
+		t.Errorf("remote /sib.txt = (ok=%v, data=%q), want %q", ok, string(node.Data), "ab")
+	}
+}
+
+func TestPathnameChmodLookupAndUtimeSurvivingNewSiblingWhileInnerReleasePaused(t *testing.T) {
+	b := testbackend.NewBackend()
+	ts := httptest.NewServer(http.HandlerFunc(b.ServeHTTP))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	wb, ch := newExclusiveAppendTestChain(t, cl, PolicyWriteBack)
+	ctx := context.Background()
+
+	// Handle A creates an unlanded isNew file and writes 5 bytes without flushing.
+	resA, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:    fs.OpCreate,
+		Path:    "/sib-new.txt",
+		Flags:   uint32(syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR),
+		Mode:    0o644,
+		HasMode: true,
+	})
+	if err != nil {
+		t.Fatalf("create A: %v", err)
+	}
+	if err := resA.Handle.Write(ctx, 0, []byte("hello")); err != nil {
+		t.Fatalf("write A: %v", err)
+	}
+
+	// Handle B reopens the still-unlanded file cleanly and takes over w.live["/sib-new.txt"].
+	resB, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/sib-new.txt",
+		Flags: uint32(syscall.O_RDWR),
+	})
+	if err != nil {
+		t.Fatalf("open B: %v", err)
+	}
+	bhB := writebackHandleOf(resB.Handle)
+	if bhB == nil {
+		t.Fatal("expected *bufferingHandle for B")
+	}
+
+	enteredInner := make(chan struct{})
+	allowInner := make(chan struct{})
+	var enterOnce, allowOnce sync.Once
+	unblockInner := func() { allowOnce.Do(func() { close(allowInner) }) }
+	t.Cleanup(unblockInner)
+
+	bhB.mu.Lock()
+	bhB.inner = releaseBlockingHandle{
+		Handle: bhB.inner,
+		onRelease: func() {
+			enterOnce.Do(func() { close(enteredInner) })
+			<-allowInner
+		},
+	}
+	bhB.mu.Unlock()
+
+	relBDone := make(chan error, 1)
+	go func() {
+		relBDone <- resB.Handle.Release(ctx)
+	}()
+
+	// Wait until B has finished finishWritebackClose() and is paused inside
+	// inner.Release; sibling A must already be promoted into w.live.
+	select {
+	case <-enteredInner:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for B to enter inner.Release")
+	}
+
+	// 1. Pathname chmod must attach to surviving unlanded sibling A (not remote ENOENT).
+	chmodRes, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:    fs.OpSetAttr,
+		Path:    "/sib-new.txt",
+		Size:    -1,
+		Mode:    0o600,
+		HasMode: true,
+	})
+	if err != nil {
+		t.Fatalf("pathname chmod while inner.Release paused: %v", err)
+	}
+	if chmodRes.Attr == nil || chmodRes.Attr.Size != 5 || chmodRes.Attr.Mode&0o777 != 0o600 {
+		t.Errorf("pathname chmod attr = %+v, want Size=5 Mode=0600", chmodRes.Attr)
+	}
+
+	// 2. Lookup and GetAttr must see surviving unlanded sibling A (never ENOENT).
+	for _, kind := range []fs.OpKind{fs.OpLookup, fs.OpGetAttr} {
+		getRes, gerr := ch.Dispatch(ctx, &fs.Op{Kind: kind, Path: "/sib-new.txt"})
+		if gerr != nil {
+			t.Fatalf("%v while inner.Release paused: %v", kind, gerr)
+		}
+		if getRes.Attr == nil || getRes.Attr.Size != 5 || getRes.Attr.Mode&0o777 != 0o600 {
+			t.Errorf("%v attr = %+v, want Size=5 Mode=0600", kind, getRes.Attr)
+		}
+	}
+
+	// 3. Pure-timestamp SetAttr must also resolve against surviving sibling A.
+	utimeRes, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpSetAttr,
+		Path:  "/sib-new.txt",
+		Size:  -1,
+		Mtime: time.Unix(1700000000, 0),
+	})
+	if err != nil {
+		t.Fatalf("utime while inner.Release paused: %v", err)
+	}
+	if utimeRes.Attr == nil || utimeRes.Attr.Size != 5 || utimeRes.Attr.Mode&0o777 != 0o600 {
+		t.Errorf("utime attr = %+v, want Size=5 Mode=0600", utimeRes.Attr)
+	}
+
+	unblockInner()
+	if err := <-relBDone; err != nil {
+		t.Fatalf("release B: %v", err)
+	}
+	if err := resA.Handle.Release(ctx); err != nil {
+		t.Fatalf("release A: %v", err)
+	}
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	node, ok := b.Node("/sib-new.txt")
+	if !ok {
+		t.Fatal("remote /sib-new.txt missing after Drain")
+	}
+	if string(node.Data) != "hello" || node.Mode&0o777 != 0o600 {
+		t.Errorf("remote /sib-new.txt = (data=%q, mode=%o), want (%q, 0600)", string(node.Data), node.Mode&0o777, "hello")
+	}
+}
+
+func TestPureTimestampSetAttrUsesStagingPendingMode(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/staged-mode.txt", []byte("seed"))
+	b.SetNodeMode("/staged-mode.txt", 0o644)
+	ts := httptest.NewServer(http.HandlerFunc(b.ServeHTTP))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	wb, ch := newExclusiveAppendTestChain(t, cl, PolicyWriteBack)
+	ctx := context.Background()
+
+	// Open an existing file cleanly (no pendingMode on handle, wbCache has no entry).
+	res, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/staged-mode.txt",
+		Flags: uint32(syscall.O_RDWR),
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = res.Handle.Release(ctx)
+	})
+
+	// Stage a deferred chmod (0600) in Staging.Pending only (leaving wbCache empty).
+	if wb.opts.Staging == nil || wb.opts.Staging.Pending == nil {
+		t.Fatal("expected Staging.Pending to be configured")
+	}
+	if _, err := wb.opts.Staging.Pending.PutWithBaseRevAndMode("/staged-mode.txt", 4, staging.PendingOverwrite, 1, 0o600, true); err != nil {
+		t.Fatalf("Staging.Pending.PutWithBaseRevAndMode: %v", err)
+	}
+
+	utimeRes, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpSetAttr,
+		Path:  "/staged-mode.txt",
+		Size:  -1,
+		Mtime: time.Unix(1700000000, 0),
+	})
+	if err != nil {
+		t.Fatalf("OpSetAttr(mtime): %v", err)
+	}
+	if utimeRes.Attr == nil || utimeRes.Attr.Mode&0o777 != 0o600 {
+		t.Errorf("OpSetAttr(mtime) attr = %+v, want Mode=0600 from Staging.Pending", utimeRes.Attr)
 	}
 }
 

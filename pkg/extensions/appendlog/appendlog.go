@@ -1179,6 +1179,11 @@ func (a *AppendLog) handleFor(path string) *Handle {
 // returns handled=false for single-layout files so the generic setattr
 // path takes over; only the surviving prefix is fetched.
 func (a *AppendLog) truncatePath(ctx context.Context, path string, size int64) (bool, error) {
+	if a.waitNamespace != nil {
+		if err := a.waitNamespace(ctx, path); err != nil {
+			return true, err
+		}
+	}
 	rp := a.remotePath(path)
 	st, err := a.cl.StatCtx(ctx, rp)
 	if err != nil {

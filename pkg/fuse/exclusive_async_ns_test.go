@@ -1100,3 +1100,109 @@ func TestExclusiveAppendLogUnlinkRecreateWaitsAsyncDelete(t *testing.T) {
 		t.Errorf("remote /app.log = (%v, %q), want new-log\\n", ok, string(n.Data))
 	}
 }
+
+func TestExclusiveAppendLogPathTruncateWaitsAsyncDelete(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.SeedWithLayout("/trunc.log", []byte("old-log-bytes\n"), "append_log")
+
+	deleteHit := make(chan struct{})
+	allowDelete := make(chan struct{})
+	var hitOnce, releaseOnce sync.Once
+	releaseDelete := func() { releaseOnce.Do(func() { close(allowDelete) }) }
+
+	var remoteWrites atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && r.URL.Path == "/v1/fs/trunc.log" {
+			hitOnce.Do(func() { close(deleteHit) })
+			<-allowDelete
+		}
+		if r.Method == http.MethodPut && r.URL.Path == "/v1/fs/trunc.log" {
+			remoteWrites.Add(1)
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	t.Cleanup(releaseDelete)
+
+	cl := client.New(ts.URL, "")
+	cfg := MountConfig{
+		Server:               ts.URL,
+		MountPoint:           t.TempDir(),
+		CacheDir:             t.TempDir(),
+		Extensions:           []string{"core", "writeback", "appendlog", "cache"},
+		WritePolicy:          "writeback",
+		SyncMode:             "interactive",
+		Exclusive:            true,
+		AppendLogPatterns:    []string{"**/*.log"},
+		WriteCacheFreeRatio:  -1,
+		DiskReadCacheSize:    0,
+		ExtentCacheSize:      0,
+		WriteBackBatchWindow: 0,
+		WritebackLazyStaging: true,
+		UploadConcurrency:    2,
+		DefaultOwner:         &Owner{UID: 1000, GID: 1000},
+	}
+	rt, err := buildViewRuntime(cfg, cl, "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime: %v", err)
+	}
+	t.Cleanup(func() {
+		releaseDelete()
+		_ = rt.stop(context.Background())
+	})
+	f := rt.fs
+	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+
+	// Warm lookup, then queue an async DELETE in writeback.asyncNS.
+	var lu gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "trunc.log", &lu); st != gofuse.OK {
+		t.Fatalf("Lookup(/trunc.log) = %v", st)
+	}
+	if st := f.Unlink(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "trunc.log"); st != gofuse.OK {
+		t.Fatalf("Unlink(/trunc.log) = %v", st)
+	}
+	select {
+	case <-deleteHit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for async DELETE /trunc.log")
+	}
+
+	// A handle-less OpSetAttr(Size >= 0) racing the in-flight async DELETE must
+	// wait for the pending delete in appendlog.truncatePath and return ENOENT
+	// instead of rewriting the doomed remote object.
+	truncDone := make(chan error, 1)
+	go func() {
+		_, terr := f.chain.Dispatch(context.Background(), &fs.Op{
+			Kind: fs.OpSetAttr,
+			Path: "/trunc.log",
+			Size: 2,
+		})
+		truncDone <- terr
+	}()
+
+	select {
+	case terr := <-truncDone:
+		t.Fatalf("OpSetAttr(Size=2) returned (%v) before pending async DELETE finished", terr)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	releaseDelete()
+	select {
+	case terr := <-truncDone:
+		if fs.StatusOf(terr) != gofuse.ENOENT {
+			t.Errorf("OpSetAttr(Size=2) after DELETE = %v (status=%v), want ENOENT", terr, fs.StatusOf(terr))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for OpSetAttr(Size=2) after DELETE released")
+	}
+
+	if resp := f.Drain(context.Background()); !resp.OK {
+		t.Fatalf("Drain failed: %+v", resp)
+	}
+	if got := remoteWrites.Load(); got != 0 {
+		t.Errorf("remote PUT count during doomed path truncate = %d, want 0", got)
+	}
+	if _, ok := b.Node("/trunc.log"); ok {
+		t.Errorf("remote /trunc.log should remain deleted")
+	}
+}
