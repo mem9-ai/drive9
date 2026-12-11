@@ -992,3 +992,111 @@ func TestExclusiveRenameDoesNotCoalesceOverwriteOntoAppendLogTarget(t *testing.T
 		runCase(t, false)
 	})
 }
+
+func TestExclusiveAppendLogUnlinkRecreateWaitsAsyncDelete(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.SeedWithLayout("/app.log", []byte("old-log-bytes\n"), "append_log")
+
+	deleteHit := make(chan struct{})
+	allowDelete := make(chan struct{})
+	var hitOnce, releaseOnce sync.Once
+	releaseDelete := func() { releaseOnce.Do(func() { close(allowDelete) }) }
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && r.URL.Path == "/v1/fs/app.log" {
+			hitOnce.Do(func() { close(deleteHit) })
+			<-allowDelete
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	t.Cleanup(releaseDelete)
+
+	cl := client.New(ts.URL, "")
+	cfg := MountConfig{
+		Server:                 ts.URL,
+		MountPoint:             t.TempDir(),
+		CacheDir:               t.TempDir(),
+		Extensions:             []string{"core", "writeback", "appendlog", "cache"},
+		WritePolicy:            "writeback",
+		SyncMode:               "interactive",
+		Exclusive:              true,
+		AppendLogPatterns:      []string{"**/*.log"},
+		WriteCacheFreeRatio:    -1,
+		DiskReadCacheSize:      0,
+		ExtentCacheSize:        0,
+		WriteBackBatchWindow:   0,
+		WritebackLazyStaging:   true,
+		UploadConcurrency:      2,
+		DefaultOwner:           &Owner{UID: 1000, GID: 1000},
+	}
+	rt, err := buildViewRuntime(cfg, cl, "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime: %v", err)
+	}
+	t.Cleanup(func() {
+		releaseDelete()
+		_ = rt.stop(context.Background())
+	})
+	f := rt.fs
+	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+
+	// Warm lookup so inode exists, then async-unlink /app.log.
+	var lu gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "app.log", &lu); st != gofuse.OK {
+		t.Fatalf("Lookup(/app.log) = %v", st)
+	}
+	if st := f.Unlink(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "app.log"); st != gofuse.OK {
+		t.Fatalf("Unlink(/app.log) = %v", st)
+	}
+	select {
+	case <-deleteHit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for async DELETE /app.log")
+	}
+
+	// Recreate /app.log while async DELETE is still in flight; appendlog must
+	// wait for the pending DELETE before StatCtx so it creates a clean new file.
+	createDone := make(chan gofuse.Status, 1)
+	var createOut gofuse.CreateOut
+	go func() {
+		createDone <- f.Create(nil, &gofuse.CreateIn{
+			InHeader: gofuse.InHeader{NodeId: 1, Caller: caller},
+			Flags:    uint32(syscall.O_CREAT | syscall.O_RDWR),
+			Mode:     0o644,
+		}, "app.log", &createOut)
+	}()
+
+	select {
+	case st := <-createDone:
+		t.Fatalf("Create(/app.log) returned (%v) before pending async DELETE finished", st)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	releaseDelete()
+	if st := <-createDone; st != gofuse.OK {
+		t.Fatalf("Create(/app.log) after DELETE = %v", st)
+	}
+	if _, st := f.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: createOut.NodeId, Caller: caller},
+		Fh:       createOut.Fh,
+	}, []byte("new-log\n")); st != gofuse.OK {
+		t.Fatalf("Write(/app.log) = %v", st)
+	}
+	if st := f.Flush(nil, &gofuse.FlushIn{
+		InHeader: gofuse.InHeader{NodeId: createOut.NodeId, Caller: caller},
+		Fh:       createOut.Fh,
+	}); st != gofuse.OK {
+		t.Fatalf("Flush(/app.log) = %v", st)
+	}
+	f.Release(nil, &gofuse.ReleaseIn{
+		InHeader: gofuse.InHeader{NodeId: createOut.NodeId, Caller: caller},
+		Fh:       createOut.Fh,
+	})
+	if resp := f.Drain(context.Background()); !resp.OK {
+		t.Fatalf("Drain failed: %+v", resp)
+	}
+	if n, ok := b.Node("/app.log"); !ok || string(n.Data) != "new-log\n" {
+		t.Errorf("remote /app.log = (%v, %q), want new-log\\n", ok, string(n.Data))
+	}
+}

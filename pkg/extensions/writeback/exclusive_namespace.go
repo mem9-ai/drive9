@@ -54,6 +54,17 @@ func (w *Writeback) WaitAsyncNamespacePath(ctx context.Context, path string) err
 	return w.asyncNS.WaitPath(ctx, path)
 }
 
+// ClearAsyncNamespaceTombstone drops any exclusive-mode async-delete tombstone
+// for path after an upper data plane (such as extent) creates a fresh object
+// at path above writeback. Safe to call when exclusive async namespace mode is
+// disabled (no-op).
+func (w *Writeback) ClearAsyncNamespaceTombstone(path string) {
+	if w == nil || w.asyncNS == nil {
+		return
+	}
+	w.asyncNS.ClearTombstone(path)
+}
+
 // HasPendingClassicImage reports whether the classic small-file writeback cache
 // currently holds an unlanded staged image for path (not promoted to extent).
 // Used in exclusive mode so extent.Handler skips redundant remote layout HEADs

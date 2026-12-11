@@ -470,6 +470,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	readDirPrefetchGiven := flagProvided(fs, "readdir-prefetch")
 	prefetchMaxFilesGiven := flagProvided(fs, "readdir-prefetch-max-files")
 	prefetchMaxBytesGiven := flagProvided(fs, "readdir-prefetch-max-bytes")
+	writeBackBatchWindowGiven := flagProvided(fs, "writeback-batch-window")
 	perfDirGiven := flagProvided(fs, "perf-dir")
 	perfIntervalGiven := flagProvided(fs, "perf-interval")
 	perfMaxSamplesGiven := flagProvided(fs, "perf-max-samples")
@@ -962,6 +963,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	effectiveReadDirPrefetch := *readDirPrefetch
 	effectivePrefetchMaxFiles := *prefetchMaxFiles
 	effectivePrefetchMaxBytes := *prefetchMaxBytes
+	effectiveWriteBackBatchWindow := *writeBackBatchWindow
 	if *exclusive {
 		if !*supervised {
 			fmt.Fprintf(os.Stderr, "drive9: exclusive single-mount mode enabled (assumes no concurrent external writers)\n")
@@ -974,6 +976,9 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		}
 		if !prefetchMaxBytesGiven {
 			effectivePrefetchMaxBytes = 4 << 20
+		}
+		if !writeBackBatchWindowGiven && writePolicyVal == fuseWritePolicyWriteBack {
+			effectiveWriteBackBatchWindow = 50 * time.Millisecond
 		}
 	}
 
@@ -1023,7 +1028,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		UploadConcurrency:            *uploadConcurrency,
 		DirCacheMaxEntries:           *dirCacheMaxEntries,
 		CommitQueueMaxPending:        *commitQueueMaxPending,
-		WriteBackBatchWindow:         *writeBackBatchWindow,
+		WriteBackBatchWindow:         effectiveWriteBackBatchWindow,
 		WriteBackBatchMaxFiles:       *writeBackBatchMaxFiles,
 		WriteBackBatchMaxBytes:       *writeBackBatchMaxBytes,
 		WriteCacheFreeRatio:          normalizedWriteCacheFreeRatio,
