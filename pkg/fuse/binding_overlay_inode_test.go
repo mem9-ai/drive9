@@ -9,6 +9,15 @@ import (
 	"github.com/mem9-ai/drive9/pkg/fs"
 )
 
+func retiredOverlayNames(aliases []retiredOverlayAlias) []string {
+	names := make([]string, 0, len(aliases))
+	for _, alias := range aliases {
+		names = append(names, alias.path)
+	}
+	slices.Sort(names)
+	return names
+}
+
 func TestOverlayRetirementReplacesPublishedAliasCohort(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -34,8 +43,7 @@ func TestOverlayRetirementReplacesPublishedAliasCohort(t *testing.T) {
 			live := true
 			table.HasLiveUse = func(ino uint64) bool { return ino == old && live }
 
-			aliases := table.retirePublishedForOverlay(a, old, id)
-			slices.Sort(aliases)
+			aliases := retiredOverlayNames(table.retirePublishedForOverlay(a, old, id))
 			if !slices.Equal(aliases, []string{a, b}) {
 				t.Fatalf("retired aliases = %v, want both published names", aliases)
 			}
@@ -132,10 +140,49 @@ func TestOverlayRetirementRequiresExactLivePublishedMapping(t *testing.T) {
 	if got, _ := table.GetInode(path); got != published {
 		t.Fatalf("failed attempts modified the live mapping: inode %d, want %d", got, published)
 	}
-	if aliases := table.retirePublishedForOverlay(path, published, id); !slices.Equal(aliases, []string{path}) {
+	if aliases := table.retirePublishedForOverlay(path, published, id); !slices.Equal(retiredOverlayNames(aliases), []string{path}) {
 		t.Fatalf("matching retirement = %v, want %q", aliases, path)
 	}
 	if _, ok := table.GetEntry(published); ok {
 		t.Fatal("retired an unreferenced inode without collecting it")
+	}
+}
+
+func TestOverlayDirectoryRetirementDetachesDescendantsAndKeepsOutsideAliases(t *testing.T) {
+	const dir = "/deps/go"
+	table := NewInodeToPath()
+	now := time.Unix(123, 0)
+	table.Lookup("/deps", true, 0, now)
+	bound := table.LookupWithIdentity(dir, "bound_dir", 2, true, 0, now)
+	table.Lookup("/other", true, 0, now)
+	inner := table.LookupWithIdentity(dir+"/a", "bound_shared", 2, false, 7, now)
+	outside := table.LookupWithIdentity("/other/b", "bound_shared", 2, false, 7, now)
+	only := table.LookupWithIdentity(dir+"/only", "bound_only", 1, false, 7, now)
+	if inner != outside {
+		t.Fatalf("fixture hardlinks do not share inode: %d/%d", inner, outside)
+	}
+	got := table.retirePublishedForOverlay(dir, bound, "bound_dir")
+	if names := retiredOverlayNames(got); !slices.Equal(names, []string{dir, dir + "/a", dir + "/only"}) {
+		t.Fatalf("retired names = %v", names)
+	}
+	notifications := make(map[viewCacheEntry]bool)
+	f := newTestFS(t, newMemCore())
+	f.onInvalidateEntry = func(ino uint64, name string) {
+		notifications[viewCacheEntry{ino, name}] = true
+	}
+	f.notifyOverlayAliases(got)
+	for _, name := range []string{"a", "only"} {
+		if !notifications[viewCacheEntry{bound, name}] {
+			t.Fatalf("old directory inode %d did not receive child invalidation for %q", bound, name)
+		}
+	}
+	if inode, ok := table.GetInode("/other/b"); !ok || inode != outside {
+		t.Fatalf("outside alias = %d / %t", inode, ok)
+	}
+	if entry, ok := table.GetEntry(only); !ok || !entry.OverlayRetired {
+		t.Fatalf("referenced old child lost its inode: %+v", entry)
+	}
+	if _, err := prepareViewCacheInvalidation(table.Snapshot()); err != nil {
+		t.Fatalf("view cache rejected namespace after retirement: %v", err)
 	}
 }

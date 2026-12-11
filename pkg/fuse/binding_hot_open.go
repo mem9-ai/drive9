@@ -105,11 +105,10 @@ func (f *FS) blockPublishedOpens() bool {
 	f.viewMu.Lock()
 	defer f.viewMu.Unlock()
 	cache := f.publishedOpens
-	wasEnabled := !cache.blocked
 	cache.blocked = true
 	clear(cache.entries)
 	f.viewGen.Add(1)
-	return wasEnabled
+	return true
 }
 
 func (f *FS) resumePublishedOpens() {

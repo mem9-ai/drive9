@@ -344,6 +344,11 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 	case fs.OpRead:
 		return c.readOp(ctx, op.Path, op.Offset, op.Limit)
 	case fs.OpCreate:
+		if op.GuardRemoteCreate != nil {
+			if err := op.GuardRemoteCreate(ctx); err != nil {
+				return fs.Result{}, err
+			}
+		}
 		return c.createOp(ctx, op)
 	case fs.OpWrite:
 		if err := c.WriteSync(ctx, op.Path, op.Offset, op.Data, op.Mode); err != nil {
@@ -1097,6 +1102,9 @@ func (c *Core) statFromParentListing(ctx context.Context, path string, statErr e
 		if fi.Name != name {
 			continue
 		}
+		if attr, ok := AttrFromFileInfo(fi); ok && attr.IsProjectedDirectory() {
+			return &attr, true
+		}
 		kind := fs.KindFile
 		mode := fi.Mode & 0o7777
 		if fi.IsDir {
@@ -1283,7 +1291,7 @@ func dirEntryInfoFromAttr(name string, attr *fs.Attr) fs.DirEntryInfo {
 	}
 	item := fs.DirEntryInfo{
 		Name: name, IsDir: attr.IsDir(), Size: attr.Size, Mode: attr.Mode,
-		HasMode: attr.HasMode || !client.IsPublishedResourceID(attr.ResourceID), Mtime: attr.Mtime, Rev: attr.Rev,
+		HasMode: attr.HasMode || (!client.IsPublishedResourceID(attr.ResourceID) && !attr.IsProjectedDirectory()), Mtime: attr.Mtime, Rev: attr.Rev,
 		ResourceID: attr.ResourceID, Nlink: attr.Nlink, ExtentIno: attr.ExtentIno,
 		Uid: attr.Uid, HasUID: attr.HasUID, Gid: attr.Gid, HasGID: attr.HasGID,
 	}

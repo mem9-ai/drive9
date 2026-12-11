@@ -140,8 +140,8 @@ func refreshLocalLayerBinding(ctx context.Context, c *client.Client, path string
 }
 
 func refreshStandardLayerBinding(ctx context.Context, c *client.Client, scope mountcontrol.BindingRefreshScope, tenantID func() (string, error)) error {
-	sockets, _ := mountstate.ListControlSockets()
-	states, _ := mountstate.ListLiveMountProcessStates()
+	sockets, socketsErr := mountstate.ListControlSockets()
+	states, statesErr := mountstate.ListLiveMountProcessStates()
 	registered := make(map[string]mountstate.LiveMountProcess)
 	for _, state := range states {
 		socket := state.ControlSocket
@@ -150,7 +150,7 @@ func refreshStandardLayerBinding(ctx context.Context, c *client.Client, scope mo
 		}
 		registered[socket] = state
 	}
-	var refreshErr error
+	refreshErr := errors.Join(socketsErr, statesErr)
 	refresh := func(socket string, mount mountstate.LiveMountProcess) {
 		result, err := mountcontrol.RequestBindingRefresh(ctx, socket, scope, tenantID)
 		if err == nil {

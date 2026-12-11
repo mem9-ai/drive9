@@ -12,11 +12,13 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 
 	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/extensions/localize"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
@@ -36,9 +38,13 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 	}
 	b.Seed(boundParent+"/tool", []byte("published"))
 	var boundUploads atomic.Int32
-	var sourceDeleted atomic.Bool
+	var sourceDeleted, bindingRemoved atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/layer-bindings"+binding {
+			if bindingRemoved.Load() {
+				http.NotFound(w, r)
+				return
+			}
 			if r.Header.Get("Authorization") != "Bearer "+apiKey {
 				t.Error("binding query did not use the consumer mount credential")
 				w.WriteHeader(http.StatusUnauthorized)
@@ -80,12 +86,16 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
+	localRoot := t.TempDir()
 	rt, err := buildViewRuntime(MountConfig{
-		MountPoint: t.TempDir(),
-		CacheDir:   t.TempDir(),
-		Server:     server.URL,
-		SyncMode:   "strict",
-		Extensions: []string{"core", "writeback"},
+		MountPoint:          t.TempDir(),
+		CacheDir:            t.TempDir(),
+		LocalRoot:           localRoot,
+		LocalOnlyPatterns:   []string{boundParent + "/local.tmp"},
+		Server:              server.URL,
+		SyncMode:            "strict",
+		WriteCacheFreeRatio: -1,
+		Extensions:          []string{"core", "writeback", "localize"},
 	}, client.New(server.URL, apiKey), "/", "binding-create-test", mountstate.SwitchBinding{}, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +108,7 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 	}
 
 	// The server lists a direct binding under its consumer parent as a synthetic directory.
-	f.Ctx.DirCache.Put("/deps", []fs.DirEntryInfo{{Name: "go", IsDir: true, Nlink: 2}})
+	f.Ctx.DirCache.Put("/deps", []fs.DirEntryInfo{{Name: "go", IsDir: true, Nlink: 2, Mtime: time.Unix(0, 0)}})
 	for _, tc := range []struct {
 		name, parent             string
 		synthetic, sourceDeleted bool
@@ -144,6 +154,29 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 		t.Fatalf("write open of published file = %v, want EROFS", st)
 	}
 
+	before, _ := f.inodes.GetEntry(tool.NodeId)
+	for _, valid := range []uint32{gofuse.FATTR_UID, gofuse.FATTR_MTIME} {
+		in := &gofuse.SetAttrIn{}
+		in.InHeader, in.Valid, in.Uid, in.Mtime = tool, valid, 2000, 42
+		if st := f.SetAttr(nil, in, &gofuse.AttrOut{}); st != gofuse.Status(syscall.EROFS) {
+			t.Fatalf("published SETATTR(%#x) = %v, want EROFS", valid, st)
+		}
+	}
+	after, _ := f.inodes.GetEntry(tool.NodeId)
+	if after.Uid != before.Uid || after.HasUID != before.HasUID || after.MtimeOverride != before.MtimeOverride {
+		t.Fatal("rejected published SETATTR changed inode metadata")
+	}
+
+	parent := gofuse.InHeader{NodeId: lookupForTest(t, f, boundParent).NodeId}
+	var local gofuse.CreateOut
+	if st := f.Create(nil, &gofuse.CreateIn{InHeader: parent, Flags: flags, Mode: 0o644}, "local.tmp", &local); st != gofuse.OK || local.Fh == 0 {
+		t.Fatalf("overlay Create under binding = %v (fh=%d), want local handle", st, local.Fh)
+	}
+	f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: local.NodeId}, Fh: local.Fh})
+	if _, err := localize.NewOverlay(localRoot).Lstat(boundParent + "/local.tmp"); err != nil || boundUploads.Load() != 0 {
+		t.Fatalf("overlay file stat = %v, bound uploads = %d", err, boundUploads.Load())
+	}
+
 	src := gofuse.InHeader{NodeId: lookupForTest(t, f, "/src").NodeId}
 	var created gofuse.CreateOut
 	if st := f.Create(nil, &gofuse.CreateIn{InHeader: src, Flags: flags, Mode: 0o644}, name, &created); st != gofuse.OK || created.Fh == 0 {
@@ -167,5 +200,47 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 	}
 	if node, ok := b.Node("/src/" + name); !ok || string(node.Data) != string(data) {
 		t.Fatalf("ordinary file contents = %q, want %q", node.Data, data)
+	}
+
+	for _, remote := range []string{binding, boundParent} {
+		for _, tc := range []struct {
+			name            string
+			deleted, rebind bool
+		}{{name: "live source"}, {name: "deleted source", deleted: true}, {name: "committed rebind with no refresh", deleted: true, rebind: true}} {
+			t.Run("submount "+remote+"/"+tc.name, func(t *testing.T) {
+				sourceDeleted.Store(tc.deleted)
+				bindingRemoved.Store(tc.rebind)
+				t.Cleanup(func() {
+					sourceDeleted.Store(false)
+					bindingRemoved.Store(false)
+				})
+				rt, err := buildViewRuntime(MountConfig{
+					MountPoint: t.TempDir(), CacheDir: t.TempDir(), Server: server.URL, SyncMode: "strict",
+					WriteCacheFreeRatio: -1, Extensions: []string{"core", "writeback"},
+				}, client.New(server.URL, apiKey), remote, "binding-submount-test", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = rt.stop(context.Background()) })
+				h := gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID}
+				if tc.rebind {
+					var unbound gofuse.OpenOut
+					if st := rt.fs.OpenDir(nil, &gofuse.OpenIn{InHeader: h}, &unbound); st != gofuse.OK || unbound.Fh == 0 {
+						t.Fatalf("unbound submount OPENDIR = %v (fh=%d)", st, unbound.Fh)
+					}
+					rt.fs.ReleaseDir(&gofuse.ReleaseIn{InHeader: h, Fh: unbound.Fh})
+					bindingRemoved.Store(false) // Server committed, local notification never arrived.
+				}
+				var created gofuse.CreateOut
+				if st := rt.fs.Create(nil, &gofuse.CreateIn{InHeader: h, Flags: flags, Mode: 0o644}, name, &created); st != gofuse.Status(syscall.EROFS) || created.Fh != 0 || created.NodeId != 0 {
+					t.Fatalf("submount Create = %v, want EROFS without inode or handle (%d/%d)", st, created.NodeId, created.Fh)
+				}
+				in := &gofuse.SetAttrIn{}
+				in.InHeader, in.Valid, in.Uid = h, gofuse.FATTR_UID, 2000
+				if st := rt.fs.SetAttr(nil, in, &gofuse.AttrOut{}); st != gofuse.Status(syscall.EROFS) {
+					t.Fatalf("submount SETATTR = %v, want EROFS", st)
+				}
+			})
+		}
 	}
 }

@@ -46,6 +46,7 @@ type accessPermissionFixture struct {
 	callbacks *viewRequestFS
 	ino       uint64
 	mode      func() uint32
+	backing   *localize.Overlay
 }
 
 func newAccessPermissionFixture(t *testing.T, overlay bool, mode uint32, old permissionOwner, gate fs.Handler) accessPermissionFixture {
@@ -96,7 +97,7 @@ func newAccessPermissionFixture(t *testing.T, overlay bool, mode uint32, old per
 		Uid: old.uid, Gid: old.gid, HasUID: old.hasUID, HasGID: old.hasGID,
 	})
 	return accessPermissionFixture{
-		fs: f, callbacks: &viewRequestFS{inner: f}, ino: entry.NodeId,
+		fs: f, callbacks: &viewRequestFS{inner: f}, ino: entry.NodeId, backing: backing,
 		mode: func() uint32 {
 			if !overlay {
 				terminal.mu.Lock()
@@ -471,4 +472,56 @@ func TestPublishedAccessRejectsAttributesRacingBindingRefresh(t *testing.T) {
 	if st := access(ctx, fresh); fresh == old || st != gofuse.EACCES {
 		t.Fatalf("new L2 ACCESS inode %d, old %d, status %v", fresh, old, st)
 	}
+}
+
+func TestScopedSetAttrRestoresOwnerWhenLocalTimeUpdateFails(t *testing.T) {
+	old := permissionOwner{gid: 5102, hasGID: true}
+	var fixture accessPermissionFixture
+	gate := fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+		if op.Kind == fs.OpSetAttr {
+			if err := fixture.backing.Remove(permissionTestPath); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return next(ctx, op)
+	})
+	fixture = newAccessPermissionFixture(t, true, 0o400, old, gate)
+	in := &gofuse.SetAttrIn{}
+	in.NodeId, in.Valid, in.Uid, in.Mtime = fixture.ino, gofuse.FATTR_UID|gofuse.FATTR_MTIME, permissionNewUID, 42
+	if st := fixture.callbacks.SetAttr(nil, in, &gofuse.AttrOut{}); st != gofuse.ENOENT {
+		t.Fatalf("failed timestamp SETATTR = %v, want ENOENT", st)
+	}
+	entry, ok := fixture.fs.inodes.GetEntry(fixture.ino)
+	if !ok || ownerOfPermissionEntry(entry) != old || entry.PermissionSeq%2 != 0 {
+		t.Fatalf("owner rollback failed: %+v", entry)
+	}
+}
+
+func TestAppliedScopedChmodInvalidatesModeAfterUnrelatedOverlayChange(t *testing.T) {
+	old := permissionOwner{uid: permissionNewUID, hasUID: true}
+	var fixture accessPermissionFixture
+	gate := fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+		res, err := next(ctx, op)
+		if op.Kind == fs.OpSetAttr && err == nil {
+			const other = permissionTestRoot + "/other"
+			f := fixture.fs
+			f.inodes.LookupWithIdentity(other, "bound_other", 1, false, 1, time.Now())
+			f.viewMu.Lock()
+			f.retireOverlayLocked(other, f.boundInodeAt(other))
+			f.viewMu.Unlock()
+		}
+		return res, err
+	})
+	fixture = newAccessPermissionFixture(t, true, 0o400, old, gate)
+	if _, st := fixture.setAttr(nil, gofuse.FATTR_MODE, 0, 0, 0); st != gofuse.Status(syscall.ESTALE) {
+		t.Fatalf("SETATTR raced with a new view = %v, want ESTALE", st)
+	}
+	entry, _ := fixture.fs.inodes.GetEntry(fixture.ino)
+	if entry == nil || entry.HasMode || entry.PermissionSeq%2 != 0 || fixture.mode() != 0 {
+		t.Fatalf("applied chmod left stale attributes: %+v", entry)
+	}
+	if _, k := fixture.fs.Ctx.DirCache.(core.NamespaceCache).LookupNamespace(permissionTestRoot, "tool"); k == fs.LookupPositive {
+		t.Fatal("an unsettled chmod retained a cached permission row")
+	}
+	fixture.access(t, permissionNewUID, permissionMountGID, gofuse.EACCES)
 }

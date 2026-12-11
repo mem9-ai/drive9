@@ -523,6 +523,11 @@ func (h *Handler) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, e
 			return fs.Result{Attr: attr}, nil
 		}
 	case fs.OpCreate:
+		if op.GuardRemoteCreate != nil {
+			if err := op.GuardRemoteCreate(ctx); err != nil {
+				return fs.Result{}, err
+			}
+		}
 		res, nextOp, err, claimed := h.tryClaimOpen(ctx, op)
 		if claimed {
 			return res, err

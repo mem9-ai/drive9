@@ -1185,3 +1185,29 @@ func TestExtentReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestParallelExtentDownloadRejectsRefreshedDataAsHole(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/expired":
+			w.WriteHeader(http.StatusForbidden)
+		case "/v1/fs/file":
+			w.Header().Set("X-Dat9-Content-Layout", string(ContentLayoutExtent))
+			_ = json.NewEncoder(w).Encode(ExtentReadPlan{
+				Size: 4, Blocks: []ExtentReadPlanBlock{{Length: 4, Zero: true}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	out, err := os.Create(filepath.Join(t.TempDir(), "file"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = out.Close() })
+	first := &ExtentReadPlan{Size: 4, Blocks: []ExtentReadPlanBlock{{Length: 4, URL: srv.URL + "/expired"}}}
+	if _, err := New(srv.URL, "").downloadExtentToFileParallel(t.Context(), "/file", out.Name(), out, first, readSelection{}); err == nil || !strings.Contains(err.Error(), "contains a hole") {
+		t.Fatalf("refresh returned %v, want a data-to-hole error", err)
+	}
+}

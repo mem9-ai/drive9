@@ -124,3 +124,28 @@ func TestPublishedBlockSizeHonorsCacheLimits(t *testing.T) {
 		})
 	}
 }
+
+func TestEmptyPublishedEntriesCountAgainstReadCacheBudget(t *testing.T) {
+	const capacity = 512
+	budget := membudget.New(capacity, membudget.ModeEnforce, nil)
+	c, err := New(Options{MaxSize: capacity, MemoryBudget: budget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 8 {
+		c.StorePublishedOwned("/tool\x00bound_"+string(rune('a'+i)), nil, 1)
+	}
+	c.mem.mu.Lock()
+	entries := len(c.mem.items)
+	c.mem.mu.Unlock()
+	if used := budget.UsedBy(membudget.ClassReadCache); entries >= 8 || used <= 0 || used != c.mem.Size() {
+		t.Fatalf("empty cache retained %d entries, charged %d bytes", entries, used)
+	}
+	if got, ok := c.ReadPublishedCached("/tool\x00bound_h", 1); !ok || len(got) != 0 {
+		t.Fatalf("most recent empty file = %v / %t", got, ok)
+	}
+	c.mem.InvalidateAll()
+	if used := budget.UsedBy(membudget.ClassReadCache); used != 0 {
+		t.Fatalf("cache invalidation left %d bytes charged", used)
+	}
+}

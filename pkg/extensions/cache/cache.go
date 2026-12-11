@@ -851,7 +851,12 @@ func (c *Cache) ReadPublishedCached(key string, revision int64) ([]byte, bool) {
 // the existing cache limits. The caller must stop mutating data after storing.
 func (c *Cache) StorePublishedOwned(key string, data []byte, revision int64) {
 	if c != nil && c.mem != nil && revision > 0 && int64(len(data)) <= c.mem.maxSize {
-		c.mem.put(key, data, revision, false, readCacheNoExpiryTTL)
+		var overhead int64
+		if len(data) == 0 {
+			// A permanent empty entry still retains its key, map and LRU nodes.
+			overhead = 128 + int64(len(key))
+		}
+		c.mem.put(key, data, revision, false, readCacheNoExpiryTTL, overhead)
 	}
 }
 
