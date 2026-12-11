@@ -564,10 +564,17 @@ func printAdminRestoreOne(restore *client.AdminRestore, asJSON bool) error {
 		return err
 	}
 	if restore.TargetDisplayName != "" {
-		_, _ = fmt.Fprintf(os.Stdout, "target file system: %s (%s)\n", restore.TargetTenantID, restore.TargetDisplayName)
+		if _, err := fmt.Fprintf(os.Stdout, "target file system: %s (%s)\n", restore.TargetTenantID, restore.TargetDisplayName); err != nil {
+			return fmt.Errorf("write restore target: %w", err)
+		}
 	}
 	if restore.TargetAPIKey != "" {
-		_, _ = fmt.Fprintf(os.Stdout, "target api key: %s\n", restore.TargetAPIKey)
+		// This is the only copy of the created file system's owner token: a failed
+		// write must fail the command instead of reporting a restore the caller
+		// cannot use.
+		if _, err := fmt.Fprintf(os.Stdout, "target api key: %s\n", restore.TargetAPIKey); err != nil {
+			return fmt.Errorf("write restore target token: %w", err)
+		}
 	}
 	return nil
 }
