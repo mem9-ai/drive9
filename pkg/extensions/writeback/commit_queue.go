@@ -149,6 +149,8 @@ type CommitQueue struct {
 	queuedByPath map[string]map[*CommitEntry]struct{}
 	inFlight     map[string]*CommitEntry   // paths currently being processed by workers
 	immediate    map[*CommitEntry]struct{} // synchronous live commits participating in inode ordering
+	parked       []*CommitEntry            // dequeued entries waiting for same-path/inode in-flight work to finish
+	parkedWake   chan struct{}             // level-triggered wakeup when a parked entry may become runnable
 	delayed      map[*CommitEntry]*time.Timer
 	// landed is an intentionally process-local map of exact snapshots this
 	// queue has committed. Shadow bytes and JSON metadata are not atomically
@@ -309,6 +311,7 @@ func NewCommitQueue(c *client.Client, shadows *staging.ShadowStore, index *stagi
 		journal:           journal,
 		inFlight:          make(map[string]*CommitEntry),
 		immediate:         make(map[*CommitEntry]struct{}),
+		parkedWake:        make(chan struct{}, 1),
 		queuedByPath:      make(map[string]map[*CommitEntry]struct{}),
 		delayed:           make(map[*CommitEntry]*time.Timer),
 		landed:            make(map[string]pathCommitLandmark),
@@ -652,7 +655,9 @@ func (cq *CommitQueue) AbandonLayer() {
 	}
 	cq.forceAllDelayedLocked()
 	cq.queue = nil
+	cq.parked = nil
 	cq.queuedByPath = make(map[string]map[*CommitEntry]struct{})
+	cq.notifyParkedLocked()
 	cq.mu.Unlock()
 	for _, entry := range dropped {
 		if cq.index != nil && entry.PendingIndexGen != 0 {
@@ -682,6 +687,7 @@ func (cq *CommitQueue) DrainAll() {
 	cq.stopped = true
 	// Close workCh under the lock so no concurrent Enqueue can send after close.
 	close(cq.workCh)
+	cq.notifyParkedLocked()
 	cq.mu.Unlock()
 	cq.wg.Wait()
 }
@@ -1079,6 +1085,7 @@ func (cq *CommitQueue) CancelEntryInFlight(entry *CommitEntry) {
 		delete(cq.immediate, entry)
 		cq.removeQueuedLocked(entry)
 	}
+	cq.notifyParkedLocked()
 	cq.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -1160,6 +1167,7 @@ func (cq *CommitQueue) CancelPathIfInode(path string, ino uint64) {
 		}
 		cq.queue = remaining
 	}
+	cq.notifyParkedLocked()
 	cq.mu.Unlock()
 
 	for _, cancel := range cancels {
@@ -1198,6 +1206,7 @@ func (cq *CommitQueue) CancelQueuedZeroTruncatePreserveLocal(path string) bool {
 	if cq.queuedByPath != nil {
 		cq.rebuildQueuedIndexLocked()
 	}
+	cq.notifyParkedLocked()
 	return !otherQueued
 }
 
@@ -1329,6 +1338,7 @@ func (cq *CommitQueue) CancelPrefix(prefix string) {
 		}
 		return true
 	})
+	cq.notifyParkedLocked()
 	cq.mu.Unlock()
 	if cq.testGate != nil {
 		cq.testGate("cancelPrefix:afterSnapshot")
@@ -1855,6 +1865,7 @@ func (cq *CommitQueue) cancelPathEntries(path string) []context.CancelFunc {
 		cq.queue = remaining
 		delete(cq.queuedByPath, path)
 	}
+	cq.notifyParkedLocked()
 	return cancels
 }
 
@@ -2043,22 +2054,54 @@ func (cq *CommitQueue) discardEntry(entry *CommitEntry) {
 
 func (cq *CommitQueue) worker() {
 	defer cq.wg.Done()
-	for entry := range cq.workCh {
-		cq.processEntry(entry)
+	wake := cq.parkedWakeCh()
+	for {
+		if entry, ready := cq.claimReadyParked(); ready {
+			cq.runClaimedEntry(entry)
+			continue
+		}
+		select {
+		case entry, ok := <-cq.workCh:
+			if !ok {
+				cq.drainRemainingParked(wake)
+				return
+			}
+			cq.processEntry(entry)
+		case <-wake:
+		}
+	}
+}
+
+func (cq *CommitQueue) parkedWakeCh() <-chan struct{} {
+	cq.mu.Lock()
+	if cq.parkedWake == nil {
+		cq.parkedWake = make(chan struct{}, 1)
+	}
+	ch := cq.parkedWake
+	cq.mu.Unlock()
+	return ch
+}
+
+// notifyParkedLocked wakes a worker to re-evaluate parked entries whose
+// blocking path/inode may have finished or been canceled. Caller holds cq.mu.
+func (cq *CommitQueue) notifyParkedLocked() {
+	if cq == nil || cq.parkedWake == nil {
+		return
+	}
+	select {
+	case cq.parkedWake <- struct{}{}:
+	default:
 	}
 }
 
 func (cq *CommitQueue) processEntry(entry *CommitEntry) {
-	if cq.isEntryCanceled(entry) {
-		cq.removeFromQueue(entry)
-		safeLogPrintf("commit queue: skipping canceled entry for %s", entry.Path)
+	if !cq.tryClaimOrPark(entry) {
 		return
 	}
-	if !cq.beginInFlight(entry) {
-		cq.removeFromQueue(entry)
-		safeLogPrintf("commit queue: entry for %s was canceled before in-flight", entry.Path)
-		return
-	}
+	cq.runClaimedEntry(entry)
+}
+
+func (cq *CommitQueue) runClaimedEntry(entry *CommitEntry) {
 	handled, deferred := cq.tryCommitBatch(entry)
 	if !handled {
 		cq.commitOne(entry)
@@ -2066,6 +2109,101 @@ func (cq *CommitQueue) processEntry(entry *CommitEntry) {
 	}
 	for _, next := range deferred {
 		cq.processEntry(next)
+	}
+}
+
+// tryClaimOrPark claims entry into inFlight immediately when its path and
+// inode are free. When blocked behind an active same-path or same-inode entry,
+// it parks entry without pinning the worker goroutine so unrelated paths can
+// keep making progress.
+func (cq *CommitQueue) tryClaimOrPark(entry *CommitEntry) bool {
+	if cq == nil || entry == nil {
+		return false
+	}
+	cq.mu.Lock()
+	if entry.canceled {
+		cq.mu.Unlock()
+		cq.removeFromQueue(entry)
+		safeLogPrintf("commit queue: skipping canceled entry for %s", entry.Path)
+		return false
+	}
+	if cq.inFlight == nil {
+		cq.inFlight = make(map[string]*CommitEntry)
+	}
+	if cq.canBeginInFlightLocked(entry) {
+		cq.inFlight[entry.Path] = entry
+		cq.mu.Unlock()
+		return true
+	}
+	cq.parked = append(cq.parked, entry)
+	cq.mu.Unlock()
+	return false
+}
+
+// claimReadyParked scans parked entries, dropping any canceled ones and
+// claiming the first entry that can now enter inFlight.
+func (cq *CommitQueue) claimReadyParked() (*CommitEntry, bool) {
+	if cq == nil {
+		return nil, false
+	}
+	var canceled []*CommitEntry
+	cq.mu.Lock()
+	if len(cq.parked) == 0 {
+		cq.mu.Unlock()
+		return nil, false
+	}
+	if cq.inFlight == nil {
+		cq.inFlight = make(map[string]*CommitEntry)
+	}
+	var claimed *CommitEntry
+	kept := cq.parked[:0]
+	for _, entry := range cq.parked {
+		if entry == nil {
+			continue
+		}
+		if entry.canceled {
+			canceled = append(canceled, entry)
+			continue
+		}
+		if claimed == nil && cq.canBeginInFlightLocked(entry) {
+			cq.inFlight[entry.Path] = entry
+			claimed = entry
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	// Clear trailing references so dropped entries can be GC'd.
+	for i := len(kept); i < len(cq.parked); i++ {
+		cq.parked[i] = nil
+	}
+	cq.parked = kept
+	if (claimed != nil && len(cq.parked) > 0) || (cq.stopped && len(cq.parked) == 0) {
+		cq.notifyParkedLocked()
+	}
+	cq.mu.Unlock()
+	for _, entry := range canceled {
+		cq.removeFromQueue(entry)
+		safeLogPrintf("commit queue: skipping canceled parked entry for %s", entry.Path)
+	}
+	return claimed, claimed != nil
+}
+
+func (cq *CommitQueue) drainRemainingParked(wake <-chan struct{}) {
+	for {
+		if entry, ready := cq.claimReadyParked(); ready {
+			cq.runClaimedEntry(entry)
+			continue
+		}
+		cq.mu.Lock()
+		hasParked := len(cq.parked) > 0
+		cq.mu.Unlock()
+		if !hasParked {
+			return
+		}
+		select {
+		case <-wake:
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 
@@ -2162,6 +2300,7 @@ func (cq *CommitQueue) endInFlight(entry *CommitEntry) {
 		delete(cq.inFlight, entry.Path)
 	}
 	cq.pruneLandedLocked()
+	cq.notifyParkedLocked()
 	cq.mu.Unlock()
 }
 
@@ -2218,10 +2357,7 @@ func (cq *CommitQueue) commitOne(entry *CommitEntry) {
 			cq.onCommitTerminalFailure(entry, err)
 			return
 		}
-		timeout := uploadTimeout
-		if entry.ShadowSpill {
-			timeout = releaseTimeout(entry.Size)
-		}
+		timeout := releaseTimeout(entry.Size)
 		ctx, cancel := context.WithTimeout(entryCtx, timeout)
 		cq.mu.Lock()
 		if entry.canceled {
@@ -2432,13 +2568,13 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 		entryCancel()
 	}()
 
-	timeout := uploadTimeout
+	var maxSize int64
 	for _, entry := range entries {
-		if entry.ShadowSpill {
-			timeout = releaseTimeout(entry.Size)
-			break
+		if entry.Size > maxSize {
+			maxSize = entry.Size
 		}
 	}
+	timeout := releaseTimeout(maxSize)
 	ctx, cancel := context.WithTimeout(entryCtx, timeout)
 	cq.mu.Lock()
 	for _, entry := range entries {
@@ -2895,6 +3031,7 @@ func (cq *CommitQueue) endImmediate(entry *CommitEntry) {
 	cq.mu.Lock()
 	delete(cq.immediate, entry)
 	cq.pruneLandedLocked()
+	cq.notifyParkedLocked()
 	cq.mu.Unlock()
 }
 
@@ -3000,6 +3137,7 @@ func (cq *CommitQueue) removeFromQueue(entry *CommitEntry) {
 			cq.queue = append(cq.queue[:i], cq.queue[i+1:]...)
 			cq.removeQueuedLocked(entry)
 			cq.pruneLandedLocked()
+			cq.notifyParkedLocked()
 			return
 		}
 	}

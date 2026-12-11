@@ -205,7 +205,7 @@ type Writeback struct {
 	debounce    *flushdebounce.FlushDebouncer
 	root        string
 	preload     int64
-	commitMu    sync.Mutex
+	commitLocks stripedLocks
 	queue       *CommitQueue
 	// bypass arms kernel-cache DIRECT_IO windows after truncate-first
 	// commits (attached by the facade).
@@ -646,6 +646,11 @@ type bufferingHandle struct {
 	// enqueued once, at the close boundary). stagedCacheGen identifies the
 	// exact wbCache generation this handle most recently staged.
 	stagedCacheGen uint64
+	// conflictRejected records that a close-sync Flush already surfaced a
+	// genuine CAS conflict (409 -> EIO) for conflictRejectedGen so Release
+	// does not re-stage/re-materialize the same rejected generation.
+	conflictRejected    bool
+	conflictRejectedGen uint64
 	// drainFlight tracks an in-flight synchronous wbCache upload started by
 	// DrainFlush so concurrent DrainFlush callers await the same landing and
 	// observe its outcome instead of returning early while the upload is running.
@@ -2800,7 +2805,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// committed remote revision.
 			if meta, ok := w.wbCache.GetMeta(op.Path); ok && meta != nil && meta.Kind != staging.PendingNew {
 				if err := w.uploader.UploadSync(ctx, op.Path); err != nil && !w.uploader.IsLedgerOwnedError(err) {
-					return fs.Result{}, err
+					return fs.Result{}, mapErr(err)
 				}
 				waitedForCommit = true
 				if op.OpenAttr != nil {
@@ -5548,8 +5553,8 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 			unlockFlush()
 			rev, meta, uploadErr := h.w.uploader.uploadSyncWithMetadata(ctx, uploadPath)
 			if uploadErr != nil {
-				landErr = uploadErr
-				return uploadErr
+				landErr = mapErr(uploadErr)
+				return landErr
 			}
 			if meta != nil {
 				h.mu.Lock()
@@ -5630,13 +5635,19 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 // re-opened mid-upload must scale the wait like the writer's own fsync, not
 // fall back to the 60s floor).
 func (h *bufferingHandle) syncWaitDeadlineSizeLocked() int64 {
-	if h.buf != nil {
-		return h.buf.Size()
+	var size int64
+	switch {
+	case h.buf != nil:
+		size = h.buf.Size()
+	case h.pendingImage != nil:
+		size = int64(len(h.pendingImage))
+	default:
+		size = h.baseSize
 	}
-	if h.pendingImage != nil {
-		return int64(len(h.pendingImage))
+	if h.lastStageSize > size {
+		size = h.lastStageSize
 	}
-	return h.baseSize
+	return size
 }
 
 // resolveLandedStaging retires path-scoped terminal-failure state after a
@@ -6223,7 +6234,7 @@ func (h *bufferingHandle) syncOwnState(ctx context.Context) error {
 		supersedesGen, failureSeq := h.stagedLandingFence(syncPath)
 		rev, meta, err := h.w.uploader.uploadSyncWithMetadata(ctx, syncPath)
 		if err != nil {
-			return err
+			return mapErr(err)
 		}
 		h.mu.Lock()
 		if h.path == syncPath {
@@ -6281,7 +6292,10 @@ func (h *bufferingHandle) stagedLandingFence(path string) (supersedesGen, failur
 // waitQueuedCommit follows the open handle through renames. An unlinked
 // handle no longer owns the queue entry or terminal error at its old name.
 func (h *bufferingHandle) waitQueuedCommit(ctx context.Context) error {
-	deadline := time.Now().Add(uploadTimeout)
+	h.mu.Lock()
+	deadlineSize := h.syncWaitDeadlineSizeLocked()
+	h.mu.Unlock()
+	deadline := time.Now().Add(releaseTimeout(deadlineSize))
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -6387,6 +6401,7 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 			return nil
 		}
 		h.mu.Lock()
+		commitSize := h.syncWaitDeadlineSizeLocked()
 		large := h.buf != nil && h.buf.Size() >= commitInlineStreamThreshold
 		h.mu.Unlock()
 		if large && h.w.queue != nil && h.w.opts.Staging != nil {
@@ -6410,7 +6425,7 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 		if h.w.uploader != nil && h.w.wbCache != nil {
 			if !h.w.opts.InterruptibleCommits {
 				var detachCancel context.CancelFunc
-				ctx, detachCancel = h.w.detachCommitContext(ctx, 0)
+				ctx, detachCancel = h.w.detachCommitContext(ctx, commitSize)
 				defer detachCancel()
 			}
 			snapshot, err := h.stageToWriteCache(ctx, stageFullDurable)
@@ -6431,12 +6446,37 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 			}
 			h.mu.Lock()
 			flushPath := h.path
+			stagedGen := h.stagedCacheGen
 			h.stagedToCache = true
 			h.mu.Unlock()
 			supersedesGen, failureSeq := h.stagedLandingFence(flushPath)
 			rev, meta, err := h.w.uploader.uploadSyncWithMetadata(ctx, flushPath)
 			if err != nil {
-				return err
+				if errors.Is(err, client.ErrConflict) {
+					// close(2) is surfacing a genuine CAS conflict as EIO (same-origin
+					// duplicate repair inside uploadSyncWithMetadata already failed).
+					// Drop only the generation staged by this Flush so Release does not
+					// re-PUT it in the background and strand a permanently conflicting
+					// .dat/.meta against subsequent opens, truncates, or renames.
+					h.mu.Lock()
+					if h.path == flushPath {
+						if h.stagedCacheGen == stagedGen {
+							h.stagedToCache = false
+						}
+						if h.wgen == snapshot.wgen {
+							h.conflictRejected = true
+							h.conflictRejectedGen = snapshot.wgen
+						}
+					}
+					h.mu.Unlock()
+					if stagedGen != 0 {
+						h.w.wbCache.RemoveIfGeneration(flushPath, stagedGen)
+						if h.w.opts.Events != nil {
+							h.w.opts.Events.Emit(fs.Event{Kind: fs.EventWrite, Path: flushPath})
+						}
+					}
+				}
+				return mapErr(err)
 			}
 			// Only metadata consumed by this upload can settle this image;
 			// its landed record was written at the upload's success point
@@ -6705,7 +6745,8 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 	// and re-materializing then would clobber the committed image with an
 	// empty buffer.
 	h.mu.Lock()
-	materialize := h.isNew && !h.landed && !h.unlinked && !h.reopenedNoCreat
+	materialize := h.isNew && !h.landed && !h.unlinked && !h.reopenedNoCreat &&
+		(!h.conflictRejected || h.conflictRejectedGen != h.wgen)
 	staged, unlinked := h.stagedToCache, h.unlinked
 	dirty := h.dirty
 	h.stagedToCache = false
@@ -7371,7 +7412,7 @@ func mapErr(err error) error {
 	if se.StatusCode == http.StatusNotFound {
 		return fs.ErrNotFound
 	}
-	return &fs.StatusError{Status: httperr.HTTPStatusOf(err)}
+	return &fs.StatusError{Status: httperr.HTTPStatusOf(err), Err: err}
 }
 
 // statForTruncate resolves a path's remote size for the streaming-truncate
@@ -10901,8 +10942,8 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 		defer cancel()
 		ctx = detached
 	}
-	w.commitMu.Lock()
-	defer w.commitMu.Unlock()
+	unlockCommit := w.commitLocks.lock(path)
+	defer unlockCommit()
 	if emptyCreate {
 		// v1 fallback order: create endpoint first; any failure (conflict
 		// against a raced create included) falls back to the conditional

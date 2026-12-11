@@ -188,6 +188,7 @@ func (cq *CommitQueue) coalesceDirectParentQueuedLocked(entry *CommitEntry) {
 		}
 		cq.queue = remaining
 		cq.rebuildQueuedIndexLocked()
+		cq.notifyParkedLocked()
 		safeLogPrintf("commit queue: coalesced exact queued parent for %s (snapshot %s -> child %s)", entry.Path, queued.SnapshotID, entry.SnapshotID)
 		return
 	}

@@ -1298,7 +1298,7 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 		if u.isSelfFenced() {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), uploadTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout(meta.Size))
 		uploadStart := time.Now()
 		committedRev, lastErr = uploadBufferedRemoteFileWithRevision(ctx, u.client, u.remotePath(localPath), data, expectedRevision)
 		cancel()
