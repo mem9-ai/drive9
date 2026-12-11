@@ -202,6 +202,71 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 		t.Fatalf("ordinary file contents = %q, want %q", node.Data, data)
 	}
 
+	t.Run("exclusive mount preserves read-only binding", func(t *testing.T) {
+		const localFile, localDir = "exclusive-local.tmp", "exclusive-local-dir"
+		localRoot := t.TempDir()
+		rt, err := buildViewRuntime(MountConfig{
+			MountPoint: t.TempDir(), CacheDir: t.TempDir(), Server: server.URL,
+			SyncMode: "interactive", WritePolicy: "writeback", Exclusive: true, WriteCacheFreeRatio: -1,
+			LocalRoot: localRoot, LocalOnlyPatterns: []string{boundParent + "/" + localFile, boundParent + "/" + localDir},
+			Extensions: []string{"core", "writeback", "localize"},
+		}, client.New(server.URL, apiKey), "/", "binding-exclusive-test", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			rt.writeback.AbandonLayerForRollback()
+			_ = rt.stop(context.Background())
+		})
+		f := rt.fs
+		f.Init2(t.Context())
+		if err := f.StartErr(); err != nil {
+			t.Fatal(err)
+		}
+		h := gofuse.InHeader{NodeId: lookupForTest(t, f, boundParent).NodeId}
+		// A complete directory cache makes an absent child eligible for
+		// the asynchronous namespace path instead of server arbitration.
+		f.Ctx.DirCache.Put(boundParent, []fs.DirEntryInfo{})
+		uploads := boundUploads.Load()
+		createIn := &gofuse.CreateIn{InHeader: h, Flags: syscall.O_CREAT | syscall.O_WRONLY | syscall.O_EXCL, Mode: 0o644}
+		mkdirIn := &gofuse.MkdirIn{InHeader: h, Mode: 0o755}
+		var file gofuse.CreateOut
+		if st := f.Create(nil, createIn, "exclusive-probe", &file); st != gofuse.Status(syscall.EROFS) || file.Fh != 0 || file.NodeId != 0 {
+			t.Errorf("remote O_EXCL create = %v (fh=%d node=%d), want EROFS without a handle or inode", st, file.Fh, file.NodeId)
+		}
+		var dir gofuse.EntryOut
+		if st := f.Mkdir(nil, mkdirIn, "mkdir-probe", &dir); st != gofuse.Status(syscall.EROFS) || dir.NodeId != 0 {
+			t.Errorf("remote mkdir = %v (node=%d), want EROFS without an inode", st, dir.NodeId)
+		}
+		if f.HandleCount() != 0 || boundUploads.Load() != uploads {
+			t.Errorf("rejected operations left open handles or started uploads")
+		}
+		for _, name := range []string{"exclusive-probe", "mkdir-probe"} {
+			if _, ok := f.inodes.GetInode(boundParent + "/" + name); ok {
+				t.Errorf("rejected operation installed an inode for %s", name)
+			}
+		}
+		if t.Failed() {
+			return
+		}
+
+		if st := f.Create(nil, createIn, localFile, &file); st != gofuse.OK || file.Fh == 0 {
+			t.Fatalf("local overlay O_EXCL create = %v (fh=%d)", st, file.Fh)
+		}
+		f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: file.NodeId}, Fh: file.Fh})
+		if st := f.Mkdir(nil, mkdirIn, localDir, &dir); st != gofuse.OK || dir.NodeId == 0 {
+			t.Fatalf("local overlay mkdir = %v (node=%d)", st, dir.NodeId)
+		}
+		for _, name := range []string{localFile, localDir} {
+			if _, err := localize.NewOverlay(localRoot).Lstat(boundParent + "/" + name); err != nil {
+				t.Fatalf("missing local overlay item %s: %v", name, err)
+			}
+		}
+		if boundUploads.Load() != uploads {
+			t.Fatal("local overlay mutations reached the server")
+		}
+	})
+
 	for _, remote := range []string{binding, boundParent} {
 		for _, tc := range []struct {
 			name            string

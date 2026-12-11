@@ -297,8 +297,8 @@ type Op struct {
 	// answer the open from it instead of re-stating the remote; nil means the
 	// facade has no usable row and the terminal must probe.
 	OpenAttr *Attr
-	// GuardRemoteCreate runs before a remote data plane claims a kernel create.
-	// Overlay handlers can still claim the create before it reaches that plane.
+	// GuardRemoteCreate runs before a remote data plane claims a kernel create
+	// or queues an asynchronous mkdir. A local overlay can handle either first.
 	GuardRemoteCreate func(context.Context) error
 	// ExtentClassicConfirmed is set by extent.Handler when it positively
 	// verified (via remote StatLocal or its classic cache) that an existing
