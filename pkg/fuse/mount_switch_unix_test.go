@@ -223,3 +223,36 @@ func TestMountViewSwitchPrePauseGatesAndExpiredLeaseRecovery(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(5), resp.Receipt.Target.Fence)
 }
+
+type retryBindingNotifier struct{ fail bool }
+
+func (n *retryBindingNotifier) InodeNotify(uint64, int64, int64) gofuse.Status {
+	if n.fail {
+		return gofuse.EIO
+	}
+	return gofuse.OK
+}
+
+func (*retryBindingNotifier) EntryNotify(uint64, string) gofuse.Status { return gofuse.OK }
+
+func TestSuccessfulBindingRefreshRetryResumesPublishedCache(t *testing.T) {
+	sw, _, _, _ := viewSwitchFixture(t)
+	f := sw.current.fs
+	f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
+	f.inodes.Lookup("/deps", true, 0, time.Now())
+	notifier := &retryBindingNotifier{fail: true}
+	sw.notifier = notifier
+	request := mountcontrol.BindingRefreshRequest{
+		BindingRefreshScope: mountcontrol.BindingRefreshScope{
+			Endpoint: mountcontrol.BindingRefreshEndpoint(sw.baseClient.BaseURL()), Path: "/deps",
+		},
+		TenantID: "consumer-C",
+	}
+	if err := sw.refreshLayerBinding(t.Context(), request); err == nil || f.publishedOpens.available() {
+		t.Fatalf("failed notification = %v, cache available=%t", err, f.publishedOpens.available())
+	}
+	notifier.fail = false
+	if err := sw.refreshLayerBinding(t.Context(), request); err != nil || !f.publishedOpens.available() {
+		t.Fatalf("successful retry = %v, cache available=%t", err, f.publishedOpens.available())
+	}
+}

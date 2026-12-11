@@ -278,6 +278,8 @@ type extentPlanReader struct {
 	// are synthesized on demand instead of pre-allocated, so arbitrarily
 	// large holes never cap or shift the stream.
 	zeroLeft int64
+	// requireData is set when refreshing a block originally selected as data.
+	requireData bool
 	// limit bounds the total bytes the reader may serve (-1 = unbounded);
 	// ranged reads must never stream past the caller's requested length.
 	// rangeEnd caps continuation fetches to the original window end.
@@ -350,6 +352,9 @@ func (r *extentPlanReader) Read(p []byte) (int, error) {
 			blk := r.plan.Blocks[r.bi]
 			r.bi++
 			if blk.Zero {
+				if r.requireData {
+					return total, fmt.Errorf("refreshed extent data block contains a hole at %d", blk.FileOffset)
+				}
 				r.zeroLeft = blk.Length
 				continue
 			}
@@ -1723,7 +1728,7 @@ func (c *Client) downloadExtentToFileParallel(ctx context.Context, remotePath, l
 					}
 					rc = &extentPlanReader{
 						ctx: gctx, c: c, path: remotePath, selection: selection, plan: fresh, limit: blk.Length, rangeEnd: end,
-						refreshOffset: blk.FileOffset, refreshCount: 1,
+						refreshOffset: blk.FileOffset, refreshCount: 1, requireData: true,
 					}
 					err = nil
 				}

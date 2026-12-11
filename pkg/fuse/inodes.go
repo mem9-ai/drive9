@@ -46,6 +46,8 @@ type InodeEntry struct {
 	// longer owns, and a later reclaim can point it at yet another one.
 	// Only descriptor-served operations may continue through their handle.
 	Detached bool
+	// ProjectedDir records the server projection shape before local metadata defaults.
+	ProjectedDir bool
 	// OverlayRetired marks a published inode whose aliases must all revalidate.
 	// It may remain live for descriptor and kernel lookup references.
 	OverlayRetired bool
@@ -378,23 +380,25 @@ func (m *InodeToPath) ensureInodeFromListingLocked(path string, a *fs.Attr, snap
 		}
 		entry.Mode = normalizeObservedModeLocked(entry, true, a)
 		entry.HasMode = true
+		entry.ProjectedDir = a.IsProjectedDirectory()
 		return ino, entry.Size, entry.Revision, entry.Mode, entry.HasMode
 	}
 
 	ino = m.nextIno
 	m.nextIno++
 	entry = &InodeEntry{
-		Ino:        ino,
-		Path:       path,
-		Paths:      map[string]struct{}{path: {}},
-		ResourceID: a.ResourceID,
-		Nlink:      a.Nlink,
-		IsDir:      isDir,
-		Nlookup:    0,
-		Size:       a.Size,
-		Mtime:      a.Mtime,
-		Revision:   a.Rev,
-		ExtentIno:  a.ExtentIno,
+		Ino:          ino,
+		Path:         path,
+		Paths:        map[string]struct{}{path: {}},
+		ResourceID:   a.ResourceID,
+		ProjectedDir: a.IsProjectedDirectory(),
+		Nlink:        a.Nlink,
+		IsDir:        isDir,
+		Nlookup:      0,
+		Size:         a.Size,
+		Mtime:        a.Mtime,
+		Revision:     a.Rev,
+		ExtentIno:    a.ExtentIno,
 	}
 	if entry.Nlink == 0 && !entry.IsDir {
 		entry.Nlink = 1
@@ -1327,6 +1331,14 @@ func (m *InodeToPath) UpdateCtime(ino uint64, ctime time.Time) {
 	}
 }
 
+func (m *InodeToPath) setProjectedDir(ino uint64, projected bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if entry := m.byInode[ino]; entry != nil {
+		entry.ProjectedDir = projected
+	}
+}
+
 // UpdateOwner updates the uid/gid of the entry identified by the given inode.
 func (m *InodeToPath) UpdateOwner(ino uint64, uid, gid uint32, hasUID, hasGID bool) {
 	m.mu.Lock()
@@ -1501,27 +1513,59 @@ func (m *InodeToPath) detachBindingPaths(paths []string) {
 	}
 }
 
+type retiredOverlayAlias struct {
+	path      string
+	parentIno uint64
+}
+
 // retirePublishedForOverlay retires a published inode only if path still owns
 // the expected identity. OPEN cannot identify which hardlink alias the caller
 // used, so every alias of the old inode must revalidate together.
-func (m *InodeToPath) retirePublishedForOverlay(path string, ino uint64, resourceID string) []string {
+func (m *InodeToPath) retirePublishedForOverlay(path string, ino uint64, resourceID string) []retiredOverlayAlias {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.retirePublishedForOverlayLocked(path, ino, resourceID)
 }
 
-func (m *InodeToPath) retirePublishedForOverlayLocked(path string, ino uint64, resourceID string) []string {
+func (m *InodeToPath) retirePublishedForOverlayLocked(path string, ino uint64, resourceID string) []retiredOverlayAlias {
 	entry := m.byInode[ino]
 	if ino == 1 || m.byPath[path] != ino || entry == nil || entry.OverlayRetired ||
 		entry.ResourceID != resourceID || !client.IsPublishedResourceID(resourceID) {
 		return nil
 	}
 
-	aliases := make([]string, 0, len(entry.Paths))
+	aliases := make([]retiredOverlayAlias, 0, len(entry.Paths))
 	for alias := range entry.Paths {
 		if m.byPath[alias] == ino {
-			aliases = append(aliases, alias)
-			delete(m.byPath, alias)
+			aliases = append(aliases, retiredOverlayAlias{alias, m.byPath[parentDir(alias)]})
+		}
+	}
+	roots := aliases
+	if entry.IsDir {
+		// Capture every kernel parent before any pathname is detached.
+		for child := range m.byPath {
+			for _, root := range roots {
+				if child != root.path && bindingContains(root.path, child) {
+					aliases = append(aliases, retiredOverlayAlias{child, m.byPath[parentDir(child)]})
+					break
+				}
+			}
+		}
+	}
+	for _, root := range roots {
+		delete(m.byPath, root.path)
+	}
+	for _, child := range aliases[len(roots):] {
+		childIno := m.byPath[child.path]
+		if descendant := m.byInode[childIno]; descendant != nil {
+			// Hardlink aliases outside the retired subtree still own their name.
+			if len(descendant.Paths) == 1 && client.IsPublishedResourceID(descendant.ResourceID) {
+				descendant.OverlayRetired = true
+				if m.byID[descendant.ResourceID] == childIno {
+					delete(m.byID, descendant.ResourceID)
+				}
+			}
+			m.detachPathLocked(descendant, child.path)
 		}
 	}
 	if m.byID[resourceID] == ino {

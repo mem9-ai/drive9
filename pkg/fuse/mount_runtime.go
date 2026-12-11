@@ -540,6 +540,8 @@ func buildViewRuntime(
 	f.mountPt, f.rootTag, f.srvTag = localCfg.MountPoint, remoteRoot, localCfg.Server
 	if binding.LayerID == "" {
 		f.publishedReadClient = cl
+		f.scopedToken = localCfg.Token != ""
+		f.publishedOverlayRoutes = viewLocalRoot != "" || wantExt["specials"] || gitExt != nil
 		root := os.Getenv(stagingPublishedSmallBindingEnv)
 		if localCfg.Token == "" && readCache != nil && coreExt != nil && root != "" && root != "/" {
 			if normalized, err := mountpath.NormalizeRoot(root); err == nil && normalized == root {

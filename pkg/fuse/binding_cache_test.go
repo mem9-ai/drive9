@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -135,6 +139,22 @@ func TestPublishedDirOpenPinsUnreadSnapshot(t *testing.T) {
 			f.rootTag = "/"
 			f.inodes.Lookup("/deps", true, 0, time.Now())
 			oldInode := f.inodes.LookupWithIdentity(dir, tc.directoryID, 2, true, 0, time.Now())
+			if tc.directoryID == "" {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodGet || r.URL.Path != "/v1/layer-bindings"+dir {
+						t.Errorf("unexpected binding probe: %s %s", r.Method, r.URL.Path)
+						http.NotFound(w, r)
+						return
+					}
+					w.Header().Set("ETag", "\"published-root\"")
+					_, _ = io.WriteString(w, `{"path":"/deps/go","layer_id":"layer_01arz3ndektsv4rrffq69g5fav"}`)
+				}))
+				t.Cleanup(server.Close)
+				f.publishedReadClient = client.New(server.URL, "")
+				var out gofuse.EntryOut
+				f.fillEntryOut(dir, &fs.Attr{Kind: fs.KindDir, Nlink: 2, Mtime: time.Unix(0, 0)}, true, &out)
+				oldInode = out.NodeId
+			}
 			open := func(ino uint64) gofuse.OpenOut {
 				t.Helper()
 				var out gofuse.OpenOut
@@ -158,6 +178,7 @@ func TestPublishedDirOpenPinsUnreadSnapshot(t *testing.T) {
 				}
 			}
 			old := open(oldInode)
+			f.events.Emit(fs.Event{Kind: fs.EventUnverified, Path: "/"})
 			entries = []fs.Entry{{Name: "only-in-l2", Attr: fs.Attr{Kind: fs.KindFile, ResourceID: "bound_file_2"}}}
 			_, paths := f.prepareBindingRefresh(dir)
 			f.refreshBindingCaches(dir, paths)
@@ -366,4 +387,97 @@ func TestOrdinaryDirWithoutIdentityRewindsWithPublishedReads(t *testing.T) {
 	delete(core.paths, "/local/new")
 	core.paths["/local/after-reset"] = &memEntry{}
 	read("after-reset")
+}
+
+func TestPublishedSubmountRootPinsUnreadSnapshot(t *testing.T) {
+	const remote = "/deps/go/bin"
+	var stats atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead || r.URL.Path != "/v1/fs"+remote {
+			t.Errorf("unexpected submount root request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		stats.Add(1)
+		w.Header().Set("X-Dat9-Resource-ID", "bound_dir")
+		w.Header().Set("X-Dat9-IsDir", "true")
+	}))
+	defer server.Close()
+	name := "old"
+	f := newTestFS(t, newMemCore(), fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+		if op.Kind == fs.OpList && op.Path == "/" {
+			return fs.Result{Entries: []fs.Entry{{Name: name, Attr: fs.Attr{Kind: fs.KindFile}}}}, nil
+		}
+		return next(ctx, op)
+	}))
+	f.publishedReadClient, f.rootTag = client.New(server.URL, ""), remote
+	h := gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID}
+	open := func() uint64 {
+		t.Helper()
+		var out gofuse.OpenOut
+		if st := f.OpenDir(nil, &gofuse.OpenIn{InHeader: h}, &out); st != gofuse.OK || out.Fh == 0 {
+			t.Fatalf("submount OPENDIR = %v (fh=%d)", st, out.Fh)
+		}
+		t.Cleanup(func() { f.ReleaseDir(&gofuse.ReleaseIn{InHeader: h, Fh: out.Fh}) })
+		return out.Fh
+	}
+	read := func(fh uint64, want string) {
+		t.Helper()
+		buf := make([]byte, 4096)
+		st := f.ReadDir(nil, &gofuse.ReadIn{InHeader: h, Fh: fh}, gofuse.NewDirEntryList(buf, 0))
+		if names := parseDirentNames(buf); st != gofuse.OK || !slices.Equal(names, []string{".", "..", want}) {
+			t.Fatalf("submount READDIR = %v, %v; want %q", st, names, want)
+		}
+	}
+	old := open()
+	_ = open()
+	if stats.Load() != 1 {
+		t.Fatalf("submount classification issued %d HEADs before binding refresh", stats.Load())
+	}
+	name = "new"
+	// A preceding GETATTR can give the persistent root inode a server ID.
+	f.inodes.SetIdentityWithKind(gofuse.FUSE_ROOT_ID, "bound_dir", 2, true)
+	_, paths := f.prepareBindingRefresh("/")
+	f.refreshBindingCaches("/", paths)
+	if root, _ := f.inodes.GetEntry(gofuse.FUSE_ROOT_ID); root == nil || root.ResourceID != "" {
+		t.Fatalf("root kept the old binding identity: %+v", root)
+	}
+	read(open(), "new")
+	read(old, "old")
+	if stats.Load() != 2 {
+		t.Fatalf("submount binding refresh reused old root classification: HEADs=%d", stats.Load())
+	}
+}
+
+func TestPublishedDirOpenAcceptsRetryAfterUnverifiedEvent(t *testing.T) {
+	const dir = "/deps/go"
+	var f *FS
+	lists := 0
+	handler := fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+		if op.Kind != fs.OpList || op.Path != dir {
+			return next(ctx, op)
+		}
+		lists++
+		name := "current"
+		if lists == 1 {
+			f.events.Emit(fs.Event{Kind: fs.EventUnverified, Path: "/"})
+			name = "discarded"
+		}
+		return fs.Result{Entries: []fs.Entry{{Name: name, Attr: fs.Attr{Kind: fs.KindFile}}}}, nil
+	})
+	f = newTestFS(t, newMemCore(), handler)
+	f.publishedReadClient = client.New("http://127.0.0.1:1", "")
+	f.rootTag = "/"
+	ino := f.inodes.LookupWithIdentity(dir, "bound_dir", 2, true, 0, time.Now())
+	h := gofuse.InHeader{NodeId: ino}
+	var opened gofuse.OpenOut
+	if st := f.OpenDir(nil, &gofuse.OpenIn{InHeader: h}, &opened); st != gofuse.OK || opened.Fh == 0 {
+		t.Fatalf("OPENDIR after retry = %v (fh=%d)", st, opened.Fh)
+	}
+	defer f.ReleaseDir(&gofuse.ReleaseIn{InHeader: h, Fh: opened.Fh})
+	buf := make([]byte, 4096)
+	if st := f.ReadDir(nil, &gofuse.ReadIn{InHeader: h, Fh: opened.Fh}, gofuse.NewDirEntryList(buf, 0)); st != gofuse.OK ||
+		!bytes.Contains(buf, []byte("current")) || bytes.Contains(buf, []byte("discarded")) || lists != 2 {
+		t.Fatalf("wrong snapshot after retry: status=%v, lists=%d, names=%v", st, lists, parseDirentNames(buf))
+	}
 }

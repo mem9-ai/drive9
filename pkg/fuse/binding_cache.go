@@ -75,6 +75,17 @@ func (f *FS) refreshBindingCaches(path string, retired []string) {
 	f.events.Emit(fs.Event{Kind: fs.EventInvalidated, Path: path})
 	f.viewMu.Lock()
 	f.viewGen.Add(1)
+	if path == "/" && f.submountRoot(path) {
+		// Inode 1 survives a binding refresh. Discard its old server identity
+		// so the new view can update it instead of treating it as a replacement.
+		f.inodes.mu.Lock()
+		if root := f.inodes.byInode[1]; root != nil {
+			f.inodes.dropIdentityLocked(root)
+			root.ProjectedDir, root.HasMode, root.Revision = false, false, 0
+			f.inodes.bumpMetaLocked(root)
+		}
+		f.inodes.mu.Unlock()
+	}
 	if f.publishedBatch != nil {
 		clear(f.publishedBatch.dirs)
 		f.publishedBatch.headMisses = publishedHeadMisses{}

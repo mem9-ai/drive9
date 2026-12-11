@@ -722,3 +722,31 @@ func serveBindingFixture(t *testing.T, socket string, serve func(net.Conn)) {
 		<-done
 	})
 }
+
+func TestPublishedLayerCLIReportsIncompleteStandardDiscovery(t *testing.T) {
+	var committed atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/v1/layer-bindings/deps/go" {
+			t.Errorf("unexpected server request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		committed.Store(true)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"path": "/deps/go", "layer_id": "layer_01arz3ndektsv4rrffq69g5fav",
+		})
+	}))
+	defer srv.Close()
+	bad := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(bad, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", bad)
+	t.Setenv("XDG_RUNTIME_DIR", bad)
+	t.Setenv(mountstate.StagingPublishedOpenEnv, "")
+	err := layerBinding(client.New(srv.URL, ""), "bind", []string{"layer_01arz3ndektsv4rrffq69g5fav", ":/deps/go"})
+	if !committed.Load() || err == nil || !strings.Contains(err.Error(), "committed on server") ||
+		!strings.Contains(err.Error(), "local mount refresh unconfirmed") {
+		t.Fatalf("committed=%t, bind result = %v, want committed with refresh unconfirmed", committed.Load(), err)
+	}
+}

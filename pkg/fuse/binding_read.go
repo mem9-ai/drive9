@@ -4,12 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"strconv"
 	"sync"
 	"syscall"
 	"time"
-
-	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fs"
@@ -24,36 +23,90 @@ func publishedIdentityChanged(old, current string) bool {
 		(client.IsPublishedResourceID(old) || client.IsPublishedResourceID(current))
 }
 
-func (f *FS) checkPublishedCreateParent(ctx context.Context, parentIno uint64, parent string) gofuse.Status {
-	var resourceID string
-	if entry, ok := f.inodes.GetEntry(parentIno); ok {
-		resourceID = entry.ResourceID
+type submountBindingMemo struct {
+	generation uint64
+	expires    time.Time
+}
+
+func (f *FS) submountRoot(path string) bool {
+	return path == "/" && f.rootTag != "" && f.rootTag != "/"
+}
+
+func (f *FS) publishedDirectoryCandidate(path string, entry *InodeEntry) bool {
+	return f.publishedReadClient != nil && entry != nil &&
+		(client.IsPublishedResourceID(entry.ResourceID) ||
+			(!f.scopedToken && (entry.ProjectedDir || f.submountRoot(path))))
+}
+
+// publishedDirectoryBinding treats a projection as a candidate. For a direct
+// submount, the synthetic kernel root inode has no server metadata at all.
+func (f *FS) publishedDirectoryBinding(ctx context.Context, path string, entry *InodeEntry) (bool, error) {
+	remote := mountpath.ToRemote(f.rootTag, path)
+	if f.submountRoot(path) && !f.scopedToken {
+		return f.probeSubmountBinding(ctx, remote)
 	}
-	if resourceID == "" && f.publishedReadClient != nil {
-		// An ancestor's listing can project the binding root without an identity.
-		if remote := mountpath.ToRemote(f.rootTag, parent); remote != "/" {
-			var err error
-			resourceID, err = f.publishedReadClient.StatResourceID(ctx, remote)
-			if client.IsNotFound(err) {
-				// A missing published source does not remove the consumer binding.
-				for candidate := remote; candidate != "/"; candidate = pathutil.DirOf(candidate) {
-					_, bindingErr := f.publishedReadClient.GetLayerBinding(ctx, candidate)
-					if bindingErr == nil {
-						return gofuse.Status(syscall.EROFS)
-					}
-					if !client.IsNotFound(bindingErr) {
-						return httperr.HTTPStatusOf(bindingErr)
-					}
-				}
-			} else if err != nil {
-				return httperr.HTTPStatusOf(err)
-			}
+	if client.IsPublishedResourceID(entry.ResourceID) {
+		return true, nil
+	}
+	if remote == "/" {
+		return false, nil
+	}
+	return f.lookupDirectoryBinding(ctx, remote, false)
+}
+
+func (f *FS) probeSubmountBinding(ctx context.Context, remote string) (bool, error) {
+	f.viewMu.RLock()
+	gen, memo := f.viewGen.Load(), f.submountBinding
+	f.viewMu.RUnlock()
+	if memo.generation == gen && time.Now().Before(memo.expires) {
+		return true, nil
+	}
+	// A server can serve LIST while rejecting HEAD on a mount root. If HEAD
+	// supplies no identity, ask for binding authority instead of guessing.
+	resourceID, _ := f.publishedReadClient.StatResourceID(ctx, remote)
+	bound := client.IsPublishedResourceID(resourceID)
+	if resourceID == "" {
+		// A source can disappear while its binding (possibly an ancestor of
+		// this mount root) still protects the consumer path.
+		var err error
+		if bound, err = f.lookupDirectoryBinding(ctx, remote, true); err != nil {
+			return false, err
 		}
 	}
-	if client.IsPublishedResourceID(resourceID) {
-		return gofuse.Status(syscall.EROFS)
+	f.viewMu.Lock()
+	defer f.viewMu.Unlock()
+	if f.viewGen.Load() != gen {
+		return false, syscall.EAGAIN
 	}
-	return gofuse.OK
+	// An unbound observation cannot authorize a later mutation. The server
+	// can commit a bind even when its local refresh never reaches this mount.
+	if bound {
+		f.submountBinding = submountBindingMemo{gen, time.Now().Add(defaultDirTTL)}
+	}
+	return bound, nil
+}
+
+func (f *FS) lookupDirectoryBinding(ctx context.Context, remote string, ancestors bool) (bool, error) {
+	for candidate := remote; candidate != "/"; candidate = pathutil.DirOf(candidate) {
+		_, err := f.publishedReadClient.GetLayerBinding(ctx, candidate)
+		if err == nil {
+			return true, nil
+		}
+		var status *client.StatusError
+		if errors.As(err, &status) {
+			switch status.StatusCode {
+			case http.StatusNotFound:
+				if ancestors {
+					continue
+				}
+				return false, nil
+			case http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+				return false, nil
+			}
+		}
+		return false, fs.StatusErrorOf(httperr.HTTPStatusOf(err))
+	}
+	return false, nil
 }
 
 // Published files use a version-bound reader instead of the mutable path and

@@ -89,6 +89,13 @@ type Attr struct {
 // IsDir reports whether the attribute describes a directory.
 func (a Attr) IsDir() bool { return a.Kind == KindDir }
 
+// IsProjectedDirectory reports the server's identity-free projection shape.
+// It is a candidate for an exact binding lookup, not proof of a binding.
+func (a Attr) IsProjectedDirectory() bool {
+	return a.IsDir() && a.ResourceID == "" && a.Nlink == 2 && a.Rev == 0 && a.Size == 0 &&
+		!a.HasMode && a.Mtime.Unix() == 0
+}
+
 // IsSymlink reports whether the attribute describes a symlink.
 func (a Attr) IsSymlink() bool { return a.Kind == KindSymlink }
 
@@ -259,13 +266,14 @@ type LookupSnapshot struct {
 	Load             func(context.Context) (Result, bool, error)
 }
 
-// LocalSetAttrOutcome records the backing chmod in a guarded SETATTR.
+// LocalSetAttrOutcome records the backing path and chmod result in a guarded SETATTR.
 // A zero value means the ordinary Localize backing path did not handle it.
 type LocalSetAttrOutcome uint8
 
 const (
 	LocalSetAttrModePending LocalSetAttrOutcome = iota + 1
 	LocalSetAttrModeApplied
+	LocalSetAttrClaimed // Localize claimed an update without chmod
 )
 
 // Op is the operation value that travels the namespace chain: one struct
@@ -289,6 +297,9 @@ type Op struct {
 	// answer the open from it instead of re-stating the remote; nil means the
 	// facade has no usable row and the terminal must probe.
 	OpenAttr *Attr
+	// GuardRemoteCreate runs before a remote data plane claims a kernel create.
+	// Overlay handlers can still claim the create before it reaches that plane.
+	GuardRemoteCreate func(context.Context) error
 	// ExtentClassicConfirmed is set by extent.Handler when it positively
 	// verified (via remote StatLocal or its classic cache) that an existing
 	// open targets a classic/multipart object rather than an extent object.

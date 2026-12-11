@@ -170,7 +170,7 @@ func (f *FS) tryPublishedAccess(ctx context.Context, input *gofuse.AccessIn) (go
 			current = false
 		}
 	}
-	var retired []string
+	var retired []retiredOverlayAlias
 	if current && claimed != "" {
 		retired = m.retirePublishedForOverlayLocked(claimed, old.Ino, old.ResourceID)
 		current = len(retired) != 0
@@ -216,6 +216,10 @@ func (m *InodeToPath) accessEntryMatchesLocked(old *InodeEntry) bool {
 		live.unscopedPermissionSeq != old.unscopedPermissionSeq {
 		return false
 	}
+	return m.liveAliasesMatchLocked(old, live)
+}
+
+func (m *InodeToPath) liveAliasesMatchLocked(old, live *InodeEntry) bool {
 	count := 0
 	for alias := range live.Paths {
 		if m.byPath[alias] == old.Ino {
@@ -288,6 +292,14 @@ func (f *FS) stagePermissionSetAttr(old *InodeEntry, gen uint64, op *fs.Op) bool
 }
 
 func (f *FS) finishPermissionSetAttr(old *InodeEntry, gen uint64, op *fs.Op, dispatchOK, settled bool) {
+	invalidateKernel := false
+	defer func() {
+		if invalidateKernel {
+			if s := f.currentServer(); s != nil {
+				f.notifications.run(func() { _ = s.InodeNotify(old.Ino, -1, 0) })
+			}
+		}
+	}()
 	f.viewMu.Lock()
 	defer f.viewMu.Unlock()
 	m := f.inodes
@@ -305,7 +317,8 @@ func (f *FS) finishPermissionSetAttr(old *InodeEntry, gen uint64, op *fs.Op, dis
 	if op.LocalSetAttr != nil {
 		outcome = *op.LocalSetAttr
 	}
-	if outcome == fs.LocalSetAttrModePending {
+	rolledBack := outcome == fs.LocalSetAttrModePending || (outcome == fs.LocalSetAttrClaimed && !dispatchOK)
+	if rolledBack {
 		if op.HasSetUID {
 			entry.Uid, entry.HasUID = old.Uid, old.HasUID
 		}
@@ -314,22 +327,25 @@ func (f *FS) finishPermissionSetAttr(old *InodeEntry, gen uint64, op *fs.Op, dis
 		}
 		m.bumpMetaLocked(entry)
 	}
-	if entry.Detached || m.byPath[op.Path] != old.Ino || f.viewGen.Load() != gen {
-		return
-	}
-	if dispatchOK || outcome == fs.LocalSetAttrModeApplied {
-		m.updateInodeOwnerLocked(entry, op.SetUID, op.SetGID, op.HasSetUID, op.HasSetGID)
-	}
-	if outcome == fs.LocalSetAttrModeApplied && !settled {
-		// The syscall succeeded but the reply did not confirm the resulting bits.
+	appliedUnsettled := outcome == fs.LocalSetAttrModeApplied && !settled
+	if appliedUnsettled && !entry.Detached {
+		// An unrelated view advance does not undo a completed local chmod.
 		entry.HasMode = false
 		m.bumpMetaLocked(entry)
+		invalidateKernel = true
+	}
+	current := !entry.Detached && m.byPath[op.Path] == old.Ino && f.viewGen.Load() == gen
+	if !current && !appliedUnsettled && !rolledBack {
+		return
+	}
+	if current && (dispatchOK || outcome == fs.LocalSetAttrModeApplied) {
+		m.updateInodeOwnerLocked(entry, op.SetUID, op.SetGID, op.HasSetUID, op.HasSetGID)
 	}
 	dc := f.Ctx.DirCache
 	if dc == nil {
 		return
 	}
-	invalidate := outcome == fs.LocalSetAttrModePending || !entry.HasMode || (!settled && (dispatchOK || outcome != 0))
+	invalidate := rolledBack || appliedUnsettled || !entry.HasMode || (!settled && (dispatchOK || outcome != 0))
 	row := fs.DirEntryInfo{
 		IsDir: entry.IsDir, Size: entry.Size, Mode: entry.Mode, HasMode: true,
 		Mtime: entry.Mtime, Rev: entry.Revision, Nlink: entry.Nlink, ResourceID: entry.ResourceID,

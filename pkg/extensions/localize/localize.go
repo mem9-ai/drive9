@@ -646,8 +646,11 @@ func (f *Localize) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, 
 			return res, nil
 		}
 		if o := f.overlayFor(ctx, inner, op.Path, false); o != nil {
-			if outcome := op.LocalSetAttr; outcome != nil && op.HasMode && *outcome == 0 {
-				*outcome = fs.LocalSetAttrModePending
+			if outcome := op.LocalSetAttr; outcome != nil && *outcome == 0 {
+				*outcome = fs.LocalSetAttrClaimed
+				if op.HasMode {
+					*outcome = fs.LocalSetAttrModePending
+				}
 			}
 			if !op.Mtime.IsZero() {
 				if err := f.chtimes(o, op.Path, op.Mtime); err != nil {

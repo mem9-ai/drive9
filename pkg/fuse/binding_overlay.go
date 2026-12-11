@@ -15,6 +15,22 @@ func (f *FS) overlayPublishedPath(path string) bool {
 	return f.publishedBatchPath(path) && f.publishedBatch.overlay
 }
 
+// needsPublishedOverlayCheck extends live route validation to ordinary mounts
+// without enabling any staging caches.
+func (f *FS) needsPublishedOverlayCheck(path string) bool {
+	if f.overlayPublishedPath(path) {
+		return true
+	}
+	if !f.publishedOverlayRoutes {
+		return false
+	}
+	m := f.inodes
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	entry := m.byInode[m.byPath[path]]
+	return entry != nil && client.IsPublishedResourceID(entry.ResourceID)
+}
+
 func (f *FS) publishedPathAttr(path string, ino uint64) (*fs.PathAttr, uint64) {
 	if !f.publishedBatchPath(path) {
 		return nil, 0
@@ -71,9 +87,12 @@ func (f *FS) boundInodeAt(path string) *InodeEntry {
 	return nil
 }
 
-func (f *FS) noteOverlayClaimLocked(path string) []string {
+func (f *FS) noteOverlayClaimLocked(path string) []retiredOverlayAlias {
 	if old := f.boundInodeAt(path); old != nil {
 		return f.retireOverlayLocked(path, old)
+	}
+	if f.publishedBatch == nil {
+		return nil
 	}
 	parent := parentDir(path)
 	d := f.publishedBatch.dirs[parent]
@@ -86,7 +105,7 @@ func (f *FS) noteOverlayClaimLocked(path string) []string {
 	return nil
 }
 
-func (f *FS) retireOverlayLocked(path string, old *InodeEntry) []string {
+func (f *FS) retireOverlayLocked(path string, old *InodeEntry) []retiredOverlayAlias {
 	if old == nil {
 		return nil
 	}
@@ -95,26 +114,34 @@ func (f *FS) retireOverlayLocked(path string, old *InodeEntry) []string {
 	return aliases
 }
 
-func (f *FS) invalidateOverlayAliasesLocked(aliases []string) {
+func (f *FS) invalidateOverlayAliasesLocked(aliases []retiredOverlayAlias) {
 	if len(aliases) == 0 {
 		return
 	}
 	f.viewGen.Add(1)
-	clear(f.publishedOpens.entries)
-	for _, p := range aliases {
+	if f.publishedOpens != nil {
+		clear(f.publishedOpens.entries)
+	}
+	if f.publishedBatch != nil {
+		clear(f.publishedBatch.dirs)
+		f.publishedBatch.headMisses = publishedHeadMisses{}
+	}
+	for _, alias := range aliases {
+		p := alias.path
 		f.epoch.NextEpoch(p)
 		f.epoch.NextEpoch(parentDir(p))
 		if f.Ctx.DirCache != nil {
 			f.Ctx.DirCache.Invalidate(parentDir(p))
+			f.Ctx.DirCache.Invalidate(p)
 		}
 	}
 }
 
-func (f *FS) notifyOverlayAliases(aliases []string) {
-	for _, p := range aliases {
-		if parent, ok := f.inodes.GetInode(parentDir(p)); ok {
-			f.InvalidateEntry(parent, pathutil.BaseName(p))
-			f.invalidateAlternateUnicodeSpellings(parent, pathutil.BaseName(p), p)
+func (f *FS) notifyOverlayAliases(aliases []retiredOverlayAlias) {
+	for _, alias := range aliases {
+		if alias.parentIno != 0 {
+			f.InvalidateEntry(alias.parentIno, pathutil.BaseName(alias.path))
+			f.invalidateAlternateUnicodeSpellings(alias.parentIno, pathutil.BaseName(alias.path), alias.path)
 		}
 	}
 }
@@ -139,7 +166,7 @@ func (f *FS) checkPublishedOverlayOpen(ctx context.Context, old *InodeEntry, cal
 		}
 		res, err := f.dispatchErr(ctx, &fs.Op{Kind: fs.OpLookup, Path: path, Caller: caller, PublishedAttr: hint})
 		if res.OverlayClaimed {
-			var aliases []string
+			var aliases []retiredOverlayAlias
 			f.viewMu.Lock()
 			if f.viewGen.Load() == gen {
 				aliases = f.retireOverlayLocked(path, old)

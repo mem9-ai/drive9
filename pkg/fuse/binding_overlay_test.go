@@ -41,14 +41,22 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 		missing       bool
 		accessFirst   bool
 		aliasInFlight bool
+		ordinaryMount bool
+		openInFlight  bool
 	}{
 		{name: "release then forget"},
+		{name: "ordinary mount without staging caches", ordinaryMount: true},
+		{name: "live alias added during open", ordinaryMount: true, openInFlight: true},
 		{name: "access then forget then release", forgetFirst: true, accessFirst: true},
 		{name: "access with routed absence", forgetFirst: true, missing: true, accessFirst: true},
 		{name: "live alias added during access", accessFirst: true, aliasInFlight: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var remoteA, headB, headDir, selectedReads atomic.Int32
+			openReached, resumeOpen := make(chan struct{}), make(chan struct{})
+			releaseOpen := sync.OnceFunc(func() { close(resumeOpen) })
+			defer releaseOpen()
+			var holdOpen atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "Bearer "+apiKey {
 					t.Errorf("unexpected credentials for %s %s", r.Method, r.URL.Path)
@@ -89,7 +97,14 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 					if r.Method == http.MethodGet {
 						switch r.Header.Get(contextHeader) {
 						case "new":
+							if holdOpen.Swap(false) {
+								close(openReached)
+								<-resumeOpen
+							}
 							wantRange := "bytes=0-" + strconv.Itoa(len(remoteContent)-1)
+							if tc.ordinaryMount {
+								wantRange = "bytes=0-0"
+							}
 							if got := r.Header.Get("Range"); got != wantRange {
 								t.Errorf("selection Range = %q, want %q", got, wantRange)
 							}
@@ -176,8 +191,11 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 			}
 			base.Attach(f.Ctx.DirCache.(core.NamespaceCache))
 			f.rootTag, f.publishedReadClient = "/", cl
-			f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
-			f.publishedBatch = &publishedSmallBatch{root: binding, cache: readCache, overlay: true}
+			f.publishedOverlayRoutes = true
+			if !tc.ordinaryMount {
+				f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
+				f.publishedBatch = &publishedSmallBatch{root: binding, cache: readCache, overlay: true}
+			}
 			f.viewLocalState = true
 			callbacks := &viewRequestFS{inner: f}
 
@@ -246,7 +264,7 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 				}
 			}
 			b := lookup(dir, "b", gofuse.OK)
-			if !tc.aliasInFlight {
+			if !tc.aliasInFlight && !tc.openInFlight {
 				a := lookup(dir, "a", gofuse.OK)
 				if a.NodeId == 0 || b.NodeId != a.NodeId || a.Nlink != 2 || b.Nlink != 2 {
 					t.Fatalf("before takeover: a=%d (nlink %d), b=%d (nlink %d), expected one shared inode", a.NodeId, a.Nlink, b.NodeId, b.Nlink)
@@ -262,6 +280,39 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 					release(old, oldFH)
 				}
 			})
+			if tc.openInFlight {
+				holdOpen.Store(true)
+				type openResult struct {
+					fh     uint64
+					status gofuse.Status
+				}
+				done := make(chan openResult, 1)
+				go func() {
+					var out gofuse.OpenOut
+					status := callbacks.Open(nil, &gofuse.OpenIn{InHeader: header(old), Flags: syscall.O_RDONLY}, &out)
+					done <- openResult{out.Fh, status}
+				}()
+				select {
+				case <-openReached:
+				case got := <-done:
+					t.Fatalf("OPEN returned before reaching selection: %+v", got)
+				case <-time.After(5 * time.Second):
+					t.Fatal("OPEN did not reach selection")
+				}
+				if a := lookup(dir, "a", gofuse.OK); a.NodeId != old {
+					t.Fatalf("concurrent alias inode = %d, want %d", a.NodeId, old)
+				}
+				routeLocal.Store(true)
+				releaseOpen()
+				select {
+				case got := <-done:
+					if got.status != gofuse.Status(syscall.ESTALE) || got.fh != 0 {
+						t.Fatalf("opening with an unverified alias returned %+v", got)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("OPEN did not finish after selection")
+				}
+			}
 			oldOwner := gofuse.Owner{Uid: 9001, Gid: 9901}
 			f.inodes.UpdateOwner(old, oldOwner.Uid, oldOwner.Gid, true, true)
 			before := remoteA.Load()

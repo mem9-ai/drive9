@@ -1270,6 +1270,7 @@ func (w *Writeback) canDeferExclusiveCreate(flags uint32) bool {
 	}
 	return true
 }
+
 // SetMemoryBudget wires the process-wide memory budget the handle write
 // buffers charge their retained bytes to. It must be called before the mount
 // serves requests (the mount does this at stack construction).
@@ -2746,6 +2747,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		}
 		return next(ctx, op)
 	case fs.OpCreate:
+		if op.GuardRemoteCreate != nil {
+			if err := op.GuardRemoteCreate(ctx); err != nil {
+				return fs.Result{}, err
+			}
+		}
 		flags := op.Flags
 		if flags&uint32(syscall.O_CREAT) != 0 {
 			canon, cerr := pathutil.Canonicalize(op.Path)
