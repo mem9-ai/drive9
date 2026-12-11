@@ -1,0 +1,6 @@
+.zeroclick.env
+.zeroclick.env.*
+*.env
+state.json
+state.json.tmp
+zeroclick-gateway
