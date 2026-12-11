@@ -301,22 +301,21 @@ func runAdminBackup(opts adminBackupOptions) error {
 		_, _ = fmt.Fprintf(os.Stdout, "deleted backup %s\n", opts.BackupID)
 		return nil
 	case "restore":
-		restore, err := c.AdminCreateRestore(requestCtx, opts.Tenant.TenantID, opts.BackupID,
+		created, err := c.AdminCreateRestore(requestCtx, opts.Tenant.TenantID, opts.BackupID,
 			client.AdminRestoreCreateRequest{DisplayName: opts.DisplayName, Label: opts.Labels},
 			opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
 		if err != nil {
 			return quotaAPIError("create restore", err)
 		}
+		restore := preserveAdminRestoreCreateFields(created, created)
 		if opts.Wait {
-			waited, waitErr := waitAdminRestore(baseCtx, c, opts, restore.RestoreID)
+			waited, waitErr := waitAdminRestore(baseCtx, c, opts, created.RestoreID)
 			if waitErr != nil {
-				if waited != nil {
-					restore = waited
-				}
+				restore = preserveAdminRestoreCreateFields(waited, created)
 				_ = printAdminRestoreOne(restore, opts.AsJSON)
 				return fmt.Errorf("restore %s: %w", restore.RestoreID, waitErr)
 			}
-			restore = waited
+			restore = preserveAdminRestoreCreateFields(waited, created)
 		}
 		return printAdminRestoreOne(restore, opts.AsJSON)
 	case "restores":
@@ -361,6 +360,19 @@ func runAdminBackup(opts adminBackupOptions) error {
 		}
 	}
 	return fmt.Errorf("unknown admin tenant backup command %q", opts.Command)
+}
+
+// preserveAdminRestoreCreateFields keeps the fields only the create response
+// carries - the created file system's display name and its one-time owner token
+// - when a poll replaces the accepted row. Without this a successful --wait
+// would print no token at all, and that token can never be read again.
+func preserveAdminRestoreCreateFields(polled, created *client.AdminRestore) *client.AdminRestore {
+	if polled == nil {
+		return created
+	}
+	polled.TargetDisplayName = created.TargetDisplayName
+	polled.TargetAPIKey = created.TargetAPIKey
+	return polled
 }
 
 // adminJobOutcome is one poll's evaluation: whether the job is terminal, whether

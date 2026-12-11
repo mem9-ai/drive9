@@ -512,3 +512,47 @@ func TestRunAdminRestorePrintsTheCreatedTargetAndToken(t *testing.T) {
 		}
 	}
 }
+
+// TestRunAdminRestoreWaitKeepsTheCreatedTargetToken pins the --wait path: the
+// polled row does not carry the create-only target display name and one-time
+// token, so a successful wait must merge them back instead of printing a
+// restored file system without its key.
+func TestRunAdminRestoreWaitKeepsTheCreatedTargetToken(t *testing.T) {
+	shortenPoll(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/restores"):
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"restore_id": "rs_1", "backup_id": "bk_1", "source_tenant_id": "tnt_1",
+				"target_tenant_id": "tnt_new", "target_display_name": "restored-workspace",
+				"target_api_key": "target-owner-token", "status": "pending",
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/restores/rs_1"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"restore_id": "rs_1", "backup_id": "bk_1", "source_tenant_id": "tnt_1",
+				"target_tenant_id": "tnt_new", "status": "ready",
+			})
+		default:
+			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	opts := backupRunOptions(t, srv.URL)
+	opts.Command = "restore"
+	opts.BackupID = "bk_1"
+	opts.DisplayName = "restored-workspace"
+	opts.Wait = true
+	var err error
+	out := captureStdout(t, func() { err = runAdminBackup(opts) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"status": "ready"`, `"target_display_name": "restored-workspace"`, `"target_api_key": "target-owner-token"`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("printed output missing %s: %s", want, out)
+		}
+	}
+}
