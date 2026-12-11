@@ -623,7 +623,8 @@ commands:
   get --tenant-id ID --backup-id ID       show one backup
   delete --tenant-id ID --backup-id ID    delete an archive and release its pins
   restore --tenant-id ID --backup-id ID [--display-name NAME] [--label k=v]... [--wait]
-                                          create a file system from the backup and restore into it
+                                          create a file system from the backup and restore into it;
+                                          do not use the returned target key until --wait reports ready
   restores --tenant-id ID --backup-id ID [--restore-id ID]
                                           list a backup's restores, or show one
   setting [get|set|clear] --tenant-id ID [--days N]

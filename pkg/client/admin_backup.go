@@ -302,7 +302,10 @@ func (c *Client) AdminDeleteBackup(ctx context.Context, tenantID, backupID, publ
 
 // AdminCreateRestore creates a file system from one backup. The server
 // provisions the target in the caller's organization and returns it with its
-// one-time owner token; the source tenant may already be deleted.
+// one-time owner token; the source tenant may already be deleted. The target
+// stays active until a worker fences it for the restore, so do not use the
+// returned key until the restore is ready: a write that lands before or during
+// the restore can fail the job.
 func (c *Client) AdminCreateRestore(ctx context.Context, tenantID, backupID string, request AdminRestoreCreateRequest, publicKey, privateKey string) (*AdminRestore, error) {
 	base, err := c.adminBackupItemURL(tenantID, backupID)
 	if err != nil {
