@@ -264,7 +264,9 @@ func runAdminBackup(opts adminBackupOptions) error {
 				if waited != nil {
 					backup = waited
 				}
-				_ = printAdminBackupOne(backup, opts.AsJSON)
+				if printErr := printAdminBackupOne(backup, opts.AsJSON); printErr != nil {
+					return fmt.Errorf("backup %s: %w (output error: %v)", backup.BackupID, waitErr, printErr)
+				}
 				return fmt.Errorf("backup %s: %w", backup.BackupID, waitErr)
 			}
 			backup = waited
@@ -312,7 +314,12 @@ func runAdminBackup(opts adminBackupOptions) error {
 			waited, waitErr := waitAdminRestore(baseCtx, c, opts, created.RestoreID)
 			if waitErr != nil {
 				restore = preserveAdminRestoreCreateFields(waited, created)
-				_ = printAdminRestoreOne(restore, opts.AsJSON)
+				// The printed row is the caller's only handle on the target and its
+				// one-time token, so a failed write must not be hidden by the wait
+				// error.
+				if printErr := printAdminRestoreOne(restore, opts.AsJSON); printErr != nil {
+					return fmt.Errorf("restore %s: %w (output error: %v)", restore.RestoreID, waitErr, printErr)
+				}
 				return fmt.Errorf("restore %s: %w", restore.RestoreID, waitErr)
 			}
 			restore = preserveAdminRestoreCreateFields(waited, created)

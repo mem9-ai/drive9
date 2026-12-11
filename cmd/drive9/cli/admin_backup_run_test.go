@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -554,5 +555,66 @@ func TestRunAdminRestoreWaitKeepsTheCreatedTargetToken(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("printed output missing %s: %s", want, out)
 		}
+	}
+}
+
+// failStdout makes every stdout write fail, standing in for a full or closed
+// output. Linux' /dev/full reports ENOSPC on write; other systems skip.
+func failStdout(t *testing.T) {
+	t.Helper()
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skipf("no /dev/full: %v", err)
+	}
+	old := os.Stdout
+	os.Stdout = full
+	t.Cleanup(func() {
+		os.Stdout = old
+		_ = full.Close()
+	})
+}
+
+// TestRunAdminRestoreWaitFailureKeepsTheOutputError pins the error the caller
+// gets when a --wait restore both times out (or ends failed) and the terminal row
+// cannot be written: the wait error and the output error must both survive,
+// because the printed row is the only place the target token appears.
+func TestRunAdminRestoreWaitFailureKeepsTheOutputError(t *testing.T) {
+	shortenPoll(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/restores"):
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"restore_id": "rs_1", "backup_id": "bk_1",
+				"target_tenant_id": "tnt_new", "target_api_key": "target-owner-token",
+				"status": "pending",
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/restores/rs_1"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"restore_id": "rs_1", "backup_id": "bk_1",
+				"target_tenant_id": "tnt_new", "status": "rolled_back",
+				"last_error": "manifest row count mismatch",
+			})
+		default:
+			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	opts := backupRunOptions(t, srv.URL)
+	opts.Command = "restore"
+	opts.BackupID = "bk_1"
+	opts.Wait = true
+	failStdout(t)
+	err := runAdminBackup(opts)
+	if err == nil {
+		t.Fatal("restore reported success with unwritable output")
+	}
+	if !strings.Contains(err.Error(), "status rolled_back") {
+		t.Fatalf("error = %v, want the terminal state", err)
+	}
+	if !strings.Contains(err.Error(), "output error:") {
+		t.Fatalf("error = %v, want the output error preserved", err)
 	}
 }
