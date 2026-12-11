@@ -486,6 +486,14 @@ func TestScopedSetAttrRestoresOwnerWhenLocalTimeUpdateFails(t *testing.T) {
 		return next(ctx, op)
 	})
 	fixture = newAccessPermissionFixture(t, true, 0o400, old, gate)
+	var notifications int
+	fixture.fs.onInvalidateAttr = func(ino uint64) {
+		notifications++
+		entry, ok := fixture.fs.inodes.GetEntry(ino)
+		if ino != fixture.ino || !ok || ownerOfPermissionEntry(entry) != old || entry.PermissionSeq%2 != 0 {
+			t.Errorf("invalidated inode %d before owner rollback settled: %+v", ino, entry)
+		}
+	}
 	in := &gofuse.SetAttrIn{}
 	in.NodeId, in.Valid, in.Uid, in.Mtime = fixture.ino, gofuse.FATTR_UID|gofuse.FATTR_MTIME, permissionNewUID, 42
 	if st := fixture.callbacks.SetAttr(nil, in, &gofuse.AttrOut{}); st != gofuse.ENOENT {
@@ -494,6 +502,9 @@ func TestScopedSetAttrRestoresOwnerWhenLocalTimeUpdateFails(t *testing.T) {
 	entry, ok := fixture.fs.inodes.GetEntry(fixture.ino)
 	if !ok || ownerOfPermissionEntry(entry) != old || entry.PermissionSeq%2 != 0 {
 		t.Fatalf("owner rollback failed: %+v", entry)
+	}
+	if notifications != 1 {
+		t.Fatalf("owner rollback issued %d kernel attribute invalidations, want one", notifications)
 	}
 }
 

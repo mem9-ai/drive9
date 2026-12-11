@@ -295,6 +295,9 @@ func (f *FS) finishPermissionSetAttr(old *InodeEntry, gen uint64, op *fs.Op, dis
 	invalidateKernel := false
 	defer func() {
 		if invalidateKernel {
+			if f.onInvalidateAttr != nil {
+				f.onInvalidateAttr(old.Ino)
+			}
 			if s := f.currentServer(); s != nil {
 				f.notifications.run(func() { _ = s.InodeNotify(old.Ino, -1, 0) })
 			}
@@ -319,6 +322,7 @@ func (f *FS) finishPermissionSetAttr(old *InodeEntry, gen uint64, op *fs.Op, dis
 	}
 	rolledBack := outcome == fs.LocalSetAttrModePending || (outcome == fs.LocalSetAttrClaimed && !dispatchOK)
 	if rolledBack {
+		invalidateKernel = op.HasSetUID || op.HasSetGID
 		if op.HasSetUID {
 			entry.Uid, entry.HasUID = old.Uid, old.HasUID
 		}

@@ -166,6 +166,11 @@ func (w *Writeback) handleExclusiveAsyncMkdir(ctx context.Context, op *fs.Op, ca
 		return res, err
 	}
 
+	if op.GuardRemoteCreate != nil {
+		if err := op.GuardRemoteCreate(ctx); err != nil {
+			return fs.Result{}, err
+		}
+	}
 	mode := op.Mode & 0o7777
 	if err := w.asyncNS.EnqueueMkdir(canonDir, mode); err != nil {
 		return fs.Result{}, mapErr(err)

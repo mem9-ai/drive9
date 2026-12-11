@@ -549,3 +549,34 @@ func TestMetaPrefetchIgnoresPublishedMissEvidence(t *testing.T) {
 		t.Fatalf("miss window received wrong paths %v", state.misses)
 	}
 }
+
+func TestSiblingPrefetchPreservesBindingProjectionInCachedLookup(t *testing.T) {
+	cl := client.New("http://127.0.0.1:1", "")
+	p := newDirPrefetcher(cl, "/")
+	nc := dircache.NewNamespaceCache(time.Minute, time.Minute, 0)
+	p.namespace = nc
+	p.loadSiblingDirectory(func(context.Context, *fs.Op) (fs.Result, error) {
+		return fs.Result{Entries: []fs.Entry{
+			{Name: "go", Attr: fs.Attr{Kind: fs.KindDir, Nlink: 2, Mtime: time.Unix(0, 0)}},
+			{Name: "ordinary", Attr: fs.Attr{Kind: fs.KindDir, Nlink: 2, Mtime: time.Unix(42, 0)}},
+		}}, nil
+	}, "/deps")
+	c, err := core.New(cl, core.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Attach(nc)
+	chain, err := fs.NewChain(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		projected bool
+	}{{"go", true}, {"ordinary", false}} {
+		res, err := chain.Dispatch(t.Context(), &fs.Op{Kind: fs.OpLookup, Path: "/deps/" + tc.name})
+		if err != nil || res.Attr == nil || res.Attr.IsProjectedDirectory() != tc.projected || res.Attr.HasMode == tc.projected {
+			t.Fatalf("cached sibling %s: attr %+v, err %v, want projected=%t", tc.name, res.Attr, err, tc.projected)
+		}
+	}
+}

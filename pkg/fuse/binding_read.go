@@ -38,6 +38,20 @@ func (f *FS) publishedDirectoryCandidate(path string, entry *InodeEntry) bool {
 			(!f.scopedToken && (entry.ProjectedDir || f.submountRoot(path))))
 }
 
+func (f *FS) publishedCreateGuard(parentIno uint64, path string) func(context.Context) error {
+	parent, _ := f.inodes.GetEntry(parentIno)
+	if !f.publishedDirectoryCandidate(path, parent) {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		bound, err := f.publishedDirectoryBinding(ctx, path, parent)
+		if bound {
+			return syscall.EROFS
+		}
+		return err
+	}
+}
+
 // publishedDirectoryBinding treats a projection as a candidate. For a direct
 // submount, the synthetic kernel root inode has no server metadata at all.
 func (f *FS) publishedDirectoryBinding(ctx context.Context, path string, entry *InodeEntry) (bool, error) {

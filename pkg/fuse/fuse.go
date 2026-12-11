@@ -215,6 +215,7 @@ type FS struct {
 	// acceptance_facade_test.go to observe kernel dentry invalidation calls
 	// without mounting a kernel FUSE server; nil in production.
 	onInvalidateEntry func(parentIno uint64, name string)
+	onInvalidateAttr  func(ino uint64) // optional callback for attribute invalidation tests
 	// testUnlinkSurvivorRetryHook is an optional test-only callback invoked
 	// inside FS.Unlink's survivor convergence loop right before acquiring
 	// lockOpenNamePair(child, surv0). Nil in production.
@@ -2396,7 +2397,11 @@ func (f *FS) Mkdir(cancel <-chan struct{}, input *gofuse.MkdirIn, name string, o
 	if dc != nil {
 		dc.MarkSessionCreatedDir(child)
 	}
-	if _, st := f.dispatch(ctx, &fs.Op{Kind: fs.OpMkdir, Path: child, Mode: input.Mode & 0o7777, Ino: input.NodeId, Kernel: input, Caller: fs.CallerFrom(input.InHeader)}); st != gofuse.OK {
+	op := fs.Op{Kind: fs.OpMkdir, Path: child, Mode: input.Mode & 0o7777, Ino: input.NodeId, Kernel: input, Caller: fs.CallerFrom(input.InHeader)}
+	if f.exclusive {
+		op.GuardRemoteCreate = f.publishedCreateGuard(input.NodeId, parentDir(child))
+	}
+	if _, st := f.dispatch(ctx, &op); st != gofuse.OK {
 		if dc != nil {
 			dc.Invalidate(child)
 		}
@@ -3324,15 +3329,8 @@ func (f *FS) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name string,
 	}
 	start := time.Now()
 	op := fs.Op{Kind: fs.OpCreate, Path: child, Flags: input.Flags, Mode: input.Mode & 0o7777, HasMode: true, Ino: input.NodeId, Kernel: input, Caller: fs.CallerFrom(input.InHeader)}
-	if parent, _ := f.inodes.GetEntry(input.NodeId); input.Flags&uint32(syscall.O_EXCL) == 0 &&
-		f.publishedDirectoryCandidate(parentDir(child), parent) {
-		op.GuardRemoteCreate = func(ctx context.Context) error {
-			bound, err := f.publishedDirectoryBinding(ctx, parentDir(child), parent)
-			if bound {
-				return syscall.EROFS
-			}
-			return err
-		}
+	if f.exclusive || input.Flags&uint32(syscall.O_EXCL) == 0 {
+		op.GuardRemoteCreate = f.publishedCreateGuard(input.NodeId, parentDir(child))
 	}
 	res, err := f.dispatchErr(ctx, &op)
 	f.recordHandleOp(fs.OpCreate, start, err, 0)

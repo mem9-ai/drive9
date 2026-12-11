@@ -330,11 +330,83 @@ func TestPublishedHotOpenAcrossBindingRefresh(t *testing.T) {
 	}
 }
 
+func TestPublishedCredentialScopeControlsDirectoryProbesAndStaging(t *testing.T) {
+	t.Setenv(stagingPublishedSmallBindingEnv, "/deps/go")
+	t.Setenv(mountstate.StagingPublishedOpenEnv, "1")
+	for _, tc := range []struct {
+		name   string
+		status int
+		reply  string
+		scope  publishedCredentialScope
+	}{
+		{"verified owner", http.StatusOK, `{"tokens":[]}`, publishedScopeOwner},
+		{"FS-scoped API key", http.StatusForbidden, `{"error":"scoped token cannot manage tokens"}`, publishedScopeRestricted},
+		{"unverified forbidden", http.StatusForbidden, `{"error":"unknown authorization failure"}`, publishedScopeUnknown},
+		{"unverified success", http.StatusOK, `{"status":"ok"}`, publishedScopeUnknown},
+		{"malformed token list", http.StatusOK, `{"tokens":"invalid"}`, publishedScopeUnknown},
+		{"unavailable", http.StatusServiceUnavailable, `{"error":"unavailable"}`, publishedScopeUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const key = "mount-key-placeholder"
+			var checks atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/tokens" {
+					http.NotFound(w, r)
+					return
+				}
+				checks.Add(1)
+				if r.Method != http.MethodGet || r.URL.Query().Get("limit") != "1" ||
+					r.Header.Get("Authorization") != "Bearer "+key {
+					t.Errorf("credential check did not use the selected key and bounded token query")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			t.Cleanup(srv.Close)
+			cfg := MountConfig{
+				Server: srv.URL, APIKey: key, MountPoint: t.TempDir(), CacheDir: t.TempDir(), RemoteRoot: "/",
+				Extensions: []string{"core", "cache"}, CacheSize: 1 << 20,
+				OmitProcessStateCredentials: true,
+			}
+			cfg.credentialScope = verifyPublishedCredential(t.Context(), cfg)
+			if cfg.credentialScope != tc.scope || checks.Load() != 1 {
+				t.Fatalf("verified scope = %v in %d requests, want %v in one request", cfg.credentialScope, checks.Load(), tc.scope)
+			}
+			rt, err := buildViewRuntime(cfg, client.New(srv.URL, key), "/", "scope-test", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rt.stop(context.Background()) })
+			entry := &InodeEntry{ProjectedDir: true}
+			if got := rt.fs.publishedDirectoryCandidate("/deps/go", entry); got != (tc.scope != publishedScopeRestricted) {
+				t.Errorf("projected-directory binding probe eligibility = %t with scope %v", got, tc.scope)
+			}
+			if got := rt.fs.publishedBatch != nil; got != (tc.scope == publishedScopeOwner) {
+				t.Errorf("published batch enabled = %t with scope %v", got, tc.scope)
+			}
+			record, err := registerBindingWorker(cfg, srv.URL)
+			if record != "" {
+				t.Cleanup(func() { _ = os.Remove(record) })
+			}
+			if err != nil || (record != "") != (tc.scope == publishedScopeOwner) {
+				t.Errorf("worker registration = %q, %v with scope %v", record, err, tc.scope)
+			}
+			// A delegated capability is known restricted without consulting the
+			// owner endpoint, regardless of a server's hypothetical response.
+			cfg.APIKey, cfg.Token = "", "delegated-placeholder"
+			if got := verifyPublishedCredential(t.Context(), cfg); got != publishedScopeRestricted || checks.Load() != 1 {
+				t.Errorf("delegated verification = %v, total queries %d", got, checks.Load())
+			}
+		})
+	}
+}
+
 func TestPublishedWorkerRegistrationRequiresStagingOptIn(t *testing.T) {
 	cfg := MountConfig{
 		MountPoint:                  t.TempDir(),
 		RemoteRoot:                  "/",
 		OmitProcessStateCredentials: true,
+		credentialScope:             publishedScopeOwner,
 	}
 	const server = "https://staging-registration-test.invalid"
 
