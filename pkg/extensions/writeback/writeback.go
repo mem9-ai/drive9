@@ -205,7 +205,7 @@ type Writeback struct {
 	debounce    *flushdebounce.FlushDebouncer
 	root        string
 	preload     int64
-	commitMu    sync.Mutex
+	commitLocks stripedLocks
 	queue       *CommitQueue
 	// bypass arms kernel-cache DIRECT_IO windows after truncate-first
 	// commits (attached by the facade).
@@ -648,8 +648,25 @@ type bufferingHandle struct {
 	// .dat/.meta track; Release owes the uploader a Submit for it (v1: the
 	// write-back cache fast path — Flush persists locally, the upload is
 	// enqueued once, at the close boundary). stagedCacheGen identifies the
-	// exact wbCache generation this handle most recently staged.
-	stagedCacheGen uint64
+	// exact wbCache generation this handle most recently staged, and
+	// stagedCacheWgen records the handle write generation it captured.
+	stagedCacheGen  uint64
+	stagedCacheWgen uint64
+	// hasLandedGen/landedGen track the highest handle write generation that
+	// has landed remotely so an out-of-order stale conflict cannot re-arm
+	// conflictRejected after a newer generation already succeeded.
+	hasLandedGen bool
+	landedGen    uint64
+	// conflictRejected records that a close-sync Flush already surfaced a
+	// genuine CAS conflict (409 -> EIO) for conflictRejectedGen and removed
+	// its staged wbCache entry. It stays active until a replacement generation
+	// lands remotely (or the handle becomes anonymous/unlinked): Release uses
+	// conflictRejectedGen == h.wgen to avoid re-materializing the rejected
+	// generation, while durability barriers (Sync, DrainFlush, repeat
+	// close-sync Flush) continue surfacing conflictRejectedErr.
+	conflictRejected    bool
+	conflictRejectedGen uint64
+	conflictRejectedErr error
 	// drainFlight tracks an in-flight synchronous wbCache upload started by
 	// DrainFlush so concurrent DrainFlush callers await the same landing and
 	// observe its outcome instead of returning early while the upload is running.
@@ -2814,7 +2831,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// committed remote revision.
 			if meta, ok := w.wbCache.GetMeta(op.Path); ok && meta != nil && meta.Kind != staging.PendingNew {
 				if err := w.uploader.UploadSync(ctx, op.Path); err != nil && !w.uploader.IsLedgerOwnedError(err) {
-					return fs.Result{}, err
+					return fs.Result{}, mapErr(err)
 				}
 				waitedForCommit = true
 				if op.OpenAttr != nil {
@@ -3334,6 +3351,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 												wr.isNew = false
 												if rev > 0 && rev > wr.baseRev {
 													wr.baseRev = rev
+												}
+												if wr.stagedCacheGen == landedGen {
+													wr.recordLandedGenLocked(wr.stagedCacheWgen)
 												}
 											}
 										}
@@ -5564,6 +5584,12 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 				if ferr := h.w.pathTerminalFailure(curPath); ferr != nil {
 					return ferr
 				}
+				h.mu.Lock()
+				conflictErr := h.unresolvedConflictErrLocked()
+				h.mu.Unlock()
+				if conflictErr != nil {
+					return conflictErr
+				}
 				return nil
 			}
 			continue
@@ -5581,6 +5607,9 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 		}
 		staged, unlinked := h.stagedToCache, h.unlinked
 		dirty, uploadGen := h.dirty, h.wgen
+		if !dirty && staged {
+			uploadGen = h.stagedCacheWgen
+		}
 		uploadPath := h.path
 		h.stagedToCache = false
 		h.mu.Unlock()
@@ -5624,17 +5653,28 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 			unlockFlush()
 			rev, meta, uploadErr := h.w.uploader.uploadSyncWithMetadata(ctx, uploadPath)
 			if uploadErr != nil {
-				landErr = uploadErr
-				return uploadErr
+				landErr = mapErr(uploadErr)
+				return landErr
 			}
 			if meta != nil {
 				h.mu.Lock()
 				if h.path == uploadPath {
 					h.retireDirtyLocked(stageGen)
-					h.markLandedLocked(rev)
+					if h.stagedCacheGen == 0 || h.stagedCacheGen == meta.Generation {
+						h.markLandedGenLocked(rev, stageGen)
+					} else {
+						h.markLandedLocked(rev)
+					}
 				}
 				h.mu.Unlock()
 				h.w.resolveLandedStaging(uploadPath, rev, supersedesGen, failureSeq)
+			}
+			h.mu.Lock()
+			conflictErr := h.unresolvedConflictErrLocked()
+			h.mu.Unlock()
+			if conflictErr != nil {
+				landErr = conflictErr
+				return landErr
 			}
 			return nil
 		}
@@ -5696,6 +5736,12 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 		if ferr := h.w.pathTerminalFailure(uploadPath); ferr != nil {
 			return ferr
 		}
+		h.mu.Lock()
+		conflictErr := h.unresolvedConflictErrLocked()
+		h.mu.Unlock()
+		if conflictErr != nil {
+			return conflictErr
+		}
 		return nil
 	}
 }
@@ -5706,13 +5752,19 @@ func (h *bufferingHandle) DrainFlush(ctx context.Context) (err error) {
 // re-opened mid-upload must scale the wait like the writer's own fsync, not
 // fall back to the 60s floor).
 func (h *bufferingHandle) syncWaitDeadlineSizeLocked() int64 {
-	if h.buf != nil {
-		return h.buf.Size()
+	var size int64
+	switch {
+	case h.buf != nil:
+		size = h.buf.Size()
+	case h.pendingImage != nil:
+		size = int64(len(h.pendingImage))
+	default:
+		size = h.baseSize
 	}
-	if h.pendingImage != nil {
-		return int64(len(h.pendingImage))
+	if h.lastStageSize > size {
+		size = h.lastStageSize
 	}
-	return h.baseSize
+	return size
 }
 
 // resolveLandedStaging retires path-scoped terminal-failure state after a
@@ -6299,14 +6351,17 @@ func (h *bufferingHandle) syncOwnState(ctx context.Context) error {
 		supersedesGen, failureSeq := h.stagedLandingFence(syncPath)
 		rev, meta, err := h.w.uploader.uploadSyncWithMetadata(ctx, syncPath)
 		if err != nil {
-			return err
+			return mapErr(err)
 		}
 		h.mu.Lock()
 		if h.path == syncPath {
+			matchedStaged := meta != nil && (h.stagedCacheGen == 0 || h.stagedCacheGen == meta.Generation)
 			if meta == nil || h.stagedCacheGen == meta.Generation {
 				h.stagedToCache = false
 			}
-			if meta != nil {
+			if matchedStaged {
+				h.markLandedGenLocked(rev, h.stagedCacheWgen)
+			} else if meta != nil {
 				h.markLandedLocked(rev)
 			}
 		}
@@ -6323,8 +6378,12 @@ func (h *bufferingHandle) syncOwnState(ctx context.Context) error {
 		return fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 	}
 	h.mu.Lock()
+	conflictErr := h.unresolvedConflictErrLocked()
 	migDone := h.migrationDone
 	h.mu.Unlock()
+	if conflictErr != nil {
+		return conflictErr
+	}
 	if migDone != nil {
 		select {
 		case <-migDone:
@@ -6357,7 +6416,10 @@ func (h *bufferingHandle) stagedLandingFence(path string) (supersedesGen, failur
 // waitQueuedCommit follows the open handle through renames. An unlinked
 // handle no longer owns the queue entry or terminal error at its old name.
 func (h *bufferingHandle) waitQueuedCommit(ctx context.Context) error {
-	deadline := time.Now().Add(uploadTimeout)
+	h.mu.Lock()
+	deadlineSize := h.syncWaitDeadlineSizeLocked()
+	h.mu.Unlock()
+	deadline := time.Now().Add(releaseTimeout(deadlineSize))
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -6450,6 +6512,7 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 		isNew, landed, buffered := h.isNew, h.landed, h.buf != nil
 		reopenedNoCreat := h.reopenedNoCreat
 		curPath := h.path
+		conflictErr := h.unresolvedConflictErrLocked()
 		h.mu.Unlock()
 		// v1 createEmptyHandleRemote: an O_CREAT claim that never wrote
 		// still materializes at close(2) — deferring it to Release lets
@@ -6460,9 +6523,13 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 		emptyCreate := isNew && !landed && !buffered && !reopenedNoCreat &&
 			!h.w.hasPendingLocalState(curPath) && h.w.dirtyLiveWriterAtPath(curPath, h) == nil
 		if (!dirty && !truncPending && !emptyCreate) || unlinked {
+			if !unlinked && conflictErr != nil {
+				return conflictErr
+			}
 			return nil
 		}
 		h.mu.Lock()
+		commitSize := h.syncWaitDeadlineSizeLocked()
 		large := h.buf != nil && h.buf.Size() >= commitInlineStreamThreshold
 		h.mu.Unlock()
 		if large && h.w.queue != nil && h.w.opts.Staging != nil {
@@ -6486,7 +6553,7 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 		if h.w.uploader != nil && h.w.wbCache != nil {
 			if !h.w.opts.InterruptibleCommits {
 				var detachCancel context.CancelFunc
-				ctx, detachCancel = h.w.detachCommitContext(ctx, 0)
+				ctx, detachCancel = h.w.detachCommitContext(ctx, commitSize)
 				defer detachCancel()
 			}
 			snapshot, err := h.stageToWriteCache(ctx, stageFullDurable)
@@ -6507,12 +6574,41 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 			}
 			h.mu.Lock()
 			flushPath := h.path
+			stagedGen := h.stagedCacheGen
 			h.stagedToCache = true
 			h.mu.Unlock()
 			supersedesGen, failureSeq := h.stagedLandingFence(flushPath)
 			rev, meta, err := h.w.uploader.uploadSyncWithMetadata(ctx, flushPath)
 			if err != nil {
-				return err
+				mappedErr := mapErr(err)
+				if errors.Is(err, client.ErrConflict) {
+					// close(2) is surfacing a genuine CAS conflict as EIO (same-origin
+					// duplicate repair inside uploadSyncWithMetadata already failed).
+					// Drop only the generation staged by this Flush so Release does not
+					// re-PUT it in the background and strand a permanently conflicting
+					// .dat/.meta against subsequent opens, truncates, or renames, while
+					// preserving this rejected generation's error for subsequent
+					// durability barriers until a newer generation successfully lands.
+					h.mu.Lock()
+					if h.path == flushPath {
+						if h.stagedCacheGen == stagedGen {
+							h.stagedToCache = false
+						}
+						if !h.hasLandedGen || snapshot.wgen > h.landedGen {
+							h.conflictRejected = true
+							h.conflictRejectedGen = snapshot.wgen
+							h.conflictRejectedErr = mappedErr
+						}
+					}
+					h.mu.Unlock()
+					if stagedGen != 0 {
+						h.w.wbCache.RemoveIfGeneration(flushPath, stagedGen)
+						if h.w.opts.Events != nil {
+							h.w.opts.Events.Emit(fs.Event{Kind: fs.EventWrite, Path: flushPath})
+						}
+					}
+				}
+				return mappedErr
 			}
 			// Only metadata consumed by this upload can settle this image;
 			// its landed record was written at the upload's success point
@@ -6526,7 +6622,11 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 				}
 				h.retireDirtyLocked(snapshot.wgen)
 				if meta != nil {
-					h.markLandedLocked(rev)
+					if meta.Generation == stagedGen || h.stagedCacheGen == meta.Generation {
+						h.markLandedGenLocked(rev, snapshot.wgen)
+					} else {
+						h.markLandedLocked(rev)
+					}
 				}
 			}
 			h.mu.Unlock()
@@ -6815,7 +6915,8 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 	// and re-materializing then would clobber the committed image with an
 	// empty buffer.
 	h.mu.Lock()
-	materialize := h.isNew && !h.landed && !h.unlinked && !h.reopenedNoCreat
+	materialize := h.isNew && !h.landed && !h.unlinked && !h.reopenedNoCreat &&
+		(!h.conflictRejected || h.conflictRejectedGen != h.wgen)
 	staged, unlinked := h.stagedToCache, h.unlinked
 	dirty := h.dirty
 	h.stagedToCache = false
@@ -6947,7 +7048,8 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 	}
 	if materialize {
 		h.mu.Lock()
-		stillMaterialize := h.isNew && !h.landed && !h.unlinked
+		stillMaterialize := h.isNew && !h.landed && !h.unlinked &&
+			(!h.conflictRejected || h.conflictRejectedGen != h.wgen)
 		h.mu.Unlock()
 		// Do not clobber an image a sibling handle already wrote or staged on
 		// this path. When no pending staging and no dirty live sibling exist,
@@ -7251,6 +7353,9 @@ func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation
 			// their CAS base to the landed revision.
 			h.baseRev = rev
 		}
+		if source == pendingGenCache && cacheGeneration != 0 && h.stagedCacheGen == cacheGeneration {
+			h.recordLandedGenLocked(h.stagedCacheWgen)
+		}
 		h.mu.Unlock()
 	}
 	if w.wbCache != nil {
@@ -7280,6 +7385,37 @@ func (h *bufferingHandle) markLandedLocked(rev int64) {
 	if rev > 0 {
 		h.baseRev = rev
 	}
+}
+
+func (h *bufferingHandle) markLandedGenLocked(rev int64, gen uint64) {
+	h.markLandedLocked(rev)
+	h.recordLandedGenLocked(gen)
+}
+
+func (h *bufferingHandle) recordLandedGenLocked(gen uint64) {
+	if !h.hasLandedGen || gen >= h.landedGen {
+		h.hasLandedGen = true
+		h.landedGen = gen
+	}
+	if h.conflictRejected && h.landedGen >= h.conflictRejectedGen {
+		h.clearConflictRejectedLocked()
+	}
+}
+
+func (h *bufferingHandle) clearConflictRejectedLocked() {
+	h.conflictRejected = false
+	h.conflictRejectedGen = 0
+	h.conflictRejectedErr = nil
+}
+
+func (h *bufferingHandle) unresolvedConflictErrLocked() error {
+	if !h.conflictRejected || h.unlinked {
+		return nil
+	}
+	if h.conflictRejectedErr != nil {
+		return h.conflictRejectedErr
+	}
+	return fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 }
 
 func attrSize(res fs.Result) int64 {
@@ -7513,7 +7649,7 @@ func mapErr(err error) error {
 	if se.StatusCode == http.StatusNotFound {
 		return fs.ErrNotFound
 	}
-	return &fs.StatusError{Status: httperr.HTTPStatusOf(err)}
+	return &fs.StatusError{Status: httperr.HTTPStatusOf(err), Err: err}
 }
 
 // statForTruncate resolves a path's remote size for the streaming-truncate
@@ -7564,7 +7700,7 @@ func (w *Writeback) handleForStagedSnapshot(id string) *bufferingHandle {
 			return true
 		}
 		h.mu.Lock()
-		regs, _ := h.stagedSnapshotRegs.Load().(map[string]struct{})
+		regs, _ := h.stagedSnapshotRegs.Load().(map[string]uint64)
 		_, registered := regs[id]
 		h.mu.Unlock()
 		if registered {
@@ -7652,22 +7788,24 @@ func (h *bufferingHandle) completeStagedLanding(rev, size int64, snapshotID stri
 			h.dirty = false
 		}
 	}
-	h.retireStagedSnapshotLocked(snapshotID)
+	if landedGen, ok := h.retireStagedSnapshotLocked(snapshotID); ok {
+		h.recordLandedGenLocked(landedGen)
+	}
 	return certified
 }
 
-// registerStagedSnapshotLocked adds a snapshot ID to the handle's set.
-// h.mu must be held.
-func (h *bufferingHandle) registerStagedSnapshotLocked(id string) {
+// registerStagedSnapshotLocked adds a snapshot ID and its write generation to
+// the handle's set. h.mu must be held.
+func (h *bufferingHandle) registerStagedSnapshotLocked(id string, wgen uint64) {
 	if id == "" {
 		return
 	}
-	regs, _ := h.stagedSnapshotRegs.Load().(map[string]struct{})
-	next := make(map[string]struct{}, len(regs)+1)
-	for k := range regs {
-		next[k] = struct{}{}
+	regs, _ := h.stagedSnapshotRegs.Load().(map[string]uint64)
+	next := make(map[string]uint64, len(regs)+1)
+	for k, v := range regs {
+		next[k] = v
 	}
-	next[id] = struct{}{}
+	next[id] = wgen
 	h.stagedSnapshotRegs.Store(next)
 }
 
@@ -7675,21 +7813,23 @@ func (h *bufferingHandle) registerStagedSnapshotLocked(id string) {
 // per-handle registration set: only in-flight landings need to find it, and
 // a long-lived descriptor with repeated write/fsync cycles must not
 // accumulate them. h.mu must be held.
-func (h *bufferingHandle) retireStagedSnapshotLocked(id string) {
+func (h *bufferingHandle) retireStagedSnapshotLocked(id string) (uint64, bool) {
 	if id == "" {
-		return
+		return 0, false
 	}
-	regs, _ := h.stagedSnapshotRegs.Load().(map[string]struct{})
-	if _, ok := regs[id]; !ok {
-		return
+	regs, _ := h.stagedSnapshotRegs.Load().(map[string]uint64)
+	wgen, ok := regs[id]
+	if !ok {
+		return 0, false
 	}
-	next := make(map[string]struct{}, len(regs))
-	for k := range regs {
+	next := make(map[string]uint64, len(regs))
+	for k, v := range regs {
 		if k != id {
-			next[k] = struct{}{}
+			next[k] = v
 		}
 	}
 	h.stagedSnapshotRegs.Store(next)
+	return wgen, true
 }
 
 func (w *Writeback) remotePath(p string) string {
@@ -9064,6 +9204,7 @@ func (h *bufferingHandle) MarkPublished() {
 		h.stagedToCache = false
 		h.landed = true
 		h.isNew = false
+		h.recordLandedGenLocked(h.wgen)
 	}
 }
 
@@ -9279,7 +9420,7 @@ func (w *Writeback) hasLiveUnlandedCreate(path string) bool {
 	w.regMu.Unlock()
 	for _, h := range handles {
 		h.mu.Lock()
-		match := h.path == path && h.isNew && !h.landed && !h.unlinked && !h.closed
+		match := h.path == path && h.isNew && !h.landed && !h.unlinked && !h.closed && !h.conflictRejected
 		h.mu.Unlock()
 		if match {
 			return true
@@ -9443,7 +9584,7 @@ func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.R
 		hasPendingBefore := w.hasPendingLocalState(op.Path)
 		for _, cand := range candidates {
 			cand.mu.Lock()
-			eligible := cand.path == op.Path && cand.isNew && !cand.landed && !cand.unlinked && !cand.closed
+			eligible := cand.path == op.Path && cand.isNew && !cand.landed && !cand.unlinked && !cand.closed && !cand.conflictRejected
 			dirty := cand.dirty && cand.buf != nil
 			seq := cand.mutSeq
 			stagedClean := cand.stagedToCache && !dirty && hasPendingBefore
@@ -9497,8 +9638,9 @@ func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.R
 			}
 			return fs.Result{}, false, nil
 		}
-		if src.landed || !src.isNew {
-			// Landed concurrently; let the normal open path serve the committed file.
+		if src.landed || !src.isNew || src.conflictRejected {
+			// Landed concurrently (or create rejected on conflict); let the
+			// normal open path serve the committed/remote file.
 			src.mu.Unlock()
 			unlock()
 			return fs.Result{}, false, nil
@@ -9795,6 +9937,9 @@ func (w *Writeback) acknowledgeObjGenLanding(objGen uint64, rev int64, seq uint6
 			sib.isNew = false
 			if rev > sib.baseRev {
 				sib.baseRev = rev
+			}
+			if seq >= sib.mutSeq {
+				sib.recordLandedGenLocked(sib.wgen)
 			}
 		}
 		sib.mu.Unlock()
@@ -10096,7 +10241,9 @@ func (h *bufferingHandle) flushDelegatedDirtySiblings(ctx context.Context, syncB
 		sib.mu.Lock()
 		sibPath := sib.path
 		needFlush := !sib.unlinked && !sib.closed && sib.isWritableCapableLocked() &&
-			((sib.dirty && sib.buf != nil) || (syncBarrier && (sib.stagedToCache || (!sib.delegatedDirty && h.w.hasPendingLocalState(sibPath)))))
+			((sib.dirty && sib.buf != nil) ||
+				((syncBarrier || h.w.opts.Policy == PolicyCloseSync) && sib.conflictRejected) ||
+				(syncBarrier && (sib.stagedToCache || (!sib.delegatedDirty && h.w.hasPendingLocalState(sibPath)))))
 		sib.mu.Unlock()
 		if !needFlush {
 			continue
@@ -10937,6 +11084,7 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 		}
 		h.landed = true
 		h.isNew = false
+		h.recordLandedGenLocked(commitGen)
 		if committedRev > 0 {
 			if committedRev > h.baseRev {
 				h.baseRev = committedRev
@@ -11048,8 +11196,8 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 		defer cancel()
 		ctx = detached
 	}
-	w.commitMu.Lock()
-	defer w.commitMu.Unlock()
+	unlockCommit := w.commitLocks.lock(path)
+	defer unlockCommit()
 	if emptyCreate {
 		// v1 fallback order: create endpoint first; any failure (conflict
 		// against a raced create included) falls back to the conditional
@@ -11698,8 +11846,8 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		} else {
 			h.stagedContentVersion = 0
 		}
-		h.registerStagedSnapshotLocked(snapshotID)
 		stageGen := h.wgen
+		h.registerStagedSnapshotLocked(snapshotID, stageGen)
 		kind := staging.PendingOverwrite
 		if isNew {
 			kind = staging.PendingNew
@@ -12148,6 +12296,7 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 		h.mu.Unlock()
 		return nil
 	}
+	patchGen := h.wgen
 	h.mu.Unlock()
 	// Commit dispatch: a partial edit of an existing large file patches
 	// only the dirty parts (the server copies the rest from the current
@@ -12162,6 +12311,7 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 		h.buf.ClearDirty()
 		h.landed = true
 		h.isNew = false
+		h.recordLandedGenLocked(patchGen)
 		size := h.buf.Size()
 		h.mu.Unlock()
 		// only sync-durability policies arm the post-commit bypass —
@@ -12758,6 +12908,7 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	h.mu.Lock()
 	if !h.unlinked && !h.closed {
 		h.stagedCacheGen = wbGen
+		h.stagedCacheWgen = snapshot.wgen
 		if dur == stageV1Ladder {
 			h.stagedToCache = true
 		}

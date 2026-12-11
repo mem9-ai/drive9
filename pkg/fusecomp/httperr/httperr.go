@@ -27,7 +27,7 @@ const statusClientClosedRequest = 499
 
 // HTTPStatusOf maps backend HTTP failures onto kernel errnos: revision
 // conflicts are EIO, "directory not empty" ENOTEMPTY, other 409s EEXIST,
-// quota 507s EDQUOT/EFBIG, 5xx/499/cancellation retryable EAGAIN, 412
+// quota 507s EDQUOT/EFBIG, 5xx/429/499/cancellation retryable EAGAIN, 412
 // ESTALE, 413 EFBIG.
 func HTTPStatusOf(err error) gofuse.Status {
 	if err == nil {
@@ -70,7 +70,7 @@ func HTTPStatusOf(err error) gofuse.Status {
 			return gofuse.Status(syscall.ESTALE)
 		case http.StatusBadRequest:
 			return gofuse.Status(syscall.EINVAL)
-		case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, statusClientClosedRequest:
+		case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, statusClientClosedRequest:
 			return gofuse.Status(syscall.EAGAIN)
 		default:
 			return gofuse.EIO
@@ -93,7 +93,8 @@ func HTTPStatusOf(err error) gofuse.Status {
 		return gofuse.Status(syscall.ESTALE)
 	case strings.Contains(msg, "HTTP 400") || strings.Contains(lowerMsg, "invalid drive9 path"):
 		return gofuse.Status(syscall.EINVAL)
-	case strings.Contains(msg, "HTTP 499") ||
+	case strings.Contains(msg, "HTTP 429") ||
+		strings.Contains(msg, "HTTP 499") ||
 		strings.Contains(msg, "HTTP 500") ||
 		strings.Contains(msg, "HTTP 502") ||
 		strings.Contains(msg, "HTTP 503") ||

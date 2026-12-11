@@ -91,21 +91,25 @@ func (v safeLogValue) String() string {
 }
 
 // releaseTimeout is the size-proportional upload budget for close-path
-// commits (60s floor, 15min ceiling at 5MB/s).
+// commits (60s base overhead + 1 MiB/s transfer budget, capped at 15min).
+// Including base overhead on top of a conservative per-stream bandwidth floor
+// prevents concurrent large uploads (e.g. multiple ~200 MiB files sharing
+// ~5-6 MiB/s egress) from hitting the 60s floor and aborting.
 func releaseTimeout(size int64) time.Duration {
 	const (
 		minTimeout = 60 * time.Second
 		maxTimeout = 15 * time.Minute
-		bandwidth  = 5 << 20 // 5 MB/s
+		bandwidth  = 1 << 20 // 1 MiB/s per-stream conservative floor
 	)
-	t := time.Duration(size/bandwidth) * time.Second
-	if t < minTimeout {
-		t = minTimeout
+	if size <= 0 {
+		return minTimeout
 	}
-	if t > maxTimeout {
-		t = maxTimeout
+	maxTransferSecs := int64((maxTimeout - minTimeout) / time.Second)
+	transferSecs := size / bandwidth
+	if transferSecs >= maxTransferSecs {
+		return maxTimeout
 	}
-	return t
+	return minTimeout + time.Duration(transferSecs)*time.Second
 }
 
 func remoteChmodMode(mode uint32) uint32 {

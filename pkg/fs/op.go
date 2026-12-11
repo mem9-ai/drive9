@@ -430,14 +430,21 @@ const (
 func (f OpenFlags) Uint32() uint32 { return uint32(f) }
 
 // StatusError carries an already-decided kernel status as an error, for
-// producers that know the errno before the facade translates.
+// producers that know the errno before the facade translates. Err optionally
+// retains the underlying cause so callers can still inspect typed sentinels
+// (such as client.ErrConflict) via errors.Is/errors.As while StatusOf honors
+// the mapped kernel Status first.
 type StatusError struct {
 	Path   string        // optional path, included in the error text when set
 	Status gofuse.Status // the kernel status
+	Err    error         // optional underlying cause
 }
 
 // StatusErrorOf wraps a kernel status as an error.
 func StatusErrorOf(st gofuse.Status) error { return &StatusError{Status: st} }
+
+// Unwrap returns the optional underlying cause error.
+func (e *StatusError) Unwrap() error { return e.Err }
 
 // Error implements error.
 func (e *StatusError) Error() string {
