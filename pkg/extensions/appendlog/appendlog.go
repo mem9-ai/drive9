@@ -98,6 +98,9 @@ type AppendLog struct {
 	facadeDeferred sync.Map
 	// committed remembers the last landed generation per path.
 	committed sync.Map
+	// waitNamespace optionally waits for pending exclusive async namespace
+	// mutations overlapping path before probing remote state on OpCreate.
+	waitNamespace func(ctx context.Context, path string) error
 	// incarnation mints a fresh file identity for every NEW handle claim
 	// (dedup must never bridge a deleted file and its recreation).
 	incarnation atomic.Uint64
@@ -131,6 +134,15 @@ func New(opts Options) (*AppendLog, error) {
 		tempDir:    opts.TempDir,
 		syncPolicy: opts.SyncPolicy,
 	}, nil
+}
+
+// SetNamespaceWaiter wires a callback invoked before probing remote state on
+// OpCreate so overlapping exclusive async namespace mutations settle first.
+func (a *AppendLog) SetNamespaceWaiter(fn func(ctx context.Context, path string) error) {
+	if a == nil {
+		return
+	}
+	a.waitNamespace = fn
 }
 
 // Do claims creates on matching paths (wrapping the chain's handle),
@@ -198,6 +210,11 @@ func (a *AppendLog) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result,
 				return fs.Result{}, err
 			}
 			tombstoned = true
+		}
+		if a.waitNamespace != nil {
+			if err := a.waitNamespace(ctx, op.Path); err != nil {
+				return fs.Result{}, mapErr(err)
+			}
 		}
 		// Resolve the authoritative baseline before claiming: isNew means
 		// the file does not exist yet, not just O_CREAT.
@@ -1162,6 +1179,11 @@ func (a *AppendLog) handleFor(path string) *Handle {
 // returns handled=false for single-layout files so the generic setattr
 // path takes over; only the surviving prefix is fetched.
 func (a *AppendLog) truncatePath(ctx context.Context, path string, size int64) (bool, error) {
+	if a.waitNamespace != nil {
+		if err := a.waitNamespace(ctx, path); err != nil {
+			return true, err
+		}
+	}
 	rp := a.remotePath(path)
 	st, err := a.cl.StatCtx(ctx, rp)
 	if err != nil {

@@ -371,8 +371,10 @@ func buildViewRuntime(
 		}
 	}
 
+	var appendExt *appendlog.AppendLog
 	if wantExt["appendlog"] && len(localCfg.AppendLogPatterns) > 0 && binding.LayerID == "" {
-		appendExt, aerr := appendlog.New(appendlog.Options{
+		var aerr error
+		appendExt, aerr = appendlog.New(appendlog.Options{
 			Patterns:   localCfg.AppendLogPatterns,
 			Client:     cl,
 			RemoteRoot: remoteRoot,
@@ -445,6 +447,13 @@ func buildViewRuntime(
 		wb.SetPendingSeeder(readCache.SeedPending)
 		wb.SetBaseReader(func(path string) ([]byte, bool) { return readCache.ReadCached(path, 0) })
 	}
+	if extentPlane != nil && wb != nil {
+		extentPlane.SetNamespaceWaiter(wb.WaitAsyncNamespacePath)
+		extentPlane.SetTombstoneClearer(wb.ClearAsyncNamespaceTombstone)
+	}
+	if appendExt != nil && wb != nil {
+		appendExt.SetNamespaceWaiter(wb.WaitAsyncNamespacePath)
+	}
 	if extentPlane != nil && classicCacheEnabled {
 		if coreExt != nil {
 			coreExt.SetStatObserver(extentPlane.ClassicEpoch, extentPlane.ObserveRemoteStat)
@@ -454,7 +463,6 @@ func buildViewRuntime(
 		}
 		if wb != nil {
 			wb.SetClassicLandedObserver(extentPlane.ClassicEpoch, extentPlane.MarkClassicLandedAt)
-			extentPlane.SetNamespaceWaiter(wb.WaitAsyncNamespacePath)
 			if localCfg.Exclusive {
 				extentPlane.SetPendingClassicChecker(wb.HasPendingClassicImage)
 			}

@@ -1,0 +1,178 @@
+package extent
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fs"
+)
+
+// TestExtentUnlinkRecreateWaitsNamespaceAndClearsTombstone verifies the exact
+// SQLite rollback-journal sequence under --profile coding-agent --exclusive:
+// after an async Unlink enqueues a remote DELETE and arms a writeback
+// tombstone, an immediate extent OpCreate must wait for that DELETE to finish
+// before calling StatLocal (so it does not open the doomed pre-unlink extent
+// object) and must clear writeback's tombstone once the fresh extent file is
+// created.
+func TestExtentUnlinkRecreateWaitsNamespaceAndClearsTombstone(t *testing.T) {
+	f := newFakeV2(t)
+	eng := NewEngine(EngineConfig{
+		Client:     client.New(f.URL, ""),
+		RemoteRoot: "/",
+		CacheDir:   engineCacheDir(t),
+	})
+	bus := fs.NewEventBus()
+	h := New(Options{
+		Engine:    eng,
+		Threshold: 1,
+		Patterns:  []string{"*.db-journal"},
+		Events:    bus,
+		Exclusive: true,
+	})
+	t.Cleanup(func() {
+		h.mu.Lock()
+		var open []*engineHandle
+		for _, list := range h.handles {
+			open = append(open, list...)
+		}
+		h.mu.Unlock()
+		for _, eh := range open {
+			_ = eh.Release(context.Background())
+		}
+		_ = h.Stop(context.Background())
+	})
+
+	// Seed an existing remote extent journal file (8192 bytes) representing txn 0.
+	oldBody := string(make([]byte, 8192))
+	f.seedExtent(t, "/test.db-journal", oldBody)
+
+	// Simulate writeback's asyncNamespaceQueue: an in-flight async DELETE on
+	// /test.db-journal plus an armed tombstone that causes lower-layer GetAttr
+	// to return ENOENT until cleared.
+	deleteStarted := make(chan struct{})
+	allowDelete := make(chan struct{})
+	deleteDone := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseDelete := func() { releaseOnce.Do(func() { close(allowDelete) }) }
+	t.Cleanup(releaseDelete)
+
+	var tombstoned atomic.Bool
+	tombstoned.Store(true)
+	var waitCalls atomic.Int32
+	var clearCalls atomic.Int32
+
+	go func() {
+		close(deleteStarted)
+		<-allowDelete
+		f.mu.Lock()
+		delete(f.extent, "/test.db-journal")
+		delete(f.ids, "/test.db-journal")
+		f.mu.Unlock()
+		close(deleteDone)
+	}()
+	<-deleteStarted
+
+	h.SetNamespaceWaiter(func(ctx context.Context, path string) error {
+		if path != "/test.db-journal" {
+			return nil
+		}
+		waitCalls.Add(1)
+		select {
+		case <-deleteDone:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	h.SetTombstoneClearer(func(path string) {
+		if path == "/test.db-journal" {
+			clearCalls.Add(1)
+			tombstoned.Store(false)
+		}
+	})
+
+	// Start OpCreate for txn 1 while the async DELETE is still in flight.
+	ctx := context.Background()
+	type createOutcome struct {
+		res fs.Result
+		err error
+	}
+	createDone := make(chan createOutcome, 1)
+	go func() {
+		res, err := h.Do(ctx, &fs.Op{
+			Kind:    fs.OpCreate,
+			Path:    "/test.db-journal",
+			Flags:   uint32(syscall.O_CREAT | syscall.O_RDWR),
+			Mode:    0o644,
+			HasMode: true,
+		}, func(context.Context, *fs.Op) (fs.Result, error) {
+			t.Errorf("unexpected fallthrough to next on *.db-journal extent create")
+			return fs.Result{}, nil
+		})
+		createDone <- createOutcome{res: res, err: err}
+	}()
+
+	// OpCreate must stay blocked until the async DELETE finishes rather than
+	// opening the pre-unlink 8192-byte extent file.
+	select {
+	case out := <-createDone:
+		t.Fatalf("OpCreate returned before pending async DELETE finished: attr=%+v err=%v", out.res.Attr, out.err)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	releaseDelete()
+	out := <-createDone
+	if out.err != nil {
+		t.Fatalf("OpCreate after DELETE: %v", out.err)
+	}
+	if out.res.Handle == nil {
+		t.Fatal("OpCreate returned nil handle")
+	}
+	if out.res.Attr == nil || out.res.Attr.Size != 0 {
+		t.Errorf("fresh OpCreate attr = %+v, want Size=0 (not stale pre-unlink 8192)", out.res.Attr)
+	}
+	if waitCalls.Load() == 0 {
+		t.Errorf("expected waitNamespace to be called for /test.db-journal")
+	}
+	if clearCalls.Load() == 0 || tombstoned.Load() {
+		t.Errorf("expected tombstone to be cleared after fresh create (clearCalls=%d, tombstoned=%v)", clearCalls.Load(), tombstoned.Load())
+	}
+
+	// Write 4096 bytes and Sync (commits the fresh extent file to fakeV2).
+	newBody := make([]byte, 4096)
+	for i := range newBody {
+		newBody[i] = byte('A' + (i % 26))
+	}
+	if err := out.res.Handle.Write(ctx, 0, newBody); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := out.res.Handle.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	// Post-commit OpGetAttr falls through to lower layer; because tombstone was
+	// cleared, it must NOT hit ENOENT.
+	getRes, err := h.Do(ctx, &fs.Op{
+		Kind: fs.OpGetAttr,
+		Path: "/test.db-journal",
+	}, func(context.Context, *fs.Op) (fs.Result, error) {
+		if tombstoned.Load() {
+			return fs.Result{}, fs.ErrNotFound
+		}
+		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: 0o644, Size: int64(len(newBody))}}, nil
+	})
+	if err != nil {
+		t.Fatalf("OpGetAttr after Sync: %v", err)
+	}
+	if getRes.Attr == nil || getRes.Attr.Size != int64(len(newBody)) {
+		t.Errorf("OpGetAttr attr = %+v, want Size=%d", getRes.Attr, len(newBody))
+	}
+	if err := out.res.Handle.Release(ctx); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+}

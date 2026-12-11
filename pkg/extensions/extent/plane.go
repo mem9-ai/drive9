@@ -66,9 +66,13 @@ type Handler struct {
 	patterns []pathfilter.Pattern
 
 	// waitNamespace optionally waits for pending exclusive async namespace
-	// mutations (such as an unlanded parent Mkdir) before creating a new
-	// extent file on the engine.
+	// mutations overlapping path (such as an unlanded delete or parent mkdir)
+	// before probing or creating an extent file against the remote server.
 	waitNamespace func(ctx context.Context, path string) error
+	// clearTombstone optionally drops writeback's exclusive async-delete
+	// tombstone after the extent plane creates a fresh object at path above
+	// writeback.
+	clearTombstone func(path string)
 	// hasPendingClassic optionally reports whether writeback currently holds
 	// an unlanded classic staged image for path (exclusive mode only).
 	hasPendingClassic func(path string) bool
@@ -391,6 +395,11 @@ func (h *Handler) OpenExisting(ctx context.Context, path string, flags uint32, e
 	if h == nil || h.opts.Engine == nil {
 		return nil, false, nil
 	}
+	if h.waitNamespace != nil {
+		if err := h.waitNamespace(ctx, path); err != nil {
+			return nil, false, err
+		}
+	}
 	st, err := h.opts.Engine.Bridge.StatLocal(ctx, path)
 	if err != nil {
 		if client.IsNotFound(err) {
@@ -470,8 +479,29 @@ func (h *Handler) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, e
 		_, open := h.handles[op.Path]
 		h.mu.Unlock()
 		if !open {
-			unlock()
-			break
+			if op.Kind != fs.OpUnlink {
+				unlock()
+				return next(ctx, op)
+			}
+			// Keep the per-path extent lock held across the chain unlink and
+			// post-unlink bridge cleanup so a concurrent create/claim on the
+			// same path cannot establish a replacement mapping before
+			// ForgetPath runs (same lock order as tryRenameOverOpen).
+			defer unlock()
+			res, err := next(ctx, op)
+			if err == nil {
+				h.classic.forget(op.Path)
+				if h.opts.Engine != nil && h.opts.Engine.Bridge != nil {
+					h.opts.Engine.Bridge.ForgetPath(op.Path)
+				}
+			}
+			return res, err
+		}
+		if h.waitNamespace != nil {
+			if err := h.waitNamespace(ctx, op.Path); err != nil {
+				unlock()
+				return fs.Result{}, err
+			}
 		}
 		sentinel, err := h.opts.Engine.Bridge.KeepDeletedOpen(op.Path)
 		if err != nil {
@@ -836,6 +866,11 @@ func attrFromClassicStat(st *client.StatResult) fs.Attr {
 // the bridge or remotely with extent layout. Caller holds h.lockPaths(op.Path).
 func (h *Handler) tryClaimExistingLocked(ctx context.Context, op *fs.Op, skipRemoteStat bool) (fs.Result, bool, bool, *fs.Op, error) {
 	if !skipRemoteStat {
+		if h.waitNamespace != nil {
+			if err := h.waitNamespace(ctx, op.Path); err != nil {
+				return fs.Result{}, true, false, nil, err
+			}
+		}
 		obsEpoch := h.classic.currentEpoch()
 		st, err := h.opts.Engine.Bridge.StatLocal(ctx, op.Path)
 		if err == nil {
@@ -941,13 +976,23 @@ func (h *Handler) tryClaimExistingLocked(ctx context.Context, op *fs.Op, skipRem
 	return fs.Result{}, false, false, nil, nil
 }
 
-// SetNamespaceWaiter wires a callback invoked before creating a new extent
-// file so unlanded exclusive async parent directories are flushed first.
+// SetNamespaceWaiter wires a callback invoked before probing or creating an
+// extent file so overlapping exclusive async namespace mutations (parent
+// mkdirs, pending deletes/rmdirs) settle first.
 func (h *Handler) SetNamespaceWaiter(fn func(ctx context.Context, path string) error) {
 	if h == nil {
 		return
 	}
 	h.waitNamespace = fn
+}
+
+// SetTombstoneClearer wires a callback invoked after creating a fresh extent
+// file so any prior exclusive async-delete tombstone in writeback is cleared.
+func (h *Handler) SetTombstoneClearer(fn func(path string)) {
+	if h == nil {
+		return
+	}
+	h.clearTombstone = fn
 }
 
 // SetPendingClassicChecker wires a predicate reporting whether the classic
@@ -967,7 +1012,7 @@ func (h *Handler) SetPendingClassicChecker(fn func(path string) bool) {
 func (h *Handler) createOnEngine(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	parent, name := SplitParent(op.Path)
 	if h.waitNamespace != nil {
-		if err := h.waitNamespace(ctx, parent); err != nil {
+		if err := h.waitNamespace(ctx, op.Path); err != nil {
 			return fs.Result{}, err
 		}
 	}
@@ -993,6 +1038,9 @@ func (h *Handler) createOnEngine(ctx context.Context, op *fs.Op) (fs.Result, err
 	// establish an attributable identity before writing any occupant.
 	h.opts.Engine.Bridge.MarkFreshCreate(meta.Ino(ino))
 	handle := h.register(op.Path, ino, fh, op.Caller)
+	if h.clearTombstone != nil {
+		h.clearTombstone(op.Path)
+	}
 	return fs.Result{Handle: handle, Attr: &fs.Attr{Kind: fs.KindFile, Mode: mode, Nlink: 1}}, nil
 }
 
@@ -1218,6 +1266,14 @@ func (h *Handler) tryRenameOverOpen(ctx context.Context, op *fs.Op, next fs.Next
 		// lock before the chain runs.)
 		res, nerr := next(ctx, op)
 		return res, nerr, true
+	}
+	if h.waitNamespace != nil {
+		if err := h.waitNamespace(ctx, op.Path); err != nil {
+			return fs.Result{}, err, true
+		}
+		if err := h.waitNamespace(ctx, op.Path2); err != nil {
+			return fs.Result{}, err, true
+		}
 	}
 	br := h.opts.Engine.Bridge
 	// The source's identity, to recognize a rename that committed without
