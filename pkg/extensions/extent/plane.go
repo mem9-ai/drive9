@@ -479,14 +479,19 @@ func (h *Handler) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, e
 		_, open := h.handles[op.Path]
 		h.mu.Unlock()
 		if !open {
-			unlock()
+			if op.Kind != fs.OpUnlink {
+				unlock()
+				return next(ctx, op)
+			}
+			// Keep the per-path extent lock held across the chain unlink and
+			// post-unlink bridge cleanup so a concurrent create/claim on the
+			// same path cannot establish a replacement mapping before
+			// ForgetPath runs (same lock order as tryRenameOverOpen).
+			defer unlock()
 			res, err := next(ctx, op)
-			if err == nil && op.Kind == fs.OpUnlink {
+			if err == nil {
 				h.classic.forget(op.Path)
-				h.mu.Lock()
-				_, reopened := h.handles[op.Path]
-				h.mu.Unlock()
-				if !reopened && h.opts.Engine != nil && h.opts.Engine.Bridge != nil {
+				if h.opts.Engine != nil && h.opts.Engine.Bridge != nil {
 					h.opts.Engine.Bridge.ForgetPath(op.Path)
 				}
 			}
