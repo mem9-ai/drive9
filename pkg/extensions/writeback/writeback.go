@@ -622,9 +622,13 @@ type bufferingHandle struct {
 	// releaseMigrated waits for active engine flushes before e.Release(ctx);
 	// migratedFlushIdle closes when migratedFlushing drops to zero, and
 	// migratedReleaseDone closes once releaseMigrated finishes e.Release(ctx).
+	// releaseDone plays the same role for classic Release so pathname-directed
+	// SetAttr callers can wait with ctx cancellation instead of blocking on
+	// flushMu.
 	migratedFlushing    int
 	migratedFlushIdle   chan struct{}
 	migratedReleaseDone chan struct{}
+	releaseDone         chan struct{}
 	// flushMu serializes classic Flush against Release's full commit/submit
 	// phase and DrainFlush's cache-staging inspection across internal handle
 	// lookups (O_RDONLY open, Link, Rename, Drain) that do not hold the kernel
@@ -4156,65 +4160,67 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					}
 				}
 			}
-			if h != nil {
+			for h != nil {
 				h.mu.Lock()
-				if h.closed {
+				if h.closed || (h.releasing && op.Handle == nil) {
+					done := h.releaseDoneLocked()
 					h.mu.Unlock()
-					h = nil
-				} else if h.releasing && op.Handle == nil {
-					migrated := h.extent != nil
-					migratedDone := h.migratedReleaseDone
-					h.mu.Unlock()
-					if err := h.waitReleaseFinished(ctx, migrated, migratedDone); err != nil {
-						return fs.Result{}, err
-					}
-					h = nil
-				} else {
-					migrated := h.extent != nil
-					h.modeSeq++
-					mySeq := h.modeSeq
-					var size int64
-					var anonymous bool
-					if !migrated {
-						h.pendingMode = op.Mode & 0o7777
-						h.hasPendingMode = true
-						size = h.baseSize
-						if h.buf != nil {
-							size = h.buf.Size()
-						}
-						anonymous = h.unlinked
-					}
-					h.mu.Unlock()
-					if migrated {
-						if err := h.applyExplicitMigratedMode(ctx, op.Mode&0o7777, mySeq); err != nil {
+					if op.Handle == nil {
+						if err := waitReleaseDone(ctx, done); err != nil {
 							return fs.Result{}, err
 						}
-						sz := h.sizeForAttr()
-						w.invalidate(op.Path, sz)
-						return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: sz}}, nil
-					}
-					// v1 setPendingMetadataMode: journal the mode onto the staged
-					// ledger meta too — the queue entry snapshotted its mode at
-					// enqueue, and a chmod newer than that snapshot (killpriv on
-					// an open handle) must win the post-landing application
-					// (chmod/12: 0777 vs the create-mode 04777).
-					if w.opts.Staging != nil && !anonymous {
-						_ = w.opts.Staging.Pending.UpdateMode(op.Path, op.Mode&0o7777)
-					}
-					if w.wbCache != nil && !anonymous {
-						var rel func()
-						if w.uploader != nil {
-							rel = w.uploader.acquirePath(op.Path)
-						}
-						if _, ok := w.wbCache.GetMeta(op.Path); ok {
-							_ = w.wbCache.UpdateMode(op.Path, op.Mode&0o7777)
-						}
-						if rel != nil {
-							rel()
+						if nextH := w.handleFor(op.Path); nextH != h {
+							h = nextH
+							continue
 						}
 					}
-					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, nil
+					h = nil
+					break
 				}
+				migrated := h.extent != nil
+				h.modeSeq++
+				mySeq := h.modeSeq
+				var size int64
+				var anonymous bool
+				if !migrated {
+					h.pendingMode = op.Mode & 0o7777
+					h.hasPendingMode = true
+					size = h.baseSize
+					if h.buf != nil {
+						size = h.buf.Size()
+					}
+					anonymous = h.unlinked
+				}
+				h.mu.Unlock()
+				if migrated {
+					if err := h.applyExplicitMigratedMode(ctx, op.Mode&0o7777, mySeq); err != nil {
+						return fs.Result{}, err
+					}
+					sz := h.sizeForAttr()
+					w.invalidate(op.Path, sz)
+					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: sz}}, nil
+				}
+				// v1 setPendingMetadataMode: journal the mode onto the staged
+				// ledger meta too — the queue entry snapshotted its mode at
+				// enqueue, and a chmod newer than that snapshot (killpriv on
+				// an open handle) must win the post-landing application
+				// (chmod/12: 0777 vs the create-mode 04777).
+				if w.opts.Staging != nil && !anonymous {
+					_ = w.opts.Staging.Pending.UpdateMode(op.Path, op.Mode&0o7777)
+				}
+				if w.wbCache != nil && !anonymous {
+					var rel func()
+					if w.uploader != nil {
+						rel = w.uploader.acquirePath(op.Path)
+					}
+					if _, ok := w.wbCache.GetMeta(op.Path); ok {
+						_ = w.wbCache.UpdateMode(op.Path, op.Mode&0o7777)
+					}
+					if rel != nil {
+						rel()
+					}
+				}
+				return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, nil
 			}
 			// v1 Setattr: a chmod on a queued path first waits for its own
 			// commit to land — the queue entry snapshotted its mode at
@@ -4307,30 +4313,40 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					}
 				}
 			}
-			if h != nil {
+			for h != nil {
 				h.mu.Lock()
 				closed := h.closed
 				releasing := h.releasing
 				migrated := h.extent != nil
-				migratedDone := h.migratedReleaseDone
+				done := h.releaseDoneLocked()
 				unlinked := h.unlinked
 				mode, hasMode := h.pendingMode, h.hasPendingMode
 				h.mu.Unlock()
-				if !namedHandle && closed {
-					h = nil
-				} else if !namedHandle && releasing {
-					if err := h.waitReleaseFinished(ctx, migrated, migratedDone); err != nil {
+				if !namedHandle && (closed || releasing) {
+					if err := waitReleaseDone(ctx, done); err != nil {
 						return fs.Result{}, err
 					}
+					// Release's untrackAndLast promotes any surviving writable
+					// sibling into w.live before closing done; recheck so we
+					// never bypass admitFtruncate while another live writer
+					// still holds the path.
+					if nextH := w.handleFor(op.Path); nextH != h {
+						h = nextH
+						continue
+					}
 					h = nil
-				} else if unlinked && namedHandle {
+					break
+				}
+				if unlinked && namedHandle {
 					// The named handle is anonymous (its name was
 					// unlinked): truncate only this descriptor's buffer —
 					// the recycled path belongs to another object now.
 					if err := h.truncateLocal(ctx, op.Size); err == nil {
 						return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: modeOr644(mode, hasMode), Size: op.Size}}, nil
 					}
-				} else if migrated && !unlinked {
+					break
+				}
+				if migrated && !unlinked {
 					// A migrated handle's data plane lives on the extent
 					// handler; delegate when available instead of leaking
 					// EAGAIN to a caller that raced the promotion handoff.
@@ -4338,7 +4354,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						return eh.Do(ctx, op, next)
 					}
 					return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EAGAIN))
-				} else if !unlinked {
+				}
+				if !unlinked {
 					// #984 fd-truncate admission: refuse while an
 					// independently dirty sibling holds the inode (two
 					// uncommitted branches cannot merge), then truncate the
@@ -4369,6 +4386,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						return fs.Result{}, aerr
 					}
 				}
+				break
 			}
 			// A clean-path truncate must not race the path's (or any hardlink
 			// alias's) pending landings: a queued commit or a staged .dat/.meta
@@ -6605,26 +6623,28 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 	return h.commitLocked(ctx)
 }
 
-// waitReleaseFinished waits for an in-flight Release to finish staging/closing
-// this handle so pathname-directed metadata mutations can fall through to the
-// settled staging/remote path instead of racing buffer discard.
-func (h *bufferingHandle) waitReleaseFinished(ctx context.Context, migrated bool, migratedDone <-chan struct{}) error {
-	if migrated {
-		if migratedDone != nil {
-			select {
-			case <-migratedDone:
-			case <-ctx.Done():
-				return fs.StatusErrorOf(gofuse.Status(syscall.EINTR))
-			}
-		}
+// releaseDoneLocked returns the channel closed when an in-flight Release
+// completes its final untrack and close handoff. Caller must hold h.mu.
+func (h *bufferingHandle) releaseDoneLocked() <-chan struct{} {
+	if h.extent != nil {
+		return h.migratedReleaseDone
+	}
+	return h.releaseDone
+}
+
+// waitReleaseDone waits for an in-flight Release completion channel while
+// honoring ctx cancellation so metadata calls do not wedge behind detached
+// release uploads.
+func waitReleaseDone(ctx context.Context, done <-chan struct{}) error {
+	if done == nil {
 		return nil
 	}
-	h.flushMu.Lock()
-	h.mu.Lock()
-	_ = h.closed
-	h.mu.Unlock()
-	h.flushMu.Unlock()
-	return nil
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fs.StatusErrorOf(gofuse.Status(syscall.EINTR))
+	}
 }
 
 // Release implements fs.Handle.
@@ -6661,6 +6681,10 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 		h.mu.Lock()
 		h.closed = true
 		h.wakeStageNameWaitersLocked()
+		if h.releaseDone != nil {
+			close(h.releaseDone)
+			h.releaseDone = nil
+		}
 		h.mu.Unlock()
 		flushUnlocked = true
 		h.flushMu.Unlock()
@@ -6678,6 +6702,9 @@ func (h *bufferingHandle) Release(ctx context.Context) (boundaryErr error) {
 		return h.releaseMigrated(ctx, e)
 	}
 	h.releasing = true
+	if h.releaseDone == nil {
+		h.releaseDone = make(chan struct{})
+	}
 	h.mu.Unlock()
 	// The lazy ledger view's pinned shadow generation is dropped ONLY after
 	// every return path below has finished with the buffer — the close-time
@@ -7352,13 +7379,16 @@ func (w *Writeback) pendingListAttr(p string) (size int64, mode uint32, hasMode,
 			mode, hasMode = 0o644, true
 		}
 	}
+	handledByLive := false
 	if h := w.handleFor(p); h != nil {
 		h.mu.Lock()
 		// Only genuinely pending live state may answer: a closed handle has
-		// already handed off its state, and a successful Sync leaves a clean
-		// buffer allocated whose stale size must not overwrite a fresher
-		// remote listing.
+		// already handed off its state, an unlinked handle belongs to an
+		// anonymous prior object (allowing the inode-alias fallback below),
+		// and a successful Sync leaves a clean buffer allocated whose stale
+		// size must not overwrite a fresher remote listing.
 		if !h.closed && !h.unlinked {
+			handledByLive = true
 			if h.buf != nil && h.dirty {
 				size = h.buf.Size()
 			}
@@ -7369,7 +7399,8 @@ func (w *Writeback) pendingListAttr(p string) (size int64, mode uint32, hasMode,
 			}
 		}
 		h.mu.Unlock()
-	} else if w.inodes != nil {
+	}
+	if !handledByLive && w.inodes != nil {
 		// #984 alias projection: the live writer may sit on a hardlink
 		// alias pathname — the truncating fd's new size is the entry's
 		// newest truth here too (v1 readdir's dirtyHandleSize over the

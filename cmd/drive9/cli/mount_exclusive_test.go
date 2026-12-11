@@ -28,8 +28,11 @@ func TestMountCmdExclusiveDefaultsAndOverrides(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("default MountCmd: %v", err)
 	}
-	if got == nil || got.Exclusive || got.ReadDirPrefetch || got.WriteBackBatchWindow != 0 {
-		t.Fatalf("default opts = %+v, want Exclusive=false ReadDirPrefetch=false WriteBackBatchWindow=0", got)
+	if got == nil {
+		t.Fatal("default opts = nil")
+	}
+	if got.Exclusive || got.ReadDirPrefetch || got.WriteBackBatchWindow != 0 {
+		t.Errorf("default opts = %+v, want Exclusive=false ReadDirPrefetch=false WriteBackBatchWindow=0", got)
 	}
 
 	// --exclusive defaults readdir-prefetch on with higher bounds and a 50ms writeback batch window.
@@ -44,8 +47,11 @@ func TestMountCmdExclusiveDefaultsAndOverrides(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("--exclusive MountCmd: %v", err)
 	}
-	if got == nil || !got.Exclusive || !got.ReadDirPrefetch || got.PrefetchMaxFiles != 128 || got.PrefetchMaxBytes != 4<<20 || got.WriteBackBatchWindow != 50*time.Millisecond {
-		t.Fatalf("--exclusive opts: Exclusive=%v ReadDirPrefetch=%v MaxFiles=%d MaxBytes=%d BatchWindow=%v",
+	if got == nil {
+		t.Fatal("--exclusive opts = nil")
+	}
+	if !got.Exclusive || !got.ReadDirPrefetch || got.PrefetchMaxFiles != 128 || got.PrefetchMaxBytes != 4<<20 || got.WriteBackBatchWindow != 50*time.Millisecond {
+		t.Errorf("--exclusive opts: Exclusive=%v ReadDirPrefetch=%v MaxFiles=%d MaxBytes=%d BatchWindow=%v",
 			got.Exclusive, got.ReadDirPrefetch, got.PrefetchMaxFiles, got.PrefetchMaxBytes, got.WriteBackBatchWindow)
 	}
 
@@ -64,8 +70,11 @@ func TestMountCmdExclusiveDefaultsAndOverrides(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("--exclusive override MountCmd: %v", err)
 	}
-	if got == nil || !got.Exclusive || got.ReadDirPrefetch || got.PrefetchMaxFiles != 16 || got.WriteBackBatchWindow != 0 {
-		t.Fatalf("--exclusive override opts: Exclusive=%v ReadDirPrefetch=%v MaxFiles=%d BatchWindow=%v",
+	if got == nil {
+		t.Fatal("--exclusive override opts = nil")
+	}
+	if !got.Exclusive || got.ReadDirPrefetch || got.PrefetchMaxFiles != 16 || got.WriteBackBatchWindow != 0 {
+		t.Errorf("--exclusive override opts: Exclusive=%v ReadDirPrefetch=%v MaxFiles=%d BatchWindow=%v",
 			got.Exclusive, got.ReadDirPrefetch, got.PrefetchMaxFiles, got.WriteBackBatchWindow)
 	}
 
@@ -82,8 +91,11 @@ func TestMountCmdExclusiveDefaultsAndOverrides(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("--exclusive --durability write-sync MountCmd: %v", err)
 	}
-	if got == nil || !got.Exclusive || got.WriteBackBatchWindow != 0 {
-		t.Fatalf("--exclusive write-sync opts: Exclusive=%v BatchWindow=%v, want 0", got.Exclusive, got.WriteBackBatchWindow)
+	if got == nil {
+		t.Fatal("--exclusive write-sync opts = nil")
+	}
+	if !got.Exclusive || got.WriteBackBatchWindow != 0 {
+		t.Errorf("--exclusive write-sync opts: Exclusive=%v BatchWindow=%v, want 0", got.Exclusive, got.WriteBackBatchWindow)
 	}
 
 	// Explicit --read-cache-ttl=0 with --exclusive preserves negative no-expiry sentinel.
@@ -99,8 +111,11 @@ func TestMountCmdExclusiveDefaultsAndOverrides(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("--exclusive --read-cache-ttl=0 MountCmd: %v", err)
 	}
-	if got == nil || !got.Exclusive || got.ReadCacheTTL >= 0 {
-		t.Fatalf("--exclusive --read-cache-ttl=0 opts: Exclusive=%v ReadCacheTTL=%v, want negative no-expiry sentinel",
+	if got == nil {
+		t.Fatal("--exclusive --read-cache-ttl=0 opts = nil")
+	}
+	if !got.Exclusive || got.ReadCacheTTL >= 0 {
+		t.Errorf("--exclusive --read-cache-ttl=0 opts: Exclusive=%v ReadCacheTTL=%v, want negative no-expiry sentinel",
 			got.Exclusive, got.ReadCacheTTL)
 	}
 }

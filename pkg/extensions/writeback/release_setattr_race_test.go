@@ -284,3 +284,115 @@ func TestConcurrentReleaseAndPathnameChmodPreservesModeAndSize(t *testing.T) {
 		}
 	}
 }
+
+func TestPathnameTruncateRechecksLiveDirtySiblingAfterReleaseWait(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/sib.txt", []byte("seed"))
+	ts := httptest.NewServer(http.HandlerFunc(b.ServeHTTP))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	_, ch := newExclusiveAppendTestChain(t, cl, PolicyWriteBack)
+	ctx := context.Background()
+
+	// Handle A opens and writes 6 unflushed bytes.
+	resA, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/sib.txt", Flags: uint32(syscall.O_RDWR)})
+	if err != nil {
+		t.Fatalf("open A: %v", err)
+	}
+	if err := resA.Handle.Write(ctx, 0, []byte("abcdef")); err != nil {
+		t.Fatalf("write A: %v", err)
+	}
+	// Handle B opens cleanly afterward and now owns w.live["/sib.txt"].
+	resB, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/sib.txt", Flags: uint32(syscall.O_RDWR)})
+	if err != nil {
+		t.Fatalf("open B: %v", err)
+	}
+
+	// Simulate B mid-Release while pathname truncate(2) runs: waitReleaseDone
+	// must wait for B's untrackAndLast to promote A and then run admitFtruncate
+	// against A rather than falling through to a remote truncate.
+	bhB := writebackHandleOf(resB.Handle)
+	if bhB == nil {
+		t.Fatal("expected *bufferingHandle for B")
+	}
+	bhB.mu.Lock()
+	bhB.releasing = true
+	bhB.releaseDone = make(chan struct{})
+	bhB.mu.Unlock()
+
+	truncDone := make(chan error, 1)
+	go func() {
+		_, terr := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/sib.txt", Size: 2})
+		truncDone <- terr
+	}()
+
+	// Release B asynchronously: once untrackAndLast promotes A and closes
+	// releaseDone, truncate must complete against A.
+	time.Sleep(20 * time.Millisecond)
+	if err := resB.Handle.Release(ctx); err != nil {
+		t.Fatalf("release B: %v", err)
+	}
+	if err := <-truncDone; err != nil {
+		t.Fatalf("pathname truncate(2): %v", err)
+	}
+
+	buf := make([]byte, 8)
+	n, err := resA.Handle.Read(ctx, 0, buf)
+	if err != nil {
+		t.Fatalf("read A after truncate: %v", err)
+	}
+	if got := string(buf[:n]); got != "ab" {
+		t.Errorf("live sibling A read = %q, want %q", got, "ab")
+	}
+	if err := resA.Handle.Release(ctx); err != nil {
+		t.Fatalf("release A: %v", err)
+	}
+}
+
+func TestPathnameChmodWaitReleaseRespectsContextCancel(t *testing.T) {
+	b := testbackend.NewBackend()
+	ts := httptest.NewServer(http.HandlerFunc(b.ServeHTTP))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	wb, ch := newExclusiveAppendTestChain(t, cl, PolicyWriteBack)
+	ctx := context.Background()
+
+	res, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:    fs.OpCreate,
+		Path:    "/cancel.txt",
+		Flags:   uint32(syscall.O_CREAT | syscall.O_EXCL | syscall.O_WRONLY),
+		Mode:    0o644,
+		HasMode: true,
+	})
+	if err != nil {
+		t.Fatalf("OpCreate: %v", err)
+	}
+	bh := writebackHandleOf(res.Handle)
+	if bh == nil {
+		t.Fatal("expected *bufferingHandle")
+	}
+	done := make(chan struct{})
+	bh.mu.Lock()
+	bh.releasing = true
+	bh.releaseDone = done
+	bh.mu.Unlock()
+	t.Cleanup(func() {
+		close(done)
+		wb.untrackAndLast(bh)
+	})
+
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+	_, err = ch.Dispatch(cctx, &fs.Op{
+		Kind:    fs.OpSetAttr,
+		Path:    "/cancel.txt",
+		Size:    -1,
+		Mode:    0o444,
+		HasMode: true,
+	})
+	if err == nil {
+		t.Fatal("expected cancellation error while release is blocked, got nil")
+	}
+}
