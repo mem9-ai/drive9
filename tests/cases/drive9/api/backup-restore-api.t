@@ -183,11 +183,14 @@ try:
                              "label": {"case": "backup-restore-api"}})
     assert st == 202, (st, restore)
     first_restore = restore["restore_id"]
-    tgt_id, tgt_key = restore["target_tenant_id"], restore["target_api_key"]
+    tgt_id, tgt_key = restore.get("target_tenant_id"), restore.get("target_api_key")
+    # Register the created file system before validating its other fields, so a
+    # broken response cannot leak a target the cleanup would not know about.
+    if tgt_id:
+        created.append((tgt_id, tgt_key))
     assert tgt_id and tgt_id != src_id, restore
     assert restore["target_display_name"].startswith("backup-restore-api-"), restore
     assert tgt_key, restore
-    created.append((tgt_id, tgt_key))
     restore = poll(f"/v1/admin/tenants/{src_id}/backups/{backup_id}/restores/{first_restore}",
                    "cp", lambda r: r["status"] in ("ready", "failed", "rolled_back"))
     assert restore["status"] == "ready" and restore["target_tenant_id"] == tgt_id, restore
@@ -226,10 +229,11 @@ try:
     st, second = call("POST", f"/v1/admin/tenants/{src_id}/backups/{backup_id}/restores", "cp",
                       body={"display_name": f"backup-restore-api-{int(time.time())}-from-deleted"})
     assert st == 202, (st, second)
-    second_tgt, second_key = second["target_tenant_id"], second["target_api_key"]
+    second_tgt, second_key = second.get("target_tenant_id"), second.get("target_api_key")
+    if second_tgt:
+        created.append((second_tgt, second_key))
     assert second_tgt and second_tgt not in (src_id, tgt_id), second
     assert second_key, second
-    created.append((second_tgt, second_key))
     second = poll(f"/v1/admin/tenants/{src_id}/backups/{backup_id}/restores/{second['restore_id']}",
                   "cp", lambda r: r["status"] in ("ready", "failed", "rolled_back"))
     assert second["status"] == "ready" and second["target_tenant_id"] == second_tgt, second
