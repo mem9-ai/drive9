@@ -140,23 +140,23 @@ try:
                           check=True, capture_output=True)
     assert json.loads(stat.stdout)["storage_type"] not in (None, "", "db9", "inline"), stat.stdout
 
-    # ---- the backup setting: default, clamp, set, clear ------------------------------------
+    # ---- the backup setting: default, clamp, set -------------------------------------------
     st, setting = call("GET", f"/v1/admin/tenants/{src_id}/backup-setting", "cp")
     assert st == 200, (st, setting)
     assert setting["tenant_id"] == src_id, setting
-    assert setting["retention"]["days"] == setting["retention"]["default_days"], setting
-    assert setting["retention"]["source"] == "default", setting
-    assert "tenant_days" not in setting["retention"], setting
+    assert setting["retention"]["days"] > 0, setting
+    assert set(setting["retention"]) == {"days"}, setting
 
     for bad in ({"retention": {"days": 0}}, {"retention": {"days": 181}}, {}):
         st, body = call("PUT", f"/v1/admin/tenants/{src_id}/backup-setting", "cp", body=bad)
         assert st == 400, (bad, st, body)
+    # The setting is read and written, not deleted: DELETE is not a route.
+    st, _ = call("DELETE", f"/v1/admin/tenants/{src_id}/backup-setting", "cp")
+    assert st == 405, st
 
     st, setting = call("PUT", f"/v1/admin/tenants/{src_id}/backup-setting", "cp",
                        body={"retention": {"days": 30}})
     assert st == 200 and setting["retention"]["days"] == 30, (st, setting)
-    assert setting["retention"]["source"] == "tenant", setting
-    assert setting["retention"]["tenant_days"] == 30, setting
 
     # ---- backup: create, poll, list, get ---------------------------------------------------
     st, backup = call("POST", f"/v1/admin/tenants/{src_id}/backups", "cp", body={})
@@ -178,22 +178,23 @@ try:
     assert st == 200 and any(b["backup_id"] == backup_id for b in page["items"]), page
 
     # ---- restore creates the target file system ------------------------------------------
-    st, restore = call("POST", f"/v1/admin/tenants/{src_id}/backups/{backup_id}/restores", "cp",
+    st, restore = call("POST", f"/v1/admin/tenants/{src_id}/backups/{backup_id}/restore-jobs", "cp",
                        body={"display_name": f"backup-restore-api-{int(time.time())}-restored",
                              "label": {"case": "backup-restore-api"}})
     assert st == 202, (st, restore)
     first_restore = restore["restore_id"]
-    tgt_id, tgt_key = restore.get("target_tenant_id"), restore.get("target_api_key")
+    tgt_id, tgt_key = restore["target"].get("tenant_id"), restore["target"].get("api_key")
     # Register the created file system before validating its other fields, so a
     # broken response cannot leak a target the cleanup would not know about.
     if tgt_id:
         created.append((tgt_id, tgt_key))
     assert tgt_id and tgt_id != src_id, restore
-    assert restore["target_display_name"].startswith("backup-restore-api-"), restore
+    assert restore["target"]["display_name"].startswith("backup-restore-api-"), restore
+    assert restore["source"]["tenant_id"] == src_id, restore
     assert tgt_key, restore
-    restore = poll(f"/v1/admin/tenants/{src_id}/backups/{backup_id}/restores/{first_restore}",
+    restore = poll(f"/v1/admin/tenants/{src_id}/backups/{backup_id}/restore-jobs/{first_restore}",
                    "cp", lambda r: r["status"] in ("ready", "failed", "rolled_back"))
-    assert restore["status"] == "ready" and restore["target_tenant_id"] == tgt_id, restore
+    assert restore["status"] == "ready" and restore["target"]["tenant_id"] == tgt_id, restore
     wait_active(tgt_id, tgt_key)
 
     st, got = read_file("/v1/fs/backup-small.txt", tgt_key)
@@ -201,12 +202,6 @@ try:
     st, got = read_file("/v1/fs/backup-large.bin", tgt_key)
     assert st == 200, st
     assert hashlib.sha256(got).digest() == hashlib.sha256(large).digest()
-
-    # ---- the setting is cleared while the source is still live -----------------------------
-    st, _ = call("DELETE", f"/v1/admin/tenants/{src_id}/backup-setting", "cp")
-    assert st == 204, st
-    st, setting = call("GET", f"/v1/admin/tenants/{src_id}/backup-setting", "cp")
-    assert st == 200 and setting["retention"]["source"] == "default", setting
 
     # ---- an archive of a deleted source stays listable and restorable ----------------------
     st, _ = call("DELETE", f"/v1/admin/tenants/{src_id}", "cp", timeout=30)
@@ -226,17 +221,17 @@ try:
     st, page = call("GET", f"/v1/admin/tenants/{src_id}/backups", "cp")
     assert st == 200 and any(b["backup_id"] == backup_id for b in page["items"]), page
 
-    st, second = call("POST", f"/v1/admin/tenants/{src_id}/backups/{backup_id}/restores", "cp",
+    st, second = call("POST", f"/v1/admin/tenants/{src_id}/backups/{backup_id}/restore-jobs", "cp",
                       body={"display_name": f"backup-restore-api-{int(time.time())}-from-deleted"})
     assert st == 202, (st, second)
-    second_tgt, second_key = second.get("target_tenant_id"), second.get("target_api_key")
+    second_tgt, second_key = second["target"].get("tenant_id"), second["target"].get("api_key")
     if second_tgt:
         created.append((second_tgt, second_key))
     assert second_tgt and second_tgt not in (src_id, tgt_id), second
     assert second_key, second
-    second = poll(f"/v1/admin/tenants/{src_id}/backups/{backup_id}/restores/{second['restore_id']}",
+    second = poll(f"/v1/admin/tenants/{src_id}/backups/{backup_id}/restore-jobs/{second['restore_id']}",
                   "cp", lambda r: r["status"] in ("ready", "failed", "rolled_back"))
-    assert second["status"] == "ready" and second["target_tenant_id"] == second_tgt, second
+    assert second["status"] == "ready" and second["target"]["tenant_id"] == second_tgt, second
     wait_active(second_tgt, second_key)
 
     st, got = read_file("/v1/fs/backup-small.txt", second_key)
@@ -245,9 +240,10 @@ try:
     assert st == 200, st
     assert hashlib.sha256(got).digest() == hashlib.sha256(large).digest()
 
-    st, restores = call("GET", f"/v1/admin/tenants/{src_id}/backups/{backup_id}/restores", "cp")
+    st, restores = call("GET", f"/v1/admin/tenants/{src_id}/backups/{backup_id}/restore-jobs", "cp")
     assert st == 200 and len(restores["items"]) == 2, restores
     assert all(r["status"] == "ready" for r in restores["items"]), restores
+    assert all(r["target"]["display_name"] and r["source"]["tenant_id"] for r in restores["items"]), restores
 
     # ---- deleting the archive of a deleted tenant ------------------------------------------
     st, _ = call("DELETE", f"/v1/admin/tenants/{src_id}/backups/{backup_id}", "cp")

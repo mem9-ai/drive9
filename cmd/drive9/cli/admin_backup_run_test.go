@@ -73,12 +73,14 @@ func TestRunAdminBackupWaitFailurePrintsPolledState(t *testing.T) {
 func TestRunAdminRestoreWaitRolledBackPrintsPolledState(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/tenants/tnt_1/backups/bk_1/restores":
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/tenants/tnt_1/backups/bk_1/restore-jobs":
 			w.WriteHeader(http.StatusAccepted)
-			_ = json.NewEncoder(w).Encode(map[string]any{"restore_id": "rs_1", "backup_id": "bk_1", "status": "pending"})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/tenants/tnt_1/backups/bk_1/restores/rs_1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"restore_id": "rs_1", "backup_id": "bk_1", "status": "pending",
+				"target": map[string]any{"tenant_id": "tnt_new", "display_name": "restored-workspace", "api_key": "target-owner-token"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/tenants/tnt_1/backups/bk_1/restore-jobs/rs_1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"restore_id": "rs_1", "status": "rolled_back", "last_error": "manifest row count mismatch",
+				"source": map[string]any{"tenant_id": "tnt_1"}, "target": map[string]any{"tenant_id": "tnt_new"},
 			})
 		default:
 			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
@@ -474,7 +476,7 @@ func TestWaitAdminJobTimeoutKeepsEarlierConcreteError(t *testing.T) {
 // display name and the one-time owner token that cannot be read again.
 func TestRunAdminRestorePrintsTheCreatedTargetAndToken(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/v1/admin/tenants/tnt_1/backups/bk_1/restores" {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/admin/tenants/tnt_1/backups/bk_1/restore-jobs" {
 			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -489,9 +491,9 @@ func TestRunAdminRestorePrintsTheCreatedTargetAndToken(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusAccepted)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"restore_id": "rs_1", "backup_id": "bk_1", "source_tenant_id": "tnt_1",
-			"target_tenant_id": "tnt_new", "target_display_name": "restored-workspace",
-			"target_api_key": "target-owner-token", "status": "pending",
+			"restore_id": "rs_1", "backup_id": "bk_1", "status": "pending",
+			"source": map[string]any{"tenant_id": "tnt_1", "display_name": "source-workspace"},
+			"target": map[string]any{"tenant_id": "tnt_new", "display_name": "restored-workspace", "api_key": "target-owner-token"},
 		})
 	}))
 	defer srv.Close()
@@ -507,7 +509,7 @@ func TestRunAdminRestorePrintsTheCreatedTargetAndToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"target_tenant_id": "tnt_new"`, `"target_display_name": "restored-workspace"`, `"target_api_key": "target-owner-token"`} {
+	for _, want := range []string{`"target": {`, `"display_name": "restored-workspace"`, `"api_key": "target-owner-token"`} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("printed output missing %s: %s", want, out)
 		}
@@ -522,17 +524,18 @@ func TestRunAdminRestoreWaitKeepsTheCreatedTargetToken(t *testing.T) {
 	shortenPoll(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/restores"):
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/restore-jobs"):
 			w.WriteHeader(http.StatusAccepted)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"restore_id": "rs_1", "backup_id": "bk_1", "source_tenant_id": "tnt_1",
-				"target_tenant_id": "tnt_new", "target_display_name": "restored-workspace",
-				"target_api_key": "target-owner-token", "status": "pending",
+				"restore_id": "rs_1", "backup_id": "bk_1", "status": "pending",
+				"source": map[string]any{"tenant_id": "tnt_1", "display_name": "source-workspace"},
+				"target": map[string]any{"tenant_id": "tnt_new", "display_name": "restored-workspace", "api_key": "target-owner-token"},
 			})
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/restores/rs_1"):
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/restore-jobs/rs_1"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"restore_id": "rs_1", "backup_id": "bk_1", "source_tenant_id": "tnt_1",
-				"target_tenant_id": "tnt_new", "status": "ready",
+				"restore_id": "rs_1", "backup_id": "bk_1", "status": "ready",
+				"source": map[string]any{"tenant_id": "tnt_1", "display_name": "source-workspace"},
+				"target": map[string]any{"tenant_id": "tnt_new", "display_name": "restored-workspace"},
 			})
 		default:
 			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
@@ -551,7 +554,7 @@ func TestRunAdminRestoreWaitKeepsTheCreatedTargetToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"status": "ready"`, `"target_display_name": "restored-workspace"`, `"target_api_key": "target-owner-token"`} {
+	for _, want := range []string{`"status": "ready"`, `"display_name": "restored-workspace"`, `"api_key": "target-owner-token"`} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("printed output missing %s: %s", want, out)
 		}
@@ -582,18 +585,19 @@ func TestRunAdminRestoreWaitFailureKeepsTheOutputError(t *testing.T) {
 	shortenPoll(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/restores"):
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/restore-jobs"):
 			w.WriteHeader(http.StatusAccepted)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"restore_id": "rs_1", "backup_id": "bk_1",
-				"target_tenant_id": "tnt_new", "target_api_key": "target-owner-token",
-				"status": "pending",
+				"restore_id": "rs_1", "backup_id": "bk_1", "status": "pending",
+				"source": map[string]any{"tenant_id": "tnt_1"},
+				"target": map[string]any{"tenant_id": "tnt_new", "display_name": "restored-workspace", "api_key": "target-owner-token"},
 			})
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/restores/rs_1"):
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/restore-jobs/rs_1"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"restore_id": "rs_1", "backup_id": "bk_1",
-				"target_tenant_id": "tnt_new", "status": "rolled_back",
+				"restore_id": "rs_1", "backup_id": "bk_1", "status": "rolled_back",
 				"last_error": "manifest row count mismatch",
+				"source":     map[string]any{"tenant_id": "tnt_1"},
+				"target":     map[string]any{"tenant_id": "tnt_new"},
 			})
 		default:
 			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)

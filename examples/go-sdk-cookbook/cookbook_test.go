@@ -638,9 +638,10 @@ func ExampleClient_quota() {
 		if restoreErr == nil && restore != nil {
 			_ = restore.RestoreID
 			_ = restore.Status
-			_ = restore.TargetTenantID
-			_ = restore.TargetDisplayName
-			_ = restore.TargetAPIKey
+			_ = restore.Source.TenantID
+			_ = restore.Target.TenantID
+			_ = restore.Target.DisplayName
+			_ = restore.Target.APIKey
 			if done, ok := drive9.AdminRestoreDone(restore.Status); done {
 				_ = ok
 			}
@@ -652,14 +653,8 @@ func ExampleClient_quota() {
 	setting, settingErr := credentialClient.AdminGetBackupSetting(ctx, tenantID, tidbCloudPublicKey, tidbCloudPrivateKey)
 	if settingErr == nil && setting != nil {
 		_ = setting.Retention.Days
-		_ = setting.Retention.Source
-		_ = setting.Retention.DefaultDays
-		if setting.Retention.TenantDays != nil {
-			_ = *setting.Retention.TenantDays
-		}
 	}
 	_, _ = credentialClient.AdminSetBackupRetention(ctx, tenantID, 30, tidbCloudPublicKey, tidbCloudPrivateKey)
-	_ = credentialClient.AdminClearBackupSetting(ctx, tenantID, tidbCloudPublicKey, tidbCloudPrivateKey)
 
 	_, _ = credentialClient.AdminGetObjectNamespace(ctx, tenantID, tidbCloudPublicKey, tidbCloudPrivateKey)
 	_, _ = credentialClient.AdminSetObjectNamespace(ctx, tenantID, "customer-prefix", tidbCloudPublicKey, tidbCloudPrivateKey)
@@ -950,7 +945,6 @@ var coveredClientMethods = map[string]bool{
 	"AdminGetRestore":                        true,
 	"AdminGetBackupSetting":                  true,
 	"AdminSetBackupRetention":                true,
-	"AdminClearBackupSetting":                true,
 	"AdminCreateTenant":                      true,
 	"AdminCreateTenantPool":                  true,
 	"AdminDeleteTenant":                      true,

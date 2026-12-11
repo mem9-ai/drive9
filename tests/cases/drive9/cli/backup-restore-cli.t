@@ -35,7 +35,7 @@ admin() {
 # kill can leave behind.
 cleanup() {
     if [ -f "$RESTORE_JSON" ]; then
-        tid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("target_tenant_id",""))' "$RESTORE_JSON" 2>/dev/null || true)
+        tid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("target",{}).get("tenant_id",""))' "$RESTORE_JSON" 2>/dev/null || true)
         if [ -n "$tid" ]; then
             admin tenant delete --tenant-id "$tid" >/dev/null 2>&1 || true
         fi
@@ -116,12 +116,12 @@ PY
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["status"] == "ready", d
-assert d["target_tenant_id"] and d["target_tenant_id"] != d["source_tenant_id"], d
-assert d["target_display_name"] == "backup-restore-cli-" + sys.argv[2], d
-assert d["target_api_key"], d
+assert d["target"]["tenant_id"] and d["target"]["tenant_id"] != d["source"]["tenant_id"], d
+assert d["target"]["display_name"] == "backup-restore-cli-" + sys.argv[2], d
+assert d["target"]["api_key"], d
 PY
-    tgt_id=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"target_tenant_id\"])" "$RUN_DIR/backup-restore.json")
-    tgt_key=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"target_api_key\"])" "$RUN_DIR/backup-restore.json")
+    tgt_id=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"target\"][\"tenant_id\"])" "$RUN_DIR/backup-restore.json")
+    tgt_key=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"target\"][\"api_key\"])" "$RUN_DIR/backup-restore.json")
 
     # Both shapes have to come back byte for byte.
     env HOME="$HOME_DIR" DRIVE9_SERVER="$SERVER" DRIVE9_API_KEY="$tgt_key" \
