@@ -38,14 +38,17 @@ type adminBackupOptions struct {
 	Tenant    adminTenantTarget
 	BackupID  string
 	RestoreID string
-	TargetID  string
-	Limit     int
-	Before    time.Time
-	Days      int
-	Wait      bool
-	Timeout   time.Duration
-	AsJSON    bool
-	Setting   string
+	// DisplayName and Labels describe the file system a restore creates; both
+	// are optional and only meaningful for `restore`.
+	DisplayName string
+	Labels      map[string]string
+	Limit       int
+	Before      time.Time
+	Days        int
+	Wait        bool
+	Timeout     time.Duration
+	AsJSON      bool
+	Setting     string
 }
 
 func adminTenantBackup(args []string) error {
@@ -56,7 +59,7 @@ func adminTenantBackup(args []string) error {
 	case "-h", "-help", "--help", "help":
 		_, _ = fmt.Fprintln(os.Stdout, adminTenantBackupUsage())
 		return nil
-	case "create", "list", "get", "delete", "restore", "restores", "setting":
+	case "create", "list", "get", "delete", "restore", "restore-jobs", "setting":
 		opts, err := parseAdminBackupCommand(args[0], args[1:])
 		if err != nil {
 			if errors.Is(err, errHelpRequested{}) {
@@ -100,7 +103,7 @@ func parseAdminBackupCommand(command string, args []string) (adminBackupOptions,
 		case "--json":
 			opts.AsJSON = true
 		case "--server", "--region-code", "--tenant-id", "--tidbcloud-public-key",
-			"--tidbcloud-private-key", "--backup-id", "--restore-id", "--target-tenant-id",
+			"--tidbcloud-private-key", "--backup-id", "--restore-id", "--display-name",
 			"--limit", "--before", "--days", "--timeout":
 			if i+1 >= len(args) {
 				return adminBackupOptions{}, fmt.Errorf("%s requires an argument", arg)
@@ -108,18 +111,36 @@ func parseAdminBackupCommand(command string, args []string) (adminBackupOptions,
 			i++
 			name := strings.TrimPrefix(arg, "--")
 			values[name], given[name] = args[i], true
+		case "--label":
+			if i+1 >= len(args) {
+				return adminBackupOptions{}, fmt.Errorf("--label requires key=value")
+			}
+			i++
+			key, value, ok := strings.Cut(args[i], "=")
+			key = strings.TrimSpace(key)
+			if !ok || key == "" {
+				return adminBackupOptions{}, fmt.Errorf("--label must be key=value")
+			}
+			if opts.Labels == nil {
+				opts.Labels = map[string]string{}
+			}
+			if _, duplicate := opts.Labels[key]; duplicate {
+				return adminBackupOptions{}, fmt.Errorf("--label %q is given more than once", key)
+			}
+			opts.Labels[key] = value
+			given["label"] = true
 		default:
 			return adminBackupOptions{}, fmt.Errorf("unknown flag %q\n%s", arg, usage)
 		}
 	}
 	for name, isSet := range given {
-		if isSet && name != "wait" && strings.TrimSpace(values[name]) == "" {
+		if isSet && name != "wait" && name != "label" && strings.TrimSpace(values[name]) == "" {
 			return adminBackupOptions{}, fmt.Errorf("--%s must not be empty", name)
 		}
 	}
 	opts.BackupID = strings.TrimSpace(values["backup-id"])
 	opts.RestoreID = strings.TrimSpace(values["restore-id"])
-	opts.TargetID = strings.TrimSpace(values["target-tenant-id"])
+	opts.DisplayName = strings.TrimSpace(values["display-name"])
 	if raw := values["limit"]; raw != "" {
 		n, err := strconv.Atoi(strings.TrimSpace(raw))
 		if err != nil || n <= 0 || n > adminBackupMaxLimit {
@@ -185,9 +206,10 @@ func validateAdminBackupFlags(command string, opts adminBackupOptions, given map
 		flag     string
 		commands []string
 	}{
-		{"backup-id", []string{"get", "delete", "restore", "restores"}},
-		{"restore-id", []string{"restores"}},
-		{"target-tenant-id", []string{"restore"}},
+		{"backup-id", []string{"get", "delete", "restore", "restore-jobs"}},
+		{"restore-id", []string{"restore-jobs"}},
+		{"display-name", []string{"restore"}},
+		{"label", []string{"restore"}},
 		{"limit", []string{"list"}},
 		{"before", []string{"list"}},
 		{"wait", []string{"create", "restore"}},
@@ -201,13 +223,11 @@ func validateAdminBackupFlags(command string, opts adminBackupOptions, given map
 		return fmt.Errorf("--days is only valid with setting set")
 	}
 	switch command {
-	case "get", "delete", "restore", "restores":
+	case "get", "delete", "restore", "restore-jobs":
 		if opts.BackupID == "" {
 			return fmt.Errorf("admin tenant backup %s requires --backup-id", command)
 		}
-		if command == "restore" && opts.TargetID == "" {
-			return fmt.Errorf("admin tenant backup restore requires --target-tenant-id")
-		}
+
 	case "setting":
 		if opts.Setting == "set" {
 			if !given["days"] {
@@ -244,7 +264,9 @@ func runAdminBackup(opts adminBackupOptions) error {
 				if waited != nil {
 					backup = waited
 				}
-				_ = printAdminBackupOne(backup, opts.AsJSON)
+				if printErr := printAdminBackupOne(backup, opts.AsJSON); printErr != nil {
+					return fmt.Errorf("backup %s: %w (output error: %v)", backup.BackupID, waitErr, printErr)
+				}
 				return fmt.Errorf("backup %s: %w", backup.BackupID, waitErr)
 			}
 			backup = waited
@@ -281,23 +303,29 @@ func runAdminBackup(opts adminBackupOptions) error {
 		_, _ = fmt.Fprintf(os.Stdout, "deleted backup %s\n", opts.BackupID)
 		return nil
 	case "restore":
-		restore, err := c.AdminCreateRestore(requestCtx, opts.Tenant.TenantID, opts.BackupID, opts.TargetID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
+		created, err := c.AdminCreateRestore(requestCtx, opts.Tenant.TenantID, opts.BackupID,
+			client.AdminRestoreCreateRequest{DisplayName: opts.DisplayName, Label: opts.Labels},
+			opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
 		if err != nil {
 			return quotaAPIError("create restore", err)
 		}
+		restore := preserveAdminRestoreCreateFields(created, created)
 		if opts.Wait {
-			waited, waitErr := waitAdminRestore(baseCtx, c, opts, restore.RestoreID)
+			waited, waitErr := waitAdminRestore(baseCtx, c, opts, created.RestoreID)
 			if waitErr != nil {
-				if waited != nil {
-					restore = waited
+				restore = preserveAdminRestoreCreateFields(waited, created)
+				// The printed row is the caller's only handle on the target and its
+				// one-time token, so a failed write must not be hidden by the wait
+				// error.
+				if printErr := printAdminRestoreOne(restore, opts.AsJSON); printErr != nil {
+					return fmt.Errorf("restore %s: %w (output error: %v)", restore.RestoreID, waitErr, printErr)
 				}
-				_ = printAdminRestoreOne(restore, opts.AsJSON)
 				return fmt.Errorf("restore %s: %w", restore.RestoreID, waitErr)
 			}
-			restore = waited
+			restore = preserveAdminRestoreCreateFields(waited, created)
 		}
 		return printAdminRestoreOne(restore, opts.AsJSON)
-	case "restores":
+	case "restore-jobs":
 		if opts.RestoreID != "" {
 			restore, err := c.AdminGetRestore(requestCtx, opts.Tenant.TenantID, opts.BackupID, opts.RestoreID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
 			if err != nil {
@@ -307,7 +335,7 @@ func runAdminBackup(opts adminBackupOptions) error {
 		}
 		list, err := c.AdminListRestores(requestCtx, opts.Tenant.TenantID, opts.BackupID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
 		if err != nil {
-			return quotaAPIError("list restores", err)
+			return quotaAPIError("list restore jobs", err)
 		}
 		if opts.AsJSON {
 			return writeJSON(list)
@@ -327,18 +355,21 @@ func runAdminBackup(opts adminBackupOptions) error {
 				return quotaAPIError("set backup retention", err)
 			}
 			return printAdminRetention(setting, opts.AsJSON)
-		case "clear":
-			if err := c.AdminClearBackupSetting(requestCtx, opts.Tenant.TenantID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey); err != nil {
-				return quotaAPIError("clear backup setting", err)
-			}
-			if opts.AsJSON {
-				return writeJSON(map[string]any{"tenant_id": opts.Tenant.TenantID, "cleared": true})
-			}
-			_, _ = fmt.Fprintln(os.Stdout, "cleared backup setting")
-			return nil
 		}
 	}
 	return fmt.Errorf("unknown admin tenant backup command %q", opts.Command)
+}
+
+// preserveAdminRestoreCreateFields keeps the target ref from the create
+// response, which is the only one carrying the one-time owner token, when a poll
+// replaces the accepted job. Without it a successful --wait would print no token,
+// and that token can never be read again.
+func preserveAdminRestoreCreateFields(polled, created *client.AdminRestore) *client.AdminRestore {
+	if polled == nil {
+		return created
+	}
+	polled.Target = created.Target
+	return polled
 }
 
 // adminJobOutcome is one poll's evaluation: whether the job is terminal, whether
@@ -526,19 +557,43 @@ func printAdminRestoreOne(restore *client.AdminRestore, asJSON bool) error {
 		return writeJSON(restore)
 	}
 	_, _ = fmt.Fprintf(os.Stdout, "restore %s %s\n", restore.RestoreID, restore.Status)
-	return printAdminRestoreRows([]client.AdminRestore{*restore})
+	if err := printAdminRestoreRows([]client.AdminRestore{*restore}); err != nil {
+		return err
+	}
+	if restore.Target.DisplayName != "" {
+		if _, err := fmt.Fprintf(os.Stdout, "target file system: %s (%s)\n", restore.Target.TenantID, restore.Target.DisplayName); err != nil {
+			return fmt.Errorf("write restore target: %w", err)
+		}
+	}
+	if restore.Target.APIKey != "" {
+		// This is the only copy of the created file system's owner token: a failed
+		// write must fail the command instead of reporting a restore the caller
+		// cannot use.
+		if _, err := fmt.Fprintf(os.Stdout, "target api key: %s\n", restore.Target.APIKey); err != nil {
+			return fmt.Errorf("write restore target token: %w", err)
+		}
+	}
+	return nil
+}
+
+func adminRestoreFileSystem(name string, ref client.AdminRestoreFileSystem) string {
+	if ref.DisplayName == "" {
+		return name + "=" + emptyAsDash(ref.TenantID)
+	}
+	return name + "=" + ref.TenantID + " (" + ref.DisplayName + ")"
 }
 
 func printAdminRestoreRows(items []client.AdminRestore) error {
 	if len(items) == 0 {
-		_, _ = fmt.Fprintln(os.Stderr, "no restores")
+		_, _ = fmt.Fprintln(os.Stderr, "no restore jobs")
 		return nil
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "ID\tSTATUS\tPHASE\tTARGET\tCREATED\tCOMPLETED")
+	_, _ = fmt.Fprintln(w, "ID\tSTATUS\tPHASE\tSOURCE\tTARGET\tCREATED\tCOMPLETED")
 	for _, r := range items {
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.RestoreID, r.Status, emptyAsDash(r.Phase), r.TargetTenantID,
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			r.RestoreID, r.Status, emptyAsDash(r.Phase),
+			adminRestoreFileSystem("source", r.Source), adminRestoreFileSystem("target", r.Target),
 			r.CreatedAt.UTC().Format(time.RFC3339), formatAdminBackupTime(r.CompletedAt))
 	}
 	return w.Flush()
@@ -548,11 +603,7 @@ func printAdminRetention(setting *client.AdminBackupSetting, asJSON bool) error 
 	if asJSON {
 		return writeJSON(setting)
 	}
-	source := setting.Retention.Source
-	if source == "" {
-		source = "default"
-	}
-	_, _ = fmt.Fprintf(os.Stdout, "%d days (%s)\n", setting.Retention.Days, source)
+	_, _ = fmt.Fprintf(os.Stdout, "%d days\n", setting.Retention.Days)
 	return nil
 }
 
@@ -572,12 +623,13 @@ commands:
                                           list a tenant's backups, newest first
   get --tenant-id ID --backup-id ID       show one backup
   delete --tenant-id ID --backup-id ID    delete an archive and release its pins
-  restore --tenant-id ID --backup-id ID --target-tenant-id ID [--wait]
-                                          rebuild a backup into an existing empty tenant
-  restores --tenant-id ID --backup-id ID [--restore-id ID]
-                                          list a backup's restores, or show one
-  setting [get|set|clear] --tenant-id ID [--days N]
-                                          read, set (1-180 days) or clear the tenant's backup setting
+  restore --tenant-id ID --backup-id ID [--display-name NAME] [--label k=v]... [--wait]
+                                          create a file system from the backup and restore into it;
+                                          do not use the returned target key until --wait reports ready
+  restore-jobs --tenant-id ID --backup-id ID [--restore-id ID]
+                                          list a backup's restore jobs, or show one
+  setting [get|set] --tenant-id ID [--days N]
+                                          read or set (1-180 days) the tenant's backup setting
 
 flags:
   --server URL                     server URL (default: active context server)
@@ -586,8 +638,9 @@ flags:
   --tidbcloud-public-key KEY       TiDB Cloud public key
   --tidbcloud-private-key KEY      TiDB Cloud private key
   --backup-id ID                   backup id (bk_...)
-  --restore-id ID                  restore id (rs_...) with restores
-  --target-tenant-id ID            restore target; must be an existing empty tenant
+  --restore-id ID                  restore id (rs_...) with restore-jobs
+  --display-name NAME              restore: display name for the created file system
+  --label KEY=VALUE                restore: label for the created file system; repeatable
   --limit N                        backups: page size (default 20, max 100)
   --before RFC3339                 backups: page older than this created_at cursor
   --days N                         setting set: the tenant's retention window, 1-180 days

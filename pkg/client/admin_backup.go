@@ -46,35 +46,49 @@ type AdminBackupList struct {
 	NextBefore *time.Time    `json:"next_before,omitempty"`
 }
 
-// AdminRestore is one row of a backup's restore jobs.
-type AdminRestore struct {
-	RestoreID      string     `json:"restore_id"`
-	BackupID       string     `json:"backup_id"`
-	SourceTenantID string     `json:"source_tenant_id"`
-	TargetTenantID string     `json:"target_tenant_id"`
-	Status         string     `json:"status"`
-	Phase          string     `json:"phase,omitempty"`
-	CreatedBy      string     `json:"created_by,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-	CompletedAt    *time.Time `json:"completed_at,omitempty"`
-	LastError      string     `json:"last_error,omitempty"`
+// AdminRestoreFileSystem names one side of a restore job: the file system the
+// archive came from or the one the job created. APIKey is set only on the create
+// response; it is the created file system's one-time owner token and cannot be
+// read again.
+type AdminRestoreFileSystem struct {
+	TenantID    string `json:"tenant_id"`
+	DisplayName string `json:"display_name,omitempty"`
+	APIKey      string `json:"api_key,omitempty"`
 }
 
-// AdminRestoreList is the restores of one backup, newest first.
+// AdminRestore is one restore job of a backup. A job is identified by the file
+// system it restored from and the file system it created.
+type AdminRestore struct {
+	RestoreID   string                 `json:"restore_id"`
+	BackupID    string                 `json:"backup_id"`
+	Source      AdminRestoreFileSystem `json:"source"`
+	Target      AdminRestoreFileSystem `json:"target"`
+	Status      string                 `json:"status"`
+	Phase       string                 `json:"phase,omitempty"`
+	CreatedBy   string                 `json:"created_by,omitempty"`
+	CreatedAt   time.Time              `json:"created_at"`
+	UpdatedAt   time.Time              `json:"updated_at"`
+	CompletedAt *time.Time             `json:"completed_at,omitempty"`
+	LastError   string                 `json:"last_error,omitempty"`
+}
+
+// AdminRestoreCreateRequest names the file system a restore creates. A restore
+// never merges an archive into live metadata, so there is no target tenant to
+// pass: the server provisions the new file system from these fields.
+type AdminRestoreCreateRequest struct {
+	DisplayName string            `json:"display_name,omitempty"`
+	Label       map[string]string `json:"label,omitempty"`
+}
+
+// AdminRestoreList is the restore jobs of one backup, newest first.
 type AdminRestoreList struct {
 	Items []AdminRestore `json:"items"`
 }
 
 // AdminBackupRetention is the retention group of a tenant's backup setting: the
-// window a backup created now would get, where that window came from ("tenant"
-// or "default"), the stored tenant value when there is one, and the built-in
-// default a cleared setting falls back to.
+// window a backup created now gets.
 type AdminBackupRetention struct {
-	Days        int    `json:"days"`
-	Source      string `json:"source"`
-	TenantDays  *int   `json:"tenant_days,omitempty"`
-	DefaultDays int    `json:"default_days"`
+	Days int `json:"days"`
 }
 
 // AdminBackupSetting is a tenant's backup configuration. Retention is the only
@@ -100,7 +114,7 @@ func AdminBackupDone(status string) (done bool, ok bool) {
 }
 
 // AdminRestoreDone reports whether a restore status is terminal. rolled_back is
-// the server's verification mismatch: the target is left fenced and the operator
+// the server's verification mismatch: the target is left failed and the operator
 // must discard it, so it counts as a failure here.
 func AdminRestoreDone(status string) (done bool, ok bool) {
 	switch status {
@@ -162,7 +176,7 @@ func (c *Client) adminRestoreItemURL(tenantID, backupID, restoreID string) (stri
 	if err != nil {
 		return "", err
 	}
-	return base + "/restores/" + segment, nil
+	return base + "/restore-jobs/" + segment, nil
 }
 
 func (c *Client) adminBackupSettingURL(tenantID string) (string, error) {
@@ -287,23 +301,19 @@ func (c *Client) AdminDeleteBackup(ctx context.Context, tenantID, backupID, publ
 	return c.doAdminBackupRequest(ctx, http.MethodDelete, target, publicKey, privateKey, nil, nil)
 }
 
-// AdminCreateRestore rebuilds one backup into an empty tenant of the same
-// organization. The target must already exist; provisioning it is a normal
-// tenant create.
-func (c *Client) AdminCreateRestore(ctx context.Context, tenantID, backupID, targetTenantID, publicKey, privateKey string) (*AdminRestore, error) {
+// AdminCreateRestore creates a file system from one backup. The server
+// provisions the target in the caller's organization and returns it with its
+// one-time owner token; the source tenant may already be deleted. The target
+// stays active until a worker fences it for the restore, so do not use the
+// returned key until the restore is ready: a write that lands before or during
+// the restore can fail the job.
+func (c *Client) AdminCreateRestore(ctx context.Context, tenantID, backupID string, request AdminRestoreCreateRequest, publicKey, privateKey string) (*AdminRestore, error) {
 	base, err := c.adminBackupItemURL(tenantID, backupID)
 	if err != nil {
 		return nil, err
 	}
-	targetID := strings.TrimSpace(targetTenantID)
-	if targetID == "" {
-		return nil, errors.New("admin backup: target tenant id is required")
-	}
-	in := struct {
-		TargetTenantID string `json:"target_tenant_id"`
-	}{TargetTenantID: targetID}
 	var out AdminRestore
-	if err := c.doAdminBackupRequest(ctx, http.MethodPost, base+"/restores", publicKey, privateKey, in, &out); err != nil {
+	if err := c.doAdminBackupRequest(ctx, http.MethodPost, base+"/restore-jobs", publicKey, privateKey, request, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -316,7 +326,7 @@ func (c *Client) AdminListRestores(ctx context.Context, tenantID, backupID, publ
 		return nil, err
 	}
 	var out AdminRestoreList
-	if err := c.doAdminBackupRequest(ctx, http.MethodGet, base+"/restores", publicKey, privateKey, nil, &out); err != nil {
+	if err := c.doAdminBackupRequest(ctx, http.MethodGet, base+"/restore-jobs", publicKey, privateKey, nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -368,14 +378,4 @@ func (c *Client) AdminSetBackupRetention(ctx context.Context, tenantID string, d
 		return nil, err
 	}
 	return &out, nil
-}
-
-// AdminClearBackupSetting drops the tenant's stored setting so every group falls
-// back to its built-in default.
-func (c *Client) AdminClearBackupSetting(ctx context.Context, tenantID, publicKey, privateKey string) error {
-	target, err := c.adminBackupSettingURL(tenantID)
-	if err != nil {
-		return err
-	}
-	return c.doAdminBackupRequest(ctx, http.MethodDelete, target, publicKey, privateKey, nil, nil)
 }

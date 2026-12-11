@@ -28,13 +28,17 @@ func TestAdminBackupCommandValidation(t *testing.T) {
 	}{
 		{name: "get needs backup id", command: "get", args: with(), want: "--backup-id"},
 		{name: "delete needs backup id", command: "delete", args: with(), want: "--backup-id"},
-		{name: "restores needs backup id", command: "restores", args: with(), want: "--backup-id"},
-		{name: "restore needs target", command: "restore", args: with("--backup-id", "bk_1"), want: "--target-tenant-id"},
-		{name: "restore needs backup id", command: "restore", args: with("--target-tenant-id", "tnt_2"), want: "--backup-id"},
+		{name: "restore-jobs needs backup id", command: "restore-jobs", args: with(), want: "--backup-id"},
+		{name: "restore needs backup id", command: "restore", args: with("--display-name", "restored"), want: "--backup-id"},
+		{name: "display name only for restore", command: "create", args: with("--display-name", "restored"), want: "only valid for backup restore"},
+		{name: "label only for restore", command: "list", args: with("--label", "team=ai"), want: "only valid for backup restore"},
+		{name: "label needs key=value", command: "restore", args: with("--backup-id", "bk_1", "--label", "team"), want: "must be key=value"},
+		{name: "label rejects an empty key", command: "restore", args: with("--backup-id", "bk_1", "--label", "=ai"), want: "must be key=value"},
+		{name: "label rejects a duplicate key", command: "restore", args: with("--backup-id", "bk_1", "--label", "team=ai", "--label", "team=ml"), want: "given more than once"},
 		{name: "wait only for create and restore", command: "list", args: with("--wait"), want: "--wait is only valid"},
 		{name: "backup id not valid on list", command: "list", args: with("--backup-id", "bk_1"), want: "--backup-id is only valid for"},
-		{name: "target only for restore", command: "create", args: with("--target-tenant-id", "tnt_2"), want: "only valid for backup restore"},
-		{name: "restore id only for restores", command: "get", args: with("--backup-id", "bk_1", "--restore-id", "rs_1"), want: "--restore-id is only valid for"},
+
+		{name: "restore id only for restore-jobs", command: "get", args: with("--backup-id", "bk_1", "--restore-id", "rs_1"), want: "--restore-id is only valid for"},
 		{name: "limit range", command: "list", args: with("--limit", "0"), want: "--limit must be"},
 		{name: "limit only for list", command: "get", args: with("--backup-id", "bk_1", "--limit", "5"), want: "--limit is only valid"},
 		{name: "before only for list", command: "create", args: with("--before", "2026-01-02T03:04:05Z"), want: "--before is only valid"},
@@ -45,11 +49,11 @@ func TestAdminBackupCommandValidation(t *testing.T) {
 		{name: "setting set needs days", command: "setting", args: with("set"), want: "--days"},
 		{name: "setting set rejects zero days", command: "setting", args: with("set", "--days", "0"), want: "--days must be between 1 and 180"},
 		{name: "setting set rejects 181 days", command: "setting", args: with("set", "--days", "181"), want: "--days must be between 1 and 180"},
-		{name: "setting takes one verb", command: "setting", args: with("set", "clear", "--days", "30"), want: "setting takes one verb"},
+		{name: "setting takes one verb", command: "setting", args: with("set", "get", "--days", "30"), want: "setting takes one verb"},
 		{name: "days only with setting set", command: "setting", args: with("--days", "30"), want: "only valid with setting set"},
 		{name: "empty tenant id", command: "create", args: with("--tenant-id", ""), want: "--tenant-id must not be empty"},
 		{name: "whitespace backup id", command: "get", args: with("--backup-id", "  "), want: "--backup-id must not be empty"},
-		{name: "timeout needs wait on restore", command: "restore", args: with("--backup-id", "bk_1", "--target-tenant-id", "tnt_2", "--timeout", "5m"), want: "--timeout is only meaningful with --wait"},
+		{name: "timeout needs wait on restore", command: "restore", args: with("--backup-id", "bk_1", "--timeout", "5m"), want: "--timeout is only meaningful with --wait"},
 		{name: "unknown flag", command: "create", args: with("--backup", "x"), want: "unknown flag"},
 	}
 	for _, tt := range tests {
@@ -87,15 +91,15 @@ func TestAdminBackupCommandParsesValidCall(t *testing.T) {
 	}
 
 	restore, err := parseAdminBackupCommand("restore", append(append([]string{}, common...),
-		"--backup-id", "bk_1", "--target-tenant-id", "tnt_2", "--wait", "--timeout", "5m"))
+		"--backup-id", "bk_1", "--display-name", "restored-workspace", "--label", "team=ai", "--label", "environment=test", "--wait", "--timeout", "5m"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if restore.BackupID != "bk_1" || restore.TargetID != "tnt_2" || restore.Timeout.String() != "5m0s" {
+	if restore.BackupID != "bk_1" || restore.DisplayName != "restored-workspace" || restore.Labels["team"] != "ai" || restore.Labels["environment"] != "test" || restore.Timeout.String() != "5m0s" {
 		t.Fatalf("restore opts = %+v", restore)
 	}
 	defaultRestore, err := parseAdminBackupCommand("restore", append(append([]string{}, common...),
-		"--backup-id", "bk_1", "--target-tenant-id", "tnt_2", "--wait"))
+		"--backup-id", "bk_1", "--wait"))
 	if err != nil {
 		t.Fatal(err)
 	}

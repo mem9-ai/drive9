@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -72,12 +73,14 @@ func TestRunAdminBackupWaitFailurePrintsPolledState(t *testing.T) {
 func TestRunAdminRestoreWaitRolledBackPrintsPolledState(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/tenants/tnt_1/backups/bk_1/restores":
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/tenants/tnt_1/backups/bk_1/restore-jobs":
 			w.WriteHeader(http.StatusAccepted)
-			_ = json.NewEncoder(w).Encode(map[string]any{"restore_id": "rs_1", "backup_id": "bk_1", "status": "pending"})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/tenants/tnt_1/backups/bk_1/restores/rs_1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"restore_id": "rs_1", "backup_id": "bk_1", "status": "pending",
+				"target": map[string]any{"tenant_id": "tnt_new", "display_name": "restored-workspace", "api_key": "target-owner-token"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/tenants/tnt_1/backups/bk_1/restore-jobs/rs_1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"restore_id": "rs_1", "status": "rolled_back", "last_error": "manifest row count mismatch",
+				"source": map[string]any{"tenant_id": "tnt_1"}, "target": map[string]any{"tenant_id": "tnt_new"},
 			})
 		default:
 			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
@@ -89,7 +92,7 @@ func TestRunAdminRestoreWaitRolledBackPrintsPolledState(t *testing.T) {
 	opts := backupRunOptions(t, srv.URL)
 	opts.Command = "restore"
 	opts.BackupID = "bk_1"
-	opts.TargetID = "tnt_2"
+	opts.DisplayName = "restored-workspace"
 	var err error
 	out := captureStdout(t, func() { err = runAdminBackup(opts) })
 	if err == nil || !strings.Contains(err.Error(), "status rolled_back") {
@@ -465,5 +468,157 @@ func TestWaitAdminJobTimeoutKeepsEarlierConcreteError(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "context deadline exceeded") {
 		t.Fatalf("error = %v, the deadline hid the concrete error", err)
+	}
+}
+
+// TestRunAdminRestorePrintsTheCreatedTargetAndToken pins the create response of
+// a restore: the command creates the file system, so the caller needs its id,
+// display name and the one-time owner token that cannot be read again.
+func TestRunAdminRestorePrintsTheCreatedTargetAndToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/admin/tenants/tnt_1/backups/bk_1/restore-jobs" {
+			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var body struct {
+			DisplayName string            `json:"display_name"`
+			Label       map[string]string `json:"label"`
+		}
+		raw, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(raw, &body); err != nil || body.DisplayName != "restored-workspace" || body.Label["team"] != "ai" {
+			t.Errorf("restore body = %s", raw)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"restore_id": "rs_1", "backup_id": "bk_1", "status": "pending",
+			"source": map[string]any{"tenant_id": "tnt_1", "display_name": "source-workspace"},
+			"target": map[string]any{"tenant_id": "tnt_new", "display_name": "restored-workspace", "api_key": "target-owner-token"},
+		})
+	}))
+	defer srv.Close()
+
+	opts := backupRunOptions(t, srv.URL)
+	opts.Command = "restore"
+	opts.BackupID = "bk_1"
+	opts.DisplayName = "restored-workspace"
+	opts.Labels = map[string]string{"team": "ai"}
+	opts.Wait = false
+	var err error
+	out := captureStdout(t, func() { err = runAdminBackup(opts) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"target": {`, `"display_name": "restored-workspace"`, `"api_key": "target-owner-token"`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("printed output missing %s: %s", want, out)
+		}
+	}
+}
+
+// TestRunAdminRestoreWaitKeepsTheCreatedTargetToken pins the --wait path: the
+// polled row does not carry the create-only target display name and one-time
+// token, so a successful wait must merge them back instead of printing a
+// restored file system without its key.
+func TestRunAdminRestoreWaitKeepsTheCreatedTargetToken(t *testing.T) {
+	shortenPoll(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/restore-jobs"):
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"restore_id": "rs_1", "backup_id": "bk_1", "status": "pending",
+				"source": map[string]any{"tenant_id": "tnt_1", "display_name": "source-workspace"},
+				"target": map[string]any{"tenant_id": "tnt_new", "display_name": "restored-workspace", "api_key": "target-owner-token"},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/restore-jobs/rs_1"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"restore_id": "rs_1", "backup_id": "bk_1", "status": "ready",
+				"source": map[string]any{"tenant_id": "tnt_1", "display_name": "source-workspace"},
+				"target": map[string]any{"tenant_id": "tnt_new", "display_name": "restored-workspace"},
+			})
+		default:
+			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	opts := backupRunOptions(t, srv.URL)
+	opts.Command = "restore"
+	opts.BackupID = "bk_1"
+	opts.DisplayName = "restored-workspace"
+	opts.Wait = true
+	var err error
+	out := captureStdout(t, func() { err = runAdminBackup(opts) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"status": "ready"`, `"display_name": "restored-workspace"`, `"api_key": "target-owner-token"`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("printed output missing %s: %s", want, out)
+		}
+	}
+}
+
+// failStdout makes every stdout write fail, standing in for a full or closed
+// output. Linux' /dev/full reports ENOSPC on write; other systems skip.
+func failStdout(t *testing.T) {
+	t.Helper()
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skipf("no /dev/full: %v", err)
+	}
+	old := os.Stdout
+	os.Stdout = full
+	t.Cleanup(func() {
+		os.Stdout = old
+		_ = full.Close()
+	})
+}
+
+// TestRunAdminRestoreWaitFailureKeepsTheOutputError pins the error the caller
+// gets when a --wait restore both times out (or ends failed) and the terminal row
+// cannot be written: the wait error and the output error must both survive,
+// because the printed row is the only place the target token appears.
+func TestRunAdminRestoreWaitFailureKeepsTheOutputError(t *testing.T) {
+	shortenPoll(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/restore-jobs"):
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"restore_id": "rs_1", "backup_id": "bk_1", "status": "pending",
+				"source": map[string]any{"tenant_id": "tnt_1"},
+				"target": map[string]any{"tenant_id": "tnt_new", "display_name": "restored-workspace", "api_key": "target-owner-token"},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/restore-jobs/rs_1"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"restore_id": "rs_1", "backup_id": "bk_1", "status": "rolled_back",
+				"last_error": "manifest row count mismatch",
+				"source":     map[string]any{"tenant_id": "tnt_1"},
+				"target":     map[string]any{"tenant_id": "tnt_new"},
+			})
+		default:
+			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	opts := backupRunOptions(t, srv.URL)
+	opts.Command = "restore"
+	opts.BackupID = "bk_1"
+	opts.Wait = true
+	failStdout(t)
+	err := runAdminBackup(opts)
+	if err == nil {
+		t.Fatal("restore reported success with unwritable output")
+	}
+	if !strings.Contains(err.Error(), "status rolled_back") {
+		t.Fatalf("error = %v, want the terminal state", err)
+	}
+	if !strings.Contains(err.Error(), "output error:") {
+		t.Fatalf("error = %v, want the output error preserved", err)
 	}
 }
