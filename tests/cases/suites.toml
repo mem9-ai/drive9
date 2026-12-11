@@ -619,6 +619,18 @@ no_mount = true
 timeout = "20m"
 
 [[case]]
+name = "drive9/api/backup-restore-api"
+tier = "daily-prod-ext"
+no_mount = true
+timeout = "30m"
+
+[[case]]
+name = "drive9/cli/backup-restore-cli"
+tier = "daily-prod-ext"
+no_mount = true
+timeout = "30m"
+
+[[case]]
 name = "drive9/cli/object-auth-sts"
 tier = "daily-prod-ext"
 no_mount = true

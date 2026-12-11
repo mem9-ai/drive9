@@ -1,0 +1,120 @@
+package cli
+
+import (
+	"strings"
+	"testing"
+)
+
+// TestAdminBackupCommandValidation pins the refusals that exist so a bad command
+// line fails before a request is made. The server would reject the same calls,
+// but a flag that is only meaningful for another subcommand silently doing
+// nothing is worse than an error: the caller believes it took effect.
+func TestAdminBackupCommandValidation(t *testing.T) {
+	base := []string{
+		"--server", "http://127.0.0.1:1",
+		"--tenant-id", "tnt_1",
+		"--tidbcloud-public-key", "pub",
+		"--tidbcloud-private-key", "priv",
+	}
+	with := func(extra ...string) []string {
+		out := append([]string{}, base...)
+		return append(out, extra...)
+	}
+	tests := []struct {
+		name    string
+		command string
+		args    []string
+		want    string
+	}{
+		{name: "get needs backup id", command: "get", args: with(), want: "--backup-id"},
+		{name: "delete needs backup id", command: "delete", args: with(), want: "--backup-id"},
+		{name: "restores needs backup id", command: "restores", args: with(), want: "--backup-id"},
+		{name: "restore needs target", command: "restore", args: with("--backup-id", "bk_1"), want: "--target-tenant-id"},
+		{name: "restore needs backup id", command: "restore", args: with("--target-tenant-id", "tnt_2"), want: "--backup-id"},
+		{name: "wait only for create and restore", command: "list", args: with("--wait"), want: "--wait is only valid"},
+		{name: "backup id not valid on list", command: "list", args: with("--backup-id", "bk_1"), want: "--backup-id is only valid for"},
+		{name: "target only for restore", command: "create", args: with("--target-tenant-id", "tnt_2"), want: "only valid for backup restore"},
+		{name: "restore id only for restores", command: "get", args: with("--backup-id", "bk_1", "--restore-id", "rs_1"), want: "--restore-id is only valid for"},
+		{name: "limit range", command: "list", args: with("--limit", "0"), want: "--limit must be"},
+		{name: "limit only for list", command: "get", args: with("--backup-id", "bk_1", "--limit", "5"), want: "--limit is only valid"},
+		{name: "before only for list", command: "create", args: with("--before", "2026-01-02T03:04:05Z"), want: "--before is only valid"},
+		{name: "timeout needs wait", command: "create", args: with("--timeout", "1s"), want: "--timeout is only meaningful with --wait"},
+		{name: "days on create", command: "create", args: with("--days", "30"), want: "only valid with setting set"},
+		{name: "limit cap", command: "list", args: with("--limit", "101"), want: "--limit must be"},
+		{name: "before format", command: "list", args: with("--before", "yesterday"), want: "--before must be an RFC3339"},
+		{name: "setting set needs days", command: "setting", args: with("set"), want: "--days"},
+		{name: "setting set rejects zero days", command: "setting", args: with("set", "--days", "0"), want: "--days must be between 1 and 180"},
+		{name: "setting set rejects 181 days", command: "setting", args: with("set", "--days", "181"), want: "--days must be between 1 and 180"},
+		{name: "setting takes one verb", command: "setting", args: with("set", "clear", "--days", "30"), want: "setting takes one verb"},
+		{name: "days only with setting set", command: "setting", args: with("--days", "30"), want: "only valid with setting set"},
+		{name: "empty tenant id", command: "create", args: with("--tenant-id", ""), want: "--tenant-id must not be empty"},
+		{name: "whitespace backup id", command: "get", args: with("--backup-id", "  "), want: "--backup-id must not be empty"},
+		{name: "timeout needs wait on restore", command: "restore", args: with("--backup-id", "bk_1", "--target-tenant-id", "tnt_2", "--timeout", "5m"), want: "--timeout is only meaningful with --wait"},
+		{name: "unknown flag", command: "create", args: with("--backup", "x"), want: "unknown flag"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := parseAdminBackupCommand(tt.command, tt.args)
+			if err == nil {
+				t.Fatalf("parse accepted %v", tt.args)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %q, want it to mention %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// TestAdminBackupCommandParsesValidCall pins the options a well-formed call
+// produces, including the defaults a script relies on: the backup wait deadline
+// (30m), the restore deadline (1h) and the setting subcommand default (get).
+func TestAdminBackupCommandParsesValidCall(t *testing.T) {
+	common := []string{
+		"--server", "http://127.0.0.1:1",
+		"--tidbcloud-public-key", "pub",
+		"--tidbcloud-private-key", "priv",
+		"--tenant-id", "tnt_1",
+	}
+	create, err := parseAdminBackupCommand("create", append(append([]string{}, common...), "--wait", "--json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if create.Tenant.TenantID != "tnt_1" || !create.Wait || !create.AsJSON {
+		t.Fatalf("create opts = %+v", create)
+	}
+	if create.Timeout != adminBackupWaitDefault {
+		t.Fatalf("create timeout = %s, want %s", create.Timeout, adminBackupWaitDefault)
+	}
+
+	restore, err := parseAdminBackupCommand("restore", append(append([]string{}, common...),
+		"--backup-id", "bk_1", "--target-tenant-id", "tnt_2", "--wait", "--timeout", "5m"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restore.BackupID != "bk_1" || restore.TargetID != "tnt_2" || restore.Timeout.String() != "5m0s" {
+		t.Fatalf("restore opts = %+v", restore)
+	}
+	defaultRestore, err := parseAdminBackupCommand("restore", append(append([]string{}, common...),
+		"--backup-id", "bk_1", "--target-tenant-id", "tnt_2", "--wait"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaultRestore.Timeout != adminRestoreWaitDefault {
+		t.Fatalf("restore default timeout = %s, want %s", defaultRestore.Timeout, adminRestoreWaitDefault)
+	}
+
+	setting, err := parseAdminBackupCommand("setting", append(append([]string{}, common...), "set", "--days", "30"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if setting.Setting != "set" || setting.Days != 30 {
+		t.Fatalf("setting opts = %+v", setting)
+	}
+	defaultSetting, err := parseAdminBackupCommand("setting", append([]string{}, common...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaultSetting.Setting != "get" {
+		t.Fatalf("setting default = %q, want get", defaultSetting.Setting)
+	}
+}

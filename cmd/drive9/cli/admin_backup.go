@@ -1,0 +1,597 @@
+package cli
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/mem9-ai/drive9/pkg/client"
+)
+
+// adminBackupMaxLimit mirrors the server's page cap so an over-limit flag fails
+// locally instead of being clamped into an answer the caller did not ask for.
+const adminBackupMaxLimit = 100
+
+// adminBackupWaitPoll is a variable so a test can shorten the loop without a
+// five-second sleep; production never changes it.
+var adminBackupWaitPoll = 5 * time.Second
+
+const (
+	// A single submission or read is bounded so a server that stops reading the
+	// request body cannot block the command forever; the wait itself has its own
+	// deadline from --timeout.
+	adminBackupRequestTimeout = time.Minute
+	adminBackupWaitDefault    = 30 * time.Minute
+	adminRestoreWaitDefault   = time.Hour
+)
+
+// adminBackupOptions is one parsed `drive9 admin tenant backup ...` call.
+type adminBackupOptions struct {
+	Command   string
+	Tenant    adminTenantTarget
+	BackupID  string
+	RestoreID string
+	TargetID  string
+	Limit     int
+	Before    time.Time
+	Days      int
+	Wait      bool
+	Timeout   time.Duration
+	AsJSON    bool
+	Setting   string
+}
+
+func adminTenantBackup(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("%s", adminTenantBackupUsage())
+	}
+	switch args[0] {
+	case "-h", "-help", "--help", "help":
+		_, _ = fmt.Fprintln(os.Stdout, adminTenantBackupUsage())
+		return nil
+	case "create", "list", "get", "delete", "restore", "restores", "setting":
+		opts, err := parseAdminBackupCommand(args[0], args[1:])
+		if err != nil {
+			if errors.Is(err, errHelpRequested{}) {
+				return nil
+			}
+			return err
+		}
+		return runAdminBackup(opts)
+	default:
+		return fmt.Errorf("unknown admin tenant backup command %q\n%s", args[0], adminTenantBackupUsage())
+	}
+}
+
+// parseAdminBackupCommand parses one backup subcommand and refuses every flag the
+// selected subcommand does not use: silently ignoring `--limit` on `get` or
+// `--timeout` without `--wait` would tell the caller the option took effect.
+func parseAdminBackupCommand(command string, args []string) (adminBackupOptions, error) {
+	usage := adminTenantBackupUsage()
+	opts := adminBackupOptions{Command: command, Setting: "get"}
+	values := map[string]string{}
+	given := map[string]bool{}
+	settingVerb := ""
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "-h" || arg == "-help" || arg == "--help" || arg == "help" {
+			_, _ = fmt.Fprintln(os.Stdout, usage)
+			return adminBackupOptions{}, errHelpRequested{}
+		}
+		switch arg {
+		case "get", "set", "clear":
+			if command != "setting" {
+				return adminBackupOptions{}, fmt.Errorf("unexpected argument %q\n%s", arg, usage)
+			}
+			if settingVerb != "" {
+				return adminBackupOptions{}, fmt.Errorf("setting takes one verb, got %q and %q", settingVerb, arg)
+			}
+			settingVerb = arg
+			opts.Setting = arg
+		case "--wait":
+			opts.Wait, given["wait"] = true, true
+		case "--json":
+			opts.AsJSON = true
+		case "--server", "--region-code", "--tenant-id", "--tidbcloud-public-key",
+			"--tidbcloud-private-key", "--backup-id", "--restore-id", "--target-tenant-id",
+			"--limit", "--before", "--days", "--timeout":
+			if i+1 >= len(args) {
+				return adminBackupOptions{}, fmt.Errorf("%s requires an argument", arg)
+			}
+			i++
+			name := strings.TrimPrefix(arg, "--")
+			values[name], given[name] = args[i], true
+		default:
+			return adminBackupOptions{}, fmt.Errorf("unknown flag %q\n%s", arg, usage)
+		}
+	}
+	for name, isSet := range given {
+		if isSet && name != "wait" && strings.TrimSpace(values[name]) == "" {
+			return adminBackupOptions{}, fmt.Errorf("--%s must not be empty", name)
+		}
+	}
+	opts.BackupID = strings.TrimSpace(values["backup-id"])
+	opts.RestoreID = strings.TrimSpace(values["restore-id"])
+	opts.TargetID = strings.TrimSpace(values["target-tenant-id"])
+	if raw := values["limit"]; raw != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || n <= 0 || n > adminBackupMaxLimit {
+			return adminBackupOptions{}, fmt.Errorf("--limit must be an integer from 1 to %d", adminBackupMaxLimit)
+		}
+		opts.Limit = n
+	}
+	if raw := values["before"]; raw != "" {
+		parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
+		if err != nil {
+			return adminBackupOptions{}, fmt.Errorf("--before must be an RFC3339 timestamp such as 2026-01-02T03:04:05Z")
+		}
+		opts.Before = parsed
+	}
+	if raw := values["days"]; raw != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil {
+			return adminBackupOptions{}, fmt.Errorf("--days must be an integer from 1 to 180")
+		}
+		opts.Days = n
+	}
+	if raw := values["timeout"]; raw != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(raw))
+		if err != nil || d <= 0 {
+			return adminBackupOptions{}, fmt.Errorf("--timeout must be a positive duration such as 30m")
+		}
+		opts.Timeout = d
+	}
+	if err := validateAdminBackupFlags(command, opts, given); err != nil {
+		return adminBackupOptions{}, err
+	}
+	if opts.Timeout == 0 {
+		if command == "restore" {
+			opts.Timeout = adminRestoreWaitDefault
+		} else {
+			opts.Timeout = adminBackupWaitDefault
+		}
+	}
+	target, err := resolveAdminTenantTarget(values["server"], values["region-code"], values["tenant-id"],
+		values["tidbcloud-public-key"], values["tidbcloud-private-key"])
+	if err != nil {
+		return adminBackupOptions{}, err
+	}
+	opts.Tenant = target
+	return opts, nil
+}
+
+// validateAdminBackupFlags applies each subcommand's option set. The rules are
+// explicit per flag so a new subcommand cannot inherit an option by accident.
+func validateAdminBackupFlags(command string, opts adminBackupOptions, given map[string]bool) error {
+	onlyFor := func(flag string, commands ...string) error {
+		if !given[flag] {
+			return nil
+		}
+		for _, c := range commands {
+			if command == c {
+				return nil
+			}
+		}
+		return fmt.Errorf("--%s is only valid for backup %s", flag, strings.Join(commands, ", "))
+	}
+	for _, rule := range []struct {
+		flag     string
+		commands []string
+	}{
+		{"backup-id", []string{"get", "delete", "restore", "restores"}},
+		{"restore-id", []string{"restores"}},
+		{"target-tenant-id", []string{"restore"}},
+		{"limit", []string{"list"}},
+		{"before", []string{"list"}},
+		{"wait", []string{"create", "restore"}},
+		{"timeout", []string{"create", "restore"}},
+	} {
+		if err := onlyFor(rule.flag, rule.commands...); err != nil {
+			return err
+		}
+	}
+	if given["days"] && (command != "setting" || opts.Setting != "set") {
+		return fmt.Errorf("--days is only valid with setting set")
+	}
+	switch command {
+	case "get", "delete", "restore", "restores":
+		if opts.BackupID == "" {
+			return fmt.Errorf("admin tenant backup %s requires --backup-id", command)
+		}
+		if command == "restore" && opts.TargetID == "" {
+			return fmt.Errorf("admin tenant backup restore requires --target-tenant-id")
+		}
+	case "setting":
+		if opts.Setting == "set" {
+			if !given["days"] {
+				return fmt.Errorf("admin tenant backup setting set requires --days")
+			}
+			if opts.Days < 1 || opts.Days > 180 {
+				return fmt.Errorf("--days must be between 1 and 180")
+			}
+		}
+	}
+	if given["timeout"] && !opts.Wait {
+		return fmt.Errorf("--timeout is only meaningful with --wait")
+	}
+	return nil
+}
+
+func runAdminBackup(opts adminBackupOptions) error {
+	baseCtx := context.Background()
+	requestCtx, cancelRequest := context.WithTimeout(baseCtx, adminBackupRequestTimeout)
+	defer cancelRequest()
+	c := newPacingClient(opts.Tenant.Server, "")
+	switch opts.Command {
+	case "create":
+		backup, err := c.AdminCreateBackup(requestCtx, opts.Tenant.TenantID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
+		if err != nil {
+			return quotaAPIError("create backup", err)
+		}
+		if opts.Wait {
+			waited, waitErr := waitAdminBackup(baseCtx, c, opts, backup.BackupID)
+			if waitErr != nil {
+				// The polled row carries the terminal state; the accepted POST row is
+				// only the fallback when the first poll failed. Either way it is
+				// printed, and its id stays in the error, so get/delete can follow up.
+				if waited != nil {
+					backup = waited
+				}
+				_ = printAdminBackupOne(backup, opts.AsJSON)
+				return fmt.Errorf("backup %s: %w", backup.BackupID, waitErr)
+			}
+			backup = waited
+		}
+		return printAdminBackupOne(backup, opts.AsJSON)
+	case "list":
+		page, err := c.AdminListBackups(requestCtx, opts.Tenant.TenantID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey, opts.Limit, opts.Before)
+		if err != nil {
+			return quotaAPIError("list backups", err)
+		}
+		if opts.AsJSON {
+			return writeJSON(page)
+		}
+		if err := printAdminBackupRows(page.Items); err != nil {
+			return err
+		}
+		if page.NextBefore != nil {
+			_, _ = fmt.Fprintf(os.Stdout, "next_before: %s\n", page.NextBefore.UTC().Format(time.RFC3339Nano))
+		}
+		return nil
+	case "get":
+		backup, err := c.AdminGetBackup(requestCtx, opts.Tenant.TenantID, opts.BackupID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
+		if err != nil {
+			return quotaAPIError("get backup", err)
+		}
+		return printAdminBackupOne(backup, opts.AsJSON)
+	case "delete":
+		if err := c.AdminDeleteBackup(requestCtx, opts.Tenant.TenantID, opts.BackupID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey); err != nil {
+			return quotaAPIError("delete backup", err)
+		}
+		if opts.AsJSON {
+			return writeJSON(map[string]any{"backup_id": opts.BackupID, "deleted": true})
+		}
+		_, _ = fmt.Fprintf(os.Stdout, "deleted backup %s\n", opts.BackupID)
+		return nil
+	case "restore":
+		restore, err := c.AdminCreateRestore(requestCtx, opts.Tenant.TenantID, opts.BackupID, opts.TargetID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
+		if err != nil {
+			return quotaAPIError("create restore", err)
+		}
+		if opts.Wait {
+			waited, waitErr := waitAdminRestore(baseCtx, c, opts, restore.RestoreID)
+			if waitErr != nil {
+				if waited != nil {
+					restore = waited
+				}
+				_ = printAdminRestoreOne(restore, opts.AsJSON)
+				return fmt.Errorf("restore %s: %w", restore.RestoreID, waitErr)
+			}
+			restore = waited
+		}
+		return printAdminRestoreOne(restore, opts.AsJSON)
+	case "restores":
+		if opts.RestoreID != "" {
+			restore, err := c.AdminGetRestore(requestCtx, opts.Tenant.TenantID, opts.BackupID, opts.RestoreID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
+			if err != nil {
+				return quotaAPIError("get restore", err)
+			}
+			return printAdminRestoreOne(restore, opts.AsJSON)
+		}
+		list, err := c.AdminListRestores(requestCtx, opts.Tenant.TenantID, opts.BackupID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
+		if err != nil {
+			return quotaAPIError("list restores", err)
+		}
+		if opts.AsJSON {
+			return writeJSON(list)
+		}
+		return printAdminRestoreRows(list.Items)
+	case "setting":
+		switch opts.Setting {
+		case "get":
+			setting, err := c.AdminGetBackupSetting(requestCtx, opts.Tenant.TenantID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
+			if err != nil {
+				return quotaAPIError("get backup setting", err)
+			}
+			return printAdminRetention(setting, opts.AsJSON)
+		case "set":
+			setting, err := c.AdminSetBackupRetention(requestCtx, opts.Tenant.TenantID, opts.Days, opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
+			if err != nil {
+				return quotaAPIError("set backup retention", err)
+			}
+			return printAdminRetention(setting, opts.AsJSON)
+		case "clear":
+			if err := c.AdminClearBackupSetting(requestCtx, opts.Tenant.TenantID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey); err != nil {
+				return quotaAPIError("clear backup setting", err)
+			}
+			if opts.AsJSON {
+				return writeJSON(map[string]any{"tenant_id": opts.Tenant.TenantID, "cleared": true})
+			}
+			_, _ = fmt.Fprintln(os.Stdout, "cleared backup setting")
+			return nil
+		}
+	}
+	return fmt.Errorf("unknown admin tenant backup command %q", opts.Command)
+}
+
+// adminJobOutcome is one poll's evaluation: whether the job is terminal, whether
+// it succeeded, and the status/detail used to explain a failure or a timeout.
+type adminJobOutcome struct {
+	done   bool
+	ok     bool
+	status string
+	detail string
+}
+
+// waitAdminJob is the single wait loop behind backups and restores. The deadline
+// covers the requests and the sleeps: the context carries it into every GET, so a
+// stalled response cannot outlive --timeout, a sleep never overshoots it, and
+// transient poll errors (429, 5xx, transport) are retried until it expires.
+func waitAdminJob[T any](ctx context.Context, opts adminBackupOptions,
+	fetch func(context.Context) (T, error), evaluate func(T) adminJobOutcome) (T, error) {
+	deadline := time.Now().Add(opts.Timeout)
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	var last T
+	lastStatus := "unknown"
+	var lastErr error
+	for {
+		// Each poll gets its own bound so a response that stalls mid-body cannot
+		// hold the wait open until the whole --timeout expires.
+		row, err := func() (T, error) {
+			fetchCtx, cancelFetch := context.WithTimeout(waitCtx, adminBackupRequestTimeout)
+			defer cancelFetch()
+			return fetch(fetchCtx)
+		}()
+		switch {
+		case err != nil && adminBackupPermanent(err):
+			// A permanent poll error wins over the deadline: it explains the wait
+			// better than "timed out" and must not be hidden by it.
+			return last, err
+		case err != nil:
+			// A deadline that cut this poll off is not worth reporting over an
+			// earlier concrete transient error; keep that error when there is one.
+			if waitCtx.Err() == nil || !errors.Is(err, context.DeadlineExceeded) || (lastErr == nil && lastStatus == "unknown") {
+				lastErr = err
+			}
+			if waitCtx.Err() != nil {
+				return last, adminBackupTimeoutError(opts.Timeout, lastStatus, lastErr)
+			}
+		default:
+			last = row
+			lastErr = nil
+			outcome := evaluate(row)
+			lastStatus = outcome.status
+			if outcome.done {
+				if !outcome.ok {
+					return last, fmt.Errorf("status %s: %s", outcome.status, adminBackupErrorMessage(outcome.detail))
+				}
+				return last, nil
+			}
+		}
+		if err := adminBackupSleep(waitCtx, deadline); err != nil {
+			return last, adminBackupTimeoutError(opts.Timeout, lastStatus, lastErr)
+		}
+	}
+}
+
+// adminBackupTimeoutError is the one timeout shape, including the last transient
+// poll error when there was one: "timed out (status unknown)" alone hides whether
+// the worker or the network was at fault.
+func adminBackupTimeoutError(timeout time.Duration, status string, lastErr error) error {
+	if lastErr != nil {
+		return fmt.Errorf("timed out after %s (status %s; last error: %w)", timeout, status, lastErr)
+	}
+	return fmt.Errorf("timed out after %s (status %s)", timeout, status)
+}
+
+// adminBackupPermanent reports whether a poll error cannot be fixed by retrying.
+// The classification is inverted at the boundary, like the migration client does:
+// only the closed set of answers this program can prove is permanent is listed,
+// and everything else is a wire failure worth another poll — RST_STREAM, GOAWAY,
+// a refused or dropped connection, a timeout, a truncated body. Enumerating
+// transport types would leak: the stdlib answers GOAWAY with an unexported type
+// that implements neither As, Unwrap nor net.Error.
+func adminBackupPermanent(err error) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, context.Canceled):
+		// The caller gave up, or the CLI was interrupted.
+		return true
+	case errors.Is(err, client.ErrAdminBackupResponse):
+		return true
+	}
+	var status *client.StatusError
+	if errors.As(err, &status) {
+		// 429 and 5xx are pacing or server-side failures; every other status is the
+		// server's final answer, refused redirects (http.ErrUseLastResponse)
+		// included.
+		return status.StatusCode != http.StatusTooManyRequests && status.StatusCode < 500
+	}
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return true
+	}
+	var recordErr tls.RecordHeaderError
+	if errors.As(err, &recordErr) {
+		return true
+	}
+	var alertErr tls.AlertError
+	return errors.As(err, &alertErr)
+}
+
+func waitAdminBackup(ctx context.Context, c *client.Client, opts adminBackupOptions, backupID string) (*client.AdminBackup, error) {
+	return waitAdminJob(ctx, opts,
+		func(ctx context.Context) (*client.AdminBackup, error) {
+			return c.AdminGetBackup(ctx, opts.Tenant.TenantID, backupID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
+		},
+		func(backup *client.AdminBackup) adminJobOutcome {
+			done, ok := client.AdminBackupDone(backup.Status)
+			return adminJobOutcome{done: done, ok: ok, status: backup.Status, detail: backup.LastError}
+		})
+}
+
+func waitAdminRestore(ctx context.Context, c *client.Client, opts adminBackupOptions, restoreID string) (*client.AdminRestore, error) {
+	return waitAdminJob(ctx, opts,
+		func(ctx context.Context) (*client.AdminRestore, error) {
+			return c.AdminGetRestore(ctx, opts.Tenant.TenantID, opts.BackupID, restoreID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
+		},
+		func(restore *client.AdminRestore) adminJobOutcome {
+			done, ok := client.AdminRestoreDone(restore.Status)
+			return adminJobOutcome{done: done, ok: ok, status: restore.Status, detail: restore.LastError}
+		})
+}
+
+// adminBackupSleep waits one poll interval, capped by the remaining deadline, and
+// reports the deadline as an error instead of sleeping past it.
+func adminBackupSleep(ctx context.Context, deadline time.Time) error {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return context.DeadlineExceeded
+	}
+	sleep := adminBackupWaitPoll
+	if remaining < sleep {
+		sleep = remaining
+	}
+	timer := time.NewTimer(sleep)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func adminBackupErrorMessage(msg string) string {
+	if strings.TrimSpace(msg) == "" {
+		return "no error reported"
+	}
+	return msg
+}
+
+func printAdminBackupOne(backup *client.AdminBackup, asJSON bool) error {
+	if asJSON {
+		return writeJSON(backup)
+	}
+	_, _ = fmt.Fprintf(os.Stdout, "backup %s %s\n", backup.BackupID, backup.Status)
+	return printAdminBackupRows([]client.AdminBackup{*backup})
+}
+
+func printAdminBackupRows(items []client.AdminBackup) error {
+	if len(items) == 0 {
+		_, _ = fmt.Fprintln(os.Stderr, "no backups")
+		return nil
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(w, "ID\tSTATUS\tPHASE\tROWS\tOBJECTS\tBYTES\tCREATED\tEXPIRES")
+	for _, b := range items {
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d\t%d\t%s\t%s\n",
+			b.BackupID, b.Status, emptyAsDash(b.Phase), b.RowCount, b.ObjectCount, b.ObjectBytes,
+			b.CreatedAt.UTC().Format(time.RFC3339), formatAdminBackupTime(b.ExpiresAt))
+	}
+	return w.Flush()
+}
+
+func printAdminRestoreOne(restore *client.AdminRestore, asJSON bool) error {
+	if asJSON {
+		return writeJSON(restore)
+	}
+	_, _ = fmt.Fprintf(os.Stdout, "restore %s %s\n", restore.RestoreID, restore.Status)
+	return printAdminRestoreRows([]client.AdminRestore{*restore})
+}
+
+func printAdminRestoreRows(items []client.AdminRestore) error {
+	if len(items) == 0 {
+		_, _ = fmt.Fprintln(os.Stderr, "no restores")
+		return nil
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(w, "ID\tSTATUS\tPHASE\tTARGET\tCREATED\tCOMPLETED")
+	for _, r := range items {
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			r.RestoreID, r.Status, emptyAsDash(r.Phase), r.TargetTenantID,
+			r.CreatedAt.UTC().Format(time.RFC3339), formatAdminBackupTime(r.CompletedAt))
+	}
+	return w.Flush()
+}
+
+func printAdminRetention(setting *client.AdminBackupSetting, asJSON bool) error {
+	if asJSON {
+		return writeJSON(setting)
+	}
+	source := setting.Retention.Source
+	if source == "" {
+		source = "default"
+	}
+	_, _ = fmt.Fprintf(os.Stdout, "%d days (%s)\n", setting.Retention.Days, source)
+	return nil
+}
+
+func formatAdminBackupTime(t *time.Time) string {
+	if t == nil {
+		return "-"
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func adminTenantBackupUsage() string {
+	return `usage: drive9 admin tenant backup <command> [arguments]
+
+commands:
+  create --tenant-id ID [--wait]          queue a backup; --wait polls until ready or failed
+  list --tenant-id ID [--limit N] [--before RFC3339]
+                                          list a tenant's backups, newest first
+  get --tenant-id ID --backup-id ID       show one backup
+  delete --tenant-id ID --backup-id ID    delete an archive and release its pins
+  restore --tenant-id ID --backup-id ID --target-tenant-id ID [--wait]
+                                          rebuild a backup into an existing empty tenant
+  restores --tenant-id ID --backup-id ID [--restore-id ID]
+                                          list a backup's restores, or show one
+  setting [get|set|clear] --tenant-id ID [--days N]
+                                          read, set (1-180 days) or clear the tenant's backup setting
+
+flags:
+  --server URL                     server URL (default: active context server)
+  --region-code CODE               TiDBCloud Mode region code; ignored when --server is set
+  --tenant-id ID                   source tenant for every backup command
+  --tidbcloud-public-key KEY       TiDB Cloud public key
+  --tidbcloud-private-key KEY      TiDB Cloud private key
+  --backup-id ID                   backup id (bk_...)
+  --restore-id ID                  restore id (rs_...) with restores
+  --target-tenant-id ID            restore target; must be an existing empty tenant
+  --limit N                        backups: page size (default 20, max 100)
+  --before RFC3339                 backups: page older than this created_at cursor
+  --days N                         setting set: the tenant's retention window, 1-180 days
+  --wait                           create/restore: poll until the job finishes
+  --timeout DURATION               with --wait: deadline (default 30m create, 1h restore)
+  --json                           print the API response as JSON`
+}

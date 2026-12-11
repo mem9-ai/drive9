@@ -511,6 +511,8 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 				{Command: "drive9 admin tenant set-quota --region-code aws-ap-southeast-1 --tenant-id tnt_xxx --max-storage-size 102400 --tidbcloud-spending-limit 10000 --tidbcloud-public-key <public-key> --tidbcloud-private-key <private-key>", Desc: "set TiDBCloud Mode tenant quota"},
 				{Command: "drive9 admin tenant generate-token --region-code aws-ap-southeast-1 --tenant-id tnt_xxx --token-only --tidbcloud-public-key <public-key> --tidbcloud-private-key <private-key>", Desc: "mint a TiDBCloud Mode tenant owner token"},
 				{Command: "drive9 admin tenant events --tenant-id tnt_xxx --all --status failed --tidbcloud-public-key <public-key> --tidbcloud-private-key <private-key>", Desc: "read a filesystem's change event log, failures only"},
+				{Command: "drive9 admin tenant backup create --tenant-id tnt_xxx --wait --tidbcloud-public-key <public-key> --tidbcloud-private-key <private-key>", Desc: "back up a tenant and wait for the archive"},
+				{Command: "drive9 admin tenant backup restore --tenant-id tnt_xxx --backup-id bk_xxx --target-tenant-id tnt_empty --wait --tidbcloud-public-key <public-key> --tidbcloud-private-key <private-key>", Desc: "restore a backup into an empty tenant"},
 				{Command: "drive9 admin pool create --region-code aws-ap-southeast-1 --pool-size 10 --tidbcloud-public-key <public-key> --tidbcloud-private-key <private-key>", Desc: "create a TiDBCloud Mode tenant pool"},
 				{Command: "drive9 admin pool get --region-code aws-ap-southeast-1 --tidbcloud-public-key <public-key> --tidbcloud-private-key <private-key>", Desc: "show tenant pool free size"},
 			},
