@@ -3,6 +3,7 @@ package writeback
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -230,9 +231,38 @@ func TestCloseSyncFlushConflictDoesNotRePutOrStrandOnRelease(t *testing.T) {
 	if got := fs.StatusOf(flushErr); got != gofuse.EIO {
 		t.Fatalf("Flush status = %v (err=%v), want EIO", got, flushErr)
 	}
+	if !errors.Is(flushErr, client.ErrConflict) {
+		t.Fatalf("Flush err = %v, want wrapped client.ErrConflict", flushErr)
+	}
 	if wbCache.HasMeta("/51.mp3") {
 		t.Fatal("rejected close-sync conflict left stale .meta stranded in wbCache")
 	}
+
+	// While the descriptor stays open without a replacement landing, every
+	// subsequent durability barrier must keep surfacing the rejected
+	// generation's conflict error stickily without re-PUTting the same bytes.
+	for i := 0; i < 2; i++ {
+		syncErr := res.Handle.Sync(ctx)
+		if got := fs.StatusOf(syncErr); got != gofuse.EIO {
+			t.Fatalf("Sync #%d after rejected Flush status = %v (err=%v), want EIO", i+1, got, syncErr)
+		}
+		if !errors.Is(syncErr, client.ErrConflict) {
+			t.Fatalf("Sync #%d after rejected Flush err = %v, want wrapped client.ErrConflict", i+1, syncErr)
+		}
+	}
+	if bh, ok := res.Handle.(*bufferingHandle); ok {
+		drainErr := bh.DrainFlush(ctx)
+		if got := fs.StatusOf(drainErr); got != gofuse.EIO {
+			t.Fatalf("DrainFlush after rejected Flush status = %v (err=%v), want EIO", got, drainErr)
+		}
+	} else {
+		t.Fatalf("expected *bufferingHandle, got %T", res.Handle)
+	}
+	repeatFlushErr := res.Handle.Flush(ctx)
+	if got := fs.StatusOf(repeatFlushErr); got != gofuse.EIO {
+		t.Fatalf("repeat Flush after rejected Flush status = %v (err=%v), want EIO", got, repeatFlushErr)
+	}
+
 	if err := res.Handle.Release(ctx); err != nil {
 		t.Fatalf("Release after conflict: %v", err)
 	}
@@ -242,7 +272,7 @@ func TestCloseSyncFlushConflictDoesNotRePutOrStrandOnRelease(t *testing.T) {
 	putsAfterRelease := putCount
 	mu.Unlock()
 	if putsAfterRelease != 1 {
-		t.Fatalf("PUT count after failed Flush + Release = %d, want 1 (no duplicate 409 re-PUT)", putsAfterRelease)
+		t.Fatalf("PUT count after failed Flush + Sync + DrainFlush + repeat Flush + Release = %d, want 1 (no duplicate 409 re-PUT)", putsAfterRelease)
 	}
 
 	// Retry open(O_TRUNC) + write + close must succeed cleanly without tripping
@@ -541,4 +571,309 @@ func TestFsyncMapsWriteCacheHTTPStatusErrors(t *testing.T) {
 		t.Fatalf("Sync status = %v (err=%v), want EAGAIN", got, syncErr)
 	}
 	_ = res.Handle.Release(ctx)
+}
+
+func TestCloseSyncConflictDurabilityRecoveryLifecycle(t *testing.T) {
+	newConflictEnv := func(t *testing.T) (
+		*fs.Chain,
+		*Writeback,
+		*staging.WriteBackCache,
+		func(conflict bool),
+		func() (string, int64, int),
+	) {
+		t.Helper()
+		var (
+			mu          sync.Mutex
+			exists      = true
+			forceReject = true
+			rev         int64 = 1
+			data              = []byte("foreign-v1")
+			putCount    int
+		)
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.Method {
+			case http.MethodHead:
+				if putCount == 0 || !exists {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+				w.Header().Set("X-Dat9-IsDir", "false")
+				w.Header().Set("X-Dat9-Revision", strconv.FormatInt(rev, 10))
+				w.WriteHeader(http.StatusOK)
+			case http.MethodGet:
+				if !exists {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("X-Dat9-Revision", strconv.FormatInt(rev, 10))
+				_, _ = w.Write(data)
+			case http.MethodPut:
+				putCount++
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				exp, err := strconv.ParseInt(r.Header.Get("X-Dat9-Expected-Revision"), 10, 64)
+				if err != nil {
+					exp = -1
+				}
+				if forceReject && exp == 0 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					_, _ = io.WriteString(w, `{"error":"revision conflict: base path exists"}`)
+					return
+				}
+				if exp > 0 && exp != rev {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					_, _ = io.WriteString(w, `{"error":"revision conflict: base revision changed"}`)
+					return
+				}
+				exists = true
+				data = append(data[:0], body...)
+				rev++
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]int64{"revision": rev})
+			case http.MethodDelete:
+				exists = false
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(ts.Close)
+
+		cl := client.New(ts.URL, "")
+		cl.SetSmallFileThresholdForTests(1 << 20)
+		wbCache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wb, err := New(Options{
+			Policy:     PolicyCloseSync,
+			Client:     cl,
+			WriteCache: wbCache,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := wb.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+		terminal, err := core.New(cl, core.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := fs.NewChain(wb, terminal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		setConflict := func(conflict bool) {
+			mu.Lock()
+			forceReject = conflict
+			if !conflict {
+				exists = false
+			}
+			mu.Unlock()
+		}
+		state := func() (string, int64, int) {
+			mu.Lock()
+			defer mu.Unlock()
+			return string(data), rev, putCount
+		}
+		return ch, wb, wbCache, setConflict, state
+	}
+
+	t.Run("replacement_lands_via_flush_retires_sticky_sync_error", func(t *testing.T) {
+		ch, _, wbCache, setConflict, state := newConflictEnv(t)
+		ctx := context.Background()
+
+		res, err := ch.Dispatch(ctx, &fs.Op{
+			Kind:  fs.OpCreate,
+			Path:  "/recover-flush.mp3",
+			Flags: uint32(syscall.O_CREAT | syscall.O_WRONLY | syscall.O_TRUNC),
+			Mode:  0o644,
+		})
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if err := res.Handle.Write(ctx, 0, []byte("attempt-1")); err != nil {
+			t.Fatalf("write v1: %v", err)
+		}
+		if err := res.Handle.Flush(ctx); fs.StatusOf(err) != gofuse.EIO {
+			t.Fatalf("Flush v1 = %v, want EIO", err)
+		}
+		if err := res.Handle.Sync(ctx); fs.StatusOf(err) != gofuse.EIO {
+			t.Fatalf("Sync after rejected Flush = %v, want EIO", err)
+		}
+
+		// Once the conflict clears, a replacement write that lands via Flush
+		// must retire the sticky conflict error for subsequent barriers.
+		setConflict(false)
+		if err := res.Handle.Write(ctx, 0, []byte("attempt-2")); err != nil {
+			t.Fatalf("write v2: %v", err)
+		}
+		if err := res.Handle.Flush(ctx); err != nil {
+			t.Fatalf("Flush v2: %v", err)
+		}
+		if err := res.Handle.Sync(ctx); err != nil {
+			t.Fatalf("Sync after replacement Flush = %v, want nil", err)
+		}
+		if bh, ok := res.Handle.(*bufferingHandle); ok {
+			if err := bh.DrainFlush(ctx); err != nil {
+				t.Fatalf("DrainFlush after replacement Flush = %v, want nil", err)
+			}
+		}
+		if err := res.Handle.Release(ctx); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+		if wbCache.HasMeta("/recover-flush.mp3") {
+			t.Fatal("wbCache should be clean after replacement landed")
+		}
+		gotData, gotRev, puts := state()
+		if gotData != "attempt-2" || gotRev != 2 || puts != 2 {
+			t.Fatalf("state = (%q, rev=%d, puts=%d), want (%q, rev=2, puts=2)", gotData, gotRev, puts, "attempt-2")
+		}
+	})
+
+	t.Run("replacement_lands_via_sync_retires_sticky_error", func(t *testing.T) {
+		ch, _, _, setConflict, state := newConflictEnv(t)
+		ctx := context.Background()
+
+		res, err := ch.Dispatch(ctx, &fs.Op{
+			Kind:  fs.OpCreate,
+			Path:  "/recover-sync.mp3",
+			Flags: uint32(syscall.O_CREAT | syscall.O_WRONLY | syscall.O_TRUNC),
+			Mode:  0o644,
+		})
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if err := res.Handle.Write(ctx, 0, []byte("attempt-1")); err != nil {
+			t.Fatalf("write v1: %v", err)
+		}
+		if err := res.Handle.Flush(ctx); fs.StatusOf(err) != gofuse.EIO {
+			t.Fatalf("Flush v1 = %v, want EIO", err)
+		}
+		if err := res.Handle.Sync(ctx); fs.StatusOf(err) != gofuse.EIO {
+			t.Fatalf("Sync after rejected Flush = %v, want EIO", err)
+		}
+
+		setConflict(false)
+		if err := res.Handle.Write(ctx, 0, []byte("attempt-2")); err != nil {
+			t.Fatalf("write v2: %v", err)
+		}
+		if err := res.Handle.Sync(ctx); err != nil {
+			t.Fatalf("Sync v2 = %v, want nil", err)
+		}
+		if err := res.Handle.Sync(ctx); err != nil {
+			t.Fatalf("repeat Sync after v2 landed = %v, want nil", err)
+		}
+		if err := res.Handle.Flush(ctx); err != nil {
+			t.Fatalf("Flush after v2 landed = %v, want nil", err)
+		}
+		if err := res.Handle.Release(ctx); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+		gotData, gotRev, puts := state()
+		if gotData != "attempt-2" || gotRev != 2 || puts != 2 {
+			t.Fatalf("state = (%q, rev=%d, puts=%d), want (%q, rev=2, puts=2)", gotData, gotRev, puts, "attempt-2")
+		}
+	})
+
+	t.Run("unrelated_handle_landing_does_not_clear_rejected_descriptor_error", func(t *testing.T) {
+		ch, wb, _, _, state := newConflictEnv(t)
+		ctx := context.Background()
+
+		h1Res, err := ch.Dispatch(ctx, &fs.Op{
+			Kind:  fs.OpCreate,
+			Path:  "/other-writer.mp3",
+			Flags: uint32(syscall.O_CREAT | syscall.O_WRONLY | syscall.O_TRUNC),
+			Mode:  0o644,
+		})
+		if err != nil {
+			t.Fatalf("create h1: %v", err)
+		}
+		if err := h1Res.Handle.Write(ctx, 0, []byte("h1-rejected")); err != nil {
+			t.Fatalf("write h1: %v", err)
+		}
+		if err := h1Res.Handle.Flush(ctx); fs.StatusOf(err) != gofuse.EIO {
+			t.Fatalf("Flush h1 = %v, want EIO", err)
+		}
+
+		// A separate handle overwrites and lands its own image; h1's bytes
+		// never landed, so h1's durability barriers must remain failed.
+		h2Res, err := ch.Dispatch(ctx, &fs.Op{
+			Kind:  fs.OpCreate,
+			Path:  "/other-writer.mp3",
+			Flags: uint32(syscall.O_WRONLY | syscall.O_TRUNC),
+		})
+		if err != nil {
+			t.Fatalf("open h2: %v", err)
+		}
+		if err := h2Res.Handle.Write(ctx, 0, []byte("h2-landed")); err != nil {
+			t.Fatalf("write h2: %v", err)
+		}
+		if err := h2Res.Handle.Flush(ctx); err != nil {
+			t.Fatalf("Flush h2: %v", err)
+		}
+		if err := h2Res.Handle.Release(ctx); err != nil {
+			t.Fatalf("Release h2: %v", err)
+		}
+
+		if err := h1Res.Handle.Sync(ctx); fs.StatusOf(err) != gofuse.EIO {
+			t.Fatalf("h1 Sync after unrelated h2 landing = %v, want EIO", err)
+		}
+		if err := h1Res.Handle.Release(ctx); err != nil {
+			t.Fatalf("Release h1: %v", err)
+		}
+		wb.uploader.WaitPath("/other-writer.mp3")
+
+		gotData, gotRev, puts := state()
+		if gotData != "h2-landed" || gotRev != 2 || puts != 2 {
+			t.Fatalf("state = (%q, rev=%d, puts=%d), want (%q, rev=2, puts=2)", gotData, gotRev, puts, "h2-landed")
+		}
+	})
+
+	t.Run("unlink_retires_rejected_conflict_on_anonymous_descriptor", func(t *testing.T) {
+		ch, _, _, _, _ := newConflictEnv(t)
+		ctx := context.Background()
+
+		res, err := ch.Dispatch(ctx, &fs.Op{
+			Kind:  fs.OpCreate,
+			Path:  "/anon-conflict.mp3",
+			Flags: uint32(syscall.O_CREAT | syscall.O_WRONLY | syscall.O_TRUNC),
+			Mode:  0o644,
+		})
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if err := res.Handle.Write(ctx, 0, []byte("attempt-1")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := res.Handle.Flush(ctx); fs.StatusOf(err) != gofuse.EIO {
+			t.Fatalf("Flush = %v, want EIO", err)
+		}
+		if err := res.Handle.Sync(ctx); fs.StatusOf(err) != gofuse.EIO {
+			t.Fatalf("Sync before unlink = %v, want EIO", err)
+		}
+		if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpUnlink, Path: "/anon-conflict.mp3"}); err != nil {
+			t.Fatalf("unlink: %v", err)
+		}
+		if err := res.Handle.Sync(ctx); err != nil {
+			t.Fatalf("Sync after unlink = %v, want nil", err)
+		}
+		if err := res.Handle.Flush(ctx); err != nil {
+			t.Fatalf("Flush after unlink = %v, want nil", err)
+		}
+		if err := res.Handle.Release(ctx); err != nil {
+			t.Fatalf("Release after unlink = %v, want nil", err)
+		}
+	})
 }
