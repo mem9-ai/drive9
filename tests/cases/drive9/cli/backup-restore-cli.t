@@ -1,8 +1,8 @@
 #!/bin/sh
 # drive9/cli/backup-restore-cli: `[prod-ext]` per-tenant logical backup and restore through the CLI
 # (`--no-mount`).
-# Requires `DRIVE9_TIDBCLOUD_PUBLIC_KEY` / `DRIVE9_TIDBCLOUD_PRIVATE_KEY`: a restore needs a real
-# second tenant, so the case provisions the target and discards it again.
+# Requires `DRIVE9_TIDBCLOUD_PUBLIC_KEY` / `DRIVE9_TIDBCLOUD_PRIVATE_KEY`: a restore creates the
+# new file system itself, so the case only has to discard what it created.
 #
 # The round trip covers both storage shapes on purpose: the small file is DB-inline (the archive
 # pins no objects), and the large file is object-backed (the archive pins one, and the restore
@@ -18,7 +18,7 @@ export CLI="$CLI"
 RUN_TAG="$$-$(date +%s)"
 SMALL_NAME="backup-small-$RUN_TAG.txt"
 LARGE_NAME="backup-large-$RUN_TAG.bin"
-TARGET_JSON="$RUN_DIR/backup-target.json"
+RESTORE_JSON="$RUN_DIR/backup-restore.json"
 BACKUP_JSON="$RUN_DIR/backup.json"
 export RUN_TAG SMALL_NAME LARGE_NAME
 
@@ -34,8 +34,8 @@ admin() {
 # the backup) and deleted as soon as the bytes are verified, which bounds what a hard
 # kill can leave behind.
 cleanup() {
-    if [ -f "$TARGET_JSON" ]; then
-        tid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("tenant_id",""))' "$TARGET_JSON" 2>/dev/null || true)
+    if [ -f "$RESTORE_JSON" ]; then
+        tid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("target_tenant_id",""))' "$RESTORE_JSON" 2>/dev/null || true)
         if [ -n "$tid" ]; then
             admin tenant delete --tenant-id "$tid" >/dev/null 2>&1 || true
         fi
@@ -105,30 +105,23 @@ assert d["object_count"] >= 1, d
 assert d["expires_at"], d
 PY
 
-    # Only now provision the empty target, so a failure before the restore leaves nothing.
-    admin tenant create --json > "$RUN_DIR/backup-target.json"
-    tgt_id=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"tenant_id\"])" "$RUN_DIR/backup-target.json")
-    tgt_key=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"api_key\"])" "$RUN_DIR/backup-target.json")
-    deadline=$(( $(date +%s) + 360 ))
-    active=0
-    while [ "$(date +%s)" -lt "$deadline" ]; do
-        st=$(d9-http -H "Authorization: Bearer $tgt_key" "$SERVER/v1/status" 2>/dev/null || true)
-        if python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1] or \"{}\").get(\"status\")==\"active\" else 1)" "$st" 2>/dev/null; then
-            active=1
-            break
-        fi
-        sleep 5
-    done
-    test "$active" = "1"
-
+    # The restore creates the target file system itself: the response names it and
+    # carries its one-time owner token, which is the only copy of that token.
     bid=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"backup_id\"])" "$RUN_DIR/backup.json")
     admin tenant backup restore --tenant-id "$TENANT" --backup-id "$bid" \
-        --target-tenant-id "$tgt_id" --wait --timeout 12m --json > "$RUN_DIR/backup-restore.json"
-    python3 - "$RUN_DIR/backup-restore.json" <<"PY"
+        --display-name "backup-restore-cli-$RUN_TAG" \
+        --label "case=backup-restore-cli" \
+        --wait --timeout 12m --json > "$RUN_DIR/backup-restore.json"
+    python3 - "$RUN_DIR/backup-restore.json" "$RUN_TAG" <<"PY"
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["status"] == "ready", d
+assert d["target_tenant_id"] and d["target_tenant_id"] != d["source_tenant_id"], d
+assert d["target_display_name"] == "backup-restore-cli-" + sys.argv[2], d
+assert d["target_api_key"], d
 PY
+    tgt_id=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"target_tenant_id\"])" "$RUN_DIR/backup-restore.json")
+    tgt_key=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"target_api_key\"])" "$RUN_DIR/backup-restore.json")
 
     # Both shapes have to come back byte for byte.
     env HOME="$HOME_DIR" DRIVE9_SERVER="$SERVER" DRIVE9_API_KEY="$tgt_key" \
@@ -146,7 +139,7 @@ PY
     # than leaving it to the trap. The archive is deleted through the CLI on the happy
     # path too, so a broken delete subcommand cannot hide behind the trap.
     admin tenant delete --tenant-id "$tgt_id" >/dev/null
-    rm -f "$RUN_DIR/backup-target.json"
+    rm -f "$RUN_DIR/backup-restore.json"
     admin tenant backup delete --tenant-id "$TENANT" --backup-id "$bid" >/dev/null
     rm -f "$RUN_DIR/backup.json"
 '

@@ -54,13 +54,17 @@ func TestAdminBackupClientRoundTrip(t *testing.T) {
 		case "POST /v1/admin/tenants/tnt_1/backups/bk_1/restores":
 			raw, _ := io.ReadAll(r.Body)
 			var body struct {
-				TargetTenantID string `json:"target_tenant_id"`
+				DisplayName string            `json:"display_name"`
+				Label       map[string]string `json:"label"`
 			}
-			if err := json.Unmarshal(raw, &body); err != nil || body.TargetTenantID != targetID {
+			if err := json.Unmarshal(raw, &body); err != nil || body.DisplayName != "restored-workspace" || body.Label["team"] != "ai" {
 				t.Errorf("restore body = %s", raw)
 			}
 			w.WriteHeader(http.StatusAccepted)
-			_ = json.NewEncoder(w).Encode(map[string]any{"restore_id": restoreID, "backup_id": backupID, "target_tenant_id": targetID, "status": "pending"})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"restore_id": restoreID, "backup_id": backupID, "target_tenant_id": targetID, "status": "pending",
+				"target_display_name": "restored-workspace", "target_api_key": "target-owner-token",
+			})
 		case "GET /v1/admin/tenants/tnt_1/backups/bk_1/restores":
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{"restore_id": restoreID, "status": "ready"}}})
 		case "GET /v1/admin/tenants/tnt_1/backups/bk_1/restores/rs_1":
@@ -104,9 +108,14 @@ func TestAdminBackupClientRoundTrip(t *testing.T) {
 	if err := c.AdminDeleteBackup(ctx, tenantID, backupID, "pub", "priv"); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	restore, err := c.AdminCreateRestore(ctx, tenantID, backupID, targetID, "pub", "priv")
+	restore, err := c.AdminCreateRestore(ctx, tenantID, backupID, AdminRestoreCreateRequest{
+		DisplayName: "restored-workspace", Label: map[string]string{"team": "ai"},
+	}, "pub", "priv")
 	if err != nil || restore.RestoreID != restoreID || restore.TargetTenantID != targetID {
 		t.Fatalf("restore = %+v, %v", restore, err)
+	}
+	if restore.TargetDisplayName != "restored-workspace" || restore.TargetAPIKey != "target-owner-token" {
+		t.Fatalf("restore target fields = %+v", restore)
 	}
 	restores, err := c.AdminListRestores(ctx, tenantID, backupID, "pub", "priv")
 	if err != nil || len(restores.Items) != 1 || restores.Items[0].RestoreID != restoreID {
@@ -213,11 +222,7 @@ func TestAdminBackupRejectsEmptyIDsLocally(t *testing.T) {
 		{"get empty backup", func() error { _, err := c.AdminGetBackup(ctx, "tnt_1", "", "pub", "priv"); return err }},
 		{"delete empty backup", func() error { return c.AdminDeleteBackup(ctx, "tnt_1", "", "pub", "priv") }},
 		{"restore empty backup", func() error {
-			_, err := c.AdminCreateRestore(ctx, "tnt_1", "", "tnt_2", "pub", "priv")
-			return err
-		}},
-		{"restore empty target", func() error {
-			_, err := c.AdminCreateRestore(ctx, "tnt_1", "bk_1", " ", "pub", "priv")
+			_, err := c.AdminCreateRestore(ctx, "tnt_1", "", AdminRestoreCreateRequest{}, "pub", "priv")
 			return err
 		}},
 		{"list restores empty backup", func() error { _, err := c.AdminListRestores(ctx, "tnt_1", "", "pub", "priv"); return err }},

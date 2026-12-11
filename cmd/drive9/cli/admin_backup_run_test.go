@@ -89,7 +89,7 @@ func TestRunAdminRestoreWaitRolledBackPrintsPolledState(t *testing.T) {
 	opts := backupRunOptions(t, srv.URL)
 	opts.Command = "restore"
 	opts.BackupID = "bk_1"
-	opts.TargetID = "tnt_2"
+	opts.DisplayName = "restored-workspace"
 	var err error
 	out := captureStdout(t, func() { err = runAdminBackup(opts) })
 	if err == nil || !strings.Contains(err.Error(), "status rolled_back") {
@@ -465,5 +465,50 @@ func TestWaitAdminJobTimeoutKeepsEarlierConcreteError(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "context deadline exceeded") {
 		t.Fatalf("error = %v, the deadline hid the concrete error", err)
+	}
+}
+
+// TestRunAdminRestorePrintsTheCreatedTargetAndToken pins the create response of
+// a restore: the command creates the file system, so the caller needs its id,
+// display name and the one-time owner token that cannot be read again.
+func TestRunAdminRestorePrintsTheCreatedTargetAndToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/admin/tenants/tnt_1/backups/bk_1/restores" {
+			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var body struct {
+			DisplayName string            `json:"display_name"`
+			Label       map[string]string `json:"label"`
+		}
+		raw, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(raw, &body); err != nil || body.DisplayName != "restored-workspace" || body.Label["team"] != "ai" {
+			t.Errorf("restore body = %s", raw)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"restore_id": "rs_1", "backup_id": "bk_1", "source_tenant_id": "tnt_1",
+			"target_tenant_id": "tnt_new", "target_display_name": "restored-workspace",
+			"target_api_key": "target-owner-token", "status": "pending",
+		})
+	}))
+	defer srv.Close()
+
+	opts := backupRunOptions(t, srv.URL)
+	opts.Command = "restore"
+	opts.BackupID = "bk_1"
+	opts.DisplayName = "restored-workspace"
+	opts.Labels = map[string]string{"team": "ai"}
+	opts.Wait = false
+	var err error
+	out := captureStdout(t, func() { err = runAdminBackup(opts) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"target_tenant_id": "tnt_new"`, `"target_display_name": "restored-workspace"`, `"target_api_key": "target-owner-token"`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("printed output missing %s: %s", want, out)
+		}
 	}
 }

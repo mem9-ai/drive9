@@ -59,6 +59,19 @@ type AdminRestore struct {
 	UpdatedAt      time.Time  `json:"updated_at"`
 	CompletedAt    *time.Time `json:"completed_at,omitempty"`
 	LastError      string     `json:"last_error,omitempty"`
+	// TargetDisplayName and TargetAPIKey are set only on the create response.
+	// The key is the created file system's one-time owner token and cannot be
+	// read again.
+	TargetDisplayName string `json:"target_display_name,omitempty"`
+	TargetAPIKey      string `json:"target_api_key,omitempty"`
+}
+
+// AdminRestoreCreateRequest names the file system a restore creates. A restore
+// never merges an archive into live metadata, so there is no target tenant to
+// pass: the server provisions the new file system from these fields.
+type AdminRestoreCreateRequest struct {
+	DisplayName string            `json:"display_name,omitempty"`
+	Label       map[string]string `json:"label,omitempty"`
 }
 
 // AdminRestoreList is the restores of one backup, newest first.
@@ -287,23 +300,16 @@ func (c *Client) AdminDeleteBackup(ctx context.Context, tenantID, backupID, publ
 	return c.doAdminBackupRequest(ctx, http.MethodDelete, target, publicKey, privateKey, nil, nil)
 }
 
-// AdminCreateRestore rebuilds one backup into an empty tenant of the same
-// organization. The target must already exist; provisioning it is a normal
-// tenant create.
-func (c *Client) AdminCreateRestore(ctx context.Context, tenantID, backupID, targetTenantID, publicKey, privateKey string) (*AdminRestore, error) {
+// AdminCreateRestore creates a file system from one backup. The server
+// provisions the target in the caller's organization and returns it with its
+// one-time owner token; the source tenant may already be deleted.
+func (c *Client) AdminCreateRestore(ctx context.Context, tenantID, backupID string, request AdminRestoreCreateRequest, publicKey, privateKey string) (*AdminRestore, error) {
 	base, err := c.adminBackupItemURL(tenantID, backupID)
 	if err != nil {
 		return nil, err
 	}
-	targetID := strings.TrimSpace(targetTenantID)
-	if targetID == "" {
-		return nil, errors.New("admin backup: target tenant id is required")
-	}
-	in := struct {
-		TargetTenantID string `json:"target_tenant_id"`
-	}{TargetTenantID: targetID}
 	var out AdminRestore
-	if err := c.doAdminBackupRequest(ctx, http.MethodPost, base+"/restores", publicKey, privateKey, in, &out); err != nil {
+	if err := c.doAdminBackupRequest(ctx, http.MethodPost, base+"/restores", publicKey, privateKey, request, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

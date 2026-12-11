@@ -616,8 +616,9 @@ func ExampleClient_quota() {
 		})
 		_ = credentialClient.AdminDeleteObjectBackend(ctx, created.ID, tidbCloudPublicKey, tidbCloudPrivateKey)
 	}
-	// Backups are metadata snapshots with a pinned object set; a restore rebuilds an
-	// existing empty tenant from one. Both need TiDB Cloud control-plane credentials.
+	// Backups are metadata snapshots with a pinned object set; a restore creates a new
+	// file system from one and returns its one-time owner token. Both need TiDB Cloud
+	// control-plane credentials.
 	backup, backupErr := credentialClient.AdminCreateBackup(ctx, tenantID, tidbCloudPublicKey, tidbCloudPrivateKey)
 	if backupErr == nil && backup != nil {
 		_ = backup.BackupID
@@ -633,10 +634,13 @@ func ExampleClient_quota() {
 		}
 		_, _ = credentialClient.AdminListBackups(ctx, tenantID, tidbCloudPublicKey, tidbCloudPrivateKey, 10, time.Time{})
 		_, _ = credentialClient.AdminGetBackup(ctx, tenantID, backup.BackupID, tidbCloudPublicKey, tidbCloudPrivateKey)
-		restore, restoreErr := credentialClient.AdminCreateRestore(ctx, tenantID, backup.BackupID, "target-tenant-id", tidbCloudPublicKey, tidbCloudPrivateKey)
+		restore, restoreErr := credentialClient.AdminCreateRestore(ctx, tenantID, backup.BackupID, drive9.AdminRestoreCreateRequest{DisplayName: "restored-workspace"}, tidbCloudPublicKey, tidbCloudPrivateKey)
 		if restoreErr == nil && restore != nil {
 			_ = restore.RestoreID
 			_ = restore.Status
+			_ = restore.TargetTenantID
+			_ = restore.TargetDisplayName
+			_ = restore.TargetAPIKey
 			if done, ok := drive9.AdminRestoreDone(restore.Status); done {
 				_ = ok
 			}
