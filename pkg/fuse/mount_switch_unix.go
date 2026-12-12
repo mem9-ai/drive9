@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
@@ -25,6 +26,7 @@ type mountViewSwitch struct {
 	remoteRoot   string
 	actorID      string
 	journalPath  string
+	toolScopeKey string
 	journal      *mountstate.SwitchJournal
 	adapter      *viewRequestFS
 	current      *mountRuntime
@@ -64,6 +66,106 @@ func (s *mountViewSwitch) currentRuntime() *mountRuntime {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.current
+}
+
+func (s *mountViewSwitch) toolMounts(ctx context.Context, update *mountcontrol.ToolMountUpdate) (map[string]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f := s.current.fs
+	if f.tools == nil {
+		return nil, errors.New("mount has not enabled published tools")
+	}
+	current := *f.tools.Load()
+	selection := make(map[string]string, len(current))
+	for path, tool := range current {
+		selection[path] = tool.layer
+	}
+	if update == nil {
+		return selection, nil
+	}
+	path, layer := update.Path, update.LayerID
+	if canon, err := viewprotocol.CanonicalizeViewPath(path); err != nil || canon != path || path == "/" {
+		return nil, fmt.Errorf("invalid tool mount path %q", path)
+	}
+	before := selection[path]
+	if before == layer {
+		return selection, nil
+	}
+	if before != update.ExpectedLayerID {
+		return nil, fmt.Errorf("tool mount conflict at %q: current layer is %q", path, before)
+	}
+	if layer != "" {
+		selection[path] = layer
+	} else {
+		delete(selection, path)
+	}
+	next, err := makeToolMounts(s.baseClient, selection, current)
+	if err != nil {
+		return nil, err
+	}
+	if layer != "" {
+		if err := next[path].verifyRoot(ctx); err != nil {
+			return nil, err
+		}
+	}
+	replace := before != "" && layer != ""
+	top := f.toolRefreshTop(path, next, replace)
+	pause, err := s.adapter.admission.pausePath(path, top)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = pause.resume() }()
+	if err := pause.wait(ctx); err != nil {
+		return nil, err
+	}
+	checkWrites := func() error {
+		if before == "" && s.current.hasToolMountWrites(path) {
+			return fmt.Errorf("tool mount conflict at %q: %w", path, syscall.EBUSY)
+		}
+		return nil
+	}
+	if err := checkWrites(); err != nil {
+		return nil, err
+	}
+	// An already admitted rename may have removed a real parent while
+	// draining. Do not commit with a narrower fence than the projection.
+	if top != f.toolRefreshTop(path, next, replace) {
+		return nil, syscall.EBUSY
+	}
+	plan, retired := f.preparePathRefresh(path, top)
+	if err := plan.invalidate(ctx, s.notifier); err != nil {
+		return nil, err
+	}
+	commit := func() error {
+		if err := checkWrites(); err != nil {
+			return err
+		}
+		if err := mountstate.WriteToolMounts(s.toolScopeKey, selection); err != nil {
+			return err
+		}
+		f.tools.Store(&next)
+		return nil
+	}
+	if before == "" {
+		// Invalidation can trigger FORGET or RELEASE after the first wait.
+		// Only wait if atIdle didn't enter commit. A real write conflict is final.
+		for {
+			err = pause.atIdle(ctx, commit)
+			if err != errViewCallbacksActive {
+				break
+			}
+			if err := pause.wait(ctx); err != nil {
+				return nil, err
+			}
+		}
+	} else if err = ctx.Err(); err == nil {
+		err = commit()
+	}
+	if err != nil {
+		return nil, err
+	}
+	f.refreshPathCaches(path, top, retired)
+	return selection, nil
 }
 
 func (s *mountViewSwitch) executeUnbind(ctx context.Context, item mountstate.PendingUnbind) error {
@@ -272,6 +374,9 @@ func (s *mountViewSwitch) apply(ctx context.Context, req mountcontrol.SwitchRequ
 		return switchErrResp(req, mountcontrol.CodeSwitchUnsupported, "UNSUPPORTED", mountcontrol.ErrSwitchUnsupported)
 	}
 	isMain, layerRef, _ := req.NormalizedTarget()
+	if !isMain && s.cfg.publishedTools != nil && len(*s.cfg.publishedTools.Load()) != 0 {
+		return switchErrResp(req, mountcontrol.CodeSwitchUnsupported, "UNSUPPORTED", errors.New("published tools require the main view"))
+	}
 
 	if prior, ok := s.journal.Operation(req.OperationID); ok {
 		if prior.FromGeneration != req.ExpectedGeneration || req.Recover != prior.Recovery {

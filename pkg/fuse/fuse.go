@@ -2,9 +2,7 @@
 // pkg/fs composition framework. It owns kernel request translation, the
 // inode and handle tables, and fs.Context assembly: namespace operations
 // dispatch through the fs.Chain, data operations dispatch through fs.Handle
-// decorator chains captured at open time. The engine (remote transport) and
-// every policy arrive as fs.Handler plugins; nothing drive9-specific lives
-// here.
+// decorator chains captured at open time.
 package fuse
 
 import (
@@ -29,6 +27,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/text/unicode/norm"
 
+	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/dircache"
@@ -113,8 +112,11 @@ type Options struct {
 type FS struct {
 	layerFence           *layerMountBinding
 	gofuse.RawFileSystem // ENOSYS defaults for opcodes outside the fs vocabulary
+	tools                *atomic.Pointer[toolMounts]
+	publishedOpens       *publishedOpenCache
+	publishedBatch       *publishedSmallBatch
 
-	chain *fs.Chain
+	chain, toolChain *fs.Chain
 	// Ctx is the framework Context shared with every plugin. Its Inodes,
 	// Locks, and Notify members are implemented by this facade; Staging
 	// comes from Options; Events is owned here for anyone to emit into.
@@ -183,8 +185,9 @@ type FS struct {
 	negEntryTTL time.Duration
 	epoch       *epochTable
 
-	localDirAttrs bool
-	exclusive     bool
+	localDirAttrs          bool
+	publishedOverlayRoutes bool
+	exclusive              bool
 	// defaultPermissions mirrors the kernel mount option: when the kernel
 	// enforces permission checks, the daemon's open gate is redundant.
 	defaultPermissions bool
@@ -210,6 +213,7 @@ type FS struct {
 	// acceptance_facade_test.go to observe kernel dentry invalidation calls
 	// without mounting a kernel FUSE server; nil in production.
 	onInvalidateEntry func(parentIno uint64, name string)
+	onInvalidateAttr  func(ino uint64) // optional callback for attribute invalidation tests
 	// testUnlinkSurvivorRetryHook is an optional test-only callback invoked
 	// inside FS.Unlink's survivor convergence loop right before acquiring
 	// lockOpenNamePair(child, surv0). Nil in production.
@@ -400,6 +404,13 @@ func New(opts Options) (*FS, error) {
 		// replay the pre-reset entries for the rest of its pages).
 		f.viewMu.Lock()
 		f.viewGen.Add(1)
+		if f.publishedOpens != nil {
+			clear(f.publishedOpens.entries)
+		}
+		if f.publishedBatch != nil {
+			clear(f.publishedBatch.dirs)
+			f.publishedBatch.headMisses = publishedHeadMisses{}
+		}
 		if e.Kind == fs.EventCheckout {
 			f.readViewGen.Add(1)
 		}
@@ -408,7 +419,11 @@ func New(opts Options) (*FS, error) {
 		}
 		f.viewMu.Unlock()
 		for _, dh := range f.dirs.snapshot() {
-			dh.resetEntries()
+			// Published snapshots are private to the open descriptor. They can
+			// still serve names after an event gap without repopulating dentries.
+			if e.Kind != fs.EventUnverified || !dh.pinnedAtOpen {
+				dh.resetEntries()
+			}
 		}
 	}
 	f.events.On(fs.EventCheckout, invalidateView)
@@ -1272,14 +1287,25 @@ func (t *handleTable) drop(fh uint64) (*fileHandle, bool) {
 	return h, ok
 }
 
+const (
+	dirBindingCurrent uint32 = iota
+	dirBindingChildrenChanged
+	dirBindingRetired
+)
+
 type dirHandle struct {
-	readOnce    sync.Once
-	readToken   chan struct{}
-	path        string
-	ino         uint64
-	attr        fs.Attr
-	entries     []fs.Entry // stable snapshot for one enumeration sequence
-	snapshotSeq uint64     // inode metadata sequence captured before snapshot load
+	readOnce     sync.Once
+	readToken    chan struct{}
+	path         string
+	ino          uint64
+	attr         fs.Attr
+	entries      []fs.Entry // stable snapshot for one enumeration sequence
+	snapshotSeq  uint64     // inode metadata sequence captured before snapshot load
+	pinnedAtOpen bool
+	listed       bool // guarded by the read token
+
+	snapshotGen   uint64
+	bindingChange atomic.Uint32
 
 	// stale records a reset that could not take the read token: the next
 	// enumeration (which holds it) must drop the snapshot.
@@ -1605,6 +1631,9 @@ func (f *FS) fillEntryOut(path string, a *fs.Attr, isDir bool, out *gofuse.Entry
 		ino = f.inodes.Lookup(path, isDir, size, seed)
 	}
 	out.NodeId = ino
+	if isDir {
+		f.inodes.setProjectedDir(ino, a != nil && a.IsProjectedDirectory())
+	}
 	if a != nil {
 		hasUID, hasGID := ownerPresence(a)
 		if hasUID || hasGID {
@@ -1668,6 +1697,9 @@ func (f *FS) fillEntryOut(path string, a *fs.Attr, isDir bool, out *gofuse.Entry
 	if attrTTL < entryTTL {
 		entryTTL = attrTTL
 	}
+	if f.overlayPublishedPath(path) {
+		attrTTL, entryTTL = 0, 0
+	}
 	out.SetAttrTimeout(attrTTL)
 	out.SetEntryTimeout(entryTTL)
 }
@@ -1729,14 +1761,56 @@ func (f *FS) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string
 	ctx, cf := fuseCtx(cancel)
 	defer cf()
 	start := time.Now()
+	cache := f.publishedOpens
+	routed := f.needsPublishedOverlayCheck(child)
+	lockView := cache != nil || routed
+	var retired []retiredOverlayAlias
+	if routed {
+		gate := f.openNameLock(child)
+		gate.Lock()
+		defer func() {
+			gate.Unlock()
+			f.notifyOverlayAliases(retired)
+		}()
+	}
+	if cache != nil && !routed {
+		f.viewMu.Lock()
+		if attr, ok := f.publishedAttrsLocked(child, 0); ok {
+			f.fillEntryOut(child, &attr, attr.IsDir(), out)
+			f.viewMu.Unlock()
+			f.recordUnicodeSpelling(header.NodeId, name, child)
+			f.recordHandleOp(fs.OpLookup, start, nil, 0)
+			return gofuse.OK
+		}
+		f.viewMu.Unlock()
+	}
 	var res fs.Result
 	var err error
+	var evidence pathAttrEvidence
+	negTTL := f.negEntryTTL
 	deadline := time.Now().Add(namespaceViewQuietWait)
 	for attempt := 0; ; attempt++ {
-		gen := f.viewGen.Load()
-		res, err = f.dispatchErr(ctx, &fs.Op{Kind: fs.OpLookup, Path: child, Ino: header.NodeId, Kernel: header, Caller: fs.CallerFrom(*header)})
-		if gen == f.viewGen.Load() {
+		op := fs.Op{Kind: fs.OpLookup, Path: child, Ino: header.NodeId, Kernel: header, Caller: fs.CallerFrom(*header)}
+		res, evidence, err = f.dispatchPathAttr(ctx, &op, cache != nil)
+		if lockView {
+			f.viewMu.Lock()
+		}
+		if evidence.currentLocked(f, &op, routed) {
+			evidence.rememberLocked(f.publishedBatch)
+			if op.PublishedAttr != nil && op.PublishedAttr.Missing {
+				// Recheck the binding and overlay on the next kernel lookup.
+				negTTL = 0
+			}
+			if lockView {
+				defer f.viewMu.Unlock()
+			}
+			if routed && res.OverlayClaimed {
+				retired = f.noteOverlayClaimLocked(child)
+			}
 			break
+		}
+		if lockView {
+			f.viewMu.Unlock()
 		}
 		// A stale reply is retried regardless of its status: a delayed 404
 		// from the replaced view must not be cached as a negative entry
@@ -1754,12 +1828,16 @@ func (f *FS) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string
 		// v1 cached the negative entry only for genuine misses; other
 		// failures must not poison the name for the negative TTL.
 		if fs.IsNotFound(err) {
-			out.SetEntryTimeout(f.negEntryTTL)
+			out.SetEntryTimeout(negTTL)
 		}
 		return fs.StatusOf(err)
 	}
 	isDir := res.Attr != nil && res.Attr.IsDir()
 	f.fillEntryOut(child, res.Attr, isDir, out)
+	if cache != nil {
+		f.rememberPublishedAttrsLocked(child, out.NodeId, res.Attr)
+		f.rememberLookupPageLocked(child, out.NodeId, evidence.lookup, evidence)
+	}
 	f.recordUnicodeSpelling(header.NodeId, name, child)
 	return gofuse.OK
 }
@@ -1770,12 +1848,18 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	// a descriptor the tombstone answers ENOENT like every pathname op.
 	path, ok := f.dispatchPath(input.NodeId, input.Fh())
 	if !ok {
-		return gofuse.ENOENT
+		return f.overlayRetiredStatus(input.NodeId)
 	}
+	routed := f.needsPublishedOverlayCheck(path)
 	// An unlinked-while-open inode serves attrs from the entry (v1): the
 	// name is gone (negative row), but the open fd's fstat must keep
 	// answering with nlink=0 and the remembered size/mode.
-	if entry, ok := f.inodes.GetEntry(input.NodeId); ok && entry.Unlinked {
+	handle, hasHandle := f.handles.get(input.Fh())
+	pinned := false
+	if hasHandle && handle.ino == input.NodeId {
+		_, pinned = handle.h.(*publishedFileHandle)
+	}
+	if entry, ok := f.inodes.GetEntry(input.NodeId); ok && (entry.Unlinked || pinned) {
 		f.fillAttr(entryToAttr(entry), input.NodeId, &out.Attr)
 		out.SetTimeout(f.attrTTL)
 		return gofuse.OK
@@ -1783,12 +1867,25 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	// v1: the root and directories answer from the inode entry — directory
 	// attrs come from mkdir time and never revalidate (some deployments
 	// reject HEAD on directories outright). Only files refresh remotely.
-	if f.localDirAttrs {
+	tool, _, toolAncestor := f.toolScope(path)
+	if f.localDirAttrs && !routed && tool.client == nil && !toolAncestor {
 		if entry, ok := f.inodes.GetEntry(input.NodeId); ok && (input.NodeId == 1 || entry.IsDir) {
 			f.fillAttr(entryToAttr(entry), input.NodeId, &out.Attr)
 			out.SetTimeout(f.attrTTL)
 			return gofuse.OK
 		}
+	}
+	cachePathAttrs := !hasHandle && f.publishedOpens != nil
+	lockView := cachePathAttrs || routed
+	if cachePathAttrs && !routed {
+		f.viewMu.Lock()
+		if attr, ok := f.publishedAttrsLocked(path, input.NodeId); ok {
+			f.fillAttr(attr, input.NodeId, &out.Attr)
+			out.SetTimeout(f.attrTTL)
+			f.viewMu.Unlock()
+			return gofuse.OK
+		}
+		f.viewMu.Unlock()
 	}
 	ctx, cf := fuseCtx(cancel)
 	defer cf()
@@ -1796,12 +1893,42 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	var st gofuse.Status
 	deadline := time.Now().Add(namespaceViewQuietWait)
 	for attempt := 0; ; attempt++ {
-		gen := f.viewGen.Load()
-		res, st = f.dispatch(ctx, &fs.Op{Kind: fs.OpGetAttr, Path: path, Ino: input.NodeId, Fh: input.Fh(), Kernel: input, Caller: fs.CallerFrom(input.InHeader)})
-		if gen == f.viewGen.Load() {
+		op := fs.Op{Kind: fs.OpGetAttr, Path: path, Ino: input.NodeId, Fh: input.Fh(), Kernel: input, Caller: fs.CallerFrom(input.InHeader)}
+		start := time.Now()
+		result, evidence, err := f.dispatchPathAttr(ctx, &op, cachePathAttrs)
+		res, st = result, fs.StatusOf(err)
+		f.recordFuseOp(fs.OpGetAttr.String(), st, time.Since(start), 0)
+		if lockView {
+			f.viewMu.Lock()
+		}
+		if evidence.currentLocked(f, &op, routed) {
 			// This attempt dispatched against the CURRENT view: its
 			// result OR error (ENOENT/EACCES) is the answer.
+			var retired []retiredOverlayAlias
+			if lockView {
+				defer func() {
+					f.viewMu.Unlock()
+					f.notifyOverlayAliases(retired)
+				}()
+			}
+			if routed || (op.PublishedAttr != nil && op.PublishedAttr.Missing) {
+				if mapped, ok := f.inodes.GetInode(path); !ok || mapped != input.NodeId {
+					return gofuse.Status(syscall.ESTALE)
+				}
+			}
+			if cachePathAttrs {
+				evidence.rememberLocked(f.publishedBatch)
+			}
+			if routed && res.OverlayClaimed {
+				retired = f.noteOverlayClaimLocked(path)
+				if len(retired) != 0 {
+					return gofuse.Status(syscall.ESTALE)
+				}
+			}
 			break
+		}
+		if lockView {
+			f.viewMu.Unlock()
 		}
 		// A stale reply is retried regardless of its status: a delayed 404
 		// from the replaced view must not hide the new view's file.
@@ -1815,6 +1942,9 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	}
 	if res.Attr == nil {
 		return gofuse.EIO
+	}
+	if entry, ok := f.inodes.GetEntry(input.NodeId); ok && publishedIdentityChanged(entry.ResourceID, res.Attr.ResourceID) {
+		return gofuse.Status(syscall.ESTALE)
 	}
 	// v1 getAttrOnce wrote the fresh stat back into the inode entry: size,
 	// revision, mode, and identity update so later listing-driven views
@@ -1843,8 +1973,14 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	if res.Attr.ResourceID != "" || res.Attr.Nlink > 0 {
 		f.inodes.SetIdentityWithKind(input.NodeId, res.Attr.ResourceID, res.Attr.Nlink, res.Attr.IsDir())
 	}
+	if cachePathAttrs {
+		f.rememberPublishedAttrsLocked(path, input.NodeId, res.Attr)
+	}
 	f.fillAttr(*res.Attr, input.NodeId, &out.Attr)
 	out.SetTimeout(f.attrTTL)
+	if routed {
+		out.SetTimeout(0)
+	}
 	return gofuse.OK
 }
 
@@ -1966,6 +2102,12 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	if input.Valid&gofuse.FATTR_FH != 0 {
 		setattrFH = input.Fh
 	}
+	const attrMutation = gofuse.FATTR_MODE | gofuse.FATTR_UID | gofuse.FATTR_GID | gofuse.FATTR_SIZE |
+		gofuse.FATTR_ATIME | gofuse.FATTR_MTIME | gofuse.FATTR_ATIME_NOW | gofuse.FATTR_MTIME_NOW
+	mutating := input.Valid&attrMutation != 0
+	if _, pinned := f.openHandle(setattrFH).(*publishedFileHandle); mutating && pinned {
+		return gofuse.Status(syscall.EROFS)
+	}
 	path, ok := f.inodes.GetPath(input.NodeId)
 	if !ok {
 		if setattrFH != 0 {
@@ -1980,6 +2122,20 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	caller := fs.CallerFrom(input.InHeader)
 	ctx, cf := fuseCtx(cancel)
 	defer cf()
+	if mutating && f.tools != nil {
+		tool, _, ancestor := f.toolScope(path)
+		if (tool.client != nil || ancestor && entry != nil && entry.ProjectedDir) && f.toolRemoteOwned(ctx, path, caller) {
+			return gofuse.Status(syscall.EROFS)
+		}
+	}
+	if mutating && f.publishedDirectoryCandidate(path, entry) {
+		if f.needsPublishedOverlayCheck(path) && client.IsPublishedResourceID(entry.ResourceID) {
+			if st := f.checkPublishedOverlayOpen(ctx, entry, caller, f.viewGen.Load()); st != gofuse.OK {
+				return st
+			}
+		}
+		return gofuse.Status(syscall.EROFS)
+	}
 	// A path-level setattr (chmod/chown/truncate addressed by inode, no
 	// FATTR_FH) is a mutation of the name: without default_permissions the
 	// kernel does not check the path prefix, so the caller must hold SEARCH
@@ -1994,6 +2150,25 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	if f.layerFenced() {
 		return gofuse.EIO
 	}
+	uid, hasUID, gid, hasGID := resolveSetAttrOwner(input)
+	guarded := false
+	var issued *fs.Op
+	var dispatchOK, settled bool
+	var localOutcome fs.LocalSetAttrOutcome
+	var permissionGen uint64
+	if f.tracksOverlayPermissions() && (hasUID || hasGID || input.Valid&gofuse.FATTR_MODE != 0) {
+		scoped, ordinary, st := f.beginPermissionSetAttr(ctx, input.NodeId, path)
+		if st != gofuse.OK {
+			return st
+		}
+		if scoped != nil {
+			guarded, entry = true, scoped
+			permissionGen = f.viewGen.Load()
+			defer func() { f.finishPermissionSetAttr(entry, permissionGen, issued, dispatchOK, settled) }()
+		} else if ordinary != nil {
+			defer f.inodes.endUnscopedPermissionWrite(ordinary)
+		}
+	}
 	// v1: times and ownership are mount-local (the backend derives mtimes
 	// from writes and has no chown verb). Apply them before anything else
 	// so utimensat/chown never wait behind remote work, arming the local
@@ -2004,21 +2179,23 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	if atime, ok := input.GetATime(); ok {
 		f.inodes.SetLocalAtime(input.NodeId, atime)
 	}
-	if uid, hasUID, gid, hasGID := resolveSetAttrOwner(input); hasUID || hasGID {
+	if hasUID || hasGID {
 		if err := f.checkSetAttrOwnerForCaller(caller, entry, uid, hasUID, gid, hasGID); err != nil {
 			return gofuse.Status(err.(syscall.Errno))
 		}
-		f.inodes.UpdateOwner(input.NodeId, uid, gid, hasUID, hasGID)
-		// Ownership is mount-local (v1): chown must also refresh the cached
-		// listing entry so chain-level stats (renameguard class checks)
-		// resolve the entry's class by its real owner, not the mount's.
-		if e, ok := f.inodes.GetEntry(input.NodeId); ok {
-			f.Ctx.DirCache.Upsert(parentDirOf(e.Path), fs.DirEntryInfo{
-				Name: pathpkg.Base(e.Path), IsDir: e.IsDir, Size: e.Size,
-				Mtime: time.Now(), Mode: e.Mode, HasMode: e.HasMode,
-				Uid: uid, Gid: gid, HasUID: hasUID, HasGID: hasGID,
-				LocalMutation: true,
-			})
+		if !guarded {
+			f.inodes.UpdateOwner(input.NodeId, uid, gid, hasUID, hasGID)
+			// Ownership is mount-local (v1): chown must also refresh the cached
+			// listing entry so chain-level stats (renameguard class checks)
+			// resolve the entry's class by its real owner, not the mount's.
+			if e, ok := f.inodes.GetEntry(input.NodeId); ok {
+				f.Ctx.DirCache.Upsert(parentDirOf(e.Path), fs.DirEntryInfo{
+					Name: pathpkg.Base(e.Path), IsDir: e.IsDir, Size: e.Size,
+					Mtime: time.Now(), Mode: e.Mode, HasMode: e.HasMode,
+					Uid: uid, Gid: gid, HasUID: hasUID, HasGID: hasGID,
+					LocalMutation: true,
+				})
+			}
 		}
 	}
 	op := &fs.Op{Kind: fs.OpSetAttr, Path: path, Ino: input.NodeId, Fh: input.Fh, Kernel: input, Caller: fs.CallerFrom(input.InHeader), Size: -1}
@@ -2030,7 +2207,7 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		op.Handle = owner
 	}
 
-	if uid, hasUID, gid, hasGID := resolveSetAttrOwner(input); hasUID || hasGID {
+	if hasUID || hasGID {
 		op.SetUID, op.SetGID, op.HasSetUID, op.HasSetGID = uid, gid, hasUID, hasGID
 	}
 	if input.Valid&gofuse.FATTR_MODE != 0 {
@@ -2077,10 +2254,21 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 			op.Mtime = time.Unix(int64(input.Mtime), int64(input.Mtimensec))
 		}
 	}
+	if guarded {
+		if ctx.Err() != nil {
+			return gofuse.EAGAIN
+		}
+		op.LocalSetAttr = &localOutcome
+		if !f.stagePermissionSetAttr(entry, permissionGen, op) {
+			return gofuse.Status(syscall.ESTALE)
+		}
+		issued = op
+	}
 	res, st := f.dispatch(ctx, op)
 	if st != gofuse.OK {
 		return st
 	}
+	dispatchOK = true
 	f.mutated(fs.EventWrite, path)
 	if res.Attr == nil {
 		if res, st = f.dispatch(ctx, &fs.Op{Kind: fs.OpGetAttr, Path: path, Ino: input.NodeId}); st != gofuse.OK {
@@ -2089,6 +2277,19 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	}
 	if res.Attr == nil {
 		return gofuse.EIO
+	}
+	if guarded {
+		f.viewMu.RLock()
+		defer f.viewMu.RUnlock()
+		live, _ := f.inodes.GetEntry(input.NodeId)
+		ino, _ := f.inodes.GetInode(path)
+		readID := res.Attr.ResourceID
+		if ino != input.NodeId || f.viewGen.Load() != permissionGen || !samePermissionInode(entry, live) ||
+			publishedIdentityChanged(entry.ResourceID, readID) ||
+			(f.overlayPublishedPath(path) && client.IsPublishedResourceID(readID) && entry.ResourceID != readID) {
+			return gofuse.Status(syscall.ESTALE)
+		}
+		settled = true
 	}
 	// A chmod — or the mode the kernel merges into a chown for its
 	// kill-priv — arrives as permission bits, and the chain's probe reply
@@ -2119,7 +2320,9 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		// (v1 updates ctime on truncate).
 		f.inodes.UpdateMtime(input.NodeId, time.Now().Truncate(time.Second))
 	}
-	f.dirCacheUpsert(path, res.Attr)
+	if !guarded {
+		f.dirCacheUpsert(path, res.Attr)
+	}
 	f.fillAttr(*res.Attr, input.NodeId, &out.Attr)
 	out.SetTimeout(f.attrTTL)
 	return gofuse.OK
@@ -2189,7 +2392,8 @@ func (f *FS) Mkdir(cancel <-chan struct{}, input *gofuse.MkdirIn, name string, o
 	if dc != nil {
 		dc.MarkSessionCreatedDir(child)
 	}
-	if _, st := f.dispatch(ctx, &fs.Op{Kind: fs.OpMkdir, Path: child, Mode: input.Mode & 0o7777, Ino: input.NodeId, Kernel: input, Caller: fs.CallerFrom(input.InHeader)}); st != gofuse.OK {
+	op := fs.Op{Kind: fs.OpMkdir, Path: child, Mode: input.Mode & 0o7777, Ino: input.NodeId, Kernel: input, Caller: fs.CallerFrom(input.InHeader)}
+	if _, st := f.dispatch(ctx, &op); st != gofuse.OK {
 		if dc != nil {
 			dc.Invalidate(child)
 		}
@@ -2243,6 +2447,16 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 	}
 	if f.layerFenced() {
 		return gofuse.EIO
+	}
+	if f.tools != nil {
+		if tool, _, ancestor := f.toolScope(child); ancestor || tool.client != nil {
+			ctxTool, cancelTool := fuseCtx(cancel)
+			readOnly := f.toolRemoteOwned(ctxTool, child, fs.CallerFrom(*header))
+			cancelTool()
+			if readOnly {
+				return gofuse.Status(syscall.EROFS)
+			}
+		}
 	}
 	// Let existing transfers finish while a second open can still join the
 	// old name. Recheck the open set under the stripe before choosing how
@@ -2535,6 +2749,10 @@ func (f *FS) Rmdir(cancel <-chan struct{}, header *gofuse.InHeader, name string)
 }
 
 func (f *FS) Rename(cancel <-chan struct{}, input *gofuse.RenameIn, oldName string, newName string) gofuse.Status {
+	return f.rename(cancel, input, oldName, newName, "", "")
+}
+
+func (f *FS) rename(cancel <-chan struct{}, input *gofuse.RenameIn, oldName, newName, admittedFrom, admittedTo string) gofuse.Status {
 	// renameat2 flags are not implemented (v1): drive9 rename always
 	// replaces the target, so doing a plain rename for RENAME_NOREPLACE
 	// would silently clobber the destination and RENAME_EXCHANGE would
@@ -2555,6 +2773,10 @@ func (f *FS) Rename(cancel <-chan struct{}, input *gofuse.RenameIn, oldName stri
 	}
 	if newPath, st = canonicalizeNamespaceTarget(newPath, false); st != gofuse.OK {
 		return st
+	}
+	// A parent may itself have moved while we waited for CREATE.
+	if admittedFrom != "" && (oldPath != admittedFrom || newPath != admittedTo) {
+		return gofuse.EAGAIN
 	}
 	// v1: rename onto the same path is an immediate success — no remote
 	// round trip, no cache churn. Drop alternate Unicode dentries other than
@@ -2872,23 +3094,28 @@ func hasPOSIXAccess(caller fs.Caller, ownerUid, ownerGid uint32, mode uint32, ma
 func (f *FS) Access(cancel <-chan struct{}, input *gofuse.AccessIn) gofuse.Status {
 	path, ok := f.inodes.GetPath(input.NodeId)
 	if !ok {
-		return gofuse.ENOENT
+		return f.overlayRetiredStatus(input.NodeId)
 	}
 	ctx, cf := fuseCtx(cancel)
 	defer cf()
+	entry, scoped := f.accessPermissionEntry(input.NodeId, path)
+	if scoped {
+		return f.accessPublished(ctx, input)
+	}
 	// Local directory attrs are owned by the inode entry (GetAttr's
 	// localDirAttrs rule): dispatching a remote stat for ACCESS on a
 	// directory some deployments reject/route elsewhere returned EACCES or
 	// ENOENT for a perfectly readable directory.
 	var attr fs.Attr
-	haveAttr := false
-	if f.localDirAttrs {
-		if entry, ok := f.inodes.GetEntry(input.NodeId); ok && (input.NodeId == 1 || entry.IsDir) {
-			attr, haveAttr = entryToAttr(entry), true
+	caller := fs.CallerFrom(input.InHeader)
+	if f.localDirAttrs && entry != nil && (input.NodeId == 1 || entry.IsDir) {
+		attr = entryToAttr(entry)
+	} else {
+		res, st := f.dispatch(ctx, &fs.Op{Kind: fs.OpGetAttr, Path: path, Mask: input.Mask, Ino: input.NodeId, Kernel: input, Caller: caller})
+		entry, scoped = f.accessPermissionEntry(input.NodeId, path)
+		if scoped {
+			return f.accessPublished(ctx, input)
 		}
-	}
-	if !haveAttr {
-		res, st := f.dispatch(ctx, &fs.Op{Kind: fs.OpGetAttr, Path: path, Mask: input.Mask, Ino: input.NodeId, Kernel: input, Caller: fs.CallerFrom(input.InHeader)})
 		if st != gofuse.OK {
 			return st
 		}
@@ -2897,18 +3124,19 @@ func (f *FS) Access(cancel <-chan struct{}, input *gofuse.AccessIn) gofuse.Statu
 		}
 		attr = *res.Attr
 	}
+	return f.checkAccess(caller, input.Mask, attr, entry)
+}
+
+func (f *FS) checkAccess(caller fs.Caller, mask uint32, attr fs.Attr, entry *InodeEntry) gofuse.Status {
 	ownerUid, ownerGid := f.uid, f.gid
-	if attr.HasUID || attr.HasGID {
-		if attr.HasUID {
-			ownerUid = attr.Uid
-		}
-		if attr.HasGID {
-			ownerGid = attr.Gid
-		}
-	} else if attr.HasOwner {
-		ownerUid, ownerGid = attr.Uid, attr.Gid
+	hasUID, hasGID := ownerPresence(&attr)
+	if hasUID {
+		ownerUid = attr.Uid
 	}
-	if entry, ok := f.inodes.GetEntry(input.NodeId); ok {
+	if hasGID {
+		ownerGid = attr.Gid
+	}
+	if entry != nil {
 		if entry.HasUID {
 			ownerUid = entry.Uid
 		}
@@ -2916,8 +3144,7 @@ func (f *FS) Access(cancel <-chan struct{}, input *gofuse.AccessIn) gofuse.Statu
 			ownerGid = entry.Gid
 		}
 	}
-	caller := fs.CallerFrom(input.InHeader)
-	if !hasPOSIXAccess(caller, ownerUid, ownerGid, attr.Mode&0o777, input.Mask) {
+	if !hasPOSIXAccess(caller, ownerUid, ownerGid, attr.Mode&0o777, mask) {
 		return gofuse.EACCES
 	}
 	return gofuse.OK
@@ -3095,6 +3322,10 @@ func (f *FS) RemoveXAttr(cancel <-chan struct{}, header *gofuse.InHeader, attr s
 // ---------------------------------------------------------------------------
 
 func (f *FS) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name string, out *gofuse.CreateOut) gofuse.Status {
+	return f.create(cancel, input, name, out, "", nil)
+}
+
+func (f *FS) create(cancel <-chan struct{}, input *gofuse.CreateIn, name string, out *gofuse.CreateOut, admitted string, admission *viewAdmission) gofuse.Status {
 	child, st := f.childOf(input.NodeId, name)
 	if st != gofuse.OK {
 		return st
@@ -3102,16 +3333,27 @@ func (f *FS) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name string,
 	if child, st = canonicalizeNamespaceTarget(child, false); st != gofuse.OK {
 		return st
 	}
+	ctx, cf := fuseCtx(cancel)
+	defer cf()
 	gate := f.openNameLock(child)
 	gate.RLock()
 	defer gate.RUnlock()
+	if admission != nil {
+		finish := admission.beginCreate(child)
+		if finish == nil {
+			return gofuse.EAGAIN
+		}
+		defer finish()
+		if current, ok := f.inodes.GetPath(input.NodeId); !ok || admitted != child || current != parentDir(child) {
+			return gofuse.EAGAIN
+		}
+	}
 	if err := f.flushDeferredUnlink(child); err != nil {
 		return fs.StatusOf(err)
 	}
-	ctx, cf := fuseCtx(cancel)
-	defer cf()
 	start := time.Now()
-	res, err := f.dispatchErr(ctx, &fs.Op{Kind: fs.OpCreate, Path: child, Flags: input.Flags, Mode: input.Mode & 0o7777, HasMode: true, Ino: input.NodeId, Kernel: input, Caller: fs.CallerFrom(input.InHeader)})
+	op := fs.Op{Kind: fs.OpCreate, Path: child, Flags: input.Flags, Mode: input.Mode & 0o7777, HasMode: true, Ino: input.NodeId, Kernel: input, Caller: fs.CallerFrom(input.InHeader)}
+	res, err := f.dispatchErr(ctx, &op)
 	f.recordHandleOp(fs.OpCreate, start, err, 0)
 	if err != nil {
 		return fs.StatusOf(err)
@@ -3150,12 +3392,20 @@ func (f *FS) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name string,
 }
 
 func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut) gofuse.Status {
+	return f.open(cancel, input, out, "")
+}
+
+func (f *FS) open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut, admitted string) (status gofuse.Status) {
 	path, ok := f.inodes.GetPath(input.NodeId)
 	for ok {
 		gate := f.openNameLock(path)
 		gate.RLock()
 		if ino, exists := f.inodes.GetInode(path); exists && ino == input.NodeId {
 			defer gate.RUnlock()
+			// A rename or surviving alias can change the name while OPEN waits.
+			if admitted != "" && path != admitted {
+				return gofuse.EAGAIN
+			}
 			break
 		}
 		gate.RUnlock()
@@ -3166,11 +3416,21 @@ func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 		ok = ok && path != previous
 	}
 	if !ok {
-		return gofuse.ENOENT
+		return f.overlayRetiredStatus(input.NodeId)
 	}
 	ctx, cf := fuseCtx(cancel)
 	defer cf()
 	caller := fs.CallerFrom(input.InHeader)
+	var checkedPublished *InodeEntry
+	gen := f.viewGen.Load()
+	if f.needsPublishedOverlayCheck(path) {
+		if old := f.boundInodeAt(path); old != nil && old.Ino == input.NodeId {
+			checkedPublished = old
+			if st := f.checkPublishedOverlayOpen(ctx, old, caller, gen); st != gofuse.OK {
+				return openInterruptStatus(cancel, input.Flags, st)
+			}
+		}
+	}
 	// Userspace permission gate for mounts without default_permissions:
 	// the chain's OpCreate carries no mode context of its own, so a chmod
 	// 000 file or a write open of a read-only mode would sail through.
@@ -3204,6 +3464,9 @@ func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 				// size, revision, and mode atomically so a delayed GetAttr
 				// cannot overwrite a newer committed size while keeping the
 				// newer revision.
+				if entry, ok := f.inodes.GetEntry(input.NodeId); ok && publishedIdentityChanged(entry.ResourceID, st.Attr.ResourceID) {
+					return gofuse.Status(syscall.ESTALE)
+				}
 				mode, ownerUid, ownerGid = f.inodes.ApplyObservedOpenStat(input.NodeId, st.Attr, beforeSeq, ownerUid, ownerGid)
 				modeKnown = true
 			}
@@ -3240,7 +3503,11 @@ func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 		}
 	}
 	var openAttr *fs.Attr
-	if entry, eok := f.inodes.GetEntry(input.NodeId); eok && entry.HasMode && !entry.Unlinked {
+	entry, hasEntry := f.inodes.GetEntry(input.NodeId)
+	if checkedPublished != nil && (!hasEntry || entry.OverlayRetired || entry.ResourceID != checkedPublished.ResourceID) {
+		return gofuse.Status(syscall.ESTALE)
+	}
+	if hasEntry && entry.HasMode && !entry.Unlinked {
 		kind := fs.KindFile
 		if entry.IsDir {
 			kind = fs.KindDir
@@ -3255,11 +3522,44 @@ func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 		}
 	}
 	start := time.Now()
-	res, err := f.dispatchErr(ctx, &fs.Op{Kind: fs.OpCreate, Path: path, Flags: input.Flags, Ino: input.NodeId, Kernel: input, Caller: caller, OpenAttr: openAttr})
-	st := openInterruptStatus(cancel, input.Flags, fs.StatusOf(err))
-	f.recordFuseOp(fs.OpCreate.String(), st, time.Since(start), 0)
+	defer func() {
+		f.recordFuseOp(fs.OpCreate.String(), status, time.Since(start), 0)
+	}()
+	var res fs.Result
+	var err error
+	if f.tools != nil && hasEntry && client.IsPublishedResourceID(entry.ResourceID) {
+		res, err = f.openPublishedFile(ctx, path, entry, input.Flags, caller)
+	} else {
+		res, err = f.dispatchErr(ctx, &fs.Op{Kind: fs.OpCreate, Path: path, Flags: input.Flags, Ino: input.NodeId, Kernel: input, Caller: caller, OpenAttr: openAttr})
+	}
 	if err != nil {
-		return st
+		return openInterruptStatus(cancel, input.Flags, fs.StatusOf(err))
+	}
+	if admitted != "" && checkedPublished == nil {
+		// A parent directory may have moved without taking this child's lock.
+		f.inodes.mu.RLock()
+		if f.inodes.byPath[path] != input.NodeId {
+			f.inodes.mu.RUnlock()
+			fs.ReleaseRejectedOpen(ctx, res.Handle)
+			return gofuse.Status(syscall.ESTALE)
+		}
+		defer f.inodes.mu.RUnlock()
+	}
+	if checkedPublished != nil {
+		f.viewMu.RLock()
+		m := f.inodes
+		m.mu.RLock()
+		live := m.byInode[input.NodeId]
+		if f.viewGen.Load() != gen || m.byPath[path] != input.NodeId ||
+			live == nil || live.OverlayRetired || live.ResourceID != checkedPublished.ResourceID ||
+			!m.liveAliasesMatchLocked(checkedPublished, live) {
+			m.mu.RUnlock()
+			f.viewMu.RUnlock()
+			fs.ReleaseRejectedOpen(ctx, res.Handle)
+			return gofuse.Status(syscall.ESTALE)
+		}
+		defer f.viewMu.RUnlock()
+		defer m.mu.RUnlock()
 	}
 	var hnd *fileHandle
 	if res.Handle != nil {
@@ -3745,9 +4045,24 @@ func (f *FS) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.O
 	if !ok {
 		return gofuse.ENOENT
 	}
-	// v1 OpenDir is purely local: no getattr, and the kernel keeps its
-	// cached listing across opens (FOPEN_KEEP_CACHE).
 	dh := &dirHandle{path: path, ino: input.NodeId, attr: fs.Attr{Kind: fs.KindDir, Mode: 0o755}}
+	if f.tools != nil {
+		if entry, _ := f.inodes.GetEntry(input.NodeId); f.publishedDirectoryCandidate(path, entry) {
+			startEpoch := f.epoch.Epoch(path)
+			ctx, cf := fuseCtx(cancel)
+			defer cf()
+			dh.pinnedAtOpen = true
+			op := fs.Op{Kind: fs.OpList, Path: path, Ino: input.NodeId, Kernel: input, Caller: fs.CallerFrom(input.InHeader)}
+			if st := f.loadDirEntries(ctx, dh, op); st != gofuse.OK {
+				return st
+			}
+			f.viewMu.RLock()
+			defer f.viewMu.RUnlock()
+			if ino, ok := f.inodes.GetInode(path); !ok || ino != input.NodeId || f.viewGen.Load() != dh.snapshotGen || f.epoch.Epoch(path) != startEpoch {
+				return gofuse.EAGAIN
+			}
+		}
+	}
 	fh := f.nextFh.Add(1)
 	f.dirs.put(fh, dh)
 	out.Fh = fh
@@ -3756,11 +4071,8 @@ func (f *FS) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.O
 	return gofuse.OK
 }
 
-// loadDirEntries populates the handle's listing snapshot on first use. The
-// snapshot then serves the whole enumeration sequence (v1 DirHandle.Entries):
-// an offset-0 restart — gVisor rewinds one host fd this way — replays the
-// same snapshot instead of appending a second copy of every entry.
-func (f *FS) loadDirEntries(cancel <-chan struct{}, input *gofuse.ReadIn, dh *dirHandle, dirPath string) gofuse.Status {
+// loadDirEntries captures the listing that this enumeration will replay.
+func (f *FS) loadDirEntries(ctx context.Context, dh *dirHandle, op fs.Op) gofuse.Status {
 	// Capture the inode metadata sequence BEFORE reading DirCache or listing
 	// the backend so a later replay of this snapshot cannot overwrite a chmod
 	// or local commit that completed after the snapshot was taken.
@@ -3769,8 +4081,13 @@ func (f *FS) loadDirEntries(cancel <-chan struct{}, input *gofuse.ReadIn, dh *di
 	// ".." are synthesized at emit time with their fixed offsets, so index
 	// math and the v1 offset scheme (dots at 1/2, entry i at i+3) stay
 	// aligned.
-	if f.Ctx.DirCache != nil {
-		if cached, ok := f.Ctx.DirCache.Get(dirPath); ok {
+	_, _, toolAncestor := f.toolScope(op.Path)
+	if toolAncestor {
+		// This directory handle belongs to the facade. A projected parent
+		// needs Localize's path-based merge even when B owns the parent.
+		op.Fh = 0
+	} else if !dh.pinnedAtOpen && f.Ctx.DirCache != nil {
+		if cached, ok := f.Ctx.DirCache.Get(op.Path); ok {
 			entries := make([]fs.Entry, 0, len(cached))
 			for _, ci := range cached {
 				kind := fs.KindFile
@@ -3778,7 +4095,7 @@ func (f *FS) loadDirEntries(cancel <-chan struct{}, input *gofuse.ReadIn, dh *di
 					kind = fs.KindDir
 				}
 				entries = append(entries, fs.Entry{Name: ci.Name, Attr: fs.Attr{
-					Kind: kind, Mode: ci.Mode, Size: ci.Size, Mtime: ci.Mtime, Nlink: ci.Nlink,
+					Kind: kind, Mode: ci.Mode, HasMode: ci.HasMode, Size: ci.Size, Mtime: ci.Mtime, Nlink: ci.Nlink,
 					// The row was written with the server identity; dropping
 					// it here split hardlinked aliases (ResourceID) and
 					// published stale revs (Rev) on cached READDIRPLUS.
@@ -3793,15 +4110,35 @@ func (f *FS) loadDirEntries(cancel <-chan struct{}, input *gofuse.ReadIn, dh *di
 			return gofuse.OK
 		}
 	}
-	ctx, cf := fuseCtx(cancel)
-	defer cf()
 	// Fence against a view reset racing the dispatch: a listing fetched
 	// before a checkout describes the replaced view, so installing it (in
 	// the handle snapshot or the namespace cache) would serve pre-reset
 	// entries until the next invalidation.
 	for attempt := 0; ; attempt++ {
 		gen := f.viewGen.Load()
-		res, st := f.dispatch(ctx, &fs.Op{Kind: fs.OpList, Path: dirPath, Ino: input.NodeId, Fh: input.Fh, Kernel: input, Caller: fs.CallerFrom(input.InHeader)})
+		epoch := f.epoch.Epoch(op.Path)
+		request := op
+		var published *publishedDirRequest
+		if dh.pinnedAtOpen {
+			published = f.publishedDirectory(op.Path, dh.ino, gen, op.Caller)
+			if published != nil {
+				snapshot := &fs.ListSnapshot{Path: op.Path}
+				snapshot.Load = func(ctx context.Context) []fs.Entry {
+					entries := published.load(ctx)
+					snapshot.PositiveOnly = published.acceptedPrefix
+					return entries
+				}
+				request.ListSnapshot = snapshot
+			}
+		}
+		res, st := f.dispatch(ctx, &request)
+		if published != nil {
+			ok := st == gofuse.OK && !res.OverlayClaimed
+			used := request.ListSnapshot.Used && ok
+			if accepted := published.finish(ctx, used, ok, res.Entries); used && !accepted {
+				return gofuse.EAGAIN
+			}
+		}
 		if st != gofuse.OK {
 			return st
 		}
@@ -3809,7 +4146,8 @@ func (f *FS) loadDirEntries(cancel <-chan struct{}, input *gofuse.ReadIn, dh *di
 		// clear the cache between the generation check and the Put, so a
 		// pre-reset page can never be re-installed after the sweep.
 		f.viewMu.RLock()
-		if f.viewGen.Load() != gen {
+		if f.viewGen.Load() != gen ||
+			(dh.pinnedAtOpen && f.epoch.Epoch(op.Path) != epoch) {
 			f.viewMu.RUnlock()
 			if attempt < 2 {
 				continue
@@ -3818,10 +4156,11 @@ func (f *FS) loadDirEntries(cancel <-chan struct{}, input *gofuse.ReadIn, dh *di
 			// instead of accepting a stale page.
 			return gofuse.EAGAIN
 		}
-		if f.Ctx.DirCache != nil {
-			f.Ctx.DirCache.Put(dirPath, dirEntriesFrom(res.Entries))
+		if !dh.pinnedAtOpen && f.Ctx.DirCache != nil {
+			f.Ctx.DirCache.Put(op.Path, dirEntriesFrom(res.Entries))
 		}
-		dh.entries = append([]fs.Entry(nil), res.Entries...)
+		dh.entries = append([]fs.Entry{}, res.Entries...)
+		dh.snapshotGen = gen
 		f.viewMu.RUnlock()
 		return gofuse.OK
 	}
@@ -3844,10 +4183,9 @@ func childPathOf(dir, name string) string {
 //
 //   - A renamed directory keeps enumerating through its new name; the
 //     open-time path would answer ENOENT for a directory that still exists.
-//   - A REMOVED directory has no name left. Linux answers ENOENT for
-//     getdents on a rmdir'd descriptor, and — crucially — the descriptor must
-//     never fall back to a pathname lookup: the recycled name may by then
-//     belong to a different directory, whose contents it must not reveal.
+//   - A removed directory has no name left. Linux answers ENOENT for
+//     getdents, except that an already captured binding snapshot can
+//     still be enumerated without doing a lookup at the recycled name.
 //
 // The resolved path is RETURNED, never written back: dirHandle.path is
 // published under dirTable's lock and is read WITHOUT the handle's read token
@@ -3857,7 +4195,63 @@ func childPathOf(dir, name string) string {
 //
 // The caller holds the handle's read token.
 func (f *FS) dirHandlePath(dh *dirHandle) (string, bool) {
-	return f.inodes.GetPath(dh.ino)
+	if dh.bindingChange.Load() == dirBindingRetired && dh.entries != nil {
+		return dh.path, true
+	}
+	path, ok := f.inodes.GetPath(dh.ino)
+	if !ok && dh.pinnedAtOpen && dh.entries != nil {
+		if entry, exists := f.inodes.GetEntry(dh.ino); exists && client.IsPublishedResourceID(entry.ResourceID) {
+			return dh.path, true
+		}
+	}
+	return path, ok
+}
+
+// directoryForRead runs while holding the handle's read token.
+func (f *FS) directoryForRead(ctx context.Context, input *gofuse.ReadIn, dh *dirHandle) (string, bool, gofuse.Status) {
+	if dh.takeStale() {
+		dh.entries = nil
+	}
+	bindingChange := dh.bindingChange.Load()
+	rewind := f.gvisorCompat && input.Offset == 0
+	refresh := rewind && !dh.pinnedAtOpen
+	if dh.pinnedAtOpen && (dh.entries == nil || (rewind && (dh.listed || bindingChange == dirBindingChildrenChanged))) {
+		entry, ok := f.inodes.GetEntry(dh.ino)
+		bound := bindingChange == dirBindingRetired || (ok && client.IsPublishedResourceID(entry.ResourceID))
+		if dh.entries == nil && (bound || input.Offset != 0) {
+			return "", false, gofuse.Status(syscall.ESTALE)
+		}
+		// A directory without a server identity may be local. A rewind starts
+		// a fresh enumeration for a still-live name.
+		refresh = rewind && !bound
+	}
+	dirPath, ok := f.dirHandlePath(dh)
+	if !ok {
+		return "", false, gofuse.ENOENT
+	}
+	if dh.entries == nil || (refresh && bindingChange != dirBindingRetired) {
+		// gVisor reuses one host fd and rewinds to start a new enumeration.
+		if rewind && f.Ctx.DirCache != nil {
+			f.Ctx.DirCache.Invalidate(dirPath)
+		}
+		dh.entries = nil
+		op := fs.Op{Kind: fs.OpList, Path: dirPath, Ino: input.NodeId, Fh: input.Fh, Kernel: input, Caller: fs.CallerFrom(input.InHeader)}
+		if st := f.loadDirEntries(ctx, dh, op); st != gofuse.OK {
+			return "", false, st
+		}
+		if bindingChange == dirBindingChildrenChanged {
+			dh.bindingChange.Store(dirBindingCurrent)
+			bindingChange = dirBindingCurrent
+		}
+	}
+	dh.listed = true
+	return dirPath, dh.pinnedAtOpen || bindingChange != dirBindingCurrent, gofuse.OK
+}
+
+// A snapshot's published rows can outlive a switch performed through the API,
+// even when there was no local mount notification. Let LOOKUP bind those names.
+func (f *FS) listNameOnly(entry *fs.Entry) bool {
+	return client.IsPublishedResourceID(entry.Attr.ResourceID)
 }
 
 func (f *FS) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.DirEntryList) gofuse.Status {
@@ -3871,25 +4265,9 @@ func (f *FS) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.D
 		return gofuse.EINTR
 	}
 	defer dh.unlockRead()
-	dirPath, ok := f.dirHandlePath(dh)
-	if !ok {
-		return gofuse.ENOENT
-	}
-	if dh.takeStale() {
-		dh.entries = nil
-	}
-	if dh.entries == nil || (f.gvisorCompat && input.Offset == 0) {
-		// gVisor rewinds one host FD: treat offset-zero as a new
-		// enumeration sequence and refetch (v1 loadDirHandleEntriesForRead
-		// with refresh) — drop the cached snapshot too, or the TTL window
-		// would answer the "refetch" with the stale listing.
-		if f.gvisorCompat && input.Offset == 0 && f.Ctx.DirCache != nil {
-			f.Ctx.DirCache.Invalidate(dirPath)
-		}
-		dh.entries = nil
-		if st := f.loadDirEntries(cancel, input, dh, dirPath); st != gofuse.OK {
-			return st
-		}
+	dirPath, snapshotOnly, st := f.directoryForRead(ctx, input, dh)
+	if st != gofuse.OK {
+		return st
 	}
 	// POSIX readdir yields "." and ".." first: they occupy offsets 1 and 2,
 	// real entry i occupies i+3, so the kernel can resume past the synthetic
@@ -3909,41 +4287,22 @@ func (f *FS) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.D
 		if !validDirEntryName(e.Name) {
 			continue
 		}
-		// Plain READDIR does not pin kernel lookups: observe-only inodes.
-		// First touch resolves and pins into the snapshot: later pages of
-		// the same enumeration replay the first page's identity instead of
-		// re-resolving against a table a mid-stream replacement may have
-		// already rewired (#918's per-listing fence).
-		if e.Ino == 0 {
-			// Identity-aware observe-only allocation: two hardlink rows
-			// sharing a ResourceID must land on one FUSE inode even on the
-			// first plain READDIR, or st_ino disagrees between aliases and
-			// the alias/kernel caches split.
-			f.ensureListingInode(childPathOf(dirPath, e.Name), e, dh.snapshotSeq)
+		dirent := gofuse.DirEntry{Name: e.Name, Mode: modeBitsOf(e.Attr), Off: uint64(i + len(dots) + 1)}
+		if snapshotOnly || f.listNameOnly(e) {
+			if !out.AddDirEntry(dirent) {
+				break
+			}
+			continue
 		}
-		if !out.AddDirEntry(gofuse.DirEntry{Name: e.Name, Ino: e.Ino, Mode: modeBitsOf(e.Attr), Off: uint64(i + len(dots) + 1)}) {
+		_, emitted := f.inodes.emitListingInode(childPathOf(dirPath, e.Name), e, dh.snapshotSeq, false, func(ino uint64) bool {
+			dirent.Ino, dirent.Mode = ino, modeBitsOf(e.Attr)
+			return out.AddDirEntry(dirent)
+		})
+		if !emitted {
 			break
 		}
 	}
 	return gofuse.OK
-}
-
-// ensureListingInode resolves e's inode and synchronizes its observed metadata
-// atomically against dh.snapshotSeq so a stale listing replay cannot split
-// Size and Revision or clobber a newer local chmod.
-func (f *FS) ensureListingInode(childPath string, e *fs.Entry, snapshotSeq uint64) {
-	ino, size, rev, mode, hasMode := f.inodes.EnsureInodeFromListing(childPath, &e.Attr, snapshotSeq)
-	e.Ino = ino
-	if ino == 0 {
-		return
-	}
-	e.Attr.Size = size
-	if rev > 0 {
-		e.Attr.Rev = rev
-	}
-	if hasMode {
-		e.Attr.Mode = mode
-	}
 }
 
 func (f *FS) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.DirEntryList) gofuse.Status {
@@ -3957,21 +4316,9 @@ func (f *FS) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofu
 		return gofuse.EINTR
 	}
 	defer dh.unlockRead()
-	dirPath, ok := f.dirHandlePath(dh)
-	if !ok {
-		return gofuse.ENOENT
-	}
-	if dh.takeStale() {
-		dh.entries = nil
-	}
-	if dh.entries == nil || (f.gvisorCompat && input.Offset == 0) {
-		if f.gvisorCompat && input.Offset == 0 && f.Ctx.DirCache != nil {
-			f.Ctx.DirCache.Invalidate(dirPath)
-		}
-		dh.entries = nil
-		if st := f.loadDirEntries(cancel, input, dh, dirPath); st != gofuse.OK {
-			return st
-		}
+	dirPath, snapshotOnly, st := f.directoryForRead(ctx, input, dh)
+	if st != gofuse.OK {
+		return st
 	}
 	// READDIRPLUS treats a known inode as a lookup reference the kernel will
 	// FORGET later. Emit "." / ".." with FUSE_UNKNOWN_INO and no attributes
@@ -3996,37 +4343,29 @@ func (f *FS) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofu
 		if !validDirEntryName(e.Name) {
 			continue
 		}
-		// READDIRPLUS responses pin kernel lookups, like LOOKUP. The
-		// identity-aware lookup hardlink aliases across directories onto
-		// one FUSE inode (v1): a plain Lookup would pre-map the path and
-		// the identity merge in fillEntryOut could never fire. First touch
-		// resolves once and pins into the snapshot; resumed pages replay
-		// the pinned identity, so a replacement that lands between two
-		// pages of one enumeration cannot mix the old and new objects in
-		// a single kernel reply set (#918's per-listing fence).
-		childP := childPathOf(dirPath, e.Name)
-		// Identity pinning and per-reply reference accounting are separate
-		// concerns: the snapshot's inode is resolved WITHOUT a lookup
-		// reference, and one Nlookup reference is granted per successful
-		// emit — a re-read or seek of the same handle emits the pinned
-		// inode again and must account for it, or the kernel's FORGET
-		// removes a mapping another reply still references (main
-		// incremented after every successful AddDirLookupEntry). The
-		// identity-aware ensure keeps hardlink aliases on one inode.
-		if e.Ino == 0 {
-			f.ensureListingInode(childP, e, dh.snapshotSeq)
-		} else if _, live := f.inodes.GetEntry(e.Ino); !live {
-			// The pinned mapping was forgotten mid-enumeration: re-resolve
-			// so this and later pages hand the kernel a live nodeid.
-			f.ensureListingInode(childP, e, dh.snapshotSeq)
+		dirent := gofuse.DirEntry{Name: e.Name, Mode: modeBitsOf(e.Attr), Off: uint64(i + len(dots) + 1)}
+		if snapshotOnly || f.listNameOnly(e) {
+			if out.AddDirLookupEntry(dirent) == nil {
+				break
+			}
+			continue
 		}
-		ino := e.Ino
-		eo := out.AddDirLookupEntry(gofuse.DirEntry{Name: e.Name, Ino: ino, Mode: modeBitsOf(e.Attr), Off: uint64(i + len(dots) + 1)})
-		if eo == nil {
+		var eo *gofuse.EntryOut
+		ino, emitted := f.inodes.emitListingInode(childPathOf(dirPath, e.Name), e, dh.snapshotSeq, true, func(ino uint64) bool {
+			dirent.Ino, dirent.Mode = ino, modeBitsOf(e.Attr)
+			eo = out.AddDirLookupEntry(dirent)
+			if eo == nil {
+				return false
+			}
+			eo.NodeId = ino
+			return true
+		})
+		if !emitted {
 			break
 		}
-		f.inodes.IncrementLookup(ino)
-		eo.NodeId = ino
+		if ino == 0 {
+			continue
+		}
 		f.fillAttr(e.Attr, ino, &eo.Attr)
 		eo.SetAttrTimeout(f.attrTTL)
 		eo.SetEntryTimeout(f.entryTTLFor(e.Name))
@@ -4123,7 +4462,7 @@ func dirEntriesFrom(entries []fs.Entry) []fs.DirEntryInfo {
 		}
 		item := fs.DirEntryInfo{
 			Name: e.Name, Size: e.Attr.Size, IsDir: e.Attr.IsDir(),
-			Mode: mode, HasMode: true, Nlink: e.Attr.Nlink,
+			Mode: mode, HasMode: e.Attr.HasMode || (!client.IsPublishedResourceID(e.Attr.ResourceID) && !e.Attr.IsProjectedDirectory()), Nlink: e.Attr.Nlink,
 			// The server's mtime/revision/identity ride the row too:
 			// dropping them made namespace-cache stats answer zero revs and
 			// split hardlink aliases (ResourceID) after a READDIR.
@@ -4416,7 +4755,36 @@ func (f *FS) dispatchErr(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	if f.layerFenced() && op.MutatesFile() {
 		return fs.Result{}, ErrLayerLeaseSelfFenced
 	}
-	result, err := f.chain.Dispatch(ctx, op)
+	chain := f.chain
+	if f.toolChain != nil {
+		source, _, ancestor := f.toolScope(op.Path)
+		target, _, targetAncestor := f.toolScope(op.Path2)
+		switch op.Kind {
+		case fs.OpGetXattr, fs.OpListXattr, fs.OpSetXattr, fs.OpRemoveXattr:
+			if source.client != nil || ancestor && f.projectedToolAncestor(op.Ino) {
+				overlay, err := f.toolOverlayLookup(ctx, op.Path, op.Caller)
+				if err != nil {
+					return fs.Result{}, err
+				}
+				if !overlay.OverlayClaimed {
+					switch op.Kind {
+					case fs.OpGetXattr:
+						return fs.Result{}, fs.StatusErrorOf(gofuse.ENOATTR)
+					case fs.OpListXattr:
+						return fs.Result{}, nil
+					default:
+						return fs.Result{}, syscall.EROFS
+					}
+				}
+			}
+		default:
+			if source.client != nil && op.Kind != fs.OpCopyFileRange || target.client != nil || (ancestor || targetAncestor) &&
+				(op.Kind == fs.OpUnlink || op.Kind == fs.OpRmdir || op.Kind == fs.OpRename || op.Kind == fs.OpLink) {
+				chain = f.toolChain
+			}
+		}
+	}
+	result, err := chain.Dispatch(ctx, op)
 	if err == nil && f.layerFenced() && op.MutatesFile() {
 		fs.ReleaseRejectedOpen(ctx, result.Handle)
 		return fs.Result{}, ErrLayerLeaseSelfFenced

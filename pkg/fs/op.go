@@ -51,11 +51,12 @@ func (k Kind) String() string {
 // Attr is the unified node-attribute vocabulary the facade and every
 // handler exchange.
 type Attr struct {
-	Kind  Kind      // node classification
-	Mode  uint32    // permission bits
-	Size  int64     // file size in bytes
-	Rev   int64     // server revision token (compare-and-set identity); 0 = unknown
-	Mtime time.Time // modification time
+	Kind    Kind      // node classification
+	Mode    uint32    // permission bits
+	HasMode bool      // Mode is known, including an explicit zero
+	Size    int64     // file size in bytes
+	Rev     int64     // server revision token (compare-and-set identity); 0 = unknown
+	Mtime   time.Time // modification time
 
 	// Identity/ownership. Nlink/Rdev ride server stats when the backend
 	// reports them (zero = unknown); Uid/Gid apply only when HasOwner is
@@ -87,6 +88,12 @@ type Attr struct {
 
 // IsDir reports whether the attribute describes a directory.
 func (a Attr) IsDir() bool { return a.Kind == KindDir }
+
+// IsProjectedDirectory reports an identity-free, synthetic mount directory.
+func (a Attr) IsProjectedDirectory() bool {
+	return a.IsDir() && a.ResourceID == "" && a.Nlink == 2 && a.Rev == 0 && a.Size == 0 &&
+		!a.HasMode && a.Mtime.Unix() == 0
+}
 
 // IsSymlink reports whether the attribute describes a symlink.
 func (a Attr) IsSymlink() bool { return a.Kind == KindSymlink }
@@ -237,6 +244,67 @@ func (k OpKind) String() string {
 	return fmt.Sprintf("op(%d)", uint32(k))
 }
 
+// PathAttr carries metadata or verified absence for an exact path through routing.
+type PathAttr struct {
+	Path    string
+	Attr    Attr
+	Missing bool
+}
+
+// ListSnapshot supplies a verified remote listing only when the terminal needs it.
+type ListSnapshot struct {
+	Path         string
+	Load         func(context.Context) []Entry
+	Used         bool
+	PositiveOnly bool // confirmed prefix is eligible for batch reads, never a complete listing
+}
+
+// LookupSnapshot lets the terminal try a combined lookup on a cold, exact remote path.
+type LookupSnapshot struct {
+	Path, RemotePath string
+	Load             func(context.Context) (Result, bool, error)
+}
+
+// Resolve consumes the snapshot only for the current local and remote paths.
+func (s *LookupSnapshot) Resolve(ctx context.Context, path, remote string) (Result, bool, error) {
+	if s == nil || s.Path != path || s.RemotePath != remote {
+		return Result{}, false, nil
+	}
+	return s.Load(ctx)
+}
+
+// ResolveNamespaceHint serves a verified attribute or complete listing for this operation.
+func (op *Op) ResolveNamespaceHint(ctx context.Context) (Result, bool, error) {
+	switch op.Kind {
+	case OpLookup, OpGetAttr:
+		if hint := op.PublishedAttr; hint != nil && hint.Path == op.Path {
+			if hint.Missing {
+				return Result{UsedPublishedMiss: true}, true, ErrNotFound
+			}
+			attr := hint.Attr
+			return Result{Attr: &attr}, true, nil
+		}
+	case OpList:
+		if snapshot := op.ListSnapshot; snapshot != nil && snapshot.Path == op.Path {
+			if entries := snapshot.Load(ctx); entries != nil {
+				snapshot.Used = true
+				return Result{Entries: entries}, true, nil
+			}
+		}
+	}
+	return Result{}, false, nil
+}
+
+// LocalSetAttrOutcome records the backing path and chmod result in a guarded SETATTR.
+// A zero value means the ordinary Localize backing path did not handle it.
+type LocalSetAttrOutcome uint8
+
+const (
+	LocalSetAttrModePending LocalSetAttrOutcome = iota + 1
+	LocalSetAttrModeApplied
+	LocalSetAttrClaimed // Localize claimed an update without chmod
+)
+
 // Op is the operation value that travels the namespace chain: one struct
 // covers every OpKind, with fields repurposed per kind.
 type Op struct {
@@ -258,12 +326,21 @@ type Op struct {
 	// answer the open from it instead of re-stating the remote; nil means the
 	// facade has no usable row and the terminal must probe.
 	OpenAttr *Attr
+	// SkipRemotePrefetch keeps mutable workspace I/O away from a projected namespace.
+	SkipRemotePrefetch bool
 	// ExtentClassicConfirmed is set by extent.Handler when it positively
 	// verified (via remote StatLocal or its classic cache) that an existing
 	// open targets a classic/multipart object rather than an extent object.
 	// When false (e.g. a transient StatLocal 503), writeback retries the extent
 	// claim instead of silently opening an extent file as classic.
 	ExtentClassicConfirmed bool
+	// ListSnapshot supplies remote rows while leaving the listing overlays in the chain.
+	ListSnapshot   *ListSnapshot
+	LookupSnapshot *LookupSnapshot
+	// PublishedAttr is a remote-only hint; overlays run before Core can consume it.
+	PublishedAttr *PathAttr
+	// WantPublishedPathMiss lets the facade verify a remote HEAD miss.
+	WantPublishedPathMiss bool
 
 	// Kind-dependent payloads: which fields apply depends on OpKind.
 	Offset int64  // read/write/fallocate start offset
@@ -295,6 +372,8 @@ type Op struct {
 	SetGID    uint32
 	HasSetUID bool
 	HasSetGID bool
+	// LocalSetAttr is shared by operation copies, even if a later step fails.
+	LocalSetAttr *LocalSetAttrOutcome
 
 	// Extended vocabulary payloads.
 	Name    string   // xattr name for Op{Get,Set,Remove}Xattr
@@ -305,6 +384,12 @@ type Op struct {
 	Lock    FileLock // OpGetLk / OpSetLk / OpSetLkw payload
 }
 
+// PublishedPathMiss is the proof from a remote HEAD at the full remote Path.
+type PublishedPathMiss struct {
+	Path    string
+	LayerID string
+}
+
 // Result is the operation reply; which fields are meaningful depends on
 // the OpKind.
 type Result struct {
@@ -312,17 +397,21 @@ type Result struct {
 	// AttrAuthoritative reports that Attr came from a fresh remote stat/HEAD
 	// rather than a cached directory listing row.
 	AttrAuthoritative bool
-	Entries           []Entry // OpList reply
-	Data      []byte    // OpRead / OpReadlink reply
-	Handle    Handle    // OpCreate claim: head of the handle decorator chain
-	NodeId    uint64    // engine-assigned kernel inode, when the terminal owns identity (bridge mode); 0 = caller allocates
-	Rev       int64     // post-commit revision (OpCreate / OpWrite replies)
-	Fh        uint64    // driver-side handle id
-	OpenFlags uint32    // normalized open flags of the claimed handle
-	Written   uint32    // byte count for OpWrite / OpCopyFileRange
-	Offset    int64     // OpLseek result offset
-	Lock      *FileLock // OpGetLk reply
-	Stat      *FsStat   // OpStatFs reply
+	OverlayClaimed    bool      // Local namespace result, including an authoritative ENOENT
+	Entries           []Entry   // OpList reply
+	Data              []byte    // OpRead / OpReadlink reply
+	Handle            Handle    // OpCreate claim: head of the handle decorator chain
+	NodeId            uint64    // engine-assigned kernel inode, when the terminal owns identity (bridge mode); 0 = caller allocates
+	Rev               int64     // post-commit revision (OpCreate / OpWrite replies)
+	Fh                uint64    // driver-side handle id
+	OpenFlags         uint32    // normalized open flags of the claimed handle
+	Written           uint32    // byte count for OpWrite / OpCopyFileRange
+	Offset            int64     // OpLseek result offset
+	Lock              *FileLock // OpGetLk reply
+	Stat              *FsStat   // OpStatFs reply
+
+	PublishedPathMiss *PublishedPathMiss // OpLookup/OpGetAttr with ErrNotFound
+	UsedPublishedMiss bool               // Terminal consumed the exact-path negative hint.
 }
 
 // WriteOptions parameterizes Filesystem.Write.

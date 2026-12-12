@@ -7,6 +7,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 )
@@ -16,7 +17,7 @@ type InodeEntry struct {
 	Ino        uint64
 	Path       string
 	Paths      map[string]struct{}
-	ResourceID string
+	ResourceID string // directory identities are recorded but excluded from byID
 	Nlink      uint32
 	IsDir      bool
 	Nlookup    int64 // kernel lookup reference count
@@ -30,15 +31,26 @@ type InodeEntry struct {
 	HasGID     bool
 	Mode       uint32 // permission bits
 	HasMode    bool   // true when mode is explicitly known (including 0)
-	Rdev       uint32
-	Revision   int64 // server-side revision for cache validation
-	Unlinked   bool  // path was removed while open handles still reference this inode
+	// PermissionSeq is odd while a guarded SETATTR is unsettled.
+	PermissionSeq uint64
+	// Ordinary writes may still be active when LINK adds a protected alias.
+	unscopedPermissionSeq    uint64
+	unscopedPermissionWrites uint32
+
+	Rdev     uint32
+	Revision int64 // server-side revision for cache validation
+	Unlinked bool  // path was removed while open handles still reference this inode
 	// Detached marks a name taken over by a different-kind object while
 	// this inode may still be referenced (tombstone). Pathname resolution
 	// refuses the entry: the recorded Path names an object this inode no
 	// longer owns, and a later reclaim can point it at yet another one.
 	// Only descriptor-served operations may continue through their handle.
 	Detached bool
+	// ProjectedDir records the server projection shape before local metadata defaults.
+	ProjectedDir bool
+	// OverlayRetired marks a published inode whose aliases must all revalidate.
+	// It may remain live for descriptor and kernel lookup references.
+	OverlayRetired bool
 	// ExtentIno is the JuiceFS inode for content_layout=extent files.
 	// Shared across hardlink aliases of the same FUSE inode.
 	ExtentIno uint64
@@ -171,15 +183,15 @@ func (m *InodeToPath) LookupWithIdentity(path, resourceID string, nlink uint32, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if ino := m.reusableInoAtLocked(path, isDir); ino != 0 {
+	if ino := m.reusableInoAtLocked(path, resourceID, isDir); ino != 0 {
 		entry := m.byInode[ino]
 		entry.Nlookup++
 		m.updateEntryLocked(entry, path, resourceID, nlink, isDir, size, mtime)
 		return ino
 	}
 	if key := inodeResourceKey(resourceID, isDir); key != "" {
-		if ino, ok := m.byID[key]; ok {
-			entry := m.byInode[ino]
+		if entry := m.byInode[m.byID[key]]; entry != nil && !entry.OverlayRetired {
+			ino := entry.Ino
 			entry.Nlookup++
 			m.addPathLocked(entry, path)
 			m.updateEntryLocked(entry, path, resourceID, nlink, isDir, size, mtime)
@@ -194,7 +206,7 @@ func (m *InodeToPath) LookupWithIdentity(path, resourceID string, nlink uint32, 
 		Ino:        ino,
 		Path:       path,
 		Paths:      map[string]struct{}{path: {}},
-		ResourceID: inodeResourceKey(resourceID, isDir),
+		ResourceID: resourceID,
 		Nlink:      nlink,
 		IsDir:      isDir,
 		Nlookup:    1,
@@ -206,8 +218,8 @@ func (m *InodeToPath) LookupWithIdentity(path, resourceID string, nlink uint32, 
 	}
 	m.byInode[ino] = entry
 	m.byPath[path] = ino
-	if entry.ResourceID != "" {
-		m.byID[entry.ResourceID] = ino
+	if key := inodeResourceKey(resourceID, isDir); key != "" {
+		m.byID[key] = ino
 	}
 	m.chargeEntry()
 	return ino
@@ -225,15 +237,18 @@ func (m *InodeToPath) EnsureInode(path string, isDir bool, size int64, mtime tim
 func (m *InodeToPath) EnsureInodeWithIdentity(path, resourceID string, nlink uint32, isDir bool, size int64, mtime time.Time) uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.ensureInodeWithIdentityLocked(path, resourceID, nlink, isDir, size, mtime)
+}
 
-	if ino := m.reusableInoAtLocked(path, isDir); ino != 0 {
+func (m *InodeToPath) ensureInodeWithIdentityLocked(path, resourceID string, nlink uint32, isDir bool, size int64, mtime time.Time) uint64 {
+	if ino := m.reusableInoAtLocked(path, resourceID, isDir); ino != 0 {
 		entry := m.byInode[ino]
 		m.updateEntryLocked(entry, path, resourceID, nlink, isDir, size, mtime)
 		return ino
 	}
 	if key := inodeResourceKey(resourceID, isDir); key != "" {
-		if ino, ok := m.byID[key]; ok {
-			entry := m.byInode[ino]
+		if entry := m.byInode[m.byID[key]]; entry != nil && !entry.OverlayRetired {
+			ino := entry.Ino
 			m.addPathLocked(entry, path)
 			m.updateEntryLocked(entry, path, resourceID, nlink, isDir, size, mtime)
 			return ino
@@ -247,7 +262,7 @@ func (m *InodeToPath) EnsureInodeWithIdentity(path, resourceID string, nlink uin
 		Ino:        ino,
 		Path:       path,
 		Paths:      map[string]struct{}{path: {}},
-		ResourceID: inodeResourceKey(resourceID, isDir),
+		ResourceID: resourceID,
 		Nlink:      nlink,
 		IsDir:      isDir,
 		Nlookup:    0, // no kernel lookup reference yet
@@ -259,8 +274,8 @@ func (m *InodeToPath) EnsureInodeWithIdentity(path, resourceID string, nlink uin
 	}
 	m.byInode[ino] = entry
 	m.byPath[path] = ino
-	if entry.ResourceID != "" {
-		m.byID[entry.ResourceID] = ino
+	if key := inodeResourceKey(resourceID, isDir); key != "" {
+		m.byID[key] = ino
 	}
 	m.chargeEntry()
 	return ino
@@ -300,19 +315,19 @@ func (m *InodeToPath) EnsureInodeFromListing(path string, a *fs.Attr, snapshotSe
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.ensureInodeFromListingLocked(path, a, snapshotSeq)
+}
 
+func (m *InodeToPath) ensureInodeFromListingLocked(path string, a *fs.Attr, snapshotSeq uint64) (ino uint64, size int64, rev int64, mode uint32, hasMode bool) {
 	isDir := a.IsDir()
 	resKey := inodeResourceKey(a.ResourceID, isDir)
 	var entry *InodeEntry
-	if existing := m.reusableInoAtLocked(path, isDir); existing != 0 {
+	if existing := m.reusableInoAtLocked(path, a.ResourceID, isDir); existing != 0 {
 		ino = existing
 		entry = m.byInode[ino]
-	} else if resKey != "" {
-		if existing, ok := m.byID[resKey]; ok {
-			ino = existing
-			entry = m.byInode[ino]
-			m.addPathLocked(entry, path)
-		}
+	} else if existing := m.byInode[m.byID[resKey]]; resKey != "" && existing != nil && !existing.OverlayRetired {
+		ino, entry = existing.Ino, existing
+		m.addPathLocked(entry, path)
 	}
 
 	if entry != nil {
@@ -365,23 +380,25 @@ func (m *InodeToPath) EnsureInodeFromListing(path string, a *fs.Attr, snapshotSe
 		}
 		entry.Mode = normalizeObservedModeLocked(entry, true, a)
 		entry.HasMode = true
+		entry.ProjectedDir = a.IsProjectedDirectory()
 		return ino, entry.Size, entry.Revision, entry.Mode, entry.HasMode
 	}
 
 	ino = m.nextIno
 	m.nextIno++
 	entry = &InodeEntry{
-		Ino:        ino,
-		Path:       path,
-		Paths:      map[string]struct{}{path: {}},
-		ResourceID: resKey,
-		Nlink:      a.Nlink,
-		IsDir:      isDir,
-		Nlookup:    0,
-		Size:       a.Size,
-		Mtime:      a.Mtime,
-		Revision:   a.Rev,
-		ExtentIno:  a.ExtentIno,
+		Ino:          ino,
+		Path:         path,
+		Paths:        map[string]struct{}{path: {}},
+		ResourceID:   a.ResourceID,
+		ProjectedDir: a.IsProjectedDirectory(),
+		Nlink:        a.Nlink,
+		IsDir:        isDir,
+		Nlookup:      0,
+		Size:         a.Size,
+		Mtime:        a.Mtime,
+		Revision:     a.Rev,
+		ExtentIno:    a.ExtentIno,
 	}
 	if entry.Nlink == 0 && !entry.IsDir {
 		entry.Nlink = 1
@@ -391,8 +408,8 @@ func (m *InodeToPath) EnsureInodeFromListing(path string, a *fs.Attr, snapshotSe
 	entry.HasMode = true
 	m.byInode[ino] = entry
 	m.byPath[path] = ino
-	if entry.ResourceID != "" {
-		m.byID[entry.ResourceID] = ino
+	if resKey != "" {
+		m.byID[resKey] = ino
 	}
 	m.chargeEntry()
 	return ino, entry.Size, entry.Revision, entry.Mode, entry.HasMode
@@ -422,7 +439,7 @@ func (m *InodeToPath) ApplyObservedOpenStat(ino uint64, a *fs.Attr, beforeSeq ui
 	defer m.mu.Unlock()
 
 	entry, ok := m.byInode[ino]
-	if !ok {
+	if !ok || entry.OverlayRetired || entry.Detached || publishedIdentityChanged(entry.ResourceID, a.ResourceID) {
 		return mode, uid, gid
 	}
 	isDir := a.IsDir()
@@ -484,7 +501,7 @@ func (m *InodeToPath) ApplyObservedAttr(ino uint64, a *fs.Attr) {
 	defer m.mu.Unlock()
 
 	entry, ok := m.byInode[ino]
-	if !ok {
+	if !ok || entry.OverlayRetired || entry.Detached || publishedIdentityChanged(entry.ResourceID, a.ResourceID) {
 		return
 	}
 	applyMissingOwnerLocked(entry, a)
@@ -545,6 +562,40 @@ func normalizeObservedModeLocked(entry *InodeEntry, hasEntry bool, a *fs.Attr) u
 	return mode
 }
 
+// emitListingInode keeps stale listing rows from replacing a published lookup.
+// Ordinary pages reuse their snapshot inode (#918); only a successful plus
+// emission grants a kernel lookup reference.
+func (m *InodeToPath) emitListingInode(path string, row *fs.Entry, snapshotSeq uint64, plus bool, emit func(uint64) bool) (uint64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if live := m.byInode[m.byPath[path]]; live != nil && client.IsPublishedResourceID(live.ResourceID) {
+		return 0, emit(0)
+	}
+	ino := row.Ino
+	if inode := m.byInode[ino]; inode != nil && inode.OverlayRetired {
+		return 0, emit(0)
+	}
+	if ino == 0 || (plus && m.byInode[ino] == nil) {
+		var size, rev int64
+		var mode uint32
+		var hasMode bool
+		ino, size, rev, mode, hasMode = m.ensureInodeFromListingLocked(path, &row.Attr, snapshotSeq)
+		row.Ino, row.Attr.Size = ino, size
+		if rev > 0 {
+			row.Attr.Rev = rev
+		}
+		if hasMode {
+			row.Attr.Mode = mode
+		}
+	}
+	emitted := emit(ino)
+	if plus && emitted {
+		m.byInode[ino].Nlookup++
+	}
+	return ino, emitted
+}
+
 // EnsureInodeNoUpdate returns the inode for path, allocating one if needed.
 // Unlike EnsureInode, an existing mapping is returned without mutating its
 // cached metadata. Use this when recovering stale snapshot references.
@@ -552,7 +603,7 @@ func (m *InodeToPath) EnsureInodeNoUpdate(path string, isDir bool, size int64, m
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if ino := m.reusableInoAtLocked(path, isDir); ino != 0 {
+	if ino := m.reusableInoAtLocked(path, "", isDir); ino != 0 {
 		return ino
 	}
 
@@ -723,7 +774,7 @@ func (m *InodeToPath) ForgetReclaim(ino uint64, nlookup uint64, keepMapping bool
 		return nil, false
 	}
 	snap := copyInodeEntryLocked(entry)
-	if keepMapping || shouldKeepForgetMapping(entry) {
+	if m.keepForgottenLocked(entry, keepMapping) {
 		entry.Nlookup = 0
 		return snap, true
 	}
@@ -745,7 +796,7 @@ func (m *InodeToPath) Forget(ino uint64, nlookup uint64) {
 
 	entry.Nlookup -= int64(nlookup)
 	if entry.Nlookup <= 0 && ino != 1 {
-		if shouldKeepForgetMapping(entry) {
+		if m.keepForgottenLocked(entry, false) {
 			entry.Nlookup = 0
 			return
 		}
@@ -753,12 +804,19 @@ func (m *InodeToPath) Forget(ino uint64, nlookup uint64) {
 	}
 }
 
+func (m *InodeToPath) keepForgottenLocked(entry *InodeEntry, keepMapping bool) bool {
+	if entry.OverlayRetired {
+		return m.HasLiveUse != nil && m.HasLiveUse(entry.Ino)
+	}
+	return keepMapping || shouldKeepForgetMapping(entry)
+}
+
 // shouldKeepForgetMapping reports whether an entry whose last kernel lookup
 // reference is being forgotten must stay in the table anyway: it still owns
 // a name (a later LOOKUP on that path must find the same identity), or a
 // retention flag deliberately pins it.
 func shouldKeepForgetMapping(entry *InodeEntry) bool {
-	if entry == nil {
+	if entry == nil || entry.OverlayRetired {
 		return false
 	}
 	// A tombstone — its last name was detached to a different-kind object
@@ -833,7 +891,7 @@ func (m *InodeToPath) AddAlias(ino uint64, path, resourceID string, nlink uint32
 	defer m.mu.Unlock()
 
 	entry, ok := m.byInode[ino]
-	if !ok {
+	if !ok || entry.OverlayRetired {
 		return false
 	}
 	if replaced, exists := m.byPath[path]; exists && replaced != ino {
@@ -855,7 +913,7 @@ func (m *InodeToPath) AddAliasIfAbsent(ino uint64, path, resourceID string, nlin
 		return false
 	}
 	entry, ok := m.byInode[ino]
-	if !ok {
+	if !ok || entry.OverlayRetired {
 		return false
 	}
 	m.addPathLocked(entry, path)
@@ -970,7 +1028,7 @@ func (m *InodeToPath) SetIdentity(ino uint64, resourceID string, nlink uint32) {
 	defer m.mu.Unlock()
 
 	entry, ok := m.byInode[ino]
-	if !ok {
+	if !ok || entry.OverlayRetired {
 		return
 	}
 	m.setIdentityLocked(entry, resourceID)
@@ -1249,7 +1307,7 @@ func (m *InodeToPath) SetIdentityWithKind(ino uint64, resourceID string, nlink u
 	defer m.mu.Unlock()
 
 	entry, ok := m.byInode[ino]
-	if !ok {
+	if !ok || entry.OverlayRetired {
 		return
 	}
 	if entry.IsDir != isDir || identityReplacedLocked(entry, inodeResourceKey(resourceID, isDir)) {
@@ -1273,23 +1331,35 @@ func (m *InodeToPath) UpdateCtime(ino uint64, ctime time.Time) {
 	}
 }
 
+func (m *InodeToPath) setProjectedDir(ino uint64, projected bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if entry := m.byInode[ino]; entry != nil {
+		entry.ProjectedDir = projected
+	}
+}
+
 // UpdateOwner updates the uid/gid of the entry identified by the given inode.
 func (m *InodeToPath) UpdateOwner(ino uint64, uid, gid uint32, hasUID, hasGID bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if entry, ok := m.byInode[ino]; ok {
-		if hasUID {
-			entry.Uid = uid
-			entry.HasUID = true
-		}
-		if hasGID {
-			entry.Gid = gid
-			entry.HasGID = true
-		}
-		if hasUID || hasGID {
-			m.bumpMetaLocked(entry)
-		}
+		m.updateInodeOwnerLocked(entry, uid, gid, hasUID, hasGID)
+	}
+}
+
+func (m *InodeToPath) updateInodeOwnerLocked(entry *InodeEntry, uid, gid uint32, hasUID, hasGID bool) {
+	if hasUID {
+		entry.Uid = uid
+		entry.HasUID = true
+	}
+	if hasGID {
+		entry.Gid = gid
+		entry.HasGID = true
+	}
+	if hasUID || hasGID {
+		m.bumpMetaLocked(entry)
 	}
 }
 
@@ -1432,6 +1502,85 @@ func (m *InodeToPath) Remove(path string) {
 	m.removePathLocked(path, false, false)
 }
 
+// detachBindingPaths separates new directory lookups from inodes still held by old descriptors.
+func (m *InodeToPath) detachBindingPaths(paths []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, path := range paths {
+		if entry := m.byInode[m.byPath[path]]; entry != nil {
+			m.detachPathLocked(entry, path)
+		}
+	}
+}
+
+type retiredOverlayAlias struct {
+	path      string
+	parentIno uint64
+}
+
+// retirePublishedForOverlay retires a published inode only if path still owns
+// the expected identity. OPEN cannot identify which hardlink alias the caller
+// used, so every alias of the old inode must revalidate together.
+func (m *InodeToPath) retirePublishedForOverlay(path string, ino uint64, resourceID string) []retiredOverlayAlias {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.retirePublishedForOverlayLocked(path, ino, resourceID)
+}
+
+func (m *InodeToPath) retirePublishedForOverlayLocked(path string, ino uint64, resourceID string) []retiredOverlayAlias {
+	entry := m.byInode[ino]
+	if ino == 1 || m.byPath[path] != ino || entry == nil || entry.OverlayRetired ||
+		entry.ResourceID != resourceID || !client.IsPublishedResourceID(resourceID) {
+		return nil
+	}
+
+	aliases := make([]retiredOverlayAlias, 0, len(entry.Paths))
+	for alias := range entry.Paths {
+		if m.byPath[alias] == ino {
+			aliases = append(aliases, retiredOverlayAlias{alias, m.byPath[parentDir(alias)]})
+		}
+	}
+	roots := aliases
+	if entry.IsDir {
+		// Capture every kernel parent before any pathname is detached.
+		for child := range m.byPath {
+			for _, root := range roots {
+				if child != root.path && bindingContains(root.path, child) {
+					aliases = append(aliases, retiredOverlayAlias{child, m.byPath[parentDir(child)]})
+					break
+				}
+			}
+		}
+	}
+	for _, root := range roots {
+		delete(m.byPath, root.path)
+	}
+	for _, child := range aliases[len(roots):] {
+		childIno := m.byPath[child.path]
+		if descendant := m.byInode[childIno]; descendant != nil {
+			// Hardlink aliases outside the retired subtree still own their name.
+			if len(descendant.Paths) == 1 && client.IsPublishedResourceID(descendant.ResourceID) {
+				descendant.OverlayRetired = true
+				if m.byID[descendant.ResourceID] == childIno {
+					delete(m.byID, descendant.ResourceID)
+				}
+			}
+			m.detachPathLocked(descendant, child.path)
+		}
+	}
+	if m.byID[resourceID] == ino {
+		delete(m.byID, resourceID)
+	}
+	entry.Paths = nil
+	entry.Unlinked = true
+	entry.Detached = true
+	entry.OverlayRetired = true
+	if entry.Nlookup <= 0 && !m.keepForgottenLocked(entry, false) {
+		m.removeEntryLocked(ino, entry)
+	}
+	return aliases
+}
+
 // SurvivorOfInode returns a remaining path of ino other than doomed: the
 // unlink-survivor target for handles keyed at the doomed name. byPath may
 // already have dropped doomed; the inode's path set still knows its
@@ -1559,17 +1708,17 @@ func inodeResourceKey(resourceID string, isDir bool) string {
 // CREATE/MKNOD/SYMLINK/MKDIR reply that hands that nodeid back with a
 // different file type is rejected with EIO — so the name is detached from
 // the old entry and the caller allocates a fresh inode.
-func (m *InodeToPath) reusableInoAtLocked(path string, isDir bool) uint64 {
+func (m *InodeToPath) reusableInoAtLocked(path, resourceID string, isDir bool) uint64 {
 	ino, ok := m.byPath[path]
 	if !ok {
 		return 0
 	}
 	entry, ok := m.byInode[ino]
-	if !ok {
+	if !ok || entry.OverlayRetired {
 		delete(m.byPath, path)
 		return 0
 	}
-	if ino != 1 && entry.IsDir != isDir {
+	if ino != 1 && (entry.IsDir != isDir || publishedIdentityChanged(entry.ResourceID, resourceID)) {
 		m.detachPathLocked(entry, path)
 		return 0
 	}
@@ -1701,8 +1850,7 @@ func identityReplacedLocked(entry *InodeEntry, key string) bool {
 }
 
 func (m *InodeToPath) setIdentityLocked(entry *InodeEntry, resourceID string) {
-	key := inodeResourceKey(resourceID, entry.IsDir)
-	if key == "" || entry.ResourceID == key {
+	if resourceID == "" || entry.ResourceID == resourceID {
 		return
 	}
 	if entry.ResourceID != "" && m.byID[entry.ResourceID] == entry.Ino {
@@ -1713,6 +1861,7 @@ func (m *InodeToPath) setIdentityLocked(entry *InodeEntry, resourceID string) {
 	// (possibly drained) extent inode. Only clear when both identities are
 	// known: create-shaped entries carry no resource id yet and must keep the
 	// routing this mount just stamped.
+	key := inodeResourceKey(resourceID, entry.IsDir)
 	if identityReplacedLocked(entry, key) {
 		entry.ExtentIno = 0
 		// The new object also must not inherit the previous object's
@@ -1722,8 +1871,10 @@ func (m *InodeToPath) setIdentityLocked(entry *InodeEntry, resourceID string) {
 		// updates that arrive through SetIdentity/stat refreshes.)
 		clearTimeOverridesLocked(entry)
 	}
-	entry.ResourceID = key
-	m.byID[key] = entry.Ino
+	entry.ResourceID = resourceID
+	if key != "" {
+		m.byID[key] = entry.Ino
+	}
 }
 
 func (m *InodeToPath) removeEntryLocked(ino uint64, entry *InodeEntry) {

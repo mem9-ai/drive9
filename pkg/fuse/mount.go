@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -40,6 +42,9 @@ type MountConfig struct {
 	Server              string
 	APIKey              string
 	Token               string
+	credentialScope     publishedCredentialScope
+	PublishedTools      map[string]string
+	publishedTools      *atomic.Pointer[toolMounts]
 	MountPoint          string
 	RemoteRoot          string
 	RemoteRootDefaulted bool
@@ -342,6 +347,8 @@ func (p WritePolicy) String() string {
 // build-up ordering. Mount converts it to the internal MountConfig — the
 // wire-level semantics are unchanged.
 type MountOptions struct {
+	// A non-nil map opts in to local published tools and seeds a new logical mount.
+	PublishedTools         map[string]string
 	Server                 string        // drive9 server URL
 	APIKey                 string        // owner API key (mutually exclusive with Token)
 	Token                  string        // delegated capability JWT (mutually exclusive with APIKey)
@@ -502,6 +509,7 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		WritebackSyncWindow:           opts.WritebackSyncWindow,
 		Profile:                       opts.Profile,
 		LayerRef:                      opts.LayerRef,
+		PublishedTools:                opts.PublishedTools,
 		LocalRoot:                     opts.LocalRoot,
 		LocalizeQuotaBytes:            opts.LocalizeQuotaBytes,
 		LocalizeFreeRatio:             opts.LocalizeFreeRatio,
@@ -776,6 +784,54 @@ func applyExtentCapabilityGate(cfg *MountConfig, cl *client.Client, wantExt map[
 	delete(wantExt, "extent")
 }
 
+type publishedCredentialScope uint8
+
+const (
+	publishedScopeUnknown publishedCredentialScope = iota
+	publishedScopeOwner
+	publishedScopeRestricted
+)
+
+// verifyPublishedCredential checks the actual mount credential, including keys
+// replayed through a worker's environment. API-key shape does not identify its
+// scope. The existing token list is an owner-only, read-only endpoint.
+func verifyPublishedCredential(ctx context.Context, cfg MountConfig) publishedCredentialScope {
+	if cfg.Token != "" {
+		return publishedScopeRestricted
+	}
+	if cfg.APIKey == "" {
+		return publishedScopeUnknown
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(cfg.Server, "/")+"/v1/tokens?limit=1", nil)
+	if err != nil {
+		return publishedScopeUnknown
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	// A redirect or an unrelated successful response is not owner proof.
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil {
+		return publishedScopeUnknown
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var proof struct {
+		Tokens []json.RawMessage `json:"tokens"`
+		Error  string            `json:"error"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&proof) != nil {
+		return publishedScopeUnknown
+	}
+	switch {
+	case resp.StatusCode == http.StatusOK && proof.Tokens != nil:
+		return publishedScopeOwner
+	case resp.StatusCode == http.StatusForbidden && proof.Error == "scoped token cannot manage tokens":
+		return publishedScopeRestricted
+	default:
+		return publishedScopeUnknown
+	}
+}
+
 func mountWithConfig(cfg MountConfig) error {
 	if cfg.APIKey != "" && cfg.Token != "" {
 		return fmt.Errorf("fuse: APIKey and Token are mutually exclusive")
@@ -791,6 +847,7 @@ func mountWithConfig(cfg MountConfig) error {
 		baseClient = client.New(cfg.Server, cfg.APIKey)
 	}
 	baseClient.Warm(context.Background())
+	cfg.credentialScope = verifyPublishedCredential(context.Background(), cfg)
 	// v1: one actor id tags this mount's own writes AND filters its SSE
 	// echo — separate ids would make every local commit look like a remote
 	// change and trigger needless kernel invalidations.

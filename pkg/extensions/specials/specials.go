@@ -96,7 +96,9 @@ func (s *Specials) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, 
 		return s.attrResult(op.Path)
 	case fs.OpLookup, fs.OpGetAttr:
 		if _, ok := s.get(op.Path); ok {
-			return s.attrResult(op.Path)
+			res, err := s.attrResult(op.Path)
+			res.OverlayClaimed = true
+			return res, err
 		}
 		return next(ctx, op)
 	case fs.OpLink:

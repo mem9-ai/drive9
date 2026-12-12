@@ -685,6 +685,9 @@ func ExampleClient_eventsLayersGitAndJournal() {
 		_, _ = c.ListLayers(ctx, drive9.LayerListOptions{Limit: 50})
 		_, _ = c.ListAllLayers(ctx)
 		_, _ = c.GetLayer(ctx, layer.LayerID)
+		if published, verr := c.WithPublishedLayer(layer.LayerID); verr == nil {
+			_, _ = published.StatCtx(ctx, "/") // Read with the consumer's credentials after publication.
+		}
 		if viewClient, verr := c.WithView(drive9.ViewBinding{LayerID: layer.LayerID}); verr == nil {
 			_ = viewClient.ViewBinding()
 			_ = viewClient.WriteCtx(ctx, "/workspace/note.txt", []byte("draft"))
@@ -788,6 +791,75 @@ func ExampleClient_eventsLayersGitAndJournal() {
 			Limit:    20,
 		})
 		_, _ = c.VerifyJournal(ctx, j.JournalID)
+	}
+}
+
+func ExampleClient_publishAndReadTools() {
+	ctx := context.Background()
+	producer := drive9.New("https://drive9.example.com", "producer-api-key")
+	consumer := drive9.New("https://drive9.example.com", "consumer-api-key")
+
+	publication, err := producer.PublishLayer(ctx, "layer_01arz3ndektsv4rrffq69g5fav")
+	if err != nil {
+		return
+	}
+	frozen, err := consumer.WithPublishedLayer(publication.LayerID)
+	if err == nil {
+		_, _ = frozen.ListPublishedSmallDir(ctx, "/")
+	}
+}
+
+func ExampleClient_listPublishedTools() {
+	ctx := context.Background()
+	c, err := drive9.New("https://drive9.example.com", "consumer-api-key").WithPublishedLayer("layer_01arz3ndektsv4rrffq69g5fav")
+	if err != nil {
+		return
+	}
+	const dir = "/src"
+	page, err := c.LookupPublished(ctx, dir)
+	if err != nil || !page.Entry.IsDir {
+		return
+	}
+	listing, err := c.CompletePublishedLookup(ctx, dir, page)
+	if err != nil {
+		return
+	}
+	for _, entry := range listing.Entries {
+		if entry.Name != "go.mod" || entry.IsDir || entry.Size > 50_000 {
+			continue
+		}
+		files, err := c.ReadPublishedSmallBatch(ctx, listing.LayerID, dir, []drive9.FileInfo{entry}, 50_000, 50_000)
+		if err != nil {
+			return
+		}
+		for _, file := range files {
+			if file.Complete {
+				fmt.Print(string(file.Data))
+			}
+		}
+		break
+	}
+}
+
+func ExampleClient_openPublishedFile() {
+	ctx := context.Background()
+	c, err := drive9.New("https://drive9.example.com", "consumer-api-key").WithPublishedLayer("layer_01arz3ndektsv4rrffq69g5fav")
+	if err != nil {
+		return
+	}
+	const path = "/VERSION"
+
+	info, err := c.StatCtx(ctx, path)
+	if err != nil {
+		return
+	}
+	if read, err := c.OpenPublishedRead(ctx, path, info.ResourceID); err == nil {
+		buf := make([]byte, 4096)
+		_, _ = read.ReadAt(ctx, buf, 0)
+	}
+	// OpenPublishedReadRange also retains any verified initial data the response supplies.
+	if _, seed, err := c.OpenPublishedReadRange(ctx, path, info.ResourceID, info.Size, 4096); err == nil && len(seed.Inline) > 0 {
+		fmt.Print(string(seed.Inline))
 	}
 }
 
@@ -1122,6 +1194,7 @@ var coveredClientMethods = map[string]bool{
 	"Warm":                                   true,
 	"WatchEvents":                            true,
 	"WatchEventsWithLifecycle":               true,
+	"WithPublishedLayer":                     true,
 	"WithView":                               true,
 	"Write":                                  true,
 	"WriteCtx":                               true,
@@ -1166,6 +1239,16 @@ var coveredClientMethods = map[string]bool{
 	"WriteStreamConditionalWithChecksumAndPreCompleteCheck": true,
 	"FindCtx": true,
 	"GrepCtx": true,
+
+	"CompletePublishedLookup": true,
+
+	"ListPublishedSmallDir":  true,
+	"LookupPublished":        true,
+	"OpenPublishedRead":      true,
+	"OpenPublishedReadRange": true,
+	"PublishLayer":           true,
+
+	"ReadPublishedSmallBatch": true,
 }
 
 func TestClientMethodExampleCoverage(t *testing.T) {

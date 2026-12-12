@@ -141,3 +141,14 @@ func TestMountViewSwitchPrePauseGatesAndExpiredLeaseRecovery(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(5), resp.Receipt.Target.Fence)
 }
+
+type retryBindingNotifier struct{ fail bool }
+
+func (n *retryBindingNotifier) InodeNotify(uint64, int64, int64) gofuse.Status {
+	if n.fail {
+		return gofuse.EIO
+	}
+	return gofuse.OK
+}
+
+func (*retryBindingNotifier) EntryNotify(uint64, string) gofuse.Status { return gofuse.OK }

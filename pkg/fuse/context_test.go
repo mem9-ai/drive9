@@ -65,6 +65,7 @@ func TestOpenInterruptReply(t *testing.T) {
 		{"read-only open with close-on-exec", fs.OpCreate, syscall.O_RDONLY | syscall.O_CLOEXEC, true, false, context.Canceled, gofuse.EINTR},
 		{"wrapped EAGAIN", fs.OpCreate, syscall.O_RDONLY, true, false, fs.StatusErrorOf(gofuse.EAGAIN), gofuse.EINTR},
 		{"ancestor check", fs.OpGetAttr, syscall.O_RDONLY, true, false, context.Canceled, gofuse.EINTR},
+		{"published overlay check", fs.OpLookup, syscall.O_RDONLY, true, false, context.Canceled, gofuse.EINTR},
 		{"ordinary EAGAIN", fs.OpCreate, syscall.O_RDONLY, false, false, syscall.EAGAIN, gofuse.EAGAIN},
 		{"nil cancel channel", fs.OpCreate, syscall.O_RDONLY, false, true, syscall.EAGAIN, gofuse.EAGAIN},
 		{"permission failure", fs.OpCreate, syscall.O_RDONLY, true, false, syscall.EACCES, gofuse.EACCES},
@@ -96,7 +97,15 @@ func TestOpenInterruptReply(t *testing.T) {
 				return fs.Result{}, tc.err
 			}))
 			// Seed only the file's inode so OPEN can reach the ancestor stat.
-			ino := f.inodes.Lookup("/d/f", false, 0, time.Time{})
+			var ino uint64
+			if tc.kind == fs.OpLookup {
+				f.publishedOpens = &publishedOpenCache{}
+				f.tools = testToolMap(t, nil, "/d", fixtureLayer)
+				f.publishedBatch = &publishedSmallBatch{overlay: true}
+				ino = f.inodes.LookupWithIdentity("/d/f", "published_file", 1, false, 0, time.Time{})
+			} else {
+				ino = f.inodes.Lookup("/d/f", false, 0, time.Time{})
+			}
 			f.inodes.UpdateMode(ino, syscall.S_IFREG|0o644)
 			in := &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: ino}, Flags: tc.flags}
 			if got := f.Open(interrupt, in, &gofuse.OpenOut{}); got != tc.want {

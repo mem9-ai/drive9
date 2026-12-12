@@ -81,6 +81,38 @@ func controlSocketPathForCanonical(canonical string) string {
 	return filepath.Join(controlSocketDir(uid), "drive9-mount-"+hex.EncodeToString(sum[:8])+".sock")
 }
 
+// CheckRegisteredControlSocket validates a socket from a mount process record.
+func CheckRegisteredControlSocket(socket string) error {
+	if !filepath.IsAbs(socket) {
+		return fmt.Errorf("control socket path is not absolute")
+	}
+	if err := checkControlSocketDir(filepath.Dir(socket)); err != nil {
+		return err
+	}
+	info, err := os.Lstat(socket)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("registered control path is not a socket")
+	}
+	return nil
+}
+
+func checkControlSocketDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if err := checkStateDirInfo(dir, info); err != nil {
+		return err
+	}
+	if _, ok := stateDirOwnerUID(info); ok && info.Mode().Perm() != 0o700 {
+		return fmt.Errorf("mount state directory %s must have mode 0700", dir)
+	}
+	return nil
+}
+
 // ControlSocketPathCandidates is the write path plus, only if that socket is
 // missing, a bounded EvalSymlinks fallback for pre-upgrade binaries.
 func ControlSocketPathCandidates(mountPoint string) []string {

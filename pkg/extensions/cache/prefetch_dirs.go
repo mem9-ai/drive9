@@ -222,6 +222,12 @@ func (c *Cache) prefetchDirContents(ctx context.Context, dir string, entries []f
 	}
 }
 
+// PublishedSmallLimits shares the directory-prefetch and read-cache limits.
+func (c *Cache) PublishedSmallLimits() (int, int64, int64) {
+	p := c.dirs
+	return min(p.contentMaxFiles, client.MaxBatchReadSmallPaths), min(p.contentMaxFile, c.MaxFileSize()), min(p.contentMaxBytes, 1<<20)
+}
+
 func (p *dirPrefetcher) remotePath(local string) string {
 	if p.root == "" || p.root == "/" {
 		return local
@@ -462,7 +468,8 @@ func (p *dirPrefetcher) loadSiblingDirectory(load func(ctx context.Context, op *
 	for _, e := range res.Entries {
 		items = append(items, fs.DirEntryInfo{
 			Name: e.Name, IsDir: e.Attr.IsDir(), Size: e.Attr.Size,
-			Mode: e.Attr.Mode, HasMode: true, Rev: e.Attr.Rev, Mtime: e.Attr.Mtime, Nlink: e.Attr.Nlink,
+			Mode: e.Attr.Mode, Rev: e.Attr.Rev, Mtime: e.Attr.Mtime, Nlink: e.Attr.Nlink,
+			HasMode: e.Attr.HasMode || (!client.IsPublishedResourceID(e.Attr.ResourceID) && !e.Attr.IsProjectedDirectory()),
 			// The sibling listing feeds the namespace cache that LOOKUP
 			// stats resolve from: dropping the identity fields degraded a
 			// cached row and its owner.

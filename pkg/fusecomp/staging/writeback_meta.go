@@ -1250,6 +1250,24 @@ func (c *WriteBackCache) ListPendingPaths() map[string]struct{} {
 	return result
 }
 
+// HasPendingUnder checks metadata and in-flight path work without waiting on path locks.
+func (c *WriteBackCache) HasPendingUnder(path string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prefix := strings.TrimSuffix(path, "/") + "/"
+	for p := range c.metas {
+		if p == path || strings.HasPrefix(p, prefix) || strings.HasPrefix(path, p+"/") {
+			return true
+		}
+	}
+	for p := range c.pathLocks {
+		if p == path || strings.HasPrefix(p, prefix) || strings.HasPrefix(path, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // PendingSummary reports all cached write-back entries that still require
 // upload, chmod retry, or local recovery.
 func (c *WriteBackCache) PendingSummary() (count int, bytes int64, firstPath string) {

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +59,9 @@ func startMountControlServerWithView(mountPoint, layer string, fs *FS, view *mou
 	mp := mountPoint
 	if mp == "" && fs != nil {
 		mp = fs.mountPoint()
+	}
+	if abs, err := filepath.Abs(mp); err == nil && mp != "" {
+		mp = abs
 	}
 	s := &mountControlServer{
 		view:       view,
@@ -144,19 +148,27 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 		return
 	}
 	op := strings.ToLower(strings.TrimSpace(req.Op))
+	if op == "tool-mounts" && s.view != nil {
+		s.handleToolMounts(parent, conn, req.ToolMount)
+		return
+	}
 	if op == "status" || op == "ping" {
 		status := s.status(op)
 		if err := json.NewEncoder(conn).Encode(status); err != nil {
 			return
 		}
-		if op != "ping" || !status.ViewSwitch {
+		if op != "ping" || !status.OK || s.view == nil {
 			return
 		}
 		req, err = readMountControlFrame(reader)
 		if err != nil {
 			return
 		}
-		if req.Op != "switch" && req.Op != "switch-operation" {
+		if req.Op == "tool-mounts" {
+			s.handleToolMounts(parent, conn, req.ToolMount)
+			return
+		}
+		if !status.ViewSwitch || (req.Op != "switch" && req.Op != "switch-operation") {
 			s.writeControlError(conn, "unsupported_operation", errors.New("expected negotiated view operation"))
 			return
 		}
@@ -195,6 +207,17 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 	_ = json.NewEncoder(conn).Encode(resp)
 }
 
+func (s *mountControlServer) handleToolMounts(parent context.Context, conn net.Conn, update *mountcontrol.ToolMountUpdate) {
+	ctx, cancel := context.WithTimeout(parent, mountcontrol.DefaultDrainTimeout)
+	defer cancel()
+	tools, err := s.view.toolMounts(ctx, update)
+	resp := mountcontrol.StatusResponse{OK: err == nil, Op: "tool-mounts", MountPoint: s.mountPoint(), ToolMounts: tools}
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	_ = json.NewEncoder(conn).Encode(resp)
+}
+
 type mountControlFrame struct {
 	mountcontrol.DrainRequest
 	mountcontrol.SwitchRequest
@@ -203,10 +226,9 @@ type mountControlFrame struct {
 func readMountControlFrame(reader *bufio.Reader) (mountControlFrame, error) {
 	var req mountControlFrame
 	frame, err := reader.ReadSlice('\n')
-	if err != nil {
-		return req, err
+	if err == nil {
+		err = json.Unmarshal(frame, &req)
 	}
-	err = json.Unmarshal(frame, &req)
 	return req, err
 }
 

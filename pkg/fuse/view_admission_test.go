@@ -327,3 +327,27 @@ func TestViewAdmissionCleanupWaitCancellationAndOwnership(t *testing.T) {
 		})
 	}
 }
+
+func TestViewAdmissionDetachedCleanupDuringToolPause(t *testing.T) {
+	var g viewAdmission
+	first := g.enterCleanup(viewPath{})
+	p, err := g.pausePath("/deps/go", "/deps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.resume() }()
+	second := g.enterCleanup(viewPath{})
+	first()
+	second()
+	if err := p.wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	leave := g.enterCleanup(viewPath{path: "/deps"})
+	if err := p.atIdle(t.Context(), func() error { return nil }); !errors.Is(err, errViewCallbacksActive) {
+		t.Fatalf("detached ancestor cleanup escaped gate: %v", err)
+	}
+	leave()
+	if err := p.wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}

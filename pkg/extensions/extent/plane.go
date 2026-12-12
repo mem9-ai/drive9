@@ -16,6 +16,7 @@ import (
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/pathfilter"
 	"github.com/mem9-ai/drive9/pkg/pathutil"
+	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
 
 // Options configures the engine plane.
@@ -1698,6 +1699,24 @@ func (h *Handler) Drain(ctx context.Context) error {
 		}
 	}
 	return firstErr
+}
+
+// HasPendingUnder reports uncommitted state at or overlapping a mount-local path.
+func (h *Handler) HasPendingUnder(path string) bool {
+	if h == nil || h.opts.Engine == nil || h.opts.Engine.Bridge == nil {
+		return false
+	}
+	b := h.opts.Engine.Bridge
+	root := b.fullPath(path)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for ino := range b.collectUncommittedLocked() {
+		p := b.paths[ino]
+		if p == "" || viewprotocol.PathWithinBaseRoot(root, p) || viewprotocol.PathWithinBaseRoot(p, root) {
+			return true
+		}
+	}
+	return false
 }
 
 // ReexecRefusal reports uncommitted extent state that cannot be dropped across

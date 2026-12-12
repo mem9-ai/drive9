@@ -317,6 +317,9 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 			ctx = mctx
 		}
 	}
+	if res, used, err := op.ResolveNamespaceHint(ctx); used {
+		return res, err
+	}
 	switch op.Kind {
 	case fs.OpLookup:
 		// v1 Lookup served a fresh listing row without revalidating it;
@@ -415,7 +418,7 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 		if err != nil {
 			return fs.Result{}, c.mapErr(err)
 		}
-		return fs.Result{Attr: attrOf(st)}, nil
+		return fs.Result{Attr: AttrFromStat(st)}, nil
 	case fs.OpReadlink:
 		// drive9 stores a symlink's target as the link's file content.
 		data, err := c.fetchRemote(ctx, c.remotePath(op.Path), 0, 0)
@@ -433,7 +436,7 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 		if err != nil {
 			return fs.Result{}, c.mapErr(err)
 		}
-		return fs.Result{Attr: attrOf(st)}, nil
+		return fs.Result{Attr: AttrFromStat(st)}, nil
 	case fs.OpMknod:
 		if op.Mode&uint32(syscall.S_IFMT) != 0 && op.Mode&uint32(syscall.S_IFMT) != syscall.S_IFREG {
 			// The terminal creates regular files only; any other node
@@ -988,7 +991,7 @@ func (c *Core) statOp(ctx context.Context, path string, allowListing bool) (fs.R
 		}
 		return fs.Result{}, c.mapErr(err)
 	}
-	attr := attrOf(st)
+	attr := AttrFromStat(st)
 	if path == "/" && c.exclusive && attr != nil {
 		c.cacheRootAttr(attr)
 	}
@@ -1069,6 +1072,9 @@ func (c *Core) statFromParentListing(ctx context.Context, path string, statErr e
 		if fi.Name != name {
 			continue
 		}
+		if attr, ok := AttrFromFileInfo(fi); ok && attr.IsProjectedDirectory() {
+			return &attr, true
+		}
 		kind := fs.KindFile
 		mode := fi.Mode & 0o7777
 		if fi.IsDir {
@@ -1135,7 +1141,7 @@ func (c *Core) statFromNamespaceCacheMode(path string, allowListing bool) (*fs.A
 		} else {
 			mode &= 0o7777
 		}
-		return &fs.Attr{Kind: itemKind, Mode: mode, Size: item.Size, Rev: item.Rev, Mtime: item.Mtime,
+		return &fs.Attr{Kind: itemKind, Mode: mode, HasMode: item.HasMode, Size: item.Size, Rev: item.Rev, Mtime: item.Mtime,
 			Nlink: item.Nlink, ResourceID: item.ResourceID,
 			Uid: item.Uid, Gid: item.Gid,
 			// Keep the two presence flags apart: a row written by a
@@ -1200,24 +1206,29 @@ func (c *Core) listOp(ctx context.Context, dir string) (fs.Result, error) {
 	if err != nil {
 		return fs.Result{}, c.mapErr(err)
 	}
+	return fs.Result{Entries: EntriesFromFileInfo(infos)}, nil
+}
+
+// EntriesFromFileInfo converts valid listing rows into namespace entries.
+func EntriesFromFileInfo(infos []client.FileInfo) []fs.Entry {
 	entries := make([]fs.Entry, 0, len(infos))
 	for _, fi := range infos {
-		attr, ok := attrFromFileInfo(fi)
+		attr, ok := AttrFromFileInfo(fi)
 		if !ok {
 			continue
 		}
 		entries = append(entries, fs.Entry{Name: fi.Name, Attr: attr})
 	}
-	return fs.Result{Entries: entries}, nil
+	return entries
 }
 
-// attrFromFileInfo classifies one listing row. Unusable names are rejected.
-func attrFromFileInfo(fi client.FileInfo) (fs.Attr, bool) {
+// AttrFromFileInfo classifies one listing row. Unusable names are rejected.
+func AttrFromFileInfo(fi client.FileInfo) (fs.Attr, bool) {
 	if fi.Name == "" || fi.Name == "." || fi.Name == ".." ||
 		strings.ContainsRune(fi.Name, '/') || strings.ContainsRune(fi.Name, 0) {
 		return fs.Attr{}, false
 	}
-	attr := fs.Attr{Size: fi.Size, Rev: fi.Revision, Mode: fi.Mode & 0o7777, Mtime: time.Unix(fi.Mtime, 0), Nlink: fi.Nlink, ResourceID: fi.ResourceID, ExtentIno: fi.ExtentIno}
+	attr := fs.Attr{Size: fi.Size, Rev: fi.Revision, Mode: fi.Mode & 0o7777, HasMode: fi.HasMode, Mtime: time.Unix(fi.Mtime, 0), Nlink: fi.Nlink, ResourceID: fi.ResourceID, ExtentIno: fi.ExtentIno}
 	if fi.IsDir {
 		attr.Kind = fs.KindDir
 		if !fi.HasMode {
@@ -1239,7 +1250,7 @@ func attrFromFileInfo(fi client.FileInfo) (fs.Attr, bool) {
 func dirEntryInfos(infos []client.FileInfo) []fs.DirEntryInfo {
 	out := make([]fs.DirEntryInfo, 0, len(infos))
 	for _, fi := range infos {
-		attr, ok := attrFromFileInfo(fi)
+		attr, ok := AttrFromFileInfo(fi)
 		if !ok {
 			continue
 		}
@@ -1255,7 +1266,7 @@ func dirEntryInfoFromAttr(name string, attr *fs.Attr) fs.DirEntryInfo {
 	}
 	item := fs.DirEntryInfo{
 		Name: name, IsDir: attr.IsDir(), Size: attr.Size, Mode: attr.Mode,
-		HasMode: true, Mtime: attr.Mtime, Rev: attr.Rev,
+		HasMode: attr.HasMode || (!client.IsPublishedResourceID(attr.ResourceID) && !attr.IsProjectedDirectory()), Mtime: attr.Mtime, Rev: attr.Rev,
 		ResourceID: attr.ResourceID, Nlink: attr.Nlink, ExtentIno: attr.ExtentIno,
 		Uid: attr.Uid, HasUID: attr.HasUID, Gid: attr.Gid, HasGID: attr.HasGID,
 	}
@@ -1279,7 +1290,7 @@ func (c *Core) statForWrite(ctx context.Context, path string) (fs.Result, error)
 	if serr != nil {
 		return fs.Result{}, c.mapErr(serr)
 	}
-	return fs.Result{Attr: attrOf(st)}, nil
+	return fs.Result{Attr: AttrFromStat(st)}, nil
 }
 
 // createOp serves OpCreate (open-or-create). A kernel CREATE already proved
@@ -1371,7 +1382,7 @@ func (c *Core) createOp(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	// at a commit boundary above the terminal — PUTting the remote here
 	// would change crash semantics (an open that crashes before any write
 	// must leave the remote intact).
-	return fs.Result{Attr: attrOf(st), Handle: c.newSyncHandle(op.Path)}, nil
+	return fs.Result{Attr: AttrFromStat(st), Handle: c.newSyncHandle(op.Path)}, nil
 }
 
 // truncateRemoteToZero publishes an empty image for a CREATE that lost to
@@ -1689,7 +1700,7 @@ func (c *Core) mknodRegular(ctx context.Context, op *fs.Op) (fs.Result, error) {
 		rollback()
 		return fs.Result{}, c.mapErr(err)
 	}
-	return fs.Result{Attr: attrOf(st)}, nil
+	return fs.Result{Attr: AttrFromStat(st)}, nil
 }
 
 // readOp serves OpRead: a range (limit>0) or whole-file fetch through the
@@ -2188,8 +2199,8 @@ func splitDirBase(p string) (dir, base string) {
 	return p[:i], p[i+1:]
 }
 
-// attrOf converts a backend stat into the framework attribute vocabulary.
-func attrOf(st *client.StatResult) *fs.Attr {
+// AttrFromStat converts a backend stat into the framework attribute vocabulary.
+func AttrFromStat(st *client.StatResult) *fs.Attr {
 	kind := fs.KindFile
 	if st.IsDir {
 		kind = fs.KindDir
@@ -2203,5 +2214,5 @@ func attrOf(st *client.StatResult) *fs.Attr {
 			mode = 0o755
 		}
 	}
-	return &fs.Attr{Kind: kind, Mode: mode, Size: st.Size, Rev: st.Revision, Mtime: st.Mtime, Nlink: st.Nlink, ResourceID: st.ResourceID}
+	return &fs.Attr{Kind: kind, Mode: mode, HasMode: st.HasMode, Size: st.Size, Rev: st.Revision, Mtime: st.Mtime, Nlink: st.Nlink, ResourceID: st.ResourceID}
 }
