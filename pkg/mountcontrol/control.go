@@ -8,17 +8,27 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"path/filepath"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/mountstate"
+	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
 
 const DefaultDrainTimeout = 30 * time.Second
 
+// ToolMountUpdate selects a published tool relative to the visible mount root.
+type ToolMountUpdate struct {
+	Path            string `json:"path"`
+	LayerID         string `json:"layer_id"`
+	ExpectedLayerID string `json:"expected_layer_id"`
+}
+
 type DrainRequest struct {
-	// Op selects drain (default), status, ping, a switch operation, or binding refresh.
-	Op        string `json:"op,omitempty"`
-	TimeoutMS int64  `json:"timeout_ms,omitempty"`
+	// Op selects drain (default), status, ping, a switch operation, or a tool mapping operation.
+	Op        string           `json:"op,omitempty"`
+	TimeoutMS int64            `json:"timeout_ms,omitempty"`
+	ToolMount *ToolMountUpdate `json:"tool_mount,omitempty"`
 }
 
 type StatusResponse struct {
@@ -36,6 +46,7 @@ type StatusResponse struct {
 	Generation uint64                    `json:"generation,omitempty"`
 	Binding    *mountstate.SwitchBinding `json:"binding,omitempty"`
 	Pending    *mountstate.SwitchReceipt `json:"pending,omitempty"`
+	ToolMounts map[string]string         `json:"tool_mounts,omitzero"`
 }
 
 func (r DrainRequest) Timeout() time.Duration {
@@ -137,10 +148,10 @@ func RequestStatus(ctx context.Context, socketPath string, timeout time.Duration
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	return exchangeStatus(ctx, socketPath, timeout, DrainRequest{Op: "ping", TimeoutMS: timeout.Milliseconds()})
+	return exchangeStatus(ctx, socketPath, timeout, "", DrainRequest{Op: "ping", TimeoutMS: timeout.Milliseconds()})
 }
 
-func exchangeStatus(ctx context.Context, socketPath string, timeout time.Duration, req any) (*StatusResponse, error) {
+func exchangeStatus(ctx context.Context, socketPath string, timeout time.Duration, point string, req DrainRequest) (*StatusResponse, error) {
 	if socketPath == "" {
 		return nil, fmt.Errorf("missing mount control socket")
 	}
@@ -158,11 +169,25 @@ func exchangeStatus(ctx context.Context, socketPath string, timeout time.Duratio
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
-	if err := json.NewEncoder(conn).Encode(req); err != nil {
+	enc, dec := json.NewEncoder(conn), json.NewDecoder(conn)
+	if point != "" {
+		// Verify the endpoint on this connection before sending any update.
+		if err := enc.Encode(DrainRequest{Op: "ping"}); err != nil {
+			return nil, err
+		}
+		var st StatusResponse
+		if err := dec.Decode(&st); err != nil {
+			return nil, fmt.Errorf("identify mount: %w", err)
+		}
+		if !st.OK || st.Op != "ping" || st.Recovering || st.MountID == "" || st.MountPoint != point {
+			return nil, fmt.Errorf("cannot confirm mount %q on the control socket", point)
+		}
+	}
+	if err := enc.Encode(req); err != nil {
 		return nil, fmt.Errorf("write status request: %w", err)
 	}
 	var resp StatusResponse
-	if err := json.NewDecoder(bufio.NewReader(conn)).Decode(&resp); err != nil {
+	if err := dec.Decode(&resp); err != nil {
 		return nil, fmt.Errorf("read status response: %w", err)
 	}
 	if !resp.OK {
@@ -172,4 +197,28 @@ func exchangeStatus(ctx context.Context, socketPath string, timeout time.Duratio
 		return &resp, fmt.Errorf("mount control status: not ok")
 	}
 	return &resp, nil
+}
+
+// RequestToolMounts queries the local tool map, or conditionally applies one update.
+func RequestToolMounts(ctx context.Context, socketPath, mountPoint string, update *ToolMountUpdate) (*StatusResponse, error) {
+	if !filepath.IsAbs(mountPoint) {
+		return nil, fmt.Errorf("absolute mountpoint required")
+	}
+	req := DrainRequest{Op: "tool-mounts", TimeoutMS: DefaultDrainTimeout.Milliseconds(), ToolMount: update}
+	resp, err := exchangeStatus(ctx, socketPath, DefaultDrainTimeout, mountPoint, req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Op != req.Op || resp.MountPoint != mountPoint || resp.ToolMounts == nil {
+		return nil, fmt.Errorf("unconfirmed tool mapping response for %q", mountPoint)
+	}
+	for path, id := range resp.ToolMounts {
+		if canonical, err := viewprotocol.CanonicalizeViewPath(path); err != nil || canonical != path || path == "/" || !viewprotocol.IsCanonicalLayerID(id) {
+			return nil, fmt.Errorf("invalid tool mapping from %q", mountPoint)
+		}
+	}
+	if update != nil && resp.ToolMounts[update.Path] != update.LayerID {
+		return nil, fmt.Errorf("mount did not confirm the requested tool mapping")
+	}
+	return resp, nil
 }

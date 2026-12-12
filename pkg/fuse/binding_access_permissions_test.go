@@ -4,8 +4,6 @@ package fuse
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"slices"
 	"sync"
@@ -16,11 +14,9 @@ import (
 
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 
-	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/extensions/localize"
 	"github.com/mem9-ai/drive9/pkg/fs"
-	"github.com/mem9-ai/drive9/pkg/mountcontrol"
 )
 
 const (
@@ -87,9 +83,20 @@ func newAccessPermissionFixture(t *testing.T, overlay bool, mode uint32, old per
 		t.Fatal(err)
 	}
 	f.rootTag = "/"
-	f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
-	f.publishedBatch = &publishedSmallBatch{root: permissionTestRoot, overlay: true}
+	f.publishedOpens = &publishedOpenCache{now: time.Now}
+	f.tools = testToolMap(t, nil, permissionTestRoot, fixtureLayer)
+	f.publishedOverlayRoutes = true
+	f.publishedBatch = &publishedSmallBatch{overlay: true}
 	f.viewLocalState = true
+	if !overlay {
+		// Keep the unclaimed workspace name writable. Its second live alias
+		// still puts the inode in the protected permission scope.
+		f.tools = testToolMap(t, nil, "/protected", fixtureLayer)
+		ino := f.inodes.Lookup("/protected/alias", false, 0, time.Time{})
+		if !f.inodes.AddAliasIfAbsent(ino, permissionTestPath, "", 2, false, 0, time.Time{}) {
+			t.Fatal("missing workspace alias")
+		}
+	}
 	entry := lookupForTest(t, f, permissionTestPath)
 	f.inodes.UpdateOwner(entry.NodeId, old.uid, old.gid, old.hasUID, old.hasGID)
 	f.Ctx.DirCache.Upsert(permissionTestRoot, fs.DirEntryInfo{
@@ -401,9 +408,9 @@ func TestPublishedAccessRejectsAttributesRacingBindingRefresh(t *testing.T) {
 		if op.Path != permissionTestPath || op.Kind != fs.OpGetAttr {
 			return next(ctx, op)
 		}
-		attr := &fs.Attr{Kind: fs.KindFile, HasMode: true, Mode: 0o400, ResourceID: "bound_l1"}
+		attr := &fs.Attr{Kind: fs.KindFile, HasMode: true, Mode: 0o400, ResourceID: "published_l1"}
 		if changed.Load() {
-			attr.Mode, attr.ResourceID = 0, "bound_l2"
+			attr.Mode, attr.ResourceID = 0, "published_l2"
 		} else {
 			close(entered)
 			select {
@@ -414,29 +421,20 @@ func TestPublishedAccessRejectsAttributesRacingBindingRefresh(t *testing.T) {
 		}
 		return fs.Result{Attr: attr}, nil
 	})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/status" {
-			t.Errorf("unexpected request %s %s", r.Method, r.URL)
-			http.NotFound(w, r)
-			return
-		}
-		_, _ = w.Write([]byte(`{"tenant_id":"consumer"}`))
-	}))
-	t.Cleanup(srv.Close)
-	cl := client.New(srv.URL, "consumer-test")
 	f := newTestFS(t, newMemCore(), handler)
-	f.rootTag, f.publishedReadClient = "/", cl
-	f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
-	f.publishedBatch = &publishedSmallBatch{root: permissionTestRoot, overlay: true}
+	f.rootTag = "/"
+	f.publishedOpens = &publishedOpenCache{now: time.Now}
+	f.tools = testToolMap(t, nil, permissionTestRoot, fixtureLayer)
+	f.publishedOverlayRoutes = true
+	f.publishedBatch = &publishedSmallBatch{overlay: true}
 	cb := &viewRequestFS{inner: f}
-	switcher := &mountViewSwitch{baseClient: cl, remoteRoot: "/", adapter: cb, current: &mountRuntime{fs: f}, notifier: &viewCacheProbe{}}
 	access := func(ctx context.Context, ino uint64) gofuse.Status {
 		in := &gofuse.AccessIn{InHeader: gofuse.InHeader{NodeId: ino, Caller: gofuse.Caller{Owner: gofuse.Owner{Uid: f.uid, Gid: f.gid}}}, Mask: 0b100}
 		return cb.Access(ctx.Done(), in)
 	}
 	f.inodes.Lookup("/deps", true, 0, time.Time{})
 	f.inodes.Lookup(permissionTestRoot, true, 0, time.Time{})
-	old := f.inodes.LookupWithIdentity(permissionTestPath, "bound_l1", 1, false, 0, time.Time{})
+	old := f.inodes.LookupWithIdentity(permissionTestPath, "published_l1", 1, false, 0, time.Time{})
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	reply := make(chan gofuse.Status, 1)
@@ -447,28 +445,20 @@ func TestPublishedAccessRejectsAttributesRacingBindingRefresh(t *testing.T) {
 		t.Fatal("ACCESS did not reach the paused L1 GetAttr")
 	}
 	changed.Store(true)
-	before := f.viewGen.Load()
-	refreshed := make(chan error, 1)
-	go func() {
-		refreshed <- switcher.refreshLayerBinding(ctx, mountcontrol.BindingRefreshRequest{
-			BindingRefreshScope: mountcontrol.BindingRefreshScope{Endpoint: mountcontrol.BindingRefreshEndpoint(srv.URL), Path: permissionTestRoot},
-			TenantID:            "consumer",
-		})
-	}()
-	waitFor(t, 2*time.Second, func() bool { return f.viewGen.Load() != before })
+	_, retired := f.preparePathRefresh(permissionTestRoot, permissionTestRoot)
+	f.tools.Store(testToolMap(t, nil, permissionTestRoot, secondToolLayer).Load())
+	f.refreshPathCaches(permissionTestRoot, permissionTestRoot, retired)
 	release()
 	select {
 	case st := <-reply:
-		if st != gofuse.Status(syscall.ESTALE) {
-			t.Fatalf("old ACCESS after refresh started = %v, want ESTALE", st)
+		// Local cutover detaches the old node completely, like unbinding.
+		if st != gofuse.ENOENT {
+			t.Fatalf("ACCESS on detached node = %v, want ENOENT", st)
 		}
 	case <-ctx.Done():
 		t.Fatal("old ACCESS did not return")
 	}
-	if err := <-refreshed; err != nil {
-		t.Fatal(err)
-	}
-	fresh := f.inodes.LookupWithIdentity(permissionTestPath, "bound_l2", 1, false, 0, time.Time{})
+	fresh := f.inodes.LookupWithIdentity(permissionTestPath, "published_l2", 1, false, 0, time.Time{})
 	if st := access(ctx, fresh); fresh == old || st != gofuse.EACCES {
 		t.Fatalf("new L2 ACCESS inode %d, old %d, status %v", fresh, old, st)
 	}
@@ -516,7 +506,7 @@ func TestAppliedScopedChmodInvalidatesModeAfterUnrelatedOverlayChange(t *testing
 		if op.Kind == fs.OpSetAttr && err == nil {
 			const other = permissionTestRoot + "/other"
 			f := fixture.fs
-			f.inodes.LookupWithIdentity(other, "bound_other", 1, false, 1, time.Now())
+			f.inodes.LookupWithIdentity(other, "published_other", 1, false, 1, time.Now())
 			f.viewMu.Lock()
 			f.retireOverlayLocked(other, f.boundInodeAt(other))
 			f.viewMu.Unlock()

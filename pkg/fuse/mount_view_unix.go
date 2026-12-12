@@ -89,6 +89,35 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 	if err != nil {
 		return nil, fmt.Errorf("fuse: switch scope: %w", err)
 	}
+	var seedTools map[string]string
+	if layerRef == "" && cfg.Token == "" && cfg.credentialScope != publishedScopeRestricted {
+		selection, err := mountstate.ReadToolMounts(scope)
+		if err != nil {
+			return nil, err
+		}
+		if selection != nil || cfg.PublishedTools != nil {
+			initialTools := selection == nil
+			if initialTools {
+				selection = cfg.PublishedTools
+			}
+			tools, err := makeToolMounts(baseClient, selection, nil)
+			if err != nil {
+				return nil, err
+			}
+			cfg.publishedTools = new(atomic.Pointer[toolMounts])
+			cfg.publishedTools.Store(&tools)
+			if initialTools {
+				for _, tool := range tools {
+					if err := tool.verifyRoot(ctx); err != nil {
+						return nil, err
+					}
+				}
+				seedTools = selection
+			}
+		}
+	} else if cfg.PublishedTools != nil {
+		return nil, errors.New("published tools require a main-view mount with whole-drive credentials")
+	}
 	jPath, err := mountstate.SwitchScopedJournalPath(scope, actorID)
 	if err != nil {
 		return nil, fmt.Errorf("fuse: switch journal path: %w", err)
@@ -258,6 +287,20 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 	if err != nil {
 		return nil, err
 	}
+	if cfg.publishedTools != nil {
+		for path := range *cfg.publishedTools.Load() {
+			if rt.hasToolMountWrites(path) {
+				rt.closeStaging()
+				return nil, fmt.Errorf("pending writes conflict with tool mount %q", path)
+			}
+		}
+		if seedTools != nil {
+			if err := mountstate.WriteToolMounts(scope, seedTools); err != nil {
+				rt.closeStaging()
+				return nil, err
+			}
+		}
+	}
 	fmt.Fprintf(os.Stderr, "drive9: sync mode: %s\n", rt.syncMode)
 
 	adapter := &viewRequestFS{inner: rt.fs}
@@ -268,18 +311,19 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 		remoteRoot:   remoteRoot,
 	}
 	sw := &mountViewSwitch{
-		goos:        runtime.GOOS,
-		cfg:         cfg,
-		baseClient:  baseClient,
-		remoteRoot:  remoteRoot,
-		actorID:     actorID,
-		journalPath: jPath,
-		journal:     journal,
-		adapter:     adapter,
-		current:     rt,
-		notifier:    mv,
-		fence:       func(fctx context.Context) error { return fenceViewRootUpdates(fctx, mv) },
-		timing:      timing,
+		goos:         runtime.GOOS,
+		cfg:          cfg,
+		baseClient:   baseClient,
+		remoteRoot:   remoteRoot,
+		actorID:      actorID,
+		journalPath:  jPath,
+		toolScopeKey: scope,
+		journal:      journal,
+		adapter:      adapter,
+		current:      rt,
+		notifier:     mv,
+		fence:        func(fctx context.Context) error { return fenceViewRootUpdates(fctx, mv) },
+		timing:       timing,
 	}
 	sw.buildRuntime = func(bctx context.Context, target mountstate.SwitchBinding, lease *layerMountBinding) (*mountRuntime, error) {
 		if err := bctx.Err(); err != nil {

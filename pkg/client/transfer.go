@@ -1919,6 +1919,15 @@ func (c *Client) readStreamRange(ctx context.Context, path string, offset, lengt
 
 		switch resp2.StatusCode {
 		case http.StatusPartialContent:
+			if selection.fixed {
+				last, err := validateContentRange(resp2, offset, end, true)
+				// A general SDK read can end at EOF. A pinned fd must fill its known span.
+				if err != nil || pinned != nil && last != end {
+					_ = resp2.Body.Close()
+					return nil, fmt.Errorf("invalid published object range %d+%d", offset, length)
+				}
+				return &cappedBody{rc: resp2.Body, remaining: last - offset + 1}, nil
+			}
 			return resp2.Body, nil
 		case http.StatusRequestedRangeNotSatisfiable:
 			defer func() { _ = resp2.Body.Close() }()
@@ -2026,6 +2035,10 @@ func (c *Client) sliceBodyWithHeader(rc io.ReadCloser, offset, length int64, h h
 // the declared response end so the caller can bound the body to the declared
 // range. A server-clamped end (EOF) is allowed.
 func validatePartialContentRange(resp *http.Response, offset, requestedEnd int64) (int64, error) {
+	return validateContentRange(resp, offset, requestedEnd, false)
+}
+
+func validateContentRange(resp *http.Response, offset, requestedEnd int64, requireThroughEOF bool) (int64, error) {
 	contentRange := resp.Header.Get("Content-Range")
 	if contentRange == "" {
 		return 0, fmt.Errorf("206 response missing Content-Range for offset %d", offset)
@@ -2069,6 +2082,9 @@ func validatePartialContentRange(resp *http.Response, offset, requestedEnd int64
 	}
 	if completeSize >= 0 && completeSize <= end {
 		return 0, fmt.Errorf("invalid Content-Range %q for offset %d", contentRange, offset)
+	}
+	if requireThroughEOF && end < requestedEnd && completeSize != end+1 {
+		return 0, fmt.Errorf("partial range stopped before EOF: %q", contentRange)
 	}
 	return end, nil
 }
@@ -2121,10 +2137,10 @@ func (c *Client) DownloadToFileWithSummary(ctx context.Context, remotePath, loca
 		return nil, err
 	}
 	extent := resp.StatusCode < 300 && ContentLayout(resp.Header.Get("X-Dat9-Content-Layout")) == ContentLayoutExtent
-	// The caller's size hint may describe a previous binding. Extent plans
+	// The caller's size hint may describe a different version. Extent plans
 	// carry the selected size, and a classic published object can stream to EOF.
-	if size < downloadParallelThreshold || (!extent && (!isReadRedirect(resp) || selection.token != "")) {
-		if size >= downloadParallelThreshold && resp.StatusCode < 300 && selection.token == "" {
+	if size < downloadParallelThreshold || (!extent && (!isReadRedirect(resp) || selection.fixed)) {
+		if size >= downloadParallelThreshold && resp.StatusCode < 300 && !selection.fixed {
 			// Preserve the legacy resolve-then-stream fallback for an inline file.
 			_ = resp.Body.Close()
 			resp, selection, err = c.requestFileRead(ctx, remotePath, "", &selection)

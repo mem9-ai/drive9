@@ -34,8 +34,26 @@ func (v *viewRequestFS) SetDebug(debug bool) {
 	v.currentTarget().fs.SetDebug(debug)
 }
 
+// Resolve an inode only on tool mounts. Whole-view admission can reject
+// a request before its kernel payload is available.
+func (v *viewRequestFS) requestPath(node func() uint64, name string) viewPath {
+	f, ok := v.currentTarget().fs.(*FS)
+	if !ok || f.tools == nil {
+		return viewPath{}
+	}
+	ino := node()
+	if name != "" {
+		path, _ := f.childOf(ino, name)
+		return viewPath{path: path, mutation: true}
+	}
+	path, _ := f.inodes.GetPath(ino)
+	return viewPath{path: path}
+}
+
 func (v *viewRequestFS) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string, out *gofuse.EntryOut) (status gofuse.Status) {
-	leave, err := v.admission.enter()
+	child := v.requestPath(func() uint64 { return header.NodeId }, name)
+	child.mutation = false
+	leave, err := v.admission.enter(child)
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -54,13 +72,13 @@ func (v *viewRequestFS) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, 
 }
 
 func (v *viewRequestFS) Forget(nodeid, nlookup uint64) {
-	leave := v.admission.enterCleanup()
+	leave := v.admission.enterCleanup(v.requestPath(func() uint64 { return nodeid }, ""))
 	defer leave()
 	v.currentTarget().fs.Forget(nodeid, nlookup)
 }
 
 func (v *viewRequestFS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofuse.AttrOut) (code gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return input.NodeId }, ""))
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -75,7 +93,7 @@ func (v *viewRequestFS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn,
 }
 
 func (v *viewRequestFS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofuse.AttrOut) (code gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return input.NodeId }, ""))
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -90,7 +108,7 @@ func (v *viewRequestFS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn,
 }
 
 func (v *viewRequestFS) Mknod(cancel <-chan struct{}, input *gofuse.MknodIn, name string, out *gofuse.EntryOut) (code gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return input.NodeId }, name))
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -99,7 +117,7 @@ func (v *viewRequestFS) Mknod(cancel <-chan struct{}, input *gofuse.MknodIn, nam
 }
 
 func (v *viewRequestFS) Mkdir(cancel <-chan struct{}, input *gofuse.MkdirIn, name string, out *gofuse.EntryOut) (code gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return input.NodeId }, name))
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -108,7 +126,7 @@ func (v *viewRequestFS) Mkdir(cancel <-chan struct{}, input *gofuse.MkdirIn, nam
 }
 
 func (v *viewRequestFS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string) (code gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return header.NodeId }, name))
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -117,7 +135,7 @@ func (v *viewRequestFS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, 
 }
 
 func (v *viewRequestFS) Rmdir(cancel <-chan struct{}, header *gofuse.InHeader, name string) (code gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return header.NodeId }, name))
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -126,16 +144,25 @@ func (v *viewRequestFS) Rmdir(cancel <-chan struct{}, header *gofuse.InHeader, n
 }
 
 func (v *viewRequestFS) Rename(cancel <-chan struct{}, input *gofuse.RenameIn, oldName string, newName string) (code gofuse.Status) {
-	leave, err := v.admission.enter()
+	from := v.requestPath(func() uint64 { return input.NodeId }, oldName)
+	to := v.requestPath(func() uint64 { return input.Newdir }, newName)
+	leave, err := v.admission.enter(from, to)
 	if err != nil {
 		return gofuse.EAGAIN
 	}
 	defer leave()
-	return v.currentTarget().fs.Rename(cancel, input, oldName, newName)
+	target := v.currentTarget().fs
+	if f, ok := target.(*FS); ok && f.tools != nil && from.path != "" && to.path != "" {
+		if !v.admission.waitForCreates(cancel, from.path, to.path) {
+			return gofuse.EINTR
+		}
+		return f.rename(cancel, input, oldName, newName, from.path, to.path)
+	}
+	return target.Rename(cancel, input, oldName, newName)
 }
 
 func (v *viewRequestFS) Link(cancel <-chan struct{}, input *gofuse.LinkIn, filename string, out *gofuse.EntryOut) (code gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return input.NodeId }, filename), v.requestPath(func() uint64 { return input.Oldnodeid }, ""))
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -144,7 +171,7 @@ func (v *viewRequestFS) Link(cancel <-chan struct{}, input *gofuse.LinkIn, filen
 }
 
 func (v *viewRequestFS) Symlink(cancel <-chan struct{}, header *gofuse.InHeader, pointedTo string, linkName string, out *gofuse.EntryOut) (code gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return header.NodeId }, linkName))
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -153,7 +180,7 @@ func (v *viewRequestFS) Symlink(cancel <-chan struct{}, header *gofuse.InHeader,
 }
 
 func (v *viewRequestFS) Readlink(cancel <-chan struct{}, header *gofuse.InHeader) (out []byte, code gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return header.NodeId }, ""))
 	if err != nil {
 		return nil, gofuse.EAGAIN
 	}
@@ -162,7 +189,7 @@ func (v *viewRequestFS) Readlink(cancel <-chan struct{}, header *gofuse.InHeader
 }
 
 func (v *viewRequestFS) Access(cancel <-chan struct{}, input *gofuse.AccessIn) (code gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return input.NodeId }, ""))
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -171,7 +198,7 @@ func (v *viewRequestFS) Access(cancel <-chan struct{}, input *gofuse.AccessIn) (
 }
 
 func (v *viewRequestFS) GetXAttr(cancel <-chan struct{}, header *gofuse.InHeader, attr string, dest []byte) (sz uint32, code gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return header.NodeId }, ""))
 	if err != nil {
 		return 0, gofuse.EAGAIN
 	}
@@ -180,7 +207,7 @@ func (v *viewRequestFS) GetXAttr(cancel <-chan struct{}, header *gofuse.InHeader
 }
 
 func (v *viewRequestFS) ListXAttr(cancel <-chan struct{}, header *gofuse.InHeader, dest []byte) (uint32, gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return header.NodeId }, ""))
 	if err != nil {
 		return 0, gofuse.EAGAIN
 	}
@@ -189,7 +216,7 @@ func (v *viewRequestFS) ListXAttr(cancel <-chan struct{}, header *gofuse.InHeade
 }
 
 func (v *viewRequestFS) SetXAttr(cancel <-chan struct{}, input *gofuse.SetXAttrIn, attr string, data []byte) gofuse.Status {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return input.NodeId }, ""))
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -198,7 +225,7 @@ func (v *viewRequestFS) SetXAttr(cancel <-chan struct{}, input *gofuse.SetXAttrI
 }
 
 func (v *viewRequestFS) RemoveXAttr(cancel <-chan struct{}, header *gofuse.InHeader, attr string) (code gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return header.NodeId }, ""))
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -207,21 +234,56 @@ func (v *viewRequestFS) RemoveXAttr(cancel <-chan struct{}, header *gofuse.InHea
 }
 
 func (v *viewRequestFS) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name string, out *gofuse.CreateOut) (code gofuse.Status) {
-	leave, err := v.admission.enter()
+	child := v.requestPath(func() uint64 { return input.NodeId }, name)
+	leave, err := v.admission.enter(child)
 	if err != nil {
 		return gofuse.EAGAIN
 	}
 	defer leave()
-	return v.currentTarget().fs.Create(cancel, input, name, out)
+	target := v.currentTarget().fs
+	if f, ok := target.(*FS); ok && f.tools != nil {
+		return f.create(cancel, input, name, out, child.path, &v.admission)
+	}
+	return target.Create(cancel, input, name, out)
+}
+
+// OPEN, RELEASE and the binding preflight must agree on all live names.
+func (m *InodeToPath) handlePathsLocked(ino uint64, path string) []viewPath {
+	entry := m.byInode[ino]
+	if path == "" && entry != nil && !entry.Detached {
+		path = entry.Path
+	}
+	paths := []viewPath{{path: path}}
+	if entry != nil && !entry.Detached {
+		for alias := range entry.Paths {
+			if alias != path && m.byPath[alias] == ino {
+				paths = append(paths, viewPath{path: alias})
+			}
+		}
+	}
+	return paths
 }
 
 func (v *viewRequestFS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut) (status gofuse.Status) {
-	leave, err := v.admission.enter()
+	var paths []viewPath
+	if f, ok := v.currentTarget().fs.(*FS); ok && f.tools != nil {
+		f.inodes.mu.RLock()
+		paths = f.inodes.handlePathsLocked(input.NodeId, "")
+		f.inodes.mu.RUnlock()
+	}
+	leave, err := v.admission.enter(paths...)
 	if err != nil {
 		return gofuse.EAGAIN
 	}
 	defer leave()
-	return v.currentTarget().fs.Open(cancel, input, out)
+	target := v.currentTarget().fs
+	if f, ok := target.(*FS); ok && f.tools != nil {
+		if len(paths) == 0 {
+			return gofuse.EAGAIN
+		}
+		return f.open(cancel, input, out, paths[0].path)
+	}
+	return target.Open(cancel, input, out)
 }
 
 func (v *viewRequestFS) Read(cancel <-chan struct{}, input *gofuse.ReadIn, buf []byte) (gofuse.ReadResult, gofuse.Status) {
@@ -270,7 +332,20 @@ func (v *viewRequestFS) SetLkw(cancel <-chan struct{}, input *gofuse.LkIn) (code
 }
 
 func (v *viewRequestFS) Release(cancel <-chan struct{}, input *gofuse.ReleaseIn) {
-	leave := v.admission.enterCleanup()
+	var paths []viewPath
+	if f, ok := v.currentTarget().fs.(*FS); ok && f.tools != nil {
+		var path string
+		// An unlinked descriptor still owns its last path until cleanup settles.
+		if h, found := f.handles.get(input.Fh); found && h.ino == input.NodeId {
+			path = f.openIdx.CurrentOrLastPath(h)
+		} else {
+			path, _ = f.dispatchPath(input.NodeId, input.Fh)
+		}
+		f.inodes.mu.RLock()
+		paths = f.inodes.handlePathsLocked(input.NodeId, path)
+		f.inodes.mu.RUnlock()
+	}
+	leave := v.admission.enterCleanup(paths...)
 	defer leave()
 	v.currentTarget().fs.Release(cancel, input)
 }
@@ -330,7 +405,7 @@ func (v *viewRequestFS) Fallocate(cancel <-chan struct{}, input *gofuse.Fallocat
 }
 
 func (v *viewRequestFS) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut) (status gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return input.NodeId }, ""))
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -338,8 +413,14 @@ func (v *viewRequestFS) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, ou
 	return v.currentTarget().fs.OpenDir(cancel, input, out)
 }
 
+func (v *viewRequestFS) listingPath(input *gofuse.ReadIn) viewPath {
+	dir := v.requestPath(func() uint64 { return input.NodeId }, "")
+	dir.listing = true
+	return dir
+}
+
 func (v *viewRequestFS) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.DirEntryList) gofuse.Status {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.listingPath(input))
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -348,7 +429,7 @@ func (v *viewRequestFS) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, ou
 }
 
 func (v *viewRequestFS) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.DirEntryList) gofuse.Status {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.listingPath(input))
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -357,7 +438,7 @@ func (v *viewRequestFS) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn
 }
 
 func (v *viewRequestFS) ReleaseDir(input *gofuse.ReleaseIn) {
-	leave := v.admission.enterCleanup()
+	leave := v.admission.enterCleanup(v.requestPath(func() uint64 { return input.NodeId }, ""))
 	defer leave()
 	v.currentTarget().fs.ReleaseDir(input)
 }
@@ -390,7 +471,7 @@ func (v *viewRequestFS) SyncFs(cancel <-chan struct{}, input *gofuse.InHeader) (
 }
 
 func (v *viewRequestFS) Statx(cancel <-chan struct{}, input *gofuse.StatxIn, out *gofuse.StatxOut) (code gofuse.Status) {
-	leave, err := v.admission.enter()
+	leave, err := v.admission.enter(v.requestPath(func() uint64 { return input.NodeId }, ""))
 	if err != nil {
 		return gofuse.EAGAIN
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 // v1 TestWriteBackCache_ConcurrentPutSamePath.
@@ -226,5 +227,26 @@ func TestPortCacheRenameAndGeneration(t *testing.T) {
 	gen3 := func() uint64 { m, _ := reopened.GetMeta("/b.txt"); return m.Generation }()
 	if gen3 <= gen2 {
 		t.Fatalf("generation counter did not survive reopen: %d then %d", gen2, gen3)
+	}
+}
+
+func TestWriteBackCachePendingPrefixDoesNotWaitForPathLocks(t *testing.T) {
+	c, err := NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path = "/deps/go/pending"
+	lock := c.AcquirePathLock(path)
+	pending := make(chan bool, 1)
+	go func() { pending <- c.HasPendingUnder("/deps/go") && !c.HasPendingUnder("/deps/go2") }()
+	select {
+	case ok := <-pending:
+		c.ReleasePathLock(path, lock)
+		if !ok || c.HasPendingUnder("/deps/go") {
+			t.Fatal("pending probe did not isolate the matching in-flight path")
+		}
+	case <-time.After(5 * time.Second):
+		c.ReleasePathLock(path, lock)
+		t.Fatal("pending probe waited for the path lock")
 	}
 }

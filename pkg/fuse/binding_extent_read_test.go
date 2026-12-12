@@ -20,7 +20,6 @@ import (
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/cache"
-	"github.com/mem9-ai/drive9/pkg/mountcontrol"
 )
 
 const (
@@ -31,7 +30,7 @@ const (
 )
 
 type publishedExtentTestRequest struct {
-	token, span string
+	layer, span string
 }
 
 type publishedExtentTestFixture struct {
@@ -43,7 +42,6 @@ type publishedExtentTestFixture struct {
 	cache             *cache.Cache
 	now               time.Time
 	advance           atomic.Int64
-	version           atomic.Int32
 	expired, rejected atomic.Bool
 	mu                sync.Mutex
 	plans, objects    []publishedExtentTestRequest
@@ -58,7 +56,6 @@ func newPublishedExtentTest(t *testing.T, optimized, paged bool) *publishedExten
 	const contextHeader = "X-Drive9-Read-Context"
 	const apiKey = "consumer-test"
 	x := &publishedExtentTestFixture{t: t, now: time.Now(), bothObjects: make(chan struct{})}
-	x.version.Store(1)
 	x.data = [2][]byte{bytes.Repeat([]byte{'a'}, extentTestSize), bytes.Repeat([]byte{'b'}, extentTestSize)}
 	const hole = extentTestBlock + extentTestBlock/2
 	const holeEnd = hole + extentTestBlock/4
@@ -70,11 +67,20 @@ func newPublishedExtentTest(t *testing.T, optimized, paged bool) *publishedExten
 		switch req.URL.Path {
 		case "/v1/status":
 			_, _ = w.Write([]byte(`{"tenant_id":"consumer"}`))
-		case "/v1/fs" + extentTestFile:
-			token := req.Header.Get(contextHeader)
+		case fixturePrefix + "/tool", "/v1/published-layers/" + secondToolLayer + "/v1/fs/tool":
+			layer := fixtureLayer
+			version := "1"
+			if !strings.HasPrefix(req.URL.Path, fixturePrefix) {
+				layer, version = secondToolLayer, "2"
+			}
+			w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+			if req.Header.Get(contextHeader) != "" {
+				t.Error("unexpected read token")
+			}
+			tag := req.Header.Get("If-Match")
 			span := req.Header.Get("Range")
 			x.mu.Lock()
-			x.plans = append(x.plans, publishedExtentTestRequest{token, span})
+			x.plans = append(x.plans, publishedExtentTestRequest{layer, span})
 			x.mu.Unlock()
 			var first, last int64
 			if _, err := fmt.Sscanf(span, "bytes=%d-%d", &first, &last); err != nil || req.Method != http.MethodGet ||
@@ -83,24 +89,16 @@ func newPublishedExtentTest(t *testing.T, optimized, paged bool) *publishedExten
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			version := strconv.Itoa(int(x.version.Load()))
-			switch token {
-			case "new":
-			case "pin-1", "pin-2":
-				version = strings.TrimPrefix(token, "pin-")
-				if req.Header.Get("If-Match") != strconv.Quote("bound_tool_"+version) {
-					t.Errorf("pin %s lost its original If-Match", token)
-				}
-			default:
-				t.Errorf("unexpected requested context %q", token)
+			if tag != "" && tag != strconv.Quote("published_tool_"+version) {
+				t.Errorf("wrong If-Match %q", tag)
 			}
-			if token == "pin-1" && x.expired.Load() {
+			if version == "1" && x.expired.Load() {
 				w.WriteHeader(http.StatusPreconditionFailed)
 				return
 			}
 			end := min(last+1, extentTestSize)
 			var next int64
-			if paged && token != "new" && end-first > extentTestBlock/2 {
+			if paged && tag != "" && end-first > extentTestBlock/2 {
 				end = first + extentTestBlock/2
 				next = end
 			}
@@ -125,16 +123,10 @@ func newPublishedExtentTest(t *testing.T, optimized, paged bool) *publishedExten
 				plan.Blocks = append(plan.Blocks, block)
 				offset = until
 			}
-			w.Header().Set("X-Dat9-Resource-ID", "bound_tool_"+version)
+			w.Header().Set("X-Dat9-Resource-ID", "published_tool_"+version)
 			w.Header().Set("X-Dat9-Revision", "5")
-			w.Header().Set("ETag", strconv.Quote("bound_tool_"+version))
+			w.Header().Set("ETag", strconv.Quote("published_tool_"+version))
 			w.Header().Set("X-Dat9-Content-Layout", "extent")
-			if token == "new" {
-				w.Header().Set(contextHeader, "pin-"+version)
-			} else {
-				// A refreshed response must not replace the original handle token.
-				w.Header().Set(contextHeader, "renewed-"+version)
-			}
 			w.WriteHeader(http.StatusPartialContent)
 			if err := json.NewEncoder(w).Encode(plan); err != nil {
 				t.Errorf("write plan: %v", err)
@@ -175,15 +167,16 @@ func newPublishedExtentTest(t *testing.T, optimized, paged bool) *publishedExten
 	x.f = newTestFS(t, newMemCore())
 	x.f.defaultPermissions = true
 	cl := client.New(x.server.URL, apiKey)
-	x.f.rootTag, x.f.publishedReadClient = "/", cl
+	x.f.rootTag = "/"
+	x.f.tools = testToolMap(t, cl, extentTestBinding, fixtureLayer)
 	if optimized {
 		var err error
 		x.cache, err = cache.New(cache.Options{MaxSize: 16 << 20, RemoteRoot: "/"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		x.f.publishedBatch = &publishedSmallBatch{root: extentTestBinding, cache: x.cache}
-		x.f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: x.time}
+		x.f.publishedBatch = &publishedSmallBatch{cache: x.cache}
+		x.f.publishedOpens = &publishedOpenCache{now: x.time}
 	}
 	x.cb = &viewRequestFS{inner: x.f}
 	x.switcher = &mountViewSwitch{baseClient: cl, remoteRoot: "/", adapter: x.cb, current: &mountRuntime{fs: x.f}, notifier: &viewCacheProbe{}}
@@ -202,7 +195,7 @@ func (x *publishedExtentTestFixture) open(version string) publishedExtentTestFD 
 	x.t.Helper()
 	x.f.inodes.Lookup("/deps", true, 0, x.now)
 	x.f.inodes.Lookup(extentTestBinding, true, 0, x.now)
-	ino := x.f.inodes.LookupWithIdentity(extentTestFile, "bound_tool_"+version, 1, false, extentTestSize, x.now)
+	ino := x.f.inodes.LookupWithIdentity(extentTestFile, "published_tool_"+version, 1, false, extentTestSize, x.now)
 	x.f.inodes.UpdateRevision(ino, 5)
 	in := gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: ino}}
 	var out gofuse.OpenOut
@@ -288,14 +281,9 @@ func TestPublishedExtentColdOpenSurvivesRebind(t *testing.T) {
 	if plans, objects := x.counts(); plans != 1 || objects != 0 {
 		t.Fatalf("unread OPEN used %d Drive9 and %d object GETs, want 1 and 0", plans, objects)
 	}
-	x.version.Store(2)
-	refresh := mountcontrol.BindingRefreshRequest{
-		BindingRefreshScope: mountcontrol.BindingRefreshScope{Endpoint: mountcontrol.BindingRefreshEndpoint(x.server.URL), Path: extentTestBinding},
-		TenantID:            "consumer",
-	}
-	if err := x.switcher.refreshLayerBinding(t.Context(), refresh); err != nil {
-		t.Fatal(err)
-	}
+	_, retired := x.f.preparePathRefresh(extentTestBinding, extentTestBinding)
+	x.f.tools.Store(testToolMap(t, x.switcher.baseClient, extentTestBinding, secondToolLayer).Load())
+	x.f.refreshPathCaches(extentTestBinding, extentTestBinding, retired)
 	fresh := x.open("2")
 	if fresh.ino == old.ino || x.read(fresh, 4096, 256, 2) != gofuse.OK {
 		t.Fatal("first nonzero read did not use the new binding")
@@ -320,8 +308,8 @@ func TestPublishedExtentColdOpenSurvivesRebind(t *testing.T) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	for _, req := range x.plans[2:] {
-		if req.token != "pin-1" {
-			t.Errorf("old-fd range %s used token %q", req.span, req.token)
+		if req.layer != fixtureLayer {
+			t.Errorf("old-fd range %s used layer %q", req.span, req.layer)
 		}
 	}
 }

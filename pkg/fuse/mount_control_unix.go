@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +59,9 @@ func startMountControlServerWithView(mountPoint, layer string, fs *FS, view *mou
 	mp := mountPoint
 	if mp == "" && fs != nil {
 		mp = fs.mountPoint()
+	}
+	if abs, err := filepath.Abs(mp); err == nil && mp != "" {
+		mp = abs
 	}
 	s := &mountControlServer{
 		view:       view,
@@ -143,24 +147,28 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 		s.writeControlError(conn, "bad_request", err)
 		return
 	}
-	if req.bindingProbe != nil {
-		s.handleBindingRefresh(parent, conn, reader, req.bindingProbe.BindingRefreshScope)
+	op := strings.ToLower(strings.TrimSpace(req.Op))
+	if op == "tool-mounts" && s.view != nil {
+		s.handleToolMounts(parent, conn, req.ToolMount)
 		return
 	}
-	op := strings.ToLower(strings.TrimSpace(req.Op))
 	if op == "status" || op == "ping" {
 		status := s.status(op)
 		if err := json.NewEncoder(conn).Encode(status); err != nil {
 			return
 		}
-		if op != "ping" || !status.ViewSwitch {
+		if op != "ping" || !status.OK || s.view == nil {
 			return
 		}
 		req, err = readMountControlFrame(reader)
 		if err != nil {
 			return
 		}
-		if req.Op != "switch" && req.Op != "switch-operation" {
+		if req.Op == "tool-mounts" {
+			s.handleToolMounts(parent, conn, req.ToolMount)
+			return
+		}
+		if !status.ViewSwitch || (req.Op != "switch" && req.Op != "switch-operation") {
 			s.writeControlError(conn, "unsupported_operation", errors.New("expected negotiated view operation"))
 			return
 		}
@@ -199,59 +207,27 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 	_ = json.NewEncoder(conn).Encode(resp)
 }
 
-func (s *mountControlServer) handleBindingRefresh(parent context.Context, conn net.Conn, reader *bufio.Reader, scope mountcontrol.BindingRefreshScope) {
+func (s *mountControlServer) handleToolMounts(parent context.Context, conn net.Conn, update *mountcontrol.ToolMountUpdate) {
 	ctx, cancel := context.WithTimeout(parent, mountcontrol.DefaultDrainTimeout)
 	defer cancel()
-	response := mountcontrol.BindingRefreshCapability{Version: mountcontrol.BindingRefreshV1}
-	if s.view != nil {
-		const identityTimeout = 3 * time.Second
-		identityCtx, stop := context.WithTimeout(ctx, identityTimeout)
-		tenant, err := s.view.bindingRefreshTenant(identityCtx, scope)
-		stop()
-		if err != nil {
-			response.Error = "mount could not confirm its filesystem identity"
-		} else {
-			response.TenantID = tenant
-		}
-	}
-	if err := json.NewEncoder(conn).Encode(response); err != nil || response.TenantID == "" {
-		return
-	}
-
-	frame, err := readMountControlFrame(reader)
+	tools, err := s.view.toolMounts(ctx, update)
+	resp := mountcontrol.StatusResponse{OK: err == nil, Op: "tool-mounts", MountPoint: s.mountPoint(), ToolMounts: tools}
 	if err != nil {
-		return
+		resp.Error = err.Error()
 	}
-	req := frame.BindingRefreshRequest
-	if frame.Op != mountcontrol.OpBindingRefresh || req.BindingRefreshScope != scope || req.TenantID != response.TenantID {
-		s.writeControlError(conn, "bad_request", errors.New("refresh differs from negotiated binding scope"))
-		return
-	}
-	if err := s.view.refreshLayerBinding(ctx, req); err != nil {
-		s.writeControlError(conn, "binding_refresh_failed", err)
-		return
-	}
-	_ = json.NewEncoder(conn).Encode(mountcontrol.StatusResponse{OK: true})
+	_ = json.NewEncoder(conn).Encode(resp)
 }
 
 type mountControlFrame struct {
 	mountcontrol.DrainRequest
 	mountcontrol.SwitchRequest
-	mountcontrol.BindingRefreshRequest
-	bindingProbe *mountcontrol.BindingRefreshProbe
 }
 
 func readMountControlFrame(reader *bufio.Reader) (mountControlFrame, error) {
 	var req mountControlFrame
 	frame, err := reader.ReadSlice('\n')
-	if err != nil {
-		return req, err
-	}
-	if err = json.Unmarshal(frame, &req); err != nil {
-		var probe mountcontrol.BindingRefreshProbe
-		if json.Unmarshal(frame, &probe) == nil && probe.Version == mountcontrol.BindingRefreshV1 {
-			return mountControlFrame{bindingProbe: &probe}, nil
-		}
+	if err == nil {
+		err = json.Unmarshal(frame, &req)
 	}
 	return req, err
 }

@@ -33,6 +33,7 @@ type Client struct {
 	smallFileThreshold    int64 // 0 means use DefaultSmallFileThreshold
 	multipartAbortTimeout time.Duration
 	view                  ViewBinding
+	publishedLayer        string
 	baseOrigin            *url.URL
 	viewDownload          *viewprotocol.ViewDownloadClient
 
@@ -825,7 +826,18 @@ func (c *Client) doWith(req *http.Request, hc *http.Client) (*http.Response, err
 	if c.actor != "" {
 		out.Header.Set("X-Dat9-Actor", c.actor)
 	}
-	return c.sendWithRetry(out, hc)
+	if c.publishedLayer == "" {
+		return c.sendWithRetry(out, hc)
+	}
+	strict := *hc
+	strict.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := c.sendWithRetry(out, &strict)
+	if err == nil && (resp.StatusCode < 300 || isReadRedirect(resp) || resp.StatusCode == http.StatusRequestedRangeNotSatisfiable) &&
+		!c.matchesPublishedLayer(resp.Header) {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("%w: unexpected published layer response", ErrInvalidViewRequest)
+	}
+	return resp, err
 }
 
 // Write uploads data to a remote path.
@@ -1364,8 +1376,8 @@ func (c *Client) StatCtx(ctx context.Context, path string) (*StatResult, error) 
 		// A redirected HEAD may describe a different namespace path.
 		if status, ok := err.(*StatusError); ok && resp.StatusCode == http.StatusNotFound &&
 			!strings.HasSuffix(path, "/") && resp.Request != nil &&
-			resp.Request.Method == http.MethodHead && resp.Request.URL.String() == req.URL.String() {
-			status.PublishedPathMiss = publishedPathMiss(resp.Header)
+			resp.Request.Method == http.MethodHead && (c.publishedLayer != "" || resp.Request.URL.String() == req.URL.String()) {
+			status.PublishedPathMiss = c.publishedMiss(resp.Header)
 		}
 		return nil, err
 	}
@@ -1390,6 +1402,9 @@ func (c *Client) StatCtx(ctx context.Context, path string) (*StatResult, error) 
 		}
 	}
 	s.ResourceID = resp.Header.Get("X-Dat9-Resource-ID")
+	if c.publishedLayer != "" && !strings.HasPrefix(s.ResourceID, "published_") {
+		return nil, fmt.Errorf("%w: missing published file identity", ErrInvalidViewRequest)
+	}
 	s.StorageType = StorageType(resp.Header.Get("X-Dat9-Storage-Type"))
 	s.ContentLayout = ContentLayout(resp.Header.Get("X-Dat9-Content-Layout"))
 	if ino := resp.Header.Get("X-Dat9-Extent-Ino"); ino != "" {

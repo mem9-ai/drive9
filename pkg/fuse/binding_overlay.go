@@ -43,9 +43,6 @@ func (f *FS) publishedPathAttr(path string, ino uint64) (*fs.PathAttr, uint64) {
 	if attr, ok := f.publishedAttrsLocked(path, ino); ok {
 		return &fs.PathAttr{Path: path, Attr: attr}, 0
 	}
-	if !f.publishedOpens.available() {
-		return nil, 0
-	}
 	parent, name := parentDir(path), pathutil.BaseName(path)
 	gen, epoch := f.viewGen.Load(), f.epoch.Epoch(parent)
 	if d := f.publishedBatch.dirs[parent]; d != nil && d.gen == gen && d.epoch == epoch {
@@ -60,12 +57,10 @@ func (f *FS) publishedPathAttr(path string, ino uint64) (*fs.PathAttr, uint64) {
 		}
 	}
 	m := &f.publishedBatch.headMisses
-	if m.bindingAt(gen).Path != "" {
-		if _, relative, ok := f.publishedHeadPath(path); ok {
-			key := publishedHeadMissKey{layer: m.binding.LayerID, relative: relative}
-			if stamp, exists := m.entries[key]; exists && stamp == [2]uint64{f.epoch.Epoch(path), epoch} {
-				return &fs.PathAttr{Path: path, Missing: true}, epoch
-			}
+	if tool, remote, _ := f.toolScope(path); tool.client != nil && remote != "/" {
+		key := publishedHeadMissKey{layer: tool.layer, path: path}
+		if stamp, ok := m.entries[key]; ok && stamp == [2]uint64{f.epoch.Epoch(path), epoch} {
+			return &fs.PathAttr{Path: path, Missing: true}, epoch
 		}
 	}
 	return nil, 0

@@ -6,6 +6,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/mem9-ai/drive9/pkg/fs"
+	"github.com/mem9-ai/drive9/pkg/mountpath"
 	"github.com/mem9-ai/drive9/pkg/pathutil"
 )
 
@@ -13,9 +14,30 @@ func bindingContains(root, path string) bool {
 	return root == "/" || path == root || strings.HasPrefix(path, root+"/")
 }
 
-// prepareBindingRefresh runs with FUSE admission paused. Include the ancestor
-// edges even if no inode exists at the path that a lookup previously missed.
-func (f *FS) prepareBindingRefresh(path string) (viewCacheInvalidation, []string) {
+// A shared ancestor or an existing workspace directory stays in place.
+func (f *FS) toolRefreshTop(path string, next toolMounts, replace bool) string {
+	if replace {
+		return path
+	}
+	top := path
+	f.inodes.mu.RLock()
+	defer f.inodes.mu.RUnlock()
+	for parent := parentDir(path); parent != "/"; parent = parentDir(parent) {
+		for root := range next {
+			if root != path && bindingContains(parent, root) {
+				return top
+			}
+		}
+		if e := f.inodes.byInode[f.inodes.byPath[parent]]; e != nil && e.IsDir && !e.ProjectedDir {
+			break
+		}
+		top = parent
+	}
+	return top
+}
+
+// top is the outermost directory entry that can change, including projections.
+func (f *FS) preparePathRefresh(path, top string) (viewCacheInvalidation, []string) {
 	var plan viewCacheInvalidation
 	var retired []string
 	snapshot := f.inodes.Snapshot()
@@ -37,16 +59,24 @@ func (f *FS) prepareBindingRefresh(path string) (viewCacheInvalidation, []string
 	}
 	for child := path; child != "/"; child = parentDir(child) {
 		addEntry(child)
+		if child == top {
+			break
+		}
 	}
+	parent := parentDir(top)
 	for _, inode := range snapshot {
 		affected := false
 		for alias := range inode.Paths {
-			if bindingContains(path, alias) && alias != "/" {
-				retired = append(retired, alias)
-			}
-			if bindingContains(path, alias) || bindingContains(alias, path) {
+			inside := bindingContains(path, alias)
+			if inside || bindingContains(alias, path) && bindingContains(top, alias) {
+				if alias != "/" {
+					retired = append(retired, alias)
+				}
 				affected = true
 				addEntry(alias)
+			}
+			if alias == parent {
+				affected = true
 			}
 		}
 		if affected {
@@ -71,32 +101,36 @@ func (f *FS) prepareBindingRefresh(path string) (viewCacheInvalidation, []string
 	return plan, retired
 }
 
-func (f *FS) refreshBindingCaches(path string, retired []string) {
+func (f *FS) refreshPathCaches(path, top string, retired []string) {
 	f.events.Emit(fs.Event{Kind: fs.EventInvalidated, Path: path})
 	f.viewMu.Lock()
-	f.viewGen.Add(1)
-	if path == "/" && f.submountRoot(path) {
-		// Inode 1 survives a binding refresh. Discard its old server identity
-		// so the new view can update it instead of treating it as a replacement.
-		f.inodes.mu.Lock()
-		if root := f.inodes.byInode[1]; root != nil {
-			f.inodes.dropIdentityLocked(root)
-			root.ProjectedDir, root.HasMode, root.Revision = false, false, 0
-			f.inodes.bumpMetaLocked(root)
+	f.epoch.NextEpoch(path)
+	if b := f.publishedBatch; b != nil {
+		for dir := range b.dirs {
+			if bindingContains(path, dir) {
+				delete(b.dirs, dir)
+			}
 		}
-		f.inodes.mu.Unlock()
-	}
-	if f.publishedBatch != nil {
-		clear(f.publishedBatch.dirs)
-		f.publishedBatch.headMisses = publishedHeadMisses{}
+		for key := range b.headMisses.entries {
+			if bindingContains(path, key.path) {
+				b.headMisses.bytes -= key.cost()
+				delete(b.headMisses.entries, key)
+			}
+		}
 	}
 	if f.publishedOpens != nil {
-		clear(f.publishedOpens.entries)
+		root := mountpath.ToRemote(f.rootTag, path)
+		for key := range f.publishedOpens.entries {
+			if bindingContains(root, key.path) {
+				delete(f.publishedOpens.entries, key)
+			}
+		}
 	}
+	parent := parentDir(top)
 	if f.Ctx.DirCache != nil {
 		for ancestor := parentDir(path); ; ancestor = parentDir(ancestor) {
 			f.Ctx.DirCache.Invalidate(ancestor)
-			if ancestor == "/" {
+			if ancestor == "/" || ancestor == parent {
 				break
 			}
 		}
@@ -109,7 +143,7 @@ func (f *FS) refreshBindingCaches(path string, retired []string) {
 		}
 		if bindingContains(path, dir) {
 			dh.bindingChange.Store(dirBindingRetired)
-		} else if bindingContains(dir, path) && dh.bindingChange.Load() != dirBindingRetired {
+		} else if bindingContains(dir, path) && bindingContains(parent, dir) && dh.bindingChange.Load() != dirBindingRetired {
 			dh.bindingChange.Store(dirBindingChildrenChanged)
 		}
 	}

@@ -30,7 +30,7 @@ func TestOverlayRetirementReplacesPublishedAliasCohort(t *testing.T) {
 			const (
 				a  = "/deps/go/a"
 				b  = "/deps/go/b"
-				id = "bound_tool"
+				id = "published_tool"
 			)
 			now := time.Unix(123, 0)
 			table := NewInodeToPath()
@@ -69,8 +69,8 @@ func TestOverlayRetirementReplacesPublishedAliasCohort(t *testing.T) {
 				table.AddAliasIfAbsent(old, "/orphan", id, 2, false, 7, now) {
 				t.Error("a retired inode accepted a new reference")
 			}
-			table.SetIdentity(old, "bound_stale_identity", 9)
-			table.SetIdentityWithKind(old, "bound_stale_directory", 9, true)
+			table.SetIdentity(old, "published_stale_identity", 9)
+			table.SetIdentityWithKind(old, "published_stale_directory", 9, true)
 			row := &fs.Entry{Name: "a", Ino: old, Attr: fs.Attr{Kind: fs.KindFile, ResourceID: id}}
 			if got, emitted := table.emitListingInode(a, row, table.CurrentMetaSeq(), true, func(ino uint64) bool {
 				if ino != 0 {
@@ -118,7 +118,7 @@ func TestOverlayRetirementReplacesPublishedAliasCohort(t *testing.T) {
 func TestOverlayRetirementRequiresExactLivePublishedMapping(t *testing.T) {
 	const (
 		path = "/deps/go/file"
-		id   = "bound_tool"
+		id   = "published_tool"
 	)
 	table := NewInodeToPath()
 	now := time.Unix(123, 0)
@@ -131,7 +131,7 @@ func TestOverlayRetirementRequiresExactLivePublishedMapping(t *testing.T) {
 	if aliases := table.retirePublishedForOverlay(path, ordinary, id); aliases != nil {
 		t.Errorf("mismatched inode retired %v", aliases)
 	}
-	if aliases := table.retirePublishedForOverlay(path, published, "bound_different"); aliases != nil {
+	if aliases := table.retirePublishedForOverlay(path, published, "published_different"); aliases != nil {
 		t.Errorf("mismatched identity retired %v", aliases)
 	}
 	if aliases := table.retirePublishedForOverlay("/ordinary", ordinary, "ordinary"); aliases != nil {
@@ -153,15 +153,15 @@ func TestOverlayDirectoryRetirementDetachesDescendantsAndKeepsOutsideAliases(t *
 	table := NewInodeToPath()
 	now := time.Unix(123, 0)
 	table.Lookup("/deps", true, 0, now)
-	bound := table.LookupWithIdentity(dir, "bound_dir", 2, true, 0, now)
+	bound := table.LookupWithIdentity(dir, "published_dir", 2, true, 0, now)
 	table.Lookup("/other", true, 0, now)
-	inner := table.LookupWithIdentity(dir+"/a", "bound_shared", 2, false, 7, now)
-	outside := table.LookupWithIdentity("/other/b", "bound_shared", 2, false, 7, now)
-	only := table.LookupWithIdentity(dir+"/only", "bound_only", 1, false, 7, now)
+	inner := table.LookupWithIdentity(dir+"/a", "published_shared", 2, false, 7, now)
+	outside := table.LookupWithIdentity("/other/b", "published_shared", 2, false, 7, now)
+	only := table.LookupWithIdentity(dir+"/only", "published_only", 1, false, 7, now)
 	if inner != outside {
 		t.Fatalf("fixture hardlinks do not share inode: %d/%d", inner, outside)
 	}
-	got := table.retirePublishedForOverlay(dir, bound, "bound_dir")
+	got := table.retirePublishedForOverlay(dir, bound, "published_dir")
 	if names := retiredOverlayNames(got); !slices.Equal(names, []string{dir, dir + "/a", dir + "/only"}) {
 		t.Fatalf("retired names = %v", names)
 	}

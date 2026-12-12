@@ -154,6 +154,36 @@ drive9 fs layer merge "$layer"
 To discard an unmounted attempt, run `drive9 fs layer rm "$layer"`.
 If the merge reports a conflict, inspect the layer with `drive9 fs layer inspect "$layer"`.
 
+### Published tools on a FUSE mount
+
+Publish each working layer on the producer drive. Use the returned IDs on a consumer
+drive in the same region. Start a Unix FUSE mount with whole-drive credentials and
+enable local tool mappings.
+
+~~~sh
+# Producer
+L1=$(drive9 fs layer publish "$first_working_layer_id")
+L2=$(drive9 fs layer publish "$second_working_layer_id")
+
+# Consumer
+drive9 mount --mode=fuse --published-tools :/ ./work
+drive9 fs layer bind --mount ./work "$L1" /deps/go
+drive9 fs layer binding --mount ./work --json /deps/go
+drive9 fs layer bind --mount ./work --expected-layer-id "$L1" "$L2" /deps/go
+drive9 fs layer unbind --mount ./work --expected-layer-id "$L2" /deps/go
+~~~
+
+The path starts at the mount root. Each command controls just the named mount,
+including when two mounts use the same drive. A first bind expects an empty slot.
+Switching and unbinding check the expected ID. Retry the same operation after a
+lost response or query the mapping first. An absent mapping makes the query fail.
+The mount restores its saved selection on restart. Use
+`--published-tool /deps/go=layer_id` to seed a new mount.
+
+Tool files are read-only. Existing descriptors keep their version across a switch.
+Local overlay rules take precedence. Ordinary drive API calls still see the
+consumer's own files, which become visible through the mount again after unbinding.
+
 ### Vault and Journal Surfaces
 
 Workspace state often depends on credentials and audit trails. Drive9 includes a

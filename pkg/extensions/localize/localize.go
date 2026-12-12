@@ -279,6 +279,10 @@ func (f *Localize) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, 
 				if _, shadowed := seen[e.Name]; shadowed {
 					continue
 				}
+				// An absent local-only name still shadows its published counterpart.
+				if op.SkipRemotePrefetch && f.overlayFor(ctx, inner, joinDir(op.Path, e.Name), false) != nil {
+					continue
+				}
 				merged = append(merged, e)
 			}
 			res.Entries = merged

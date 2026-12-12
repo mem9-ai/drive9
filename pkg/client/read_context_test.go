@@ -18,28 +18,15 @@ import (
 	"time"
 )
 
-func TestPublishedExtentPlanRequiresReadHandle(t *testing.T) {
+func TestPublishedExtentPlanUsesExplicitLayer(t *testing.T) {
 	const path = "/deps/go/bin/go"
-	var switched atomic.Bool
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/fs"+path || r.Header.Get("Authorization") != "Bearer C" {
-			t.Errorf("unexpected published read: %s", r.URL.Path)
-			w.WriteHeader(http.StatusBadRequest)
-			return
+		if r.URL.Path != testPublishedPrefix+path || r.Header.Get("Authorization") != "Bearer C" || r.Header.Get(readContextHeader) != "" {
+			t.Errorf("unexpected read %s", r.URL)
 		}
-		version, token := 1, "C-1"
-		switch r.Header.Get(readContextHeader) {
-		case "new":
-			if switched.Load() {
-				version, token = 2, "C-2"
-			}
-		case "C-1":
-			token = "C-1-reissued"
-		default:
-			t.Errorf("unexpected context %q", r.Header.Get(readContextHeader))
-			w.WriteHeader(http.StatusPreconditionFailed)
-			return
-		}
+		version := 1
+		w.Header().Set("X-Drive9-Published-Layer-ID", testSmallDirLayer)
+		w.Header().Set("ETag", strconv.Quote("1"))
 		plan := ExtentReadPlan{Size: 8, Revision: 7}
 		block := ExtentReadPlanBlock{Length: 4, URL: fmt.Sprintf("http://%s/objects/version-%d", r.Host, version)}
 		switch r.Header.Get("Range") {
@@ -55,8 +42,7 @@ func TestPublishedExtentPlanRequiresReadHandle(t *testing.T) {
 			return
 		}
 		plan.Blocks = []ExtentReadPlanBlock{block}
-		w.Header().Set(readContextHeader, token)
-		w.Header().Set("X-Dat9-Resource-ID", fmt.Sprintf("bound_%d", version))
+		w.Header().Set("X-Dat9-Resource-ID", fmt.Sprintf("published_%d", version))
 		w.Header().Set("X-Dat9-Content-Layout", "extent")
 		w.WriteHeader(http.StatusPartialContent)
 		_ = json.NewEncoder(w).Encode(plan)
@@ -64,12 +50,12 @@ func TestPublishedExtentPlanRequiresReadHandle(t *testing.T) {
 	defer s.Close()
 
 	ctx := context.Background()
-	c := New(s.URL, "C")
+	c := publishedClientForTest(t, s.URL, "C", testSmallDirLayer)
 	page, err := c.GetExtentReadPlan(ctx, path, 0, -1)
-	if page != nil || !errors.Is(err, ErrReadContext) {
+	if err != nil || page == nil || page.NextOffset != 4 {
 		t.Fatalf("published plan without handle = %+v, %v", page, err)
 	}
-	read, err := c.OpenPublishedRead(ctx, path, "bound_1")
+	read, err := c.OpenPublishedRead(ctx, path, "published_1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,13 +63,12 @@ func TestPublishedExtentPlanRequiresReadHandle(t *testing.T) {
 	if err != nil || first == nil || first.NextOffset != 4 || len(first.Blocks) != 1 || !strings.HasSuffix(first.Blocks[0].URL, "/version-1") {
 		t.Fatalf("first page = %+v, %v", first, err)
 	}
-	switched.Store(true)
 	next, err := read.GetExtentReadPlan(ctx, first.NextOffset, -1)
 	if err != nil || next == nil || next.NextOffset != 0 || len(next.Blocks) != 1 || !strings.HasSuffix(next.Blocks[0].URL, "/version-1") {
-		t.Fatalf("continuation after switch = %+v, %v", next, err)
+		t.Fatalf("continuation on explicit layer = %+v, %v", next, err)
 	}
 	page, err = c.GetExtentReadPlan(ctx, path, first.NextOffset, -1)
-	if page != nil || !errors.Is(err, ErrReadContext) {
+	if err != nil || page == nil || len(page.Blocks) != 1 || page.Blocks[0].FileOffset != 4 {
 		t.Fatalf("published continuation without handle = %+v, %v", page, err)
 	}
 }
@@ -93,7 +78,7 @@ func TestPublishedExtentStreamAndDownloadKeepSelection(t *testing.T) {
 	versions := map[int32]string{1: "aaaabbbbcccc", 2: "DDDDEEEEFFFF"}
 	for _, mode := range []string{"stream", "range", "parallel", "unread-open"} {
 		t.Run(mode, func(t *testing.T) {
-			var switched, refreshed, continued atomic.Bool
+			var refreshed, continued atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				token := r.Header.Get(readContextHeader)
 				if strings.HasPrefix(r.URL.Path, "/object/") {
@@ -114,7 +99,8 @@ func TestPublishedExtentStreamAndDownloadKeepSelection(t *testing.T) {
 					return
 				}
 				consumer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-				if r.URL.Path != "/v1/fs"+path || (consumer != "B" && consumer != "C") || r.Header.Get("X-Dat9-Extent-Read-Plan") != "1" {
+				layer, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/published-layers/"), "/")
+				if token != "" || r.URL.Path != "/v1/published-layers/"+layer+"/v1/fs"+path || (consumer != "B" && consumer != "C") || r.Header.Get("X-Dat9-Extent-Read-Plan") != "1" {
 					t.Errorf("unexpected read: %s for %q", r.URL, consumer)
 					w.WriteHeader(http.StatusBadRequest)
 					return
@@ -128,25 +114,19 @@ func TestPublishedExtentStreamAndDownloadKeepSelection(t *testing.T) {
 					}
 				}
 				selected := int32(1)
-				if token == "new" && consumer == "C" && switched.Load() {
+				if layer == "layer_01arz3ndektsv4rrffq69g5faw" {
 					selected = 2
-				} else if token != "new" {
-					switch token {
-					case consumer + "-1":
-					case consumer + "-2":
-						selected = 2
-					default:
-						t.Errorf("read changed context to %q", token)
-						w.WriteHeader(http.StatusPreconditionFailed)
-						return
-					}
+				} else if layer != testSmallDirLayer {
+					t.Errorf("invalid layer %s", layer)
 				}
+				w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+				first := r.Header.Get("If-Match") == ""
 				objectPath := fmt.Sprintf("/object/%d", selected)
 				if consumer == "C" && selected == 1 {
-					if (mode != "unread-open" && token == "new") || (mode == "unread-open" && start == 5 && !refreshed.Load()) {
+					if (mode != "unread-open" && first) || (mode == "unread-open" && start == 5 && !refreshed.Load()) {
 						objectPath += "/expired"
 					}
-					if token != "new" {
+					if !first {
 						if start == 4 || start >= 8 {
 							continued.Store(true)
 						}
@@ -154,20 +134,12 @@ func TestPublishedExtentStreamAndDownloadKeepSelection(t *testing.T) {
 							refreshed.Store(true)
 						}
 					}
-					if mode != "unread-open" {
-						switched.Store(true)
-					}
 				}
 				etag := fmt.Sprintf(`"%d"`, selected)
-				if token != "new" && r.Header.Get("If-Match") != etag {
+				if !first && r.Header.Get("If-Match") != etag {
 					t.Errorf("read did not keep the selected ETag: %q", r.Header.Get("If-Match"))
 				}
-				replyToken := fmt.Sprintf("%s-%d", consumer, selected)
-				if token != "new" {
-					replyToken += "-reissued"
-				}
-				w.Header().Set(readContextHeader, replyToken)
-				w.Header().Set("X-Dat9-Resource-ID", fmt.Sprintf("bound_%d", selected))
+				w.Header().Set("X-Dat9-Resource-ID", fmt.Sprintf("published_%d", selected))
 				w.Header().Set("X-Dat9-Revision", "7")
 				w.Header().Set("ETag", etag)
 				w.Header().Set("X-Dat9-Content-Layout", "extent")
@@ -185,7 +157,7 @@ func TestPublishedExtentStreamAndDownloadKeepSelection(t *testing.T) {
 			defer server.Close()
 
 			ctx := context.Background()
-			c := New(server.URL, "C")
+			c := publishedClientForTest(t, server.URL, "C", testSmallDirLayer)
 			var got []byte
 			var err error
 			want := versions[1]
@@ -207,9 +179,8 @@ func TestPublishedExtentStreamAndDownloadKeepSelection(t *testing.T) {
 				}
 			case "unread-open":
 				var file *PublishedRead
-				file, err = c.OpenPublishedRead(ctx, path, "bound_1")
+				file, err = c.OpenPublishedRead(ctx, path, "published_1")
 				if err == nil {
-					switched.Store(true)
 					got = make([]byte, 7)
 					_, err = file.ReadAt(ctx, got, 5)
 				}
@@ -225,7 +196,11 @@ func TestPublishedExtentStreamAndDownloadKeepSelection(t *testing.T) {
 				consumer string
 				version  int32
 			}{{"B", 1}, {"C", 2}} {
-				data, err := New(server.URL, want.consumer).ReadCtx(ctx, path)
+				layer := testSmallDirLayer
+				if want.version == 2 {
+					layer = "layer_01arz3ndektsv4rrffq69g5faw"
+				}
+				data, err := publishedClientForTest(t, server.URL, want.consumer, layer).ReadCtx(ctx, path)
 				if err != nil || sha256.Sum256(data) != sha256.Sum256([]byte(versions[want.version])) {
 					t.Fatalf("fresh read on %s = %q, %v", want.consumer, data, err)
 				}
@@ -234,31 +209,31 @@ func TestPublishedExtentStreamAndDownloadKeepSelection(t *testing.T) {
 	}
 }
 
-func TestPublishedReadRejectsChangedFileOrExpiredContext(t *testing.T) {
-	for _, outcome := range []string{"changed identity", "missing context", "expired context"} {
+func TestPublishedReadRejectsChangedFileOrValidator(t *testing.T) {
+	for _, outcome := range []string{"changed identity", "changed validator", "failed precondition"} {
 		t.Run(outcome, func(t *testing.T) {
 			var reads atomic.Int32
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				headers := w.Header()
-				headers.Set("X-Dat9-Resource-ID", "bound_file1")
+				headers.Set("X-Dat9-Resource-ID", "published_file1")
 				headers.Set("X-Dat9-Revision", "7")
 				headers.Set("ETag", `"validator"`)
-				headers.Set(readContextHeader, "opaque-context")
+				headers.Set("X-Drive9-Published-Layer-ID", testSmallDirLayer)
 				if reads.Add(1) == 1 {
 					w.Header().Set("Content-Range", "bytes 0-0/4")
 					w.WriteHeader(http.StatusPartialContent)
 					_, _ = io.WriteString(w, "a")
 					return
 				}
-				if r.Header.Get(readContextHeader) != "opaque-context" {
+				if r.Header.Get("If-Match") != strconv.Quote("validator") || r.Header.Get(readContextHeader) != "" {
 					t.Errorf("read failed to reuse the context")
 				}
 				switch outcome {
 				case "changed identity":
-					headers.Set("X-Dat9-Resource-ID", "bound_file2")
-				case "missing context":
-					headers.Del(readContextHeader)
-				case "expired context":
+					headers.Set("X-Dat9-Resource-ID", "published_file2")
+				case "changed validator":
+					headers.Set("ETag", strconv.Quote("different"))
+				case "failed precondition":
 					w.WriteHeader(http.StatusPreconditionFailed)
 					return
 				}
@@ -268,7 +243,7 @@ func TestPublishedReadRejectsChangedFileOrExpiredContext(t *testing.T) {
 			}))
 			defer s.Close()
 			ctx := context.Background()
-			read, err := New(s.URL, "C").OpenPublishedRead(ctx, "/deps/go/bin/go", "bound_file1")
+			read, err := publishedClientForTest(t, s.URL, "C", testSmallDirLayer).OpenPublishedRead(ctx, "/deps/go/bin/go", "published_file1")
 			if err != nil {
 				t.Fatal(err)
 			}

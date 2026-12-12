@@ -28,10 +28,10 @@ import (
 func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 	const (
 		binding       = "/deps/go"
-		identity      = "bound_shared_l1"
+		identity      = "published_shared_l1"
 		remoteContent = "L1-source"
 		localContent  = "LOCAL-src"
-		token         = "selected-l1"
+
 		contextHeader = "X-Drive9-Read-Context"
 		apiKey        = "consumer-key"
 	)
@@ -63,6 +63,12 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 					w.WriteHeader(http.StatusUnauthorized)
 					return
 				}
+				if strings.HasPrefix(r.URL.Path, fixturePrefix) {
+					w.Header().Set("X-Drive9-Published-Layer-ID", fixtureLayer)
+					if r.Header.Get(contextHeader) != "" {
+						t.Error("unexpected read context")
+					}
+				}
 				switch r.URL.Path {
 				case "/v1/status":
 					if r.Method != http.MethodGet {
@@ -71,7 +77,7 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 						return
 					}
 					_, _ = io.WriteString(w, `{"tenant_id":"consumer-C"}`)
-				case "/v1/fs/deps", "/v1/fs" + binding:
+				case "/v1/fs/deps", fixturePrefix + "/":
 					if r.Method != http.MethodHead {
 						t.Errorf("unexpected directory request: %s %s", r.Method, r.URL.Path)
 						w.WriteHeader(http.StatusMethodNotAllowed)
@@ -79,12 +85,12 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 					}
 					w.Header().Set("X-Dat9-IsDir", "true")
 					w.Header().Set("X-Dat9-Mode", "365") // 0555
-					if r.URL.Path == "/v1/fs"+binding {
+					if r.URL.Path == fixturePrefix+"/" {
 						headDir.Add(1)
-						w.Header().Set("X-Dat9-Resource-ID", "bound_directory")
+						w.Header().Set("X-Dat9-Resource-ID", "published_directory")
 					}
-				case "/v1/fs" + binding + "/a", "/v1/fs" + binding + "/b":
-					if r.URL.Path == "/v1/fs"+binding+"/a" {
+				case fixturePrefix + "/a", fixturePrefix + "/b":
+					if r.URL.Path == fixturePrefix+"/a" {
 						remoteA.Add(1)
 					} else if r.Method == http.MethodHead {
 						headB.Add(1)
@@ -95,8 +101,8 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 					w.Header().Set("X-Dat9-Revision", "7")
 					w.Header().Set("ETag", strconv.Quote(identity))
 					if r.Method == http.MethodGet {
-						switch r.Header.Get(contextHeader) {
-						case "new":
+						switch r.Header.Get("If-Match") {
+						case "":
 							if holdOpen.Swap(false) {
 								close(openReached)
 								<-resumeOpen
@@ -112,11 +118,11 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 							// first cache block cold for the unread-descriptor check.
 							w.Header().Set("Content-Range", "bytes 0-0/"+strconv.Itoa(len(remoteContent)))
 							w.Header().Set("Content-Length", "1")
-							w.Header().Set(contextHeader, token)
+
 							w.WriteHeader(http.StatusPartialContent)
 							_, _ = io.WriteString(w, remoteContent[:1])
 							return
-						case token:
+						case strconv.Quote(identity):
 							selectedReads.Add(1)
 							if r.Header.Get("If-Match") != strconv.Quote(identity) {
 								t.Errorf("pinned If-Match = %q", r.Header.Get("If-Match"))
@@ -126,7 +132,7 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 							w.WriteHeader(http.StatusPreconditionFailed)
 							return
 						}
-						w.Header().Set(contextHeader, token)
+
 					}
 					http.ServeContent(w, r, "", time.Time{}, strings.NewReader(remoteContent))
 				default:
@@ -190,11 +196,11 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 				t.Fatal(err)
 			}
 			base.Attach(f.Ctx.DirCache.(core.NamespaceCache))
-			f.rootTag, f.publishedReadClient = "/", cl
+			installPublishedTestRoute(t, f, cl, binding, false)
 			f.publishedOverlayRoutes = true
 			if !tc.ordinaryMount {
-				f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
-				f.publishedBatch = &publishedSmallBatch{root: binding, cache: readCache, overlay: true}
+				f.publishedOpens = &publishedOpenCache{now: time.Now}
+				f.publishedBatch = &publishedSmallBatch{cache: readCache, overlay: true}
 			}
 			f.viewLocalState = true
 			callbacks := &viewRequestFS{inner: f}
@@ -413,7 +419,8 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 				t.Fatalf("an overlay-owned name fell through to remote: %d extra requests", got-before)
 			}
 			if tc.missing {
-				if stat, err := cl.StatCtx(t.Context(), binding+"/a"); err != nil || stat.ResourceID != identity {
+				tool, rel, _ := f.toolScope(binding + "/a")
+				if stat, err := tool.client.StatCtx(t.Context(), rel); err != nil || stat.ResourceID != identity {
 					t.Fatalf("same-name remote object disappeared: %v, %v", stat, err)
 				}
 			}

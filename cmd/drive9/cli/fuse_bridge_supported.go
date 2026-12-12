@@ -41,6 +41,7 @@ func mountFuseImpl(opts *mountFuseOptions) error {
 	}
 	return drive9fuse.Mount(&drive9fuse.MountOptions{
 		Server:                      opts.Server,
+		PublishedTools:              opts.PublishedTools,
 		APIKey:                      opts.APIKey,
 		Token:                       opts.Token,
 		MountPoint:                  opts.MountPoint,

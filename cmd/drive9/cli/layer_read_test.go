@@ -18,7 +18,8 @@ import (
 
 func TestPublishedCatAndSingleFileCopyKeepSelectedObject(t *testing.T) {
 	const (
-		path   = "/deps/go/bin/go"
+		path   = "/bin/go"
+		id     = "layer_01arz3ndektsv4rrffq69g5fav"
 		header = "X-Drive9-Read-Context"
 		l1     = "old tool content"
 		l2     = "new tool content"
@@ -28,7 +29,10 @@ func TestPublishedCatAndSingleFileCopyKeepSelectedObject(t *testing.T) {
 			var initial, renewed atomic.Int32
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
-				case "/v1/fs" + path:
+				case "/v1/published-layers/" + id + "/v1/fs" + path:
+					w.Header().Set("X-Drive9-Published-Layer-ID", id)
+					w.Header().Set("X-Dat9-Resource-ID", "published_file")
+					w.Header().Set("ETag", strconv.Quote("1"))
 					if r.Header.Get("Authorization") != "Bearer C" {
 						t.Errorf("ordinary path used the wrong credentials")
 					}
@@ -38,25 +42,17 @@ func TestPublishedCatAndSingleFileCopyKeepSelectedObject(t *testing.T) {
 						return
 					}
 					w.Header().Set("X-Dat9-Revision", "9")
-					switch r.Header.Get(header) {
-					case "new":
-						if initial.Add(1) == 1 {
-							w.Header().Set(header, "C-1")
-							w.Header().Set("X-Dat9-Resource-ID", "bound_1")
-							w.Header().Set("Location", "http://"+r.Host+"/expired")
-						} else {
-							w.Header().Set(header, "C-2")
-							w.Header().Set("X-Dat9-Resource-ID", "bound_2")
-							w.Header().Set("Location", "http://"+r.Host+"/new")
-						}
-					case "C-1":
+					if r.Header.Get(header) != "" {
+						t.Error("unexpected read token")
+					}
+					if r.Header.Get("If-Match") == "" {
+						initial.Add(1)
+						w.Header().Set("Location", "http://"+r.Host+"/expired")
+					} else if r.Header.Get("If-Match") == strconv.Quote("1") {
 						renewed.Add(1)
-						w.Header().Set(header, "C-1-reissued")
-						w.Header().Set("X-Dat9-Resource-ID", "bound_1")
 						w.Header().Set("Location", "http://"+r.Host+"/old")
-					default:
-						t.Errorf("unexpected read context %q", r.Header.Get(header))
-						w.WriteHeader(http.StatusPreconditionFailed)
+					} else {
+						w.WriteHeader(412)
 						return
 					}
 					w.WriteHeader(http.StatusFound)
@@ -82,7 +78,10 @@ func TestPublishedCatAndSingleFileCopyKeepSelectedObject(t *testing.T) {
 				}
 			}))
 			defer s.Close()
-			c := client.New(s.URL, "C")
+			c, err := client.New(s.URL, "C").WithPublishedLayer(id)
+			if err != nil {
+				t.Fatal(err)
+			}
 			var got []byte
 			want := l1
 			switch command {

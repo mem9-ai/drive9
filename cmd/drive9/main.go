@@ -623,6 +623,10 @@ commands:
     ls [--after ID] [--limit N] [--json]
     inspect [--json] <layer>
     fork [flags] <parent-layer>
+    publish [--json] <layer-id>
+    bind --mount <mountpoint> [--expected-layer-id ID] [--json] <layer-id> <path>
+    binding --mount <mountpoint> [--json] <path>
+    unbind --mount <mountpoint> --expected-layer-id ID [--json] <path>
     merge [--json] <layer>
     rm [--force] [--json] <layer>
 

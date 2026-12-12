@@ -199,11 +199,6 @@ func (a *AppendLog) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result,
 		return res, nil
 
 	case fs.OpCreate:
-		if op.GuardRemoteCreate != nil {
-			if err := op.GuardRemoteCreate(ctx); err != nil {
-				return fs.Result{}, err
-			}
-		}
 		// A previous unlink's tombstone must neither hide nor collide with
 		// the recreated name: land the deferred remote delete now (the old
 		// fds' anonymity is per-handle and survives the recreate) and drop

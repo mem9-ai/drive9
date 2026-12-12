@@ -2,15 +2,11 @@ package fuse
 
 import (
 	"context"
-	"errors"
-	"net/http"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/fs"
-	"github.com/mem9-ai/drive9/pkg/mountpath"
 	"github.com/mem9-ai/drive9/pkg/pathutil"
-	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
 
 type lookupIdentity struct {
@@ -29,47 +25,22 @@ func (f *FS) lookupIdentity(path string) lookupIdentity {
 	return lookupIdentity{}
 }
 
-func (f *FS) preparePublishedLookup(ctx context.Context, op *fs.Op, captured *pathAttrEvidence, checked *bool) {
-	if op.Kind != fs.OpLookup || f.publishedReadClient == nil {
+func (f *FS) preparePublishedLookup(op *fs.Op, captured *pathAttrEvidence, remote string) {
+	if op.Kind != fs.OpLookup || captured.tool == nil {
 		return
 	}
 	path := op.Path
-	if canon, err := pathutil.Canonicalize(path); err != nil || canon != path || !f.publishedBatchPath(path) {
-		return
-	}
-	b := f.publishedBatch
-	f.viewMu.Lock()
-	enabled := b.coldLookup && f.viewGen.Load() == captured.gen && f.publishedOpens.available()
-	f.viewMu.Unlock()
-	if !enabled {
-		return
-	}
-	remote := mountpath.ToRemote(f.rootTag, path)
 	captured.original = f.lookupIdentity(path)
 	op.LookupSnapshot = &fs.LookupSnapshot{Path: path, RemotePath: remote,
 		Load: func(wireCtx context.Context) (fs.Result, bool, error) {
-			page, err := f.publishedReadClient.LookupPublished(wireCtx, b.root, remote)
-			if errors.Is(err, client.ErrPublishedLookupUnsupported) {
-				f.viewMu.Lock()
-				if f.viewGen.Load() == captured.gen && ctx.Err() == nil {
-					b.coldLookup = false
-				}
-				f.viewMu.Unlock()
-			}
-			if page.Binding.Path == "" {
-				var status *client.StatusError
-				if !*checked && errors.As(err, &status) && status.StatusCode == http.StatusConflict &&
-					status.Code == viewprotocol.CodeLayerViewChanged && f.knownLookupBinding(captured.gen).Path != "" {
-					_, _ = f.bindingForHeadMiss(ctx, captured.gen, &fs.PublishedPathMiss{}, checked)
-					captured.stale = true
-					return fs.Result{}, true, err
-				}
-				return fs.Result{}, false, nil
+			page, err := captured.tool.LookupPublished(wireCtx, remote)
+			if err != nil && page.LayerID == "" {
+				return fs.Result{}, true, toolReadError(err)
 			}
 			captured.lookup = &page
 			if client.IsNotFound(err) {
 				return fs.Result{PublishedPathMiss: &fs.PublishedPathMiss{
-					Path: remote, LayerID: page.Binding.LayerID, BindingETag: page.Binding.ETag,
+					Path: remote, LayerID: page.LayerID,
 				}}, true, fs.ErrNotFound
 			}
 			entry := page.Entry
@@ -84,26 +55,11 @@ func (f *FS) preparePublishedLookup(ctx context.Context, op *fs.Op, captured *pa
 	}
 }
 
-func (f *FS) knownLookupBinding(gen uint64) client.LayerBinding {
-	f.viewMu.RLock()
-	defer f.viewMu.RUnlock()
-	return f.publishedBatch.headMisses.bindingAt(gen)
-}
-
-func (f *FS) finishPublishedLookup(ctx context.Context, op *fs.Op, res fs.Result, err error, e *pathAttrEvidence, checked *bool) (fs.Result, error) {
+func (f *FS) finishPublishedLookup(ctx context.Context, op *fs.Op, res fs.Result, err error, e *pathAttrEvidence) (fs.Result, error) {
 	path := op.Path
 	if !e.headPathCurrent(f, path) || f.lookupIdentity(path) != e.original {
 		e.stale = true
 		return res, err
-	}
-	binding := e.lookup.Binding
-	if known := f.knownLookupBinding(e.gen); known.Path != "" && known != binding {
-		proof := fs.PublishedPathMiss{LayerID: binding.LayerID, BindingETag: binding.ETag}
-		verified, stale := f.bindingForHeadMiss(ctx, e.gen, &proof, checked)
-		if stale || verified != binding {
-			e.stale = true
-			return res, err
-		}
 	}
 	if ctx.Err() != nil {
 		e.lookup = nil
@@ -117,7 +73,8 @@ func (f *FS) finishPublishedLookup(ctx context.Context, op *fs.Op, res fs.Result
 		}
 		hint.Attr = *res.Attr
 	}
-	// Overlay ownership may change while either network request is in flight.
+	// Overlay ownership may change while the network request is in flight.
+	cacheMiss := op.WantPublishedPathMiss
 	op.LookupSnapshot, op.PublishedAttr, op.WantPublishedPathMiss = nil, hint, false
 	e.hintEpoch = e.parentEpoch
 	res, err = f.dispatchErr(ctx, op)
@@ -127,8 +84,8 @@ func (f *FS) finishPublishedLookup(ctx context.Context, op *fs.Op, res fs.Result
 	}
 	switch {
 	case hint.Missing && res.UsedPublishedMiss && fs.IsNotFound(err) && !res.OverlayClaimed:
-		if _, relative, ok := f.publishedHeadPath(path); ok {
-			e.key = publishedHeadMissKey{layer: binding.LayerID, relative: relative}
+		if cacheMiss {
+			e.key = publishedHeadMissKey{layer: e.lookup.LayerID, path: path}
 			e.storeHead = true
 		}
 	case !hint.Missing && err == nil && !res.OverlayClaimed && res.Attr != nil && *res.Attr == hint.Attr:
@@ -151,7 +108,7 @@ func (f *FS) rememberLookupPageLocked(path string, ino uint64, page *client.Publ
 		cost += 512 + 2*(len(entry.Name)+len(entry.ResourceID))
 	}
 	b.memoDirectoryLocked(path, &publishedDir{
-		gen: e.gen, epoch: e.epoch, binding: page.Binding, cost: cost,
+		gen: e.gen, epoch: e.epoch, layerID: page.LayerID, cost: cost,
 		first: page, identity: lookupIdentity{ino, page.Entry.ResourceID},
 	})
 }

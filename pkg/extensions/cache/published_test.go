@@ -12,7 +12,7 @@ func TestPublishedCacheBypassesOnlyItsOwnTTL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const key = "/deps/go/tool\x00bound_version"
+	const key = "/deps/go/tool\x00published_version"
 	data := []byte("pinned")
 	c.StoreOwned("/deps/go/tool", []byte("mutable"), 3)
 	c.StorePublishedOwned(key, data, 3)
@@ -52,8 +52,8 @@ func TestPublishedCacheSharesOrdinaryLRUAndBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const published, ordinary = "/deps/go/a\x00bound_v1", "/ordinary"
-	c.StorePublishedOwned("/oversize\x00bound_v1", []byte("long"), 1)
+	const published, ordinary = "/deps/go/a\x00published_v1", "/ordinary"
+	c.StorePublishedOwned("/oversize\x00published_v1", []byte("long"), 1)
 	c.StorePublishedOwned(published, []byte("old"), 1)
 	c.StoreOwned(ordinary, []byte("new"), 1)
 	if _, ok := c.ReadPublishedCached(published, 1); !ok {
@@ -66,7 +66,7 @@ func TestPublishedCacheSharesOrdinaryLRUAndBudget(t *testing.T) {
 	if got := budget.UsedBy(membudget.ClassReadCache); got != 6 {
 		t.Fatalf("shared read cache budget = %d, want 6", got)
 	}
-	if _, ok := c.ReadPublishedCached("/oversize\x00bound_v1", 1); ok {
+	if _, ok := c.ReadPublishedCached("/oversize\x00published_v1", 1); ok {
 		t.Fatal("published entry bypassed per-file admission")
 	}
 
@@ -85,7 +85,7 @@ func TestPublishedCacheSkipsEntriesLargerThanTotalCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.StoreOwned("/file", []byte("warm"), 1)
-	c.StorePublishedOwned("/large\x00bound_v1", []byte("large"), 1)
+	c.StorePublishedOwned("/large\x00published_v1", []byte("large"), 1)
 	if _, ok := c.ReadCached("/file", 1); !ok {
 		t.Fatal("inadmissible published entry evicted ordinary bytes")
 	}
@@ -133,7 +133,7 @@ func TestEmptyPublishedEntriesCountAgainstReadCacheBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 8 {
-		c.StorePublishedOwned("/tool\x00bound_"+string(rune('a'+i)), nil, 1)
+		c.StorePublishedOwned("/tool\x00published_"+string(rune('a'+i)), nil, 1)
 	}
 	c.mem.mu.Lock()
 	entries := len(c.mem.items)
@@ -141,7 +141,7 @@ func TestEmptyPublishedEntriesCountAgainstReadCacheBudget(t *testing.T) {
 	if used := budget.UsedBy(membudget.ClassReadCache); entries >= 8 || used <= 0 || used != c.mem.Size() {
 		t.Fatalf("empty cache retained %d entries, charged %d bytes", entries, used)
 	}
-	if got, ok := c.ReadPublishedCached("/tool\x00bound_h", 1); !ok || len(got) != 0 {
+	if got, ok := c.ReadPublishedCached("/tool\x00published_h", 1); !ok || len(got) != 0 {
 		t.Fatalf("most recent empty file = %v / %t", got, ok)
 	}
 	c.mem.InvalidateAll()

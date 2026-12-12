@@ -685,6 +685,9 @@ func ExampleClient_eventsLayersGitAndJournal() {
 		_, _ = c.ListLayers(ctx, drive9.LayerListOptions{Limit: 50})
 		_, _ = c.ListAllLayers(ctx)
 		_, _ = c.GetLayer(ctx, layer.LayerID)
+		if published, verr := c.WithPublishedLayer(layer.LayerID); verr == nil {
+			_, _ = published.StatCtx(ctx, "/") // Read with the consumer's credentials after publication.
+		}
 		if viewClient, verr := c.WithView(drive9.ViewBinding{LayerID: layer.LayerID}); verr == nil {
 			_ = viewClient.ViewBinding()
 			_ = viewClient.WriteCtx(ctx, "/workspace/note.txt", []byte("draft"))
@@ -791,9 +794,8 @@ func ExampleClient_eventsLayersGitAndJournal() {
 	}
 }
 
-func ExampleClient_publishAndBindTools() {
+func ExampleClient_publishAndReadTools() {
 	ctx := context.Background()
-	const bindingPath = "/deps/go"
 	producer := drive9.New("https://drive9.example.com", "producer-api-key")
 	consumer := drive9.New("https://drive9.example.com", "consumer-api-key")
 
@@ -801,44 +803,24 @@ func ExampleClient_publishAndBindTools() {
 	if err != nil {
 		return
 	}
-	// Leave ExpectedLayerID nil when creating a binding.
-	if _, err := consumer.PutLayerBinding(ctx, bindingPath, drive9.LayerBindingRequest{
-		LayerID: publication.LayerID,
-	}); err != nil {
-		return
-	}
-	current, err := consumer.GetLayerBinding(ctx, bindingPath)
-	if err != nil || current.LayerID != publication.LayerID {
-		return
-	}
-	// Switch to an already published version only if the old version still matches.
-	switched, err := consumer.PutLayerBinding(ctx, bindingPath, drive9.LayerBindingRequest{
-		LayerID:         "layer_01arz3ndektsv4rrffq69g5faw",
-		ExpectedLayerID: &current.LayerID,
-	})
-	if err != nil {
-		return
-	}
-	if fresh, err := consumer.GetLayerBindingFresh(ctx, bindingPath); err == nil && fresh == *switched {
-		_ = consumer.DeleteLayerBinding(ctx, bindingPath, switched.ETag)
+	frozen, err := consumer.WithPublishedLayer(publication.LayerID)
+	if err == nil {
+		_, _ = frozen.ListPublishedSmallDir(ctx, "/")
 	}
 }
 
 func ExampleClient_listPublishedTools() {
 	ctx := context.Background()
-	c := drive9.New("https://drive9.example.com", "consumer-api-key")
-	const binding, dir = "/deps/go", "/deps/go/src"
-
-	page, err := c.LookupPublished(ctx, binding, dir)
-	var listing drive9.PublishedSmallDir
-	switch {
-	case err == nil && page.Entry.IsDir:
-		listing, err = c.CompletePublishedLookup(ctx, dir, page, nil)
-	case errors.Is(err, drive9.ErrPublishedLookupUnsupported):
-		listing, err = c.ListPublishedSmallDir(ctx, binding, dir)
-	default:
+	c, err := drive9.New("https://drive9.example.com", "consumer-api-key").WithPublishedLayer("layer_01arz3ndektsv4rrffq69g5fav")
+	if err != nil {
 		return
 	}
+	const dir = "/src"
+	page, err := c.LookupPublished(ctx, dir)
+	if err != nil || !page.Entry.IsDir {
+		return
+	}
+	listing, err := c.CompletePublishedLookup(ctx, dir, page)
 	if err != nil {
 		return
 	}
@@ -846,7 +828,7 @@ func ExampleClient_listPublishedTools() {
 		if entry.Name != "go.mod" || entry.IsDir || entry.Size > 50_000 {
 			continue
 		}
-		files, err := c.ReadPublishedSmallBatch(ctx, listing.Binding, dir, []drive9.FileInfo{entry}, 50_000, 50_000)
+		files, err := c.ReadPublishedSmallBatch(ctx, listing.LayerID, dir, []drive9.FileInfo{entry}, 50_000, 50_000)
 		if err != nil {
 			return
 		}
@@ -861,8 +843,11 @@ func ExampleClient_listPublishedTools() {
 
 func ExampleClient_openPublishedFile() {
 	ctx := context.Background()
-	c := drive9.New("https://drive9.example.com", "consumer-api-key")
-	const path = "/deps/go/VERSION"
+	c, err := drive9.New("https://drive9.example.com", "consumer-api-key").WithPublishedLayer("layer_01arz3ndektsv4rrffq69g5fav")
+	if err != nil {
+		return
+	}
+	const path = "/VERSION"
 
 	info, err := c.StatCtx(ctx, path)
 	if err != nil {
@@ -1209,6 +1194,7 @@ var coveredClientMethods = map[string]bool{
 	"Warm":                                   true,
 	"WatchEvents":                            true,
 	"WatchEventsWithLifecycle":               true,
+	"WithPublishedLayer":                     true,
 	"WithView":                               true,
 	"Write":                                  true,
 	"WriteCtx":                               true,
@@ -1255,15 +1241,13 @@ var coveredClientMethods = map[string]bool{
 	"GrepCtx": true,
 
 	"CompletePublishedLookup": true,
-	"DeleteLayerBinding":      true,
-	"GetLayerBinding":         true,
-	"GetLayerBindingFresh":    true,
-	"ListPublishedSmallDir":   true,
-	"LookupPublished":         true,
-	"OpenPublishedRead":       true,
-	"OpenPublishedReadRange":  true,
-	"PublishLayer":            true,
-	"PutLayerBinding":         true,
+
+	"ListPublishedSmallDir":  true,
+	"LookupPublished":        true,
+	"OpenPublishedRead":      true,
+	"OpenPublishedReadRange": true,
+	"PublishLayer":           true,
+
 	"ReadPublishedSmallBatch": true,
 }
 
