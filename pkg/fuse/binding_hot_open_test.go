@@ -4,17 +4,13 @@ package fuse
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -30,88 +26,77 @@ import (
 func TestPublishedHotOpenAcrossBindingRefresh(t *testing.T) {
 	const (
 		remoteRoot = "/deps"
-		binding    = remoteRoot + "/go"
-		file       = binding + "/tool"
 		apiKey     = "consumer-key"
-		tenant     = "consumer-C"
 		contextKey = "X-Drive9-Read-Context"
 		attrTTL    = 3 * time.Second
 		entryTTL   = 5 * time.Second
 	)
 	versions := [...]string{"", "old-1234", "new-5678", "new-abcd"}
-	var version, requests, probes atomic.Int32
-	var delayNextProbe, expireL1 atomic.Bool
-	probeStarted, releaseProbe := make(chan struct{}), make(chan struct{})
-	unblockProbe := sync.OnceFunc(func() { close(releaseProbe) })
-	defer unblockProbe()
-	version.Store(1)
+	var requests, probes atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
+		if r.URL.Path == "/v1/status" {
+			_, _ = w.Write([]byte("{}"))
+			return
+		}
 		if got := r.Header.Get("Authorization"); got != "Bearer "+apiKey {
 			t.Errorf("%s %s used the wrong consumer credential", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		v := version.Load()
+		if r.Header.Get(contextKey) != "" {
+			t.Error("unexpected binding token")
+		}
+		layer, rel, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/published-layers/"), "/v1/fs")
+		if !ok {
+			t.Errorf("unexpected workspace lookup %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		v := 1
+		if layer == secondToolLayer {
+			v = 2
+		} else if layer != fixtureLayer {
+			t.Errorf("wrong layer %s", layer)
+		}
+		w.Header().Set("X-Drive9-Published-Layer-ID", layer)
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
-			_, _ = io.WriteString(w, `{"tenant_id":"`+tenant+`"}`)
-		case r.Method == http.MethodHead && r.URL.Path == "/v1/fs"+binding:
+		case r.Method == http.MethodHead && rel == "/":
 			if v == 0 {
 				http.NotFound(w, r)
 				return
 			}
 			w.Header().Set("X-Dat9-IsDir", "true")
 			w.Header().Set("X-Dat9-Mode", "365") // 0555
-			w.Header().Set("X-Dat9-Resource-ID", "bound_dir_"+strconv.Itoa(int(v)))
-		case r.Method == http.MethodHead && r.URL.Path == "/v1/fs"+file:
+			w.Header().Set("X-Dat9-Resource-ID", "published_dir_"+strconv.Itoa(int(v)))
+		case r.Method == http.MethodHead && rel == "/tool":
 			w.Header().Set("X-Dat9-Mode", "292") // 0444
-			w.Header().Set("X-Dat9-Resource-ID", "bound_file_"+strconv.Itoa(int(v)))
+			w.Header().Set("X-Dat9-Resource-ID", "published_file_"+strconv.Itoa(int(v)))
 			w.Header().Set("X-Dat9-Revision", "5")
 			w.Header().Set("Content-Length", strconv.Itoa(len(versions[v])))
-		case r.Method == http.MethodHead && r.URL.Path == "/v1/fs"+binding+"/unreadable":
+		case r.Method == http.MethodHead && rel == "/unreadable":
 			w.Header().Set("X-Dat9-Mode", "0")
-			w.Header().Set("X-Dat9-Resource-ID", "bound_unreadable")
-		case r.Method == http.MethodHead && r.URL.Path == "/v1/fs"+binding+"/unsearchable":
+			w.Header().Set("X-Dat9-Resource-ID", "published_unreadable")
+		case r.Method == http.MethodHead && rel == "/unsearchable":
 			w.Header().Set("X-Dat9-IsDir", "true")
 			w.Header().Set("X-Dat9-Mode", "292") // 0444
-			w.Header().Set("X-Dat9-Resource-ID", "bound_unsearchable")
-		case r.Method == http.MethodHead && r.URL.Path == "/v1/fs"+binding+"/unsearchable/tool":
+			w.Header().Set("X-Dat9-Resource-ID", "published_unsearchable")
+		case r.Method == http.MethodHead && rel == "/unsearchable/tool":
 			w.Header().Set("X-Dat9-Mode", "292") // 0444
-			w.Header().Set("X-Dat9-Resource-ID", "bound_in_unsearchable")
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/fs"+file:
-			switch token := r.Header.Get(contextKey); token {
-			case "new":
+			w.Header().Set("X-Dat9-Resource-ID", "published_in_unsearchable")
+		case r.Method == http.MethodGet && rel == "/tool":
+			id := strconv.Itoa(v)
+			tag := strconv.Quote("published_file_" + id)
+			w.Header().Set("ETag", tag)
+			if got := r.Header.Get("If-Match"); got == "" {
 				probes.Add(1)
-				if got := r.Header.Get("Range"); got != "bytes=0-0" {
-					t.Errorf("version probe range = %q, want bytes=0-0", got)
+				if r.Header.Get("Range") != "bytes=0-0" {
+					t.Error("expected initial range")
 				}
-				if delayNextProbe.Swap(false) {
-					close(probeStarted)
-					select {
-					case <-releaseProbe:
-					case <-r.Context().Done():
-						return
-					}
-				}
-			case "original-1":
-				if expireL1.Load() {
-					w.WriteHeader(http.StatusPreconditionFailed)
-					return
-				}
-				v = 1
-			case "original-2":
-				v = 2
-			case "original-3":
-				v = 3
-			default:
-				t.Errorf("unexpected read context %q", token)
-				w.WriteHeader(http.StatusPreconditionFailed)
-				return
+			} else if got != tag {
+				t.Errorf("unexpected If-Match %q", got)
 			}
-			id := strconv.Itoa(int(v))
-			w.Header().Set(contextKey, "original-"+id)
-			w.Header().Set("X-Dat9-Resource-ID", "bound_file_"+id)
+			w.Header().Set("X-Dat9-Resource-ID", "published_file_"+id)
 			w.Header().Set("X-Dat9-Revision", "5")
 			http.ServeContent(w, r, "tool", time.Time{}, strings.NewReader(versions[v]))
 		default:
@@ -130,13 +115,16 @@ func TestPublishedHotOpenAcrossBindingRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.rootTag, f.publishedReadClient = remoteRoot, cl
+	installPublishedTestRoute(t, f, cl, "/go", false)
+	f.publishedOverlayRoutes = false
+	f.rootTag = remoteRoot
 	base.AttachEvents(f.events)
 	now := time.Now()
-	f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: func() time.Time { return now }}
+	f.publishedOpens = &publishedOpenCache{now: func() time.Time { return now }}
 	callbacks := &viewRequestFS{inner: f}
 	notifier := &viewCacheProbe{}
-	switcher := &mountViewSwitch{baseClient: cl, remoteRoot: remoteRoot, adapter: callbacks, current: &mountRuntime{fs: f}, notifier: notifier}
+	switcher, _, _, _ := viewSwitchFixture(t)
+	switcher.current.fs, switcher.adapter, switcher.baseClient, switcher.notifier = f, callbacks, cl, notifier
 
 	lookup := func(parent uint64, name string) gofuse.EntryOut {
 		t.Helper()
@@ -216,123 +204,29 @@ func TestPublishedHotOpenAcrossBindingRefresh(t *testing.T) {
 	firstProbe := now
 	now = firstProbe.Add(entryTTL + time.Second)
 	open(lookupFile(lookup(gofuse.FUSE_ROOT_ID, "go").NodeId))
-	now = firstProbe.Add(stagingPublishedReadWindow - minPublishedOpenRemaining)
+	now = firstProbe.Add(48 * time.Hour)
 	open(lookupFile(oldParent))
 	if got := requests.Load() - initialRequests; got != 0 {
 		t.Fatalf("warm daemon LOOKUP, GETATTR and OPEN made %d HTTP requests, want zero", got)
 	}
-	now = now.Add(time.Nanosecond)
-	open(lookupFile(oldParent))
-	if got := requests.Load() - initialRequests; got != 1 || probes.Load() != 2 {
-		t.Fatalf("after reuse cutoff, made %d requests and %d probes, want one version probe only", got, probes.Load()-1)
-	}
-	oldIno = lookupFile(oldParent)
 	oldFD := open(oldIno)
-	if got := requests.Load() - initialRequests; got != 1 {
-		t.Fatalf("freshly renewed context made %d extra requests", got-1)
-	}
-
-	version.Store(2)
-	refresh := mountcontrol.BindingRefreshRequest{
-		BindingRefreshScope: mountcontrol.BindingRefreshScope{Endpoint: mountcontrol.BindingRefreshEndpoint(server.URL), Path: binding},
-		TenantID:            tenant,
-	}
-	if err := switcher.refreshLayerBinding(t.Context(), refresh); err != nil {
-		t.Fatalf("refresh binding: %v", err)
+	if _, err := switcher.toolMounts(t.Context(), &mountcontrol.ToolMountUpdate{Path: "/go", LayerID: secondToolLayer, ExpectedLayerID: fixtureLayer}); err != nil {
+		t.Fatal(err)
 	}
 	if !slices.Contains(notifier.calls, viewCacheEntry{parent: oldIno}) || !slices.Contains(notifier.calls, viewCacheEntry{parent: oldParent, name: "tool"}) {
 		t.Fatalf("refresh missed the old inode or dentry: %+v", notifier.calls)
 	}
 	newIno := lookupFile(lookup(gofuse.FUSE_ROOT_ID, "go").NodeId)
 	newFD := open(newIno)
-	if newIno == oldIno || probes.Load() != 3 {
+	if newIno == oldIno || probes.Load() != 2 {
 		t.Fatalf("new OPEN = inode %d, probes %d, want a new inode and one probe", newIno, probes.Load())
 	}
 	read(newIno, newFD, versions[2])
 	read(oldIno, oldFD, versions[1])
 
-	// Hold the next cold probe on L2 while a committed L3 refresh pauses admission.
-	now = now.Add(24 * time.Minute)
-	delayNextProbe.Store(true)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	type openResult struct {
-		handle uint64
-		status gofuse.Status
-	}
-	opened := make(chan openResult, 1)
-	go func() {
-		var out gofuse.OpenOut
-		status := callbacks.Open(ctx.Done(), &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: newIno}}, &out)
-		opened <- openResult{out.Fh, status}
-	}()
-	select {
-	case <-probeStarted:
-	case result := <-opened:
-		t.Fatalf("OPEN returned before the delayed probe: %+v", result)
-	case <-ctx.Done():
-		t.Fatal("OPEN did not reach the delayed probe")
-	}
-	notifier.inode = func(uint64) gofuse.Status { return gofuse.EIO }
-	version.Store(3)
-	refreshed := make(chan error, 1)
-	go func() { refreshed <- switcher.refreshLayerBinding(ctx, refresh) }()
-	waitFor(t, 3*time.Second, func() bool {
-		callbacks.admission.mu.Lock()
-		defer callbacks.admission.mu.Unlock()
-		return callbacks.admission.paused != nil
-	})
-	unblockProbe()
-	select {
-	case result := <-opened:
-		if result.handle != 0 || result.status != gofuse.Status(syscall.ESTALE) {
-			t.Fatalf("delayed OPEN = %+v, want ESTALE without a handle", result)
-		}
-	case <-ctx.Done():
-		t.Fatal("delayed OPEN did not return")
-	}
-	select {
-	case err := <-refreshed:
-		if !errors.Is(err, syscall.EIO) {
-			t.Fatalf("refresh = %v, want kernel notification EIO", err)
-		}
-	case <-ctx.Done():
-		t.Fatal("failed refresh did not return")
-	}
-
-	before := probes.Load()
-	currentIno := lookupFile(lookup(gofuse.FUSE_ROOT_ID, "go").NodeId)
-	currentFD := open(currentIno)
-	open(currentIno)
-	if currentIno == newIno || probes.Load()-before != 2 {
-		t.Fatalf("after failed refresh, inode = %d and %d probes, want the current inode and a probe per OPEN", currentIno, probes.Load()-before)
-	}
-	read(currentIno, currentFD, versions[3])
-	read(newIno, newFD, versions[2])
-
-	notifier.inode = nil
-	version.Store(0)
-	if err := switcher.refreshLayerBinding(t.Context(), refresh); err != nil {
-		t.Fatalf("refresh after unbind: %v", err)
-	}
-	var missing gofuse.EntryOut
-	if st := callbacks.Lookup(nil, &gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID}, "go", &missing); st != gofuse.ENOENT {
-		t.Fatalf("LOOKUP after unbind = %v, want ENOENT", st)
-	}
-	read(currentIno, currentFD, versions[3])
-
-	expireL1.Store(true)
-	beforeExpiry := probes.Load()
-	buf := make([]byte, 1)
-	_, st := callbacks.Read(nil, &gofuse.ReadIn{InHeader: gofuse.InHeader{NodeId: oldIno}, Fh: oldFD, Offset: 2, Size: 1}, buf)
-	if st != gofuse.Status(syscall.ESTALE) || probes.Load() != beforeExpiry {
-		t.Fatalf("READ with expired context = %v at %d probes, want ESTALE and %d probes", st, probes.Load(), beforeExpiry)
-	}
 }
 
-func TestPublishedCredentialScopeControlsDirectoryProbesAndStaging(t *testing.T) {
-	t.Setenv(stagingPublishedSmallBindingEnv, "/deps/go")
-	t.Setenv(mountstate.StagingPublishedOpenEnv, "1")
+func TestPublishedCredentialScope(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -377,19 +271,8 @@ func TestPublishedCredentialScopeControlsDirectoryProbesAndStaging(t *testing.T)
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = rt.stop(context.Background()) })
-			entry := &InodeEntry{ProjectedDir: true}
-			if got := rt.fs.publishedDirectoryCandidate("/deps/go", entry); got != (tc.scope != publishedScopeRestricted) {
-				t.Errorf("projected-directory binding probe eligibility = %t with scope %v", got, tc.scope)
-			}
-			if got := rt.fs.publishedBatch != nil; got != (tc.scope == publishedScopeOwner) {
-				t.Errorf("published batch enabled = %t with scope %v", got, tc.scope)
-			}
-			record, err := registerBindingWorker(cfg, srv.URL)
-			if record != "" {
-				t.Cleanup(func() { _ = os.Remove(record) })
-			}
-			if err != nil || (record != "") != (tc.scope == publishedScopeOwner) {
-				t.Errorf("worker registration = %q, %v with scope %v", record, err, tc.scope)
+			if rt.fs.tools != nil || rt.fs.publishedBatch != nil {
+				t.Error("ordinary mount enabled published routing")
 			}
 			// A delegated capability is known restricted without consulting the
 			// owner endpoint, regardless of a server's hypothetical response.
@@ -399,30 +282,4 @@ func TestPublishedCredentialScopeControlsDirectoryProbesAndStaging(t *testing.T)
 			}
 		})
 	}
-}
-
-func TestPublishedWorkerRegistrationRequiresStagingOptIn(t *testing.T) {
-	cfg := MountConfig{
-		MountPoint:                  t.TempDir(),
-		RemoteRoot:                  "/",
-		OmitProcessStateCredentials: true,
-		credentialScope:             publishedScopeOwner,
-	}
-	const server = "https://staging-registration-test.invalid"
-
-	t.Setenv(mountstate.StagingPublishedOpenEnv, "")
-	record, err := registerBindingWorker(cfg, server)
-	if record != "" {
-		t.Cleanup(func() { _ = os.Remove(record) })
-	}
-	if err != nil || record != "" {
-		t.Fatalf("default registration = %q, %v, want no registration", record, err)
-	}
-
-	t.Setenv(mountstate.StagingPublishedOpenEnv, "1")
-	stagingRecord, err := registerBindingWorker(cfg, server)
-	if err != nil || stagingRecord == "" {
-		t.Fatalf("opted-in registration = %q, %v", stagingRecord, err)
-	}
-	t.Cleanup(func() { _ = os.Remove(stagingRecord) })
 }

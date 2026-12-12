@@ -6,15 +6,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/pathutil"
-	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
 
 const (
@@ -24,20 +21,19 @@ const (
 	publishedSmallDirMaxListBytes     = 2 << 20
 	publishedSmallDirPageTimeout      = 4 * time.Second
 	publishedSmallDirCheckpointPage   = 4
-	publishedSmallDirFenceReserve     = 500 * time.Millisecond
 	publishedSmallDirMaxFile          = 50_000
 	publishedSmallDirMaxBatchBytes    = 1 << 20
 	publishedSmallDirMaxBatchResponse = 4 << 20 // Base64 data and JSON metadata.
 )
 
-// ErrPublishedBindingChanged reports that the expected binding was replaced or removed.
-var ErrPublishedBindingChanged = errors.New("published binding changed")
+// ErrPublishedViewChanged indicates mismatched directory or layer identity.
+var ErrPublishedViewChanged = errors.New("published layer or directory changed")
 
-// PublishedSmallDir holds verified directory rows and their confirmed binding.
+// PublishedSmallDir holds verified directory rows from a single layer.
 // When Complete is false, Entries is a nonempty prefix of the directory and
 // cannot establish that other names are absent.
 type PublishedSmallDir struct {
-	Binding  LayerBinding
+	LayerID  string
 	Entries  []FileInfo
 	Complete bool
 }
@@ -50,49 +46,28 @@ type PublishedSmallDirEntry struct {
 	Complete bool
 }
 
-// ListPublishedSmallDir walks one bounded directory under a workspace binding.
-// It can return a prefix if a page fails or the walk reaches its budget. Every
-// returned row is from a fully decoded page and the binding is confirmed again.
-// onPrefix callbacks receive a confirmed copy after the fourth nonterminal
-// page, before the next request. The caller must discard the checkpoint if the
-// walk ends with an error.
-// A mount must also check its own view generation before using the result.
-func (c *Client) ListPublishedSmallDir(ctx context.Context, binding, dir string, onPrefix ...func(PublishedSmallDir)) (PublishedSmallDir, error) {
-	if err := c.validatePublishedSmallDirPath(binding, dir); err != nil {
-		return PublishedSmallDir{}, err
-	}
-	before, err := c.GetLayerBindingFresh(ctx, binding)
+// ListPublishedSmallDir walks a bounded directory in the selected published layer.
+// A checkpoint after page four can serve positive entries while the walk continues.
+func (c *Client) ListPublishedSmallDir(ctx context.Context, dir string, onPrefix ...func(PublishedSmallDir)) (PublishedSmallDir, error) {
+	first, err := c.LookupPublished(ctx, dir)
 	if err != nil {
 		return PublishedSmallDir{}, err
 	}
-	query := url.Values{"list": {"1"}, "limit": {strconv.Itoa(publishedSmallDirPageSize)}}
-	return c.walkPublishedDirectory(ctx, dir, before, nil, func(ctx context.Context, after string, limit int64) (listPage, error) {
-		if after != "" {
-			query.Set("after", after)
-		}
-		return c.listOnePageCtx(ctx, dir, "?"+query.Encode(), ListOptions{MaxResponseBytes: limit}, true)
-	}, onPrefix)
+	return c.CompletePublishedLookup(ctx, dir, first, onPrefix...)
 }
 
-func (c *Client) walkPublishedDirectory(ctx context.Context, dir string, before LayerBinding, first *listPage,
+func (c *Client) walkPublishedDirectory(ctx context.Context, dir string, first listPage,
 	load func(context.Context, string, int64) (listPage, error), onPrefix []func(PublishedSmallDir),
 ) (PublishedSmallDir, error) {
-	listCtx := ctx
-	if deadline, ok := ctx.Deadline(); ok {
-		reserve := min(publishedSmallDirFenceReserve, max(0, time.Until(deadline))/4)
-		var cancel context.CancelFunc
-		listCtx, cancel = context.WithDeadline(ctx, deadline.Add(-reserve))
-		defer cancel()
-	}
 	remaining := int64(publishedSmallDirMaxListBytes)
-	result := PublishedSmallDir{Binding: before, Entries: make([]FileInfo, 0)}
+	result := PublishedSmallDir{LayerID: c.publishedLayer, Entries: make([]FileInfo, 0)}
 	names := make(map[string]bool)
 	cursors := make(map[string]bool)
 	checkpoints := slices.ContainsFunc(onPrefix, func(fn func(PublishedSmallDir)) bool { return fn != nil })
 	var after string
 	retried := false
 	readPage := func() (listPage, error) {
-		pageCtx, cancel := context.WithTimeout(listCtx, publishedSmallDirPageTimeout)
+		pageCtx, cancel := context.WithTimeout(ctx, publishedSmallDirPageTimeout)
 		defer cancel()
 		return load(pageCtx, after, min(remaining, publishedSmallDirMaxPageBytes))
 	}
@@ -102,11 +77,11 @@ func (c *Client) walkPublishedDirectory(ctx context.Context, dir string, before 
 		}
 		var page listPage
 		var err error
-		if pageIndex == 0 && first != nil {
-			page = *first
+		if pageIndex == 0 {
+			page = first
 		} else {
 			page, err = readPage()
-			if first != nil && !retried && listCtx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			if !retried && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 				// Retry a timed-out continuation once, at the same cursor.
 				retried = true
 				page, err = readPage()
@@ -132,9 +107,6 @@ func (c *Client) walkPublishedDirectory(ctx context.Context, dir string, before 
 		}
 		if page.next == "" {
 			result.Complete = true
-			if first != nil && pageIndex == 0 {
-				return result, nil // The combined response selected the whole directory atomically.
-			}
 			break
 		}
 		if cursors[page.next] {
@@ -143,12 +115,6 @@ func (c *Client) walkPublishedDirectory(ctx context.Context, dir string, before 
 		cursors[page.next] = true
 		after = page.next
 		if checkpoints && pageIndex+1 == publishedSmallDirCheckpointPage {
-			fenceCtx, cancel := context.WithTimeout(listCtx, publishedSmallDirPageTimeout)
-			err := c.confirmPublishedBinding(fenceCtx, before)
-			cancel()
-			if err != nil {
-				return PublishedSmallDir{}, err
-			}
 			for _, notify := range onPrefix {
 				if notify != nil {
 					prefix := result
@@ -157,9 +123,6 @@ func (c *Client) walkPublishedDirectory(ctx context.Context, dir string, before 
 				}
 			}
 		}
-	}
-	if err := c.confirmPublishedBinding(ctx, before); err != nil {
-		return PublishedSmallDir{}, err
 	}
 	return result, nil
 }
@@ -173,13 +136,13 @@ func publishedSmallDirInterrupted(err error) bool {
 
 // ReadPublishedSmallBatch reads one bounded group of published regular files
 // selected from a confirmed listing. Individual read misses retain their
-// metadata with Complete unset. A binding change discards the entire result.
-func (c *Client) ReadPublishedSmallBatch(ctx context.Context, binding LayerBinding, dir string, files []FileInfo, maxFileBytes, maxBytes int64) ([]PublishedSmallDirEntry, error) {
-	if err := c.validatePublishedSmallDirPath(binding.Path, dir); err != nil {
+// metadata with Complete unset. The layer ID must match the listing.
+func (c *Client) ReadPublishedSmallBatch(ctx context.Context, layerID, dir string, files []FileInfo, maxFileBytes, maxBytes int64) ([]PublishedSmallDirEntry, error) {
+	if err := c.validatePublishedSmallDirPath(dir); err != nil {
 		return nil, err
 	}
-	if !viewprotocol.IsCanonicalLayerID(binding.LayerID) || !strongBindingETag(binding.ETag) {
-		return nil, fmt.Errorf("invalid published binding revision for %q", binding.Path)
+	if layerID != c.publishedLayer {
+		return nil, ErrPublishedViewChanged
 	}
 	if len(files) > MaxBatchReadSmallPaths || maxFileBytes < 0 || maxBytes < 0 {
 		return nil, fmt.Errorf("invalid published small batch limits")
@@ -209,9 +172,6 @@ func (c *Client) ReadPublishedSmallBatch(ctx context.Context, binding LayerBindi
 	if err != nil {
 		return nil, err
 	}
-	if err := c.confirmPublishedBinding(ctx, binding); err != nil {
-		return nil, err
-	}
 	entries := make([]PublishedSmallDirEntry, len(files))
 	for i, result := range results {
 		e := &entries[i]
@@ -224,26 +184,10 @@ func (c *Client) ReadPublishedSmallBatch(ctx context.Context, binding LayerBindi
 	return entries, nil
 }
 
-func (c *Client) validatePublishedSmallDirPath(binding, dir string) error {
-	canonicalBinding, bindingErr := pathutil.Canonicalize(binding)
-	canonicalDir, dirErr := pathutil.Canonicalize(dir)
-	if bindingErr != nil || canonicalBinding != binding || binding == "/" || dirErr != nil || canonicalDir != dir ||
-		!viewprotocol.PathWithinBaseRoot(binding, dir) || c.view.LayerID != "" {
-		return fmt.Errorf("published small directory must be within an exact workspace binding")
-	}
-	return nil
-}
-
-func (c *Client) confirmPublishedBinding(ctx context.Context, before LayerBinding) error {
-	after, err := c.GetLayerBindingFresh(ctx, before.Path)
-	if IsNotFound(err) {
-		return fmt.Errorf("%w: %q: %w", ErrPublishedBindingChanged, before.Path, err)
-	}
-	if err != nil {
-		return err
-	}
-	if before != after {
-		return fmt.Errorf("%w: %q", ErrPublishedBindingChanged, before.Path)
+func (c *Client) validatePublishedSmallDirPath(dir string) error {
+	canonical, err := pathutil.Canonicalize(dir)
+	if c.publishedLayer == "" || err != nil || canonical != dir {
+		return fmt.Errorf("expected a canonical path in a published layer, got %q", dir)
 	}
 	return nil
 }
@@ -256,26 +200,7 @@ func validPublishedDirName(name string) bool {
 	return err == nil && path == "/"+name
 }
 
-// GetLayerBindingFresh fetches and validates the current binding for a cache fence.
-func (c *Client) GetLayerBindingFresh(ctx context.Context, path string) (LayerBinding, error) {
-	endpoint, err := layerBindingEndpoint(path)
-	if err != nil {
-		return LayerBinding{}, err
-	}
-	var binding LayerBinding
-	headers, err := c.doLayerRequest(ctx, http.MethodGet, endpoint, http.Header{"Cache-Control": {"no-cache"}}, nil, &binding)
-	if err != nil {
-		return LayerBinding{}, err
-	}
-	etags := headers.Values("ETag")
-	if binding.Path != path || !viewprotocol.IsCanonicalLayerID(binding.LayerID) || len(etags) != 1 || !strongBindingETag(etags[0]) {
-		return LayerBinding{}, fmt.Errorf("invalid published binding revision for %q", path)
-	}
-	binding.ETag = etags[0]
-	return binding, nil
-}
-
-func strongBindingETag(etag string) bool {
+func strongPublishedETag(etag string) bool {
 	if len(etag) < 3 || etag[0] != '"' || etag[len(etag)-1] != '"' {
 		return false
 	}

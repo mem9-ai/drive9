@@ -13,46 +13,41 @@ import (
 const readContextHeader = "X-Drive9-Read-Context"
 
 // ErrReadContext reports that the selected published file can no longer be read.
-var ErrReadContext = errors.New("published read context invalid or expired")
+var ErrReadContext = errors.New("invalid published file selection")
 
 type readSelection struct {
-	token      string
+	fixed      bool
 	resourceID string
 	etag       string
 }
 
-// IsPublishedResourceID recognizes the binding-specific identity projected by fs.
+// IsPublishedResourceID recognizes the explicit published identity projected by fs.
 func IsPublishedResourceID(resourceID string) bool {
-	return strings.HasPrefix(resourceID, "bound_")
+	return strings.HasPrefix(resourceID, "published_")
 }
 
 func isReadRedirect(resp *http.Response) bool {
 	return resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect
 }
 
-// requestFileRead contacts Drive9 only. A server may reissue the context on each
-// response, but one logical read keeps using the first opaque context it received.
+// Published continuations use the same explicit layer client and file ETag.
 func (c *Client) requestFileRead(ctx context.Context, path, byteRange string, pinned *readSelection) (*http.Response, readSelection, error) {
 	req, err := c.newFSRequest(ctx, http.MethodGet, path, "", nil)
 	if err != nil {
 		return nil, readSelection{}, err
 	}
 	req.Header.Set("X-Dat9-Extent-Read-Plan", "1")
-	req.Header.Set(readContextHeader, "new")
 	if byteRange != "" {
 		req.Header.Set("Range", byteRange)
 	}
-	if pinned != nil && pinned.token != "" {
-		req.Header.Set(readContextHeader, pinned.token)
-		if pinned.etag != "" {
-			req.Header.Set("If-Match", pinned.etag)
-		}
+	if pinned != nil && pinned.fixed {
+		req.Header.Set("If-Match", pinned.etag)
 	}
 	resp, err := c.doNoRedirect(req)
 	if err != nil {
 		return nil, readSelection{}, err
 	}
-	if pinned != nil && pinned.token != "" &&
+	if pinned != nil && pinned.fixed &&
 		(resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusNotFound) {
 		defer func() { _ = resp.Body.Close() }()
 		return nil, readSelection{}, fmt.Errorf("%w: %w", ErrReadContext, readError(resp))
@@ -61,29 +56,21 @@ func (c *Client) requestFileRead(ctx context.Context, path, byteRange string, pi
 		return resp, readSelection{}, nil
 	}
 	selected := readSelection{
-		token:      resp.Header.Get(readContextHeader),
 		resourceID: resp.Header.Get("X-Dat9-Resource-ID"),
 		etag:       resp.Header.Get("ETag"),
 	}
-	if selected.token == "new" || (selected.token != "" && selected.resourceID == "") ||
-		(selected.token == "" && IsPublishedResourceID(selected.resourceID)) {
+	selected.fixed = c.publishedLayer != ""
+	// Reject legacy redirect selections. Only an explicit ID and ETag may pin a published read.
+	if resp.Header.Get(readContextHeader) != "" || selected.fixed != IsPublishedResourceID(selected.resourceID) ||
+		selected.fixed && (!strongPublishedETag(selected.etag) || pinned != nil && *pinned != selected) {
 		_ = resp.Body.Close()
-		return nil, readSelection{}, fmt.Errorf("%w: server returned an incomplete file selection", ErrReadContext)
-	}
-	if pinned != nil {
-		if (pinned.token != "" || selected.token != "") &&
-			(pinned.token == "" || selected.token == "" || pinned.resourceID != selected.resourceID ||
-				(pinned.etag != "" && pinned.etag != selected.etag)) {
-			_ = resp.Body.Close()
-			return nil, readSelection{}, fmt.Errorf("%w: file selection changed", ErrReadContext)
-		}
-		selected = *pinned
+		return nil, readSelection{}, fmt.Errorf("%w: invalid published file selection", ErrReadContext)
 	}
 	return resp, selected, nil
 }
 
-// PublishedRead pins a published file at its consumer filesystem path.
-// It can serve concurrent ranges without selecting a newer binding.
+// PublishedRead pins a published file at its layer-relative path.
+// It can serve concurrent ranges without consulting the current mount mapping.
 type PublishedRead struct {
 	client    *Client
 	path      string
@@ -124,6 +111,9 @@ func (c *Client) OpenPublishedRead(ctx context.Context, path, resourceID string)
 }
 
 func (c *Client) openPublishedRead(ctx context.Context, path, resourceID, byteRange string) (*PublishedRead, *http.Response, error) {
+	if c.publishedLayer == "" || !IsPublishedResourceID(resourceID) {
+		return nil, nil, ErrReadContext
+	}
 	resp, selection, err := c.requestFileRead(ctx, path, byteRange, nil)
 	if err != nil {
 		return nil, nil, err
@@ -132,7 +122,7 @@ func (c *Client) openPublishedRead(ctx context.Context, path, resourceID, byteRa
 		defer func() { _ = resp.Body.Close() }()
 		return nil, nil, readError(resp)
 	}
-	if selection.token == "" || selection.resourceID != resourceID {
+	if !selection.fixed || selection.resourceID != resourceID {
 		_ = resp.Body.Close()
 		return nil, nil, fmt.Errorf("%w: file changed before open", ErrReadContext)
 	}
@@ -159,9 +149,6 @@ func (c *Client) OpenPublishedReadRange(ctx context.Context, path, resourceID st
 		if size != 0 || resp.Header.Get("Content-Range") != "bytes */0" {
 			return nil, seed, readError(resp)
 		}
-		return read, seed, nil
-	}
-	if !strongBindingETag(read.selection.etag) {
 		return read, seed, nil
 	}
 	switch {
@@ -258,7 +245,7 @@ func (r *PublishedRead) GetExtentReadPlan(ctx context.Context, start, end int64)
 // GetExtentReadPlanBounded fetches a reusable pinned plan page subject to the
 // metadata response budget. Start and end are inclusive.
 func (r *PublishedRead) GetExtentReadPlanBounded(ctx context.Context, start, end int64) (*ExtentReadPlan, error) {
-	if !r.extent || !strongBindingETag(r.selection.etag) {
+	if !r.extent || !strongPublishedETag(r.selection.etag) {
 		return nil, ErrExtentNotServed
 	}
 	if start < 0 || end < start {
@@ -279,7 +266,7 @@ func (c *Client) openReadRedirect(ctx context.Context, path, byteRange string, r
 			headers = http.Header{"Range": {byteRange}}
 		}
 		object, err := c.doObjectLocation(ctx, resp.Request.URL, location, headers)
-		if err != nil || object.StatusCode != http.StatusForbidden || selected.token == "" || attempt != 0 {
+		if err != nil || object.StatusCode != http.StatusForbidden || !selected.fixed || attempt != 0 {
 			return object, err
 		}
 		_ = object.Body.Close()

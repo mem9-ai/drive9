@@ -33,11 +33,6 @@ type publishedExtentBlock struct {
 	expires time.Time
 }
 
-func (h *publishedFileHandle) canReusePlan(now time.Time) bool {
-	return h.fs != nil && h.readDeadline.After(now) &&
-		h.readDeadline.Round(0).After(now.Round(0))
-}
-
 func publishedURLDeadline(raw string) time.Time {
 	expires, _ := time.Parse(time.RFC3339, raw)
 	return expires.Add(-publishedURLSafetyMargin)
@@ -66,7 +61,7 @@ func (h *publishedFileHandle) cacheExtentPage(plan *client.ExtentReadPlan, off i
 	b, ok := extentBlockAt(plan, off)
 	expires := publishedURLDeadline(plan.URLExpiresAt)
 	now := h.fs.publishedOpens.now()
-	if !ok || plan.Size != h.size || !h.canReusePlan(now) || !expires.After(now) {
+	if !ok || plan.Size != h.size || !expires.After(now) {
 		return publishedExtentBlock{}, errPublishedExtentUncached
 	}
 	cost := int64(128 + cap(plan.Blocks)*96)
@@ -101,9 +96,7 @@ func (h *publishedFileHandle) cachedExtentBlock(off int64, now time.Time) (publi
 }
 
 func (h *publishedFileHandle) loadExtentBlock(ctx context.Context, off, window int64) (publishedExtentBlock, error) {
-	if now := h.fs.publishedOpens.now(); !h.canReusePlan(now) {
-		return publishedExtentBlock{}, errPublishedExtentUncached
-	} else if block, ok := h.cachedExtentBlock(off, now); ok {
+	if block, ok := h.cachedExtentBlock(off, h.fs.publishedOpens.now()); ok {
 		return block, nil
 	}
 	// Start at the first uncovered byte, including an exact server page boundary.
@@ -145,7 +138,7 @@ func (h *publishedFileHandle) readWithPlan(ctx context.Context, off int64, dst [
 		redirect := h.redirect
 		h.fs.viewMu.RUnlock()
 		now := h.fs.publishedOpens.now()
-		if redirect != nil && h.canReusePlan(now) && publishedURLDeadline(redirect.URLExpiresAt).After(now) {
+		if redirect != nil && publishedURLDeadline(redirect.URLExpiresAt).After(now) {
 			n, err := h.read.ReadAtRedirect(ctx, dst, off, redirect)
 			if !client.IsPresignExpired(err) {
 				return n, err
@@ -164,7 +157,7 @@ func (h *publishedFileHandle) readWithPlan(ctx context.Context, off int64, dst [
 		now := h.fs.publishedOpens.now()
 		if errors.Is(err, errPublishedExtentUncached) || errors.Is(err, client.ErrExtentNotServed) ||
 			errors.Is(err, client.ErrExtentReadPlanTooLarge) ||
-			(err == nil && (!h.canReusePlan(now) || !piece.expires.After(now))) {
+			(err == nil && !piece.expires.After(now)) {
 			n, err := h.read.ReadAt(ctx, dst, off)
 			return total + n, err
 		}
@@ -177,7 +170,7 @@ func (h *publishedFileHandle) readWithPlan(ctx context.Context, off int64, dst [
 		if b.Zero {
 			clear(dst[:size])
 		} else {
-			body, err := h.fs.publishedReadClient.FetchExtentBlockRange(ctx, b.URL, b.BlockOffset+delta, size)
+			body, err := h.objectClient.FetchExtentBlockRange(ctx, b.URL, b.BlockOffset+delta, size)
 			if !refreshed && client.IsPresignExpired(err) {
 				h.fs.viewMu.Lock()
 				if h.pageSerial == piece.serial {

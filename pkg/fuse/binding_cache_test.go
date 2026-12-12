@@ -4,9 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"path"
 	"slices"
 	"sync/atomic"
@@ -20,9 +17,25 @@ import (
 	"github.com/mem9-ai/drive9/pkg/fusecomp/dircache"
 )
 
+const fixtureLayer = "layer_01arz3ndektsv4rrffq69g5fav"
+
+func testToolMap(t *testing.T, base *client.Client, root, layer string) *atomic.Pointer[toolMounts] {
+	t.Helper()
+	if base == nil {
+		base = client.New("http://127.0.0.1:1", "fixture")
+	}
+	tools, err := makeToolMounts(base, map[string]string{root: layer}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := new(atomic.Pointer[toolMounts])
+	p.Store(&tools)
+	return p
+}
+
 func TestBindingRefreshRetiresSubtreeAndClearsMisses(t *testing.T) {
 	f := newTestFS(t, newMemCore())
-	plan, paths := f.prepareBindingRefresh("/deps/go")
+	plan, paths := f.preparePathRefresh("/deps/go", "/deps")
 	if !slices.Contains(plan.entries, viewCacheEntry{1, "deps"}) || len(paths) != 0 {
 		t.Fatalf("first bind with missing ancestors: %+v, %v", plan, paths)
 	}
@@ -30,7 +43,7 @@ func TestBindingRefreshRetiresSubtreeAndClearsMisses(t *testing.T) {
 	now := time.Now()
 	deps := f.inodes.Lookup("/deps", true, 0, now)
 	tools := f.inodes.Lookup("/deps/go", true, 0, now)
-	old := f.inodes.LookupWithIdentity("/deps/go/bin", "bound_old", 1, false, 8, now)
+	old := f.inodes.LookupWithIdentity("/deps/go/bin", "published_old", 1, false, 8, now)
 	sibling := f.inodes.Lookup("/deps/go2", false, 0, now)
 	f.Ctx.DirCache.Put("/deps", []fs.DirEntryInfo{{Name: "go", IsDir: true}})
 	dc := f.Ctx.DirCache.(*dircache.DirCache)
@@ -41,8 +54,8 @@ func TestBindingRefreshRetiresSubtreeAndClearsMisses(t *testing.T) {
 	dh := &dirHandle{path: "/deps/go", ino: tools, entries: []fs.Entry{{Name: "bin"}}}
 	f.dirs.put(1, dh)
 
-	plan, paths = f.prepareBindingRefresh("/deps/go")
-	for _, entry := range []viewCacheEntry{{1, "deps"}, {deps, "go"}, {tools, "bin"}} {
+	plan, paths = f.preparePathRefresh("/deps/go", "/deps/go")
+	for _, entry := range []viewCacheEntry{{deps, "go"}, {tools, "bin"}} {
 		if !slices.Contains(plan.entries, entry) {
 			t.Errorf("missing entry invalidation %+v", entry)
 		}
@@ -50,7 +63,7 @@ func TestBindingRefreshRetiresSubtreeAndClearsMisses(t *testing.T) {
 	if !slices.Contains(plan.inodes, old) || slices.Contains(plan.inodes, sibling) {
 		t.Fatalf("incorrect affected inodes: %v", plan.inodes)
 	}
-	f.refreshBindingCaches("/deps/go", paths)
+	f.refreshPathCaches("/deps/go", "/deps/go", paths)
 	if _, ok := f.Ctx.DirCache.Get("/deps"); ok {
 		t.Fatal("parent listing was retained")
 	}
@@ -63,7 +76,7 @@ func TestBindingRefreshRetiresSubtreeAndClearsMisses(t *testing.T) {
 	if _, ok := f.inodes.GetEntry(old); !ok {
 		t.Fatal("old inode disappeared while still referenced")
 	}
-	if got := f.inodes.LookupWithIdentity("/deps/go/bin", "bound_new", 1, false, 8, now); got == old {
+	if got := f.inodes.LookupWithIdentity("/deps/go/bin", "published_new", 1, false, 8, now); got == old {
 		t.Fatal("new version reused the old inode")
 	}
 	if p, ok := f.dirHandlePath(dh); !ok || p != "/deps/go" || dh.bindingChange.Load() != dirBindingRetired {
@@ -84,7 +97,7 @@ func TestBindingRefreshRewindsOrdinaryAncestor(t *testing.T) {
 			core.paths[tc.dir] = &memEntry{isDir: true}
 			core.paths[path.Join(tc.dir, "before")] = &memEntry{}
 			f := newTestFS(t, core)
-			f.publishedReadClient = client.New("http://127.0.0.1:1", "")
+			f.tools = testToolMap(t, nil, "/deps/go", fixtureLayer)
 			f.rootTag = "/"
 			f.gvisorCompat = true
 			ino := f.inodes.LookupWithIdentity(tc.dir, tc.resourceID, 2, true, 0, time.Now())
@@ -107,8 +120,8 @@ func TestBindingRefreshRewindsOrdinaryAncestor(t *testing.T) {
 			read(0, []string{".", "..", "before"})
 			bindingPath := path.Join(tc.dir, "binding-visible", "tool")
 			core.paths[bindingPath] = &memEntry{isDir: true}
-			_, retired := f.prepareBindingRefresh(bindingPath)
-			f.refreshBindingCaches(bindingPath, retired)
+			_, retired := f.preparePathRefresh(bindingPath, bindingPath)
+			f.refreshPathCaches(bindingPath, bindingPath, retired)
 			read(2, []string{"before"})
 			read(0, []string{".", "..", "before", "binding-visible"})
 		})
@@ -120,9 +133,9 @@ func TestPublishedDirOpenPinsUnreadSnapshot(t *testing.T) {
 		name, directoryID string
 		entries           []fs.Entry
 	}{
-		{"with identity", "bound_dir_1", []fs.Entry{{Name: "only-in-l1", Attr: fs.Attr{Kind: fs.KindFile, ResourceID: "bound_file_1"}}}},
-		{"projected binding root", "", []fs.Entry{{Name: "only-in-l1", Attr: fs.Attr{Kind: fs.KindFile, ResourceID: "bound_file_1"}}}},
-		{"empty directory", "bound_dir_1", nil},
+		{"with identity", "published_dir_1", []fs.Entry{{Name: "only-in-l1", Attr: fs.Attr{Kind: fs.KindFile, ResourceID: "published_file_1"}}}},
+		{"projected binding root", "", []fs.Entry{{Name: "only-in-l1", Attr: fs.Attr{Kind: fs.KindFile, ResourceID: "published_file_1"}}}},
+		{"empty directory", "published_dir_1", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const dir = "/deps/go"
@@ -135,22 +148,11 @@ func TestPublishedDirOpenPinsUnreadSnapshot(t *testing.T) {
 				lists++
 				return fs.Result{Entries: entries}, nil
 			}))
-			f.publishedReadClient = client.New("http://127.0.0.1:1", "")
+			f.tools = testToolMap(t, nil, "/deps/go", fixtureLayer)
 			f.rootTag = "/"
 			f.inodes.Lookup("/deps", true, 0, time.Now())
 			oldInode := f.inodes.LookupWithIdentity(dir, tc.directoryID, 2, true, 0, time.Now())
 			if tc.directoryID == "" {
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.Method != http.MethodGet || r.URL.Path != "/v1/layer-bindings"+dir {
-						t.Errorf("unexpected binding probe: %s %s", r.Method, r.URL.Path)
-						http.NotFound(w, r)
-						return
-					}
-					w.Header().Set("ETag", "\"published-root\"")
-					_, _ = io.WriteString(w, `{"path":"/deps/go","layer_id":"layer_01arz3ndektsv4rrffq69g5fav"}`)
-				}))
-				t.Cleanup(server.Close)
-				f.publishedReadClient = client.New(server.URL, "")
 				var out gofuse.EntryOut
 				f.fillEntryOut(dir, &fs.Attr{Kind: fs.KindDir, Nlink: 2, Mtime: time.Unix(0, 0)}, true, &out)
 				oldInode = out.NodeId
@@ -179,10 +181,10 @@ func TestPublishedDirOpenPinsUnreadSnapshot(t *testing.T) {
 			}
 			old := open(oldInode)
 			f.events.Emit(fs.Event{Kind: fs.EventUnverified, Path: "/"})
-			entries = []fs.Entry{{Name: "only-in-l2", Attr: fs.Attr{Kind: fs.KindFile, ResourceID: "bound_file_2"}}}
-			_, paths := f.prepareBindingRefresh(dir)
-			f.refreshBindingCaches(dir, paths)
-			newInode := f.inodes.LookupWithIdentity(dir, "bound_dir_2", 2, true, 0, time.Now())
+			entries = []fs.Entry{{Name: "only-in-l2", Attr: fs.Attr{Kind: fs.KindFile, ResourceID: "published_file_2"}}}
+			_, paths := f.preparePathRefresh(dir, dir)
+			f.refreshPathCaches(dir, dir, paths)
+			newInode := f.inodes.LookupWithIdentity(dir, "published_dir_2", 2, true, 0, time.Now())
 			fresh := open(newInode)
 			read(newInode, fresh.Fh, "only-in-l2")
 			oldName := ""
@@ -200,7 +202,7 @@ func TestPublishedDirOpenPinsUnreadSnapshot(t *testing.T) {
 	}
 }
 
-func TestPublishedDirOldPageDoesNotInstallInodesAfterAPIRebind(t *testing.T) {
+func TestPublishedDirOldPageDoesNotInstallInodesAfterLocalRebind(t *testing.T) {
 	for _, plus := range []bool{false, true} {
 		name := "READDIR"
 		if plus {
@@ -209,15 +211,15 @@ func TestPublishedDirOldPageDoesNotInstallInodesAfterAPIRebind(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newTestFS(t, newMemCore())
 			ino := f.inodes.LookupWithIdentity("/deps", "local_dir", 2, true, 0, time.Now())
-			firstOld := f.inodes.LookupWithIdentity("/deps/go", "bound_dir_1", 2, true, 0, time.Now())
+			firstOld := f.inodes.LookupWithIdentity("/deps/go", "published_dir_1", 2, true, 0, time.Now())
 			dh := &dirHandle{path: "/deps", ino: ino, entries: []fs.Entry{
-				{Name: "go", Ino: firstOld, Attr: fs.Attr{Kind: fs.KindDir, ResourceID: "bound_dir_1"}},
-				{Name: "tool", Attr: fs.Attr{Kind: fs.KindFile, ResourceID: "bound_file_1"}},
+				{Name: "go", Ino: firstOld, Attr: fs.Attr{Kind: fs.KindDir, ResourceID: "published_dir_1"}},
+				{Name: "tool", Attr: fs.Attr{Kind: fs.KindFile, ResourceID: "published_file_1"}},
 			}}
 			f.dirs.put(1, dh)
-			// API rebind and lookup revalidation can happen without a socket notification.
-			freshDir := f.inodes.LookupWithIdentity("/deps/go", "bound_dir_2", 2, true, 0, time.Now())
-			freshFile := f.inodes.LookupWithIdentity("/deps/tool", "bound_file_2", 1, false, 8, time.Now())
+			// A lookup can refresh a name before the old page is replayed.
+			freshDir := f.inodes.LookupWithIdentity("/deps/go", "published_dir_2", 2, true, 0, time.Now())
+			freshFile := f.inodes.LookupWithIdentity("/deps/tool", "published_file_2", 1, false, 8, time.Now())
 			if freshDir == firstOld {
 				t.Fatal("revalidated directory reused the old inode")
 			}
@@ -301,7 +303,7 @@ func TestOrdinaryDirOldPageDoesNotReplaceFreshBindingLookup(t *testing.T) {
 					t.Fatalf("initial read = %v", st)
 				}
 				oldLookups := f.inodes.LookupCount(old)
-				attr.ResourceID = "bound_tools"
+				attr.ResourceID = "published_tools"
 				fresh := lookup()
 				if fresh == old {
 					t.Fatal("binding lookup reused the ordinary inode")
@@ -335,7 +337,7 @@ func TestOrdinaryDirOpenWithPublishedReads(t *testing.T) {
 	core := newMemCore()
 	core.paths["/local"] = &memEntry{isDir: true}
 	f := newTestFS(t, core)
-	f.publishedReadClient = client.New("http://127.0.0.1:1", "")
+	f.tools = testToolMap(t, nil, "/deps/go", fixtureLayer)
 	f.rootTag = "/"
 	for _, id := range []string{"local_dir", ""} {
 		ino := f.inodes.LookupWithIdentity("/local", id, 2, true, 0, time.Now())
@@ -362,7 +364,7 @@ func TestOrdinaryDirWithoutIdentityRewindsWithPublishedReads(t *testing.T) {
 	core.paths["/local"] = &memEntry{isDir: true}
 	core.paths["/local/old"] = &memEntry{}
 	f := newTestFS(t, core)
-	f.publishedReadClient = client.New("http://127.0.0.1:1", "")
+	f.tools = testToolMap(t, nil, "/deps/go", fixtureLayer)
 	f.rootTag = "/"
 	f.gvisorCompat = true
 	ino := f.inodes.Lookup("/local", true, 0, time.Now())
@@ -389,66 +391,6 @@ func TestOrdinaryDirWithoutIdentityRewindsWithPublishedReads(t *testing.T) {
 	read("after-reset")
 }
 
-func TestPublishedSubmountRootPinsUnreadSnapshot(t *testing.T) {
-	const remote = "/deps/go/bin"
-	var stats atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodHead || r.URL.Path != "/v1/fs"+remote {
-			t.Errorf("unexpected submount root request: %s %s", r.Method, r.URL.Path)
-			http.NotFound(w, r)
-			return
-		}
-		stats.Add(1)
-		w.Header().Set("X-Dat9-Resource-ID", "bound_dir")
-		w.Header().Set("X-Dat9-IsDir", "true")
-	}))
-	defer server.Close()
-	name := "old"
-	f := newTestFS(t, newMemCore(), fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
-		if op.Kind == fs.OpList && op.Path == "/" {
-			return fs.Result{Entries: []fs.Entry{{Name: name, Attr: fs.Attr{Kind: fs.KindFile}}}}, nil
-		}
-		return next(ctx, op)
-	}))
-	f.publishedReadClient, f.rootTag = client.New(server.URL, ""), remote
-	h := gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID}
-	open := func() uint64 {
-		t.Helper()
-		var out gofuse.OpenOut
-		if st := f.OpenDir(nil, &gofuse.OpenIn{InHeader: h}, &out); st != gofuse.OK || out.Fh == 0 {
-			t.Fatalf("submount OPENDIR = %v (fh=%d)", st, out.Fh)
-		}
-		t.Cleanup(func() { f.ReleaseDir(&gofuse.ReleaseIn{InHeader: h, Fh: out.Fh}) })
-		return out.Fh
-	}
-	read := func(fh uint64, want string) {
-		t.Helper()
-		buf := make([]byte, 4096)
-		st := f.ReadDir(nil, &gofuse.ReadIn{InHeader: h, Fh: fh}, gofuse.NewDirEntryList(buf, 0))
-		if names := parseDirentNames(buf); st != gofuse.OK || !slices.Equal(names, []string{".", "..", want}) {
-			t.Fatalf("submount READDIR = %v, %v; want %q", st, names, want)
-		}
-	}
-	old := open()
-	_ = open()
-	if stats.Load() != 1 {
-		t.Fatalf("submount classification issued %d HEADs before binding refresh", stats.Load())
-	}
-	name = "new"
-	// A preceding GETATTR can give the persistent root inode a server ID.
-	f.inodes.SetIdentityWithKind(gofuse.FUSE_ROOT_ID, "bound_dir", 2, true)
-	_, paths := f.prepareBindingRefresh("/")
-	f.refreshBindingCaches("/", paths)
-	if root, _ := f.inodes.GetEntry(gofuse.FUSE_ROOT_ID); root == nil || root.ResourceID != "" {
-		t.Fatalf("root kept the old binding identity: %+v", root)
-	}
-	read(open(), "new")
-	read(old, "old")
-	if stats.Load() != 2 {
-		t.Fatalf("submount binding refresh reused old root classification: HEADs=%d", stats.Load())
-	}
-}
-
 func TestPublishedDirOpenAcceptsRetryAfterUnverifiedEvent(t *testing.T) {
 	const dir = "/deps/go"
 	var f *FS
@@ -466,9 +408,9 @@ func TestPublishedDirOpenAcceptsRetryAfterUnverifiedEvent(t *testing.T) {
 		return fs.Result{Entries: []fs.Entry{{Name: name, Attr: fs.Attr{Kind: fs.KindFile}}}}, nil
 	})
 	f = newTestFS(t, newMemCore(), handler)
-	f.publishedReadClient = client.New("http://127.0.0.1:1", "")
+	f.tools = testToolMap(t, nil, "/deps/go", fixtureLayer)
 	f.rootTag = "/"
-	ino := f.inodes.LookupWithIdentity(dir, "bound_dir", 2, true, 0, time.Now())
+	ino := f.inodes.LookupWithIdentity(dir, "published_dir", 2, true, 0, time.Now())
 	h := gofuse.InHeader{NodeId: ino}
 	var opened gofuse.OpenOut
 	if st := f.OpenDir(nil, &gofuse.OpenIn{InHeader: h}, &opened); st != gofuse.OK || opened.Fh == 0 {
@@ -481,3 +423,26 @@ func TestPublishedDirOpenAcceptsRetryAfterUnverifiedEvent(t *testing.T) {
 		t.Fatalf("wrong snapshot after retry: status=%v, lists=%d, names=%v", st, lists, parseDirentNames(buf))
 	}
 }
+
+// Hand-built handler fixtures use the same explicit terminal as buildViewRuntime.
+// HEAD-specific tests suppress the combined lookup to exercise the stat path.
+func installPublishedTestRoute(t *testing.T, f *FS, c *client.Client, root string, combined bool) {
+	t.Helper()
+	f.rootTag = "/"
+	f.tools = testToolMap(t, c, root, fixtureLayer)
+	f.publishedOverlayRoutes = true
+	handlers := f.chain.Handlers()
+	route := fs.HandlerFunc(func(ctx context.Context, op *fs.Op, _ fs.Next) (fs.Result, error) {
+		if !combined {
+			op.LookupSnapshot = nil
+		}
+		return f.routePublishedTool(ctx, op, f.chain.Dispatch)
+	})
+	var err error
+	f.toolChain, err = fs.NewChain(append(handlers[:len(handlers)-1], route)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+const fixturePrefix = "/v1/published-layers/" + fixtureLayer + "/v1/fs"

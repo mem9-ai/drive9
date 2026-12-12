@@ -43,7 +43,7 @@ func TestPublishedDirectoryMemoUsesByteBudget(t *testing.T) {
 	for i := range rows {
 		name := "file" + strconv.Itoa(i)
 		rows[i] = client.FileInfo{
-			Name: name, ResourceID: "bound_" + name, Revision: 8,
+			Name: name, ResourceID: "published_" + name, Revision: 8,
 			Size: 1, Mode: 0o444, HasMode: true,
 		}
 	}
@@ -53,7 +53,7 @@ func TestPublishedDirectoryMemoUsesByteBudget(t *testing.T) {
 		ino := f.inodes.LookupWithIdentity(path, batchScopeIdentity(path), 2, true, 0, time.Now())
 		request := f.publishedDirectory(path, ino, f.viewGen.Load(), fs.Caller{})
 		raw := request.directory(client.PublishedSmallDir{
-			Binding:  client.LayerBinding{Path: batchScopeGo, ETag: "go-binding"},
+			LayerID:  fixtureLayer,
 			Complete: true, Entries: entries,
 		})
 		if memo, ok := request.publish(t.Context(), raw, raw.entries, nil); !ok || memo == nil {
@@ -94,7 +94,6 @@ func TestPublishedSmallBatchOnlyRoutesSelectedBinding(t *testing.T) {
 	rust := f.lookup(f.deps, "rust", gofuse.OK).NodeId
 	a := f.lookup(rust, "a.go", gofuse.OK)
 	f.expectOpenBytes(a.NodeId, "remote-rust")
-	f.localRust.Store(true)
 
 	again := f.lookup(rust, "a.go", gofuse.OK)
 	if again.NodeId != a.NodeId || again.EntryTimeout() != batchScopeAttrTTL || again.AttrTimeout() != batchScopeAttrTTL {
@@ -149,7 +148,8 @@ func TestPublishedSmallBatchNeverFetchesLocallyClaimedMissingFile(t *testing.T) 
 			if f.remoteA.Load() != before {
 				t.Fatal("a lookup with an authoritative overlay miss reached the server")
 			}
-			if stat, err := f.client.StatCtx(t.Context(), batchScopeA); err != nil || stat.ResourceID != batchScopeIdentity(batchScopeA) {
+			tool, rel, _ := f.fs.toolScope(batchScopeA)
+			if stat, err := tool.client.StatCtx(t.Context(), rel); err != nil || stat.ResourceID != batchScopeIdentity(batchScopeA) {
 				t.Fatalf("same-name remote a should still exist: %v, %v", stat, err)
 			}
 		})
@@ -264,7 +264,10 @@ type batchScopeFixture struct {
 }
 
 func batchScopeIdentity(path string) string {
-	return "bound_" + strings.ReplaceAll(path, "/", "_")
+	if strings.HasPrefix(path, batchScopeRust) {
+		return "workspace_" + path
+	}
+	return "published_" + strings.ReplaceAll(path, "/", "_")
 }
 
 func newBatchScopeFixture(t *testing.T) *batchScopeFixture {
@@ -288,6 +291,13 @@ func newBatchScopeFixture(t *testing.T) *batchScopeFixture {
 			return
 		}
 		path := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+		if rel, ok := strings.CutPrefix(r.URL.Path, fixturePrefix); ok {
+			w.Header().Set("X-Drive9-Published-Layer-ID", fixtureLayer)
+			path = batchScopeGo + strings.TrimSuffix(rel, "/")
+		} else if strings.HasPrefix(path, batchScopeGo) {
+			t.Errorf("unexpected B lookup for published name %q", path)
+		}
+
 		body, isFile := files[path]
 		writeJSON := func(data any) {
 			w.Header().Set("Content-Type", "application/json")
@@ -298,9 +308,6 @@ func newBatchScopeFixture(t *testing.T) *batchScopeFixture {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
 			writeJSON(map[string]string{"tenant_id": "consumer-C"})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/layer-bindings"+batchScopeGo:
-			w.Header().Set("ETag", `"go-binding"`)
-			writeJSON(client.LayerBinding{Path: batchScopeGo, LayerID: "layer_01arz3ndektsv4rrffq69g5fav"})
 		case r.Method == http.MethodHead && (path == "/deps" || path == batchScopeGo || path == batchScopeRust):
 			w.Header().Set("X-Dat9-IsDir", "true")
 			w.Header().Set("X-Dat9-Mode", "365") // 0555
@@ -321,8 +328,8 @@ func newBatchScopeFixture(t *testing.T) *batchScopeFixture {
 				{Name: "a.go", ResourceID: batchScopeIdentity(batchScopeA), Revision: revision, Mode: 0o444, HasMode: true, Size: int64(len(files[batchScopeA]))},
 				{Name: "b.go", ResourceID: batchScopeIdentity(batchScopeB), Revision: revision, Mode: 0o444, HasMode: true, Size: int64(len(files[batchScopeB]))},
 			}
-			writeJSON(map[string]any{"entries": entries})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/fs:batch-read-small":
+			writeJSON(map[string]any{"entry": client.FileInfo{Name: "go", IsDir: true, HasMode: true, Mode: 0o555, ResourceID: batchScopeIdentity(batchScopeGo)}, "entries": entries})
+		case r.Method == http.MethodPost && r.URL.Path == fixturePrefix+":batch-read-small":
 			var req struct {
 				Paths []string `json:"paths"`
 			}
@@ -331,8 +338,12 @@ func newBatchScopeFixture(t *testing.T) *batchScopeFixture {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			visible := make([]string, len(req.Paths))
+			for i, p := range req.Paths {
+				visible[i] = batchScopeGo + p
+			}
 			f.batchMu.Lock()
-			f.batches = append(f.batches, req.Paths)
+			f.batches = append(f.batches, visible)
 			f.batchMu.Unlock()
 			if f.failBatch.Swap(false) {
 				http.Error(w, "temporary batch failure", http.StatusServiceUnavailable)
@@ -340,7 +351,7 @@ func newBatchScopeFixture(t *testing.T) *batchScopeFixture {
 			}
 			results := make([]client.BatchReadSmallResult, 0, len(req.Paths))
 			for _, path := range req.Paths {
-				data := files[path]
+				data := files[batchScopeGo+path]
 				results = append(results, client.BatchReadSmallResult{Path: path, Status: http.StatusOK, Data: []byte(data), Size: int64(len(data)), Revision: revision})
 			}
 			writeJSON(map[string]any{"results": results})
@@ -354,13 +365,9 @@ func newBatchScopeFixture(t *testing.T) *batchScopeFixture {
 			w.Header().Set("X-Dat9-Revision", strconv.Itoa(revision))
 			w.Header().Set("ETag", strconv.Quote(identity))
 			if r.Method == http.MethodGet {
-				selected := "selected-" + identity
-				if token := r.Header.Get(contextHeader); token != "new" && token != selected {
-					t.Errorf("unexpected read context %q for %s", token, path)
-					w.WriteHeader(http.StatusPreconditionFailed)
-					return
+				if r.Header.Get(contextHeader) != "" {
+					t.Error("unexpected read context")
 				}
-				w.Header().Set(contextHeader, selected)
 			}
 			http.ServeContent(w, r, "", time.Time{}, strings.NewReader(body))
 		default:
@@ -403,9 +410,9 @@ func newBatchScopeFixture(t *testing.T) *batchScopeFixture {
 		t.Fatal(err)
 	}
 	base.Attach(f.fs.Ctx.DirCache.(core.NamespaceCache))
-	f.fs.rootTag, f.fs.publishedReadClient = "/", f.client
-	f.fs.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
-	f.fs.publishedBatch = &publishedSmallBatch{root: batchScopeGo, cache: readCache, overlay: true}
+	installPublishedTestRoute(t, f.fs, f.client, batchScopeGo, false)
+	f.fs.publishedOpens = &publishedOpenCache{now: time.Now}
+	f.fs.publishedBatch = &publishedSmallBatch{cache: readCache, overlay: true}
 	f.fs.viewLocalState = true
 	f.callbacks = &viewRequestFS{inner: f.fs}
 	f.deps = f.lookup(gofuse.FUSE_ROOT_ID, "deps", gofuse.OK).NodeId

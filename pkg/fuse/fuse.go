@@ -112,12 +112,11 @@ type Options struct {
 type FS struct {
 	layerFence           *layerMountBinding
 	gofuse.RawFileSystem // ENOSYS defaults for opcodes outside the fs vocabulary
-	publishedReadClient  *client.Client
+	tools                *atomic.Pointer[toolMounts]
 	publishedOpens       *publishedOpenCache
 	publishedBatch       *publishedSmallBatch
-	submountBinding      submountBindingMemo // guarded by viewMu
 
-	chain *fs.Chain
+	chain, toolChain *fs.Chain
 	// Ctx is the framework Context shared with every plugin. Its Inodes,
 	// Locks, and Notify members are implemented by this facade; Staging
 	// comes from Options; Events is owned here for anyone to emit into.
@@ -187,7 +186,6 @@ type FS struct {
 	epoch       *epochTable
 
 	localDirAttrs          bool
-	scopedToken            bool
 	publishedOverlayRoutes bool
 	exclusive              bool
 	// defaultPermissions mirrors the kernel mount option: when the kernel
@@ -1789,12 +1787,11 @@ func (f *FS) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string
 	var res fs.Result
 	var err error
 	var evidence pathAttrEvidence
-	var checkedBinding, retriedBinding bool
 	negTTL := f.negEntryTTL
 	deadline := time.Now().Add(namespaceViewQuietWait)
 	for attempt := 0; ; attempt++ {
 		op := fs.Op{Kind: fs.OpLookup, Path: child, Ino: header.NodeId, Kernel: header, Caller: fs.CallerFrom(*header)}
-		res, evidence, err = f.dispatchPathAttr(ctx, &op, cache != nil, &checkedBinding)
+		res, evidence, err = f.dispatchPathAttr(ctx, &op, cache != nil)
 		if lockView {
 			f.viewMu.Lock()
 		}
@@ -1818,13 +1815,12 @@ func (f *FS) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string
 		// A stale reply is retried regardless of its status: a delayed 404
 		// from the replaced view must not be cached as a negative entry
 		// while the new view has the file.
-		if (evidence.stale && retriedBinding) || attempt >= 120 || (attempt >= statViewRetries && time.Now().After(deadline)) {
+		if attempt >= 120 || (attempt >= statViewRetries && time.Now().After(deadline)) {
 			// The reply kept describing a replaced view: EAGAIN so the
 			// caller retries instead of caching pre-reset identity.
 			f.recordHandleOp(fs.OpLookup, start, nil, 0)
 			return gofuse.EAGAIN
 		}
-		retriedBinding = retriedBinding || (evidence.stale && checkedBinding)
 		time.Sleep(2 * time.Millisecond)
 	}
 	f.recordHandleOp(fs.OpLookup, start, err, 0)
@@ -1871,7 +1867,8 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	// v1: the root and directories answer from the inode entry — directory
 	// attrs come from mkdir time and never revalidate (some deployments
 	// reject HEAD on directories outright). Only files refresh remotely.
-	if f.localDirAttrs && !routed {
+	tool, _, toolAncestor := f.toolScope(path)
+	if f.localDirAttrs && !routed && tool.client == nil && !toolAncestor {
 		if entry, ok := f.inodes.GetEntry(input.NodeId); ok && (input.NodeId == 1 || entry.IsDir) {
 			f.fillAttr(entryToAttr(entry), input.NodeId, &out.Attr)
 			out.SetTimeout(f.attrTTL)
@@ -1894,12 +1891,11 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	defer cf()
 	var res fs.Result
 	var st gofuse.Status
-	var checkedBinding, retriedBinding bool
 	deadline := time.Now().Add(namespaceViewQuietWait)
 	for attempt := 0; ; attempt++ {
 		op := fs.Op{Kind: fs.OpGetAttr, Path: path, Ino: input.NodeId, Fh: input.Fh(), Kernel: input, Caller: fs.CallerFrom(input.InHeader)}
 		start := time.Now()
-		result, evidence, err := f.dispatchPathAttr(ctx, &op, cachePathAttrs, &checkedBinding)
+		result, evidence, err := f.dispatchPathAttr(ctx, &op, cachePathAttrs)
 		res, st = result, fs.StatusOf(err)
 		f.recordFuseOp(fs.OpGetAttr.String(), st, time.Since(start), 0)
 		if lockView {
@@ -1936,10 +1932,9 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 		}
 		// A stale reply is retried regardless of its status: a delayed 404
 		// from the replaced view must not hide the new view's file.
-		if (evidence.stale && retriedBinding) || attempt >= 120 || (attempt >= statViewRetries && time.Now().After(deadline)) {
+		if attempt >= 120 || (attempt >= statViewRetries && time.Now().After(deadline)) {
 			return gofuse.EAGAIN
 		}
-		retriedBinding = retriedBinding || (evidence.stale && checkedBinding)
 		time.Sleep(2 * time.Millisecond)
 	}
 	if st != gofuse.OK {
@@ -2127,19 +2122,19 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	caller := fs.CallerFrom(input.InHeader)
 	ctx, cf := fuseCtx(cancel)
 	defer cf()
+	if mutating && f.tools != nil {
+		tool, _, ancestor := f.toolScope(path)
+		if (tool.client != nil || ancestor && entry != nil && entry.ProjectedDir) && f.toolRemoteOwned(ctx, path, caller) {
+			return gofuse.Status(syscall.EROFS)
+		}
+	}
 	if mutating && f.publishedDirectoryCandidate(path, entry) {
 		if f.needsPublishedOverlayCheck(path) && client.IsPublishedResourceID(entry.ResourceID) {
 			if st := f.checkPublishedOverlayOpen(ctx, entry, caller, f.viewGen.Load()); st != gofuse.OK {
 				return st
 			}
 		}
-		bound, err := f.publishedDirectoryBinding(ctx, path, entry)
-		if err != nil {
-			return fs.StatusOf(err)
-		}
-		if bound {
-			return gofuse.Status(syscall.EROFS)
-		}
+		return gofuse.Status(syscall.EROFS)
 	}
 	// A path-level setattr (chmod/chown/truncate addressed by inode, no
 	// FATTR_FH) is a mutation of the name: without default_permissions the
@@ -2398,9 +2393,6 @@ func (f *FS) Mkdir(cancel <-chan struct{}, input *gofuse.MkdirIn, name string, o
 		dc.MarkSessionCreatedDir(child)
 	}
 	op := fs.Op{Kind: fs.OpMkdir, Path: child, Mode: input.Mode & 0o7777, Ino: input.NodeId, Kernel: input, Caller: fs.CallerFrom(input.InHeader)}
-	if f.exclusive {
-		op.GuardRemoteCreate = f.publishedCreateGuard(input.NodeId, parentDir(child))
-	}
 	if _, st := f.dispatch(ctx, &op); st != gofuse.OK {
 		if dc != nil {
 			dc.Invalidate(child)
@@ -2455,6 +2447,16 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 	}
 	if f.layerFenced() {
 		return gofuse.EIO
+	}
+	if f.tools != nil {
+		if tool, _, ancestor := f.toolScope(child); ancestor || tool.client != nil {
+			ctxTool, cancelTool := fuseCtx(cancel)
+			readOnly := f.toolRemoteOwned(ctxTool, child, fs.CallerFrom(*header))
+			cancelTool()
+			if readOnly {
+				return gofuse.Status(syscall.EROFS)
+			}
+		}
 	}
 	// Let existing transfers finish while a second open can still join the
 	// old name. Recheck the open set under the stripe before choosing how
@@ -2747,6 +2749,10 @@ func (f *FS) Rmdir(cancel <-chan struct{}, header *gofuse.InHeader, name string)
 }
 
 func (f *FS) Rename(cancel <-chan struct{}, input *gofuse.RenameIn, oldName string, newName string) gofuse.Status {
+	return f.rename(cancel, input, oldName, newName, "", "")
+}
+
+func (f *FS) rename(cancel <-chan struct{}, input *gofuse.RenameIn, oldName, newName, admittedFrom, admittedTo string) gofuse.Status {
 	// renameat2 flags are not implemented (v1): drive9 rename always
 	// replaces the target, so doing a plain rename for RENAME_NOREPLACE
 	// would silently clobber the destination and RENAME_EXCHANGE would
@@ -2767,6 +2773,10 @@ func (f *FS) Rename(cancel <-chan struct{}, input *gofuse.RenameIn, oldName stri
 	}
 	if newPath, st = canonicalizeNamespaceTarget(newPath, false); st != gofuse.OK {
 		return st
+	}
+	// A parent may itself have moved while we waited for CREATE.
+	if admittedFrom != "" && (oldPath != admittedFrom || newPath != admittedTo) {
+		return gofuse.EAGAIN
 	}
 	// v1: rename onto the same path is an immediate success — no remote
 	// round trip, no cache churn. Drop alternate Unicode dentries other than
@@ -3312,6 +3322,10 @@ func (f *FS) RemoveXAttr(cancel <-chan struct{}, header *gofuse.InHeader, attr s
 // ---------------------------------------------------------------------------
 
 func (f *FS) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name string, out *gofuse.CreateOut) gofuse.Status {
+	return f.create(cancel, input, name, out, "", nil)
+}
+
+func (f *FS) create(cancel <-chan struct{}, input *gofuse.CreateIn, name string, out *gofuse.CreateOut, admitted string, admission *viewAdmission) gofuse.Status {
 	child, st := f.childOf(input.NodeId, name)
 	if st != gofuse.OK {
 		return st
@@ -3324,14 +3338,21 @@ func (f *FS) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name string,
 	gate := f.openNameLock(child)
 	gate.RLock()
 	defer gate.RUnlock()
+	if admission != nil {
+		finish := admission.beginCreate(child)
+		if finish == nil {
+			return gofuse.EAGAIN
+		}
+		defer finish()
+		if current, ok := f.inodes.GetPath(input.NodeId); !ok || admitted != child || current != parentDir(child) {
+			return gofuse.EAGAIN
+		}
+	}
 	if err := f.flushDeferredUnlink(child); err != nil {
 		return fs.StatusOf(err)
 	}
 	start := time.Now()
 	op := fs.Op{Kind: fs.OpCreate, Path: child, Flags: input.Flags, Mode: input.Mode & 0o7777, HasMode: true, Ino: input.NodeId, Kernel: input, Caller: fs.CallerFrom(input.InHeader)}
-	if f.exclusive || input.Flags&uint32(syscall.O_EXCL) == 0 {
-		op.GuardRemoteCreate = f.publishedCreateGuard(input.NodeId, parentDir(child))
-	}
 	res, err := f.dispatchErr(ctx, &op)
 	f.recordHandleOp(fs.OpCreate, start, err, 0)
 	if err != nil {
@@ -3370,13 +3391,21 @@ func (f *FS) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name string,
 	return gofuse.OK
 }
 
-func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut) (status gofuse.Status) {
+func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut) gofuse.Status {
+	return f.open(cancel, input, out, "")
+}
+
+func (f *FS) open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut, admitted string) (status gofuse.Status) {
 	path, ok := f.inodes.GetPath(input.NodeId)
 	for ok {
 		gate := f.openNameLock(path)
 		gate.RLock()
 		if ino, exists := f.inodes.GetInode(path); exists && ino == input.NodeId {
 			defer gate.RUnlock()
+			// A rename or surviving alias can change the name while OPEN waits.
+			if admitted != "" && path != admitted {
+				return gofuse.EAGAIN
+			}
 			break
 		}
 		gate.RUnlock()
@@ -3498,13 +3527,23 @@ func (f *FS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 	}()
 	var res fs.Result
 	var err error
-	if f.publishedReadClient != nil && hasEntry && client.IsPublishedResourceID(entry.ResourceID) {
+	if f.tools != nil && hasEntry && client.IsPublishedResourceID(entry.ResourceID) {
 		res, err = f.openPublishedFile(ctx, path, entry, input.Flags, caller)
 	} else {
 		res, err = f.dispatchErr(ctx, &fs.Op{Kind: fs.OpCreate, Path: path, Flags: input.Flags, Ino: input.NodeId, Kernel: input, Caller: caller, OpenAttr: openAttr})
 	}
 	if err != nil {
 		return openInterruptStatus(cancel, input.Flags, fs.StatusOf(err))
+	}
+	if admitted != "" && checkedPublished == nil {
+		// A parent directory may have moved without taking this child's lock.
+		f.inodes.mu.RLock()
+		if f.inodes.byPath[path] != input.NodeId {
+			f.inodes.mu.RUnlock()
+			fs.ReleaseRejectedOpen(ctx, res.Handle)
+			return gofuse.Status(syscall.ESTALE)
+		}
+		defer f.inodes.mu.RUnlock()
 	}
 	if checkedPublished != nil {
 		f.viewMu.RLock()
@@ -4007,33 +4046,20 @@ func (f *FS) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.O
 		return gofuse.ENOENT
 	}
 	dh := &dirHandle{path: path, ino: input.NodeId, attr: fs.Attr{Kind: fs.KindDir, Mode: 0o755}}
-	if f.publishedReadClient != nil && (path != "/" || f.rootTag != "/") {
+	if f.tools != nil {
 		if entry, _ := f.inodes.GetEntry(input.NodeId); f.publishedDirectoryCandidate(path, entry) {
-			startGen := f.viewGen.Load()
 			startEpoch := f.epoch.Epoch(path)
 			ctx, cf := fuseCtx(cancel)
 			defer cf()
-			pinned, err := f.publishedDirectoryBinding(ctx, path, entry)
-			if err != nil {
-				return fs.StatusOf(err)
+			dh.pinnedAtOpen = true
+			op := fs.Op{Kind: fs.OpList, Path: path, Ino: input.NodeId, Kernel: input, Caller: fs.CallerFrom(input.InHeader)}
+			if st := f.loadDirEntries(ctx, dh, op); st != gofuse.OK {
+				return st
 			}
-			dh.pinnedAtOpen = pinned
-			if dh.pinnedAtOpen {
-				op := fs.Op{Kind: fs.OpList, Path: path, Ino: input.NodeId, Kernel: input, Caller: fs.CallerFrom(input.InHeader)}
-				if st := f.loadDirEntries(ctx, dh, op); st != gofuse.OK {
-					return st
-				}
-				// Register the snapshot against the generation that actually supplied it.
-				f.viewMu.RLock()
-				defer f.viewMu.RUnlock()
-				// A retry after an unrelated event gap can supply a current
-				// snapshot. A binding refresh can still be waiting for this
-				// request to drain, so don't accept an ordinary fallback there.
-				refreshCrossed := f.publishedOpens != nil && f.publishedOpens.blocked && dh.snapshotGen != startGen
-				if ino, ok := f.inodes.GetInode(path); !ok || ino != input.NodeId || refreshCrossed ||
-					f.viewGen.Load() != dh.snapshotGen || f.epoch.Epoch(path) != startEpoch {
-					return gofuse.EAGAIN
-				}
+			f.viewMu.RLock()
+			defer f.viewMu.RUnlock()
+			if ino, ok := f.inodes.GetInode(path); !ok || ino != input.NodeId || f.viewGen.Load() != dh.snapshotGen || f.epoch.Epoch(path) != startEpoch {
+				return gofuse.EAGAIN
 			}
 		}
 	}
@@ -4055,7 +4081,12 @@ func (f *FS) loadDirEntries(ctx context.Context, dh *dirHandle, op fs.Op) gofuse
 	// ".." are synthesized at emit time with their fixed offsets, so index
 	// math and the v1 offset scheme (dots at 1/2, entry i at i+3) stay
 	// aligned.
-	if !dh.pinnedAtOpen && f.Ctx.DirCache != nil {
+	_, _, toolAncestor := f.toolScope(op.Path)
+	if toolAncestor {
+		// This directory handle belongs to the facade. A projected parent
+		// needs Localize's path-based merge even when B owns the parent.
+		op.Fh = 0
+	} else if !dh.pinnedAtOpen && f.Ctx.DirCache != nil {
 		if cached, ok := f.Ctx.DirCache.Get(op.Path); ok {
 			entries := make([]fs.Entry, 0, len(cached))
 			for _, ci := range cached {
@@ -4724,7 +4755,36 @@ func (f *FS) dispatchErr(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	if f.layerFenced() && op.MutatesFile() {
 		return fs.Result{}, ErrLayerLeaseSelfFenced
 	}
-	result, err := f.chain.Dispatch(ctx, op)
+	chain := f.chain
+	if f.toolChain != nil {
+		source, _, ancestor := f.toolScope(op.Path)
+		target, _, targetAncestor := f.toolScope(op.Path2)
+		switch op.Kind {
+		case fs.OpGetXattr, fs.OpListXattr, fs.OpSetXattr, fs.OpRemoveXattr:
+			if source.client != nil || ancestor && f.projectedToolAncestor(op.Ino) {
+				overlay, err := f.toolOverlayLookup(ctx, op.Path, op.Caller)
+				if err != nil {
+					return fs.Result{}, err
+				}
+				if !overlay.OverlayClaimed {
+					switch op.Kind {
+					case fs.OpGetXattr:
+						return fs.Result{}, fs.StatusErrorOf(gofuse.ENOATTR)
+					case fs.OpListXattr:
+						return fs.Result{}, nil
+					default:
+						return fs.Result{}, syscall.EROFS
+					}
+				}
+			}
+		default:
+			if source.client != nil && op.Kind != fs.OpCopyFileRange || target.client != nil || (ancestor || targetAncestor) &&
+				(op.Kind == fs.OpUnlink || op.Kind == fs.OpRmdir || op.Kind == fs.OpRename || op.Kind == fs.OpLink) {
+				chain = f.toolChain
+			}
+		}
+	}
+	result, err := chain.Dispatch(ctx, op)
 	if err == nil && f.layerFenced() && op.MutatesFile() {
 		fs.ReleaseRejectedOpen(ctx, result.Handle)
 		return fs.Result{}, ErrLayerLeaseSelfFenced

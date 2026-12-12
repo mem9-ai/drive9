@@ -19,22 +19,16 @@ import (
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 	"github.com/mem9-ai/drive9/pkg/mountpath"
 	"github.com/mem9-ai/drive9/pkg/pathutil"
-	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
 
-const (
-	stagingPublishedSmallBindingEnv = "DRIVE9_FUSE_STAGING_PUBLISHED_SMALL_BINDING"
-	publishedDirectoryMemoBudget    = 8 << 20
-)
+const publishedDirectoryMemoBudget = 8 << 20
 
 type publishedSmallBatch struct {
-	root       string
-	coldLookup bool // disabled after the server returns a legacy LIST
-	cache      *cache.Cache
-	overlay    bool
-	slots      chan struct{}
-	flight     singleflight.Group
-	dirs       map[string]*publishedDir
+	cache   *cache.Cache
+	overlay bool
+	slots   chan struct{}
+	flight  singleflight.Group
+	dirs    map[string]*publishedDir
 
 	headMisses publishedHeadMisses
 	planBytes  int64 // bounded handle-local plan storage, protected by FS.viewMu
@@ -44,7 +38,7 @@ type publishedDir struct {
 	gen      uint64
 	epoch    uint64
 	cost     int
-	binding  client.LayerBinding
+	layerID  string
 	complete bool
 	entries  []fs.Entry
 	regular  map[string]bool
@@ -59,6 +53,8 @@ type publishedChunk struct {
 }
 
 type publishedDirRequest struct {
+	reader         *client.Client
+	remote         string
 	fs             *FS
 	path           string
 	ino            uint64
@@ -71,22 +67,23 @@ type publishedDirRequest struct {
 }
 
 func (f *FS) publishedBatchPath(path string) bool {
-	b := f.publishedBatch
-	return b != nil && f.publishedOpens != nil && viewprotocol.PathWithinBaseRoot(b.root, mountpath.ToRemote(f.rootTag, path))
+	tool, _, _ := f.toolScope(path)
+	return f.publishedBatch != nil && tool.client != nil
 }
 
 func (f *FS) publishedDirectory(path string, ino, gen uint64, caller fs.Caller) *publishedDirRequest {
 	if _, ok := f.Ctx.DirCache.(*dircache.DirCache); !ok || !f.publishedBatchPath(path) {
 		return nil
 	}
-	return &publishedDirRequest{fs: f, path: path, ino: ino, gen: gen, epoch: f.epoch.Epoch(path), caller: caller}
+	tool, remote, _ := f.toolScope(path)
+	return &publishedDirRequest{fs: f, path: path, reader: tool.client, remote: remote, ino: ino, gen: gen, epoch: f.epoch.Epoch(path), caller: caller}
 }
 
 func (r *publishedDirRequest) load(ctx context.Context) []fs.Entry {
 	f, path, gen := r.fs, r.path, r.gen
 	b := f.publishedBatch
 	f.viewMu.Lock()
-	if gen != f.viewGen.Load() || !f.publishedOpens.available() {
+	if gen != f.viewGen.Load() {
 		f.viewMu.Unlock()
 		return nil
 	}
@@ -103,7 +100,7 @@ func (r *publishedDirRequest) load(ctx context.Context) []fs.Entry {
 			(raw.identity.ino != 0 && raw.identity != f.lookupIdentity(path)) {
 			r.raw = nil
 		} else if !raw.complete {
-			if raw.first != nil && raw.identity.ino == r.ino && b.headMisses.bindingAt(gen) == raw.binding {
+			if raw.first != nil && raw.identity.ino == r.ino {
 				first, identity = raw.first, raw.identity
 			}
 			r.raw = nil
@@ -112,11 +109,11 @@ func (r *publishedDirRequest) load(ctx context.Context) []fs.Entry {
 	f.viewMu.Unlock()
 
 	if r.raw == nil {
-		value := b.fetch(ctx, 25*time.Second, fmt.Sprintf("dir:%d:%d:%s", gen, r.epoch, path), func(ctx context.Context) (any, error) {
+		value := b.fetch(ctx, 25*time.Second, fmt.Sprintf("dir:%p:%d:%d:%s", r.reader, gen, r.epoch, path), func(ctx context.Context) (any, error) {
 			var checkpoint *publishedDir
 			var snapshot client.PublishedSmallDir
 			var err error
-			remote := mountpath.ToRemote(f.rootTag, path)
+			reader, remote := r.reader, r.remote
 			onPrefix := func(prefix client.PublishedSmallDir) {
 				if d := r.directory(prefix); d != nil {
 					d.identity = identity
@@ -124,17 +121,17 @@ func (r *publishedDirRequest) load(ctx context.Context) []fs.Entry {
 				}
 			}
 			if first != nil {
-				snapshot, err = f.publishedReadClient.CompletePublishedLookup(ctx, remote, *first, onPrefix)
+				snapshot, err = reader.CompletePublishedLookup(ctx, remote, *first, onPrefix)
 			} else {
-				snapshot, err = f.publishedReadClient.ListPublishedSmallDir(ctx, b.root, remote, onPrefix)
+				snapshot, err = reader.ListPublishedSmallDir(ctx, remote, onPrefix)
 			}
 			if err != nil {
-				changed := errors.Is(err, client.ErrPublishedBindingChanged)
+				changed := errors.Is(err, client.ErrPublishedViewChanged)
 				if checkpoint != nil || changed {
 					f.viewMu.Lock()
-					if f.viewGen.Load() == gen && f.epoch.Epoch(path) == r.epoch &&
+					if current, _, _ := f.toolScope(path); current.client == r.reader && f.viewGen.Load() == gen && f.epoch.Epoch(path) == r.epoch &&
 						(changed || b.dirs[path] == checkpoint) {
-						f.invalidatePublishedBatchLocked()
+						f.invalidatePublishedBatchLocked(path)
 					}
 					f.viewMu.Unlock()
 				}
@@ -165,7 +162,7 @@ func (r *publishedDirRequest) load(ctx context.Context) []fs.Entry {
 
 func (r *publishedDirRequest) directory(snapshot client.PublishedSmallDir) *publishedDir {
 	d := &publishedDir{
-		gen: r.gen, epoch: r.epoch, binding: snapshot.Binding, complete: snapshot.Complete,
+		gen: r.gen, epoch: r.epoch, layerID: snapshot.LayerID, complete: snapshot.Complete,
 		cost:    512 + len(r.path), // Directory bookkeeping also costs memory for an empty listing.
 		entries: make([]fs.Entry, 0, len(snapshot.Entries)),
 		regular: make(map[string]bool, len(snapshot.Entries)),
@@ -245,15 +242,16 @@ func (r *publishedDirRequest) publish(ctx context.Context, raw *publishedDir, vi
 	f.viewMu.Lock()
 	defer f.viewMu.Unlock()
 	live, ok := f.inodes.GetInode(path)
-	if ctx.Err() != nil || raw.gen != r.gen || raw.epoch != r.epoch || r.gen != f.viewGen.Load() ||
-		r.epoch != f.epoch.Epoch(path) || !ok || live != r.ino || !f.publishedOpens.available() ||
+	tool, _, _ := f.toolScope(path)
+	if tool.client != r.reader || ctx.Err() != nil || raw.gen != r.gen || raw.epoch != r.epoch || r.gen != f.viewGen.Load() ||
+		r.epoch != f.epoch.Epoch(path) || !ok || live != r.ino ||
 		(raw.identity.ino != 0 && f.lookupIdentity(path) != raw.identity) {
 		return nil, false
 	}
 	d := b.dirs[path]
 	current := d != nil && d.gen == r.gen && d.epoch == r.epoch
-	if !b.headMisses.confirm(raw.binding, r.gen) || (current && d.binding != raw.binding) {
-		f.invalidatePublishedBatchLocked()
+	if current && d.layerID != raw.layerID {
+		f.invalidatePublishedBatchLocked(path)
 		return nil, false
 	}
 	if current && d.complete && !raw.complete {
@@ -340,8 +338,9 @@ func (f *FS) fetchPublishedSmallOpen(ctx context.Context, path string, entry *In
 	b := f.publishedBatch
 	f.viewMu.Lock()
 	dir, name := parentDir(path), pathutil.BaseName(path)
+	tool, relative, _ := f.toolScope(dir)
 	d := b.dirs[dir]
-	if f.viewGen.Load() != gen || d == nil || d.gen != gen || d.epoch != f.epoch.Epoch(dir) || !f.publishedOpens.available() {
+	if tool.client == nil || f.viewGen.Load() != gen || d == nil || d.layerID != tool.layer || d.gen != gen || d.epoch != f.epoch.Epoch(dir) {
 		f.viewMu.Unlock()
 		return
 	}
@@ -378,16 +377,16 @@ func (f *FS) fetchPublishedSmallOpen(ctx context.Context, path string, entry *In
 			return nil, nil
 		}
 		_, maxFile, maxBytes := b.cache.PublishedSmallLimits()
-		rows, err := f.publishedReadClient.ReadPublishedSmallBatch(ctx, d.binding, mountpath.ToRemote(f.rootTag, dir), candidates, maxFile, maxBytes)
+		rows, err := tool.client.ReadPublishedSmallBatch(ctx, d.layerID, relative, candidates, maxFile, maxBytes)
 		f.viewMu.Lock()
 		defer f.viewMu.Unlock()
 		live := b.dirs[dir]
-		if f.viewGen.Load() != gen || d.epoch != f.epoch.Epoch(dir) || live == nil ||
-			live.binding != d.binding || !f.publishedOpens.available() {
+		if f.viewGen.Load() != gen || d.epoch != f.epoch.Epoch(dir) || live != d ||
+			live.layerID != d.layerID {
 			return nil, nil
 		}
-		if errors.Is(err, client.ErrPublishedBindingChanged) {
-			f.invalidatePublishedBatchLocked()
+		if errors.Is(err, client.ErrPublishedViewChanged) {
+			f.invalidatePublishedBatchLocked(dir)
 		}
 		if err != nil {
 			return nil, err
@@ -401,19 +400,11 @@ func (f *FS) fetchPublishedSmallOpen(ctx context.Context, path string, entry *In
 	})
 }
 
-// A confirmed changed binding invalidates sibling directory proofs as well.
-func (f *FS) invalidatePublishedBatchLocked() {
-	b := f.publishedBatch
-	clear(b.dirs)
-	b.headMisses = publishedHeadMisses{}
-	clear(f.publishedOpens.entries)
-	f.viewGen.Add(1)
-	root, ok := mountpath.ToLocal(f.rootTag, b.root)
-	if !ok {
-		root = "/"
-	}
-	f.Ctx.DirCache.InvalidatePrefix(root)
-	f.Ctx.DirCache.Invalidate(parentDir(root))
+// A failed continuation must not leave its checkpoint authoritative.
+func (f *FS) invalidatePublishedBatchLocked(path string) {
+	delete(f.publishedBatch.dirs, path)
+	f.epoch.NextEpoch(path)
+	f.Ctx.DirCache.Invalidate(path)
 }
 
 // The leading local path lets the existing cache prefix invalidation evict
@@ -429,7 +420,7 @@ func (f *FS) openPublishedSmallLocked(path string, inode *InodeEntry, gen uint64
 	}
 	key := f.publishedSmallCacheKey(path, inode.ResourceID, gen)
 	data, ok := f.publishedBatch.cache.ReadPublishedCached(key, inode.Revision)
-	if !ok || int64(len(data)) != inode.Size || !f.publishedOpens.available() ||
+	if !ok || int64(len(data)) != inode.Size ||
 		f.budget.Charge(membudget.ClassReadCache, inode.Size) != nil {
 		return nil
 	}

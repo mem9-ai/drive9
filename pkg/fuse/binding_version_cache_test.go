@@ -27,25 +27,22 @@ import (
 
 func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 	const (
-		binding       = "/deps/go"
-		dir           = binding + "/src/runtime"
-		bindURL       = "/v1/layer-bindings" + binding
-		listURL       = "/v1/fs" + dir
-		batchURL      = "/v1/fs:batch-read-small"
-		credential    = "consumer-key"
-		layer         = "layer_01arz3ndektsv4rrffq69g5fav"
-		fileCount     = 781
-		pageSize      = 128
-		batchSize     = 32
-		blockSize     = 256 << 10
-		tailSize      = 24 << 10
-		checkpoint    = 4
-		large         = fileCount - 1
-		missing       = "missing.go"
-		revision      = 5
-		contextHeader = "X-Drive9-Read-Context"
-		readContext   = "selected-runtime-version"
-		oldTTL        = 10 * time.Second
+		binding    = "/deps/go"
+		dir        = binding + "/src/runtime"
+		listURL    = fixturePrefix + "/src/runtime"
+		batchURL   = fixturePrefix + ":batch-read-small"
+		credential = "consumer-key"
+		layer      = "layer_01arz3ndektsv4rrffq69g5fav"
+		fileCount  = 781
+		pageSize   = 128
+		batchSize  = 32
+		blockSize  = 256 << 10
+		tailSize   = 24 << 10
+		checkpoint = 4
+		large      = fileCount - 1
+		missing    = "missing.go"
+		revision   = 5
+		oldTTL     = 10 * time.Second
 	)
 	rows := make([]client.FileInfo, fileCount)
 	paths := make([]string, fileCount)
@@ -58,12 +55,12 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 		}
 		rows[i] = client.FileInfo{
 			Name: name, Size: int64(len(data)), Mode: 0o444, HasMode: true, Mtime: 123,
-			ResourceID: fmt.Sprintf("bound_%064x", i+1), Revision: revision, Nlink: 1,
+			ResourceID: fmt.Sprintf("published_%064x", i+1), Revision: revision, Nlink: 1,
 		}
-		paths[i], payloads[i] = dir+"/"+name, data
+		paths[i], payloads[i] = "/src/runtime/"+name, data
 	}
 	type wireRequest struct {
-		method, path, token, byteRange string
+		method, path, validator, byteRange string
 	}
 	var mu sync.Mutex
 	var wire []wireRequest
@@ -72,11 +69,11 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 	noteLaterPage := sync.OnceFunc(func() { close(laterPage) })
 	continueWalk := sync.OnceFunc(func() { close(releaseLaterPage) })
 	defer continueWalk()
-	ancestors := []string{"/deps", binding, binding + "/src", dir}
-	largeURL := "/v1/fs" + paths[large]
+	dirEntry := client.FileInfo{Name: "runtime", IsDir: true, HasMode: true, Mode: 0o555, ResourceID: "published_runtime"}
+	largeURL := fixturePrefix + paths[large]
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		wire = append(wire, wireRequest{r.Method, r.URL.Path, r.Header.Get(contextHeader), r.Header.Get("Range")})
+		wire = append(wire, wireRequest{r.Method, r.URL.Path, r.Header.Get("If-Match"), r.Header.Get("Range")})
 		mu.Unlock()
 		if r.Header.Get("Authorization") != "Bearer "+credential {
 			t.Errorf("wrong consumer credential for %s %s", r.Method, r.URL)
@@ -89,22 +86,20 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 				t.Errorf("encode %s: %v", r.URL, err)
 			}
 		}
-		p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+		if r.Header.Get("X-Drive9-Read-Context") != "" {
+			t.Error("unexpected read token")
+		}
+		if strings.HasPrefix(r.URL.Path, fixturePrefix) {
+			w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
-			writeJSON(map[string]any{"tenant_id": "consumer-C", "inline_threshold": 50_000})
-		case r.Method == http.MethodHead && slices.Contains(ancestors, p):
+			writeJSON(map[string]any{"tenant_id": "consumer-C", "inline_threshold": 50000})
+		case r.Method == http.MethodHead && r.URL.Path == "/v1/fs/deps":
 			w.Header().Set("X-Dat9-IsDir", "true")
 			w.Header().Set("X-Dat9-Mode", "365")
-			if p != "/deps" {
-				w.Header().Set("X-Dat9-Resource-ID", fmt.Sprintf("bound_%064x", fileCount+slices.Index(ancestors, p)))
-			}
-		case r.Method == http.MethodGet && r.URL.Path == bindURL:
-			if r.Header.Get("Cache-Control") != "no-cache" {
-				t.Error("binding confirmation did not request fresh data")
-			}
-			w.Header().Set("ETag", strconv.Quote("runtime-version-etag"))
-			writeJSON(client.LayerBinding{Path: binding, LayerID: layer})
+		case r.Method == http.MethodGet && (r.URL.Path == fixturePrefix+"/" || r.URL.Path == fixturePrefix+"/src"):
+			writeJSON(map[string]any{"entry": client.FileInfo{Name: "dir", IsDir: true, HasMode: true, Mode: 0o555, ResourceID: "published_" + r.URL.Path}, "entries": []client.FileInfo{}})
 		case r.Method == http.MethodGet && r.URL.Path == listURL:
 			query := r.URL.Query()
 			page := 0
@@ -135,7 +130,7 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 				}
 			}
 			end := min(fileCount, (page+1)*pageSize)
-			result := map[string]any{"entries": rows[page*pageSize : end]}
+			result := map[string]any{"entry": dirEntry, "entries": rows[page*pageSize : end]}
 			if end < fileCount {
 				result["next"] = fmt.Sprintf("opaque-runtime:%d", page+1)
 			}
@@ -175,18 +170,12 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 			w.Header().Set("X-Dat9-Resource-ID", id)
 			w.Header().Set("X-Dat9-Revision", strconv.Itoa(revision))
 			w.Header().Set("ETag", tag)
-			w.Header().Set(contextHeader, readContext)
-			switch token := r.Header.Get(contextHeader); token {
-			case "new":
+			if r.Header.Get("If-Match") == "" {
 				if got := r.Header.Get("Range"); got != fmt.Sprintf("bytes=0-%d", blockSize-1) {
-					t.Errorf("large file selection range = %q", got)
+					t.Errorf("initial range %s", got)
 				}
-			case readContext:
-				if got := r.Header.Get("If-Match"); got != tag {
-					t.Errorf("large file pinned read If-Match = %q, want %q", got, tag)
-				}
-			default:
-				t.Errorf("unexpected large file context %q", token)
+			} else if r.Header.Get("If-Match") != tag {
+				t.Errorf("wrong If-Match")
 			}
 			http.ServeContent(w, r, rows[large].Name, time.Time{}, strings.NewReader(payloads[large]))
 		default:
@@ -195,12 +184,11 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 		}
 	}))
 	t.Cleanup(server.Close)
-	t.Setenv(stagingPublishedSmallBindingEnv, binding)
 	localRoot := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(localRoot, "overlay", strings.TrimPrefix(dir, "/"), ".venv"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	rt, err := buildViewRuntime(MountConfig{
+	rt, err := buildViewRuntime(MountConfig{publishedTools: testToolMap(t, client.New(server.URL, credential), binding, layer),
 		credentialScope: publishedScopeOwner,
 		MountPoint:      t.TempDir(), CacheDir: t.TempDir(), LocalRoot: localRoot, Server: server.URL,
 		Profile: "coding-agent", Extensions: []string{"core", "cache", "localize"}, SyncMode: "strict",
@@ -225,8 +213,6 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 	if f.publishedBatch == nil || !f.publishedBatch.overlay {
 		t.Fatal("coding-agent runtime has no published overlay cache")
 	}
-	f.publishedBatch.coldLookup = false // Exercise the legacy paginated LIST path.
-	f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
 	callbacks := &viewRequestFS{inner: f}
 	header := func(ino uint64) gofuse.InHeader {
 		return gofuse.InHeader{NodeId: ino, Caller: gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}}
@@ -237,6 +223,7 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 		st := callbacks.Lookup(nil, &h, name, &out)
 		return out, st
 	}
+	started := time.Now()
 	ino := uint64(gofuse.FUSE_ROOT_ID)
 	for _, name := range []string{"deps", "go", "src", "runtime"} {
 		entry, st := lookup(ino, name)
@@ -316,7 +303,6 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 		return slices.Clone(wire), slices.Clone(batchPaths)
 	}
 
-	started := time.Now()
 	dirDone := make(chan dirResult, 1)
 	go func() { dirDone <- openDir() }()
 	select {
@@ -327,14 +313,14 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 		t.Fatal("published walk did not reach page five")
 	}
 	requests, _ := snapshot()
-	bindingGets := 0
-	for _, request := range requests {
-		if request.method == http.MethodGet && request.path == bindURL {
-			bindingGets++
+	pages := 0
+	for _, r := range requests {
+		if r.path == listURL {
+			pages++
 		}
 	}
-	if bindingGets != 2 {
-		t.Fatalf("binding confirmations before page five = %d, want the initial read and checkpoint", bindingGets)
+	if pages != 5 {
+		t.Fatalf("requests before page five: %+v", requests)
 	}
 	frontDone := make(chan error, 1)
 	go func() { frontDone <- read(0) }()
@@ -391,11 +377,11 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 	largeRequests := slices.DeleteFunc(slices.Clone(requests), func(request wireRequest) bool {
 		return request.path != largeURL
 	})
-	wantLarge := []wireRequest{{http.MethodGet, largeURL, "new", fmt.Sprintf("bytes=0-%d", blockSize-1)}}
+	wantLarge := []wireRequest{{http.MethodGet, largeURL, "", fmt.Sprintf("bytes=0-%d", blockSize-1)}}
 	for start := int64(blockSize); start < rows[large].Size; start += blockSize {
 		end := min(start+blockSize, rows[large].Size) - 1
 		wantLarge = append(wantLarge, wireRequest{
-			http.MethodGet, largeURL, readContext, fmt.Sprintf("bytes=%d-%d", start, end),
+			http.MethodGet, largeURL, strconv.Quote(rows[large].ResourceID), fmt.Sprintf("bytes=%d-%d", start, end),
 		})
 	}
 	if !slices.Equal(largeRequests, wantLarge) {
@@ -431,10 +417,10 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 	}
 	want := slices.Clone(requests)
 	for i := 2; i < wantBatches; i++ {
-		want = append(want, wireRequest{method: http.MethodPost, path: batchURL}, wireRequest{method: http.MethodGet, path: bindURL})
+		want = append(want, wireRequest{method: http.MethodPost, path: batchURL})
 	}
 	if !slices.Equal(got, want) {
-		t.Fatalf("full read used %d requests, want %d with only POST and binding GET after the old TTL", len(got), len(want))
+		t.Fatalf("full read used %d requests, want %d with only POST after the old TTL", len(got), len(want))
 	}
 	for i := range fileCount {
 		readOK(i)

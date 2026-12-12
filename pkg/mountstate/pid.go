@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,30 +79,6 @@ func controlSocketPathForCanonical(canonical string) string {
 	uid := currentUID()
 	sum := sha256.Sum256([]byte(uid + "\x00" + canonical))
 	return filepath.Join(controlSocketDir(uid), "drive9-mount-"+hex.EncodeToString(sum[:8])+".sock")
-}
-
-// ListControlSockets discovers sockets in the current user's private mount state directory.
-func ListControlSockets() ([]string, error) {
-	dir := stateDir()
-	err := checkControlSocketDir(dir)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	var sockets []string
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.Type()&os.ModeSocket != 0 && strings.HasPrefix(name, "drive9-mount-") && strings.HasSuffix(name, ".sock") {
-			sockets = append(sockets, filepath.Join(dir, name))
-		}
-	}
-	return sockets, nil
 }
 
 // CheckRegisteredControlSocket validates a socket from a mount process record.
@@ -481,69 +456,6 @@ func ReadPID(mountPoint string) (int, string, error) {
 		return 0, path, err
 	}
 	return state.PID, path, nil
-}
-
-// LiveMountProcess is a trusted registration with its observed worker identity.
-type LiveMountProcess struct {
-	ProcessState
-	WorkerProcessID int
-	WorkerStarted   uint64
-	BindingEndpoint string
-}
-
-// WorkerStillLive checks the PID incarnation observed when the registration was read.
-func (s LiveMountProcess) WorkerStillLive() bool {
-	now, ok := liveMountProcessStart(s.WorkerProcessID)
-	return ok && now == s.WorkerStarted
-}
-
-func liveMountProcessStart(pid int) (uint64, bool) {
-	started, err := ProcessCreationTime(pid)
-	// A successful /proc read can yield a zero start tick on Linux.
-	return started, err == nil && (started != 0 || runtime.GOOS == "linux")
-}
-
-// ListLiveMountProcessStates returns trusted registrations with a live worker.
-func ListLiveMountProcessStates() ([]LiveMountProcess, error) {
-	dir := os.TempDir()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	var states []LiveMountProcess
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasPrefix(name, "drive9-mount-") || !strings.HasSuffix(name, ".pid") {
-			continue
-		}
-		path := filepath.Join(dir, name)
-		data, err := readTrustedFile(path)
-		if err != nil {
-			continue
-		}
-		state, _, err := parseProcessState(data, path)
-		if err != nil || !filepath.IsAbs(state.MountPoint) {
-			continue
-		}
-		creation, ok := liveMountProcessStart(state.PID)
-		if !ok || (state.CreationTime != 0 && state.CreationTime != creation) {
-			continue
-		}
-		live := LiveMountProcess{ProcessState: state, WorkerProcessID: state.PID, WorkerStarted: creation}
-		if state.Role == RoleSupervisor {
-			if state.WorkerPID <= 0 {
-				continue
-			}
-			worker, ok := liveMountProcessStart(state.WorkerPID)
-			if !ok {
-				continue
-			}
-			live.WorkerProcessID = state.WorkerPID
-			live.WorkerStarted = worker
-		}
-		states = append(states, live)
-	}
-	return states, nil
 }
 
 func ReadProcessState(mountPoint string) (ProcessState, string, error) {

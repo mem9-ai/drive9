@@ -50,38 +50,38 @@ func TestPublishedNegativeCacheTransitions(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := phase.Load()
 		var response any
+		layer := layer1
+		if p == secondL2 {
+			layer = layer2
+		}
+		root := "/v1/published-layers/" + layer + "/v1/fs"
+		dirURL, targetURL := root+"/", root+"/tool"
+		if p == unbound {
+			dirURL, targetURL = "/v1/fs"+binding, "/v1/fs"+target
+		} else {
+			w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+		}
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
+		case r.URL.Path == "/v1/status":
 			response = map[string]string{"tenant_id": tenant}
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/layer-bindings"+binding:
-			if p == unbound {
-				http.NotFound(w, r)
-				return
-			}
-			layer := layer1
-			if p == secondL2 {
-				layer = layer2
-			}
-			w.Header().Set("ETag", strconv.Quote(strconv.Itoa(int(p))))
-			response = client.LayerBinding{Path: binding, LayerID: layer}
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/fs"+binding && r.URL.Query().Get("list") == "1":
+		case r.Method == http.MethodGet && r.URL.Path == dirURL && r.URL.Query().Get("list") == "1":
 			lists.Add(1)
 			if p != firstL1 && p != reboundL1 {
 				t.Errorf("unexpected LIST in binding phase %d", p)
 			}
-			response = map[string]any{"entries": []client.FileInfo{}}
-		case r.Method == http.MethodHead && r.URL.Path == "/v1/fs"+binding:
+			response = map[string]any{"entry": client.FileInfo{Name: "go", IsDir: true, HasMode: true, Mode: 0o555, ResourceID: "published_dir_" + strconv.Itoa(int(p))}, "entries": []client.FileInfo{}}
+		case r.Method == http.MethodHead && r.URL.Path == dirURL:
 			w.Header().Set("X-Dat9-IsDir", "true")
 			w.Header().Set("X-Dat9-Mode", "365") // 0555
 			if p != unbound {
-				w.Header().Set("X-Dat9-Resource-ID", "bound_dir_"+strconv.Itoa(int(p)))
+				w.Header().Set("X-Dat9-Resource-ID", "published_dir_"+strconv.Itoa(int(p)))
 			}
 			return
-		case r.Method == http.MethodHead && r.URL.Path == "/v1/fs"+target:
+		case r.Method == http.MethodHead && r.URL.Path == targetURL:
 			heads.Add(1)
 			switch p {
 			case secondL2:
-				w.Header().Set("X-Dat9-Resource-ID", "bound_tool_l2")
+				w.Header().Set("X-Dat9-Resource-ID", "published_tool_l2")
 				w.Header().Set("X-Dat9-Mode", "292") // 0444
 				http.ServeContent(w, r, name, time.Time{}, strings.NewReader("L2"))
 			case unbound:
@@ -143,22 +143,21 @@ func TestPublishedNegativeCacheTransitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	base.Attach(f.Ctx.DirCache.(core.NamespaceCache))
-	f.rootTag, f.publishedReadClient = "/", cl
-	f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
-	f.publishedBatch = &publishedSmallBatch{root: binding, cache: readCache, overlay: true}
+	installPublishedTestRoute(t, f, cl, binding, false)
+	f.publishedOpens = &publishedOpenCache{now: time.Now}
+	f.publishedBatch = &publishedSmallBatch{cache: readCache, overlay: true}
 	f.viewLocalState = true
 	cb := &batchScopeFixture{t: t, fs: f, owner: owner, callbacks: &viewRequestFS{inner: f}}
 
-	switcher := &mountViewSwitch{baseClient: cl, remoteRoot: "/", adapter: cb.callbacks, current: &mountRuntime{fs: f}, notifier: &viewCacheProbe{}}
+	switcher, _, _, _ := viewSwitchFixture(t)
+	switcher.current.fs, switcher.adapter, switcher.baseClient = f, cb.callbacks, cl
 	refresh := func(p int32) {
 		t.Helper()
 		phase.Store(p)
-		req := mountcontrol.BindingRefreshRequest{
-			BindingRefreshScope: mountcontrol.BindingRefreshScope{Endpoint: mountcontrol.BindingRefreshEndpoint(srv.URL), Path: binding},
-			TenantID:            tenant,
-		}
-		if err := switcher.refreshLayerBinding(t.Context(), req); err != nil {
-			t.Fatalf("refresh binding in phase %d: %v", p, err)
+		id := map[int32]string{secondL2: layer2, reboundL1: layer1}[p]
+		prev, _, _ := f.toolScope(binding)
+		if _, err := switcher.toolMounts(t.Context(), &mountcontrol.ToolMountUpdate{Path: binding, LayerID: id, ExpectedLayerID: prev.layer}); err != nil {
+			t.Fatal(err)
 		}
 		cb.goDir = cb.lookup(gofuse.FUSE_ROOT_ID, "go", gofuse.OK).NodeId
 	}

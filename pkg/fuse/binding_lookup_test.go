@@ -5,11 +5,11 @@ package fuse
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -35,13 +35,11 @@ func replyCombined(t *testing.T, w http.ResponseWriter, req *http.Request, l2 bo
 	if query.Get("lookup") != "1" || query.Get("list") != "1" || query.Get("limit") != "128" {
 		t.Errorf("wrong combined query: %s", req.URL.RawQuery)
 	}
-	layer, etag := headMissLayer1, headMissTag1
+	layer := headMissLayer1
 	if l2 {
-		layer, etag = headMissLayer2, headMissTag2
+		layer = headMissLayer2
 	}
 	w.Header().Set("X-Drive9-Published-Layer-ID", layer)
-	w.Header().Set("X-Drive9-Binding-Path", headMissBinding)
-	w.Header().Set("X-Drive9-Binding-ETag", etag)
 	if rows == nil {
 		rows = []client.FileInfo{}
 	}
@@ -97,19 +95,19 @@ func TestPublishedCombinedLookupAndList(t *testing.T) {
 				http.NotFound(w, req)
 			}, func(_ *headMissFixture, w http.ResponseWriter, req *http.Request) {
 				after := req.URL.Query().Get("after")
-				entry := combinedEntry("go", syscall.S_IFDIR|0o555, "bound_root", 0)
+				entry := combinedEntry("go", syscall.S_IFDIR|0o555, "published_root", 0)
 				switch req.URL.Path {
-				case "/v1/fs/go":
+				case fixturePrefix + "/":
 					next := ""
 					var rows []client.FileInfo
 					if tc.mode&syscall.S_IFMT == syscall.S_IFDIR && !tc.empty {
 						if after == "" {
-							rows = []client.FileInfo{combinedEntry("remote", syscall.S_IFREG|0o444, "bound_remote", 6)}
+							rows = []client.FileInfo{combinedEntry("remote", syscall.S_IFREG|0o444, "published_remote", 6)}
 							if tc.paged {
 								next = combinedCursor
 							}
 						} else if tc.paged && after == combinedCursor {
-							rows = []client.FileInfo{combinedEntry("tail", syscall.S_IFREG|0o444, "bound_tail", 4)}
+							rows = []client.FileInfo{combinedEntry("tail", syscall.S_IFREG|0o444, "published_tail", 4)}
 						} else {
 							t.Errorf("invalid continuation: %q", after)
 						}
@@ -120,12 +118,12 @@ func TestPublishedCombinedLookupAndList(t *testing.T) {
 						continued.Add(1)
 					}
 					replyCombined(t, w, req, false, entry, rows, next)
-				case "/v1/fs/go/tool":
+				case fixturePrefix + "/tool":
 					if after != "" || tc.mode&syscall.S_IFMT == syscall.S_IFDIR {
 						t.Errorf("unexpected child combined lookup %s", req.URL)
 					}
 					first.Add(1)
-					replyCombined(t, w, req, false, combinedEntry("tool", tc.mode, "bound_entry", 17), nil, "")
+					replyCombined(t, w, req, false, combinedEntry("tool", tc.mode, "published_entry", 17), nil, "")
 				default:
 					t.Errorf("unexpected combined lookup %s", req.URL)
 					http.NotFound(w, req)
@@ -148,14 +146,14 @@ func TestPublishedCombinedLookupAndList(t *testing.T) {
 				if tc.paged {
 					pages = 1
 				}
-				if first.Load() != 1 || continued.Load() != pages || f.bindings.Load() != pages {
-					t.Fatalf("first=%d continuation=%d binding GET=%d, want 1/%d/%d", first.Load(), continued.Load(), f.bindings.Load(), pages, pages)
+				if first.Load() != 1 || continued.Load() != pages || f.bindings.Load() != 0 {
+					t.Fatalf("first=%d continuation=%d binding GET=%d, want 1/%d/%d", first.Load(), continued.Load(), f.bindings.Load(), pages, 0)
 				}
 			} else {
 				got := f.lookup(f.goDir, "tool", gofuse.OK)
 				entry, ok := f.fs.inodes.GetEntry(got.NodeId)
 				if got.Mode != tc.mode || got.Size != 17 || got.Mtime != 12345 || got.Nlink != 2 ||
-					!ok || entry.ResourceID != "bound_entry" || entry.Revision != 2 {
+					!ok || entry.ResourceID != "published_entry" || entry.Revision != 2 {
 					t.Fatalf("incorrect LOOKUP entry=%+v inode=%+v", got, entry)
 				}
 				if first.Load() != 2 || continued.Load() != 0 || f.bindings.Load() != 0 {
@@ -185,7 +183,7 @@ func TestPublishedCombinedLookupOverlayTakeover(t *testing.T) {
 				t.Error("unexpected HEAD for overlay takeover")
 				http.NotFound(w, req)
 			}, func(_ *headMissFixture, w http.ResponseWriter, req *http.Request) {
-				if req.URL.Path == "/v1/fs"+headMissTarget {
+				if req.URL.Path == fixturePrefix+"/tool" {
 					if targets.Add(1) == 1 {
 						close(entered)
 					}
@@ -194,10 +192,10 @@ func TestPublishedCombinedLookupOverlayTakeover(t *testing.T) {
 					case <-req.Context().Done():
 						return
 					}
-					replyCombined(t, w, req, false, combinedEntry("tool", syscall.S_IFDIR|0o555, "bound_remote", 0), nil, "")
+					replyCombined(t, w, req, false, combinedEntry("tool", syscall.S_IFDIR|0o555, "published_remote", 0), nil, "")
 					return
 				}
-				replyCombined(t, w, req, false, combinedEntry("go", syscall.S_IFDIR|0o555, "bound_root", 0), nil, "")
+				replyCombined(t, w, req, false, combinedEntry("go", syscall.S_IFDIR|0o555, "published_root", 0), nil, "")
 			})
 			defer release()
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -276,12 +274,12 @@ func TestPublishedCombinedLookupRetiresLatePages(t *testing.T) {
 				}
 				writeHeadMissFile(w, req, "L2")
 			}, func(f *headMissFixture, w http.ResponseWriter, req *http.Request) {
-				if req.URL.Path != "/v1/fs"+headMissTarget {
-					replyCombined(t, w, req, f.switched.Load(), combinedEntry("go", syscall.S_IFDIR|0o555, "bound_root", 0), nil, "")
+				if !strings.HasSuffix(req.URL.Path, "/v1/fs/tool") {
+					replyCombined(t, w, req, f.switched.Load(), combinedEntry("go", syscall.S_IFDIR|0o555, "published_root", 0), nil, "")
 					return
 				}
 				if f.switched.Load() {
-					replyCombined(t, w, req, true, combinedEntry("tool", syscall.S_IFREG|0o444, "bound_head_proof_l2", 2), nil, "")
+					replyCombined(t, w, req, true, combinedEntry("tool", syscall.S_IFREG|0o444, "published_head_proof_l2", 2), nil, "")
 					return
 				}
 				after := req.URL.Query().Get("after")
@@ -303,8 +301,8 @@ func TestPublishedCombinedLookupRetiresLatePages(t *testing.T) {
 					}
 					child = "stale_tail"
 				}
-				replyCombined(t, w, req, false, combinedEntry("tool", syscall.S_IFDIR|0o555, "bound_dir_l1", 0),
-					[]client.FileInfo{combinedEntry(child, syscall.S_IFREG|0o444, "bound_"+child, 3)}, next)
+				replyCombined(t, w, req, false, combinedEntry("tool", syscall.S_IFDIR|0o555, "published_dir_l1", 0),
+					[]client.FileInfo{combinedEntry(child, syscall.S_IFREG|0o444, "published_"+child, 3)}, next)
 			})
 			control := startViewControlFixture(t, f.switcher)
 			defer release()
@@ -332,25 +330,15 @@ func TestPublishedCombinedLookupRetiresLatePages(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("L1 page did not arrive")
 			}
-			oldLayer := headMissLayer1
-			if _, err := f.client.PutLayerBinding(ctx, headMissBinding, client.LayerBindingRequest{LayerID: headMissLayer2, ExpectedLayerID: &oldLayer}); err != nil {
-				t.Fatal(err)
-			}
-			gen := f.fs.viewGen.Load()
 			refreshed := make(chan error, 1)
 			go func() {
-				result, err := mountcontrol.RequestBindingRefresh(ctx, control.SocketPath(), mountcontrol.BindingRefreshScope{
-					Endpoint: mountcontrol.BindingRefreshEndpoint(f.client.BaseURL()), Path: headMissBinding,
-				}, func() (string, error) { return headMissTenant, nil })
-				if err == nil && !result.Matched {
-					err = errors.New("mount refresh did not match")
-				}
+				_, err := mountcontrol.RequestToolMounts(ctx, control.SocketPath(), control.mountPoint(), &mountcontrol.ToolMountUpdate{Path: headMissBinding, LayerID: headMissLayer2, ExpectedLayerID: headMissLayer1})
 				refreshed <- err
 			}()
 			waitFor(t, 3*time.Second, func() bool {
 				f.callbacks.admission.mu.Lock()
 				defer f.callbacks.admission.mu.Unlock()
-				return f.fs.viewGen.Load() != gen && f.callbacks.admission.paused != nil
+				return f.callbacks.admission.paused != nil
 			})
 			select {
 			case err := <-refreshed:
@@ -360,8 +348,8 @@ func TestPublishedCombinedLookupRetiresLatePages(t *testing.T) {
 			release()
 			select {
 			case st := <-replied:
-				if continuation && st == gofuse.OK {
-					t.Fatal("L1 continuation was accepted after refresh started")
+				if st != gofuse.OK && st != gofuse.EAGAIN {
+					t.Errorf("old request: %v", st)
 				}
 			case <-ctx.Done():
 				t.Fatal("L1 operation did not drain")
@@ -402,14 +390,14 @@ func TestPublishedCombinedLookupNegativeAndFallback(t *testing.T) {
 			f := newHeadMissFixture(t, func(_ *headMissFixture, w http.ResponseWriter, req *http.Request) {
 				http.NotFound(w, req)
 			}, func(_ *headMissFixture, w http.ResponseWriter, req *http.Request) {
-				if req.URL.Path != "/v1/fs"+headMissTarget {
-					replyCombined(t, w, req, false, combinedEntry("go", syscall.S_IFDIR|0o555, "bound_root", 0), nil, "")
+				if !strings.HasSuffix(req.URL.Path, "/v1/fs/tool") {
+					replyCombined(t, w, req, false, combinedEntry("go", syscall.S_IFDIR|0o555, "published_root", 0), nil, "")
 					return
 				}
 				combined.Add(1)
 				if tc.proof {
-					w.Header().Set("X-Drive9-Binding-Path", headMissBinding)
-					writeHeadMissProof(w, headMissLayer1, headMissTag1, tc.status)
+
+					writeHeadMissProof(w, headMissLayer1, tc.status)
 				} else if tc.status == http.StatusOK {
 					_, _ = w.Write([]byte(`{"entries":[]}`))
 				} else {
@@ -420,37 +408,21 @@ func TestPublishedCombinedLookupNegativeAndFallback(t *testing.T) {
 				f.lookupMissing(0)
 				f.lookupMissing(0)
 				f.expectProofCounts(0, 0)
-			} else {
+			} else if tc.status == http.StatusNotFound {
 				f.lookupMissing(time.Second)
-				f.expectProofCounts(1, 0)
+				f.expectProofCounts(0, 0)
+			} else {
+				want := gofuse.EIO
+				if tc.status == http.StatusServiceUnavailable {
+					want = gofuse.EAGAIN
+				}
+				f.lookup(f.goDir, "tool", want)
+				f.expectProofCounts(0, 0)
 			}
 			if combined.Load() != 1 {
 				t.Fatalf("target combined requests = %d, want 1", combined.Load())
 			}
 		})
-	}
-}
-
-func TestPublishedCombinedLookupRechecksObservedBindingChange(t *testing.T) {
-	var targets atomic.Int32
-	f := newHeadMissFixture(t, func(_ *headMissFixture, w http.ResponseWriter, req *http.Request) {
-		t.Error("binding recheck fell back to HEAD")
-		http.NotFound(w, req)
-	}, func(f *headMissFixture, w http.ResponseWriter, req *http.Request) {
-		if req.URL.Path == "/v1/fs"+headMissTarget {
-			targets.Add(1)
-			replyCombined(t, w, req, f.switched.Load(), combinedEntry("tool", syscall.S_IFREG|0o444, "bound_head_proof_l2", 2), nil, "")
-			return
-		}
-		replyCombined(t, w, req, false, combinedEntry("go", syscall.S_IFDIR|0o555, "bound_root", 0), nil, "")
-	})
-	// The initial directory selection is L1. Only the newly observed L2
-	// response should cause a binding GET when there is no local notification.
-	f.switched.Store(true)
-	f.expectOpenBytes(f.lookup(f.goDir, "tool", gofuse.OK).NodeId, "L2")
-	f.expectProofCounts(0, 1)
-	if targets.Load() != 2 {
-		t.Fatalf("target combined lookups = %d, want conflicted selection and retry", targets.Load())
 	}
 }
 
@@ -479,7 +451,7 @@ func TestPublishedCombinedLookupCheckpointSurvivesContinuationTimeout(t *testing
 			_ = json.NewEncoder(w).Encode(map[string]any{"results": rows})
 			return
 		}
-		if req.URL.Path != "/v1/fs"+headMissBinding {
+		if req.URL.Path != fixturePrefix+"/" {
 			t.Errorf("verified prefix required another lookup: %s", req.URL)
 			http.NotFound(w, req)
 			return
@@ -507,8 +479,8 @@ func TestPublishedCombinedLookupCheckpointSurvivesContinuationTimeout(t *testing
 		if index+1 < len(pages) {
 			next = strconv.Itoa(index + 1)
 		}
-		replyCombined(t, w, req, false, combinedEntry("go", syscall.S_IFDIR|0o555, "bound_root", 0),
-			[]client.FileInfo{combinedEntry(name, syscall.S_IFREG|0o444, "bound_"+name, int64(len(payload)))}, next)
+		replyCombined(t, w, req, false, combinedEntry("go", syscall.S_IFDIR|0o555, "published_root", 0),
+			[]client.FileInfo{combinedEntry(name, syscall.S_IFREG|0o444, "published_"+name, int64(len(payload)))}, next)
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
 	defer cancel()
@@ -539,8 +511,8 @@ func TestPublishedCombinedLookupCheckpointSurvivesContinuationTimeout(t *testing
 			t.Errorf("page %d requested %d times, want %d", i+1, got, want)
 		}
 	}
-	if f.heads.Load() != 0 || f.gets.Load() != 0 || f.lists.Load() != 0 || f.bindings.Load() != 3 {
-		t.Fatalf("HEAD=%d data GET=%d legacy LIST=%d binding GET=%d, want 0/0/0/3",
+	if f.heads.Load() != 0 || f.gets.Load() != 0 || f.lists.Load() != 0 || f.bindings.Load() != 0 {
+		t.Fatalf("HEAD=%d data GET=%d legacy LIST=%d binding GET=%d, want 0/0/0/0",
 			f.heads.Load(), f.gets.Load(), f.lists.Load(), f.bindings.Load())
 	}
 }
@@ -553,14 +525,14 @@ func TestPublishedCombinedLookupDirectoryTakenOverDuringContinuation(t *testing.
 		t.Error("directory lookup unexpectedly sent HEAD")
 		http.NotFound(w, req)
 	}, func(_ *headMissFixture, w http.ResponseWriter, req *http.Request) {
-		if req.URL.Path != "/v1/fs"+headMissTarget {
-			replyCombined(t, w, req, false, combinedEntry("go", syscall.S_IFDIR|0o555, "bound_root", 0), nil, "")
+		if !strings.HasSuffix(req.URL.Path, "/v1/fs/tool") {
+			replyCombined(t, w, req, false, combinedEntry("go", syscall.S_IFDIR|0o555, "published_root", 0), nil, "")
 			return
 		}
-		entry := combinedEntry("tool", syscall.S_IFDIR|0o555, "bound_remote_dir", 0)
+		entry := combinedEntry("tool", syscall.S_IFDIR|0o555, "published_remote_dir", 0)
 		if req.URL.Query().Get("after") == "" {
 			replyCombined(t, w, req, false, entry,
-				[]client.FileInfo{combinedEntry("remote-first", syscall.S_IFREG|0o444, "bound_first", 5)}, combinedCursor)
+				[]client.FileInfo{combinedEntry("remote-first", syscall.S_IFREG|0o444, "published_first", 5)}, combinedCursor)
 			return
 		}
 		reached()
@@ -570,7 +542,7 @@ func TestPublishedCombinedLookupDirectoryTakenOverDuringContinuation(t *testing.
 			return
 		}
 		replyCombined(t, w, req, false, entry,
-			[]client.FileInfo{combinedEntry("remote-tail", syscall.S_IFREG|0o444, "bound_tail", 5)}, "")
+			[]client.FileInfo{combinedEntry("remote-tail", syscall.S_IFREG|0o444, "published_tail", 5)}, "")
 	})
 	defer release()
 	ino := f.lookup(f.goDir, "tool", gofuse.OK).NodeId

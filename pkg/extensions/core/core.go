@@ -317,12 +317,8 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 			ctx = mctx
 		}
 	}
-	if hint := op.PublishedAttr; hint != nil && hint.Path == op.Path && (op.Kind == fs.OpLookup || op.Kind == fs.OpGetAttr) {
-		if hint.Missing {
-			return fs.Result{UsedPublishedMiss: true}, fs.ErrNotFound
-		}
-		attr := hint.Attr
-		return fs.Result{Attr: &attr}, nil
+	if res, used, err := op.ResolveNamespaceHint(ctx); used {
+		return res, err
 	}
 	switch op.Kind {
 	case fs.OpLookup:
@@ -330,25 +326,14 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 		// GetAttr never did (the attr reply feeds size/revision decisions).
 		// Keep that split: lookups may answer from listing observations,
 		// stats revalidate unless this mount itself wrote the row.
-		return c.statOp(ctx, op.Path, true, op.WantPublishedPathMiss, op.LookupSnapshot)
+		return c.statOp(ctx, op.Path, true)
 	case fs.OpGetAttr:
-		return c.statOp(ctx, op.Path, false, op.WantPublishedPathMiss, nil)
+		return c.statOp(ctx, op.Path, false)
 	case fs.OpList:
-		if snapshot := op.ListSnapshot; snapshot != nil && snapshot.Path == op.Path {
-			if entries := snapshot.Load(ctx); entries != nil {
-				snapshot.Used = true
-				return fs.Result{Entries: entries}, nil
-			}
-		}
 		return c.listOp(ctx, op.Path)
 	case fs.OpRead:
 		return c.readOp(ctx, op.Path, op.Offset, op.Limit)
 	case fs.OpCreate:
-		if op.GuardRemoteCreate != nil {
-			if err := op.GuardRemoteCreate(ctx); err != nil {
-				return fs.Result{}, err
-			}
-		}
 		return c.createOp(ctx, op)
 	case fs.OpWrite:
 		if err := c.WriteSync(ctx, op.Path, op.Offset, op.Data, op.Mode); err != nil {
@@ -433,7 +418,7 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 		if err != nil {
 			return fs.Result{}, c.mapErr(err)
 		}
-		return fs.Result{Attr: attrOf(st)}, nil
+		return fs.Result{Attr: AttrFromStat(st)}, nil
 	case fs.OpReadlink:
 		// drive9 stores a symlink's target as the link's file content.
 		data, err := c.fetchRemote(ctx, c.remotePath(op.Path), 0, 0)
@@ -451,7 +436,7 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 		if err != nil {
 			return fs.Result{}, c.mapErr(err)
 		}
-		return fs.Result{Attr: attrOf(st)}, nil
+		return fs.Result{Attr: AttrFromStat(st)}, nil
 	case fs.OpMknod:
 		if op.Mode&uint32(syscall.S_IFMT) != 0 && op.Mode&uint32(syscall.S_IFMT) != syscall.S_IFREG {
 			// The terminal creates regular files only; any other node
@@ -901,7 +886,7 @@ func (c *Core) retargetSyncHandles(oldPath, newPath string) {
 // statOp serves OpLookup / OpGetAttr: the namespace cache first (positive
 // and negative rows), then a remote stat with transient-retry absorption,
 // with the legacy parent-listing fallback as the last resort.
-func (c *Core) statOp(ctx context.Context, path string, allowListing, wantPublishedPathMiss bool, lookup *fs.LookupSnapshot) (fs.Result, error) {
+func (c *Core) statOp(ctx context.Context, path string, allowListing bool) (fs.Result, error) {
 	if path == "/" && c.exclusive {
 		if attr, ok := c.cachedRootAttr(); ok {
 			return fs.Result{Attr: attr}, nil
@@ -917,11 +902,6 @@ func (c *Core) statOp(ctx context.Context, path string, allowListing, wantPublis
 			return fs.Result{}, fs.ErrNotFound
 		}
 		return fs.Result{Attr: attr}, nil
-	}
-	if lookup != nil && lookup.Path == path && lookup.RemotePath == c.remotePath(path) {
-		if res, used, err := lookup.Load(ctx); used {
-			return res, err
-		}
 	}
 	var obs namespaceObservationCache
 	var obsToken fs.Observation
@@ -953,16 +933,6 @@ func (c *Core) statOp(ctx context.Context, path string, allowListing, wantPublis
 				return fs.Result{}, fs.ErrNotFound
 			}
 			defer c.viewMu.RUnlock()
-			if wantPublishedPathMiss {
-				var status *client.StatusError
-				if errors.As(err, &status) && status.PublishedPathMiss != nil {
-					miss := status.PublishedPathMiss
-					// FUSE checks the binding before admitting the miss.
-					return fs.Result{PublishedPathMiss: &fs.PublishedPathMiss{
-						Path: c.remotePath(path), LayerID: miss.LayerID, BindingETag: miss.BindingETag,
-					}}, fs.ErrNotFound
-				}
-			}
 			if rec, ok := c.dirCache.(interface {
 				RecordRemoteNotFound(parent, name string) bool
 			}); ok {
@@ -1021,7 +991,7 @@ func (c *Core) statOp(ctx context.Context, path string, allowListing, wantPublis
 		}
 		return fs.Result{}, c.mapErr(err)
 	}
-	attr := attrOf(st)
+	attr := AttrFromStat(st)
 	if path == "/" && c.exclusive && attr != nil {
 		c.cacheRootAttr(attr)
 	}
@@ -1236,6 +1206,11 @@ func (c *Core) listOp(ctx context.Context, dir string) (fs.Result, error) {
 	if err != nil {
 		return fs.Result{}, c.mapErr(err)
 	}
+	return fs.Result{Entries: EntriesFromFileInfo(infos)}, nil
+}
+
+// EntriesFromFileInfo converts valid listing rows into namespace entries.
+func EntriesFromFileInfo(infos []client.FileInfo) []fs.Entry {
 	entries := make([]fs.Entry, 0, len(infos))
 	for _, fi := range infos {
 		attr, ok := AttrFromFileInfo(fi)
@@ -1244,7 +1219,7 @@ func (c *Core) listOp(ctx context.Context, dir string) (fs.Result, error) {
 		}
 		entries = append(entries, fs.Entry{Name: fi.Name, Attr: attr})
 	}
-	return fs.Result{Entries: entries}, nil
+	return entries
 }
 
 // AttrFromFileInfo classifies one listing row. Unusable names are rejected.
@@ -1307,7 +1282,7 @@ func dirEntryInfoFromAttr(name string, attr *fs.Attr) fs.DirEntryInfo {
 // uploader ("missing base revision for overwrite"). The row is still the
 // read-your-writes answer, so keep it unless a revision is required.
 func (c *Core) statForWrite(ctx context.Context, path string) (fs.Result, error) {
-	res, err := c.statOp(ctx, path, false, false, nil)
+	res, err := c.statOp(ctx, path, false)
 	if err != nil || res.Attr == nil || res.Attr.Rev > 0 {
 		return res, err
 	}
@@ -1315,7 +1290,7 @@ func (c *Core) statForWrite(ctx context.Context, path string) (fs.Result, error)
 	if serr != nil {
 		return fs.Result{}, c.mapErr(serr)
 	}
-	return fs.Result{Attr: attrOf(st)}, nil
+	return fs.Result{Attr: AttrFromStat(st)}, nil
 }
 
 // createOp serves OpCreate (open-or-create). A kernel CREATE already proved
@@ -1407,7 +1382,7 @@ func (c *Core) createOp(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	// at a commit boundary above the terminal — PUTting the remote here
 	// would change crash semantics (an open that crashes before any write
 	// must leave the remote intact).
-	return fs.Result{Attr: attrOf(st), Handle: c.newSyncHandle(op.Path)}, nil
+	return fs.Result{Attr: AttrFromStat(st), Handle: c.newSyncHandle(op.Path)}, nil
 }
 
 // truncateRemoteToZero publishes an empty image for a CREATE that lost to
@@ -1554,7 +1529,7 @@ func (c *Core) setAttrOp(ctx context.Context, op *fs.Op) (fs.Result, error) {
 		// on return so subsequent exclusive root stats observe the updated mode.
 		defer c.clearRootAttr()
 	}
-	probe, statErr := c.statOp(ctx, op.Path, false, false, nil)
+	probe, statErr := c.statOp(ctx, op.Path, false)
 	if statErr != nil {
 		return fs.Result{}, statErr
 	}
@@ -1695,7 +1670,7 @@ func (c *Core) mknodRegular(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	// The existence probe goes through statOp so this mount's own negative
 	// rows answer first: a recreate right after this mount deleted the name
 	// must not race backend replica lag on the stale remote stat.
-	_, statErr := c.statOp(ctx, op.Path, false, false, nil)
+	_, statErr := c.statOp(ctx, op.Path, false)
 	if statErr == nil {
 		return fs.Result{}, syscall.EEXIST
 	} else if !fs.IsNotFound(statErr) {
@@ -1725,7 +1700,7 @@ func (c *Core) mknodRegular(ctx context.Context, op *fs.Op) (fs.Result, error) {
 		rollback()
 		return fs.Result{}, c.mapErr(err)
 	}
-	return fs.Result{Attr: attrOf(st)}, nil
+	return fs.Result{Attr: AttrFromStat(st)}, nil
 }
 
 // readOp serves OpRead: a range (limit>0) or whole-file fetch through the
@@ -2224,8 +2199,8 @@ func splitDirBase(p string) (dir, base string) {
 	return p[:i], p[i+1:]
 }
 
-// attrOf converts a backend stat into the framework attribute vocabulary.
-func attrOf(st *client.StatResult) *fs.Attr {
+// AttrFromStat converts a backend stat into the framework attribute vocabulary.
+func AttrFromStat(st *client.StatResult) *fs.Attr {
 	kind := fs.KindFile
 	if st.IsDir {
 		kind = fs.KindDir

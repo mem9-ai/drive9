@@ -36,21 +36,18 @@ func TestPublishedPagedRuntime417Files(t *testing.T) {
 func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 	t.Helper()
 	const (
-		binding       = "/deps/go"
-		dir           = binding + "/src/runtime"
-		bindURL       = "/v1/layer-bindings" + binding
-		listURL       = "/v1/fs" + dir
-		batchURL      = "/v1/fs:batch-read-small"
-		apiKey        = "consumer-key"
-		layer         = "layer_01arz3ndektsv4rrffq69g5fav"
-		fileCount     = 417
-		pageSize      = 128
-		batchSize     = 32
-		byteBudget    = 1 << 20
-		revision      = 5
-		contextHeader = "X-Drive9-Read-Context"
-		selected      = "selected-runtime-l1"
-		missing       = "not-in-confirmed-prefix.go"
+		binding    = "/deps/go"
+		dir        = binding + "/src/runtime"
+		listURL    = fixturePrefix + "/src/runtime"
+		batchURL   = fixturePrefix + ":batch-read-small"
+		apiKey     = "consumer-key"
+		layer      = "layer_01arz3ndektsv4rrffq69g5fav"
+		fileCount  = 417
+		pageSize   = 128
+		batchSize  = 32
+		byteBudget = 1 << 20
+		revision   = 5
+		missing    = "not-in-confirmed-prefix.go"
 	)
 	cursors := []string{"", "d9pub/opaque+page=2", "d9pub/opaque?next=3", "d9pub/opaque%page/4"}
 	prefixCount, requestedPages := fileCount, len(cursors)
@@ -69,11 +66,11 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 		data := fmt.Sprintf("package runtime\nconst local%03d = %d\n// %s\n", i, i, strings.Repeat("source ", i%12+1))
 		rows[i] = client.FileInfo{
 			Name: name, Size: int64(len(data)), Mode: 0o444, HasMode: true, Mtime: 123,
-			ResourceID: fmt.Sprintf("bound_%064x", i+1), Revision: revision, Nlink: 1,
+			ResourceID: fmt.Sprintf("published_%064x", i+1), Revision: revision, Nlink: 1,
 		}
-		paths[i], payloads[i] = dir+"/"+name, data
+		paths[i], payloads[i] = "/src/runtime/"+name, data
 	}
-	ancestors := []string{"/deps", binding, binding + "/src", dir}
+	dirEntry := client.FileInfo{Name: "runtime", IsDir: true, HasMode: true, Mode: 0o555, ResourceID: "published_runtime"}
 	var mu sync.Mutex
 	var requests []string
 	lists, batches := 0, 0
@@ -92,23 +89,20 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 				t.Errorf("write %s: %v", r.URL, err)
 			}
 		}
+		if r.Header.Get("X-Drive9-Read-Context") != "" {
+			t.Error("unexpected read token")
+		}
+		if strings.HasPrefix(r.URL.Path, fixturePrefix) {
+			w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
-			writeJSON(map[string]any{"tenant_id": "consumer-C", "inline_threshold": 50_000})
-		case r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, "/v1/fs") &&
-			slices.Contains(ancestors, strings.TrimPrefix(r.URL.Path, "/v1/fs")):
-			path := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+			writeJSON(map[string]any{"tenant_id": "consumer-C", "inline_threshold": 50000})
+		case r.Method == http.MethodHead && r.URL.Path == "/v1/fs/deps":
 			w.Header().Set("X-Dat9-IsDir", "true")
-			w.Header().Set("X-Dat9-Mode", "365") // 0555
-			if path != "/deps" {
-				w.Header().Set("X-Dat9-Resource-ID", fmt.Sprintf("bound_%064x", fileCount+slices.Index(ancestors, path)))
-			}
-		case r.Method == http.MethodGet && r.URL.Path == bindURL:
-			if r.Header.Get("Cache-Control") != "no-cache" {
-				t.Errorf("binding GET was not forced fresh: %s", r.URL)
-			}
-			w.Header().Set("ETag", `"binding_runtime_l1"`)
-			writeJSON(client.LayerBinding{Path: binding, LayerID: layer})
+			w.Header().Set("X-Dat9-Mode", "365")
+		case r.Method == http.MethodGet && (r.URL.Path == fixturePrefix+"/" || r.URL.Path == fixturePrefix+"/src"):
+			writeJSON(map[string]any{"entry": client.FileInfo{Name: "dir", IsDir: true, HasMode: true, Mode: 0o555, ResourceID: "published_" + r.URL.Path}, "entries": []client.FileInfo{}})
 		case partial && r.Method == http.MethodGet && r.URL.Path == listURL && r.URL.RawQuery == "list=1":
 			mu.Unlock()
 			beginFallback()
@@ -135,7 +129,7 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 				return
 			}
 			end := min(fileCount, start+pageSize)
-			page := map[string]any{"entries": rows[start:end]}
+			page := map[string]any{"entry": dirEntry, "entries": rows[start:end]}
 			if lists < len(cursors) {
 				page["next"] = cursors[lists]
 			}
@@ -169,10 +163,10 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 				return
 			}
 			writeJSON(map[string]any{"results": items})
-		case partial && r.Method == http.MethodHead && r.URL.Path == listURL+"/"+missing:
+		case partial && r.Method == http.MethodGet && r.URL.Query().Has("lookup") && r.URL.Path == listURL+"/"+missing:
 			http.NotFound(w, r)
 		case partial && strings.HasPrefix(r.URL.Path, listURL+"/"):
-			index := slices.Index(paths, strings.TrimPrefix(r.URL.Path, "/v1/fs"))
+			index := slices.Index(paths, strings.TrimPrefix(r.URL.Path, fixturePrefix))
 			if index < prefixCount || (r.Method != http.MethodHead && r.Method != http.MethodGet) {
 				t.Errorf("unexpected individual prefix request %s %s", r.Method, r.URL)
 				http.NotFound(w, r)
@@ -184,20 +178,12 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 			w.Header().Set("X-Dat9-Mode", "292")
 			w.Header().Set("X-Dat9-Revision", strconv.Itoa(revision))
 			w.Header().Set("ETag", etag)
-			if r.Method == http.MethodGet {
-				switch token := r.Header.Get(contextHeader); token {
-				case "new":
-					if r.Header.Get("Range") != fmt.Sprintf("bytes=0-%d", len(payloads[index])-1) {
-						t.Errorf("OPEN probe range = %q", r.Header.Get("Range"))
-					}
-				case selected:
-					if r.Header.Get("If-Match") != etag {
-						t.Errorf("pinned READ If-Match = %q, want %q", r.Header.Get("If-Match"), etag)
-					}
-				default:
-					t.Errorf("unexpected suffix read context %q", token)
-				}
-				w.Header().Set(contextHeader, selected)
+			if r.URL.Query().Has("lookup") {
+				writeJSON(map[string]any{"entry": row, "entries": []client.FileInfo{}})
+				return
+			}
+			if r.Header.Get("Range") != fmt.Sprintf("bytes=0-%d", len(payloads[index])-1) {
+				t.Error("bad OPEN range")
 			}
 			http.ServeContent(w, r, row.Name, time.Unix(row.Mtime, 0), strings.NewReader(payloads[index]))
 		default:
@@ -216,13 +202,12 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 		}
 	}
 
-	t.Setenv(stagingPublishedSmallBindingEnv, binding)
 	localRoot := t.TempDir()
 	// The built-in coding-agent rule routes .venv locally under a remote parent.
 	if err := os.MkdirAll(filepath.Join(localRoot, "overlay", "deps", "go", "src", "runtime", ".venv"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	rt, err := buildViewRuntime(MountConfig{
+	rt, err := buildViewRuntime(MountConfig{publishedTools: testToolMap(t, client.New(server.URL, apiKey), binding, layer),
 		credentialScope: publishedScopeOwner,
 		MountPoint:      t.TempDir(), CacheDir: t.TempDir(), LocalRoot: localRoot, Server: server.URL,
 		Profile: "coding-agent", Extensions: []string{"core", "cache", "localize"}, SyncMode: "strict",
@@ -247,8 +232,6 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 		t.Fatal("coding-agent runtime did not enable the published overlay path")
 	}
 	// No mount or control socket is needed for the callback test.
-	f.publishedBatch.coldLookup = false // Exercise the legacy paginated LIST path.
-	f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
 	callbacks := &viewRequestFS{inner: f}
 
 	header := func(ino uint64) gofuse.InHeader {
@@ -267,12 +250,9 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 	for _, name := range []string{"deps", "go", "src", "runtime"} {
 		ino = lookup(ino, name).NodeId
 	}
-	want := []string{"GET /v1/status"}
-	for _, ancestor := range ancestors {
-		want = append(want, "HEAD /v1/fs"+ancestor)
-	}
+	const querySuffix = "?limit=128&list=1&lookup=1"
+	want := []string{"GET /v1/status", "HEAD /v1/fs/deps", "GET " + fixturePrefix + "/" + querySuffix, "GET " + fixturePrefix + "/src" + querySuffix, "GET " + listURL + querySuffix}
 	expectRequests(want)
-
 	read := func(i int) error {
 		parent := header(ino)
 		var entry gofuse.EntryOut
@@ -319,15 +299,13 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 		result.status = callbacks.OpenDir(nil, &gofuse.OpenIn{InHeader: dirHeader}, &result.out)
 		return result
 	}
-	want = append(want, "GET "+bindURL)
-	for _, cursor := range cursors[:requestedPages] {
-		query := "limit=128&list=1"
+	for _, cursor := range cursors[1:requestedPages] {
+		query := "limit=128&list=1&lookup=1"
 		if cursor != "" {
 			query = "after=" + url.QueryEscape(cursor) + "&" + query
 		}
 		want = append(want, "GET "+listURL+"?"+query)
 	}
-	want = append(want, "GET "+bindURL)
 
 	var opened dirResult
 	if partial {
@@ -350,7 +328,7 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 		if st := callbacks.Lookup(nil, &dirHeader, missing, &absent); st != gofuse.ENOENT {
 			t.Fatalf("LOOKUP of an unknown name after a partial listing = %v, want server ENOENT", st)
 		}
-		want = append(want, "HEAD "+listURL+"/"+missing)
+		want = append(want, "GET "+listURL+"/"+missing+querySuffix)
 		expectRequests(want)
 		prefixRead := make(chan error, 1)
 		go func() { prefixRead <- read(0) }()
@@ -362,7 +340,7 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("confirmed prefix read waited for the ordinary LIST")
 		}
-		want = append(want, "POST "+batchURL, "GET "+bindURL)
+		want = append(want, "POST "+batchURL)
 		expectRequests(want)
 		releaseFallback()
 		select {
@@ -397,20 +375,20 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 
 	if !partial {
 		readOK(0)
-		want = append(want, "POST "+batchURL, "GET "+bindURL)
+		want = append(want, "POST "+batchURL)
 		expectRequests(want) // The first OPEN fetches only its 32-file window.
 	}
 	for i := 1; i < prefixCount; i++ {
 		readOK(i)
 		if i%batchSize == 0 {
-			want = append(want, "POST "+batchURL, "GET "+bindURL)
+			want = append(want, "POST "+batchURL)
 		}
 	}
 	expectRequests(want)
 	if partial {
 		readOK(prefixCount)
-		suffix := "/v1/fs" + paths[prefixCount]
-		want = append(want, "HEAD "+suffix, "GET "+suffix)
+		suffix := fixturePrefix + paths[prefixCount]
+		want = append(want, "GET "+suffix+querySuffix, "GET "+suffix)
 		expectRequests(want)
 	}
 }

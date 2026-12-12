@@ -43,6 +43,8 @@ type MountConfig struct {
 	APIKey              string
 	Token               string
 	credentialScope     publishedCredentialScope
+	PublishedTools      map[string]string
+	publishedTools      *atomic.Pointer[toolMounts]
 	MountPoint          string
 	RemoteRoot          string
 	RemoteRootDefaulted bool
@@ -345,6 +347,8 @@ func (p WritePolicy) String() string {
 // build-up ordering. Mount converts it to the internal MountConfig — the
 // wire-level semantics are unchanged.
 type MountOptions struct {
+	// A non-nil map opts in to local published tools and seeds a new logical mount.
+	PublishedTools         map[string]string
 	Server                 string        // drive9 server URL
 	APIKey                 string        // owner API key (mutually exclusive with Token)
 	Token                  string        // delegated capability JWT (mutually exclusive with APIKey)
@@ -505,6 +509,7 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		WritebackSyncWindow:           opts.WritebackSyncWindow,
 		Profile:                       opts.Profile,
 		LayerRef:                      opts.LayerRef,
+		PublishedTools:                opts.PublishedTools,
 		LocalRoot:                     opts.LocalRoot,
 		LocalizeQuotaBytes:            opts.LocalizeQuotaBytes,
 		LocalizeFreeRatio:             opts.LocalizeFreeRatio,
@@ -827,35 +832,6 @@ func verifyPublishedCredential(ctx context.Context, cfg MountConfig) publishedCr
 	}
 }
 
-func registerBindingWorker(cfg MountConfig, server string) (string, error) {
-	if os.Getenv(mountstate.StagingPublishedOpenEnv) != "1" || cfg.credentialScope != publishedScopeOwner {
-		return "", nil
-	}
-	pid := os.Getpid()
-	creation, err := mountstate.ProcessCreationTime(pid)
-	if err != nil {
-		return "", err
-	}
-	mountPoint, err := filepath.Abs(cfg.MountPoint)
-	if err != nil {
-		return "", err
-	}
-	if resolved, err := filepath.EvalSymlinks(mountPoint); err == nil {
-		mountPoint = resolved
-	}
-	socket, err := filepath.Abs(mountstate.ControlSocketPath(cfg.MountPoint))
-	if err != nil {
-		return "", err
-	}
-	return mountstate.WriteBindingWorker(mountstate.ProcessState{
-		PID:           pid,
-		CreationTime:  creation,
-		MountPoint:    mountPoint,
-		RemoteRoot:    cfg.RemoteRoot,
-		ControlSocket: socket,
-	}, mountcontrol.BindingRefreshEndpoint(server))
-}
-
 func mountWithConfig(cfg MountConfig) error {
 	if cfg.APIKey != "" && cfg.Token != "" {
 		return fmt.Errorf("fuse: APIKey and Token are mutually exclusive")
@@ -925,32 +901,10 @@ func mountWithConfig(cfg MountConfig) error {
 	})
 	defer perfRecorder.Stop()
 
-	var bindingListenerReady atomic.Bool
-	if rt.binding.LayerID == "" && cfg.credentialScope == publishedScopeOwner {
-		record, err := registerBindingWorker(cfg, baseClient.BaseURL())
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "drive9: binding worker registration failed: %v (continuing)\n", err)
-		} else if record != "" {
-			defer func() { _ = os.Remove(record) }()
-			if original, err := os.Lstat(record); err == nil {
-				f.publishedOpens = &publishedOpenCache{
-					now: time.Now,
-					registered: func() bool {
-						if !bindingListenerReady.Load() {
-							return false
-						}
-						current, err := os.Lstat(record)
-						return err == nil && current.Mode() == original.Mode() && os.SameFile(original, current)
-					},
-				}
-			}
-		}
-	}
 	ctrl, cerr := startMountViewControlServer(cfg.MountPoint, mv.switcher)
 	if cerr != nil {
 		fmt.Fprintf(os.Stderr, "drive9: mount control server failed: %v (continuing)\n", cerr)
 	} else if ctrl != nil {
-		bindingListenerReady.Store(true)
 		defer ctrl.Close()
 	}
 	if !cfg.SkipProcessState {

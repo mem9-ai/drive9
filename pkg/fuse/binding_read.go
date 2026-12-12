@@ -4,18 +4,13 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
 	"strconv"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fs"
-	"github.com/mem9-ai/drive9/pkg/fusecomp/httperr"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
-	"github.com/mem9-ai/drive9/pkg/mountpath"
-	"github.com/mem9-ai/drive9/pkg/pathutil"
 )
 
 func publishedIdentityChanged(old, current string) bool {
@@ -23,104 +18,9 @@ func publishedIdentityChanged(old, current string) bool {
 		(client.IsPublishedResourceID(old) || client.IsPublishedResourceID(current))
 }
 
-type submountBindingMemo struct {
-	generation uint64
-	expires    time.Time
-}
-
-func (f *FS) submountRoot(path string) bool {
-	return path == "/" && f.rootTag != "" && f.rootTag != "/"
-}
-
 func (f *FS) publishedDirectoryCandidate(path string, entry *InodeEntry) bool {
-	return f.publishedReadClient != nil && entry != nil &&
-		(client.IsPublishedResourceID(entry.ResourceID) ||
-			(!f.scopedToken && (entry.ProjectedDir || f.submountRoot(path))))
-}
-
-func (f *FS) publishedCreateGuard(parentIno uint64, path string) func(context.Context) error {
-	parent, _ := f.inodes.GetEntry(parentIno)
-	if !f.publishedDirectoryCandidate(path, parent) {
-		return nil
-	}
-	return func(ctx context.Context) error {
-		bound, err := f.publishedDirectoryBinding(ctx, path, parent)
-		if bound {
-			return syscall.EROFS
-		}
-		return err
-	}
-}
-
-// publishedDirectoryBinding treats a projection as a candidate. For a direct
-// submount, the synthetic kernel root inode has no server metadata at all.
-func (f *FS) publishedDirectoryBinding(ctx context.Context, path string, entry *InodeEntry) (bool, error) {
-	remote := mountpath.ToRemote(f.rootTag, path)
-	if f.submountRoot(path) && !f.scopedToken {
-		return f.probeSubmountBinding(ctx, remote)
-	}
-	if client.IsPublishedResourceID(entry.ResourceID) {
-		return true, nil
-	}
-	if remote == "/" {
-		return false, nil
-	}
-	return f.lookupDirectoryBinding(ctx, remote, false)
-}
-
-func (f *FS) probeSubmountBinding(ctx context.Context, remote string) (bool, error) {
-	f.viewMu.RLock()
-	gen, memo := f.viewGen.Load(), f.submountBinding
-	f.viewMu.RUnlock()
-	if memo.generation == gen && time.Now().Before(memo.expires) {
-		return true, nil
-	}
-	// A server can serve LIST while rejecting HEAD on a mount root. If HEAD
-	// supplies no identity, ask for binding authority instead of guessing.
-	resourceID, _ := f.publishedReadClient.StatResourceID(ctx, remote)
-	bound := client.IsPublishedResourceID(resourceID)
-	if resourceID == "" {
-		// A source can disappear while its binding (possibly an ancestor of
-		// this mount root) still protects the consumer path.
-		var err error
-		if bound, err = f.lookupDirectoryBinding(ctx, remote, true); err != nil {
-			return false, err
-		}
-	}
-	f.viewMu.Lock()
-	defer f.viewMu.Unlock()
-	if f.viewGen.Load() != gen {
-		return false, syscall.EAGAIN
-	}
-	// An unbound observation cannot authorize a later mutation. The server
-	// can commit a bind even when its local refresh never reaches this mount.
-	if bound {
-		f.submountBinding = submountBindingMemo{gen, time.Now().Add(defaultDirTTL)}
-	}
-	return bound, nil
-}
-
-func (f *FS) lookupDirectoryBinding(ctx context.Context, remote string, ancestors bool) (bool, error) {
-	for candidate := remote; candidate != "/"; candidate = pathutil.DirOf(candidate) {
-		_, err := f.publishedReadClient.GetLayerBinding(ctx, candidate)
-		if err == nil {
-			return true, nil
-		}
-		var status *client.StatusError
-		if errors.As(err, &status) {
-			switch status.StatusCode {
-			case http.StatusNotFound:
-				if ancestors {
-					continue
-				}
-				return false, nil
-			case http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusNotImplemented:
-				return false, nil
-			}
-		}
-		return false, fs.StatusErrorOf(httperr.HTTPStatusOf(err))
-	}
-	return false, nil
+	tool, relative, _ := f.toolScope(path)
+	return tool.client != nil && entry != nil && (client.IsPublishedResourceID(entry.ResourceID) || relative == "/" && entry.ProjectedDir)
 }
 
 // Published files use a version-bound reader instead of the mutable path and
@@ -129,11 +29,14 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 	if flags&uint32(syscall.O_ACCMODE|syscall.O_TRUNC) != uint32(syscall.O_RDONLY) {
 		return fs.Result{}, syscall.EROFS
 	}
-	remote := mountpath.ToRemote(f.rootTag, path)
+	tool, remote, _ := f.toolScope(path)
+	reader := tool.client
+	if reader == nil {
+		return fs.Result{}, syscall.ESTALE
+	}
 	cache := f.publishedOpens
 	var key publishedOpenKey
-	var started time.Time
-	var readDeadline time.Time
+	var canSeed bool
 	if cache != nil {
 		f.viewMu.Lock()
 		if mapped, ok := f.inodes.GetInode(path); !ok || mapped != entry.Ino {
@@ -145,15 +48,14 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 			f.viewMu.Unlock()
 			return fs.Result{Handle: h}, nil
 		}
-		started = cache.now()
-		if cached, ok := cache.entries[key]; ok && cached.ino == entry.Ino && cached.read != nil &&
-			cached.deadline.Sub(started) >= minPublishedOpenRemaining &&
-			cached.deadline.Round(0).Sub(started.Round(0)) >= minPublishedOpenRemaining && cache.available() {
+		if cached, ok := cache.entries[key]; ok && cached.ino == entry.Ino && cached.read != nil {
 			f.viewMu.Unlock()
-			h := f.pinnedPublishedHandle(path, entry, cached.read, key.generation, cached.deadline)
+			h := f.pinnedPublishedHandle(path, entry, cached.read, reader, key.generation)
 			if h.fs != nil {
 				h.retryBatch = func(ctx context.Context) {
-					f.fetchPublishedSmallOpen(ctx, path, entry, caller, key.generation)
+					if current, _, _ := f.toolScope(path); current.client == reader {
+						f.fetchPublishedSmallOpen(ctx, path, entry, caller, key.generation)
+					}
 				}
 			}
 			return fs.Result{Handle: h}, nil
@@ -166,9 +68,7 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 			return fs.Result{}, syscall.ESTALE
 		}
 		h := f.openPublishedSmallLocked(path, entry, key.generation)
-		if f.publishedBatchPath(path) && cache.available() {
-			readDeadline = started.Add(stagingPublishedReadWindow)
-		}
+		canSeed = f.publishedBatchPath(path)
 		f.viewMu.Unlock()
 		if h != nil {
 			return fs.Result{Handle: h}, nil
@@ -178,15 +78,15 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 	var seed client.PublishedReadSeed
 	var err error
 	var first int64
-	if !readDeadline.IsZero() {
+	if canSeed {
 		first = min(entry.Size, f.publishedBatch.cache.PublishedBlockSize())
 	}
-	if !readDeadline.IsZero() && (first > 0 || entry.Size == 0) &&
+	if canSeed && (first > 0 || entry.Size == 0) &&
 		f.budget.Charge(membudget.ClassReadCache, first) == nil {
-		read, seed, err = f.publishedReadClient.OpenPublishedReadRange(ctx, remote, entry.ResourceID, entry.Size, first)
+		read, seed, err = reader.OpenPublishedReadRange(ctx, remote, entry.ResourceID, entry.Size, first)
 		f.budget.Release(membudget.ClassReadCache, first)
 	} else {
-		read, err = f.publishedReadClient.OpenPublishedRead(ctx, remote, entry.ResourceID)
+		read, err = reader.OpenPublishedRead(ctx, remote, entry.ResourceID)
 	}
 	switch {
 	case errors.Is(err, client.ErrReadContext), client.IsNotFound(err):
@@ -196,7 +96,7 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 	case err != nil:
 		return fs.Result{}, err
 	}
-	h := f.pinnedPublishedHandle(path, entry, read, key.generation, readDeadline)
+	h := f.pinnedPublishedHandle(path, entry, read, reader, key.generation)
 	if cache != nil {
 		f.viewMu.Lock()
 		live, ok := f.inodes.GetInode(path)
@@ -204,15 +104,12 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 			f.viewMu.Unlock()
 			return fs.Result{}, syscall.ESTALE
 		}
-		if cache.available() {
-			if cached, ok := cache.entries[key]; ok && cached.ino == live {
-				cached.read = read
-				cached.deadline = started.Add(stagingPublishedReadWindow)
-				cache.entries[key] = cached
-			}
-			if first > 0 && int64(len(seed.Inline)) == first {
-				f.publishedBatch.cache.StorePublishedOwned(h.blockKey(0, first), seed.Inline, h.revision)
-			}
+		if cached, ok := cache.entries[key]; ok && cached.ino == live {
+			cached.read = read
+			cache.entries[key] = cached
+		}
+		if first > 0 && int64(len(seed.Inline)) == first {
+			f.publishedBatch.cache.StorePublishedOwned(h.blockKey(0, first), seed.Inline, h.revision)
 		}
 		f.viewMu.Unlock()
 	}
@@ -223,11 +120,10 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 	return fs.Result{Handle: h}, nil
 }
 
-func (f *FS) pinnedPublishedHandle(path string, entry *InodeEntry, read *client.PublishedRead, gen uint64, deadline time.Time) *publishedFileHandle {
-	h := &publishedFileHandle{read: read, size: entry.Size}
+func (f *FS) pinnedPublishedHandle(path string, entry *InodeEntry, read *client.PublishedRead, reader *client.Client, gen uint64) *publishedFileHandle {
+	h := &publishedFileHandle{read: read, objectClient: reader, path: path, size: entry.Size}
 	if f.publishedBatchPath(path) {
 		h.fs = f
-		h.readDeadline = deadline
 		h.gen, h.revision = gen, entry.Revision
 		h.cacheKey = f.publishedSmallCacheKey(path, entry.ResourceID, gen)
 	}
@@ -235,23 +131,25 @@ func (f *FS) pinnedPublishedHandle(path string, entry *InodeEntry, read *client.
 }
 
 type publishedFileHandle struct {
-	read       *client.PublishedRead
-	data       []byte
-	size       int64
-	budget     *membudget.Budget
-	fs         *FS
-	gen        uint64
-	revision   int64
-	cacheKey   string
-	retryOnce  sync.Once
-	retryBatch func(context.Context)
+	read         *client.PublishedRead
+	objectClient *client.Client
+	path         string
+	data         []byte
+	size         int64
+	budget       *membudget.Budget
+	fs           *FS
+	gen          uint64
+	revision     int64
+	cacheKey     string
+	retryOnce    sync.Once
+	retryBatch   func(context.Context)
 
 	// viewMu protects the handle's optional plan and redirect, independent of viewGen.
-	readDeadline time.Time
-	page         *publishedExtentPage
-	redirect     *client.PublishedReadRedirect
-	pageSerial   uint64
-	released     bool
+
+	page       *publishedExtentPage
+	redirect   *client.PublishedReadRedirect
+	pageSerial uint64
+	released   bool
 }
 
 func (h *publishedFileHandle) Read(ctx context.Context, off int64, dst []byte) (int, error) {
@@ -300,7 +198,7 @@ func (h *publishedFileHandle) readCached(ctx context.Context, off int64, dst []b
 				return n, io.ErrUnexpectedEOF
 			}
 			h.fs.viewMu.RLock()
-			if h.fs.viewGen.Load() == h.gen {
+			if current, _, _ := h.fs.toolScope(h.path); current.client == h.objectClient && h.fs.viewGen.Load() == h.gen {
 				cache.StorePublishedOwned(key, data, h.revision)
 			}
 			h.fs.viewMu.RUnlock()

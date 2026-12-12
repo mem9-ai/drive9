@@ -5,7 +5,6 @@ package fuse
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,7 +19,6 @@ import (
 	"github.com/mem9-ai/drive9/pkg/extensions/localize"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/mountcontrol"
-	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
 
 func TestUnrelatedChmodSurvivesPublishedBindingRefresh(t *testing.T) {
@@ -47,16 +45,10 @@ func TestUnrelatedChmodSurvivesPublishedBindingRefresh(t *testing.T) {
 	})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodPut && r.URL.Path == "/v1/layer-bindings"+binding:
-			var req client.LayerBindingRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.LayerID != layer2 ||
-				req.ExpectedLayerID == nil || *req.ExpectedLayerID != layer1 {
-				t.Errorf("unexpected rebind request: %+v, %v", req, err)
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			w.Header().Set("ETag", `"bound-l2"`)
-			_ = json.NewEncoder(w).Encode(client.LayerBinding{Path: binding, LayerID: layer2})
+		case r.Method == http.MethodHead && r.URL.Path == "/v1/published-layers/"+layer2+"/v1/fs/":
+			w.Header().Set("X-Drive9-Published-Layer-ID", layer2)
+			w.Header().Set("X-Dat9-Resource-ID", "published_root")
+			w.Header().Set("X-Dat9-IsDir", "true")
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
 			_ = json.NewEncoder(w).Encode(map[string]string{"tenant_id": tenant})
 		default:
@@ -70,15 +62,13 @@ func TestUnrelatedChmodSurvivesPublishedBindingRefresh(t *testing.T) {
 	terminal.paths["/src"] = &memEntry{isDir: true, mode: 0o755}
 	terminal.paths[src] = &memEntry{mode: 0o644}
 	f := newTestFS(t, terminal, gate)
-	f.rootTag, f.publishedReadClient = "/", cl
-	f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
-	f.publishedBatch = &publishedSmallBatch{root: binding, overlay: true}
+	f.rootTag = "/"
+	f.publishedOpens = &publishedOpenCache{now: time.Now}
+	f.tools = testToolMap(t, cl, binding, layer1)
+	f.publishedBatch = &publishedSmallBatch{overlay: true}
 	cb := &viewRequestFS{inner: f}
-	sw := &mountViewSwitch{
-		cfg:        MountConfig{MountPoint: t.TempDir()},
-		baseClient: cl, remoteRoot: "/", adapter: cb, current: &mountRuntime{fs: f},
-		journal: &mountstate.SwitchJournal{}, notifier: &viewCacheProbe{},
-	}
+	sw, _, _, _ := viewSwitchFixture(t)
+	sw.current.fs, sw.adapter, sw.baseClient = f, cb, cl
 	control := startViewControlFixture(t, sw)
 	entry := lookupForTest(t, f, src)
 	f.inodes.Lookup("/deps", true, 0, time.Time{})
@@ -104,22 +94,9 @@ func TestUnrelatedChmodSurvivesPublishedBindingRefresh(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("normal chmod did not reach dispatch")
 	}
-	expected := layer1
-	if _, err := cl.PutLayerBinding(ctx, binding, client.LayerBindingRequest{LayerID: layer2, ExpectedLayerID: &expected}); err != nil {
+	if _, err := mountcontrol.RequestToolMounts(ctx, control.SocketPath(), control.mountPoint(), &mountcontrol.ToolMountUpdate{Path: binding, LayerID: layer2, ExpectedLayerID: layer1}); err != nil {
 		t.Fatal(err)
 	}
-	before := f.viewGen.Load()
-	refreshed := make(chan error, 1)
-	go func() {
-		res, err := mountcontrol.RequestBindingRefresh(ctx, control.SocketPath(), mountcontrol.BindingRefreshScope{
-			Endpoint: mountcontrol.BindingRefreshEndpoint(srv.URL), Path: binding,
-		}, func() (string, error) { return tenant, nil })
-		if err == nil && !res.Matched {
-			err = errors.New("control request did not match the selected binding")
-		}
-		refreshed <- err
-	}()
-	waitFor(t, 2*time.Second, func() bool { return f.viewGen.Load() != before })
 	release()
 	select {
 	case got := <-reply:
@@ -128,9 +105,6 @@ func TestUnrelatedChmodSurvivesPublishedBindingRefresh(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("normal chmod did not finish")
-	}
-	if err := <-refreshed; err != nil {
-		t.Fatal(err)
 	}
 	info, err := terminal.stat(src)
 	live, ok := f.inodes.GetEntry(entry.NodeId)
@@ -163,8 +137,9 @@ func TestPublishedPermissionScopeUsesLiveAlias(t *testing.T) {
 	})
 	f := newTestFS(t, terminal, gate)
 	f.rootTag = "/"
-	f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
-	f.publishedBatch = &publishedSmallBatch{root: permissionTestRoot, overlay: true}
+	f.publishedOpens = &publishedOpenCache{now: time.Now}
+	f.tools = testToolMap(t, nil, permissionTestRoot, fixtureLayer)
+	f.publishedBatch = &publishedSmallBatch{overlay: true}
 	ino := f.inodes.Lookup(permissionTestPath, false, 0, time.Time{})
 	if !f.inodes.AddAlias(ino, preferred, "", 2, false, 0, time.Time{}) {
 		t.Fatal("could not install the common inode's outside alias")
@@ -249,8 +224,9 @@ func TestPublishedPermissionScopeEnteredByLinkDuringChmod(t *testing.T) {
 	}
 	f := newTestFS(t, terminal, gate, local)
 	f.rootTag = "/"
-	f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
-	f.publishedBatch = &publishedSmallBatch{root: binding, overlay: true}
+	f.publishedOpens = &publishedOpenCache{now: time.Now}
+	f.tools = testToolMap(t, nil, binding, fixtureLayer)
+	f.publishedBatch = &publishedSmallBatch{overlay: true}
 	cb := &viewRequestFS{inner: f}
 	source := lookupForTest(t, f, src)
 	parent := lookupForTest(t, f, targetDir)

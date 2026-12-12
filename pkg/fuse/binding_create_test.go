@@ -38,25 +38,11 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 	}
 	b.Seed(boundParent+"/tool", []byte("published"))
 	var boundUploads atomic.Int32
-	var sourceDeleted, bindingRemoved atomic.Bool
+	var sourceDeleted atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/v1/layer-bindings"+binding {
-			if bindingRemoved.Load() {
-				http.NotFound(w, r)
-				return
-			}
-			if r.Header.Get("Authorization") != "Bearer "+apiKey {
-				t.Error("binding query did not use the consumer mount credential")
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("ETag", "\"consumer-binding\"")
-			_, _ = io.WriteString(w, "{\"path\":\"/deps/go\",\"layer_id\":\"layer_01arz3ndektsv4rrffq69g5fav\"}")
-			return
-		}
-		path, fsRequest := strings.CutPrefix(r.URL.Path, "/v1/fs")
-		if fsRequest && (path == binding || strings.HasPrefix(path, binding+"/")) {
+		if inner, ok := strings.CutPrefix(r.URL.Path, "/v1/published-layers/"+fixtureLayer+"/v1/fs"); ok {
+			path := binding + strings.TrimSuffix(inner, "/")
+			w.Header().Set("X-Drive9-Published-Layer-ID", fixtureLayer)
 			switch r.Method {
 			case http.MethodHead:
 				if sourceDeleted.Load() {
@@ -65,7 +51,7 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 				}
 				if n, ok := b.Node(path); ok {
 					w.Header().Set("X-Dat9-IsDir", strconv.FormatBool(n.IsDir))
-					w.Header().Set("X-Dat9-Resource-ID", fmt.Sprintf("bound_%x", sha256.Sum256([]byte(path))))
+					w.Header().Set("X-Dat9-Resource-ID", fmt.Sprintf("published_%x", sha256.Sum256([]byte(path))))
 					w.Header().Set("X-Dat9-Revision", strconv.FormatInt(n.Rev, 10))
 					w.Header().Set("X-Dat9-Mode", strconv.FormatUint(uint64(n.Mode), 10))
 					w.Header().Set("Content-Length", strconv.Itoa(len(n.Data)))
@@ -81,13 +67,18 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 				_, _ = io.WriteString(w, "{\"error\":\"layer is read-only\",\"code\":\"LAYER_READ_ONLY\"}")
 				return
 			}
+			http.NotFound(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/fs"+binding) {
+			t.Errorf("unexpected workspace request %s", r.URL)
 		}
 		b.ServeHTTP(w, r)
 	}))
 	t.Cleanup(server.Close)
 
 	localRoot := t.TempDir()
-	rt, err := buildViewRuntime(MountConfig{
+	rt, err := buildViewRuntime(MountConfig{publishedTools: testToolMap(t, client.New(server.URL, apiKey), binding, fixtureLayer),
 		MountPoint:          t.TempDir(),
 		CacheDir:            t.TempDir(),
 		LocalRoot:           localRoot,
@@ -107,8 +98,8 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The server lists a direct binding under its consumer parent as a synthetic directory.
-	f.Ctx.DirCache.Put("/deps", []fs.DirEntryInfo{{Name: "go", IsDir: true, Nlink: 2, Mtime: time.Unix(0, 0)}})
+	// The mount synthesizes the entry even if the source has disappeared.
+	f.inodes.Lookup("/deps", true, 0, time.Now())
 	for _, tc := range []struct {
 		name, parent             string
 		synthetic, sourceDeleted bool
@@ -120,7 +111,14 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sourceDeleted.Store(tc.sourceDeleted)
 			t.Cleanup(func() { sourceDeleted.Store(false) })
-			parent := gofuse.InHeader{NodeId: lookupForTest(t, f, tc.parent).NodeId}
+			var entryOut gofuse.EntryOut
+			if tc.synthetic {
+				f.inodes.detachBindingPaths([]string{tc.parent})
+				f.fillEntryOut(tc.parent, &toolAncestorAttr, true, &entryOut)
+			} else {
+				entryOut = *lookupForTest(t, f, tc.parent)
+			}
+			parent := gofuse.InHeader{NodeId: entryOut.NodeId}
 			entry, ok := f.inodes.GetEntry(parent.NodeId)
 			if !ok || (tc.synthetic && entry.ResourceID != "") ||
 				(!tc.synthetic && !client.IsPublishedResourceID(entry.ResourceID)) {
@@ -205,7 +203,7 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 	t.Run("exclusive mount preserves read-only binding", func(t *testing.T) {
 		const localFile, localDir = "exclusive-local.tmp", "exclusive-local-dir"
 		localRoot := t.TempDir()
-		rt, err := buildViewRuntime(MountConfig{
+		rt, err := buildViewRuntime(MountConfig{publishedTools: testToolMap(t, client.New(server.URL, apiKey), binding, fixtureLayer),
 			MountPoint: t.TempDir(), CacheDir: t.TempDir(), Server: server.URL,
 			SyncMode: "interactive", WritePolicy: "writeback", Exclusive: true, WriteCacheFreeRatio: -1,
 			LocalRoot: localRoot, LocalOnlyPatterns: []string{boundParent + "/" + localFile, boundParent + "/" + localDir},
@@ -267,45 +265,4 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 		}
 	})
 
-	for _, remote := range []string{binding, boundParent} {
-		for _, tc := range []struct {
-			name            string
-			deleted, rebind bool
-		}{{name: "live source"}, {name: "deleted source", deleted: true}, {name: "committed rebind with no refresh", deleted: true, rebind: true}} {
-			t.Run("submount "+remote+"/"+tc.name, func(t *testing.T) {
-				sourceDeleted.Store(tc.deleted)
-				bindingRemoved.Store(tc.rebind)
-				t.Cleanup(func() {
-					sourceDeleted.Store(false)
-					bindingRemoved.Store(false)
-				})
-				rt, err := buildViewRuntime(MountConfig{
-					MountPoint: t.TempDir(), CacheDir: t.TempDir(), Server: server.URL, SyncMode: "strict",
-					WriteCacheFreeRatio: -1, Extensions: []string{"core", "writeback"},
-				}, client.New(server.URL, apiKey), remote, "binding-submount-test", mountstate.SwitchBinding{}, nil, nil, nil, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = rt.stop(context.Background()) })
-				h := gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID}
-				if tc.rebind {
-					var unbound gofuse.OpenOut
-					if st := rt.fs.OpenDir(nil, &gofuse.OpenIn{InHeader: h}, &unbound); st != gofuse.OK || unbound.Fh == 0 {
-						t.Fatalf("unbound submount OPENDIR = %v (fh=%d)", st, unbound.Fh)
-					}
-					rt.fs.ReleaseDir(&gofuse.ReleaseIn{InHeader: h, Fh: unbound.Fh})
-					bindingRemoved.Store(false) // Server committed, local notification never arrived.
-				}
-				var created gofuse.CreateOut
-				if st := rt.fs.Create(nil, &gofuse.CreateIn{InHeader: h, Flags: flags, Mode: 0o644}, name, &created); st != gofuse.Status(syscall.EROFS) || created.Fh != 0 || created.NodeId != 0 {
-					t.Fatalf("submount Create = %v, want EROFS without inode or handle (%d/%d)", st, created.NodeId, created.Fh)
-				}
-				in := &gofuse.SetAttrIn{}
-				in.InHeader, in.Valid, in.Uid = h, gofuse.FATTR_UID, 2000
-				if st := rt.fs.SetAttr(nil, in, &gofuse.AttrOut{}); st != gofuse.Status(syscall.EROFS) {
-					t.Fatalf("submount SETATTR = %v, want EROFS", st)
-				}
-			})
-		}
-	}
 }

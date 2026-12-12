@@ -2747,11 +2747,6 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		}
 		return next(ctx, op)
 	case fs.OpCreate:
-		if op.GuardRemoteCreate != nil {
-			if err := op.GuardRemoteCreate(ctx); err != nil {
-				return fs.Result{}, err
-			}
-		}
 		flags := op.Flags
 		if flags&uint32(syscall.O_CREAT) != 0 {
 			canon, cerr := pathutil.Canonicalize(op.Path)

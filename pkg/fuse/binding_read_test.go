@@ -16,33 +16,28 @@ import (
 
 func TestPublishedFuseOpenPinsBeforeFirstRead(t *testing.T) {
 	const header = "X-Drive9-Read-Context"
-	var switched, expired atomic.Bool
+	var expired atomic.Bool
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/fs/deps/go/bin/go" || r.Header.Get("Authorization") != "Bearer C" {
-			t.Errorf("unexpected read %s", r.URL)
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		version, data := "1", "old12345"
-		switch r.Header.Get(header) {
-		case "new":
-			if switched.Load() {
-				version, data = "2", "new67890"
-			}
-		case "original-1":
+		version, data, layer := "1", "old12345", fixtureLayer
+		switch r.URL.Path {
+		case fixturePrefix + "/bin/go":
 			if expired.Load() {
 				w.WriteHeader(http.StatusPreconditionFailed)
 				return
 			}
-		case "original-2":
-			version, data = "2", "new67890"
+		case "/v1/published-layers/" + secondToolLayer + "/v1/fs/bin/go":
+			version, data, layer = "2", "new67890", secondToolLayer
 		default:
-			t.Errorf("unexpected context %q", r.Header.Get(header))
-			w.WriteHeader(http.StatusPreconditionFailed)
+			t.Errorf("unexpected read %s", r.URL)
+			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set(header, "original-"+version)
-		w.Header().Set("X-Dat9-Resource-ID", "bound_"+version)
+		if r.Header.Get(header) != "" || r.Header.Get("Authorization") != "Bearer C" {
+			t.Error("wrong credentials or token")
+		}
+		w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+		w.Header().Set("ETag", "\""+version+"\"")
+		w.Header().Set("X-Dat9-Resource-ID", "published_"+version)
 		w.Header().Set("X-Dat9-Revision", "5")
 		http.ServeContent(w, r, "go", time.Time{}, strings.NewReader(data))
 	}))
@@ -50,7 +45,8 @@ func TestPublishedFuseOpenPinsBeforeFirstRead(t *testing.T) {
 
 	f := newTestFS(t, newMemCore())
 	f.defaultPermissions = true
-	f.rootTag, f.publishedReadClient = "/deps", client.New(s.URL, "C")
+	cl := client.New(s.URL, "C")
+	f.tools = testToolMap(t, cl, "/go", fixtureLayer)
 	now := time.Now()
 	f.inodes.Lookup("/go", true, 0, now)
 	f.inodes.Lookup("/go/bin", true, 0, now)
@@ -80,11 +76,11 @@ func TestPublishedFuseOpenPinsBeforeFirstRead(t *testing.T) {
 		return status
 	}
 
-	oldIno, oldFD := open("bound_1")
-	switched.Store(true)
-	_, paths := f.prepareBindingRefresh("/go")
-	f.refreshBindingCaches("/go", paths)
-	newIno, newFD := open("bound_2")
+	oldIno, oldFD := open("published_1")
+	f.tools.Store(testToolMap(t, cl, "/go", secondToolLayer).Load())
+	_, paths := f.preparePathRefresh("/go", "/go")
+	f.refreshPathCaches("/go", "/go", paths)
+	newIno, newFD := open("published_2")
 	if oldIno == newIno {
 		t.Fatal("new open reused the old inode")
 	}

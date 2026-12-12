@@ -138,16 +138,11 @@ func (c *Client) GetLayer(ctx context.Context, ref string) (*LayerInfo, error) {
 }
 
 func (c *Client) doLayerJSON(ctx context.Context, method, endpoint string, reqBody, dst any) error {
-	_, err := c.doLayerRequest(ctx, method, endpoint, nil, reqBody, dst)
-	return err
-}
-
-func (c *Client) doLayerRequest(ctx context.Context, method, endpoint string, headers http.Header, reqBody, dst any) (http.Header, error) {
 	var bodyReader *bytes.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		bodyReader = bytes.NewReader(raw)
 	} else {
@@ -155,24 +150,21 @@ func (c *Client) doLayerRequest(ctx context.Context, method, endpoint string, he
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, method, c.baseURL+endpoint, bodyReader)
 	if err != nil {
-		return nil, err
-	}
-	for name, values := range headers {
-		httpReq.Header[name] = values
+		return err
 	}
 	if reqBody != nil {
 		httpReq.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.do(httpReq)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
-		return nil, readError(resp)
+		return readError(resp)
 	}
 	if dst != nil {
 		err = json.NewDecoder(resp.Body).Decode(dst)
 	}
-	return resp.Header, err
+	return err
 }

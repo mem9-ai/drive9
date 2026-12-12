@@ -979,7 +979,7 @@ func (c *Cache) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, err
 			// the directory's miss window; two misses within a second
 			// batch-stat the siblings into the namespace cache.
 			hint := op.PublishedAttr
-			if fs.IsNotFound(err) && res.PublishedPathMiss == nil &&
+			if !op.SkipRemotePrefetch && fs.IsNotFound(err) && res.PublishedPathMiss == nil &&
 				(hint == nil || hint.Path != op.Path || !hint.Missing) {
 				c.dirs.noteMiss(ctx, op.Path)
 			}
@@ -993,6 +993,9 @@ func (c *Cache) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, err
 		res, err := next(ctx, op)
 		if err != nil {
 			return res, err
+		}
+		if op.SkipRemotePrefetch {
+			return res, nil
 		}
 		if snapshot := op.ListSnapshot; snapshot != nil && (snapshot.Used || snapshot.PositiveOnly) && snapshot.Path == op.Path {
 			return res, nil

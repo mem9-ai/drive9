@@ -152,8 +152,8 @@ type ExtentWritePlan struct {
 // GetExtentReadPlan fetches the block read plan covering [start, end] (end
 // inclusive; end < 0 means open-ended) of an extent-layout file. Non-extent
 // responses fail with ErrExtentNotServed so callers can fall back to the
-// classic read path. Published files require OpenPublishedRead followed by
-// PublishedRead.GetExtentReadPlan so all pages use the same binding.
+// classic read path. WithPublishedLayer fixes the layer for all pages. A
+// PublishedRead also checks the file identity and ETag on every continuation.
 func (c *Client) GetExtentReadPlan(ctx context.Context, path string, start, end int64) (*ExtentReadPlan, error) {
 	return c.getExtentReadPlan(ctx, path, start, end, nil, false)
 }
@@ -179,9 +179,6 @@ func (c *Client) getExtentReadPlan(ctx context.Context, path string, start, end 
 	}
 	if resp.StatusCode >= 300 {
 		return nil, readError(resp)
-	}
-	if pinned == nil && selection.token != "" {
-		return nil, fmt.Errorf("%w: use OpenPublishedRead to fetch extent plans for a published file", ErrReadContext)
 	}
 	return decodeExtentReadPlan(resp, selection, start, end, bounded)
 }
@@ -222,7 +219,7 @@ func decodeExtentReadPlan(resp *http.Response, selection readSelection, start, e
 			}
 		}
 	}
-	if selection.token != "" {
+	if selection.fixed {
 		windowEnd := plan.Size
 		if end >= 0 && end < plan.Size {
 			windowEnd = end + 1
@@ -471,6 +468,13 @@ func (c *Client) FetchExtentBlockRange(ctx context.Context, blockURL string, off
 	}
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
+		if c.publishedLayer != "" {
+			end, err := validatePartialContentRange(resp, offset, offset+length-1)
+			if err != nil || end != offset+length-1 {
+				_ = resp.Body.Close()
+				return nil, fmt.Errorf("invalid published object range %d+%d", offset, length)
+			}
+		}
 		return &cappedBody{rc: resp.Body, remaining: length}, nil
 	case http.StatusOK:
 		// The object server ignored Range and returned the whole object:

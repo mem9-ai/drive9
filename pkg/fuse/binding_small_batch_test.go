@@ -34,7 +34,6 @@ import (
 func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	const (
 		binding       = "/deps/go"
-		bindURL       = "/v1/layer-bindings" + binding
 		listURL       = "/v1/fs" + binding
 		batchURL      = "/v1/fs:batch-read-small"
 		tenant        = "consumer-filesystem"
@@ -52,14 +51,12 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	resource := func(v int, name string) string {
 		switch name {
 		case "":
-			return fmt.Sprintf("bound_%064x", v*10)
+			return fmt.Sprintf("published_%064x", v*10)
 		default:
-			return fmt.Sprintf("bound_%064x", v*10+slices.Index(files, name)+1)
+			return fmt.Sprintf("published_%064x", v*10+slices.Index(files, name)+1)
 		}
 	}
-	var version atomic.Int32
 	var holdPage atomic.Bool
-	version.Store(1)
 	fenceHeld, releaseFence := make(chan struct{}), make(chan struct{})
 	unblockFence := sync.OnceFunc(func() { close(releaseFence) })
 	defer unblockFence()
@@ -86,17 +83,38 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 			http.Error(w, "wrong credential", http.StatusUnauthorized)
 			return
 		}
-		req := r.Method + " " + r.URL.Path
-		if query := r.URL.Query().Encode(); query != "" {
-			req += "?" + query
+		if r.Header.Get(contextHeader) != "" {
+			t.Error("unexpected read token")
 		}
-		if selected := r.Header.Get(contextHeader); selected != "" {
-			req += " " + selected
+		v := 1
+		path := r.URL.Path
+		if id, rel, ok := strings.Cut(strings.TrimPrefix(path, "/v1/published-layers/"), "/v1/fs"); ok && id != "" {
+			if id == secondToolLayer {
+				v = 2
+			} else if id != fixtureLayer {
+				t.Errorf("wrong published ID %q", id)
+			}
+			w.Header().Set("X-Drive9-Published-Layer-ID", id)
+			if rel == ":batch-read-small" {
+				path = batchURL
+			} else {
+				path = listURL + strings.TrimSuffix(rel, "/")
+			}
+			if r.Method == http.MethodHead && rel == "/" && v == 2 {
+				w.Header().Set("X-Dat9-IsDir", "true")
+				w.Header().Set("X-Dat9-Resource-ID", resource(v, ""))
+				return
+			}
+		} else if path != "/v1/status" && path != "/v1/fs/deps" {
+			t.Errorf("unexpected workspace access %q", path)
+		}
+		req := r.Method + " " + path
+		if q := r.URL.Query().Encode(); q != "" {
+			req += "?" + q
 		}
 		mu.Lock()
 		requests = append(requests, req)
 		mu.Unlock()
-		v := int(version.Load())
 		writeJSON := func(body any) {
 			w.Header().Set("Content-Type", "application/json")
 			if err := json.NewEncoder(w).Encode(body); err != nil {
@@ -104,34 +122,23 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 			}
 		}
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == bindURL:
-			if holdBatchFence.Swap(false) {
-				close(batchHeld)
-				select {
-				case <-releaseBatch:
-				case <-r.Context().Done():
-					return
-				}
-			}
-			w.Header().Set("ETag", strconv.Quote(fmt.Sprintf("%026d", v)))
-			writeJSON(client.LayerBinding{Path: binding, LayerID: fmt.Sprintf("layer_%026d", v)})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
+		case r.Method == http.MethodGet && path == "/v1/status":
 			writeJSON(map[string]string{"tenant_id": tenant})
-		case r.Method == http.MethodHead && r.URL.Path == "/v1/fs/deps":
+		case r.Method == http.MethodHead && path == "/v1/fs/deps":
 			w.Header().Set("X-Dat9-IsDir", "true")
 			w.Header().Set("X-Dat9-Mode", "493")
-		case r.Method == http.MethodHead && r.URL.Path == listURL:
+		case r.Method == http.MethodHead && path == listURL:
 			w.Header().Set("X-Dat9-IsDir", "true")
 			w.Header().Set("X-Dat9-Mode", "365")
 			w.Header().Set("X-Dat9-Resource-ID", resource(v, ""))
-		case r.Method == http.MethodGet && r.URL.Path == listURL && r.URL.Query().Get("list") == "1":
+		case r.Method == http.MethodGet && path == listURL && r.URL.Query().Get("list") == "1":
 			entries := make([]client.FileInfo, 0, len(files))
 			for _, name := range files {
 				entries = append(entries, client.FileInfo{Name: name, Size: int64(len(payload(v, name))), Mtime: 123, Revision: revision, Mode: 0o444, HasMode: true, ResourceID: resource(v, name), Nlink: 1})
 			}
 			switch r.URL.Query().Get("after") {
 			case "":
-				writeJSON(map[string]any{"entries": entries[:2], "next": "page/2"})
+				writeJSON(map[string]any{"entry": client.FileInfo{Name: "go", IsDir: true, Mode: 0o555, HasMode: true, ResourceID: resource(v, "")}, "entries": entries[:2], "next": "page/2"})
 			case "page/2":
 				if holdOldEpoch.Swap(false) {
 					close(epochHeld)
@@ -149,11 +156,20 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 						return
 					}
 				}
-				writeJSON(map[string]any{"entries": entries[2:]})
+				writeJSON(map[string]any{"entry": client.FileInfo{Name: "go", IsDir: true, Mode: 0o555, HasMode: true, ResourceID: resource(v, "")}, "entries": entries[2:]})
 			default:
 				t.Errorf("unexpected list cursor: %s", r.URL)
 			}
-		case r.Method == http.MethodPost && r.URL.Path == batchURL:
+		case r.Method == http.MethodPost && path == batchURL:
+			if holdBatchFence.Swap(false) {
+				close(batchHeld)
+				select {
+				case <-releaseBatch:
+				case <-r.Context().Done():
+					return
+				}
+			}
+
 			var body struct {
 				Paths []string
 			}
@@ -162,13 +178,13 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 				http.Error(w, "bad batch", http.StatusBadRequest)
 				return
 			}
-			if !slices.Equal(body.Paths, []string{binding + "/a.go", binding + "/b.go"}) &&
-				!slices.Equal(body.Paths, []string{binding + "/external.go"}) {
+			if !slices.Equal(body.Paths, []string{"/a.go", "/b.go"}) &&
+				!slices.Equal(body.Paths, []string{"/external.go"}) {
 				t.Errorf("unexpected batch paths %v", body.Paths)
 			}
 			results := make([]client.BatchReadSmallResult, 0, len(body.Paths))
 			for _, path := range body.Paths {
-				name := strings.TrimPrefix(path, binding+"/")
+				name := strings.TrimPrefix(path, "/")
 				data := payload(v, name)
 				result := client.BatchReadSmallResult{Path: path, Status: http.StatusOK, Data: []byte(data), Size: int64(len(data)), Revision: revision}
 				if name == "external.go" {
@@ -177,41 +193,22 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 				results = append(results, result)
 			}
 			writeJSON(map[string]any{"results": results})
-		case strings.HasPrefix(r.URL.Path, listURL+"/"):
-			name := strings.TrimPrefix(r.URL.Path, listURL+"/")
+		case strings.HasPrefix(path, listURL+"/"):
+			name := strings.TrimPrefix(path, listURL+"/")
 			if !slices.Contains(files, name) || (r.Method != http.MethodHead && r.Method != http.MethodGet) {
 				t.Errorf("unexpected request %s", req)
 				http.NotFound(w, r)
 				return
 			}
-			switch selected := r.Header.Get(contextHeader); selected {
-			case "new":
-				if got := r.Header.Get("Range"); got != fmt.Sprintf("bytes=0-%d", min(len(payload(v, name)), 50_000)-1) {
-					t.Errorf("OPEN probe range = %q", got)
-				}
-			case "version-1":
-				v = 1
-			case "version-2":
-				v = 2
-			case "":
-				if r.Method == http.MethodGet {
-					t.Error("published GET has no read context")
-				}
-			default:
-				t.Errorf("unexpected read context %q", selected)
-			}
 			id := resource(v, name)
-			if strings.HasPrefix(r.Header.Get(contextHeader), "version-") && r.Header.Get("If-Match") != strconv.Quote(id) {
-				t.Errorf("pinned GET %s did not preserve the file ETag", r.URL)
+			if got := r.Header.Get("If-Match"); got != "" && got != strconv.Quote(id) {
+				t.Errorf("pinned GET lost validator: %s", got)
 			}
 			data := payload(v, name)
 			w.Header().Set("X-Dat9-Resource-ID", id)
 			w.Header().Set("X-Dat9-Mode", "292")
 			w.Header().Set("X-Dat9-Revision", strconv.Itoa(revision))
 			w.Header().Set("ETag", strconv.Quote(id))
-			if r.Method == http.MethodGet {
-				w.Header().Set(contextHeader, fmt.Sprintf("version-%d", v))
-			}
 			http.ServeContent(w, r, name, time.Time{}, strings.NewReader(data))
 		default:
 			t.Errorf("unexpected request %s", req)
@@ -259,13 +256,17 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	base.Attach(f.Ctx.DirCache.(core.NamespaceCache))
-	f.rootTag, f.publishedReadClient = "/", cl
-	f.publishedOpens = &publishedOpenCache{registered: func() bool { return true }, now: time.Now}
-	f.publishedBatch = &publishedSmallBatch{root: binding, cache: readCache, overlay: true}
+	installPublishedTestRoute(t, f, cl, binding, false)
+	f.publishedOpens = &publishedOpenCache{now: time.Now}
+	f.publishedBatch = &publishedSmallBatch{cache: readCache, overlay: true}
 	callbacks := &viewRequestFS{inner: f}
 	notifier := &viewCacheProbe{}
-	switcher := &mountViewSwitch{baseClient: cl, remoteRoot: "/", adapter: callbacks, current: &mountRuntime{fs: f}, notifier: notifier}
-
+	switcher, _, _, _ := viewSwitchFixture(t)
+	switcher.current.fs, switcher.adapter, switcher.baseClient, switcher.notifier = f, callbacks, cl, notifier
+	switchLayer := func(ctx context.Context, id, old string) error {
+		_, err := switcher.toolMounts(ctx, &mountcontrol.ToolMountUpdate{Path: binding, LayerID: id, ExpectedLayerID: old})
+		return err
+	}
 	expectRequests := func(want ...string) {
 		t.Helper()
 		if got := drainRequests(); !slices.Equal(got, want) {
@@ -342,7 +343,7 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	l1 := lookup(deps.NodeId, "go")
 	expectRequests("GET /v1/status", "HEAD /v1/fs/deps", "HEAD "+listURL)
 	openDir(l1.NodeId)
-	firstDirectoryRequests := []string{"GET " + bindURL, "GET " + listURL + "?limit=128&list=1", "GET " + listURL + "?after=page%2F2&limit=128&list=1", "GET " + bindURL}
+	firstDirectoryRequests := []string{"GET " + listURL + "?limit=128&list=1&lookup=1", "GET " + listURL + "?after=page%2F2&limit=128&list=1&lookup=1"}
 	expectRequests(firstDirectoryRequests...)
 	openDir(l1.NodeId)
 	expectRequests()
@@ -354,13 +355,13 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	callbacks.ReleaseDir(&gofuse.ReleaseIn{InHeader: header(venv.NodeId), Fh: localDir.Fh})
 	expectRequests()
 	old := open(l1.NodeId, "a.go")
-	expectRequests("POST "+batchURL, "GET "+bindURL)
+	expectRequests("POST " + batchURL)
 	read(open(l1.NodeId, "b.go"), payload(1, "b.go"))
 	expectRequests()
 	read(open(l1.NodeId, "external.go"), payload(1, "external.go"))
-	expectRequests("POST "+batchURL, "GET "+bindURL, "GET "+listURL+"/external.go new")
+	expectRequests("POST "+batchURL, "GET "+listURL+"/external.go")
 	read(open(l1.NodeId, "large.go"), payload(1, "large.go")[:32])
-	expectRequests("GET " + listURL + "/large.go new")
+	expectRequests("GET " + listURL + "/large.go")
 
 	// The open-but-unread descriptor must survive loss of the directory's shared bytes.
 	cacheKey := f.publishedSmallCacheKey(binding+"/a.go", resource(1, "a.go"), f.viewGen.Load())
@@ -371,17 +372,12 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	if _, ok := readCache.ReadCached(cacheKey, revision); ok {
 		t.Fatal("old entry was not evicted")
 	}
-	version.Store(2)
-	refresh := mountcontrol.BindingRefreshRequest{
-		BindingRefreshScope: mountcontrol.BindingRefreshScope{Endpoint: mountcontrol.BindingRefreshEndpoint(server.URL), Path: binding},
-		TenantID:            tenant,
-	}
-	if err := switcher.refreshLayerBinding(t.Context(), refresh); err != nil {
+	if err := switchLayer(t.Context(), secondToolLayer, fixtureLayer); err != nil {
 		t.Fatal(err)
 	}
 	expectRequests()
 	l2 := lookup(lookup(gofuse.FUSE_ROOT_ID, "deps").NodeId, "go")
-	expectRequests("HEAD /v1/fs/deps", "HEAD "+listURL)
+	expectRequests() // The unchanged workspace parent remains cached.
 	openDir(l2.NodeId)
 	expectRequests(firstDirectoryRequests...)
 	fresh := open(l2.NodeId, "a.go")
@@ -390,7 +386,7 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	}
 	read(fresh, payload(2, "a.go"))
 	read(old, payload(1, "a.go"))
-	expectRequests("POST "+batchURL, "GET "+bindURL)
+	expectRequests("POST " + batchURL)
 
 	// Hold a second L2 LIST page past a local refresh frontier.
 	readCache.InvalidateAll()
@@ -398,27 +394,17 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	f.viewMu.Lock()
 	delete(f.publishedBatch.dirs, binding)
 	f.viewMu.Unlock()
-	gen := f.viewGen.Load()
-	oldKey := f.publishedSmallCacheKey(binding+"/a.go", resource(2, "a.go"), gen)
-	nextKey := f.publishedSmallCacheKey(binding+"/a.go", resource(2, "a.go"), gen+1)
-	notifier.inode = func(uint64) gofuse.Status {
-		for _, key := range []string{oldKey, nextKey} {
-			if _, ok := readCache.ReadCached(key, revision); ok {
-				t.Error("late directory batch was stored before kernel notification")
-			}
-		}
-		if _, kind := f.Ctx.DirCache.(core.NamespaceCache).LookupNamespace(binding, "a.go"); kind == fs.LookupPositive {
-			t.Error("late directory metadata was installed before notification")
-		}
-		return gofuse.OK
-	}
 	holdPage.Store(true)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	dirDone := make(chan gofuse.Status, 1)
 	go func() {
 		var out gofuse.OpenOut
-		dirDone <- callbacks.OpenDir(ctx.Done(), &gofuse.OpenIn{InHeader: header(l2.NodeId)}, &out)
+		st := callbacks.OpenDir(ctx.Done(), &gofuse.OpenIn{InHeader: header(l2.NodeId)}, &out)
+		if out.Fh != 0 {
+			callbacks.ReleaseDir(&gofuse.ReleaseIn{InHeader: header(l2.NodeId), Fh: out.Fh})
+		}
+		dirDone <- st
 	}()
 	select {
 	case <-fenceHeld:
@@ -427,9 +413,8 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("second LIST page was never requested")
 	}
-	version.Store(1)
 	refreshDone := make(chan error, 1)
-	go func() { refreshDone <- switcher.refreshLayerBinding(ctx, refresh) }()
+	go func() { refreshDone <- switchLayer(ctx, fixtureLayer, secondToolLayer) }()
 	waitFor(t, 2*time.Second, func() bool {
 		callbacks.admission.mu.Lock()
 		defer callbacks.admission.mu.Unlock()
@@ -438,8 +423,8 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	unblockFence()
 	select {
 	case status := <-dirDone:
-		if status != gofuse.EAGAIN {
-			t.Fatalf("late OPENDIR = %v, want EAGAIN", status)
+		if status != gofuse.OK {
+			t.Fatalf("admitted L2 OPENDIR = %v", status)
 		}
 	case <-ctx.Done():
 		t.Fatal("late OPENDIR did not return")
@@ -454,39 +439,30 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	}
 
 	// An OPEN can be waiting for a chunk even though the full directory
-	// was already delivered successfully. Its final ETag may arrive late.
+	// was already delivered successfully. Its batch response may arrive late.
 	l1again := lookup(lookup(gofuse.FUSE_ROOT_ID, "deps").NodeId, "go")
 	openDir(l1again.NodeId)
 	file := lookup(l1again.NodeId, "a.go")
-	gen = f.viewGen.Load()
-	lateKey := f.publishedSmallCacheKey(binding+"/a.go", resource(1, "a.go"), gen)
-	notifier.inode = func(uint64) gofuse.Status {
-		if _, ok := readCache.ReadCached(lateKey, revision); ok {
-			t.Error("late OPEN batch seeded the old view")
-		}
-		return gofuse.OK
+	if _, ok := f.inodes.GetInode(binding + "/b.go"); ok {
+		t.Fatal("late L2 inode survived the switch")
 	}
 	holdBatchFence.Store(true)
 	batchCtx, batchCancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer batchCancel()
+	var late gofuse.OpenOut
 	openDone := make(chan gofuse.Status, 1)
 	go func() {
-		var out gofuse.OpenOut
-		status := callbacks.Open(batchCtx.Done(), &gofuse.OpenIn{InHeader: header(file.NodeId)}, &out)
-		if out.Fh != 0 {
-			t.Error("late batch OPEN handed out a handle")
-		}
+		status := callbacks.Open(batchCtx.Done(), &gofuse.OpenIn{InHeader: header(file.NodeId)}, &late)
 		openDone <- status
 	}()
 	select {
 	case <-batchHeld:
 	case status := <-openDone:
-		t.Fatalf("OPEN unexpectedly finished before the final ETag: %v", status)
+		t.Fatalf("OPEN unexpectedly finished before the batch response: %v", status)
 	case <-batchCtx.Done():
-		t.Fatal("batch did not reach final ETag")
+		t.Fatal("batch did not reach batch response")
 	}
-	version.Store(2)
-	go func() { refreshDone <- switcher.refreshLayerBinding(batchCtx, refresh) }()
+	go func() { refreshDone <- switchLayer(batchCtx, secondToolLayer, fixtureLayer) }()
 	waitFor(t, 2*time.Second, func() bool {
 		callbacks.admission.mu.Lock()
 		defer callbacks.admission.mu.Unlock()
@@ -495,8 +471,8 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	unblockBatch()
 	select {
 	case status := <-openDone:
-		if status != gofuse.Status(syscall.ESTALE) {
-			t.Fatalf("late batch OPEN = %v, want ESTALE", status)
+		if status != gofuse.OK || late.Fh == 0 {
+			t.Fatalf("admitted L1 OPEN = %v, fh=%d", status, late.Fh)
 		}
 	case <-batchCtx.Done():
 		t.Fatal("late batch OPEN did not return")
@@ -510,7 +486,12 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 		t.Fatal("second binding refresh did not finish")
 	}
 
-	// The mount generation and server ETag stay unchanged here. A later
+	defer callbacks.Release(nil, &gofuse.ReleaseIn{InHeader: header(file.NodeId), Fh: late.Fh})
+	read(descriptor{header: header(file.NodeId), fh: late.Fh}, payload(1, "a.go"))
+	if _, ok := f.inodes.GetInode(binding + "/a.go"); ok {
+		t.Fatal("late L1 inode survived the switch")
+	}
+	// The mount generation and explicit layer stay unchanged here. A later
 	// OPENDIR must not join a LIST started before the local path epoch moved.
 	current := lookup(lookup(gofuse.FUSE_ROOT_ID, "deps").NodeId, "go")
 	holdOldEpoch.Store(true)
@@ -555,6 +536,7 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	case <-epochCtx.Done():
 		t.Fatal("old epoch OPENDIR did not finish")
 	}
+	read(open(current.NodeId, "a.go"), payload(2, "a.go"))
 	if f.viewGen.Load() != sameView {
 		t.Fatal("the epoch regression must exercise a single mount generation")
 	}

@@ -89,8 +89,7 @@ type Attr struct {
 // IsDir reports whether the attribute describes a directory.
 func (a Attr) IsDir() bool { return a.Kind == KindDir }
 
-// IsProjectedDirectory reports the server's identity-free projection shape.
-// It is a candidate for an exact binding lookup, not proof of a binding.
+// IsProjectedDirectory reports an identity-free, synthetic mount directory.
 func (a Attr) IsProjectedDirectory() bool {
 	return a.IsDir() && a.ResourceID == "" && a.Nlink == 2 && a.Rev == 0 && a.Size == 0 &&
 		!a.HasMode && a.Mtime.Unix() == 0
@@ -260,10 +259,40 @@ type ListSnapshot struct {
 	PositiveOnly bool // confirmed prefix is eligible for batch reads, never a complete listing
 }
 
-// LookupSnapshot lets Core try a combined lookup on a cold, exact remote path.
+// LookupSnapshot lets the terminal try a combined lookup on a cold, exact remote path.
 type LookupSnapshot struct {
 	Path, RemotePath string
 	Load             func(context.Context) (Result, bool, error)
+}
+
+// Resolve consumes the snapshot only for the current local and remote paths.
+func (s *LookupSnapshot) Resolve(ctx context.Context, path, remote string) (Result, bool, error) {
+	if s == nil || s.Path != path || s.RemotePath != remote {
+		return Result{}, false, nil
+	}
+	return s.Load(ctx)
+}
+
+// ResolveNamespaceHint serves a verified attribute or complete listing for this operation.
+func (op *Op) ResolveNamespaceHint(ctx context.Context) (Result, bool, error) {
+	switch op.Kind {
+	case OpLookup, OpGetAttr:
+		if hint := op.PublishedAttr; hint != nil && hint.Path == op.Path {
+			if hint.Missing {
+				return Result{UsedPublishedMiss: true}, true, ErrNotFound
+			}
+			attr := hint.Attr
+			return Result{Attr: &attr}, true, nil
+		}
+	case OpList:
+		if snapshot := op.ListSnapshot; snapshot != nil && snapshot.Path == op.Path {
+			if entries := snapshot.Load(ctx); entries != nil {
+				snapshot.Used = true
+				return Result{Entries: entries}, true, nil
+			}
+		}
+	}
+	return Result{}, false, nil
 }
 
 // LocalSetAttrOutcome records the backing path and chmod result in a guarded SETATTR.
@@ -297,9 +326,8 @@ type Op struct {
 	// answer the open from it instead of re-stating the remote; nil means the
 	// facade has no usable row and the terminal must probe.
 	OpenAttr *Attr
-	// GuardRemoteCreate runs before a remote data plane claims a kernel create
-	// or queues an asynchronous mkdir. A local overlay can handle either first.
-	GuardRemoteCreate func(context.Context) error
+	// SkipRemotePrefetch keeps mutable workspace I/O away from a projected namespace.
+	SkipRemotePrefetch bool
 	// ExtentClassicConfirmed is set by extent.Handler when it positively
 	// verified (via remote StatLocal or its classic cache) that an existing
 	// open targets a classic/multipart object rather than an extent object.
@@ -358,9 +386,8 @@ type Op struct {
 
 // PublishedPathMiss is the proof from a remote HEAD at the full remote Path.
 type PublishedPathMiss struct {
-	Path        string
-	LayerID     string
-	BindingETag string
+	Path    string
+	LayerID string
 }
 
 // Result is the operation reply; which fields are meaningful depends on
