@@ -171,3 +171,22 @@ func TestPublishedReadRedirectUsesOnlyObjectRange(t *testing.T) {
 		t.Fatalf("GETs: Drive9=%d object=%d", driveGets.Load(), objectGets.Load())
 	}
 }
+
+func TestOpenPublishedReadRangeEmptyRequiresSelectedLayer(t *testing.T) {
+	for _, layer := range []string{"", "layer_01arz3ndektsv4rrffq69g5faw"} {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Dat9-Resource-ID", "published_L1")
+			w.Header().Set("ETag", `"v1"`)
+			w.Header().Set("Content-Range", "bytes */0")
+			if layer != "" {
+				w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+			}
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		}))
+		t.Cleanup(s.Close)
+		read, _, err := publishedClientForTest(t, s.URL, "consumer", testSmallDirLayer).OpenPublishedReadRange(t.Context(), "/empty", "published_L1", 0, 0)
+		if read != nil || !errors.Is(err, ErrInvalidViewRequest) {
+			t.Fatalf("layer=%q read=%v err=%v", layer, read, err)
+		}
+	}
+}

@@ -208,8 +208,7 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 		t.Fatal(err)
 	}
 	rt, err := buildViewRuntime(MountConfig{publishedTools: testToolMap(t, client.New(server.URL, apiKey), binding, layer),
-		credentialScope: publishedScopeOwner,
-		MountPoint:      t.TempDir(), CacheDir: t.TempDir(), LocalRoot: localRoot, Server: server.URL,
+		MountPoint: t.TempDir(), CacheDir: t.TempDir(), LocalRoot: localRoot, Server: server.URL,
 		Profile: "coding-agent", Extensions: []string{"core", "cache", "localize"}, SyncMode: "strict",
 		CacheSize: 1 << 20, ReadDirPrefetch: partial,
 		PrefetchMaxFiles: batchSize, PrefetchMaxFileBytes: 50_000, PrefetchMaxBytes: byteBudget,

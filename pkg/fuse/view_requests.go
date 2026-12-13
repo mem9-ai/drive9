@@ -72,7 +72,7 @@ func (v *viewRequestFS) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, 
 }
 
 func (v *viewRequestFS) Forget(nodeid, nlookup uint64) {
-	leave := v.admission.enterCleanup(v.requestPath(func() uint64 { return nodeid }, ""))
+	leave := v.admission.enterCleanup(v.inodePaths(func() uint64 { return nodeid }, false)...)
 	defer leave()
 	v.currentTarget().fs.Forget(nodeid, nlookup)
 }
@@ -93,7 +93,7 @@ func (v *viewRequestFS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn,
 }
 
 func (v *viewRequestFS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofuse.AttrOut) (code gofuse.Status) {
-	leave, err := v.admission.enter(v.requestPath(func() uint64 { return input.NodeId }, ""))
+	leave, err := v.admission.enter(v.inodePaths(func() uint64 { return input.NodeId }, true)...)
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -216,7 +216,7 @@ func (v *viewRequestFS) ListXAttr(cancel <-chan struct{}, header *gofuse.InHeade
 }
 
 func (v *viewRequestFS) SetXAttr(cancel <-chan struct{}, input *gofuse.SetXAttrIn, attr string, data []byte) gofuse.Status {
-	leave, err := v.admission.enter(v.requestPath(func() uint64 { return input.NodeId }, ""))
+	leave, err := v.admission.enter(v.inodePaths(func() uint64 { return input.NodeId }, true)...)
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -225,7 +225,7 @@ func (v *viewRequestFS) SetXAttr(cancel <-chan struct{}, input *gofuse.SetXAttrI
 }
 
 func (v *viewRequestFS) RemoveXAttr(cancel <-chan struct{}, header *gofuse.InHeader, attr string) (code gofuse.Status) {
-	leave, err := v.admission.enter(v.requestPath(func() uint64 { return header.NodeId }, ""))
+	leave, err := v.admission.enter(v.inodePaths(func() uint64 { return header.NodeId }, true)...)
 	if err != nil {
 		return gofuse.EAGAIN
 	}
@@ -247,7 +247,7 @@ func (v *viewRequestFS) Create(cancel <-chan struct{}, input *gofuse.CreateIn, n
 	return target.Create(cancel, input, name, out)
 }
 
-// OPEN, RELEASE and the binding preflight must agree on all live names.
+// Inode callbacks and the binding preflight must agree on all live names.
 func (m *InodeToPath) handlePathsLocked(ino uint64, path string) []viewPath {
 	entry := m.byInode[ino]
 	if path == "" && entry != nil && !entry.Detached {
@@ -264,13 +264,22 @@ func (m *InodeToPath) handlePathsLocked(ino uint64, path string) []viewPath {
 	return paths
 }
 
-func (v *viewRequestFS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut) (status gofuse.Status) {
-	var paths []viewPath
-	if f, ok := v.currentTarget().fs.(*FS); ok && f.tools != nil {
-		f.inodes.mu.RLock()
-		paths = f.inodes.handlePathsLocked(input.NodeId, "")
-		f.inodes.mu.RUnlock()
+func (v *viewRequestFS) inodePaths(node func() uint64, mutation bool) []viewPath {
+	f, ok := v.currentTarget().fs.(*FS)
+	if !ok || f.tools == nil {
+		return nil
 	}
+	f.inodes.mu.RLock()
+	paths := f.inodes.handlePathsLocked(node(), "")
+	f.inodes.mu.RUnlock()
+	for i := range paths {
+		paths[i].mutation = mutation
+	}
+	return paths
+}
+
+func (v *viewRequestFS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut) (status gofuse.Status) {
+	paths := v.inodePaths(func() uint64 { return input.NodeId }, false)
 	leave, err := v.admission.enter(paths...)
 	if err != nil {
 		return gofuse.EAGAIN

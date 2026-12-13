@@ -90,12 +90,15 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 		return nil, fmt.Errorf("fuse: switch scope: %w", err)
 	}
 	var seedTools map[string]string
-	if layerRef == "" && cfg.Token == "" && cfg.credentialScope != publishedScopeRestricted {
+	if layerRef == "" && cfg.Token == "" {
 		selection, err := mountstate.ReadToolMounts(scope)
 		if err != nil {
 			return nil, err
 		}
 		if selection != nil || cfg.PublishedTools != nil {
+			if verifyPublishedCredential(ctx, cfg) != publishedScopeOwner {
+				return nil, errors.New("published tools require verified whole-drive credentials")
+			}
 			initialTools := selection == nil
 			if initialTools {
 				selection = cfg.PublishedTools

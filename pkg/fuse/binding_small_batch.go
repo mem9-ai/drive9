@@ -188,7 +188,11 @@ func (b *publishedSmallBatch) fetch(ctx context.Context, timeout time.Duration, 
 		select {
 		case b.slots <- struct{}{}:
 			defer func() { <-b.slots }()
-			return fn(ctx)
+			// Each waiter may leave independently. Bound the shared fetch
+			// by the same budget even if the first waiter cancels.
+			shared, stop := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+			defer stop()
+			return fn(shared)
 		default:
 			return nil, nil
 		}

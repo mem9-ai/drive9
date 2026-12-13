@@ -403,14 +403,7 @@ func New(opts Options) (*FS, error) {
 		// directory handles' snapshots (a live enumeration would otherwise
 		// replay the pre-reset entries for the rest of its pages).
 		f.viewMu.Lock()
-		f.viewGen.Add(1)
-		if f.publishedOpens != nil {
-			clear(f.publishedOpens.entries)
-		}
-		if f.publishedBatch != nil {
-			clear(f.publishedBatch.dirs)
-			f.publishedBatch.headMisses = publishedHeadMisses{}
-		}
+		f.advancePublishedViewLocked()
 		if e.Kind == fs.EventCheckout {
 			f.readViewGen.Add(1)
 		}
@@ -1305,6 +1298,7 @@ type dirHandle struct {
 	listed       bool // guarded by the read token
 
 	snapshotGen   uint64
+	snapshotEpoch uint64
 	bindingChange atomic.Uint32
 
 	// stale records a reset that could not take the read token: the next
@@ -1970,6 +1964,9 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 		}
 	}
 	f.inodes.UpdateMode(input.NodeId, mode)
+	if f.tools != nil && res.Attr.IsDir() {
+		f.inodes.setProjectedDir(input.NodeId, res.Attr.IsProjectedDirectory())
+	}
 	if res.Attr.ResourceID != "" || res.Attr.Nlink > 0 {
 		f.inodes.SetIdentityWithKind(input.NodeId, res.Attr.ResourceID, res.Attr.Nlink, res.Attr.IsDir())
 	}
@@ -2127,14 +2124,14 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		if (tool.client != nil || ancestor && entry != nil && entry.ProjectedDir) && f.toolRemoteOwned(ctx, path, caller) {
 			return gofuse.Status(syscall.EROFS)
 		}
-	}
-	if mutating && f.publishedDirectoryCandidate(path, entry) {
-		if f.needsPublishedOverlayCheck(path) && client.IsPublishedResourceID(entry.ResourceID) {
+		// A projected root can become local. Only a published inode must
+		// be retired before the overlay can take its place.
+		if tool.client != nil && entry != nil && client.IsPublishedResourceID(entry.ResourceID) {
 			if st := f.checkPublishedOverlayOpen(ctx, entry, caller, f.viewGen.Load()); st != gofuse.OK {
 				return st
 			}
+			return gofuse.Status(syscall.EROFS)
 		}
-		return gofuse.Status(syscall.EROFS)
 	}
 	// A path-level setattr (chmod/chown/truncate addressed by inode, no
 	// FATTR_FH) is a mutation of the name: without default_permissions the
@@ -4048,7 +4045,6 @@ func (f *FS) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.O
 	dh := &dirHandle{path: path, ino: input.NodeId, attr: fs.Attr{Kind: fs.KindDir, Mode: 0o755}}
 	if f.tools != nil {
 		if entry, _ := f.inodes.GetEntry(input.NodeId); f.publishedDirectoryCandidate(path, entry) {
-			startEpoch := f.epoch.Epoch(path)
 			ctx, cf := fuseCtx(cancel)
 			defer cf()
 			dh.pinnedAtOpen = true
@@ -4058,7 +4054,7 @@ func (f *FS) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.O
 			}
 			f.viewMu.RLock()
 			defer f.viewMu.RUnlock()
-			if ino, ok := f.inodes.GetInode(path); !ok || ino != input.NodeId || f.viewGen.Load() != dh.snapshotGen || f.epoch.Epoch(path) != startEpoch {
+			if ino, ok := f.inodes.GetInode(path); !ok || ino != input.NodeId || f.viewGen.Load() != dh.snapshotGen || f.epoch.Epoch(path) != dh.snapshotEpoch {
 				return gofuse.EAGAIN
 			}
 		}
@@ -4160,7 +4156,7 @@ func (f *FS) loadDirEntries(ctx context.Context, dh *dirHandle, op fs.Op) gofuse
 			f.Ctx.DirCache.Put(op.Path, dirEntriesFrom(res.Entries))
 		}
 		dh.entries = append([]fs.Entry{}, res.Entries...)
-		dh.snapshotGen = gen
+		dh.snapshotGen, dh.snapshotEpoch = gen, epoch
 		f.viewMu.RUnlock()
 		return gofuse.OK
 	}
@@ -4248,8 +4244,7 @@ func (f *FS) directoryForRead(ctx context.Context, input *gofuse.ReadIn, dh *dir
 	return dirPath, dh.pinnedAtOpen || bindingChange != dirBindingCurrent, gofuse.OK
 }
 
-// A snapshot's published rows can outlive a switch performed through the API,
-// even when there was no local mount notification. Let LOOKUP bind those names.
+// A directory handle can outlive a tool switch. Let LOOKUP bind those names.
 func (f *FS) listNameOnly(entry *fs.Entry) bool {
 	return client.IsPublishedResourceID(entry.Attr.ResourceID)
 }

@@ -313,3 +313,21 @@ func TestPublishedExtentColdOpenSurvivesRebind(t *testing.T) {
 		}
 	}
 }
+
+func TestPublishedExtentPageBudget(t *testing.T) {
+	x := newPublishedExtentTest(t, true, false)
+	fd := x.open("1")
+	handle := x.f.openHandle(fd.fh).(*publishedFileHandle)
+	handle.discardExtentPageLocked()
+	x.f.publishedBatch.planBytes = publishedExtentMemoBudget
+	before, _ := x.counts()
+	if st := x.read(fd, 6*extentTestBlock, 128, 1); st != gofuse.OK {
+		t.Fatal(st)
+	}
+	if handle.page != nil {
+		t.Fatal("unexpectedly cached the plan")
+	}
+	if plans, objects := x.counts(); plans != before+1 || objects != 1 {
+		t.Fatalf("budget fallback: %d extra plans, %d object reads", plans-before, objects)
+	}
+}

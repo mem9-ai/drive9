@@ -262,9 +262,9 @@ func TestPublishedCredentialScope(t *testing.T) {
 				Extensions: []string{"core", "cache"}, CacheSize: 1 << 20,
 				OmitProcessStateCredentials: true,
 			}
-			cfg.credentialScope = verifyPublishedCredential(t.Context(), cfg)
-			if cfg.credentialScope != tc.scope || checks.Load() != 1 {
-				t.Fatalf("verified scope = %v in %d requests, want %v in one request", cfg.credentialScope, checks.Load(), tc.scope)
+			scope := verifyPublishedCredential(t.Context(), cfg)
+			if scope != tc.scope || checks.Load() != 1 {
+				t.Fatalf("verified scope = %v in %d requests, want %v in one request", scope, checks.Load(), tc.scope)
 			}
 			rt, err := buildViewRuntime(cfg, client.New(srv.URL, key), "/", "scope-test", mountstate.SwitchBinding{}, nil, nil, nil, nil)
 			if err != nil {

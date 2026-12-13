@@ -42,7 +42,6 @@ type MountConfig struct {
 	Server              string
 	APIKey              string
 	Token               string
-	credentialScope     publishedCredentialScope
 	PublishedTools      map[string]string
 	publishedTools      *atomic.Pointer[toolMounts]
 	MountPoint          string
@@ -847,7 +846,6 @@ func mountWithConfig(cfg MountConfig) error {
 		baseClient = client.New(cfg.Server, cfg.APIKey)
 	}
 	baseClient.Warm(context.Background())
-	cfg.credentialScope = verifyPublishedCredential(context.Background(), cfg)
 	// v1: one actor id tags this mount's own writes AND filters its SSE
 	// echo — separate ids would make every local commit look like a remote
 	// change and trigger needless kernel invalidations.

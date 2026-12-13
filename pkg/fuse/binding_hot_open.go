@@ -11,7 +11,7 @@ import (
 const maxPublishedOpenEntries = 4096
 
 // The mount publishes this cache before serving FUSE. viewMu protects its
-// contents and fences publication against a binding refresh.
+// contents and fences publication against a tool switch.
 type publishedOpenCache struct {
 	now     func() time.Time
 	entries map[publishedOpenKey]publishedOpenEntry

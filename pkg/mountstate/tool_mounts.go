@@ -13,7 +13,7 @@ func ReadToolMounts(scope string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
+	data, err := readTrustedFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}

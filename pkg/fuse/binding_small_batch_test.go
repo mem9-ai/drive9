@@ -141,6 +141,8 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 				writeJSON(map[string]any{"entry": client.FileInfo{Name: "go", IsDir: true, Mode: 0o555, HasMode: true, ResourceID: resource(v, "")}, "entries": entries[:2], "next": "page/2"})
 			case "page/2":
 				if holdOldEpoch.Swap(false) {
+					// A fresh retry must not adopt this delayed observation.
+					entries[2].Name = "late.go"
 					close(epochHeld)
 					select {
 					case <-releaseEpoch:
@@ -530,8 +532,26 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	unblockEpoch()
 	select {
 	case opened := <-oldDir:
-		if opened.status != gofuse.EAGAIN || opened.fh != 0 {
-			t.Fatalf("old epoch OPENDIR: %+v, want EAGAIN without a handle", opened)
+		if opened.status != gofuse.OK || opened.fh == 0 {
+			t.Fatalf("OPENDIR failed after reloading the current epoch: %+v", opened)
+		}
+		defer callbacks.ReleaseDir(&gofuse.ReleaseIn{InHeader: header(current.NodeId), Fh: opened.fh})
+		dh, ok := f.dirs.get(opened.fh)
+		if !ok || dh.snapshotEpoch != f.epoch.Epoch(binding) {
+			t.Fatal("retry did not capture the accepted epoch")
+		}
+		currentDir := f.publishedBatch.dirs[binding]
+		if currentDir == nil {
+			t.Fatal("late page discarded current directory")
+		}
+		for _, rows := range [][]fs.Entry{dh.entries, currentDir.entries} {
+			names := make([]string, 0, len(rows))
+			for _, row := range rows {
+				names = append(names, row.Name)
+			}
+			if !slices.Contains(names, "external.go") || slices.Contains(names, "late.go") {
+				t.Fatalf("retry installed rows from old epoch: %v", names)
+			}
 		}
 	case <-epochCtx.Done():
 		t.Fatal("old epoch OPENDIR did not finish")
@@ -539,5 +559,28 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	read(open(current.NodeId, "a.go"), payload(2, "a.go"))
 	if f.viewGen.Load() != sameView {
 		t.Fatal("the epoch regression must exercise a single mount generation")
+	}
+}
+
+func TestPublishedBatchLeaderCancel(t *testing.T) {
+	b := &publishedSmallBatch{slots: make(chan struct{}, 1)}
+	leader, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, finish, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		b.fetch(leader, time.Second, "shared", func(ctx context.Context) (any, error) {
+			close(started)
+			<-finish
+			return "published", ctx.Err()
+		})
+	}()
+	awaitUnlinkTest(t, started)
+	follower := b.flight.DoChan("shared", func() (any, error) { return "wrong second RPC", nil })
+	cancel()
+	awaitUnlinkTest(t, done)
+	close(finish)
+	if r := awaitUnlinkTest(t, follower); r.Err != nil || r.Val != "published" {
+		t.Fatalf("coalesced result: %v %v", r.Val, r.Err)
 	}
 }

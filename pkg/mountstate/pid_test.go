@@ -423,3 +423,33 @@ func TestReadProcessStateRejectsInvalidJSON(t *testing.T) {
 		t.Fatal("expected error for invalid process state file")
 	}
 }
+
+func TestToolMountsRequireTrustedFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX state file")
+	}
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	if err := EnsureStateDir(); err != nil {
+		t.Fatal(err)
+	}
+	const scope = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	path, err := toolMountsPath(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteToolMounts(scope, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := ReadToolMounts(scope); err != nil || m == nil || len(m) != 0 {
+		t.Fatalf("empty map: %v %v", m, err)
+	}
+	if err := os.Rename(path, path+".backup"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path+".backup", path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadToolMounts(scope); err == nil {
+		t.Fatal("accepted symlinked tool map")
+	}
+}

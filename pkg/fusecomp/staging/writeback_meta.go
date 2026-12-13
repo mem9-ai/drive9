@@ -1251,9 +1251,14 @@ func (c *WriteBackCache) ListPendingPaths() map[string]struct{} {
 }
 
 // HasPendingUnder checks metadata and in-flight path work without waiting on path locks.
-func (c *WriteBackCache) HasPendingUnder(path string) bool {
+func (c *WriteBackCache) HasPendingUnder(path string, aliases ...string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for _, alias := range aliases {
+		if c.metas[alias] != nil || c.pathLocks[alias] != nil {
+			return true
+		}
+	}
 	prefix := strings.TrimSuffix(path, "/") + "/"
 	for p := range c.metas {
 		if p == path || strings.HasPrefix(p, prefix) || strings.HasPrefix(path, p+"/") {

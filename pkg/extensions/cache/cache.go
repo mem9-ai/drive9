@@ -847,6 +847,21 @@ func (c *Cache) ReadPublishedCached(key string, revision int64) ([]byte, bool) {
 	return c.mem.Get(key, revision)
 }
 
+// InvalidatePublished retires the old view's composite keys. Ordinary
+// workspace paths cannot contain the NUL separator, including pending seeds.
+func (c *Cache) InvalidatePublished() {
+	if c == nil || c.mem == nil {
+		return
+	}
+	c.mem.mu.Lock()
+	defer c.mem.mu.Unlock()
+	for key, entry := range c.mem.items {
+		if strings.IndexByte(key, 0) >= 0 {
+			c.mem.evict(entry)
+		}
+	}
+}
+
 // StorePublishedOwned retains verified immutable bytes without a TTL, up to
 // the existing cache limits. The caller must stop mutating data after storing.
 func (c *Cache) StorePublishedOwned(key string, data []byte, revision int64) {

@@ -76,7 +76,8 @@ func (h *publishedFileHandle) cacheExtentPage(plan *client.ExtentReadPlan, off i
 	h.discardExtentPageLocked()
 	if cost > publishedExtentPageLimit || cost > publishedExtentMemoBudget-h.fs.publishedBatch.planBytes ||
 		h.fs.budget.Charge(membudget.ClassReadCache, cost) != nil {
-		return publishedExtentBlock{}, errPublishedExtentUncached
+		// The block is valid for this read even when its page cannot be retained.
+		return publishedExtentBlock{block: b, expires: expires}, nil
 	}
 	h.page = &publishedExtentPage{plan: plan, expires: expires, cost: cost}
 	h.fs.publishedBatch.planBytes += cost

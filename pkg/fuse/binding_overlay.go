@@ -15,8 +15,7 @@ func (f *FS) overlayPublishedPath(path string) bool {
 	return f.publishedBatchPath(path) && f.publishedBatch.overlay
 }
 
-// needsPublishedOverlayCheck extends live route validation to ordinary mounts
-// without enabling any staging caches.
+// Recheck overlay ownership even when the published byte cache is disabled.
 func (f *FS) needsPublishedOverlayCheck(path string) bool {
 	if f.overlayPublishedPath(path) {
 		return true
@@ -109,18 +108,23 @@ func (f *FS) retireOverlayLocked(path string, old *InodeEntry) []retiredOverlayA
 	return aliases
 }
 
-func (f *FS) invalidateOverlayAliasesLocked(aliases []retiredOverlayAlias) {
-	if len(aliases) == 0 {
-		return
-	}
+func (f *FS) advancePublishedViewLocked() {
 	f.viewGen.Add(1)
 	if f.publishedOpens != nil {
 		clear(f.publishedOpens.entries)
 	}
 	if f.publishedBatch != nil {
+		f.publishedBatch.cache.InvalidatePublished()
 		clear(f.publishedBatch.dirs)
 		f.publishedBatch.headMisses = publishedHeadMisses{}
 	}
+}
+
+func (f *FS) invalidateOverlayAliasesLocked(aliases []retiredOverlayAlias) {
+	if len(aliases) == 0 {
+		return
+	}
+	f.advancePublishedViewLocked()
 	for _, alias := range aliases {
 		p := alias.path
 		f.epoch.NextEpoch(p)

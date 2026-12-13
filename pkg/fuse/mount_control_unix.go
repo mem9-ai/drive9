@@ -148,10 +148,6 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 		return
 	}
 	op := strings.ToLower(strings.TrimSpace(req.Op))
-	if op == "tool-mounts" && s.view != nil {
-		s.handleToolMounts(parent, conn, req.ToolMount)
-		return
-	}
 	if op == "status" || op == "ping" {
 		status := s.status(op)
 		if err := json.NewEncoder(conn).Encode(status); err != nil {

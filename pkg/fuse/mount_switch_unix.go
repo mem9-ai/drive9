@@ -75,36 +75,57 @@ func (s *mountViewSwitch) toolMounts(ctx context.Context, update *mountcontrol.T
 	if f.tools == nil {
 		return nil, errors.New("mount has not enabled published tools")
 	}
-	current := *f.tools.Load()
-	selection := make(map[string]string, len(current))
-	for path, tool := range current {
-		selection[path] = tool.layer
-	}
-	if update == nil {
-		return selection, nil
-	}
-	path, layer := update.Path, update.LayerID
-	if canon, err := viewprotocol.CanonicalizeViewPath(path); err != nil || canon != path || path == "/" {
-		return nil, fmt.Errorf("invalid tool mount path %q", path)
-	}
-	before := selection[path]
-	if before == layer {
-		return selection, nil
-	}
-	if before != update.ExpectedLayerID {
-		return nil, fmt.Errorf("tool mount conflict at %q: current layer is %q", path, before)
-	}
-	if layer != "" {
-		selection[path] = layer
-	} else {
-		delete(selection, path)
-	}
-	next, err := makeToolMounts(s.baseClient, selection, current)
-	if err != nil {
-		return nil, err
-	}
-	if layer != "" {
-		if err := next[path].verifyRoot(ctx); err != nil {
+	var selection map[string]string
+	var next toolMounts
+	var path, layer, before string
+	for verified := false; ; verified = true {
+		if s.current.fs != f || s.current.stopped || f.shutdownRequested.Load() {
+			return nil, syscall.ESTALE
+		}
+		if s.journal != nil && s.journal.Uncertain() {
+			return nil, mountstate.ErrSwitchUncertain
+		}
+		if s.recoveringPaused.Load() || s.journal != nil && s.journal.Snapshot().Pending != nil {
+			return nil, mountstate.ErrSwitchPending
+		}
+		current := *f.tools.Load()
+		selection = make(map[string]string, len(current))
+		for path, tool := range current {
+			selection[path] = tool.layer
+		}
+		if update == nil {
+			return selection, nil
+		}
+		path, layer = update.Path, update.LayerID
+		if canon, err := viewprotocol.CanonicalizeViewPath(path); err != nil || canon != path || path == "/" {
+			return nil, fmt.Errorf("invalid tool mount path %q", path)
+		}
+		before = selection[path]
+		if before == layer {
+			return selection, nil
+		}
+		if before != update.ExpectedLayerID {
+			return nil, fmt.Errorf("tool mount conflict at %q: current layer is %q", path, before)
+		}
+		if layer != "" {
+			selection[path] = layer
+		} else {
+			delete(selection, path)
+		}
+		var err error
+		next, err = makeToolMounts(s.baseClient, selection, current)
+		if err != nil {
+			return nil, err
+		}
+		if layer == "" || verified {
+			break
+		}
+		// Keep queries and drain available during the remote probe. Rebuild
+		// against the live selection before committing, including sibling edits.
+		s.mu.Unlock()
+		err = next[path].verifyRoot(ctx)
+		s.mu.Lock()
+		if err != nil {
 			return nil, err
 		}
 	}

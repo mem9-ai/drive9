@@ -102,7 +102,6 @@ func (f *FS) preparePathRefresh(path, top string) (viewCacheInvalidation, []stri
 }
 
 func (f *FS) refreshPathCaches(path, top string, retired []string) {
-	f.events.Emit(fs.Event{Kind: fs.EventInvalidated, Path: path})
 	f.viewMu.Lock()
 	f.epoch.NextEpoch(path)
 	if b := f.publishedBatch; b != nil {
@@ -136,6 +135,9 @@ func (f *FS) refreshPathCaches(path, top string, retired []string) {
 		}
 	}
 	f.viewMu.Unlock()
+	// Drain stores that already passed the previous client check before
+	// sweeping its bytes. Event callbacks run outside viewMu.
+	f.events.Emit(fs.Event{Kind: fs.EventInvalidated, Path: path})
 	for _, dh := range f.dirs.snapshot() {
 		dir, live := f.inodes.GetPath(dh.ino)
 		if !live {

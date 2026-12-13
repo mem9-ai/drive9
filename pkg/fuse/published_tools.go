@@ -140,8 +140,17 @@ func (f *FS) routePublishedTool(ctx context.Context, op *fs.Op, next fs.Next) (f
 			return fs.Result{}, toolReadError(err)
 		}
 		return fs.Result{Entries: core.EntriesFromFileInfo(files)}, nil
-	case fs.OpReadlink:
+	case fs.OpRead, fs.OpReadlink:
+		// Internal filesystem reads (e.g. .gitignore) have no open handle.
+		// A zero limit means read to EOF, unlike the SDK's zero-length range.
+		if op.Kind == fs.OpRead && op.Limit > 0 {
+			data, err := tool.client.ReadAtCtx(ctx, relative, op.Offset, op.Limit)
+			return fs.Result{Data: data}, toolReadError(err)
+		}
 		data, err := tool.client.ReadCtx(ctx, relative)
+		if op.Kind == fs.OpRead && op.Offset > 0 {
+			data = data[min(op.Offset, int64(len(data))):]
+		}
 		return fs.Result{Data: data}, toolReadError(err)
 	case fs.OpCreate:
 		// OPEN reaches this case only on a stale, non-published inode.
@@ -194,7 +203,8 @@ func (m *InodeToPath) toolWriteAliases(root string) []string {
 
 func (r *mountRuntime) hasToolMountWrites(path string) bool {
 	f := r.fs
-	if r.extent.HasPendingUnder(path) || r.writeback != nil && r.writeback.HasPendingUnder(path, f.inodes.toolWriteAliases(path)...) {
+	aliases := f.inodes.toolWriteAliases(path)
+	if r.extent.HasPendingUnder(path, aliases...) || r.writeback != nil && r.writeback.HasPendingUnder(path, aliases...) {
 		return true
 	}
 	f.mu.Lock()

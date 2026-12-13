@@ -1702,7 +1702,7 @@ func (h *Handler) Drain(ctx context.Context) error {
 }
 
 // HasPendingUnder reports uncommitted state at or overlapping a mount-local path.
-func (h *Handler) HasPendingUnder(path string) bool {
+func (h *Handler) HasPendingUnder(path string, aliases ...string) bool {
 	if h == nil || h.opts.Engine == nil || h.opts.Engine.Bridge == nil {
 		return false
 	}
@@ -1714,6 +1714,11 @@ func (h *Handler) HasPendingUnder(path string) bool {
 		p := b.paths[ino]
 		if p == "" || viewprotocol.PathWithinBaseRoot(root, p) || viewprotocol.PathWithinBaseRoot(p, root) {
 			return true
+		}
+		for _, alias := range aliases {
+			if p == b.fullPath(alias) {
+				return true
+			}
 		}
 	}
 	return false
