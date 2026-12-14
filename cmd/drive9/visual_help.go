@@ -500,6 +500,8 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 				{Name: "--status STATUS", Desc: "events: started, succeeded, failed, cancelled, skipped"},
 				{Name: "--author AUTHOR", Desc: "events: exact recorded author, e.g. user@example.com"},
 				{Name: "--author-contains TEXT", Desc: "events: case-insensitive substring of the author"},
+				{Name: "--start-time TIME", Desc: "events: include events at or after this RFC3339 time"},
+				{Name: "--end-time TIME", Desc: "events: include events at or before this RFC3339 time"},
 				{Name: "--before-id ID", Desc: "events: read the page older than this event id"},
 				{Name: "--all", Desc: "events: follow next_before_id and print the whole log"},
 				{Name: "--json", Desc: "output result as JSON"},

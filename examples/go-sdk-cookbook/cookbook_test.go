@@ -550,12 +550,16 @@ func ExampleClient_quota() {
 	// Tenant events: the filesystem's change log, newest first. Filters combine
 	// and never widen the read beyond the tenant in the path; page with the
 	// previous page's NextBeforeID and read total as the whole matching log.
+	startTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	endTime := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 	events, eventsErr := credentialClient.AdminListTenantEvents(ctx, drive9.AdminTenantEventsRequest{
 		TenantID:   tenantID,
 		PublicKey:  tidbCloudPublicKey,
 		PrivateKey: tidbCloudPrivateKey,
 		Types:      []string{"EventGenerateFilesystemToken", "EventRevokeFilesystemToken"},
 		Status:     "succeeded",
+		StartTime:  &startTime,
+		EndTime:    &endTime,
 		Limit:      50,
 	})
 	if eventsErr == nil {

@@ -34,6 +34,8 @@ func TestAdminTenantEventsHelpDocumentsCommandAndFlags(t *testing.T) {
 		"--status STATUS",
 		"--author AUTHOR",
 		"--author-contains TEXT",
+		"--start-time TIME",
+		"--end-time TIME",
 		"--limit N",
 		"--before-id ID",
 		"--all",
@@ -57,6 +59,8 @@ func TestAdminTenantEventsPrintsTableAndSendsFilters(t *testing.T) {
 		gotStatus   string
 		gotAuthor   string
 		gotContains string
+		gotStart    string
+		gotEnd      string
 		gotLimit    string
 		gotPublic   string
 		gotPrivate  string
@@ -67,6 +71,8 @@ func TestAdminTenantEventsPrintsTableAndSendsFilters(t *testing.T) {
 		gotStatus = r.URL.Query().Get("status")
 		gotAuthor = r.URL.Query().Get("author")
 		gotContains = r.URL.Query().Get("author_contains")
+		gotStart = r.URL.Query().Get("start_time")
+		gotEnd = r.URL.Query().Get("end_time")
 		gotLimit = r.URL.Query().Get("limit")
 		gotPublic = r.Header.Get("X-TiDBCloud-Public-Key")
 		gotPrivate = r.Header.Get("X-TiDBCloud-Private-Key")
@@ -108,6 +114,8 @@ func TestAdminTenantEventsPrintsTableAndSendsFilters(t *testing.T) {
 				"--status", "succeeded",
 				"--author", "user@example.com",
 				"--author-contains", "example",
+				"--start-time", "2026-01-01T08:00:00+08:00",
+				"--end-time", "2026-01-02T00:00:00Z",
 				"--limit", "2",
 				"--tidbcloud-public-key", "public-1",
 				"--tidbcloud-private-key", "private-1",
@@ -132,6 +140,9 @@ func TestAdminTenantEventsPrintsTableAndSendsFilters(t *testing.T) {
 	}
 	if gotStatus != "succeeded" || gotAuthor != "user@example.com" || gotContains != "example" || gotLimit != "2" {
 		t.Fatalf("filters = status %q author %q contains %q limit %q", gotStatus, gotAuthor, gotContains, gotLimit)
+	}
+	if gotStart != "2026-01-01T00:00:00Z" || gotEnd != "2026-01-02T00:00:00Z" {
+		t.Fatalf("time window = start_time %q end_time %q, want UTC spelled bounds", gotStart, gotEnd)
 	}
 	if gotPublic != "public-1" || gotPrivate != "private-1" {
 		t.Fatalf("headers = %q/%q", gotPublic, gotPrivate)
@@ -422,6 +433,11 @@ func TestAdminTenantEventsRejectsBadFlags(t *testing.T) {
 		{name: "empty status", args: []string{"--tenant-id", "t", "--status", ""}, wantErr: "--status must not be empty"},
 		{name: "empty author", args: []string{"--tenant-id", "t", "--author", ""}, wantErr: "--author must not be empty"},
 		{name: "empty author-contains", args: []string{"--tenant-id", "t", "--author-contains", ""}, wantErr: "--author-contains must not be empty"},
+		{name: "empty start-time", args: []string{"--tenant-id", "t", "--start-time", ""}, wantErr: "--start-time must not be empty"},
+		{name: "empty end-time", args: []string{"--tenant-id", "t", "--end-time", ""}, wantErr: "--end-time must not be empty"},
+		{name: "bad start-time", args: []string{"--tenant-id", "t", "--start-time", "yesterday"}, wantErr: "--start-time must be an RFC3339 timestamp"},
+		{name: "bad end-time", args: []string{"--tenant-id", "t", "--end-time", "2026-01-01"}, wantErr: "--end-time must be an RFC3339 timestamp"},
+		{name: "reversed time window", args: []string{"--tenant-id", "t", "--start-time", "2026-01-02T00:00:00Z", "--end-time", "2026-01-01T00:00:00Z"}, wantErr: "--start-time must not be after --end-time"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := captureStdoutE(t, func() error {
