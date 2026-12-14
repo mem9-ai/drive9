@@ -437,6 +437,8 @@ func TestAdminTenantEventsRejectsBadFlags(t *testing.T) {
 		{name: "empty end-time", args: []string{"--tenant-id", "t", "--end-time", ""}, wantErr: "--end-time must not be empty"},
 		{name: "bad start-time", args: []string{"--tenant-id", "t", "--start-time", "yesterday"}, wantErr: "--start-time must be an RFC3339 timestamp"},
 		{name: "bad end-time", args: []string{"--tenant-id", "t", "--end-time", "2026-01-01"}, wantErr: "--end-time must be an RFC3339 timestamp"},
+		{name: "start-time offset hour", args: []string{"--tenant-id", "t", "--start-time", "2026-01-01T00:00:00+24:00"}, wantErr: "--start-time must be an RFC3339 timestamp"},
+		{name: "end-time offset minute", args: []string{"--tenant-id", "t", "--end-time", "2026-01-01T00:00:00+00:60"}, wantErr: "--end-time must be an RFC3339 timestamp"},
 		{name: "reversed time window", args: []string{"--tenant-id", "t", "--start-time", "2026-01-02T00:00:00Z", "--end-time", "2026-01-01T00:00:00Z"}, wantErr: "--start-time must not be after --end-time"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
