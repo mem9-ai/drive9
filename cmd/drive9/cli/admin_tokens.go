@@ -36,7 +36,8 @@ func rejectEmptyOption(name, val string, given bool) error {
 // parseRFC3339Flag parses one RFC3339 CLI time bound. time.Parse accepts
 // numeric offsets RFC3339 forbids (hour > 23 or minute > 59), which would
 // silently shift the instant once the client converts it to UTC; reject those
-// here so every flag that parses a time shares the same strict contract.
+// here so every admin flag that takes a time bound shares the same strict
+// contract.
 func parseRFC3339Flag(name, raw string) (time.Time, error) {
 	raw = strings.TrimSpace(raw)
 	invalid := func() (time.Time, error) {

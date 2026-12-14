@@ -483,3 +483,31 @@ func TestAdminTenantEventsAcceptsEqualBounds(t *testing.T) {
 		t.Errorf("bounds = start_time %q end_time %q, want the equal fractional instant", gotStart, gotEnd)
 	}
 }
+
+func TestAdminTenantEventsForwardsLoneEndTime(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearProvisionEnv(t)
+
+	var gotQuery string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		_, _ = w.Write([]byte(`{"events":[],"total":0}`))
+	}))
+	defer ts.Close()
+
+	if _, err := captureStdoutE(t, func() error {
+		return Admin([]string{
+			"tenant", "events",
+			"--server", ts.URL,
+			"--tenant-id", "tenant-1",
+			"--tidbcloud-public-key", "public-1",
+			"--tidbcloud-private-key", "private-1",
+			"--end-time", "2026-01-02T00:00:00Z",
+		})
+	}); err != nil {
+		t.Fatalf("Admin tenant events lone end-time: %v", err)
+	}
+	if gotQuery != "end_time=2026-01-02T00%3A00%3A00Z" {
+		t.Fatalf("query = %q, want only the end bound", gotQuery)
+	}
+}

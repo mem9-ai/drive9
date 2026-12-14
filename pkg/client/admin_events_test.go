@@ -139,26 +139,43 @@ func TestAdminListTenantEventsSendsFiltersAndDecodesPage(t *testing.T) {
 }
 
 func TestAdminListTenantEventsOmitsEmptyFilters(t *testing.T) {
-	var gotQuery string
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotQuery = r.URL.RawQuery
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"events":[],"total":0}`))
-	}))
-	defer ts.Close()
+	start := time.Date(2026, 1, 1, 0, 0, 0, 123456789, time.UTC)
+	end := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name      string
+		start     *time.Time
+		end       *time.Time
+		wantQuery string
+	}{
+		{name: "neither", wantQuery: ""},
+		{name: "start only", start: &start, wantQuery: "start_time=2026-01-01T00%3A00%3A00.123456789Z"},
+		{name: "end only", end: &end, wantQuery: "end_time=2026-01-02T00%3A00%3A00Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotQuery string
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotQuery = r.URL.RawQuery
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"events":[],"total":0}`))
+			}))
+			defer ts.Close()
 
-	out, err := New(ts.URL, "").AdminListTenantEvents(context.Background(), AdminTenantEventsRequest{
-		TenantID: "tenant-1",
-		Types:    []string{"", "  "},
-	})
-	if err != nil {
-		t.Fatalf("AdminListTenantEvents: %v", err)
-	}
-	if gotQuery != "" {
-		t.Fatalf("query = %q, want empty", gotQuery)
-	}
-	if out.Total != 0 || len(out.Events) != 0 || out.NextBeforeID != 0 {
-		t.Fatalf("page = %+v", out)
+			out, err := New(ts.URL, "").AdminListTenantEvents(context.Background(), AdminTenantEventsRequest{
+				TenantID:  "tenant-1",
+				Types:     []string{"", "  "},
+				StartTime: tc.start,
+				EndTime:   tc.end,
+			})
+			if err != nil {
+				t.Fatalf("AdminListTenantEvents: %v", err)
+			}
+			if gotQuery != tc.wantQuery {
+				t.Fatalf("query = %q, want %q", gotQuery, tc.wantQuery)
+			}
+			if out.Total != 0 || len(out.Events) != 0 || out.NextBeforeID != 0 {
+				t.Fatalf("page = %+v", out)
+			}
+		})
 	}
 }
 
