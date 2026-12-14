@@ -484,30 +484,42 @@ func TestAdminTenantEventsAcceptsEqualBounds(t *testing.T) {
 	}
 }
 
-func TestAdminTenantEventsForwardsLoneEndTime(t *testing.T) {
+func TestAdminTenantEventsForwardsLoneTimeBound(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	clearProvisionEnv(t)
 
-	var gotQuery string
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotQuery = r.URL.RawQuery
-		_, _ = w.Write([]byte(`{"events":[],"total":0}`))
-	}))
-	defer ts.Close()
+	for _, tc := range []struct {
+		name      string
+		flag      string
+		value     string
+		wantQuery string
+	}{
+		{name: "start only", flag: "--start-time", value: "2026-01-01T00:00:00.5Z", wantQuery: "start_time=2026-01-01T00%3A00%3A00.5Z"},
+		{name: "end only", flag: "--end-time", value: "2026-01-02T00:00:00Z", wantQuery: "end_time=2026-01-02T00%3A00%3A00Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotQuery string
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotQuery = r.URL.RawQuery
+				_, _ = w.Write([]byte(`{"events":[],"total":0}`))
+			}))
+			defer ts.Close()
 
-	if _, err := captureStdoutE(t, func() error {
-		return Admin([]string{
-			"tenant", "events",
-			"--server", ts.URL,
-			"--tenant-id", "tenant-1",
-			"--tidbcloud-public-key", "public-1",
-			"--tidbcloud-private-key", "private-1",
-			"--end-time", "2026-01-02T00:00:00Z",
+			if _, err := captureStdoutE(t, func() error {
+				return Admin([]string{
+					"tenant", "events",
+					"--server", ts.URL,
+					"--tenant-id", "tenant-1",
+					"--tidbcloud-public-key", "public-1",
+					"--tidbcloud-private-key", "private-1",
+					tc.flag, tc.value,
+				})
+			}); err != nil {
+				t.Fatalf("Admin tenant events lone %s: %v", tc.flag, err)
+			}
+			if gotQuery != tc.wantQuery {
+				t.Errorf("query = %q, want only %s", gotQuery, tc.wantQuery)
+			}
 		})
-	}); err != nil {
-		t.Fatalf("Admin tenant events lone end-time: %v", err)
-	}
-	if gotQuery != "end_time=2026-01-02T00%3A00%3A00Z" {
-		t.Fatalf("query = %q, want only the end bound", gotQuery)
 	}
 }

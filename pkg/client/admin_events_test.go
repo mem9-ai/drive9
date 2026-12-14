@@ -67,7 +67,7 @@ func TestAdminListTenantEventsSendsFiltersAndDecodesPage(t *testing.T) {
 	defer ts.Close()
 
 	start := time.Date(2026, 1, 1, 8, 0, 0, 123456789, time.FixedZone("+08", 8*60*60))
-	end := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 1, 2, 0, 0, 0, 987654321, time.UTC)
 	c := New(ts.URL, "")
 	out, err := c.AdminListTenantEvents(context.Background(), AdminTenantEventsRequest{
 		TenantID:       "tenant-1",
@@ -103,7 +103,7 @@ func TestAdminListTenantEventsSendsFiltersAndDecodesPage(t *testing.T) {
 	if gotStatus != "succeeded" || gotAuthor != "user@example.com" || gotContains != "example" {
 		t.Fatalf("filters = status %q author %q contains %q", gotStatus, gotAuthor, gotContains)
 	}
-	if gotStart != "2026-01-01T00:00:00.123456789Z" || gotEnd != "2026-01-02T00:00:00Z" {
+	if gotStart != "2026-01-01T00:00:00.123456789Z" || gotEnd != "2026-01-02T00:00:00.987654321Z" {
 		t.Errorf("time window = start_time %q end_time %q, want UTC spelled bounds", gotStart, gotEnd)
 	}
 	if gotLimit != "50" || gotBeforeID != "45" {
@@ -140,7 +140,7 @@ func TestAdminListTenantEventsSendsFiltersAndDecodesPage(t *testing.T) {
 
 func TestAdminListTenantEventsOmitsEmptyFilters(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 123456789, time.UTC)
-	end := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 1, 2, 0, 0, 0, 987654321, time.UTC)
 	for _, tc := range []struct {
 		name      string
 		start     *time.Time
@@ -149,7 +149,7 @@ func TestAdminListTenantEventsOmitsEmptyFilters(t *testing.T) {
 	}{
 		{name: "neither", wantQuery: ""},
 		{name: "start only", start: &start, wantQuery: "start_time=2026-01-01T00%3A00%3A00.123456789Z"},
-		{name: "end only", end: &end, wantQuery: "end_time=2026-01-02T00%3A00%3A00Z"},
+		{name: "end only", end: &end, wantQuery: "end_time=2026-01-02T00%3A00%3A00.987654321Z"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotQuery string
@@ -170,10 +170,10 @@ func TestAdminListTenantEventsOmitsEmptyFilters(t *testing.T) {
 				t.Fatalf("AdminListTenantEvents: %v", err)
 			}
 			if gotQuery != tc.wantQuery {
-				t.Fatalf("query = %q, want %q", gotQuery, tc.wantQuery)
+				t.Errorf("query = %q, want %q", gotQuery, tc.wantQuery)
 			}
 			if out.Total != 0 || len(out.Events) != 0 || out.NextBeforeID != 0 {
-				t.Fatalf("page = %+v", out)
+				t.Errorf("page = %+v", out)
 			}
 		})
 	}
