@@ -142,7 +142,7 @@ func TestAdminTenantEventsPrintsTableAndSendsFilters(t *testing.T) {
 		t.Fatalf("filters = status %q author %q contains %q limit %q", gotStatus, gotAuthor, gotContains, gotLimit)
 	}
 	if gotStart != "2026-01-01T00:00:00.123456789Z" || gotEnd != "2026-01-02T00:00:00Z" {
-		t.Fatalf("time window = start_time %q end_time %q, want UTC spelled bounds", gotStart, gotEnd)
+		t.Errorf("time window = start_time %q end_time %q, want UTC spelled bounds", gotStart, gotEnd)
 	}
 	if gotPublic != "public-1" || gotPrivate != "private-1" {
 		t.Fatalf("headers = %q/%q", gotPublic, gotPrivate)
@@ -480,6 +480,6 @@ func TestAdminTenantEventsAcceptsEqualBounds(t *testing.T) {
 		t.Fatalf("Admin tenant events equal bounds: %v", err)
 	}
 	if gotStart != "2026-01-01T00:00:00.5Z" || gotEnd != "2026-01-01T00:00:00.5Z" {
-		t.Fatalf("bounds = start_time %q end_time %q, want the equal fractional instant", gotStart, gotEnd)
+		t.Errorf("bounds = start_time %q end_time %q, want the equal fractional instant", gotStart, gotEnd)
 	}
 }

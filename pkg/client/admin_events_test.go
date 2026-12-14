@@ -104,7 +104,7 @@ func TestAdminListTenantEventsSendsFiltersAndDecodesPage(t *testing.T) {
 		t.Fatalf("filters = status %q author %q contains %q", gotStatus, gotAuthor, gotContains)
 	}
 	if gotStart != "2026-01-01T00:00:00.123456789Z" || gotEnd != "2026-01-02T00:00:00Z" {
-		t.Fatalf("time window = start_time %q end_time %q, want UTC spelled bounds", gotStart, gotEnd)
+		t.Errorf("time window = start_time %q end_time %q, want UTC spelled bounds", gotStart, gotEnd)
 	}
 	if gotLimit != "50" || gotBeforeID != "45" {
 		t.Fatalf("paging = limit %q before_id %q", gotLimit, gotBeforeID)
