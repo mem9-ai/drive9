@@ -34,6 +34,8 @@ func TestAdminTenantEventsHelpDocumentsCommandAndFlags(t *testing.T) {
 		"--status STATUS",
 		"--author AUTHOR",
 		"--author-contains TEXT",
+		"--start-time TIME",
+		"--end-time TIME",
 		"--limit N",
 		"--before-id ID",
 		"--all",
@@ -57,6 +59,8 @@ func TestAdminTenantEventsPrintsTableAndSendsFilters(t *testing.T) {
 		gotStatus   string
 		gotAuthor   string
 		gotContains string
+		gotStart    string
+		gotEnd      string
 		gotLimit    string
 		gotPublic   string
 		gotPrivate  string
@@ -67,6 +71,8 @@ func TestAdminTenantEventsPrintsTableAndSendsFilters(t *testing.T) {
 		gotStatus = r.URL.Query().Get("status")
 		gotAuthor = r.URL.Query().Get("author")
 		gotContains = r.URL.Query().Get("author_contains")
+		gotStart = r.URL.Query().Get("start_time")
+		gotEnd = r.URL.Query().Get("end_time")
 		gotLimit = r.URL.Query().Get("limit")
 		gotPublic = r.Header.Get("X-TiDBCloud-Public-Key")
 		gotPrivate = r.Header.Get("X-TiDBCloud-Private-Key")
@@ -83,7 +89,7 @@ func TestAdminTenantEventsPrintsTableAndSendsFilters(t *testing.T) {
 				{
 					"id": 43,
 					"type": "EventGenerateFilesystemToken",
-					"created_at": "2026-11-17T10:05:00.000Z",
+					"created_at": "2026-11-17T10:05:00.700Z",
 					"status": "started",
 					"author": "user@example.com",
 					"summary": "Generating filesystem token: ci-deploy."
@@ -108,6 +114,8 @@ func TestAdminTenantEventsPrintsTableAndSendsFilters(t *testing.T) {
 				"--status", "succeeded",
 				"--author", "user@example.com",
 				"--author-contains", "example",
+				"--start-time", "2026-01-01T08:00:00.123456789+08:00",
+				"--end-time", "2026-01-02T00:00:00Z",
 				"--limit", "2",
 				"--tidbcloud-public-key", "public-1",
 				"--tidbcloud-private-key", "private-1",
@@ -133,12 +141,15 @@ func TestAdminTenantEventsPrintsTableAndSendsFilters(t *testing.T) {
 	if gotStatus != "succeeded" || gotAuthor != "user@example.com" || gotContains != "example" || gotLimit != "2" {
 		t.Fatalf("filters = status %q author %q contains %q limit %q", gotStatus, gotAuthor, gotContains, gotLimit)
 	}
+	if gotStart != "2026-01-01T00:00:00.123456789Z" || gotEnd != "2026-01-02T00:00:00Z" {
+		t.Errorf("time window = start_time %q end_time %q, want UTC spelled bounds", gotStart, gotEnd)
+	}
 	if gotPublic != "public-1" || gotPrivate != "private-1" {
 		t.Fatalf("headers = %q/%q", gotPublic, gotPrivate)
 	}
 	for _, want := range []string{
 		"ID", "TIME", "TYPE", "STATUS", "AUTHOR", "SUMMARY",
-		"44", "2026-11-17T10:05:00Z", "EventGenerateFilesystemToken", "succeeded",
+		"44", "2026-11-17T10:05:00Z", "2026-11-17T10:05:00.7Z", "EventGenerateFilesystemToken", "succeeded",
 		"Filesystem token generated: ci-deploy.",
 		"started",
 	} {
@@ -422,6 +433,15 @@ func TestAdminTenantEventsRejectsBadFlags(t *testing.T) {
 		{name: "empty status", args: []string{"--tenant-id", "t", "--status", ""}, wantErr: "--status must not be empty"},
 		{name: "empty author", args: []string{"--tenant-id", "t", "--author", ""}, wantErr: "--author must not be empty"},
 		{name: "empty author-contains", args: []string{"--tenant-id", "t", "--author-contains", ""}, wantErr: "--author-contains must not be empty"},
+		{name: "empty start-time", args: []string{"--tenant-id", "t", "--start-time", ""}, wantErr: "--start-time must not be empty"},
+		{name: "empty end-time", args: []string{"--tenant-id", "t", "--end-time", ""}, wantErr: "--end-time must not be empty"},
+		{name: "bad start-time", args: []string{"--tenant-id", "t", "--start-time", "yesterday"}, wantErr: "--start-time must be an RFC3339 timestamp"},
+		{name: "bad end-time", args: []string{"--tenant-id", "t", "--end-time", "2026-01-01"}, wantErr: "--end-time must be an RFC3339 timestamp"},
+		{name: "start-time offset hour", args: []string{"--tenant-id", "t", "--start-time", "2026-01-01T00:00:00+24:00"}, wantErr: "--start-time must be an RFC3339 timestamp"},
+		{name: "end-time offset minute", args: []string{"--tenant-id", "t", "--end-time", "2026-01-01T00:00:00+00:60"}, wantErr: "--end-time must be an RFC3339 timestamp"},
+		{name: "start-time negative offset hour", args: []string{"--tenant-id", "t", "--start-time", "2026-01-01T00:00:00-24:00"}, wantErr: "--start-time must be an RFC3339 timestamp"},
+		{name: "end-time negative offset minute", args: []string{"--tenant-id", "t", "--end-time", "2026-01-01T00:00:00-00:60"}, wantErr: "--end-time must be an RFC3339 timestamp"},
+		{name: "reversed time window", args: []string{"--tenant-id", "t", "--start-time", "2026-01-02T00:00:00Z", "--end-time", "2026-01-01T00:00:00Z"}, wantErr: "--start-time must not be after --end-time"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := captureStdoutE(t, func() error {
@@ -429,6 +449,76 @@ func TestAdminTenantEventsRejectsBadFlags(t *testing.T) {
 			})
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("error = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestAdminTenantEventsAcceptsEqualBounds(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearProvisionEnv(t)
+
+	var gotStart, gotEnd string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotStart = r.URL.Query().Get("start_time")
+		gotEnd = r.URL.Query().Get("end_time")
+		_, _ = w.Write([]byte(`{"events":[],"total":0}`))
+	}))
+	defer ts.Close()
+
+	if _, err := captureStdoutE(t, func() error {
+		return Admin([]string{
+			"tenant", "events",
+			"--server", ts.URL,
+			"--tenant-id", "tenant-1",
+			"--tidbcloud-public-key", "public-1",
+			"--tidbcloud-private-key", "private-1",
+			"--start-time", "2026-01-01T00:00:00.5Z",
+			"--end-time", "2026-01-01T00:00:00.5Z",
+		})
+	}); err != nil {
+		t.Fatalf("Admin tenant events equal bounds: %v", err)
+	}
+	if gotStart != "2026-01-01T00:00:00.5Z" || gotEnd != "2026-01-01T00:00:00.5Z" {
+		t.Errorf("bounds = start_time %q end_time %q, want the equal fractional instant", gotStart, gotEnd)
+	}
+}
+
+func TestAdminTenantEventsForwardsLoneTimeBound(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearProvisionEnv(t)
+
+	for _, tc := range []struct {
+		name      string
+		flag      string
+		value     string
+		wantQuery string
+	}{
+		{name: "start only", flag: "--start-time", value: "2026-01-01T00:00:00.5Z", wantQuery: "start_time=2026-01-01T00%3A00%3A00.5Z"},
+		{name: "end only", flag: "--end-time", value: "2026-01-02T00:00:00Z", wantQuery: "end_time=2026-01-02T00%3A00%3A00Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotQuery string
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotQuery = r.URL.RawQuery
+				_, _ = w.Write([]byte(`{"events":[],"total":0}`))
+			}))
+			defer ts.Close()
+
+			if _, err := captureStdoutE(t, func() error {
+				return Admin([]string{
+					"tenant", "events",
+					"--server", ts.URL,
+					"--tenant-id", "tenant-1",
+					"--tidbcloud-public-key", "public-1",
+					"--tidbcloud-private-key", "private-1",
+					tc.flag, tc.value,
+				})
+			}); err != nil {
+				t.Fatalf("Admin tenant events lone %s: %v", tc.flag, err)
+			}
+			if gotQuery != tc.wantQuery {
+				t.Errorf("query = %q, want only %s", gotQuery, tc.wantQuery)
 			}
 		})
 	}

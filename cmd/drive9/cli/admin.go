@@ -752,6 +752,8 @@ flags:
   --status STATUS                  events: started, succeeded, failed, cancelled, skipped
   --author AUTHOR                  events: exact recorded author, e.g. user@example.com
   --author-contains TEXT           events: case-insensitive substring of the author
+  --start-time TIME                events: include events at or after this RFC3339 time
+  --end-time TIME                  events: include events at or before this RFC3339 time
   --before-id ID                   events: read the page older than this event id
   --all                            events: follow next_before_id and print the whole log
   --max-storage-size Mi            set-quota: max confirmed+reserved storage size in Mi

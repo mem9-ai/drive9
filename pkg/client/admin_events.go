@@ -37,6 +37,11 @@ type AdminTenantEventsRequest struct {
 	// and ANDs with Author. It is a plain substring test: %, _ and \ are
 	// ordinary characters rather than LIKE metacharacters.
 	AuthorContains string
+	// StartTime and EndTime bound created_at inclusively. Nil means no bound on
+	// that side. Both are instants: the client sends the UTC RFC3339 spelling, so
+	// a time carrying a +08:00 location selects the same rows as its UTC form.
+	StartTime *time.Time
+	EndTime   *time.Time
 	// Limit is the page size. Zero uses the server default (50); the server
 	// clamps values above its maximum (200).
 	Limit int
@@ -106,6 +111,12 @@ func (c *Client) AdminListTenantEvents(ctx context.Context, query AdminTenantEve
 	}
 	if contains := strings.TrimSpace(query.AuthorContains); contains != "" {
 		params.Set("author_contains", contains)
+	}
+	if query.StartTime != nil {
+		params.Set("start_time", query.StartTime.UTC().Format(time.RFC3339Nano))
+	}
+	if query.EndTime != nil {
+		params.Set("end_time", query.EndTime.UTC().Format(time.RFC3339Nano))
 	}
 	if query.Limit > 0 {
 		params.Set("limit", strconv.Itoa(query.Limit))

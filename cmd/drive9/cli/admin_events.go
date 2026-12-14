@@ -139,6 +139,10 @@ func parseAdminTenantEventsCommand(args []string) (adminTenantEventsOptions, err
 		authorGiven         bool
 		authorContains      string
 		authorContainsGiven bool
+		startTimeRaw        string
+		startTimeGiven      bool
+		endTimeRaw          string
+		endTimeGiven        bool
 		limit               int
 		beforeID            uint64
 		all                 bool
@@ -218,6 +222,20 @@ func parseAdminTenantEventsCommand(args []string) (adminTenantEventsOptions, err
 			i++
 			authorContains = strings.TrimSpace(args[i])
 			authorContainsGiven = true
+		case "--start-time":
+			if i+1 >= len(args) {
+				return adminTenantEventsOptions{}, fmt.Errorf("--start-time requires an argument")
+			}
+			i++
+			startTimeRaw = strings.TrimSpace(args[i])
+			startTimeGiven = true
+		case "--end-time":
+			if i+1 >= len(args) {
+				return adminTenantEventsOptions{}, fmt.Errorf("--end-time requires an argument")
+			}
+			i++
+			endTimeRaw = strings.TrimSpace(args[i])
+			endTimeGiven = true
 		case "--limit":
 			if i+1 >= len(args) {
 				return adminTenantEventsOptions{}, fmt.Errorf("--limit requires an argument")
@@ -260,6 +278,8 @@ func parseAdminTenantEventsCommand(args []string) (adminTenantEventsOptions, err
 		{name: "status", given: statusGiven && status == ""},
 		{name: "author", given: authorGiven && author == ""},
 		{name: "author-contains", given: authorContainsGiven && authorContains == ""},
+		{name: "start-time", given: startTimeGiven && startTimeRaw == ""},
+		{name: "end-time", given: endTimeGiven && endTimeRaw == ""},
 	} {
 		if err := rejectEmptyOption(empty.name, "", empty.given); err != nil {
 			return adminTenantEventsOptions{}, err
@@ -267,6 +287,24 @@ func parseAdminTenantEventsCommand(args []string) (adminTenantEventsOptions, err
 	}
 	if status != "" && !adminTenantEventStatusKnown(status) {
 		return adminTenantEventsOptions{}, fmt.Errorf("--status must be one of %s", strings.Join(adminTenantEventStatuses, ", "))
+	}
+	var startTime, endTime *time.Time
+	if startTimeRaw != "" {
+		parsed, err := parseRFC3339Flag("start-time", startTimeRaw)
+		if err != nil {
+			return adminTenantEventsOptions{}, err
+		}
+		startTime = &parsed
+	}
+	if endTimeRaw != "" {
+		parsed, err := parseRFC3339Flag("end-time", endTimeRaw)
+		if err != nil {
+			return adminTenantEventsOptions{}, err
+		}
+		endTime = &parsed
+	}
+	if startTime != nil && endTime != nil && startTime.After(*endTime) {
+		return adminTenantEventsOptions{}, fmt.Errorf("--start-time must not be after --end-time")
 	}
 	if err := rejectEmptyFlag("server", strings.TrimSpace(serverFlag), serverGiven); err != nil {
 		return adminTenantEventsOptions{}, err
@@ -296,6 +334,8 @@ func parseAdminTenantEventsCommand(args []string) (adminTenantEventsOptions, err
 			Status:         status,
 			Author:         author,
 			AuthorContains: authorContains,
+			StartTime:      startTime,
+			EndTime:        endTime,
 			Limit:          limit,
 			BeforeID:       beforeID,
 		},
@@ -324,7 +364,7 @@ func printAdminTenantEvents(resp *client.AdminTenantEventsResponse) error {
 	for _, event := range resp.Events {
 		_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\n",
 			event.ID,
-			event.CreatedAt.UTC().Format(time.RFC3339),
+			event.CreatedAt.UTC().Format(time.RFC3339Nano),
 			event.Type,
 			event.Status,
 			emptyAsDash(event.Author),
@@ -365,6 +405,8 @@ flags:
   --status STATUS                  started, succeeded, failed, cancelled, skipped
   --author AUTHOR                  exact recorded author, e.g. user@example.com
   --author-contains TEXT           case-insensitive substring of the author
+  --start-time TIME                include events at or after this RFC3339 time
+  --end-time TIME                  include events at or before this RFC3339 time
   --limit N                        page size (default 50, max 200)
   --before-id ID                   read the page older than this event id
   --all                            follow next_before_id and print the whole log

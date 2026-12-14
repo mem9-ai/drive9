@@ -18,6 +18,8 @@ func TestAdminListTenantEventsSendsFiltersAndDecodesPage(t *testing.T) {
 		gotStatus   string
 		gotAuthor   string
 		gotContains string
+		gotStart    string
+		gotEnd      string
 		gotLimit    string
 		gotBeforeID string
 		gotPublic   string
@@ -31,6 +33,8 @@ func TestAdminListTenantEventsSendsFiltersAndDecodesPage(t *testing.T) {
 		gotStatus = r.URL.Query().Get("status")
 		gotAuthor = r.URL.Query().Get("author")
 		gotContains = r.URL.Query().Get("author_contains")
+		gotStart = r.URL.Query().Get("start_time")
+		gotEnd = r.URL.Query().Get("end_time")
 		gotLimit = r.URL.Query().Get("limit")
 		gotBeforeID = r.URL.Query().Get("before_id")
 		gotPublic = r.Header.Get("X-TiDBCloud-Public-Key")
@@ -62,6 +66,8 @@ func TestAdminListTenantEventsSendsFiltersAndDecodesPage(t *testing.T) {
 	}))
 	defer ts.Close()
 
+	start := time.Date(2026, 1, 1, 8, 0, 0, 123456789, time.FixedZone("+08", 8*60*60))
+	end := time.Date(2026, 1, 2, 0, 0, 0, 987654321, time.UTC)
 	c := New(ts.URL, "")
 	out, err := c.AdminListTenantEvents(context.Background(), AdminTenantEventsRequest{
 		TenantID:       "tenant-1",
@@ -71,6 +77,8 @@ func TestAdminListTenantEventsSendsFiltersAndDecodesPage(t *testing.T) {
 		Status:         "succeeded",
 		Author:         "user@example.com",
 		AuthorContains: "example",
+		StartTime:      &start,
+		EndTime:        &end,
 		Limit:          50,
 		BeforeID:       45,
 	})
@@ -94,6 +102,9 @@ func TestAdminListTenantEventsSendsFiltersAndDecodesPage(t *testing.T) {
 	}
 	if gotStatus != "succeeded" || gotAuthor != "user@example.com" || gotContains != "example" {
 		t.Fatalf("filters = status %q author %q contains %q", gotStatus, gotAuthor, gotContains)
+	}
+	if gotStart != "2026-01-01T00:00:00.123456789Z" || gotEnd != "2026-01-02T00:00:00.987654321Z" {
+		t.Errorf("time window = start_time %q end_time %q, want UTC spelled bounds", gotStart, gotEnd)
 	}
 	if gotLimit != "50" || gotBeforeID != "45" {
 		t.Fatalf("paging = limit %q before_id %q", gotLimit, gotBeforeID)
@@ -128,26 +139,43 @@ func TestAdminListTenantEventsSendsFiltersAndDecodesPage(t *testing.T) {
 }
 
 func TestAdminListTenantEventsOmitsEmptyFilters(t *testing.T) {
-	var gotQuery string
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotQuery = r.URL.RawQuery
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"events":[],"total":0}`))
-	}))
-	defer ts.Close()
+	start := time.Date(2026, 1, 1, 0, 0, 0, 123456789, time.UTC)
+	end := time.Date(2026, 1, 2, 0, 0, 0, 987654321, time.UTC)
+	for _, tc := range []struct {
+		name      string
+		start     *time.Time
+		end       *time.Time
+		wantQuery string
+	}{
+		{name: "neither", wantQuery: ""},
+		{name: "start only", start: &start, wantQuery: "start_time=2026-01-01T00%3A00%3A00.123456789Z"},
+		{name: "end only", end: &end, wantQuery: "end_time=2026-01-02T00%3A00%3A00.987654321Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotQuery string
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotQuery = r.URL.RawQuery
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"events":[],"total":0}`))
+			}))
+			defer ts.Close()
 
-	out, err := New(ts.URL, "").AdminListTenantEvents(context.Background(), AdminTenantEventsRequest{
-		TenantID: "tenant-1",
-		Types:    []string{"", "  "},
-	})
-	if err != nil {
-		t.Fatalf("AdminListTenantEvents: %v", err)
-	}
-	if gotQuery != "" {
-		t.Fatalf("query = %q, want empty", gotQuery)
-	}
-	if out.Total != 0 || len(out.Events) != 0 || out.NextBeforeID != 0 {
-		t.Fatalf("page = %+v", out)
+			out, err := New(ts.URL, "").AdminListTenantEvents(context.Background(), AdminTenantEventsRequest{
+				TenantID:  "tenant-1",
+				Types:     []string{"", "  "},
+				StartTime: tc.start,
+				EndTime:   tc.end,
+			})
+			if err != nil {
+				t.Fatalf("AdminListTenantEvents: %v", err)
+			}
+			if gotQuery != tc.wantQuery {
+				t.Errorf("query = %q, want %q", gotQuery, tc.wantQuery)
+			}
+			if out.Total != 0 || len(out.Events) != 0 || out.NextBeforeID != 0 {
+				t.Errorf("page = %+v", out)
+			}
+		})
 	}
 }
 
