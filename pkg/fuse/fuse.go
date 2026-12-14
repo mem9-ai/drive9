@@ -4752,6 +4752,16 @@ func (f *FS) dispatchErr(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	}
 	chain := f.chain
 	if f.toolChain != nil {
+		// A missing handle on a detached inode has no workspace path to settle.
+		if op.Path == "" && (op.Kind == fs.OpFlush || op.Kind == fs.OpFsync || op.Kind == fs.OpRelease) {
+			return fs.Result{}, nil
+		}
+		// After unbind the old handle's path may name a different workspace file.
+		if op.Kind == fs.OpLseek {
+			if _, pinned := f.openHandle(op.Fh).(*publishedFileHandle); pinned {
+				return fs.Result{}, fs.ErrUnsupported
+			}
+		}
 		source, _, ancestor := f.toolScope(op.Path)
 		target, _, targetAncestor := f.toolScope(op.Path2)
 		switch op.Kind {

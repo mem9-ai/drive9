@@ -155,8 +155,11 @@ func (f *FS) routePublishedTool(ctx context.Context, op *fs.Op, next fs.Next) (f
 	case fs.OpCreate:
 		// OPEN reaches this case only on a stale, non-published inode.
 		return fs.Result{}, syscall.ESTALE
+	case fs.OpFlush, fs.OpFsync, fs.OpRelease:
+		// Live descriptors settle on their own handles. The layer has nothing to flush.
+		return fs.Result{}, nil
 	default:
-		return next(ctx, op)
+		return fs.Result{}, fs.ErrUnsupported
 	}
 }
 

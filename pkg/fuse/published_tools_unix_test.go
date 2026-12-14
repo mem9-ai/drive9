@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -321,7 +322,59 @@ func TestPublishedToolMountLocalSwitch(t *testing.T) {
 	if st := cb.Lookup(nil, &head, "small", &small); st != gofuse.OK {
 		t.Fatalf("lookup projected directory's child = %v", st)
 	}
-	if got := read(small.NodeId, open(small.NodeId).Fh, 0, 1); string(got) != "a" {
+	smallFD := open(small.NodeId)
+	checkToolCallbacks := func(detached bool) {
+		t.Helper()
+		// Observe the consumer chain itself. A no-op at Core can otherwise hide
+		// an earlier wait on the workspace's asynchronous namespace.
+		workspace := f.chain
+		var calls []string
+		gate := fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+			calls = append(calls, fmt.Sprintf("%v %q", op.Kind, op.Path))
+			return next(ctx, op)
+		})
+		wrapped, err := fs.NewChain(append([]fs.Handler{gate}, workspace.Handlers()...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.chain = wrapped
+		defer func() { f.chain = workspace }()
+		if st := cb.FsyncDir(nil, &gofuse.FsyncIn{InHeader: head, Fh: dir.Fh}); st != gofuse.OK {
+			t.Errorf("directory sync: %v", st)
+		}
+		h := gofuse.InHeader{NodeId: small.NodeId}
+		for _, fh := range []uint64{smallFD.Fh, 0} {
+			if st := cb.Flush(nil, &gofuse.FlushIn{InHeader: h, Fh: fh}); st != gofuse.OK {
+				t.Errorf("flush: %v", st)
+			}
+			if st := cb.Fsync(nil, &gofuse.FsyncIn{InHeader: h, Fh: fh}); st != gofuse.OK {
+				t.Errorf("sync: %v", st)
+			}
+		}
+		cb.Release(nil, &gofuse.ReleaseIn{InHeader: h})
+		for _, whence := range []uint32{3, 4} { // SEEK_DATA, SEEK_HOLE
+			if st := cb.Lseek(nil, &gofuse.LseekIn{InHeader: h, Fh: smallFD.Fh, Whence: whence}, &gofuse.LseekOut{}); st != gofuse.ENOSYS {
+				t.Errorf("seek: %v", st)
+			}
+		}
+		if !detached {
+			if _, st := f.dispatch(t.Context(), &fs.Op{Kind: fs.OpFsync, Path: mountRoot + "/missing-local"}); st != gofuse.ENOENT {
+				t.Errorf("missing overlay directory sync: %v", st)
+			}
+			if _, err := f.dispatchErr(t.Context(), &fs.Op{Kind: fs.OpLseek, Path: mountRoot + "/small"}); !errors.Is(err, fs.ErrUnsupported) {
+				t.Errorf("unsupported operation: %v", err)
+			}
+		}
+		if len(calls) != 0 {
+			t.Errorf("workspace callbacks for published paths (detached=%t): %v", detached, calls)
+		}
+		calls = nil
+		if st := cb.FsyncDir(nil, &gofuse.FsyncIn{InHeader: rootHeader}); st != gofuse.OK || len(calls) != 1 {
+			t.Fatalf("ordinary root sync %v, calls %v", st, calls)
+		}
+	}
+	checkToolCallbacks(false)
+	if got := read(small.NodeId, smallFD.Fh, 0, 1); string(got) != "a" {
 		t.Fatalf("small L1 = %q", got)
 	}
 	if l1First.Load() != 1 || l1Pages.Load() != 1 || batches.Load() != 1 || heads.Load() != 0 {
@@ -540,6 +593,10 @@ func TestPublishedToolMountLocalSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	query(ctrl, "")
+	checkToolCallbacks(true)
+	if got := read(small.NodeId, smallFD.Fh, 0, 1); string(got) != "a" {
+		t.Fatal("old published handle changed after unbind")
+	}
 	unbound, err := prepareMountView(t.Context(), cfg, client.New(srv.URL, "consumer-C"), "restart-unbound")
 	if err != nil {
 		t.Fatal(err)

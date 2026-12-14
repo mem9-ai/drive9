@@ -72,7 +72,7 @@ func (v *viewRequestFS) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, 
 }
 
 func (v *viewRequestFS) Forget(nodeid, nlookup uint64) {
-	leave := v.admission.enterCleanup(v.inodePaths(func() uint64 { return nodeid }, false)...)
+	leave := v.enterInodeCleanup(nodeid, 0)
 	defer leave()
 	v.currentTarget().fs.Forget(nodeid, nlookup)
 }
@@ -340,21 +340,31 @@ func (v *viewRequestFS) SetLkw(cancel <-chan struct{}, input *gofuse.LkIn) (code
 	return v.currentTarget().fs.SetLkw(cancel, input)
 }
 
-func (v *viewRequestFS) Release(cancel <-chan struct{}, input *gofuse.ReleaseIn) {
-	var paths []viewPath
-	if f, ok := v.currentTarget().fs.(*FS); ok && f.tools != nil {
-		var path string
-		// An unlinked descriptor still owns its last path until cleanup settles.
-		if h, found := f.handles.get(input.Fh); found && h.ino == input.NodeId {
+// A detached name is safe for admission only. Never use it to dispatch an operation.
+func (v *viewRequestFS) enterInodeCleanup(ino, fh uint64) func() {
+	f, ok := v.currentTarget().fs.(*FS)
+	if !ok || f.tools == nil {
+		return v.admission.enterCleanup()
+	}
+	var path string
+	if fh != 0 {
+		if h, found := f.handles.get(fh); found && h.ino == ino {
 			path = f.openIdx.CurrentOrLastPath(h)
 		} else {
-			path, _ = f.dispatchPath(input.NodeId, input.Fh)
+			path, _ = f.dispatchPath(ino, fh)
 		}
-		f.inodes.mu.RLock()
-		paths = f.inodes.handlePathsLocked(input.NodeId, path)
-		f.inodes.mu.RUnlock()
 	}
-	leave := v.admission.enterCleanup(paths...)
+	f.inodes.mu.RLock()
+	if entry := f.inodes.byInode[ino]; path == "" && entry != nil {
+		path = entry.Path
+	}
+	paths := f.inodes.handlePathsLocked(ino, path)
+	f.inodes.mu.RUnlock()
+	return v.admission.enterCleanup(paths...)
+}
+
+func (v *viewRequestFS) Release(cancel <-chan struct{}, input *gofuse.ReleaseIn) {
+	leave := v.enterInodeCleanup(input.NodeId, input.Fh)
 	defer leave()
 	v.currentTarget().fs.Release(cancel, input)
 }
@@ -447,7 +457,7 @@ func (v *viewRequestFS) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn
 }
 
 func (v *viewRequestFS) ReleaseDir(input *gofuse.ReleaseIn) {
-	leave := v.admission.enterCleanup(v.requestPath(func() uint64 { return input.NodeId }, ""))
+	leave := v.enterInodeCleanup(input.NodeId, input.Fh)
 	defer leave()
 	v.currentTarget().fs.ReleaseDir(input)
 }

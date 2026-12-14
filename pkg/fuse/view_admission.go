@@ -88,12 +88,13 @@ func (g *viewAdmission) waitForCreates(cancel <-chan struct{}, from, to string) 
 }
 
 // enterCleanup admits mandatory release/forget notifications even while ordinary
-// I/O is paused, but counts their entire side effects before a binding decision.
+// I/O is paused. A reaped inode with an explicit empty path counts only
+// toward whole-view quiescence. No arguments means mount-wide lifecycle.
 func (g *viewAdmission) enterCleanup(paths ...viewPath) func() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if len(paths) == 0 {
-		paths = []viewPath{{path: "/", mutation: true}} // lifecycle or cleanup without an address
+		paths = []viewPath{{path: "/", mutation: true}} // mount-wide lifecycle
 	}
 	return g.trackLocked(paths)
 }

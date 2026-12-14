@@ -33,6 +33,12 @@ func WriteToolMounts(scope string, tools map[string]string) error {
 	if err != nil {
 		return err
 	}
+	if err := ensureStateDir(); err != nil {
+		return err
+	}
+	if tools == nil {
+		tools = map[string]string{}
+	}
 	data, err := json.Marshal(tools)
 	if err != nil {
 		return err

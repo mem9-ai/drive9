@@ -116,7 +116,7 @@ func (c *toolBindWaitContext) Done() <-chan struct{} {
 }
 
 func TestPublishedToolMountChecksCleanupAtCommit(t *testing.T) {
-	for _, tc := range []string{"forget", "release", "pending", "cancel"} {
+	for _, tc := range []string{"forget", "release", "detached-forget", "detached-release", "detached-releasedir", "pending", "cancel"} {
 		t.Run(tc, func(t *testing.T) {
 			const root = "/slot"
 			req := &mountcontrol.ToolMountUpdate{Path: root, LayerID: toolFixtureLayer}
@@ -164,10 +164,17 @@ func TestPublishedToolMountChecksCleanupAtCommit(t *testing.T) {
 			f, cb := sw.current.fs, sw.adapter
 			var old uint64
 			var fd gofuse.OpenOut
+			var dir uint64
 			if tc != "pending" {
 				old = lookupForTest(t, f, root+"/VERSION").NodeId
 				openReadRelease(t, f, old, []byte("B0"))
-				if tc == "release" {
+				if tc == "detached-releasedir" {
+					dir, _ = f.inodes.GetInode(root)
+					if st := cb.OpenDir(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: dir}}, &fd); st != gofuse.OK {
+						t.Fatal(st)
+					}
+				}
+				if tc == "release" || tc == "detached-release" {
 					if st := cb.Open(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: old}}, &fd); st != gofuse.OK {
 						t.Fatal(st)
 					}
@@ -193,15 +200,35 @@ func TestPublishedToolMountChecksCleanupAtCommit(t *testing.T) {
 			awaitUnlinkTest(t, notify)
 			done := make(chan struct{})
 			var finish func()
+			if strings.HasPrefix(tc, "detached-") {
+				path, ino := root+"/VERSION", old
+				if dir != 0 {
+					path, ino = root, dir
+				}
+				f.inodes.detachBindingPaths([]string{path})
+				if _, live := f.inodes.GetPath(ino); live {
+					t.Fatal("expected detached inode")
+				}
+			}
 			switch tc {
-			case "forget":
+			case "forget", "detached-forget":
 				// Hold FORGET after it drops the last lookup, before it leaves admission.
 				f.unicodeSpellingsMu.Lock()
 				finish = sync.OnceFunc(f.unicodeSpellingsMu.Unlock)
 				defer finish()
 				go func() { cb.Forget(old, 1); close(done) }()
 				waitFor(t, 2*time.Second, func() bool { return f.inodes.LookupCount(old) == 0 })
-			case "release":
+			case "detached-releasedir":
+				// Freeze CollectDetached after the real directory handle is dropped.
+				f.inodes.mu.RLock()
+				finish = sync.OnceFunc(f.inodes.mu.RUnlock)
+				defer finish()
+				go func() {
+					cb.ReleaseDir(&gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: dir}, Fh: fd.Fh})
+					close(done)
+				}()
+				waitFor(t, 2*time.Second, func() bool { _, live := f.dirs.get(fd.Fh); return !live })
+			case "release", "detached-release":
 				finish = sync.OnceFunc(f.pathLocks.HandleLock(fd.Fh))
 				defer finish()
 				go func() {
@@ -213,6 +240,17 @@ func TestPublishedToolMountChecksCleanupAtCommit(t *testing.T) {
 				finish = cb.admission.enterCleanup(viewPath{path: root})
 				defer finish()
 				close(done)
+			}
+			cb.admission.mu.Lock()
+			pause := cb.admission.paused
+			sibling := viewPause{gate: &cb.admission, root: "/other", top: "/other"}
+			blocksSibling := sibling.busyLocked()
+			cb.admission.mu.Unlock()
+			if blocksSibling {
+				t.Fatalf("%s blocked an unrelated subtree", tc)
+			}
+			if err := pause.atIdle(ctx, func() error { return nil }); !errors.Is(err, errViewCallbacksActive) {
+				t.Fatalf("targeted commit allowed with %s still active: %v", tc, err)
 			}
 			ctx.armed.Store(true)
 			close(proceed)
@@ -231,7 +269,7 @@ func TestPublishedToolMountChecksCleanupAtCommit(t *testing.T) {
 				}
 			}
 			checkEmpty()
-			if tc != "pending" {
+			if tc != "pending" && dir == 0 {
 				if st := cb.Lookup(nil, &gofuse.InHeader{NodeId: 1}, "other", &gofuse.EntryOut{}); st != gofuse.OK {
 					t.Fatalf("unrelated lookup: %v", st)
 				}

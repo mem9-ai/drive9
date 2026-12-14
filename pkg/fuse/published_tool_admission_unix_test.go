@@ -294,6 +294,13 @@ func TestPublishedToolDetachedReleaseUsesHandlePath(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	// Keep the detached file release and a truly pathless callback active
+	// through a complete first bind on another subtree.
+	leave := cb.enterInodeCleanup(^uint64(0), 0)
+	defer leave()
+	if got, err := v.switcher.toolMounts(ctx, &mountcontrol.ToolMountUpdate{Path: "/other", LayerID: secondToolLayer}); err != nil || got["/other"] != secondToolLayer {
+		t.Fatalf("unrelated first bind: %v %v", got, err)
+	}
 	p, err := cb.admission.pausePath("/deps/go", "/deps")
 	if err != nil {
 		t.Fatal(err)
