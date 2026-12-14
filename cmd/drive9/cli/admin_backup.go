@@ -151,9 +151,9 @@ func parseAdminBackupCommand(command string, args []string) (adminBackupOptions,
 		opts.Limit = n
 	}
 	if raw := values["before"]; raw != "" {
-		parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
+		parsed, err := parseRFC3339Flag("before", raw)
 		if err != nil {
-			return adminBackupOptions{}, fmt.Errorf("--before must be an RFC3339 timestamp such as 2026-01-02T03:04:05Z")
+			return adminBackupOptions{}, err
 		}
 		opts.Before = parsed
 	}

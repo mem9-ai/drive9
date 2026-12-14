@@ -89,7 +89,7 @@ func TestAdminTenantEventsPrintsTableAndSendsFilters(t *testing.T) {
 				{
 					"id": 43,
 					"type": "EventGenerateFilesystemToken",
-					"created_at": "2026-11-17T10:05:00.000Z",
+					"created_at": "2026-11-17T10:05:00.700Z",
 					"status": "started",
 					"author": "user@example.com",
 					"summary": "Generating filesystem token: ci-deploy."
@@ -114,7 +114,7 @@ func TestAdminTenantEventsPrintsTableAndSendsFilters(t *testing.T) {
 				"--status", "succeeded",
 				"--author", "user@example.com",
 				"--author-contains", "example",
-				"--start-time", "2026-01-01T08:00:00+08:00",
+				"--start-time", "2026-01-01T08:00:00.123456789+08:00",
 				"--end-time", "2026-01-02T00:00:00Z",
 				"--limit", "2",
 				"--tidbcloud-public-key", "public-1",
@@ -141,7 +141,7 @@ func TestAdminTenantEventsPrintsTableAndSendsFilters(t *testing.T) {
 	if gotStatus != "succeeded" || gotAuthor != "user@example.com" || gotContains != "example" || gotLimit != "2" {
 		t.Fatalf("filters = status %q author %q contains %q limit %q", gotStatus, gotAuthor, gotContains, gotLimit)
 	}
-	if gotStart != "2026-01-01T00:00:00Z" || gotEnd != "2026-01-02T00:00:00Z" {
+	if gotStart != "2026-01-01T00:00:00.123456789Z" || gotEnd != "2026-01-02T00:00:00Z" {
 		t.Fatalf("time window = start_time %q end_time %q, want UTC spelled bounds", gotStart, gotEnd)
 	}
 	if gotPublic != "public-1" || gotPrivate != "private-1" {
@@ -149,7 +149,7 @@ func TestAdminTenantEventsPrintsTableAndSendsFilters(t *testing.T) {
 	}
 	for _, want := range []string{
 		"ID", "TIME", "TYPE", "STATUS", "AUTHOR", "SUMMARY",
-		"44", "2026-11-17T10:05:00Z", "EventGenerateFilesystemToken", "succeeded",
+		"44", "2026-11-17T10:05:00Z", "2026-11-17T10:05:00.7Z", "EventGenerateFilesystemToken", "succeeded",
 		"Filesystem token generated: ci-deploy.",
 		"started",
 	} {
@@ -439,6 +439,8 @@ func TestAdminTenantEventsRejectsBadFlags(t *testing.T) {
 		{name: "bad end-time", args: []string{"--tenant-id", "t", "--end-time", "2026-01-01"}, wantErr: "--end-time must be an RFC3339 timestamp"},
 		{name: "start-time offset hour", args: []string{"--tenant-id", "t", "--start-time", "2026-01-01T00:00:00+24:00"}, wantErr: "--start-time must be an RFC3339 timestamp"},
 		{name: "end-time offset minute", args: []string{"--tenant-id", "t", "--end-time", "2026-01-01T00:00:00+00:60"}, wantErr: "--end-time must be an RFC3339 timestamp"},
+		{name: "start-time negative offset hour", args: []string{"--tenant-id", "t", "--start-time", "2026-01-01T00:00:00-24:00"}, wantErr: "--start-time must be an RFC3339 timestamp"},
+		{name: "end-time negative offset minute", args: []string{"--tenant-id", "t", "--end-time", "2026-01-01T00:00:00-00:60"}, wantErr: "--end-time must be an RFC3339 timestamp"},
 		{name: "reversed time window", args: []string{"--tenant-id", "t", "--start-time", "2026-01-02T00:00:00Z", "--end-time", "2026-01-01T00:00:00Z"}, wantErr: "--start-time must not be after --end-time"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -449,5 +451,35 @@ func TestAdminTenantEventsRejectsBadFlags(t *testing.T) {
 				t.Fatalf("error = %v, want it to contain %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestAdminTenantEventsAcceptsEqualBounds(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearProvisionEnv(t)
+
+	var gotStart, gotEnd string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotStart = r.URL.Query().Get("start_time")
+		gotEnd = r.URL.Query().Get("end_time")
+		_, _ = w.Write([]byte(`{"events":[],"total":0}`))
+	}))
+	defer ts.Close()
+
+	if _, err := captureStdoutE(t, func() error {
+		return Admin([]string{
+			"tenant", "events",
+			"--server", ts.URL,
+			"--tenant-id", "tenant-1",
+			"--tidbcloud-public-key", "public-1",
+			"--tidbcloud-private-key", "private-1",
+			"--start-time", "2026-01-01T00:00:00.5Z",
+			"--end-time", "2026-01-01T00:00:00.5Z",
+		})
+	}); err != nil {
+		t.Fatalf("Admin tenant events equal bounds: %v", err)
+	}
+	if gotStart != "2026-01-01T00:00:00.5Z" || gotEnd != "2026-01-01T00:00:00.5Z" {
+		t.Fatalf("bounds = start_time %q end_time %q, want the equal fractional instant", gotStart, gotEnd)
 	}
 }

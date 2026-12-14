@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -30,6 +31,33 @@ func rejectEmptyOption(name, val string, given bool) error {
 		return fmt.Errorf("--%s must not be empty", name)
 	}
 	return nil
+}
+
+// parseRFC3339Flag parses one RFC3339 CLI time bound. time.Parse accepts
+// numeric offsets RFC3339 forbids (hour > 23 or minute > 59), which would
+// silently shift the instant once the client converts it to UTC; reject those
+// here so every flag that parses a time shares the same strict contract.
+func parseRFC3339Flag(name, raw string) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	invalid := func() (time.Time, error) {
+		return time.Time{}, fmt.Errorf("--%s must be an RFC3339 timestamp such as 2026-01-02T03:04:05Z", name)
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return invalid()
+	}
+	if strings.HasSuffix(raw, "Z") {
+		return t, nil
+	}
+	if len(raw) < len("-07:00") {
+		return invalid()
+	}
+	hours, _ := strconv.Atoi(raw[len(raw)-5 : len(raw)-3])
+	minutes, _ := strconv.Atoi(raw[len(raw)-2:])
+	if hours > 23 || minutes > 59 {
+		return invalid()
+	}
+	return t, nil
 }
 
 func adminTenantGenerateToken(args []string) error {

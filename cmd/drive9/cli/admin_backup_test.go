@@ -46,6 +46,7 @@ func TestAdminBackupCommandValidation(t *testing.T) {
 		{name: "days on create", command: "create", args: with("--days", "30"), want: "only valid with setting set"},
 		{name: "limit cap", command: "list", args: with("--limit", "101"), want: "--limit must be"},
 		{name: "before format", command: "list", args: with("--before", "yesterday"), want: "--before must be an RFC3339"},
+		{name: "before offset hour", command: "list", args: with("--before", "2026-01-02T03:04:05+24:00"), want: "--before must be an RFC3339"},
 		{name: "setting set needs days", command: "setting", args: with("set"), want: "--days"},
 		{name: "setting set rejects zero days", command: "setting", args: with("set", "--days", "0"), want: "--days must be between 1 and 180"},
 		{name: "setting set rejects 181 days", command: "setting", args: with("set", "--days", "181"), want: "--days must be between 1 and 180"},

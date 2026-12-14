@@ -290,16 +290,16 @@ func parseAdminTenantEventsCommand(args []string) (adminTenantEventsOptions, err
 	}
 	var startTime, endTime *time.Time
 	if startTimeRaw != "" {
-		parsed, ok := parseAdminTenantEventTime(startTimeRaw)
-		if !ok {
-			return adminTenantEventsOptions{}, fmt.Errorf("--start-time must be an RFC3339 timestamp such as 2026-01-02T03:04:05Z")
+		parsed, err := parseRFC3339Flag("start-time", startTimeRaw)
+		if err != nil {
+			return adminTenantEventsOptions{}, err
 		}
 		startTime = &parsed
 	}
 	if endTimeRaw != "" {
-		parsed, ok := parseAdminTenantEventTime(endTimeRaw)
-		if !ok {
-			return adminTenantEventsOptions{}, fmt.Errorf("--end-time must be an RFC3339 timestamp such as 2026-01-02T03:04:05Z")
+		parsed, err := parseRFC3339Flag("end-time", endTimeRaw)
+		if err != nil {
+			return adminTenantEventsOptions{}, err
 		}
 		endTime = &parsed
 	}
@@ -345,29 +345,6 @@ func parseAdminTenantEventsCommand(args []string) (adminTenantEventsOptions, err
 	}, nil
 }
 
-// parseAdminTenantEventTime parses an RFC3339 event-log bound. time.Parse
-// accepts numeric offsets RFC3339 forbids (hour > 23 or minute > 59), which
-// would silently shift the window once the SDK converts it to UTC; reject them
-// here so the CLI only forwards a well-formed instant.
-func parseAdminTenantEventTime(raw string) (time.Time, bool) {
-	t, err := time.Parse(time.RFC3339Nano, raw)
-	if err != nil {
-		return time.Time{}, false
-	}
-	if !strings.HasSuffix(raw, "Z") {
-		sign := strings.LastIndexAny(raw, "+-")
-		if sign < 0 || sign+6 != len(raw) {
-			return time.Time{}, false
-		}
-		hours, errHours := strconv.Atoi(raw[sign+1 : sign+3])
-		minutes, errMinutes := strconv.Atoi(raw[sign+4 : sign+6])
-		if errHours != nil || errMinutes != nil || hours > 23 || minutes > 59 {
-			return time.Time{}, false
-		}
-	}
-	return t, true
-}
-
 func adminTenantEventStatusKnown(status string) bool {
 	for _, known := range adminTenantEventStatuses {
 		if status == known {
@@ -387,7 +364,7 @@ func printAdminTenantEvents(resp *client.AdminTenantEventsResponse) error {
 	for _, event := range resp.Events {
 		_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\n",
 			event.ID,
-			event.CreatedAt.UTC().Format(time.RFC3339),
+			event.CreatedAt.UTC().Format(time.RFC3339Nano),
 			event.Type,
 			event.Status,
 			emptyAsDash(event.Author),
