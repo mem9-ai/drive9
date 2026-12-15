@@ -60,7 +60,21 @@ func TestPublishedToolCredentialActivation(t *testing.T) {
 			t.Fatalf("scope %d: error=%v probes=%d, want tool=%t error=%t probes=%d", code, err, probes.Load(), wantTool, wantError, wantProbes)
 		}
 	}
-	check(503, false, false, 0)
+	check(503, true, false, 0)
+	for _, code := range []int32{403, 503} {
+		status.Store(code)
+		probes.Store(0)
+		v, err := prepareMountView(t.Context(), cfg, client.New(srv.URL, cfg.APIKey), "credential-test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = v.switcher.toolMounts(t.Context(), &mountcontrol.ToolMountUpdate{Path: "/tools", LayerID: toolFixtureLayer})
+		got, _ := v.switcher.toolMounts(t.Context(), nil)
+		_ = v.close(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "verified whole-drive") || probes.Load() != 1 || len(got) != 0 {
+			t.Fatalf("status %d: err=%v probes=%d tools=%v", code, err, probes.Load(), got)
+		}
+	}
 	cfg.PublishedTools = map[string]string{}
 	check(503, false, true, 1)
 	check(403, false, true, 1)

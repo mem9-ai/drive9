@@ -24,11 +24,13 @@ type execTestRequest struct {
 	Argv      []string          `json:"argv"`
 	Cwd       string            `json:"cwd"`
 	Env       map[string]string `json:"env"`
+	Fresh     bool              `json:"fresh"`
 	TimeoutMS int64             `json:"timeout_ms"`
 	Workspace struct {
-		Root     string `json:"root"`
-		LayerID  string `json:"layer_id"`
-		ReadOnly bool   `json:"read_only"`
+		Root        string `json:"root"`
+		LayerID     string `json:"layer_id"`
+		DepsLayerID string `json:"deps_layer_id"`
+		ReadOnly    bool   `json:"read_only"`
 	} `json:"workspace"`
 }
 
@@ -646,5 +648,50 @@ func TestExecBackendLabelDoesNotInventSandbox(t *testing.T) {
 		if got := execBackendLabel(test.field); got != test.want {
 			t.Fatalf("backend %q = %q, want %q", test.field, got, test.want)
 		}
+	}
+}
+
+const execDepsID = "layer_01j00000000000000000000001"
+
+func TestExecDeps(t *testing.T) {
+	for _, args := range [][]string{
+		{"--deps="}, {"--deps", "bad"}, {"--deps", "tag:k=v"}, {"--deps", "layer_short"},
+		{"--deps", execDepsID, "--deps", execDepsID},
+	} {
+		if _, err := parseExecArgs(append(args, "true")); err == nil {
+			t.Errorf("accepted %q", args)
+		}
+	}
+	if err := runExec(t.Context(), []string{"--layer", "feature", "--deps", execDepsID, "true"}, execRuntime{}); err == nil || !strings.Contains(err.Error(), "--deps") {
+		t.Fatalf("explicit layer conflict: %v", err)
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != "POST" || r.URL.Path != "/v1/runtime/exec" || string(bytes.TrimSpace(body)) != `{"argv":["jq","--version"],"workspace":{"root":"/repo","deps_layer_id":"layer_01j00000000000000000000001"}}` {
+			t.Errorf("%s %s: %s %v", r.Method, r.URL, body, err)
+		}
+		http.Error(w, `{"error":"dependency denied"}`, http.StatusForbidden)
+	}))
+	defer srv.Close()
+	useExecServer(t, srv.URL)
+	_, _, err := runExecForTest(t, t.Context(), "-w", "repo", "--deps", execDepsID, "--", "jq", "--version")
+	if calls.Load() != 1 || err == nil || !strings.Contains(err.Error(), "dependency denied") {
+		t.Fatalf("calls=%d err=%v", calls.Load(), err)
+	}
+}
+
+func TestExecDepsPreservesOptionsAndExit(t *testing.T) {
+	req, _ := execTestServer(t, execStarted,
+		`{"type":"stdout","execution_id":"rex_12345678","data_base64":"b3V0"}`,
+		`{"type":"exit","execution_id":"rex_12345678","exit_code":7,"duration_ms":5}`)
+	out, _, err := runExecForTest(t, t.Context(), "--deps", execDepsID, "--fresh", "--read-only", "-C", "src", "-e", "A=B", "-t", "2m", "--", "jq", "--version")
+	var status *execExitError
+	if !errors.As(err, &status) || status.ExitCode() != 7 || out != "out" {
+		t.Fatalf("out=%q err=%v", out, err)
+	}
+	if !req.Fresh || !req.Workspace.ReadOnly || req.Workspace.DepsLayerID != execDepsID || req.Cwd != "src" || req.Env["A"] != "B" || req.TimeoutMS != 120000 {
+		t.Fatalf("request=%+v", req)
 	}
 }

@@ -73,7 +73,7 @@ func (s *mountViewSwitch) toolMounts(ctx context.Context, update *mountcontrol.T
 	defer s.mu.Unlock()
 	f := s.current.fs
 	if f.tools == nil {
-		return nil, errors.New("mount has not enabled published tools")
+		return nil, errors.New("published tools require a main-view mount with whole-drive credentials")
 	}
 	var selection map[string]string
 	var next toolMounts
@@ -123,7 +123,11 @@ func (s *mountViewSwitch) toolMounts(ctx context.Context, update *mountcontrol.T
 		// Keep queries and drain available during the remote probe. Rebuild
 		// against the live selection before committing, including sibling edits.
 		s.mu.Unlock()
-		err = next[path].verifyRoot(ctx)
+		if len(current) == 0 && verifyPublishedCredential(ctx, s.cfg) != publishedScopeOwner {
+			err = errors.New("published tools require verified whole-drive credentials")
+		} else {
+			err = next[path].verifyRoot(ctx)
+		}
 		s.mu.Lock()
 		if err != nil {
 			return nil, err
