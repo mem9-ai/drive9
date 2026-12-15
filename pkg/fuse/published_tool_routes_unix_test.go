@@ -48,7 +48,7 @@ func TestPublishedToolCredentialActivation(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	cfg := MountConfig{Server: srv.URL, APIKey: "consumer", MountPoint: t.TempDir(), RemoteRoot: "/", CacheDir: t.TempDir(), Extensions: []string{"core"}}
-	check := func(code int32, wantTool, wantError bool, wantProbes int32) {
+	check := func(code int32, wantTools int, wantError bool, wantProbes int32) {
 		t.Helper()
 		status.Store(code)
 		probes.Store(0)
@@ -56,11 +56,18 @@ func TestPublishedToolCredentialActivation(t *testing.T) {
 		if v != nil {
 			defer func() { _ = v.close(context.Background()) }()
 		}
-		if (err != nil) != wantError || probes.Load() != wantProbes || err == nil && (v.switcher.current.fs.tools != nil) != wantTool {
-			t.Fatalf("scope %d: error=%v probes=%d, want tool=%t error=%t probes=%d", code, err, probes.Load(), wantTool, wantError, wantProbes)
+		if (err != nil) != wantError || probes.Load() != wantProbes {
+			t.Errorf("scope %d: error=%v probes=%d, want error=%t probes=%d", code, err, probes.Load(), wantError, wantProbes)
+		}
+		if err == nil {
+			tools, err := v.switcher.toolMounts(t.Context(), nil)
+			if err != nil || len(tools) != wantTools {
+				t.Errorf("scope %d: tools=%v error=%v, want %d bindings", code, tools, err, wantTools)
+			}
 		}
 	}
-	check(503, true, false, 0)
+	check(503, 0, false, 0)
+	var scope string
 	for _, code := range []int32{403, 503} {
 		status.Store(code)
 		probes.Store(0)
@@ -68,6 +75,7 @@ func TestPublishedToolCredentialActivation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		scope = v.switcher.toolScopeKey
 		_, err = v.switcher.toolMounts(t.Context(), &mountcontrol.ToolMountUpdate{Path: "/tools", LayerID: toolFixtureLayer})
 		got, _ := v.switcher.toolMounts(t.Context(), nil)
 		_ = v.close(context.Background())
@@ -75,13 +83,20 @@ func TestPublishedToolCredentialActivation(t *testing.T) {
 			t.Fatalf("status %d: err=%v probes=%d tools=%v", code, err, probes.Load(), got)
 		}
 	}
-	cfg.PublishedTools = map[string]string{}
-	check(503, false, true, 1)
-	check(403, false, true, 1)
-	check(200, true, false, 1)
+	// Unbinding the last tool persists an empty selection that overrides seeds.
+	if err := mountstate.WriteToolMounts(scope, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.PublishedTools = map[string]string{"/tools": toolFixtureLayer}
+	check(503, 0, false, 0)
 	cfg.PublishedTools = nil
-	check(503, false, true, 1)
-	check(200, true, false, 1)
+	check(403, 0, false, 0)
+	if err := mountstate.WriteToolMounts(scope, map[string]string{"/tools": toolFixtureLayer}); err != nil {
+		t.Fatal(err)
+	}
+	check(503, 0, true, 1)
+	check(403, 0, true, 1)
+	check(200, 1, false, 1)
 }
 
 func TestPublishedToolInternalRead(t *testing.T) {

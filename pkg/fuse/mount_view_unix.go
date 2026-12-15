@@ -99,8 +99,8 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 			seedTools = cfg.PublishedTools
 			selection = seedTools
 		}
-		// A new ordinary mount defers the owner check until its first bind.
-		if selection != nil && verifyPublishedCredential(ctx, cfg) != publishedScopeOwner {
+		// With no active bindings, defer the owner check until the next bind.
+		if len(selection) > 0 && verifyPublishedCredential(ctx, cfg) != publishedScopeOwner {
 			return nil, errors.New("published tools require verified whole-drive credentials")
 		}
 		tools, err := makeToolMounts(baseClient, selection, nil)

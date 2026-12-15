@@ -495,13 +495,13 @@ func TestPublishedInterruptedDirectoryWaiter(t *testing.T) {
 	interrupt()
 	x.releaseList()
 	if st := awaitUnlinkTest(t, done); st != gofuse.OK {
-		t.Fatalf("directory load: %v", st)
+		t.Errorf("directory load: %v", st)
 	}
 	if r := awaitUnlinkTest(t, follower); r.Err != nil || !r.Shared || r.Val == nil {
-		t.Fatalf("shared list: %+v", r)
+		t.Errorf("shared list: %+v", r)
 	}
 	if got := x.listings.Load(); got != 1 {
-		t.Fatalf("got %d lists, want one shared request without fallback", got)
+		t.Errorf("got %d lists, want one shared request without fallback", got)
 	}
 }
 
@@ -524,7 +524,7 @@ func TestPublishedInterruptBeforeDirectoryPublication(t *testing.T) {
 	dh := &dirHandle{ino: x.goDir, path: batchScopeGo, pinnedAtOpen: true}
 	st := x.fs.loadDirEntries(ctx, dh, fs.Op{Kind: fs.OpList, Path: batchScopeGo, Ino: x.goDir, Caller: fs.CallerFrom(x.header(x.goDir))})
 	if ctx.Err() == nil || st != gofuse.OK || len(dh.entries) != 2 {
-		t.Fatalf("interrupt=%v status=%v entries=%d", ctx.Err(), st, len(dh.entries))
+		t.Errorf("interrupt=%v status=%v entries=%d", ctx.Err(), st, len(dh.entries))
 	}
 	x.openDirectory()
 	if got := x.listings.Load(); got != 1 {
@@ -544,7 +544,7 @@ func TestPublishedInterruptedPathAttr(t *testing.T) {
 			}
 			res, _, err := x.fs.dispatchPathAttr(ctx, &op, false)
 			if err != nil || res.Attr == nil || res.Attr.ResourceID != batchScopeIdentity(batchScopeA) {
-				t.Fatalf("attr=%+v err=%v", res.Attr, err)
+				t.Errorf("attr=%+v err=%v", res.Attr, err)
 			}
 		})
 	}

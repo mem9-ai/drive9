@@ -380,7 +380,7 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer stop()
 	if _, err := pin(expired); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expired OPEN: %v", err)
+		t.Errorf("expired OPEN: %v", err)
 	}
 	legacy, cancelLegacy := context.WithCancel(t.Context())
 	cancelLegacy()
@@ -388,7 +388,7 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	_, err = pin(legacy)
 	f.interruptiblePublished = false
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("legacy OPEN: %v", err)
+		t.Errorf("legacy OPEN: %v", err)
 	}
 	cold, err := pin(interrupted)
 	if interrupted.Err() == nil || err != nil || cold.Handle == nil {
@@ -396,7 +396,7 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	}
 	defer func() { _ = cold.Handle.Release(t.Context()) }()
 	if n, err := cold.Handle.Read(interrupted, readCache.PublishedBlockSize(), make([]byte, 32)); n != 0 || !errors.Is(err, context.Canceled) {
-		t.Fatalf("uncached READ ignored interrupt: n=%d err=%v", n, err)
+		t.Errorf("uncached READ ignored interrupt: n=%d err=%v", n, err)
 	}
 	read(open(l1.NodeId, "large.go"), payload(1, "large.go")[:32])
 	expectRequests("GET " + listURL + "/large.go")
