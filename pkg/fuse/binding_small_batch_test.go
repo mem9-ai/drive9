@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -44,7 +45,7 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	files := []string{"a.go", "b.go", "external.go", "large.go"}
 	payload := func(v int, name string) string {
 		if name == "large.go" {
-			return strings.Repeat(strconv.Itoa(v), 256<<10)
+			return strings.Repeat(strconv.Itoa(v), 926184)
 		}
 		return fmt.Sprintf("version %d contents of %s\n", v, name)
 	}
@@ -56,6 +57,8 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 			return fmt.Sprintf("published_%064x", v*10+slices.Index(files, name)+1)
 		}
 	}
+	interrupted, interrupt := context.WithCancel(t.Context())
+	defer interrupt()
 	var holdPage atomic.Bool
 	fenceHeld, releaseFence := make(chan struct{}), make(chan struct{})
 	unblockFence := sync.OnceFunc(func() { close(releaseFence) })
@@ -201,6 +204,9 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 				t.Errorf("unexpected request %s", req)
 				http.NotFound(w, r)
 				return
+			}
+			if name == "large.go" && r.Method == http.MethodGet && r.Header.Get("Range") != "" {
+				interrupt()
 			}
 			id := resource(v, name)
 			if got := r.Header.Get("If-Match"); got != "" && got != strconv.Quote(id) {
@@ -362,6 +368,36 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	expectRequests()
 	read(open(l1.NodeId, "external.go"), payload(1, "external.go"))
 	expectRequests("POST "+batchURL, "GET "+listURL+"/external.go")
+	// Interrupt the cold OPEN before the first range can be cached.
+	large := lookup(l1.NodeId, "large.go")
+	entry, ok := f.inodes.GetEntry(large.NodeId)
+	if !ok {
+		t.Fatal("large file inode missing")
+	}
+	pin := func(ctx context.Context) (fs.Result, error) {
+		return f.openPublishedFile(ctx, binding+"/large.go", entry, syscall.O_RDONLY, fs.CallerFrom(header(large.NodeId)))
+	}
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	if _, err := pin(expired); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired OPEN: %v", err)
+	}
+	legacy, cancelLegacy := context.WithCancel(t.Context())
+	cancelLegacy()
+	f.interruptiblePublished = true
+	_, err = pin(legacy)
+	f.interruptiblePublished = false
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("legacy OPEN: %v", err)
+	}
+	cold, err := pin(interrupted)
+	if interrupted.Err() == nil || err != nil || cold.Handle == nil {
+		t.Fatalf("interrupted cold open: %v", err)
+	}
+	defer func() { _ = cold.Handle.Release(t.Context()) }()
+	if n, err := cold.Handle.Read(interrupted, readCache.PublishedBlockSize(), make([]byte, 32)); n != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("uncached READ ignored interrupt: n=%d err=%v", n, err)
+	}
 	read(open(l1.NodeId, "large.go"), payload(1, "large.go")[:32])
 	expectRequests("GET " + listURL + "/large.go")
 

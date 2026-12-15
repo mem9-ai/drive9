@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/pathutil"
 )
@@ -80,6 +81,12 @@ func (e pathAttrEvidence) rememberLocked(b *publishedSmallBatch) {
 func (f *FS) dispatchPathAttr(ctx context.Context, op *fs.Op, cacheAttrs bool) (fs.Result, pathAttrEvidence, error) {
 	path := op.Path
 	tool, remote, _ := f.toolScope(path)
+	if tool.client != nil && !f.interruptiblePublished {
+		// Published LOOKUP and GETATTR bypass Core.Do, including the final proof check.
+		var stop context.CancelFunc
+		ctx, stop = core.DetachedNamespaceContext(ctx)
+		defer stop()
+	}
 	e := pathAttrEvidence{
 		tool: tool.client, gen: f.viewGen.Load(), epoch: f.epoch.Epoch(path), parentEpoch: f.epoch.Epoch(parentDir(path)),
 	}
