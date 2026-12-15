@@ -51,6 +51,7 @@ type ReadCache struct {
 type cacheEntry struct {
 	path     string
 	data     []byte
+	charge   int64
 	revision int64 // dat9 file revision for invalidation
 	pending  bool  // true only for locally staged pending seeds (PutPendingOwned)
 	expires  time.Time
@@ -122,7 +123,7 @@ func (rc *ReadCache) ReclaimBytes(target int64) int64 {
 		if !ok {
 			break
 		}
-		freed += int64(len(entry.data))
+		freed += entry.charge
 		rc.evict(entry)
 	}
 	return freed
@@ -169,8 +170,7 @@ func (rc *ReadCache) Get(path string, currentRevision int64) ([]byte, bool) {
 		return nil, false
 	}
 
-	// Check TTL expiration. A negative TTL means no time-based expiry.
-	if rc.ttl > 0 && time.Now().After(entry.expires) {
+	if !entry.expires.IsZero() && time.Now().After(entry.expires) {
 		rc.evict(entry)
 		return nil, false
 	}
@@ -202,7 +202,7 @@ func (rc *ReadCache) GetPending(path string) ([]byte, bool) {
 	if !ok || !entry.pending {
 		return nil, false
 	}
-	if rc.ttl > 0 && time.Now().After(entry.expires) {
+	if !entry.expires.IsZero() && time.Now().After(entry.expires) {
 		rc.evict(entry)
 		return nil, false
 	}
@@ -218,19 +218,19 @@ func (rc *ReadCache) GetPending(path string) ([]byte, bool) {
 // exists it is updated in place. After insertion, LRU eviction runs until
 // the total cached size is within maxSize.
 func (rc *ReadCache) Put(path string, data []byte, revision int64) {
-	rc.put(path, data, revision, true)
+	rc.put(path, data, revision, true, rc.ttl, 0)
 }
 
 // PutOwned stores data in the cache without cloning it.
 // Callers must pass a fresh slice that will not be mutated after this call.
 func (rc *ReadCache) PutOwned(path string, data []byte, revision int64) {
-	rc.put(path, data, revision, false)
+	rc.put(path, data, revision, false, rc.ttl, 0)
 }
 
 // PutPendingOwned stores the path's unversioned pending seed, bypassing
 // the whole-file admission cap.
 func (rc *ReadCache) PutPendingOwned(path string, data []byte) {
-	rc.putUncapped(path, data, 0, false, true)
+	rc.putUncapped(path, data, 0, false, true, rc.ttl, 0)
 }
 
 // Rename moves cached images along a rename: the objects under oldPath (and
@@ -340,26 +340,27 @@ func (rc *ReadCache) InvalidateAll() {
 	rc.size = 0
 }
 
-func (rc *ReadCache) put(path string, data []byte, revision int64, clone bool) {
+func (rc *ReadCache) put(path string, data []byte, revision int64, clone bool, ttl time.Duration, overhead int64) {
 	if int64(len(data)) > rc.MaxFileSize() {
 		return
 	}
-	rc.putUncapped(path, data, revision, clone, false)
+	rc.putUncapped(path, data, revision, clone, false, ttl, overhead)
 }
 
 // putUncapped stores without the whole-file admission cap: the write
 // plane's pending seed is authoritative bytes, not a heuristic admission
 // (its memory bound is the staging's, which already caps the image).
-func (rc *ReadCache) putUncapped(path string, data []byte, revision int64, clone bool, pending bool) {
+func (rc *ReadCache) putUncapped(path string, data []byte, revision int64, clone, pending bool, ttl time.Duration, overhead int64) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 
 	dataLen := int64(len(data))
-	// Charge the full payload first: a cache insert is allowed to degrade
+	charge := dataLen + overhead
+	// Charge the new entry first: a cache insert is allowed to degrade
 	// (the entry is simply not retained), never to fail. chargeLocked may
 	// evict this cache's own LRU tail, so the entry is looked up again below
 	// and a surviving replaced entry gives its old bytes back then.
-	if !rc.chargeLocked(dataLen) {
+	if charge > rc.maxSize && overhead != 0 || !rc.chargeLocked(charge) {
 		return
 	}
 
@@ -369,31 +370,35 @@ func (rc *ReadCache) putUncapped(path string, data []byte, revision int64, clone
 		copy(stored, data)
 	}
 
-	now := time.Now()
+	var expires time.Time
+	if ttl > 0 {
+		expires = time.Now().Add(ttl)
+	}
 
 	if existing, ok := rc.items[path]; ok {
 		// Update existing entry.
-		oldLen := int64(len(existing.data))
-		rc.size -= oldLen
-		rc.releaseLocked(oldLen)
+		rc.size -= existing.charge
+		rc.releaseLocked(existing.charge)
 		existing.data = stored
+		existing.charge = charge
 		existing.revision = revision
 		existing.pending = pending
-		existing.expires = now.Add(rc.ttl)
-		rc.size += dataLen
+		existing.expires = expires
+		rc.size += charge
 		rc.order.MoveToFront(existing.elem)
 	} else {
 		// New entry.
 		entry := &cacheEntry{
 			path:     path,
 			data:     stored,
+			charge:   charge,
 			revision: revision,
 			pending:  pending,
-			expires:  now.Add(rc.ttl),
+			expires:  expires,
 		}
 		entry.elem = rc.order.PushFront(entry)
 		rc.items[path] = entry
-		rc.size += dataLen
+		rc.size += charge
 	}
 
 	// Evict LRU entries until we are within budget.
@@ -411,7 +416,7 @@ func (rc *ReadCache) putUncapped(path string, data []byte, revision int64, clone
 func (rc *ReadCache) evict(entry *cacheEntry) {
 	delete(rc.items, entry.path)
 	rc.order.Remove(entry.elem)
-	size := int64(len(entry.data))
+	size := entry.charge
 	rc.size -= size
 	if rc.budget != nil {
 		rc.budget.Release(membudget.ClassReadCache, size)

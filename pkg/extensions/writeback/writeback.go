@@ -1270,6 +1270,7 @@ func (w *Writeback) canDeferExclusiveCreate(flags uint32) bool {
 	}
 	return true
 }
+
 // SetMemoryBudget wires the process-wide memory budget the handle write
 // buffers charge their retained bytes to. It must be called before the mount
 // serves requests (the mount does this at stack construction).

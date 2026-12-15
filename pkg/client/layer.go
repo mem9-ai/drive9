@@ -163,8 +163,8 @@ func (c *Client) doLayerJSON(ctx context.Context, method, endpoint string, reqBo
 	if resp.StatusCode >= 300 {
 		return readError(resp)
 	}
-	if dst == nil {
-		return nil
+	if dst != nil {
+		err = json.NewDecoder(resp.Body).Decode(dst)
 	}
-	return json.NewDecoder(resp.Body).Decode(dst)
+	return err
 }

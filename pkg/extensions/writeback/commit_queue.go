@@ -108,6 +108,7 @@ type CommitEntry struct {
 	liveLineageProof             bool
 	liveAncestors                []string // immutable, process-local snapshot ancestry
 	dispatched                   bool
+	settled                      bool // under cq.mu, upload and post-upload metadata landed
 	canceled                     bool
 	cancelCommit                 context.CancelFunc
 	cancelUpload                 context.CancelFunc
@@ -832,6 +833,37 @@ func (cq *CommitQueue) HasPath(path string) bool {
 		return true
 	}
 	return cq.hasQueuedPathLocked(path) || cq.hasImmediatePathLocked(path)
+}
+
+// Binding can ignore bookkeeping after a landing. WaitPath and HasPath
+// still include that cleanup, since other callers depend on its completion.
+func (cq *CommitQueue) hasUnsettled(matches func(string) bool) bool {
+	if cq == nil {
+		return false
+	}
+	cq.mu.Lock()
+	defer cq.mu.Unlock()
+	pending := func(e *CommitEntry) bool {
+		return e != nil && !e.settled && matches(e.Path)
+	}
+	for _, e := range cq.queue {
+		if pending(e) && !e.canceled {
+			return true
+		}
+	}
+	// Cancellation can race a successful upload. Only the worker can
+	// finish an already running commit.
+	for _, e := range cq.inFlight {
+		if pending(e) {
+			return true
+		}
+	}
+	for e := range cq.immediate {
+		if pending(e) {
+			return true
+		}
+	}
+	return false
 }
 
 // HasUncanceledPath reports whether path has at least one non-canceled entry in
@@ -3352,6 +3384,9 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 			safeLogPrintf("commit queue: shadow survived the cleanup for %s after a non-durable commit marker; replay fenced as committed", entry.Path)
 		}
 	}
+	cq.mu.Lock()
+	entry.settled = true
+	cq.mu.Unlock()
 	if cq.index != nil && !keepPending {
 		if entry.PendingIndexGen != 0 {
 			cq.index.RemoveIfGeneration(entry.Path, entry.PendingIndexGen)

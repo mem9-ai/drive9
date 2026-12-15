@@ -214,6 +214,9 @@ func TestHandlerLifecycleRealPathClosedBatchedWriteFailureRetainsAndUnpins(t *te
 	require.Equal(t, "extent_pending", reason)
 	require.Equal(t, 1, count)
 	require.Greater(t, eng.Bridge.blocks.pinnedBudget(), int64(0))
+	require.True(t, h.HasPendingUnder("/d"))
+	require.True(t, h.HasPendingUnder("/d/closed-write.bin"))
+	require.False(t, h.HasPendingUnder("/d/closed-write.bin-other"))
 	require.Error(t, chain.Drain(context.Background()))
 
 	f.failStatus.Store(0)
@@ -222,6 +225,7 @@ func TestHandlerLifecycleRealPathClosedBatchedWriteFailureRetainsAndUnpins(t *te
 	require.Empty(t, reason)
 	require.Zero(t, count)
 	require.Zero(t, eng.Bridge.blocks.pinnedBudget())
+	require.False(t, h.HasPendingUnder("/d"))
 	require.Equal(t, "small-batched-write", f.contentOf("/d/closed-write.bin"))
 }
 

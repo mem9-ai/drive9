@@ -33,6 +33,7 @@ type Client struct {
 	smallFileThreshold    int64 // 0 means use DefaultSmallFileThreshold
 	multipartAbortTimeout time.Duration
 	view                  ViewBinding
+	publishedLayer        string
 	baseOrigin            *url.URL
 	viewDownload          *viewprotocol.ViewDownloadClient
 
@@ -143,6 +144,8 @@ type StatusError struct {
 	// the request was measured against and what was left of it). Nil when the
 	// response carried none.
 	RateLimit *RateLimitInfo
+	// PublishedPathMiss is set for a HEAD miss with verified proof headers.
+	PublishedPathMiss *PublishedPathMiss
 }
 
 func (e *StatusError) Error() string {
@@ -823,7 +826,18 @@ func (c *Client) doWith(req *http.Request, hc *http.Client) (*http.Response, err
 	if c.actor != "" {
 		out.Header.Set("X-Dat9-Actor", c.actor)
 	}
-	return c.sendWithRetry(out, hc)
+	if c.publishedLayer == "" {
+		return c.sendWithRetry(out, hc)
+	}
+	strict := *hc
+	strict.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := c.sendWithRetry(out, &strict)
+	if err == nil && (resp.StatusCode < 300 || isReadRedirect(resp) || resp.StatusCode == http.StatusRequestedRangeNotSatisfiable) &&
+		!c.matchesPublishedLayer(resp.Header) {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("%w: unexpected published layer response", ErrInvalidViewRequest)
+	}
+	return resp, err
 }
 
 // Write uploads data to a remote path.
@@ -1193,6 +1207,10 @@ func (c *Client) BatchStatWithOptionsCtx(ctx context.Context, paths []string, op
 // (anything the server would reject with HTTP 400, e.g. backslashes or ".."
 // segments) fails the whole call before any request is sent.
 func (c *Client) BatchReadSmallCtx(ctx context.Context, paths []string, maxBytes int64) ([]BatchReadSmallResult, error) {
+	return c.batchReadSmallCtx(ctx, paths, maxBytes, 0)
+}
+
+func (c *Client) batchReadSmallCtx(ctx context.Context, paths []string, maxBytes, maxResponseBytes int64) ([]BatchReadSmallResult, error) {
 	if len(paths) == 0 {
 		return []BatchReadSmallResult{}, nil
 	}
@@ -1220,15 +1238,32 @@ func (c *Client) BatchReadSmallCtx(ctx context.Context, paths []string, maxBytes
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	responseBody := resp.Body
+	defer func() { _ = responseBody.Close() }()
+	if maxResponseBytes > 0 {
+		raw, err := io.ReadAll(io.LimitReader(responseBody, maxResponseBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(raw)) > maxResponseBytes {
+			return nil, fmt.Errorf("batch read-small: response exceeds %d bytes", maxResponseBytes)
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+	}
 	if resp.StatusCode >= 300 {
 		return nil, readError(resp)
 	}
 	var out struct {
 		Results []BatchReadSmallResult `json:"results"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	decoder := json.NewDecoder(resp.Body)
+	if err := decoder.Decode(&out); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
+	}
+	if maxResponseBytes > 0 {
+		if err := requireJSONEOF(decoder); err != nil {
+			return nil, fmt.Errorf("decode: %w", err)
+		}
 	}
 	if len(out.Results) != len(paths) {
 		return nil, fmt.Errorf("batch read-small: got %d results for %d paths", len(out.Results), len(paths))
@@ -1337,7 +1372,14 @@ func (c *Client) StatCtx(ctx context.Context, path string) (*StatResult, error) 
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
-		return nil, readError(resp)
+		err := readError(resp)
+		// A redirected HEAD may describe a different namespace path.
+		if status, ok := err.(*StatusError); ok && resp.StatusCode == http.StatusNotFound &&
+			!strings.HasSuffix(path, "/") && resp.Request != nil &&
+			resp.Request.Method == http.MethodHead && (c.publishedLayer != "" || resp.Request.URL.String() == req.URL.String()) {
+			status.PublishedPathMiss = c.publishedMiss(resp.Header)
+		}
+		return nil, err
 	}
 	s := &StatResult{
 		IsDir: resp.Header.Get("X-Dat9-IsDir") == "true",
@@ -1360,6 +1402,9 @@ func (c *Client) StatCtx(ctx context.Context, path string) (*StatResult, error) 
 		}
 	}
 	s.ResourceID = resp.Header.Get("X-Dat9-Resource-ID")
+	if c.publishedLayer != "" && !strings.HasPrefix(s.ResourceID, "published_") {
+		return nil, fmt.Errorf("%w: missing published file identity", ErrInvalidViewRequest)
+	}
 	s.StorageType = StorageType(resp.Header.Get("X-Dat9-Storage-Type"))
 	s.ContentLayout = ContentLayout(resp.Header.Get("X-Dat9-Content-Layout"))
 	if ino := resp.Header.Get("X-Dat9-Extent-Ino"); ino != "" {

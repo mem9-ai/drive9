@@ -423,3 +423,69 @@ func TestReadProcessStateRejectsInvalidJSON(t *testing.T) {
 		t.Fatal("expected error for invalid process state file")
 	}
 }
+
+func TestToolMountsRequireTrustedFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX state file")
+	}
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	if err := EnsureStateDir(); err != nil {
+		t.Fatal(err)
+	}
+	const scope = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	path, err := toolMountsPath(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteToolMounts(scope, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := ReadToolMounts(scope); err != nil || m == nil || len(m) != 0 {
+		t.Fatalf("empty map: %v %v", m, err)
+	}
+	if err := os.Rename(path, path+".backup"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path+".backup", path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadToolMounts(scope); err == nil {
+		t.Fatal("accepted symlinked tool map")
+	}
+}
+
+func TestToolMountWriteValidatesDirectoryAndNormalizesNil(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX state directory")
+	}
+	const scope = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	for _, tc := range []string{"create", "nil", "replaced"} {
+		t.Run(tc, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "state")
+			t.Setenv("XDG_RUNTIME_DIR", dir)
+			if tc != "create" {
+				if err := EnsureStateDir(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc == "replaced" {
+				if err := os.Rename(dir, dir+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(t.TempDir(), dir); err != nil {
+					t.Fatal(err)
+				}
+				if err := WriteToolMounts(scope, map[string]string{}); err == nil {
+					t.Fatal("wrote through replaced state directory")
+				}
+				return
+			}
+			if err := WriteToolMounts(scope, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := ReadToolMounts(scope); err != nil || got == nil || len(got) != 0 {
+				t.Fatalf("empty map did not round trip: %v %v", got, err)
+			}
+		})
+	}
+}

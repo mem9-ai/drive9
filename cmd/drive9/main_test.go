@@ -1203,3 +1203,15 @@ func TestDispatchMCP(t *testing.T) {
 		t.Fatalf("got args = %v, want [--read-only --root /workspace]", gotArgs)
 	}
 }
+
+func TestRenderDrive9VisualHelpToolMounts(t *testing.T) {
+	out := renderDrive9VisualHelp(false)
+	for _, want := range []string{"--published-tools", "--published-tool PATH=LAYER_ID", "layer bind --mount <mountpoint>", "layer binding --mount <mountpoint>", "layer unbind --mount <mountpoint> --expected-layer-id ID"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(out, "layer unbind [--if-match") {
+		t.Error("retired server binding flag")
+	}
+}

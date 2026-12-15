@@ -1002,3 +1002,12 @@ func isAsyncTransientErr(err error) bool {
 	// Network errors without an HTTP StatusError are treated as transient.
 	return !errors.Is(err, client.ErrConflict) && !client.IsNotFound(err) && !client.IsForbidden(err)
 }
+
+func (q *asyncNamespaceQueue) hasPendingOverlap(path string) bool {
+	if q == nil {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.hasAnyOverlapLocked(path)
+}

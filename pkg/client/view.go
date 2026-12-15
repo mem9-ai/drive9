@@ -76,6 +76,21 @@ func (c *Client) WithView(vb ViewBinding) (*Client, error) {
 	return cp, nil
 }
 
+// WithPublishedLayer returns a read-only client for paths relative to a frozen
+// published root. Requests use this client's consumer credentials.
+func (c *Client) WithPublishedLayer(layerID string) (*Client, error) {
+	if err := viewprotocol.ValidateLayerID(layerID); err != nil {
+		return nil, err
+	}
+	cp, err := c.WithView(ViewBinding{LayerID: layerID})
+	if err != nil {
+		return nil, err
+	}
+	cp.view = ViewBinding{}
+	cp.publishedLayer = layerID
+	return cp, nil
+}
+
 func (c *Client) cloneShallow() *Client {
 	cp := &Client{
 		baseURL:               c.baseURL,

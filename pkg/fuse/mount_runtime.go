@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -36,6 +37,7 @@ type mountRuntime struct {
 	fs         *FS
 	readCache  *cache.Cache
 	writeback  *writeback.Writeback
+	extent     *extent.Handler
 	staging    *staging.Staging
 	syncMode   string
 	policy     writeback.Policy
@@ -499,13 +501,32 @@ func buildViewRuntime(
 	localDirAttrs := viewLocalRoot == "" && binding.LayerID == ""
 	fuseOpts := newGoFuseMountOptions(localCfg)
 	defaultPermissions := slices.Contains(fuseOpts.Options, "default_permissions")
-	var chainHandlers []fs.Handler
-	for i := len(extOrder) - 1; i >= 0; i-- {
-		if h := built[extOrder[i]]; h != nil {
-			chainHandlers = append(chainHandlers, h)
-		}
+	var chainHandlers, toolHandlers []fs.Handler
+	var f *FS
+	if binding.LayerID != "" {
+		// Only a main view owns the tool map. An empty one permits a
+		// whole-view switch and remains available when returning to main.
+		localCfg.publishedTools = nil
 	}
-	f, err := New(Options{
+	for i := len(extOrder) - 1; i >= 0; i-- {
+		name := extOrder[i]
+		h := built[name]
+		if h == nil {
+			continue
+		}
+		if localCfg.publishedTools != nil {
+			switch name {
+			case "core":
+				chainHandlers = append(chainHandlers, fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+					return f.routePublishedTool(ctx, op, next)
+				}))
+			case "cache", "renameguard", "localize", "git", "specials", "xattr":
+				toolHandlers = append(toolHandlers, h)
+			}
+		}
+		chainHandlers = append(chainHandlers, h)
+	}
+	f, err = New(Options{
 		OwnerSet:           localCfg.DefaultOwner != nil,
 		Extensions:         chainHandlers,
 		Events:             bus,
@@ -528,6 +549,15 @@ func buildViewRuntime(
 	if err != nil {
 		return nil, fmt.Errorf("fuse: assemble facade: %w", err)
 	}
+	if localCfg.publishedTools != nil {
+		// Share the overlay instances. Only the workspace chain owns their lifecycle.
+		f.toolChain, err = fs.NewChain(append(toolHandlers, fs.HandlerFunc(func(ctx context.Context, op *fs.Op, _ fs.Next) (fs.Result, error) {
+			return f.routePublishedTool(ctx, op, f.chain.Dispatch)
+		}))...)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if renameGuard != nil {
 		renameGuard.SetOwnerLookup(f.OwnerOf)
 	}
@@ -537,6 +567,19 @@ func buildViewRuntime(
 		}
 	}
 	f.mountPt, f.rootTag, f.srvTag = localCfg.MountPoint, remoteRoot, localCfg.Server
+	if binding.LayerID == "" {
+		f.publishedOverlayRoutes = viewLocalRoot != "" || wantExt["specials"] || gitExt != nil
+		f.tools = localCfg.publishedTools
+		if f.tools != nil {
+			f.publishedOpens = &publishedOpenCache{now: time.Now}
+		}
+		if f.tools != nil && readCache != nil && coreExt != nil {
+			f.publishedBatch = &publishedSmallBatch{
+				cache: readCache, overlay: f.publishedOverlayRoutes,
+				slots: make(chan struct{}, max(1, min(localCfg.ReadConcurrency, 4))),
+			}
+		}
+	}
 	f.viewLocalState = localCfg.LocalRoot != ""
 	if sseExt != nil {
 		sseExt.Attach(f.Ctx.Inodes, f.Ctx.Notify)
@@ -553,6 +596,7 @@ func buildViewRuntime(
 		fs:         f,
 		readCache:  readCache,
 		writeback:  wb,
+		extent:     extentPlane,
 		staging:    stagingLedger,
 		syncMode:   syncMode,
 		policy:     policy,

@@ -1,0 +1,97 @@
+package fuse
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	gofuse "github.com/hanwen/go-fuse/v2/fuse"
+
+	"github.com/mem9-ai/drive9/pkg/client"
+)
+
+func TestPublishedFuseOpenPinsBeforeFirstRead(t *testing.T) {
+	const header = "X-Drive9-Read-Context"
+	var expired atomic.Bool
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		version, data, layer := "1", "old12345", fixtureLayer
+		switch r.URL.Path {
+		case fixturePrefix + "/bin/go":
+			if expired.Load() {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+		case "/v1/published-layers/" + secondToolLayer + "/v1/fs/bin/go":
+			version, data, layer = "2", "new67890", secondToolLayer
+		default:
+			t.Errorf("unexpected read %s", r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get(header) != "" || r.Header.Get("Authorization") != "Bearer C" {
+			t.Error("wrong credentials or token")
+		}
+		w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+		w.Header().Set("ETag", "\""+version+"\"")
+		w.Header().Set("X-Dat9-Resource-ID", "published_"+version)
+		w.Header().Set("X-Dat9-Revision", "5")
+		http.ServeContent(w, r, "go", time.Time{}, strings.NewReader(data))
+	}))
+	defer s.Close()
+
+	f := newTestFS(t, newMemCore())
+	f.defaultPermissions = true
+	cl := client.New(s.URL, "C")
+	f.tools = testToolMap(t, cl, "/go", fixtureLayer)
+	now := time.Now()
+	f.inodes.Lookup("/go", true, 0, now)
+	f.inodes.Lookup("/go/bin", true, 0, now)
+	open := func(id string) (uint64, uint64) {
+		t.Helper()
+		ino := f.inodes.LookupWithIdentity("/go/bin/go", id, 1, false, 8, now)
+		var out gofuse.OpenOut
+		if status := f.Open(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: ino}}, &out); status != gofuse.OK {
+			t.Fatalf("open %s: %v", id, status)
+		}
+		return ino, out.Fh
+	}
+	read := func(ino, fd uint64, want string) gofuse.Status {
+		t.Helper()
+		buf := make([]byte, 4)
+		data, status := f.Read(nil, &gofuse.ReadIn{
+			InHeader: gofuse.InHeader{NodeId: ino}, Fh: fd, Offset: 4, Size: uint32(len(buf)),
+		}, buf)
+		if status != gofuse.OK {
+			return status
+		}
+		defer data.Done()
+		body, status := data.Bytes(buf)
+		if status != gofuse.OK || string(body) != want {
+			t.Fatalf("read = %q, %v, want %q", body, status, want)
+		}
+		return status
+	}
+
+	oldIno, oldFD := open("published_1")
+	f.tools.Store(testToolMap(t, cl, "/go", secondToolLayer).Load())
+	_, paths := f.preparePathRefresh("/go", "/go")
+	f.refreshPathCaches("/go", "/go", paths)
+	newIno, newFD := open("published_2")
+	if oldIno == newIno {
+		t.Fatal("new open reused the old inode")
+	}
+	if status := read(newIno, newFD, "7890"); status != gofuse.OK {
+		t.Fatalf("new descriptor: %v", status)
+	}
+	if status := read(oldIno, oldFD, "2345"); status != gofuse.OK {
+		t.Fatalf("unread range on old descriptor: %v", status)
+	}
+	expired.Store(true)
+	if status := read(oldIno, oldFD, ""); status != gofuse.Status(syscall.ESTALE) {
+		t.Fatalf("expired descriptor: %v", status)
+	}
+}

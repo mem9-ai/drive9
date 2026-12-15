@@ -3434,29 +3434,62 @@ func TestReviewEdgeCasesAndUploadCutConflictExcl(t *testing.T) {
 			bh.linkedReadsIdle = idleCh
 			bh.mu.Unlock()
 
-			// Op1 times out waiting on linkedReadsIdle; right as Op1 expires,
-			// release idleCh and run Op2 (which succeeds and unlinks /race-op1-op2).
-			shortCtx, cancelShort := context.WithTimeout(ctx, 5*time.Millisecond)
-			op1Done := make(chan error, 1)
-			go func() {
-				_, uerr := ch.Dispatch(shortCtx, &fs.Op{Kind: fs.OpUnlink, Path: "/race-op1-op2"})
-				op1Done <- uerr
-			}()
-			time.Sleep(6 * time.Millisecond)
+			// Let Op2 observe Op1's snapshot claim before Op1 can roll back.
+			// Keep the read blocked until Op1 returns, so only its deadline can
+			// release it from the read-drain select.
+			roundCtx, cancelRound := context.WithTimeout(ctx, 5*time.Second)
+			t.Cleanup(cancelRound)
+			allowFirst := make(chan struct{})
+			releaseFirst := sync.OnceFunc(func() { close(allowFirst) })
+			t.Cleanup(releaseFirst)
+			waiting := make(chan struct{}, 2)
+			var arrivals atomic.Int32
+			hook := func(gate string) {
+				if gate == "unlink:waitingLinkedReads" {
+					first := arrivals.Add(1) == 1
+					waiting <- struct{}{}
+					if first {
+						<-allowFirst
+					}
+				}
+			}
+			wb.testGateHook.Store(&hook)
+
+			startUnlink := func(unlinkCtx context.Context) <-chan error {
+				done := make(chan error, 1)
+				go func() {
+					_, err := ch.Dispatch(unlinkCtx, &fs.Op{Kind: fs.OpUnlink, Path: "/race-op1-op2"})
+					done <- err
+				}()
+				select {
+				case <-waiting:
+				case err := <-done:
+					t.Fatalf("round %d Unlink returned before waiting on the read: %v", round, err)
+				case <-roundCtx.Done():
+					t.Fatalf("round %d Unlink did not reach the read wait: %v", round, roundCtx.Err())
+				}
+				return done
+			}
+			shortCtx, cancelShort := context.WithTimeout(roundCtx, 5*time.Millisecond)
+			op1Done := startUnlink(shortCtx)
+			op2Done := startUnlink(roundCtx)
+			releaseFirst()
+			op1Err := <-op1Done
+			cancelShort()
+			if !errors.Is(op1Err, context.DeadlineExceeded) {
+				t.Fatalf("round %d Op1 Unlink err = %v, want DeadlineExceeded", round, op1Err)
+			}
+
 			bh.mu.Lock()
 			bh.linkedReadCount = 0
 			bh.linkedReadsIdle = nil
 			bh.mu.Unlock()
 			close(idleCh)
-
-			if _, uerr2 := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpUnlink, Path: "/race-op1-op2"}); uerr2 != nil {
-				cancelShort()
+			uerr2 := <-op2Done
+			cancelRound()
+			wb.testGateHook.Store(nil)
+			if uerr2 != nil {
 				t.Fatalf("round %d Op2 Unlink failed: %v", round, uerr2)
-			}
-			op1Err := <-op1Done
-			cancelShort()
-			if !errors.Is(op1Err, context.DeadlineExceeded) {
-				t.Fatalf("round %d Op1 Unlink err = %v, want DeadlineExceeded", round, op1Err)
 			}
 
 			// Recreate /race-op1-op2 with replacement content; the unlinked fd

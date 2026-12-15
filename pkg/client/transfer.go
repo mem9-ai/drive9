@@ -1793,28 +1793,20 @@ func newMultipartAbortContext(parent context.Context, timeout time.Duration) (co
 
 // ReadStream reads a file, following 302 redirects for large files.
 func (c *Client) ReadStream(ctx context.Context, path string) (io.ReadCloser, error) {
-	// The extent read-plan representation is opt-in on the wire: declare
-	// support on every plain read too — a classic server ignores the
-	// header, an extent server answers the plan (without it, the bytes are
-	// served inline and cannot be parsed as a plan).
-	resp, err := c.readWithoutRedirectOptIn(ctx, path, "", true)
+	resp, selection, err := c.requestFileRead(ctx, path, "", nil)
 	if err != nil {
 		return nil, err
 	}
+	return c.openReadResponse(ctx, path, resp, selection)
+}
 
+func (c *Client) openReadResponse(ctx context.Context, path string, resp *http.Response, selection readSelection) (io.ReadCloser, error) {
 	switch {
 	case resp.StatusCode < 300 && ContentLayout(resp.Header.Get("X-Dat9-Content-Layout")) == ContentLayoutExtent:
-		// Extent layout: the body is a JSON block read plan, not bytes.
-		return c.serveExtentPlan(ctx, path, resp, -1, -1)
+		return c.serveExtentPlan(ctx, path, resp, selection, 0, -1, -1)
 
-	case resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect:
-		// Large file: follow presigned URL
-		_ = resp.Body.Close()
-		location := resp.Header.Get("Location")
-		if location == "" {
-			return nil, fmt.Errorf("302 without Location header")
-		}
-		resp2, err := c.doObjectLocation(ctx, resp.Request.URL, location, nil)
+	case isReadRedirect(resp):
+		resp2, err := c.openReadRedirect(ctx, path, "", resp, selection)
 		if err != nil {
 			return nil, err
 		}
@@ -1834,90 +1826,39 @@ func (c *Client) ReadStream(ctx context.Context, path string) (io.ReadCloser, er
 	}
 }
 
-// readWithoutRedirectOptIn additionally declares support for the extent
-// block-plan representation (X-Dat9-Extent-Read-Plan): an extent read MUST
-// opt in to be answered with a plan rather than the bytes inline; classic
-// reads leave it off.
-func (c *Client) readWithoutRedirectOptIn(ctx context.Context, path, rangeHeader string, extentPlan bool) (*http.Response, error) {
-	// Disable redirect following so we can detect 302. The request carries the
-	// same credentials as any other read (doWith), including X-Dat9-Actor: the
-	// actor header is read by the drive9 origin on this hop and is not forwarded
-	// to the object store; only the redirect response itself is inspected here.
-	req, err := c.newFSRequest(ctx, http.MethodGet, path, "", nil)
-	if err != nil {
-		return nil, err
-	}
-	if extentPlan {
-		req.Header.Set("X-Dat9-Extent-Read-Plan", "1")
-	}
-	if rangeHeader != "" {
-		req.Header.Set("Range", rangeHeader)
-	}
-	return c.doNoRedirect(req)
-}
-
 // ResolveReadTarget resolves a large S3-backed file path to a reusable object
 // URL. Inline files and content_layout=extent files return an error matched by
 // IsReadTargetNoRedirect because there is no single object URL to reuse;
 // callers fall back to ReadStream (extent uses the JuiceFS DataReader).
 func (c *Client) ResolveReadTarget(ctx context.Context, path string) (*ReadTarget, error) {
-	return c.resolveReadTarget(ctx, path)
+	return c.resolveReadTarget(ctx, path, nil)
 }
 
-func (c *Client) resolveReadTarget(ctx context.Context, path string) (*ReadTarget, error) {
-	target, plan, err := c.resolveReadTargetOrExtentPlan(ctx, path)
+func (c *Client) resolveReadTarget(ctx context.Context, path string, pinned *readSelection) (*ReadTarget, error) {
+	resp, _, err := c.requestFileRead(ctx, path, "", pinned)
 	if err != nil {
 		return nil, err
 	}
-	if plan != nil {
-		return nil, errReadTargetNoRedirect
-	}
-	return target, nil
+	return c.readTargetFromResponse(resp)
 }
 
-func (c *Client) resolveReadTargetOrExtentPlan(ctx context.Context, path string) (*ReadTarget, *ExtentReadPlan, error) {
-	// Opt in to the extent plan representation: without the header an
-	// extent file answers with its bytes inline and the download would abort
-	// with the destination already created.
-	resp, err := c.readWithoutRedirectOptIn(ctx, path, "", true)
-	if err != nil {
-		return nil, nil, err
-	}
+func (c *Client) readTargetFromResponse(resp *http.Response) (*ReadTarget, error) {
 	defer func() { _ = resp.Body.Close() }()
-
 	switch {
-	case resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect:
+	case isReadRedirect(resp):
 		location := resp.Header.Get("Location")
 		if location == "" {
-			return nil, nil, fmt.Errorf("302 without Location header")
+			return nil, fmt.Errorf("redirect without Location header")
 		}
 		resolvedLoc, rErr := c.resolveObjectRedirectLocation(resp.Request.URL, location)
 		if rErr != nil {
-			return nil, nil, rErr
+			return nil, rErr
 		}
-		return &ReadTarget{ObjectURL: resolvedLoc}, nil, nil
-
-	case resp.StatusCode < 300 && ContentLayout(resp.Header.Get("X-Dat9-Content-Layout")) == ContentLayoutExtent:
-		var plan ExtentReadPlan
-		if err := json.NewDecoder(resp.Body).Decode(&plan); err != nil {
-			return nil, nil, fmt.Errorf("decode extent read plan: %w", err)
-		}
-		if plan.Revision <= 0 {
-			if revHeader := resp.Header.Get("X-Dat9-Revision"); revHeader != "" {
-				if parsed, err := strconv.ParseInt(revHeader, 10, 64); err == nil && parsed > 0 {
-					plan.Revision = parsed
-				}
-			}
-		}
-		return nil, &plan, nil
-
+		return &ReadTarget{ObjectURL: resolvedLoc}, nil
 	case resp.StatusCode >= 300:
-		return nil, nil, readError(resp)
-
+		return nil, readError(resp)
 	default:
-		// A 200 classic inline body has no single object URL for the parallel
-		// range path — fall back to the sequential streaming reader.
-		return nil, nil, errReadTargetNoRedirect
+		return nil, errReadTargetNoRedirect
 	}
 }
 
@@ -1931,16 +1872,6 @@ func (c *Client) ReadObjectRange(ctx context.Context, target *ReadTarget, offset
 	return c.readObjectRangeStrict(ctx, target.ObjectURL, offset, length)
 }
 
-func (c *Client) downloadToFileSequential(ctx context.Context, remotePath string, out *os.File) (*DownloadSummary, error) {
-	rc, err := c.ReadStream(ctx, remotePath)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rc.Close() }()
-	_, err = io.Copy(out, rc)
-	return nil, err
-}
-
 // ReadStreamRange reads at most length bytes from a remote file starting at
 // offset. The Range header is sent on the first hop so inline-served files
 // such as append-log WALs transfer only the requested bytes. For large files
@@ -1949,6 +1880,10 @@ func (c *Client) downloadToFileSequential(ctx context.Context, remotePath string
 // inline file or an old server that ignores Range) falls back to slicing the
 // full body.
 func (c *Client) ReadStreamRange(ctx context.Context, path string, offset, length int64) (io.ReadCloser, error) {
+	return c.readStreamRange(ctx, path, offset, length, nil)
+}
+
+func (c *Client) readStreamRange(ctx context.Context, path string, offset, length int64, pinned *readSelection) (io.ReadCloser, error) {
 	if offset < 0 {
 		return nil, fmt.Errorf("offset must be >= 0")
 	}
@@ -1962,9 +1897,9 @@ func (c *Client) ReadStreamRange(ctx context.Context, path string, offset, lengt
 		return nil, fmt.Errorf("offset + length overflows int64")
 	}
 
-	// Same opt-in as ReadStream: extent servers answer plans only when
-	// the client declares support.
-	resp, err := c.readWithoutRedirectOptIn(ctx, path, fmt.Sprintf("bytes=%d-%d", offset, offset+length-1), true)
+	end := offset + length - 1
+	byteRange := fmt.Sprintf("bytes=%d-%d", offset, end)
+	resp, selection, err := c.requestFileRead(ctx, path, byteRange, pinned)
 	if err != nil {
 		return nil, err
 	}
@@ -1974,23 +1909,25 @@ func (c *Client) ReadStreamRange(ctx context.Context, path string, offset, lengt
 		// Extent layout: the plan tiles the requested window; the reader
 		// stays bounded so continuation chains cannot stream past the
 		// caller's length.
-		return c.serveExtentPlan(ctx, path, resp, length, offset+length-1)
+		return c.serveExtentPlan(ctx, path, resp, selection, offset, length, end)
 
-	case resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect:
-		_ = resp.Body.Close()
-		location := resp.Header.Get("Location")
-		if location == "" {
-			return nil, fmt.Errorf("302 without Location header")
-		}
-		resp2, err := c.doObjectLocation(ctx, resp.Request.URL, location, http.Header{
-			"Range": {fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)},
-		})
+	case isReadRedirect(resp):
+		resp2, err := c.openReadRedirect(ctx, path, byteRange, resp, selection)
 		if err != nil {
 			return nil, err
 		}
 
 		switch resp2.StatusCode {
 		case http.StatusPartialContent:
+			if selection.fixed {
+				last, err := validateContentRange(resp2, offset, end, true)
+				// A general SDK read can end at EOF. A pinned fd must fill its known span.
+				if err != nil || pinned != nil && last != end {
+					_ = resp2.Body.Close()
+					return nil, fmt.Errorf("invalid published object range %d+%d", offset, length)
+				}
+				return &cappedBody{rc: resp2.Body, remaining: last - offset + 1}, nil
+			}
 			return resp2.Body, nil
 		case http.StatusRequestedRangeNotSatisfiable:
 			defer func() { _ = resp2.Body.Close() }()
@@ -2098,6 +2035,10 @@ func (c *Client) sliceBodyWithHeader(rc io.ReadCloser, offset, length int64, h h
 // the declared response end so the caller can bound the body to the declared
 // range. A server-clamped end (EOF) is allowed.
 func validatePartialContentRange(resp *http.Response, offset, requestedEnd int64) (int64, error) {
+	return validateContentRange(resp, offset, requestedEnd, false)
+}
+
+func validateContentRange(resp *http.Response, offset, requestedEnd int64, requireThroughEOF bool) (int64, error) {
 	contentRange := resp.Header.Get("Content-Range")
 	if contentRange == "" {
 		return 0, fmt.Errorf("206 response missing Content-Range for offset %d", offset)
@@ -2141,6 +2082,9 @@ func validatePartialContentRange(resp *http.Response, offset, requestedEnd int64
 	}
 	if completeSize >= 0 && completeSize <= end {
 		return 0, fmt.Errorf("invalid Content-Range %q for offset %d", contentRange, offset)
+	}
+	if requireThroughEOF && end < requestedEnd && completeSize != end+1 {
+		return 0, fmt.Errorf("partial range stopped before EOF: %q", contentRange)
 	}
 	return end, nil
 }
@@ -2188,22 +2132,41 @@ func (c *Client) DownloadToFileWithSummary(ctx context.Context, remotePath, loca
 	}
 	defer func() { _ = out.Close() }()
 
-	if size < downloadParallelThreshold {
-		return c.downloadToFileSequential(ctx, remotePath, out)
-	}
-
-	target, extentPlan, err := c.resolveReadTargetOrExtentPlan(ctx, remotePath)
+	resp, selection, err := c.requestFileRead(ctx, remotePath, "", nil)
 	if err != nil {
-		if IsReadTargetNoRedirect(err) {
-			// Keep large-file downloads working when the control plane serves the
-			// object inline instead of redirecting to object storage. In that case
-			// the parallel range path is unavailable, so fall back to ReadStream.
-			return c.downloadToFileSequential(ctx, remotePath, out)
-		}
 		return nil, err
 	}
-	if extentPlan != nil {
-		return c.downloadExtentToFileParallel(ctx, remotePath, localPath, out, extentPlan)
+	extent := resp.StatusCode < 300 && ContentLayout(resp.Header.Get("X-Dat9-Content-Layout")) == ContentLayoutExtent
+	// The caller's size hint may describe a different version. Extent plans
+	// carry the selected size, and a classic published object can stream to EOF.
+	if size < downloadParallelThreshold || (!extent && (!isReadRedirect(resp) || selection.fixed)) {
+		if size >= downloadParallelThreshold && resp.StatusCode < 300 && !selection.fixed {
+			// Preserve the legacy resolve-then-stream fallback for an inline file.
+			_ = resp.Body.Close()
+			resp, selection, err = c.requestFileRead(ctx, remotePath, "", &selection)
+			if err != nil {
+				return nil, err
+			}
+		}
+		rc, err := c.openReadResponse(ctx, remotePath, resp, selection)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rc.Close() }()
+		_, err = io.Copy(out, rc)
+		return nil, err
+	}
+	if extent {
+		extentPlan, err := decodeExtentReadPlan(resp, selection, 0, -1, false)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		return c.downloadExtentToFileParallel(ctx, remotePath, localPath, out, extentPlan, selection)
+	}
+	target, err := c.readTargetFromResponse(resp)
+	if err != nil {
+		return nil, err
 	}
 	if err := out.Truncate(size); err != nil {
 		return nil, fmt.Errorf("preallocate %s: %w", localPath, err)
@@ -2211,7 +2174,7 @@ func (c *Client) DownloadToFileWithSummary(ctx context.Context, remotePath, loca
 	// The current failure semantics intentionally keep the partially written
 	// destination file on disk when a parallel range worker fails. Follow-up:
 	// #141.
-	summary, err := c.downloadLargeFileParallel(ctx, remotePath, localPath, out, size, target)
+	summary, err := c.downloadLargeFileParallel(ctx, remotePath, localPath, out, size, target, &selection)
 	if err != nil {
 		return nil, err
 	}
@@ -2221,7 +2184,7 @@ func (c *Client) DownloadToFileWithSummary(ctx context.Context, remotePath, loca
 	return summary, nil
 }
 
-func (c *Client) downloadLargeFileParallel(ctx context.Context, remotePath, localPath string, out *os.File, size int64, target *ReadTarget) (*DownloadSummary, error) {
+func (c *Client) downloadLargeFileParallel(ctx context.Context, remotePath, localPath string, out *os.File, size int64, target *ReadTarget, selection *readSelection) (*DownloadSummary, error) {
 	// Resolve the presigned object URL once, then reuse it for all range GETs in
 	// this download. This avoids paying one redirect / presign round-trip per
 	// chunk while keeping the existing server contract unchanged.
@@ -2258,7 +2221,7 @@ func (c *Client) downloadLargeFileParallel(ctx context.Context, remotePath, loca
 	}
 
 	refreshTarget := func(ctx context.Context) error {
-		resolved, err := c.resolveReadTarget(ctx, remotePath)
+		resolved, err := c.resolveReadTarget(ctx, remotePath, selection)
 		if err != nil {
 			return err
 		}

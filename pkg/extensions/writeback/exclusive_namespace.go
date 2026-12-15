@@ -3,6 +3,7 @@ package writeback
 import (
 	"context"
 	pathpkg "path"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -318,6 +319,37 @@ func (w *Writeback) hasLiveHandleUnderPrefix(prefix string) bool {
 		}
 	}
 	return false
+}
+
+// HasPendingUnder checks a subtree and exact hardlink aliases without
+// waiting on uploads or taking writeback path locks.
+func (w *Writeback) HasPendingUnder(path string, aliases ...string) bool {
+	if w.wbCache != nil && w.wbCache.HasPendingUnder(path, aliases...) || w.asyncNS.hasPendingOverlap(path) {
+		return true
+	}
+	for _, alias := range aliases {
+		if w.asyncNS.hasPendingOverlap(alias) {
+			return true
+		}
+	}
+	matches := func(p string) bool { return nsPathsOverlap(path, p) || slices.Contains(aliases, p) }
+	if w.queue.hasUnsettled(matches) {
+		return true
+	}
+	// live contains writable owners only. liveByPath also contains clean readers.
+	busy := false
+	w.live.Range(func(key, _ any) bool {
+		busy = matches(key.(string))
+		return !busy
+	})
+	if !busy && w.opts.Staging != nil && w.opts.Staging.Pending != nil {
+		for p := range w.opts.Staging.Pending.ListPendingPaths() {
+			if matches(p) {
+				return true
+			}
+		}
+	}
+	return busy
 }
 
 func (w *Writeback) hasPendingUnderPrefix(prefix string) bool {
