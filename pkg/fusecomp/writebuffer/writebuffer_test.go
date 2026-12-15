@@ -240,6 +240,29 @@ func allZero(b []byte) bool {
 	return true
 }
 
+func TestAppendAfterDrainRestoresPartialTail(t *testing.T) {
+	wb := partModeBuffer(4)
+	wb.SetSmallFileMax(1)
+	if _, err := wb.Write(0, []byte("abcdef")); err != nil {
+		t.Fatal(err)
+	}
+	wb.RestorePart = func(int) ([]byte, error) { return nil, syscall.ENOENT }
+	wb.MarkRemoteAuthoritative()
+	wb.EvictPart(1)
+
+	wb.LoadPart = func(int) ([]byte, error) { return []byte("e"), nil }
+	if n, err := wb.Write(6, []byte("ghi")); err == nil || n != 0 || wb.Size() != 6 {
+		t.Fatalf("short restore: wrote %d, err=%v, size=%d", n, err, wb.Size())
+	}
+	wb.LoadPart = func(int) ([]byte, error) { return []byte("ef"), nil }
+	if n, err := wb.Write(6, []byte("ghi")); err != nil || n != 3 {
+		t.Fatalf("append: wrote %d, err=%v", n, err)
+	}
+	if got := string(wb.Bytes()); got != "abcdefghi" {
+		t.Fatalf("got %q, want abcdefghi", got)
+	}
+}
+
 // A landed commit removes the shadow spill while this handle's evicted parts
 // still reference it: once the handle has armed the remote loader (the
 // landing made the remote image authoritative), the restore falls back to
@@ -316,7 +339,7 @@ func TestEvictedPartFallsBackToRemoteWhenShadowIsGone(t *testing.T) {
 	// while an untouched part of the same landing still restores.
 	wb5 := partModeBuffer(8)
 	wb5.SetSmallFileMax(1)
-	if _, err := wb5.Write(0, []byte("landing-img")); err != nil {
+	if _, err := wb5.Write(0, []byte("landing-landing-")); err != nil {
 		t.Fatal(err)
 	}
 	wb5.RestorePart = func(partNum int) ([]byte, error) {
