@@ -86,6 +86,73 @@ func installGitHelper(d gitDiscovery, exe string) error {
 	if err = exec.Command("git", "config", "--global", "--fixed-value", "--replace-all", "include.path", path, path).Run(); err != nil {
 		return errors.New("could not configure the workspace helper; check Git >= 2.30 and writable global Git config")
 	}
+	return moveGitIncludeLast(path)
+}
+
+// --replace-all preserves the old position, even when another credential
+// store was added after setup. Move only our include, under Git's lock, so
+// a failed update never leaves an existing workspace without its reset.
+func moveGitIncludeLast(path string) error {
+	origin, err := exec.Command("git", "config", "--global", "--no-includes", "--null", "--show-origin", "--fixed-value", "--get-all", "include.path", path).Output()
+	if err != nil {
+		return errors.New("cannot locate global Git config")
+	}
+	src, _, ok := strings.Cut(string(origin), "\x00")
+	if !ok || !strings.HasPrefix(src, "file:") {
+		return errors.New("expected file-backed global Git config")
+	}
+	file, err := filepath.EvalSymlinks(strings.TrimPrefix(src, "file:"))
+	if err != nil {
+		return err
+	}
+	lock := file + ".lock"
+	f, err := os.OpenFile(lock, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(lock)
+		}
+	}()
+	info, err := os.Stat(file)
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	original, err := os.ReadFile(file)
+	if err == nil {
+		_, err = f.Write(original)
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err = exec.Command("git", "config", "--file", lock, "--no-includes", "--fixed-value", "--unset-all", "include.path", path).Run(); err != nil {
+		return errors.New("cannot move workspace Git include")
+	}
+	rest, err := os.ReadFile(lock)
+	if err != nil {
+		return err
+	}
+	if len(rest) > 0 && rest[len(rest)-1] != '\n' {
+		rest = append(rest, '\n')
+	}
+	rest = fmt.Appendf(rest, "[include]\n\tpath = %q\n", path)
+	if err = os.WriteFile(lock, rest, 0600); err != nil {
+		return err
+	}
+	if err = os.Chmod(lock, info.Mode().Perm()); err != nil {
+		return err
+	}
+	if err = os.Rename(lock, file); err != nil {
+		return err
+	}
+	committed = true
 	return nil
 }
 
@@ -126,6 +193,15 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 			return invalid
 		}
 		scope := strings.TrimSuffix(strings.TrimPrefix(k, "credential."), ".helper")
+		// Git credential also accepts bare host[:port] sections, which
+		// config --get-urlmatch ignores. Compare these before URL matching.
+		if gitHost.MatchString(strings.ToLower(scope)) {
+			host, _, _ := strings.Cut(strings.TrimPrefix(prefix, "https://"), "/")
+			if strings.EqualFold(scope, host) {
+				return invalid
+			}
+			continue
+		}
 		u, err := url.Parse(scope)
 		if err != nil || u.Host == "" || u.Scheme == "" || strings.ContainsAny(scope, "\r\n\t") {
 			return invalid

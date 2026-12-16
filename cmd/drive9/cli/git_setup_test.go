@@ -189,6 +189,7 @@ printf 'username=drive9\npassword=fake\n\n'
 		scope    string
 		conflict bool
 	}{
+		{"github.com", false}, {"example.invalid", true},
 		{"http://example.invalid", false},
 		{"https://example.invalid:8443", false},
 		{"https://example.invalid/team", false},
@@ -204,6 +205,52 @@ printf 'username=drive9\npassword=fake\n\n'
 			t.Errorf("scope %q: got %v, want conflict=%v", tc.scope, err, tc.conflict)
 		}
 		run("", "config", "--local", "--unset", key)
+	}
+	// Git normally appends a new helper to its existing section. Make
+	// the section explicitly later to reproduce an intervening setup tool.
+	config := os.Getenv("GIT_CONFIG_GLOBAL")
+	file, err := os.OpenFile(config, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = fmt.Fprintln(file, "[credential]\n helper = store"); err != nil {
+		t.Fatal(err)
+	}
+	if err = file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = checkGitHelperChain(d.Prefix, "shop", exe); err == nil {
+		t.Fatal("late store ignored")
+	}
+	if err = os.Chmod(config, 0640); err != nil {
+		t.Fatal(err)
+	}
+	var first []byte
+	for i := 0; i < 2; i++ {
+		if err = installGitHelper(d, exe); err != nil {
+			t.Fatal(err)
+		}
+		if err = checkGitHelperChain(d.Prefix, "shop", exe); err != nil {
+			t.Errorf("setup failed to recover: %v", err)
+		}
+		if fi, e := os.Stat(config); e != nil || fi.Mode().Perm() != 0640 {
+			t.Fatal("global configuration mode changed")
+		}
+		now, e := os.ReadFile(config)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if i == 1 && !bytes.Equal(now, first) {
+			t.Fatal("repeated setup changed global configuration")
+		}
+		first = now
+	}
+	if n := strings.Count(run("", "config", "--global", "--get-all", "include.path"), "\n"); n != 2 {
+		t.Fatalf("expected both workspace includes exactly once, got %d", n)
+	}
+	run(data, "credential", "approve")
+	if _, err = os.Stat(filepath.Join(home, ".git-credentials")); !os.IsNotExist(err) {
+		t.Error("later store received ticket after setup")
 	}
 	run("", "config", "--local", "credential.helper", "store")
 	if err := checkGitHelperChain(d.Prefix, "shop", exe); err == nil {
