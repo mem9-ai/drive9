@@ -24,6 +24,7 @@ type execTestRequest struct {
 	Argv      []string          `json:"argv"`
 	Cwd       string            `json:"cwd"`
 	Env       map[string]string `json:"env"`
+	Sandbox   json.RawMessage   `json:"sandbox"`
 	Fresh     bool              `json:"fresh"`
 	TimeoutMS int64             `json:"timeout_ms"`
 	Workspace struct {
@@ -124,7 +125,7 @@ func TestExecWithoutDashDashAndDefaults(t *testing.T) {
 	if _, _, err := runExecForTest(t, t.Context(), "npm", "test", "--watch=false"); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(request.Argv, " ") != "npm test --watch=false" || request.Workspace.Root != "/" || request.Cwd != "" {
+	if strings.Join(request.Argv, " ") != "npm test --watch=false" || request.Workspace.Root != "/" || request.Cwd != "" || request.Sandbox != nil {
 		t.Fatalf("request = %#v", request)
 	}
 }
@@ -361,6 +362,9 @@ func TestExecUsageErrors(t *testing.T) {
 		t.Fatalf("help error = %v", err)
 	}
 	for _, args := range [][]string{
+		{"--sandbox=", "true"},
+		{"--sandbox", " ", "true"},
+		{"--sandbox", "agentcore", "--sandbox", "agentcore", "true"},
 		{"--persistence=full_root", "true"},
 		{"--cpu-millis=1000", "true"},
 		{"-w", "../escape", "true"},
@@ -693,5 +697,21 @@ func TestExecDepsPreservesOptionsAndExit(t *testing.T) {
 	}
 	if !req.Fresh || !req.Workspace.ReadOnly || req.Workspace.DepsLayerID != execDepsID || req.Cwd != "src" || req.Env["A"] != "B" || req.TimeoutMS != 120000 {
 		t.Fatalf("request=%+v", req)
+	}
+}
+
+func TestExecSandboxAgentCore(t *testing.T) {
+	for _, deps := range []string{"", execDepsID} {
+		args := []string{"--sandbox", "agentcore"}
+		if deps != "" {
+			args = append(args, "--deps", deps)
+		}
+		req, _ := execTestServer(t, execStarted, execExit0)
+		if _, _, err := runExecForTest(t, t.Context(), append(args, "--", "tmux", "-V")...); err != nil {
+			t.Fatal(err)
+		}
+		if string(req.Sandbox) != `"agentcore"` || req.Workspace.DepsLayerID != deps || strings.Join(req.Argv, " ") != "tmux -V" {
+			t.Errorf("deps=%q request=%+v", deps, req)
+		}
 	}
 }

@@ -38,7 +38,7 @@ const execUsage = `usage: drive9 exec [flags] [--] command [arg...]
        drive9 exec [flags] 'shell command line'
 
 Run a command remotely against your drive9 drive at /workspace.
-The server selects a lightweight executor or a sandbox before starting.
+By default, the server selects the executor and sandbox provider.
 Output streams live; a completed command keeps its own exit status.
 Executor failures (including resource limits) return 125 with a diagnostic;
 they are not a command result such as grep's 1 for no matches. Output or writes
@@ -54,13 +54,14 @@ flags:
   -e, --env KEY[=VALUE]    set an environment variable; KEY alone copies it from here
   -t, --timeout DURATION   stop the command after DURATION (default: server default)
       --fresh              start in a new sandbox instead of reusing the warm one
+      --sandbox PROVIDER   select a sandbox provider (e.g. agentcore)
       --deps ID            use a read-only published tool layer (main view only)
       --layer REF          use a LayerFS layer view (layer ID, name, or tag:key=value)
       --read-only          mount the workspace read-only
   -v, --verbose            show the executor, working directory, and duration
 
 examples:
-  drive9 exec -w repo --deps "$PUBLISHED_LAYER_ID" -- jq --version
+  drive9 exec --sandbox agentcore --deps "$PUBLISHED_LAYER_ID" -- tmux -V
   drive9 exec npm test
   drive9 exec -w repo 'npm ci && npm test'
   drive9 exec -e CI=1 -e GITHUB_TOKEN -t 20m -- make -j8 test
@@ -86,6 +87,7 @@ func (e *execStatusError) ExitCode() int { return e.code }
 type execOptions struct {
 	workspace    string
 	workspaceSet bool
+	sandbox      string
 	depsLayerID  string
 	layer        string
 	// layerResolved is set once layer holds a resolved layer ID.
@@ -429,6 +431,16 @@ func parseExecArgs(args []string) (execOptions, error) {
 	}
 	fs.Var(&env, "e", "")
 	fs.Var(&env, "env", "")
+	fs.Func("sandbox", "", func(value string) error {
+		if flagProvided(fs, "sandbox") {
+			return errors.New("--sandbox specified multiple times")
+		}
+		if strings.TrimSpace(value) == "" {
+			return errors.New("--sandbox requires a provider name")
+		}
+		options.sandbox = value
+		return nil
+	})
 	fs.Func("deps", "", func(value string) error {
 		if flagProvided(fs, "deps") {
 			return errors.New("--deps specified multiple times")
@@ -489,7 +501,7 @@ func (options execOptions) request(rt execRuntime) (client.ExecRequest, error) {
 	}
 	env = withColorEnvironment(env, rt.stdoutTTY, lookup)
 	request := client.ExecRequest{
-		Cwd: options.cwd, Env: env, Fresh: options.fresh,
+		Cwd: options.cwd, Env: env, Fresh: options.fresh, Sandbox: options.sandbox,
 		Workspace: client.RuntimeWorkspace{Root: root, LayerID: options.layer, DepsLayerID: options.depsLayerID, ReadOnly: options.readOnly},
 	}
 	if options.timeout > 0 {

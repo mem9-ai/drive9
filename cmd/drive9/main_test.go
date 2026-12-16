@@ -1206,7 +1206,7 @@ func TestDispatchMCP(t *testing.T) {
 
 func TestRenderDrive9VisualHelpToolMounts(t *testing.T) {
 	out := renderDrive9VisualHelp(false)
-	for _, want := range []string{"--deps ID", "$PUBLISHED_LAYER_ID", "layer bind --mount <mountpoint>", "layer binding --mount <mountpoint>", "layer unbind --mount <mountpoint> --expected-layer-id ID"} {
+	for _, want := range []string{"--sandbox PROVIDER", "--sandbox agentcore", "--deps ID", "$PUBLISHED_LAYER_ID", "layer bind --mount <mountpoint>", "layer binding --mount <mountpoint>", "layer unbind --mount <mountpoint> --expected-layer-id ID"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q", want)
 		}

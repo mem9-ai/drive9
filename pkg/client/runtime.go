@@ -56,6 +56,8 @@ type ExecRequest struct {
 	TimeoutMS int64             `json:"timeout_ms,omitempty"`
 	// Fresh starts in a new sandbox instead of reusing the warm one.
 	Fresh bool `json:"fresh,omitempty"`
+	// Sandbox selects the provider. An empty value leaves the choice to the server.
+	Sandbox string `json:"sandbox,omitempty"`
 }
 
 // ExecStarted is reported once the command is running.
