@@ -15,6 +15,8 @@ import (
 	"time"
 )
 
+func fixtureGitChain(string, string) error { return nil }
+
 func TestGitAccessExchange(t *testing.T) {
 	var origin string
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -48,7 +50,7 @@ func TestGitAccessExchange(t *testing.T) {
 	}
 	input := "protocol=https\nhost=" + strings.TrimPrefix(origin, "https://") + "\npath=git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/shop.git\nusername=drive9\n\n"
 	var buf bytes.Buffer
-	if err := g.fill(d.Prefix, strings.NewReader(input), &buf); err != nil {
+	if err := g.fill(d.Prefix, strings.NewReader(input), &buf, fixtureGitChain); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(buf.String(), "username=drive9\npassword=d9git_test-ticket\npassword_expiry_utc=") || strings.Contains(buf.String(), g.key) {
@@ -67,16 +69,16 @@ func TestGitAccessRejectsUnboundRequests(t *testing.T) {
 	base := "protocol=https\nhost=example.invalid\npath=git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/shop.git\n"
 	for _, in := range []string{strings.Replace(base, "https", "http", 1), strings.Replace(base, "invalid", "invalid:444", 1), strings.Replace(base, "gaaaaaaaaaaaaaaaaaaaaaaaaaa", "gabbbbbbbbbbbbb", 1), base + "host=example.invalid\n", base + "username=other\n", base + "url=https://elsewhere\n", base + strings.Repeat("x", 17000)} {
 		var out bytes.Buffer
-		if err := g.fill(prefix, strings.NewReader(in), &out); err == nil || out.Len() != 0 {
+		if err := g.fill(prefix, strings.NewReader(in), &out, fixtureGitChain); err == nil || out.Len() != 0 {
 			t.Error("accepted invalid input")
 		}
 	}
 	for _, repo := range []string{"", "Shop", "a/b", "%2f", "../other", "a..b", "x.git", "x.wiki.wiki", "x.git.wiki", strings.Repeat("a", 64), "x?", "x#", "x.", "a\nhost=bad"} {
-		if err := g.fill(prefix, strings.NewReader(strings.Replace(base, "shop", repo, 1)), &bytes.Buffer{}); err == nil {
+		if err := g.fill(prefix, strings.NewReader(strings.Replace(base, "shop", repo, 1)), &bytes.Buffer{}, fixtureGitChain); err == nil {
 			t.Errorf("accepted %q", repo)
 		}
 	}
-	if err := g.fill("https://other.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/", strings.NewReader(base), &bytes.Buffer{}); err == nil {
+	if err := g.fill("https://other.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/", strings.NewReader(base), &bytes.Buffer{}, fixtureGitChain); err == nil {
 		t.Error("accepted wrong binding")
 	}
 }
@@ -173,18 +175,38 @@ printf 'username=drive9\npassword=fake\n\n'
 	}
 	t.Chdir(home)
 	run("", "init", "-q")
-	if err := checkGitHelperChain(d.Prefix, exe); err != nil {
+	if err := checkGitHelperChain(d.Prefix, "shop", exe); err != nil {
 		t.Fatal(err)
 	}
 	other := gitDiscovery{Space: "gabbbbbbbbbbbbb", Prefix: "https://example.invalid/git/gabbbbbbbbbbbbb/"}
 	if err := installGitHelper(other, exe); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkGitHelperChain(d.Prefix, exe); err != nil {
+	if err := checkGitHelperChain(d.Prefix, "shop", exe); err != nil {
 		t.Fatal(err)
 	}
+	for _, tc := range []struct {
+		scope    string
+		conflict bool
+	}{
+		{"http://example.invalid", false},
+		{"https://example.invalid:8443", false},
+		{"https://example.invalid/team", false},
+		{d.Prefix + "pay.git", false},
+		{d.Prefix + "shop.git", true},
+		{"https://example.invalid:443", true},
+		{"https://drive9@example.invalid", true},
+		{"https://example.invalid/git", true},
+	} {
+		key := "credential." + tc.scope + ".helper"
+		run("", "config", "--local", key, "store")
+		if err := checkGitHelperChain(d.Prefix, "shop", exe); (err != nil) != tc.conflict {
+			t.Errorf("scope %q: got %v, want conflict=%v", tc.scope, err, tc.conflict)
+		}
+		run("", "config", "--local", "--unset", key)
+	}
 	run("", "config", "--local", "credential.helper", "store")
-	if err := checkGitHelperChain(d.Prefix, exe); err == nil {
+	if err := checkGitHelperChain(d.Prefix, "shop", exe); err == nil {
 		t.Fatal("repository store would receive short-lived credential")
 	}
 
@@ -228,7 +250,7 @@ func TestGitAccessWikiAndGrantBinding(t *testing.T) {
 			g := gitAccess{origin: srv.URL, key: "fake", transport: srv.Client().Transport}
 			input := "protocol=https\nhost=" + strings.TrimPrefix(srv.URL, "https://") + "\npath=git/" + space + "/" + tc.repo + ".git\n\n"
 			var out bytes.Buffer
-			err := g.fill(srv.URL+"/git/"+space+"/", strings.NewReader(input), &out)
+			err := g.fill(srv.URL+"/git/"+space+"/", strings.NewReader(input), &out, fixtureGitChain)
 			if tc.change == "" {
 				if err != nil || !strings.Contains(out.String(), "password=d9git_example") {
 					t.Fatal("valid grant rejected", err)

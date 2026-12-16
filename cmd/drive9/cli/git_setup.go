@@ -96,16 +96,13 @@ func gitHelperCommand(exe, prefix string) string {
 // Git sends "store" to every helper in the effective chain after a successful
 // request, including helpers added by repository config after our reset.
 // Refuse to issue a ticket if we cannot prove our helper ends the chain.
-func checkGitHelperChain(prefix, exe string) error {
+func checkGitHelperChain(prefix, repo, exe string) error {
 	invalid := errors.New("cannot isolate the Drive9 credential helper; check repository credential helpers and rerun drive9 git setup")
 	data, err := exec.Command("git", "config", "--includes", "--null", "--get-regexp", `^credential(\..*)?\.helper$`).Output()
 	if err != nil {
 		return invalid
 	}
-	bound, err := url.Parse(prefix)
-	if err != nil || bound.Host == "" {
-		return invalid
-	}
+	var scopes strings.Builder
 	key := "credential." + prefix + ".helper"
 	reset, found := false, false
 	for _, entry := range bytes.Split(data, []byte{0}) {
@@ -125,22 +122,30 @@ func checkGitHelperChain(prefix, exe string) error {
 		if !reset {
 			continue
 		}
-		if k != "credential.helper" {
-			scope := strings.TrimSuffix(strings.TrimPrefix(k, "credential."), ".helper")
-			u, e := url.Parse(scope)
-
-			if e == nil && u.Hostname() != "" && !strings.Contains(u.Hostname(), "*") && !strings.EqualFold(u.Hostname(), bound.Hostname()) {
-				continue
-			}
-			base := "https://" + bound.Host + "/git/"
-			space := strings.TrimSuffix(strings.TrimPrefix(scope, base), "/")
-			if gitSpaceName.MatchString(space) && scope == base+space+"/" && scope != prefix {
-				continue
-			}
+		if k == "credential.helper" {
+			return invalid
 		}
-		return invalid
+		scope := strings.TrimSuffix(strings.TrimPrefix(k, "credential."), ".helper")
+		u, err := url.Parse(scope)
+		if err != nil || u.Host == "" || u.Scheme == "" || strings.ContainsAny(scope, "\r\n\t") {
+			return invalid
+		}
+		// Only copy the URL patterns, never the configured helper commands.
+		fmt.Fprintf(&scopes, "[credential %q]\nhelper = conflict\n", scope)
 	}
 	if !found {
+		return invalid
+	}
+	if scopes.Len() == 0 {
+		return nil
+	}
+	// Let Git normalize default ports, usernames and path components. Query
+	// only later scopes so a more specific earlier entry cannot hide a store.
+	remote := strings.Replace(prefix, "https://", "https://drive9@", 1) + repo + ".git"
+	match := exec.Command("git", "config", "--file", "-", "--no-includes", "--get-urlmatch", "credential.helper", remote)
+	match.Stdin = io.MultiReader(strings.NewReader("[credential]\nhelper = clear\n"), strings.NewReader(scopes.String()))
+	result, err := match.Output()
+	if err != nil || strings.TrimSpace(string(result)) != "clear" {
 		return invalid
 	}
 	return nil
@@ -159,14 +164,13 @@ func gitCredential(args []string) error {
 	}
 	g, err := newGitAccess(ResolveCredentials())
 	if err == nil {
-		var exe string
-		exe, err = os.Executable()
-		if err == nil {
-			err = checkGitHelperChain(args[0], exe)
-		}
-		if err == nil {
-			err = g.fill(args[0], os.Stdin, os.Stdout)
-		}
+		err = g.fill(args[0], os.Stdin, os.Stdout, func(prefix, repo string) error {
+			exe, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			return checkGitHelperChain(prefix, repo, exe)
+		})
 	}
 	if err != nil {
 		fmt.Fprint(os.Stdout, "quit=true\n\n")
@@ -174,7 +178,7 @@ func gitCredential(args []string) error {
 	return err
 }
 
-func (g gitAccess) fill(prefix string, r io.Reader, w io.Writer) error {
+func (g gitAccess) fill(prefix string, r io.Reader, w io.Writer, check func(string, string) error) error {
 	invalid := errors.New("Git credential request does not match this workspace; select the correct Drive9 context and run drive9 git setup")
 	space := strings.TrimSuffix(strings.TrimPrefix(prefix, g.origin+"/git/"), "/")
 	if !gitSpaceName.MatchString(space) || prefix != g.origin+"/git/"+space+"/" {
@@ -216,6 +220,9 @@ func (g gitAccess) fill(prefix string, r io.Reader, w io.Writer) error {
 	name := strings.TrimSuffix(repo, ".wiki")
 	if path != base+repo+".git" || !gitRepoName.MatchString(name) || strings.Contains(name, "..") || strings.HasSuffix(name, ".") || strings.HasSuffix(name, ".git") || strings.HasSuffix(name, ".wiki") {
 		return invalid
+	}
+	if err := check(prefix, repo); err != nil {
+		return err
 	}
 	a, err := g.grant(gitDiscovery{Space: space, Prefix: prefix}, repo)
 	if err != nil {
