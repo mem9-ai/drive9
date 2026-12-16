@@ -90,10 +90,14 @@ type WriteBuffer struct {
 	// again (an interactive staging may sit un-uploaded), so restoring it
 	// from the remote would silently discard acknowledged modifications.
 	// remoteTainted tracks those divergent parts; remoteTaintedAll covers
-	// whole-image divergences (truncate/reset).
-	remoteAuthoritative bool
-	remoteTaintedAll    bool
-	remoteTainted       map[int]bool
+	// whole-image divergences (truncate/reset). remoteAuthoritativeSize is
+	// the logical EOF certified by that landing: later writes can grow
+	// totalSize past the landed tail, so evicted-part restores validate
+	// against this extent rather than the mutable EOF.
+	remoteAuthoritative     bool
+	remoteAuthoritativeSize int64
+	remoteTaintedAll        bool
+	remoteTainted           map[int]bool
 
 	// Memory tracking
 	curMemory int64 // current bytes held in parts map
@@ -185,13 +189,9 @@ func (wb *WriteBuffer) Write(offset int64, data []byte) (uint32, error) {
 		return wb.writeSmallFile(offset, data)
 	}
 
-	// Update totalSize, remembering the previous EOF: a write that fails
-	// (memory budget, part load) must not leave the staged file extended by
-	// bytes that never landed.
+	// Keep the old EOF while restoring evicted parts: the remote tail
+	// cannot include the bytes we are about to append.
 	prevTotal := wb.totalSize
-	if end > wb.totalSize {
-		wb.totalSize = end
-	}
 
 	// Write data across parts
 	pos := offset
@@ -252,10 +252,7 @@ func (wb *WriteBuffer) Write(offset int64, data []byte) (uint32, error) {
 		dataOff += int(canWrite)
 	}
 
-	// Handle gap zero-fill: if offset was beyond previous totalSize,
-	// the parts in between need to exist and be zero-filled.
-	// This is handled by ensurePart which creates zero-filled parts.
-
+	wb.totalSize = max(prevTotal, end)
 	wb.touched = true
 
 	// Sequential write detection and streaming upload trigger
@@ -528,11 +525,18 @@ func (wb *WriteBuffer) restoreEvictedPart(partIdx int) ([]byte, bool, error) {
 	if !wb.remoteAuthoritative || wb.LoadPart == nil || wb.remoteTaintedAll || wb.remoteTainted[partIdx] {
 		return nil, false, shadowErr
 	}
+	// The loader serves the image certified at the landing: bytes appended
+	// afterwards are not part of the remote tail, so validate against the
+	// landed extent instead of the current EOF.
+	landedEnd := min(wb.totalSize, wb.remoteAuthoritativeSize)
+	if landedEnd <= partStart {
+		return nil, false, shadowErr
+	}
 	data, err := wb.LoadPart(partIdx + 1)
 	if err != nil {
 		return nil, false, shadowErr
 	}
-	want := wb.totalSize - partStart
+	want := landedEnd - partStart
 	if want > wb.partSize {
 		want = wb.partSize
 	}
@@ -752,6 +756,7 @@ func (wb *WriteBuffer) taintRemoteAll() {
 
 func (wb *WriteBuffer) MarkRemoteAuthoritative() {
 	wb.remoteAuthoritative = true
+	wb.remoteAuthoritativeSize = wb.totalSize
 	wb.remoteTaintedAll = false
 	wb.remoteTainted = nil
 }
@@ -1126,6 +1131,7 @@ func (wb *WriteBuffer) LoadMissingParts() error {
 // Reset clears the buffer, releasing the underlying memory.
 func (wb *WriteBuffer) Reset() {
 	wb.taintRemoteAll()
+	wb.remoteAuthoritativeSize = 0
 	wb.contentVersion++
 	wb.prefixRevision, wb.prefixEnd = 0, 0
 	wb.parts = make(map[int][]byte)

@@ -200,7 +200,9 @@ func newMultipartUploadRecorder(t *testing.T, wantPath string, wantSize int64, w
 				close(rec.completeStarted)
 				<-rec.allowComplete
 			}
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"revision": rec.committedRev})
 			return
 		}
 
@@ -338,8 +340,8 @@ func TestUploadFromShadowRemoteWithRevisionUsesMultipartAtThreshold(t *testing.T
 	if err != nil {
 		t.Fatalf("uploadFromShadowRemoteWithRevision: %v", err)
 	}
-	if committedRev != 0 {
-		t.Fatalf("committed revision = %d, want 0 for multipart stream", committedRev)
+	if committedRev != rec.committedRev {
+		t.Fatalf("committed revision = %d, want %d for multipart stream", committedRev, rec.committedRev)
 	}
 	if rec.directFilePuts.Load() != 0 {
 		t.Fatalf("direct PUT count = %d, want 0", rec.directFilePuts.Load())
@@ -371,8 +373,8 @@ func TestUploadFromShadowRemoteWithRevisionUsesMultipartWhenThresholdUnknown(t *
 	if err != nil {
 		t.Fatalf("uploadFromShadowRemoteWithRevision: %v", err)
 	}
-	if committedRev != 0 {
-		t.Fatalf("committed revision = %d, want 0 for multipart stream", committedRev)
+	if committedRev != rec.committedRev {
+		t.Fatalf("committed revision = %d, want %d for multipart stream", committedRev, rec.committedRev)
 	}
 	if rec.directFilePuts.Load() != 0 {
 		t.Fatalf("direct PUT count = %d, want 0", rec.directFilePuts.Load())
@@ -409,6 +411,10 @@ func TestCommitQueueLargeOverwriteUsesMultipartUpload(t *testing.T) {
 	}
 
 	cq := NewCommitQueue(rec.client(), shadow, pending, nil, 1, 8)
+	var successRev int64
+	cq.OnSuccess = func(entry *CommitEntry, committedRev int64) {
+		successRev = committedRev
+	}
 	if err := cq.Enqueue(attachTestStagingGens(shadow, pending, &CommitEntry{
 		Path:    remotePath,
 		BaseRev: expectedRevision,
@@ -431,6 +437,9 @@ func TestCommitQueueLargeOverwriteUsesMultipartUpload(t *testing.T) {
 	}
 	if shadow.Has(remotePath) {
 		t.Fatal("shadow entry should be removed after multipart commit")
+	}
+	if successRev != rec.committedRev {
+		t.Fatalf("OnSuccess committedRev = %d, want %d", successRev, rec.committedRev)
 	}
 
 	rec.mu.Lock()
@@ -458,6 +467,10 @@ func TestWriteBackUploaderLargeNewFileUsesMultipartUpload(t *testing.T) {
 	}
 
 	uploader := NewWriteBackUploader(rec.client(), cache, 1)
+	var successRev int64
+	uploader.OnSuccess = func(meta staging.WriteBackMeta, committedRev int64, gens StagingGens) {
+		successRev = committedRev
+	}
 	uploader.Submit(remotePath)
 	uploader.DrainAll()
 
@@ -470,6 +483,9 @@ func TestWriteBackUploaderLargeNewFileUsesMultipartUpload(t *testing.T) {
 	}
 	if _, ok := cache.Get(remotePath); ok {
 		t.Fatal("cache entry should be removed after multipart upload")
+	}
+	if successRev != rec.committedRev {
+		t.Fatalf("OnSuccess committedRev = %d, want %d", successRev, rec.committedRev)
 	}
 
 	rec.mu.Lock()

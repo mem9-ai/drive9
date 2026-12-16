@@ -1556,6 +1556,9 @@ func TestCommitQueueSmallSpillMultipartRetainsUploadedProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if rev != rec.committedRev {
+		t.Fatalf("uploadEntry revision = %d, want %d", rev, rec.committedRev)
+	}
 	stageLineageEntry(t, cq, path, []byte("small-parent-grown"), "B", "A", true)
 	if err := cq.onCommitSuccess(entry, 0, rev); err != nil {
 		t.Fatal(err)

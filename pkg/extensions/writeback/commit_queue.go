@@ -3068,9 +3068,10 @@ func (cq *CommitQueue) endImmediate(entry *CommitEntry) {
 }
 
 // uploadEntry uploads entry data to the server. Returns (committedRev, error).
-// committedRev > 0 only when the server-returned revision is available
-// (direct PUT). Multipart/streaming uploads return 0 because the current
-// complete response does not expose the exact committed revision.
+// committedRev is the revision the server attributed to this publication,
+// from either the direct-PUT response or the multipart completion echo. It is
+// 0 when the server did not expose one, in which case the caller falls back to
+// expectedRevision+1.
 func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int64, error) {
 	if cq.shadows == nil {
 		return 0, fmt.Errorf("no shadow store")
@@ -3153,11 +3154,11 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 
 	// Larger non-ShadowSpill files: multipart upload.
 	start := time.Now()
-	err = uploadBufferedRemoteFile(ctx, cq.client, apiPath, data, expectedRevision)
+	committedRev, err := uploadBufferedRemoteFileWithRevision(ctx, cq.client, apiPath, data, expectedRevision)
 	if cq.perf != nil {
 		cq.perf.recordRemoteOp(perfRemoteWrite, err, time.Since(start), uint64(len(data)))
 	}
-	return 0, err
+	return committedRev, err
 }
 
 func (cq *CommitQueue) removeFromQueue(entry *CommitEntry) {
@@ -3496,7 +3497,7 @@ func (cq *CommitQueue) tryAutoResolveConflict(entryCtx context.Context, entry *C
 			if len(localData) == 0 {
 				committedRev, uploadErr = cq.client.WriteCtxConditionalWithRevision(uploadCtx, apiPath, localData, 0)
 			} else {
-				uploadErr = uploadBufferedRemoteFile(uploadCtx, cq.client, apiPath, localData, 0)
+				committedRev, uploadErr = uploadBufferedRemoteFileWithRevision(uploadCtx, cq.client, apiPath, localData, 0)
 			}
 			uploadCancel()
 			if cq.perf != nil {
@@ -3586,7 +3587,7 @@ func (cq *CommitQueue) tryAutoResolveConflict(entryCtx context.Context, entry *C
 	}
 	uploadStart := time.Now()
 	entry.ClassicObsEpoch = cq.currentClassicEpoch()
-	err = uploadBufferedRemoteFile(uploadCtx, cq.client, apiPath, localData, serverRev)
+	committedRev, err := uploadBufferedRemoteFileWithRevision(uploadCtx, cq.client, apiPath, localData, serverRev)
 	uploadCancel()
 	if cq.perf != nil {
 		cq.perf.recordRemoteOp(perfRemoteWrite, err, time.Since(uploadStart), uint64(len(localData)))
@@ -3603,7 +3604,7 @@ func (cq *CommitQueue) tryAutoResolveConflict(entryCtx context.Context, entry *C
 	}
 
 	safeLogPrintf("commit queue: auto-resolved conflict for %s via LWW (overwrote rev %d → new upload based on rev %d)", entry.Path, entry.BaseRev, serverRev)
-	if err := cq.onCommitSuccess(entry, serverRev, 0); err != nil {
+	if err := cq.onCommitSuccess(entry, serverRev, committedRev); err != nil {
 		cq.onCommitPostUploadFailure(entry, err)
 	}
 }
