@@ -263,6 +263,41 @@ func TestAppendAfterDrainRestoresPartialTail(t *testing.T) {
 	}
 }
 
+func TestEvictedTailRestoreUsesLandedExtent(t *testing.T) {
+	wb := partModeBuffer(4)
+	wb.SetSmallFileMax(1)
+	if _, err := wb.Write(0, []byte("abcdef")); err != nil {
+		t.Fatal(err)
+	}
+	wb.RestorePart = func(int) ([]byte, error) { return nil, syscall.ENOENT }
+	wb.LoadPart = func(partNum int) ([]byte, error) {
+		if partNum != 2 {
+			return nil, syscall.EIO
+		}
+		return []byte("e"), nil
+	}
+	wb.MarkRemoteAuthoritative()
+	wb.EvictPart(1)
+
+	// Out-of-order FUSE writes and sparse writes can grow the logical EOF
+	// past the evicted partial tail before anything restores that tail.
+	if _, err := wb.Write(8, []byte("ij")); err != nil {
+		t.Fatal(err)
+	}
+	// The remote image still ends at the landed two-byte tail: a short
+	// answer must be rejected without zero-filling the missing byte.
+	if n, err := wb.Write(6, []byte("gh")); err == nil || n != 0 || wb.Size() != 10 {
+		t.Fatalf("short restore: wrote %d, err=%v, size=%d", n, err, wb.Size())
+	}
+	wb.LoadPart = func(int) ([]byte, error) { return []byte("ef"), nil }
+	if n, err := wb.Write(6, []byte("gh")); err != nil || n != 2 {
+		t.Fatalf("restore: wrote %d, err=%v", n, err)
+	}
+	if got := string(wb.Bytes()); got != "abcdefghij" {
+		t.Fatalf("got %q, want abcdefghij", got)
+	}
+}
+
 // A landed commit removes the shadow spill while this handle's evicted parts
 // still reference it: once the handle has armed the remote loader (the
 // landing made the remote image authoritative), the restore falls back to
