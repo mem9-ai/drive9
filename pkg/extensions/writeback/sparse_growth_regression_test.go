@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -436,4 +437,100 @@ func TestSparseGrowthWriteCacheHelperRejectsLargeImage(t *testing.T) {
 	if !dirty {
 		t.Fatal("helper rejection retired the large acknowledged image")
 	}
+}
+
+func TestPostDrainWriteModesKeepOpenHandleUsable(t *testing.T) {
+	const (
+		blockSize    = 128 << 10
+		drainAt      = int64(16 << 20)
+		partialDrain = drainAt + blockSize
+		farOffset    = int64(24 << 20)
+		totalBlocks  = 200
+	)
+
+	writeBlock := func(t *testing.T, ctx context.Context, h *bufferingHandle, off int64, index int) {
+		t.Helper()
+		if err := h.Write(ctx, off, bytes.Repeat([]byte{byte(index + 1)}, blockSize)); err != nil {
+			t.Fatalf("write block %d at offset %d: %v", index+1, off, err)
+		}
+	}
+	fillBlock := func(dst []byte, index int) {
+		start := int64(index) * blockSize
+		for i := int64(0); i < blockSize; i++ {
+			dst[start+i] = byte(index + 1)
+		}
+	}
+	flushAndDrain := func(t *testing.T, ctx context.Context, h *bufferingHandle, wb *Writeback, at int64) {
+		t.Helper()
+		if err := h.Flush(ctx); err != nil {
+			t.Fatalf("flush at %d: %v", at, err)
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("drain at %d: %v", at, err)
+		}
+	}
+	finish := func(t *testing.T, ctx context.Context, h *bufferingHandle, wb *Writeback) {
+		t.Helper()
+		if err := h.Flush(ctx); err != nil {
+			t.Fatalf("final flush: %v", err)
+		}
+		if err := h.Release(ctx); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("final drain: %v", err)
+		}
+	}
+
+	t.Run("sequential_partial_tail", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		chain, wb, backend := newSparseGrowthSuccessStack(t, nil)
+		h := writebackHandleOf(dispatchOpen(t, chain, "/f", uint32(syscall.O_CREAT|syscall.O_EXCL|syscall.O_RDWR)))
+		want := make([]byte, totalBlocks*blockSize)
+		for i := 0; i < totalBlocks; i++ {
+			writeBlock(t, ctx, h, int64(i)*blockSize, i)
+			fillBlock(want, i)
+			if int64(i+1)*blockSize == partialDrain {
+				flushAndDrain(t, ctx, h, wb, partialDrain)
+			}
+		}
+		finish(t, ctx, h, wb)
+		assertReviewDrainRemote(t, backend, want)
+	})
+
+	t.Run("sparse_past_evicted_tail", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		chain, wb, backend := newSparseGrowthSuccessStack(t, nil)
+		h := writebackHandleOf(dispatchOpen(t, chain, "/f", uint32(syscall.O_CREAT|syscall.O_EXCL|syscall.O_RDWR)))
+		want := make([]byte, farOffset+blockSize)
+		for i := 0; int64(i)*blockSize < partialDrain; i++ {
+			writeBlock(t, ctx, h, int64(i)*blockSize, i)
+			fillBlock(want, i)
+		}
+		flushAndDrain(t, ctx, h, wb, partialDrain)
+		farIndex := int(farOffset / blockSize)
+		writeBlock(t, ctx, h, farOffset, farIndex)
+		fillBlock(want, farIndex)
+		finish(t, ctx, h, wb)
+		assertReviewDrainRemote(t, backend, want)
+	})
+
+	t.Run("append_aligned_drain", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		chain, wb, backend := newSparseGrowthSuccessStack(t, nil)
+		h := writebackHandleOf(dispatchOpen(t, chain, "/f", uint32(syscall.O_CREAT|syscall.O_EXCL|syscall.O_RDWR|syscall.O_APPEND)))
+		want := make([]byte, totalBlocks*blockSize)
+		for i := 0; i < totalBlocks; i++ {
+			writeBlock(t, ctx, h, 0, i)
+			fillBlock(want, i)
+			if int64(i+1)*blockSize == drainAt {
+				flushAndDrain(t, ctx, h, wb, drainAt)
+			}
+		}
+		finish(t, ctx, h, wb)
+		assertReviewDrainRemote(t, backend, want)
+	})
 }

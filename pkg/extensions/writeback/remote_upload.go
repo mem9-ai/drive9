@@ -73,31 +73,36 @@ func (r *remoteTruncateReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return len(p), nil
 }
 
-// uploadBufferedRemoteFile keeps FUSE background uploads aligned with the
-// foreground flush path: small files can still use direct PUT, while larger
-// files must go through the multipart client flow so the server receives the
-// required part metadata/checksum semantics.
-func uploadBufferedRemoteFile(ctx context.Context, c *client.Client, remotePath string, data []byte, expectedRevision int64) error {
-	return c.WriteStreamConditional(ctx, remotePath, bytes.NewReader(data), int64(len(data)), nil, expectedRevision)
-}
-
 func uploadBufferedRemoteFileWithRevision(ctx context.Context, c *client.Client, remotePath string, data []byte, expectedRevision int64) (int64, error) {
 	// Small payloads take the direct conditional PUT (#1077): its response
 	// carries the revision the server assigned to THESE bytes — the only
 	// kind of revision a landed record may be built on. Larger payloads
-	// stream, and the stream protocol reports no revision; the committed
-	// re-read is NOT an acceptable substitute (a foreign commit between
-	// our upload and the HEAD would hand back its revision), so streaming
-	// landings report 0 and the caller records no payload identity for
-	// them — conservative, exactly like the ledger track.
+	// stream through the multipart flow; the completion echo carries the
+	// server-attributed revision through WithCompletedRevisionSink when the
+	// server exposes one. Never substitute a follow-up stat: a foreign
+	// commit between our upload and the HEAD would hand back its revision.
 	threshold := c.CachedSmallFileThreshold()
 	if len(data) == 0 || (threshold > 0 && int64(len(data)) < threshold) {
 		return c.WriteCtxConditionalWithRevision(ctx, remotePath, data, expectedRevision)
 	}
-	if err := c.WriteStreamConditional(ctx, remotePath, bytes.NewReader(data), int64(len(data)), nil, expectedRevision); err != nil {
+	var committedRev int64
+	sinkCtx := client.WithCompletedRevisionSink(ctx, &committedRev)
+	if err := c.WriteStreamConditional(sinkCtx, remotePath, bytes.NewReader(data), int64(len(data)), nil, expectedRevision); err != nil {
 		return 0, err
 	}
-	return 0, nil
+	return committedRev, nil
+}
+
+// uploadMultipartWithRevision streams ra through the mandatory multipart flow
+// and returns the revision the server attributed to that completion when the
+// response echoes one. 0 means the server did not expose a revision.
+func uploadMultipartWithRevision(ctx context.Context, c *client.Client, remotePath string, ra io.ReaderAt, size, expectedRevision int64) (int64, error) {
+	var committedRev int64
+	err := c.WriteMultipartStreamConditional(client.WithCompletedRevisionSink(ctx, &committedRev), remotePath, ra, size, nil, expectedRevision)
+	if err != nil {
+		return 0, err
+	}
+	return committedRev, nil
 }
 
 // isInlineShadowUpload is shared by the ordinary uploader and combined-mode
@@ -143,10 +148,7 @@ func uploadFromShadowRemote(ctx context.Context, c *client.Client, shadows *stag
 		return c.WriteCtxConditionalWithRevision(ctx, remotePath, data, expectedRevision)
 	}
 	sr := io.NewSectionReader(fd, 0, size)
-	if err := c.WriteMultipartStreamConditional(ctx, remotePath, sr, size, nil, expectedRevision); err != nil {
-		return 0, err
-	}
-	return 0, nil
+	return uploadMultipartWithRevision(ctx, c, remotePath, sr, size, expectedRevision)
 }
 
 // uploadRemoteTruncateFile commits a size change remotely without

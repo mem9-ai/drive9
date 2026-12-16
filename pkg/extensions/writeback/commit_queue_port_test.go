@@ -1217,7 +1217,7 @@ func TestCommitQueueQueuedPathIndexTracksCancelAndRemove(t *testing.T) {
 // TestCommitQueueDirectPutRouting verifies that files under
 // commitQueueDirectPutThreshold use direct PUT (WriteCtxConditionalWithRevision)
 // which sends raw body, while files at or above the threshold use multipart
-// upload (uploadBufferedRemoteFile → WriteStreamConditional).
+// upload (uploadBufferedRemoteFileWithRevision → WriteStreamConditional).
 func TestCommitQueueDirectPutRouting(t *testing.T) {
 	var usedDirectPut bool
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

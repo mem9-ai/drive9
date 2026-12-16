@@ -30,8 +30,7 @@ func (cq *CommitQueue) uploadShadowSpill(ctx context.Context, entry *CommitEntry
 	if entry.Size == 0 || (threshold > 0 && entry.Size < threshold) {
 		return cq.client.WriteCtxConditionalWithRevision(ctx, apiPath, entry.payload, expectedRevision)
 	}
-	err := cq.client.WriteMultipartStreamConditional(ctx, apiPath, bytes.NewReader(entry.payload), entry.Size, nil, expectedRevision)
-	return 0, err
+	return uploadMultipartWithRevision(ctx, cq.client, apiPath, bytes.NewReader(entry.payload), entry.Size, expectedRevision)
 }
 
 func (cq *CommitQueue) readSmallSpillPayload(entry *CommitEntry) ([]byte, error) {

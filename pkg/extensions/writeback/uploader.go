@@ -763,7 +763,8 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	}
 	// The landed record is written before the expected+1 fabrication below
 	// applies: a landed record may only carry a revision the upload itself
-	// reported (streaming landings report 0 and record nothing).
+	// reported. A completion that echoed no revision leaves committedRev 0,
+	// so nothing is recorded.
 	u.recordLanding(localPath, data, committedRev, meta)
 	if u.OnSuccess != nil && meta.LineageTrusted() && meta.SnapshotID != "" && meta.Size == int64(len(data)) && len(data) <= 1<<20 {
 		meta.LiveChecksum = payloadChecksum(data)
