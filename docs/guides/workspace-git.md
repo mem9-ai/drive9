@@ -12,7 +12,7 @@ drive9 git setup --json
 
 On success, stdout contains only `space` and `remote_prefix`. The prefix ends in `/`. On failure, stop on the nonzero exit status and read stderr. Do not guess a region or construct a workspace ID from an API key.
 
-The following examples use `$prefix` for the returned `remote_prefix`. Replace `shop` with a lowercase repository name. Reuse the prefix for as many repositories as needed.
+The following examples use `$prefix` for the returned `remote_prefix`. Replace `shop` with a repository name of 1–63 lowercase ASCII letters, digits, dots, underscores or hyphens. Start with a letter or digit. Avoid consecutive dots and trailing dots. The suffixes `.git` and `.wiki` are reserved for Git and the associated wiki. Reuse the prefix for as many repositories as needed.
 
 ## Push a branch
 
@@ -49,4 +49,4 @@ After a disconnect, compare `git ls-remote origin "refs/heads/$branch"` with `gi
 
 Setup adds a workspace-specific include to the user's global Git config. It enables HTTP path matching and resets earlier credential helpers for that prefix. The helper calls `POST /v1/git/access` on the current Drive9 HTTPS origin for each lookup. Git receives the username `drive9` and a temporary repository ticket. The helper ignores store and erase. Never paste credentials into remotes, task descriptions or logs.
 
-Use a trusted Git configuration. Do not append a credential store after the Drive9 helper or enable credential tracing. Rerun setup if the executable moves. Switching contexts changes which credential is presented at the next lookup. Refresh expired authorization for 401. For 403, check the active workspace and repository grant. If storage is unavailable, retain the remote and contact the operator before retrying.
+Use a trusted Git configuration. The helper refuses to request a ticket when it detects a later conflicting helper. Check repository-local and command-line credential settings if that happens. Keep credential tracing off. Rerun setup if the executable moves. Switching contexts changes which credential is presented at the next lookup. Refresh expired authorization for 401. For 403, check the active workspace and repository grant. If storage is unavailable, retain the remote and contact the operator before retrying.

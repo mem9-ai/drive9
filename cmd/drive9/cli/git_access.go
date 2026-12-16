@@ -25,14 +25,16 @@ type gitDiscovery struct {
 }
 
 type gitGrant struct {
+	Space   string    `json:"space"`
+	Repo    string    `json:"repo"`
 	Token   string    `json:"token"`
 	Expires time.Time `json:"expires_at"`
 	Actions []string  `json:"actions"`
 	Remote  string    `json:"remote_url"`
 }
 
-var gitSpaceName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,38}$`)
-var gitRepoName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,99}$`)
+var gitSpaceName = regexp.MustCompile(`^g([a-z2-7]{26}|a[a-z2-7]{13})$`)
+var gitRepoName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 var gitHost = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]*(:[0-9]{1,5})?$`)
 
 type gitAccess struct {
@@ -106,7 +108,17 @@ func (g gitAccess) grant(d gitDiscovery, repo string) (gitGrant, error) {
 	if err := g.exchange(gitAccessRequest{Operation: "grant", Space: d.Space, Repo: repo}, &a); err != nil {
 		return gitGrant{}, err
 	}
-	if a.Remote != d.Prefix+repo+".git" || len(a.Actions) == 0 || !a.Expires.After(time.Now()) || a.Token == "" || a.Token == g.key || strings.IndexFunc(a.Token, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
+	if a.Space != d.Space || a.Repo != repo || a.Remote != d.Prefix+repo+".git" {
+		return gitGrant{}, errors.New("Git grant does not match the requested repository")
+	}
+	for _, action := range a.Actions {
+		switch action {
+		case "read", "write", "create":
+		default:
+			return gitGrant{}, errors.New("unknown Git grant action")
+		}
+	}
+	if len(a.Actions) == 0 || !a.Expires.After(time.Now()) || !strings.HasPrefix(a.Token, "d9git_") || len(a.Token) <= len("d9git_") || a.Token == g.key || strings.IndexFunc(a.Token, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
 		return gitGrant{}, errors.New("invalid or expired Git grant; check workspace authorization and clock")
 	}
 	return a, nil

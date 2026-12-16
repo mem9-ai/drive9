@@ -2,12 +2,14 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,7 +69,7 @@ func installGitHelper(d gitDiscovery, exe string) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	helper := "!'" + strings.ReplaceAll(filepath.ToSlash(exe), "'", "'\\''") + "' git credential " + d.Prefix
+	helper := gitHelperCommand(exe, d.Prefix)
 	_, err = fmt.Fprintf(tmp, "[credential %q]\n\tuseHttpPath = true\n\thelper =\n\thelper = %q\n", d.Prefix, helper)
 	closeErr := tmp.Close()
 	if err != nil {
@@ -87,6 +89,63 @@ func installGitHelper(d gitDiscovery, exe string) error {
 	return nil
 }
 
+func gitHelperCommand(exe, prefix string) string {
+	return "!'" + strings.ReplaceAll(filepath.ToSlash(exe), "'", "'\\''") + "' git credential " + prefix
+}
+
+// Git sends "store" to every helper in the effective chain after a successful
+// request, including helpers added by repository config after our reset.
+// Refuse to issue a ticket if we cannot prove our helper ends the chain.
+func checkGitHelperChain(prefix, exe string) error {
+	invalid := errors.New("cannot isolate the Drive9 credential helper; check repository credential helpers and rerun drive9 git setup")
+	data, err := exec.Command("git", "config", "--includes", "--null", "--get-regexp", `^credential(\..*)?\.helper$`).Output()
+	if err != nil {
+		return invalid
+	}
+	bound, err := url.Parse(prefix)
+	if err != nil || bound.Host == "" {
+		return invalid
+	}
+	key := "credential." + prefix + ".helper"
+	reset, found := false, false
+	for _, entry := range bytes.Split(data, []byte{0}) {
+		k, v, _ := strings.Cut(string(entry), "\n")
+		if k == "" {
+			continue
+		}
+		if k == key && v == "" {
+			reset = true
+			found = false
+			continue
+		}
+		if reset && k == key && v == gitHelperCommand(exe, prefix) {
+			found = true
+			continue
+		}
+		if !reset {
+			continue
+		}
+		if k != "credential.helper" {
+			scope := strings.TrimSuffix(strings.TrimPrefix(k, "credential."), ".helper")
+			u, e := url.Parse(scope)
+
+			if e == nil && u.Hostname() != "" && !strings.Contains(u.Hostname(), "*") && !strings.EqualFold(u.Hostname(), bound.Hostname()) {
+				continue
+			}
+			base := "https://" + bound.Host + "/git/"
+			space := strings.TrimSuffix(strings.TrimPrefix(scope, base), "/")
+			if gitSpaceName.MatchString(space) && scope == base+space+"/" && scope != prefix {
+				continue
+			}
+		}
+		return invalid
+	}
+	if !found {
+		return invalid
+	}
+	return nil
+}
+
 func gitCredential(args []string) error {
 	if len(args) != 2 {
 		return errors.New("run drive9 git setup to configure Git")
@@ -100,7 +159,14 @@ func gitCredential(args []string) error {
 	}
 	g, err := newGitAccess(ResolveCredentials())
 	if err == nil {
-		err = g.fill(args[0], os.Stdin, os.Stdout)
+		var exe string
+		exe, err = os.Executable()
+		if err == nil {
+			err = checkGitHelperChain(args[0], exe)
+		}
+		if err == nil {
+			err = g.fill(args[0], os.Stdin, os.Stdout)
+		}
 	}
 	if err != nil {
 		fmt.Fprint(os.Stdout, "quit=true\n\n")
@@ -147,7 +213,8 @@ func (g gitAccess) fill(prefix string, r io.Reader, w io.Writer) error {
 	path := fields["path"]
 	base := "git/" + space + "/"
 	repo := strings.TrimSuffix(strings.TrimPrefix(path, base), ".git")
-	if path != base+repo+".git" || !gitRepoName.MatchString(repo) || strings.Contains(repo, "..") || strings.HasSuffix(repo, ".") || strings.HasSuffix(repo, ".git") || strings.HasSuffix(repo, ".wiki") {
+	name := strings.TrimSuffix(repo, ".wiki")
+	if path != base+repo+".git" || !gitRepoName.MatchString(name) || strings.Contains(name, "..") || strings.HasSuffix(name, ".") || strings.HasSuffix(name, ".git") || strings.HasSuffix(name, ".wiki") {
 		return invalid
 	}
 	a, err := g.grant(gitDiscovery{Space: space, Prefix: prefix}, repo)
