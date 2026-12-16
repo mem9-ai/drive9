@@ -190,6 +190,15 @@ printf 'username=drive9\npassword=fake\n\n'
 		conflict bool
 	}{
 		{"github.com", false}, {"example.invalid", true},
+		{"github.com/team", false},
+		{"example.invalid/git", false},
+		{"example.invalid/git/" + d.Space + "/pay.git", false},
+		{"example.invalid/git/" + d.Space + "/shop.git", true},
+		{"example.invalid/git%2F" + d.Space + "/shop.git/", true},
+		{"/git/" + d.Space + "/shop.git", true},
+		{"drive9@example.invalid/git/" + d.Space + "/shop.git", true},
+		{"other@example.invalid", false},
+		{"https://", true}, {"http://", false},
 		{"http://example.invalid", false},
 		{"https://example.invalid:8443", false},
 		{"https://example.invalid/team", false},
@@ -203,6 +212,20 @@ printf 'username=drive9\npassword=fake\n\n'
 		run("", "config", "--local", key, "store")
 		if err := checkGitHelperChain(d.Prefix, "shop", exe); (err != nil) != tc.conflict {
 			t.Errorf("scope %q: got %v, want conflict=%v", tc.scope, err, tc.conflict)
+		}
+		if !strings.Contains(tc.scope, "://") || strings.HasSuffix(tc.scope, "://") {
+			// Exercise credential's partial URL fallback, not just config --get-urlmatch.
+			run(data, "credential", "approve")
+			store := filepath.Join(home, ".git-credentials")
+			_, err := os.Stat(store)
+			if (err == nil) != tc.conflict {
+				t.Errorf("native Git approve disagrees for %q", tc.scope)
+			}
+			if err == nil {
+				if e := os.Remove(store); e != nil {
+					t.Fatal(e)
+				}
+			}
 		}
 		run("", "config", "--local", "--unset", key)
 	}

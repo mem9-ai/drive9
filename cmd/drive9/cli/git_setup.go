@@ -193,18 +193,23 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 			return invalid
 		}
 		scope := strings.TrimSuffix(strings.TrimPrefix(k, "credential."), ".helper")
-		// Git credential also accepts bare host[:port] sections, which
-		// config --get-urlmatch ignores. Compare these before URL matching.
-		if gitHost.MatchString(strings.ToLower(scope)) {
-			host, _, _ := strings.Cut(strings.TrimPrefix(prefix, "https://"), "/")
-			if strings.EqualFold(scope, host) {
+		if strings.ContainsAny(scope, "\r\n\t") {
+			return invalid
+		}
+		hasScheme := strings.Contains(scope, "://")
+		raw := scope
+		if !hasScheme {
+			raw = "https://" + scope
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme == "" || u.Opaque != "" || strings.ContainsAny(u.Path+u.User.Username(), "\x00\r\n") {
+			return invalid
+		}
+		if !hasScheme || u.Host == "" {
+			if partialGitScopeMatches(u, prefix+repo+".git") {
 				return invalid
 			}
 			continue
-		}
-		u, err := url.Parse(scope)
-		if err != nil || u.Host == "" || u.Scheme == "" || strings.ContainsAny(scope, "\r\n\t") {
-			return invalid
 		}
 		// Only copy the URL patterns, never the configured helper commands.
 		fmt.Fprintf(&scopes, "[credential %q]\nhelper = conflict\n", scope)
@@ -225,6 +230,29 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 		return invalid
 	}
 	return nil
+}
+
+// git credential falls back to exact component comparison for partial
+// scopes, unlike --get-urlmatch's prefix matching for complete URLs.
+// Missing fields are wildcards. Only HTTPS and username drive9 are issued.
+func partialGitScopeMatches(scope *url.URL, remote string) bool {
+	host, path, _ := strings.Cut(strings.TrimPrefix(remote, "https://"), "/")
+	if scope.Scheme != "https" || (scope.Host != "" && scope.Host != host) {
+		return false
+	}
+	if scope.User != nil && scope.User.Username() != "drive9" {
+		return false
+	}
+	if scope.RawQuery != "" || scope.Fragment != "" {
+		return true
+	}
+	// Strip leading separators before decoding, trailing separators after.
+	raw := strings.TrimLeft(scope.EscapedPath(), "/")
+	if raw == "" {
+		return true
+	}
+	decoded, err := url.PathUnescape(raw)
+	return err != nil || strings.TrimRight(decoded, "/") == path
 }
 
 func gitCredential(args []string) error {
