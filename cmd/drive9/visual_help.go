@@ -658,10 +658,11 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 		},
 		{
 			Name:    "git",
-			Args:    "<clone|worktree|hydrate>",
-			Summary: "git-aware workflows for mounted drive9 workspaces",
+			Args:    "<setup|clone|worktree|hydrate>",
+			Summary: "configure workspace Git access or manage fast clones",
 			Badge:   "FAST",
 			Sections: []visualHelpSection{
+				{Title: "setup", Flags: []visualHelpFlag{{Name: "setup [--json]", Desc: "configure workspace HTTPS credentials and print the remote prefix"}}},
 				{Title: "clone", Flags: []visualHelpFlag{
 					{Name: "clone --fast <repo-url> <path>", Desc: "clone and register a git workspace"},
 					{Name: "--blobless", Desc: "use a partial local .git; clean blobs lazy-fetch from remote"},
@@ -680,6 +681,7 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 				}},
 			},
 			Examples: []visualHelpExample{
+				{Command: "drive9 git setup --json", Desc: "get the workspace remote prefix"},
 				{Command: "drive9 git clone --fast https://repo.git ./repo", Desc: "fast clone into mount"},
 				{Command: "drive9 git clone --fast --blobless --hydrate=sync https://repo.git ./repo", Desc: "blobless fast clone"},
 				{Command: "drive9 git hydrate ./repo", Desc: "materialize clean blobs"},

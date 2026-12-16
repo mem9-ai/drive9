@@ -1,0 +1,52 @@
+# Workspace Git
+
+Use a Drive9 workspace as a private HTTPS Git remote. This requires a region with Workspace Git enabled, Git 2.30 or newer, and a Drive9 context authorized for the repository. No mount is needed on the client. For fast working copies on mounts, keep using `drive9 git clone --fast`.
+
+## Set up one workspace
+
+Select your workspace with `drive9 ctx use <context>`, then run this once per environment.
+
+```sh
+drive9 git setup --json
+```
+
+On success, stdout contains only `space` and `remote_prefix`. The prefix ends in `/`. On failure, stop on the nonzero exit status and read stderr. Do not guess a region or construct a workspace ID from an API key.
+
+The following examples use `$prefix` for the returned `remote_prefix`. Replace `shop` with a lowercase repository name. Reuse the prefix for as many repositories as needed.
+
+## Push a branch
+
+Start with a commit on a named branch. If the project has no remote, set up tracking once.
+
+```sh
+git remote add origin "${prefix}shop.git"
+git push -u origin HEAD
+git push
+```
+
+If the project already tracks an upstream, leave it intact.
+
+```sh
+git remote add drive9 "${prefix}shop.git"
+git push drive9 HEAD
+```
+
+For a platform-provisioned working tree with tracking already set, just run `git push`. Creating a new repository requires creation permission. The first push should contain a single branch. A probe or dry run cannot provision a repository.
+
+## Hand off to another agent
+
+Record the remote URL, branch and full SHA. Keep a branch or tag pointing to the commit for long-lived handoffs. Give the next agent independent authorization, then run setup again in the new environment. Verify the remote prefix matches before cloning.
+
+```sh
+git clone "${prefix}shop.git" handoff
+git -C handoff checkout --detach "$sha"
+test "$(git -C handoff rev-parse HEAD)" = "$sha"
+```
+
+After a disconnect, compare `git ls-remote origin "refs/heads/$branch"` with `git rev-parse HEAD` before retrying. Never force-push to recover an ambiguous result. If Apple Git 2.39.3 disconnects on a large push, retry with a newer Git client. On a 2 MiB test push, `git -c http.postBuffer=4194304 push origin HEAD` also worked. This is a per-command workaround, not a repository size limit.
+
+## Credentials and troubleshooting
+
+Setup adds a workspace-specific include to the user's global Git config. It enables HTTP path matching and resets earlier credential helpers for that prefix. The helper calls `POST /v1/git/access` on the current Drive9 HTTPS origin for each lookup. Git receives the username `drive9` and a temporary repository ticket. The helper ignores store and erase. Never paste credentials into remotes, task descriptions or logs.
+
+Use a trusted Git configuration. Do not append a credential store after the Drive9 helper or enable credential tracing. Rerun setup if the executable moves. Switching contexts changes which credential is presented at the next lookup. Refresh expired authorization for 401. For 403, check the active workspace and repository grant. If storage is unavailable, retain the remote and contact the operator before retrying.

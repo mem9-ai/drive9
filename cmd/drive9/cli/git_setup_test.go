@@ -1,0 +1,174 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestGitAccessExchange(t *testing.T) {
+	var origin string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req gitAccessRequest
+		if r.Method != "POST" || r.URL.RequestURI() != "/v1/git/access" || r.Header.Get("Authorization") != "Bearer synthetic-parent" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("unexpected access request")
+			w.WriteHeader(400)
+			return
+		}
+		prefix := origin + "/git/gabc/"
+		switch req {
+		case gitAccessRequest{Operation: "discover"}:
+			fmt.Fprintf(w, `{"space":"gabc","remote_prefix":%q}`, prefix)
+		case gitAccessRequest{Operation: "grant", Space: "gabc", Repo: "shop"}:
+			fmt.Fprintf(w, `{"token":"test-ticket","remote_url":%q,"actions":["read"],"expires_at":%q}`, prefix+"shop.git", time.Now().Add(time.Minute).UTC().Format(time.RFC3339))
+		default:
+			t.Error("unexpected access body")
+			w.WriteHeader(403)
+		}
+	}))
+	defer srv.Close()
+	origin = srv.URL
+	g, err := newGitAccess(ResolvedCredentials{Kind: CredentialOwner, APIKey: "synthetic-parent", Server: origin + "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.transport = srv.Client().Transport
+	d, err := g.discover()
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := "protocol=https\nhost=" + strings.TrimPrefix(origin, "https://") + "\npath=git/gabc/shop.git\nusername=drive9\n\n"
+	var buf bytes.Buffer
+	if err := g.fill(d.Prefix, strings.NewReader(input), &buf); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(buf.String(), "username=drive9\npassword=test-ticket\npassword_expiry_utc=") || strings.Contains(buf.String(), g.key) {
+		t.Fatal("invalid helper response")
+	}
+}
+
+func TestGitAccessRejectsUnboundRequests(t *testing.T) {
+	for _, server := range []string{"http://example.org", "https://u@example.org", "https://example.org/?q", "https://example.org/#", "https://example.org/path", "https://*.example.org"} {
+		if _, err := newGitAccess(ResolvedCredentials{Kind: CredentialOwner, APIKey: "fake", Server: server}); err == nil {
+			t.Errorf("accepted %s", server)
+		}
+	}
+	g := gitAccess{origin: "https://example.invalid", key: "fake", transport: gitUnexpectedRequest{t}}
+	prefix := g.origin + "/git/gabc/"
+	base := "protocol=https\nhost=example.invalid\npath=git/gabc/shop.git\n"
+	for _, in := range []string{strings.Replace(base, "https", "http", 1), strings.Replace(base, "invalid", "invalid:444", 1), strings.Replace(base, "gabc", "gxyz", 1), base + "host=example.invalid\n", base + "username=other\n", base + "url=https://elsewhere\n", base + strings.Repeat("x", 17000)} {
+		var out bytes.Buffer
+		if err := g.fill(prefix, strings.NewReader(in), &out); err == nil || out.Len() != 0 {
+			t.Error("accepted invalid input")
+		}
+	}
+	for _, repo := range []string{"", "Shop", "a/b", "%2f", "../other", "a..b", "x.git", "x.wiki", "x?", "x#", "x.", "a\nhost=bad"} {
+		if err := g.fill(prefix, strings.NewReader(strings.Replace(base, "shop", repo, 1)), &bytes.Buffer{}); err == nil {
+			t.Errorf("accepted %q", repo)
+		}
+	}
+	if err := g.fill("https://other.invalid/git/gabc/", strings.NewReader(base), &bytes.Buffer{}); err == nil {
+		t.Error("accepted wrong binding")
+	}
+}
+
+type gitUnexpectedRequest struct{ t *testing.T }
+
+func (g gitUnexpectedRequest) RoundTrip(*http.Request) (*http.Response, error) {
+	g.t.Fatal("unbound request reached network")
+	return nil, nil
+}
+
+func TestGitAccessRejectsUnsafeResponses(t *testing.T) {
+	for _, code := range []int{200, 307, 401, 403, 503} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/git/access" {
+					t.Error("followed redirect")
+				}
+				w.Header().Set("Location", "/unexpected")
+				w.WriteHeader(code)
+				fmt.Fprint(w, `{"space":"gabc","remote_prefix":"https://other.invalid/git/gabc/","token":"hidden-example","remote_url":"https://other.invalid/git/gabc/shop.git","actions":["read"],"expires_at":"2099-01-01T00:00:00Z"}`)
+			}))
+			defer srv.Close()
+			g := gitAccess{origin: srv.URL, key: "fake", transport: srv.Client().Transport}
+			_, err := g.discover()
+			if err == nil || strings.Contains(err.Error(), "hidden-example") {
+				t.Fatal("unsafe discovery")
+			}
+			_, err = g.grant(gitDiscovery{Space: "gabc", Prefix: g.origin + "/git/gabc/"}, "shop")
+			if err == nil || strings.Contains(err.Error(), "hidden-example") {
+				t.Fatal("unsafe grant")
+			}
+		})
+	}
+}
+
+func TestGitSetupScopedConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fixture")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("requires git")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	t.Setenv("GIT_ASKPASS", "false")
+	exe := filepath.Join(home, "agent's cli")
+	err := os.WriteFile(exe, []byte(`#!/bin/sh
+[ "$1 $2 $3 $4" = "git credential https://example.invalid/git/gabc/ get" ] || exit 1
+grep -qx 'path=git/gabc/shop.git' || exit 1
+printf 'username=drive9\npassword=fake\n\n'
+`), 0700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(input string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = home
+		cmd.Stdin = strings.NewReader(input)
+		data, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatal(err, string(data))
+		}
+		return string(data)
+	}
+	run("", "config", "--global", "credential.helper", "store")
+	d := gitDiscovery{Space: "gabc", Prefix: "https://example.invalid/git/gabc/"}
+	for i := 0; i < 2; i++ {
+		if err := installGitHelper(d, exe); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(run("", "config", "--global", "--get-all", "include.path"), "\n"); n != 1 {
+		t.Fatalf("got %d includes", n)
+	}
+	in := "url=" + d.Prefix + "shop.git\n\n"
+	data := run(in, "credential", "fill")
+	if !strings.Contains(data, "password=fake") {
+		t.Fatal("helper not called")
+	}
+	run(data, "credential", "approve")
+	if _, err := os.Stat(filepath.Join(home, ".git-credentials")); !os.IsNotExist(err) {
+		t.Fatal("inherited store received ticket")
+	}
+	for _, u := range []string{"https://example.invalid/git/gabc2/shop.git", "https://elsewhere.invalid/git/gabc/shop.git", "http://example.invalid/git/gabc/shop.git"} {
+		if got := run("", "config", "--get-urlmatch", "credential.helper", u); got != "store\n" {
+			t.Fatalf("changed unrelated helper %q", got)
+		}
+	}
+}
