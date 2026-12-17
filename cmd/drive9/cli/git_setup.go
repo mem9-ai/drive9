@@ -49,7 +49,7 @@ func gitSetup(args []string) error {
 	if *js {
 		return json.NewEncoder(os.Stdout).Encode(d)
 	}
-	fmt.Printf("Workspace Git ready: %s\nRemote prefix: %s\n\nWith an existing commit, replace shop with your repository name:\n  git remote add drive9 %sshop.git\n  git push drive9 HEAD\n\nIf you have no upstream, use origin instead and run git push -u origin HEAD.\n", d.Space, d.Prefix, d.Prefix)
+	fmt.Printf("Workspace Git ready: %s\nRemote prefix: %s\n\nWith an existing commit, replace shop with your repository name:\n  git remote add drive9 %sshop.git\n  git push drive9 HEAD\n\nUse origin instead only if that name is unused. To set upstream tracking, add -u to the push command.\n", d.Space, d.Prefix, d.Prefix)
 	return nil
 }
 
@@ -86,7 +86,12 @@ func installGitHelper(d gitDiscovery, exe string) error {
 	if err = exec.Command("git", "config", "--global", "--fixed-value", "--replace-all", "include.path", path, path).Run(); err != nil {
 		return errors.New("could not configure the workspace helper; check Git >= 2.30 and writable global Git config")
 	}
-	return moveGitIncludeLast(path)
+	if err := moveGitIncludeLast(path); err != nil {
+		return err
+	}
+	// Check workspace-wide overrides here. The helper checks the specific
+	// repository again before requesting credentials.
+	return checkGitHelperChain(d.Prefix, "", exe)
 }
 
 // --replace-all preserves the old position, even when another credential
@@ -164,10 +169,14 @@ func gitHelperCommand(exe, prefix string) string {
 // request, including helpers added by repository config after our reset.
 // Refuse to issue a ticket if we cannot prove our helper ends the chain.
 func checkGitHelperChain(prefix, repo, exe string) error {
-	invalid := errors.New("cannot isolate the Drive9 credential helper; check repository credential helpers and rerun drive9 git setup")
-	data, err := exec.Command("git", "config", "--includes", "--null", "--get-regexp", `^credential(\..*)?\.helper$`).Output()
+	invalid := errors.New("cannot isolate the Drive9 credential helper; check credential.helper and credential.useHttpPath in this checkout and rerun drive9 git setup")
+	data, err := exec.Command("git", "config", "--includes", "--null", "--get-regexp", `^credential(\..*)?\.(helper|usehttppath)$`).Output()
 	if err != nil {
 		return invalid
+	}
+	remote := prefix
+	if repo != "" {
+		remote += repo + ".git"
 	}
 	var scopes strings.Builder
 	key := "credential." + prefix + ".helper"
@@ -189,6 +198,15 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 		if !reset {
 			continue
 		}
+		// A later reset removes our helper. Disabling path matching
+		// prevents Git from sending the repository to the helper.
+		if strings.HasSuffix(k, ".usehttppath") {
+			switch strings.ToLower(v) {
+			case "true", "yes", "on", "1":
+				continue
+			}
+			k = strings.TrimSuffix(k, ".usehttppath") + ".helper"
+		}
 		if k == "credential.helper" {
 			return invalid
 		}
@@ -206,7 +224,7 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 			return invalid
 		}
 		if !hasScheme || u.Host == "" {
-			if partialGitScopeMatches(u, prefix+repo+".git") {
+			if partialGitScopeMatches(u, remote) {
 				return invalid
 			}
 			continue
@@ -222,7 +240,7 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 	}
 	// Let Git normalize default ports, usernames and path components. Query
 	// only later scopes so a more specific earlier entry cannot hide a store.
-	remote := strings.Replace(prefix, "https://", "https://drive9@", 1) + repo + ".git"
+	remote = strings.Replace(remote, "https://", "https://drive9@", 1)
 	match := exec.Command("git", "config", "--file", "-", "--no-includes", "--get-urlmatch", "credential.helper", remote)
 	match.Stdin = io.MultiReader(strings.NewReader("[credential]\nhelper = clear\n"), strings.NewReader(scopes.String()))
 	result, err := match.Output()

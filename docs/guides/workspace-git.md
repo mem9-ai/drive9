@@ -4,6 +4,8 @@ Use a Drive9 workspace as a private HTTPS Git remote. This requires a region wit
 
 ## Set up one workspace
 
+Unset `DRIVE9_VAULT_TOKEN` and `DRIVE9_API_KEY` to use context credentials. An exported vault token takes precedence and is unsupported for Git setup. An exported API key overrides the selected context credential.
+
 Select your workspace with `drive9 ctx use <context>`, then run this once per environment.
 
 ```sh
@@ -16,7 +18,7 @@ The following examples use `$prefix` for the returned `remote_prefix`. Replace `
 
 ## Push a branch
 
-Start with a commit on a named branch. If the project has no remote, set up tracking once.
+Start with a commit on a named branch. Check `git remote -v` first. If `origin` is unused and you want to set upstream tracking, run the following commands.
 
 ```sh
 git remote add origin "${prefix}shop.git"
@@ -24,7 +26,7 @@ git push -u origin HEAD
 git push
 ```
 
-If the project already tracks an upstream, leave it intact.
+To preserve an existing remote or upstream, choose an unused name such as `drive9` and omit `-u`.
 
 ```sh
 git remote add drive9 "${prefix}shop.git"
@@ -43,10 +45,10 @@ git -C handoff checkout --detach "$sha"
 test "$(git -C handoff rev-parse HEAD)" = "$sha"
 ```
 
-After a disconnect, compare `git ls-remote origin "refs/heads/$branch"` with `git rev-parse HEAD` before retrying. Never force-push to recover an ambiguous result. If Apple Git 2.39.3 disconnects on a large push, retry with a newer Git client. On a 2 MiB test push, `git -c http.postBuffer=4194304 push origin HEAD` also worked. This is a per-command workaround, not a repository size limit.
+After a disconnect, set `remote` to the destination you pushed to (for example, `remote=drive9`) and `branch` to the destination branch. Compare `git ls-remote "$remote" "refs/heads/$branch"` with `git rev-parse HEAD` before retrying. Never force-push to recover an ambiguous result. If Apple Git 2.39.3 disconnects on a large push, retry with a newer Git client. On a 2 MiB test push, `git -c http.postBuffer=4194304 push "$remote" HEAD` also worked. This is a per-command workaround, not a repository size limit.
 
 ## Credentials and troubleshooting
 
 Setup adds a workspace-specific include to the user's global Git config. It enables HTTP path matching and resets earlier credential helpers for that prefix. The helper calls `POST /v1/git/access` on the current Drive9 HTTPS origin for each lookup. Git receives the username `drive9` and a temporary repository ticket. The helper ignores store and erase. Never paste credentials into remotes, task descriptions or logs.
 
-Use a trusted Git configuration. The helper refuses to request a ticket when it detects a later conflicting helper. Check repository-local and command-line credential settings if that happens. Keep credential tracing off. Rerun setup if the executable moves. Switching contexts changes which credential is presented at the next lookup. Refresh expired authorization for 401. For 403, check the active workspace and repository grant. If storage is unavailable, retain the remote and contact the operator before retrying.
+Use a trusted Git configuration. The helper refuses to request a ticket when it detects a later conflicting helper. Check repository-local and command-line credential settings if that happens. A later empty helper can remove the installed helper, and `credential.useHttpPath=false` prevents Git from passing the repository path. Run setup in the affected checkout to check for workspace-wide overrides. Keep credential tracing off. Rerun setup if the executable moves. Without environment overrides, switching contexts changes which credential is presented at the next lookup. Refresh expired authorization for 401. For 403, check the active workspace and repository grant. If storage is unavailable, retain the remote and contact the operator before retrying.

@@ -62,6 +62,13 @@ func TestGitAccessExchange(t *testing.T) {
 	}
 }
 
+func TestGitAccessCanonicalHost(t *testing.T) {
+	g, err := newGitAccess(ResolvedCredentials{Kind: CredentialOwner, APIKey: "fake", Server: "https://EXAMPLE.invalid:8443/"})
+	if err != nil || g.origin != "https://example.invalid:8443" {
+		t.Errorf("unexpected normalized origin %q: %v", g.origin, err)
+	}
+}
+
 func TestGitAccessRejectsUnboundRequests(t *testing.T) {
 	for _, server := range []string{"http://example.org", "https://u@example.org", "https://example.org/?q", "https://example.org/#", "https://example.org/path", "https://*.example.org"} {
 		if _, err := newGitAccess(ResolvedCredentials{Kind: CredentialOwner, APIKey: "fake", Server: server}); err == nil {
@@ -129,6 +136,18 @@ func TestGitSetupScopedConfig(t *testing.T) {
 		t.Skip("requires git")
 	}
 	home := t.TempDir()
+	// Git can pass directory and config overrides to subprocesses, e.g. in hooks.
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "GIT_") {
+			t.Setenv(key, "")
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Chdir(home)
+	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(home))
 	t.Setenv("HOME", home)
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -172,14 +191,13 @@ printf 'username=drive9\npassword=fake\n\n'
 	}
 	run(data, "credential", "approve")
 	if _, err := os.Stat(filepath.Join(home, ".git-credentials")); !os.IsNotExist(err) {
-		t.Fatal("inherited store received ticket")
+		t.Error("inherited store received ticket")
 	}
 	for _, u := range []string{"https://example.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa2/shop.git", "https://elsewhere.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/shop.git", "http://example.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/shop.git"} {
 		if got := run("", "config", "--get-urlmatch", "credential.helper", u); got != "store\n" {
-			t.Fatalf("changed unrelated helper %q", got)
+			t.Errorf("changed unrelated helper %q", got)
 		}
 	}
-	t.Chdir(home)
 	run("", "init", "-q")
 	if err := checkGitHelperChain(d.Prefix, "shop", exe); err != nil {
 		t.Fatal(err)
@@ -280,6 +298,23 @@ printf 'username=drive9\npassword=fake\n\n'
 	run(data, "credential", "approve")
 	if _, err = os.Stat(filepath.Join(home, ".git-credentials")); !os.IsNotExist(err) {
 		t.Error("later store received ticket after setup")
+	}
+	for _, tc := range []struct {
+		key, value string
+		conflict   bool
+	}{
+		{"credential.helper", "", true},
+		{"credential.useHttpPath", "false", true},
+		{"credential." + d.Prefix + ".useHttpPath", "off", true},
+		{"credential.useHttpPath", "true", false},
+		{"credential.https://elsewhere.invalid.useHttpPath", "false", false},
+		{"credential." + other.Prefix + ".helper", "", false},
+	} {
+		run("", "config", "--local", tc.key, tc.value)
+		if err := installGitHelper(d, exe); (err != nil) != tc.conflict {
+			t.Errorf("install with %s=%q: %v, want conflict=%v", tc.key, tc.value, err, tc.conflict)
+		}
+		run("", "config", "--local", "--unset", tc.key)
 	}
 	run("", "config", "--local", "credential.helper", "store")
 	if err := checkGitHelperChain(d.Prefix, "shop", exe); err == nil {

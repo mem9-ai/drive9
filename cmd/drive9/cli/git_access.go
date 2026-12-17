@@ -35,7 +35,7 @@ type gitGrant struct {
 
 var gitSpaceName = regexp.MustCompile(`^g([a-z2-7]{26}|a[a-z2-7]{13})$`)
 var gitRepoName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
-var gitHost = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]*(:[0-9]{1,5})?$`)
+var gitHost = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$`)
 
 type gitAccess struct {
 	origin    string
@@ -51,7 +51,7 @@ func newGitAccess(r ResolvedCredentials) (gitAccess, error) {
 	if err != nil || u.Scheme != "https" || !gitHost.MatchString(u.Host) || strings.TrimSuffix(r.Server, "/") != "https://"+u.Host {
 		return gitAccess{}, errors.New("select a Drive9 workspace with an HTTPS server origin")
 	}
-	return gitAccess{origin: "https://" + u.Host, key: r.APIKey}, nil
+	return gitAccess{origin: "https://" + strings.ToLower(u.Host), key: r.APIKey}, nil
 }
 
 // Only send the parent credential to the resolved Drive9 origin. Never follow
