@@ -1395,6 +1395,32 @@ func (m *InodeToPath) UpdateMode(ino uint64, mode uint32) {
 	m.SetModeState(ino, mode, true)
 }
 
+// ClearMode marks an inode's cached permission bits as non-authoritative
+// (preserving file-type bits) so subsequent lookups/opens re-read the remote mode.
+func (m *InodeToPath) ClearMode(ino uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if entry, ok := m.byInode[ino]; ok {
+		entry.Mode &= syscall.S_IFMT
+		entry.HasMode = false
+		m.bumpMetaLocked(entry)
+	}
+}
+
+// WasModeClearedSince reports whether ino's cached mode was invalidated and
+// cleared after seq (for example when a fast async chmod 403 reverted local
+// state before FS.SetAttr finished settling its reply).
+func (m *InodeToPath) WasModeClearedSince(ino uint64, seq uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if entry, ok := m.byInode[ino]; ok {
+		return entry.invalidatedSeq > seq && !entry.HasMode
+	}
+	return false
+}
+
 // UpdateRdev updates the device number of the entry identified by ino.
 func (m *InodeToPath) UpdateRdev(ino uint64, rdev uint32) {
 	m.mu.Lock()

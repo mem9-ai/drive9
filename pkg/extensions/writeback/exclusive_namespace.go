@@ -672,12 +672,12 @@ func (w *Writeback) tryExclusiveCoalescedRename(op *fs.Op) (fs.Result, error, bo
 	dstIsUnlandedNew := dstHasMeta && dstMeta != nil && dstMeta.Kind == staging.PendingNew && !w.everLanded(newPath)
 	if dstIsUnlandedNew || (!dstHasMeta && w.isExclusiveRenameTargetAbsent(newPath)) {
 		w.uploader.CancelQueued(newPath)
-		w.asyncNS.CancelQueuedChmods(newPath, false)
 		if !w.wbCache.RenamePending(oldPath, newPath) {
 			unlock()
 			releaseGates()
 			return fs.Result{}, nil, false
 		}
+		w.asyncNS.CancelQueuedChmods(newPath, false)
 		w.asyncNS.ClearTombstone(newPath)
 		unlock()
 		releaseGates()
@@ -694,12 +694,12 @@ func (w *Writeback) tryExclusiveCoalescedRename(op *fs.Op) (fs.Result, error, bo
 			srcMode = oldMeta.Mode & 0o7777
 		}
 		w.uploader.CancelQueued(newPath)
-		w.asyncNS.CancelQueuedChmods(newPath, false)
 		if !w.wbCache.RenamePendingAsOverwrite(oldPath, newPath, baseRev, srcMode) {
 			unlock()
 			releaseGates()
 			return fs.Result{}, nil, false
 		}
+		w.asyncNS.CancelQueuedChmods(newPath, false)
 		w.asyncNS.ClearTombstone(newPath)
 		unlock()
 		releaseGates()
@@ -769,7 +769,7 @@ func (w *Writeback) resolveLocalChmodTarget(op *fs.Op) (isDir bool, size, rev in
 		return true, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, true
 	}
 
-	if op.KnownAttr != nil && op.KnownAttr.Nlink > 1 {
+	if op.KnownAttr != nil && !op.KnownAttr.IsDir() && op.KnownAttr.Nlink > 1 {
 		return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
 	}
 
@@ -910,7 +910,14 @@ func (w *Writeback) tryAsyncChmod(op *fs.Op) (fs.Result, error, bool) {
 			entry.HasMode = true
 			entry.Mtime = mtime
 			entry.LocalMutation = true
-			w.namespace.Upsert(parent, entry)
+			if !w.chmodForbidden.Load() {
+				w.namespace.Upsert(parent, entry)
+				// Guard against a fast 403 callback that invalidated parent
+				// concurrently with Upsert above.
+				if w.chmodForbidden.Load() {
+					w.namespace.Invalidate(parent)
+				}
+			}
 		}
 	}
 
@@ -928,4 +935,29 @@ func (w *Writeback) tryAsyncChmod(op *fs.Op) (fs.Result, error, bool) {
 		Nlink:      nlink,
 		ResourceID: resourceID,
 	}}, nil, true
+}
+
+func (w *Writeback) onAsyncChmodForbidden(path string, stillCurrent bool) {
+	w.chmodForbidden.Store(true)
+	if !stillCurrent || path == "" {
+		return
+	}
+	// Do not disturb a path that has since acquired a live writer or newer
+	// staged local state.
+	if w.hasLiveHandleAtPath(path) || w.hasPendingLocalState(path) {
+		return
+	}
+	if w.namespace != nil {
+		parent, _ := splitParentBaseLocal(path)
+		if parent != "" {
+			w.namespace.Invalidate(parent)
+		}
+	}
+	if w.opts.Events != nil {
+		w.opts.Events.Emit(fs.Event{
+			Kind:      fs.EventInvalidated,
+			Path:      path,
+			ClearMode: true,
+		})
+	}
 }

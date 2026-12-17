@@ -19,7 +19,17 @@ import (
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/dircache"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 )
+
+func waitSignal(t *testing.T, ch <-chan struct{}, desc string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
 
 func warmDirCache(t *testing.T, ctx context.Context, ch *fs.Chain, dc *dircache.DirCache, dir string) {
 	t.Helper()
@@ -56,10 +66,14 @@ func TestAsyncChmodQueueParallelParentChildAndCoalescing(t *testing.T) {
 		twoOnce        sync.Once
 		holdMkdirHit   = make(chan struct{})
 		holdMkdirGate  = make(chan struct{})
+		holdMkdirOnce  sync.Once
 		holdChmodHit   = make(chan struct{})
 		holdChmodGate  = make(chan struct{})
+		holdChmodOnce  sync.Once
 		coalescedCalls atomic.Int32
 	)
+	unlockMkdir := func() { holdMkdirOnce.Do(func() { close(holdMkdirGate) }) }
+	unlockChmod := func() { holdChmodOnce.Do(func() { close(holdChmodGate) }) }
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
 		switch {
@@ -115,11 +129,14 @@ func TestAsyncChmodQueueParallelParentChildAndCoalescing(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		}
 	}))
-	defer ts.Close()
+	t.Cleanup(ts.Close)
 
 	cl := client.New(ts.URL, "")
 	q := newAsyncNamespaceQueue(cl, "/", 4, nil)
-	defer q.Stop()
+	t.Cleanup(q.Stop)
+	// Release gates before stopping queue/server (LIFO cleanup order).
+	t.Cleanup(unlockMkdir)
+	t.Cleanup(unlockChmod)
 
 	// 1. Bottom-up parent/child directory chmods run concurrently and use trailing slashes.
 	for _, tc := range []struct {
@@ -156,7 +173,7 @@ func TestAsyncChmodQueueParallelParentChildAndCoalescing(t *testing.T) {
 	if err := q.EnqueueChmod("/coal", false, 0o600); err != nil {
 		t.Fatalf("EnqueueChmod(/coal 0600): %v", err)
 	}
-	<-holdChmodHit
+	waitSignal(t, holdChmodHit, "/coal chmod hit")
 	if err := q.EnqueueChmod("/coal", false, 0o700); err != nil {
 		t.Fatalf("EnqueueChmod(/coal 0700): %v", err)
 	}
@@ -166,7 +183,7 @@ func TestAsyncChmodQueueParallelParentChildAndCoalescing(t *testing.T) {
 	if got, ok := q.PendingChmod("/coal"); !ok || got != 0o4755 {
 		t.Errorf("PendingChmod(/coal) = (%o, %v), want (4755, true)", got, ok)
 	}
-	close(holdChmodGate)
+	unlockChmod()
 	if err := q.WaitIdle(context.Background()); err != nil {
 		t.Fatalf("WaitIdle(/coal): %v", err)
 	}
@@ -183,7 +200,7 @@ func TestAsyncChmodQueueParallelParentChildAndCoalescing(t *testing.T) {
 	if err := q.EnqueueMkdir("/hold", 0o755); err != nil {
 		t.Fatalf("EnqueueMkdir(/hold): %v", err)
 	}
-	<-holdMkdirHit
+	waitSignal(t, holdMkdirHit, "/hold mkdir hit")
 	if err := q.EnqueueMkdir("/hold/sub", 0o755); err != nil {
 		t.Fatalf("EnqueueMkdir(/hold/sub): %v", err)
 	}
@@ -193,7 +210,7 @@ func TestAsyncChmodQueueParallelParentChildAndCoalescing(t *testing.T) {
 	if mode, ok := q.IsPendingDir("/hold/sub"); !ok || mode != 0o700 {
 		t.Errorf("IsPendingDir(/hold/sub) = (%o, %v), want (0700, true)", mode, ok)
 	}
-	close(holdMkdirGate)
+	unlockMkdir()
 	if err := q.WaitIdle(context.Background()); err != nil {
 		t.Fatalf("WaitIdle(/hold): %v", err)
 	}
@@ -224,7 +241,6 @@ func TestAsyncChmodDefaultWritebackImmediateVisibilityAndZeroHeads(t *testing.T)
 		chmodReached = make(chan struct{}, 4)
 	)
 	unlockGate := func() { closeGate.Do(func() { close(chmodGate) }) }
-	defer unlockGate()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodHead:
@@ -240,7 +256,7 @@ func TestAsyncChmodDefaultWritebackImmediateVisibilityAndZeroHeads(t *testing.T)
 		}
 		b.ServeHTTP(w, r)
 	}))
-	defer ts.Close()
+	t.Cleanup(ts.Close)
 
 	cl := client.New(ts.URL, "")
 	dc := dircache.New(30 * time.Second)
@@ -261,7 +277,9 @@ func TestAsyncChmodDefaultWritebackImmediateVisibilityAndZeroHeads(t *testing.T)
 	if err != nil {
 		t.Fatalf("writeback.New: %v", err)
 	}
-	defer func() { _ = wb.Stop(context.Background()) }()
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	// Register gate release after queue/server cleanup so LIFO releases it first.
+	t.Cleanup(unlockGate)
 	wb.SetNamespaceCache(dc)
 
 	ch, err := fs.NewChain(wb, coreExt)
@@ -451,7 +469,6 @@ func TestAsyncChmodOrderingWithMutationsAndFsync(t *testing.T) {
 		gate := make(chan struct{})
 		var gateOnce sync.Once
 		unlock := func() { gateOnce.Do(func() { close(gate) }) }
-		t.Cleanup(unlock)
 		hit := make(chan struct{}, 8)
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
@@ -502,6 +519,7 @@ func TestAsyncChmodOrderingWithMutationsAndFsync(t *testing.T) {
 			t.Fatalf("writeback.New: %v", err)
 		}
 		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+		t.Cleanup(unlock)
 		wb.SetNamespaceCache(dc)
 
 		ch, err := fs.NewChain(wb, coreExt)
@@ -520,7 +538,7 @@ func TestAsyncChmodOrderingWithMutationsAndFsync(t *testing.T) {
 		if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/dir/a.txt", HasMode: true, Mode: 0o755, Size: -1}); err != nil {
 			t.Fatalf("chmod: %v", err)
 		}
-		<-hit
+		waitSignal(t, hit, "chmod /dir/a.txt hit")
 		done := make(chan error, 1)
 		go func() {
 			_, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: "/dir/a.txt", Path2: "/dir/b.txt"})
@@ -549,7 +567,7 @@ func TestAsyncChmodOrderingWithMutationsAndFsync(t *testing.T) {
 		if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/dir/a.txt", HasMode: true, Mode: 0o755, Size: -1}); err != nil {
 			t.Fatalf("chmod child: %v", err)
 		}
-		<-hit
+		waitSignal(t, hit, "chmod child hit")
 		done := make(chan error, 1)
 		go func() {
 			_, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: "/dir", Path2: "/dir2"})
@@ -579,7 +597,7 @@ func TestAsyncChmodOrderingWithMutationsAndFsync(t *testing.T) {
 		if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/dir", HasMode: true, Mode: 0o700, Size: -1}); err != nil {
 			t.Fatalf("chmod /dir: %v", err)
 		}
-		<-hit
+		waitSignal(t, hit, "chmod /dir hit")
 		// Child rename and WaitBeforeUpload must NOT wait on ancestor dir chmod.
 		renameDone := make(chan error, 1)
 		go func() {
@@ -594,7 +612,9 @@ func TestAsyncChmodOrderingWithMutationsAndFsync(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("child rename blocked on unrelated ancestor dir chmod")
 		}
-		if err := wb.beforeAsyncUpload(ctx, "/dir/new.txt"); err != nil {
+		upCtx, upCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer upCancel()
+		if err := wb.beforeAsyncUpload(upCtx, "/dir/new.txt"); err != nil {
 			t.Fatalf("beforeAsyncUpload on child blocked/errored: %v", err)
 		}
 	})
@@ -607,7 +627,7 @@ func TestAsyncChmodOrderingWithMutationsAndFsync(t *testing.T) {
 				if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/dir/a.txt", HasMode: true, Mode: 0o755, Size: -1}); err != nil {
 					t.Fatalf("chmod: %v", err)
 				}
-				<-hit
+				waitSignal(t, hit, opName+" chmod hit")
 				done := make(chan error, 1)
 				go func() {
 					var err error
@@ -931,6 +951,17 @@ func TestAsyncChmodSyncFallbacks(t *testing.T) {
 		t.Errorf("hardlink chmod (Nlink > 1) must not be handled asynchronously")
 	}
 
+	// Directory with production KnownAttr.Nlink == 2 MUST still take async fast path.
+	if res, err, handled := wb.tryAsyncChmod(&fs.Op{
+		Kind: fs.OpSetAttr, Path: "/dir", HasMode: true, Mode: 0o700, Size: -1,
+		KnownAttr: &fs.Attr{Kind: fs.KindDir, Mode: 0o755, Nlink: 2},
+	}); !handled || err != nil || res.Attr == nil || res.Attr.Mode != 0o700 {
+		t.Errorf("directory chmod with Nlink=2 = (handled=%v err=%v attr=%+v), want async handled/nil/0700", handled, err, res.Attr)
+	}
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain after dir Nlink=2 chmod: %v", err)
+	}
+
 	// Published-layer guarded op (LocalSetAttr != nil) -> sync.
 	var outcome fs.LocalSetAttrOutcome
 	if _, _, handled := wb.tryAsyncChmod(&fs.Op{
@@ -938,5 +969,342 @@ func TestAsyncChmodSyncFallbacks(t *testing.T) {
 		LocalSetAttr: &outcome,
 	}); handled {
 		t.Errorf("guarded LocalSetAttr chmod must not be handled asynchronously")
+	}
+}
+
+func TestAsyncChmodPreservesStructuralFailure(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Query().Has("mkdir"):
+			http.Error(w, "forbidden", http.StatusForbidden)
+		case r.Method == http.MethodPost && r.URL.Query().Has("chmod"):
+			http.Error(w, "not found", http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	q := newAsyncNamespaceQueue(cl, "/", 2, nil)
+	t.Cleanup(q.Stop)
+
+	ctx := context.Background()
+	if err := q.EnqueueMkdir("/bad-dir", 0o755); err != nil {
+		t.Fatalf("EnqueueMkdir: %v", err)
+	}
+	if err := q.WaitIdle(ctx); err == nil {
+		t.Fatal("expected Mkdir failure to be recorded")
+	}
+
+	// Subsequent chmod on the failed directory gets 404 (dropped cleanly), but
+	// must NEVER erase the recorded Mkdir structural failure.
+	if err := q.EnqueueChmod("/bad-dir", true, 0o700); err != nil {
+		t.Fatalf("EnqueueChmod: %v", err)
+	}
+	if err := q.WaitIdle(ctx); err == nil {
+		t.Fatal("EnqueueChmod + 404 drop erased earlier Mkdir failure; Drain would falsely succeed")
+	} else if !strings.Contains(err.Error(), "async mkdir") {
+		t.Fatalf("preserved error = %v, want original async mkdir failure", err)
+	}
+}
+
+func TestAsyncChmodSyncRecoveryClearsPriorChmodFailure(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/recover.txt", []byte("data"))
+	b.SetNodeMode("/recover.txt", 0o644)
+
+	var failChmod atomic.Bool
+	failChmod.Store(true)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") && failChmod.Load() {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	dc := dircache.New(30 * time.Second)
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/"})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	coreExt.Attach(dc)
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		Client:              cl,
+		RemoteRoot:          "/",
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	wb.SetNamespaceCache(dc)
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+	warmDirCache(t, ctx, ch, dc, "/")
+
+	// Trigger a permanent async chmod failure.
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/recover.txt", HasMode: true, Mode: 0o755, Size: -1}); err != nil {
+		t.Fatalf("initial async chmod: %v", err)
+	}
+	if err := wb.Drain(ctx); err == nil {
+		t.Fatal("expected Drain to report persistent 500 chmod error")
+	}
+
+	// Recover server and issue a synchronous fallback chmod (forced by clearing DirCache).
+	failChmod.Store(false)
+	dc.InvalidateAll()
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/recover.txt", HasMode: true, Mode: 0o750, Size: -1}); err != nil {
+		t.Fatalf("synchronous recovery chmod blocked by stale async error: %v", err)
+	}
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain after successful sync chmod recovery should clear stale chmod error, got: %v", err)
+	}
+	if n, ok := b.Node("/recover.txt"); !ok || n.Mode&0o777 != 0o750 {
+		t.Fatalf("remote mode = %o (ok=%v), want 0750", n.Mode, ok)
+	}
+}
+
+func TestAsyncChmodAbandonCancelsInFlightRequestPromptly(t *testing.T) {
+	started := make(chan struct{}, 1)
+	handlerGate := make(chan struct{})
+	var gateOnce sync.Once
+	unlockHandler := func() { gateOnce.Do(func() { close(handlerGate) }) }
+	var reqCount atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			reqCount.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-handlerGate:
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	q := newAsyncNamespaceQueue(cl, "/", 2, nil)
+	t.Cleanup(q.Stop)
+	// Release the stalled server handler before ts.Close runs (LIFO cleanup).
+	t.Cleanup(unlockHandler)
+
+	if err := q.EnqueueChmod("/stuck", false, 0o755); err != nil {
+		t.Fatalf("EnqueueChmod: %v", err)
+	}
+	waitSignal(t, started, "in-flight chmod start")
+
+	// Abandon must cancel the client request and return immediately even while
+	// the server handler is still stalled (before unlockHandler runs).
+	start := time.Now()
+	q.Abandon()
+	if dur := time.Since(start); dur > 2*time.Second {
+		t.Fatalf("Abandon blocked %v waiting on canceled HTTP chmod, want prompt return", dur)
+	}
+	if got := reqCount.Load(); got != 1 {
+		t.Errorf("chmod HTTP attempts across Abandon = %d, want 1 (no post-abandon retry)", got)
+	}
+}
+
+func TestAsyncChmodInteractiveFsyncWaitsForQueuedChmod(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/int.txt", []byte("hello"))
+	b.SetNodeMode("/int.txt", 0o644)
+
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	unlock := func() { gateOnce.Do(func() { close(gate) }) }
+	hit := make(chan struct{}, 2)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			hit <- struct{}{}
+			<-gate
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	dc := dircache.New(30 * time.Second)
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/"})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	coreExt.Attach(dc)
+	st, err := staging.NewStaging(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStaging: %v", err)
+	}
+	t.Cleanup(st.Close)
+
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		SyncMode:            "interactive",
+		Client:              cl,
+		RemoteRoot:          "/",
+		Staging:             st,
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		UploadConcurrency:   2,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	t.Cleanup(unlock)
+	wb.SetNamespaceCache(dc)
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+	warmDirCache(t, ctx, ch, dc, "/")
+
+	openRes, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/int.txt", Flags: uint32(syscall.O_RDONLY)})
+	if err != nil {
+		t.Fatalf("open O_RDONLY: %v", err)
+	}
+	t.Cleanup(func() { _ = openRes.Handle.Release(context.Background()) })
+
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/int.txt", HasMode: true, Mode: 0o755, Size: -1}); err != nil {
+		t.Fatalf("async chmod: %v", err)
+	}
+	waitSignal(t, hit, "interactive chmod hit")
+
+	syncDone := make(chan error, 1)
+	go func() {
+		syncDone <- openRes.Handle.Sync(ctx)
+	}()
+	select {
+	case err := <-syncDone:
+		t.Fatalf("interactive fsync returned before queued chmod finished (err=%v)", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case err := <-syncDone:
+		if err != nil {
+			t.Fatalf("interactive fsync: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("interactive fsync did not return after chmod completed")
+	}
+	if n, ok := b.Node("/int.txt"); !ok || n.Mode&0o777 != 0o755 {
+		t.Fatalf("remote mode after interactive fsync = %o (ok=%v), want 0755", n.Mode, ok)
+	}
+}
+
+func TestAsyncChmodUnlinkSecondWaitErrorRollsBackWriter(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.SeedDir("/rdir", 0o755)
+	b.Seed("/rdir/keep.txt", []byte("base"))
+
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	unlock := func() { gateOnce.Do(func() { close(gate) }) }
+	hit := make(chan struct{}, 2)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			hit <- struct{}{}
+			<-gate
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	dc := dircache.New(30 * time.Second)
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/"})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	coreExt.Attach(dc)
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		Client:              cl,
+		RemoteRoot:          "/",
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		UploadConcurrency:   2,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	t.Cleanup(unlock)
+	wb.SetNamespaceCache(dc)
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+	warmDirCache(t, ctx, ch, dc, "/")
+	warmDirCache(t, ctx, ch, dc, "/rdir")
+
+	// Open a dirty writer under /rdir.
+	wRes, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/rdir/writer.txt",
+		Flags: uint32(syscall.O_CREAT | syscall.O_WRONLY),
+		Mode:  0o644,
+	})
+	if err != nil {
+		t.Fatalf("create writer: %v", err)
+	}
+	if err := wRes.Handle.Write(ctx, 0, []byte("precious-data")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	// Queue a blocked chmod on /rdir/keep.txt so rmdir /rdir waits in WaitPathIgnoringChmodFailures.
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/rdir/keep.txt", HasMode: true, Mode: 0o700, Size: -1}); err != nil {
+		t.Fatalf("chmod keep.txt: %v", err)
+	}
+	waitSignal(t, hit, "keep.txt chmod hit")
+
+	// Issue rmdir /rdir with a short deadline so WaitPathIgnoringChmodFailures errors out.
+	rmCtx, rmCancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer rmCancel()
+	if _, err := ch.Dispatch(rmCtx, &fs.Op{Kind: fs.OpRmdir, Path: "/rdir"}); err == nil {
+		t.Fatal("expected rmdir with canceled context to fail")
+	}
+
+	// Writer must NOT remain permanently unlinked; its buffered writes must still publish!
+	bh := writebackHandleOf(wRes.Handle)
+	bh.mu.Lock()
+	stillUnlinked := bh.unlinked
+	bh.mu.Unlock()
+	if stillUnlinked {
+		t.Fatal("writer remained marked unlinked=true after rmdir wait failed")
+	}
+	unlock()
+	if err := wRes.Handle.Flush(ctx); err != nil {
+		t.Fatalf("writer Flush after failed rmdir: %v", err)
+	}
+	if err := wRes.Handle.Release(ctx); err != nil {
+		t.Fatalf("writer Release: %v", err)
+	}
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if n, ok := b.Node("/rdir/writer.txt"); !ok || string(n.Data) != "precious-data" {
+		t.Fatalf("writer data lost after failed rmdir: ok=%v data=%q", ok, string(n.Data))
 	}
 }

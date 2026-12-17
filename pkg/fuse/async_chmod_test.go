@@ -105,12 +105,24 @@ func TestFuseDefaultWritebackAsyncChmodZeroHeadsAndSurvivesDirCacheExpiry(t *tes
 		mu          sync.Mutex
 		chmodPaths  []string
 		chmodGate   = make(chan struct{})
+		chmodOnce   sync.Once
 		chmodHit    = make(chan struct{}, 4)
 		gateBlocked atomic.Bool
 	)
 	gateBlocked.Store(true)
+	unlockChmod := func() {
+		gateBlocked.Store(false)
+		chmodOnce.Do(func() { close(chmodGate) })
+	}
 
 	rt, counts := newDefaultWritebackChmodRuntime(t, b, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodHead {
+			p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+			if n, ok := b.Node(p); ok && n.IsDir {
+				// Mirror production server: directories always report Nlink=2.
+				w.Header().Set("X-Dat9-Nlink", "2")
+			}
+		}
 		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
 			p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
 			mu.Lock()
@@ -123,16 +135,21 @@ func TestFuseDefaultWritebackAsyncChmodZeroHeadsAndSurvivesDirCacheExpiry(t *tes
 		}
 		return false
 	})
+	// Register after runtime cleanup so LIFO releases the HTTP gate before rt.stop/ts.Close.
+	t.Cleanup(unlockChmod)
 	f := rt.fs
 	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
 
-	// Warm kernel inodes for /pkg, /pkg/bin, /pkg/bin/tool.
+	// Warm kernel inodes for /pkg, /pkg/bin (with production Nlink=2), /pkg/bin/tool.
 	var pkgOut, binOut, toolOut gofuse.EntryOut
 	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "pkg", &pkgOut); st != gofuse.OK {
 		t.Fatalf("Lookup(/pkg) = %v", st)
 	}
 	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: pkgOut.NodeId, Caller: caller}, "bin", &binOut); st != gofuse.OK {
 		t.Fatalf("Lookup(/pkg/bin) = %v", st)
+	}
+	if binEntry, ok := f.inodes.GetEntry(binOut.NodeId); !ok || binEntry.Nlink != 2 {
+		t.Fatalf("expected /pkg/bin inode to carry production Nlink=2, got ok=%v entry=%+v", ok, binEntry)
 	}
 	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: binOut.NodeId, Caller: caller}, "tool", &toolOut); st != gofuse.OK {
 		t.Fatalf("Lookup(/pkg/bin/tool) = %v", st)
@@ -198,8 +215,7 @@ func TestFuseDefaultWritebackAsyncChmodZeroHeadsAndSurvivesDirCacheExpiry(t *tes
 	}
 
 	// Release gate and drain; confirm remote modes, trailing slash for dir, and 0 total HEADs.
-	gateBlocked.Store(false)
-	close(chmodGate)
+	unlockChmod()
 	if resp := f.Drain(context.Background()); !resp.OK {
 		t.Fatalf("f.Drain: %+v", resp)
 	}
@@ -233,10 +249,12 @@ func TestFuseExclusiveWritebackAsyncMkdirAndChmodCoalesce(t *testing.T) {
 	mkdirHit := make(chan struct{})
 	mkdirGate := make(chan struct{})
 	var (
-		mkdirOnce  sync.Once
-		mu         sync.Mutex
-		chmodPaths []string
+		mkdirOnce     sync.Once
+		mkdirGateOnce sync.Once
+		mu            sync.Mutex
+		chmodPaths    []string
 	)
+	unlockMkdir := func() { mkdirGateOnce.Do(func() { close(mkdirGate) }) }
 	rt, counts := newExclusiveAsyncNSTestRuntime(t, b, 0, 50*time.Millisecond, func(w http.ResponseWriter, r *http.Request) bool {
 		p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
 		if r.Method == http.MethodPost && r.URL.Query().Has("mkdir") && p == "/tree" {
@@ -250,6 +268,8 @@ func TestFuseExclusiveWritebackAsyncMkdirAndChmodCoalesce(t *testing.T) {
 		}
 		return false
 	})
+	// Register after runtime cleanup so LIFO releases mkdirGate before rt.stop/ts.Close.
+	t.Cleanup(unlockMkdir)
 	f := rt.fs
 	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
 
@@ -266,7 +286,11 @@ func TestFuseExclusiveWritebackAsyncMkdirAndChmodCoalesce(t *testing.T) {
 	}, "tree", &treeOut); st != gofuse.OK {
 		t.Fatalf("Mkdir(/tree) = %v", st)
 	}
-	<-mkdirHit
+	select {
+	case <-mkdirHit:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for /tree mkdir to reach server")
+	}
 
 	// /tree/sub stays queued behind /tree; chmod 0700 folds directly into the queued Mkdir.
 	if st := f.Mkdir(nil, &gofuse.MkdirIn{
@@ -289,7 +313,7 @@ func TestFuseExclusiveWritebackAsyncMkdirAndChmodCoalesce(t *testing.T) {
 		t.Fatalf("SetAttr reply mode = %o, want 0700", attrOut.Mode)
 	}
 
-	close(mkdirGate)
+	unlockMkdir()
 	if resp := f.Drain(context.Background()); !resp.OK {
 		t.Fatalf("drain 1: %+v", resp)
 	}
@@ -378,5 +402,66 @@ func TestFusePublishedResourceInodeSkipsKnownAttrShortcut(t *testing.T) {
 	}
 	if seenKnownAttr != nil {
 		t.Fatalf("published resource inode must not populate op.KnownAttr, got %+v", seenKnownAttr)
+	}
+}
+
+func TestFuseAsyncChmodForbiddenRevertsOptimisticLocalMode(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/a.txt", []byte("hello"))
+	b.SetNodeMode("/a.txt", 0o644)
+	b.Seed("/b.txt", []byte("world"))
+	b.SetNodeMode("/b.txt", 0o644)
+
+	rt, _ := newDefaultWritebackChmodRuntime(t, b, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			http.Error(w, `{"error":"chmod is owner-only"}`, http.StatusForbidden)
+			return true
+		}
+		return false
+	})
+	f := rt.fs
+	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+
+	var aOut, bOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "a.txt", &aOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/a.txt) = %v", st)
+	}
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "b.txt", &bOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/b.txt) = %v", st)
+	}
+
+	// First chmod runs async and gets HTTP 403; Drain succeeds, but optimistic
+	// mode must be invalidated so stat/GetAttr reads the true remote 0644 mode.
+	var attrOut gofuse.AttrOut
+	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: aOut.NodeId, Caller: caller},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o755,
+		},
+	}, &attrOut); st != gofuse.OK {
+		t.Fatalf("first SetAttr(/a.txt) = %v", st)
+	}
+	if resp := f.Drain(context.Background()); !resp.OK {
+		t.Fatalf("Drain after 403 chmod should succeed, got %+v", resp)
+	}
+
+	var gaOut gofuse.AttrOut
+	if st := f.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: aOut.NodeId, Caller: caller}}, &gaOut); st != gofuse.OK {
+		t.Fatalf("GetAttr(/a.txt) after 403 revert = %v", st)
+	}
+	if gaOut.Mode&0o777 != 0o644 {
+		t.Fatalf("GetAttr(/a.txt) mode after 403 = %o, want reverted remote mode 0644", gaOut.Mode&0o777)
+	}
+
+	// Subsequent chmod falls back synchronously and fails immediately without mutating local mode.
+	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: bOut.NodeId, Caller: caller},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o755,
+		},
+	}, &attrOut); st == gofuse.OK {
+		t.Fatalf("second SetAttr(/b.txt) after chmodForbidden succeeded, want synchronous denial")
 	}
 }

@@ -74,6 +74,10 @@ type Event struct {
 	// EventInvalidated sweep because the caller immediately upserts the moved
 	// entry into that parent.
 	PreserveParentListing bool
+	// ClearMode asks EventInvalidated subscribers to discard cached permission
+	// bits (for example when an optimistic async chmod is rejected with 403),
+	// so the next lookup/stat re-fetches the authoritative remote mode.
+	ClearMode bool
 }
 
 // EventBus delivers typed events between plugins and the kernel facade.

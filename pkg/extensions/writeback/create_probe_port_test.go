@@ -1907,8 +1907,9 @@ func TestReadOnlyOpenDoesNotShadowWriterOrSwallowChmod(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// While resR (O_RDONLY) is still open, a path chmod must hit the remote /
-	// cache track rather than deferring onto the clean reader handle.
+	// While resR (O_RDONLY) is still open, a path chmod must queue/apply via
+	// the remote writeback track rather than deferring onto the clean reader
+	// handle (so Drain lands it even before the reader closes).
 	if _, err := chain.Dispatch(ctx, &fs.Op{
 		Kind:    fs.OpSetAttr,
 		Path:    "/nodefs/mode.txt",
@@ -1917,6 +1918,16 @@ func TestReadOnlyOpenDoesNotShadowWriterOrSwallowChmod(t *testing.T) {
 		Size:    -1,
 	}); err != nil {
 		t.Fatalf("chmod with open reader: %v", err)
+	}
+	reader := writebackHandleOf(resR.Handle)
+	reader.mu.Lock()
+	readerHasPendingMode := reader.hasPendingMode
+	reader.mu.Unlock()
+	if readerHasPendingMode {
+		t.Fatal("O_RDONLY handle unexpectedly absorbed path chmod into pendingMode")
+	}
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain while reader still open: %v", err)
 	}
 	if err := resR.Handle.Release(ctx); err != nil {
 		t.Fatal(err)

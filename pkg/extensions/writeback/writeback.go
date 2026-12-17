@@ -856,9 +856,7 @@ func New(opts Options) (*Writeback, error) {
 	}
 	if opts.Policy == PolicyWriteBack && opts.Client != nil {
 		w.asyncNS = newAsyncNamespaceQueue(opts.Client, root, opts.UploadConcurrency, w.perfShim)
-		w.asyncNS.onChmodForbidden = func() {
-			w.chmodForbidden.Store(true)
-		}
+		w.asyncNS.onChmodForbidden = w.onAsyncChmodForbidden
 	}
 	if w.wbCache != nil {
 		// A staged pair dropped by a plain read (Get/GetView/ListPending) is the
@@ -3469,13 +3467,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						rebindCacheGen(survivor, oldCacheGen, newCacheGen)
 					}
 					handoffUnlock()
-					if w.asyncNS != nil {
-						if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, op.Path, false); err != nil {
-							return fs.Result{}, mapErr(err)
-						}
-					}
-					if _, err := next(ctx, op); err != nil {
-						// DELETE failed: bind back atomically so nothing is lost.
+					rollbackSurvivor := func() {
 						rbUnlock := w.lockRenamePaths(op.Path, survivor)
 						w.retarget(survivor, op.Path)
 						if movedCache && w.wbCache.RenamePending(survivor, op.Path) {
@@ -3484,6 +3476,16 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 							}
 						}
 						rbUnlock()
+					}
+					if w.asyncNS != nil {
+						if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, op.Path, false); err != nil {
+							rollbackSurvivor()
+							return fs.Result{}, mapErr(err)
+						}
+					}
+					if _, err := next(ctx, op); err != nil {
+						// DELETE failed: bind back atomically so nothing is lost.
+						rollbackSurvivor()
 						return fs.Result{}, err
 					}
 					if w.asyncNS != nil {
@@ -3600,14 +3602,15 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				w.waitUploaderPath(entry.Path)
 			}
 		}
-		if w.asyncNS != nil {
-			if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, op.Path, under); err != nil {
-				return fs.Result{}, mapErr(err)
-			}
-		}
 		rollback := func() {
 			rb.Rollback()
 			w.submitOrphanedCacheForRollback(op.Path, under)
+		}
+		if w.asyncNS != nil {
+			if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, op.Path, under); err != nil {
+				rollback()
+				return fs.Result{}, mapErr(err)
+			}
 		}
 		if !invalidPath {
 			_, statErr = w.opts.Client.StatCtx(ctx, w.remotePath(op.Path))
@@ -4353,9 +4356,12 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if res, err, handled := w.tryAsyncChmod(op); handled {
 				return res, err
 			}
+			var prevChmodFailSeq uint64
 			if w.asyncNS != nil {
-				if err := w.asyncNS.WaitPath(ctx, op.Path); err != nil {
-					return fs.Result{}, mapErr(err)
+				var werr error
+				prevChmodFailSeq, werr = w.asyncNS.WaitPathForSyncChmod(ctx, op.Path)
+				if werr != nil {
+					return fs.Result{}, mapErr(werr)
 				}
 			}
 			res, err := next(ctx, op)
@@ -4374,6 +4380,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}
 			}
 			if err == nil {
+				if w.asyncNS != nil && prevChmodFailSeq > 0 {
+					w.asyncNS.ClearChmodFailureIfSeq(op.Path, prevChmodFailSeq)
+				}
 				if res.Attr != nil && !res.Attr.IsDir() {
 					w.landedAt(op.Path, res.Attr.Rev, res.Attr.Size, 0, nil)
 					w.invalidateRev(op.Path, res.Attr.Rev, res.Attr.Size)
@@ -6400,7 +6409,21 @@ func (h *bufferingHandle) syncOwnState(ctx context.Context) error {
 	if h.w.interactive && h.w.opts.Policy == PolicyWriteBack && h.w.queue != nil && h.w.opts.Staging != nil {
 		// v1 interactive fsync: the staging is unconditionally durable and
 		// a JournalFsync frame fences the async commit's marker ordering.
-		return h.stageAndEnqueueOpt(ctx, true, true, false)
+		if err := h.stageAndEnqueueOpt(ctx, true, true, false); err != nil {
+			return err
+		}
+		// Any queued in-memory async namespace op (such as an async chmod on
+		// this path) is not in the staging ledger; wait for it to settle so
+		// fsync(fd) never reports durability ahead of a pending or failed chmod.
+		h.mu.Lock()
+		syncPath, unlinked := h.path, h.unlinked
+		h.mu.Unlock()
+		if !unlinked && h.w.asyncNS != nil {
+			if err := h.w.asyncNS.WaitPath(ctx, syncPath); err != nil {
+				return mapErr(err)
+			}
+		}
+		return nil
 	}
 	if err := h.commitLocked(ctx); err != nil {
 		return err

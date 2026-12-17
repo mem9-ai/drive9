@@ -515,6 +515,10 @@ func (f *FS) onRemovedPath(e fs.Event) {
 			// snapshot can restore a stale (rev, size) pair across a remote
 			// change or rename replacement.
 			f.inodes.InvalidateRevision(ino)
+			if e.ClearMode {
+				f.inodes.ClearMode(ino)
+				f.InvalidateAttr(ino)
+			}
 		}
 	}
 	if f.Ctx.DirCache != nil {
@@ -2283,6 +2287,7 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		}
 		issued = op
 	}
+	preSetAttrSeq := f.inodes.CurrentMetaSeq()
 	res, st := f.dispatch(ctx, op)
 	if st != gofuse.OK {
 		return st
@@ -2324,8 +2329,14 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	// cacheEntryForPath): the inode entry and the cached listing entry must
 	// carry the new mode/size immediately, or the next GetAttr inside the
 	// attr TTL serves the pre-setattr values from the namespace cache.
-	f.inodes.UpdateMode(input.NodeId, res.Attr.Mode)
-	if input.Valid&gofuse.FATTR_MODE != 0 {
+	// If an async chmod was already rejected (403) while dispatch was
+	// returning, onRemovedPath cleared the inode's mode and invalidated
+	// DirCache; avoid re-writing the rejected optimistic mode back into caches.
+	modeReverted := op.HasMode && !op.HasSize && f.inodes.WasModeClearedSince(input.NodeId, preSetAttrSeq)
+	if !modeReverted {
+		f.inodes.UpdateMode(input.NodeId, res.Attr.Mode)
+	}
+	if input.Valid&gofuse.FATTR_MODE != 0 && !modeReverted {
 		// A successful chmod advances ctime only (v1): bumping the entry
 		// mtime made a pure permission change look like a content change
 		// (backup/build tools re-copy on mtime) and clobbered an mtime the
@@ -2339,11 +2350,15 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		// (v1 updates ctime on truncate).
 		f.inodes.UpdateMtime(input.NodeId, time.Now().Truncate(time.Second))
 	}
-	if !guarded {
+	if !guarded && !modeReverted {
 		f.dirCacheUpsert(path, res.Attr)
 	}
 	f.fillAttr(*res.Attr, input.NodeId, &out.Attr)
-	out.SetTimeout(f.attrTTL)
+	if modeReverted {
+		out.SetTimeout(0)
+	} else {
+		out.SetTimeout(f.attrTTL)
+	}
 	return gofuse.OK
 }
 
@@ -4984,6 +4999,16 @@ func (f *FS) invalidateAlternateUnicodeSpellings(parentIno uint64, rawName, cano
 	}
 	for sp := range recorded {
 		notify(sp)
+	}
+}
+
+// InvalidateAttr drops the kernel's cached attributes for ino without
+// evicting its page cache.
+func (f *FS) InvalidateAttr(ino uint64) {
+	if s := f.currentServer(); s != nil {
+		f.notifications.run(func() {
+			_ = s.InodeNotify(ino, -1, 0)
+		})
 	}
 }
 
