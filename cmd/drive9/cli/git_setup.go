@@ -68,7 +68,7 @@ func installGitHelper(d gitDiscovery, exe string) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
+	defer func() { _ = os.Remove(tmp.Name()) }()
 	helper := gitHelperCommand(exe, d.Prefix)
 	_, err = fmt.Fprintf(tmp, "[credential %q]\n\tuseHttpPath = true\n\thelper =\n\thelper = %q\n", d.Prefix, helper)
 	closeErr := tmp.Close()
@@ -277,7 +277,7 @@ func gitCredential(args []string) error {
 		})
 	}
 	if err != nil {
-		fmt.Fprint(os.Stdout, "quit=true\n\n")
+		_, _ = fmt.Fprint(os.Stdout, "quit=true\n\n")
 	}
 	return err
 }

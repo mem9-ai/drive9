@@ -72,7 +72,7 @@ func (g gitAccess) exchange(in gitAccessRequest, out any) error {
 	if err != nil {
 		return errors.New("cannot reach Drive9 Git access endpoint; check server and TLS configuration")
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized:

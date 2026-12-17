@@ -29,9 +29,13 @@ func TestGitAccessExchange(t *testing.T) {
 		prefix := origin + "/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/"
 		switch req {
 		case gitAccessRequest{Operation: "discover"}:
-			fmt.Fprintf(w, `{"space":"gaaaaaaaaaaaaaaaaaaaaaaaaaa","remote_prefix":%q}`, prefix)
+			if _, err := fmt.Fprintf(w, `{"space":"gaaaaaaaaaaaaaaaaaaaaaaaaaa","remote_prefix":%q}`, prefix); err != nil {
+				t.Error(err)
+			}
 		case gitAccessRequest{Operation: "grant", Space: "gaaaaaaaaaaaaaaaaaaaaaaaaaa", Repo: "shop"}:
-			fmt.Fprintf(w, `{"space":"gaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":"shop","token":"d9git_test-ticket","remote_url":%q,"actions":["read"],"expires_at":%q}`, prefix+"shop.git", time.Now().Add(time.Minute).UTC().Format(time.RFC3339))
+			if _, err := fmt.Fprintf(w, `{"space":"gaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":"shop","token":"d9git_test-ticket","remote_url":%q,"actions":["read"],"expires_at":%q}`, prefix+"shop.git", time.Now().Add(time.Minute).UTC().Format(time.RFC3339)); err != nil {
+				t.Error(err)
+			}
 		default:
 			t.Error("unexpected access body")
 			w.WriteHeader(403)
@@ -99,7 +103,9 @@ func TestGitAccessRejectsUnsafeResponses(t *testing.T) {
 				}
 				w.Header().Set("Location", "/unexpected")
 				w.WriteHeader(code)
-				fmt.Fprint(w, `{"space":"gaaaaaaaaaaaaaaaaaaaaaaaaaa","remote_prefix":"https://other.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/","token":"hidden-example","remote_url":"https://other.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/shop.git","actions":["read"],"expires_at":"2099-01-01T00:00:00Z"}`)
+				if _, err := fmt.Fprint(w, `{"space":"gaaaaaaaaaaaaaaaaaaaaaaaaaa","remote_prefix":"https://other.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/","token":"hidden-example","remote_url":"https://other.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/shop.git","actions":["read"],"expires_at":"2099-01-01T00:00:00Z"}`); err != nil {
+					t.Error(err)
+				}
 			}))
 			defer srv.Close()
 			g := gitAccess{origin: srv.URL, key: "fake", transport: srv.Client().Transport}
