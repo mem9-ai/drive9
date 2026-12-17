@@ -48,7 +48,7 @@ func TestGitAccessExchange(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.transport = srv.Client().Transport
-	d, err := g.discover()
+	d, err := g.discover("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestGitAccessRejectsUnsafeResponses(t *testing.T) {
 			}))
 			defer srv.Close()
 			g := gitAccess{origin: srv.URL, key: "fake", transport: srv.Client().Transport}
-			_, err := g.discover()
+			_, err := g.discover("")
 			if err == nil || strings.Contains(err.Error(), "hidden-example") {
 				t.Fatal("unsafe discovery")
 			}
@@ -370,5 +370,63 @@ func TestGitAccessWikiAndGrantBinding(t *testing.T) {
 				t.Fatal("invalid grant accepted")
 			}
 		})
+	}
+}
+
+func TestGitSpaceDiscovery(t *testing.T) {
+	id := "gs" + strings.Repeat("b", 24)
+	for _, tc := range []struct {
+		input, name string
+		ok          bool
+	}{
+		{"team-a", "team-a", true}, {"team-a", "", false}, {"team-a", "different", false},
+		{id, "", true}, {"gs" + strings.Repeat("c", 24), "", false},
+	} {
+		t.Run(tc.input+"-"+tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req gitAccessRequest
+				if json.NewDecoder(r.Body).Decode(&req) != nil || req != (gitAccessRequest{Operation: "discover", Space: tc.input}) {
+					t.Error("unexpected selector")
+				}
+				if err := json.NewEncoder(w).Encode(map[string]string{"space": id, "space_name": tc.name, "remote_prefix": "https://" + r.Host + "/git/" + id + "/"}); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer srv.Close()
+			g := gitAccess{origin: srv.URL, key: "fixture", transport: srv.Client().Transport}
+			d, err := g.discover(tc.input)
+			if (err == nil) != tc.ok || tc.ok && d.Space != id {
+				t.Fatalf("discovery = %v, %v", d, err)
+			}
+		})
+	}
+}
+
+func TestGitSetupRejectsInvalidSpace(t *testing.T) {
+	for _, arg := range []string{"", "../x", "/x", "a/b", "A", strings.Repeat("a", 64)} {
+		if err := gitSetup([]string{"--space", arg}); err == nil || !strings.Contains(err.Error(), "valid space") {
+			t.Fatalf("selector %q: %v", arg, err)
+		}
+	}
+}
+
+func TestGitLayerDenial(t *testing.T) {
+	for _, code := range []string{"git_layer_unsupported", "UNSUPPORTED_IN_LAYER_VIEW", "other"} {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if code == "UNSUPPORTED_IN_LAYER_VIEW" {
+				w.WriteHeader(501)
+			} else {
+				w.WriteHeader(403)
+			}
+			if err := json.NewEncoder(w).Encode(map[string]string{"code": code, "error": "private-body"}); err != nil {
+				t.Error(err)
+			}
+		}))
+		g := gitAccess{origin: srv.URL, key: "fixture", transport: srv.Client().Transport}
+		_, err := g.discover("")
+		srv.Close()
+		if err == nil || strings.Contains(err.Error(), "private-body") || strings.Contains(err.Error(), "main filesystem") != (code != "other") {
+			t.Fatalf("code %s: %v", code, err)
+		}
 	}
 }

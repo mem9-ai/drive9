@@ -33,7 +33,8 @@ type gitGrant struct {
 	Remote  string    `json:"remote_url"`
 }
 
-var gitSpaceName = regexp.MustCompile(`^g([a-z2-7]{26}|a[a-z2-7]{13})$`)
+var gitSpaceSelector = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+var gitSpaceName = regexp.MustCompile(`^g([a-z2-7]{26}|a[a-z2-7]{13}|s[a-z2-7]{24})$`)
 var gitRepoName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 var gitHost = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$`)
 
@@ -77,7 +78,16 @@ func (g gitAccess) exchange(in gitAccessRequest, out any) error {
 	case http.StatusOK:
 	case http.StatusUnauthorized:
 		return errors.New("Drive9 authorization expired or invalid; refresh the workspace credential")
-	case http.StatusForbidden:
+	case http.StatusForbidden, http.StatusNotImplemented:
+		var failure struct {
+			Code string `json:"code"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&failure) == nil && (failure.Code == "git_layer_unsupported" || failure.Code == "UNSUPPORTED_IN_LAYER_VIEW") {
+			return errors.New("workspace Git requires the main filesystem view; switch to the main workspace and retry")
+		}
+		if resp.StatusCode == http.StatusNotImplemented {
+			return fmt.Errorf("Drive9 Git access failed (HTTP %d)", resp.StatusCode)
+		}
 		return errors.New("Git access denied; check workspace and repository permissions")
 	case http.StatusNotFound:
 		return errors.New("Git access unavailable; check the selected Drive9 region and workspace")
@@ -92,15 +102,27 @@ func (g gitAccess) exchange(in gitAccessRequest, out any) error {
 	return nil
 }
 
-func (g gitAccess) discover() (gitDiscovery, error) {
-	var d gitDiscovery
-	if err := g.exchange(gitAccessRequest{Operation: "discover"}, &d); err != nil {
+func (g gitAccess) discover(space string) (gitDiscovery, error) {
+	var d struct {
+		gitDiscovery
+		Name string `json:"space_name"`
+	}
+	if err := g.exchange(gitAccessRequest{Operation: "discover", Space: space}, &d); err != nil {
 		return gitDiscovery{}, err
 	}
 	if !gitSpaceName.MatchString(d.Space) || d.Prefix != g.origin+"/git/"+d.Space+"/" {
 		return gitDiscovery{}, errors.New("unexpected workspace or Git remote prefix; check the Drive9 server")
 	}
-	return d, nil
+	if space != "" {
+		matched := d.Name == space
+		if gitSpaceName.MatchString(space) {
+			matched = d.Space == space
+		}
+		if !matched {
+			return gitDiscovery{}, errors.New("Git discovery did not confirm the requested space")
+		}
+	}
+	return d.gitDiscovery, nil
 }
 
 func (g gitAccess) grant(d gitDiscovery, repo string) (gitGrant, error) {

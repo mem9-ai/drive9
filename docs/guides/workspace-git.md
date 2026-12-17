@@ -12,6 +12,8 @@ Select your workspace with `drive9 ctx use <context>`, then run this once per en
 drive9 git setup --json
 ```
 
+Omit `--space` for the default space. To select another space on the same workspace, run `drive9 git setup --space team-a --json` with its alias or ID. Run setup once per space. Each gets a separate credential configuration and existing remotes stay unchanged. Use the returned prefix even when you selected an alias. Hosted Git requires the main filesystem view.
+
 On success, stdout contains only `space` and `remote_prefix`. The prefix ends in `/`. On failure, stop on the nonzero exit status and read stderr. Do not guess a region or construct a workspace ID from an API key.
 
 The following examples use `$prefix` for the returned `remote_prefix`. Replace `shop` with a repository name of 1–63 lowercase ASCII letters, digits, dots, underscores or hyphens. Start with a letter or digit. Avoid consecutive dots and trailing dots. The suffixes `.git` and `.wiki` are reserved for Git and the associated wiki. Reuse the prefix for as many repositories as needed.

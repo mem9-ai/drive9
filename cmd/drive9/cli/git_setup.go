@@ -18,9 +18,17 @@ import (
 
 func gitSetup(args []string) error {
 	f := flag.NewFlagSet("git setup", flag.ContinueOnError)
-	js := f.Bool("json", false, "print workspace ID and HTTPS remote prefix as JSON")
+	js := f.Bool("json", false, "print space ID and HTTPS remote prefix as JSON")
+	var space string
+	f.Func("space", "select a space by ID or workspace alias", func(value string) error {
+		if space != "" || !gitSpaceSelector.MatchString(value) {
+			return errors.New("specify one valid space name or ID")
+		}
+		space = value
+		return nil
+	})
 	f.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: drive9 git setup [--json]\nConfigure Git credentials for this workspace without changing remotes or branches.")
+		fmt.Fprintln(os.Stderr, "usage: drive9 git setup [--space <name-or-id>] [--json]\nConfigure Git credentials for this workspace without changing remotes or branches.")
 	}
 	if err := f.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -29,13 +37,13 @@ func gitSetup(args []string) error {
 		return err
 	}
 	if f.NArg() != 0 {
-		return errors.New("usage: drive9 git setup [--json]")
+		return errors.New("usage: drive9 git setup [--space <name-or-id>] [--json]")
 	}
 	g, err := newGitAccess(ResolveCredentials())
 	if err != nil {
 		return err
 	}
-	d, err := g.discover()
+	d, err := g.discover(space)
 	if err != nil {
 		return err
 	}
