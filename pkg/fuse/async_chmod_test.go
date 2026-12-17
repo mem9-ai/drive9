@@ -1,0 +1,382 @@
+package fuse
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	gofuse "github.com/hanwen/go-fuse/v2/fuse"
+
+	"github.com/mem9-ai/drive9/internal/testbackend"
+	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fs"
+	"github.com/mem9-ai/drive9/pkg/mountstate"
+)
+
+func newDefaultWritebackChmodRuntime(
+	t *testing.T,
+	b *testbackend.Backend,
+	hook func(w http.ResponseWriter, r *http.Request) bool,
+) (*mountRuntime, *asyncNSTraffic) {
+	t.Helper()
+	counts := &asyncNSTraffic{}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hook != nil && hook(w, r) {
+			return
+		}
+		switch {
+		case r.URL.Path == "/v1/events":
+			http.Error(w, "SSE disabled in test", http.StatusForbidden)
+			return
+		case r.URL.Path == "/v1/status" && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":           "ok",
+				"max_upload_bytes": 1 << 30,
+				"inline_threshold": 50000,
+				"storage_capabilities": map[string]any{
+					"extent_content_layout_v2": true,
+					"batch_write_mode_v1":      true,
+				},
+			})
+			return
+		case r.Method == http.MethodHead:
+			counts.heads.Add(1)
+			counts.recordHeadPath(strings.TrimPrefix(r.URL.Path, "/v1/fs"))
+		case r.Method == http.MethodGet && r.URL.Query().Has("list"):
+			counts.lists.Add(1)
+		case r.Method == http.MethodPut:
+			counts.puts.Add(1)
+			counts.recordPutPath(strings.TrimPrefix(r.URL.Path, "/v1/fs"))
+		case r.Method == http.MethodPost && r.URL.Query().Has("mkdir"):
+			counts.mkdirs.Add(1)
+		case r.Method == http.MethodPost && r.URL.Query().Has("rename"):
+			counts.renames.Add(1)
+		case r.Method == http.MethodPost && r.URL.Query().Has("chmod"):
+			counts.chmods.Add(1)
+		case r.Method == http.MethodDelete:
+			counts.deletes.Add(1)
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	cfg := MountConfig{
+		Server:                 ts.URL,
+		MountPoint:             t.TempDir(),
+		CacheDir:               t.TempDir(),
+		Extensions:             []string{"core", "sse", "writeback", "xattr", "specials", "extent", "renameguard", "cache"},
+		WritePolicy:            "writeback",
+		SyncMode:               "strict",
+		Exclusive:              false,
+		ReadDirPrefetch:        true,
+		WriteCacheFreeRatio:    -1,
+		DiskReadCacheSize:      0,
+		ExtentCacheSize:        0,
+		WritebackLazyStaging:   true,
+		UploadConcurrency:      2,
+		DefaultOwner:           &Owner{UID: 1000, GID: 1000},
+	}
+	rt, err := buildViewRuntime(cfg, cl, "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = rt.stop(context.Background())
+	})
+	return rt, counts
+}
+
+func TestFuseDefaultWritebackAsyncChmodZeroHeadsAndSurvivesDirCacheExpiry(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.SeedDir("/pkg", 0o755)
+	b.SeedDir("/pkg/bin", 0o755)
+	b.Seed("/pkg/bin/tool", []byte("#!/bin/sh\necho ok\n"))
+	b.SetNodeMode("/pkg/bin/tool", 0o644)
+
+	var (
+		mu          sync.Mutex
+		chmodPaths  []string
+		chmodGate   = make(chan struct{})
+		chmodHit    = make(chan struct{}, 4)
+		gateBlocked atomic.Bool
+	)
+	gateBlocked.Store(true)
+
+	rt, counts := newDefaultWritebackChmodRuntime(t, b, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+			mu.Lock()
+			chmodPaths = append(chmodPaths, p)
+			mu.Unlock()
+			chmodHit <- struct{}{}
+			if gateBlocked.Load() {
+				<-chmodGate
+			}
+		}
+		return false
+	})
+	f := rt.fs
+	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+
+	// Warm kernel inodes for /pkg, /pkg/bin, /pkg/bin/tool.
+	var pkgOut, binOut, toolOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "pkg", &pkgOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/pkg) = %v", st)
+	}
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: pkgOut.NodeId, Caller: caller}, "bin", &binOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/pkg/bin) = %v", st)
+	}
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: binOut.NodeId, Caller: caller}, "tool", &toolOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/pkg/bin/tool) = %v", st)
+	}
+
+	// Expire DirCache completely (simulating a long tar/IDF install past the 30s TTL).
+	f.Ctx.DirCache.InvalidateAll()
+	counts.reset()
+
+	// Chmod both file and directory while remote POST ?chmod is blocked behind chmodGate.
+	var fileAttr, dirAttr gofuse.AttrOut
+	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: toolOut.NodeId, Caller: caller},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o755,
+		},
+	}, &fileAttr); st != gofuse.OK {
+		t.Fatalf("SetAttr(file 0755) = %v", st)
+	}
+	if fileAttr.Mode&0o777 != 0o755 || fileAttr.Size != 18 {
+		t.Fatalf("SetAttr(file) reply mode=%o size=%d, want 0755/18", fileAttr.Mode, fileAttr.Size)
+	}
+
+	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: binOut.NodeId, Caller: caller},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o700,
+		},
+	}, &dirAttr); st != gofuse.OK {
+		t.Fatalf("SetAttr(dir 0700) = %v", st)
+	}
+	if dirAttr.Mode&0o777 != 0o700 {
+		t.Fatalf("SetAttr(dir) reply mode=%o, want 0700", dirAttr.Mode)
+	}
+
+	// Both chmods must reach the server asynchronously with 0 HEADs.
+	for range 2 {
+		select {
+		case <-chmodHit:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for async chmod requests")
+		}
+	}
+	if got := counts.heads.Load(); got != 0 {
+		t.Errorf("HEAD calls during async chmod after DirCache expiry = %d, want 0 (headPaths=%v)", got, counts.snapshotHeadPaths())
+	}
+
+	// Verify immediate GetAttr visibility while remote POST ?chmod is still blocked.
+	var gaFile, gaDir gofuse.AttrOut
+	if st := f.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: toolOut.NodeId, Caller: caller}}, &gaFile); st != gofuse.OK {
+		t.Fatalf("GetAttr(file) = %v", st)
+	}
+	if gaFile.Mode&0o777 != 0o755 || gaFile.Size != 18 {
+		t.Errorf("GetAttr(file) mode=%o size=%d, want 0755/18", gaFile.Mode, gaFile.Size)
+	}
+	if st := f.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: binOut.NodeId, Caller: caller}}, &gaDir); st != gofuse.OK {
+		t.Fatalf("GetAttr(dir) = %v", st)
+	}
+	if gaDir.Mode&0o777 != 0o700 {
+		t.Errorf("GetAttr(dir) mode=%o, want 0700", gaDir.Mode)
+	}
+
+	// Release gate and drain; confirm remote modes, trailing slash for dir, and 0 total HEADs.
+	gateBlocked.Store(false)
+	close(chmodGate)
+	if resp := f.Drain(context.Background()); !resp.OK {
+		t.Fatalf("f.Drain: %+v", resp)
+	}
+	if got := counts.heads.Load(); got != 0 {
+		t.Errorf("total HEAD calls = %d, want 0 (headPaths=%v)", got, counts.snapshotHeadPaths())
+	}
+	if got := counts.chmods.Load(); got != 2 {
+		t.Errorf("total POST ?chmod calls = %d, want 2", got)
+	}
+	if n, ok := b.Node("/pkg/bin/tool"); !ok || n.Mode&0o777 != 0o755 {
+		t.Errorf("remote /pkg/bin/tool mode=%o (ok=%v), want 0755", n.Mode, ok)
+	}
+	if n, ok := b.Node("/pkg/bin"); !ok || n.Mode&0o777 != 0o700 {
+		t.Errorf("remote /pkg/bin mode=%o (ok=%v), want 0700", n.Mode, ok)
+	}
+	mu.Lock()
+	sawDirSlash := false
+	for _, p := range chmodPaths {
+		if p == "/pkg/bin/" {
+			sawDirSlash = true
+		}
+	}
+	mu.Unlock()
+	if !sawDirSlash {
+		t.Errorf("expected directory chmod on '/pkg/bin/', got %v", chmodPaths)
+	}
+}
+
+func TestFuseExclusiveWritebackAsyncMkdirAndChmodCoalesce(t *testing.T) {
+	b := testbackend.NewBackend()
+	mkdirHit := make(chan struct{})
+	mkdirGate := make(chan struct{})
+	var (
+		mkdirOnce  sync.Once
+		mu         sync.Mutex
+		chmodPaths []string
+	)
+	rt, counts := newExclusiveAsyncNSTestRuntime(t, b, 0, 50*time.Millisecond, func(w http.ResponseWriter, r *http.Request) bool {
+		p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+		if r.Method == http.MethodPost && r.URL.Query().Has("mkdir") && p == "/tree" {
+			mkdirOnce.Do(func() { close(mkdirHit) })
+			<-mkdirGate
+		}
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			mu.Lock()
+			chmodPaths = append(chmodPaths, p)
+			mu.Unlock()
+		}
+		return false
+	})
+	f := rt.fs
+	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+
+	var preLookup gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "tree", &preLookup); st != gofuse.ENOENT {
+		t.Fatalf("Lookup(/tree) = %v, want ENOENT", st)
+	}
+	counts.reset()
+
+	var treeOut, subOut gofuse.EntryOut
+	if st := f.Mkdir(nil, &gofuse.MkdirIn{
+		InHeader: gofuse.InHeader{NodeId: 1, Caller: caller},
+		Mode:     0o755,
+	}, "tree", &treeOut); st != gofuse.OK {
+		t.Fatalf("Mkdir(/tree) = %v", st)
+	}
+	<-mkdirHit
+
+	// /tree/sub stays queued behind /tree; chmod 0700 folds directly into the queued Mkdir.
+	if st := f.Mkdir(nil, &gofuse.MkdirIn{
+		InHeader: gofuse.InHeader{NodeId: treeOut.NodeId, Caller: caller},
+		Mode:     0o755,
+	}, "sub", &subOut); st != gofuse.OK {
+		t.Fatalf("Mkdir(/tree/sub) = %v", st)
+	}
+	var attrOut gofuse.AttrOut
+	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: subOut.NodeId, Caller: caller},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o700,
+		},
+	}, &attrOut); st != gofuse.OK {
+		t.Fatalf("SetAttr(/tree/sub 0700) = %v", st)
+	}
+	if attrOut.Mode&0o777 != 0o700 {
+		t.Fatalf("SetAttr reply mode = %o, want 0700", attrOut.Mode)
+	}
+
+	close(mkdirGate)
+	if resp := f.Drain(context.Background()); !resp.OK {
+		t.Fatalf("drain 1: %+v", resp)
+	}
+	if got := counts.chmods.Load(); got != 0 {
+		t.Errorf("chmod calls after coalescing into queued mkdir = %d, want 0", got)
+	}
+	if got := counts.heads.Load(); got != 0 {
+		t.Errorf("HEAD calls after mkdir+coalesced chmod = %d, want 0", got)
+	}
+	if n, ok := b.Node("/tree/sub"); !ok || n.Mode&0o777 != 0o700 {
+		t.Errorf("remote /tree/sub mode=%o (ok=%v), want 0700", n.Mode, ok)
+	}
+
+	// Post-drain chmod on the landed directory executes async with 0 HEADs and trailing slash.
+	counts.reset()
+	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: subOut.NodeId, Caller: caller},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o750,
+		},
+	}, &attrOut); st != gofuse.OK {
+		t.Fatalf("SetAttr(/tree/sub 0750) = %v", st)
+	}
+	if resp := f.Drain(context.Background()); !resp.OK {
+		t.Fatalf("drain 2: %+v", resp)
+	}
+	if got := counts.heads.Load(); got != 0 {
+		t.Errorf("HEAD calls for post-drain dir chmod = %d, want 0", got)
+	}
+	if got := counts.chmods.Load(); got != 1 {
+		t.Errorf("POST ?chmod calls for post-drain dir chmod = %d, want 1", got)
+	}
+	if n, ok := b.Node("/tree/sub"); !ok || n.Mode&0o777 != 0o750 {
+		t.Errorf("remote /tree/sub mode=%o (ok=%v), want 0750", n.Mode, ok)
+	}
+	mu.Lock()
+	gotPaths := append([]string(nil), chmodPaths...)
+	mu.Unlock()
+	if len(gotPaths) != 1 || gotPaths[0] != "/tree/sub/" {
+		t.Errorf("post-drain dir chmod paths = %v, want [/tree/sub/]", gotPaths)
+	}
+}
+
+func TestFusePublishedResourceInodeSkipsKnownAttrShortcut(t *testing.T) {
+	var seenKnownAttr *fs.Attr
+	f, err := New(Options{
+		Extensions: []fs.Handler{fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+			switch op.Kind {
+			case fs.OpLookup:
+				return fs.Result{Attr: &fs.Attr{
+					Kind:       fs.KindFile,
+					Mode:       0o644,
+					Size:       4,
+					Rev:        1,
+					Nlink:      1,
+					ResourceID: "published_layer_1_bin",
+				}}, nil
+			case fs.OpSetAttr:
+				seenKnownAttr = op.KnownAttr
+				return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode, Size: 4}}, nil
+			default:
+				return fs.Result{}, fs.ErrUnsupported
+			}
+		})},
+		Uid: 1000, Gid: 1000,
+	})
+	if err != nil {
+		t.Fatalf("fuse.New: %v", err)
+	}
+	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+	var entryOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "bin", &entryOut); st != gofuse.OK {
+		t.Fatalf("Lookup = %v", st)
+	}
+
+	var out gofuse.AttrOut
+	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: entryOut.NodeId, Caller: caller},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o755,
+		},
+	}, &out); st != gofuse.OK {
+		t.Fatalf("SetAttr = %v", st)
+	}
+	if seenKnownAttr != nil {
+		t.Fatalf("published resource inode must not populate op.KnownAttr, got %+v", seenKnownAttr)
+	}
+}

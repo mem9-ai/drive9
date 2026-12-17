@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
@@ -185,7 +186,7 @@ func (w *Writeback) handleExclusiveAsyncUnlink(ctx context.Context, op *fs.Op) (
 	}
 	if w.survivorOf != nil {
 		if surv, ok := w.survivorOf(op.Path); ok && surv != "" {
-			if err := w.asyncNS.WaitPath(ctx, op.Path); err != nil {
+			if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, op.Path, false); err != nil {
 				return fs.Result{}, mapErr(err), true
 			}
 			if err := w.asyncNS.WaitPath(ctx, surv); err != nil {
@@ -195,7 +196,7 @@ func (w *Writeback) handleExclusiveAsyncUnlink(ctx context.Context, op *fs.Op) (
 		}
 	}
 	if w.hasLiveHandleAtPath(op.Path) {
-		if err := w.asyncNS.WaitPath(ctx, op.Path); err != nil {
+		if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, op.Path, false); err != nil {
 			return fs.Result{}, mapErr(err), true
 		}
 		return fs.Result{}, nil, false
@@ -258,6 +259,7 @@ func (w *Writeback) handleExclusiveAsyncUnlink(ctx context.Context, op *fs.Op) (
 				w.wbCache.Remove(op.Path)
 				w.wbCache.ClearViewLoss(op.Path)
 			}
+			w.asyncNS.CancelQueuedChmods(op.Path, false)
 			if seq := w.asyncNS.LatestPendingDeleteSeq(op.Path); seq > 0 {
 				w.asyncNS.RearmTombstone(op.Path, seq)
 			}
@@ -397,13 +399,13 @@ func (w *Writeback) handleExclusiveAsyncRmdir(ctx context.Context, op *fs.Op) (f
 			// materialized remotely by a landed child): cannot prove emptiness
 			// locally, so drain overlapping async ops and fall back to
 			// synchronous rmdir.
-			if err := w.asyncNS.WaitPath(ctx, dir); err != nil {
+			if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, dir, true); err != nil {
 				return fs.Result{}, mapErr(err), true
 			}
 			return fs.Result{}, nil, false
 		}
 	} else if !pureLocalPendingDir {
-		if err := w.asyncNS.WaitPath(ctx, dir); err != nil {
+		if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, dir, true); err != nil {
 			return fs.Result{}, mapErr(err), true
 		}
 		return fs.Result{}, nil, false
@@ -670,6 +672,7 @@ func (w *Writeback) tryExclusiveCoalescedRename(op *fs.Op) (fs.Result, error, bo
 	dstIsUnlandedNew := dstHasMeta && dstMeta != nil && dstMeta.Kind == staging.PendingNew && !w.everLanded(newPath)
 	if dstIsUnlandedNew || (!dstHasMeta && w.isExclusiveRenameTargetAbsent(newPath)) {
 		w.uploader.CancelQueued(newPath)
+		w.asyncNS.CancelQueuedChmods(newPath, false)
 		if !w.wbCache.RenamePending(oldPath, newPath) {
 			unlock()
 			releaseGates()
@@ -691,6 +694,7 @@ func (w *Writeback) tryExclusiveCoalescedRename(op *fs.Op) (fs.Result, error, bo
 			srcMode = oldMeta.Mode & 0o7777
 		}
 		w.uploader.CancelQueued(newPath)
+		w.asyncNS.CancelQueuedChmods(newPath, false)
 		if !w.wbCache.RenamePendingAsOverwrite(oldPath, newPath, baseRev, srcMode) {
 			unlock()
 			releaseGates()
@@ -732,4 +736,196 @@ func (w *Writeback) overlayAsyncNSList(dir string, entries []fs.Entry) []fs.Entr
 		out = append(out, pd)
 	}
 	return out
+}
+
+func isRegularOrDirModeBits(mode uint32) bool {
+	ft := mode & uint32(syscall.S_IFMT)
+	return ft == 0 || ft == uint32(syscall.S_IFREG) || ft == uint32(syscall.S_IFDIR)
+}
+
+func (w *Writeback) hasLiveAliasHandle(ino uint64, path string) bool {
+	if w.inodes == nil {
+		return false
+	}
+	fileIno := w.fileInoOf(path, ino, false)
+	if fileIno == 0 {
+		return false
+	}
+	for _, alias := range w.inodeAliasPaths(fileIno, path) {
+		if alias == path {
+			continue
+		}
+		if w.hasLiveHandleAtPath(alias) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Writeback) resolveLocalChmodTarget(op *fs.Op) (isDir bool, size, rev int64, mtime time.Time, baseItem fs.DirEntryInfo, hasBaseItem, ok bool) {
+	// 1. In-flight exclusive async Mkdir for this directory (a still-queued
+	//    Mkdir is folded in-place by UpdatePendingDirMode / EnqueueChmod).
+	if _, _, pendingDir := w.asyncNS.PendingDirState(op.Path); pendingDir {
+		return true, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, true
+	}
+
+	if op.KnownAttr != nil && op.KnownAttr.Nlink > 1 {
+		return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+	}
+
+	// 2. Fresh positive DirCache entry.
+	parent, base := splitParentBaseLocal(op.Path)
+	if nc, canLookup := w.namespace.(exclusiveLookupCache); canLookup && base != "" {
+		if item, kind := nc.LookupNamespace(parent, base); kind == fs.LookupPositive {
+			if item.HasMode && !isRegularOrDirModeBits(item.Mode) {
+				return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+			}
+			if !item.IsDir && item.Nlink > 1 {
+				return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+			}
+			sz := item.Size
+			r := item.Rev
+			if !item.IsDir {
+				if la, lok := w.landedAttr(op.Path); lok && !la.IsDir() && la.Rev >= r {
+					sz = la.Size
+					if la.Rev > r {
+						r = la.Rev
+					}
+				}
+			}
+			return item.IsDir, sz, r, item.Mtime, item, true, true
+		}
+	}
+
+	// 3. Recently landed regular file on this mount.
+	if la, lok := w.landedAttr(op.Path); lok && !la.IsDir() {
+		if op.KnownAttr != nil && (op.KnownAttr.IsDir() || op.KnownAttr.Kind == fs.KindSymlink || op.KnownAttr.Nlink > 1 || !isRegularOrDirModeBits(op.KnownAttr.Mode)) {
+			return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+		}
+		return false, la.Size, la.Rev, la.Mtime, fs.DirEntryInfo{}, false, true
+	}
+
+	// 4. Facade's live kernel inode entry (survives past DirCache TTL during
+	//    long tar/unzip/build runs). Directories are always safe; regular files
+	//    require Nlink <= 1 and either a non-invalidated Rev > 0 or exclusive mode.
+	if ka := op.KnownAttr; ka != nil {
+		if ka.Kind != fs.KindDir && ka.Kind != fs.KindFile {
+			return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+		}
+		if !isRegularOrDirModeBits(ka.Mode) {
+			return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+		}
+		if ka.IsDir() {
+			return true, 0, ka.Rev, ka.Mtime, fs.DirEntryInfo{}, false, true
+		}
+		if ka.Nlink > 1 {
+			return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+		}
+		if ka.Rev > 0 || w.opts.Exclusive {
+			return false, ka.Size, ka.Rev, ka.Mtime, fs.DirEntryInfo{}, false, true
+		}
+	}
+
+	return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+}
+
+// tryAsyncChmod handles a clean-path chmod asynchronously in PolicyWriteBack
+// (both default and --exclusive mounts) when the target node's kind and size
+// are already known locally. Cold paths, symlinks, special files, hardlinked
+// files (nlink > 1 or live sibling alias), root "/", published-layer guarded
+// entries, and mounts whose token was refused chmod (HTTP 403) fall back
+// synchronously to next(ctx, op).
+func (w *Writeback) tryAsyncChmod(op *fs.Op) (fs.Result, error, bool) {
+	if w.asyncNS == nil || w.opts.Policy != PolicyWriteBack || op.Path == "" || op.Path == "/" {
+		return fs.Result{}, nil, false
+	}
+	if op.LocalSetAttr != nil || w.chmodForbidden.Load() {
+		return fs.Result{}, nil, false
+	}
+	if w.rolledBack.Load() {
+		return fs.Result{}, errLayerRolledBack, true
+	}
+	if w.asyncNS.IsTombstoned(op.Path) {
+		return fs.Result{}, fs.ErrNotFound, true
+	}
+	if w.opts.Staging != nil && w.opts.Staging.Pending != nil && w.opts.Staging.Pending.HasPending(op.Path) {
+		return fs.Result{}, nil, false
+	}
+	if w.survivorOf != nil {
+		if surv, ok := w.survivorOf(op.Path); ok && surv != "" {
+			return fs.Result{}, nil, false
+		}
+	}
+	if w.hasLiveAliasHandle(op.Ino, op.Path) {
+		return fs.Result{}, nil, false
+	}
+
+	isDir, size, rev, mtime, baseItem, hasBaseItem, ok := w.resolveLocalChmodTarget(op)
+	if !ok {
+		return fs.Result{}, nil, false
+	}
+	if !op.Mtime.IsZero() {
+		mtime = op.Mtime
+	}
+
+	mode := op.Mode & 0o7777
+	if err := w.asyncNS.EnqueueChmod(op.Path, isDir, mode); err != nil {
+		return fs.Result{}, mapErr(err), true
+	}
+
+	var nlink uint32
+	var resourceID string
+	if hasBaseItem {
+		nlink = baseItem.Nlink
+		resourceID = baseItem.ResourceID
+	} else if op.KnownAttr != nil {
+		nlink = op.KnownAttr.Nlink
+		resourceID = op.KnownAttr.ResourceID
+	}
+	if !isDir && nlink == 0 {
+		nlink = 1
+	}
+
+	// Keep DirCache immediately consistent for both FUSE and direct chain callers.
+	if w.namespace != nil {
+		parent, base := splitParentBaseLocal(op.Path)
+		if base != "" {
+			var entry fs.DirEntryInfo
+			if hasBaseItem {
+				entry = baseItem
+			} else {
+				entry = fs.DirEntryInfo{
+					Name:       base,
+					IsDir:      isDir,
+					Size:       size,
+					Rev:        rev,
+					Mtime:      mtime,
+					Nlink:      nlink,
+					ResourceID: resourceID,
+				}
+			}
+			entry.Name = base
+			entry.IsDir = isDir
+			entry.Mode = mode
+			entry.HasMode = true
+			entry.Mtime = mtime
+			entry.LocalMutation = true
+			w.namespace.Upsert(parent, entry)
+		}
+	}
+
+	kind := fs.KindFile
+	if isDir {
+		kind = fs.KindDir
+		size = 0
+	}
+	return fs.Result{Attr: &fs.Attr{
+		Kind:       kind,
+		Mode:       mode,
+		Size:       size,
+		Rev:        rev,
+		Mtime:      mtime,
+		Nlink:      nlink,
+		ResourceID: resourceID,
+	}}, nil, true
 }

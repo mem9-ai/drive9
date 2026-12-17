@@ -1248,7 +1248,11 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		b.mu.Lock()
-		if n := b.files[p]; n != nil {
+		n := b.files[p]
+		if n == nil && len(p) > 1 && strings.HasSuffix(p, "/") {
+			n = b.files[strings.TrimSuffix(p, "/")]
+		}
+		if n != nil {
 			n.Mode = n.Mode&uint32(syscall.S_IFMT) | (body.Mode & 0o777)
 		}
 		b.mu.Unlock()

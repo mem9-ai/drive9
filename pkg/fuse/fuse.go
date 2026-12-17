@@ -2196,6 +2196,28 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		}
 	}
 	op := &fs.Op{Kind: fs.OpSetAttr, Path: path, Ino: input.NodeId, Fh: input.Fh, Kernel: input, Caller: fs.CallerFrom(input.InHeader), Size: -1}
+	if !guarded && entry != nil && !entry.Unlinked && !entry.Detached && !entry.ProjectedDir && !client.IsPublishedResourceID(entry.ResourceID) {
+		kind := fs.KindFile
+		if entry.IsDir {
+			kind = fs.KindDir
+		} else if entry.HasMode && entry.Mode&syscall.S_IFMT == syscall.S_IFLNK {
+			kind = fs.KindSymlink
+		}
+		nlink := entry.Nlink
+		if nlink == 0 {
+			nlink = uint32(len(entry.Paths))
+		}
+		op.KnownAttr = &fs.Attr{
+			Kind:       kind,
+			Size:       entry.Size,
+			Mode:       entry.Mode,
+			Mtime:      entry.Mtime,
+			Rev:        entry.Revision,
+			Nlink:      nlink,
+			ResourceID: entry.ResourceID,
+			ExtentIno:  entry.ExtentIno,
+		}
+	}
 	if owner := f.openHandle(input.Fh); owner != nil {
 		// The owning plane's guards key on op.Handle; leaving it unset
 		// classified the local plane's own open files as foreign and

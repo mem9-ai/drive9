@@ -230,9 +230,11 @@ type Writeback struct {
 	// to use classic (non-extent) layout for exclusive rename coalescing.
 	classicTargetChecker     func(path string, rev int64) bool
 	disallowClassicOverwrite func(path string) bool
-	// asyncNS executes exclusive-mode namespace mutations (Mkdir/Unlink/Rmdir)
-	// asynchronously with strict causal ordering; nil unless Exclusive && PolicyWriteBack.
-	asyncNS *asyncNamespaceQueue
+	// asyncNS executes asynchronous Chmod in all PolicyWriteBack mounts and
+	// exclusive-mode namespace mutations (Mkdir/Unlink/Rmdir) with causal
+	// ordering; nil unless PolicyWriteBack && Client != nil.
+	asyncNS        *asyncNamespaceQueue
+	chmodForbidden atomic.Bool
 	// promotedMu/promotedAt tracks paths recently promoted to extent layout so
 	// an open racing between extent.Do and writeback.Do still re-checks extent.
 	promotedMu sync.Mutex
@@ -852,8 +854,11 @@ func New(opts Options) (*Writeback, error) {
 			w.wbCache = cache
 		}
 	}
-	if opts.Exclusive && opts.Policy == PolicyWriteBack && opts.Client != nil {
+	if opts.Policy == PolicyWriteBack && opts.Client != nil {
 		w.asyncNS = newAsyncNamespaceQueue(opts.Client, root, opts.UploadConcurrency, w.perfShim)
+		w.asyncNS.onChmodForbidden = func() {
+			w.chmodForbidden.Store(true)
+		}
 	}
 	if w.wbCache != nil {
 		// A staged pair dropped by a plain read (Get/GetView/ListPending) is the
@@ -2655,6 +2660,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if size, ok := w.liveDirtySizeForInode(0, op.Path); ok {
 				res.Attr.Size = size
 			}
+			if w.asyncNS != nil {
+				if mode, ok := w.asyncNS.PendingChmod(op.Path); ok {
+					res.Attr.Mode = (res.Attr.Mode &^ 0o7777) | (mode & 0o7777)
+				}
+			}
 			return res, err
 		}
 		if err == nil || !fs.IsNotFound(err) {
@@ -2667,6 +2677,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		// successful remote stat always wins, and paths deleted after their
 		// landing drop out of the table at unlink/rename.
 		if attr, ok := w.landedAttr(op.Path); ok {
+			if w.asyncNS != nil {
+				if mode, ok := w.asyncNS.PendingChmod(op.Path); ok {
+					attr.Mode = (attr.Mode &^ 0o7777) | (mode & 0o7777)
+				}
+			}
 			return fs.Result{Attr: &attr}, nil
 		}
 		return res, err
@@ -2970,6 +2985,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if w.exclusiveAsyncNS() && w.asyncNS.IsTombstoned(op.Path) && !w.hasPendingLocalState(op.Path) {
 				return fs.Result{}, fs.ErrNotFound
 			}
+			if w.asyncNS != nil && isWritableOpen && w.asyncNS.HasPendingChmod(op.Path) {
+				if err := w.asyncNS.WaitExactPath(ctx, op.Path); err != nil {
+					return fs.Result{}, mapErr(err)
+				}
+			}
 			// pending-cache visibility (plain opens too): a path flushed
 			// into the async queue but not yet landed waits for its own
 			// image before the chain below stats it. When extent takeover
@@ -3045,6 +3065,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				if size, ok := w.liveDirtySizeForInode(0, op.Path); ok {
 					res.Attr.Size = size
 					res.Attr.Rev = 0
+				}
+				if w.asyncNS != nil {
+					if mode, ok := w.asyncNS.PendingChmod(op.Path); ok {
+						res.Attr.Mode = (res.Attr.Mode &^ 0o7777) | (mode & 0o7777)
+					}
 				}
 			}
 			// open(O_TRUNC) without O_CREAT truncates locally.
@@ -3172,6 +3197,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			return fs.Result{}, statErr
 		}
 		if statErr == nil {
+			if w.asyncNS != nil && isWritableOpen && w.asyncNS.HasPendingChmod(op.Path) {
+				if err := w.asyncNS.WaitExactPath(ctx, op.Path); err != nil {
+					return fs.Result{}, mapErr(err)
+				}
+			}
 			if waitedForCommit && op.OpenAttr != nil {
 				cp := *op
 				cp.OpenAttr = nil
@@ -3201,6 +3231,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			res, err := next(ctx, nextOp)
 			if err != nil || res.Handle == nil {
 				return res, err
+			}
+			if res.Attr != nil && w.asyncNS != nil {
+				if mode, ok := w.asyncNS.PendingChmod(op.Path); ok {
+					res.Attr.Mode = (res.Attr.Mode &^ 0o7777) | (mode & 0o7777)
+				}
 			}
 			// open(O_TRUNC) truncates locally: the buffer rebases to
 			// empty and the commit boundary publishes the truncation — the
@@ -3434,6 +3469,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						rebindCacheGen(survivor, oldCacheGen, newCacheGen)
 					}
 					handoffUnlock()
+					if w.asyncNS != nil {
+						if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, op.Path, false); err != nil {
+							return fs.Result{}, mapErr(err)
+						}
+					}
 					if _, err := next(ctx, op); err != nil {
 						// DELETE failed: bind back atomically so nothing is lost.
 						rbUnlock := w.lockRenamePaths(op.Path, survivor)
@@ -3445,6 +3485,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						}
 						rbUnlock()
 						return fs.Result{}, err
+					}
+					if w.asyncNS != nil {
+						w.asyncNS.CancelQueuedChmods(op.Path, false)
 					}
 					if movedCache && w.uploader != nil && !w.hasUnclosedStagedCacheOwner(survivor) {
 						w.uploader.Submit(survivor)
@@ -3468,6 +3511,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		if under && w.wbCache != nil {
 			for _, entry := range w.wbCache.ListByPrefix(prefix) {
 				w.waitUploaderPath(entry.Path)
+			}
+		}
+		if w.asyncNS != nil {
+			if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, op.Path, under); err != nil {
+				return fs.Result{}, mapErr(err)
 			}
 		}
 		// Staged entries die with their path — but only AFTER the remote
@@ -3552,6 +3600,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				w.waitUploaderPath(entry.Path)
 			}
 		}
+		if w.asyncNS != nil {
+			if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, op.Path, under); err != nil {
+				return fs.Result{}, mapErr(err)
+			}
+		}
 		rollback := func() {
 			rb.Rollback()
 			w.submitOrphanedCacheForRollback(op.Path, under)
@@ -3623,6 +3676,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}
 			}
 			rb.Commit()
+			if w.asyncNS != nil {
+				w.asyncNS.CancelQueuedChmods(op.Path, under)
+			}
 			w.forgetLanded(op.Path)
 			return fs.Result{}, nil
 		}
@@ -3638,6 +3694,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		rb.Commit()
 		if err := purgeStaging(); err != nil {
 			return res, err
+		}
+		if w.asyncNS != nil {
+			w.asyncNS.CancelQueuedChmods(op.Path, under)
 		}
 		if w.wbCache != nil {
 			if under {
@@ -3679,7 +3738,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}
 			}
 		}
-		if w.exclusiveAsyncNS() {
+		if w.asyncNS != nil {
 			for _, p := range srcAliases {
 				if err := w.asyncNS.WaitPath(ctx, p); err != nil {
 					return fs.Result{}, mapErr(err)
@@ -3714,6 +3773,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if res, err, handled := w.tryExclusiveCoalescedRename(op); handled {
 				return res, err
 			}
+		}
+		if w.asyncNS != nil {
 			if err := w.asyncNS.WaitPath(ctx, op.Path); err != nil {
 				return fs.Result{}, mapErr(err)
 			}
@@ -4288,6 +4349,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				if w.asyncNS.UpdatePendingDirMode(op.Path, op.Mode&0o7777) {
 					return fs.Result{Attr: &fs.Attr{Kind: fs.KindDir, Mode: op.Mode & 0o7777}}, nil
 				}
+			}
+			if res, err, handled := w.tryAsyncChmod(op); handled {
+				return res, err
+			}
+			if w.asyncNS != nil {
 				if err := w.asyncNS.WaitPath(ctx, op.Path); err != nil {
 					return fs.Result{}, mapErr(err)
 				}
@@ -4453,6 +4519,13 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					}
 				}
 			}
+			if w.asyncNS != nil {
+				for _, p := range truncAliases {
+					if err := w.asyncNS.WaitExactPath(ctx, p); err != nil {
+						return fs.Result{}, mapErr(err)
+					}
+				}
+			}
 			// A clean-path truncate beyond the in-memory threshold streams
 			// remotely (v1 applyRemoteTruncate's >64MB branch): the kept
 			// prefix is fetched lazily part-by-part through a ReaderAt, so
@@ -4556,6 +4629,15 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					return fs.Result{Attr: &fs.Attr{Kind: fs.KindDir, Mode: mode, Mtime: op.Mtime}}, nil
 				}
 			}
+			if w.asyncNS != nil && w.asyncNS.HasPendingChmod(op.Path) {
+				res, err := next(ctx, op)
+				if err == nil && res.Attr != nil {
+					if mode, ok := w.asyncNS.PendingChmod(op.Path); ok {
+						res.Attr.Mode = (res.Attr.Mode &^ 0o7777) | (mode & 0o7777)
+					}
+				}
+				return res, err
+			}
 		}
 	case fs.OpFsync:
 		if w.asyncNS != nil {
@@ -4575,6 +4657,9 @@ func (w *Writeback) KeepForgotten(path string) bool {
 	}
 	if w.asyncNS != nil {
 		if _, ok := w.asyncNS.IsPendingDir(path); ok {
+			return true
+		}
+		if w.asyncNS.HasPendingChmod(path) {
 			return true
 		}
 	}
@@ -7496,13 +7581,27 @@ func (w *Writeback) overlayPendingListAttrs(dir string, entries []fs.Entry) []fs
 	for i := range entries {
 		e := &entries[i]
 		seen[e.Name] = struct{}{}
+		childPath := pathutil.JoinPath(dir, e.Name)
 		if e.Attr.IsDir() {
+			if w.asyncNS != nil {
+				if mode, ok := w.asyncNS.PendingChmod(childPath); ok {
+					e.Attr.Mode = (e.Attr.Mode &^ 0o7777) | (mode & 0o7777)
+				}
+			}
 			continue
 		}
-		if size, mode, hasMode, ok := w.pendingListAttr(pathutil.JoinPath(dir, e.Name)); ok {
+		if size, mode, hasMode, ok := w.pendingListAttr(childPath); ok {
 			e.Attr.Size = size
 			if hasMode {
 				e.Attr.Mode = mode
+			} else if w.asyncNS != nil {
+				if cmode, cok := w.asyncNS.PendingChmod(childPath); cok {
+					e.Attr.Mode = (e.Attr.Mode &^ 0o7777) | (cmode & 0o7777)
+				}
+			}
+		} else if w.asyncNS != nil {
+			if cmode, cok := w.asyncNS.PendingChmod(childPath); cok {
+				e.Attr.Mode = (e.Attr.Mode &^ 0o7777) | (cmode & 0o7777)
 			}
 		}
 	}
@@ -7669,6 +7768,11 @@ func (w *Writeback) currentModeOf(ctx context.Context, path string) uint32 {
 	if w.opts.Staging != nil && w.opts.Staging.Pending != nil {
 		if meta, ok := w.opts.Staging.Pending.GetMeta(path); ok && meta != nil && meta.HasMode {
 			return meta.Mode & 0o7777
+		}
+	}
+	if w.asyncNS != nil {
+		if mode, ok := w.asyncNS.PendingChmod(path); ok {
+			return mode & 0o7777
 		}
 	}
 	if st, err := w.opts.Client.StatCtx(ctx, w.remotePath(path)); err == nil && st != nil && st.HasMode {

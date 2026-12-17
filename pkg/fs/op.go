@@ -326,6 +326,10 @@ type Op struct {
 	// answer the open from it instead of re-stating the remote; nil means the
 	// facade has no usable row and the terminal must probe.
 	OpenAttr *Attr
+	// KnownAttr is the facade's live inode entry view for OpSetAttr. Writeback
+	// uses it to classify an existing file or directory for async chmod even
+	// after the directory listing cache TTL expires; nil means cold/unknown.
+	KnownAttr *Attr
 	// SkipRemotePrefetch keeps mutable workspace I/O away from a projected namespace.
 	SkipRemotePrefetch bool
 	// ExtentClassicConfirmed is set by extent.Handler when it positively
