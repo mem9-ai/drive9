@@ -5,6 +5,7 @@ package fuse
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -473,5 +474,78 @@ func (f *batchScopeFixture) expectBatches(want ...string) {
 	}
 	if len(f.batches) != 1 || !slices.Equal(f.batches[0], want) {
 		f.t.Fatalf("batch POSTs = %v, want just %v", f.batches, want)
+	}
+}
+
+func TestPublishedInterruptedDirectoryWaiter(t *testing.T) {
+	x := newBatchScopeFixture(t)
+	x.holdList.Store(true)
+	ctx, interrupt := context.WithCancel(t.Context())
+	defer interrupt()
+	done := make(chan gofuse.Status, 1)
+	go func() {
+		dh := &dirHandle{ino: x.goDir, path: batchScopeGo, pinnedAtOpen: true}
+		done <- x.fs.loadDirEntries(ctx, dh, fs.Op{Kind: fs.OpList, Path: batchScopeGo, Ino: x.goDir, Caller: fs.CallerFrom(x.header(x.goDir))})
+	}()
+	awaitUnlinkTest(t, x.listHeld)
+	// Join the in-flight LIST before interrupting its initiating waiter.
+	tool, _, _ := x.fs.toolScope(batchScopeGo)
+	key := fmt.Sprintf("dir:%p:%d:%d:%s", tool.client, x.fs.viewGen.Load(), x.fs.epoch.Epoch(batchScopeGo), batchScopeGo)
+	follower := x.fs.publishedBatch.flight.DoChan(key, func() (any, error) { return nil, nil })
+	interrupt()
+	x.releaseList()
+	if st := awaitUnlinkTest(t, done); st != gofuse.OK {
+		t.Errorf("directory load: %v", st)
+	}
+	if r := awaitUnlinkTest(t, follower); r.Err != nil || !r.Shared || r.Val == nil {
+		t.Errorf("shared list: %+v", r)
+	}
+	if got := x.listings.Load(); got != 1 {
+		t.Errorf("got %d lists, want one shared request without fallback", got)
+	}
+}
+
+func TestPublishedInterruptBeforeDirectoryPublication(t *testing.T) {
+	x := newBatchScopeFixture(t)
+	ctx, interrupt := context.WithCancel(t.Context())
+	defer interrupt()
+	orig := x.fs.toolChain
+	chain, err := fs.NewChain(fs.HandlerFunc(func(inner context.Context, op *fs.Op, _ fs.Next) (fs.Result, error) {
+		res, err := orig.Dispatch(inner, op)
+		if op.Kind == fs.OpList && op.ListSnapshot != nil && op.ListSnapshot.Used {
+			interrupt()
+		}
+		return res, err
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.fs.toolChain = chain
+	dh := &dirHandle{ino: x.goDir, path: batchScopeGo, pinnedAtOpen: true}
+	st := x.fs.loadDirEntries(ctx, dh, fs.Op{Kind: fs.OpList, Path: batchScopeGo, Ino: x.goDir, Caller: fs.CallerFrom(x.header(x.goDir))})
+	if ctx.Err() == nil || st != gofuse.OK || len(dh.entries) != 2 {
+		t.Errorf("interrupt=%v status=%v entries=%d", ctx.Err(), st, len(dh.entries))
+	}
+	x.openDirectory()
+	if got := x.listings.Load(); got != 1 {
+		t.Errorf("snapshot was not reused: %d lists", got)
+	}
+}
+
+func TestPublishedInterruptedPathAttr(t *testing.T) {
+	for _, kind := range []fs.OpKind{fs.OpLookup, fs.OpGetAttr} {
+		t.Run(kind.String(), func(t *testing.T) {
+			x := newBatchScopeFixture(t)
+			ctx, interrupt := context.WithCancel(t.Context())
+			interrupt()
+			op := fs.Op{Kind: kind, Path: batchScopeA, Ino: x.goDir, Caller: fs.CallerFrom(x.header(x.goDir))}
+			if kind == fs.OpGetAttr {
+				op.Ino = x.lookup(x.goDir, "a.go", gofuse.OK).NodeId
+			}
+			res, _, err := x.fs.dispatchPathAttr(ctx, &op, false)
+			if err != nil || res.Attr == nil || res.Attr.ResourceID != batchScopeIdentity(batchScopeA) {
+				t.Errorf("attr=%+v err=%v", res.Attr, err)
+			}
+		})
 	}
 }

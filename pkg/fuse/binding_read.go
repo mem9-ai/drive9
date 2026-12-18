@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 )
@@ -33,6 +34,13 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 	reader := tool.client
 	if reader == nil {
 		return fs.Result{}, syscall.ESTALE
+	}
+	// Only the bounded OPEN pins the version and seeds the cache. Subsequent
+	// reads use their own interruptible contexts.
+	if !f.interruptiblePublished {
+		var stop context.CancelFunc
+		ctx, stop = core.DetachedNamespaceContext(ctx)
+		defer stop()
 	}
 	cache := f.publishedOpens
 	var key publishedOpenKey

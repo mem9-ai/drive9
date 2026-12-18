@@ -717,3 +717,15 @@ func TestExecCancellationObservationIsBounded(t *testing.T) {
 		})
 	}
 }
+
+func TestExecDepsWorkspaceJSON(t *testing.T) {
+	for _, tc := range []struct{ id, want string }{
+		{"", `{"root":"/repo"}`},
+		{"layer_01j00000000000000000000001", `{"root":"/repo","deps_layer_id":"layer_01j00000000000000000000001"}`},
+	} {
+		raw, err := json.Marshal(RuntimeWorkspace{Root: "/repo", DepsLayerID: tc.id})
+		if err != nil || string(raw) != tc.want {
+			t.Errorf("workspace=%s err=%v want=%s", raw, err, tc.want)
+		}
+	}
+}

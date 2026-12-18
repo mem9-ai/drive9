@@ -3630,29 +3630,18 @@ func TestLegacyInterruptibleMutationsFlagHelpDocumentsDataCommitScope(t *testing
 	}
 }
 
-func TestMountCmdPassesPublishedToolSeeds(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
-	server, id := mountLayerRefFixture(t)
-	old := mountFuse
-	t.Cleanup(func() { mountFuse = old })
-	var got map[string]string
-	mountFuse = func(opts *mountFuseOptions) error {
-		got = opts.PublishedTools
-		return nil
+func TestMountRejectsPublishedToolFlags(t *testing.T) {
+	// MountCmd uses flag.ExitOnError, so parse each retired flag in a subprocess.
+	if arg := os.Getenv("DRIVE9_TEST_RETIRED_MOUNT_FLAG"); arg != "" {
+		_ = MountCmd([]string{arg, "--help"})
+		return
 	}
-	err := MountCmd([]string{"--foreground", "--mode=fuse", "--server", server,
-		"--api-key", "fixture", "--profile=coding-agent", "--no-auto-unpack",
-		"--published-tool", "/deps/go=" + id, t.TempDir()})
-	if err != nil || len(got) != 1 || got["/deps/go"] != id {
-		t.Fatalf("published tool seeds = %v, mount error = %v", got, err)
-	}
-}
-
-func TestMountCmdRejectsPublishedToolsOnObjectMount(t *testing.T) {
 	for _, arg := range []string{"--published-tools", "--published-tool=/deps/go=layer_01j00000000000000000000001"} {
-		err := MountCmd([]string{"--foreground", "--mode=fuse", arg, "s3://test-bucket/prefix/", t.TempDir()})
-		if err == nil || !strings.Contains(err.Error(), "published tools require") {
-			t.Fatalf("object mount with %s: %v", arg, err)
+		cmd := exec.Command(os.Args[0], "-test.run=^TestMountRejectsPublishedToolFlags$")
+		cmd.Env = append(os.Environ(), "DRIVE9_TEST_RETIRED_MOUNT_FLAG="+arg)
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "flag provided but not defined: -published-tool") {
+			t.Errorf("%s: %v %s", arg, err, out)
 		}
 	}
 }

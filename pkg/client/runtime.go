@@ -37,8 +37,10 @@ type RuntimeWorkspace struct {
 	// Root is the Drive9 directory, for example "/repo". Empty means "/".
 	Root string `json:"root,omitempty"`
 	// LayerID selects one LayerFS view of the workspace.
-	LayerID  string `json:"layer_id,omitempty"`
-	ReadOnly bool   `json:"read_only,omitempty"`
+	LayerID string `json:"layer_id,omitempty"`
+	// DepsLayerID selects a read-only published tool layer on the main view.
+	DepsLayerID string `json:"deps_layer_id,omitempty"`
+	ReadOnly    bool   `json:"read_only,omitempty"`
 }
 
 // ExecRequest describes one command. Set either Argv or Command: Argv is run
@@ -54,6 +56,8 @@ type ExecRequest struct {
 	TimeoutMS int64             `json:"timeout_ms,omitempty"`
 	// Fresh starts in a new sandbox instead of reusing the warm one.
 	Fresh bool `json:"fresh,omitempty"`
+	// Sandbox selects the provider. An empty value leaves the choice to the server.
+	Sandbox string `json:"sandbox,omitempty"`
 }
 
 // ExecStarted is reported once the command is running.

@@ -62,7 +62,7 @@ func newEmptyToolMount(t *testing.T) *mountView {
 	}))
 	t.Cleanup(srv.Close)
 	cfg := MountConfig{Server: srv.URL, APIKey: "fixture", MountPoint: filepath.Join(t.TempDir(), "mount"),
-		RemoteRoot: "/", CacheDir: t.TempDir(), PublishedTools: map[string]string{}, Extensions: []string{"core", "xattr", "extent"}}
+		RemoteRoot: "/", CacheDir: t.TempDir(), Extensions: []string{"core", "xattr", "extent"}}
 	view, err := prepareMountView(t.Context(), cfg, client.New(srv.URL, cfg.APIKey), "extent-review")
 	if err != nil {
 		t.Fatal(err)
