@@ -60,6 +60,15 @@ func (w *Writeback) WaitAsyncNamespacePath(ctx context.Context, path string) err
 	return w.asyncNS.WaitPath(ctx, path)
 }
 
+// AsyncNamespaceWaiterCount reports how many callers are currently parked in
+// asyncNamespaceQueue waits. Safe to call when asyncNS is nil.
+func (w *Writeback) AsyncNamespaceWaiterCount() int {
+	if w == nil || w.asyncNS == nil {
+		return 0
+	}
+	return w.asyncNS.WaiterCount()
+}
+
 // ClearAsyncNamespaceTombstone drops any exclusive-mode async-delete tombstone
 // for path after an upper data plane (such as extent) creates a fresh object
 // at path above writeback. Safe to call when exclusive async namespace mode is
