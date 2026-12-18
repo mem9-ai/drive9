@@ -56,14 +56,17 @@
   },
   "devDependencies": {
     "@types/node": "^25.6.0",
-    "just-bash": "3.6.0",
+    "just-bash": "3.6.5",
     "msw": "^2.7",
     "tsup": "^8.4",
     "typescript": "^5.8",
     "unkernel": "0.3.0-261202-b033dc7",
-    "vitest": "^3.1"
+    "vitest": "^4.1.11"
   },
   "engines": {
     "node": ">=18"
+  },
+  "overrides": {
+    "esbuild": "^0.28.1"
   }
 }
