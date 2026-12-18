@@ -2986,7 +2986,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if w.exclusiveAsyncNS() && w.asyncNS.IsTombstoned(op.Path) && !w.hasPendingLocalState(op.Path) {
 				return fs.Result{}, fs.ErrNotFound
 			}
-			if w.asyncNS != nil && isWritableOpen && w.asyncNS.HasPendingChmod(op.Path) {
+			if w.asyncNS != nil && isWritableOpen && w.asyncNS.HasActiveChmod(op.Path) {
 				if err := w.asyncNS.WaitExactPathIgnoringChmodFailures(ctx, op.Path); err != nil {
 					return fs.Result{}, mapErr(err)
 				}
@@ -3198,7 +3198,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			return fs.Result{}, statErr
 		}
 		if statErr == nil {
-			if w.asyncNS != nil && isWritableOpen && w.asyncNS.HasPendingChmod(op.Path) {
+			if w.asyncNS != nil && isWritableOpen && w.asyncNS.HasActiveChmod(op.Path) {
 				if err := w.asyncNS.WaitExactPathIgnoringChmodFailures(ctx, op.Path); err != nil {
 					return fs.Result{}, mapErr(err)
 				}

@@ -54,6 +54,7 @@ type asyncNSOp struct {
 	hasPrevMode    bool
 	isDir          bool
 	remoteMayExist bool
+	reverting      bool
 }
 
 type pendingDirState struct {
@@ -358,6 +359,13 @@ func (q *asyncNamespaceQueue) EnqueueChmodChecked(path string, isDir bool, mode,
 	inheritedInFlight := false
 	for _, act := range q.inFlight {
 		if act.path == p && act.kind == nsOpChmod {
+			if act.reverting {
+				// A predecessor already claimed rollback ownership and is
+				// executing its revert callback outside q.mu; decline async
+				// admission so the caller falls back synchronously and waits
+				// until rollback settles.
+				return false, nil
+			}
 			pm = act.prevMode
 			hasPrevMode = act.hasPrevMode
 			inheritedInFlight = true
@@ -407,6 +415,28 @@ func (q *asyncNamespaceQueue) PendingChmod(path string) (uint32, bool) {
 func (q *asyncNamespaceQueue) HasPendingChmod(path string) bool {
 	_, ok := q.PendingChmod(path)
 	return ok
+}
+
+// HasActiveChmod reports whether path has a pending chmod overlay or an
+// in-flight chmod (including one currently running its rollback callback after
+// retiring pendingChmods). Used by writable-open ordering gates so opens do
+// not slip past an active rollback and observe a rejected mode.
+func (q *asyncNamespaceQueue) HasActiveChmod(path string) bool {
+	if q == nil {
+		return false
+	}
+	p := nsCleanPath(path)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if _, ok := q.pendingChmods[p]; ok && !q.isTombstonedLocked(p) {
+		return true
+	}
+	for _, act := range q.inFlight {
+		if act.kind == nsOpChmod && act.path == p {
+			return true
+		}
+	}
+	return false
 }
 
 // BeginChmodStat registers an in-flight remote stat/lookup/open for path so
@@ -1329,6 +1359,9 @@ func (q *asyncNamespaceQueue) worker() {
 							break
 						}
 					}
+				}
+				if stillCurrentChmod {
+					op.reverting = true
 				}
 				if st, ok := q.pendingChmods[op.path]; ok && st.seq == op.seq {
 					delete(q.pendingChmods, op.path)

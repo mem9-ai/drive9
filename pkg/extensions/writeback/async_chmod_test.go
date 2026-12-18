@@ -2069,3 +2069,60 @@ func TestAsyncChmodStaleBaselineAfterRevertDeclinesAsyncEnqueue(t *testing.T) {
 		t.Fatalf("WaitIdle: %v", err)
 	}
 }
+
+func TestAsyncChmodActiveRollbackBlocksSuccessorAdmissionAndKeepsHasActiveChmod(t *testing.T) {
+	revertEntered := make(chan struct{})
+	revertGate := make(chan struct{})
+	var revertOnce sync.Once
+	unlockRevert := func() { revertOnce.Do(func() { close(revertGate) }) }
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	q := newAsyncNamespaceQueue(cl, "/", 2, nil)
+	q.onChmodRevert = func(path string, outcome asyncChmodOutcome, stillCurrent bool, prevMode uint32, hasPrevMode bool) {
+		close(revertEntered)
+		<-revertGate
+	}
+	t.Cleanup(q.Stop)
+	t.Cleanup(unlockRevert)
+
+	if err := q.EnqueueChmodWithPrev("/d", true, 0o700, 0o770, true); err != nil {
+		t.Fatalf("EnqueueChmodWithPrev: %v", err)
+	}
+	select {
+	case <-revertEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for rollback callback to start")
+	}
+
+	// While rollback callback is running:
+	// 1. PendingChmod overlay is already retired (EndChmodStat won't republish 0700).
+	if q.HasPendingChmod("/d") {
+		t.Fatal("HasPendingChmod(/d) = true during rollback callback, want false")
+	}
+	// 2. HasActiveChmod is still true so writable opens still wait for rollback.
+	if !q.HasActiveChmod("/d") {
+		t.Fatal("HasActiveChmod(/d) = false during rollback callback, want true")
+	}
+	// 3. EnqueueChmodChecked declines successor admission while predecessor is reverting.
+	enqueued, err := q.EnqueueChmodChecked("/d", true, 0o750, 0o770, true, nil)
+	if err != nil || enqueued {
+		t.Fatalf("EnqueueChmodChecked during active rollback = (%v, %v), want (false, nil)", enqueued, err)
+	}
+
+	unlockRevert()
+	if err := q.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
+	}
+	if q.HasActiveChmod("/d") {
+		t.Fatal("HasActiveChmod(/d) = true after WaitIdle, want false")
+	}
+}

@@ -129,4 +129,23 @@ func TestUpdateModeDoesNotTurnExpiredListingRowIntoCompleteMiss(t *testing.T) {
 	if _, kind := dc.LookupNamespace("/rm", "gone.txt"); kind != fs.LookupCompleteMiss {
 		t.Fatalf("LookupNamespace(/rm, gone.txt) after Remove = %v, want LookupCompleteMiss", kind)
 	}
+
+	// If a newer listing L2 supersedes L1 after an expired mode-stamped row,
+	// L1 (staleInstall=true) must NOT serve the obsolete item from L1.
+	dc.Put("/stale", []fs.DirEntryInfo{
+		{Name: "a.txt", Size: 10, Rev: 1, Mode: 0o644, HasMode: true},
+	})
+	reqL1 := dc.BeginRequest("/stale")
+	if !dc.UpdateMode("/stale", "a.txt", 0o755, time.Time{}) {
+		t.Fatal("UpdateMode(/stale, a.txt) returned false")
+	}
+	now = now.Add(11 * time.Second)
+	reqL2 := dc.BeginRequest("/stale")
+	dc.PutListing("/stale", nil, reqL2)
+	servedL1 := dc.PutListing("/stale", []fs.DirEntryInfo{
+		{Name: "a.txt", Size: 10, Rev: 1, Mode: 0o644, HasMode: true},
+	}, reqL1)
+	if len(servedL1) != 0 {
+		t.Fatalf("stale listing L1 served obsolete expired mode-stamped row after newer empty listing L2: %+v", servedL1)
+	}
 }

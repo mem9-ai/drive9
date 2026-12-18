@@ -397,10 +397,11 @@ func (dc *DirCache) putListingLocked(dirPath string, items []fs.DirEntryInfo, re
 			// the response's stale pre-chmod mode. If the row already expired
 			// out of entry.items, it was NOT locally removed, so do not mark
 			// the listing complete (which would turn a live file into a false
-			// LookupCompleteMiss) and keep the server item in this reply.
+			// LookupCompleteMiss) and keep the server item in this reply unless
+			// a newer listing install already superseded this response.
 			if local, live := entry.items[item.Name]; live {
 				served[item.Name] = local
-			} else {
+			} else if !staleInstall {
 				complete = false
 				served[item.Name] = item
 			}
