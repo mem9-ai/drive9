@@ -61,7 +61,7 @@
     "tsup": "^9.0.0",
     "typescript": "^5.8",
     "unkernel": "0.3.0-261202-b033dc7",
-    "vitest": "^4.1.11"
+    "vitest": "4.1.12"
   },
   "engines": {
     "node": ">=18"
