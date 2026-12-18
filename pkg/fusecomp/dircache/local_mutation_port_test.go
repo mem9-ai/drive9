@@ -71,3 +71,62 @@ func TestUpdateModePreservesLocalMutationAndFreshUntil(t *testing.T) {
 		t.Fatalf("UpdateMode created row for absent entry: kind=%v", kind)
 	}
 }
+
+func TestUpdateModeDoesNotTurnExpiredListingRowIntoCompleteMiss(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	dc := New(10 * time.Second)
+	dc.now = func() time.Time { return now }
+
+	dc.Put("/d", []fs.DirEntryInfo{
+		{Name: "a.txt", Size: 10, Rev: 1, Mode: 0o644, HasMode: true},
+		{Name: "b.txt", Size: 20, Rev: 1, Mode: 0o644, HasMode: true},
+	})
+
+	// Start a listing request while a.txt is cached (inFlight > 0).
+	req := dc.BeginRequest("/d")
+
+	// Chmod a.txt (mode-only stamp; does not extend FreshUntil).
+	if !dc.UpdateMode("/d", "a.txt", 0o755, time.Time{}) {
+		t.Fatal("UpdateMode on cached a.txt returned false")
+	}
+
+	// Advance clock past a.txt's original TTL so prune removes a.txt before the
+	// older listing response arrives.
+	now = now.Add(11 * time.Second)
+
+	served := dc.PutListing("/d", []fs.DirEntryInfo{
+		{Name: "a.txt", Size: 10, Rev: 1, Mode: 0o644, HasMode: true},
+		{Name: "b.txt", Size: 20, Rev: 1, Mode: 0o644, HasMode: true},
+	}, req)
+	// a.txt must still appear in the served listing reply, must NOT be
+	// installed with the stale 0644 mode, and Lookup must NOT report a false
+	// LookupCompleteMiss (ENOENT).
+	sawServedA := false
+	for _, item := range served {
+		if item.Name == "a.txt" {
+			sawServedA = true
+		}
+	}
+	if !sawServedA {
+		t.Fatalf("served listing omitted live a.txt: %+v", served)
+	}
+	if item, kind := dc.LookupNamespace("/d", "a.txt"); kind == fs.LookupPositive || kind == fs.LookupCompleteMiss {
+		t.Fatalf("LookupNamespace(/d, a.txt) = (%+v, %v), want partial/none miss (not stale positive or false complete-miss)", item, kind)
+	}
+
+	// Contrast: a genuine local Remove during an in-flight listing STILL keeps
+	// the listing complete so the deleted name is reported absent.
+	dc.Put("/rm", []fs.DirEntryInfo{
+		{Name: "gone.txt", Size: 5, Rev: 1, Mode: 0o644, HasMode: true},
+		{Name: "stay.txt", Size: 5, Rev: 1, Mode: 0o644, HasMode: true},
+	})
+	reqRm := dc.BeginRequest("/rm")
+	dc.Remove("/rm", "gone.txt")
+	dc.PutListing("/rm", []fs.DirEntryInfo{
+		{Name: "gone.txt", Size: 5, Rev: 1, Mode: 0o644, HasMode: true},
+		{Name: "stay.txt", Size: 5, Rev: 1, Mode: 0o644, HasMode: true},
+	}, reqRm)
+	if _, kind := dc.LookupNamespace("/rm", "gone.txt"); kind != fs.LookupCompleteMiss {
+		t.Fatalf("LookupNamespace(/rm, gone.txt) after Remove = %v, want LookupCompleteMiss", kind)
+	}
+}

@@ -233,9 +233,10 @@ type Writeback struct {
 	// asyncNS executes asynchronous Chmod in all PolicyWriteBack mounts and
 	// exclusive-mode namespace mutations (Mkdir/Unlink/Rmdir) with causal
 	// ordering; nil unless PolicyWriteBack && Client != nil.
-	asyncNS        *asyncNamespaceQueue
-	chmodForbidden atomic.Bool
-	chmodRevertGen atomic.Uint64
+	asyncNS          *asyncNamespaceQueue
+	chmodForbidden   atomic.Bool
+	chmodRevertGen   atomic.Uint64
+	authResetPending atomic.Bool
 	// promotedMu/promotedAt tracks paths recently promoted to extent layout so
 	// an open racing between extent.Do and writeback.Do still re-checks extent.
 	promotedMu sync.Mutex
@@ -858,6 +859,7 @@ func New(opts Options) (*Writeback, error) {
 	if opts.Policy == PolicyWriteBack && opts.Client != nil {
 		w.asyncNS = newAsyncNamespaceQueue(opts.Client, root, opts.UploadConcurrency, w.perfShim)
 		w.asyncNS.onChmodRevert = w.onAsyncChmodRevert
+		w.asyncNS.onUnauthorized = w.onAsyncNSUnauthorized
 	}
 	if w.wbCache != nil {
 		// A staged pair dropped by a plain read (Get/GetView/ListPending) is the
@@ -2985,7 +2987,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				return fs.Result{}, fs.ErrNotFound
 			}
 			if w.asyncNS != nil && isWritableOpen && w.asyncNS.HasPendingChmod(op.Path) {
-				if err := w.asyncNS.WaitExactPath(ctx, op.Path); err != nil {
+				if err := w.asyncNS.WaitExactPathIgnoringChmodFailures(ctx, op.Path); err != nil {
 					return fs.Result{}, mapErr(err)
 				}
 			}
@@ -3197,7 +3199,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		}
 		if statErr == nil {
 			if w.asyncNS != nil && isWritableOpen && w.asyncNS.HasPendingChmod(op.Path) {
-				if err := w.asyncNS.WaitExactPath(ctx, op.Path); err != nil {
+				if err := w.asyncNS.WaitExactPathIgnoringChmodFailures(ctx, op.Path); err != nil {
 					return fs.Result{}, mapErr(err)
 				}
 			}
@@ -4369,7 +4371,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			}
 			if w.asyncNS != nil {
 				for _, p := range truncAliases {
-					if err := w.asyncNS.WaitExactPath(ctx, p); err != nil {
+					if err := w.asyncNS.WaitExactPathIgnoringChmodFailures(ctx, p); err != nil {
 						return fs.Result{}, mapErr(err)
 					}
 				}

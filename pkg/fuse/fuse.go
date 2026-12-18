@@ -514,11 +514,28 @@ func (f *FS) onRemovedPath(e fs.Event) {
 	}
 	if e.Kind == fs.EventInvalidated && e.ClearMode {
 		var invalidateIno uint64
+		var invalidateParentIno uint64
+		var invalidateBase string
 		f.modeRevertMu.Lock()
 		if ino, ok := f.inodes.GetInode(e.Path); ok {
 			f.inodes.BumpModeRevertGen(ino)
 			f.inodes.InvalidateRevision(ino)
-			if e.HasRestoreMode {
+			if e.TargetNotFound {
+				if entry, eok := f.inodes.GetEntry(ino); eok && entry.IsDir && ino != 1 {
+					// Retire the vanished directory binding so localDirAttrs
+					// stops serving the deleted directory as existing without
+					// issuing a remote directory HEAD.
+					f.inodes.RemoveDirLink(e.Path)
+				} else {
+					f.inodes.ClearMode(ino)
+				}
+				if pIno, pok := f.inodes.GetInode(parentDirOf(e.Path)); pok {
+					if base := pathpkg.Base(e.Path); base != "" && base != "/" && base != "." {
+						invalidateParentIno = pIno
+						invalidateBase = base
+					}
+				}
+			} else if e.HasRestoreMode {
 				f.inodes.RestoreMode(ino, e.RestoreMode)
 			} else {
 				f.inodes.ClearMode(ino)
@@ -530,7 +547,9 @@ func (f *FS) onRemovedPath(e fs.Event) {
 			f.Ctx.DirCache.InvalidatePrefix(e.Path)
 		}
 		f.modeRevertMu.Unlock()
-		if invalidateIno != 0 {
+		if invalidateParentIno != 0 {
+			f.InvalidateEntry(invalidateParentIno, invalidateBase)
+		} else if invalidateIno != 0 {
 			f.InvalidateAttr(invalidateIno)
 		}
 		return
@@ -1939,6 +1958,7 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	}
 	ctx, cf := fuseCtx(cancel)
 	defer cf()
+	preModeRevertGen := f.inodes.ModeRevertGen(input.NodeId)
 	var res fs.Result
 	var st gofuse.Status
 	deadline := time.Now().Add(namespaceViewQuietWait)
@@ -2019,20 +2039,26 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 			mode |= syscall.S_IFREG
 		}
 	}
-	f.inodes.UpdateMode(input.NodeId, mode)
+	f.modeRevertMu.Lock()
+	modeReverted := f.inodes.ModeRevertGen(input.NodeId) != preModeRevertGen
+	if !modeReverted {
+		f.inodes.UpdateMode(input.NodeId, mode)
+	}
 	if f.tools != nil && res.Attr.IsDir() {
 		f.inodes.setProjectedDir(input.NodeId, res.Attr.IsProjectedDirectory())
 	}
 	if res.Attr.ResourceID != "" || res.Attr.Nlink > 0 {
 		f.inodes.SetIdentityWithKind(input.NodeId, res.Attr.ResourceID, res.Attr.Nlink, res.Attr.IsDir())
 	}
-	if cachePathAttrs {
+	if cachePathAttrs && !modeReverted {
 		f.rememberPublishedAttrsLocked(path, input.NodeId, res.Attr)
 	}
+	f.modeRevertMu.Unlock()
 	f.fillAttr(*res.Attr, input.NodeId, &out.Attr)
-	out.SetTimeout(f.attrTTL)
-	if routed {
+	if routed || modeReverted {
 		out.SetTimeout(0)
+	} else {
+		out.SetTimeout(f.attrTTL)
 	}
 	return gofuse.OK
 }

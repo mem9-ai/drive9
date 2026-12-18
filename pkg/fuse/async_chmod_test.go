@@ -685,3 +685,114 @@ func TestFuseAsyncChmodPerInodeRollbackTerminal500AndListingRevalidation(t *test
 		t.Fatalf("GetAttr(/errdir) mode after terminal 500 = %o, want reverted 0770", errDirGA.Mode&0o777)
 	}
 }
+
+func TestFuseAsyncChmodVanishedDir404DetachesAndGetAttrRespectsRollback(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.SeedDir("/vanished", 0o755)
+	b.Seed("/race.txt", []byte("race-bytes"))
+	b.SetNodeMode("/race.txt", 0o644)
+
+	var (
+		vanishedRemote atomic.Bool
+		headHookActive atomic.Bool
+		headHit        = make(chan struct{}, 2)
+		headGate       = make(chan struct{})
+		headOnce       sync.Once
+	)
+	unlockHead := func() { headOnce.Do(func() { close(headGate) }) }
+
+	rt, _ := newDefaultWritebackChmodRuntime(t, b, func(w http.ResponseWriter, r *http.Request) bool {
+		p := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/fs"), "/")
+		if p == "/vanished" && vanishedRemote.Load() {
+			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+			return true
+		}
+		if r.Method == http.MethodHead && p == "/race.txt" && headHookActive.Load() {
+			headHookActive.Store(false)
+			headHit <- struct{}{}
+			<-headGate
+		}
+		return false
+	})
+	t.Cleanup(unlockHead)
+	f := rt.fs
+	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+
+	// 1. Vanished directory: 404-dropped async chmod detaches the directory
+	//    binding so localDirAttrs no longer serves it as existing.
+	var dirOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "vanished", &dirOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/vanished) = %v", st)
+	}
+	// Simulate another client deleting /vanished on the server.
+	vanishedRemote.Store(true)
+
+	var attrOut gofuse.AttrOut
+	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: dirOut.NodeId, Caller: caller},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o700,
+		},
+	}, &attrOut); st != gofuse.OK {
+		t.Fatalf("SetAttr(/vanished) = %v", st)
+	}
+	if dr := f.Drain(context.Background()); !dr.OK {
+		t.Fatalf("Drain after 404-dropped dir chmod should succeed, got %+v", dr)
+	}
+	var gaDir gofuse.AttrOut
+	if st := f.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: dirOut.NodeId, Caller: caller}}, &gaDir); st != gofuse.ENOENT {
+		t.Fatalf("GetAttr(/vanished) after 404-dropped chmod = %v, want ENOENT (localDirAttrs must not keep serving vanished dir)", st)
+	}
+	var reLookup gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "vanished", &reLookup); st != gofuse.ENOENT {
+		t.Fatalf("Lookup(/vanished) after 404-dropped chmod = %v, want ENOENT", st)
+	}
+
+	// 2. Concurrent GetAttr racing a ClearMode rollback must NOT overwrite the
+	//    restored inode mode or grant a non-zero attrTTL.
+	var raceOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "race.txt", &raceOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/race.txt) = %v", st)
+	}
+	// Make server temporarily report 0600 on HEAD while rollback restores 0644 mid-GetAttr.
+	b.SetNodeMode("/race.txt", 0o600)
+	f.Ctx.DirCache.InvalidateAll()
+	headHookActive.Store(true)
+
+	type gaRes struct {
+		st  gofuse.Status
+		out gofuse.AttrOut
+	}
+	gaCh := make(chan gaRes, 1)
+	go func() {
+		var out gofuse.AttrOut
+		st := f.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: raceOut.NodeId, Caller: caller}}, &out)
+		gaCh <- gaRes{st: st, out: out}
+	}()
+	select {
+	case <-headHit:
+	case <-time.After(3 * time.Second):
+		unlockHead()
+		t.Fatal("timed out waiting for HEAD /race.txt")
+	}
+	// Emit rollback restoring 0644 while GetAttr is in flight.
+	f.events.Emit(fs.Event{
+		Kind:           fs.EventInvalidated,
+		Path:           "/race.txt",
+		ClearMode:      true,
+		RestoreMode:    0o644,
+		HasRestoreMode: true,
+	})
+	unlockHead()
+	res := <-gaCh
+	if res.st != gofuse.OK {
+		t.Fatalf("GetAttr(/race.txt) = %v", res.st)
+	}
+	if res.out.AttrValid != 0 || res.out.AttrValidNsec != 0 {
+		t.Fatalf("GetAttr(/race.txt) returned non-zero timeout (%d.%d) across concurrent rollback, want 0", res.out.AttrValid, res.out.AttrValidNsec)
+	}
+	if e, ok := f.inodes.GetEntry(raceOut.NodeId); !ok || !e.HasMode || e.Mode&0o777 != 0o644 {
+		t.Fatalf("/race.txt inode mode after concurrent rollback = (ok=%v has=%v mode=%o), want restored 0644", ok, e.HasMode, e.Mode&0o777)
+	}
+}

@@ -98,13 +98,14 @@ type asyncNSFailure struct {
 }
 
 type asyncNamespaceQueue struct {
-	client        *client.Client
-	remoteRoot    string
-	perf          *fusePerfCounters
-	workerCount   int
-	onChmodRevert func(path string, outcome asyncChmodOutcome, stillCurrent bool, prevMode uint32, hasPrevMode bool)
-	cancelCtx     context.Context
-	cancel        context.CancelFunc
+	client         *client.Client
+	remoteRoot     string
+	perf           *fusePerfCounters
+	workerCount    int
+	onChmodRevert  func(path string, outcome asyncChmodOutcome, stillCurrent bool, prevMode uint32, hasPrevMode bool)
+	onUnauthorized func()
+	cancelCtx      context.Context
+	cancel         context.CancelFunc
 
 	mu               sync.Mutex
 	cond             *sync.Cond
@@ -299,8 +300,18 @@ func (q *asyncNamespaceQueue) EnqueueChmod(path string, isDir bool, mode uint32)
 }
 
 func (q *asyncNamespaceQueue) EnqueueChmodWithPrev(path string, isDir bool, mode, prevMode uint32, hasPrevMode bool) error {
+	_, err := q.EnqueueChmodChecked(path, isDir, mode, prevMode, hasPrevMode, nil)
+	return err
+}
+
+// EnqueueChmodChecked enqueues an async chmod like EnqueueChmodWithPrev, but if
+// no predecessor chmod for path is still queued or in flight and
+// isBaselineStale reports true (a predecessor reverted between target sampling
+// and enqueue), it declines to enqueue and returns (false, nil) so the caller
+// can fall back synchronously instead of recording a rejected mode as prevMode.
+func (q *asyncNamespaceQueue) EnqueueChmodChecked(path string, isDir bool, mode, prevMode uint32, hasPrevMode bool, isBaselineStale func() bool) (bool, error) {
 	if q == nil {
-		return nil
+		return true, nil
 	}
 	p := nsCleanPath(path)
 	m := mode & 0o7777
@@ -308,15 +319,15 @@ func (q *asyncNamespaceQueue) EnqueueChmodWithPrev(path string, isDir bool, mode
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.abandoned {
-		return errLayerRolledBack
+		return false, errLayerRolledBack
 	}
 	if q.stopped {
-		return fmt.Errorf("writeback async namespace queue stopped")
+		return false, fmt.Errorf("writeback async namespace queue stopped")
 	}
 	// Coalesce into the latest queued op on the exact same path in O(1):
 	// - queued Mkdir (dir only): fold mode directly into the mkdir (0 extra HTTP).
 	// - queued Chmod: overwrite the target mode in place (0 extra HTTP) while
-	//   preserving the original pre-chmod remote mode for 403 revert.
+	//   preserving the original pre-chmod remote mode for rollback.
 	// Preserve any recorded structural failure (Mkdir/Delete/Rmdir); only a
 	// prior chmod failure is superseded by a new chmod.
 	if last := q.lastQueuedByPath[p]; last != nil {
@@ -326,21 +337,17 @@ func (q *asyncNamespaceQueue) EnqueueChmodWithPrev(path string, isDir bool, mode
 				st.mode = m
 			}
 			q.clearChmodFailureLocked(p, 0)
-			return nil
+			return true, nil
 		}
 		if last.kind == nsOpChmod {
 			last.mode = m
 			last.isDir = isDir
-			if !last.hasPrevMode && hasPrevMode {
-				last.prevMode = pm
-				last.hasPrevMode = true
-			}
 			if st, ok := q.pendingChmods[p]; ok && st.seq == last.seq {
 				st.mode = m
 				st.isDir = isDir
 			}
 			q.clearChmodFailureLocked(p, 0)
-			return nil
+			return true, nil
 		}
 	}
 	// If an earlier chmod on the same path is already in flight, inherit its
@@ -348,12 +355,17 @@ func (q *asyncNamespaceQueue) EnqueueChmodWithPrev(path string, isDir bool, mode
 	// the earlier chmod's unapplied optimistic mode. If the earlier chmod
 	// succeeds on the server, worker completion advances this op's prevMode
 	// to the earlier chmod's applied mode.
+	inheritedInFlight := false
 	for _, act := range q.inFlight {
 		if act.path == p && act.kind == nsOpChmod {
 			pm = act.prevMode
 			hasPrevMode = act.hasPrevMode
+			inheritedInFlight = true
 			break
 		}
+	}
+	if !inheritedInFlight && isBaselineStale != nil && isBaselineStale() {
+		return false, nil
 	}
 	q.nextSeq++
 	seq := q.nextSeq
@@ -376,7 +388,7 @@ func (q *asyncNamespaceQueue) EnqueueChmodWithPrev(path string, isDir bool, mode
 	q.enqueueLocked(op)
 	q.ensureWorkersLocked()
 	q.cond.Broadcast()
-	return nil
+	return true, nil
 }
 
 func (q *asyncNamespaceQueue) PendingChmod(path string) (uint32, bool) {
@@ -926,10 +938,12 @@ func (q *asyncNamespaceQueue) hasExactPathLocked(p string) bool {
 	return false
 }
 
-// WaitExactPath blocks until every queued or in-flight operation on the exact
-// path completes (ignoring unrelated ancestor directory ops such as a pending
-// parent chmod).
-func (q *asyncNamespaceQueue) WaitExactPath(ctx context.Context, path string) error {
+// WaitExactPathIgnoringChmodFailures blocks until every queued or in-flight
+// operation on the exact path completes (ignoring unrelated ancestor directory
+// ops such as a pending parent chmod), returning context errors and structural
+// failures while ignoring settled chmod-only errors so truncate and writable
+// opens can proceed after a failed chmod has already reverted/settled.
+func (q *asyncNamespaceQueue) WaitExactPathIgnoringChmodFailures(ctx context.Context, path string) error {
 	if q == nil {
 		return nil
 	}
@@ -941,7 +955,7 @@ func (q *asyncNamespaceQueue) WaitExactPath(ctx context.Context, path string) er
 	}); err != nil {
 		return err
 	}
-	if f, ok := q.failedByPath[p]; ok {
+	if f, ok := q.failedByPath[p]; ok && f.kind != nsOpChmod {
 		return f.err
 	}
 	return nil
@@ -1288,11 +1302,16 @@ func (q *asyncNamespaceQueue) worker() {
 		q.mu.Unlock()
 
 		chmodOutcome, err := q.executeOp(op)
+		if err != nil && !q.isAbandoned() {
+			q.notifyUnauthorizedIf401(err)
+		}
 
 		// Run chmod rollback/invalidation callbacks OUTSIDE q.mu while op is
 		// still in q.inFlight so WaitPath/WaitIdle/Drain cannot observe
 		// completion until chmodForbidden (for 403) and cache/inode reverts
-		// have settled.
+		// have settled. Retire pendingChmods BEFORE invoking the rollback so
+		// an overlapping EndChmodStat cannot republish the rejected mode while
+		// rollback is running.
 		if op.kind == nsOpChmod && (chmodOutcome == chmodOutcomeForbidden ||
 			chmodOutcome == chmodOutcomeFailed ||
 			chmodOutcome == chmodOutcomeNotFoundDropped) {
@@ -1310,6 +1329,9 @@ func (q *asyncNamespaceQueue) worker() {
 							break
 						}
 					}
+				}
+				if st, ok := q.pendingChmods[op.path]; ok && st.seq == op.seq {
+					delete(q.pendingChmods, op.path)
 				}
 			}
 			q.mu.Unlock()
@@ -1390,6 +1412,16 @@ func (q *asyncNamespaceQueue) worker() {
 		}
 		q.cond.Broadcast()
 		q.mu.Unlock()
+	}
+}
+
+func (q *asyncNamespaceQueue) notifyUnauthorizedIf401(err error) {
+	if err == nil || q.onUnauthorized == nil {
+		return
+	}
+	var se *client.StatusError
+	if errors.As(err, &se) && se.StatusCode == http.StatusUnauthorized {
+		q.onUnauthorized()
 	}
 }
 

@@ -1878,3 +1878,194 @@ func TestAsyncChmodTerminal500RevertsLocalModeAndFailsDrain(t *testing.T) {
 		t.Fatal("DirCache row for /errdir was not invalidated on terminal 500 chmod")
 	}
 }
+
+func TestAsyncChmod401EmitsKernelInvalidateCheckoutReset(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/auth.txt", []byte("data"))
+	b.SetNodeMode("/auth.txt", 0o644)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && (r.URL.Query().Has("chmod") || r.URL.Query().Has("mkdir")) {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	bus := fs.NewEventBus()
+	resetCh := make(chan fs.Event, 4)
+	bus.On(fs.EventCheckout, func(e fs.Event) {
+		resetCh <- e
+	})
+
+	cl := client.New(ts.URL, "")
+	dc := dircache.New(30 * time.Second)
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/"})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	coreExt.Attach(dc)
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		Client:              cl,
+		RemoteRoot:          "/",
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		UploadConcurrency:   2,
+		Events:              bus,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	wb.SetNamespaceCache(dc)
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+	warmDirCache(t, ctx, ch, dc, "/")
+
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/auth.txt", HasMode: true, Mode: 0o755, Size: -1}); err != nil {
+		t.Fatalf("async chmod: %v", err)
+	}
+	if err := wb.Drain(ctx); err == nil {
+		t.Fatal("Drain succeeded after 401 async chmod, want error")
+	}
+	select {
+	case ev := <-resetCh:
+		if !ev.KernelInvalidate || ev.Path != "/" {
+			t.Fatalf("401 EventCheckout = %+v, want KernelInvalidate=true Path=/", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for EventCheckout(KernelInvalidate=true) on 401 async chmod")
+	}
+}
+
+func TestAsyncChmodTruncateAndWritableOpenProceedAfterSettledChmodFailure(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/trunc.txt", []byte("hello-world"))
+	b.SetNodeMode("/trunc.txt", 0o644)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			http.Error(w, "chmod unavailable", http.StatusInternalServerError)
+			return
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	dc := dircache.New(30 * time.Second)
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/"})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	coreExt.Attach(dc)
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		Client:              cl,
+		RemoteRoot:          "/",
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		UploadConcurrency:   2,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	wb.SetNamespaceCache(dc)
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+	warmDirCache(t, ctx, ch, dc, "/")
+
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/trunc.txt", HasMode: true, Mode: 0o755, Size: -1}); err != nil {
+		t.Fatalf("async chmod: %v", err)
+	}
+	if err := wb.Drain(ctx); err == nil {
+		t.Fatal("expected Drain to report settled 500 chmod error")
+	}
+
+	// Path-based truncate and writable open must NOT be wedged by the settled
+	// chmod-only failure.
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/trunc.txt", HasSize: true, Size: 5}); err != nil {
+		t.Fatalf("path truncate after settled chmod failure = %v, want nil", err)
+	}
+	if n, ok := b.Node("/trunc.txt"); !ok || string(n.Data) != "hello" {
+		t.Fatalf("remote /trunc.txt after truncate = (%v, %q), want \"hello\"", ok, string(n.Data))
+	}
+	oRes, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/trunc.txt", Flags: uint32(syscall.O_RDWR)})
+	if err != nil {
+		t.Fatalf("writable open after settled chmod failure = %v, want nil", err)
+	}
+	if err := oRes.Handle.Release(ctx); err != nil {
+		t.Fatalf("release writable handle: %v", err)
+	}
+}
+
+func TestAsyncChmodStaleBaselineAfterRevertDeclinesAsyncEnqueue(t *testing.T) {
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	unlock := func() { gateOnce.Do(func() { close(gate) }) }
+	hit := make(chan struct{}, 2)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			hit <- struct{}{}
+			<-gate
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	q := newAsyncNamespaceQueue(cl, "/", 2, nil)
+	t.Cleanup(q.Stop)
+	t.Cleanup(unlock)
+
+	// When no predecessor is in flight and isBaselineStale returns true,
+	// EnqueueChmodChecked must decline to enqueue instead of recording a stale baseline.
+	enqueued, err := q.EnqueueChmodChecked("/d", true, 0o750, 0o700, true, func() bool { return true })
+	if err != nil || enqueued {
+		t.Fatalf("EnqueueChmodChecked with stale baseline and no in-flight op = (%v, %v), want (false, nil)", enqueued, err)
+	}
+	if q.PendingCount() != 0 {
+		t.Fatalf("PendingCount = %d, want 0 after declined enqueue", q.PendingCount())
+	}
+
+	// When a predecessor IS still in flight, EnqueueChmodChecked inherits its
+	// true prevMode (0770) even if isBaselineStale would return true.
+	if err := q.EnqueueChmodWithPrev("/d", true, 0o700, 0o770, true); err != nil {
+		t.Fatalf("EnqueueChmodWithPrev A: %v", err)
+	}
+	select {
+	case <-hit:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for chmod A")
+	}
+	enqueued, err = q.EnqueueChmodChecked("/d", true, 0o750, 0o700, true, func() bool { return true })
+	if err != nil || !enqueued {
+		t.Fatalf("EnqueueChmodChecked with in-flight predecessor = (%v, %v), want (true, nil)", enqueued, err)
+	}
+	q.mu.Lock()
+	var gotPrev uint32
+	var gotHasPrev bool
+	if last := q.lastQueuedByPath["/d"]; last != nil {
+		gotPrev, gotHasPrev = last.prevMode, last.hasPrevMode
+	}
+	q.mu.Unlock()
+	if !gotHasPrev || gotPrev != 0o770 {
+		t.Fatalf("queued B baseline = (%o, %v), want (0770, true)", gotPrev, gotHasPrev)
+	}
+	unlock()
+	if err := q.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
+	}
+}

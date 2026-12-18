@@ -919,6 +919,11 @@ func (w *Writeback) tryAsyncChmod(op *fs.Op) (fs.Result, error, bool) {
 		return fs.Result{}, nil, false
 	}
 
+	// Capture revert generation BEFORE sampling DirCache/KnownAttr so if an
+	// earlier chmod fails and reverts between sampling and enqueue,
+	// EnqueueChmodChecked detects the stale baseline and falls back
+	// synchronously instead of recording the rejected mode as prevMode.
+	preRevertGen := w.chmodRevertGen.Load()
 	target, ok := w.resolveLocalChmodTarget(op)
 	if !ok {
 		return fs.Result{}, nil, false
@@ -928,10 +933,15 @@ func (w *Writeback) tryAsyncChmod(op *fs.Op) (fs.Result, error, bool) {
 		mtime = op.Mtime
 	}
 
-	preRevertGen := w.chmodRevertGen.Load()
 	mode := op.Mode & 0o7777
-	if err := w.asyncNS.EnqueueChmodWithPrev(op.Path, target.isDir, mode, target.prevMode, target.hasPrevMode); err != nil {
+	enqueued, err := w.asyncNS.EnqueueChmodChecked(op.Path, target.isDir, mode, target.prevMode, target.hasPrevMode, func() bool {
+		return w.chmodRevertGen.Load() != preRevertGen || w.chmodForbidden.Load()
+	})
+	if err != nil {
 		return fs.Result{}, mapErr(err), true
+	}
+	if !enqueued {
+		return fs.Result{}, nil, false
 	}
 
 	var nlink uint32
@@ -1025,12 +1035,27 @@ func (w *Writeback) onAsyncChmodRevert(path string, outcome asyncChmodOutcome, s
 		// For 403 or terminal errors, restore the last known remote mode so
 		// directories (served from f.inodes under localDirAttrs) reflect real
 		// permissions without a remote directory HEAD. For a 404-dropped chmod,
-		// the target vanished remotely, so leave HasRestoreMode=false to clear
-		// cached mode and force revalidation.
-		if outcome != chmodOutcomeNotFoundDropped && hasPrevMode {
+		// the target vanished remotely, so mark TargetNotFound=true so the
+		// facade detaches a vanished directory binding and invalidates dentries.
+		if outcome == chmodOutcomeNotFoundDropped {
+			ev.TargetNotFound = true
+		} else if hasPrevMode {
 			ev.RestoreMode = prevMode
 			ev.HasRestoreMode = true
 		}
 		w.opts.Events.Emit(ev)
 	}
+}
+
+func (w *Writeback) onAsyncNSUnauthorized() {
+	if w == nil || w.opts.Events == nil {
+		return
+	}
+	if !w.authResetPending.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer w.authResetPending.Store(false)
+		w.opts.Events.Emit(fs.Event{Kind: fs.EventCheckout, Path: "/", KernelInvalidate: true})
+	}()
 }
