@@ -87,20 +87,27 @@ func startAdminBackupDeleteConfirmChild(t *testing.T, serverURL string, extraEnv
 	return cmd, ptmx, prompted
 }
 
-func waitAdminBackupDeleteChild(t *testing.T, cmd *exec.Cmd, timeout time.Duration) {
+func waitAdminBackupDeleteChild(t *testing.T, cmd *exec.Cmd, timeout time.Duration) error {
 	t.Helper()
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	select {
-	case <-done:
+	case err := <-done:
+		return err
 	case <-time.After(timeout):
 		t.Fatal("delete command did not finish after confirmation")
+		return nil
 	}
 }
 
 func TestAdminBackupDeletePromptCtrlCExitsWithoutRequest(t *testing.T) {
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.RequestURI())
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		requests.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -109,7 +116,8 @@ func TestAdminBackupDeletePromptCtrlCExitsWithoutRequest(t *testing.T) {
 	if err := cmd.Process.Signal(os.Interrupt); err != nil {
 		t.Fatalf("send Ctrl+C: %v", err)
 	}
-	waitAdminBackupDeleteChild(t, cmd, 3*time.Second)
+	// Ctrl+C terminates the child by signal, so a non-nil wait error is expected.
+	_ = waitAdminBackupDeleteChild(t, cmd, 3*time.Second)
 	if got := requests.Load(); got != 0 {
 		t.Fatalf("Ctrl+C at prompt sent %d DELETE request(s), want 0", got)
 	}
@@ -119,6 +127,11 @@ func TestAdminBackupDeleteConfirmationGetsFreshRequestDeadline(t *testing.T) {
 	var requests atomic.Int32
 	received := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.RequestURI())
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		requests.Add(1)
 		select {
 		case received <- struct{}{}:
@@ -139,7 +152,9 @@ func TestAdminBackupDeleteConfirmationGetsFreshRequestDeadline(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("DELETE did not reach the server after a delayed confirmation")
 	}
-	waitAdminBackupDeleteChild(t, cmd, 3*time.Second)
+	if err := waitAdminBackupDeleteChild(t, cmd, 3*time.Second); err != nil {
+		t.Fatalf("delayed confirmation exited with %v, want success", err)
+	}
 	if got := requests.Load(); got != 1 {
 		t.Fatalf("delayed confirmation sent %d DELETE request(s), want 1", got)
 	}
