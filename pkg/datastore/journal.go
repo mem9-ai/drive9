@@ -840,23 +840,23 @@ func (s *Store) searchJournalEntries(ctx context.Context, tenantID string, req j
 		if err != nil {
 			return nil, err
 		}
-		b.WriteString(fmt.Sprintf(`FROM journal_entry_subjects s JOIN journal_entries e
+		fmt.Fprintf(&b, `FROM journal_entry_subjects s JOIN journal_entries e
 			ON e.%[1]s = s.%[1]s AND e.journal_id = s.journal_id AND e.seq = s.seq
 			JOIN journals j ON j.%[1]s = e.%[1]s AND j.journal_id = e.journal_id
-			WHERE s.%[1]s = ? AND s.subject_type = ? AND s.subject_hash = ? AND s.subject_id = ? `, col))
+			WHERE s.%[1]s = ? AND s.subject_type = ? AND s.subject_hash = ? AND s.subject_id = ? `, col)
 		args = append(args, s.tenantArg(tenantID), subjectType, journal.SubjectHash(subjectType, subjectID), subjectID)
 	} else if len(labels) > 0 {
 		first := labels[0]
 		labelAnchored = true
-		b.WriteString(fmt.Sprintf(`FROM journal_labels l JOIN journals j
+		fmt.Fprintf(&b, `FROM journal_labels l JOIN journals j
 			ON j.%[1]s = l.%[1]s AND j.journal_id = l.journal_id
 			JOIN journal_entries e ON e.%[1]s = j.%[1]s AND e.journal_id = j.journal_id
-			WHERE l.%[1]s = ? AND l.label_key = ? AND l.label_hash = ? AND l.label_value = ? `, col))
+			WHERE l.%[1]s = ? AND l.label_key = ? AND l.label_hash = ? AND l.label_value = ? `, col)
 		args = append(args, s.tenantArg(tenantID), first.Key, journal.LabelHash(first.Key, first.Value), first.Value)
 	} else {
-		b.WriteString(fmt.Sprintf(`FROM journal_entries e
+		fmt.Fprintf(&b, `FROM journal_entries e
 			JOIN journals j ON j.%[1]s = e.%[1]s AND j.journal_id = e.journal_id
-			WHERE e.%[1]s = ? `, col))
+			WHERE e.%[1]s = ? `, col)
 		args = append(args, s.tenantArg(tenantID))
 	}
 	if err := appendEntryFilters(&b, &args, req, labelAnchored, col); err != nil {
@@ -970,13 +970,13 @@ func (s *Store) searchJournalLabels(ctx context.Context, tenantID string, req jo
 	if len(labels) > 0 {
 		first := labels[0]
 		b.WriteString(`l.created_at FROM `)
-		b.WriteString(fmt.Sprintf(`journal_labels l JOIN journals j
+		fmt.Fprintf(&b, `journal_labels l JOIN journals j
 			ON j.%[1]s = l.%[1]s AND j.journal_id = l.journal_id
-			WHERE l.%[1]s = ? AND l.label_key = ? AND l.label_hash = ? AND l.label_value = ? `, col))
+			WHERE l.%[1]s = ? AND l.label_key = ? AND l.label_hash = ? AND l.label_value = ? `, col)
 		args = append(args, s.tenantArg(tenantID), first.Key, journal.LabelHash(first.Key, first.Value), first.Value)
 	} else {
 		b.WriteString(`j.created_at FROM `)
-		b.WriteString(fmt.Sprintf(`journals j WHERE j.%s = ? `, col))
+		fmt.Fprintf(&b, `journals j WHERE j.%s = ? `, col)
 		args = append(args, s.tenantArg(tenantID))
 	}
 	if req.Kind != "" {
@@ -1012,9 +1012,9 @@ func (s *Store) searchJournalLabels(ctx context.Context, tenantID string, req jo
 		if i == 0 {
 			continue
 		}
-		b.WriteString(fmt.Sprintf(`AND EXISTS (SELECT 1 FROM journal_labels lx
+		fmt.Fprintf(&b, `AND EXISTS (SELECT 1 FROM journal_labels lx
 			WHERE lx.%[1]s = j.%[1]s AND lx.journal_id = j.journal_id
-			AND lx.label_key = ? AND lx.label_hash = ? AND lx.label_value = ?) `, col))
+			AND lx.label_key = ? AND lx.label_hash = ? AND lx.label_value = ?) `, col)
 		args = append(args, label.Key, journal.LabelHash(label.Key, label.Value), label.Value)
 	}
 	if len(labels) > 0 {

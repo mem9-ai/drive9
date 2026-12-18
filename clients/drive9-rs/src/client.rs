@@ -21,7 +21,13 @@ struct ListPage {
 /// is_too_large reports whether err is the server's refusal of an unpaged listing
 /// whose directory is above its single-response bound.
 fn is_too_large(err: &Drive9Error) -> bool {
-    matches!(err, Drive9Error::Status { status_code: 413, .. })
+    matches!(
+        err,
+        Drive9Error::Status {
+            status_code: 413,
+            ..
+        }
+    )
 }
 
 const DEFAULT_SMALL_FILE_THRESHOLD: i64 = 50_000;
@@ -303,7 +309,12 @@ impl Client {
                 url.push_str(&urlencoding::encode(after));
             }
         }
-        let resp = self.http.get(url).headers(self.auth_headers()).send().await?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(self.auth_headers())
+            .send()
+            .await?;
         let resp = check_error(resp).await?;
         let result: serde_json::Value = resp.json().await?;
         let entries: Vec<FileInfo> =
@@ -348,7 +359,7 @@ impl Client {
             .get("X-Dat9-Mtime")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<i64>().ok())
-            .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0));
+            .and_then(|ts| jiff::Timestamp::from_second(ts).ok());
         Ok(StatResult {
             size,
             is_dir: headers

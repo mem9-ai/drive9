@@ -34,7 +34,7 @@ CLI_TARGETS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 w
 MIGRATION_TARGETS ?= linux/amd64 linux/arm64
 KUBE_PLUGIN_TARGETS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
 
-GOLANGCI_LINT_VERSION ?= v2.5.0
+GOLANGCI_LINT_VERSION ?= v2.14.0
 GOLANGCI_LINT_BIN ?= $(BIN_DIR)/golangci-lint
 GOLANGCI_LINT_GO_VERSION ?= $(shell $(GO) env GOVERSION)
 

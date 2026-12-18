@@ -10,7 +10,7 @@ For the Go SDK reference point, see
 
 ## Prerequisites
 
-- Node.js 18 or newer.
+- Node.js 20.19 or newer.
 - A reachable drive9 server URL.
 - A tenant owner API key or an `fs_scoped` API key for filesystem operations.
 - Either set `DRIVE9_SERVER` or `DRIVE9_BASE` with `DRIVE9_API_KEY`, or use an
