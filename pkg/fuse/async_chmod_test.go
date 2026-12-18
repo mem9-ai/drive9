@@ -796,3 +796,106 @@ func TestFuseAsyncChmodVanishedDir404DetachesAndGetAttrRespectsRollback(t *testi
 		t.Fatalf("/race.txt inode mode after concurrent rollback = (ok=%v has=%v mode=%o), want restored 0644", ok, e.HasMode, e.Mode&0o777)
 	}
 }
+
+func TestFuseAsyncChmodSuccessorDuringActiveRollbackPublishesNewMode(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.SeedDir("/d", 0o770)
+
+	var failFirst atomic.Bool
+	failFirst.Store(true)
+	rt, _ := newDefaultWritebackChmodRuntime(t, b, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			if failFirst.Load() {
+				// Return non-transient 400 so chmod A fails immediately without 1s retry backoff.
+				http.Error(w, `{"error":"bad mode"}`, http.StatusBadRequest)
+				return true
+			}
+		}
+		return false
+	})
+	f := rt.fs
+	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+
+	var dOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "d", &dOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/d) = %v", st)
+	}
+
+	// Pause inside FS's ClearMode rollback delivery by subscribing BEFORE A runs:
+	// the event bus invokes handlers synchronously inside onAsyncChmodRevert while
+	// A is marked reverting and still in q.inFlight.
+	revertHit := make(chan struct{}, 1)
+	revertGate := make(chan struct{})
+	var gateOnce sync.Once
+	unlockRevert := func() { gateOnce.Do(func() { close(revertGate) }) }
+	t.Cleanup(unlockRevert)
+	var pauseOnce sync.Once
+	f.events.On(fs.EventInvalidated, func(e fs.Event) {
+		if e.Path == "/d" && e.ClearMode {
+			pauseOnce.Do(func() {
+				revertHit <- struct{}{}
+				<-revertGate
+			})
+		}
+	})
+
+	// Chmod A (0700) fails with 400 and enters its rollback callback.
+	var aOut gofuse.AttrOut
+	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: dOut.NodeId, Caller: caller},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o700,
+		},
+	}, &aOut); st != gofuse.OK {
+		t.Fatalf("SetAttr A (0700) = %v", st)
+	}
+	select {
+	case <-revertHit:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for chmod A rollback to start")
+	}
+
+	// Allow successor chmod B (0750) to succeed on the server while A's rollback
+	// is still paused in flight. B must NOT be admitted asynchronously across A's
+	// claimed rollback, must wait for A's rollback to finish, and must leave local
+	// directory GetAttr at 0750 (NOT stale 0770) even though A bumped ModeRevertGen
+	// while B's SetAttr was already in progress.
+	failFirst.Store(false)
+	bDone := make(chan gofuse.Status, 1)
+	var bAttr gofuse.AttrOut
+	go func() {
+		bDone <- f.SetAttr(nil, &gofuse.SetAttrIn{
+			SetAttrInCommon: gofuse.SetAttrInCommon{
+				InHeader: gofuse.InHeader{NodeId: dOut.NodeId, Caller: caller},
+				Valid:    gofuse.FATTR_MODE,
+				Mode:     0o750,
+			},
+		}, &bAttr)
+	}()
+	// Give B a moment to reach WaitPathForSyncChmod, then release A's rollback.
+	time.Sleep(30 * time.Millisecond)
+	unlockRevert()
+
+	select {
+	case st := <-bDone:
+		if st != gofuse.OK {
+			t.Fatalf("SetAttr B (0750) = %v", st)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for successor SetAttr B")
+	}
+	if dr := f.Drain(context.Background()); !dr.OK {
+		t.Fatalf("Drain after succeeding B should succeed, got %+v", dr)
+	}
+	if n, ok := b.Node("/d"); !ok || n.Mode&0o777 != 0o750 {
+		t.Fatalf("remote /d mode = %o (ok=%v), want 0750", n.Mode, ok)
+	}
+	var gaDir gofuse.AttrOut
+	if st := f.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: dOut.NodeId, Caller: caller}}, &gaDir); st != gofuse.OK {
+		t.Fatalf("GetAttr(/d) = %v", st)
+	}
+	if gaDir.Mode&0o777 != 0o750 {
+		t.Fatalf("GetAttr(/d) mode after A rollback + B success = %o, want 0750", gaDir.Mode&0o777)
+	}
+}

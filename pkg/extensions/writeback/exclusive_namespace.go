@@ -934,7 +934,7 @@ func (w *Writeback) tryAsyncChmod(op *fs.Op) (fs.Result, error, bool) {
 	}
 
 	mode := op.Mode & 0o7777
-	enqueued, err := w.asyncNS.EnqueueChmodChecked(op.Path, target.isDir, mode, target.prevMode, target.hasPrevMode, func() bool {
+	chmodSeq, enqueued, err := w.asyncNS.EnqueueChmodChecked(op.Path, target.isDir, mode, target.prevMode, target.hasPrevMode, func() bool {
 		return w.chmodRevertGen.Load() != preRevertGen || w.chmodForbidden.Load()
 	})
 	if err != nil {
@@ -992,18 +992,21 @@ func (w *Writeback) tryAsyncChmod(op *fs.Op) (fs.Result, error, bool) {
 		kind = fs.KindDir
 		size = 0
 	}
-	return fs.Result{Attr: &fs.Attr{
-		Kind:       kind,
-		Mode:       mode,
-		Size:       size,
-		Rev:        target.rev,
-		Mtime:      mtime,
-		Nlink:      nlink,
-		ResourceID: resourceID,
-	}}, nil, true
+	return fs.Result{
+		Attr: &fs.Attr{
+			Kind:       kind,
+			Mode:       mode,
+			Size:       size,
+			Rev:        target.rev,
+			Mtime:      mtime,
+			Nlink:      nlink,
+			ResourceID: resourceID,
+		},
+		AsyncChmodSeq: chmodSeq,
+	}, nil, true
 }
 
-func (w *Writeback) onAsyncChmodRevert(path string, outcome asyncChmodOutcome, stillCurrent bool, prevMode uint32, hasPrevMode bool) {
+func (w *Writeback) onAsyncChmodRevert(path string, seq uint64, outcome asyncChmodOutcome, stillCurrent bool, prevMode uint32, hasPrevMode bool) {
 	if outcome == chmodOutcomeForbidden {
 		w.chmodForbidden.Store(true)
 	}
@@ -1030,6 +1033,7 @@ func (w *Writeback) onAsyncChmodRevert(path string, outcome asyncChmodOutcome, s
 		ev := fs.Event{
 			Kind:      fs.EventInvalidated,
 			Path:      path,
+			Epoch:     seq,
 			ClearMode: true,
 		}
 		// For 403 or terminal errors, restore the last known remote mode so

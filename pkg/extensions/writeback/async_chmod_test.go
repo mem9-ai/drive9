@@ -2032,9 +2032,9 @@ func TestAsyncChmodStaleBaselineAfterRevertDeclinesAsyncEnqueue(t *testing.T) {
 
 	// When no predecessor is in flight and isBaselineStale returns true,
 	// EnqueueChmodChecked must decline to enqueue instead of recording a stale baseline.
-	enqueued, err := q.EnqueueChmodChecked("/d", true, 0o750, 0o700, true, func() bool { return true })
-	if err != nil || enqueued {
-		t.Fatalf("EnqueueChmodChecked with stale baseline and no in-flight op = (%v, %v), want (false, nil)", enqueued, err)
+	seq, enqueued, err := q.EnqueueChmodChecked("/d", true, 0o750, 0o700, true, func() bool { return true })
+	if err != nil || enqueued || seq != 0 {
+		t.Fatalf("EnqueueChmodChecked with stale baseline and no in-flight op = (%d, %v, %v), want (0, false, nil)", seq, enqueued, err)
 	}
 	if q.PendingCount() != 0 {
 		t.Fatalf("PendingCount = %d, want 0 after declined enqueue", q.PendingCount())
@@ -2050,9 +2050,9 @@ func TestAsyncChmodStaleBaselineAfterRevertDeclinesAsyncEnqueue(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for chmod A")
 	}
-	enqueued, err = q.EnqueueChmodChecked("/d", true, 0o750, 0o700, true, func() bool { return true })
-	if err != nil || !enqueued {
-		t.Fatalf("EnqueueChmodChecked with in-flight predecessor = (%v, %v), want (true, nil)", enqueued, err)
+	seq, enqueued, err = q.EnqueueChmodChecked("/d", true, 0o750, 0o700, true, func() bool { return true })
+	if err != nil || !enqueued || seq == 0 {
+		t.Fatalf("EnqueueChmodChecked with in-flight predecessor = (%d, %v, %v), want (>0, true, nil)", seq, enqueued, err)
 	}
 	q.mu.Lock()
 	var gotPrev uint32
@@ -2087,7 +2087,7 @@ func TestAsyncChmodActiveRollbackBlocksSuccessorAdmissionAndKeepsHasActiveChmod(
 
 	cl := client.New(ts.URL, "")
 	q := newAsyncNamespaceQueue(cl, "/", 2, nil)
-	q.onChmodRevert = func(path string, outcome asyncChmodOutcome, stillCurrent bool, prevMode uint32, hasPrevMode bool) {
+	q.onChmodRevert = func(path string, seq uint64, outcome asyncChmodOutcome, stillCurrent bool, prevMode uint32, hasPrevMode bool) {
 		close(revertEntered)
 		<-revertGate
 	}
@@ -2113,9 +2113,9 @@ func TestAsyncChmodActiveRollbackBlocksSuccessorAdmissionAndKeepsHasActiveChmod(
 		t.Fatal("HasActiveChmod(/d) = false during rollback callback, want true")
 	}
 	// 3. EnqueueChmodChecked declines successor admission while predecessor is reverting.
-	enqueued, err := q.EnqueueChmodChecked("/d", true, 0o750, 0o770, true, nil)
-	if err != nil || enqueued {
-		t.Fatalf("EnqueueChmodChecked during active rollback = (%v, %v), want (false, nil)", enqueued, err)
+	seq, enqueued, err := q.EnqueueChmodChecked("/d", true, 0o750, 0o770, true, nil)
+	if err != nil || enqueued || seq != 0 {
+		t.Fatalf("EnqueueChmodChecked during active rollback = (%d, %v, %v), want (0, false, nil)", seq, enqueued, err)
 	}
 
 	unlockRevert()
@@ -2124,5 +2124,126 @@ func TestAsyncChmodActiveRollbackBlocksSuccessorAdmissionAndKeepsHasActiveChmod(
 	}
 	if q.HasActiveChmod("/d") {
 		t.Fatal("HasActiveChmod(/d) = true after WaitIdle, want false")
+	}
+}
+
+func TestAsyncChmodWritableOpenDuringActiveRollbackWaitsAndDoesNotSuppressRevert(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/f.txt", []byte("data"))
+	b.SetNodeMode("/f.txt", 0o644)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
+			return
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	bus := fs.NewEventBus()
+	var reverted atomic.Bool
+	bus.On(fs.EventInvalidated, func(e fs.Event) {
+		if e.Path == "/f.txt" && e.ClearMode && e.HasRestoreMode && e.RestoreMode == 0o644 {
+			reverted.Store(true)
+		}
+	})
+
+	cl := client.New(ts.URL, "")
+	dc := dircache.New(30 * time.Second)
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/"})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	coreExt.Attach(dc)
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		Client:              cl,
+		RemoteRoot:          "/",
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		UploadConcurrency:   2,
+		Events:              bus,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	wb.SetNamespaceCache(dc)
+
+	// Wrap onChmodRevert to pause BEFORE wb.onAsyncChmodRevert checks w.handleFor(path),
+	// creating the exact rollback window after pendingChmods has been retired.
+	revertEntered := make(chan struct{})
+	revertGate := make(chan struct{})
+	var revertOnce sync.Once
+	unlockRevert := func() { revertOnce.Do(func() { close(revertGate) }) }
+	t.Cleanup(unlockRevert)
+	origRevert := wb.asyncNS.onChmodRevert
+	wb.asyncNS.onChmodRevert = func(path string, seq uint64, outcome asyncChmodOutcome, stillCurrent bool, prevMode uint32, hasPrevMode bool) {
+		close(revertEntered)
+		<-revertGate
+		origRevert(path, seq, outcome, stillCurrent, prevMode, hasPrevMode)
+	}
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+	warmDirCache(t, ctx, ch, dc, "/")
+
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/f.txt", HasMode: true, Mode: 0o755, Size: -1}); err != nil {
+		t.Fatalf("async chmod: %v", err)
+	}
+	select {
+	case <-revertEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for rollback window")
+	}
+
+	// Launch a writable open during the active rollback window: HasActiveChmod
+	// must hold it until rollback finishes so it neither registers a live writer
+	// that suppresses revert nor observes the rejected 0755 mode.
+	openDone := make(chan fs.Result, 1)
+	openErr := make(chan error, 1)
+	go func() {
+		res, oerr := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/f.txt", Flags: uint32(syscall.O_RDWR)})
+		if oerr != nil {
+			openErr <- oerr
+			return
+		}
+		openDone <- res
+	}()
+
+	// Wait until the open goroutine is blocked in asyncNS waiting for rollback.
+	deadline := time.Now().Add(3 * time.Second)
+	for wb.asyncNS.WaiterCount() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("writable open did not block on active chmod rollback")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	select {
+	case <-openDone:
+		t.Fatal("writable open completed before chmod rollback finished")
+	case oerr := <-openErr:
+		t.Fatalf("writable open failed early: %v", oerr)
+	default:
+	}
+
+	unlockRevert()
+	select {
+	case oerr := <-openErr:
+		t.Fatalf("writable open failed: %v", oerr)
+	case res := <-openDone:
+		t.Cleanup(func() { _ = res.Handle.Release(context.Background()) })
+		if res.Attr == nil || res.Attr.Mode&0o777 != 0o644 {
+			t.Fatalf("writable open Attr after rollback = %+v, want restored mode 0644", res.Attr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for writable open after rollback")
+	}
+	if !reverted.Load() {
+		t.Fatal("rollback EventInvalidated was suppressed by concurrent writable open")
 	}
 }

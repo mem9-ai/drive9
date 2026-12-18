@@ -74,9 +74,12 @@ type InodeEntry struct {
 	// cannot restore the pre-invalidation revision or size.
 	invalidatedSeq uint64
 	// modeRevertGen advances whenever an async chmod rollback reverts or clears
-	// this inode's optimistic mode so a racing SetAttr reply for the same inode
-	// cannot re-publish the rejected mode without affecting unrelated inodes.
+	// this inode's optimistic mode (used by FS.GetAttr). modeRevertSeq records
+	// the highest async-chmod sequence number reverted on this inode so
+	// FS.SetAttr only suppresses publication if its own async chmod (or a newer
+	// one) reverted—never when an earlier chmod reverted before a newer chmod.
 	modeRevertGen uint64
+	modeRevertSeq uint64
 }
 
 // InodeToPath provides a bidirectional mapping between inode numbers and
@@ -1437,13 +1440,28 @@ func (m *InodeToPath) ModeRevertGen(ino uint64) uint64 {
 	return 0
 }
 
-// BumpModeRevertGen advances the per-inode async-chmod rollback generation.
-func (m *InodeToPath) BumpModeRevertGen(ino uint64) {
+// ModeRevertSeq returns the highest async-chmod sequence number reverted on ino.
+func (m *InodeToPath) ModeRevertSeq(ino uint64) uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if entry, ok := m.byInode[ino]; ok {
+		return entry.modeRevertSeq
+	}
+	return 0
+}
+
+// RecordModeRevert advances the per-inode async-chmod rollback generation and
+// records seq (when non-zero and newer than previously recorded).
+func (m *InodeToPath) RecordModeRevert(ino, seq uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if entry, ok := m.byInode[ino]; ok {
 		entry.modeRevertGen++
+		if seq > entry.modeRevertSeq {
+			entry.modeRevertSeq = seq
+		}
 	}
 }
 

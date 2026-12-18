@@ -518,7 +518,7 @@ func (f *FS) onRemovedPath(e fs.Event) {
 		var invalidateBase string
 		f.modeRevertMu.Lock()
 		if ino, ok := f.inodes.GetInode(e.Path); ok {
-			f.inodes.BumpModeRevertGen(ino)
+			f.inodes.RecordModeRevert(ino, e.Epoch)
 			f.inodes.InvalidateRevision(ino)
 			if e.TargetNotFound {
 				if entry, eok := f.inodes.GetEntry(ino); eok && entry.IsDir && ino != 1 {
@@ -2366,7 +2366,6 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		}
 		issued = op
 	}
-	preModeRevertGen := f.inodes.ModeRevertGen(input.NodeId)
 	res, st := f.dispatch(ctx, op)
 	if st != gofuse.OK {
 		return st
@@ -2410,9 +2409,11 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	// attr TTL serves the pre-setattr values from the namespace cache.
 	// Serialize the per-inode revert check, inode mode write, and DirCache
 	// update under modeRevertMu so a concurrent async chmod revert callback
-	// for this inode cannot revert between the check and publication.
+	// for this inode cannot revert between the check and publication. Comparing
+	// by AsyncChmodSeq guarantees an earlier chmod's rollback never suppresses
+	// a subsequent synchronous or newer async chmod.
 	f.modeRevertMu.Lock()
-	modeReverted := op.HasMode && !op.HasSize && f.inodes.ModeRevertGen(input.NodeId) != preModeRevertGen
+	modeReverted := op.HasMode && !op.HasSize && res.AsyncChmodSeq > 0 && f.inodes.ModeRevertSeq(input.NodeId) >= res.AsyncChmodSeq
 	if !modeReverted {
 		f.inodes.UpdateMode(input.NodeId, res.Attr.Mode)
 		if input.Valid&gofuse.FATTR_MODE != 0 {

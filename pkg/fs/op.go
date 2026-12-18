@@ -416,6 +416,11 @@ type Result struct {
 
 	PublishedPathMiss *PublishedPathMiss // OpLookup/OpGetAttr with ErrNotFound
 	UsedPublishedMiss bool               // Terminal consumed the exact-path negative hint.
+	// AsyncChmodSeq carries the monotonic async-namespace sequence number when
+	// OpSetAttr was admitted asynchronously by writeback (0 for synchronous
+	// setattr). FS.SetAttr compares it against the inode's reverted sequence
+	// so an earlier chmod's rollback never suppresses a newer chmod's reply.
+	AsyncChmodSeq uint64
 }
 
 // WriteOptions parameterizes Filesystem.Write.
