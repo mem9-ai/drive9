@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -43,6 +44,7 @@ func TestAdminBackupCommandValidation(t *testing.T) {
 		{name: "limit only for list", command: "get", args: with("--backup-id", "bk_1", "--limit", "5"), want: "--limit is only valid"},
 		{name: "before only for list", command: "create", args: with("--before", "2026-01-02T03:04:05Z"), want: "--before is only valid"},
 		{name: "timeout needs wait", command: "create", args: with("--timeout", "1s"), want: "--timeout is only meaningful with --wait"},
+		{name: "yes only for delete", command: "get", args: with("--backup-id", "bk_1", "-y"), want: "--yes is only valid for backup delete"},
 		{name: "days on create", command: "create", args: with("--days", "30"), want: "only valid with setting set"},
 		{name: "limit cap", command: "list", args: with("--limit", "101"), want: "--limit must be"},
 		{name: "before format", command: "list", args: with("--before", "yesterday"), want: "--before must be an RFC3339"},
@@ -122,5 +124,45 @@ func TestAdminBackupCommandParsesValidCall(t *testing.T) {
 	}
 	if defaultSetting.Setting != "get" {
 		t.Fatalf("setting default = %q, want get", defaultSetting.Setting)
+	}
+	deleted, err := parseAdminBackupCommand("delete", append(append([]string{}, common...),
+		"--backup-id", "bk_1", "-y"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted.BackupID != "bk_1" || !deleted.Yes {
+		t.Fatalf("delete opts = %+v", deleted)
+	}
+}
+
+// TestAdminBackupDeleteRequiresConfirmationInNonInteractiveMode pins the local
+// confirmation gate: without -y/--yes a piped invocation fails before any HTTP
+// request is attempted.
+func TestAdminBackupDeleteRequiresConfirmationInNonInteractiveMode(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	f, err = os.Open(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	oldStdin := os.Stdin
+	os.Stdin = f
+	t.Cleanup(func() { os.Stdin = oldStdin })
+	opts, err := parseAdminBackupCommand("delete", []string{
+		"--server", "http://127.0.0.1:1",
+		"--tenant-id", "tnt_1",
+		"--tidbcloud-public-key", "pub",
+		"--tidbcloud-private-key", "priv",
+		"--backup-id", "bk_1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runAdminBackup(opts); err == nil || !strings.Contains(err.Error(), "pass -y to confirm") {
+		t.Fatalf("delete without confirmation = %v, want refusal mentioning -y", err)
 	}
 }

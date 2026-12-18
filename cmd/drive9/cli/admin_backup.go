@@ -49,6 +49,7 @@ type adminBackupOptions struct {
 	Days        int
 	Wait        bool
 	Timeout     time.Duration
+	Yes         bool
 	AsJSON      bool
 	Setting     string
 }
@@ -102,6 +103,8 @@ func parseAdminBackupCommand(command string, args []string) (adminBackupOptions,
 			opts.Setting = arg
 		case "--wait":
 			opts.Wait, given["wait"] = true, true
+		case "-y", "--yes":
+			opts.Yes, given["yes"] = true, true
 		case "--json":
 			opts.AsJSON = true
 		case "--server", "--region-code", "--tenant-id", "--tidbcloud-public-key",
@@ -136,7 +139,7 @@ func parseAdminBackupCommand(command string, args []string) (adminBackupOptions,
 		}
 	}
 	for name, isSet := range given {
-		if isSet && name != "wait" && name != "label" && strings.TrimSpace(values[name]) == "" {
+		if isSet && name != "wait" && name != "label" && name != "yes" && strings.TrimSpace(values[name]) == "" {
 			return adminBackupOptions{}, fmt.Errorf("--%s must not be empty", name)
 		}
 	}
@@ -216,6 +219,7 @@ func validateAdminBackupFlags(command string, opts adminBackupOptions, given map
 		{"before", []string{"list"}},
 		{"wait", []string{"create", "restore"}},
 		{"timeout", []string{"create", "restore"}},
+		{"yes", []string{"delete"}},
 	} {
 		if err := onlyFor(rule.flag, rule.commands...); err != nil {
 			return err
@@ -300,6 +304,11 @@ func runAdminBackup(opts adminBackupOptions) error {
 		}
 		return printAdminBackupOne(backup, opts.AsJSON)
 	case "delete":
+		if err := confirmDestructiveAction(opts.Yes,
+			fmt.Sprintf("WARNING: this will permanently delete backup %s,", opts.BackupID),
+			"including its archive and pinned objects. A deleted archive cannot be recovered."); err != nil {
+			return err
+		}
 		if err := c.AdminDeleteBackup(requestCtx, opts.Tenant.TenantID, opts.BackupID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey); err != nil {
 			return quotaAPIError("delete backup", err)
 		}
@@ -648,7 +657,7 @@ commands:
   list --tenant-id ID [--limit N] [--before RFC3339]
                                           list a tenant's backups, newest first
   get --tenant-id ID --backup-id ID       show one backup
-  delete --tenant-id ID --backup-id ID    delete an archive and release its pins
+  delete --tenant-id ID --backup-id ID [-y]  delete an archive and release its pins
   restore --tenant-id ID --backup-id ID [--display-name NAME] [--label k=v]... [--wait]
                                           create a file system from the backup and restore into it;
                                           do not use the returned target key until the restore job is ready
@@ -672,5 +681,6 @@ flags:
   --days N                         setting set: the tenant's retention window, 1-30 days
   --wait                           create/restore: poll until the job finishes
   --timeout DURATION               with --wait: deadline (default 30m create, 1h restore)
+  -y, --yes                        delete: skip the interactive confirmation prompt
   --json                           print the API response as JSON`
 }
