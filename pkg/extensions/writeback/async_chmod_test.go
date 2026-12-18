@@ -320,6 +320,10 @@ func TestAsyncChmodDefaultWritebackImmediateVisibilityAndZeroHeads(t *testing.T)
 	if got := heads.Load(); got != 0 {
 		t.Errorf("HEAD count during async chmods = %d, want 0", got)
 	}
+	// Listing-derived entries must NOT be promoted to LocalMutation=true by chmod.
+	if item, kind := dc.LookupNamespace("/pkg", "tool.sh"); kind != fs.LookupPositive || item.Mode != 0o755 || item.LocalMutation {
+		t.Errorf("DirCache(/pkg/tool.sh) after async chmod = (%+v, %v), want mode=0755 LocalMutation=false", item, kind)
+	}
 	if !wb.KeepForgotten("/pkg/tool.sh") || !wb.KeepForgotten("/pkg") {
 		t.Errorf("KeepForgotten should hold paths while async chmod is pending")
 	}
@@ -328,6 +332,9 @@ func TestAsyncChmodDefaultWritebackImmediateVisibilityAndZeroHeads(t *testing.T)
 	}
 
 	// Immediate visibility via OpGetAttr, OpList, and read-only OpCreate while remote still has old mode.
+	// Note: because /pkg and /pkg/tool.sh came from a remote listing (LocalMutation=false)
+	// on a default multi-mount, OpGetAttr/OpCreate still revalidate remotely while
+	// Writeback overlays the pending chmod mode.
 	gaFile, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpGetAttr, Path: "/pkg/tool.sh"})
 	if err != nil || gaFile.Attr == nil || gaFile.Attr.Mode&0o777 != 0o755 {
 		t.Errorf("OpGetAttr(/pkg/tool.sh) = (%+v, %v), want mode 0755", gaFile.Attr, err)
@@ -349,13 +356,14 @@ func TestAsyncChmodDefaultWritebackImmediateVisibilityAndZeroHeads(t *testing.T)
 	}
 	_ = openRO.Handle.Release(ctx)
 
-	// Unblock server and drain.
+	// Unblock server and drain (0 HEADs during drain).
+	heads.Store(0)
 	unlockGate()
 	if err := wb.Drain(ctx); err != nil {
 		t.Fatalf("wb.Drain: %v", err)
 	}
 	if got := heads.Load(); got != 0 {
-		t.Errorf("total HEAD count after drain = %d, want 0", got)
+		t.Errorf("HEAD count during drain = %d, want 0", got)
 	}
 	if got := chmods.Load(); got != 2 {
 		t.Errorf("total POST ?chmod calls = %d, want 2", got)
@@ -1223,16 +1231,19 @@ func TestAsyncChmodUnlinkSecondWaitErrorRollsBackWriter(t *testing.T) {
 	var (
 		snapOnce                  sync.Once
 		sawUnlinkedDuringSnapshot atomic.Bool
+		snapshotServed            = make(chan struct{})
 		writerHandle              atomic.Pointer[bufferingHandle]
 		wbRef                     atomic.Pointer[Writeback]
 	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
-		if r.Method == http.MethodGet && p == "/rdir/keep.txt" && !r.URL.Query().Has("list") {
+		isSnapGet := r.Method == http.MethodGet && p == "/rdir/keep.txt" && !r.URL.Query().Has("list")
+		if isSnapGet {
 			// This GET runs inside markUnlinkedSnapshotCtx AFTER the first
 			// WaitPathIgnoringChmodFailures has passed and AFTER writer.txt
 			// has been marked unlinked=true. Enqueue a blocked chmod now so
-			// the SECOND WaitPathIgnoringChmodFailures fails and must rollback.
+			// the SECOND WaitPathIgnoringChmodFailures blocks and then fails
+			// on cancellation, exercising rollback().
 			snapOnce.Do(func() {
 				if bh := writerHandle.Load(); bh != nil {
 					bh.mu.Lock()
@@ -1254,6 +1265,13 @@ func TestAsyncChmodUnlinkSecondWaitErrorRollsBackWriter(t *testing.T) {
 			<-gate
 		}
 		b.ServeHTTP(w, r)
+		if isSnapGet {
+			select {
+			case <-snapshotServed:
+			default:
+				close(snapshotServed)
+			}
+		}
 	}))
 	t.Cleanup(ts.Close)
 
@@ -1318,12 +1336,39 @@ func TestAsyncChmodUnlinkSecondWaitErrorRollsBackWriter(t *testing.T) {
 
 	// Issue rmdir /rdir: the first wait passes (nothing queued yet),
 	// markUnlinkedSnapshotCtx marks writer.txt unlinked=true and triggers our
-	// blocked chmod on /rdir/keep.txt, and the SECOND wait times out and must
-	// invoke rollback().
-	rmCtx, rmCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	// blocked chmod on /rdir/keep.txt, and we cancel rmCtx ONLY AFTER the
+	// snapshot GET has returned 200 and rmdir is parked inside the SECOND wait.
+	rmCtx, rmCancel := context.WithCancel(ctx)
 	defer rmCancel()
-	if _, err := ch.Dispatch(rmCtx, &fs.Op{Kind: fs.OpRmdir, Path: "/rdir"}); err == nil {
-		t.Fatal("expected rmdir with canceled context to fail on second wait")
+	rmDone := make(chan error, 1)
+	go func() {
+		_, rerr := ch.Dispatch(rmCtx, &fs.Op{Kind: fs.OpRmdir, Path: "/rdir"})
+		rmDone <- rerr
+	}()
+
+	select {
+	case <-snapshotServed:
+	case <-time.After(5 * time.Second):
+		rmCancel()
+		t.Fatal("timed out waiting for markUnlinkedSnapshotCtx GET to finish")
+	}
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for wb.asyncNS.WaiterCount() == 0 {
+		if time.Now().After(waitDeadline) {
+			rmCancel()
+			t.Fatal("timed out waiting for rmdir to enter second asyncNS wait")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	rmCancel()
+
+	select {
+	case rerr := <-rmDone:
+		if rerr == nil {
+			t.Fatal("expected rmdir with canceled context to fail on second wait")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled rmdir to return")
 	}
 
 	if !sawUnlinkedDuringSnapshot.Load() {
@@ -1347,5 +1392,489 @@ func TestAsyncChmodUnlinkSecondWaitErrorRollsBackWriter(t *testing.T) {
 	}
 	if n, ok := b.Node("/rdir/writer.txt"); !ok || string(n.Data) != "precious-data" {
 		t.Fatalf("writer data lost after failed rmdir: ok=%v data=%q", ok, string(n.Data))
+	}
+}
+
+func TestAsyncChmodCombinedModeAndSizeStaysSyncOnForbidden(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/combo.txt", []byte("hello-world"))
+	b.SetNodeMode("/combo.txt", 0o644)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			http.Error(w, `{"error":"chmod denied"}`, http.StatusForbidden)
+			return
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	dc := dircache.New(30 * time.Second)
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/"})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	coreExt.Attach(dc)
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		Client:              cl,
+		RemoteRoot:          "/",
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		UploadConcurrency:   2,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	wb.SetNamespaceCache(dc)
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+	warmDirCache(t, ctx, ch, dc, "/")
+
+	// Combined HasMode + HasSize on a clean landed file must keep the chmod
+	// half synchronous so HTTP 403 aborts BEFORE the truncate runs.
+	_, err = ch.Dispatch(ctx, &fs.Op{
+		Kind:    fs.OpSetAttr,
+		Path:    "/combo.txt",
+		HasMode: true,
+		Mode:    0o755,
+		HasSize: true,
+		Size:    0,
+	})
+	if err == nil {
+		t.Fatal("combined mode+size SetAttr with 403 chmod succeeded, want synchronous denial")
+	}
+	if n, ok := b.Node("/combo.txt"); !ok || string(n.Data) != "hello-world" {
+		t.Fatalf("file was truncated despite denied chmod: ok=%v data=%q", ok, string(n.Data))
+	}
+}
+
+func TestAsyncChmodListingRowDoesNotHideRemoteContentChange(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.SeedDir("/dir", 0o755)
+	b.Seed("/dir/f.txt", []byte("old"))
+	b.SetNodeMode("/dir/f.txt", 0o644)
+
+	ts := httptest.NewServer(b)
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	dc := dircache.New(30 * time.Second)
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/"})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	coreExt.Attach(dc)
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		Client:              cl,
+		RemoteRoot:          "/",
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		UploadConcurrency:   2,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	wb.SetNamespaceCache(dc)
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+	warmDirCache(t, ctx, ch, dc, "/dir")
+
+	// Another client updates /dir/f.txt remotely after this mount listed /dir.
+	b.Seed("/dir/f.txt", []byte("updated-remote-bytes"))
+	b.SetNodeMode("/dir/f.txt", 0o644)
+
+	if _, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:    fs.OpSetAttr,
+		Path:    "/dir/f.txt",
+		HasMode: true,
+		Mode:    0o755,
+		Size:    -1,
+	}); err != nil {
+		t.Fatalf("async chmod: %v", err)
+	}
+	if item, kind := dc.LookupNamespace("/dir", "f.txt"); kind != fs.LookupPositive || item.LocalMutation || item.Mode != 0o755 {
+		t.Fatalf("DirCache row after async chmod = (%+v, %v), want LocalMutation=false mode=0755", item, kind)
+	}
+	ga, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpGetAttr, Path: "/dir/f.txt"})
+	if err != nil || ga.Attr == nil {
+		t.Fatalf("OpGetAttr(/dir/f.txt) = (%+v, %v)", ga.Attr, err)
+	}
+	if ga.Attr.Size != 20 || ga.Attr.Mode&0o777 != 0o755 {
+		t.Fatalf("OpGetAttr(/dir/f.txt) = size=%d mode=%o, want size=20 mode=0755 (remote content change must not be hidden)", ga.Attr.Size, ga.Attr.Mode&0o777)
+	}
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+}
+
+func TestAsyncChmodReadOnlyHandleDoesNotSuppressRollback(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/ro.txt", []byte("readonly-content"))
+	b.SetNodeMode("/ro.txt", 0o644)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
+			return
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	bus := fs.NewEventBus()
+	var (
+		evMu   sync.Mutex
+		events []fs.Event
+	)
+	bus.On(fs.EventInvalidated, func(e fs.Event) {
+		evMu.Lock()
+		events = append(events, e)
+		evMu.Unlock()
+	})
+
+	cl := client.New(ts.URL, "")
+	dc := dircache.New(30 * time.Second)
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/"})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	coreExt.Attach(dc)
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		Client:              cl,
+		RemoteRoot:          "/",
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		UploadConcurrency:   2,
+		Events:              bus,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	wb.SetNamespaceCache(dc)
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+	warmDirCache(t, ctx, ch, dc, "/")
+
+	// Open a clean O_RDONLY handle on /ro.txt.
+	rRes, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/ro.txt",
+		Flags: uint32(syscall.O_RDONLY),
+	})
+	if err != nil {
+		t.Fatalf("open O_RDONLY: %v", err)
+	}
+	t.Cleanup(func() { _ = rRes.Handle.Release(context.Background()) })
+
+	if _, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:    fs.OpSetAttr,
+		Path:    "/ro.txt",
+		HasMode: true,
+		Mode:    0o755,
+		Size:    -1,
+	}); err != nil {
+		t.Fatalf("async chmod: %v", err)
+	}
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain after 403 chmod: %v", err)
+	}
+
+	evMu.Lock()
+	gotEvents := append([]fs.Event(nil), events...)
+	evMu.Unlock()
+	found := false
+	for _, ev := range gotEvents {
+		if ev.Path == "/ro.txt" && ev.ClearMode && ev.HasRestoreMode && ev.RestoreMode == 0o644 {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected rollback EventInvalidated(ClearMode=true, RestoreMode=0644) despite open O_RDONLY handle; got events=%+v", gotEvents)
+	}
+	if _, kind := dc.LookupNamespace("/", "ro.txt"); kind == fs.LookupPositive {
+		t.Fatal("DirCache row for /ro.txt was not invalidated on 403 rollback with open O_RDONLY handle")
+	}
+}
+
+func TestAsyncChmodInFlightSuccessAdvancesQueuedChmodBaseline(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.SeedDir("/base", 0o770)
+
+	gateA := make(chan struct{})
+	var gateAOnce sync.Once
+	unlockA := func() { gateAOnce.Do(func() { close(gateA) }) }
+	hitA := make(chan struct{}, 1)
+	var chmodCalls atomic.Int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			n := chmodCalls.Add(1)
+			if n == 1 {
+				hitA <- struct{}{}
+				<-gateA
+				b.ServeHTTP(w, r)
+				return
+			}
+			http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
+			return
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	bus := fs.NewEventBus()
+	var (
+		evMu   sync.Mutex
+		events []fs.Event
+	)
+	bus.On(fs.EventInvalidated, func(e fs.Event) {
+		evMu.Lock()
+		events = append(events, e)
+		evMu.Unlock()
+	})
+
+	cl := client.New(ts.URL, "")
+	dc := dircache.New(30 * time.Second)
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/"})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	coreExt.Attach(dc)
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		Client:              cl,
+		RemoteRoot:          "/",
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		UploadConcurrency:   2,
+		Events:              bus,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	t.Cleanup(unlockA)
+	wb.SetNamespaceCache(dc)
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+	warmDirCache(t, ctx, ch, dc, "/")
+
+	// Chmod A: 0770 -> 0700 (blocked in flight on the server).
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/base", HasMode: true, Mode: 0o700, Size: -1}); err != nil {
+		t.Fatalf("chmod A: %v", err)
+	}
+	select {
+	case <-hitA:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for chmod A to reach server")
+	}
+
+	// Chmod B: 0700 -> 0750 queued while A is still in flight.
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/base", HasMode: true, Mode: 0o750, Size: -1}); err != nil {
+		t.Fatalf("chmod B: %v", err)
+	}
+
+	// Let A succeed (server now has 0700), then B hits 403 and must restore 0700 (NOT 0770).
+	unlockA()
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if n, ok := b.Node("/base"); !ok || n.Mode&0o777 != 0o700 {
+		t.Fatalf("remote /base mode = %o (ok=%v), want 0700", n.Mode, ok)
+	}
+
+	evMu.Lock()
+	gotEvents := append([]fs.Event(nil), events...)
+	evMu.Unlock()
+	found := false
+	for _, ev := range gotEvents {
+		if ev.Path == "/base" && ev.ClearMode {
+			if !ev.HasRestoreMode || ev.RestoreMode != 0o700 {
+				t.Fatalf("rollback event for B restored mode=%o (has=%v), want 0700 (last applied mode)", ev.RestoreMode, ev.HasRestoreMode)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected rollback EventInvalidated for /base; got %+v", gotEvents)
+	}
+}
+
+func TestAsyncChmodDropped404InvalidatesCachedEntry(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.Seed("/gone.txt", []byte("bye"))
+	b.SetNodeMode("/gone.txt", 0o644)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			p := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/fs"), "/")
+			if _, ok := b.Node(p); !ok {
+				http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+				return
+			}
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	cl := client.New(ts.URL, "")
+	dc := dircache.New(30 * time.Second)
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/"})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	coreExt.Attach(dc)
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		Client:              cl,
+		RemoteRoot:          "/",
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		UploadConcurrency:   2,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	wb.SetNamespaceCache(dc)
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+	warmDirCache(t, ctx, ch, dc, "/")
+	// Also seed as LocalMutation to verify even a local row is removed on 404 drop.
+	dc.Upsert("/", fs.DirEntryInfo{Name: "gone.txt", Size: 3, Rev: 1, Mode: 0o644, HasMode: true, LocalMutation: true})
+
+	// Another client deletes /gone.txt on the server.
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, ts.URL+"/v1/fs/gone.txt", nil)
+	if err != nil {
+		t.Fatalf("new delete req: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("remote delete: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// Async chmod hits 404 retries, drops the stale chmod, succeeds on Drain,
+	// and invalidates the vanished cache entry so stat reports ENOENT.
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/gone.txt", HasMode: true, Mode: 0o755, Size: -1}); err != nil {
+		t.Fatalf("async chmod: %v", err)
+	}
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain after 404-dropped chmod should succeed, got: %v", err)
+	}
+	if _, kind := dc.LookupNamespace("/", "gone.txt"); kind == fs.LookupPositive {
+		t.Fatal("vanished /gone.txt remained LookupPositive in DirCache after 404-dropped chmod")
+	}
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpGetAttr, Path: "/gone.txt"}); !fs.IsNotFound(err) {
+		t.Fatalf("OpGetAttr(/gone.txt) after 404-dropped chmod = %v, want ENOENT", err)
+	}
+}
+
+func TestAsyncChmodTerminal500RevertsLocalModeAndFailsDrain(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.SeedDir("/errdir", 0o770)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	bus := fs.NewEventBus()
+	var (
+		evMu   sync.Mutex
+		events []fs.Event
+	)
+	bus.On(fs.EventInvalidated, func(e fs.Event) {
+		evMu.Lock()
+		events = append(events, e)
+		evMu.Unlock()
+	})
+
+	cl := client.New(ts.URL, "")
+	dc := dircache.New(30 * time.Second)
+	coreExt, err := core.New(cl, core.Options{RemoteRoot: "/"})
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	coreExt.Attach(dc)
+	wb, err := New(Options{
+		Policy:              PolicyWriteBack,
+		Client:              cl,
+		RemoteRoot:          "/",
+		WriteCacheDir:       t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		UploadConcurrency:   2,
+		Events:              bus,
+	})
+	if err != nil {
+		t.Fatalf("writeback.New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	wb.SetNamespaceCache(dc)
+
+	ch, err := fs.NewChain(wb, coreExt)
+	if err != nil {
+		t.Fatalf("fs.NewChain: %v", err)
+	}
+	ctx := context.Background()
+	warmDirCache(t, ctx, ch, dc, "/")
+
+	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/errdir", HasMode: true, Mode: 0o700, Size: -1}); err != nil {
+		t.Fatalf("async chmod: %v", err)
+	}
+	if err := wb.Drain(ctx); err == nil {
+		t.Fatal("Drain succeeded after terminal 500 chmod, want error")
+	}
+	if wb.chmodForbidden.Load() {
+		t.Fatal("terminal 500 chmod should not flip chmodForbidden")
+	}
+
+	evMu.Lock()
+	gotEvents := append([]fs.Event(nil), events...)
+	evMu.Unlock()
+	found := false
+	for _, ev := range gotEvents {
+		if ev.Path == "/errdir" && ev.ClearMode && ev.HasRestoreMode && ev.RestoreMode == 0o770 {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected rollback EventInvalidated(ClearMode=true, RestoreMode=0770) on terminal 500; got %+v", gotEvents)
+	}
+	if _, kind := dc.LookupNamespace("/", "errdir"); kind == fs.LookupPositive {
+		t.Fatal("DirCache row for /errdir was not invalidated on terminal 500 chmod")
 	}
 }

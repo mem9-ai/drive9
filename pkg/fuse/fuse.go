@@ -150,11 +150,10 @@ type FS struct {
 	// not when event-stream continuity is lost and caches need revalidation.
 	readViewGen atomic.Uint64
 	viewMu      sync.RWMutex
-	// modeRevertGen + modeRevertMu serialize async-chmod 403 revert callbacks
-	// against FS.SetAttr's inode UpdateMode + dirCacheUpsert publication so a
+	// modeRevertMu serializes async-chmod revert callbacks against FS.SetAttr's
+	// per-inode modeRevertGen check + UpdateMode + DirCache update so a
 	// rejected chmod can never re-publish its optimistic mode after a revert.
-	modeRevertGen atomic.Uint64
-	modeRevertMu  sync.Mutex
+	modeRevertMu sync.Mutex
 	pathLocks     *lockTable
 	events      *fs.EventBus
 
@@ -514,22 +513,26 @@ func (f *FS) onRemovedPath(e fs.Event) {
 		return
 	}
 	if e.Kind == fs.EventInvalidated && e.ClearMode {
+		var invalidateIno uint64
 		f.modeRevertMu.Lock()
-		f.modeRevertGen.Add(1)
 		if ino, ok := f.inodes.GetInode(e.Path); ok {
+			f.inodes.BumpModeRevertGen(ino)
 			f.inodes.InvalidateRevision(ino)
 			if e.HasRestoreMode {
 				f.inodes.RestoreMode(ino, e.RestoreMode)
 			} else {
 				f.inodes.ClearMode(ino)
 			}
-			f.InvalidateAttr(ino)
+			invalidateIno = ino
 		}
 		if f.Ctx.DirCache != nil {
 			f.Ctx.DirCache.Invalidate(parentDirOf(e.Path))
 			f.Ctx.DirCache.InvalidatePrefix(e.Path)
 		}
 		f.modeRevertMu.Unlock()
+		if invalidateIno != 0 {
+			f.InvalidateAttr(invalidateIno)
+		}
 		return
 	}
 	if e.Kind == fs.EventInvalidated {
@@ -624,6 +627,35 @@ func (f *FS) dirCacheUpsert(child string, attr *fs.Attr) {
 			ResourceID:    attr.ResourceID,
 		})
 	}
+}
+
+type dirCacheModeUpdater interface {
+	UpdateMode(parentPath, name string, mode uint32, mtime time.Time) bool
+}
+
+// dirCacheUpdateMode updates an already-cached DirCache entry's permission bits
+// (and optional explicit mtime) in place without promoting listing-derived rows
+// to LocalMutation or stripping their FreshUntil deadline.
+func (f *FS) dirCacheUpdateMode(child string, attr *fs.Attr, explicitMtime time.Time) {
+	if attr == nil || f.Ctx.DirCache == nil {
+		return
+	}
+	parent := parentDirOf(child)
+	name := pathpkg.Base(child)
+	if name == "" || name == "/" || name == "." {
+		return
+	}
+	mode := attr.Mode & 0o7777
+	if attr.Mode&syscall.S_IFMT != 0 && attr.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		mode = attr.Mode
+	} else if attr.Kind == fs.KindSymlink {
+		mode = uint32(syscall.S_IFLNK) | mode&0o777
+	}
+	if updater, ok := f.Ctx.DirCache.(dirCacheModeUpdater); ok {
+		updater.UpdateMode(parent, name, mode, explicitMtime)
+		return
+	}
+	f.dirCacheUpsert(child, attr)
 }
 
 // stampOwner records the creating caller's identity on a freshly created
@@ -2308,7 +2340,7 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		}
 		issued = op
 	}
-	preModeRevertGen := f.modeRevertGen.Load()
+	preModeRevertGen := f.inodes.ModeRevertGen(input.NodeId)
 	res, st := f.dispatch(ctx, op)
 	if st != gofuse.OK {
 		return st
@@ -2350,11 +2382,11 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	// cacheEntryForPath): the inode entry and the cached listing entry must
 	// carry the new mode/size immediately, or the next GetAttr inside the
 	// attr TTL serves the pre-setattr values from the namespace cache.
-	// Serialize the revert check, inode mode write, and DirCache upsert under
-	// modeRevertMu so a concurrent async chmod 403 callback cannot revert the
-	// inode/cache between the check and publication.
+	// Serialize the per-inode revert check, inode mode write, and DirCache
+	// update under modeRevertMu so a concurrent async chmod revert callback
+	// for this inode cannot revert between the check and publication.
 	f.modeRevertMu.Lock()
-	modeReverted := op.HasMode && !op.HasSize && f.modeRevertGen.Load() != preModeRevertGen
+	modeReverted := op.HasMode && !op.HasSize && f.inodes.ModeRevertGen(input.NodeId) != preModeRevertGen
 	if !modeReverted {
 		f.inodes.UpdateMode(input.NodeId, res.Attr.Mode)
 		if input.Valid&gofuse.FATTR_MODE != 0 {
@@ -2373,7 +2405,11 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		f.inodes.UpdateMtime(input.NodeId, time.Now().Truncate(time.Second))
 	}
 	if !guarded && !modeReverted {
-		f.dirCacheUpsert(path, res.Attr)
+		if op.HasMode && !op.HasSize && !op.HasSetUID && !op.HasSetGID {
+			f.dirCacheUpdateMode(path, res.Attr, op.Mtime)
+		} else {
+			f.dirCacheUpsert(path, res.Attr)
+		}
 	}
 	f.modeRevertMu.Unlock()
 	f.fillAttr(*res.Attr, input.NodeId, &out.Attr)

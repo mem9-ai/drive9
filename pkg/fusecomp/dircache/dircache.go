@@ -770,6 +770,42 @@ func (dc *DirCache) Upsert(parentPath string, item fs.DirEntryInfo) {
 	dc.upsertInternal(parentPath, item)
 }
 
+const posixFileTypeMask uint32 = 0o170000
+
+// UpdateMode refreshes the permission bits (and optional mtime) of an
+// already-cached positive entry without altering its LocalMutation flag or
+// FreshUntil deadline. Listing-derived rows stay non-authoritative (so
+// multi-server mounts continue to revalidate Size/Rev) and expire on their
+// original TTL, while directory listings observe the updated mode immediately.
+func (dc *DirCache) UpdateMode(parentPath, name string, mode uint32, mtime time.Time) bool {
+	if dc == nil || name == "" {
+		return false
+	}
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
+
+	entry, ok := dc.getEntryLocked(parentPath, dc.now())
+	if !ok {
+		return false
+	}
+	item, exists := entry.items[name]
+	if !exists {
+		return false
+	}
+	if item.Mode&posixFileTypeMask != 0 && mode&posixFileTypeMask == 0 {
+		mode = (item.Mode & posixFileTypeMask) | (mode & 0o7777)
+	}
+	item.Mode = mode
+	item.HasMode = true
+	if !mtime.IsZero() {
+		item.Mtime = mtime
+	}
+	entry.items[name] = item
+	dc.bumpMutationGenerationLocked(parentPath)
+	dc.noteLocalLocked(entry, parentPath, name)
+	return true
+}
+
 // ObserveRemote records one remote observation with TTL semantics and
 // request fencing, for callers outside a listing flow (the background
 // sibling-stat prefetch). Equivalent to BeginRequest+Observe: the row

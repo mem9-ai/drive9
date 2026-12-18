@@ -235,6 +235,7 @@ type Writeback struct {
 	// ordering; nil unless PolicyWriteBack && Client != nil.
 	asyncNS        *asyncNamespaceQueue
 	chmodForbidden atomic.Bool
+	chmodRevertGen atomic.Uint64
 	// promotedMu/promotedAt tracks paths recently promoted to extent layout so
 	// an open racing between extent.Do and writeback.Do still re-checks extent.
 	promotedMu sync.Mutex
@@ -856,7 +857,7 @@ func New(opts Options) (*Writeback, error) {
 	}
 	if opts.Policy == PolicyWriteBack && opts.Client != nil {
 		w.asyncNS = newAsyncNamespaceQueue(opts.Client, root, opts.UploadConcurrency, w.perfShim)
-		w.asyncNS.onChmodForbidden = w.onAsyncChmodForbidden
+		w.asyncNS.onChmodRevert = w.onAsyncChmodRevert
 	}
 	if w.wbCache != nil {
 		// A staged pair dropped by a plain read (Get/GetView/ListPending) is the
@@ -2637,7 +2638,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				return fs.Result{}, fs.ErrNotFound
 			}
 		}
+		chmodTok := w.asyncNS.BeginChmodStat(op.Path)
 		res, err := next(ctx, op)
+		chmodMode, hasChmodMode := w.asyncNS.EndChmodStat(chmodTok)
 		if err == nil && res.Attr != nil {
 			// An overwrite without a pending mode cannot synthesize the
 			// whole attr (the remote owns the mode), but its SIZE is newer
@@ -2658,10 +2661,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			if size, ok := w.liveDirtySizeForInode(0, op.Path); ok {
 				res.Attr.Size = size
 			}
-			if w.asyncNS != nil {
-				if mode, ok := w.asyncNS.PendingChmod(op.Path); ok {
-					res.Attr.Mode = (res.Attr.Mode &^ 0o7777) | (mode & 0o7777)
-				}
+			if hasChmodMode {
+				res.Attr.Mode = (res.Attr.Mode &^ 0o7777) | (chmodMode & 0o7777)
 			}
 			return res, err
 		}
@@ -3050,7 +3051,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// occurred (probeEpoch == 1).
 			probeEpoch := w.landedClearEpoch.Load()
 			reusedCachedOpenAttr := op.OpenAttr != nil && op.OpenAttr.Rev > 0
+			chmodTok := w.asyncNS.BeginChmodStat(op.Path)
 			res, err := next(ctx, op)
+			chmodMode, hasChmodMode := w.asyncNS.EndChmodStat(chmodTok)
 			if err != nil || res.Handle == nil {
 				return res, err
 			}
@@ -3064,10 +3067,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					res.Attr.Size = size
 					res.Attr.Rev = 0
 				}
-				if w.asyncNS != nil {
-					if mode, ok := w.asyncNS.PendingChmod(op.Path); ok {
-						res.Attr.Mode = (res.Attr.Mode &^ 0o7777) | (mode & 0o7777)
-					}
+				if hasChmodMode {
+					res.Attr.Mode = (res.Attr.Mode &^ 0o7777) | (chmodMode & 0o7777)
 				}
 			}
 			// open(O_TRUNC) without O_CREAT truncates locally.
@@ -3226,14 +3227,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				cp.OpenAttr = &attr
 				nextOp = &cp
 			}
+			chmodTok := w.asyncNS.BeginChmodStat(op.Path)
 			res, err := next(ctx, nextOp)
+			chmodMode, hasChmodMode := w.asyncNS.EndChmodStat(chmodTok)
 			if err != nil || res.Handle == nil {
 				return res, err
 			}
-			if res.Attr != nil && w.asyncNS != nil {
-				if mode, ok := w.asyncNS.PendingChmod(op.Path); ok {
-					res.Attr.Mode = (res.Attr.Mode &^ 0o7777) | (mode & 0o7777)
-				}
+			if res.Attr != nil && hasChmodMode {
+				res.Attr.Mode = (res.Attr.Mode &^ 0o7777) | (chmodMode & 0o7777)
 			}
 			// open(O_TRUNC) truncates locally: the buffer rebases to
 			// empty and the commit boundary publishes the truncation — the
@@ -4211,14 +4212,13 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		if op.HasMode && op.HasSize {
 			// A combined request (FATTR_FH | FATTR_MODE | FATTR_SIZE)
 			// carries both fields: the mode branch's early returns dropped
-			// the truncation half. Apply each field through its own path
-			// (one recursion level — the split ops carry a single field)
-			// and answer with the size path's attrs, which read the
-			// just-journaled mode.
+			// the truncation half. Keep the mode half synchronous on clean
+			// landed files so a denied chmod (e.g. HTTP 403) fails before
+			// the truncation runs, then answer with the size path's attrs.
 			modeOp := *op
 			modeOp.Size = -1
 			modeOp.HasSize = false
-			mres, merr := w.Do(ctx, &modeOp, next)
+			mres, merr := w.doSetAttrMode(ctx, &modeOp, next, false)
 			if merr != nil {
 				return mres, merr
 			}
@@ -4234,168 +4234,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			return sres, nil
 		}
 		if op.HasMode {
-			// A chmod on a dirty path is deferred to the handle's commit
-			// boundary (pendingMode); clean paths apply immediately. The
-			// deferral must answer with the REQUESTED mode (v1 settles
-			// entry.Mode locally): an empty reply makes the facade re-stat
-			// the chain, which reads the not-yet-published remote mode and
-			// settles the stale value into the kernel's 30s attr cache
-			// (killpriv SETATTR 0777 replying 04777 — chmod/12).
-			h := w.handleFor(op.Path)
-			if op.Handle != nil {
-				// FATTR_FH: apply the mode to the naming descriptor's own
-				// handle — after an unlink+recreate the path's newest
-				// handle is a different object, and journaling onto it
-				// chmod'd the replacement through the old descriptor.
-				if own, ok := op.Handle.(fs.Handle); ok {
-					if bh := writebackHandleOf(own); bh != nil {
-						h = bh
-					}
-				}
-			}
-			for h != nil {
-				h.mu.Lock()
-				if h.closed || (h.releasing && op.Handle == nil) {
-					done := h.releaseDoneLocked()
-					h.mu.Unlock()
-					if op.Handle == nil {
-						if err := waitReleaseDone(ctx, done); err != nil {
-							return fs.Result{}, err
-						}
-						if nextH := w.handleFor(op.Path); nextH != h {
-							h = nextH
-							continue
-						}
-					}
-					h = nil
-					break
-				}
-				migrated := h.extent != nil
-				h.modeSeq++
-				mySeq := h.modeSeq
-				var size int64
-				var anonymous bool
-				if !migrated {
-					h.pendingMode = op.Mode & 0o7777
-					h.hasPendingMode = true
-					size = h.baseSize
-					if h.buf != nil {
-						size = h.buf.Size()
-					}
-					anonymous = h.unlinked
-				}
-				h.mu.Unlock()
-				if migrated {
-					if err := h.applyExplicitMigratedMode(ctx, op.Mode&0o7777, mySeq); err != nil {
-						return fs.Result{}, err
-					}
-					sz := h.sizeForAttr()
-					w.invalidate(op.Path, sz)
-					return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: sz}}, nil
-				}
-				// v1 setPendingMetadataMode: journal the mode onto the staged
-				// ledger meta too — the queue entry snapshotted its mode at
-				// enqueue, and a chmod newer than that snapshot (killpriv on
-				// an open handle) must win the post-landing application
-				// (chmod/12: 0777 vs the create-mode 04777).
-				if w.opts.Staging != nil && !anonymous {
-					_ = w.opts.Staging.Pending.UpdateMode(op.Path, op.Mode&0o7777)
-				}
-				if w.wbCache != nil && !anonymous {
-					var rel func()
-					if w.uploader != nil {
-						rel = w.uploader.acquirePath(op.Path)
-					}
-					if _, ok := w.wbCache.GetMeta(op.Path); ok {
-						_ = w.wbCache.UpdateMode(op.Path, op.Mode&0o7777)
-					}
-					if rel != nil {
-						rel()
-					}
-				}
-				return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, nil
-			}
-			// v1 Setattr: a chmod on a queued path first waits for its own
-			// commit to land — the queue entry snapshotted its mode at
-			// enqueue, so journaling past an in-flight upload would be lost
-			// and a remote chmod would 404 a path the server has not seen.
-			if w.queue != nil && w.queue.HasPath(op.Path) {
-				if !w.waitPathCommitCtx(ctx, op.Path) {
-					return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EAGAIN))
-				}
-			}
-			// A staged .dat/.meta image journals the mode onto the pending
-			// meta (setPendingMetadataMode): the uploader applies it
-			// post-landing (or atomically inside batch-write). Hold the
-			// uploader's per-path gate across GetMeta+UpdateMode so an
-			// already in-flight upload finishes first instead of racing
-			// UpdateMode's generation bump and leaking .dat/.meta.
-			if w.wbCache != nil {
-				var releaseUpload func()
-				if w.uploader != nil {
-					releaseUpload = w.uploader.acquirePath(op.Path)
-				}
-				meta, ok := w.wbCache.GetMeta(op.Path)
-				if ok {
-					err := w.wbCache.UpdateMode(op.Path, op.Mode&0o7777)
-					if releaseUpload != nil {
-						releaseUpload()
-					}
-					if err == nil {
-						return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: meta.Size}}, nil
-					}
-				} else if releaseUpload != nil {
-					releaseUpload()
-				}
-			}
-			if w.exclusiveAsyncNS() {
-				if w.asyncNS.UpdatePendingDirMode(op.Path, op.Mode&0o7777) {
-					return fs.Result{Attr: &fs.Attr{Kind: fs.KindDir, Mode: op.Mode & 0o7777}}, nil
-				}
-			}
-			if res, err, handled := w.tryAsyncChmod(op); handled {
-				return res, err
-			}
-			var prevChmodFailSeq uint64
-			if w.asyncNS != nil {
-				var werr error
-				prevChmodFailSeq, werr = w.asyncNS.WaitPathForSyncChmod(ctx, op.Path)
-				if werr != nil {
-					return fs.Result{}, mapErr(werr)
-				}
-			}
-			res, err := next(ctx, op)
-			if err != nil && fs.IsNotFound(err) {
-				if w.queue != nil && w.queue.HasPath(op.Path) {
-					// The chmod raced the path's own enqueue (RELEASE is
-					// processed asynchronously, so the queue entry can appear
-					// after the checks above): wait for the landing and retry
-					// the remote chmod once.
-					if w.waitPathCommitCtx(ctx, op.Path) {
-						res, err = next(ctx, op)
-					}
-				} else if w.uploader != nil && w.uploader.InFlight(op.Path) {
-					w.uploader.WaitPath(op.Path)
-					res, err = next(ctx, op)
-				}
-			}
-			if err == nil {
-				if w.asyncNS != nil && prevChmodFailSeq > 0 {
-					w.asyncNS.ClearChmodFailureIfSeq(op.Path, prevChmodFailSeq)
-				}
-				if res.Attr != nil && !res.Attr.IsDir() {
-					w.landedAt(op.Path, res.Attr.Rev, res.Attr.Size, 0, nil)
-					w.invalidateRev(op.Path, res.Attr.Rev, res.Attr.Size)
-				} else {
-					if res.Attr == nil {
-						w.landedClearEpoch.Add(1)
-					}
-					if w.opts.Events != nil {
-						w.opts.Events.Emit(fs.Event{Kind: fs.EventWrite, Path: op.Path})
-					}
-				}
-			}
-			return res, err
+			return w.doSetAttrMode(ctx, op, next, true)
 		}
 		if op.Size >= 0 {
 			// A size change on a path with a live writer is local:
@@ -4638,12 +4477,12 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					return fs.Result{Attr: &fs.Attr{Kind: fs.KindDir, Mode: mode, Mtime: op.Mtime}}, nil
 				}
 			}
-			if w.asyncNS != nil && w.asyncNS.HasPendingChmod(op.Path) {
+			if w.asyncNS != nil {
+				chmodTok := w.asyncNS.BeginChmodStat(op.Path)
 				res, err := next(ctx, op)
-				if err == nil && res.Attr != nil {
-					if mode, ok := w.asyncNS.PendingChmod(op.Path); ok {
-						res.Attr.Mode = (res.Attr.Mode &^ 0o7777) | (mode & 0o7777)
-					}
+				chmodMode, hasChmodMode := w.asyncNS.EndChmodStat(chmodTok)
+				if err == nil && res.Attr != nil && hasChmodMode {
+					res.Attr.Mode = (res.Attr.Mode &^ 0o7777) | (chmodMode & 0o7777)
 				}
 				return res, err
 			}
@@ -4656,6 +4495,173 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		}
 	}
 	return next(ctx, op)
+}
+
+func (w *Writeback) doSetAttrMode(ctx context.Context, op *fs.Op, next fs.Next, allowAsyncChmod bool) (fs.Result, error) {
+	// A chmod on a dirty path is deferred to the handle's commit
+	// boundary (pendingMode); clean paths apply immediately. The
+	// deferral must answer with the REQUESTED mode (v1 settles
+	// entry.Mode locally): an empty reply makes the facade re-stat
+	// the chain, which reads the not-yet-published remote mode and
+	// settles the stale value into the kernel's 30s attr cache
+	// (killpriv SETATTR 0777 replying 04777 — chmod/12).
+	h := w.handleFor(op.Path)
+	if op.Handle != nil {
+		// FATTR_FH: apply the mode to the naming descriptor's own
+		// handle — after an unlink+recreate the path's newest
+		// handle is a different object, and journaling onto it
+		// chmod'd the replacement through the old descriptor.
+		if own, ok := op.Handle.(fs.Handle); ok {
+			if bh := writebackHandleOf(own); bh != nil {
+				h = bh
+			}
+		}
+	}
+	for h != nil {
+		h.mu.Lock()
+		if h.closed || (h.releasing && op.Handle == nil) {
+			done := h.releaseDoneLocked()
+			h.mu.Unlock()
+			if op.Handle == nil {
+				if err := waitReleaseDone(ctx, done); err != nil {
+					return fs.Result{}, err
+				}
+				if nextH := w.handleFor(op.Path); nextH != h {
+					h = nextH
+					continue
+				}
+			}
+			h = nil
+			break
+		}
+		migrated := h.extent != nil
+		h.modeSeq++
+		mySeq := h.modeSeq
+		var size int64
+		var anonymous bool
+		if !migrated {
+			h.pendingMode = op.Mode & 0o7777
+			h.hasPendingMode = true
+			size = h.baseSize
+			if h.buf != nil {
+				size = h.buf.Size()
+			}
+			anonymous = h.unlinked
+		}
+		h.mu.Unlock()
+		if migrated {
+			if err := h.applyExplicitMigratedMode(ctx, op.Mode&0o7777, mySeq); err != nil {
+				return fs.Result{}, err
+			}
+			sz := h.sizeForAttr()
+			w.invalidate(op.Path, sz)
+			return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: sz}}, nil
+		}
+		// v1 setPendingMetadataMode: journal the mode onto the staged
+		// ledger meta too — the queue entry snapshotted its mode at
+		// enqueue, and a chmod newer than that snapshot (killpriv on
+		// an open handle) must win the post-landing application
+		// (chmod/12: 0777 vs the create-mode 04777).
+		if w.opts.Staging != nil && !anonymous {
+			_ = w.opts.Staging.Pending.UpdateMode(op.Path, op.Mode&0o7777)
+		}
+		if w.wbCache != nil && !anonymous {
+			var rel func()
+			if w.uploader != nil {
+				rel = w.uploader.acquirePath(op.Path)
+			}
+			if _, ok := w.wbCache.GetMeta(op.Path); ok {
+				_ = w.wbCache.UpdateMode(op.Path, op.Mode&0o7777)
+			}
+			if rel != nil {
+				rel()
+			}
+		}
+		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: size}}, nil
+	}
+	// v1 Setattr: a chmod on a queued path first waits for its own
+	// commit to land — the queue entry snapshotted its mode at
+	// enqueue, so journaling past an in-flight upload would be lost
+	// and a remote chmod would 404 a path the server has not seen.
+	if w.queue != nil && w.queue.HasPath(op.Path) {
+		if !w.waitPathCommitCtx(ctx, op.Path) {
+			return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EAGAIN))
+		}
+	}
+	// A staged .dat/.meta image journals the mode onto the pending
+	// meta (setPendingMetadataMode): the uploader applies it
+	// post-landing (or atomically inside batch-write). Hold the
+	// uploader's per-path gate across GetMeta+UpdateMode so an
+	// already in-flight upload finishes first instead of racing
+	// UpdateMode's generation bump and leaking .dat/.meta.
+	if w.wbCache != nil {
+		var releaseUpload func()
+		if w.uploader != nil {
+			releaseUpload = w.uploader.acquirePath(op.Path)
+		}
+		meta, ok := w.wbCache.GetMeta(op.Path)
+		if ok {
+			err := w.wbCache.UpdateMode(op.Path, op.Mode&0o7777)
+			if releaseUpload != nil {
+				releaseUpload()
+			}
+			if err == nil {
+				return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode & 0o7777, Size: meta.Size}}, nil
+			}
+		} else if releaseUpload != nil {
+			releaseUpload()
+		}
+	}
+	if w.exclusiveAsyncNS() {
+		if w.asyncNS.UpdatePendingDirMode(op.Path, op.Mode&0o7777) {
+			return fs.Result{Attr: &fs.Attr{Kind: fs.KindDir, Mode: op.Mode & 0o7777}}, nil
+		}
+	}
+	if allowAsyncChmod {
+		if res, err, handled := w.tryAsyncChmod(op); handled {
+			return res, err
+		}
+	}
+	var prevChmodFailSeq uint64
+	if w.asyncNS != nil {
+		var werr error
+		prevChmodFailSeq, werr = w.asyncNS.WaitPathForSyncChmod(ctx, op.Path)
+		if werr != nil {
+			return fs.Result{}, mapErr(werr)
+		}
+	}
+	res, err := next(ctx, op)
+	if err != nil && fs.IsNotFound(err) {
+		if w.queue != nil && w.queue.HasPath(op.Path) {
+			// The chmod raced the path's own enqueue (RELEASE is
+			// processed asynchronously, so the queue entry can appear
+			// after the checks above): wait for the landing and retry
+			// the remote chmod once.
+			if w.waitPathCommitCtx(ctx, op.Path) {
+				res, err = next(ctx, op)
+			}
+		} else if w.uploader != nil && w.uploader.InFlight(op.Path) {
+			w.uploader.WaitPath(op.Path)
+			res, err = next(ctx, op)
+		}
+	}
+	if err == nil {
+		if w.asyncNS != nil && prevChmodFailSeq > 0 {
+			w.asyncNS.ClearChmodFailureIfSeq(op.Path, prevChmodFailSeq)
+		}
+		if res.Attr != nil && !res.Attr.IsDir() {
+			w.landedAt(op.Path, res.Attr.Rev, res.Attr.Size, 0, nil)
+			w.invalidateRev(op.Path, res.Attr.Rev, res.Attr.Size)
+		} else {
+			if res.Attr == nil {
+				w.landedClearEpoch.Add(1)
+			}
+			if w.opts.Events != nil {
+				w.opts.Events.Emit(fs.Event{Kind: fs.EventWrite, Path: op.Path})
+			}
+		}
+	}
+	return res, err
 }
 
 // KeepForgotten reports live writers or queued commits for a path (// hasPendingLocalState || hasQueuedCommit): their inode mapping must

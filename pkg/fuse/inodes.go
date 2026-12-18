@@ -73,6 +73,10 @@ type InodeEntry struct {
 	// Revision to 0 so directory snapshots captured before the invalidation
 	// cannot restore the pre-invalidation revision or size.
 	invalidatedSeq uint64
+	// modeRevertGen advances whenever an async chmod rollback reverts or clears
+	// this inode's optimistic mode so a racing SetAttr reply for the same inode
+	// cannot re-publish the rejected mode without affecting unrelated inodes.
+	modeRevertGen uint64
 }
 
 // InodeToPath provides a bidirectional mapping between inode numbers and
@@ -1419,6 +1423,27 @@ func (m *InodeToPath) RestoreMode(ino uint64, mode uint32) {
 		entry.Mode = (entry.Mode & syscall.S_IFMT) | (mode & 0o7777)
 		entry.HasMode = true
 		m.bumpMetaLocked(entry)
+	}
+}
+
+// ModeRevertGen returns the per-inode async-chmod rollback generation.
+func (m *InodeToPath) ModeRevertGen(ino uint64) uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if entry, ok := m.byInode[ino]; ok {
+		return entry.modeRevertGen
+	}
+	return 0
+}
+
+// BumpModeRevertGen advances the per-inode async-chmod rollback generation.
+func (m *InodeToPath) BumpModeRevertGen(ino uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if entry, ok := m.byInode[ino]; ok {
+		entry.modeRevertGen++
 	}
 }
 

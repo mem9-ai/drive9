@@ -16,6 +16,7 @@ import (
 	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fs"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/dircache"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
 
@@ -200,6 +201,10 @@ func TestFuseDefaultWritebackAsyncChmodZeroHeadsAndSurvivesDirCacheExpiry(t *tes
 	}
 
 	// Verify immediate GetAttr visibility while remote POST ?chmod is still blocked.
+	// /pkg/bin/tool was seeded remotely (not written by this mount), so after
+	// DirCache expiry GetAttr properly revalidates Size/Rev (1 HEAD) while
+	// Writeback overlays the pending chmod mode 0755. /pkg/bin is served from
+	// localDirAttrs (0 HEADs).
 	var gaFile, gaDir gofuse.AttrOut
 	if st := f.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: toolOut.NodeId, Caller: caller}}, &gaFile); st != gofuse.OK {
 		t.Fatalf("GetAttr(file) = %v", st)
@@ -207,6 +212,7 @@ func TestFuseDefaultWritebackAsyncChmodZeroHeadsAndSurvivesDirCacheExpiry(t *tes
 	if gaFile.Mode&0o777 != 0o755 || gaFile.Size != 18 {
 		t.Errorf("GetAttr(file) mode=%o size=%d, want 0755/18", gaFile.Mode, gaFile.Size)
 	}
+	counts.reset()
 	if st := f.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: binOut.NodeId, Caller: caller}}, &gaDir); st != gofuse.OK {
 		t.Fatalf("GetAttr(dir) = %v", st)
 	}
@@ -214,13 +220,13 @@ func TestFuseDefaultWritebackAsyncChmodZeroHeadsAndSurvivesDirCacheExpiry(t *tes
 		t.Errorf("GetAttr(dir) mode=%o, want 0700", gaDir.Mode)
 	}
 
-	// Release gate and drain; confirm remote modes, trailing slash for dir, and 0 total HEADs.
+	// Release gate and drain; confirm remote modes, trailing slash for dir, and 0 HEADs during dir GetAttr + drain.
 	unlockChmod()
 	if resp := f.Drain(context.Background()); !resp.OK {
 		t.Fatalf("f.Drain: %+v", resp)
 	}
 	if got := counts.heads.Load(); got != 0 {
-		t.Errorf("total HEAD calls = %d, want 0 (headPaths=%v)", got, counts.snapshotHeadPaths())
+		t.Errorf("HEAD calls during dir GetAttr + drain = %d, want 0 (headPaths=%v)", got, counts.snapshotHeadPaths())
 	}
 	if got := counts.chmods.Load(); got != 2 {
 		t.Errorf("total POST ?chmod calls = %d, want 2", got)
@@ -529,5 +535,153 @@ func TestFuseAsyncChmodForbiddenRevertsOptimisticLocalMode(t *testing.T) {
 	}
 	if gaOut.Mode&0o777 != 0o644 {
 		t.Fatalf("GetAttr(/a.txt) mode after 403 = %o, want reverted remote mode 0644", gaOut.Mode&0o777)
+	}
+}
+
+func TestFuseAsyncChmodPerInodeRollbackTerminal500AndListingRevalidation(t *testing.T) {
+	b := testbackend.NewBackend()
+	b.SeedDir("/left", 0o755)
+	b.Seed("/left/a.txt", []byte("a"))
+	b.SetNodeMode("/left/a.txt", 0o644)
+	b.SeedDir("/right", 0o755)
+	b.Seed("/right/b.txt", []byte("b"))
+	b.SetNodeMode("/right/b.txt", 0o644)
+	b.SeedDir("/errdir", 0o770)
+	b.SeedDir("/listed", 0o755)
+	b.Seed("/listed/f.txt", []byte("old"))
+	b.SetNodeMode("/listed/f.txt", 0o644)
+
+	rt, _ := newDefaultWritebackChmodRuntime(t, b, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+			if p == "/errdir/" || p == "/errdir" {
+				http.Error(w, "server error", http.StatusInternalServerError)
+				return true
+			}
+		}
+		return false
+	})
+	f := rt.fs
+	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+
+	// 1. Per-inode rollback isolation: reverting /left/a.txt must NOT suppress
+	//    SetAttr's mode update or attrTTL on unrelated /right/b.txt.
+	var leftOut, rightOut, aOut, bOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "left", &leftOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/left) = %v", st)
+	}
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: leftOut.NodeId, Caller: caller}, "a.txt", &aOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/left/a.txt) = %v", st)
+	}
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "right", &rightOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/right) = %v", st)
+	}
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: rightOut.NodeId, Caller: caller}, "b.txt", &bOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/right/b.txt) = %v", st)
+	}
+	// Trigger a ClearMode rollback event on /left/a.txt while checking ModeRevertGen on /right/b.txt.
+	bPreGen := f.inodes.ModeRevertGen(bOut.NodeId)
+	aPreGen := f.inodes.ModeRevertGen(aOut.NodeId)
+	f.events.Emit(fs.Event{
+		Kind:           fs.EventInvalidated,
+		Path:           "/left/a.txt",
+		ClearMode:      true,
+		RestoreMode:    0o644,
+		HasRestoreMode: true,
+	})
+	if f.inodes.ModeRevertGen(aOut.NodeId) == aPreGen {
+		t.Fatal("ModeRevertGen did not advance on /left/a.txt rollback")
+	}
+	if f.inodes.ModeRevertGen(bOut.NodeId) != bPreGen {
+		t.Fatal("ModeRevertGen on unrelated /right/b.txt advanced during /left/a.txt rollback")
+	}
+	var rightAttr gofuse.AttrOut
+	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: bOut.NodeId, Caller: caller},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o755,
+		},
+	}, &rightAttr); st != gofuse.OK {
+		t.Fatalf("SetAttr(/right/b.txt) = %v", st)
+	}
+	if rightAttr.AttrValid == 0 && rightAttr.AttrValidNsec == 0 {
+		t.Fatal("SetAttr(/right/b.txt) returned zero attr timeout")
+	}
+	if e, ok := f.inodes.GetEntry(bOut.NodeId); !ok || e.Mode&0o777 != 0o755 {
+		t.Fatalf("/right/b.txt inode mode = %o (ok=%v), want 0755", e.Mode&0o777, ok)
+	}
+
+	// 2. Listing-derived file chmodded via FUSE must NOT promote LocalMutation
+	//    or hide a remote content update from GetAttr.
+	var listedDirOut, listedFileOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "listed", &listedDirOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/listed) = %v", st)
+	}
+	// Populate DirCache via OpenDir + ReadDir (listing-derived row, LocalMutation=false).
+	var odOut gofuse.OpenOut
+	if st := f.OpenDir(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: listedDirOut.NodeId, Caller: caller}}, &odOut); st != gofuse.OK {
+		t.Fatalf("OpenDir(/listed) = %v", st)
+	}
+	dl := gofuse.NewDirEntryList(make([]byte, 4096), 0)
+	if st := f.ReadDir(nil, &gofuse.ReadIn{InHeader: gofuse.InHeader{NodeId: listedDirOut.NodeId, Caller: caller}, Fh: odOut.Fh, Size: 4096}, dl); st != gofuse.OK {
+		t.Fatalf("ReadDir(/listed) = %v", st)
+	}
+	f.ReleaseDir(&gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: listedDirOut.NodeId, Caller: caller}, Fh: odOut.Fh})
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: listedDirOut.NodeId, Caller: caller}, "f.txt", &listedFileOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/listed/f.txt) = %v", st)
+	}
+	// Another client writes longer content remotely.
+	b.Seed("/listed/f.txt", []byte("longer-content"))
+	b.SetNodeMode("/listed/f.txt", 0o644)
+
+	var listedAttr gofuse.AttrOut
+	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: listedFileOut.NodeId, Caller: caller},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o755,
+		},
+	}, &listedAttr); st != gofuse.OK {
+		t.Fatalf("SetAttr(/listed/f.txt) = %v", st)
+	}
+	if dc, ok := f.Ctx.DirCache.(*dircache.DirCache); ok {
+		if item, kind := dc.LookupNamespace("/listed", "f.txt"); kind != fs.LookupPositive || item.LocalMutation || item.Mode&0o777 != 0o755 {
+			t.Fatalf("DirCache(/listed/f.txt) after FUSE SetAttr = (%+v, %v), want LocalMutation=false mode=0755", item, kind)
+		}
+	}
+	var listedGA gofuse.AttrOut
+	if st := f.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: listedFileOut.NodeId, Caller: caller}}, &listedGA); st != gofuse.OK {
+		t.Fatalf("GetAttr(/listed/f.txt) = %v", st)
+	}
+	if listedGA.Size != 14 || listedGA.Mode&0o777 != 0o755 {
+		t.Fatalf("GetAttr(/listed/f.txt) = size=%d mode=%o, want size=14 mode=0755", listedGA.Size, listedGA.Mode&0o777)
+	}
+
+	// 3. Terminal 500 directory chmod reverts local inode mode under localDirAttrs
+	//    while still surfacing the error on Drain.
+	var errDirOut gofuse.EntryOut
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "errdir", &errDirOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/errdir) = %v", st)
+	}
+	var errDirAttr gofuse.AttrOut
+	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: errDirOut.NodeId, Caller: caller},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o700,
+		},
+	}, &errDirAttr); st != gofuse.OK {
+		t.Fatalf("SetAttr(/errdir) = %v", st)
+	}
+	if resp := f.Drain(context.Background()); resp.OK {
+		t.Fatal("Drain succeeded after terminal 500 dir chmod, want error")
+	}
+	var errDirGA gofuse.AttrOut
+	if st := f.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: errDirOut.NodeId, Caller: caller}}, &errDirGA); st != gofuse.OK {
+		t.Fatalf("GetAttr(/errdir) after 500 revert = %v", st)
+	}
+	if errDirGA.Mode&0o777 != 0o770 {
+		t.Fatalf("GetAttr(/errdir) mode after terminal 500 = %o, want reverted 0770", errDirGA.Mode&0o777)
 	}
 }

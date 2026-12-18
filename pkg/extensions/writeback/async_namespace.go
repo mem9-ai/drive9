@@ -25,6 +25,16 @@ const (
 	nsOpChmod
 )
 
+type asyncChmodOutcome uint8
+
+const (
+	chmodOutcomeNone asyncChmodOutcome = iota
+	chmodOutcomeApplied
+	chmodOutcomeForbidden
+	chmodOutcomeNotFoundDropped
+	chmodOutcomeFailed
+)
+
 const (
 	asyncNSOpTimeout        = 30 * time.Second
 	asyncNSMaxRetries       = 3
@@ -58,6 +68,16 @@ type pendingChmodState struct {
 	isDir bool
 }
 
+type appliedChmodState struct {
+	seq  uint64
+	mode uint32
+}
+
+type chmodStatToken struct {
+	path   string
+	minSeq uint64
+}
+
 // asyncNamespaceQueue executes asynchronous namespace/metadata mutations
 // (Chmod in all writeback mounts; Mkdir, Unlink, Rmdir in exclusive writeback
 // mounts) in causal order across a bounded worker pool.
@@ -78,16 +98,17 @@ type asyncNSFailure struct {
 }
 
 type asyncNamespaceQueue struct {
-	client           *client.Client
-	remoteRoot       string
-	perf             *fusePerfCounters
-	workerCount      int
-	onChmodForbidden func(path string, stillCurrent bool, prevMode uint32, hasPrevMode bool)
-	cancelCtx        context.Context
-	cancel           context.CancelFunc
+	client        *client.Client
+	remoteRoot    string
+	perf          *fusePerfCounters
+	workerCount   int
+	onChmodRevert func(path string, outcome asyncChmodOutcome, stillCurrent bool, prevMode uint32, hasPrevMode bool)
+	cancelCtx     context.Context
+	cancel        context.CancelFunc
 
 	mu               sync.Mutex
 	cond             *sync.Cond
+	waiters          int
 	nextSeq          uint64
 	workersStarted   bool
 	queued           []*asyncNSOp
@@ -95,6 +116,8 @@ type asyncNamespaceQueue struct {
 	inFlight         []*asyncNSOp
 	pendingDirs      map[string]*pendingDirState
 	pendingChmods    map[string]*pendingChmodState
+	statReaders      map[string]int
+	statApplied      map[string]appliedChmodState
 	tombstones       map[string]uint64
 	failedByPath     map[string]asyncNSFailure
 	lastErrPath      string
@@ -131,6 +154,8 @@ func newAsyncNamespaceQueue(cl *client.Client, remoteRoot string, workers int, p
 		lastQueuedByPath: make(map[string]*asyncNSOp),
 		pendingDirs:      make(map[string]*pendingDirState),
 		pendingChmods:    make(map[string]*pendingChmodState),
+		statReaders:      make(map[string]int),
+		statApplied:      make(map[string]appliedChmodState),
 		tombstones:       make(map[string]uint64),
 		failedByPath:     make(map[string]asyncNSFailure),
 	}
@@ -318,12 +343,15 @@ func (q *asyncNamespaceQueue) EnqueueChmodWithPrev(path string, isDir bool, mode
 			return nil
 		}
 	}
-	// If an earlier chmod on the same path is already in flight, preserve its
-	// original pre-chmod mode so a 403 rollback still restores the remote mode.
+	// If an earlier chmod on the same path is already in flight, inherit its
+	// pre-chmod baseline so a rollback restores the remote mode rather than
+	// the earlier chmod's unapplied optimistic mode. If the earlier chmod
+	// succeeds on the server, worker completion advances this op's prevMode
+	// to the earlier chmod's applied mode.
 	for _, act := range q.inFlight {
-		if act.path == p && act.kind == nsOpChmod && act.hasPrevMode {
+		if act.path == p && act.kind == nsOpChmod {
 			pm = act.prevMode
-			hasPrevMode = true
+			hasPrevMode = act.hasPrevMode
 			break
 		}
 	}
@@ -369,6 +397,61 @@ func (q *asyncNamespaceQueue) HasPendingChmod(path string) bool {
 	return ok
 }
 
+// BeginChmodStat registers an in-flight remote stat/lookup/open for path so
+// EndChmodStat can still overlay an async chmod that was pending when the
+// remote stat started (or started concurrently) and finished before the stat's
+// response was processed. Without this fence, a HEAD that observed the server
+// before POST ?chmod landed could return the stale pre-chmod mode if the
+// chmod worker completed and cleared pendingChmods in between.
+func (q *asyncNamespaceQueue) BeginChmodStat(path string) chmodStatToken {
+	if q == nil || path == "" {
+		return chmodStatToken{}
+	}
+	p := nsCleanPath(path)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.statReaders[p]++
+	minSeq := q.nextSeq + 1
+	if _, ok := q.pendingChmods[p]; ok && !q.isTombstonedLocked(p) {
+		for _, op := range q.inFlight {
+			if op.kind == nsOpChmod && op.path == p && op.seq < minSeq {
+				minSeq = op.seq
+			}
+		}
+		for _, op := range q.queued {
+			if op.kind == nsOpChmod && op.path == p && op.seq < minSeq {
+				minSeq = op.seq
+			}
+		}
+	}
+	return chmodStatToken{path: p, minSeq: minSeq}
+}
+
+// EndChmodStat releases the reader registered by BeginChmodStat and reports
+// whether a pending or concurrently-applied async chmod should overlay the
+// stat's mode.
+func (q *asyncNamespaceQueue) EndChmodStat(tok chmodStatToken) (uint32, bool) {
+	if q == nil || tok.path == "" {
+		return 0, false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	applied, hasApplied := q.statApplied[tok.path]
+	if n := q.statReaders[tok.path]; n <= 1 {
+		delete(q.statReaders, tok.path)
+		delete(q.statApplied, tok.path)
+	} else {
+		q.statReaders[tok.path] = n - 1
+	}
+	if st, ok := q.pendingChmods[tok.path]; ok && !q.isTombstonedLocked(tok.path) {
+		return st.mode, true
+	}
+	if hasApplied && applied.seq >= tok.minSeq {
+		return applied.mode, true
+	}
+	return 0, false
+}
+
 // CancelQueuedChmods drops still-queued (not yet started) Chmod ops matching
 // path (and descendants when recursive is true) and clears any superseded
 // chmod-only terminal failures for those paths. Already in-flight Chmod ops
@@ -411,6 +494,11 @@ func (q *asyncNamespaceQueue) cancelQueuedChmodsLocked(p string, recursive bool)
 		clear(q.lastQueuedByPath)
 		for _, op := range q.queued {
 			q.lastQueuedByPath[op.path] = op
+		}
+	}
+	for sp := range q.statApplied {
+		if matches(sp) {
+			delete(q.statApplied, sp)
 		}
 	}
 	for fp, f := range q.failedByPath {
@@ -973,7 +1061,9 @@ func (q *asyncNamespaceQueue) waitCondLocked(ctx context.Context, ready func() b
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		q.waiters++
 		q.cond.Wait()
+		q.waiters--
 	}
 	if q.abandoned {
 		return errLayerRolledBack
@@ -1071,6 +1161,16 @@ func (q *asyncNamespaceQueue) PendingCount() int {
 	return n
 }
 
+func (q *asyncNamespaceQueue) WaiterCount() int {
+	if q == nil {
+		return 0
+	}
+	q.mu.Lock()
+	n := q.waiters
+	q.mu.Unlock()
+	return n
+}
+
 func (q *asyncNamespaceQueue) FailedCount() int {
 	if q == nil {
 		return 0
@@ -1102,6 +1202,7 @@ func (q *asyncNamespaceQueue) Abandon() {
 	clear(q.lastQueuedByPath)
 	clear(q.pendingDirs)
 	clear(q.pendingChmods)
+	clear(q.statApplied)
 	clear(q.tombstones)
 	cancel := q.cancel
 	q.cond.Broadcast()
@@ -1186,17 +1287,20 @@ func (q *asyncNamespaceQueue) worker() {
 		}
 		q.mu.Unlock()
 
-		err, chmodForbidden := q.executeOp(op)
+		chmodOutcome, err := q.executeOp(op)
 
-		// Run the 403 revert callback OUTSIDE q.mu while op is still in
-		// q.inFlight so WaitPath/WaitIdle/Drain cannot observe completion
-		// until chmodForbidden=true and cache/inode reverts have settled.
-		if chmodForbidden {
-			var notifyForbidden func(path string, stillCurrent bool, prevMode uint32, hasPrevMode bool)
+		// Run chmod rollback/invalidation callbacks OUTSIDE q.mu while op is
+		// still in q.inFlight so WaitPath/WaitIdle/Drain cannot observe
+		// completion until chmodForbidden (for 403) and cache/inode reverts
+		// have settled.
+		if op.kind == nsOpChmod && (chmodOutcome == chmodOutcomeForbidden ||
+			chmodOutcome == chmodOutcomeFailed ||
+			chmodOutcome == chmodOutcomeNotFoundDropped) {
+			var notifyRevert func(path string, outcome asyncChmodOutcome, stillCurrent bool, prevMode uint32, hasPrevMode bool)
 			stillCurrentChmod := false
 			q.mu.Lock()
-			if op.kind == nsOpChmod && !q.abandoned {
-				notifyForbidden = q.onChmodForbidden
+			if !q.abandoned {
+				notifyRevert = q.onChmodRevert
 				if st, ok := q.pendingChmods[op.path]; ok && st.seq == op.seq &&
 					!q.isTombstonedLocked(op.path) && q.lastQueuedByPath[op.path] == nil {
 					stillCurrentChmod = true
@@ -1209,8 +1313,8 @@ func (q *asyncNamespaceQueue) worker() {
 				}
 			}
 			q.mu.Unlock()
-			if notifyForbidden != nil {
-				notifyForbidden(op.path, stillCurrentChmod, op.prevMode, op.hasPrevMode)
+			if notifyRevert != nil {
+				notifyRevert(op.path, chmodOutcome, stillCurrentChmod, op.prevMode, op.hasPrevMode)
 			}
 		}
 
@@ -1229,10 +1333,14 @@ func (q *asyncNamespaceQueue) worker() {
 				delete(q.pendingDirs, op.path)
 			}
 		case nsOpDelete, nsOpRmdir:
+			delete(q.statApplied, op.path)
 			if seq, ok := q.tombstones[op.path]; ok && seq == op.seq {
 				delete(q.tombstones, op.path)
 			}
 		case nsOpChmod:
+			if chmodOutcome == chmodOutcomeNotFoundDropped {
+				delete(q.statApplied, op.path)
+			}
 			if st, ok := q.pendingChmods[op.path]; ok && st.seq == op.seq {
 				delete(q.pendingChmods, op.path)
 			}
@@ -1252,6 +1360,25 @@ func (q *asyncNamespaceQueue) worker() {
 				// earlier structural failure (Mkdir/Delete/Rmdir).
 				if op.seq > 1 {
 					q.clearChmodFailureLocked(op.path, op.seq-1)
+				}
+				// When this chmod genuinely took effect on the server, record
+				// it for any overlapping remote stat reader and advance the
+				// rollback baseline of any immediately queued chmod on the
+				// same path to op.mode (stopping at any structural op).
+				if chmodOutcome == chmodOutcomeApplied {
+					if q.statReaders[op.path] > 0 {
+						q.statApplied[op.path] = appliedChmodState{seq: op.seq, mode: op.mode}
+					}
+					for _, qop := range q.queued {
+						if qop.path != op.path {
+							continue
+						}
+						if qop.kind != nsOpChmod {
+							break
+						}
+						qop.prevMode = op.mode
+						qop.hasPrevMode = true
+					}
 				}
 			} else if prev, ok := q.failedByPath[op.path]; ok && op.seq > prev.seq {
 				delete(q.failedByPath, op.path)
@@ -1280,23 +1407,23 @@ func (q *asyncNamespaceQueue) waitRetry(d time.Duration) bool {
 	}
 }
 
-func (q *asyncNamespaceQueue) executeOp(op *asyncNSOp) (error, bool) {
+func (q *asyncNamespaceQueue) executeOp(op *asyncNSOp) (asyncChmodOutcome, error) {
 	rp := q.remotePath(op.path)
 	switch op.kind {
 	case nsOpMkdir:
-		return q.executeMkdir(rp, op.mode), false
+		return chmodOutcomeNone, q.executeMkdir(rp, op.mode)
 	case nsOpDelete:
-		return q.executeDelete(rp, false), false
+		return chmodOutcomeNone, q.executeDelete(rp, false)
 	case nsOpRmdir:
-		return q.executeDelete(rp, true), false
+		return chmodOutcomeNone, q.executeDelete(rp, true)
 	case nsOpChmod:
 		return q.executeChmod(rp, op.isDir, op.mode)
 	default:
-		return nil, false
+		return chmodOutcomeNone, nil
 	}
 }
 
-func (q *asyncNamespaceQueue) executeChmod(rp string, isDir bool, mode uint32) (error, bool) {
+func (q *asyncNamespaceQueue) executeChmod(rp string, isDir bool, mode uint32) (asyncChmodOutcome, error) {
 	target := rp
 	if isDir && target != "/" && !strings.HasSuffix(target, "/") {
 		target += "/"
@@ -1307,11 +1434,11 @@ func (q *asyncNamespaceQueue) executeChmod(rp string, isDir bool, mode uint32) (
 	for attempt := 0; attempt <= asyncNSMaxRetries; attempt++ {
 		if attempt > 0 {
 			if !q.waitRetry(asyncNSRetryBaseDelay * time.Duration(1<<(attempt-1))) {
-				return errLayerRolledBack, false
+				return chmodOutcomeNone, errLayerRolledBack
 			}
 		}
 		if q.isAbandoned() {
-			return errLayerRolledBack, false
+			return chmodOutcomeNone, errLayerRolledBack
 		}
 		ctx, cancel := context.WithTimeout(q.cancelCtx, asyncNSOpTimeout)
 		start := time.Now()
@@ -1321,34 +1448,34 @@ func (q *asyncNamespaceQueue) executeChmod(rp string, isDir bool, mode uint32) (
 			q.perf.recordRemoteOp(perfRemoteMutation, err, time.Since(start), 0)
 		}
 		if err == nil {
-			return nil, false
+			return chmodOutcomeApplied, nil
 		}
 		if q.isAbandoned() {
-			return errLayerRolledBack, false
+			return chmodOutcomeNone, errLayerRolledBack
 		}
 		if client.IsForbidden(err) {
 			safeLogPrintf("writeback async chmod denied for %s (token may not chmod); invalidating local mode and falling back to synchronous chmod", target)
-			return nil, true
+			return chmodOutcomeForbidden, nil
 		}
 		if client.IsNotFound(err) {
 			if notFoundTries < asyncNSChmod404Tries {
 				// Replica lag right after a recent upload/mkdir: retry boundedly.
 				notFoundTries++
 				if !q.waitRetry(asyncNSChmod404Delay) {
-					return errLayerRolledBack, false
+					return chmodOutcomeNone, errLayerRolledBack
 				}
 				attempt--
 				continue
 			}
 			safeLogPrintf("writeback async chmod %s (%o): target not found; dropping stale chmod", target, wireMode)
-			return nil, false
+			return chmodOutcomeNotFoundDropped, nil
 		}
 		lastErr = err
 		if !isAsyncTransientErr(err) {
-			return fmt.Errorf("async chmod %s (%o): %w", target, wireMode, err), false
+			return chmodOutcomeFailed, fmt.Errorf("async chmod %s (%o): %w", target, wireMode, err)
 		}
 	}
-	return fmt.Errorf("async chmod %s (%o): %w", target, wireMode, lastErr), false
+	return chmodOutcomeFailed, fmt.Errorf("async chmod %s (%o): %w", target, wireMode, lastErr)
 }
 
 func (q *asyncNamespaceQueue) executeMkdir(rp string, mode uint32) error {
