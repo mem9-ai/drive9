@@ -13,6 +13,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.107.3
 	github.com/aws/aws-sdk-go-v2/service/sts v1.44.1
 	github.com/c4pt0r/agfs/agfs-server v0.0.0-20260410081414-678f51854d2a
+	github.com/creack/pty v1.1.18
 	github.com/go-sql-driver/mysql v1.9.3
 	github.com/google/btree v1.1.3
 	github.com/google/uuid v1.6.0

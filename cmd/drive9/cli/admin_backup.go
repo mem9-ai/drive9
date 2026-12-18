@@ -26,13 +26,15 @@ const adminBackupMaxLimit = 100
 var adminBackupWaitPoll = 5 * time.Second
 
 const (
-	// A single submission or read is bounded so a server that stops reading the
-	// request body cannot block the command forever; the wait itself has its own
-	// deadline from --timeout.
-	adminBackupRequestTimeout = time.Minute
-	adminBackupWaitDefault    = 30 * time.Minute
-	adminRestoreWaitDefault   = time.Hour
+	adminBackupWaitDefault  = 30 * time.Minute
+	adminRestoreWaitDefault = time.Hour
 )
+
+// adminBackupRequestTimeout bounds a single submission or read so a server that
+// stops reading the request body cannot block the command forever; the wait
+// itself has its own deadline from --timeout. It is a variable so tests can
+// shorten it.
+var adminBackupRequestTimeout = time.Minute
 
 // adminBackupOptions is one parsed `drive9 admin tenant backup ...` call.
 type adminBackupOptions struct {
@@ -251,6 +253,17 @@ func validateAdminBackupFlags(command string, opts adminBackupOptions, given map
 }
 
 func runAdminBackup(opts adminBackupOptions) error {
+	// Confirm before installing the signal handler and starting the request
+	// timer: Ctrl-C at the prompt must abort immediately, and a delayed answer
+	// must still get a fresh request deadline rather than inheriting time spent
+	// waiting for the user.
+	if opts.Command == "delete" {
+		if err := confirmDestructiveAction(opts.Yes,
+			fmt.Sprintf("WARNING: this will permanently delete backup %s,", opts.BackupID),
+			"The archive is deleted and this backup's object pins are released. A deleted archive cannot be recovered."); err != nil {
+			return err
+		}
+	}
 	// Ctrl-C must cancel the wait before printing: a restore's one-time target
 	// token exists only in this process until the terminal row is printed, so an
 	// abrupt exit would lose it (and the target id its cleanup needs).
@@ -304,11 +317,6 @@ func runAdminBackup(opts adminBackupOptions) error {
 		}
 		return printAdminBackupOne(backup, opts.AsJSON)
 	case "delete":
-		if err := confirmDestructiveAction(opts.Yes,
-			fmt.Sprintf("WARNING: this will permanently delete backup %s,", opts.BackupID),
-			"including its archive and pinned objects. A deleted archive cannot be recovered."); err != nil {
-			return err
-		}
 		if err := c.AdminDeleteBackup(requestCtx, opts.Tenant.TenantID, opts.BackupID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey); err != nil {
 			return quotaAPIError("delete backup", err)
 		}
@@ -657,7 +665,7 @@ commands:
   list --tenant-id ID [--limit N] [--before RFC3339]
                                           list a tenant's backups, newest first
   get --tenant-id ID --backup-id ID       show one backup
-  delete --tenant-id ID --backup-id ID [-y]  delete an archive and release its pins
+  delete --tenant-id ID --backup-id ID [-y]  delete the archive and release this backup's object pins
   restore --tenant-id ID --backup-id ID [--display-name NAME] [--label k=v]... [--wait]
                                           create a file system from the backup and restore into it;
                                           do not use the returned target key until the restore job is ready

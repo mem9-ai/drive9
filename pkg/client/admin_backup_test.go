@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -160,11 +161,21 @@ func TestAdminBackupClientRoundTrip(t *testing.T) {
 // TestAdminSetBackupRetentionRejectsOutOfRange pins the local clamp: the server
 // refuses these values too, but a typo'd --days should not spend a round trip.
 func TestAdminSetBackupRetentionRejectsOutOfRange(t *testing.T) {
-	c := New("http://127.0.0.1:0", "")
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		t.Errorf("invalid retention made a request: %s %s", r.Method, r.URL.RequestURI())
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "")
 	for _, days := range []int{0, -1, 31} {
-		if _, err := c.AdminSetBackupRetention(context.Background(), "tnt_1", days, "pub", "priv"); err == nil {
-			t.Fatalf("days=%d accepted, want a local rejection", days)
+		_, err := c.AdminSetBackupRetention(context.Background(), "tnt_1", days, "pub", "priv")
+		if err == nil || !strings.Contains(err.Error(), "between 1 and 30") {
+			t.Fatalf("days=%d error = %v, want local range validation", days, err)
 		}
+	}
+	if requests != 0 {
+		t.Fatalf("invalid retention made %d request(s), want 0", requests)
 	}
 }
 
