@@ -1218,11 +1218,39 @@ func TestAsyncChmodUnlinkSecondWaitErrorRollsBackWriter(t *testing.T) {
 	gate := make(chan struct{})
 	var gateOnce sync.Once
 	unlock := func() { gateOnce.Do(func() { close(gate) }) }
-	hit := make(chan struct{}, 2)
+	chmodHit := make(chan struct{}, 2)
 
+	var (
+		snapOnce                  sync.Once
+		sawUnlinkedDuringSnapshot atomic.Bool
+		writerHandle              atomic.Pointer[bufferingHandle]
+		wbRef                     atomic.Pointer[Writeback]
+	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+		if r.Method == http.MethodGet && p == "/rdir/keep.txt" && !r.URL.Query().Has("list") {
+			// This GET runs inside markUnlinkedSnapshotCtx AFTER the first
+			// WaitPathIgnoringChmodFailures has passed and AFTER writer.txt
+			// has been marked unlinked=true. Enqueue a blocked chmod now so
+			// the SECOND WaitPathIgnoringChmodFailures fails and must rollback.
+			snapOnce.Do(func() {
+				if bh := writerHandle.Load(); bh != nil {
+					bh.mu.Lock()
+					u := bh.unlinked
+					bh.mu.Unlock()
+					sawUnlinkedDuringSnapshot.Store(u)
+				}
+				if wb := wbRef.Load(); wb != nil && wb.asyncNS != nil {
+					_ = wb.asyncNS.EnqueueChmod("/rdir/keep.txt", false, 0o700)
+					select {
+					case <-chmodHit:
+					case <-time.After(3 * time.Second):
+					}
+				}
+			})
+		}
 		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
-			hit <- struct{}{}
+			chmodHit <- struct{}{}
 			<-gate
 		}
 		b.ServeHTTP(w, r)
@@ -1250,6 +1278,7 @@ func TestAsyncChmodUnlinkSecondWaitErrorRollsBackWriter(t *testing.T) {
 	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
 	t.Cleanup(unlock)
 	wb.SetNamespaceCache(dc)
+	wbRef.Store(wb)
 
 	ch, err := fs.NewChain(wb, coreExt)
 	if err != nil {
@@ -1258,6 +1287,18 @@ func TestAsyncChmodUnlinkSecondWaitErrorRollsBackWriter(t *testing.T) {
 	ctx := context.Background()
 	warmDirCache(t, ctx, ch, dc, "/")
 	warmDirCache(t, ctx, ch, dc, "/rdir")
+
+	// Open a clean reader on /rdir/keep.txt so markUnlinkedSnapshotCtx issues
+	// GET /rdir/keep.txt after marking all handles under /rdir as unlinked=true.
+	rRes, err := ch.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/rdir/keep.txt",
+		Flags: uint32(syscall.O_RDONLY),
+	})
+	if err != nil {
+		t.Fatalf("open clean reader: %v", err)
+	}
+	t.Cleanup(func() { _ = rRes.Handle.Release(context.Background()) })
 
 	// Open a dirty writer under /rdir.
 	wRes, err := ch.Dispatch(ctx, &fs.Op{
@@ -1272,27 +1313,27 @@ func TestAsyncChmodUnlinkSecondWaitErrorRollsBackWriter(t *testing.T) {
 	if err := wRes.Handle.Write(ctx, 0, []byte("precious-data")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
+	bh := writebackHandleOf(wRes.Handle)
+	writerHandle.Store(bh)
 
-	// Queue a blocked chmod on /rdir/keep.txt so rmdir /rdir waits in WaitPathIgnoringChmodFailures.
-	if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/rdir/keep.txt", HasMode: true, Mode: 0o700, Size: -1}); err != nil {
-		t.Fatalf("chmod keep.txt: %v", err)
-	}
-	waitSignal(t, hit, "keep.txt chmod hit")
-
-	// Issue rmdir /rdir with a short deadline so WaitPathIgnoringChmodFailures errors out.
-	rmCtx, rmCancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	// Issue rmdir /rdir: the first wait passes (nothing queued yet),
+	// markUnlinkedSnapshotCtx marks writer.txt unlinked=true and triggers our
+	// blocked chmod on /rdir/keep.txt, and the SECOND wait times out and must
+	// invoke rollback().
+	rmCtx, rmCancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer rmCancel()
 	if _, err := ch.Dispatch(rmCtx, &fs.Op{Kind: fs.OpRmdir, Path: "/rdir"}); err == nil {
-		t.Fatal("expected rmdir with canceled context to fail")
+		t.Fatal("expected rmdir with canceled context to fail on second wait")
 	}
 
-	// Writer must NOT remain permanently unlinked; its buffered writes must still publish!
-	bh := writebackHandleOf(wRes.Handle)
+	if !sawUnlinkedDuringSnapshot.Load() {
+		t.Fatal("test did not reach markUnlinkedSnapshotCtx (writer was never marked unlinked)")
+	}
 	bh.mu.Lock()
 	stillUnlinked := bh.unlinked
 	bh.mu.Unlock()
 	if stillUnlinked {
-		t.Fatal("writer remained marked unlinked=true after rmdir wait failed")
+		t.Fatal("writer remained marked unlinked=true after second rmdir wait failed")
 	}
 	unlock()
 	if err := wRes.Handle.Flush(ctx); err != nil {

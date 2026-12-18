@@ -40,6 +40,8 @@ type asyncNSOp struct {
 	kind           asyncNSOpKind
 	path           string
 	mode           uint32
+	prevMode       uint32
+	hasPrevMode    bool
 	isDir          bool
 	remoteMayExist bool
 }
@@ -80,7 +82,7 @@ type asyncNamespaceQueue struct {
 	remoteRoot       string
 	perf             *fusePerfCounters
 	workerCount      int
-	onChmodForbidden func(path string, stillCurrent bool)
+	onChmodForbidden func(path string, stillCurrent bool, prevMode uint32, hasPrevMode bool)
 	cancelCtx        context.Context
 	cancel           context.CancelFunc
 
@@ -268,11 +270,16 @@ func (q *asyncNamespaceQueue) EnqueueMkdir(path string, mode uint32) error {
 }
 
 func (q *asyncNamespaceQueue) EnqueueChmod(path string, isDir bool, mode uint32) error {
+	return q.EnqueueChmodWithPrev(path, isDir, mode, 0, false)
+}
+
+func (q *asyncNamespaceQueue) EnqueueChmodWithPrev(path string, isDir bool, mode, prevMode uint32, hasPrevMode bool) error {
 	if q == nil {
 		return nil
 	}
 	p := nsCleanPath(path)
 	m := mode & 0o7777
+	pm := prevMode & 0o7777
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.abandoned {
@@ -283,7 +290,8 @@ func (q *asyncNamespaceQueue) EnqueueChmod(path string, isDir bool, mode uint32)
 	}
 	// Coalesce into the latest queued op on the exact same path in O(1):
 	// - queued Mkdir (dir only): fold mode directly into the mkdir (0 extra HTTP).
-	// - queued Chmod: overwrite the target mode in place (0 extra HTTP).
+	// - queued Chmod: overwrite the target mode in place (0 extra HTTP) while
+	//   preserving the original pre-chmod remote mode for 403 revert.
 	// Preserve any recorded structural failure (Mkdir/Delete/Rmdir); only a
 	// prior chmod failure is superseded by a new chmod.
 	if last := q.lastQueuedByPath[p]; last != nil {
@@ -298,6 +306,10 @@ func (q *asyncNamespaceQueue) EnqueueChmod(path string, isDir bool, mode uint32)
 		if last.kind == nsOpChmod {
 			last.mode = m
 			last.isDir = isDir
+			if !last.hasPrevMode && hasPrevMode {
+				last.prevMode = pm
+				last.hasPrevMode = true
+			}
 			if st, ok := q.pendingChmods[p]; ok && st.seq == last.seq {
 				st.mode = m
 				st.isDir = isDir
@@ -306,15 +318,26 @@ func (q *asyncNamespaceQueue) EnqueueChmod(path string, isDir bool, mode uint32)
 			return nil
 		}
 	}
+	// If an earlier chmod on the same path is already in flight, preserve its
+	// original pre-chmod mode so a 403 rollback still restores the remote mode.
+	for _, act := range q.inFlight {
+		if act.path == p && act.kind == nsOpChmod && act.hasPrevMode {
+			pm = act.prevMode
+			hasPrevMode = true
+			break
+		}
+	}
 	q.nextSeq++
 	seq := q.nextSeq
 	q.clearChmodFailureLocked(p, 0)
 	op := &asyncNSOp{
-		seq:   seq,
-		kind:  nsOpChmod,
-		path:  p,
-		mode:  m,
-		isDir: isDir,
+		seq:         seq,
+		kind:        nsOpChmod,
+		path:        p,
+		mode:        m,
+		prevMode:    pm,
+		hasPrevMode: hasPrevMode,
+		isDir:       isDir,
 	}
 	q.pendingChmods[p] = &pendingChmodState{seq: seq, mode: m, isDir: isDir}
 	if isDir {
@@ -1165,8 +1188,31 @@ func (q *asyncNamespaceQueue) worker() {
 
 		err, chmodForbidden := q.executeOp(op)
 
-		var notifyForbidden func(path string, stillCurrent bool)
-		stillCurrentChmod := false
+		// Run the 403 revert callback OUTSIDE q.mu while op is still in
+		// q.inFlight so WaitPath/WaitIdle/Drain cannot observe completion
+		// until chmodForbidden=true and cache/inode reverts have settled.
+		if chmodForbidden {
+			var notifyForbidden func(path string, stillCurrent bool, prevMode uint32, hasPrevMode bool)
+			stillCurrentChmod := false
+			q.mu.Lock()
+			if op.kind == nsOpChmod && !q.abandoned {
+				notifyForbidden = q.onChmodForbidden
+				if st, ok := q.pendingChmods[op.path]; ok && st.seq == op.seq &&
+					!q.isTombstonedLocked(op.path) && q.lastQueuedByPath[op.path] == nil {
+					stillCurrentChmod = true
+					for _, act := range q.inFlight {
+						if act != op && act.path == op.path {
+							stillCurrentChmod = false
+							break
+						}
+					}
+				}
+			}
+			q.mu.Unlock()
+			if notifyForbidden != nil {
+				notifyForbidden(op.path, stillCurrentChmod, op.prevMode, op.hasPrevMode)
+			}
+		}
 
 		q.mu.Lock()
 		for i, act := range q.inFlight {
@@ -1187,19 +1233,6 @@ func (q *asyncNamespaceQueue) worker() {
 				delete(q.tombstones, op.path)
 			}
 		case nsOpChmod:
-			if chmodForbidden && !q.abandoned {
-				notifyForbidden = q.onChmodForbidden
-				if st, ok := q.pendingChmods[op.path]; ok && st.seq == op.seq &&
-					!q.isTombstonedLocked(op.path) && q.lastQueuedByPath[op.path] == nil {
-					stillCurrentChmod = true
-					for _, act := range q.inFlight {
-						if act.path == op.path {
-							stillCurrentChmod = false
-							break
-						}
-					}
-				}
-			}
 			if st, ok := q.pendingChmods[op.path]; ok && st.seq == op.seq {
 				delete(q.pendingChmods, op.path)
 			}
@@ -1230,10 +1263,6 @@ func (q *asyncNamespaceQueue) worker() {
 		}
 		q.cond.Broadcast()
 		q.mu.Unlock()
-
-		if notifyForbidden != nil {
-			notifyForbidden(op.path, stillCurrentChmod)
-		}
 	}
 }
 

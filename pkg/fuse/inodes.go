@@ -1408,17 +1408,18 @@ func (m *InodeToPath) ClearMode(ino uint64) {
 	}
 }
 
-// WasModeClearedSince reports whether ino's cached mode was invalidated and
-// cleared after seq (for example when a fast async chmod 403 reverted local
-// state before FS.SetAttr finished settling its reply).
-func (m *InodeToPath) WasModeClearedSince(ino uint64, seq uint64) bool {
+// RestoreMode restores an inode's cached permission bits to mode (preserving
+// file-type bits) and keeps HasMode authoritative — used when reverting a
+// rejected optimistic async chmod without forcing a remote directory stat.
+func (m *InodeToPath) RestoreMode(ino uint64, mode uint32) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if entry, ok := m.byInode[ino]; ok {
-		return entry.invalidatedSeq > seq && !entry.HasMode
+		entry.Mode = (entry.Mode & syscall.S_IFMT) | (mode & 0o7777)
+		entry.HasMode = true
+		m.bumpMetaLocked(entry)
 	}
-	return false
 }
 
 // UpdateRdev updates the device number of the entry identified by ino.

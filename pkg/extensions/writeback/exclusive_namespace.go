@@ -762,15 +762,15 @@ func (w *Writeback) hasLiveAliasHandle(ino uint64, path string) bool {
 	return false
 }
 
-func (w *Writeback) resolveLocalChmodTarget(op *fs.Op) (isDir bool, size, rev int64, mtime time.Time, baseItem fs.DirEntryInfo, hasBaseItem, ok bool) {
+func (w *Writeback) resolveLocalChmodTarget(op *fs.Op) (isDir bool, size, rev int64, mtime time.Time, prevMode uint32, hasPrevMode bool, baseItem fs.DirEntryInfo, hasBaseItem, ok bool) {
 	// 1. In-flight exclusive async Mkdir for this directory (a still-queued
 	//    Mkdir is folded in-place by UpdatePendingDirMode / EnqueueChmod).
-	if _, _, pendingDir := w.asyncNS.PendingDirState(op.Path); pendingDir {
-		return true, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, true
+	if pmode, _, pendingDir := w.asyncNS.PendingDirState(op.Path); pendingDir {
+		return true, 0, 0, time.Time{}, pmode & 0o7777, true, fs.DirEntryInfo{}, false, true
 	}
 
 	if op.KnownAttr != nil && !op.KnownAttr.IsDir() && op.KnownAttr.Nlink > 1 {
-		return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+		return false, 0, 0, time.Time{}, 0, false, fs.DirEntryInfo{}, false, false
 	}
 
 	// 2. Fresh positive DirCache entry.
@@ -778,10 +778,10 @@ func (w *Writeback) resolveLocalChmodTarget(op *fs.Op) (isDir bool, size, rev in
 	if nc, canLookup := w.namespace.(exclusiveLookupCache); canLookup && base != "" {
 		if item, kind := nc.LookupNamespace(parent, base); kind == fs.LookupPositive {
 			if item.HasMode && !isRegularOrDirModeBits(item.Mode) {
-				return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+				return false, 0, 0, time.Time{}, 0, false, fs.DirEntryInfo{}, false, false
 			}
 			if !item.IsDir && item.Nlink > 1 {
-				return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+				return false, 0, 0, time.Time{}, 0, false, fs.DirEntryInfo{}, false, false
 			}
 			sz := item.Size
 			r := item.Rev
@@ -793,16 +793,25 @@ func (w *Writeback) resolveLocalChmodTarget(op *fs.Op) (isDir bool, size, rev in
 					}
 				}
 			}
-			return item.IsDir, sz, r, item.Mtime, item, true, true
+			pm, hpm := item.Mode&0o7777, item.HasMode
+			if !hpm && op.KnownAttr != nil && op.KnownAttr.HasMode {
+				pm, hpm = op.KnownAttr.Mode&0o7777, true
+			}
+			return item.IsDir, sz, r, item.Mtime, pm, hpm, item, true, true
 		}
 	}
 
 	// 3. Recently landed regular file on this mount.
 	if la, lok := w.landedAttr(op.Path); lok && !la.IsDir() {
 		if op.KnownAttr != nil && (op.KnownAttr.IsDir() || op.KnownAttr.Kind == fs.KindSymlink || op.KnownAttr.Nlink > 1 || !isRegularOrDirModeBits(op.KnownAttr.Mode)) {
-			return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+			return false, 0, 0, time.Time{}, 0, false, fs.DirEntryInfo{}, false, false
 		}
-		return false, la.Size, la.Rev, la.Mtime, fs.DirEntryInfo{}, false, true
+		var pm uint32
+		var hpm bool
+		if op.KnownAttr != nil && op.KnownAttr.HasMode {
+			pm, hpm = op.KnownAttr.Mode&0o7777, true
+		}
+		return false, la.Size, la.Rev, la.Mtime, pm, hpm, fs.DirEntryInfo{}, false, true
 	}
 
 	// 4. Facade's live kernel inode entry (survives past DirCache TTL during
@@ -810,23 +819,23 @@ func (w *Writeback) resolveLocalChmodTarget(op *fs.Op) (isDir bool, size, rev in
 	//    require Nlink <= 1 and either a non-invalidated Rev > 0 or exclusive mode.
 	if ka := op.KnownAttr; ka != nil {
 		if ka.Kind != fs.KindDir && ka.Kind != fs.KindFile {
-			return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+			return false, 0, 0, time.Time{}, 0, false, fs.DirEntryInfo{}, false, false
 		}
 		if !isRegularOrDirModeBits(ka.Mode) {
-			return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+			return false, 0, 0, time.Time{}, 0, false, fs.DirEntryInfo{}, false, false
 		}
 		if ka.IsDir() {
-			return true, 0, ka.Rev, ka.Mtime, fs.DirEntryInfo{}, false, true
+			return true, 0, ka.Rev, ka.Mtime, ka.Mode & 0o7777, ka.HasMode, fs.DirEntryInfo{}, false, true
 		}
 		if ka.Nlink > 1 {
-			return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+			return false, 0, 0, time.Time{}, 0, false, fs.DirEntryInfo{}, false, false
 		}
 		if ka.Rev > 0 || w.opts.Exclusive {
-			return false, ka.Size, ka.Rev, ka.Mtime, fs.DirEntryInfo{}, false, true
+			return false, ka.Size, ka.Rev, ka.Mtime, ka.Mode & 0o7777, ka.HasMode, fs.DirEntryInfo{}, false, true
 		}
 	}
 
-	return false, 0, 0, time.Time{}, fs.DirEntryInfo{}, false, false
+	return false, 0, 0, time.Time{}, 0, false, fs.DirEntryInfo{}, false, false
 }
 
 // tryAsyncChmod handles a clean-path chmod asynchronously in PolicyWriteBack
@@ -860,7 +869,7 @@ func (w *Writeback) tryAsyncChmod(op *fs.Op) (fs.Result, error, bool) {
 		return fs.Result{}, nil, false
 	}
 
-	isDir, size, rev, mtime, baseItem, hasBaseItem, ok := w.resolveLocalChmodTarget(op)
+	isDir, size, rev, mtime, prevMode, hasPrevMode, baseItem, hasBaseItem, ok := w.resolveLocalChmodTarget(op)
 	if !ok {
 		return fs.Result{}, nil, false
 	}
@@ -869,7 +878,7 @@ func (w *Writeback) tryAsyncChmod(op *fs.Op) (fs.Result, error, bool) {
 	}
 
 	mode := op.Mode & 0o7777
-	if err := w.asyncNS.EnqueueChmod(op.Path, isDir, mode); err != nil {
+	if err := w.asyncNS.EnqueueChmodWithPrev(op.Path, isDir, mode, prevMode, hasPrevMode); err != nil {
 		return fs.Result{}, mapErr(err), true
 	}
 
@@ -937,7 +946,7 @@ func (w *Writeback) tryAsyncChmod(op *fs.Op) (fs.Result, error, bool) {
 	}}, nil, true
 }
 
-func (w *Writeback) onAsyncChmodForbidden(path string, stillCurrent bool) {
+func (w *Writeback) onAsyncChmodForbidden(path string, stillCurrent bool, prevMode uint32, hasPrevMode bool) {
 	w.chmodForbidden.Store(true)
 	if !stillCurrent || path == "" {
 		return
@@ -955,9 +964,11 @@ func (w *Writeback) onAsyncChmodForbidden(path string, stillCurrent bool) {
 	}
 	if w.opts.Events != nil {
 		w.opts.Events.Emit(fs.Event{
-			Kind:      fs.EventInvalidated,
-			Path:      path,
-			ClearMode: true,
+			Kind:           fs.EventInvalidated,
+			Path:           path,
+			ClearMode:      true,
+			RestoreMode:    prevMode,
+			HasRestoreMode: hasPrevMode,
 		})
 	}
 }

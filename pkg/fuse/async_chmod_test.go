@@ -411,8 +411,15 @@ func TestFuseAsyncChmodForbiddenRevertsOptimisticLocalMode(t *testing.T) {
 	b.SetNodeMode("/a.txt", 0o644)
 	b.Seed("/b.txt", []byte("world"))
 	b.SetNodeMode("/b.txt", 0o644)
+	b.SeedDir("/grpdir", 0o770)
 
-	rt, _ := newDefaultWritebackChmodRuntime(t, b, func(w http.ResponseWriter, r *http.Request) bool {
+	rt, counts := newDefaultWritebackChmodRuntime(t, b, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodHead {
+			p := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+			if n, ok := b.Node(p); ok && n.IsDir {
+				w.Header().Set("X-Dat9-Nlink", "2")
+			}
+		}
 		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
 			http.Error(w, `{"error":"chmod is owner-only"}`, http.StatusForbidden)
 			return true
@@ -422,39 +429,58 @@ func TestFuseAsyncChmodForbiddenRevertsOptimisticLocalMode(t *testing.T) {
 	f := rt.fs
 	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
 
-	var aOut, bOut gofuse.EntryOut
+	var aOut, bOut, dOut gofuse.EntryOut
 	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "a.txt", &aOut); st != gofuse.OK {
 		t.Fatalf("Lookup(/a.txt) = %v", st)
 	}
 	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "b.txt", &bOut); st != gofuse.OK {
 		t.Fatalf("Lookup(/b.txt) = %v", st)
 	}
+	if st := f.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "grpdir", &dOut); st != gofuse.OK {
+		t.Fatalf("Lookup(/grpdir) = %v", st)
+	}
 
-	// First chmod runs async and gets HTTP 403; Drain succeeds, but optimistic
-	// mode must be invalidated so stat/GetAttr reads the true remote 0644 mode.
+	// Queue both a file chmod and a non-0755 directory chmod (0770 -> 0700)
+	// before either 403 arrives; Drain must not return until 403 revert
+	// callbacks have finished updating chmodForbidden and local inode/cache state.
 	var attrOut gofuse.AttrOut
 	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
 		SetAttrInCommon: gofuse.SetAttrInCommon{
-			InHeader: gofuse.InHeader{NodeId: aOut.NodeId, Caller: caller},
+			InHeader: gofuse.InHeader{NodeId: dOut.NodeId, Caller: caller},
 			Valid:    gofuse.FATTR_MODE,
-			Mode:     0o755,
+			Mode:     0o700,
 		},
 	}, &attrOut); st != gofuse.OK {
-		t.Fatalf("first SetAttr(/a.txt) = %v", st)
+		t.Fatalf("SetAttr(/grpdir) = %v", st)
 	}
 	if resp := f.Drain(context.Background()); !resp.OK {
-		t.Fatalf("Drain after 403 chmod should succeed, got %+v", resp)
+		t.Fatalf("Drain after 403 dir chmod should succeed, got %+v", resp)
 	}
 
-	var gaOut gofuse.AttrOut
-	if st := f.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: aOut.NodeId, Caller: caller}}, &gaOut); st != gofuse.OK {
-		t.Fatalf("GetAttr(/a.txt) after 403 revert = %v", st)
+	// Directory mode must be restored to its pre-chmod 0770 (not 0755 default
+	// and not rejected 0700) without issuing a remote directory HEAD, and
+	// Access(W_OK) for a non-owner group member must succeed.
+	counts.reset()
+	var dGA gofuse.AttrOut
+	if st := f.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: dOut.NodeId, Caller: caller}}, &dGA); st != gofuse.OK {
+		t.Fatalf("GetAttr(/grpdir) after 403 revert = %v", st)
 	}
-	if gaOut.Mode&0o777 != 0o644 {
-		t.Fatalf("GetAttr(/a.txt) mode after 403 = %o, want reverted remote mode 0644", gaOut.Mode&0o777)
+	if dGA.Mode&0o777 != 0o770 {
+		t.Fatalf("GetAttr(/grpdir) mode after 403 = %o, want restored 0770", dGA.Mode&0o777)
+	}
+	if got := counts.heads.Load(); got != 0 {
+		t.Errorf("GetAttr(/grpdir) after 403 revert issued %d HEADs, want 0", got)
+	}
+	groupMember := gofuse.Caller{Owner: gofuse.Owner{Uid: 2000, Gid: 1000}}
+	if st := f.Access(nil, &gofuse.AccessIn{
+		InHeader: gofuse.InHeader{NodeId: dOut.NodeId, Caller: groupMember},
+		Mask:     2, // W_OK
+	}); st != gofuse.OK {
+		t.Fatalf("Access(W_OK) on restored 0770 /grpdir for group member = %v, want OK", st)
 	}
 
-	// Subsequent chmod falls back synchronously and fails immediately without mutating local mode.
+	// Immediately after Drain, chmodForbidden is already visible, so the next
+	// chmod falls back synchronously and fails without mutating local mode.
 	if st := f.SetAttr(nil, &gofuse.SetAttrIn{
 		SetAttrInCommon: gofuse.SetAttrInCommon{
 			InHeader: gofuse.InHeader{NodeId: bOut.NodeId, Caller: caller},
@@ -462,6 +488,46 @@ func TestFuseAsyncChmodForbiddenRevertsOptimisticLocalMode(t *testing.T) {
 			Mode:     0o755,
 		},
 	}, &attrOut); st == gofuse.OK {
-		t.Fatalf("second SetAttr(/b.txt) after chmodForbidden succeeded, want synchronous denial")
+		t.Fatalf("SetAttr(/b.txt) immediately after Drain succeeded, want synchronous denial")
+	}
+	var bGA gofuse.AttrOut
+	if st := f.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: bOut.NodeId, Caller: caller}}, &bGA); st != gofuse.OK {
+		t.Fatalf("GetAttr(/b.txt) = %v", st)
+	}
+	if bGA.Mode&0o777 != 0o644 {
+		t.Fatalf("GetAttr(/b.txt) mode after sync 403 = %o, want 0644", bGA.Mode&0o777)
+	}
+
+	// Also verify file 403 revert on a fresh runtime where the first 403 is on a file.
+	rt2, _ := newDefaultWritebackChmodRuntime(t, b, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+			http.Error(w, `{"error":"chmod is owner-only"}`, http.StatusForbidden)
+			return true
+		}
+		return false
+	})
+	f2 := rt2.fs
+	var aOut2 gofuse.EntryOut
+	if st := f2.Lookup(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "a.txt", &aOut2); st != gofuse.OK {
+		t.Fatalf("Lookup(/a.txt) on rt2 = %v", st)
+	}
+	if st := f2.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: aOut2.NodeId, Caller: caller},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o755,
+		},
+	}, &attrOut); st != gofuse.OK {
+		t.Fatalf("first SetAttr(/a.txt) on rt2 = %v", st)
+	}
+	if resp := f2.Drain(context.Background()); !resp.OK {
+		t.Fatalf("Drain on rt2 after 403 file chmod should succeed, got %+v", resp)
+	}
+	var gaOut gofuse.AttrOut
+	if st := f2.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: aOut2.NodeId, Caller: caller}}, &gaOut); st != gofuse.OK {
+		t.Fatalf("GetAttr(/a.txt) after 403 revert = %v", st)
+	}
+	if gaOut.Mode&0o777 != 0o644 {
+		t.Fatalf("GetAttr(/a.txt) mode after 403 = %o, want reverted remote mode 0644", gaOut.Mode&0o777)
 	}
 }
