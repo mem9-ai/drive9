@@ -140,8 +140,8 @@ npm run build
 ```
 
 `tests/just-bash.test.ts` exercises the real SDK against HTTP fixtures and runs
-actual Just Bash commands over the adapter. Interpreter tests are skipped on
-Node 18, while adapter tests still run; the existing SDK CI also runs Node 22.
+actual Just Bash commands over the adapter. The SDK requires Node 20.19 or newer,
+and its CI covers Node 22 and 24.
 `npm test` also builds the package and checks both ESM and CommonJS exports
 against HTTP errors, including missing paths, permission denials and conflicts.
 
