@@ -516,6 +516,7 @@ func usage(code int) {
 			"                         vault operations\n"+
 			"  journal <new|append|cat|find|verify>\n"+
 			"                         append-only agent/workflow journal operations\n"+
+			"  git setup [--json]    configure workspace Git credentials\n"+
 			"  git clone --fast <repo-url> <mounted-path>\n"+
 			"                         git-aware fast clone workflow\n"+
 			"  region list [--json] [--manifest-url URL]\n"+
