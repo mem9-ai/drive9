@@ -160,7 +160,7 @@ func parseAdminBackupCommand(command string, args []string) (adminBackupOptions,
 	if raw := values["days"]; raw != "" {
 		n, err := strconv.Atoi(strings.TrimSpace(raw))
 		if err != nil {
-			return adminBackupOptions{}, fmt.Errorf("--days must be an integer from 1 to 180")
+			return adminBackupOptions{}, fmt.Errorf("--days must be an integer from 1 to 30")
 		}
 		opts.Days = n
 	}
@@ -235,8 +235,8 @@ func validateAdminBackupFlags(command string, opts adminBackupOptions, given map
 			if !given["days"] {
 				return fmt.Errorf("admin tenant backup setting set requires --days")
 			}
-			if opts.Days < 1 || opts.Days > 180 {
-				return fmt.Errorf("--days must be between 1 and 180")
+			if opts.Days < 1 || opts.Days > 30 {
+				return fmt.Errorf("--days must be between 1 and 30")
 			}
 		}
 	}
@@ -655,7 +655,7 @@ commands:
   restore-jobs --tenant-id ID --backup-id ID [--restore-id ID]
                                           list a backup's restore jobs, or show one
   setting [get|set] --tenant-id ID [--days N]
-                                          read or set (1-180 days) the tenant's backup setting
+                                          read or set (1-30 days) the tenant's backup setting
 
 flags:
   --server URL                     server URL (default: active context server)
@@ -669,7 +669,7 @@ flags:
   --label KEY=VALUE                restore: label for the created file system; repeatable
   --limit N                        backups: page size (default 20, max 100)
   --before RFC3339                 backups: page older than this created_at cursor
-  --days N                         setting set: the tenant's retention window, 1-180 days
+  --days N                         setting set: the tenant's retention window, 1-30 days
   --wait                           create/restore: poll until the job finishes
   --timeout DURATION               with --wait: deadline (default 30m create, 1h restore)
   --json                           print the API response as JSON`

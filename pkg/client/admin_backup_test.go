@@ -161,7 +161,7 @@ func TestAdminBackupClientRoundTrip(t *testing.T) {
 // refuses these values too, but a typo'd --days should not spend a round trip.
 func TestAdminSetBackupRetentionRejectsOutOfRange(t *testing.T) {
 	c := New("http://127.0.0.1:0", "")
-	for _, days := range []int{0, -1, 181} {
+	for _, days := range []int{0, -1, 31} {
 		if _, err := c.AdminSetBackupRetention(context.Background(), "tnt_1", days, "pub", "priv"); err == nil {
 			t.Fatalf("days=%d accepted, want a local rejection", days)
 		}
