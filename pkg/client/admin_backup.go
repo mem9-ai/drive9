@@ -358,10 +358,10 @@ func (c *Client) AdminGetBackupSetting(ctx context.Context, tenantID, publicKey,
 	return &out, nil
 }
 
-// AdminSetBackupRetention sets the tenant's own retention window (1..180 days).
+// AdminSetBackupRetention sets the tenant's own retention window (1..30 days).
 func (c *Client) AdminSetBackupRetention(ctx context.Context, tenantID string, days int, publicKey, privateKey string) (*AdminBackupSetting, error) {
-	if days < 1 || days > 180 {
-		return nil, fmt.Errorf("retention must be between 1 and 180 days, got %d", days)
+	if days < 1 || days > 30 {
+		return nil, fmt.Errorf("retention must be between 1 and 30 days, got %d", days)
 	}
 	target, err := c.adminBackupSettingURL(tenantID)
 	if err != nil {

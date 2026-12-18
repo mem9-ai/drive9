@@ -26,13 +26,15 @@ const adminBackupMaxLimit = 100
 var adminBackupWaitPoll = 5 * time.Second
 
 const (
-	// A single submission or read is bounded so a server that stops reading the
-	// request body cannot block the command forever; the wait itself has its own
-	// deadline from --timeout.
-	adminBackupRequestTimeout = time.Minute
-	adminBackupWaitDefault    = 30 * time.Minute
-	adminRestoreWaitDefault   = time.Hour
+	adminBackupWaitDefault  = 30 * time.Minute
+	adminRestoreWaitDefault = time.Hour
 )
+
+// adminBackupRequestTimeout bounds a single submission or read so a server that
+// stops reading the request body cannot block the command forever; the wait
+// itself has its own deadline from --timeout. It is a variable so tests can
+// shorten it.
+var adminBackupRequestTimeout = time.Minute
 
 // adminBackupOptions is one parsed `drive9 admin tenant backup ...` call.
 type adminBackupOptions struct {
@@ -49,6 +51,7 @@ type adminBackupOptions struct {
 	Days        int
 	Wait        bool
 	Timeout     time.Duration
+	Yes         bool
 	AsJSON      bool
 	Setting     string
 }
@@ -102,6 +105,8 @@ func parseAdminBackupCommand(command string, args []string) (adminBackupOptions,
 			opts.Setting = arg
 		case "--wait":
 			opts.Wait, given["wait"] = true, true
+		case "-y", "--yes":
+			opts.Yes, given["yes"] = true, true
 		case "--json":
 			opts.AsJSON = true
 		case "--server", "--region-code", "--tenant-id", "--tidbcloud-public-key",
@@ -136,7 +141,7 @@ func parseAdminBackupCommand(command string, args []string) (adminBackupOptions,
 		}
 	}
 	for name, isSet := range given {
-		if isSet && name != "wait" && name != "label" && strings.TrimSpace(values[name]) == "" {
+		if isSet && name != "wait" && name != "label" && name != "yes" && strings.TrimSpace(values[name]) == "" {
 			return adminBackupOptions{}, fmt.Errorf("--%s must not be empty", name)
 		}
 	}
@@ -160,7 +165,7 @@ func parseAdminBackupCommand(command string, args []string) (adminBackupOptions,
 	if raw := values["days"]; raw != "" {
 		n, err := strconv.Atoi(strings.TrimSpace(raw))
 		if err != nil {
-			return adminBackupOptions{}, fmt.Errorf("--days must be an integer from 1 to 180")
+			return adminBackupOptions{}, fmt.Errorf("--days must be an integer from 1 to 30")
 		}
 		opts.Days = n
 	}
@@ -216,6 +221,7 @@ func validateAdminBackupFlags(command string, opts adminBackupOptions, given map
 		{"before", []string{"list"}},
 		{"wait", []string{"create", "restore"}},
 		{"timeout", []string{"create", "restore"}},
+		{"yes", []string{"delete"}},
 	} {
 		if err := onlyFor(rule.flag, rule.commands...); err != nil {
 			return err
@@ -235,8 +241,8 @@ func validateAdminBackupFlags(command string, opts adminBackupOptions, given map
 			if !given["days"] {
 				return fmt.Errorf("admin tenant backup setting set requires --days")
 			}
-			if opts.Days < 1 || opts.Days > 180 {
-				return fmt.Errorf("--days must be between 1 and 180")
+			if opts.Days < 1 || opts.Days > 30 {
+				return fmt.Errorf("--days must be between 1 and 30")
 			}
 		}
 	}
@@ -247,6 +253,17 @@ func validateAdminBackupFlags(command string, opts adminBackupOptions, given map
 }
 
 func runAdminBackup(opts adminBackupOptions) error {
+	// Confirm before installing the signal handler and starting the request
+	// timer: Ctrl-C at the prompt must abort immediately, and a delayed answer
+	// must still get a fresh request deadline rather than inheriting time spent
+	// waiting for the user.
+	if opts.Command == "delete" {
+		if err := confirmDestructiveAction(opts.Yes,
+			fmt.Sprintf("WARNING: this will permanently delete backup %s,", opts.BackupID),
+			"The archive is deleted and this backup's object pins are released. A deleted archive cannot be recovered."); err != nil {
+			return err
+		}
+	}
 	// Ctrl-C must cancel the wait before printing: a restore's one-time target
 	// token exists only in this process until the terminal row is printed, so an
 	// abrupt exit would lose it (and the target id its cleanup needs).
@@ -648,14 +665,14 @@ commands:
   list --tenant-id ID [--limit N] [--before RFC3339]
                                           list a tenant's backups, newest first
   get --tenant-id ID --backup-id ID       show one backup
-  delete --tenant-id ID --backup-id ID    delete an archive and release its pins
+  delete --tenant-id ID --backup-id ID [-y]  delete the archive and release this backup's object pins
   restore --tenant-id ID --backup-id ID [--display-name NAME] [--label k=v]... [--wait]
                                           create a file system from the backup and restore into it;
                                           do not use the returned target key until the restore job is ready
   restore-jobs --tenant-id ID --backup-id ID [--restore-id ID]
                                           list a backup's restore jobs, or show one
   setting [get|set] --tenant-id ID [--days N]
-                                          read or set (1-180 days) the tenant's backup setting
+                                          read or set (1-30 days) the tenant's backup setting
 
 flags:
   --server URL                     server URL (default: active context server)
@@ -669,8 +686,9 @@ flags:
   --label KEY=VALUE                restore: label for the created file system; repeatable
   --limit N                        backups: page size (default 20, max 100)
   --before RFC3339                 backups: page older than this created_at cursor
-  --days N                         setting set: the tenant's retention window, 1-180 days
+  --days N                         setting set: the tenant's retention window, 1-30 days
   --wait                           create/restore: poll until the job finishes
   --timeout DURATION               with --wait: deadline (default 30m create, 1h restore)
+  -y, --yes                        delete: skip the interactive confirmation prompt
   --json                           print the API response as JSON`
 }
