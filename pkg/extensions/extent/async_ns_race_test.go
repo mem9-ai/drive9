@@ -2,6 +2,7 @@ package extent
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -174,5 +175,113 @@ func TestExtentUnlinkRecreateWaitsNamespaceAndClearsTombstone(t *testing.T) {
 	}
 	if err := out.res.Handle.Release(ctx); err != nil {
 		t.Fatalf("Release: %v", err)
+	}
+}
+
+func TestExtentEngineHandleSyncWaitsForNamespaceChmod(t *testing.T) {
+	f := newFakeV2(t)
+	eng := NewEngine(EngineConfig{
+		Client:     client.New(f.URL, ""),
+		RemoteRoot: "/",
+		CacheDir:   engineCacheDir(t),
+	})
+	h := New(Options{
+		Engine:    eng,
+		Threshold: 1,
+		Patterns:  []string{"*.db"},
+	})
+	t.Cleanup(func() {
+		h.mu.Lock()
+		var open []*engineHandle
+		for _, list := range h.handles {
+			open = append(open, list...)
+		}
+		h.mu.Unlock()
+		for _, eh := range open {
+			_ = eh.Release(context.Background())
+		}
+		_ = h.Stop(context.Background())
+	})
+
+	f.seedExtent(t, "/app.db", string(make([]byte, 4096)))
+
+	chmodGate := make(chan struct{})
+	var gateOnce sync.Once
+	unlockChmod := func() { gateOnce.Do(func() { close(chmodGate) }) }
+	t.Cleanup(unlockChmod)
+
+	var (
+		waitMu     sync.Mutex
+		waitErr    error
+		waitHit    = make(chan struct{}, 2)
+		gateActive atomic.Bool
+	)
+	h.SetNamespaceWaiter(func(ctx context.Context, path string) error {
+		if path != "/app.db" {
+			return nil
+		}
+		if gateActive.Load() {
+			select {
+			case waitHit <- struct{}{}:
+			default:
+			}
+			select {
+			case <-chmodGate:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		waitMu.Lock()
+		err := waitErr
+		waitMu.Unlock()
+		return err
+	})
+
+	ctx := context.Background()
+	openRes, err := h.Do(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/app.db",
+		Flags: uint32(syscall.O_RDWR),
+	}, func(context.Context, *fs.Op) (fs.Result, error) {
+		t.Fatalf("unexpected fallthrough on existing extent open")
+		return fs.Result{}, nil
+	})
+	if err != nil || openRes.Handle == nil {
+		t.Fatalf("open landed extent file: res=%+v err=%v", openRes, err)
+	}
+
+	// 1. Sync must wait for an in-flight async chmod on /app.db before returning.
+	gateActive.Store(true)
+	syncDone := make(chan error, 1)
+	go func() {
+		syncDone <- openRes.Handle.Sync(ctx)
+	}()
+	select {
+	case <-waitHit:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for engineHandle.Sync to call waitNamespace")
+	}
+	select {
+	case err := <-syncDone:
+		t.Fatalf("engineHandle.Sync returned before pending chmod finished (err=%v)", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+	unlockChmod()
+	select {
+	case err := <-syncDone:
+		if err != nil {
+			t.Fatalf("engineHandle.Sync after chmod settled: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("engineHandle.Sync did not return after chmod settled")
+	}
+
+	// 2. Sync must surface a permanent chmod failure recorded in asyncNS.
+	wantErr := errors.New("async chmod failed: HTTP 500")
+	waitMu.Lock()
+	waitErr = wantErr
+	waitMu.Unlock()
+	if err := openRes.Handle.Sync(ctx); !errors.Is(err, wantErr) {
+		t.Fatalf("engineHandle.Sync error = %v, want %v", err, wantErr)
 	}
 }

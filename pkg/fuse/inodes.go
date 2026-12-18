@@ -73,6 +73,13 @@ type InodeEntry struct {
 	// Revision to 0 so directory snapshots captured before the invalidation
 	// cannot restore the pre-invalidation revision or size.
 	invalidatedSeq uint64
+	// modeRevertGen advances whenever an async chmod rollback reverts or clears
+	// this inode's optimistic mode (used by FS.GetAttr). modeRevertSeq records
+	// the highest async-chmod sequence number reverted on this inode so
+	// FS.SetAttr only suppresses publication if its own async chmod (or a newer
+	// one) reverted—never when an earlier chmod reverted before a newer chmod.
+	modeRevertGen uint64
+	modeRevertSeq uint64
 }
 
 // InodeToPath provides a bidirectional mapping between inode numbers and
@@ -1393,6 +1400,69 @@ func (m *InodeToPath) InvalidateRevision(ino uint64) {
 // UpdateMode updates the permission bits of the entry identified by ino.
 func (m *InodeToPath) UpdateMode(ino uint64, mode uint32) {
 	m.SetModeState(ino, mode, true)
+}
+
+// ClearMode marks an inode's cached permission bits as non-authoritative
+// (preserving file-type bits) so subsequent lookups/opens re-read the remote mode.
+func (m *InodeToPath) ClearMode(ino uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if entry, ok := m.byInode[ino]; ok {
+		entry.Mode &= syscall.S_IFMT
+		entry.HasMode = false
+		m.bumpMetaLocked(entry)
+	}
+}
+
+// RestoreMode restores an inode's cached permission bits to mode (preserving
+// file-type bits) and keeps HasMode authoritative — used when reverting a
+// rejected optimistic async chmod without forcing a remote directory stat.
+func (m *InodeToPath) RestoreMode(ino uint64, mode uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if entry, ok := m.byInode[ino]; ok {
+		entry.Mode = (entry.Mode & syscall.S_IFMT) | (mode & 0o7777)
+		entry.HasMode = true
+		m.bumpMetaLocked(entry)
+	}
+}
+
+// ModeRevertGen returns the per-inode async-chmod rollback generation.
+func (m *InodeToPath) ModeRevertGen(ino uint64) uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if entry, ok := m.byInode[ino]; ok {
+		return entry.modeRevertGen
+	}
+	return 0
+}
+
+// ModeRevertSeq returns the highest async-chmod sequence number reverted on ino.
+func (m *InodeToPath) ModeRevertSeq(ino uint64) uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if entry, ok := m.byInode[ino]; ok {
+		return entry.modeRevertSeq
+	}
+	return 0
+}
+
+// RecordModeRevert advances the per-inode async-chmod rollback generation and
+// records seq (when non-zero and newer than previously recorded).
+func (m *InodeToPath) RecordModeRevert(ino, seq uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if entry, ok := m.byInode[ino]; ok {
+		entry.modeRevertGen++
+		if seq > entry.modeRevertSeq {
+			entry.modeRevertSeq = seq
+		}
+	}
 }
 
 // UpdateRdev updates the device number of the entry identified by ino.
