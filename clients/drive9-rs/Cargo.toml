@@ -2,9 +2,16 @@
 name = "drive9"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
+description = "Official Rust SDK for Drive9"
+
+[features]
+default = ["default-tls"]
+default-tls = ["reqwest/default-tls"]
+rustls-tls = ["reqwest/rustls-tls"]
 
 [dependencies]
-reqwest = { version = "0.12", features = ["json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "http2", "charset", "system-proxy"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"

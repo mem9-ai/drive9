@@ -25,6 +25,28 @@ pub enum Drive9Error {
     Other(String),
 }
 
+impl Drive9Error {
+    /// Return the HTTP status code when this error came from a server status response.
+    pub fn status_code(&self) -> Option<u16> {
+        match self {
+            Drive9Error::Status { status_code, .. } | Drive9Error::Conflict { status_code, .. } => {
+                Some(*status_code)
+            }
+            _ => None,
+        }
+    }
+
+    /// Return true when the server reported 404 Not Found.
+    pub fn is_not_found(&self) -> bool {
+        self.status_code() == Some(404)
+    }
+
+    /// Return true when the server reported 409 Conflict.
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Drive9Error::Conflict { .. }) || self.status_code() == Some(409)
+    }
+}
+
 pub(crate) async fn check_error(resp: reqwest::Response) -> Result<reqwest::Response, Drive9Error> {
     let status = resp.status();
     if status.is_success() {
