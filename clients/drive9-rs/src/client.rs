@@ -1,10 +1,12 @@
 use crate::error::{check_error, Drive9Error};
-use crate::models::{FileInfo, SearchResult, StatResult};
+use crate::models::{DeletePreconditions, FileInfo, ReadResult, SearchResult, StatResult};
 use crate::stream::StreamWriter;
 
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
+use base64::Engine;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 /// Entries per page when the client has to walk a directory: the server's own
 /// single-response ceiling, so a large directory takes as few round trips as the
@@ -121,11 +123,65 @@ fn load_config() -> (String, Option<String>) {
     (env_server.unwrap_or(file_server), env_key.or(file_key))
 }
 
+fn slice_range_bytes(body: &[u8], offset: u64, size: u64) -> Vec<u8> {
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    if start >= body.len() {
+        return Vec::new();
+    }
+    if size == 0 {
+        return body[start..].to_vec();
+    }
+    let len = usize::try_from(size).unwrap_or(usize::MAX);
+    let end = start.saturating_add(len).min(body.len());
+    body[start..end].to_vec()
+}
+
+/// Attach a source path header (`X-Dat9-Copy-Source` / `X-Dat9-Rename-Source`).
+/// Visible ASCII paths are sent verbatim; paths containing non-ASCII or control
+/// bytes are base64url-encoded with `X-Dat9-Path-Encoding: base64url`.
+fn set_source_path_header(
+    headers: &mut HeaderMap,
+    header_name: HeaderName,
+    source_path: &str,
+) -> Result<(), Drive9Error> {
+    if source_path == source_path.trim() {
+        if let Ok(val) = HeaderValue::from_str(source_path) {
+            headers.insert(header_name, val);
+            return Ok(());
+        }
+    }
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(source_path.as_bytes());
+    let val = HeaderValue::from_str(&encoded)
+        .map_err(|e| Drive9Error::Other(format!("invalid encoded source path: {e}")))?;
+    headers.insert(header_name, val);
+    headers.insert(
+        "X-Dat9-Path-Encoding",
+        HeaderValue::from_static("base64url"),
+    );
+    Ok(())
+}
+
+fn build_http_clients(timeout: Option<Duration>) -> (reqwest::Client, reqwest::Client) {
+    let ua = concat!("drive9-rs/", env!("CARGO_PKG_VERSION"));
+    let mut builder = reqwest::Client::builder().user_agent(ua);
+    let mut no_redirect_builder = reqwest::Client::builder()
+        .user_agent(ua)
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
+        no_redirect_builder = no_redirect_builder.timeout(t);
+    }
+    let http = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+    let no_redirect_http = no_redirect_builder.build().unwrap_or_else(|_| http.clone());
+    (http, no_redirect_http)
+}
+
 #[derive(Clone, Debug)]
 pub struct Client {
     pub(crate) base_url: String,
     pub(crate) api_key: Option<String>,
     pub(crate) http: reqwest::Client,
+    pub(crate) no_redirect_http: reqwest::Client,
     pub(crate) small_file_threshold: i64,
 }
 
@@ -151,16 +207,32 @@ impl Client {
         if base.is_empty() {
             base = cfg_base;
         }
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("drive9-rs/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let (http, no_redirect_http) = build_http_clients(None);
         Self {
             base_url: base,
             api_key: api,
             http,
+            no_redirect_http,
             small_file_threshold: DEFAULT_SMALL_FILE_THRESHOLD,
         }
+    }
+
+    /// Configure a request timeout for all HTTP calls made by this client.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        let (http, no_redirect_http) = build_http_clients(Some(timeout));
+        self.http = http;
+        self.no_redirect_http = no_redirect_http;
+        self
+    }
+
+    /// Replace the underlying `reqwest::Client` (for custom TLS, proxy, or pool settings).
+    /// Note that `read_with_meta` uses the same client; pass a client with
+    /// `redirect::Policy::none()` if you also need revision headers preserved
+    /// across 302 presigned object redirects.
+    pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
+        self.no_redirect_http = http.clone();
+        self.http = http;
+        self
     }
 
     pub fn with_small_file_threshold(mut self, threshold: i64) -> Self {
@@ -233,6 +305,31 @@ impl Client {
         Ok(())
     }
 
+    /// Write raw bytes, automatically choosing inline PUT for files below
+    /// `small_file_threshold` and V2/V1 multipart upload for larger payloads.
+    pub async fn write_bytes(&self, path: &str, data: &[u8]) -> Result<(), Drive9Error> {
+        self.write_bytes_with_revision(path, data, -1).await
+    }
+
+    /// Conditional variant of `write_bytes` bound to `expected_revision`
+    /// (pass `-1` for unconditional writes, `0` for create-only).
+    pub async fn write_bytes_with_revision(
+        &self,
+        path: &str,
+        data: &[u8],
+        expected_revision: i64,
+    ) -> Result<(), Drive9Error> {
+        let size = data.len() as i64;
+        if size < self.small_file_threshold {
+            return self
+                .write_with_revision(path, data, expected_revision)
+                .await;
+        }
+        let cursor = std::io::Cursor::new(data.to_vec());
+        self.write_stream_conditional(path, Box::new(cursor), size, expected_revision)
+            .await
+    }
+
     pub async fn read(&self, path: &str) -> Result<Vec<u8>, Drive9Error> {
         let resp = self
             .http
@@ -242,6 +339,120 @@ impl Client {
             .await?;
         let resp = check_error(resp).await?;
         Ok(resp.bytes().await?.to_vec())
+    }
+
+    /// Read file contents together with revision and resource identity headers
+    /// returned by drive9, even when the server redirects large files to S3.
+    pub async fn read_with_meta(&self, path: &str) -> Result<ReadResult, Drive9Error> {
+        let resp = self
+            .no_redirect_http
+            .get(self.fs_url(path))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        let status = resp.status();
+        let headers = resp.headers();
+        let revision = headers
+            .get("X-Dat9-Revision")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<i64>().ok());
+        let resource_id = headers
+            .get("X-Dat9-Resource-ID")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string);
+        let etag = headers
+            .get("ETag")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string);
+
+        if status.as_u16() == 302 || status.as_u16() == 307 {
+            let location = headers
+                .get("location")
+                .or_else(|| headers.get("Location"))
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| Drive9Error::Other("302 without Location header".to_string()))?
+                .to_string();
+            let resp2 = self.http.get(&location).send().await?;
+            let resp2 = check_error(resp2).await?;
+            let data = resp2.bytes().await?.to_vec();
+            return Ok(ReadResult {
+                data,
+                revision,
+                resource_id,
+                etag,
+            });
+        }
+        let resp = check_error(resp).await?;
+        let data = resp.bytes().await?.to_vec();
+        Ok(ReadResult {
+            data,
+            revision,
+            resource_id,
+            etag,
+        })
+    }
+
+    /// Read a byte range `[offset, offset + size)`. Pass `size == 0` to read
+    /// from `offset` to EOF. Returns an empty `Vec` if `offset` is past EOF (416).
+    pub async fn read_range(
+        &self,
+        path: &str,
+        offset: u64,
+        size: u64,
+    ) -> Result<Vec<u8>, Drive9Error> {
+        if offset == 0 && size == 0 {
+            return self.read(path).await;
+        }
+        let range_header = if size == 0 {
+            format!("bytes={offset}-")
+        } else {
+            let end = offset.saturating_add(size - 1);
+            format!("bytes={offset}-{end}")
+        };
+        let resp = self
+            .no_redirect_http
+            .get(self.fs_url(path))
+            .headers(self.auth_headers())
+            .header("Range", &range_header)
+            .send()
+            .await?;
+        let status = resp.status();
+        if status.as_u16() == 416 {
+            return Ok(Vec::new());
+        }
+        if status.as_u16() == 302 || status.as_u16() == 307 {
+            let location = resp
+                .headers()
+                .get("location")
+                .or_else(|| resp.headers().get("Location"))
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| Drive9Error::Other("302 without Location header".to_string()))?
+                .to_string();
+            let resp2 = self
+                .http
+                .get(&location)
+                .header("Range", &range_header)
+                .send()
+                .await?;
+            let status2 = resp2.status();
+            if status2.as_u16() == 416 {
+                return Ok(Vec::new());
+            }
+            if status2.as_u16() == 206 {
+                return Ok(resp2.bytes().await?.to_vec());
+            }
+            let resp2 = check_error(resp2).await?;
+            let body = resp2.bytes().await?;
+            return Ok(slice_range_bytes(&body, offset, size));
+        }
+        if status.as_u16() == 206 {
+            return Ok(resp.bytes().await?.to_vec());
+        }
+        let resp = check_error(resp).await?;
+        let body = resp.bytes().await?;
+        Ok(slice_range_bytes(&body, offset, size))
     }
 
     /// List a directory. The listing is complete: a server that bounds one
@@ -325,7 +536,10 @@ impl Client {
             .await?;
         let status = resp.status();
         if status.as_u16() == 404 {
-            return Err(Drive9Error::Other(format!("not found: {}", path)));
+            return Err(Drive9Error::Status {
+                status_code: 404,
+                message: format!("not found: {}", path),
+            });
         }
         if !status.is_success() {
             return Err(Drive9Error::Status {
@@ -349,6 +563,20 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<i64>().ok())
             .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0));
+        let mode = headers
+            .get("X-Dat9-Mode")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u32>().ok());
+        let resource_id = headers
+            .get("X-Dat9-Resource-ID")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string);
+        let etag = headers
+            .get("ETag")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string);
         Ok(StatResult {
             size,
             is_dir: headers
@@ -357,6 +585,9 @@ impl Client {
                 .unwrap_or(false),
             revision,
             mtime,
+            mode,
+            resource_id,
+            etag,
         })
     }
 
@@ -369,6 +600,74 @@ impl Client {
             .await?;
         check_error(resp).await?;
         Ok(())
+    }
+
+    /// Delete a regular file (`DELETE ?kind=file`). Fails if `path` is a directory.
+    pub async fn delete_file(&self, path: &str) -> Result<(), Drive9Error> {
+        let resp = self
+            .http
+            .delete(format!("{}?kind=file", self.fs_url(path)))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        check_error(resp).await?;
+        Ok(())
+    }
+
+    /// Delete an empty directory (`DELETE ?kind=dir`).
+    pub async fn delete_dir(&self, path: &str) -> Result<(), Drive9Error> {
+        let resp = self
+            .http
+            .delete(format!("{}?kind=dir", self.fs_url(path)))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        check_error(resp).await?;
+        Ok(())
+    }
+
+    /// Conditionally delete a regular file only if its confirmed revision
+    /// and/or resource identity match `pre`.
+    pub async fn delete_conditional(
+        &self,
+        path: &str,
+        pre: &DeletePreconditions,
+    ) -> Result<(), Drive9Error> {
+        let mut headers = self.auth_headers();
+        if let Some(rev) = pre.expected_revision {
+            let val = HeaderValue::from_str(&rev.to_string())
+                .map_err(|e| Drive9Error::Other(format!("invalid expected revision: {e}")))?;
+            headers.insert("X-Dat9-Expected-Revision", val);
+        }
+        if let Some(ref res) = pre.expected_resource_id {
+            let val = HeaderValue::from_str(res)
+                .map_err(|e| Drive9Error::Other(format!("invalid expected resource: {e}")))?;
+            headers.insert("X-Dat9-Expected-Resource", val);
+        }
+        let resp = self
+            .http
+            .delete(format!("{}?kind=file", self.fs_url(path)))
+            .headers(headers)
+            .send()
+            .await?;
+        check_error(resp).await?;
+        Ok(())
+    }
+
+    /// Convenience wrapper for `delete_conditional` with an expected revision.
+    pub async fn delete_with_revision(
+        &self,
+        path: &str,
+        expected_revision: i64,
+    ) -> Result<(), Drive9Error> {
+        self.delete_conditional(
+            path,
+            &DeletePreconditions {
+                expected_revision: Some(expected_revision),
+                expected_resource_id: None,
+            },
+        )
+        .await
     }
 
     /// Remove a file or directory tree recursively via `DELETE ?recursive=1`.
@@ -414,10 +713,11 @@ impl Client {
 
     pub async fn copy(&self, src_path: &str, dst_path: &str) -> Result<(), Drive9Error> {
         let mut headers = self.auth_headers();
-        headers.insert(
-            "X-Dat9-Copy-Source",
-            HeaderValue::from_str(src_path).unwrap(),
-        );
+        set_source_path_header(
+            &mut headers,
+            HeaderName::from_static("x-dat9-copy-source"),
+            src_path,
+        )?;
         let resp = self
             .http
             .post(format!("{}?copy", self.fs_url(dst_path)))
@@ -430,14 +730,50 @@ impl Client {
 
     pub async fn rename(&self, old_path: &str, new_path: &str) -> Result<(), Drive9Error> {
         let mut headers = self.auth_headers();
-        headers.insert(
-            "X-Dat9-Rename-Source",
-            HeaderValue::from_str(old_path).unwrap(),
-        );
+        set_source_path_header(
+            &mut headers,
+            HeaderName::from_static("x-dat9-rename-source"),
+            old_path,
+        )?;
         let resp = self
             .http
             .post(format!("{}?rename", self.fs_url(new_path)))
             .headers(headers)
+            .send()
+            .await?;
+        check_error(resp).await?;
+        Ok(())
+    }
+
+    /// Atomically rename `old_path` to `new_path`, failing with 409 Conflict if
+    /// `new_path` already exists (including an empty destination directory).
+    pub async fn rename_noreplace(
+        &self,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<(), Drive9Error> {
+        let mut headers = self.auth_headers();
+        set_source_path_header(
+            &mut headers,
+            HeaderName::from_static("x-dat9-rename-source"),
+            old_path,
+        )?;
+        let resp = self
+            .http
+            .post(format!("{}?rename=1&noreplace=1", self.fs_url(new_path)))
+            .headers(headers)
+            .send()
+            .await?;
+        check_error(resp).await?;
+        Ok(())
+    }
+
+    /// Create an empty file at `path` (`POST ?create=1`).
+    pub async fn create(&self, path: &str) -> Result<(), Drive9Error> {
+        let resp = self
+            .http
+            .post(format!("{}?create=1", self.fs_url(path)))
+            .headers(self.auth_headers())
             .send()
             .await?;
         check_error(resp).await?;
@@ -449,6 +785,31 @@ impl Client {
             .http
             .post(format!("{}?mkdir", self.fs_url(path)))
             .headers(self.auth_headers())
+            .send()
+            .await?;
+        check_error(resp).await?;
+        Ok(())
+    }
+
+    /// Create a directory at `path` with an explicit POSIX permission mode.
+    pub async fn mkdir_with_mode(&self, path: &str, mode: u32) -> Result<(), Drive9Error> {
+        let resp = self
+            .http
+            .post(format!("{}?mkdir=1&mode={mode}", self.fs_url(path)))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        check_error(resp).await?;
+        Ok(())
+    }
+
+    /// Update POSIX permission bits on an existing file or directory (`POST ?chmod=1`).
+    pub async fn chmod(&self, path: &str, mode: u32) -> Result<(), Drive9Error> {
+        let resp = self
+            .http
+            .post(format!("{}?chmod=1", self.fs_url(path)))
+            .headers(self.auth_headers())
+            .json(&json!({"mode": mode}))
             .send()
             .await?;
         check_error(resp).await?;

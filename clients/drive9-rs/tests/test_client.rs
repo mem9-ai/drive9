@@ -521,3 +521,294 @@ async fn test_list_retries_only_a_413() {
     }
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn test_stat_headers_and_404_status() {
+    let mut server = mockito::Server::new_async().await;
+    let _m1 = server
+        .mock("HEAD", "/v1/fs/meta.txt")
+        .with_status(200)
+        .with_header("Content-Length", "12")
+        .with_header("X-Dat9-Revision", "5")
+        .with_header("X-Dat9-Mode", "420")
+        .with_header("X-Dat9-Resource-ID", "inode-abc")
+        .with_header("ETag", "\"inode-abc:5:12\"")
+        .create_async()
+        .await;
+    let _m2 = server
+        .mock("HEAD", "/v1/fs/missing.txt")
+        .with_status(404)
+        .create_async()
+        .await;
+
+    let client = Client::new(server.url(), "test-key");
+    let st = client.stat("/meta.txt").await.unwrap();
+    assert_eq!(st.size, 12);
+    assert_eq!(st.revision, 5);
+    assert_eq!(st.mode, Some(0o644));
+    assert_eq!(st.resource_id.as_deref(), Some("inode-abc"));
+    assert_eq!(st.etag.as_deref(), Some("\"inode-abc:5:12\""));
+
+    let err = client.stat("/missing.txt").await.unwrap_err();
+    assert!(err.is_not_found());
+    assert_eq!(err.status_code(), Some(404));
+}
+
+#[tokio::test]
+async fn test_read_with_meta_inline_and_redirect() {
+    let mut server = mockito::Server::new_async().await;
+    let _inline = server
+        .mock("GET", "/v1/fs/small.txt")
+        .with_status(200)
+        .with_header("X-Dat9-Revision", "3")
+        .with_header("X-Dat9-Resource-ID", "res-1")
+        .with_header("ETag", "\"res-1:3:5\"")
+        .with_body("hello")
+        .create_async()
+        .await;
+
+    let object_url = format!("{}/s3-object/large", server.url());
+    let _redirect = server
+        .mock("GET", "/v1/fs/large.bin")
+        .with_status(302)
+        .with_header("Location", &object_url)
+        .with_header("X-Dat9-Revision", "9")
+        .with_header("X-Dat9-Resource-ID", "res-large")
+        .with_header("ETag", "\"res-large:9:6\"")
+        .create_async()
+        .await;
+    let _object = server
+        .mock("GET", "/s3-object/large")
+        .match_header("authorization", Matcher::Missing)
+        .with_status(200)
+        .with_body("abcdef")
+        .create_async()
+        .await;
+
+    let client = Client::new(server.url(), "secret-token");
+    let small = client.read_with_meta("/small.txt").await.unwrap();
+    assert_eq!(small.data, b"hello");
+    assert_eq!(small.revision, Some(3));
+    assert_eq!(small.resource_id.as_deref(), Some("res-1"));
+    assert_eq!(small.etag.as_deref(), Some("\"res-1:3:5\""));
+
+    let large = client.read_with_meta("/large.bin").await.unwrap();
+    assert_eq!(large.data, b"abcdef");
+    assert_eq!(large.revision, Some(9));
+    assert_eq!(large.resource_id.as_deref(), Some("res-large"));
+    assert_eq!(large.etag.as_deref(), Some("\"res-large:9:6\""));
+}
+
+#[tokio::test]
+async fn test_read_range_modes() {
+    let mut server = mockito::Server::new_async().await;
+    let _bounded = server
+        .mock("GET", "/v1/fs/range.bin")
+        .match_header("range", "bytes=2-5")
+        .with_status(206)
+        .with_body("cdef")
+        .create_async()
+        .await;
+    let _open = server
+        .mock("GET", "/v1/fs/range.bin")
+        .match_header("range", "bytes=4-")
+        .with_status(206)
+        .with_body("efgh")
+        .create_async()
+        .await;
+    let _eof = server
+        .mock("GET", "/v1/fs/range.bin")
+        .match_header("range", "bytes=100-109")
+        .with_status(416)
+        .create_async()
+        .await;
+
+    let client = Client::new(server.url(), "test-key");
+    assert_eq!(
+        client.read_range("/range.bin", 2, 4).await.unwrap(),
+        b"cdef"
+    );
+    assert_eq!(
+        client.read_range("/range.bin", 4, 0).await.unwrap(),
+        b"efgh"
+    );
+    assert!(client
+        .read_range("/range.bin", 100, 10)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn test_create_mkdir_mode_chmod_and_delete_variants() {
+    let mut server = mockito::Server::new_async().await;
+    let _m_create = server
+        .mock("POST", "/v1/fs/empty.txt?create=1")
+        .with_status(200)
+        .with_body(r#"{"status":"ok"}"#)
+        .create_async()
+        .await;
+    let _m_mkdir = server
+        .mock("POST", "/v1/fs/mydir?mkdir=1&mode=493")
+        .with_status(200)
+        .with_body(r#"{"status":"ok"}"#)
+        .create_async()
+        .await;
+    let _m_chmod = server
+        .mock("POST", "/v1/fs/empty.txt?chmod=1")
+        .match_body(Matcher::Json(serde_json::json!({"mode": 420})))
+        .with_status(200)
+        .with_body(r#"{"status":"ok"}"#)
+        .create_async()
+        .await;
+    let _m_del_file = server
+        .mock("DELETE", "/v1/fs/empty.txt?kind=file")
+        .with_status(200)
+        .with_body(r#"{"status":"ok"}"#)
+        .create_async()
+        .await;
+    let _m_del_dir = server
+        .mock("DELETE", "/v1/fs/mydir?kind=dir")
+        .with_status(200)
+        .with_body(r#"{"status":"ok"}"#)
+        .create_async()
+        .await;
+
+    let client =
+        Client::new(server.url(), "test-key").with_timeout(std::time::Duration::from_secs(10));
+    client.create("/empty.txt").await.unwrap();
+    client.mkdir_with_mode("/mydir", 0o755).await.unwrap();
+    client.chmod("/empty.txt", 0o644).await.unwrap();
+    client.delete_file("/empty.txt").await.unwrap();
+    client.delete_dir("/mydir").await.unwrap();
+}
+
+#[tokio::test]
+async fn test_delete_conditional_and_rename_noreplace() {
+    let mut server = mockito::Server::new_async().await;
+    let _del_ok = server
+        .mock("DELETE", "/v1/fs/cas.txt?kind=file")
+        .match_header("x-dat9-expected-revision", "4")
+        .match_header("x-dat9-expected-resource", "res-4")
+        .with_status(200)
+        .with_body(r#"{"status":"ok"}"#)
+        .create_async()
+        .await;
+    let _del_conflict = server
+        .mock("DELETE", "/v1/fs/stale.txt?kind=file")
+        .match_header("x-dat9-expected-revision", "1")
+        .with_status(409)
+        .with_body(r#"{"error":"revision conflict"}"#)
+        .create_async()
+        .await;
+    let _rename_ok = server
+        .mock("POST", "/v1/fs/dst.txt?rename=1&noreplace=1")
+        .match_header("x-dat9-rename-source", "/src.txt")
+        .with_status(200)
+        .with_body(r#"{"status":"ok"}"#)
+        .create_async()
+        .await;
+    let _rename_conflict = server
+        .mock("POST", "/v1/fs/existing.txt?rename=1&noreplace=1")
+        .match_header("x-dat9-rename-source", "/src.txt")
+        .with_status(409)
+        .with_body(r#"{"error":"path already exists"}"#)
+        .create_async()
+        .await;
+
+    let unicode_src = "/文档/旧名.md";
+    let encoded_unicode =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(unicode_src.as_bytes());
+    let _rename_unicode = server
+        .mock("POST", "/v1/fs/new.md?rename=1&noreplace=1")
+        .match_header("x-dat9-rename-source", encoded_unicode.as_str())
+        .match_header("x-dat9-path-encoding", "base64url")
+        .with_status(200)
+        .with_body(r#"{"status":"ok"}"#)
+        .create_async()
+        .await;
+
+    let client = Client::new(server.url(), "test-key");
+    client
+        .delete_conditional(
+            "/cas.txt",
+            &drive9::DeletePreconditions {
+                expected_revision: Some(4),
+                expected_resource_id: Some("res-4".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let err = client
+        .delete_with_revision("/stale.txt", 1)
+        .await
+        .unwrap_err();
+    assert!(err.is_conflict());
+    assert_eq!(err.status_code(), Some(409));
+
+    client
+        .rename_noreplace("/src.txt", "/dst.txt")
+        .await
+        .unwrap();
+    let err = client
+        .rename_noreplace("/src.txt", "/existing.txt")
+        .await
+        .unwrap_err();
+    assert!(err.is_conflict());
+
+    client
+        .rename_noreplace(unicode_src, "/new.md")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_write_bytes_routes_inline_and_stream() {
+    let mut server = mockito::Server::new_async().await;
+    let _inline = server
+        .mock("PUT", "/v1/fs/inline.txt")
+        .match_header("x-dat9-expected-revision", "0")
+        .match_body("hi")
+        .with_status(200)
+        .create_async()
+        .await;
+
+    let part_url = format!("{}/s3-part-1", server.url());
+    let _init_v2 = server
+        .mock("POST", "/v2/uploads/initiate")
+        .with_status(200)
+        .with_body(r#"{"upload_id":"u1","key":"k1","part_size":10,"total_parts":1}"#)
+        .create_async()
+        .await;
+    let _presign = server
+        .mock("POST", "/v2/uploads/u1/presign-batch")
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"parts":[{{"number":1,"url":"{part_url}","size":10}}]}}"#
+        ))
+        .create_async()
+        .await;
+    let _put_part = server
+        .mock("PUT", "/s3-part-1")
+        .with_status(200)
+        .with_header("ETag", "\"etag-1\"")
+        .create_async()
+        .await;
+    let _complete = server
+        .mock("POST", "/v2/uploads/u1/complete")
+        .with_status(200)
+        .with_body(r#"{"status":"ok"}"#)
+        .create_async()
+        .await;
+
+    let client = Client::new(server.url(), "test-key").with_small_file_threshold(8);
+    client
+        .write_bytes_with_revision("/inline.txt", b"hi", 0)
+        .await
+        .unwrap();
+    client
+        .write_bytes("/large.bin", b"0123456789")
+        .await
+        .unwrap();
+}

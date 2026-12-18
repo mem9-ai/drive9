@@ -16,6 +16,26 @@ pub struct StatResult {
     pub is_dir: bool,
     pub revision: i64,
     pub mtime: Option<DateTime<Utc>>,
+    pub mode: Option<u32>,
+    pub resource_id: Option<String>,
+    pub etag: Option<String>,
+}
+
+/// File contents paired with the revision/identity validators returned by the
+/// server on the initial GET response (preserved even across 302 object redirects).
+#[derive(Debug, Clone)]
+pub struct ReadResult {
+    pub data: Vec<u8>,
+    pub revision: Option<i64>,
+    pub resource_id: Option<String>,
+    pub etag: Option<String>,
+}
+
+/// Optional CAS preconditions for single-file deletes.
+#[derive(Debug, Clone, Default)]
+pub struct DeletePreconditions {
+    pub expected_revision: Option<i64>,
+    pub expected_resource_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
