@@ -1,8 +1,7 @@
 {
   "mcpServers": {
     "drive9": {
-      "command": "drive9",
-      "args": ["mcp"]
+      "url": "https://aws-us-west-2.drive9.ai/mcp"
     }
   }
 }

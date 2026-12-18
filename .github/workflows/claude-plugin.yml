@@ -1,0 +1,33 @@
+name: Claude plugin
+on:
+  pull_request:
+    paths:
+      - .github/workflows/claude-plugin.yml
+      - .claude-plugin/**
+      - .mcp.json
+      - plugins/drive9/assets/**
+      - skills/**
+      - README.md
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --global @anthropic-ai/claude-code@2.1.312
+      - name: Validate plugin and marketplace
+        run: |
+          claude --version
+          claude plugin validate .claude-plugin/plugin.json --strict
+          claude plugin validate .claude-plugin/marketplace.json --strict
+          claude plugin validate . --profile directory --strict
+      - name: Install from the checked-out marketplace
+        env:
+          CLAUDE_CONFIG_DIR: ${{ runner.temp }}/claude-directory-check
+        run: |
+          claude plugin install drive9 --marketplace "$GITHUB_WORKSPACE" --json | jq -e '.outcome == "ok" and .pluginId == "drive9@drive9"'
+          claude plugin list --json | jq -e 'any(.[]; .id == "drive9@drive9" and .enabled and .mcpServers.drive9 == {"command":"drive9","args":["mcp"]})'
