@@ -66,7 +66,12 @@ capabilities, limitations, credentials, and test commands, and the
 
 `Drive9UnkernelFs` mounts a Drive9 directory into [unkernel](https://unkernel.dev/), a Linux kernel
 compiled to WebAssembly: programs in the guest (Alpine, Debian) see it as an ordinary directory, over
-9p. Import it from the optional `drive9/unkernel` entry point.
+9p. The optional `drive9/unkernel` entry point requires drive9 0.6.0 or later.
+Use Node.js 24+ for the guest.
+
+```sh
+npm install drive9@^0.6.0 unkernel
+```
 
 ```typescript
 import { createKernel, fetchDistro } from "unkernel";
