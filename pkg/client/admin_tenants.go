@@ -8,6 +8,10 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mem9-ai/drive9/pkg/publishedfs"
 )
 
 type AdminTenant struct {
@@ -38,20 +42,36 @@ type AdminTenantListResponse struct {
 }
 
 type AdminTenantCreateRequest struct {
-	PublicKey              string `json:"public_key"`
-	PrivateKey             string `json:"private_key"`
-	MaxStorageSize         *int64 `json:"max_storage_size,omitempty"`
-	MaxFileSize            *int64 `json:"max_file_size,omitempty"`
-	MaxFileCount           *int64 `json:"max_file_count,omitempty"`
-	TiDBCloudSpendingLimit *int64 `json:"tidbcloud_spending_limit,omitempty"`
+	PublicKey              string            `json:"public_key,omitempty"`
+	PrivateKey             string            `json:"private_key,omitempty"`
+	DisplayName            string            `json:"display_name,omitempty"`
+	Label                  map[string]string `json:"label,omitempty"`
+	MaxStorageSize         *int64            `json:"max_storage_size,omitempty"`
+	MaxFileSize            *int64            `json:"max_file_size,omitempty"`
+	MaxFileCount           *int64            `json:"max_file_count,omitempty"`
+	TiDBCloudSpendingLimit *int64            `json:"tidbcloud_spending_limit,omitempty"`
+	// FromPublished names the published Drive copied into a new writable
+	// target. Nil preserves ordinary empty-Drive creation; an explicit value
+	// always takes the sourced branch, including an invalid empty value.
+	FromPublished *string `json:"from_published,omitempty"`
+	// RequestID is the sourced-create Idempotency-Key. A sourced call generates
+	// one when empty and returns it in AdminTenantCreateResponse.RequestID.
+	RequestID string `json:"-"`
 }
 
 type AdminTenantCreateResponse struct {
-	TenantID      string `json:"tenant_id"`
-	APIKey        string `json:"api_key"`
-	Status        string `json:"status"`
-	CloudProvider string `json:"cloud_provider,omitempty"`
-	Region        string `json:"region,omitempty"`
+	TenantID      string            `json:"tenant_id"`
+	DisplayName   string            `json:"display_name,omitempty"`
+	Label         map[string]string `json:"label,omitempty"`
+	APIKey        string            `json:"api_key,omitempty"`
+	Status        string            `json:"status"`
+	CloudProvider string            `json:"cloud_provider,omitempty"`
+	Region        string            `json:"region,omitempty"`
+	RestoreID     string            `json:"restore_id,omitempty"`
+	FromPublished string            `json:"from_published,omitempty"`
+	// RequestID is the generated or caller-supplied idempotency key. It is
+	// never part of the HTTP response or credentials.
+	RequestID string `json:"-"`
 }
 
 type AdminTenantPoolRequest struct {
@@ -115,6 +135,9 @@ func (c *Client) AdminListTenants(ctx context.Context, query AdminTenantListRequ
 }
 
 func (c *Client) AdminCreateTenant(ctx context.Context, req AdminTenantCreateRequest) (*AdminTenantCreateResponse, error) {
+	if req.FromPublished != nil {
+		return c.adminCreateTenantFromPublished(ctx, req)
+	}
 	raw, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("marshal admin tenant create request: %w", err)
@@ -135,6 +158,158 @@ func (c *Client) AdminCreateTenant(ctx context.Context, req AdminTenantCreateReq
 	var out AdminTenantCreateResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, fmt.Errorf("decode admin tenant create response: %w", err)
+	}
+	return &out, nil
+}
+
+func (c *Client) adminCreateTenantFromPublished(ctx context.Context, req AdminTenantCreateRequest) (*AdminTenantCreateResponse, error) {
+	source := *req.FromPublished
+	if err := publishedfs.ValidateID(source); err != nil {
+		return nil, fmt.Errorf("invalid from_published: %w", err)
+	}
+	if req.RequestID == "" {
+		id, err := publishedfs.NewRequestID()
+		if err != nil {
+			return nil, err
+		}
+		req.RequestID = id
+	}
+	if err := publishedfs.ValidateRequestID(req.RequestID); err != nil {
+		return nil, err
+	}
+	// The sourced branch authenticates with the existing control-plane
+	// headers. Keep the ordinary create path byte-for-byte compatible and do
+	// not echo credentials into a second transport location here.
+	wire := req
+	wire.PublicKey, wire.PrivateKey = "", ""
+	headers := http.Header{}
+	headers.Set("Idempotency-Key", req.RequestID)
+	// Once the request has been sent, every failure still carries the
+	// generated request ID. Returning a non-nil response containing only the
+	// ID lets callers reuse it for an explicit same-key retry even when the
+	// response body was malformed and no response fields were decoded.
+	requestIDOnly := func() *AdminTenantCreateResponse {
+		return &AdminTenantCreateResponse{RequestID: req.RequestID}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 55*time.Second)
+	defer cancel()
+	// A replay must omit api_key. Distinguish omission from null or an empty value.
+	var response struct {
+		AdminTenantCreateResponse
+		Key json.RawMessage `json:"api_key"`
+	}
+	statusCode, err := c.doAdminBackupRequestStatus(ctx, http.MethodPost, c.baseURL+"/v1/admin/tenants",
+		req.PublicKey, req.PrivateKey, wire, &response, headers)
+	if err != nil {
+		return requestIDOnly(), fmt.Errorf("admin create from published %q (request_id=%s): %w", source, req.RequestID, err)
+	}
+	out := &response.AdminTenantCreateResponse
+	out.RequestID = req.RequestID
+	expectedRestoreID, err := publishedfs.RestoreIDForRequest(req.RequestID)
+	if err != nil || out.RestoreID != expectedRestoreID || out.FromPublished != source ||
+		out.TenantID == source || publishedfs.ValidateID(out.TenantID) != nil {
+		return requestIDOnly(), fmt.Errorf("admin create from published %q (request_id=%s): invalid source, target or restore_id", source, req.RequestID)
+	}
+	switch statusCode {
+	case http.StatusCreated:
+		if out.Status != "active" || json.Unmarshal(response.Key, &out.APIKey) != nil || strings.TrimSpace(out.APIKey) == "" {
+			return requestIDOnly(), fmt.Errorf("admin create (request_id=%s): expected active target and api_key", req.RequestID)
+		}
+	case http.StatusOK:
+		if response.Key != nil {
+			return requestIDOnly(), fmt.Errorf("admin create (request_id=%s): replay must omit api_key", req.RequestID)
+		}
+		switch out.Status {
+		case "active", "read_only", "publishing", "published", "failed", "suspended", "deleting", "deleted":
+		default:
+			return requestIDOnly(), fmt.Errorf("admin create (request_id=%s): invalid replay target status", req.RequestID)
+		}
+	default:
+		return requestIDOnly(), fmt.Errorf("admin create from published %q (request_id=%s): unexpected HTTP %d", source, req.RequestID, statusCode)
+	}
+	return out, nil
+}
+
+// AdminPublishTenant permanently publishes one Drive. Success is returned only
+// after the server confirms the same tenant ID in the published state.
+func (c *Client) AdminPublishTenant(ctx context.Context, tenantID, publicKey, privateKey string) (*AdminTenant, error) {
+	if err := publishedfs.ValidateID(tenantID); err != nil {
+		return nil, fmt.Errorf("invalid tenant id: %w", err)
+	}
+	segment, err := escapeAdminID("tenant id", tenantID)
+	if err != nil {
+		return nil, err
+	}
+	var out AdminTenant
+	status, err := c.doAdminBackupRequestStatus(ctx, http.MethodPost,
+		c.baseURL+"/v1/admin/tenants/"+segment+"/publish", publicKey, privateKey, struct{}{}, &out)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK || out.Kind != "live" {
+		return nil, fmt.Errorf("admin publish expected HTTP 200 with a live tenant")
+	}
+	if out.TenantID != tenantID {
+		return nil, fmt.Errorf("admin publish returned tenant %q, want %q", out.TenantID, tenantID)
+	}
+	if out.Status != "published" {
+		return nil, fmt.Errorf("admin publish returned tenant status %q, want published", out.Status)
+	}
+	return &out, nil
+}
+
+// AdminGetTenantRestoreJob reads a sourced Admin Create job by its source
+// tenant and restore ID. The task response must agree with the requested
+// source and target and never contains a credential.
+func (c *Client) AdminGetTenantRestoreJob(ctx context.Context, tenantID, restoreID, publicKey, privateKey string) (*AdminRestore, error) {
+	if err := publishedfs.ValidateID(tenantID); err != nil {
+		return nil, fmt.Errorf("invalid tenant id: %w", err)
+	}
+	source, err := escapeAdminID("tenant id", tenantID)
+	if err != nil {
+		return nil, err
+	}
+	if err := publishedfs.ValidateRestoreID(restoreID); err != nil {
+		return nil, err
+	}
+	restore, err := escapeAdminID("restore id", restoreID)
+	if err != nil {
+		return nil, err
+	}
+	var response struct {
+		AdminRestore
+		APIKey json.RawMessage `json:"api_key"`
+	}
+	status, err := c.doAdminBackupRequestStatus(ctx, http.MethodGet,
+		c.baseURL+"/v1/admin/tenants/"+source+"/restore-jobs/"+restore, publicKey, privateKey, nil, &response)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK || response.APIKey != nil {
+		return nil, fmt.Errorf("expected a credential-free HTTP 200 restore job")
+	}
+	out := response.AdminRestore
+	if out.RestoreID != restoreID {
+		return nil, fmt.Errorf("restore job response id %q does not match %q", out.RestoreID, restoreID)
+	}
+	if out.Source.TenantID != tenantID {
+		return nil, fmt.Errorf("restore job source %q does not match %q", out.Source.TenantID, tenantID)
+	}
+	if publishedfs.ValidateID(out.Target.TenantID) != nil || out.Target.TenantID == tenantID {
+		return nil, fmt.Errorf("restore job has invalid target tenant %q", out.Target.TenantID)
+	}
+	if out.BackupID != "" {
+		return nil, fmt.Errorf("restore job %q is not a sourced create", restoreID)
+	}
+	if out.Source.APIKey != "" || out.Target.APIKey != "" {
+		return nil, fmt.Errorf("restore job %q unexpectedly contains credentials", restoreID)
+	}
+	if done, _ := AdminRestoreDone(out.Status); !done {
+		switch out.Status {
+		case "pending", "provisioning", "loading_rows", "copying_objects", "verifying":
+		default:
+			return nil, fmt.Errorf("restore job %q has an invalid status", restoreID)
+		}
 	}
 	return &out, nil
 }

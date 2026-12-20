@@ -137,18 +137,19 @@ type Notifier interface {
 // identity fields (ResourceID, ownership) let listing-prefetch machinery
 // match entries across generations; leave them zero when unknown.
 type DirEntryInfo struct {
-	Name       string    // entry base name
-	IsDir      bool      // directory classification
-	Size       int64     // file size in bytes
-	Mode       uint32    // permission bits; valid only when HasMode
-	HasMode    bool      // Mode was reported
-	Mtime      time.Time // modification time (zero = unknown)
-	Rev        int64     // server revision token (0 = unknown)
-	ResourceID string    // server-side resource identity for cross-generation matching
-	HasUID     bool      // Uid was reported
-	Uid        uint32    // reported owner uid
-	HasGID     bool      // Gid was reported
-	Gid        uint32    // reported owner gid
+	Name          string    // entry base name
+	IsDir         bool      // directory classification
+	Size          int64     // file size in bytes
+	Mode          uint32    // permission bits; valid only when HasMode
+	HasMode       bool      // Mode was reported
+	Mtime         time.Time // modification time (zero = unknown)
+	Rev           int64     // server revision token (0 = unknown)
+	ResourceID    string    // server-side resource identity for cross-generation matching
+	PublishedFSID string    // immutable Published FS version, empty for ordinary views
+	HasUID        bool      // Uid was reported
+	Uid           uint32    // reported owner uid
+	HasGID        bool      // Gid was reported
+	Gid           uint32    // reported owner gid
 	// ExtentIno is the object-store inode for extent-layout entries;
 	// zero elsewhere.
 	ExtentIno uint64

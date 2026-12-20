@@ -6,7 +6,6 @@ import (
 
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 
-	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/pathutil"
 )
@@ -27,7 +26,7 @@ func (f *FS) needsPublishedOverlayCheck(path string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	entry := m.byInode[m.byPath[path]]
-	return entry != nil && client.IsPublishedResourceID(entry.ResourceID)
+	return entry != nil && fs.HasPublishedFSIdentity(entry.ResourceID, entry.PublishedFSID)
 }
 
 func (f *FS) publishedPathAttr(path string, ino uint64) (*fs.PathAttr, uint64) {
@@ -56,8 +55,8 @@ func (f *FS) publishedPathAttr(path string, ino uint64) (*fs.PathAttr, uint64) {
 		}
 	}
 	m := &f.publishedBatch.headMisses
-	if tool, remote, _ := f.toolScope(path); tool.client != nil && remote != "/" {
-		key := publishedHeadMissKey{layer: tool.layer, path: path}
+	if boundFS, remote, _ := f.bindingScope(path); boundFS.client != nil && remote != "/" {
+		key := publishedHeadMissKey{fsID: boundFS.fsID, path: path}
 		if stamp, ok := m.entries[key]; ok && stamp == [2]uint64{f.epoch.Epoch(path), epoch} {
 			return &fs.PathAttr{Path: path, Missing: true}, epoch
 		}
@@ -75,7 +74,7 @@ func (f *FS) boundInodeAt(path string) *InodeEntry {
 		return nil
 	}
 	entry, ok := f.inodes.GetEntry(ino)
-	if ok && client.IsPublishedResourceID(entry.ResourceID) {
+	if ok && fs.HasPublishedFSIdentity(entry.ResourceID, entry.PublishedFSID) {
 		return entry
 	}
 	return nil

@@ -30,7 +30,7 @@ const (
 )
 
 type publishedExtentTestRequest struct {
-	layer, span string
+	fsID, span string
 }
 
 type publishedExtentTestFixture struct {
@@ -43,6 +43,7 @@ type publishedExtentTestFixture struct {
 	now               time.Time
 	advance           atomic.Int64
 	expired, rejected atomic.Bool
+	forceHole         atomic.Bool
 	mu                sync.Mutex
 	plans, objects    []publishedExtentTestRequest
 	holdObjects       atomic.Bool
@@ -67,20 +68,20 @@ func newPublishedExtentTest(t *testing.T, optimized, paged bool) *publishedExten
 		switch req.URL.Path {
 		case "/v1/status":
 			_, _ = w.Write([]byte(`{"tenant_id":"consumer"}`))
-		case fixturePrefix + "/tool", "/v1/published-layers/" + secondToolLayer + "/v1/fs/tool":
-			layer := fixtureLayer
+		case fixturePrefix + "/tool", "/v1/published-fs/" + secondFSID + "/v1/fs/tool":
+			fsID := fixtureFSID
 			version := "1"
 			if !strings.HasPrefix(req.URL.Path, fixturePrefix) {
-				layer, version = secondToolLayer, "2"
+				fsID, version = secondFSID, "2"
 			}
-			w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+			w.Header().Set("X-Drive9-Published-FS-ID", fsID)
 			if req.Header.Get(contextHeader) != "" {
 				t.Error("unexpected read token")
 			}
 			tag := req.Header.Get("If-Match")
 			span := req.Header.Get("Range")
 			x.mu.Lock()
-			x.plans = append(x.plans, publishedExtentTestRequest{layer, span})
+			x.plans = append(x.plans, publishedExtentTestRequest{fsID, span})
 			x.mu.Unlock()
 			var first, last int64
 			if _, err := fmt.Sscanf(span, "bytes=%d-%d", &first, &last); err != nil || req.Method != http.MethodGet ||
@@ -89,7 +90,7 @@ func newPublishedExtentTest(t *testing.T, optimized, paged bool) *publishedExten
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			if tag != "" && tag != strconv.Quote("published_tool_"+version) {
+			if tag != "" && tag != strconv.Quote("published_file_"+version) {
 				t.Errorf("wrong If-Match %q", tag)
 			}
 			if version == "1" && x.expired.Load() {
@@ -115,6 +116,9 @@ func newPublishedExtentTest(t *testing.T, optimized, paged bool) *publishedExten
 				case zero:
 					until = min(until, holeEnd)
 				}
+				if x.forceHole.Load() && x.rejected.Load() {
+					zero = true
+				}
 				block := client.ExtentReadPlanBlock{FileOffset: offset, Length: until - offset, Zero: zero}
 				if !zero {
 					block.BlockOffset = offset
@@ -123,9 +127,10 @@ func newPublishedExtentTest(t *testing.T, optimized, paged bool) *publishedExten
 				plan.Blocks = append(plan.Blocks, block)
 				offset = until
 			}
-			w.Header().Set("X-Dat9-Resource-ID", "published_tool_"+version)
+			w.Header().Set("X-Dat9-Resource-ID", "published_file_"+version)
 			w.Header().Set("X-Dat9-Revision", "5")
-			w.Header().Set("ETag", strconv.Quote("published_tool_"+version))
+			w.Header().Set("ETag", strconv.Quote("published_file_"+version))
+			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Dat9-Content-Layout", "extent")
 			w.WriteHeader(http.StatusPartialContent)
 			if err := json.NewEncoder(w).Encode(plan); err != nil {
@@ -139,6 +144,10 @@ func newPublishedExtentTest(t *testing.T, optimized, paged bool) *publishedExten
 			x.mu.Unlock()
 			if req.Header.Get("Authorization") != "" || req.Header.Get(contextHeader) != "" || req.Header.Get("If-Match") != "" || span == "" {
 				t.Errorf("invalid object request: range=%q, authorization/context leaked", span)
+			}
+			if x.forceHole.Load() && !x.rejected.Swap(true) {
+				w.WriteHeader(http.StatusForbidden)
+				return
 			}
 			if paged && version == "1" && span == fmt.Sprintf("bytes=%d-%d", holeEnd, 2*extentTestBlock-1) && !x.rejected.Swap(true) {
 				w.WriteHeader(http.StatusForbidden)
@@ -168,7 +177,7 @@ func newPublishedExtentTest(t *testing.T, optimized, paged bool) *publishedExten
 	x.f.defaultPermissions = true
 	cl := client.New(x.server.URL, apiKey)
 	x.f.rootTag = "/"
-	x.f.tools = testToolMap(t, cl, extentTestBinding, fixtureLayer)
+	x.f.bindings = testBindingMap(t, cl, extentTestBinding, fixtureFSID)
 	if optimized {
 		var err error
 		x.cache, err = cache.New(cache.Options{MaxSize: 16 << 20, RemoteRoot: "/"})
@@ -195,7 +204,8 @@ func (x *publishedExtentTestFixture) open(version string) publishedExtentTestFD 
 	x.t.Helper()
 	x.f.inodes.Lookup("/deps", true, 0, x.now)
 	x.f.inodes.Lookup(extentTestBinding, true, 0, x.now)
-	ino := x.f.inodes.LookupWithIdentity(extentTestFile, "published_tool_"+version, 1, false, extentTestSize, x.now)
+	ino := x.f.inodes.LookupWithIdentity(extentTestFile, "published_file_"+version, 1, false, extentTestSize, x.now)
+	x.f.inodes.SetPublishedFSID(ino, fixtureFSID)
 	x.f.inodes.UpdateRevision(ino, 5)
 	in := gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: ino}}
 	var out gofuse.OpenOut
@@ -282,7 +292,7 @@ func TestPublishedExtentColdOpenSurvivesRebind(t *testing.T) {
 		t.Fatalf("unread OPEN used %d Drive9 and %d object GETs, want 1 and 0", plans, objects)
 	}
 	_, retired := x.f.preparePathRefresh(extentTestBinding, extentTestBinding)
-	x.f.tools.Store(testToolMap(t, x.switcher.baseClient, extentTestBinding, secondToolLayer).Load())
+	x.f.bindings.Store(testBindingMap(t, x.switcher.baseClient, extentTestBinding, secondFSID).Load())
 	x.f.refreshPathCaches(extentTestBinding, extentTestBinding, retired)
 	fresh := x.open("2")
 	if fresh.ino == old.ino || x.read(fresh, 4096, 256, 2) != gofuse.OK {
@@ -308,9 +318,26 @@ func TestPublishedExtentColdOpenSurvivesRebind(t *testing.T) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	for _, req := range x.plans[2:] {
-		if req.layer != fixtureLayer {
-			t.Errorf("old-fd range %s used layer %q", req.span, req.layer)
+		if req.fsID != fixtureFSID {
+			t.Errorf("old-fd range %s used FS ID %q", req.span, req.fsID)
 		}
+	}
+}
+
+func TestPublishedExtentRefreshRejectsHole(t *testing.T) {
+	x := newPublishedExtentTest(t, true, false)
+	fd := x.open("1")
+	h := x.f.openHandle(fd.fh).(*publishedFileHandle)
+	before, _ := x.counts()
+	x.forceHole.Store(true)
+	if n, err := h.readWithPlan(t.Context(), 0, make([]byte, 4)); err == nil || n != 0 {
+		t.Fatalf("replacement hole returned n=%d err=%v", n, err)
+	}
+	if plans, objects := x.counts(); plans != before+1 || objects != 1 {
+		t.Fatalf("plans=%d before=%d objects=%d", plans, before, objects)
+	}
+	if _, ok := h.cachedExtentBlock(0, x.time()); ok {
+		t.Fatal("cached a hole after a data block failed")
 	}
 }
 

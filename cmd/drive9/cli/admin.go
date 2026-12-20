@@ -10,6 +10,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/publishedfs"
 )
 
 func Admin(args []string) error {
@@ -49,6 +50,10 @@ func adminTenant(args []string) error {
 		return adminTenantGet(args[1:])
 	case "delete":
 		return adminTenantDelete(args[1:])
+	case "publish":
+		return adminTenantPublish(args[1:])
+	case "restore-jobs":
+		return adminTenantRestoreJobs(args[1:])
 	case "set-quota":
 		return quotaSet(args[1:])
 	case "generate-token":
@@ -85,6 +90,10 @@ func adminTenantCreate(args []string) error {
 	var maxFileSize *int64
 	var maxFileCount *int64
 	var tidbCloudSpendingLimit *int64
+	fromPublished := ""
+	fromPublishedGiven := false
+	requestID := ""
+	requestIDGiven := false
 	asJSON := false
 
 	for i := 0; i < len(args); i++ {
@@ -160,6 +169,26 @@ func adminTenantCreate(args []string) error {
 				return err
 			}
 			tidbCloudSpendingLimit = &v
+		case "--from-published":
+			if fromPublishedGiven {
+				return fmt.Errorf("--from-published specified multiple times")
+			}
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return fmt.Errorf("--from-published requires an argument")
+			}
+			i++
+			fromPublished = args[i]
+			fromPublishedGiven = true
+		case "--request-id":
+			if requestIDGiven {
+				return fmt.Errorf("--request-id specified multiple times")
+			}
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return fmt.Errorf("--request-id requires an argument")
+			}
+			i++
+			requestID = args[i]
+			requestIDGiven = true
 		case "--json":
 			asJSON = true
 		default:
@@ -178,25 +207,65 @@ func adminTenantCreate(args []string) error {
 	if err := rejectEmptyFlag("tidbcloud-private-key", strings.TrimSpace(privateKeyFlag), privateKeyGiven); err != nil {
 		return err
 	}
+	if fromPublishedGiven {
+		if err := publishedfs.ValidateID(fromPublished); err != nil {
+			return fmt.Errorf("--from-published: %w", err)
+		}
+	} else if requestIDGiven {
+		return fmt.Errorf("--request-id requires --from-published")
+	}
+	if requestIDGiven {
+		if err := publishedfs.ValidateRequestID(requestID); err != nil {
+			return fmt.Errorf("--request-id: %w", err)
+		}
+	}
+	if fromPublishedGiven && requestID == "" {
+		generated, err := publishedfs.NewRequestID()
+		if err != nil {
+			return err
+		}
+		requestID = generated
+	}
 	controlPlane, err := resolveAdminControlPlane(serverFlag, regionCodeFlag, publicKeyFlag, privateKeyFlag)
 	if err != nil {
 		return err
 	}
-	out, err := client.New(controlPlane.Server, "").AdminCreateTenant(context.Background(), client.AdminTenantCreateRequest{
+	createReq := client.AdminTenantCreateRequest{
 		PublicKey:              controlPlane.PublicKey,
 		PrivateKey:             controlPlane.PrivateKey,
 		MaxStorageSize:         maxStorageSize,
 		MaxFileSize:            maxFileSize,
 		MaxFileCount:           maxFileCount,
 		TiDBCloudSpendingLimit: tidbCloudSpendingLimit,
-	})
+	}
+	if fromPublishedGiven {
+		createReq.FromPublished = &fromPublished
+		createReq.RequestID = requestID
+		fmt.Fprintf(os.Stderr, "request_id=%s\n", requestID)
+	}
+	out, err := client.New(controlPlane.Server, "").AdminCreateTenant(context.Background(), createReq)
 	if err != nil {
+		if fromPublishedGiven {
+			return sourcedCreateError(fromPublished, requestID, err)
+		}
 		return quotaAPIError("create admin tenant", err)
 	}
 	if asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
+		if !fromPublishedGiven {
+			return enc.Encode(adminTenantCreateLegacyJSON{
+				TenantID:      out.TenantID,
+				APIKey:        out.APIKey,
+				Status:        out.Status,
+				CloudProvider: out.CloudProvider,
+				Region:        out.Region,
+			})
+		}
 		return enc.Encode(out)
+	}
+	if fromPublishedGiven {
+		return printAdminTenantCreateFromPublishedResponse(out)
 	}
 	return printAdminTenantCreateResponse(out)
 }
@@ -666,6 +735,8 @@ func adminUsage() string {
 
 commands:
   tenant create [flags]             create a TiDBCloud Mode tenant
+  tenant publish --tenant-id ID     permanently publish the whole Drive (irreversible)
+  tenant restore-jobs --tenant-id SOURCE --restore-id ID  show a sourced-create job
   tenant list [flags]               list TiDBCloud Mode tenants
   tenant get --tenant-id ID         show one tenant and quota
   tenant delete --tenant-id ID      delete one tenant
@@ -701,6 +772,10 @@ examples:
     --tidbcloud-public-key <public-key> \
     --tidbcloud-private-key <private-key>
 
+  drive9 admin tenant publish --tenant-id tnt_xxx --json \
+    --tidbcloud-public-key <public-key> \
+    --tidbcloud-private-key <private-key>
+
   drive9 admin tenant set-quota --tenant-id tnt_xxx --max-storage-size 102400 \
     --tidbcloud-public-key <public-key> \
     --tidbcloud-private-key <private-key>
@@ -727,6 +802,8 @@ func adminTenantUsage() string {
 
 commands:
   create [flags]                   create a TiDBCloud Mode tenant
+  publish --tenant-id ID           permanently publish the whole Drive (irreversible)
+  restore-jobs --tenant-id ID --restore-id ID  show a sourced-create job
   list [flags]                     list TiDBCloud Mode tenants
   get --tenant-id ID               show one tenant and quota
   delete --tenant-id ID            delete one tenant
@@ -742,7 +819,7 @@ commands:
 flags:
   --server URL                     server URL (default: active context server)
   --region-code CODE               TiDBCloud Mode region code; ignored when --server is set
-  --tenant-id ID                   drive9 tenant id for get/delete/set-quota/extract-config/embedding-config/object-namespace/logs/events/backup
+  --tenant-id ID                   drive9 tenant id for get/delete/publish/restore-jobs/set-quota/extract-config/embedding-config/object-namespace/logs/events/backup
   --tidbcloud-public-key KEY       TiDB Cloud public key
   --tidbcloud-private-key KEY      TiDB Cloud private key
   --keyword TEXT                   logs: only lines containing this text
@@ -769,6 +846,10 @@ examples:
     --tidbcloud-public-key <public-key> \
     --tidbcloud-private-key <private-key>
 
+  drive9 admin tenant publish --tenant-id tnt_xxx --json \
+    --tidbcloud-public-key <public-key> \
+    --tidbcloud-private-key <private-key>
+
   drive9 admin tenant list --page-size 20 \
     --tidbcloud-public-key <public-key> \
     --tidbcloud-private-key <private-key>
@@ -787,6 +868,12 @@ func adminTenantCreateUsage() string {
 
 create a TiDBCloud Mode tenant using TiDB Cloud credentials. Optional quota
 flags use the same units and validation as "drive9 admin tenant set-quota".
+With --from-published A, wait for an independent writable B. Only the original
+success returns its Owner key. A replay reports B's current status without a key.
+A timeout does not cancel accepted work. Keep the request ID and check restore-jobs.
+If the first key was lost, confirm ready and management access to active B, uniquely
+identify and revoke that token ID, then use generate-token on B. Never guess.
+The local Context is unchanged. A remains permanently read-only.
 
 flags:
   --server URL                     server URL (default: active context server)
@@ -797,6 +884,9 @@ flags:
   --max-file-size Mi               max single file size in Mi; must not exceed server DRIVE9_MAX_UPLOAD_BYTES
   --max-file-count N               max confirmed file count; 0 means unlimited
   --tidbcloud-spending-limit N     TiDB Cloud Cluster Spending Limit; must be non-negative
+  --from-published ID              create a writable successor from published Drive ID A
+  --request-id UUID                sourced-create idempotency key (auto-generated;
+                                   printed to stderr; reuse after an uncertain outcome)
   --json                           output result as JSON
 
 examples:
@@ -805,6 +895,10 @@ examples:
     --tidbcloud-private-key <private-key>
 
   drive9 admin tenant create --max-storage-size 102400 --max-file-size 1024 \
+    --tidbcloud-public-key <public-key> \
+    --tidbcloud-private-key <private-key>
+
+  drive9 admin tenant create --from-published A --request-id 12345678-1234-4234-a234-123456789abc --json \
     --tidbcloud-public-key <public-key> \
     --tidbcloud-private-key <private-key>`
 }

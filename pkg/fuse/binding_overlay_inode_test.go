@@ -35,6 +35,7 @@ func TestOverlayRetirementReplacesPublishedAliasCohort(t *testing.T) {
 			now := time.Unix(123, 0)
 			table := NewInodeToPath()
 			old := table.LookupWithIdentity(a, id, 2, false, 7, now)
+			table.SetPublishedFSID(old, fixtureFSID)
 			if got := table.LookupWithIdentity(b, id, 2, false, 7, now); got != old {
 				t.Fatalf("hardlink got inode %d, want %d", got, old)
 			}
@@ -58,6 +59,7 @@ func TestOverlayRetirementReplacesPublishedAliasCohort(t *testing.T) {
 
 			local := table.Lookup(a, false, 8, now)
 			remote := table.EnsureInodeWithIdentity(b, id, 2, false, 7, now)
+			table.SetPublishedFSID(remote, fixtureFSID)
 			if local == old || remote == old || local == remote {
 				t.Fatalf("old, local and new remote inodes = %d, %d, %d, want distinct", old, local, remote)
 			}
@@ -71,7 +73,7 @@ func TestOverlayRetirementReplacesPublishedAliasCohort(t *testing.T) {
 			}
 			table.SetIdentity(old, "published_stale_identity", 9)
 			table.SetIdentityWithKind(old, "published_stale_directory", 9, true)
-			row := &fs.Entry{Name: "a", Ino: old, Attr: fs.Attr{Kind: fs.KindFile, ResourceID: id}}
+			row := &fs.Entry{Name: "a", Ino: old, Attr: fs.Attr{Kind: fs.KindFile, ResourceID: id, PublishedFSID: fixtureFSID}}
 			if got, emitted := table.emitListingInode(a, row, table.CurrentMetaSeq(), true, func(ino uint64) bool {
 				if ino != 0 {
 					t.Errorf("old directory row emitted inode %d", ino)
@@ -123,6 +125,7 @@ func TestOverlayRetirementRequiresExactLivePublishedMapping(t *testing.T) {
 	table := NewInodeToPath()
 	now := time.Unix(123, 0)
 	published := table.EnsureInodeWithIdentity(path, id, 1, false, 7, now)
+	table.SetPublishedFSID(published, fixtureFSID)
 	ordinary := table.LookupWithIdentity("/ordinary", "ordinary", 1, false, 8, now)
 
 	if aliases := table.retirePublishedForOverlay("/different-path", published, id); aliases != nil {
@@ -154,10 +157,13 @@ func TestOverlayDirectoryRetirementDetachesDescendantsAndKeepsOutsideAliases(t *
 	now := time.Unix(123, 0)
 	table.Lookup("/deps", true, 0, now)
 	bound := table.LookupWithIdentity(dir, "published_dir", 2, true, 0, now)
+	table.SetPublishedFSID(bound, fixtureFSID)
 	table.Lookup("/other", true, 0, now)
 	inner := table.LookupWithIdentity(dir+"/a", "published_shared", 2, false, 7, now)
+	table.SetPublishedFSID(inner, fixtureFSID)
 	outside := table.LookupWithIdentity("/other/b", "published_shared", 2, false, 7, now)
 	only := table.LookupWithIdentity(dir+"/only", "published_only", 1, false, 7, now)
+	table.SetPublishedFSID(only, fixtureFSID)
 	if inner != outside {
 		t.Fatalf("fixture hardlinks do not share inode: %d/%d", inner, outside)
 	}

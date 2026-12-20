@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"mime"
 	"net/http"
 	"os"
 	"strconv"
@@ -152,7 +153,7 @@ type ExtentWritePlan struct {
 // GetExtentReadPlan fetches the block read plan covering [start, end] (end
 // inclusive; end < 0 means open-ended) of an extent-layout file. Non-extent
 // responses fail with ErrExtentNotServed so callers can fall back to the
-// classic read path. WithPublishedLayer fixes the layer for all pages. A
+// classic read path. WithPublishedFS pins the selected drive for all pages. A
 // PublishedRead also checks the file identity and ETag on every continuation.
 func (c *Client) GetExtentReadPlan(ctx context.Context, path string, start, end int64) (*ExtentReadPlan, error) {
 	return c.getExtentReadPlan(ctx, path, start, end, nil, false)
@@ -184,6 +185,13 @@ func (c *Client) getExtentReadPlan(ctx context.Context, path string, start, end 
 }
 
 func decodeExtentReadPlan(resp *http.Response, selection readSelection, start, end int64, bounded bool) (*ExtentReadPlan, error) {
+	if selection.fixed {
+		media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if resp.StatusCode != http.StatusPartialContent || err != nil || media != "application/json" ||
+			len(resp.Header.Values("Content-Type")) != 1 || len(resp.Header.Values("X-Dat9-Content-Layout")) != 1 {
+			return nil, fmt.Errorf("%w: expected a published extent plan", ErrReadContext)
+		}
+	}
 	var plan ExtentReadPlan
 	var err error
 	if bounded {
@@ -199,7 +207,11 @@ func decodeExtentReadPlan(resp *http.Response, selection readSelection, start, e
 			err = json.Unmarshal(data, &plan)
 		}
 	} else {
-		err = json.NewDecoder(resp.Body).Decode(&plan)
+		decoder := json.NewDecoder(resp.Body)
+		err = decoder.Decode(&plan)
+		if err == nil && selection.fixed {
+			err = requireJSONEOF(decoder)
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("decode extent read plan: %w", err)
@@ -220,6 +232,9 @@ func decodeExtentReadPlan(resp *http.Response, selection readSelection, start, e
 		}
 	}
 	if selection.fixed {
+		if plan.Revision != selection.revision || selection.size >= 0 && plan.Size != selection.size {
+			return nil, fmt.Errorf("%w: extent revision or size changed", ErrReadContext)
+		}
 		windowEnd := plan.Size
 		if end >= 0 && end < plan.Size {
 			windowEnd = end + 1
@@ -232,7 +247,7 @@ func decodeExtentReadPlan(resp *http.Response, selection readSelection, start, e
 			if blk.FileOffset != cursor || blk.Length <= 0 || blk.Length > windowEnd-cursor {
 				return nil, fmt.Errorf("invalid published extent block at offset %d", cursor)
 			}
-			if bounded && !blk.Zero && (blk.BlockOffset < 0 || blk.BlockOffset > math.MaxInt64-(blk.Length-1) ||
+			if !blk.Zero && (blk.BlockOffset < 0 || blk.BlockOffset > math.MaxInt64-(blk.Length-1) ||
 				!validPublishedObjectURL(blk.URL)) {
 				return nil, fmt.Errorf("invalid published extent object at offset %d", cursor)
 			}
@@ -277,6 +292,7 @@ type extentPlanReader struct {
 	zeroLeft int64
 	// requireData is set when refreshing a block originally selected as data.
 	requireData bool
+	dataUntil   int64 // exclusive end of a failed data slice, even across replacement pages
 	// limit bounds the total bytes the reader may serve (-1 = unbounded);
 	// ranged reads must never stream past the caller's requested length.
 	// rangeEnd caps continuation fetches to the original window end.
@@ -349,7 +365,7 @@ func (r *extentPlanReader) Read(p []byte) (int, error) {
 			blk := r.plan.Blocks[r.bi]
 			r.bi++
 			if blk.Zero {
-				if r.requireData {
+				if r.requireData || blk.FileOffset < r.dataUntil {
 					return total, fmt.Errorf("refreshed extent data block contains a hole at %d", blk.FileOffset)
 				}
 				r.zeroLeft = blk.Length
@@ -365,7 +381,7 @@ func (r *extentPlanReader) Read(p []byte) (int, error) {
 			// A block may start mid-object (a plan window starts at the
 			// requested offset): narrow the presigned GET to the slice.
 			rc, err := r.c.FetchExtentBlockRange(r.ctx, blk.URL, blk.BlockOffset, blk.Length)
-			if IsPresignExpired(err) {
+			if IsPresignExpired(err) && (!r.selection.fixed || !r.requireData && blk.FileOffset >= r.dataUntil) {
 				if r.refreshOffset != blk.FileOffset {
 					r.refreshOffset = blk.FileOffset
 					r.refreshCount = 0
@@ -383,6 +399,9 @@ func (r *extentPlanReader) Read(p []byte) (int, error) {
 						return total, fmt.Errorf("refresh extent read plan: %w", planErr)
 					}
 					if len(fresh.Blocks) > 0 {
+						if r.selection.fixed {
+							r.dataUntil = blk.FileOffset + blk.Length
+						}
 						r.plan = fresh
 						r.bi = 0
 						continue
@@ -446,6 +465,9 @@ func (c *Client) serveExtentPlan(ctx context.Context, path string, resp *http.Re
 	if err != nil {
 		return nil, err
 	}
+	if selection.fixed {
+		selection.size = plan.Size
+	}
 	return &extentPlanReader{
 		ctx: ctx, c: c, path: path, selection: selection, plan: plan, limit: limit, rangeEnd: end, refreshOffset: -1,
 	}, nil
@@ -468,7 +490,7 @@ func (c *Client) FetchExtentBlockRange(ctx context.Context, blockURL string, off
 	}
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
-		if c.publishedLayer != "" {
+		if c.publishedFSID != "" {
 			end, err := validatePartialContentRange(resp, offset, offset+length-1)
 			if err != nil || end != offset+length-1 {
 				_ = resp.Body.Close()
@@ -1687,6 +1709,9 @@ func (c *Client) putExtentAppendSlices(ctx context.Context, plan *ExtentWritePla
 func (c *Client) downloadExtentToFileParallel(ctx context.Context, remotePath, localPath string, out *os.File, firstPlan *ExtentReadPlan, selection readSelection) (*DownloadSummary, error) {
 	startedAt := time.Now()
 	var dataBlocks []ExtentReadPlanBlock
+	if selection.fixed {
+		selection.size = firstPlan.Size
+	}
 	cur := firstPlan
 	for {
 		for _, blk := range cur.Blocks {

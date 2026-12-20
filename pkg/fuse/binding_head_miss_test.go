@@ -27,8 +27,8 @@ import (
 const (
 	headMissBinding = "/go"
 	headMissTarget  = headMissBinding + "/tool"
-	headMissLayer1  = "layer_01arz3ndektsv4rrffq69g5fav"
-	headMissLayer2  = "layer_01arz3ndektsv4rrffq69g5faw"
+	headMissFS1     = "tnt_01arz3ndektsv4rrffq69g5fav"
+	headMissFS2     = "tnt_01arz3ndektsv4rrffq69g5faw"
 )
 
 type headMissFixture struct {
@@ -41,9 +41,9 @@ type headMissFixture struct {
 	lists, otherHeads     atomic.Int32
 }
 
-func writeHeadMissProof(w http.ResponseWriter, layer string, status int) {
+func writeHeadMissProof(w http.ResponseWriter, fsID string, status int) {
 	w.Header().Set("X-Drive9-Error-Code", "PUBLISHED_PATH_NOT_FOUND")
-	w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+	w.Header().Set("X-Drive9-Published-FS-ID", fsID)
 
 	w.WriteHeader(status)
 }
@@ -72,31 +72,35 @@ func newHeadMissFixture(t *testing.T, head func(*headMissFixture, http.ResponseW
 			_, _ = io.WriteString(w, "{}")
 			return
 		}
+		if r.URL.Path == "/v1/tokens" {
+			_, _ = io.WriteString(w, `{"tokens":[]}`)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/v1/layer-bindings") {
 			f.bindings.Add(1)
 			t.Error("unexpected old binding request")
 			http.NotFound(w, r)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v1/published-layers/") {
-			layer, inner, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/published-layers/"), "/v1/fs")
-			if !ok || (layer != headMissLayer1 && layer != headMissLayer2) {
-				t.Errorf("wrong layer path %s", r.URL)
+		if strings.HasPrefix(r.URL.Path, "/v1/published-fs/") {
+			fsID, inner, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/published-fs/"), "/v1/fs")
+			if !ok || (fsID != headMissFS1 && fsID != headMissFS2) {
+				t.Errorf("wrong FS ID path %s", r.URL)
 				http.NotFound(w, r)
 				return
 			}
-			if layer == headMissLayer2 {
+			if fsID == headMissFS2 {
 				f.switched.Store(true)
 			}
 			if inner == "/" && r.Method == http.MethodHead {
-				w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+				w.Header().Set("X-Drive9-Published-FS-ID", fsID)
 				w.Header().Set("X-Dat9-Resource-ID", "published_dir")
 				w.Header().Set("X-Dat9-IsDir", "true")
 				w.Header().Set("X-Dat9-Mode", "365")
 				return
 			}
 			if len(combined) > 0 && (r.URL.Query().Has("lookup") || inner == ":batch-read-small") {
-				w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+				w.Header().Set("X-Drive9-Published-FS-ID", fsID)
 				combined[0](f, w, r)
 				return
 			}
@@ -105,9 +109,9 @@ func newHeadMissFixture(t *testing.T, head func(*headMissFixture, http.ResponseW
 				head(f, w, r)
 				return
 			}
-			if r.Method == http.MethodGet && inner == "/tool" && !r.URL.Query().Has("list") && layer == headMissLayer2 {
+			if r.Method == http.MethodGet && inner == "/tool" && !r.URL.Query().Has("list") && fsID == headMissFS2 {
 				f.gets.Add(1)
-				w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+				w.Header().Set("X-Drive9-Published-FS-ID", fsID)
 				writeHeadMissFile(w, r, "L2")
 				return
 			}
@@ -170,6 +174,7 @@ func newHeadMissFixture(t *testing.T, head func(*headMissFixture, http.ResponseW
 	f.batchScopeFixture = &batchScopeFixture{t: t, client: cl, fs: mount, owner: owner, callbacks: cb}
 	f.backing = localize.NewOverlay(localRoot)
 	f.switcher, _, _, _ = viewSwitchFixture(t)
+	f.switcher.cfg.Server, f.switcher.cfg.APIKey = srv.URL, key
 	f.switcher.adapter, f.switcher.current.fs, f.switcher.baseClient = cb, mount, cl
 	f.goDir = f.lookup(gofuse.FUSE_ROOT_ID, "go", gofuse.OK).NodeId
 	return f
@@ -223,12 +228,12 @@ func TestPublishedHeadMissReusesProof(t *testing.T) {
 			f := newHeadMissFixture(t, func(_ *headMissFixture, w http.ResponseWriter, r *http.Request) {
 				if visible.Load() {
 					// The kernel can still send a pathname GETATTR for an old inode.
-					w.Header().Set("X-Drive9-Published-Layer-ID", headMissLayer1)
+					w.Header().Set("X-Drive9-Published-FS-ID", headMissFS1)
 					w.Header().Set("X-Dat9-Resource-ID", "published_prior")
 					http.ServeContent(w, r, "tool", time.Time{}, strings.NewReader("previous"))
 					return
 				}
-				writeHeadMissProof(w, headMissLayer1, http.StatusNotFound)
+				writeHeadMissProof(w, headMissFS1, http.StatusNotFound)
 			})
 			ino := f.lookup(f.goDir, "tool", gofuse.OK).NodeId
 			f.fs.Ctx.DirCache.Invalidate(headMissBinding)
@@ -280,20 +285,20 @@ func TestPublishedHeadMissRejectsUnprovenResponses(t *testing.T) {
 		writeProof func(http.Header)
 		want       gofuse.Status
 	}{
-		{name: "generic or deleted source", status: http.StatusNotFound, want: gofuse.ENOENT},
-		{name: "wrong layer", status: 404, want: gofuse.ENOENT, writeProof: func(h http.Header) {
+		{name: "generic or deleted source", status: http.StatusNotFound, want: gofuse.EIO},
+		{name: "wrong FS ID", status: 404, want: gofuse.EIO, writeProof: func(h http.Header) {
 			h.Set("X-Drive9-Error-Code", "PUBLISHED_PATH_NOT_FOUND")
-			h.Set("X-Drive9-Published-Layer-ID", headMissLayer2)
+			h.Set("X-Drive9-Published-FS-ID", headMissFS2)
 		}},
-		{name: "duplicate layer", status: 404, want: gofuse.ENOENT, writeProof: func(h http.Header) {
+		{name: "duplicate FS ID", status: 404, want: gofuse.EIO, writeProof: func(h http.Header) {
 			h.Set("X-Drive9-Error-Code", "PUBLISHED_PATH_NOT_FOUND")
-			h.Add("X-Drive9-Published-Layer-ID", headMissLayer1)
-			h.Add("X-Drive9-Published-Layer-ID", headMissLayer1)
+			h.Add("X-Drive9-Published-FS-ID", headMissFS1)
+			h.Add("X-Drive9-Published-FS-ID", headMissFS1)
 		}},
 		{name: "temporary failure", status: http.StatusServiceUnavailable, want: gofuse.EAGAIN,
 			writeProof: func(h http.Header) {
 				h.Set("X-Drive9-Error-Code", "PUBLISHED_PATH_NOT_FOUND")
-				h.Set("X-Drive9-Published-Layer-ID", headMissLayer1)
+				h.Set("X-Drive9-Published-FS-ID", headMissFS1)
 
 			}},
 	} {
@@ -305,12 +310,7 @@ func TestPublishedHeadMissRejectsUnprovenResponses(t *testing.T) {
 				w.WriteHeader(tc.status)
 			})
 			for range 2 {
-				f.fs.Ctx.DirCache.Invalidate(headMissBinding) // Expire the ordinary short cache only.
-				if tc.want == gofuse.ENOENT {
-					f.lookupMissing(time.Second)
-				} else {
-					f.lookup(f.goDir, "tool", tc.want)
-				}
+				f.lookup(f.goDir, "tool", tc.want)
 			}
 			f.expectProofCounts(2, 0)
 		})
@@ -334,7 +334,7 @@ func TestPublishedHeadMissDropsLateProofOnOverlayClaim(t *testing.T) {
 				close(entered)
 				select {
 				case <-resume:
-					writeHeadMissProof(w, headMissLayer1, http.StatusNotFound)
+					writeHeadMissProof(w, headMissFS1, http.StatusNotFound)
 				case <-r.Context().Done():
 				}
 			})
@@ -387,8 +387,8 @@ func TestPublishedHeadMissDropsLateProofOnOverlayClaim(t *testing.T) {
 }
 
 func TestPublishedHeadMissSharesDirectoryBudget(t *testing.T) {
-	first := publishedHeadMissKey{layer: headMissLayer1, path: "one"}
-	second := publishedHeadMissKey{layer: headMissLayer1, path: "two"}
+	first := publishedHeadMissKey{fsID: headMissFS1, path: "one"}
+	second := publishedHeadMissKey{fsID: headMissFS1, path: "two"}
 	b := &publishedSmallBatch{dirs: map[string]*publishedDir{
 		headMissBinding: {cost: publishedDirectoryMemoBudget - first.cost()},
 	}}

@@ -223,3 +223,21 @@ assert h1 == h2, (h1, h2)
     "$CLI" fs rm -r ":$CLI_ROOT"
     "$CLI" fs rm -r ":/.drive9/packs" >/dev/null 2>&1 || true
 '
+
+check shell --req 'drive9-cli-published-fs-contract' --claim 'cli-published-fs-help-and-retired-commands' -- sh -c '
+    "$CLI" fs --help > "$WORK/fs-help.txt" 2>&1
+    grep -q "bind --mount <mountpoint>" "$WORK/fs-help.txt"
+    grep -q "binding --mount <mountpoint>" "$WORK/fs-help.txt"
+    grep -q "unbind --mount <mountpoint>" "$WORK/fs-help.txt"
+    ! grep -q "layer publish" "$WORK/fs-help.txt"
+    ! grep -q "layer bind" "$WORK/fs-help.txt"
+    "$CLI" exec --help > "$WORK/exec-help.txt" 2>&1
+    grep -q -- "--sandbox PROVIDER" "$WORK/exec-help.txt"
+    grep -q -- "--deps ID" "$WORK/exec-help.txt"
+    "$CLI" admin tenant publish --help > "$WORK/publish-help.txt" 2>&1
+    grep -q "irreversible" "$WORK/publish-help.txt"
+    ! "$CLI" fs layer publish layer_01j00000000000000000000001 >/dev/null 2>&1
+    ! "$CLI" fs layer bind --mount /tmp A /deps >/dev/null 2>&1
+    ! "$CLI" exec --deps= true >/dev/null 2>&1
+    ! "$CLI" admin tenant create --from-published "" --json >/dev/null 2>&1
+'

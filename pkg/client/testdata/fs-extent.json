@@ -1,0 +1,175 @@
+{
+  "test": "TestPublishedExtentRepresentation",
+  "method": "GET",
+  "path": "/v1/published-fs/version-a/v1/fs/fixture",
+  "note": "Gateway handler with injected owner scope and real Shared placement. Local signed block URL replaced. Replay before recorded expiry or rebase fixture clock.",
+  "responses": [
+    {
+      "requestRange": "bytes=0-7",
+      "requestHeaders": {},
+      "status": 206,
+      "headers": {
+        "Accept-Ranges": [
+          "bytes"
+        ],
+        "Content-Length": [
+          "8"
+        ],
+        "Content-Range": [
+          "bytes 0-7/8"
+        ],
+        "Content-Type": [
+          "application/octet-stream"
+        ],
+        "Etag": [
+          "\"37a91431f5009ec18ae13a2a0c9c60d0afff10fbf7ac365c25777772cf3e6eb6-1-8\""
+        ],
+        "Last-Modified": [
+          "Sun, 20 Dec 2026 05:56:21 GMT"
+        ],
+        "X-Dat9-Content-Layout": [
+          "extent"
+        ],
+        "X-Dat9-Extent-Ino": [
+          "published_fs_3c97e3fa896a4d90deeb99a120af497feb37614c23d6a7dbbf1bed46f04c281a"
+        ],
+        "X-Dat9-Extent-Length": [
+          "8"
+        ],
+        "X-Dat9-Resource-Id": [
+          "published_fs_3c97e3fa896a4d90deeb99a120af497feb37614c23d6a7dbbf1bed46f04c281a"
+        ],
+        "X-Dat9-Revision": [
+          "1"
+        ],
+        "X-Dat9-Storage-Type": [
+          "extent"
+        ],
+        "X-Drive9-Published-Fs-Id": [
+          "version-a"
+        ]
+      },
+      "body": "abcdefgh"
+    },
+    {
+      "requestRange": "bytes=0-7",
+      "requestHeaders": {
+        "X-Dat9-Extent-Read-Plan": "1"
+      },
+      "status": 206,
+      "headers": {
+        "Content-Type": [
+          "application/json"
+        ],
+        "Etag": [
+          "\"37a91431f5009ec18ae13a2a0c9c60d0afff10fbf7ac365c25777772cf3e6eb6-1-8\""
+        ],
+        "Last-Modified": [
+          "Sun, 20 Dec 2026 05:56:21 GMT"
+        ],
+        "X-Dat9-Content-Layout": [
+          "extent"
+        ],
+        "X-Dat9-Extent-Ino": [
+          "published_fs_3c97e3fa896a4d90deeb99a120af497feb37614c23d6a7dbbf1bed46f04c281a"
+        ],
+        "X-Dat9-Resource-Id": [
+          "published_fs_3c97e3fa896a4d90deeb99a120af497feb37614c23d6a7dbbf1bed46f04c281a"
+        ],
+        "X-Dat9-Revision": [
+          "1"
+        ],
+        "X-Dat9-Storage-Type": [
+          "extent"
+        ],
+        "X-Drive9-Published-Fs-Id": [
+          "version-a"
+        ]
+      },
+      "body": "{\"size\":8,\"blocks\":[{\"file_offset\":0,\"length\":8,\"block_key\":\"9c56cc51b374c3ba189210d5b6d4bf57790d351c96c47c02190ecf1e430635ab\",\"block_offset\":0,\"url\":\"https://objects.example.invalid/block\"}],\"url_expires_at\":\"2026-12-20T06:06:21Z\"}\n"
+    },
+    {
+      "requestRange": "bytes=2-5",
+      "requestHeaders": {
+        "X-Dat9-Extent-Read-Plan": "1"
+      },
+      "status": 206,
+      "headers": {
+        "Content-Type": [
+          "application/json"
+        ],
+        "Etag": [
+          "\"37a91431f5009ec18ae13a2a0c9c60d0afff10fbf7ac365c25777772cf3e6eb6-1-8\""
+        ],
+        "Last-Modified": [
+          "Sun, 20 Dec 2026 05:56:21 GMT"
+        ],
+        "X-Dat9-Content-Layout": [
+          "extent"
+        ],
+        "X-Dat9-Extent-Ino": [
+          "published_fs_3c97e3fa896a4d90deeb99a120af497feb37614c23d6a7dbbf1bed46f04c281a"
+        ],
+        "X-Dat9-Resource-Id": [
+          "published_fs_3c97e3fa896a4d90deeb99a120af497feb37614c23d6a7dbbf1bed46f04c281a"
+        ],
+        "X-Dat9-Revision": [
+          "1"
+        ],
+        "X-Dat9-Storage-Type": [
+          "extent"
+        ],
+        "X-Drive9-Published-Fs-Id": [
+          "version-a"
+        ]
+      },
+      "body": "{\"size\":8,\"blocks\":[{\"file_offset\":2,\"length\":4,\"block_key\":\"9c56cc51b374c3ba189210d5b6d4bf57790d351c96c47c02190ecf1e430635ab\",\"block_offset\":2,\"url\":\"https://objects.example.invalid/block\"}],\"url_expires_at\":\"2026-12-20T06:06:21Z\"}\n"
+    },
+    {
+      "requestRange": "bytes=8-",
+      "requestHeaders": {
+        "X-Dat9-Extent-Read-Plan": "1"
+      },
+      "status": 416,
+      "headers": {
+        "Content-Range": [
+          "bytes */8"
+        ],
+        "Content-Type": [
+          "application/json"
+        ],
+        "Etag": [
+          "\"37a91431f5009ec18ae13a2a0c9c60d0afff10fbf7ac365c25777772cf3e6eb6-1-8\""
+        ],
+        "Last-Modified": [
+          "Sun, 20 Dec 2026 05:56:21 GMT"
+        ],
+        "X-Dat9-Extent-Ino": [
+          "published_fs_3c97e3fa896a4d90deeb99a120af497feb37614c23d6a7dbbf1bed46f04c281a"
+        ],
+        "X-Dat9-Resource-Id": [
+          "published_fs_3c97e3fa896a4d90deeb99a120af497feb37614c23d6a7dbbf1bed46f04c281a"
+        ],
+        "X-Dat9-Revision": [
+          "1"
+        ],
+        "X-Drive9-Published-Fs-Id": [
+          "version-a"
+        ]
+      },
+      "body": "{\"code\":\"invalid_range\",\"error\":\"invalid range\"}\n"
+    }
+  ],
+  "objects": [
+    {
+      "status": 206,
+      "contentRange": "bytes 0-7/8",
+      "body": "abcdefgh"
+    },
+    {
+      "status": 206,
+      "contentRange": "bytes 2-5/8",
+      "body": "cdef"
+    }
+  ]
+}

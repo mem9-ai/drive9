@@ -33,10 +33,11 @@ func TestOpenPublishedReadRangeInlineSeed(t *testing.T) {
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				call := driveGets.Add(1)
 				w.Header().Set("X-Dat9-Resource-ID", "published_L1")
-				w.Header().Set("X-Drive9-Published-Layer-ID", testSmallDirLayer)
+				w.Header().Set("X-Drive9-Published-FS-ID", testSmallDirFSID)
+				w.Header().Set("X-Dat9-Revision", "1")
 				w.Header().Set("ETag", tc.validator)
 				if call == 1 {
-					if r.Header.Get(readContextHeader) != "" ||
+					if r.Header.Get(legacyReadContextHeader) != "" ||
 						r.Header.Get("Range") != fmt.Sprintf("bytes=0-%d", max(0, tc.length-1)) {
 						t.Errorf("initial request headers: %v", r.Header)
 					}
@@ -45,7 +46,7 @@ func TestOpenPublishedReadRangeInlineSeed(t *testing.T) {
 					_, _ = io.WriteString(w, tc.body)
 					return
 				}
-				if r.Header.Get(readContextHeader) != "" || r.Header.Get("If-Match") != tc.validator ||
+				if r.Header.Get(legacyReadContextHeader) != "" || r.Header.Get("If-Match") != tc.validator ||
 					r.Header.Get("Range") != "bytes=2-3" {
 					t.Errorf("pinned request headers: %v", r.Header)
 				}
@@ -54,8 +55,8 @@ func TestOpenPublishedReadRangeInlineSeed(t *testing.T) {
 				_, _ = io.WriteString(w, "cd")
 			}))
 			defer s.Close()
-			read, seed, err := publishedClientForTest(t, s.URL, "consumer", testSmallDirLayer).OpenPublishedReadRange(t.Context(), "/tool", "published_L1", tc.size, tc.length)
-			if tc.validator == "" || tc.status == http.StatusRequestedRangeNotSatisfiable && tc.size > 0 {
+			read, seed, err := publishedClientForTest(t, s.URL, "consumer", testSmallDirFSID).OpenPublishedReadRange(t.Context(), "/tool", "published_L1", tc.size, tc.length)
+			if tc.name == "wrong total" || tc.validator == "" || tc.status == http.StatusRequestedRangeNotSatisfiable && tc.size > 0 {
 				if err == nil || read != nil || driveGets.Load() != 1 {
 					t.Fatalf("invalid range opened: read=%v, err=%v, gets=%d", read, err, driveGets.Load())
 				}
@@ -79,7 +80,7 @@ func TestPublishedReadRangeSeedsBoundedExtentPage(t *testing.T) {
 	var driveGets atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		call := driveGets.Add(1)
-		token, tag := r.Header.Get(readContextHeader), r.Header.Get("If-Match")
+		token, tag := r.Header.Get(legacyReadContextHeader), r.Header.Get("If-Match")
 		start := int64(0)
 		wantRange := "bytes=0-3"
 		if call > 1 {
@@ -93,7 +94,9 @@ func TestPublishedReadRangeSeedsBoundedExtentPage(t *testing.T) {
 		w.Header().Set("X-Dat9-Resource-ID", "published_L1")
 		w.Header().Set("X-Dat9-Content-Layout", string(ContentLayoutExtent))
 		w.Header().Set("ETag", `"L1"`)
-		w.Header().Set("X-Drive9-Published-Layer-ID", testSmallDirLayer)
+		w.Header().Set("X-Dat9-Revision", "1")
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Drive9-Published-FS-ID", testSmallDirFSID)
 		w.WriteHeader(http.StatusPartialContent)
 		switch call {
 		case 3:
@@ -108,7 +111,7 @@ func TestPublishedReadRangeSeedsBoundedExtentPage(t *testing.T) {
 	}))
 	defer s.Close()
 
-	read, seed, err := publishedClientForTest(t, s.URL, "consumer", testSmallDirLayer).OpenPublishedReadRange(t.Context(), "/tool", "published_L1", 8, 4)
+	read, seed, err := publishedClientForTest(t, s.URL, "consumer", testSmallDirFSID).OpenPublishedReadRange(t.Context(), "/tool", "published_L1", 8, 4)
 	if err != nil || read == nil || !read.IsExtent() || seed.Plan == nil || seed.Plan.URLExpiresAt != expiry {
 		t.Fatalf("open extent seed=%+v, err=%v", seed, err)
 	}
@@ -129,7 +132,7 @@ func TestPublishedReadRedirectUsesOnlyObjectRange(t *testing.T) {
 	var driveGets, objectGets atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/object" {
-			if r.Header.Get("Authorization") != "" || r.Header.Get(readContextHeader) != "" ||
+			if r.Header.Get("Authorization") != "" || r.Header.Get(legacyReadContextHeader) != "" ||
 				r.Header.Get("If-Match") != "" || r.Header.Get("Range") != "bytes=2-3" {
 				t.Errorf("object request headers: %v", r.Header)
 			}
@@ -144,15 +147,16 @@ func TestPublishedReadRedirectUsesOnlyObjectRange(t *testing.T) {
 		}
 		driveGets.Add(1)
 		w.Header().Set("X-Dat9-Resource-ID", "published_L1")
-		w.Header().Set("X-Drive9-Published-Layer-ID", testSmallDirLayer)
+		w.Header().Set("X-Drive9-Published-FS-ID", testSmallDirFSID)
 		w.Header().Set("ETag", `"L1"`)
+		w.Header().Set("X-Dat9-Revision", "1")
 		w.Header().Set("X-FS-URL-Expires-At", expiry)
 		w.Header().Set("Location", "http://"+r.Host+"/object")
 		w.WriteHeader(http.StatusFound)
 	}))
 	defer s.Close()
 
-	read, seed, err := publishedClientForTest(t, s.URL, "consumer", testSmallDirLayer).OpenPublishedReadRange(t.Context(), "/tool", "published_L1", 4, 1)
+	read, seed, err := publishedClientForTest(t, s.URL, "consumer", testSmallDirFSID).OpenPublishedReadRange(t.Context(), "/tool", "published_L1", 4, 1)
 	if err != nil || seed.Redirect == nil || seed.Redirect.URLExpiresAt != expiry || objectGets.Load() != 0 {
 		t.Fatalf("redirect seed = %+v, %v; object GETs=%d", seed.Redirect, err, objectGets.Load())
 	}
@@ -172,21 +176,22 @@ func TestPublishedReadRedirectUsesOnlyObjectRange(t *testing.T) {
 	}
 }
 
-func TestOpenPublishedReadRangeEmptyRequiresSelectedLayer(t *testing.T) {
-	for _, layer := range []string{"", "layer_01arz3ndektsv4rrffq69g5faw"} {
+func TestOpenPublishedReadRangeEmptyRequiresSelectedFS(t *testing.T) {
+	for _, fsID := range []string{"", "tnt_01arz3ndektsv4rrffq69g5faw"} {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Dat9-Resource-ID", "published_L1")
+			w.Header().Set("X-Dat9-Revision", "1")
 			w.Header().Set("ETag", `"v1"`)
 			w.Header().Set("Content-Range", "bytes */0")
-			if layer != "" {
-				w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+			if fsID != "" {
+				w.Header().Set("X-Drive9-Published-FS-ID", fsID)
 			}
 			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 		}))
 		t.Cleanup(s.Close)
-		read, _, err := publishedClientForTest(t, s.URL, "consumer", testSmallDirLayer).OpenPublishedReadRange(t.Context(), "/empty", "published_L1", 0, 0)
+		read, _, err := publishedClientForTest(t, s.URL, "consumer", testSmallDirFSID).OpenPublishedReadRange(t.Context(), "/empty", "published_L1", 0, 0)
 		if read != nil || !errors.Is(err, ErrInvalidViewRequest) {
-			t.Fatalf("layer=%q read=%v err=%v", layer, read, err)
+			t.Fatalf("fsID=%q read=%v err=%v", fsID, read, err)
 		}
 	}
 }

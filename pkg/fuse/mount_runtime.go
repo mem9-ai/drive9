@@ -111,6 +111,14 @@ func buildMountMemoryBudget(cfg MountConfig) (*membudget.Budget, error) {
 	}
 	return nil, nil
 }
+
+// mountRuntimeReadOnly is the effective read-only state used to assemble a
+// mount runtime. A permanent published observation must disable the staging
+// and writeback planes even when the caller did not pass --read-only.
+func mountRuntimeReadOnly(cfg *MountConfig) bool {
+	return cfg.ReadOnly || cfg.writeState != nil && cfg.writeState.permanentlyBlocked()
+}
+
 func buildViewRuntime(
 	cfg MountConfig,
 	cl *client.Client,
@@ -134,6 +142,12 @@ func buildViewRuntime(
 	}
 	localCfg := cfg
 	localCfg.RemoteRoot = remoteRoot
+	if mountRuntimeReadOnly(&localCfg) {
+		// A fresh mount of a published tenant has no writable local plane to
+		// recover. Leave the old staging files in place, but never build a
+		// writeback extension that could serve those uncommitted bytes.
+		localCfg.ReadOnly = true
+	}
 	applyExtentCapabilityGate(&localCfg, cl, wantExt)
 	built := map[string]fs.Handler{}
 
@@ -388,12 +402,18 @@ func buildViewRuntime(
 	}
 
 	var wb *writeback.Writeback
+	var f *FS
 	if wantExt["writeback"] && !localCfg.ReadOnly {
 		flushDebounce := localCfg.FlushDebounce
 		if localCfg.Profile == "interactive" {
 			flushDebounce = 0
 		}
 		wb, err = writeback.New(writeback.Options{
+			OnReadOnly: func(err error) {
+				if f != nil {
+					f.noteWriteError(err)
+				}
+			},
 			Policy:                  policy,
 			SyncMode:                syncMode,
 			WriteCacheDir:           writeCacheDir,
@@ -473,12 +493,11 @@ func buildViewRuntime(
 	localDirAttrs := viewLocalRoot == "" && binding.LayerID == ""
 	fuseOpts := newGoFuseMountOptions(localCfg)
 	defaultPermissions := slices.Contains(fuseOpts.Options, "default_permissions")
-	var chainHandlers, toolHandlers []fs.Handler
-	var f *FS
+	var chainHandlers, bindingHandlers []fs.Handler
 	if binding.LayerID != "" {
-		// Only a main view owns the tool map. An empty one permits a
+		// Only a main view owns the binding map. An empty one permits a
 		// whole-view switch and remains available when returning to main.
-		localCfg.publishedTools = nil
+		localCfg.fsBindings = nil
 	}
 	for i := len(extOrder) - 1; i >= 0; i-- {
 		name := extOrder[i]
@@ -486,14 +505,14 @@ func buildViewRuntime(
 		if h == nil {
 			continue
 		}
-		if localCfg.publishedTools != nil {
+		if localCfg.fsBindings != nil {
 			switch name {
 			case "core":
 				chainHandlers = append(chainHandlers, fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
-					return f.routePublishedTool(ctx, op, next)
+					return f.routePublishedBinding(ctx, op, next)
 				}))
 			case "cache", "renameguard", "localize", "git", "specials", "xattr":
-				toolHandlers = append(toolHandlers, h)
+				bindingHandlers = append(bindingHandlers, h)
 			}
 		}
 		chainHandlers = append(chainHandlers, h)
@@ -521,10 +540,10 @@ func buildViewRuntime(
 	if err != nil {
 		return nil, fmt.Errorf("fuse: assemble facade: %w", err)
 	}
-	if localCfg.publishedTools != nil {
+	if localCfg.fsBindings != nil {
 		// Share the overlay instances. Only the workspace chain owns their lifecycle.
-		f.toolChain, err = fs.NewChain(append(toolHandlers, fs.HandlerFunc(func(ctx context.Context, op *fs.Op, _ fs.Next) (fs.Result, error) {
-			return f.routePublishedTool(ctx, op, f.chain.Dispatch)
+		f.bindingChain, err = fs.NewChain(append(bindingHandlers, fs.HandlerFunc(func(ctx context.Context, op *fs.Op, _ fs.Next) (fs.Result, error) {
+			return f.routePublishedBinding(ctx, op, f.chain.Dispatch)
 		}))...)
 		if err != nil {
 			return nil, err
@@ -539,13 +558,20 @@ func buildViewRuntime(
 		}
 	}
 	f.mountPt, f.rootTag, f.srvTag = localCfg.MountPoint, remoteRoot, localCfg.Server
+	writeState := cfg.writeState
+	if writeState == nil {
+		writeState = newMountWriteState(localCfg.ReadOnly)
+	}
+	f.attachWriteState(writeState)
+	f.statusClient = cl
 	if binding.LayerID == "" {
 		f.publishedOverlayRoutes = viewLocalRoot != "" || wantExt["specials"] || gitExt != nil
-		f.tools = localCfg.publishedTools
-		if f.tools != nil {
+		f.bindings = localCfg.fsBindings
+		f.interruptiblePublished = localCfg.LegacyInterruptibleMutations && !localCfg.GVisorCompat
+		if f.bindings != nil {
 			f.publishedOpens = &publishedOpenCache{now: time.Now}
 		}
-		if f.tools != nil && readCache != nil && coreExt != nil {
+		if f.bindings != nil && readCache != nil && coreExt != nil {
 			f.publishedBatch = &publishedSmallBatch{
 				cache: readCache, overlay: f.publishedOverlayRoutes,
 				slots: make(chan struct{}, max(1, min(localCfg.ReadConcurrency, 4))),

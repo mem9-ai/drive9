@@ -68,16 +68,25 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 		}
 	}
 
+	if !s.switchReady(ctx) {
+		return s.recoveringResp(dec, syscall.EBUSY)
+	}
 	targetLease, errResp := s.reverifyPendingTargetLeaseLocked(ctx, snap, dec)
 	if errResp != nil {
 		return *errResp
 	}
 
 	if s.current != nil && !s.outgoingStopped {
+		if !s.switchReady(ctx) {
+			return s.recoveringResp(dec, syscall.EBUSY)
+		}
 		if err := s.current.stop(ctx); err != nil {
 			return s.recoveringResp(dec, err)
 		}
 		s.outgoingStopped = true
+	}
+	if !s.switchReady(ctx) {
+		return s.recoveringResp(dec, syscall.EBUSY)
 	}
 	if s.pendingTarget == nil {
 		rt, berr := s.buildRuntime(ctx, dec.Target, targetLease)
@@ -96,6 +105,9 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 
 	if err := s.fence(ctx); err != nil {
 		return s.recoveringResp(dec, err)
+	}
+	if !s.cfg.ReadOnly && s.cfg.writeState.writesBlocked() {
+		return s.recoveringResp(dec, syscall.EBUSY)
 	}
 	if !s.pendingInstalled {
 		curGen := s.adapter.currentTarget().generation
@@ -118,6 +130,9 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 	err := pause.resumeAtIdle(ctx, func() error {
 		if s.adapter.unmounted.Load() {
 			return errViewUnmounted
+		}
+		if !s.cfg.ReadOnly && s.cfg.writeState.writesBlocked() {
+			return syscall.EBUSY
 		}
 		var cerr error
 		completed, cerr = s.journal.Complete(dec.OperationID)
@@ -282,6 +297,9 @@ func (s *mountViewSwitch) recoveringResp(dec mountstate.SwitchReceipt, cause err
 }
 
 func isRevokedTargetError(err error) bool {
+	if isFSReadOnlyError(err) {
+		return false
+	}
 	if client.IsNotFound(err) || errors.Is(err, client.ErrConflict) || client.IsForbidden(err) {
 		return true
 	}

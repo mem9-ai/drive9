@@ -1,0 +1,79 @@
+{
+  "test": "TestPublishedSingleRedirect",
+  "method": "GET",
+  "path": "/v1/published-fs/version-a/v1/fs/fixture",
+  "note": "Gateway handler with injected owner scope and real Shared placement. Signed Location replaced, redirect HTML omitted. Replay before recorded expiry or rebase fixture clock.",
+  "responses": [
+    {
+      "requestRange": "bytes=2-5",
+      "status": 302,
+      "headers": {
+        "Accept-Ranges": [
+          "bytes"
+        ],
+        "Content-Type": [
+          "text/html; charset=utf-8"
+        ],
+        "Etag": [
+          "\"2db86ed0cd95482bb67ccb1648c0417956ede96d8447e7cdc77dc97b2bfe2043-1-8\""
+        ],
+        "Last-Modified": [
+          "Sun, 20 Dec 2026 05:53:52 GMT"
+        ],
+        "Location": [
+          "https://objects.example.invalid/single"
+        ],
+        "X-Dat9-Resource-Id": [
+          "published_fs_90ea2da910c09673db30c93cc7205dd5b485955a48c09eb480312507759c3f58"
+        ],
+        "X-Dat9-Revision": [
+          "1"
+        ],
+        "X-Drive9-Published-Fs-Id": [
+          "version-a"
+        ],
+        "X-Fs-Url-Expires-At": [
+          "2026-12-20T06:03:52Z"
+        ]
+      }
+    },
+    {
+      "requestRange": "bytes=8-",
+      "ifMatch": "\"2db86ed0cd95482bb67ccb1648c0417956ede96d8447e7cdc77dc97b2bfe2043-1-8\"",
+      "status": 416,
+      "headers": {
+        "Accept-Ranges": [
+          "bytes"
+        ],
+        "Content-Range": [
+          "bytes */8"
+        ],
+        "Content-Type": [
+          "application/json"
+        ],
+        "Etag": [
+          "\"2db86ed0cd95482bb67ccb1648c0417956ede96d8447e7cdc77dc97b2bfe2043-1-8\""
+        ],
+        "Last-Modified": [
+          "Sun, 20 Dec 2026 05:53:52 GMT"
+        ],
+        "X-Dat9-Resource-Id": [
+          "published_fs_90ea2da910c09673db30c93cc7205dd5b485955a48c09eb480312507759c3f58"
+        ],
+        "X-Dat9-Revision": [
+          "1"
+        ],
+        "X-Drive9-Published-Fs-Id": [
+          "version-a"
+        ]
+      },
+      "body": "{\"error\":\"invalid range\"}\n"
+    }
+  ],
+  "object": {
+    "requestRange": "bytes=2-5",
+    "status": 206,
+    "contentRange": "bytes 2-5/8",
+    "body": "cdef"
+  }
+}

@@ -34,6 +34,62 @@ func TestExecRequestDoesNotExposeBackendProfileControls(t *testing.T) {
 	}
 }
 
+func TestExecDepsWorkspaceJSON(t *testing.T) {
+	for _, tc := range []struct{ id, want string }{
+		{"", `{"root":"/repo"}`},
+		{"tenant-A", `{"root":"/repo","deps_fs_id":"tenant-A"}`},
+	} {
+		raw, err := json.Marshal(RuntimeWorkspace{Root: "/repo", DepsFSID: tc.id})
+		if err != nil || string(raw) != tc.want {
+			t.Errorf("workspace=%s err=%v want=%s", raw, err, tc.want)
+		}
+	}
+	raw, err := json.Marshal(ExecRequest{Argv: []string{"tmux", "-V"}, Sandbox: "agentcore", Workspace: RuntimeWorkspace{Root: "/", DepsFSID: "tenant-A"}})
+	if err != nil || string(raw) != `{"argv":["tmux","-V"],"workspace":{"root":"/","deps_fs_id":"tenant-A"},"sandbox":"agentcore"}` {
+		t.Fatalf("request=%s err=%v", raw, err)
+	}
+}
+
+func TestExecRejectsDepsWithLayerAndInvalidID(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "must not be called", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	c := New(server.URL, "secret")
+	for _, workspace := range []RuntimeWorkspace{
+		{DepsFSID: "tenant-A", LayerID: "layer_01j00000000000000000000001"},
+		{DepsFSID: " tenant-A"},
+		{DepsFSID: "tenant/A"},
+	} {
+		_, err := c.Exec(context.Background(), ExecRequest{Argv: []string{"true"}, Workspace: workspace}, ExecOptions{})
+		var start *RuntimeStartError
+		if !errors.As(err, &start) || start.Code != "invalid_request" {
+			t.Errorf("workspace=%+v err=%v", workspace, err)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("invalid deps made %d HTTP requests", calls.Load())
+	}
+}
+
+func TestExecStartErrorPreservesManifestLine(t *testing.T) {
+	const message = `MANIFEST line 3: source not found "bin/tmux"`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+	}))
+	defer server.Close()
+	_, err := New(server.URL, "secret").Exec(context.Background(), ExecRequest{
+		Argv: []string{"tmux", "-V"}, Sandbox: "agentcore", Workspace: RuntimeWorkspace{Root: "/", DepsFSID: "tenant-A"},
+	}, ExecOptions{})
+	var start *RuntimeStartError
+	if !errors.As(err, &start) || start.Message != message || !strings.Contains(err.Error(), "line 3") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
 func TestExecStreamsAndReturnsNonzeroExit(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/runtime/exec" || r.Header.Get("Authorization") != "Bearer secret" {
@@ -373,6 +429,64 @@ func TestExecStartErrorAfterStartIsUnknown(t *testing.T) {
 		if !IsRuntimeOutcomeUnknown(err) || errors.As(err, &start) {
 			t.Fatalf("%s after start = %T %v", code, err, err)
 		}
+	}
+}
+
+func TestExecDependencyAdmission(t *testing.T) {
+	const unavailable = `{"code":"PUBLISHED_FS_UNAVAILABLE","error":"published filesystem unavailable"}`
+	const missing = `{"code":"PUBLISHED_FS_NOT_FOUND","error":"gone"}`
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		deps   string
+		want   string
+	}{
+		{"trusted", 503, unavailable, "A", "PUBLISHED_FS_UNAVAILABLE"},
+		{"different reason", 503, strings.Replace(unavailable, "published filesystem unavailable", "pool unavailable", 1), "A", "PUBLISHED_FS_UNAVAILABLE"},
+		{"missing version", 404, missing, "A", "PUBLISHED_FS_NOT_FOUND"},
+		{"missing endpoint", 404, "", "A", "disabled"},
+		{"no deps", 503, unavailable, "", "unknown"},
+		{"gateway", 503, `{"code":"upstream_error","error":"service unavailable"}`, "A", "unknown"},
+		{"wrong status", 502, unavailable, "A", "unknown"},
+		{"wrong case", 503, `{"Code":"PUBLISHED_FS_UNAVAILABLE","Error":"no"}`, "A", "unknown"},
+		{"invalid UTF-8", 503, strings.Replace(unavailable, "published", "\xff", 1), "A", "unknown"},
+		{"empty reason", 503, `{"code":"PUBLISHED_FS_UNAVAILABLE","error":""}`, "A", "unknown"},
+		{"missing reason", 503, `{"code":"PUBLISHED_FS_UNAVAILABLE"}`, "A", "unknown"},
+		{"oversized", 503, unavailable + strings.Repeat(" ", maxRuntimeFrameBytes), "A", "unknown"},
+		{"truncated", 503, unavailable[:len(unavailable)-1], "A", "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer s.Close()
+			_, err := New(s.URL, "consumer").Exec(t.Context(), ExecRequest{
+				Argv: []string{"true"}, Workspace: RuntimeWorkspace{DepsFSID: tc.deps},
+			}, ExecOptions{})
+			if calls.Load() != 1 {
+				t.Fatalf("submissions = %d", calls.Load())
+			}
+			switch tc.want {
+			case "unknown":
+				if !IsRuntimeOutcomeUnknown(err) {
+					t.Fatalf("expected unknown outcome, got %T %v", err, err)
+				}
+			case "disabled":
+				if !errors.Is(err, ErrRuntimeNotEnabled) {
+					t.Fatalf("expected disabled runtime, got %v", err)
+				}
+			default:
+				var start *RuntimeStartError
+				if !errors.As(err, &start) || start.Code != tc.want || start.Message == "" || !strings.Contains(tc.body, start.Message) {
+					t.Fatalf("expected %s with original reason, got %T %v", tc.want, err, err)
+				}
+			}
+		})
 	}
 }
 

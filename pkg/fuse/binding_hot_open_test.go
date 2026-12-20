@@ -19,7 +19,6 @@ import (
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/fs"
-	"github.com/mem9-ai/drive9/pkg/mountcontrol"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
 
@@ -44,22 +43,26 @@ func TestPublishedHotOpenAcrossBindingRefresh(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		if r.Method == http.MethodGet && r.URL.RequestURI() == "/v1/tokens?limit=1" {
+			_, _ = w.Write([]byte(`{"tokens":[]}`))
+			return
+		}
 		if r.Header.Get(contextKey) != "" {
 			t.Error("unexpected binding token")
 		}
-		layer, rel, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/published-layers/"), "/v1/fs")
+		fsID, rel, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/published-fs/"), "/v1/fs")
 		if !ok {
 			t.Errorf("unexpected workspace lookup %s", r.URL.Path)
 			http.NotFound(w, r)
 			return
 		}
 		v := 1
-		if layer == secondToolLayer {
+		if fsID == secondFSID {
 			v = 2
-		} else if layer != fixtureLayer {
-			t.Errorf("wrong layer %s", layer)
+		} else if fsID != fixtureFSID {
+			t.Errorf("wrong FS ID %s", fsID)
 		}
-		w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+		w.Header().Set("X-Drive9-Published-FS-ID", fsID)
 		switch {
 		case r.Method == http.MethodHead && rel == "/":
 			if v == 0 {
@@ -124,6 +127,7 @@ func TestPublishedHotOpenAcrossBindingRefresh(t *testing.T) {
 	callbacks := &viewRequestFS{inner: f}
 	notifier := &viewCacheProbe{}
 	switcher, _, _, _ := viewSwitchFixture(t)
+	switcher.cfg.Server, switcher.cfg.APIKey = server.URL, apiKey
 	switcher.current.fs, switcher.adapter, switcher.baseClient, switcher.notifier = f, callbacks, cl, notifier
 
 	lookup := func(parent uint64, name string) gofuse.EntryOut {
@@ -210,7 +214,7 @@ func TestPublishedHotOpenAcrossBindingRefresh(t *testing.T) {
 		t.Fatalf("warm daemon LOOKUP, GETATTR and OPEN made %d HTTP requests, want zero", got)
 	}
 	oldFD := open(oldIno)
-	if _, err := switcher.toolMounts(t.Context(), &mountcontrol.ToolMountUpdate{Path: "/go", LayerID: secondToolLayer, ExpectedLayerID: fixtureLayer}); err != nil {
+	if _, err := replaceFSBindingForTest(switcher, t.Context(), "/go", fixtureFSID, secondFSID); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(notifier.calls, viewCacheEntry{parent: oldIno}) || !slices.Contains(notifier.calls, viewCacheEntry{parent: oldParent, name: "tool"}) {
@@ -271,7 +275,7 @@ func TestPublishedCredentialScope(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = rt.stop(context.Background()) })
-			if rt.fs.tools != nil || rt.fs.publishedBatch != nil {
+			if rt.fs.bindings != nil || rt.fs.publishedBatch != nil {
 				t.Error("ordinary mount enabled published routing")
 			}
 			// A delegated capability is known restricted without consulting the

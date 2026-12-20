@@ -19,7 +19,7 @@ func (c *Client) validateViewDescription(description string) error {
 }
 
 func (c *Client) rewriteRequestForView(req *http.Request) (*http.Request, error) {
-	if c == nil || c.view.LayerID == "" && c.publishedLayer == "" {
+	if c == nil || c.view.LayerID == "" && c.publishedFSID == "" {
 		return req, nil
 	}
 	if req == nil || req.URL == nil || c.baseOrigin == nil {
@@ -33,7 +33,7 @@ func (c *Client) rewriteRequestForView(req *http.Request) (*http.Request, error)
 		return nil, fmt.Errorf("%w: request path outside base prefix", ErrInvalidViewRequest)
 	}
 
-	if c.publishedLayer != "" {
+	if c.publishedFSID != "" {
 		isFile := innerEscaped == "/v1/fs" || strings.HasPrefix(innerEscaped, "/v1/fs/")
 		isBatch := innerEscaped == "/v1/fs:batch-stat" || innerEscaped == "/v1/fs:batch-read-small"
 		fileRead := isFile && (req.Method == http.MethodGet || req.Method == http.MethodHead)
@@ -42,7 +42,7 @@ func (c *Client) rewriteRequestForView(req *http.Request) (*http.Request, error)
 			return nil, viewprotocol.ErrUnsupportedInLayerView
 		}
 		out := req.Clone(req.Context())
-		prefix := "/v1/published-layers/" + c.publishedLayer
+		prefix := "/v1/published-fs/" + c.publishedFSID
 		out.URL.RawPath = basePrefix + prefix + innerEscaped
 		out.URL.Path, _ = url.PathUnescape(out.URL.RawPath)
 		out.Header.Del(viewprotocol.FenceHeader)
@@ -95,7 +95,7 @@ func (c *Client) rewriteRequestForView(req *http.Request) (*http.Request, error)
 }
 
 func (c *Client) doObjectLocation(ctx context.Context, sourceURL *url.URL, rawLocation string, hdr http.Header) (*http.Response, error) {
-	if c.view.LayerID != "" || c.publishedLayer != "" {
+	if c.view.LayerID != "" || c.publishedFSID != "" {
 		if c.viewDownload == nil {
 			return nil, viewprotocol.ErrInvalidViewRedirect
 		}
@@ -112,7 +112,7 @@ func (c *Client) doObjectLocation(ctx context.Context, sourceURL *url.URL, rawLo
 }
 
 func (c *Client) resolveObjectRedirectLocation(sourceURL *url.URL, rawLocation string) (string, error) {
-	if c.view.LayerID != "" || c.publishedLayer != "" {
+	if c.view.LayerID != "" || c.publishedFSID != "" {
 		if c.viewDownload == nil {
 			return "", viewprotocol.ErrInvalidViewRedirect
 		}
@@ -126,7 +126,7 @@ func (c *Client) resolveObjectRedirectLocation(sourceURL *url.URL, rawLocation s
 }
 
 func (c *Client) doObjectTargetURL(ctx context.Context, rawObjectURL string, hdr http.Header) (*http.Response, error) {
-	if c.view.LayerID != "" || c.publishedLayer != "" {
+	if c.view.LayerID != "" || c.publishedFSID != "" {
 		if c.viewDownload == nil || c.baseOrigin == nil {
 			return nil, viewprotocol.ErrInvalidViewRedirect
 		}

@@ -7,30 +7,30 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 )
 
 // InodeEntry holds metadata for a single inode in the FUSE filesystem.
 type InodeEntry struct {
-	Ino        uint64
-	Path       string
-	Paths      map[string]struct{}
-	ResourceID string // directory identities are recorded but excluded from byID
-	Nlink      uint32
-	IsDir      bool
-	Nlookup    int64 // kernel lookup reference count
-	Size       int64
-	Atime      time.Time
-	Mtime      time.Time
-	Ctime      time.Time
-	Uid        uint32
-	Gid        uint32
-	HasUID     bool
-	HasGID     bool
-	Mode       uint32 // permission bits
-	HasMode    bool   // true when mode is explicitly known (including 0)
+	Ino           uint64
+	Path          string
+	Paths         map[string]struct{}
+	ResourceID    string // directory identities are recorded but excluded from byID
+	PublishedFSID string // immutable published version; empty for ordinary Main views
+	Nlink         uint32
+	IsDir         bool
+	Nlookup       int64 // kernel lookup reference count
+	Size          int64
+	Atime         time.Time
+	Mtime         time.Time
+	Ctime         time.Time
+	Uid           uint32
+	Gid           uint32
+	HasUID        bool
+	HasGID        bool
+	Mode          uint32 // permission bits
+	HasMode       bool   // true when mode is explicitly known (including 0)
 	// PermissionSeq is odd while a guarded SETATTR is unsettled.
 	PermissionSeq uint64
 	// Ordinary writes may still be active when LINK adds a protected alias.
@@ -232,6 +232,17 @@ func (m *InodeToPath) LookupWithIdentity(path, resourceID string, nlink uint32, 
 	return ino
 }
 
+func (m *InodeToPath) SetPublishedFSID(ino uint64, fsID string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if entry := m.byInode[ino]; entry != nil {
+		entry.PublishedFSID = fsID
+	}
+}
+
 // EnsureInode returns the inode for the given path, allocating one if it does
 // not exist. Unlike Lookup, it does NOT increment the Nlookup counter. Use
 // this for readdir entries where the kernel does not track a lookup reference.
@@ -372,6 +383,7 @@ func (m *InodeToPath) ensureInodeFromListingLocked(path string, a *fs.Attr, snap
 			applySize = entry.Size
 		}
 		m.updateEntryLocked(entry, path, a.ResourceID, a.Nlink, isDir, applySize, a.Mtime)
+		entry.PublishedFSID = a.PublishedFSID
 		if !isDir && (newerVerifiedRev || !sameObj) && (!localMutatedAfterSnap || applySize >= entry.Size) {
 			// updateEntryLocked refuses to shrink extent-backed inodes against
 			// lagging size=0 rows, so explicitly apply accepted newer-revision
@@ -394,18 +406,19 @@ func (m *InodeToPath) ensureInodeFromListingLocked(path string, a *fs.Attr, snap
 	ino = m.nextIno
 	m.nextIno++
 	entry = &InodeEntry{
-		Ino:          ino,
-		Path:         path,
-		Paths:        map[string]struct{}{path: {}},
-		ResourceID:   a.ResourceID,
-		ProjectedDir: a.IsProjectedDirectory(),
-		Nlink:        a.Nlink,
-		IsDir:        isDir,
-		Nlookup:      0,
-		Size:         a.Size,
-		Mtime:        a.Mtime,
-		Revision:     a.Rev,
-		ExtentIno:    a.ExtentIno,
+		Ino:           ino,
+		Path:          path,
+		Paths:         map[string]struct{}{path: {}},
+		ResourceID:    a.ResourceID,
+		PublishedFSID: a.PublishedFSID,
+		ProjectedDir:  a.IsProjectedDirectory(),
+		Nlink:         a.Nlink,
+		IsDir:         isDir,
+		Nlookup:       0,
+		Size:          a.Size,
+		Mtime:         a.Mtime,
+		Revision:      a.Rev,
+		ExtentIno:     a.ExtentIno,
 	}
 	if entry.Nlink == 0 && !entry.IsDir {
 		entry.Nlink = 1
@@ -446,7 +459,7 @@ func (m *InodeToPath) ApplyObservedOpenStat(ino uint64, a *fs.Attr, beforeSeq ui
 	defer m.mu.Unlock()
 
 	entry, ok := m.byInode[ino]
-	if !ok || entry.OverlayRetired || entry.Detached || publishedIdentityChanged(entry.ResourceID, a.ResourceID) {
+	if !ok || entry.OverlayRetired || entry.Detached || publishedIdentityChanged(entry.ResourceID, entry.PublishedFSID, a.ResourceID, a.PublishedFSID) {
 		return mode, uid, gid
 	}
 	isDir := a.IsDir()
@@ -508,7 +521,7 @@ func (m *InodeToPath) ApplyObservedAttr(ino uint64, a *fs.Attr) {
 	defer m.mu.Unlock()
 
 	entry, ok := m.byInode[ino]
-	if !ok || entry.OverlayRetired || entry.Detached || publishedIdentityChanged(entry.ResourceID, a.ResourceID) {
+	if !ok || entry.OverlayRetired || entry.Detached || publishedIdentityChanged(entry.ResourceID, entry.PublishedFSID, a.ResourceID, a.PublishedFSID) {
 		return
 	}
 	applyMissingOwnerLocked(entry, a)
@@ -576,7 +589,7 @@ func (m *InodeToPath) emitListingInode(path string, row *fs.Entry, snapshotSeq u
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if live := m.byInode[m.byPath[path]]; live != nil && client.IsPublishedResourceID(live.ResourceID) {
+	if live := m.byInode[m.byPath[path]]; live != nil && fs.HasPublishedFSIdentity(live.ResourceID, live.PublishedFSID) {
 		return 0, emit(0)
 	}
 	ino := row.Ino
@@ -1600,7 +1613,7 @@ func (m *InodeToPath) retirePublishedForOverlay(path string, ino uint64, resourc
 func (m *InodeToPath) retirePublishedForOverlayLocked(path string, ino uint64, resourceID string) []retiredOverlayAlias {
 	entry := m.byInode[ino]
 	if ino == 1 || m.byPath[path] != ino || entry == nil || entry.OverlayRetired ||
-		entry.ResourceID != resourceID || !client.IsPublishedResourceID(resourceID) {
+		entry.ResourceID != resourceID || !fs.HasPublishedFSIdentity(resourceID, entry.PublishedFSID) {
 		return nil
 	}
 
@@ -1629,7 +1642,7 @@ func (m *InodeToPath) retirePublishedForOverlayLocked(path string, ino uint64, r
 		childIno := m.byPath[child.path]
 		if descendant := m.byInode[childIno]; descendant != nil {
 			// Hardlink aliases outside the retired subtree still own their name.
-			if len(descendant.Paths) == 1 && client.IsPublishedResourceID(descendant.ResourceID) {
+			if len(descendant.Paths) == 1 && fs.HasPublishedFSIdentity(descendant.ResourceID, descendant.PublishedFSID) {
 				descendant.OverlayRetired = true
 				if m.byID[descendant.ResourceID] == childIno {
 					delete(m.byID, descendant.ResourceID)
@@ -1788,7 +1801,7 @@ func (m *InodeToPath) reusableInoAtLocked(path, resourceID string, isDir bool) u
 		delete(m.byPath, path)
 		return 0
 	}
-	if ino != 1 && (entry.IsDir != isDir || publishedIdentityChanged(entry.ResourceID, resourceID)) {
+	if ino != 1 && (entry.IsDir != isDir || publishedIdentityChanged(entry.ResourceID, entry.PublishedFSID, resourceID, "")) {
 		m.detachPathLocked(entry, path)
 		return 0
 	}

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mem9-ai/drive9/pkg/publishedfs"
 	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
 
@@ -76,18 +77,28 @@ func (c *Client) WithView(vb ViewBinding) (*Client, error) {
 	return cp, nil
 }
 
-// WithPublishedLayer returns a read-only client for paths relative to a frozen
-// published root. Requests use this client's consumer credentials.
-func (c *Client) WithPublishedLayer(layerID string) (*Client, error) {
-	if err := viewprotocol.ValidateLayerID(layerID); err != nil {
+// WithPublishedFS returns a read-only client for paths relative to a published
+// Drive root. Requests use this client's consumer credentials and the D4
+// /v1/published-fs/{fs_id}/v1/fs data plane.
+func (c *Client) WithPublishedFS(fsID string) (*Client, error) {
+	if c == nil {
+		return nil, fmt.Errorf("%w: nil client", ErrInvalidViewRequest)
+	}
+	if err := publishedfs.ValidateID(fsID); err != nil {
 		return nil, err
 	}
-	cp, err := c.WithView(ViewBinding{LayerID: layerID})
+	origin, err := parseCanonicalBaseOrigin(c.baseURL)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrInvalidViewRequest, err)
 	}
-	cp.view = ViewBinding{}
-	cp.publishedLayer = layerID
+	var plainTransport *http.Transport
+	if c.httpClient != nil {
+		plainTransport, _ = c.httpClient.Transport.(*http.Transport)
+	}
+	cp := c.cloneShallow()
+	cp.publishedFSID = fsID
+	cp.baseOrigin = origin
+	cp.viewDownload = viewprotocol.NewViewDownloadHTTPClientWithOrigin(c.httpClient, origin, plainTransport)
 	return cp, nil
 }
 

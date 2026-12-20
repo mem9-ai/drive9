@@ -42,8 +42,8 @@ type MountConfig struct {
 	Server              string
 	APIKey              string
 	Token               string
-	PublishedTools      map[string]string
-	publishedTools      *atomic.Pointer[toolMounts]
+	fsBindings          *atomic.Pointer[publishedBindings]
+	writeState          *mountWriteState
 	MountPoint          string
 	RemoteRoot          string
 	RemoteRootDefaulted bool
@@ -346,8 +346,6 @@ func (p WritePolicy) String() string {
 // build-up ordering. Mount converts it to the internal MountConfig — the
 // wire-level semantics are unchanged.
 type MountOptions struct {
-	// A non-nil map opts in to local published tools and seeds a new logical mount.
-	PublishedTools         map[string]string
 	Server                 string        // drive9 server URL
 	APIKey                 string        // owner API key (mutually exclusive with Token)
 	Token                  string        // delegated capability JWT (mutually exclusive with APIKey)
@@ -508,7 +506,6 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		WritebackSyncWindow:           opts.WritebackSyncWindow,
 		Profile:                       opts.Profile,
 		LayerRef:                      opts.LayerRef,
-		PublishedTools:                opts.PublishedTools,
 		LocalRoot:                     opts.LocalRoot,
 		LocalizeQuotaBytes:            opts.LocalizeQuotaBytes,
 		LocalizeFreeRatio:             opts.LocalizeFreeRatio,
@@ -859,7 +856,11 @@ func mountWithConfig(cfg MountConfig) error {
 	} else {
 		baseClient = client.New(cfg.Server, cfg.APIKey)
 	}
-	baseClient.Warm(context.Background())
+	writeState, err := publishedMountWriteState(&cfg, baseClient)
+	if err != nil {
+		return err
+	}
+	cfg.writeState = writeState
 	// v1: one actor id tags this mount's own writes AND filters its SSE
 	// echo — separate ids would make every local commit look like a remote
 	// change and trigger needless kernel invalidations.
@@ -1044,7 +1045,8 @@ func mountWithConfig(cfg MountConfig) error {
 	}
 	fmt.Fprint(os.Stderr, readyMessage(cfg.MountPoint, cfg.Server, actorID, cfg.ReadOnly, policyString(rt.policy), cacheDesc, shadowDesc, cfg.OmitProcessStateCredentials))
 
-	lease := startMountLease(context.Background(), baseClient, actorID, cfg.MountPoint, cfg.ReadOnly)
+	lease := startMountLeaseWithHook(context.Background(), baseClient, actorID, cfg.MountPoint, cfg.ReadOnly,
+		func(ctx context.Context) { writeState.refresh(ctx, baseClient) })
 	defer lease.Close()
 
 	sigCh := make(chan os.Signal, 2)

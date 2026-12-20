@@ -19,7 +19,6 @@ import (
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 
 	"github.com/mem9-ai/drive9/pkg/client"
-	"github.com/mem9-ai/drive9/pkg/mountcontrol"
 )
 
 const combinedCursor = "opaque/first+="
@@ -35,11 +34,11 @@ func replyCombined(t *testing.T, w http.ResponseWriter, req *http.Request, l2 bo
 	if query.Get("lookup") != "1" || query.Get("list") != "1" || query.Get("limit") != "128" {
 		t.Errorf("wrong combined query: %s", req.URL.RawQuery)
 	}
-	layer := headMissLayer1
+	fsID := headMissFS1
 	if l2 {
-		layer = headMissLayer2
+		fsID = headMissFS2
 	}
-	w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+	w.Header().Set("X-Drive9-Published-FS-ID", fsID)
 	if rows == nil {
 		rows = []client.FileInfo{}
 	}
@@ -332,7 +331,7 @@ func TestPublishedCombinedLookupRetiresLatePages(t *testing.T) {
 			}
 			refreshed := make(chan error, 1)
 			go func() {
-				_, err := mountcontrol.RequestToolMounts(ctx, control.SocketPath(), control.mountPoint(), &mountcontrol.ToolMountUpdate{Path: headMissBinding, LayerID: headMissLayer2, ExpectedLayerID: headMissLayer1})
+				err := requestReplaceFSBindingForTest(ctx, control.SocketPath(), control.mountPoint(), headMissBinding, headMissFS1, headMissFS2)
 				refreshed <- err
 			}()
 			waitFor(t, 3*time.Second, func() bool {
@@ -397,7 +396,7 @@ func TestPublishedCombinedLookupNegativeAndFallback(t *testing.T) {
 				combined.Add(1)
 				if tc.proof {
 
-					writeHeadMissProof(w, headMissLayer1, tc.status)
+					writeHeadMissProof(w, headMissFS1, tc.status)
 				} else if tc.status == http.StatusOK {
 					_, _ = w.Write([]byte(`{"entries":[]}`))
 				} else {
@@ -409,8 +408,14 @@ func TestPublishedCombinedLookupNegativeAndFallback(t *testing.T) {
 				f.lookupMissing(0)
 				f.expectProofCounts(0, 0)
 			} else if tc.status == http.StatusNotFound {
-				f.lookupMissing(time.Second)
+				for range 2 {
+					f.lookup(f.goDir, "tool", gofuse.EIO)
+				}
 				f.expectProofCounts(0, 0)
+				if combined.Load() != 2 {
+					t.Fatalf("unproven miss was cached: requests=%d", combined.Load())
+				}
+				return
 			} else {
 				want := gofuse.EIO
 				if tc.status == http.StatusServiceUnavailable {

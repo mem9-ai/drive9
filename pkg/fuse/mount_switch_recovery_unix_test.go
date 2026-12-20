@@ -19,6 +19,53 @@ import (
 	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
 
+func TestMountViewSwitchPublicationAdmission(t *testing.T) {
+	for _, phase := range []string{"preflight", "before decision", "before stop", "after build"} {
+		t.Run(phase, func(t *testing.T) {
+			sw, fb, _, _ := viewSwitchFixture(t)
+			old := sw.current
+			req := mountcontrol.SwitchRequest{MountID: "mount-1", OperationID: "op_status", ExpectedGeneration: 1, Layer: "L1"}
+			fb.mu.Lock()
+			switch phase {
+			case "preflight":
+				fb.status = "publishing"
+			case "before decision":
+				fb.onBind = func(string) { fb.status = "publishing" }
+			case "before stop":
+				fb.onRenew = func(string) { fb.status = "publishing" }
+			case "after build":
+				build := sw.buildRuntime
+				sw.buildRuntime = func(ctx context.Context, b mountstate.SwitchBinding, lease *layerMountBinding) (*mountRuntime, error) {
+					rt, err := build(ctx, b, lease)
+					sw.cfg.writeState.noteReadOnlyResponse()
+					return rt, err
+				}
+			}
+			fb.mu.Unlock()
+			resp := sw.apply(t.Context(), req)
+			require.Same(t, old, sw.current)
+			if phase == "preflight" || phase == "before decision" {
+				require.Equal(t, mountcontrol.CodeSwitchBusy, resp.Code)
+				require.Nil(t, sw.journal.Snapshot().Pending)
+				require.Empty(t, sw.journal.Snapshot().PendingUnbinds)
+				require.False(t, sw.outgoingStopped)
+				return
+			}
+			require.Equal(t, mountcontrol.CodeSwitchRecovering, resp.Code)
+			require.Equal(t, mountstate.SwitchRecovering, sw.journal.Snapshot().Pending.State)
+			require.Equal(t, phase == "after build", sw.outgoingStopped)
+			require.NotNil(t, sw.pendingPause)
+			fb.mu.Lock()
+			fb.status, fb.onRenew = "active", nil
+			fb.mu.Unlock()
+			replay := sw.apply(t.Context(), req)
+			require.Empty(t, replay.Error)
+			require.Nil(t, sw.journal.Snapshot().Pending)
+			require.Equal(t, uint64(2), sw.journal.Snapshot().Generation)
+		})
+	}
+}
+
 func TestMountViewSwitchPreflightBusyAndPendingUnbindGate(t *testing.T) {
 	sw, fb, _, _ := viewSwitchFixture(t)
 	ctrl := startViewControlFixture(t, sw)

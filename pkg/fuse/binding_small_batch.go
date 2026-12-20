@@ -38,7 +38,7 @@ type publishedDir struct {
 	gen      uint64
 	epoch    uint64
 	cost     int
-	layerID  string
+	fsID     string
 	complete bool
 	entries  []fs.Entry
 	regular  map[string]bool
@@ -67,16 +67,16 @@ type publishedDirRequest struct {
 }
 
 func (f *FS) publishedBatchPath(path string) bool {
-	tool, _, _ := f.toolScope(path)
-	return f.publishedBatch != nil && tool.client != nil
+	boundFS, _, _ := f.bindingScope(path)
+	return f.publishedBatch != nil && boundFS.client != nil
 }
 
 func (f *FS) publishedDirectory(path string, ino, gen uint64, caller fs.Caller) *publishedDirRequest {
 	if _, ok := f.Ctx.DirCache.(*dircache.DirCache); !ok || !f.publishedBatchPath(path) {
 		return nil
 	}
-	tool, remote, _ := f.toolScope(path)
-	return &publishedDirRequest{fs: f, path: path, reader: tool.client, remote: remote, ino: ino, gen: gen, epoch: f.epoch.Epoch(path), caller: caller}
+	boundFS, remote, _ := f.bindingScope(path)
+	return &publishedDirRequest{fs: f, path: path, reader: boundFS.client, remote: remote, ino: ino, gen: gen, epoch: f.epoch.Epoch(path), caller: caller}
 }
 
 func (r *publishedDirRequest) load(ctx context.Context) []fs.Entry {
@@ -129,7 +129,7 @@ func (r *publishedDirRequest) load(ctx context.Context) []fs.Entry {
 				changed := errors.Is(err, client.ErrPublishedViewChanged)
 				if checkpoint != nil || changed {
 					f.viewMu.Lock()
-					if current, _, _ := f.toolScope(path); current.client == r.reader && f.viewGen.Load() == gen && f.epoch.Epoch(path) == r.epoch &&
+					if current, _, _ := f.bindingScope(path); current.client == r.reader && f.viewGen.Load() == gen && f.epoch.Epoch(path) == r.epoch &&
 						(changed || b.dirs[path] == checkpoint) {
 						f.invalidatePublishedBatchLocked(path)
 					}
@@ -162,14 +162,14 @@ func (r *publishedDirRequest) load(ctx context.Context) []fs.Entry {
 
 func (r *publishedDirRequest) directory(snapshot client.PublishedSmallDir) *publishedDir {
 	d := &publishedDir{
-		gen: r.gen, epoch: r.epoch, layerID: snapshot.LayerID, complete: snapshot.Complete,
+		gen: r.gen, epoch: r.epoch, fsID: snapshot.FSID, complete: snapshot.Complete,
 		cost:    512 + len(r.path), // Directory bookkeeping also costs memory for an empty listing.
 		entries: make([]fs.Entry, 0, len(snapshot.Entries)),
 		regular: make(map[string]bool, len(snapshot.Entries)),
 	}
 	for _, row := range snapshot.Entries {
 		attr, ok := core.AttrFromFileInfo(row)
-		if !ok || !client.IsPublishedResourceID(attr.ResourceID) || !attr.HasMode {
+		if !ok || !fs.HasPublishedFSIdentity(attr.ResourceID, attr.PublishedFSID) || !attr.HasMode {
 			return nil
 		}
 		d.cost += 512 + 2*(len(row.Name)+len(attr.ResourceID))
@@ -246,15 +246,15 @@ func (r *publishedDirRequest) publish(ctx context.Context, raw *publishedDir, vi
 	f.viewMu.Lock()
 	defer f.viewMu.Unlock()
 	live, ok := f.inodes.GetInode(path)
-	tool, _, _ := f.toolScope(path)
-	if tool.client != r.reader || ctx.Err() != nil || raw.gen != r.gen || raw.epoch != r.epoch || r.gen != f.viewGen.Load() ||
+	boundFS, _, _ := f.bindingScope(path)
+	if boundFS.client != r.reader || ctx.Err() != nil || raw.gen != r.gen || raw.epoch != r.epoch || r.gen != f.viewGen.Load() ||
 		r.epoch != f.epoch.Epoch(path) || !ok || live != r.ino ||
 		(raw.identity.ino != 0 && f.lookupIdentity(path) != raw.identity) {
 		return nil, false
 	}
 	d := b.dirs[path]
 	current := d != nil && d.gen == r.gen && d.epoch == r.epoch
-	if current && d.layerID != raw.layerID {
+	if current && d.fsID != raw.fsID {
 		f.invalidatePublishedBatchLocked(path)
 		return nil, false
 	}
@@ -318,7 +318,7 @@ func (b *publishedSmallBatch) chunks(entries []fs.Entry, regular map[string]bool
 			next = max(1, a.Size)
 		}
 		largest = next
-		chunk.rows = append(chunk.rows, client.FileInfo{Name: e.Name, Size: a.Size, Revision: a.Rev, ResourceID: a.ResourceID, Mode: a.Mode, HasMode: a.HasMode})
+		chunk.rows = append(chunk.rows, client.FileInfo{Name: e.Name, Size: a.Size, Revision: a.Rev, ResourceID: a.ResourceID, PublishedFSID: a.PublishedFSID, Mode: a.Mode, HasMode: a.HasMode})
 		files[e.Name] = chunk
 	}
 	return files
@@ -342,9 +342,9 @@ func (f *FS) fetchPublishedSmallOpen(ctx context.Context, path string, entry *In
 	b := f.publishedBatch
 	f.viewMu.Lock()
 	dir, name := parentDir(path), pathutil.BaseName(path)
-	tool, relative, _ := f.toolScope(dir)
+	boundFS, relative, _ := f.bindingScope(dir)
 	d := b.dirs[dir]
-	if tool.client == nil || f.viewGen.Load() != gen || d == nil || d.layerID != tool.layer || d.gen != gen || d.epoch != f.epoch.Epoch(dir) {
+	if boundFS.client == nil || f.viewGen.Load() != gen || d == nil || d.fsID != boundFS.fsID || d.gen != gen || d.epoch != f.epoch.Epoch(dir) {
 		f.viewMu.Unlock()
 		return
 	}
@@ -381,12 +381,12 @@ func (f *FS) fetchPublishedSmallOpen(ctx context.Context, path string, entry *In
 			return nil, nil
 		}
 		_, maxFile, maxBytes := b.cache.PublishedSmallLimits()
-		rows, err := tool.client.ReadPublishedSmallBatch(ctx, d.layerID, relative, candidates, maxFile, maxBytes)
+		rows, err := boundFS.client.ReadPublishedSmallBatch(ctx, d.fsID, relative, candidates, maxFile, maxBytes)
 		f.viewMu.Lock()
 		defer f.viewMu.Unlock()
 		live := b.dirs[dir]
 		if f.viewGen.Load() != gen || d.epoch != f.epoch.Epoch(dir) || live != d ||
-			live.layerID != d.layerID {
+			live.fsID != d.fsID {
 			return nil, nil
 		}
 		if errors.Is(err, client.ErrPublishedViewChanged) {

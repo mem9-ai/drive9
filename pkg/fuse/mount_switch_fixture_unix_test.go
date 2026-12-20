@@ -37,6 +37,7 @@ type fakeSwitchBackend struct {
 	mu         sync.Mutex
 	mainFiles  map[string][]byte
 	layers     map[string]*fakeLayerState
+	status     string
 	bindCalls  int
 	unbindOps  []client.LayerMountUnbindRequest
 	renewCnt   int
@@ -49,6 +50,7 @@ type fakeSwitchBackend struct {
 func newFakeSwitchBackend(t *testing.T) (*fakeSwitchBackend, *httptest.Server) {
 	t.Helper()
 	fb := &fakeSwitchBackend{
+		status:    "active",
 		mainFiles: map[string][]byte{"/seed.txt": []byte("main-v1")},
 		layers: map[string]*fakeLayerState{
 			"layer_01j00000000000000000000001": {
@@ -74,7 +76,7 @@ func (b *fakeSwitchBackend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if r.URL.Path == "/v1/status" {
-		_ = json.NewEncoder(w).Encode(map[string]any{"status": "active", "tenant_id": "consumer-C", "small_file_threshold": 50000})
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": b.status, "tenant_id": "consumer-C", "small_file_threshold": 50000})
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/fs") {
@@ -133,10 +135,10 @@ func (noopViewNotifier) EntryNotify(uint64, string) gofuse.Status       { return
 
 func viewSwitchFixture(t *testing.T) (*mountViewSwitch, *fakeSwitchBackend, string, *membudget.Budget) {
 	t.Helper()
-	return viewSwitchFixtureWithTools(t, nil)
+	return viewSwitchFixtureWithBindings(t, nil)
 }
 
-func viewSwitchFixtureWithTools(t *testing.T, seeds map[string]string) (*mountViewSwitch, *fakeSwitchBackend, string, *membudget.Budget) {
+func viewSwitchFixtureWithBindings(t *testing.T, seeds map[string]string) (*mountViewSwitch, *fakeSwitchBackend, string, *membudget.Budget) {
 	t.Helper()
 	shortDir, err := os.MkdirTemp("/tmp", "d9sw")
 	require.NoError(t, err)
@@ -160,12 +162,13 @@ func viewSwitchFixtureWithTools(t *testing.T, seeds map[string]string) (*mountVi
 		MemoryBudgetMode: "enforce",
 		Extensions:       []string{"core", "writeback", "cache"},
 	}
+	cfg.writeState = newMountWriteState(cfg.ReadOnly)
 	baseClient := client.New(srv.URL, cfg.APIKey)
 	if seeds != nil {
-		tools, err := makeToolMounts(baseClient, seeds, nil)
+		bindings, err := makePublishedBindings(baseClient, seeds, nil)
 		require.NoError(t, err)
-		cfg.publishedTools = new(atomic.Pointer[toolMounts])
-		cfg.publishedTools.Store(&tools)
+		cfg.fsBindings = new(atomic.Pointer[publishedBindings])
+		cfg.fsBindings.Store(&bindings)
 	}
 	scope, err := mountstate.SwitchScope(cfg.Server, "api_key:test", "/", mp)
 	require.NoError(t, err)
@@ -184,18 +187,18 @@ func viewSwitchFixtureWithTools(t *testing.T, seeds map[string]string) (*mountVi
 	adapter := &viewRequestFS{inner: rt.fs}
 	adapter.selected.Store(&viewRequestTarget{fs: rt.fs, generation: 1})
 	sw := &mountViewSwitch{
-		goos:         "linux",
-		cfg:          cfg,
-		baseClient:   baseClient,
-		remoteRoot:   "/",
-		actorID:      "mount-1",
-		toolScopeKey: scope,
-		journal:      j,
-		adapter:      adapter,
-		current:      rt,
-		notifier:     noopViewNotifier{},
-		fence:        func(context.Context) error { return nil },
-		timing:       layerLeaseTiming{renewInterval: 5 * time.Second, callTimeout: 500 * time.Millisecond},
+		goos:            "linux",
+		cfg:             cfg,
+		baseClient:      baseClient,
+		remoteRoot:      "/",
+		actorID:         "mount-1",
+		bindingScopeKey: scope,
+		journal:         j,
+		adapter:         adapter,
+		current:         rt,
+		notifier:        noopViewNotifier{},
+		fence:           func(context.Context) error { return nil },
+		timing:          layerLeaseTiming{renewInterval: 5 * time.Second, callTimeout: 500 * time.Millisecond},
 	}
 	sw.buildRuntime = func(_ context.Context, target mountstate.SwitchBinding, lease *layerMountBinding) (*mountRuntime, error) {
 		vc := baseClient

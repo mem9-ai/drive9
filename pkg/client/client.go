@@ -33,7 +33,7 @@ type Client struct {
 	smallFileThreshold    int64 // 0 means use DefaultSmallFileThreshold
 	multipartAbortTimeout time.Duration
 	view                  ViewBinding
-	publishedLayer        string
+	publishedFSID         string
 	baseOrigin            *url.URL
 	viewDownload          *viewprotocol.ViewDownloadClient
 
@@ -296,7 +296,10 @@ type FileInfo struct {
 	Mode       uint32 `json:"mode,omitempty"`
 	HasMode    bool   `json:"hasMode"`
 	ResourceID string `json:"resource_id,omitempty"`
-	Nlink      uint32 `json:"nlink,omitempty"`
+	// PublishedFSID marks metadata read through a Published FS view. It is
+	// stamped only after the view client validates the opaque resource ID.
+	PublishedFSID string `json:"-"`
+	Nlink         uint32 `json:"nlink,omitempty"`
 	// ExtentIno is the JuiceFS inode for content_layout=extent entries,
 	// discovered from the listing itself. 0 means single-layout, or a server
 	// that predates the field; callers must fall back to a stat probe.
@@ -333,7 +336,10 @@ type StatResult struct {
 	Mode       uint32
 	HasMode    bool // true when the server returned a mode header (including 0)
 	ResourceID string
-	Nlink      uint32
+	// PublishedFSID is the immutable published version that produced this
+	// response (empty for an ordinary Main/Layer read).
+	PublishedFSID string
+	Nlink         uint32
 	// ChecksumSHA256 is empty when the Server omitted the whole-file checksum.
 	// A valid checksum, including that of an empty file, is always non-empty.
 	ChecksumSHA256 string
@@ -374,6 +380,7 @@ const MaxBatchWriteBytes int64 = 4 << 20
 type BatchStatResult struct {
 	Path       string `json:"path"`
 	Status     int    `json:"status"`
+	Code       string `json:"code,omitempty"`
 	Error      string `json:"error,omitempty"`
 	Size       int64  `json:"size,omitempty"`
 	IsDir      bool   `json:"isDir"`
@@ -389,7 +396,7 @@ type BatchStatResult struct {
 
 // OK reports whether the per-path batch stat result is successful.
 func (r BatchStatResult) OK() bool {
-	return r.Status >= 200 && r.Status < 300 && r.Error == ""
+	return r.Status >= 200 && r.Status < 300 && r.Error == "" && r.Code == ""
 }
 
 // BatchReadSmallResult is one per-path result from BatchReadSmallCtx.
@@ -401,6 +408,7 @@ func (r BatchStatResult) OK() bool {
 type BatchReadSmallResult struct {
 	Path     string `json:"path"`
 	Status   int    `json:"status"`
+	Code     string `json:"code,omitempty"`
 	Error    string `json:"error,omitempty"`
 	Data     []byte `json:"data,omitempty"`
 	Size     int64  `json:"size,omitempty"`
@@ -410,7 +418,7 @@ type BatchReadSmallResult struct {
 
 // OK reports whether the per-path batch read-small result is successful.
 func (r BatchReadSmallResult) OK() bool {
-	return r.Status >= 200 && r.Status < 300 && r.Error == ""
+	return r.Status >= 200 && r.Status < 300 && r.Error == "" && r.Code == ""
 }
 
 // BatchWriteItem is one conditional small-file write in a batch.
@@ -435,6 +443,7 @@ type BatchWriteResult struct {
 	Path     string `json:"path"`
 	Status   int    `json:"status"`
 	Error    string `json:"error,omitempty"`
+	Code     string `json:"code,omitempty"`
 	Revision int64  `json:"revision,omitempty"`
 }
 
@@ -448,6 +457,7 @@ type StatMetadataResult struct {
 	Size          int64             `json:"size"`
 	IsDir         bool              `json:"isdir"`
 	ResourceID    string            `json:"resource_id,omitempty"`
+	PublishedFSID string            `json:"-"`
 	Nlink         uint32            `json:"nlink,omitempty"`
 	Revision      int64             `json:"revision"`
 	Mtime         *int64            `json:"mtime,omitempty"` // Unix seconds when known
@@ -681,6 +691,10 @@ func (c *Client) tenantStatus(ctx context.Context) (tenantStatusResponse, error)
 		// then.
 		return tenantStatusResponse{}, err
 	}
+	return c.cacheTenantStatusLocked(body)
+}
+
+func (c *Client) cacheTenantStatusLocked(body tenantStatusResponse) (tenantStatusResponse, error) {
 	if body.MigrationCapabilities != nil && (body.MaxUploadBytes <= 0 || body.InlineThreshold <= 0) {
 		return tenantStatusResponse{}, fmt.Errorf("invalid tenant status: migration capabilities require positive max_upload_bytes and inline_threshold")
 	}
@@ -763,6 +777,30 @@ func (c *Client) GetMigrationState(ctx context.Context) (string, error) {
 	return strings.TrimSpace(body.MigrationState), nil
 }
 
+// GetTenantStatus fetches the authoritative tenant lifecycle status. Unlike
+// the compatibility status cache, this always performs a fresh request so a
+// long-lived mount can observe publishing/published transitions.
+func (c *Client) GetTenantStatus(ctx context.Context) (string, error) {
+	body, err := c.fetchTenantStatus(ctx)
+	if err != nil {
+		return "", fmt.Errorf("fetch tenant status: %w", err)
+	}
+	if strings.TrimSpace(body.Status) == "" {
+		return "", fmt.Errorf("tenant status response omitted status")
+	}
+	// Initialize capabilities on a fresh client without a second request.
+	// Never use the cached lifecycle as the result of this call.
+	if c.statusBody.Load() == nil && c.statusFetchMu.TryLock() {
+		defer c.statusFetchMu.Unlock()
+		if c.statusBody.Load() == nil {
+			if _, err := c.cacheTenantStatusLocked(body); err != nil {
+				return "", err
+			}
+		}
+	}
+	return body.Status, nil
+}
+
 // PostMigrationEvent sends one diagnostic event to the optional Server
 // endpoint. Reporting policy and non-blocking behavior belong to the Worker.
 func (c *Client) PostMigrationEvent(ctx context.Context, event MigrationEvent) error {
@@ -814,16 +852,16 @@ func (c *Client) doWith(req *http.Request, hc *http.Client) (*http.Response, err
 	if c.actor != "" {
 		out.Header.Set("X-Dat9-Actor", c.actor)
 	}
-	if c.publishedLayer == "" {
+	if c.publishedFSID == "" {
 		return c.sendWithRetry(out, hc)
 	}
 	strict := *hc
 	strict.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := c.sendWithRetry(out, &strict)
 	if err == nil && (resp.StatusCode < 300 || isReadRedirect(resp) || resp.StatusCode == http.StatusRequestedRangeNotSatisfiable) &&
-		!c.matchesPublishedLayer(resp.Header) {
+		!c.matchesPublishedFS(resp.Header) {
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("%w: unexpected published layer response", ErrInvalidViewRequest)
+		return nil, fmt.Errorf("%w: unexpected Published FS response", ErrInvalidViewRequest)
 	}
 	return resp, err
 }
@@ -1184,6 +1222,13 @@ func (c *Client) BatchStatWithOptionsCtx(ctx context.Context, paths []string, op
 	if len(out.Results) != len(paths) {
 		return nil, fmt.Errorf("batch stat: got %d results for %d paths", len(out.Results), len(paths))
 	}
+	if c.publishedFSID != "" {
+		for i, item := range out.Results {
+			if item.Path != paths[i] {
+				return nil, fmt.Errorf("published batch stat: unexpected path at index %d", i)
+			}
+		}
+	}
 	return out.Results, nil
 }
 
@@ -1361,11 +1406,16 @@ func (c *Client) StatCtx(ctx context.Context, path string) (*StatResult, error) 
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
 		err := readError(resp)
-		// A redirected HEAD may describe a different namespace path.
-		if status, ok := err.(*StatusError); ok && resp.StatusCode == http.StatusNotFound &&
-			!strings.HasSuffix(path, "/") && resp.Request != nil &&
-			resp.Request.Method == http.MethodHead && (c.publishedLayer != "" || resp.Request.URL.String() == req.URL.String()) {
-			status.PublishedPathMiss = c.publishedMiss(resp.Header)
+		// Only a non-directory path on a matching published HEAD carries proof.
+		// readError parses the headers generically; StatCtx owns the path-shape
+		// and redirect checks, so clear anything it could not prove here.
+		if status, ok := err.(*StatusError); ok && resp.StatusCode == http.StatusNotFound {
+			status.PublishedPathMiss = nil
+			// A redirected HEAD may describe a different namespace path.
+			if !strings.HasSuffix(path, "/") && resp.Request != nil &&
+				resp.Request.Method == http.MethodHead && (c.publishedFSID != "" || resp.Request.URL.String() == req.URL.String()) {
+				status.PublishedPathMiss = c.publishedMiss(resp.Header)
+			}
 		}
 		return nil, err
 	}
@@ -1390,8 +1440,11 @@ func (c *Client) StatCtx(ctx context.Context, path string) (*StatResult, error) 
 		}
 	}
 	s.ResourceID = resp.Header.Get("X-Dat9-Resource-ID")
-	if c.publishedLayer != "" && !strings.HasPrefix(s.ResourceID, "published_") {
-		return nil, fmt.Errorf("%w: missing published file identity", ErrInvalidViewRequest)
+	if c.publishedFSID != "" {
+		if s.ResourceID == "" {
+			return nil, fmt.Errorf("%w: missing published file identity", ErrInvalidViewRequest)
+		}
+		s.PublishedFSID = c.publishedFSID
 	}
 	s.StorageType = StorageType(resp.Header.Get("X-Dat9-Storage-Type"))
 	s.ContentLayout = ContentLayout(resp.Header.Get("X-Dat9-Content-Layout"))
@@ -1447,6 +1500,12 @@ func (c *Client) StatMetadataCtx(ctx context.Context, path string) (*StatMetadat
 	if out.Tags == nil {
 		out.Tags = map[string]string{}
 	}
+	if c.publishedFSID != "" {
+		if out.ResourceID == "" {
+			return nil, fmt.Errorf("%w: missing published file identity", ErrInvalidViewRequest)
+		}
+		out.PublishedFSID = c.publishedFSID
+	}
 	return &out, nil
 }
 
@@ -1495,6 +1554,7 @@ func (c *Client) StatMetadataCompatCtx(ctx context.Context, path string) (*StatM
 		Size:          statOut.Size,
 		IsDir:         statOut.IsDir,
 		ResourceID:    statOut.ResourceID,
+		PublishedFSID: statOut.PublishedFSID,
 		Nlink:         statOut.Nlink,
 		Revision:      statOut.Revision,
 		Mtime:         mtime,
@@ -1809,6 +1869,13 @@ func readError(resp *http.Response) error {
 		statusErr.Code = nestedErr.Error.Code
 	default:
 		statusErr.Message = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		codes := resp.Header.Values("X-Drive9-Error-Code")
+		ids := resp.Header.Values("X-Drive9-Published-FS-ID")
+		if len(codes) == 1 && codes[0] == "PUBLISHED_PATH_NOT_FOUND" && len(ids) == 1 && ids[0] != "" {
+			statusErr.PublishedPathMiss = &PublishedPathMiss{FSID: ids[0]}
+		}
 	}
 	// The pacing contract rides on the headers, not the body, so every error
 	// keeps it: a caller that wants to pace itself does not have to parse the

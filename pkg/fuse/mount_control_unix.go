@@ -160,8 +160,8 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 		if err != nil {
 			return
 		}
-		if req.Op == "tool-mounts" {
-			s.handleToolMounts(parent, conn, req.ToolMount)
+		if req.Op == "fs-bindings" {
+			s.handleFSBindings(parent, conn, req.FSBinding)
 			return
 		}
 		if !status.ViewSwitch || (req.Op != "switch" && req.Op != "switch-operation") {
@@ -203,11 +203,11 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 	_ = json.NewEncoder(conn).Encode(resp)
 }
 
-func (s *mountControlServer) handleToolMounts(parent context.Context, conn net.Conn, update *mountcontrol.ToolMountUpdate) {
+func (s *mountControlServer) handleFSBindings(parent context.Context, conn net.Conn, update *mountcontrol.FSBindingUpdate) {
 	ctx, cancel := context.WithTimeout(parent, mountcontrol.DefaultDrainTimeout)
 	defer cancel()
-	tools, err := s.view.toolMounts(ctx, update)
-	resp := mountcontrol.StatusResponse{OK: err == nil, Op: "tool-mounts", MountPoint: s.mountPoint(), ToolMounts: tools}
+	bindings, err := s.view.fsBindings(ctx, update)
+	resp := mountcontrol.StatusResponse{OK: err == nil, Op: "fs-bindings", MountPoint: s.mountPoint(), FSBindings: bindings}
 	if err != nil {
 		resp.Error = err.Error()
 	}

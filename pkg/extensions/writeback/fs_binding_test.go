@@ -6,7 +6,7 @@ import (
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 )
 
-func TestToolMountPendingWork(t *testing.T) {
+func TestFSBindingPendingWork(t *testing.T) {
 	const alias = "/src/b"
 	const root = "/deps/go"
 	cache, err := staging.NewWriteBackCache(t.TempDir())
@@ -48,7 +48,7 @@ func TestToolMountPendingWork(t *testing.T) {
 	check("drained", false)
 }
 
-func TestToolMountCommitCleanup(t *testing.T) {
+func TestFSBindingCommitCleanup(t *testing.T) {
 	cq := newLineageQueue(t, "http://127.0.0.1:1")
 	w := &Writeback{queue: cq}
 	entry := &CommitEntry{Path: "/src/covered", Inode: 3, MutationSeq: 1}

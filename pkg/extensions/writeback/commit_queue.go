@@ -224,6 +224,11 @@ type CommitQueue struct {
 	// OnCleanup is called after local commit state has been removed.
 	OnCleanup CommitCleanupFunc
 
+	// OnReadOnly receives an async 403 FS_READ_ONLY refusal immediately so
+	// the facade can stop admitting writes before its status refresh finishes.
+	OnReadOnly func(error)
+	refusal    *publishedRefusal
+
 	// OnDiscard is called after a superseded entry's owned staging and queue
 	// state have been removed without publishing commit success.
 	OnDiscard CommitCleanupFunc
@@ -304,6 +309,7 @@ func NewCommitQueue(c *client.Client, shadows *staging.ShadowStore, index *stagi
 		bufSize = 256
 	}
 	cq := &CommitQueue{
+		refusal:           &publishedRefusal{},
 		maxPending:        maxPending,
 		client:            c,
 		remoteRoot:        root,
@@ -614,6 +620,9 @@ func (cq *CommitQueue) WaitIdle(ctx context.Context) error {
 		snap := cq.snapshotLocked()
 		cq.mu.Unlock()
 		if snap.Pending == 0 && snap.InFlight == 0 && snap.Delayed == 0 {
+			if snap.Conflicts > 0 && cq.refusal != nil && cq.refusal.last.Load() == permanentlyPublished {
+				return permanentlyPublished
+			}
 			return nil
 		}
 		select {
@@ -1536,7 +1545,7 @@ func isBatchWriteUnsupported(err error) bool {
 }
 
 func batchWriteResultError(result client.BatchWriteResult) error {
-	return &client.StatusError{StatusCode: result.Status, Message: result.Error}
+	return &client.StatusError{StatusCode: result.Status, Code: result.Code, Message: result.Error}
 }
 
 func sleepWithCancel(ctx context.Context, delay time.Duration) bool {
@@ -1608,6 +1617,27 @@ func (cq *CommitQueue) delayZeroTruncateLocked(entry *CommitEntry) {
 	}
 	delay := cq.zeroTruncateDelay
 	cq.delayed[entry] = time.AfterFunc(delay, func() {
+		cq.dispatchDelayed(entry)
+	})
+}
+
+func (cq *CommitQueue) holdRefused(entry *CommitEntry, err error) {
+	if err == permanentlyPublished {
+		cq.onCommitTerminalFailure(entry, err)
+		return
+	}
+	cq.mu.Lock()
+	defer cq.mu.Unlock()
+	if cq.stopped || entry.canceled {
+		return
+	}
+	if cq.delayed == nil {
+		cq.delayed = make(map[*CommitEntry]*time.Timer)
+	}
+	if _, exists := cq.delayed[entry]; exists {
+		return
+	}
+	cq.delayed[entry] = time.AfterFunc(publishedReadOnlyRetryDelay, func() {
 		cq.dispatchDelayed(entry)
 	})
 }
@@ -2460,6 +2490,12 @@ func (cq *CommitQueue) commitOne(entry *CommitEntry) {
 			unlockPath()
 			return
 		}
+		if isFSReadOnlyError(err) {
+			cq.refusal.note(err, cq.OnReadOnly)
+			cq.holdRefused(entry, err)
+			unlockPath()
+			return
+		}
 		if errors.Is(err, client.ErrConflict) {
 			if entry.DisableAutoResolveLWW {
 				safeLogPrintf("commit queue: fenced conflict for %s at base revision %d, keeping terminal", entry.Path, entry.BaseRev)
@@ -2681,6 +2717,9 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 	start := time.Now()
 	var results []client.BatchWriteResult
 	err = cq.rejectAbandonedLayer()
+	if err == nil {
+		err = cq.refusal.check(ctx, cq.client)
+	}
 	if err == nil && cq.BeforeUpload != nil {
 		for _, entry := range entries {
 			if berr := cq.BeforeUpload(ctx, entry.Path); berr != nil {
@@ -2711,6 +2750,15 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 	cancel()
 
 	if err != nil {
+		if isFSReadOnlyError(err) {
+			cq.refusal.note(err, cq.OnReadOnly)
+			for _, entry := range entries {
+				cq.holdRefused(entry, err)
+				cq.endInFlight(entry)
+			}
+			unlockPaths()
+			return
+		}
 		unlockPaths()
 		if isBatchWriteUnsupported(err) {
 			cq.ConfigureBatchWrite(0, 0, 0)
@@ -2747,6 +2795,12 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 			continue
 		}
 		resultErr := batchWriteResultError(result)
+		if isFSReadOnlyError(resultErr) {
+			cq.refusal.note(resultErr, cq.OnReadOnly)
+			cq.holdRefused(entry, resultErr)
+			cq.endInFlight(entry)
+			continue
+		}
 		failed = append(failed, failedBatchEntry{entry: entry, err: resultErr})
 	}
 	unlockPaths()
@@ -2966,6 +3020,7 @@ func (cq *CommitQueue) commitNowClaimedPathLocked(ctx context.Context, entry *Co
 	}
 	committedRev, err := cq.uploadEntry(ctx, entry)
 	if err != nil {
+		cq.refusal.note(err, cq.OnReadOnly)
 		if errors.Is(err, errCommitPayloadStale) {
 			// Report a partial resolution: the bytes are durable, but if the
 			// entry's post-commit bookkeeping (its pending chmod, for
@@ -3077,6 +3132,9 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 		return 0, fmt.Errorf("no shadow store")
 	}
 
+	if err := cq.refusal.check(ctx, cq.client); err != nil {
+		return 0, err
+	}
 	if cq.BeforeUpload != nil {
 		if err := cq.BeforeUpload(ctx, entry.Path); err != nil {
 			return 0, err
@@ -3265,6 +3323,10 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 		})
 		cancel()
 		if err != nil {
+			if isFSReadOnlyError(err) {
+				cq.refusal.note(err, cq.OnReadOnly)
+				return fmt.Errorf("%w: chmod %s: %w", errCommitPostUpload, entry.Path, err)
+			}
 			// Chmod is a best-effort metadata operation. The file data has
 			// already been uploaded successfully. Under concurrent writes to
 			// the same file, the server may have already moved to a newer
@@ -3820,10 +3882,10 @@ func (cq *CommitQueue) onCommitPostUploadFailure(entry *CommitEntry, err error) 
 	// The record is the same terminal-failure channel the data-failure path
 	// uses — both mean "this path did not reach the requested state" — and it
 	// is retired by the next successful commit of the path.
+	cq.mu.Lock()
 	if cq.terminalFailures == nil {
 		cq.terminalFailures = make(map[string]pathCommitFailure)
 	}
-	cq.mu.Lock()
 	if err == nil {
 		err = errCommitPostUploadUnknown
 	}

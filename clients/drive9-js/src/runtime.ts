@@ -10,6 +10,8 @@ export interface RuntimeWorkspace {
   root?: string;
   /** Selects one LayerFS view of the workspace. */
   layer_id?: string;
+  /** Selects one read-only Published FS on the main view. */
+  deps_fs_id?: string;
   read_only?: boolean;
 }
 
@@ -27,6 +29,8 @@ export interface ExecRequest {
   timeout_ms?: number;
   /** Start in a new sandbox instead of reusing the warm one. */
   fresh?: boolean;
+  /** Selects a sandbox provider (for example "agentcore"). */
+  sandbox?: string;
 }
 
 export interface ExecStarted {
@@ -166,10 +170,13 @@ export async function exec(client: RuntimeClient, input: ExecRequest, options: E
   if (!resolvedArgv || resolvedArgv.length === 0) {
     throw new RuntimeStartError("invalid_request", "a command is required");
   }
+  validateExecSelection(rest.workspace, rest.sandbox);
   const body = { ...rest, argv: resolvedArgv, workspace: rest.workspace ?? {} };
+  const hasDeps = !!body.workspace.deps_fs_id;
+  const endpoint = `${client.baseUrl}/v1/runtime/exec`;
   let response: Response;
   try {
-    response = await clientFetch(client, `${client.baseUrl}/v1/runtime/exec`, {
+    response = await clientFetch(client, endpoint, {
       method: "POST",
       headers: client.authHeaders({ "Content-Type": "application/json", Accept: "application/x-ndjson" }),
       body: JSON.stringify(body),
@@ -180,12 +187,16 @@ export async function exec(client: RuntimeClient, input: ExecRequest, options: E
     if (error instanceof UnsupportedInLayerViewError || error instanceof InvalidLayerViewRequestError) throw error;
     throw unknownOutcome("runtime request ended before a terminal frame", "", error);
   }
-  if (response.status === 404) throw new RuntimeNotEnabledError();
   if (!response.ok) {
     const failure = await readRuntimeError(response);
-    // Only a 4xx rejection proves the command never ran; a 3xx (a proxy may
-    // have redirected an accepted POST) or a 5xx (for example a gateway
-    // 502/504 after the server accepted the request) is unknown.
+    const depsResponse = hasDeps && !response.redirected && response.url === new URL(endpoint).href;
+    if (response.status === 404 && !(depsResponse && failure.code === "PUBLISHED_FS_NOT_FOUND")) {
+      throw new RuntimeNotEnabledError();
+    }
+    if (depsResponse && response.status === 503 && failure.code === "PUBLISHED_FS_UNAVAILABLE" && failure.message) {
+      throw new RuntimeStartError(failure.code, failure.message);
+    }
+    // A gateway error after forwarding a request cannot prove rejection.
     if (response.status < 400 || response.status >= 500 || response.status === 408) {
       throw unknownOutcome(failure.message || `HTTP ${response.status}`);
     }
@@ -254,6 +265,31 @@ export async function exec(client: RuntimeClient, input: ExecRequest, options: E
     throw await runtimeAbortError(client, executionId, options.signal.reason);
   }
   throw unknownOutcome("runtime stream ended without a terminal frame", executionId);
+}
+
+function validateExecSelection(workspace: RuntimeWorkspace | undefined, sandbox: unknown): void {
+  if (workspace !== undefined) {
+    if (!isObject(workspace)) {
+      throw new RuntimeStartError("invalid_request", "workspace must be an object");
+    }
+    if (Object.prototype.hasOwnProperty.call(workspace, "deps_layer_id")) {
+      throw new RuntimeStartError("invalid_request", "workspace.deps_layer_id is no longer supported; use deps_fs_id");
+    }
+    if (Object.prototype.hasOwnProperty.call(workspace, "deps_fs_id")) {
+      const deps = workspace.deps_fs_id;
+      // Same FS Tenant ID grammar as publishedfs.ValidateID: 1-64 ASCII
+      // characters, first alphanumeric, the remainder alphanumeric/_/-.
+      if (typeof deps !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(deps)) {
+        throw new RuntimeStartError("invalid_request", "workspace.deps_fs_id must be a valid Published FS Tenant ID");
+      }
+      if (workspace.layer_id !== undefined && workspace.layer_id !== "") {
+        throw new RuntimeStartError("invalid_request", "workspace.deps_fs_id requires the main view and cannot be combined with layer_id");
+      }
+    }
+  }
+  if (sandbox !== undefined && (typeof sandbox !== "string" || sandbox.trim() === "")) {
+    throw new RuntimeStartError("invalid_request", "sandbox must be a non-empty provider name");
+  }
 }
 
 export async function getRuntimeCapabilities(client: RuntimeClient, signal?: AbortSignal): Promise<RuntimeCapabilities> {

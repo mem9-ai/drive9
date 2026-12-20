@@ -329,6 +329,9 @@ func (w *Writeback) hasLiveHandleUnderPrefix(prefix string) bool {
 // HasPendingUnder checks a subtree and exact hardlink aliases without
 // waiting on uploads or taking writeback path locks.
 func (w *Writeback) HasPendingUnder(path string, aliases ...string) bool {
+	if w == nil {
+		return false
+	}
 	if w.wbCache != nil && w.wbCache.HasPendingUnder(path, aliases...) || w.asyncNS.hasPendingOverlap(path) {
 		return true
 	}

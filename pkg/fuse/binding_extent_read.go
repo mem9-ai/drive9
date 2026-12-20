@@ -96,13 +96,13 @@ func (h *publishedFileHandle) cachedExtentBlock(off int64, now time.Time) (publi
 	return publishedExtentBlock{}, false
 }
 
-func (h *publishedFileHandle) loadExtentBlock(ctx context.Context, off, window int64) (publishedExtentBlock, error) {
+func (h *publishedFileHandle) loadExtentBlock(ctx context.Context, off, window int64, requireData bool) (publishedExtentBlock, error) {
 	if block, ok := h.cachedExtentBlock(off, h.fs.publishedOpens.now()); ok {
 		return block, nil
 	}
 	// Start at the first uncovered byte, including an exact server page boundary.
 	end := off + min(window, h.size-off) - 1
-	key := fmt.Sprintf("extent:%p:%d:%d", h, off, end)
+	key := fmt.Sprintf("extent:%p:%d:%d:%t", h, off, end, requireData)
 	for attempt := 0; ; attempt++ {
 		select {
 		case <-ctx.Done():
@@ -114,6 +114,13 @@ func (h *publishedFileHandle) loadExtentBlock(ctx context.Context, off, window i
 			plan, err := h.read.GetExtentReadPlanBounded(ctx, off, end)
 			if err != nil {
 				return nil, err
+			}
+			if requireData {
+				for _, block := range plan.Blocks {
+					if block.Zero {
+						return nil, client.ErrReadContext
+					}
+				}
 			}
 			return h.cacheExtentPage(plan, off)
 		}):
@@ -154,11 +161,14 @@ func (h *publishedFileHandle) readWithPlan(ctx context.Context, off int64, dst [
 	window := int64(publishedExtentWindow)
 	refreshed := false
 	for len(dst) > 0 {
-		piece, err := h.loadExtentBlock(ctx, off, window)
+		piece, err := h.loadExtentBlock(ctx, off, window, refreshed)
 		now := h.fs.publishedOpens.now()
 		if errors.Is(err, errPublishedExtentUncached) || errors.Is(err, client.ErrExtentNotServed) ||
 			errors.Is(err, client.ErrExtentReadPlanTooLarge) ||
 			(err == nil && !piece.expires.After(now)) {
+			if refreshed {
+				return total, client.ErrReadContext
+			}
 			n, err := h.read.ReadAt(ctx, dst, off)
 			return total + n, err
 		}
@@ -169,6 +179,9 @@ func (h *publishedFileHandle) readWithPlan(ctx context.Context, off int64, dst [
 		delta := off - b.FileOffset
 		size := min(int64(len(dst)), b.Length-delta)
 		if b.Zero {
+			if refreshed {
+				return total, client.ErrReadContext
+			}
 			clear(dst[:size])
 		} else {
 			body, err := h.objectClient.FetchExtentBlockRange(ctx, b.URL, b.BlockOffset+delta, size)
@@ -192,7 +205,11 @@ func (h *publishedFileHandle) readWithPlan(ctx context.Context, off int64, dst [
 			}
 		}
 		dst, off, total = dst[size:], off+size, total+int(size)
-		window, refreshed = publishedExtentWindow, false
+		if refreshed && size < window {
+			window -= size
+		} else {
+			window, refreshed = publishedExtentWindow, false
+		}
 	}
 	return total, nil
 }

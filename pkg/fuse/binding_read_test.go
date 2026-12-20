@@ -18,15 +18,15 @@ func TestPublishedFuseOpenPinsBeforeFirstRead(t *testing.T) {
 	const header = "X-Drive9-Read-Context"
 	var expired atomic.Bool
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		version, data, layer := "1", "old12345", fixtureLayer
+		version, data, fsID := "1", "old12345", fixtureFSID
 		switch r.URL.Path {
 		case fixturePrefix + "/bin/go":
 			if expired.Load() {
 				w.WriteHeader(http.StatusPreconditionFailed)
 				return
 			}
-		case "/v1/published-layers/" + secondToolLayer + "/v1/fs/bin/go":
-			version, data, layer = "2", "new67890", secondToolLayer
+		case "/v1/published-fs/" + secondFSID + "/v1/fs/bin/go":
+			version, data, fsID = "2", "new67890", secondFSID
 		default:
 			t.Errorf("unexpected read %s", r.URL)
 			http.NotFound(w, r)
@@ -35,7 +35,7 @@ func TestPublishedFuseOpenPinsBeforeFirstRead(t *testing.T) {
 		if r.Header.Get(header) != "" || r.Header.Get("Authorization") != "Bearer C" {
 			t.Error("wrong credentials or token")
 		}
-		w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+		w.Header().Set("X-Drive9-Published-FS-ID", fsID)
 		w.Header().Set("ETag", "\""+version+"\"")
 		w.Header().Set("X-Dat9-Resource-ID", "published_"+version)
 		w.Header().Set("X-Dat9-Revision", "5")
@@ -46,13 +46,14 @@ func TestPublishedFuseOpenPinsBeforeFirstRead(t *testing.T) {
 	f := newTestFS(t, newMemCore())
 	f.defaultPermissions = true
 	cl := client.New(s.URL, "C")
-	f.tools = testToolMap(t, cl, "/go", fixtureLayer)
+	f.bindings = testBindingMap(t, cl, "/go", fixtureFSID)
 	now := time.Now()
 	f.inodes.Lookup("/go", true, 0, now)
 	f.inodes.Lookup("/go/bin", true, 0, now)
 	open := func(id string) (uint64, uint64) {
 		t.Helper()
 		ino := f.inodes.LookupWithIdentity("/go/bin/go", id, 1, false, 8, now)
+		f.inodes.SetPublishedFSID(ino, fixtureFSID)
 		var out gofuse.OpenOut
 		if status := f.Open(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: ino}}, &out); status != gofuse.OK {
 			t.Fatalf("open %s: %v", id, status)
@@ -77,7 +78,7 @@ func TestPublishedFuseOpenPinsBeforeFirstRead(t *testing.T) {
 	}
 
 	oldIno, oldFD := open("published_1")
-	f.tools.Store(testToolMap(t, cl, "/go", secondToolLayer).Load())
+	f.bindings.Store(testBindingMap(t, cl, "/go", secondFSID).Load())
 	_, paths := f.preparePathRefresh("/go", "/go")
 	f.refreshPathCaches("/go", "/go", paths)
 	newIno, newFD := open("published_2")

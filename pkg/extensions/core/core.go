@@ -312,7 +312,7 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 		// than the detached budget still bounds the op, and
 		// LegacyInterruptibleMutations keeps cancellation live.
 		if !c.legacyInterruptibleMutations {
-			mctx, mcancel := detachedNamespaceContext(ctx)
+			mctx, mcancel := DetachedNamespaceContext(ctx)
 			defer mcancel()
 			ctx = mctx
 		}
@@ -636,11 +636,11 @@ func (s *anonSnapshot) Close() {
 // interrupt-safe mutations carried their own deadline).
 const detachedNamespaceDeadline = 30 * time.Second
 
-// detachedNamespaceContext detaches ctx from its cancellation while
+// DetachedNamespaceContext detaches ctx from its cancellation while
 // preserving an explicit caller deadline: the op finishes unless the
 // caller's own budget expires (a raw WithoutCancel let a 100 ms GetAttr
 // outlive its deadline by the full detached window).
-func detachedNamespaceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+func DetachedNamespaceContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	base := context.WithoutCancel(ctx)
 	if dl, ok := ctx.Deadline(); ok {
 		lim := time.Now().Add(detachedNamespaceDeadline)
@@ -1142,7 +1142,7 @@ func (c *Core) statFromNamespaceCacheMode(path string, allowListing bool) (*fs.A
 			mode &= 0o7777
 		}
 		return &fs.Attr{Kind: itemKind, Mode: mode, HasMode: item.HasMode, Size: item.Size, Rev: item.Rev, Mtime: item.Mtime,
-			Nlink: item.Nlink, ResourceID: item.ResourceID,
+			Nlink: item.Nlink, ResourceID: item.ResourceID, PublishedFSID: item.PublishedFSID,
 			Uid: item.Uid, Gid: item.Gid,
 			// Keep the two presence flags apart: a row written by a
 			// single-field chown carries the other field's preserve
@@ -1228,7 +1228,7 @@ func AttrFromFileInfo(fi client.FileInfo) (fs.Attr, bool) {
 		strings.ContainsRune(fi.Name, '/') || strings.ContainsRune(fi.Name, 0) {
 		return fs.Attr{}, false
 	}
-	attr := fs.Attr{Size: fi.Size, Rev: fi.Revision, Mode: fi.Mode & 0o7777, HasMode: fi.HasMode, Mtime: time.Unix(fi.Mtime, 0), Nlink: fi.Nlink, ResourceID: fi.ResourceID, ExtentIno: fi.ExtentIno}
+	attr := fs.Attr{Size: fi.Size, Rev: fi.Revision, Mode: fi.Mode & 0o7777, HasMode: fi.HasMode, Mtime: time.Unix(fi.Mtime, 0), Nlink: fi.Nlink, ResourceID: fi.ResourceID, PublishedFSID: fi.PublishedFSID, ExtentIno: fi.ExtentIno}
 	if fi.IsDir {
 		attr.Kind = fs.KindDir
 		if !fi.HasMode {
@@ -1266,8 +1266,8 @@ func dirEntryInfoFromAttr(name string, attr *fs.Attr) fs.DirEntryInfo {
 	}
 	item := fs.DirEntryInfo{
 		Name: name, IsDir: attr.IsDir(), Size: attr.Size, Mode: attr.Mode,
-		HasMode: attr.HasMode || (!client.IsPublishedResourceID(attr.ResourceID) && !attr.IsProjectedDirectory()), Mtime: attr.Mtime, Rev: attr.Rev,
-		ResourceID: attr.ResourceID, Nlink: attr.Nlink, ExtentIno: attr.ExtentIno,
+		HasMode: attr.HasMode || (!fs.HasPublishedFSIdentity(attr.ResourceID, attr.PublishedFSID) && !attr.IsProjectedDirectory()), Mtime: attr.Mtime, Rev: attr.Rev,
+		ResourceID: attr.ResourceID, PublishedFSID: attr.PublishedFSID, Nlink: attr.Nlink, ExtentIno: attr.ExtentIno,
 		Uid: attr.Uid, HasUID: attr.HasUID, Gid: attr.Gid, HasGID: attr.HasGID,
 	}
 	if attr.Kind == fs.KindSymlink {
@@ -1344,7 +1344,7 @@ func (c *Core) createOp(ctx context.Context, op *fs.Op) (fs.Result, error) {
 				IsDir: op.OpenAttr.IsDir(), Size: op.OpenAttr.Size,
 				Revision: op.OpenAttr.Rev, Mtime: op.OpenAttr.Mtime,
 				Mode: op.OpenAttr.Mode, HasMode: true,
-				Nlink: op.OpenAttr.Nlink, ResourceID: op.OpenAttr.ResourceID,
+				Nlink: op.OpenAttr.Nlink, ResourceID: op.OpenAttr.ResourceID, PublishedFSID: op.OpenAttr.PublishedFSID,
 				ExtentIno: op.OpenAttr.ExtentIno,
 			}
 		} else {
@@ -1358,7 +1358,7 @@ func (c *Core) createOp(ctx context.Context, op *fs.Op) (fs.Result, error) {
 					IsDir: probe.Attr.IsDir(), Size: probe.Attr.Size,
 					Revision: probe.Attr.Rev, Mtime: probe.Attr.Mtime,
 					Mode: probe.Attr.Mode, HasMode: true,
-					Nlink: probe.Attr.Nlink, ResourceID: probe.Attr.ResourceID,
+					Nlink: probe.Attr.Nlink, ResourceID: probe.Attr.ResourceID, PublishedFSID: probe.Attr.PublishedFSID,
 					ExtentIno: probe.Attr.ExtentIno,
 				}
 			}
@@ -2214,5 +2214,5 @@ func AttrFromStat(st *client.StatResult) *fs.Attr {
 			mode = 0o755
 		}
 	}
-	return &fs.Attr{Kind: kind, Mode: mode, HasMode: st.HasMode, Size: st.Size, Rev: st.Revision, Mtime: st.Mtime, Nlink: st.Nlink, ResourceID: st.ResourceID}
+	return &fs.Attr{Kind: kind, Mode: mode, HasMode: st.HasMode, Size: st.Size, Rev: st.Revision, Mtime: st.Mtime, Nlink: st.Nlink, ResourceID: st.ResourceID, PublishedFSID: st.PublishedFSID}
 }

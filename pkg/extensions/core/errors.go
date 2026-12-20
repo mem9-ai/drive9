@@ -32,7 +32,7 @@ func mapErr(err error) error {
 	if errors.As(err, &se) && se.StatusCode == http.StatusNotFound {
 		return fs.ErrNotFound
 	}
-	return &fs.StatusError{Status: httperr.HTTPStatusOf(err)}
+	return &fs.StatusError{Status: httperr.HTTPStatusOf(err), Err: err}
 }
 
 // isTransientStatErr classifies stat-path errors for detached retry:

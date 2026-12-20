@@ -60,10 +60,12 @@ exported `*client.Client` method and every exported `StreamWriter` method.
 | `fs grep/find` | command-line grammar, tag flag parsing, layer flag parsing | SDK has `Grep`, `GrepWithLayer`, `Find` | No SDK parser for CLI flags or repeated `-tag` UX. |
 | `fs sh` | interactive shell against remote filesystem | CLI-only orchestration | No SDK shell abstraction. |
 | `fs layer` | CLI status/diff/checkpoint/rollback/commit UX and layer-aware write helpers for cp/mkdir/chmod/rm/mv | SDK has typed LayerFS API | No high-level layer-aware filesystem command helpers. |
+| `fs bind/binding/unbind` | local FUSE control-socket commands for immutable Published FS bindings, including shadowing, receipts, persistence and path validation | `WithPublishedFS` provides the read-only D4 client; binding state is mount-local | No SDK type for local mount bindings (by design). |
 | `pack` / `unpack` | local archive creation/extraction, profile-aware include/exclude rules, mounted-path discovery | SDK only reads/writes archive objects | No SDK pack/unpack workflow or profile parser. |
 | `profile` | built-in and user profile loading/formatting | CLI-only | No SDK profile API. |
 | `token issue/revoke` | `--allow prefix:ops` grammar, TTL parsing, local context save, rollback revoke if save fails, stdin/file revoke | SDK has issue/revoke API methods | No SDK helper for CLI grammar or local context persistence. |
 | `admin tenant list/get/set-quota/logs` | TiDBCloud Mode tenant read with quota, TiDB Cloud-only quota update and tenant log queries (`--keyword`, `--time-range`, `--limit`), human/JSON output, local credential resolution | SDK has typed admin tenant, quota set and tenant log helpers | No CLI-style formatter, region-code server selection helper, or local context/env credential resolver in the SDK. |
+| `admin tenant publish/create --from-published/restore-jobs` | Irreversible publication of a Shared Live Drive, synchronous sourced create, and progress queries by original source and restore ID | `AdminPublishTenant`, `AdminCreateTenant` with `FromPublished`, and `AdminGetTenantRestoreJob`. Retain `RequestID` even on a post-send error. Only the original 201 delivers a key. | The CLI prints the UUID to stderr. A same-key POST waits for completion and reports historical success without a key. A timeout leaves accepted work running. |
 | `admin tenant backup <create\|list\|get\|delete\|restore\|restore-jobs\|setting>` | backup/restore workflow: queue a backup with optional `--backup-name` and `--retention-days` (1–30, defaults to the tenant setting), poll it with `--wait` (bounded by `--timeout`), create a file system from the backup (optional target `--project-id`, display name and labels; the response carries the source/target file systems and the target's one-time owner token), list/read restore jobs, read/set the per-tenant backup setting, and delete a backup after the same interactive confirmation as tenant delete (`-y/--yes` in non-interactive use); human table or `--json` | SDK has typed `AdminCreateBackup`, `AdminCreateBackupWithOptions`, `AdminListBackups`, `AdminGetBackup`, `AdminDeleteBackup`, `AdminCreateRestore`, `AdminListRestores`, `AdminGetRestore`, `AdminGetBackupSetting`, `AdminSetBackupRetention` | No CLI-style polling loop or formatter in the SDK; the SDK exposes `AdminBackupDone` / `AdminRestoreDone` so a caller can write its own wait. |
 | `vault set/get/put/with/ls/rm/grant/revoke/audit` | path grammar, field parsing (`field=value`, `@file`, stdin), dotenv/JSON output, `put --from`, secure env injection into child process | SDK has raw vault API methods | No SDK helper for CLI UX, batch directory import, or `vault with` process execution. |
 | `journal new/append/cat/find/verify` | flag parsing, JSONL/stdin parsing, idempotency-key defaults, human/JSON output | SDK has journal API methods | No SDK helper for CLI input/output formats. |
@@ -75,9 +77,8 @@ exported `*client.Client` method and every exported `StreamWriter` method.
 
 - `SQL`, `Grep`, `GrepWithLayer`, and `Find` do not currently have `Ctx`
   variants, unlike most filesystem methods.
-- There is no typed `Status` method that returns `/v1/status`; callers can
-  access cached threshold values through `Warm`, `MaxUploadBytes`, and
-  `SmallFileThreshold`.
+- `GetTenantStatus` fetches fresh lifecycle status. For capabilities use
+  `Warm`, `MaxUploadBytes`, and `SmallFileThreshold`.
 - `RawGet`, `RawPost`, and `RawDelete` exist, but there is no `RawPut` or
   context-aware raw helper family.
 - The SDK has no public config package for sharing CLI contexts with embedded

@@ -26,21 +26,21 @@ func (f *FS) lookupIdentity(path string) lookupIdentity {
 }
 
 func (f *FS) preparePublishedLookup(op *fs.Op, captured *pathAttrEvidence, remote string) {
-	if op.Kind != fs.OpLookup || captured.tool == nil {
+	if op.Kind != fs.OpLookup || captured.boundFS == nil {
 		return
 	}
 	path := op.Path
 	captured.original = f.lookupIdentity(path)
 	op.LookupSnapshot = &fs.LookupSnapshot{Path: path, RemotePath: remote,
 		Load: func(wireCtx context.Context) (fs.Result, bool, error) {
-			page, err := captured.tool.LookupPublished(wireCtx, remote)
-			if err != nil && page.LayerID == "" {
-				return fs.Result{}, true, toolReadError(err)
+			page, err := captured.boundFS.LookupPublished(wireCtx, remote)
+			if err != nil && page.FSID == "" {
+				return fs.Result{}, true, bindingReadError(page.FSID, err)
 			}
 			captured.lookup = &page
 			if client.IsNotFound(err) {
 				return fs.Result{PublishedPathMiss: &fs.PublishedPathMiss{
-					Path: remote, LayerID: page.LayerID,
+					Path: remote, FSID: page.FSID,
 				}}, true, fs.ErrNotFound
 			}
 			entry := page.Entry
@@ -85,7 +85,7 @@ func (f *FS) finishPublishedLookup(ctx context.Context, op *fs.Op, res fs.Result
 	switch {
 	case hint.Missing && res.UsedPublishedMiss && fs.IsNotFound(err) && !res.OverlayClaimed:
 		if cacheMiss {
-			e.key = publishedHeadMissKey{layer: e.lookup.LayerID, path: path}
+			e.key = publishedHeadMissKey{fsID: e.lookup.FSID, path: path}
 			e.storeHead = true
 		}
 	case !hint.Missing && err == nil && !res.OverlayClaimed && res.Attr != nil && *res.Attr == hint.Attr:
@@ -108,7 +108,7 @@ func (f *FS) rememberLookupPageLocked(path string, ino uint64, page *client.Publ
 		cost += 512 + 2*(len(entry.Name)+len(entry.ResourceID))
 	}
 	b.memoDirectoryLocked(path, &publishedDir{
-		gen: e.gen, epoch: e.epoch, layerID: page.LayerID, cost: cost,
+		gen: e.gen, epoch: e.epoch, fsID: page.FSID, cost: cost,
 		first: page, identity: lookupIdentity{ino, page.Entry.ResourceID},
 	})
 }

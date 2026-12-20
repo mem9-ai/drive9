@@ -24,7 +24,6 @@ import (
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/extensions/localize"
 	"github.com/mem9-ai/drive9/pkg/fs"
-	"github.com/mem9-ai/drive9/pkg/mountcontrol"
 )
 
 func TestPublishedNegativeCacheTransitions(t *testing.T) {
@@ -33,8 +32,8 @@ func TestPublishedNegativeCacheTransitions(t *testing.T) {
 		name    = "tool"
 		target  = binding + "/" + name
 		tenant  = "consumer-C"
-		layer1  = "layer_01arz3ndektsv4rrffq69g5fav"
-		layer2  = "layer_01arz3ndektsv4rrffq69g5faw"
+		fsID1   = "tnt_01arz3ndektsv4rrffq69g5fav"
+		fsID2   = "tnt_01arz3ndektsv4rrffq69g5faw"
 	)
 	const (
 		firstL1 int32 = iota
@@ -50,20 +49,22 @@ func TestPublishedNegativeCacheTransitions(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := phase.Load()
 		var response any
-		layer := layer1
+		fsID := fsID1
 		if p == secondL2 {
-			layer = layer2
+			fsID = fsID2
 		}
-		root := "/v1/published-layers/" + layer + "/v1/fs"
+		root := "/v1/published-fs/" + fsID + "/v1/fs"
 		dirURL, targetURL := root+"/", root+"/tool"
 		if p == unbound {
 			dirURL, targetURL = "/v1/fs"+binding, "/v1/fs"+target
 		} else {
-			w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+			w.Header().Set("X-Drive9-Published-FS-ID", fsID)
 		}
 		switch {
 		case r.URL.Path == "/v1/status":
 			response = map[string]string{"tenant_id": tenant}
+		case r.URL.Path == "/v1/tokens":
+			response = map[string]any{"tokens": []any{}}
 		case r.Method == http.MethodGet && r.URL.Path == dirURL && r.URL.Query().Get("list") == "1":
 			lists.Add(1)
 			if p != firstL1 && p != reboundL1 {
@@ -81,7 +82,7 @@ func TestPublishedNegativeCacheTransitions(t *testing.T) {
 			heads.Add(1)
 			switch p {
 			case secondL2:
-				w.Header().Set("X-Dat9-Resource-ID", "published_tool_l2")
+				w.Header().Set("X-Dat9-Resource-ID", "published_file_l2")
 				w.Header().Set("X-Dat9-Mode", "292") // 0444
 				http.ServeContent(w, r, name, time.Time{}, strings.NewReader("L2"))
 			case unbound:
@@ -150,13 +151,14 @@ func TestPublishedNegativeCacheTransitions(t *testing.T) {
 	cb := &batchScopeFixture{t: t, fs: f, owner: owner, callbacks: &viewRequestFS{inner: f}}
 
 	switcher, _, _, _ := viewSwitchFixture(t)
+	switcher.cfg.Server, switcher.cfg.APIKey = srv.URL, "test-key"
 	switcher.current.fs, switcher.adapter, switcher.baseClient = f, cb.callbacks, cl
 	refresh := func(p int32) {
 		t.Helper()
 		phase.Store(p)
-		id := map[int32]string{secondL2: layer2, reboundL1: layer1}[p]
-		prev, _, _ := f.toolScope(binding)
-		if _, err := switcher.toolMounts(t.Context(), &mountcontrol.ToolMountUpdate{Path: binding, LayerID: id, ExpectedLayerID: prev.layer}); err != nil {
+		id := map[int32]string{secondL2: fsID2, reboundL1: fsID1}[p]
+		prev, _, _ := f.bindingScope(binding)
+		if _, err := replaceFSBindingForTest(switcher, t.Context(), binding, prev.fsID, id); err != nil {
 			t.Fatal(err)
 		}
 		cb.goDir = cb.lookup(gofuse.FUSE_ROOT_ID, "go", gofuse.OK).NodeId
@@ -179,10 +181,10 @@ func TestPublishedNegativeCacheTransitions(t *testing.T) {
 	for _, tc := range []struct {
 		temporary bool
 		status    gofuse.Status
-	}{{false, gofuse.ENOENT}, {true, gofuse.EAGAIN}} {
+	}{{false, gofuse.EIO}, {true, gofuse.EAGAIN}} {
 		temporary.Store(tc.temporary)
 		for range 2 {
-			f.Ctx.DirCache.Invalidate(binding) // Remove only the short-lived namespace cache.
+			// Neither an unproven 404 nor a 503 may create a negative entry.
 			cb.lookup(cb.goDir, name, tc.status)
 		}
 	}
@@ -243,7 +245,7 @@ func TestPublishedNegativeCacheTransitions(t *testing.T) {
 	expectRequests(6, 1)
 
 	refresh(reboundL1)
-	cb.lookup(cb.goDir, name, gofuse.ENOENT)
+	cb.lookup(cb.goDir, name, gofuse.EIO)
 	expectRequests(7, 1)
 	cb.openDirectory()
 	f.Ctx.DirCache.Invalidate(binding)

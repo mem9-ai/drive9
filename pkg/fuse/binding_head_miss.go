@@ -5,15 +5,16 @@ import (
 	"strings"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/pathutil"
 )
 
 type publishedHeadMissKey struct {
-	layer, path string
+	fsID, path string
 }
 
-func (k publishedHeadMissKey) cost() int { return 128 + len(k.layer) + len(k.path) }
+func (k publishedHeadMissKey) cost() int { return 128 + len(k.fsID) + len(k.path) }
 
 type publishedHeadMisses struct {
 	entries map[publishedHeadMissKey][2]uint64
@@ -31,7 +32,7 @@ func (m *publishedHeadMisses) trim(limit int) {
 }
 
 type pathAttrEvidence struct {
-	tool                               *client.Client
+	boundFS                            *client.Client
 	gen, epoch, parentEpoch, hintEpoch uint64
 	key                                publishedHeadMissKey
 	stale, storeHead                   bool
@@ -40,7 +41,7 @@ type pathAttrEvidence struct {
 }
 
 func (e pathAttrEvidence) currentLocked(f *FS, op *fs.Op, routed bool) bool {
-	if tool, _, _ := f.toolScope(op.Path); e.stale || f.viewGen.Load() != e.gen || tool.client != e.tool {
+	if boundFS, _, _ := f.bindingScope(op.Path); e.stale || f.viewGen.Load() != e.gen || boundFS.client != e.boundFS {
 		return false
 	}
 	if e.lookup != nil && (!e.headPathCurrent(f, op.Path) || f.lookupIdentity(op.Path) != e.original) {
@@ -79,11 +80,17 @@ func (e pathAttrEvidence) rememberLocked(b *publishedSmallBatch) {
 
 func (f *FS) dispatchPathAttr(ctx context.Context, op *fs.Op, cacheAttrs bool) (fs.Result, pathAttrEvidence, error) {
 	path := op.Path
-	tool, remote, _ := f.toolScope(path)
-	e := pathAttrEvidence{
-		tool: tool.client, gen: f.viewGen.Load(), epoch: f.epoch.Epoch(path), parentEpoch: f.epoch.Epoch(parentDir(path)),
+	boundFS, remote, _ := f.bindingScope(path)
+	if boundFS.client != nil && !f.interruptiblePublished {
+		// Published LOOKUP and GETATTR bypass Core.Do, including the final proof check.
+		var stop context.CancelFunc
+		ctx, stop = core.DetachedNamespaceContext(ctx)
+		defer stop()
 	}
-	if cacheAttrs && f.publishedBatch != nil && tool.client != nil {
+	e := pathAttrEvidence{
+		boundFS: boundFS.client, gen: f.viewGen.Load(), epoch: f.epoch.Epoch(path), parentEpoch: f.epoch.Epoch(parentDir(path)),
+	}
+	if cacheAttrs && f.publishedBatch != nil && boundFS.client != nil {
 		var ino uint64
 		if op.Kind == fs.OpGetAttr {
 			ino = op.Ino
@@ -101,8 +108,8 @@ func (f *FS) dispatchPathAttr(ctx context.Context, op *fs.Op, cacheAttrs bool) (
 		res, err = f.finishPublishedLookup(ctx, op, res, err, &e)
 		return res, e, err
 	}
-	if f.tools != nil && op.PublishedAttr == nil && f.needsPublishedOverlayCheck(path) &&
-		err == nil && !res.OverlayClaimed && res.Attr != nil && client.IsPublishedResourceID(res.Attr.ResourceID) {
+	if f.bindings != nil && op.PublishedAttr == nil && f.needsPublishedOverlayCheck(path) &&
+		err == nil && !res.OverlayClaimed && res.Attr != nil && fs.HasPublishedFSIdentity(res.Attr.ResourceID, res.Attr.PublishedFSID) {
 		op.PublishedAttr = &fs.PathAttr{Path: path, Attr: *res.Attr}
 		res, err = f.dispatchErr(ctx, op)
 	}
@@ -117,7 +124,7 @@ func (f *FS) dispatchPathAttr(ctx context.Context, op *fs.Op, cacheAttrs bool) (
 	if err := ctx.Err(); err != nil {
 		return fs.Result{}, e, err
 	}
-	if tool.client == nil || tool.layer != proof.LayerID {
+	if boundFS.client == nil || boundFS.fsID != proof.FSID {
 		return res, e, err
 	}
 	// A route can become local while the network request is held, even
@@ -125,7 +132,7 @@ func (f *FS) dispatchPathAttr(ctx context.Context, op *fs.Op, cacheAttrs bool) (
 	op.PublishedAttr = &fs.PathAttr{Path: path, Missing: true}
 	op.WantPublishedPathMiss = false
 	e.hintEpoch = e.parentEpoch
-	e.key = publishedHeadMissKey{layer: tool.layer, path: path}
+	e.key = publishedHeadMissKey{fsID: boundFS.fsID, path: path}
 	res, err = f.dispatchErr(ctx, op)
 	e.storeHead = ctx.Err() == nil && res.UsedPublishedMiss && !res.OverlayClaimed && fs.IsNotFound(err)
 	if !res.UsedPublishedMiss && !res.OverlayClaimed {

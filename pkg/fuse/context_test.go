@@ -100,9 +100,10 @@ func TestOpenInterruptReply(t *testing.T) {
 			var ino uint64
 			if tc.kind == fs.OpLookup {
 				f.publishedOpens = &publishedOpenCache{}
-				f.tools = testToolMap(t, nil, "/d", fixtureLayer)
+				f.bindings = testBindingMap(t, nil, "/d", fixtureFSID)
 				f.publishedBatch = &publishedSmallBatch{overlay: true}
 				ino = f.inodes.LookupWithIdentity("/d/f", "published_file", 1, false, 0, time.Time{})
+				f.inodes.SetPublishedFSID(ino, fixtureFSID)
 			} else {
 				ino = f.inodes.Lookup("/d/f", false, 0, time.Time{})
 			}

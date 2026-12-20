@@ -64,7 +64,7 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 					return
 				}
 				if strings.HasPrefix(r.URL.Path, fixturePrefix) {
-					w.Header().Set("X-Drive9-Published-Layer-ID", fixtureLayer)
+					w.Header().Set("X-Drive9-Published-FS-ID", fixtureFSID)
 					if r.Header.Get(contextHeader) != "" {
 						t.Error("unexpected read context")
 					}
@@ -156,6 +156,11 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 			if !tc.missing {
 				image, err := localize.NewOverlay(localRoot).OpenFile(binding+"/a", syscall.O_CREAT|syscall.O_EXCL|syscall.O_WRONLY, 0o640)
 				if err != nil {
+					t.Fatal(err)
+				}
+				// Fix the fixture mode independently of the runner's umask.
+				if err := image.Chmod(0o640); err != nil {
+					_ = image.Close()
 					t.Fatal(err)
 				}
 				_, writeErr := io.WriteString(image, localContent)
@@ -419,8 +424,8 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 				t.Fatalf("an overlay-owned name fell through to remote: %d extra requests", got-before)
 			}
 			if tc.missing {
-				tool, rel, _ := f.toolScope(binding + "/a")
-				if stat, err := tool.client.StatCtx(t.Context(), rel); err != nil || stat.ResourceID != identity {
+				boundFS, rel, _ := f.bindingScope(binding + "/a")
+				if stat, err := boundFS.client.StatCtx(t.Context(), rel); err != nil || stat.ResourceID != identity {
 					t.Fatalf("same-name remote object disappeared: %v, %v", stat, err)
 				}
 			}

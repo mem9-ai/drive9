@@ -32,7 +32,7 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 		listURL    = fixturePrefix + "/src/runtime"
 		batchURL   = fixturePrefix + ":batch-read-small"
 		credential = "consumer-key"
-		layer      = "layer_01arz3ndektsv4rrffq69g5fav"
+		fsID       = "tnt_01arz3ndektsv4rrffq69g5fav"
 		fileCount  = 781
 		pageSize   = 128
 		batchSize  = 32
@@ -90,7 +90,7 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 			t.Error("unexpected read token")
 		}
 		if strings.HasPrefix(r.URL.Path, fixturePrefix) {
-			w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+			w.Header().Set("X-Drive9-Published-FS-ID", fsID)
 		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
@@ -188,7 +188,7 @@ func TestPublishedVersionCacheLongCodingAgentWalk(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(localRoot, "overlay", strings.TrimPrefix(dir, "/"), ".venv"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	rt, err := buildViewRuntime(MountConfig{publishedTools: testToolMap(t, client.New(server.URL, credential), binding, layer),
+	rt, err := buildViewRuntime(MountConfig{fsBindings: testBindingMap(t, client.New(server.URL, credential), binding, fsID),
 		MountPoint: t.TempDir(), CacheDir: t.TempDir(), LocalRoot: localRoot, Server: server.URL,
 		Profile: "coding-agent", Extensions: []string{"core", "cache", "localize"}, SyncMode: "strict",
 		DirTTL: oldTTL, ReadCacheTTL: oldTTL, ReadCacheMaxFileBytes: blockSize,

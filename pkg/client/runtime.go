@@ -14,6 +14,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"github.com/mem9-ai/drive9/pkg/publishedfs"
 )
 
 const (
@@ -37,7 +40,9 @@ type RuntimeWorkspace struct {
 	// Root is the Drive9 directory, for example "/repo". Empty means "/".
 	Root string `json:"root,omitempty"`
 	// LayerID selects one LayerFS view of the workspace.
-	LayerID  string `json:"layer_id,omitempty"`
+	LayerID string `json:"layer_id,omitempty"`
+	// DepsFSID selects one read-only Published FS on the main view.
+	DepsFSID string `json:"deps_fs_id,omitempty"`
 	ReadOnly bool   `json:"read_only,omitempty"`
 }
 
@@ -54,6 +59,8 @@ type ExecRequest struct {
 	TimeoutMS int64             `json:"timeout_ms,omitempty"`
 	// Fresh starts in a new sandbox instead of reusing the warm one.
 	Fresh bool `json:"fresh,omitempty"`
+	// Sandbox selects the sandbox provider. Empty leaves the choice to the server.
+	Sandbox string `json:"sandbox,omitempty"`
 }
 
 // ExecStarted is reported once the command is running.
@@ -176,6 +183,14 @@ type runtimeWireFrame struct {
 // RuntimeCanceledError only when the server confirms the command stopped and
 // the workspace drained.
 func (c *Client) Exec(ctx context.Context, input ExecRequest, options ExecOptions) (*ExecResult, error) {
+	if input.Workspace.DepsFSID != "" {
+		if err := publishedfs.ValidateID(input.Workspace.DepsFSID); err != nil {
+			return nil, newRuntimeStartError("", "invalid_request", fmt.Errorf("deps_fs_id: %w", err))
+		}
+		if input.Workspace.LayerID != "" {
+			return nil, newRuntimeStartError("", "invalid_request", errors.New("deps_fs_id cannot be combined with workspace.layer_id"))
+		}
+	}
 	if input.Command != "" {
 		if len(input.Argv) > 0 {
 			return nil, newRuntimeStartError("", "invalid_request", errors.New("set either Argv or Command, not both"))
@@ -258,7 +273,8 @@ func (c *Client) Exec(ctx context.Context, input ExecRequest, options ExecOption
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
-		return nil, runtimeHTTPStartError(resp)
+		trusted := resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.String() == req.URL.String()
+		return nil, runtimeHTTPStartError(resp, input.Workspace.DepsFSID != "" && trusted)
 	}
 	if mediaType := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]); mediaType != "application/x-ndjson" {
 		return nil, runtimeUnknown("", fmt.Errorf("unexpected exec content type %q", mediaType))
@@ -431,11 +447,24 @@ func (c *Client) CancelRuntimeExecution(ctx context.Context, executionID string)
 	return nil
 }
 
-// runtimeHTTPStartError maps a non-streaming response. Only a 4xx rejection
-// from the server proves the command never ran; a 3xx (the POST may have been
-// accepted before a proxy redirected it) or a 5xx (including a gateway 502/504
-// after the server may have accepted the request) is unknown.
-func runtimeHTTPStartError(resp *http.Response) error {
+func runtimeHTTPStartError(resp *http.Response, deps bool) error {
+	// Only a complete dependency refusal from the requested endpoint can
+	// override the generic gateway/disabled classification.
+	if deps && (resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusNotFound) {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxRuntimeFrameBytes+1))
+		var fields map[string]any // Struct decoding folds case and repairs invalid UTF-8.
+		if err == nil && len(body) <= maxRuntimeFrameBytes && utf8.Valid(body) && json.Unmarshal(body, &fields) == nil {
+			code, _ := fields["code"].(string)
+			reason, _ := fields["error"].(string)
+			if resp.StatusCode == http.StatusNotFound && code == "PUBLISHED_FS_NOT_FOUND" ||
+				resp.StatusCode == http.StatusServiceUnavailable && code == "PUBLISHED_FS_UNAVAILABLE" && reason != "" {
+				return newRuntimeStartError("", code, &StatusError{StatusCode: resp.StatusCode, Code: code, Message: reason})
+			}
+		}
+		if resp.StatusCode == http.StatusServiceUnavailable {
+			return runtimeUnknown("", &StatusError{StatusCode: resp.StatusCode})
+		}
+	}
 	if resp.StatusCode == http.StatusNotFound {
 		return ErrRuntimeNotEnabled
 	}

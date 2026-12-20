@@ -105,6 +105,8 @@ type asyncNamespaceQueue struct {
 	workerCount    int
 	onChmodRevert  func(path string, seq uint64, outcome asyncChmodOutcome, stillCurrent bool, prevMode uint32, hasPrevMode bool)
 	onUnauthorized func()
+	onReadOnly     func(error)
+	refusal        *publishedRefusal
 	cancelCtx      context.Context
 	cancel         context.CancelFunc
 
@@ -151,6 +153,7 @@ func newAsyncNamespaceQueue(cl *client.Client, remoteRoot string, workers int, p
 		remoteRoot:       remoteRoot,
 		perf:             perf,
 		workerCount:      workers,
+		refusal:          &publishedRefusal{},
 		cancelCtx:        cancelCtx,
 		cancel:           cancel,
 		lastQueuedByPath: make(map[string]*asyncNSOp),
@@ -1334,6 +1337,7 @@ func (q *asyncNamespaceQueue) worker() {
 		q.mu.Unlock()
 
 		chmodOutcome, err := q.executeOp(op)
+		q.refusal.note(err, q.onReadOnly)
 		if err != nil && !q.isAbandoned() {
 			q.notifyUnauthorizedIf401(err)
 		}
@@ -1475,6 +1479,9 @@ func (q *asyncNamespaceQueue) waitRetry(d time.Duration) bool {
 }
 
 func (q *asyncNamespaceQueue) executeOp(op *asyncNSOp) (asyncChmodOutcome, error) {
+	if err := q.refusal.check(q.cancelCtx, q.client); err != nil {
+		return chmodOutcomeFailed, err
+	}
 	rp := q.remotePath(op.path)
 	switch op.kind {
 	case nsOpMkdir:
@@ -1519,6 +1526,9 @@ func (q *asyncNamespaceQueue) executeChmod(rp string, isDir bool, mode uint32) (
 		}
 		if q.isAbandoned() {
 			return chmodOutcomeNone, errLayerRolledBack
+		}
+		if isFSReadOnlyError(err) {
+			return chmodOutcomeFailed, err
 		}
 		if client.IsForbidden(err) {
 			safeLogPrintf("writeback async chmod denied for %s (token may not chmod); invalidating local mode and falling back to synchronous chmod", target)
@@ -1584,7 +1594,7 @@ func (q *asyncNamespaceQueue) executeMkdir(rp string, mode uint32) error {
 				if q.isAbandoned() {
 					return errLayerRolledBack
 				}
-				if cerr != nil && !client.IsForbidden(cerr) && !client.IsNotFound(cerr) {
+				if isFSReadOnlyError(cerr) || cerr != nil && !client.IsForbidden(cerr) && !client.IsNotFound(cerr) {
 					return fmt.Errorf("async mkdir chmod %s (%o): %w", rp, mode&0o777, cerr)
 				}
 			}

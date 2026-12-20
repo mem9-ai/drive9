@@ -19,7 +19,7 @@ import (
 func TestPublishedCatAndSingleFileCopyKeepSelectedObject(t *testing.T) {
 	const (
 		path   = "/bin/go"
-		id     = "layer_01arz3ndektsv4rrffq69g5fav"
+		id     = "tnt_01arz3ndektsv4rrffq69g5fav"
 		header = "X-Drive9-Read-Context"
 		l1     = "old tool content"
 		l2     = "new tool content"
@@ -29,8 +29,8 @@ func TestPublishedCatAndSingleFileCopyKeepSelectedObject(t *testing.T) {
 			var initial, renewed atomic.Int32
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
-				case "/v1/published-layers/" + id + "/v1/fs" + path:
-					w.Header().Set("X-Drive9-Published-Layer-ID", id)
+				case "/v1/published-fs/" + id + "/v1/fs" + path:
+					w.Header().Set("X-Drive9-Published-FS-ID", id)
 					w.Header().Set("X-Dat9-Resource-ID", "published_file")
 					w.Header().Set("ETag", strconv.Quote("1"))
 					if r.Header.Get("Authorization") != "Bearer C" {
@@ -78,7 +78,7 @@ func TestPublishedCatAndSingleFileCopyKeepSelectedObject(t *testing.T) {
 				}
 			}))
 			defer s.Close()
-			c, err := client.New(s.URL, "C").WithPublishedLayer(id)
+			c, err := client.New(s.URL, "C").WithPublishedFS(id)
 			if err != nil {
 				t.Fatal(err)
 			}

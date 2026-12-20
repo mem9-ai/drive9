@@ -424,7 +424,7 @@ func TestReadProcessStateRejectsInvalidJSON(t *testing.T) {
 	}
 }
 
-func TestToolMountsRequireTrustedFile(t *testing.T) {
+func TestFSBindingsRequireTrustedFile(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX state file")
 	}
@@ -433,14 +433,14 @@ func TestToolMountsRequireTrustedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	const scope = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	path, err := toolMountsPath(scope)
+	path, err := publishedFSBindingsPath(scope)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteToolMounts(scope, map[string]string{}); err != nil {
+	if err := WritePublishedFSBindings(scope, map[string]string{}); err != nil {
 		t.Fatal(err)
 	}
-	if m, err := ReadToolMounts(scope); err != nil || m == nil || len(m) != 0 {
+	if m, err := ReadPublishedFSBindings(scope); err != nil || m == nil || len(m) != 0 {
 		t.Fatalf("empty map: %v %v", m, err)
 	}
 	if err := os.Rename(path, path+".backup"); err != nil {
@@ -449,12 +449,12 @@ func TestToolMountsRequireTrustedFile(t *testing.T) {
 	if err := os.Symlink(path+".backup", path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadToolMounts(scope); err == nil {
-		t.Fatal("accepted symlinked tool map")
+	if _, err := ReadPublishedFSBindings(scope); err == nil {
+		t.Fatal("accepted symlinked FS bindings")
 	}
 }
 
-func TestToolMountWriteValidatesDirectoryAndNormalizesNil(t *testing.T) {
+func TestFSBindingWriteValidatesDirectoryAndNormalizesNil(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX state directory")
 	}
@@ -475,15 +475,15 @@ func TestToolMountWriteValidatesDirectoryAndNormalizesNil(t *testing.T) {
 				if err := os.Symlink(t.TempDir(), dir); err != nil {
 					t.Fatal(err)
 				}
-				if err := WriteToolMounts(scope, map[string]string{}); err == nil {
+				if err := WritePublishedFSBindings(scope, map[string]string{}); err == nil {
 					t.Fatal("wrote through replaced state directory")
 				}
 				return
 			}
-			if err := WriteToolMounts(scope, nil); err != nil {
+			if err := WritePublishedFSBindings(scope, nil); err != nil {
 				t.Fatal(err)
 			}
-			if got, err := ReadToolMounts(scope); err != nil || got == nil || len(got) != 0 {
+			if got, err := ReadPublishedFSBindings(scope); err != nil || got == nil || len(got) != 0 {
 				t.Fatalf("empty map did not round trip: %v %v", got, err)
 			}
 		})

@@ -11,7 +11,7 @@ import (
 const maxPublishedOpenEntries = 4096
 
 // The mount publishes this cache before serving FUSE. viewMu protects its
-// contents and fences publication against a tool switch.
+// contents and fences publication against a binding change.
 type publishedOpenCache struct {
 	now     func() time.Time
 	entries map[publishedOpenKey]publishedOpenEntry
@@ -39,7 +39,7 @@ func (f *FS) publishedAttrsLocked(path string, ino uint64) (fs.Attr, bool) {
 		return fs.Attr{}, false
 	}
 	inode, ok := f.inodes.GetEntry(live)
-	if !ok || !client.IsPublishedResourceID(inode.ResourceID) {
+	if !ok || !fs.HasPublishedFSIdentity(inode.ResourceID, inode.PublishedFSID) {
 		return fs.Attr{}, false
 	}
 	cache := f.publishedOpens
@@ -52,7 +52,7 @@ func (f *FS) publishedAttrsLocked(path string, ino uint64) (fs.Attr, bool) {
 
 func (f *FS) rememberPublishedAttrsLocked(path string, ino uint64, attr *fs.Attr) {
 	if attr == nil || !attr.HasMode || (attr.Kind != fs.KindFile && attr.Kind != fs.KindDir) ||
-		!client.IsPublishedResourceID(attr.ResourceID) {
+		!fs.HasPublishedFSIdentity(attr.ResourceID, attr.PublishedFSID) {
 		return
 	}
 	live, ok := f.inodes.GetInode(path)

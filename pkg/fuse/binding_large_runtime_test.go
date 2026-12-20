@@ -41,7 +41,7 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 		listURL    = fixturePrefix + "/src/runtime"
 		batchURL   = fixturePrefix + ":batch-read-small"
 		apiKey     = "consumer-key"
-		layer      = "layer_01arz3ndektsv4rrffq69g5fav"
+		fsID       = "tnt_01arz3ndektsv4rrffq69g5fav"
 		fileCount  = 417
 		pageSize   = 128
 		batchSize  = 32
@@ -93,7 +93,7 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 			t.Error("unexpected read token")
 		}
 		if strings.HasPrefix(r.URL.Path, fixturePrefix) {
-			w.Header().Set("X-Drive9-Published-Layer-ID", layer)
+			w.Header().Set("X-Drive9-Published-FS-ID", fsID)
 		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
@@ -103,7 +103,7 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 			w.Header().Set("X-Dat9-Mode", "365")
 		case r.Method == http.MethodGet && (r.URL.Path == fixturePrefix+"/" || r.URL.Path == fixturePrefix+"/src"):
 			writeJSON(map[string]any{"entry": client.FileInfo{Name: "dir", IsDir: true, HasMode: true, Mode: 0o555, ResourceID: "published_" + r.URL.Path}, "entries": []client.FileInfo{}})
-		case partial && r.Method == http.MethodGet && r.URL.Path == listURL && r.URL.RawQuery == "list=1":
+		case partial && r.Method == http.MethodGet && r.URL.Path == listURL+"/" && r.URL.RawQuery == "list=1":
 			mu.Unlock()
 			beginFallback()
 			select {
@@ -164,7 +164,7 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 			}
 			writeJSON(map[string]any{"results": items})
 		case partial && r.Method == http.MethodGet && r.URL.Query().Has("lookup") && r.URL.Path == listURL+"/"+missing:
-			http.NotFound(w, r)
+			writeHeadMissProof(w, fsID, http.StatusNotFound)
 		case partial && strings.HasPrefix(r.URL.Path, listURL+"/"):
 			index := slices.Index(paths, strings.TrimPrefix(r.URL.Path, fixturePrefix))
 			if index < prefixCount || (r.Method != http.MethodHead && r.Method != http.MethodGet) {
@@ -207,7 +207,7 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 	if err := os.MkdirAll(filepath.Join(localRoot, "overlay", "deps", "go", "src", "runtime", ".venv"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	rt, err := buildViewRuntime(MountConfig{publishedTools: testToolMap(t, client.New(server.URL, apiKey), binding, layer),
+	rt, err := buildViewRuntime(MountConfig{fsBindings: testBindingMap(t, client.New(server.URL, apiKey), binding, fsID),
 		MountPoint: t.TempDir(), CacheDir: t.TempDir(), LocalRoot: localRoot, Server: server.URL,
 		Profile: "coding-agent", Extensions: []string{"core", "cache", "localize"}, SyncMode: "strict",
 		CacheSize: 1 << 20, ReadDirPrefetch: partial,
@@ -317,7 +317,7 @@ func testPublishedPagedRuntime417Files(t *testing.T, partial bool) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("ordinary fallback LIST did not start")
 		}
-		want = append(want, "GET "+listURL+"?list=1")
+		want = append(want, "GET "+listURL+"/?list=1")
 		expectRequests(want)
 		_, kind := f.Ctx.DirCache.(core.NamespaceCache).LookupNamespace(dir, rows[prefixCount].Name)
 		if kind == fs.LookupNegative || kind == fs.LookupCompleteMiss || kind == fs.LookupSessionMiss {

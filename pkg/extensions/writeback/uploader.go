@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,11 @@ const (
 )
 
 var errWriteBackBaseRevisionRequired = errors.New("writeback base revision required")
+
+func isFSReadOnlyError(err error) bool {
+	var statusErr *client.StatusError
+	return errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusForbidden && statusErr.Code == "FS_READ_ONLY"
+}
 
 // WriteBackSuccessFunc observes committed data or a completed PendingChmod entry.
 type WriteBackSuccessFunc func(meta staging.WriteBackMeta, committedRev int64, gens StagingGens)
@@ -94,6 +100,10 @@ type WriteBackUploader struct {
 	// landing can clear exactly the failures it predates.
 	TerminalFailureSeq func(localPath string) uint64
 	OnSuccess          WriteBackSuccessFunc
+	// OnReadOnly receives an async 403 FS_READ_ONLY refusal immediately so
+	// the facade can stop admitting writes before its status refresh finishes.
+	OnReadOnly func(error)
+	refusal    *publishedRefusal
 	// SnapshotStagingGens optionally captures the pendingIndex/shadowStore
 	// generations for a path so OnSuccess can do generation-guarded cleanup.
 	SnapshotStagingGens SnapshotStagingGensFunc
@@ -172,6 +182,7 @@ func NewWriteBackUploader(c *client.Client, cache *staging.WriteBackCache, numWo
 		root = remoteRoot[0]
 	}
 	u := &WriteBackUploader{
+		refusal:     &publishedRefusal{},
 		client:      c,
 		selfFenced:  make(chan struct{}),
 		cache:       cache,
@@ -319,6 +330,13 @@ func (u *WriteBackUploader) WaitIdle(ctx context.Context) error {
 	for {
 		queued, inFlight := u.PendingStats()
 		if queued == 0 && inFlight == 0 {
+			if u.refusal != nil && u.cache != nil {
+				if blocked := u.refusal.last.Load(); blocked != nil {
+					if count, _, _ := u.cache.PendingSummary(); count > 0 {
+						return blocked
+					}
+				}
+			}
 			return nil
 		}
 		select {
@@ -354,11 +372,22 @@ func (u *WriteBackUploader) abandonLayer() {
 	u.stateCond.Broadcast()
 }
 
+func (u *WriteBackUploader) scheduleReadOnlyRetry(localPath string) {
+	if u.stopped.Load() || u.refusal != nil && u.refusal.last.Load() == permanentlyPublished {
+		return
+	}
+	time.AfterFunc(publishedReadOnlyRetryDelay, func() { u.submit(localPath, false) })
+}
+
 // Submit enqueues a local namespace path for background upload without blocking
 // foreground FUSE_RELEASE callers. Paths already queued (not yet popped by a
 // worker) are deduplicated in place; if called after DrainAll has stopped the
 // uploader, it falls back to synchronous upload so data is never dropped.
 func (u *WriteBackUploader) Submit(localPath string) {
+	u.submit(localPath, true)
+}
+
+func (u *WriteBackUploader) submit(localPath string, allowSync bool) {
 	if u.perf != nil {
 		u.perf.uploaderSubmit.add(1)
 	}
@@ -368,6 +397,10 @@ func (u *WriteBackUploader) Submit(localPath string) {
 		return
 	}
 	if u.stopped.Load() {
+		if !allowSync {
+			u.queueMu.Unlock()
+			return
+		}
 		if u.activePaths == nil {
 			u.activePaths = make(map[string]int)
 		}
@@ -652,6 +685,9 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	// this worker without waiting for the DELETE.
 	release := u.acquirePath(localPath)
 	defer release()
+	if err := u.refusal.check(ctx, u.client); err != nil {
+		return 0, nil, err
+	}
 	if err := u.waitBeforeUpload(ctx, localPath); err != nil {
 		return 0, nil, err
 	}
@@ -756,6 +792,7 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		u.perf.recordRemoteOp(perfRemoteWrite, err, time.Since(uploadStart), uint64(len(data)))
 	}
 	if err != nil {
+		u.refusal.note(err, u.OnReadOnly)
 		if u.perf != nil {
 			u.perf.uploaderFailure.add(1)
 		}
@@ -826,6 +863,9 @@ func (u *WriteBackUploader) applyMode(ctx context.Context, meta *staging.WriteBa
 	if meta == nil || !shouldApplyRemoteMode(meta.Kind, meta.HasMode, meta.Mode) {
 		return nil
 	}
+	if err := u.refusal.check(ctx, u.client); err != nil {
+		return err
+	}
 	mode := meta.Mode & posixPermissionModeMask
 	remoteMode := remoteChmodMode(mode)
 	err := retryPostUploadMode(ctx, func() error {
@@ -837,6 +877,10 @@ func (u *WriteBackUploader) applyMode(ctx context.Context, meta *staging.WriteBa
 		return applyErr
 	})
 	if err != nil {
+		if isFSReadOnlyError(err) {
+			u.refusal.note(err, u.OnReadOnly)
+			return err
+		}
 		// The same rule as the commit queue: the content is already uploaded, and a token
 		// that may not chmod (an fs_scoped mount) can never succeed here, so retrying
 		// would keep the mode pending for ever. Drop it with a warning instead.
@@ -1028,6 +1072,10 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 		if u.BeforeUpload != nil {
 			if err := u.waitBeforeUploadBG(localPath); err != nil {
 				rel()
+				if isFSReadOnlyError(err) {
+					u.refusal.note(err, u.OnReadOnly)
+					u.scheduleReadOnlyRetry(localPath)
+				}
 				if u.isSelfFenced() {
 					for j := len(distinct) - 1; j > i; j-- {
 						releases[j]()
@@ -1126,7 +1174,7 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 	var err error
 	if u.isSelfFenced() {
 		err = errLayerRolledBack
-	} else {
+	} else if err = u.refusal.check(ctx, u.client); err == nil {
 		results, err = u.client.BatchWriteCtx(ctx, remoteItems)
 	}
 	cancel()
@@ -1138,6 +1186,7 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 	}
 
 	if err != nil || len(results) != len(cands) {
+		u.refusal.note(err, u.OnReadOnly)
 		if err != nil && isBatchWriteUnsupported(err) {
 			u.batchDisabled.Store(true)
 		}
@@ -1145,7 +1194,11 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 			cands[i].release()
 		}
 		for _, c := range cands {
-			u.uploadOne(c.path)
+			if isFSReadOnlyError(err) {
+				u.scheduleReadOnlyRetry(c.path)
+			} else {
+				u.uploadOne(c.path)
+			}
 		}
 		runFollowups(fallback)
 		return true
@@ -1155,6 +1208,12 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 	for i, res := range results {
 		c := cands[i]
 		if !res.OK() {
+			if resultErr := batchWriteResultError(res); isFSReadOnlyError(resultErr) {
+				u.refusal.note(resultErr, u.OnReadOnly)
+				c.release()
+				u.scheduleReadOnlyRetry(c.path)
+				continue
+			}
 			c.release()
 			retryFailed = append(retryFailed, c.path)
 			continue
@@ -1178,6 +1237,9 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 					c.release()
 					continue
 				} else if updated {
+					if isFSReadOnlyError(modeErr) {
+						u.scheduleReadOnlyRetry(c.path)
+					}
 					safeLogPrintf("writeback upload data committed for %s; chmod remains pending", c.path)
 				}
 				if u.OnSuccess != nil {
@@ -1237,6 +1299,14 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 	release := u.acquirePath(localPath)
 	defer release()
 	if err := u.waitBeforeUploadBG(localPath); err != nil {
+		if isFSReadOnlyError(err) {
+			u.refusal.note(err, u.OnReadOnly)
+			u.scheduleReadOnlyRetry(localPath)
+		}
+		return
+	}
+	if err := u.refusal.check(context.Background(), u.client); err != nil {
+		u.scheduleReadOnlyRetry(localPath)
 		return
 	}
 	if u.isSelfFenced() {
@@ -1299,6 +1369,10 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 		if u.isSelfFenced() {
 			return
 		}
+		if attempt > 0 && u.refusal.check(context.Background(), u.client) != nil {
+			u.scheduleReadOnlyRetry(localPath)
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout(meta.Size))
 		uploadStart := time.Now()
 		committedRev, lastErr = uploadBufferedRemoteFileWithRevision(ctx, u.client, u.remotePath(localPath), data, expectedRevision)
@@ -1308,6 +1382,12 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 		}
 
 		if lastErr == nil {
+			break
+		}
+		if isFSReadOnlyError(lastErr) {
+			// FS_READ_ONLY covers both the temporary publishing freeze and the
+			// permanent published state. Stop this attempt immediately; the
+			// status check below decides whether it is terminal or retryable.
 			break
 		}
 		if errors.Is(lastErr, client.ErrConflict) {
@@ -1342,6 +1422,11 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 		if u.perf != nil {
 			u.perf.uploaderFailure.add(1)
 		}
+		if isFSReadOnlyError(lastErr) {
+			u.refusal.note(lastErr, u.OnReadOnly)
+			u.scheduleReadOnlyRetry(localPath)
+			return
+		}
 		if errors.Is(lastErr, client.ErrConflict) {
 			// TODO: persist a conflict marker or resolution flow so these
 			// entries do not remain pending forever across mounts.
@@ -1369,6 +1454,9 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 			safeLogPrintf("%v (will retry on next mount)", modeErr)
 			return
 		} else if updated {
+			if isFSReadOnlyError(modeErr) {
+				u.scheduleReadOnlyRetry(localPath)
+			}
 			safeLogPrintf("writeback upload data committed for %s; chmod remains pending", localPath)
 		}
 		if u.OnSuccess != nil {
@@ -1401,6 +1489,9 @@ func (u *WriteBackUploader) applyPendingChmod(ctx context.Context, localPath str
 		}
 		if sync {
 			return err
+		}
+		if isFSReadOnlyError(err) {
+			u.scheduleReadOnlyRetry(localPath)
 		}
 		safeLogPrintf("%v (chmod remains pending)", err)
 		return nil

@@ -64,3 +64,21 @@ func TestHTTPStatusOfStringFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTPStatusOfFSReadOnly(t *testing.T) {
+	if got := HTTPStatusOf(&client.StatusError{StatusCode: 403, Message: "tenant is read-only", Code: "FS_READ_ONLY"}); got != gofuse.Status(syscall.EROFS) {
+		t.Fatalf("FS_READ_ONLY = %v, want EROFS", got)
+	}
+	if got := HTTPStatusOf(&client.StatusError{StatusCode: 403, Message: "forbidden", Code: "OTHER"}); got != gofuse.EACCES {
+		t.Fatalf("ordinary 403 = %v, want EACCES", got)
+	}
+	if got := HTTPStatusOf(&client.StatusError{StatusCode: 404, Code: "PUBLISHED_FS_NOT_FOUND"}); got != gofuse.EIO {
+		t.Fatalf("missing Published FS = %v, want EIO", got)
+	}
+	if got := HTTPStatusOf(&client.StatusError{StatusCode: 404, Code: "PUBLISHED_PATH_NOT_FOUND"}); got != gofuse.EIO {
+		t.Fatalf("unproven published path miss = %v, want EIO", got)
+	}
+	if got := HTTPStatusOf(&client.StatusError{StatusCode: 404, Code: "PUBLISHED_PATH_NOT_FOUND", PublishedPathMiss: &client.PublishedPathMiss{FSID: "A"}}); got != gofuse.ENOENT {
+		t.Fatalf("proven published path miss = %v, want ENOENT", got)
+	}
+}

@@ -692,9 +692,6 @@ func ExampleClient_eventsLayersGitAndJournal() {
 		_, _ = c.ListLayers(ctx, drive9.LayerListOptions{Limit: 50})
 		_, _ = c.ListAllLayers(ctx)
 		_, _ = c.GetLayer(ctx, layer.LayerID)
-		if published, verr := c.WithPublishedLayer(layer.LayerID); verr == nil {
-			_, _ = published.StatCtx(ctx, "/") // Read with the consumer's credentials after publication.
-		}
 		if viewClient, verr := c.WithView(drive9.ViewBinding{LayerID: layer.LayerID}); verr == nil {
 			_ = viewClient.ViewBinding()
 			_ = viewClient.WriteCtx(ctx, "/workspace/note.txt", []byte("draft"))
@@ -801,24 +798,33 @@ func ExampleClient_eventsLayersGitAndJournal() {
 	}
 }
 
-func ExampleClient_publishAndReadTools() {
+func ExampleClient_publishAndReadPublishedFS() {
 	ctx := context.Background()
-	producer := drive9.New("https://drive9.example.com", "producer-api-key")
+	producer := drive9.New("https://drive9.example.com", "")
 	consumer := drive9.New("https://drive9.example.com", "consumer-api-key")
 
-	publication, err := producer.PublishLayer(ctx, "layer_01arz3ndektsv4rrffq69g5fav")
-	if err != nil {
+	if _, err := producer.AdminPublishTenant(ctx, "tenant-A", "tidbcloud-public-key", "tidbcloud-private-key"); err != nil {
 		return
 	}
-	frozen, err := consumer.WithPublishedLayer(publication.LayerID)
+	_, _ = producer.GetTenantStatus(ctx)
+	source := "tenant-A"
+	created, err := producer.AdminCreateTenant(ctx, drive9.AdminTenantCreateRequest{
+		PublicKey: "tidbcloud-public-key", PrivateKey: "tidbcloud-private-key",
+		FromPublished: &source,
+	})
+	if err == nil {
+		_, _ = producer.AdminGetTenantRestoreJob(ctx, source, created.RestoreID,
+			"tidbcloud-public-key", "tidbcloud-private-key")
+	}
+	frozen, err := consumer.WithPublishedFS(source)
 	if err == nil {
 		_, _ = frozen.ListPublishedSmallDir(ctx, "/")
 	}
 }
 
-func ExampleClient_listPublishedTools() {
+func ExampleClient_listPublishedFS() {
 	ctx := context.Background()
-	c, err := drive9.New("https://drive9.example.com", "consumer-api-key").WithPublishedLayer("layer_01arz3ndektsv4rrffq69g5fav")
+	c, err := drive9.New("https://drive9.example.com", "consumer-api-key").WithPublishedFS("tenant-A")
 	if err != nil {
 		return
 	}
@@ -835,7 +841,7 @@ func ExampleClient_listPublishedTools() {
 		if entry.Name != "go.mod" || entry.IsDir || entry.Size > 50_000 {
 			continue
 		}
-		files, err := c.ReadPublishedSmallBatch(ctx, listing.LayerID, dir, []drive9.FileInfo{entry}, 50_000, 50_000)
+		files, err := c.ReadPublishedSmallBatch(ctx, listing.FSID, dir, []drive9.FileInfo{entry}, 50_000, 50_000)
 		if err != nil {
 			return
 		}
@@ -850,7 +856,7 @@ func ExampleClient_listPublishedTools() {
 
 func ExampleClient_openPublishedFile() {
 	ctx := context.Background()
-	c, err := drive9.New("https://drive9.example.com", "consumer-api-key").WithPublishedLayer("layer_01arz3ndektsv4rrffq69g5fav")
+	c, err := drive9.New("https://drive9.example.com", "consumer-api-key").WithPublishedFS("tenant-A")
 	if err != nil {
 		return
 	}
@@ -1027,6 +1033,8 @@ var coveredClientMethods = map[string]bool{
 	"AdminGetBackupSetting":                  true,
 	"AdminSetBackupRetention":                true,
 	"AdminCreateTenant":                      true,
+	"AdminPublishTenant":                     true,
+	"AdminGetTenantRestoreJob":               true,
 	"AdminCreateTenantPool":                  true,
 	"AdminDeleteTenant":                      true,
 	"AdminDeleteTenantPool":                  true,
@@ -1049,6 +1057,7 @@ var coveredClientMethods = map[string]bool{
 	"AdminUpdateObjectBackend":               true,
 	"AdminSetObjectNamespace":                true,
 	"AdminUpdateTenantPool":                  true,
+	"GetTenantStatus":                        true,
 	"AppendJournalEntries":                   true,
 	"AppendStream":                           true,
 	"APIKey":                                 true,
@@ -1199,7 +1208,7 @@ var coveredClientMethods = map[string]bool{
 	"Warm":                                   true,
 	"WatchEvents":                            true,
 	"WatchEventsWithLifecycle":               true,
-	"WithPublishedLayer":                     true,
+	"WithPublishedFS":                        true,
 	"WithView":                               true,
 	"Write":                                  true,
 	"WriteCtx":                               true,
@@ -1250,7 +1259,6 @@ var coveredClientMethods = map[string]bool{
 	"LookupPublished":        true,
 	"OpenPublishedRead":      true,
 	"OpenPublishedReadRange": true,
-	"PublishLayer":           true,
 
 	"ReadPublishedSmallBatch": true,
 }

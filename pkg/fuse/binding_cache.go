@@ -15,10 +15,7 @@ func bindingContains(root, path string) bool {
 }
 
 // A shared ancestor or an existing workspace directory stays in place.
-func (f *FS) toolRefreshTop(path string, next toolMounts, replace bool) string {
-	if replace {
-		return path
-	}
+func (f *FS) bindingRefreshTop(path string, next publishedBindings) string {
 	top := path
 	f.inodes.mu.RLock()
 	defer f.inodes.mu.RUnlock()

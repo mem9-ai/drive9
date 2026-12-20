@@ -107,6 +107,77 @@ func TestCommitQueueConditionalCommitSuccess(t *testing.T) {
 	}
 }
 
+func TestCommitQueueTemporaryReadOnlyRetriesAfterActive(t *testing.T) {
+	oldDelay := publishedReadOnlyRetryDelay
+	publishedReadOnlyRetryDelay = 20 * time.Millisecond
+	t.Cleanup(func() { publishedReadOnlyRetryDelay = oldDelay })
+
+	var state atomic.Value
+	state.Store("publishing")
+	var puts atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
+			_, _ = w.Write([]byte(`{"status":"` + state.Load().(string) + `"}`))
+		case r.Method == http.MethodPut:
+			n := puts.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":"FS_READ_ONLY","error":"tenant is publishing"}`))
+				state.Store("active") // the failed publication is rolled back
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok","revision":8}`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer ts.Close()
+
+	shadow, err := staging.NewShadowStoreWithQuota(t.TempDir(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shadow.Close()
+	pending, err := staging.NewPendingIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shadow.WriteFull("/ok.txt", []byte("data"), 7); err != nil {
+		t.Fatal(err)
+	}
+	shadowGen := shadow.ActiveGeneration("/ok.txt")
+	pendingGen, err := pending.PutWithBaseRev("/ok.txt", 4, staging.PendingOverwrite, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cq := NewCommitQueue(newTestClient(ts.URL), shadow, pending, nil, 1, 8)
+	var notified atomic.Int32
+	cq.OnReadOnly = func(error) { notified.Add(1) }
+	if err := cq.Enqueue(&CommitEntry{
+		Path: "/ok.txt", BaseRev: 7, Size: 4, Kind: staging.PendingOverwrite,
+		ShadowGen: shadowGen, PendingIndexGen: pendingGen,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && (puts.Load() < 2 || pending.HasPending("/ok.txt")) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := puts.Load(); got != 2 {
+		t.Fatalf("PUT attempts = %d, want 2 after the temporary freeze cleared", got)
+	}
+	if pending.HasPending("/ok.txt") {
+		t.Fatal("pending entry was not committed after the retry reached active")
+	}
+	if got := notified.Load(); got != 1 {
+		t.Fatalf("OnReadOnly calls = %d, want immediate notification once", got)
+	}
+	cq.DrainAll()
+}
+
 func TestCommitQueueBatchWriteUsesBatchEndpoint(t *testing.T) {
 	var batchCalls atomic.Int32
 	var putCalls atomic.Int32

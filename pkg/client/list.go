@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+
+	"github.com/mem9-ai/drive9/pkg/pathutil"
 )
 
 // listPageSize is how many entries the client asks for when it has to walk a
@@ -81,6 +83,15 @@ func (c *Client) ListCtx(ctx context.Context, path string) ([]FileInfo, error) {
 // then one page per 10000 entries. A server that advertises paging up front would
 // remove the refusal, but nothing does yet.
 func (c *Client) ListWithOptionsCtx(ctx context.Context, path string, opts ListOptions) (ListResult, error) {
+	// Published ordinary LIST uses directory spelling on every page.
+	// The separate lookup walk keeps its slashless path and cursor.
+	if c.publishedFSID != "" {
+		dir, err := pathutil.CanonicalizeDir(path)
+		if err != nil {
+			return ListResult{}, fmt.Errorf("%w: %w", ErrInvalidPath, err)
+		}
+		path = dir
+	}
 	var (
 		allEntries []FileInfo
 		totalBytes int64
@@ -236,6 +247,14 @@ func (c *Client) listOnePageCtx(ctx context.Context, path, rawQuery string, opts
 		}
 		if limited != nil && limited.N == 0 {
 			return listPage{bytes: counted.bytes}, oversizedListBodyError{err: fmt.Errorf("%w: limit %d bytes", ErrListResponseTooLarge, opts.MaxResponseBytes)}
+		}
+	}
+	if c.publishedFSID != "" {
+		for i := range result.Entries {
+			if result.Entries[i].ResourceID == "" {
+				return listPage{bytes: counted.bytes, headers: resp.Header}, fmt.Errorf("published FS listing omitted resource_id")
+			}
+			result.Entries[i].PublishedFSID = c.publishedFSID
 		}
 	}
 	return listPage{entry: result.Entry, headers: resp.Header, entries: result.Entries, next: result.Next, nextCursor: result.NextCursor, bytes: counted.bytes}, nil

@@ -9,18 +9,19 @@ import (
 	"syscall"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 )
 
-func publishedIdentityChanged(old, current string) bool {
+func publishedIdentityChanged(old, oldFSID, current, currentFSID string) bool {
 	return old != "" && current != "" && old != current &&
-		(client.IsPublishedResourceID(old) || client.IsPublishedResourceID(current))
+		(fs.HasPublishedFSIdentity(old, oldFSID) || fs.HasPublishedFSIdentity(current, currentFSID))
 }
 
 func (f *FS) publishedDirectoryCandidate(path string, entry *InodeEntry) bool {
-	tool, relative, _ := f.toolScope(path)
-	return tool.client != nil && entry != nil && (client.IsPublishedResourceID(entry.ResourceID) || relative == "/" && entry.ProjectedDir)
+	boundFS, relative, _ := f.bindingScope(path)
+	return boundFS.client != nil && entry != nil && (fs.HasPublishedFSIdentity(entry.ResourceID, entry.PublishedFSID) || relative == "/" && entry.ProjectedDir)
 }
 
 // Published files use a version-bound reader instead of the mutable path and
@@ -29,10 +30,17 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 	if flags&uint32(syscall.O_ACCMODE|syscall.O_TRUNC) != uint32(syscall.O_RDONLY) {
 		return fs.Result{}, syscall.EROFS
 	}
-	tool, remote, _ := f.toolScope(path)
-	reader := tool.client
+	boundFS, remote, _ := f.bindingScope(path)
+	reader := boundFS.client
 	if reader == nil {
 		return fs.Result{}, syscall.ESTALE
+	}
+	// Only the bounded OPEN pins the version and seeds the cache. Subsequent
+	// reads use their own interruptible contexts.
+	if !f.interruptiblePublished {
+		var stop context.CancelFunc
+		ctx, stop = core.DetachedNamespaceContext(ctx)
+		defer stop()
 	}
 	cache := f.publishedOpens
 	var key publishedOpenKey
@@ -53,7 +61,7 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 			h := f.pinnedPublishedHandle(path, entry, cached.read, reader, key.generation)
 			if h.fs != nil {
 				h.retryBatch = func(ctx context.Context) {
-					if current, _, _ := f.toolScope(path); current.client == reader {
+					if current, _, _ := f.bindingScope(path); current.client == reader {
 						f.fetchPublishedSmallOpen(ctx, path, entry, caller, key.generation)
 					}
 				}
@@ -198,7 +206,7 @@ func (h *publishedFileHandle) readCached(ctx context.Context, off int64, dst []b
 				return n, io.ErrUnexpectedEOF
 			}
 			h.fs.viewMu.RLock()
-			if current, _, _ := h.fs.toolScope(h.path); current.client == h.objectClient && h.fs.viewGen.Load() == h.gen {
+			if current, _, _ := h.fs.bindingScope(h.path); current.client == h.objectClient && h.fs.viewGen.Load() == h.gen {
 				cache.StorePublishedOwned(key, data, h.revision)
 			}
 			h.fs.viewMu.RUnlock()

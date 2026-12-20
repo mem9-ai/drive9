@@ -19,22 +19,22 @@ import (
 )
 
 type mountViewSwitch struct {
-	mu           sync.Mutex
-	goos         string
-	cfg          MountConfig
-	baseClient   *client.Client
-	remoteRoot   string
-	actorID      string
-	journalPath  string
-	toolScopeKey string
-	journal      *mountstate.SwitchJournal
-	adapter      *viewRequestFS
-	current      *mountRuntime
-	notifier     viewCacheNotifier
-	fence        func(context.Context) error
-	timing       layerLeaseTiming
-	buildRuntime func(context.Context, mountstate.SwitchBinding, *layerMountBinding) (*mountRuntime, error)
-	onSwitchDone func(mountstate.SwitchBinding)
+	mu              sync.Mutex
+	goos            string
+	cfg             MountConfig
+	baseClient      *client.Client
+	remoteRoot      string
+	actorID         string
+	journalPath     string
+	bindingScopeKey string
+	journal         *mountstate.SwitchJournal
+	adapter         *viewRequestFS
+	current         *mountRuntime
+	notifier        viewCacheNotifier
+	fence           func(context.Context) error
+	timing          layerLeaseTiming
+	buildRuntime    func(context.Context, mountstate.SwitchBinding, *layerMountBinding) (*mountRuntime, error)
+	onSwitchDone    func(mountstate.SwitchBinding)
 
 	pendingPause     *viewPause
 	pendingPlan      viewCacheInvalidation
@@ -68,16 +68,17 @@ func (s *mountViewSwitch) currentRuntime() *mountRuntime {
 	return s.current
 }
 
-func (s *mountViewSwitch) toolMounts(ctx context.Context, update *mountcontrol.ToolMountUpdate) (map[string]string, error) {
+func (s *mountViewSwitch) fsBindings(ctx context.Context, update *mountcontrol.FSBindingUpdate) (map[string]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f := s.current.fs
-	if f.tools == nil {
-		return nil, errors.New("mount has not enabled published tools")
+	if f.bindings == nil {
+		return nil, errors.New("mount does not support Published FS bindings")
 	}
 	var selection map[string]string
-	var next toolMounts
-	var path, layer, before string
+	var next publishedBindings
+	var path, fsID, before string
+	var sameID bool
 	for verified := false; ; verified = true {
 		if s.current.fs != f || s.current.stopped || f.shutdownRequested.Load() {
 			return nil, syscall.ESTALE
@@ -88,49 +89,75 @@ func (s *mountViewSwitch) toolMounts(ctx context.Context, update *mountcontrol.T
 		if s.recoveringPaused.Load() || s.journal != nil && s.journal.Snapshot().Pending != nil {
 			return nil, mountstate.ErrSwitchPending
 		}
-		current := *f.tools.Load()
+		current := *f.bindings.Load()
 		selection = make(map[string]string, len(current))
-		for path, tool := range current {
-			selection[path] = tool.layer
+		for path, boundFS := range current {
+			selection[path] = boundFS.fsID
 		}
 		if update == nil {
 			return selection, nil
 		}
-		path, layer = update.Path, update.LayerID
+		path, fsID = update.Path, update.FSID
 		if canon, err := viewprotocol.CanonicalizeViewPath(path); err != nil || canon != path || path == "/" {
-			return nil, fmt.Errorf("invalid tool mount path %q", path)
+			return nil, fmt.Errorf("invalid Published FS binding path %q", path)
 		}
 		before = selection[path]
-		if before == layer {
-			return selection, nil
+		if verified && sameID && before != fsID {
+			// A same-ID probe is an idempotent confirmation, not permission to
+			// recreate a binding that another actor removed (or replaced)
+			// while the root HEAD was in flight. Fail and leave the live map
+			// alone instead of re-applying the old selection.
+			return nil, fmt.Errorf("published FS binding conflict at %q: binding changed during root validation (current fs is %q)", path, before)
 		}
-		if before != update.ExpectedLayerID {
-			return nil, fmt.Errorf("tool mount conflict at %q: current layer is %q", path, before)
+		if fsID != "" {
+			if update.ExpectedFSID != "" {
+				return nil, fmt.Errorf("bind must not carry expected_fs_id")
+			}
+			if before == fsID {
+				// Same-ID binds are idempotent only after a fresh root probe
+				// and a post-probe recheck of the live mapping.
+				if verified {
+					return selection, nil
+				}
+				sameID = true
+			} else if before != "" {
+				return nil, fmt.Errorf("published FS binding conflict at %q: current fs is %q; unbind before binding another version", path, before)
+			}
+		} else {
+			if before == "" {
+				return nil, fmt.Errorf("no Published FS is bound at %q", path)
+			}
+			if update.ExpectedFSID == "" || before != update.ExpectedFSID {
+				return nil, fmt.Errorf("published FS binding conflict at %q: current fs is %q", path, before)
+			}
 		}
-		if layer != "" {
-			selection[path] = layer
+		if fsID != "" {
+			selection[path] = fsID
 		} else {
 			delete(selection, path)
 		}
 		var err error
-		next, err = makeToolMounts(s.baseClient, selection, current)
+		next, err = makePublishedBindings(s.baseClient, selection, current)
 		if err != nil {
 			return nil, err
 		}
-		if layer == "" || verified {
+		if fsID == "" || verified {
 			break
 		}
 		// Keep queries and drain available during the remote probe. Rebuild
 		// against the live selection before committing, including sibling edits.
 		s.mu.Unlock()
-		err = next[path].verifyRoot(ctx)
+		if len(current) == 0 && verifyPublishedCredential(ctx, s.cfg) != publishedScopeOwner {
+			err = errors.New("published FS bindings require verified whole-drive credentials")
+		} else {
+			err = next[path].verifyRoot(ctx)
+		}
 		s.mu.Lock()
 		if err != nil {
 			return nil, err
 		}
 	}
-	replace := before != "" && layer != ""
-	top := f.toolRefreshTop(path, next, replace)
+	top := f.bindingRefreshTop(path, next)
 	pause, err := s.adapter.admission.pausePath(path, top)
 	if err != nil {
 		return nil, err
@@ -140,8 +167,8 @@ func (s *mountViewSwitch) toolMounts(ctx context.Context, update *mountcontrol.T
 		return nil, err
 	}
 	checkWrites := func() error {
-		if before == "" && s.current.hasToolMountWrites(path) {
-			return fmt.Errorf("tool mount conflict at %q: %w", path, syscall.EBUSY)
+		if fsID != "" && before == "" && s.current.hasBindingWrites(path) {
+			return fmt.Errorf("published FS binding conflict at %q: %w", path, syscall.EBUSY)
 		}
 		return nil
 	}
@@ -150,7 +177,7 @@ func (s *mountViewSwitch) toolMounts(ctx context.Context, update *mountcontrol.T
 	}
 	// An already admitted rename may have removed a real parent while
 	// draining. Do not commit with a narrower fence than the projection.
-	if top != f.toolRefreshTop(path, next, replace) {
+	if top != f.bindingRefreshTop(path, next) {
 		return nil, syscall.EBUSY
 	}
 	plan, retired := f.preparePathRefresh(path, top)
@@ -161,13 +188,13 @@ func (s *mountViewSwitch) toolMounts(ctx context.Context, update *mountcontrol.T
 		if err := checkWrites(); err != nil {
 			return err
 		}
-		if err := mountstate.WriteToolMounts(s.toolScopeKey, selection); err != nil {
+		if err := mountstate.WritePublishedFSBindings(s.bindingScopeKey, selection); err != nil {
 			return err
 		}
-		f.tools.Store(&next)
+		f.bindings.Store(&next)
 		return nil
 	}
-	if before == "" {
+	if fsID != "" && before == "" {
 		// Invalidation can trigger FORGET or RELEASE after the first wait.
 		// Only wait if atIdle didn't enter commit. A real write conflict is final.
 		for {
@@ -377,6 +404,11 @@ func (s *mountViewSwitch) drain(ctx context.Context) mountcontrol.DrainResponse 
 	return s.current.fs.Drain(ctx)
 }
 
+// A lifecycle probe never grants a lease. Keep I/O outside the idle callback.
+func (s *mountViewSwitch) switchReady(ctx context.Context) bool {
+	return s.cfg.ReadOnly || s.cfg.writeState.refresh(ctx, s.baseClient)
+}
+
 func (s *mountViewSwitch) apply(ctx context.Context, req mountcontrol.SwitchRequest) mountcontrol.SwitchResponse {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -395,8 +427,8 @@ func (s *mountViewSwitch) apply(ctx context.Context, req mountcontrol.SwitchRequ
 		return switchErrResp(req, mountcontrol.CodeSwitchUnsupported, "UNSUPPORTED", mountcontrol.ErrSwitchUnsupported)
 	}
 	isMain, layerRef, _ := req.NormalizedTarget()
-	if !isMain && s.cfg.publishedTools != nil && len(*s.cfg.publishedTools.Load()) != 0 {
-		return switchErrResp(req, mountcontrol.CodeSwitchUnsupported, "UNSUPPORTED", errors.New("published tools require the main view"))
+	if !isMain && s.cfg.fsBindings != nil && len(*s.cfg.fsBindings.Load()) != 0 {
+		return switchErrResp(req, mountcontrol.CodeSwitchUnsupported, "UNSUPPORTED", errors.New("published FS bindings require the main view"))
 	}
 
 	if prior, ok := s.journal.Operation(req.OperationID); ok {
@@ -430,6 +462,9 @@ func (s *mountViewSwitch) apply(ctx context.Context, req mountcontrol.SwitchRequ
 			}
 			if req.ExpectedGeneration != snap.Generation {
 				return switchErrResp(req, viewprotocol.CodeConflict, "CONFLICT", fmt.Errorf("expected_generation %d != current %d", req.ExpectedGeneration, snap.Generation))
+			}
+			if !s.switchReady(ctx) {
+				return classifyPreDecisionError(req, syscall.EBUSY)
 			}
 			if s.pendingPause == nil {
 				p, perr := s.adapter.admission.pause()
@@ -524,6 +559,9 @@ func (s *mountViewSwitch) executeSwitchPrecheckedLocked(
 	var targetInfo *client.LayerInfo
 	var baseRoot string
 	var observedEvenFence int64
+	if !s.switchReady(ctx) {
+		return classifyPreDecisionError(req, syscall.EBUSY)
+	}
 
 	if isMain {
 		if !recoveringFromRevoked && snap.Binding.LayerID == "" {
@@ -689,8 +727,17 @@ func (s *mountViewSwitch) executeSwitchPrecheckedLocked(
 		}
 	}
 
+	state := s.cfg.writeState
+	var epoch uint64
+	if !s.cfg.ReadOnly {
+		epoch = state.refusalEpoch.Load()
+	}
+	ready := s.switchReady(ctx)
 	var decideErr error
 	idleErr := pause.atIdle(ctx, func() error {
+		if !ready || !s.cfg.ReadOnly && (state.writesBlocked() || state.refusalEpoch.Load() != epoch) {
+			return syscall.EBUSY
+		}
 		if !recoveringFromRevoked {
 			if cerr := s.adapter.checkViewSwitch(s.current.fs); cerr != nil {
 				return cerr

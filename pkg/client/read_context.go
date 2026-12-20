@@ -7,10 +7,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
-const readContextHeader = "X-Drive9-Read-Context"
+const legacyReadContextHeader = "X-Drive9-Read-Context"
 
 // ErrReadContext reports that the selected published file can no longer be read.
 var ErrReadContext = errors.New("invalid published file selection")
@@ -19,18 +20,15 @@ type readSelection struct {
 	fixed      bool
 	resourceID string
 	etag       string
-}
-
-// IsPublishedResourceID recognizes the explicit published identity projected by fs.
-func IsPublishedResourceID(resourceID string) bool {
-	return strings.HasPrefix(resourceID, "published_")
+	revision   int64
+	size       int64 // -1 until the published length is established
 }
 
 func isReadRedirect(resp *http.Response) bool {
 	return resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect
 }
 
-// Published continuations use the same explicit layer client and file ETag.
+// Published continuations use the same Published FS client and file ETag.
 func (c *Client) requestFileRead(ctx context.Context, path, byteRange string, pinned *readSelection) (*http.Response, readSelection, error) {
 	req, err := c.newFSRequest(ctx, http.MethodGet, path, "", nil)
 	if err != nil {
@@ -59,17 +57,46 @@ func (c *Client) requestFileRead(ctx context.Context, path, byteRange string, pi
 		resourceID: resp.Header.Get("X-Dat9-Resource-ID"),
 		etag:       resp.Header.Get("ETag"),
 	}
-	selected.fixed = c.publishedLayer != ""
+	selected.fixed = c.publishedFSID != ""
+	if selected.fixed {
+		// Only byte responses supply a logical payload length here.
+		selected.size = -1
+		if ContentLayout(resp.Header.Get("X-Dat9-Content-Layout")) != ContentLayoutExtent {
+			switch resp.StatusCode {
+			case http.StatusOK:
+				selected.size = resp.ContentLength
+			case http.StatusPartialContent:
+				_, total, ok := strings.Cut(resp.Header.Get("Content-Range"), "/")
+				if ok && isDecimalDigits(total) {
+					selected.size, err = strconv.ParseInt(total, 10, 64)
+					if err != nil {
+						_ = resp.Body.Close()
+						return nil, readSelection{}, ErrReadContext
+					}
+				}
+			}
+		}
+		if pinned != nil && (selected.size < 0 || pinned.size < 0) {
+			selected.size = pinned.size
+		}
+		selected.revision, err = strconv.ParseInt(resp.Header.Get("X-Dat9-Revision"), 10, 64)
+		if err != nil || selected.revision <= 0 || len(resp.Header.Values("X-Dat9-Revision")) != 1 ||
+			len(resp.Header.Values("ETag")) != 1 || len(resp.Header.Values("X-Dat9-Resource-ID")) != 1 {
+			_ = resp.Body.Close()
+			return nil, readSelection{}, fmt.Errorf("%w: missing or ambiguous published identity", ErrReadContext)
+		}
+	}
 	// Reject legacy redirect selections. Only an explicit ID and ETag may pin a published read.
-	if resp.Header.Get(readContextHeader) != "" || selected.fixed != IsPublishedResourceID(selected.resourceID) ||
-		selected.fixed && (!strongPublishedETag(selected.etag) || pinned != nil && *pinned != selected) {
+	if resp.Header.Get(legacyReadContextHeader) != "" ||
+		selected.fixed && (selected.resourceID == "" || !strongPublishedETag(selected.etag)) ||
+		pinned != nil && *pinned != selected {
 		_ = resp.Body.Close()
 		return nil, readSelection{}, fmt.Errorf("%w: invalid published file selection", ErrReadContext)
 	}
 	return resp, selected, nil
 }
 
-// PublishedRead pins a published file at its layer-relative path.
+// PublishedRead pins a published file at its drive-relative path.
 // It can serve concurrent ranges without consulting the current mount mapping.
 type PublishedRead struct {
 	client    *Client
@@ -104,14 +131,27 @@ func (c *Client) OpenPublishedRead(ctx context.Context, path, resourceID string)
 	// HEAD currently returns metadata only. A one-byte Drive9 GET obtains
 	// the context without downloading any presigned objects.
 	read, resp, err := c.openPublishedRead(ctx, path, resourceID, "bytes=0-0")
-	if resp != nil {
-		_ = resp.Body.Close()
+	if err != nil {
+		return nil, err
 	}
-	return read, err
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		if resp.Header.Get("Content-Range") != "bytes */0" {
+			return nil, ErrReadContext
+		}
+		read.selection.size = 0
+	} else if read.extent {
+		plan, err := decodeExtentReadPlan(resp, read.selection, 0, 0, true)
+		if err != nil {
+			return nil, err
+		}
+		read.selection.size = plan.Size
+	}
+	return read, nil
 }
 
 func (c *Client) openPublishedRead(ctx context.Context, path, resourceID, byteRange string) (*PublishedRead, *http.Response, error) {
-	if c.publishedLayer == "" || !IsPublishedResourceID(resourceID) {
+	if c.publishedFSID == "" || resourceID == "" {
 		return nil, nil, ErrReadContext
 	}
 	resp, selection, err := c.requestFileRead(ctx, path, byteRange, nil)
@@ -145,6 +185,10 @@ func (c *Client) OpenPublishedReadRange(ctx context.Context, path, resourceID st
 		return nil, seed, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if read.selection.size >= 0 && read.selection.size != size {
+		return nil, seed, ErrReadContext
+	}
+	read.selection.size = size
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
 		if size != 0 || resp.Header.Get("Content-Range") != "bytes */0" {
 			return nil, seed, readError(resp)
@@ -162,9 +206,10 @@ func (c *Client) OpenPublishedReadRange(ctx context.Context, path, resourceID st
 		}
 	case read.IsExtent():
 		plan, err := decodeExtentReadPlan(resp, read.selection, 0, end, true)
-		if err == nil && plan.Size == size && size > 0 {
-			seed.Plan = plan
+		if err != nil && !errors.Is(err, ErrExtentReadPlanTooLarge) {
+			return nil, seed, err
 		}
+		seed.Plan = plan
 	default:
 		seed.Inline = publishedInlinePrefix(resp, size, length)
 	}

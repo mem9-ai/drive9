@@ -469,15 +469,15 @@ func (p *dirPrefetcher) loadSiblingDirectory(load func(ctx context.Context, op *
 		items = append(items, fs.DirEntryInfo{
 			Name: e.Name, IsDir: e.Attr.IsDir(), Size: e.Attr.Size,
 			Mode: e.Attr.Mode, Rev: e.Attr.Rev, Mtime: e.Attr.Mtime, Nlink: e.Attr.Nlink,
-			HasMode: e.Attr.HasMode || (!client.IsPublishedResourceID(e.Attr.ResourceID) && !e.Attr.IsProjectedDirectory()),
+			HasMode: e.Attr.HasMode || (!fs.HasPublishedFSIdentity(e.Attr.ResourceID, e.Attr.PublishedFSID) && !e.Attr.IsProjectedDirectory()),
 			// The sibling listing feeds the namespace cache that LOOKUP
 			// stats resolve from: dropping the identity fields degraded a
 			// cached row and its owner.
-			ResourceID: e.Attr.ResourceID,
-			Uid:        e.Attr.Uid,
-			Gid:        e.Attr.Gid,
-			HasUID:     e.Attr.HasOwner,
-			HasGID:     e.Attr.HasOwner,
+			ResourceID: e.Attr.ResourceID, PublishedFSID: e.Attr.PublishedFSID,
+			Uid:    e.Attr.Uid,
+			Gid:    e.Attr.Gid,
+			HasUID: e.Attr.HasOwner,
+			HasGID: e.Attr.HasOwner,
 		})
 	}
 	p.publish(gen, func() { p.namespace.Put(dir, items) })

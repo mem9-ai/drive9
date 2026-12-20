@@ -1814,6 +1814,9 @@ func (c *Client) openReadResponse(ctx context.Context, path string, resp *http.R
 			defer func() { _ = resp2.Body.Close() }()
 			return nil, readError(resp2)
 		}
+		if selection.fixed {
+			return publishedByteBody(resp2, 0, -1, false)
+		}
 		return resp2.Body, nil
 
 	case resp.StatusCode >= 300:
@@ -1821,6 +1824,9 @@ func (c *Client) openReadResponse(ctx context.Context, path string, resp *http.R
 		return nil, readError(resp)
 
 	default:
+		if selection.fixed {
+			return publishedByteBody(resp, 0, -1, false)
+		}
 		// Small file: return body directly
 		return resp.Body, nil
 	}
@@ -1917,17 +1923,11 @@ func (c *Client) readStreamRange(ctx context.Context, path string, offset, lengt
 			return nil, err
 		}
 
+		if selection.fixed && (resp2.StatusCode < 300 || resp2.StatusCode == http.StatusRequestedRangeNotSatisfiable) {
+			return publishedByteBody(resp2, offset, length, pinned != nil)
+		}
 		switch resp2.StatusCode {
 		case http.StatusPartialContent:
-			if selection.fixed {
-				last, err := validateContentRange(resp2, offset, end, true)
-				// A general SDK read can end at EOF. A pinned fd must fill its known span.
-				if err != nil || pinned != nil && last != end {
-					_ = resp2.Body.Close()
-					return nil, fmt.Errorf("invalid published object range %d+%d", offset, length)
-				}
-				return &cappedBody{rc: resp2.Body, remaining: last - offset + 1}, nil
-			}
 			return resp2.Body, nil
 		case http.StatusRequestedRangeNotSatisfiable:
 			defer func() { _ = resp2.Body.Close() }()
@@ -1941,6 +1941,9 @@ func (c *Client) readStreamRange(ctx context.Context, path string, offset, lengt
 			// Skip to offset and limit the read.
 			return c.sliceBodyWithHeader(resp2.Body, offset, length, resp2.Header.Clone())
 		}
+
+	case selection.fixed && (resp.StatusCode < 300 || resp.StatusCode == http.StatusRequestedRangeNotSatisfiable):
+		return publishedByteBody(resp, offset, length, pinned != nil)
 
 	case resp.StatusCode == http.StatusPartialContent:
 		end, err := validatePartialContentRange(resp, offset, offset+length-1)
@@ -2026,6 +2029,56 @@ func (c *Client) sliceBodyWithHeader(rc io.ReadCloser, offset, length int64, h h
 		}
 	}
 	return &limitedReadCloser{r: io.LimitReader(rc, length), c: rc, h: h}, nil
+}
+
+// Validate a published byte response after any redirect. A bounded range
+// may stop early only at a proven EOF. A full GET needs a trusted size.
+func publishedByteBody(resp *http.Response, offset, length int64, pinned bool) (io.ReadCloser, error) {
+	fail := func() (io.ReadCloser, error) {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("invalid published HTTP %d for range %d+%d", resp.StatusCode, offset, length)
+	}
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		if length < 0 || len(resp.Header.Values("Content-Range")) != 1 {
+			return fail()
+		}
+		end := offset + length - 1
+		last, err := validateContentRange(resp, offset, end, true)
+		if err != nil || pinned && last != end {
+			return fail()
+		}
+		length = last - offset + 1
+		if resp.ContentLength >= 0 && resp.ContentLength != length {
+			return fail()
+		}
+	case http.StatusRequestedRangeNotSatisfiable:
+		raw, ok := strings.CutPrefix(resp.Header.Get("Content-Range"), "bytes */")
+		size, err := strconv.ParseInt(raw, 10, 64)
+		if !ok || err != nil || !isDecimalDigits(raw) || len(resp.Header.Values("Content-Range")) != 1 || length < 0 || pinned || offset < size {
+			return fail()
+		}
+		_ = resp.Body.Close()
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	case http.StatusOK:
+		if resp.ContentLength < 0 || len(resp.Header.Values("Content-Range")) != 0 {
+			return fail()
+		}
+		available := max(0, resp.ContentLength-offset)
+		if pinned && length > available {
+			return fail()
+		}
+		if length < 0 || length > available {
+			length = available
+		}
+		if _, err := io.CopyN(io.Discard, resp.Body, min(offset, resp.ContentLength)); err != nil {
+			return fail()
+		}
+	default:
+		return fail()
+	}
+	body := &cappedBody{rc: resp.Body, remaining: length}
+	return &limitedReadCloser{r: body, c: body, h: resp.Header.Clone()}, nil
 }
 
 // validatePartialContentRange checks that a first-hop 206 response carries a

@@ -47,6 +47,9 @@ func HTTPStatusOf(err error) gofuse.Status {
 	if errors.As(err, &se) {
 		switch se.StatusCode {
 		case http.StatusNotFound:
+			if se.Code == "PUBLISHED_FS_NOT_FOUND" || se.Code == "PUBLISHED_PATH_NOT_FOUND" && se.PublishedPathMiss == nil {
+				return gofuse.EIO
+			}
 			return gofuse.ENOENT
 		case http.StatusConflict:
 			lower := strings.ToLower(se.Message)
@@ -58,6 +61,9 @@ func HTTPStatusOf(err error) gofuse.Status {
 			}
 			return gofuse.Status(syscall.EEXIST)
 		case http.StatusUnauthorized, http.StatusForbidden:
+			if se.StatusCode == http.StatusForbidden && se.Code == "FS_READ_ONLY" {
+				return gofuse.Status(syscall.EROFS)
+			}
 			return gofuse.EACCES
 		case http.StatusRequestEntityTooLarge:
 			return gofuse.Status(syscall.EFBIG)

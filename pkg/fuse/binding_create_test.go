@@ -40,12 +40,13 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 	var boundUploads atomic.Int32
 	var sourceDeleted atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if inner, ok := strings.CutPrefix(r.URL.Path, "/v1/published-layers/"+fixtureLayer+"/v1/fs"); ok {
+		if inner, ok := strings.CutPrefix(r.URL.Path, "/v1/published-fs/"+fixtureFSID+"/v1/fs"); ok {
 			path := binding + strings.TrimSuffix(inner, "/")
-			w.Header().Set("X-Drive9-Published-Layer-ID", fixtureLayer)
+			w.Header().Set("X-Drive9-Published-FS-ID", fixtureFSID)
 			switch r.Method {
 			case http.MethodHead:
 				if sourceDeleted.Load() {
+					w.Header().Del("X-Drive9-Published-FS-ID")
 					w.WriteHeader(http.StatusNotFound)
 					return
 				}
@@ -58,6 +59,8 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 					w.WriteHeader(http.StatusOK)
 					return
 				}
+				writeHeadMissProof(w, fixtureFSID, http.StatusNotFound)
+				return
 			case http.MethodPost, http.MethodPut, http.MethodPatch:
 				if r.Method != http.MethodPost || !r.URL.Query().Has("create") {
 					boundUploads.Add(1)
@@ -78,7 +81,7 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	localRoot := t.TempDir()
-	rt, err := buildViewRuntime(MountConfig{publishedTools: testToolMap(t, client.New(server.URL, apiKey), binding, fixtureLayer),
+	rt, err := buildViewRuntime(MountConfig{fsBindings: testBindingMap(t, client.New(server.URL, apiKey), binding, fixtureFSID),
 		MountPoint:          t.TempDir(),
 		CacheDir:            t.TempDir(),
 		LocalRoot:           localRoot,
@@ -114,14 +117,14 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 			var entryOut gofuse.EntryOut
 			if tc.synthetic {
 				f.inodes.detachBindingPaths([]string{tc.parent})
-				f.fillEntryOut(tc.parent, &toolAncestorAttr, true, &entryOut)
+				f.fillEntryOut(tc.parent, &bindingAncestorAttr, true, &entryOut)
 			} else {
 				entryOut = *lookupForTest(t, f, tc.parent)
 			}
 			parent := gofuse.InHeader{NodeId: entryOut.NodeId}
 			entry, ok := f.inodes.GetEntry(parent.NodeId)
 			if !ok || (tc.synthetic && entry.ResourceID != "") ||
-				(!tc.synthetic && !client.IsPublishedResourceID(entry.ResourceID)) {
+				(!tc.synthetic && !fs.HasPublishedFSIdentity(entry.ResourceID, entry.PublishedFSID)) {
 				t.Fatalf("unexpected parent inode identity: %+v", entry)
 			}
 			var rejected gofuse.CreateOut
@@ -131,8 +134,12 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 			if rejected.Fh != 0 || rejected.NodeId != 0 || f.HandleCount() != 0 {
 				t.Fatalf("rejected Create published fh=%d, inode=%d, open handles=%d", rejected.Fh, rejected.NodeId, f.HandleCount())
 			}
-			if st := f.Lookup(nil, &parent, name, &gofuse.EntryOut{}); st != gofuse.ENOENT {
-				t.Fatalf("Lookup after rejected Create = %v, want ENOENT", st)
+			want := gofuse.ENOENT
+			if tc.sourceDeleted {
+				want = gofuse.EIO // The version is gone. No path absence was proven.
+			}
+			if st := f.Lookup(nil, &parent, name, &gofuse.EntryOut{}); st != want {
+				t.Fatalf("Lookup after rejected Create = %v, want %v", st, want)
 			}
 			child := tc.parent + "/" + name
 			if _, ok := f.inodes.GetInode(child); ok {
@@ -147,20 +154,20 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 		return
 	}
 
-	tool := gofuse.InHeader{NodeId: lookupForTest(t, f, boundParent+"/tool").NodeId}
-	if st := f.Open(nil, &gofuse.OpenIn{InHeader: tool, Flags: syscall.O_WRONLY | syscall.O_TRUNC}, &gofuse.OpenOut{}); st != gofuse.Status(syscall.EROFS) {
+	boundFS := gofuse.InHeader{NodeId: lookupForTest(t, f, boundParent+"/tool").NodeId}
+	if st := f.Open(nil, &gofuse.OpenIn{InHeader: boundFS, Flags: syscall.O_WRONLY | syscall.O_TRUNC}, &gofuse.OpenOut{}); st != gofuse.Status(syscall.EROFS) {
 		t.Fatalf("write open of published file = %v, want EROFS", st)
 	}
 
-	before, _ := f.inodes.GetEntry(tool.NodeId)
+	before, _ := f.inodes.GetEntry(boundFS.NodeId)
 	for _, valid := range []uint32{gofuse.FATTR_UID, gofuse.FATTR_MTIME} {
 		in := &gofuse.SetAttrIn{}
-		in.InHeader, in.Valid, in.Uid, in.Mtime = tool, valid, 2000, 42
+		in.InHeader, in.Valid, in.Uid, in.Mtime = boundFS, valid, 2000, 42
 		if st := f.SetAttr(nil, in, &gofuse.AttrOut{}); st != gofuse.Status(syscall.EROFS) {
 			t.Fatalf("published SETATTR(%#x) = %v, want EROFS", valid, st)
 		}
 	}
-	after, _ := f.inodes.GetEntry(tool.NodeId)
+	after, _ := f.inodes.GetEntry(boundFS.NodeId)
 	if after.Uid != before.Uid || after.HasUID != before.HasUID || after.MtimeOverride != before.MtimeOverride {
 		t.Fatal("rejected published SETATTR changed inode metadata")
 	}
@@ -203,7 +210,7 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 	t.Run("exclusive mount preserves read-only binding", func(t *testing.T) {
 		const localFile, localDir = "exclusive-local.tmp", "exclusive-local-dir"
 		localRoot := t.TempDir()
-		rt, err := buildViewRuntime(MountConfig{publishedTools: testToolMap(t, client.New(server.URL, apiKey), binding, fixtureLayer),
+		rt, err := buildViewRuntime(MountConfig{fsBindings: testBindingMap(t, client.New(server.URL, apiKey), binding, fixtureFSID),
 			MountPoint: t.TempDir(), CacheDir: t.TempDir(), Server: server.URL,
 			SyncMode: "interactive", WritePolicy: "writeback", Exclusive: true, WriteCacheFreeRatio: -1,
 			LocalRoot: localRoot, LocalOnlyPatterns: []string{boundParent + "/" + localFile, boundParent + "/" + localDir},

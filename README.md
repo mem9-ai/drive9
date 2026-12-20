@@ -183,35 +183,63 @@ drive9 fs layer merge "$layer"
 To discard an unmounted attempt, run `drive9 fs layer rm "$layer"`.
 If the merge reports a conflict, inspect the layer with `drive9 fs layer inspect "$layer"`.
 
-### Published tools on a FUSE mount
+### Published filesystems
 
-Publish each working layer on the producer drive. Use the returned IDs on a consumer
-drive in the same region. Start a Unix FUSE mount with whole-drive credentials and
-enable local tool mappings.
+Publishing a Shared Live Drive makes its entire Main permanently read-only.
+It keeps the Drive ID, keys, object prefix and quota. Check hidden files and
+remove any secrets from Main. Finish and flush writes, then unmount all
+writable mounts on every host, including Working Layers. Read-only mounts
+can stay connected. If `PUBLISH_ACTIVE_MOUNT` persists, confirm lease release
+or expiry before retrying manually. For `PUBLISH_BUSY`, let the writer finish.
 
-~~~sh
-# Producer
-L1=$(drive9 fs layer publish "$first_working_layer_id")
-L2=$(drive9 fs layer publish "$second_working_layer_id")
+Use control-plane credentials to publish A and create an independent writable
+successor B. The creation request waits for the copy. Protect the first
+successful response because it contains B's one-time Owner key.
 
-# Consumer
-drive9 mount --mode=fuse --published-tools :/ ./work
-drive9 fs layer bind --mount ./work "$L1" /deps/go
-drive9 fs layer binding --mount ./work --json /deps/go
-drive9 fs layer bind --mount ./work --expected-layer-id "$L1" "$L2" /deps/go
-drive9 fs layer unbind --mount ./work --expected-layer-id "$L2" /deps/go
-~~~
+```bash
+drive9 admin tenant publish --tenant-id A
+drive9 admin tenant create --from-published A --json
+```
 
-The path starts at the mount root. Each command controls just the named mount,
-including when two mounts use the same drive. A first bind expects an empty slot.
-Switching and unbinding check the expected ID. Retry the same operation after a
-lost response or query the mapping first. An absent mapping makes the query fail.
-The mount restores its saved selection on restart. Use
-`--published-tool /deps/go=layer_id` to seed a new mount.
+Save the request UUID printed to stderr. A timeout does not cancel accepted
+work. If delivery is uncertain, set `REQUEST_ID` to that original UUID, then
+check the job or retry the same request.
 
-Tool files are read-only. Existing descriptors keep their version across a switch.
-Local overlay rules take precedence. Ordinary drive API calls still see the
-consumer's own files, which become visible through the mount again after unbinding.
+```bash
+RESTORE_ID="rs_${REQUEST_ID//-/}"
+drive9 admin tenant restore-jobs --tenant-id A --restore-id "$RESTORE_ID" --json
+drive9 admin tenant create --from-published A --request-id "$REQUEST_ID" --json
+```
+
+A successful replay reports B's current status without a key. If the first
+key was lost, confirm the job is ready and B is active and manageable.
+Identify the lost key uniquely by token ID, revoke it, then use
+`drive9 admin tenant generate-token --tenant-id B`. If the job failed or
+rolled back, start a new attempt with a fresh UUID. The name can be reused
+subject to availability and quota. You do not have to delete B first.
+
+Consumers use their own Drive Owner credential on a Main-view FUSE mount in the
+same organization and region. A bind shadows the target path with one immutable
+Published FS; the path below the mount root must be canonical and must not
+overlap another binding.
+
+```bash
+drive9 fs bind --mount /workspace A /.deps
+drive9 fs binding --mount /workspace --json /.deps
+drive9 fs unbind --mount /workspace --expected-fs-id A /.deps
+```
+
+Bind and binding return `{"path":"/.deps","fs_id":"A","read_only":true}`.
+Unbind returns `{"path":"/.deps","status":"unbound"}`. A different ID at an
+already bound path is rejected: unbind the old version before binding the next.
+Unbinding restores the consumer's original directory. Absent mappings are not
+silently restored from old Layer state.
+
+AgentCore exec selects a Published FS explicitly and keeps the main workspace:
+
+```bash
+drive9 exec --sandbox agentcore --deps A -- tmux -V
+```
 
 ### Vault and Journal Surfaces
 

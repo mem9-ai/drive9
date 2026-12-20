@@ -2,8 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,36 +11,11 @@ import (
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
 
-func runToolMounts(args []string) error {
-	var update *mountcontrol.ToolMountUpdate
-	switch len(args) {
-	case 1:
-	case 4:
-		if args[2] == "" || args[3] == "" {
-			return errors.New("use - for an absent layer ID")
-		}
-		update = &mountcontrol.ToolMountUpdate{Path: args[1], LayerID: args[2], ExpectedLayerID: args[3]}
-		if update.LayerID == "-" {
-			update.LayerID = ""
-		}
-		if update.ExpectedLayerID == "-" {
-			update.ExpectedLayerID = ""
-		}
-	default:
-		return fmt.Errorf("usage: drive9 mount tool-mounts <mountpoint> [<path> <layer-id|-> <expected-layer-id|->]")
-	}
-	tools, err := requestToolMounts(args[0], update)
-	if err != nil {
-		return err
-	}
-	return json.NewEncoder(os.Stdout).Encode(tools)
-}
-
-// A supervisor may have recorded a socket in another runtime directory.
-// Resolve the named mount before any write. Never try a second writer.
-func requestToolMounts(point string, update *mountcontrol.ToolMountUpdate) (map[string]string, error) {
+// requestFSBindings resolves the selected local FUSE mount and sends one
+// fs-bindings operation over its existing local control socket.
+func requestFSBindings(point string, update *mountcontrol.FSBindingUpdate) (map[string]string, error) {
 	if strings.TrimSpace(point) == "" {
-		return nil, errors.New("a local FUSE mountpoint is required")
+		return nil, fmt.Errorf("a local FUSE mountpoint is required")
 	}
 	point, err := filepath.Abs(backgroundMountStatePoint(point))
 	if err != nil {
@@ -82,9 +55,9 @@ func requestToolMounts(point string, update *mountcontrol.ToolMountUpdate) (map[
 	if socket == "" {
 		return nil, fmt.Errorf("no control socket for mount %q", point)
 	}
-	resp, err := mountcontrol.RequestToolMounts(context.Background(), socket, point, update)
+	resp, err := mountcontrol.RequestFSBindings(context.Background(), socket, point, update)
 	if err != nil {
 		return nil, fmt.Errorf("mount %q: %w", point, err)
 	}
-	return resp.ToolMounts, nil
+	return resp.FSBindings, nil
 }

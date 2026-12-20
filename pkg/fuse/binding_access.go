@@ -8,7 +8,6 @@ import (
 
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 
-	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fs"
 )
 
@@ -109,7 +108,7 @@ func (f *FS) tryPublishedAccess(ctx context.Context, input *gofuse.AccessIn) (go
 		scoped = scoped || f.publishedBatchPath(alias)
 		epochs[alias] = [2]uint64{f.epoch.Epoch(alias), f.epoch.Epoch(parentDir(alias))}
 	}
-	bound := scoped && client.IsPublishedResourceID(old.ResourceID)
+	bound := scoped && fs.HasPublishedFSIdentity(old.ResourceID, old.PublishedFSID)
 	checkAliases := bound && f.tracksOverlayPermissions()
 	caller := fs.CallerFrom(input.InHeader)
 	var attr *fs.Attr
@@ -146,7 +145,7 @@ func (f *FS) tryPublishedAccess(ctx context.Context, input *gofuse.AccessIn) (go
 		case res.Attr == nil:
 			status = gofuse.EIO
 		case (bound && res.Attr.ResourceID != old.ResourceID) ||
-			(scoped && !bound && client.IsPublishedResourceID(res.Attr.ResourceID)):
+			(scoped && !bound && fs.HasPublishedFSIdentity(res.Attr.ResourceID, res.Attr.PublishedFSID)):
 			status = gofuse.Status(syscall.ESTALE)
 		default:
 			if bound && hint == nil && res.Attr.HasMode {
@@ -352,7 +351,7 @@ func (f *FS) finishPermissionSetAttr(old *InodeEntry, gen uint64, op *fs.Op, dis
 	invalidate := rolledBack || appliedUnsettled || !entry.HasMode || (!settled && (dispatchOK || outcome != 0))
 	row := fs.DirEntryInfo{
 		IsDir: entry.IsDir, Size: entry.Size, Mode: entry.Mode, HasMode: true,
-		Mtime: entry.Mtime, Rev: entry.Revision, Nlink: entry.Nlink, ResourceID: entry.ResourceID,
+		Mtime: entry.Mtime, Rev: entry.Revision, Nlink: entry.Nlink, ResourceID: entry.ResourceID, PublishedFSID: entry.PublishedFSID,
 		Uid: entry.Uid, HasUID: entry.HasUID, Gid: entry.Gid, HasGID: entry.HasGID, LocalMutation: true,
 	}
 	for alias := range entry.Paths {

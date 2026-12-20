@@ -1204,14 +1204,20 @@ func TestDispatchMCP(t *testing.T) {
 	}
 }
 
-func TestRenderDrive9VisualHelpToolMounts(t *testing.T) {
+func TestRenderDrive9VisualHelpPublishedFSBindings(t *testing.T) {
 	out := renderDrive9VisualHelp(false)
-	for _, want := range []string{"--published-tools", "--published-tool PATH=LAYER_ID", "layer bind --mount <mountpoint>", "layer binding --mount <mountpoint>", "layer unbind --mount <mountpoint> --expected-layer-id ID"} {
+	for _, want := range []string{
+		"bind --mount <mountpoint> [--json] <fs-id> <path>",
+		"binding --mount <mountpoint> [--json] <path>",
+		"unbind --mount <mountpoint> [--expected-fs-id ID] [--json] <path>",
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q", want)
 		}
 	}
-	if strings.Contains(out, "layer unbind [--if-match") {
-		t.Error("retired server binding flag")
+	for _, retired := range []string{"--published-tool", "fs layer publish", "layer bind --mount", "layer binding --mount", "layer unbind --mount"} {
+		if strings.Contains(out, retired) {
+			t.Errorf("retired Published Layer help remains: %q", retired)
+		}
 	}
 }

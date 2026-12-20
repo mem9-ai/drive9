@@ -33,10 +33,6 @@ func Layer(c *client.Client, args []string) error {
 		return LayerInspect(c, args[1:])
 	case "fork":
 		return LayerFork(c, args[1:])
-	case "publish":
-		return layerPublish(c, args[1:])
-	case "bind", "binding", "unbind":
-		return layerBinding(args[0], args[1:])
 	case "merge":
 		return LayerMerge(c, args[1:])
 	case "rm", "delete":
@@ -47,7 +43,7 @@ func Layer(c *client.Client, args []string) error {
 }
 
 func layerUsage() string {
-	return "usage: drive9 fs layer <create|ls|inspect|fork|publish|bind|binding|unbind|merge|rm>\n  bind, binding and unbind require --mount <local-mountpoint>. Paths start at the mount root."
+	return "usage: drive9 fs layer <create|ls|inspect|fork|merge|rm>"
 }
 
 func LayerCreate(c *client.Client, args []string) error {
@@ -61,7 +57,7 @@ func LayerCreate(c *client.Client, args []string) error {
 	fs.Var(&tags, "tag", "layer tag key=value (repeatable)")
 	if err := fs.Parse(normalizeHelpFlags(args, fs)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return printLayerHelp(fs, "usage: drive9 fs layer create [flags] <base-root>")
+			return printFSCommandHelp(fs, "usage: drive9 fs layer create [flags] <base-root>")
 		}
 		return err
 	}
@@ -112,7 +108,7 @@ func LayerList(c *client.Client, args []string) error {
 	asJSON := fs.Bool("json", false, "print JSON")
 	if err := fs.Parse(normalizeHelpFlags(args, fs)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return printLayerHelp(fs, "usage: drive9 fs layer ls [flags]")
+			return printFSCommandHelp(fs, "usage: drive9 fs layer ls [flags]")
 		}
 		return err
 	}
@@ -157,7 +153,7 @@ func LayerInspect(c *client.Client, args []string) error {
 	asJSON := fs.Bool("json", false, "print JSON")
 	if err := fs.Parse(normalizeHelpFlags(args, fs)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return printLayerHelp(fs, "usage: drive9 fs layer inspect [flags] <layer>")
+			return printFSCommandHelp(fs, "usage: drive9 fs layer inspect [flags] <layer>")
 		}
 		return err
 	}
@@ -209,7 +205,7 @@ func LayerFork(c *client.Client, args []string) error {
 	fs.Var(&tags, "tag", "child layer tag key=value (repeatable)")
 	if err := fs.Parse(normalizeHelpFlags(args, fs)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return printLayerHelp(fs, "usage: drive9 fs layer fork [flags] <parent-layer>")
+			return printFSCommandHelp(fs, "usage: drive9 fs layer fork [flags] <parent-layer>")
 		}
 		return err
 	}
@@ -246,7 +242,7 @@ func LayerMerge(c *client.Client, args []string) error {
 	asJSON := fs.Bool("json", false, "print JSON")
 	if err := fs.Parse(normalizeHelpFlags(args, fs)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return printLayerHelp(fs, "usage: drive9 fs layer merge [--json] <layer>")
+			return printFSCommandHelp(fs, "usage: drive9 fs layer merge [--json] <layer>")
 		}
 		return err
 	}
@@ -271,7 +267,7 @@ func LayerDelete(c *client.Client, args []string) error {
 	asJSON := fs.Bool("json", false, "print JSON")
 	if err := fs.Parse(normalizeHelpFlags(args, fs)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return printLayerHelp(fs, "usage: drive9 fs layer rm [--force] [--json] <layer>")
+			return printFSCommandHelp(fs, "usage: drive9 fs layer rm [--force] [--json] <layer>")
 		}
 		return err
 	}
@@ -289,7 +285,7 @@ func LayerDelete(c *client.Client, args []string) error {
 	return nil
 }
 
-func printLayerHelp(fs *flag.FlagSet, lines ...string) error {
+func printFSCommandHelp(fs *flag.FlagSet, lines ...string) error {
 	for _, line := range lines {
 		_, _ = fmt.Fprintln(os.Stderr, line)
 	}

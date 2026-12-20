@@ -26,14 +26,14 @@ const (
 	publishedSmallDirMaxBatchResponse = 4 << 20 // Base64 data and JSON metadata.
 )
 
-// ErrPublishedViewChanged indicates mismatched directory or layer identity.
-var ErrPublishedViewChanged = errors.New("published layer or directory changed")
+// ErrPublishedViewChanged indicates mismatched directory or Published FS identity.
+var ErrPublishedViewChanged = errors.New("published FS or directory changed")
 
-// PublishedSmallDir holds verified directory rows from a single layer.
+// PublishedSmallDir holds verified directory rows from one Published FS.
 // When Complete is false, Entries is a nonempty prefix of the directory and
 // cannot establish that other names are absent.
 type PublishedSmallDir struct {
-	LayerID  string
+	FSID     string
 	Entries  []FileInfo
 	Complete bool
 }
@@ -46,7 +46,7 @@ type PublishedSmallDirEntry struct {
 	Complete bool
 }
 
-// ListPublishedSmallDir walks a bounded directory in the selected published layer.
+// ListPublishedSmallDir walks a bounded directory in the selected Published FS.
 // A checkpoint after page four can serve positive entries while the walk continues.
 func (c *Client) ListPublishedSmallDir(ctx context.Context, dir string, onPrefix ...func(PublishedSmallDir)) (PublishedSmallDir, error) {
 	first, err := c.LookupPublished(ctx, dir)
@@ -60,7 +60,7 @@ func (c *Client) walkPublishedDirectory(ctx context.Context, dir string, first l
 	load func(context.Context, string, int64) (listPage, error), onPrefix []func(PublishedSmallDir),
 ) (PublishedSmallDir, error) {
 	remaining := int64(publishedSmallDirMaxListBytes)
-	result := PublishedSmallDir{LayerID: c.publishedLayer, Entries: make([]FileInfo, 0)}
+	result := PublishedSmallDir{FSID: c.publishedFSID, Entries: make([]FileInfo, 0)}
 	names := make(map[string]bool)
 	cursors := make(map[string]bool)
 	checkpoints := slices.ContainsFunc(onPrefix, func(fn func(PublishedSmallDir)) bool { return fn != nil })
@@ -136,12 +136,12 @@ func publishedSmallDirInterrupted(err error) bool {
 
 // ReadPublishedSmallBatch reads one bounded group of published regular files
 // selected from a confirmed listing. Individual read misses retain their
-// metadata with Complete unset. The layer ID must match the listing.
-func (c *Client) ReadPublishedSmallBatch(ctx context.Context, layerID, dir string, files []FileInfo, maxFileBytes, maxBytes int64) ([]PublishedSmallDirEntry, error) {
+// metadata with Complete unset. The Published FS ID must match the listing.
+func (c *Client) ReadPublishedSmallBatch(ctx context.Context, fsID, dir string, files []FileInfo, maxFileBytes, maxBytes int64) ([]PublishedSmallDirEntry, error) {
 	if err := c.validatePublishedSmallDirPath(dir); err != nil {
 		return nil, err
 	}
-	if layerID != c.publishedLayer {
+	if fsID != c.publishedFSID {
 		return nil, ErrPublishedViewChanged
 	}
 	if len(files) > MaxBatchReadSmallPaths || maxFileBytes < 0 || maxBytes < 0 {
@@ -155,7 +155,7 @@ func (c *Client) ReadPublishedSmallBatch(ctx context.Context, layerID, dir strin
 	for _, file := range files {
 		mode := file.Mode & syscall.S_IFMT
 		if !validPublishedDirName(file.Name) || names[file.Name] || file.IsDir || !file.HasMode ||
-			(mode != 0 && mode != syscall.S_IFREG) || !IsPublishedResourceID(file.ResourceID) ||
+			(mode != 0 && mode != syscall.S_IFREG) || file.ResourceID == "" ||
 			file.Revision <= 0 || file.Size < 0 || file.Size > maxFileBytes {
 			return nil, fmt.Errorf("invalid published small file %q in %q", file.Name, dir)
 		}
@@ -176,7 +176,7 @@ func (c *Client) ReadPublishedSmallBatch(ctx context.Context, layerID, dir strin
 	for i, result := range results {
 		e := &entries[i]
 		e.FileInfo = files[i]
-		if result.Status == http.StatusOK && result.Error == "" && result.Revision == e.Revision &&
+		if result.Status == http.StatusOK && result.OK() && result.Revision == e.Revision &&
 			result.Size == e.Size && int64(len(result.Data)) == e.Size {
 			e.Data, e.Complete = result.Data, true
 		}
@@ -186,8 +186,8 @@ func (c *Client) ReadPublishedSmallBatch(ctx context.Context, layerID, dir strin
 
 func (c *Client) validatePublishedSmallDirPath(dir string) error {
 	canonical, err := pathutil.Canonicalize(dir)
-	if c.publishedLayer == "" || err != nil || canonical != dir {
-		return fmt.Errorf("expected a canonical path in a published layer, got %q", dir)
+	if c.publishedFSID == "" || err != nil || canonical != dir {
+		return fmt.Errorf("expected a canonical path in a Published FS, got %q", dir)
 	}
 	return nil
 }

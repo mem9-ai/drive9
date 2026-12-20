@@ -18,6 +18,7 @@ import (
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
+	"github.com/mem9-ai/drive9/pkg/publishedfs"
 )
 
 // Exit statuses for outcomes that are not the remote command's own status.
@@ -37,7 +38,7 @@ const execUsage = `usage: drive9 exec [flags] [--] command [arg...]
        drive9 exec [flags] 'shell command line'
 
 Run a command remotely against your drive9 drive at /workspace.
-The server selects a lightweight executor or a sandbox before starting.
+By default, the server selects the executor and sandbox provider.
 Output streams live; a completed command keeps its own exit status.
 Executor failures (including resource limits) return 125 with a diagnostic;
 they are not a command result such as grep's 1 for no matches. Output or writes
@@ -53,11 +54,14 @@ flags:
   -e, --env KEY[=VALUE]    set an environment variable; KEY alone copies it from here
   -t, --timeout DURATION   stop the command after DURATION (default: server default)
       --fresh              start in a new sandbox instead of reusing the warm one
+      --sandbox PROVIDER   select a sandbox provider (e.g. agentcore)
+      --deps ID            use a read-only Published FS (main view only)
       --layer REF          use a LayerFS layer view (layer ID, name, or tag:key=value)
       --read-only          mount the workspace read-only
   -v, --verbose            show the executor, working directory, and duration
 
 examples:
+  drive9 exec --sandbox agentcore --deps A -- tmux -V
   drive9 exec npm test
   drive9 exec -w repo 'npm ci && npm test'
   drive9 exec -e CI=1 -e GITHUB_TOKEN -t 20m -- make -j8 test
@@ -83,6 +87,8 @@ func (e *execStatusError) ExitCode() int { return e.code }
 type execOptions struct {
 	workspace    string
 	workspaceSet bool
+	sandbox      string
+	depsFSID     string
 	layer        string
 	// layerResolved is set once layer holds a resolved layer ID.
 	layerResolved bool
@@ -155,6 +161,9 @@ func Exec(args []string) error {
 // resolveExecLayer turns a layer name or tag ref, from --layer or from the
 // local mount, into the layer ID the runtime takes. It resolves at most once.
 func resolveExecLayer(ctx context.Context, options *execOptions, rt execRuntime) error {
+	if options.depsFSID != "" && options.layer != "" {
+		return errors.New("--deps requires the main view and cannot be used with --layer (including an inherited mount layer)")
+	}
 	if options.layer == "" || options.layerResolved {
 		return nil
 	}
@@ -422,6 +431,26 @@ func parseExecArgs(args []string) (execOptions, error) {
 	}
 	fs.Var(&env, "e", "")
 	fs.Var(&env, "env", "")
+	fs.Func("sandbox", "", func(value string) error {
+		if flagProvided(fs, "sandbox") {
+			return errors.New("--sandbox specified multiple times")
+		}
+		if strings.TrimSpace(value) == "" {
+			return errors.New("--sandbox requires a provider name")
+		}
+		options.sandbox = value
+		return nil
+	})
+	fs.Func("deps", "", func(value string) error {
+		if flagProvided(fs, "deps") {
+			return errors.New("--deps specified multiple times")
+		}
+		if err := publishedfs.ValidateID(value); err != nil {
+			return fmt.Errorf("--deps: %w", err)
+		}
+		options.depsFSID = value
+		return nil
+	})
 	fs.Func("layer", "", func(value string) error {
 		if flagProvided(fs, "layer") {
 			return errors.New("--layer specified multiple times")
@@ -472,8 +501,8 @@ func (options execOptions) request(rt execRuntime) (client.ExecRequest, error) {
 	}
 	env = withColorEnvironment(env, rt.stdoutTTY, lookup)
 	request := client.ExecRequest{
-		Cwd: options.cwd, Env: env, Fresh: options.fresh,
-		Workspace: client.RuntimeWorkspace{Root: root, LayerID: options.layer, ReadOnly: options.readOnly},
+		Cwd: options.cwd, Env: env, Fresh: options.fresh, Sandbox: options.sandbox,
+		Workspace: client.RuntimeWorkspace{Root: root, LayerID: options.layer, DepsFSID: options.depsFSID, ReadOnly: options.readOnly},
 	}
 	if options.timeout > 0 {
 		request.TimeoutMS = options.timeout.Milliseconds()

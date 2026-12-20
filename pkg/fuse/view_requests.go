@@ -34,11 +34,11 @@ func (v *viewRequestFS) SetDebug(debug bool) {
 	v.currentTarget().fs.SetDebug(debug)
 }
 
-// Resolve an inode only on tool mounts. Whole-view admission can reject
+// Resolve an inode only on Published FS bindings. Whole-view admission can reject
 // a request before its kernel payload is available.
 func (v *viewRequestFS) requestPath(node func() uint64, name string) viewPath {
 	f, ok := v.currentTarget().fs.(*FS)
-	if !ok || f.tools == nil {
+	if !ok || f.bindings == nil {
 		return viewPath{}
 	}
 	ino := node()
@@ -152,7 +152,7 @@ func (v *viewRequestFS) Rename(cancel <-chan struct{}, input *gofuse.RenameIn, o
 	}
 	defer leave()
 	target := v.currentTarget().fs
-	if f, ok := target.(*FS); ok && f.tools != nil && from.path != "" && to.path != "" {
+	if f, ok := target.(*FS); ok && f.bindings != nil && from.path != "" && to.path != "" {
 		if !v.admission.waitForCreates(cancel, from.path, to.path) {
 			return gofuse.EINTR
 		}
@@ -241,7 +241,7 @@ func (v *viewRequestFS) Create(cancel <-chan struct{}, input *gofuse.CreateIn, n
 	}
 	defer leave()
 	target := v.currentTarget().fs
-	if f, ok := target.(*FS); ok && f.tools != nil {
+	if f, ok := target.(*FS); ok && f.bindings != nil {
 		return f.create(cancel, input, name, out, child.path, &v.admission)
 	}
 	return target.Create(cancel, input, name, out)
@@ -266,7 +266,7 @@ func (m *InodeToPath) handlePathsLocked(ino uint64, path string) []viewPath {
 
 func (v *viewRequestFS) inodePaths(node func() uint64, mutation bool) []viewPath {
 	f, ok := v.currentTarget().fs.(*FS)
-	if !ok || f.tools == nil {
+	if !ok || f.bindings == nil {
 		return nil
 	}
 	f.inodes.mu.RLock()
@@ -286,7 +286,7 @@ func (v *viewRequestFS) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *
 	}
 	defer leave()
 	target := v.currentTarget().fs
-	if f, ok := target.(*FS); ok && f.tools != nil {
+	if f, ok := target.(*FS); ok && f.bindings != nil {
 		if len(paths) == 0 {
 			return gofuse.EAGAIN
 		}
@@ -343,7 +343,7 @@ func (v *viewRequestFS) SetLkw(cancel <-chan struct{}, input *gofuse.LkIn) (code
 // A detached name is safe for admission only. Never use it to dispatch an operation.
 func (v *viewRequestFS) enterInodeCleanup(ino, fh uint64) func() {
 	f, ok := v.currentTarget().fs.(*FS)
-	if !ok || f.tools == nil {
+	if !ok || f.bindings == nil {
 		return v.admission.enterCleanup()
 	}
 	var path string

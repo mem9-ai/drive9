@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,10 +25,13 @@ type execTestRequest struct {
 	Argv      []string          `json:"argv"`
 	Cwd       string            `json:"cwd"`
 	Env       map[string]string `json:"env"`
+	Sandbox   json.RawMessage   `json:"sandbox"`
+	Fresh     bool              `json:"fresh"`
 	TimeoutMS int64             `json:"timeout_ms"`
 	Workspace struct {
 		Root     string `json:"root"`
 		LayerID  string `json:"layer_id"`
+		DepsFSID string `json:"deps_fs_id"`
 		ReadOnly bool   `json:"read_only"`
 	} `json:"workspace"`
 }
@@ -122,7 +126,7 @@ func TestExecWithoutDashDashAndDefaults(t *testing.T) {
 	if _, _, err := runExecForTest(t, t.Context(), "npm", "test", "--watch=false"); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(request.Argv, " ") != "npm test --watch=false" || request.Workspace.Root != "/" || request.Cwd != "" {
+	if strings.Join(request.Argv, " ") != "npm test --watch=false" || request.Workspace.Root != "/" || request.Cwd != "" || request.Sandbox != nil {
 		t.Fatalf("request = %#v", request)
 	}
 }
@@ -359,6 +363,9 @@ func TestExecUsageErrors(t *testing.T) {
 		t.Fatalf("help error = %v", err)
 	}
 	for _, args := range [][]string{
+		{"--sandbox=", "true"},
+		{"--sandbox", " ", "true"},
+		{"--sandbox", "agentcore", "--sandbox", "agentcore", "true"},
 		{"--persistence=full_root", "true"},
 		{"--cpu-millis=1000", "true"},
 		{"-w", "../escape", "true"},
@@ -366,6 +373,81 @@ func TestExecUsageErrors(t *testing.T) {
 		if _, _, err := runExecForTest(t, t.Context(), args...); err == nil {
 			t.Errorf("%q accepted", args)
 		}
+	}
+}
+
+const execDepsID = "tenant-A"
+
+func TestExecDeps(t *testing.T) {
+	for _, args := range [][]string{
+		{"--deps="}, {"--deps", " "}, {"--deps", " tenant-A"},
+		{"--deps", "-deps"}, {"--deps", "--help"}, {"--deps", "a.b"}, {"--deps", strings.Repeat("a", 65)},
+		{"--deps", execDepsID, "--deps", execDepsID},
+	} {
+		if _, err := parseExecArgs(append(args, "true")); err == nil {
+			t.Errorf("accepted %q", args)
+		}
+	}
+	if err := runExec(t.Context(), []string{"--layer", "feature", "--deps", execDepsID, "true"}, execRuntime{}); err == nil || !strings.Contains(err.Error(), "--deps") {
+		t.Fatalf("explicit layer conflict: %v", err)
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != "POST" || r.URL.Path != "/v1/runtime/exec" || string(bytes.TrimSpace(body)) != `{"argv":["jq","--version"],"workspace":{"root":"/repo","deps_fs_id":"tenant-A"}}` {
+			t.Errorf("%s %s: %s %v", r.Method, r.URL, body, err)
+		}
+		http.Error(w, `{"error":"dependency denied"}`, http.StatusForbidden)
+	}))
+	defer srv.Close()
+	useExecServer(t, srv.URL)
+	_, _, err := runExecForTest(t, t.Context(), "-w", "repo", "--deps", execDepsID, "--", "jq", "--version")
+	if calls.Load() != 1 || err == nil || !strings.Contains(err.Error(), "dependency denied") {
+		t.Fatalf("calls=%d err=%v", calls.Load(), err)
+	}
+}
+
+func TestExecDepsPreservesOptionsAndExit(t *testing.T) {
+	req, _ := execTestServer(t, execStarted,
+		`{"type":"stdout","execution_id":"rex_12345678","data_base64":"b3V0"}`,
+		`{"type":"exit","execution_id":"rex_12345678","exit_code":7,"duration_ms":5}`)
+	out, _, err := runExecForTest(t, t.Context(), "--deps", execDepsID, "--fresh", "--read-only", "-C", "src", "-e", "A=B", "-t", "2m", "--", "jq", "--version")
+	var status *execExitError
+	if !errors.As(err, &status) || status.ExitCode() != 7 || out != "out" {
+		t.Fatalf("out=%q err=%v", out, err)
+	}
+	if !req.Fresh || !req.Workspace.ReadOnly || req.Workspace.DepsFSID != execDepsID || req.Cwd != "src" || req.Env["A"] != "B" || req.TimeoutMS != 120000 {
+		t.Fatalf("request=%+v", req)
+	}
+}
+
+func TestExecSandboxAgentCore(t *testing.T) {
+	for _, deps := range []string{"", execDepsID} {
+		args := []string{"--sandbox", "agentcore"}
+		if deps != "" {
+			args = append(args, "--deps", deps)
+		}
+		req, _ := execTestServer(t, execStarted, execExit0)
+		if _, _, err := runExecForTest(t, t.Context(), append(args, "--", "tmux", "-V")...); err != nil {
+			t.Fatal(err)
+		}
+		if string(req.Sandbox) != `"agentcore"` || req.Workspace.DepsFSID != deps || strings.Join(req.Argv, " ") != "tmux -V" {
+			t.Errorf("deps=%q request=%+v", deps, req)
+		}
+	}
+}
+
+func TestExecStartErrorPreservesManifestLine(t *testing.T) {
+	const message = `MANIFEST line 3: source not found "bin/tmux"`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":`+strconv.Quote(message)+`}`, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	useExecServer(t, srv.URL)
+	_, _, err := runExecForTest(t, t.Context(), "--sandbox", "agentcore", "--deps", execDepsID, "--", "tmux", "-V")
+	if err == nil || !strings.Contains(err.Error(), message) || !strings.Contains(err.Error(), "line 3") {
+		t.Fatalf("error=%v", err)
 	}
 }
 

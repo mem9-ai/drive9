@@ -59,6 +59,7 @@ func TestCloseSyncFlushMapsHTTPStatusErrors(t *testing.T) {
 		{"429_to_eagain", http.StatusTooManyRequests, `{"error":"rate limited"}`, gofuse.Status(syscall.EAGAIN)},
 		{"413_to_efbig", http.StatusRequestEntityTooLarge, `{"error":"too large"}`, gofuse.Status(syscall.EFBIG)},
 		{"403_to_eacces", http.StatusForbidden, `{"error":"forbidden"}`, gofuse.EACCES},
+		{"published_403_to_erofs", http.StatusForbidden, `{"code":"FS_READ_ONLY","error":"frozen"}`, gofuse.Status(syscall.EROFS)},
 		{"409_revision_conflict_to_eio", http.StatusConflict, `{"error":"revision conflict: base path exists"}`, gofuse.EIO},
 	}
 
@@ -584,8 +585,8 @@ func TestCloseSyncConflictDurabilityRecoveryLifecycle(t *testing.T) {
 		t.Helper()
 		var (
 			mu          sync.Mutex
-			exists      = true
-			forceReject = true
+			exists            = true
+			forceReject       = true
 			rev         int64 = 1
 			data              = []byte("foreign-v1")
 			putCount    int

@@ -28,7 +28,6 @@ import (
 	"github.com/mem9-ai/drive9/pkg/extensions/localize"
 	"github.com/mem9-ai/drive9/pkg/extensions/specials"
 	"github.com/mem9-ai/drive9/pkg/fs"
-	"github.com/mem9-ai/drive9/pkg/mountcontrol"
 )
 
 func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
@@ -86,15 +85,20 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 		if r.Header.Get(contextHeader) != "" {
 			t.Error("unexpected read token")
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/tokens" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"tokens":[]}`))
+			return
+		}
 		v := 1
 		path := r.URL.Path
-		if id, rel, ok := strings.Cut(strings.TrimPrefix(path, "/v1/published-layers/"), "/v1/fs"); ok && id != "" {
-			if id == secondToolLayer {
+		if id, rel, ok := strings.Cut(strings.TrimPrefix(path, "/v1/published-fs/"), "/v1/fs"); ok && id != "" {
+			if id == secondFSID {
 				v = 2
-			} else if id != fixtureLayer {
+			} else if id != fixtureFSID {
 				t.Errorf("wrong published ID %q", id)
 			}
-			w.Header().Set("X-Drive9-Published-Layer-ID", id)
+			w.Header().Set("X-Drive9-Published-FS-ID", id)
 			if rel == ":batch-read-small" {
 				path = batchURL
 			} else {
@@ -105,7 +109,7 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 				w.Header().Set("X-Dat9-Resource-ID", resource(v, ""))
 				return
 			}
-		} else if path != "/v1/status" && path != "/v1/fs/deps" {
+		} else if path != "/v1/status" && path != "/v1/tokens" && path != "/v1/fs/deps" {
 			t.Errorf("unexpected workspace access %q", path)
 		}
 		req := r.Method + " " + path
@@ -264,9 +268,10 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	callbacks := &viewRequestFS{inner: f}
 	notifier := &viewCacheProbe{}
 	switcher, _, _, _ := viewSwitchFixture(t)
+	switcher.cfg.Server, switcher.cfg.APIKey = server.URL, key
 	switcher.current.fs, switcher.adapter, switcher.baseClient, switcher.notifier = f, callbacks, cl, notifier
-	switchLayer := func(ctx context.Context, id, old string) error {
-		_, err := switcher.toolMounts(ctx, &mountcontrol.ToolMountUpdate{Path: binding, LayerID: id, ExpectedLayerID: old})
+	switchVersion := func(ctx context.Context, id, old string) error {
+		_, err := replaceFSBindingForTest(switcher, ctx, binding, old, id)
 		return err
 	}
 	expectRequests := func(want ...string) {
@@ -374,7 +379,7 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	if _, ok := readCache.ReadCached(cacheKey, revision); ok {
 		t.Fatal("old entry was not evicted")
 	}
-	if err := switchLayer(t.Context(), secondToolLayer, fixtureLayer); err != nil {
+	if err := switchVersion(t.Context(), secondFSID, fixtureFSID); err != nil {
 		t.Fatal(err)
 	}
 	expectRequests()
@@ -416,7 +421,7 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 		t.Fatal("second LIST page was never requested")
 	}
 	refreshDone := make(chan error, 1)
-	go func() { refreshDone <- switchLayer(ctx, fixtureLayer, secondToolLayer) }()
+	go func() { refreshDone <- switchVersion(ctx, fixtureFSID, secondFSID) }()
 	waitFor(t, 2*time.Second, func() bool {
 		callbacks.admission.mu.Lock()
 		defer callbacks.admission.mu.Unlock()
@@ -464,7 +469,7 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	case <-batchCtx.Done():
 		t.Fatal("batch did not reach batch response")
 	}
-	go func() { refreshDone <- switchLayer(batchCtx, secondToolLayer, fixtureLayer) }()
+	go func() { refreshDone <- switchVersion(batchCtx, secondFSID, fixtureFSID) }()
 	waitFor(t, 2*time.Second, func() bool {
 		callbacks.admission.mu.Lock()
 		defer callbacks.admission.mu.Unlock()
@@ -493,7 +498,7 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	if _, ok := f.inodes.GetInode(binding + "/a.go"); ok {
 		t.Fatal("late L1 inode survived the switch")
 	}
-	// The mount generation and explicit layer stay unchanged here. A later
+	// The mount generation and explicit FS ID stay unchanged here. A later
 	// OPENDIR must not join a LIST started before the local path epoch moved.
 	current := lookup(lookup(gofuse.FUSE_ROOT_ID, "deps").NodeId, "go")
 	holdOldEpoch.Store(true)

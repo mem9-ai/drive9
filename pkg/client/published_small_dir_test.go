@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	testPublishedPrefix = "/v1/published-layers/" + testSmallDirLayer + "/v1/fs"
+	testPublishedPrefix = "/v1/published-fs/" + testSmallDirFSID + "/v1/fs"
 	testSmallDir        = "/fmt"
-	testSmallDirLayer   = "layer_01arz3ndektsv4rrffq69g5fav"
+	testSmallDirFSID    = "tnt_01arz3ndektsv4rrffq69g5fav"
 )
 
 type smallDirBatchRequest struct {
@@ -34,7 +34,7 @@ func smallDirClient(t *testing.T, pages map[string]map[string]any, batch func(sm
 		if r.Header.Get("Authorization") != "Bearer consumer-C" {
 			t.Errorf("wrong consumer credential on %s", r.URL.Path)
 		}
-		w.Header().Set("X-Drive9-Published-Layer-ID", testSmallDirLayer)
+		w.Header().Set("X-Drive9-Published-FS-ID", testSmallDirFSID)
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == testPublishedPrefix+testSmallDir:
 			calls = append(calls, "list")
@@ -66,7 +66,7 @@ func smallDirClient(t *testing.T, pages map[string]map[string]any, batch func(sm
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return publishedClientForTest(t, srv.URL, "consumer-C", testSmallDirLayer), func() []string {
+	return publishedClientForTest(t, srv.URL, "consumer-C", testSmallDirFSID), func() []string {
 		mu.Lock()
 		defer mu.Unlock()
 		return slices.Clone(calls)
@@ -74,12 +74,12 @@ func smallDirClient(t *testing.T, pages map[string]map[string]any, batch func(sm
 }
 
 func smallDirFile(name string, size int64) FileInfo {
-	return FileInfo{Name: name, Size: size, Mode: 0o444, HasMode: true, ResourceID: "published_" + name, Revision: 17}
+	return FileInfo{Name: name, Size: size, Mode: 0o444, HasMode: true, ResourceID: "published_" + name, Revision: 17, PublishedFSID: testSmallDirFSID}
 }
 
 func publishedClientForTest(t *testing.T, server, consumer, id string) *Client {
 	t.Helper()
-	c, err := New(server, consumer).WithPublishedLayer(id)
+	c, err := New(server, consumer).WithPublishedFS(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,8 +100,8 @@ func TestListPublishedSmallDirPages(t *testing.T) {
 	}
 	cl, calls := smallDirClient(t, pages, nil)
 	got, err := cl.ListPublishedSmallDir(t.Context(), testSmallDir)
-	if err != nil || !got.Complete || got.LayerID != testSmallDirLayer || !slices.Equal(got.Entries, rows) {
-		t.Fatalf("list: %v, binding %+v, rows %d", err, got.LayerID, len(got.Entries))
+	if err != nil || !got.Complete || got.FSID != testSmallDirFSID || !slices.Equal(got.Entries, rows) {
+		t.Fatalf("list: %v, binding %+v, rows %d", err, got.FSID, len(got.Entries))
 	}
 	if want := []string{"list", "list", "list"}; !slices.Equal(calls(), want) {
 		t.Fatalf("requests = %v, want %v", calls(), want)
@@ -146,8 +146,8 @@ func TestListPublishedSmallDirConfirmedCheckpoint(t *testing.T) {
 			cl, calls := smallDirClient(t, pages, nil)
 			var notified bool
 			got, err := cl.ListPublishedSmallDir(t.Context(), testSmallDir, func(prefix PublishedSmallDir) {
-				if !tc.wantPrefix || notified || prefix.Complete || prefix.LayerID != testSmallDirLayer || !slices.Equal(prefix.Entries, rows[:512]) {
-					t.Fatalf("invalid checkpoint: binding %+v, rows %d, complete %v", prefix.LayerID, len(prefix.Entries), prefix.Complete)
+				if !tc.wantPrefix || notified || prefix.Complete || prefix.FSID != testSmallDirFSID || !slices.Equal(prefix.Entries, rows[:512]) {
+					t.Fatalf("invalid checkpoint: binding %+v, rows %d, complete %v", prefix.FSID, len(prefix.Entries), prefix.Complete)
 				}
 				if want := []string{"list", "list", "list", "list"}; !slices.Equal(calls(), want) {
 					t.Fatalf("checkpoint requests = %v, want %v", calls(), want)
@@ -164,8 +164,8 @@ func TestListPublishedSmallDirConfirmedCheckpoint(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || got.Complete != tc.wantComplete || got.LayerID != testSmallDirLayer || !slices.Equal(got.Entries, rows[:tc.wantRows]) {
-				t.Fatalf("list: %v, binding %+v, rows %d, complete %v", err, got.LayerID, len(got.Entries), got.Complete)
+			if err != nil || got.Complete != tc.wantComplete || got.FSID != testSmallDirFSID || !slices.Equal(got.Entries, rows[:tc.wantRows]) {
+				t.Fatalf("list: %v, binding %+v, rows %d, complete %v", err, got.FSID, len(got.Entries), got.Complete)
 			}
 		})
 	}
@@ -215,7 +215,7 @@ func TestListPublishedSmallDirBoundaries(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || got.Complete || got.LayerID != testSmallDirLayer || !slices.Equal(got.Entries, rows[:tc.rows]) || len(calls()) != len(tc.pads) {
+			if err != nil || got.Complete || got.FSID != testSmallDirFSID || !slices.Equal(got.Entries, rows[:tc.rows]) || len(calls()) != len(tc.pads) {
 				t.Fatalf("list = %+v, %v, requests = %v", got, err, calls())
 			}
 		})
@@ -251,7 +251,7 @@ func TestReadPublishedSmallBatchPreservesPerFileFallback(t *testing.T) {
 			{Path: req.Paths[4], Status: 200, Size: 2, Revision: 17, Data: []byte("v")},
 		}
 	})
-	got, err := cl.ReadPublishedSmallBatch(t.Context(), testSmallDirLayer, testSmallDir, rows, 5, 15)
+	got, err := cl.ReadPublishedSmallBatch(t.Context(), testSmallDirFSID, testSmallDir, rows, 5, 15)
 	if err != nil || len(got) != len(rows) || !slices.Equal(calls(), []string{"batch"}) {
 		t.Fatalf("read: %v, rows %d, requests %v", err, len(got), calls())
 	}
@@ -264,9 +264,9 @@ func TestReadPublishedSmallBatchPreservesPerFileFallback(t *testing.T) {
 	}
 }
 
-func TestReadPublishedSmallBatchRejectsWrongLayer(t *testing.T) {
+func TestReadPublishedSmallBatchRejectsWrongFS(t *testing.T) {
 	cl, calls := smallDirClient(t, nil, nil)
-	_, err := cl.ReadPublishedSmallBatch(t.Context(), "layer_01arz3ndektsv4rrffq69g5faw", testSmallDir, []FileInfo{smallDirFile("x", 1)}, 100, 100)
+	_, err := cl.ReadPublishedSmallBatch(t.Context(), "tnt_01arz3ndektsv4rrffq69g5faw", testSmallDir, []FileInfo{smallDirFile("x", 1)}, 100, 100)
 	if !errors.Is(err, ErrPublishedViewChanged) || len(calls()) != 0 {
 		t.Fatalf("wrong selection: %v, calls %v", err, calls())
 	}
@@ -292,13 +292,13 @@ func TestReadPublishedSmallBatchBoundsAndEmptyFile(t *testing.T) {
 		{"typed symlink", []FileInfo{link}, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := cl.ReadPublishedSmallBatch(t.Context(), testSmallDirLayer, testSmallDir, tc.rows, 100_000, tc.max)
+			got, err := cl.ReadPublishedSmallBatch(t.Context(), testSmallDirFSID, testSmallDir, tc.rows, 100_000, tc.max)
 			if err == nil || got != nil || len(calls()) != 0 {
 				t.Fatalf("read = %+v, %v, requests = %v, want rejected local input", got, err, calls())
 			}
 		})
 	}
-	got, err := cl.ReadPublishedSmallBatch(t.Context(), testSmallDirLayer, testSmallDir, []FileInfo{smallDirFile("empty", 0)}, 1, 1)
+	got, err := cl.ReadPublishedSmallBatch(t.Context(), testSmallDirFSID, testSmallDir, []FileInfo{smallDirFile("empty", 0)}, 1, 1)
 	if err != nil || len(got) != 1 || !got[0].Complete || len(got[0].Data) != 0 || !slices.Equal(calls(), []string{"batch"}) {
 		t.Fatalf("empty read = %+v, %v, requests = %v", got, err, calls())
 	}

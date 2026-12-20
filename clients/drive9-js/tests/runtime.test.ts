@@ -17,6 +17,63 @@ beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
 afterAll(() => server.close());
 
 describe("runtime exec", () => {
+  it("submits sandbox and deps_fs_id on the main view", async () => {
+    server.use(http.post("http://localhost:9009/v1/runtime/exec", async ({ request }) => {
+      const payload = await request.json() as Record<string, unknown>;
+      expect(payload).toEqual({
+        argv: ["tmux", "-V"],
+        workspace: { root: "/", deps_fs_id: "tenant-A" },
+        sandbox: "agentcore",
+      });
+      return new HttpResponse([
+        `{"type":"started","execution_id":"rex_12345678","sandbox":"new"}`,
+        `{"type":"exit","execution_id":"rex_12345678","exit_code":0,"duration_ms":1}`,
+        "",
+      ].join("\n"), { headers: { "Content-Type": "application/x-ndjson" } });
+    }));
+    await expect(new Client("http://localhost:9009", "test-key").exec({
+      argv: ["tmux", "-V"],
+      sandbox: "agentcore",
+      workspace: { root: "/", deps_fs_id: "tenant-A" },
+    })).resolves.toMatchObject({ exitCode: 0 });
+  });
+
+  it("preserves a MANIFEST line in a start rejection", async () => {
+    const message = `MANIFEST line 3: source not found "bin/tmux"`;
+    server.use(http.post("http://localhost:9009/v1/runtime/exec", () =>
+      HttpResponse.json({ error: message }, { status: 400 })));
+    await expect(new Client("http://localhost:9009", "test-key").exec({
+      argv: ["tmux", "-V"], sandbox: "agentcore", workspace: { root: "/", deps_fs_id: "tenant-A" },
+    })).rejects.toMatchObject({ name: "RuntimeStartError", message });
+  });
+
+  it("rejects retired and conflicting dependency selectors before sending", async () => {
+    const client = new Client("http://localhost:9009", "test-key");
+    await expect(client.exec({
+      argv: ["true"],
+      workspace: { root: "/", deps_layer_id: "layer_old" },
+    } as any)).rejects.toBeInstanceOf(RuntimeStartError);
+    await expect(client.exec({
+      argv: ["true"],
+      workspace: { root: "/", layer_id: "layer-still-selected", deps_fs_id: "tenant-A" },
+    })).rejects.toBeInstanceOf(RuntimeStartError);
+    await expect(client.exec({
+      argv: ["true"], workspace: { root: "/", deps_fs_id: " tenant-A" },
+    })).rejects.toBeInstanceOf(RuntimeStartError);
+    await expect(client.exec({
+      argv: ["true"], sandbox: " ", workspace: { root: "/" },
+    })).rejects.toBeInstanceOf(RuntimeStartError);
+  });
+
+  it("enforces the FS Tenant ID grammar for deps_fs_id", async () => {
+    const client = new Client("http://localhost:9009", "test-key");
+    for (const deps of ["-x", "--help", "_x", "a.b", "a b", "a/b", " a", "é", "a".repeat(65)]) {
+      await expect(client.exec({
+        argv: ["true"], workspace: { root: "/", deps_fs_id: deps },
+      })).rejects.toBeInstanceOf(RuntimeStartError);
+    }
+  });
+
   it("streams separate output and returns a nonzero exit", async () => {
     server.use(http.post("http://localhost:9009/v1/runtime/exec", async ({ request }) => {
       expect(request.headers.get("authorization")).toBe("Bearer test-key");
@@ -184,6 +241,43 @@ describe("runtime exec", () => {
     await expect(new Client("http://localhost:9009", "test-key").exec({ argv: ["true"] }))
       .rejects.toBeInstanceOf(RuntimeOutcomeUnknownError);
   });
+  it("distinguishes dependency admission from gateway errors without resubmitting", async () => {
+    const unavailable = '{"code":"PUBLISHED_FS_UNAVAILABLE","error":"published filesystem unavailable"}';
+    const invalid = new TextEncoder().encode(unavailable);
+    invalid[unavailable.indexOf("published")] = 0xff;
+    for (const [status, body, deps, expected] of [
+      [503, unavailable, true, "PUBLISHED_FS_UNAVAILABLE"],
+      [503, unavailable.replace("published filesystem unavailable", "pool unavailable"), true, "PUBLISHED_FS_UNAVAILABLE"],
+      [404, '{"code":"PUBLISHED_FS_NOT_FOUND","error":"gone"}', true, "PUBLISHED_FS_NOT_FOUND"],
+      [404, "", true, "disabled"],
+      [503, unavailable, false, "unknown"],
+      [503, '{"code":"upstream_error","error":"service unavailable"}', true, "unknown"],
+      [502, unavailable, true, "unknown"],
+      [503, '{"Code":"PUBLISHED_FS_UNAVAILABLE","Error":"no"}', true, "unknown"],
+      [503, invalid, true, "unknown"],
+      [503, '{"code":"PUBLISHED_FS_UNAVAILABLE","error":""}', true, "unknown"],
+      [503, '{"code":"PUBLISHED_FS_UNAVAILABLE"}', true, "unknown"],
+      [503, unavailable + " ".repeat(1 << 20), true, "unknown"],
+      [503, unavailable.slice(0, -1), true, "unknown"],
+    ] as const) {
+      let calls = 0;
+      server.use(http.post("http://localhost:9009/v1/runtime/exec", () => {
+        calls++;
+        return new HttpResponse(body, { status, headers: { "Content-Type": "application/json" } });
+      }));
+      const result = new Client("http://localhost:9009", "test-key").exec({
+        argv: ["true"], workspace: deps ? { deps_fs_id: "A" } : {},
+      });
+      if (expected === "unknown") await expect(result).rejects.toBeInstanceOf(RuntimeOutcomeUnknownError);
+      else if (expected === "disabled") await expect(result).rejects.toBeInstanceOf(RuntimeNotEnabledError);
+      else {
+        await expect(result).rejects.toBeInstanceOf(RuntimeStartError);
+        await expect(result).rejects.toMatchObject({ code: expected, message: JSON.parse(String(body)).error });
+      }
+      expect(calls).toBe(1);
+    }
+  });
+
   it("treats redirects and gateway failures as unknown and 4xx as start failures", async () => {
     for (const [status, unknown] of [[300, true], [304, true], [307, true], [502, true], [504, true], [500, true], [408, true], [400, false], [403, false]] as const) {
       server.use(http.post("http://localhost:9009/v1/runtime/exec", () => new HttpResponse(null, { status })));

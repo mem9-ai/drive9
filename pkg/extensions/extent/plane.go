@@ -852,14 +852,15 @@ func attrFromClassicStat(st *client.StatResult) fs.Attr {
 		mode = 0o644
 	}
 	return fs.Attr{
-		Kind:       kind,
-		Mode:       mode,
-		Size:       st.Size,
-		Rev:        st.Revision,
-		Mtime:      st.Mtime,
-		Nlink:      st.Nlink,
-		ResourceID: st.ResourceID,
-		ExtentIno:  st.ExtentIno,
+		Kind:          kind,
+		Mode:          mode,
+		Size:          st.Size,
+		Rev:           st.Revision,
+		Mtime:         st.Mtime,
+		Nlink:         st.Nlink,
+		ResourceID:    st.ResourceID,
+		PublishedFSID: st.PublishedFSID,
+		ExtentIno:     st.ExtentIno,
 	}
 }
 

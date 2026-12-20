@@ -61,7 +61,7 @@ type AdminRestoreFileSystem struct {
 // system it restored from and the file system it created.
 type AdminRestore struct {
 	RestoreID   string                 `json:"restore_id"`
-	BackupID    string                 `json:"backup_id"`
+	BackupID    string                 `json:"backup_id,omitempty"`
 	Source      AdminRestoreFileSystem `json:"source"`
 	Target      AdminRestoreFileSystem `json:"target"`
 	Status      string                 `json:"status"`
@@ -201,23 +201,36 @@ func (c *Client) adminBackupSettingURL(tenantID string) (string, error) {
 // "ambiguous credentials" rejection (the same hazard admin token generation
 // avoids). Cross-origin redirects are refused for the same reason, and pacing
 // retries are kept.
-func (c *Client) doAdminBackupRequest(ctx context.Context, method, target, publicKey, privateKey string, body, dst any) error {
+func (c *Client) doAdminBackupRequest(ctx context.Context, method, target, publicKey, privateKey string, body, dst any, extraHeaders ...http.Header) error {
+	_, err := c.doAdminBackupRequestStatus(ctx, method, target, publicKey, privateKey, body, dst, extraHeaders...)
+	return err
+}
+
+func (c *Client) doAdminBackupRequestStatus(ctx context.Context, method, target, publicKey, privateKey string, body, dst any, extraHeaders ...http.Header) (int, error) {
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("admin backup: marshal request: %w", err)
+			return 0, fmt.Errorf("admin backup: marshal request: %w", err)
 		}
 		reader = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, reader)
 	if err != nil {
-		return fmt.Errorf("admin backup: build request: %w", err)
+		return 0, fmt.Errorf("admin backup: build request: %w", err)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	setQuotaHeaders(req, publicKey, privateKey)
+	for _, headers := range extraHeaders {
+		for key, values := range headers {
+			req.Header.Del(key)
+			for _, value := range values {
+				req.Header.Add(key, value)
+			}
+		}
+	}
 	// No redirect is followed: a control-plane endpoint never answers a 3xx for a
 	// well-formed call, and following one would either forward the TiDB Cloud
 	// credentials to another origin or let ServeMux's path cleaner redirect an id
@@ -226,26 +239,26 @@ func (c *Client) doAdminBackupRequest(ctx context.Context, method, target, publi
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := c.sendWithRetry(req, &hc)
 	if err != nil {
-		return fmt.Errorf("admin backup: request %s %s: %w", method, target, err)
+		return 0, fmt.Errorf("admin backup: request %s %s: %w", method, target, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
-		return readError(resp)
+		return 0, readError(resp)
 	}
 	if dst == nil {
-		return nil
+		return resp.StatusCode, nil
 	}
 	// Read and decode are separate so the boundary is visible: a body that stops
 	// mid-transfer fails in ReadAll and is retryable, while any decode error on a
 	// completely received body is a permanent malformed answer.
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("admin backup: read %s %s response: %w", method, target, err)
+		return 0, fmt.Errorf("admin backup: read %s %s response: %w", method, target, err)
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
-		return fmt.Errorf("%w: decode %s %s: %w", ErrAdminBackupResponse, method, target, err)
+		return 0, fmt.Errorf("%w: decode %s %s: %w", ErrAdminBackupResponse, method, target, err)
 	}
-	return nil
+	return resp.StatusCode, nil
 }
 
 // AdminCreateBackup queues a backup with the server defaults.

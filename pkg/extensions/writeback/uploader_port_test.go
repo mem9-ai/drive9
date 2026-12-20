@@ -602,6 +602,100 @@ func TestWriteBackUploader_UploadFailRetainsCache(t *testing.T) {
 	}
 }
 
+func TestWriteBackUploader_ReadOnlyDoesNotRetryAndRetainsCache(t *testing.T) {
+	var puts atomic.Int32
+	var notified atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status" {
+			_, _ = w.Write([]byte(`{"status":"published"}`))
+			return
+		}
+		if r.Method == http.MethodPut {
+			puts.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"code":"FS_READ_ONLY","error":"tenant is read-only"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	cache, _ := staging.NewWriteBackCache(t.TempDir())
+	uploader := NewWriteBackUploader(newTestClient(ts.URL), cache, 1)
+	uploader.OnReadOnly = func(error) { notified.Add(1) }
+	if err := cache.Put("/readonly.txt", []byte("preserve me"), 9, staging.PendingNew); err != nil {
+		t.Fatal(err)
+	}
+	uploader.Submit("/readonly.txt")
+	uploader.DrainAll()
+	if got := puts.Load(); got != 1 {
+		t.Fatalf("PUT attempts = %d, want 1 for a permanent read-only refusal", got)
+	}
+	if got := notified.Load(); got != 1 {
+		t.Fatalf("OnReadOnly calls = %d, want immediate notification once", got)
+	}
+	if data, ok := cache.Get("/readonly.txt"); !ok || string(data) != "preserve me" {
+		t.Fatalf("local cache after read-only refusal = %q %v", data, ok)
+	}
+}
+
+func TestWriteBackUploader_TemporaryReadOnlyRetriesAfterActive(t *testing.T) {
+	oldDelay := publishedReadOnlyRetryDelay
+	publishedReadOnlyRetryDelay = 20 * time.Millisecond
+	t.Cleanup(func() { publishedReadOnlyRetryDelay = oldDelay })
+
+	var publishing atomic.Bool
+	publishing.Store(true)
+	var puts atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status" {
+			state := "active"
+			if publishing.Load() {
+				state = "publishing"
+			}
+			_, _ = w.Write([]byte(`{"status":"` + state + `"}`))
+			return
+		}
+		if r.Method == http.MethodPut {
+			if publishing.Load() {
+				puts.Add(1)
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":"FS_READ_ONLY","error":"tenant is publishing"}`))
+				publishing.Store(false) // the failed publication is rolled back to active
+				return
+			}
+			puts.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	cache, _ := staging.NewWriteBackCache(t.TempDir())
+	uploader := NewWriteBackUploader(newTestClient(ts.URL), cache, 1)
+	if err := cache.Put("/temporary.txt", []byte("retry me"), 9, staging.PendingNew); err != nil {
+		t.Fatal(err)
+	}
+	uploader.Submit("/temporary.txt")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && (puts.Load() < 2 || pendingStillThere(cache, "/temporary.txt")) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := puts.Load(); got != 2 {
+		t.Fatalf("PUT attempts = %d, want the temporary refusal retried once after active", got)
+	}
+	if _, ok := cache.Get("/temporary.txt"); ok {
+		t.Fatal("retried upload did not clear the local pending image")
+	}
+	uploader.DrainAll()
+}
+
+func pendingStillThere(cache *staging.WriteBackCache, path string) bool {
+	_, ok := cache.Get(path)
+	return ok
+}
+
 func TestWriteBackUploader_ChmodFailureRetainsCache(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

@@ -84,6 +84,9 @@ type Attr struct {
 	// sharing one are hardlinks of the same object and share a FUSE inode
 	// (v1 LookupWithIdentity). Empty = unknown.
 	ResourceID string
+	// PublishedFSID is the immutable Published FS version that produced this
+	// metadata. Empty for ordinary Main and Working Layer reads.
+	PublishedFSID string
 }
 
 // IsDir reports whether the attribute describes a directory.
@@ -97,6 +100,13 @@ func (a Attr) IsProjectedDirectory() bool {
 
 // IsSymlink reports whether the attribute describes a symlink.
 func (a Attr) IsSymlink() bool { return a.Kind == KindSymlink }
+
+// HasPublishedFSIdentity reports whether metadata came from a Published FS
+// view. Resource IDs are opaque and may not carry any published_ prefix; the
+// response header that stamps PublishedFSID is the only identity input.
+func HasPublishedFSIdentity(resourceID, fsID string) bool {
+	return fsID != ""
+}
 
 // Entry is one name in a directory listing.
 type Entry struct {
@@ -390,8 +400,8 @@ type Op struct {
 
 // PublishedPathMiss is the proof from a remote HEAD at the full remote Path.
 type PublishedPathMiss struct {
-	Path    string
-	LayerID string
+	Path string
+	FSID string
 }
 
 // Result is the operation reply; which fields are meaningful depends on

@@ -12,23 +12,25 @@ import (
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/mountstate"
+	"github.com/mem9-ai/drive9/pkg/publishedfs"
 	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
 
 const DefaultDrainTimeout = 30 * time.Second
 
-// ToolMountUpdate selects a published tool relative to the visible mount root.
-type ToolMountUpdate struct {
-	Path            string `json:"path"`
-	LayerID         string `json:"layer_id"`
-	ExpectedLayerID string `json:"expected_layer_id"`
+// FSBindingUpdate selects a Published FS relative to the visible mount root.
+type FSBindingUpdate struct {
+	Path         string `json:"path"`
+	FSID         string `json:"fs_id"`
+	ExpectedFSID string `json:"expected_fs_id"`
 }
 
 type DrainRequest struct {
-	// Op selects drain (default), status, ping, a switch operation, or a tool mapping operation.
+	// Op selects drain (default), status, ping, a switch operation, or the
+	// Published FS binding operation.
 	Op        string           `json:"op,omitempty"`
 	TimeoutMS int64            `json:"timeout_ms,omitempty"`
-	ToolMount *ToolMountUpdate `json:"tool_mount,omitempty"`
+	FSBinding *FSBindingUpdate `json:"fs_binding,omitempty"`
 }
 
 type StatusResponse struct {
@@ -46,7 +48,7 @@ type StatusResponse struct {
 	Generation uint64                    `json:"generation,omitempty"`
 	Binding    *mountstate.SwitchBinding `json:"binding,omitempty"`
 	Pending    *mountstate.SwitchReceipt `json:"pending,omitempty"`
-	ToolMounts map[string]string         `json:"tool_mounts,omitzero"`
+	FSBindings map[string]string         `json:"fs_bindings,omitzero"`
 }
 
 func (r DrainRequest) Timeout() time.Duration {
@@ -199,26 +201,59 @@ func exchangeStatus(ctx context.Context, socketPath string, timeout time.Duratio
 	return &resp, nil
 }
 
-// RequestToolMounts queries the local tool map, or conditionally applies one update.
-func RequestToolMounts(ctx context.Context, socketPath, mountPoint string, update *ToolMountUpdate) (*StatusResponse, error) {
+// RequestFSBindings queries the local Published FS map, or conditionally
+// applies one bind/unbind update.
+func RequestFSBindings(ctx context.Context, socketPath, mountPoint string, update *FSBindingUpdate) (*StatusResponse, error) {
 	if !filepath.IsAbs(mountPoint) {
 		return nil, fmt.Errorf("absolute mountpoint required")
 	}
-	req := DrainRequest{Op: "tool-mounts", TimeoutMS: DefaultDrainTimeout.Milliseconds(), ToolMount: update}
+	if update != nil {
+		if err := validateFSBindingUpdate(update); err != nil {
+			return nil, err
+		}
+	}
+	req := DrainRequest{Op: "fs-bindings", TimeoutMS: DefaultDrainTimeout.Milliseconds(), FSBinding: update}
 	resp, err := exchangeStatus(ctx, socketPath, DefaultDrainTimeout, mountPoint, req)
 	if err != nil {
 		return nil, err
 	}
-	if resp.Op != req.Op || resp.MountPoint != mountPoint || resp.ToolMounts == nil {
-		return nil, fmt.Errorf("unconfirmed tool mapping response for %q", mountPoint)
+	if resp.Op != req.Op || resp.MountPoint != mountPoint || resp.FSBindings == nil {
+		return nil, fmt.Errorf("unconfirmed Published FS binding response for %q", mountPoint)
 	}
-	for path, id := range resp.ToolMounts {
-		if canonical, err := viewprotocol.CanonicalizeViewPath(path); err != nil || canonical != path || path == "/" || !viewprotocol.IsCanonicalLayerID(id) {
-			return nil, fmt.Errorf("invalid tool mapping from %q", mountPoint)
+	for path, id := range resp.FSBindings {
+		if canonical, err := viewprotocol.CanonicalizeViewPath(path); err != nil || canonical != path || path == "/" ||
+			publishedfs.ValidateID(id) != nil {
+			return nil, fmt.Errorf("invalid Published FS binding from %q", mountPoint)
 		}
 	}
-	if update != nil && resp.ToolMounts[update.Path] != update.LayerID {
-		return nil, fmt.Errorf("mount did not confirm the requested tool mapping")
+	if update != nil {
+		got, bound := resp.FSBindings[update.Path]
+		if update.FSID != "" {
+			if got != update.FSID {
+				return nil, fmt.Errorf("mount did not confirm the requested Published FS binding")
+			}
+		} else if bound {
+			return nil, fmt.Errorf("mount did not confirm the requested Published FS unbind")
+		}
 	}
 	return resp, nil
+}
+
+func validateFSBindingUpdate(update *FSBindingUpdate) error {
+	if canonical, err := viewprotocol.CanonicalizeViewPath(update.Path); err != nil || canonical != update.Path || update.Path == "/" {
+		return fmt.Errorf("invalid Published FS binding path %q", update.Path)
+	}
+	if update.FSID != "" {
+		if err := publishedfs.ValidateID(update.FSID); err != nil {
+			return err
+		}
+		if update.ExpectedFSID != "" {
+			return fmt.Errorf("bind must not carry expected_fs_id")
+		}
+		return nil
+	}
+	if update.ExpectedFSID == "" {
+		return fmt.Errorf("unbind requires expected_fs_id")
+	}
+	return publishedfs.ValidateID(update.ExpectedFSID)
 }

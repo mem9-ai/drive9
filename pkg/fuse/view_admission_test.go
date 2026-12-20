@@ -328,7 +328,7 @@ func TestViewAdmissionCleanupWaitCancellationAndOwnership(t *testing.T) {
 	}
 }
 
-func TestViewAdmissionDetachedCleanupDuringToolPause(t *testing.T) {
+func TestViewAdmissionDetachedCleanupDuringBindingPause(t *testing.T) {
 	var g viewAdmission
 	first := g.enterCleanup(viewPath{})
 	p, err := g.pausePath("/deps/go", "/deps")

@@ -89,37 +89,20 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 	if err != nil {
 		return nil, fmt.Errorf("fuse: switch scope: %w", err)
 	}
-	var seedTools map[string]string
-	if layerRef == "" && cfg.Token == "" {
-		selection, err := mountstate.ReadToolMounts(scope)
+	if layerRef == "" {
+		selection, err := mountstate.ReadPublishedFSBindings(scope)
 		if err != nil {
 			return nil, err
 		}
-		if selection != nil || cfg.PublishedTools != nil {
-			if verifyPublishedCredential(ctx, cfg) != publishedScopeOwner {
-				return nil, errors.New("published tools require verified whole-drive credentials")
-			}
-			initialTools := selection == nil
-			if initialTools {
-				selection = cfg.PublishedTools
-			}
-			tools, err := makeToolMounts(baseClient, selection, nil)
-			if err != nil {
-				return nil, err
-			}
-			cfg.publishedTools = new(atomic.Pointer[toolMounts])
-			cfg.publishedTools.Store(&tools)
-			if initialTools {
-				for _, tool := range tools {
-					if err := tool.verifyRoot(ctx); err != nil {
-						return nil, err
-					}
-				}
-				seedTools = selection
-			}
+		if len(selection) > 0 && verifyPublishedCredential(ctx, cfg) != publishedScopeOwner {
+			return nil, errors.New("published FS bindings require verified whole-drive credentials")
 		}
-	} else if cfg.PublishedTools != nil {
-		return nil, errors.New("published tools require a main-view mount with whole-drive credentials")
+		bindings, err := makePublishedBindings(baseClient, selection, nil)
+		if err != nil {
+			return nil, err
+		}
+		cfg.fsBindings = new(atomic.Pointer[publishedBindings])
+		cfg.fsBindings.Store(&bindings)
 	}
 	jPath, err := mountstate.SwitchScopedJournalPath(scope, actorID)
 	if err != nil {
@@ -290,17 +273,11 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 	if err != nil {
 		return nil, err
 	}
-	if cfg.publishedTools != nil {
-		for path := range *cfg.publishedTools.Load() {
-			if rt.hasToolMountWrites(path) {
+	if cfg.fsBindings != nil {
+		for path := range *cfg.fsBindings.Load() {
+			if rt.hasBindingWrites(path) {
 				rt.closeStaging()
-				return nil, fmt.Errorf("pending writes conflict with tool mount %q", path)
-			}
-		}
-		if seedTools != nil {
-			if err := mountstate.WriteToolMounts(scope, seedTools); err != nil {
-				rt.closeStaging()
-				return nil, err
+				return nil, fmt.Errorf("pending writes conflict with Published FS binding %q", path)
 			}
 		}
 	}
@@ -314,19 +291,19 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 		remoteRoot:   remoteRoot,
 	}
 	sw := &mountViewSwitch{
-		goos:         runtime.GOOS,
-		cfg:          cfg,
-		baseClient:   baseClient,
-		remoteRoot:   remoteRoot,
-		actorID:      actorID,
-		journalPath:  jPath,
-		toolScopeKey: scope,
-		journal:      journal,
-		adapter:      adapter,
-		current:      rt,
-		notifier:     mv,
-		fence:        func(fctx context.Context) error { return fenceViewRootUpdates(fctx, mv) },
-		timing:       timing,
+		goos:            runtime.GOOS,
+		cfg:             cfg,
+		baseClient:      baseClient,
+		remoteRoot:      remoteRoot,
+		actorID:         actorID,
+		journalPath:     jPath,
+		bindingScopeKey: scope,
+		journal:         journal,
+		adapter:         adapter,
+		current:         rt,
+		notifier:        mv,
+		fence:           func(fctx context.Context) error { return fenceViewRootUpdates(fctx, mv) },
+		timing:          timing,
 	}
 	sw.buildRuntime = func(bctx context.Context, target mountstate.SwitchBinding, lease *layerMountBinding) (*mountRuntime, error) {
 		if err := bctx.Err(); err != nil {

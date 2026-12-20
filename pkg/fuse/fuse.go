@@ -110,13 +110,16 @@ type Options struct {
 // FS is the gofuse facade kernel: RawFilesystem translation, identity
 // tables, fs.Context, and dispatch into the op and handle chains.
 type FS struct {
-	layerFence           *layerMountBinding
-	gofuse.RawFileSystem // ENOSYS defaults for opcodes outside the fs vocabulary
-	tools                *atomic.Pointer[toolMounts]
-	publishedOpens       *publishedOpenCache
-	publishedBatch       *publishedSmallBatch
+	layerFence             *layerMountBinding
+	gofuse.RawFileSystem   // ENOSYS defaults for opcodes outside the fs vocabulary
+	bindings               *atomic.Pointer[publishedBindings]
+	publishedOpens         *publishedOpenCache
+	publishedBatch         *publishedSmallBatch
+	interruptiblePublished bool
+	writeState             *mountWriteState
+	statusClient           *client.Client
 
-	chain, toolChain *fs.Chain
+	chain, bindingChain *fs.Chain
 	// Ctx is the framework Context shared with every plugin. Its Inodes,
 	// Locks, and Notify members are implemented by this facade; Staging
 	// comes from Options; Events is owned here for anyone to emit into.
@@ -644,6 +647,7 @@ func (f *FS) dirCacheUpsert(child string, attr *fs.Attr) {
 			HasMode:       true,
 			Nlink:         attr.Nlink,
 			ResourceID:    attr.ResourceID,
+			PublishedFSID: attr.PublishedFSID,
 		})
 	}
 }
@@ -765,6 +769,71 @@ func (f *FS) maybeRunDeferredUnlink(ino uint64) {
 	}
 }
 
+// writeStateStatusChanged reconciles tombstones that were blocked by a
+// read-only refusal when the authoritative lifecycle changes again.
+func (f *FS) writeStateStatusChanged(status string) {
+	switch status {
+	case "active":
+		// A failed publish may reopen the mount. Retry deferred remote deletes
+		// without waiting for an unrelated later operation or another close.
+		f.mu.Lock()
+		hasPending := len(f.deferredUnlinks) > 0
+		f.mu.Unlock()
+		if hasPending {
+			go f.retryDeferredUnlinksAfterReadOnly()
+		}
+	case "published":
+		// The publication is permanent: the server still has the names whose
+		// deferred DELETE was refused. Drop the dead tombstones and make the
+		// authoritative server entries visible again.
+		f.clearDeferredUnlinksAfterPublish()
+	}
+}
+
+func (f *FS) retryDeferredUnlinksAfterReadOnly() {
+	if f == nil || f.publishedWritesBlocked() {
+		return
+	}
+	f.mu.Lock()
+	pending := make([]*deferredUnlink, 0, len(f.deferredUnlinks))
+	for _, entry := range f.deferredUnlinks {
+		pending = append(pending, entry)
+	}
+	f.mu.Unlock()
+	for _, entry := range pending {
+		if err := f.runDeferredUnlink(entry, true); err != nil {
+			if fs.StatusOf(err) == gofuse.Status(syscall.EROFS) {
+				continue
+			}
+			logger.L().Error("deferred unlink failed after read-only rollback", zap.String("path", entry.path), zap.Error(err))
+		}
+	}
+}
+
+func (f *FS) clearDeferredUnlinksAfterPublish() {
+	f.mu.Lock()
+	pending := make([]*deferredUnlink, 0, len(f.deferredUnlinks))
+	for path, entry := range f.deferredUnlinks {
+		pending = append(pending, entry)
+		delete(f.deferredUnlinks, path)
+	}
+	f.mu.Unlock()
+	for _, entry := range pending {
+		path := entry.path
+		parent, name := parentDirOf(path), pathpkg.Base(path)
+		if f.Ctx.DirCache != nil {
+			// Remove only retires the name; a CompleteMiss/SessionMiss marker
+			// on the parent would still answer ENOENT and hide the
+			// authoritative server object that publication restored.
+			f.Ctx.DirCache.Invalidate(parent)
+		}
+		if parentIno, ok := f.inodes.GetInode(parent); ok {
+			f.InvalidateEntry(parentIno, name)
+		}
+		f.epoch.NextEpoch(path)
+	}
+}
+
 // runDeferredUnlink serializes cleanup without holding the filesystem mutex
 // during I/O. Waiters recheck ownership after acquiring the entry's lock: a
 // completed deletion must never run again against a replacement object.
@@ -790,6 +859,9 @@ func (f *FS) runDeferredUnlinkLocked(parentCtx context.Context, pending *deferre
 	f.mu.Unlock()
 	if !current || (requireClosed && f.openIdx.HasOpenInode(pending.ino)) {
 		return nil
+	}
+	if f.publishedWritesBlocked() {
+		return syscall.EROFS
 	}
 	path := pending.path
 	// A name rebound to a newer inode is not the old object's to delete.
@@ -1696,6 +1768,7 @@ func (f *FS) fillEntryOut(path string, a *fs.Attr, isDir bool, out *gofuse.Entry
 		// v1 LookupWithIdentity: hardlink paths sharing one server object
 		// share one FUSE inode (stable st_ino, shared page cache).
 		ino = f.inodes.LookupWithIdentity(path, a.ResourceID, a.Nlink, isDir, size, seed)
+		f.inodes.SetPublishedFSID(ino, a.PublishedFSID)
 	} else {
 		ino = f.inodes.Lookup(path, isDir, size, seed)
 	}
@@ -1936,8 +2009,8 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	// v1: the root and directories answer from the inode entry — directory
 	// attrs come from mkdir time and never revalidate (some deployments
 	// reject HEAD on directories outright). Only files refresh remotely.
-	tool, _, toolAncestor := f.toolScope(path)
-	if f.localDirAttrs && !routed && tool.client == nil && !toolAncestor {
+	boundFS, _, bindingAncestor := f.bindingScope(path)
+	if f.localDirAttrs && !routed && boundFS.client == nil && !bindingAncestor {
 		if entry, ok := f.inodes.GetEntry(input.NodeId); ok && (input.NodeId == 1 || entry.IsDir) {
 			f.fillAttr(entryToAttr(entry), input.NodeId, &out.Attr)
 			out.SetTimeout(f.attrTTL)
@@ -2013,7 +2086,7 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	if res.Attr == nil {
 		return gofuse.EIO
 	}
-	if entry, ok := f.inodes.GetEntry(input.NodeId); ok && publishedIdentityChanged(entry.ResourceID, res.Attr.ResourceID) {
+	if entry, ok := f.inodes.GetEntry(input.NodeId); ok && publishedIdentityChanged(entry.ResourceID, entry.PublishedFSID, res.Attr.ResourceID, res.Attr.PublishedFSID) {
 		return gofuse.Status(syscall.ESTALE)
 	}
 	// v1 getAttrOnce wrote the fresh stat back into the inode entry: size,
@@ -2044,7 +2117,7 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	if !modeReverted {
 		f.inodes.UpdateMode(input.NodeId, mode)
 	}
-	if f.tools != nil && res.Attr.IsDir() {
+	if f.bindings != nil && res.Attr.IsDir() {
 		f.inodes.setProjectedDir(input.NodeId, res.Attr.IsProjectedDirectory())
 	}
 	if res.Attr.ResourceID != "" || res.Attr.Nlink > 0 {
@@ -2187,6 +2260,9 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	if _, pinned := f.openHandle(setattrFH).(*publishedFileHandle); mutating && pinned {
 		return gofuse.Status(syscall.EROFS)
 	}
+	if mutating && f.publishedWritesBlocked() {
+		return gofuse.Status(syscall.EROFS)
+	}
 	path, ok := f.inodes.GetPath(input.NodeId)
 	if !ok {
 		if setattrFH != 0 {
@@ -2201,14 +2277,14 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	caller := fs.CallerFrom(input.InHeader)
 	ctx, cf := fuseCtx(cancel)
 	defer cf()
-	if mutating && f.tools != nil {
-		tool, _, ancestor := f.toolScope(path)
-		if (tool.client != nil || ancestor && entry != nil && entry.ProjectedDir) && f.toolRemoteOwned(ctx, path, caller) {
+	if mutating && f.bindings != nil {
+		boundFS, _, ancestor := f.bindingScope(path)
+		if (boundFS.client != nil || ancestor && entry != nil && entry.ProjectedDir) && f.bindingRemoteOwned(ctx, path, caller) {
 			return gofuse.Status(syscall.EROFS)
 		}
 		// A projected root can become local. Only a published inode must
 		// be retired before the overlay can take its place.
-		if tool.client != nil && entry != nil && client.IsPublishedResourceID(entry.ResourceID) {
+		if boundFS.client != nil && entry != nil && fs.HasPublishedFSIdentity(entry.ResourceID, entry.PublishedFSID) {
 			if st := f.checkPublishedOverlayOpen(ctx, entry, caller, f.viewGen.Load()); st != gofuse.OK {
 				return st
 			}
@@ -2387,8 +2463,8 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		ino, _ := f.inodes.GetInode(path)
 		readID := res.Attr.ResourceID
 		if ino != input.NodeId || f.viewGen.Load() != permissionGen || !samePermissionInode(entry, live) ||
-			publishedIdentityChanged(entry.ResourceID, readID) ||
-			(f.overlayPublishedPath(path) && client.IsPublishedResourceID(readID) && entry.ResourceID != readID) {
+			publishedIdentityChanged(entry.ResourceID, entry.PublishedFSID, readID, res.Attr.PublishedFSID) ||
+			(f.overlayPublishedPath(path) && fs.HasPublishedFSIdentity(readID, res.Attr.PublishedFSID) && entry.ResourceID != readID) {
 			return gofuse.Status(syscall.ESTALE)
 		}
 		settled = true
@@ -2568,11 +2644,14 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 	if f.layerFenced() {
 		return gofuse.EIO
 	}
-	if f.tools != nil {
-		if tool, _, ancestor := f.toolScope(child); ancestor || tool.client != nil {
-			ctxTool, cancelTool := fuseCtx(cancel)
-			readOnly := f.toolRemoteOwned(ctxTool, child, fs.CallerFrom(*header))
-			cancelTool()
+	if f.publishedWritesBlocked() {
+		return gofuse.Status(syscall.EROFS)
+	}
+	if f.bindings != nil {
+		if boundFS, _, ancestor := f.bindingScope(child); ancestor || boundFS.client != nil {
+			ctxBinding, cancelBinding := fuseCtx(cancel)
+			readOnly := f.bindingRemoteOwned(ctxBinding, child, fs.CallerFrom(*header))
+			cancelBinding()
 			if readOnly {
 				return gofuse.Status(syscall.EROFS)
 			}
@@ -2748,6 +2827,14 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 		// handles, openIdx, inodes, or deferredUnlinks. When no WAL/Pending
 		// write occurs, commitUnlink re-checks linearizeNoWAL() before mutating
 		// handles or wbCache so self-fence never drops local recovery state.
+		if f.publishedWritesBlocked() {
+			if abortUnlink != nil {
+				abortUnlink()
+			} else if finishLegacy != nil {
+				_ = finishLegacy(false)
+			}
+			return gofuse.Status(syscall.EROFS)
+		}
 		if commitUnlink != nil {
 			if err := commitUnlink(isFenced, linearizeNoWAL); err != nil {
 				if isFenced() {
@@ -3018,7 +3105,7 @@ func (f *FS) rename(cancel <-chan struct{}, input *gofuse.RenameIn, oldName, new
 				Mtime: time.Now(), Mode: renamedEntry.Mode, HasMode: renamedEntry.HasMode,
 				Uid: renamedEntry.Uid, Gid: renamedEntry.Gid,
 				HasUID: renamedEntry.HasUID, HasGID: renamedEntry.HasGID,
-				Nlink: renamedEntry.Nlink, ResourceID: renamedEntry.ResourceID,
+				Nlink: renamedEntry.Nlink, ResourceID: renamedEntry.ResourceID, PublishedFSID: renamedEntry.PublishedFSID,
 			})
 			if renamedEntry.IsDir {
 				dc.InvalidatePrefix(oldPath)
@@ -3215,6 +3302,9 @@ func (f *FS) Access(cancel <-chan struct{}, input *gofuse.AccessIn) gofuse.Statu
 	path, ok := f.inodes.GetPath(input.NodeId)
 	if !ok {
 		return f.overlayRetiredStatus(input.NodeId)
+	}
+	if input.Mask&2 != 0 && f.publishedWritesBlocked() {
+		return gofuse.Status(syscall.EROFS)
 	}
 	ctx, cf := fuseCtx(cancel)
 	defer cf()
@@ -3538,6 +3628,12 @@ func (f *FS) open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 	if !ok {
 		return f.overlayRetiredStatus(input.NodeId)
 	}
+	if (&fs.Op{Kind: fs.OpCreate, Flags: input.Flags}).MutatesFile() && f.publishedWritesBlocked() {
+		// The read-only refusal is the state of the filesystem, not the
+		// caller's permission to this inode: do not let the userspace
+		// permission gate below turn it into EACCES.
+		return gofuse.Status(syscall.EROFS)
+	}
 	ctx, cf := fuseCtx(cancel)
 	defer cf()
 	caller := fs.CallerFrom(input.InHeader)
@@ -3584,7 +3680,7 @@ func (f *FS) open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 				// size, revision, and mode atomically so a delayed GetAttr
 				// cannot overwrite a newer committed size while keeping the
 				// newer revision.
-				if entry, ok := f.inodes.GetEntry(input.NodeId); ok && publishedIdentityChanged(entry.ResourceID, st.Attr.ResourceID) {
+				if entry, ok := f.inodes.GetEntry(input.NodeId); ok && publishedIdentityChanged(entry.ResourceID, entry.PublishedFSID, st.Attr.ResourceID, st.Attr.PublishedFSID) {
 					return gofuse.Status(syscall.ESTALE)
 				}
 				mode, ownerUid, ownerGid = f.inodes.ApplyObservedOpenStat(input.NodeId, st.Attr, beforeSeq, ownerUid, ownerGid)
@@ -3635,7 +3731,7 @@ func (f *FS) open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 		openAttr = &fs.Attr{
 			Kind: kind, Mode: entry.Mode & 0o7777, Size: entry.Size,
 			Rev: entry.Revision, Mtime: entry.Mtime, Nlink: entry.Nlink,
-			ResourceID: entry.ResourceID, ExtentIno: entry.ExtentIno,
+			ResourceID: entry.ResourceID, PublishedFSID: entry.PublishedFSID, ExtentIno: entry.ExtentIno,
 			Uid: entry.Uid, HasUID: entry.HasUID,
 			Gid: entry.Gid, HasGID: entry.HasGID,
 			HasOwner: entry.HasUID || entry.HasGID,
@@ -3647,8 +3743,12 @@ func (f *FS) open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 	}()
 	var res fs.Result
 	var err error
-	if f.tools != nil && hasEntry && client.IsPublishedResourceID(entry.ResourceID) {
+	if f.bindings != nil && hasEntry && fs.HasPublishedFSIdentity(entry.ResourceID, entry.PublishedFSID) {
 		res, err = f.openPublishedFile(ctx, path, entry, input.Flags, caller)
+		if err != nil && !f.interruptiblePublished {
+			// Preserve the pin failure even if an unrelated interrupt arrived.
+			return fs.StatusOf(err)
+		}
 	} else {
 		res, err = f.dispatchErr(ctx, &fs.Op{Kind: fs.OpCreate, Path: path, Flags: input.Flags, Ino: input.NodeId, Kernel: input, Caller: caller, OpenAttr: openAttr})
 	}
@@ -3841,7 +3941,12 @@ func (f *FS) Write(cancel <-chan struct{}, input *gofuse.WriteIn, data []byte) (
 			unlock()
 			return 0, gofuse.EIO
 		}
+		if f.publishedWritesBlocked() {
+			unlock()
+			return 0, gofuse.Status(syscall.EROFS)
+		}
 		err := h.Write(ctx, int64(input.Offset), data)
+		f.noteWriteError(err)
 		if err == nil && f.layerFenced() {
 			err = ErrLayerLeaseSelfFenced
 		}
@@ -3919,9 +4024,13 @@ func (f *FS) Flush(cancel <-chan struct{}, input *gofuse.FlushIn) gofuse.Status 
 		start := time.Now()
 		// Flush still releases locks and preserves local recovery data on a fenced mount.
 		err := h.Flush(fs.WithFlushOwner(ctx, input.LockOwner))
+		f.noteWriteError(err)
 		fhEntry.flushedAtNano.Store(time.Now().UnixNano())
 		if err == nil && f.writableHandleFenced(input.Fh) {
 			err = ErrLayerLeaseSelfFenced
+		}
+		if err == nil && f.publishedWritesBlocked() && f.writableHandleForReadOnly(input.Fh) {
+			err = syscall.EROFS
 		}
 		unlock()
 		f.recordHandleOp(fs.OpFlush, start, err, 0)
@@ -3946,8 +4055,12 @@ func (f *FS) Fsync(cancel <-chan struct{}, input *gofuse.FsyncIn) gofuse.Status 
 			return gofuse.EIO
 		}
 		err := h.Sync(ctx)
+		f.noteWriteError(err)
 		if err == nil && f.writableHandleFenced(input.Fh) {
 			err = ErrLayerLeaseSelfFenced
+		}
+		if err == nil && f.publishedWritesBlocked() && f.writableHandleForReadOnly(input.Fh) {
+			err = syscall.EROFS
 		}
 		unlock()
 		f.recordHandleOp(fs.OpFsync, start, err, 0)
@@ -3977,6 +4090,7 @@ func (f *FS) Release(cancel <-chan struct{}, input *gofuse.ReleaseIn) {
 		if h.h != nil {
 			unlock := f.pathLocks.HandleLock(input.Fh)
 			rerr = h.h.Release(ctx)
+			f.noteWriteError(rerr)
 			unlock()
 		}
 		f.openIdx.Remove(h)
@@ -4166,7 +4280,7 @@ func (f *FS) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.O
 		return gofuse.ENOENT
 	}
 	dh := &dirHandle{path: path, ino: input.NodeId, attr: fs.Attr{Kind: fs.KindDir, Mode: 0o755}}
-	if f.tools != nil {
+	if f.bindings != nil {
 		if entry, _ := f.inodes.GetEntry(input.NodeId); f.publishedDirectoryCandidate(path, entry) {
 			ctx, cf := fuseCtx(cancel)
 			defer cf()
@@ -4192,6 +4306,12 @@ func (f *FS) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.O
 
 // loadDirEntries captures the listing that this enumeration will replay.
 func (f *FS) loadDirEntries(ctx context.Context, dh *dirHandle, op fs.Op) gofuse.Status {
+	if dh.pinnedAtOpen && !f.interruptiblePublished {
+		// Keep the waiter, fallback LIST and snapshot publication on one budget.
+		var stop context.CancelFunc
+		ctx, stop = core.DetachedNamespaceContext(ctx)
+		defer stop()
+	}
 	// Capture the inode metadata sequence BEFORE reading DirCache or listing
 	// the backend so a later replay of this snapshot cannot overwrite a chmod
 	// or local commit that completed after the snapshot was taken.
@@ -4200,8 +4320,8 @@ func (f *FS) loadDirEntries(ctx context.Context, dh *dirHandle, op fs.Op) gofuse
 	// ".." are synthesized at emit time with their fixed offsets, so index
 	// math and the v1 offset scheme (dots at 1/2, entry i at i+3) stay
 	// aligned.
-	_, _, toolAncestor := f.toolScope(op.Path)
-	if toolAncestor {
+	_, _, bindingAncestor := f.bindingScope(op.Path)
+	if bindingAncestor {
 		// This directory handle belongs to the facade. A projected parent
 		// needs Localize's path-based merge even when B owns the parent.
 		op.Fh = 0
@@ -4219,10 +4339,10 @@ func (f *FS) loadDirEntries(ctx context.Context, dh *dirHandle, op fs.Op) gofuse
 					// it here split hardlinked aliases (ResourceID) and
 					// published stale revs (Rev) on cached READDIRPLUS.
 					Rev:        ci.Rev,
-					ResourceID: ci.ResourceID,
-					Uid:        ci.Uid,
-					Gid:        ci.Gid,
-					HasOwner:   ci.HasUID || ci.HasGID,
+					ResourceID: ci.ResourceID, PublishedFSID: ci.PublishedFSID,
+					Uid:      ci.Uid,
+					Gid:      ci.Gid,
+					HasOwner: ci.HasUID || ci.HasGID,
 				}})
 			}
 			dh.entries = entries
@@ -4319,7 +4439,7 @@ func (f *FS) dirHandlePath(dh *dirHandle) (string, bool) {
 	}
 	path, ok := f.inodes.GetPath(dh.ino)
 	if !ok && dh.pinnedAtOpen && dh.entries != nil {
-		if entry, exists := f.inodes.GetEntry(dh.ino); exists && client.IsPublishedResourceID(entry.ResourceID) {
+		if entry, exists := f.inodes.GetEntry(dh.ino); exists && fs.HasPublishedFSIdentity(entry.ResourceID, entry.PublishedFSID) {
 			return dh.path, true
 		}
 	}
@@ -4336,7 +4456,7 @@ func (f *FS) directoryForRead(ctx context.Context, input *gofuse.ReadIn, dh *dir
 	refresh := rewind && !dh.pinnedAtOpen
 	if dh.pinnedAtOpen && (dh.entries == nil || (rewind && (dh.listed || bindingChange == dirBindingChildrenChanged))) {
 		entry, ok := f.inodes.GetEntry(dh.ino)
-		bound := bindingChange == dirBindingRetired || (ok && client.IsPublishedResourceID(entry.ResourceID))
+		bound := bindingChange == dirBindingRetired || (ok && fs.HasPublishedFSIdentity(entry.ResourceID, entry.PublishedFSID))
 		if dh.entries == nil && (bound || input.Offset != 0) {
 			return "", false, gofuse.Status(syscall.ESTALE)
 		}
@@ -4367,9 +4487,9 @@ func (f *FS) directoryForRead(ctx context.Context, input *gofuse.ReadIn, dh *dir
 	return dirPath, dh.pinnedAtOpen || bindingChange != dirBindingCurrent, gofuse.OK
 }
 
-// A directory handle can outlive a tool switch. Let LOOKUP bind those names.
+// A directory handle can outlive a binding change. Let LOOKUP bind those names.
 func (f *FS) listNameOnly(entry *fs.Entry) bool {
-	return client.IsPublishedResourceID(entry.Attr.ResourceID)
+	return fs.HasPublishedFSIdentity(entry.Attr.ResourceID, entry.Attr.PublishedFSID)
 }
 
 func (f *FS) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.DirEntryList) gofuse.Status {
@@ -4580,13 +4700,13 @@ func dirEntriesFrom(entries []fs.Entry) []fs.DirEntryInfo {
 		}
 		item := fs.DirEntryInfo{
 			Name: e.Name, Size: e.Attr.Size, IsDir: e.Attr.IsDir(),
-			Mode: mode, HasMode: e.Attr.HasMode || (!client.IsPublishedResourceID(e.Attr.ResourceID) && !e.Attr.IsProjectedDirectory()), Nlink: e.Attr.Nlink,
+			Mode: mode, HasMode: e.Attr.HasMode || (!fs.HasPublishedFSIdentity(e.Attr.ResourceID, e.Attr.PublishedFSID) && !e.Attr.IsProjectedDirectory()), Nlink: e.Attr.Nlink,
 			// The server's mtime/revision/identity ride the row too:
 			// dropping them made namespace-cache stats answer zero revs and
 			// split hardlink aliases (ResourceID) after a READDIR.
 			Mtime:      e.Attr.Mtime,
 			Rev:        e.Attr.Rev,
-			ResourceID: e.Attr.ResourceID,
+			ResourceID: e.Attr.ResourceID, PublishedFSID: e.Attr.PublishedFSID,
 			// Listing rows are remote-observed, never this mount's own
 			// mutation.
 			LocalMutation: false,
@@ -4873,8 +4993,11 @@ func (f *FS) dispatchErr(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	if f.layerFenced() && op.MutatesFile() {
 		return fs.Result{}, ErrLayerLeaseSelfFenced
 	}
+	if op.MutatesFile() && f.publishedWritesBlocked() {
+		return fs.Result{}, syscall.EROFS
+	}
 	chain := f.chain
-	if f.toolChain != nil {
+	if f.bindingChain != nil {
 		// A missing handle on a detached inode has no workspace path to settle.
 		if op.Path == "" && (op.Kind == fs.OpFlush || op.Kind == fs.OpFsync || op.Kind == fs.OpRelease) {
 			return fs.Result{}, nil
@@ -4885,12 +5008,12 @@ func (f *FS) dispatchErr(ctx context.Context, op *fs.Op) (fs.Result, error) {
 				return fs.Result{}, fs.ErrUnsupported
 			}
 		}
-		source, _, ancestor := f.toolScope(op.Path)
-		target, _, targetAncestor := f.toolScope(op.Path2)
+		source, _, ancestor := f.bindingScope(op.Path)
+		target, _, targetAncestor := f.bindingScope(op.Path2)
 		switch op.Kind {
 		case fs.OpGetXattr, fs.OpListXattr, fs.OpSetXattr, fs.OpRemoveXattr:
-			if source.client != nil || ancestor && f.projectedToolAncestor(op.Ino) {
-				overlay, err := f.toolOverlayLookup(ctx, op.Path, op.Caller)
+			if source.client != nil || ancestor && f.projectedBindingAncestor(op.Ino) {
+				overlay, err := f.bindingOverlayLookup(ctx, op.Path, op.Caller)
 				if err != nil {
 					return fs.Result{}, err
 				}
@@ -4908,11 +5031,12 @@ func (f *FS) dispatchErr(ctx context.Context, op *fs.Op) (fs.Result, error) {
 		default:
 			if source.client != nil && op.Kind != fs.OpCopyFileRange || target.client != nil || (ancestor || targetAncestor) &&
 				(op.Kind == fs.OpUnlink || op.Kind == fs.OpRmdir || op.Kind == fs.OpRename || op.Kind == fs.OpLink) {
-				chain = f.toolChain
+				chain = f.bindingChain
 			}
 		}
 	}
 	result, err := chain.Dispatch(ctx, op)
+	f.noteWriteError(err)
 	if err == nil && f.layerFenced() && op.MutatesFile() {
 		fs.ReleaseRejectedOpen(ctx, result.Handle)
 		return fs.Result{}, ErrLayerLeaseSelfFenced

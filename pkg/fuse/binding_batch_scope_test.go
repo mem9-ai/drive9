@@ -5,6 +5,7 @@ package fuse
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -43,7 +44,7 @@ func TestPublishedDirectoryMemoUsesByteBudget(t *testing.T) {
 	for i := range rows {
 		name := "file" + strconv.Itoa(i)
 		rows[i] = client.FileInfo{
-			Name: name, ResourceID: "published_" + name, Revision: 8,
+			Name: name, ResourceID: "published_" + name, PublishedFSID: fixtureFSID, Revision: 8,
 			Size: 1, Mode: 0o444, HasMode: true,
 		}
 	}
@@ -51,9 +52,10 @@ func TestPublishedDirectoryMemoUsesByteBudget(t *testing.T) {
 		t.Helper()
 		path := batchScopeGo + "/" + name
 		ino := f.inodes.LookupWithIdentity(path, batchScopeIdentity(path), 2, true, 0, time.Now())
+		f.inodes.SetPublishedFSID(ino, fixtureFSID)
 		request := f.publishedDirectory(path, ino, f.viewGen.Load(), fs.Caller{})
 		raw := request.directory(client.PublishedSmallDir{
-			LayerID:  fixtureLayer,
+			FSID:     fixtureFSID,
 			Complete: true, Entries: entries,
 		})
 		if memo, ok := request.publish(t.Context(), raw, raw.entries, nil); !ok || memo == nil {
@@ -148,8 +150,8 @@ func TestPublishedSmallBatchNeverFetchesLocallyClaimedMissingFile(t *testing.T) 
 			if f.remoteA.Load() != before {
 				t.Fatal("a lookup with an authoritative overlay miss reached the server")
 			}
-			tool, rel, _ := f.fs.toolScope(batchScopeA)
-			if stat, err := tool.client.StatCtx(t.Context(), rel); err != nil || stat.ResourceID != batchScopeIdentity(batchScopeA) {
+			boundFS, rel, _ := f.fs.bindingScope(batchScopeA)
+			if stat, err := boundFS.client.StatCtx(t.Context(), rel); err != nil || stat.ResourceID != batchScopeIdentity(batchScopeA) {
 				t.Fatalf("same-name remote a should still exist: %v, %v", stat, err)
 			}
 		})
@@ -292,7 +294,7 @@ func newBatchScopeFixture(t *testing.T) *batchScopeFixture {
 		}
 		path := strings.TrimPrefix(r.URL.Path, "/v1/fs")
 		if rel, ok := strings.CutPrefix(r.URL.Path, fixturePrefix); ok {
-			w.Header().Set("X-Drive9-Published-Layer-ID", fixtureLayer)
+			w.Header().Set("X-Drive9-Published-FS-ID", fixtureFSID)
 			path = batchScopeGo + strings.TrimSuffix(rel, "/")
 		} else if strings.HasPrefix(path, batchScopeGo) {
 			t.Errorf("unexpected B lookup for published name %q", path)
@@ -473,5 +475,77 @@ func (f *batchScopeFixture) expectBatches(want ...string) {
 	}
 	if len(f.batches) != 1 || !slices.Equal(f.batches[0], want) {
 		f.t.Fatalf("batch POSTs = %v, want just %v", f.batches, want)
+	}
+}
+
+func TestPublishedInterruptedDirectoryWaiter(t *testing.T) {
+	x := newBatchScopeFixture(t)
+	x.holdList.Store(true)
+	ctx, interrupt := context.WithCancel(t.Context())
+	defer interrupt()
+	done := make(chan gofuse.Status, 1)
+	go func() {
+		dh := &dirHandle{ino: x.goDir, path: batchScopeGo, pinnedAtOpen: true}
+		done <- x.fs.loadDirEntries(ctx, dh, fs.Op{Kind: fs.OpList, Path: batchScopeGo, Ino: x.goDir, Caller: fs.CallerFrom(x.header(x.goDir))})
+	}()
+	awaitUnlinkTest(t, x.listHeld)
+	boundFS, _, _ := x.fs.bindingScope(batchScopeGo)
+	key := fmt.Sprintf("dir:%p:%d:%d:%s", boundFS.client, x.fs.viewGen.Load(), x.fs.epoch.Epoch(batchScopeGo), batchScopeGo)
+	follower := x.fs.publishedBatch.flight.DoChan(key, func() (any, error) { return nil, nil })
+	interrupt()
+	x.releaseList()
+	if st := awaitUnlinkTest(t, done); st != gofuse.OK {
+		t.Errorf("directory load: %v", st)
+	}
+	if r := awaitUnlinkTest(t, follower); r.Err != nil || !r.Shared || r.Val == nil {
+		t.Errorf("shared list: %+v", r)
+	}
+	if got := x.listings.Load(); got != 1 {
+		t.Errorf("got %d lists, want one shared request without fallback", got)
+	}
+}
+
+func TestPublishedInterruptBeforeDirectoryPublication(t *testing.T) {
+	x := newBatchScopeFixture(t)
+	ctx, interrupt := context.WithCancel(t.Context())
+	defer interrupt()
+	orig := x.fs.bindingChain
+	chain, err := fs.NewChain(fs.HandlerFunc(func(inner context.Context, op *fs.Op, _ fs.Next) (fs.Result, error) {
+		res, err := orig.Dispatch(inner, op)
+		if op.Kind == fs.OpList && op.ListSnapshot != nil && op.ListSnapshot.Used {
+			interrupt()
+		}
+		return res, err
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.fs.bindingChain = chain
+	dh := &dirHandle{ino: x.goDir, path: batchScopeGo, pinnedAtOpen: true}
+	st := x.fs.loadDirEntries(ctx, dh, fs.Op{Kind: fs.OpList, Path: batchScopeGo, Ino: x.goDir, Caller: fs.CallerFrom(x.header(x.goDir))})
+	if ctx.Err() == nil || st != gofuse.OK || len(dh.entries) != 2 {
+		t.Errorf("interrupt=%v status=%v entries=%d", ctx.Err(), st, len(dh.entries))
+	}
+	x.openDirectory()
+	if got := x.listings.Load(); got != 1 {
+		t.Errorf("snapshot was not reused: %d lists", got)
+	}
+}
+
+func TestPublishedInterruptedPathAttr(t *testing.T) {
+	for _, kind := range []fs.OpKind{fs.OpLookup, fs.OpGetAttr} {
+		t.Run(kind.String(), func(t *testing.T) {
+			x := newBatchScopeFixture(t)
+			ctx, interrupt := context.WithCancel(t.Context())
+			interrupt()
+			op := fs.Op{Kind: kind, Path: batchScopeA, Ino: x.goDir, Caller: fs.CallerFrom(x.header(x.goDir))}
+			if kind == fs.OpGetAttr {
+				op.Ino = x.lookup(x.goDir, "a.go", gofuse.OK).NodeId
+			}
+			res, _, err := x.fs.dispatchPathAttr(ctx, &op, false)
+			if err != nil || res.Attr == nil || res.Attr.ResourceID != batchScopeIdentity(batchScopeA) {
+				t.Errorf("attr=%+v err=%v", res.Attr, err)
+			}
+		})
 	}
 }

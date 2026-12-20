@@ -15,7 +15,7 @@ import (
 
 func TestStatOrdinaryPathIgnoresPublishedHeaders(t *testing.T) {
 	const (
-		id         = "layer_01arz3ndektsv4rrffq69g5fav"
+		id         = "tnt_01arz3ndektsv4rrffq69g5fav"
 		path       = "/tools/missing"
 		remotePath = "/workspace" + path
 	)
@@ -38,7 +38,7 @@ func TestStatOrdinaryPathIgnoresPublishedHeaders(t *testing.T) {
 				case r.Method == http.MethodHead && r.URL.Path == "/v1/fs"+remotePath:
 					heads.Add(1)
 					w.Header().Set("X-Drive9-Error-Code", "PUBLISHED_PATH_NOT_FOUND")
-					w.Header().Set("X-Drive9-Published-Layer-ID", id)
+					w.Header().Set("X-Drive9-Published-FS-ID", id)
 					w.WriteHeader(http.StatusNotFound)
 				default:
 					t.Errorf("unexpected request %s %s", r.Method, r.URL)

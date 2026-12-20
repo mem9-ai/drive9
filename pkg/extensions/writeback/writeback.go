@@ -165,6 +165,10 @@ type Options struct {
 	// WriteCache injects an existing cache instance (tests); it wins over
 	// WriteCacheDir.
 	WriteCache *staging.WriteBackCache
+	// OnReadOnly is called as soon as an asynchronous writeback upload or
+	// commit receives 403 FS_READ_ONLY. The facade uses it to block new
+	// mutations before the status re-read completes; it is not a retry hook.
+	OnReadOnly func(error)
 }
 
 // ExtentOpener hands out an extent-plane handle for a path whose remote
@@ -855,10 +859,13 @@ func New(opts Options) (*Writeback, error) {
 			w.wbCache = cache
 		}
 	}
+	refusal := &publishedRefusal{}
 	if opts.Policy == PolicyWriteBack && opts.Client != nil {
 		w.asyncNS = newAsyncNamespaceQueue(opts.Client, root, opts.UploadConcurrency, w.perfShim)
 		w.asyncNS.onChmodRevert = w.onAsyncChmodRevert
 		w.asyncNS.onUnauthorized = w.onAsyncNSUnauthorized
+		w.asyncNS.onReadOnly = opts.OnReadOnly
+		w.asyncNS.refusal = refusal
 	}
 	if w.wbCache != nil {
 		// A staged pair dropped by a plain read (Get/GetView/ListPending) is the
@@ -872,6 +879,8 @@ func New(opts Options) (*Writeback, error) {
 			workers = defaultUploadConcurrency
 		}
 		up := NewWriteBackUploader(opts.Client, w.wbCache, workers, root)
+		up.OnReadOnly = opts.OnReadOnly
+		up.refusal = refusal
 		up.TerminalFailureForPath = w.pathTerminalFailure
 		up.TerminalFailureSeq = func(localPath string) uint64 {
 			if w.queue == nil {
@@ -1012,6 +1021,8 @@ func New(opts Options) (*Writeback, error) {
 			workers = defaultUploadConcurrency
 		}
 		q := NewCommitQueue(opts.Client, opts.Staging.Shadow, opts.Staging.Pending, opts.Staging.Journal, workers, opts.CommitQueueMaxPending, root)
+		q.OnReadOnly = opts.OnReadOnly
+		q.refusal = refusal
 		// Arm the extent plane's promotion rules on the queue: this is what
 		// turns a promotion-sized staged image into an extent sequential
 		// session (or an incremental PATCH) instead of a classic upload.
@@ -4918,7 +4929,7 @@ func (h *bufferingHandle) applyExplicitMigratedMode(ctx context.Context, mode ui
 		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(path), mode&0o777)
 	})
 	if err != nil {
-		if client.IsForbidden(err) {
+		if client.IsForbidden(err) && !isFSReadOnlyError(err) {
 			// A token that cannot chmod can never satisfy an older pre-migration
 			// deferred mode either, so clear that stale obligation, but ALWAYS
 			// propagate the 403 denial to the explicit chmod caller.
@@ -4958,7 +4969,7 @@ func (h *bufferingHandle) flushMigratedMode(ctx context.Context) error {
 		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(path), mode&0o777)
 	})
 	if err != nil {
-		if client.IsForbidden(err) {
+		if client.IsForbidden(err) && !isFSReadOnlyError(err) {
 			h.mu.Lock()
 			if h.modeSeq == seq {
 				h.pendingMode = 0

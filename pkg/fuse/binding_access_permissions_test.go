@@ -84,14 +84,14 @@ func newAccessPermissionFixture(t *testing.T, overlay bool, mode uint32, old per
 	}
 	f.rootTag = "/"
 	f.publishedOpens = &publishedOpenCache{now: time.Now}
-	f.tools = testToolMap(t, nil, permissionTestRoot, fixtureLayer)
+	f.bindings = testBindingMap(t, nil, permissionTestRoot, fixtureFSID)
 	f.publishedOverlayRoutes = true
 	f.publishedBatch = &publishedSmallBatch{overlay: true}
 	f.viewLocalState = true
 	if !overlay {
 		// Keep the unclaimed workspace name writable. Its second live alias
 		// still puts the inode in the protected permission scope.
-		f.tools = testToolMap(t, nil, "/protected", fixtureLayer)
+		f.bindings = testBindingMap(t, nil, "/protected", fixtureFSID)
 		ino := f.inodes.Lookup("/protected/alias", false, 0, time.Time{})
 		if !f.inodes.AddAliasIfAbsent(ino, permissionTestPath, "", 2, false, 0, time.Time{}) {
 			t.Fatal("missing workspace alias")
@@ -408,7 +408,7 @@ func TestPublishedAccessRejectsAttributesRacingBindingRefresh(t *testing.T) {
 		if op.Path != permissionTestPath || op.Kind != fs.OpGetAttr {
 			return next(ctx, op)
 		}
-		attr := &fs.Attr{Kind: fs.KindFile, HasMode: true, Mode: 0o400, ResourceID: "published_l1"}
+		attr := &fs.Attr{Kind: fs.KindFile, HasMode: true, Mode: 0o400, ResourceID: "published_l1", PublishedFSID: fixtureFSID}
 		if changed.Load() {
 			attr.Mode, attr.ResourceID = 0, "published_l2"
 		} else {
@@ -424,7 +424,7 @@ func TestPublishedAccessRejectsAttributesRacingBindingRefresh(t *testing.T) {
 	f := newTestFS(t, newMemCore(), handler)
 	f.rootTag = "/"
 	f.publishedOpens = &publishedOpenCache{now: time.Now}
-	f.tools = testToolMap(t, nil, permissionTestRoot, fixtureLayer)
+	f.bindings = testBindingMap(t, nil, permissionTestRoot, fixtureFSID)
 	f.publishedOverlayRoutes = true
 	f.publishedBatch = &publishedSmallBatch{overlay: true}
 	cb := &viewRequestFS{inner: f}
@@ -435,6 +435,7 @@ func TestPublishedAccessRejectsAttributesRacingBindingRefresh(t *testing.T) {
 	f.inodes.Lookup("/deps", true, 0, time.Time{})
 	f.inodes.Lookup(permissionTestRoot, true, 0, time.Time{})
 	old := f.inodes.LookupWithIdentity(permissionTestPath, "published_l1", 1, false, 0, time.Time{})
+	f.inodes.SetPublishedFSID(old, fixtureFSID)
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	reply := make(chan gofuse.Status, 1)
@@ -446,7 +447,7 @@ func TestPublishedAccessRejectsAttributesRacingBindingRefresh(t *testing.T) {
 	}
 	changed.Store(true)
 	_, retired := f.preparePathRefresh(permissionTestRoot, permissionTestRoot)
-	f.tools.Store(testToolMap(t, nil, permissionTestRoot, secondToolLayer).Load())
+	f.bindings.Store(testBindingMap(t, nil, permissionTestRoot, secondFSID).Load())
 	f.refreshPathCaches(permissionTestRoot, permissionTestRoot, retired)
 	release()
 	select {
@@ -459,6 +460,7 @@ func TestPublishedAccessRejectsAttributesRacingBindingRefresh(t *testing.T) {
 		t.Fatal("old ACCESS did not return")
 	}
 	fresh := f.inodes.LookupWithIdentity(permissionTestPath, "published_l2", 1, false, 0, time.Time{})
+	f.inodes.SetPublishedFSID(fresh, fixtureFSID)
 	if st := access(ctx, fresh); fresh == old || st != gofuse.EACCES {
 		t.Fatalf("new L2 ACCESS inode %d, old %d, status %v", fresh, old, st)
 	}
@@ -506,7 +508,8 @@ func TestAppliedScopedChmodInvalidatesModeAfterUnrelatedOverlayChange(t *testing
 		if op.Kind == fs.OpSetAttr && err == nil {
 			const other = permissionTestRoot + "/other"
 			f := fixture.fs
-			f.inodes.LookupWithIdentity(other, "published_other", 1, false, 1, time.Now())
+			otherInode := f.inodes.LookupWithIdentity(other, "published_other", 1, false, 1, time.Now())
+			f.inodes.SetPublishedFSID(otherInode, fixtureFSID)
 			f.viewMu.Lock()
 			f.retireOverlayLocked(other, f.boundInodeAt(other))
 			f.viewMu.Unlock()

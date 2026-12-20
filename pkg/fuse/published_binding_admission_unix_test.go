@@ -22,8 +22,8 @@ import (
 	"github.com/mem9-ai/drive9/pkg/mountcontrol"
 )
 
-func TestPublishedToolSwitchScopesAdmission(t *testing.T) {
-	const siblingLayer = "layer_01j00000000000000000000003"
+func TestPublishedBindingSwitchScopesAdmission(t *testing.T) {
+	const siblingFSID = "tnt_01j00000000000000000000003"
 	workspace := testbackend.NewBackend()
 	workspace.SeedDir("/src", 0o755)
 	workspace.Seed("/src/out", []byte("base"))
@@ -32,26 +32,27 @@ func TestPublishedToolSwitchScopesAdmission(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(resume) })
 	var slow atomic.Bool
 	var siblingRequests atomic.Int32
-	view := toolWorkspace(t, workspace, map[string]string{"/deps/go": toolFixtureLayer, "/deps/rust": siblingLayer}, nil,
+	view := bindingWorkspace(t, workspace, map[string]string{"/deps/go": bindingFixtureFSID, "/deps/rust": siblingFSID}, nil,
 		func(w http.ResponseWriter, r *http.Request) bool {
 			if r.URL.Path == "/v1/fs/src/slow" && slow.CompareAndSwap(true, false) {
 				close(arrived)
 				<-resume
 			}
-			rest, ok := strings.CutPrefix(r.URL.Path, "/v1/published-layers/")
+			rest, ok := strings.CutPrefix(r.URL.Path, "/v1/published-fs/")
 			if !ok {
 				return false
 			}
 			id, inner, _ := strings.Cut(rest, "/")
-			if id == siblingLayer {
+			if id == siblingFSID {
 				siblingRequests.Add(1)
 			}
 			if r.Method == http.MethodHead && inner == "v1/fs/" {
 				return false
 			}
 			resource := "published_" + id
-			w.Header().Set("X-Drive9-Published-Layer-ID", id)
+			w.Header().Set("X-Drive9-Published-FS-ID", id)
 			w.Header().Set("X-Dat9-Resource-ID", resource)
+			w.Header().Set("X-Dat9-Revision", "1")
 			w.Header().Set("ETag", strconv.Quote(resource))
 			if r.URL.Query().Has("lookup") {
 				entry := client.FileInfo{Name: "bin", HasMode: true, Mode: 0o444, Size: 1, Revision: 1, Nlink: 1, ResourceID: resource}
@@ -62,7 +63,7 @@ func TestPublishedToolSwitchScopesAdmission(t *testing.T) {
 				return true
 			}
 			if inner != "v1/fs/bin" || r.Method != http.MethodGet {
-				t.Errorf("unexpected tool request %s %s", r.Method, r.URL)
+				t.Errorf("unexpected binding request %s %s", r.Method, r.URL)
 				w.WriteHeader(500)
 				return true
 			}
@@ -122,7 +123,7 @@ func TestPublishedToolSwitchScopesAdmission(t *testing.T) {
 	}}
 	switched := make(chan error, 1)
 	go func() {
-		_, err := view.switcher.toolMounts(t.Context(), &mountcontrol.ToolMountUpdate{Path: "/deps/go", LayerID: secondToolLayer, ExpectedLayerID: toolFixtureLayer})
+		_, err := replaceFSBindingForTest(view.switcher, t.Context(), "/deps/go", bindingFixtureFSID, secondFSID)
 		switched <- err
 	}()
 	select {
@@ -184,21 +185,21 @@ func TestPublishedToolSwitchScopesAdmission(t *testing.T) {
 
 // These tests pause an open on a child while renaming /src to /deps/go.
 // A random stripe collision would serialize the two operations in the fixture.
-func toolRenameChild(f *FS, dir, name string) string {
+func bindingRenameChild(f *FS, dir, name string) string {
 	for f.openNameLock(dir+"/"+name) == f.openNameLock("/src") || f.openNameLock(dir+"/"+name) == f.openNameLock("/deps/go") {
 		name += "x"
 	}
 	return name
 }
 
-func TestPublishedToolOpenRechecksRenamedParent(t *testing.T) {
+func TestPublishedBindingOpenRechecksRenamedParent(t *testing.T) {
 	b := testbackend.NewBackend()
 	b.SeedDir("/src", 0o755)
 	b.SeedDir("/deps", 0o755)
-	v := toolWorkspace(t, b, map[string]string{}, nil, nil)
+	v := bindingWorkspace(t, b, map[string]string{}, nil, nil)
 	cb, f := v.switcher.adapter, v.switcher.current.fs
-	oldName := toolRenameChild(f, "/src", "file")
-	newName := toolRenameChild(f, "/src", "new")
+	oldName := bindingRenameChild(f, "/src", "file")
+	newName := bindingRenameChild(f, "/src", "new")
 	oldPath, newPath := "/src/"+oldName, "/src/"+newName
 	b.Seed(oldPath, []byte("B"))
 	file := lookupForTest(t, f, oldPath)
@@ -256,23 +257,23 @@ func TestPublishedToolOpenRechecksRenamedParent(t *testing.T) {
 		}
 		return gofuse.OK
 	}}
-	if _, err := v.switcher.toolMounts(ctx, &mountcontrol.ToolMountUpdate{Path: "/deps/go", LayerID: toolFixtureLayer}); err != nil || !seen {
+	if _, err := v.switcher.fsBindings(ctx, &mountcontrol.FSBindingUpdate{Path: "/deps/go", FSID: bindingFixtureFSID}); err != nil || !seen {
 		t.Fatalf("bind and OPEN interleave: %v, notified=%t", err, seen)
 	}
 }
 
-func TestPublishedToolDetachedReleaseUsesHandlePath(t *testing.T) {
+func TestPublishedBindingDetachedReleaseUsesHandlePath(t *testing.T) {
 	b := testbackend.NewBackend()
 	b.Seed("/deps", []byte("B"))
-	v := toolWorkspace(t, b, map[string]string{}, nil, nil)
+	v := bindingWorkspace(t, b, map[string]string{}, nil, nil)
 	f, cb := v.switcher.current.fs, v.switcher.adapter
 	h := gofuse.InHeader{NodeId: lookupForTest(t, f, "/deps").NodeId}
 	var opened gofuse.OpenOut
 	if st := cb.Open(nil, &gofuse.OpenIn{InHeader: h}, &opened); st != gofuse.OK {
 		t.Fatal(st)
 	}
-	req := &mountcontrol.ToolMountUpdate{Path: "/deps", LayerID: toolFixtureLayer}
-	if _, err := v.switcher.toolMounts(t.Context(), req); err != nil {
+	req := &mountcontrol.FSBindingUpdate{Path: "/deps", FSID: bindingFixtureFSID}
+	if _, err := v.switcher.fsBindings(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := f.inodes.GetPath(h.NodeId); ok {
@@ -298,7 +299,7 @@ func TestPublishedToolDetachedReleaseUsesHandlePath(t *testing.T) {
 	// through a complete first bind on another subtree.
 	leave := cb.enterInodeCleanup(^uint64(0), 0)
 	defer leave()
-	if got, err := v.switcher.toolMounts(ctx, &mountcontrol.ToolMountUpdate{Path: "/other", LayerID: secondToolLayer}); err != nil || got["/other"] != secondToolLayer {
+	if got, err := v.switcher.fsBindings(ctx, &mountcontrol.FSBindingUpdate{Path: "/other", FSID: secondFSID}); err != nil || got["/other"] != secondFSID {
 		t.Fatalf("unrelated first bind: %v %v", got, err)
 	}
 	p, err := cb.admission.pausePath("/deps/go", "/deps")
@@ -321,14 +322,14 @@ func TestPublishedToolDetachedReleaseUsesHandlePath(t *testing.T) {
 	}
 }
 
-func TestPublishedToolCreateReplyAfterAncestorMove(t *testing.T) {
+func TestPublishedBindingCreateReplyAfterAncestorMove(t *testing.T) {
 	b := testbackend.NewBackend()
 	b.SeedDir("/src", 0o755)
 	b.SeedDir("/src/lib", 0o755)
 	b.SeedDir("/deps", 0o755)
 	started, finish := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(finish) })
-	v := toolWorkspace(t, b, map[string]string{}, nil, func(w http.ResponseWriter, r *http.Request) bool {
+	v := bindingWorkspace(t, b, map[string]string{}, nil, func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path == "/v1/fs/src/lib/new" && r.URL.Query().Has("create") {
 			b.ServeHTTP(w, r)
 			close(started)
@@ -374,7 +375,7 @@ func TestPublishedToolCreateReplyAfterAncestorMove(t *testing.T) {
 	defer cancel()
 	bound := make(chan error, 1)
 	go func() {
-		_, err := v.switcher.toolMounts(ctx, &mountcontrol.ToolMountUpdate{Path: "/deps/go", LayerID: toolFixtureLayer})
+		_, err := v.switcher.fsBindings(ctx, &mountcontrol.FSBindingUpdate{Path: "/deps/go", FSID: bindingFixtureFSID})
 		bound <- err
 	}()
 	waitFor(t, 5*time.Second, func() bool {
@@ -404,14 +405,14 @@ func TestPublishedToolCreateReplyAfterAncestorMove(t *testing.T) {
 	}
 }
 
-func TestPublishedToolAliasWriterBind(t *testing.T) {
+func TestPublishedBindingAliasWriterBind(t *testing.T) {
 	b := testbackend.NewBackend()
 	b.SeedDir("/src", 0o755)
 	b.SeedDir("/deps", 0o755)
 	b.SeedDir("/deps/go", 0o755)
 	b.Seed("/deps/go/a", []byte("old"))
 	b.SeedHardlink("/deps/go/a", "/src/b")
-	v := toolWorkspace(t, b, map[string]string{}, nil, nil)
+	v := bindingWorkspace(t, b, map[string]string{}, nil, nil)
 	cb, f := v.switcher.adapter, v.switcher.current.fs
 	other := lookupForTest(t, f, "/src/b")
 	deps := lookupForTest(t, f, "/deps/go")
@@ -432,8 +433,8 @@ func TestPublishedToolAliasWriterBind(t *testing.T) {
 		t.Fatal(st)
 	}
 
-	req := &mountcontrol.ToolMountUpdate{Path: "/deps/go", LayerID: toolFixtureLayer}
-	_, err := v.switcher.toolMounts(t.Context(), req)
+	req := &mountcontrol.FSBindingUpdate{Path: "/deps/go", FSID: bindingFixtureFSID}
+	_, err := v.switcher.fsBindings(t.Context(), req)
 	cb.Release(nil, &gofuse.ReleaseIn{InHeader: h, Fh: out.Fh})
 	if !errors.Is(err, syscall.EBUSY) {
 		t.Fatalf("bind over writable alias, primary %q: %v", p, err)
@@ -445,7 +446,7 @@ func TestPublishedToolAliasWriterBind(t *testing.T) {
 		}
 		return gofuse.OK
 	}}
-	if _, err := v.switcher.toolMounts(t.Context(), req); err != nil {
+	if _, err := v.switcher.fsBindings(t.Context(), req); err != nil {
 		t.Fatalf("bind after close: %v", err)
 	}
 }

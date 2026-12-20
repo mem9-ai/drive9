@@ -444,6 +444,8 @@ func runFS(args []string) {
 		err = cli.Archive(c, rest)
 	case "layer":
 		err = cli.Layer(c, rest)
+	case "bind", "binding", "unbind":
+		err = cli.FSBinding(sub, rest)
 	case "-h", "-help", "--help", "help":
 		fsUsage(0)
 	default:
@@ -618,15 +620,17 @@ commands:
     --stdout             write archive to stdout (pipe-friendly)
     --flat               strip directory hierarchy; archive basenames only
     --output <path>      output file path
-  layer <command>      manage filesystem layers
+  bind --mount <mountpoint> [--json] <fs-id> <path>
+                       bind one Published FS read-only under the mount
+  binding --mount <mountpoint> [--json] <path>
+                       show the local Published FS binding for a path
+  unbind --mount <mountpoint> [--expected-fs-id ID] [--json] <path>
+                       remove one Published FS binding
+  layer <command>      manage working filesystem layers
     create [flags] <base-root>
     ls [--after ID] [--limit N] [--json]
     inspect [--json] <layer>
     fork [flags] <parent-layer>
-    publish [--json] <layer-id>
-    bind --mount <mountpoint> [--expected-layer-id ID] [--json] <layer-id> <path>
-    binding --mount <mountpoint> [--json] <path>
-    unbind --mount <mountpoint> --expected-layer-id ID [--json] <path>
     merge [--json] <layer>
     rm [--force] [--json] <layer>
 

@@ -9,9 +9,9 @@ import (
 
 func TestStatPublishedPathMissProofHeaders(t *testing.T) {
 	const (
-		code  = "X-Drive9-Error-Code"
-		layer = "X-Drive9-Published-Layer-ID"
-		id    = "layer_01arz3ndektsv4rrffq69g5fav"
+		code       = "X-Drive9-Error-Code"
+		fsIDHeader = "X-Drive9-Published-FS-ID"
+		id         = "tnt_01arz3ndektsv4rrffq69g5fav"
 	)
 	for _, tc := range []struct {
 		name, header string
@@ -22,18 +22,18 @@ func TestStatPublishedPathMissProofHeaders(t *testing.T) {
 	}{
 		{name: "complete", wantProof: true},
 		{name: "no code", header: code},
-		{name: "no layer", header: layer},
+		{name: "no FS ID", header: fsIDHeader},
 		{name: "wrong code", header: code, values: []string{"NOT_FOUND"}},
-		{name: "bad layer id", header: layer, values: []string{"invalid"}},
+		{name: "mismatched FS ID", header: fsIDHeader, values: []string{"invalid"}},
 		{name: "duplicate code", header: code, values: []string{"PUBLISHED_PATH_NOT_FOUND", "PUBLISHED_PATH_NOT_FOUND"}},
-		{name: "duplicate layer", header: layer, values: []string{id, id}},
+		{name: "duplicate FS ID", header: fsIDHeader, values: []string{id, id}},
 		{name: "temporary failure", status: http.StatusServiceUnavailable},
 		{name: "directory-only", path: "/deps/go/missing/"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			headers := make(http.Header)
 			headers.Set(code, "PUBLISHED_PATH_NOT_FOUND")
-			headers.Set(layer, id)
+			headers.Set(fsIDHeader, id)
 			if tc.header != "" {
 				headers.Del(tc.header)
 				for _, value := range tc.values {
@@ -67,7 +67,7 @@ func TestStatPublishedPathMissProofHeaders(t *testing.T) {
 				t.Fatalf("StatCtx error = %v, want HTTP %d StatusError", err, status)
 			}
 			if proof := se.PublishedPathMiss; tc.wantProof {
-				if proof == nil || proof.LayerID != id {
+				if proof == nil || proof.FSID != id {
 					t.Fatalf("proof = %+v, want %s", proof, id)
 				}
 			} else if proof != nil {

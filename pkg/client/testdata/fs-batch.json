@@ -1,0 +1,33 @@
+{
+  "test": "TestPublishedInlineItems",
+  "method": "POST",
+  "path": "/v1/published-fs/version-a/v1/fs:batch-read-small",
+  "request": {
+    "paths": [
+      "/a",
+      "/blank",
+      "/missing",
+      "/a",
+      "/big",
+      "/object",
+      "/sub/a",
+      "/sub",
+      "/broken",
+      "a",
+      "//a",
+      "/../a",
+      "/sub/"
+    ],
+    "max_bytes": 4
+  },
+  "status": 200,
+  "headers": {
+    "Content-Type": [
+      "application/json"
+    ],
+    "X-Drive9-Published-Fs-Id": [
+      "version-a"
+    ]
+  },
+  "body": "{\"results\":[{\"path\":\"/a\",\"status\":200,\"data\":\"YWJjZA==\",\"size\":4,\"revision\":1,\"mtime\":1797746642},{\"path\":\"/blank\",\"status\":200,\"revision\":1,\"mtime\":1797746642},{\"path\":\"/missing\",\"status\":404,\"error\":\"path not found in published filesystem\",\"code\":\"PUBLISHED_PATH_NOT_FOUND\"},{\"path\":\"/a\",\"status\":200,\"data\":\"YWJjZA==\",\"size\":4,\"revision\":1,\"mtime\":1797746642},{\"path\":\"/big\",\"status\":413,\"error\":\"file is not available for inline read\"},{\"path\":\"/object\",\"status\":413,\"error\":\"file is not available for inline read\"},{\"path\":\"/sub/a\",\"status\":200,\"data\":\"c3Vi\",\"size\":3,\"revision\":1,\"mtime\":1797746642},{\"path\":\"/sub\",\"status\":400,\"error\":\"invalid published filesystem path\",\"code\":\"INVALID_ARGUMENT\"},{\"path\":\"/broken\",\"status\":503,\"error\":\"published filesystem unavailable\",\"code\":\"PUBLISHED_FS_UNAVAILABLE\"},{\"path\":\"a\",\"status\":400,\"error\":\"invalid published file path\",\"code\":\"INVALID_ARGUMENT\"},{\"path\":\"//a\",\"status\":400,\"error\":\"invalid published file path\",\"code\":\"INVALID_ARGUMENT\"},{\"path\":\"/../a\",\"status\":400,\"error\":\"path contains \\\"..\\\" segment\"},{\"path\":\"/sub/\",\"status\":400,\"error\":\"invalid published file path\",\"code\":\"INVALID_ARGUMENT\"}]}\n"
+}
