@@ -18,6 +18,12 @@ Or via git:
 drive9 = { git = "https://github.com/mem9-ai/drive9.git" }
 ```
 
+## Timestamp types in 0.2.0
+
+Version 0.2.0 replaces `chrono::DateTime<Utc>` in `StatResult` and Vault
+responses with `drive9::Timestamp`, a re-export of `jiff::Timestamp`. The SDK
+uses Jiff 1.x with timezone database features disabled.
+
 ## Quick start
 
 ```rust

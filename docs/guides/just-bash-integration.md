@@ -9,7 +9,8 @@ The implementation is in `clients/drive9-js/src/just-bash.ts`, exported as
 `drive9/just-bash`. This entry point is included when building the SDK from this
 checkout. Just Bash is an optional peer dependency, so ordinary SDK consumers do
 not need the interpreter. The integration is tested with Just Bash 3.6.5. Both
-the integration and the core SDK require Node.js >=20.19.
+the integration and the core SDK support Node.js 20.19+ (20.x), 22.12+ (22.x),
+or 24 and newer.
 
 ## Run the example
 
@@ -140,8 +141,8 @@ npm run build
 ```
 
 `tests/just-bash.test.ts` exercises the real SDK against HTTP fixtures and runs
-actual Just Bash commands over the adapter. The SDK requires Node 20.19 or newer,
-and its CI covers Node 22 and 24.
+actual Just Bash commands over the adapter. The SDK supports Node.js 20.19+
+(20.x), 22.12+ (22.x), or 24 and newer, and its CI covers Node 20, 22 and 24.
 `npm test` also builds the package and checks both ESM and CommonJS exports
 against HTTP errors, including missing paths, permission denials and conflicts.
 

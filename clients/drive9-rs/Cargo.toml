@@ -1,6 +1,6 @@
 [package]
 name = "drive9"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -8,7 +8,7 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"
-jiff = { version = "0.2", features = ["serde"] }
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 crc32c = "0.6"
 base64 = "0.22"
 bytes = "1.6"

@@ -338,10 +338,7 @@ describe("Drive9Fs over HTTP", () => {
   });
 });
 
-const [major, minor] = process.versions.node.split(".").map(Number);
-const supportsJustBash = major > 20 || (major === 20 && minor >= 19);
-
-describe.skipIf(!supportsJustBash)("Just Bash commands over Drive9 HTTP (Node >=20.19)", () => {
+describe("Just Bash commands over Drive9 HTTP", () => {
   let runtime: typeof import("just-bash");
   beforeAll(async () => { runtime = await import("just-bash"); });
   const shell = () => {
