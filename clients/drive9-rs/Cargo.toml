@@ -2,7 +2,7 @@
 name = "drive9"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.95"
 
 [dependencies]
 reqwest = { version = "0.12", features = ["json", "stream"] }

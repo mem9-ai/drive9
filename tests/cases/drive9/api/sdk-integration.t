@@ -105,7 +105,7 @@ for sdk in $SELECTED_SDKS; do
                     case "$(npm -v)" in
                         10.*) npm install --legacy-peer-deps ;;
                         *) npm install ;;
-                    esac
+                    esac || { rc=$?; echo "$rc" > "$RC_FILE"; exit "$rc"; }
                 fi
                 npx vitest run tests/integration.test.ts tests/just-bash.integration.test.ts
                 rc=$?
