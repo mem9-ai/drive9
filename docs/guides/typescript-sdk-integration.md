@@ -10,7 +10,7 @@ For the Go SDK reference point, see
 
 ## Prerequisites
 
-- Node.js 18 or newer.
+- Node.js 20.19+ (20.x), 22.12+ (22.x), or 24 and newer.
 - A reachable drive9 server URL.
 - A tenant owner API key or an `fs_scoped` API key for filesystem operations.
 - Either set `DRIVE9_SERVER` or `DRIVE9_BASE` with `DRIVE9_API_KEY`, or use an
@@ -89,6 +89,9 @@ npm run lint
 npm test
 npm run build
 ```
+
+With npm 10 (bundled with Node 20/22), use `npm install --legacy-peer-deps` for
+this checkout to work around npm 10's Vitest 4 optional-peer resolution issue.
 
 The unit tests use MSW and do not require a live drive9 server. The cookbook
 coverage test compares `Client.prototype` and `StreamWriter.prototype` against

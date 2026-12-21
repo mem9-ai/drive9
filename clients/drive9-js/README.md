@@ -52,9 +52,10 @@ await bash.exec('echo "persistent notes" > notes.txt');
 console.log((await bash.exec("cat notes.txt")).stdout);
 ```
 
-Requires Node.js >=20.19 and Just Bash 3.6.x. From this checkout, run
-`npm install` and `npm run example:just-bash -- --cleanup` with
-`DRIVE9_SERVER` and `DRIVE9_API_KEY` set. The example creates a unique remote
+Requires Node.js 20.19+ (20.x), 22.12+ (22.x), or 24+, and Just Bash 3.6.5+.
+From this checkout, run `npm install` (or `npm install --legacy-peer-deps` with
+npm 10) and `npm run example:just-bash -- --cleanup` with `DRIVE9_SERVER` and
+`DRIVE9_API_KEY` set. The example creates a unique remote
 directory, verifies persistence across fresh runtimes, and removes it with
 `--cleanup`; omit that flag to retain the files.
 

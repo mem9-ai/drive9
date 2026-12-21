@@ -8,8 +8,9 @@ the mount, such as `/tmp`, can remain in Just Bash's in-memory filesystem.
 The implementation is in `clients/drive9-js/src/just-bash.ts`, exported as
 `drive9/just-bash`. This entry point is included when building the SDK from this
 checkout. Just Bash is an optional peer dependency, so ordinary SDK consumers do
-not need the interpreter. The integration is tested with Just Bash 3.6.0 and
-requires Node.js >=20.19; the core SDK retains its existing Node.js support.
+not need the interpreter. The integration is tested with Just Bash 3.6.5. Both
+the integration and the core SDK support Node.js 20.19+ (20.x), 22.12+ (22.x),
+or 24 and newer.
 
 ## Run the example
 
@@ -22,6 +23,9 @@ export DRIVE9_SERVER=http://127.0.0.1:9009
 export DRIVE9_API_KEY='<provisioned tenant token>'
 npm run example:just-bash -- --cleanup
 ```
+
+With npm 10 (bundled with Node 20/22), use `npm install --legacy-peer-deps` for
+this checkout to work around npm 10's Vitest 4 optional-peer resolution issue.
 
 The example also accepts the SDK's usual `~/.drive9/config` configuration.
 It creates a unique `/just-bash-example-<uuid>/` directory, demonstrates
@@ -140,8 +144,8 @@ npm run build
 ```
 
 `tests/just-bash.test.ts` exercises the real SDK against HTTP fixtures and runs
-actual Just Bash commands over the adapter. Interpreter tests are skipped on
-Node 18, while adapter tests still run; the existing SDK CI also runs Node 22.
+actual Just Bash commands over the adapter. The SDK supports Node.js 20.19+
+(20.x), 22.12+ (22.x), or 24 and newer, and its CI covers Node 20, 22 and 24.
 `npm test` also builds the package and checks both ESM and CommonJS exports
 against HTTP errors, including missing paths, permission denials and conflicts.
 

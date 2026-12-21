@@ -348,7 +348,7 @@ impl Client {
             .get("X-Dat9-Mtime")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<i64>().ok())
-            .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0));
+            .and_then(|ts| jiff::Timestamp::from_second(ts).ok());
         Ok(StatResult {
             size,
             is_dir: headers

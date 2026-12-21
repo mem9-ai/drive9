@@ -478,7 +478,7 @@ func (p *Counters) SummaryString() string {
 	}
 	snap := p.snapshot()
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("fuse perf summary (uptime %s):\n", snap.Uptime.Truncate(time.Second)))
+	fmt.Fprintf(&b, "fuse perf summary (uptime %s):\n", snap.Uptime.Truncate(time.Second))
 	writeOps := func(title string, ops map[string]perfOpStats) {
 		names := make([]string, 0, len(ops))
 		for n := range ops {
@@ -490,8 +490,8 @@ func (p *Counters) SummaryString() string {
 			if st.count == 0 {
 				continue
 			}
-			b.WriteString(fmt.Sprintf("  %s %-14s n=%-8d err=%-6d p95=%-12s p99=%s\n",
-				title, n, st.count, st.errors, time.Duration(st.p95NS), time.Duration(st.p99NS)))
+			fmt.Fprintf(&b, "  %s %-14s n=%-8d err=%-6d p95=%-12s p99=%s\n",
+				title, n, st.count, st.errors, time.Duration(st.p95NS), time.Duration(st.p99NS))
 		}
 	}
 	writeOps("fuse", snap.FuseOps)

@@ -338,10 +338,7 @@ describe("Drive9Fs over HTTP", () => {
   });
 });
 
-const [major, minor] = process.versions.node.split(".").map(Number);
-const supportsJustBash = major > 20 || (major === 20 && minor >= 19);
-
-describe.skipIf(!supportsJustBash)("Just Bash commands over Drive9 HTTP (Node >=20.19)", () => {
+describe("Just Bash commands over Drive9 HTTP", () => {
   let runtime: typeof import("just-bash");
   beforeAll(async () => { runtime = await import("just-bash"); });
   const shell = () => {
@@ -421,7 +418,10 @@ describe.skipIf(!supportsJustBash)("Just Bash commands over Drive9 HTTP (Node >=
 
   it("surfaces command errors and rejected redirects", async () => {
     expect(await shell().exec("cat missing")).toMatchObject({ exitCode: 1 });
-    // just-bash 3.6 propagates a redirect's missing-parent failure to its caller.
-    await expect(shell().exec("echo x > missing/child")).rejects.toMatchObject({ code: "ENOENT" });
+    // just-bash 3.6.5 reports a redirect's missing parent as a command failure.
+    expect(await shell().exec("echo x > missing/child")).toMatchObject({
+      exitCode: 1,
+      stderr: "bash: missing/child: No such file or directory\n",
+    });
   });
 });
