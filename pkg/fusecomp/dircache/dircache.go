@@ -105,6 +105,13 @@ type dirCacheEntry struct {
 	// the directory's size, and a stale stamp only ever means "this mount
 	// changed the name after that older request", which stays true.
 	localGen map[string]uint64
+	// modeLocalGen tracks mode-only updates (UpdateMode) separately from
+	// localGen (authoritative Upsert/Remove). When an entry updated only by
+	// chmod expires before an older in-flight listing response arrives, the
+	// merge still skips the response's stale pre-chmod mode without mistaking
+	// the expired entry for a local removal (and therefore does not mark the
+	// listing complete, avoiding a false LookupCompleteMiss).
+	modeLocalGen map[string]uint64
 }
 
 // DirCache is a thread-safe, TTL-based namespace cache.
@@ -382,6 +389,21 @@ func (dc *DirCache) putListingLocked(dirPath string, items []fs.DirEntryInfo, re
 			// taken; the response cannot speak for it.
 			if local, live := entry.items[item.Name]; live {
 				served[item.Name] = local
+			}
+			continue
+		}
+		if stamp, changed := entry.modeLocalGen[item.Name]; changed && stamp > request.event {
+			// A mode-only chmod ran after the request was taken: do not install
+			// the response's stale pre-chmod mode. If the row already expired
+			// out of entry.items, it was NOT locally removed, so do not mark
+			// the listing complete (which would turn a live file into a false
+			// LookupCompleteMiss) and keep the server item in this reply unless
+			// a newer listing install already superseded this response.
+			if local, live := entry.items[item.Name]; live {
+				served[item.Name] = local
+			} else if !staleInstall {
+				complete = false
+				served[item.Name] = item
 			}
 			continue
 		}
@@ -681,6 +703,19 @@ func (dc *DirCache) noteLocalLocked(entry *dirCacheEntry, dirPath, name string) 
 	entry.reclaimReconciliationLocked()
 }
 
+func (dc *DirCache) noteModeLocalLocked(entry *dirCacheEntry, dirPath, name string) {
+	stamp := dc.nextGenerationLocked()
+	entry.gen = stamp
+	if dc.inFlight[dirPath] > 0 {
+		if entry.modeLocalGen == nil {
+			entry.modeLocalGen = make(map[string]uint64)
+		}
+		entry.modeLocalGen[name] = stamp
+		return
+	}
+	entry.reclaimReconciliationLocked()
+}
+
 // reclaimReconciliationLocked drops per-name state that only an outstanding
 // request could have needed. Caller holds dc.mu.
 func (e *dirCacheEntry) reclaimReconciliationLocked() {
@@ -688,6 +723,7 @@ func (e *dirCacheEntry) reclaimReconciliationLocked() {
 		return
 	}
 	e.localGen = make(map[string]uint64)
+	e.modeLocalGen = nil
 }
 
 // Observe records a child entry learned from a remote read (a stat/HEAD
@@ -768,6 +804,42 @@ func (dc *DirCache) Observe(parentPath string, item fs.DirEntryInfo, token Reque
 // a point-in-time observation, not a mutation.
 func (dc *DirCache) Upsert(parentPath string, item fs.DirEntryInfo) {
 	dc.upsertInternal(parentPath, item)
+}
+
+const posixFileTypeMask uint32 = 0o170000
+
+// UpdateMode refreshes the permission bits (and optional mtime) of an
+// already-cached positive entry without altering its LocalMutation flag or
+// FreshUntil deadline. Listing-derived rows stay non-authoritative (so
+// multi-server mounts continue to revalidate Size/Rev) and expire on their
+// original TTL, while directory listings observe the updated mode immediately.
+func (dc *DirCache) UpdateMode(parentPath, name string, mode uint32, mtime time.Time) bool {
+	if dc == nil || name == "" {
+		return false
+	}
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
+
+	entry, ok := dc.getEntryLocked(parentPath, dc.now())
+	if !ok {
+		return false
+	}
+	item, exists := entry.items[name]
+	if !exists {
+		return false
+	}
+	if item.Mode&posixFileTypeMask != 0 && mode&posixFileTypeMask == 0 {
+		mode = (item.Mode & posixFileTypeMask) | (mode & 0o7777)
+	}
+	item.Mode = mode
+	item.HasMode = true
+	if !mtime.IsZero() {
+		item.Mtime = mtime
+	}
+	entry.items[name] = item
+	dc.bumpMutationGenerationLocked(parentPath)
+	dc.noteModeLocalLocked(entry, parentPath, name)
+	return true
 }
 
 // ObserveRemote records one remote observation with TTL semantics and
@@ -1402,9 +1474,9 @@ func (e *dirCacheEntry) hasState() bool {
 	return len(e.items) > 0 || len(e.negatives) > 0 || e.complete ||
 		!e.completeExpires.IsZero() || !e.sessionExpires.IsZero() ||
 		!e.missWindowStart.IsZero() || !e.escalateNotBefore.IsZero() ||
-		// A removal leaves only its stamp behind, and that stamp is what keeps
-		// a response predating the removal from reinstating the name.
-		len(e.localGen) > 0
+		// A removal or mode-only stamp leaves reconciliation state behind so an
+		// older in-flight listing response cannot reinstate or overwrite it.
+		len(e.localGen) > 0 || len(e.modeLocalGen) > 0
 }
 
 var _ fs.DirListingCache = (*DirCache)(nil)
