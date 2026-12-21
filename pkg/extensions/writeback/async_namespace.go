@@ -107,6 +107,7 @@ type asyncNamespaceQueue struct {
 	onUnauthorized func()
 	onReadOnly     func(error)
 	refusal        *publishedRefusal
+	cancelRetries  context.CancelFunc
 	cancelCtx      context.Context
 	cancel         context.CancelFunc
 
@@ -198,9 +199,11 @@ func (q *asyncNamespaceQueue) ensureWorkersLocked() {
 		return
 	}
 	q.workersStarted = true
+	retries, cancel := context.WithCancel(q.cancelCtx)
+	q.cancelRetries = cancel
 	for range q.workerCount {
 		q.wg.Add(1)
-		go q.worker()
+		go q.worker(retries)
 	}
 }
 
@@ -1262,18 +1265,25 @@ func (q *asyncNamespaceQueue) Abandon() {
 	q.wg.Wait()
 }
 
+func (q *asyncNamespaceQueue) stopRetries() {
+	q.mu.Lock()
+	q.stopped = true
+	cancel := q.cancelRetries
+	q.cond.Broadcast()
+	q.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (q *asyncNamespaceQueue) Stop() {
 	if q == nil {
 		return
 	}
-	q.mu.Lock()
-	q.stopped = true
-	cancel := q.cancel
-	q.cond.Broadcast()
-	q.mu.Unlock()
+	q.stopRetries()
 	q.wg.Wait()
-	if cancel != nil {
-		cancel()
+	if q.cancel != nil {
+		q.cancel()
 	}
 }
 
@@ -1314,7 +1324,7 @@ func (q *asyncNamespaceQueue) pickNextLocked() (*asyncNSOp, bool) {
 	return nil, false
 }
 
-func (q *asyncNamespaceQueue) worker() {
+func (q *asyncNamespaceQueue) worker(retries context.Context) {
 	defer q.wg.Done()
 	for {
 		q.mu.Lock()
@@ -1336,8 +1346,7 @@ func (q *asyncNamespaceQueue) worker() {
 		}
 		q.mu.Unlock()
 
-		chmodOutcome, err := q.executeOp(op)
-		q.refusal.note(err, q.onReadOnly)
+		chmodOutcome, err := q.executeOp(retries, op)
 		if err != nil && !q.isAbandoned() {
 			q.notifyUnauthorizedIf401(err)
 		}
@@ -1478,26 +1487,55 @@ func (q *asyncNamespaceQueue) waitRetry(d time.Duration) bool {
 	}
 }
 
-func (q *asyncNamespaceQueue) executeOp(op *asyncNSOp) (asyncChmodOutcome, error) {
-	if err := q.refusal.check(q.cancelCtx, q.client); err != nil {
-		return chmodOutcomeFailed, err
+// Keep the original operation in flight across a publication freeze. Retry
+// only this RPC, so a refused chmod cannot replay the preceding mkdir.
+func (q *asyncNamespaceQueue) mutate(retries context.Context, call func(context.Context) error) error {
+	for {
+		err := q.refusal.check(retries, q.client)
+		if q.isAbandoned() {
+			return errLayerRolledBack
+		}
+		if err == permanentlyPublished {
+			return err
+		}
+		if err == nil {
+			ctx, cancel := context.WithTimeout(q.cancelCtx, asyncNSOpTimeout)
+			start := time.Now()
+			err = call(ctx)
+			cancel()
+			if q.perf != nil {
+				q.perf.recordRemoteOp(perfRemoteMutation, err, time.Since(start), 0)
+			}
+			if !isFSReadOnlyError(err) {
+				return err
+			}
+			q.refusal.note(err, q.onReadOnly)
+		}
+		select {
+		case <-retries.Done():
+			return err
+		case <-time.After(publishedReadOnlyRetryDelay):
+		}
 	}
+}
+
+func (q *asyncNamespaceQueue) executeOp(retries context.Context, op *asyncNSOp) (asyncChmodOutcome, error) {
 	rp := q.remotePath(op.path)
 	switch op.kind {
 	case nsOpMkdir:
-		return chmodOutcomeNone, q.executeMkdir(rp, op.mode)
+		return chmodOutcomeNone, q.executeMkdir(retries, rp, op.mode)
 	case nsOpDelete:
-		return chmodOutcomeNone, q.executeDelete(rp, false)
+		return chmodOutcomeNone, q.executeDelete(retries, rp, false)
 	case nsOpRmdir:
-		return chmodOutcomeNone, q.executeDelete(rp, true)
+		return chmodOutcomeNone, q.executeDelete(retries, rp, true)
 	case nsOpChmod:
-		return q.executeChmod(rp, op.isDir, op.mode)
+		return q.executeChmod(retries, rp, op.isDir, op.mode)
 	default:
 		return chmodOutcomeNone, nil
 	}
 }
 
-func (q *asyncNamespaceQueue) executeChmod(rp string, isDir bool, mode uint32) (asyncChmodOutcome, error) {
+func (q *asyncNamespaceQueue) executeChmod(retries context.Context, rp string, isDir bool, mode uint32) (asyncChmodOutcome, error) {
 	target := rp
 	if isDir && target != "/" && !strings.HasSuffix(target, "/") {
 		target += "/"
@@ -1511,16 +1549,9 @@ func (q *asyncNamespaceQueue) executeChmod(rp string, isDir bool, mode uint32) (
 				return chmodOutcomeNone, errLayerRolledBack
 			}
 		}
-		if q.isAbandoned() {
-			return chmodOutcomeNone, errLayerRolledBack
-		}
-		ctx, cancel := context.WithTimeout(q.cancelCtx, asyncNSOpTimeout)
-		start := time.Now()
-		err := q.client.ChmodCtx(ctx, target, wireMode)
-		cancel()
-		if q.perf != nil {
-			q.perf.recordRemoteOp(perfRemoteMutation, err, time.Since(start), 0)
-		}
+		err := q.mutate(retries, func(ctx context.Context) error {
+			return q.client.ChmodCtx(ctx, target, wireMode)
+		})
 		if err == nil {
 			return chmodOutcomeApplied, nil
 		}
@@ -1555,7 +1586,7 @@ func (q *asyncNamespaceQueue) executeChmod(rp string, isDir bool, mode uint32) (
 	return chmodOutcomeFailed, fmt.Errorf("async chmod %s (%o): %w", target, wireMode, lastErr)
 }
 
-func (q *asyncNamespaceQueue) executeMkdir(rp string, mode uint32) error {
+func (q *asyncNamespaceQueue) executeMkdir(retries context.Context, rp string, mode uint32) error {
 	var lastErr error
 	for attempt := 0; attempt <= asyncNSMaxRetries; attempt++ {
 		if attempt > 0 {
@@ -1563,16 +1594,9 @@ func (q *asyncNamespaceQueue) executeMkdir(rp string, mode uint32) error {
 				return errLayerRolledBack
 			}
 		}
-		if q.isAbandoned() {
-			return errLayerRolledBack
-		}
-		ctx, cancel := context.WithTimeout(q.cancelCtx, asyncNSOpTimeout)
-		start := time.Now()
-		err := q.client.MkdirCtx(ctx, rp, mode)
-		cancel()
-		if q.perf != nil {
-			q.perf.recordRemoteOp(perfRemoteMutation, err, time.Since(start), 0)
-		}
+		err := q.mutate(retries, func(ctx context.Context) error {
+			return q.client.MkdirCtx(ctx, rp, mode)
+		})
 		if err == nil {
 			return nil
 		}
@@ -1584,13 +1608,9 @@ func (q *asyncNamespaceQueue) executeMkdir(rp string, mode uint32) error {
 			// EnsureParentDirsTx with default 0755 mode. Preserve non-default
 			// directory permission bits via ChmodCtx.
 			if mode&0o777 != 0o755 {
-				cctx, ccancel := context.WithTimeout(q.cancelCtx, asyncNSOpTimeout)
-				cstart := time.Now()
-				cerr := q.client.ChmodCtx(cctx, rp, mode&0o777)
-				ccancel()
-				if q.perf != nil {
-					q.perf.recordRemoteOp(perfRemoteMutation, cerr, time.Since(cstart), 0)
-				}
+				cerr := q.mutate(retries, func(ctx context.Context) error {
+					return q.client.ChmodCtx(ctx, rp, mode&0o777)
+				})
 				if q.isAbandoned() {
 					return errLayerRolledBack
 				}
@@ -1608,7 +1628,7 @@ func (q *asyncNamespaceQueue) executeMkdir(rp string, mode uint32) error {
 	return fmt.Errorf("async mkdir %s: %w", rp, lastErr)
 }
 
-func (q *asyncNamespaceQueue) executeDelete(rp string, isDir bool) error {
+func (q *asyncNamespaceQueue) executeDelete(retries context.Context, rp string, isDir bool) error {
 	var lastErr error
 	dirNotEmptyTries := 0
 	for attempt := 0; attempt <= asyncNSMaxRetries; attempt++ {
@@ -1617,21 +1637,12 @@ func (q *asyncNamespaceQueue) executeDelete(rp string, isDir bool) error {
 				return errLayerRolledBack
 			}
 		}
-		if q.isAbandoned() {
-			return errLayerRolledBack
-		}
-		ctx, cancel := context.WithTimeout(q.cancelCtx, asyncNSOpTimeout)
-		start := time.Now()
-		var err error
-		if isDir {
-			err = q.client.DeleteDirCtx(ctx, rp)
-		} else {
-			err = q.client.DeleteFileCtx(ctx, rp)
-		}
-		cancel()
-		if q.perf != nil {
-			q.perf.recordRemoteOp(perfRemoteMutation, err, time.Since(start), 0)
-		}
+		err := q.mutate(retries, func(ctx context.Context) error {
+			if isDir {
+				return q.client.DeleteDirCtx(ctx, rp)
+			}
+			return q.client.DeleteFileCtx(ctx, rp)
+		})
 		if err == nil || client.IsNotFound(err) {
 			return nil
 		}
@@ -1692,7 +1703,7 @@ func isAsyncDirNotEmptyErr(err error) bool {
 }
 
 func isAsyncTransientErr(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, errLayerRolledBack) {
 		return false
 	}
 	var se *client.StatusError

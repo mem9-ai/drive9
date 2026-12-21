@@ -1472,8 +1472,11 @@ func (w *Writeback) Stop(ctx context.Context) error {
 	if w.syncerCancel != nil {
 		w.syncerCancel()
 	}
+	var namespaceErr error
 	if w.asyncNS != nil {
-		_ = w.asyncNS.WaitIdle(ctx)
+		// Wake refused workers before waiting for uploads that depend on them.
+		w.asyncNS.stopRetries()
+		namespaceErr = w.asyncNS.WaitIdle(ctx)
 	}
 	if w.uploader != nil {
 		w.uploader.DrainAll()
@@ -1487,7 +1490,7 @@ func (w *Writeback) Stop(ctx context.Context) error {
 	if w.wbCache != nil {
 		_ = w.wbCache.SyncPending()
 	}
-	return nil
+	return namespaceErr
 }
 
 // MarkPathUnlinked marks every live handle of p anonymous (survivor
