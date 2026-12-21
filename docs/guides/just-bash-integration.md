@@ -24,6 +24,9 @@ export DRIVE9_API_KEY='<provisioned tenant token>'
 npm run example:just-bash -- --cleanup
 ```
 
+With npm 10 (bundled with Node 20/22), use `npm install --legacy-peer-deps` for
+this checkout to work around npm 10's Vitest 4 optional-peer resolution issue.
+
 The example also accepts the SDK's usual `~/.drive9/config` configuration.
 It creates a unique `/just-bash-example-<uuid>/` directory, demonstrates
 redirects, append, pipes, grep, copy, rename and relative symlinks, and reconnects

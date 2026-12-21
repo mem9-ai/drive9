@@ -90,6 +90,9 @@ npm test
 npm run build
 ```
 
+With npm 10 (bundled with Node 20/22), use `npm install --legacy-peer-deps` for
+this checkout to work around npm 10's Vitest 4 optional-peer resolution issue.
+
 The unit tests use MSW and do not require a live drive9 server. The cookbook
 coverage test compares `Client.prototype` and `StreamWriter.prototype` against
 `clients/drive9-js/examples/cookbook.ts`, so adding a public SDK method without
