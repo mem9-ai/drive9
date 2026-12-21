@@ -15,10 +15,16 @@ import (
 )
 
 func TestPublishedFuseOpenPinsBeforeFirstRead(t *testing.T) {
+	for _, secondID := range []string{"published_2", "published_1"} {
+		t.Run(secondID, func(t *testing.T) { checkPinnedPublishedRead(t, secondID) })
+	}
+}
+
+func checkPinnedPublishedRead(t *testing.T, secondID string) {
 	const header = "X-Drive9-Read-Context"
 	var expired atomic.Bool
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		version, data, fsID := "1", "old12345", fixtureFSID
+		version, data, fsID, id := "1", "old12345", fixtureFSID, "published_1"
 		switch r.URL.Path {
 		case fixturePrefix + "/bin/go":
 			if expired.Load() {
@@ -26,7 +32,7 @@ func TestPublishedFuseOpenPinsBeforeFirstRead(t *testing.T) {
 				return
 			}
 		case "/v1/published-fs/" + secondFSID + "/v1/fs/bin/go":
-			version, data, fsID = "2", "new67890", secondFSID
+			version, data, fsID, id = "2", "new67890", secondFSID, secondID
 		default:
 			t.Errorf("unexpected read %s", r.URL)
 			http.NotFound(w, r)
@@ -37,7 +43,7 @@ func TestPublishedFuseOpenPinsBeforeFirstRead(t *testing.T) {
 		}
 		w.Header().Set("X-Drive9-Published-FS-ID", fsID)
 		w.Header().Set("ETag", "\""+version+"\"")
-		w.Header().Set("X-Dat9-Resource-ID", "published_"+version)
+		w.Header().Set("X-Dat9-Resource-ID", id)
 		w.Header().Set("X-Dat9-Revision", "5")
 		http.ServeContent(w, r, "go", time.Time{}, strings.NewReader(data))
 	}))
@@ -50,10 +56,9 @@ func TestPublishedFuseOpenPinsBeforeFirstRead(t *testing.T) {
 	now := time.Now()
 	f.inodes.Lookup("/go", true, 0, now)
 	f.inodes.Lookup("/go/bin", true, 0, now)
-	open := func(id string) (uint64, uint64) {
+	open := func(id, fsID string) (uint64, uint64) {
 		t.Helper()
-		ino := f.inodes.LookupWithIdentity("/go/bin/go", id, 1, false, 8, now)
-		f.inodes.SetPublishedFSID(ino, fixtureFSID)
+		ino := f.inodes.lookupWithFSID("/go/bin/go", id, fsID, 1, false, 8, now)
 		var out gofuse.OpenOut
 		if status := f.Open(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: ino}}, &out); status != gofuse.OK {
 			t.Fatalf("open %s: %v", id, status)
@@ -77,11 +82,11 @@ func TestPublishedFuseOpenPinsBeforeFirstRead(t *testing.T) {
 		return status
 	}
 
-	oldIno, oldFD := open("published_1")
+	oldIno, oldFD := open("published_1", fixtureFSID)
 	f.bindings.Store(testBindingMap(t, cl, "/go", secondFSID).Load())
 	_, paths := f.preparePathRefresh("/go", "/go")
 	f.refreshPathCaches("/go", "/go", paths)
-	newIno, newFD := open("published_2")
+	newIno, newFD := open(secondID, secondFSID)
 	if oldIno == newIno {
 		t.Fatal("new open reused the old inode")
 	}

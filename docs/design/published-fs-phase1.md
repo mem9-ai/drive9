@@ -1108,6 +1108,41 @@ before Linux FUSE and AgentCore validation. Do not run FUSE on macOS.
 | B10 | Removing the visibility bypass eliminates the proposed delay window. Verify pending writes and aliases still reject first Bind. |
 | B11 | R8. Go and JS currently classify the 404 before decoding its cause. Verify version 404 and V8-E separately. |
 
+### 7.2 Workspace SSE resets and Published FS reuse
+
+**Objective.** Keep verified immutable A data warm across D stream resets,
+loss and catch-up, while preserving ordinary workspace invalidation. Estimate
+125–195 production Net LoC (Medium), excluding tests and diagnosis.
+Measured 63 (Small) against that dirty baseline. The implementation reuses
+the existing event bus, view lock, client checks, memory LRU and kernel
+notifications. See the [Linux results](published-fs-phase1-validation.md). The
+baseline is bb0596bd with the eight-file inode fix (binary diff SHA-256
+3c24ec8a52691639fa5a7261bd4cb28fdbd916c19878c802ab6e8d2eca3e67a2).
+
+1. Mark only workspace SSE checkout and unverified events. Keep every
+   reset reason, verification order, ordinary read and namespace fences,
+   writeback and kernel notifications. An authorization rejection invalidates
+   the full view. Unmarked checkout, replacement credentials or runtime,
+   binding retirement and overlay takeover retain their full invalidations.
+2. Separate immutable cache lifetime from the workspace operation generation.
+   Keep existing locks, LRU and memory accounting. Key bytes by explicit FS
+   identity and revision within the consumer context. Retain source attrs,
+   open selections, raw directory pages, proven misses and batch bytes.
+   Re-run overlay and permission checks. Discard merged directory snapshots
+   on checkout and never reuse D parent or projection state as A evidence.
+3. Under the existing view lock, check binding client, path epochs, generation
+   and inode before publishing results. A stale callback cannot seed another
+   version. Existing FDs keep their selection. Do not extend signatures or
+   convert refusal, deletion or isolation to missing paths. No server, wire,
+   kernel, wait-before-bind, new cache, lock or worker changes.
+4. Validate first with controlled early and delayed initial sync on the
+   baseline, then repeat with the candidate, other reasons and reconnect.
+   Record HTTP and object requests plus second and third Go timings. Warm
+   complete data should require zero remote reads. Eviction and uncached
+   ranges must fetch normally. Repeat without probes. Exercise same-ID
+   A/B/D, hardlinks, concurrent fills, stale FDs, parent and overlay changes,
+   recovery, authorization and budget under Linux tests and race detection.
+
 ## 8. Joint acceptance and release evidence
 
 ### 8.1 Requirements and independent oracles

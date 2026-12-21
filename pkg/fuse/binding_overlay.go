@@ -42,7 +42,7 @@ func (f *FS) publishedPathAttr(path string, ino uint64) (*fs.PathAttr, uint64) {
 		return &fs.PathAttr{Path: path, Attr: attr}, 0
 	}
 	parent, name := parentDir(path), pathutil.BaseName(path)
-	gen, epoch := f.viewGen.Load(), f.epoch.Epoch(parent)
+	gen, epoch := f.publishedGen.Load(), f.epoch.Epoch(parent)
 	if d := f.publishedBatch.dirs[parent]; d != nil && d.gen == gen && d.epoch == epoch {
 		if attr, ok := d.attrs[name]; ok {
 			return &fs.PathAttr{Path: path, Attr: attr}, 0
@@ -89,7 +89,7 @@ func (f *FS) noteOverlayClaimLocked(path string) []retiredOverlayAlias {
 	}
 	parent := parentDir(path)
 	d := f.publishedBatch.dirs[parent]
-	if d != nil && d.gen == f.viewGen.Load() && d.epoch == f.epoch.Epoch(parent) {
+	if d != nil && d.gen == f.publishedGen.Load() && d.epoch == f.epoch.Epoch(parent) {
 		if _, ok := d.attrs[pathutil.BaseName(path)]; ok {
 			f.epoch.NextEpoch(path)
 			f.epoch.NextEpoch(parent)
@@ -109,6 +109,7 @@ func (f *FS) retireOverlayLocked(path string, old *InodeEntry) []retiredOverlayA
 
 func (f *FS) advancePublishedViewLocked() {
 	f.viewGen.Add(1)
+	f.publishedGen.Add(1)
 	if f.publishedOpens != nil {
 		clear(f.publishedOpens.entries)
 	}

@@ -245,6 +245,7 @@ func TestPublishedHeadMissReusesProof(t *testing.T) {
 			}
 			f.expectProofCounts(2, 0)
 
+			f.fs.events.Emit(fs.Event{Kind: fs.EventCheckout, Path: "/", WorkspaceOnly: true})
 			// Outlive v1's one-second negative TTL on the same mount.
 			time.Sleep(time.Second + 20*time.Millisecond)
 			for range 3 {
@@ -352,6 +353,7 @@ func TestPublishedHeadMissDropsLateProofOnOverlayClaim(t *testing.T) {
 				t.Fatal("remote HEAD did not start")
 			}
 
+			f.fs.events.Emit(fs.Event{Kind: fs.EventCheckout, Path: "/", WorkspaceOnly: true})
 			if localExists {
 				f.writeLocal()
 			}

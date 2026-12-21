@@ -101,3 +101,25 @@ func TestReadCacheBudgetReplaceKeepsAccountingExact(t *testing.T) {
 		t.Fatalf("cache size = %d, want 100", got)
 	}
 }
+
+func TestWorkspaceSweepKeepsPublishedBudget(t *testing.T) {
+	rc := NewReadCache(1<<20, time.Minute)
+	budget := membudget.New(400, membudget.ModeEnforce, nil)
+	rc.SetMemoryBudget(budget)
+	c := &Cache{mem: rc}
+	const key = "/bin/go\x00A\x00opaque"
+	c.StorePublishedOwned(key, make([]byte, 300), 1)
+	rc.Put("/bin/go", make([]byte, 100), 1)
+	rc.invalidateView(true)
+	if got := budget.UsedBy(membudget.ClassReadCache); got != 300 || rc.Size() != got {
+		t.Fatalf("retained budget = %d, size = %d", got, rc.Size())
+	}
+	rc.Put("/new", make([]byte, 200), 1)
+	if _, hit := c.ReadPublishedCached(key, 1); hit || rc.Size() != 200 {
+		t.Fatal("retained source bypassed normal LRU eviction")
+	}
+	rc.InvalidateAll()
+	if got := budget.UsedBy(membudget.ClassReadCache); got != 0 {
+		t.Fatalf("leaked %d bytes", got)
+	}
+}

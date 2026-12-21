@@ -2,6 +2,65 @@
 title: "Published FS Phase 1 client verification — 2026-12-20"
 ---
 
+## Workspace SSE isolation on Linux
+
+The pre-change tree was bb0596bd with the eight uncommitted inode files
+listed by the §7.2 baseline in the [client plan](published-fs-phase1.md).
+The final source and test diff against HEAD under pkg has SHA-256
+`3511d267b5eaa19d515a64f23dc2ce99cd7d0b81a643c25f3a9008f8fcfac40a`.
+For 1,302 VM inputs the sorted sha256sum manifest hashes are
+`925be1924a72e75b398bdb345fd63955e4f574c1251d9dbfb64dad4ab32412a2`
+before and `0629cfba0910c7766d015372ad5a25bc06ce33213c669d1800bd1e2ca93ffb1f`
+after. Later test-only additions did not change the measured binary.
+
+On esp-emu-test-ap-southeast-1 use Rex Remote Session, the existing G/D
+fixture, read-only D, coding-agent, a fresh local overlay and cache, no
+readdir prefetch, and G bound at /deps/bench. A temporary Go build overlay
+timestamped reset delivery, attribute hits, pin reuse, block hits and HTTP
+responses. Hold the first reset until before Bind or after the first
+`go version`. Allow 300 ms after release, read go.env, and invoke the same
+binary twice more. All returned `go version go1.25.4 linux/amd64`.
+Other reason rows substitute the indicated reason in the handler. The
+gap row calls disconnect and catch-up directly. The EOF row separately
+closes the first response after a heartbeat and waits for a real second
+connection and heartbeat (since=0). All mounts were released.
+
+| Order | Reset relative to first completion, ms (before / after build) | Second ms, before → after | Third ms, before → after | Before second FS / 302 / object |
+|---|---|---|---|---|
+| Early 1 | −1236.7 / −1302.6 | 6.64 → 4.75 | 3.34 → 4.19 | 0 / 0 / 0 |
+| Late initial 1 | +4.9 / +7.4 | 639.85 → 12.11 | 4.59 → 4.43 | 3 / 1 / 14 |
+| Late initial 2 | +8.0 / +7.0 | 593.33 → 12.61 | 4.75 → 4.31 | 3 / 1 / 14 |
+| Early 2 | −1201.4 / −1292.4 | 3.73 → 3.76 | 3.20 → 3.15 | 0 / 0 / 0 |
+| seq_too_old | +9.3 / +4.0 | 591.61 → 11.87 | 3.52 → 4.37 | 3 / 1 / 14 |
+| server_restart | +4.2 / +7.5 | 884.12 → 11.92 | 4.54 → 4.26 | 3 / 1 / 14 |
+| structural_change | +7.0 / +8.0 | 599.69 → 12.09 | 4.63 → 4.41 | 3 / 1 / 14 |
+| Gap | +9.8 / +0.4 | 197.26 → 4.01 | 4.28 → 3.18 | 3 / 1 / 0 |
+| Real EOF | before Bind, drop after first | 710.37 → 14.31 | 4.50 → 5.08 | 3 / 1 / 14 |
+
+The baseline repeated GET /go/bin (200), GET /go/bin/go (200 and 302)
+and object range GETs (206). The 302 is included in the FS total.
+Candidate second and third invocations issued zero such requests. Both
+late initial runs had 12 attribute hits, one reused pin and 128 block
+hits in the second invocation. Cold reads still used one redirect and 14
+object GETs. A prior timing-only baseline also reproduced a 2244.91 ms
+outlier with 26 redirects. These are individual observations. No full
+build parity or attribution of the original historical outlier is implied.
+An uninstrumented candidate mount returned matching output in 4.25 and
+3.08 ms on the second and third calls. Request counts were not collected
+for that run.
+
+Using Go 1.26.11 and Makefile GO_TAGS, targeted regular and race runs
+passed 180 and 103 distinct top-level names respectively. Both skipped
+the existing TestPortDiskTierUnverifiedStatRevalidation (explicit skip).
+Coverage included the workspace reset, reconnect, late lookup, directory,
+batch and read cases, alias and permission fencing, mount recovery,
+eviction, release and actual kernel disconnect tests. Race used an
+isolated GCC sysroot and non-PIE external linking. Formatting, vet in
+go test and golangci-lint v2.5.0 passed. No live credentials were revoked,
+no drive was deleted or isolated, and no same-drive live self-bind was
+performed. Error and isolation cases used fixtures. A cached hit does
+not establish continuing server authorization.
+
 ## X1 client rerun
 
 The final Rex run on esp-emu-test used `/home/ubuntu/pfs-cli-1195-x1-1797767787462-final`.

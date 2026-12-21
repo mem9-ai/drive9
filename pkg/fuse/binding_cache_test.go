@@ -462,3 +462,34 @@ func installPublishedTestRoute(t *testing.T, f *FS, c *client.Client, root strin
 }
 
 const fixturePrefix = "/v1/published-fs/" + fixtureFSID + "/v1/fs"
+
+func TestPublishedInodeVersionIsolation(t *testing.T) {
+	f := newTestFS(t, newMemCore())
+	const id = "opaque"
+	lookup := func(path, version string) uint64 {
+		var out gofuse.EntryOut
+		f.fillEntryOut(path, &fs.Attr{Kind: fs.KindFile, ResourceID: id, PublishedFSID: version, Nlink: 2}, false, &out)
+		return out.NodeId
+	}
+	main := lookup("/local", "")
+	ready := make(chan uint64, 1)
+	go func() { ready <- lookup("/deps/a", "A") }()
+	b := lookup("/other/b", "B")
+	a := <-ready
+	if main == a || main == b || a == b {
+		t.Fatalf("shared inode across drives: main=%d A=%d B=%d", main, a, b)
+	}
+	if lookup("/deps/link", "A") != a || lookup("/deps/a", "B") != b {
+		t.Fatal("same-version hardlink or replacement resolved to the wrong inode")
+	}
+	if lookup("/deps/link", "A") != a || lookup("/local", "") != main {
+		t.Fatal("switching one alias changed an unrelated path")
+	}
+	row := fs.Attr{Kind: fs.KindFile, ResourceID: id, PublishedFSID: "A"}
+	if got, _, _, _, _ := f.inodes.EnsureInodeFromListing("/deps/a", &row, 0); got != a {
+		t.Fatalf("listing inode = %d, want A inode %d", got, a)
+	}
+	if lookup("/deps/a", "") != main || lookup("/other/b", "B") != b {
+		t.Fatal("return to Main lost the live version index")
+	}
+}

@@ -371,7 +371,18 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	expectRequests("GET " + listURL + "/large.go")
 
 	// The open-but-unread descriptor must survive loss of the directory's shared bytes.
-	cacheKey := f.publishedSmallCacheKey(binding+"/a.go", resource(1, "a.go"), f.viewGen.Load())
+	cacheKey := f.publishedSmallCacheKey(binding+"/a.go", resource(1, "a.go"), f.publishedGen.Load())
+	for _, kind := range []fs.EventKind{fs.EventCheckout, fs.EventUnverified, fs.EventUnverified} {
+		readCache.StoreOwned("/ordinary", []byte("D"), revision)
+		before := f.viewGen.Load()
+		f.events.Emit(fs.Event{Kind: kind, Path: "/", WorkspaceOnly: true})
+		if _, hit := readCache.ReadCached("/ordinary", revision); hit || f.viewGen.Load() == before {
+			t.Fatalf("%v retained mutable workspace state", kind)
+		}
+		openDir(l1.NodeId)
+		read(open(l1.NodeId, "a.go"), payload(1, "a.go"))
+		expectRequests()
+	}
 	if _, ok := readCache.ReadCached(cacheKey, revision); !ok {
 		t.Fatal("old file was never added to the shared cache")
 	}
@@ -384,7 +395,7 @@ func TestPublishedSmallBatchOpenAndRefresh(t *testing.T) {
 	}
 	expectRequests()
 	l2 := lookup(lookup(gofuse.FUSE_ROOT_ID, "deps").NodeId, "go")
-	expectRequests() // The unchanged workspace parent remains cached.
+	expectRequests("HEAD /v1/fs/deps") // Parent was invalidated by the workspace reset.
 	openDir(l2.NodeId)
 	expectRequests(firstDirectoryRequests...)
 	fresh := open(l2.NodeId, "a.go")

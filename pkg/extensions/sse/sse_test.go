@@ -134,3 +134,33 @@ func TestLifecycleStopWithoutStart(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestWorkspaceResetLifetime(t *testing.T) {
+	w, bus, notify := newSSE(t, "consumer", "/")
+	var events []fs.Event
+	for _, kind := range []fs.EventKind{fs.EventCheckout, fs.EventUnverified, fs.EventVerified} {
+		bus.On(kind, func(e fs.Event) { events = append(events, e) })
+	}
+	for i, reason := range []string{"initial_sync", "seq_too_old", "server_restart", "structural_change"} {
+		events = nil
+		w.handleEvent(nil, &client.ResetEvent{Reason: reason})
+		if len(events) != 2 || events[0].Kind != fs.EventCheckout || !events[0].WorkspaceOnly ||
+			events[1].Kind != fs.EventVerified || notify.all != i+1 {
+			t.Fatalf("%s: events=%v notifications=%d", reason, events, notify.all)
+		}
+	}
+	events = nil
+	w.disconnected(context.DeadlineExceeded)
+	w.handleCurrent()
+	if len(events) != 3 || !events[0].WorkspaceOnly || !events[1].WorkspaceOnly || events[2].Kind != fs.EventVerified {
+		t.Fatalf("gap events = %v", events)
+	}
+	for _, status := range []int{401, 403} {
+		events = nil
+		w.disconnected(&client.StatusError{StatusCode: status})
+		if len(events) != 2 || events[0].Kind != fs.EventCheckout || !events[0].KernelInvalidate ||
+			events[0].WorkspaceOnly || events[1].Kind != fs.EventUnverified {
+			t.Fatalf("status %d: events = %v", status, events)
+		}
+	}
+}

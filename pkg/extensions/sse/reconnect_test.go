@@ -190,3 +190,22 @@ func TestCurrentEmitsVerifiedAfterDisconnect(t *testing.T) {
 		t.Fatalf("verified=%d want exactly one after the catch-up", verified)
 	}
 }
+
+func TestWorkspaceSSEAuthorizationFailure(t *testing.T) {
+	for _, code := range []int{401, 403, 503} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+		}))
+		w, bus, _ := newSSE(t, "", "/")
+		ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+		var revoked, gap bool
+		bus.On(fs.EventCheckout, func(e fs.Event) { revoked = e.KernelInvalidate && !e.WorkspaceOnly })
+		bus.On(fs.EventUnverified, func(e fs.Event) { gap = true; stop() })
+		client.New(server.URL, "test").WatchEventsWithLifecycle(ctx, "", w.handleEvent, client.EventLifecycle{OnDisconnected: w.disconnected})
+		stop()
+		server.Close()
+		if !gap || revoked != (code != 503) {
+			t.Fatalf("status %d gap=%v revoked=%v", code, gap, revoked)
+		}
+	}
+}

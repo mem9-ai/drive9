@@ -69,6 +69,9 @@ type Event struct {
 	// credential may now address a different namespace). A plain SSE
 	// reconnect/reset leaves it false — pages stay valid there.
 	KernelInvalidate bool
+	// WorkspaceOnly marks SSE continuity changes within the same authorization
+	// context. Verified immutable source data survives these sweeps.
+	WorkspaceOnly bool
 	// PreserveParentListing lets an exclusive-mode local Rename preserve the
 	// destination parent's complete/session-created DirCache state across its
 	// EventInvalidated sweep because the caller immediately upserts the moved

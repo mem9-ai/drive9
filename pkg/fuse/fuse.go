@@ -149,6 +149,8 @@ type FS struct {
 	// with respect to the reset: a plain Load before Put let a reset clear
 	// the cache in between and the old listing land afterwards.
 	viewGen atomic.Uint64
+	// publishedGen fences immutable cache fills independently of D's SSE cursor.
+	publishedGen atomic.Uint64
 	// readViewGen fences file replies only when the file view is replaced,
 	// not when event-stream continuity is lost and caches need revalidation.
 	readViewGen atomic.Uint64
@@ -410,7 +412,11 @@ func New(opts Options) (*FS, error) {
 		// directory handles' snapshots (a live enumeration would otherwise
 		// replay the pre-reset entries for the rest of its pages).
 		f.viewMu.Lock()
-		f.advancePublishedViewLocked()
+		if e.WorkspaceOnly && !e.KernelInvalidate {
+			f.viewGen.Add(1)
+		} else {
+			f.advancePublishedViewLocked()
+		}
 		if e.Kind == fs.EventCheckout {
 			f.readViewGen.Add(1)
 		}
@@ -1765,10 +1771,9 @@ func (f *FS) fillEntryOut(path string, a *fs.Attr, isDir bool, out *gofuse.Entry
 	}
 	var ino uint64
 	if a != nil && a.ResourceID != "" {
-		// v1 LookupWithIdentity: hardlink paths sharing one server object
+		// Hardlink paths sharing one server object in the same drive
 		// share one FUSE inode (stable st_ino, shared page cache).
-		ino = f.inodes.LookupWithIdentity(path, a.ResourceID, a.Nlink, isDir, size, seed)
-		f.inodes.SetPublishedFSID(ino, a.PublishedFSID)
+		ino = f.inodes.lookupWithFSID(path, a.ResourceID, a.PublishedFSID, a.Nlink, isDir, size, seed)
 	} else {
 		ino = f.inodes.Lookup(path, isDir, size, seed)
 	}

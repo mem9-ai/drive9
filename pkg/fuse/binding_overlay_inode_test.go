@@ -36,7 +36,7 @@ func TestOverlayRetirementReplacesPublishedAliasCohort(t *testing.T) {
 			table := NewInodeToPath()
 			old := table.LookupWithIdentity(a, id, 2, false, 7, now)
 			table.SetPublishedFSID(old, fixtureFSID)
-			if got := table.LookupWithIdentity(b, id, 2, false, 7, now); got != old {
+			if got := table.lookupWithFSID(b, id, fixtureFSID, 2, false, 7, now); got != old {
 				t.Fatalf("hardlink got inode %d, want %d", got, old)
 			}
 			table.UpdateMode(old, syscall.S_IFREG|0o444)
@@ -63,7 +63,7 @@ func TestOverlayRetirementReplacesPublishedAliasCohort(t *testing.T) {
 			if local == old || remote == old || local == remote {
 				t.Fatalf("old, local and new remote inodes = %d, %d, %d, want distinct", old, local, remote)
 			}
-			if got := table.LookupWithIdentity("/another-remote-alias", id, 2, false, 7, now); got != remote {
+			if got := table.lookupWithFSID("/another-remote-alias", id, fixtureFSID, 2, false, 7, now); got != remote {
 				t.Fatalf("fresh alias Lookup = %d, want %d", got, remote)
 			}
 
@@ -110,7 +110,7 @@ func TestOverlayRetirementReplacesPublishedAliasCohort(t *testing.T) {
 			if _, ok := table.GetEntry(old); ok {
 				t.Fatal("retired inode survived after both references ended")
 			}
-			if got := table.LookupWithIdentity("/post-release-alias", id, 2, false, 7, now); got != remote {
+			if got := table.lookupWithFSID("/post-release-alias", id, fixtureFSID, 2, false, 7, now); got != remote {
 				t.Fatalf("cleanup removed the fresh resource index: lookup = %d, want %d", got, remote)
 			}
 		})
@@ -161,7 +161,7 @@ func TestOverlayDirectoryRetirementDetachesDescendantsAndKeepsOutsideAliases(t *
 	table.Lookup("/other", true, 0, now)
 	inner := table.LookupWithIdentity(dir+"/a", "published_shared", 2, false, 7, now)
 	table.SetPublishedFSID(inner, fixtureFSID)
-	outside := table.LookupWithIdentity("/other/b", "published_shared", 2, false, 7, now)
+	outside := table.lookupWithFSID("/other/b", "published_shared", fixtureFSID, 2, false, 7, now)
 	only := table.LookupWithIdentity(dir+"/only", "published_only", 1, false, 7, now)
 	table.SetPublishedFSID(only, fixtureFSID)
 	if inner != outside {

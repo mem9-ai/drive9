@@ -100,7 +100,7 @@ func (f *FS) rememberLookupPageLocked(path string, ino uint64, page *client.Publ
 		return
 	}
 	b := f.publishedBatch
-	if d := b.dirs[path]; d != nil && d.gen == e.gen && d.epoch == e.epoch && d.complete {
+	if d := b.dirs[path]; d != nil && d.gen == f.publishedGen.Load() && d.epoch == e.epoch && d.complete {
 		return
 	}
 	cost := 512 + len(path) + len(page.Next)
@@ -108,7 +108,7 @@ func (f *FS) rememberLookupPageLocked(path string, ino uint64, page *client.Publ
 		cost += 512 + 2*(len(entry.Name)+len(entry.ResourceID))
 	}
 	b.memoDirectoryLocked(path, &publishedDir{
-		gen: e.gen, epoch: e.epoch, fsID: page.FSID, cost: cost,
+		gen: f.publishedGen.Load(), epoch: e.epoch, fsID: page.FSID, cost: cost,
 		first: page, identity: lookupIdentity{ino, page.Entry.ResourceID},
 	})
 }

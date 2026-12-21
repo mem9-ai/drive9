@@ -262,6 +262,7 @@ type batchScopeFixture struct {
 	releaseList func()
 	batchMu     sync.Mutex
 	failBatch   atomic.Bool
+	holdBatch   atomic.Bool
 	batches     [][]string
 }
 
@@ -347,6 +348,14 @@ func newBatchScopeFixture(t *testing.T) *batchScopeFixture {
 			f.batchMu.Lock()
 			f.batches = append(f.batches, visible)
 			f.batchMu.Unlock()
+			if f.holdBatch.Swap(false) {
+				close(f.listHeld)
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+			}
 			if f.failBatch.Swap(false) {
 				http.Error(w, "temporary batch failure", http.StatusServiceUnavailable)
 				return
@@ -545,6 +554,122 @@ func TestPublishedInterruptedPathAttr(t *testing.T) {
 			res, _, err := x.fs.dispatchPathAttr(ctx, &op, false)
 			if err != nil || res.Attr == nil || res.Attr.ResourceID != batchScopeIdentity(batchScopeA) {
 				t.Errorf("attr=%+v err=%v", res.Attr, err)
+			}
+		})
+	}
+}
+
+func TestPublishedWorkspaceSweep(t *testing.T) {
+	x := newBatchScopeFixture(t)
+	f := x.fs
+	x.openDirectory()
+	b := x.lookup(x.goDir, "b.go", gofuse.OK)
+	x.expectOpenBytes(b.NodeId, "remote-b")
+	cache := f.publishedBatch.cache
+	id := batchScopeIdentity(batchScopeB)
+	gen := f.publishedGen.Load()
+	key := f.publishedSmallCacheKey(batchScopeB, id, gen)
+	for _, kind := range []fs.EventKind{fs.EventCheckout, fs.EventUnverified, fs.EventUnverified} {
+		cache.StoreOwned(batchScopeB, []byte("ordinary"), 8)
+		f.events.Emit(fs.Event{Kind: kind, Path: "/", WorkspaceOnly: true})
+		if _, hit := cache.ReadCached(batchScopeB, 8); hit {
+			t.Fatal("D survived sweep")
+		}
+		if data, hit := cache.ReadPublishedCached(key, 8); !hit || string(data) != "remote-b" {
+			t.Fatal("lost A bytes")
+		}
+		x.openDirectory()
+		x.expectOpenBytes(b.NodeId, "remote-b")
+	}
+	x.expectBatches(batchScopeA, batchScopeB)
+	if x.listings.Load() != 1 {
+		t.Fatalf("repeated source LIST: %d", x.listings.Load())
+	}
+	f.events.Emit(fs.Event{Kind: fs.EventCheckout, Path: "/", KernelInvalidate: true})
+	if _, hit := cache.ReadPublishedCached(key, 8); hit || f.publishedGen.Load() == gen ||
+		len(f.publishedOpens.entries) != 0 || len(f.publishedBatch.dirs) != 0 {
+		t.Fatal("auth checkout retained published state")
+	}
+}
+
+func TestPublishedWorkspaceLateDirectory(t *testing.T) {
+	x := newBatchScopeFixture(t)
+	f := x.fs
+	req := f.publishedDirectory(batchScopeGo, x.goDir, f.viewGen.Load(), fs.Caller{})
+	rows := req.load(t.Context())
+	if len(rows) != 2 {
+		t.Fatalf("rows = %d", len(rows))
+	}
+	f.events.Emit(fs.Event{Kind: fs.EventCheckout, Path: "/", WorkspaceOnly: true})
+	if req.finish(t.Context(), true, true, rows) {
+		t.Fatal("pre-reset listing installed a merged view")
+	}
+	x.openDirectory()
+	if x.listings.Load() != 2 {
+		t.Fatal("late result crossed workspace reset")
+	}
+}
+
+func TestPublishedWorkspaceKeyIsolation(t *testing.T) {
+	x := newBatchScopeFixture(t)
+	f := x.fs
+	cache := f.publishedBatch.cache
+	gen := f.publishedGen.Load()
+	old := f.publishedSmallCacheKey(batchScopeB, "same", gen)
+	cache.StorePublishedOwned(old, []byte("A"), 8)
+	cache.StoreOwned(batchScopeB, []byte("D"), 8)
+	f.bindings.Store(testBindingMap(t, x.client, batchScopeGo, secondFSID).Load())
+	next := f.publishedSmallCacheKey(batchScopeB, "same", gen)
+	if _, hit := cache.ReadPublishedCached(next, 8); hit {
+		t.Fatal("B reused A after switch")
+	}
+	cache.StorePublishedOwned(next, []byte("B"), 8)
+	for k, want := range map[string]string{batchScopeB: "D", old: "A", next: "B"} {
+		if data, hit := cache.ReadCached(k, 8); !hit || string(data) != want {
+			t.Fatalf("%q = %q, want %s", k, data, want)
+		}
+	}
+}
+
+func TestPublishedWorkspaceBatchInFlight(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		e    fs.Event
+		want bool
+	}{
+		{"workspace", fs.Event{Kind: fs.EventCheckout, WorkspaceOnly: true}, true},
+		{"gap", fs.Event{Kind: fs.EventUnverified, WorkspaceOnly: true}, true},
+		{"auth", fs.Event{Kind: fs.EventCheckout, KernelInvalidate: true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newBatchScopeFixture(t)
+			x.openDirectory()
+			b := x.lookup(x.goDir, "b.go", gofuse.OK)
+			entry, _ := x.fs.inodes.GetEntry(b.NodeId)
+			gen := x.fs.publishedGen.Load()
+			key := x.fs.publishedSmallCacheKey(batchScopeB, entry.ResourceID, gen)
+			x.holdBatch.Store(true)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				x.fs.fetchPublishedSmallOpen(t.Context(), batchScopeB, entry, fs.CallerFrom(x.header(b.NodeId)), gen)
+			}()
+			select {
+			case <-x.listHeld:
+			case <-time.After(3 * time.Second):
+				t.Fatal("batch not started")
+			}
+			tc.e.Path = "/"
+			x.fs.events.Emit(tc.e)
+			x.releaseList()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("batch still held")
+			}
+			data, hit := x.fs.publishedBatch.cache.ReadPublishedCached(key, 8)
+			if hit != tc.want || hit && string(data) != "remote-b" {
+				t.Fatalf("late batch hit=%t data=%q", hit, data)
 			}
 		})
 	}

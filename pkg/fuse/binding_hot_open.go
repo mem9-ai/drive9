@@ -30,7 +30,7 @@ type publishedOpenEntry struct {
 }
 
 func (f *FS) publishedKey(path, resourceID string) publishedOpenKey {
-	return publishedOpenKey{mountpath.ToRemote(f.rootTag, path), resourceID, f.viewGen.Load()}
+	return publishedOpenKey{mountpath.ToRemote(f.rootTag, path), resourceID, f.publishedGen.Load()}
 }
 
 func (f *FS) publishedAttrsLocked(path string, ino uint64) (fs.Attr, bool) {
@@ -40,6 +40,10 @@ func (f *FS) publishedAttrsLocked(path string, ino uint64) (fs.Attr, bool) {
 	}
 	inode, ok := f.inodes.GetEntry(live)
 	if !ok || !fs.HasPublishedFSIdentity(inode.ResourceID, inode.PublishedFSID) {
+		return fs.Attr{}, false
+	}
+	bound, _, _ := f.bindingScope(path)
+	if bound.client == nil || bound.fsID != inode.PublishedFSID {
 		return fs.Attr{}, false
 	}
 	cache := f.publishedOpens

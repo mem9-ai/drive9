@@ -199,6 +199,10 @@ func TestPublishedHotOpenAcrossBindingRefresh(t *testing.T) {
 		t.Fatalf("first OPEN made %d version probes, want 1", probes.Load())
 	}
 	initialRequests := requests.Load()
+	for _, kind := range []fs.EventKind{fs.EventCheckout, fs.EventUnverified, fs.EventUnverified} {
+		f.events.Emit(fs.Event{Kind: kind, Path: "/", WorkspaceOnly: true})
+		open(lookupFile(oldParent))
+	}
 	open(oldIno)
 	if got := requests.Load() - initialRequests; got != 0 {
 		t.Fatalf("warm OPEN made %d HTTP requests, want zero", got)

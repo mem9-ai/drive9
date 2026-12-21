@@ -367,7 +367,7 @@ func TestFlaggedHandleWithoutRemoteClaimBypassesTiers(t *testing.T) {
 	// the plane below; an interior offset is what the disk range tier serves.
 	const off = 4096
 	c.dsk.PutOwned(DiskReadCacheKey{FileID: pathDiskReadCacheFileID("/f"), Path: "/f", Revision: 3, Offset: off, Length: 7}, []byte("STALE!!"))
-	c.markUnverified()
+	c.markUnverified(false)
 	buf := make([]byte, 7)
 	n, err := h.Read(context.Background(), off, buf)
 	if err != nil {

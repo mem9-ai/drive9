@@ -328,10 +328,21 @@ func (rc *ReadCache) InvalidatePrefix(prefix string) {
 }
 
 // InvalidateAll removes all entries from the cache.
-func (rc *ReadCache) InvalidateAll() {
+func (rc *ReadCache) InvalidateAll() { rc.invalidateView(false) }
+
+func (rc *ReadCache) invalidateView(workspaceOnly bool) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 
+	if workspaceOnly {
+		for key, entry := range rc.items {
+			// Published composite keys contain NUL, which workspace paths cannot.
+			if strings.IndexByte(key, 0) < 0 {
+				rc.evict(entry)
+			}
+		}
+		return
+	}
 	rc.items = make(map[string]*cacheEntry)
 	rc.order.Init()
 	if rc.budget != nil {

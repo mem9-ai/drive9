@@ -58,7 +58,8 @@ func TestUnrelatedChmodSurvivesPublishedBindingRefresh(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	cl := client.New(srv.URL, "consumer-test")
+	const apiKey = "consumer-test"
+	cl := client.New(srv.URL, apiKey)
 	terminal := newMemCore()
 	terminal.paths["/src"] = &memEntry{isDir: true, mode: 0o755}
 	terminal.paths[src] = &memEntry{mode: 0o644}
@@ -70,6 +71,7 @@ func TestUnrelatedChmodSurvivesPublishedBindingRefresh(t *testing.T) {
 	cb := &viewRequestFS{inner: f}
 	sw, _, _, _ := viewSwitchFixture(t)
 	sw.current.fs, sw.adapter, sw.baseClient = f, cb, cl
+	sw.cfg.Server, sw.cfg.APIKey = srv.URL, apiKey
 	control := startViewControlFixture(t, sw)
 	entry := lookupForTest(t, f, src)
 	f.inodes.Lookup("/deps", true, 0, time.Time{})

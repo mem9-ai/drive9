@@ -139,7 +139,7 @@ func (c *Client) streamEvents(ctx context.Context, since uint64, actor string, h
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("SSE status %d", resp.StatusCode)
+		return &StatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("SSE status %d", resp.StatusCode)}
 	}
 
 	scanner := bufio.NewScanner(resp.Body)

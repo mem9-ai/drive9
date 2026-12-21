@@ -2,7 +2,7 @@
 // pkg/fuse/sse.go: it subscribes to the server's /v1/events stream,
 // filters out this mount's own actor, and turns remote changes into chain
 // events (EventInvalidated / EventDelete) plus kernel cache invalidations.
-// Resets sweep everything (EventCheckout + InvalidateAll).
+// Resets sweep the workspace (EventCheckout + InvalidateAll).
 package sse
 
 import (
@@ -72,10 +72,17 @@ func (w *SSE) Start(ctx context.Context) error {
 		defer close(w.doneCh)
 		w.opts.Client.WatchEventsWithLifecycle(ctx, w.opts.Actor, w.handleEvent, client.EventLifecycle{
 			OnCurrent:      func(uint64) { w.handleCurrent() },
-			OnDisconnected: func(error) { w.handleDisconnect() },
+			OnDisconnected: w.disconnected,
 		})
 	}()
 	return nil
+}
+
+func (w *SSE) disconnected(err error) {
+	if client.IsUnauthorized(err) || client.IsForbidden(err) {
+		w.emit(fs.Event{Kind: fs.EventCheckout, Path: "/", KernelInvalidate: true})
+	}
+	w.handleDisconnect()
 }
 
 // handleDisconnect drops caches whose freshness depended on the stream.
@@ -84,7 +91,7 @@ func (w *SSE) Start(ctx context.Context) error {
 // Kernel caches retain their existing bounded TTLs.
 func (w *SSE) handleDisconnect() {
 	w.unverified = true
-	w.emit(fs.Event{Kind: fs.EventUnverified, Path: "/"})
+	w.emit(fs.Event{Kind: fs.EventUnverified, Path: "/", WorkspaceOnly: true})
 }
 
 // handleCurrent is called after replay has caught up. Drop any images
@@ -94,7 +101,7 @@ func (w *SSE) handleDisconnect() {
 // continuous again: reads stop revalidating their revision per request.
 func (w *SSE) handleCurrent() {
 	if w.unverified {
-		w.emit(fs.Event{Kind: fs.EventUnverified, Path: "/"})
+		w.emit(fs.Event{Kind: fs.EventUnverified, Path: "/", WorkspaceOnly: true})
 		w.unverified = false
 		w.emit(fs.Event{Kind: fs.EventVerified, Path: "/"})
 	}
@@ -189,7 +196,7 @@ func (w *SSE) handleChange(ce *client.ChangeEvent) {
 }
 
 func (w *SSE) handleReset(reset *client.ResetEvent) {
-	w.emit(fs.Event{Kind: fs.EventCheckout, Path: "/"})
+	w.emit(fs.Event{Kind: fs.EventCheckout, Path: "/", WorkspaceOnly: true})
 	if w.opts.Notify != nil {
 		w.opts.Notify.InvalidateAll()
 	}

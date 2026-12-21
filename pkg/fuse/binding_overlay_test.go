@@ -352,7 +352,7 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 					case <-time.After(5 * time.Second):
 						t.Fatal("ACCESS did not reach the alias-fence fixture")
 					}
-					if ino := f.inodes.LookupWithIdentity(binding+"/a", identity, 2, false, int64(len(remoteContent)), time.Time{}); ino != old {
+					if ino := f.inodes.lookupWithFSID(binding+"/a", identity, fixtureFSID, 2, false, int64(len(remoteContent)), time.Time{}); ino != old {
 						t.Fatalf("adding alias a produced node %d, want old node %d", ino, old)
 					}
 					resumeAccess()
@@ -379,7 +379,7 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 				t.Fatalf("after first operation invalidated %v, want both aliases", invalidated)
 			}
 			f.inodes.mu.RLock()
-			indexA, indexB, indexID := f.inodes.byPath[binding+"/a"], f.inodes.byPath[binding+"/b"], f.inodes.byID[identity]
+			indexA, indexB, indexID := f.inodes.byPath[binding+"/a"], f.inodes.byPath[binding+"/b"], f.inodes.byID[inodeIdentity{fixtureFSID, identity}]
 			f.inodes.mu.RUnlock()
 			if indexA != 0 || indexB != 0 || indexID != 0 {
 				t.Fatalf("after first operation old inode points remain: a=%d b=%d identity=%d", indexA, indexB, indexID)
@@ -472,7 +472,7 @@ func TestPublishedOverlayRetiresSharedHardlinkInode(t *testing.T) {
 				t.Fatalf("retired inode %d survived RELEASE and FORGET", old)
 			}
 			f.inodes.mu.RLock()
-			byID := f.inodes.byID[identity]
+			byID := f.inodes.byID[inodeIdentity{fixtureFSID, identity}]
 			f.inodes.mu.RUnlock()
 			if byID != fresh || lookup(dir, "b", gofuse.OK).NodeId != fresh {
 				t.Fatalf("reaping old inode removed live identity: byID=%d, want %d", byID, fresh)

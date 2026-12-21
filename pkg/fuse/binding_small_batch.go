@@ -59,6 +59,7 @@ type publishedDirRequest struct {
 	path           string
 	ino            uint64
 	gen            uint64
+	cacheGen       uint64
 	epoch          uint64
 	caller         fs.Caller
 	observation    fs.Observation
@@ -76,7 +77,7 @@ func (f *FS) publishedDirectory(path string, ino, gen uint64, caller fs.Caller) 
 		return nil
 	}
 	boundFS, remote, _ := f.bindingScope(path)
-	return &publishedDirRequest{fs: f, path: path, reader: boundFS.client, remote: remote, ino: ino, gen: gen, epoch: f.epoch.Epoch(path), caller: caller}
+	return &publishedDirRequest{fs: f, path: path, reader: boundFS.client, remote: remote, ino: ino, gen: gen, cacheGen: f.publishedGen.Load(), epoch: f.epoch.Epoch(path), caller: caller}
 }
 
 func (r *publishedDirRequest) load(ctx context.Context) []fs.Entry {
@@ -96,7 +97,7 @@ func (r *publishedDirRequest) load(ctx context.Context) []fs.Entry {
 	var first *client.PublishedLookupPage
 	var identity lookupIdentity
 	if raw := r.raw; raw != nil {
-		if raw.gen != gen || raw.epoch != r.epoch ||
+		if raw.gen != r.cacheGen || raw.epoch != r.epoch ||
 			(raw.identity.ino != 0 && raw.identity != f.lookupIdentity(path)) {
 			r.raw = nil
 		} else if !raw.complete {
@@ -146,7 +147,7 @@ func (r *publishedDirRequest) load(ctx context.Context) []fs.Entry {
 		r.raw, _ = value.(*publishedDir)
 	}
 	f.viewMu.RLock()
-	current := r.raw != nil && r.raw.gen == gen && r.raw.epoch == r.epoch &&
+	current := r.raw != nil && r.raw.gen == r.cacheGen && r.raw.epoch == r.epoch &&
 		f.viewGen.Load() == gen && f.epoch.Epoch(path) == r.epoch &&
 		(r.raw.identity.ino == 0 || f.lookupIdentity(path) == r.raw.identity)
 	f.viewMu.RUnlock()
@@ -162,7 +163,7 @@ func (r *publishedDirRequest) load(ctx context.Context) []fs.Entry {
 
 func (r *publishedDirRequest) directory(snapshot client.PublishedSmallDir) *publishedDir {
 	d := &publishedDir{
-		gen: r.gen, epoch: r.epoch, fsID: snapshot.FSID, complete: snapshot.Complete,
+		gen: r.cacheGen, epoch: r.epoch, fsID: snapshot.FSID, complete: snapshot.Complete,
 		cost:    512 + len(r.path), // Directory bookkeeping also costs memory for an empty listing.
 		entries: make([]fs.Entry, 0, len(snapshot.Entries)),
 		regular: make(map[string]bool, len(snapshot.Entries)),
@@ -247,13 +248,13 @@ func (r *publishedDirRequest) publish(ctx context.Context, raw *publishedDir, vi
 	defer f.viewMu.Unlock()
 	live, ok := f.inodes.GetInode(path)
 	boundFS, _, _ := f.bindingScope(path)
-	if boundFS.client != r.reader || ctx.Err() != nil || raw.gen != r.gen || raw.epoch != r.epoch || r.gen != f.viewGen.Load() ||
+	if boundFS.client != r.reader || ctx.Err() != nil || raw.gen != r.cacheGen || raw.epoch != r.epoch || r.gen != f.viewGen.Load() ||
 		r.epoch != f.epoch.Epoch(path) || !ok || live != r.ino ||
 		(raw.identity.ino != 0 && f.lookupIdentity(path) != raw.identity) {
 		return nil, false
 	}
 	d := b.dirs[path]
-	current := d != nil && d.gen == r.gen && d.epoch == r.epoch
+	current := d != nil && d.gen == r.cacheGen && d.epoch == r.epoch
 	if current && d.fsID != raw.fsID {
 		f.invalidatePublishedBatchLocked(path)
 		return nil, false
@@ -344,7 +345,7 @@ func (f *FS) fetchPublishedSmallOpen(ctx context.Context, path string, entry *In
 	dir, name := parentDir(path), pathutil.BaseName(path)
 	boundFS, relative, _ := f.bindingScope(dir)
 	d := b.dirs[dir]
-	if boundFS.client == nil || f.viewGen.Load() != gen || d == nil || d.fsID != boundFS.fsID || d.gen != gen || d.epoch != f.epoch.Epoch(dir) {
+	if boundFS.client == nil || f.publishedGen.Load() != gen || d == nil || d.fsID != boundFS.fsID || d.gen != gen || d.epoch != f.epoch.Epoch(dir) {
 		f.viewMu.Unlock()
 		return
 	}
@@ -359,7 +360,7 @@ func (f *FS) fetchPublishedSmallOpen(ctx context.Context, path string, entry *In
 
 	b.fetch(ctx, 5*time.Second, fmt.Sprintf("chunk:%p", chunk), func(ctx context.Context) (any, error) {
 		f.viewMu.Lock()
-		if f.viewGen.Load() != gen || d.epoch != f.epoch.Epoch(dir) || b.dirs[dir] != d {
+		if f.publishedGen.Load() != gen || d.epoch != f.epoch.Epoch(dir) || b.dirs[dir] != d {
 			f.viewMu.Unlock()
 			return nil, nil
 		}
@@ -375,7 +376,7 @@ func (f *FS) fetchPublishedSmallOpen(ctx context.Context, path string, entry *In
 			}
 		}
 		f.viewMu.RLock()
-		current := f.viewGen.Load() == gen && d.epoch == f.epoch.Epoch(dir) && b.dirs[dir] == d
+		current := f.publishedGen.Load() == gen && d.epoch == f.epoch.Epoch(dir) && b.dirs[dir] == d
 		f.viewMu.RUnlock()
 		if !current || len(candidates) == 0 {
 			return nil, nil
@@ -385,7 +386,7 @@ func (f *FS) fetchPublishedSmallOpen(ctx context.Context, path string, entry *In
 		f.viewMu.Lock()
 		defer f.viewMu.Unlock()
 		live := b.dirs[dir]
-		if f.viewGen.Load() != gen || d.epoch != f.epoch.Epoch(dir) || live != d ||
+		if current, _, _ := f.bindingScope(dir); current.client != boundFS.client || f.publishedGen.Load() != gen || d.epoch != f.epoch.Epoch(dir) || live != d ||
 			live.fsID != d.fsID {
 			return nil, nil
 		}
@@ -414,7 +415,8 @@ func (f *FS) invalidatePublishedBatchLocked(path string) {
 // The leading local path lets the existing cache prefix invalidation evict
 // these entries. NUL separates this namespace from all ordinary cache keys.
 func (f *FS) publishedSmallCacheKey(path, identity string, gen uint64) string {
-	return path + "\x00" + mountpath.ToRemote(f.rootTag, path) + "\x00" + identity + "\x00" + strconv.FormatUint(gen, 10)
+	bound, _, _ := f.bindingScope(path)
+	return path + "\x00" + bound.fsID + "\x00" + mountpath.ToRemote(f.rootTag, path) + "\x00" + identity + "\x00" + strconv.FormatUint(gen, 10)
 }
 
 func (f *FS) openPublishedSmallLocked(path string, inode *InodeEntry, gen uint64) *publishedFileHandle {

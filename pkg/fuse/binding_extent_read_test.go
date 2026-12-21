@@ -20,6 +20,7 @@ import (
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/cache"
+	"github.com/mem9-ai/drive9/pkg/fs"
 )
 
 const (
@@ -204,8 +205,11 @@ func (x *publishedExtentTestFixture) open(version string) publishedExtentTestFD 
 	x.t.Helper()
 	x.f.inodes.Lookup("/deps", true, 0, x.now)
 	x.f.inodes.Lookup(extentTestBinding, true, 0, x.now)
-	ino := x.f.inodes.LookupWithIdentity(extentTestFile, "published_file_"+version, 1, false, extentTestSize, x.now)
-	x.f.inodes.SetPublishedFSID(ino, fixtureFSID)
+	fsID := fixtureFSID
+	if version == "2" {
+		fsID = secondFSID
+	}
+	ino := x.f.inodes.lookupWithFSID(extentTestFile, "published_file_"+version, fsID, 1, false, extentTestSize, x.now)
 	x.f.inodes.UpdateRevision(ino, 5)
 	in := gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: ino}}
 	var out gofuse.OpenOut
@@ -356,5 +360,34 @@ func TestPublishedExtentPageBudget(t *testing.T) {
 	}
 	if plans, objects := x.counts(); plans != before+1 || objects != 1 {
 		t.Fatalf("budget fallback: %d extra plans, %d object reads", plans-before, objects)
+	}
+}
+
+func TestPublishedWorkspaceReadFence(t *testing.T) {
+	for _, workspace := range []bool{true, false} {
+		t.Run(fmt.Sprintf("workspace=%t", workspace), func(t *testing.T) {
+			x := newPublishedExtentTest(t, true, false)
+			fd := x.open("1")
+			x.holdObjects.Store(true)
+			done := make(chan gofuse.Status, 1)
+			go func() { done <- x.read(fd, 0, 4096, 1) }()
+			waitFor(t, 2*time.Second, func() bool { return x.objectWaiters.Load() == 1 })
+			x.f.events.Emit(fs.Event{Kind: fs.EventCheckout, Path: "/", WorkspaceOnly: workspace})
+			x.holdObjects.Store(false)
+			close(x.bothObjects)
+			if st := <-done; st != gofuse.EAGAIN {
+				t.Fatalf("stale kernel response = %v", st)
+			}
+			if st := x.read(fd, 0, 4096, 1); st != gofuse.OK {
+				t.Fatalf("pinned retry = %v", st)
+			}
+			want := 2
+			if workspace {
+				want = 1
+			}
+			if _, got := x.counts(); got != want {
+				t.Fatalf("object GETs = %d, want %d", got, want)
+			}
+		})
 	}
 }

@@ -15,8 +15,7 @@ import (
 )
 
 func publishedIdentityChanged(old, oldFSID, current, currentFSID string) bool {
-	return old != "" && current != "" && old != current &&
-		(fs.HasPublishedFSIdentity(old, oldFSID) || fs.HasPublishedFSIdentity(current, currentFSID))
+	return oldFSID != currentFSID || (oldFSID != "" && old != "" && current != "" && old != current)
 }
 
 func (f *FS) publishedDirectoryCandidate(path string, entry *InodeEntry) bool {
@@ -32,7 +31,7 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 	}
 	boundFS, remote, _ := f.bindingScope(path)
 	reader := boundFS.client
-	if reader == nil {
+	if reader == nil || boundFS.fsID != entry.PublishedFSID {
 		return fs.Result{}, syscall.ESTALE
 	}
 	// Only the bounded OPEN pins the version and seeds the cache. Subsequent
@@ -71,7 +70,7 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 		f.viewMu.Unlock()
 		f.fetchPublishedSmallOpen(ctx, path, entry, caller, key.generation)
 		f.viewMu.Lock()
-		if mapped, ok := f.inodes.GetInode(path); !ok || mapped != entry.Ino || f.viewGen.Load() != key.generation {
+		if mapped, ok := f.inodes.GetInode(path); !ok || mapped != entry.Ino || f.publishedGen.Load() != key.generation {
 			f.viewMu.Unlock()
 			return fs.Result{}, syscall.ESTALE
 		}
@@ -108,7 +107,7 @@ func (f *FS) openPublishedFile(ctx context.Context, path string, entry *InodeEnt
 	if cache != nil {
 		f.viewMu.Lock()
 		live, ok := f.inodes.GetInode(path)
-		if key.generation != f.viewGen.Load() || !ok || live != entry.Ino {
+		if current, _, _ := f.bindingScope(path); key.generation != f.publishedGen.Load() || !ok || live != entry.Ino || current.client != reader {
 			f.viewMu.Unlock()
 			return fs.Result{}, syscall.ESTALE
 		}
@@ -152,7 +151,7 @@ type publishedFileHandle struct {
 	retryOnce    sync.Once
 	retryBatch   func(context.Context)
 
-	// viewMu protects the handle's optional plan and redirect, independent of viewGen.
+	// viewMu protects the handle's optional plan and redirect, independent of cache generations.
 
 	page       *publishedExtentPage
 	redirect   *client.PublishedReadRedirect
@@ -206,7 +205,7 @@ func (h *publishedFileHandle) readCached(ctx context.Context, off int64, dst []b
 				return n, io.ErrUnexpectedEOF
 			}
 			h.fs.viewMu.RLock()
-			if current, _, _ := h.fs.bindingScope(h.path); current.client == h.objectClient && h.fs.viewGen.Load() == h.gen {
+			if current, _, _ := h.fs.bindingScope(h.path); current.client == h.objectClient && h.fs.publishedGen.Load() == h.gen {
 				cache.StorePublishedOwned(key, data, h.revision)
 			}
 			h.fs.viewMu.RUnlock()

@@ -473,11 +473,11 @@ func New(opts Options) (*Cache, error) {
 			}
 			c.invalidatePathTiers(e.Path)
 		})
-		opts.Events.On(fs.EventCheckout, func(fs.Event) { c.invalidateAllTiers() })
+		opts.Events.On(fs.EventCheckout, func(e fs.Event) { c.invalidateTiers(e.WorkspaceOnly && !e.KernelInvalidate) })
 		// Loss of stream continuity is not a view change: the revision-keyed
 		// tiers stay and open descriptors re-pin their revision before
 		// answering from them (v1 kept the read cache and revalidated).
-		opts.Events.On(fs.EventUnverified, func(fs.Event) { c.markUnverified() })
+		opts.Events.On(fs.EventUnverified, func(e fs.Event) { c.markUnverified(e.WorkspaceOnly && !e.KernelInvalidate) })
 		opts.Events.On(fs.EventVerified, func(fs.Event) { c.unverified.Store(false) })
 		opts.Events.On(fs.EventLanded, func(e fs.Event) {
 			// A local commit settle (onCommitQueueSuccess /
@@ -673,15 +673,15 @@ func (c *Cache) renameTiers(oldPath, newPath string) {
 //     in flight from being admitted under a revision that may have moved.
 //
 // Without a client to stat with, the sweep is the only safe answer.
-func (c *Cache) markUnverified() {
+func (c *Cache) markUnverified(workspaceOnly bool) {
 	if c.opts.PrefetchClient == nil {
-		c.invalidateAllTiers()
+		c.invalidateTiers(workspaceOnly)
 		return
 	}
 	c.fencedSweep(func() []detachedDiskReadCacheEntry {
 		c.supersedeAllReconcileLocked()
 		c.unverified.Store(true)
-		c.mem.InvalidateAll()
+		c.mem.invalidateView(workspaceOnly)
 		c.open.Range(func(key, _ any) bool {
 			if h, ok := key.(*cachingHandle); ok {
 				h.mu.Lock()
@@ -711,17 +711,14 @@ func (c *Cache) markUnverified() {
 // invalidated tiers, so a checkout/reset that skipped them kept feeding the
 // pre-reset image to live descriptors (v1 resetMountViewWithInitialSync
 // invalidated each handle's Prefetch, cancelling in-flight fetches).
-func (c *Cache) invalidateAllTiers() {
+func (c *Cache) invalidateAllTiers() { c.invalidateTiers(false) }
+
+func (c *Cache) invalidateTiers(workspaceOnly bool) {
 	c.fencedSweep(func() []detachedDiskReadCacheEntry {
 		c.supersedeAllReconcileLocked()
-		// A checkout/reset re-synchronizes the whole view: every tier is
-		// swept and every handle re-pins through a fresh open, so the stream
-		// is continuous again from here. SSE's reset path clears its own
-		// unverified flag without a catch-up, so no EventVerified follows it
-		// — left set, gap mode would stat every warm read for the rest of
-		// the session.
+		// Re-pin workspace handles even when immutable source bytes survive.
 		c.unverified.Store(false)
-		c.mem.InvalidateAll()
+		c.mem.invalidateView(workspaceOnly)
 		// The disk index is dropped inside the fence; fencedSweep unlinks the
 		// backing files after it releases the fence, guarded against a
 		// re-fetch that re-installed a digest meanwhile.
