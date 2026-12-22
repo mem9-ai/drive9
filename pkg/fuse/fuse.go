@@ -159,8 +159,8 @@ type FS struct {
 	// per-inode modeRevertGen check + UpdateMode + DirCache update so a
 	// rejected chmod can never re-publish its optimistic mode after a revert.
 	modeRevertMu sync.Mutex
-	pathLocks     *lockTable
-	events      *fs.EventBus
+	pathLocks    *lockTable
+	events       *fs.EventBus
 
 	nextFh atomic.Uint64
 
@@ -2359,7 +2359,7 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		}
 	}
 	op := &fs.Op{Kind: fs.OpSetAttr, Path: path, Ino: input.NodeId, Fh: input.Fh, Kernel: input, Caller: fs.CallerFrom(input.InHeader), Size: -1}
-	if !guarded && entry != nil && !entry.Unlinked && !entry.Detached && !entry.ProjectedDir && !client.IsPublishedResourceID(entry.ResourceID) {
+	if !guarded && entry != nil && !entry.Unlinked && !entry.Detached && !entry.ProjectedDir && !fs.HasPublishedFSIdentity(entry.ResourceID, entry.PublishedFSID) {
 		kind := fs.KindFile
 		if entry.IsDir {
 			kind = fs.KindDir
