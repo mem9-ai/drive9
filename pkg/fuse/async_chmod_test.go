@@ -365,20 +365,34 @@ func TestFuseExclusiveWritebackAsyncMkdirAndChmodCoalesce(t *testing.T) {
 }
 
 func TestFusePublishedResourceInodeSkipsKnownAttrShortcut(t *testing.T) {
+	if got := chmodKnownAttr(t, "opaque-1", fixtureFSID); got != nil {
+		t.Fatalf("published inode supplied KnownAttr: %+v", got)
+	}
+	const ordinaryID = "published_layer_1_bin"
+	if got := chmodKnownAttr(t, ordinaryID, ""); got == nil || got.ResourceID != ordinaryID {
+		t.Fatalf("ordinary inode with a legacy prefix lost KnownAttr: %+v", got)
+	}
+}
+
+func chmodKnownAttr(t *testing.T, resourceID, fsID string) *fs.Attr {
+	t.Helper()
 	var seenKnownAttr *fs.Attr
+	var dispatched bool
 	f, err := New(Options{
 		Extensions: []fs.Handler{fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
 			switch op.Kind {
 			case fs.OpLookup:
 				return fs.Result{Attr: &fs.Attr{
-					Kind:       fs.KindFile,
-					Mode:       0o644,
-					Size:       4,
-					Rev:        1,
-					Nlink:      1,
-					ResourceID: "published_layer_1_bin",
+					Kind:          fs.KindFile,
+					Mode:          0o644,
+					Size:          4,
+					Rev:           1,
+					Nlink:         1,
+					ResourceID:    resourceID,
+					PublishedFSID: fsID,
 				}}, nil
 			case fs.OpSetAttr:
+				dispatched = true
 				seenKnownAttr = op.KnownAttr
 				return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: op.Mode, Size: 4}}, nil
 			default:
@@ -406,9 +420,10 @@ func TestFusePublishedResourceInodeSkipsKnownAttrShortcut(t *testing.T) {
 	}, &out); st != gofuse.OK {
 		t.Fatalf("SetAttr = %v", st)
 	}
-	if seenKnownAttr != nil {
-		t.Fatalf("published resource inode must not populate op.KnownAttr, got %+v", seenKnownAttr)
+	if !dispatched {
+		t.Fatal("SetAttr did not reach the handler")
 	}
+	return seenKnownAttr
 }
 
 func TestFuseAsyncChmodForbiddenRevertsOptimisticLocalMode(t *testing.T) {
