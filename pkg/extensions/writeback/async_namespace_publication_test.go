@@ -28,12 +28,14 @@ func TestAsyncNamespacePublicationRetry(t *testing.T) {
 		{"shared mkdir", []string{"mkdir"}},
 		{"shared unlink", []string{"file"}},
 		{"shared rmdir", []string{"dir"}},
+		{"direct mkdir", []string{"mkdir", "mkdir"}},
+		{"direct rmdir", []string{"dir", "dir"}},
 		{"delete before recreate", []string{"file", "file", "mkdir"}},
 		{"chmod only", []string{"mkdir", "chmod", "chmod"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var probes atomic.Int32
-			var active atomic.Bool
+			var active, confirmed, refused atomic.Bool
 			outage := make(chan struct{})
 			var mu sync.Mutex
 			var ops []string
@@ -42,6 +44,7 @@ func TestAsyncNamespacePublicationRetry(t *testing.T) {
 					n := probes.Add(1)
 					switch {
 					case active.Load():
+						confirmed.Store(true)
 						_, _ = fmt.Fprint(w, `{"status":"active"}`)
 					case n == 1:
 						_, _ = fmt.Fprint(w, `{"status":"publishing"}`)
@@ -69,8 +72,8 @@ func TestAsyncNamespacePublicationRetry(t *testing.T) {
 					_, _ = fmt.Fprint(w, `{"error":"conflict"}`)
 					return
 				}
-				if !active.Load() {
-					if probes.Load() != 0 || n > len(tc.want)-1 {
+				if !confirmed.Load() {
+					if refused.Swap(true) || probes.Load() != 0 || n > len(tc.want)-1 {
 						t.Errorf("premature mutation %q", op)
 					}
 					w.WriteHeader(403)
@@ -96,11 +99,13 @@ func TestAsyncNamespacePublicationRetry(t *testing.T) {
 				return fs.Result{}, errors.New("unexpected synchronous fallback")
 			}
 			switch tc.name {
-			case "shared mkdir", "chmod only":
+			case "shared mkdir", "direct mkdir", "chmod only":
 				dc.MarkNegative("/", "target")
 				_, err = wb.Do(t.Context(), &fs.Op{Kind: fs.OpMkdir, Path: p, Mode: 0700}, remote)
-			case "shared rmdir":
-				err = q.EnqueueRmdir(p)
+			case "shared rmdir", "direct rmdir":
+				// Only a known-empty directory qualifies for asynchronous rmdir.
+				dc.Put(p, nil)
+				_, err = wb.Do(t.Context(), &fs.Op{Kind: fs.OpRmdir, Path: p}, remote)
 			default:
 				_, err = wb.Do(t.Context(), &fs.Op{Kind: fs.OpUnlink, Path: p}, remote)
 			}
@@ -132,7 +137,7 @@ func TestAsyncNamespacePublicationRetry(t *testing.T) {
 			if q.PendingCount() != wantPending || q.FailedCount() != 0 {
 				t.Fatalf("pending=%d failed=%d", q.PendingCount(), q.FailedCount())
 			}
-			if tc.name == "shared unlink" || tc.name == "shared rmdir" {
+			if tc.name == "shared unlink" || tc.name == "shared rmdir" || tc.name == "direct rmdir" {
 				if !q.IsTombstoned(p) {
 					t.Fatal("lost tombstone")
 				}
@@ -147,6 +152,9 @@ func TestAsyncNamespacePublicationRetry(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
+			if !confirmed.Load() || refused.Load() != (len(tc.want) > 1) {
+				t.Fatalf("active confirmed=%v direct refusal=%v", confirmed.Load(), refused.Load())
+			}
 			if !slices.Equal(ops, tc.want) {
 				t.Fatalf("mutations %v, want %v", ops, tc.want)
 			}
