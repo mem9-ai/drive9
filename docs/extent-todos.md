@@ -11,7 +11,7 @@ audience: engineer or agent picking up the remaining work
 - What is left here is what is still **open**. Fixed issues are deleted, not archived: `git log -- docs/extent-todos.md` has the history.
 - Every `file:line` is a **hint, not a contract**: locate by function name / constant name / SQL fragment first.
 - Read **§1 Architecture** and **§3 Do not "fix" these** first, so you do not turn intentional design into a bug.
-- **Scope**: the extent implementation in this repo (`pkg/datastore/jfs*.go`, `pkg/server/extent_meta.go`, `pkg/fuse/extent*.go`, `pkg/extent/*`, `pkg/s3client/aws.go`). The `[append-log]` server half lives in `tidbcloud/fs`; `[append-log]` being inert under a local `provider=local` deployment is **not** a defect.
+- **Scope**: the extent implementation in this repo (`pkg/datastore/jfs*.go`, `pkg/server/extent_meta.go`, `pkg/fuse/extent*.go`, `pkg/extent/*`, `pkg/s3client/aws.go`).
 
 ---
 
@@ -19,7 +19,7 @@ audience: engineer or agent picking up the remaining work
 
 ```
 kernel FUSE ──> Dat9FS (drive9's FUSE frontend)
-                  ├─ non-extent files → existing drive9 paths (single / append_log)
+                  ├─ non-extent files → existing drive9 paths (single)
                   └─ extent files (basename matches a profile [extent] glob)
                         ├─ Create/Unlink/Lookup/Rename/Locks → JuiceFS meta driver (one RPC)
                         └─ Read/Write/Flush/Fsync/Truncate → vfs.DataReader/DataWriter

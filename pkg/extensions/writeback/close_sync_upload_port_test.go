@@ -9,8 +9,6 @@ package writeback
 // empty-vs-multipart upload routing.
 //
 // Not ported from v1:
-//   - TestCloseSyncAppendLogFsyncFallbackKeepsLocalBarrier: the append-log
-//     matcher and its fsync fallback are not part of this package;
 //   - TestCloseSyncShadowDurabilityGuard's per-field rows (foregroundShadow-
 //     UploadDurabilityLocked internals): the new plane encodes the guard
 //     structurally — close-sync always lands remotely at flush, writeback

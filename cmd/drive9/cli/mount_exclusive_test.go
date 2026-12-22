@@ -7,7 +7,6 @@ import (
 )
 
 func TestMountCmdExclusiveDefaultsAndOverrides(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 

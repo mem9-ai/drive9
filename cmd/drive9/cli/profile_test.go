@@ -7,78 +7,6 @@ import (
 	"testing"
 )
 
-func TestProfileAppendLogRoundTrip(t *testing.T) {
-	writeTestProfile(t, "verdent", "# custom\n[local]\n**/.cache/**\n[append-log]\n# WAL files\n **/*-wal \n\n**/events.log\n[remote]\n**/.cache/keep/**\n[pack]\n.git\n")
-	cfg, err := loadProfileConfig("verdent")
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := formatProfileConfig(cfg)
-	for _, want := range []string{"[append-log]\n**/*-wal\n**/events.log\n", "[local]\n**/.cache/**", "[remote]\n**/.cache/keep/**", "[pack]\n.git"} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("profile output = %q, want %q", out, want)
-		}
-	}
-	roundTrip, err := parseProfileConfig(cfg.Name, cfg.Source, out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(roundTrip, cfg) {
-		t.Fatalf("round trip = %#v, want %#v", roundTrip, cfg)
-	}
-}
-
-func TestProfileAppendLogDefaults(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	for _, name := range []string{"", "coding-agent", "portable", "none", "extent", "interactive"} {
-		cfg, err := loadProfileConfig(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// No builtin profile carries an [append-log] rule: coding-agent routes
-		// SQLite's files (the WAL included) to the extent plane, so a WAL
-		// rule here would split one database across two data planes. Users who
-		// want the append-log optimization pass --append-log or write their
-		// own profile.
-		want := "[append-log]\n# no append-log optimization paths\n"
-		if out := formatProfileConfig(cfg); !strings.Contains(out, want) {
-			t.Fatalf("profile %q output = %q, want %q", name, out, want)
-		}
-	}
-}
-
-func TestProfileAppendLogCustomReplacesBuiltin(t *testing.T) {
-	for _, body := range []string{"[local]\n**/scratch/**\n", "[append-log]\n**/events.log\n"} {
-		writeTestProfile(t, "coding-agent", body)
-		cfg, err := loadProfileConfig("coding-agent")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if out := formatProfileConfig(cfg); strings.Contains(out, "**/*-wal") {
-			t.Fatalf("custom profile inherited builtin append-log rule: %q", out)
-		}
-	}
-}
-
-func TestProfileAppendLogFormattingDoesNotMutateConfig(t *testing.T) {
-	cfg, err := parseProfileConfig("custom", "test", "[append-log]\n**/z.log\n**/a.log\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	before := formatProfileConfig(cfg)
-	after, err := parseProfileConfig(cfg.Name, cfg.Source, before)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reflect.DeepEqual(cfg, after) {
-		t.Fatal("formatter mutated source rules or failed to sort output")
-	}
-	sort.Strings(cfg.AppendLogPatterns)
-	if !reflect.DeepEqual(cfg, after) {
-		t.Fatalf("formatted config = %#v, want %#v", after, cfg)
-	}
-}
-
 func TestLoadProfileConfigCodingAgentExtent(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	cfg, err := loadProfileConfig("coding-agent-extent")
@@ -117,7 +45,7 @@ func TestLoadProfileConfigExtentIsNonePlusAllFilesExtent(t *testing.T) {
 	if cfg.Name != "extent" || cfg.Source != "builtin:extent" {
 		t.Fatalf("extent profile = %#v", cfg)
 	}
-	if len(cfg.LocalOnlyPatterns) != 0 || len(cfg.RemoteOnlyPatterns) != 0 || len(cfg.PackPaths) != 0 || len(cfg.AppendLogPatterns) != 0 {
+	if len(cfg.LocalOnlyPatterns) != 0 || len(cfg.RemoteOnlyPatterns) != 0 || len(cfg.PackPaths) != 0 {
 		t.Fatalf("extent profile should match none except [extent]: %#v", cfg)
 	}
 	if !reflect.DeepEqual(cfg.ExtentPatterns, []string{"*"}) {
@@ -379,14 +307,6 @@ func TestBuiltinCodingAgentRoutesSQLiteToExtent(t *testing.T) {
 				t.Errorf("coding-agent [extent] is missing %q", want)
 			}
 		}
-	}
-	// The profile routes SQLite's files to ONE plane. A leftover [append-log]
-	// rule would split a single database across two data planes — and, because
-	// appendlog sits outside the extent plane in the chain, it would win the
-	// WAL claim and silently override the [extent] entry above.
-	if len(cfg.AppendLogPatterns) != 0 {
-		t.Errorf("coding-agent still carries [append-log] %v; SQLite must stay on the extent plane",
-			cfg.AppendLogPatterns)
 	}
 	// The round trip must preserve them: a profile copied with
 	// `drive9 profile show > ~/.drive9/profiles/...` keeps the routing.

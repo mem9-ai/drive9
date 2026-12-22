@@ -77,7 +77,7 @@ pub async fn batch_stat(
                     "resource_id": n.inode,
                     "nlink": 1 + t.alias_count(&n.path),
                 });
-                if n.is_extent() || n.is_append_log() {
+                if n.is_extent() {
                     item["content_layout"] = json!(n.wire_layout());
                 }
                 if include_checksum && !n.is_dir() && !n.is_extent() {

@@ -1116,56 +1116,6 @@ fn proxy_presign_s3_safety_dir_hardlink_promotion_and_extent_grep() {
     let bsv: Value = serde_json::from_slice(&bsr).unwrap();
     assert_eq!(bsv["results"][0]["mode"].as_i64(), Some(41471));
 
-    // 5. Append-log FUSE OpCreate -> 0/0 rebase -> layout stickiness across conditional PUT reset.
-    let (st, _, cb) = http(&paddr, req("POST", "/v1/fs/wal/db-wal?create=1", Some(&auth), &[], &[]), &[]);
-    assert_eq!(st, 200, "create: {}", String::from_utf8_lossy(&cb));
-    let (st, _, rb) = http(
-        &paddr,
-        req(
-            "POST",
-            "/v1/fs/wal/db-wal?append-log",
-            Some(&auth),
-            &[("X-Dat9-Expected-Revision", "0"), ("X-Dat9-Expected-Size", "0")],
-            b"hdr+frame1",
-        ),
-        b"hdr+frame1",
-    );
-    assert_eq!(st, 409);
-    let rv: Value = serde_json::from_slice(&rb).unwrap();
-    assert_eq!(rv["code"], "append_log_rebased");
-
-    let (st, _, ab) = http(
-        &paddr,
-        req(
-            "POST",
-            "/v1/fs/wal/db-wal?append-log",
-            Some(&auth),
-            &[("X-Dat9-Expected-Revision", "1"), ("X-Dat9-Expected-Size", "0")],
-            b"hdr+frame1",
-        ),
-        b"hdr+frame1",
-    );
-    assert_eq!(st, 200, "append after rebase: {}", String::from_utf8_lossy(&ab));
-    let av: Value = serde_json::from_slice(&ab).unwrap();
-    assert_eq!((av["revision"].as_i64(), av["size_bytes"].as_i64()), (Some(2), Some(10)));
-    let (st, wh, _) = http(&paddr, req("HEAD", "/v1/fs/wal/db-wal", Some(&auth), &[], &[]), &[]);
-    assert_eq!((st, header(&wh, "x-dat9-content-layout")), (200, Some("append_log".to_string())));
-
-    let (st, _, prb) = http(
-        &paddr,
-        req(
-            "PUT",
-            "/v1/fs/wal/db-wal",
-            Some(&auth),
-            &[("X-Dat9-Expected-Revision", "2")],
-            b"gen2-hdr",
-        ),
-        b"gen2-hdr",
-    );
-    assert_eq!(st, 200, "gen reset PUT: {}", String::from_utf8_lossy(&prb));
-    let (st, wh2, _) = http(&paddr, req("HEAD", "/v1/fs/wal/db-wal", Some(&auth), &[], &[]), &[]);
-    assert_eq!((st, header(&wh2, "x-dat9-content-layout")), (200, Some("append_log".to_string())));
-
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }

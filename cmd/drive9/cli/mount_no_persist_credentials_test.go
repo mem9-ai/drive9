@@ -18,7 +18,6 @@ func (e mountNoPersistExitError) ExitCode() int { return e.code }
 func TestMountNoPersistCredentialsPropagatesToFuse(t *testing.T) {
 	resetCredentialCacheForTest()
 	t.Cleanup(resetCredentialCacheForTest)
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -54,7 +53,6 @@ func TestMountNoPersistCredentialsRejectsSupervisor(t *testing.T) {
 func TestMountNoPersistCredentialsRedactsMountError(t *testing.T) {
 	resetCredentialCacheForTest()
 	t.Cleanup(resetCredentialCacheForTest)
-	stubMountProfileAppendLogProbe(t)
 	server := "https://preview.example.test/?token=preview-secret"
 	apiKey := "drive9-owner-secret"
 	sentinel := errors.New("mount failed")

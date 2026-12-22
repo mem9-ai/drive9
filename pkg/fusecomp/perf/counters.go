@@ -54,7 +54,6 @@ const (
 	perfRemoteRead
 	perfRemoteWrite
 	perfRemoteMutation
-	perfRemoteAppendLog
 	perfRemoteOpCount
 )
 
@@ -120,9 +119,8 @@ var perfRemoteOpNames = [...]string{
 	perfRemoteStat:      "stat",
 	perfRemoteList:      "list",
 	perfRemoteRead:      "read",
-	perfRemoteWrite:     "write",
-	perfRemoteMutation:  "mutation",
-	perfRemoteAppendLog: "append_log",
+	perfRemoteWrite:    "write",
+	perfRemoteMutation: "mutation",
 }
 
 // Counters holds atomic per-op latency, error, and byte counters for the
@@ -202,26 +200,6 @@ type Counters struct {
 	snapshotWBDatWriteMaxNS    atomicUint64
 	snapshotWBMetaWriteTotalNS atomicUint64
 	snapshotWBMetaWriteMaxNS   atomicUint64
-
-	appendLogOutcomeSuccess                atomicUint64
-	appendLogOutcomeRebased                atomicUint64
-	appendLogOutcomeConflict               atomicUint64
-	appendLogOutcomeUnsupported            atomicUint64
-	appendLogOutcomeTooLarge               atomicUint64
-	appendLogOutcomeError                  atomicUint64
-	appendLogFullRewriteCount              atomicUint64
-	appendLogFullRewriteBytes              atomicUint64
-	appendLogGenerationResetCount          atomicUint64
-	appendLogGenerationResetBytes          atomicUint64
-	appendLogGenerationResetShadowReady    atomicUint64
-	appendLogGenerationResetShadowDegraded atomicUint64
-	appendLogRebaseRetryCount              atomicUint64
-	appendLogFsyncAppendCount              atomicUint64
-	appendLogFsyncAppendTotalNS            atomicUint64
-	appendLogFsyncAppendMaxNS              atomicUint64
-	appendLogFsyncRewriteCount             atomicUint64
-	appendLogFsyncRewriteTotalNS           atomicUint64
-	appendLogFsyncRewriteMaxNS             atomicUint64
 
 	sseChange       atomicUint64
 	sseReset        atomicUint64
@@ -621,25 +599,6 @@ func (p *Counters) snapshot() fusePerfSnapshot {
 	snap.Counters["snapshot_wb_dat_write_max_ns"] = p.snapshotWBDatWriteMaxNS.load()
 	snap.Counters["snapshot_wb_meta_write_total_ns"] = p.snapshotWBMetaWriteTotalNS.load()
 	snap.Counters["snapshot_wb_meta_write_max_ns"] = p.snapshotWBMetaWriteMaxNS.load()
-	snap.Counters["append_log_outcome_success"] = p.appendLogOutcomeSuccess.load()
-	snap.Counters["append_log_outcome_rebased"] = p.appendLogOutcomeRebased.load()
-	snap.Counters["append_log_outcome_conflict"] = p.appendLogOutcomeConflict.load()
-	snap.Counters["append_log_outcome_unsupported"] = p.appendLogOutcomeUnsupported.load()
-	snap.Counters["append_log_outcome_too_large"] = p.appendLogOutcomeTooLarge.load()
-	snap.Counters["append_log_outcome_error"] = p.appendLogOutcomeError.load()
-	snap.Counters["append_log_full_rewrite_count"] = p.appendLogFullRewriteCount.load()
-	snap.Counters["append_log_full_rewrite_bytes"] = p.appendLogFullRewriteBytes.load()
-	snap.Counters["append_log_generation_reset_count"] = p.appendLogGenerationResetCount.load()
-	snap.Counters["append_log_generation_reset_bytes"] = p.appendLogGenerationResetBytes.load()
-	snap.Counters["append_log_generation_reset_shadow_ready"] = p.appendLogGenerationResetShadowReady.load()
-	snap.Counters["append_log_generation_reset_shadow_degraded"] = p.appendLogGenerationResetShadowDegraded.load()
-	snap.Counters["append_log_rebase_retry_count"] = p.appendLogRebaseRetryCount.load()
-	snap.Counters["append_log_fsync_append_count"] = p.appendLogFsyncAppendCount.load()
-	snap.Counters["append_log_fsync_append_total_ns"] = p.appendLogFsyncAppendTotalNS.load()
-	snap.Counters["append_log_fsync_append_max_ns"] = p.appendLogFsyncAppendMaxNS.load()
-	snap.Counters["append_log_fsync_full_rewrite_count"] = p.appendLogFsyncRewriteCount.load()
-	snap.Counters["append_log_fsync_full_rewrite_total_ns"] = p.appendLogFsyncRewriteTotalNS.load()
-	snap.Counters["append_log_fsync_full_rewrite_max_ns"] = p.appendLogFsyncRewriteMaxNS.load()
 	snap.Counters["sse_change"] = p.sseChange.load()
 	snap.Counters["sse_reset"] = p.sseReset.load()
 	snap.Counters["sse_self_filtered"] = p.sseSelfFiltered.load()

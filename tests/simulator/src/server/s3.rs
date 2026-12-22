@@ -99,30 +99,11 @@ pub async fn put_object(_conn: S3Conn, key: String, data: Vec<u8>) -> Result<(),
     Ok(())
 }
 
-pub fn append_object_at(conn: &S3Conn, key: &str, base_offset: u64, tail: &[u8]) -> Result<(), String> {
-    use std::io::{Seek, SeekFrom, Write};
-    let path = conn.object_path(key);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("s3 append dir: {e}"))?;
-    }
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .open(&path)
-        .map_err(|e| format!("s3 append open: {e}"))?;
-    f.set_len(base_offset)
-        .map_err(|e| format!("s3 append truncate: {e}"))?;
-    f.seek(SeekFrom::Start(base_offset))
-        .map_err(|e| format!("s3 append seek: {e}"))?;
-    f.write_all(tail)
-        .map_err(|e| format!("s3 append write: {e}"))?;
-    Ok(())
-}
-
 pub async fn get_object(conn: S3Conn, key: String) -> Result<Vec<u8>, String> {
     std::fs::read(conn.object_path(&key)).map_err(|e| format!("s3 get {key}: {e}"))
 }
 
+#[cfg(test)]
 pub fn get_object_sync(conn: &S3Conn, key: &str) -> Result<Vec<u8>, String> {
     std::fs::read(conn.object_path(key)).map_err(|e| format!("s3 get {key}: {e}"))
 }

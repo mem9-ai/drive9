@@ -390,7 +390,6 @@ async fn tenant_status(
                 "event_ingest": true,
             },
             "storage_capabilities": {
-                "append_log_v1": true,
                 "batch_write_mode_v1": true,
                 "completion_identity_v1": true,
                 "batch_upload_presigned_v1": false,

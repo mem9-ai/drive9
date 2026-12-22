@@ -19,14 +19,14 @@ Every endpoint in this specification carries one of two contract tags:
 - **Base URL**: `http(s)://<host>` (local dev default `http://127.0.0.1:9009`). Business routes live under `/v1/*` except V2 multipart uploads under `/v2/uploads/*` and local S3 mock object routes under `/s3/*`.
 - **Content Types**:
   - Default request/response payloads: `application/json`.
-  - Raw file reads/writes & `append-log`: `application/octet-stream` (symlinks return target text; object-backed single-layout reads may return `302 Found` to a presigned GET URL; extent reads return `206 Partial Content` JSON block read plans).
+  - Raw file reads/writes: `application/octet-stream` (symlinks return target text; object-backed single-layout reads may return `302 Found` to a presigned GET URL; extent reads return `206 Partial Content` JSON block read plans).
   - Streams: `text/event-stream` for `/v1/events` SSE; `application/x-ndjson` for `/v1/journals/*/entries`, `/v1/journal-entries`, and `/v1/runtime/exec`.
 - **Paths & Header Source Encoding**:
   - URL paths under `/v1/fs/{path}` are absolute, UTF-8 (NFC-normalized on `drive9-server`), disallow `\` and `..` traversal above `/`. Canonical file paths never end with `/`; canonical directory paths end with `/` (lookup accepts directory paths with or without trailing `/`).
   - Special characters in URL paths (` `, `#`, `?`, `%`, non-ASCII UTF-8) MUST be percent-encoded on the request line.
   - Cross-path headers (`X-Dat9-Copy-Source`, `X-Dat9-Rename-Source`, `X-Dat9-Hardlink-Source`) accept either raw UTF-8 absolute paths (when `X-Dat9-Path-Encoding` is absent) or unpadded URL-safe base64 when `X-Dat9-Path-Encoding: base64url` is set. Any other `X-Dat9-Path-Encoding` value MUST be rejected with `400`.
 - **Selector Presence Rule**:
-  - Query action selectors on `/v1/fs/{path}` (`?stat`, `?list`, `?mkdir`, `?create`, `?copy`, `?rename`, `?hardlink`, `?symlink`, `?chmod`, `?setmeta`, `?append`, `?append-log`, `?find`, `?tasks`) match by **query key presence**: both bare `?mkdir` and `?mkdir=1` are valid and equivalent.
+  - Query action selectors on `/v1/fs/{path}` (`?stat`, `?list`, `?mkdir`, `?create`, `?copy`, `?rename`, `?hardlink`, `?symlink`, `?chmod`, `?setmeta`, `?append`, `?find`, `?tasks`) match by **query key presence**: both bare `?mkdir` and `?mkdir=1` are valid and equivalent.
 - **Actor & Idempotency Headers**:
   - `X-Dat9-Actor`: optional client/mount actor identifier echoed into `/v1/events` SSE notifications so a FUSE mount can distinguish its own landed mutations from remote peers.
   - `Idempotency-Key`: required UUID header on `POST /v1/journals/{journal_id}/entries` and `POST /v1/runtime/executions`.
@@ -97,7 +97,6 @@ Every endpoint in this specification carries one of two contract tags:
       "event_ingest": true
     },
     "storage_capabilities": {
-      "append_log_v1": true,
       "batch_write_mode_v1": true,
       "completion_identity_v1": true,
       "batch_upload_presigned_v1": true
@@ -278,7 +277,6 @@ Because `resource_id` is the inode UUID/hex identity, the `ETag` changes on ever
 | `?rename` | Header `X-Dat9-Rename-Source` (+ optional `X-Dat9-Path-Encoding: base64url`) | `200 {"status": "ok", "revision": <rev>}`. Replaces target file atomically, moves directory subtrees, **preserves `revision` and `resource_id`**. Destination is existing dir -> `409`. |
 | `?hardlink` | Header `X-Dat9-Hardlink-Source` | `200 {"status": "ok", "revision": <rev>}`. Shares `resource_id` and `nlink` with source; content writes via any link update all aliases. Existing dst -> `409`. |
 | `?symlink` | JSON `{"target": "<non-empty>"}` | `200 {"status": "ok", "revision": 1}`. Empty target -> `400`; existing dst -> `409`. |
-| `?append-log` | Raw bytes + `Content-Length` + `X-Dat9-Expected-Revision` + `X-Dat9-Expected-Size` | `200 {"revision": <rev>, "size_bytes": <new_size>}`. Mismatched revision/size -> `409` (`append_log_conflict`). |
 | `?append` | JSON `{append_size, part_size?, expected_revision?}` | `202` `AppendPlan`. |
 
 ### 4.11 `DELETE /v1/fs/{path}`
