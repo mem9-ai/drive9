@@ -595,6 +595,12 @@ no_mount = true
 timeout = "10m"
 
 [[case]]
+name = "drive9/api/v2-meta"
+tier = "daily-prod-ext"
+no_mount = true
+timeout = "10m"
+
+[[case]]
 name = "drive9/api/extract-config-image"
 tier = "daily-prod-ext"
 no_mount = true
