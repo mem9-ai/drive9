@@ -237,22 +237,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		layerArgIndex = len(originalArgs) - len(fs.Args()) - 1
 		return nil
 	})
-	var publishedTools map[string]string
-	enableTools := fs.Bool("published-tools", false, "enable local published tool mounts")
-	fs.Func("published-tool", "seed an initial tool mount as /path=layer_id (repeatable)", func(value string) error {
-		path, layer, ok := strings.Cut(value, "=")
-		if !ok || path == "" || layer == "" {
-			return fmt.Errorf("expected /path=layer_id")
-		}
-		if publishedTools == nil {
-			publishedTools = make(map[string]string)
-		}
-		if _, exists := publishedTools[path]; exists {
-			return fmt.Errorf("duplicate published tool path %q", path)
-		}
-		publishedTools[path] = layer
-		return nil
-	})
 	profile := fs.String("profile", "", "mount profile: coding-agent (default), portable, none, extent, interactive, or a ~/.drive9/profiles/<name> file")
 	localRoot := fs.String("local-root", "", "local-only overlay storage root (auto-generated for overlay profiles)")
 	localizeQuotaMB := fs.Int64("localize-quota-mb", 0, "byte quota in MiB for the local-only overlay on the host disk; local writes past it fail with ENOSPC (0 disables)")
@@ -376,9 +360,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	effectiveExtentPatterns := explicitExtentPatterns
 
 	if objectLoc != nil {
-		if *enableTools || publishedTools != nil {
-			return fmt.Errorf("published tools require a main-view FUSE mount")
-		}
 		if *noPersistCredentials {
 			return fmt.Errorf("drive9 mount: --no-persist-credentials is only supported with Drive9 FUSE mounts")
 		}
@@ -578,12 +559,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	applyMountPerfDirDefaults(*perfDir, *perfAddr, &profileHeap, &profileDir, &perfJSONL, &pprofAddr)
 	profileGiven := flagProvided(fs, "profile")
 	resolved := ResolveMountMode(mountMode, runtime.GOOS, exec.LookPath)
-	if *enableTools && publishedTools == nil {
-		publishedTools = make(map[string]string)
-	}
-	if publishedTools != nil && (resolved != MountModeFUSE || runtime.GOOS == "windows" || layerRef != "") {
-		return fmt.Errorf("published tools require a main-view FUSE mount on Unix")
-	}
 	fmt.Fprintf(os.Stderr, "drive9: mount mode: %s\n", resolved)
 	if *noPersistCredentials && resolved != MountModeFUSE {
 		return fmt.Errorf("drive9 mount: --no-persist-credentials is only supported with Drive9 FUSE mounts")
@@ -1011,7 +986,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 
 	// FUSE path (existing behavior).
 	opts := &mountFuseOptions{
-		PublishedTools:               publishedTools,
 		Server:                       *server,
 		APIKey:                       *apiKey,
 		Token:                        token,

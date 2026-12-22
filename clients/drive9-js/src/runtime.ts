@@ -10,6 +10,8 @@ export interface RuntimeWorkspace {
   root?: string;
   /** Selects one LayerFS view of the workspace. */
   layer_id?: string;
+  /** Read-only published tool layer ID, for the main view only. */
+  deps_layer_id?: string;
   read_only?: boolean;
 }
 

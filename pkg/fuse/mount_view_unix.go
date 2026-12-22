@@ -95,27 +95,25 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 		if err != nil {
 			return nil, err
 		}
-		if selection != nil || cfg.PublishedTools != nil {
-			if verifyPublishedCredential(ctx, cfg) != publishedScopeOwner {
-				return nil, errors.New("published tools require verified whole-drive credentials")
-			}
-			initialTools := selection == nil
-			if initialTools {
-				selection = cfg.PublishedTools
-			}
-			tools, err := makeToolMounts(baseClient, selection, nil)
-			if err != nil {
-				return nil, err
-			}
-			cfg.publishedTools = new(atomic.Pointer[toolMounts])
-			cfg.publishedTools.Store(&tools)
-			if initialTools {
-				for _, tool := range tools {
-					if err := tool.verifyRoot(ctx); err != nil {
-						return nil, err
-					}
+		if selection == nil {
+			seedTools = cfg.PublishedTools
+			selection = seedTools
+		}
+		// With no active bindings, defer the owner check until the next bind.
+		if len(selection) > 0 && verifyPublishedCredential(ctx, cfg) != publishedScopeOwner {
+			return nil, errors.New("published tools require verified whole-drive credentials")
+		}
+		tools, err := makeToolMounts(baseClient, selection, nil)
+		if err != nil {
+			return nil, err
+		}
+		cfg.publishedTools = new(atomic.Pointer[toolMounts])
+		cfg.publishedTools.Store(&tools)
+		if seedTools != nil {
+			for _, tool := range tools {
+				if err := tool.verifyRoot(ctx); err != nil {
+					return nil, err
 				}
-				seedTools = selection
 			}
 		}
 	} else if cfg.PublishedTools != nil {

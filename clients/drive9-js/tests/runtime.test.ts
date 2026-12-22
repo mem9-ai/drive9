@@ -17,6 +17,23 @@ beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
 afterAll(() => server.close());
 
 describe("runtime exec", () => {
+  it("submits the published ID once and surfaces a rejection", async () => {
+    const requests: unknown[] = [];
+    server.use(http.post("http://localhost:9009/v1/runtime/exec", async ({ request }) => {
+      requests.push(await request.json());
+      return HttpResponse.json({ error: "dependency denied" }, { status: 403 });
+    }));
+    const client = new Client("http://localhost:9009", "test-key");
+    await expect(client.exec({
+      argv: ["jq", "--version"],
+      workspace: { root: "/repo", deps_layer_id: "layer_01j00000000000000000000001" },
+    })).rejects.toThrow("dependency denied");
+    expect(requests).toEqual([{
+      argv: ["jq", "--version"],
+      workspace: { root: "/repo", deps_layer_id: "layer_01j00000000000000000000001" },
+    }]);
+  });
+
   it("streams separate output and returns a nonzero exit", async () => {
     server.use(http.post("http://localhost:9009/v1/runtime/exec", async ({ request }) => {
       expect(request.headers.get("authorization")).toBe("Bearer test-key");
@@ -25,6 +42,7 @@ describe("runtime exec", () => {
         argv: ["sh", "-c", "exit 7"],
         workspace: { root: "/project", layer_id: "pi-fork-layer" },
       });
+      expect(payload.workspace).not.toHaveProperty("deps_layer_id");
       expect(payload.workspace).not.toHaveProperty("persistence");
       expect(payload).not.toHaveProperty("execution_class");
       expect(payload).not.toHaveProperty("resources");

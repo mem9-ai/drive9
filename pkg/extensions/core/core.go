@@ -312,7 +312,7 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 		// than the detached budget still bounds the op, and
 		// LegacyInterruptibleMutations keeps cancellation live.
 		if !c.legacyInterruptibleMutations {
-			mctx, mcancel := detachedNamespaceContext(ctx)
+			mctx, mcancel := DetachedNamespaceContext(ctx)
 			defer mcancel()
 			ctx = mctx
 		}
@@ -636,11 +636,11 @@ func (s *anonSnapshot) Close() {
 // interrupt-safe mutations carried their own deadline).
 const detachedNamespaceDeadline = 30 * time.Second
 
-// detachedNamespaceContext detaches ctx from its cancellation while
+// DetachedNamespaceContext detaches ctx from its cancellation while
 // preserving an explicit caller deadline: the op finishes unless the
 // caller's own budget expires (a raw WithoutCancel let a 100 ms GetAttr
 // outlive its deadline by the full detached window).
-func detachedNamespaceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+func DetachedNamespaceContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	base := context.WithoutCancel(ctx)
 	if dl, ok := ctx.Deadline(); ok {
 		lim := time.Now().Add(detachedNamespaceDeadline)

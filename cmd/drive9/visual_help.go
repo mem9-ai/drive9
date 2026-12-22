@@ -754,11 +754,14 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 				{Name: "-e, --env KEY[=VALUE]", Desc: "set a variable; KEY alone copies it from here; repeatable"},
 				{Name: "-t, --timeout DURATION", Desc: "stop the command after DURATION"},
 				{Name: "--fresh", Desc: "start in a new sandbox instead of reusing the warm one"},
+				{Name: "--sandbox PROVIDER", Desc: "select a sandbox provider (default: server choice)"},
+				{Name: "--deps ID", Desc: "use a read-only published tool layer (main view only)"},
 				{Name: "--layer REF", Desc: "use a LayerFS layer view (layer ID, name, or tag:key=value)"},
 				{Name: "--read-only", Desc: "mount the workspace read-only"},
 				{Name: "-v, --verbose", Desc: "show sandbox, working directory, and duration"},
 			},
 			Examples: []visualHelpExample{
+				{Command: `drive9 exec --sandbox agentcore --deps "$PUBLISHED_LAYER_ID" -- tmux -V`, Desc: "run with published tools on AgentCore"},
 				{Command: "cd ~/drive9/repo && drive9 exec npm test", Desc: "inside a mount: uploads local changes, runs in the same directory"},
 				{Command: "drive9 exec -w repo 'npm ci && npm test'", Desc: "a single quoted argument runs through sh -c"},
 			},
@@ -836,8 +839,6 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 				}},
 				{Title: "Layers and writes", Flags: []visualHelpFlag{
 					{Name: "--layer REF", Desc: "mount through fs layer view by id, name, or tag ref"},
-					{Name: "--published-tools", Desc: "enable mount-local published tools on a main view"},
-					{Name: "--published-tool PATH=LAYER_ID", Desc: "seed an initial read-only tool mapping (repeatable)"},
 					{Name: "--durability MODE", Desc: "write durability: auto, interactive, fsync, close-sync, or write-sync"},
 					{Name: "--flush-debounce DURATION", Desc: "debounce window for small-file flush coalescing; 0 disables"},
 					{Name: "--upload-concurrency N", Desc: "maximum concurrent background uploads issued by FUSE"},

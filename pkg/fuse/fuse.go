@@ -110,11 +110,12 @@ type Options struct {
 // FS is the gofuse facade kernel: RawFilesystem translation, identity
 // tables, fs.Context, and dispatch into the op and handle chains.
 type FS struct {
-	layerFence           *layerMountBinding
-	gofuse.RawFileSystem // ENOSYS defaults for opcodes outside the fs vocabulary
-	tools                *atomic.Pointer[toolMounts]
-	publishedOpens       *publishedOpenCache
-	publishedBatch       *publishedSmallBatch
+	layerFence             *layerMountBinding
+	gofuse.RawFileSystem   // ENOSYS defaults for opcodes outside the fs vocabulary
+	tools                  *atomic.Pointer[toolMounts]
+	publishedOpens         *publishedOpenCache
+	publishedBatch         *publishedSmallBatch
+	interruptiblePublished bool
 
 	chain, toolChain *fs.Chain
 	// Ctx is the framework Context shared with every plugin. Its Inodes,
@@ -3649,6 +3650,10 @@ func (f *FS) open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.Open
 	var err error
 	if f.tools != nil && hasEntry && client.IsPublishedResourceID(entry.ResourceID) {
 		res, err = f.openPublishedFile(ctx, path, entry, input.Flags, caller)
+		if err != nil && !f.interruptiblePublished {
+			// Preserve the pin failure even if an unrelated interrupt arrived.
+			return fs.StatusOf(err)
+		}
 	} else {
 		res, err = f.dispatchErr(ctx, &fs.Op{Kind: fs.OpCreate, Path: path, Flags: input.Flags, Ino: input.NodeId, Kernel: input, Caller: caller, OpenAttr: openAttr})
 	}
@@ -4192,6 +4197,12 @@ func (f *FS) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.O
 
 // loadDirEntries captures the listing that this enumeration will replay.
 func (f *FS) loadDirEntries(ctx context.Context, dh *dirHandle, op fs.Op) gofuse.Status {
+	if dh.pinnedAtOpen && !f.interruptiblePublished {
+		// Keep the waiter, fallback LIST and snapshot publication on one budget.
+		var stop context.CancelFunc
+		ctx, stop = core.DetachedNamespaceContext(ctx)
+		defer stop()
+	}
 	// Capture the inode metadata sequence BEFORE reading DirCache or listing
 	// the backend so a later replay of this snapshot cannot overwrite a chmod
 	// or local commit that completed after the snapshot was taken.

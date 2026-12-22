@@ -570,6 +570,7 @@ func buildViewRuntime(
 	if binding.LayerID == "" {
 		f.publishedOverlayRoutes = viewLocalRoot != "" || wantExt["specials"] || gitExt != nil
 		f.tools = localCfg.publishedTools
+		f.interruptiblePublished = localCfg.LegacyInterruptibleMutations && !localCfg.GVisorCompat
 		if f.tools != nil {
 			f.publishedOpens = &publishedOpenCache{now: time.Now}
 		}
