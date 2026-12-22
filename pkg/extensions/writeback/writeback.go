@@ -12499,14 +12499,24 @@ func (h *bufferingHandle) commitPatched(ctx context.Context) (rev int64, attempt
 		if len(dirty) > 0 {
 			applicable = true
 			snapshots = make(map[int][]byte, len(dirty))
-			for _, pn := range dirty {
-				if src := h.buf.PartData(pn); src != nil {
-					cp := make([]byte, len(src))
-					copy(cp, src)
-					snapshots[pn] = cp
-				}
-			}
 			partSize = h.buf.PartSize()
+			for _, pn := range dirty {
+				start := int64(pn-1) * partSize
+				if start >= size {
+					continue
+				}
+				// A streamer-only eviction has no local backing. Never patch it with zeros.
+				if h.buf.StreamedPartIndices()[pn-1] && !h.buf.IsPartLoaded(pn-1) && h.buf.RestorePart == nil {
+					h.mu.Unlock()
+					return 0, true, fmt.Errorf("patch part %d of %s has no restore source", pn, patchPath)
+				}
+				data := make([]byte, min(partSize, size-start))
+				if _, err := h.buf.CopyRange(start, data); err != nil {
+					h.mu.Unlock()
+					return 0, true, err
+				}
+				snapshots[pn] = data
+			}
 		} else {
 			applicable = false
 		}

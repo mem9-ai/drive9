@@ -858,3 +858,29 @@ func TestRejectedLazyCreateDoesNotPublish(t *testing.T) {
 		t.Fatal("rejected create retained staged or live ownership")
 	}
 }
+
+// #1205: capacity crosses the spill threshold before logical size does.
+func TestWritebackLiveSpillBelowInlineThreshold(t *testing.T) {
+	b := testbackend.NewBackend()
+	ch, w := newStagedStack(t, PolicyWriteBack, b)
+	ctx := t.Context()
+	h := open(t, ch, "/spill")
+	src := bytes.Repeat([]byte{0xab}, 10203136)
+	for off := 0; off < len(src); off += 16384 {
+		if err := h.Write(ctx, int64(off), src[off:min(off+16384, len(src))]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := b.Node("/spill"); !ok || !bytes.Equal(n.Data, src) {
+		t.Fatalf("remote mismatch: present=%v size=%d leading zeros=%d", ok, len(n.Data), len(n.Data)-len(bytes.TrimLeft(n.Data, "\x00")))
+	}
+}
