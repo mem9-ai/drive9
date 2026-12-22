@@ -951,7 +951,7 @@ func New(opts Options) (*Writeback, error) {
 		up.OnSuccess = func(meta staging.WriteBackMeta, committedRev int64, gens StagingGens) {
 			unlock := w.pathLocks.lock(meta.Path)
 			defer unlock()
-			w.acknowledgeUploadedCreate(meta.Path, committedRev, meta.Generation, pendingGenCache, meta.Generation)
+			w.acknowledgeUploadedCreate(meta.Path, committedRev, meta.Generation, pendingGenCache, meta.PutGen())
 			// A landing supersedes a loss record for the path — but only when it
 			// landed a generation at or above the lost one: an older upload
 			// finishing says nothing about an image that died after it. This runs
@@ -7419,7 +7419,18 @@ func (h *bufferingHandle) checkoutDropCleanBuffer() {
 	h.releaseSnapshotFile(sf, sq)
 }
 
-func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation uint64, source pendingGenSource, cacheGeneration uint64) {
+func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation uint64, source pendingGenSource, cachePutGen uint64) {
+	// A create acknowledgement can renumber a pending payload after an append
+	// opened it. Either identity proves ancestry, but only the exact generation
+	// can complete a staged write.
+	matchesCache := func(gen uint64) bool {
+		return gen != 0 && (gen == generation || gen == cachePutGen)
+	}
+	descendsFromCache := func(root uint64, ancestors []uint64) bool {
+		return matchesCache(root) || cacheGenInList(ancestors, generation) ||
+			(cachePutGen != generation && cacheGenInList(ancestors, cachePutGen))
+	}
+
 	// Retire the name claim and, for an append opener composed over this
 	// generation, advance its CAS base. A pending-overwrite opener captured
 	// BaseRev R while the upload was in flight; leaving it at R stages its
@@ -7445,10 +7456,9 @@ func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation
 			if rev > 0 {
 				h.baseRev = rev
 			}
-		case source == pendingGenCache && cacheGeneration != 0 &&
-			(h.cacheLineageGen == cacheGeneration ||
-				cacheGenInList(h.cacheAncestorGens, cacheGeneration) ||
-				(h.supersededPendingSource == pendingGenCache && h.supersededPendingGen == cacheGeneration)):
+		case source == pendingGenCache && generation != 0 &&
+			(descendsFromCache(h.cacheLineageGen, h.cacheAncestorGens) ||
+				(h.supersededPendingSource == pendingGenCache && matchesCache(h.supersededPendingGen))):
 			// This handle descends from the cache lineage the upload just
 			// published (possibly through several staged descendants). Its
 			// next append/overwrite is derived from that revision, not the
@@ -7456,10 +7466,13 @@ func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation
 			if rev > h.baseRev {
 				h.baseRev = rev
 			}
-			if !h.dirty && h.stagedCacheGen == cacheGeneration {
+			if !h.dirty && h.stagedCacheGen == generation {
 				h.trunc = false
 			}
-			h.cacheAncestorGens = removeCacheAncestorGen(h.cacheAncestorGens, cacheGeneration)
+			h.cacheAncestorGens = removeCacheAncestorGen(h.cacheAncestorGens, generation)
+			if cachePutGen != generation {
+				h.cacheAncestorGens = removeCacheAncestorGen(h.cacheAncestorGens, cachePutGen)
+			}
 		case source == pendingGenQueue && generation != 0 && h.supersededPendingGen == generation && h.supersededPendingSource == source:
 			if rev > 0 {
 				h.baseRev = rev
@@ -7470,7 +7483,7 @@ func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation
 			// their CAS base to the landed revision.
 			h.baseRev = rev
 		}
-		if source == pendingGenCache && cacheGeneration != 0 && h.stagedCacheGen == cacheGeneration {
+		if source == pendingGenCache && generation != 0 && h.stagedCacheGen == generation {
 			h.recordLandedGenLocked(h.stagedCacheWgen)
 		}
 		h.mu.Unlock()
@@ -7479,13 +7492,13 @@ func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation
 		if err := w.wbCache.RebasePendingNew(path, rev); err != nil {
 			safeLogPrintf("writeback: rebase pending create %s on revision %d: %v", path, rev, err)
 		}
-		if cacheGeneration != 0 && rev > 0 {
+		if source == pendingGenCache && generation != 0 && rev > 0 {
 			if meta, ok := w.wbCache.GetMeta(path); ok && meta != nil {
 				lineage := meta.CacheLineageGen
 				if lineage == 0 {
 					lineage = meta.Generation
 				}
-				if lineage == cacheGeneration || cacheGenInList(meta.CacheAncestorGens, cacheGeneration) {
+				if descendsFromCache(lineage, meta.CacheAncestorGens) {
 					// The uploaded entry (deferred-mode window) or a newer
 					// staged descendant still present on disk derives from
 					// the revision this upload just published.
