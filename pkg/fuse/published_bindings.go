@@ -90,6 +90,13 @@ func (f *FS) routePublishedBinding(ctx context.Context, op *fs.Op, next fs.Next)
 			return next(ctx, op)
 		}
 		op.SkipRemotePrefetch = true
+		// Only owner-verified Main mounts have bindings. Their real root is
+		// synthetic; keep internal authorization probes and fstat on the chain.
+		if op.Kind == fs.OpGetAttr && op.Ino == gofuse.FUSE_ROOT_ID && op.Path == "/" && f.rootTag == "/" && op.Fh == 0 {
+			if in, ok := op.Kernel.(*gofuse.GetAttrIn); ok && in != nil && in.Flags() == 0 && in.Fh() == 0 {
+				return fs.Result{Attr: &fs.Attr{Kind: fs.KindDir, Mode: 0o755, Nlink: 2, Mtime: time.Unix(0, 0)}}, nil
+			}
+		}
 		res, err := next(ctx, op)
 		switch op.Kind {
 		case fs.OpLookup, fs.OpGetAttr:

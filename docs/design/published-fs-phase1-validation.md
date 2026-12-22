@@ -2,6 +2,49 @@
 title: "Published FS Phase 1 client verification — 2026-12-20"
 ---
 
+## Bound workspace root GetAttr
+
+The control was 397b51ac. The candidate changed only the production
+ancestor route in `pkg/fuse/published_bindings.go` (5 production Net LoC,
+7 lines including comments). Both ran as real Linux FUSE mounts on
+x86-64 kernel 7.0.0-1004-aws, Go 1.26.12, with a loopback HTTP fixture
+for D and the bound source. No live AgentCore deployment was changed.
+
+The control and candidate each ran 30 fresh mounts with write-sync,
+zero flush debounce, allow-other, 1000:1000 owner, default coding-agent
+and automatic LocalRoot. A private mount path replaced /workspace.
+The original group A Bash workload used isolated home, socket and capture
+paths, per-file links under the home directory and the same one-second
+sleep. The historical ARM64 binary could not execute on this VM. Both
+sides used native Ubuntu tmux 3.2a and matching native libraries with
+the fixture configuration and terminfo. Pilot runs are excluded. All
+60 formal sessions verified the marker, current directory, fixture,
+terminal, window size, command exits and unmount. Server request counts
+use command start and end timestamps. Times are median and nearest-rank
+p95 in milliseconds, with control runs preceding the candidate.
+
+| After sleep | Control p50 / p95 | Candidate p50 / p95 | D root HEAD per command | Extra Published requests |
+|---|---|---|---|---|
+| capture-pane | 14.874 / 36.695 | 12.594 / 13.435 | 11 → 0 | 0 → 0 |
+| display-message | 13.255 / 33.109 | 12.422 / 13.599 | 11 → 0 | 0 → 0 |
+| kill-server | 12.422 / 22.242 | 12.050 / 12.400 | 11 → 0 | 0 → 0 |
+
+The historical AgentCore count was 9. Its exact count and latency remain
+unverified on the new binary. The VM result proves elimination of 990
+workspace HEADs over 90 measured invocations in this fixture. A separate
+mounted check injected 401 and 403. Local root stat still worked, unrelated
+remote stat and same-ID revalidation failed, unbind succeeded and cold
+bind required fresh authorization. A successful bind still probed A.
+
+Both new root tests initially failed against the old route. The final
+selection passed 143 ordinary and 100 race tests, including delayed
+GetAttr, fallback exclusions and whole-view transitions. Each skipped
+TestPortGetAttrServesLatestWriterSize (fixture lacks writeback). The
+separate opt-in TestViewRootFenceKernelDelayedSetAttr failed at line 74
+on both builds in all three paired attempts. Its independent raw filesystem
+observed the fence passing a held reply. This existing issue remains open.
+Formatting and FUSE lint passed.
+
 ## Workspace SSE isolation on Linux
 
 The pre-change tree was bb0596bd with the eight uncommitted inode files

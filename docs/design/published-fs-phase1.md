@@ -868,6 +868,28 @@ that difference from an otherwise valid zero segment. S4 must batch actual
 Shared data SQL. S5 is measurement-driven and cannot cache authorization
 across requests.
 
+### 4.5 Workspace root GetAttr for a bound Main mount
+
+Eliminate D root HEAD requests for ordinary kernel stat of the real Main
+root while a Published FS is bound. The target is zero D root HEADs and
+zero new published requests for each warm tmux control command. Estimate
+6–15 production Net LoC (Trivial), with tests and measurements separate.
+
+A nonempty binding map is admitted only on Main with verified whole-drive
+credentials. In the ancestor route after overlay handling and before Core,
+require remote root and local path /, inode 1 and a plain kernel GetAttr
+without a handle. Return the workspace synthetic directory (0755 fallback,
+no explicit mode, epoch mtime, nlink 2, zero size, no identity). Leave owner,
+local chown and time overrides, mode rollback, projection bookkeeping, view
+admission and zero kernel root TTL to the existing facade.
+
+This answer conveys no access rights. Key revocation may be noticed later
+without this HEAD, as for ordinary cached reads. Keep remote authorization,
+known 401/403 handling, binding checks, root probes and restore admission.
+Preserve all other operations, including internal stat probes, submounts,
+Layer, unbound roots and other ancestors. No new cache, protocol, server,
+Guest or MANIFEST change.
+
 ## 5. E1 Exec and AgentCore (D6)
 
 ```sh
@@ -1142,6 +1164,20 @@ baseline is bb0596bd with the eight-file inode fix (binary diff SHA-256
    ranges must fetch normally. Repeat without probes. Exercise same-ID
    A/B/D, hardlinks, concurrent fills, stale FDs, parent and overlay changes,
    recovery, authorization and budget under Linux tests and race detection.
+
+### 7.3 Workspace root implementation and verification
+
+1. Freeze CLI 397b51ac as the control. Check the default coding-agent
+   overlay path and the server root wire attributes. Test positive and
+   excluded requests against the original code.
+2. Special-case only the ancestor GetAttr in §4.5. Keep existing binding
+   snapshots and kernel reply fences. Check first and warm reads, metadata,
+   auth errors, SSE reset, bind/rebind/unbind, view switch and delayed
+   callbacks. Run targeted Linux tests, race detector, formatting and lint.
+3. Compare equal Linux FUSE mounts and tmux workloads, logging output,
+   request paths, statuses and per-command latency after sleep. Report
+   p50/p95 and actual request counts separately from historical AgentCore.
+   Document any fixture differences and remaining validation gaps.
 
 ## 8. Joint acceptance and release evidence
 
