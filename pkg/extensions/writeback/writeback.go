@@ -1484,7 +1484,7 @@ func (w *Writeback) Stop(ctx context.Context) error {
 	if w.queue != nil {
 		w.queue.DrainAll()
 		if stopErr == nil {
-			stopErr = w.queue.unsettledMode()
+			stopErr = w.queue.unsettledPublication()
 		}
 	}
 	if w.asyncNS != nil {

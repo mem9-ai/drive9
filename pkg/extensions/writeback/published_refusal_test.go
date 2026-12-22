@@ -2,8 +2,10 @@ package writeback
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,7 +63,13 @@ func TestPublishedRefusalUnavailable(t *testing.T) {
 						t.Fatal(err)
 					}
 					q := NewCommitQueue(cl, shadow, index, nil, 1, 8)
-					stop, idle = q.DrainAll, q.WaitIdle
+					idle = q.WaitIdle
+					stop = func() {
+						q.DrainAll()
+						if q.HasPath(file) || !isFSReadOnlyError(q.PathTerminalFailure(file)) {
+							t.Errorf("shutdown snapshot=%+v outcome=%v", q.Snapshot(), q.PathTerminalFailure(file))
+						}
+					}
 					wait = func() { q.WaitPathDeadline(file, 100*time.Millisecond) }
 					pending = func() bool { return index.HasPending(file) }
 					if err := q.Enqueue(&CommitEntry{Path: file, BaseRev: 7, Size: 4, Kind: staging.PendingOverwrite,
@@ -311,5 +319,147 @@ func TestPublishedRefusalStaleActive(t *testing.T) {
 	close(release)
 	if err := <-result; !isFSReadOnlyError(err) || err.Error() != "new" {
 		t.Fatalf("stale active cleared newer refusal: %v", err)
+	}
+}
+
+func TestPublishedRefusalShutdownRecovery(t *testing.T) {
+	const path = "/queued"
+	for _, tc := range []struct {
+		name   string
+		second bool
+		want   string
+	}{
+		{"single", false, "old1"},
+		{"same path", true, "new2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var active atomic.Bool
+			var puts atomic.Int32
+			entered, release := make(chan struct{}), make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/status" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				if r.Method != "PUT" || r.URL.Path != "/v1/fs"+path {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(400)
+					return
+				}
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+				if rev := r.Header.Get("X-Dat9-Expected-Revision"); rev != "7" {
+					t.Errorf("expected revision=%q", rev)
+				}
+				if puts.Add(1) == 1 {
+					if string(data) != "old1" {
+						t.Errorf("first PUT=%q", data)
+					}
+					close(entered)
+					<-release
+					w.WriteHeader(403)
+					_, _ = w.Write([]byte(`{"code":"FS_READ_ONLY","error":"frozen"}`))
+					return
+				}
+				if !active.Load() || string(data) != tc.want {
+					t.Errorf("unexpected replay %q active=%v", data, active.Load())
+				}
+				_, _ = w.Write([]byte(`{"revision":8}`))
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			openQueue := func() (*staging.Staging, *CommitQueue) {
+				t.Helper()
+				st, err := staging.NewStagingWithQuota(dir, 0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := st.Recover(); err != nil {
+					st.Close()
+					t.Fatal(err)
+				}
+				return st, NewCommitQueue(newTestClient(srv.URL), st.Shadow, st.Pending, st.Journal, 2, 8)
+			}
+			st, q := openQueue()
+			stage := func(data string) {
+				t.Helper()
+				if err := st.Shadow.WriteFull(path, []byte(data), 7); err != nil {
+					t.Fatal(err)
+				}
+				gen, err := st.Pending.PutWithBaseRev(path, 4, staging.PendingOverwrite, 7)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := q.Enqueue(&CommitEntry{Path: path, BaseRev: 7, Size: 4, Kind: staging.PendingOverwrite, ShadowGen: st.Shadow.ActiveGeneration(path), PendingIndexGen: gen}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			unblock := sync.OnceFunc(func() { close(release) })
+			stopped := false
+			defer func() {
+				unblock()
+				if !stopped {
+					q.AbandonLayer()
+					q.DrainAll()
+					st.Close()
+				}
+			}()
+			stage("old1")
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("first PUT did not start")
+			}
+			if tc.second {
+				stage(tc.want)
+			}
+			done := make(chan error, 1)
+			go func() { done <- (&Writeback{queue: q}).Stop(ctx) }()
+			for {
+				q.mu.Lock()
+				ready := q.stopped && (!tc.second || len(q.parked) == 1)
+				q.mu.Unlock()
+				if ready {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal("queue did not reach shutdown barrier")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			unblock()
+			select {
+			case err := <-done:
+				if !isFSReadOnlyError(err) {
+					t.Errorf("stop error = %v", err)
+				}
+			case <-ctx.Done():
+				t.Fatalf("shutdown blocked: %+v", q.Snapshot())
+			}
+			if q.HasPath(path) || puts.Load() != 1 || !isFSReadOnlyError(q.WaitPathOutcome(path, time.Second)) || !isFSReadOnlyError(q.WaitIdle(ctx)) {
+				t.Fatalf("shutdown snapshot=%+v puts=%d outcome=%v", q.Snapshot(), puts.Load(), q.PathTerminalFailure(path))
+			}
+			if !st.Pending.HasPending(path) || !st.Shadow.Has(path) {
+				t.Fatal("shutdown lost staged data")
+			}
+			st.Close()
+			stopped = true
+			active.Store(true)
+			recovered, next := openQueue()
+			defer recovered.Close()
+			defer next.DrainAll()
+			next.RecoverPending()
+			if err := next.WaitIdle(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if puts.Load() != 2 || recovered.Pending.HasPending(path) || recovered.Shadow.Has(path) || next.PathTerminalFailure(path) != nil {
+				t.Fatalf("recovery puts=%d failure=%v", puts.Load(), next.PathTerminalFailure(path))
+			}
+		})
 	}
 }

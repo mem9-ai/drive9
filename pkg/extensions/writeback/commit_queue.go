@@ -625,7 +625,7 @@ func (cq *CommitQueue) WaitIdle(ctx context.Context) error {
 			if snap.Conflicts > 0 && cq.refusal != nil && cq.refusal.last.Load() == permanentlyPublished {
 				return permanentlyPublished
 			}
-			return cq.unsettledMode()
+			return cq.unsettledPublication()
 		}
 		select {
 		case <-ctx.Done():
@@ -1628,7 +1628,10 @@ func (cq *CommitQueue) holdRefused(entry *CommitEntry, err error) {
 		cq.onCommitTerminalFailure(entry, err)
 		return
 	}
-	cq.delayRefused(entry)
+	if !cq.delayRefused(entry) {
+		// Release parked successors without marking the staged generation done or conflicted.
+		cq.preservePendingFailure(entry, fmt.Errorf("%w: %s: %w", errRefusedAtShutdown, entry.Path, err))
+	}
 }
 
 func (cq *CommitQueue) delayRefused(entry *CommitEntry) bool {
@@ -3909,13 +3912,14 @@ func (cq *CommitQueue) currentClassicEpoch() uint64 {
 	return cq.ClassicEpoch()
 }
 
+var errRefusedAtShutdown = errors.New("queue stopped with refused upload")
 var errUnsettledMode = errors.New("post-upload chmod did not settle")
 
-func (cq *CommitQueue) unsettledMode() error {
+func (cq *CommitQueue) unsettledPublication() error {
 	cq.mu.Lock()
 	defer cq.mu.Unlock()
 	for _, failure := range cq.terminalFailures {
-		if errors.Is(failure.err, errUnsettledMode) {
+		if errors.Is(failure.err, errUnsettledMode) || errors.Is(failure.err, errRefusedAtShutdown) {
 			return failure.err
 		}
 	}
@@ -3970,9 +3974,6 @@ func (cq *CommitQueue) onCommitPostUploadFailure(entry *CommitEntry, err error) 
 	if refused || entry.modeRetryRev > 0 {
 		err = fmt.Errorf("%w: %w", errUnsettledMode, err)
 	}
-	if cq.perf != nil {
-		cq.perf.commitFailure.add(1)
-	}
 	// The DATA landed but the post-upload work (deferred chmod, tags) did
 	// not, so the requested outcome was never achieved. Record it for
 	// outcome-aware waiters: a close-sync/strict-fsync caller that waited on
@@ -3980,6 +3981,16 @@ func (cq *CommitQueue) onCommitPostUploadFailure(entry *CommitEntry, err error) 
 	// The record is the same terminal-failure channel the data-failure path
 	// uses — both mean "this path did not reach the requested state" — and it
 	// is retired by the next successful commit of the path.
+	if err == nil {
+		err = errCommitPostUploadUnknown
+	}
+	cq.preservePendingFailure(entry, err)
+}
+
+func (cq *CommitQueue) preservePendingFailure(entry *CommitEntry, err error) {
+	if cq.perf != nil {
+		cq.perf.commitFailure.add(1)
+	}
 	cq.mu.Lock()
 	if entry.canceled {
 		cq.mu.Unlock()
@@ -3989,15 +4000,12 @@ func (cq *CommitQueue) onCommitPostUploadFailure(entry *CommitEntry, err error) 
 	if cq.terminalFailures == nil {
 		cq.terminalFailures = make(map[string]pathCommitFailure)
 	}
-	if err == nil {
-		err = errCommitPostUploadUnknown
-	}
 	cq.failureClock++
 	cq.terminalFailures[entry.Path] = pathCommitFailure{err: err, seq: cq.failureClock}
 	cq.pruneTerminalFailuresLocked()
 	cq.mu.Unlock()
 	cq.removeFromQueue(entry)
-	safeLogPrintf("commit queue: post-upload failure for %s; local pending state preserved for retry: %v", entry.Path, err)
+	safeLogPrintf("commit queue: failure for %s; local pending state preserved for retry: %v", entry.Path, err)
 }
 
 // errCommitPostUploadUnknown backs a post-upload failure that carried no
