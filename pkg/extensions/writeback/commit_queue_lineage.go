@@ -163,7 +163,7 @@ func (cq *CommitQueue) coalesceDirectParentQueuedLocked(entry *CommitEntry) {
 	for queued := range candidates {
 		// An in-flight worker owns mutable payload/rebase fields outside cq.mu.
 		// Exclude it before the lineage predicate reads any of those fields.
-		if queued == nil || queued.canceled || cq.inFlight[queued.Path] == queued || !directParentPendingNew(queued, entry) {
+		if queued == nil || queued.canceled || cq.inFlight[queued.Path] == queued || queued.modeRetryRev > 0 || !directParentPendingNew(queued, entry) {
 			continue
 		}
 		oldParentID := entry.ParentSnapshotID
