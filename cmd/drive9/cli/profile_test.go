@@ -145,6 +145,74 @@ func TestProfileRejectsUnknownSection(t *testing.T) {
 	}
 }
 
+func TestProfileLoadsPreviouslyExportedEmptyAppendLogSection(t *testing.T) {
+	writeTestProfile(t, "legacy-export", `# drive9 profile: coding-agent-extent
+# source: builtin:coding-agent-extent
+
+[local]
+**/node_modules/**
+**/.venv/**
+
+[local-gitignore-aware]
+**/target/**
+
+[remote]
+**/keep-remote/**
+
+[pack]
+/
+
+[append-log]
+# no append-log optimization paths
+
+[extent]
+*.db
+*
+`)
+	cfg, err := loadProfileConfig("legacy-export")
+	if err != nil {
+		t.Fatalf("loadProfileConfig(legacy-export) failed: %v", err)
+	}
+	if !reflect.DeepEqual(cfg.LocalOnlyPatterns, []string{"**/node_modules/**", "**/.venv/**"}) {
+		t.Fatalf("LocalOnlyPatterns = %v", cfg.LocalOnlyPatterns)
+	}
+	if !reflect.DeepEqual(cfg.LocalGitignoreAwarePatterns, []string{"**/target/**"}) {
+		t.Fatalf("LocalGitignoreAwarePatterns = %v", cfg.LocalGitignoreAwarePatterns)
+	}
+	if !reflect.DeepEqual(cfg.RemoteOnlyPatterns, []string{"**/keep-remote/**"}) {
+		t.Fatalf("RemoteOnlyPatterns = %v", cfg.RemoteOnlyPatterns)
+	}
+	if !reflect.DeepEqual(cfg.PackPaths, []string{"/"}) {
+		t.Fatalf("PackPaths = %v", cfg.PackPaths)
+	}
+	if !reflect.DeepEqual(cfg.ExtentPatterns, []string{"*.db", "*"}) {
+		t.Fatalf("ExtentPatterns = %v, want [*.db *]", cfg.ExtentPatterns)
+	}
+	if out := formatProfileConfig(cfg); strings.Contains(out, "[append-log]") {
+		t.Fatalf("formatProfileConfig must not re-emit [append-log]: %q", out)
+	}
+}
+
+func TestProfileRejectsNonEmptyAppendLogSection(t *testing.T) {
+	writeTestProfile(t, "legacy-rules", `
+[local]
+**/node_modules/**
+
+[append-log]
+*.wal
+
+[extent]
+*.db
+`)
+	_, err := loadProfileConfig("legacy-rules")
+	if err == nil {
+		t.Fatal("non-empty [append-log] section should fail profile parsing")
+	}
+	if !strings.Contains(err.Error(), "[append-log]") || !strings.Contains(err.Error(), "no longer supported") {
+		t.Fatalf("error = %q, want clear [append-log] removal error", err)
+	}
+}
+
 func TestProfileAllowsOverlayExtentLikeNone(t *testing.T) {
 	if profileAllowsOverlay("extent") {
 		t.Fatal("extent must not require --local-root (same as none)")

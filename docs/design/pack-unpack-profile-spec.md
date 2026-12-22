@@ -71,11 +71,13 @@ The archive is uploaded to Drive9. It is not stored inside the local root.
 
 ### Profiles
 
-A profile controls three things:
+A profile controls five things:
 
-- `[local]`: paths that should live in the local overlay;
+- `[local]`: paths that should live unconditionally in the local overlay;
+- `[local-gitignore-aware]`: paths overlaid only when the repository's Git ignore rules also ignore them;
 - `[remote]`: overrides that force paths back to Drive9-managed remote storage;
-- `[pack]`: local overlay paths that should be included when packing.
+- `[pack]`: local overlay paths that should be included when packing;
+- `[extent]`: path patterns routed to the extent content layout.
 
 The built-in profiles are:
 

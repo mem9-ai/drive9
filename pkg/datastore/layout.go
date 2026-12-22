@@ -6,7 +6,3 @@ type ContentLayout string
 const (
 	ContentLayoutSingle ContentLayout = "single"
 )
-
-func NormalizeContentLayout(layout ContentLayout) ContentLayout {
-	return ContentLayoutSingle
-}

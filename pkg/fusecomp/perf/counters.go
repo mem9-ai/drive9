@@ -116,9 +116,9 @@ var perfFuseOpNames = [...]string{
 }
 
 var perfRemoteOpNames = [...]string{
-	perfRemoteStat:      "stat",
-	perfRemoteList:      "list",
-	perfRemoteRead:      "read",
+	perfRemoteStat:     "stat",
+	perfRemoteList:     "list",
+	perfRemoteRead:     "read",
 	perfRemoteWrite:    "write",
 	perfRemoteMutation: "mutation",
 }

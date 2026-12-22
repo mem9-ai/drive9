@@ -296,6 +296,10 @@ func parseProfileConfig(name, source, body string) (profileConfig, error) {
 			section = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(line, "["), "]")))
 			switch section {
 			case "local", "local-gitignore-aware", "remote", "pack", "extent":
+			case "append-log":
+				// Previously exported profiles always emitted an empty [append-log]
+				// section with a placeholder comment; tolerate the empty header on
+				// load and reject any actual rule lines below.
 			default:
 				return profileConfig{}, fmt.Errorf("profile %q line %d: unknown section [%s]", name, lineNo+1, section)
 			}
@@ -312,6 +316,8 @@ func parseProfileConfig(name, source, body string) (profileConfig, error) {
 			cfg.PackPaths = append(cfg.PackPaths, line)
 		case "extent":
 			cfg.ExtentPatterns = append(cfg.ExtentPatterns, line)
+		case "append-log":
+			return profileConfig{}, fmt.Errorf("profile %q line %d: [append-log] rules are no longer supported (S3 Express append-log was removed); remove the rule or move the path to [extent]", name, lineNo+1)
 		}
 	}
 	return cfg, nil
