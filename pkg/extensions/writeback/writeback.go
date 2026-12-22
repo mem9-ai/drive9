@@ -12499,14 +12499,19 @@ func (h *bufferingHandle) commitPatched(ctx context.Context) (rev int64, attempt
 		if len(dirty) > 0 {
 			applicable = true
 			snapshots = make(map[int][]byte, len(dirty))
-			for _, pn := range dirty {
-				if src := h.buf.PartData(pn); src != nil {
-					cp := make([]byte, len(src))
-					copy(cp, src)
-					snapshots[pn] = cp
-				}
-			}
 			partSize = h.buf.PartSize()
+			for _, pn := range dirty {
+				start := int64(pn-1) * partSize
+				if start >= size {
+					continue
+				}
+				data := make([]byte, min(partSize, size-start))
+				if _, err := h.buf.CopyRange(start, data); err != nil {
+					h.mu.Unlock()
+					return 0, true, err
+				}
+				snapshots[pn] = data
+			}
 		} else {
 			applicable = false
 		}
