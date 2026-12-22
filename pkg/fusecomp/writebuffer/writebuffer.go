@@ -970,6 +970,20 @@ func (wb *WriteBuffer) ReadAt(offset int64, buf []byte) int {
 	return total
 }
 
+// Publication reads must fail when an evicted part has no authoritative source.
+func (wb *WriteBuffer) loadEvictedPart(idx int) error {
+	data, restored, err := wb.restoreEvictedPart(idx)
+	if err != nil {
+		return err
+	}
+	if !restored {
+		return fmt.Errorf("part %d was evicted and cannot be restored", idx+1)
+	}
+	wb.forceAddMemory(int64(cap(data)))
+	wb.parts[idx] = data
+	return nil
+}
+
 // CopyRange reads up to len(dst) bytes starting at offset into dst while
 // preserving every part's pre-call residency and eviction state. Resident parts
 // (including clean parts populated by an eager preload or sibling seed without
@@ -1001,17 +1015,14 @@ func (wb *WriteBuffer) CopyRange(offset int64, dst []byte) (int, error) {
 		}
 		_, wasLoaded := wb.parts[partIdx]
 		if !wasLoaded {
-			partStart := int64(partIdx) * wb.partSize
-			needHydrate := (wb.uploadedParts != nil && wb.uploadedParts[partIdx]) ||
-				(wb.LoadPart != nil && partStart < wb.remoteSize)
-			if !needHydrate {
-				clear(dst[copied : copied+int(canRead)])
-				pos += canRead
-				copied += int(canRead)
-				continue
-			}
-			if err := wb.ensurePart(partIdx, true); err != nil {
-				return copied, err
+			if wb.uploadedParts[partIdx] {
+				if err := wb.loadEvictedPart(partIdx); err != nil {
+					return copied, err
+				}
+			} else if wb.LoadPart != nil && pos-partOff < wb.remoteSize {
+				if err := wb.ensurePart(partIdx, true); err != nil {
+					return copied, err
+				}
 			}
 		}
 		wb.ReadAt(pos, dst[copied:copied+int(canRead)])
@@ -1090,15 +1101,9 @@ func (wb *WriteBuffer) LoadMissingParts() error {
 		if !evicted || int64(idx)*wb.partSize >= wb.totalSize || wb.IsPartLoaded(idx) {
 			continue
 		}
-		data, restored, err := wb.restoreEvictedPart(idx)
-		if err != nil {
+		if err := wb.loadEvictedPart(idx); err != nil {
 			return rollback(err)
 		}
-		if !restored {
-			return rollback(fmt.Errorf("part %d was evicted and cannot be restored", idx+1))
-		}
-		wb.forceAddMemory(int64(cap(data)))
-		wb.parts[idx] = data
 		loaded = append(loaded, idx)
 	}
 

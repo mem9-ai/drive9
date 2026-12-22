@@ -578,3 +578,43 @@ func TestLoadMissingPartsFailsWithoutSpilledData(t *testing.T) {
 		t.Fatal("missing spill must prevent publication")
 	}
 }
+
+func TestCopyRangeEvictedWithoutShadow(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		landed, modified, wantErr bool
+	}{
+		{"authoritative", true, false, false},
+		{"unconfirmed", false, false, true},
+		{"modified after landing", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wb := partModeBuffer(4)
+			if _, err := wb.Write(0, []byte("abcd")); err != nil {
+				t.Fatal(err)
+			}
+			wb.LoadPart = func(int) ([]byte, error) { return []byte("abcd"), nil }
+			if tc.landed {
+				wb.MarkRemoteAuthoritative()
+			}
+			if tc.modified {
+				if _, err := wb.Write(0, []byte("X")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wb.EvictPart(0)
+			dst := []byte("????")
+			n, err := wb.CopyRange(0, dst)
+			if tc.wantErr {
+				if err == nil || n != 0 || string(dst) != "????" {
+					t.Fatalf("unrecoverable copy = (%d, %v, %q)", n, err, dst)
+				}
+			} else if err != nil || n != 4 || string(dst) != "abcd" {
+				t.Fatalf("authoritative copy = (%d, %v, %q)", n, err, dst)
+			}
+			if wb.IsPartLoaded(0) || !wb.StreamedPartIndices()[0] || wb.MemoryUsage() != 0 {
+				t.Fatal("CopyRange changed eviction state or memory usage")
+			}
+		})
+	}
+}
