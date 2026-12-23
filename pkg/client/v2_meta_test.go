@@ -1,0 +1,983 @@
+package client
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func decodeStrictJSON(t *testing.T, r *http.Request, dst any) {
+	t.Helper()
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		t.Fatalf("strict decode %s %s: %v", r.Method, r.URL.Path, err)
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		t.Fatalf("unexpected trailing JSON on %s %s: %v", r.Method, r.URL.Path, err)
+	}
+}
+
+func writeTestJSON(t *testing.T, w http.ResponseWriter, status int, payload any) {
+	t.Helper()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(payload); err != nil {
+		t.Fatalf("encode response: %v", err)
+	}
+}
+
+func TestV2MetaAll21Endpoints(t *testing.T) {
+	ctx := context.Background()
+	sampleAttr := V2MetaAttr{
+		NodeID:        "n_file_1",
+		Kind:          V2MetaKindFile,
+		Size:          12,
+		Revision:      3,
+		Mode:          0o644,
+		Nlink:         2,
+		StorageType:   "db9",
+		ContentLayout: "single",
+		ContentType:   "text/plain",
+		Checksum:      "abcd",
+		MtimeMs:       1700000000000,
+		CtimeMs:       1700000000000,
+		Tags:          map[string]string{"env": "test"},
+	}
+
+	seenPaths := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer v2-secret-key" {
+			t.Errorf("%s %s Authorization = %q, want Bearer v2-secret-key", r.Method, r.URL.Path, got)
+		}
+		if got := r.Header.Get("X-Dat9-Actor"); got != "mount-actor-42" {
+			t.Errorf("%s %s X-Dat9-Actor = %q, want mount-actor-42", r.Method, r.URL.Path, got)
+		}
+		seenPaths[r.Method+" "+r.URL.Path]++
+
+		switch r.URL.Path {
+		case "/v2/meta/capabilities":
+			if r.Method != http.MethodGet {
+				t.Fatalf("capabilities method = %s", r.Method)
+			}
+			if got := r.URL.Query().Get("view"); got != "main" {
+				t.Fatalf("capabilities view query = %q, want main", got)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaCapabilitiesResponse{
+				DriveID:        "t_01",
+				View:           V2MetaView{Kind: V2MetaViewMain},
+				BaseRootPath:   "/",
+				SupportedViews: []string{"main"},
+				RootID:         "root",
+				ReadOnly:       false,
+				PseudoRoots:    []string{"/"},
+				EventSeq:       99,
+				Capabilities: V2MetaCapabilities{
+					InlineThreshold:      1 << 20,
+					MaxInlineBytes:       4 << 20,
+					MaxBlockSize:         4 << 20,
+					ChunkWindowSize:      64 << 20,
+					MaxPresignTTLSeconds: 600,
+					MaxReadPlanBlocks:    512,
+					MaxCommitWrites:      10000,
+					MaxBatchReadItems:    128,
+					MaxBatchReadBytes:    4 << 20,
+					MaxBatchCreateItems:  64,
+					MaxBatchCreateBytes:  4 << 20,
+					LookupRelPath:        true,
+					Symlink:              true,
+					AppendLog:            true,
+				},
+			})
+
+		case "/v2/meta/lookup":
+			var req V2MetaLookupRequest
+			decodeStrictJSON(t, r, &req)
+			if req.ParentID != "root" || req.RelPath != "dir/a.txt" {
+				t.Fatalf("lookup req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaLookupResponse{
+				Attr: sampleAttr,
+				Chain: []V2MetaLookupStep{
+					{ParentID: "root", Name: "dir", Attr: V2MetaAttr{NodeID: "n_dir", Kind: V2MetaKindDir}},
+					{ParentID: "n_dir", Name: "a.txt", Attr: sampleAttr},
+				},
+			})
+
+		case "/v2/meta/getattr":
+			var req V2MetaGetAttrRequest
+			decodeStrictJSON(t, r, &req)
+			if req.NodeID != "n_file_1" || !req.IncludeTags {
+				t.Fatalf("getattr req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaGetAttrResponse{Attr: sampleAttr})
+
+		case "/v2/meta/readdir":
+			var req V2MetaReadDirRequest
+			decodeStrictJSON(t, r, &req)
+			if req.DirID != "n_dir" || req.Cursor != "cur1" || req.Limit != 50 || !req.IncludeAttrs {
+				t.Fatalf("readdir req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaReadDirResponse{
+				Entries: []V2MetaDirEntry{
+					{Name: "a.txt", NodeID: "n_file_1", Kind: V2MetaKindFile, Attr: &sampleAttr},
+					{Name: "virt", NodeID: "virtual:abc", Kind: V2MetaKindDir, Virtual: true},
+				},
+				NextCursor: "cur2",
+			})
+
+		case "/v2/meta/readlink":
+			var req V2MetaReadLinkRequest
+			decodeStrictJSON(t, r, &req)
+			if req.NodeID != "n_sym" {
+				t.Fatalf("readlink req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaReadLinkResponse{Target: "../target"})
+
+		case "/v2/meta/read-plan":
+			var req V2MetaReadPlanRequest
+			decodeStrictJSON(t, r, &req)
+			if req.NodeID != "n_ext" || req.Offset != 4096 || req.Length != 8192 || req.ExpectedRevision != 5 {
+				t.Fatalf("read-plan req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaReadPlanResponse{
+				Attr:             sampleAttr,
+				InlineDataBase64: "",
+				Extents: []V2MetaReadExtent{
+					{FileOffset: 4096, Length: 4096, IsHole: true},
+					{
+						FileOffset:   8192,
+						Length:       4096,
+						URL:          "https://s3.example.test/x/abc",
+						Headers:      map[string]string{"x-amz-request-payer": "requester"},
+						ObjectOffset: 0,
+						BlockKey:     "x/abc",
+					},
+				},
+				ExpiresAtMs: 1766000600000,
+				NextOffset:  12288,
+			})
+
+		case "/v2/meta/batch-read":
+			var req V2MetaBatchReadRequest
+			decodeStrictJSON(t, r, &req)
+			if !reflect.DeepEqual(req.NodeIDs, []string{"n_file_1", "n_missing"}) {
+				t.Fatalf("batch-read req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaBatchReadResponse{
+				Items: []V2MetaBatchItem{
+					{NodeID: "n_file_1", Status: V2MetaBatchStatusOK, InlineDataBase64: base64.StdEncoding.EncodeToString([]byte("hi")), Revision: 3},
+					{NodeID: "n_missing", Status: V2MetaBatchStatusNotFound},
+				},
+			})
+
+		case "/v2/meta/create":
+			var req V2MetaCreateRequest
+			decodeStrictJSON(t, r, &req)
+			if req.ParentID != "root" || req.Name != "new.txt" || req.Mode == nil || *req.Mode != 0o640 || !req.Exclusive || req.Layout != "single" {
+				t.Fatalf("create req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaCreateResponse{Attr: sampleAttr})
+
+		case "/v2/meta/batch-create":
+			var req V2MetaBatchCreateRequest
+			decodeStrictJSON(t, r, &req)
+			if len(req.Items) != 2 || req.Items[0].Name != "f1" || req.Items[1].Kind != V2MetaKindSymlink {
+				t.Fatalf("batch-create req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaBatchCreateResponse{
+				Items: []V2MetaBatchCreateResult{
+					{Attr: &sampleAttr},
+					{Error: &V2MetaErrorResponse{Code: V2MetaErrCodeAlreadyExists, Errno: 17, Message: "entry already exists"}},
+				},
+			})
+
+		case "/v2/meta/mkdir":
+			var req V2MetaMkdirRequest
+			decodeStrictJSON(t, r, &req)
+			if req.ParentID != "root" || req.Name != "sub" || req.Mode == nil || *req.Mode != 0o755 {
+				t.Fatalf("mkdir req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaAttrResponse{Attr: V2MetaAttr{NodeID: "n_sub", Kind: V2MetaKindDir, Mode: 0o755, Nlink: 2}})
+
+		case "/v2/meta/symlink":
+			var req V2MetaSymlinkRequest
+			decodeStrictJSON(t, r, &req)
+			if req.ParentID != "root" || req.Name != "ln" || req.Target != "./a" {
+				t.Fatalf("symlink req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaAttrResponse{Attr: V2MetaAttr{NodeID: "n_sym", Kind: V2MetaKindSymlink}})
+
+		case "/v2/meta/link":
+			var req V2MetaLinkRequest
+			decodeStrictJSON(t, r, &req)
+			if req.SrcNodeID != "n_file_1" || req.DstParentID != "root" || req.DstName != "alias" {
+				t.Fatalf("link req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaAttrResponse{Attr: sampleAttr})
+
+		case "/v2/meta/setattr":
+			var req V2MetaSetAttrRequest
+			decodeStrictJSON(t, r, &req)
+			if req.NodeID != "n_file_1" || req.ExpectedRevision != 3 || req.Mode == nil || *req.Mode != 0o600 || req.Size == nil || *req.Size != 8 || req.MtimeMs == nil || *req.MtimeMs != 1700000000123 {
+				t.Fatalf("setattr req = %+v", req)
+			}
+			if req.Tags == nil || len(req.Tags) != 0 {
+				t.Fatalf("setattr expected explicit empty non-nil tags map to clear tags, got %#v", req.Tags)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaAttrResponse{Attr: sampleAttr})
+
+		case "/v2/meta/alloc-write":
+			var req V2MetaAllocWriteRequest
+			decodeStrictJSON(t, r, &req)
+			if req.NodeID != "n_ext" || req.ExpectedRevision != 5 || req.NewSize != 16384 || req.IdempotencyKey != "idem-1" || len(req.Blocks) != 1 {
+				t.Fatalf("alloc-write req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaAllocWriteResponse{
+				UploadID:       "up_1",
+				ExpiresAtMs:    1766086400000,
+				URLExpiresAtMs: 1766000600000,
+				Blocks: []V2MetaWriteBlock{
+					{
+						Chunk:      0,
+						Off:        0,
+						Size:       4096,
+						SHA256:     req.Blocks[0].SHA256,
+						BlockKey:   "x/" + req.Blocks[0].SHA256,
+						SkipUpload: false,
+						URL:        "https://s3.example.test/put/1",
+						Headers:    map[string]string{"x-amz-checksum-sha256": "abc="},
+					},
+				},
+			})
+
+		case "/v2/meta/alloc-write/refresh":
+			var req V2MetaAllocWriteRefreshRequest
+			decodeStrictJSON(t, r, &req)
+			if req.NodeID != "n_ext" || req.UploadID != "up_1" || len(req.Blocks) != 1 {
+				t.Fatalf("alloc-write/refresh req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaAllocWriteRefreshResponse{
+				UploadID:       "up_1",
+				ExpiresAtMs:    1766086400000,
+				URLExpiresAtMs: 1766001200000,
+				Blocks: []V2MetaWriteBlock{
+					{
+						SHA256:   req.Blocks[0].SHA256,
+						BlockKey: "x/" + req.Blocks[0].SHA256,
+						URL:      "https://s3.example.test/put/1?refreshed=1",
+						Headers:  map[string]string{"x-amz-checksum-sha256": "abc="},
+					},
+				},
+			})
+
+		case "/v2/meta/commit-write":
+			var req V2MetaCommitWriteRequest
+			decodeStrictJSON(t, r, &req)
+			if req.NodeID != "n_ext" || req.Mode != V2MetaCommitPatchExtent || req.UploadID != "up_1" || len(req.Slices) != 1 {
+				t.Fatalf("commit-write req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaCommitWriteResponse{
+				Attr:              &sampleAttr,
+				CommittedRevision: 6,
+				FileID:            "n_ext",
+			})
+
+		case "/v2/meta/append":
+			var req V2MetaAppendRequest
+			decodeStrictJSON(t, r, &req)
+			if req.NodeID != "n_log" || req.ExpectedRevision != 1 || req.ExpectedSize != 0 || req.ExpectedResource != "n_log" || req.DataBase64 == "" {
+				t.Fatalf("append req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaAppendResponse{
+				Attr:              &sampleAttr,
+				CommittedRevision: 2,
+				Size:              3,
+				ResourceID:        "n_log",
+			})
+
+		case "/v2/meta/unlink":
+			var req V2MetaUnlinkRequest
+			decodeStrictJSON(t, r, &req)
+			if req.ParentID != "root" || req.Name != "a.txt" || req.ExpectedNodeID != "n_file_1" {
+				t.Fatalf("unlink req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaOKResponse{OK: true})
+
+		case "/v2/meta/rmdir":
+			var req V2MetaRmdirRequest
+			decodeStrictJSON(t, r, &req)
+			if req.ParentID != "root" || req.Name != "sub" || req.ExpectedNodeID != "n_sub" {
+				t.Fatalf("rmdir req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaOKResponse{OK: true})
+
+		case "/v2/meta/rename-file":
+			var req V2MetaRenameFileRequest
+			decodeStrictJSON(t, r, &req)
+			if req.SrcParentID != "root" || req.SrcName != "a" || req.DstParentID != "root" || req.DstName != "b" ||
+				req.ExpectedSrcNodeID != "n_a" || req.ExpectedDstNodeID != "n_b" || req.ExpectedDstRevision != 4 {
+				t.Fatalf("rename-file req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaOKResponse{OK: true})
+
+		case "/v2/meta/rename-dir":
+			var req V2MetaRenameDirRequest
+			decodeStrictJSON(t, r, &req)
+			if req.SrcParentID != "root" || req.SrcName != "d1" || req.DstParentID != "root" || req.DstName != "d2" ||
+				req.ExpectedSrcNodeID != "n_d1" || !req.ReplaceEmptyDest {
+				t.Fatalf("rename-dir req = %+v", req)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaOKResponse{OK: true})
+
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "v2-secret-key")
+	c.SetActor("mount-actor-42")
+
+	caps, err := c.V2MetaCapabilities(ctx, V2MetaView{Kind: V2MetaViewMain})
+	if err != nil || caps.DriveID != "t_01" || caps.Capabilities.MaxBatchCreateItems != 64 || caps.EventSeq != 99 {
+		t.Fatalf("V2MetaCapabilities = (%+v, %v)", caps, err)
+	}
+
+	lkp, err := c.V2MetaLookup(ctx, V2MetaLookupRequest{ParentID: "root", RelPath: "dir/a.txt"})
+	if err != nil || lkp.Attr.NodeID != "n_file_1" || len(lkp.Chain) != 2 {
+		t.Fatalf("V2MetaLookup = (%+v, %v)", lkp, err)
+	}
+
+	ga, err := c.V2MetaGetAttr(ctx, V2MetaGetAttrRequest{NodeID: "n_file_1", IncludeTags: true})
+	if err != nil || ga.Attr.Tags["env"] != "test" {
+		t.Fatalf("V2MetaGetAttr = (%+v, %v)", ga, err)
+	}
+
+	rd, err := c.V2MetaReadDir(ctx, V2MetaReadDirRequest{DirID: "n_dir", Cursor: "cur1", Limit: 50, IncludeAttrs: true})
+	if err != nil || len(rd.Entries) != 2 || rd.NextCursor != "cur2" || !rd.Entries[1].Virtual {
+		t.Fatalf("V2MetaReadDir = (%+v, %v)", rd, err)
+	}
+
+	rl, err := c.V2MetaReadLink(ctx, V2MetaReadLinkRequest{NodeID: "n_sym"})
+	if err != nil || rl.Target != "../target" {
+		t.Fatalf("V2MetaReadLink = (%+v, %v)", rl, err)
+	}
+
+	rp, err := c.V2MetaReadPlan(ctx, V2MetaReadPlanRequest{NodeID: "n_ext", Offset: 4096, Length: 8192, ExpectedRevision: 5})
+	if err != nil || len(rp.Extents) != 2 || !rp.Extents[0].IsHole || rp.Extents[1].BlockKey != "x/abc" || rp.NextOffset != 12288 {
+		t.Fatalf("V2MetaReadPlan = (%+v, %v)", rp, err)
+	}
+
+	br, err := c.V2MetaBatchRead(ctx, V2MetaBatchReadRequest{NodeIDs: []string{"n_file_1", "n_missing"}})
+	if err != nil || len(br.Items) != 2 || br.Items[0].Status != V2MetaBatchStatusOK || br.Items[1].Status != V2MetaBatchStatusNotFound {
+		t.Fatalf("V2MetaBatchRead = (%+v, %v)", br, err)
+	}
+
+	mode640 := uint32(0o640)
+	cr, err := c.V2MetaCreate(ctx, V2MetaCreateRequest{
+		ParentID: "root", Name: "new.txt", Mode: &mode640, Layout: "single", Exclusive: true,
+		InitialInlineDataBase64: base64.StdEncoding.EncodeToString([]byte("hello")), ContentType: "text/plain",
+	})
+	if err != nil || cr.Attr.NodeID != "n_file_1" {
+		t.Fatalf("V2MetaCreate = (%+v, %v)", cr, err)
+	}
+
+	bc, err := c.V2MetaBatchCreate(ctx, V2MetaBatchCreateRequest{
+		Items: []V2MetaBatchCreateItem{
+			{ParentID: "root", Name: "f1", Kind: V2MetaKindFile, Layout: "single", Exclusive: true},
+			{ParentID: "root", Name: "s1", Kind: V2MetaKindSymlink, Target: "./f1"},
+		},
+	})
+	if err != nil || len(bc.Items) != 2 || bc.Items[0].Attr == nil || bc.Items[1].Error == nil {
+		t.Fatalf("V2MetaBatchCreate = (%+v, %v)", bc, err)
+	}
+	if !IsV2MetaAlreadyExists(bc.Items[1].Error.ToError(http.StatusConflict)) {
+		t.Fatalf("batch item error did not classify as ALREADY_EXISTS: %+v", bc.Items[1].Error)
+	}
+
+	mode755 := uint32(0o755)
+	mk, err := c.V2MetaMkdir(ctx, V2MetaMkdirRequest{ParentID: "root", Name: "sub", Mode: &mode755})
+	if err != nil || mk.Attr.NodeID != "n_sub" {
+		t.Fatalf("V2MetaMkdir = (%+v, %v)", mk, err)
+	}
+
+	sym, err := c.V2MetaSymlink(ctx, V2MetaSymlinkRequest{ParentID: "root", Name: "ln", Target: "./a"})
+	if err != nil || sym.Attr.NodeID != "n_sym" {
+		t.Fatalf("V2MetaSymlink = (%+v, %v)", sym, err)
+	}
+
+	lnk, err := c.V2MetaLink(ctx, V2MetaLinkRequest{SrcNodeID: "n_file_1", DstParentID: "root", DstName: "alias"})
+	if err != nil || lnk.Attr.Nlink != 2 {
+		t.Fatalf("V2MetaLink = (%+v, %v)", lnk, err)
+	}
+
+	mode600 := uint32(0o600)
+	size8 := int64(8)
+	mtime := int64(1700000000123)
+	sa, err := c.V2MetaSetAttr(ctx, V2MetaSetAttrRequest{
+		NodeID: "n_file_1", ExpectedRevision: 3, Mode: &mode600, Size: &size8, MtimeMs: &mtime, Tags: map[string]string{},
+	})
+	if err != nil || sa.Attr.NodeID != "n_file_1" {
+		t.Fatalf("V2MetaSetAttr = (%+v, %v)", sa, err)
+	}
+
+	sha := strings.Repeat("a", 64)
+	aw, err := c.V2MetaAllocWrite(ctx, V2MetaAllocWriteRequest{
+		NodeID: "n_ext", ExpectedRevision: 5, NewSize: 16384, IdempotencyKey: "idem-1",
+		Blocks: []V2MetaDirtyBlock{{Chunk: 0, Off: 0, Size: 4096, SHA256: sha}},
+	})
+	if err != nil || aw.UploadID != "up_1" || len(aw.Blocks) != 1 || aw.Blocks[0].BlockKey != "x/"+sha {
+		t.Fatalf("V2MetaAllocWrite = (%+v, %v)", aw, err)
+	}
+
+	awr, err := c.V2MetaAllocWriteRefresh(ctx, V2MetaAllocWriteRefreshRequest{
+		NodeID: "n_ext", UploadID: "up_1", Blocks: []V2MetaRefreshBlock{{SHA256: sha}},
+	})
+	if err != nil || awr.UploadID != "up_1" || !strings.Contains(awr.Blocks[0].URL, "refreshed=1") {
+		t.Fatalf("V2MetaAllocWriteRefresh = (%+v, %v)", awr, err)
+	}
+
+	cw, err := c.V2MetaCommitWrite(ctx, V2MetaCommitWriteRequest{
+		NodeID: "n_ext", Mode: V2MetaCommitPatchExtent, ExpectedRevision: 5, UploadID: "up_1", NewSize: 16384,
+		Slices: []V2MetaSlice{{Chunk: 0, Off: 0, Len: 4096, BOff: 0, BlockKey: "x/" + sha, BlockSize: 4096}},
+	})
+	if err != nil || cw.CommittedRevision != 6 || cw.FileID != "n_ext" {
+		t.Fatalf("V2MetaCommitWrite = (%+v, %v)", cw, err)
+	}
+
+	ap, err := c.V2MetaAppend(ctx, V2MetaAppendRequest{
+		NodeID: "n_log", ExpectedRevision: 1, ExpectedSize: 0, ExpectedResource: "n_log",
+		DataBase64: base64.StdEncoding.EncodeToString([]byte("abc")),
+	})
+	if err != nil || ap.CommittedRevision != 2 || ap.Size != 3 || ap.ResourceID != "n_log" {
+		t.Fatalf("V2MetaAppend = (%+v, %v)", ap, err)
+	}
+
+	if ok, err := c.V2MetaUnlink(ctx, V2MetaUnlinkRequest{ParentID: "root", Name: "a.txt", ExpectedNodeID: "n_file_1"}); err != nil || !ok.OK {
+		t.Fatalf("V2MetaUnlink = (%+v, %v)", ok, err)
+	}
+	if ok, err := c.V2MetaRmdir(ctx, V2MetaRmdirRequest{ParentID: "root", Name: "sub", ExpectedNodeID: "n_sub"}); err != nil || !ok.OK {
+		t.Fatalf("V2MetaRmdir = (%+v, %v)", ok, err)
+	}
+	if ok, err := c.V2MetaRenameFile(ctx, V2MetaRenameFileRequest{
+		SrcParentID: "root", SrcName: "a", DstParentID: "root", DstName: "b",
+		ExpectedSrcNodeID: "n_a", ExpectedDstNodeID: "n_b", ExpectedDstRevision: 4,
+	}); err != nil || !ok.OK {
+		t.Fatalf("V2MetaRenameFile = (%+v, %v)", ok, err)
+	}
+	if ok, err := c.V2MetaRenameDir(ctx, V2MetaRenameDirRequest{
+		SrcParentID: "root", SrcName: "d1", DstParentID: "root", DstName: "d2",
+		ExpectedSrcNodeID: "n_d1", ReplaceEmptyDest: true,
+	}); err != nil || !ok.OK {
+		t.Fatalf("V2MetaRenameDir = (%+v, %v)", ok, err)
+	}
+
+	if len(seenPaths) != 21 {
+		t.Fatalf("exercised %d distinct endpoints, want 21: %v", len(seenPaths), seenPaths)
+	}
+}
+
+func TestV2MetaErrorParsingAndClassifiers(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name           string
+		status         int
+		body           string
+		headers        map[string]string
+		wantCode       string
+		wantErrno      int
+		wantRemedy     string
+		wantSyscall    syscall.Errno
+		wantConflict   bool
+		wantNotFound   bool
+		wantLayout     bool
+		wantRev        bool
+		wantCompact    bool
+		wantUnsup      bool
+		wantPrecond    bool
+		wantExists     bool
+		wantExpired    bool
+		wantReadOnly   bool
+		wantUnauth     bool
+		wantDenied     bool
+		wantRetryAfter time.Duration
+	}{
+		{
+			name:         "not_found",
+			status:       http.StatusNotFound,
+			body:         `{"code":"NOT_FOUND","errno":2,"message":"node or upload not found"}`,
+			wantCode:     V2MetaErrCodeNotFound,
+			wantErrno:    2,
+			wantSyscall:  syscall.ENOENT,
+			wantNotFound: true,
+			wantUnsup:    true,
+		},
+		{
+			name:         "layout_conflict",
+			status:       http.StatusConflict,
+			body:         `{"code":"LAYOUT_CONFLICT","errno":22,"message":"incompatible layout","remedy":"use_compatible_write_mode"}`,
+			wantCode:     V2MetaErrCodeLayoutConflict,
+			wantErrno:    22,
+			wantRemedy:   "use_compatible_write_mode",
+			wantSyscall:  syscall.EINVAL,
+			wantConflict: true,
+			wantLayout:   true,
+		},
+		{
+			name:         "revision_conflict",
+			status:       http.StatusConflict,
+			body:         `{"code":"REVISION_CONFLICT","errno":11,"message":"revision changed"}`,
+			wantCode:     V2MetaErrCodeRevisionConflict,
+			wantErrno:    11,
+			wantSyscall:  syscall.EAGAIN,
+			wantConflict: true,
+			wantRev:      true,
+		},
+		{
+			name:         "compact_required",
+			status:       http.StatusConflict,
+			body:         `{"code":"EXTENT_COMPACT_REQUIRED","errno":11,"message":"retry after extent maintenance"}`,
+			wantCode:     V2MetaErrCodeCompactRequired,
+			wantErrno:    11,
+			wantSyscall:  syscall.EAGAIN,
+			wantConflict: true,
+			wantCompact:  true,
+		},
+		{
+			name:         "precondition_failed",
+			status:       http.StatusConflict,
+			body:         `{"code":"PRECONDITION_FAILED","errno":11,"message":"dentry precondition failed"}`,
+			wantCode:     V2MetaErrCodePreconditionFailed,
+			wantErrno:    11,
+			wantSyscall:  syscall.EAGAIN,
+			wantConflict: true,
+			wantPrecond:  true,
+		},
+		{
+			name:         "already_exists",
+			status:       http.StatusConflict,
+			body:         `{"code":"ALREADY_EXISTS","errno":17,"message":"entry already exists"}`,
+			wantCode:     V2MetaErrCodeAlreadyExists,
+			wantErrno:    17,
+			wantSyscall:  syscall.EEXIST,
+			wantConflict: true,
+			wantExists:   true,
+		},
+		{
+			name:        "upload_expired",
+			status:      http.StatusGone,
+			body:        `{"code":"UPLOAD_EXPIRED","errno":116,"message":"upload expired"}`,
+			wantCode:    V2MetaErrCodeUploadExpired,
+			wantErrno:   116,
+			wantSyscall: syscall.ESTALE,
+			wantExpired: true,
+		},
+		{
+			name:         "read_only",
+			status:       http.StatusForbidden,
+			body:         `{"code":"READ_ONLY","errno":30,"message":"tenant is read-only"}`,
+			wantCode:     V2MetaErrCodeReadOnly,
+			wantErrno:    30,
+			wantSyscall:  syscall.EROFS,
+			wantReadOnly: true,
+		},
+		{
+			name:        "access_denied",
+			status:      http.StatusForbidden,
+			body:        `{"code":"ACCESS_DENIED","errno":13,"message":"access denied"}`,
+			wantCode:    V2MetaErrCodeAccessDenied,
+			wantErrno:   13,
+			wantSyscall: syscall.EACCES,
+			wantDenied:  true,
+		},
+		{
+			name:        "unauthorized",
+			status:      http.StatusUnauthorized,
+			body:        `{"code":"UNAUTHORIZED","errno":13,"message":"missing or invalid API key"}`,
+			wantCode:    V2MetaErrCodeUnauthorized,
+			wantErrno:   13,
+			wantSyscall: syscall.EACCES,
+			wantUnauth:  true,
+		},
+		{
+			name:        "view_not_implemented",
+			status:      http.StatusNotImplemented,
+			body:        `{"code":"VIEW_NOT_IMPLEMENTED","errno":38,"message":"only main view is implemented"}`,
+			wantCode:    V2MetaErrCodeViewNotImplemented,
+			wantErrno:   38,
+			wantSyscall: syscall.ENOSYS,
+			wantUnsup:   true,
+		},
+		{
+			name:         "legacy_plain_404",
+			status:       http.StatusNotFound,
+			body:         "404 page not found\n",
+			wantSyscall:  syscall.ENOENT,
+			wantNotFound: true,
+			wantUnsup:    true,
+		},
+		{
+			name:           "service_unavailable_long_retry_after",
+			status:         http.StatusServiceUnavailable,
+			body:           `{"code":"extent_block_deleting","errno":11,"message":"extent block deleting"}`,
+			headers:        map[string]string{"Retry-After": "12", "RateLimit-Limit": "100", "RateLimit-Remaining": "0"},
+			wantCode:       V2MetaErrCodeExtentBlockDeleting,
+			wantErrno:      11,
+			wantSyscall:    syscall.EAGAIN,
+			wantRetryAfter: 12 * time.Second,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for k, v := range tc.headers {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			c := New(srv.URL, "k")
+			_, err := c.V2MetaCreate(ctx, V2MetaCreateRequest{ParentID: "root", Name: "x"})
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			var me *V2MetaError
+			if !errors.As(err, &me) {
+				t.Fatalf("error type %T, want *V2MetaError", err)
+			}
+			if me.StatusCode != tc.status || me.Code != tc.wantCode || me.Errno != tc.wantErrno || me.Remedy != tc.wantRemedy {
+				t.Fatalf("V2MetaError = %+v, want status=%d code=%q errno=%d remedy=%q", me, tc.status, tc.wantCode, tc.wantErrno, tc.wantRemedy)
+			}
+			if tc.wantRetryAfter > 0 {
+				if me.RetryAfter != tc.wantRetryAfter {
+					t.Fatalf("RetryAfter = %v, want %v", me.RetryAfter, tc.wantRetryAfter)
+				}
+				if me.RateLimit == nil || me.RateLimit.Limit == nil || *me.RateLimit.Limit != 100 {
+					t.Fatalf("RateLimit = %+v", me.RateLimit)
+				}
+			}
+			if !errors.Is(err, tc.wantSyscall) {
+				t.Errorf("errors.Is(err, %v) = false (unwrapped=%v)", tc.wantSyscall, me.Unwrap())
+			}
+			if tc.wantConflict && !errors.Is(err, ErrConflict) {
+				t.Error("errors.Is(err, ErrConflict) = false, want true")
+			}
+			if tc.wantNotFound && !errors.Is(err, fs.ErrNotExist) {
+				t.Error("errors.Is(err, fs.ErrNotExist) = false, want true")
+			}
+			if tc.wantExists && !errors.Is(err, fs.ErrExist) {
+				t.Error("errors.Is(err, fs.ErrExist) = false, want true")
+			}
+			if tc.wantDenied && !errors.Is(err, fs.ErrPermission) {
+				t.Error("errors.Is(err, fs.ErrPermission) = false, want true")
+			}
+			if IsV2MetaNotFound(err) != tc.wantNotFound {
+				t.Errorf("IsV2MetaNotFound = %v, want %v", IsV2MetaNotFound(err), tc.wantNotFound)
+			}
+			if IsV2MetaConflict(err) != tc.wantConflict {
+				t.Errorf("IsV2MetaConflict = %v, want %v", IsV2MetaConflict(err), tc.wantConflict)
+			}
+			if IsV2MetaLayoutConflict(err) != tc.wantLayout {
+				t.Errorf("IsV2MetaLayoutConflict = %v, want %v", IsV2MetaLayoutConflict(err), tc.wantLayout)
+			}
+			if IsV2MetaRevisionConflict(err) != tc.wantRev {
+				t.Errorf("IsV2MetaRevisionConflict = %v, want %v", IsV2MetaRevisionConflict(err), tc.wantRev)
+			}
+			if IsV2MetaCompactRequired(err) != tc.wantCompact {
+				t.Errorf("IsV2MetaCompactRequired = %v, want %v", IsV2MetaCompactRequired(err), tc.wantCompact)
+			}
+			if IsV2MetaUnsupported(err) != tc.wantUnsup {
+				t.Errorf("IsV2MetaUnsupported = %v, want %v", IsV2MetaUnsupported(err), tc.wantUnsup)
+			}
+			if IsV2MetaPreconditionFailed(err) != tc.wantPrecond {
+				t.Errorf("IsV2MetaPreconditionFailed = %v, want %v", IsV2MetaPreconditionFailed(err), tc.wantPrecond)
+			}
+			if IsV2MetaAlreadyExists(err) != tc.wantExists {
+				t.Errorf("IsV2MetaAlreadyExists = %v, want %v", IsV2MetaAlreadyExists(err), tc.wantExists)
+			}
+			if IsV2MetaUploadExpired(err) != tc.wantExpired {
+				t.Errorf("IsV2MetaUploadExpired = %v, want %v", IsV2MetaUploadExpired(err), tc.wantExpired)
+			}
+			if IsV2MetaReadOnly(err) != tc.wantReadOnly {
+				t.Errorf("IsV2MetaReadOnly = %v, want %v", IsV2MetaReadOnly(err), tc.wantReadOnly)
+			}
+			if IsV2MetaUnauthorized(err) != tc.wantUnauth {
+				t.Errorf("IsV2MetaUnauthorized = %v, want %v", IsV2MetaUnauthorized(err), tc.wantUnauth)
+			}
+			if IsV2MetaAccessDenied(err) != tc.wantDenied {
+				t.Errorf("IsV2MetaAccessDenied = %v, want %v", IsV2MetaAccessDenied(err), tc.wantDenied)
+			}
+		})
+	}
+}
+
+func TestV2MetaCapabilityDetection(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		wantUnsup bool
+	}{
+		{"old_server_404", http.StatusNotFound, "404 page not found", true},
+		{"working_view_501", http.StatusNotImplemented, `{"code":"VIEW_NOT_IMPLEMENTED","errno":38,"message":"main only"}`, true},
+		{"server_error_500", http.StatusInternalServerError, `{"code":"INTERNAL","errno":5,"message":"boom"}`, false},
+		{"unauthorized_401", http.StatusUnauthorized, `{"code":"UNAUTHORIZED","errno":13,"message":"bad key"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			c := New(srv.URL, "api-key")
+			_, err := c.V2MetaCapabilities(ctx, V2MetaView{Kind: V2MetaViewMain})
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if got := IsV2MetaUnsupported(err); got != tc.wantUnsup {
+				t.Fatalf("IsV2MetaUnsupported(%v) = %v, want %v", err, got, tc.wantUnsup)
+			}
+		})
+	}
+}
+
+func TestV2MetaTransient503RetryPolicy(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("idempotent_read_retries_503", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) < 3 {
+				w.Header().Set("Retry-After", "0")
+				writeTestJSON(t, w, http.StatusServiceUnavailable, V2MetaErrorResponse{
+					Code: V2MetaErrCodeSchemaConverging, Errno: 11, Message: "converging",
+				})
+				return
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaGetAttrResponse{
+				Attr: V2MetaAttr{NodeID: "n1", Kind: V2MetaKindFile, Revision: 1},
+			})
+		}))
+		defer srv.Close()
+
+		c := New(srv.URL, "k")
+		resp, err := c.V2MetaGetAttr(ctx, V2MetaGetAttrRequest{NodeID: "n1"})
+		if err != nil {
+			t.Fatalf("V2MetaGetAttr failed after retries: %v", err)
+		}
+		if resp.Attr.NodeID != "n1" || attempts.Load() != 3 {
+			t.Fatalf("resp=%+v attempts=%d, want 3", resp, attempts.Load())
+		}
+	})
+
+	t.Run("idempotent_patch_extent_commit_retries_503", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.Header().Set("Retry-After", "0")
+				writeTestJSON(t, w, http.StatusServiceUnavailable, V2MetaErrorResponse{
+					Code: V2MetaErrCodeExtentBlockDeleting, Errno: 11, Message: "deleting",
+				})
+				return
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaCommitWriteResponse{CommittedRevision: 2, FileID: "n_ext"})
+		}))
+		defer srv.Close()
+
+		c := New(srv.URL, "k")
+		resp, err := c.V2MetaCommitWrite(ctx, V2MetaCommitWriteRequest{
+			NodeID: "n_ext", Mode: V2MetaCommitPatchExtent, ExpectedRevision: 1, UploadID: "up_1",
+		})
+		if err != nil || resp.CommittedRevision != 2 || attempts.Load() != 2 {
+			t.Fatalf("resp=%+v err=%v attempts=%d, want 2", resp, err, attempts.Load())
+		}
+	})
+
+	t.Run("non_idempotent_write_does_not_retry_503", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Retry-After", "0")
+			writeTestJSON(t, w, http.StatusServiceUnavailable, V2MetaErrorResponse{
+				Code: V2MetaErrCodeSchemaConverging, Errno: 11, Message: "converging",
+			})
+		}))
+		defer srv.Close()
+
+		c := New(srv.URL, "k")
+		_, err := c.V2MetaCreate(ctx, V2MetaCreateRequest{ParentID: "root", Name: "f"})
+		if err == nil || attempts.Load() != 1 {
+			t.Fatalf("err=%v attempts=%d, want 1 attempt", err, attempts.Load())
+		}
+	})
+}
+
+func TestV2MetaPresignedHelpersNoAuthLeak(t *testing.T) {
+	ctx := context.Background()
+	payload := []byte("0123456789abcdef")
+
+	var gotPutBody []byte
+	var putHeaders http.Header
+	var getHeaders http.Header
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			t.Errorf("S3 %s leaked Authorization header: %q", r.Method, auth)
+		}
+		if actor := r.Header.Get("X-Dat9-Actor"); actor != "" {
+			t.Errorf("S3 %s leaked X-Dat9-Actor header: %q", r.Method, actor)
+		}
+		switch r.URL.Path {
+		case "/put-ok":
+			putHeaders = r.Header.Clone()
+			var err error
+			gotPutBody, err = io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatalf("read PUT body: %v", err)
+			}
+			w.WriteHeader(http.StatusOK)
+		case "/put-403":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("SignatureDoesNotMatch"))
+		case "/get-206":
+			getHeaders = r.Header.Clone()
+			if r.Header.Get("Range") != "bytes=4-9" {
+				t.Errorf("GET Range = %q, want bytes=4-9", r.Header.Get("Range"))
+			}
+			w.Header().Set("Content-Range", "bytes 4-9/16")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[4:10])
+		case "/get-200":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		case "/get-403":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("Request has expired"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer s3Srv.Close()
+
+	c := New("https://api.drive9.invalid", "super-secret-bearer-token")
+	c.SetActor("fuse-actor-secret")
+
+	// PUT with ONLY server-returned headers; forbidden auth headers in map must be stripped.
+	err := c.V2MetaPutPresignedBlock(ctx, s3Srv.URL+"/put-ok?X-Amz-Signature=secret", map[string]string{
+		"x-amz-checksum-sha256": "deadbeef==",
+		"Authorization":         "Bearer should-not-be-sent",
+		"X-Dat9-Actor":          "should-not-be-sent",
+		"Content-Length":        "999999",
+	}, payload)
+	if err != nil {
+		t.Fatalf("V2MetaPutPresignedBlock: %v", err)
+	}
+	if string(gotPutBody) != string(payload) {
+		t.Fatalf("PUT body = %q, want %q", gotPutBody, payload)
+	}
+	if putHeaders.Get("x-amz-checksum-sha256") != "deadbeef==" {
+		t.Fatalf("PUT missing signed checksum header: %v", putHeaders)
+	}
+
+	// PUT with empty headers must NOT inject unsigned x-amz-checksum-sha256.
+	putHeaders = nil
+	if err := c.V2MetaPutPresignedBlock(ctx, s3Srv.URL+"/put-ok?sig=2", nil, []byte("abc")); err != nil {
+		t.Fatalf("V2MetaPutPresignedBlock empty headers: %v", err)
+	}
+	if putHeaders.Get("x-amz-checksum-sha256") != "" {
+		t.Fatalf("PUT injected unexpected unsigned checksum header: %v", putHeaders)
+	}
+
+	// PUT 403 -> IsPresignExpired.
+	err = c.V2MetaPutPresignedBlock(ctx, s3Srv.URL+"/put-403?sig=expired", nil, payload)
+	if !IsPresignExpired(err) {
+		t.Fatalf("PUT 403 IsPresignExpired = false, err=%v", err)
+	}
+
+	// GET 206 Partial Content.
+	got, err := c.V2MetaFetchPresignedRange(ctx, s3Srv.URL+"/get-206?X-Amz-Signature=secret", map[string]string{
+		"x-custom-signed": "v1",
+		"Authorization":   "Bearer should-not-be-sent",
+		"Range":           "bytes=0-1",
+	}, 4, 6)
+	if err != nil {
+		t.Fatalf("V2MetaFetchPresignedRange 206: %v", err)
+	}
+	if string(got) != "456789" {
+		t.Fatalf("GET 206 body = %q, want 456789", got)
+	}
+	if getHeaders.Get("x-custom-signed") != "v1" {
+		t.Fatalf("GET missing returned header: %v", getHeaders)
+	}
+
+	// GET 200 OK full object sliced cleanly.
+	got, err = c.V2MetaFetchPresignedRange(ctx, s3Srv.URL+"/get-200?sig=ok", nil, 10, 4)
+	if err != nil || string(got) != "abcd" {
+		t.Fatalf("V2MetaFetchPresignedRange 200 = (%q, %v), want abcd", got, err)
+	}
+
+	// GET length == 0 short-circuits without HTTP call.
+	got, err = c.V2MetaFetchPresignedRange(ctx, s3Srv.URL+"/does-not-exist", nil, 0, 0)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("V2MetaFetchPresignedRange len=0 = (%q, %v)", got, err)
+	}
+
+	// GET 403 -> IsPresignExpired.
+	_, err = c.V2MetaFetchPresignedRange(ctx, s3Srv.URL+"/get-403?sig=expired", nil, 0, 4)
+	if !IsPresignExpired(err) {
+		t.Fatalf("GET 403 IsPresignExpired = false, err=%v", err)
+	}
+
+	// Transport error must redact presigned query string.
+	s3Srv.Close()
+	_, err = c.V2MetaFetchPresignedRange(ctx, s3Srv.URL+"/get-206?X-Amz-Signature=TOPSECRET", nil, 0, 4)
+	if err == nil || strings.Contains(err.Error(), "TOPSECRET") {
+		t.Fatalf("expected redacted transport error, got %v", err)
+	}
+}
+
+func TestV2MetaOmitZeroRequestEncoding(t *testing.T) {
+	ctx := context.Background()
+	var rawBodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		rawBodies = append(rawBodies, string(b))
+		writeTestJSON(t, w, http.StatusOK, V2MetaAttrResponse{Attr: V2MetaAttr{NodeID: "n1"}})
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "")
+	mode := uint32(0o644)
+	if _, err := c.V2MetaSetAttr(ctx, V2MetaSetAttrRequest{NodeID: "n1", Mode: &mode}); err != nil {
+		t.Fatalf("V2MetaSetAttr nil tags: %v", err)
+	}
+	if _, err := c.V2MetaSetAttr(ctx, V2MetaSetAttrRequest{NodeID: "n1", Tags: map[string]string{}}); err != nil {
+		t.Fatalf("V2MetaSetAttr empty tags: %v", err)
+	}
+	if len(rawBodies) != 2 {
+		t.Fatalf("got %d bodies, want 2", len(rawBodies))
+	}
+	if strings.Contains(rawBodies[0], `"view"`) || strings.Contains(rawBodies[0], `"tags"`) {
+		t.Fatalf("zero View and nil Tags should be omitted, got %s", rawBodies[0])
+	}
+	if !strings.Contains(rawBodies[1], `"tags":{}`) {
+		t.Fatalf("non-nil empty Tags should serialize as {}, got %s", rawBodies[1])
+	}
+}

@@ -35,6 +35,7 @@ type mountRuntime struct {
 	binding    mountstate.SwitchBinding
 	layerLease *layerMountBinding
 	fs         *FS
+	rfs        runtimeFS
 	readCache  *cache.Cache
 	writeback  *writeback.Writeback
 	extent     *extent.Handler
@@ -42,6 +43,42 @@ type mountRuntime struct {
 	syncMode   string
 	policy     writeback.Policy
 	stopped    bool
+}
+
+func (r *mountRuntime) runtimeFS() runtimeFS {
+	if r == nil {
+		return nil
+	}
+	if !isNilRuntimeFS(r.rfs) {
+		return r.rfs
+	}
+	if r.fs != nil {
+		return r.fs
+	}
+	return nil
+}
+
+func (r *mountRuntime) queueStats() *perf.QueueStats {
+	rfs := r.runtimeFS()
+	if rfs == nil {
+		return nil
+	}
+	stats := rfs.QueueStats()
+	if stats == nil {
+		stats = &perf.QueueStats{
+			OpenFileHandles:      rfs.HandleCount(),
+			OpenDirectoryHandles: rfs.DirCount(),
+		}
+	}
+	if r.writeback != nil {
+		if q := r.writeback.Queue(); q != nil {
+			stats.CommitPending = q.Pending()
+			_, stats.CommitPendingBytes = q.PendingStats()
+		}
+		stats.UploaderQueued, stats.UploaderInFlight = r.writeback.UploaderSnapshot()
+		stats.DirtyInodes = r.writeback.DirtyHandleCount()
+	}
+	return stats
 }
 
 func (r *mountRuntime) closeStaging() {
@@ -61,14 +98,10 @@ func (r *mountRuntime) stop(ctx context.Context) error {
 	if r.stopped {
 		return nil
 	}
-	if r.fs != nil {
-		if err := r.fs.chain.Stop(ctx); err != nil {
+	if rfs := r.runtimeFS(); rfs != nil {
+		if err := rfs.Stop(ctx); err != nil {
 			return err
 		}
-		if err := r.fs.notifications.wait(ctx); err != nil {
-			return err
-		}
-		r.fs.inodes.ReleaseMemoryBudget()
 	}
 	r.closeStaging()
 	r.stopped = true
@@ -135,6 +168,14 @@ func buildViewRuntime(
 	}
 	localCfg := cfg
 	localCfg.RemoteRoot = remoteRoot
+	viewLocalRoot, err := mountstate.ViewLocalRoot(localCfg.LocalRoot, binding)
+	if err != nil {
+		return nil, err
+	}
+	if caps, ok := shouldUseV2MainRuntime(context.Background(), localCfg, cl, remoteRoot, viewLocalRoot, binding); ok {
+		return buildV2MainRuntime(localCfg, cl, remoteRoot, actorID, binding, caps, memoryBudget, sharedCounters)
+	}
+
 	applyExtentCapabilityGate(&localCfg, cl, wantExt)
 	built := map[string]fs.Handler{}
 
@@ -150,10 +191,6 @@ func buildViewRuntime(
 		if err != nil {
 			return nil, err
 		}
-	}
-	viewLocalRoot, err := mountstate.ViewLocalRoot(localCfg.LocalRoot, binding)
-	if err != nil {
-		return nil, err
 	}
 
 	var coreExt *core.Core
@@ -594,6 +631,7 @@ func buildViewRuntime(
 		binding:    binding,
 		layerLease: layerLease,
 		fs:         f,
+		rfs:        f,
 		readCache:  readCache,
 		writeback:  wb,
 		extent:     extentPlane,

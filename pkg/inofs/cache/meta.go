@@ -1,0 +1,556 @@
+package cache
+
+import (
+	"container/list"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/mem9-ai/drive9/pkg/inofs"
+)
+
+/* Bounded Inode-Keyed Metadata Cache */
+
+type dentryKey struct {
+	parent uint64
+	name   string
+}
+
+type attrEntry struct {
+	ino       uint64
+	attr      inofs.Attr
+	expiresAt time.Time
+}
+
+type dentryEntry struct {
+	key       dentryKey
+	positive  bool
+	childIno  uint64
+	dirGen    uint64
+	expiresAt time.Time
+}
+
+type dirEntryCache struct {
+	dirIno    uint64
+	dirGen    uint64
+	entries   map[string]inofs.DirEntry
+	expiresAt time.Time
+}
+
+type metaCache struct {
+	cfg Config
+
+	mu      sync.Mutex
+	nextGen uint64
+	dirGens map[uint64]uint64
+
+	attrMap  map[uint64]*list.Element
+	attrLRU  *list.List
+	dentMap  map[dentryKey]*list.Element
+	dentLRU  *list.List
+	dirMap   map[uint64]*list.Element
+	dirLRU   *list.List
+	resetGen uint64
+}
+
+func newMetaCache(cfg Config) *metaCache {
+	return &metaCache{
+		cfg:      cfg,
+		nextGen:  1,
+		dirGens:  make(map[uint64]uint64),
+		attrMap:  make(map[uint64]*list.Element),
+		attrLRU:  list.New(),
+		dentMap:  make(map[dentryKey]*list.Element),
+		dentLRU:  list.New(),
+		dirMap:   make(map[uint64]*list.Element),
+		dirLRU:   list.New(),
+		resetGen: 1,
+	}
+}
+
+func (m *metaCache) attrEnabled() bool {
+	return m.cfg.AttrTTL > 0 && m.cfg.MaxAttrEntries > 0
+}
+
+func (m *metaCache) posEntryEnabled() bool {
+	return m.cfg.EntryTTL > 0 && m.cfg.MaxEntryEntries > 0
+}
+
+func (m *metaCache) negEntryEnabled(name string) bool {
+	if m.cfg.NegativeTTL <= 0 || m.cfg.MaxEntryEntries <= 0 {
+		return false
+	}
+	if !m.cfg.Exclusive && isLockFileName(name) {
+		return false
+	}
+	return true
+}
+
+func (m *metaCache) dirEnabled() bool {
+	return m.cfg.EntryTTL > 0 && m.cfg.MaxDirEntries > 0
+}
+
+func (m *metaCache) getAttr(ino uint64, now time.Time) (inofs.Attr, bool) {
+	if !m.attrEnabled() {
+		return inofs.Attr{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	elem, ok := m.attrMap[ino]
+	if !ok {
+		return inofs.Attr{}, false
+	}
+	item := elem.Value.(*attrEntry)
+	if now.After(item.expiresAt) {
+		m.attrLRU.Remove(elem)
+		delete(m.attrMap, ino)
+		return inofs.Attr{}, false
+	}
+	m.attrLRU.MoveToFront(elem)
+	return item.attr, true
+}
+
+// putAttrIfNewer caches attr unless a strictly newer revision is already
+// cached. Returns true if a cached revision advanced so callers invalidate
+// stale data blocks for that inode.
+func (m *metaCache) putAttrIfNewer(attr inofs.Attr, now time.Time) bool {
+	if !m.attrEnabled() {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	revAdvanced := false
+	if elem, ok := m.attrMap[attr.Ino]; ok {
+		item := elem.Value.(*attrEntry)
+		if attr.Revision > 0 && item.attr.Revision > attr.Revision {
+			return false
+		}
+		if item.attr.Revision > 0 && attr.Revision > item.attr.Revision {
+			revAdvanced = true
+		}
+		item.attr = attr
+		item.expiresAt = now.Add(m.cfg.AttrTTL)
+		m.attrLRU.MoveToFront(elem)
+		return revAdvanced
+	}
+
+	item := &attrEntry{
+		ino:       attr.Ino,
+		attr:      attr,
+		expiresAt: now.Add(m.cfg.AttrTTL),
+	}
+	elem := m.attrLRU.PushFront(item)
+	m.attrMap[attr.Ino] = elem
+	for m.attrLRU.Len() > m.cfg.MaxAttrEntries {
+		back := m.attrLRU.Back()
+		if back == nil {
+			break
+		}
+		ev := back.Value.(*attrEntry)
+		delete(m.attrMap, ev.ino)
+		m.attrLRU.Remove(back)
+	}
+	return false
+}
+
+func (m *metaCache) invalidateAttr(ino uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if elem, ok := m.attrMap[ino]; ok {
+		m.attrLRU.Remove(elem)
+		delete(m.attrMap, ino)
+	}
+}
+
+func (m *metaCache) touchParentAttr(parentIno uint64, nlinkDelta int, now time.Time) {
+	if !m.attrEnabled() {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	elem, ok := m.attrMap[parentIno]
+	if !ok {
+		return
+	}
+	item := elem.Value.(*attrEntry)
+	if now.After(item.expiresAt) {
+		m.attrLRU.Remove(elem)
+		delete(m.attrMap, parentIno)
+		return
+	}
+	item.attr.Mtime = now
+	item.attr.Ctime = now
+	if nlinkDelta > 0 {
+		item.attr.Nlink += uint32(nlinkDelta)
+	} else if nlinkDelta < 0 {
+		dec := uint32(-nlinkDelta)
+		if item.attr.Nlink > dec {
+			item.attr.Nlink -= dec
+		}
+	}
+	item.expiresAt = now.Add(m.cfg.AttrTTL)
+	m.attrLRU.MoveToFront(elem)
+}
+
+type lookupResult uint8
+
+const (
+	lookupMiss lookupResult = iota
+	lookupHitPositive
+	lookupHitNegative
+)
+
+func (m *metaCache) getDentry(parent uint64, name string, now time.Time) (uint64, lookupResult) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	curGen := m.dirGens[parent]
+	key := dentryKey{parent: parent, name: name}
+	if elem, ok := m.dentMap[key]; ok {
+		item := elem.Value.(*dentryEntry)
+		if item.dirGen != curGen || now.After(item.expiresAt) {
+			m.dentLRU.Remove(elem)
+			delete(m.dentMap, key)
+		} else {
+			m.dentLRU.MoveToFront(elem)
+			if item.positive {
+				return item.childIno, lookupHitPositive
+			}
+			return 0, lookupHitNegative
+		}
+	}
+
+	// Consult complete cached directory snapshot if fresh and valid.
+	if elem, ok := m.dirMap[parent]; ok {
+		dir := elem.Value.(*dirEntryCache)
+		if dir.dirGen != curGen || now.After(dir.expiresAt) {
+			m.dirLRU.Remove(elem)
+			delete(m.dirMap, parent)
+		} else if name != "." && name != ".." {
+			m.dirLRU.MoveToFront(elem)
+			if child, exists := dir.entries[name]; exists {
+				if m.posEntryEnabled() {
+					return child.Ino, lookupHitPositive
+				}
+			} else if m.negEntryEnabled(name) {
+				return 0, lookupHitNegative
+			}
+		}
+	}
+
+	return 0, lookupMiss
+}
+
+func (m *metaCache) peekChild(parent uint64, name string, now time.Time) (uint64, inofs.NodeKind, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	curGen := m.dirGens[parent]
+	if elem, ok := m.dirMap[parent]; ok {
+		dir := elem.Value.(*dirEntryCache)
+		if dir.dirGen == curGen && !now.After(dir.expiresAt) {
+			if child, exists := dir.entries[name]; exists {
+				return child.Ino, child.Kind, true
+			}
+		}
+	}
+	key := dentryKey{parent: parent, name: name}
+	if elem, ok := m.dentMap[key]; ok {
+		item := elem.Value.(*dentryEntry)
+		if item.positive && item.dirGen == curGen && !now.After(item.expiresAt) {
+			var kind inofs.NodeKind
+			if ae, ok := m.attrMap[item.childIno]; ok {
+				kind = ae.Value.(*attrEntry).attr.Kind
+			}
+			return item.childIno, kind, true
+		}
+	}
+	return 0, "", false
+}
+
+func (m *metaCache) putDentryPositive(parent uint64, name string, childIno uint64, now time.Time) {
+	if !m.posEntryEnabled() || name == "." || name == ".." {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.putDentryLocked(parent, name, true, childIno, now.Add(m.cfg.EntryTTL))
+}
+
+func (m *metaCache) putDentryNegative(parent uint64, name string, now time.Time) {
+	if !m.negEntryEnabled(name) || name == "." || name == ".." {
+		m.invalidateDentry(parent, name)
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.putDentryLocked(parent, name, false, 0, now.Add(m.cfg.NegativeTTL))
+}
+
+func (m *metaCache) putDentryLocked(parent uint64, name string, positive bool, childIno uint64, expiresAt time.Time) {
+	key := dentryKey{parent: parent, name: name}
+	dirGen := m.dirGens[parent]
+	if elem, ok := m.dentMap[key]; ok {
+		item := elem.Value.(*dentryEntry)
+		item.positive = positive
+		item.childIno = childIno
+		item.dirGen = dirGen
+		item.expiresAt = expiresAt
+		m.dentLRU.MoveToFront(elem)
+		return
+	}
+	item := &dentryEntry{
+		key:       key,
+		positive:  positive,
+		childIno:  childIno,
+		dirGen:    dirGen,
+		expiresAt: expiresAt,
+	}
+	elem := m.dentLRU.PushFront(item)
+	m.dentMap[key] = elem
+	for m.dentLRU.Len() > m.cfg.MaxEntryEntries {
+		back := m.dentLRU.Back()
+		if back == nil {
+			break
+		}
+		ev := back.Value.(*dentryEntry)
+		delete(m.dentMap, ev.key)
+		m.dentLRU.Remove(back)
+	}
+}
+
+func (m *metaCache) invalidateDentry(parent uint64, name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := dentryKey{parent: parent, name: name}
+	if elem, ok := m.dentMap[key]; ok {
+		m.dentLRU.Remove(elem)
+		delete(m.dentMap, key)
+	}
+}
+
+func (m *metaCache) getDir(dirIno uint64, now time.Time) ([]inofs.DirEntry, bool) {
+	if !m.dirEnabled() {
+		return nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	elem, ok := m.dirMap[dirIno]
+	if !ok {
+		return nil, false
+	}
+	dir := elem.Value.(*dirEntryCache)
+	if dir.dirGen != m.dirGens[dirIno] || now.After(dir.expiresAt) {
+		m.dirLRU.Remove(elem)
+		delete(m.dirMap, dirIno)
+		return nil, false
+	}
+	m.dirLRU.MoveToFront(elem)
+
+	out := make([]inofs.DirEntry, 0, len(dir.entries))
+	for _, entry := range dir.entries {
+		cp := entry
+		if ae, ok := m.attrMap[entry.Ino]; ok {
+			item := ae.Value.(*attrEntry)
+			if !now.After(item.expiresAt) {
+				attrCopy := item.attr
+				cp.Attr = &attrCopy
+			}
+		} else if entry.Attr != nil {
+			attrCopy := *entry.Attr
+			cp.Attr = &attrCopy
+		}
+		out = append(out, cp)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, true
+}
+
+func (m *metaCache) putDir(dirIno uint64, entries []inofs.DirEntry, now time.Time) []uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var revAdvancedInos []uint64
+	ttl := m.cfg.EntryTTL
+	if m.cfg.NegativeTTL > 0 && m.cfg.NegativeTTL < ttl {
+		ttl = m.cfg.NegativeTTL
+	}
+
+	// Warm child attributes and positive dentries from listing.
+	for _, entry := range entries {
+		if entry.Name == "." || entry.Name == ".." {
+			continue
+		}
+		if entry.Attr != nil && m.attrEnabled() {
+			if elem, ok := m.attrMap[entry.Ino]; ok {
+				item := elem.Value.(*attrEntry)
+				if entry.Attr.Revision == 0 || item.attr.Revision <= entry.Attr.Revision {
+					if item.attr.Revision > 0 && entry.Attr.Revision > item.attr.Revision {
+						revAdvancedInos = append(revAdvancedInos, entry.Ino)
+					}
+					item.attr = *entry.Attr
+					item.expiresAt = now.Add(m.cfg.AttrTTL)
+					m.attrLRU.MoveToFront(elem)
+				}
+			} else {
+				ae := &attrEntry{ino: entry.Ino, attr: *entry.Attr, expiresAt: now.Add(m.cfg.AttrTTL)}
+				m.attrMap[entry.Ino] = m.attrLRU.PushFront(ae)
+			}
+		}
+		if m.posEntryEnabled() {
+			m.putDentryLocked(dirIno, entry.Name, true, entry.Ino, now.Add(m.cfg.EntryTTL))
+		}
+	}
+	for m.attrLRU.Len() > m.cfg.MaxAttrEntries {
+		back := m.attrLRU.Back()
+		if back == nil {
+			break
+		}
+		ev := back.Value.(*attrEntry)
+		delete(m.attrMap, ev.ino)
+		m.attrLRU.Remove(back)
+	}
+
+	if !m.dirEnabled() || len(entries) > defaultMaxDirChildren {
+		return revAdvancedInos
+	}
+
+	children := make(map[string]inofs.DirEntry, len(entries))
+	for _, entry := range entries {
+		if entry.Name == "." || entry.Name == ".." {
+			continue
+		}
+		cp := entry
+		if entry.Attr != nil {
+			attrCopy := *entry.Attr
+			cp.Attr = &attrCopy
+		}
+		children[entry.Name] = cp
+	}
+	dirGen := m.dirGens[dirIno]
+	if elem, ok := m.dirMap[dirIno]; ok {
+		dir := elem.Value.(*dirEntryCache)
+		dir.dirGen = dirGen
+		dir.entries = children
+		dir.expiresAt = now.Add(ttl)
+		m.dirLRU.MoveToFront(elem)
+		return revAdvancedInos
+	}
+
+	dir := &dirEntryCache{
+		dirIno:    dirIno,
+		dirGen:    dirGen,
+		entries:   children,
+		expiresAt: now.Add(ttl),
+	}
+	m.dirMap[dirIno] = m.dirLRU.PushFront(dir)
+	for m.dirLRU.Len() > m.cfg.MaxDirEntries {
+		back := m.dirLRU.Back()
+		if back == nil {
+			break
+		}
+		ev := back.Value.(*dirEntryCache)
+		delete(m.dirMap, ev.dirIno)
+		m.dirLRU.Remove(back)
+	}
+	return revAdvancedInos
+}
+
+func (m *metaCache) dirAddChild(parentIno uint64, name string, attr inofs.Attr, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	elem, ok := m.dirMap[parentIno]
+	if !ok {
+		return
+	}
+	dir := elem.Value.(*dirEntryCache)
+	if dir.dirGen != m.dirGens[parentIno] || now.After(dir.expiresAt) {
+		m.dirLRU.Remove(elem)
+		delete(m.dirMap, parentIno)
+		return
+	}
+	if _, exists := dir.entries[name]; !exists && len(dir.entries) >= defaultMaxDirChildren {
+		m.dirLRU.Remove(elem)
+		delete(m.dirMap, parentIno)
+		return
+	}
+	attrCopy := attr
+	dir.entries[name] = inofs.DirEntry{
+		Ino:  attr.Ino,
+		Name: name,
+		Kind: attr.Kind,
+		Attr: &attrCopy,
+	}
+}
+
+func (m *metaCache) dirRemoveChild(parentIno uint64, name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	elem, ok := m.dirMap[parentIno]
+	if !ok {
+		return
+	}
+	dir := elem.Value.(*dirEntryCache)
+	delete(dir.entries, name)
+}
+
+func (m *metaCache) markDirEmpty(dirIno uint64, now time.Time) {
+	if !m.dirEnabled() {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	ttl := m.cfg.EntryTTL
+	if m.cfg.NegativeTTL > 0 && m.cfg.NegativeTTL < ttl {
+		ttl = m.cfg.NegativeTTL
+	}
+	dir := &dirEntryCache{
+		dirIno:    dirIno,
+		dirGen:    m.dirGens[dirIno],
+		entries:   make(map[string]inofs.DirEntry),
+		expiresAt: now.Add(ttl),
+	}
+	if elem, ok := m.dirMap[dirIno]; ok {
+		m.dirLRU.Remove(elem)
+	}
+	m.dirMap[dirIno] = m.dirLRU.PushFront(dir)
+}
+
+func (m *metaCache) invalidateDir(dirIno uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextGen++
+	m.dirGens[dirIno] = m.nextGen
+	if elem, ok := m.dirMap[dirIno]; ok {
+		m.dirLRU.Remove(elem)
+		delete(m.dirMap, dirIno)
+	}
+}
+
+func (m *metaCache) invalidateDirListingOnly(dirIno uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if elem, ok := m.dirMap[dirIno]; ok {
+		m.dirLRU.Remove(elem)
+		delete(m.dirMap, dirIno)
+	}
+}
+
+func (m *metaCache) resetAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.resetGen++
+	m.nextGen++
+	m.dirGens = make(map[uint64]uint64)
+	m.attrMap = make(map[uint64]*list.Element)
+	m.attrLRU.Init()
+	m.dentMap = make(map[dentryKey]*list.Element)
+	m.dentLRU.Init()
+	m.dirMap = make(map[uint64]*list.Element)
+	m.dirLRU.Init()
+}

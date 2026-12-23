@@ -306,8 +306,9 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 	}
 	fmt.Fprintf(os.Stderr, "drive9: sync mode: %s\n", rt.syncMode)
 
-	adapter := &viewRequestFS{inner: rt.fs}
-	adapter.selected.Store(&viewRequestTarget{fs: rt.fs, generation: 1})
+	rfs := rt.runtimeFS()
+	adapter := &viewRequestFS{inner: rfs}
+	adapter.selected.Store(&viewRequestTarget{fs: rfs, generation: 1})
 	mv := &mountView{
 		sharedExtent: sharedExtent,
 		memoryBudget: memoryBudget,
@@ -344,9 +345,7 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 		if berr != nil {
 			return nil, berr
 		}
-		next.fs.mu.Lock()
-		next.fs.server = srv
-		next.fs.mu.Unlock()
+		next.runtimeFS().SetServer(srv)
 		return next, nil
 	}
 	mv.switcher = sw
@@ -378,9 +377,9 @@ func (v *mountView) drainShutdownResponse(ctx context.Context) mountcontrol.Drai
 	defer v.switcher.mu.Unlock()
 
 	mntPt := ""
-	if v.switcher.current != nil && v.switcher.current.fs != nil {
-		mntPt = v.switcher.current.fs.mountPt
-		v.switcher.current.fs.shutdownRequested.Store(true)
+	if rfs := v.switcher.current.runtimeFS(); rfs != nil {
+		mntPt = rfs.MountPoint()
+		rfs.MarkShutdownRequested()
 	}
 	if v.switcher.journal.Uncertain() {
 		resp := mountcontrol.NewDrainResponse(mntPt, time.Now().UTC())
@@ -420,7 +419,9 @@ func (v *mountView) drainShutdownResponse(ctx context.Context) mountcontrol.Drai
 	if perr != nil && !errors.Is(perr, errViewAdmissionPaused) {
 		resp := mountcontrol.NewDrainResponse(mntPt, time.Now().UTC())
 		resp.Fail(classifyDrainErr(perr), mntPt, perr)
-		v.switcher.current.fs.snapshotDrainPending(&resp)
+		if rfs := v.switcher.current.runtimeFS(); rfs != nil {
+			rfs.SnapshotDrainPending(&resp)
+		}
 		resp.Finish(time.Now().UTC())
 		return resp
 	}
@@ -428,12 +429,14 @@ func (v *mountView) drainShutdownResponse(ctx context.Context) mountcontrol.Drai
 		if werr := pause.wait(ctx); werr != nil {
 			resp := mountcontrol.NewDrainResponse(mntPt, time.Now().UTC())
 			resp.Fail(classifyDrainErr(werr), mntPt, werr)
-			v.switcher.current.fs.snapshotDrainPending(&resp)
+			if rfs := v.switcher.current.runtimeFS(); rfs != nil {
+				rfs.SnapshotDrainPending(&resp)
+			}
 			resp.Finish(time.Now().UTC())
 			return resp
 		}
 	}
-	resp := v.switcher.current.fs.Drain(ctx)
+	resp := v.switcher.current.runtimeFS().Drain(ctx)
 	if v.switcher.current != nil && v.switcher.current.layerLease != nil {
 		v.switcher.current.layerLease.StopRenew()
 	}

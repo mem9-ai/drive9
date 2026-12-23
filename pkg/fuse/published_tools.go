@@ -206,6 +206,9 @@ func (m *InodeToPath) toolWriteAliases(root string) []string {
 
 func (r *mountRuntime) hasToolMountWrites(path string) bool {
 	f := r.fs
+	if f == nil {
+		return false
+	}
 	aliases := f.inodes.toolWriteAliases(path)
 	if r.extent.HasPendingUnder(path, aliases...) || r.writeback != nil && r.writeback.HasPendingUnder(path, aliases...) {
 		return true

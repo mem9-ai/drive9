@@ -1,0 +1,462 @@
+package inofs
+
+import (
+	"context"
+	"os"
+)
+
+/* Core Filesystem and File Interfaces */
+
+// File represents an open handle to an inode.
+// ReadAt returns (0, nil) at or beyond EOF.
+type File interface {
+	Ino() uint64
+	ReadAt(ctx context.Context, off int64, dst []byte) (int, error)
+	WriteAt(ctx context.Context, off int64, data []byte) (int, error)
+	Flush(ctx context.Context) error
+	Fsync(ctx context.Context, dataSync bool) error
+	Release(ctx context.Context) error
+}
+
+// Filesystem is the core inode-keyed POSIX filesystem interface.
+// ReadAt returns (0, nil) at or beyond EOF.
+type Filesystem interface {
+	Lookup(ctx context.Context, parent uint64, name string) (Attr, error)
+	GetAttr(ctx context.Context, ino uint64) (Attr, error)
+	SetAttr(ctx context.Context, ino uint64, req SetAttrRequest) (Attr, error)
+	ReadDir(ctx context.Context, ino uint64) ([]DirEntry, error)
+	ReadLink(ctx context.Context, ino uint64) (string, error)
+	Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (Attr, File, error)
+	Open(ctx context.Context, ino uint64, flags uint32) (File, error)
+	Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (Attr, error)
+	Symlink(ctx context.Context, parent uint64, name, target string) (Attr, error)
+	Link(ctx context.Context, ino, newParent uint64, newName string) (Attr, error)
+	Unlink(ctx context.Context, parent uint64, name string) error
+	Rmdir(ctx context.Context, parent uint64, name string) error
+	Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error
+	ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error)
+	WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error)
+	Fsync(ctx context.Context, ino uint64, dataSync bool) error
+	FsyncDir(ctx context.Context, ino uint64) error
+	Flush(ctx context.Context, ino uint64) error
+	StatFS(ctx context.Context) (StatFS, error)
+	Start(ctx context.Context) error
+	Drain(ctx context.Context) error
+	Stop(ctx context.Context) error
+}
+
+/* Optional Capability Interfaces */
+
+// XattrFS provides extended attribute operations on inodes.
+type XattrFS interface {
+	GetXattr(ctx context.Context, ino uint64, name string) ([]byte, error)
+	SetXattr(ctx context.Context, ino uint64, name string, value []byte, flags uint32) error
+	ListXattr(ctx context.Context, ino uint64) ([]string, error)
+	RemoveXattr(ctx context.Context, ino uint64, name string) error
+}
+
+// SpecialFS supports creating special nodes (FIFOs, sockets, devices).
+type SpecialFS interface {
+	Mknod(ctx context.Context, parent uint64, name string, mode uint32, rdev uint32) (Attr, error)
+}
+
+// LockFS provides advisory POSIX byte-range locks.
+type LockFS interface {
+	GetLk(ctx context.Context, ino uint64, lk FileLock) (FileLock, bool, error)
+	SetLk(ctx context.Context, ino uint64, lk FileLock, blocking bool) error
+}
+
+// FallocateFS supports space preallocation and hole punching.
+type FallocateFS interface {
+	Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error
+}
+
+// BatchCreator creates multiple nodes in a single RPC.
+type BatchCreator interface {
+	BatchCreate(ctx context.Context, items []BatchCreateItem) ([]BatchCreateResult, error)
+}
+
+// BatchWriter commits multiple coalesced dirty byte segments to one inode in a single call.
+type BatchWriter interface {
+	WriteSegments(ctx context.Context, ino uint64, segments []WriteSegment, expectedSize *int64) (Attr, error)
+}
+
+// BatchReader reads complete small-file payloads for multiple inodes in a single call.
+type BatchReader interface {
+	BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, error)
+}
+
+// QueueMetrics reports async writeback / flush queue telemetry.
+type QueueMetrics interface {
+	QueueStats() Stats
+}
+
+// Unwrapper allows walking a composed Filesystem chain to locate optional interfaces.
+type Unwrapper interface {
+	Unwrap() Filesystem
+}
+
+// As walks a Filesystem chain via Unwrapper and returns the first layer
+// implementing T.
+func As[T any](fs Filesystem) (T, bool) {
+	var zero T
+	for cur := fs; cur != nil; {
+		if target, ok := cur.(T); ok {
+			return target, true
+		}
+		u, ok := cur.(Unwrapper)
+		if !ok {
+			break
+		}
+		cur = u.Unwrap()
+	}
+	return zero, false
+}
+
+/* BaseFS Composable Passthrough */
+
+// BaseFS embeds an Inner Filesystem and forwards every Filesystem method to it.
+// Middleware layers embed BaseFS and override only the operations they intercept.
+type BaseFS struct {
+	Inner Filesystem
+}
+
+// Unwrap returns the wrapped inner Filesystem.
+func (b *BaseFS) Unwrap() Filesystem {
+	if b == nil {
+		return nil
+	}
+	return b.Inner
+}
+
+func (b *BaseFS) Lookup(ctx context.Context, parent uint64, name string) (Attr, error) {
+	if b.Inner == nil {
+		return Attr{}, ErrNoSys
+	}
+	return b.Inner.Lookup(ctx, parent, name)
+}
+
+func (b *BaseFS) GetAttr(ctx context.Context, ino uint64) (Attr, error) {
+	if b.Inner == nil {
+		return Attr{}, ErrNoSys
+	}
+	return b.Inner.GetAttr(ctx, ino)
+}
+
+func (b *BaseFS) SetAttr(ctx context.Context, ino uint64, req SetAttrRequest) (Attr, error) {
+	if b.Inner == nil {
+		return Attr{}, ErrNoSys
+	}
+	return b.Inner.SetAttr(ctx, ino, req)
+}
+
+func (b *BaseFS) ReadDir(ctx context.Context, ino uint64) ([]DirEntry, error) {
+	if b.Inner == nil {
+		return nil, ErrNoSys
+	}
+	return b.Inner.ReadDir(ctx, ino)
+}
+
+func (b *BaseFS) ReadLink(ctx context.Context, ino uint64) (string, error) {
+	if b.Inner == nil {
+		return "", ErrNoSys
+	}
+	return b.Inner.ReadLink(ctx, ino)
+}
+
+func (b *BaseFS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (Attr, File, error) {
+	if b.Inner == nil {
+		return Attr{}, nil, ErrNoSys
+	}
+	return b.Inner.Create(ctx, parent, name, mode, flags)
+}
+
+func (b *BaseFS) Open(ctx context.Context, ino uint64, flags uint32) (File, error) {
+	if b.Inner == nil {
+		return nil, ErrNoSys
+	}
+	return b.Inner.Open(ctx, ino, flags)
+}
+
+func (b *BaseFS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (Attr, error) {
+	if b.Inner == nil {
+		return Attr{}, ErrNoSys
+	}
+	return b.Inner.Mkdir(ctx, parent, name, mode)
+}
+
+func (b *BaseFS) Symlink(ctx context.Context, parent uint64, name, target string) (Attr, error) {
+	if b.Inner == nil {
+		return Attr{}, ErrNoSys
+	}
+	return b.Inner.Symlink(ctx, parent, name, target)
+}
+
+func (b *BaseFS) Link(ctx context.Context, ino, newParent uint64, newName string) (Attr, error) {
+	if b.Inner == nil {
+		return Attr{}, ErrNoSys
+	}
+	return b.Inner.Link(ctx, ino, newParent, newName)
+}
+
+func (b *BaseFS) Unlink(ctx context.Context, parent uint64, name string) error {
+	if b.Inner == nil {
+		return ErrNoSys
+	}
+	return b.Inner.Unlink(ctx, parent, name)
+}
+
+func (b *BaseFS) Rmdir(ctx context.Context, parent uint64, name string) error {
+	if b.Inner == nil {
+		return ErrNoSys
+	}
+	return b.Inner.Rmdir(ctx, parent, name)
+}
+
+func (b *BaseFS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+	if b.Inner == nil {
+		return ErrNoSys
+	}
+	return b.Inner.Rename(ctx, oldParent, oldName, newParent, newName, flags)
+}
+
+func (b *BaseFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+	if b.Inner == nil {
+		return 0, ErrNoSys
+	}
+	return b.Inner.ReadAt(ctx, ino, off, dst)
+}
+
+func (b *BaseFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
+	if b.Inner == nil {
+		return 0, ErrNoSys
+	}
+	return b.Inner.WriteAt(ctx, ino, off, data)
+}
+
+func (b *BaseFS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
+	if b.Inner == nil {
+		return ErrNoSys
+	}
+	return b.Inner.Fsync(ctx, ino, dataSync)
+}
+
+func (b *BaseFS) FsyncDir(ctx context.Context, ino uint64) error {
+	if b.Inner == nil {
+		return nil
+	}
+	return b.Inner.FsyncDir(ctx, ino)
+}
+
+func (b *BaseFS) Flush(ctx context.Context, ino uint64) error {
+	if b.Inner == nil {
+		return nil
+	}
+	return b.Inner.Flush(ctx, ino)
+}
+
+func (b *BaseFS) StatFS(ctx context.Context) (StatFS, error) {
+	if b.Inner == nil {
+		return DefaultStatFS(), nil
+	}
+	return b.Inner.StatFS(ctx)
+}
+
+func (b *BaseFS) Start(ctx context.Context) error {
+	if b.Inner == nil {
+		return nil
+	}
+	return b.Inner.Start(ctx)
+}
+
+func (b *BaseFS) Drain(ctx context.Context) error {
+	if b.Inner == nil {
+		return nil
+	}
+	return b.Inner.Drain(ctx)
+}
+
+func (b *BaseFS) Stop(ctx context.Context) error {
+	if b.Inner == nil {
+		return nil
+	}
+	return b.Inner.Stop(ctx)
+}
+
+/* Optional Operation Helpers */
+
+// IsWriteFlags reports whether POSIX open flags permit writing.
+func IsWriteFlags(flags uint32) bool {
+	acc := int(flags) & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
+	return acc == os.O_WRONLY || acc == os.O_RDWR || (int(flags)&(os.O_TRUNC|os.O_APPEND|os.O_CREATE)) != 0
+}
+
+// ForwardBatchCreate invokes BatchCreator on fs if available, otherwise falls
+// back to individual Create/Mkdir/Symlink/WriteAt operations.
+func ForwardBatchCreate(ctx context.Context, fs Filesystem, items []BatchCreateItem) ([]BatchCreateResult, error) {
+	if bc, ok := fs.(BatchCreator); ok {
+		return bc.BatchCreate(ctx, items)
+	}
+	results := make([]BatchCreateResult, len(items))
+	for i, item := range items {
+		results[i] = createSingleItem(ctx, fs, item)
+	}
+	return results, nil
+}
+
+func createSingleItem(ctx context.Context, fs Filesystem, item BatchCreateItem) BatchCreateResult {
+	switch item.Kind {
+	case KindDir:
+		attr, err := fs.Mkdir(ctx, item.ParentIno, item.Name, item.Mode)
+		return BatchCreateResult{Attr: attr, Err: err}
+	case KindSymlink:
+		attr, err := fs.Symlink(ctx, item.ParentIno, item.Name, item.Target)
+		return BatchCreateResult{Attr: attr, Err: err}
+	default:
+		flags := uint32(os.O_RDWR | os.O_CREATE)
+		if item.Exclusive {
+			flags |= uint32(os.O_EXCL)
+		}
+		attr, f, err := fs.Create(ctx, item.ParentIno, item.Name, item.Mode, flags)
+		if err != nil {
+			return BatchCreateResult{Err: err}
+		}
+		if len(item.Data) > 0 {
+			if _, werr := f.WriteAt(ctx, 0, item.Data); werr != nil {
+				_ = f.Release(ctx)
+				return BatchCreateResult{Err: werr}
+			}
+		}
+		if err := f.Flush(ctx); err != nil {
+			_ = f.Release(ctx)
+			return BatchCreateResult{Err: err}
+		}
+		_ = f.Release(ctx)
+		if item.Mtime != nil {
+			updated, serr := fs.SetAttr(ctx, attr.Ino, SetAttrRequest{Mtime: item.Mtime})
+			if serr == nil {
+				attr = updated
+			}
+		} else if len(item.Data) > 0 {
+			if updated, gerr := fs.GetAttr(ctx, attr.Ino); gerr == nil {
+				attr = updated
+			}
+		}
+		return BatchCreateResult{Attr: attr}
+	}
+}
+
+// ForwardWriteSegments invokes BatchWriter on fs if available, otherwise
+// applies segments and optional truncation via WriteAt and SetAttr.
+func ForwardWriteSegments(ctx context.Context, fs Filesystem, ino uint64, segments []WriteSegment, expectedSize *int64) (Attr, error) {
+	if bw, ok := fs.(BatchWriter); ok {
+		return bw.WriteSegments(ctx, ino, segments, expectedSize)
+	}
+	for _, seg := range segments {
+		if len(seg.Data) == 0 {
+			continue
+		}
+		if _, err := fs.WriteAt(ctx, ino, seg.Offset, seg.Data); err != nil {
+			return Attr{}, err
+		}
+	}
+	if expectedSize != nil {
+		return fs.SetAttr(ctx, ino, SetAttrRequest{Size: expectedSize})
+	}
+	return fs.GetAttr(ctx, ino)
+}
+
+// ForwardFallocate invokes FallocateFS on fs if available, otherwise emulates
+// standard preallocation and hole punching via SetAttr and WriteAt.
+func ForwardFallocate(ctx context.Context, fs Filesystem, ino uint64, off, length int64, mode uint32) error {
+	if fa, ok := fs.(FallocateFS); ok {
+		return fa.Fallocate(ctx, ino, off, length, mode)
+	}
+	if off < 0 || length < 0 {
+		return ErrInvalid
+	}
+	if mode&^(FallocKeepSize|FallocPunchHole) != 0 {
+		return ErrNoSys
+	}
+	attr, err := fs.GetAttr(ctx, ino)
+	if err != nil {
+		return err
+	}
+	if attr.Kind == KindDir {
+		return ErrIsDir
+	}
+	if length == 0 {
+		return nil
+	}
+	if mode&FallocPunchHole != 0 {
+		if mode&FallocKeepSize == 0 {
+			return ErrInvalid
+		}
+		end := off + length
+		if end > attr.Size {
+			end = attr.Size
+		}
+		if off < end {
+			zeros := make([]byte, 64*1024)
+			for pos := off; pos < end; {
+				step := end - pos
+				if step > int64(len(zeros)) {
+					step = int64(len(zeros))
+				}
+				if _, werr := fs.WriteAt(ctx, ino, pos, zeros[:step]); werr != nil {
+					return werr
+				}
+				pos += step
+			}
+		}
+		return nil
+	}
+	end := off + length
+	if mode&FallocKeepSize == 0 && end > attr.Size {
+		_, err = fs.SetAttr(ctx, ino, SetAttrRequest{Size: &end})
+		return err
+	}
+	return nil
+}
+
+/* Stateless File Handle Adapter */
+
+type statelessFile struct {
+	fs       Filesystem
+	ino      uint64
+	writable bool
+}
+
+// NewStatelessFile builds a lightweight File handle delegating all I/O to fs.
+func NewStatelessFile(fs Filesystem, ino uint64, flags uint32) File {
+	return &statelessFile{
+		fs:       fs,
+		ino:      ino,
+		writable: IsWriteFlags(flags),
+	}
+}
+
+func (f *statelessFile) Ino() uint64 { return f.ino }
+
+func (f *statelessFile) ReadAt(ctx context.Context, off int64, dst []byte) (int, error) {
+	return f.fs.ReadAt(ctx, f.ino, off, dst)
+}
+
+func (f *statelessFile) WriteAt(ctx context.Context, off int64, data []byte) (int, error) {
+	if !f.writable {
+		return 0, ErrAccess
+	}
+	return f.fs.WriteAt(ctx, f.ino, off, data)
+}
+
+func (f *statelessFile) Flush(ctx context.Context) error {
+	return f.fs.Flush(ctx, f.ino)
+}
+
+func (f *statelessFile) Fsync(ctx context.Context, dataSync bool) error {
+	return f.fs.Fsync(ctx, f.ino, dataSync)
+}
+
+func (f *statelessFile) Release(context.Context) error {
+	return nil
+}

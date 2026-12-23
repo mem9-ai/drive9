@@ -1,0 +1,1053 @@
+package fuseadapter
+
+import (
+	"context"
+	"errors"
+	"math"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	gofuse "github.com/hanwen/go-fuse/v2/fuse"
+	"go.uber.org/zap"
+
+	"github.com/mem9-ai/drive9/pkg/fusecomp/perf"
+	"github.com/mem9-ai/drive9/pkg/inofs"
+)
+
+/* Zero-Allocation FUSE Cancel Context */
+
+type cancelCtx struct {
+	cancel <-chan struct{}
+}
+
+func reqContext(cancel <-chan struct{}) context.Context {
+	if cancel == nil {
+		return context.Background()
+	}
+	return cancelCtx{cancel: cancel}
+}
+
+func (c cancelCtx) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c cancelCtx) Done() <-chan struct{}       { return c.cancel }
+func (c cancelCtx) Value(any) any               { return nil }
+
+func (c cancelCtx) Err() error {
+	select {
+	case <-c.cancel:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+/* RawFileSystem Facade */
+
+type openFileEntry struct {
+	file inofs.File
+	ino  uint64
+}
+
+// Adapter is an ultra-thin go-fuse RawFileSystem facade over an inofs.Filesystem.
+// Every request maps directly by inode number with no path reconstruction.
+type Adapter struct {
+	gofuse.RawFileSystem
+
+	fs  inofs.Filesystem
+	cfg Config
+
+	mu       sync.Mutex
+	server   *gofuse.Server
+	notifier kernelNotifier
+	started  bool
+	stopped  bool
+	startErr error
+	unsub    func()
+
+	drainMu  sync.Mutex
+	notifies notifyTracker
+
+	nextFH    atomic.Uint64
+	filesMu   sync.RWMutex
+	openFiles map[uint64]openFileEntry
+
+	dirsMu   sync.RWMutex
+	openDirs map[uint64][]inofs.DirEntry
+}
+
+var _ gofuse.RawFileSystem = (*Adapter)(nil)
+
+// New builds an Adapter serving fs through go-fuse RawFileSystem.
+func New(fs inofs.Filesystem, cfg Config) *Adapter {
+	cfg = cfg.withDefaults()
+	return &Adapter{
+		RawFileSystem: gofuse.NewDefaultRawFileSystem(),
+		fs:            fs,
+		cfg:           cfg,
+		openFiles:     make(map[uint64]openFileEntry),
+		openDirs:      make(map[uint64][]inofs.DirEntry),
+	}
+}
+
+func (a *Adapter) String() string { return a.cfg.FSName }
+
+/* Lifecycle, Server Binding, and Observability Hooks */
+
+// SetServer attaches the go-fuse Server used to push kernel cache invalidations.
+func (a *Adapter) SetServer(srv *gofuse.Server) {
+	a.mu.Lock()
+	a.server = srv
+	a.mu.Unlock()
+}
+
+// Server returns the currently attached go-fuse Server (may be nil).
+func (a *Adapter) Server() *gofuse.Server {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.server
+}
+
+// Init satisfies gofuse.RawFileSystem. It binds srv and starts the underlying
+// filesystem chain once (non-blocking if Start was already called before Serve).
+func (a *Adapter) Init(srv *gofuse.Server) {
+	a.SetServer(srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_ = a.Start(ctx)
+}
+
+// Start initializes the underlying inofs.Filesystem and subscribes to cache
+// invalidation events once. Subsequent calls return the initial Start result.
+func (a *Adapter) Start(ctx context.Context) error {
+	a.mu.Lock()
+	if a.started {
+		err := a.startErr
+		a.mu.Unlock()
+		return err
+	}
+	a.started = true
+	a.mu.Unlock()
+
+	err := a.fs.Start(ctx)
+
+	a.mu.Lock()
+	a.startErr = err
+	if err == nil && a.unsub == nil {
+		evSrc := a.cfg.Events
+		if evSrc == nil {
+			if src, ok := inofs.As[inofs.EventSource](a.fs); ok {
+				evSrc = src
+			}
+		}
+		if evSrc != nil {
+			a.unsub = evSrc.Subscribe(a.onCacheEvent)
+		}
+	}
+	a.mu.Unlock()
+	return err
+}
+
+// StartErr returns the error recorded by Start/Init, if any.
+func (a *Adapter) StartErr() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.startErr
+}
+
+// Drain flushes all open file handles, drains the underlying filesystem chain,
+// and waits for all in-flight asynchronous kernel notifications to complete.
+func (a *Adapter) Drain(ctx context.Context) error {
+	a.drainMu.Lock()
+	defer a.drainMu.Unlock()
+
+	a.filesMu.RLock()
+	files := make([]inofs.File, 0, len(a.openFiles))
+	for _, entry := range a.openFiles {
+		files = append(files, entry.file)
+	}
+	a.filesMu.RUnlock()
+
+	for _, f := range files {
+		if err := f.Flush(ctx); err != nil {
+			return err
+		}
+	}
+	if err := a.fs.Drain(ctx); err != nil {
+		return err
+	}
+	return a.notifies.wait(ctx)
+}
+
+// Stop unsubscribes from cache events, drains pending state, releases any open
+// handles, and stops the underlying filesystem chain.
+func (a *Adapter) Stop(ctx context.Context) error {
+	a.mu.Lock()
+	if a.stopped {
+		a.mu.Unlock()
+		return nil
+	}
+	a.stopped = true
+	unsub := a.unsub
+	a.unsub = nil
+	a.mu.Unlock()
+
+	if unsub != nil {
+		unsub()
+	}
+
+	drainErr := a.Drain(ctx)
+
+	a.filesMu.Lock()
+	remaining := a.openFiles
+	a.openFiles = make(map[uint64]openFileEntry)
+	a.filesMu.Unlock()
+	for _, entry := range remaining {
+		_ = entry.file.Release(ctx)
+	}
+
+	a.dirsMu.Lock()
+	a.openDirs = make(map[uint64][]inofs.DirEntry)
+	a.dirsMu.Unlock()
+
+	stopErr := a.fs.Stop(ctx)
+	if drainErr != nil {
+		a.cfg.Logger.Warn("fuseadapter drain failed during stop", zap.Error(drainErr))
+		return drainErr
+	}
+	return stopErr
+}
+
+// OnUnmount satisfies gofuse.RawFileSystem.
+func (a *Adapter) OnUnmount() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_ = a.Stop(ctx)
+}
+
+// HandleCount returns the number of currently open file handles.
+func (a *Adapter) HandleCount() int {
+	a.filesMu.RLock()
+	defer a.filesMu.RUnlock()
+	return len(a.openFiles)
+}
+
+// DirCount returns the number of currently open directory handles.
+func (a *Adapter) DirCount() int {
+	a.dirsMu.RLock()
+	defer a.dirsMu.RUnlock()
+	return len(a.openDirs)
+}
+
+// PerfCounters returns the adapter's performance counter set (may be nil).
+func (a *Adapter) PerfCounters() *perf.Counters { return a.cfg.Perf }
+
+/* Conversion Helpers */
+
+func toStatus(err error) gofuse.Status {
+	if err == nil {
+		return gofuse.OK
+	}
+	if errors.Is(err, inofs.ErrNoAttr) {
+		return gofuse.ENOATTR
+	}
+	return gofuse.Status(inofs.ToErrno(err))
+}
+
+func setFuseTime(sec *uint64, nsec *uint32, t time.Time) {
+	if t.IsZero() {
+		return
+	}
+	s := t.Unix()
+	if s < 0 {
+		s = 0
+	}
+	*sec = uint64(s)
+	*nsec = uint32(t.Nanosecond())
+}
+
+func (a *Adapter) fillAttr(attr inofs.Attr, out *gofuse.Attr) {
+	out.Ino = attr.Ino
+	if attr.Size > 0 {
+		out.Size = uint64(attr.Size)
+	} else {
+		out.Size = 0
+	}
+	blocks := attr.Blocks
+	if blocks == 0 && attr.Size > 0 {
+		blocks = inofs.CalcBlocks(attr.Size)
+	}
+	if blocks > 0 {
+		out.Blocks = uint64(blocks)
+	} else {
+		out.Blocks = 0
+	}
+	out.Mode = attr.FullMode()
+	out.Nlink = attr.Nlink
+	out.Rdev = attr.Rdev
+	out.Blksize = 4096
+
+	uid := attr.UID
+	if uid == 0 && a.cfg.DefaultUID != nil {
+		uid = *a.cfg.DefaultUID
+	}
+	gid := attr.GID
+	if gid == 0 && a.cfg.DefaultGID != nil {
+		gid = *a.cfg.DefaultGID
+	}
+	out.Owner = gofuse.Owner{Uid: uid, Gid: gid}
+
+	setFuseTime(&out.Atime, &out.Atimensec, attr.Atime)
+	setFuseTime(&out.Mtime, &out.Mtimensec, attr.Mtime)
+	setFuseTime(&out.Ctime, &out.Ctimensec, attr.Ctime)
+}
+
+func (a *Adapter) fillEntryOut(attr inofs.Attr, out *gofuse.EntryOut) {
+	out.NodeId = attr.Ino
+	out.Generation = 0
+	out.SetEntryTimeout(a.cfg.EntryTTL)
+	out.SetAttrTimeout(a.cfg.AttrTTL)
+	a.fillAttr(attr, &out.Attr)
+}
+
+func (a *Adapter) fillAttrOut(attr inofs.Attr, out *gofuse.AttrOut) {
+	out.SetTimeout(a.cfg.AttrTTL)
+	a.fillAttr(attr, &out.Attr)
+}
+
+func (a *Adapter) openOutFlags() uint32 {
+	if *a.cfg.KeepCache {
+		return gofuse.FOPEN_KEEP_CACHE
+	}
+	return 0
+}
+
+func (a *Adapter) allocFH() uint64 {
+	return a.nextFH.Add(1)
+}
+
+func (a *Adapter) record(op string, start time.Time, status gofuse.Status, n uint64) {
+	a.cfg.Perf.RecordFuseOpByName(op, status, time.Since(start), n)
+}
+
+/* Metadata and Namespace Syscalls */
+
+func (a *Adapter) notifyEntryLookup(parent, child uint64, name string) {
+	if a.cfg.OnEntryLookup != nil && child > inofs.RootIno {
+		a.cfg.OnEntryLookup(parent, child, name)
+	}
+}
+
+func (a *Adapter) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string, out *gofuse.EntryOut) gofuse.Status {
+	start := time.Now()
+	attr, err := a.fs.Lookup(reqContext(cancel), header.NodeId, name)
+	if err != nil {
+		if errors.Is(err, inofs.ErrNotFound) && a.cfg.NegEntryTTL > 0 {
+			out.NodeId = 0
+			out.SetEntryTimeout(a.cfg.NegEntryTTL)
+		}
+		st := toStatus(err)
+		a.record("lookup", start, st, 0)
+		return st
+	}
+	a.fillEntryOut(attr, out)
+	a.notifyEntryLookup(header.NodeId, attr.Ino, name)
+	a.record("lookup", start, gofuse.OK, 0)
+	return gofuse.OK
+}
+
+func (a *Adapter) Forget(nodeid, nlookup uint64) {
+	if a.cfg.OnForget != nil {
+		a.cfg.OnForget(nodeid, nlookup)
+	}
+}
+
+func (a *Adapter) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofuse.AttrOut) gofuse.Status {
+	start := time.Now()
+	attr, err := a.fs.GetAttr(reqContext(cancel), input.NodeId)
+	if err != nil {
+		st := toStatus(err)
+		a.record("getattr", start, st, 0)
+		return st
+	}
+	a.fillAttrOut(attr, out)
+	a.record("getattr", start, gofuse.OK, 0)
+	return gofuse.OK
+}
+
+func (a *Adapter) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofuse.AttrOut) gofuse.Status {
+	start := time.Now()
+	if a.cfg.ReadOnly {
+		a.record("setattr", start, gofuse.EROFS, 0)
+		return gofuse.EROFS
+	}
+	var req inofs.SetAttrRequest
+	if mode, ok := input.GetMode(); ok {
+		req.Mode = &mode
+	}
+	if uid, ok := input.GetUID(); ok {
+		req.UID = &uid
+	}
+	if gid, ok := input.GetGID(); ok {
+		req.GID = &gid
+	}
+	if sz, ok := input.GetSize(); ok {
+		if sz > math.MaxInt64 {
+			a.record("setattr", start, gofuse.EINVAL, 0)
+			return gofuse.EINVAL
+		}
+		s := int64(sz)
+		req.Size = &s
+	}
+	if at, ok := input.GetATime(); ok {
+		req.Atime = &at
+	}
+	if mt, ok := input.GetMTime(); ok {
+		req.Mtime = &mt
+	}
+	if ct, ok := input.GetCTime(); ok {
+		req.Ctime = &ct
+	}
+	if input.Valid&gofuse.FATTR_KILL_SUIDGID != 0 {
+		req.KillSUIDGID = true
+	}
+
+	attr, err := a.fs.SetAttr(reqContext(cancel), input.NodeId, req)
+	if err != nil {
+		st := toStatus(err)
+		a.record("setattr", start, st, 0)
+		return st
+	}
+	a.fillAttrOut(attr, out)
+	a.record("setattr", start, gofuse.OK, 0)
+	return gofuse.OK
+}
+
+func (a *Adapter) Mknod(cancel <-chan struct{}, input *gofuse.MknodIn, name string, out *gofuse.EntryOut) gofuse.Status {
+	start := time.Now()
+	if a.cfg.ReadOnly {
+		a.record("mknod", start, gofuse.EROFS, 0)
+		return gofuse.EROFS
+	}
+	ctx := reqContext(cancel)
+	mode := (input.Mode & syscall.S_IFMT) | ((input.Mode &^ input.Umask) & 0o7777)
+
+	var (
+		attr inofs.Attr
+		err  error
+	)
+	if sfs, ok := inofs.As[inofs.SpecialFS](a.fs); ok {
+		attr, err = sfs.Mknod(ctx, input.NodeId, name, mode, input.Rdev)
+	} else if inofs.KindFromMode(mode) == inofs.KindRegular {
+		var f inofs.File
+		attr, f, err = a.fs.Create(ctx, input.NodeId, name, mode&0o7777, uint32(syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL))
+		if err == nil && f != nil {
+			_ = f.Release(ctx)
+		}
+	} else {
+		err = inofs.ErrNoSys
+	}
+	if err != nil {
+		st := toStatus(err)
+		a.record("mknod", start, st, 0)
+		return st
+	}
+	a.fillEntryOut(attr, out)
+	a.notifyEntryLookup(input.NodeId, attr.Ino, name)
+	a.record("mknod", start, gofuse.OK, 0)
+	return gofuse.OK
+}
+
+func (a *Adapter) Mkdir(cancel <-chan struct{}, input *gofuse.MkdirIn, name string, out *gofuse.EntryOut) gofuse.Status {
+	start := time.Now()
+	if a.cfg.ReadOnly {
+		a.record("mkdir", start, gofuse.EROFS, 0)
+		return gofuse.EROFS
+	}
+	mode := (input.Mode &^ input.Umask) & 0o7777
+	attr, err := a.fs.Mkdir(reqContext(cancel), input.NodeId, name, mode)
+	if err != nil {
+		st := toStatus(err)
+		a.record("mkdir", start, st, 0)
+		return st
+	}
+	a.fillEntryOut(attr, out)
+	a.notifyEntryLookup(input.NodeId, attr.Ino, name)
+	a.record("mkdir", start, gofuse.OK, 0)
+	return gofuse.OK
+}
+
+func (a *Adapter) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string) gofuse.Status {
+	start := time.Now()
+	if a.cfg.ReadOnly {
+		a.record("unlink", start, gofuse.EROFS, 0)
+		return gofuse.EROFS
+	}
+	st := toStatus(a.fs.Unlink(reqContext(cancel), header.NodeId, name))
+	a.record("unlink", start, st, 0)
+	return st
+}
+
+func (a *Adapter) Rmdir(cancel <-chan struct{}, header *gofuse.InHeader, name string) gofuse.Status {
+	start := time.Now()
+	if a.cfg.ReadOnly {
+		a.record("rmdir", start, gofuse.EROFS, 0)
+		return gofuse.EROFS
+	}
+	st := toStatus(a.fs.Rmdir(reqContext(cancel), header.NodeId, name))
+	a.record("rmdir", start, st, 0)
+	return st
+}
+
+func (a *Adapter) Rename(cancel <-chan struct{}, input *gofuse.RenameIn, oldName string, newName string) gofuse.Status {
+	start := time.Now()
+	if a.cfg.ReadOnly {
+		a.record("rename", start, gofuse.EROFS, 0)
+		return gofuse.EROFS
+	}
+	st := toStatus(a.fs.Rename(reqContext(cancel), input.NodeId, oldName, input.Newdir, newName, input.Flags))
+	a.record("rename", start, st, 0)
+	return st
+}
+
+func (a *Adapter) Link(cancel <-chan struct{}, input *gofuse.LinkIn, filename string, out *gofuse.EntryOut) gofuse.Status {
+	start := time.Now()
+	if a.cfg.ReadOnly {
+		a.record("link", start, gofuse.EROFS, 0)
+		return gofuse.EROFS
+	}
+	attr, err := a.fs.Link(reqContext(cancel), input.Oldnodeid, input.NodeId, filename)
+	if err != nil {
+		st := toStatus(err)
+		a.record("link", start, st, 0)
+		return st
+	}
+	a.fillEntryOut(attr, out)
+	a.notifyEntryLookup(input.NodeId, attr.Ino, filename)
+	a.record("link", start, gofuse.OK, 0)
+	return gofuse.OK
+}
+
+func (a *Adapter) Symlink(cancel <-chan struct{}, header *gofuse.InHeader, pointedTo string, linkName string, out *gofuse.EntryOut) gofuse.Status {
+	start := time.Now()
+	if a.cfg.ReadOnly {
+		a.record("symlink", start, gofuse.EROFS, 0)
+		return gofuse.EROFS
+	}
+	attr, err := a.fs.Symlink(reqContext(cancel), header.NodeId, linkName, pointedTo)
+	if err != nil {
+		st := toStatus(err)
+		a.record("symlink", start, st, 0)
+		return st
+	}
+	a.fillEntryOut(attr, out)
+	a.notifyEntryLookup(header.NodeId, attr.Ino, linkName)
+	a.record("symlink", start, gofuse.OK, 0)
+	return gofuse.OK
+}
+
+func (a *Adapter) Readlink(cancel <-chan struct{}, header *gofuse.InHeader) ([]byte, gofuse.Status) {
+	start := time.Now()
+	target, err := a.fs.ReadLink(reqContext(cancel), header.NodeId)
+	if err != nil {
+		st := toStatus(err)
+		a.record("readlink", start, st, 0)
+		return nil, st
+	}
+	a.record("readlink", start, gofuse.OK, uint64(len(target)))
+	return []byte(target), gofuse.OK
+}
+
+func (a *Adapter) Access(cancel <-chan struct{}, input *gofuse.AccessIn) gofuse.Status {
+	start := time.Now()
+	if _, err := a.fs.GetAttr(reqContext(cancel), input.NodeId); err != nil {
+		st := toStatus(err)
+		a.record("access", start, st, 0)
+		return st
+	}
+	if a.cfg.ReadOnly && input.Mask&gofuse.W_OK != 0 {
+		a.record("access", start, gofuse.EROFS, 0)
+		return gofuse.EROFS
+	}
+	a.record("access", start, gofuse.OK, 0)
+	return gofuse.OK
+}
+
+/* File Handle and Data I/O Syscalls */
+
+func (a *Adapter) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name string, out *gofuse.CreateOut) gofuse.Status {
+	start := time.Now()
+	if a.cfg.ReadOnly {
+		a.record("create", start, gofuse.EROFS, 0)
+		return gofuse.EROFS
+	}
+	mode := (input.Mode &^ input.Umask) & 0o7777
+	attr, f, err := a.fs.Create(reqContext(cancel), input.NodeId, name, mode, input.Flags)
+	if err != nil {
+		st := toStatus(err)
+		a.record("create", start, st, 0)
+		return st
+	}
+	fh := a.allocFH()
+	a.filesMu.Lock()
+	a.openFiles[fh] = openFileEntry{file: f, ino: attr.Ino}
+	a.filesMu.Unlock()
+
+	a.fillEntryOut(attr, &out.EntryOut)
+	a.notifyEntryLookup(input.NodeId, attr.Ino, name)
+	out.Fh = fh
+	out.OpenFlags = a.openOutFlags()
+	a.record("create", start, gofuse.OK, 0)
+	return gofuse.OK
+}
+
+func (a *Adapter) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut) gofuse.Status {
+	start := time.Now()
+	if a.cfg.ReadOnly && inofs.IsWriteFlags(input.Flags) {
+		a.record("open", start, gofuse.EROFS, 0)
+		return gofuse.EROFS
+	}
+	f, err := a.fs.Open(reqContext(cancel), input.NodeId, input.Flags)
+	if err != nil {
+		st := toStatus(err)
+		a.record("open", start, st, 0)
+		return st
+	}
+	fh := a.allocFH()
+	a.filesMu.Lock()
+	a.openFiles[fh] = openFileEntry{file: f, ino: input.NodeId}
+	a.filesMu.Unlock()
+
+	out.Fh = fh
+	out.OpenFlags = a.openOutFlags()
+	a.record("open", start, gofuse.OK, 0)
+	return gofuse.OK
+}
+
+func (a *Adapter) lookupFile(fh uint64) (openFileEntry, bool) {
+	if fh == 0 {
+		return openFileEntry{}, false
+	}
+	a.filesMu.RLock()
+	entry, ok := a.openFiles[fh]
+	a.filesMu.RUnlock()
+	return entry, ok
+}
+
+func (a *Adapter) Read(cancel <-chan struct{}, input *gofuse.ReadIn, buf []byte) (gofuse.ReadResult, gofuse.Status) {
+	start := time.Now()
+	ctx := reqContext(cancel)
+	if input.Offset > math.MaxInt64 {
+		a.record("read", start, gofuse.EINVAL, 0)
+		return nil, gofuse.EINVAL
+	}
+	var (
+		n   int
+		err error
+	)
+	if entry, ok := a.lookupFile(input.Fh); ok {
+		n, err = entry.file.ReadAt(ctx, int64(input.Offset), buf)
+	} else {
+		n, err = a.fs.ReadAt(ctx, input.NodeId, int64(input.Offset), buf)
+	}
+	if err != nil {
+		st := toStatus(err)
+		a.record("read", start, st, 0)
+		return nil, st
+	}
+	a.record("read", start, gofuse.OK, uint64(n))
+	return gofuse.ReadResultData(buf[:n]), gofuse.OK
+}
+
+func (a *Adapter) Write(cancel <-chan struct{}, input *gofuse.WriteIn, data []byte) (uint32, gofuse.Status) {
+	start := time.Now()
+	if a.cfg.ReadOnly {
+		a.record("write", start, gofuse.EROFS, 0)
+		return 0, gofuse.EROFS
+	}
+	if input.Offset > math.MaxInt64 {
+		a.record("write", start, gofuse.EINVAL, 0)
+		return 0, gofuse.EINVAL
+	}
+	ctx := reqContext(cancel)
+	var (
+		n   int
+		err error
+	)
+	if entry, ok := a.lookupFile(input.Fh); ok {
+		n, err = entry.file.WriteAt(ctx, int64(input.Offset), data)
+	} else {
+		n, err = a.fs.WriteAt(ctx, input.NodeId, int64(input.Offset), data)
+	}
+	if err != nil {
+		st := toStatus(err)
+		a.record("write", start, st, 0)
+		return 0, st
+	}
+	a.record("write", start, gofuse.OK, uint64(n))
+	return uint32(n), gofuse.OK
+}
+
+func (a *Adapter) Flush(cancel <-chan struct{}, input *gofuse.FlushIn) gofuse.Status {
+	start := time.Now()
+	ctx := reqContext(cancel)
+	if input.LockOwner != 0 {
+		if lfs, ok := inofs.As[inofs.LockFS](a.fs); ok {
+			_ = lfs.SetLk(ctx, input.NodeId, inofs.FileLock{
+				Start: 0,
+				End:   math.MaxUint64,
+				Type:  inofs.LockUnlock,
+				Owner: input.LockOwner,
+			}, false)
+		}
+	}
+	var err error
+	if entry, ok := a.lookupFile(input.Fh); ok {
+		err = entry.file.Flush(ctx)
+	} else {
+		err = a.fs.Flush(ctx, input.NodeId)
+	}
+	st := toStatus(err)
+	a.record("flush", start, st, 0)
+	return st
+}
+
+func (a *Adapter) Fsync(cancel <-chan struct{}, input *gofuse.FsyncIn) gofuse.Status {
+	start := time.Now()
+	ctx := reqContext(cancel)
+	dataSync := input.FsyncFlags&1 != 0
+	var err error
+	if entry, ok := a.lookupFile(input.Fh); ok {
+		err = entry.file.Fsync(ctx, dataSync)
+	} else {
+		err = a.fs.Fsync(ctx, input.NodeId, dataSync)
+	}
+	st := toStatus(err)
+	a.record("fsync", start, st, 0)
+	return st
+}
+
+func (a *Adapter) Release(cancel <-chan struct{}, input *gofuse.ReleaseIn) {
+	start := time.Now()
+	ctx := reqContext(cancel)
+	if input.LockOwner != 0 {
+		if lfs, ok := inofs.As[inofs.LockFS](a.fs); ok {
+			_ = lfs.SetLk(ctx, input.NodeId, inofs.FileLock{
+				Start: 0,
+				End:   math.MaxUint64,
+				Type:  inofs.LockUnlock,
+				Owner: input.LockOwner,
+			}, false)
+		}
+	}
+	a.filesMu.Lock()
+	entry, ok := a.openFiles[input.Fh]
+	delete(a.openFiles, input.Fh)
+	a.filesMu.Unlock()
+
+	var st gofuse.Status
+	if ok {
+		st = toStatus(entry.file.Release(ctx))
+	}
+	a.record("release", start, st, 0)
+}
+
+func (a *Adapter) Fallocate(cancel <-chan struct{}, input *gofuse.FallocateIn) gofuse.Status {
+	if a.cfg.ReadOnly {
+		return gofuse.EROFS
+	}
+	if input.Offset > math.MaxInt64 || input.Length > math.MaxInt64 {
+		return gofuse.EINVAL
+	}
+	return toStatus(inofs.ForwardFallocate(reqContext(cancel), a.fs, input.NodeId, int64(input.Offset), int64(input.Length), input.Mode))
+}
+
+/* Directory Syscalls */
+
+func (a *Adapter) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut) gofuse.Status {
+	start := time.Now()
+	ctx := reqContext(cancel)
+	children, err := a.fs.ReadDir(ctx, input.NodeId)
+	if err != nil {
+		st := toStatus(err)
+		a.record("opendir", start, st, 0)
+		return st
+	}
+
+	parentIno := input.NodeId
+	if input.NodeId != inofs.RootIno {
+		if pAttr, perr := a.fs.Lookup(ctx, input.NodeId, ".."); perr == nil {
+			parentIno = pAttr.Ino
+		}
+	}
+
+	entries := make([]inofs.DirEntry, 0, len(children)+2)
+	entries = append(entries,
+		inofs.DirEntry{Ino: input.NodeId, Name: ".", Kind: inofs.KindDir},
+		inofs.DirEntry{Ino: parentIno, Name: "..", Kind: inofs.KindDir},
+	)
+	entries = append(entries, children...)
+
+	fh := a.allocFH()
+	a.dirsMu.Lock()
+	a.openDirs[fh] = entries
+	a.dirsMu.Unlock()
+
+	out.Fh = fh
+	a.record("opendir", start, gofuse.OK, 0)
+	return gofuse.OK
+}
+
+func (a *Adapter) ReadDir(_ <-chan struct{}, input *gofuse.ReadIn, out *gofuse.DirEntryList) gofuse.Status {
+	start := time.Now()
+	a.dirsMu.RLock()
+	entries, ok := a.openDirs[input.Fh]
+	a.dirsMu.RUnlock()
+	if !ok {
+		a.record("readdir", start, gofuse.EBADF, 0)
+		return gofuse.EBADF
+	}
+	for idx := int(input.Offset); idx < len(entries); idx++ {
+		e := entries[idx]
+		ok := out.AddDirEntry(gofuse.DirEntry{
+			Ino:  e.Ino,
+			Name: e.Name,
+			Mode: e.Kind.SIFMT(),
+			Off:  uint64(idx + 1),
+		})
+		if !ok {
+			break
+		}
+	}
+	a.record("readdir", start, gofuse.OK, 0)
+	return gofuse.OK
+}
+
+func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.DirEntryList) gofuse.Status {
+	start := time.Now()
+	a.dirsMu.RLock()
+	entries, ok := a.openDirs[input.Fh]
+	a.dirsMu.RUnlock()
+	if !ok {
+		a.record("readdirplus", start, gofuse.EBADF, 0)
+		return gofuse.EBADF
+	}
+	ctx := reqContext(cancel)
+	for idx := int(input.Offset); idx < len(entries); idx++ {
+		e := entries[idx]
+		entryOut := out.AddDirLookupEntry(gofuse.DirEntry{
+			Ino:  e.Ino,
+			Name: e.Name,
+			Mode: e.Kind.SIFMT(),
+			Off:  uint64(idx + 1),
+		})
+		if entryOut == nil {
+			break
+		}
+		if e.Name == "." || e.Name == ".." {
+			continue
+		}
+		if e.Attr != nil {
+			a.fillEntryOut(*e.Attr, entryOut)
+			a.notifyEntryLookup(input.NodeId, e.Attr.Ino, e.Name)
+		} else if attr, err := a.fs.GetAttr(ctx, e.Ino); err == nil {
+			a.fillEntryOut(attr, entryOut)
+			a.notifyEntryLookup(input.NodeId, attr.Ino, e.Name)
+		}
+	}
+	a.record("readdirplus", start, gofuse.OK, 0)
+	return gofuse.OK
+}
+
+func (a *Adapter) ReleaseDir(input *gofuse.ReleaseIn) {
+	a.dirsMu.Lock()
+	delete(a.openDirs, input.Fh)
+	a.dirsMu.Unlock()
+}
+
+func (a *Adapter) FsyncDir(cancel <-chan struct{}, input *gofuse.FsyncIn) gofuse.Status {
+	start := time.Now()
+	st := toStatus(a.fs.FsyncDir(reqContext(cancel), input.NodeId))
+	a.record("fsyncdir", start, st, 0)
+	return st
+}
+
+/* Extended Attributes, Locks, StatFS, and SyncFS */
+
+func (a *Adapter) GetXAttr(cancel <-chan struct{}, header *gofuse.InHeader, attr string, dest []byte) (uint32, gofuse.Status) {
+	xfs, ok := inofs.As[inofs.XattrFS](a.fs)
+	if !ok {
+		return 0, gofuse.ENOTSUP
+	}
+	val, err := xfs.GetXattr(reqContext(cancel), header.NodeId, attr)
+	if err != nil {
+		return 0, toStatus(err)
+	}
+	if len(dest) == 0 {
+		return uint32(len(val)), gofuse.OK
+	}
+	if len(dest) < len(val) {
+		return uint32(len(val)), gofuse.ERANGE
+	}
+	copy(dest, val)
+	return uint32(len(val)), gofuse.OK
+}
+
+func (a *Adapter) ListXAttr(cancel <-chan struct{}, header *gofuse.InHeader, dest []byte) (uint32, gofuse.Status) {
+	xfs, ok := inofs.As[inofs.XattrFS](a.fs)
+	if !ok {
+		return 0, gofuse.ENOTSUP
+	}
+	names, err := xfs.ListXattr(reqContext(cancel), header.NodeId)
+	if err != nil {
+		return 0, toStatus(err)
+	}
+	total := 0
+	for _, n := range names {
+		total += len(n) + 1
+	}
+	if len(dest) == 0 {
+		return uint32(total), gofuse.OK
+	}
+	if len(dest) < total {
+		return uint32(total), gofuse.ERANGE
+	}
+	pos := 0
+	for _, n := range names {
+		pos += copy(dest[pos:], n)
+		dest[pos] = 0
+		pos++
+	}
+	return uint32(total), gofuse.OK
+}
+
+func (a *Adapter) SetXAttr(cancel <-chan struct{}, input *gofuse.SetXAttrIn, attr string, data []byte) gofuse.Status {
+	if a.cfg.ReadOnly {
+		return gofuse.EROFS
+	}
+	xfs, ok := inofs.As[inofs.XattrFS](a.fs)
+	if !ok {
+		return gofuse.ENOTSUP
+	}
+	return toStatus(xfs.SetXattr(reqContext(cancel), input.NodeId, attr, data, input.Flags))
+}
+
+func (a *Adapter) RemoveXAttr(cancel <-chan struct{}, header *gofuse.InHeader, attr string) gofuse.Status {
+	if a.cfg.ReadOnly {
+		return gofuse.EROFS
+	}
+	xfs, ok := inofs.As[inofs.XattrFS](a.fs)
+	if !ok {
+		return gofuse.ENOTSUP
+	}
+	return toStatus(xfs.RemoveXattr(reqContext(cancel), header.NodeId, attr))
+}
+
+func fuseLockToInoFS(input *gofuse.LkIn) (inofs.FileLock, bool) {
+	var typ inofs.LockType
+	switch input.Lk.Typ {
+	case uint32(syscall.F_RDLCK):
+		typ = inofs.LockRead
+	case uint32(syscall.F_WRLCK):
+		typ = inofs.LockWrite
+	case uint32(syscall.F_UNLCK):
+		typ = inofs.LockUnlock
+	default:
+		return inofs.FileLock{}, false
+	}
+	owner := input.Owner
+	if owner == 0 && input.Lk.Pid != 0 {
+		owner = uint64(input.Lk.Pid)
+	}
+	if owner == 0 {
+		owner = input.Fh
+	}
+	return inofs.FileLock{
+		Start: input.Lk.Start,
+		End:   input.Lk.End,
+		Type:  typ,
+		PID:   input.Lk.Pid,
+		Owner: owner,
+	}, true
+}
+
+func inofsLockTypeToFuse(t inofs.LockType) uint32 {
+	switch t {
+	case inofs.LockRead:
+		return uint32(syscall.F_RDLCK)
+	case inofs.LockWrite:
+		return uint32(syscall.F_WRLCK)
+	default:
+		return uint32(syscall.F_UNLCK)
+	}
+}
+
+func (a *Adapter) GetLk(cancel <-chan struct{}, input *gofuse.LkIn, out *gofuse.LkOut) gofuse.Status {
+	lfs, ok := inofs.As[inofs.LockFS](a.fs)
+	if !ok {
+		return gofuse.ENOSYS
+	}
+	lk, valid := fuseLockToInoFS(input)
+	if !valid {
+		return gofuse.EINVAL
+	}
+	conflict, hasConflict, err := lfs.GetLk(reqContext(cancel), input.NodeId, lk)
+	if err != nil {
+		return toStatus(err)
+	}
+	if !hasConflict {
+		out.Lk = input.Lk
+		out.Lk.Typ = uint32(syscall.F_UNLCK)
+		return gofuse.OK
+	}
+	out.Lk = gofuse.FileLock{
+		Start: conflict.Start,
+		End:   conflict.End,
+		Typ:   inofsLockTypeToFuse(conflict.Type),
+		Pid:   conflict.PID,
+	}
+	return gofuse.OK
+}
+
+func (a *Adapter) SetLk(cancel <-chan struct{}, input *gofuse.LkIn) gofuse.Status {
+	return a.setLk(cancel, input, false)
+}
+
+func (a *Adapter) SetLkw(cancel <-chan struct{}, input *gofuse.LkIn) gofuse.Status {
+	return a.setLk(cancel, input, true)
+}
+
+func (a *Adapter) setLk(cancel <-chan struct{}, input *gofuse.LkIn, blocking bool) gofuse.Status {
+	lfs, ok := inofs.As[inofs.LockFS](a.fs)
+	if !ok {
+		return gofuse.ENOSYS
+	}
+	lk, valid := fuseLockToInoFS(input)
+	if !valid {
+		return gofuse.EINVAL
+	}
+	return toStatus(lfs.SetLk(reqContext(cancel), input.NodeId, lk, blocking))
+}
+
+func (a *Adapter) StatFs(cancel <-chan struct{}, _ *gofuse.InHeader, out *gofuse.StatfsOut) gofuse.Status {
+	st, err := a.fs.StatFS(reqContext(cancel))
+	if err != nil {
+		return toStatus(err)
+	}
+	out.Blocks = st.Blocks
+	out.Bfree = st.Bfree
+	out.Bavail = st.Bavail
+	out.Files = st.Files
+	out.Ffree = st.Ffree
+	out.Bsize = st.Bsize
+	out.NameLen = st.NameLen
+	out.Frsize = st.Frsize
+	return gofuse.OK
+}
+
+func (a *Adapter) SyncFs(cancel <-chan struct{}, _ *gofuse.InHeader) gofuse.Status {
+	start := time.Now()
+	st := toStatus(a.Drain(reqContext(cancel)))
+	a.record("syncfs", start, st, 0)
+	return st
+}

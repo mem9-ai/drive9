@@ -860,7 +860,7 @@ func mountWithConfig(cfg MountConfig) error {
 
 	cfg.RemoteRoot = mv.remoteRoot
 	rt := mv.switcher.currentRuntime()
-	f := rt.fs
+	f := rt.runtimeFS()
 	fuseOpts := newGoFuseMountOptions(cfg)
 
 	profiler, err := perf.StartProfiler(cfg.toProfilingOptions())
@@ -874,28 +874,12 @@ func mountWithConfig(cfg MountConfig) error {
 		return fmt.Errorf("fuse: continuous perf: %w", err)
 	}
 	perfRecorder.SetEnv(&perf.ContinuousPerfEnv{
-		MountPoint: f.mountPoint(), RemoteRoot: f.remoteRootTag(), Server: f.serverTag(),
+		MountPoint: f.MountPoint(), RemoteRoot: f.RemoteRootTag(), Server: f.ServerTag(),
 		SyncMode: rt.syncMode, WritePolicy: cfg.WritePolicy, Profile: cfg.Profile,
 	})
-	perfRecorder.SetPerf(f.perf)
+	perfRecorder.SetPerf(f.PerfCounters())
 	perfRecorder.SetQueueStats(func() *perf.QueueStats {
-		cur := mv.switcher.currentRuntime()
-		if cur == nil || cur.fs == nil {
-			return nil
-		}
-		stats := &perf.QueueStats{
-			OpenFileHandles:      cur.fs.HandleCount(),
-			OpenDirectoryHandles: cur.fs.DirCount(),
-		}
-		if cur.writeback != nil {
-			if q := cur.writeback.Queue(); q != nil {
-				stats.CommitPending = q.Pending()
-				_, stats.CommitPendingBytes = q.PendingStats()
-			}
-			stats.UploaderQueued, stats.UploaderInFlight = cur.writeback.UploaderSnapshot()
-			stats.DirtyInodes = cur.writeback.DirtyHandleCount()
-		}
-		return stats
+		return mv.switcher.currentRuntime().queueStats()
 	})
 	defer perfRecorder.Stop()
 

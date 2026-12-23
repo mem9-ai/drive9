@@ -1,0 +1,577 @@
+package fuse
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	gofuse "github.com/hanwen/go-fuse/v2/fuse"
+	"go.uber.org/zap"
+
+	"github.com/mem9-ai/drive9/pkg/client"
+	legacywb "github.com/mem9-ai/drive9/pkg/extensions/writeback"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/perf"
+	"github.com/mem9-ai/drive9/pkg/inofs"
+	inofscache "github.com/mem9-ai/drive9/pkg/inofs/cache"
+	"github.com/mem9-ai/drive9/pkg/inofs/fuseadapter"
+	inofsposix "github.com/mem9-ai/drive9/pkg/inofs/posix"
+	inofsremote "github.com/mem9-ai/drive9/pkg/inofs/remote"
+	inofswb "github.com/mem9-ai/drive9/pkg/inofs/writeback"
+	"github.com/mem9-ai/drive9/pkg/logger"
+	"github.com/mem9-ai/drive9/pkg/mountcontrol"
+	"github.com/mem9-ai/drive9/pkg/mountstate"
+)
+
+/* Session-Level V2 Main Runtime Selection */
+
+const v2CapabilitiesProbeTimeout = 5 * time.Second
+
+// shouldUseV2MainRuntime decides at session start whether a mount qualifies for
+// the pure inode-addressed /v2/meta/* stack. Any LayerFS, published-tools,
+// localize, git, append-log, or explicit extension-pinned session stays on the
+// legacy stack unchanged. No per-request fallback ever happens once selected.
+func shouldUseV2MainRuntime(
+	ctx context.Context,
+	cfg MountConfig,
+	cl *client.Client,
+	remoteRoot string,
+	viewLocalRoot string,
+	binding mountstate.SwitchBinding,
+) (*client.V2MetaCapabilitiesResponse, bool) {
+	if cl == nil {
+		return nil, false
+	}
+	if binding.LayerID != "" {
+		return nil, false
+	}
+	if cfg.publishedTools != nil {
+		return nil, false
+	}
+	if viewLocalRoot != "" {
+		return nil, false
+	}
+	if cfg.EnableGitWorkspaces {
+		return nil, false
+	}
+	if len(cfg.AppendLogPatterns) > 0 {
+		return nil, false
+	}
+	if len(cfg.Extensions) > 0 {
+		return nil, false
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, v2CapabilitiesProbeTimeout)
+	defer cancel()
+	caps, err := cl.V2MetaCapabilities(probeCtx, client.V2MetaView{Kind: client.V2MetaViewMain})
+	if err != nil {
+		if client.IsV2MetaUnsupported(err) {
+			logger.Info(ctx, "v2_meta_unsupported_using_legacy_runtime",
+				zap.String("server", cfg.Server),
+				zap.String("remote_root", remoteRoot),
+				zap.Error(err))
+			return nil, false
+		}
+		logger.Warn(ctx, "v2_meta_capabilities_probe_failed_using_legacy_runtime",
+			zap.String("server", cfg.Server),
+			zap.String("remote_root", remoteRoot),
+			zap.Error(err))
+		return nil, false
+	}
+	if caps == nil || !slices.Contains(caps.SupportedViews, string(client.V2MetaViewMain)) {
+		logger.Info(ctx, "v2_meta_main_view_not_advertised_using_legacy_runtime",
+			zap.String("server", cfg.Server),
+			zap.String("remote_root", remoteRoot))
+		return nil, false
+	}
+	return caps, true
+}
+
+/* V2 Main Runtime Builder */
+
+func buildV2MainRuntime(
+	cfg MountConfig,
+	cl *client.Client,
+	remoteRoot, actorID string,
+	binding mountstate.SwitchBinding,
+	caps *client.V2MetaCapabilitiesResponse,
+	memoryBudget *membudget.Budget,
+	sharedCounters *perf.Counters,
+) (*mountRuntime, error) {
+	if sharedCounters == nil {
+		sharedCounters = perf.NewCounters(cfg.PerfCounters || cfg.PerfSamplesPath != "")
+	}
+
+	cacheBase := cfg.CacheDir
+	if cacheBase == "" {
+		if home, herr := os.UserHomeDir(); herr == nil {
+			cacheBase = filepath.Join(home, ".cache", "drive9")
+		}
+	}
+	mountHash, readCacheHash := "", ""
+	if cacheBase != "" {
+		var err error
+		mountHash, readCacheHash, err = mountRuntimeCacheHashes(cfg, remoteRoot, binding)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var (
+		wbPolicy     inofswb.Policy
+		legacyPolicy legacywb.Policy
+	)
+	switch cfg.WritePolicy {
+	case "write-sync":
+		wbPolicy = inofswb.PolicyWriteSync
+		legacyPolicy = legacywb.PolicyWriteSync
+	case "close-sync":
+		wbPolicy = inofswb.PolicyCloseSync
+		legacyPolicy = legacywb.PolicyCloseSync
+	case "writeback", "":
+		wbPolicy = inofswb.PolicyWriteBack
+		legacyPolicy = legacywb.PolicyWriteBack
+	default:
+		return nil, fmt.Errorf("fuse: unknown write policy %q", cfg.WritePolicy)
+	}
+
+	syncMode := strings.TrimSpace(cfg.SyncMode)
+	switch syncMode {
+	case "", "auto":
+		syncMode = resolveSyncModeByRTT(cfg.Server)
+	case "strict", "interactive":
+	default:
+		return nil, fmt.Errorf("fuse: unknown sync mode %q", cfg.SyncMode)
+	}
+	wbSyncMode := inofswb.SyncStrict
+	if syncMode == "interactive" {
+		wbSyncMode = inofswb.SyncInteractive
+	}
+
+	uid, gid := uint32(os.Getuid()), uint32(os.Getgid())
+	if cfg.DefaultOwner != nil {
+		uid, gid = cfg.DefaultOwner.UID, cfg.DefaultOwner.GID
+	}
+
+	attrTTL, entryTTL, dirTTL := resolveKernelTTLDefaultsFor(cfg.Profile, cfg.Exclusive, cfg.AttrTTL, cfg.EntryTTL, cfg.DirTTL)
+	negEntryTTL := cfg.NegativeEntryTTL
+	if cfg.Exclusive && negEntryTTL <= 0 {
+		negEntryTTL = exclusiveCacheTTL
+	}
+	readCacheTTL := cfg.ReadCacheTTL
+	if cfg.Exclusive && readCacheTTL == 0 {
+		readCacheTTL = exclusiveCacheTTL
+	}
+	if dirTTL > 0 && entryTTL == 0 {
+		entryTTL = dirTTL
+	}
+
+	// Layer 1: Pure /v2/meta/* inode-addressed remote backend + SSE EventHub.
+	var onRemoteOp func(name string, err error, dur time.Duration, bytes uint64)
+	if sharedCounters != nil {
+		onRemoteOp = sharedCounters.RecordRemoteOpByName
+	}
+	remoteFS, err := inofsremote.New(inofsremote.Config{
+		Client:            cl,
+		RemoteRoot:        remoteRoot,
+		View:              client.V2MetaView{Kind: client.V2MetaViewMain},
+		Capabilities:      caps,
+		Exclusive:         cfg.Exclusive,
+		ReadOnly:          cfg.ReadOnly,
+		Actor:             actorID,
+		DefaultUID:        &uid,
+		DefaultGID:        &gid,
+		ReadConcurrency:   cfg.ReadConcurrency,
+		UploadConcurrency: cfg.UploadConcurrency,
+		OnRemoteOp:        onRemoteOp,
+		Logger:            logger.L(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("fuse: v2 remote backend: %w", err)
+	}
+
+	// Layer 2: Inode-keyed metadata, directory, and block read cache.
+	diskCacheDir := ""
+	if cfg.DiskReadCacheSize > 0 && cacheBase != "" {
+		diskCacheDir = cacheScopedDir(cacheBase, readCacheHash, "v2-read")
+	}
+	prefetchEnabled := cfg.ReadDirPrefetch
+	cacheFS := inofscache.New(remoteFS, inofscache.Config{
+		AttrTTL:              attrTTL,
+		EntryTTL:             entryTTL,
+		NegativeTTL:          negEntryTTL,
+		DataTTL:              readCacheTTL,
+		MaxDirEntries:        cfg.DirCacheMaxEntries,
+		MaxDataBytes:         cfg.CacheSize,
+		DiskCacheDir:         diskCacheDir,
+		DiskCacheMaxBytes:    cfg.DiskReadCacheSize,
+		PrefetchOnReadDir:    &prefetchEnabled,
+		PrefetchMaxFiles:     cfg.PrefetchMaxFiles,
+		PrefetchMaxFileBytes: cfg.PrefetchMaxFileBytes,
+		PrefetchMaxBytes:     cfg.PrefetchMaxBytes,
+		Exclusive:            cfg.Exclusive,
+		Events:               remoteFS,
+		Budget:               memoryBudget,
+		Perf:                 sharedCounters,
+		Logger:               logger.L(),
+	})
+
+	// Layer 3: Writeback buffer (omitted when ReadOnly).
+	var (
+		dataLayer inofs.Filesystem = cacheFS
+		wbFS      *inofswb.WritebackFS
+	)
+	if !cfg.ReadOnly {
+		maxBatchCreates := cfg.WriteBackBatchMaxFiles
+		if caps != nil && caps.Capabilities.MaxBatchCreateItems > 0 {
+			if maxBatchCreates <= 0 || maxBatchCreates > caps.Capabilities.MaxBatchCreateItems {
+				maxBatchCreates = caps.Capabilities.MaxBatchCreateItems
+			}
+		}
+		stageDir := ""
+		if cacheBase != "" {
+			stageDir = cacheScopedDir(cacheBase, mountHash, "v2-stage")
+		}
+		flushInterval := cfg.FlushDebounce
+		if flushInterval < 0 || cfg.Profile == "interactive" {
+			flushInterval = 0
+		}
+		wbFS, err = inofswb.New(cacheFS, inofswb.Config{
+			Policy:                wbPolicy,
+			SyncMode:              wbSyncMode,
+			Exclusive:             cfg.Exclusive,
+			UploadConcurrency:     cfg.UploadConcurrency,
+			MaxBatchCreates:       maxBatchCreates,
+			FlushInterval:         flushInterval,
+			CommitQueueMaxPending: cfg.CommitQueueMaxPending,
+			CacheDir:              stageDir,
+			Budget:                memoryBudget,
+			Perf:                  sharedCounters,
+			Logger:                logger.L(),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("fuse: v2 writeback layer: %w", err)
+		}
+		dataLayer = wbFS
+	}
+
+	// Layer 4: Single-mount POSIX semantics (deleted-open orphans, locks, xattrs, specials).
+	spillDir := ""
+	if cacheBase != "" {
+		spillDir = cacheScopedDir(cacheBase, mountHash, "v2-orphans")
+	}
+	posixFS := inofsposix.New(dataLayer, inofsposix.Config{
+		SpillDir:   spillDir,
+		DefaultUID: &uid,
+		DefaultGID: &gid,
+	})
+
+	// Layer 5: Ultra-thin go-fuse RawFileSystem adapter wrapped by v2RuntimeFS.
+	v2 := &v2RuntimeFS{
+		remote:        remoteFS,
+		wb:            wbFS,
+		posix:         posixFS,
+		perf:          sharedCounters,
+		mountPt:       cfg.MountPoint,
+		rootTag:       remoteRoot,
+		srvTag:        cfg.Server,
+		kernelLookups: make(map[uint64]int64),
+		kernelEntries: make(map[uint64]map[viewCacheEntry]struct{}),
+	}
+	v2.Adapter = fuseadapter.New(posixFS, fuseadapter.Config{
+		FSName:        "drive9",
+		ReadOnly:      cfg.ReadOnly,
+		Exclusive:     cfg.Exclusive,
+		AttrTTL:       attrTTL,
+		EntryTTL:      entryTTL,
+		NegEntryTTL:   negEntryTTL,
+		DefaultUID:    &uid,
+		DefaultGID:    &gid,
+		Events:        remoteFS,
+		Perf:          sharedCounters,
+		Logger:        logger.L(),
+		OnEntryLookup: v2.onEntryLookup,
+		OnForget:      v2.onForget,
+	})
+
+	return &mountRuntime{
+		binding:  binding,
+		rfs:      v2,
+		syncMode: syncMode,
+		policy:   legacyPolicy,
+	}, nil
+}
+
+/* v2RuntimeFS Lifecycle, Drain, and View-Switch Bridge */
+
+// v2RuntimeFS wraps *fuseadapter.Adapter to satisfy runtimeFS for mount
+// lifecycle, control-socket drain, perf telemetry, and live view switching.
+type v2RuntimeFS struct {
+	*fuseadapter.Adapter
+
+	remote  *inofsremote.FS
+	wb      *inofswb.WritebackFS
+	posix   *inofsposix.PosixFS
+	perf    *perf.Counters
+	mountPt string
+	rootTag string
+	srvTag  string
+
+	drainMu           sync.Mutex
+	unmounted         atomic.Bool
+	shutdownRequested atomic.Bool
+	nativeSyncFSSeen  atomic.Bool
+
+	// Lightweight kernel-held reference counter and dentry set solely for
+	// live view-switch invalidation and preflight checks; never used for I/O.
+	refMu         sync.Mutex
+	kernelLookups map[uint64]int64
+	kernelEntries map[uint64]map[viewCacheEntry]struct{}
+}
+
+var _ runtimeFS = (*v2RuntimeFS)(nil)
+
+func (v *v2RuntimeFS) onEntryLookup(parent, child uint64, name string) {
+	if child <= inofs.RootIno {
+		return
+	}
+	v.refMu.Lock()
+	v.kernelLookups[child]++
+	if parent != 0 && name != "" && name != "." && name != ".." {
+		set := v.kernelEntries[child]
+		if set == nil {
+			set = make(map[viewCacheEntry]struct{}, 1)
+			v.kernelEntries[child] = set
+		}
+		set[viewCacheEntry{parent: parent, name: name}] = struct{}{}
+	}
+	v.refMu.Unlock()
+}
+
+func (v *v2RuntimeFS) onForget(ino, nlookup uint64) {
+	if ino <= inofs.RootIno || nlookup == 0 {
+		return
+	}
+	v.refMu.Lock()
+	cur := v.kernelLookups[ino]
+	if int64(nlookup) >= cur {
+		delete(v.kernelLookups, ino)
+		delete(v.kernelEntries, ino)
+	} else {
+		v.kernelLookups[ino] = cur - int64(nlookup)
+	}
+	v.refMu.Unlock()
+}
+
+func (v *v2RuntimeFS) Init2(ctx context.Context) {
+	_ = v.Start(ctx)
+}
+
+func (v *v2RuntimeFS) StartErr() error {
+	return v.Adapter.StartErr()
+}
+
+func (v *v2RuntimeFS) Stop(ctx context.Context) error {
+	return v.Adapter.Stop(ctx)
+}
+
+func (v *v2RuntimeFS) OnUnmount() {
+	v.unmounted.Store(true)
+	if v.perf != nil {
+		if summary := v.perf.SummaryString(); summary != "" {
+			fmt.Fprintf(os.Stderr, "drive9: FUSE perf summary uptime=%s\n%s",
+				v.perf.UptimeString(), summary)
+		}
+		for _, line := range v.perf.PerfLines() {
+			fmt.Fprintln(os.Stderr, line)
+		}
+	}
+	v.Adapter.OnUnmount()
+}
+
+func (v *v2RuntimeFS) SyncFs(cancel <-chan struct{}, _ *gofuse.InHeader) gofuse.Status {
+	start := time.Now()
+	v.nativeSyncFSSeen.Store(true)
+	ctx, cf := fuseCtx(cancel)
+	defer cf()
+	resp := v.Drain(ctx)
+	st := gofuse.OK
+	if !resp.OK {
+		st = drainResponseStatus(resp)
+	}
+	if v.perf != nil {
+		v.perf.RecordFuseOpByName("syncfs", st, time.Since(start), 0)
+	}
+	return st
+}
+
+func (v *v2RuntimeFS) Drain(ctx context.Context) mountcontrol.DrainResponse {
+	v.drainMu.Lock()
+	defer v.drainMu.Unlock()
+
+	startedAt := time.Now().UTC()
+	resp := mountcontrol.NewDrainResponse(v.mountPt, startedAt)
+	if srv := v.Server(); srv != nil {
+		if settings := srv.KernelSettings(); settings != nil {
+			resp.FUSEProtocolMajor = settings.Major
+			resp.FUSEProtocolMinor = settings.Minor
+		}
+	}
+	resp.NativeSyncFSSupported = v.nativeSyncFSSeen.Load()
+
+	phaseStart := time.Now()
+	err := v.Adapter.Drain(ctx)
+	phase := mountcontrol.DrainPhase{
+		Name:       "v2_inofs_drain",
+		DurationMS: time.Since(phaseStart).Milliseconds(),
+	}
+	if err != nil {
+		phase.Error = err.Error()
+		resp.Fail(classifyDrainErr(err), v.mountPt, err)
+	}
+	resp.Phases = append(resp.Phases, phase)
+
+	v.SnapshotDrainPending(&resp)
+	if resp.OK && (resp.Pending.CommitQueuePending > 0 || resp.Pending.CommitQueueBytes > 0) {
+		resp.Fail("pending_work_remaining", v.mountPt,
+			fmt.Errorf("v2 writeback: %d pending ops (%d bytes) remain",
+				resp.Pending.CommitQueuePending, resp.Pending.CommitQueueBytes))
+	}
+	resp.Finish(time.Now().UTC())
+	return resp
+}
+
+func (v *v2RuntimeFS) SnapshotDrainPending(resp *mountcontrol.DrainResponse) {
+	if resp == nil {
+		return
+	}
+	resp.Pending.OpenHandles = v.HandleCount()
+	if v.wb != nil {
+		qs := v.wb.QueueStats()
+		resp.Pending.CommitQueuePending = int(qs.PendingOps)
+		resp.Pending.CommitQueueBytes = qs.PendingBytes
+		resp.Pending.CommitQueueInFlight = int(qs.InFlightOps)
+		resp.Pending.UploaderInFlight = int(qs.InFlightOps)
+	}
+}
+
+func (v *v2RuntimeFS) QueueStats() *perf.QueueStats {
+	stats := &perf.QueueStats{
+		OpenFileHandles:      v.HandleCount(),
+		OpenDirectoryHandles: v.DirCount(),
+	}
+	if v.wb != nil {
+		qs := v.wb.QueueStats()
+		stats.CommitPending = int(qs.PendingOps)
+		stats.CommitPendingBytes = qs.PendingBytes
+		stats.UploaderInFlight = int(qs.InFlightOps)
+	}
+	return stats
+}
+
+func (v *v2RuntimeFS) HeldLockCount() int {
+	if v.posix == nil {
+		return 0
+	}
+	return v.posix.HeldLockCount()
+}
+
+func (v *v2RuntimeFS) NonRootKernelLookupCount() int {
+	v.refMu.Lock()
+	defer v.refMu.Unlock()
+	total := 0
+	for _, n := range v.kernelLookups {
+		if n > 0 {
+			total += int(n)
+		}
+	}
+	return total
+}
+
+func (v *v2RuntimeFS) MountPoint() string     { return v.mountPt }
+func (v *v2RuntimeFS) RemoteRootTag() string  { return v.rootTag }
+func (v *v2RuntimeFS) ServerTag() string      { return v.srvTag }
+func (v *v2RuntimeFS) MarkShutdownRequested() { v.shutdownRequested.Store(true) }
+func (v *v2RuntimeFS) ShutdownRequested() bool {
+	return v.shutdownRequested.Load()
+}
+func (v *v2RuntimeFS) Unmounted() bool { return v.unmounted.Load() }
+
+func (v *v2RuntimeFS) ViewSwitchPreflight() ReexecPreflightResult {
+	var refusals []ReexecRefusal
+	refuse := func(gate, reason string, count int) {
+		refusals = append(refusals, ReexecRefusal{Gate: gate, Reason: reason, Count: count})
+	}
+	if n := v.HandleCount(); n > 0 {
+		refuse("file_handles", "open file handles exist", n)
+	}
+	if n := v.DirCount(); n > 0 {
+		refuse("dir_handles", "open directory handles exist", n)
+	}
+	if n := v.NonRootKernelLookupCount(); n > 0 {
+		refuse("inode_nlookup", "non-root inodes have positive kernel lookup refs", n)
+	}
+	if n := v.HeldLockCount(); n > 0 {
+		refuse("fuse_locks", "FUSE locks are held", n)
+	}
+	if v.posix != nil {
+		if n := v.posix.Orphans().Len(); n > 0 {
+			refuse("orphans", "deleted-open orphan files exist", n)
+		}
+		if n := v.posix.SpecialCount(); n > 0 {
+			refuse("specials", "mount-local special files exist", n)
+		}
+		if n := v.posix.XattrCount(); n > 0 {
+			refuse("xattrs", "session-local extended attributes exist", n)
+		}
+	}
+	return ReexecPreflightResult{OK: len(refusals) == 0, Refusals: refusals}
+}
+
+func (v *v2RuntimeFS) ViewCachePlan() (viewCacheInvalidation, error) {
+	inoSet := map[uint64]struct{}{gofuse.FUSE_ROOT_ID: {}}
+	entrySet := make(map[viewCacheEntry]struct{})
+
+	v.refMu.Lock()
+	for ino, cnt := range v.kernelLookups {
+		if cnt > 0 {
+			inoSet[ino] = struct{}{}
+		}
+	}
+	for _, entries := range v.kernelEntries {
+		for e := range entries {
+			entrySet[e] = struct{}{}
+		}
+	}
+	v.refMu.Unlock()
+
+	if v.remote != nil {
+		for _, ino := range v.remote.SnapshotInos() {
+			inoSet[ino] = struct{}{}
+		}
+	}
+
+	plan := viewCacheInvalidation{
+		inodes:  make([]uint64, 0, len(inoSet)),
+		entries: make([]viewCacheEntry, 0, len(entrySet)),
+	}
+	for ino := range inoSet {
+		plan.inodes = append(plan.inodes, ino)
+	}
+	for entry := range entrySet {
+		plan.entries = append(plan.entries, entry)
+	}
+	sort.Slice(plan.inodes, func(i, j int) bool { return plan.inodes[i] < plan.inodes[j] })
+	sort.Slice(plan.entries, func(i, j int) bool {
+		a, b := plan.entries[i], plan.entries[j]
+		return a.parent < b.parent || a.parent == b.parent && a.name < b.name
+	})
+	return plan, nil
+}

@@ -72,7 +72,7 @@ func (s *mountViewSwitch) toolMounts(ctx context.Context, update *mountcontrol.T
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f := s.current.fs
-	if f.tools == nil {
+	if f == nil || f.tools == nil {
 		return nil, errors.New("mount has not enabled published tools")
 	}
 	var selection map[string]string
@@ -374,7 +374,7 @@ func (s *mountViewSwitch) drain(ctx context.Context) mountcontrol.DrainResponse 
 		resp.Finish(time.Now().UTC())
 		return resp
 	}
-	return s.current.fs.Drain(ctx)
+	return s.current.runtimeFS().Drain(ctx)
 }
 
 func (s *mountViewSwitch) apply(ctx context.Context, req mountcontrol.SwitchRequest) mountcontrol.SwitchResponse {
@@ -597,16 +597,16 @@ func (s *mountViewSwitch) executeSwitchPrecheckedLocked(
 			s.pendingPause = p
 		}
 		plan = s.pendingPlan
-		if len(plan.inodes) == 0 && s.current != nil && s.current.fs != nil {
+		if len(plan.inodes) == 0 && s.current.runtimeFS() != nil {
 			var perr error
-			plan, perr = prepareViewCacheInvalidation(s.current.fs.inodes.Snapshot())
+			plan, perr = s.current.runtimeFS().ViewCachePlan()
 			if perr != nil {
 				return switchErrResp(req, mountcontrol.CodeSwitchPrepareFailed, "PREPARE_FAILED", perr)
 			}
 		}
 	} else {
 		var perr error
-		pause, plan, perr = s.adapter.prepareViewSwitch(ctx, s.current.fs, s.notifier, s.fence)
+		pause, plan, perr = s.adapter.prepareViewSwitch(ctx, s.current.runtimeFS(), s.notifier, s.fence)
 		if perr != nil {
 			return classifyPreDecisionError(req, perr)
 		}
@@ -692,7 +692,7 @@ func (s *mountViewSwitch) executeSwitchPrecheckedLocked(
 	var decideErr error
 	idleErr := pause.atIdle(ctx, func() error {
 		if !recoveringFromRevoked {
-			if cerr := s.adapter.checkViewSwitch(s.current.fs); cerr != nil {
+			if cerr := s.adapter.checkViewSwitch(s.current.runtimeFS()); cerr != nil {
 				return cerr
 			}
 		}

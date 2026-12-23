@@ -1,0 +1,1241 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"syscall"
+	"time"
+)
+
+/* View and Inode Kind Types */
+
+// V2MetaViewKind selects the filesystem view addressed by /v2/meta/* requests.
+type V2MetaViewKind string
+
+const (
+	V2MetaViewMain      V2MetaViewKind = "main"
+	V2MetaViewWorking   V2MetaViewKind = "working"
+	V2MetaViewPublished V2MetaViewKind = "published"
+)
+
+// V2MetaView is the on-wire view envelope carried by /v2/meta/* requests and
+// returned by GET /v2/meta/capabilities.
+type V2MetaView struct {
+	Kind    V2MetaViewKind `json:"kind"`
+	LayerID string         `json:"layer_id,omitempty"`
+}
+
+// V2MetaKind identifies the POSIX entry type of a /v2/meta/* node.
+type V2MetaKind string
+
+const (
+	V2MetaKindFile    V2MetaKind = "file"
+	V2MetaKindDir     V2MetaKind = "dir"
+	V2MetaKindSymlink V2MetaKind = "symlink"
+)
+
+// Commit-write mode constants for POST /v2/meta/commit-write.
+const (
+	V2MetaCommitReplaceInline = "replace_inline"
+	V2MetaCommitPatchInline   = "patch_inline"
+	V2MetaCommitPatchExtent   = "patch_extent"
+)
+
+// Per-item status values returned by POST /v2/meta/batch-read.
+const (
+	V2MetaBatchStatusOK           = "OK"
+	V2MetaBatchStatusNotInline    = "NOT_INLINE"
+	V2MetaBatchStatusTooLarge     = "TOO_LARGE"
+	V2MetaBatchStatusNotFound     = "NOT_FOUND"
+	V2MetaBatchStatusAccessDenied = "ACCESS_DENIED"
+)
+
+// Machine-readable error codes returned by /v2/meta/* endpoints.
+const (
+	V2MetaErrCodeUnauthorized        = "UNAUTHORIZED"
+	V2MetaErrCodeReadOnly            = "READ_ONLY"
+	V2MetaErrCodeAccessDenied        = "ACCESS_DENIED"
+	V2MetaErrCodeNotFound            = "NOT_FOUND"
+	V2MetaErrCodeNameTooLong         = "NAME_TOO_LONG"
+	V2MetaErrCodeAlreadyExists       = "ALREADY_EXISTS"
+	V2MetaErrCodeNotEmpty            = "NOT_EMPTY"
+	V2MetaErrCodeNotADirectory       = "NOT_A_DIRECTORY"
+	V2MetaErrCodeIsADirectory        = "IS_A_DIRECTORY"
+	V2MetaErrCodeRevisionConflict    = "REVISION_CONFLICT"
+	V2MetaErrCodePreconditionFailed  = "PRECONDITION_FAILED"
+	V2MetaErrCodeAuthzFanoutExceeded = "AUTHZ_FANOUT_EXCEEDED"
+	V2MetaErrCodeLayoutConflict      = "LAYOUT_CONFLICT"
+	V2MetaErrCodeIdempotencyConflict = "IDEMPOTENCY_CONFLICT"
+	V2MetaErrCodeCompactRequired     = "EXTENT_COMPACT_REQUIRED"
+	V2MetaErrCodeLayerFenceMismatch  = "LAYER_FENCE_MISMATCH"
+	V2MetaErrCodeUploadExpired       = "UPLOAD_EXPIRED"
+	V2MetaErrCodePayloadTooLarge     = "PAYLOAD_TOO_LARGE"
+	V2MetaErrCodeRangeNotSatisfiable = "RANGE_NOT_SATISFIABLE"
+	V2MetaErrCodeBudgetExceeded      = "BUDGET_EXCEEDED"
+	V2MetaErrCodeQuotaExceeded       = "QUOTA_EXCEEDED"
+	V2MetaErrCodeInvalidArgument     = "INVALID_ARGUMENT"
+	V2MetaErrCodeViewNotImplemented  = "VIEW_NOT_IMPLEMENTED"
+	V2MetaErrCodeExtentBlockDeleting = "extent_block_deleting"
+	V2MetaErrCodeSchemaConverging    = "schema_converging"
+	V2MetaErrCodeTimeout             = "TIMEOUT"
+	V2MetaErrCodeCanceled            = "CANCELED"
+	V2MetaErrCodeInternal            = "INTERNAL"
+)
+
+/* Wire Request and Response Types */
+
+// V2MetaAttr is the canonical inode attribute object returned by /v2/meta/*.
+type V2MetaAttr struct {
+	NodeID        string            `json:"node_id"`
+	Kind          V2MetaKind        `json:"kind"`
+	Size          int64             `json:"size"`
+	Revision      int64             `json:"revision"`
+	Mode          uint32            `json:"mode"`
+	Nlink         uint32            `json:"nlink"`
+	StorageType   string            `json:"storage_type,omitempty"`
+	ContentLayout string            `json:"content_layout,omitempty"`
+	ResourceID    string            `json:"resource_id,omitempty"`
+	ContentType   string            `json:"content_type,omitempty"`
+	Checksum      string            `json:"checksum_sha256,omitempty"`
+	MtimeMs       int64             `json:"mtime_ms"`
+	CtimeMs       int64             `json:"ctime_ms"`
+	Tags          map[string]string `json:"tags,omitempty"`
+	Virtual       bool              `json:"virtual,omitempty"`
+}
+
+// V2MetaErrorResponse is the JSON error envelope returned by /v2/meta/*
+// endpoints and embedded per item in V2MetaBatchCreateResult.
+type V2MetaErrorResponse struct {
+	Code    string `json:"code"`
+	Errno   int    `json:"errno"`
+	Message string `json:"message"`
+	Remedy  string `json:"remedy,omitempty"`
+}
+
+// ToError converts a per-item error payload into a structured *V2MetaError.
+func (r *V2MetaErrorResponse) ToError(statusCode int) *V2MetaError {
+	if r == nil {
+		return nil
+	}
+	return &V2MetaError{
+		StatusCode: statusCode,
+		Code:       r.Code,
+		Errno:      r.Errno,
+		Message:    r.Message,
+		Remedy:     r.Remedy,
+	}
+}
+
+// V2MetaCapabilitiesResponse is returned by GET /v2/meta/capabilities.
+type V2MetaCapabilitiesResponse struct {
+	DriveID        string             `json:"drive_id"`
+	View           V2MetaView         `json:"view"`
+	BaseRootPath   string             `json:"base_root_path"`
+	SupportedViews []string           `json:"supported_views"`
+	RootID         string             `json:"root_id"`
+	ReadOnly       bool               `json:"read_only"`
+	PseudoRoots    []string           `json:"pseudo_roots"`
+	EventSeq       int64              `json:"event_seq"`
+	Capabilities   V2MetaCapabilities `json:"capabilities"`
+}
+
+// V2MetaCapabilities advertises limits and supported features for /v2/meta/*.
+type V2MetaCapabilities struct {
+	InlineThreshold      int64 `json:"inline_threshold"`
+	MaxInlineBytes       int64 `json:"max_inline_bytes"`
+	MaxBlockSize         int64 `json:"max_block_size"`
+	ChunkWindowSize      int64 `json:"chunk_window_size"`
+	MaxPresignTTLSeconds int   `json:"max_presign_ttl_seconds"`
+	MaxReadPlanBlocks    int   `json:"max_read_plan_blocks"`
+	MaxCommitWrites      int   `json:"max_commit_writes"`
+	MaxBatchReadItems    int   `json:"max_batch_read_items"`
+	MaxBatchReadBytes    int   `json:"max_batch_read_bytes"`
+	MaxBatchCreateItems  int   `json:"max_batch_create_items"`
+	MaxBatchCreateBytes  int64 `json:"max_batch_create_bytes"`
+	LookupRelPath        bool  `json:"lookup_rel_path"`
+	Symlink              bool  `json:"symlink"`
+	AppendLog            bool  `json:"append_log"`
+	Xattr                bool  `json:"xattr"`
+	Flock                bool  `json:"flock"`
+}
+
+// V2MetaLookupRequest resolves a single child name or relative path from ParentID.
+type V2MetaLookupRequest struct {
+	View     V2MetaView `json:"view,omitzero"`
+	ParentID string     `json:"parent_id"`
+	Name     string     `json:"name,omitempty"`
+	RelPath  string     `json:"rel_path,omitempty"`
+}
+
+// V2MetaLookupResponse is returned by POST /v2/meta/lookup.
+type V2MetaLookupResponse struct {
+	Attr  V2MetaAttr         `json:"attr"`
+	Chain []V2MetaLookupStep `json:"chain,omitempty"`
+}
+
+// V2MetaLookupStep describes one resolved segment in a rel_path lookup chain.
+type V2MetaLookupStep struct {
+	ParentID string     `json:"parent_id"`
+	Name     string     `json:"name"`
+	Attr     V2MetaAttr `json:"attr"`
+}
+
+// V2MetaGetAttrRequest fetches attributes for a node ID.
+type V2MetaGetAttrRequest struct {
+	View        V2MetaView `json:"view,omitzero"`
+	NodeID      string     `json:"node_id"`
+	IncludeTags bool       `json:"include_tags,omitempty"`
+}
+
+// V2MetaAttrResponse wraps a single V2MetaAttr response payload.
+type V2MetaAttrResponse struct {
+	Attr V2MetaAttr `json:"attr"`
+}
+
+// V2MetaGetAttrResponse is the response type for POST /v2/meta/getattr.
+type V2MetaGetAttrResponse = V2MetaAttrResponse
+
+// V2MetaCreateResponse is the response type for POST /v2/meta/create.
+type V2MetaCreateResponse = V2MetaAttrResponse
+
+// V2MetaReadDirRequest lists entries of DirID with cursor pagination.
+type V2MetaReadDirRequest struct {
+	View         V2MetaView `json:"view,omitzero"`
+	DirID        string     `json:"dir_id"`
+	Cursor       string     `json:"cursor,omitempty"`
+	Limit        int        `json:"limit,omitempty"`
+	IncludeAttrs bool       `json:"include_attrs,omitempty"`
+}
+
+// V2MetaReadDirResponse is returned by POST /v2/meta/readdir.
+type V2MetaReadDirResponse struct {
+	Entries    []V2MetaDirEntry `json:"entries"`
+	NextCursor string           `json:"next_cursor"`
+}
+
+// V2MetaDirEntry is a single directory entry returned by POST /v2/meta/readdir.
+type V2MetaDirEntry struct {
+	Name    string      `json:"name"`
+	NodeID  string      `json:"node_id"`
+	Kind    V2MetaKind  `json:"kind"`
+	Attr    *V2MetaAttr `json:"attr,omitempty"`
+	Virtual bool        `json:"virtual,omitempty"`
+}
+
+// V2MetaReadLinkRequest reads the target of a symlink node.
+type V2MetaReadLinkRequest struct {
+	View   V2MetaView `json:"view,omitzero"`
+	NodeID string     `json:"node_id"`
+}
+
+// V2MetaReadLinkResponse is returned by POST /v2/meta/readlink.
+type V2MetaReadLinkResponse struct {
+	Target string `json:"target"`
+}
+
+// V2MetaReadPlanRequest requests inline bytes or presigned extent descriptors.
+type V2MetaReadPlanRequest struct {
+	View             V2MetaView `json:"view,omitzero"`
+	NodeID           string     `json:"node_id"`
+	Offset           int64      `json:"offset,omitempty"`
+	Length           int64      `json:"length,omitempty"`
+	ExpectedRevision int64      `json:"expected_revision,omitempty"`
+}
+
+// V2MetaReadPlanResponse is returned by POST /v2/meta/read-plan.
+type V2MetaReadPlanResponse struct {
+	Attr             V2MetaAttr         `json:"attr"`
+	InlineDataBase64 string             `json:"inline_data_base64"`
+	Extents          []V2MetaReadExtent `json:"extents"`
+	ExpiresAtMs      int64              `json:"expires_at_ms"`
+	NextOffset       int64              `json:"next_offset"`
+}
+
+// V2MetaReadExtent describes one byte span in a V2MetaReadPlanResponse.
+type V2MetaReadExtent struct {
+	FileOffset   int64             `json:"file_offset"`
+	Length       int64             `json:"length"`
+	IsHole       bool              `json:"is_hole"`
+	URL          string            `json:"url"`
+	Headers      map[string]string `json:"headers"`
+	ObjectOffset int64             `json:"object_offset"`
+	BlockKey     string            `json:"block_key"`
+}
+
+// V2MetaBatchReadRequest fetches inline content for multiple node IDs.
+type V2MetaBatchReadRequest struct {
+	View    V2MetaView `json:"view,omitzero"`
+	NodeIDs []string   `json:"node_ids"`
+}
+
+// V2MetaBatchReadResponse is returned by POST /v2/meta/batch-read.
+type V2MetaBatchReadResponse struct {
+	Items []V2MetaBatchItem `json:"items"`
+}
+
+// V2MetaBatchItem is one per-node result from POST /v2/meta/batch-read.
+type V2MetaBatchItem struct {
+	NodeID           string `json:"node_id"`
+	Status           string `json:"status"`
+	InlineDataBase64 string `json:"inline_data_base64"`
+	Revision         int64  `json:"revision"`
+}
+
+// V2MetaCreateRequest creates (or opens when Exclusive is false) a file under ParentID.
+type V2MetaCreateRequest struct {
+	View                    V2MetaView `json:"view,omitzero"`
+	ParentID                string     `json:"parent_id"`
+	Name                    string     `json:"name"`
+	Mode                    *uint32    `json:"mode,omitempty"`
+	Layout                  string     `json:"layout,omitempty"`
+	Exclusive               bool       `json:"exclusive,omitempty"`
+	InitialInlineDataBase64 string     `json:"initial_inline_data_base64,omitempty"`
+	ContentType             string     `json:"content_type,omitempty"`
+}
+
+// V2MetaBatchCreateRequest creates multiple entries in a single batch call.
+type V2MetaBatchCreateRequest struct {
+	View  V2MetaView              `json:"view,omitzero"`
+	Items []V2MetaBatchCreateItem `json:"items"`
+}
+
+// V2MetaBatchCreateItem describes one entry to create inside V2MetaBatchCreateRequest.
+type V2MetaBatchCreateItem struct {
+	ParentID                string     `json:"parent_id"`
+	Name                    string     `json:"name"`
+	Kind                    V2MetaKind `json:"kind,omitempty"`
+	Mode                    *uint32    `json:"mode,omitempty"`
+	Layout                  string     `json:"layout,omitempty"`
+	Exclusive               bool       `json:"exclusive,omitempty"`
+	InitialInlineDataBase64 string     `json:"initial_inline_data_base64,omitempty"`
+	ContentType             string     `json:"content_type,omitempty"`
+	Target                  string     `json:"target,omitempty"`
+	MtimeMs                 *int64     `json:"mtime_ms,omitempty"`
+}
+
+// V2MetaBatchCreateResponse is returned by POST /v2/meta/batch-create.
+type V2MetaBatchCreateResponse struct {
+	Items []V2MetaBatchCreateResult `json:"items"`
+}
+
+// V2MetaBatchCreateResult holds the per-item outcome of POST /v2/meta/batch-create.
+type V2MetaBatchCreateResult struct {
+	Attr  *V2MetaAttr          `json:"attr,omitempty"`
+	Error *V2MetaErrorResponse `json:"error,omitempty"`
+}
+
+// V2MetaMkdirRequest creates a directory under ParentID.
+type V2MetaMkdirRequest struct {
+	View     V2MetaView `json:"view,omitzero"`
+	ParentID string     `json:"parent_id"`
+	Name     string     `json:"name"`
+	Mode     *uint32    `json:"mode,omitempty"`
+}
+
+// V2MetaSymlinkRequest creates a symlink under ParentID pointing to Target.
+type V2MetaSymlinkRequest struct {
+	View     V2MetaView `json:"view,omitzero"`
+	ParentID string     `json:"parent_id"`
+	Name     string     `json:"name"`
+	Target   string     `json:"target"`
+}
+
+// V2MetaLinkRequest creates a hardlink to SrcNodeID under DstParentID.
+type V2MetaLinkRequest struct {
+	View        V2MetaView `json:"view,omitzero"`
+	SrcNodeID   string     `json:"src_node_id"`
+	DstParentID string     `json:"dst_parent_id"`
+	DstName     string     `json:"dst_name"`
+}
+
+// V2MetaSetAttrRequest updates mode, size, mtime, and/or tags on NodeID.
+// A nil Tags map preserves existing tags; a non-nil empty map clears user tags.
+type V2MetaSetAttrRequest struct {
+	View             V2MetaView        `json:"view,omitzero"`
+	NodeID           string            `json:"node_id"`
+	ExpectedRevision int64             `json:"expected_revision,omitempty"`
+	Mode             *uint32           `json:"mode,omitempty"`
+	Size             *int64            `json:"size,omitempty"`
+	MtimeMs          *int64            `json:"mtime_ms,omitempty"`
+	Tags             map[string]string `json:"tags,omitzero"`
+}
+
+// V2MetaAllocWriteRequest allocates an extent upload session and presigned PUT URLs.
+type V2MetaAllocWriteRequest struct {
+	View             V2MetaView         `json:"view,omitzero"`
+	NodeID           string             `json:"node_id"`
+	ExpectedRevision int64              `json:"expected_revision"`
+	NewSize          int64              `json:"new_size"`
+	IdempotencyKey   string             `json:"idempotency_key,omitempty"`
+	Blocks           []V2MetaDirtyBlock `json:"blocks"`
+}
+
+// V2MetaDirtyBlock declares one content-addressed dirty block for alloc-write.
+type V2MetaDirtyBlock struct {
+	Chunk  uint32 `json:"chunk"`
+	Off    uint32 `json:"off"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+// V2MetaAllocWriteResponse is returned by POST /v2/meta/alloc-write and
+// POST /v2/meta/alloc-write/refresh.
+type V2MetaAllocWriteResponse struct {
+	UploadID          string             `json:"upload_id"`
+	ExpiresAtMs       int64              `json:"expires_at_ms"`
+	URLExpiresAtMs    int64              `json:"url_expires_at_ms"`
+	Blocks            []V2MetaWriteBlock `json:"blocks"`
+	CommittedRevision int64              `json:"committed_revision,omitempty"`
+}
+
+// V2MetaAllocWriteRefreshResponse is the response type for POST /v2/meta/alloc-write/refresh.
+type V2MetaAllocWriteRefreshResponse = V2MetaAllocWriteResponse
+
+// V2MetaWriteBlock describes one presigned upload target in V2MetaAllocWriteResponse.
+type V2MetaWriteBlock struct {
+	Chunk      uint32            `json:"chunk"`
+	Off        uint32            `json:"off"`
+	Size       int64             `json:"size"`
+	SHA256     string            `json:"sha256"`
+	BlockKey   string            `json:"block_key"`
+	SkipUpload bool              `json:"skip_upload"`
+	URL        string            `json:"url"`
+	Headers    map[string]string `json:"headers"`
+}
+
+// V2MetaAllocWriteRefreshRequest refreshes presigned PUT URLs for an existing upload.
+type V2MetaAllocWriteRefreshRequest struct {
+	View     V2MetaView           `json:"view,omitzero"`
+	NodeID   string               `json:"node_id"`
+	UploadID string               `json:"upload_id"`
+	Blocks   []V2MetaRefreshBlock `json:"blocks"`
+}
+
+// V2MetaRefreshBlock identifies one previously authorized block digest to re-sign.
+type V2MetaRefreshBlock struct {
+	SHA256 string `json:"sha256"`
+}
+
+// V2MetaCommitWriteRequest commits an inline or extent write to NodeID.
+type V2MetaCommitWriteRequest struct {
+	View             V2MetaView    `json:"view,omitzero"`
+	NodeID           string        `json:"node_id"`
+	Mode             string        `json:"mode"`
+	ExpectedRevision int64         `json:"expected_revision"`
+	InlineOffset     int64         `json:"inline_offset,omitempty"`
+	InlineDataBase64 string        `json:"inline_data_base64,omitempty"`
+	UploadID         string        `json:"upload_id,omitempty"`
+	NewSize          int64         `json:"new_size,omitempty"`
+	Slices           []V2MetaSlice `json:"slices,omitempty"`
+}
+
+// V2MetaSlice maps one uploaded content-addressed block into an extent chunk.
+type V2MetaSlice struct {
+	Chunk     uint32 `json:"chunk"`
+	Off       uint32 `json:"off"`
+	Len       uint32 `json:"len"`
+	BOff      uint32 `json:"boff"`
+	BlockKey  string `json:"block_key"`
+	BlockSize int64  `json:"block_size"`
+}
+
+// V2MetaCommitWriteResponse is returned by POST /v2/meta/commit-write.
+type V2MetaCommitWriteResponse struct {
+	Attr              *V2MetaAttr `json:"attr,omitempty"`
+	CommittedRevision int64       `json:"committed_revision"`
+	FileID            string      `json:"file_id"`
+}
+
+// V2MetaAppendRequest appends bytes to an append_log file with triple CAS.
+type V2MetaAppendRequest struct {
+	View             V2MetaView `json:"view,omitzero"`
+	NodeID           string     `json:"node_id"`
+	ExpectedRevision int64      `json:"expected_revision"`
+	ExpectedSize     int64      `json:"expected_size"`
+	ExpectedResource string     `json:"expected_resource"`
+	DataBase64       string     `json:"data_base64"`
+}
+
+// V2MetaAppendResponse is returned by POST /v2/meta/append.
+type V2MetaAppendResponse struct {
+	Attr              *V2MetaAttr `json:"attr,omitempty"`
+	CommittedRevision int64       `json:"committed_revision"`
+	Size              int64       `json:"size"`
+	ResourceID        string      `json:"resource_id"`
+}
+
+// V2MetaUnlinkRequest unlinks a file or symlink dentry from ParentID.
+type V2MetaUnlinkRequest struct {
+	View           V2MetaView `json:"view,omitzero"`
+	ParentID       string     `json:"parent_id"`
+	Name           string     `json:"name"`
+	ExpectedNodeID string     `json:"expected_node_id,omitempty"`
+}
+
+// V2MetaRmdirRequest removes an empty directory dentry from ParentID.
+type V2MetaRmdirRequest struct {
+	View           V2MetaView `json:"view,omitzero"`
+	ParentID       string     `json:"parent_id"`
+	Name           string     `json:"name"`
+	ExpectedNodeID string     `json:"expected_node_id,omitempty"`
+}
+
+// V2MetaRenameFileRequest atomically renames a file or symlink dentry.
+type V2MetaRenameFileRequest struct {
+	View                V2MetaView `json:"view,omitzero"`
+	SrcParentID         string     `json:"src_parent_id"`
+	SrcName             string     `json:"src_name"`
+	DstParentID         string     `json:"dst_parent_id"`
+	DstName             string     `json:"dst_name"`
+	ExpectedSrcNodeID   string     `json:"expected_src_node_id,omitempty"`
+	NoReplace           bool       `json:"noreplace,omitempty"`
+	ExpectedDstNodeID   string     `json:"expected_dst_node_id,omitempty"`
+	ExpectedDstRevision int64      `json:"expected_dst_revision,omitempty"`
+}
+
+// V2MetaRenameDirRequest atomically renames a directory dentry.
+type V2MetaRenameDirRequest struct {
+	View              V2MetaView `json:"view,omitzero"`
+	SrcParentID       string     `json:"src_parent_id"`
+	SrcName           string     `json:"src_name"`
+	DstParentID       string     `json:"dst_parent_id"`
+	DstName           string     `json:"dst_name"`
+	ExpectedSrcNodeID string     `json:"expected_src_node_id,omitempty"`
+	ReplaceEmptyDest  bool       `json:"replace_empty_dest,omitempty"`
+}
+
+// V2MetaOKResponse is returned by unlink, rmdir, rename-file, and rename-dir.
+type V2MetaOKResponse struct {
+	OK bool `json:"ok"`
+}
+
+/* Structured Error Type and Classifiers */
+
+// V2MetaError represents a non-2xx HTTP response from a /v2/meta/* endpoint.
+type V2MetaError struct {
+	StatusCode int
+	Code       string
+	Errno      int
+	Message    string
+	Remedy     string
+	RetryAfter time.Duration
+	RateLimit  *RateLimitInfo
+}
+
+func (e *V2MetaError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	if e.Code != "" && e.Message != "" {
+		if e.Errno != 0 {
+			return fmt.Sprintf("v2/meta HTTP %d %s (errno %d): %s", e.StatusCode, e.Code, e.Errno, e.Message)
+		}
+		return fmt.Sprintf("v2/meta HTTP %d %s: %s", e.StatusCode, e.Code, e.Message)
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("v2/meta HTTP %d: %s", e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("v2/meta HTTP %d", e.StatusCode)
+}
+
+// Unwrap maps /v2/meta/* wire codes and Linux-ABI errno numbers to portable
+// syscall.Errno values so errors.Is works across Linux and macOS.
+func (e *V2MetaError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	if mapped := v2MetaCodeToSyscall(e.Code); mapped != 0 {
+		return mapped
+	}
+	if mapped := v2MetaLinuxErrnoToSyscall(e.Errno); mapped != 0 {
+		return mapped
+	}
+	switch e.StatusCode {
+	case http.StatusNotFound:
+		return syscall.ENOENT
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return syscall.EACCES
+	case http.StatusNotImplemented:
+		return syscall.ENOSYS
+	case http.StatusGone:
+		return syscall.ESTALE
+	case http.StatusGatewayTimeout:
+		return syscall.ETIMEDOUT
+	case http.StatusInsufficientStorage:
+		return syscall.EDQUOT
+	case http.StatusBadRequest:
+		return syscall.EINVAL
+	case http.StatusInternalServerError:
+		return syscall.EIO
+	}
+	return nil
+}
+
+// Is supports errors.Is(err, ErrConflict) for HTTP 409 responses.
+func (e *V2MetaError) Is(target error) bool {
+	if e == nil {
+		return false
+	}
+	return target == ErrConflict && e.StatusCode == http.StatusConflict
+}
+
+func v2MetaCodeToSyscall(code string) syscall.Errno {
+	switch code {
+	case V2MetaErrCodeNotFound:
+		return syscall.ENOENT
+	case V2MetaErrCodeAlreadyExists:
+		return syscall.EEXIST
+	case V2MetaErrCodeAccessDenied, V2MetaErrCodeUnauthorized:
+		return syscall.EACCES
+	case V2MetaErrCodeReadOnly:
+		return syscall.EROFS
+	case V2MetaErrCodeNotEmpty:
+		return syscall.ENOTEMPTY
+	case V2MetaErrCodeNotADirectory:
+		return syscall.ENOTDIR
+	case V2MetaErrCodeIsADirectory:
+		return syscall.EISDIR
+	case V2MetaErrCodeNameTooLong:
+		return syscall.ENAMETOOLONG
+	case V2MetaErrCodeViewNotImplemented:
+		return syscall.ENOSYS
+	case V2MetaErrCodeInvalidArgument, V2MetaErrCodeLayoutConflict,
+		V2MetaErrCodeIdempotencyConflict, V2MetaErrCodeRangeNotSatisfiable:
+		return syscall.EINVAL
+	case V2MetaErrCodePayloadTooLarge:
+		return syscall.EFBIG
+	case V2MetaErrCodeBudgetExceeded:
+		return syscall.ENOSPC
+	case V2MetaErrCodeQuotaExceeded:
+		return syscall.EDQUOT
+	case V2MetaErrCodeUploadExpired:
+		return syscall.ESTALE
+	case V2MetaErrCodeTimeout:
+		return syscall.ETIMEDOUT
+	case V2MetaErrCodeCanceled:
+		return syscall.ECANCELED
+	case V2MetaErrCodeRevisionConflict, V2MetaErrCodePreconditionFailed,
+		V2MetaErrCodeAuthzFanoutExceeded, V2MetaErrCodeCompactRequired,
+		V2MetaErrCodeLayerFenceMismatch, V2MetaErrCodeExtentBlockDeleting,
+		V2MetaErrCodeSchemaConverging:
+		return syscall.EAGAIN
+	case V2MetaErrCodeInternal:
+		return syscall.EIO
+	default:
+		return 0
+	}
+}
+
+func v2MetaLinuxErrnoToSyscall(errno int) syscall.Errno {
+	switch errno {
+	case 2:
+		return syscall.ENOENT
+	case 5:
+		return syscall.EIO
+	case 11:
+		return syscall.EAGAIN
+	case 13:
+		return syscall.EACCES
+	case 17:
+		return syscall.EEXIST
+	case 20:
+		return syscall.ENOTDIR
+	case 21:
+		return syscall.EISDIR
+	case 22:
+		return syscall.EINVAL
+	case 27:
+		return syscall.EFBIG
+	case 28:
+		return syscall.ENOSPC
+	case 30:
+		return syscall.EROFS
+	case 36:
+		return syscall.ENAMETOOLONG
+	case 38:
+		return syscall.ENOSYS
+	case 39:
+		return syscall.ENOTEMPTY
+	case 110:
+		return syscall.ETIMEDOUT
+	case 116:
+		return syscall.ESTALE
+	case 122:
+		return syscall.EDQUOT
+	case 125:
+		return syscall.ECANCELED
+	default:
+		return 0
+	}
+}
+
+// IsV2MetaNotFound reports whether err is a /v2/meta/* NOT_FOUND / 404 error.
+func IsV2MetaNotFound(err error) bool {
+	var me *V2MetaError
+	return errors.As(err, &me) && (me.StatusCode == http.StatusNotFound || me.Code == V2MetaErrCodeNotFound)
+}
+
+// IsV2MetaConflict reports whether err is an HTTP 409 /v2/meta/* conflict error.
+func IsV2MetaConflict(err error) bool {
+	var me *V2MetaError
+	return errors.As(err, &me) && me.StatusCode == http.StatusConflict
+}
+
+// IsV2MetaLayoutConflict reports whether err is a LAYOUT_CONFLICT error.
+func IsV2MetaLayoutConflict(err error) bool {
+	var me *V2MetaError
+	return errors.As(err, &me) && me.Code == V2MetaErrCodeLayoutConflict
+}
+
+// IsV2MetaRevisionConflict reports whether err is a REVISION_CONFLICT error.
+func IsV2MetaRevisionConflict(err error) bool {
+	var me *V2MetaError
+	return errors.As(err, &me) && me.Code == V2MetaErrCodeRevisionConflict
+}
+
+// IsV2MetaCompactRequired reports whether err is an EXTENT_COMPACT_REQUIRED error.
+func IsV2MetaCompactRequired(err error) bool {
+	var me *V2MetaError
+	return errors.As(err, &me) && me.Code == V2MetaErrCodeCompactRequired
+}
+
+// IsV2MetaUnsupported reports whether err indicates /v2/meta/* or the requested
+// view is not implemented on the server (HTTP 404 or 501).
+func IsV2MetaUnsupported(err error) bool {
+	var me *V2MetaError
+	return errors.As(err, &me) && (me.StatusCode == http.StatusNotFound || me.StatusCode == http.StatusNotImplemented)
+}
+
+// IsV2MetaPreconditionFailed reports whether err is a PRECONDITION_FAILED error.
+func IsV2MetaPreconditionFailed(err error) bool {
+	var me *V2MetaError
+	return errors.As(err, &me) && me.Code == V2MetaErrCodePreconditionFailed
+}
+
+// IsV2MetaAlreadyExists reports whether err is an ALREADY_EXISTS error.
+func IsV2MetaAlreadyExists(err error) bool {
+	var me *V2MetaError
+	return errors.As(err, &me) && me.Code == V2MetaErrCodeAlreadyExists
+}
+
+// IsV2MetaUploadExpired reports whether err is an UPLOAD_EXPIRED / 410 error.
+func IsV2MetaUploadExpired(err error) bool {
+	var me *V2MetaError
+	return errors.As(err, &me) && (me.StatusCode == http.StatusGone || me.Code == V2MetaErrCodeUploadExpired)
+}
+
+// IsV2MetaReadOnly reports whether err is a READ_ONLY error.
+func IsV2MetaReadOnly(err error) bool {
+	var me *V2MetaError
+	return errors.As(err, &me) && me.Code == V2MetaErrCodeReadOnly
+}
+
+// IsV2MetaUnauthorized reports whether err is an HTTP 401 UNAUTHORIZED error.
+func IsV2MetaUnauthorized(err error) bool {
+	var me *V2MetaError
+	return errors.As(err, &me) && (me.StatusCode == http.StatusUnauthorized || me.Code == V2MetaErrCodeUnauthorized)
+}
+
+// IsV2MetaAccessDenied reports whether err is an ACCESS_DENIED error.
+func IsV2MetaAccessDenied(err error) bool {
+	var me *V2MetaError
+	return errors.As(err, &me) && me.Code == V2MetaErrCodeAccessDenied
+}
+
+/* Client RPC Methods (All 21 /v2/meta/* Endpoints) */
+
+// V2MetaCapabilities calls GET /v2/meta/capabilities for view.
+func (c *Client) V2MetaCapabilities(ctx context.Context, view V2MetaView) (*V2MetaCapabilitiesResponse, error) {
+	endpoint := "/v2/meta/capabilities"
+	q := url.Values{}
+	if view.Kind != "" {
+		q.Set("view", string(view.Kind))
+	}
+	if view.LayerID != "" {
+		q.Set("layer_id", view.LayerID)
+	}
+	if encoded := q.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
+	var resp V2MetaCapabilitiesResponse
+	if err := c.doV2Meta(ctx, http.MethodGet, endpoint, nil, &resp, true); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaLookup calls POST /v2/meta/lookup.
+func (c *Client) V2MetaLookup(ctx context.Context, req V2MetaLookupRequest) (*V2MetaLookupResponse, error) {
+	var resp V2MetaLookupResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/lookup", req, &resp, true); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaGetAttr calls POST /v2/meta/getattr.
+func (c *Client) V2MetaGetAttr(ctx context.Context, req V2MetaGetAttrRequest) (*V2MetaGetAttrResponse, error) {
+	var resp V2MetaGetAttrResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/getattr", req, &resp, true); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaReadDir calls POST /v2/meta/readdir.
+func (c *Client) V2MetaReadDir(ctx context.Context, req V2MetaReadDirRequest) (*V2MetaReadDirResponse, error) {
+	var resp V2MetaReadDirResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/readdir", req, &resp, true); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaReadLink calls POST /v2/meta/readlink.
+func (c *Client) V2MetaReadLink(ctx context.Context, req V2MetaReadLinkRequest) (*V2MetaReadLinkResponse, error) {
+	var resp V2MetaReadLinkResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/readlink", req, &resp, true); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaReadPlan calls POST /v2/meta/read-plan.
+func (c *Client) V2MetaReadPlan(ctx context.Context, req V2MetaReadPlanRequest) (*V2MetaReadPlanResponse, error) {
+	var resp V2MetaReadPlanResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/read-plan", req, &resp, true); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaBatchRead calls POST /v2/meta/batch-read.
+func (c *Client) V2MetaBatchRead(ctx context.Context, req V2MetaBatchReadRequest) (*V2MetaBatchReadResponse, error) {
+	if req.NodeIDs == nil {
+		req.NodeIDs = []string{}
+	}
+	var resp V2MetaBatchReadResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/batch-read", req, &resp, true); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaCreate calls POST /v2/meta/create.
+func (c *Client) V2MetaCreate(ctx context.Context, req V2MetaCreateRequest) (*V2MetaCreateResponse, error) {
+	var resp V2MetaCreateResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/create", req, &resp, false); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaBatchCreate calls POST /v2/meta/batch-create.
+func (c *Client) V2MetaBatchCreate(ctx context.Context, req V2MetaBatchCreateRequest) (*V2MetaBatchCreateResponse, error) {
+	if req.Items == nil {
+		req.Items = []V2MetaBatchCreateItem{}
+	}
+	var resp V2MetaBatchCreateResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/batch-create", req, &resp, false); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaMkdir calls POST /v2/meta/mkdir.
+func (c *Client) V2MetaMkdir(ctx context.Context, req V2MetaMkdirRequest) (*V2MetaAttrResponse, error) {
+	var resp V2MetaAttrResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/mkdir", req, &resp, false); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaSymlink calls POST /v2/meta/symlink.
+func (c *Client) V2MetaSymlink(ctx context.Context, req V2MetaSymlinkRequest) (*V2MetaAttrResponse, error) {
+	var resp V2MetaAttrResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/symlink", req, &resp, false); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaLink calls POST /v2/meta/link.
+func (c *Client) V2MetaLink(ctx context.Context, req V2MetaLinkRequest) (*V2MetaAttrResponse, error) {
+	var resp V2MetaAttrResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/link", req, &resp, false); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaSetAttr calls POST /v2/meta/setattr.
+func (c *Client) V2MetaSetAttr(ctx context.Context, req V2MetaSetAttrRequest) (*V2MetaAttrResponse, error) {
+	var resp V2MetaAttrResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/setattr", req, &resp, false); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaAllocWrite calls POST /v2/meta/alloc-write.
+// Requests carrying a non-empty IdempotencyKey are safely retried on transient
+// transport or 503 failures.
+func (c *Client) V2MetaAllocWrite(ctx context.Context, req V2MetaAllocWriteRequest) (*V2MetaAllocWriteResponse, error) {
+	if req.Blocks == nil {
+		req.Blocks = []V2MetaDirtyBlock{}
+	}
+	idempotent := req.IdempotencyKey != ""
+	var resp V2MetaAllocWriteResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/alloc-write", req, &resp, idempotent); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaAllocWriteRefresh calls POST /v2/meta/alloc-write/refresh.
+func (c *Client) V2MetaAllocWriteRefresh(ctx context.Context, req V2MetaAllocWriteRefreshRequest) (*V2MetaAllocWriteRefreshResponse, error) {
+	if req.Blocks == nil {
+		req.Blocks = []V2MetaRefreshBlock{}
+	}
+	var resp V2MetaAllocWriteRefreshResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/alloc-write/refresh", req, &resp, true); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaCommitWrite calls POST /v2/meta/commit-write.
+// patch_extent commits with an UploadID recover idempotently on the server and
+// are safely retried on transient transport or 503 failures.
+func (c *Client) V2MetaCommitWrite(ctx context.Context, req V2MetaCommitWriteRequest) (*V2MetaCommitWriteResponse, error) {
+	idempotent := req.Mode == V2MetaCommitPatchExtent && req.UploadID != ""
+	var resp V2MetaCommitWriteResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/commit-write", req, &resp, idempotent); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaAppend calls POST /v2/meta/append.
+func (c *Client) V2MetaAppend(ctx context.Context, req V2MetaAppendRequest) (*V2MetaAppendResponse, error) {
+	var resp V2MetaAppendResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/append", req, &resp, false); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaUnlink calls POST /v2/meta/unlink.
+func (c *Client) V2MetaUnlink(ctx context.Context, req V2MetaUnlinkRequest) (*V2MetaOKResponse, error) {
+	var resp V2MetaOKResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/unlink", req, &resp, false); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaRmdir calls POST /v2/meta/rmdir.
+func (c *Client) V2MetaRmdir(ctx context.Context, req V2MetaRmdirRequest) (*V2MetaOKResponse, error) {
+	var resp V2MetaOKResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/rmdir", req, &resp, false); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaRenameFile calls POST /v2/meta/rename-file.
+func (c *Client) V2MetaRenameFile(ctx context.Context, req V2MetaRenameFileRequest) (*V2MetaOKResponse, error) {
+	var resp V2MetaOKResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/rename-file", req, &resp, false); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaRenameDir calls POST /v2/meta/rename-dir.
+func (c *Client) V2MetaRenameDir(ctx context.Context, req V2MetaRenameDirRequest) (*V2MetaOKResponse, error) {
+	var resp V2MetaOKResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/rename-dir", req, &resp, false); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+/* Presigned Object Helpers */
+
+// V2MetaFetchPresignedRange fetches [off, off+length) directly from a presigned
+// object URL returned by V2MetaReadPlan. It applies only the server-returned
+// headers plus Range, never forwards drive9 Bearer credentials or X-Dat9-Actor,
+// and reuses the client's pooled HTTP transport.
+func (c *Client) V2MetaFetchPresignedRange(ctx context.Context, presignedURL string, headers map[string]string, off, length int64) ([]byte, error) {
+	if presignedURL == "" {
+		return nil, fmt.Errorf("v2/meta presigned GET: URL is required")
+	}
+	if off < 0 || length < 0 {
+		return nil, fmt.Errorf("v2/meta presigned GET: invalid range %d+%d", off, length)
+	}
+	if length == 0 {
+		return []byte{}, nil
+	}
+	if off > math.MaxInt64-(length-1) {
+		return nil, fmt.Errorf("v2/meta presigned GET: range overflow %d+%d", off, length)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, presignedURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("v2/meta presigned GET: create request: %w", redactPresignedTransportError(err))
+	}
+	for k, v := range headers {
+		if isForbiddenPresignedHeader(k) || strings.EqualFold(k, "range") {
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, off+length-1))
+
+	resp, err := c.doPresigned(req)
+	if err != nil {
+		return nil, fmt.Errorf("v2/meta presigned GET: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		buf := make([]byte, length)
+		if _, err := io.ReadFull(resp.Body, buf); err != nil {
+			return nil, fmt.Errorf("v2/meta presigned GET range %d+%d: %w", off, length, err)
+		}
+		// Drain trailing EOF so the transport can return the connection to the idle pool.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1))
+		return buf, nil
+	case http.StatusOK:
+		if off > 0 {
+			if _, err := io.CopyN(io.Discard, resp.Body, off); err != nil {
+				return nil, fmt.Errorf("v2/meta presigned GET skip %d: %w", off, err)
+			}
+		}
+		buf := make([]byte, length)
+		if _, err := io.ReadFull(resp.Body, buf); err != nil {
+			return nil, fmt.Errorf("v2/meta presigned GET read %d+%d: %w", off, length, err)
+		}
+		return buf, nil
+	case http.StatusForbidden:
+		body := readPresignedErrorBody(resp)
+		return nil, fmt.Errorf("v2/meta presigned GET: HTTP %d: %s (%w)", resp.StatusCode, string(body), errPresignExpired)
+	default:
+		body := readPresignedErrorBody(resp)
+		return nil, fmt.Errorf("v2/meta presigned GET: HTTP %d: %s", resp.StatusCode, string(body))
+	}
+}
+
+// V2MetaPutPresignedBlock uploads a block payload directly to a presigned PUT
+// URL returned by V2MetaAllocWrite or V2MetaAllocWriteRefresh. It applies only
+// the server-returned headers, never sends drive9 Bearer auth or X-Dat9-Actor,
+// and reuses the client's pooled HTTP transport.
+func (c *Client) V2MetaPutPresignedBlock(ctx context.Context, presignedURL string, headers map[string]string, data []byte) error {
+	if presignedURL == "" {
+		return fmt.Errorf("v2/meta presigned PUT: URL is required")
+	}
+	putCtx, cancel := context.WithTimeout(ctx, extentBlockPutTimeout)
+	defer cancel()
+
+	var bodyReader io.Reader = http.NoBody
+	if len(data) > 0 {
+		bodyReader = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(putCtx, http.MethodPut, presignedURL, bodyReader)
+	if err != nil {
+		return fmt.Errorf("v2/meta presigned PUT: create request: %w", redactPresignedTransportError(err))
+	}
+	for k, v := range headers {
+		if isForbiddenPresignedHeader(k) || strings.EqualFold(k, "content-length") {
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	req.ContentLength = int64(len(data))
+
+	resp, err := c.doPresigned(req)
+	if err != nil {
+		return fmt.Errorf("v2/meta presigned PUT: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil
+	}
+	body := readPresignedErrorBody(resp)
+	putErr := &presignedPutStatusError{Status: resp.StatusCode, Body: string(body)}
+	if resp.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("v2/meta presigned PUT: %w (%w)", putErr, errPresignExpired)
+	}
+	return fmt.Errorf("v2/meta presigned PUT: %w", putErr)
+}
+
+/* Transport and Error Decoding Helpers */
+
+const (
+	v2MetaMaxTransientRetries = 2
+	v2MetaBaseRetryBackoff    = 50 * time.Millisecond
+)
+
+func (c *Client) doV2Meta(ctx context.Context, method, endpoint string, reqBody, dst any, idempotent bool) error {
+	var payload []byte
+	if reqBody != nil {
+		var err error
+		payload, err = json.Marshal(reqBody)
+		if err != nil {
+			return fmt.Errorf("marshal %s request: %w", endpoint, err)
+		}
+	}
+
+	maxAttempts := 1
+	if idempotent {
+		maxAttempts += v2MetaMaxTransientRetries
+	}
+
+	targetURL := c.baseURL + endpoint
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var body io.Reader
+		if payload != nil {
+			body = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, targetURL, body)
+		if err != nil {
+			return fmt.Errorf("create %s request: %w", endpoint, err)
+		}
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Accept", "application/json")
+		if c.apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+c.apiKey)
+		}
+		if c.actor != "" {
+			req.Header.Set("X-Dat9-Actor", c.actor)
+		}
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			if attempt+1 < maxAttempts && isV2MetaRetryableTransportError(ctx, err) {
+				if sleepErr := sleepWithContext(ctx, v2MetaRetryBackoff(attempt, 0)); sleepErr != nil {
+					return fmt.Errorf("%s %s: %w", method, endpoint, sleepErr)
+				}
+				continue
+			}
+			return fmt.Errorf("%s %s: %w", method, endpoint, err)
+		}
+
+		if resp.StatusCode == http.StatusServiceUnavailable && attempt+1 < maxAttempts {
+			delay := v2MetaRetryBackoff(attempt, retryAfterFromHeaders(resp.Header))
+			if delay <= admissionRetryMaxDelay && !retryWouldOutlastDeadline(ctx, delay) {
+				_ = resp.Body.Close()
+				if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
+					return fmt.Errorf("%s %s: %w", method, endpoint, sleepErr)
+				}
+				continue
+			}
+		}
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			metaErr := readV2MetaError(resp)
+			_ = resp.Body.Close()
+			return metaErr
+		}
+
+		if dst == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			return nil
+		}
+
+		decErr := json.NewDecoder(resp.Body).Decode(dst)
+		_ = resp.Body.Close()
+		if decErr != nil {
+			return fmt.Errorf("decode %s response: %w", endpoint, decErr)
+		}
+		return nil
+	}
+	return fmt.Errorf("%s %s: retry budget exhausted", method, endpoint)
+}
+
+func readV2MetaError(resp *http.Response) *V2MetaError {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	metaErr := &V2MetaError{
+		StatusCode: resp.StatusCode,
+		RetryAfter: retryAfterFromHeaders(resp.Header),
+		RateLimit:  rateLimitInfoFromHeaders(resp.Header),
+	}
+	var env V2MetaErrorResponse
+	if json.Unmarshal(body, &env) == nil && (env.Code != "" || env.Message != "" || env.Errno != 0) {
+		metaErr.Code = env.Code
+		metaErr.Errno = env.Errno
+		metaErr.Message = env.Message
+		metaErr.Remedy = env.Remedy
+		return metaErr
+	}
+	var legacy struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	if json.Unmarshal(body, &legacy) == nil && (legacy.Error != "" || legacy.Code != "") {
+		metaErr.Code = legacy.Code
+		metaErr.Message = legacy.Error
+		return metaErr
+	}
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed != "" {
+		metaErr.Message = trimmed
+	} else {
+		metaErr.Message = http.StatusText(resp.StatusCode)
+	}
+	return metaErr
+}
+
+func isV2MetaRetryableTransportError(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func v2MetaRetryBackoff(attempt int, retryAfter time.Duration) time.Duration {
+	if retryAfter > 0 {
+		return retryAfter
+	}
+	return v2MetaBaseRetryBackoff << attempt
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}

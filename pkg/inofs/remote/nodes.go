@@ -1,0 +1,406 @@
+package remote
+
+import (
+	"container/list"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/inofs"
+)
+
+/* Pure Ino <-> NodeID Bijective Table */
+
+// maxRemoteIno keeps remote-assigned inode numbers strictly below
+// posix.SpecialInoBase (1 << 60) and writeback.TempInoBit (1 << 62).
+const maxRemoteIno uint64 = (1 << 60) - 1
+
+type nodeEntry struct {
+	ino           uint64
+	nodeID        string
+	parentIno     uint64
+	kind          inofs.NodeKind
+	size          int64
+	revision      int64
+	mode          uint32
+	nlink         uint32
+	storageType   string
+	contentLayout string
+	mtimeMs       int64
+	ctimeMs       int64
+	virtual       bool
+	pinned        bool
+	lruElem       *list.Element
+}
+
+type nodeMeta struct {
+	ino           uint64
+	nodeID        string
+	parentIno     uint64
+	kind          inofs.NodeKind
+	size          int64
+	revision      int64
+	mode          uint32
+	storageType   string
+	contentLayout string
+}
+
+type nodeTable struct {
+	mu         sync.Mutex
+	maxNodes   int
+	defaultUID uint32
+	defaultGID uint32
+	nextIno    uint64
+	byIno      map[uint64]*nodeEntry
+	byNodeID   map[string]uint64
+	lru        *list.List
+}
+
+func newNodeTable(maxNodes int, defaultUID, defaultGID uint32) *nodeTable {
+	if maxNodes <= 0 {
+		maxNodes = defaultMaxNodes
+	}
+	return &nodeTable{
+		maxNodes:   maxNodes,
+		defaultUID: defaultUID,
+		defaultGID: defaultGID,
+		nextIno:    inofs.RootIno + 1,
+		byIno:      make(map[uint64]*nodeEntry),
+		byNodeID:   make(map[string]uint64),
+		lru:        list.New(),
+	}
+}
+
+func (t *nodeTable) pinRoot(nodeID string, attr client.V2MetaAttr) inofs.Attr {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if nodeID == "" {
+		nodeID = attr.NodeID
+	}
+	if nodeID == "" {
+		nodeID = "root"
+	}
+	attr.NodeID = nodeID
+	if attr.Kind == "" {
+		attr.Kind = client.V2MetaKindDir
+	}
+
+	if old, ok := t.byIno[inofs.RootIno]; ok && old.nodeID != nodeID {
+		delete(t.byNodeID, old.nodeID)
+	}
+	if prevIno, ok := t.byNodeID[nodeID]; ok && prevIno != inofs.RootIno {
+		if prev := t.byIno[prevIno]; prev != nil {
+			if prev.lruElem != nil {
+				t.lru.Remove(prev.lruElem)
+			}
+			delete(t.byIno, prevIno)
+		}
+	}
+
+	entry := &nodeEntry{
+		ino:       inofs.RootIno,
+		nodeID:    nodeID,
+		parentIno: inofs.RootIno,
+		pinned:    true,
+	}
+	entry.applyV2Attr(attr)
+	t.byIno[inofs.RootIno] = entry
+	t.byNodeID[nodeID] = inofs.RootIno
+	return t.toInofsAttr(entry)
+}
+
+func (t *nodeTable) intern(attr client.V2MetaAttr, parentHint uint64) inofs.Attr {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if existingIno, ok := t.byNodeID[attr.NodeID]; ok {
+		entry := t.byIno[existingIno]
+		entry.applyV2Attr(attr)
+		if !entry.pinned && parentHint != 0 {
+			entry.parentIno = parentHint
+		}
+		if entry.lruElem != nil {
+			t.lru.MoveToFront(entry.lruElem)
+		}
+		return t.toInofsAttr(entry)
+	}
+
+	ino := t.allocInoLocked()
+	entry := &nodeEntry{
+		ino:       ino,
+		nodeID:    attr.NodeID,
+		parentIno: parentHint,
+	}
+	entry.applyV2Attr(attr)
+	entry.lruElem = t.lru.PushFront(entry)
+	t.byIno[ino] = entry
+	t.byNodeID[attr.NodeID] = ino
+	t.evictLocked()
+	return t.toInofsAttr(entry)
+}
+
+func (t *nodeTable) allocInoLocked() uint64 {
+	for {
+		ino := t.nextIno
+		if ino < inofs.RootIno+1 || ino > maxRemoteIno {
+			ino = inofs.RootIno + 1
+		}
+		t.nextIno = ino + 1
+		if _, busy := t.byIno[ino]; !busy {
+			return ino
+		}
+	}
+}
+
+func (t *nodeTable) evictLocked() {
+	for t.lru.Len() > t.maxNodes {
+		back := t.lru.Back()
+		if back == nil {
+			return
+		}
+		entry := back.Value.(*nodeEntry)
+		t.lru.Remove(back)
+		entry.lruElem = nil
+		if entry.pinned {
+			continue
+		}
+		delete(t.byIno, entry.ino)
+		if cur, ok := t.byNodeID[entry.nodeID]; ok && cur == entry.ino {
+			delete(t.byNodeID, entry.nodeID)
+		}
+	}
+}
+
+func (t *nodeTable) nodeID(ino uint64) (string, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	entry, ok := t.byIno[ino]
+	if !ok {
+		return "", false
+	}
+	if entry.lruElem != nil {
+		t.lru.MoveToFront(entry.lruElem)
+	}
+	return entry.nodeID, true
+}
+
+func (t *nodeTable) inoOf(nodeID string) (uint64, bool) {
+	if nodeID == "" {
+		return 0, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	ino, ok := t.byNodeID[nodeID]
+	return ino, ok
+}
+
+func (t *nodeTable) metaOf(ino uint64) (nodeMeta, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	entry, ok := t.byIno[ino]
+	if !ok {
+		return nodeMeta{}, false
+	}
+	if entry.lruElem != nil {
+		t.lru.MoveToFront(entry.lruElem)
+	}
+	return nodeMeta{
+		ino:           entry.ino,
+		nodeID:        entry.nodeID,
+		parentIno:     entry.parentIno,
+		kind:          entry.kind,
+		size:          entry.size,
+		revision:      entry.revision,
+		mode:          entry.mode,
+		storageType:   entry.storageType,
+		contentLayout: entry.contentLayout,
+	}, true
+}
+
+func (t *nodeTable) parentOf(ino uint64) uint64 {
+	if ino == inofs.RootIno {
+		return inofs.RootIno
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	entry, ok := t.byIno[ino]
+	if !ok || entry.parentIno == 0 {
+		return ino
+	}
+	return entry.parentIno
+}
+
+func (t *nodeTable) setParentHint(ino, parentIno uint64) {
+	if ino == inofs.RootIno || parentIno == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if entry, ok := t.byIno[ino]; ok && !entry.pinned {
+		entry.parentIno = parentIno
+	}
+}
+
+func (t *nodeTable) updateRevision(ino uint64, revision, size int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	entry, ok := t.byIno[ino]
+	if !ok {
+		return
+	}
+	if revision > entry.revision {
+		entry.revision = revision
+	}
+	if size >= 0 {
+		entry.size = size
+	}
+}
+
+func (t *nodeTable) forgetIno(ino uint64) {
+	if ino == inofs.RootIno {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	entry, ok := t.byIno[ino]
+	if !ok || entry.pinned {
+		return
+	}
+	if entry.lruElem != nil {
+		t.lru.Remove(entry.lruElem)
+		entry.lruElem = nil
+	}
+	delete(t.byIno, ino)
+	if cur, ok := t.byNodeID[entry.nodeID]; ok && cur == ino {
+		delete(t.byNodeID, entry.nodeID)
+	}
+}
+
+func (t *nodeTable) snapshotInos() []uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	out := make([]uint64, 0, len(t.byIno))
+	for ino := range t.byIno {
+		out = append(out, ino)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+func (t *nodeTable) count() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.byIno)
+}
+
+func (e *nodeEntry) applyV2Attr(a client.V2MetaAttr) {
+	e.kind = v2KindToInofs(a.Kind)
+	e.size = a.Size
+	e.revision = a.Revision
+	e.mode = normalizeMode(e.kind, a.Mode)
+	e.nlink = normalizeNlink(e.kind, a.Nlink)
+	if a.StorageType != "" {
+		e.storageType = a.StorageType
+	}
+	if a.ContentLayout != "" {
+		e.contentLayout = a.ContentLayout
+	}
+	if a.MtimeMs != 0 {
+		e.mtimeMs = a.MtimeMs
+	}
+	if a.CtimeMs != 0 {
+		e.ctimeMs = a.CtimeMs
+	} else if e.ctimeMs == 0 && e.mtimeMs != 0 {
+		e.ctimeMs = e.mtimeMs
+	}
+	e.virtual = a.Virtual
+}
+
+func (t *nodeTable) toInofsAttr(e *nodeEntry) inofs.Attr {
+	mtime := unixMilliTime(e.mtimeMs)
+	ctime := unixMilliTime(e.ctimeMs)
+	if ctime.IsZero() {
+		ctime = mtime
+	}
+	return inofs.Attr{
+		Ino:           e.ino,
+		Kind:          e.kind,
+		Size:          e.size,
+		Blocks:        inofs.CalcBlocks(e.size),
+		Mode:          e.mode,
+		Nlink:         e.nlink,
+		UID:           t.defaultUID,
+		GID:           t.defaultGID,
+		Atime:         mtime,
+		Mtime:         mtime,
+		Ctime:         ctime,
+		Revision:      e.revision,
+		StorageType:   e.storageType,
+		ContentLayout: e.contentLayout,
+		Virtual:       e.virtual,
+	}
+}
+
+func v2KindToInofs(k client.V2MetaKind) inofs.NodeKind {
+	switch k {
+	case client.V2MetaKindDir:
+		return inofs.KindDir
+	case client.V2MetaKindSymlink:
+		return inofs.KindSymlink
+	default:
+		return inofs.KindRegular
+	}
+}
+
+func inofsKindToV2(k inofs.NodeKind) client.V2MetaKind {
+	switch k {
+	case inofs.KindDir:
+		return client.V2MetaKindDir
+	case inofs.KindSymlink:
+		return client.V2MetaKindSymlink
+	default:
+		return client.V2MetaKindFile
+	}
+}
+
+func normalizeMode(kind inofs.NodeKind, mode uint32) uint32 {
+	perm := mode & 0o7777
+	if perm != 0 {
+		return perm
+	}
+	switch kind {
+	case inofs.KindDir:
+		return 0o755
+	case inofs.KindSymlink:
+		return 0o777
+	default:
+		return 0o644
+	}
+}
+
+func normalizeNlink(kind inofs.NodeKind, nlink uint32) uint32 {
+	if nlink > 0 {
+		return nlink
+	}
+	if kind == inofs.KindDir {
+		return 2
+	}
+	return 1
+}
+
+func unixMilliTime(ms int64) time.Time {
+	if ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
+}

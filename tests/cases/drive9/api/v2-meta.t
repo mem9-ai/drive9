@@ -3,12 +3,22 @@
 # black-box contract, v1/v2 parity, layout compatibility, drop-response retry
 # recovery, scoped authorization & virtual projections, LayerFS coexistence,
 # append-log CAS, and cross-tenant isolation (`--no-mount`).
-# Probes `GET /v2/meta/capabilities?view=main`; exits 2 (`unsupported`) on servers
-# that do not yet expose `/v2/meta/*`.
+# Probes `GET /v2/meta/capabilities?view=main`; skips (`unsupported`) ONLY on
+# HTTP 404 or 501, and fails on unexpected HTTP status or transport error.
 set -eu
 
-require --req 'drive9-v2-meta-capability' --claim 'v2-meta-api-supported' -- \
-    d9-http --status-only --expect 200 '/v2/meta/capabilities?view=main'
+CAP_STATUS=$(d9-http --status-only '/v2/meta/capabilities?view=main')
+case "$CAP_STATUS" in
+    200) ;;
+    404|501)
+        require --req 'drive9-v2-meta-capability' --claim 'v2-meta-api-supported' -- \
+            sh -c 'echo "/v2/meta/capabilities returned HTTP $1 (unsupported)" >&2; exit 1' _ "$CAP_STATUS"
+        ;;
+    *)
+        echo "unexpected /v2/meta/capabilities HTTP status: ${CAP_STATUS}" >&2
+        exit 1
+        ;;
+esac
 
 fault drop-extent-commit drop-response --pattern 'POST /v2/meta/commit-write' --count 1 \
     --expect one-shot-ambiguous
@@ -35,6 +45,7 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -139,7 +150,7 @@ def v2_err(op, body, status, code, errno, auth=API_KEY, extra_headers=None):
     assert data.get("errno") == errno, f"v2 {op} errno={data.get('errno')!r} want={errno!r} body={data!r}"
     assert data.get("message"), f"v2 {op} empty message: {data!r}"
     if code == "LAYOUT_CONFLICT":
-        assert data.get("remedy") == "recreate_as_extent", f"v2 {op} missing remedy: {data!r}"
+        assert data.get("remedy") == "use_compatible_write_mode", f"v2 {op} missing remedy: {data!r}"
     return data
 
 
@@ -320,6 +331,8 @@ def cmd_capabilities_and_errors():
     assert c.get("max_commit_writes", 0) > 0, c
     assert c.get("max_batch_read_items", 0) > 0, c
     assert c.get("max_batch_read_bytes", 0) > 0, c
+    assert c.get("max_batch_create_items", 0) > 0, c
+    assert c.get("max_batch_create_bytes", 0) > 0, c
     assert c.get("lookup_rel_path") is True, c
     assert c.get("symlink") is True, c
     assert isinstance(c.get("append_log"), bool), c
@@ -465,24 +478,71 @@ def cmd_parity_layouts_and_sse():
     st, _, body = v1_get(f"/v1/fs{API_ROOT}/sub/a")
     assert st == 200 and body == b"xyz", (st, body)
 
-    # setattr mode/size/mtime/tags + oversize db9 rejection
-    v2_attr("setattr", {
+    # Metadata-only setattr (mode/mtime_ms/tags) must preserve content revision.
+    meta_only = v2_attr("setattr", {
         "node_id": file_a["node_id"],
         "expected_revision": 3,
         "mode": 0o600,
-        "size": 2,
         "mtime_ms": 1700000000000,
         "tags": {"env": "v2meta"},
     })
+    assert meta_only["revision"] == 3 and meta_only["size"] == 3, meta_only
+    assert meta_only["mode"] == 0o600 and meta_only["mtime_ms"] == 1700000000000, meta_only
     got = v2_attr("getattr", {"node_id": file_a["node_id"], "include_tags": True})
-    assert got["size"] == 2 and got["mode"] == 0o600 and got["mtime_ms"] == 1700000000000, got
+    assert got["revision"] == 3 and got["size"] == 3 and got["mode"] == 0o600 and got["mtime_ms"] == 1700000000000, got
     assert (got.get("tags") or {}).get("env") == "v2meta", got
+
+    # Inline truncate shrink increments revision while keeping db9 layout.
+    shrunk_inl = v2_attr("setattr", {
+        "node_id": file_a["node_id"],
+        "expected_revision": 3,
+        "size": 2,
+    })
+    assert shrunk_inl["revision"] == 4 and shrunk_inl["size"] == 2 and shrunk_inl["storage_type"] == "db9", shrunk_inl
     st, _, body = v1_get(f"/v1/fs{API_ROOT}/sub/a")
     assert st == 200 and body == b"xy", (st, body)
 
-    v2_err("setattr", {"node_id": file_a["node_id"], "size": inline_threshold + 1}, 409, "LAYOUT_CONFLICT", 22)
-    st, _, body = v1_get(f"/v1/fs{API_ROOT}/sub/a")
-    assert st == 200 and body == b"xy", (st, body)
+    # Oversize setattr(size) promotes db9 -> extent in place, preserving node_id, hardlinks, and prefix bytes.
+    promoted_size = inline_threshold + 1
+    promoted = v2_attr("setattr", {
+        "node_id": file_a["node_id"],
+        "expected_revision": 4,
+        "size": promoted_size,
+    })
+    assert promoted["node_id"] == file_a["node_id"] and promoted["nlink"] == 2, promoted
+    assert promoted["storage_type"] == "extent" and promoted["content_layout"] == "extent", promoted
+    assert promoted["size"] == promoted_size and promoted["revision"] == 5, promoted
+    want_promoted = b"xy" + b"\x00" * (promoted_size - 2)
+    for alias_name in ("a", "c"):
+        st, _, body = v1_get(f"/v1/fs{API_ROOT}/sub/{alias_name}")
+        assert st == 200 and body == want_promoted, (alias_name, st, len(body))
+    # Once promoted to extent, inline commit modes must fail with 409 LAYOUT_CONFLICT.
+    v2_err("commit-write", {
+        "node_id": file_a["node_id"],
+        "mode": "replace_inline",
+        "expected_revision": promoted["revision"],
+        "inline_data_base64": b64("Z"),
+    }, 409, "LAYOUT_CONFLICT", 22)
+
+    # db9 -> extent shrink-with-promotion via alloc-write + commit-write(patch_extent) preserves node_id & hardlinks.
+    shrink_src = v2_attr("create", {
+        "parent_id": sub["node_id"],
+        "name": "shrink-promo",
+        "layout": "single",
+        "exclusive": True,
+        "initial_inline_data_base64": b64("0123456789"),
+    })
+    shrink_link = v2_attr("link", {"src_node_id": shrink_src["node_id"], "dst_parent_id": sub["node_id"], "dst_name": "shrink-promo-link"})
+    assert shrink_link["node_id"] == shrink_src["node_id"] and shrink_link["nlink"] == 2, shrink_link
+    _, shrink_commit = v2_extent_upload(shrink_src["node_id"], 1, 5, [(2, b"XY")])
+    _, _, shrink_done = v2_call("commit-write", shrink_commit)
+    shrink_after = shrink_done["attr"]
+    assert shrink_after["node_id"] == shrink_src["node_id"] and shrink_after["nlink"] == 2, shrink_after
+    assert shrink_after["storage_type"] == "extent" and shrink_after["content_layout"] == "extent", shrink_after
+    assert shrink_after["size"] == 5 and shrink_after["revision"] == 2, shrink_after
+    for alias_name in ("shrink-promo", "shrink-promo-link"):
+        st, _, body = v1_get(f"/v1/fs{API_ROOT}/sub/{alias_name}")
+        assert st == 200 and body == b"01XY4", (alias_name, st, body)
 
     # rmdir non-empty, unlink precondition, cleanup
     v2_err("rmdir", {"parent_id": root_id, "name": "sub"}, 409, "NOT_EMPTY", 39)
@@ -491,6 +551,8 @@ def cmd_parity_layouts_and_sse():
     v2_ok("unlink", {"parent_id": sub["node_id"], "name": "a", "expected_node_id": file_a["node_id"]})
     v2_ok("unlink", {"parent_id": sub["node_id"], "name": "c", "expected_node_id": file_a["node_id"]})
     v2_err("getattr", {"node_id": file_a["node_id"]}, 404, "NOT_FOUND", 2)
+    v2_ok("unlink", {"parent_id": sub["node_id"], "name": "shrink-promo", "expected_node_id": shrink_src["node_id"]})
+    v2_ok("unlink", {"parent_id": sub["node_id"], "name": "shrink-promo-link", "expected_node_id": shrink_src["node_id"]})
     v2_ok("rmdir", {"parent_id": root_id, "name": "sub", "expected_node_id": sub["node_id"]})
 
     # 2. 1 GiB extent file: v1 create/patch -> v2 mid-file 1-byte patch -> refresh -> sparse EOF -> resize
@@ -625,38 +687,171 @@ def cmd_parity_layouts_and_sse():
         else:
             assert pst in (400, 403), f"unexpected bad-checksum PUT status={pst}"
 
-    # 3. S3 single layout compatibility: read-plan OK, all writes/resizes -> 409 LAYOUT_CONFLICT
-    single_bytes = b"S" * 8192
-    single_sha = sha256_hex(single_bytes)
-    single_sha_b64 = base64.b64encode(hashlib.sha256(single_bytes).digest()).decode("ascii")
-    single_path = f"{API_ROOT}/single.bin"
-    st, _, init = req_json("POST", "/v2/uploads/initiate", {"path": single_path, "total_size": len(single_bytes), "layout": "single"})
-    assert st == 202 and init.get("upload_id"), (st, init)
-    uid = init["upload_id"]
-    st, _, ps = req_json("POST", f"/v2/uploads/{uid}/presign", {"part_number": 1, "checksum": {"algorithm": "sha256", "value": single_sha_b64}})
-    assert st == 200 and ps.get("url"), (st, ps)
-    pst, phdrs, praw = presigned_put(ps["url"], ps.get("headers"), single_bytes)
-    assert pst in (200, 201), (pst, praw)
-    etag = phdrs.get("etag", single_sha).strip('"') or single_sha
-    st, _, comp = req_json("POST", f"/v2/uploads/{uid}/complete", {"parts": [{"number": 1, "etag": etag}], "checksum_sha256": single_sha})
-    assert st == 200, (st, comp)
+    # 3. S3 single layout: read-plan OK + transparent in-place s3/single -> extent & db9 promotion
+    def create_s3_single(name, payload):
+        s_sha = sha256_hex(payload)
+        s_sha_b64 = base64.b64encode(hashlib.sha256(payload).digest()).decode("ascii")
+        s_path = f"{API_ROOT}/{name}"
+        st_i, _, init = req_json("POST", "/v2/uploads/initiate", {"path": s_path, "total_size": len(payload), "layout": "single"})
+        assert st_i == 202 and init.get("upload_id"), (st_i, init)
+        uid = init["upload_id"]
+        st_p, _, ps = req_json("POST", f"/v2/uploads/{uid}/presign", {"part_number": 1, "checksum": {"algorithm": "sha256", "value": s_sha_b64}})
+        assert st_p == 200 and ps.get("url"), (st_p, ps)
+        pst_s, phdrs_s, praw_s = presigned_put(ps["url"], ps.get("headers"), payload)
+        assert pst_s in (200, 201), (pst_s, praw_s)
+        etag = phdrs_s.get("etag", s_sha).strip('"') or s_sha
+        st_c, _, comp = req_json("POST", f"/v2/uploads/{uid}/complete", {"parts": [{"number": 1, "etag": etag}], "checksum_sha256": s_sha})
+        assert st_c == 200, (st_c, comp)
+        _, _, lkp_s = v2_call("lookup", {"parent_id": root_id, "name": name})
+        attr_s = lkp_s["attr"]
+        assert attr_s["storage_type"] == "s3" and attr_s["content_layout"] == "single" and attr_s["size"] == len(payload), attr_s
+        return attr_s
 
-    _, _, lkp_single = v2_call("lookup", {"parent_id": root_id, "name": "single.bin"})
-    single = lkp_single["attr"]
-    assert single["storage_type"] == "s3" and single["content_layout"] == "single" and single["size"] == len(single_bytes), single
+    # 3a. read-plan + patch_inline rejection + Tier-2 partial random write s3/single -> extent preserving node_id & hardlinks
+    single_bytes = b"S" * 8192
+    single = create_s3_single("single.bin", single_bytes)
+    single_link = v2_attr("link", {"src_node_id": single["node_id"], "dst_parent_id": root_id, "dst_name": "single-link.bin"})
+    assert single_link["node_id"] == single["node_id"] and single_link["nlink"] == 2, single_link
 
     _, _, srp = v2_call("read-plan", {"node_id": single["node_id"], "offset": 4, "length": 16})
     assert len(srp["extents"]) == 1 and srp["extents"][0]["object_offset"] == 4 and srp["extents"][0]["block_key"] == "" and srp["extents"][0]["url"], srp
     gst, _, graw = req_raw("GET", srp["extents"][0]["url"], auth=None, extra_headers={"Range": "bytes=4-19"})
     assert gst == 206 and graw == b"S" * 16, (gst, len(graw))
 
-    for mode in ("replace_inline", "patch_inline"):
-        v2_err("commit-write", {"node_id": single["node_id"], "mode": mode, "expected_revision": 1, "inline_data_base64": b64("X")}, 409, "LAYOUT_CONFLICT", 22)
-    v2_err("alloc-write", {"node_id": single["node_id"], "expected_revision": 1, "new_size": 1, "blocks": []}, 409, "LAYOUT_CONFLICT", 22)
-    v2_err("commit-write", {"node_id": single["node_id"], "mode": "patch_extent", "expected_revision": 1, "new_size": 1}, 409, "LAYOUT_CONFLICT", 22)
-    v2_err("setattr", {"node_id": single["node_id"], "size": 1}, 409, "LAYOUT_CONFLICT", 22)
+    v2_err("commit-write", {"node_id": single["node_id"], "mode": "patch_inline", "expected_revision": 1, "inline_offset": 0, "inline_data_base64": b64("X")}, 409, "LAYOUT_CONFLICT", 22)
 
-    # 4. SSE /v1/events parity for Main mutations (content ops emit file_changed; structural ops emit reset)
+    _, single_patch_commit = v2_extent_upload(single["node_id"], 1, len(single_bytes), [(10, b"PATCH")])
+    _, _, single_patch_done = v2_call("commit-write", single_patch_commit)
+    single_after = single_patch_done["attr"]
+    assert single_after["node_id"] == single["node_id"] and single_after["nlink"] == 2, single_after
+    assert single_after["storage_type"] == "extent" and single_after["content_layout"] == "extent", single_after
+    assert single_after["size"] == len(single_bytes) and single_after["revision"] == 2, single_after
+    want_single_patched = b"S" * 10 + b"PATCH" + b"S" * (len(single_bytes) - 15)
+    for sname in ("single.bin", "single-link.bin"):
+        st_s, _, body_s = v1_get(f"/v1/fs{API_ROOT}/{sname}")
+        assert st_s == 200 and body_s == want_single_patched, (sname, st_s, len(body_s))
+
+    # 3b. Tier-1 truncate(0) s3/single -> extent preserving node_id & hardlinks
+    s_trunc = create_s3_single("single-trunc0.bin", b"T" * 8192)
+    s_trunc_link = v2_attr("link", {"src_node_id": s_trunc["node_id"], "dst_parent_id": root_id, "dst_name": "single-trunc0-link.bin"})
+    assert s_trunc_link["node_id"] == s_trunc["node_id"] and s_trunc_link["nlink"] == 2, s_trunc_link
+    s_trunc_after = v2_attr("setattr", {"node_id": s_trunc["node_id"], "expected_revision": 1, "size": 0})
+    assert s_trunc_after["node_id"] == s_trunc["node_id"] and s_trunc_after["nlink"] == 2, s_trunc_after
+    assert s_trunc_after["storage_type"] == "extent" and s_trunc_after["content_layout"] == "extent", s_trunc_after
+    assert s_trunc_after["size"] == 0 and s_trunc_after["revision"] == 2, s_trunc_after
+    for sname in ("single-trunc0.bin", "single-trunc0-link.bin"):
+        st_s, _, body_s = v1_get(f"/v1/fs{API_ROOT}/{sname}")
+        assert st_s == 200 and body_s == b"", (sname, st_s, body_s)
+
+    # 3c. Tier-1 full overwrite s3/single -> extent preserving node_id & hardlinks
+    s_full = create_s3_single("single-fullover.bin", b"F" * 8192)
+    s_full_link = v2_attr("link", {"src_node_id": s_full["node_id"], "dst_parent_id": root_id, "dst_name": "single-fullover-link.bin"})
+    assert s_full_link["node_id"] == s_full["node_id"] and s_full_link["nlink"] == 2, s_full_link
+    full_replacement = b"N" * 8192
+    _, s_full_commit = v2_extent_upload(s_full["node_id"], 1, len(full_replacement), [(0, full_replacement)])
+    _, _, s_full_done = v2_call("commit-write", s_full_commit)
+    s_full_after = s_full_done["attr"]
+    assert s_full_after["node_id"] == s_full["node_id"] and s_full_after["nlink"] == 2, s_full_after
+    assert s_full_after["storage_type"] == "extent" and s_full_after["content_layout"] == "extent", s_full_after
+    assert s_full_after["size"] == len(full_replacement) and s_full_after["revision"] == 2, s_full_after
+    for sname in ("single-fullover.bin", "single-fullover-link.bin"):
+        st_s, _, body_s = v1_get(f"/v1/fs{API_ROOT}/{sname}")
+        assert st_s == 200 and body_s == full_replacement, (sname, st_s, len(body_s))
+
+    # 3d. s3/single -> db9 atomic flip on full replace_inline
+    s_inl = create_s3_single("single-inline.bin", b"I" * 8192)
+    s_inl_link = v2_attr("link", {"src_node_id": s_inl["node_id"], "dst_parent_id": root_id, "dst_name": "single-inline-link.bin"})
+    assert s_inl_link["node_id"] == s_inl["node_id"] and s_inl_link["nlink"] == 2, s_inl_link
+    _, _, s_inl_done = v2_call("commit-write", {
+        "node_id": s_inl["node_id"],
+        "mode": "replace_inline",
+        "expected_revision": 1,
+        "inline_data_base64": b64("tiny"),
+    })
+    s_inl_after = s_inl_done["attr"]
+    assert s_inl_after["node_id"] == s_inl["node_id"] and s_inl_after["nlink"] == 2, s_inl_after
+    assert s_inl_after["storage_type"] == "db9" and s_inl_after["content_layout"] == "single", s_inl_after
+    assert s_inl_after["size"] == 4 and s_inl_after["revision"] == 2, s_inl_after
+    for sname in ("single-inline.bin", "single-inline-link.bin"):
+        st_s, _, body_s = v1_get(f"/v1/fs{API_ROOT}/{sname}")
+        assert st_s == 200 and body_s == b"tiny", (sname, st_s, body_s)
+
+    # 4. batch-create: empty batch, mixed valid entries (file/extent/dir/symlink), and per-item error isolation
+    _, _, empty_bc = v2_call("batch-create", {"items": []})
+    assert empty_bc.get("items") == [], empty_bc
+
+    bc_dir = v2_attr("mkdir", {"parent_id": root_id, "name": "bc", "mode": 0o755})
+    bc_id = bc_dir["node_id"]
+    _, _, bc_mix = v2_call("batch-create", {
+        "items": [
+            {
+                "parent_id": bc_id,
+                "name": "f_inline",
+                "kind": "file",
+                "mode": 0o640,
+                "layout": "single",
+                "exclusive": True,
+                "initial_inline_data_base64": b64("hello-batch"),
+                "content_type": "text/plain",
+                "mtime_ms": 1700000000123,
+            },
+            {
+                "parent_id": bc_id,
+                "name": "f_ext",
+                "kind": "file",
+                "layout": "extent",
+                "exclusive": True,
+            },
+            {
+                "parent_id": bc_id,
+                "name": "d_sub",
+                "kind": "dir",
+                "mode": 0o750,
+                "mtime_ms": 1700000001456,
+            },
+            {
+                "parent_id": bc_id,
+                "name": "sym",
+                "kind": "symlink",
+                "target": "./f_inline",
+                "mtime_ms": 1700000002789,
+            },
+        ]
+    })
+    bc_items = bc_mix.get("items") or []
+    assert len(bc_items) == 4, bc_mix
+    for idx, item in enumerate(bc_items):
+        assert item.get("error") is None and isinstance(item.get("attr"), dict), (idx, item)
+        assert v2_attr("getattr", {"node_id": item["attr"]["node_id"]}) == item["attr"], (idx, item)
+    assert bc_items[0]["attr"]["mode"] == 0o640 and bc_items[0]["attr"]["mtime_ms"] == 1700000000123 and bc_items[0]["attr"]["size"] == 11, bc_items[0]
+    assert bc_items[1]["attr"]["storage_type"] == "extent" and bc_items[1]["attr"]["content_layout"] == "extent", bc_items[1]
+    assert bc_items[2]["attr"]["kind"] == "dir" and bc_items[2]["attr"]["mode"] == 0o750 and bc_items[2]["attr"]["mtime_ms"] == 1700000001456, bc_items[2]
+    assert bc_items[3]["attr"]["kind"] == "symlink" and bc_items[3]["attr"]["mtime_ms"] == 1700000002789, bc_items[3]
+    st_bc, _, body_bc = v1_get(f"/v1/fs{API_ROOT}/bc/f_inline")
+    assert st_bc == 200 and body_bc == b"hello-batch", (st_bc, body_bc)
+    _, _, bc_rl = v2_call("readlink", {"node_id": bc_items[3]["attr"]["node_id"]})
+    assert bc_rl.get("target") == "./f_inline", bc_rl
+
+    _, _, bc_err = v2_call("batch-create", {
+        "items": [
+            {"parent_id": bc_id, "name": "good", "layout": "single", "exclusive": True, "initial_inline_data_base64": b64("ok")},
+            {"parent_id": bc_id, "name": "bad64", "layout": "single", "exclusive": True, "initial_inline_data_base64": "!!!not-base64!!!"},
+            {"parent_id": bc_id, "name": "f_inline", "layout": "single", "exclusive": True},
+            {"parent_id": "nonexistent-parent-dir", "name": "x", "layout": "single", "exclusive": True},
+            {"parent_id": bc_id, "name": "f_ext", "layout": "single", "exclusive": False},
+            {"parent_id": bc_id, "name": "f_inline", "layout": "single", "exclusive": False},
+        ]
+    })
+    err_items = bc_err.get("items") or []
+    assert len(err_items) == 6, bc_err
+    assert err_items[0].get("error") is None and err_items[0].get("attr"), err_items[0]
+    assert err_items[1].get("attr") is None and (err_items[1].get("error") or {}).get("code") == "INVALID_ARGUMENT" and err_items[1]["error"].get("errno") == 22, err_items[1]
+    assert err_items[2].get("attr") is None and (err_items[2].get("error") or {}).get("code") == "ALREADY_EXISTS" and err_items[2]["error"].get("errno") == 17, err_items[2]
+    assert err_items[3].get("attr") is None and (err_items[3].get("error") or {}).get("code") == "NOT_FOUND" and err_items[3]["error"].get("errno") == 2, err_items[3]
+    assert err_items[4].get("attr") is None and (err_items[4].get("error") or {}).get("code") == "LAYOUT_CONFLICT" and err_items[4]["error"].get("errno") == 22 and err_items[4]["error"].get("remedy") == "use_compatible_write_mode", err_items[4]
+    assert err_items[5].get("error") is None and err_items[5]["attr"]["node_id"] == bc_items[0]["attr"]["node_id"], err_items[5]
+
+    # 5. SSE /v1/events parity for Main mutations (content ops emit file_changed; structural ops emit reset)
     _, _, end_caps = v2_call("capabilities?view=main")
     assert end_caps["event_seq"] > start_seq, (start_seq, end_caps["event_seq"])
     want_triples = {
@@ -666,6 +861,8 @@ def cmd_parity_layouts_and_sse():
         ("reset", "delete", f"{API_ROOT}/sub/a"),
         ("file_changed", "upload_complete", f"{API_ROOT}/big-ext"),
         ("file_changed", "setmeta", f"{API_ROOT}/big-ext"),
+        ("file_changed", "create", f"{API_ROOT}/bc/f_inline"),
+        ("reset", "mkdir", f"{API_ROOT}/bc/d_sub/"),
     }
     events = read_sse_events(start_seq, want_triples)
     observed = {(ev, d.get("op"), d.get("path")) for ev, d in events}
@@ -729,11 +926,28 @@ def cmd_rename_and_concurrency():
     _, _, lkp_dir = v2_call("lookup", {"parent_id": rid, "name": "empty-dst"})
     assert lkp_dir["attr"]["node_id"] == subdir["node_id"] and empty_dst["node_id"] != subdir["node_id"], lkp_dir
 
-    # Concurrent mixed v1 + v2 writes, CAS retries, hardlinks, and renames: zero 5xx, final parity
+    # Concurrent mixed v1 + v2 writes, CAS retries, hardlinks, and renames: strict status checks, final parity
     conc = v2_attr("mkdir", {"parent_id": root_id, "name": "conc", "mode": 0o755})
     cid = conc["node_id"]
     shared = v2_attr("create", {"parent_id": cid, "name": "shared", "layout": "single", "exclusive": True, "initial_inline_data_base64": b64("init")})
     errors = []
+    counts_lock = threading.Lock()
+    counts = {"v1_put": 0, "v2_commit": 0, "link": 0, "rename": 0, "unlink": 0}
+    cas_conflict_codes = {"REVISION_CONFLICT", "ALREADY_EXISTS", "PRECONDITION_FAILED"}
+
+    def is_valid_cas_contention(status, data, allow_not_found=False):
+        if not isinstance(data, dict):
+            return False
+        code = data.get("code")
+        if status == 409 and code in cas_conflict_codes:
+            return True
+        if allow_not_found and status == 404 and code == "NOT_FOUND":
+            return True
+        return False
+
+    def bump(key):
+        with counts_lock:
+            counts[key] += 1
 
     def worker(wid):
         try:
@@ -741,13 +955,12 @@ def cmd_rename_and_concurrency():
                 payload = f"w{wid}-s{step}".encode("utf-8")
                 if step % 2 == 0:
                     st_w, _, body_w = req_raw("PUT", f"/v1/fs{API_ROOT}/conc/shared", body=payload)
-                    assert st_w < 500, f"v1 PUT 5xx: {st_w} {body_w!r}"
+                    assert st_w == 200, f"v1 PUT unexpected status={st_w} body={body_w!r}"
+                    bump("v1_put")
                 else:
-                    for _ in range(5):
+                    for _ in range(12):
                         st_g, _, gd = v2_call("getattr", {"node_id": shared["node_id"]}, expect=None)
-                        assert st_g < 500, f"getattr 5xx: {st_g} {gd!r}"
-                        if st_g != 200:
-                            break
+                        assert st_g == 200 and isinstance(gd, dict) and gd.get("attr"), f"getattr unexpected status={st_g} body={gd!r}"
                         rev = gd["attr"]["revision"]
                         st_c, _, cd = v2_call("commit-write", {
                             "node_id": shared["node_id"],
@@ -755,25 +968,38 @@ def cmd_rename_and_concurrency():
                             "expected_revision": rev,
                             "inline_data_base64": b64(payload),
                         }, expect=None)
-                        assert st_c < 500, f"commit-write 5xx: {st_c} {cd!r}"
                         if st_c == 200:
+                            bump("v2_commit")
                             break
+                        assert is_valid_cas_contention(st_c, cd), f"commit-write unexpected status={st_c} body={cd!r}"
                 # Per-worker link/rename/unlink churn
                 lname = f"w{wid}-l{step}"
                 rname = f"w{wid}-r{step}"
                 st_l, _, ld = v2_call("link", {"src_node_id": shared["node_id"], "dst_parent_id": cid, "dst_name": lname}, expect=None)
-                assert st_l < 500, f"link 5xx: {st_l} {ld!r}"
                 if st_l == 200:
+                    bump("link")
                     st_rn, _, rnd = v2_call("rename-file", {"src_parent_id": cid, "src_name": lname, "dst_parent_id": cid, "dst_name": rname, "noreplace": True}, expect=None)
-                    assert st_rn < 500, f"rename-file 5xx: {st_rn} {rnd!r}"
-                    st_u, _, ud = v2_call("unlink", {"parent_id": cid, "name": rname}, expect=None)
-                    assert st_u < 500, f"unlink 5xx: {st_u} {ud!r}"
+                    if st_rn == 200:
+                        bump("rename")
+                        unlink_name = rname
+                    else:
+                        assert is_valid_cas_contention(st_rn, rnd, allow_not_found=True), f"rename-file unexpected status={st_rn} body={rnd!r}"
+                        unlink_name = lname
+                    st_u, _, ud = v2_call("unlink", {"parent_id": cid, "name": unlink_name}, expect=None)
+                    if st_u == 200:
+                        bump("unlink")
+                    else:
+                        assert is_valid_cas_contention(st_u, ud, allow_not_found=True), f"unlink unexpected status={st_u} body={ud!r}"
+                else:
+                    assert is_valid_cas_contention(st_l, ld, allow_not_found=True), f"link unexpected status={st_l} body={ld!r}"
         except Exception as exc:
             errors.append(f"worker {wid}: {exc!r}")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         list(pool.map(worker, range(6)))
     assert not errors, f"concurrent errors: {errors}"
+    for op_name, total in counts.items():
+        assert total >= 1, f"concurrency workload did not succeed for {op_name}: counts={counts}"
 
     # Verify final v1/v2 parity and clean nlink == 1
     final_attr = v2_attr("getattr", {"node_id": shared["node_id"]})
@@ -1140,43 +1366,69 @@ def cmd_cross_tenant():
     if EXISTING_TENANT:
         sys.exit(2)
     st, _, prov = req_json("POST", "/v1/provision", {}, auth=None)
-    if st not in (200, 201, 202):
+    if st in (404, 405, 501):
         sys.exit(2)
+    if st == 403:
+        code = ""
+        msg = ""
+        if isinstance(prov, dict):
+            code = str(prov.get("code") or "").lower()
+            err_val = prov.get("error")
+            if isinstance(err_val, dict):
+                code = code or str(err_val.get("code") or "").lower()
+                msg = str(err_val.get("message") or "")
+            else:
+                msg = str(err_val or prov.get("message") or "")
+        else:
+            msg = str(prov or "")
+        msg_l = msg.lower()
+        if code in ("provisioning_frozen", "provisioning_disabled", "not_enabled", "disabled") or any(
+            token in msg_l for token in ("disabled", "frozen", "not enabled", "no longer accepts new tenants")
+        ):
+            sys.exit(2)
+        raise AssertionError(f"POST /v1/provision returned unexpected 403: {prov!r}")
+    assert st in (200, 201, 202), f"POST /v1/provision failed with status={st} body={prov!r}"
     assert isinstance(prov, dict) and prov.get("api_key"), f"/v1/provision returned {st} without api_key: {prov!r}"
     key_b = prov["api_key"]
 
-    deadline = time.time() + 60.0
     ready = False
-    while time.time() < deadline:
-        st_b, _, _ = v2_call("capabilities?view=main", auth=key_b, expect=None)
-        if st_b == 200:
-            ready = True
-            break
-        time.sleep(0.5)
-    assert ready, "provisioned tenant B did not become ready on /v2/meta/capabilities"
+    try:
+        deadline = time.time() + 60.0
+        while time.time() < deadline:
+            st_b, _, body_b = v2_call("capabilities?view=main", auth=key_b, expect=None)
+            if st_b == 200:
+                ready = True
+                break
+            assert st_b in (404, 409, 503), f"tenant B readiness probe unexpected status={st_b} body={body_b!r}"
+            time.sleep(0.5)
+        assert ready, "provisioned tenant B did not become ready on /v2/meta/capabilities"
 
-    root_id = ensure_api_root()
-    file_a = v2_attr("create", {"parent_id": root_id, "name": "tenant-a-inline", "layout": "single", "exclusive": True, "initial_inline_data_base64": b64("secret-a")})
-    ext_a = v2_attr("create", {"parent_id": root_id, "name": "tenant-a-ext", "layout": "extent", "exclusive": True})
-    digest = sha256_hex(b"blob")
-    _, _, plan_a = v2_call("alloc-write", {
-        "node_id": ext_a["node_id"],
-        "expected_revision": 1,
-        "new_size": 4,
-        "blocks": [{"chunk": 0, "off": 0, "size": 4, "sha256": digest}],
-    })
+        root_id = ensure_api_root()
+        file_a = v2_attr("create", {"parent_id": root_id, "name": "tenant-a-inline", "layout": "single", "exclusive": True, "initial_inline_data_base64": b64("secret-a")})
+        ext_a = v2_attr("create", {"parent_id": root_id, "name": "tenant-a-ext", "layout": "extent", "exclusive": True})
+        digest = sha256_hex(b"blob")
+        _, _, plan_a = v2_call("alloc-write", {
+            "node_id": ext_a["node_id"],
+            "expected_revision": 1,
+            "new_size": 4,
+            "blocks": [{"chunk": 0, "off": 0, "size": 4, "sha256": digest}],
+        })
 
-    v2_err("getattr", {"node_id": file_a["node_id"]}, 404, "NOT_FOUND", 2, auth=key_b)
-    v2_err("read-plan", {"node_id": file_a["node_id"]}, 404, "NOT_FOUND", 2, auth=key_b)
-    v2_err("alloc-write/refresh", {"node_id": ext_a["node_id"], "upload_id": plan_a["upload_id"], "blocks": [{"sha256": digest}]}, 404, "NOT_FOUND", 2, auth=key_b)
-    v2_err("commit-write", {
-        "node_id": ext_a["node_id"],
-        "mode": "patch_extent",
-        "expected_revision": 1,
-        "upload_id": plan_a["upload_id"],
-        "new_size": 4,
-        "slices": [{"chunk": 0, "off": 0, "len": 4, "boff": 0, "block_key": "x/" + digest, "block_size": 4}],
-    }, 404, "NOT_FOUND", 2, auth=key_b)
+        v2_err("getattr", {"node_id": file_a["node_id"]}, 404, "NOT_FOUND", 2, auth=key_b)
+        v2_err("read-plan", {"node_id": file_a["node_id"]}, 404, "NOT_FOUND", 2, auth=key_b)
+        v2_err("alloc-write/refresh", {"node_id": ext_a["node_id"], "upload_id": plan_a["upload_id"], "blocks": [{"sha256": digest}]}, 404, "NOT_FOUND", 2, auth=key_b)
+        v2_err("commit-write", {
+            "node_id": ext_a["node_id"],
+            "mode": "patch_extent",
+            "expected_revision": 1,
+            "upload_id": plan_a["upload_id"],
+            "new_size": 4,
+            "slices": [{"chunk": 0, "off": 0, "len": 4, "boff": 0, "block_key": "x/" + digest, "block_size": 4}],
+        }, 404, "NOT_FOUND", 2, auth=key_b)
+    finally:
+        st_del, _, body_del = req_raw("DELETE", "/v1/tenant", auth=key_b)
+        allowed_del = (200, 202, 204) if ready else (200, 202, 204, 404)
+        assert st_del in allowed_del, f"DELETE /v1/tenant teardown failed: status={st_del} body={body_del!r}"
 
 
 COMMANDS = {
