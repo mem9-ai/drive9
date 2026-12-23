@@ -3,6 +3,7 @@ package writeback
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/inofs"
@@ -118,7 +119,7 @@ func (w *WritebackFS) dispatchStreamWork() {
 		if !buf.streamBackoffUntil.IsZero() && now.Before(buf.streamBackoffUntil) {
 			continue
 		}
-		if !buf.inFlight.IsEmpty() || len(buf.flushMu) > 0 {
+		if !buf.inFlight.IsEmpty() || len(buf.flushMu) > 0 || buf.flushWaiters.Load() > 0 {
 			continue
 		}
 		if !w.hasStreamableChunkLocked(buf) {
@@ -157,7 +158,7 @@ dispatch:
 					if !b.streamReady || b.streamingActive {
 						continue
 					}
-					if b == buf && busy && len(buf.flushMu) > 0 {
+					if b == buf && busy && (len(buf.flushMu) > 0 || buf.flushWaiters.Load() > 0) {
 						continue
 					}
 					hasMoreStream = true
@@ -216,10 +217,24 @@ func (w *WritebackFS) recordStreamFailure(buf *inodeBuf, countOp bool) {
 	w.mu.Unlock()
 }
 
+func (w *WritebackFS) streamingBatchLimit() int {
+	limit := int64(w.cfg.MaxSegmentBytes)
+	if w.cfg.StreamingMaxBatchBytes > limit {
+		limit = w.cfg.StreamingMaxBatchBytes
+	}
+	if limit > int64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return int(limit)
+}
+
 // streamFlushInode materializes a deferred temp inode when needed, enforces any
 // pending truncate floor first, detaches completed aligned chunks into
 // buf.inFlight without blocking foreground WriteAt, and uploads them via
-// WriteSegments(expectedSize=nil). Returns true if buf.flushMu was already held.
+// WriteSegments(expectedSize=nil). It loops across consecutively completed
+// aligned batches without dropping back through streamCh unless ctx is
+// canceled or a foreground Flush/Fsync/Drain waiter is queued on buf.flushMu.
+// Returns true if buf.flushMu was already held or yielded to a waiter.
 func (w *WritebackFS) streamFlushInode(ctx context.Context, ino uint64, buf *inodeBuf) bool {
 	if IsTempIno(ino) {
 		if err := w.materializeTempInoNoInline(ctx, ino, 0); err != nil {
@@ -238,6 +253,10 @@ func (w *WritebackFS) streamFlushInode(ctx context.Context, ino uint64, buf *ino
 	}
 	w.mu.Unlock()
 
+	if buf.flushWaiters.Load() > 0 {
+		return true
+	}
+
 	// Lock ordering: buf.flushMu before w.mu. Non-blocking tryLock ensures
 	// foreground Flush/Fsync/Drain is never blocked behind streaming dispatch.
 	if !buf.flushMu.tryLock() {
@@ -245,10 +264,38 @@ func (w *WritebackFS) streamFlushInode(ctx context.Context, ino uint64, buf *ino
 	}
 	defer buf.flushMu.unlock()
 
+	streamBatchLimit := w.streamingBatchLimit()
+
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		if buf.flushWaiters.Load() > 0 {
+			return true
+		}
+		if !w.streamFlushBatch(ctx, realIno, buf, streamBatchLimit) {
+			return false
+		}
+	}
+}
+
+// streamFlushBatch executes one aligned streaming upload batch for buf while
+// buf.flushMu is held, releasing w.mu across remote I/O and returning true if
+// another full aligned batch is immediately ready on buf.
+func (w *WritebackFS) streamFlushBatch(
+	ctx context.Context,
+	realIno uint64,
+	buf *inodeBuf,
+	streamBatchLimit int,
+) bool {
 	// Apply any pending truncate floor before uploading chunks so old remote
 	// bytes beyond truncateFloor can never leak back.
 	for {
 		w.mu.Lock()
+		if w.inodes[realIno] != buf {
+			w.mu.Unlock()
+			return false
+		}
 		if !buf.hasTruncate {
 			break
 		}
@@ -269,6 +316,10 @@ func (w *WritebackFS) streamFlushInode(ctx context.Context, ino uint64, buf *ino
 		}
 
 		w.mu.Lock()
+		if w.inodes[realIno] != buf {
+			w.mu.Unlock()
+			return false
+		}
 		if buf.truncGen == snapTruncGen {
 			buf.hasTruncate = false
 			if buf.hasPendingSize && buf.pendingSize == floor {
@@ -312,7 +363,7 @@ func (w *WritebackFS) streamFlushInode(ctx context.Context, ino uint64, buf *ino
 	defer releaseRefs()
 
 	w.inFlightOps.Add(1)
-	err := streamSpanRefBatches(refs, w.cfg.MaxSegmentBytes, func(segs []inofs.WriteSegment, _ bool) error {
+	err := streamSpanRefBatches(refs, streamBatchLimit, func(segs []inofs.WriteSegment, _ bool) error {
 		_, werr := inofs.ForwardWriteSegments(ctx, w.Inner, realIno, segs, nil)
 		return werr
 	})
@@ -337,11 +388,10 @@ func (w *WritebackFS) streamFlushInode(ctx context.Context, ino uint64, buf *ino
 		return false
 	}
 
-	w.streamingFlushes.Add(1)
-	w.streamingBytes.Add(moved)
-	w.completedOps.Add(1)
-
-	var stageToRemove string
+	var (
+		stageToRemove string
+		keepStreaming bool
+	)
 	w.mu.Lock()
 	buf.inFlight.Clear()
 	buf.streamFailCount = 0
@@ -364,12 +414,19 @@ func (w *WritebackFS) streamFlushInode(ctx context.Context, ino uint64, buf *ino
 		}
 	} else {
 		w.syncBufAccountingLocked(buf)
+		keepStreaming = buf.streamReady && w.inodes[realIno] == buf
 	}
 	w.mu.Unlock()
 
+	// Release snapshot spill refs before bumping counters so callers observing
+	// StreamingStats see reclaimed spill disk quota immediately.
 	releaseRefs()
 	if stageToRemove != "" && w.stage != nil {
 		w.stage.RemoveFile(stageToRemove)
 	}
-	return false
+
+	w.streamingFlushes.Add(1)
+	w.streamingBytes.Add(moved)
+	w.completedOps.Add(1)
+	return keepStreaming
 }

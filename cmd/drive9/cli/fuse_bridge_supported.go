@@ -69,6 +69,8 @@ func mountFuseImpl(opts *mountFuseOptions) error {
 		TrustLocalEvents:            opts.TrustLocalEvents,
 		Exclusive:                   opts.Exclusive,
 		KernelWritebackCache:        opts.KernelWritebackCache,
+		BlockCacheDirs:              opts.BlockCacheDirs,
+		BlockCacheVerifyCRC:         opts.BlockCacheVerifyCRC,
 		SyncMode:                    mode,
 		WritePolicy:                 writePolicy,
 		WritebackLazyStaging:        opts.WritebackLazyStaging,

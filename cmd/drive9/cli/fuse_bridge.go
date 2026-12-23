@@ -56,6 +56,8 @@ type mountFuseOptions struct {
 	TrustLocalEvents             bool
 	Exclusive                    bool
 	KernelWritebackCache         bool
+	BlockCacheDirs               []string
+	BlockCacheVerifyCRC          bool
 	SyncMode                     fuseSyncMode
 	WritePolicy                  fuseWritePolicy
 	Extensions                   []string

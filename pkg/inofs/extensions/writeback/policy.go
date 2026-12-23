@@ -39,7 +39,7 @@ const (
 )
 
 const (
-	defaultUploadConcurrency       = 8
+	defaultUploadConcurrency       = 16
 	defaultMaxBatchCreates         = 64
 	defaultMaxSegmentBytes         = 4 * 1024 * 1024
 	defaultFlushInterval           = 100 * time.Millisecond
@@ -50,7 +50,8 @@ const (
 	defaultSpillThresholdBytes     = 4 * 1024 * 1024
 	defaultRemoteCommitWaitTimeout = 5 * time.Second
 	defaultStreamingChunkBytes     = 4 * 1024 * 1024
-	defaultStreamingMaxBatchBytes  = 16 * 1024 * 1024
+	defaultStreamingMinBatchBytes  = 16 * 1024 * 1024
+	defaultStreamingMaxBatchCap    = 64 * 1024 * 1024
 )
 
 // Config configures WritebackFS durability, concurrency, batching, spill-to-disk,
@@ -130,7 +131,22 @@ func (c Config) withDefaults() Config {
 		out.StreamingChunkBytes = defaultStreamingChunkBytes
 	}
 	if out.StreamingMaxBatchBytes <= 0 {
-		out.StreamingMaxBatchBytes = defaultStreamingMaxBatchBytes
+		if out.StreamingChunkBytes > 0 {
+			target := int64(defaultStreamingMaxBatchCap)
+			if out.StreamingChunkBytes < defaultStreamingMaxBatchCap &&
+				int64(out.UploadConcurrency) <= defaultStreamingMaxBatchCap/out.StreamingChunkBytes {
+				target = int64(out.UploadConcurrency) * out.StreamingChunkBytes
+			}
+			if target < defaultStreamingMinBatchBytes {
+				target = defaultStreamingMinBatchBytes
+			}
+			if target > defaultStreamingMaxBatchCap {
+				target = defaultStreamingMaxBatchCap
+			}
+			out.StreamingMaxBatchBytes = target
+		} else {
+			out.StreamingMaxBatchBytes = defaultStreamingMinBatchBytes
+		}
 	}
 	if out.StreamingChunkBytes > 0 && out.StreamingMaxBatchBytes < out.StreamingChunkBytes {
 		out.StreamingMaxBatchBytes = out.StreamingChunkBytes
@@ -154,7 +170,7 @@ func (c Config) streamingEnabled() bool {
 }
 
 func (c Config) streamConcurrency() int {
-	return max(1, c.UploadConcurrency/2)
+	return max(1, c.UploadConcurrency)
 }
 
 func (c Config) stageDir() string {

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1200,4 +1202,713 @@ func TestCopyFileRangeWriteSyncDelegatesDirectly(t *testing.T) {
 	}
 	_ = fa.Release(ctx)
 	_ = fb.Release(ctx)
+}
+
+/* Streaming High-Concurrency Ramp-Up, Fairness, Zero-Copy, and Benchmark */
+
+func TestStreamingConfigBatchScaling(t *testing.T) {
+	const (
+		mib4  = 4 * 1024 * 1024
+		mib16 = 16 * 1024 * 1024
+		mib24 = 24 * 1024 * 1024
+		mib32 = 32 * 1024 * 1024
+		mib64 = 64 * 1024 * 1024
+	)
+
+	cases := []struct {
+		name               string
+		cfg                Config
+		wantConcurrency    int
+		wantStreamWorkers  int
+		wantMaxBatchBytes  int64
+		wantStreamingChunk int64
+	}{
+		{
+			name:               "AllDefaults",
+			cfg:                Config{},
+			wantConcurrency:    16,
+			wantStreamWorkers:  16,
+			wantMaxBatchBytes:  mib64,
+			wantStreamingChunk: mib4,
+		},
+		{
+			name:               "UploadConcurrency16",
+			cfg:                Config{UploadConcurrency: 16},
+			wantConcurrency:    16,
+			wantStreamWorkers:  16,
+			wantMaxBatchBytes:  mib64,
+			wantStreamingChunk: mib4,
+		},
+		{
+			name:               "UploadConcurrency8",
+			cfg:                Config{UploadConcurrency: 8},
+			wantConcurrency:    8,
+			wantStreamWorkers:  8,
+			wantMaxBatchBytes:  mib32,
+			wantStreamingChunk: mib4,
+		},
+		{
+			name:               "UploadConcurrency2ClampedFloor",
+			cfg:                Config{UploadConcurrency: 2},
+			wantConcurrency:    2,
+			wantStreamWorkers:  2,
+			wantMaxBatchBytes:  mib16,
+			wantStreamingChunk: mib4,
+		},
+		{
+			name:               "UploadConcurrency32ClampedCeiling",
+			cfg:                Config{UploadConcurrency: 32},
+			wantConcurrency:    32,
+			wantStreamWorkers:  32,
+			wantMaxBatchBytes:  mib64,
+			wantStreamingChunk: mib4,
+		},
+		{
+			name:               "ExplicitOverrideHonored",
+			cfg:                Config{UploadConcurrency: 16, StreamingMaxBatchBytes: mib24},
+			wantConcurrency:    16,
+			wantStreamWorkers:  16,
+			wantMaxBatchBytes:  mib24,
+			wantStreamingChunk: mib4,
+		},
+		{
+			name:               "ExplicitOverrideRaisedToChunkSize",
+			cfg:                Config{UploadConcurrency: 16, StreamingChunkBytes: 8 * 1024 * 1024, StreamingMaxBatchBytes: mib4},
+			wantConcurrency:    16,
+			wantStreamWorkers:  16,
+			wantMaxBatchBytes:  8 * 1024 * 1024,
+			wantStreamingChunk: 8 * 1024 * 1024,
+		},
+		{
+			name:               "HugeChunkExceedsDefaultCap",
+			cfg:                Config{UploadConcurrency: 16, StreamingChunkBytes: 96 * 1024 * 1024},
+			wantConcurrency:    16,
+			wantStreamWorkers:  16,
+			wantMaxBatchBytes:  96 * 1024 * 1024,
+			wantStreamingChunk: 96 * 1024 * 1024,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.cfg.withDefaults()
+			if got.UploadConcurrency != tc.wantConcurrency {
+				t.Fatalf("UploadConcurrency = %d, want %d", got.UploadConcurrency, tc.wantConcurrency)
+			}
+			if got.streamConcurrency() != tc.wantStreamWorkers {
+				t.Fatalf("streamConcurrency = %d, want %d", got.streamConcurrency(), tc.wantStreamWorkers)
+			}
+			if got.StreamingChunkBytes != tc.wantStreamingChunk {
+				t.Fatalf("StreamingChunkBytes = %d, want %d", got.StreamingChunkBytes, tc.wantStreamingChunk)
+			}
+			if got.StreamingMaxBatchBytes != tc.wantMaxBatchBytes {
+				t.Fatalf("StreamingMaxBatchBytes = %d, want %d", got.StreamingMaxBatchBytes, tc.wantMaxBatchBytes)
+			}
+		})
+	}
+}
+
+func TestStreamingSustainedRampUpSingleBatchRPC(t *testing.T) {
+	ctx := context.Background()
+	spy := newStreamSpyFS()
+
+	batch0Entered := make(chan struct{})
+	releaseBatch0 := make(chan struct{})
+	var firstOnce sync.Once
+	spy.onWriteSegs = func(ctx context.Context, _ uint64, _ []inofs.WriteSegment, _ *int64) error {
+		blocked := false
+		firstOnce.Do(func() {
+			blocked = true
+			close(batch0Entered)
+		})
+		if blocked {
+			select {
+			case <-releaseBatch0:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+
+	wb, err := New(spy, Config{
+		Policy:              PolicyCloseSync,
+		UploadConcurrency:   16,
+		WriteCacheFreeRatio: -1,
+	})
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	if err := wb.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-releaseBatch0:
+		default:
+			close(releaseBatch0)
+		}
+		_ = wb.Stop(ctx)
+	})
+
+	attr, f, err := wb.Create(ctx, inofs.RootIno, "sustained-40m.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	const (
+		chunk = 4 * 1024 * 1024
+		total = 40 * 1024 * 1024
+		step  = 256 * 1024
+	)
+	expected := make([]byte, total)
+	fillPattern(expected, 4040)
+
+	// Write the first 4 MiB chunk and verify immediate low-latency streaming trigger.
+	for off := 0; off < chunk; off += step {
+		if _, err := f.WriteAt(ctx, int64(off), expected[off:off+step]); err != nil {
+			t.Fatalf("write batch0 at %d: %v", off, err)
+		}
+	}
+	select {
+	case <-batch0Entered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for batch 0 (4 MiB) to enter WriteSegments")
+	}
+
+	// While batch 0 is stalled, write the remaining 36 MiB without blocking.
+	writeDone := make(chan error, 1)
+	go func() {
+		for off := chunk; off < total; off += step {
+			if _, werr := f.WriteAt(ctx, int64(off), expected[off:off+step]); werr != nil {
+				writeDone <- werr
+				return
+			}
+		}
+		writeDone <- nil
+	}()
+	select {
+	case werr := <-writeDone:
+		if werr != nil {
+			t.Fatalf("foreground WriteAt failed while batch 0 stalled: %v", werr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("foreground WriteAt blocked while batch 0 stalled")
+	}
+
+	// Unblock batch 0; the double-buffered inner loop must coalesce all remaining
+	// 36 MiB into ONE single WriteSegments RPC.
+	close(releaseBatch0)
+	waitUntil(t, 5*time.Second, func() bool {
+		_, sb := wb.StreamingStats()
+		return sb == total
+	}, "all 40 MiB streamed")
+
+	calls := spy.recordedCalls()
+	var fileCalls []recordedWriteSegCall
+	for _, c := range calls {
+		if c.ino == attr.Ino {
+			fileCalls = append(fileCalls, c)
+		}
+	}
+	if len(fileCalls) != 2 {
+		t.Fatalf("expected exactly 2 WriteSegments RPCs (4 MiB + 36 MiB), got %d", len(fileCalls))
+	}
+	if fileCalls[0].totalBytes != chunk || fileCalls[0].expectedSize != nil {
+		t.Fatalf("batch 0 = (bytes=%d, exp=%v), want (%d, nil)", fileCalls[0].totalBytes, fileCalls[0].expectedSize, chunk)
+	}
+	if fileCalls[1].totalBytes != total-chunk || fileCalls[1].expectedSize != nil {
+		t.Fatalf("batch 1 = (bytes=%d, exp=%v), want (%d, nil)", fileCalls[1].totalBytes, fileCalls[1].expectedSize, total-chunk)
+	}
+
+	flushes, streamedBytes := wb.StreamingStats()
+	if flushes != 2 || streamedBytes != total {
+		t.Fatalf("StreamingStats = (flushes=%d, bytes=%d), want (2, %d)", flushes, streamedBytes, total)
+	}
+
+	callsBeforeFlush := len(spy.recordedCalls())
+	if err := f.Flush(ctx); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	_ = f.Release(ctx)
+	if len(spy.recordedCalls()) != callsBeforeFlush {
+		t.Fatalf("Flush emitted extra WriteSegments after 40 MiB aligned stream: +%d", len(spy.recordedCalls())-callsBeforeFlush)
+	}
+
+	raw, _ := spy.mem.BatchRead(ctx, []uint64{attr.Ino})
+	if !bytes.Equal(raw[attr.Ino], expected) {
+		t.Fatalf("remote 40 MiB payload mismatch (got len=%d want len=%d)", len(raw[attr.Ino]), len(expected))
+	}
+}
+
+func TestStreamingZeroStarvationOnFlushWaiters(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name   string
+		policy Policy
+		syncOp func(wb *WritebackFS, f inofs.File) error
+	}{
+		{
+			name:   "Flush",
+			policy: PolicyCloseSync,
+			syncOp: func(_ *WritebackFS, f inofs.File) error {
+				return f.Flush(ctx)
+			},
+		},
+		{
+			name:   "Fsync",
+			policy: PolicyWriteBack,
+			syncOp: func(_ *WritebackFS, f inofs.File) error {
+				return f.Fsync(ctx, true)
+			},
+		},
+		{
+			name:   "Drain",
+			policy: PolicyWriteBack,
+			syncOp: func(wb *WritebackFS, _ inofs.File) error {
+				return wb.Drain(ctx)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spy := newStreamSpyFS()
+
+			batch0Entered := make(chan struct{})
+			releaseBatch0 := make(chan struct{})
+			var firstOnce sync.Once
+			spy.onWriteSegs = func(ctx context.Context, _ uint64, _ []inofs.WriteSegment, _ *int64) error {
+				blocked := false
+				firstOnce.Do(func() {
+					blocked = true
+					close(batch0Entered)
+				})
+				if blocked {
+					select {
+					case <-releaseBatch0:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				return nil
+			}
+
+			const (
+				chunk = 4 * 1024 * 1024
+				tail  = 64 * 1024
+				total = 4*chunk + tail
+				step  = 256 * 1024
+			)
+
+			// Cap StreamingMaxBatchBytes to 1 chunk (4 MiB) so that without
+			// flushWaiters yielding, the inner streaming loop would run 3 extra
+			// batches (12 MiB) before releasing buf.flushMu.
+			wb, err := New(spy, Config{
+				Policy:                 tc.policy,
+				SyncMode:               SyncStrict,
+				FlushInterval:          time.Hour,
+				FlushDebounce:          time.Hour,
+				StreamingChunkBytes:    chunk,
+				StreamingMaxBatchBytes: chunk,
+				WriteCacheFreeRatio:    -1,
+			})
+			if err != nil {
+				t.Fatalf("new: %v", err)
+			}
+			if err := wb.Start(ctx); err != nil {
+				t.Fatalf("start: %v", err)
+			}
+			t.Cleanup(func() {
+				select {
+				case <-releaseBatch0:
+				default:
+					close(releaseBatch0)
+				}
+				_ = wb.Stop(ctx)
+			})
+
+			attr, f, err := wb.Create(ctx, inofs.RootIno, "fairness-"+tc.name+".bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("create: %v", err)
+			}
+
+			expected := make([]byte, total)
+			fillPattern(expected, 909)
+
+			// Trigger batch 0 streaming upload and wait for it to stall inside WriteSegments.
+			for off := 0; off < chunk; off += step {
+				if _, err := f.WriteAt(ctx, int64(off), expected[off:off+step]); err != nil {
+					t.Fatalf("write batch0 at %d: %v", off, err)
+				}
+			}
+			select {
+			case <-batch0Entered:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for batch 0 to enter WriteSegments")
+			}
+
+			// Queue 3 additional aligned chunks + 64 KiB tail while batch 0 is stalled.
+			for off := chunk; off < total; off += step {
+				end := min(off+step, total)
+				if _, err := f.WriteAt(ctx, int64(off), expected[off:end]); err != nil {
+					t.Fatalf("write remaining at %d: %v", off, err)
+				}
+			}
+
+			// Start Flush/Fsync/Drain and wait until it is queued on buf.flushMu (flushWaiters > 0).
+			opDone := make(chan error, 1)
+			go func() {
+				opDone <- tc.syncOp(wb, f)
+			}()
+			waitUntil(t, 3*time.Second, func() bool {
+				wb.mu.Lock()
+				buf := wb.inodes[attr.Ino]
+				wb.mu.Unlock()
+				return buf != nil && buf.flushWaiters.Load() > 0
+			}, "flushWaiters > 0")
+
+			// Release batch 0: streaming MUST break out of its inner loop after batch 0
+			// and immediately hand buf.flushMu to Flush/Fsync/Drain.
+			close(releaseBatch0)
+
+			select {
+			case opErr := <-opDone:
+				if opErr != nil {
+					t.Fatalf("%s failed: %v", tc.name, opErr)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s starved behind streaming loop", tc.name)
+			}
+			_ = f.Release(ctx)
+
+			flushes, streamedBytes := wb.StreamingStats()
+			if flushes != 1 || streamedBytes != chunk {
+				t.Fatalf("streaming did not yield immediately to %s: flushes=%d bytes=%d, want (1, %d)",
+					tc.name, flushes, streamedBytes, chunk)
+			}
+
+			raw, _ := spy.mem.BatchRead(ctx, []uint64{attr.Ino})
+			if !bytes.Equal(raw[attr.Ino], expected) {
+				t.Fatalf("remote content mismatch after %s yield (got len=%d want len=%d)", tc.name, len(raw[attr.Ino]), len(expected))
+			}
+		})
+	}
+}
+
+func TestStreamingMultiFileConcurrentFullUploadConcurrency(t *testing.T) {
+	ctx := context.Background()
+	spy := newStreamSpyFS()
+
+	const (
+		numFiles   = 8
+		chunk      = 4 * 1024 * 1024
+		streamSize = 2 * chunk
+		tail       = 32 * 1024
+		fileSize   = streamSize + tail
+		step       = 256 * 1024
+	)
+
+	var (
+		activeUploads atomic.Int32
+		maxConcurrent atomic.Int32
+		barrierHits   atomic.Int32
+		allEntered    = make(chan struct{})
+		closeOnce     sync.Once
+	)
+	spy.onWriteSegs = func(ctx context.Context, _ uint64, _ []inofs.WriteSegment, _ *int64) error {
+		cur := activeUploads.Add(1)
+		defer activeUploads.Add(-1)
+		for {
+			prev := maxConcurrent.Load()
+			if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if hit := barrierHits.Add(1); hit <= numFiles {
+			if hit == numFiles {
+				closeOnce.Do(func() { close(allEntered) })
+			}
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-allEntered:
+			case <-timer.C:
+				return errors.New("timed out waiting for full concurrent streaming saturation")
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+
+	wb, err := New(spy, Config{
+		Policy:              PolicyCloseSync,
+		UploadConcurrency:   numFiles,
+		MaxDirtyBytes:       128 * 1024 * 1024,
+		WriteCacheFreeRatio: -1,
+	})
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	if err := wb.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() {
+		closeOnce.Do(func() { close(allEntered) })
+		_ = wb.Stop(ctx)
+	})
+
+	type fileState struct {
+		ino      uint64
+		f        inofs.File
+		expected []byte
+	}
+	files := make([]fileState, numFiles)
+	for i := range numFiles {
+		attr, f, err := wb.Create(ctx, inofs.RootIno, fmt.Sprintf("concurrent-%02d.bin", i), 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create file %d: %v", i, err)
+		}
+		payload := make([]byte, fileSize)
+		fillPattern(payload, uint32(100+i))
+		files[i] = fileState{ino: attr.Ino, f: f, expected: payload}
+	}
+
+	// Write all 8 files concurrently without calling Flush so only streaming
+	// workers upload the aligned 8 MiB per file.
+	var writeWG sync.WaitGroup
+	errCh := make(chan error, numFiles)
+	for i := range numFiles {
+		writeWG.Add(1)
+		go func(fs fileState) {
+			defer writeWG.Done()
+			for off := 0; off < fileSize; off += step {
+				end := min(off+step, fileSize)
+				if _, werr := fs.f.WriteAt(ctx, int64(off), fs.expected[off:end]); werr != nil {
+					errCh <- werr
+					return
+				}
+			}
+		}(files[i])
+	}
+	writeWG.Wait()
+	close(errCh)
+	for werr := range errCh {
+		if werr != nil {
+			t.Fatalf("concurrent write failed: %v", werr)
+		}
+	}
+
+	waitUntil(t, 10*time.Second, func() bool {
+		_, sb := wb.StreamingStats()
+		return sb == int64(numFiles)*streamSize
+	}, "all 8 files streamed 8 MiB each")
+
+	if got := maxConcurrent.Load(); got != numFiles {
+		t.Fatalf("max concurrent streaming uploads = %d, want %d (full UploadConcurrency)", got, numFiles)
+	}
+
+	for i, fs := range files {
+		if err := fs.f.Flush(ctx); err != nil {
+			t.Fatalf("flush file %d: %v", i, err)
+		}
+		_ = fs.f.Release(ctx)
+		raw, _ := spy.mem.BatchRead(ctx, []uint64{fs.ino})
+		if !bytes.Equal(raw[fs.ino], fs.expected) {
+			t.Fatalf("file %d content mismatch", i)
+		}
+	}
+}
+
+func TestStreamingZeroCopyAlignedRAMSegments(t *testing.T) {
+	const (
+		chunk     = 4 * 1024 * 1024
+		numChunks = 16
+		batchCap  = numChunks * chunk // 64 MiB
+	)
+
+	// 1. 16 x 4 MiB aligned RAM spans pass straight through zero-copy in ONE batch.
+	var d DirtyIntervals
+	for i := range numChunks {
+		buf := make([]byte, chunk)
+		buf[0] = byte(i + 1)
+		buf[chunk-1] = byte(i + 17)
+		d.Insert(int64(i)*chunk, buf)
+	}
+	refs := d.snapshotSpanRefs()
+	if len(refs) != numChunks {
+		t.Fatalf("expected %d RAM refs, got %d", numChunks, len(refs))
+	}
+
+	var beforeMem, afterMem runtime.MemStats
+	runtime.ReadMemStats(&beforeMem)
+
+	var (
+		callCount int
+		gotSegs   int
+		gotBytes  int64
+	)
+	err := streamSpanRefBatches(refs, batchCap, func(segs []inofs.WriteSegment, final bool) error {
+		callCount++
+		if !final {
+			t.Errorf("expected single final batch, got final=false")
+		}
+		if len(segs) != numChunks {
+			t.Errorf("expected %d zero-copy segments, got %d", numChunks, len(segs))
+			return nil
+		}
+		gotSegs = len(segs)
+		for i, seg := range segs {
+			wantOff := int64(i) * chunk
+			if seg.Offset != wantOff || len(seg.Data) != chunk {
+				t.Errorf("seg[%d] = (off=%d, len=%d), want (%d, %d)", i, seg.Offset, len(seg.Data), wantOff, chunk)
+				continue
+			}
+			// Backing slice pointer identity proves zero payload copy.
+			if &seg.Data[0] != &refs[i].data[0] {
+				t.Errorf("seg[%d] copied payload instead of zero-copy passing immutable RAM slice", i)
+			}
+			gotBytes += int64(len(seg.Data))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("streamSpanRefBatches RAM: %v", err)
+	}
+	runtime.ReadMemStats(&afterMem)
+	if callCount != 1 || gotSegs != numChunks || gotBytes != batchCap {
+		t.Fatalf("RAM batch = (calls=%d, segs=%d, bytes=%d), want (1, %d, %d)", callCount, gotSegs, gotBytes, numChunks, batchCap)
+	}
+	if delta := afterMem.TotalAlloc - beforeMem.TotalAlloc; delta > 1024*1024 {
+		t.Fatalf("64 MiB zero-copy RAM extraction allocated %d bytes, expected < 1 MiB", delta)
+	}
+
+	// 2. Multiple tiny adjacent RAM spans coalesce into one pooled scratch segment.
+	tinyRefs := make([]spanRef, 16)
+	var tinyWant []byte
+	for i := range tinyRefs {
+		b := bytes.Repeat([]byte{byte('a' + i)}, 4096)
+		tinyWant = append(tinyWant, b...)
+		tinyRefs[i] = spanRef{start: int64(i) * 4096, length: 4096, data: b}
+	}
+	tinyCalls := 0
+	if err := streamSpanRefBatches(tinyRefs, batchCap, func(segs []inofs.WriteSegment, final bool) error {
+		tinyCalls++
+		if !final || len(segs) != 1 || segs[0].Offset != 0 || !bytes.Equal(segs[0].Data, tinyWant) {
+			t.Errorf("tiny coalesce mismatch: final=%v len=%d", final, len(segs))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("streamSpanRefBatches tiny: %v", err)
+	}
+	if tinyCalls != 1 {
+		t.Fatalf("tinyCalls = %d, want 1", tinyCalls)
+	}
+
+	// 3. Large spilled span (16 MiB) streams in ONE 64 MiB batch using 4 x 4 MiB
+	// pooled segments (never allocating > 4 MiB outside ioBufPool).
+	store, err := openSpillStore(t.TempDir(), 64*1024*1024, 0, nil)
+	if err != nil {
+		t.Fatalf("openSpillStore: %v", err)
+	}
+	spilledPayload := make([]byte, 4*chunk)
+	fillPattern(spilledPayload, 707)
+	sf, err := store.createFile(99)
+	if err != nil {
+		t.Fatalf("createFile: %v", err)
+	}
+	fOff, err := sf.append(spilledPayload)
+	if err != nil {
+		sf.release()
+		t.Fatalf("append spill: %v", err)
+	}
+	spillRefs := []spanRef{{start: 0, length: int64(len(spilledPayload)), spill: sf, fileOff: fOff}}
+	defer releaseSpanRefs(spillRefs)
+
+	spillCalls := 0
+	var spillCollected []byte
+	if err := streamSpanRefBatches(spillRefs, batchCap, func(segs []inofs.WriteSegment, final bool) error {
+		spillCalls++
+		if !final {
+			t.Errorf("expected single batch for 16 MiB spill under 64 MiB limit")
+		}
+		if len(segs) != 4 {
+			t.Errorf("expected 4 x 4 MiB pooled spill segments, got %d", len(segs))
+		}
+		for i, seg := range segs {
+			if seg.Offset != int64(i)*chunk || len(seg.Data) != chunk {
+				t.Errorf("spill seg[%d] = (off=%d, len=%d), want (%d, %d)", i, seg.Offset, len(seg.Data), int64(i)*chunk, chunk)
+			}
+			spillCollected = append(spillCollected, seg.Data...)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("streamSpanRefBatches spill: %v", err)
+	}
+	if spillCalls != 1 || !bytes.Equal(spillCollected, spilledPayload) {
+		t.Fatalf("spill batch mismatch: calls=%d len=%d", spillCalls, len(spillCollected))
+	}
+}
+
+type nopBatchWriterFS struct {
+	*inofs.MemFS
+}
+
+func (n *nopBatchWriterFS) WriteSegments(_ context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
+	var maxEnd int64
+	for _, seg := range segments {
+		if end := seg.Offset + int64(len(seg.Data)); end > maxEnd {
+			maxEnd = end
+		}
+	}
+	if expectedSize != nil {
+		maxEnd = *expectedSize
+	}
+	return inofs.Attr{Ino: ino, Kind: inofs.KindRegular, Size: maxEnd, Mode: 0o644, Nlink: 1}, nil
+}
+
+func BenchmarkWritebackStreaming64MiB(b *testing.B) {
+	ctx := context.Background()
+	inner := &nopBatchWriterFS{MemFS: inofs.NewMemFS()}
+	wb, err := New(inner, Config{
+		Policy:              PolicyCloseSync,
+		UploadConcurrency:   16,
+		MaxDirtyBytes:       128 * 1024 * 1024,
+		WriteCacheFreeRatio: -1,
+	})
+	if err != nil {
+		b.Fatalf("new: %v", err)
+	}
+	if err := wb.Start(ctx); err != nil {
+		b.Fatalf("start: %v", err)
+	}
+	defer func() { _ = wb.Stop(ctx) }()
+
+	_, f, err := wb.Create(ctx, inofs.RootIno, "bench-64m.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		b.Fatalf("create: %v", err)
+	}
+	defer func() { _ = f.Release(ctx) }()
+
+	const (
+		totalSize = 64 * 1024 * 1024
+		step      = 256 * 1024
+	)
+	chunk := make([]byte, step)
+	fillPattern(chunk, 2026)
+
+	b.SetBytes(totalSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for off := int64(0); off < totalSize; off += step {
+			if _, err := f.WriteAt(ctx, off, chunk); err != nil {
+				b.Fatalf("WriteAt(%d): %v", off, err)
+			}
+		}
+		if err := f.Flush(ctx); err != nil {
+			b.Fatalf("Flush: %v", err)
+		}
+	}
+	b.StopTimer()
 }

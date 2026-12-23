@@ -166,6 +166,7 @@ type V2MetaCapabilities struct {
 	AppendLog            bool  `json:"append_log"`
 	Xattr                bool  `json:"xattr"`
 	Flock                bool  `json:"flock"`
+	CopyRange            bool  `json:"copy_range"`
 }
 
 // V2MetaLookupRequest resolves a single child name or relative path from ParentID.
@@ -518,6 +519,25 @@ type V2MetaOKResponse struct {
 	OK bool `json:"ok"`
 }
 
+// V2MetaCopyRangeRequest requests a server-side zero-copy byte-range clone
+// between two files without transferring block payloads through the client.
+type V2MetaCopyRangeRequest struct {
+	View                V2MetaView `json:"view,omitzero"`
+	SrcNodeID           string     `json:"src_node_id"`
+	DstNodeID           string     `json:"dst_node_id"`
+	SrcOffset           int64      `json:"src_offset"`
+	DstOffset           int64      `json:"dst_offset"`
+	Length              int64      `json:"length"`
+	ExpectedDstRevision int64      `json:"expected_dst_revision,omitempty"`
+}
+
+// V2MetaCopyRangeResponse is returned by POST /v2/meta/copy-range.
+type V2MetaCopyRangeResponse struct {
+	CopiedBytes int64      `json:"copied_bytes"`
+	DstAttr     V2MetaAttr `json:"dst_attr"`
+	EventSeq    int64      `json:"event_seq"`
+}
+
 /* Structured Error Type and Classifiers */
 
 // V2MetaError represents a non-2xx HTTP response from a /v2/meta/* endpoint.
@@ -715,6 +735,21 @@ func IsV2MetaUnsupported(err error) bool {
 	return errors.As(err, &me) && (me.StatusCode == http.StatusNotFound || me.StatusCode == http.StatusNotImplemented)
 }
 
+// IsV2MetaCopyRangeFallback reports whether a /v2/meta/copy-range error should
+// fall back to client-side chunked copy: HTTP 404/501 (endpoint unsupported) or
+// HTTP 409 LAYOUT_CONFLICT with remedy "use_client_copy" or empty.
+func IsV2MetaCopyRangeFallback(err error) bool {
+	if IsV2MetaUnsupported(err) {
+		return true
+	}
+	var me *V2MetaError
+	if !errors.As(err, &me) {
+		return false
+	}
+	return me.Code == V2MetaErrCodeLayoutConflict &&
+		(me.Remedy == "" || me.Remedy == "use_client_copy")
+}
+
 // IsV2MetaPreconditionFailed reports whether err is a PRECONDITION_FAILED error.
 func IsV2MetaPreconditionFailed(err error) bool {
 	var me *V2MetaError
@@ -751,7 +786,7 @@ func IsV2MetaAccessDenied(err error) bool {
 	return errors.As(err, &me) && me.Code == V2MetaErrCodeAccessDenied
 }
 
-/* Client RPC Methods (All 21 /v2/meta/* Endpoints) */
+/* Client RPC Methods (All 22 /v2/meta/* Endpoints) */
 
 // V2MetaCapabilities calls GET /v2/meta/capabilities for view.
 func (c *Client) V2MetaCapabilities(ctx context.Context, view V2MetaView) (*V2MetaCapabilitiesResponse, error) {
@@ -966,6 +1001,15 @@ func (c *Client) V2MetaRenameFile(ctx context.Context, req V2MetaRenameFileReque
 func (c *Client) V2MetaRenameDir(ctx context.Context, req V2MetaRenameDirRequest) (*V2MetaOKResponse, error) {
 	var resp V2MetaOKResponse
 	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/rename-dir", req, &resp, false); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// V2MetaCopyRange calls POST /v2/meta/copy-range.
+func (c *Client) V2MetaCopyRange(ctx context.Context, req V2MetaCopyRangeRequest) (*V2MetaCopyRangeResponse, error) {
+	var resp V2MetaCopyRangeResponse
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/copy-range", req, &resp, false); err != nil {
 		return nil, err
 	}
 	return &resp, nil

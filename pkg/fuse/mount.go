@@ -66,6 +66,12 @@ type MountConfig struct {
 	// cached reads and staged writes stays JuiceFS's own LRU decision.
 	ExtentCacheSize        int64
 	DiskReadCacheFreeRatio float64
+	// BlockCacheDirs optionally overrides the immutable 4 MiB BlockKey L2 disk
+	// cache location with one or more host directories (for multi-NVMe striping).
+	BlockCacheDirs []string
+	// BlockCacheVerifyCRC enables Castagnoli CRC32C integrity checks on the
+	// immutable 4 MiB BlockKey L2 disk cache (corrupt files auto-heal from S3).
+	BlockCacheVerifyCRC bool
 
 	DirTTL           time.Duration
 	AttrTTL          time.Duration
@@ -364,6 +370,8 @@ type MountOptions struct {
 	ReadCacheTTL           time.Duration // ReadCache TTL (default 30s)
 	DiskReadCacheSize      int64         // disk read cache max size in bytes (default 1GiB)
 	DiskReadCacheFreeRatio float64       // min free-space ratio before disk read cache evicts (default 0.10)
+	BlockCacheDirs         []string      // optional multi-directory NVMe stripe roots for immutable 4 MiB BlockKey cache
+	BlockCacheVerifyCRC    bool          // verify Castagnoli CRC32C checksums on BlockKey disk cache files
 	DirTTL                 time.Duration // DirCache TTL (default 10s)
 	AttrTTL                time.Duration // kernel attr cache TTL (default 60s)
 	EntryTTL               time.Duration // kernel entry cache TTL (default 60s)
@@ -491,6 +499,8 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		DiskReadCacheSize:             opts.DiskReadCacheSize,
 		ExtentCacheSize:               opts.ExtentCacheSize,
 		DiskReadCacheFreeRatio:        opts.DiskReadCacheFreeRatio,
+		BlockCacheDirs:                opts.BlockCacheDirs,
+		BlockCacheVerifyCRC:           opts.BlockCacheVerifyCRC,
 		DirTTL:                        opts.DirTTL,
 		AttrTTL:                       opts.AttrTTL,
 		EntryTTL:                      opts.EntryTTL,

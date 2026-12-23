@@ -99,6 +99,7 @@ func TestV2MetaAll21Endpoints(t *testing.T) {
 					LookupRelPath:        true,
 					Symlink:              true,
 					AppendLog:            true,
+					CopyRange:            true,
 				},
 			})
 
@@ -352,7 +353,7 @@ func TestV2MetaAll21Endpoints(t *testing.T) {
 	c.SetActor("mount-actor-42")
 
 	caps, err := c.V2MetaCapabilities(ctx, V2MetaView{Kind: V2MetaViewMain})
-	if err != nil || caps.DriveID != "t_01" || caps.Capabilities.MaxBatchCreateItems != 64 || caps.EventSeq != 99 {
+	if err != nil || caps.DriveID != "t_01" || caps.Capabilities.MaxBatchCreateItems != 64 || caps.EventSeq != 99 || !caps.Capabilities.CopyRange {
 		t.Fatalf("V2MetaCapabilities = (%+v, %v)", caps, err)
 	}
 
@@ -979,5 +980,117 @@ func TestV2MetaOmitZeroRequestEncoding(t *testing.T) {
 	}
 	if !strings.Contains(rawBodies[1], `"tags":{}`) {
 		t.Fatalf("non-nil empty Tags should serialize as {}, got %s", rawBodies[1])
+	}
+}
+
+func TestV2MetaCopyRangeAndFallback(t *testing.T) {
+	ctx := context.Background()
+	var (
+		gotRawBody string
+		attempts   atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v2/meta/copy-range" {
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer cr-key" {
+			t.Errorf("Authorization = %q, want Bearer cr-key", got)
+		}
+		if got := r.Header.Get("X-Dat9-Actor"); got != "cr-actor" {
+			t.Errorf("X-Dat9-Actor = %q, want cr-actor", got)
+		}
+		attempts.Add(1)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		gotRawBody = string(raw)
+		var req V2MetaCopyRangeRequest
+		dec := json.NewDecoder(strings.NewReader(gotRawBody))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			t.Fatalf("strict decode copy-range: %v", err)
+		}
+		if req.SrcNodeID != "n_src" || req.DstNodeID != "n_dst" ||
+			req.SrcOffset != 4096 || req.DstOffset != 8192 || req.Length != 16384 ||
+			req.ExpectedDstRevision != 7 {
+			t.Fatalf("unexpected copy-range req: %+v", req)
+		}
+		writeTestJSON(t, w, http.StatusOK, V2MetaCopyRangeResponse{
+			CopiedBytes: 16384,
+			DstAttr: V2MetaAttr{
+				NodeID:        "n_dst",
+				Kind:          V2MetaKindFile,
+				Size:          24576,
+				Revision:      8,
+				StorageType:   "extent",
+				ContentLayout: "extent",
+			},
+			EventSeq: 42,
+		})
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "cr-key")
+	c.SetActor("cr-actor")
+	resp, err := c.V2MetaCopyRange(ctx, V2MetaCopyRangeRequest{
+		SrcNodeID:           "n_src",
+		DstNodeID:           "n_dst",
+		SrcOffset:           4096,
+		DstOffset:           8192,
+		Length:              16384,
+		ExpectedDstRevision: 7,
+	})
+	if err != nil {
+		t.Fatalf("V2MetaCopyRange: %v", err)
+	}
+	if strings.Contains(gotRawBody, `"view"`) {
+		t.Fatalf("zero View should be omitted, got %s", gotRawBody)
+	}
+	if resp.CopiedBytes != 16384 || resp.DstAttr.NodeID != "n_dst" || resp.DstAttr.Revision != 8 || resp.EventSeq != 42 {
+		t.Fatalf("unexpected V2MetaCopyRange response: %+v", resp)
+	}
+
+	// Non-idempotent 503 must not silently retry.
+	var retry503 atomic.Int32
+	srv503 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		retry503.Add(1)
+		w.Header().Set("Retry-After", "0")
+		writeTestJSON(t, w, http.StatusServiceUnavailable, V2MetaErrorResponse{
+			Code: V2MetaErrCodeSchemaConverging, Errno: 11, Message: "converging",
+		})
+	}))
+	defer srv503.Close()
+	c503 := New(srv503.URL, "k")
+	if _, err := c503.V2MetaCopyRange(ctx, V2MetaCopyRangeRequest{SrcNodeID: "s", DstNodeID: "d", Length: 4}); err == nil || retry503.Load() != 1 {
+		t.Fatalf("expected 1 attempt on 503, got attempts=%d err=%v", retry503.Load(), err)
+	}
+
+	// Classifier coverage for IsV2MetaCopyRangeFallback.
+	fallbackCases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"non_v2_err", errors.New("boom"), false},
+		{"plain_404", &V2MetaError{StatusCode: http.StatusNotFound, Message: "404 page not found"}, true},
+		{"json_404_not_found", &V2MetaError{StatusCode: http.StatusNotFound, Code: V2MetaErrCodeNotFound, Errno: 2}, true},
+		{"http_501", &V2MetaError{StatusCode: http.StatusNotImplemented, Code: V2MetaErrCodeViewNotImplemented, Errno: 38}, true},
+		{"layout_conflict_use_client_copy", &V2MetaError{StatusCode: http.StatusConflict, Code: V2MetaErrCodeLayoutConflict, Remedy: "use_client_copy"}, true},
+		{"layout_conflict_empty_remedy", &V2MetaError{StatusCode: http.StatusConflict, Code: V2MetaErrCodeLayoutConflict, Remedy: ""}, true},
+		{"layout_conflict_other_remedy", &V2MetaError{StatusCode: http.StatusConflict, Code: V2MetaErrCodeLayoutConflict, Remedy: "use_compatible_write_mode"}, false},
+		{"revision_conflict", &V2MetaError{StatusCode: http.StatusConflict, Code: V2MetaErrCodeRevisionConflict}, false},
+		{"forbidden_403", &V2MetaError{StatusCode: http.StatusForbidden, Code: V2MetaErrCodeAccessDenied}, false},
+		{"read_only_403", &V2MetaError{StatusCode: http.StatusForbidden, Code: V2MetaErrCodeReadOnly}, false},
+		{"quota_507", &V2MetaError{StatusCode: http.StatusInsufficientStorage, Code: V2MetaErrCodeQuotaExceeded}, false},
+		{"internal_500", &V2MetaError{StatusCode: http.StatusInternalServerError, Code: V2MetaErrCodeInternal}, false},
+	}
+	for _, tc := range fallbackCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsV2MetaCopyRangeFallback(tc.err); got != tc.want {
+				t.Fatalf("IsV2MetaCopyRangeFallback(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }

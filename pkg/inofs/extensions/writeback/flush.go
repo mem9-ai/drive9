@@ -514,10 +514,21 @@ func (w *WritebackFS) flushInodeWithTimeout(ctx context.Context, ino uint64, wai
 	w.mu.Unlock()
 
 	// Lock order: buf.flushMu before w.mu.
-	if err := buf.flushMu.lock(ctx, waitTimeout); err != nil {
+	buf.flushWaiters.Add(1)
+	err := buf.flushMu.lock(ctx, waitTimeout)
+	buf.flushWaiters.Add(-1)
+	if err != nil {
+		if w.cfg.streamingEnabled() {
+			w.mu.Lock()
+			reStream := buf.streamReady
+			w.mu.Unlock()
+			if reStream {
+				w.wakeStreaming()
+			}
+		}
 		return err
 	}
-	err := w.flushLockedBuf(ctx, resolved, buf)
+	err = w.flushLockedBuf(ctx, resolved, buf)
 	buf.flushMu.unlock()
 	if w.cfg.streamingEnabled() {
 		w.mu.Lock()

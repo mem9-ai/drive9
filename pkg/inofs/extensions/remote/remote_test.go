@@ -92,10 +92,12 @@ type mockV2Server struct {
 	extentCommitCalls atomic.Int32
 	batchCreateCalls  atomic.Int32
 	batchReadCalls    atomic.Int32
+	copyRangeCalls    atomic.Int32
 
-	hookMu     sync.RWMutex
-	onReadPlan func(req client.V2MetaReadPlanRequest)
-	onS3Get    func(key string, r *http.Request)
+	hookMu      sync.RWMutex
+	onReadPlan  func(req client.V2MetaReadPlanRequest)
+	onS3Get     func(key string, r *http.Request)
+	onCopyRange func(w http.ResponseWriter, req client.V2MetaCopyRangeRequest) bool
 
 	sseMu      sync.Mutex
 	sseClients map[chan string]struct{}
@@ -349,6 +351,8 @@ func (m *mockV2Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		m.handleAllocWriteRefresh(w, r)
 	case "/v2/meta/commit-write":
 		m.handleCommitWrite(w, r)
+	case "/v2/meta/copy-range":
+		m.handleCopyRange(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -1367,6 +1371,151 @@ func (m *mockV2Server) handleCommitWrite(w http.ResponseWriter, r *http.Request)
 		Attr:              &a,
 		CommittedRevision: n.revision,
 		FileID:            n.id,
+	})
+}
+
+func (m *mockV2Server) handleCopyRange(w http.ResponseWriter, r *http.Request) {
+	m.copyRangeCalls.Add(1)
+	var req client.V2MetaCopyRangeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, err.Error())
+		return
+	}
+	m.hookMu.RLock()
+	hook := m.onCopyRange
+	m.hookMu.RUnlock()
+	if hook != nil && hook(w, req) {
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src, ok := m.nodes[req.SrcNodeID]
+	if !ok {
+		writeV2Err(w, http.StatusNotFound, client.V2MetaErrCodeNotFound, 2, "src not found")
+		return
+	}
+	dst, ok := m.nodes[req.DstNodeID]
+	if !ok {
+		writeV2Err(w, http.StatusNotFound, client.V2MetaErrCodeNotFound, 2, "dst not found")
+		return
+	}
+	if src.kind == client.V2MetaKindDir || dst.kind == client.V2MetaKindDir {
+		writeV2Err(w, http.StatusConflict, client.V2MetaErrCodeIsADirectory, 21, "is a directory")
+		return
+	}
+	if req.SrcOffset < 0 || req.DstOffset < 0 || req.Length < 0 {
+		writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, "invalid range")
+		return
+	}
+	if req.ExpectedDstRevision != 0 && req.ExpectedDstRevision != dst.revision {
+		writeV2Err(w, http.StatusConflict, client.V2MetaErrCodeRevisionConflict, 11, "revision conflict")
+		return
+	}
+
+	srcSize := int64(len(src.data))
+	if src.virtualSize > 0 {
+		srcSize = src.virtualSize
+	}
+	if req.SrcOffset >= srcSize || req.Length == 0 {
+		writeJSON(w, http.StatusOK, client.V2MetaCopyRangeResponse{
+			CopiedBytes: 0,
+			DstAttr:     m.attrLocked(dst),
+			EventSeq:    int64(m.sseSeq.Load()),
+		})
+		return
+	}
+	copied := min(req.Length, srcSize-req.SrcOffset)
+
+	// Snapshot source extents (promoting inline/single bytes into a block if needed)
+	// so self-copies and cross-file clones both clone cleanly without S3 I/O.
+	srcSpans := append([]mockExtentSpan(nil), src.extents...)
+	if len(srcSpans) == 0 && len(src.data) > 0 {
+		sum := sha256.Sum256(src.data)
+		bk := "x/" + hex.EncodeToString(sum[:])
+		m.objects[bk] = append([]byte(nil), src.data...)
+		srcSpans = []mockExtentSpan{{fileOff: 0, length: int64(len(src.data)), blockKey: bk}}
+	}
+
+	dstExtents := append([]mockExtentSpan(nil), dst.extents...)
+	if len(dstExtents) == 0 && len(dst.data) > 0 {
+		sum := sha256.Sum256(dst.data)
+		bk := "x/" + hex.EncodeToString(sum[:])
+		m.objects[bk] = append([]byte(nil), dst.data...)
+		dstExtents = []mockExtentSpan{{fileOff: 0, length: int64(len(dst.data)), blockKey: bk}}
+	}
+
+	// Clear overwritten destination range [DstOffset, DstOffset+copied), then overlay cloned spans.
+	dstEnd := req.DstOffset + copied
+	cleared := make([]mockExtentSpan, 0, len(dstExtents)+2)
+	for _, sp := range dstExtents {
+		spStart := sp.fileOff
+		spEnd := sp.fileOff + sp.length
+		if spEnd <= req.DstOffset || spStart >= dstEnd {
+			cleared = append(cleared, sp)
+			continue
+		}
+		if spStart < req.DstOffset {
+			cleared = append(cleared, mockExtentSpan{
+				fileOff:  spStart,
+				length:   req.DstOffset - spStart,
+				blockKey: sp.blockKey,
+				objOff:   sp.objOff,
+			})
+		}
+		if spEnd > dstEnd {
+			cleared = append(cleared, mockExtentSpan{
+				fileOff:  dstEnd,
+				length:   spEnd - dstEnd,
+				blockKey: sp.blockKey,
+				objOff:   sp.objOff + (dstEnd - spStart),
+			})
+		}
+	}
+	srcRangeEnd := req.SrcOffset + copied
+	for _, sp := range srcSpans {
+		clipStart := max(sp.fileOff, req.SrcOffset)
+		clipEnd := min(sp.fileOff+sp.length, srcRangeEnd)
+		if clipEnd <= clipStart {
+			continue
+		}
+		cleared = overlayExtentSpan(cleared, mockExtentSpan{
+			fileOff:  req.DstOffset + (clipStart - req.SrcOffset),
+			length:   clipEnd - clipStart,
+			blockKey: sp.blockKey,
+			objOff:   sp.objOff + (clipStart - sp.fileOff),
+		})
+	}
+
+	dstSize := int64(len(dst.data))
+	if dst.virtualSize > 0 {
+		dstSize = dst.virtualSize
+	}
+	newSize := max(dstSize, dstEnd)
+	if src.virtualSize > 0 || dst.virtualSize > 0 {
+		dst.virtualSize = newSize
+		dst.data = nil
+	} else {
+		srcCopy := make([]byte, copied)
+		copy(srcCopy, src.data[req.SrcOffset:req.SrcOffset+copied])
+		newData := make([]byte, newSize)
+		copy(newData, dst.data)
+		copy(newData[req.DstOffset:], srcCopy)
+		dst.data = newData
+	}
+
+	nowMs := time.Now().UnixMilli()
+	dst.storageType = "extent"
+	dst.contentLayout = "extent"
+	dst.extents = clipExtentSpans(cleared, newSize)
+	dst.revision++
+	dst.mtimeMs = nowMs
+	dst.ctimeMs = nowMs
+	seq := int64(m.sseSeq.Add(1))
+	writeJSON(w, http.StatusOK, client.V2MetaCopyRangeResponse{
+		CopiedBytes: copied,
+		DstAttr:     m.attrLocked(dst),
+		EventSeq:    seq,
 	})
 }
 

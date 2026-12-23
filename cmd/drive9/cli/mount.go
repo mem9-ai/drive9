@@ -221,6 +221,8 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	trustProcessLocalEvents := fs.Bool("trust-process-local-events", false, "allow revision-bound GetAttr dir-cache hits using process-local SSE freshness; only safe for single-server/sticky routing or cluster-wide event streams")
 	exclusive := fs.Bool("exclusive", false, "single-mount sole-writer mode: extends cache TTLs, disables remote SSE, enables readdir prefetch, and skips multi-mount open/create probes (unsafe with concurrent external writers)")
 	kernelWritebackCache := fs.Bool("kernel-writeback-cache", false, "opt-in Linux FUSE kernel writeback cache (FUSE_CAP_WRITEBACK_CACHE); requires --exclusive and writeback policy")
+	blockCacheDirs := fs.String("block-cache-dirs", "", "optional OS path-list-separated directories (e.g. /nvme0:/nvme1) for striped immutable 4 MiB BlockKey L2 read cache")
+	blockCacheVerifyCRC := fs.Bool("block-cache-verify-crc", false, "verify Castagnoli CRC32C checksums on immutable 4 MiB BlockKey L2 read cache files (auto-heals corrupt blocks from object storage)")
 	durability := fs.String("durability", string(fuseDurabilityAuto), "write durability: auto, interactive, fsync, close-sync, or write-sync")
 	extensions := fs.String("extensions", "", "comma-separated fs extensions in build-up order (core first, each entry wrapping the previous ones; chain assembly is the reverse, core the terminal; default: the full set). e.g. --extensions core for a minimal write-sync fs, or --extensions core,sse,cache,writeback for the durability stack")
 	wbSyncWindow := fs.String("writeback-sync-window", "1s", "write-back close staging durability: a duration bounds the power-loss window via a background WAL syncer (default 1s); \"0\"/\"off\" defers all fsyncs to fsync(2)/umount; \"close\" restores fsync-at-close staging (legacy power-loss-safe behavior; see issue #964)")
@@ -1007,6 +1009,8 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		TrustLocalEvents:             *trustProcessLocalEvents,
 		Exclusive:                    *exclusive,
 		KernelWritebackCache:         *kernelWritebackCache,
+		BlockCacheDirs:               filepath.SplitList(*blockCacheDirs),
+		BlockCacheVerifyCRC:          *blockCacheVerifyCRC,
 		SyncMode:                     syncModeVal,
 		WritePolicy:                  writePolicyVal,
 		Extensions:                   parseExtensionsFlag(*extensions),

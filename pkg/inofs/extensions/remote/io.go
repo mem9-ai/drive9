@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
@@ -1020,18 +1022,55 @@ func splitExtentBlocks(segs []inofs.WriteSegment, maxBlockSize, chunkWindowSize 
 			coff := pos % chunkWindowSize
 			limit := min(int64(len(rem)), maxBlockSize, chunkWindowSize-coff)
 			piece := rem[:limit]
-			sum := sha256.Sum256(piece)
 			blocks = append(blocks, preparedBlock{
-				chunk:  uint32(chunk),
-				off:    uint32(coff),
-				data:   piece,
-				sha256: hex.EncodeToString(sum[:]),
+				chunk: uint32(chunk),
+				off:   uint32(coff),
+				data:  piece,
 			})
 			pos += limit
 			rem = rem[limit:]
 		}
 	}
+	hashPreparedBlocks(blocks)
 	return blocks
+}
+
+func hashPreparedBlocks(blocks []preparedBlock) {
+	n := len(blocks)
+	if n == 0 {
+		return
+	}
+	if n == 1 {
+		sum := sha256.Sum256(blocks[0].data)
+		blocks[0].sha256 = hex.EncodeToString(sum[:])
+		return
+	}
+	workers := min(n, runtime.NumCPU())
+	if workers <= 1 {
+		for i := range blocks {
+			sum := sha256.Sum256(blocks[i].data)
+			blocks[i].sha256 = hex.EncodeToString(sum[:])
+		}
+		return
+	}
+
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(nextIdx.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				sum := sha256.Sum256(blocks[i].data)
+				blocks[i].sha256 = hex.EncodeToString(sum[:])
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func randomIdempotencyKey() string {
@@ -1275,6 +1314,13 @@ func (f *FS) CopyFileRange(
 	}
 
 	caps := f.currentCaps()
+	if caps.CopyRange {
+		copied, fallback, err := f.copyFileRangeServer(ctx, srcMeta, dstIno, dstMeta, srcOff, dstOff, length)
+		if !fallback {
+			return copied, err
+		}
+	}
+
 	blockSize := caps.MaxBlockSize
 	if blockSize <= 0 {
 		blockSize = defaultMaxBlockSize
@@ -1346,4 +1392,72 @@ func (f *FS) CopyFileRange(
 		}
 	}
 	return copied, nil
+}
+
+func (f *FS) copyFileRangeServer(
+	ctx context.Context,
+	srcMeta nodeMeta,
+	dstIno uint64,
+	dstMeta nodeMeta,
+	srcOff, dstOff, length int64,
+) (copied int64, fallback bool, err error) {
+	overallStart := time.Now()
+	var lastErr error
+	for attempt := 0; attempt < maxWriteRetries; attempt++ {
+		if dstMeta.revision == 0 {
+			if rerr := f.refreshMeta(ctx, dstIno, &dstMeta); rerr != nil {
+				f.recordOp("copy_range", rerr, overallStart, 0)
+				return 0, false, rerr
+			}
+		}
+		resp, cerr := f.cfg.Client.V2MetaCopyRange(ctx, client.V2MetaCopyRangeRequest{
+			View:                f.cfg.View,
+			SrcNodeID:           srcMeta.nodeID,
+			DstNodeID:           dstMeta.nodeID,
+			SrcOffset:           srcOff,
+			DstOffset:           dstOff,
+			Length:              length,
+			ExpectedDstRevision: dstMeta.revision,
+		})
+		if cerr == nil {
+			if resp.DstAttr.NodeID != "" {
+				f.nodes.intern(resp.DstAttr, 0)
+			}
+			f.invalidateReadPlans(dstIno)
+			var opBytes uint64
+			if resp.CopiedBytes > 0 {
+				opBytes = uint64(resp.CopiedBytes)
+			}
+			f.recordOp("copy_range", nil, overallStart, opBytes)
+			return resp.CopiedBytes, false, nil
+		}
+		lastErr = cerr
+		if client.IsV2MetaCopyRangeFallback(cerr) {
+			return 0, true, nil
+		}
+		if client.IsV2MetaRevisionConflict(cerr) && attempt+1 < maxWriteRetries {
+			if rerr := f.refreshMeta(ctx, dstIno, &dstMeta); rerr != nil {
+				f.recordOp("copy_range", rerr, overallStart, 0)
+				return 0, false, rerr
+			}
+			continue
+		}
+		if isExtentTransientRetryable(cerr) && attempt+1 < maxWriteRetries {
+			if berr := waitBackoff(ctx, retryDelay(attempt, cerr)); berr != nil {
+				f.recordOp("copy_range", berr, overallStart, 0)
+				return 0, false, berr
+			}
+			if rerr := f.refreshMeta(ctx, dstIno, &dstMeta); rerr != nil {
+				f.recordOp("copy_range", rerr, overallStart, 0)
+				return 0, false, rerr
+			}
+			continue
+		}
+		mapped := mapError(cerr)
+		f.recordOp("copy_range", mapped, overallStart, 0)
+		return 0, false, mapped
+	}
+	mapped := mapError(lastErr)
+	f.recordOp("copy_range", mapped, overallStart, 0)
+	return 0, false, mapped
 }

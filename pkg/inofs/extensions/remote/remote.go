@@ -71,11 +71,18 @@ func New(cfg Config) (*FS, error) {
 		blkCache      *blockCache
 		presignedHTTP *http.Client
 	)
-	if cfg.BlockCacheDir != "" && cfg.BlockCacheMaxBytes > 0 {
-		bc, err := openBlockCache(cfg.BlockCacheDir, cfg.BlockCacheMaxBytes, cfg.BlockCacheFreeRatio)
+	if len(cfg.BlockCacheDirs) > 0 && cfg.BlockCacheMaxBytes > 0 {
+		bc, err := openBlockCacheWithOptions(blockCacheOptions{
+			dirs:        cfg.BlockCacheDirs,
+			maxBytes:    cfg.BlockCacheMaxBytes,
+			freeRatio:   cfg.BlockCacheFreeRatio,
+			maxOpenFDs:  cfg.BlockCacheMaxOpenFDs,
+			verifyCRC:   cfg.BlockCacheVerifyCRC,
+			freeRatioFn: blockCacheFreeRatioFn,
+		})
 		if err != nil {
 			cfg.Logger.Warn("failed to initialize L2 block cache, continuing without disk cache",
-				zap.String("dir", cfg.BlockCacheDir), zap.Error(err))
+				zap.Strings("dirs", cfg.BlockCacheDirs), zap.Error(err))
 		} else {
 			blkCache = bc
 			presignedHTTP = newPresignedHTTPClient()
@@ -278,6 +285,9 @@ func (f *FS) Stop(context.Context) error {
 	f.sseWG.Wait()
 	if f.presignedHTTP != nil {
 		f.presignedHTTP.CloseIdleConnections()
+	}
+	if f.blockCache != nil {
+		f.blockCache.Close()
 	}
 	return nil
 }

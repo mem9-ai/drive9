@@ -31,6 +31,7 @@ func TestSpillToDiskUnderTightBudget(t *testing.T) {
 		CacheDir:            cacheDir,
 		WriteCacheSizeMB:    64,
 		WriteCacheFreeRatio: -1,
+		StreamingChunkBytes: -1,
 		Budget:              budget,
 	})
 	if err != nil {

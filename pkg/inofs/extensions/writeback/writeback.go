@@ -87,8 +87,9 @@ func waitForChan(ctx context.Context, ch <-chan struct{}, timeout time.Duration)
 /* Per-Inode Dirty Writeback State */
 
 type inodeBuf struct {
-	flushMu flushLock
-	stageMu sync.Mutex
+	flushMu      flushLock
+	flushWaiters atomic.Int32
+	stageMu      sync.Mutex
 
 	intervals      DirtyIntervals
 	inFlight       DirtyIntervals

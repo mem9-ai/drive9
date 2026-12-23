@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io/fs"
 	"net/http"
 	"os"
@@ -708,6 +710,7 @@ func TestBlockCacheSingleflightLayoutLRUAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openBlockCache: %v", err)
 	}
+	t.Cleanup(bc.Close)
 	bc.Put("x/blk1", bytes.Repeat([]byte("1"), 50))
 	bc.Put("x/blk2", bytes.Repeat([]byte("2"), 50))
 	bc.Put("x/blk3", bytes.Repeat([]byte("3"), 50))
@@ -807,6 +810,7 @@ func TestBlockCacheRestartPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openBlockCache smaller maxBytes: %v", err)
 	}
+	t.Cleanup(smallBC.Close)
 	cnt, total := smallBC.stats()
 	if cnt != 1 || total != int64(len(p1)) {
 		t.Fatalf("reopen bounded stats = (%d, %d), want (1, %d)", cnt, total, len(p1))
@@ -1273,5 +1277,874 @@ func TestRemoteCopyFileRangeDedupAndEdgeCases(t *testing.T) {
 	gotSelf := make([]byte, len(origSelf))
 	if n, err := rfs.ReadAt(ctx, selfAttr.Ino, 0, gotSelf); err != nil || n != len(origSelf) || !bytes.Equal(gotSelf, wantSelf) {
 		t.Fatalf("overlapping self copy got %q, want %q (err=%v)", string(gotSelf[:n]), string(wantSelf), err)
+	}
+}
+
+func TestRemoteCopyFileRangeServerZeroCopyAndFallback(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockV2Server(t)
+	srv.mu.Lock()
+	srv.caps.InlineThreshold = 64
+	srv.caps.MaxBlockSize = 32
+	srv.caps.ChunkWindowSize = 64
+	srv.caps.CopyRange = true
+	srv.readPlanLimit = 64
+	srv.mu.Unlock()
+
+	var (
+		opMu         sync.Mutex
+		copyRangeOps []struct {
+			bytes uint64
+			err   error
+		}
+	)
+	rfs := newTestRemoteFS(t, srv, Config{
+		Exclusive: true,
+		// Intentionally no L2 block cache so a client copy would HAVE to hit S3.
+		OnRemoteOp: func(name string, err error, _ time.Duration, n uint64) {
+			if name == "copy_range" {
+				opMu.Lock()
+				copyRangeOps = append(copyRangeOps, struct {
+					bytes uint64
+					err   error
+				}{bytes: n, err: err})
+				opMu.Unlock()
+			}
+		},
+	})
+
+	payload := make([]byte, 128)
+	for i := range payload {
+		payload[i] = byte('A' + (i % 26))
+	}
+	srv.seedSparseExtent("root", "zsrc.bin", int64(len(payload)), map[int64][]byte{
+		0:  payload[0:32],
+		32: payload[32:64],
+		64: payload[64:96],
+		96: payload[96:128],
+	})
+	srcAttr, err := rfs.Lookup(ctx, inofs.RootIno, "zsrc.bin")
+	if err != nil {
+		t.Fatalf("Lookup zsrc.bin: %v", err)
+	}
+	dstAttr, fhDst, err := rfs.Create(ctx, inofs.RootIno, "zdst.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("Create zdst.bin: %v", err)
+	}
+	_ = fhDst.Release(ctx)
+	if _, err := rfs.WriteAt(ctx, dstAttr.Ino, 0, []byte("old-data")); err != nil {
+		t.Fatalf("WriteAt zdst.bin: %v", err)
+	}
+	// Warm dst read-plan cache to verify zero-copy invalidates it.
+	warmBuf := make([]byte, 8)
+	if _, err := rfs.ReadAt(ctx, dstAttr.Ino, 0, warmBuf); err != nil {
+		t.Fatalf("warm ReadAt zdst.bin: %v", err)
+	}
+	if _, cached := rfs.readPlans.get(dstAttr.Ino, 0); !cached {
+		t.Fatal("expected zdst.bin chunk 0 to be cached before CopyFileRange")
+	}
+
+	// 1. Server-side zero-copy: 0 S3 GETs, 0 S3 PUTs, read-plan invalidated, telemetry recorded.
+	srv.getRangeCalls.Store(0)
+	srv.putBlockCalls.Store(0)
+	srv.copyRangeCalls.Store(0)
+
+	copied, err := rfs.CopyFileRange(ctx, srcAttr.Ino, 0, dstAttr.Ino, 0, 200)
+	if err != nil || copied != 128 {
+		t.Fatalf("zero-copy CopyFileRange = (%d, %v), want (128, nil)", copied, err)
+	}
+	if srv.copyRangeCalls.Load() != 1 {
+		t.Fatalf("copyRangeCalls = %d, want 1", srv.copyRangeCalls.Load())
+	}
+	if srv.getRangeCalls.Load() != 0 || srv.putBlockCalls.Load() != 0 {
+		t.Fatalf("zero-copy performed S3 ops: gets=%d puts=%d, want (0, 0)",
+			srv.getRangeCalls.Load(), srv.putBlockCalls.Load())
+	}
+	if _, cached := rfs.readPlans.get(dstAttr.Ino, 0); cached {
+		t.Fatal("expected zdst.bin read-plan to be invalidated after zero-copy")
+	}
+	opMu.Lock()
+	if len(copyRangeOps) != 1 || copyRangeOps[0].err != nil || copyRangeOps[0].bytes != 128 {
+		opMu.Unlock()
+		t.Fatalf("copy_range telemetry = %+v, want 1 ok op with 128 bytes", copyRangeOps)
+	}
+	opMu.Unlock()
+
+	gotDst := make([]byte, 128)
+	if n, err := rfs.ReadAt(ctx, dstAttr.Ino, 0, gotDst); err != nil || n != 128 || !bytes.Equal(gotDst, payload) {
+		t.Fatalf("ReadAt zdst.bin after zero-copy: n=%d err=%v", n, err)
+	}
+
+	// 2. REVISION_CONFLICT triggers dst refresh + retry cleanly with 0 S3 ops.
+	dstID, _ := rfs.NodeIDForIno(dstAttr.Ino)
+	srv.mu.Lock()
+	srv.nodes[dstID].revision += 5
+	srv.mu.Unlock()
+	srv.getRangeCalls.Store(0)
+	srv.putBlockCalls.Store(0)
+	srv.copyRangeCalls.Store(0)
+
+	if n, err := rfs.CopyFileRange(ctx, srcAttr.Ino, 16, dstAttr.Ino, 0, 32); err != nil || n != 32 {
+		t.Fatalf("CopyFileRange after REVISION_CONFLICT = (%d, %v), want (32, nil)", n, err)
+	}
+	if srv.copyRangeCalls.Load() != 2 {
+		t.Fatalf("REVISION_CONFLICT copyRangeCalls = %d, want 2 (initial conflict + retry)", srv.copyRangeCalls.Load())
+	}
+	if srv.getRangeCalls.Load() != 0 || srv.putBlockCalls.Load() != 0 {
+		t.Fatalf("REVISION_CONFLICT retry performed S3 ops: gets=%d puts=%d",
+			srv.getRangeCalls.Load(), srv.putBlockCalls.Load())
+	}
+	gotSlice := make([]byte, 32)
+	if n, err := rfs.ReadAt(ctx, dstAttr.Ino, 0, gotSlice); err != nil || n != 32 || !bytes.Equal(gotSlice, payload[16:48]) {
+		t.Fatalf("ReadAt after REVISION_CONFLICT copy: n=%d err=%v", n, err)
+	}
+
+	// 3. Graceful fallback on 404, 501, 409 LAYOUT_CONFLICT (use_client_copy and empty remedy).
+	fallbackCases := []struct {
+		name  string
+		write func(w http.ResponseWriter)
+	}{
+		{
+			name: "http_404_legacy",
+			write: func(w http.ResponseWriter) {
+				http.NotFound(w, nil)
+			},
+		},
+		{
+			name: "http_501_unimplemented",
+			write: func(w http.ResponseWriter) {
+				writeV2Err(w, http.StatusNotImplemented, client.V2MetaErrCodeViewNotImplemented, 38, "not implemented")
+			},
+		},
+		{
+			name: "http_409_use_client_copy",
+			write: func(w http.ResponseWriter) {
+				writeJSON(w, http.StatusConflict, client.V2MetaErrorResponse{
+					Code:    client.V2MetaErrCodeLayoutConflict,
+					Errno:   22,
+					Message: "copy range requires client fallback",
+					Remedy:  "use_client_copy",
+				})
+			},
+		},
+		{
+			name: "http_409_empty_remedy",
+			write: func(w http.ResponseWriter) {
+				writeJSON(w, http.StatusConflict, client.V2MetaErrorResponse{
+					Code:    client.V2MetaErrCodeLayoutConflict,
+					Errno:   22,
+					Message: "layout conflict",
+				})
+			},
+		},
+	}
+	for _, tc := range fallbackCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fbDst, fh, cerr := rfs.Create(ctx, inofs.RootIno, "fb-"+tc.name+".bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+			if cerr != nil {
+				t.Fatalf("Create fb dst: %v", cerr)
+			}
+			_ = fh.Release(ctx)
+
+			srv.hookMu.Lock()
+			srv.onCopyRange = func(w http.ResponseWriter, _ client.V2MetaCopyRangeRequest) bool {
+				tc.write(w)
+				return true
+			}
+			srv.hookMu.Unlock()
+			t.Cleanup(func() {
+				srv.hookMu.Lock()
+				srv.onCopyRange = nil
+				srv.hookMu.Unlock()
+			})
+
+			srv.copyRangeCalls.Store(0)
+			n, cerr := rfs.CopyFileRange(ctx, srcAttr.Ino, 0, fbDst.Ino, 0, 128)
+			if cerr != nil || n != 128 {
+				t.Fatalf("fallback CopyFileRange = (%d, %v), want (128, nil)", n, cerr)
+			}
+			if srv.copyRangeCalls.Load() != 1 {
+				t.Fatalf("expected 1 copy-range probe before fallback, got %d", srv.copyRangeCalls.Load())
+			}
+			got := make([]byte, 128)
+			if rn, rerr := rfs.ReadAt(ctx, fbDst.Ino, 0, got); rerr != nil || rn != 128 || !bytes.Equal(got, payload) {
+				t.Fatalf("fallback dst data mismatch: n=%d err=%v", rn, rerr)
+			}
+		})
+	}
+
+	// 4. Non-fallback errors (403, ENOSPC, non-fallback layout conflict) return mapped errors directly without fallback.
+	errCases := []struct {
+		name    string
+		write   func(w http.ResponseWriter)
+		wantErr error
+	}{
+		{
+			name: "forbidden_403",
+			write: func(w http.ResponseWriter) {
+				writeV2Err(w, http.StatusForbidden, client.V2MetaErrCodeAccessDenied, 13, "denied")
+			},
+			wantErr: inofs.ErrAccess,
+		},
+		{
+			name: "quota_enospc",
+			write: func(w http.ResponseWriter) {
+				writeV2Err(w, http.StatusInsufficientStorage, client.V2MetaErrCodeBudgetExceeded, 28, "no space")
+			},
+			wantErr: inofs.ErrNoSpace,
+		},
+		{
+			name: "layout_conflict_other_remedy",
+			write: func(w http.ResponseWriter) {
+				writeJSON(w, http.StatusConflict, client.V2MetaErrorResponse{
+					Code:    client.V2MetaErrCodeLayoutConflict,
+					Errno:   22,
+					Message: "incompatible",
+					Remedy:  "use_compatible_write_mode",
+				})
+			},
+			wantErr: inofs.ErrLayoutConflict,
+		},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv.hookMu.Lock()
+			srv.onCopyRange = func(w http.ResponseWriter, _ client.V2MetaCopyRangeRequest) bool {
+				tc.write(w)
+				return true
+			}
+			srv.hookMu.Unlock()
+			t.Cleanup(func() {
+				srv.hookMu.Lock()
+				srv.onCopyRange = nil
+				srv.hookMu.Unlock()
+			})
+
+			srv.getRangeCalls.Store(0)
+			srv.putBlockCalls.Store(0)
+			n, cerr := rfs.CopyFileRange(ctx, srcAttr.Ino, 0, dstAttr.Ino, 0, 64)
+			if n != 0 || !errors.Is(cerr, tc.wantErr) {
+				t.Fatalf("CopyFileRange err = (%d, %v), want (0, %v)", n, cerr, tc.wantErr)
+			}
+			if srv.getRangeCalls.Load() != 0 || srv.putBlockCalls.Load() != 0 {
+				t.Fatalf("non-fallback error should not trigger client copy S3 ops: gets=%d puts=%d",
+					srv.getRangeCalls.Load(), srv.putBlockCalls.Load())
+			}
+		})
+	}
+}
+
+/* Multi-Dir Striping, Refcounted FD Pool, CRC32C, and Parallel SHA256 Tests */
+
+func TestBlockCacheMultiDirStripingRecoveryAndPerDirFreeSpace(t *testing.T) {
+	dir0 := t.TempDir()
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+
+	// 1. Config list parsing (os.PathListSeparator, blank skipping, deduplication).
+	sep := string(os.PathListSeparator)
+	cfg := (Config{
+		BlockCacheDir: dir0 + sep + "  " + sep + dir1 + sep + dir0 + sep,
+	}).withDefaults()
+	if len(cfg.BlockCacheDirs) != 2 || cfg.BlockCacheDirs[0] != filepath.Clean(dir0) || cfg.BlockCacheDirs[1] != filepath.Clean(dir1) {
+		t.Fatalf("normalized BlockCacheDirs = %v, want [%s %s]", cfg.BlockCacheDirs, dir0, dir1)
+	}
+	if cfg.BlockCacheMaxOpenFDs != defaultBlockCacheMaxOpenFDs {
+		t.Fatalf("default BlockCacheMaxOpenFDs = %d, want %d", cfg.BlockCacheMaxOpenFDs, defaultBlockCacheMaxOpenFDs)
+	}
+	cfgMulti := (Config{
+		BlockCacheDir:  dir0,
+		BlockCacheDirs: []string{dir1, " ", dir2, dir1},
+	}).withDefaults()
+	if len(cfgMulti.BlockCacheDirs) != 2 || cfgMulti.BlockCacheDirs[0] != filepath.Clean(dir1) || cfgMulti.BlockCacheDirs[1] != filepath.Clean(dir2) {
+		t.Fatalf("explicit BlockCacheDirs = %v, want [%s %s]", cfgMulti.BlockCacheDirs, dir1, dir2)
+	}
+
+	// 2. Deterministic striping across 3 directories.
+	bc, err := openBlockCacheWithOptions(blockCacheOptions{
+		dirs:       []string{dir0, dir1, dir2},
+		maxBytes:   1 << 20,
+		freeRatio:  -1,
+		maxOpenFDs: 16,
+	})
+	if err != nil {
+		t.Fatalf("openBlockCacheWithOptions: %v", err)
+	}
+	const numKeys = 60
+	payloads := make(map[string][]byte, numKeys)
+	for i := 0; i < numKeys; i++ {
+		key := fmt.Sprintf("x/stripe-block-%03d", i)
+		data := bytes.Repeat([]byte{byte('a' + (i % 26))}, 128)
+		payloads[key] = data
+		if !bc.Put(key, data) {
+			t.Fatalf("Put %s failed", key)
+		}
+		sum, hash := blockCacheDigest(key)
+		wantDirIdx := int(binary.BigEndian.Uint32(sum[:4]) % 3)
+		wantPath := filepath.Join([]string{dir0, dir1, dir2}[wantDirIdx], hash[:2], hash[2:4], hash+".blk")
+		if _, serr := os.Stat(wantPath); serr != nil {
+			t.Fatalf("key %s not placed in deterministic stripe %d (%s): %v", key, wantDirIdx, wantPath, serr)
+		}
+	}
+	counts := bc.dirCounts()
+	if len(counts) != 3 || counts[0] == 0 || counts[1] == 0 || counts[2] == 0 || counts[0]+counts[1]+counts[2] != numKeys {
+		t.Fatalf("expected balanced stripe distribution across 3 dirs, got %v", counts)
+	}
+	for key, want := range payloads {
+		got := make([]byte, len(want))
+		if !bc.ReadRange(key, 0, int64(len(want)), got) || !bytes.Equal(got, want) {
+			t.Fatalf("ReadRange %s mismatch", key)
+		}
+	}
+	bc.Close()
+
+	// 3. Startup recovery across all 3 dirs + leftover .tmp. cleanup in every dir.
+	for i, d := range []string{dir0, dir1, dir2} {
+		tmpFile := filepath.Join(d, "ff", "ee", fmt.Sprintf("orphan-%d.blk.tmp.1", i))
+		if err := os.MkdirAll(filepath.Dir(tmpFile), 0o755); err != nil {
+			t.Fatalf("mkdir tmp: %v", err)
+		}
+		if err := os.WriteFile(tmpFile, []byte("junk"), 0o600); err != nil {
+			t.Fatalf("write tmp: %v", err)
+		}
+	}
+	bc2, err := openBlockCacheWithOptions(blockCacheOptions{
+		dirs:       []string{dir0, dir1, dir2},
+		maxBytes:   1 << 20,
+		freeRatio:  -1,
+		maxOpenFDs: 16,
+	})
+	if err != nil {
+		t.Fatalf("reopen multi-dir blockCache: %v", err)
+	}
+	t.Cleanup(bc2.Close)
+	cnt, total := bc2.stats()
+	if cnt != numKeys || total != numKeys*128 {
+		t.Fatalf("recovered multi-dir stats = (%d, %d), want (%d, %d)", cnt, total, numKeys, numKeys*128)
+	}
+	for i, d := range []string{dir0, dir1, dir2} {
+		tmpFile := filepath.Join(d, "ff", "ee", fmt.Sprintf("orphan-%d.blk.tmp.1", i))
+		if _, serr := os.Stat(tmpFile); !os.IsNotExist(serr) {
+			t.Fatalf("expected leftover tmp in dir %d removed, statErr=%v", i, serr)
+		}
+	}
+	for key, want := range payloads {
+		got := make([]byte, len(want))
+		if !bc2.ReadRange(key, 0, int64(len(want)), got) || !bytes.Equal(got, want) {
+			t.Fatalf("recovered ReadRange %s mismatch", key)
+		}
+	}
+	bc2.Close()
+
+	// 4. Aggregate LRU eviction across all stripe dirs.
+	bcSmall, err := openBlockCacheWithOptions(blockCacheOptions{
+		dirs:       []string{dir0, dir1, dir2},
+		maxBytes:   10 * 128,
+		freeRatio:  -1,
+		maxOpenFDs: 8,
+	})
+	if err != nil {
+		t.Fatalf("open bounded multi-dir blockCache: %v", err)
+	}
+	t.Cleanup(bcSmall.Close)
+	scnt, stotal := bcSmall.stats()
+	if scnt != 10 || stotal != 10*128 {
+		t.Fatalf("aggregate bounded LRU stats = (%d, %d), want (10, %d)", scnt, stotal, 10*128)
+	}
+	if onDisk := countBlkFiles(t, dir0) + countBlkFiles(t, dir1) + countBlkFiles(t, dir2); onDisk != 10 {
+		t.Fatalf("on-disk .blk count across 3 dirs = %d, want 10", onDisk)
+	}
+
+	// 5. Per-dir free-space guard isolates full NVMe #0 from healthy NVMe #1.
+	nvme0 := filepath.Clean(t.TempDir())
+	nvme1 := filepath.Clean(t.TempDir())
+	var freeMu sync.Mutex
+	ratios := map[string]float64{
+		nvme0: 0.50,
+		nvme1: 0.50,
+	}
+	freeFn := func(dir string) (float64, bool) {
+		freeMu.Lock()
+		defer freeMu.Unlock()
+		r, ok := ratios[filepath.Clean(dir)]
+		return r, ok
+	}
+
+	bcGuard, err := openBlockCacheWithOptions(blockCacheOptions{
+		dirs:        []string{nvme0, nvme1},
+		maxBytes:    1 << 20,
+		freeRatio:   0.10,
+		maxOpenFDs:  8,
+		freeRatioFn: freeFn,
+	})
+	if err != nil {
+		t.Fatalf("openBlockCacheWithOptions guard: %v", err)
+	}
+	t.Cleanup(bcGuard.Close)
+
+	findKeysForDir := func(targetIdx, want int, prefix string) []string {
+		var out []string
+		for i := 0; len(out) < want; i++ {
+			k := fmt.Sprintf("%s-%d", prefix, i)
+			sum, _ := blockCacheDigest(k)
+			if int(binary.BigEndian.Uint32(sum[:4])%2) == targetIdx {
+				out = append(out, k)
+			}
+		}
+		return out
+	}
+	dir0Keys := findKeysForDir(0, 4, "x/d0")
+	dir1Keys := findKeysForDir(1, 4, "x/d1")
+	for _, k := range dir0Keys[:3] {
+		if !bcGuard.Put(k, bytes.Repeat([]byte("0"), 64)) {
+			t.Fatalf("initial Put %s on healthy nvme0 failed", k)
+		}
+	}
+	for _, k := range dir1Keys[:3] {
+		if !bcGuard.Put(k, bytes.Repeat([]byte("1"), 64)) {
+			t.Fatalf("initial Put %s on healthy nvme1 failed", k)
+		}
+	}
+
+	// Simulate nvme0 dropping below 10% free while nvme1 remains at 50%.
+	freeMu.Lock()
+	ratios[nvme0] = 0.04
+	freeMu.Unlock()
+
+	if bcGuard.Put(dir0Keys[3], bytes.Repeat([]byte("0"), 64)) {
+		t.Fatal("expected Put targeting full nvme0 to return false")
+	}
+	// nvme0 blocks evicted; nvme1 blocks preserved and new writes to nvme1 still succeed.
+	if got := bcGuard.dirCounts(); got[0] != 0 || got[1] != 3 {
+		t.Fatalf("after nvme0 low-space eviction, dirCounts = %v, want [0 3]", got)
+	}
+	if !bcGuard.Put(dir1Keys[3], bytes.Repeat([]byte("1"), 64)) {
+		t.Fatal("expected Put targeting healthy nvme1 to succeed while nvme0 is full")
+	}
+	if got := bcGuard.dirCounts(); got[0] != 0 || got[1] != 4 {
+		t.Fatalf("after healthy nvme1 Put, dirCounts = %v, want [0 4]", got)
+	}
+}
+
+func TestBlockCacheFDPoolReuseEvictionCloseAndRace(t *testing.T) {
+	// 1. Pool cap, FD reuse, eviction cleanup, Close() cleanup.
+	dir := t.TempDir()
+	bc, err := openBlockCacheWithOptions(blockCacheOptions{
+		dirs:       []string{dir},
+		maxBytes:   1 << 20,
+		freeRatio:  -1,
+		maxOpenFDs: 4,
+	})
+	if err != nil {
+		t.Fatalf("openBlockCacheWithOptions: %v", err)
+	}
+
+	const totalBlocks = 10
+	for i := 0; i < totalBlocks; i++ {
+		key := fmt.Sprintf("x/fd-blk-%02d", i)
+		if !bc.Put(key, bytes.Repeat([]byte{byte('A' + i)}, 256)) {
+			t.Fatalf("Put %s failed", key)
+		}
+	}
+	buf := make([]byte, 256)
+	for round := 0; round < 3; round++ {
+		for i := 0; i < totalBlocks; i++ {
+			key := fmt.Sprintf("x/fd-blk-%02d", i)
+			if !bc.ReadRange(key, 0, 256, buf) || !bytes.Equal(buf, bytes.Repeat([]byte{byte('A' + i)}, 256)) {
+				t.Fatalf("ReadRange %s failed", key)
+			}
+			if open := bc.openFDCount(); open > 4 {
+				t.Fatalf("openFDCount = %d, exceeded maxOpenFDs=4", open)
+			}
+		}
+	}
+	if open := bc.openFDCount(); open != 4 {
+		t.Fatalf("expected 4 pooled FDs after warm reads, got %d", open)
+	}
+	bc.Close()
+	if open := bc.openFDCount(); open != 0 {
+		t.Fatalf("openFDCount after Close = %d, want 0", open)
+	}
+	if bc.ReadRange("x/fd-blk-00", 0, 16, buf) {
+		t.Fatal("expected ReadRange after Close to return false")
+	}
+
+	// 2. Pooling disabled (maxOpenFDs < 0) never retains open FDs.
+	bcNoPool, err := openBlockCacheWithOptions(blockCacheOptions{
+		dirs:       []string{dir},
+		maxBytes:   1 << 20,
+		freeRatio:  -1,
+		maxOpenFDs: -1,
+	})
+	if err != nil {
+		t.Fatalf("open unpooled blockCache: %v", err)
+	}
+	t.Cleanup(bcNoPool.Close)
+	if !bcNoPool.ReadRange("x/fd-blk-00", 0, 256, buf) {
+		t.Fatal("unpooled ReadRange failed")
+	}
+	if open := bcNoPool.openFDCount(); open != 0 {
+		t.Fatalf("unpooled openFDCount = %d, want 0", open)
+	}
+
+	// 3. FS.Stop releases pooled FDs cleanly.
+	ctx := context.Background()
+	srv := newMockV2Server(t)
+	srv.mu.Lock()
+	srv.caps.MaxBlockSize = 128
+	srv.caps.ChunkWindowSize = 512
+	srv.readPlanLimit = 64
+	srv.mu.Unlock()
+	srv.seedVirtualExtent("root", "stopfd.bin", 128, map[int64][]byte{0: bytes.Repeat([]byte("S"), 128)})
+	stopDir := t.TempDir()
+	cl := client.New(srv.srv.URL, "test-key")
+	rfs, err := New(Config{
+		Client:               cl,
+		Exclusive:            true,
+		BlockCacheDir:        stopDir,
+		BlockCacheMaxBytes:   1 << 20,
+		BlockCacheFreeRatio:  -1,
+		BlockCacheMaxOpenFDs: 8,
+	})
+	if err != nil {
+		t.Fatalf("New rfs: %v", err)
+	}
+	if err := rfs.Start(ctx); err != nil {
+		t.Fatalf("Start rfs: %v", err)
+	}
+	attr, err := rfs.Lookup(ctx, inofs.RootIno, "stopfd.bin")
+	if err != nil {
+		t.Fatalf("Lookup: %v", err)
+	}
+	rbuf := make([]byte, 128)
+	if _, err := rfs.ReadAt(ctx, attr.Ino, 0, rbuf); err != nil {
+		t.Fatalf("first ReadAt: %v", err)
+	}
+	if _, err := rfs.ReadAt(ctx, attr.Ino, 0, rbuf); err != nil {
+		t.Fatalf("second ReadAt (populate FD pool): %v", err)
+	}
+	if rfs.blockCache.openFDCount() != 1 {
+		t.Fatalf("expected 1 pooled FD before Stop, got %d", rfs.blockCache.openFDCount())
+	}
+	if err := rfs.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if rfs.blockCache.openFDCount() != 0 {
+		t.Fatalf("expected 0 pooled FDs after Stop, got %d", rfs.blockCache.openFDCount())
+	}
+
+	// 4. High-contention -race stress test: concurrent ReadRange + Put + LRU eviction + Close.
+	stressDirs := []string{t.TempDir(), t.TempDir()}
+	stressBC, err := openBlockCacheWithOptions(blockCacheOptions{
+		dirs:       stressDirs,
+		maxBytes:   6 * 512, // forces frequent LRU eviction across 24 keys
+		freeRatio:  -1,
+		maxOpenFDs: 4,
+	})
+	if err != nil {
+		t.Fatalf("open stress blockCache: %v", err)
+	}
+	const stressKeys = 24
+	expectedData := make([][]byte, stressKeys)
+	for i := 0; i < stressKeys; i++ {
+		expectedData[i] = bytes.Repeat([]byte{byte(i + 1)}, 512)
+		stressBC.Put(fmt.Sprintf("x/stress-%02d", i), expectedData[i])
+	}
+
+	var (
+		wg       sync.WaitGroup
+		errCh    = make(chan error, 32)
+		stopFlag atomic.Bool
+	)
+	for r := 0; r < 12; r++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			local := make([]byte, 128)
+			for iter := 0; !stopFlag.Load() && iter < 400; iter++ {
+				idx := (id + iter) % stressKeys
+				off := int64((iter % 4) * 128)
+				key := fmt.Sprintf("x/stress-%02d", idx)
+				if stressBC.ReadRange(key, off, 128, local) {
+					if !bytes.Equal(local, expectedData[idx][off:off+128]) {
+						errCh <- fmt.Errorf("reader %d data mismatch on %s", id, key)
+						return
+					}
+				}
+			}
+		}(r)
+	}
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; !stopFlag.Load() && iter < 200; iter++ {
+				idx := (id*5 + iter) % stressKeys
+				stressBC.Put(fmt.Sprintf("x/stress-%02d", idx), expectedData[idx])
+			}
+		}(w)
+	}
+	time.Sleep(40 * time.Millisecond)
+	stressBC.Close()
+	stopFlag.Store(true)
+	wg.Wait()
+	close(errCh)
+	for serr := range errCh {
+		t.Fatal(serr)
+	}
+	if open := stressBC.openFDCount(); open != 0 {
+		t.Fatalf("stress openFDCount after Close = %d, want 0", open)
+	}
+}
+
+func TestBlockCacheVerifyCRCCorruptionAutoHeal(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockV2Server(t)
+	srv.mu.Lock()
+	srv.caps.ChunkWindowSize = 64 << 20
+	srv.caps.MaxBlockSize = 4 << 20
+	srv.caps.MaxReadPlanBlocks = 512
+	srv.readPlanLimit = 512
+	srv.mu.Unlock()
+
+	payload := make([]byte, 8192)
+	for i := range payload {
+		payload[i] = byte((i*17 + 3) & 0xff)
+	}
+	_, keys := srv.seedVirtualExtent("root", "crc.bin", int64(len(payload)), map[int64][]byte{0: payload})
+	blockKey := keys[0]
+	hash := blockCacheHash(blockKey)
+
+	cacheDir := t.TempDir()
+	// Plant an old raw .blk file to confirm verifyCRC ignores raw .blk and uses .blkc.
+	rawPath := filepath.Join(cacheDir, hash[:2], hash[2:4], hash+".blk")
+	if err := os.MkdirAll(filepath.Dir(rawPath), 0o755); err != nil {
+		t.Fatalf("mkdir raw: %v", err)
+	}
+	if err := os.WriteFile(rawPath, bytes.Repeat([]byte("RAW"), 100), 0o600); err != nil {
+		t.Fatalf("write raw .blk: %v", err)
+	}
+	// Plant a truncated .blkc file to confirm startup recovery deletes it cleanly.
+	truncHash := strings.Repeat("b", 64)
+	truncPath := filepath.Join(cacheDir, truncHash[:2], truncHash[2:4], truncHash+".blkc")
+	if err := os.MkdirAll(filepath.Dir(truncPath), 0o755); err != nil {
+		t.Fatalf("mkdir trunc: %v", err)
+	}
+	if err := os.WriteFile(truncPath, []byte("D9BKshort"), 0o600); err != nil {
+		t.Fatalf("write trunc .blkc: %v", err)
+	}
+
+	cl1 := client.New(srv.srv.URL, "test-key")
+	fs1, err := New(Config{
+		Client:              cl1,
+		Exclusive:           true,
+		BlockCacheDir:       cacheDir,
+		BlockCacheMaxBytes:  64 << 20,
+		BlockCacheFreeRatio: -1,
+		BlockCacheVerifyCRC: true,
+	})
+	if err != nil {
+		t.Fatalf("New fs1: %v", err)
+	}
+	if err := fs1.Start(ctx); err != nil {
+		t.Fatalf("Start fs1: %v", err)
+	}
+	if _, serr := os.Stat(truncPath); !os.IsNotExist(serr) {
+		t.Fatalf("expected truncated .blkc removed on startup, statErr=%v", serr)
+	}
+
+	attr1, err := fs1.Lookup(ctx, inofs.RootIno, "crc.bin")
+	if err != nil {
+		t.Fatalf("Lookup crc.bin: %v", err)
+	}
+	got := make([]byte, len(payload))
+	if n, err := fs1.ReadAt(ctx, attr1.Ino, 0, got); err != nil || n != len(payload) || !bytes.Equal(got, payload) {
+		t.Fatalf("initial ReadAt crc.bin: n=%d err=%v", n, err)
+	}
+	if srv.fullBlockGetCalls.Load() != 1 {
+		t.Fatalf("expected 1 full S3 GET (raw .blk ignored), got %d", srv.fullBlockGetCalls.Load())
+	}
+
+	// Verify exact 16-byte .blkc binary header format on disk.
+	blkcPath := filepath.Join(cacheDir, hash[:2], hash[2:4], hash+".blkc")
+	onDisk, err := os.ReadFile(blkcPath)
+	if err != nil {
+		t.Fatalf("read .blkc: %v", err)
+	}
+	if len(onDisk) != blockCRCHeaderSize+len(payload) {
+		t.Fatalf(".blkc size = %d, want %d", len(onDisk), blockCRCHeaderSize+len(payload))
+	}
+	if string(onDisk[0:4]) != "D9BK" ||
+		binary.BigEndian.Uint16(onDisk[4:6]) != 1 ||
+		binary.BigEndian.Uint16(onDisk[6:8]) != 0 ||
+		binary.BigEndian.Uint32(onDisk[8:12]) != uint32(len(payload)) ||
+		binary.BigEndian.Uint32(onDisk[12:16]) != crc32.Checksum(payload, crc32.MakeTable(crc32.Castagnoli)) {
+		t.Fatalf("unexpected .blkc header: %x", onDisk[:blockCRCHeaderSize])
+	}
+
+	// Warm partial read uses cached .blkc with 0 S3 GETs.
+	slice := make([]byte, 512)
+	if n, err := fs1.ReadAt(ctx, attr1.Ino, 1024, slice); err != nil || n != 512 || !bytes.Equal(slice, payload[1024:1536]) {
+		t.Fatalf("warm partial ReadAt .blkc: n=%d err=%v", n, err)
+	}
+	if srv.fullBlockGetCalls.Load() != 1 {
+		t.Fatalf("warm partial read triggered S3 GET: %d", srv.fullBlockGetCalls.Load())
+	}
+
+	// 1. Corrupt header magic in-place while FD is pooled -> partial ReadAt detects, evicts, heals via S3!
+	corruptByte := func(offset int64) {
+		t.Helper()
+		f, oerr := os.OpenFile(blkcPath, os.O_RDWR, 0)
+		if oerr != nil {
+			t.Fatalf("open .blkc for corruption: %v", oerr)
+		}
+		var b [1]byte
+		if _, rerr := f.ReadAt(b[:], offset); rerr != nil {
+			_ = f.Close()
+			t.Fatalf("read byte at %d: %v", offset, rerr)
+		}
+		b[0] ^= 0xff
+		if _, werr := f.WriteAt(b[:], offset); werr != nil {
+			_ = f.Close()
+			t.Fatalf("write byte at %d: %v", offset, werr)
+		}
+		_ = f.Close()
+	}
+
+	corruptByte(0) // corrupt magic while FD is pooled
+	if n, err := fs1.ReadAt(ctx, attr1.Ino, 2048, slice); err != nil || n != 512 || !bytes.Equal(slice, payload[2048:2560]) {
+		t.Fatalf("ReadAt after header corruption: n=%d err=%v", n, err)
+	}
+	if srv.fullBlockGetCalls.Load() != 2 {
+		t.Fatalf("header corruption should trigger 1 S3 re-fetch heal (total=2), got %d", srv.fullBlockGetCalls.Load())
+	}
+	// Healed .blkc serves next read with 0 S3 GETs.
+	if n, err := fs1.ReadAt(ctx, attr1.Ino, 2048, slice); err != nil || n != 512 || !bytes.Equal(slice, payload[2048:2560]) {
+		t.Fatalf("ReadAt after header heal: n=%d err=%v", n, err)
+	}
+	if srv.fullBlockGetCalls.Load() != 2 {
+		t.Fatalf("healed read triggered unexpected S3 GET: %d", srv.fullBlockGetCalls.Load())
+	}
+
+	// 2. Corrupt payload bit on disk -> restart (cold open into FD pool) detects CRC32C mismatch & heals via S3!
+	_ = fs1.Stop(ctx)
+	corruptByte(blockCRCHeaderSize + 4096)
+
+	fs2 := newTestRemoteFS(t, srv, Config{
+		Exclusive:           true,
+		BlockCacheDir:       cacheDir,
+		BlockCacheMaxBytes:  64 << 20,
+		BlockCacheFreeRatio: -1,
+		BlockCacheVerifyCRC: true,
+	})
+	attr2, err := fs2.Lookup(ctx, inofs.RootIno, "crc.bin")
+	if err != nil {
+		t.Fatalf("Lookup fs2: %v", err)
+	}
+	if n, err := fs2.ReadAt(ctx, attr2.Ino, 100, slice); err != nil || n != 512 || !bytes.Equal(slice, payload[100:612]) {
+		t.Fatalf("ReadAt after payload corruption on restart: n=%d err=%v", n, err)
+	}
+	if srv.fullBlockGetCalls.Load() != 3 {
+		t.Fatalf("payload corruption on cold open should trigger S3 heal (total=3), got %d", srv.fullBlockGetCalls.Load())
+	}
+	// After healing, subsequent read hits local cache with 0 S3 GETs.
+	if n, err := fs2.ReadAt(ctx, attr2.Ino, 4096, slice); err != nil || n != 512 || !bytes.Equal(slice, payload[4096:4608]) {
+		t.Fatalf("ReadAt after payload heal: n=%d err=%v", n, err)
+	}
+	if srv.fullBlockGetCalls.Load() != 3 {
+		t.Fatalf("post-heal ReadAt triggered S3 GET: %d", srv.fullBlockGetCalls.Load())
+	}
+
+	// 3. Unpooled mode (BlockCacheMaxOpenFDs < 0) detects live payload bit-flip on every partial read!
+	fs3 := newTestRemoteFS(t, srv, Config{
+		Exclusive:            true,
+		BlockCacheDir:        cacheDir,
+		BlockCacheMaxBytes:   64 << 20,
+		BlockCacheFreeRatio:  -1,
+		BlockCacheMaxOpenFDs: -1,
+		BlockCacheVerifyCRC:  true,
+	})
+	attr3, err := fs3.Lookup(ctx, inofs.RootIno, "crc.bin")
+	if err != nil {
+		t.Fatalf("Lookup fs3: %v", err)
+	}
+	corruptByte(blockCRCHeaderSize + 5000)
+	if n, err := fs3.ReadAt(ctx, attr3.Ino, 0, slice); err != nil || n != 512 || !bytes.Equal(slice, payload[0:512]) {
+		t.Fatalf("unpooled ReadAt after payload corruption: n=%d err=%v", n, err)
+	}
+	if srv.fullBlockGetCalls.Load() != 4 {
+		t.Fatalf("unpooled payload corruption should trigger S3 heal (total=4), got %d", srv.fullBlockGetCalls.Load())
+	}
+}
+
+func TestSplitExtentBlocksParallelSHA256Determinism(t *testing.T) {
+	// Single-block inline path (len(blocks) == 1).
+	one := []byte("single-block-payload")
+	singleBlocks := splitExtentBlocks([]inofs.WriteSegment{{Offset: 100, Data: one}}, 4096, 65536)
+	wantOneSum := sha256.Sum256(one)
+	if len(singleBlocks) != 1 || singleBlocks[0].chunk != 0 || singleBlocks[0].off != 100 ||
+		singleBlocks[0].sha256 != hex.EncodeToString(wantOneSum[:]) {
+		t.Fatalf("single block mismatch: %+v", singleBlocks)
+	}
+
+	// Multi-block batch spanning multiple chunks and uneven tail block (16 MiB+ total).
+	const (
+		maxBlock    int64 = 1 << 20
+		chunkWindow int64 = 4 << 20
+		totalSize         = 16<<20 + 137
+	)
+	big := make([]byte, totalSize)
+	for i := range big {
+		big[i] = byte((i*131 + 19) & 0xff)
+	}
+	segs := []inofs.WriteSegment{
+		{Offset: 0, Data: big},
+	}
+
+	got := splitExtentBlocks(segs, maxBlock, chunkWindow)
+	if len(got) != 17 {
+		t.Fatalf("splitExtentBlocks produced %d blocks, want 17", len(got))
+	}
+
+	// Compare every block's chunk, offset, slice, and SHA256 against serial reference.
+	var pos int64
+	for i, blk := range got {
+		wantChunk := uint32(pos / chunkWindow)
+		wantOff := uint32(pos % chunkWindow)
+		wantLen := min(int64(len(big))-pos, maxBlock)
+		wantSlice := big[pos : pos+wantLen]
+		wantSum := sha256.Sum256(wantSlice)
+		wantHex := hex.EncodeToString(wantSum[:])
+		if blk.chunk != wantChunk || blk.off != wantOff || int64(len(blk.data)) != wantLen || blk.sha256 != wantHex {
+			t.Fatalf("block %d mismatch: got (chunk=%d off=%d len=%d sha=%s), want (%d %d %d %s)",
+				i, blk.chunk, blk.off, len(blk.data), blk.sha256, wantChunk, wantOff, wantLen, wantHex)
+		}
+		pos += wantLen
+	}
+
+	// Repeated concurrent calls produce identical digests under -race.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res := splitExtentBlocks(segs, maxBlock, chunkWindow)
+			if len(res) != len(got) {
+				errCh <- fmt.Errorf("len=%d want %d", len(res), len(got))
+				return
+			}
+			for i := range res {
+				if res[i].sha256 != got[i].sha256 {
+					errCh <- fmt.Errorf("block %d sha mismatch: %s vs %s", i, res[i].sha256, got[i].sha256)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }

@@ -5,6 +5,7 @@ package remote
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -28,8 +29,9 @@ const (
 	defaultUploadConcurrency         = 8
 	defaultMaxNodes                  = 262_144
 	defaultReadPlanCacheEntries      = 4096
-	defaultBlockCacheMaxBytes  int64 = 512 << 20
-	defaultBlockCacheFreeRatio       = 0.10
+	defaultBlockCacheMaxBytes   int64 = 512 << 20
+	defaultBlockCacheFreeRatio        = 0.10
+	defaultBlockCacheMaxOpenFDs       = 128
 )
 
 // Config configures the /v2/meta/* remote filesystem backend.
@@ -49,8 +51,11 @@ type Config struct {
 	MaxNodes             int
 	ReadPlanCacheEntries int
 	BlockCacheDir        string
+	BlockCacheDirs       []string
 	BlockCacheMaxBytes   int64
 	BlockCacheFreeRatio  float64
+	BlockCacheMaxOpenFDs int
+	BlockCacheVerifyCRC  bool
 	OnRemoteOp           func(name string, err error, dur time.Duration, bytes uint64)
 	Logger               *zap.Logger
 }
@@ -85,14 +90,46 @@ func (c Config) withDefaults() Config {
 		out.ReadPlanCacheEntries = defaultReadPlanCacheEntries
 	}
 	out.BlockCacheDir = strings.TrimSpace(out.BlockCacheDir)
-	if out.BlockCacheDir != "" && out.BlockCacheMaxBytes == 0 {
+	out.BlockCacheDirs = normalizeBlockCacheDirs(out.BlockCacheDir, out.BlockCacheDirs)
+	if len(out.BlockCacheDirs) > 0 && out.BlockCacheMaxBytes == 0 {
 		out.BlockCacheMaxBytes = defaultBlockCacheMaxBytes
 	}
 	if out.BlockCacheFreeRatio == 0 {
 		out.BlockCacheFreeRatio = defaultBlockCacheFreeRatio
 	}
+	if out.BlockCacheMaxOpenFDs == 0 {
+		out.BlockCacheMaxOpenFDs = defaultBlockCacheMaxOpenFDs
+	}
 	if out.Logger == nil {
 		out.Logger = zap.NewNop()
+	}
+	return out
+}
+
+func normalizeBlockCacheDirs(single string, multi []string) []string {
+	raw := multi
+	if len(raw) == 0 && strings.TrimSpace(single) != "" {
+		raw = filepath.SplitList(single)
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		cleaned := filepath.Clean(trimmed)
+		if _, dup := seen[cleaned]; dup {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		out = append(out, cleaned)
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -165,5 +202,6 @@ func mergeCapabilities(raw client.V2MetaCapabilities) client.V2MetaCapabilities 
 	caps.AppendLog = raw.AppendLog
 	caps.Xattr = raw.Xattr
 	caps.Flock = raw.Flock
+	caps.CopyRange = raw.CopyRange
 	return caps
 }

@@ -1365,6 +1365,93 @@ def cmd_append_log():
     assert gst in (200, 206) and graw[:3] == b"abc", (gst, graw)
 
 
+def cmd_copy_range():
+    _, _, caps = v2_call("capabilities?view=main")
+    if not (caps.get("capabilities") or {}).get("copy_range"):
+        sys.exit(2)
+
+    root_id = ensure_api_root()
+    cr = v2_attr("mkdir", {"parent_id": root_id, "name": "copyrange", "mode": 0o755})
+    cid = cr["node_id"]
+
+    # 1. Sparse extent source: [0..8)="ABCDEFGH", [8..16)=hole, [16..24)="IJKLMNOP"
+    src = v2_attr("create", {"parent_id": cid, "name": "src.ext", "layout": "extent", "exclusive": True})
+    _, src_commit = v2_extent_upload(src["node_id"], 1, 24, [(0, b"ABCDEFGH"), (16, b"IJKLMNOP")])
+    v2_call("commit-write", src_commit)
+
+    # Dense extent destination filled with 'Z' * 24 so we verify src holes clear dst bytes.
+    dst = v2_attr("create", {"parent_id": cid, "name": "dst.ext", "layout": "extent", "exclusive": True})
+    _, dst_commit = v2_extent_upload(dst["node_id"], 1, 24, [(0, b"Z" * 24)])
+    v2_call("commit-write", dst_commit)
+
+    _, _, res = v2_call("copy-range", {
+        "src_node_id": src["node_id"],
+        "dst_node_id": dst["node_id"],
+        "src_offset": 0,
+        "dst_offset": 0,
+        "length": 24,
+        "expected_dst_revision": 2,
+    })
+    assert res["copied_bytes"] == 24 and res["dst_attr"]["revision"] == 3 and res["event_seq"] > 0, res
+    st, _, got = v1_get(f"/v1/fs{API_ROOT}/copyrange/dst.ext")
+    assert st == 200 and got == b"ABCDEFGH" + (b"\x00" * 8) + b"IJKLMNOP", (st, got)
+
+    # CAS mismatch must fail with 409 REVISION_CONFLICT.
+    v2_err("copy-range", {
+        "src_node_id": src["node_id"],
+        "dst_node_id": dst["node_id"],
+        "src_offset": 0,
+        "dst_offset": 0,
+        "length": 4,
+        "expected_dst_revision": 1,
+    }, 409, "REVISION_CONFLICT", 11)
+
+    # 2. Overlapping forward self-copy on src.ext: [0..8) -> [4..12)
+    _, _, self_res = v2_call("copy-range", {
+        "src_node_id": src["node_id"],
+        "dst_node_id": src["node_id"],
+        "src_offset": 0,
+        "dst_offset": 4,
+        "length": 8,
+    })
+    assert self_res["copied_bytes"] == 8, self_res
+    st, _, got_self = v1_get(f"/v1/fs{API_ROOT}/copyrange/src.ext")
+    assert st == 200 and got_self == b"ABCDABCDEFGH" + (b"\x00" * 4) + b"IJKLMNOP", (st, got_self)
+
+    # 3. extent -> empty db9 auto-promotes dst in place and clones zero-copy.
+    db9_dst = v2_attr("create", {"parent_id": cid, "name": "promoted.bin", "layout": "single", "exclusive": True})
+    _, _, prom_res = v2_call("copy-range", {
+        "src_node_id": dst["node_id"],
+        "dst_node_id": db9_dst["node_id"],
+        "src_offset": 0,
+        "dst_offset": 0,
+        "length": 24,
+    })
+    assert prom_res["copied_bytes"] == 24 and prom_res["dst_attr"]["content_layout"] == "extent", prom_res
+    st, _, got_prom = v1_get(f"/v1/fs{API_ROOT}/copyrange/promoted.bin")
+    assert st == 200 and got_prom == b"ABCDEFGH" + (b"\x00" * 8) + b"IJKLMNOP", (st, got_prom)
+
+    # 4. Unlink src.ext and dst.ext; promoted.bin must remain 100% readable (block refs preserved).
+    v2_ok("unlink", {"parent_id": cid, "name": "src.ext"})
+    v2_ok("unlink", {"parent_id": cid, "name": "dst.ext"})
+    st, _, got_after = v1_get(f"/v1/fs{API_ROOT}/copyrange/promoted.bin")
+    assert st == 200 and got_after == b"ABCDEFGH" + (b"\x00" * 8) + b"IJKLMNOP", (st, got_after)
+
+    # 5. db9 -> db9 in-DB splice.
+    d1 = v2_attr("create", {"parent_id": cid, "name": "d1", "layout": "single", "exclusive": True, "initial_inline_data_base64": b64("hello-world")})
+    d2 = v2_attr("create", {"parent_id": cid, "name": "d2", "layout": "single", "exclusive": True, "initial_inline_data_base64": b64("000000")})
+    _, _, db9_res = v2_call("copy-range", {
+        "src_node_id": d1["node_id"],
+        "dst_node_id": d2["node_id"],
+        "src_offset": 6,
+        "dst_offset": 1,
+        "length": 5,
+    })
+    assert db9_res["copied_bytes"] == 5, db9_res
+    st, _, got_d2 = v1_get(f"/v1/fs{API_ROOT}/copyrange/d2")
+    assert st == 200 and got_d2 == b"0world", (st, got_d2)
+
+
 def cmd_cross_tenant():
     if EXISTING_TENANT:
         sys.exit(2)
@@ -1446,6 +1533,7 @@ COMMANDS = {
     "scoped-authz": cmd_scoped_authz,
     "layerfs-coexistence": cmd_layerfs_coexistence,
     "append-log": cmd_append_log,
+    "copy-range": cmd_copy_range,
     "cross-tenant": cmd_cross_tenant,
 }
 
@@ -1504,6 +1592,10 @@ check shell --accept pass,unsupported --req 'drive9-v2-meta-layerfs-coexistence'
 check shell --accept pass,unsupported --req 'drive9-v2-meta-append-log' \
     --claim 'append-log-cas-triple-and-layout-conflict' -- \
     python3 "$RUN_DIR/v2meta.py" append-log
+
+check shell --accept pass,unsupported --req 'drive9-v2-meta-copy-range' \
+    --claim 'zero-copy-extent-range-clone-holes-self-overlap-and-refcount-survival' -- \
+    python3 "$RUN_DIR/v2meta.py" copy-range
 
 check shell --accept pass,unsupported --req 'drive9-v2-meta-cross-tenant' \
     --claim 'cross-tenant-node-and-upload-isolation' -- \

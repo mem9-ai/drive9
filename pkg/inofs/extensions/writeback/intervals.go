@@ -409,13 +409,20 @@ func (d *DirtyIntervals) Insert(off int64, data []byte) int64 {
 	newEnd := off + newLen
 	oldDirty := d.dirtyBytes
 
-	// Fast path: sequential append onto the last span.
-	if n := len(d.spans); n > 0 {
+	// Fast path: empty intervals or sequential append onto the last span.
+	if n := len(d.spans); n == 0 {
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		d.spans = append(d.spans, span{start: newStart, length: newLen, data: cp})
+		d.memBytes = newLen
+		d.dirtyBytes = newLen
+		return newLen
+	} else {
 		last := &d.spans[n-1]
 		lastEnd := last.end()
 		if !last.isSpilled() && !last.immutable && !last.spilling &&
 			newStart == lastEnd && len(last.data)+len(data) <= maxMergeSpanBytes {
-			last.data = append(last.data, data...)
+			last.data = appendSpanData(last.data, data)
 			last.length = int64(len(last.data))
 			d.memBytes += newLen
 			d.dirtyBytes += newLen
@@ -536,6 +543,23 @@ func (d *DirtyIntervals) Insert(off int64, data []byte) int64 {
 
 	d.replaceSpans(first, endIdx, replacement)
 	return d.dirtyBytes - oldDirty
+}
+
+// appendSpanData appends src onto dst using power-of-two capacity growth
+// capped at maxMergeSpanBytes, avoiding Go's 1.25x growslice churn when
+// sequential writes coalesce into 4 MiB spans.
+func appendSpanData(dst, src []byte) []byte {
+	need := len(dst) + len(src)
+	if need <= cap(dst) {
+		return append(dst, src...)
+	}
+	nextCap := max(cap(dst)*2, need)
+	if nextCap > maxMergeSpanBytes {
+		nextCap = maxMergeSpanBytes
+	}
+	grown := make([]byte, len(dst), nextCap)
+	copy(grown, dst)
+	return append(grown, src...)
 }
 
 // InsertSpilled records a spilled byte range backed by sf at fileOff. It retains
@@ -1268,8 +1292,12 @@ func contiguousRunBytes(refs []spanRef, idx int, srcOff, limit int64) int64 {
 }
 
 // streamSpanRefBatches reads spanRefs (from RAM or spill files) and invokes fn
-// with coalesced batches of <= maxBatchBytes payload bytes each. Scratch
-// buffers are rented from ioBufPool and recycled only after fn returns.
+// with batches of <= maxBatchBytes payload bytes each. Individual coalesced or
+// spill-backed segments are capped at maxMergeSpanBytes (4 MiB) so pooled
+// buffers stay within ioBufPool's size classes, while already-sized RAM spans
+// (such as 4 MiB aligned spans) are passed through zero-copy without copying
+// into scratch buffers. Scratch buffers are rented from ioBufPool and recycled
+// only after fn returns.
 func streamSpanRefBatches(
 	refs []spanRef,
 	maxBatchBytes int,
@@ -1278,17 +1306,23 @@ func streamSpanRefBatches(
 	if maxBatchBytes < 4096 {
 		maxBatchBytes = 4096
 	}
-	var totalRemaining int64
+	maxSegCoalesce := min(maxBatchBytes, maxMergeSpanBytes)
+
+	hasData := false
 	for _, r := range refs {
-		totalRemaining += r.length
+		if r.length > 0 {
+			hasData = true
+			break
+		}
 	}
-	if totalRemaining == 0 {
+	if !hasData {
 		return nil
 	}
 
+	initCap := min(len(refs), 64)
+	batch := make([]inofs.WriteSegment, 0, initCap)
+	batchOwned := make([]bool, 0, initCap)
 	var (
-		batch      []inofs.WriteSegment
-		batchOwned []bool
 		rented     []pooledBuf
 		batchBytes int
 	)
@@ -1318,12 +1352,25 @@ func streamSpanRefBatches(
 				}
 				space = maxBatchBytes
 			}
-			step := min(rem, int64(space))
 
+			// Coalesce adjacent spans only into an undersized (< maxSegCoalesce)
+			// trailing segment so 4 MiB RAM spans pass through zero-copy and
+			// pooled scratch buffers never exceed ioBufPool's 4 MiB class.
+			canCoalesce := false
+			var mergeRoom int
 			if n := len(batch); n > 0 && batch[n-1].Offset+int64(len(batch[n-1].Data)) == pos {
+				mergeRoom = maxSegCoalesce - len(batch[n-1].Data)
+				canCoalesce = mergeRoom > 0
+			}
+
+			if canCoalesce {
+				n := len(batch)
 				last := &batch[n-1]
 				oldLen := len(last.Data)
+				coalesceCap := min(space, mergeRoom)
+				step := min(rem, int64(coalesceCap))
 				needLen := oldLen + int(step)
+
 				if batchOwned[n-1] && needLen <= cap(last.Data) {
 					dst := last.Data[:needLen]
 					if r.spill != nil {
@@ -1335,7 +1382,7 @@ func streamSpanRefBatches(
 					}
 					last.Data = dst
 				} else {
-					runTail := contiguousRunBytes(refs, idx, srcOff, int64(space))
+					runTail := contiguousRunBytes(refs, idx, srcOff, int64(coalesceCap))
 					allocSize := max(needLen, oldLen+int(runTail))
 					pb, dst := ioBufPool.get(allocSize)
 					rented = append(rented, pb)
@@ -1350,8 +1397,18 @@ func streamSpanRefBatches(
 					last.Data = dst[:needLen]
 					batchOwned[n-1] = true
 				}
-			} else if r.spill != nil {
-				runLen := contiguousRunBytes(refs, idx, srcOff, int64(space))
+
+				batchBytes += int(step)
+				pos += step
+				srcOff += step
+				rem -= step
+				continue
+			}
+
+			if r.spill != nil {
+				segCap := min(space, maxSegCoalesce)
+				step := min(rem, int64(segCap))
+				runLen := contiguousRunBytes(refs, idx, srcOff, int64(segCap))
 				allocSize := max(int(step), int(runLen))
 				pb, dst := ioBufPool.get(allocSize)
 				rented = append(rented, pb)
@@ -1360,17 +1417,24 @@ func streamSpanRefBatches(
 				}
 				batch = append(batch, inofs.WriteSegment{Offset: pos, Data: dst[:step]})
 				batchOwned = append(batchOwned, true)
-			} else {
-				chunk := r.data[srcOff : srcOff+step : srcOff+step]
-				batch = append(batch, inofs.WriteSegment{Offset: pos, Data: chunk})
-				batchOwned = append(batchOwned, false)
+
+				batchBytes += int(step)
+				pos += step
+				srcOff += step
+				rem -= step
+				continue
 			}
+
+			// Zero-copy RAM span: pass the immutable slice directly without copying.
+			step := min(rem, int64(space))
+			chunk := r.data[srcOff : srcOff+step : srcOff+step]
+			batch = append(batch, inofs.WriteSegment{Offset: pos, Data: chunk})
+			batchOwned = append(batchOwned, false)
 
 			batchBytes += int(step)
 			pos += step
 			srcOff += step
 			rem -= step
-			totalRemaining -= step
 		}
 	}
 

@@ -252,13 +252,25 @@ func buildV2MainRuntime(
 	// L2 cache (v2-read) so total disk usage stays strictly within budget.
 	var (
 		blockCacheDir      string
+		blockCacheDirs     []string
 		blockCacheMaxBytes int64
 		cacheDiskDir       string
 		cacheDiskMaxBytes  int64
 	)
-	if cfg.DiskReadCacheSize > 0 && cacheBase != "" {
-		blockCacheDir = cacheScopedDir(cacheBase, readCacheHash, "v2-blocks")
-		cacheDiskDir = cacheScopedDir(cacheBase, readCacheHash, "v2-read")
+	if cfg.DiskReadCacheSize > 0 && (cacheBase != "" || len(cfg.BlockCacheDirs) > 0) {
+		if len(cfg.BlockCacheDirs) > 0 {
+			blockCacheDirs = make([]string, 0, len(cfg.BlockCacheDirs))
+			for _, dir := range cfg.BlockCacheDirs {
+				if trimmed := strings.TrimSpace(dir); trimmed != "" {
+					blockCacheDirs = append(blockCacheDirs, cacheScopedDir(trimmed, readCacheHash, "v2-blocks"))
+				}
+			}
+		} else if cacheBase != "" {
+			blockCacheDir = cacheScopedDir(cacheBase, readCacheHash, "v2-blocks")
+		}
+		if cacheBase != "" {
+			cacheDiskDir = cacheScopedDir(cacheBase, readCacheHash, "v2-read")
+		}
 		blockCacheMaxBytes = cfg.DiskReadCacheSize * 3 / 4
 		if blockCacheMaxBytes < 4<<20 && cfg.DiskReadCacheSize >= 4<<20 {
 			blockCacheMaxBytes = 4 << 20
@@ -289,8 +301,10 @@ func buildV2MainRuntime(
 		ReadConcurrency:     cfg.ReadConcurrency,
 		UploadConcurrency:   cfg.UploadConcurrency,
 		BlockCacheDir:       blockCacheDir,
+		BlockCacheDirs:      blockCacheDirs,
 		BlockCacheMaxBytes:  blockCacheMaxBytes,
 		BlockCacheFreeRatio: cfg.DiskReadCacheFreeRatio,
+		BlockCacheVerifyCRC: cfg.BlockCacheVerifyCRC,
 		OnRemoteOp:          onRemoteOp,
 		Logger:              logger.L(),
 	})
