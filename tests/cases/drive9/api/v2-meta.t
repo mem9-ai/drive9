@@ -348,9 +348,12 @@ def cmd_capabilities_and_errors():
     assert root_attr["revision"] == 1 and root_attr["nlink"] >= 2, root_attr
 
     # Working and published views return 501 VIEW_NOT_IMPLEMENTED (errno 38).
+    view_ops = ["getattr", "create", "commit-write"]
+    if c.get("append_log"):
+        view_ops.append("append")
     for kind in ("working", "published"):
         v2_err(f"capabilities?view={kind}&layer_id=layer_x", None, 501, "VIEW_NOT_IMPLEMENTED", 38)
-        for op in ("getattr", "create", "commit-write", "append"):
+        for op in view_ops:
             v2_err(op, {"view": {"kind": kind, "layer_id": "layer_x"}}, 501, "VIEW_NOT_IMPLEMENTED", 38)
 
     # Strict query and JSON decoding validation.
