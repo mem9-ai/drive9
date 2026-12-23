@@ -138,6 +138,9 @@ func (c *Client) AdminCreateTenant(ctx context.Context, req AdminTenantCreateReq
 	if req.FromPublished != nil {
 		return c.adminCreateTenantFromPublished(ctx, req)
 	}
+	if req.RequestID != "" {
+		return nil, fmt.Errorf("request ID requires from_published")
+	}
 	raw, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("marshal admin tenant create request: %w", err)

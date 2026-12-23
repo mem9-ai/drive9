@@ -247,6 +247,7 @@ func TestAdminCreateTenantFromPublishedRejectsInvalidInputAndResponse(t *testing
 	c := New(srv.URL, "")
 	empty, spaced := "", " A"
 	for _, req := range []AdminTenantCreateRequest{
+		{PublicKey: "pub", PrivateKey: "priv", RequestID: adminTestRequestID},
 		{PublicKey: "pub", PrivateKey: "priv", FromPublished: &empty},
 		{PublicKey: "pub", PrivateKey: "priv", FromPublished: &spaced},
 		{PublicKey: "pub", PrivateKey: "priv", FromPublished: &spaced, RequestID: adminTestRequestID},
