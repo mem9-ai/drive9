@@ -271,6 +271,9 @@ type Writeback struct {
 	nextObjGen   atomic.Uint64
 	objLandedMu  sync.Mutex
 	objLandedSeq map[uint64]uint64
+	// objCreateDispatched records creation generations that may already have
+	// reached the network, even when an error left every handle looking local.
+	objCreateDispatched map[uint64]struct{}
 	// landedMu/landed is the recently-landed table (landedAt).
 	landedMu         sync.Mutex
 	landed           map[string]landedInfo
@@ -771,10 +774,11 @@ func New(opts Options) (*Writeback, error) {
 		preload = writebuffer.MaxPreloadSize
 	}
 	w := &Writeback{opts: opts, root: root, preload: preload, interactive: opts.SyncMode == "interactive",
-		perfShim:     &fusePerfCounters{},
-		liveByPath:   make(map[string]map[*bufferingHandle]struct{}),
-		liveByObj:    make(map[uint64]map[*bufferingHandle]struct{}),
-		objLandedSeq: make(map[uint64]uint64)}
+		perfShim:            &fusePerfCounters{},
+		liveByPath:          make(map[string]map[*bufferingHandle]struct{}),
+		liveByObj:           make(map[uint64]map[*bufferingHandle]struct{}),
+		objLandedSeq:        make(map[uint64]uint64),
+		objCreateDispatched: make(map[uint64]struct{})}
 	w.extentGlobs = extentGlobs
 	w.extentMatchCutoff = opts.ExtentThreshold
 	w.perfShim.enabled.Store(true)
@@ -8129,6 +8133,7 @@ func (w *Writeback) retireLocked(h *bufferingHandle) {
 				delete(w.liveByObj, h.objGen)
 				w.objLandedMu.Lock()
 				delete(w.objLandedSeq, h.objGen)
+				delete(w.objCreateDispatched, h.objGen)
 				w.objLandedMu.Unlock()
 			}
 		}
@@ -9561,8 +9566,8 @@ func (w *Writeback) hasPendingLocalState(path string) bool {
 // openUnlinkNeverPublished proves that an open path is still an unflushed local
 // create and no upload could have published it. The facade calls it after
 // acquireLock has waited out in-flight work and before commit clears state.
-// It is deliberately conservative: any pending, staged, uploaded, or non-new
-// handle returns false, keeping the unlink pending.
+// It is deliberately conservative: any pending, staged, uploaded, dispatched,
+// or non-new handle returns false, keeping the unlink pending.
 func (w *Writeback) openUnlinkNeverPublished(p string) bool {
 	if w == nil || p == "" || w.everLanded(p) || w.hasPendingLocalState(p) {
 		return false
@@ -9585,11 +9590,12 @@ func (w *Writeback) openUnlinkNeverPublished(p string) bool {
 	}
 	for _, h := range handles {
 		h.mu.Lock()
-		pure := h.path == p && h.isNew && !h.landed && !h.unlinked && !h.closed &&
+		objGen := h.objGen
+		pure := h.path == p && objGen != 0 && h.isNew && !h.landed && !h.unlinked && !h.closed &&
 			h.extent == nil && !h.stagedToCache && h.stagedHist == 0 && h.submitDone == nil &&
 			!h.conflictRejected
 		h.mu.Unlock()
-		if !pure {
+		if !pure || w.objCreateMayHaveDispatched(objGen) {
 			return false
 		}
 	}
@@ -9902,8 +9908,19 @@ func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.R
 	} else if openEpoch == 1 {
 		h.landedEpoch = 1
 	}
-	w.track(h)
+	w.regMu.Lock()
+	_, registered := w.liveByPath[op.Path][src]
+	if registered {
+		w.trackLocked(h)
+	}
+	w.regMu.Unlock()
 	unlock()
+	if !registered {
+		if h.pendingShadowGen != 0 && w.opts.Staging != nil {
+			w.opts.Staging.Shadow.Unpin(h.pendingShadowGen)
+		}
+		return fs.Result{}, false, nil
+	}
 
 	if trunc {
 		// Serialize with co-open sibling Write + propagation by object identity
@@ -10076,6 +10093,25 @@ func (w *Writeback) recordObjLandedSeq(objGen, seq uint64) {
 		w.objLandedSeq[objGen] = seq
 	}
 	w.objLandedMu.Unlock()
+}
+
+func (w *Writeback) recordObjCreateDispatched(objGen uint64) {
+	if w == nil || objGen == 0 {
+		return
+	}
+	w.objLandedMu.Lock()
+	w.objCreateDispatched[objGen] = struct{}{}
+	w.objLandedMu.Unlock()
+}
+
+func (w *Writeback) objCreateMayHaveDispatched(objGen uint64) bool {
+	if w == nil || objGen == 0 {
+		return false
+	}
+	w.objLandedMu.Lock()
+	_, ok := w.objCreateDispatched[objGen]
+	w.objLandedMu.Unlock()
+	return ok
 }
 
 func (w *Writeback) objLandedMutSeq(objGen uint64) uint64 {
@@ -11235,6 +11271,9 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 		if isNew && h.w.opts.Client.ViewBinding().LayerID == "" {
 			h.w.publishCreatedResource(commitPath, commitIno, id)
 		}
+	}
+	if isNew {
+		h.w.recordObjCreateDispatched(commitObjGen)
 	}
 	committedRev, err := h.w.commitReaderOptHook(ctx, commitPath, newReader, size, isNew && size == 0, baseRev, onSelfConflict, onCreate)
 	if isStatusEAGAIN(err) {

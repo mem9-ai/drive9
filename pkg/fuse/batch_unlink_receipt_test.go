@@ -302,6 +302,108 @@ func TestDeferredUnlinkUnpublishedLocalCreateSettles(t *testing.T) {
 	}
 }
 
+func TestSyncCreateLostPutResponseStaysPending(t *testing.T) {
+	for _, policy := range []string{"write-sync", "close-sync"} {
+		t.Run(policy, func(t *testing.T) {
+			const path = "/file"
+			b := testbackend.NewBackend()
+			var puts, deletes atomic.Int32
+			var armCommit502, armHead404 atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v1/status":
+					_, _ = w.Write([]byte(`{"status":"active","inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true}}`))
+					return
+				case r.Method == http.MethodPut && r.URL.Path == "/v1/fs"+path:
+					puts.Add(1)
+					if r.Header.Get("X-Dat9-Expected-Revision") != "0" {
+						t.Errorf("PUT is missing its create-only precondition: %q", r.Header.Get("X-Dat9-Expected-Revision"))
+					}
+					if armCommit502.CompareAndSwap(true, false) {
+						rec := httptest.NewRecorder()
+						b.ServeHTTP(rec, r)
+						if rec.Code != http.StatusOK {
+							t.Errorf("backend create failed: %d %s", rec.Code, rec.Body.String())
+						}
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+				case r.Method == http.MethodHead && r.URL.Path == "/v1/fs"+path && armHead404.CompareAndSwap(true, false):
+					w.WriteHeader(http.StatusNotFound)
+					return
+				case r.Method == http.MethodDelete:
+					deletes.Add(1)
+				}
+				b.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+			cfg := MountConfig{
+				Server: server.URL, MountPoint: t.TempDir(), CacheDir: t.TempDir(),
+				Extensions:  []string{"core", "writeback", "specials", "cache"},
+				WritePolicy: policy, SyncMode: "strict", WritebackLazyStaging: true,
+				WriteBackBatchWindow: 120 * time.Millisecond, WriteBackBatchMaxFiles: 32,
+				WriteBackBatchMaxBytes: 1 << 20, UploadConcurrency: 1, WriteCacheFreeRatio: -1,
+			}
+			rt, err := buildViewRuntime(cfg, client.New(server.URL, ""), "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rt.stop(context.Background()) })
+			f := rt.fs
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			in := exclusiveCreateInput()
+			in.Flags = uint32(syscall.O_CREAT | syscall.O_RDWR | syscall.O_TRUNC)
+			var out gofuse.CreateOut
+			if st := f.Create(nil, in, "file", &out); st != gofuse.OK {
+				t.Fatalf("Create: %v", st)
+			}
+			armCommit502.Store(true)
+			hdr := gofuse.InHeader{NodeId: out.NodeId}
+			if policy == "write-sync" {
+				if _, st := f.Write(nil, &gofuse.WriteIn{InHeader: hdr, Fh: out.Fh}, []byte("original")); st != gofuse.EAGAIN {
+					t.Fatalf("write-sync Write = %v, want EAGAIN", st)
+				}
+			} else {
+				if _, st := f.Write(nil, &gofuse.WriteIn{InHeader: hdr, Fh: out.Fh}, []byte("original")); st != gofuse.OK {
+					t.Fatalf("close-sync Write = %v", st)
+				}
+				if st := f.Fsync(nil, &gofuse.FsyncIn{InHeader: hdr, Fh: out.Fh}); st != gofuse.EAGAIN {
+					t.Fatalf("close-sync Fsync = %v, want EAGAIN", st)
+				}
+			}
+			if puts.Load() != 1 {
+				t.Fatalf("create-only PUT count = %d, want 1", puts.Load())
+			}
+			remote, ok := b.Node(path)
+			if !ok || string(remote.Data) != "original" {
+				t.Fatalf("remote create did not commit: ok=%v data=%q", ok, remote.Data)
+			}
+			remoteID := b.ObjectID(path)
+			if st := f.Unlink(nil, rootHeader(), "file"); st != gofuse.OK {
+				t.Fatalf("Unlink: %v", st)
+			}
+			armHead404.Store(true)
+			releaseUnlinkFixture(f, out)
+			for i := 0; i < 2; i++ {
+				if drain := f.Drain(ctx); drain.OK {
+					t.Fatalf("Drain %d succeeded after committed 502: %+v", i+1, drain)
+				}
+			}
+			if !f.isDeferredUnlink(path) {
+				t.Fatal("pending deferred unlink disappeared")
+			}
+			if deletes.Load() != 0 {
+				t.Fatalf("DELETE count = %d, want 0", deletes.Load())
+			}
+			if node, ok := b.Node(path); !ok || string(node.Data) != "original" || b.ObjectID(path) != remoteID {
+				t.Fatalf("remote original changed: node=%+v id=%q want=%q", node, b.ObjectID(path), remoteID)
+			}
+		})
+	}
+}
+
 func TestBatchReceiptCannotBindReplacementInode(t *testing.T) {
 	table := NewInodeToPath()
 	const path = "/same"
