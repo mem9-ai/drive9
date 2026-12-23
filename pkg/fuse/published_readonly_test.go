@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -833,5 +834,97 @@ func TestDeferredUnlinkCannotAdoptLegacyCreateReplacement(t *testing.T) {
 	releaseUnlinkFixture(f, fd)
 	if err := f.drainDeferredUnlinks(t.Context()); err == nil || !f.isDeferredUnlink("/same") || deletes.Load() != 0 {
 		t.Fatalf("legacy drain err=%v pending=%v deletes=%d", err, f.isDeferredUnlink("/same"), deletes.Load())
+	}
+}
+
+func TestDeferredMainUnlinkClearsChmodFailureOnSettlement(t *testing.T) {
+	const path = "/file"
+	for _, tc := range []struct {
+		name        string
+		replace     bool
+		deleteError bool
+	}{
+		{name: "original_deleted"},
+		{name: "replacement_preserved", replace: true},
+		{name: "unconfirmed_conflict", replace: true, deleteError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := testbackend.NewBackend()
+			b.Seed(path, []byte("original"))
+			original := b.ObjectID(path)
+			var deletes atomic.Int32
+			rt, _ := newDefaultWritebackChmodRuntime(t, b, func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != "/v1/fs"+path {
+					return false
+				}
+				if r.Method == http.MethodPost && r.URL.Query().Has("chmod") {
+					http.Error(w, "test chmod conflict", http.StatusConflict)
+					return true
+				}
+				if r.Method == http.MethodDelete {
+					deletes.Add(1)
+					if r.URL.Query().Get("kind") != "file-if-match" || r.Header.Get("X-Dat9-Expected-Resource") != original {
+						t.Error("deferred DELETE must name the original resource")
+					}
+					if tc.deleteError {
+						http.Error(w, "unconfirmed delete conflict", http.StatusConflict)
+						return true
+					}
+				}
+				return false
+			})
+			f := rt.fs
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			var fd gofuse.CreateOut
+			fd.NodeId = lookupFacade(t, f, "file")
+			hdr := gofuse.InHeader{NodeId: fd.NodeId}
+			if st := f.Open(nil, &gofuse.OpenIn{InHeader: hdr}, &fd.OpenOut); st != gofuse.OK {
+				t.Fatalf("Open = %v", st)
+			}
+			var attr gofuse.AttrOut
+			if st := f.SetAttr(nil, &gofuse.SetAttrIn{SetAttrInCommon: gofuse.SetAttrInCommon{
+				InHeader: hdr, Valid: gofuse.FATTR_MODE, Mode: 0o755,
+			}}, &attr); st != gofuse.OK {
+				t.Fatalf("SetAttr = %v", st)
+			}
+			if err := rt.writeback.Drain(ctx); err == nil || !strings.Contains(err.Error(), "test chmod conflict") {
+				t.Fatalf("missing original chmod failure: %v", err)
+			}
+			if st := f.Unlink(nil, rootHeader(), "file"); st != gofuse.OK || !f.isDeferredUnlink(path) {
+				t.Fatalf("Unlink = %v, deferred = %t", st, f.isDeferredUnlink(path))
+			}
+			if tc.replace {
+				b.Remove(path)
+				b.Seed(path, []byte("replacement"))
+			}
+			releaseUnlinkFixture(f, fd)
+			if got := deletes.Load(); got != 1 {
+				t.Fatalf("conditional DELETE count = %d, want 1", got)
+			}
+			if got := f.isDeferredUnlink(path); got != tc.deleteError {
+				t.Fatalf("deferred = %t, want %t", got, tc.deleteError)
+			}
+			for range 2 {
+				resp := f.Drain(ctx)
+				if resp.OK == tc.deleteError {
+					t.Fatalf("Drain OK = %t, want %t, error = %q", resp.OK, !tc.deleteError, resp.Error)
+				}
+				if tc.deleteError && !strings.Contains(resp.Error, "test chmod conflict") {
+					t.Fatalf("unconfirmed DELETE cleared the original chmod error: %q", resp.Error)
+				}
+			}
+			if tc.replace {
+				if node, ok := b.Node(path); !ok || string(node.Data) != "replacement" || node.Mode != 0o644 {
+					t.Fatalf("replacement changed: %+v", node)
+				}
+				if !tc.deleteError && lookupFacade(t, f, "file") == fd.NodeId {
+					t.Fatal("lookup reused detached inode")
+				}
+			} else if _, ok := b.Node(path); ok {
+				t.Fatal("original file still exists")
+			}
+		})
 	}
 }

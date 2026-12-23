@@ -3626,11 +3626,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			rb.Rollback()
 			w.submitOrphanedCacheForRollback(op.Path, under)
 		}
-		if w.asyncNS != nil {
-			if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, op.Path, under); err != nil {
-				rollback()
-				return fs.Result{}, mapErr(err)
-			}
+		chmodFailSeq, err := w.asyncNS.waitUnlinkNamespace(ctx, op.Path, under)
+		if err != nil {
+			rollback()
+			return fs.Result{}, mapErr(err)
 		}
 		if !invalidPath && (op.DeferredUnlinkID == nil || *op.DeferredUnlinkID == "") {
 			_, statErr = w.opts.Client.StatCtx(ctx, w.remotePath(op.Path))
@@ -3712,6 +3711,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		res, err := next(ctx, op)
 		if err != nil {
 			rollback()
+			if op.DeferredUnlinkID != nil && errors.Is(err, client.ErrResourceMismatch) {
+				w.asyncNS.ClearChmodFailureIfSeq(op.Path, chmodFailSeq)
+			}
 			return res, err
 		}
 		rb.Commit()
