@@ -667,3 +667,171 @@ func TestPublishedStartupAdmissionBeforeLedger(t *testing.T) {
 		})
 	}
 }
+
+func TestDeferredUnlinkResourceFence(t *testing.T) {
+	for _, mode := range []string{"rollback", "ordinary EIO", "same object", "before close", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			const path = "/same"
+			b := testbackend.NewBackend()
+			var attempts atomic.Int32
+			gate := fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+				if op.Kind == fs.OpUnlink && attempts.Add(1) == 1 && mode == "ordinary EIO" {
+					return fs.Result{}, syscall.EIO
+				}
+				return next(ctx, op)
+			})
+			srv := httptest.NewServer(b)
+			defer srv.Close()
+			terminal, err := core.New(client.New(srv.URL, ""), core.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := New(Options{Extensions: []fs.Handler{gate, terminal}, Uid: 1000, Gid: 1000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			terminal.Attach(f.Ctx.DirCache.(core.NamespaceCache))
+			f.attachWriteState(newMountWriteState(false))
+			var status atomic.Value
+			status.Store("active")
+			cl := newWriteStateStatusServer(t, &status)
+			f.writeState.refresh(t.Context(), cl)
+			fd := createUnlinkFixture(t, f, "same")
+			original := b.ObjectID(path)
+			f.mu.Lock()
+			pending := f.deferredUnlinks[path]
+			f.mu.Unlock()
+			if original == "" || !f.isDeferredUnlink(path) {
+				t.Fatal("no deferred remote file")
+			}
+			if mode != "before close" {
+				if mode != "ordinary EIO" {
+					status.Store("publishing")
+					f.writeState.refresh(t.Context(), cl)
+				}
+				releaseUnlinkFixture(f, fd)
+				if !f.isDeferredUnlink(path) || b.ObjectID(path) != original {
+					t.Fatal("lost pending delete")
+				}
+			}
+			status.Store("active")
+			peer := client.New(srv.URL, "")
+			if mode != "same object" {
+				if err := peer.Delete(path); err != nil {
+					t.Fatal(err)
+				}
+				if mode != "missing" {
+					if err := peer.Write(path, []byte("peer")); err != nil {
+						t.Fatal(err)
+					}
+					if b.ObjectID(path) == original {
+						t.Fatal("expected replacement")
+					}
+				}
+			}
+			if mode == "before close" {
+				releaseUnlinkFixture(f, fd)
+			} else {
+				f.writeState.refresh(t.Context(), cl)
+			}
+			if mode == "ordinary EIO" {
+				f.retryDeferredUnlinksAfterReadOnly()
+				if attempts.Load() != 1 || !f.isDeferredUnlink(path) {
+					t.Error("active refresh retried ordinary EIO")
+				}
+				if err := f.drainDeferredUnlinks(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			waitFor(t, 3*time.Second, func() bool { return !f.isDeferredUnlink(path) })
+			// Join any callback that just removed the tombstone, including cache invalidation.
+			if err := f.runDeferredUnlink(pending, true); err != nil {
+				t.Fatal(err)
+			}
+			n, ok := b.Node(path)
+			if mode == "same object" || mode == "missing" {
+				if ok {
+					t.Fatal("old file remains")
+				}
+				return
+			}
+			if !ok || string(n.Data) != "peer" {
+				t.Fatal("deleted the replacement")
+			}
+			var out gofuse.EntryOut
+			if st := f.Lookup(nil, rootHeader(), "same", &out); st != gofuse.OK || out.NodeId == fd.NodeId {
+				t.Fatalf("stale replacement lookup %v inode=%d", st, out.NodeId)
+			}
+		})
+	}
+}
+
+func TestDeferredUnlinkUncertainNeverFallsBack(t *testing.T) {
+	for _, status := range []int{400, 404, 409, 503} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			b := testbackend.NewBackend()
+			var deletes atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					deletes.Add(1)
+					if r.URL.RawQuery != "kind=file-if-match" || r.Header.Get("X-Dat9-Expected-Resource") != b.ObjectID("/same") {
+						t.Error("unfenced delete")
+					}
+					http.Error(w, "unknown", status)
+					return
+				}
+				b.ServeHTTP(w, r)
+			}))
+			defer s.Close()
+			terminal, err := core.New(client.New(s.URL, ""), core.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := New(Options{Extensions: []fs.Handler{terminal}, DefaultPermissions: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.attachWriteState(newMountWriteState(false))
+			fd := createUnlinkFixture(t, f, "same")
+			releaseUnlinkFixture(f, fd)
+			f.retryDeferredUnlinksAfterReadOnly()
+			if deletes.Load() != 1 || !f.isDeferredUnlink("/same") {
+				t.Fatalf("unsettled status %d: deletes=%d pending=%v", status, deletes.Load(), f.isDeferredUnlink("/same"))
+			}
+			if err := f.flushDeferredUnlink("/same"); err == nil || deletes.Load() != 2 || !f.isDeferredUnlink("/same") {
+				t.Fatalf("unsafe flush err=%v deletes=%d", err, deletes.Load())
+			}
+		})
+	}
+}
+
+func TestDeferredUnlinkCannotAdoptLegacyCreateReplacement(t *testing.T) {
+	b := testbackend.NewBackend()
+	var deletes atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("create") {
+			// Old server omits revision and identity. A peer wins before the fallback stat.
+			b.Seed("/same", []byte("peer"))
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		if r.Method == http.MethodDelete {
+			deletes.Add(1)
+		}
+		b.ServeHTTP(w, r)
+	}))
+	defer s.Close()
+	terminal, err := core.New(client.New(s.URL, ""), core.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := New(Options{Extensions: []fs.Handler{terminal}, DefaultPermissions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd := createUnlinkFixture(t, f, "same")
+	releaseUnlinkFixture(f, fd)
+	if err := f.drainDeferredUnlinks(t.Context()); err == nil || !f.isDeferredUnlink("/same") || deletes.Load() != 0 {
+		t.Fatalf("legacy drain err=%v pending=%v deletes=%d", err, f.isDeferredUnlink("/same"), deletes.Load())
+	}
+}

@@ -612,6 +612,34 @@ and the error cause through `pkg/extensions/core/errors.go:35` and
   published discard refused tombstones and invalidate the parent listing,
   session misses and kernel entry so the remote name is visible again
   (`fuse.go:699–806`). Cover exclusive mode.
+  - B1 protects deferred Main deletes from peer replacement. Capture the
+    original ResourceID before detaching the name, including the identity
+    echoed by create. Never recover it from a later HEAD. Last close, explicit
+    drain, namespace flush and rollback use the same serialized conditional
+    delete. Only publication refusals qualify for automatic retry on active.
+  - Send DELETE with only `kind=file-if-match` and the required
+    `X-Dat9-Expected-Resource`. Settle on 200 or 404 `PATH_NOT_FOUND`.
+    On 409 `RESOURCE_MISMATCH`, retire only the old intent and invalidate
+    the parent and kernel entry. Keep other failures pending, including a
+    missing identity, old-server 400, unproven 404/409 and lost responses.
+    Never fall back to path-only DELETE. Keep ordinary unlink, local-only
+    cleanup, Working Layer and permanent publication behavior unchanged.
+  - Plan (60–100 CLI production lines, Medium across both repos): first
+    reproduce rollback and active EIO with a peer replacement, then wire
+    identity through SDK, Core and extensions, then filter retries and
+    invalidate stale negatives. Check same-object cleanup, new occupant
+    visibility, stale retries, unsupported servers and concurrent drains.
+    B1 distinguishes different resources only. Re-linking the same inode
+    under the original name would require a separate dentry identity (B2).
+  - The implementation totals 103 CLI production lines. The extra checks
+    discard identity from a late legacy stat and return EAGAIN if an open
+    extent would otherwise require a path-only sentinel rename. Retry that
+    same-name operation after last close. Roll out FS support first.
+  - Singapore Linux tests on the candidate used the FUSE facade, Core and
+    loopback HTTP. Both peer replacements survived. An ordinary EIO needed
+    explicit drain, while a publication refusal resumed on active. The SDK
+    replayed the paired server handler responses. This does not establish
+    a live kernel mount against the paired server.
 - **Background commits.** The current `tenantPublishedReadOnly` collapses
   query failure and temporary states. `CommitQueue.commitOne` and
   `WriteBackUploader.uploadOne` schedule retries, and `WaitIdle` or path

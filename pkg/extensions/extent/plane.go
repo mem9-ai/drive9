@@ -498,6 +498,11 @@ func (h *Handler) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, e
 			}
 			return res, err
 		}
+		if op.DeferredUnlinkID != nil {
+			// KeepDeletedOpen renames by path. Wait for last close so Core can compare identity.
+			unlock()
+			return fs.Result{}, syscall.EAGAIN
+		}
 		if h.waitNamespace != nil {
 			if err := h.waitNamespace(ctx, op.Path); err != nil {
 				unlock()

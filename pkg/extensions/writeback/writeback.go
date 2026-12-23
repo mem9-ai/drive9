@@ -3312,7 +3312,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		w.track(h)
 		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: mode}, Handle: h}, nil
 	case fs.OpUnlink, fs.OpRmdir:
-		if w.exclusiveAsyncNS() {
+		// The asynchronous queue only carries paths. Keep conditional deletes synchronous.
+		if w.exclusiveAsyncNS() && op.DeferredUnlinkID == nil {
 			if op.Kind == fs.OpUnlink {
 				if res, err, handled := w.handleExclusiveAsyncUnlink(ctx, op); handled {
 					return res, err
@@ -3631,7 +3632,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				return fs.Result{}, mapErr(err)
 			}
 		}
-		if !invalidPath {
+		if !invalidPath && (op.DeferredUnlinkID == nil || *op.DeferredUnlinkID == "") {
 			_, statErr = w.opts.Client.StatCtx(ctx, w.remotePath(op.Path))
 			if statErr != nil && !client.IsNotFound(statErr) {
 				rollback()

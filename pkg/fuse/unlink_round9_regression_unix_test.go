@@ -664,7 +664,7 @@ func TestHardlinkSurvivorReversibleTransferAndConcurrentUnlink(t *testing.T) {
 		for iter := 0; iter < 15; iter++ {
 			b := testbackend.NewBackend()
 			b.Seed("/a", []byte("seed"))
-			b.Seed("/b", []byte("seed"))
+			b.SeedHardlink("/a", "/b")
 			srv := httptest.NewServer(b)
 
 			cl := client.New(srv.URL, "")
@@ -684,7 +684,7 @@ func TestHardlinkSurvivorReversibleTransferAndConcurrentUnlink(t *testing.T) {
 			require.NoError(t, err)
 
 			ino := lookupFacade(t, f, "a")
-			require.True(t, f.inodes.AddAlias(ino, "/b", "", 2, false, 4, time.Now()))
+			require.Equal(t, ino, lookupFacade(t, f, "b"))
 			hdr := gofuse.InHeader{NodeId: ino}
 			var oa, ob gofuse.OpenOut
 			require.Equal(t, gofuse.OK, f.Open(nil, &gofuse.OpenIn{InHeader: hdr, Flags: syscall.O_RDWR}, &oa))

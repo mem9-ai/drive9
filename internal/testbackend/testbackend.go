@@ -1054,6 +1054,23 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		n := b.files[p]
+		if q.Get("kind") == "file-if-match" {
+			id := r.Header.Get("X-Dat9-Expected-Resource")
+			switch {
+			case id == "" || q.Has("recursive"):
+				b.mu.Unlock()
+				b.writeErr(w, 400, "invalid conditional delete")
+				return
+			case n == nil:
+				b.mu.Unlock()
+				b.writeErrCode(w, 404, "missing", "PATH_NOT_FOUND")
+				return
+			case n.IsDir || id != n.ResourceID:
+				b.mu.Unlock()
+				b.writeErrCode(w, 409, "replaced", "RESOURCE_MISMATCH")
+				return
+			}
+		}
 		if n == nil {
 			b.mu.Unlock()
 			b.writeErr(w, http.StatusNotFound, "not found")
@@ -1082,9 +1099,11 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		rev := b.nextRev
 		b.nextRev++
-		b.files[p] = &Node{Mode: 0o644, Rev: rev, Mtime: rev}
+		b.nextObject++
+		id := "res-" + strconv.FormatInt(b.nextObject, 10)
+		b.files[p] = &Node{Mode: 0o644, Rev: rev, Mtime: rev, ResourceID: id}
 		b.mu.Unlock()
-		b.writeJSON(w, map[string]any{"revision": rev})
+		b.writeJSON(w, map[string]any{"revision": rev, "resource_id": id})
 
 	case q.Has("mkdir"):
 		mode := uint32(0o755)

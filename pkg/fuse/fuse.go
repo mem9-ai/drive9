@@ -717,10 +717,12 @@ func (f *FS) stampOwner(ino uint64, caller fs.Caller) {
 }
 
 type deferredUnlink struct {
-	once   sync.Once
-	lockCh chan struct{}
-	path   string
-	ino    uint64
+	resourceID    string
+	retryOnActive bool // guarded by the entry lock
+	once          sync.Once
+	lockCh        chan struct{}
+	path          string
+	ino           uint64
 }
 
 func (d *deferredUnlink) sem() chan struct{} {
@@ -807,7 +809,14 @@ func (f *FS) retryDeferredUnlinksAfterReadOnly() {
 	}
 	f.mu.Unlock()
 	for _, entry := range pending {
-		if err := f.runDeferredUnlink(entry, true); err != nil {
+		entry.lock()
+		if !entry.retryOnActive {
+			entry.unlock()
+			continue
+		}
+		err := f.runDeferredUnlinkLocked(context.Background(), entry, true)
+		entry.unlock()
+		if err != nil {
 			if fs.StatusOf(err) == gofuse.Status(syscall.EROFS) {
 				continue
 			}
@@ -825,19 +834,20 @@ func (f *FS) clearDeferredUnlinksAfterPublish() {
 	}
 	f.mu.Unlock()
 	for _, entry := range pending {
-		path := entry.path
-		parent, name := parentDirOf(path), pathpkg.Base(path)
-		if f.Ctx.DirCache != nil {
-			// Remove only retires the name; a CompleteMiss/SessionMiss marker
-			// on the parent would still answer ENOENT and hide the
-			// authoritative server object that publication restored.
-			f.Ctx.DirCache.Invalidate(parent)
-		}
-		if parentIno, ok := f.inodes.GetInode(parent); ok {
-			f.InvalidateEntry(parentIno, name)
-		}
-		f.epoch.NextEpoch(path)
+		f.revealDeferredName(entry.path)
 	}
+}
+
+func (f *FS) revealDeferredName(path string) {
+	// A cached negative or complete parent listing can hide the current occupant.
+	parent, name := parentDirOf(path), pathpkg.Base(path)
+	if f.Ctx.DirCache != nil {
+		f.Ctx.DirCache.Invalidate(parent)
+	}
+	if parentIno, ok := f.inodes.GetInode(parent); ok {
+		f.InvalidateEntry(parentIno, name)
+	}
+	f.epoch.NextEpoch(path)
 }
 
 // runDeferredUnlink serializes cleanup without holding the filesystem mutex
@@ -866,24 +876,38 @@ func (f *FS) runDeferredUnlinkLocked(parentCtx context.Context, pending *deferre
 	if !current || (requireClosed && f.openIdx.HasOpenInode(pending.ino)) {
 		return nil
 	}
-	if f.publishedWritesBlocked() {
+	pending.retryOnActive = f.publishedWritesBlocked()
+	if pending.retryOnActive {
 		return syscall.EROFS
 	}
 	path := pending.path
+	replaced := false
 	// A name rebound to a newer inode is not the old object's to delete.
 	if cur, ok := f.inodes.GetInode(path); !ok || cur == pending.ino {
 		ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 		defer cancel()
-		if _, err := f.dispatchErr(ctx, &fs.Op{Kind: fs.OpUnlink, Path: path}); err != nil && fs.StatusOf(err) != gofuse.ENOENT {
+		op := &fs.Op{Kind: fs.OpUnlink, Path: path}
+		if f.layerFence == nil && f.statusClient.ViewBinding().LayerID == "" {
+			op.DeferredUnlinkID = &pending.resourceID
+		}
+		_, err := f.dispatchErr(ctx, op)
+		replaced = errors.Is(err, client.ErrResourceMismatch)
+		if err != nil && !replaced && fs.StatusOf(err) != gofuse.ENOENT {
+			pending.retryOnActive = isFSReadOnlyError(err) || errors.Is(err, syscall.EROFS)
 			return err
 		}
-		f.markNameNegative(path)
+		if !replaced {
+			f.markNameNegative(path)
+		}
 	}
 	f.mu.Lock()
 	if f.deferredUnlinks[path] == pending {
 		delete(f.deferredUnlinks, path)
 	}
 	f.mu.Unlock()
+	if replaced {
+		f.revealDeferredName(path)
+	}
 	return nil
 }
 
@@ -2743,6 +2767,10 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 		// the last close — deferring the delete keeps fd reads working in a
 		// sync core with no local data plane.
 		ino, iok := f.inodes.GetInode(child)
+		pending := &deferredUnlink{path: child, ino: ino}
+		if entry, ok := f.inodes.GetEntry(ino); iok && ok {
+			pending.resourceID = entry.ResourceID
+		}
 		if !iok || survivor == child {
 			survivor = ""
 		} else if survivor != "" {
@@ -2857,7 +2885,6 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 		} else if !linearizeNoWAL() {
 			return gofuse.EIO
 		}
-		pending := &deferredUnlink{path: child, ino: ino}
 		pending.lock()
 		if survivor != "" {
 			f.openIdx.RetargetPath(child, survivor)

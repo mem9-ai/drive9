@@ -1618,6 +1618,39 @@ func (c *Client) DeleteFileConditionalCtx(ctx context.Context, path string, expe
 	return nil
 }
 
+// DeleteFileIfMatchCtx removes only the named Main resource. A proven miss
+// is already settled. Older servers reject this kind instead of ignoring the ID.
+func (c *Client) DeleteFileIfMatchCtx(ctx context.Context, path, id string) error {
+	if c.view.LayerID != "" || c.publishedFSID != "" || id == "" || strings.TrimSpace(id) != id || strings.Contains(id, ",") {
+		return fmt.Errorf("conditional delete requires a Main resource ID")
+	}
+	req, err := c.newFSRequest(ctx, http.MethodDelete, path, "?kind=file-if-match", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Dat9-Expected-Resource", id)
+	resp, err := c.doNoRedirect(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDeleteSuccessBodyBytes))
+		return nil
+	}
+	err = readError(resp)
+	var se *StatusError
+	if errors.As(err, &se) {
+		switch {
+		case se.StatusCode == http.StatusNotFound && se.Code == "PATH_NOT_FOUND":
+			return nil
+		case se.StatusCode == http.StatusConflict && se.Code == "RESOURCE_MISMATCH":
+			return ErrResourceMismatch
+		}
+	}
+	return err
+}
+
 // DeleteDirCtx removes an empty directory with a server-side type hint.
 func (c *Client) DeleteDirCtx(ctx context.Context, path string) error {
 	return c.deleteCtx(ctx, path, false, "dir")

@@ -364,6 +364,20 @@ func (c *Core) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, erro
 			c.moveMu.Unlock()
 			return fs.Result{}, serr
 		}
+		if op.DeferredUnlinkID != nil {
+			commitCtx, cancel := c.namespaceMutationCommitContext(ctx)
+			err := c.cl.DeleteFileIfMatchCtx(commitCtx, c.remotePath(op.Path), *op.DeferredUnlinkID)
+			cancel()
+			if err != nil {
+				rollback()
+			}
+			c.moveMu.Unlock()
+			// Unstructured 404s must not become ENOENT and retire the intent.
+			if client.IsNotFound(err) {
+				return fs.Result{}, &fs.StatusError{Status: gofuse.EIO, Err: err}
+			}
+			return fs.Result{}, c.mapErr(err)
+		}
 		delErr := c.deleteRemote(ctx, op.Path, false)
 		if delErr != nil && !client.IsNotFound(delErr) {
 			// The name survives: the descriptors must keep writing to it.
@@ -1444,7 +1458,7 @@ func (c *Core) resizeExtentFile(ctx context.Context, rp string, st *client.StatR
 // request mode (v1 Create answered from the inode it had just built).
 func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*client.StatResult, error) {
 	commitCtx, cancel := c.namespaceMutationCommitContext(ctx)
-	rev, err := c.cl.CreateFileCtx(commitCtx, rp)
+	rev, id, err := c.cl.CreateFileCreatedCtx(commitCtx, rp)
 	cancel()
 	if err != nil {
 		if !errors.Is(err, client.ErrConflict) {
@@ -1476,7 +1490,7 @@ func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*cli
 		for range 12 {
 			if _, serr := c.remoteStatDetached(rp); serr != nil && client.IsNotFound(serr) {
 				retryCtx, rcancel := c.namespaceMutationCommitContext(ctx)
-				rev, err = c.cl.CreateFileCtx(retryCtx, rp)
+				rev, id, err = c.cl.CreateFileCreatedCtx(retryCtx, rp)
 				rcancel()
 				if err == nil {
 					break
@@ -1506,7 +1520,7 @@ func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*cli
 	}
 	if rev > 0 {
 		return &client.StatResult{
-			Size: 0, Revision: rev, Mtime: time.Now().Truncate(time.Second),
+			Size: 0, Revision: rev, ResourceID: id, Mtime: time.Now().Truncate(time.Second),
 			Mode: mode, HasMode: true, Nlink: 1,
 		}, nil
 	}
@@ -1515,6 +1529,11 @@ func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*cli
 	st, serr := c.cl.StatCtx(ctx, rp)
 	if serr != nil {
 		return nil, c.mapErr(serr)
+	}
+	// A later stat may already describe a replacement. Only the create
+	// response proves which Main resource this handle created.
+	if c.cl.ViewBinding().LayerID == "" {
+		st.ResourceID = id
 	}
 	return st, nil
 }

@@ -285,3 +285,26 @@ func TestExtentEngineHandleSyncWaitsForNamespaceChmod(t *testing.T) {
 		t.Fatalf("engineHandle.Sync error = %v, want %v", err, wantErr)
 	}
 }
+
+func TestDeferredUnlinkWaitsForExtentCloseBeforeConditionalDelete(t *testing.T) {
+	h := New(Options{})
+	const path = "/file"
+	id := "original"
+	h.handles[path] = []*engineHandle{{}}
+	op := &fs.Op{Kind: fs.OpUnlink, Path: path, DeferredUnlinkID: &id}
+	calls := 0
+	next := func(_ context.Context, got *fs.Op) (fs.Result, error) {
+		calls++
+		if got.DeferredUnlinkID == nil || *got.DeferredUnlinkID != "original" {
+			t.Fatal("lost deferred identity")
+		}
+		return fs.Result{}, nil
+	}
+	if _, err := h.Do(t.Context(), op, next); !errors.Is(err, syscall.EAGAIN) || calls != 0 {
+		t.Fatalf("open: err=%v calls=%d", err, calls)
+	}
+	delete(h.handles, path)
+	if _, err := h.Do(t.Context(), op, next); err != nil || calls != 1 {
+		t.Fatalf("closed: err=%v calls=%d", err, calls)
+	}
+}
