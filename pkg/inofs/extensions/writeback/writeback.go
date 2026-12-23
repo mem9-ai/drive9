@@ -115,10 +115,14 @@ type inodeBuf struct {
 	budgetCharged  int64
 	dirtyAccounted int64
 	lastDirtyAt    time.Time
-	lastWriteAt    time.Time
-	bypassDebounce bool
-	lastModTime    time.Time
-	hasLastModTime bool
+	lastWriteAt        time.Time
+	bypassDebounce     bool
+	lastModTime        time.Time
+	hasLastModTime     bool
+	streamReady        bool
+	streamingActive    bool
+	streamBackoffUntil time.Time
+	streamFailCount    int
 }
 
 func (b *inodeBuf) hasDirtyData() bool {
@@ -217,12 +221,14 @@ type WritebackFS struct {
 	realToTemp      map[uint64]uint64
 	openCounts      map[uint64]int
 
-	totalDirty     atomic.Int64
-	totalMemDirty  atomic.Int64
-	inFlightOps    atomic.Int64
-	completedOps   atomic.Int64
-	failedOps      atomic.Int64
-	batchesFlushed atomic.Int64
+	totalDirty       atomic.Int64
+	totalMemDirty    atomic.Int64
+	inFlightOps      atomic.Int64
+	completedOps     atomic.Int64
+	failedOps        atomic.Int64
+	batchesFlushed   atomic.Int64
+	streamingFlushes atomic.Int64
+	streamingBytes   atomic.Int64
 
 	bgMu                sync.Mutex
 	bgStarted           bool
@@ -231,8 +237,10 @@ type WritebackFS struct {
 	bgCtx               context.Context
 	bgCancel            context.CancelFunc
 	bgWake              chan struct{}
+	streamCh            chan struct{}
 	bgBatchSem          chan struct{}
 	bgUploadSem         chan struct{}
+	bgStreamSem         chan struct{}
 	bgWG                sync.WaitGroup
 }
 
@@ -240,6 +248,9 @@ var (
 	_ inofs.Filesystem   = (*WritebackFS)(nil)
 	_ inofs.FallocateFS  = (*WritebackFS)(nil)
 	_ inofs.QueueMetrics = (*WritebackFS)(nil)
+	_ inofs.LseekFS      = (*WritebackFS)(nil)
+	_ inofs.CopyRangeFS  = (*WritebackFS)(nil)
+	_ inofs.DirStreamFS  = (*WritebackFS)(nil)
 )
 
 // New constructs a WritebackFS wrapping inner. Call Start to run crash recovery,
@@ -272,8 +283,10 @@ func New(inner inofs.Filesystem, cfg Config) (*WritebackFS, error) {
 		bgCtx:           bgCtx,
 		bgCancel:        bgCancel,
 		bgWake:          make(chan struct{}, 1),
+		streamCh:        make(chan struct{}, 1),
 		bgBatchSem:      make(chan struct{}, 1),
 		bgUploadSem:     make(chan struct{}, cfg.UploadConcurrency),
+		bgStreamSem:     make(chan struct{}, cfg.streamConcurrency()),
 	}, nil
 }
 
@@ -320,7 +333,9 @@ func (w *WritebackFS) unregisterReclaimer() {
 }
 
 func (w *WritebackFS) startWorkers() {
-	if !w.cfg.asyncWorkers() {
+	needBG := w.cfg.asyncWorkers()
+	needStream := w.cfg.streamingEnabled()
+	if !needBG && !needStream {
 		return
 	}
 	w.bgMu.Lock()
@@ -329,10 +344,20 @@ func (w *WritebackFS) startWorkers() {
 		return
 	}
 	w.bgStarted = true
-	w.bgWG.Add(1)
+	if needBG {
+		w.bgWG.Add(1)
+	}
+	if needStream {
+		w.bgWG.Add(1)
+	}
 	w.bgMu.Unlock()
 
-	go w.bgLoop()
+	if needBG {
+		go w.bgLoop()
+	}
+	if needStream {
+		go w.streamLoop()
+	}
 }
 
 func (w *WritebackFS) wakeWorkers() {
@@ -385,6 +410,12 @@ func (w *WritebackFS) SpilledBytes() int64 {
 // StagedCount returns the number of durable .wal staging files currently on disk.
 func (w *WritebackFS) StagedCount() int {
 	return w.stage.Count()
+}
+
+// StreamingStats returns the number of proactive streaming chunk uploads
+// completed and the total bytes uploaded via streaming chunks.
+func (w *WritebackFS) StreamingStats() (flushes int64, bytes int64) {
+	return w.streamingFlushes.Load(), w.streamingBytes.Load()
 }
 
 // HasLocalStage reports whether a durable local staging file currently exists
@@ -670,9 +701,13 @@ func (w *WritebackFS) writeToSpill(ino uint64, off int64, data []byte) (int, err
 					cur.lastWriteAt = now
 					cur.lastModTime = now
 					cur.hasLastModTime = true
+					streamReady := w.maybeSignalStreamLocked(cur)
 					w.mu.Unlock()
 
 					sf.release()
+					if streamReady {
+						w.wakeStreaming()
+					}
 					if w.cfg.Policy == PolicyWriteBack {
 						w.wakeWorkers()
 					}
@@ -737,9 +772,13 @@ func (w *WritebackFS) writeToSpill(ino uint64, off int64, data []byte) (int, err
 		buf.lastModTime = now
 		buf.hasLastModTime = true
 		w.syncBufAccountingLocked(buf)
+		streamReady := w.maybeSignalStreamLocked(buf)
 		w.mu.Unlock()
 
 		sf.release()
+		if streamReady {
+			w.wakeStreaming()
+		}
 		if w.cfg.Policy == PolicyWriteBack {
 			w.wakeWorkers()
 		}
@@ -860,6 +899,7 @@ func (w *WritebackFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttr
 			buf.hasLastModTime = true
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
+			buf.streamReady = w.hasStreamableChunkLocked(buf)
 			w.syncBufAccountingLocked(buf)
 		}
 		if req.Mode != nil || req.UID != nil || req.GID != nil || req.Atime != nil || req.Mtime != nil || req.Ctime != nil || req.KillSUIDGID {
@@ -919,6 +959,7 @@ func (w *WritebackFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttr
 		buf.hasLastModTime = true
 		buf.lastDirtyAt = now
 		buf.lastWriteAt = now
+		buf.streamReady = w.hasStreamableChunkLocked(buf)
 		w.syncBufAccountingLocked(buf)
 		if w.cfg.Policy == PolicyWriteBack && req.ExpectedRevision == 0 {
 			if req.Mode != nil || req.UID != nil || req.GID != nil || req.Atime != nil || req.Mtime != nil || req.Ctime != nil || req.KillSUIDGID {
@@ -1060,10 +1101,12 @@ func (w *WritebackFS) Create(ctx context.Context, parent uint64, name string, mo
 			buf.truncateFloor = 0
 			buf.hasPendingSize = true
 			buf.pendingSize = 0
+			buf.truncGen++
 			buf.dirtyGen++
 			buf.intervalGen++
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
+			buf.streamReady = false
 			w.syncBufAccountingLocked(buf)
 		}
 		attr := tn.attr(buf.effectiveDirtySize(), buf.meta)
@@ -1117,10 +1160,12 @@ func (w *WritebackFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs
 			buf.truncateFloor = 0
 			buf.hasPendingSize = true
 			buf.pendingSize = 0
+			buf.truncGen++
 			buf.dirtyGen++
 			buf.intervalGen++
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
+			buf.streamReady = false
 			w.syncBufAccountingLocked(buf)
 		}
 		w.openCounts[resolved]++
@@ -1144,10 +1189,12 @@ func (w *WritebackFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs
 			buf.hasTruncate = true
 			buf.truncateFloor = 0
 			buf.hasPendingSize = false
+			buf.truncGen++
 			buf.dirtyGen++
 			buf.intervalGen++
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
+			buf.streamReady = false
 			w.syncBufAccountingLocked(buf)
 		}
 		w.mu.Unlock()
@@ -1206,6 +1253,7 @@ func (w *WritebackFS) Unlink(ctx context.Context, parent uint64, name string) er
 			buf.hasPendingSize = false
 			buf.meta = nil
 			buf.flushed = true
+			buf.streamReady = false
 			stageFile = buf.stageFile
 			buf.stageFile = ""
 			buf.stagedOnDisk = false
@@ -1474,8 +1522,13 @@ func (w *WritebackFS) WriteAt(ctx context.Context, ino uint64, off int64, data [
 		w.totalMemDirty.Add(reqBytes)
 	}
 	w.syncBufAccountingLocked(buf)
+	streamReady := w.maybeSignalStreamLocked(buf)
 	shouldSpillNow := w.spill != nil && w.cfg.SpillThresholdBytes > 0 && buf.intervals.MemBytes() > w.cfg.SpillThresholdBytes
 	w.mu.Unlock()
+
+	if streamReady {
+		w.wakeStreaming()
+	}
 
 	if shouldSpillNow {
 		if _, serr := w.spillInodeMem(resolved); serr != nil && !errors.Is(serr, inofs.ErrNoSpace) {
@@ -1627,6 +1680,7 @@ func (w *WritebackFS) Fallocate(ctx context.Context, ino uint64, off, length int
 			buf.intervalGen++
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
+			buf.streamReady = w.hasStreamableChunkLocked(buf)
 			w.syncBufAccountingLocked(buf)
 			w.mu.Unlock()
 			return nil

@@ -370,17 +370,17 @@ func (m *metaCache) getDir(dirIno uint64, now time.Time) ([]inofs.DirEntry, bool
 	return out, true
 }
 
-func (m *metaCache) putDir(dirIno uint64, entries []inofs.DirEntry, now time.Time) []uint64 {
+func (m *metaCache) warmDirEntries(dirIno uint64, entries []inofs.DirEntry, now time.Time) []uint64 {
+	if len(entries) == 0 {
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.warmDirEntriesLocked(dirIno, entries, now)
+}
 
+func (m *metaCache) warmDirEntriesLocked(dirIno uint64, entries []inofs.DirEntry, now time.Time) []uint64 {
 	var revAdvancedInos []uint64
-	ttl := m.cfg.EntryTTL
-	if m.cfg.NegativeTTL > 0 && m.cfg.NegativeTTL < ttl {
-		ttl = m.cfg.NegativeTTL
-	}
-
-	// Warm child attributes and positive dentries from listing.
 	for _, entry := range entries {
 		if entry.Name == "." || entry.Name == ".." {
 			continue
@@ -414,6 +414,19 @@ func (m *metaCache) putDir(dirIno uint64, entries []inofs.DirEntry, now time.Tim
 		delete(m.attrMap, ev.ino)
 		m.attrLRU.Remove(back)
 	}
+	return revAdvancedInos
+}
+
+func (m *metaCache) putDir(dirIno uint64, entries []inofs.DirEntry, now time.Time) []uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	ttl := m.cfg.EntryTTL
+	if m.cfg.NegativeTTL > 0 && m.cfg.NegativeTTL < ttl {
+		ttl = m.cfg.NegativeTTL
+	}
+
+	revAdvancedInos := m.warmDirEntriesLocked(dirIno, entries, now)
 
 	if !m.dirEnabled() || len(entries) > defaultMaxDirChildren {
 		return revAdvancedInos

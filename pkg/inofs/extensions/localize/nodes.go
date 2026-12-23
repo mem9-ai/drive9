@@ -552,5 +552,6 @@ func isInofsSentinel(err error) bool {
 		errors.Is(err, inofs.ErrNoAttr) ||
 		errors.Is(err, inofs.ErrDeadlock) ||
 		errors.Is(err, inofs.ErrCrossDev) ||
-		errors.Is(err, inofs.ErrBusy)
+		errors.Is(err, inofs.ErrBusy) ||
+		errors.Is(err, inofs.ErrNXIO)
 }

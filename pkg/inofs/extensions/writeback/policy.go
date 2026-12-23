@@ -49,6 +49,8 @@ const (
 	defaultWriteCacheFreeRatio     = 0.10
 	defaultSpillThresholdBytes     = 4 * 1024 * 1024
 	defaultRemoteCommitWaitTimeout = 5 * time.Second
+	defaultStreamingChunkBytes     = 4 * 1024 * 1024
+	defaultStreamingMaxBatchBytes  = 16 * 1024 * 1024
 )
 
 // Config configures WritebackFS durability, concurrency, batching, spill-to-disk,
@@ -70,6 +72,8 @@ type Config struct {
 	WriteCacheSizeMB        int64
 	WriteCacheFreeRatio     float64
 	SpillThresholdBytes     int64
+	StreamingChunkBytes     int64
+	StreamingMaxBatchBytes  int64
 	Budget                  *membudget.Budget
 	Perf                    any
 	Logger                  *zap.Logger
@@ -122,6 +126,15 @@ func (c Config) withDefaults() Config {
 			out.SpillThresholdBytes = max(int64(4096), maxBytes/4)
 		}
 	}
+	if out.StreamingChunkBytes == 0 {
+		out.StreamingChunkBytes = defaultStreamingChunkBytes
+	}
+	if out.StreamingMaxBatchBytes <= 0 {
+		out.StreamingMaxBatchBytes = defaultStreamingMaxBatchBytes
+	}
+	if out.StreamingChunkBytes > 0 && out.StreamingMaxBatchBytes < out.StreamingChunkBytes {
+		out.StreamingMaxBatchBytes = out.StreamingChunkBytes
+	}
 	if out.Logger == nil {
 		out.Logger = zap.NewNop()
 	}
@@ -134,6 +147,14 @@ func (c Config) deferCreates() bool {
 
 func (c Config) asyncWorkers() bool {
 	return c.Policy == PolicyWriteBack || c.deferCreates()
+}
+
+func (c Config) streamingEnabled() bool {
+	return c.StreamingChunkBytes > 0 && (c.Policy == PolicyWriteBack || c.Policy == PolicyCloseSync)
+}
+
+func (c Config) streamConcurrency() int {
+	return max(1, c.UploadConcurrency/2)
 }
 
 func (c Config) stageDir() string {

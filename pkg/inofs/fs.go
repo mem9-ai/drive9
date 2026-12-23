@@ -3,6 +3,8 @@ package inofs
 import (
 	"context"
 	"os"
+	"strconv"
+	"strings"
 )
 
 /* Core Filesystem and File Interfaces */
@@ -97,6 +99,42 @@ type QueueMetrics interface {
 type NodeIDResolver interface {
 	ResolveNodeID(ino uint64) (string, bool)
 	InternNodeID(ctx context.Context, nodeID string) (uint64, error)
+}
+
+// DirPage holds one cursor-paginated slice of directory entries.
+type DirPage struct {
+	Entries    []DirEntry
+	NextCursor string
+}
+
+// DirStreamFS exposes cursor-paginated directory listing so large directories
+// can be streamed page-by-page without materializing every entry upfront.
+type DirStreamFS interface {
+	ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (DirPage, error)
+}
+
+// CopyRangeFS implements byte-range copies between two inodes (FUSE
+// COPY_FILE_RANGE), letting backends reuse extents or avoid user-space bounce.
+type CopyRangeFS interface {
+	CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error)
+}
+
+// POSIX lseek whence values for sparse-file data/hole discovery.
+const (
+	SeekData = 3 // SEEK_DATA
+	SeekHole = 4 // SEEK_HOLE
+)
+
+// LseekFS locates the next data or hole offset in sparse files (FUSE LSEEK).
+type LseekFS interface {
+	Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error)
+}
+
+// BackingFDProvider may be implemented by an open File backed by a host OS
+// file descriptor that stays valid until Release, enabling zero-copy splice
+// reads in FUSE adapters.
+type BackingFDProvider interface {
+	BackingFD() (fd uintptr, ok bool)
 }
 
 // Unwrapper allows walking a composed Filesystem chain to locate optional interfaces.
@@ -425,6 +463,105 @@ func ForwardFallocate(ctx context.Context, fs Filesystem, ino uint64, off, lengt
 		return err
 	}
 	return nil
+}
+
+// ForwardCopyFileRange delegates to CopyRangeFS when implemented by fs, or
+// performs a chunked ReadAt/WriteAt copy fallback.
+func ForwardCopyFileRange(ctx context.Context, fs Filesystem, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+	if srcOff < 0 || dstOff < 0 || length < 0 {
+		return 0, ErrInvalid
+	}
+	if length == 0 {
+		return 0, nil
+	}
+	if cr, ok := fs.(CopyRangeFS); ok {
+		return cr.CopyFileRange(ctx, srcIno, srcOff, dstIno, dstOff, length)
+	}
+	const copyBufSize = 256 * 1024
+	bufSize := copyBufSize
+	if length < int64(bufSize) {
+		bufSize = int(length)
+	}
+	buf := make([]byte, bufSize)
+	var copied int64
+	for copied < length {
+		want := int64(len(buf))
+		if rem := length - copied; rem < want {
+			want = rem
+		}
+		n, rerr := fs.ReadAt(ctx, srcIno, srcOff+copied, buf[:want])
+		if rerr != nil {
+			return copied, rerr
+		}
+		if n == 0 {
+			break
+		}
+		wn, werr := fs.WriteAt(ctx, dstIno, dstOff+copied, buf[:n])
+		copied += int64(wn)
+		if werr != nil {
+			return copied, werr
+		}
+		if wn < n {
+			break
+		}
+	}
+	return copied, nil
+}
+
+// ForwardLseek delegates to LseekFS when implemented by fs, or treats the file
+// as a single dense data extent [0, size) with a virtual hole at EOF.
+func ForwardLseek(ctx context.Context, fs Filesystem, ino uint64, offset int64, whence int) (int64, error) {
+	if offset < 0 {
+		return 0, ErrInvalid
+	}
+	if whence != SeekData && whence != SeekHole {
+		return 0, ErrInvalid
+	}
+	if lf, ok := fs.(LseekFS); ok {
+		return lf.Lseek(ctx, ino, offset, whence)
+	}
+	attr, err := fs.GetAttr(ctx, ino)
+	if err != nil {
+		return 0, err
+	}
+	if attr.Kind == KindDir {
+		return 0, ErrIsDir
+	}
+	if offset >= attr.Size {
+		return 0, ErrNXIO
+	}
+	if whence == SeekData {
+		return offset, nil
+	}
+	return attr.Size, nil
+}
+
+// PaginateDirEntries slices a complete directory listing into one cursor page.
+// Cursors accept either plain non-negative integers or "idx:<n>" tokens.
+func PaginateDirEntries(entries []DirEntry, cursor string, limit int) (DirPage, error) {
+	start := 0
+	if cursor != "" {
+		raw := strings.TrimPrefix(cursor, "idx:")
+		idx, err := strconv.Atoi(raw)
+		if err != nil || idx < 0 {
+			return DirPage{}, ErrInvalid
+		}
+		start = idx
+	}
+	if start >= len(entries) {
+		return DirPage{}, nil
+	}
+	end := len(entries)
+	if limit > 0 && start+limit < end {
+		end = start + limit
+	}
+	nextCursor := ""
+	if end < len(entries) {
+		nextCursor = "idx:" + strconv.Itoa(end)
+	}
+	page := make([]DirEntry, end-start)
+	copy(page, entries[start:end])
+	return DirPage{Entries: page, NextCursor: nextCursor}, nil
 }
 
 /* Stateless File Handle Adapter */

@@ -203,7 +203,13 @@ func (s *stageStore) PersistStream(meta stageRecordMeta, refs []spanRef) (string
 		return "", fmt.Errorf("write stage segment count: %w", err)
 	}
 
-	var copyBuf []byte
+	var (
+		copyPB  = pooledBuf{class: -1}
+		copyBuf []byte
+	)
+	defer func() {
+		ioBufPool.put(copyPB)
+	}()
 	var segHdr [12]byte
 	for _, r := range refs {
 		pos := r.start
@@ -219,7 +225,7 @@ func (s *stageStore) PersistStream(meta stageRecordMeta, refs []spanRef) (string
 			}
 			if r.spill != nil {
 				if copyBuf == nil {
-					copyBuf = make([]byte, walStreamChunk)
+					copyPB, copyBuf = ioBufPool.get(walStreamChunk)
 				}
 				chunkRem := step
 				chunkOff := r.fileOff + srcOff
@@ -416,9 +422,11 @@ func (s *stageStore) verifyAndOpen(name string) (*walReader, error) {
 
 	hasher := crc32.NewIEEE()
 	_, _ = hasher.Write(hdr[12:16])
-	buf := make([]byte, walStreamChunk)
-	if _, err := io.CopyBuffer(hasher, f, buf); err != nil {
-		return closeOnErr(fmt.Errorf("%w: crc scan: %v", errCorruptWAL, err))
+	crcPB, buf := ioBufPool.get(walStreamChunk)
+	_, copyErr := io.CopyBuffer(hasher, f, buf)
+	ioBufPool.put(crcPB)
+	if copyErr != nil {
+		return closeOnErr(fmt.Errorf("%w: crc scan: %v", errCorruptWAL, copyErr))
 	}
 	if got := hasher.Sum32(); got != expectedCRC {
 		return closeOnErr(fmt.Errorf("%w: crc32 mismatch got=0x%08x want=0x%08x", errCorruptWAL, got, expectedCRC))
@@ -458,10 +466,23 @@ func (r *walReader) streamBatches(maxBatchBytes int, fn func(segs []inofs.WriteS
 	}
 	var (
 		batch      []inofs.WriteSegment
+		rented     []pooledBuf
 		batchBytes int
 		totalBytes int64
 		segHdr     [12]byte
 	)
+	defer func() {
+		releasePooledBufs(rented)
+	}()
+
+	flushBatch := func(final bool) error {
+		err := fn(batch, final)
+		releasePooledBufs(rented)
+		rented = rented[:0]
+		batch = batch[:0]
+		batchBytes = 0
+		return err
+	}
 
 	for r.segsRead < r.segCount {
 		if _, err := io.ReadFull(r.br, segHdr[:]); err != nil {
@@ -472,27 +493,49 @@ func (r *walReader) streamBatches(maxBatchBytes int, fn func(segs []inofs.WriteS
 		if off < 0 || segLen < 0 || segLen > walMaxSegBytes {
 			return totalBytes, fmt.Errorf("%w: invalid segment off=%d len=%d", errCorruptWAL, off, segLen)
 		}
-		data := make([]byte, segLen)
-		if segLen > 0 {
-			if _, err := io.ReadFull(r.br, data); err != nil {
-				return totalBytes, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
-			}
-		}
-		r.segsRead++
-		totalBytes += int64(segLen)
 
 		if batchBytes > 0 && batchBytes+segLen > maxBatchBytes {
-			if err := fn(batch, false); err != nil {
+			if err := flushBatch(false); err != nil {
 				return totalBytes, err
 			}
-			batch = nil
-			batchBytes = 0
 		}
+
 		if n := len(batch); n > 0 && batch[n-1].Offset+int64(len(batch[n-1].Data)) == off {
-			batch[n-1].Data = append(batch[n-1].Data, data...)
+			last := &batch[n-1]
+			oldLen := len(last.Data)
+			needLen := oldLen + segLen
+			if needLen <= cap(last.Data) {
+				dst := last.Data[:needLen]
+				if segLen > 0 {
+					if _, err := io.ReadFull(r.br, dst[oldLen:needLen]); err != nil {
+						return totalBytes, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
+					}
+				}
+				last.Data = dst
+			} else {
+				pb, dst := ioBufPool.get(needLen)
+				rented = append(rented, pb)
+				copy(dst[:oldLen], last.Data)
+				if segLen > 0 {
+					if _, err := io.ReadFull(r.br, dst[oldLen:needLen]); err != nil {
+						return totalBytes, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
+					}
+				}
+				last.Data = dst[:needLen]
+			}
 		} else {
+			pb, data := ioBufPool.get(segLen)
+			rented = append(rented, pb)
+			if segLen > 0 {
+				if _, err := io.ReadFull(r.br, data); err != nil {
+					return totalBytes, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
+				}
+			}
 			batch = append(batch, inofs.WriteSegment{Offset: off, Data: data})
 		}
+
+		r.segsRead++
+		totalBytes += int64(segLen)
 		batchBytes += segLen
 	}
 
@@ -503,7 +546,7 @@ func (r *walReader) streamBatches(maxBatchBytes int, fn func(segs []inofs.WriteS
 	}
 
 	if len(batch) > 0 {
-		if err := fn(batch, true); err != nil {
+		if err := flushBatch(true); err != nil {
 			return totalBytes, err
 		}
 	}

@@ -17,6 +17,7 @@ const (
 	defaultFSName       = "drive9"
 	defaultSharedTTL    = time.Second
 	defaultExclusiveTTL = 60 * time.Second
+	defaultDirPageSize  = 1024
 )
 
 // Config configures the FUSE protocol adapter TTLs, ownership defaults,
@@ -28,6 +29,7 @@ type Config struct {
 	AttrTTL       time.Duration
 	EntryTTL      time.Duration
 	NegEntryTTL   time.Duration
+	DirPageSize   int
 	KeepCache     *bool
 	DefaultUID    *uint32
 	DefaultGID    *uint32
@@ -55,6 +57,9 @@ func (c Config) withDefaults() Config {
 	}
 	if out.NegEntryTTL == 0 {
 		out.NegEntryTTL = baseTTL
+	}
+	if out.DirPageSize <= 0 {
+		out.DirPageSize = defaultDirPageSize
 	}
 	if out.KeepCache == nil {
 		keep := true

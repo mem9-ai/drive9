@@ -51,8 +51,164 @@ func (f *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	return n, err
 }
 
+func isExtentLayout(storageType, contentLayout string) bool {
+	return storageType == "extent" || contentLayout == "extent"
+}
+
+func effectiveChunkWindow(caps client.V2MetaCapabilities) int64 {
+	if caps.ChunkWindowSize > 0 {
+		return caps.ChunkWindowSize
+	}
+	return defaultChunkWindowSize
+}
+
+func effectiveMaxBlockBytes(caps client.V2MetaCapabilities) int64 {
+	if caps.MaxBlockSize > defaultMaxBlockSize {
+		return caps.MaxBlockSize
+	}
+	return defaultMaxBlockSize
+}
+
+type readPlanSegment struct {
+	baseOffset    int64
+	coveredEnd    int64
+	fileSize      int64
+	revision      int64
+	storageType   string
+	contentLayout string
+	inlineData    []byte
+	hasInline     bool
+	extents       []client.V2MetaReadExtent
+}
+
+func (f *FS) acquireReadPlanSegment(
+	ctx context.Context,
+	ino uint64,
+	nodeID string,
+	curOff int64,
+	wantEnd int64,
+	chunkWindow int64,
+	pinnedRev int64,
+) (*readPlanSegment, error) {
+	if f.readPlans != nil {
+		chunkIdx := curOff / chunkWindow
+		chunkStart := chunkIdx * chunkWindow
+		chunkEnd := chunkStart + chunkWindow
+
+		entry, err := f.readPlans.getOrFetch(ctx, ino, chunkIdx, func(fctx context.Context) (*cachedReadPlan, error) {
+			plan, perr := f.cfg.Client.V2MetaReadPlan(fctx, client.V2MetaReadPlanRequest{
+				View:   f.cfg.View,
+				NodeID: nodeID,
+				Offset: chunkStart,
+				Length: chunkWindow,
+			})
+			if perr != nil {
+				return nil, perr
+			}
+			f.nodes.intern(plan.Attr, 0)
+			return buildCachedReadPlan(
+				readPlanKey{ino: ino, chunkIdx: chunkIdx},
+				chunkStart,
+				chunkEnd,
+				plan,
+				f.readPlans.now(),
+			)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if entry.covers(curOff) {
+			coveredEnd := min(chunkEnd, entry.fileSize)
+			if entry.nextOffset > 0 && entry.nextOffset < coveredEnd {
+				coveredEnd = entry.nextOffset
+			}
+			return &readPlanSegment{
+				baseOffset:    entry.chunkStart,
+				coveredEnd:    coveredEnd,
+				fileSize:      entry.fileSize,
+				revision:      entry.revision,
+				storageType:   entry.storageType,
+				contentLayout: entry.contentLayout,
+				inlineData:    entry.inlineData,
+				hasInline:     entry.hasInline,
+				extents:       entry.extents,
+			}, nil
+		}
+
+		// The cached chunk plan was truncated before curOff (NextOffset > 0);
+		// fetch the remaining sub-window directly from curOff.
+		subLen := chunkEnd - curOff
+		plan, err := f.cfg.Client.V2MetaReadPlan(ctx, client.V2MetaReadPlanRequest{
+			View:             f.cfg.View,
+			NodeID:           nodeID,
+			Offset:           curOff,
+			Length:           subLen,
+			ExpectedRevision: pinnedRev,
+		})
+		if err != nil {
+			return nil, err
+		}
+		f.nodes.intern(plan.Attr, 0)
+		return buildUncachedSegment(curOff, min(chunkEnd, plan.Attr.Size), plan)
+	}
+
+	reqLen := chunkWindow
+	if wantEnd > curOff {
+		reqLen = wantEnd - curOff
+	}
+	plan, err := f.cfg.Client.V2MetaReadPlan(ctx, client.V2MetaReadPlanRequest{
+		View:             f.cfg.View,
+		NodeID:           nodeID,
+		Offset:           curOff,
+		Length:           reqLen,
+		ExpectedRevision: pinnedRev,
+	})
+	if err != nil {
+		return nil, err
+	}
+	f.nodes.intern(plan.Attr, 0)
+	maxEnd := plan.Attr.Size
+	if reqLen > 0 && curOff+reqLen < maxEnd {
+		maxEnd = curOff + reqLen
+	}
+	return buildUncachedSegment(curOff, maxEnd, plan)
+}
+
+func buildUncachedSegment(curOff, maxEnd int64, plan *client.V2MetaReadPlanResponse) (*readPlanSegment, error) {
+	var (
+		inlineData []byte
+		hasInline  bool
+	)
+	if plan.InlineDataBase64 != "" {
+		decoded, err := base64.StdEncoding.DecodeString(plan.InlineDataBase64)
+		if err != nil {
+			return nil, fmt.Errorf("decode inline read-plan: %w", err)
+		}
+		inlineData = decoded
+		hasInline = true
+	}
+	coveredEnd := maxEnd
+	if plan.NextOffset > curOff && plan.NextOffset < coveredEnd {
+		coveredEnd = plan.NextOffset
+	}
+	return &readPlanSegment{
+		baseOffset:    curOff,
+		coveredEnd:    coveredEnd,
+		fileSize:      plan.Attr.Size,
+		revision:      plan.Attr.Revision,
+		storageType:   plan.Attr.StorageType,
+		contentLayout: plan.Attr.ContentLayout,
+		inlineData:    inlineData,
+		hasInline:     hasInline,
+		extents:       sortExtentsIfNeeded(plan.Extents),
+	}, nil
+}
+
 func (f *FS) readAtOnce(ctx context.Context, ino uint64, nodeID string, off int64, dst []byte) (int, error) {
 	wantEnd := off + int64(len(dst))
+	caps := f.currentCaps()
+	chunkWindow := effectiveChunkWindow(caps)
+	maxBlockBytes := effectiveMaxBlockBytes(caps)
 
 	for retry := 0; retry < maxReadPlanRetries; retry++ {
 		curOff := off
@@ -63,31 +219,42 @@ func (f *FS) readAtOnce(ctx context.Context, ino uint64, nodeID string, off int6
 		)
 
 		for curOff < wantEnd {
-			reqLen := wantEnd - curOff
-			plan, err := f.cfg.Client.V2MetaReadPlan(ctx, client.V2MetaReadPlanRequest{
-				View:             f.cfg.View,
-				NodeID:           nodeID,
-				Offset:           curOff,
-				Length:           reqLen,
-				ExpectedRevision: pinnedRev,
-			})
+			seg, err := f.acquireReadPlanSegment(ctx, ino, nodeID, curOff, wantEnd, chunkWindow, pinnedRev)
 			if err != nil {
 				if isRangeNotSatisfiable(err) {
+					if curOff > off || (fileSize >= 0 && curOff < fileSize) {
+						f.invalidateReadPlans(ino)
+					}
 					if curOff == off {
 						return 0, nil
 					}
 					return int(curOff - off), nil
 				}
-				if pinnedRev != 0 && client.IsV2MetaRevisionConflict(err) {
-					restartPlan = true
-					break
+				if client.IsV2MetaRevisionConflict(err) {
+					f.invalidateReadPlans(ino)
+					if pinnedRev != 0 && retry+1 < maxReadPlanRetries {
+						restartPlan = true
+						break
+					}
 				}
 				return 0, mapError(err)
 			}
 
-			f.nodes.intern(plan.Attr, 0)
-			fileSize = plan.Attr.Size
-			pinnedRev = plan.Attr.Revision
+			if pinnedRev != 0 && seg.revision != pinnedRev {
+				if seg.revision > pinnedRev {
+					f.invalidateReadPlansOlderThan(ino, seg.revision)
+				} else {
+					f.invalidateReadPlans(ino)
+				}
+				if retry+1 < maxReadPlanRetries {
+					restartPlan = true
+					break
+				}
+				return 0, inofs.ErrConflictRevision
+			}
+
+			fileSize = seg.fileSize
+			pinnedRev = seg.revision
 
 			if fileSize <= off {
 				return 0, nil
@@ -97,45 +264,63 @@ func (f *FS) readAtOnce(ctx context.Context, ino uint64, nodeID string, off int6
 				return int(targetEnd - off), nil
 			}
 
-			if plan.InlineDataBase64 != "" {
-				decoded, decErr := base64.StdEncoding.DecodeString(plan.InlineDataBase64)
-				if decErr != nil {
-					return 0, fmt.Errorf("decode inline read-plan: %w", decErr)
+			segEnd := min(targetEnd, seg.coveredEnd)
+			if segEnd <= curOff {
+				return int(curOff - off), nil
+			}
+
+			if seg.hasInline {
+				relOff := curOff - seg.baseOffset
+				if relOff >= 0 && relOff < int64(len(seg.inlineData)) {
+					copied := copy(dst[curOff-off:segEnd-off], seg.inlineData[relOff:])
+					curOff += int64(copied)
 				}
-				copied := copy(dst[curOff-off:targetEnd-off], decoded)
-				curOff += int64(copied)
-				if curOff >= targetEnd || len(plan.Extents) == 0 {
+				if curOff >= targetEnd {
+					return int(curOff - off), nil
+				}
+				if curOff >= segEnd {
+					continue
+				}
+				if len(seg.extents) == 0 {
 					return int(curOff - off), nil
 				}
 			}
 
-			if len(plan.Extents) == 0 {
-				if plan.Attr.StorageType == "extent" || plan.Attr.ContentLayout == "extent" {
-					clear(dst[curOff-off : targetEnd-off])
-					return int(targetEnd - off), nil
+			isExtent := isExtentLayout(seg.storageType, seg.contentLayout)
+			if len(seg.extents) == 0 {
+				if isExtent {
+					clear(dst[curOff-off : segEnd-off])
+					curOff = segEnd
+					if curOff >= targetEnd {
+						break
+					}
+					continue
 				}
 				return int(curOff - off), nil
 			}
 
-			filledEnd, fetchErr := f.fillExtents(ctx, off, targetEnd, dst, plan.Extents)
+			filledEnd, fetchErr := f.fillExtents(ctx, off, curOff, segEnd, dst, seg.extents, isExtent, maxBlockBytes)
 			if fetchErr != nil {
-				if isPresignExpiredErr(fetchErr) && retry+1 < maxReadPlanRetries {
-					restartPlan = true
-					break
+				if isPresignExpiredErr(fetchErr) {
+					f.invalidateReadPlans(ino)
+					if retry+1 < maxReadPlanRetries {
+						restartPlan = true
+						break
+					}
 				}
 				return 0, mapError(fetchErr)
 			}
 
-			if plan.NextOffset > curOff && plan.NextOffset < targetEnd {
-				curOff = plan.NextOffset
-				continue
-			}
-			if filledEnd > curOff {
+			if isExtent {
+				curOff = segEnd
+			} else if filledEnd > curOff {
 				curOff = filledEnd
 			} else {
-				curOff = targetEnd
+				break
 			}
-			break
+			if curOff >= targetEnd {
+				break
+			}
 		}
 
 		if restartPlan {
@@ -160,48 +345,54 @@ type extentFetchTask struct {
 
 func (f *FS) fillExtents(
 	ctx context.Context,
-	baseOff int64,
-	targetEnd int64,
+	dstBaseOff int64,
+	rangeStart int64,
+	rangeEnd int64,
 	dst []byte,
 	extents []client.V2MetaReadExtent,
+	isExtent bool,
+	maxBlockBytes int64,
 ) (int64, error) {
 	var (
-		tasks      []extentFetchTask
-		maxCovered = baseOff
+		tasks []extentFetchTask
+		pos   = rangeStart
 	)
 	for _, ext := range extents {
 		extEnd := ext.FileOffset + ext.Length
-		clipStart := max(baseOff, ext.FileOffset)
-		clipEnd := min(targetEnd, extEnd)
+		clipStart := max(rangeStart, ext.FileOffset)
+		clipEnd := min(rangeEnd, extEnd)
 		if clipEnd <= clipStart {
 			continue
 		}
-		if clipEnd > maxCovered {
-			maxCovered = clipEnd
+		if isExtent && clipStart > pos {
+			clear(dst[pos-dstBaseOff : clipStart-dstBaseOff])
 		}
 		if ext.IsHole {
-			clear(dst[clipStart-baseOff : clipEnd-baseOff])
-			continue
+			clear(dst[clipStart-dstBaseOff : clipEnd-dstBaseOff])
+		} else {
+			tasks = append(tasks, extentFetchTask{
+				ext:       ext,
+				clipStart: clipStart,
+				clipEnd:   clipEnd,
+			})
 		}
-		tasks = append(tasks, extentFetchTask{
-			ext:       ext,
-			clipStart: clipStart,
-			clipEnd:   clipEnd,
-		})
+		if clipEnd > pos {
+			pos = clipEnd
+		}
+	}
+	if isExtent && pos < rangeEnd {
+		clear(dst[pos-dstBaseOff : rangeEnd-dstBaseOff])
+		pos = rangeEnd
 	}
 
 	if len(tasks) == 0 {
-		return maxCovered, nil
+		return pos, nil
 	}
 	if len(tasks) == 1 {
-		t := tasks[0]
-		objOff := t.ext.ObjectOffset + (t.clipStart - t.ext.FileOffset)
-		data, err := f.cfg.Client.V2MetaFetchPresignedRange(ctx, t.ext.URL, t.ext.Headers, objOff, t.clipEnd-t.clipStart)
-		if err != nil {
+		if err := f.fillExtentTask(ctx, dstBaseOff, dst, tasks[0], maxBlockBytes); err != nil {
 			return 0, err
 		}
-		copy(dst[t.clipStart-baseOff:t.clipEnd-baseOff], data)
-		return maxCovered, nil
+		return pos, nil
 	}
 
 	workers := min(f.cfg.ReadConcurrency, len(tasks))
@@ -230,17 +421,13 @@ func (f *FS) fillExtents(
 				if fetchCtx.Err() != nil {
 					return
 				}
-				objOff := t.ext.ObjectOffset + (t.clipStart - t.ext.FileOffset)
-				data, err := f.cfg.Client.V2MetaFetchPresignedRange(fetchCtx, t.ext.URL, t.ext.Headers, objOff, t.clipEnd-t.clipStart)
-				if err != nil {
+				if err := f.fillExtentTask(fetchCtx, dstBaseOff, dst, t, maxBlockBytes); err != nil {
 					errOnce.Do(func() {
 						firstErr = err
 						cancel()
 					})
 					return
 				}
-				// Tasks operate on disjoint slices of dst.
-				copy(dst[t.clipStart-baseOff:t.clipEnd-baseOff], data)
 			}
 		}()
 	}
@@ -248,7 +435,42 @@ func (f *FS) fillExtents(
 	if firstErr != nil {
 		return 0, firstErr
 	}
-	return maxCovered, nil
+	return pos, nil
+}
+
+func (f *FS) fillExtentTask(
+	ctx context.Context,
+	dstBaseOff int64,
+	dst []byte,
+	t extentFetchTask,
+	maxBlockBytes int64,
+) error {
+	objOff := t.ext.ObjectOffset + (t.clipStart - t.ext.FileOffset)
+	needLen := t.clipEnd - t.clipStart
+	dstSlice := dst[t.clipStart-dstBaseOff : t.clipEnd-dstBaseOff]
+
+	if f.blockCache != nil && t.ext.BlockKey != "" {
+		if f.blockCache.ReadRange(t.ext.BlockKey, objOff, needLen, dstSlice) {
+			return nil
+		}
+		data, err := f.blockCache.fetchSingleflight(ctx, t.ext.BlockKey, func(fctx context.Context) ([]byte, error) {
+			return f.fetchPresignedBlock(fctx, t.ext.URL, t.ext.Headers, maxBlockBytes)
+		})
+		if err == nil && objOff >= 0 && objOff+needLen <= int64(len(data)) {
+			copy(dstSlice, data[objOff:objOff+needLen])
+			return nil
+		}
+		if err != nil && (isPresignExpiredErr(err) || ctx.Err() != nil) {
+			return err
+		}
+	}
+
+	data, err := f.cfg.Client.V2MetaFetchPresignedRange(ctx, t.ext.URL, t.ext.Headers, objOff, needLen)
+	if err != nil {
+		return err
+	}
+	copy(dstSlice, data)
+	return nil
 }
 
 func (f *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
@@ -465,6 +687,7 @@ func (f *FS) commitExtentOnce(
 		return inofs.Attr{}, retryable, err
 	}
 	if plan.CommittedRevision > 0 {
+		f.invalidateReadPlans(ino)
 		f.nodes.updateRevision(ino, plan.CommittedRevision, newSize)
 		attr, gerr := f.GetAttr(ctx, ino)
 		return attr, false, gerr
@@ -517,8 +740,20 @@ func (f *FS) uploadAllocatedBlocks(
 ) error {
 	// Deduplicate uploads by SHA256 within a single batch and skip server-deduped blocks.
 	pending := make(map[string]client.V2MetaWriteBlock)
+	var warmedKeys map[string]struct{}
 	for _, blk := range plan.Blocks {
 		if blk.SkipUpload {
+			if f.blockCache != nil && blk.BlockKey != "" {
+				if warmedKeys == nil {
+					warmedKeys = make(map[string]struct{})
+				}
+				if _, seen := warmedKeys[blk.BlockKey]; !seen {
+					warmedKeys[blk.BlockKey] = struct{}{}
+					if payload := payloadBySHA[blk.SHA256]; len(payload) > 0 && !f.blockCache.Has(blk.BlockKey) {
+						f.blockCache.Put(blk.BlockKey, payload)
+					}
+				}
+			}
 			continue
 		}
 		if _, seen := pending[blk.SHA256]; !seen {
@@ -582,11 +817,15 @@ func (f *FS) putBlocksParallel(
 ) (expiredSHAs []string, firstErr error) {
 	if len(blocks) == 1 {
 		blk := blocks[0]
-		if err := f.cfg.Client.V2MetaPutPresignedBlock(ctx, blk.URL, blk.Headers, payloadBySHA[blk.SHA256]); err != nil {
+		payload := payloadBySHA[blk.SHA256]
+		if err := f.cfg.Client.V2MetaPutPresignedBlock(ctx, blk.URL, blk.Headers, payload); err != nil {
 			if isPresignExpiredErr(err) {
 				return []string{blk.SHA256}, err
 			}
 			return nil, err
+		}
+		if f.blockCache != nil && blk.BlockKey != "" && len(payload) > 0 {
+			f.blockCache.Put(blk.BlockKey, payload)
 		}
 		return nil, nil
 	}
@@ -619,8 +858,12 @@ func (f *FS) putBlocksParallel(
 				if putCtx.Err() != nil {
 					return
 				}
-				err := f.cfg.Client.V2MetaPutPresignedBlock(putCtx, blk.URL, blk.Headers, payloadBySHA[blk.SHA256])
+				payload := payloadBySHA[blk.SHA256]
+				err := f.cfg.Client.V2MetaPutPresignedBlock(putCtx, blk.URL, blk.Headers, payload)
 				if err == nil {
+					if f.blockCache != nil && blk.BlockKey != "" && len(payload) > 0 {
+						f.blockCache.Put(blk.BlockKey, payload)
+					}
 					continue
 				}
 				mu.Lock()
@@ -653,6 +896,7 @@ func (f *FS) finishCommitAttr(
 	resp *client.V2MetaCommitWriteResponse,
 	fallbackSize int64,
 ) (inofs.Attr, error) {
+	f.invalidateReadPlans(ino)
 	if resp != nil && resp.Attr != nil {
 		return f.nodes.intern(*resp.Attr, 0), nil
 	}
@@ -796,4 +1040,310 @@ func randomIdempotencyKey() string {
 		return fmt.Sprintf("v2w-%d", time.Now().UnixNano())
 	}
 	return "v2w-" + hex.EncodeToString(buf[:])
+}
+
+/* Sparse Seek and Byte-Range Copy Operations */
+
+// Lseek implements inofs.LseekFS for POSIX SEEK_DATA and SEEK_HOLE discovery.
+func (f *FS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
+	if offset < 0 || (whence != inofs.SeekData && whence != inofs.SeekHole) {
+		return 0, inofs.ErrInvalid
+	}
+	meta, ok := f.nodes.metaOf(ino)
+	if !ok {
+		return 0, inofs.ErrNotFound
+	}
+	if meta.kind == inofs.KindDir {
+		return 0, inofs.ErrIsDir
+	}
+
+	caps := f.currentCaps()
+	chunkWindow := effectiveChunkWindow(caps)
+	chunkIdx := offset / chunkWindow
+
+	// Fast path: reuse a cached read-plan for the starting chunk when present.
+	useExtentWalk := false
+	if f.readPlans != nil {
+		if entry, hit := f.readPlans.get(ino, chunkIdx); hit {
+			if offset >= entry.fileSize {
+				return 0, inofs.ErrNXIO
+			}
+			if !isExtentLayout(entry.storageType, entry.contentLayout) {
+				if whence == inofs.SeekData {
+					return offset, nil
+				}
+				return entry.fileSize, nil
+			}
+			useExtentWalk = true
+		}
+	}
+
+	if !useExtentWalk {
+		if meta.kind == inofs.KindRegular && isExtentLayout(meta.storageType, meta.contentLayout) && meta.revision > 0 {
+			useExtentWalk = true
+		} else {
+			attr, err := f.GetAttr(ctx, ino)
+			if err != nil {
+				return 0, err
+			}
+			if attr.Kind == inofs.KindDir {
+				return 0, inofs.ErrIsDir
+			}
+			if offset >= attr.Size {
+				return 0, inofs.ErrNXIO
+			}
+			if !isExtentLayout(attr.StorageType, attr.ContentLayout) {
+				if whence == inofs.SeekData {
+					return offset, nil
+				}
+				return attr.Size, nil
+			}
+			useExtentWalk = true
+		}
+	}
+
+	if !useExtentWalk {
+		return 0, inofs.ErrNXIO
+	}
+	return f.lseekExtent(ctx, ino, meta.nodeID, offset, whence, chunkWindow)
+}
+
+func (f *FS) lseekExtent(
+	ctx context.Context,
+	ino uint64,
+	nodeID string,
+	offset int64,
+	whence int,
+	chunkWindow int64,
+) (int64, error) {
+	for retry := 0; retry < maxReadPlanRetries; retry++ {
+		cur := offset
+		var (
+			pinnedRev   int64
+			fileSize    int64 = -1
+			restartPlan bool
+		)
+
+		for fileSize < 0 || cur < fileSize {
+			seg, err := f.acquireReadPlanSegment(ctx, ino, nodeID, cur, 0, chunkWindow, pinnedRev)
+			if err != nil {
+				if isRangeNotSatisfiable(err) {
+					if cur > offset || (fileSize >= 0 && cur < fileSize) {
+						f.invalidateReadPlans(ino)
+						if retry+1 < maxReadPlanRetries {
+							restartPlan = true
+							break
+						}
+					}
+					return 0, inofs.ErrNXIO
+				}
+				if client.IsV2MetaRevisionConflict(err) {
+					f.invalidateReadPlans(ino)
+					if pinnedRev != 0 && retry+1 < maxReadPlanRetries {
+						restartPlan = true
+						break
+					}
+				}
+				return 0, mapError(err)
+			}
+
+			if pinnedRev != 0 && seg.revision != pinnedRev {
+				if seg.revision > pinnedRev {
+					f.invalidateReadPlansOlderThan(ino, seg.revision)
+				} else {
+					f.invalidateReadPlans(ino)
+				}
+				if retry+1 < maxReadPlanRetries {
+					restartPlan = true
+					break
+				}
+				return 0, inofs.ErrConflictRevision
+			}
+
+			fileSize = seg.fileSize
+			pinnedRev = seg.revision
+
+			if offset >= fileSize {
+				return 0, inofs.ErrNXIO
+			}
+			if !isExtentLayout(seg.storageType, seg.contentLayout) {
+				if whence == inofs.SeekData {
+					return offset, nil
+				}
+				return fileSize, nil
+			}
+			if cur >= fileSize {
+				break
+			}
+
+			segEnd := min(fileSize, seg.coveredEnd)
+			if segEnd <= cur {
+				break
+			}
+
+			if found, ok := scanExtentsForLseek(cur, segEnd, seg.extents, whence); ok {
+				return found, nil
+			}
+			cur = segEnd
+		}
+
+		if restartPlan {
+			continue
+		}
+		if whence == inofs.SeekHole {
+			return fileSize, nil
+		}
+		return 0, inofs.ErrNXIO
+	}
+	return 0, inofs.ErrAgain
+}
+
+func scanExtentsForLseek(cur, segEnd int64, extents []client.V2MetaReadExtent, whence int) (int64, bool) {
+	pos := cur
+	for _, ext := range extents {
+		extStart := ext.FileOffset
+		extEnd := ext.FileOffset + ext.Length
+		if extEnd <= pos {
+			continue
+		}
+		if extStart >= segEnd {
+			break
+		}
+		// Implicit hole gap before ext.
+		if extStart > pos {
+			if whence == inofs.SeekHole {
+				return pos, true
+			}
+			pos = min(extStart, segEnd)
+			if pos >= segEnd {
+				return 0, false
+			}
+		}
+		clipEnd := min(extEnd, segEnd)
+		if ext.IsHole {
+			if whence == inofs.SeekHole {
+				return pos, true
+			}
+			pos = clipEnd
+		} else {
+			if whence == inofs.SeekData {
+				return pos, true
+			}
+			pos = clipEnd
+		}
+		if pos >= segEnd {
+			return 0, false
+		}
+	}
+	// Trailing implicit hole gap [pos, segEnd).
+	if pos < segEnd && whence == inofs.SeekHole {
+		return pos, true
+	}
+	return 0, false
+}
+
+// CopyFileRange implements inofs.CopyRangeFS by reading from srcIno in bounded
+// block-aligned chunks through the cached read plane and committing to dstIno
+// via WriteSegments so aligned blocks trigger server-side SkipUpload dedup.
+func (f *FS) CopyFileRange(
+	ctx context.Context,
+	srcIno uint64,
+	srcOff int64,
+	dstIno uint64,
+	dstOff int64,
+	length int64,
+) (int64, error) {
+	if f.cfg.ReadOnly {
+		return 0, inofs.ErrReadOnly
+	}
+	if srcOff < 0 || dstOff < 0 || length < 0 {
+		return 0, inofs.ErrInvalid
+	}
+	srcMeta, ok := f.nodes.metaOf(srcIno)
+	if !ok {
+		return 0, inofs.ErrNotFound
+	}
+	dstMeta, ok := f.nodes.metaOf(dstIno)
+	if !ok {
+		return 0, inofs.ErrNotFound
+	}
+	if srcMeta.kind == inofs.KindDir || dstMeta.kind == inofs.KindDir {
+		return 0, inofs.ErrIsDir
+	}
+	if length == 0 {
+		return 0, nil
+	}
+
+	caps := f.currentCaps()
+	blockSize := caps.MaxBlockSize
+	if blockSize <= 0 {
+		blockSize = defaultMaxBlockSize
+	}
+	copyChunk := defaultMaxBlockSize
+	if blockSize >= copyChunk {
+		copyChunk = blockSize
+	} else {
+		copyChunk = (copyChunk / blockSize) * blockSize
+		if copyChunk == 0 {
+			copyChunk = blockSize
+		}
+	}
+
+	// Overlapping forward-shifting self-copy: copy chunks in reverse order so
+	// unread source ranges are never overwritten before being read.
+	if srcIno == dstIno && dstOff > srcOff && dstOff < srcOff+length {
+		srcAttr, err := f.GetAttr(ctx, srcIno)
+		if err != nil {
+			return 0, err
+		}
+		if srcOff >= srcAttr.Size {
+			return 0, nil
+		}
+		total := min(length, srcAttr.Size-srcOff)
+		buf := make([]byte, min(total, copyChunk))
+		var copied int64
+		for rem := total; rem > 0; {
+			step := min(rem, int64(len(buf)))
+			pos := rem - step
+			n, rerr := f.ReadAt(ctx, srcIno, srcOff+pos, buf[:step])
+			if rerr != nil {
+				return copied, rerr
+			}
+			if n == 0 {
+				break
+			}
+			if _, werr := f.WriteSegments(ctx, dstIno, []inofs.WriteSegment{{Offset: dstOff + pos, Data: buf[:n]}}, nil); werr != nil {
+				return copied, werr
+			}
+			copied += int64(n)
+			rem -= step
+		}
+		return copied, nil
+	}
+
+	buf := make([]byte, min(length, copyChunk))
+	var copied int64
+	for copied < length {
+		want := min(length-copied, int64(len(buf)))
+		if copied == 0 && blockSize > 0 && srcOff%blockSize == dstOff%blockSize {
+			if remToAlign := blockSize - (dstOff % blockSize); remToAlign > 0 && remToAlign < want {
+				want = remToAlign
+			}
+		}
+		n, rerr := f.ReadAt(ctx, srcIno, srcOff+copied, buf[:want])
+		if rerr != nil {
+			return copied, rerr
+		}
+		if n == 0 {
+			break
+		}
+		if _, werr := f.WriteSegments(ctx, dstIno, []inofs.WriteSegment{{Offset: dstOff + copied, Data: buf[:n]}}, nil); werr != nil {
+			return copied, werr
+		}
+		copied += int64(n)
+		if int64(n) < want {
+			break
+		}
+	}
+	return copied, nil
 }

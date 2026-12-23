@@ -1373,3 +1373,171 @@ func TestV2RuntimeCodingAgentOverlayAndCrashRecovery(t *testing.T) {
 		t.Fatalf("recovered remote crash.txt = (%q, %v), want %q", string(gotCrash), ok, string(crashPayload))
 	}
 }
+
+func TestV2RuntimeFullStackKernelParityFeatures(t *testing.T) {
+	srv := newV2MockMetaServer(t)
+	localRoot := t.TempDir()
+	cacheDir := t.TempDir()
+
+	cfg := MountConfig{
+		Server:                 srv.srv.URL,
+		APIKey:                 "v2-parity-key",
+		MountPoint:             t.TempDir(),
+		Profile:                "coding-agent",
+		LocalRoot:              localRoot,
+		LocalizeFreeRatio:      -1,
+		EnableGitWorkspaces:    true,
+		CacheDir:               cacheDir,
+		DiskReadCacheSize:      16 << 20,
+		DiskReadCacheFreeRatio: -1,
+		WriteCacheFreeRatio:    -1,
+		WritePolicy:            "writeback",
+		SyncMode:               "strict",
+		Exclusive:              true,
+	}
+	cl := client.New(srv.srv.URL, cfg.APIKey)
+	cl.SetActor("v2-parity-actor")
+
+	rt, err := buildViewRuntime(cfg, cl, "/", "v2-parity-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime: %v", err)
+	}
+	v2, ok := rt.runtimeFS().(*v2RuntimeFS)
+	if !ok {
+		t.Fatalf("expected *v2RuntimeFS, got %T", rt.runtimeFS())
+	}
+	ctx := context.Background()
+	v2.Init2(ctx)
+	if err := v2.StartErr(); err != nil {
+		t.Fatalf("Init2: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = rt.stop(context.Background())
+	})
+
+	// 1. Exclusive OpenDir sets FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR.
+	var dirOut gofuse.OpenOut
+	if st := v2.OpenDir(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID}}, &dirOut); st != gofuse.OK {
+		t.Fatalf("OpenDir: %v", st)
+	}
+	wantDirFlags := uint32(gofuse.FOPEN_KEEP_CACHE | gofuse.FOPEN_CACHE_DIR)
+	if dirOut.OpenFlags&wantDirFlags != wantDirFlags {
+		t.Fatalf("OpenDir flags = %#x, want bits %#x", dirOut.OpenFlags, wantDirFlags)
+	}
+	v2.ReleaseDir(&gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID}, Fh: dirOut.Fh})
+
+	// 2. Remote file Create + Write + Drain + CopyFileRange + Lseek through all 6 layers.
+	var srcOut gofuse.CreateOut
+	if st := v2.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID},
+		Flags:    uint32(os.O_RDWR | os.O_CREATE),
+		Mode:     0o644,
+	}, "src.bin", &srcOut); st != gofuse.OK {
+		t.Fatalf("Create src.bin: %v", st)
+	}
+	srcData := []byte("0123456789abcdef-copy-range-payload")
+	if _, st := v2.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: srcOut.NodeId},
+		Fh:       srcOut.Fh,
+		Offset:   0,
+	}, srcData); st != gofuse.OK {
+		t.Fatalf("Write src.bin: %v", st)
+	}
+	v2.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: srcOut.NodeId}, Fh: srcOut.Fh})
+
+	var dstOut gofuse.CreateOut
+	if st := v2.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID},
+		Flags:    uint32(os.O_RDWR | os.O_CREATE),
+		Mode:     0o644,
+	}, "dst.bin", &dstOut); st != gofuse.OK {
+		t.Fatalf("Create dst.bin: %v", st)
+	}
+	copied, st := v2.CopyFileRange(nil, &gofuse.CopyFileRangeIn{
+		InHeader:  gofuse.InHeader{NodeId: srcOut.NodeId},
+		FhIn:      0,
+		OffIn:     4,
+		NodeIdOut: dstOut.NodeId,
+		FhOut:     dstOut.Fh,
+		OffOut:    2,
+		Len:       12,
+	})
+	if st != gofuse.OK || copied != 12 {
+		t.Fatalf("CopyFileRange = (%d, %v), want (12, OK)", copied, st)
+	}
+	v2.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: dstOut.NodeId}, Fh: dstOut.Fh})
+
+	// Verify Lseek(SEEK_DATA / SEEK_HOLE / ENXIO) through all 6 layers.
+	var lseekOut gofuse.LseekOut
+	if st := v2.Lseek(nil, &gofuse.LseekIn{
+		InHeader: gofuse.InHeader{NodeId: dstOut.NodeId},
+		Offset:   2,
+		Whence:   3, // SEEK_DATA
+	}, &lseekOut); st != gofuse.OK || lseekOut.Offset != 2 {
+		t.Fatalf("Lseek SEEK_DATA = (%d, %v), want (2, OK)", lseekOut.Offset, st)
+	}
+	if st := v2.Lseek(nil, &gofuse.LseekIn{
+		InHeader: gofuse.InHeader{NodeId: dstOut.NodeId},
+		Offset:   2,
+		Whence:   4, // SEEK_HOLE
+	}, &lseekOut); st != gofuse.OK || lseekOut.Offset != 14 {
+		t.Fatalf("Lseek SEEK_HOLE = (%d, %v), want (14, OK)", lseekOut.Offset, st)
+	}
+	if st := v2.Lseek(nil, &gofuse.LseekIn{
+		InHeader: gofuse.InHeader{NodeId: dstOut.NodeId},
+		Offset:   14,
+		Whence:   3, // SEEK_DATA at EOF -> ENXIO
+	}, &lseekOut); st != gofuse.Status(syscall.ENXIO) {
+		t.Fatalf("Lseek SEEK_DATA at EOF = %v, want ENXIO", st)
+	}
+
+	if resp := v2.Drain(ctx); !resp.OK {
+		t.Fatalf("Drain failed: %+v", resp)
+	}
+	gotDst, ok := srv.rootFileData("dst.bin")
+	wantDst := append([]byte{0, 0}, srcData[4:16]...)
+	if !ok || !bytes.Equal(gotDst, wantDst) {
+		t.Fatalf("remote dst.bin = (%x, %v), want %x", gotDst, ok, wantDst)
+	}
+
+	// 3. Local overlay file uses zero-copy ReadResultFd via Adapter.Read.
+	var nmOut gofuse.EntryOut
+	if st := v2.Mkdir(nil, &gofuse.MkdirIn{
+		InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID},
+		Mode:     0o755,
+	}, "node_modules", &nmOut); st != gofuse.OK {
+		t.Fatalf("Mkdir node_modules: %v", st)
+	}
+	var locOut gofuse.CreateOut
+	if st := v2.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: nmOut.NodeId},
+		Flags:    uint32(os.O_RDWR | os.O_CREATE),
+		Mode:     0o644,
+	}, "bundle.js", &locOut); st != gofuse.OK {
+		t.Fatalf("Create node_modules/bundle.js: %v", st)
+	}
+	locPayload := []byte("export const zeroCopy = true;\n")
+	if _, st := v2.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: locOut.NodeId},
+		Fh:       locOut.Fh,
+		Offset:   0,
+	}, locPayload); st != gofuse.OK {
+		t.Fatalf("Write local file: %v", st)
+	}
+	readBuf := make([]byte, len(locPayload))
+	res, st := v2.Read(nil, &gofuse.ReadIn{
+		InHeader: gofuse.InHeader{NodeId: locOut.NodeId},
+		Fh:       locOut.Fh,
+		Offset:   0,
+		Size:     uint32(len(locPayload)),
+	}, readBuf)
+	if st != gofuse.OK {
+		t.Fatalf("Read local file: %v", st)
+	}
+	gotLocal, bst := res.Bytes(readBuf)
+	if bst != gofuse.OK || !bytes.Equal(gotLocal, locPayload) {
+		t.Fatalf("ReadResultFd bytes = (%q, %v), want %q", string(gotLocal), bst, string(locPayload))
+	}
+	res.Done()
+	v2.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: locOut.NodeId}, Fh: locOut.Fh})
+}

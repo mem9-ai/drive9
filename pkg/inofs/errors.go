@@ -33,6 +33,7 @@ var (
 	ErrDeadlock         = errors.New("inofs: resource deadlock avoided")
 	ErrCrossDev         = errors.New("inofs: cross-device link")
 	ErrBusy             = errors.New("inofs: device or resource busy")
+	ErrNXIO             = errors.New("inofs: no such device or address")
 )
 
 // ToErrno maps an inofs or context error into a POSIX syscall.Errno.
@@ -95,6 +96,8 @@ func ToErrno(err error) syscall.Errno {
 		return syscall.EXDEV
 	case errors.Is(err, ErrBusy):
 		return syscall.EBUSY
+	case errors.Is(err, ErrNXIO):
+		return syscall.ENXIO
 	default:
 		return syscall.EIO
 	}

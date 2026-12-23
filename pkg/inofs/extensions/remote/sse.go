@@ -31,6 +31,18 @@ func (f *FS) startSSELocked() {
 	}()
 }
 
+func (f *FS) publishEvent(ev inofs.CacheEvent) {
+	switch ev.Kind {
+	case inofs.EventResetAll:
+		f.clearReadPlans()
+	case inofs.EventAttrChanged, inofs.EventDataChanged, inofs.EventInodeRemoved:
+		if ev.Ino != 0 {
+			f.invalidateReadPlans(ev.Ino)
+		}
+	}
+	f.hub.Publish(ev)
+}
+
 func (f *FS) handleSSEDisconnected(ctx context.Context, err error) {
 	if ctx.Err() != nil {
 		return
@@ -38,7 +50,7 @@ func (f *FS) handleSSEDisconnected(ctx context.Context, err error) {
 	if err != nil {
 		f.cfg.Logger.Debug("v2 remote SSE disconnected, resetting caches", zap.Error(err))
 	}
-	f.hub.Publish(inofs.CacheEvent{
+	f.publishEvent(inofs.CacheEvent{
 		Kind:             inofs.EventResetAll,
 		KernelInvalidate: true,
 	})
@@ -50,7 +62,7 @@ func (f *FS) handleSSEEvent(change *client.ChangeEvent, reset *client.ResetEvent
 			return
 		}
 		if isFullResetEvent(reset) {
-			f.hub.Publish(inofs.CacheEvent{
+			f.publishEvent(inofs.CacheEvent{
 				Kind:             inofs.EventResetAll,
 				KernelInvalidate: reset.Reason != "initial_sync",
 			})
@@ -67,7 +79,7 @@ func (f *FS) handleSSEEvent(change *client.ChangeEvent, reset *client.ResetEvent
 	}
 	if !hasInodeIdentifiers(change.NodeID, change.ParentNodeID, change.EventMeta) {
 		// Graceful legacy fallback for path-only events emitted by older servers.
-		f.hub.Publish(inofs.CacheEvent{
+		f.publishEvent(inofs.CacheEvent{
 			Kind:             inofs.EventResetAll,
 			KernelInvalidate: false,
 		})
@@ -108,7 +120,7 @@ func (f *FS) dispatchInodeEvent(op, nodeID, parentNodeID string, meta *client.FS
 	switch strings.ToLower(op) {
 	case "delete", "unlink", "rmdir":
 		if hasIno {
-			f.hub.Publish(inofs.CacheEvent{
+			f.publishEvent(inofs.CacheEvent{
 				Kind:             inofs.EventInodeRemoved,
 				Ino:              ino,
 				ParentIno:        parentIno,
@@ -116,7 +128,7 @@ func (f *FS) dispatchInodeEvent(op, nodeID, parentNodeID string, meta *client.FS
 				KernelInvalidate: true,
 			})
 		} else if hasParent && srcName != "" {
-			f.hub.Publish(inofs.CacheEvent{
+			f.publishEvent(inofs.CacheEvent{
 				Kind:             inofs.EventEntryChanged,
 				ParentIno:        parentIno,
 				Name:             srcName,
@@ -124,7 +136,7 @@ func (f *FS) dispatchInodeEvent(op, nodeID, parentNodeID string, meta *client.FS
 			})
 		}
 		if hasParent {
-			f.hub.Publish(inofs.CacheEvent{
+			f.publishEvent(inofs.CacheEvent{
 				Kind:             inofs.EventDirChanged,
 				ParentIno:        parentIno,
 				KernelInvalidate: true,
@@ -134,14 +146,14 @@ func (f *FS) dispatchInodeEvent(op, nodeID, parentNodeID string, meta *client.FS
 	case "rename", "rename_file", "rename_dir", "move":
 		if hasParent {
 			if srcName != "" {
-				f.hub.Publish(inofs.CacheEvent{
+				f.publishEvent(inofs.CacheEvent{
 					Kind:             inofs.EventEntryChanged,
 					ParentIno:        parentIno,
 					Name:             srcName,
 					KernelInvalidate: true,
 				})
 			}
-			f.hub.Publish(inofs.CacheEvent{
+			f.publishEvent(inofs.CacheEvent{
 				Kind:             inofs.EventDirChanged,
 				ParentIno:        parentIno,
 				KernelInvalidate: true,
@@ -150,14 +162,14 @@ func (f *FS) dispatchInodeEvent(op, nodeID, parentNodeID string, meta *client.FS
 		if meta != nil && meta.DstParentNodeID != "" {
 			if dstParentIno, ok := f.nodes.inoOf(meta.DstParentNodeID); ok {
 				if meta.DstName != "" {
-					f.hub.Publish(inofs.CacheEvent{
+					f.publishEvent(inofs.CacheEvent{
 						Kind:             inofs.EventEntryChanged,
 						ParentIno:        dstParentIno,
 						Name:             meta.DstName,
 						KernelInvalidate: true,
 					})
 				}
-				f.hub.Publish(inofs.CacheEvent{
+				f.publishEvent(inofs.CacheEvent{
 					Kind:             inofs.EventDirChanged,
 					ParentIno:        dstParentIno,
 					KernelInvalidate: true,
@@ -169,7 +181,7 @@ func (f *FS) dispatchInodeEvent(op, nodeID, parentNodeID string, meta *client.FS
 		}
 		if meta != nil && meta.ReplacedNodeID != "" {
 			if repIno, ok := f.nodes.inoOf(meta.ReplacedNodeID); ok {
-				f.hub.Publish(inofs.CacheEvent{
+				f.publishEvent(inofs.CacheEvent{
 					Kind:             inofs.EventInodeRemoved,
 					Ino:              repIno,
 					KernelInvalidate: true,
@@ -177,7 +189,7 @@ func (f *FS) dispatchInodeEvent(op, nodeID, parentNodeID string, meta *client.FS
 			}
 		}
 		if hasIno {
-			f.hub.Publish(inofs.CacheEvent{
+			f.publishEvent(inofs.CacheEvent{
 				Kind:             inofs.EventAttrChanged,
 				Ino:              ino,
 				KernelInvalidate: true,
@@ -186,14 +198,14 @@ func (f *FS) dispatchInodeEvent(op, nodeID, parentNodeID string, meta *client.FS
 
 	case "setmeta", "setattr", "chmod":
 		if hasIno {
-			f.hub.Publish(inofs.CacheEvent{
+			f.publishEvent(inofs.CacheEvent{
 				Kind:             inofs.EventAttrChanged,
 				Ino:              ino,
 				KernelInvalidate: true,
 			})
 		}
 		if hasParent && srcName != "" {
-			f.hub.Publish(inofs.CacheEvent{
+			f.publishEvent(inofs.CacheEvent{
 				Kind:             inofs.EventEntryChanged,
 				ParentIno:        parentIno,
 				Name:             srcName,
@@ -203,7 +215,7 @@ func (f *FS) dispatchInodeEvent(op, nodeID, parentNodeID string, meta *client.FS
 
 	case "create", "mkdir", "symlink", "link":
 		if hasIno {
-			f.hub.Publish(inofs.CacheEvent{
+			f.publishEvent(inofs.CacheEvent{
 				Kind:             inofs.EventAttrChanged,
 				Ino:              ino,
 				KernelInvalidate: true,
@@ -211,14 +223,14 @@ func (f *FS) dispatchInodeEvent(op, nodeID, parentNodeID string, meta *client.FS
 		}
 		if hasParent {
 			if srcName != "" {
-				f.hub.Publish(inofs.CacheEvent{
+				f.publishEvent(inofs.CacheEvent{
 					Kind:             inofs.EventEntryChanged,
 					ParentIno:        parentIno,
 					Name:             srcName,
 					KernelInvalidate: true,
 				})
 			}
-			f.hub.Publish(inofs.CacheEvent{
+			f.publishEvent(inofs.CacheEvent{
 				Kind:             inofs.EventDirChanged,
 				ParentIno:        parentIno,
 				KernelInvalidate: true,
@@ -227,7 +239,7 @@ func (f *FS) dispatchInodeEvent(op, nodeID, parentNodeID string, meta *client.FS
 
 	default:
 		if hasIno {
-			f.hub.Publish(inofs.CacheEvent{
+			f.publishEvent(inofs.CacheEvent{
 				Kind:             inofs.EventDataChanged,
 				Ino:              ino,
 				KernelInvalidate: true,
@@ -235,14 +247,14 @@ func (f *FS) dispatchInodeEvent(op, nodeID, parentNodeID string, meta *client.FS
 		}
 		if hasParent {
 			if srcName != "" {
-				f.hub.Publish(inofs.CacheEvent{
+				f.publishEvent(inofs.CacheEvent{
 					Kind:             inofs.EventEntryChanged,
 					ParentIno:        parentIno,
 					Name:             srcName,
 					KernelInvalidate: true,
 				})
 			}
-			f.hub.Publish(inofs.CacheEvent{
+			f.publishEvent(inofs.CacheEvent{
 				Kind:             inofs.EventDirChanged,
 				ParentIno:        parentIno,
 				KernelInvalidate: true,

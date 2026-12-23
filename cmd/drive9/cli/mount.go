@@ -220,6 +220,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	prefetchTimeout := fs.Duration("readdir-prefetch-timeout", time.Second, "timeout for one readdir prefetch batch")
 	trustProcessLocalEvents := fs.Bool("trust-process-local-events", false, "allow revision-bound GetAttr dir-cache hits using process-local SSE freshness; only safe for single-server/sticky routing or cluster-wide event streams")
 	exclusive := fs.Bool("exclusive", false, "single-mount sole-writer mode: extends cache TTLs, disables remote SSE, enables readdir prefetch, and skips multi-mount open/create probes (unsafe with concurrent external writers)")
+	kernelWritebackCache := fs.Bool("kernel-writeback-cache", false, "opt-in Linux FUSE kernel writeback cache (FUSE_CAP_WRITEBACK_CACHE); requires --exclusive and writeback policy")
 	durability := fs.String("durability", string(fuseDurabilityAuto), "write durability: auto, interactive, fsync, close-sync, or write-sync")
 	extensions := fs.String("extensions", "", "comma-separated fs extensions in build-up order (core first, each entry wrapping the previous ones; chain assembly is the reverse, core the terminal; default: the full set). e.g. --extensions core for a minimal write-sync fs, or --extensions core,sse,cache,writeback for the durability stack")
 	wbSyncWindow := fs.String("writeback-sync-window", "1s", "write-back close staging durability: a duration bounds the power-loss window via a background WAL syncer (default 1s); \"0\"/\"off\" defers all fsyncs to fsync(2)/umount; \"close\" restores fsync-at-close staging (legacy power-loss-safe behavior; see issue #964)")
@@ -698,6 +699,14 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	if resolved == MountModeWebDAV && exclusiveGiven {
 		return fmt.Errorf("drive9 mount: --exclusive is only supported with --mode=fuse")
 	}
+	if *kernelWritebackCache {
+		if resolved == MountModeWebDAV {
+			return fmt.Errorf("drive9 mount: --kernel-writeback-cache is only supported with --mode=fuse")
+		}
+		if !*exclusive {
+			return fmt.Errorf("drive9 mount: --kernel-writeback-cache requires --exclusive")
+		}
+	}
 	if resolved == MountModeWebDAV && readCacheTTLGiven {
 		return fmt.Errorf("drive9 mount: --read-cache-ttl is only supported with --mode=fuse")
 	}
@@ -997,6 +1006,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		PrefetchTimeout:              *prefetchTimeout,
 		TrustLocalEvents:             *trustProcessLocalEvents,
 		Exclusive:                    *exclusive,
+		KernelWritebackCache:         *kernelWritebackCache,
 		SyncMode:                     syncModeVal,
 		WritePolicy:                  writePolicyVal,
 		Extensions:                   parseExtensionsFlag(*extensions),

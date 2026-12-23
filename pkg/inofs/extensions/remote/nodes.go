@@ -46,15 +46,21 @@ type nodeMeta struct {
 	contentLayout string
 }
 
+type dentryHintKey struct {
+	parentIno uint64
+	name      string
+}
+
 type nodeTable struct {
-	mu         sync.Mutex
-	maxNodes   int
-	defaultUID uint32
-	defaultGID uint32
-	nextIno    uint64
-	byIno      map[uint64]*nodeEntry
-	byNodeID   map[string]uint64
-	lru        *list.List
+	mu          sync.Mutex
+	maxNodes    int
+	defaultUID  uint32
+	defaultGID  uint32
+	nextIno     uint64
+	byIno       map[uint64]*nodeEntry
+	byNodeID    map[string]uint64
+	dentryHints map[dentryHintKey]uint64
+	lru         *list.List
 }
 
 func newNodeTable(maxNodes int, defaultUID, defaultGID uint32) *nodeTable {
@@ -62,13 +68,14 @@ func newNodeTable(maxNodes int, defaultUID, defaultGID uint32) *nodeTable {
 		maxNodes = defaultMaxNodes
 	}
 	return &nodeTable{
-		maxNodes:   maxNodes,
-		defaultUID: defaultUID,
-		defaultGID: defaultGID,
-		nextIno:    inofs.RootIno + 1,
-		byIno:      make(map[uint64]*nodeEntry),
-		byNodeID:   make(map[string]uint64),
-		lru:        list.New(),
+		maxNodes:    maxNodes,
+		defaultUID:  defaultUID,
+		defaultGID:  defaultGID,
+		nextIno:     inofs.RootIno + 1,
+		byIno:       make(map[uint64]*nodeEntry),
+		byNodeID:    make(map[string]uint64),
+		dentryHints: make(map[dentryHintKey]uint64),
+		lru:         list.New(),
 	}
 }
 
@@ -112,11 +119,17 @@ func (t *nodeTable) pinRoot(nodeID string, attr client.V2MetaAttr) inofs.Attr {
 }
 
 func (t *nodeTable) intern(attr client.V2MetaAttr, parentHint uint64) inofs.Attr {
+	out, _ := t.internWithPrevRev(attr, parentHint)
+	return out
+}
+
+func (t *nodeTable) internWithPrevRev(attr client.V2MetaAttr, parentHint uint64) (inofs.Attr, int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if existingIno, ok := t.byNodeID[attr.NodeID]; ok {
 		entry := t.byIno[existingIno]
+		prevRev := entry.revision
 		entry.applyV2Attr(attr)
 		if !entry.pinned && parentHint != 0 {
 			entry.parentIno = parentHint
@@ -124,7 +137,7 @@ func (t *nodeTable) intern(attr client.V2MetaAttr, parentHint uint64) inofs.Attr
 		if entry.lruElem != nil {
 			t.lru.MoveToFront(entry.lruElem)
 		}
-		return t.toInofsAttr(entry)
+		return t.toInofsAttr(entry), prevRev
 	}
 
 	ino := t.allocInoLocked()
@@ -138,7 +151,7 @@ func (t *nodeTable) intern(attr client.V2MetaAttr, parentHint uint64) inofs.Attr
 	t.byIno[ino] = entry
 	t.byNodeID[attr.NodeID] = ino
 	t.evictLocked()
-	return t.toInofsAttr(entry)
+	return t.toInofsAttr(entry), 0
 }
 
 func (t *nodeTable) allocInoLocked() uint64 {
@@ -246,6 +259,34 @@ func (t *nodeTable) setParentHint(ino, parentIno uint64) {
 	if entry, ok := t.byIno[ino]; ok && !entry.pinned {
 		entry.parentIno = parentIno
 	}
+}
+
+func (t *nodeTable) setDentryHint(parentIno uint64, name string, childIno uint64) {
+	if parentIno == 0 || name == "" || childIno == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if len(t.dentryHints) >= t.maxNodes {
+		clear(t.dentryHints)
+	}
+	t.dentryHints[dentryHintKey{parentIno: parentIno, name: name}] = childIno
+}
+
+func (t *nodeTable) takeDentryHint(parentIno uint64, name string) (uint64, bool) {
+	if parentIno == 0 || name == "" {
+		return 0, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	key := dentryHintKey{parentIno: parentIno, name: name}
+	ino, ok := t.dentryHints[key]
+	if ok {
+		delete(t.dentryHints, key)
+	}
+	return ino, ok
 }
 
 func (t *nodeTable) updateRevision(ino uint64, revision, size int64) {

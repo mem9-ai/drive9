@@ -73,6 +73,26 @@ func futimesLocal(*os.File, time.Time, time.Time) error {
 	return nil
 }
 
+func lseekLocal(f *os.File, offset int64, whence int) (int64, error) {
+	if offset < 0 || (whence != inofs.SeekData && whence != inofs.SeekHole) {
+		return 0, inofs.ErrInvalid
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return 0, mapOSError(err)
+	}
+	if info.IsDir() {
+		return 0, inofs.ErrIsDir
+	}
+	if offset >= info.Size() {
+		return 0, inofs.ErrNXIO
+	}
+	if whence == inofs.SeekData {
+		return offset, nil
+	}
+	return info.Size(), nil
+}
+
 func fallocateLocal(f *os.File, off, length int64, mode uint32) error {
 	info, err := f.Stat()
 	if err != nil {

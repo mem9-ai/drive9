@@ -68,6 +68,9 @@ var (
 	_ inofs.SpecialFS   = (*PosixFS)(nil)
 	_ inofs.LockFS      = (*PosixFS)(nil)
 	_ inofs.FallocateFS = (*PosixFS)(nil)
+	_ inofs.LseekFS     = (*PosixFS)(nil)
+	_ inofs.CopyRangeFS = (*PosixFS)(nil)
+	_ inofs.DirStreamFS = (*PosixFS)(nil)
 )
 
 // New wraps inner with PosixFS.
@@ -734,4 +737,76 @@ func (f *posixFile) Release(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// BackingFD forwards zero-copy splice FD access to the underlying open file
+// when this handle has not transitioned into an in-memory/spilled orphan.
+func (f *posixFile) BackingFD() (uintptr, bool) {
+	if f.released.Load() || f.inner == nil || f.fs.orphans.Contains(f.ino) {
+		return 0, false
+	}
+	fdp, ok := f.inner.(inofs.BackingFDProvider)
+	if !ok {
+		return 0, false
+	}
+	return fdp.BackingFD()
+}
+
+type posixPlainFS struct {
+	inofs.Filesystem
+}
+
+func (p *PosixFS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
+	if offset < 0 || (whence != inofs.SeekData && whence != inofs.SeekHole) {
+		return 0, inofs.ErrInvalid
+	}
+	if IsSpecialIno(ino) {
+		return 0, inofs.ErrInvalid
+	}
+	if p.orphans.Contains(ino) {
+		attr, err := p.GetAttr(ctx, ino)
+		if err != nil {
+			return 0, err
+		}
+		if offset >= attr.Size {
+			return 0, inofs.ErrNXIO
+		}
+		if whence == inofs.SeekData {
+			return offset, nil
+		}
+		return attr.Size, nil
+	}
+	return inofs.ForwardLseek(ctx, p.Inner, ino, offset, whence)
+}
+
+func (p *PosixFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+	if srcOff < 0 || dstOff < 0 || length < 0 {
+		return 0, inofs.ErrInvalid
+	}
+	if length == 0 {
+		return 0, nil
+	}
+	if IsSpecialIno(srcIno) || IsSpecialIno(dstIno) {
+		return 0, inofs.ErrInvalid
+	}
+	if p.orphans.Contains(srcIno) || p.orphans.Contains(dstIno) {
+		return inofs.ForwardCopyFileRange(ctx, posixPlainFS{p}, srcIno, srcOff, dstIno, dstOff, length)
+	}
+	return inofs.ForwardCopyFileRange(ctx, p.Inner, srcIno, srcOff, dstIno, dstOff, length)
+}
+
+func (p *PosixFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+	if IsSpecialIno(ino) {
+		return inofs.DirPage{}, inofs.ErrNotDir
+	}
+	if (!*p.cfg.EnableSpecials || len(p.specials.listDir(ino)) == 0) && p.Inner != nil {
+		if ds, ok := p.Inner.(inofs.DirStreamFS); ok {
+			return ds.ReadDirPage(ctx, ino, cursor, limit)
+		}
+	}
+	entries, err := p.ReadDir(ctx, ino)
+	if err != nil {
+		return inofs.DirPage{}, err
+	}
+	return inofs.PaginateDirEntries(entries, cursor, limit)
 }

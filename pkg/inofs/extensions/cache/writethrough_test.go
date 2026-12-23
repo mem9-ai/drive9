@@ -1,0 +1,1208 @@
+package cache
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
+	"github.com/mem9-ai/drive9/pkg/inofs"
+)
+
+/* Full-Capability Counting Test Backend */
+
+type fullCountingFS struct {
+	*countingFS
+
+	writeSegs     atomic.Int64
+	writeAts      atomic.Int64
+	readDirPages  atomic.Int64
+	lseeks        atomic.Int64
+	copyRanges    atomic.Int64
+	opaqueCursors bool
+	zeroRevision  bool
+
+	onWriteSegments func(ctx context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64)
+}
+
+var (
+	_ inofs.BatchWriter = (*fullCountingFS)(nil)
+	_ inofs.DirStreamFS = (*fullCountingFS)(nil)
+	_ inofs.LseekFS     = (*fullCountingFS)(nil)
+	_ inofs.CopyRangeFS = (*fullCountingFS)(nil)
+)
+
+func newFullCountingFS() *fullCountingFS {
+	return &fullCountingFS{countingFS: newCountingFS()}
+}
+
+func (f *fullCountingFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
+	f.writeAts.Add(1)
+	return f.mem.WriteAt(ctx, ino, off, data)
+}
+
+func (f *fullCountingFS) WriteSegments(ctx context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
+	f.writeSegs.Add(1)
+	attr, err := f.mem.WriteSegments(ctx, ino, segments, expectedSize)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	if f.onWriteSegments != nil {
+		f.onWriteSegments(ctx, ino, segments, expectedSize)
+	}
+	if f.zeroRevision {
+		attr.Revision = 0
+	}
+	return attr, nil
+}
+
+func (f *fullCountingFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+	f.readDirPages.Add(1)
+	rawCursor := cursor
+	if f.opaqueCursors && cursor != "" {
+		var idx int
+		if _, err := fmt.Sscanf(cursor, "tok-%d", &idx); err != nil {
+			return inofs.DirPage{}, inofs.ErrInvalid
+		}
+		rawCursor = strconv.Itoa(idx)
+	}
+	page, err := f.mem.ReadDirPage(ctx, ino, rawCursor, limit)
+	if err != nil {
+		return inofs.DirPage{}, err
+	}
+	if f.opaqueCursors && page.NextCursor != "" {
+		page.NextCursor = "tok-" + page.NextCursor
+	}
+	return page, nil
+}
+
+func (f *fullCountingFS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
+	f.lseeks.Add(1)
+	return f.mem.Lseek(ctx, ino, offset, whence)
+}
+
+func (f *fullCountingFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+	f.copyRanges.Add(1)
+	return f.mem.CopyFileRange(ctx, srcIno, srcOff, dstIno, dstOff, length)
+}
+
+func readAllViaCache(t *testing.T, ctx context.Context, cfs *CacheFS, ino uint64, size int64, chunk int) []byte {
+	t.Helper()
+	out := make([]byte, 0, size)
+	buf := make([]byte, chunk)
+	var off int64
+	for {
+		n, err := cfs.ReadAt(ctx, ino, off, buf)
+		if err != nil {
+			t.Fatalf("ReadAt(%d, %d): %v", ino, off, err)
+		}
+		if n == 0 {
+			break
+		}
+		out = append(out, buf[:n]...)
+		off += int64(n)
+	}
+	return out
+}
+
+/* Write-Through Localized Block Maintenance Tests */
+
+func TestCacheWriteThroughFullFileZeroBackendReads(t *testing.T) {
+	ctx := context.Background()
+	backend := newFullCountingFS()
+	diskDir := t.TempDir()
+	budget := membudget.New(32*1024*1024, membudget.ModeEnforce, nil)
+
+	cfs := New(backend, Config{
+		BlockSize:          256 * 1024,
+		MaxDataBytes:       16 * 1024 * 1024,
+		DiskCacheDir:       diskDir,
+		DiskCacheMaxBytes:  32 * 1024 * 1024,
+		DiskCacheFreeRatio: -1,
+		Budget:             budget,
+		ReadaheadBlocks:    -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	// Case 1: Brand-new file written via WriteSegments (multiple blocks + partial tail).
+	attr, f, err := cfs.Create(ctx, inofs.RootIno, "fresh.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_ = f.Release(ctx)
+
+	payload := makePatternPayload(1024*1024 + 12345) // 4 full 256 KiB blocks + 12345 B tail
+	sz := int64(len(payload))
+	committed, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+	if err != nil {
+		t.Fatalf("WriteSegments: %v", err)
+	}
+	if committed.Size != sz || committed.Revision <= attr.Revision {
+		t.Fatalf("unexpected committed attr: %+v", committed)
+	}
+
+	readsBefore := backend.readAts.Load()
+	got := readAllViaCache(t, ctx, cfs, attr.Ino, sz, 256*1024)
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("full write-through readback mismatch")
+	}
+	if backend.readAts.Load() != readsBefore {
+		t.Fatalf("expected 0 backend ReadAt calls after full write-through, got %d", backend.readAts.Load()-readsBefore)
+	}
+	if used := budget.UsedBy(membudget.ClassReadCache); used != sz {
+		t.Fatalf("read cache budget = %d, want %d", used, sz)
+	}
+
+	// Verify L2 disk cache was also populated by write-through: ResetAll clears L1,
+	// refresh attr so revision is known, and readback hits L2 with 0 backend reads!
+	backend.mem.EventHub().Publish(inofs.CacheEvent{Kind: inofs.EventResetAll})
+	if _, err := cfs.GetAttr(ctx, attr.Ino); err != nil {
+		t.Fatalf("getattr after reset: %v", err)
+	}
+	readsBefore = backend.readAts.Load()
+	got = readAllViaCache(t, ctx, cfs, attr.Ino, sz, 256*1024)
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("L2 write-through readback mismatch")
+	}
+	if backend.readAts.Load() != readsBefore {
+		t.Fatalf("expected 0 backend ReadAt calls via L2 after write-through, got %d", backend.readAts.Load()-readsBefore)
+	}
+
+	// Case 2: Cold attr (prevRev == 0) still populates completely-overwritten blocks!
+	attr2, f2, err := cfs.Create(ctx, inofs.RootIno, "cold.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create cold: %v", err)
+	}
+	_ = f2.Release(ctx)
+	cfs.meta.invalidateAttr(attr2.Ino)
+
+	// Adjacent 4 KiB segments filling a full 256 KiB block + overlapping segments (later wins).
+	segs := make([]inofs.WriteSegment, 0, 66)
+	want2 := makePatternPayload(256 * 1024)
+	for off := 0; off < 256*1024; off += 4096 {
+		segs = append(segs, inofs.WriteSegment{
+			Offset: int64(off),
+			Data:   append([]byte(nil), want2[off:off+4096]...),
+		})
+	}
+	override := bytes.Repeat([]byte{0xEE}, 1024)
+	segs = append(segs, inofs.WriteSegment{Offset: 5000, Data: override})
+	copy(want2[5000:6024], override)
+
+	sz2 := int64(len(want2))
+	if _, err := cfs.WriteSegments(ctx, attr2.Ino, segs, &sz2); err != nil {
+		t.Fatalf("WriteSegments adjacent+overlap: %v", err)
+	}
+	readsBefore = backend.readAts.Load()
+	got2 := readAllViaCache(t, ctx, cfs, attr2.Ino, sz2, 256*1024)
+	if !bytes.Equal(got2, want2) {
+		t.Fatalf("adjacent+overlap write-through readback mismatch")
+	}
+	if backend.readAts.Load() != readsBefore {
+		t.Fatalf("expected 0 backend reads for full-covered cold attr write, got %d", backend.readAts.Load()-readsBefore)
+	}
+
+	// Case 3: Direct CacheFS.WriteAt on BatchWriter inner routes through WriteSegments with 0 backend reads!
+	attr3, f3, err := cfs.Create(ctx, inofs.RootIno, "direct-writeat.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create writeat: %v", err)
+	}
+	_ = f3.Release(ctx)
+	want3 := makePatternPayload(512 * 1024)
+	if n, err := cfs.WriteAt(ctx, attr3.Ino, 0, want3); err != nil || n != len(want3) {
+		t.Fatalf("WriteAt: n=%d err=%v", n, err)
+	}
+	readsBefore = backend.readAts.Load()
+	got3 := readAllViaCache(t, ctx, cfs, attr3.Ino, int64(len(want3)), 256*1024)
+	if !bytes.Equal(got3, want3) {
+		t.Fatalf("WriteAt write-through readback mismatch")
+	}
+	if backend.readAts.Load() != readsBefore {
+		t.Fatalf("expected 0 backend reads after WriteAt on BatchWriter, got %d", backend.readAts.Load()-readsBefore)
+	}
+}
+
+func TestCacheWriteThroughPartialPatchIn2MiBFile(t *testing.T) {
+	ctx := context.Background()
+	backend := newFullCountingFS()
+	const (
+		blockSize = 256 * 1024
+		fileSize  = 2 * 1024 * 1024 // 8 blocks
+	)
+
+	cfs := New(backend, Config{
+		BlockSize:       blockSize,
+		MaxDataBytes:    16 * 1024 * 1024,
+		ReadaheadBlocks: -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	attr, f, err := cfs.Create(ctx, inofs.RootIno, "sqlite.db", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_ = f.Release(ctx)
+
+	expected := makePatternPayload(fileSize)
+	sz := int64(fileSize)
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: append([]byte(nil), expected...)}}, &sz); err != nil {
+		t.Fatalf("initial WriteSegments: %v", err)
+	}
+
+	// Patch a single 4 KiB page inside block 2 (offset 2*256 KiB + 4096).
+	patchOff := int64(2*blockSize + 4096)
+	patch := bytes.Repeat([]byte{0xA5}, 4096)
+	copy(expected[patchOff:patchOff+4096], patch)
+
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: patchOff, Data: patch}}, nil); err != nil {
+		t.Fatalf("patch WriteSegments: %v", err)
+	}
+
+	// Verify ALL 8 blocks (7 untouched + 1 COW-patched) serve from L1 with 0 backend reads!
+	readsBefore := backend.readAts.Load()
+	got := readAllViaCache(t, ctx, cfs, attr.Ino, fileSize, blockSize)
+	if !bytes.Equal(got, expected) {
+		t.Fatalf("2 MiB file content mismatch after 4 KiB partial patch")
+	}
+	if backend.readAts.Load() != readsBefore {
+		t.Fatalf("expected 0 backend reads across all 8 blocks after 4 KiB patch, got %d", backend.readAts.Load()-readsBefore)
+	}
+
+	// Patch spanning across block boundary (block 4 tail + block 5 head).
+	crossOff := int64(5*blockSize - 2048)
+	crossPatch := bytes.Repeat([]byte{0x5A}, 4096)
+	copy(expected[crossOff:crossOff+4096], crossPatch)
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: crossOff, Data: crossPatch}}, nil); err != nil {
+		t.Fatalf("cross-block patch WriteSegments: %v", err)
+	}
+	readsBefore = backend.readAts.Load()
+	got = readAllViaCache(t, ctx, cfs, attr.Ino, fileSize, blockSize)
+	if !bytes.Equal(got, expected) {
+		t.Fatalf("2 MiB file content mismatch after cross-block patch")
+	}
+	if backend.readAts.Load() != readsBefore {
+		t.Fatalf("expected 0 backend reads after cross-block patch, got %d", backend.readAts.Load()-readsBefore)
+	}
+
+	// Evict ONLY block 3 from L1, then patch 4 KiB in block 3: block 3 misses (1 backend read),
+	// while untouched blocks 0,1,2,4,5,6,7 stay 100% cache hit (0 backend reads for them!).
+	cfs.data.mu.Lock()
+	if elem, ok := cfs.data.blocks[blockKey{ino: attr.Ino, blockIdx: 3}]; ok {
+		cfs.data.removeElemLocked(elem)
+	}
+	cfs.data.mu.Unlock()
+
+	missPatchOff := int64(3*blockSize + 8192)
+	missPatch := bytes.Repeat([]byte{0xC3}, 4096)
+	copy(expected[missPatchOff:missPatchOff+4096], missPatch)
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: missPatchOff, Data: missPatch}}, nil); err != nil {
+		t.Fatalf("uncached-block patch WriteSegments: %v", err)
+	}
+	if cfs.data.hasBlock(attr.Ino, 3) {
+		t.Fatalf("partial patch on uncached block 3 must not invent a partial L1 entry")
+	}
+
+	readsBefore = backend.readAts.Load()
+	got = readAllViaCache(t, ctx, cfs, attr.Ino, fileSize, blockSize)
+	if !bytes.Equal(got, expected) {
+		t.Fatalf("content mismatch after patching evicted block 3")
+	}
+	if delta := backend.readAts.Load() - readsBefore; delta != 1 {
+		t.Fatalf("expected exactly 1 backend read (evicted block 3 only), got %d", delta)
+	}
+}
+
+func TestCacheWriteThroughConcurrentSSEInvalidatesConservatively(t *testing.T) {
+	ctx := context.Background()
+	backend := newFullCountingFS()
+	const blockSize = 4096
+
+	cfs := New(backend, Config{
+		BlockSize:       blockSize,
+		MaxDataBytes:    1024 * 1024,
+		ReadaheadBlocks: -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	attr, f, err := cfs.Create(ctx, inofs.RootIno, "sse-race.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_ = f.Release(ctx)
+
+	initial := makePatternPayload(4 * blockSize)
+	sz := int64(len(initial))
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: initial}}, &sz); err != nil {
+		t.Fatalf("seed write: %v", err)
+	}
+
+	// Simulate an external writer mutating BOTH block 0 (touched) and block 2 (untouched)
+	// and emitting EventDataChanged while our WriteSegments is in flight!
+	externalBlk0 := bytes.Repeat([]byte{0xF1}, blockSize)
+	externalBlk2 := bytes.Repeat([]byte{0xF2}, blockSize)
+	var once sync.Once
+	backend.onWriteSegments = func(_ context.Context, ino uint64, _ []inofs.WriteSegment, _ *int64) {
+		once.Do(func() {
+			if _, werr := backend.mem.WriteAt(ctx, ino, 0, externalBlk0); werr != nil {
+				t.Errorf("external write blk0: %v", werr)
+			}
+			if _, werr := backend.mem.WriteAt(ctx, ino, 2*blockSize, externalBlk2); werr != nil {
+				t.Errorf("external write blk2: %v", werr)
+			}
+			backend.mem.EventHub().Publish(inofs.CacheEvent{
+				Kind: inofs.EventDataChanged,
+				Ino:  ino,
+			})
+		})
+	}
+
+	localBlk0 := bytes.Repeat([]byte{0x11}, blockSize)
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: localBlk0}}, nil); err != nil {
+		t.Fatalf("local WriteSegments: %v", err)
+	}
+	backend.onWriteSegments = nil
+
+	// Untouched blocks MUST have been conservatively invalidated (never promoted!).
+	for blk := int64(0); blk < 4; blk++ {
+		if cfs.data.hasBlock(attr.Ino, blk) {
+			t.Fatalf("block %d should have been invalidated after concurrent SSE event", blk)
+		}
+	}
+
+	// Readback MUST return the external writer's latest bytes on both block 0 and block 2 (zero stale reads!).
+	got := readAllViaCache(t, ctx, cfs, attr.Ino, sz, blockSize)
+	if !bytes.Equal(got[:blockSize], externalBlk0) {
+		t.Fatalf("stale block 0 served after concurrent SSE event")
+	}
+	if !bytes.Equal(got[2*blockSize:3*blockSize], externalBlk2) {
+		t.Fatalf("stale block 2 served after concurrent SSE event")
+	}
+
+	// Also verify EventResetAll during WriteSegments invalidates conservatively.
+	var resetOnce sync.Once
+	externalReset := bytes.Repeat([]byte{0xE9}, blockSize)
+	backend.onWriteSegments = func(_ context.Context, ino uint64, _ []inofs.WriteSegment, _ *int64) {
+		resetOnce.Do(func() {
+			_, _ = backend.mem.WriteAt(ctx, ino, blockSize, externalReset)
+			backend.mem.EventHub().Publish(inofs.CacheEvent{Kind: inofs.EventResetAll})
+		})
+	}
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: bytes.Repeat([]byte{0x22}, blockSize)}}, nil); err != nil {
+		t.Fatalf("WriteSegments across EventResetAll: %v", err)
+	}
+	backend.onWriteSegments = nil
+
+	got = readAllViaCache(t, ctx, cfs, attr.Ino, sz, blockSize)
+	if !bytes.Equal(got[blockSize:2*blockSize], externalReset) {
+		t.Fatalf("stale block 1 served after concurrent EventResetAll")
+	}
+}
+
+func TestCacheWriteThroughConcurrentLocalWritersAndFallbacks(t *testing.T) {
+	ctx := context.Background()
+	backend := newFullCountingFS()
+	const blockSize = 4096
+
+	cfs := New(backend, Config{
+		BlockSize:       blockSize,
+		MaxDataBytes:    1024 * 1024,
+		ReadaheadBlocks: -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	attr, f, err := cfs.Create(ctx, inofs.RootIno, "concurrent.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_ = f.Release(ctx)
+
+	seed := makePatternPayload(4 * blockSize)
+	sz := int64(len(seed))
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seed}}, &sz); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// Overlap two local WriteSegments on the SAME inode using a barrier inside backend.
+	w1Entered := make(chan struct{})
+	w1Release := make(chan struct{})
+	var w1Done atomic.Bool
+	backend.onWriteSegments = func(_ context.Context, _ uint64, segs []inofs.WriteSegment, _ *int64) {
+		if len(segs) == 1 && segs[0].Offset == 0 {
+			close(w1Entered)
+			<-w1Release
+			w1Done.Store(true)
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: bytes.Repeat([]byte{0x71}, blockSize)}}, nil)
+	}()
+
+	<-w1Entered
+	// While W1 is paused inside backend, W2 commits to block 1.
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: blockSize, Data: bytes.Repeat([]byte{0x72}, blockSize)}}, nil); err != nil {
+		t.Fatalf("W2: %v", err)
+	}
+	close(w1Release)
+	wg.Wait()
+	backend.onWriteSegments = nil
+
+	// Final cached read MUST match backend exactly (zero stale reads).
+	wantBackend := make([]byte, sz)
+	if _, err := backend.mem.ReadAt(ctx, attr.Ino, 0, wantBackend); err != nil {
+		t.Fatalf("backend read: %v", err)
+	}
+	got := readAllViaCache(t, ctx, cfs, attr.Ino, sz, blockSize)
+	if !bytes.Equal(got, wantBackend) {
+		t.Fatalf("concurrent local writers produced stale cached bytes")
+	}
+
+	// Backend returning Revision == 0 must fall back safely to full inode invalidation.
+	backend.zeroRevision = true
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: bytes.Repeat([]byte{0x88}, blockSize)}}, nil); err != nil {
+		t.Fatalf("zero-rev WriteSegments: %v", err)
+	}
+	backend.zeroRevision = false
+	for blk := int64(0); blk < 4; blk++ {
+		if cfs.data.hasBlock(attr.Ino, blk) {
+			t.Fatalf("expected block %d invalidated when backend returns Revision=0", blk)
+		}
+	}
+
+	// Non-BatchWriter inner WriteAt invalidates touched range + preceding partial block cleanly.
+	plainBackend := newCountingFS()
+	plainCFS := New(plainBackend, Config{
+		BlockSize:       blockSize,
+		MaxDataBytes:    1024 * 1024,
+		ReadaheadBlocks: -1,
+	})
+	t.Cleanup(func() { _ = plainCFS.Stop(ctx) })
+
+	pa, pf, err := plainBackend.mem.Create(ctx, inofs.RootIno, "plain.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create plain: %v", err)
+	}
+	_ = pf.Release(ctx)
+	if _, err := plainBackend.mem.WriteAt(ctx, pa.Ino, 0, bytes.Repeat([]byte{'A'}, 1000)); err != nil {
+		t.Fatalf("seed plain: %v", err)
+	}
+	// Warm partial block 0 (1000 bytes).
+	buf := make([]byte, blockSize)
+	if n, err := plainCFS.ReadAt(ctx, pa.Ino, 0, buf); err != nil || n != 1000 {
+		t.Fatalf("warm plain: n=%d err=%v", n, err)
+	}
+	// Sparse WriteAt at block 2 (offset 8192) extends file past partial block 0.
+	if _, err := plainCFS.WriteAt(ctx, pa.Ino, 2*blockSize, bytes.Repeat([]byte{'Z'}, blockSize)); err != nil {
+		t.Fatalf("plain WriteAt: %v", err)
+	}
+	gotPlain := readAllViaCache(t, ctx, plainCFS, pa.Ino, 3*blockSize, blockSize)
+	if len(gotPlain) != 3*blockSize {
+		t.Fatalf("plain sparse read length = %d, want %d", len(gotPlain), 3*blockSize)
+	}
+	if !bytes.Equal(gotPlain[:1000], bytes.Repeat([]byte{'A'}, 1000)) ||
+		!bytes.Equal(gotPlain[1000:2*blockSize], make([]byte, 2*blockSize-1000)) ||
+		!bytes.Equal(gotPlain[2*blockSize:], bytes.Repeat([]byte{'Z'}, blockSize)) {
+		t.Fatalf("plain WriteAt sparse content mismatch")
+	}
+}
+
+func TestCacheWriteThroughMaxFileSize(t *testing.T) {
+	ctx := context.Background()
+	backend := newFullCountingFS()
+	const blockSize = 4096
+
+	cfs := New(backend, Config{
+		BlockSize:       blockSize,
+		MaxDataBytes:    1024 * 1024,
+		MaxFileSize:     2 * blockSize,
+		ReadaheadBlocks: -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	attr, f, err := cfs.Create(ctx, inofs.RootIno, "grow.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_ = f.Release(ctx)
+
+	small := makePatternPayload(blockSize)
+	s1 := int64(len(small))
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: small}}, &s1); err != nil {
+		t.Fatalf("small write: %v", err)
+	}
+	if !cfs.data.hasBlock(attr.Ino, 0) {
+		t.Fatalf("expected block 0 cached while size <= MaxFileSize")
+	}
+
+	// Growing past MaxFileSize must evict existing L1 blocks and skip admitting new ones.
+	big := makePatternPayload(3 * blockSize)
+	s2 := int64(len(big))
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: big}}, &s2); err != nil {
+		t.Fatalf("big write: %v", err)
+	}
+	for blk := int64(0); blk < 3; blk++ {
+		if cfs.data.hasBlock(attr.Ino, blk) {
+			t.Fatalf("expected block %d evicted/skipped when size > MaxFileSize", blk)
+		}
+	}
+}
+
+func TestCacheTruncateShrinkGrowAndSparseWritePreservation(t *testing.T) {
+	ctx := context.Background()
+	backend := newFullCountingFS()
+	budget := membudget.New(32*1024*1024, membudget.ModeEnforce, nil)
+	const blockSize = 256 * 1024
+
+	cfs := New(backend, Config{
+		BlockSize:       blockSize,
+		MaxDataBytes:    16 * 1024 * 1024,
+		Budget:          budget,
+		ReadaheadBlocks: -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	attr, f, err := cfs.Create(ctx, inofs.RootIno, "trunc.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_ = f.Release(ctx)
+
+	orig := makePatternPayload(2 * 1024 * 1024) // 8 blocks
+	origSize := int64(len(orig))
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: orig}}, &origSize); err != nil {
+		t.Fatalf("seed write: %v", err)
+	}
+
+	// 1. Truncate shrink: 2 MiB -> 300 KiB (block 0 full preserved, block 1 trimmed to 44 KiB, blocks 2..7 evicted).
+	shrinkSize := int64(300 * 1024)
+	if _, err := cfs.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Size: &shrinkSize}); err != nil {
+		t.Fatalf("truncate shrink: %v", err)
+	}
+	for blk := int64(2); blk < 8; blk++ {
+		if cfs.data.hasBlock(attr.Ino, blk) {
+			t.Fatalf("truncated tail block %d still present in L1", blk)
+		}
+	}
+	if used := budget.UsedBy(membudget.ClassReadCache); used != shrinkSize {
+		t.Fatalf("budget after shrink = %d, want %d", used, shrinkSize)
+	}
+	readsBefore := backend.readAts.Load()
+	got := readAllViaCache(t, ctx, cfs, attr.Ino, shrinkSize, blockSize)
+	if !bytes.Equal(got, orig[:shrinkSize]) {
+		t.Fatalf("post-shrink content mismatch")
+	}
+	if backend.readAts.Load() != readsBefore {
+		t.Fatalf("expected 0 backend reads after truncate shrink, got %d", backend.readAts.Load()-readsBefore)
+	}
+
+	// 2. Truncate grow (sparse): 300 KiB -> 1 MiB.
+	// Block 0 preserved, block 1 zero-extended from 44 KiB to 256 KiB (both 0 backend reads!).
+	growSize := int64(1024 * 1024)
+	if _, err := cfs.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Size: &growSize}); err != nil {
+		t.Fatalf("truncate grow: %v", err)
+	}
+	readsBefore = backend.readAts.Load()
+	firstHalf := make([]byte, 2*blockSize)
+	n, err := cfs.ReadAt(ctx, attr.Ino, 0, firstHalf)
+	if err != nil || n != len(firstHalf) {
+		t.Fatalf("read first 512 KiB after grow: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(firstHalf[:shrinkSize], orig[:shrinkSize]) ||
+		!bytes.Equal(firstHalf[shrinkSize:], make([]byte, len(firstHalf)-int(shrinkSize))) {
+		t.Fatalf("zero-extended block 1 mismatch after truncate grow")
+	}
+	if backend.readAts.Load() != readsBefore {
+		t.Fatalf("expected 0 backend reads on blocks 0..1 after truncate grow, got %d", backend.readAts.Load()-readsBefore)
+	}
+	// Blocks 2..3 read zeros from backend.
+	secondHalf := make([]byte, 2*blockSize)
+	n, err = cfs.ReadAt(ctx, attr.Ino, 2*blockSize, secondHalf)
+	if err != nil || n != len(secondHalf) || !bytes.Equal(secondHalf, make([]byte, len(secondHalf))) {
+		t.Fatalf("sparse grown tail mismatch: n=%d err=%v", n, err)
+	}
+
+	// 3. Truncate to 0 clears all cached blocks and budget.
+	var zero int64
+	if _, err := cfs.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Size: &zero}); err != nil {
+		t.Fatalf("truncate to zero: %v", err)
+	}
+	if used := budget.UsedBy(membudget.ClassReadCache); used != 0 {
+		t.Fatalf("expected 0 read cache budget after truncate to 0, got %d", used)
+	}
+
+	// 4. Sparse WriteSegments past partial block 0 zero-extends block 0 and caches block 2!
+	part := bytes.Repeat([]byte{'P'}, 1000)
+	partSz := int64(len(part))
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: part}}, &partSz); err != nil {
+		t.Fatalf("write partial blk0: %v", err)
+	}
+	blk2Data := bytes.Repeat([]byte{'Q'}, blockSize)
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 2 * blockSize, Data: blk2Data}}, nil); err != nil {
+		t.Fatalf("sparse write blk2: %v", err)
+	}
+	readsBefore = backend.readAts.Load()
+	b0 := make([]byte, blockSize)
+	if n, err := cfs.ReadAt(ctx, attr.Ino, 0, b0); err != nil || n != blockSize {
+		t.Fatalf("read zero-extended blk0: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(b0[:1000], part) || !bytes.Equal(b0[1000:], make([]byte, blockSize-1000)) {
+		t.Fatalf("blk0 sparse zero-extension mismatch")
+	}
+	b2 := make([]byte, blockSize)
+	if n, err := cfs.ReadAt(ctx, attr.Ino, 2*blockSize, b2); err != nil || n != blockSize || !bytes.Equal(b2, blk2Data) {
+		t.Fatalf("read written blk2: n=%d err=%v", n, err)
+	}
+	if backend.readAts.Load() != readsBefore {
+		t.Fatalf("expected 0 backend reads for zero-extended blk0 and written blk2, got %d", backend.readAts.Load()-readsBefore)
+	}
+}
+
+/* Refcounted Buffer Pool & Concurrency Stress Tests */
+
+func TestBufPoolClassesRefcountingAndZeroing(t *testing.T) {
+	pool := newBlockBufPool()
+
+	cases := []struct {
+		size      int
+		wantClass int
+	}{
+		{0, -1},
+		{1, 0},
+		{4096, 0},
+		{4097, 1},
+		{16384, 1},
+		{65536, 2},
+		{262144, 3},
+		{1048576, 4},
+		{4194304, 5},
+		{4194305, -1},
+	}
+	for _, tc := range cases {
+		if got := classForSize(tc.size); got != tc.wantClass {
+			t.Fatalf("classForSize(%d) = %d, want %d", tc.size, got, tc.wantClass)
+		}
+	}
+
+	b1 := pool.get(4096)
+	if b1.Len() != 4096 || b1.classIdx != 0 {
+		t.Fatalf("unexpected buf: len=%d class=%d", b1.Len(), b1.classIdx)
+	}
+	for i := range b1.data {
+		b1.data[i] = 0xAB
+	}
+
+	// Retain keeps backing alive even after first Release.
+	b1.Retain()
+	b1.Release()
+	if b1.backing == nil || b1.Bytes()[0] != 0xAB {
+		t.Fatalf("buffer prematurely released while second ref held")
+	}
+	b1.Release()
+	if b1.backing != nil {
+		t.Fatalf("expected backing cleared after last Release")
+	}
+
+	// getZeroed must always zero any reused pooled slice.
+	b2 := pool.getZeroed(4096)
+	for i, v := range b2.Bytes() {
+		if v != 0 {
+			t.Fatalf("getZeroed byte[%d] = %x, want 0", i, v)
+		}
+	}
+	b2.Release()
+
+	// Oversized (> 4 MiB) allocation works cleanly without pooling.
+	big := pool.get(4*1024*1024 + 1024)
+	if big.classIdx != -1 || big.Len() != 4*1024*1024+1024 {
+		t.Fatalf("oversized buf: len=%d class=%d", big.Len(), big.classIdx)
+	}
+	big.Release()
+}
+
+func TestCacheBufPoolConcurrentReadEvictWriteStress(t *testing.T) {
+	ctx := context.Background()
+	backend := newFullCountingFS()
+	const (
+		blockSize = 4096
+		numBlocks = 16
+		fileSize  = numBlocks * blockSize
+	)
+	// Tight L1 + tight budget forces constant eviction & pool reuse under concurrency.
+	budget := membudget.New(32*1024, membudget.ModeEnforce, nil)
+	cfs := New(backend, Config{
+		BlockSize:               blockSize,
+		MaxDataBytes:            24 * 1024,
+		Budget:                  budget,
+		ParallelReadConcurrency: 4,
+		ReadaheadBlocks:         2,
+	})
+
+	attr, f, err := cfs.Create(ctx, inofs.RootIno, "stress.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_ = f.Release(ctx)
+
+	seed := make([]byte, fileSize)
+	for blk := range numBlocks {
+		fill := byte(blk + 1)
+		copy(seed[blk*blockSize:(blk+1)*blockSize], bytes.Repeat([]byte{fill}, blockSize))
+	}
+	sz := int64(fileSize)
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seed}}, &sz); err != nil {
+		t.Fatalf("seed write: %v", err)
+	}
+
+	stopCh := make(chan struct{})
+	errCh := make(chan error, 32)
+	var wg sync.WaitGroup
+
+	// Readers constantly reading single- and multi-block slices.
+	for r := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			buf := make([]byte, 3*blockSize)
+			for i := 0; ; i++ {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				blk := int64((id + i) % (numBlocks - 2))
+				n, rerr := cfs.ReadAt(ctx, attr.Ino, blk*blockSize, buf)
+				if rerr != nil {
+					errCh <- rerr
+					return
+				}
+				// Every single block in our workload is written uniformly with one byte value!
+				// If a pooled buffer were ever reused while a reader held it, we'd see torn bytes or -race!
+				for b := 0; b*blockSize < n; b++ {
+					end := min((b+1)*blockSize, n)
+					chunk := buf[b*blockSize : end]
+					first := chunk[0]
+					for _, v := range chunk {
+						if v != first {
+							errCh <- fmt.Errorf("torn/corrupted block bytes detected at blk=%d", blk+int64(b))
+							return
+						}
+					}
+				}
+			}
+		}(r)
+	}
+
+	// Writers performing full-block updates + partial uniform block updates.
+	for w := range 3 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				blk := int64((id*5 + i) % numBlocks)
+				val := byte((i+id)%200 + 1)
+				data := bytes.Repeat([]byte{val}, blockSize)
+				if _, werr := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: blk * blockSize, Data: data}}, nil); werr != nil {
+					errCh <- werr
+					return
+				}
+			}
+		}(w)
+	}
+
+	// Evictor / budget pressure / ResetAll stressor.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			if i%5 == 0 {
+				backend.mem.EventHub().Publish(inofs.CacheEvent{Kind: inofs.EventResetAll})
+			} else {
+				if err := budget.Acquire(membudget.ClassWriteBuffer, 24*1024); err == nil {
+					budget.Release(membudget.ClassWriteBuffer, 24*1024)
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	time.Sleep(250 * time.Millisecond)
+	close(stopCh)
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatalf("stress error: %v", e)
+	}
+
+	if err := cfs.Stop(ctx); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if used := budget.UsedBy(membudget.ClassReadCache); used != 0 {
+		t.Fatalf("leaked read cache budget after stress Stop: %d", used)
+	}
+}
+
+/* Optional Interface Forwarding Tests (DirStreamFS, LseekFS, CopyRangeFS) */
+
+func TestCacheReadDirPageHitStreamingMissAndFallback(t *testing.T) {
+	ctx := context.Background()
+
+	// Part 1: DirStreamFS backend with opaque cursors.
+	backend := newFullCountingFS()
+	backend.opaqueCursors = true
+	for i := range 5 {
+		name := fmt.Sprintf("f-%02d.txt", i)
+		_, f, err := backend.mem.Create(ctx, inofs.RootIno, name, 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		_, _ = f.WriteAt(ctx, 0, []byte(name))
+		_ = f.Release(ctx)
+	}
+
+	cfs := New(backend, Config{
+		EntryTTL:        5 * time.Second,
+		AttrTTL:         5 * time.Second,
+		ReadaheadBlocks: -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	// Cold streaming miss (limit=2) delegates directly to backend ReadDirPage, never ReadDir!
+	var streamed []inofs.DirEntry
+	cursor := ""
+	for {
+		page, err := cfs.ReadDirPage(ctx, inofs.RootIno, cursor, 2)
+		if err != nil {
+			t.Fatalf("streaming ReadDirPage(%q): %v", cursor, err)
+		}
+		streamed = append(streamed, page.Entries...)
+		if page.NextCursor == "" {
+			break
+		}
+		cursor = page.NextCursor
+	}
+	if len(streamed) != 5 {
+		t.Fatalf("streamed count = %d, want 5", len(streamed))
+	}
+	if backend.readDirs.Load() != 0 || backend.readDirPages.Load() != 3 {
+		t.Fatalf("expected 0 ReadDir and 3 ReadDirPage RPCs, got readDirs=%d readDirPages=%d",
+			backend.readDirs.Load(), backend.readDirPages.Load())
+	}
+	// Streaming pages warmed child Attrs!
+	getAttrsBefore := backend.getAttrs.Load()
+	for _, entry := range streamed {
+		if _, err := cfs.GetAttr(ctx, entry.Ino); err != nil {
+			t.Fatalf("GetAttr(%d): %v", entry.Ino, err)
+		}
+	}
+	if backend.getAttrs.Load() != getAttrsBefore {
+		t.Fatalf("expected 0 backend GetAttr calls for children warmed by ReadDirPage, got %d",
+			backend.getAttrs.Load()-getAttrsBefore)
+	}
+
+	// Single-page ReadDirPage (cursor=="" && NextCursor=="") caches complete directory!
+	pageAll, err := cfs.ReadDirPage(ctx, inofs.RootIno, "", 100)
+	if err != nil || len(pageAll.Entries) != 5 || pageAll.NextCursor != "" {
+		t.Fatalf("single-page ReadDirPage: len=%d next=%q err=%v", len(pageAll.Entries), pageAll.NextCursor, err)
+	}
+	pagesBefore := backend.readDirPages.Load()
+	dirsBefore := backend.readDirs.Load()
+
+	// Now paginated ReadDirPage hits cached complete directory with 0 backend RPCs!
+	var cachedNames []string
+	cursor = ""
+	for {
+		page, err := cfs.ReadDirPage(ctx, inofs.RootIno, cursor, 2)
+		if err != nil {
+			t.Fatalf("cached ReadDirPage(%q): %v", cursor, err)
+		}
+		for _, e := range page.Entries {
+			cachedNames = append(cachedNames, e.Name)
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		cursor = page.NextCursor
+	}
+	if len(cachedNames) != 5 {
+		t.Fatalf("cached paginated names = %v, want 5", cachedNames)
+	}
+	if backend.readDirPages.Load() != pagesBefore || backend.readDirs.Load() != dirsBefore {
+		t.Fatalf("expected 0 backend RPCs on cached ReadDirPage, got readDirPages=%d readDirs=%d",
+			backend.readDirPages.Load()-pagesBefore, backend.readDirs.Load()-dirsBefore)
+	}
+
+	// Cache-cursor TTL expiry mid-iteration falls back cleanly via ReadDir instead of sending synthetic cursor!
+	p1, err := cfs.ReadDirPage(ctx, inofs.RootIno, "", 2)
+	if err != nil || p1.NextCursor == "" {
+		t.Fatalf("cached page 1: next=%q err=%v", p1.NextCursor, err)
+	}
+	cfs.meta.invalidateDirListingOnly(inofs.RootIno)
+	p2, err := cfs.ReadDirPage(ctx, inofs.RootIno, p1.NextCursor, 2)
+	if err != nil || len(p2.Entries) != 2 || p2.Entries[0].Name != "f-02.txt" {
+		t.Fatalf("post-expiry cache cursor page 2: entries=%+v err=%v", p2.Entries, err)
+	}
+
+	// Part 2: Non-DirStreamFS backend falls back to ReadDir and paginates in memory.
+	plainBackend := newCountingFS()
+	for i := range 3 {
+		_, f, err := plainBackend.mem.Create(ctx, inofs.RootIno, fmt.Sprintf("p-%d", i), 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create plain %d: %v", i, err)
+		}
+		_ = f.Release(ctx)
+	}
+	plainCFS := New(plainBackend, Config{ReadaheadBlocks: -1})
+	t.Cleanup(func() { _ = plainCFS.Stop(ctx) })
+
+	var plainGot []string
+	cursor = ""
+	for {
+		page, err := plainCFS.ReadDirPage(ctx, inofs.RootIno, cursor, 2)
+		if err != nil {
+			t.Fatalf("fallback ReadDirPage(%q): %v", cursor, err)
+		}
+		for _, e := range page.Entries {
+			plainGot = append(plainGot, e.Name)
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		cursor = page.NextCursor
+	}
+	if len(plainGot) != 3 || plainBackend.readDirs.Load() != 1 {
+		t.Fatalf("fallback ReadDirPage: names=%v readDirs=%d", plainGot, plainBackend.readDirs.Load())
+	}
+}
+
+func TestCacheLseekAndCopyFileRange(t *testing.T) {
+	ctx := context.Background()
+	backend := newFullCountingFS()
+	cfs := New(backend, Config{
+		BlockSize:       4096,
+		MaxDataBytes:    1024 * 1024,
+		ReadaheadBlocks: -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	srcAttr, sf, err := cfs.Create(ctx, inofs.RootIno, "src.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create src: %v", err)
+	}
+	_ = sf.Release(ctx)
+	dstAttr, df, err := cfs.Create(ctx, inofs.RootIno, "dst.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create dst: %v", err)
+	}
+	_ = df.Release(ctx)
+
+	srcPayload := makePatternPayload(8192)
+	srcSz := int64(len(srcPayload))
+	if _, err := cfs.WriteSegments(ctx, srcAttr.Ino, []inofs.WriteSegment{{Offset: 0, Data: srcPayload}}, &srcSz); err != nil {
+		t.Fatalf("write src: %v", err)
+	}
+	dstInitial := bytes.Repeat([]byte{'D'}, 8192)
+	dstSz := int64(len(dstInitial))
+	if _, err := cfs.WriteSegments(ctx, dstAttr.Ino, []inofs.WriteSegment{{Offset: 0, Data: dstInitial}}, &dstSz); err != nil {
+		t.Fatalf("write dst: %v", err)
+	}
+
+	// Lseek delegates to LseekFS backend.
+	off, err := cfs.Lseek(ctx, srcAttr.Ino, 1234, inofs.SeekData)
+	if err != nil || off != 1234 {
+		t.Fatalf("Lseek SEEK_DATA: off=%d err=%v", off, err)
+	}
+	off, err = cfs.Lseek(ctx, srcAttr.Ino, 1234, inofs.SeekHole)
+	if err != nil || off != srcSz {
+		t.Fatalf("Lseek SEEK_HOLE: off=%d err=%v", off, err)
+	}
+	if _, err := cfs.Lseek(ctx, srcAttr.Ino, srcSz, inofs.SeekData); !errors.Is(err, inofs.ErrNXIO) {
+		t.Fatalf("Lseek at EOF: err=%v, want ErrNXIO", err)
+	}
+	if _, err := cfs.Lseek(ctx, srcAttr.Ino, -1, inofs.SeekData); !errors.Is(err, inofs.ErrInvalid) {
+		t.Fatalf("Lseek negative offset: err=%v, want ErrInvalid", err)
+	}
+	if backend.lseeks.Load() != 3 {
+		t.Fatalf("expected 3 backend Lseek calls, got %d", backend.lseeks.Load())
+	}
+
+	// CopyFileRange delegates to CopyRangeFS, invalidates dstIno cache, and keeps srcIno hot!
+	copied, err := cfs.CopyFileRange(ctx, srcAttr.Ino, 1024, dstAttr.Ino, 2048, 4096)
+	if err != nil || copied != 4096 {
+		t.Fatalf("CopyFileRange: copied=%d err=%v", copied, err)
+	}
+	if backend.copyRanges.Load() != 1 {
+		t.Fatalf("expected 1 backend CopyFileRange call, got %d", backend.copyRanges.Load())
+	}
+
+	// srcIno must still be cached (0 backend reads).
+	readsBefore := backend.readAts.Load()
+	gotSrc := readAllViaCache(t, ctx, cfs, srcAttr.Ino, srcSz, 4096)
+	if !bytes.Equal(gotSrc, srcPayload) || backend.readAts.Load() != readsBefore {
+		t.Fatalf("srcIno should remain cached after CopyFileRange: extraReads=%d", backend.readAts.Load()-readsBefore)
+	}
+
+	// dstIno MUST reflect copied bytes (zero stale data!).
+	wantDst := append([]byte(nil), dstInitial...)
+	copy(wantDst[2048:2048+4096], srcPayload[1024:1024+4096])
+	gotDst := readAllViaCache(t, ctx, cfs, dstAttr.Ino, dstSz, 4096)
+	if !bytes.Equal(gotDst, wantDst) {
+		t.Fatalf("dstIno content mismatch after CopyFileRange")
+	}
+
+	// Also verify fallback on non-LseekFS / non-CopyRangeFS inner (countingFS).
+	plainBackend := newCountingFS()
+	plainCFS := New(plainBackend, Config{BlockSize: 4096, ReadaheadBlocks: -1})
+	t.Cleanup(func() { _ = plainCFS.Stop(ctx) })
+	pSrc, pf1, err := plainCFS.Create(ctx, inofs.RootIno, "psrc", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create psrc: %v", err)
+	}
+	_, _ = pf1.WriteAt(ctx, 0, []byte("hello-world"))
+	_ = pf1.Release(ctx)
+	pDst, pf2, err := plainCFS.Create(ctx, inofs.RootIno, "pdst", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create pdst: %v", err)
+	}
+	_, _ = pf2.WriteAt(ctx, 0, []byte("00000000000"))
+	_ = pf2.Release(ctx)
+	// Warm pdst cache before fallback CopyFileRange.
+	tmp := make([]byte, 16)
+	if _, err := plainCFS.ReadAt(ctx, pDst.Ino, 0, tmp); err != nil {
+		t.Fatalf("warm pdst: %v", err)
+	}
+	if off, err := plainCFS.Lseek(ctx, pSrc.Ino, 0, inofs.SeekHole); err != nil || off != 11 {
+		t.Fatalf("fallback Lseek: off=%d err=%v", off, err)
+	}
+	if n, err := plainCFS.CopyFileRange(ctx, pSrc.Ino, 6, pDst.Ino, 0, 5); err != nil || n != 5 {
+		t.Fatalf("fallback CopyFileRange: n=%d err=%v", n, err)
+	}
+	n, err := plainCFS.ReadAt(ctx, pDst.Ino, 0, tmp)
+	if err != nil || string(tmp[:n]) != "world000000" {
+		t.Fatalf("fallback CopyFileRange dst read = %q err=%v, want world000000", string(tmp[:n]), err)
+	}
+}
+
+/* Benchmarks */
+
+func BenchmarkCacheSequentialReadHit(b *testing.B) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	cfs := New(mem, Config{
+		BlockSize:       256 * 1024,
+		MaxDataBytes:    64 * 1024 * 1024,
+		ReadaheadBlocks: -1,
+	})
+	b.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	attr, f, err := cfs.Create(ctx, inofs.RootIno, "bench.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		b.Fatalf("create: %v", err)
+	}
+	_ = f.Release(ctx)
+
+	payload := makePatternPayload(2 * 1024 * 1024)
+	sz := int64(len(payload))
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz); err != nil {
+		b.Fatalf("WriteSegments: %v", err)
+	}
+
+	dst := make([]byte, 256*1024)
+	b.SetBytes(int64(len(dst)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		off := int64(i%8) * 256 * 1024
+		if _, err := cfs.ReadAt(ctx, attr.Ino, off, dst); err != nil {
+			b.Fatalf("ReadAt: %v", err)
+		}
+	}
+}
+
+func BenchmarkCacheSequentialReadMissPooled(b *testing.B) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	// Small L1 (512 KiB) cycling through a 2 MiB file forces continuous eviction + bufpool reuse.
+	cfs := New(mem, Config{
+		BlockSize:               256 * 1024,
+		MaxDataBytes:            512 * 1024,
+		ParallelReadConcurrency: 1,
+		ReadaheadBlocks:         -1,
+	})
+	b.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	attr, f, err := mem.Create(ctx, inofs.RootIno, "churn.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		b.Fatalf("create: %v", err)
+	}
+	_, _ = f.WriteAt(ctx, 0, makePatternPayload(2*1024*1024))
+	_ = f.Release(ctx)
+
+	dst := make([]byte, 256*1024)
+	b.SetBytes(int64(len(dst)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		off := int64(i%8) * 256 * 1024
+		if _, err := cfs.ReadAt(ctx, attr.Ino, off, dst); err != nil {
+			b.Fatalf("ReadAt: %v", err)
+		}
+	}
+}
+
+func BenchmarkCacheWriteThroughPatch4K(b *testing.B) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	cfs := New(mem, Config{
+		BlockSize:       256 * 1024,
+		MaxDataBytes:    64 * 1024 * 1024,
+		ReadaheadBlocks: -1,
+	})
+	b.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	attr, f, err := cfs.Create(ctx, inofs.RootIno, "patch.db", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		b.Fatalf("create: %v", err)
+	}
+	_ = f.Release(ctx)
+
+	payload := makePatternPayload(2 * 1024 * 1024)
+	sz := int64(len(payload))
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz); err != nil {
+		b.Fatalf("seed: %v", err)
+	}
+
+	page := bytes.Repeat([]byte{0x42}, 4096)
+	dst := make([]byte, 4096)
+	b.SetBytes(int64(len(page)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		off := int64(i%512) * 4096
+		if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: off, Data: page}}, nil); err != nil {
+			b.Fatalf("WriteSegments: %v", err)
+		}
+		if _, err := cfs.ReadAt(ctx, attr.Ino, off, dst); err != nil {
+			b.Fatalf("ReadAt: %v", err)
+		}
+	}
+}

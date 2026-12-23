@@ -38,6 +38,7 @@ type mockNode struct {
 	mtimeMs       int64
 	ctimeMs       int64
 	data          []byte
+	virtualSize   int64
 	s3ObjectKey   string
 	extents       []mockExtentSpan
 	target        string
@@ -75,14 +76,26 @@ type mockV2Server struct {
 	compactFailOnce   atomic.Int32
 	deletingFailOnce  atomic.Int32
 	expirePutOnce     atomic.Int32
+	expireReadGetOnce atomic.Int32
+	failFullBlockGet  atomic.Bool
+	omitHoleExtents   atomic.Bool
+	readPlanTTL       atomic.Int64
 	allocWriteCalls   atomic.Int32
 	refreshCalls      atomic.Int32
 	putBlockCalls     atomic.Int32
 	getRangeCalls     atomic.Int32
+	fullBlockGetCalls atomic.Int32
+	rangeGetCalls     atomic.Int32
+	readPlanCalls     atomic.Int32
+	readDirCalls      atomic.Int32
 	inlineCommitCalls atomic.Int32
 	extentCommitCalls atomic.Int32
 	batchCreateCalls  atomic.Int32
 	batchReadCalls    atomic.Int32
+
+	hookMu     sync.RWMutex
+	onReadPlan func(req client.V2MetaReadPlanRequest)
+	onS3Get    func(key string, r *http.Request)
 
 	sseMu      sync.Mutex
 	sseClients map[chan string]struct{}
@@ -143,7 +156,11 @@ func (m *mockV2Server) attrLocked(n *mockNode) client.V2MetaAttr {
 	case client.V2MetaKindSymlink:
 		sz = int64(len(n.target))
 	case client.V2MetaKindFile:
-		sz = int64(len(n.data))
+		if n.virtualSize > 0 {
+			sz = n.virtualSize
+		} else {
+			sz = int64(len(n.data))
+		}
 	}
 	return client.V2MetaAttr{
 		NodeID:        n.id,
@@ -390,7 +407,29 @@ func (m *mockV2Server) serveS3(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodGet {
+		m.hookMu.RLock()
+		hook := m.onS3Get
+		m.hookMu.RUnlock()
+		if hook != nil {
+			hook(key, r)
+		}
 		m.getRangeCalls.Add(1)
+		rng := r.Header.Get("Range")
+		if strings.HasPrefix(rng, "bytes=") {
+			m.rangeGetCalls.Add(1)
+		} else {
+			m.fullBlockGetCalls.Add(1)
+		}
+		if r.URL.Query().Get("rtoken") == "stale" && m.expireReadGetOnce.Add(-1) >= 0 {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "presign expired")
+			return
+		}
+		if !strings.HasPrefix(rng, "bytes=") && m.failFullBlockGet.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, "full block GET disabled")
+			return
+		}
 		m.mu.Lock()
 		data, ok := m.objects[key]
 		m.mu.Unlock()
@@ -398,7 +437,6 @@ func (m *mockV2Server) serveS3(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		rng := r.Header.Get("Range")
 		if strings.HasPrefix(rng, "bytes=") {
 			parts := strings.Split(strings.TrimPrefix(rng, "bytes="), "-")
 			start, _ := strconv.ParseInt(parts[0], 10, 64)
@@ -531,6 +569,7 @@ func (m *mockV2Server) handleSetAttr(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *mockV2Server) handleReadDir(w http.ResponseWriter, r *http.Request) {
+	m.readDirCalls.Add(1)
 	var req client.V2MetaReadDirRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	m.mu.Lock()
@@ -922,8 +961,15 @@ func (m *mockV2Server) handleRenameDir(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *mockV2Server) handleReadPlan(w http.ResponseWriter, r *http.Request) {
+	m.readPlanCalls.Add(1)
 	var req client.V2MetaReadPlanRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	m.hookMu.RLock()
+	hook := m.onReadPlan
+	m.hookMu.RUnlock()
+	if hook != nil {
+		hook(req)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n, ok := m.nodes[req.NodeID]
@@ -936,6 +982,9 @@ func (m *mockV2Server) handleReadPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	size := int64(len(n.data))
+	if n.virtualSize > 0 {
+		size = n.virtualSize
+	}
 	if req.Offset > 0 && req.Offset >= size {
 		writeV2Err(w, http.StatusRequestedRangeNotSatisfiable, client.V2MetaErrCodeRangeNotSatisfiable, 22, "beyond EOF")
 		return
@@ -954,21 +1003,31 @@ func (m *mockV2Server) handleReadPlan(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	ttl := time.Duration(m.readPlanTTL.Load())
+	if ttl == 0 {
+		ttl = 5 * time.Minute
+	}
+	expMs := time.Now().Add(ttl).UnixMilli()
+	tokenQuery := ""
+	if m.expireReadGetOnce.Load() > 0 {
+		tokenQuery = "?rtoken=stale"
+	}
 	if n.storageType == "s3" {
 		writeJSON(w, http.StatusOK, client.V2MetaReadPlanResponse{
 			Attr: attr,
 			Extents: []client.V2MetaReadExtent{{
 				FileOffset:   req.Offset,
 				Length:       end - req.Offset,
-				URL:          m.srv.URL + "/s3/" + n.s3ObjectKey,
+				URL:          m.srv.URL + "/s3/" + n.s3ObjectKey + tokenQuery,
 				ObjectOffset: req.Offset,
 			}},
-			ExpiresAtMs: time.Now().Add(5 * time.Minute).UnixMilli(),
+			ExpiresAtMs: expMs,
 		})
 		return
 	}
 
 	// Build sparse hole + data extent descriptors for [req.Offset, end), capped at readPlanLimit.
+	omitHoles := m.omitHoleExtents.Load()
 	var all []client.V2MetaReadExtent
 	cur := req.Offset
 	for _, sp := range n.extents {
@@ -981,11 +1040,13 @@ func (m *mockV2Server) handleReadPlan(w http.ResponseWriter, r *http.Request) {
 		}
 		if sp.fileOff > cur {
 			holeEnd := min(sp.fileOff, end)
-			all = append(all, client.V2MetaReadExtent{
-				FileOffset: cur,
-				Length:     holeEnd - cur,
-				IsHole:     true,
-			})
+			if !omitHoles {
+				all = append(all, client.V2MetaReadExtent{
+					FileOffset: cur,
+					Length:     holeEnd - cur,
+					IsHole:     true,
+				})
+			}
 			cur = holeEnd
 		}
 		clipStart := max(cur, sp.fileOff)
@@ -994,14 +1055,14 @@ func (m *mockV2Server) handleReadPlan(w http.ResponseWriter, r *http.Request) {
 			all = append(all, client.V2MetaReadExtent{
 				FileOffset:   clipStart,
 				Length:       clipEnd - clipStart,
-				URL:          m.srv.URL + "/s3/" + sp.blockKey,
+				URL:          m.srv.URL + "/s3/" + sp.blockKey + tokenQuery,
 				ObjectOffset: sp.objOff + (clipStart - sp.fileOff),
 				BlockKey:     sp.blockKey,
 			})
 			cur = clipEnd
 		}
 	}
-	if cur < end {
+	if cur < end && !omitHoles {
 		all = append(all, client.V2MetaReadExtent{
 			FileOffset: cur,
 			Length:     end - cur,
@@ -1017,7 +1078,7 @@ func (m *mockV2Server) handleReadPlan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, client.V2MetaReadPlanResponse{
 		Attr:        attr,
 		Extents:     all,
-		ExpiresAtMs: time.Now().Add(5 * time.Minute).UnixMilli(),
+		ExpiresAtMs: expMs,
 		NextOffset:  nextOff,
 	})
 }
@@ -1266,8 +1327,15 @@ func (m *mockV2Server) handleCommitWrite(w http.ResponseWriter, r *http.Request)
 		n.revision++
 	case client.V2MetaCommitPatchExtent:
 		m.extentCommitCalls.Add(1)
+		if len(n.extents) == 0 && len(n.data) > 0 {
+			sum := sha256.Sum256(n.data)
+			bk := "x/" + hex.EncodeToString(sum[:])
+			m.objects[bk] = append([]byte(nil), n.data...)
+			n.extents = []mockExtentSpan{{fileOff: 0, length: int64(len(n.data)), blockKey: bk}}
+		}
 		buf := make([]byte, req.NewSize)
 		copy(buf, n.data)
+		extents := clipExtentSpans(n.extents, req.NewSize)
 		for _, sl := range req.Slices {
 			blkData, exists := m.objects[sl.BlockKey]
 			if !exists {
@@ -1276,17 +1344,18 @@ func (m *mockV2Server) handleCommitWrite(w http.ResponseWriter, r *http.Request)
 			}
 			fileOff := int64(sl.Chunk)*m.caps.ChunkWindowSize + int64(sl.Off)
 			copy(buf[fileOff:], blkData[sl.BOff:sl.BOff+sl.Len])
+			extents = overlayExtentSpan(extents, mockExtentSpan{
+				fileOff:  fileOff,
+				length:   int64(sl.Len),
+				blockKey: sl.BlockKey,
+				objOff:   int64(sl.BOff),
+			})
 		}
 		n.storageType = "extent"
 		n.contentLayout = "extent"
+		n.virtualSize = 0
 		n.data = buf
-		n.extents = nil
-		if len(buf) > 0 {
-			sum := sha256.Sum256(buf)
-			bk := "x/" + hex.EncodeToString(sum[:])
-			m.objects[bk] = append([]byte(nil), buf...)
-			n.extents = []mockExtentSpan{{fileOff: 0, length: int64(len(buf)), blockKey: bk}}
-		}
+		n.extents = clipExtentSpans(extents, req.NewSize)
 		n.revision++
 	default:
 		writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, "unknown commit mode")

@@ -27,25 +27,32 @@ const (
 	defaultReadConcurrency           = 16
 	defaultUploadConcurrency         = 8
 	defaultMaxNodes                  = 262_144
+	defaultReadPlanCacheEntries      = 4096
+	defaultBlockCacheMaxBytes  int64 = 512 << 20
+	defaultBlockCacheFreeRatio       = 0.10
 )
 
 // Config configures the /v2/meta/* remote filesystem backend.
 type Config struct {
-	Client            *client.Client
-	RemoteRoot        string
-	View              client.V2MetaView
-	Capabilities      *client.V2MetaCapabilitiesResponse
-	Exclusive         bool
-	ReadOnly          bool
-	Actor             string
-	DefaultUID        *uint32
-	DefaultGID        *uint32
-	DefaultLayout     string
-	ReadConcurrency   int
-	UploadConcurrency int
-	MaxNodes          int
-	OnRemoteOp        func(name string, err error, dur time.Duration, bytes uint64)
-	Logger            *zap.Logger
+	Client               *client.Client
+	RemoteRoot           string
+	View                 client.V2MetaView
+	Capabilities         *client.V2MetaCapabilitiesResponse
+	Exclusive            bool
+	ReadOnly             bool
+	Actor                string
+	DefaultUID           *uint32
+	DefaultGID           *uint32
+	DefaultLayout        string
+	ReadConcurrency      int
+	UploadConcurrency    int
+	MaxNodes             int
+	ReadPlanCacheEntries int
+	BlockCacheDir        string
+	BlockCacheMaxBytes   int64
+	BlockCacheFreeRatio  float64
+	OnRemoteOp           func(name string, err error, dur time.Duration, bytes uint64)
+	Logger               *zap.Logger
 }
 
 func (c Config) withDefaults() Config {
@@ -73,6 +80,16 @@ func (c Config) withDefaults() Config {
 	}
 	if out.MaxNodes <= 0 {
 		out.MaxNodes = defaultMaxNodes
+	}
+	if out.ReadPlanCacheEntries == 0 {
+		out.ReadPlanCacheEntries = defaultReadPlanCacheEntries
+	}
+	out.BlockCacheDir = strings.TrimSpace(out.BlockCacheDir)
+	if out.BlockCacheDir != "" && out.BlockCacheMaxBytes == 0 {
+		out.BlockCacheMaxBytes = defaultBlockCacheMaxBytes
+	}
+	if out.BlockCacheFreeRatio == 0 {
+		out.BlockCacheFreeRatio = defaultBlockCacheFreeRatio
 	}
 	if out.Logger == nil {
 		out.Logger = zap.NewNop()

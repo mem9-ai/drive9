@@ -1666,3 +1666,59 @@ func mapClientError(err error) error {
 	}
 	return err
 }
+
+type gitPlainFS struct {
+	inofs.Filesystem
+}
+
+func (g *GitFS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
+	if offset < 0 || (whence != inofs.SeekData && whence != inofs.SeekHole) {
+		return 0, inofs.ErrInvalid
+	}
+	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
+		return inofs.ForwardLseek(ctx, g.Inner, ino, offset, whence)
+	}
+	if IsGitIno(ino) {
+		attr, err := g.GetAttr(ctx, ino)
+		if err != nil {
+			return 0, err
+		}
+		if attr.Kind == inofs.KindDir {
+			return 0, inofs.ErrIsDir
+		}
+		if offset >= attr.Size {
+			return 0, inofs.ErrNXIO
+		}
+		if whence == inofs.SeekData {
+			return offset, nil
+		}
+		return attr.Size, nil
+	}
+	return inofs.ForwardLseek(ctx, g.Inner, ino, offset, whence)
+}
+
+func (g *GitFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+	if srcOff < 0 || dstOff < 0 || length < 0 {
+		return 0, inofs.ErrInvalid
+	}
+	if length == 0 {
+		return 0, nil
+	}
+	if !IsGitIno(srcIno) && !IsGitIno(dstIno) {
+		return inofs.ForwardCopyFileRange(ctx, g.Inner, srcIno, srcOff, dstIno, dstOff, length)
+	}
+	return inofs.ForwardCopyFileRange(ctx, gitPlainFS{g}, srcIno, srcOff, dstIno, dstOff, length)
+}
+
+func (g *GitFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+	if !g.hasWorkspaces.Load() && !IsGitIno(ino) && g.Inner != nil {
+		if ds, ok := g.Inner.(inofs.DirStreamFS); ok {
+			return ds.ReadDirPage(ctx, ino, cursor, limit)
+		}
+	}
+	entries, err := g.ReadDir(ctx, ino)
+	if err != nil {
+		return inofs.DirPage{}, err
+	}
+	return inofs.PaginateDirEntries(entries, cursor, limit)
+}

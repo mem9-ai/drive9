@@ -49,6 +49,16 @@ type openFileEntry struct {
 	ino  uint64
 }
 
+type openDirStream struct {
+	mu         sync.Mutex
+	ino        uint64
+	entries    []inofs.DirEntry // starts with ".", ".."
+	nextCursor string
+	exhausted  bool
+	streaming  bool
+	hasRead    bool
+}
+
 // Adapter is an ultra-thin go-fuse RawFileSystem facade over an inofs.Filesystem.
 // Every request maps directly by inode number with no path reconstruction.
 type Adapter struct {
@@ -73,7 +83,7 @@ type Adapter struct {
 	openFiles map[uint64]openFileEntry
 
 	dirsMu   sync.RWMutex
-	openDirs map[uint64][]inofs.DirEntry
+	openDirs map[uint64]*openDirStream
 }
 
 var _ gofuse.RawFileSystem = (*Adapter)(nil)
@@ -86,7 +96,7 @@ func New(fs inofs.Filesystem, cfg Config) *Adapter {
 		fs:            fs,
 		cfg:           cfg,
 		openFiles:     make(map[uint64]openFileEntry),
-		openDirs:      make(map[uint64][]inofs.DirEntry),
+		openDirs:      make(map[uint64]*openDirStream),
 	}
 }
 
@@ -207,7 +217,7 @@ func (a *Adapter) Stop(ctx context.Context) error {
 	}
 
 	a.dirsMu.Lock()
-	a.openDirs = make(map[uint64][]inofs.DirEntry)
+	a.openDirs = make(map[uint64]*openDirStream)
 	a.dirsMu.Unlock()
 
 	stopErr := a.fs.Stop(ctx)
@@ -318,6 +328,13 @@ func (a *Adapter) fillAttrOut(attr inofs.Attr, out *gofuse.AttrOut) {
 func (a *Adapter) openOutFlags() uint32 {
 	if *a.cfg.KeepCache {
 		return gofuse.FOPEN_KEEP_CACHE
+	}
+	return 0
+}
+
+func (a *Adapter) openDirOutFlags() uint32 {
+	if a.cfg.Exclusive && *a.cfg.KeepCache {
+		return gofuse.FOPEN_KEEP_CACHE | gofuse.FOPEN_CACHE_DIR
 	}
 	return 0
 }
@@ -646,6 +663,25 @@ func (a *Adapter) Read(cancel <-chan struct{}, input *gofuse.ReadIn, buf []byte)
 		err error
 	)
 	if entry, ok := a.lookupFile(input.Fh); ok {
+		if fdp, hasFD := entry.file.(inofs.BackingFDProvider); hasFD {
+			if fd, valid := fdp.BackingFD(); valid {
+				if cerr := ctx.Err(); cerr != nil {
+					st := toStatus(cerr)
+					a.record("read", start, st, 0)
+					return nil, st
+				}
+				sz := len(buf)
+				if input.Size > 0 && (sz == 0 || uint64(sz) > uint64(input.Size)) {
+					if uint64(input.Size) > uint64(math.MaxInt) {
+						sz = math.MaxInt
+					} else {
+						sz = int(input.Size)
+					}
+				}
+				a.record("read", start, gofuse.OK, uint64(sz))
+				return gofuse.ReadResultFd(fd, int64(input.Offset), sz), gofuse.OK
+			}
+		}
 		n, err = entry.file.ReadAt(ctx, int64(input.Offset), buf)
 	} else {
 		n, err = a.fs.ReadAt(ctx, input.NodeId, int64(input.Offset), buf)
@@ -762,53 +798,217 @@ func (a *Adapter) Fallocate(cancel <-chan struct{}, input *gofuse.FallocateIn) g
 	return toStatus(inofs.ForwardFallocate(reqContext(cancel), a.fs, input.NodeId, int64(input.Offset), int64(input.Length), input.Mode))
 }
 
+func (a *Adapter) CopyFileRange(cancel <-chan struct{}, input *gofuse.CopyFileRangeIn) (uint32, gofuse.Status) {
+	if a.cfg.ReadOnly {
+		return 0, gofuse.EROFS
+	}
+	if input.Flags != 0 {
+		return 0, gofuse.EINVAL
+	}
+	cr, ok := a.fs.(inofs.CopyRangeFS)
+	if !ok {
+		return 0, gofuse.ENOSYS
+	}
+	if input.OffIn > math.MaxInt64 || input.OffOut > math.MaxInt64 {
+		return 0, gofuse.EINVAL
+	}
+	if input.Len == 0 {
+		return 0, gofuse.OK
+	}
+	reqLen := input.Len
+	if reqLen > math.MaxUint32 {
+		reqLen = math.MaxUint32
+	}
+	n, err := cr.CopyFileRange(reqContext(cancel), input.NodeId, int64(input.OffIn), input.NodeIdOut, int64(input.OffOut), int64(reqLen))
+	if err != nil {
+		return 0, toStatus(err)
+	}
+	if n < 0 {
+		n = 0
+	}
+	if n > math.MaxUint32 {
+		n = math.MaxUint32
+	}
+	return uint32(n), gofuse.OK
+}
+
+func (a *Adapter) Lseek(cancel <-chan struct{}, in *gofuse.LseekIn, out *gofuse.LseekOut) gofuse.Status {
+	lf, ok := a.fs.(inofs.LseekFS)
+	if !ok {
+		return gofuse.ENOSYS
+	}
+	if in.Offset > math.MaxInt64 {
+		return gofuse.EINVAL
+	}
+	whence := int(in.Whence)
+	if whence != inofs.SeekData && whence != inofs.SeekHole {
+		return gofuse.EINVAL
+	}
+	off, err := lf.Lseek(reqContext(cancel), in.NodeId, int64(in.Offset), whence)
+	if err != nil {
+		return toStatus(err)
+	}
+	if off < 0 {
+		return gofuse.EIO
+	}
+	out.Offset = uint64(off)
+	return gofuse.OK
+}
+
 /* Directory Syscalls */
+
+func (a *Adapter) resolveParentIno(ctx context.Context, ino uint64) uint64 {
+	if ino == inofs.RootIno {
+		return ino
+	}
+	if pAttr, perr := a.fs.Lookup(ctx, ino, ".."); perr == nil {
+		return pAttr.Ino
+	}
+	return ino
+}
+
+// loadDirInitial fetches either the first page (when the top a.fs directly
+// implements inofs.DirStreamFS) or the full directory listing (for overlay
+// layers that merge planes via ReadDir). Never uses inofs.As, which would
+// bypass upper overlay layers.
+func (a *Adapter) loadDirInitial(ctx context.Context, ino uint64) ([]inofs.DirEntry, string, bool, bool, error) {
+	if ds, ok := a.fs.(inofs.DirStreamFS); ok {
+		page, err := ds.ReadDirPage(ctx, ino, "", a.cfg.DirPageSize)
+		if err != nil {
+			return nil, "", false, false, err
+		}
+		parentIno := a.resolveParentIno(ctx, ino)
+		entries := make([]inofs.DirEntry, 0, len(page.Entries)+2)
+		entries = append(entries,
+			inofs.DirEntry{Ino: ino, Name: ".", Kind: inofs.KindDir},
+			inofs.DirEntry{Ino: parentIno, Name: "..", Kind: inofs.KindDir},
+		)
+		entries = append(entries, page.Entries...)
+		return entries, page.NextCursor, page.NextCursor == "", true, nil
+	}
+
+	children, err := a.fs.ReadDir(ctx, ino)
+	if err != nil {
+		return nil, "", false, false, err
+	}
+	parentIno := a.resolveParentIno(ctx, ino)
+	entries := make([]inofs.DirEntry, 0, len(children)+2)
+	entries = append(entries,
+		inofs.DirEntry{Ino: ino, Name: ".", Kind: inofs.KindDir},
+		inofs.DirEntry{Ino: parentIno, Name: "..", Kind: inofs.KindDir},
+	)
+	entries = append(entries, children...)
+	return entries, "", true, false, nil
+}
+
+func (a *Adapter) rewindDirStreamLocked(ctx context.Context, stream *openDirStream) error {
+	entries, nextCursor, exhausted, streaming, err := a.loadDirInitial(ctx, stream.ino)
+	if err != nil {
+		return err
+	}
+	stream.entries = entries
+	stream.nextCursor = nextCursor
+	stream.exhausted = exhausted
+	stream.streaming = streaming
+	return nil
+}
+
+func (a *Adapter) ensureDirIndexLocked(ctx context.Context, stream *openDirStream, idx int) (bool, error) {
+	for idx >= len(stream.entries) && !stream.exhausted {
+		ds, ok := a.fs.(inofs.DirStreamFS)
+		if !ok {
+			stream.exhausted = true
+			break
+		}
+		prevCursor := stream.nextCursor
+		page, err := ds.ReadDirPage(ctx, stream.ino, prevCursor, a.cfg.DirPageSize)
+		if err != nil {
+			return false, err
+		}
+		stream.entries = append(stream.entries, page.Entries...)
+		stream.nextCursor = page.NextCursor
+		if page.NextCursor == "" || (len(page.Entries) == 0 && page.NextCursor == prevCursor) {
+			stream.exhausted = true
+		}
+	}
+	return idx < len(stream.entries), nil
+}
+
+func (a *Adapter) lookupDirStream(fh uint64) (*openDirStream, bool) {
+	a.dirsMu.RLock()
+	stream, ok := a.openDirs[fh]
+	a.dirsMu.RUnlock()
+	return stream, ok
+}
 
 func (a *Adapter) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut) gofuse.Status {
 	start := time.Now()
 	ctx := reqContext(cancel)
-	children, err := a.fs.ReadDir(ctx, input.NodeId)
+	entries, nextCursor, exhausted, streaming, err := a.loadDirInitial(ctx, input.NodeId)
 	if err != nil {
 		st := toStatus(err)
 		a.record("opendir", start, st, 0)
 		return st
 	}
 
-	parentIno := input.NodeId
-	if input.NodeId != inofs.RootIno {
-		if pAttr, perr := a.fs.Lookup(ctx, input.NodeId, ".."); perr == nil {
-			parentIno = pAttr.Ino
-		}
+	stream := &openDirStream{
+		ino:        input.NodeId,
+		entries:    entries,
+		nextCursor: nextCursor,
+		exhausted:  exhausted,
+		streaming:  streaming,
 	}
-
-	entries := make([]inofs.DirEntry, 0, len(children)+2)
-	entries = append(entries,
-		inofs.DirEntry{Ino: input.NodeId, Name: ".", Kind: inofs.KindDir},
-		inofs.DirEntry{Ino: parentIno, Name: "..", Kind: inofs.KindDir},
-	)
-	entries = append(entries, children...)
 
 	fh := a.allocFH()
 	a.dirsMu.Lock()
-	a.openDirs[fh] = entries
+	a.openDirs[fh] = stream
 	a.dirsMu.Unlock()
 
 	out.Fh = fh
+	out.OpenFlags = a.openDirOutFlags()
 	a.record("opendir", start, gofuse.OK, 0)
 	return gofuse.OK
 }
 
-func (a *Adapter) ReadDir(_ <-chan struct{}, input *gofuse.ReadIn, out *gofuse.DirEntryList) gofuse.Status {
+func (a *Adapter) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.DirEntryList) gofuse.Status {
 	start := time.Now()
-	a.dirsMu.RLock()
-	entries, ok := a.openDirs[input.Fh]
-	a.dirsMu.RUnlock()
+	stream, ok := a.lookupDirStream(input.Fh)
 	if !ok {
 		a.record("readdir", start, gofuse.EBADF, 0)
 		return gofuse.EBADF
 	}
-	for idx := int(input.Offset); idx < len(entries); idx++ {
-		e := entries[idx]
+
+	ctx := reqContext(cancel)
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+
+	if input.Offset > uint64(math.MaxInt) {
+		a.record("readdir", start, gofuse.OK, 0)
+		return gofuse.OK
+	}
+	if input.Offset == 0 && stream.hasRead {
+		if err := a.rewindDirStreamLocked(ctx, stream); err != nil {
+			st := toStatus(err)
+			a.record("readdir", start, st, 0)
+			return st
+		}
+	}
+
+	added := 0
+	for idx := int(input.Offset); ; idx++ {
+		avail, err := a.ensureDirIndexLocked(ctx, stream, idx)
+		if err != nil {
+			if added > 0 {
+				break
+			}
+			st := toStatus(err)
+			a.record("readdir", start, st, 0)
+			return st
+		}
+		if !avail {
+			break
+		}
+		e := stream.entries[idx]
 		ok := out.AddDirEntry(gofuse.DirEntry{
 			Ino:  e.Ino,
 			Name: e.Name,
@@ -818,23 +1018,52 @@ func (a *Adapter) ReadDir(_ <-chan struct{}, input *gofuse.ReadIn, out *gofuse.D
 		if !ok {
 			break
 		}
+		added++
 	}
+	stream.hasRead = true
 	a.record("readdir", start, gofuse.OK, 0)
 	return gofuse.OK
 }
 
 func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out *gofuse.DirEntryList) gofuse.Status {
 	start := time.Now()
-	a.dirsMu.RLock()
-	entries, ok := a.openDirs[input.Fh]
-	a.dirsMu.RUnlock()
+	stream, ok := a.lookupDirStream(input.Fh)
 	if !ok {
 		a.record("readdirplus", start, gofuse.EBADF, 0)
 		return gofuse.EBADF
 	}
+
 	ctx := reqContext(cancel)
-	for idx := int(input.Offset); idx < len(entries); idx++ {
-		e := entries[idx]
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+
+	if input.Offset > uint64(math.MaxInt) {
+		a.record("readdirplus", start, gofuse.OK, 0)
+		return gofuse.OK
+	}
+	if input.Offset == 0 && stream.hasRead {
+		if err := a.rewindDirStreamLocked(ctx, stream); err != nil {
+			st := toStatus(err)
+			a.record("readdirplus", start, st, 0)
+			return st
+		}
+	}
+
+	added := 0
+	for idx := int(input.Offset); ; idx++ {
+		avail, err := a.ensureDirIndexLocked(ctx, stream, idx)
+		if err != nil {
+			if added > 0 {
+				break
+			}
+			st := toStatus(err)
+			a.record("readdirplus", start, st, 0)
+			return st
+		}
+		if !avail {
+			break
+		}
+		e := stream.entries[idx]
 		entryOut := out.AddDirLookupEntry(gofuse.DirEntry{
 			Ino:  e.Ino,
 			Name: e.Name,
@@ -844,6 +1073,7 @@ func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out 
 		if entryOut == nil {
 			break
 		}
+		added++
 		if e.Name == "." || e.Name == ".." {
 			continue
 		}
@@ -855,6 +1085,7 @@ func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out 
 			a.notifyEntryLookup(input.NodeId, attr.Ino, e.Name)
 		}
 	}
+	stream.hasRead = true
 	a.record("readdirplus", start, gofuse.OK, 0)
 	return gofuse.OK
 }

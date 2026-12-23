@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"go.uber.org/zap"
 
@@ -62,6 +63,9 @@ var (
 	_ inofs.Filesystem   = (*LocalizeFS)(nil)
 	_ inofs.SpecialFS    = (*LocalizeFS)(nil)
 	_ inofs.FallocateFS  = (*LocalizeFS)(nil)
+	_ inofs.LseekFS      = (*LocalizeFS)(nil)
+	_ inofs.CopyRangeFS  = (*LocalizeFS)(nil)
+	_ inofs.DirStreamFS  = (*LocalizeFS)(nil)
 	_ inofs.BatchCreator = (*LocalizeFS)(nil)
 	_ inofs.BatchWriter  = (*LocalizeFS)(nil)
 	_ inofs.BatchReader  = (*LocalizeFS)(nil)
@@ -863,6 +867,32 @@ func (l *LocalizeFS) Create(ctx context.Context, parent uint64, name string, mod
 	return attr, f, nil
 }
 
+func isPermOrAccessErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, syscall.EPERM)
+}
+
+// openOverlayFileWithWritebackUpgrade upgrades O_WRONLY opens to O_RDWR when
+// permitted so Linux FUSE_CAP_WRITEBACK_CACHE read-modify-write page fills do
+// not fail with EBADF on write-only handles. If the host file denies read
+// access (EACCES/EPERM), it falls back to the original O_WRONLY flags.
+func openOverlayFileWithWritebackUpgrade(ov *overlay, viewPath string, openFlags int, mode uint32) (*os.File, int, error) {
+	acc := openFlags & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
+	if acc == os.O_WRONLY {
+		rwFlags := (openFlags &^ os.O_WRONLY) | os.O_RDWR
+		file, err := ov.OpenFile(viewPath, rwFlags, mode)
+		if err == nil {
+			return file, rwFlags, nil
+		}
+		if !isPermOrAccessErr(err) {
+			return nil, openFlags, err
+		}
+	}
+	file, err := ov.OpenFile(viewPath, openFlags, mode)
+	return file, openFlags, err
+}
+
 func (l *LocalizeFS) createLocal(ov *overlay, plane localPlane, viewPath string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
 	openFlags := (int(flags) &^ os.O_APPEND) | os.O_CREATE
 	if flags == 0 {
@@ -875,7 +905,7 @@ func (l *LocalizeFS) createLocal(ov *overlay, plane localPlane, viewPath string,
 		unlock = ov.ReplaceLock(viewPath)
 		oldSize, _ = ov.Size(viewPath)
 	}
-	file, err := ov.OpenFile(viewPath, openFlags, mode&0o7777)
+	file, actualFlags, err := openOverlayFileWithWritebackUpgrade(ov, viewPath, openFlags, mode&0o7777)
 	if truncating {
 		if err == nil && oldSize > 0 {
 			ov.RetireMutation(viewPath, oldSize, 0)
@@ -892,7 +922,7 @@ func (l *LocalizeFS) createLocal(ov *overlay, plane localPlane, viewPath string,
 		return inofs.Attr{}, nil, mapOSError(err)
 	}
 	ino := l.localNodes.resolve(plane, viewPath, info)
-	acc := openFlags & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
+	acc := actualFlags & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
 	lf := &localFile{
 		fs:       l,
 		ino:      ino,
@@ -957,7 +987,7 @@ func (l *LocalizeFS) openLocal(ino uint64, flags uint32) (inofs.File, error) {
 		unlock = ov.ReplaceLock(snap.path)
 		oldSize, _ = ov.Size(snap.path)
 	}
-	file, err := ov.OpenFile(snap.path, openFlags, 0)
+	file, actualFlags, err := openOverlayFileWithWritebackUpgrade(ov, snap.path, openFlags, 0)
 	if truncating {
 		if err == nil && oldSize > 0 {
 			ov.RetireMutation(snap.path, oldSize, 0)
@@ -968,7 +998,7 @@ func (l *LocalizeFS) openLocal(ino uint64, flags uint32) (inofs.File, error) {
 	if err != nil {
 		return nil, mapOSError(err)
 	}
-	acc := openFlags & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
+	acc := actualFlags & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
 	lf := &localFile{
 		fs:       l,
 		ino:      ino,
@@ -1614,6 +1644,166 @@ func (l *LocalizeFS) Fallocate(ctx context.Context, ino uint64, off, length int6
 	return fallocateLocal(f, off, length, mode)
 }
 
+func (l *LocalizeFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+	if !IsLocalIno(ino) && l.Inner != nil {
+		if ds, ok := l.Inner.(inofs.DirStreamFS); ok {
+			dirPath, hasPath := l.dirs.pathOf(ino)
+			hasLocalChildren := false
+			if hasPath {
+				if l.overlay != nil {
+					if ents, err := l.overlay.ReadDir(dirPath); err == nil && len(ents) > 0 {
+						hasLocalChildren = true
+					}
+				}
+				if !hasLocalChildren && l.transient != nil {
+					if ents, err := l.transient.ReadDir(dirPath); err == nil && len(ents) > 0 {
+						hasLocalChildren = true
+					}
+				}
+			}
+			if !hasLocalChildren {
+				page, err := ds.ReadDirPage(ctx, ino, cursor, limit)
+				if err != nil {
+					return inofs.DirPage{}, err
+				}
+				if hasPath {
+					for _, e := range page.Entries {
+						if e.Kind == inofs.KindDir {
+							l.dirs.record(e.Ino, joinDir(dirPath, e.Name))
+						}
+					}
+				}
+				return page, nil
+			}
+		}
+	}
+	entries, err := l.ReadDir(ctx, ino)
+	if err != nil {
+		return inofs.DirPage{}, err
+	}
+	return inofs.PaginateDirEntries(entries, cursor, limit)
+}
+
+func (l *LocalizeFS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if offset < 0 || (whence != inofs.SeekData && whence != inofs.SeekHole) {
+		return 0, inofs.ErrInvalid
+	}
+	if !IsLocalIno(ino) {
+		if l.Inner == nil {
+			return 0, inofs.ErrNoSys
+		}
+		return inofs.ForwardLseek(ctx, l.Inner, ino, offset, whence)
+	}
+	snap, ok := l.localNodes.snapshot(ino)
+	if !ok {
+		return 0, inofs.ErrNotFound
+	}
+	ov := l.overlayForPlane(snap.plane)
+	if snap.path != "" {
+		f, err := ov.OpenFile(snap.path, os.O_RDONLY, 0)
+		if err == nil {
+			defer func() { _ = f.Close() }()
+			return lseekLocal(f, offset, whence)
+		}
+		if (!errors.Is(err, os.ErrNotExist) && !isPermOrAccessErr(err)) || snap.openAny == nil {
+			return 0, mapOSError(err)
+		}
+	}
+	if snap.openAny != nil {
+		return snap.openAny.lseek(offset, whence)
+	}
+	return 0, inofs.ErrNotFound
+}
+
+// plainFilesystem exposes only the core inofs.Filesystem methods so
+// inofs.ForwardCopyFileRange falls back to chunked ReadAt/WriteAt through l
+// without recursing back into LocalizeFS.CopyFileRange.
+type plainFilesystem struct {
+	inofs.Filesystem
+}
+
+func (l *LocalizeFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if srcOff < 0 || dstOff < 0 || length < 0 {
+		return 0, inofs.ErrInvalid
+	}
+	if length == 0 {
+		return 0, nil
+	}
+	if !IsLocalIno(srcIno) && !IsLocalIno(dstIno) {
+		if l.Inner == nil {
+			return 0, inofs.ErrNoSys
+		}
+		n, err := inofs.ForwardCopyFileRange(ctx, l.Inner, srcIno, srcOff, dstIno, dstOff, length)
+		if n > 0 {
+			l.invalidateIfGitIgnoreIno(dstIno)
+		}
+		return n, err
+	}
+
+	srcAttr, err := l.GetAttr(ctx, srcIno)
+	if err != nil {
+		return 0, err
+	}
+	if srcAttr.Kind == inofs.KindDir {
+		return 0, inofs.ErrIsDir
+	}
+	dstAttr, err := l.GetAttr(ctx, dstIno)
+	if err != nil {
+		return 0, err
+	}
+	if dstAttr.Kind == inofs.KindDir {
+		return 0, inofs.ErrIsDir
+	}
+	if srcOff >= srcAttr.Size {
+		return 0, nil
+	}
+	wantLen := length
+	if avail := srcAttr.Size - srcOff; wantLen > avail {
+		wantLen = avail
+	}
+	if srcIno == dstIno && srcOff < dstOff && srcOff+wantLen > dstOff {
+		return l.copyFileRangeBackward(ctx, srcIno, srcOff, dstOff, wantLen)
+	}
+	return inofs.ForwardCopyFileRange(ctx, plainFilesystem{l}, srcIno, srcOff, dstIno, dstOff, wantLen)
+}
+
+func (l *LocalizeFS) copyFileRangeBackward(ctx context.Context, ino uint64, srcOff, dstOff, length int64) (int64, error) {
+	const copyBufSize = 256 * 1024
+	bufSize := copyBufSize
+	if length < int64(bufSize) {
+		bufSize = int(length)
+	}
+	buf := make([]byte, bufSize)
+	var copied int64
+	for rem := length; rem > 0; {
+		step := int64(len(buf))
+		if rem < step {
+			step = rem
+		}
+		pos := rem - step
+		n, rerr := l.ReadAt(ctx, ino, srcOff+pos, buf[:step])
+		if rerr != nil {
+			return copied, rerr
+		}
+		if n == 0 {
+			break
+		}
+		wn, werr := l.WriteAt(ctx, ino, dstOff+pos, buf[:n])
+		copied += int64(wn)
+		if werr != nil {
+			return copied, werr
+		}
+		rem -= step
+	}
+	return copied, nil
+}
+
 func (l *LocalizeFS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]inofs.BatchCreateResult, error) {
 	if l.Inner == nil {
 		return nil, inofs.ErrNoSys
@@ -1849,6 +2039,7 @@ type localFile struct {
 	ino      uint64
 	plane    localPlane
 	ov       *overlay
+	mu       sync.RWMutex
 	file     *os.File
 	origPath string
 	writable bool
@@ -1856,9 +2047,39 @@ type localFile struct {
 	released atomic.Bool
 }
 
-var _ inofs.File = (*localFile)(nil)
+var (
+	_ inofs.File              = (*localFile)(nil)
+	_ inofs.BackingFDProvider = (*localFile)(nil)
+)
 
 func (f *localFile) Ino() uint64 { return f.ino }
+
+// BackingFD implements inofs.BackingFDProvider so FUSE adapters can serve
+// reads via zero-copy splice directly from the open host file descriptor.
+func (f *localFile) BackingFD() (uintptr, bool) {
+	if f == nil || !f.readable {
+		return 0, false
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.released.Load() || f.file == nil {
+		return 0, false
+	}
+	fd := f.file.Fd()
+	if fd == ^uintptr(0) {
+		return 0, false
+	}
+	return fd, true
+}
+
+func (f *localFile) lseek(offset int64, whence int) (int64, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.released.Load() || f.file == nil {
+		return 0, inofs.ErrNotFound
+	}
+	return lseekLocal(f.file, offset, whence)
+}
 
 func (f *localFile) ReadAt(ctx context.Context, off int64, dst []byte) (int, error) {
 	if err := ctx.Err(); err != nil {
@@ -1927,10 +2148,13 @@ func (f *localFile) Release(context.Context) error {
 }
 
 func (f *localFile) closeUnderlying() error {
+	f.mu.Lock()
 	if f.released.Swap(true) {
+		f.mu.Unlock()
 		return nil
 	}
 	err := f.file.Close()
+	f.mu.Unlock()
 	f.fs.localNodes.detachOpenFile(f.ino, f)
 	f.fs.noteDBClose(f.origPath)
 	return mapOSError(err)
@@ -1949,9 +2173,22 @@ type remoteTrackedFile struct {
 	released atomic.Bool
 }
 
-var _ inofs.File = (*remoteTrackedFile)(nil)
+var (
+	_ inofs.File              = (*remoteTrackedFile)(nil)
+	_ inofs.BackingFDProvider = (*remoteTrackedFile)(nil)
+)
 
 func (f *remoteTrackedFile) Ino() uint64 { return f.ino }
+
+func (f *remoteTrackedFile) BackingFD() (uintptr, bool) {
+	if f == nil || f.released.Load() || f.inner == nil {
+		return 0, false
+	}
+	if fdp, ok := f.inner.(inofs.BackingFDProvider); ok {
+		return fdp.BackingFD()
+	}
+	return 0, false
+}
 
 func (f *remoteTrackedFile) ReadAt(ctx context.Context, off int64, dst []byte) (int, error) {
 	return f.inner.ReadAt(ctx, off, dst)

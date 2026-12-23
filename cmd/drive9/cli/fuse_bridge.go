@@ -55,6 +55,7 @@ type mountFuseOptions struct {
 	PrefetchTimeout              time.Duration
 	TrustLocalEvents             bool
 	Exclusive                    bool
+	KernelWritebackCache         bool
 	SyncMode                     fuseSyncMode
 	WritePolicy                  fuseWritePolicy
 	Extensions                   []string

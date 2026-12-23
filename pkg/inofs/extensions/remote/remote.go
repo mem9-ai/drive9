@@ -5,10 +5,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
 	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/inofs"
@@ -22,9 +25,12 @@ const maxMetaRetries = 5
 // EventSource over the drive9 /v2/meta/* API using pure inode-to-node_id
 // mapping with zero path reconstruction.
 type FS struct {
-	cfg   Config
-	nodes *nodeTable
-	hub   *inofs.EventHub
+	cfg           Config
+	nodes         *nodeTable
+	hub           *inofs.EventHub
+	readPlans     *readPlanCache
+	blockCache    *blockCache
+	presignedHTTP *http.Client
 
 	capsMu sync.RWMutex
 	caps   client.V2MetaCapabilities
@@ -45,6 +51,9 @@ var (
 	_ inofs.BatchReader    = (*FS)(nil)
 	_ inofs.EventSource    = (*FS)(nil)
 	_ inofs.NodeIDResolver = (*FS)(nil)
+	_ inofs.LseekFS        = (*FS)(nil)
+	_ inofs.DirStreamFS    = (*FS)(nil)
+	_ inofs.CopyRangeFS    = (*FS)(nil)
 )
 
 // New constructs a /v2/meta/* remote filesystem. Call Start before issuing
@@ -54,12 +63,33 @@ func New(cfg Config) (*FS, error) {
 		return nil, errors.New("remote: nil client")
 	}
 	cfg = cfg.withDefaults()
+	var rpCache *readPlanCache
+	if cfg.ReadPlanCacheEntries > 0 {
+		rpCache = newReadPlanCache(cfg.ReadPlanCacheEntries)
+	}
+	var (
+		blkCache      *blockCache
+		presignedHTTP *http.Client
+	)
+	if cfg.BlockCacheDir != "" && cfg.BlockCacheMaxBytes > 0 {
+		bc, err := openBlockCache(cfg.BlockCacheDir, cfg.BlockCacheMaxBytes, cfg.BlockCacheFreeRatio)
+		if err != nil {
+			cfg.Logger.Warn("failed to initialize L2 block cache, continuing without disk cache",
+				zap.String("dir", cfg.BlockCacheDir), zap.Error(err))
+		} else {
+			blkCache = bc
+			presignedHTTP = newPresignedHTTPClient()
+		}
+	}
 	f := &FS{
-		cfg:    cfg,
-		nodes:  newNodeTable(cfg.MaxNodes, *cfg.DefaultUID, *cfg.DefaultGID),
-		hub:    inofs.NewEventHub(),
-		caps:   defaultCapabilities(),
-		rootID: "root",
+		cfg:           cfg,
+		nodes:         newNodeTable(cfg.MaxNodes, *cfg.DefaultUID, *cfg.DefaultGID),
+		hub:           inofs.NewEventHub(),
+		readPlans:     rpCache,
+		blockCache:    blkCache,
+		presignedHTTP: presignedHTTP,
+		caps:          defaultCapabilities(),
+		rootID:        "root",
 	}
 	if cfg.Capabilities != nil {
 		f.applyCapabilities(cfg.Capabilities)
@@ -111,8 +141,39 @@ func (f *FS) EventHub() *inofs.EventHub {
 	return f.hub
 }
 
+func (f *FS) invalidateReadPlans(ino uint64) {
+	if f.readPlans != nil {
+		f.readPlans.invalidateIno(ino)
+	}
+}
+
+func (f *FS) invalidateReadPlansOlderThan(ino uint64, rev int64) {
+	if f.readPlans != nil && rev > 0 {
+		f.readPlans.invalidateOlderRevision(ino, rev)
+	}
+}
+
+func (f *FS) clearReadPlans() {
+	if f.readPlans != nil {
+		f.readPlans.clearAll()
+	}
+}
+
+func (f *FS) internObserved(v2attr client.V2MetaAttr, parentHint uint64) inofs.Attr {
+	attr, prevRev := f.nodes.internWithPrevRev(v2attr, parentHint)
+	if attr.Revision > 0 {
+		if prevRev > 0 && attr.Revision > prevRev {
+			f.invalidateReadPlans(attr.Ino)
+		} else {
+			f.invalidateReadPlansOlderThan(attr.Ino, attr.Revision)
+		}
+	}
+	return attr
+}
+
 // ForgetIno drops a non-root inode mapping from the bijective node table.
 func (f *FS) ForgetIno(ino uint64) {
+	f.invalidateReadPlans(ino)
 	f.nodes.forgetIno(ino)
 }
 
@@ -215,6 +276,9 @@ func (f *FS) Stop(context.Context) error {
 		cancel()
 	}
 	f.sseWG.Wait()
+	if f.presignedHTTP != nil {
+		f.presignedHTTP.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -244,7 +308,9 @@ func (f *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	if err != nil {
 		return inofs.Attr{}, mapError(err)
 	}
-	return f.nodes.intern(resp.Attr, parent), nil
+	attr := f.internObserved(resp.Attr, parent)
+	f.nodes.setDentryHint(parent, name, attr.Ino)
+	return attr, nil
 }
 
 func (f *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
@@ -261,7 +327,7 @@ func (f *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	if err != nil {
 		return inofs.Attr{}, mapError(err)
 	}
-	return f.nodes.intern(resp.Attr, 0), nil
+	return f.internObserved(resp.Attr, 0), nil
 }
 
 func (f *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
@@ -351,6 +417,7 @@ func (f *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		resp, err := f.cfg.Client.V2MetaSetAttr(ctx, wireReq)
 		f.recordOp("mutation", err, start, 0)
 		if err == nil {
+			f.invalidateReadPlans(ino)
 			return f.nodes.intern(resp.Attr, 0), nil
 		}
 		lastErr = err
@@ -374,58 +441,83 @@ func (f *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	return inofs.Attr{}, mapError(lastErr)
 }
 
-func (f *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+// ReadDirPage implements inofs.DirStreamFS for cursor-paginated directory reads.
+func (f *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+	if limit < 0 {
+		return inofs.DirPage{}, inofs.ErrInvalid
+	}
 	dirID, ok := f.nodes.nodeID(ino)
 	if !ok {
-		return nil, inofs.ErrNotFound
+		return inofs.DirPage{}, inofs.ErrNotFound
 	}
+	if limit == 0 {
+		limit = defaultReadDirPageLimit
+	}
+	start := time.Now()
+	resp, err := f.cfg.Client.V2MetaReadDir(ctx, client.V2MetaReadDirRequest{
+		View:         f.cfg.View,
+		DirID:        dirID,
+		Cursor:       cursor,
+		Limit:        limit,
+		IncludeAttrs: true,
+	})
+	f.recordOp("list", err, start, 0)
+	if err != nil {
+		return inofs.DirPage{}, mapError(err)
+	}
+	entries := make([]inofs.DirEntry, 0, len(resp.Entries))
+	for _, item := range resp.Entries {
+		var v2attr client.V2MetaAttr
+		if item.Attr != nil {
+			v2attr = *item.Attr
+			if v2attr.NodeID == "" {
+				v2attr.NodeID = item.NodeID
+			}
+			if v2attr.Kind == "" {
+				v2attr.Kind = item.Kind
+			}
+		} else {
+			v2attr = client.V2MetaAttr{
+				NodeID:  item.NodeID,
+				Kind:    item.Kind,
+				Virtual: item.Virtual,
+			}
+		}
+		attr := f.internObserved(v2attr, ino)
+		f.nodes.setDentryHint(ino, item.Name, attr.Ino)
+		attrCopy := attr
+		entries = append(entries, inofs.DirEntry{
+			Ino:  attr.Ino,
+			Name: item.Name,
+			Kind: attr.Kind,
+			Attr: &attrCopy,
+		})
+	}
+	nextCursor := resp.NextCursor
+	if nextCursor == cursor {
+		nextCursor = ""
+	}
+	return inofs.DirPage{
+		Entries:    entries,
+		NextCursor: nextCursor,
+	}, nil
+}
+
+func (f *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
 	var (
 		entries []inofs.DirEntry
 		cursor  string
 	)
 	for {
-		start := time.Now()
-		resp, err := f.cfg.Client.V2MetaReadDir(ctx, client.V2MetaReadDirRequest{
-			View:         f.cfg.View,
-			DirID:        dirID,
-			Cursor:       cursor,
-			Limit:        defaultReadDirPageLimit,
-			IncludeAttrs: true,
-		})
-		f.recordOp("list", err, start, 0)
+		page, err := f.ReadDirPage(ctx, ino, cursor, defaultReadDirPageLimit)
 		if err != nil {
-			return nil, mapError(err)
+			return nil, err
 		}
-		for _, item := range resp.Entries {
-			var v2attr client.V2MetaAttr
-			if item.Attr != nil {
-				v2attr = *item.Attr
-				if v2attr.NodeID == "" {
-					v2attr.NodeID = item.NodeID
-				}
-				if v2attr.Kind == "" {
-					v2attr.Kind = item.Kind
-				}
-			} else {
-				v2attr = client.V2MetaAttr{
-					NodeID:  item.NodeID,
-					Kind:    item.Kind,
-					Virtual: item.Virtual,
-				}
-			}
-			attr := f.nodes.intern(v2attr, ino)
-			attrCopy := attr
-			entries = append(entries, inofs.DirEntry{
-				Ino:  attr.Ino,
-				Name: item.Name,
-				Kind: attr.Kind,
-				Attr: &attrCopy,
-			})
-		}
-		if resp.NextCursor == "" || resp.NextCursor == cursor {
+		entries = append(entries, page.Entries...)
+		if page.NextCursor == "" || page.NextCursor == cursor {
 			break
 		}
-		cursor = resp.NextCursor
+		cursor = page.NextCursor
 	}
 	return entries, nil
 }
@@ -492,7 +584,8 @@ func (f *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 		return inofs.Attr{}, nil, mapError(err)
 	}
 
-	attr := f.nodes.intern(resp.Attr, parent)
+	attr := f.internObserved(resp.Attr, parent)
+	f.nodes.setDentryHint(parent, name, attr.Ino)
 	if int(flags)&os.O_TRUNC != 0 && attr.Size > 0 {
 		var zero int64
 		if truncated, terr := f.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Size: &zero}); terr != nil {
@@ -548,7 +641,9 @@ func (f *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 	if err != nil {
 		return inofs.Attr{}, mapError(err)
 	}
-	return f.nodes.intern(resp.Attr, parent), nil
+	attr := f.internObserved(resp.Attr, parent)
+	f.nodes.setDentryHint(parent, name, attr.Ino)
+	return attr, nil
 }
 
 func (f *FS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
@@ -579,7 +674,9 @@ func (f *FS) Symlink(ctx context.Context, parent uint64, name, target string) (i
 	if err != nil {
 		return inofs.Attr{}, mapError(err)
 	}
-	return f.nodes.intern(resp.Attr, parent), nil
+	attr := f.internObserved(resp.Attr, parent)
+	f.nodes.setDentryHint(parent, name, attr.Ino)
+	return attr, nil
 }
 
 func (f *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
@@ -608,7 +705,9 @@ func (f *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (i
 	if err != nil {
 		return inofs.Attr{}, mapError(err)
 	}
-	return f.nodes.intern(resp.Attr, 0), nil
+	attr := f.internObserved(resp.Attr, 0)
+	f.nodes.setDentryHint(newParent, newName, attr.Ino)
+	return attr, nil
 }
 
 func (f *FS) Unlink(ctx context.Context, parent uint64, name string) error {
@@ -629,7 +728,13 @@ func (f *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 		Name:     name,
 	})
 	f.recordOp("mutation", err, start, 0)
-	return mapError(err)
+	if err != nil {
+		return mapError(err)
+	}
+	if childIno, ok := f.nodes.takeDentryHint(parent, name); ok {
+		f.invalidateReadPlans(childIno)
+	}
+	return nil
 }
 
 func (f *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
@@ -650,7 +755,11 @@ func (f *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 		Name:     name,
 	})
 	f.recordOp("mutation", err, start, 0)
-	return mapError(err)
+	if err != nil {
+		return mapError(err)
+	}
+	_, _ = f.nodes.takeDentryHint(parent, name)
+	return nil
 }
 
 func (f *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
@@ -736,6 +845,12 @@ func (f *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 		return mapError(err)
 	}
 	f.nodes.setParentHint(srcAttr.Ino, newParent)
+	_, _ = f.nodes.takeDentryHint(oldParent, oldName)
+	if replacedIno, ok := f.nodes.takeDentryHint(newParent, newName); ok && replacedIno != srcAttr.Ino {
+		f.invalidateReadPlans(replacedIno)
+	}
+	f.nodes.setDentryHint(newParent, newName, srcAttr.Ino)
+	f.invalidateReadPlans(srcAttr.Ino)
 	return nil
 }
 
@@ -818,7 +933,8 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 				results[p.origIdx] = inofs.BatchCreateResult{Err: inofs.ErrInvalid}
 				continue
 			}
-			attr := f.nodes.intern(*res.Attr, p.parentIno)
+			attr := f.internObserved(*res.Attr, p.parentIno)
+			f.nodes.setDentryHint(p.parentIno, p.wire.Name, attr.Ino)
 			if len(p.deferredData) > 0 {
 				sz := int64(len(p.deferredData))
 				updated, werr := f.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: p.deferredData}}, &sz)
@@ -987,6 +1103,7 @@ func (f *FS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, e
 				out[ino] = data
 				totalBytes += uint64(len(data))
 				if item.Revision > 0 {
+					f.invalidateReadPlansOlderThan(ino, item.Revision)
 					f.nodes.updateRevision(ino, item.Revision, int64(len(data)))
 				}
 			}
@@ -1028,6 +1145,6 @@ func (f *FS) InternNodeID(ctx context.Context, nodeID string) (uint64, error) {
 	if err != nil {
 		return 0, mapError(err)
 	}
-	attr := f.nodes.intern(resp.Attr, 0)
+	attr := f.internObserved(resp.Attr, 0)
 	return attr.Ino, nil
 }

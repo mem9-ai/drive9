@@ -85,6 +85,297 @@ func (d *DirtyIntervals) MemBytes() int64     { return d.memBytes }
 func (d *DirtyIntervals) SpilledBytes() int64 { return d.spilledBytes }
 func (d *DirtyIntervals) HasSpilled() bool    { return d.spilledBytes > 0 }
 func (d *DirtyIntervals) IsEmpty() bool       { return len(d.spans) == 0 }
+func (d *DirtyIntervals) Len() int            { return len(d.spans) }
+
+// alignUpChunk rounds off up to the next multiple of chunkSize without overflow.
+func alignUpChunk(off, chunkSize int64) int64 {
+	rem := off % chunkSize
+	if rem == 0 {
+		return off
+	}
+	return off + (chunkSize - rem)
+}
+
+// HasFullAlignedChunk reports whether d contains at least one contiguous run of
+// spans completely covering an aligned [k*chunkSize, (k+1)*chunkSize) window.
+func (d *DirtyIntervals) HasFullAlignedChunk(chunkSize int64) bool {
+	if chunkSize <= 0 || d.dirtyBytes < chunkSize || len(d.spans) == 0 {
+		return false
+	}
+	runStart := d.spans[0].start
+	runEnd := d.spans[0].end()
+	for i := 1; i < len(d.spans); i++ {
+		s := d.spans[i]
+		if s.start == runEnd {
+			runEnd = s.end()
+			continue
+		}
+		if runEnd-runStart >= chunkSize {
+			alignStart := alignUpChunk(runStart, chunkSize)
+			alignEnd := (runEnd / chunkSize) * chunkSize
+			if alignEnd > alignStart {
+				return true
+			}
+		}
+		runStart = s.start
+		runEnd = s.end()
+	}
+	if runEnd-runStart >= chunkSize {
+		alignStart := alignUpChunk(runStart, chunkSize)
+		alignEnd := (runEnd / chunkSize) * chunkSize
+		return alignEnd > alignStart
+	}
+	return false
+}
+
+// MoveAlignedChunksTo extracts completed chunkSize-aligned byte windows up to
+// maxBytes from d into dst while leaving unaligned leading and trailing tails
+// in d. Spill file refcounts and RAM/spilled accounting are preserved exactly.
+func (d *DirtyIntervals) MoveAlignedChunksTo(dst *DirtyIntervals, chunkSize, maxBytes int64) int64 {
+	if dst == nil || chunkSize <= 0 || maxBytes < chunkSize || d.dirtyBytes < chunkSize || len(d.spans) == 0 {
+		return 0
+	}
+	maxAligned := (maxBytes / chunkSize) * chunkSize
+	if maxAligned <= 0 {
+		return 0
+	}
+
+	var (
+		kept      []span
+		extracted []span
+		moved     int64
+		keptMem   int64
+		keptSpill int64
+		extMem    int64
+		extSpill  int64
+	)
+
+	appendKept := func(s span) {
+		kept = append(kept, s)
+		if s.isSpilled() {
+			keptSpill += s.length
+		} else {
+			keptMem += s.length
+		}
+	}
+	appendExtracted := func(s span) {
+		extracted = append(extracted, s)
+		if s.isSpilled() {
+			extSpill += s.length
+		} else {
+			extMem += s.length
+		}
+	}
+
+	n := len(d.spans)
+	for i := 0; i < n; {
+		j := i + 1
+		runStart := d.spans[i].start
+		runEnd := d.spans[i].end()
+		for j < n && d.spans[j].start == runEnd {
+			runEnd = d.spans[j].end()
+			j++
+		}
+
+		var alignStart, takeEnd int64
+		if moved < maxAligned && runEnd-runStart >= chunkSize {
+			aStart := alignUpChunk(runStart, chunkSize)
+			aEnd := (runEnd / chunkSize) * chunkSize
+			if aEnd > aStart {
+				alignStart = aStart
+				takeEnd = min(aEnd, aStart+(maxAligned-moved))
+			}
+		}
+
+		if takeEnd <= alignStart {
+			if moved > 0 {
+				for k := i; k < j; k++ {
+					appendKept(d.spans[k])
+				}
+			}
+			i = j
+			continue
+		}
+
+		// Lazily initialize kept with any earlier untouched spans once we know
+		// at least one aligned chunk is moving.
+		if moved == 0 {
+			kept = make([]span, 0, len(d.spans))
+			for k := 0; k < i; k++ {
+				appendKept(d.spans[k])
+			}
+		}
+
+		for k := i; k < j; k++ {
+			s := d.spans[k]
+			sStart := s.start
+			sEnd := s.end()
+			if sEnd <= alignStart || sStart >= takeEnd {
+				appendKept(s)
+				continue
+			}
+
+			// Whole span falls inside [alignStart, takeEnd): transfer directly.
+			if sStart >= alignStart && sEnd <= takeEnd {
+				if !s.isSpilled() {
+					s.immutable = true
+					s.spilling = false
+				}
+				appendExtracted(s)
+				continue
+			}
+
+			midStart := max(sStart, alignStart)
+			midEnd := min(sEnd, takeEnd)
+			midLen := midEnd - midStart
+
+			if s.isSpilled() {
+				// Retain each derived slice BEFORE releasing the original span ref
+				// so the spill file refcount never transiently hits zero.
+				if sStart < alignStart {
+					leftLen := alignStart - sStart
+					s.spill.retain()
+					appendKept(span{
+						start:   sStart,
+						length:  leftLen,
+						spill:   s.spill,
+						fileOff: s.fileOff,
+					})
+				}
+				s.spill.retain()
+				appendExtracted(span{
+					start:   midStart,
+					length:  midLen,
+					spill:   s.spill,
+					fileOff: s.fileOff + (midStart - sStart),
+				})
+				if sEnd > takeEnd {
+					rightLen := sEnd - takeEnd
+					s.spill.retain()
+					appendKept(span{
+						start:   takeEnd,
+						length:  rightLen,
+						spill:   s.spill,
+						fileOff: s.fileOff + (takeEnd - sStart),
+					})
+				}
+				s.spill.release()
+				continue
+			}
+
+			// RAM span split: copy unaligned tails so foreground writes stay
+			// mutable and never pin the extracted chunk's backing array.
+			if sStart < alignStart {
+				leftLen := alignStart - sStart
+				leftData := make([]byte, leftLen)
+				copy(leftData, s.data[:leftLen])
+				appendKept(span{start: sStart, length: leftLen, data: leftData})
+			}
+			relMidStart := midStart - sStart
+			relMidEnd := midEnd - sStart
+			appendExtracted(span{
+				start:     midStart,
+				length:    midLen,
+				data:      s.data[relMidStart:relMidEnd:relMidEnd],
+				immutable: true,
+			})
+			if sEnd > takeEnd {
+				rightLen := sEnd - takeEnd
+				rightData := make([]byte, rightLen)
+				copy(rightData, s.data[takeEnd-sStart:])
+				appendKept(span{start: takeEnd, length: rightLen, data: rightData})
+			}
+		}
+
+		moved += takeEnd - alignStart
+		i = j
+	}
+
+	if moved == 0 {
+		return 0
+	}
+
+	d.spans = kept
+	d.memBytes = keptMem
+	d.spilledBytes = keptSpill
+	d.dirtyBytes = keptMem + keptSpill
+
+	if dst.IsEmpty() {
+		dst.spans = extracted
+		dst.memBytes = extMem
+		dst.spilledBytes = extSpill
+		dst.dirtyBytes = extMem + extSpill
+	} else {
+		for _, s := range extracted {
+			if s.isSpilled() {
+				dst.InsertSpilled(s.start, s.length, s.spill, s.fileOff)
+				s.spill.release()
+			} else {
+				dst.Insert(s.start, s.data)
+			}
+		}
+	}
+	return moved
+}
+
+type byteRange struct {
+	start int64
+	end   int64
+}
+
+// mergedDirtyRanges returns the sorted, merged union of byte ranges covered by
+// a and b without copying payload bytes or retaining spill references.
+func mergedDirtyRanges(a, b *DirtyIntervals) []byteRange {
+	var total int
+	if a != nil {
+		total += len(a.spans)
+	}
+	if b != nil {
+		total += len(b.spans)
+	}
+	if total == 0 {
+		return nil
+	}
+
+	out := make([]byteRange, 0, total)
+	appendRange := func(start, end int64) {
+		if end <= start {
+			return
+		}
+		if n := len(out); n > 0 && start <= out[n-1].end {
+			if end > out[n-1].end {
+				out[n-1].end = end
+			}
+			return
+		}
+		out = append(out, byteRange{start: start, end: end})
+	}
+
+	var i, j int
+	var aSpans, bSpans []span
+	if a != nil {
+		aSpans = a.spans
+	}
+	if b != nil {
+		bSpans = b.spans
+	}
+	for i < len(aSpans) && j < len(bSpans) {
+		if aSpans[i].start <= bSpans[j].start {
+			appendRange(aSpans[i].start, aSpans[i].end())
+			i++
+		} else {
+			appendRange(bSpans[j].start, bSpans[j].end())
+			j++
+		}
+	}
+	for ; i < len(aSpans); i++ {
+		appendRange(aSpans[i].start, aSpans[i].end())
+	}
+	for ; j < len(bSpans); j++ {
+		appendRange(bSpans[j].start, bSpans[j].end())
+	}
+	return out
+}
 
 func (d *DirtyIntervals) MaxEnd() (int64, bool) {
 	if len(d.spans) == 0 {
@@ -953,8 +1244,32 @@ func (d *DirtyIntervals) TakeSegments(maxSegBytes int) []inofs.WriteSegment {
 	return out
 }
 
+// contiguousRunBytes computes how many contiguous bytes starting at refs[idx]
+// (at relative offset srcOff) can be coalesced up to limit.
+func contiguousRunBytes(refs []spanRef, idx int, srcOff, limit int64) int64 {
+	if idx >= len(refs) || limit <= 0 {
+		return 0
+	}
+	rem := refs[idx].length - srcOff
+	if rem >= limit {
+		return limit
+	}
+	total := rem
+	expectedOff := refs[idx].start + refs[idx].length
+	for k := idx + 1; k < len(refs) && total < limit; k++ {
+		if refs[k].start != expectedOff {
+			break
+		}
+		take := min(refs[k].length, limit-total)
+		total += take
+		expectedOff += refs[k].length
+	}
+	return total
+}
+
 // streamSpanRefBatches reads spanRefs (from RAM or spill files) and invokes fn
-// with coalesced batches of <= maxBatchBytes payload bytes each.
+// with coalesced batches of <= maxBatchBytes payload bytes each. Scratch
+// buffers are rented from ioBufPool and recycled only after fn returns.
 func streamSpanRefBatches(
 	refs []spanRef,
 	maxBatchBytes int,
@@ -973,38 +1288,84 @@ func streamSpanRefBatches(
 
 	var (
 		batch      []inofs.WriteSegment
+		batchOwned []bool
+		rented     []pooledBuf
 		batchBytes int
 	)
+	defer func() {
+		releasePooledBufs(rented)
+	}()
 
-	for _, r := range refs {
+	flushBatch := func(final bool) error {
+		err := fn(batch, final)
+		releasePooledBufs(rented)
+		rented = rented[:0]
+		batch = batch[:0]
+		batchOwned = batchOwned[:0]
+		batchBytes = 0
+		return err
+	}
+
+	for idx, r := range refs {
 		pos := r.start
 		rem := r.length
 		srcOff := int64(0)
 		for rem > 0 {
 			space := maxBatchBytes - batchBytes
 			if space <= 0 {
-				if err := fn(batch, false); err != nil {
+				if err := flushBatch(false); err != nil {
 					return err
 				}
-				batch = nil
-				batchBytes = 0
 				space = maxBatchBytes
 			}
 			step := min(rem, int64(space))
-			var chunk []byte
-			if r.spill != nil {
-				chunk = make([]byte, step)
-				if err := r.spill.readAt(r.fileOff+srcOff, chunk); err != nil {
+
+			if n := len(batch); n > 0 && batch[n-1].Offset+int64(len(batch[n-1].Data)) == pos {
+				last := &batch[n-1]
+				oldLen := len(last.Data)
+				needLen := oldLen + int(step)
+				if batchOwned[n-1] && needLen <= cap(last.Data) {
+					dst := last.Data[:needLen]
+					if r.spill != nil {
+						if err := r.spill.readAt(r.fileOff+srcOff, dst[oldLen:needLen]); err != nil {
+							return err
+						}
+					} else {
+						copy(dst[oldLen:needLen], r.data[srcOff:srcOff+step])
+					}
+					last.Data = dst
+				} else {
+					runTail := contiguousRunBytes(refs, idx, srcOff, int64(space))
+					allocSize := max(needLen, oldLen+int(runTail))
+					pb, dst := ioBufPool.get(allocSize)
+					rented = append(rented, pb)
+					copy(dst[:oldLen], last.Data)
+					if r.spill != nil {
+						if err := r.spill.readAt(r.fileOff+srcOff, dst[oldLen:needLen]); err != nil {
+							return err
+						}
+					} else {
+						copy(dst[oldLen:needLen], r.data[srcOff:srcOff+step])
+					}
+					last.Data = dst[:needLen]
+					batchOwned[n-1] = true
+				}
+			} else if r.spill != nil {
+				runLen := contiguousRunBytes(refs, idx, srcOff, int64(space))
+				allocSize := max(int(step), int(runLen))
+				pb, dst := ioBufPool.get(allocSize)
+				rented = append(rented, pb)
+				if err := r.spill.readAt(r.fileOff+srcOff, dst[:step]); err != nil {
 					return err
 				}
+				batch = append(batch, inofs.WriteSegment{Offset: pos, Data: dst[:step]})
+				batchOwned = append(batchOwned, true)
 			} else {
-				chunk = r.data[srcOff : srcOff+step : srcOff+step]
-			}
-			if n := len(batch); n > 0 && batch[n-1].Offset+int64(len(batch[n-1].Data)) == pos {
-				batch[n-1].Data = append(batch[n-1].Data, chunk...)
-			} else {
+				chunk := r.data[srcOff : srcOff+step : srcOff+step]
 				batch = append(batch, inofs.WriteSegment{Offset: pos, Data: chunk})
+				batchOwned = append(batchOwned, false)
 			}
+
 			batchBytes += int(step)
 			pos += step
 			srcOff += step
@@ -1014,7 +1375,7 @@ func streamSpanRefBatches(
 	}
 
 	if len(batch) > 0 {
-		return fn(batch, true)
+		return flushBatch(true)
 	}
 	return nil
 }

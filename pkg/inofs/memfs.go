@@ -956,3 +956,102 @@ func (m *MemFS) InternNodeID(_ context.Context, nodeID string) (uint64, error) {
 	}
 	return ino, nil
 }
+
+// ReadDirPage implements DirStreamFS over MemFS's sorted directory entries.
+func (m *MemFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (DirPage, error) {
+	entries, err := m.ReadDir(ctx, ino)
+	if err != nil {
+		return DirPage{}, err
+	}
+	start := 0
+	if cursor != "" {
+		idx, perr := strconv.Atoi(cursor)
+		if perr != nil || idx < 0 {
+			return DirPage{}, ErrInvalid
+		}
+		start = idx
+	}
+	if start >= len(entries) {
+		return DirPage{}, nil
+	}
+	end := len(entries)
+	if limit > 0 && start+limit < end {
+		end = start + limit
+	}
+	nextCursor := ""
+	if end < len(entries) {
+		nextCursor = strconv.Itoa(end)
+	}
+	page := make([]DirEntry, end-start)
+	copy(page, entries[start:end])
+	return DirPage{Entries: page, NextCursor: nextCursor}, nil
+}
+
+// CopyFileRange implements CopyRangeFS directly on MemFS byte slices.
+func (m *MemFS) CopyFileRange(_ context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+	if srcOff < 0 || dstOff < 0 || length < 0 {
+		return 0, ErrInvalid
+	}
+	if length == 0 {
+		return 0, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	src, ok := m.nodes[srcIno]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	if src.attr.Kind == KindDir {
+		return 0, ErrIsDir
+	}
+	dst, ok := m.nodes[dstIno]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	if dst.attr.Kind == KindDir {
+		return 0, ErrIsDir
+	}
+	if srcOff >= src.attr.Size {
+		return 0, nil
+	}
+	avail := src.attr.Size - srcOff
+	if length > avail {
+		length = avail
+	}
+	cp := make([]byte, length)
+	copy(cp, src.data[srcOff:srcOff+length])
+	end := dstOff + length
+	if end > dst.attr.Size {
+		m.resizeLocked(dst, end)
+	}
+	copy(dst.data[dstOff:end], cp)
+	now := time.Now()
+	dst.attr.Mtime = now
+	dst.attr.Ctime = now
+	dst.attr.Revision++
+	return length, nil
+}
+
+// Lseek implements LseekFS for MemFS (treating MemFS payloads as dense [0, size)).
+func (m *MemFS) Lseek(_ context.Context, ino uint64, offset int64, whence int) (int64, error) {
+	if offset < 0 || (whence != SeekData && whence != SeekHole) {
+		return 0, ErrInvalid
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	node, ok := m.nodes[ino]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	if node.attr.Kind == KindDir {
+		return 0, ErrIsDir
+	}
+	if offset >= node.attr.Size {
+		return 0, ErrNXIO
+	}
+	if whence == SeekData {
+		return offset, nil
+	}
+	return node.attr.Size, nil
+}

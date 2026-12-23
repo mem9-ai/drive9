@@ -318,6 +318,9 @@ var (
 	_ inofs.Filesystem  = (*GitFS)(nil)
 	_ inofs.EventSource = (*GitFS)(nil)
 	_ inofs.FallocateFS = (*GitFS)(nil)
+	_ inofs.LseekFS     = (*GitFS)(nil)
+	_ inofs.CopyRangeFS = (*GitFS)(nil)
+	_ inofs.DirStreamFS = (*GitFS)(nil)
 )
 
 // New constructs a GitFS wrapping inner with the provided configuration.

@@ -246,35 +246,59 @@ func buildV2MainRuntime(
 		entryTTL = dirTTL
 	}
 
-	// Layer 1: Pure /v2/meta/* inode-addressed remote backend + SSE EventHub.
+	// Layer 1: Pure /v2/meta/* inode-addressed remote backend + SSE EventHub +
+	// immutable 4 MiB BlockKey L2 disk cache. Split DiskReadCacheSize 3:1
+	// between content-addressed extent blocks (v2-blocks) and sub-block/inline
+	// L2 cache (v2-read) so total disk usage stays strictly within budget.
+	var (
+		blockCacheDir      string
+		blockCacheMaxBytes int64
+		cacheDiskDir       string
+		cacheDiskMaxBytes  int64
+	)
+	if cfg.DiskReadCacheSize > 0 && cacheBase != "" {
+		blockCacheDir = cacheScopedDir(cacheBase, readCacheHash, "v2-blocks")
+		cacheDiskDir = cacheScopedDir(cacheBase, readCacheHash, "v2-read")
+		blockCacheMaxBytes = cfg.DiskReadCacheSize * 3 / 4
+		if blockCacheMaxBytes < 4<<20 && cfg.DiskReadCacheSize >= 4<<20 {
+			blockCacheMaxBytes = 4 << 20
+		}
+		if blockCacheMaxBytes <= 0 {
+			blockCacheMaxBytes = cfg.DiskReadCacheSize
+		}
+		cacheDiskMaxBytes = cfg.DiskReadCacheSize - blockCacheMaxBytes
+		if cacheDiskMaxBytes <= 0 {
+			cacheDiskDir = ""
+		}
+	}
+
 	var onRemoteOp func(name string, err error, dur time.Duration, bytes uint64)
 	if sharedCounters != nil {
 		onRemoteOp = sharedCounters.RecordRemoteOpByName
 	}
 	remoteFS, err := inofsremote.New(inofsremote.Config{
-		Client:            cl,
-		RemoteRoot:        remoteRoot,
-		View:              client.V2MetaView{Kind: client.V2MetaViewMain},
-		Capabilities:      caps,
-		Exclusive:         cfg.Exclusive,
-		ReadOnly:          cfg.ReadOnly,
-		Actor:             actorID,
-		DefaultUID:        &uid,
-		DefaultGID:        &gid,
-		ReadConcurrency:   cfg.ReadConcurrency,
-		UploadConcurrency: cfg.UploadConcurrency,
-		OnRemoteOp:        onRemoteOp,
-		Logger:            logger.L(),
+		Client:              cl,
+		RemoteRoot:          remoteRoot,
+		View:                client.V2MetaView{Kind: client.V2MetaViewMain},
+		Capabilities:        caps,
+		Exclusive:           cfg.Exclusive,
+		ReadOnly:            cfg.ReadOnly,
+		Actor:               actorID,
+		DefaultUID:          &uid,
+		DefaultGID:          &gid,
+		ReadConcurrency:     cfg.ReadConcurrency,
+		UploadConcurrency:   cfg.UploadConcurrency,
+		BlockCacheDir:       blockCacheDir,
+		BlockCacheMaxBytes:  blockCacheMaxBytes,
+		BlockCacheFreeRatio: cfg.DiskReadCacheFreeRatio,
+		OnRemoteOp:          onRemoteOp,
+		Logger:              logger.L(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("fuse: v2 remote backend: %w", err)
 	}
 
 	// Layer 2: Inode-keyed metadata, directory, and block read cache.
-	diskCacheDir := ""
-	if cfg.DiskReadCacheSize > 0 && cacheBase != "" {
-		diskCacheDir = cacheScopedDir(cacheBase, readCacheHash, "v2-read")
-	}
 	prefetchEnabled := cfg.ReadDirPrefetch
 	cacheFS := inofscache.New(remoteFS, inofscache.Config{
 		AttrTTL:                 attrTTL,
@@ -285,8 +309,8 @@ func buildV2MainRuntime(
 		MaxDataBytes:            cfg.CacheSize,
 		MaxFileSize:             cfg.ReadCacheMaxFileBytes,
 		ParallelReadConcurrency: cfg.ParallelReadConcurrency,
-		DiskCacheDir:            diskCacheDir,
-		DiskCacheMaxBytes:       cfg.DiskReadCacheSize,
+		DiskCacheDir:            cacheDiskDir,
+		DiskCacheMaxBytes:       cacheDiskMaxBytes,
 		DiskCacheFreeRatio:      cfg.DiskReadCacheFreeRatio,
 		PrefetchOnReadDir:       &prefetchEnabled,
 		PrefetchMaxFiles:        cfg.PrefetchMaxFiles,

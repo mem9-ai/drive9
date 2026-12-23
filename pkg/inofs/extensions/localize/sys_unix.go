@@ -116,6 +116,45 @@ func futimesLocal(f *os.File, atime, mtime time.Time) error {
 	return unix.Futimes(int(f.Fd()), tv)
 }
 
+func lseekLocal(f *os.File, offset int64, whence int) (int64, error) {
+	if offset < 0 {
+		return 0, inofs.ErrInvalid
+	}
+	var hostWhence int
+	switch whence {
+	case inofs.SeekData:
+		hostWhence = unix.SEEK_DATA
+	case inofs.SeekHole:
+		hostWhence = unix.SEEK_HOLE
+	default:
+		return 0, inofs.ErrInvalid
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return 0, mapOSError(err)
+	}
+	if info.IsDir() {
+		return 0, inofs.ErrIsDir
+	}
+	pos, err := unix.Seek(int(f.Fd()), offset, hostWhence)
+	if err == nil {
+		return pos, nil
+	}
+	if errors.Is(err, unix.ENXIO) {
+		return 0, inofs.ErrNXIO
+	}
+	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
+		if offset >= info.Size() {
+			return 0, inofs.ErrNXIO
+		}
+		if whence == inofs.SeekData {
+			return offset, nil
+		}
+		return info.Size(), nil
+	}
+	return 0, mapOSError(err)
+}
+
 // pruneBackingDirs recursively removes empty, remote-classified scaffolding
 // directories under viewPath in ov using symlink-safe directory-relative fds.
 // If any local-classified or transient entry exists under viewPath, it returns
@@ -232,6 +271,8 @@ func mapOSError(err error) error {
 		return inofs.ErrTooBig
 	case errors.Is(err, syscall.EAGAIN):
 		return inofs.ErrAgain
+	case errors.Is(err, syscall.ENXIO):
+		return inofs.ErrNXIO
 	default:
 		return err
 	}

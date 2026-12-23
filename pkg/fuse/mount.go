@@ -87,6 +87,11 @@ type MountConfig struct {
 	SyncMode         string
 	WritePolicy      string
 
+	// KernelWritebackCache explicitly opts into Linux FUSE_CAP_WRITEBACK_CACHE
+	// (default false). Only takes effect on Linux when Exclusive is true,
+	// ReadOnly is false, and WritePolicy is "" or "writeback".
+	KernelWritebackCache bool
+
 	WritebackLazyStaging bool
 	WritebackSyncWindow  time.Duration
 
@@ -421,6 +426,7 @@ type MountOptions struct {
 	DirCacheMaxEntries           int
 	TrustLocalEvents             bool
 	Exclusive                    bool
+	KernelWritebackCache         bool
 	AllowOther                   bool
 	ReadOnly                     bool
 	Debug                        bool
@@ -500,6 +506,7 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		PrefetchTimeout:               opts.PrefetchTimeout,
 		TrustLocalEvents:              opts.TrustLocalEvents,
 		Exclusive:                     opts.Exclusive,
+		KernelWritebackCache:          opts.KernelWritebackCache,
 		SyncMode:                      opts.SyncMode.configString(),
 		WritePolicy:                   opts.WritePolicy.String(),
 		WritebackLazyStaging:          opts.WritebackLazyStaging,
@@ -1462,20 +1469,22 @@ func newGoFuseMountOptions(cfg MountConfig) *gofuse.MountOptions {
 // testable on any host.
 func newGoFuseMountOptionsFor(goos string, cfg MountConfig) *gofuse.MountOptions {
 	opts := &gofuse.MountOptions{
-		FsName:             "drive9",
-		Name:               "drive9",
-		MaxReadAhead:       8 * 1024 * 1024,
-		MaxWrite:           128 * 1024,
-		MaxBackground:      32,
-		EnableLocks:        true,
-		Debug:              cfg.Debug,
-		AllowOther:         cfg.AllowOther,
-		EnableDirectIoMmap: true,
-		SyncRead:           cfg.SyncRead,
-		DirectMountStrict:  cfg.DirectMountStrict,
+		FsName:               "drive9",
+		Name:                 "drive9",
+		MaxReadAhead:         8 * 1024 * 1024,
+		MaxWrite:             128 * 1024,
+		MaxBackground:        64,
+		EnableLocks:          true,
+		EnableSymlinkCaching: true,
+		Debug:                cfg.Debug,
+		AllowOther:           cfg.AllowOther,
+		EnableDirectIoMmap:   true,
+		SyncRead:             cfg.SyncRead,
+		DirectMountStrict:    cfg.DirectMountStrict,
 	}
 	if goos == "linux" {
 		opts.MaxWrite = 1024 * 1024
+		opts.EnableWriteback = cfg.KernelWritebackCache && cfg.Exclusive && !cfg.ReadOnly && (cfg.WritePolicy == "" || cfg.WritePolicy == "writeback")
 		if cfg.AllowOther {
 			opts.Options = append(opts.Options, "default_permissions")
 		}

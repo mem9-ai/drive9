@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -39,15 +40,17 @@ type blockKey struct {
 type cachedBlock struct {
 	key       blockKey
 	revision  int64
-	data      []byte
+	buf       *blockBuf
 	expiresAt time.Time
 	inoElem   *list.Element
 }
 
 type inflightFetch struct {
-	done chan struct{}
-	data []byte
-	err  error
+	done      chan struct{}
+	doneFlag  bool
+	remaining int
+	buf       *blockBuf
+	err       error
 }
 
 type readSeqState struct {
@@ -56,7 +59,8 @@ type readSeqState struct {
 }
 
 type dataCache struct {
-	cfg Config
+	cfg  Config
+	pool *blockBufPool
 
 	mu        sync.Mutex
 	blocks    map[blockKey]*list.Element
@@ -88,6 +92,7 @@ func newDataCache(cfg Config) *dataCache {
 	}
 	return &dataCache{
 		cfg:      cfg,
+		pool:     newBlockBufPool(),
 		blocks:   make(map[blockKey]*list.Element),
 		byIno:    make(map[uint64]map[int64]*list.Element),
 		inoLRU:   make(map[uint64]*list.List),
@@ -118,7 +123,9 @@ func (d *dataCache) exceedsMaxFileSize(blockIdx int64, fileSize int64, blockLen 
 	return observedEnd > d.cfg.MaxFileSize
 }
 
-func (d *dataCache) get(ino uint64, blockIdx int64, knownRev int64, now time.Time) ([]byte, bool, bool) {
+// getRef looks up a cached L1 block and returns a retained refcounted buffer.
+// Callers must call Release on the returned *blockBuf when done reading.
+func (d *dataCache) getRef(ino uint64, blockIdx int64, knownRev int64, now time.Time) (*blockBuf, bool, bool) {
 	if !d.enabled() {
 		return nil, false, false
 	}
@@ -143,7 +150,19 @@ func (d *dataCache) get(ino uint64, blockIdx int64, knownRev int64, now time.Tim
 	if il := d.inoLRU[ino]; il != nil && blk.inoElem != nil {
 		il.MoveToFront(blk.inoElem)
 	}
-	return blk.data, true, false
+	return blk.buf.Retain(), true, false
+}
+
+// get returns an independent copy of a cached L1 block (used by white-box tests).
+func (d *dataCache) get(ino uint64, blockIdx int64, knownRev int64, now time.Time) ([]byte, bool, bool) {
+	buf, hit, stale := d.getRef(ino, blockIdx, knownRev, now)
+	if !hit {
+		return nil, false, stale
+	}
+	out := make([]byte, buf.Len())
+	copy(out, buf.Bytes())
+	buf.Release()
+	return out, true, false
 }
 
 func (d *dataCache) hasBlock(ino uint64, blockIdx int64) bool {
@@ -160,31 +179,47 @@ func (d *dataCache) put(ino uint64, blockIdx int64, revision int64, fileSize int
 	if !d.enabled() || len(data) == 0 {
 		return
 	}
-	d.putL1(ino, blockIdx, revision, fileSize, data, now)
+	buf := d.pool.copyFrom(data)
+	defer buf.Release()
+	d.putBuf(ino, blockIdx, revision, fileSize, buf, now)
+}
+
+func (d *dataCache) putBuf(ino uint64, blockIdx int64, revision int64, fileSize int64, buf *blockBuf, now time.Time) {
+	if !d.enabled() || buf.Len() == 0 {
+		return
+	}
+	d.putBufL1(ino, blockIdx, revision, fileSize, buf, now)
 	if d.disk != nil && revision > 0 {
-		d.disk.put(ino, revision, blockIdx, data)
+		d.disk.put(ino, revision, blockIdx, buf.Bytes())
 	}
 }
 
-func (d *dataCache) putL1(ino uint64, blockIdx int64, revision int64, fileSize int64, data []byte, now time.Time) {
-	if !d.enabled() || len(data) == 0 || int64(len(data)) > d.cfg.MaxDataBytes {
+func (d *dataCache) putBufL1(ino uint64, blockIdx int64, revision int64, fileSize int64, buf *blockBuf, now time.Time) {
+	if !d.enabled() || buf.Len() == 0 || int64(buf.Len()) > d.cfg.MaxDataBytes {
 		return
 	}
-	if d.exceedsMaxFileSize(blockIdx, fileSize, len(data)) {
+	if d.exceedsMaxFileSize(blockIdx, fileSize, buf.Len()) {
 		return
 	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
-
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.putBufL1Locked(ino, blockIdx, revision, fileSize, buf, now)
+}
+
+func (d *dataCache) putBufL1Locked(ino uint64, blockIdx int64, revision int64, fileSize int64, buf *blockBuf, now time.Time) bool {
+	if !d.enabled() || buf.Len() == 0 || int64(buf.Len()) > d.cfg.MaxDataBytes {
+		return false
+	}
+	if d.exceedsMaxFileSize(blockIdx, fileSize, buf.Len()) {
+		return false
+	}
 
 	key := blockKey{ino: ino, blockIdx: blockIdx}
 	if existing, ok := d.blocks[key]; ok {
 		d.removeElemLocked(existing)
 	}
 
-	sz := int64(len(cp))
+	sz := int64(buf.Len())
 	perInodeCap := max(d.cfg.MaxDataBytes/4, d.blockSize())
 	for d.usedBytes+sz > d.cfg.MaxDataBytes && d.lru.Len() > 0 {
 		// Scan resistance: once L1 is full and this inode already holds at least
@@ -204,7 +239,7 @@ func (d *dataCache) putL1(ino uint64, blockIdx int64, revision int64, fileSize i
 			// Shed our own LRU entries to make room, then try once more.
 			d.evictLocked(sz)
 			if err := d.cfg.Budget.Charge(membudget.ClassReadCache, sz); err != nil {
-				return
+				return false
 			}
 		}
 	}
@@ -216,7 +251,7 @@ func (d *dataCache) putL1(ino uint64, blockIdx int64, revision int64, fileSize i
 	blk := &cachedBlock{
 		key:       key,
 		revision:  revision,
-		data:      cp,
+		buf:       buf.Retain(),
 		expiresAt: exp,
 	}
 	elem := d.lru.PushFront(blk)
@@ -231,29 +266,377 @@ func (d *dataCache) putL1(ino uint64, blockIdx int64, revision int64, fileSize i
 	blk.inoElem = d.inoLRU[ino].PushFront(elem)
 	d.inoBytes[ino] += sz
 	d.usedBytes += sz
+	return true
 }
 
 func (d *dataCache) invalidateInode(ino uint64) {
+	d.invalidateInodeL1(ino)
+	d.invalidateInodeL2(ino)
+}
+
+func (d *dataCache) invalidateInodeL1(ino uint64) {
 	d.seqMu.Lock()
 	delete(d.readSeq, ino)
 	d.seqMu.Unlock()
 
 	d.mu.Lock()
-	if blkMap, ok := d.byIno[ino]; ok {
-		elems := make([]*list.Element, 0, len(blkMap))
-		for _, elem := range blkMap {
-			elems = append(elems, elem)
-		}
-		for _, elem := range elems {
-			d.removeElemLocked(elem)
-		}
-		delete(d.byIno, ino)
-	}
+	d.removeInodeBlocksLocked(ino)
 	d.mu.Unlock()
+}
 
+func (d *dataCache) removeInodeBlocksLocked(ino uint64) {
+	blkMap, ok := d.byIno[ino]
+	if !ok {
+		return
+	}
+	elems := make([]*list.Element, 0, len(blkMap))
+	for _, elem := range blkMap {
+		elems = append(elems, elem)
+	}
+	for _, elem := range elems {
+		d.removeElemLocked(elem)
+	}
+	delete(d.byIno, ino)
+}
+
+func (d *dataCache) invalidateInodeL2(ino uint64) {
 	if d.disk != nil {
 		d.disk.invalidateInode(ino)
 	}
+}
+
+// invalidateRange removes L1 blocks overlapping [startOff, endOff) along with
+// any cached partial block preceding startOff (which a write past old EOF may
+// have zero-extended), and invalidates L2 for the inode.
+func (d *dataCache) invalidateRange(ino uint64, startOff, endOff int64) {
+	if endOff <= startOff {
+		return
+	}
+	d.seqMu.Lock()
+	delete(d.readSeq, ino)
+	d.seqMu.Unlock()
+
+	bs := d.blockSize()
+	firstBlk := startOff / bs
+	lastBlk := (endOff - 1) / bs
+
+	d.mu.Lock()
+	if blkMap, ok := d.byIno[ino]; ok {
+		var toRemove []*list.Element
+		for blkIdx, elem := range blkMap {
+			if (blkIdx >= firstBlk && blkIdx <= lastBlk) ||
+				(blkIdx < firstBlk && int64(elem.Value.(*cachedBlock).buf.Len()) < bs) {
+				toRemove = append(toRemove, elem)
+			}
+		}
+		for _, elem := range toRemove {
+			d.removeElemLocked(elem)
+		}
+	}
+	d.mu.Unlock()
+
+	d.invalidateInodeL2(ino)
+}
+
+/* Localized Write-Through Maintenance */
+
+type touchedBlock struct {
+	blockIdx int64
+	segStart int
+	segEnd   int
+	covered  int64
+}
+
+type l2BlockWrite struct {
+	blockIdx int64
+	buf      *blockBuf
+}
+
+// normalizeWriteSegments clips segments to [0, maxSize), drops empty ones,
+// and resolves any overlapping ranges in arrival order (later writes win)
+// without copying segment payloads.
+func normalizeWriteSegments(segments []inofs.WriteSegment, maxSize int64) []inofs.WriteSegment {
+	if maxSize <= 0 || len(segments) == 0 {
+		return nil
+	}
+	filtered := make([]inofs.WriteSegment, 0, len(segments))
+	nonOverlappingSorted := true
+	var prevEnd int64
+	for _, seg := range segments {
+		if len(seg.Data) == 0 || seg.Offset < 0 || seg.Offset >= maxSize {
+			continue
+		}
+		data := seg.Data
+		if seg.Offset+int64(len(data)) > maxSize {
+			data = data[:maxSize-seg.Offset]
+		}
+		if len(filtered) > 0 && seg.Offset < prevEnd {
+			nonOverlappingSorted = false
+		}
+		prevEnd = seg.Offset + int64(len(data))
+		filtered = append(filtered, inofs.WriteSegment{Offset: seg.Offset, Data: data})
+	}
+	if len(filtered) <= 1 || nonOverlappingSorted {
+		return filtered
+	}
+	merged := make([]inofs.WriteSegment, 0, len(filtered))
+	for _, seg := range filtered {
+		merged = insertSegmentOverwrite(merged, seg)
+	}
+	return merged
+}
+
+func insertSegmentOverwrite(merged []inofs.WriteSegment, seg inofs.WriteSegment) []inofs.WriteSegment {
+	s := seg.Offset
+	e := s + int64(len(seg.Data))
+
+	i := sort.Search(len(merged), func(idx int) bool {
+		return merged[idx].Offset+int64(len(merged[idx].Data)) > s
+	})
+	j := i
+	for j < len(merged) && merged[j].Offset < e {
+		j++
+	}
+
+	var repl [3]inofs.WriteSegment
+	rn := 0
+	if i < j {
+		first := merged[i]
+		if first.Offset < s {
+			repl[rn] = inofs.WriteSegment{
+				Offset: first.Offset,
+				Data:   first.Data[:s-first.Offset],
+			}
+			rn++
+		}
+	}
+	repl[rn] = seg
+	rn++
+	if i < j {
+		last := merged[j-1]
+		lastEnd := last.Offset + int64(len(last.Data))
+		if lastEnd > e {
+			repl[rn] = inofs.WriteSegment{
+				Offset: e,
+				Data:   last.Data[e-last.Offset:],
+			}
+			rn++
+		}
+	}
+
+	tailLen := len(merged) - j
+	newLen := i + rn + tailLen
+	if newLen <= cap(merged) {
+		out := merged[:newLen]
+		copy(out[i+rn:], merged[j:])
+		copy(out[i:i+rn], repl[:rn])
+		return out
+	}
+	out := make([]inofs.WriteSegment, newLen)
+	copy(out[:i], merged[:i])
+	copy(out[i:i+rn], repl[:rn])
+	copy(out[i+rn:], merged[j:])
+	return out
+}
+
+func buildTouchedBlocks(segs []inofs.WriteSegment, newSize, bs int64) []touchedBlock {
+	if len(segs) == 0 || newSize <= 0 {
+		return nil
+	}
+	var touched []touchedBlock
+	for segIdx, seg := range segs {
+		s := seg.Offset
+		e := s + int64(len(seg.Data))
+		firstBlk := s / bs
+		lastBlk := (e - 1) / bs
+		for blkIdx := firstBlk; blkIdx <= lastBlk; blkIdx++ {
+			blkStart := blkIdx * bs
+			blkEnd := min(blkStart+bs, newSize)
+			ovStart := max(s, blkStart)
+			ovEnd := min(e, blkEnd)
+			ov := ovEnd - ovStart
+			if ov <= 0 {
+				continue
+			}
+			if len(touched) > 0 && touched[len(touched)-1].blockIdx == blkIdx {
+				touched[len(touched)-1].segEnd = segIdx + 1
+				touched[len(touched)-1].covered += ov
+			} else {
+				touched = append(touched, touchedBlock{
+					blockIdx: blkIdx,
+					segStart: segIdx,
+					segEnd:   segIdx + 1,
+					covered:  ov,
+				})
+			}
+		}
+	}
+	return touched
+}
+
+func isBlockTouched(touched []touchedBlock, blkIdx int64) bool {
+	if len(touched) == 0 {
+		return false
+	}
+	idx := sort.Search(len(touched), func(i int) bool {
+		return touched[i].blockIdx >= blkIdx
+	})
+	return idx < len(touched) && touched[idx].blockIdx == blkIdx
+}
+
+// applyWriteThroughL1 updates L1 blocks in place for a completed mutation
+// returning (newRev, newSize) and returns retained L2 block writes to persist
+// outside locks along with whether L2 should first be invalidated for ino.
+func (d *dataCache) applyWriteThroughL1(
+	ino uint64,
+	prevRev int64,
+	newRev int64,
+	newSize int64,
+	segs []inofs.WriteSegment,
+	touched []touchedBlock,
+	contiguous bool,
+	now time.Time,
+) ([]l2BlockWrite, bool) {
+	if newSize <= 0 {
+		d.invalidateInodeL1(ino)
+		return nil, true
+	}
+
+	bs := d.blockSize()
+	enabled := d.enabled()
+	exceedsMax := d.exceedsMaxFileSize(0, newSize, 0)
+	wantL2 := d.disk != nil && newRev > 0
+	var l2Writes []l2BlockWrite
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if !enabled || exceedsMax {
+		d.removeInodeBlocksLocked(ino)
+	} else if blkMap, ok := d.byIno[ino]; ok && len(blkMap) > 0 {
+		existingIdxs := make([]int64, 0, len(blkMap))
+		for blkIdx := range blkMap {
+			existingIdxs = append(existingIdxs, blkIdx)
+		}
+		for _, blkIdx := range existingIdxs {
+			if isBlockTouched(touched, blkIdx) {
+				continue
+			}
+			elem, exists := d.blocks[blockKey{ino: ino, blockIdx: blkIdx}]
+			if !exists {
+				continue
+			}
+			blk := elem.Value.(*cachedBlock)
+			blkStart := blkIdx * bs
+			if blkStart >= newSize {
+				d.removeElemLocked(elem)
+				continue
+			}
+			if !contiguous || blk.revision != prevRev || (!blk.expiresAt.IsZero() && now.After(blk.expiresAt)) {
+				d.removeElemLocked(elem)
+				continue
+			}
+			expectedLen := min(bs, newSize-blkStart)
+			oldData := blk.buf.Bytes()
+			oldLen := int64(len(oldData))
+			switch {
+			case oldLen == expectedLen:
+				blk.revision = newRev
+				if d.cfg.DataTTL > 0 {
+					blk.expiresAt = now.Add(d.cfg.DataTTL)
+				} else {
+					blk.expiresAt = time.Time{}
+				}
+			case oldLen > expectedLen:
+				newBuf := d.pool.copyFrom(oldData[:expectedLen])
+				d.putBufL1Locked(ino, blkIdx, newRev, newSize, newBuf, now)
+				if wantL2 {
+					l2Writes = append(l2Writes, l2BlockWrite{blockIdx: blkIdx, buf: newBuf.Retain()})
+				}
+				newBuf.Release()
+			default:
+				newBuf := d.pool.getZeroed(int(expectedLen))
+				copy(newBuf.data, oldData)
+				d.putBufL1Locked(ino, blkIdx, newRev, newSize, newBuf, now)
+				if wantL2 {
+					l2Writes = append(l2Writes, l2BlockWrite{blockIdx: blkIdx, buf: newBuf.Retain()})
+				}
+				newBuf.Release()
+			}
+		}
+	}
+
+	for _, tb := range touched {
+		blkIdx := tb.blockIdx
+		blkStart := blkIdx * bs
+		blkEnd := min(blkStart+bs, newSize)
+		expectedLen := int(blkEnd - blkStart)
+		if expectedLen <= 0 {
+			continue
+		}
+		fullCover := tb.covered == int64(expectedLen)
+		existingElem, hasExisting := d.blocks[blockKey{ino: ino, blockIdx: blkIdx}]
+
+		if fullCover {
+			admitL1 := enabled && !exceedsMax && int64(expectedLen) <= d.cfg.MaxDataBytes
+			if !admitL1 && !wantL2 {
+				if hasExisting {
+					d.removeElemLocked(existingElem)
+				}
+				continue
+			}
+			newBuf := d.pool.get(expectedLen)
+			for _, seg := range segs[tb.segStart:tb.segEnd] {
+				ovStart := max(seg.Offset, blkStart)
+				ovEnd := min(seg.Offset+int64(len(seg.Data)), blkEnd)
+				copy(newBuf.data[ovStart-blkStart:ovEnd-blkStart], seg.Data[ovStart-seg.Offset:ovEnd-seg.Offset])
+			}
+			if admitL1 {
+				d.putBufL1Locked(ino, blkIdx, newRev, newSize, newBuf, now)
+			} else if hasExisting {
+				d.removeElemLocked(existingElem)
+			}
+			if wantL2 {
+				l2Writes = append(l2Writes, l2BlockWrite{blockIdx: blkIdx, buf: newBuf.Retain()})
+			}
+			newBuf.Release()
+			continue
+		}
+
+		canPatch := false
+		var oldBlk *cachedBlock
+		if enabled && !exceedsMax && int64(expectedLen) <= d.cfg.MaxDataBytes && contiguous && hasExisting {
+			oldBlk = existingElem.Value.(*cachedBlock)
+			if oldBlk.revision == prevRev && (oldBlk.expiresAt.IsZero() || !now.After(oldBlk.expiresAt)) {
+				canPatch = true
+			}
+		}
+		if canPatch {
+			oldData := oldBlk.buf.Bytes()
+			var newBuf *blockBuf
+			if expectedLen > len(oldData) {
+				newBuf = d.pool.getZeroed(expectedLen)
+				copy(newBuf.data, oldData)
+			} else {
+				newBuf = d.pool.get(expectedLen)
+				copy(newBuf.data, oldData[:expectedLen])
+			}
+			for _, seg := range segs[tb.segStart:tb.segEnd] {
+				ovStart := max(seg.Offset, blkStart)
+				ovEnd := min(seg.Offset+int64(len(seg.Data)), blkEnd)
+				copy(newBuf.data[ovStart-blkStart:ovEnd-blkStart], seg.Data[ovStart-seg.Offset:ovEnd-seg.Offset])
+			}
+			d.putBufL1Locked(ino, blkIdx, newRev, newSize, newBuf, now)
+			if wantL2 {
+				l2Writes = append(l2Writes, l2BlockWrite{blockIdx: blkIdx, buf: newBuf.Retain()})
+			}
+			newBuf.Release()
+		} else if hasExisting {
+			d.removeElemLocked(existingElem)
+		}
+	}
+
+	return l2Writes, !contiguous
 }
 
 // resetL1 clears all in-memory data blocks and releases charged budget bytes.
@@ -264,6 +647,11 @@ func (d *dataCache) resetL1() {
 	d.seqMu.Unlock()
 
 	d.mu.Lock()
+	for elem := d.lru.Front(); elem != nil; elem = elem.Next() {
+		blk := elem.Value.(*cachedBlock)
+		blk.buf.Release()
+		blk.buf = nil
+	}
 	freed := d.usedBytes
 	d.blocks = make(map[blockKey]*list.Element)
 	d.byIno = make(map[uint64]map[int64]*list.Element)
@@ -296,7 +684,7 @@ func (d *dataCache) evictLocked(target int64) int64 {
 			break
 		}
 		blk := back.Value.(*cachedBlock)
-		sz := int64(len(blk.data))
+		sz := int64(blk.buf.Len())
 		d.removeElemLocked(back)
 		freed += sz
 	}
@@ -325,7 +713,9 @@ func (d *dataCache) removeElemLocked(elem *list.Element) {
 			delete(d.inoLRU, blk.key.ino)
 		}
 	}
-	sz := int64(len(blk.data))
+	sz := int64(blk.buf.Len())
+	blk.buf.Release()
+	blk.buf = nil
 	if cur := d.inoBytes[blk.key.ino] - sz; cur > 0 {
 		d.inoBytes[blk.key.ino] = cur
 	} else {
@@ -497,26 +887,22 @@ func diskFileName(ino uint64, rev int64, blk int64) string {
 	return fmt.Sprintf("b-%d-%d-%d.blk", ino, rev, blk)
 }
 
-func (dc *diskBlockCache) get(ino uint64, rev int64, blk int64) ([]byte, bool) {
+func (dc *diskBlockCache) getBuf(pool *blockBufPool, ino uint64, rev int64, blk int64) (*blockBuf, bool) {
 	name := diskFileName(ino, rev, blk)
-	data, err := os.ReadFile(filepath.Join(dc.dir, name))
+	f, err := os.Open(filepath.Join(dc.dir, name))
 	if err != nil {
-		dc.mu.Lock()
-		if entry, ok := dc.files[name]; ok {
-			delete(dc.files, name)
-			if entry.elem != nil {
-				dc.order.Remove(entry.elem)
-				entry.elem = nil
-			}
-			dc.total -= entry.size
-			if dc.total < 0 {
-				dc.total = 0
-			}
-			if dc.total < dc.lastCheckedTotal {
-				dc.lastCheckedTotal = dc.total
-			}
-		}
-		dc.mu.Unlock()
+		dc.dropMissing(name)
+		return nil, false
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil || info.Size() <= 0 || info.Size() > dc.maxBytes {
+		return nil, false
+	}
+	buf := pool.get(int(info.Size()))
+	if _, err := io.ReadFull(f, buf.data); err != nil {
+		buf.Release()
 		return nil, false
 	}
 	dc.mu.Lock()
@@ -524,7 +910,26 @@ func (dc *diskBlockCache) get(ino uint64, rev int64, blk int64) ([]byte, bool) {
 		dc.order.MoveToFront(entry.elem)
 	}
 	dc.mu.Unlock()
-	return data, true
+	return buf, true
+}
+
+func (dc *diskBlockCache) dropMissing(name string) {
+	dc.mu.Lock()
+	if entry, ok := dc.files[name]; ok {
+		delete(dc.files, name)
+		if entry.elem != nil {
+			dc.order.Remove(entry.elem)
+			entry.elem = nil
+		}
+		dc.total -= entry.size
+		if dc.total < 0 {
+			dc.total = 0
+		}
+		if dc.total < dc.lastCheckedTotal {
+			dc.lastCheckedTotal = dc.total
+		}
+	}
+	dc.mu.Unlock()
 }
 
 func (dc *diskBlockCache) put(ino uint64, rev int64, blk int64, data []byte) {
@@ -678,7 +1083,7 @@ func (dc *diskBlockCache) removeEntryLocked(entry *diskBlockEntry) {
 
 /* Fetch With Singleflight and Generation Fencing */
 
-func (c *CacheFS) fetchBlock(ctx context.Context, ino uint64, blockIdx int64, recordPerf bool) ([]byte, error) {
+func (c *CacheFS) fetchBlock(ctx context.Context, ino uint64, blockIdx int64, recordPerf bool) (*blockBuf, error) {
 	now := time.Now()
 	var knownRev int64
 	var knownSize int64
@@ -687,14 +1092,14 @@ func (c *CacheFS) fetchBlock(ctx context.Context, ino uint64, blockIdx int64, re
 		knownSize = attr.Size
 	}
 
-	data, hit, stale := c.data.get(ino, blockIdx, knownRev, now)
+	buf, hit, stale := c.data.getRef(ino, blockIdx, knownRev, now)
 	if stale {
 		c.data.invalidateInode(ino)
 	} else if hit {
 		if recordPerf {
 			c.recordCacheHit("read", true)
 		}
-		return data, nil
+		return buf, nil
 	}
 
 	if recordPerf {
@@ -704,34 +1109,87 @@ func (c *CacheFS) fetchBlock(ctx context.Context, ino uint64, blockIdx int64, re
 	return c.fetchBlockUncached(ctx, ino, blockIdx, knownRev, knownSize)
 }
 
-func (c *CacheFS) fetchBlockUncached(ctx context.Context, ino uint64, blockIdx int64, knownRev int64, knownSize int64) ([]byte, error) {
+func (c *CacheFS) fetchBlockUncached(ctx context.Context, ino uint64, blockIdx int64, knownRev int64, knownSize int64) (*blockBuf, error) {
 	key := blockKey{ino: ino, blockIdx: blockIdx}
 	c.data.inflightMu.Lock()
 	if existing, ok := c.data.inflight[key]; ok {
+		existing.remaining++
 		c.data.inflightMu.Unlock()
-		select {
-		case <-existing.done:
-			return existing.data, existing.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+		return c.waitInflight(ctx, existing)
 	}
-	flight := &inflightFetch{done: make(chan struct{})}
+	flight := &inflightFetch{
+		done:      make(chan struct{}),
+		remaining: 1,
+	}
 	c.data.inflight[key] = flight
 	c.data.inflightMu.Unlock()
 
+	completed := false
 	defer func() {
-		c.data.inflightMu.Lock()
-		delete(c.data.inflight, key)
-		c.data.inflightMu.Unlock()
-		close(flight.done)
+		if !completed {
+			_, _ = c.finishInflight(key, flight, nil, context.Canceled)
+		}
 	}()
 
+	resBuf, resErr := c.loadBlockForSingleflight(ctx, ino, blockIdx, knownRev, knownSize)
+	completed = true
+	return c.finishInflight(key, flight, resBuf, resErr)
+}
+
+func (c *CacheFS) waitInflight(ctx context.Context, existing *inflightFetch) (*blockBuf, error) {
+	select {
+	case <-existing.done:
+		c.data.inflightMu.Lock()
+		var outBuf *blockBuf
+		if existing.buf != nil {
+			outBuf = existing.buf.Retain()
+		}
+		outErr := existing.err
+		existing.remaining--
+		if existing.remaining == 0 && existing.buf != nil {
+			existing.buf.Release()
+			existing.buf = nil
+		}
+		c.data.inflightMu.Unlock()
+		return outBuf, outErr
+	case <-ctx.Done():
+		c.data.inflightMu.Lock()
+		existing.remaining--
+		if existing.doneFlag && existing.remaining == 0 && existing.buf != nil {
+			existing.buf.Release()
+			existing.buf = nil
+		}
+		c.data.inflightMu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+func (c *CacheFS) finishInflight(key blockKey, flight *inflightFetch, resBuf *blockBuf, resErr error) (*blockBuf, error) {
+	c.data.inflightMu.Lock()
+	delete(c.data.inflight, key)
+	flight.doneFlag = true
+	flight.buf = resBuf
+	flight.err = resErr
+
+	var leaderBuf *blockBuf
+	if resBuf != nil {
+		leaderBuf = resBuf.Retain()
+	}
+	flight.remaining--
+	if flight.remaining == 0 && flight.buf != nil {
+		flight.buf.Release()
+		flight.buf = nil
+	}
+	close(flight.done)
+	c.data.inflightMu.Unlock()
+	return leaderBuf, resErr
+}
+
+func (c *CacheFS) loadBlockForSingleflight(ctx context.Context, ino uint64, blockIdx int64, knownRev int64, knownSize int64) (*blockBuf, error) {
 	// Re-check L1 after claiming singleflight leadership in case a sibling
 	// populated the block just before we acquired inflightMu.
-	if data, hit, stale := c.data.get(ino, blockIdx, knownRev, time.Now()); hit {
-		flight.data = data
-		return data, nil
+	if buf, hit, stale := c.data.getRef(ino, blockIdx, knownRev, time.Now()); hit {
+		return buf, nil
 	} else if stale {
 		c.data.invalidateInode(ino)
 	}
@@ -740,23 +1198,33 @@ func (c *CacheFS) fetchBlockUncached(ctx context.Context, ino uint64, blockIdx i
 
 	// Check L2 disk cache if revision is known.
 	if knownRev > 0 && c.data.disk != nil {
-		if diskData, ok := c.data.disk.get(ino, knownRev, blockIdx); ok {
+		if diskBuf, ok := c.data.disk.getBuf(c.data.pool, ino, knownRev, blockIdx); ok {
 			if c.cacheGen.Load() == startGen {
-				c.data.putL1(ino, blockIdx, knownRev, knownSize, diskData, time.Now())
+				c.data.putBufL1(ino, blockIdx, knownRev, knownSize, diskBuf, time.Now())
 			}
-			flight.data = diskData
-			return diskData, nil
+			return diskBuf, nil
 		}
 	}
 
 	bs := c.data.blockSize()
-	buf := make([]byte, bs)
-	n, err := c.Inner.ReadAt(ctx, ino, blockIdx*bs, buf)
+	readBuf := c.data.pool.get(int(bs))
+	n, err := c.Inner.ReadAt(ctx, ino, blockIdx*bs, readBuf.data)
 	if err != nil {
-		flight.err = err
+		readBuf.Release()
 		return nil, err
 	}
-	res := buf[:n]
+	if n == 0 {
+		readBuf.Release()
+		return nil, nil
+	}
+
+	resBuf := readBuf
+	if classForSize(n) != readBuf.classIdx {
+		resBuf = c.data.pool.copyFrom(readBuf.data[:n])
+		readBuf.Release()
+	} else {
+		resBuf.data = resBuf.data[:n:n]
+	}
 
 	rev := knownRev
 	size := knownSize
@@ -768,11 +1236,10 @@ func (c *CacheFS) fetchBlockUncached(ctx context.Context, ino uint64, blockIdx i
 			size = attr.Size
 		}
 	}
-	if n > 0 && c.cacheGen.Load() == startGen {
-		c.data.put(ino, blockIdx, rev, size, res, time.Now())
+	if c.cacheGen.Load() == startGen {
+		c.data.putBuf(ino, blockIdx, rev, size, resBuf, time.Now())
 	}
-	flight.data = res
-	return res, nil
+	return resBuf, nil
 }
 
 func (c *CacheFS) maybeSpawnReadahead(ino uint64, firstBlock, lastBlock int64, lastLen int64) {
@@ -805,8 +1272,13 @@ func (c *CacheFS) maybeSpawnReadahead(ino uint64, firstBlock, lastBlock int64, l
 			if c.cfg.Budget != nil && !c.cfg.Budget.CanFit(bs) {
 				return
 			}
-			data, err := c.fetchBlock(ctx, ino, blk, false)
-			if err != nil || int64(len(data)) < bs {
+			buf, err := c.fetchBlock(ctx, ino, blk, false)
+			if err != nil {
+				return
+			}
+			n := int64(buf.Len())
+			buf.Release()
+			if n < bs {
 				return
 			}
 		}
