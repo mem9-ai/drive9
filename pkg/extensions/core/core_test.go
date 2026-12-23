@@ -67,7 +67,7 @@ func (b *fakeBackend) writeJSON(w http.ResponseWriter, v any) {
 func (b *fakeBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/v1/status" && r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok","max_upload_bytes":1073741824,"inline_threshold":1048576,"storage_capabilities":{"append_log_v1":true}}`))
+		_, _ = w.Write([]byte(`{"status":"ok","max_upload_bytes":1073741824,"inline_threshold":1048576}`))
 		return
 	}
 	p := strings.TrimPrefix(r.URL.Path, "/v1/fs")

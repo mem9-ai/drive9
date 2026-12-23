@@ -468,7 +468,6 @@ async fn fs_head(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             };
             h.insert("x-dat9-storage-type", stype.parse().unwrap());
             if !n.is_symlink()
-                && !n.is_append_log()
                 && let Ok(data) = read_bytes(state, t, p).await
             {
                 h.insert(
@@ -545,7 +544,7 @@ async fn fs_stat(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             h.insert("x-dat9-storage-type", stype.parse().unwrap());
         }
     }
-    if !n.is_dir() && !n.is_extent() && !n.is_symlink() && !n.is_append_log()
+    if !n.is_dir() && !n.is_extent() && !n.is_symlink()
         && let Ok(data) = read_bytes(state, t, p).await
     {
         h.insert(
@@ -595,7 +594,7 @@ async fn fs_list(_state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Respons
                 "resource_id": c.inode,
                 "nlink": 1 + t.alias_count(&c.path),
             });
-            if c.is_extent() || c.is_append_log() {
+            if c.is_extent() {
                 e["content_layout"] = json!(c.wire_layout());
             }
             e
@@ -1033,7 +1032,6 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
         "symlink",
         "chmod",
         "setmeta",
-        "append-log",
         "append",
     ];
     let present: Vec<&str> = ACTIONS.iter().copied().filter(|a| req.has(a)).collect();
@@ -1308,59 +1306,6 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             match t.set_mode(&p, mode as i64) {
                 Ok(()) => json_resp(200, json!({ "status": "ok" })),
                 Err(StoreError::NotFound) => err_resp(404, "not found"),
-                Err(e) => store_err(e),
-            }
-        }
-        "append-log" => {
-            let p0 = match fs_path(&req, false) {
-                Ok(p) if p != "/" => p,
-                _ => return err_resp(400, "invalid file path"),
-            };
-            let Some(exp_rev) = req
-                .header("x-dat9-expected-revision")
-                .and_then(|s| s.parse::<i64>().ok())
-                .filter(|&n| n >= 0)
-            else {
-                return err_code_resp(
-                    400,
-                    "append_log_invalid_request",
-                    "X-Dat9-Expected-Revision is required",
-                );
-            };
-            let Some(exp_size) = req
-                .header("x-dat9-expected-size")
-                .and_then(|s| s.parse::<i64>().ok())
-                .filter(|&n| n >= 0)
-            else {
-                return err_code_resp(
-                    400,
-                    "append_log_invalid_request",
-                    "X-Dat9-Expected-Size is required",
-                );
-            };
-            const MAX_APPEND_LOG_BYTES: i64 = 5_000_000_000;
-            if exp_size.saturating_add(req.body.len() as i64) > MAX_APPEND_LOG_BYTES {
-                return err_code_resp(
-                    413,
-                    "append_log_too_large",
-                    "append-log object exceeds 5 GB limit",
-                );
-            }
-            let p = t.resolve(&p0);
-            match t.append_log(&state.s3, &p, exp_rev, exp_size, &req.body) {
-                Ok(super::store::AppendLogOutcome::Committed { rev, size }) => {
-                    state.hubs.for_tenant(&t.id).publish(&p, "write", &actor);
-                    let mut resp = json_resp(200, json!({ "revision": rev, "size_bytes": size }));
-                    resp.headers_mut()
-                        .insert("x-dat9-revision", rev.to_string().parse().unwrap());
-                    resp
-                }
-                Ok(super::store::AppendLogOutcome::Rebased) => {
-                    err_code_resp(409, "append_log_rebased", "append_log_rebased")
-                }
-                Ok(super::store::AppendLogOutcome::Conflict(msg)) => {
-                    err_code_resp(409, "append_log_conflict", msg)
-                }
                 Err(e) => store_err(e),
             }
         }

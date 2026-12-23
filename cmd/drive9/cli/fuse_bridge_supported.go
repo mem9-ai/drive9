@@ -84,7 +84,6 @@ func mountFuseImpl(opts *mountFuseOptions) error {
 		// pattern lists above, so FUSE must not add builtin defaults again by
 		// profile name.
 		DisableBuiltinOverlayDefaults: true,
-		AppendLogPatterns:             opts.AppendLogPatterns,
 		PackPaths:                     opts.PackPaths,
 		ExtentPaths:                   opts.ExtentPaths,
 		UploadConcurrency:             opts.UploadConcurrency,

@@ -197,7 +197,7 @@ when the content generation is known and no live pending-index or write-back
 metadata references the path. Generation fencing pins the source through remote
 acknowledgement. Only Flush/Release request this optimization from the shared
 uploader. Explicit fsync and link-source synchronization retain the local
-barrier, including their append-log fallbacks into the generic uploader.
+barrier.
 The primary foreground close-sync Flush/Release path requests remote-only
 eligibility. The inline ShadowSpill error/recovery fallbacks retain local fsync;
 those conservative routes do not request this optimization.
@@ -212,7 +212,7 @@ CAS checks; this optimization does not add journal commit markers or retire them
 For every path, read-only `Open` and `Read` share a checked shadow-pin path.
 Without pending metadata, only resident caches with a base revision at least
 as new as the handle, inode and locally observed commit can be selected.
-Absence of append-log configuration or local commit history does not authorize
+Absence of local commit history does not authorize
 an unknown disk image, including a torn shadow left after an acknowledged
 close-sync upload and restart.
 

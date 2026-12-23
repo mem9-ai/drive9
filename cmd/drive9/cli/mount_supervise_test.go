@@ -121,7 +121,6 @@ func TestApplyScrubbedMountEnvUnsetsOmitted(t *testing.T) {
 	t.Setenv(EnvVaultToken, "old-tok")
 	t.Setenv(EnvMountLocalOnlyPatterns, "**/.cache/**")
 	t.Setenv(EnvMountRemoteOnlyPatterns, "**/tmp/**")
-	t.Setenv(EnvMountAppendLogPatterns, "**/wal/**")
 	scrubbed := mountBackgroundEnv(os.Environ(), mountBackgroundRequest{
 		Server: "https://s",
 		APIKey: "new",
@@ -147,9 +146,6 @@ func TestApplyScrubbedMountEnvUnsetsOmitted(t *testing.T) {
 	}
 	if _, ok := os.LookupEnv(EnvMountRemoteOnlyPatterns); ok {
 		t.Fatalf("%s should be unset after policy snapshot", EnvMountRemoteOnlyPatterns)
-	}
-	if _, ok := os.LookupEnv(EnvMountAppendLogPatterns); ok {
-		t.Fatalf("%s should be unset after append-log snapshot", EnvMountAppendLogPatterns)
 	}
 }
 
@@ -598,7 +594,6 @@ func TestReadOnlyLayerUmountPack(t *testing.T) {
 }
 
 func TestSupervisedLayerDefaultRootLookupExit(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	for _, tc := range []struct{ status, exit int }{{401, 5}, {403, 5}, {404, 5}, {503, 6}} {
 		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

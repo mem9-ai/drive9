@@ -829,7 +829,6 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 					{Name: "--local-only PATTERN", Desc: "add a local-only rule; repeatable; env DRIVE9_MOUNT_LOCAL_ONLY_PATTERNS is newline-delimited"},
 					{Name: "--local-only-gitignore-aware PATTERN", Desc: "overlay matching paths only when the repository also ignores them; repeatable; adds a [local-gitignore-aware] rule"},
 					{Name: "--remote-only PATTERN", Desc: "force remote-persistent routing over local rules; repeatable; env DRIVE9_MOUNT_REMOTE_ONLY_PATTERNS is newline-delimited"},
-					{Name: "--append-log PATTERN", Desc: "use append-log sync optimization for matching remote-persistent files; repeatable; env DRIVE9_MOUNT_APPEND_LOG_PATTERNS is newline-delimited"},
 					{Name: "--extent PATTERN", Desc: "create matching files with content_layout=extent (JuiceFS data plane); repeatable; env DRIVE9_MOUNT_EXTENT_PATTERNS is newline-delimited"},
 					{Name: "--unpack :/archive.tar.gz", Desc: "restore a drive9 pack archive into local-root before mounting; repeatable"},
 					{Name: "--no-auto-unpack", Desc: "disable automatic profile pack restore before mounting"},

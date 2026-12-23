@@ -1874,7 +1874,7 @@ func (c *Client) ReadObjectRange(ctx context.Context, target *ReadTarget, offset
 
 // ReadStreamRange reads at most length bytes from a remote file starting at
 // offset. The Range header is sent on the first hop so inline-served files
-// such as append-log WALs transfer only the requested bytes. For large files
+// transfer only the requested bytes. For large files
 // the server returns a 302 redirect to a presigned S3 URL; this method
 // resolves that redirect and repeats the Range request. A first-hop 200 (small
 // inline file or an old server that ignores Range) falls back to slicing the

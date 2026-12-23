@@ -40,16 +40,6 @@ func (w *Writeback) SetClassicTargetChecker(fn func(path string, rev int64) bool
 	w.classicTargetChecker = fn
 }
 
-// SetDisallowClassicOverwrite wires a predicate identifying paths (such as
-// append-log patterns) that must never be overwritten via classic PUT during
-// exclusive-mode rename coalescing, even when present in wbCache or landed.
-func (w *Writeback) SetDisallowClassicOverwrite(fn func(path string) bool) {
-	if w == nil {
-		return
-	}
-	w.disallowClassicOverwrite = fn
-}
-
 // WaitAsyncNamespacePath blocks until every queued or in-flight exclusive async
 // namespace operation overlapping path completes. Safe to call when exclusive
 // async namespace mode is disabled (no-op).
@@ -485,11 +475,8 @@ func (w *Writeback) isExclusiveRenameTargetAbsent(newPath string) bool {
 
 // provableSingleLinkClassicBaseRev returns the remote revision of newPath when
 // this mount can prove locally that newPath is an existing single-link classic
-// regular file (not a directory, symlink, hardlink, extent file, or append-log).
+// regular file (not a directory, symlink, hardlink, or extent file).
 func (w *Writeback) provableSingleLinkClassicBaseRev(newPath string) (int64, bool) {
-	if w.disallowClassicOverwrite != nil && w.disallowClassicOverwrite(newPath) {
-		return 0, false
-	}
 	if w.wasRecentlyPromoted(newPath) {
 		return 0, false
 	}
@@ -557,9 +544,6 @@ func (w *Writeback) tryExclusiveCoalescedRename(op *fs.Op) (fs.Result, error, bo
 	oldPath := nsCleanPath(op.Path)
 	newPath := nsCleanPath(op.Path2)
 	if oldPath == newPath || oldPath == "/" || newPath == "/" {
-		return fs.Result{}, nil, false
-	}
-	if w.disallowClassicOverwrite != nil && w.disallowClassicOverwrite(newPath) {
 		return fs.Result{}, nil, false
 	}
 	if w.wbCache == nil || w.uploader == nil {

@@ -130,24 +130,13 @@ impl Node {
     pub fn is_extent(&self) -> bool {
         !self.is_dir() && self.content_layout == "extent"
     }
-    pub fn is_append_log(&self) -> bool {
-        !self.is_dir() && self.content_layout == "append_log"
-    }
     pub fn wire_layout(&self) -> &'static str {
         if self.is_extent() {
             "extent"
-        } else if self.is_append_log() {
-            "append_log"
         } else {
             "single"
         }
     }
-}
-
-pub enum AppendLogOutcome {
-    Committed { rev: i64, size: i64 },
-    Rebased,
-    Conflict(&'static str),
 }
 
 /// Strong ETag per drive9-server-api-spec.md §4.1:
@@ -537,13 +526,6 @@ impl TenantDb {
         expected_revision: i64,
     ) -> Result<(i64, String), StoreError> {
         let resolved = self.resolve(&p);
-        if let Ok(existing) = self.get_node(&resolved)
-            && existing.is_append_log()
-        {
-            let al_key = format!("t/{}/al/{}", self.id, existing.inode);
-            super::s3::append_object_at(&s3, &al_key, 0, &data).map_err(StoreError::S3)?;
-            return self.put_s3_row(&resolved, data.len() as i64, al_key, expected_revision);
-        }
         if (data.len() as i64) >= self.inline_threshold {
             let probe_rev = self.get_node(&resolved).map(|n| n.revision + 1).unwrap_or(1);
             let key = self.stage_s3_key(&data, &resolved, probe_rev);
@@ -553,89 +535,6 @@ impl TenantDb {
             self.put_s3_row(&resolved, data.len() as i64, key, expected_revision)
         } else {
             self.put_file(&p, &data, expected_revision)
-        }
-    }
-
-    pub fn append_log(
-        &self,
-        s3: &super::s3::S3Conn,
-        p: &str,
-        exp_rev: i64,
-        exp_size: i64,
-        tail: &[u8],
-    ) -> Result<AppendLogOutcome, StoreError> {
-        let conn = self.db.lock().unwrap();
-        let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
-        let resolved = Self::resolve_conn(&tx, p);
-        let p = resolved.as_str();
-        Self::ensure_parent_dirs_conn(&tx, p)?;
-        let now = now_ns();
-        match Self::get_node_conn(&tx, p) {
-            Err(StoreError::NotFound) => {
-                if exp_rev != 0 || exp_size != 0 {
-                    return Ok(AppendLogOutcome::Conflict("file does not exist"));
-                }
-                let inode = random_inode();
-                let al_key = format!("t/{}/al/{inode}", self.id);
-                super::s3::append_object_at(s3, &al_key, 0, tail).map_err(StoreError::S3)?;
-                let new_size = tail.len() as i64;
-                tx.execute(
-                    "INSERT INTO file_nodes (path, kind, size, revision, data, s3_key, content_layout, mode, mtime_ns, btime_ns, inode)
-                     VALUES (?1, 'file', ?2, 1, NULL, ?3, 'append_log', 420, ?4, ?4, ?5)",
-                    rusqlite::params![p, new_size, al_key, now, inode],
-                )
-                .map_err(map_sqlite_err)?;
-                tx.commit().map_err(map_sqlite_err)?;
-                Ok(AppendLogOutcome::Committed {
-                    rev: 1,
-                    size: new_size,
-                })
-            }
-            Ok(existing) => {
-                if existing.is_dir() || existing.is_extent() || existing.is_symlink() {
-                    return Ok(AppendLogOutcome::Conflict("target is not a single file"));
-                }
-                // FUSE OpCreate materializes a 0-byte node at rev 1 before the first
-                // protocol flush sends expected_revision=0 / expected_size=0; reply
-                // `append_log_rebased` so `tryTailAppend` adopts rev 1 and retries once.
-                if exp_rev == 0 && exp_size == 0 && existing.size == 0 {
-                    return Ok(AppendLogOutcome::Rebased);
-                }
-                if existing.revision != exp_rev || existing.size != exp_size {
-                    return Ok(AppendLogOutcome::Conflict("revision or size mismatch"));
-                }
-                let al_key = format!("t/{}/al/{}", self.id, existing.inode);
-                let (cur_data, cur_s3): (Option<Vec<u8>>, Option<String>) = tx
-                    .query_row(
-                        "SELECT data, s3_key FROM file_nodes WHERE path = ?1",
-                        [p],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .map_err(map_sqlite_err)?;
-                if cur_s3.as_deref() != Some(al_key.as_str()) {
-                    let seed = if let Some(k) = cur_s3 {
-                        super::s3::get_object_sync(s3, &k).map_err(StoreError::S3)?
-                    } else {
-                        cur_data.unwrap_or_default()
-                    };
-                    super::s3::append_object_at(s3, &al_key, 0, &seed).map_err(StoreError::S3)?;
-                }
-                super::s3::append_object_at(s3, &al_key, exp_size as u64, tail)
-                    .map_err(StoreError::S3)?;
-                let rev = existing.revision + 1;
-                let new_size = exp_size + tail.len() as i64;
-                tx.execute(
-                    "UPDATE file_nodes SET kind='file', target=NULL, size=?1, revision=?2, data=NULL, s3_key=?3, content_layout='append_log', mtime_ns=?4 WHERE path=?5",
-                    rusqlite::params![new_size, rev, al_key, now, p],
-                )
-                .map_err(map_sqlite_err)?;
-                tx.commit().map_err(map_sqlite_err)?;
-                Ok(AppendLogOutcome::Committed {
-                    rev,
-                    size: new_size,
-                })
-            }
-            Err(e) => Err(e),
         }
     }
 

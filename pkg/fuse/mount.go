@@ -102,8 +102,7 @@ type MountConfig struct {
 	LocalizeQuotaBytes int64
 	LocalizeFreeRatio  float64
 
-	AppendLogPatterns []string
-	PackPaths         []string
+	PackPaths []string
 	// ExtentPaths are path globs whose fresh creates ride the JuiceFS
 	// engine plane from byte zero (content_layout=extent); the builtin
 	// "extent" profile sets ["*"]. Default mounts stay hybrid — creation
@@ -209,14 +208,14 @@ func (cfg MountConfig) toProfilingOptions() perf.ProfilingOptions {
 // wires byte-identically to the pre-flag code.
 var defaultExtensionOrder = []string{
 	"core", "sse", "writeback", "xattr", "specials", "extent",
-	"appendlog", "git", "localize", "renameguard", "cache",
+	"git", "localize", "renameguard", "cache",
 }
 
 // knownExtensionNames guards --extensions against typos (an unknown name
 // would otherwise silently not wire).
 var knownExtensionNames = map[string]bool{
 	"core": true, "sse": true, "extent": true, "writeback": true,
-	"xattr": true, "specials": true, "appendlog": true,
+	"xattr": true, "specials": true,
 	"git": true, "localize": true, "renameguard": true,
 	"cache": true,
 }
@@ -383,7 +382,6 @@ type MountOptions struct {
 	// the effective profile itself and sets this; direct library callers leave
 	// it false and keep the defaults.
 	DisableBuiltinOverlayDefaults bool
-	AppendLogPatterns             []string // remote-persistent files eligible for append-log synchronization
 	PackPaths                     []string // local overlay paths auto-packed after unmount
 	ExtentPaths                   []string // path globs created as content_layout=extent (--extent / [extent])
 	CommitQueueMaxPending         int      // CommitQueue backpressure bound (default 100; 0 default)
@@ -516,7 +514,6 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		LocalGitignoreAwarePatterns:   opts.LocalGitignoreAwarePatterns,
 		RemoteOnlyPatterns:            opts.RemoteOnlyPatterns,
 		DisableBuiltinOverlayDefaults: opts.DisableBuiltinOverlayDefaults,
-		AppendLogPatterns:             opts.AppendLogPatterns,
 		PackPaths:                     opts.PackPaths,
 		ExtentPaths:                   opts.ExtentPaths,
 		UploadConcurrency:             opts.UploadConcurrency,
@@ -1287,20 +1284,6 @@ func cacheScopedDir(cacheBase, hash, name string) string {
 		return ""
 	}
 	return filepath.Join(cacheBase, hash, name)
-}
-
-// appendLogSnapshotDir resolves the append-log snapshot spill directory,
-// created eagerly so the spill (which does not create parents) finds it.
-func appendLogSnapshotDir(cacheBase, mountHash string) string {
-	if cacheBase == "" {
-		return ""
-	}
-	dir := filepath.Join(cacheBase, mountHash, "append-log-snapshots")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		fmt.Fprintf(os.Stderr, "drive9: append-log snapshot dir init failed: %v (continuing without)\n", err)
-		return ""
-	}
-	return dir
 }
 
 // mountCredentialKind names the credential type backing the mount.

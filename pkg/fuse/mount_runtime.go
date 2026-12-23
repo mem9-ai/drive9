@@ -12,7 +12,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mem9-ai/drive9/pkg/client"
-	"github.com/mem9-ai/drive9/pkg/extensions/appendlog"
 	"github.com/mem9-ai/drive9/pkg/extensions/cache"
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/extensions/extent"
@@ -373,23 +372,6 @@ func buildViewRuntime(
 		}
 	}
 
-	var appendExt *appendlog.AppendLog
-	if wantExt["appendlog"] && len(localCfg.AppendLogPatterns) > 0 && binding.LayerID == "" {
-		var aerr error
-		appendExt, aerr = appendlog.New(appendlog.Options{
-			Patterns:   localCfg.AppendLogPatterns,
-			Client:     cl,
-			RemoteRoot: remoteRoot,
-			Events:     bus,
-			TempDir:    appendLogSnapshotDir(cacheBase, mountHash),
-			SyncPolicy: string(localCfg.WritePolicy),
-		})
-		if aerr != nil {
-			return nil, fmt.Errorf("fuse: appendlog extension: %w", aerr)
-		}
-		built["appendlog"] = appendExt
-	}
-
 	if wantExt["specials"] {
 		specialsExt, sperr := specials.New(specials.Options{Events: bus})
 		if sperr != nil {
@@ -453,9 +435,6 @@ func buildViewRuntime(
 		extentPlane.SetNamespaceWaiter(wb.WaitAsyncNamespacePath)
 		extentPlane.SetTombstoneClearer(wb.ClearAsyncNamespaceTombstone)
 	}
-	if appendExt != nil && wb != nil {
-		appendExt.SetNamespaceWaiter(wb.WaitAsyncNamespacePath)
-	}
 	if extentPlane != nil && classicCacheEnabled {
 		if coreExt != nil {
 			coreExt.SetStatObserver(extentPlane.ClassicEpoch, extentPlane.ObserveRemoteStat)
@@ -470,13 +449,6 @@ func buildViewRuntime(
 			}
 			wb.SetClassicTargetChecker(extentPlane.IsKnownClassic)
 		}
-	}
-	if wb != nil && len(localCfg.AppendLogPatterns) > 0 {
-		// Append-log targets must never be overwritten via classic PUT during
-		// exclusive-mode rename coalescing (both with and without extentPlane),
-		// even when recently written or landed locally.
-		matcher := appendlog.NewAppendLogMatcher(localCfg.AppendLogPatterns)
-		wb.SetDisallowClassicOverwrite(matcher.Matches)
 	}
 	var sseExt *sse.SSE
 	// Exclusive single-mount mode assumes no concurrent external writers, so

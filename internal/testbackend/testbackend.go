@@ -32,9 +32,8 @@ type Node struct {
 	// a different object with a different id. Assigned on first stat.
 	ResourceID string
 
-	// ContentLayout overrides the stat-advertised layout ("append_log",
-	// "single", "" = none). Seeded by tests to model server-side append-log
-	// objects.
+	// ContentLayout overrides the stat-advertised layout ("single", "extent",
+	// "" = none).
 	ContentLayout string
 
 	// Tags is the user-owned tag set (`?setmeta=1` replaces it wholesale).
@@ -56,9 +55,6 @@ type Backend struct {
 	// failDelete counts down injected DELETE failures per path.
 	failDelete map[string]int
 	requests   map[string]int
-	// AppendUnsupported makes ?append-log answer the unsupported code,
-	// forcing callers onto their full-rewrite fallback.
-	AppendUnsupported bool
 	// PatchUnsupported makes PATCH /v1/fs answer the not-S3-stored code,
 	// forcing callers onto their full-rewrite fallback.
 	PatchUnsupported bool
@@ -757,10 +753,9 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/v1/status" && r.Method == http.MethodGet {
 		b.writeJSON(w, map[string]any{
-			"status":               "ok",
-			"max_upload_bytes":     1 << 30,
-			"inline_threshold":     1 << 20,
-			"storage_capabilities": map[string]any{"append_log_v1": true},
+			"status":           "ok",
+			"max_upload_bytes": 1 << 30,
+			"inline_threshold": 1 << 20,
 		})
 		return
 	}
@@ -1077,59 +1072,6 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		delete(b.files, p)
 		b.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
-
-	case q.Has("append-log"):
-		tail := make([]byte, r.ContentLength)
-		if r.ContentLength > 0 {
-			if _, err := io.ReadFull(r.Body, tail); err != nil {
-				b.writeErr(w, http.StatusBadRequest, "read tail")
-				return
-			}
-		}
-		expRev, _ := strconv.ParseInt(r.Header.Get("X-Dat9-Expected-Revision"), 10, 64)
-		expSize, _ := strconv.ParseInt(r.Header.Get("X-Dat9-Expected-Size"), 10, 64)
-		b.mu.Lock()
-		n := b.files[p]
-		if n == nil && expRev == 0 && expSize == 0 {
-			// append-log creating a brand-new file
-			rev := b.nextRev + 1
-			b.nextRev = rev
-			n = &Node{Data: append([]byte(nil), tail...), Mode: 0o644, Rev: rev, Mtime: rev}
-			b.files[p] = n
-			size := int64(len(n.Data))
-			b.mu.Unlock()
-			b.writeJSON(w, map[string]any{"revision": rev, "size_bytes": size})
-			return
-		}
-		rebased := func() {
-			b.mu.Unlock()
-			b.writeErrCode(w, http.StatusConflict, "append_log_rebased", "append_log_rebased")
-		}
-		if n == nil || n.IsDir {
-			rebased()
-			return
-		}
-		if n.Rev != expRev || n.Rev <= 0 {
-			rebased()
-			return
-		}
-		if int64(len(n.Data)) != expSize {
-			rebased()
-			return
-		}
-		if b.AppendUnsupported {
-			b.mu.Unlock()
-			b.writeErrCode(w, http.StatusConflict, "append_log_unsupported", "append_log_unsupported")
-			return
-		}
-		n.Data = append(append([]byte(nil), n.Data...), tail...)
-		b.nextRev++
-		n.Rev = b.nextRev
-		n.Mtime = n.Rev
-		rev := n.Rev
-		size := int64(len(n.Data))
-		b.mu.Unlock()
-		b.writeJSON(w, map[string]any{"revision": rev, "size_bytes": size})
 
 	case q.Has("create"):
 		b.mu.Lock()
