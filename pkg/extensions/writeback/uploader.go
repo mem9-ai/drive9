@@ -775,9 +775,12 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	successGens.WriteBackGen = gen
 	successGens.TerminalFailureSeq = failureSeq
 	var committedRev int64
+	var resourceID string
 	threshold := u.directPutThreshold()
 	useDirectPUT := meta.Size == 0 || (threshold > 0 && meta.Size < threshold)
 	put := func(ctx context.Context, rev int64) (int64, error) {
+		resourceID = ""
+		ctx = client.WithCompletedResourceSink(ctx, &resourceID)
 		if useDirectPUT {
 			return u.client.WriteCtxConditionalWithRevision(ctx, u.remotePath(localPath), data, rev)
 		}
@@ -806,6 +809,7 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		}
 		return 0, nil, err
 	}
+	u.publishCreateReceipt(localPath, syncGens.Inode, expectedRevision, resourceID)
 	// The landed record is written before the expected+1 fabrication below
 	// applies: a landed record may only carry a revision the upload itself
 	// reported. A completion that echoed no revision leaves committedRev 0,
@@ -1015,6 +1019,12 @@ func (u *WriteBackUploader) worker() {
 	}
 }
 
+func (u *WriteBackUploader) publishCreateReceipt(path string, ino uint64, expectedRevision int64, id string) {
+	if expectedRevision == 0 && id != "" && u.onResourceCreated != nil && u.client.ViewBinding().LayerID == "" {
+		u.onResourceCreated(path, ino, id)
+	}
+}
+
 type uploaderBatchCandidate struct {
 	path        string
 	meta        *staging.WriteBackMeta
@@ -1216,9 +1226,7 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 	for i, res := range results {
 		c := cands[i]
 		if batchCommittedIdentity(res) && u.client.ViewBinding().LayerID == "" {
-			if c.expectedRev == 0 && u.onResourceCreated != nil {
-				u.onResourceCreated(c.path, c.stagingGens.Inode, res.ResourceID)
-			}
+			u.publishCreateReceipt(c.path, c.stagingGens.Inode, c.expectedRev, res.ResourceID)
 			if !res.OK() {
 				// Retire the confirmed bytes without discarding a new image.
 				if u.cache.RemoveIfGeneration(c.path, c.gen) && u.onBatchCommitError != nil {
@@ -1399,13 +1407,15 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout(meta.Size))
 		uploadStart := time.Now()
-		committedRev, lastErr = uploadBufferedRemoteFileWithRevision(ctx, u.client, u.remotePath(localPath), data, expectedRevision)
+		var resourceID string
+		committedRev, lastErr = uploadBufferedRemoteFileWithRevision(client.WithCompletedResourceSink(ctx, &resourceID), u.client, u.remotePath(localPath), data, expectedRevision)
 		cancel()
 		if u.perf != nil {
 			u.perf.recordRemoteOp(perfRemoteWrite, lastErr, time.Since(uploadStart), uint64(len(data)))
 		}
 
 		if lastErr == nil {
+			u.publishCreateReceipt(localPath, stagingGens.Inode, expectedRevision, resourceID)
 			break
 		}
 		if isFSReadOnlyError(lastErr) {

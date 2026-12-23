@@ -82,8 +82,8 @@ type CommitEntry struct {
 	// proof that the object now at the path is the one this commit produced,
 	// which is stronger than comparing revisions: a revision can legitimately
 	// advance for reasons unrelated to who wrote the bytes.
-	LandedResourceID string
-	batchCreated     bool
+	LandedResourceID  string
+	createdResourceID string
 	// A refused chmod owns only the metadata step for this exact upload.
 	modeRetryRev int64
 	// ExtentCommitted reports that this entry landed through the extent
@@ -2473,6 +2473,7 @@ func (cq *CommitQueue) commitOne(entry *CommitEntry) {
 			// backend, so we just clean up the queue entry without touching
 			// local shadow/pending state.
 			if cq.isEntryCanceled(entry) {
+				cq.notifyCanceledCreate(entry, committedRev)
 				unlockPath()
 				cq.removeFromQueue(entry)
 				safeLogPrintf("commit queue: entry for %s was canceled after upload succeeded, skipping cleanup to preserve newer staged data", entry.Path)
@@ -2802,10 +2803,11 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 	failed := make([]failedBatchEntry, 0)
 	for i, result := range results {
 		entry := entries[i]
+		entry.createdResourceID = ""
 		committed := batchCommittedIdentity(result) && cq.client.ViewBinding().LayerID == ""
 		if committed {
 			entry.LandedResourceID = result.ResourceID
-			entry.batchCreated = remoteItems[i].ExpectedRevision == 0
+			cq.captureCreateReceipt(entry, remoteItems[i].ExpectedRevision)
 		}
 		if cq.isEntryCanceled(entry) {
 			if committed && cq.OnUploaded != nil {
@@ -3074,6 +3076,7 @@ func (cq *CommitQueue) commitNowClaimedPathLocked(ctx context.Context, entry *Co
 		return err
 	}
 	if cq.isCanceledImmediateEntry(entry) {
+		cq.notifyCanceledCreate(entry, committedRev)
 		cq.removeFromQueue(entry)
 		return nil
 	}
@@ -3165,7 +3168,8 @@ func (cq *CommitQueue) endImmediate(entry *CommitEntry) {
 // from either the direct-PUT response or the multipart completion echo. It is
 // 0 when the server did not expose one, in which case the caller falls back to
 // expectedRevision+1.
-func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int64, error) {
+func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (revision int64, err error) {
+	entry.createdResourceID = ""
 	if cq.shadows == nil {
 		return 0, fmt.Errorf("no shadow store")
 	}
@@ -3208,7 +3212,13 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 		return committedRev, err
 	}
 	entry.ClassicObsEpoch = cq.currentClassicEpoch()
+	entry.LandedResourceID = ""
 	ctx = client.WithCompletedResourceSink(ctx, &entry.LandedResourceID)
+	defer func() {
+		if err == nil {
+			cq.captureCreateReceipt(entry, expectedRevision)
+		}
+	}()
 
 	// ShadowSpill entries: stream directly from shadow file to avoid loading
 	// multi-GiB files into memory. Uses io.SectionReader over the shadow fd.
@@ -3318,6 +3328,20 @@ func (cq *CommitQueue) rebuildQueuedIndexLocked() {
 	cq.queuedByPath = make(map[string]map[*CommitEntry]struct{}, len(cq.queue))
 	for _, e := range cq.queue {
 		cq.addQueuedLocked(e)
+	}
+}
+
+func (cq *CommitQueue) captureCreateReceipt(entry *CommitEntry, expectedRevision int64) {
+	if expectedRevision == 0 && cq.client.ViewBinding().LayerID == "" {
+		entry.createdResourceID = entry.LandedResourceID
+	}
+}
+
+// A canceled create can still have committed. Hand off its identity without
+// running the path-scoped success cleanup against a possibly newer image.
+func (cq *CommitQueue) notifyCanceledCreate(entry *CommitEntry, rev int64) {
+	if entry.createdResourceID != "" && cq.OnUploaded != nil {
+		cq.OnUploaded(entry, rev)
 	}
 }
 
@@ -3621,6 +3645,7 @@ func (cq *CommitQueue) tryAutoResolveConflict(entryCtx context.Context, entry *C
 			var committedRev int64
 			var uploadErr error
 			entry.ClassicObsEpoch = cq.currentClassicEpoch()
+			entry.LandedResourceID, entry.createdResourceID = "", ""
 			if len(localData) == 0 {
 				committedRev, uploadErr = cq.client.WriteCtxConditionalWithRevision(uploadCtx, apiPath, localData, 0)
 			} else {
@@ -3630,7 +3655,11 @@ func (cq *CommitQueue) tryAutoResolveConflict(entryCtx context.Context, entry *C
 			if cq.perf != nil {
 				cq.perf.recordRemoteOp(perfRemoteWrite, uploadErr, time.Since(uploadStart), uint64(len(localData)))
 			}
+			if uploadErr == nil {
+				cq.captureCreateReceipt(entry, 0)
+			}
 			if cq.isEntryCanceled(entry) || entryCtx.Err() != nil {
+				cq.notifyCanceledCreate(entry, committedRev)
 				cq.removeFromQueue(entry)
 				safeLogPrintf("commit queue: auto-resolve skipped for %s (canceled during create retry upload)", entry.Path)
 				return
@@ -3785,6 +3814,7 @@ func (cq *CommitQueue) tryResolveShadowSpillIdempotent(entryCtx context.Context,
 			}
 			uploadStart := time.Now()
 			entry.ClassicObsEpoch = cq.currentClassicEpoch()
+			entry.LandedResourceID, entry.createdResourceID = "", ""
 			committedRev, uploadErr := cq.uploadShadowSpill(uploadCtx, entry, 0)
 			uploadCancel()
 			if cq.perf != nil {
@@ -3794,7 +3824,11 @@ func (cq *CommitQueue) tryResolveShadowSpillIdempotent(entryCtx context.Context,
 				}
 				cq.perf.recordRemoteOp(perfRemoteWrite, uploadErr, time.Since(uploadStart), bytes)
 			}
+			if uploadErr == nil {
+				cq.captureCreateReceipt(entry, 0)
+			}
 			if cq.isEntryCanceled(entry) || entryCtx.Err() != nil {
+				cq.notifyCanceledCreate(entry, committedRev)
 				cq.removeFromQueue(entry)
 				safeLogPrintf("commit queue: ShadowSpill auto-resolve skipped for %s (canceled during create retry upload)", entry.Path)
 				return

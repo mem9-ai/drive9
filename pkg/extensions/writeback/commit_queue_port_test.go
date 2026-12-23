@@ -3603,8 +3603,8 @@ func TestCommitQueueBatchReceiptDoesNotReplayConfirmedQuotaFailure(t *testing.T)
 	t.Cleanup(q.DrainAll)
 	received := make(chan string, 2)
 	q.OnUploaded = func(entry *CommitEntry, rev int64) {
-		if !entry.batchCreated || rev != 1 {
-			t.Errorf("receipt for %s: create=%v rev=%d", entry.Path, entry.batchCreated, rev)
+		if entry.createdResourceID == "" || rev != 1 {
+			t.Errorf("receipt for %s: create=%q rev=%d", entry.Path, entry.createdResourceID, rev)
 		}
 		received <- entry.LandedResourceID
 	}

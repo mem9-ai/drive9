@@ -921,3 +921,55 @@ func TestPortCloseSyncBatchUnsupportedDisablesBatchingPermanently(t *testing.T) 
 		t.Fatalf("round 2: batch=%d put=%d, want batch stays 1 and 4 total PUTs", batchCalls.Load(), putCalls.Load())
 	}
 }
+
+func TestInlineCreateReceiptUsesActualCreatePrecondition(t *testing.T) {
+	for _, tc := range []struct {
+		name, expectedHeader, wantID string
+		empty, existing              bool
+	}{
+		{name: "empty_create", empty: true, wantID: "echo"},
+		{name: "create_only_put", expectedHeader: "0", wantID: "echo"},
+		{name: "overwrite_after_stat", expectedHeader: "7", existing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead {
+					if !tc.existing {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					w.Header().Set("X-Dat9-Revision", "7")
+					w.Header().Set("Content-Length", "1")
+					return
+				}
+				if tc.empty {
+					if r.Method != http.MethodPost || !r.URL.Query().Has("create") {
+						t.Errorf("empty create sent %s %s", r.Method, r.URL)
+					}
+				} else if r.Method != http.MethodPut || r.Header.Get("X-Dat9-Expected-Revision") != tc.expectedHeader {
+					t.Errorf("upload sent %s with expected revision %q", r.Method, r.Header.Get("X-Dat9-Expected-Revision"))
+				}
+				_, _ = io.WriteString(w, `{"revision":8,"resource_id":"echo"}`)
+			}))
+			t.Cleanup(srv.Close)
+			cl := client.New(srv.URL, "")
+			cl.SetSmallFileThresholdForTests(51200)
+			wb, err := New(Options{Policy: PolicyCloseSync, Client: cl})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+			size := int64(1)
+			if tc.empty {
+				size = 0
+			}
+			var id string
+			rev, err := wb.commitReaderOptHook(t.Context(), "/file", func() io.Reader {
+				return bytes.NewReader([]byte("x")[:size])
+			}, size, tc.empty, 0, nil, func(echo string) { id = echo })
+			if err != nil || rev != 8 || id != tc.wantID {
+				t.Fatalf("rev=%d id=%q err=%v, want rev=8 id=%q", rev, id, err, tc.wantID)
+			}
+		})
+	}
+}

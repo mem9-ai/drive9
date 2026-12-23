@@ -1044,10 +1044,8 @@ func New(opts Options) (*Writeback, error) {
 		// success settles the committed entry in place (Landed carries the
 		// size for the inode/dir-cache refresh, onCommitQueueSuccess);
 		// PathLock keeps queue cleanup serialized with same-path staging.
-		q.OnUploaded = func(entry *CommitEntry, committedRev int64) {
-			if entry.batchCreated {
-				w.publishCreatedResource(entry.Path, entry.Inode, entry.LandedResourceID)
-			}
+		q.OnUploaded = func(entry *CommitEntry, _ int64) {
+			w.publishCreatedResource(entry.Path, entry.Inode, entry.createdResourceID)
 		}
 		q.OnSuccess = func(entry *CommitEntry, committedRev int64) {
 			// A landing that left this path in EXTENT layout migrates the
@@ -11095,6 +11093,7 @@ func (r *bufferReader) ReadAt(p []byte, off int64) (int, error) {
 func (h *bufferingHandle) commitInline(ctx context.Context) error {
 	h.mu.Lock()
 	commitPath := h.path
+	commitIno := h.w.fileInoOf(commitPath, 0, false)
 	size := int64(0)
 	if h.buf != nil {
 		size = h.buf.Size()
@@ -11185,7 +11184,12 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 		return newReader, size, false
 	}
 
-	committedRev, err := h.w.commitReaderOptHook(ctx, commitPath, newReader, size, isNew && size == 0, baseRev, onSelfConflict)
+	onCreate := func(id string) {
+		if isNew && h.w.opts.Client.ViewBinding().LayerID == "" {
+			h.w.publishCreatedResource(commitPath, commitIno, id)
+		}
+	}
+	committedRev, err := h.w.commitReaderOptHook(ctx, commitPath, newReader, size, isNew && size == 0, baseRev, onSelfConflict, onCreate)
 	if isStatusEAGAIN(err) {
 		// The conflict path could not attribute the row. If this handle
 		// streamed a previous image the server still holds byte-exactly,
@@ -11201,7 +11205,7 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 					h.selfLandSize, h.selfLandSum = 0, [sha256.Size]byte{}
 					h.mu.Unlock()
 					baseRev = adopted.rev
-					committedRev, err = h.w.commitReaderOptHook(ctx, commitPath, newReader, size, false, baseRev, onSelfConflict)
+					committedRev, err = h.w.commitReaderOptHook(ctx, commitPath, newReader, size, false, baseRev, onSelfConflict, onCreate)
 				}
 			}
 		}
@@ -11337,7 +11341,7 @@ func (w *Writeback) detachCommitContext(parent context.Context, size int64) (con
 // zero-byte file lands through the create endpoint first (v1 flushHandle's
 // CreateFileCtx), falling back to the conditional write — the two endpoints
 // differ server-side in permissions and event fan-out.
-func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newReader func() io.Reader, size int64, emptyCreate bool, expectedRev int64, onSelfConflict func() (func() io.Reader, int64, bool)) (int64, error) {
+func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newReader func() io.Reader, size int64, emptyCreate bool, expectedRev int64, onSelfConflict func() (func() io.Reader, int64, bool), onCreate func(string)) (int64, error) {
 	rp := w.remotePath(path)
 	// syncDataCommitContext + releaseTimeout: commits detach from the
 	// FUSE cancel channel (a kernel interrupt must not fail a server-side
@@ -11353,7 +11357,8 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 		// v1 fallback order: create endpoint first; any failure (conflict
 		// against a raced create included) falls back to the conditional
 		// write below.
-		if rev, err := w.opts.Client.CreateFileCtx(ctx, rp); err == nil {
+		if rev, id, err := w.opts.Client.CreateFileCreatedCtx(ctx, rp); err == nil {
+			onCreate(id)
 			w.bumpUnlinkWatchSeq(path)
 			return rev, nil
 		}
@@ -11375,7 +11380,9 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 				return 0, mapErr(err)
 			}
 		}
-		// (see the routing comment above)
+		// Only an acknowledged create can seed a local inode's identity.
+		var resourceID string
+		writeCtx := client.WithCompletedResourceSink(ctx, &resourceID)
 		var werr error
 		if w.opts.ExtentTakeover && size == 0 && !emptyCreate && expected > 0 {
 			if st, serr := w.opts.Client.StatCtx(ctx, rp); serr == nil && st != nil && st.ContentLayout == client.ContentLayoutExtent {
@@ -11393,8 +11400,11 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 			if threshold := w.opts.Client.CachedSmallFileThreshold(); threshold > 0 && size < threshold {
 				data := make([]byte, size)
 				if n, rerr := io.ReadFull(newReader(), data); rerr == nil && int64(n) == size {
-					rev, perr := w.opts.Client.WriteCtxConditionalWithRevision(ctx, rp, data, expected)
+					rev, perr := w.opts.Client.WriteCtxConditionalWithRevision(writeCtx, rp, data, expected)
 					if perr == nil {
+						if expected == 0 {
+							onCreate(resourceID)
+						}
 						w.bumpUnlinkWatchSeq(path)
 						return rev, nil
 					}
@@ -11404,7 +11414,7 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 		}
 		var streamedRev int64
 		if werr == nil {
-			sctx := client.WithCompletedRevisionSink(ctx, &streamedRev)
+			sctx := client.WithCompletedRevisionSink(writeCtx, &streamedRev)
 			werr = w.opts.Client.WriteStreamConditional(sctx, rp, newReader(), size, nil, expected)
 		}
 		if werr != nil {
@@ -11426,6 +11436,9 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 				return 0, &fs.StatusError{Path: path, Status: gofuse.EAGAIN}
 			}
 			return 0, mapErr(werr)
+		}
+		if expected == 0 {
+			onCreate(resourceID)
 		}
 		w.bumpUnlinkWatchSeq(path)
 		return streamedRev, nil

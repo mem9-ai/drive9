@@ -3,7 +3,6 @@ package fuse
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,9 +18,20 @@ import (
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
 
-func TestBatchCreatedMainDeferredUnlinkUsesCommitIdentity(t *testing.T) {
-	for _, quotaFailed := range []bool{false, true} {
-		t.Run(fmt.Sprintf("quota_failed=%t", quotaFailed), func(t *testing.T) {
+func TestCreatedMainDeferredUnlinkUsesCommitIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, policy                                       string
+		batch, quotaFailed, syncOpen, replace, omitReceipt bool
+	}{
+		{name: "single", policy: "writeback"},
+		{name: "single_replaced", policy: "writeback", replace: true},
+		{name: "single_missing_receipt", policy: "writeback", replace: true, omitReceipt: true},
+		{name: "writeback_fsync_open", policy: "writeback", syncOpen: true},
+		{name: "close_sync_fsync_open", policy: "close-sync", syncOpen: true},
+		{name: "batch", policy: "writeback", batch: true, replace: true},
+		{name: "batch_quota_failed", policy: "writeback", batch: true, quotaFailed: true, replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			const path = "/file"
 			b := testbackend.NewBackend()
 			var batchCalls, items, singles, deletes atomic.Int32
@@ -47,7 +57,7 @@ func TestBatchCreatedMainDeferredUnlinkUsesCommitIdentity(t *testing.T) {
 						}
 						b.Seed(item.Path, item.Data)
 						res := client.BatchWriteResult{Path: item.Path, Status: 200, Revision: 1, ResourceID: b.ObjectID(item.Path)}
-						if quotaFailed && item.Path == path {
+						if tc.quotaFailed && item.Path == path {
 							res.Status, res.Error = 500, "post-commit quota failure"
 						}
 						out = append(out, res)
@@ -56,10 +66,32 @@ func TestBatchCreatedMainDeferredUnlinkUsesCommitIdentity(t *testing.T) {
 					return
 				case r.Method == http.MethodPut:
 					singles.Add(1)
+					if r.Header.Get("X-Dat9-Expected-Revision") != "0" {
+						t.Errorf("PUT is missing its create-only precondition: %q", r.Header.Get("X-Dat9-Expected-Revision"))
+					}
+					rec := httptest.NewRecorder()
+					b.ServeHTTP(rec, r)
+					if rec.Code != http.StatusOK {
+						w.WriteHeader(rec.Code)
+						_, _ = w.Write(rec.Body.Bytes())
+						return
+					}
+					var res struct {
+						Revision   int64  `json:"revision"`
+						ResourceID string `json:"resource_id"`
+					}
+					if err := json.NewDecoder(rec.Body).Decode(&res); err != nil {
+						t.Errorf("single PUT reply: %v", err)
+					}
+					if !tc.omitReceipt {
+						res.ResourceID = b.ObjectID(path)
+					}
+					_ = json.NewEncoder(w).Encode(res)
+					return
 				case r.Method == http.MethodDelete && r.URL.Path == "/v1/fs"+path:
 					deletes.Add(1)
 					if r.URL.Query().Get("kind") != "file-if-match" || r.Header.Get("X-Dat9-Expected-Resource") != expectedID.Load() {
-						t.Error("DELETE did not use the original batch receipt")
+						t.Error("DELETE did not use the original create receipt")
 					}
 				}
 				b.ServeHTTP(w, r)
@@ -68,7 +100,7 @@ func TestBatchCreatedMainDeferredUnlinkUsesCommitIdentity(t *testing.T) {
 			cfg := MountConfig{
 				Server: server.URL, MountPoint: t.TempDir(), CacheDir: t.TempDir(),
 				Extensions:  []string{"core", "writeback", "specials", "cache"},
-				WritePolicy: "writeback", SyncMode: "strict", WritebackLazyStaging: true,
+				WritePolicy: tc.policy, SyncMode: "strict", WritebackLazyStaging: true,
 				WriteBackBatchWindow: 120 * time.Millisecond, WriteBackBatchMaxFiles: 32,
 				WriteBackBatchMaxBytes: 1 << 20, UploadConcurrency: 1, WriteCacheFreeRatio: -1,
 			}
@@ -80,8 +112,12 @@ func TestBatchCreatedMainDeferredUnlinkUsesCommitIdentity(t *testing.T) {
 			f := rt.fs
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			var ino uint64
-			for _, name := range []string{"file", "sibling"} {
+			var originalFD gofuse.CreateOut
+			names := []string{"file"}
+			if tc.batch {
+				names = append(names, "sibling")
+			}
+			for _, name := range names {
 				var out gofuse.CreateOut
 				in := exclusiveCreateInput()
 				in.Flags = uint32(syscall.O_CREAT | syscall.O_RDWR | syscall.O_TRUNC)
@@ -92,48 +128,88 @@ func TestBatchCreatedMainDeferredUnlinkUsesCommitIdentity(t *testing.T) {
 				if _, st := f.Write(nil, &gofuse.WriteIn{InHeader: hdr, Fh: out.Fh}, []byte("original")); st != gofuse.OK {
 					t.Fatalf("Write %s: %v", name, st)
 				}
+				if name == "file" {
+					originalFD = out
+				}
+				if tc.syncOpen {
+					if st := f.Fsync(nil, &gofuse.FsyncIn{InHeader: hdr, Fh: out.Fh}); st != gofuse.OK {
+						t.Fatalf("Fsync %s: %v", name, st)
+					}
+					continue
+				}
 				if st := f.Flush(nil, &gofuse.FlushIn{InHeader: hdr, Fh: out.Fh}); st != gofuse.OK {
 					t.Fatalf("Flush %s: %v", name, st)
-				}
-				if name == "file" {
-					ino = out.NodeId
 				}
 				releaseUnlinkFixture(f, out)
 			}
 			drain := f.Drain(ctx)
-			if quotaFailed {
+			if tc.quotaFailed {
 				if drain.OK || !strings.Contains(drain.Error, "post-commit quota failure") {
 					t.Fatalf("Drain did not report quota failure: %+v", drain)
 				}
 			} else if !drain.OK {
 				t.Fatalf("Drain: %+v", drain)
 			}
-			if batchCalls.Load() != 1 || items.Load() != 2 || singles.Load() != 0 {
-				t.Fatalf("traffic batch=%d items=%d singles=%d", batchCalls.Load(), items.Load(), singles.Load())
+			wantBatch, wantItems, wantSingles := int32(0), int32(0), int32(1)
+			if tc.batch {
+				wantBatch, wantItems, wantSingles = 1, 2, 0
 			}
+			if batchCalls.Load() != wantBatch || items.Load() != wantItems || singles.Load() != wantSingles {
+				t.Fatalf("traffic batch=%d items=%d singles=%d, want %d/%d/%d", batchCalls.Load(), items.Load(), singles.Load(), wantBatch, wantItems, wantSingles)
+			}
+			ino := originalFD.NodeId
 			entry, ok := f.inodes.GetEntry(ino)
 			id := b.ObjectID(path)
-			if !ok || id == "" || entry.ResourceID != id {
-				t.Fatalf("inode %d does not own batch receipt %q: %+v", ino, id, entry)
+			wantID := id
+			if tc.omitReceipt {
+				wantID = ""
+			}
+			if !ok || id == "" || entry.ResourceID != wantID {
+				t.Errorf("inode %d receipt, want %q: %+v", ino, wantID, entry)
 			}
 			expectedID.Store(id)
-			var out gofuse.CreateOut
-			out.NodeId = ino
-			if st := f.Open(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: ino}}, &out.OpenOut); st != gofuse.OK {
-				t.Fatalf("reopen: %v", st)
+			out := originalFD
+			if !tc.syncOpen {
+				if st := f.Open(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: ino}}, &out.OpenOut); st != gofuse.OK {
+					t.Fatalf("reopen: %v", st)
+				}
 			}
 			if st := f.Unlink(nil, rootHeader(), "file"); st != gofuse.OK {
 				t.Fatalf("unlink: %v", st)
 			}
-			b.Remove(path)
-			b.Seed(path, []byte("replacement"))
-			b.ObjectID(path)
-			releaseUnlinkFixture(f, out)
-			if f.isDeferredUnlink(path) || deletes.Load() != 1 {
-				t.Fatalf("deferred=%v deletes=%d", f.isDeferredUnlink(path), deletes.Load())
+			if tc.replace {
+				b.Remove(path)
+				b.Seed(path, []byte("replacement"))
+				b.ObjectID(path)
 			}
-			if node, ok := b.Node(path); !ok || string(node.Data) != "replacement" {
-				t.Fatalf("replacement changed: %+v", node)
+			releaseUnlinkFixture(f, out)
+			drain = f.Drain(ctx)
+			if tc.omitReceipt {
+				if !f.isDeferredUnlink(path) || deletes.Load() != 0 || drain.OK {
+					t.Fatalf("missing receipt: deferred=%v deletes=%d Drain=%t (%s)", f.isDeferredUnlink(path), deletes.Load(), drain.OK, drain.Error)
+				}
+				if node, ok := b.Node(path); !ok || string(node.Data) != "replacement" {
+					t.Fatalf("replacement changed without a receipt: %+v", node)
+				}
+				return
+			}
+			if f.isDeferredUnlink(path) || deletes.Load() != 1 || !drain.OK {
+				t.Fatalf("deferred=%v deletes=%d Drain=%t (%s)", f.isDeferredUnlink(path), deletes.Load(), drain.OK, drain.Error)
+			}
+			if tc.replace {
+				if node, ok := b.Node(path); !ok || string(node.Data) != "replacement" {
+					t.Fatalf("replacement changed: %+v", node)
+				}
+				_ = lookupFacade(t, f, "file")
+			} else {
+				if _, ok := b.Node(path); ok {
+					t.Fatal("original file still exists")
+				}
+				var recreated gofuse.CreateOut
+				if st := f.Create(nil, exclusiveCreateInput(), "file", &recreated); st != gofuse.OK {
+					t.Fatalf("recreate: %v", st)
+				}
+				releaseUnlinkFixture(f, recreated)
 			}
 		})
 	}
