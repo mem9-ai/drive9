@@ -623,13 +623,6 @@ func TestV2MainRuntimeSelectionMatrix(t *testing.T) {
 			wantNoProbe: true,
 		},
 		{
-			name:        "append-log patterns stay on LegacyRuntime without probing",
-			cfg:         MountConfig{Server: v2Srv.srv.URL, AppendLogPatterns: []string{"*.log"}},
-			cl:          v2Client,
-			wantV2:      false,
-			wantNoProbe: true,
-		},
-		{
 			name:        "explicit extensions stay on LegacyRuntime without probing",
 			cfg:         MountConfig{Server: v2Srv.srv.URL, Extensions: []string{"core", "cache"}},
 			cl:          v2Client,

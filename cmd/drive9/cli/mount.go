@@ -59,8 +59,6 @@ const (
 	EnvMountLocalGitignoreAwarePatterns = "DRIVE9_MOUNT_LOCAL_GITIGNORE_AWARE_PATTERNS"
 	// EnvMountRemoteOnlyPatterns adds newline-delimited remote-only mount rules.
 	EnvMountRemoteOnlyPatterns = "DRIVE9_MOUNT_REMOTE_ONLY_PATTERNS"
-	// EnvMountAppendLogPatterns adds newline-delimited append-log mount rules.
-	EnvMountAppendLogPatterns = "DRIVE9_MOUNT_APPEND_LOG_PATTERNS"
 	// EnvMountExtentPatterns adds newline-delimited extent mount rules.
 	EnvMountExtentPatterns = "DRIVE9_MOUNT_EXTENT_PATTERNS"
 )
@@ -81,7 +79,6 @@ type mountBackgroundRequest struct {
 var startMountBackground = startMountBackgroundImpl
 var startMountSupervisedBackground = startMountSupervisedBackgroundImpl
 var runSuperviseForeground = runSuperviseForegroundImpl
-var mountProfileAppendLogSupported = probeMountProfileAppendLogSupport
 
 // MountCmd handles the "drive9 mount" command.
 //
@@ -260,14 +257,12 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	var localOnlyPatterns stringListFlag
 	var localGitignoreAwarePatterns stringListFlag
 	var remoteOnlyPatterns stringListFlag
-	var appendLogPatterns stringListFlag
 	var extentPatterns stringListFlag
 	var unpackArchives stringListFlag
 	noAutoUnpack := fs.Bool("no-auto-unpack", false, "disable automatic profile pack restore before mounting")
 	fs.Var(&localOnlyPatterns, "local-only", "route matching paths to the local-only overlay unconditionally; adds to profile rules; repeatable; env $DRIVE9_MOUNT_LOCAL_ONLY_PATTERNS uses one pattern per line")
 	fs.Var(&localGitignoreAwarePatterns, "local-only-gitignore-aware", "route matching paths to the local-only overlay only when the repository's Git ignore rules also ignore them; adds to profile rules; repeatable; env $DRIVE9_MOUNT_LOCAL_GITIGNORE_AWARE_PATTERNS uses one pattern per line")
 	fs.Var(&remoteOnlyPatterns, "remote-only", "force matching paths to remote-persistent storage; overrides local-only routing; repeatable; env $DRIVE9_MOUNT_REMOTE_ONLY_PATTERNS uses one pattern per line")
-	fs.Var(&appendLogPatterns, "append-log", "use append-log sync optimization for matching remote-persistent files; repeatable; env $DRIVE9_MOUNT_APPEND_LOG_PATTERNS uses one pattern per line")
 	fs.Var(&extentPatterns, "extent", "create matching files with content_layout=extent (JuiceFS data plane); repeatable; env $DRIVE9_MOUNT_EXTENT_PATTERNS uses one pattern per line")
 	fs.Var(&unpackArchives, "unpack", "restore a drive9 pack archive into --local-root before mounting (repeatable)")
 	uploadConcurrency := fs.Int("upload-concurrency", 16, "maximum concurrent background uploads issued by FUSE")
@@ -361,13 +356,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		os.Exit(2)
 	}
 
-	envAppendLogPatterns, err := consumeMountPolicyPatternsEnv(EnvMountAppendLogPatterns)
-	if err != nil {
-		return err
-	}
-	explicitAppendLogPatterns := mergeProfileValues(envAppendLogPatterns, appendLogPatterns)
-	effectiveAppendLogPatterns := explicitAppendLogPatterns
-
 	envExtentPatterns, err := consumeMountPolicyPatternsEnv(EnvMountExtentPatterns)
 	if err != nil {
 		return err
@@ -381,9 +369,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		}
 		if *noPersistCredentials {
 			return fmt.Errorf("drive9 mount: --no-persist-credentials is only supported with Drive9 FUSE mounts")
-		}
-		if len(effectiveAppendLogPatterns) > 0 {
-			return fmt.Errorf("drive9 mount: --append-log is only supported with Drive9 FUSE mounts")
 		}
 		if len(effectiveExtentPatterns) > 0 {
 			return fmt.Errorf("drive9 mount: --extent is only supported with Drive9 FUSE mounts")
@@ -458,10 +443,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	if err != nil {
 		return err
 	}
-	policyEnvArgs := make([]string, 0, len(envAppendLogPatterns)+len(envExtentPatterns)+len(envLocalOnlyPatterns)+len(envLocalGitignoreAwarePatterns)+len(envRemoteOnlyPatterns))
-	for _, pattern := range envAppendLogPatterns {
-		policyEnvArgs = append(policyEnvArgs, "--append-log="+pattern)
-	}
+	policyEnvArgs := make([]string, 0, len(envExtentPatterns)+len(envLocalOnlyPatterns)+len(envLocalGitignoreAwarePatterns)+len(envRemoteOnlyPatterns))
 	for _, pattern := range envExtentPatterns {
 		policyEnvArgs = append(policyEnvArgs, "--extent="+pattern)
 	}
@@ -588,12 +570,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	if *noPersistCredentials && resolved != MountModeFUSE {
 		return fmt.Errorf("drive9 mount: --no-persist-credentials is only supported with Drive9 FUSE mounts")
 	}
-	if len(effectiveAppendLogPatterns) > 0 && resolved != MountModeFUSE {
-		return fmt.Errorf("drive9 mount: --append-log is only supported with Drive9 FUSE mounts")
-	}
-	if err := validateMountPolicyPatterns(effectiveAppendLogPatterns); err != nil {
-		return err
-	}
 	if len(effectiveExtentPatterns) > 0 && resolved != MountModeFUSE {
 		return fmt.Errorf("drive9 mount: --extent is only supported with Drive9 FUSE mounts")
 	}
@@ -617,10 +593,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		}
 	}
 	*profile = profileCfg.Name
-	if err := validateMountPolicyPatterns(profileCfg.AppendLogPatterns); err != nil {
-		return err
-	}
-	effectiveAppendLogPatterns = mergeProfileValues(profileCfg.AppendLogPatterns, effectiveAppendLogPatterns)
 	if err := validateMountPolicyPatterns(profileCfg.ExtentPatterns); err != nil {
 		return err
 	}
@@ -758,18 +730,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 			return fmt.Errorf("drive9 mount: --unpack requires an overlay profile")
 		}
 	}
-	if resolved == MountModeFUSE && runtime.GOOS != "windows" && len(profileCfg.AppendLogPatterns) > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		supported := mountProfileAppendLogSupported(ctx, serverVal, apiKeyVal, tokenVal)
-		cancel()
-		if !supported {
-			// Keep explicit rules; FUSE retains its existing capability and layout guards.
-			effectiveAppendLogPatterns = explicitAppendLogPatterns
-			if !*supervised {
-				fmt.Fprintf(os.Stderr, "drive9: warning: profile %q [append-log] ignored: backend append-log support is unavailable or could not be confirmed; using normal writes for profile-selected files\n", profileCfg.Name)
-			}
-		}
-	}
 
 	if resolved == MountModeFUSE || resolved == MountModeWebDAV {
 		if err := refuseMigratedSourceMount(context.Background(), serverVal, apiKeyVal, tokenVal); err != nil {
@@ -841,7 +801,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 			LocalOnlyPatterns:            append([]string(nil), effectiveLocalOnlyPatterns...),
 			LocalGitignoreAwarePatterns:  append([]string(nil), effectiveLocalGitignoreAwarePatterns...),
 			RemoteOnlyPatterns:           append([]string(nil), effectiveRemoteOnlyPatterns...),
-			AppendLogPatterns:            append([]string(nil), effectiveAppendLogPatterns...),
 			PackPaths:                    append([]string(nil), effectivePackPaths...),
 			ExtentPaths:                  append([]string(nil), effectiveExtentPatterns...),
 			ReadOnly:                     *readOnly,
@@ -977,7 +936,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 			LocalOnlyPatterns:            append([]string(nil), effectiveLocalOnlyPatterns...),
 			LocalGitignoreAwarePatterns:  append([]string(nil), effectiveLocalGitignoreAwarePatterns...),
 			RemoteOnlyPatterns:           append([]string(nil), effectiveRemoteOnlyPatterns...),
-			AppendLogPatterns:            append([]string(nil), effectiveAppendLogPatterns...),
 			PackPaths:                    append([]string(nil), effectivePackPaths...),
 			ExtentPaths:                  append([]string(nil), effectiveExtentPatterns...),
 			ReadOnly:                     *readOnly,
@@ -1050,7 +1008,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		LocalOnlyPatterns:            append([]string(nil), effectiveLocalOnlyPatterns...),
 		LocalGitignoreAwarePatterns:  append([]string(nil), effectiveLocalGitignoreAwarePatterns...),
 		RemoteOnlyPatterns:           append([]string(nil), effectiveRemoteOnlyPatterns...),
-		AppendLogPatterns:            append([]string(nil), effectiveAppendLogPatterns...),
 		PackPaths:                    append([]string(nil), effectivePackPaths...),
 		ExtentPaths:                  append([]string(nil), effectiveExtentPatterns...),
 		UploadConcurrency:            *uploadConcurrency,
@@ -1306,17 +1263,6 @@ func runSuperviseForegroundImpl(req mountSuperviseStartRequest) error {
 	return runMountSupervise(supArgs[2:])
 }
 
-func probeMountProfileAppendLogSupport(ctx context.Context, server, apiKey, token string) bool {
-	var c *client.Client
-	if token != "" {
-		c = client.NewWithToken(server, token)
-	} else {
-		c = client.New(server, apiKey)
-	}
-	c.Warm(ctx)
-	return c.CachedAppendLogSupported()
-}
-
 // applyScrubbedMountEnv unsets mount credential env vars then applies scrubbed.
 // Needed for in-process --supervise-foreground (unlike cmd.Env on a child).
 func applyScrubbedMountEnv(scrubbed []string) {
@@ -1328,7 +1274,6 @@ func applyScrubbedMountEnv(scrubbed []string) {
 		EnvTiDBCloudPrivateKey,
 		EnvMountLocalOnlyPatterns,
 		EnvMountRemoteOnlyPatterns,
-		EnvMountAppendLogPatterns,
 		EnvMountExtentPatterns,
 	} {
 		_ = os.Unsetenv(key)
@@ -1671,7 +1616,6 @@ func mountBackgroundEnv(environ []string, req mountBackgroundRequest) []string {
 			strings.HasPrefix(kv, EnvTiDBCloudPrivateKey+"=") ||
 			strings.HasPrefix(kv, EnvMountLocalOnlyPatterns+"=") ||
 			strings.HasPrefix(kv, EnvMountRemoteOnlyPatterns+"=") ||
-			strings.HasPrefix(kv, EnvMountAppendLogPatterns+"=") ||
 			strings.HasPrefix(kv, EnvMountExtentPatterns+"=") {
 			continue
 		}

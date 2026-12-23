@@ -228,8 +228,7 @@ type Writeback struct {
 	classicLandedObserver func(path string, rev int64, resourceID string, epoch uint64)
 	// classicTargetChecker optionally verifies whether path at rev is known
 	// to use classic (non-extent) layout for exclusive rename coalescing.
-	classicTargetChecker     func(path string, rev int64) bool
-	disallowClassicOverwrite func(path string) bool
+	classicTargetChecker func(path string, rev int64) bool
 	// asyncNS executes asynchronous Chmod in all PolicyWriteBack mounts and
 	// exclusive-mode namespace mutations (Mkdir/Unlink/Rmdir) with causal
 	// ordering; nil unless PolicyWriteBack && Client != nil.
@@ -9322,28 +9321,6 @@ func modeOr644(mode uint32, hasMode bool) uint32 {
 	return mode
 }
 
-// MarkPublished retires a pending creation whose publication another
-// plane owns (the append-log plane uploading the payload itself):
-// forwarding later Flush/Sync/Release to this handle must not
-// materialize its empty image over the committed upload. An open(O_TRUNC)
-// truncation is retired with it — the owning plane's image started empty,
-// so its upload already published the truncation, and materializing the
-// zero base here CAS-ed the pre-upload revision (EAGAIN after the upload
-// had landed).
-func (h *bufferingHandle) MarkPublished() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.buf == nil || h.buf.Size() == 0 {
-		h.dirty = false
-		h.visTrunc = false
-		h.trunc = false
-		h.stagedToCache = false
-		h.landed = true
-		h.isNew = false
-		h.recordLandedGenLocked(h.wgen)
-	}
-}
-
 // RetargetPath rebinds open write-plane handles keyed at oldPath onto
 // newPath — the facade's deferred-unlink survivor hook. FUSE OPEN carries
 // only the nodeid, so a hardlinked inode's open may have keyed the handle
@@ -12499,14 +12476,19 @@ func (h *bufferingHandle) commitPatched(ctx context.Context) (rev int64, attempt
 		if len(dirty) > 0 {
 			applicable = true
 			snapshots = make(map[int][]byte, len(dirty))
-			for _, pn := range dirty {
-				if src := h.buf.PartData(pn); src != nil {
-					cp := make([]byte, len(src))
-					copy(cp, src)
-					snapshots[pn] = cp
-				}
-			}
 			partSize = h.buf.PartSize()
+			for _, pn := range dirty {
+				start := int64(pn-1) * partSize
+				if start >= size {
+					continue
+				}
+				data := make([]byte, min(partSize, size-start))
+				if _, err := h.buf.CopyRange(start, data); err != nil {
+					h.mu.Unlock()
+					return 0, true, err
+				}
+				snapshots[pn] = data
+			}
 		} else {
 			applicable = false
 		}
@@ -12872,7 +12854,7 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 		// (v1 createEmptyHandleRemote): its existence must land at the
 		// durability boundary, not only at Release.
 		//
-		// Materialize under h.mu: MarkPublished, acknowledgeUploadedCreate and
+		// Materialize under h.mu: acknowledgeUploadedCreate and
 		// completeStagedLanding retire an empty create using only h.mu, so
 		// dropping it across ensureBuffer would let one of them publish this
 		// handle's image and then have a 0-byte PendingNew staged over it.

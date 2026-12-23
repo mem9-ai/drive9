@@ -2,7 +2,6 @@ package perf
 
 import (
 	"encoding/json"
-	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -200,50 +199,6 @@ func TestCountersSnapshotKeyRows(t *testing.T) {
 		"git_overlay_drain_total_ns":   uint64(150 * time.Millisecond),
 	} {
 		if got := counters.snapshot().Counters[key]; got != want {
-			t.Fatalf("counter %s = %d, want %d", key, got, want)
-		}
-	}
-}
-
-// TestCountersAppendLogRows ports v1's TestAppendLogPerfCounters: the
-// append_log remote-op stats (recorded through RecordRemoteOpByName) and the
-// append-log outcome/rewrite/generation-reset/fsync counter keys.
-func TestCountersAppendLogRows(t *testing.T) {
-	counters := NewCounters(true)
-	counters.RecordRemoteOpByName("append_log", nil, time.Millisecond, 4)
-	counters.RecordRemoteOpByName("append_log", errors.New("rebase"), 2*time.Millisecond, 4)
-	counters.appendLogOutcomeSuccess.add(1)
-	counters.appendLogOutcomeRebased.add(1)
-	counters.appendLogOutcomeTooLarge.add(1)
-	counters.appendLogFullRewriteCount.add(1)
-	counters.appendLogFullRewriteBytes.add(12)
-	counters.appendLogGenerationResetCount.add(1)
-	counters.appendLogGenerationResetBytes.add(32)
-	counters.appendLogGenerationResetShadowReady.add(1)
-	counters.appendLogGenerationResetShadowDegraded.add(1)
-	counters.appendLogRebaseRetryCount.add(1)
-	counters.appendLogFsyncAppendCount.add(1)
-	counters.appendLogFsyncRewriteCount.add(1)
-
-	snap := counters.snapshot()
-	if got := snap.RemoteOps["append_log"]; got.count != 2 || got.errors != 1 || got.bytes != 8 {
-		t.Fatalf("append-log remote stats = %+v, want count=2 errors=1 bytes=8", got)
-	}
-	for key, want := range map[string]uint64{
-		"append_log_outcome_success":                  1,
-		"append_log_outcome_rebased":                  1,
-		"append_log_outcome_too_large":                1,
-		"append_log_full_rewrite_count":               1,
-		"append_log_full_rewrite_bytes":               12,
-		"append_log_generation_reset_count":           1,
-		"append_log_generation_reset_bytes":           32,
-		"append_log_generation_reset_shadow_ready":    1,
-		"append_log_generation_reset_shadow_degraded": 1,
-		"append_log_rebase_retry_count":               1,
-		"append_log_fsync_append_count":               1,
-		"append_log_fsync_full_rewrite_count":         1,
-	} {
-		if got := snap.Counters[key]; got != want {
 			t.Fatalf("counter %s = %d, want %d", key, got, want)
 		}
 	}

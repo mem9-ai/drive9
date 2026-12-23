@@ -891,7 +891,6 @@ func TestResolveMountCredentials_MissingServer(t *testing.T) {
 }
 
 func TestMountCmdStartsBackgroundByDefault(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldStartMountBackground := startMountBackground
 	oldStartSupervised := startMountSupervisedBackground
 	oldMountFuse := mountFuse
@@ -947,7 +946,6 @@ func TestMountCmdStartsBackgroundByDefault(t *testing.T) {
 }
 
 func TestMountCmdNoSuperviseUsesLegacyBackground(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldStartMountBackground := startMountBackground
 	oldStartSupervised := startMountSupervisedBackground
 	oldMountFuse := mountFuse
@@ -999,7 +997,6 @@ func TestMountCmdNoSuperviseUsesLegacyBackground(t *testing.T) {
 }
 
 func TestMountCmdVaultStartsBackgroundByDefault(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("vault FUSE mounts are unsupported on Windows")
 	}
@@ -1144,7 +1141,6 @@ func TestMountBackgroundEnvSnapshotsCredentials(t *testing.T) {
 		EnvTiDBCloudPrivateKey + "=tidb-private",
 		EnvMountLocalOnlyPatterns + "=**/.cache/**",
 		EnvMountRemoteOnlyPatterns + "=**/tmp/**",
-		EnvMountAppendLogPatterns + "=**/wal/**",
 	}, mountBackgroundRequest{
 		Server: "https://drive9.example",
 		Token:  "jwt-token",
@@ -1192,24 +1188,7 @@ func TestConsumeMountPolicyPatternsEnvReportsVariableAndLine(t *testing.T) {
 	}
 }
 
-func TestConsumeAppendLogPatternsEnv(t *testing.T) {
-	t.Setenv(EnvMountAppendLogPatterns, " **/wal/** \r\n\n**/journal/**\n**/wal/**\n**/with space/** ")
-
-	got, err := consumeMountPolicyPatternsEnv(EnvMountAppendLogPatterns)
-	if err != nil {
-		t.Fatalf("consumeMountPolicyPatternsEnv: %v", err)
-	}
-	want := []string{"**/wal/**", "**/journal/**", "**/with space/**"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("patterns = %v, want %v", got, want)
-	}
-	if _, ok := os.LookupEnv(EnvMountAppendLogPatterns); ok {
-		t.Fatalf("%s should be consumed", EnvMountAppendLogPatterns)
-	}
-}
-
 func TestMountCmdPassesLegacyDirStatFallbackOption(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -1244,7 +1223,6 @@ func TestMountCmdPassesLegacyDirStatFallbackOption(t *testing.T) {
 }
 
 func TestMountCmdLeavesLegacyDirStatFallbackDisabledByDefault(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -1274,7 +1252,6 @@ func TestMountCmdLeavesLegacyDirStatFallbackDisabledByDefault(t *testing.T) {
 }
 
 func TestMountCmdResolvesGVisorCompat(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	tests := []struct {
 		name     string
 		env      string
@@ -1331,7 +1308,6 @@ func TestMountCmdResolvesGVisorCompat(t *testing.T) {
 }
 
 func TestMountCmdResolvesLegacyInterruptibleMutations(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	tests := []struct {
 		name     string
 		env      string
@@ -1512,7 +1488,6 @@ func mountLayerRefFixture(t *testing.T) (string, string) {
 }
 
 func TestMountCmdPassesLayerRefOption(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	server, layerID := mountLayerRefFixture(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
@@ -1548,7 +1523,6 @@ func TestMountCmdPassesLayerRefOption(t *testing.T) {
 }
 
 func TestMountCmdLayerDefaultsRemoteRootWhenOmitted(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	server, layerID := mountLayerRefFixture(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
@@ -1577,7 +1551,6 @@ func TestMountCmdLayerDefaultsRemoteRootWhenOmitted(t *testing.T) {
 }
 
 func TestMountCmdPassesTrustLocalEventsOption(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -1608,7 +1581,6 @@ func TestMountCmdPassesTrustLocalEventsOption(t *testing.T) {
 }
 
 func TestMountCmdLeavesTrustLocalEventsDisabledByDefault(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -1651,7 +1623,6 @@ func TestMountCmdRejectsTrustLocalEventsWithWebDAV(t *testing.T) {
 }
 
 func TestMountCmdPassesReadCacheMaxFileOption(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -1682,7 +1653,6 @@ func TestMountCmdPassesReadCacheMaxFileOption(t *testing.T) {
 }
 
 func TestMountCmdLeavesReadCacheTTLUnsetByDefault(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -1712,7 +1682,6 @@ func TestMountCmdLeavesReadCacheTTLUnsetByDefault(t *testing.T) {
 }
 
 func TestMountCmdPassesReadCacheTTLOption(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -1743,7 +1712,6 @@ func TestMountCmdPassesReadCacheTTLOption(t *testing.T) {
 }
 
 func TestMountCmdReadCacheTTLZeroDisablesTimeExpiry(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -1815,7 +1783,6 @@ func TestMountCmdRejectsZeroDiskReadCacheFreeRatio(t *testing.T) {
 }
 
 func TestMountCmdPassesReadConcurrencyOption(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -1846,7 +1813,6 @@ func TestMountCmdPassesReadConcurrencyOption(t *testing.T) {
 }
 
 func TestMountCmdPassesParallelReadOptions(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -1881,7 +1847,6 @@ func TestMountCmdPassesParallelReadOptions(t *testing.T) {
 }
 
 func TestMountCmdPassesUploadConcurrencyOption(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -1968,7 +1933,6 @@ func TestMountCmdRejectsInvalidUploadConcurrency(t *testing.T) {
 }
 
 func TestMountCmdPassesDirCacheMaxEntriesOption(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -1998,7 +1962,6 @@ func TestMountCmdPassesDirCacheMaxEntriesOption(t *testing.T) {
 }
 
 func TestMountCmdPassesCommitQueueMaxPendingOption(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2060,7 +2023,6 @@ func TestMountCmdRejectsInvalidCommitQueueMaxPending(t *testing.T) {
 }
 
 func TestMountCmdPassesFuseSyncReadOption(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2091,7 +2053,6 @@ func TestMountCmdPassesFuseSyncReadOption(t *testing.T) {
 }
 
 func TestMountCmdMapsDirectMountStrictOption(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2172,7 +2133,6 @@ func TestMountCmdRejectsDirectMountStrictOutsideLinux(t *testing.T) {
 }
 
 func TestMountCmdMapsDurabilityOption(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2245,7 +2205,6 @@ func TestMountCmdMapsDurabilityOption(t *testing.T) {
 }
 
 func TestMountCmdPassesContinuousPerfOptions(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2292,7 +2251,6 @@ func TestMountCmdPassesContinuousPerfOptions(t *testing.T) {
 }
 
 func TestMountCmdPerfDirSetsDefaultProfilingOptions(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2346,7 +2304,6 @@ func TestMountCmdPerfDirSetsDefaultProfilingOptions(t *testing.T) {
 }
 
 func TestMountCmdPerfDirKeepsAdvancedControls(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2505,7 +2462,6 @@ func TestMountCmdRejectsInvalidPerfRetentionFileCounts(t *testing.T) {
 }
 
 func TestMountCmdPerfCPUIntervalUsesDefaultDuration(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2540,7 +2496,6 @@ func TestMountCmdPerfCPUIntervalUsesDefaultDuration(t *testing.T) {
 }
 
 func TestMountCmdPerfCPUDurationUsesDefaultInterval(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2590,7 +2545,6 @@ func TestMountCmdRejectsPerfCPUDurationNotLessThanInterval(t *testing.T) {
 }
 
 func TestMountCmdLeavesDefaultTTLsUnsetForFuseDefaults(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2623,7 +2577,6 @@ func TestMountCmdLeavesDefaultTTLsUnsetForFuseDefaults(t *testing.T) {
 }
 
 func TestMountCmdPreservesExplicitTTLs(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2663,7 +2616,6 @@ func TestMountCmdPreservesExplicitTTLs(t *testing.T) {
 }
 
 func TestMountCmdCodingAgentProfilePassesPolicyOptions(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2713,7 +2665,6 @@ func TestMountCmdCodingAgentProfilePassesPolicyOptions(t *testing.T) {
 }
 
 func TestMountCmdLocalOnlyGitignoreAwareFlag(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2748,7 +2699,6 @@ func TestMountCmdLocalOnlyGitignoreAwareFlag(t *testing.T) {
 }
 
 func TestMountCmdLocalGitignoreAwareProfileSection(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2780,7 +2730,6 @@ func TestMountCmdLocalGitignoreAwareProfileSection(t *testing.T) {
 }
 
 func TestMountCmdCodingAgentProfileMergesPolicyEnvironment(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -2823,114 +2772,7 @@ func TestMountCmdCodingAgentProfileMergesPolicyEnvironment(t *testing.T) {
 	}
 }
 
-func TestMountCmdPassesAppendLogPatterns(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
-	oldMountFuse := mountFuse
-	t.Cleanup(func() { mountFuse = oldMountFuse })
-
-	t.Setenv(EnvMountAppendLogPatterns, "**/from-env/**\n**/shared/**")
-	var got *mountFuseOptions
-	mountFuse = func(opts *mountFuseOptions) error {
-		copied := *opts
-		got = &copied
-		return nil
-	}
-
-	err := MountCmd([]string{
-		"--foreground",
-		"--mode", "fuse",
-		"--server", "https://drive9.example",
-		"--api-key", "sk-test",
-		"--profile", "none",
-		"--append-log", "**/*-wal",
-		"--append-log", "**/shared/**",
-		t.TempDir(),
-	})
-	if err != nil {
-		t.Fatalf("MountCmd: %v", err)
-	}
-	if got == nil {
-		t.Fatal("mountFuse was not called")
-	}
-	want := []string{"**/from-env/**", "**/shared/**", "**/*-wal"}
-	if !reflect.DeepEqual(got.AppendLogPatterns, want) {
-		t.Fatalf("AppendLogPatterns = %v, want %v", got.AppendLogPatterns, want)
-	}
-}
-
-func TestMountCmdMaterializesAppendLogEnvironmentInSupervisedArgs(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
-	if runtime.GOOS == "windows" {
-		t.Skip("supervised mounts are disabled on Windows")
-	}
-	oldStartSupervised := startMountSupervisedBackground
-	oldMountFuse := mountFuse
-	t.Cleanup(func() {
-		startMountSupervisedBackground = oldStartSupervised
-		mountFuse = oldMountFuse
-	})
-
-	t.Setenv(EnvMountAppendLogPatterns, "**/wal/**\n--foreground")
-	var got mountSuperviseStartRequest
-	startMountSupervisedBackground = func(req mountSuperviseStartRequest) error {
-		got = req
-		return nil
-	}
-	mountFuse = func(*mountFuseOptions) error {
-		t.Fatal("mountFuse should not run in-process")
-		return nil
-	}
-
-	err := MountCmd([]string{
-		"--mode", "fuse",
-		"--server", "https://drive9.example",
-		"--api-key", "sk-test",
-		"--profile", "none",
-		t.TempDir(),
-	})
-	if err != nil {
-		t.Fatalf("MountCmd: %v", err)
-	}
-	wantPrefix := []string{"--append-log=**/wal/**", "--append-log=--foreground"}
-	if len(got.OriginalArgs) < len(wantPrefix) || !reflect.DeepEqual(got.OriginalArgs[:len(wantPrefix)], wantPrefix) {
-		t.Fatalf("OriginalArgs = %v, want append-log prefix %v", got.OriginalArgs, wantPrefix)
-	}
-	if workerArgs := workerArgsForSupervise(got.OriginalArgs); !containsString(workerArgs, "--append-log=--foreground") {
-		t.Fatalf("worker args = %v, want flag-like append-log pattern preserved", workerArgs)
-	}
-}
-
-func TestMountCmdRejectsAppendLogOutsideDrive9FUSE(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		args []string
-	}{
-		{
-			name: "object store",
-			args: []string{
-				"--foreground", "--mode", "fuse", "--append-log", "**/wal/**",
-				"s3://bucket/prefix/", t.TempDir(),
-			},
-		},
-		{
-			name: "webdav",
-			args: []string{
-				"--foreground", "--mode", "webdav", "--append-log", "**/wal/**",
-				"--server", "https://drive9.example", "--api-key", "sk-test", t.TempDir(),
-			},
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			err := MountCmd(test.args)
-			if err == nil || !strings.Contains(err.Error(), "--append-log is only supported with Drive9 FUSE mounts") {
-				t.Fatalf("MountCmd error = %v, want append-log mode rejection", err)
-			}
-		})
-	}
-}
-
 func TestMountCmdMaterializesPolicyEnvironmentInSupervisedArgs(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("supervised mounts are disabled on Windows")
 	}
@@ -2972,7 +2814,6 @@ func TestMountCmdMaterializesPolicyEnvironmentInSupervisedArgs(t *testing.T) {
 }
 
 func TestMountCmdPortableProfilePassesCodingAgentPolicyAndAllLocalPackPath(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -3016,7 +2857,6 @@ func TestMountCmdPortableProfilePassesCodingAgentPolicyAndAllLocalPackPath(t *te
 }
 
 func TestMountCmdCodingAgentProfileGeneratesDefaultLocalRoot(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -3631,7 +3471,6 @@ func TestLegacyInterruptibleMutationsFlagHelpDocumentsDataCommitScope(t *testing
 }
 
 func TestMountCmdPassesPublishedToolSeeds(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	server, id := mountLayerRefFixture(t)
 	old := mountFuse
 	t.Cleanup(func() { mountFuse = old })

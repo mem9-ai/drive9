@@ -70,8 +70,8 @@ func (wb *WriteBuffer) addMemory(n int64) error {
 }
 
 // forceAddMemory records n bytes and charges them even past the budget. It is
-// for a caller that cannot proceed without the whole image (a git publish or
-// appendlog snapshot that reconstructs the base to write it out): the bytes
+// for a caller that cannot proceed without the whole image (such as a git
+// publish that reconstructs the base to write it out): the bytes
 // are counted, but refusing them would make the file unpublishable. The
 // overrun still squeezes the caches and shows up in the budget snapshot.
 func (wb *WriteBuffer) forceAddMemory(n int64) {

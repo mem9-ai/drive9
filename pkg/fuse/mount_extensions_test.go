@@ -16,11 +16,14 @@ func TestParseExtensionOrder(t *testing.T) {
 	if !reflect.DeepEqual(got, defaultExtensionOrder) {
 		t.Fatalf("empty input = %v, want default", got)
 	}
-	if len(defaultExtensionOrder) != 11 || defaultExtensionOrder[0] != "core" {
+	if len(defaultExtensionOrder) != 10 || defaultExtensionOrder[0] != "core" {
 		t.Fatalf("default order = %v", defaultExtensionOrder)
 	}
 	if _, err := parseExtensionOrder([]string{"core", "layer"}); err == nil {
 		t.Fatal("removed legacy layer extension accepted")
+	}
+	if _, err := parseExtensionOrder([]string{"core", "appendlog"}); err == nil {
+		t.Fatal("removed appendlog extension accepted")
 	}
 
 	got, err = parseExtensionOrder([]string{"core", "writeback", "cache"})

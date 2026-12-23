@@ -4,15 +4,5 @@ package datastore
 type ContentLayout string
 
 const (
-	ContentLayoutSingle    ContentLayout = "single"
-	ContentLayoutAppendLog ContentLayout = "append_log"
+	ContentLayoutSingle ContentLayout = "single"
 )
-
-func NormalizeContentLayout(layout ContentLayout) ContentLayout {
-	switch layout {
-	case ContentLayoutAppendLog:
-		return ContentLayoutAppendLog
-	default:
-		return ContentLayoutSingle
-	}
-}

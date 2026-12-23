@@ -68,7 +68,6 @@ type mountFuseOptions struct {
 	LocalOnlyPatterns            []string
 	LocalGitignoreAwarePatterns  []string
 	RemoteOnlyPatterns           []string
-	AppendLogPatterns            []string
 	PackPaths                    []string
 	ExtentPaths                  []string
 	UploadConcurrency            int

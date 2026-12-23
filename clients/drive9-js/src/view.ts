@@ -228,7 +228,7 @@ function isPassThroughControlRoute(method: string, escapedPath: string, q: URLSe
 }
 
 function classifyFSPostViewQuery(q: URLSearchParams): RouteAction {
-  const selectors = ["append-log", "append", "copy", "rename", "mkdir", "chmod", "setmeta", "create", "symlink", "hardlink"];
+  const selectors = ["append", "copy", "rename", "mkdir", "chmod", "setmeta", "create", "symlink", "hardlink"];
   let count = 0;
   let selected = "";
   for (const k of selectors) {
@@ -240,7 +240,7 @@ function classifyFSPostViewQuery(q: URLSearchParams): RouteAction {
   if (count !== 1) {
     return count === 0 && !queryEmpty(q) ? "reject_unsupported" : "reject_invalid";
   }
-  if (selected === "append" || selected === "append-log") return "reject_unsupported";
+  if (selected === "append") return "reject_unsupported";
   if (selected === "create") return queryKeysSubsetOf(q, ["create", "layout"]) ? "rewrite_view" : "reject_invalid";
   if (selected === "mkdir") return queryKeysSubsetOf(q, ["mkdir", "mode"]) ? "rewrite_view" : "reject_invalid";
   return queryKeysSubsetOf(q, [selected]) ? "rewrite_view" : "reject_invalid";

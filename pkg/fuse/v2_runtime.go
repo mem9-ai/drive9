@@ -61,9 +61,6 @@ func shouldUseV2MainRuntime(
 	if cfg.EnableGitWorkspaces {
 		return nil, false
 	}
-	if len(cfg.AppendLogPatterns) > 0 {
-		return nil, false
-	}
 	if len(cfg.Extensions) > 0 {
 		return nil, false
 	}

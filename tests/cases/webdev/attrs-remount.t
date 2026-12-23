@@ -30,8 +30,18 @@ else
   echo "MTIME-SET-NOT-EFFECTIVE set=1577836800..1577836860 got=$m"
   check shell --accept pass,unconfirmed --req 'E-check1' -- sh -c 'exit 3'
 fi
-sample attrs-set
+# Compare persisted attributes across remounts. The writer's directory
+# listing can still carry the pre-chmod mode even after the local -x check.
 drain --mode require-ok --timeout 120s
+sample attrs-set --as remote
+
+check_exec_mode() {
+  mode=$(d9-stat mode attrs/exec.sh) || return 1
+  if [ "$mode" != 755 ] || [ ! -x attrs/exec.sh ]; then
+    echo "MODE-LOST got=$mode"
+    return 1
+  fi
+}
 
 # Leg 1: client restart with existing cache.
 halt client
@@ -39,7 +49,7 @@ remount --cache same
 cd "$MOUNT"
 
 rc=0
-[ -x attrs/exec.sh ] || { echo "MODE-LOST"; rc=1; }
+check_exec_mode || rc=1
 [ "$(readlink attrs/exec-link)" = "../attrs/exec.sh" ] || { echo "LINK-LOST"; rc=1; }
 m=$(d9-stat mtime attrs/timed.txt)
 if [ "$m" -ge 1577836800 ] && [ "$m" -le 1577836860 ]; then
@@ -62,7 +72,7 @@ cd "$MOUNT"
 sample fresh
 
 rc=0
-[ -x attrs/exec.sh ] || { echo "MODE-LOST"; rc=1; }
+check_exec_mode || rc=1
 [ "$(readlink attrs/exec-link)" = "../attrs/exec.sh" ] || { echo "LINK-LOST"; rc=1; }
 m=$(d9-stat mtime attrs/timed.txt)
 if [ "$m" -ge 1577836800 ] && [ "$m" -le 1577836860 ]; then
