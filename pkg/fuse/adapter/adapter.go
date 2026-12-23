@@ -1,4 +1,4 @@
-package fuseadapter
+package adapter
 
 import (
 	"context"
@@ -212,7 +212,7 @@ func (a *Adapter) Stop(ctx context.Context) error {
 
 	stopErr := a.fs.Stop(ctx)
 	if drainErr != nil {
-		a.cfg.Logger.Warn("fuseadapter drain failed during stop", zap.Error(drainErr))
+		a.cfg.Logger.Warn("fuse adapter drain failed during stop", zap.Error(drainErr))
 		return drainErr
 	}
 	return stopErr

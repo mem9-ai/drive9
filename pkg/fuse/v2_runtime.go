@@ -17,14 +17,14 @@ import (
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	legacywb "github.com/mem9-ai/drive9/pkg/extensions/writeback"
+	"github.com/mem9-ai/drive9/pkg/fuse/adapter"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/perf"
 	"github.com/mem9-ai/drive9/pkg/inofs"
-	inofscache "github.com/mem9-ai/drive9/pkg/inofs/cache"
-	"github.com/mem9-ai/drive9/pkg/inofs/fuseadapter"
-	inofsposix "github.com/mem9-ai/drive9/pkg/inofs/posix"
-	inofsremote "github.com/mem9-ai/drive9/pkg/inofs/remote"
-	inofswb "github.com/mem9-ai/drive9/pkg/inofs/writeback"
+	inofscache "github.com/mem9-ai/drive9/pkg/inofs/extensions/cache"
+	inofsposix "github.com/mem9-ai/drive9/pkg/inofs/extensions/posix"
+	inofsremote "github.com/mem9-ai/drive9/pkg/inofs/extensions/remote"
+	inofswb "github.com/mem9-ai/drive9/pkg/inofs/extensions/writeback"
 	"github.com/mem9-ai/drive9/pkg/logger"
 	"github.com/mem9-ai/drive9/pkg/mountcontrol"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
@@ -282,7 +282,7 @@ func buildV2MainRuntime(
 		kernelLookups: make(map[uint64]int64),
 		kernelEntries: make(map[uint64]map[viewCacheEntry]struct{}),
 	}
-	v2.Adapter = fuseadapter.New(posixFS, fuseadapter.Config{
+	v2.Adapter = adapter.New(posixFS, adapter.Config{
 		FSName:        "drive9",
 		ReadOnly:      cfg.ReadOnly,
 		Exclusive:     cfg.Exclusive,
@@ -308,10 +308,10 @@ func buildV2MainRuntime(
 
 /* v2RuntimeFS Lifecycle, Drain, and View-Switch Bridge */
 
-// v2RuntimeFS wraps *fuseadapter.Adapter to satisfy runtimeFS for mount
+// v2RuntimeFS wraps *adapter.Adapter to satisfy runtimeFS for mount
 // lifecycle, control-socket drain, perf telemetry, and live view switching.
 type v2RuntimeFS struct {
-	*fuseadapter.Adapter
+	*adapter.Adapter
 
 	remote  *inofsremote.FS
 	wb      *inofswb.WritebackFS

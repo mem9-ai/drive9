@@ -1,4 +1,4 @@
-package fuseadapter
+package adapter
 
 import (
 	"bytes"
@@ -14,9 +14,9 @@ import (
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/perf"
 	"github.com/mem9-ai/drive9/pkg/inofs"
-	"github.com/mem9-ai/drive9/pkg/inofs/cache"
-	"github.com/mem9-ai/drive9/pkg/inofs/posix"
-	"github.com/mem9-ai/drive9/pkg/inofs/writeback"
+	"github.com/mem9-ai/drive9/pkg/inofs/extensions/cache"
+	"github.com/mem9-ai/drive9/pkg/inofs/extensions/posix"
+	"github.com/mem9-ai/drive9/pkg/inofs/extensions/writeback"
 )
 
 type notifyCall struct {

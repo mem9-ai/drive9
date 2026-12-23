@@ -1,4 +1,4 @@
-package fuseadapter
+package adapter
 
 import (
 	"context"

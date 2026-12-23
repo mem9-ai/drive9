@@ -1,7 +1,7 @@
-// Package fuseadapter provides an ultra-thin go-fuse RawFileSystem facade over
+// Package adapter provides an ultra-thin go-fuse RawFileSystem facade over
 // an inofs.Filesystem with asynchronous kernel cache invalidation, perf
 // counter hooks, and clean lifecycle management.
-package fuseadapter
+package adapter
 
 import (
 	"os"
