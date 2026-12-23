@@ -4,6 +4,7 @@
 package inofs
 
 import (
+	"context"
 	"syscall"
 	"time"
 )
@@ -40,7 +41,58 @@ const (
 
 	// FallocPunchHole deallocates/zeroes a range (requires FallocKeepSize).
 	FallocPunchHole uint32 = 0x02
+
+	// FallocZeroRange zeroes a range and extends file size unless FallocKeepSize is set.
+	FallocZeroRange uint32 = 0x10
+
+	// AccessR, AccessW, and AccessX match POSIX R_OK, W_OK, and X_OK access masks.
+	AccessR uint32 = 4
+	AccessW uint32 = 2
+	AccessX uint32 = 1
 )
+
+/* Caller Identity Context */
+
+// Caller carries the numeric POSIX caller identity from a FUSE request header.
+type Caller struct {
+	UID   uint32
+	GID   uint32
+	PID   uint32
+	Valid bool
+}
+
+type callerCtxKey struct{}
+
+// WithCaller attaches caller UID and GID to ctx.
+func WithCaller(ctx context.Context, uid, gid uint32) context.Context {
+	return context.WithValue(ctx, callerCtxKey{}, Caller{
+		UID:   uid,
+		GID:   gid,
+		Valid: true,
+	})
+}
+
+// WithCallerPID attaches caller UID, GID, and PID to ctx.
+func WithCallerPID(ctx context.Context, uid, gid, pid uint32) context.Context {
+	return context.WithValue(ctx, callerCtxKey{}, Caller{
+		UID:   uid,
+		GID:   gid,
+		PID:   pid,
+		Valid: true,
+	})
+}
+
+// CallerFrom extracts the POSIX caller identity from ctx, if present.
+func CallerFrom(ctx context.Context) (Caller, bool) {
+	if ctx == nil {
+		return Caller{}, false
+	}
+	c, ok := ctx.Value(callerCtxKey{}).(Caller)
+	if !ok || !c.Valid {
+		return Caller{}, false
+	}
+	return c, true
+}
 
 /* Node Kinds and Lock Types */
 
@@ -118,6 +170,7 @@ type Attr struct {
 	Nlink         uint32
 	UID           uint32
 	GID           uint32
+	HasOwner      bool
 	Rdev          uint32
 	Atime         time.Time
 	Mtime         time.Time
@@ -160,6 +213,7 @@ type SetAttrRequest struct {
 	Ctime            *time.Time
 	ExpectedRevision int64
 	KillSUIDGID      bool
+	ByFH             bool
 }
 
 // StatFS holds filesystem capacity statistics for statfs/statvfs.

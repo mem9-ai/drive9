@@ -372,9 +372,11 @@ func (t *OrphanTable) SetAttr(ino uint64, req inofs.SetAttrRequest) (inofs.Attr,
 	}
 	if req.UID != nil {
 		e.attr.UID = *req.UID
+		e.attr.HasOwner = true
 	}
 	if req.GID != nil {
 		e.attr.GID = *req.GID
+		e.attr.HasOwner = true
 	}
 	if req.Atime != nil {
 		e.attr.Atime = *req.Atime
@@ -398,8 +400,11 @@ func (t *OrphanTable) Fallocate(ino uint64, off, length int64, mode uint32) (boo
 	if off < 0 || length < 0 {
 		return true, inofs.ErrInvalid
 	}
-	if mode&^(inofs.FallocKeepSize|inofs.FallocPunchHole) != 0 {
-		return true, inofs.ErrNoSys
+	if mode&^(inofs.FallocKeepSize|inofs.FallocPunchHole|inofs.FallocZeroRange) != 0 {
+		return true, inofs.ErrNotSup
+	}
+	if mode&inofs.FallocPunchHole != 0 && mode&inofs.FallocZeroRange != 0 {
+		return true, inofs.ErrNotSup
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -413,17 +418,8 @@ func (t *OrphanTable) Fallocate(ino uint64, off, length int64, mode uint32) (boo
 		}
 		end := min(off+length, e.attr.Size)
 		if off < end {
-			if e.file != nil {
-				zeros := make([]byte, 64*1024)
-				for pos := off; pos < end; {
-					step := min(end-pos, int64(len(zeros)))
-					if _, err := e.file.WriteAt(zeros[:step], pos); err != nil {
-						return true, err
-					}
-					pos += step
-				}
-			} else {
-				clear(e.mem[off:min(end, int64(len(e.mem)))])
+			if err := e.zeroRangeLocked(off, end); err != nil {
+				return true, err
 			}
 			e.attr.Mtime = now
 			e.attr.Ctime = now
@@ -432,6 +428,41 @@ func (t *OrphanTable) Fallocate(ino uint64, off, length int64, mode uint32) (boo
 		return true, nil
 	}
 	end := off + length
+	if mode&inofs.FallocZeroRange != 0 {
+		mutated := false
+		zeroEnd := min(end, e.attr.Size)
+		if off < zeroEnd {
+			if err := e.zeroRangeLocked(off, zeroEnd); err != nil {
+				return true, err
+			}
+			mutated = true
+		}
+		if mode&inofs.FallocKeepSize == 0 && end > e.attr.Size {
+			if e.file == nil && end > t.spillThreshold {
+				if err := e.spillLocked(t); err != nil {
+					return true, err
+				}
+			}
+			if e.file != nil {
+				if err := e.file.Truncate(end); err != nil {
+					return true, err
+				}
+			} else {
+				grown := make([]byte, end)
+				copy(grown, e.mem)
+				e.mem = grown
+			}
+			e.attr.Size = end
+			e.attr.Blocks = inofs.CalcBlocks(end)
+			mutated = true
+		}
+		if mutated {
+			e.attr.Mtime = now
+			e.attr.Ctime = now
+			e.attr.Revision++
+		}
+		return true, nil
+	}
 	if mode&inofs.FallocKeepSize == 0 && end > e.attr.Size {
 		if e.file == nil && end > t.spillThreshold {
 			if err := e.spillLocked(t); err != nil {
@@ -454,4 +485,22 @@ func (t *OrphanTable) Fallocate(ino uint64, off, length int64, mode uint32) (boo
 		e.attr.Revision++
 	}
 	return true, nil
+}
+
+func (e *orphanEntry) zeroRangeLocked(off, end int64) error {
+	if e.file != nil {
+		zeros := make([]byte, 64*1024)
+		for pos := off; pos < end; {
+			step := min(end-pos, int64(len(zeros)))
+			if _, err := e.file.WriteAt(zeros[:step], pos); err != nil {
+				return err
+			}
+			pos += step
+		}
+		return nil
+	}
+	if off < int64(len(e.mem)) {
+		clear(e.mem[off:min(end, int64(len(e.mem)))])
+	}
+	return nil
 }

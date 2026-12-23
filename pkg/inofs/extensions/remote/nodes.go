@@ -23,8 +23,9 @@ type nodeEntry struct {
 	kind          inofs.NodeKind
 	size          int64
 	revision      int64
-	mode          uint32
-	nlink         uint32
+	mode             uint32
+	explicitZeroMode bool
+	nlink            uint32
 	storageType   string
 	contentLayout string
 	mtimeMs       int64
@@ -40,9 +41,10 @@ type nodeMeta struct {
 	parentIno     uint64
 	kind          inofs.NodeKind
 	size          int64
-	revision      int64
-	mode          uint32
-	storageType   string
+	revision         int64
+	mode             uint32
+	explicitZeroMode bool
+	storageType      string
 	contentLayout string
 }
 
@@ -112,25 +114,25 @@ func (t *nodeTable) pinRoot(nodeID string, attr client.V2MetaAttr) inofs.Attr {
 		parentIno: inofs.RootIno,
 		pinned:    true,
 	}
-	entry.applyV2Attr(attr)
+	entry.applyV2Attr(attr, false)
 	t.byIno[inofs.RootIno] = entry
 	t.byNodeID[nodeID] = inofs.RootIno
 	return t.toInofsAttr(entry)
 }
 
 func (t *nodeTable) intern(attr client.V2MetaAttr, parentHint uint64) inofs.Attr {
-	out, _ := t.internWithPrevRev(attr, parentHint)
+	out, _ := t.internWithPrevRevMode(attr, parentHint, false)
 	return out
 }
 
-func (t *nodeTable) internWithPrevRev(attr client.V2MetaAttr, parentHint uint64) (inofs.Attr, int64) {
+func (t *nodeTable) internWithPrevRevMode(attr client.V2MetaAttr, parentHint uint64, expectZeroMode bool) (inofs.Attr, int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if existingIno, ok := t.byNodeID[attr.NodeID]; ok {
 		entry := t.byIno[existingIno]
 		prevRev := entry.revision
-		entry.applyV2Attr(attr)
+		entry.applyV2Attr(attr, expectZeroMode)
 		if !entry.pinned && parentHint != 0 {
 			entry.parentIno = parentHint
 		}
@@ -146,7 +148,7 @@ func (t *nodeTable) internWithPrevRev(attr client.V2MetaAttr, parentHint uint64)
 		nodeID:    attr.NodeID,
 		parentIno: parentHint,
 	}
-	entry.applyV2Attr(attr)
+	entry.applyV2Attr(attr, expectZeroMode)
 	entry.lruElem = t.lru.PushFront(entry)
 	t.byIno[ino] = entry
 	t.byNodeID[attr.NodeID] = ino
@@ -228,9 +230,10 @@ func (t *nodeTable) metaOf(ino uint64) (nodeMeta, bool) {
 		parentIno:     entry.parentIno,
 		kind:          entry.kind,
 		size:          entry.size,
-		revision:      entry.revision,
-		mode:          entry.mode,
-		storageType:   entry.storageType,
+		revision:         entry.revision,
+		mode:             entry.mode,
+		explicitZeroMode: entry.explicitZeroMode,
+		storageType:      entry.storageType,
 		contentLayout: entry.contentLayout,
 	}, true
 }
@@ -344,11 +347,19 @@ func (t *nodeTable) count() int {
 	return len(t.byIno)
 }
 
-func (e *nodeEntry) applyV2Attr(a client.V2MetaAttr) {
+func (e *nodeEntry) applyV2Attr(a client.V2MetaAttr, expectZeroMode bool) {
 	e.kind = v2KindToInofs(a.Kind)
 	e.size = a.Size
 	e.revision = a.Revision
-	e.mode = normalizeMode(e.kind, a.Mode)
+	if perm := a.Mode & 0o7777; perm != 0 {
+		e.mode = perm
+		e.explicitZeroMode = false
+	} else if expectZeroMode || e.explicitZeroMode {
+		e.mode = 0
+		e.explicitZeroMode = true
+	} else {
+		e.mode = normalizeMode(e.kind, a.Mode)
+	}
 	e.nlink = normalizeNlink(e.kind, a.Nlink)
 	if a.StorageType != "" {
 		e.storageType = a.StorageType

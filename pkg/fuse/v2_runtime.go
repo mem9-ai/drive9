@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -389,14 +390,16 @@ func buildV2MainRuntime(
 	}
 
 	// Layer 4: Single-mount POSIX semantics (deleted-open orphans, locks, xattrs, specials).
+	defaultPermissions := cfg.AllowOther && runtime.GOOS == "linux"
 	spillDir := ""
 	if cacheBase != "" {
 		spillDir = cacheScopedDir(cacheBase, mountHash, "v2-orphans")
 	}
 	posixFS := inofsposix.New(dataLayer, inofsposix.Config{
-		SpillDir:   spillDir,
-		DefaultUID: &uid,
-		DefaultGID: &gid,
+		SpillDir:           spillDir,
+		DefaultUID:         &uid,
+		DefaultGID:         &gid,
+		DefaultPermissions: defaultPermissions,
 	})
 
 	// Layer 5: Inode-native git workspaces (omitted when disabled or on LayerFS).
@@ -476,19 +479,20 @@ func buildV2MainRuntime(
 		kernelEntries: make(map[uint64]map[viewCacheEntry]struct{}),
 	}
 	v2.Adapter = adapter.New(topFS, adapter.Config{
-		FSName:        "drive9",
-		ReadOnly:      cfg.ReadOnly,
-		Exclusive:     cfg.Exclusive,
-		AttrTTL:       attrTTL,
-		EntryTTL:      entryTTL,
-		NegEntryTTL:   negEntryTTL,
-		DefaultUID:    &uid,
-		DefaultGID:    &gid,
-		Events:        eventSource,
-		Perf:          sharedCounters,
-		Logger:        logger.L(),
-		OnEntryLookup: v2.onEntryLookup,
-		OnForget:      v2.onForget,
+		FSName:             "drive9",
+		ReadOnly:           cfg.ReadOnly,
+		Exclusive:          cfg.Exclusive,
+		DefaultPermissions: defaultPermissions,
+		AttrTTL:            attrTTL,
+		EntryTTL:           entryTTL,
+		NegEntryTTL:        negEntryTTL,
+		DefaultUID:         &uid,
+		DefaultGID:         &gid,
+		Events:             eventSource,
+		Perf:               sharedCounters,
+		Logger:             logger.L(),
+		OnEntryLookup:      v2.onEntryLookup,
+		OnForget:           v2.onForget,
 	})
 
 	return &mountRuntime{

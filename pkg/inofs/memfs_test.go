@@ -269,3 +269,90 @@ func TestMemFSPosixSemantics(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+type plainFallocateWrapper struct {
+	*MemFS
+}
+
+// plainNoFallocateFS exposes only core Filesystem (hiding MemFS.Fallocate) so
+// ForwardFallocate exercises its generic fallback path.
+type plainNoFallocateFS struct {
+	BaseFS
+}
+
+func TestFallocateZeroRangeAndErrNotSup(t *testing.T) {
+	ctx := context.Background()
+	if got := ToErrno(ErrNotSup); got != syscall.EOPNOTSUPP {
+		t.Fatalf("ToErrno(ErrNotSup) = %v, want EOPNOTSUPP", got)
+	}
+
+	callerCtx := WithCallerPID(ctx, 1234, 5678, 999)
+	c, ok := CallerFrom(callerCtx)
+	if !ok || !c.Valid || c.UID != 1234 || c.GID != 5678 || c.PID != 999 {
+		t.Fatalf("CallerFrom = (%+v, %v), want UID=1234 GID=5678 PID=999", c, ok)
+	}
+	if _, ok := CallerFrom(context.Background()); ok {
+		t.Fatal("expected CallerFrom on background context to return false")
+	}
+
+	for _, tc := range []struct {
+		name string
+		wrap func(*MemFS) Filesystem
+	}{
+		{name: "MemFS", wrap: func(m *MemFS) Filesystem { return m }},
+		{name: "ForwardFallocateFallback", wrap: func(m *MemFS) Filesystem { return &plainNoFallocateFS{BaseFS: BaseFS{Inner: m}} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := NewMemFS()
+			fs := tc.wrap(mem)
+			attr, f, err := fs.Create(ctx, RootIno, "z.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			if _, err := f.WriteAt(ctx, 0, []byte("0123456789")); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			_ = f.Release(ctx)
+
+			// FallocZeroRange | FallocKeepSize zeroes [2, 6) without extending past EOF.
+			if err := ForwardFallocate(ctx, fs, attr.Ino, 2, 12, FallocZeroRange|FallocKeepSize); err != nil {
+				t.Fatalf("zero_range keep_size: %v", err)
+			}
+			st, err := fs.GetAttr(ctx, attr.Ino)
+			if err != nil || st.Size != 10 {
+				t.Fatalf("size after zero_range|keep_size = %d (err=%v), want 10", st.Size, err)
+			}
+			buf := make([]byte, 16)
+			n, err := fs.ReadAt(ctx, attr.Ino, 0, buf)
+			if err != nil || n != 10 || !bytes.Equal(buf[:n], []byte{'0', '1', 0, 0, 0, 0, 0, 0, 0, 0}) {
+				t.Fatalf("after zero_range|keep_size: %v (err=%v)", buf[:n], err)
+			}
+
+			// Restore content, then FallocZeroRange without KeepSize zeroes [1, 4) and grows to 14.
+			if _, err := fs.WriteAt(ctx, attr.Ino, 0, []byte("abcdefghij")); err != nil {
+				t.Fatalf("rewrite: %v", err)
+			}
+			if err := ForwardFallocate(ctx, fs, attr.Ino, 1, 13, FallocZeroRange); err != nil {
+				t.Fatalf("zero_range grow: %v", err)
+			}
+			st, err = fs.GetAttr(ctx, attr.Ino)
+			if err != nil || st.Size != 14 {
+				t.Fatalf("size after zero_range grow = %d (err=%v), want 14", st.Size, err)
+			}
+			n, err = fs.ReadAt(ctx, attr.Ino, 0, buf)
+			want := append([]byte{'a'}, make([]byte, 13)...)
+			if err != nil || n != 14 || !bytes.Equal(buf[:n], want) {
+				t.Fatalf("after zero_range grow: %v (err=%v)", buf[:n], err)
+			}
+
+			// Unsupported fallocate modes must return ErrNotSup (EOPNOTSUPP), NEVER ErrNoSys (ENOSYS).
+			for _, badMode := range []uint32{0x08, 0x20, 0x40, 0x80, FallocPunchHole | FallocZeroRange} {
+				err := ForwardFallocate(ctx, fs, attr.Ino, 0, 4, badMode)
+				if !errors.Is(err, ErrNotSup) || errors.Is(err, ErrNoSys) {
+					t.Fatalf("mode %#x: err = %v, want ErrNotSup (never ErrNoSys)", badMode, err)
+				}
+			}
+		})
+	}
+	_ = plainFallocateWrapper{}
+}

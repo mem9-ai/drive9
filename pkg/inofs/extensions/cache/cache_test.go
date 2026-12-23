@@ -885,3 +885,56 @@ func TestCacheMaxFileSizeAndScanResistance(t *testing.T) {
 		}
 	}
 }
+
+func TestCacheUnlinkAndRenameInvalidateAttrAfterEntryTTLExpiry(t *testing.T) {
+	ctx := context.Background()
+	backend := newCountingFS()
+	cfs := New(backend, Config{
+		AttrTTL:         5 * time.Second,
+		EntryTTL:        20 * time.Millisecond,
+		NegativeTTL:     20 * time.Millisecond,
+		ReadaheadBlocks: -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	// Create dst + dstlnk (nlink=2), let EntryTTL expire while AttrTTL stays fresh.
+	dst, f, err := cfs.Create(ctx, inofs.RootIno, "dst", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create dst: %v", err)
+	}
+	_ = f.Release(ctx)
+	if _, err := cfs.Link(ctx, dst.Ino, inofs.RootIno, "dstlnk"); err != nil {
+		t.Fatalf("link dstlnk: %v", err)
+	}
+	src, fs, err := cfs.Create(ctx, inofs.RootIno, "src", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create src: %v", err)
+	}
+	_ = fs.Release(ctx)
+	_ = src
+
+	// Wait past EntryTTL while AttrTTL (5s) is still fresh!
+	time.Sleep(35 * time.Millisecond)
+
+	// Rename src over dst must still invalidate dst's cached Attr (nlink 2 -> 1).
+	if err := cfs.Rename(ctx, inofs.RootIno, "src", inofs.RootIno, "dst", 0); err != nil {
+		t.Fatalf("rename src->dst: %v", err)
+	}
+	got, err := cfs.GetAttr(ctx, dst.Ino)
+	if err != nil || got.Nlink != 1 {
+		t.Fatalf("after rename over hardlink past EntryTTL: nlink=%d err=%v, want 1", got.Nlink, err)
+	}
+
+	// Same check for Unlink after EntryTTL expiry.
+	if _, err := cfs.Link(ctx, dst.Ino, inofs.RootIno, "dstlnk2"); err != nil {
+		t.Fatalf("link dstlnk2: %v", err)
+	}
+	time.Sleep(35 * time.Millisecond)
+	if err := cfs.Unlink(ctx, inofs.RootIno, "dstlnk2"); err != nil {
+		t.Fatalf("unlink dstlnk2: %v", err)
+	}
+	got2, err := cfs.GetAttr(ctx, dst.Ino)
+	if err != nil || got2.Nlink != 1 {
+		t.Fatalf("after unlink hardlink past EntryTTL: nlink=%d err=%v, want 1", got2.Nlink, err)
+	}
+}

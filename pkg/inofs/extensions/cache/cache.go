@@ -562,8 +562,7 @@ func (c *CacheFS) Link(ctx context.Context, ino, newParent uint64, newName strin
 }
 
 func (c *CacheFS) Unlink(ctx context.Context, parent uint64, name string) error {
-	now := time.Now()
-	childIno, _, hasChild := c.meta.peekChild(parent, name, now)
+	childIno, hasChild := c.meta.peekChildForInvalidation(parent, name)
 	c.cacheGen.Add(1)
 	err := c.Inner.Unlink(ctx, parent, name)
 	if err != nil {
@@ -586,8 +585,7 @@ func (c *CacheFS) Unlink(ctx context.Context, parent uint64, name string) error 
 }
 
 func (c *CacheFS) Rmdir(ctx context.Context, parent uint64, name string) error {
-	now := time.Now()
-	childIno, _, hasChild := c.meta.peekChild(parent, name, now)
+	childIno, hasChild := c.meta.peekChildForInvalidation(parent, name)
 	c.cacheGen.Add(1)
 	err := c.Inner.Rmdir(ctx, parent, name)
 	if err != nil {
@@ -609,9 +607,8 @@ func (c *CacheFS) Rmdir(ctx context.Context, parent uint64, name string) error {
 }
 
 func (c *CacheFS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
-	now := time.Now()
-	srcIno, _, hasSrc := c.meta.peekChild(oldParent, oldName, now)
-	dstIno, _, hasDst := c.meta.peekChild(newParent, newName, now)
+	srcIno, hasSrc := c.meta.peekChildForInvalidation(oldParent, oldName)
+	dstIno, hasDst := c.meta.peekChildForInvalidation(newParent, newName)
 
 	c.cacheGen.Add(1)
 	err := c.Inner.Rename(ctx, oldParent, oldName, newParent, newName, flags)

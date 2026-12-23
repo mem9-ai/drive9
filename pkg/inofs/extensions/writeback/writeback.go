@@ -14,6 +14,7 @@ import (
 
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 	"github.com/mem9-ai/drive9/pkg/inofs"
+	"github.com/mem9-ai/drive9/pkg/pathutil"
 )
 
 /* Bounded Per-Inode Flush Lock */
@@ -285,7 +286,7 @@ func New(inner inofs.Filesystem, cfg Config) (*WritebackFS, error) {
 		bgCancel:        bgCancel,
 		bgWake:          make(chan struct{}, 1),
 		streamCh:        make(chan struct{}, 1),
-		bgBatchSem:      make(chan struct{}, 1),
+		bgBatchSem:      make(chan struct{}, min(4, max(1, cfg.UploadConcurrency))),
 		bgUploadSem:     make(chan struct{}, cfg.UploadConcurrency),
 		bgStreamSem:     make(chan struct{}, cfg.streamConcurrency()),
 	}, nil
@@ -1056,17 +1057,35 @@ func (w *WritebackFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry
 	return out, nil
 }
 
+func canDeferCreateName(name string) bool {
+	canon, err := pathutil.Canonicalize("/" + name)
+	return err == nil && canon == "/"+name
+}
+
 func (w *WritebackFS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
 	// Enforce NameTooLong / invalid names BEFORE creating any local state.
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, nil, err
 	}
 
-	if !w.cfg.deferCreates() {
-		attr, innerFile, err := w.Inner.Create(ctx, parent, name, mode, flags)
+	if !w.cfg.canDeferCreate(flags) || !canDeferCreateName(name) {
+		w.mu.Lock()
+		resParent := w.resolveInoLocked(parent)
+		existingTemp, hasPending := w.pendingDentries[dentryKey{parent: resParent, name: name}]
+		w.mu.Unlock()
+		if hasPending {
+			if int(flags)&os.O_EXCL != 0 {
+				return inofs.Attr{}, nil, inofs.ErrExist
+			}
+			if err := w.materializeTempIno(ctx, existingTemp, w.cfg.commitWaitTimeout()); err != nil {
+				return inofs.Attr{}, nil, err
+			}
+		}
+		attr, innerFile, err := w.Inner.Create(ctx, resParent, name, mode, flags)
 		if err != nil {
 			return inofs.Attr{}, nil, err
 		}
+		attr = w.overlayAttr(attr)
 		w.incOpen(attr.Ino)
 		return attr, &wbFile{fs: w, ino: attr.Ino, inner: innerFile, writable: inofs.IsWriteFlags(flags | uint32(os.O_RDWR))}, nil
 	}
@@ -1269,17 +1288,36 @@ func (w *WritebackFS) Unlink(ctx context.Context, parent uint64, name string) er
 	}
 }
 
+func (w *WritebackFS) hasPendingChildInDirLocked(dirIno uint64) bool {
+	for _, tn := range w.tempNodes {
+		if w.resolveInoLocked(tn.parentIno) == dirIno {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *WritebackFS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	if err := inofs.ValidateName(name); err != nil {
 		return err
 	}
-	// Ensure no unflushed temp creates remain inside the target directory.
-	if err := w.flushAllTempCreates(ctx); err != nil {
-		return err
-	}
 	w.mu.Lock()
 	resParent := w.resolveInoLocked(parent)
+	hasTemp := len(w.tempNodes) > 0
 	w.mu.Unlock()
+
+	// Only check whether the target directory itself contains pending deferred
+	// creates — never flush unrelated directories' pending creates on Rmdir.
+	if hasTemp {
+		if targetAttr, err := w.Inner.Lookup(ctx, resParent, name); err == nil && targetAttr.Kind == inofs.KindDir {
+			w.mu.Lock()
+			nonEmpty := w.hasPendingChildInDirLocked(targetAttr.Ino)
+			w.mu.Unlock()
+			if nonEmpty {
+				return inofs.ErrNotEmpty
+			}
+		}
+	}
 	return w.Inner.Rmdir(ctx, resParent, name)
 }
 
@@ -1310,6 +1348,12 @@ func (w *WritebackFS) Rename(ctx context.Context, oldParent uint64, oldName stri
 	if err := inofs.ValidateName(newName); err != nil {
 		return err
 	}
+	if flags&^(inofs.RenameNoReplace|inofs.RenameExchange) != 0 {
+		return inofs.ErrInvalid
+	}
+	if flags&inofs.RenameNoReplace != 0 && flags&inofs.RenameExchange != 0 {
+		return inofs.ErrInvalid
+	}
 	w.mu.Lock()
 	resOld := w.resolveInoLocked(oldParent)
 	resNew := w.resolveInoLocked(newParent)
@@ -1325,6 +1369,24 @@ func (w *WritebackFS) Rename(ctx context.Context, oldParent uint64, oldName stri
 	if hasDstTemp {
 		if err := w.materializeTempIno(ctx, dstTemp, w.cfg.commitWaitTimeout()); err != nil {
 			return err
+		}
+	}
+	if flags&inofs.RenameNoReplace == 0 {
+		w.mu.Lock()
+		hasTemp := len(w.tempNodes) > 0
+		w.mu.Unlock()
+		if hasTemp {
+			if dstAttr, err := w.Inner.Lookup(ctx, resNew, newName); err == nil && dstAttr.Kind == inofs.KindDir {
+				w.mu.Lock()
+				nonEmpty := w.hasPendingChildInDirLocked(dstAttr.Ino)
+				w.mu.Unlock()
+				if nonEmpty {
+					if srcAttr, serr := w.Inner.Lookup(ctx, resOld, oldName); serr == nil && srcAttr.Kind != inofs.KindDir {
+						return inofs.ErrIsDir
+					}
+					return inofs.ErrNotEmpty
+				}
+			}
 		}
 	}
 	return w.Inner.Rename(ctx, resOld, oldName, resNew, newName, flags)
@@ -1658,8 +1720,11 @@ func (w *WritebackFS) Fallocate(ctx context.Context, ino uint64, off, length int
 	if off < 0 || length < 0 {
 		return inofs.ErrInvalid
 	}
-	if mode&^(inofs.FallocKeepSize|inofs.FallocPunchHole) != 0 {
-		return inofs.ErrNoSys
+	if mode&^(inofs.FallocKeepSize|inofs.FallocPunchHole|inofs.FallocZeroRange) != 0 {
+		return inofs.ErrNotSup
+	}
+	if mode&inofs.FallocPunchHole != 0 && mode&inofs.FallocZeroRange != 0 {
+		return inofs.ErrNotSup
 	}
 	if w.cfg.Policy == PolicyWriteSync {
 		return inofs.ForwardFallocate(ctx, w.Inner, ino, off, length, mode)
@@ -1674,13 +1739,23 @@ func (w *WritebackFS) Fallocate(ctx context.Context, ino uint64, off, length int
 		}
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
-		if _, isTemp := w.tempNodes[resolved]; isTemp {
+		if _, isTemp := w.tempNodes[resolved]; isTemp && w.inFlightCreates[resolved] == nil &&
+			(w.inodes[resolved] == nil || w.inodes[resolved].inFlight.IsEmpty()) {
 			buf := w.getOrCreateBufLocked(resolved)
+			prevSize := buf.effectiveDirtySize()
 			buf.intervals.PunchRange(off, off+length)
+			if prevSize > 0 {
+				buf.hasLogicalSize = true
+				buf.logicalSize = prevSize
+				buf.hasPendingSize = true
+				buf.pendingSize = prevSize
+			}
 			buf.dirtyGen++
 			buf.intervalGen++
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
+			buf.lastModTime = now
+			buf.hasLastModTime = true
 			buf.streamReady = w.hasStreamableChunkLocked(buf)
 			w.syncBufAccountingLocked(buf)
 			w.mu.Unlock()
@@ -1697,10 +1772,49 @@ func (w *WritebackFS) Fallocate(ctx context.Context, ino uint64, off, length int
 	}
 
 	end := off + length
+	if mode&inofs.FallocZeroRange != 0 {
+		w.mu.Lock()
+		resolved := w.resolveInoLocked(ino)
+		if _, isTemp := w.tempNodes[resolved]; isTemp && w.inFlightCreates[resolved] == nil &&
+			(w.inodes[resolved] == nil || w.inodes[resolved].inFlight.IsEmpty()) {
+			buf := w.getOrCreateBufLocked(resolved)
+			targetSize := buf.effectiveDirtySize()
+			buf.intervals.PunchRange(off, end)
+			if mode&inofs.FallocKeepSize == 0 && end > targetSize {
+				targetSize = end
+			}
+			if targetSize > 0 {
+				buf.hasLogicalSize = true
+				buf.logicalSize = targetSize
+				buf.hasPendingSize = true
+				buf.pendingSize = targetSize
+			}
+			buf.dirtyGen++
+			buf.intervalGen++
+			buf.lastDirtyAt = now
+			buf.lastWriteAt = now
+			buf.lastModTime = now
+			buf.hasLastModTime = true
+			buf.streamReady = w.hasStreamableChunkLocked(buf)
+			w.syncBufAccountingLocked(buf)
+			w.mu.Unlock()
+			return nil
+		}
+		w.mu.Unlock()
+		if err := w.flushInodeWithTimeout(ctx, ino, w.cfg.commitWaitTimeout()); err != nil {
+			return err
+		}
+		w.mu.Lock()
+		resolved = w.resolveInoLocked(ino)
+		w.mu.Unlock()
+		return inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
+	}
+
 	if mode&inofs.FallocKeepSize == 0 {
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
-		if _, isTemp := w.tempNodes[resolved]; isTemp {
+		if _, isTemp := w.tempNodes[resolved]; isTemp && w.inFlightCreates[resolved] == nil &&
+			(w.inodes[resolved] == nil || w.inodes[resolved].inFlight.IsEmpty()) {
 			buf := w.getOrCreateBufLocked(resolved)
 			if end > buf.effectiveDirtySize() {
 				buf.hasLogicalSize = true
@@ -1710,6 +1824,8 @@ func (w *WritebackFS) Fallocate(ctx context.Context, ino uint64, off, length int
 				buf.dirtyGen++
 				buf.lastDirtyAt = now
 				buf.lastWriteAt = now
+				buf.lastModTime = now
+				buf.hasLastModTime = true
 			}
 			w.mu.Unlock()
 			return nil

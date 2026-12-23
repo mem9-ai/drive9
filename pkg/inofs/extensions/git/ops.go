@@ -1056,7 +1056,7 @@ func (g *GitFS) Rename(ctx context.Context, oldParent uint64, oldName string, ne
 		return inofs.ErrBusy
 	}
 	if flags&(inofs.RenameExchange|inofs.RenameWhiteout) != 0 {
-		return inofs.ErrNoSys
+		return inofs.ErrInvalid
 	}
 	if relOld == relNew {
 		_, err := g.Lookup(ctx, oldParent, oldName)
@@ -1669,6 +1669,52 @@ func mapClientError(err error) error {
 
 type gitPlainFS struct {
 	inofs.Filesystem
+}
+
+var _ inofs.AccessFS = (*GitFS)(nil)
+
+func (g *GitFS) Access(ctx context.Context, ino uint64, mask uint32) error {
+	if !IsGitIno(ino) {
+		return inofs.ForwardAccess(ctx, g.Inner, ino, mask)
+	}
+	attr, err := g.GetAttr(ctx, ino)
+	if err != nil {
+		return err
+	}
+	caller, ok := inofs.CallerFrom(ctx)
+	if !ok {
+		return nil
+	}
+	m := mask & (inofs.AccessR | inofs.AccessW | inofs.AccessX)
+	if m == 0 {
+		return nil
+	}
+	if caller.UID == 0 {
+		if m&inofs.AccessX == 0 || attr.Kind == inofs.KindDir || attr.Mode&0o111 != 0 {
+			return nil
+		}
+		return inofs.ErrAccess
+	}
+	uid, gid := attr.UID, attr.GID
+	if !attr.HasOwner && uid == 0 && gid == 0 {
+		if g.cfg.DefaultUID != nil {
+			uid = *g.cfg.DefaultUID
+		}
+		if g.cfg.DefaultGID != nil {
+			gid = *g.cfg.DefaultGID
+		}
+	}
+	shift := uint32(0)
+	switch {
+	case caller.UID == uid:
+		shift = 6
+	case caller.GID == gid:
+		shift = 3
+	}
+	if ((attr.Mode >> shift) & m) != m {
+		return inofs.ErrAccess
+	}
+	return nil
 }
 
 func (g *GitFS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {

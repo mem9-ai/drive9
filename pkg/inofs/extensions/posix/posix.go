@@ -7,6 +7,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/mem9-ai/drive9/pkg/inofs"
 )
@@ -14,13 +15,14 @@ import (
 /* PosixFS Configuration and Layer */
 
 // Config tunes single-mount POSIX semantics (orphan spill directory/threshold,
-// special file support, and default numeric ownership).
+// special file support, default numeric ownership, and kernel default_permissions).
 type Config struct {
-	SpillDir       string
-	SpillThreshold int64
-	EnableSpecials *bool
-	DefaultUID     *uint32
-	DefaultGID     *uint32
+	SpillDir           string
+	SpillThreshold     int64
+	EnableSpecials     *bool
+	DefaultUID         *uint32
+	DefaultGID         *uint32
+	DefaultPermissions bool
 }
 
 func (c Config) withDefaults() Config {
@@ -57,6 +59,7 @@ type PosixFS struct {
 	locks    *LockTable
 	xattrs   *xattrStore
 	specials *specialTable
+	meta     *posixMetaTable
 
 	handlesMu   sync.RWMutex
 	openHandles map[uint64]int
@@ -68,6 +71,7 @@ var (
 	_ inofs.SpecialFS   = (*PosixFS)(nil)
 	_ inofs.LockFS      = (*PosixFS)(nil)
 	_ inofs.FallocateFS = (*PosixFS)(nil)
+	_ inofs.AccessFS    = (*PosixFS)(nil)
 	_ inofs.LseekFS     = (*PosixFS)(nil)
 	_ inofs.CopyRangeFS = (*PosixFS)(nil)
 	_ inofs.DirStreamFS = (*PosixFS)(nil)
@@ -83,6 +87,7 @@ func New(inner inofs.Filesystem, cfg Config) *PosixFS {
 		locks:       NewLockTable(),
 		xattrs:      newXattrStore(),
 		specials:    newSpecialTable(),
+		meta:        newPosixMetaTable(),
 		openHandles: make(map[uint64]int),
 	}
 }
@@ -138,6 +143,7 @@ func (p *PosixFS) releaseOpenHandle(ino uint64) {
 	if isLast && p.orphans.Contains(ino) {
 		p.orphans.Remove(ino)
 		p.xattrs.DeleteInode(ino)
+		p.meta.delete(ino)
 	}
 	p.handlesMu.Unlock()
 }
@@ -154,6 +160,7 @@ func (p *PosixFS) detachIfOpen(ctx context.Context, attr inofs.Attr) (bool, erro
 	if fresh, err := p.Inner.GetAttr(ctx, attr.Ino); err == nil {
 		attr = fresh
 	}
+	p.meta.apply(&attr)
 	entry, err := p.orphans.PrepareFrom(ctx, p.Inner, attr)
 	if err != nil {
 		return false, err
@@ -176,6 +183,22 @@ func (p *PosixFS) detachIfOpen(ctx context.Context, attr inofs.Attr) (bool, erro
 
 /* Core Filesystem Operations */
 
+func (p *PosixFS) Access(ctx context.Context, ino uint64, mask uint32) error {
+	attr, err := p.GetAttr(ctx, ino)
+	if err != nil {
+		return err
+	}
+	caller, ok := inofs.CallerFrom(ctx)
+	if !ok {
+		return nil
+	}
+	ownerUID, ownerGID := p.effectiveOwner(attr)
+	if !hasPOSIXAccess(caller, attr.Kind == inofs.KindDir, ownerUID, ownerGID, attr.Mode&0o777, mask) {
+		return inofs.ErrAccess
+	}
+	return nil
+}
+
 func (p *PosixFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
 	if len(name) > inofs.MaxNameLen {
 		return inofs.Attr{}, inofs.ErrNameTooLong
@@ -183,12 +206,22 @@ func (p *PosixFS) Lookup(ctx context.Context, parent uint64, name string) (inofs
 	if IsSpecialIno(parent) {
 		return inofs.Attr{}, inofs.ErrNotDir
 	}
+	if name != "." && name != ".." {
+		if _, err := p.checkDirAccess(ctx, parent, inofs.AccessX); err != nil {
+			return inofs.Attr{}, err
+		}
+	}
 	if *p.cfg.EnableSpecials {
 		if attr, ok := p.specials.lookup(parent, name); ok {
 			return attr, nil
 		}
 	}
-	return p.Inner.Lookup(ctx, parent, name)
+	attr, err := p.Inner.Lookup(ctx, parent, name)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	p.meta.apply(&attr)
+	return attr, nil
 }
 
 func (p *PosixFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
@@ -204,27 +237,148 @@ func (p *PosixFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 		}
 		return inofs.Attr{}, inofs.ErrNotFound
 	}
-	return p.Inner.GetAttr(ctx, ino)
+	attr, err := p.Inner.GetAttr(ctx, ino)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	p.meta.apply(&attr)
+	return attr, nil
 }
 
 func (p *PosixFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
-	if attr, ok, err := p.orphans.SetAttr(ino, req); ok {
-		return attr, err
+	if req.UID != nil && *req.UID == chownPreserveID {
+		req.UID = nil
 	}
-	if IsSpecialIno(ino) {
-		if !*p.cfg.EnableSpecials {
+	if req.GID != nil && *req.GID == chownPreserveID {
+		req.GID = nil
+	}
+
+	isOrphan := p.orphans.Contains(ino)
+	isSpecial := !isOrphan && IsSpecialIno(ino)
+	if isSpecial && !*p.cfg.EnableSpecials {
+		return inofs.Attr{}, inofs.ErrNotFound
+	}
+
+	curAttr, err := p.GetAttr(ctx, ino)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	curUID, curGID := p.effectiveOwner(curAttr)
+
+	// Empty SetAttr (e.g. chown(path, -1, -1)) is a POSIX no-op that succeeds
+	// even for non-owners and does not advance ctime.
+	if req.Mode == nil && req.UID == nil && req.GID == nil &&
+		req.Size == nil && req.Atime == nil && req.Mtime == nil &&
+		req.Ctime == nil && !req.KillSUIDGID && req.ExpectedRevision == 0 {
+		return curAttr, nil
+	}
+
+	if caller, hasCaller := inofs.CallerFrom(ctx); hasCaller {
+		isRoot := caller.UID == 0
+		if req.Size != nil && !req.ByFH && !p.cfg.DefaultPermissions {
+			if curAttr.Kind == inofs.KindDir {
+				return inofs.Attr{}, inofs.ErrIsDir
+			}
+			if !hasPOSIXAccess(caller, false, curUID, curGID, curAttr.Mode&0o777, inofs.AccessW) {
+				return inofs.Attr{}, inofs.ErrAccess
+			}
+		}
+		if req.UID != nil && !isRoot {
+			if caller.UID != curUID || *req.UID != curUID {
+				return inofs.Attr{}, inofs.ErrPermission
+			}
+		}
+		if req.GID != nil && !isRoot {
+			if caller.UID != curUID {
+				return inofs.Attr{}, inofs.ErrPermission
+			}
+			if *req.GID != curGID && !callerInGroup(caller, *req.GID) {
+				return inofs.Attr{}, inofs.ErrPermission
+			}
+		}
+		if req.Mode != nil {
+			newPerm := *req.Mode & 0o7777
+			curPerm := curAttr.Mode & 0o7777
+			if !isRoot && caller.UID != curUID {
+				if newPerm&^0o6000 != curPerm&^0o6000 || newPerm&0o6000 != 0 {
+					return inofs.Attr{}, inofs.ErrPermission
+				}
+			}
+			targetGID := curGID
+			if req.GID != nil {
+				targetGID = *req.GID
+			}
+			if !isRoot && curAttr.Kind == inofs.KindRegular && newPerm&0o2000 != 0 && !callerInGroup(caller, targetGID) {
+				newPerm &^= 0o2000
+			}
+			req.Mode = &newPerm
+		}
+	}
+
+	// POSIX/Linux chown clears S_ISUID (and S_ISGID when group-execute is set)
+	// on non-directory nodes when ownership is modified.
+	if (req.UID != nil || req.GID != nil) && curAttr.Kind != inofs.KindDir && req.Mode == nil {
+		curPerm := curAttr.Mode & 0o7777
+		cleared := curPerm &^ 0o4000
+		if cleared&0o0010 != 0 {
+			cleared &^= 0o2000
+		}
+		if cleared != curPerm {
+			req.Mode = &cleared
+		}
+	}
+
+	if isOrphan {
+		attr, ok, oerr := p.orphans.SetAttr(ino, req)
+		if oerr != nil {
+			return inofs.Attr{}, oerr
+		}
+		if !ok {
 			return inofs.Attr{}, inofs.ErrNotFound
 		}
-		attr, ok, err := p.specials.setattr(ino, req)
-		if err != nil {
-			return inofs.Attr{}, err
+		p.meta.noteSetID(ino, attr.Mode&0o6000 != 0)
+		return attr, nil
+	}
+	if isSpecial {
+		attr, ok, serr := p.specials.setattr(ino, req)
+		if serr != nil {
+			return inofs.Attr{}, serr
 		}
 		if !ok {
 			return inofs.Attr{}, inofs.ErrNotFound
 		}
 		return attr, nil
 	}
-	return p.Inner.SetAttr(ctx, ino, req)
+
+	now := time.Now()
+	newUID, newGID := curUID, curGID
+	if req.UID != nil {
+		newUID = *req.UID
+	}
+	if req.GID != nil {
+		newGID = *req.GID
+	}
+
+	needsBackend := req.Mode != nil || req.Size != nil || req.Mtime != nil || req.KillSUIDGID || req.ExpectedRevision != 0
+	if !needsBackend {
+		p.meta.applySetAttr(ino, req, newUID, newGID, curAttr.Mode, now)
+		attr := curAttr
+		p.meta.apply(&attr)
+		return attr, nil
+	}
+
+	innerReq := req
+	innerReq.UID = nil
+	innerReq.GID = nil
+	innerReq.Atime = nil
+	innerReq.Ctime = nil
+	attr, err := p.Inner.SetAttr(ctx, ino, innerReq)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	p.meta.applySetAttr(ino, req, newUID, newGID, attr.Mode, now)
+	p.meta.apply(&attr)
+	return attr, nil
 }
 
 func (p *PosixFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
@@ -235,6 +389,7 @@ func (p *PosixFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, er
 	if err != nil {
 		return nil, err
 	}
+	p.meta.applyToEntries(entries)
 	if !*p.cfg.EnableSpecials {
 		return entries, nil
 	}
@@ -271,13 +426,25 @@ func (p *PosixFS) Create(ctx context.Context, parent uint64, name string, mode u
 	if IsSpecialIno(parent) {
 		return inofs.Attr{}, nil, inofs.ErrNotDir
 	}
+	if _, err := p.checkDirAccess(ctx, parent, inofs.AccessW|inofs.AccessX); err != nil {
+		return inofs.Attr{}, nil, err
+	}
 	if *p.cfg.EnableSpecials && p.specials.contains(parent, name) {
 		return inofs.Attr{}, nil, inofs.ErrExist
 	}
-	attr, innerFile, err := p.Inner.Create(ctx, parent, name, mode, flags)
+	uid, gid, effectiveMode := p.childInitOwnerAndMode(ctx, parent, mode, false)
+	attr, innerFile, err := p.Inner.Create(ctx, parent, name, effectiveMode, flags)
 	if err != nil {
 		return inofs.Attr{}, nil, err
 	}
+	now := time.Now()
+	if !p.meta.hasOwner(attr.Ino) {
+		p.meta.initCreated(attr.Ino, uid, gid, effectiveMode, attr.Mode, now)
+		p.meta.touchParent(parent, now)
+	} else if int(flags)&os.O_TRUNC != 0 {
+		p.meta.touchMtimeAndCtime(attr.Ino, now)
+	}
+	p.meta.apply(&attr)
 	p.addOpenHandle(attr.Ino)
 	return attr, &posixFile{
 		fs:       p,
@@ -288,6 +455,19 @@ func (p *PosixFS) Create(ctx context.Context, parent uint64, name string, mode u
 }
 
 func (p *PosixFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
+	if caller, ok := p.permCaller(ctx); ok {
+		attr, err := p.GetAttr(ctx, ino)
+		if err != nil {
+			return nil, err
+		}
+		if attr.Kind == inofs.KindDir && inofs.IsWriteFlags(flags) {
+			return nil, inofs.ErrIsDir
+		}
+		ownerUID, ownerGID := p.effectiveOwner(attr)
+		if !hasPOSIXAccess(caller, attr.Kind == inofs.KindDir, ownerUID, ownerGID, attr.Mode&0o777, openAccessMask(flags)) {
+			return nil, inofs.ErrAccess
+		}
+	}
 	if p.orphans.Contains(ino) {
 		p.addOpenHandle(ino)
 		return &posixFile{fs: p, ino: ino, writable: inofs.IsWriteFlags(flags)}, nil
@@ -303,6 +483,9 @@ func (p *PosixFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.Fil
 	if err != nil {
 		return nil, err
 	}
+	if int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags) {
+		p.meta.touchMtimeAndCtime(ino, time.Now())
+	}
 	p.addOpenHandle(ino)
 	return &posixFile{fs: p, ino: ino, inner: innerFile, writable: inofs.IsWriteFlags(flags)}, nil
 }
@@ -314,10 +497,22 @@ func (p *PosixFS) Mkdir(ctx context.Context, parent uint64, name string, mode ui
 	if IsSpecialIno(parent) {
 		return inofs.Attr{}, inofs.ErrNotDir
 	}
+	if _, err := p.checkDirAccess(ctx, parent, inofs.AccessW|inofs.AccessX); err != nil {
+		return inofs.Attr{}, err
+	}
 	if *p.cfg.EnableSpecials && p.specials.contains(parent, name) {
 		return inofs.Attr{}, inofs.ErrExist
 	}
-	return p.Inner.Mkdir(ctx, parent, name, mode)
+	uid, gid, effectiveMode := p.childInitOwnerAndMode(ctx, parent, mode, true)
+	attr, err := p.Inner.Mkdir(ctx, parent, name, effectiveMode)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	now := time.Now()
+	p.meta.initCreated(attr.Ino, uid, gid, effectiveMode, attr.Mode, now)
+	p.meta.touchParent(parent, now)
+	p.meta.apply(&attr)
+	return attr, nil
 }
 
 func (p *PosixFS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
@@ -327,10 +522,22 @@ func (p *PosixFS) Symlink(ctx context.Context, parent uint64, name, target strin
 	if IsSpecialIno(parent) {
 		return inofs.Attr{}, inofs.ErrNotDir
 	}
+	if _, err := p.checkDirAccess(ctx, parent, inofs.AccessW|inofs.AccessX); err != nil {
+		return inofs.Attr{}, err
+	}
 	if *p.cfg.EnableSpecials && p.specials.contains(parent, name) {
 		return inofs.Attr{}, inofs.ErrExist
 	}
-	return p.Inner.Symlink(ctx, parent, name, target)
+	uid, gid, _ := p.childInitOwnerAndMode(ctx, parent, 0o777, false)
+	attr, err := p.Inner.Symlink(ctx, parent, name, target)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	now := time.Now()
+	p.meta.initCreated(attr.Ino, uid, gid, 0o777, attr.Mode, now)
+	p.meta.touchParent(parent, now)
+	p.meta.apply(&attr)
+	return attr, nil
 }
 
 func (p *PosixFS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
@@ -339,6 +546,9 @@ func (p *PosixFS) Link(ctx context.Context, ino, newParent uint64, newName strin
 	}
 	if IsSpecialIno(newParent) {
 		return inofs.Attr{}, inofs.ErrNotDir
+	}
+	if _, err := p.checkDirAccess(ctx, newParent, inofs.AccessW|inofs.AccessX); err != nil {
+		return inofs.Attr{}, err
 	}
 	if p.orphans.Contains(ino) {
 		return inofs.Attr{}, inofs.ErrNotFound
@@ -359,12 +569,25 @@ func (p *PosixFS) Link(ctx context.Context, ino, newParent uint64, newName strin
 		} else if !errors.Is(err, inofs.ErrNotFound) {
 			return inofs.Attr{}, err
 		}
-		return p.specials.link(ino, newParent, newName)
+		attr, err := p.specials.link(ino, newParent, newName)
+		if err != nil {
+			return inofs.Attr{}, err
+		}
+		p.meta.touchParent(newParent, attr.Ctime)
+		return attr, nil
 	}
 	if *p.cfg.EnableSpecials && p.specials.contains(newParent, newName) {
 		return inofs.Attr{}, inofs.ErrExist
 	}
-	return p.Inner.Link(ctx, ino, newParent, newName)
+	attr, err := p.Inner.Link(ctx, ino, newParent, newName)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	now := time.Now()
+	p.meta.bumpCtime(attr.Ino, now)
+	p.meta.touchParent(newParent, now)
+	p.meta.apply(&attr)
+	return attr, nil
 }
 
 func (p *PosixFS) Unlink(ctx context.Context, parent uint64, name string) error {
@@ -374,22 +597,37 @@ func (p *PosixFS) Unlink(ctx context.Context, parent uint64, name string) error 
 	if IsSpecialIno(parent) {
 		return inofs.ErrNotDir
 	}
+	parentAttr, err := p.checkDirAccess(ctx, parent, inofs.AccessW|inofs.AccessX)
+	if err != nil {
+		return err
+	}
 	if *p.cfg.EnableSpecials {
-		if ino, removed := p.specials.unlink(parent, name); removed {
-			if _, stillExists := p.specials.getattr(ino); !stillExists {
-				p.xattrs.DeleteInode(ino)
+		if specAttr, exists := p.specials.lookup(parent, name); exists {
+			if err := p.checkSticky(ctx, parentAttr, specAttr); err != nil {
+				return err
 			}
-			return nil
+			if ino, removed := p.specials.unlink(parent, name); removed {
+				p.meta.touchParent(parent, time.Now())
+				if _, stillExists := p.specials.getattr(ino); !stillExists {
+					p.xattrs.DeleteInode(ino)
+					p.meta.delete(ino)
+				}
+				return nil
+			}
 		}
 	}
 
 	var detached bool
 	var target inofs.Attr
 	var hasTarget bool
-	if p.hasAnyOpenHandles() {
-		if attr, err := p.Inner.Lookup(ctx, parent, name); err == nil {
-			target = attr
-			hasTarget = true
+	if attr, err := p.Inner.Lookup(ctx, parent, name); err == nil {
+		p.meta.apply(&attr)
+		if err := p.checkSticky(ctx, parentAttr, attr); err != nil {
+			return err
+		}
+		target = attr
+		hasTarget = true
+		if p.hasAnyOpenHandles() {
 			detached, err = p.detachIfOpen(ctx, attr)
 			if err != nil {
 				return err
@@ -403,8 +641,17 @@ func (p *PosixFS) Unlink(ctx context.Context, parent uint64, name string) error 
 		}
 		return err
 	}
-	if hasTarget && !detached && target.Nlink <= 1 {
-		p.xattrs.DeleteInode(target.Ino)
+	now := time.Now()
+	p.meta.touchParent(parent, now)
+	if hasTarget {
+		if target.Nlink > 1 {
+			p.meta.bumpCtime(target.Ino, now)
+		} else {
+			if !detached {
+				p.xattrs.DeleteInode(target.Ino)
+			}
+			p.meta.delete(target.Ino)
+		}
 	}
 	return nil
 }
@@ -416,17 +663,35 @@ func (p *PosixFS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	if IsSpecialIno(parent) {
 		return inofs.ErrNotDir
 	}
+	parentAttr, err := p.checkDirAccess(ctx, parent, inofs.AccessW|inofs.AccessX)
+	if err != nil {
+		return err
+	}
 	if *p.cfg.EnableSpecials && p.specials.contains(parent, name) {
 		return inofs.ErrNotDir
 	}
-	if *p.cfg.EnableSpecials {
-		if target, err := p.Inner.Lookup(ctx, parent, name); err == nil && target.Kind == inofs.KindDir {
-			if len(p.specials.listDir(target.Ino)) > 0 {
-				return inofs.ErrNotEmpty
-			}
+	var target inofs.Attr
+	var hasTarget bool
+	if attr, err := p.Inner.Lookup(ctx, parent, name); err == nil {
+		p.meta.apply(&attr)
+		if err := p.checkSticky(ctx, parentAttr, attr); err != nil {
+			return err
+		}
+		target = attr
+		hasTarget = true
+		if *p.cfg.EnableSpecials && attr.Kind == inofs.KindDir && len(p.specials.listDir(attr.Ino)) > 0 {
+			return inofs.ErrNotEmpty
 		}
 	}
-	return p.Inner.Rmdir(ctx, parent, name)
+	if err := p.Inner.Rmdir(ctx, parent, name); err != nil {
+		return err
+	}
+	p.meta.touchParent(parent, time.Now())
+	if hasTarget {
+		p.xattrs.DeleteInode(target.Ino)
+		p.meta.delete(target.Ino)
+	}
+	return nil
 }
 
 func (p *PosixFS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
@@ -439,28 +704,69 @@ func (p *PosixFS) Rename(ctx context.Context, oldParent uint64, oldName string, 
 	if IsSpecialIno(oldParent) || IsSpecialIno(newParent) {
 		return inofs.ErrNotDir
 	}
+	if flags&^(inofs.RenameNoReplace|inofs.RenameExchange) != 0 {
+		return inofs.ErrInvalid
+	}
+	noreplace := flags&inofs.RenameNoReplace != 0
+	exchange := flags&inofs.RenameExchange != 0
+	if noreplace && exchange {
+		return inofs.ErrInvalid
+	}
+
+	oldParentAttr, err := p.checkDirAccess(ctx, oldParent, inofs.AccessW|inofs.AccessX)
+	if err != nil {
+		return err
+	}
+	newParentAttr := oldParentAttr
+	if newParent != oldParent {
+		newParentAttr, err = p.checkDirAccess(ctx, newParent, inofs.AccessW|inofs.AccessX)
+		if err != nil {
+			return err
+		}
+	}
 
 	srcSpecial := *p.cfg.EnableSpecials && p.specials.contains(oldParent, oldName)
 	dstSpecial := *p.cfg.EnableSpecials && p.specials.contains(newParent, newName)
-	noreplace := flags&inofs.RenameNoReplace != 0
-	exchange := flags&inofs.RenameExchange != 0
 
 	if srcSpecial {
 		if exchange && !dstSpecial {
-			return inofs.ErrNoSys
+			return inofs.ErrInvalid
 		}
+		if specSrc, ok := p.specials.lookup(oldParent, oldName); ok {
+			if err := p.checkSticky(ctx, oldParentAttr, specSrc); err != nil {
+				return err
+			}
+		}
+		if dstSpecial {
+			if specDst, ok := p.specials.lookup(newParent, newName); ok {
+				if err := p.checkSticky(ctx, newParentAttr, specDst); err != nil {
+					return err
+				}
+			}
+		}
+		var replacedBackend inofs.Attr
+		var hasReplacedBackend bool
+		var detached bool
 		if !exchange && !dstSpecial {
 			// Replacing a regular backend file with a special node.
 			if dstAttr, err := p.Inner.Lookup(ctx, newParent, newName); err == nil {
+				p.meta.apply(&dstAttr)
+				if err := p.checkSticky(ctx, newParentAttr, dstAttr); err != nil {
+					return err
+				}
 				if noreplace {
 					return inofs.ErrExist
 				}
 				if dstAttr.Kind == inofs.KindDir {
 					return inofs.ErrIsDir
 				}
-				detached, derr := p.detachIfOpen(ctx, dstAttr)
-				if derr != nil {
-					return derr
+				replacedBackend = dstAttr
+				hasReplacedBackend = true
+				if p.hasAnyOpenHandles() {
+					detached, err = p.detachIfOpen(ctx, dstAttr)
+					if err != nil {
+						return err
+					}
 				}
 				if uerr := p.Inner.Unlink(ctx, newParent, newName); uerr != nil {
 					if detached {
@@ -473,17 +779,36 @@ func (p *PosixFS) Rename(ctx context.Context, oldParent uint64, oldName string, 
 			}
 		}
 		replaced, err := p.specials.rename(oldParent, oldName, newParent, newName, flags)
-		if err == nil && replaced != 0 {
-			if _, exists := p.specials.getattr(replaced); !exists {
-				p.xattrs.DeleteInode(replaced)
+		if err != nil {
+			return err
+		}
+		now := time.Now()
+		p.meta.touchParent(oldParent, now)
+		if newParent != oldParent {
+			p.meta.touchParent(newParent, now)
+		}
+		if hasReplacedBackend {
+			if replacedBackend.Nlink > 1 {
+				p.meta.bumpCtime(replacedBackend.Ino, now)
+			} else {
+				if !detached {
+					p.xattrs.DeleteInode(replacedBackend.Ino)
+				}
+				p.meta.delete(replacedBackend.Ino)
 			}
 		}
-		return err
+		if replaced != 0 {
+			if _, exists := p.specials.getattr(replaced); !exists {
+				p.xattrs.DeleteInode(replaced)
+				p.meta.delete(replaced)
+			}
+		}
+		return nil
 	}
 
 	if dstSpecial {
 		if exchange {
-			return inofs.ErrNoSys
+			return inofs.ErrInvalid
 		}
 		if noreplace {
 			return inofs.ErrExist
@@ -492,34 +817,108 @@ func (p *PosixFS) Rename(ctx context.Context, oldParent uint64, oldName string, 
 		if err != nil {
 			return err
 		}
+		p.meta.apply(&srcAttr)
+		if err := p.checkSticky(ctx, oldParentAttr, srcAttr); err != nil {
+			return err
+		}
+		if specDst, ok := p.specials.lookup(newParent, newName); ok {
+			if err := p.checkSticky(ctx, newParentAttr, specDst); err != nil {
+				return err
+			}
+		}
 		if srcAttr.Kind == inofs.KindDir {
 			return inofs.ErrNotDir
 		}
 		if err := p.Inner.Rename(ctx, oldParent, oldName, newParent, newName, flags); err != nil {
 			return err
 		}
+		now := time.Now()
+		p.meta.touchParent(oldParent, now)
+		if newParent != oldParent {
+			p.meta.touchParent(newParent, now)
+		}
+		p.meta.bumpCtime(srcAttr.Ino, now)
 		if ino, removed := p.specials.unlink(newParent, newName); removed {
 			if _, exists := p.specials.getattr(ino); !exists {
 				p.xattrs.DeleteInode(ino)
+				p.meta.delete(ino)
 			}
 		}
 		return nil
 	}
 
-	// Regular backend rename: detach replaced destination if open and last link.
-	var detached bool
-	var dstAttr inofs.Attr
-	var hasDst bool
-	if !exchange && !noreplace && p.hasAnyOpenHandles() {
+	// Regular backend rename: verify sticky bits when needed, verify destination
+	// directory does not contain mount-local specials, detach replaced open
+	// destination, and track surviving hardlink ctime.
+	var (
+		detached bool
+		dstAttr  inofs.Attr
+		hasDst   bool
+		srcAttr  inofs.Attr
+		hasSrc   bool
+	)
+	if oldParentAttr.Mode&0o1000 != 0 {
+		if caller, ok := p.permCaller(ctx); ok && caller.UID != 0 {
+			oldParentUID, _ := p.effectiveOwner(oldParentAttr)
+			if caller.UID != oldParentUID {
+				src, serr := p.Inner.Lookup(ctx, oldParent, oldName)
+				if serr != nil {
+					return serr
+				}
+				p.meta.apply(&src)
+				if err := p.checkSticky(ctx, oldParentAttr, src); err != nil {
+					return err
+				}
+				srcAttr = src
+				hasSrc = true
+			}
+		}
+	}
+	if !exchange {
 		if dst, err := p.Inner.Lookup(ctx, newParent, newName); err == nil {
-			// Only snapshot if source is not the same inode (hardlink same-inode rename is a no-op).
-			src, serr := p.Inner.Lookup(ctx, oldParent, oldName)
-			if serr == nil && src.Ino != dst.Ino && dst.Kind == inofs.KindRegular {
+			p.meta.apply(&dst)
+			if err := p.checkSticky(ctx, newParentAttr, dst); err != nil {
+				return err
+			}
+			var src inofs.Attr
+			if hasSrc {
+				src = srcAttr
+			} else {
+				var serr error
+				src, serr = p.Inner.Lookup(ctx, oldParent, oldName)
+				if serr != nil {
+					return serr
+				}
+				p.meta.apply(&src)
+			}
+			if *p.cfg.EnableSpecials && p.specials.hasAny() && dst.Kind == inofs.KindDir && len(p.specials.listDir(dst.Ino)) > 0 {
+				if src.Kind != inofs.KindDir {
+					return inofs.ErrIsDir
+				}
+				if src.Ino != dst.Ino {
+					return inofs.ErrNotEmpty
+				}
+			}
+			if !noreplace && src.Ino != dst.Ino {
 				dstAttr = dst
 				hasDst = true
-				detached, err = p.detachIfOpen(ctx, dst)
-				if err != nil {
-					return err
+				if dst.Kind == inofs.KindRegular && p.hasAnyOpenHandles() {
+					detached, err = p.detachIfOpen(ctx, dst)
+					if err != nil {
+						return err
+					}
+				}
+			}
+		}
+	} else if newParentAttr.Mode&0o1000 != 0 {
+		if caller, ok := p.permCaller(ctx); ok && caller.UID != 0 {
+			newParentUID, _ := p.effectiveOwner(newParentAttr)
+			if caller.UID != newParentUID {
+				if dst, err := p.Inner.Lookup(ctx, newParent, newName); err == nil {
+					p.meta.apply(&dst)
+					if err := p.checkSticky(ctx, newParentAttr, dst); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -531,8 +930,20 @@ func (p *PosixFS) Rename(ctx context.Context, oldParent uint64, oldName string, 
 		}
 		return err
 	}
-	if hasDst && !detached && dstAttr.Nlink <= 1 {
-		p.xattrs.DeleteInode(dstAttr.Ino)
+	now := time.Now()
+	p.meta.touchParent(oldParent, now)
+	if newParent != oldParent {
+		p.meta.touchParent(newParent, now)
+	}
+	if hasDst {
+		if dstAttr.Nlink > 1 {
+			p.meta.bumpCtime(dstAttr.Ino, now)
+		} else {
+			if !detached {
+				p.xattrs.DeleteInode(dstAttr.Ino)
+			}
+			p.meta.delete(dstAttr.Ino)
+		}
 	}
 	return nil
 }
@@ -549,12 +960,24 @@ func (p *PosixFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte)
 
 func (p *PosixFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
 	if n, ok, err := p.orphans.WriteAt(ino, off, data); ok {
+		if err == nil && n > 0 {
+			if caller, has := inofs.CallerFrom(ctx); has && caller.UID != 0 && p.meta.hasSetID(ino) {
+				p.clearSetIDOnWrite(ctx, ino)
+			}
+		}
 		return n, err
 	}
 	if IsSpecialIno(ino) {
 		return 0, inofs.ErrInvalid
 	}
-	return p.Inner.WriteAt(ctx, ino, off, data)
+	n, err := p.Inner.WriteAt(ctx, ino, off, data)
+	if err == nil && n > 0 {
+		p.meta.clearExplicitMtime(ino)
+		if caller, has := inofs.CallerFrom(ctx); has && caller.UID != 0 && p.meta.hasSetID(ino) {
+			p.clearSetIDOnWrite(ctx, ino)
+		}
+	}
+	return n, err
 }
 
 func (p *PosixFS) Flush(ctx context.Context, ino uint64) error {
@@ -608,6 +1031,9 @@ func (p *PosixFS) Mknod(ctx context.Context, parent uint64, name string, mode ui
 	if !*p.cfg.EnableSpecials {
 		return inofs.Attr{}, inofs.ErrNoSys
 	}
+	if _, err := p.checkDirAccess(ctx, parent, inofs.AccessW|inofs.AccessX); err != nil {
+		return inofs.Attr{}, err
+	}
 	parentAttr, err := p.Inner.GetAttr(ctx, parent)
 	if err != nil {
 		return inofs.Attr{}, err
@@ -620,7 +1046,13 @@ func (p *PosixFS) Mknod(ctx context.Context, parent uint64, name string, mode ui
 	} else if !errors.Is(err, inofs.ErrNotFound) {
 		return inofs.Attr{}, err
 	}
-	return p.specials.insert(parent, name, kind, mode&0o7777, *p.cfg.DefaultUID, *p.cfg.DefaultGID, rdev)
+	uid, gid, effectiveMode := p.childInitOwnerAndMode(ctx, parent, mode, false)
+	attr, err := p.specials.insert(parent, name, kind, effectiveMode, uid, gid, rdev)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	p.meta.touchParent(parent, attr.Ctime)
+	return attr, nil
 }
 
 func (p *PosixFS) GetXattr(ctx context.Context, ino uint64, name string) ([]byte, error) {
@@ -696,12 +1128,24 @@ func (f *posixFile) WriteAt(ctx context.Context, off int64, data []byte) (int, e
 		return 0, inofs.ErrAccess
 	}
 	if n, ok, err := f.fs.orphans.WriteAt(f.ino, off, data); ok {
+		if err == nil && n > 0 {
+			if caller, has := inofs.CallerFrom(ctx); has && caller.UID != 0 && f.fs.meta.hasSetID(f.ino) {
+				f.fs.clearSetIDOnWrite(ctx, f.ino)
+			}
+		}
 		return n, err
 	}
 	if f.inner == nil {
 		return 0, inofs.ErrNotFound
 	}
-	return f.inner.WriteAt(ctx, off, data)
+	n, err := f.inner.WriteAt(ctx, off, data)
+	if err == nil && n > 0 {
+		f.fs.meta.clearExplicitMtime(f.ino)
+		if caller, has := inofs.CallerFrom(ctx); has && caller.UID != 0 && f.fs.meta.hasSetID(f.ino) {
+			f.fs.clearSetIDOnWrite(ctx, f.ino)
+		}
+	}
+	return n, err
 }
 
 func (f *posixFile) Flush(ctx context.Context) error {
@@ -801,7 +1245,12 @@ func (p *PosixFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, li
 	}
 	if (!*p.cfg.EnableSpecials || len(p.specials.listDir(ino)) == 0) && p.Inner != nil {
 		if ds, ok := p.Inner.(inofs.DirStreamFS); ok {
-			return ds.ReadDirPage(ctx, ino, cursor, limit)
+			page, err := ds.ReadDirPage(ctx, ino, cursor, limit)
+			if err != nil {
+				return inofs.DirPage{}, err
+			}
+			p.meta.applyToEntries(page.Entries)
+			return page, nil
 		}
 	}
 	entries, err := p.ReadDir(ctx, ino)

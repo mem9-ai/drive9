@@ -63,6 +63,7 @@ var (
 	_ inofs.Filesystem   = (*LocalizeFS)(nil)
 	_ inofs.SpecialFS    = (*LocalizeFS)(nil)
 	_ inofs.FallocateFS  = (*LocalizeFS)(nil)
+	_ inofs.AccessFS     = (*LocalizeFS)(nil)
 	_ inofs.LseekFS      = (*LocalizeFS)(nil)
 	_ inofs.CopyRangeFS  = (*LocalizeFS)(nil)
 	_ inofs.DirStreamFS  = (*LocalizeFS)(nil)
@@ -1574,6 +1575,50 @@ func (l *LocalizeFS) forwardMknod(ctx context.Context, parent uint64, name strin
 	return inofs.Attr{}, inofs.ErrNoSys
 }
 
+func (l *LocalizeFS) Access(ctx context.Context, ino uint64, mask uint32) error {
+	if !IsLocalIno(ino) {
+		return inofs.ForwardAccess(ctx, l.Inner, ino, mask)
+	}
+	attr, err := l.GetAttr(ctx, ino)
+	if err != nil {
+		return err
+	}
+	caller, ok := inofs.CallerFrom(ctx)
+	if !ok {
+		return nil
+	}
+	m := mask & (inofs.AccessR | inofs.AccessW | inofs.AccessX)
+	if m == 0 {
+		return nil
+	}
+	if caller.UID == 0 {
+		if m&inofs.AccessX == 0 || attr.Kind == inofs.KindDir || attr.Mode&0o111 != 0 {
+			return nil
+		}
+		return inofs.ErrAccess
+	}
+	uid, gid := attr.UID, attr.GID
+	if !attr.HasOwner && uid == 0 && gid == 0 {
+		if l.cfg.DefaultUID != nil {
+			uid = *l.cfg.DefaultUID
+		}
+		if l.cfg.DefaultGID != nil {
+			gid = *l.cfg.DefaultGID
+		}
+	}
+	shift := uint32(0)
+	switch {
+	case caller.UID == uid:
+		shift = 6
+	case caller.GID == gid:
+		shift = 3
+	}
+	if ((attr.Mode >> shift) & m) != m {
+		return inofs.ErrAccess
+	}
+	return nil
+}
+
 func (l *LocalizeFS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
 	if !IsLocalIno(ino) {
 		if l.Inner == nil {
@@ -1584,8 +1629,11 @@ func (l *LocalizeFS) Fallocate(ctx context.Context, ino uint64, off, length int6
 	if off < 0 || length < 0 {
 		return inofs.ErrInvalid
 	}
-	if mode&^(inofs.FallocKeepSize|inofs.FallocPunchHole) != 0 {
-		return inofs.ErrNoSys
+	if mode&^(inofs.FallocKeepSize|inofs.FallocPunchHole|inofs.FallocZeroRange) != 0 {
+		return inofs.ErrNotSup
+	}
+	if mode&inofs.FallocPunchHole != 0 && mode&inofs.FallocZeroRange != 0 {
+		return inofs.ErrNotSup
 	}
 	if mode&inofs.FallocPunchHole != 0 && mode&inofs.FallocKeepSize == 0 {
 		return inofs.ErrInvalid

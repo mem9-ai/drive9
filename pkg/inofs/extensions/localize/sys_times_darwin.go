@@ -54,6 +54,24 @@ func emulateFallocateFile(f *os.File, off, length int64, mode uint32) error {
 		}
 		return nil
 	}
+	if mode&inofs.FallocZeroRange != 0 {
+		end := off + length
+		zeroEnd := min(end, info.Size())
+		if off < zeroEnd {
+			zeros := make([]byte, 64*1024)
+			for pos := off; pos < zeroEnd; {
+				step := min(zeroEnd-pos, int64(len(zeros)))
+				if _, werr := f.WriteAt(zeros[:step], pos); werr != nil {
+					return mapOSError(werr)
+				}
+				pos += step
+			}
+		}
+		if mode&inofs.FallocKeepSize == 0 && end > info.Size() {
+			return mapOSError(f.Truncate(end))
+		}
+		return nil
+	}
 	end := off + length
 	if mode&inofs.FallocKeepSize == 0 && end > info.Size() {
 		return mapOSError(f.Truncate(end))

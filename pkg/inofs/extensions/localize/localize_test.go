@@ -825,8 +825,8 @@ func TestRenameAllFourDirections(t *testing.T) {
 	if err := l.Rename(ctx, nmDir.Ino, "pkgA", nmDir.Ino, "existing.js", inofs.RenameNoReplace); !errors.Is(err, inofs.ErrExist) {
 		t.Fatalf("local RenameNoReplace existing = %v, want ErrExist", err)
 	}
-	if err := l.Rename(ctx, nmDir.Ino, "pkgA", nmDir.Ino, "existing.js", inofs.RenameExchange); !errors.Is(err, inofs.ErrNoSys) {
-		t.Fatalf("local RenameExchange = %v, want ErrNoSys", err)
+	if err := l.Rename(ctx, nmDir.Ino, "pkgA", nmDir.Ino, "existing.js", inofs.RenameExchange); !errors.Is(err, inofs.ErrInvalid) {
+		t.Fatalf("local RenameExchange = %v, want ErrInvalid", err)
 	}
 	if err := l.Rename(ctx, nmDir.Ino, "pkgA", nmDir.Ino, "pkgB", 0); err != nil {
 		t.Fatalf("local->local dir rename: %v", err)
@@ -885,8 +885,8 @@ func TestRenameAllFourDirections(t *testing.T) {
 	if err := l.Rename(ctx, nmDir.Ino, "existing.js", repoDir.Ino, "occupied.txt", inofs.RenameNoReplace); !errors.Is(err, inofs.ErrExist) {
 		t.Fatalf("local->remote RenameNoReplace = %v, want ErrExist", err)
 	}
-	if err := l.Rename(ctx, nmDir.Ino, "existing.js", repoDir.Ino, "occupied.txt", inofs.RenameExchange); !errors.Is(err, inofs.ErrNoSys) {
-		t.Fatalf("local->remote RenameExchange = %v, want ErrNoSys", err)
+	if err := l.Rename(ctx, nmDir.Ino, "existing.js", repoDir.Ino, "occupied.txt", inofs.RenameExchange); !errors.Is(err, inofs.ErrInvalid) {
+		t.Fatalf("local->remote RenameExchange = %v, want ErrInvalid", err)
 	}
 	// Overwrite remote file from local.
 	quotaBefore := l.OverlayQuotaUsed()

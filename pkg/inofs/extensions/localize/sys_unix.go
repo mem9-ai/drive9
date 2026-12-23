@@ -89,6 +89,7 @@ func fillLocalAttr(attr *inofs.Attr, info iofs.FileInfo, defaultUID, defaultGID 
 	attr.Nlink = uint32(st.Nlink)
 	attr.UID = st.Uid
 	attr.GID = st.Gid
+	attr.HasOwner = true
 	attr.Rdev = uint32(st.Rdev)
 	atime, mtime, ctime := statTimes(st)
 	attr.Atime = atime
@@ -259,8 +260,10 @@ func mapOSError(err error) error {
 		return inofs.ErrInvalid
 	case errors.Is(err, syscall.ENAMETOOLONG):
 		return inofs.ErrNameTooLong
-	case errors.Is(err, syscall.ENOSYS), errors.Is(err, syscall.ENOTSUP), errors.Is(err, syscall.EOPNOTSUPP):
+	case errors.Is(err, syscall.ENOSYS):
 		return inofs.ErrNoSys
+	case errors.Is(err, syscall.ENOTSUP), errors.Is(err, syscall.EOPNOTSUPP):
+		return inofs.ErrNotSup
 	case errors.Is(err, syscall.EROFS):
 		return inofs.ErrReadOnly
 	case errors.Is(err, syscall.EXDEV):

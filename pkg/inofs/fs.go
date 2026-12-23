@@ -73,6 +73,11 @@ type FallocateFS interface {
 	Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error
 }
 
+// AccessFS checks POSIX permission bits on an inode for the caller in ctx.
+type AccessFS interface {
+	Access(ctx context.Context, ino uint64, mask uint32) error
+}
+
 // BatchCreator creates multiple nodes in a single RPC.
 type BatchCreator interface {
 	BatchCreate(ctx context.Context, items []BatchCreateItem) ([]BatchCreateResult, error)
@@ -337,6 +342,19 @@ func IsWriteFlags(flags uint32) bool {
 	return acc == os.O_WRONLY || acc == os.O_RDWR || (int(flags)&(os.O_TRUNC|os.O_APPEND|os.O_CREATE)) != 0
 }
 
+// ForwardAccess invokes AccessFS on fs if available, otherwise verifies inode
+// existence via GetAttr.
+func ForwardAccess(ctx context.Context, fs Filesystem, ino uint64, mask uint32) error {
+	if fs == nil {
+		return ErrNoSys
+	}
+	if afs, ok := fs.(AccessFS); ok {
+		return afs.Access(ctx, ino, mask)
+	}
+	_, err := fs.GetAttr(ctx, ino)
+	return err
+}
+
 // ForwardBatchCreate invokes BatchCreator on fs if available, otherwise falls
 // back to individual Create/Mkdir/Symlink/WriteAt operations.
 func ForwardBatchCreate(ctx context.Context, fs Filesystem, items []BatchCreateItem) ([]BatchCreateResult, error) {
@@ -413,7 +431,7 @@ func ForwardWriteSegments(ctx context.Context, fs Filesystem, ino uint64, segmen
 }
 
 // ForwardFallocate invokes FallocateFS on fs if available, otherwise emulates
-// standard preallocation and hole punching via SetAttr and WriteAt.
+// standard preallocation, hole punching, and zero-range via SetAttr and WriteAt.
 func ForwardFallocate(ctx context.Context, fs Filesystem, ino uint64, off, length int64, mode uint32) error {
 	if fa, ok := fs.(FallocateFS); ok {
 		return fa.Fallocate(ctx, ino, off, length, mode)
@@ -421,8 +439,11 @@ func ForwardFallocate(ctx context.Context, fs Filesystem, ino uint64, off, lengt
 	if off < 0 || length < 0 {
 		return ErrInvalid
 	}
-	if mode&^(FallocKeepSize|FallocPunchHole) != 0 {
-		return ErrNoSys
+	if mode&^(FallocKeepSize|FallocPunchHole|FallocZeroRange) != 0 {
+		return ErrNotSup
+	}
+	if mode&FallocPunchHole != 0 && mode&FallocZeroRange != 0 {
+		return ErrNotSup
 	}
 	attr, err := fs.GetAttr(ctx, ino)
 	if err != nil {
@@ -438,29 +459,41 @@ func ForwardFallocate(ctx context.Context, fs Filesystem, ino uint64, off, lengt
 		if mode&FallocKeepSize == 0 {
 			return ErrInvalid
 		}
-		end := off + length
-		if end > attr.Size {
-			end = attr.Size
-		}
+		end := min(off+length, attr.Size)
 		if off < end {
-			zeros := make([]byte, 64*1024)
-			for pos := off; pos < end; {
-				step := end - pos
-				if step > int64(len(zeros)) {
-					step = int64(len(zeros))
-				}
-				if _, werr := fs.WriteAt(ctx, ino, pos, zeros[:step]); werr != nil {
-					return werr
-				}
-				pos += step
-			}
+			return writeZeroRange(ctx, fs, ino, off, end)
 		}
 		return nil
 	}
 	end := off + length
+	if mode&FallocZeroRange != 0 {
+		zeroEnd := min(end, attr.Size)
+		if off < zeroEnd {
+			if err := writeZeroRange(ctx, fs, ino, off, zeroEnd); err != nil {
+				return err
+			}
+		}
+		if mode&FallocKeepSize == 0 && end > attr.Size {
+			_, err = fs.SetAttr(ctx, ino, SetAttrRequest{Size: &end})
+			return err
+		}
+		return nil
+	}
 	if mode&FallocKeepSize == 0 && end > attr.Size {
 		_, err = fs.SetAttr(ctx, ino, SetAttrRequest{Size: &end})
 		return err
+	}
+	return nil
+}
+
+func writeZeroRange(ctx context.Context, fs Filesystem, ino uint64, start, end int64) error {
+	zeros := make([]byte, 64*1024)
+	for pos := start; pos < end; {
+		step := min(end-pos, int64(len(zeros)))
+		if _, err := fs.WriteAt(ctx, ino, pos, zeros[:step]); err != nil {
+			return err
+		}
+		pos += step
 	}
 	return nil
 }

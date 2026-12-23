@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -94,10 +95,15 @@ type mockV2Server struct {
 	batchReadCalls    atomic.Int32
 	copyRangeCalls    atomic.Int32
 
-	hookMu      sync.RWMutex
-	onReadPlan  func(req client.V2MetaReadPlanRequest)
-	onS3Get     func(key string, r *http.Request)
-	onCopyRange func(w http.ResponseWriter, req client.V2MetaCopyRangeRequest) bool
+	hookMu            sync.RWMutex
+	onReadPlan        func(req client.V2MetaReadPlanRequest)
+	onS3Get           func(key string, r *http.Request)
+	beforeS3Put       func(w http.ResponseWriter, key string) bool
+	onCopyRange       func(w http.ResponseWriter, req client.V2MetaCopyRangeRequest) bool
+	onAllocWrite      func(req client.V2MetaAllocWriteRequest)
+	beforeAllocWrite  func(w http.ResponseWriter, req client.V2MetaAllocWriteRequest) bool
+	onCommitWrite     func(req client.V2MetaCommitWriteRequest)
+	beforeCommitWrite func(w http.ResponseWriter, req client.V2MetaCommitWriteRequest) bool
 
 	sseMu      sync.Mutex
 	sseClients map[chan string]struct{}
@@ -394,6 +400,12 @@ func (m *mockV2Server) serveS3(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimPrefix(r.URL.Path, "/s3/")
 	if r.Method == http.MethodPut {
 		m.putBlockCalls.Add(1)
+		m.hookMu.RLock()
+		beforePut := m.beforeS3Put
+		m.hookMu.RUnlock()
+		if beforePut != nil && beforePut(w, key) {
+			return
+		}
 		if r.URL.Query().Get("token") == "stale" && m.expirePutOnce.Add(-1) >= 0 {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = io.WriteString(w, "presign expired")
@@ -1145,10 +1157,21 @@ func (m *mockV2Server) handleBatchCreate(w http.ResponseWriter, r *http.Request)
 			}
 			continue
 		}
-		if _, exists := parent.children[it.Name]; exists && it.Exclusive {
+		if !it.Exclusive && it.InitialInlineDataBase64 != "" {
 			results[i] = client.V2MetaBatchCreateResult{
-				Error: &client.V2MetaErrorResponse{Code: client.V2MetaErrCodeAlreadyExists, Errno: 17, Message: "already exists"},
+				Error: &client.V2MetaErrorResponse{Code: client.V2MetaErrCodeInvalidArgument, Errno: 22, Message: "initial inline data requires exclusive create"},
 			}
+			continue
+		}
+		if existingID, exists := parent.children[it.Name]; exists {
+			if it.Exclusive {
+				results[i] = client.V2MetaBatchCreateResult{
+					Error: &client.V2MetaErrorResponse{Code: client.V2MetaErrCodeAlreadyExists, Errno: 17, Message: "already exists"},
+				}
+				continue
+			}
+			a := m.attrLocked(m.nodes[existingID])
+			results[i] = client.V2MetaBatchCreateResult{Attr: &a}
 			continue
 		}
 		nowMs := time.Now().UnixMilli()
@@ -1187,6 +1210,16 @@ func (m *mockV2Server) handleAllocWrite(w http.ResponseWriter, r *http.Request) 
 	m.allocWriteCalls.Add(1)
 	var req client.V2MetaAllocWriteRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	m.hookMu.RLock()
+	hook := m.onAllocWrite
+	before := m.beforeAllocWrite
+	m.hookMu.RUnlock()
+	if hook != nil {
+		hook(req)
+	}
+	if before != nil && before(w, req) {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n, ok := m.nodes[req.NodeID]
@@ -1198,13 +1231,59 @@ func (m *mockV2Server) handleAllocWrite(w http.ResponseWriter, r *http.Request) 
 		writeV2Err(w, http.StatusConflict, client.V2MetaErrCodeRevisionConflict, 11, "revision conflict")
 		return
 	}
+	if req.NewSize < 0 {
+		writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, "negative new_size")
+		return
+	}
+	if m.caps.MaxCommitWrites > 0 && len(req.Blocks) > m.caps.MaxCommitWrites {
+		writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, "too many dirty blocks")
+		return
+	}
+	// Mirror real server V2MetaAllocWrite + prepareExtentPatchBlocks invariants.
+	seenOff := make(map[uint64]struct{}, len(req.Blocks))
+	distinctSizes := make(map[string]int64, len(req.Blocks))
+	for i, blk := range req.Blocks {
+		if blk.Size < 1 || blk.Size > m.caps.MaxBlockSize {
+			writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, fmt.Sprintf("block[%d] size %d out of range [1,%d]", i, blk.Size, m.caps.MaxBlockSize))
+			return
+		}
+		if int64(blk.Off)+blk.Size > m.caps.ChunkWindowSize {
+			writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, fmt.Sprintf("block[%d] off+size exceeds chunk window", i))
+			return
+		}
+		startOff := int64(blk.Chunk)*m.caps.ChunkWindowSize + int64(blk.Off)
+		if startOff+blk.Size > req.NewSize {
+			writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, fmt.Sprintf("block[%d] writes beyond new_size (%d > %d)", i, startOff+blk.Size, req.NewSize))
+			return
+		}
+		keyOff := uint64(blk.Chunk)<<32 | uint64(blk.Off)
+		if _, dup := seenOff[keyOff]; dup {
+			writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, fmt.Sprintf("block[%d] duplicate (chunk=%d, off=%d)", i, blk.Chunk, blk.Off))
+			return
+		}
+		seenOff[keyOff] = struct{}{}
+		if prev, exists := distinctSizes[blk.SHA256]; exists && prev != blk.Size {
+			writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, fmt.Sprintf("block[%d] conflicting size for sha256", i))
+			return
+		}
+		distinctSizes[blk.SHA256] = blk.Size
+	}
+	var distinctTotal int64
+	for _, sz := range distinctSizes {
+		distinctTotal += sz
+	}
+	if distinctTotal > req.NewSize {
+		writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, fmt.Sprintf("distinct block budget %d > new_size %d", distinctTotal, req.NewSize))
+		return
+	}
+
 	uploadID := m.nextNodeIDLocked("up")
 	sess := &mockUploadSession{
 		uploadID: uploadID,
 		nodeID:   req.NodeID,
 		rev:      req.ExpectedRevision,
 		newSize:  req.NewSize,
-		blocks:   make(map[string]int64),
+		blocks:   make(map[string]int64, len(distinctSizes)),
 	}
 	outBlocks := make([]client.V2MetaWriteBlock, len(req.Blocks))
 	for i, blk := range req.Blocks {
@@ -1266,6 +1345,16 @@ func (m *mockV2Server) handleAllocWriteRefresh(w http.ResponseWriter, r *http.Re
 func (m *mockV2Server) handleCommitWrite(w http.ResponseWriter, r *http.Request) {
 	var req client.V2MetaCommitWriteRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	m.hookMu.RLock()
+	hook := m.onCommitWrite
+	before := m.beforeCommitWrite
+	m.hookMu.RUnlock()
+	if hook != nil {
+		hook(req)
+	}
+	if before != nil && before(w, req) {
+		return
+	}
 
 	if req.Mode == client.V2MetaCommitPatchExtent {
 		if m.compactFailOnce.Add(-1) >= 0 {
@@ -1330,6 +1419,46 @@ func (m *mockV2Server) handleCommitWrite(w http.ResponseWriter, r *http.Request)
 		copy(n.data[req.InlineOffset:], data)
 		n.revision++
 	case client.V2MetaCommitPatchExtent:
+		if m.caps.MaxCommitWrites > 0 && len(req.Slices) > m.caps.MaxCommitWrites {
+			writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, "too many commit slices")
+			return
+		}
+		sess, sessOK := m.uploads[req.UploadID]
+		if !sessOK || sess.nodeID != req.NodeID {
+			writeV2Err(w, http.StatusGone, client.V2MetaErrCodeUploadExpired, 116, "unknown upload_id")
+			return
+		}
+		if req.NewSize != sess.newSize {
+			writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, "new_size mismatch with alloc-write")
+			return
+		}
+		for i, sl := range req.Slices {
+			if sl.Len == 0 || sl.BlockSize <= 0 || sl.BlockSize > m.caps.MaxBlockSize || int64(sl.BOff)+int64(sl.Len) > sl.BlockSize {
+				writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, fmt.Sprintf("slice[%d] invalid block bounds", i))
+				return
+			}
+			if int64(sl.Off)+int64(sl.Len) > m.caps.ChunkWindowSize ||
+				int64(sl.Chunk)*m.caps.ChunkWindowSize+int64(sl.Off)+int64(sl.Len) > req.NewSize {
+				writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, fmt.Sprintf("slice[%d] exceeds chunk or new_size", i))
+				return
+			}
+			sha := strings.TrimPrefix(sl.BlockKey, "x/")
+			authSize, authorized := sess.blocks[sha]
+			if !authorized || authSize != sl.BlockSize {
+				writeV2Err(w, http.StatusForbidden, client.V2MetaErrCodeAccessDenied, 13, fmt.Sprintf("slice[%d] unauthorized block %s", i, sl.BlockKey))
+				return
+			}
+			blkData, exists := m.objects[sl.BlockKey]
+			if !exists {
+				writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, "missing block "+sl.BlockKey)
+				return
+			}
+			if int64(len(blkData)) != sl.BlockSize {
+				writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, fmt.Sprintf("slice[%d] object length %d != block_size %d", i, len(blkData), sl.BlockSize))
+				return
+			}
+		}
+
 		m.extentCommitCalls.Add(1)
 		if len(n.extents) == 0 && len(n.data) > 0 {
 			sum := sha256.Sum256(n.data)
@@ -1337,17 +1466,19 @@ func (m *mockV2Server) handleCommitWrite(w http.ResponseWriter, r *http.Request)
 			m.objects[bk] = append([]byte(nil), n.data...)
 			n.extents = []mockExtentSpan{{fileOff: 0, length: int64(len(n.data)), blockKey: bk}}
 		}
-		buf := make([]byte, req.NewSize)
-		copy(buf, n.data)
 		extents := clipExtentSpans(n.extents, req.NewSize)
+		useVirtual := n.virtualSize > 0 || req.NewSize > 8<<20
+		var buf []byte
+		if !useVirtual {
+			buf = make([]byte, req.NewSize)
+			copy(buf, n.data)
+		}
 		for _, sl := range req.Slices {
-			blkData, exists := m.objects[sl.BlockKey]
-			if !exists {
-				writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, "missing block "+sl.BlockKey)
-				return
-			}
+			blkData := m.objects[sl.BlockKey]
 			fileOff := int64(sl.Chunk)*m.caps.ChunkWindowSize + int64(sl.Off)
-			copy(buf[fileOff:], blkData[sl.BOff:sl.BOff+sl.Len])
+			if !useVirtual {
+				copy(buf[fileOff:], blkData[sl.BOff:sl.BOff+sl.Len])
+			}
 			extents = overlayExtentSpan(extents, mockExtentSpan{
 				fileOff:  fileOff,
 				length:   int64(sl.Len),
@@ -1357,8 +1488,13 @@ func (m *mockV2Server) handleCommitWrite(w http.ResponseWriter, r *http.Request)
 		}
 		n.storageType = "extent"
 		n.contentLayout = "extent"
-		n.virtualSize = 0
-		n.data = buf
+		if useVirtual {
+			n.virtualSize = req.NewSize
+			n.data = nil
+		} else {
+			n.virtualSize = 0
+			n.data = buf
+		}
 		n.extents = clipExtentSpans(extents, req.NewSize)
 		n.revision++
 	default:
@@ -1619,12 +1755,12 @@ func TestRemoteCRUDHardlinksSymlinksRename(t *testing.T) {
 		t.Fatalf("unexpected SetAttr result: %+v", updated)
 	}
 
-	// Rename file with RenameNoReplace conflict, RenameExchange -> ErrNoSys, then overwrite.
+	// Rename file with RenameNoReplace conflict, RenameExchange -> ErrInvalid, then overwrite.
 	if err := rfs.Rename(ctx, dirAttr.Ino, "alpha.txt", dirAttr.Ino, "alpha-link.txt", inofs.RenameNoReplace); !errors.Is(err, inofs.ErrExist) {
 		t.Fatalf("RenameNoReplace expected ErrExist, got %v", err)
 	}
-	if err := rfs.Rename(ctx, dirAttr.Ino, "alpha.txt", dirAttr.Ino, "alpha-link.txt", inofs.RenameExchange); !errors.Is(err, inofs.ErrNoSys) {
-		t.Fatalf("RenameExchange expected ErrNoSys, got %v", err)
+	if err := rfs.Rename(ctx, dirAttr.Ino, "alpha.txt", dirAttr.Ino, "alpha-link.txt", inofs.RenameExchange); !errors.Is(err, inofs.ErrInvalid) {
+		t.Fatalf("RenameExchange expected ErrInvalid, got %v", err)
 	}
 	if err := rfs.Rename(ctx, dirAttr.Ino, "alpha.txt", dirAttr.Ino, "beta.txt", 0); err != nil {
 		t.Fatalf("Rename file: %v", err)
@@ -2133,4 +2269,890 @@ func TestNodeTableBoundedLRUAndRootPinning(t *testing.T) {
 	if _, ok := nt.nodeID(inos[5]); ok {
 		t.Fatalf("expected forgotten inode %d to be removed", inos[5])
 	}
+}
+
+func TestRemoteExplicitZeroModePreservedAcrossOps(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockV2Server(t)
+	rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+	// Create file with mode 0000 -> must stay 0000 across Create, GetAttr, Lookup, ReadDir.
+	fAttr, f, err := rfs.Create(ctx, inofs.RootIno, "zero.bin", 0, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("create mode 0: %v", err)
+	}
+	_ = f.Release(ctx)
+	if fAttr.Mode != 0 {
+		t.Fatalf("create mode = %#o, want 0", fAttr.Mode)
+	}
+	if st, err := rfs.GetAttr(ctx, fAttr.Ino); err != nil || st.Mode != 0 {
+		t.Fatalf("getattr zero file: attr=%+v err=%v", st, err)
+	}
+	if lk, err := rfs.Lookup(ctx, inofs.RootIno, "zero.bin"); err != nil || lk.Mode != 0 {
+		t.Fatalf("lookup zero file: attr=%+v err=%v", lk, err)
+	}
+
+	// Mkdir with mode 0000 -> must stay 0000.
+	dAttr, err := rfs.Mkdir(ctx, inofs.RootIno, "zerodir", 0)
+	if err != nil || dAttr.Mode != 0 {
+		t.Fatalf("mkdir mode 0: attr=%+v err=%v", dAttr, err)
+	}
+
+	// BatchCreate with mode 0000 -> must stay 0000.
+	bres, err := rfs.BatchCreate(ctx, []inofs.BatchCreateItem{
+		{ParentIno: inofs.RootIno, Name: "batch-zero", Kind: inofs.KindRegular, Mode: 0, Exclusive: true},
+	})
+	if err != nil || len(bres) != 1 || bres[0].Err != nil || bres[0].Attr.Mode != 0 {
+		t.Fatalf("batchcreate mode 0: res=%+v err=%v", bres, err)
+	}
+
+	// SetAttr to non-zero clears zero-mode tracking; SetAttr back to 0 restores it.
+	m600 := uint32(0o600)
+	if st, err := rfs.SetAttr(ctx, fAttr.Ino, inofs.SetAttrRequest{Mode: &m600}); err != nil || st.Mode != 0o600 {
+		t.Fatalf("chmod 0600: attr=%+v err=%v", st, err)
+	}
+	m0 := uint32(0)
+	if st, err := rfs.SetAttr(ctx, fAttr.Ino, inofs.SetAttrRequest{Mode: &m0}); err != nil || st.Mode != 0 {
+		t.Fatalf("chmod 0000: attr=%+v err=%v", st, err)
+	}
+	if st, err := rfs.GetAttr(ctx, fAttr.Ino); err != nil || st.Mode != 0 {
+		t.Fatalf("getattr after chmod 0000: attr=%+v err=%v", st, err)
+	}
+}
+
+/* Packed Extent Blocks and Slice Batching Tests */
+
+func TestRemotePackedExtentRandomSmallWritesSinglePut(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockV2Server(t)
+	srv.mu.Lock()
+	srv.caps.MaxBlockSize = 4 << 20
+	srv.caps.ChunkWindowSize = 64 << 20
+	srv.caps.MaxCommitWrites = 10000
+	srv.readPlanLimit = 1024
+	srv.mu.Unlock()
+
+	var (
+		allocMu     sync.Mutex
+		allocBlocks []client.V2MetaDirtyBlock
+		commitSlice []client.V2MetaSlice
+	)
+	srv.hookMu.Lock()
+	srv.onAllocWrite = func(req client.V2MetaAllocWriteRequest) {
+		allocMu.Lock()
+		allocBlocks = append([]client.V2MetaDirtyBlock(nil), req.Blocks...)
+		allocMu.Unlock()
+	}
+	srv.onCommitWrite = func(req client.V2MetaCommitWriteRequest) {
+		if req.Mode == client.V2MetaCommitPatchExtent {
+			allocMu.Lock()
+			commitSlice = append([]client.V2MetaSlice(nil), req.Slices...)
+			allocMu.Unlock()
+		}
+	}
+	srv.hookMu.Unlock()
+
+	rfs := newTestRemoteFS(t, srv, Config{
+		Exclusive:           true,
+		UploadConcurrency:   8,
+		BlockCacheDir:       t.TempDir(),
+		BlockCacheFreeRatio: -1,
+	})
+
+	attr, fh, err := rfs.Create(ctx, inofs.RootIno, "rand4k.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	_ = fh.Release(ctx)
+
+	// 500 non-contiguous 4 KiB writes spaced 12 KiB apart (total payload = 2000 KiB <= 4 MiB).
+	const (
+		numWrites = 500
+		writeSize = 4096
+		stride    = 12 * 1024
+	)
+	segs := make([]inofs.WriteSegment, numWrites)
+	for i := range numWrites {
+		data := make([]byte, writeSize)
+		for j := range data {
+			data[j] = byte((i*37 + j*13 + 7) & 0xff)
+		}
+		segs[i] = inofs.WriteSegment{
+			Offset: int64(i) * stride,
+			Data:   data,
+		}
+	}
+
+	committed, err := rfs.WriteSegments(ctx, attr.Ino, segs, nil)
+	if err != nil {
+		t.Fatalf("WriteSegments 500 random 4KiB writes: %v", err)
+	}
+	wantSize := int64(numWrites-1)*stride + writeSize
+	if committed.Size != wantSize {
+		t.Fatalf("committed size = %d, want %d", committed.Size, wantSize)
+	}
+
+	// All 500 random 4 KiB segments must pack into 1 single alloc-write block and 1 single S3 PUT.
+	if got := srv.allocWriteCalls.Load(); got != 1 {
+		t.Fatalf("alloc-write RPCs = %d, want 1", got)
+	}
+	if got := srv.putBlockCalls.Load(); got != 1 {
+		t.Fatalf("S3 PUT count = %d, want 1", got)
+	}
+	if got := srv.extentCommitCalls.Load(); got != 1 {
+		t.Fatalf("commit-write RPCs = %d, want 1", got)
+	}
+
+	allocMu.Lock()
+	if len(allocBlocks) != 1 || allocBlocks[0].Size != numWrites*writeSize {
+		allocMu.Unlock()
+		t.Fatalf("alloc-write blocks = %+v, want 1 packed block of %d bytes", allocBlocks, numWrites*writeSize)
+	}
+	if len(commitSlice) != numWrites {
+		allocMu.Unlock()
+		t.Fatalf("commit slices = %d, want %d", len(commitSlice), numWrites)
+	}
+	sharedKey := commitSlice[0].BlockKey
+	for i, sl := range commitSlice {
+		if sl.BlockKey != sharedKey {
+			allocMu.Unlock()
+			t.Fatalf("slice[%d] BlockKey = %s, want shared %s", i, sl.BlockKey, sharedKey)
+		}
+		if sl.BOff != uint32(i*writeSize) || sl.Len != writeSize {
+			allocMu.Unlock()
+			t.Fatalf("slice[%d] BOff=%d Len=%d, want BOff=%d Len=%d", i, sl.BOff, sl.Len, i*writeSize, writeSize)
+		}
+	}
+	allocMu.Unlock()
+
+	// Read back every written 4 KiB segment AND verify holes between them are zeroed.
+	// Because uploadAllocatedBlocks warmed the packed block in blockCache, all reads
+	// should hit blockCache with 0 S3 GETs.
+	getsBefore := srv.getRangeCalls.Load()
+	readBuf := make([]byte, stride)
+	zeroHole := make([]byte, stride-writeSize)
+	for i := range numWrites {
+		off := int64(i) * stride
+		wantLen := stride
+		if i == numWrites-1 {
+			wantLen = writeSize
+		}
+		n, rerr := rfs.ReadAt(ctx, attr.Ino, off, readBuf[:wantLen])
+		if rerr != nil || n != wantLen {
+			t.Fatalf("ReadAt[%d] at %d: n=%d err=%v", i, off, n, rerr)
+		}
+		if !bytes.Equal(readBuf[:writeSize], segs[i].Data) {
+			t.Fatalf("ReadAt[%d] data mismatch at offset %d", i, off)
+		}
+		if wantLen > writeSize && !bytes.Equal(readBuf[writeSize:wantLen], zeroHole) {
+			t.Fatalf("ReadAt[%d] hole after offset %d was not zeroed", i, off)
+		}
+	}
+	if delta := srv.getRangeCalls.Load() - getsBefore; delta != 0 {
+		t.Fatalf("expected 0 S3 GETs from warmed packed blockCache, got %d", delta)
+	}
+
+	// Also verify cold read path (no blockCache) reads packed BOff ranges cleanly from S3.
+	rfsCold := newTestRemoteFS(t, srv, Config{Exclusive: true})
+	coldAttr, err := rfsCold.Lookup(ctx, inofs.RootIno, "rand4k.bin")
+	if err != nil {
+		t.Fatalf("cold Lookup: %v", err)
+	}
+	for _, idx := range []int{0, 1, 123, 333, numWrites - 1} {
+		got := make([]byte, writeSize)
+		n, rerr := rfsCold.ReadAt(ctx, coldAttr.Ino, segs[idx].Offset, got)
+		if rerr != nil || n != writeSize || !bytes.Equal(got, segs[idx].Data) {
+			t.Fatalf("cold ReadAt[%d] mismatch: n=%d err=%v", idx, n, rerr)
+		}
+	}
+}
+
+func TestRemotePackedExtentMixedLargeSmallAcrossChunkBoundaries(t *testing.T) {
+	ctx := context.Background()
+
+	// Part 1: Real production geometry (4 MiB max block, 64 MiB chunk window) with
+	// mixed full 4 MiB writes and small random writes straddling the 64 MiB chunk boundary.
+	t.Run("64MiB_chunk_boundary_mixed_large_and_small", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		srv.mu.Lock()
+		srv.caps.MaxBlockSize = 4 << 20
+		srv.caps.ChunkWindowSize = 64 << 20
+		srv.caps.MaxCommitWrites = 10000
+		srv.readPlanLimit = 512
+		srv.mu.Unlock()
+
+		var allocReqs []client.V2MetaAllocWriteRequest
+		srv.hookMu.Lock()
+		srv.onAllocWrite = func(req client.V2MetaAllocWriteRequest) {
+			allocReqs = append(allocReqs, req)
+		}
+		srv.hookMu.Unlock()
+
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true, UploadConcurrency: 4})
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "mixed64m.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		const (
+			mib4  = 4 << 20
+			mib64 = 64 << 20
+		)
+		fullBlock1 := bytes.Repeat([]byte("L"), mib4)
+		fullBlock2 := bytes.Repeat([]byte("M"), mib4)
+		straddle64M := make([]byte, 16*1024)
+		for i := range straddle64M {
+			straddle64M[i] = byte((i*17 + 3) & 0xff)
+		}
+
+		// Disjoint segments: 4 MiB at 0, small random writes in chunk 0, a 16 KiB write
+		// straddling the 64 MiB chunk boundary, a 4 MiB block in chunk 1, and small writes in chunk 1.
+		segs := []inofs.WriteSegment{
+			{Offset: 0, Data: fullBlock1},
+			{Offset: 10 << 20, Data: bytes.Repeat([]byte("a"), 8192)},
+			{Offset: 20 << 20, Data: bytes.Repeat([]byte("b"), 12288)},
+			{Offset: mib64 - 8192, Data: straddle64M},
+			{Offset: mib64 + mib4, Data: fullBlock2},
+			{Offset: mib64 + 12<<20, Data: bytes.Repeat([]byte("c"), 4096)},
+			{Offset: mib64 + 24<<20, Data: bytes.Repeat([]byte("d"), 4096)},
+		}
+
+		committed, err := rfs.WriteSegments(ctx, attr.Ino, segs, nil)
+		if err != nil {
+			t.Fatalf("WriteSegments mixed 64 MiB: %v", err)
+		}
+		wantSize := int64(mib64 + 24<<20 + 4096)
+		if committed.Size != wantSize {
+			t.Fatalf("size = %d, want %d", committed.Size, wantSize)
+		}
+
+		// Verify gap-free virtual cursor across alloc-write blocks.
+		if len(allocReqs) != 1 {
+			t.Fatalf("allocWrite calls = %d, want 1", len(allocReqs))
+		}
+		var vPos int64
+		for i, blk := range allocReqs[0].Blocks {
+			gotStart := int64(blk.Chunk)*mib64 + int64(blk.Off)
+			if gotStart != vPos {
+				t.Fatalf("block[%d] virtual start = %d, want gap-free %d", i, gotStart, vPos)
+			}
+			vPos += blk.Size
+		}
+		var wantTotal int64
+		for _, s := range segs {
+			wantTotal += int64(len(s.Data))
+		}
+		if vPos != wantTotal {
+			t.Fatalf("total packed bytes = %d, want %d", vPos, wantTotal)
+		}
+		// 2 full 4 MiB blocks + 2 packed small blocks (chunk0 smalls flushed before fullBlock2, plus chunk1 smalls) = 4 blocks (down from 8 pieces).
+		if len(allocReqs[0].Blocks) >= 8 {
+			t.Fatalf("expected packing to coalesce small writes, got %d blocks", len(allocReqs[0].Blocks))
+		}
+
+		// Read back every written segment (including the straddling 64 MiB write) and verify exact bytes.
+		for i, seg := range segs {
+			got := make([]byte, len(seg.Data))
+			n, rerr := rfs.ReadAt(ctx, attr.Ino, seg.Offset, got)
+			if rerr != nil || n != len(seg.Data) || !bytes.Equal(got, seg.Data) {
+				t.Fatalf("ReadAt seg[%d] at %d: n=%d err=%v mismatch", i, seg.Offset, n, rerr)
+			}
+		}
+	})
+
+	// Part 2: Small geometry (MaxBlockSize=32, ChunkWindowSize=64) stressing virtual chunk
+	// boundary splits, flush-before-split, and exact-size fills where totalBytes == newSize.
+	t.Run("virtual_chunk_boundary_splits_zero_gaps", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		srv.mu.Lock()
+		srv.caps.MaxBlockSize = 32
+		srv.caps.ChunkWindowSize = 64
+		srv.caps.MaxCommitWrites = 1000
+		srv.readPlanLimit = 64
+		srv.mu.Unlock()
+
+		var allocReqs []client.V2MetaAllocWriteRequest
+		srv.hookMu.Lock()
+		srv.onAllocWrite = func(req client.V2MetaAllocWriteRequest) {
+			allocReqs = append(allocReqs, req)
+		}
+		srv.hookMu.Unlock()
+
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "vsplit.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		// Craft disjoint segments whose packed cumulative length repeatedly crosses 64-byte
+		// virtual chunk boundaries mid-piece and triggers both curBuf flush-before-split
+		// (need > remInBlock && need <= remInChunk; and remInBlock < remInChunk < need)
+		// and exact boundary splits (need > remInChunk && remInBlock >= remInChunk).
+		lengths := []int{20, 25, 10, 15, 29, 7, 25, 30, 18, 22, 11, 27, 13}
+		segs := make([]inofs.WriteSegment, len(lengths))
+		var off int64
+		var expected []byte
+		for i, l := range lengths {
+			data := make([]byte, l)
+			for j := range data {
+				data[j] = byte((i*29 + j*7 + 1) & 0xff)
+			}
+			// Leave small 1-byte holes between some segments and pack tightly on others.
+			segs[i] = inofs.WriteSegment{Offset: off, Data: data}
+			expected = append(expected, data...)
+			off += int64(l)
+			if i%2 == 0 {
+				expected = append(expected, 0)
+				off++
+			}
+		}
+
+		// Also test exact zero-hole tight fill (totalBytes == newSize) where ANY virtual gap
+		// would immediately fail server's startOff+Size <= NewSize check!
+		tightSize := int64(len(expected))
+		if _, err := rfs.WriteSegments(ctx, attr.Ino, segs, &tightSize); err != nil {
+			t.Fatalf("WriteSegments virtual chunk splits: %v", err)
+		}
+		got := make([]byte, len(expected))
+		n, err := rfs.ReadAt(ctx, attr.Ino, 0, got)
+		if err != nil || n != len(expected) || !bytes.Equal(got, expected) {
+			t.Fatalf("ReadAt vsplit mismatch: n=%d err=%v", n, err)
+		}
+
+		// Verify strictly zero gaps in every alloc-write request.
+		for rIdx, req := range allocReqs {
+			var vPos int64
+			for bIdx, blk := range req.Blocks {
+				start := int64(blk.Chunk)*64 + int64(blk.Off)
+				if start != vPos {
+					t.Fatalf("req[%d].block[%d] start=%d want %d (gap detected)", rIdx, bIdx, start, vPos)
+				}
+				vPos += blk.Size
+			}
+		}
+	})
+}
+
+func TestRemoteExtentSliceBatchingGrowAndShrink(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Exceed default maxExtentSlicesPerCommit (2048): 2,500 disjoint small segments
+	// must split into 2 sequential commits and preserve final grown expectedSize.
+	t.Run("over_2048_slices_grow", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		srv.mu.Lock()
+		srv.caps.MaxBlockSize = 4 << 20
+		srv.caps.ChunkWindowSize = 64 << 20
+		srv.caps.MaxCommitWrites = 10000
+		srv.readPlanLimit = 4096
+		srv.mu.Unlock()
+
+		var (
+			mu          sync.Mutex
+			commitSizes []int64
+			sliceCounts []int
+		)
+		srv.hookMu.Lock()
+		srv.onCommitWrite = func(req client.V2MetaCommitWriteRequest) {
+			if req.Mode == client.V2MetaCommitPatchExtent {
+				mu.Lock()
+				commitSizes = append(commitSizes, req.NewSize)
+				sliceCounts = append(sliceCounts, len(req.Slices))
+				mu.Unlock()
+			}
+		}
+		srv.hookMu.Unlock()
+
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true, UploadConcurrency: 4})
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "batched-grow.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		const (
+			numSegs = 2500
+			segLen  = 256
+			stride  = 512
+		)
+		segs := make([]inofs.WriteSegment, numSegs)
+		for i := range numSegs {
+			d := make([]byte, segLen)
+			for j := range d {
+				d[j] = byte((i*19 + j*5 + 11) & 0xff)
+			}
+			segs[i] = inofs.WriteSegment{Offset: int64(i) * stride, Data: d}
+		}
+		// Request trailing zero-filled grow beyond maxEnd.
+		wantSize := int64(numSegs)*stride + 4096
+		committed, err := rfs.WriteSegments(ctx, attr.Ino, segs, &wantSize)
+		if err != nil {
+			t.Fatalf("WriteSegments 2500 segments: %v", err)
+		}
+		if committed.Size != wantSize {
+			t.Fatalf("final size = %d, want %d", committed.Size, wantSize)
+		}
+		if commits := srv.extentCommitCalls.Load(); commits != 2 {
+			t.Fatalf("extent commits = %d, want 2 (2048 + 452)", commits)
+		}
+		// Each batch packs all its 256-byte slices into 1 single S3 block (2 total PUTs instead of 2500!).
+		if puts := srv.putBlockCalls.Load(); puts != 2 {
+			t.Fatalf("S3 PUTs = %d, want 2 (1 per batch)", puts)
+		}
+
+		mu.Lock()
+		if len(sliceCounts) != 2 || sliceCounts[0] > maxExtentSlicesPerCommit || sliceCounts[1] > maxExtentSlicesPerCommit {
+			mu.Unlock()
+			t.Fatalf("sliceCounts = %v, want 2 batches each <= %d", sliceCounts, maxExtentSlicesPerCommit)
+		}
+		if commitSizes[0] >= wantSize || commitSizes[1] != wantSize {
+			mu.Unlock()
+			t.Fatalf("commitSizes = %v, want intermediate < %d and final == %d", commitSizes, wantSize, wantSize)
+		}
+		mu.Unlock()
+
+		// Spot-check segments from batch 0, batch 1, and trailing zero-filled region.
+		for _, idx := range []int{0, 1024, 2047, 2048, numSegs - 1} {
+			buf := make([]byte, segLen)
+			n, rerr := rfs.ReadAt(ctx, attr.Ino, segs[idx].Offset, buf)
+			if rerr != nil || n != segLen || !bytes.Equal(buf, segs[idx].Data) {
+				t.Fatalf("ReadAt seg[%d]: n=%d err=%v mismatch", idx, n, rerr)
+			}
+		}
+		tail := make([]byte, 4096)
+		n, err := rfs.ReadAt(ctx, attr.Ino, wantSize-4096, tail)
+		if err != nil || n != 4096 || !bytes.Equal(tail, make([]byte, 4096)) {
+			t.Fatalf("trailing grow zero check failed: n=%d err=%v", n, err)
+		}
+	})
+
+	// 2. Multi-batch commit with shrink on an existing larger file AND small MaxCommitWrites
+	// where virtual chunk boundary splits happen right next to the slice limit:
+	// intermediate batches must NEVER truncate early, preserving untouched existing bytes
+	// inside [0, expectedSize) while applying the shrink cleanly on the final batch.
+	t.Run("batched_shrink_and_boundary_cap", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		srv.mu.Lock()
+		srv.caps.MaxBlockSize = 32
+		srv.caps.ChunkWindowSize = 64
+		srv.caps.MaxCommitWrites = 12
+		srv.readPlanLimit = 256
+		srv.mu.Unlock()
+
+		var (
+			mu          sync.Mutex
+			commitSizes []int64
+			sliceCounts []int
+		)
+		srv.hookMu.Lock()
+		srv.onCommitWrite = func(req client.V2MetaCommitWriteRequest) {
+			if req.Mode == client.V2MetaCommitPatchExtent {
+				mu.Lock()
+				commitSizes = append(commitSizes, req.NewSize)
+				sliceCounts = append(sliceCounts, len(req.Slices))
+				mu.Unlock()
+			}
+		}
+		srv.hookMu.Unlock()
+
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "batched-shrink.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		// Seed existing 1000-byte extent file filled with 'E'.
+		orig := bytes.Repeat([]byte("E"), 1000)
+		origSize := int64(len(orig))
+		if _, err := rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: orig}}, &origSize); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+
+		mu.Lock()
+		commitSizes = nil
+		sliceCounts = nil
+		mu.Unlock()
+
+		// Write 30 disjoint 7-byte segments across [0, 600) while shrinking file from 1000 -> 600.
+		// With MaxCommitWrites=12 and ChunkWindowSize=64, 7-byte pieces cross 64-byte virtual
+		// chunk boundaries mid-batch, exercising the slicesNeeded <= maxSlices guard.
+		want := append([]byte(nil), orig[:600]...)
+		segs := make([]inofs.WriteSegment, 30)
+		for i := range 30 {
+			off := int64(i * 19)
+			d := []byte(fmt.Sprintf("P%02dxxxx", i))
+			segs[i] = inofs.WriteSegment{Offset: off, Data: d}
+			copy(want[off:], d)
+		}
+		shrinkSize := int64(600)
+		committed, err := rfs.WriteSegments(ctx, attr.Ino, segs, &shrinkSize)
+		if err != nil {
+			t.Fatalf("WriteSegments batched shrink: %v", err)
+		}
+		if committed.Size != shrinkSize {
+			t.Fatalf("final size = %d, want %d", committed.Size, shrinkSize)
+		}
+
+		mu.Lock()
+		if len(commitSizes) < 3 {
+			mu.Unlock()
+			t.Fatalf("expected >= 3 batched commits with MaxCommitWrites=12, got %d (%v)", len(commitSizes), sliceCounts)
+		}
+		for i, c := range sliceCounts {
+			if c > 12 {
+				mu.Unlock()
+				t.Fatalf("batch[%d] emitted %d slices > MaxCommitWrites (12)", i, c)
+			}
+		}
+		// Intermediate batches must keep original size 1000 (never truncating early!);
+		// only the final batch shrinks to 600.
+		for i := 0; i < len(commitSizes)-1; i++ {
+			if commitSizes[i] != 1000 {
+				mu.Unlock()
+				t.Fatalf("intermediate batch[%d] NewSize = %d, want 1000 (no early shrink)", i, commitSizes[i])
+			}
+		}
+		if commitSizes[len(commitSizes)-1] != shrinkSize {
+			mu.Unlock()
+			t.Fatalf("final batch NewSize = %d, want %d", commitSizes[len(commitSizes)-1], shrinkSize)
+		}
+		mu.Unlock()
+
+		got := make([]byte, 700)
+		n, err := rfs.ReadAt(ctx, attr.Ino, 0, got)
+		if err != nil || n != int(shrinkSize) || !bytes.Equal(got[:n], want) {
+			t.Fatalf("ReadAt after batched shrink mismatch: n=%d err=%v", n, err)
+		}
+	})
+}
+
+func TestRemotePackedExtentDedupAndFastPathZeroCopy(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Unit check of packExtentBatch zero-copy fast path:
+	// - single piece -> original (chunk, off), BOff=0, exact backing array pointer (zero copy)
+	// - all full-size blocks (and full blocks + 1 tail) -> original (chunk, off), BOff=0, zero copy
+	t.Run("fast_path_zero_copy", func(t *testing.T) {
+		const (
+			maxBlock    int64 = 4096
+			chunkWindow int64 = 65536
+		)
+		singleBuf := bytes.Repeat([]byte("S"), 123)
+		singlePieces := splitExtentPieces([]inofs.WriteSegment{{Offset: chunkWindow + 500, Data: singleBuf}}, maxBlock, chunkWindow)
+		blocks, refs, consumed := packExtentBatch(singlePieces, maxBlock, chunkWindow, maxExtentSlicesPerCommit)
+		if consumed != 1 || len(blocks) != 1 || len(refs) != 1 {
+			t.Fatalf("single piece: blocks=%d refs=%d consumed=%d", len(blocks), len(refs), consumed)
+		}
+		if blocks[0].chunk != 1 || blocks[0].off != 500 || refs[0].bOff != 0 {
+			t.Fatalf("single piece coordinates: blk=(%d,%d) ref=%+v", blocks[0].chunk, blocks[0].off, refs[0])
+		}
+		if &blocks[0].data[0] != &singleBuf[0] {
+			t.Fatalf("single piece fast path copied data unexpectedly")
+		}
+
+		// All full-size blocks across chunks.
+		full0 := bytes.Repeat([]byte("0"), int(maxBlock))
+		full1 := bytes.Repeat([]byte("1"), int(maxBlock))
+		full2 := bytes.Repeat([]byte("2"), int(maxBlock))
+		fullPieces := splitExtentPieces([]inofs.WriteSegment{
+			{Offset: 0, Data: full0},
+			{Offset: chunkWindow, Data: full1},
+			{Offset: 2*chunkWindow + maxBlock, Data: full2},
+		}, maxBlock, chunkWindow)
+		fBlocks, fRefs, fConsumed := packExtentBatch(fullPieces, maxBlock, chunkWindow, maxExtentSlicesPerCommit)
+		if fConsumed != 3 || len(fBlocks) != 3 || len(fRefs) != 3 {
+			t.Fatalf("full blocks: blocks=%d refs=%d consumed=%d", len(fBlocks), len(fRefs), fConsumed)
+		}
+		wantPtrs := []*byte{&full0[0], &full1[0], &full2[0]}
+		wantChunks := []uint32{0, 1, 2}
+		wantOffs := []uint32{0, 0, uint32(maxBlock)}
+		for i := range 3 {
+			if fBlocks[i].chunk != wantChunks[i] || fBlocks[i].off != wantOffs[i] || fRefs[i].bOff != 0 {
+				t.Fatalf("full block[%d] coords mismatch: blk=(%d,%d) ref=%+v", i, fBlocks[i].chunk, fBlocks[i].off, fRefs[i])
+			}
+			if &fBlocks[i].data[0] != wantPtrs[i] {
+				t.Fatalf("full block[%d] fast path copied data unexpectedly", i)
+			}
+		}
+	})
+
+	// 2. Duplicate content dedup on packed blocks:
+	// - Two identical packed blocks within a single commit upload only once.
+	// - Rewriting the same packed segments skips all S3 PUTs via server SkipUpload.
+	t.Run("packed_block_dedup", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		srv.mu.Lock()
+		srv.caps.MaxBlockSize = 32
+		srv.caps.ChunkWindowSize = 128
+		srv.caps.MaxCommitWrites = 1000
+		srv.readPlanLimit = 64
+		srv.mu.Unlock()
+
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true, UploadConcurrency: 4})
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "dedup-packed.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		// 4 disjoint 16-byte segments: (A, B) packs into 32-byte block [A|B],
+		// and (A, B) again packs into an IDENTICAL 32-byte block [A|B]!
+		partA := bytes.Repeat([]byte("A"), 16)
+		partB := bytes.Repeat([]byte("B"), 16)
+		segs := []inofs.WriteSegment{
+			{Offset: 0, Data: partA},
+			{Offset: 40, Data: partB},
+			{Offset: 100, Data: partA},
+			{Offset: 200, Data: partB},
+		}
+
+		if _, err := rfs.WriteSegments(ctx, attr.Ino, segs, nil); err != nil {
+			t.Fatalf("first packed dedup write: %v", err)
+		}
+		// 4 segments -> 2 packed 32-byte blocks with identical SHA256 -> only 1 S3 PUT!
+		if puts := srv.putBlockCalls.Load(); puts != 1 {
+			t.Fatalf("first write S3 PUTs = %d, want 1 (in-batch packed dedup)", puts)
+		}
+
+		// Rewriting the exact same segments must skip upload via server SkipUpload (0 new PUTs).
+		if _, err := rfs.WriteSegments(ctx, attr.Ino, segs, nil); err != nil {
+			t.Fatalf("second packed dedup write: %v", err)
+		}
+		if puts := srv.putBlockCalls.Load(); puts != 1 {
+			t.Fatalf("second write S3 PUTs = %d, want 1 (0 new PUTs via SkipUpload)", puts)
+		}
+
+		for i, seg := range segs {
+			got := make([]byte, len(seg.Data))
+			n, rerr := rfs.ReadAt(ctx, attr.Ino, seg.Offset, got)
+			if rerr != nil || n != len(seg.Data) || !bytes.Equal(got, seg.Data) {
+				t.Fatalf("ReadAt dedup seg[%d]: n=%d err=%v mismatch", i, n, rerr)
+			}
+		}
+	})
+}
+
+func TestRemoteBatchCreateNonExclusiveInlineAndExistingFallback(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockV2Server(t)
+	rfs := newTestRemoteFS(t, srv, Config{Exclusive: false})
+
+	// Seed an already-existing file "existing.txt" on the server.
+	existingAttr, fh, err := rfs.Create(ctx, inofs.RootIno, "existing.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("seed existing.txt: %v", err)
+	}
+	_ = fh.Release(ctx)
+	if _, err := rfs.WriteAt(ctx, existingAttr.Ino, 0, []byte("old-content")); err != nil {
+		t.Fatalf("seed write: %v", err)
+	}
+
+	// BatchCreate with:
+	// 1. brand-new non-exclusive inline file (must succeed in 1 RTT without EINVAL),
+	// 2. already-existing non-exclusive inline file (must fall back cleanly and overwrite),
+	// 3. already-existing exclusive inline file (must return ErrExist).
+	results, err := rfs.BatchCreate(ctx, []inofs.BatchCreateItem{
+		{ParentIno: inofs.RootIno, Name: "fresh.txt", Kind: inofs.KindRegular, Mode: 0o644, Exclusive: false, Data: []byte("fresh-1rtt")},
+		{ParentIno: inofs.RootIno, Name: "existing.txt", Kind: inofs.KindRegular, Mode: 0o644, Exclusive: false, Data: []byte("overwritten")},
+		{ParentIno: inofs.RootIno, Name: "existing.txt", Kind: inofs.KindRegular, Mode: 0o644, Exclusive: true, Data: []byte("must-fail")},
+	})
+	if err != nil {
+		t.Fatalf("BatchCreate: %v", err)
+	}
+	if results[0].Err != nil || results[0].Attr.Size != 10 {
+		t.Fatalf("fresh.txt result = %+v, want size 10 nil err", results[0])
+	}
+	if results[1].Err != nil || results[1].Attr.Size != 11 {
+		t.Fatalf("existing.txt non-excl result = %+v, want size 11 nil err", results[1])
+	}
+	if !errors.Is(results[2].Err, inofs.ErrExist) {
+		t.Fatalf("existing.txt excl result err = %v, want ErrExist", results[2].Err)
+	}
+
+	buf := make([]byte, 32)
+	n, err := rfs.ReadAt(ctx, results[0].Attr.Ino, 0, buf)
+	if err != nil || string(buf[:n]) != "fresh-1rtt" {
+		t.Fatalf("fresh.txt data = %q err=%v", buf[:n], err)
+	}
+	n, err = rfs.ReadAt(ctx, results[1].Attr.Ino, 0, buf)
+	if err != nil || string(buf[:n]) != "overwritten" {
+		t.Fatalf("existing.txt data = %q err=%v", buf[:n], err)
+	}
+}
+
+func TestRemoteTransientWriteRetries(t *testing.T) {
+	ctx := context.Background()
+
+	// Unit checks on isTransientWriteRetryable classification.
+	for _, status := range []int{
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+	} {
+		err := &client.V2MetaError{StatusCode: status, Message: "transient"}
+		if !isTransientWriteRetryable(err) {
+			t.Fatalf("expected HTTP %d retryable", status)
+		}
+	}
+	for _, err := range []error{io.EOF, io.ErrUnexpectedEOF, syscall.ECONNRESET, syscall.EPIPE} {
+		if !isTransientWriteRetryable(err) {
+			t.Fatalf("expected transport error %v retryable", err)
+		}
+	}
+	for _, err := range []error{
+		context.Canceled,
+		context.DeadlineExceeded,
+		&client.V2MetaError{StatusCode: http.StatusBadRequest, Code: client.V2MetaErrCodeInvalidArgument},
+		&client.V2MetaError{StatusCode: http.StatusForbidden, Code: client.V2MetaErrCodeAccessDenied},
+	} {
+		if isTransientWriteRetryable(err) {
+			t.Fatalf("expected error %v NOT retryable", err)
+		}
+	}
+
+	// 1. replace_inline retries transient 503, 500, and 429 cleanly and succeeds.
+	t.Run("replace_inline", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "replace.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		var calls atomic.Int32
+		statuses := []int{http.StatusServiceUnavailable, http.StatusInternalServerError, http.StatusTooManyRequests}
+		srv.hookMu.Lock()
+		srv.beforeCommitWrite = func(w http.ResponseWriter, req client.V2MetaCommitWriteRequest) bool {
+			if req.Mode != client.V2MetaCommitReplaceInline {
+				return false
+			}
+			idx := int(calls.Add(1) - 1)
+			if idx < len(statuses) {
+				writeV2Err(w, statuses[idx], client.V2MetaErrCodeInternal, 5, "transient burst")
+				return true
+			}
+			return false
+		}
+		srv.hookMu.Unlock()
+
+		payload := []byte("replace-inline-ok")
+		sz := int64(len(payload))
+		updated, err := rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if err != nil {
+			t.Fatalf("WriteSegments replace_inline failed after transient errors: %v", err)
+		}
+		if updated.Size != sz || calls.Load() != int32(len(statuses)+1) {
+			t.Fatalf("replace_inline: size=%d calls=%d, want size=%d calls=%d", updated.Size, calls.Load(), sz, len(statuses)+1)
+		}
+		got := make([]byte, len(payload))
+		n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, got)
+		if rerr != nil || n != len(payload) || !bytes.Equal(got, payload) {
+			t.Fatalf("readback = %q err=%v", got[:n], rerr)
+		}
+	})
+
+	// 2. patch_inline retries transient 503, 500, and 429 cleanly and succeeds.
+	t.Run("patch_inline", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "patch.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		if _, err := rfs.WriteAt(ctx, attr.Ino, 0, []byte("aaaa")); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+
+		var calls atomic.Int32
+		statuses := []int{http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusInternalServerError}
+		srv.hookMu.Lock()
+		srv.beforeCommitWrite = func(w http.ResponseWriter, req client.V2MetaCommitWriteRequest) bool {
+			if req.Mode != client.V2MetaCommitPatchInline {
+				return false
+			}
+			idx := int(calls.Add(1) - 1)
+			if idx < len(statuses) {
+				writeV2Err(w, statuses[idx], client.V2MetaErrCodeInternal, 5, "transient burst")
+				return true
+			}
+			return false
+		}
+		srv.hookMu.Unlock()
+
+		if _, err := rfs.WriteAt(ctx, attr.Ino, 2, []byte("BB")); err != nil {
+			t.Fatalf("WriteAt patch_inline failed after transient errors: %v", err)
+		}
+		if calls.Load() != int32(len(statuses)+1) {
+			t.Fatalf("patch_inline calls = %d, want %d", calls.Load(), len(statuses)+1)
+		}
+		got := make([]byte, 4)
+		n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, got)
+		if rerr != nil || string(got[:n]) != "aaBB" {
+			t.Fatalf("patch_inline readback = %q err=%v", got[:n], rerr)
+		}
+	})
+
+	// 3. Extent path retries transient 500/429/503 across alloc-write, presigned PUT, and commit-write.
+	t.Run("extent_alloc_put_commit", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "extent.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		var allocFails, putFails, commitFails atomic.Int32
+		srv.hookMu.Lock()
+		srv.beforeAllocWrite = func(w http.ResponseWriter, _ client.V2MetaAllocWriteRequest) bool {
+			if allocFails.Add(1) == 1 {
+				writeV2Err(w, http.StatusTooManyRequests, client.V2MetaErrCodeInternal, 5, "alloc 429")
+				return true
+			}
+			return false
+		}
+		srv.beforeS3Put = func(w http.ResponseWriter, _ string) bool {
+			if putFails.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, "s3 transient 503")
+				return true
+			}
+			return false
+		}
+		srv.beforeCommitWrite = func(w http.ResponseWriter, req client.V2MetaCommitWriteRequest) bool {
+			if req.Mode == client.V2MetaCommitPatchExtent && commitFails.Add(1) == 1 {
+				writeV2Err(w, http.StatusInternalServerError, client.V2MetaErrCodeInternal, 5, "commit 500")
+				return true
+			}
+			return false
+		}
+		srv.hookMu.Unlock()
+
+		// Payload larger than InlineThreshold (64 bytes in mock) triggers extent commit path.
+		payload := bytes.Repeat([]byte("X"), 96)
+		sz := int64(len(payload))
+		updated, err := rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if err != nil {
+			t.Fatalf("extent WriteSegments failed after transient errors: %v", err)
+		}
+		if updated.Size != sz {
+			t.Fatalf("extent size = %d, want %d", updated.Size, sz)
+		}
+		if allocFails.Load() < 2 || putFails.Load() < 2 || commitFails.Load() < 2 {
+			t.Fatalf("expected retries on all 3 stages: alloc=%d put=%d commit=%d",
+				allocFails.Load(), putFails.Load(), commitFails.Load())
+		}
+		got := make([]byte, len(payload))
+		n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, got)
+		if rerr != nil || n != len(payload) || !bytes.Equal(got, payload) {
+			t.Fatalf("extent readback mismatch: n=%d err=%v", n, rerr)
+		}
+	})
 }

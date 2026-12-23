@@ -167,7 +167,11 @@ func (f *FS) clearReadPlans() {
 }
 
 func (f *FS) internObserved(v2attr client.V2MetaAttr, parentHint uint64) inofs.Attr {
-	attr, prevRev := f.nodes.internWithPrevRev(v2attr, parentHint)
+	return f.internObservedMode(v2attr, parentHint, false)
+}
+
+func (f *FS) internObservedMode(v2attr client.V2MetaAttr, parentHint uint64, expectZeroMode bool) inofs.Attr {
+	attr, prevRev := f.nodes.internWithPrevRevMode(v2attr, parentHint, expectZeroMode)
 	if attr.Revision > 0 {
 		if prevRev > 0 && attr.Revision > prevRev {
 			f.invalidateReadPlans(attr.Ino)
@@ -361,7 +365,7 @@ func (f *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		modePtr = &m
 	} else if req.KillSUIDGID {
 		curMode := meta.mode
-		if curMode == 0 {
+		if curMode == 0 && !meta.explicitZeroMode {
 			curAttr, gerr := f.GetAttr(ctx, ino)
 			if gerr != nil {
 				return inofs.Attr{}, gerr
@@ -428,7 +432,7 @@ func (f *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		f.recordOp("mutation", err, start, 0)
 		if err == nil {
 			f.invalidateReadPlans(ino)
-			return f.nodes.intern(resp.Attr, 0), nil
+			return f.internObservedMode(resp.Attr, 0, modePtr != nil && *modePtr == 0), nil
 		}
 		lastErr = err
 		if explicitRev == 0 && (client.IsV2MetaRevisionConflict(err) || isExtentTransientRetryable(err)) {
@@ -560,7 +564,7 @@ func (f *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 	if !ok {
 		return inofs.Attr{}, nil, inofs.ErrNotFound
 	}
-	perm := normalizeMode(inofs.KindRegular, mode)
+	perm := mode & 0o7777
 	exclusive := int(flags)&os.O_EXCL != 0
 	layout := f.cfg.DefaultLayout
 
@@ -594,7 +598,7 @@ func (f *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 		return inofs.Attr{}, nil, mapError(err)
 	}
 
-	attr := f.internObserved(resp.Attr, parent)
+	attr := f.internObservedMode(resp.Attr, parent, perm == 0)
 	f.nodes.setDentryHint(parent, name, attr.Ino)
 	if int(flags)&os.O_TRUNC != 0 && attr.Size > 0 {
 		var zero int64
@@ -639,7 +643,7 @@ func (f *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 	if !ok {
 		return inofs.Attr{}, inofs.ErrNotFound
 	}
-	perm := normalizeMode(inofs.KindDir, mode)
+	perm := mode & 0o7777
 	start := time.Now()
 	resp, err := f.cfg.Client.V2MetaMkdir(ctx, client.V2MetaMkdirRequest{
 		View:     f.cfg.View,
@@ -651,7 +655,7 @@ func (f *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 	if err != nil {
 		return inofs.Attr{}, mapError(err)
 	}
-	attr := f.internObserved(resp.Attr, parent)
+	attr := f.internObservedMode(resp.Attr, parent, perm == 0)
 	f.nodes.setDentryHint(parent, name, attr.Ino)
 	return attr, nil
 }
@@ -783,7 +787,7 @@ func (f *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 		return err
 	}
 	if flags&(inofs.RenameExchange|inofs.RenameWhiteout) != 0 {
-		return inofs.ErrNoSys
+		return inofs.ErrInvalid
 	}
 	if flags&^inofs.RenameNoReplace != 0 {
 		return inofs.ErrInvalid
@@ -895,12 +899,14 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 	inlineLimit := f.effectiveInlineThreshold(caps)
 
 	type pendingEntry struct {
-		origIdx       int
-		parentIno     uint64
-		wire          client.V2MetaBatchCreateItem
-		encodedBytes  int64
-		deferredData  []byte
-		deferredMtime *time.Time
+		origIdx             int
+		parentIno           uint64
+		item                inofs.BatchCreateItem
+		wire                client.V2MetaBatchCreateItem
+		encodedBytes        int64
+		deferredData        []byte
+		deferredMtime       *time.Time
+		optimisticExclusive bool
 	}
 
 	var batch []pendingEntry
@@ -936,14 +942,25 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 			}
 			res := resp.Items[i]
 			if res.Error != nil {
-				results[p.origIdx] = inofs.BatchCreateResult{Err: mapError(res.Error.ToError(0))}
+				rawErr := res.Error.ToError(0)
+				if !p.item.Exclusive && ((p.optimisticExclusive && client.IsV2MetaAlreadyExists(rawErr)) || client.IsV2MetaLayoutConflict(rawErr)) {
+					attr, ferr := f.fallbackBatchCreateItem(ctx, p.item)
+					if ferr != nil {
+						results[p.origIdx] = inofs.BatchCreateResult{Err: ferr}
+					} else {
+						results[p.origIdx] = inofs.BatchCreateResult{Attr: attr}
+					}
+					continue
+				}
+				results[p.origIdx] = inofs.BatchCreateResult{Err: mapError(rawErr)}
 				continue
 			}
 			if res.Attr == nil {
 				results[p.origIdx] = inofs.BatchCreateResult{Err: inofs.ErrInvalid}
 				continue
 			}
-			attr := f.internObserved(*res.Attr, p.parentIno)
+			expectZero := p.wire.Mode != nil && *p.wire.Mode == 0
+			attr := f.internObservedMode(*res.Attr, p.parentIno, expectZero)
 			f.nodes.setDentryHint(p.parentIno, p.wire.Name, attr.Ino)
 			if len(p.deferredData) > 0 {
 				sz := int64(len(p.deferredData))
@@ -993,13 +1010,14 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 		}
 
 		var (
-			encodedBytes  int64
-			deferredData  []byte
-			deferredMtime *time.Time
+			encodedBytes        int64
+			deferredData        []byte
+			deferredMtime       *time.Time
+			optimisticExclusive bool
 		)
 		switch kind {
 		case inofs.KindDir:
-			perm := normalizeMode(inofs.KindDir, item.Mode)
+			perm := item.Mode & 0o7777
 			wire.Mode = &perm
 		case inofs.KindSymlink:
 			if item.Target == "" {
@@ -1012,7 +1030,7 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 			}
 			wire.Target = item.Target
 		default:
-			perm := normalizeMode(inofs.KindRegular, item.Mode)
+			perm := item.Mode & 0o7777
 			wire.Mode = &perm
 			encLen := int64(base64.StdEncoding.EncodedLen(len(item.Data)))
 			if int64(len(item.Data)) > inlineLimit || encLen > maxBytes {
@@ -1025,6 +1043,13 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 					wire.Layout = "single"
 					wire.InitialInlineDataBase64 = base64.StdEncoding.EncodeToString(item.Data)
 					encodedBytes = encLen
+					// V2MetaBatchCreate requires Exclusive=true whenever InitialInlineData
+					// is provided. Use optimistic Exclusive=true for 1-RTT creation of new
+					// files and fall back cleanly on AlreadyExists when !item.Exclusive.
+					if !item.Exclusive {
+						wire.Exclusive = true
+						optimisticExclusive = true
+					}
 				}
 			}
 		}
@@ -1035,12 +1060,14 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 			}
 		}
 		batch = append(batch, pendingEntry{
-			origIdx:       idx,
-			parentIno:     item.ParentIno,
-			wire:          wire,
-			encodedBytes:  encodedBytes,
-			deferredData:  deferredData,
-			deferredMtime: deferredMtime,
+			origIdx:             idx,
+			parentIno:           item.ParentIno,
+			item:                item,
+			wire:                wire,
+			encodedBytes:        encodedBytes,
+			deferredData:        deferredData,
+			deferredMtime:       deferredMtime,
+			optimisticExclusive: optimisticExclusive,
 		})
 		batchBytes += encodedBytes
 	}
@@ -1049,6 +1076,30 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 		return results, err
 	}
 	return results, nil
+}
+
+func (f *FS) fallbackBatchCreateItem(ctx context.Context, item inofs.BatchCreateItem) (inofs.Attr, error) {
+	attr, fh, err := f.Create(ctx, item.ParentIno, item.Name, item.Mode, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	if fh != nil {
+		_ = fh.Release(ctx)
+	}
+	if len(item.Data) > 0 {
+		sz := int64(len(item.Data))
+		updated, werr := f.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: item.Data}}, &sz)
+		if werr != nil {
+			return inofs.Attr{}, werr
+		}
+		attr = updated
+	}
+	if item.Mtime != nil {
+		if mAttr, merr := f.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Mtime: item.Mtime}); merr == nil {
+			attr = mAttr
+		}
+	}
+	return attr, nil
 }
 
 func (f *FS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, error) {

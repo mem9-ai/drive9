@@ -20,8 +20,9 @@ import (
 /* Unified Read / Write Byte Plane */
 
 const (
-	maxReadPlanRetries = 3
-	maxWriteRetries    = 6
+	maxReadPlanRetries       = 3
+	maxWriteRetries          = 6
+	maxExtentSlicesPerCommit = 2048
 )
 
 func (f *FS) effectiveInlineThreshold(caps client.V2MetaCapabilities) int64 {
@@ -548,101 +549,119 @@ func (f *FS) commitSegments(
 ) (inofs.Attr, error) {
 	caps := f.currentCaps()
 	inlineLimit := f.effectiveInlineThreshold(caps)
-	forceExtent := false
 
-	var lastErr error
-	for attempt := 0; attempt < maxWriteRetries; attempt++ {
-		if meta.revision == 0 {
-			fresh, gerr := f.GetAttr(ctx, ino)
-			if gerr != nil {
-				return inofs.Attr{}, gerr
-			}
-			meta.revision = fresh.Revision
-			meta.size = fresh.Size
-			meta.storageType = fresh.StorageType
-			meta.contentLayout = fresh.ContentLayout
-		}
-
-		isExtent := forceExtent || meta.storageType == "extent" || meta.contentLayout == "extent"
-
-		// Fast path 1: 1-RTT full replace_inline for non-extent files within inline limit.
-		if !isExtent && expectedSize != nil && *expectedSize <= inlineLimit &&
-			len(segs) == 1 && segs[0].Offset == 0 && int64(len(segs[0].Data)) == *expectedSize {
-			resp, err := f.cfg.Client.V2MetaCommitWrite(ctx, client.V2MetaCommitWriteRequest{
-				View:             f.cfg.View,
-				NodeID:           meta.nodeID,
-				Mode:             client.V2MetaCommitReplaceInline,
-				ExpectedRevision: meta.revision,
-				InlineDataBase64: base64.StdEncoding.EncodeToString(segs[0].Data),
-			})
-			if err == nil {
-				return f.finishCommitAttr(ctx, ino, resp, *expectedSize)
-			}
-			if client.IsV2MetaLayoutConflict(err) {
-				forceExtent = true
-				continue
-			}
-			if client.IsV2MetaRevisionConflict(err) && attempt+1 < maxWriteRetries {
-				if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
-					return inofs.Attr{}, rerr
+	// Fast paths 1 & 2: single-segment inline commits on non-extent files.
+	if len(segs) == 1 {
+		for attempt := 0; attempt < maxWriteRetries; attempt++ {
+			if meta.revision == 0 {
+				if gerr := f.refreshMeta(ctx, ino, &meta); gerr != nil {
+					return inofs.Attr{}, gerr
 				}
-				continue
 			}
-			return inofs.Attr{}, mapError(err)
-		}
 
-		// Fast path 2: 1-RTT patch_inline for db9 files without truncation shrink.
-		if !isExtent && (meta.storageType == "" || meta.storageType == "db9") &&
-			len(segs) == 1 && maxEnd <= inlineLimit &&
-			(expectedSize == nil || *expectedSize == max(meta.size, maxEnd)) {
-			resp, err := f.cfg.Client.V2MetaCommitWrite(ctx, client.V2MetaCommitWriteRequest{
-				View:             f.cfg.View,
-				NodeID:           meta.nodeID,
-				Mode:             client.V2MetaCommitPatchInline,
-				ExpectedRevision: meta.revision,
-				InlineOffset:     segs[0].Offset,
-				InlineDataBase64: base64.StdEncoding.EncodeToString(segs[0].Data),
-			})
-			if err == nil {
-				return f.finishCommitAttr(ctx, ino, resp, max(meta.size, maxEnd))
+			if meta.storageType == "extent" || meta.contentLayout == "extent" {
+				break
 			}
-			if client.IsV2MetaLayoutConflict(err) {
-				forceExtent = true
-				continue
-			}
-			if client.IsV2MetaRevisionConflict(err) && attempt+1 < maxWriteRetries {
-				if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
-					return inofs.Attr{}, rerr
+
+			// Fast path 1: 1-RTT full replace_inline for non-extent files within inline limit.
+			if expectedSize != nil && *expectedSize <= inlineLimit &&
+				segs[0].Offset == 0 && int64(len(segs[0].Data)) == *expectedSize {
+				resp, err := f.cfg.Client.V2MetaCommitWrite(ctx, client.V2MetaCommitWriteRequest{
+					View:             f.cfg.View,
+					NodeID:           meta.nodeID,
+					Mode:             client.V2MetaCommitReplaceInline,
+					ExpectedRevision: meta.revision,
+					InlineDataBase64: base64.StdEncoding.EncodeToString(segs[0].Data),
+				})
+				if err == nil {
+					return f.finishCommitAttr(ctx, ino, resp, *expectedSize)
 				}
-				continue
+				if client.IsV2MetaLayoutConflict(err) {
+					if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
+						return inofs.Attr{}, rerr
+					}
+					break
+				}
+				if attempt+1 < maxWriteRetries && ctx.Err() == nil {
+					if isTransientWriteRetryable(err) {
+						if berr := waitBackoff(ctx, retryDelay(attempt, err)); berr != nil {
+							return inofs.Attr{}, berr
+						}
+						if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
+							return inofs.Attr{}, rerr
+						}
+						continue
+					}
+					if client.IsV2MetaRevisionConflict(err) {
+						if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
+							return inofs.Attr{}, rerr
+						}
+						continue
+					}
+				}
+				return inofs.Attr{}, mapError(err)
 			}
-			return inofs.Attr{}, mapError(err)
-		}
 
-		// Unified extent upload path: alloc-write -> parallel presigned PUT -> commit-write(patch_extent).
-		// Also transparently promotes db9/single and s3/single files to extent in place.
-		newSize := max(meta.size, maxEnd)
-		if expectedSize != nil {
-			newSize = *expectedSize
-		}
-		attr, retryable, err := f.commitExtentOnce(ctx, ino, meta, segs, newSize, caps)
-		if err == nil {
-			return attr, nil
-		}
-		lastErr = err
-		if !retryable || attempt+1 >= maxWriteRetries {
-			return inofs.Attr{}, mapError(err)
-		}
-		if isExtentTransientRetryable(err) {
-			if berr := waitBackoff(ctx, retryDelay(attempt, err)); berr != nil {
-				return inofs.Attr{}, berr
+			// Fast path 2: 1-RTT patch_inline for db9 files without truncation shrink.
+			if (meta.storageType == "" || meta.storageType == "db9") &&
+				maxEnd <= inlineLimit &&
+				(expectedSize == nil || *expectedSize == max(meta.size, maxEnd)) {
+				resp, err := f.cfg.Client.V2MetaCommitWrite(ctx, client.V2MetaCommitWriteRequest{
+					View:             f.cfg.View,
+					NodeID:           meta.nodeID,
+					Mode:             client.V2MetaCommitPatchInline,
+					ExpectedRevision: meta.revision,
+					InlineOffset:     segs[0].Offset,
+					InlineDataBase64: base64.StdEncoding.EncodeToString(segs[0].Data),
+				})
+				if err == nil {
+					return f.finishCommitAttr(ctx, ino, resp, max(meta.size, maxEnd))
+				}
+				if client.IsV2MetaLayoutConflict(err) {
+					if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
+						return inofs.Attr{}, rerr
+					}
+					break
+				}
+				if attempt+1 < maxWriteRetries && ctx.Err() == nil {
+					if isTransientWriteRetryable(err) {
+						if berr := waitBackoff(ctx, retryDelay(attempt, err)); berr != nil {
+							return inofs.Attr{}, berr
+						}
+						if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
+							return inofs.Attr{}, rerr
+						}
+						continue
+					}
+					if client.IsV2MetaRevisionConflict(err) {
+						if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
+							return inofs.Attr{}, rerr
+						}
+						continue
+					}
+				}
+				return inofs.Attr{}, mapError(err)
 			}
-		}
-		if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
-			return inofs.Attr{}, rerr
+
+			break
 		}
 	}
-	return inofs.Attr{}, mapError(lastErr)
+
+	// Unified extent upload path: split into chunk/block pieces, pack small
+	// pieces into shared blocks, and commit in sequential batches capped at
+	// effectiveMaxExtentSlices(caps). Also transparently promotes db9/single
+	// and s3/single files to extent in place.
+	return f.commitExtentSegments(ctx, ino, meta, segs, expectedSize, caps)
+}
+
+type extentPiece struct {
+	chunk uint32
+	off   uint32
+	data  []byte
+}
+
+func (p extentPiece) fileEnd(chunkWindowSize int64) int64 {
+	return int64(p.chunk)*chunkWindowSize + int64(p.off) + int64(len(p.data))
 }
 
 type preparedBlock struct {
@@ -652,15 +671,26 @@ type preparedBlock struct {
 	sha256 string
 }
 
-func (f *FS) commitExtentOnce(
-	ctx context.Context,
-	ino uint64,
-	meta nodeMeta,
-	segs []inofs.WriteSegment,
-	newSize int64,
-	caps client.V2MetaCapabilities,
-) (inofs.Attr, bool, error) {
-	blocks := splitExtentBlocks(segs, caps.MaxBlockSize, caps.ChunkWindowSize)
+type packedSliceRef struct {
+	chunk    uint32
+	off      uint32
+	length   uint32
+	bOff     uint32
+	blockIdx int
+}
+
+func effectiveMaxExtentSlices(caps client.V2MetaCapabilities) int {
+	limit := maxExtentSlicesPerCommit
+	if caps.MaxCommitWrites > 0 && caps.MaxCommitWrites < limit {
+		limit = caps.MaxCommitWrites
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	return limit
+}
+
+func buildDirtyBlocks(blocks []preparedBlock) ([]client.V2MetaDirtyBlock, map[string][]byte) {
 	dirty := make([]client.V2MetaDirtyBlock, len(blocks))
 	payloadBySHA := make(map[string][]byte, len(blocks))
 	for i, b := range blocks {
@@ -674,7 +704,101 @@ func (f *FS) commitExtentOnce(
 			payloadBySHA[b.sha256] = b.data
 		}
 	}
+	return dirty, payloadBySHA
+}
 
+func (f *FS) commitExtentSegments(
+	ctx context.Context,
+	ino uint64,
+	meta nodeMeta,
+	segs []inofs.WriteSegment,
+	expectedSize *int64,
+	caps client.V2MetaCapabilities,
+) (inofs.Attr, error) {
+	maxBlockSize := caps.MaxBlockSize
+	if maxBlockSize <= 0 {
+		maxBlockSize = defaultMaxBlockSize
+	}
+	chunkWindowSize := caps.ChunkWindowSize
+	if chunkWindowSize <= 0 {
+		chunkWindowSize = defaultChunkWindowSize
+	}
+	maxSlices := effectiveMaxExtentSlices(caps)
+	pieces := splitExtentPieces(segs, maxBlockSize, chunkWindowSize)
+
+	var lastAttr inofs.Attr
+	for pos := 0; pos < len(pieces); {
+		blocks, refs, consumed := packExtentBatch(pieces[pos:], maxBlockSize, chunkWindowSize, maxSlices)
+		isFinal := pos+consumed >= len(pieces)
+
+		var batchMaxEnd int64
+		for _, p := range pieces[pos : pos+consumed] {
+			if end := p.fileEnd(chunkWindowSize); end > batchMaxEnd {
+				batchMaxEnd = end
+			}
+		}
+
+		dirty, payloadBySHA := buildDirtyBlocks(blocks)
+
+		var (
+			attr    inofs.Attr
+			lastErr error
+			ok      bool
+		)
+		for attempt := 0; attempt < maxWriteRetries; attempt++ {
+			if meta.revision == 0 {
+				if gerr := f.refreshMeta(ctx, ino, &meta); gerr != nil {
+					return inofs.Attr{}, gerr
+				}
+			}
+
+			batchNewSize := max(meta.size, batchMaxEnd)
+			if isFinal && expectedSize != nil {
+				batchNewSize = *expectedSize
+			}
+
+			committed, retryable, err := f.commitExtentOnce(ctx, ino, meta, dirty, payloadBySHA, refs, batchNewSize)
+			if err == nil {
+				attr = committed
+				ok = true
+				break
+			}
+			lastErr = err
+			if !retryable || attempt+1 >= maxWriteRetries {
+				return inofs.Attr{}, mapError(err)
+			}
+			if isTransientWriteRetryable(err) {
+				if berr := waitBackoff(ctx, retryDelay(attempt, err)); berr != nil {
+					return inofs.Attr{}, berr
+				}
+			}
+			if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
+				return inofs.Attr{}, rerr
+			}
+		}
+		if !ok {
+			return inofs.Attr{}, mapError(lastErr)
+		}
+
+		lastAttr = attr
+		meta.revision = attr.Revision
+		meta.size = attr.Size
+		meta.storageType = attr.StorageType
+		meta.contentLayout = attr.ContentLayout
+		pos += consumed
+	}
+	return lastAttr, nil
+}
+
+func (f *FS) commitExtentOnce(
+	ctx context.Context,
+	ino uint64,
+	meta nodeMeta,
+	dirty []client.V2MetaDirtyBlock,
+	payloadBySHA map[string][]byte,
+	refs []packedSliceRef,
+	newSize int64,
+) (inofs.Attr, bool, error) {
 	idemKey := randomIdempotencyKey()
 	plan, err := f.cfg.Client.V2MetaAllocWrite(ctx, client.V2MetaAllocWriteRequest{
 		View:             f.cfg.View,
@@ -685,7 +809,7 @@ func (f *FS) commitExtentOnce(
 		Blocks:           dirty,
 	})
 	if err != nil {
-		retryable := client.IsV2MetaRevisionConflict(err) || isExtentTransientRetryable(err)
+		retryable := ctx.Err() == nil && (client.IsV2MetaRevisionConflict(err) || isTransientWriteRetryable(err))
 		return inofs.Attr{}, retryable, err
 	}
 	if plan.CommittedRevision > 0 {
@@ -694,22 +818,23 @@ func (f *FS) commitExtentOnce(
 		attr, gerr := f.GetAttr(ctx, ino)
 		return attr, false, gerr
 	}
-	if len(plan.Blocks) != len(blocks) {
-		return inofs.Attr{}, false, fmt.Errorf("alloc-write returned %d blocks for %d dirty blocks", len(plan.Blocks), len(blocks))
+	if len(plan.Blocks) != len(dirty) {
+		return inofs.Attr{}, false, fmt.Errorf("alloc-write returned %d blocks for %d dirty blocks", len(plan.Blocks), len(dirty))
 	}
 
 	if uerr := f.uploadAllocatedBlocks(ctx, meta.nodeID, plan, payloadBySHA); uerr != nil {
-		retryable := client.IsV2MetaUploadExpired(uerr) || isExtentTransientRetryable(uerr)
+		retryable := ctx.Err() == nil && (client.IsV2MetaUploadExpired(uerr) || isTransientWriteRetryable(uerr))
 		return inofs.Attr{}, retryable, uerr
 	}
 
-	slices := make([]client.V2MetaSlice, len(plan.Blocks))
-	for i, blk := range plan.Blocks {
+	slices := make([]client.V2MetaSlice, len(refs))
+	for i, ref := range refs {
+		blk := plan.Blocks[ref.blockIdx]
 		slices[i] = client.V2MetaSlice{
-			Chunk:     blk.Chunk,
-			Off:       blk.Off,
-			Len:       uint32(blk.Size),
-			BOff:      0,
+			Chunk:     ref.chunk,
+			Off:       ref.off,
+			Len:       ref.length,
+			BOff:      ref.bOff,
 			BlockKey:  blk.BlockKey,
 			BlockSize: blk.Size,
 		}
@@ -725,9 +850,9 @@ func (f *FS) commitExtentOnce(
 		Slices:           slices,
 	})
 	if err != nil {
-		retryable := client.IsV2MetaRevisionConflict(err) ||
+		retryable := ctx.Err() == nil && (client.IsV2MetaRevisionConflict(err) ||
 			client.IsV2MetaUploadExpired(err) ||
-			isExtentTransientRetryable(err)
+			isTransientWriteRetryable(err))
 		return inofs.Attr{}, retryable, err
 	}
 	attr, ferr := f.finishCommitAttr(ctx, ino, commitResp, newSize)
@@ -1006,14 +1131,14 @@ func mergeSegmentInto(merged []inofs.WriteSegment, seg inofs.WriteSegment) []ino
 	return out
 }
 
-func splitExtentBlocks(segs []inofs.WriteSegment, maxBlockSize, chunkWindowSize int64) []preparedBlock {
+func splitExtentPieces(segs []inofs.WriteSegment, maxBlockSize, chunkWindowSize int64) []extentPiece {
 	if maxBlockSize <= 0 {
 		maxBlockSize = defaultMaxBlockSize
 	}
 	if chunkWindowSize <= 0 {
 		chunkWindowSize = defaultChunkWindowSize
 	}
-	var blocks []preparedBlock
+	pieces := make([]extentPiece, 0, len(segs))
 	for _, seg := range segs {
 		pos := seg.Offset
 		rem := seg.Data
@@ -1021,18 +1146,191 @@ func splitExtentBlocks(segs []inofs.WriteSegment, maxBlockSize, chunkWindowSize 
 			chunk := pos / chunkWindowSize
 			coff := pos % chunkWindowSize
 			limit := min(int64(len(rem)), maxBlockSize, chunkWindowSize-coff)
-			piece := rem[:limit]
-			blocks = append(blocks, preparedBlock{
+			pieces = append(pieces, extentPiece{
 				chunk: uint32(chunk),
 				off:   uint32(coff),
-				data:  piece,
+				data:  rem[:limit],
 			})
 			pos += limit
 			rem = rem[limit:]
 		}
 	}
+	return pieces
+}
+
+// packExtentBatch builds one commit batch from pieces[0:], capping emitted
+// slices at maxSlices so both alloc-write blocks and commit-write slices stay
+// within server limits.
+//
+// When packing cannot reduce block count (at most one piece is smaller than
+// effectiveBlockSize, e.g. single writes or sequential full-block streaming
+// writes with an optional partial tail), it emits 1:1 unpacked zero-copy
+// blocks preserving original (chunk, off) and BOff = 0.
+//
+// Otherwise it packs pieces sequentially into up to effectiveBlockSize buffers
+// along a gap-free virtual cursor starting at 0, ensuring unique (vChunk, vOff),
+// vOff + len(blk) <= chunkWindowSize, vStart + len(blk) <= newSize, and
+// sum(distinct block sizes) <= newSize.
+func packExtentBatch(
+	pieces []extentPiece,
+	maxBlockSize, chunkWindowSize int64,
+	maxSlices int,
+) (blocks []preparedBlock, refs []packedSliceRef, consumed int) {
+	if len(pieces) == 0 {
+		return nil, nil, 0
+	}
+	if maxBlockSize <= 0 {
+		maxBlockSize = defaultMaxBlockSize
+	}
+	if chunkWindowSize <= 0 {
+		chunkWindowSize = defaultChunkWindowSize
+	}
+	if maxSlices < 1 {
+		maxSlices = 1
+	}
+	effBlock := min(maxBlockSize, chunkWindowSize)
+
+	windowEnd := min(len(pieces), maxSlices)
+	smallCount := 0
+	for i := 0; i < windowEnd; i++ {
+		if int64(len(pieces[i].data)) < effBlock {
+			smallCount++
+			if smallCount > 1 {
+				break
+			}
+		}
+	}
+	if smallCount <= 1 {
+		blocks = make([]preparedBlock, windowEnd)
+		refs = make([]packedSliceRef, windowEnd)
+		for i := 0; i < windowEnd; i++ {
+			p := pieces[i]
+			blocks[i] = preparedBlock{
+				chunk: p.chunk,
+				off:   p.off,
+				data:  p.data,
+			}
+			refs[i] = packedSliceRef{
+				chunk:    p.chunk,
+				off:      p.off,
+				length:   uint32(len(p.data)),
+				bOff:     0,
+				blockIdx: i,
+			}
+		}
+		hashPreparedBlocks(blocks)
+		return blocks, refs, windowEnd
+	}
+
+	var remBatchBytes int64
+	for i := 0; i < windowEnd; i++ {
+		remBatchBytes += int64(len(pieces[i].data))
+	}
+
+	var (
+		vCursor int64
+		curBuf  []byte
+	)
+	flushCur := func() {
+		if len(curBuf) == 0 {
+			return
+		}
+		blocks = append(blocks, preparedBlock{
+			chunk: uint32(vCursor / chunkWindowSize),
+			off:   uint32(vCursor % chunkWindowSize),
+			data:  curBuf,
+		})
+		vCursor += int64(len(curBuf))
+		curBuf = nil
+	}
+
+	refs = make([]packedSliceRef, 0, windowEnd)
+	for consumed < windowEnd {
+		p := pieces[consumed]
+		need := int64(len(p.data))
+		curEnd := vCursor + int64(len(curBuf))
+		remInChunk := chunkWindowSize - (curEnd % chunkWindowSize)
+		slicesNeeded := 1
+		if need > remInChunk {
+			slicesNeeded = 2
+		}
+		if len(refs) > 0 && len(refs)+slicesNeeded > maxSlices {
+			break
+		}
+
+		rem := p.data
+		off := p.off
+		for len(rem) > 0 {
+			pieceNeed := int64(len(rem))
+			curLen := int64(len(curBuf))
+			curEnd = vCursor + curLen
+			remInChunk = chunkWindowSize - (curEnd % chunkWindowSize)
+			remInBlock := effBlock - curLen
+
+			// Flush curBuf before appending if rem does not fit into curBuf and
+			// either fits cleanly before the virtual chunk boundary (avoiding a
+			// split) or curBuf has less room than remInChunk (avoiding a 3-way split).
+			if curLen > 0 && (pieceNeed > remInBlock || pieceNeed > remInChunk) {
+				if pieceNeed <= remInChunk || remInBlock < remInChunk {
+					flushCur()
+					continue
+				}
+			}
+
+			take := min(pieceNeed, remInBlock, remInChunk)
+
+			// Zero-copy bypass when curBuf is empty and this chunk will flush
+			// immediately (full block, virtual chunk boundary, or final piece).
+			if len(curBuf) == 0 && (take == effBlock || take == remInChunk || (take == pieceNeed && consumed+1 == windowEnd)) {
+				blockIdx := len(blocks)
+				blocks = append(blocks, preparedBlock{
+					chunk: uint32(vCursor / chunkWindowSize),
+					off:   uint32(vCursor % chunkWindowSize),
+					data:  rem[:take],
+				})
+				refs = append(refs, packedSliceRef{
+					chunk:    p.chunk,
+					off:      off,
+					length:   uint32(take),
+					bOff:     0,
+					blockIdx: blockIdx,
+				})
+				vCursor += take
+				remBatchBytes -= take
+				rem = rem[take:]
+				off += uint32(take)
+				continue
+			}
+
+			if curBuf == nil {
+				capHint := min(remBatchBytes, effBlock, remInChunk)
+				if capHint < take {
+					capHint = take
+				}
+				curBuf = make([]byte, 0, capHint)
+			}
+			bOff := uint32(len(curBuf))
+			curBuf = append(curBuf, rem[:take]...)
+			refs = append(refs, packedSliceRef{
+				chunk:    p.chunk,
+				off:      off,
+				length:   uint32(take),
+				bOff:     bOff,
+				blockIdx: len(blocks),
+			})
+			remBatchBytes -= take
+			rem = rem[take:]
+			off += uint32(take)
+
+			if int64(len(curBuf)) == effBlock || (vCursor+int64(len(curBuf)))%chunkWindowSize == 0 {
+				flushCur()
+			}
+		}
+		consumed++
+	}
+	flushCur()
 	hashPreparedBlocks(blocks)
-	return blocks
+	return blocks, refs, consumed
 }
 
 func hashPreparedBlocks(blocks []preparedBlock) {

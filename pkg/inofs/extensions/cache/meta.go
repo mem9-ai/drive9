@@ -244,31 +244,24 @@ func (m *metaCache) getDentry(parent uint64, name string, now time.Time) (uint64
 	return 0, lookupMiss
 }
 
-func (m *metaCache) peekChild(parent uint64, name string, now time.Time) (uint64, inofs.NodeKind, bool) {
+func (m *metaCache) peekChildForInvalidation(parent uint64, name string) (uint64, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	curGen := m.dirGens[parent]
 	if elem, ok := m.dirMap[parent]; ok {
 		dir := elem.Value.(*dirEntryCache)
-		if dir.dirGen == curGen && !now.After(dir.expiresAt) {
-			if child, exists := dir.entries[name]; exists {
-				return child.Ino, child.Kind, true
-			}
+		if child, exists := dir.entries[name]; exists {
+			return child.Ino, true
 		}
 	}
 	key := dentryKey{parent: parent, name: name}
 	if elem, ok := m.dentMap[key]; ok {
 		item := elem.Value.(*dentryEntry)
-		if item.positive && item.dirGen == curGen && !now.After(item.expiresAt) {
-			var kind inofs.NodeKind
-			if ae, ok := m.attrMap[item.childIno]; ok {
-				kind = ae.Value.(*attrEntry).attr.Kind
-			}
-			return item.childIno, kind, true
+		if item.positive && item.childIno != 0 {
+			return item.childIno, true
 		}
 	}
-	return 0, "", false
+	return 0, false
 }
 
 func (m *metaCache) putDentryPositive(parent uint64, name string, childIno uint64, now time.Time) {

@@ -195,8 +195,9 @@ func TestStreamingLargeSequentialUploadBeforeClose(t *testing.T) {
 				t.Fatalf("fsync small: %v", err)
 			}
 			_ = smallF.Release(ctx)
-			rawSmall, _ := spy.mem.BatchRead(ctx, []uint64{smallAttr.Ino})
-			if !bytes.Equal(rawSmall[smallAttr.Ino], smallPayload) {
+			realSmallIno := resolveBackendIno(wb, smallAttr.Ino)
+			rawSmall, _ := spy.mem.BatchRead(ctx, []uint64{realSmallIno})
+			if !bytes.Equal(rawSmall[realSmallIno], smallPayload) {
 				t.Fatalf("small file mismatch")
 			}
 
@@ -232,9 +233,10 @@ func TestStreamingLargeSequentialUploadBeforeClose(t *testing.T) {
 			}
 
 			// Confirm streaming calls passed expectedSize == nil.
+			realLargeIno := resolveBackendIno(wb, attr.Ino)
 			preCloseCalls := spy.recordedCalls()
 			for _, c := range preCloseCalls {
-				if c.ino == attr.Ino && c.expectedSize != nil {
+				if c.ino == realLargeIno && c.expectedSize != nil {
 					t.Fatalf("streaming WriteSegments passed non-nil expectedSize=%d", *c.expectedSize)
 				}
 			}
@@ -261,7 +263,7 @@ func TestStreamingLargeSequentialUploadBeforeClose(t *testing.T) {
 			postCloseCalls := spy.recordedCalls()[callsBeforeClose:]
 			var closeBytes int64
 			for _, c := range postCloseCalls {
-				if c.ino == attr.Ino {
+				if c.ino == realLargeIno {
 					closeBytes += c.totalBytes
 				}
 			}
@@ -269,9 +271,9 @@ func TestStreamingLargeSequentialUploadBeforeClose(t *testing.T) {
 				t.Fatalf("Close/Fsync uploaded %d bytes, want only trailing %d bytes", closeBytes, tailBytes)
 			}
 
-			rawLarge, _ := spy.mem.BatchRead(ctx, []uint64{attr.Ino})
-			if !bytes.Equal(rawLarge[attr.Ino], expected) {
-				t.Fatalf("remote large file mismatch: got len=%d want len=%d", len(rawLarge[attr.Ino]), len(expected))
+			rawLarge, _ := spy.mem.BatchRead(ctx, []uint64{realLargeIno})
+			if !bytes.Equal(rawLarge[realLargeIno], expected) {
+				t.Fatalf("remote large file mismatch: got len=%d want len=%d", len(rawLarge[realLargeIno]), len(expected))
 			}
 		})
 	}
@@ -1562,7 +1564,7 @@ func TestStreamingZeroStarvationOnFlushWaiters(t *testing.T) {
 			}()
 			waitUntil(t, 3*time.Second, func() bool {
 				wb.mu.Lock()
-				buf := wb.inodes[attr.Ino]
+				buf := wb.inodes[wb.resolveInoLocked(attr.Ino)]
 				wb.mu.Unlock()
 				return buf != nil && buf.flushWaiters.Load() > 0
 			}, "flushWaiters > 0")
@@ -1587,9 +1589,10 @@ func TestStreamingZeroStarvationOnFlushWaiters(t *testing.T) {
 					tc.name, flushes, streamedBytes, chunk)
 			}
 
-			raw, _ := spy.mem.BatchRead(ctx, []uint64{attr.Ino})
-			if !bytes.Equal(raw[attr.Ino], expected) {
-				t.Fatalf("remote content mismatch after %s yield (got len=%d want len=%d)", tc.name, len(raw[attr.Ino]), len(expected))
+			realIno := resolveBackendIno(wb, attr.Ino)
+			raw, _ := spy.mem.BatchRead(ctx, []uint64{realIno})
+			if !bytes.Equal(raw[realIno], expected) {
+				t.Fatalf("remote content mismatch after %s yield (got len=%d want len=%d)", tc.name, len(raw[realIno]), len(expected))
 			}
 		})
 	}

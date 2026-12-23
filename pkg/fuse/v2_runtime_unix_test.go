@@ -31,13 +31,14 @@ func TestV2RuntimeControlServerAndViewSwitchPrepare(t *testing.T) {
 	cl := client.New(srv.srv.URL, "test-key")
 	mp := t.TempDir()
 	cfg := MountConfig{
-		Server:      srv.srv.URL,
-		APIKey:      "test-key",
-		MountPoint:  mp,
-		CacheDir:    t.TempDir(),
-		WritePolicy: "writeback",
-		SyncMode:    "strict",
-		Exclusive:   true,
+		Server:       srv.srv.URL,
+		APIKey:       "test-key",
+		MountPoint:   mp,
+		CacheDir:     t.TempDir(),
+		WritePolicy:  "writeback",
+		SyncMode:     "strict",
+		Exclusive:    true,
+		DefaultOwner: &Owner{UID: 1000, GID: 1000},
 	}
 
 	rt, err := buildViewRuntime(cfg, cl, "/", "v2-ctrl-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)

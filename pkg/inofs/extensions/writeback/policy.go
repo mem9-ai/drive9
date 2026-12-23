@@ -5,6 +5,7 @@
 package writeback
 
 import (
+	"os"
 	"path/filepath"
 	"time"
 
@@ -39,32 +40,34 @@ const (
 )
 
 const (
-	defaultUploadConcurrency       = 16
-	defaultMaxBatchCreates         = 64
-	defaultMaxSegmentBytes         = 4 * 1024 * 1024
-	defaultFlushInterval           = 100 * time.Millisecond
-	defaultCommitQueueMaxPending   = 1024
-	defaultMaxDirtyBytes           = 64 * 1024 * 1024
-	defaultWriteCacheSizeMB        = 1024
-	defaultWriteCacheFreeRatio     = 0.10
-	defaultSpillThresholdBytes     = 4 * 1024 * 1024
-	defaultRemoteCommitWaitTimeout = 5 * time.Second
-	defaultStreamingChunkBytes     = 4 * 1024 * 1024
-	defaultStreamingMinBatchBytes  = 16 * 1024 * 1024
-	defaultStreamingMaxBatchCap    = 64 * 1024 * 1024
+	defaultUploadConcurrency      = 16
+	defaultMaxBatchCreates        = 64
+	defaultMaxSegmentBytes        = 16 * 1024 * 1024
+	defaultFlushInterval          = 100 * time.Millisecond
+	defaultCommitQueueMaxPending  = 1024
+	defaultMaxDirtyBytes          = 64 * 1024 * 1024
+	defaultWriteCacheSizeMB       = 1024
+	defaultWriteCacheFreeRatio    = 0.10
+	defaultSpillThresholdBytes    = 4 * 1024 * 1024
+	defaultStreamingChunkBytes    = 4 * 1024 * 1024
+	defaultStreamingMinBatchBytes = 16 * 1024 * 1024
+	defaultStreamingMaxBatchCap   = 64 * 1024 * 1024
 )
 
 // Config configures WritebackFS durability, concurrency, batching, spill-to-disk,
 // debounce, and memory bounds.
 type Config struct {
-	Policy                  Policy
-	SyncMode                SyncMode
-	Exclusive               bool
-	UploadConcurrency       int
-	MaxBatchCreates         int
-	MaxSegmentBytes         int
-	FlushInterval           time.Duration
-	FlushDebounce           time.Duration
+	Policy                Policy
+	SyncMode              SyncMode
+	Exclusive             bool
+	UploadConcurrency     int
+	MaxBatchCreates       int
+	MaxSegmentBytes       int
+	FlushInterval         time.Duration
+	FlushDebounce         time.Duration
+	// RemoteCommitWaitTimeout bounds how long foreground operations wait for an
+	// in-flight remote flush or materialization before returning inofs.ErrAgain.
+	// Zero (default) or negative waits until completion or ctx cancellation.
 	RemoteCommitWaitTimeout time.Duration
 	CommitQueueMaxPending   int
 	MaxDirtyBytes           int64
@@ -102,9 +105,6 @@ func (c Config) withDefaults() Config {
 	}
 	if out.FlushDebounce < 0 {
 		out.FlushDebounce = 0
-	}
-	if out.RemoteCommitWaitTimeout == 0 {
-		out.RemoteCommitWaitTimeout = defaultRemoteCommitWaitTimeout
 	}
 	if out.CommitQueueMaxPending <= 0 {
 		out.CommitQueueMaxPending = defaultCommitQueueMaxPending
@@ -157,12 +157,24 @@ func (c Config) withDefaults() Config {
 	return out
 }
 
-func (c Config) deferCreates() bool {
-	return c.Exclusive && c.Policy != PolicyWriteSync
+func (c Config) canDeferCreate(flags uint32) bool {
+	if c.Policy == PolicyWriteSync {
+		return false
+	}
+	if hasSyncOpenFlag(flags) {
+		return false
+	}
+	if c.Exclusive {
+		return true
+	}
+	if c.Policy == PolicyWriteBack {
+		return flags&uint32(os.O_EXCL) == 0
+	}
+	return false
 }
 
 func (c Config) asyncWorkers() bool {
-	return c.Policy == PolicyWriteBack || c.deferCreates()
+	return c.Policy == PolicyWriteBack || (c.Exclusive && c.Policy != PolicyWriteSync)
 }
 
 func (c Config) streamingEnabled() bool {
@@ -195,7 +207,7 @@ func (c Config) effectiveFreeRatio() float64 {
 }
 
 func (c Config) commitWaitTimeout() time.Duration {
-	if c.RemoteCommitWaitTimeout < 0 {
+	if c.RemoteCommitWaitTimeout <= 0 {
 		return 0
 	}
 	return c.RemoteCommitWaitTimeout

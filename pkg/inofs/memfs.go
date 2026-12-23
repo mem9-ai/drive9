@@ -149,9 +149,11 @@ func (m *MemFS) SetAttr(_ context.Context, ino uint64, req SetAttrRequest) (Attr
 	}
 	if req.UID != nil {
 		node.attr.UID = *req.UID
+		node.attr.HasOwner = true
 	}
 	if req.GID != nil {
 		node.attr.GID = *req.GID
+		node.attr.HasOwner = true
 	}
 	if req.Atime != nil {
 		node.attr.Atime = *req.Atime
@@ -884,8 +886,11 @@ func (m *MemFS) Fallocate(_ context.Context, ino uint64, off, length int64, mode
 	if off < 0 || length < 0 {
 		return ErrInvalid
 	}
-	if mode&^(FallocKeepSize|FallocPunchHole) != 0 {
-		return ErrNoSys
+	if mode&^(FallocKeepSize|FallocPunchHole|FallocZeroRange) != 0 {
+		return ErrNotSup
+	}
+	if mode&FallocPunchHole != 0 && mode&FallocZeroRange != 0 {
+		return ErrNotSup
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -905,10 +910,7 @@ func (m *MemFS) Fallocate(_ context.Context, ino uint64, off, length int64, mode
 		if mode&FallocKeepSize == 0 {
 			return ErrInvalid
 		}
-		end := off + length
-		if end > node.attr.Size {
-			end = node.attr.Size
-		}
+		end := min(off+length, node.attr.Size)
 		if off < end {
 			clear(node.data[off:end])
 			node.attr.Mtime = now
@@ -918,6 +920,24 @@ func (m *MemFS) Fallocate(_ context.Context, ino uint64, off, length int64, mode
 		return nil
 	}
 	end := off + length
+	if mode&FallocZeroRange != 0 {
+		mutated := false
+		zeroEnd := min(end, node.attr.Size)
+		if off < zeroEnd {
+			clear(node.data[off:zeroEnd])
+			mutated = true
+		}
+		if mode&FallocKeepSize == 0 && end > node.attr.Size {
+			m.resizeLocked(node, end)
+			mutated = true
+		}
+		if mutated {
+			node.attr.Mtime = now
+			node.attr.Ctime = now
+			node.attr.Revision++
+		}
+		return nil
+	}
 	if mode&FallocKeepSize == 0 && end > node.attr.Size {
 		m.resizeLocked(node, end)
 		node.attr.Mtime = now

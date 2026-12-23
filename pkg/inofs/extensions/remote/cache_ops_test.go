@@ -2080,11 +2080,13 @@ func TestBlockCacheVerifyCRCCorruptionAutoHeal(t *testing.T) {
 func TestSplitExtentBlocksParallelSHA256Determinism(t *testing.T) {
 	// Single-block inline path (len(blocks) == 1).
 	one := []byte("single-block-payload")
-	singleBlocks := splitExtentBlocks([]inofs.WriteSegment{{Offset: 100, Data: one}}, 4096, 65536)
+	singlePieces := splitExtentPieces([]inofs.WriteSegment{{Offset: 100, Data: one}}, 4096, 65536)
+	singleBlocks, singleRefs, singleConsumed := packExtentBatch(singlePieces, 4096, 65536, maxExtentSlicesPerCommit)
 	wantOneSum := sha256.Sum256(one)
-	if len(singleBlocks) != 1 || singleBlocks[0].chunk != 0 || singleBlocks[0].off != 100 ||
-		singleBlocks[0].sha256 != hex.EncodeToString(wantOneSum[:]) {
-		t.Fatalf("single block mismatch: %+v", singleBlocks)
+	if singleConsumed != 1 || len(singleBlocks) != 1 || len(singleRefs) != 1 ||
+		singleBlocks[0].chunk != 0 || singleBlocks[0].off != 100 ||
+		singleRefs[0].bOff != 0 || singleBlocks[0].sha256 != hex.EncodeToString(wantOneSum[:]) {
+		t.Fatalf("single block mismatch: blocks=%+v refs=%+v consumed=%d", singleBlocks, singleRefs, singleConsumed)
 	}
 
 	// Multi-block batch spanning multiple chunks and uneven tail block (16 MiB+ total).
@@ -2101,9 +2103,10 @@ func TestSplitExtentBlocksParallelSHA256Determinism(t *testing.T) {
 		{Offset: 0, Data: big},
 	}
 
-	got := splitExtentBlocks(segs, maxBlock, chunkWindow)
-	if len(got) != 17 {
-		t.Fatalf("splitExtentBlocks produced %d blocks, want 17", len(got))
+	pieces := splitExtentPieces(segs, maxBlock, chunkWindow)
+	got, gotRefs, gotConsumed := packExtentBatch(pieces, maxBlock, chunkWindow, maxExtentSlicesPerCommit)
+	if gotConsumed != 17 || len(got) != 17 || len(gotRefs) != 17 {
+		t.Fatalf("packExtentBatch produced blocks=%d refs=%d consumed=%d, want 17", len(got), len(gotRefs), gotConsumed)
 	}
 
 	// Compare every block's chunk, offset, slice, and SHA256 against serial reference.
@@ -2119,6 +2122,9 @@ func TestSplitExtentBlocksParallelSHA256Determinism(t *testing.T) {
 			t.Fatalf("block %d mismatch: got (chunk=%d off=%d len=%d sha=%s), want (%d %d %d %s)",
 				i, blk.chunk, blk.off, len(blk.data), blk.sha256, wantChunk, wantOff, wantLen, wantHex)
 		}
+		if gotRefs[i].bOff != 0 || gotRefs[i].blockIdx != i {
+			t.Fatalf("ref %d mismatch: %+v", i, gotRefs[i])
+		}
 		pos += wantLen
 	}
 
@@ -2129,7 +2135,8 @@ func TestSplitExtentBlocksParallelSHA256Determinism(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res := splitExtentBlocks(segs, maxBlock, chunkWindow)
+			p := splitExtentPieces(segs, maxBlock, chunkWindow)
+			res, _, _ := packExtentBatch(p, maxBlock, chunkWindow, maxExtentSlicesPerCommit)
 			if len(res) != len(got) {
 				errCh <- fmt.Errorf("len=%d want %d", len(res), len(got))
 				return

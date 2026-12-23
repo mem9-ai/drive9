@@ -51,6 +51,13 @@ func newSpecialTable() *specialTable {
 	}
 }
 
+func (s *specialTable) hasAny() bool {
+	s.mu.RLock()
+	n := len(s.byIno)
+	s.mu.RUnlock()
+	return n > 0
+}
+
 func (s *specialTable) contains(parent uint64, name string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -76,6 +83,7 @@ func (s *specialTable) insert(parent uint64, name string, kind inofs.NodeKind, m
 		Nlink:    1,
 		UID:      uid,
 		GID:      gid,
+		HasOwner: true,
 		Rdev:     rdev,
 		Atime:    now,
 		Mtime:    now,
@@ -136,9 +144,11 @@ func (s *specialTable) setattr(ino uint64, req inofs.SetAttrRequest) (inofs.Attr
 	}
 	if req.UID != nil {
 		a.UID = *req.UID
+		a.HasOwner = true
 	}
 	if req.GID != nil {
 		a.GID = *req.GID
+		a.HasOwner = true
 	}
 	if req.Atime != nil {
 		a.Atime = *req.Atime
@@ -254,6 +264,7 @@ func (s *specialTable) rename(oldParent uint64, oldName string, newParent uint64
 		return 0, inofs.ErrExist
 	}
 
+	now := time.Now()
 	var replaced uint64
 	if dstExists && dstIno != srcIno {
 		replaced = dstIno
@@ -261,6 +272,7 @@ func (s *specialTable) rename(oldParent uint64, oldName string, newParent uint64
 			if a.Nlink > 0 {
 				a.Nlink--
 			}
+			a.Ctime = now
 			if a.Nlink == 0 {
 				delete(s.byIno, dstIno)
 			}
@@ -269,7 +281,7 @@ func (s *specialTable) rename(oldParent uint64, oldName string, newParent uint64
 	delete(s.dentry, oldKey)
 	s.dentry[newKey] = srcIno
 	if a := s.byIno[srcIno]; a != nil {
-		a.Ctime = time.Now()
+		a.Ctime = now
 	}
 	return replaced, nil
 }

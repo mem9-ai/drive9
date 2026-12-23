@@ -29,6 +29,14 @@ func reqContext(cancel <-chan struct{}) context.Context {
 	return cancelCtx{cancel: cancel}
 }
 
+func reqContextWithHeader(cancel <-chan struct{}, h *gofuse.InHeader) context.Context {
+	ctx := reqContext(cancel)
+	if h == nil {
+		return ctx
+	}
+	return inofs.WithCallerPID(ctx, h.Uid, h.Gid, h.Pid)
+}
+
 func (c cancelCtx) Deadline() (time.Time, bool) { return time.Time{}, false }
 func (c cancelCtx) Done() <-chan struct{}       { return c.cancel }
 func (c cancelCtx) Value(any) any               { return nil }
@@ -298,12 +306,14 @@ func (a *Adapter) fillAttr(attr inofs.Attr, out *gofuse.Attr) {
 	out.Blksize = 4096
 
 	uid := attr.UID
-	if uid == 0 && a.cfg.DefaultUID != nil {
-		uid = *a.cfg.DefaultUID
-	}
 	gid := attr.GID
-	if gid == 0 && a.cfg.DefaultGID != nil {
-		gid = *a.cfg.DefaultGID
+	if !attr.HasOwner {
+		if uid == 0 && a.cfg.DefaultUID != nil {
+			uid = *a.cfg.DefaultUID
+		}
+		if gid == 0 && a.cfg.DefaultGID != nil {
+			gid = *a.cfg.DefaultGID
+		}
 	}
 	out.Owner = gofuse.Owner{Uid: uid, Gid: gid}
 
@@ -357,7 +367,7 @@ func (a *Adapter) notifyEntryLookup(parent, child uint64, name string) {
 
 func (a *Adapter) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string, out *gofuse.EntryOut) gofuse.Status {
 	start := time.Now()
-	attr, err := a.fs.Lookup(reqContext(cancel), header.NodeId, name)
+	attr, err := a.fs.Lookup(reqContextWithHeader(cancel, header), header.NodeId, name)
 	if err != nil {
 		if errors.Is(err, inofs.ErrNotFound) && a.cfg.NegEntryTTL > 0 {
 			out.NodeId = 0
@@ -381,7 +391,7 @@ func (a *Adapter) Forget(nodeid, nlookup uint64) {
 
 func (a *Adapter) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofuse.AttrOut) gofuse.Status {
 	start := time.Now()
-	attr, err := a.fs.GetAttr(reqContext(cancel), input.NodeId)
+	attr, err := a.fs.GetAttr(reqContextWithHeader(cancel, &input.InHeader), input.NodeId)
 	if err != nil {
 		st := toStatus(err)
 		a.record("getattr", start, st, 0)
@@ -398,14 +408,15 @@ func (a *Adapter) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *
 		a.record("setattr", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
+	const chownPreserveID = ^uint32(0)
 	var req inofs.SetAttrRequest
 	if mode, ok := input.GetMode(); ok {
 		req.Mode = &mode
 	}
-	if uid, ok := input.GetUID(); ok {
+	if uid, ok := input.GetUID(); ok && uid != chownPreserveID {
 		req.UID = &uid
 	}
-	if gid, ok := input.GetGID(); ok {
+	if gid, ok := input.GetGID(); ok && gid != chownPreserveID {
 		req.GID = &gid
 	}
 	if sz, ok := input.GetSize(); ok {
@@ -418,9 +429,15 @@ func (a *Adapter) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *
 	}
 	if at, ok := input.GetATime(); ok {
 		req.Atime = &at
+	} else if input.Valid&gofuse.FATTR_ATIME_NOW != 0 {
+		now := time.Now()
+		req.Atime = &now
 	}
 	if mt, ok := input.GetMTime(); ok {
 		req.Mtime = &mt
+	} else if input.Valid&gofuse.FATTR_MTIME_NOW != 0 {
+		now := time.Now()
+		req.Mtime = &now
 	}
 	if ct, ok := input.GetCTime(); ok {
 		req.Ctime = &ct
@@ -428,8 +445,9 @@ func (a *Adapter) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *
 	if input.Valid&gofuse.FATTR_KILL_SUIDGID != 0 {
 		req.KillSUIDGID = true
 	}
+	req.ByFH = input.Valid&gofuse.FATTR_FH != 0 || input.Fh != 0
 
-	attr, err := a.fs.SetAttr(reqContext(cancel), input.NodeId, req)
+	attr, err := a.fs.SetAttr(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, req)
 	if err != nil {
 		st := toStatus(err)
 		a.record("setattr", start, st, 0)
@@ -446,7 +464,7 @@ func (a *Adapter) Mknod(cancel <-chan struct{}, input *gofuse.MknodIn, name stri
 		a.record("mknod", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
-	ctx := reqContext(cancel)
+	ctx := reqContextWithHeader(cancel, &input.InHeader)
 	mode := (input.Mode & syscall.S_IFMT) | ((input.Mode &^ input.Umask) & 0o7777)
 
 	var (
@@ -482,7 +500,7 @@ func (a *Adapter) Mkdir(cancel <-chan struct{}, input *gofuse.MkdirIn, name stri
 		return gofuse.EROFS
 	}
 	mode := (input.Mode &^ input.Umask) & 0o7777
-	attr, err := a.fs.Mkdir(reqContext(cancel), input.NodeId, name, mode)
+	attr, err := a.fs.Mkdir(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, name, mode)
 	if err != nil {
 		st := toStatus(err)
 		a.record("mkdir", start, st, 0)
@@ -500,7 +518,7 @@ func (a *Adapter) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name s
 		a.record("unlink", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
-	st := toStatus(a.fs.Unlink(reqContext(cancel), header.NodeId, name))
+	st := toStatus(a.fs.Unlink(reqContextWithHeader(cancel, header), header.NodeId, name))
 	a.record("unlink", start, st, 0)
 	return st
 }
@@ -511,7 +529,7 @@ func (a *Adapter) Rmdir(cancel <-chan struct{}, header *gofuse.InHeader, name st
 		a.record("rmdir", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
-	st := toStatus(a.fs.Rmdir(reqContext(cancel), header.NodeId, name))
+	st := toStatus(a.fs.Rmdir(reqContextWithHeader(cancel, header), header.NodeId, name))
 	a.record("rmdir", start, st, 0)
 	return st
 }
@@ -522,7 +540,7 @@ func (a *Adapter) Rename(cancel <-chan struct{}, input *gofuse.RenameIn, oldName
 		a.record("rename", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
-	st := toStatus(a.fs.Rename(reqContext(cancel), input.NodeId, oldName, input.Newdir, newName, input.Flags))
+	st := toStatus(a.fs.Rename(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, oldName, input.Newdir, newName, input.Flags))
 	a.record("rename", start, st, 0)
 	return st
 }
@@ -533,7 +551,7 @@ func (a *Adapter) Link(cancel <-chan struct{}, input *gofuse.LinkIn, filename st
 		a.record("link", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
-	attr, err := a.fs.Link(reqContext(cancel), input.Oldnodeid, input.NodeId, filename)
+	attr, err := a.fs.Link(reqContextWithHeader(cancel, &input.InHeader), input.Oldnodeid, input.NodeId, filename)
 	if err != nil {
 		st := toStatus(err)
 		a.record("link", start, st, 0)
@@ -551,7 +569,7 @@ func (a *Adapter) Symlink(cancel <-chan struct{}, header *gofuse.InHeader, point
 		a.record("symlink", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
-	attr, err := a.fs.Symlink(reqContext(cancel), header.NodeId, linkName, pointedTo)
+	attr, err := a.fs.Symlink(reqContextWithHeader(cancel, header), header.NodeId, linkName, pointedTo)
 	if err != nil {
 		st := toStatus(err)
 		a.record("symlink", start, st, 0)
@@ -565,7 +583,7 @@ func (a *Adapter) Symlink(cancel <-chan struct{}, header *gofuse.InHeader, point
 
 func (a *Adapter) Readlink(cancel <-chan struct{}, header *gofuse.InHeader) ([]byte, gofuse.Status) {
 	start := time.Now()
-	target, err := a.fs.ReadLink(reqContext(cancel), header.NodeId)
+	target, err := a.fs.ReadLink(reqContextWithHeader(cancel, header), header.NodeId)
 	if err != nil {
 		st := toStatus(err)
 		a.record("readlink", start, st, 0)
@@ -577,14 +595,20 @@ func (a *Adapter) Readlink(cancel <-chan struct{}, header *gofuse.InHeader) ([]b
 
 func (a *Adapter) Access(cancel <-chan struct{}, input *gofuse.AccessIn) gofuse.Status {
 	start := time.Now()
-	if _, err := a.fs.GetAttr(reqContext(cancel), input.NodeId); err != nil {
+	ctx := reqContextWithHeader(cancel, &input.InHeader)
+	if a.cfg.ReadOnly && input.Mask&gofuse.W_OK != 0 {
+		if _, err := a.fs.GetAttr(ctx, input.NodeId); err != nil {
+			st := toStatus(err)
+			a.record("access", start, st, 0)
+			return st
+		}
+		a.record("access", start, gofuse.EROFS, 0)
+		return gofuse.EROFS
+	}
+	if err := inofs.ForwardAccess(ctx, a.fs, input.NodeId, input.Mask); err != nil {
 		st := toStatus(err)
 		a.record("access", start, st, 0)
 		return st
-	}
-	if a.cfg.ReadOnly && input.Mask&gofuse.W_OK != 0 {
-		a.record("access", start, gofuse.EROFS, 0)
-		return gofuse.EROFS
 	}
 	a.record("access", start, gofuse.OK, 0)
 	return gofuse.OK
@@ -599,7 +623,7 @@ func (a *Adapter) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name st
 		return gofuse.EROFS
 	}
 	mode := (input.Mode &^ input.Umask) & 0o7777
-	attr, f, err := a.fs.Create(reqContext(cancel), input.NodeId, name, mode, input.Flags)
+	attr, f, err := a.fs.Create(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, name, mode, input.Flags)
 	if err != nil {
 		st := toStatus(err)
 		a.record("create", start, st, 0)
@@ -624,7 +648,7 @@ func (a *Adapter) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse
 		a.record("open", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
-	f, err := a.fs.Open(reqContext(cancel), input.NodeId, input.Flags)
+	f, err := a.fs.Open(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, input.Flags)
 	if err != nil {
 		st := toStatus(err)
 		a.record("open", start, st, 0)
@@ -653,7 +677,7 @@ func (a *Adapter) lookupFile(fh uint64) (openFileEntry, bool) {
 
 func (a *Adapter) Read(cancel <-chan struct{}, input *gofuse.ReadIn, buf []byte) (gofuse.ReadResult, gofuse.Status) {
 	start := time.Now()
-	ctx := reqContext(cancel)
+	ctx := reqContextWithHeader(cancel, &input.InHeader)
 	if input.Offset > math.MaxInt64 {
 		a.record("read", start, gofuse.EINVAL, 0)
 		return nil, gofuse.EINVAL
@@ -705,7 +729,7 @@ func (a *Adapter) Write(cancel <-chan struct{}, input *gofuse.WriteIn, data []by
 		a.record("write", start, gofuse.EINVAL, 0)
 		return 0, gofuse.EINVAL
 	}
-	ctx := reqContext(cancel)
+	ctx := reqContextWithHeader(cancel, &input.InHeader)
 	var (
 		n   int
 		err error
@@ -726,7 +750,7 @@ func (a *Adapter) Write(cancel <-chan struct{}, input *gofuse.WriteIn, data []by
 
 func (a *Adapter) Flush(cancel <-chan struct{}, input *gofuse.FlushIn) gofuse.Status {
 	start := time.Now()
-	ctx := reqContext(cancel)
+	ctx := reqContextWithHeader(cancel, &input.InHeader)
 	if input.LockOwner != 0 {
 		if lfs, ok := inofs.As[inofs.LockFS](a.fs); ok {
 			_ = lfs.SetLk(ctx, input.NodeId, inofs.FileLock{
@@ -750,7 +774,7 @@ func (a *Adapter) Flush(cancel <-chan struct{}, input *gofuse.FlushIn) gofuse.St
 
 func (a *Adapter) Fsync(cancel <-chan struct{}, input *gofuse.FsyncIn) gofuse.Status {
 	start := time.Now()
-	ctx := reqContext(cancel)
+	ctx := reqContextWithHeader(cancel, &input.InHeader)
 	dataSync := input.FsyncFlags&1 != 0
 	var err error
 	if entry, ok := a.lookupFile(input.Fh); ok {
@@ -765,7 +789,7 @@ func (a *Adapter) Fsync(cancel <-chan struct{}, input *gofuse.FsyncIn) gofuse.St
 
 func (a *Adapter) Release(cancel <-chan struct{}, input *gofuse.ReleaseIn) {
 	start := time.Now()
-	ctx := reqContext(cancel)
+	ctx := reqContextWithHeader(cancel, &input.InHeader)
 	if input.LockOwner != 0 {
 		if lfs, ok := inofs.As[inofs.LockFS](a.fs); ok {
 			_ = lfs.SetLk(ctx, input.NodeId, inofs.FileLock{
@@ -795,7 +819,7 @@ func (a *Adapter) Fallocate(cancel <-chan struct{}, input *gofuse.FallocateIn) g
 	if input.Offset > math.MaxInt64 || input.Length > math.MaxInt64 {
 		return gofuse.EINVAL
 	}
-	return toStatus(inofs.ForwardFallocate(reqContext(cancel), a.fs, input.NodeId, int64(input.Offset), int64(input.Length), input.Mode))
+	return toStatus(inofs.ForwardFallocate(reqContextWithHeader(cancel, &input.InHeader), a.fs, input.NodeId, int64(input.Offset), int64(input.Length), input.Mode))
 }
 
 func (a *Adapter) CopyFileRange(cancel <-chan struct{}, input *gofuse.CopyFileRangeIn) (uint32, gofuse.Status) {
@@ -819,7 +843,7 @@ func (a *Adapter) CopyFileRange(cancel <-chan struct{}, input *gofuse.CopyFileRa
 	if reqLen > math.MaxUint32 {
 		reqLen = math.MaxUint32
 	}
-	n, err := cr.CopyFileRange(reqContext(cancel), input.NodeId, int64(input.OffIn), input.NodeIdOut, int64(input.OffOut), int64(reqLen))
+	n, err := cr.CopyFileRange(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, int64(input.OffIn), input.NodeIdOut, int64(input.OffOut), int64(reqLen))
 	if err != nil {
 		return 0, toStatus(err)
 	}
@@ -844,7 +868,7 @@ func (a *Adapter) Lseek(cancel <-chan struct{}, in *gofuse.LseekIn, out *gofuse.
 	if whence != inofs.SeekData && whence != inofs.SeekHole {
 		return gofuse.EINVAL
 	}
-	off, err := lf.Lseek(reqContext(cancel), in.NodeId, int64(in.Offset), whence)
+	off, err := lf.Lseek(reqContextWithHeader(cancel, &in.InHeader), in.NodeId, int64(in.Offset), whence)
 	if err != nil {
 		return toStatus(err)
 	}
@@ -943,7 +967,14 @@ func (a *Adapter) lookupDirStream(fh uint64) (*openDirStream, bool) {
 
 func (a *Adapter) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse.OpenOut) gofuse.Status {
 	start := time.Now()
-	ctx := reqContext(cancel)
+	ctx := reqContextWithHeader(cancel, &input.InHeader)
+	if !a.cfg.DefaultPermissions {
+		if err := inofs.ForwardAccess(ctx, a.fs, input.NodeId, inofs.AccessR); err != nil {
+			st := toStatus(err)
+			a.record("opendir", start, st, 0)
+			return st
+		}
+	}
 	entries, nextCursor, exhausted, streaming, err := a.loadDirInitial(ctx, input.NodeId)
 	if err != nil {
 		st := toStatus(err)
@@ -978,7 +1009,7 @@ func (a *Adapter) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gof
 		return gofuse.EBADF
 	}
 
-	ctx := reqContext(cancel)
+	ctx := reqContextWithHeader(cancel, &input.InHeader)
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 
@@ -1033,7 +1064,7 @@ func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out 
 		return gofuse.EBADF
 	}
 
-	ctx := reqContext(cancel)
+	ctx := reqContextWithHeader(cancel, &input.InHeader)
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 
@@ -1098,7 +1129,7 @@ func (a *Adapter) ReleaseDir(input *gofuse.ReleaseIn) {
 
 func (a *Adapter) FsyncDir(cancel <-chan struct{}, input *gofuse.FsyncIn) gofuse.Status {
 	start := time.Now()
-	st := toStatus(a.fs.FsyncDir(reqContext(cancel), input.NodeId))
+	st := toStatus(a.fs.FsyncDir(reqContextWithHeader(cancel, &input.InHeader), input.NodeId))
 	a.record("fsyncdir", start, st, 0)
 	return st
 }
@@ -1110,7 +1141,7 @@ func (a *Adapter) GetXAttr(cancel <-chan struct{}, header *gofuse.InHeader, attr
 	if !ok {
 		return 0, gofuse.ENOTSUP
 	}
-	val, err := xfs.GetXattr(reqContext(cancel), header.NodeId, attr)
+	val, err := xfs.GetXattr(reqContextWithHeader(cancel, header), header.NodeId, attr)
 	if err != nil {
 		return 0, toStatus(err)
 	}
@@ -1129,7 +1160,7 @@ func (a *Adapter) ListXAttr(cancel <-chan struct{}, header *gofuse.InHeader, des
 	if !ok {
 		return 0, gofuse.ENOTSUP
 	}
-	names, err := xfs.ListXattr(reqContext(cancel), header.NodeId)
+	names, err := xfs.ListXattr(reqContextWithHeader(cancel, header), header.NodeId)
 	if err != nil {
 		return 0, toStatus(err)
 	}
@@ -1160,7 +1191,7 @@ func (a *Adapter) SetXAttr(cancel <-chan struct{}, input *gofuse.SetXAttrIn, att
 	if !ok {
 		return gofuse.ENOTSUP
 	}
-	return toStatus(xfs.SetXattr(reqContext(cancel), input.NodeId, attr, data, input.Flags))
+	return toStatus(xfs.SetXattr(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, attr, data, input.Flags))
 }
 
 func (a *Adapter) RemoveXAttr(cancel <-chan struct{}, header *gofuse.InHeader, attr string) gofuse.Status {
@@ -1171,7 +1202,7 @@ func (a *Adapter) RemoveXAttr(cancel <-chan struct{}, header *gofuse.InHeader, a
 	if !ok {
 		return gofuse.ENOTSUP
 	}
-	return toStatus(xfs.RemoveXattr(reqContext(cancel), header.NodeId, attr))
+	return toStatus(xfs.RemoveXattr(reqContextWithHeader(cancel, header), header.NodeId, attr))
 }
 
 func fuseLockToInoFS(input *gofuse.LkIn) (inofs.FileLock, bool) {
@@ -1222,7 +1253,7 @@ func (a *Adapter) GetLk(cancel <-chan struct{}, input *gofuse.LkIn, out *gofuse.
 	if !valid {
 		return gofuse.EINVAL
 	}
-	conflict, hasConflict, err := lfs.GetLk(reqContext(cancel), input.NodeId, lk)
+	conflict, hasConflict, err := lfs.GetLk(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, lk)
 	if err != nil {
 		return toStatus(err)
 	}
@@ -1257,11 +1288,11 @@ func (a *Adapter) setLk(cancel <-chan struct{}, input *gofuse.LkIn, blocking boo
 	if !valid {
 		return gofuse.EINVAL
 	}
-	return toStatus(lfs.SetLk(reqContext(cancel), input.NodeId, lk, blocking))
+	return toStatus(lfs.SetLk(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, lk, blocking))
 }
 
-func (a *Adapter) StatFs(cancel <-chan struct{}, _ *gofuse.InHeader, out *gofuse.StatfsOut) gofuse.Status {
-	st, err := a.fs.StatFS(reqContext(cancel))
+func (a *Adapter) StatFs(cancel <-chan struct{}, header *gofuse.InHeader, out *gofuse.StatfsOut) gofuse.Status {
+	st, err := a.fs.StatFS(reqContextWithHeader(cancel, header))
 	if err != nil {
 		return toStatus(err)
 	}
@@ -1276,9 +1307,9 @@ func (a *Adapter) StatFs(cancel <-chan struct{}, _ *gofuse.InHeader, out *gofuse
 	return gofuse.OK
 }
 
-func (a *Adapter) SyncFs(cancel <-chan struct{}, _ *gofuse.InHeader) gofuse.Status {
+func (a *Adapter) SyncFs(cancel <-chan struct{}, header *gofuse.InHeader) gofuse.Status {
 	start := time.Now()
-	st := toStatus(a.Drain(reqContext(cancel)))
+	st := toStatus(a.Drain(reqContextWithHeader(cancel, header)))
 	a.record("syncfs", start, st, 0)
 	return st
 }

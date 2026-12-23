@@ -403,3 +403,262 @@ func TestAdapterReadOnlyRejectsMutations(t *testing.T) {
 		t.Fatalf("ro access R_OK = %v, want OK", st)
 	}
 }
+
+func TestAdapterPOSIXComplianceFallocateRenameCallerAndZeroMode(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	cfs := cache.New(mem, cache.Config{Exclusive: true})
+	wb, err := writeback.New(cfs, writeback.Config{
+		Policy:    writeback.PolicyWriteBack,
+		SyncMode:  writeback.SyncStrict,
+		Exclusive: true,
+	})
+	if err != nil {
+		t.Fatalf("new writeback: %v", err)
+	}
+	defUID, defGID := uint32(1000), uint32(1000)
+	pfs := posix.New(wb, posix.Config{
+		SpillDir:   t.TempDir(),
+		DefaultUID: &defUID,
+		DefaultGID: &defGID,
+	})
+	a := New(pfs, Config{
+		FSName:     "drive9-posix-test",
+		Exclusive:  true,
+		DefaultUID: &defUID,
+		DefaultGID: &defGID,
+	})
+	if err := a.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Stop(ctx) })
+
+	// 1. Explicit mode 0000 create as root (0:0) when DefaultUID/GID is 1000:1000!
+	var cOut gofuse.CreateOut
+	st := a.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{
+			NodeId: inofs.RootIno,
+			Caller: gofuse.Caller{Owner: gofuse.Owner{Uid: 0, Gid: 0}},
+		},
+		Flags: uint32(os.O_RDWR | os.O_CREATE | os.O_EXCL),
+		Mode:  0,
+	}, "zero.txt", &cOut)
+	if st != gofuse.OK {
+		t.Fatalf("create zero.txt: %v", st)
+	}
+	if cOut.Mode&0o7777 != 0 {
+		t.Fatalf("create mode 0000 returned %#o, want 0", cOut.Mode&0o7777)
+	}
+	if cOut.Uid != 0 || cOut.Gid != 0 {
+		t.Fatalf("explicit root owner clobbered to %d:%d, want 0:0", cOut.Uid, cOut.Gid)
+	}
+	a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: cOut.NodeId}, Fh: cOut.Fh})
+
+	// Persist through Drain (BatchCreate -> Cache -> MemFS) and verify mode 0000 + 0:0 survives!
+	if err := a.Drain(ctx); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	var lOut gofuse.EntryOut
+	if st := a.Lookup(nil, &gofuse.InHeader{NodeId: inofs.RootIno}, "zero.txt", &lOut); st != gofuse.OK {
+		t.Fatalf("lookup zero.txt after drain: %v", st)
+	}
+	if lOut.Mode&0o7777 != 0 || lOut.Uid != 0 || lOut.Gid != 0 {
+		t.Fatalf("after drain lookup: mode=%#o owner=%d:%d, want 0 and 0:0", lOut.Mode&0o7777, lOut.Uid, lOut.Gid)
+	}
+
+	// 2. Caller propagation & chown preserve sentinel (^uint32(0)).
+	var sOut gofuse.AttrOut
+	st = a.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{
+				NodeId: cOut.NodeId,
+				Caller: gofuse.Caller{Owner: gofuse.Owner{Uid: 0, Gid: 0}},
+			},
+			Valid: gofuse.FATTR_UID | gofuse.FATTR_GID,
+			Owner: gofuse.Owner{Uid: 65534, Gid: 65533},
+		},
+	}, &sOut)
+	if st != gofuse.OK || sOut.Uid != 65534 || sOut.Gid != 65533 {
+		t.Fatalf("chown 65534:65533: st=%v owner=%d:%d", st, sOut.Uid, sOut.Gid)
+	}
+	// Non-owner chown(-1, -1) succeeds without modifying owner.
+	st = a.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{
+				NodeId: cOut.NodeId,
+				Caller: gofuse.Caller{Owner: gofuse.Owner{Uid: 1234, Gid: 1234}},
+			},
+			Valid: gofuse.FATTR_UID | gofuse.FATTR_GID,
+			Owner: gofuse.Owner{Uid: ^uint32(0), Gid: ^uint32(0)},
+		},
+	}, &sOut)
+	if st != gofuse.OK || sOut.Uid != 65534 || sOut.Gid != 65533 {
+		t.Fatalf("chown(-1,-1): st=%v owner=%d:%d", st, sOut.Uid, sOut.Gid)
+	}
+
+	// 3. Fallocate: FallocZeroRange works, unsupported flag returns EOPNOTSUPP (NEVER ENOSYS),
+	//    and subsequent Fallocate(mode=0) still works!
+	var fOut gofuse.CreateOut
+	st = a.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+		Flags:    uint32(os.O_RDWR | os.O_CREATE),
+		Mode:     0o644,
+	}, "falloc.bin", &fOut)
+	if st != gofuse.OK {
+		t.Fatalf("create falloc.bin: %v", st)
+	}
+	if _, st := a.Write(nil, &gofuse.WriteIn{InHeader: gofuse.InHeader{NodeId: fOut.NodeId}, Fh: fOut.Fh}, []byte("abcdef")); st != gofuse.OK {
+		t.Fatalf("write falloc.bin: %v", st)
+	}
+	if st := a.Fallocate(nil, &gofuse.FallocateIn{
+		InHeader: gofuse.InHeader{NodeId: fOut.NodeId},
+		Offset:   2,
+		Length:   8,
+		Mode:     inofs.FallocZeroRange,
+	}); st != gofuse.OK {
+		t.Fatalf("fallocate zero_range = %v, want OK", st)
+	}
+	// Unsupported FALLOC_FL_COLLAPSE_RANGE (0x08) must return EOPNOTSUPP, NOT ENOSYS.
+	if st := a.Fallocate(nil, &gofuse.FallocateIn{
+		InHeader: gofuse.InHeader{NodeId: fOut.NodeId},
+		Offset:   0,
+		Length:   4,
+		Mode:     0x08,
+	}); st != gofuse.Status(syscall.EOPNOTSUPP) || st == gofuse.ENOSYS {
+		t.Fatalf("unsupported fallocate = %v, want EOPNOTSUPP (never ENOSYS)", st)
+	}
+	if st := a.Fallocate(nil, &gofuse.FallocateIn{
+		InHeader: gofuse.InHeader{NodeId: fOut.NodeId},
+		Offset:   0,
+		Length:   16,
+		Mode:     0,
+	}); st != gofuse.OK {
+		t.Fatalf("subsequent fallocate(mode=0) = %v, want OK", st)
+	}
+	a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: fOut.NodeId}, Fh: fOut.Fh})
+
+	// 4. Rename with RENAME_WHITEOUT returns EINVAL (never ENOSYS).
+	if st := a.Rename(nil, &gofuse.RenameIn{
+		InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+		Newdir:   inofs.RootIno,
+		Flags:    inofs.RenameWhiteout,
+	}, "falloc.bin", "falloc2.bin"); st != gofuse.EINVAL || st == gofuse.ENOSYS {
+		t.Fatalf("rename whiteout = %v, want EINVAL (never ENOSYS)", st)
+	}
+}
+
+func TestAdapterAccessOpenDirAndTruncatePermissions(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	defUID, defGID := uint32(1000), uint32(1000)
+	pfs := posix.New(mem, posix.Config{
+		SpillDir:           t.TempDir(),
+		DefaultUID:         &defUID,
+		DefaultGID:         &defGID,
+		DefaultPermissions: false,
+	})
+	a := New(pfs, Config{
+		FSName:             "drive9-perm-test",
+		DefaultUID:         &defUID,
+		DefaultGID:         &defGID,
+		DefaultPermissions: false,
+	})
+	if err := a.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Stop(ctx) })
+
+	user := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+
+	// Create 0444 file and write on the creating fd.
+	var cOut gofuse.CreateOut
+	if st := a.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: inofs.RootIno, Caller: user},
+		Flags:    uint32(os.O_RDWR | os.O_CREATE),
+		Mode:     0o444,
+	}, "ro.txt", &cOut); st != gofuse.OK {
+		t.Fatalf("create ro.txt: %v", st)
+	}
+	if _, st := a.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: cOut.NodeId, Caller: user},
+		Fh:       cOut.Fh,
+	}, []byte("abcdef")); st != gofuse.OK {
+		t.Fatalf("write ro.txt: %v", st)
+	}
+
+	// Access checks W_OK -> EACCES, R_OK -> OK, X_OK -> EACCES.
+	if st := a.Access(nil, &gofuse.AccessIn{
+		InHeader: gofuse.InHeader{NodeId: cOut.NodeId, Caller: user},
+		Mask:     gofuse.W_OK,
+	}); st != gofuse.EACCES {
+		t.Fatalf("Access(W_OK) on 0444 = %v, want EACCES", st)
+	}
+	if st := a.Access(nil, &gofuse.AccessIn{
+		InHeader: gofuse.InHeader{NodeId: cOut.NodeId, Caller: user},
+		Mask:     gofuse.R_OK,
+	}); st != gofuse.OK {
+		t.Fatalf("Access(R_OK) on 0444 = %v, want OK", st)
+	}
+
+	// Path-based truncate (no FATTR_FH, Fh==0) fails with EACCES; fd-based ftruncate (FATTR_FH) succeeds!
+	var attrOut gofuse.AttrOut
+	if st := a.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: cOut.NodeId, Caller: user},
+			Valid:    gofuse.FATTR_SIZE,
+			Size:     2,
+		},
+	}, &attrOut); st != gofuse.EACCES {
+		t.Fatalf("truncate (no FH) on 0444 = %v, want EACCES", st)
+	}
+	if st := a.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: cOut.NodeId, Caller: user},
+			Valid:    gofuse.FATTR_SIZE | gofuse.FATTR_FH,
+			Fh:       cOut.Fh,
+			Size:     3,
+		},
+	}, &attrOut); st != gofuse.OK || attrOut.Size != 3 {
+		t.Fatalf("ftruncate (with FH) on 0444 = (%v, size=%d), want (OK, 3)", st, attrOut.Size)
+	}
+	a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: cOut.NodeId, Caller: user}, Fh: cOut.Fh})
+
+	// OpenDir on chmod 0000 dir returns EACCES; chmod 0444 dir returns OK.
+	var dOut gofuse.EntryOut
+	if st := a.Mkdir(nil, &gofuse.MkdirIn{
+		InHeader: gofuse.InHeader{NodeId: inofs.RootIno, Caller: user},
+		Mode:     0o755,
+	}, "secret", &dOut); st != gofuse.OK {
+		t.Fatalf("mkdir secret: %v", st)
+	}
+	if st := a.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: dOut.NodeId, Caller: user},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o000,
+		},
+	}, &attrOut); st != gofuse.OK {
+		t.Fatalf("chmod secret 0000: %v", st)
+	}
+	var openDirOut gofuse.OpenOut
+	if st := a.OpenDir(nil, &gofuse.OpenIn{
+		InHeader: gofuse.InHeader{NodeId: dOut.NodeId, Caller: user},
+	}, &openDirOut); st != gofuse.EACCES {
+		t.Fatalf("OpenDir on 0000 dir = %v, want EACCES", st)
+	}
+	if st := a.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: dOut.NodeId, Caller: user},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o444,
+		},
+	}, &attrOut); st != gofuse.OK {
+		t.Fatalf("chmod secret 0444: %v", st)
+	}
+	if st := a.OpenDir(nil, &gofuse.OpenIn{
+		InHeader: gofuse.InHeader{NodeId: dOut.NodeId, Caller: user},
+	}, &openDirOut); st != gofuse.OK {
+		t.Fatalf("OpenDir on 0444 dir = %v, want OK", st)
+	}
+	a.ReleaseDir(&gofuse.ReleaseIn{Fh: openDirOut.Fh})
+}

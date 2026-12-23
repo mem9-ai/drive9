@@ -23,7 +23,7 @@ func (l *LocalizeFS) Rename(ctx context.Context, oldParent uint64, oldName strin
 		return err
 	}
 	if flags&inofs.RenameWhiteout != 0 {
-		return inofs.ErrNoSys
+		return inofs.ErrInvalid
 	}
 	if flags&^(inofs.RenameNoReplace|inofs.RenameExchange) != 0 {
 		return inofs.ErrInvalid
@@ -226,7 +226,7 @@ func (l *LocalizeFS) renameRemoteOnly(ctx context.Context, oldParent uint64, old
 
 func (l *LocalizeFS) renameLocalToLocal(ctx context.Context, srcPlane, dstPlane localPlane, oldPath, newPath string, flags uint32) error {
 	if flags&inofs.RenameExchange != 0 {
-		return inofs.ErrNoSys
+		return inofs.ErrInvalid
 	}
 	noReplace := flags&inofs.RenameNoReplace != 0
 	if srcPlane == dstPlane {
@@ -422,7 +422,7 @@ func (l *LocalizeFS) renameLocalToRemote(
 	flags uint32,
 ) error {
 	if flags&inofs.RenameExchange != 0 {
-		return inofs.ErrNoSys
+		return inofs.ErrInvalid
 	}
 	if l.Inner == nil {
 		return inofs.ErrNoSys
@@ -662,7 +662,7 @@ func (l *LocalizeFS) renameRemoteToLocal(
 	flags uint32,
 ) error {
 	if flags&inofs.RenameExchange != 0 {
-		return inofs.ErrNoSys
+		return inofs.ErrInvalid
 	}
 	if l.Inner == nil {
 		return inofs.ErrNoSys

@@ -292,3 +292,525 @@ func TestPosixLocksDeadlockXattrSpecialsAndFsyncDir(t *testing.T) {
 		t.Fatalf("rmdir empty pipes: %v", err)
 	}
 }
+
+type setAttrCountFS struct {
+	inofs.BaseFS
+	setAttrs atomic.Int64
+}
+
+func (s *setAttrCountFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
+	s.setAttrs.Add(1)
+	return s.Inner.SetAttr(ctx, ino, req)
+}
+
+func TestPosixOwnershipSGIDChownChmodAndWriteClearSetID(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	spy := &setAttrCountFS{BaseFS: inofs.BaseFS{Inner: mem}}
+	defUID, defGID := uint32(1000), uint32(1000)
+	pfs := New(spy, Config{
+		SpillDir:   t.TempDir(),
+		DefaultUID: &defUID,
+		DefaultGID: &defGID,
+	})
+	t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+	// Inject supplementary groups for PID 4242 -> [65532, 65531].
+	origGroups := lookupSupplementaryGroups
+	lookupSupplementaryGroups = func(pid uint32) []uint32 {
+		if pid == 4242 {
+			return []uint32{65532, 65531}
+		}
+		return nil
+	}
+	t.Cleanup(func() { lookupSupplementaryGroups = origGroups })
+
+	rootCtx := inofs.WithCaller(ctx, 0, 0)
+	userCtx := inofs.WithCallerPID(ctx, 65534, 65533, 4242)
+
+	// 1. Caller UID/GID propagation (including explicit 0:0 even when DefaultUID=1000).
+	dir, err := pfs.Mkdir(rootCtx, inofs.RootIno, "sgid-dir", 0o2777)
+	if err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if !dir.HasOwner || dir.UID != 0 || dir.GID != 0 || dir.Mode != 0o2777 {
+		t.Fatalf("root mkdir attr = %+v, want 0:0 mode 02777 HasOwner=true", dir)
+	}
+	// Chown sgid-dir to 0:65531 (fast local chown: 0 backend SetAttr RPCs!).
+	gid65531 := uint32(65531)
+	beforeSetAttrs := spy.setAttrs.Load()
+	dir, err = pfs.SetAttr(rootCtx, dir.Ino, inofs.SetAttrRequest{GID: &gid65531})
+	if err != nil || dir.GID != 65531 || dir.UID != 0 || !dir.HasOwner {
+		t.Fatalf("chown dir: attr=%+v err=%v", dir, err)
+	}
+	if spy.setAttrs.Load() != beforeSetAttrs {
+		t.Fatalf("pure local chown hit backend SetAttr %d times, want 0", spy.setAttrs.Load()-beforeSetAttrs)
+	}
+
+	// 2. S_ISGID inheritance: child subdir inherits parent GID (65531) AND 02000 bit!
+	subDir, err := pfs.Mkdir(userCtx, dir.Ino, "sub", 0o755)
+	if err != nil {
+		t.Fatalf("mkdir under sgid: %v", err)
+	}
+	if subDir.UID != 65534 || subDir.GID != 65531 || subDir.Mode != 0o2755 {
+		t.Fatalf("sgid subdir = %+v, want uid=65534 gid=65531 mode=02755", subDir)
+	}
+
+	// Child file under sgid-dir inherits parent GID (65531).
+	// For a non-root caller NOT in gid 65531, S_ISGID on file creation is stripped.
+	otherUserCtx := inofs.WithCaller(ctx, 65534, 65533)
+	childFile, f, err := pfs.Create(otherUserCtx, dir.Ino, "f.txt", 0o2755, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create under sgid: %v", err)
+	}
+	_ = f.Release(ctx)
+	if childFile.UID != 65534 || childFile.GID != 65531 || childFile.Mode != 0o0755 {
+		t.Fatalf("sgid file = %+v, want uid=65534 gid=65531 mode=0755", childFile)
+	}
+
+	// Symlink and Mknod under sgid-dir also inherit parent GID.
+	sym, err := pfs.Symlink(otherUserCtx, dir.Ino, "sym", "f.txt")
+	if err != nil || sym.UID != 65534 || sym.GID != 65531 {
+		t.Fatalf("symlink under sgid: attr=%+v err=%v", sym, err)
+	}
+	fifo, err := pfs.Mknod(otherUserCtx, dir.Ino, "fifo", syscall.S_IFIFO|0o644, 0)
+	if err != nil || fifo.UID != 65534 || fifo.GID != 65531 || !fifo.HasOwner {
+		t.Fatalf("mknod under sgid: attr=%+v err=%v", fifo, err)
+	}
+
+	// ReadDir and ReadDirPage overlay mount-local ownership onto entries.
+	entries, err := pfs.ReadDir(rootCtx, dir.Ino)
+	if err != nil || len(entries) != 4 {
+		t.Fatalf("readdir: len=%d err=%v", len(entries), err)
+	}
+	for _, e := range entries {
+		if e.Attr == nil || !e.Attr.HasOwner || e.Attr.UID != 65534 || e.Attr.GID != 65531 {
+			t.Fatalf("readdir entry %q owner = %+v, want 65534:65531", e.Name, e.Attr)
+		}
+	}
+
+	// 3. chown(-1,-1) by non-owner succeeds and does NOT advance ctime.
+	preserve := ^uint32(0)
+	f2, fh2, err := pfs.Create(rootCtx, inofs.RootIno, "suid.bin", 0o6555, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create suid: %v", err)
+	}
+	_ = fh2.Release(ctx)
+	ctimeBefore := f2.Ctime
+	time.Sleep(5 * time.Millisecond)
+	afterNoop, err := pfs.SetAttr(otherUserCtx, f2.Ino, inofs.SetAttrRequest{UID: &preserve, GID: &preserve})
+	if err != nil {
+		t.Fatalf("non-owner chown(-1,-1): %v", err)
+	}
+	if !afterNoop.Ctime.Equal(ctimeBefore) || afterNoop.UID != 0 || afterNoop.GID != 0 {
+		t.Fatalf("chown(-1,-1) mutated attr: before=%v after=%+v", ctimeBefore, afterNoop)
+	}
+
+	// 4. Non-root non-owner chown fails with ErrPermission.
+	u65534 := uint32(65534)
+	if _, err := pfs.SetAttr(otherUserCtx, f2.Ino, inofs.SetAttrRequest{UID: &u65534}); !errors.Is(err, inofs.ErrPermission) {
+		t.Fatalf("non-owner chown = %v, want ErrPermission", err)
+	}
+
+	// 5. Root chown to 65534:65533 on 06555 file clears S_ISUID & S_ISGID and persists cleared mode to backend!
+	g65533 := uint32(65533)
+	beforeBackend := spy.setAttrs.Load()
+	chowned, err := pfs.SetAttr(rootCtx, f2.Ino, inofs.SetAttrRequest{UID: &u65534, GID: &g65533})
+	if err != nil {
+		t.Fatalf("root chown suid file: %v", err)
+	}
+	if chowned.UID != 65534 || chowned.GID != 65533 || chowned.Mode != 0o0555 {
+		t.Fatalf("chowned suid file = %+v, want uid=65534 gid=65533 mode=0555", chowned)
+	}
+	if spy.setAttrs.Load() != beforeBackend+1 {
+		t.Fatalf("expected SUID/SGID-clearing chown to persist mode via backend SetAttr")
+	}
+
+	// Non-root owner changes GID to supplementary group 65532 (succeeds, fast local chown!).
+	g65532 := uint32(65532)
+	beforeFast := spy.setAttrs.Load()
+	chowned2, err := pfs.SetAttr(userCtx, f2.Ino, inofs.SetAttrRequest{GID: &g65532})
+	if err != nil || chowned2.GID != 65532 {
+		t.Fatalf("owner supplementary-group chown: attr=%+v err=%v", chowned2, err)
+	}
+	if spy.setAttrs.Load() != beforeFast {
+		t.Fatalf("expected fast local chown with 0 backend SetAttr RPCs, got %d", spy.setAttrs.Load()-beforeFast)
+	}
+	// Non-root owner changing GID to group not in supplementary groups fails with ErrPermission.
+	g9999 := uint32(9999)
+	if _, err := pfs.SetAttr(userCtx, f2.Ino, inofs.SetAttrRequest{GID: &g9999}); !errors.Is(err, inofs.ErrPermission) {
+		t.Fatalf("non-member gid chown = %v, want ErrPermission", err)
+	}
+
+	// 6. Non-root owner chmod 02755 when not in file's group clears S_ISGID; non-owner write clears SUID/SGID.
+	m2755 := uint32(0o2755)
+	chmodded, err := pfs.SetAttr(otherUserCtx, f2.Ino, inofs.SetAttrRequest{Mode: &m2755})
+	if err != nil || chmodded.Mode != 0o0755 {
+		t.Fatalf("non-member chmod 02755: attr=%+v err=%v, want mode 0755", chmodded, err)
+	}
+	m6777 := uint32(0o6777)
+	if _, err := pfs.SetAttr(rootCtx, f2.Ino, inofs.SetAttrRequest{Mode: &m6777}); err != nil {
+		t.Fatalf("root chmod 06777: %v", err)
+	}
+	// Non-root write clears SUID+SGID.
+	wf, err := pfs.Open(otherUserCtx, f2.Ino, uint32(os.O_RDWR))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := wf.WriteAt(otherUserCtx, 0, []byte("x")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_ = wf.Release(otherUserCtx)
+	afterWrite, err := pfs.GetAttr(rootCtx, f2.Ino)
+	if err != nil || afterWrite.Mode != 0o0777 {
+		t.Fatalf("after non-root write: mode=%#o (err=%v), want 0777", afterWrite.Mode, err)
+	}
+}
+
+func TestPosixRenameSpecialNonEmptyMknodAndHardlinkCtime(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	pfs := New(mem, Config{SpillDir: t.TempDir()})
+	t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+	// 1. rename_20.t: renaming a dir onto a backend dir containing a mount-local special returns ErrNotEmpty.
+	dSrc, err := pfs.Mkdir(ctx, inofs.RootIno, "dsrc", 0o755)
+	if err != nil {
+		t.Fatalf("mkdir dsrc: %v", err)
+	}
+	dDst, err := pfs.Mkdir(ctx, inofs.RootIno, "ddst", 0o755)
+	if err != nil {
+		t.Fatalf("mkdir ddst: %v", err)
+	}
+	beforeMknod := dDst.Ctime
+	time.Sleep(10 * time.Millisecond)
+
+	// 2. mknod_11.t: mknod updates new special's atime/mtime/ctime AND parent's mtime/ctime.
+	devAttr, err := pfs.Mknod(ctx, dDst.Ino, "chr0", syscall.S_IFCHR|0o755, 0x0102)
+	if err != nil {
+		t.Fatalf("mknod char: %v", err)
+	}
+	if !devAttr.Atime.After(beforeMknod) || !devAttr.Mtime.After(beforeMknod) || !devAttr.Ctime.After(beforeMknod) {
+		t.Fatalf("mknod child times did not advance past %v: %+v", beforeMknod, devAttr)
+	}
+	parentAfterMknod, err := pfs.GetAttr(ctx, dDst.Ino)
+	if err != nil {
+		t.Fatalf("getattr ddst: %v", err)
+	}
+	if !parentAfterMknod.Mtime.After(beforeMknod) || !parentAfterMknod.Ctime.After(beforeMknod) {
+		t.Fatalf("mknod parent mtime/ctime did not advance past %v: mtime=%v ctime=%v",
+			beforeMknod, parentAfterMknod.Mtime, parentAfterMknod.Ctime)
+	}
+
+	if err := pfs.Rename(ctx, inofs.RootIno, "dsrc", inofs.RootIno, "ddst", 0); !errors.Is(err, inofs.ErrNotEmpty) {
+		t.Fatalf("rename dir onto dir containing special = %v, want ErrNotEmpty", err)
+	}
+	// Unsupported rename flags return ErrInvalid (never ErrNoSys).
+	if err := pfs.Rename(ctx, inofs.RootIno, "dsrc", inofs.RootIno, "ddst", inofs.RenameWhiteout); !errors.Is(err, inofs.ErrInvalid) {
+		t.Fatalf("RenameWhiteout = %v, want ErrInvalid", err)
+	}
+	if err := pfs.Rename(ctx, dDst.Ino, "chr0", inofs.RootIno, "dsrc", inofs.RenameExchange); !errors.Is(err, inofs.ErrInvalid) {
+		t.Fatalf("cross-special RenameExchange = %v, want ErrInvalid", err)
+	}
+	_ = dSrc
+
+	// 3. link_00.t, unlink_00.t, rename_23.t: surviving hardlink nlink & ctime for BOTH regular and special files.
+	regA, fhA, err := pfs.Create(ctx, inofs.RootIno, "regA", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create regA: %v", err)
+	}
+	_ = fhA.Release(ctx)
+	regCtime1 := regA.Ctime
+	time.Sleep(10 * time.Millisecond)
+
+	linked, err := pfs.Link(ctx, regA.Ino, inofs.RootIno, "regB")
+	if err != nil || linked.Nlink != 2 || !linked.Ctime.After(regCtime1) {
+		t.Fatalf("link regular: attr=%+v err=%v", linked, err)
+	}
+	regCtime2 := linked.Ctime
+	time.Sleep(10 * time.Millisecond)
+
+	// Unlink regB (0 open handles): regA's nlink drops to 1 and ctime advances.
+	if err := pfs.Unlink(ctx, inofs.RootIno, "regB"); err != nil {
+		t.Fatalf("unlink regB: %v", err)
+	}
+	surviving, err := pfs.GetAttr(ctx, regA.Ino)
+	if err != nil || surviving.Nlink != 1 || !surviving.Ctime.After(regCtime2) {
+		t.Fatalf("after unlink hardlink: attr=%+v (prev ctime=%v) err=%v", surviving, regCtime2, err)
+	}
+
+	// Re-link regA -> regB, then rename src over regB (rename_23.t): regA nlink drops to 1 and ctime advances.
+	if _, err := pfs.Link(ctx, regA.Ino, inofs.RootIno, "regB"); err != nil {
+		t.Fatalf("relink regB: %v", err)
+	}
+	_, fhSrc, err := pfs.Create(ctx, inofs.RootIno, "regSrc", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create regSrc: %v", err)
+	}
+	_ = fhSrc.Release(ctx)
+	beforeRename, _ := pfs.GetAttr(ctx, regA.Ino)
+	time.Sleep(10 * time.Millisecond)
+	if err := pfs.Rename(ctx, inofs.RootIno, "regSrc", inofs.RootIno, "regB", 0); err != nil {
+		t.Fatalf("rename over hardlink: %v", err)
+	}
+	afterRename, err := pfs.GetAttr(ctx, regA.Ino)
+	if err != nil || afterRename.Nlink != 1 || !afterRename.Ctime.After(beforeRename.Ctime) {
+		t.Fatalf("regular rename_23: attr=%+v (before=%v) err=%v", afterRename, beforeRename.Ctime, err)
+	}
+
+	// Same rename_23.t check for mount-local special files!
+	specSrc, err := pfs.Mknod(ctx, inofs.RootIno, "specSrc", syscall.S_IFIFO|0o644, 0)
+	if err != nil {
+		t.Fatalf("mknod specSrc: %v", err)
+	}
+	specDst, err := pfs.Mknod(ctx, inofs.RootIno, "specDst", syscall.S_IFIFO|0o644, 0)
+	if err != nil {
+		t.Fatalf("mknod specDst: %v", err)
+	}
+	if _, err := pfs.Link(ctx, specDst.Ino, inofs.RootIno, "specDstLnk"); err != nil {
+		t.Fatalf("link specDst: %v", err)
+	}
+	specBefore, _ := pfs.GetAttr(ctx, specDst.Ino)
+	time.Sleep(10 * time.Millisecond)
+	if err := pfs.Rename(ctx, inofs.RootIno, "specSrc", inofs.RootIno, "specDst", 0); err != nil {
+		t.Fatalf("rename special over special hardlink: %v", err)
+	}
+	specAfter, err := pfs.GetAttr(ctx, specDst.Ino)
+	if err != nil || specAfter.Nlink != 1 || !specAfter.Ctime.After(specBefore.Ctime) {
+		t.Fatalf("special rename_23: attr=%+v (before=%v) err=%v", specAfter, specBefore.Ctime, err)
+	}
+	_ = specSrc
+
+	// 4. Orphan Fallocate supports FallocZeroRange and returns ErrNotSup (not ErrNoSys) for unsupported modes.
+	oAttr, oF, err := pfs.Create(ctx, inofs.RootIno, "orph.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create orph: %v", err)
+	}
+	_, _ = oF.WriteAt(ctx, 0, []byte("abcdef"))
+	if err := pfs.Unlink(ctx, inofs.RootIno, "orph.bin"); err != nil {
+		t.Fatalf("unlink orph: %v", err)
+	}
+	if err := pfs.Fallocate(ctx, oAttr.Ino, 2, 8, inofs.FallocZeroRange); err != nil {
+		t.Fatalf("orphan FallocZeroRange: %v", err)
+	}
+	oBuf := make([]byte, 12)
+	n, err := oF.ReadAt(ctx, 0, oBuf)
+	wantO := append([]byte("ab"), make([]byte, 8)...)
+	if err != nil || n != 10 || !bytes.Equal(oBuf[:n], wantO) {
+		t.Fatalf("orphan after zero_range = %v (err=%v), want %v", oBuf[:n], err, wantO)
+	}
+	if err := pfs.Fallocate(ctx, oAttr.Ino, 0, 2, 0x08); !errors.Is(err, inofs.ErrNotSup) || errors.Is(err, inofs.ErrNoSys) {
+		t.Fatalf("orphan unsupported fallocate = %v, want ErrNotSup", err)
+	}
+	_ = oF.Release(ctx)
+}
+
+func TestPosixAccessAndPermissionEnforcement(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	defUID, defGID := uint32(1000), uint32(1000)
+	pfs := New(mem, Config{
+		SpillDir:           t.TempDir(),
+		DefaultUID:         &defUID,
+		DefaultGID:         &defGID,
+		DefaultPermissions: false,
+	})
+	t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+	origGroups := lookupSupplementaryGroups
+	lookupSupplementaryGroups = func(pid uint32) []uint32 {
+		if pid == 7001 {
+			return []uint32{2000}
+		}
+		return nil
+	}
+	t.Cleanup(func() { lookupSupplementaryGroups = origGroups })
+
+	rootCtx := inofs.WithCaller(ctx, 0, 0)
+	ownerCtx := inofs.WithCaller(ctx, 1000, 1000)
+	groupCtx := inofs.WithCallerPID(ctx, 1001, 1001, 7001)
+	otherCtx := inofs.WithCaller(ctx, 1002, 1002)
+
+	// 1. Access checks across owner / supplementary group / other / root.
+	fAttr, fh, err := pfs.Create(ownerCtx, inofs.RootIno, "perm.txt", 0o640, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create perm.txt: %v", err)
+	}
+	_ = fh.Release(ownerCtx)
+	g2000 := uint32(2000)
+	if _, err := pfs.SetAttr(rootCtx, fAttr.Ino, inofs.SetAttrRequest{GID: &g2000}); err != nil {
+		t.Fatalf("chown group 2000: %v", err)
+	}
+
+	if err := pfs.Access(ownerCtx, fAttr.Ino, inofs.AccessR|inofs.AccessW); err != nil {
+		t.Fatalf("owner R|W: %v", err)
+	}
+	if err := pfs.Access(ownerCtx, fAttr.Ino, inofs.AccessX); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("owner X on 0640 = %v, want ErrAccess", err)
+	}
+	if err := pfs.Access(groupCtx, fAttr.Ino, inofs.AccessR); err != nil {
+		t.Fatalf("supp group R: %v", err)
+	}
+	if err := pfs.Access(groupCtx, fAttr.Ino, inofs.AccessW); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("supp group W on 0640 = %v, want ErrAccess", err)
+	}
+	if err := pfs.Access(otherCtx, fAttr.Ino, inofs.AccessR); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("other R on 0640 = %v, want ErrAccess", err)
+	}
+	if err := pfs.Access(otherCtx, fAttr.Ino, 0); err != nil {
+		t.Fatalf("other F_OK on 0640 = %v, want nil", err)
+	}
+	if err := pfs.Access(rootCtx, fAttr.Ino, inofs.AccessR|inofs.AccessW); err != nil {
+		t.Fatalf("root R|W on 0640: %v", err)
+	}
+	if err := pfs.Access(rootCtx, fAttr.Ino, inofs.AccessX); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("root X on non-exec regular file = %v, want ErrAccess", err)
+	}
+
+	// 2. Create with mode 0000 / 0444 returns writable fd, while subsequent Open enforces mode.
+	roAttr, roF, err := pfs.Create(ownerCtx, inofs.RootIno, "ro.txt", 0o444, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create 0444 file: %v", err)
+	}
+	if _, err := roF.WriteAt(ownerCtx, 0, []byte("created-data")); err != nil {
+		t.Fatalf("write to creating fd of 0444 file: %v", err)
+	}
+	// fd-based ftruncate (ByFH=true) succeeds on 0444 file; path-based truncate (ByFH=false) fails EACCES!
+	sz5 := int64(5)
+	if _, err := pfs.SetAttr(ownerCtx, roAttr.Ino, inofs.SetAttrRequest{Size: &sz5, ByFH: true}); err != nil {
+		t.Fatalf("ftruncate (ByFH=true) on 0444 = %v, want nil", err)
+	}
+	sz2 := int64(2)
+	if _, err := pfs.SetAttr(ownerCtx, roAttr.Ino, inofs.SetAttrRequest{Size: &sz2, ByFH: false}); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("truncate (ByFH=false) on 0444 = %v, want ErrAccess", err)
+	}
+	_ = roF.Release(ownerCtx)
+
+	if _, err := pfs.Open(ownerCtx, roAttr.Ino, uint32(os.O_WRONLY)); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("Open(O_WRONLY) on 0444 = %v, want ErrAccess", err)
+	}
+	if _, err := pfs.Open(ownerCtx, roAttr.Ino, uint32(os.O_RDONLY|os.O_TRUNC)); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("Open(O_RDONLY|O_TRUNC) on 0444 = %v, want ErrAccess", err)
+	}
+	rf, err := pfs.Open(ownerCtx, roAttr.Ino, uint32(os.O_RDONLY))
+	if err != nil {
+		t.Fatalf("Open(O_RDONLY) on 0444: %v", err)
+	}
+	_ = rf.Release(ownerCtx)
+
+	// 3. Directory permissions: Lookup needs X_OK; Create/Mkdir/Symlink/Mknod/Link/Unlink/Rmdir/Rename need W_OK|X_OK.
+	roDir, err := pfs.Mkdir(ownerCtx, inofs.RootIno, "rodir", 0o755)
+	if err != nil {
+		t.Fatalf("mkdir rodir: %v", err)
+	}
+	child, cf, err := pfs.Create(ownerCtx, roDir.Ino, "inside.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create inside.txt: %v", err)
+	}
+	_ = cf.Release(ownerCtx)
+	m555 := uint32(0o555)
+	if _, err := pfs.SetAttr(ownerCtx, roDir.Ino, inofs.SetAttrRequest{Mode: &m555}); err != nil {
+		t.Fatalf("chmod rodir 0555: %v", err)
+	}
+	if _, err := pfs.Lookup(ownerCtx, roDir.Ino, "inside.txt"); err != nil {
+		t.Fatalf("lookup inside 0555 dir: %v", err)
+	}
+	if _, _, err := pfs.Create(ownerCtx, roDir.Ino, "new.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE)); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("Create in 0555 dir = %v, want ErrAccess", err)
+	}
+	if _, err := pfs.Mkdir(ownerCtx, roDir.Ino, "sub", 0o755); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("Mkdir in 0555 dir = %v, want ErrAccess", err)
+	}
+	if _, err := pfs.Symlink(ownerCtx, roDir.Ino, "sym", "inside.txt"); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("Symlink in 0555 dir = %v, want ErrAccess", err)
+	}
+	if _, err := pfs.Mknod(ownerCtx, roDir.Ino, "fifo", syscall.S_IFIFO|0o644, 0); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("Mknod in 0555 dir = %v, want ErrAccess", err)
+	}
+	if _, err := pfs.Link(ownerCtx, child.Ino, roDir.Ino, "hard"); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("Link in 0555 dir = %v, want ErrAccess", err)
+	}
+	if err := pfs.Unlink(ownerCtx, roDir.Ino, "inside.txt"); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("Unlink in 0555 dir = %v, want ErrAccess", err)
+	}
+	if err := pfs.Rename(ownerCtx, roDir.Ino, "inside.txt", inofs.RootIno, "moved.txt", 0); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("Rename from 0555 dir = %v, want ErrAccess", err)
+	}
+	// Open(dir, O_WRONLY) returns ErrIsDir, not ErrAccess.
+	if _, err := pfs.Open(ownerCtx, roDir.Ino, uint32(os.O_WRONLY)); !errors.Is(err, inofs.ErrIsDir) {
+		t.Fatalf("Open(0555 dir, O_WRONLY) = %v, want ErrIsDir", err)
+	}
+
+	// Non-searchable dir (0000): Lookup fails EACCES for non-root, succeeds for root!
+	m000 := uint32(0o000)
+	if _, err := pfs.SetAttr(ownerCtx, roDir.Ino, inofs.SetAttrRequest{Mode: &m000}); err != nil {
+		t.Fatalf("chmod rodir 0000: %v", err)
+	}
+	if _, err := pfs.Lookup(ownerCtx, roDir.Ino, "inside.txt"); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("Lookup in 0000 dir as owner = %v, want ErrAccess", err)
+	}
+	if _, err := pfs.Lookup(rootCtx, roDir.Ino, "inside.txt"); err != nil {
+		t.Fatalf("Lookup in 0000 dir as root = %v, want nil", err)
+	}
+	if err := pfs.Access(rootCtx, roDir.Ino, inofs.AccessX); err != nil {
+		t.Fatalf("root X_OK on 0000 dir = %v, want nil", err)
+	}
+	// Lookup under regular file still returns ErrNotDir, not ErrAccess.
+	if _, err := pfs.Lookup(ownerCtx, roAttr.Ino, "child"); !errors.Is(err, inofs.ErrNotDir) {
+		t.Fatalf("Lookup under regular file = %v, want ErrNotDir", err)
+	}
+
+	// 4. Sticky bit (01777) enforcement on Unlink, Rmdir, and Rename.
+	stickyDir, err := pfs.Mkdir(rootCtx, inofs.RootIno, "tmp", 0o1777)
+	if err != nil {
+		t.Fatalf("mkdir sticky: %v", err)
+	}
+	_, u1f, err := pfs.Create(ownerCtx, stickyDir.Ino, "u1.txt", 0o666, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create u1.txt: %v", err)
+	}
+	_ = u1f.Release(ownerCtx)
+	_, u2f, err := pfs.Create(otherCtx, stickyDir.Ino, "u2.txt", 0o666, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create u2.txt: %v", err)
+	}
+	_ = u2f.Release(otherCtx)
+	if _, err := pfs.Mkdir(ownerCtx, stickyDir.Ino, "u1dir", 0o777); err != nil {
+		t.Fatalf("mkdir u1dir: %v", err)
+	}
+
+	if err := pfs.Unlink(otherCtx, stickyDir.Ino, "u1.txt"); !errors.Is(err, inofs.ErrPermission) {
+		t.Fatalf("other unlink u1.txt in sticky dir = %v, want ErrPermission", err)
+	}
+	if err := pfs.Rmdir(otherCtx, stickyDir.Ino, "u1dir"); !errors.Is(err, inofs.ErrPermission) {
+		t.Fatalf("other rmdir u1dir in sticky dir = %v, want ErrPermission", err)
+	}
+	if err := pfs.Rename(otherCtx, stickyDir.Ino, "u1.txt", stickyDir.Ino, "stolen.txt", 0); !errors.Is(err, inofs.ErrPermission) {
+		t.Fatalf("other rename u1.txt in sticky dir = %v, want ErrPermission", err)
+	}
+	if err := pfs.Rename(otherCtx, stickyDir.Ino, "u2.txt", stickyDir.Ino, "u1.txt", 0); !errors.Is(err, inofs.ErrPermission) {
+		t.Fatalf("other overwrite u1.txt in sticky dir = %v, want ErrPermission", err)
+	}
+	// Owner of file and owner of dir (root) can unlink/rmdir.
+	if err := pfs.Unlink(ownerCtx, stickyDir.Ino, "u1.txt"); err != nil {
+		t.Fatalf("owner unlink u1.txt in sticky dir: %v", err)
+	}
+	if err := pfs.Rmdir(ownerCtx, stickyDir.Ino, "u1dir"); err != nil {
+		t.Fatalf("owner rmdir u1dir in sticky dir: %v", err)
+	}
+
+	// 5. DefaultPermissions=true bypasses userspace Open/Lookup/Mkdir checks, while Access still enforces mode.
+	dpfs := New(mem, Config{
+		SpillDir:           t.TempDir(),
+		DefaultUID:         &defUID,
+		DefaultGID:         &defGID,
+		DefaultPermissions: true,
+	})
+	t.Cleanup(func() { _ = dpfs.Stop(ctx) })
+	if _, err := dpfs.Open(ownerCtx, roAttr.Ino, uint32(os.O_WRONLY)); err != nil {
+		t.Fatalf("DefaultPermissions=true Open should delegate to kernel, got %v", err)
+	}
+	if err := dpfs.Access(ownerCtx, roAttr.Ino, inofs.AccessW); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("DefaultPermissions=true Access should still check mode, got %v", err)
+	}
+}

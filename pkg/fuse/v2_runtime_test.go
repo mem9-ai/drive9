@@ -1541,3 +1541,266 @@ func TestV2RuntimeFullStackKernelParityFeatures(t *testing.T) {
 	res.Done()
 	v2.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: locOut.NodeId}, Fh: locOut.Fh})
 }
+
+func TestV2POSIXComplianceZeroModeOwnerFallocateRename(t *testing.T) {
+	srv := newV2MockMetaServer(t)
+	cacheDir := t.TempDir()
+	cfg := MountConfig{
+		Server:                 srv.srv.URL,
+		APIKey:                 "v2-posix-key",
+		MountPoint:             t.TempDir(),
+		CacheDir:               cacheDir,
+		DiskReadCacheSize:      16 << 20,
+		DiskReadCacheFreeRatio: -1,
+		WriteCacheFreeRatio:    -1,
+		WritePolicy:            "writeback",
+		SyncMode:               "strict",
+		Exclusive:              true,
+		DefaultOwner:           &Owner{UID: 1000, GID: 1000},
+	}
+	cl := client.New(srv.srv.URL, cfg.APIKey)
+	cl.SetActor("v2-posix-actor")
+
+	rt, err := buildViewRuntime(cfg, cl, "/", "v2-posix-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime: %v", err)
+	}
+	v2, ok := rt.runtimeFS().(*v2RuntimeFS)
+	if !ok {
+		t.Fatalf("expected *v2RuntimeFS, got %T", rt.runtimeFS())
+	}
+	ctx := context.Background()
+	v2.Init2(ctx)
+	if err := v2.StartErr(); err != nil {
+		t.Fatalf("Init2: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.stop(context.Background()) })
+
+	// 1. Explicit mode 0000 round-trip through Adapter -> Localize -> Posix -> Writeback -> Cache -> Remote.
+	var zOut gofuse.CreateOut
+	if st := v2.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{
+			NodeId: gofuse.FUSE_ROOT_ID,
+			Caller: gofuse.Caller{Owner: gofuse.Owner{Uid: 0, Gid: 0}},
+		},
+		Flags: uint32(os.O_RDWR | os.O_CREATE | os.O_EXCL),
+		Mode:  0,
+	}, "zero0000.txt", &zOut); st != gofuse.OK {
+		t.Fatalf("Create zero0000.txt: %v", st)
+	}
+	if zOut.Mode&0o7777 != 0 || zOut.Uid != 0 || zOut.Gid != 0 {
+		t.Fatalf("Create zero0000.txt: mode=%#o owner=%d:%d, want 0 and 0:0", zOut.Mode&0o7777, zOut.Uid, zOut.Gid)
+	}
+	v2.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: zOut.NodeId}, Fh: zOut.Fh})
+	if resp := v2.Drain(ctx); !resp.OK {
+		t.Fatalf("Drain after zero0000 create: %+v", resp)
+	}
+	var zAttr gofuse.AttrOut
+	if st := v2.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: zOut.NodeId}}, &zAttr); st != gofuse.OK {
+		t.Fatalf("GetAttr zero0000.txt: %v", st)
+	}
+	if zAttr.Mode&0o7777 != 0 || zAttr.Uid != 0 || zAttr.Gid != 0 {
+		t.Fatalf("post-drain GetAttr zero0000.txt: mode=%#o owner=%d:%d, want 0 and 0:0", zAttr.Mode&0o7777, zAttr.Uid, zAttr.Gid)
+	}
+
+	// 2. Fast local chown issues 0 remote mutations.
+	mutBefore := srv.remoteMutations.Load()
+	if st := v2.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{
+				NodeId: zOut.NodeId,
+				Caller: gofuse.Caller{Owner: gofuse.Owner{Uid: 0, Gid: 0}},
+			},
+			Valid: gofuse.FATTR_UID | gofuse.FATTR_GID,
+			Owner: gofuse.Owner{Uid: 65534, Gid: 65533},
+		},
+	}, &zAttr); st != gofuse.OK || zAttr.Uid != 65534 || zAttr.Gid != 65533 {
+		t.Fatalf("chown zero0000.txt: st=%v owner=%d:%d", st, zAttr.Uid, zAttr.Gid)
+	}
+	if srv.remoteMutations.Load() != mutBefore {
+		t.Fatalf("fast local chown triggered %d remote mutations, want 0", srv.remoteMutations.Load()-mutBefore)
+	}
+
+	// 3. Fallocate FALLOC_FL_ZERO_RANGE + EOPNOTSUPP on unsupported mode + RENAME_EXCHANGE EINVAL.
+	var fOut gofuse.CreateOut
+	if st := v2.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID},
+		Flags:    uint32(os.O_RDWR | os.O_CREATE),
+		Mode:     0o644,
+	}, "fa.bin", &fOut); st != gofuse.OK {
+		t.Fatalf("Create fa.bin: %v", st)
+	}
+	if _, st := v2.Write(nil, &gofuse.WriteIn{InHeader: gofuse.InHeader{NodeId: fOut.NodeId}, Fh: fOut.Fh}, []byte("abcdefgh")); st != gofuse.OK {
+		t.Fatalf("Write fa.bin: %v", st)
+	}
+	if st := v2.Fallocate(nil, &gofuse.FallocateIn{
+		InHeader: gofuse.InHeader{NodeId: fOut.NodeId},
+		Offset:   2,
+		Length:   10,
+		Mode:     0x10, // FALLOC_FL_ZERO_RANGE
+	}); st != gofuse.OK {
+		t.Fatalf("Fallocate ZERO_RANGE = %v, want OK", st)
+	}
+	if st := v2.Fallocate(nil, &gofuse.FallocateIn{
+		InHeader: gofuse.InHeader{NodeId: fOut.NodeId},
+		Offset:   0,
+		Length:   4,
+		Mode:     0x08, // FALLOC_FL_COLLAPSE_RANGE
+	}); st != gofuse.Status(syscall.EOPNOTSUPP) {
+		t.Fatalf("Fallocate COLLAPSE_RANGE = %v, want EOPNOTSUPP", st)
+	}
+	v2.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: fOut.NodeId}, Fh: fOut.Fh})
+	if resp := v2.Drain(ctx); !resp.OK {
+		t.Fatalf("Drain after fallocate: %+v", resp)
+	}
+	if st := v2.Rename(nil, &gofuse.RenameIn{
+		InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID},
+		Newdir:   gofuse.FUSE_ROOT_ID,
+		Flags:    2, // RENAME_EXCHANGE
+	}, "fa.bin", "zero0000.txt"); st != gofuse.EINVAL {
+		t.Fatalf("Rename RENAME_EXCHANGE = %v, want EINVAL", st)
+	}
+
+	// 4. Rename dir onto dir containing a mount-local special file returns ENOTEMPTY.
+	var d1, d2, fifo gofuse.EntryOut
+	if st := v2.Mkdir(nil, &gofuse.MkdirIn{InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID}, Mode: 0o755}, "d1", &d1); st != gofuse.OK {
+		t.Fatalf("Mkdir d1: %v", st)
+	}
+	if st := v2.Mkdir(nil, &gofuse.MkdirIn{InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID}, Mode: 0o755}, "d2", &d2); st != gofuse.OK {
+		t.Fatalf("Mkdir d2: %v", st)
+	}
+	if st := v2.Mknod(nil, &gofuse.MknodIn{
+		InHeader: gofuse.InHeader{NodeId: d2.NodeId},
+		Mode:     syscall.S_IFIFO | 0o644,
+	}, "p", &fifo); st != gofuse.OK {
+		t.Fatalf("Mknod d2/p: %v", st)
+	}
+	if st := v2.Rename(nil, &gofuse.RenameIn{
+		InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID},
+		Newdir:   gofuse.FUSE_ROOT_ID,
+	}, "d1", "d2"); st != gofuse.Status(syscall.ENOTEMPTY) {
+		t.Fatalf("Rename d1 -> non-empty(special) d2 = %v, want ENOTEMPTY", st)
+	}
+}
+
+func TestV2RuntimeUserspacePermissionsFullStack(t *testing.T) {
+	srv := newV2MockMetaServer(t)
+	cfg := MountConfig{
+		Server:                 srv.srv.URL,
+		APIKey:                 "v2-perm-key",
+		MountPoint:             t.TempDir(),
+		CacheDir:               t.TempDir(),
+		LocalRoot:              t.TempDir(),
+		Profile:                "coding-agent",
+		EnableGitWorkspaces:    true,
+		AllowOther:             false,
+		WritePolicy:            "writeback",
+		SyncMode:               "strict",
+		WriteCacheFreeRatio:    -1,
+		LocalizeFreeRatio:      -1,
+		DiskReadCacheFreeRatio: -1,
+		DefaultOwner:           &Owner{UID: 1000, GID: 1000},
+	}
+	cl := client.New(srv.srv.URL, cfg.APIKey)
+	cl.SetActor("v2-perm-actor")
+
+	rt, err := buildViewRuntime(cfg, cl, "/", "v2-perm-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime: %v", err)
+	}
+	v2, ok := rt.runtimeFS().(*v2RuntimeFS)
+	if !ok {
+		t.Fatalf("expected *v2RuntimeFS, got %T", rt.runtimeFS())
+	}
+	ctx := context.Background()
+	v2.Init2(ctx)
+	if err := v2.StartErr(); err != nil {
+		t.Fatalf("Init2: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.stop(context.Background()) })
+
+	user := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+
+	// 1. chmod 0000 dir -> OpenDir returns EACCES through Localize -> Git -> Posix!
+	var dOut gofuse.EntryOut
+	if st := v2.Mkdir(nil, &gofuse.MkdirIn{
+		InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID, Caller: user},
+		Mode:     0o755,
+	}, "locked-dir", &dOut); st != gofuse.OK {
+		t.Fatalf("Mkdir locked-dir: %v", st)
+	}
+	var aOut gofuse.AttrOut
+	if st := v2.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: dOut.NodeId, Caller: user},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o000,
+		},
+	}, &aOut); st != gofuse.OK {
+		t.Fatalf("chmod 0000 locked-dir: %v", st)
+	}
+	var dirOpen gofuse.OpenOut
+	if st := v2.OpenDir(nil, &gofuse.OpenIn{
+		InHeader: gofuse.InHeader{NodeId: dOut.NodeId, Caller: user},
+	}, &dirOpen); st != gofuse.EACCES {
+		t.Fatalf("OpenDir on 0000 dir through full stack = %v, want EACCES", st)
+	}
+	var subOut gofuse.EntryOut
+	if st := v2.Mkdir(nil, &gofuse.MkdirIn{
+		InHeader: gofuse.InHeader{NodeId: dOut.NodeId, Caller: user},
+		Mode:     0o755,
+	}, "child", &subOut); st != gofuse.EACCES {
+		t.Fatalf("Mkdir inside 0000 dir = %v, want EACCES", st)
+	}
+
+	// 2. 0444 file -> Access(W_OK) returns EACCES, Open(O_WRONLY) returns EACCES,
+	// path truncate returns EACCES, while non-O_EXCL Create was deferred with 0 immediate RPCs!
+	mutsBefore := srv.remoteMutations.Load()
+	var fOut gofuse.CreateOut
+	if st := v2.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID, Caller: user},
+		Mode:     0o444,
+		Flags:    uint32(os.O_RDWR | os.O_CREATE),
+	}, "readonly.txt", &fOut); st != gofuse.OK {
+		t.Fatalf("Create readonly.txt: %v", st)
+	}
+	if srv.remoteMutations.Load() != mutsBefore {
+		t.Fatalf("non-O_EXCL Create in PolicyWriteBack hit server synchronously (+%d mutations)", srv.remoteMutations.Load()-mutsBefore)
+	}
+	if _, st := v2.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: fOut.NodeId, Caller: user},
+		Fh:       fOut.Fh,
+	}, []byte("hello")); st != gofuse.OK {
+		t.Fatalf("Write to creating fd of 0444 file: %v", st)
+	}
+	v2.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: fOut.NodeId, Caller: user}, Fh: fOut.Fh})
+
+	if st := v2.Access(nil, &gofuse.AccessIn{
+		InHeader: gofuse.InHeader{NodeId: fOut.NodeId, Caller: user},
+		Mask:     gofuse.W_OK,
+	}); st != gofuse.EACCES {
+		t.Fatalf("Access(W_OK) on 0444 file = %v, want EACCES", st)
+	}
+	var openOut gofuse.OpenOut
+	if st := v2.Open(nil, &gofuse.OpenIn{
+		InHeader: gofuse.InHeader{NodeId: fOut.NodeId, Caller: user},
+		Flags:    uint32(os.O_WRONLY),
+	}, &openOut); st != gofuse.EACCES {
+		t.Fatalf("Open(O_WRONLY) on 0444 file = %v, want EACCES", st)
+	}
+	if st := v2.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: fOut.NodeId, Caller: user},
+			Valid:    gofuse.FATTR_SIZE,
+			Size:     1,
+		},
+	}, &aOut); st != gofuse.EACCES {
+		t.Fatalf("path truncate on 0444 file = %v, want EACCES", st)
+	}
+	if resp := v2.Drain(ctx); !resp.OK {
+		t.Fatalf("Drain: %+v", resp)
+	}
+	if got, ok := srv.rootFileData("readonly.txt"); !ok || string(got) != "hello" {
+		t.Fatalf("readonly.txt on server = (%q, %v), want hello", string(got), ok)
+	}
+}

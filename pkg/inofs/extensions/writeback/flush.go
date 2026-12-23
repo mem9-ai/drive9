@@ -72,23 +72,33 @@ func (w *WritebackFS) bgLoop() {
 func (w *WritebackFS) dispatchBGWork() {
 	now := time.Now()
 
-	// Dispatch temp create batch without blocking dirty-inode uploads.
-	if w.hasReadyTempNodes(now) {
-		select {
-		case w.bgBatchSem <- struct{}{}:
-			w.bgWG.Add(1)
-			go func() {
-				var err error
-				defer func() {
-					<-w.bgBatchSem
-					w.bgWG.Done()
-					if err == nil {
-						w.wakeWorkers()
-					}
+	// Dispatch temp create batches without blocking dirty-inode uploads.
+	// Use parallel batch slots only when there are multiple full batches ready
+	// so small bursts still coalesce cleanly into a single BatchCreate RPC.
+	if ready := w.countReadyTempNodes(now); ready > 0 {
+		slots := 1
+		if w.cfg.MaxBatchCreates > 0 && ready >= w.cfg.MaxBatchCreates {
+			slots = min(cap(w.bgBatchSem), (ready+w.cfg.MaxBatchCreates-1)/w.cfg.MaxBatchCreates)
+		}
+	batchDispatch:
+		for range slots {
+			select {
+			case w.bgBatchSem <- struct{}{}:
+				w.bgWG.Add(1)
+				go func() {
+					var err error
+					defer func() {
+						<-w.bgBatchSem
+						w.bgWG.Done()
+						if err == nil {
+							w.wakeWorkers()
+						}
+					}()
+					err = w.flushTempBatch(w.bgCtx, w.cfg.MaxBatchCreates, true)
 				}()
-				err = w.flushTempBatch(w.bgCtx, w.cfg.MaxBatchCreates, true)
-			}()
-		default:
+			default:
+				break batchDispatch
+			}
 		}
 	}
 
@@ -150,9 +160,10 @@ func (w *WritebackFS) dispatchBGWork() {
 	}
 }
 
-func (w *WritebackFS) hasReadyTempNodes(now time.Time) bool {
+func (w *WritebackFS) countReadyTempNodes(now time.Time) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	count := 0
 	for tempIno := range w.tempNodes {
 		if _, busy := w.inFlightCreates[tempIno]; busy {
 			continue
@@ -162,10 +173,10 @@ func (w *WritebackFS) hasReadyTempNodes(now time.Time) bool {
 			continue
 		}
 		if buf == nil || buf.isReadyForBGFlush(now, w.cfg.FlushDebounce, w.cfg.SpillThresholdBytes) {
-			return true
+			count++
 		}
 	}
-	return false
+	return count
 }
 
 func (w *WritebackFS) nextDebounceDelay(now time.Time) (time.Duration, bool) {
@@ -371,13 +382,16 @@ func (w *WritebackFS) prepareCreateItemLocked(tn *tempNode, allowInline bool) pr
 		}
 		prep.metaFolded = buf.meta.atime == nil && buf.meta.ctime == nil && !buf.meta.killSUIDGID
 	}
-	// Inline payload in BatchCreate when file is a single contiguous RAM chunk <= MaxSegmentBytes.
+	// Inline payload in BatchCreate when file is a single contiguous RAM chunk
+	// within the per-segment merge limit (<= 4 MiB) so larger files stream via
+	// pooled zero-copy batches without coalescing into one oversized allocation.
+	inlineCap := min(w.cfg.MaxSegmentBytes, maxMergeSpanBytes)
 	sz := buf.effectiveDirtySize()
-	if allowInline && sz > 0 && sz <= int64(w.cfg.MaxSegmentBytes) &&
+	if allowInline && sz > 0 && sz <= int64(inlineCap) &&
 		!buf.intervals.HasSpilled() &&
 		buf.intervals.CoversRange(0, sz) &&
 		buf.inFlight.IsEmpty() {
-		segs := buf.intervals.TakeSegments(w.cfg.MaxSegmentBytes)
+		segs := buf.intervals.TakeSegments(inlineCap)
 		if len(segs) == 1 && segs[0].Offset == 0 && int64(len(segs[0].Data)) == sz {
 			prep.item.Data = segs[0].Data
 			buf.inFlight.Insert(0, segs[0].Data)

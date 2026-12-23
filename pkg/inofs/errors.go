@@ -20,6 +20,7 @@ var (
 	ErrInvalid          = errors.New("inofs: invalid argument")
 	ErrNameTooLong      = errors.New("inofs: file name too long")
 	ErrNoSys            = errors.New("inofs: function not implemented")
+	ErrNotSup           = errors.New("inofs: operation not supported")
 	ErrReadOnly         = errors.New("inofs: read-only filesystem")
 	ErrNoSpace          = errors.New("inofs: no space left on device")
 	ErrNoMem            = errors.New("inofs: out of memory")
@@ -70,6 +71,8 @@ func ToErrno(err error) syscall.Errno {
 		return syscall.ENAMETOOLONG
 	case errors.Is(err, ErrNoSys):
 		return syscall.ENOSYS
+	case errors.Is(err, ErrNotSup):
+		return syscall.EOPNOTSUPP
 	case errors.Is(err, ErrReadOnly):
 		return syscall.EROFS
 	case errors.Is(err, ErrNoSpace):

@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
@@ -149,6 +152,8 @@ func mapLinuxErrno(errno int) error {
 		return inofs.ErrNoSys
 	case 39:
 		return inofs.ErrNotEmpty
+	case 95:
+		return inofs.ErrNotSup
 	case 110:
 		return context.DeadlineExceeded
 	case 116:
@@ -174,6 +179,60 @@ func isExtentTransientRetryable(err error) bool {
 	return me.Code == client.V2MetaErrCodeCompactRequired ||
 		me.Code == client.V2MetaErrCodeExtentBlockDeleting ||
 		me.Code == client.V2MetaErrCodeSchemaConverging
+}
+
+func isTransientHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func isTransientPresignedPutStatusErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "presigned PUT: HTTP ") {
+		return false
+	}
+	for _, code := range []string{"HTTP 429:", "HTTP 500:", "HTTP 502:", "HTTP 503:", "HTTP 504:"} {
+		if strings.Contains(msg, code) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTransientWriteRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if isExtentTransientRetryable(err) {
+		return true
+	}
+	var me *client.V2MetaError
+	if errors.As(err, &me) {
+		return isTransientHTTPStatus(me.StatusCode)
+	}
+	if isTransientPresignedPutStatusErr(err) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func isPresignExpiredErr(err error) bool {

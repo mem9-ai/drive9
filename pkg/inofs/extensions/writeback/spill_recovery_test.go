@@ -28,6 +28,7 @@ func TestSpillToDiskUnderTightBudget(t *testing.T) {
 	wb, err := New(spy, Config{
 		Policy:              PolicyWriteBack,
 		FlushInterval:       time.Hour,
+		MaxSegmentBytes:     4 * 1024 * 1024,
 		CacheDir:            cacheDir,
 		WriteCacheSizeMB:    64,
 		WriteCacheFreeRatio: -1,
@@ -122,12 +123,13 @@ func TestSpillToDiskUnderTightBudget(t *testing.T) {
 		t.Fatalf("expected 0 leftover spill files after drain, got %d", n)
 	}
 
-	raw, err := spy.mem.BatchRead(ctx, []uint64{attr.Ino})
+	realIno := resolveBackendIno(wb, attr.Ino)
+	raw, err := spy.mem.BatchRead(ctx, []uint64{realIno})
 	if err != nil {
 		t.Fatalf("BatchRead: %v", err)
 	}
-	if !bytes.Equal(raw[attr.Ino], expected) {
-		t.Fatalf("backend 10 MiB payload mismatch (got len=%d want len=%d)", len(raw[attr.Ino]), len(expected))
+	if !bytes.Equal(raw[realIno], expected) {
+		t.Fatalf("backend 10 MiB payload mismatch (got len=%d want len=%d)", len(raw[realIno]), len(expected))
 	}
 }
 
@@ -210,6 +212,10 @@ func TestSpillDiskQuotaAndFreeRatio(t *testing.T) {
 
 	t.Run("WriteCacheSizeMB", func(t *testing.T) {
 		spy := newSpyFS()
+		block := make(chan struct{})
+		var unblockOnce sync.Once
+		unblock := func() { unblockOnce.Do(func() { close(block) }) }
+		spy.blockCh = block
 		cacheDir := t.TempDir()
 		wb, err := New(spy, Config{
 			Policy:              PolicyWriteBack,
@@ -224,7 +230,10 @@ func TestSpillDiskQuotaAndFreeRatio(t *testing.T) {
 		if err := wb.Start(ctx); err != nil {
 			t.Fatalf("start: %v", err)
 		}
-		t.Cleanup(func() { _ = wb.Stop(ctx) })
+		t.Cleanup(func() {
+			unblock()
+			_ = wb.Stop(ctx)
+		})
 
 		_, f, err := wb.Create(ctx, inofs.RootIno, "quota.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
 		if err != nil {
@@ -250,6 +259,7 @@ func TestSpillDiskQuotaAndFreeRatio(t *testing.T) {
 		}
 
 		// Draining frees spill quota so subsequent writes succeed again.
+		unblock()
 		if err := wb.Drain(ctx); err != nil {
 			t.Fatalf("drain: %v", err)
 		}
@@ -345,7 +355,7 @@ func TestSpillTruncateRollbackAndOrphanSweep(t *testing.T) {
 		t.Fatalf("expected orphan spill file swept on Start, stat err=%v", err)
 	}
 
-	attr, f, err := wb.Create(ctx, inofs.RootIno, "trunc.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	attr, f, err := wb.Create(ctx, inofs.RootIno, "trunc.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -876,7 +886,7 @@ func TestFlushDebounceCoalescingAndDrainBypass(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = wb.Stop(ctx) })
 
-	attr, f, err := wb.Create(ctx, inofs.RootIno, "debounce.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	attr, f, err := wb.Create(ctx, inofs.RootIno, "debounce.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -1040,6 +1050,250 @@ func TestRemoteCommitWaitTimeoutBoundsMetadataOps(t *testing.T) {
 	}
 }
 
+func TestDefaultRemoteCommitWaitTimeoutWaitsAndRespectsContext(t *testing.T) {
+	// 1. Default RemoteCommitWaitTimeout == 0 with WriteBack + SyncStrict:
+	// a slow background upload (>100ms) holding buf.flushMu must NOT cause Fsync
+	// to return ErrAgain; Fsync waits for completion and succeeds cleanly.
+	t.Run("fsync_waits_for_slow_upload_by_default", func(t *testing.T) {
+		ctx := context.Background()
+		spy := newSpyFS()
+		block := make(chan struct{})
+		spy.blockCh = block
+
+		wb, err := New(spy, Config{
+			Policy:        PolicyWriteBack,
+			SyncMode:      SyncStrict,
+			FlushInterval: 5 * time.Millisecond,
+			// RemoteCommitWaitTimeout intentionally omitted (0 == unbounded default).
+		})
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		if wb.cfg.commitWaitTimeout() != 0 {
+			t.Fatalf("default commitWaitTimeout = %v, want 0", wb.cfg.commitWaitTimeout())
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		attr, ef, err := spy.mem.Create(ctx, inofs.RootIno, "slow-fsync.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("mem create: %v", err)
+		}
+		_ = ef.Release(ctx)
+
+		if _, err := wb.WriteAt(ctx, attr.Ino, 0, []byte("first-write")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+
+		// Wait for bgLoop to enter flushLockedBuf (holding buf.flushMu).
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			wb.mu.Lock()
+			buf := wb.inodes[attr.Ino]
+			inFlight := buf != nil && !buf.inFlight.IsEmpty()
+			wb.mu.Unlock()
+			if inFlight {
+				break
+			}
+			if time.Now().After(deadline) {
+				close(block)
+				t.Fatalf("timed out waiting for background flush to start")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Queue a second dirty write while the first flush is in-flight so Fsync
+		// must both wait on buf.flushMu and commit the second write.
+		if _, err := wb.WriteAt(ctx, attr.Ino, 0, []byte("final-write")); err != nil {
+			close(block)
+			t.Fatalf("second write: %v", err)
+		}
+
+		// Hold the background upload for 150ms, then release it.
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			close(block)
+		}()
+
+		start := time.Now()
+		if err := wb.Fsync(ctx, attr.Ino, true); err != nil {
+			t.Fatalf("Fsync with default timeout returned error: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
+			t.Fatalf("Fsync returned before slow upload finished: elapsed=%v", elapsed)
+		}
+
+		raw, _ := spy.mem.BatchRead(ctx, []uint64{attr.Ino})
+		if string(raw[attr.Ino]) != "final-write" {
+			t.Fatalf("backend content = %q, want final-write", raw[attr.Ino])
+		}
+	})
+
+	// 2. Default RemoteCommitWaitTimeout == 0 with CloseSync:
+	// a concurrent Flush waiting on a slow upload (>100ms) waits and succeeds cleanly.
+	t.Run("flush_waits_for_slow_upload_by_default", func(t *testing.T) {
+		ctx := context.Background()
+		spy := newSpyFS()
+		block := make(chan struct{})
+		spy.blockCh = block
+
+		wb, err := New(spy, Config{
+			Policy: PolicyCloseSync,
+			// RemoteCommitWaitTimeout intentionally omitted (0 == unbounded default).
+		})
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		attr, f, err := wb.Create(ctx, inofs.RootIno, "slow-flush.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		defer func() { _ = f.Release(ctx) }()
+
+		if _, err := f.WriteAt(ctx, 0, []byte("flush-payload-1")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+
+		firstFlushErr := make(chan error, 1)
+		go func() {
+			firstFlushErr <- f.Flush(ctx)
+		}()
+
+		// Wait until the first Flush acquires buf.flushMu and moves data into inFlight.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			wb.mu.Lock()
+			buf := wb.inodes[attr.Ino]
+			inFlight := buf != nil && !buf.inFlight.IsEmpty()
+			wb.mu.Unlock()
+			if inFlight {
+				break
+			}
+			if time.Now().After(deadline) {
+				close(block)
+				t.Fatalf("timed out waiting for first flush to enter inFlight")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		if _, err := f.WriteAt(ctx, 0, []byte("flush-payload-2")); err != nil {
+			close(block)
+			t.Fatalf("second write: %v", err)
+		}
+
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			close(block)
+		}()
+
+		start := time.Now()
+		if err := f.Flush(ctx); err != nil {
+			t.Fatalf("second Flush with default timeout returned error: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
+			t.Fatalf("Flush returned before slow upload finished: elapsed=%v", elapsed)
+		}
+		if err := <-firstFlushErr; err != nil {
+			t.Fatalf("first Flush returned error: %v", err)
+		}
+
+		raw, _ := spy.mem.BatchRead(ctx, []uint64{attr.Ino})
+		if string(raw[attr.Ino]) != "flush-payload-2" {
+			t.Fatalf("backend content = %q, want flush-payload-2", raw[attr.Ino])
+		}
+	})
+
+	// 3. Context cancellation and deadline interrupt the wait promptly with
+	// context.Canceled / context.DeadlineExceeded (never ErrAgain).
+	t.Run("context_cancellation_and_deadline_interrupt_wait", func(t *testing.T) {
+		ctx := context.Background()
+		spy := newSpyFS()
+		block := make(chan struct{})
+		spy.blockCh = block
+
+		wb, err := New(spy, Config{
+			Policy:        PolicyWriteBack,
+			SyncMode:      SyncStrict,
+			FlushInterval: 5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+
+		attr, ef, err := spy.mem.Create(ctx, inofs.RootIno, "cancel-wait.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			close(block)
+			t.Fatalf("mem create: %v", err)
+		}
+		_ = ef.Release(ctx)
+
+		if _, err := wb.WriteAt(ctx, attr.Ino, 0, []byte("stalled")); err != nil {
+			close(block)
+			t.Fatalf("write: %v", err)
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			wb.mu.Lock()
+			buf := wb.inodes[attr.Ino]
+			inFlight := buf != nil && !buf.inFlight.IsEmpty()
+			wb.mu.Unlock()
+			if inFlight {
+				break
+			}
+			if time.Now().After(deadline) {
+				close(block)
+				t.Fatalf("timed out waiting for background flush to start")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		cancelCtx, cancel := context.WithCancel(ctx)
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			cancel()
+		}()
+		start := time.Now()
+		err = wb.Fsync(cancelCtx, attr.Ino, true)
+		if !errors.Is(err, context.Canceled) {
+			close(block)
+			t.Fatalf("canceled Fsync: got %v, want context.Canceled", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			close(block)
+			t.Fatalf("canceled Fsync took too long: %v", elapsed)
+		}
+
+		dlCtx, dlCancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer dlCancel()
+		start = time.Now()
+		err = wb.Fsync(dlCtx, attr.Ino, true)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			close(block)
+			t.Fatalf("deadline Fsync: got %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			close(block)
+			t.Fatalf("deadline Fsync took too long: %v", elapsed)
+		}
+
+		close(block)
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("drain after unblock: %v", err)
+		}
+		if err := wb.Stop(ctx); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+	})
+}
+
 func TestSpillConcurrentReadWriteFlushRace(t *testing.T) {
 	ctx := context.Background()
 	spy := newSpyFS()
@@ -1136,7 +1390,7 @@ func TestSpillConcurrentReadWriteFlushRace(t *testing.T) {
 	if used := budget.UsedBy(membudget.ClassWriteBuffer); used != 0 {
 		t.Fatalf("budget after drain = %d, want 0", used)
 	}
-	gotAttr, err := spy.mem.GetAttr(ctx, attr.Ino)
+	gotAttr, err := spy.mem.GetAttr(ctx, resolveBackendIno(wb, attr.Ino))
 	if err != nil || gotAttr.Size == 0 {
 		t.Fatalf("final attr = %+v err=%v", gotAttr, err)
 	}

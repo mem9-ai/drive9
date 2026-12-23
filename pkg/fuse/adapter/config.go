@@ -21,23 +21,24 @@ const (
 )
 
 // Config configures the FUSE protocol adapter TTLs, ownership defaults,
-// read-only mode, event subscription, and observability hooks.
+// read-only mode, permission enforcement, event subscription, and observability hooks.
 type Config struct {
-	FSName        string
-	ReadOnly      bool
-	Exclusive     bool
-	AttrTTL       time.Duration
-	EntryTTL      time.Duration
-	NegEntryTTL   time.Duration
-	DirPageSize   int
-	KeepCache     *bool
-	DefaultUID    *uint32
-	DefaultGID    *uint32
-	Events        inofs.EventSource
-	Perf          *perf.Counters
-	Logger        *zap.Logger
-	OnEntryLookup func(parent, child uint64, name string)
-	OnForget      func(ino, nlookup uint64)
+	FSName             string
+	ReadOnly           bool
+	Exclusive          bool
+	DefaultPermissions bool
+	AttrTTL            time.Duration
+	EntryTTL           time.Duration
+	NegEntryTTL        time.Duration
+	DirPageSize        int
+	KeepCache          *bool
+	DefaultUID         *uint32
+	DefaultGID         *uint32
+	Events             inofs.EventSource
+	Perf               *perf.Counters
+	Logger             *zap.Logger
+	OnEntryLookup      func(parent, child uint64, name string)
+	OnForget           func(ino, nlookup uint64)
 }
 
 func (c Config) withDefaults() Config {

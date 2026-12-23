@@ -464,6 +464,7 @@ func (r *walReader) streamBatches(maxBatchBytes int, fn func(segs []inofs.WriteS
 	if maxBatchBytes < 4096 {
 		maxBatchBytes = 4096
 	}
+	maxSegCoalesce := min(maxBatchBytes, walMaxSegBytes)
 	var (
 		batch      []inofs.WriteSegment
 		rented     []pooledBuf
@@ -500,7 +501,8 @@ func (r *walReader) streamBatches(maxBatchBytes int, fn func(segs []inofs.WriteS
 			}
 		}
 
-		if n := len(batch); n > 0 && batch[n-1].Offset+int64(len(batch[n-1].Data)) == off {
+		if n := len(batch); n > 0 && batch[n-1].Offset+int64(len(batch[n-1].Data)) == off &&
+			len(batch[n-1].Data)+segLen <= maxSegCoalesce {
 			last := &batch[n-1]
 			oldLen := len(last.Data)
 			needLen := oldLen + segLen
