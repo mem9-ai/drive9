@@ -210,17 +210,34 @@ func TestViewDeploymentPrefixAndPageLimits(t *testing.T) {
 
 func TestWatchViewEventsReportsUnsupportedOnce(t *testing.T) {
 	const lid = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
-	v, err := New("https://example.test", "").WithView(ViewBinding{LayerID: lid})
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	base := New(srv.URL, "")
+	layer, err := base.WithView(ViewBinding{LayerID: lid})
 	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	calls := 0
-	v.WatchEventsWithLifecycle(ctx, "", nil, EventLifecycle{OnDisconnected: func(err error) {
-		calls++
-		require.ErrorIs(t, err, viewprotocol.ErrUnsupportedInLayerView)
-		cancel()
-	}})
-	require.Equal(t, 1, calls)
+	published, err := base.WithPublishedFS("A")
+	require.NoError(t, err)
+	for name, v := range map[string]*Client{"layer": layer, "published": published} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			v.WatchEventsWithLifecycle(ctx, "", nil, EventLifecycle{OnDisconnected: func(err error) {
+				calls++
+				cancel()
+				if !errors.Is(err, viewprotocol.ErrUnsupportedInLayerView) {
+					t.Errorf("unexpected disconnect: %v", err)
+				}
+			}})
+			require.Equal(t, 1, calls)
+			require.ErrorIs(t, v.streamEvents(t.Context(), 0, "", nil, nil), viewprotocol.ErrUnsupportedInLayerView)
+		})
+	}
+	require.Zero(t, requests.Load())
 }
 
 func TestLayerRejectsAppendAndDescriptionsBeforeIO(t *testing.T) {

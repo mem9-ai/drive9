@@ -62,7 +62,7 @@ func (c *Client) WatchEvents(ctx context.Context, actor string, handler EventHan
 
 // WatchEventsWithLifecycle is WatchEvents with optional lifecycle callbacks.
 func (c *Client) WatchEventsWithLifecycle(ctx context.Context, actor string, handler EventHandler, lifecycle EventLifecycle) {
-	if c.view.LayerID != "" {
+	if c.view.LayerID != "" || c.publishedFSID != "" {
 		if lifecycle.OnDisconnected != nil {
 			lifecycle.OnDisconnected(viewprotocol.ErrUnsupportedInLayerView)
 		}
@@ -116,7 +116,7 @@ func (c *Client) WatchEventsWithLifecycle(ctx context.Context, actor string, han
 }
 
 func (c *Client) streamEvents(ctx context.Context, since uint64, actor string, handler EventHandler, onCurrent func(seq uint64)) error {
-	if c.view.LayerID != "" {
+	if c.view.LayerID != "" || c.publishedFSID != "" {
 		return viewprotocol.ErrUnsupportedInLayerView
 	}
 	url := fmt.Sprintf("%s/v1/events?since=%d", c.baseURL, since)
