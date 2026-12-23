@@ -380,6 +380,15 @@ func (l *LocalizeFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error
 		if err == nil {
 			return l.attrFromLocalInfo(ino, info), nil
 		}
+		if errors.Is(err, os.ErrNotExist) && len(snap.paths) > 1 {
+			for _, alt := range snap.paths[1:] {
+				if altInfo, altErr := ov.Lstat(alt); altErr == nil {
+					return l.attrFromLocalInfo(ino, altInfo), nil
+				} else if !errors.Is(altErr, os.ErrNotExist) {
+					return inofs.Attr{}, mapOSError(altErr)
+				}
+			}
+		}
 		if !errors.Is(err, os.ErrNotExist) || snap.openAny == nil {
 			return inofs.Attr{}, mapOSError(err)
 		}

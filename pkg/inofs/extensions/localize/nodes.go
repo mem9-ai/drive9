@@ -42,6 +42,7 @@ type localNodeSnapshot struct {
 	ino          uint64
 	plane        localPlane
 	path         string
+	paths        []string
 	openAny      *localFile
 	openReadable *localFile
 	openWritable *localFile
@@ -103,8 +104,16 @@ func (t *localTable) resolve(plane localPlane, viewPath string, info iofs.FileIn
 	if hasHostID {
 		hk := planeHostKey{plane: plane, id: hostID}
 		if node, ok := t.byHost[hk]; ok {
-			t.addPathLocked(node, viewPath)
-			return node.ino
+			if !info.IsDir() && backingLinkCount(info) > 1 {
+				t.addPathLocked(node, viewPath)
+				return node.ino
+			}
+			// A recycled host (dev, ino) with Nlink <= 1 (or any directory)
+			// cannot be a hardlink to an existing path; evict the stale host
+			// mapping left by an in-flight Unlink/Rmdir before allocating a
+			// fresh local inode.
+			node.hasHostID = false
+			delete(t.byHost, hk)
 		}
 	}
 
@@ -200,6 +209,9 @@ func (t *localTable) snapshot(ino uint64) (localNodeSnapshot, bool) {
 	}
 	if len(node.paths) > 0 {
 		snap.path = node.paths[0]
+		if len(node.paths) > 1 {
+			snap.paths = append([]string(nil), node.paths...)
+		}
 	}
 	for lf := range node.openFiles {
 		if snap.openAny == nil {

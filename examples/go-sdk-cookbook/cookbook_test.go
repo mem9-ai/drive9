@@ -1002,6 +1002,18 @@ func ExampleClient_adminMigration() {
 	})
 }
 
+func ExampleClient_v2Meta() {
+	ctx := context.Background()
+	c := drive9.New("https://api.drive9.example.com", "d9_example_key")
+	view := drive9.V2MetaView{Kind: drive9.V2MetaViewMain}
+	_, _ = c.V2MetaCapabilities(ctx, view)
+	_, _ = c.V2MetaLookup(ctx, drive9.V2MetaLookupRequest{
+		View:     view,
+		ParentID: "root",
+		Name:     "hello.txt",
+	})
+}
+
 var coveredClientMethods = map[string]bool{
 	"AdminCreateBackup":                      true,
 	"AdminListBackups":                       true,
@@ -1239,6 +1251,32 @@ var coveredClientMethods = map[string]bool{
 	"PublishLayer":           true,
 
 	"ReadPublishedSmallBatch": true,
+
+	// V2 inode-based metadata and data plane client contract.
+	"V2MetaAllocWrite":         true,
+	"V2MetaAllocWriteRefresh":  true,
+	"V2MetaAppend":             true,
+	"V2MetaBatchCreate":        true,
+	"V2MetaBatchRead":          true,
+	"V2MetaCapabilities":       true,
+	"V2MetaCommitWrite":        true,
+	"V2MetaCopyRange":          true,
+	"V2MetaCreate":             true,
+	"V2MetaFetchPresignedRange": true,
+	"V2MetaGetAttr":            true,
+	"V2MetaLink":               true,
+	"V2MetaLookup":             true,
+	"V2MetaMkdir":              true,
+	"V2MetaPutPresignedBlock":  true,
+	"V2MetaReadDir":            true,
+	"V2MetaReadLink":           true,
+	"V2MetaReadPlan":           true,
+	"V2MetaRenameDir":          true,
+	"V2MetaRenameFile":         true,
+	"V2MetaRmdir":              true,
+	"V2MetaSetAttr":            true,
+	"V2MetaSymlink":            true,
+	"V2MetaUnlink":             true,
 }
 
 func TestClientMethodExampleCoverage(t *testing.T) {

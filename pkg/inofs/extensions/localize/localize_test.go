@@ -1473,3 +1473,37 @@ func TestDisabledZeroOverheadPassthrough(t *testing.T) {
 		t.Fatalf("disabled Rename did not reach MemFS: %v", err)
 	}
 }
+
+func TestLocalTableRecycledHostInodeDoesNotAliasDyingPath(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "a.js")
+	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := hostFileIdentity(info); !ok {
+		t.Skip("platform does not expose host file identity")
+	}
+
+	tbl := newLocalTable()
+	oldIno := tbl.resolve(planeOverlay, "/node_modules/a.js", info)
+	// Simulate Linux reusing the same host (dev, ino) with Nlink == 1 for a
+	// newly created file before the concurrent Unlink calls unlinkPath.
+	newIno := tbl.resolve(planeOverlay, "/node_modules/b.js", info)
+	if newIno == oldIno {
+		t.Fatalf("recycled single-link host inode aliased dying node: ino=%d", newIno)
+	}
+	snap, ok := tbl.snapshot(newIno)
+	if !ok || snap.path != "/node_modules/b.js" {
+		t.Fatalf("unexpected snapshot for recycled inode: ok=%v snap=%+v", ok, snap)
+	}
+	// Finishing the delayed unlinkPath on the old path must not disturb newIno.
+	tbl.unlinkPath(planeOverlay, "/node_modules/a.js")
+	snap, ok = tbl.snapshot(newIno)
+	if !ok || snap.path != "/node_modules/b.js" {
+		t.Fatalf("delayed unlinkPath corrupted recycled inode: ok=%v snap=%+v", ok, snap)
+	}
+}
