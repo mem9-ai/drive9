@@ -1,17 +1,14 @@
 #!/bin/sh
 # drive9/api/tokens: `[prod-ext]` Scoped token lifecycle, refresh, revoke, and pseudoroot projection (`--no-mount`).
-# Probes `GET /v1/tokens`; exits 2 (`unsupported`) on `[core]`-only servers returning 404/501.
+# Core-only deployments may lack tokens. API smoke can require the extension.
 set -eu
 
-require --req 'drive9-tokens-capability' --claim 'tokens-api-supported' -- \
-    d9-http --status-only --expect 200 /v1/tokens
-
-check shell --req 'drive9-tokens-lifecycle-and-pseudoroot' --claim 'scoped-tokens-issue-gate-list-toggle-refresh-revoke-and-pseudoroot' -- sh -c '
-    python3 - "$SERVER" "$API_KEY" <<'\''PY'\''
+check shell --accept pass,unsupported --req 'drive9-tokens-lifecycle-and-pseudoroot' --claim 'scoped-tokens-issue-gate-list-toggle-refresh-revoke-and-pseudoroot' -- sh -c '
+    python3 -I - "$SERVER" <<'\''PY'\''
 import json, os, sys, time, urllib.error, urllib.request
 
 BASE = sys.argv[1].rstrip("/")
-OWNER = sys.argv[2]
+OWNER = os.environ["API_KEY"]
 
 def req(method, path, body=None, auth=OWNER, extra_headers=None):
     hdrs = {}
@@ -37,6 +34,11 @@ def req(method, path, body=None, auth=OWNER, extra_headers=None):
         raw = e.read()
         return e.code, (json.loads(raw) if raw and b"{" in raw[:4] else raw.decode("utf-8", "replace"))
 
+status, _ = req("GET", "/v1/tokens")
+if status in (404, 501) and os.environ.get("DRIVE9_REQUIRE_TOKENS") != "1":
+    sys.exit(2)
+assert status == 200, status
+
 # 1) Dispatcher credential shapes
 st, _ = req("POST", "/v1/tokens", {"ttl_seconds": 60, "scopes": [{"prefix": "/scratch", "ops": ["read"]}]}, auth=None)
 assert st == 401, st
@@ -46,7 +48,7 @@ assert st == 400, st
 
 # 2) Issue scoped token + gate checks
 st, issued = req("POST", "/v1/tokens", {"subject": "sim-scoped", "ttl_seconds": 3600, "scopes": [{"prefix": "/e2e-tokens", "ops": ["read", "list"]}]})
-assert st == 201 and issued.get("scope_kind") == "fs_scoped", (st, issued)
+assert st == 201 and issued.get("scope_kind") == "fs_scoped", st
 s_tok, s_id = issued["token"], issued["token_id"]
 
 for m, p, b in [("POST", "/v1/tokens", {"ttl_seconds": 60, "scopes": [{"prefix": "/x", "ops": ["read"]}]}),
@@ -57,7 +59,7 @@ for m, p, b in [("POST", "/v1/tokens", {"ttl_seconds": 60, "scopes": [{"prefix":
 
 # 3) Owner list omits secrets + deactivate/activate + refresh + revoke/delete
 st, lst = req("GET", "/v1/tokens")
-assert st == 200 and isinstance(lst.get("tokens"), list) and len(lst["tokens"]) >= 1
+assert st == 200 and isinstance(lst.get("tokens"), list) and any(t["token_id"] == s_id for t in lst["tokens"])
 raw_lst = json.dumps(lst)
 assert "jwt_hash" not in raw_lst and s_tok not in raw_lst
 
@@ -77,6 +79,9 @@ st, rev = req("POST", "/v1/tokens/revoke", {"api_key": r_rot["token"]})
 assert st == 200 and rev == {"status": "ok"}, (st, rev)
 st, dl = req("DELETE", f"/v1/tokens/{s_id}")
 assert st == 200 and dl == {"status": "ok"}, (st, dl)
+
+for invalid in (r_rot["token"], s_tok):
+    assert req("POST", "/v1/tokens/refresh", {}, auth=invalid)[0] == 401
 
 # 4) Pseudoroot projected namespace
 suf = f"{int(time.time())}-{os.getpid()}"
@@ -101,7 +106,7 @@ assert req("GET", f"/v1/fs/{sec}?list", auth=ptok)[0] == 404
 assert req("GET", f"/v1/fs/{sec}/hidden.txt", auth=ptok)[0] == 403
 assert req("GET", f"/v1/fs/{p1}/a.txt?tasks=1", auth=ptok)[0] == 200
 assert req("GET", f"/v1/fs/{p1}/a.txt?tasks=1&unexpected=1", auth=ptok)[0] == 403
-req("DELETE", f"/v1/tokens/{pid}")
+assert req("DELETE", f"/v1/tokens/{pid}")[0] == 200
 for dname in (p1, p2, sec):
     req("DELETE", f"/v1/fs/{dname}?recursive=1")
 PY

@@ -611,6 +611,24 @@ no_mount = true
 timeout = "30m"
 
 [[case]]
+name = "drive9/api/backup-free"
+tier = "backup-policy"
+no_mount = true
+timeout = "30m"
+
+[[case]]
+name = "drive9/api/backup-limit"
+tier = "backup-policy"
+no_mount = true
+timeout = "30m"
+
+[[case]]
+name = "drive9/api/backup-project"
+tier = "backup-policy"
+no_mount = true
+timeout = "30m"
+
+[[case]]
 name = "drive9/cli/backup-restore-cli"
 tier = "daily-prod-ext"
 no_mount = true
