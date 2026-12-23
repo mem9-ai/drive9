@@ -84,6 +84,13 @@ func (s *spyFS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
 	return s.mem.Fsync(ctx, ino, dataSync)
 }
 
+func (s *spyFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
+	if err := s.maybeBlock(ctx); err != nil {
+		return inofs.Attr{}, err
+	}
+	return s.mem.SetAttr(ctx, ino, req)
+}
+
 func TestDirtyIntervalsCoalesceAndRestore(t *testing.T) {
 	var d DirtyIntervals
 	if delta := d.Insert(0, []byte("aaaa")); delta != 4 {

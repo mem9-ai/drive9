@@ -4,60 +4,85 @@
 package cache
 
 import (
+	"math"
 	"strings"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
-	"github.com/mem9-ai/drive9/pkg/fusecomp/perf"
 	"github.com/mem9-ai/drive9/pkg/inofs"
 )
 
+// PerfRecorder observes cache hit/miss events (satisfied by *perf.Counters).
+type PerfRecorder interface {
+	RecordCacheHit(kind string, hit bool)
+}
+
 const (
-	defaultSharedAttrTTL    = 5 * time.Second
-	defaultSharedEntryTTL   = 5 * time.Second
-	defaultSharedNegTTL     = 2 * time.Second
-	defaultExclusiveTTL     = 60 * time.Second
-	defaultMaxAttrEntries   = 65_536
-	defaultMaxEntryEntries  = 65_536
-	defaultMaxDirEntries    = 4_096
-	defaultMaxDirChildren   = 16_384
-	defaultMaxDataBytes     = 64 * 1024 * 1024
-	defaultBlockSize        = 256 * 1024
-	minBlockSize            = 4 * 1024
-	defaultDiskCacheMax     = 512 * 1024 * 1024
-	defaultPrefetchMaxFiles = 64
-	defaultPrefetchFileMax  = 64 * 1024
-	defaultPrefetchTotalMax = 1024 * 1024
-	defaultReadaheadBlocks  = 4
+	defaultSharedAttrTTL           = 5 * time.Second
+	defaultSharedEntryTTL          = 5 * time.Second
+	defaultSharedNegTTL            = 2 * time.Second
+	defaultSharedDataTTL           = 30 * time.Second
+	defaultExclusiveTTL            = 60 * time.Second
+	defaultMaxAttrEntries          = 65_536
+	defaultMaxEntryEntries         = 65_536
+	defaultMaxDirEntries           = 4_096
+	defaultMaxDirChildren          = 16_384
+	defaultMaxDataBytes            = 64 * 1024 * 1024
+	defaultBlockSize               = 256 * 1024
+	minBlockSize                   = 4 * 1024
+	defaultDiskCacheMax            = 512 * 1024 * 1024
+	defaultDiskCacheFreeRatio      = 0.10
+	defaultParallelReadConcurrency = 4
+	defaultPrefetchMaxFiles        = 64
+	defaultPrefetchFileMax         = 64 * 1024
+	defaultPrefetchTotalMax        = 1024 * 1024
+	defaultReadaheadBlocks         = 4
 )
 
 // Config tunes metadata TTLs, data block sizing, prefetching, and integration
-// hooks for CacheFS. Zero values select sensible defaults; negative TTLs or
-// sizes disable the corresponding tier.
+// hooks for CacheFS. Zero values select sensible defaults. Negative metadata
+// TTLs or sizes disable the corresponding tier; a negative DataTTL disables
+// time-based expiry for cached data blocks (leaving revision, event, local
+// mutation, and LRU/budget invalidation active).
+//
+// DiskCacheFreeRatio sets the minimum host filesystem free-space ratio
+// required before writing new L2 disk cache blocks (0 -> default 0.10;
+// < 0 -> disabled).
+//
+// ParallelReadConcurrency bounds concurrent backend fetches for multi-block
+// ReadAt calls (0 -> default 4; < 0 -> 1 sequential).
+//
+// MaxFileSize limits L1 admission by file size: 0 (default) block-caches all
+// file sizes with scan-resistant per-inode L1 self-eviction; > 0 skips L1
+// admission and ReadDir prefetch for files larger than MaxFileSize while still
+// serving them via parallel block fetch and optional L2 disk cache.
 type Config struct {
-	AttrTTL              time.Duration
-	EntryTTL             time.Duration
-	NegativeTTL          time.Duration
-	DataTTL              time.Duration
-	MaxAttrEntries       int
-	MaxEntryEntries      int
-	MaxDirEntries        int
-	MaxDataBytes         int64
-	BlockSize            int
-	DiskCacheDir         string
-	DiskCacheMaxBytes    int64
-	PrefetchOnReadDir    *bool
-	PrefetchMaxFiles     int
-	PrefetchMaxFileBytes int64
-	PrefetchMaxBytes     int64
-	ReadaheadBlocks      int
-	Exclusive            bool
-	Events               inofs.EventSource
-	Budget               *membudget.Budget
-	Perf                 *perf.Counters
-	Logger               *zap.Logger
+	AttrTTL                 time.Duration
+	EntryTTL                time.Duration
+	NegativeTTL             time.Duration
+	DataTTL                 time.Duration
+	MaxAttrEntries          int
+	MaxEntryEntries         int
+	MaxDirEntries           int
+	MaxDataBytes            int64
+	MaxFileSize             int64
+	BlockSize               int
+	ParallelReadConcurrency int
+	DiskCacheDir            string
+	DiskCacheMaxBytes       int64
+	DiskCacheFreeRatio      float64
+	PrefetchOnReadDir       *bool
+	PrefetchMaxFiles        int
+	PrefetchMaxFileBytes    int64
+	PrefetchMaxBytes        int64
+	ReadaheadBlocks         int
+	Exclusive               bool
+	Events                  inofs.EventSource
+	Budget                  *membudget.Budget
+	Perf                    PerfRecorder
+	Logger                  *zap.Logger
 }
 
 func (c Config) withDefaults() Config {
@@ -72,6 +97,9 @@ func (c Config) withDefaults() Config {
 		if out.NegativeTTL == 0 {
 			out.NegativeTTL = defaultExclusiveTTL
 		}
+		if out.DataTTL == 0 {
+			out.DataTTL = defaultExclusiveTTL
+		}
 	} else {
 		if out.AttrTTL == 0 {
 			out.AttrTTL = defaultSharedAttrTTL
@@ -81,6 +109,9 @@ func (c Config) withDefaults() Config {
 		}
 		if out.NegativeTTL == 0 {
 			out.NegativeTTL = defaultSharedNegTTL
+		}
+		if out.DataTTL == 0 {
+			out.DataTTL = defaultSharedDataTTL
 		}
 	}
 	if out.MaxAttrEntries == 0 {
@@ -100,8 +131,16 @@ func (c Config) withDefaults() Config {
 	} else if out.BlockSize < minBlockSize {
 		out.BlockSize = minBlockSize
 	}
+	if out.ParallelReadConcurrency == 0 {
+		out.ParallelReadConcurrency = defaultParallelReadConcurrency
+	} else if out.ParallelReadConcurrency < 0 {
+		out.ParallelReadConcurrency = 1
+	}
 	if out.DiskCacheMaxBytes == 0 {
 		out.DiskCacheMaxBytes = defaultDiskCacheMax
+	}
+	if out.DiskCacheFreeRatio == 0 || math.IsNaN(out.DiskCacheFreeRatio) {
+		out.DiskCacheFreeRatio = defaultDiskCacheFreeRatio
 	}
 	if out.PrefetchOnReadDir == nil {
 		enabled := true

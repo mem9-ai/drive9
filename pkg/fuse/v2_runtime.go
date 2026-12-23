@@ -2,6 +2,7 @@ package fuse
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,10 +19,14 @@ import (
 	"github.com/mem9-ai/drive9/pkg/client"
 	legacywb "github.com/mem9-ai/drive9/pkg/extensions/writeback"
 	"github.com/mem9-ai/drive9/pkg/fuse/adapter"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/debounce"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/perf"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 	"github.com/mem9-ai/drive9/pkg/inofs"
 	inofscache "github.com/mem9-ai/drive9/pkg/inofs/extensions/cache"
+	inofsgit "github.com/mem9-ai/drive9/pkg/inofs/extensions/git"
+	inofsloc "github.com/mem9-ai/drive9/pkg/inofs/extensions/localize"
 	inofsposix "github.com/mem9-ai/drive9/pkg/inofs/extensions/posix"
 	inofsremote "github.com/mem9-ai/drive9/pkg/inofs/extensions/remote"
 	inofswb "github.com/mem9-ai/drive9/pkg/inofs/extensions/writeback"
@@ -35,15 +40,17 @@ import (
 const v2CapabilitiesProbeTimeout = 5 * time.Second
 
 // shouldUseV2MainRuntime decides at session start whether a mount qualifies for
-// the pure inode-addressed /v2/meta/* stack. Any LayerFS, published-tools,
-// localize, git, append-log, or explicit extension-pinned session stays on the
-// legacy stack unchanged. No per-request fallback ever happens once selected.
+// the pure inode-addressed /v2/meta/* stack. LayerFS, published-tools, explicit
+// extension-pinned mounts, mounts with uncommitted legacy staging data, and
+// legacy servers without /v2/meta/* stay on LegacyRuntime unchanged. No
+// per-request fallback ever happens once selected.
 func shouldUseV2MainRuntime(
 	ctx context.Context,
 	cfg MountConfig,
 	cl *client.Client,
 	remoteRoot string,
-	viewLocalRoot string,
+	cacheBase string,
+	mountHash string,
 	binding mountstate.SwitchBinding,
 ) (*client.V2MetaCapabilitiesResponse, bool) {
 	if cl == nil {
@@ -55,14 +62,18 @@ func shouldUseV2MainRuntime(
 	if cfg.publishedTools != nil {
 		return nil, false
 	}
-	if viewLocalRoot != "" {
-		return nil, false
-	}
-	if cfg.EnableGitWorkspaces {
-		return nil, false
-	}
 	if len(cfg.Extensions) > 0 {
 		return nil, false
+	}
+	if !cfg.ReadOnly && cacheBase != "" && mountHash != "" {
+		if pending, detail := hasLegacyPendingStaging(cacheBase, mountHash); pending {
+			logger.Warn(ctx, "legacy_pending_staging_detected_using_legacy_runtime",
+				zap.String("server", cfg.Server),
+				zap.String("remote_root", remoteRoot),
+				zap.String("mount_hash", mountHash),
+				zap.String("detail", detail))
+			return nil, false
+		}
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, v2CapabilitiesProbeTimeout)
@@ -91,12 +102,92 @@ func shouldUseV2MainRuntime(
 	return caps, true
 }
 
+// hasLegacyPendingStaging inspects the legacy staging directory and writecache
+// for uncommitted crash-recovery state. It returns (false, "") without creating
+// directories when no legacy artifacts exist on disk, and fails closed if
+// existing legacy state cannot be verified clean so LegacyRuntime can recover
+// and drain every pending byte.
+func hasLegacyPendingStaging(cacheBase, mountHash string) (bool, string) {
+	if cacheBase == "" || mountHash == "" {
+		return false, ""
+	}
+	legacyDir := filepath.Join(cacheBase, mountHash)
+	legacyWriteCache := cacheScopedDir(cacheBase, mountHash, "writecache")
+
+	if entries, err := os.ReadDir(legacyWriteCache); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			if strings.HasSuffix(name, ".meta") || strings.HasSuffix(name, ".dat") {
+				return true, "legacy writecache files present"
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return true, fmt.Sprintf("read legacy writecache: %v", err)
+	}
+
+	pendingPresent, pendingErr := dirHasEntries(filepath.Join(legacyDir, "pending"))
+	if pendingErr != nil {
+		return true, fmt.Sprintf("read legacy pending dir: %v", pendingErr)
+	}
+	shadowPresent, shadowErr := dirHasEntries(filepath.Join(legacyDir, "shadow"))
+	if shadowErr != nil {
+		return true, fmt.Sprintf("read legacy shadow dir: %v", shadowErr)
+	}
+	journalPresent, journalErr := fileNonEmpty(filepath.Join(legacyDir, "journal.wal"))
+	if journalErr != nil {
+		return true, fmt.Sprintf("stat legacy journal: %v", journalErr)
+	}
+	if !pendingPresent && !shadowPresent && !journalPresent {
+		return false, ""
+	}
+
+	st, err := staging.NewStagingWithQuota(legacyDir, 0, 0)
+	if err != nil {
+		return true, fmt.Sprintf("open legacy staging: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.Recover(); err != nil {
+		return true, fmt.Sprintf("recover legacy staging: %v", err)
+	}
+	if st.Pending != nil && st.Pending.Count() > 0 {
+		return true, fmt.Sprintf("pending_entries=%d", st.Pending.Count())
+	}
+	return false, ""
+}
+
+func dirHasEntries(dir string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return len(entries) > 0, nil
+}
+
+func fileNonEmpty(path string) (bool, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return !info.IsDir() && info.Size() > 0, nil
+}
+
 /* V2 Main Runtime Builder */
 
 func buildV2MainRuntime(
 	cfg MountConfig,
 	cl *client.Client,
 	remoteRoot, actorID string,
+	viewLocalRoot, cacheBase, mountHash, readCacheHash string,
 	binding mountstate.SwitchBinding,
 	caps *client.V2MetaCapabilitiesResponse,
 	memoryBudget *membudget.Budget,
@@ -104,21 +195,6 @@ func buildV2MainRuntime(
 ) (*mountRuntime, error) {
 	if sharedCounters == nil {
 		sharedCounters = perf.NewCounters(cfg.PerfCounters || cfg.PerfSamplesPath != "")
-	}
-
-	cacheBase := cfg.CacheDir
-	if cacheBase == "" {
-		if home, herr := os.UserHomeDir(); herr == nil {
-			cacheBase = filepath.Join(home, ".cache", "drive9")
-		}
-	}
-	mountHash, readCacheHash := "", ""
-	if cacheBase != "" {
-		var err error
-		mountHash, readCacheHash, err = mountRuntimeCacheHashes(cfg, remoteRoot, binding)
-		if err != nil {
-			return nil, err
-		}
 	}
 
 	var (
@@ -201,26 +277,29 @@ func buildV2MainRuntime(
 	}
 	prefetchEnabled := cfg.ReadDirPrefetch
 	cacheFS := inofscache.New(remoteFS, inofscache.Config{
-		AttrTTL:              attrTTL,
-		EntryTTL:             entryTTL,
-		NegativeTTL:          negEntryTTL,
-		DataTTL:              readCacheTTL,
-		MaxDirEntries:        cfg.DirCacheMaxEntries,
-		MaxDataBytes:         cfg.CacheSize,
-		DiskCacheDir:         diskCacheDir,
-		DiskCacheMaxBytes:    cfg.DiskReadCacheSize,
-		PrefetchOnReadDir:    &prefetchEnabled,
-		PrefetchMaxFiles:     cfg.PrefetchMaxFiles,
-		PrefetchMaxFileBytes: cfg.PrefetchMaxFileBytes,
-		PrefetchMaxBytes:     cfg.PrefetchMaxBytes,
-		Exclusive:            cfg.Exclusive,
-		Events:               remoteFS,
-		Budget:               memoryBudget,
-		Perf:                 sharedCounters,
-		Logger:               logger.L(),
+		AttrTTL:                 attrTTL,
+		EntryTTL:                entryTTL,
+		NegativeTTL:             negEntryTTL,
+		DataTTL:                 readCacheTTL,
+		MaxDirEntries:           cfg.DirCacheMaxEntries,
+		MaxDataBytes:            cfg.CacheSize,
+		MaxFileSize:             cfg.ReadCacheMaxFileBytes,
+		ParallelReadConcurrency: cfg.ParallelReadConcurrency,
+		DiskCacheDir:            diskCacheDir,
+		DiskCacheMaxBytes:       cfg.DiskReadCacheSize,
+		DiskCacheFreeRatio:      cfg.DiskReadCacheFreeRatio,
+		PrefetchOnReadDir:       &prefetchEnabled,
+		PrefetchMaxFiles:        cfg.PrefetchMaxFiles,
+		PrefetchMaxFileBytes:    cfg.PrefetchMaxFileBytes,
+		PrefetchMaxBytes:        cfg.PrefetchMaxBytes,
+		Exclusive:               cfg.Exclusive,
+		Events:                  remoteFS,
+		Budget:                  memoryBudget,
+		Perf:                    sharedCounters,
+		Logger:                  logger.L(),
 	})
 
-	// Layer 3: Writeback buffer (omitted when ReadOnly).
+	// Layer 3: Writeback buffer with spill-to-disk and crash-recovery WAL (omitted when ReadOnly).
 	var (
 		dataLayer inofs.Filesystem = cacheFS
 		wbFS      *inofswb.WritebackFS
@@ -232,26 +311,38 @@ func buildV2MainRuntime(
 				maxBatchCreates = caps.Capabilities.MaxBatchCreateItems
 			}
 		}
-		stageDir := ""
+		v2StageDir := ""
+		v2WriteCacheDir := ""
 		if cacheBase != "" {
-			stageDir = cacheScopedDir(cacheBase, mountHash, "v2-stage")
+			v2StageDir = cacheScopedDir(cacheBase, mountHash, "v2-stage")
+			v2WriteCacheDir = cacheScopedDir(cacheBase, mountHash, "v2-writecache")
 		}
-		flushInterval := cfg.FlushDebounce
-		if flushInterval < 0 || cfg.Profile == "interactive" {
-			flushInterval = 0
+		flushDebounce := cfg.FlushDebounce
+		if cfg.Profile == "interactive" || wbPolicy != inofswb.PolicyWriteBack {
+			flushDebounce = 0
+		} else if flushDebounce < 0 {
+			flushDebounce = debounce.DefaultFlushDebounce
+		}
+		wbCacheSizeMB := resolveWriteCacheSizeMB(cfg.WriteCacheSizeMB)
+		if cfg.WriteCacheSizeMB < 0 {
+			wbCacheSizeMB = -1
 		}
 		wbFS, err = inofswb.New(cacheFS, inofswb.Config{
-			Policy:                wbPolicy,
-			SyncMode:              wbSyncMode,
-			Exclusive:             cfg.Exclusive,
-			UploadConcurrency:     cfg.UploadConcurrency,
-			MaxBatchCreates:       maxBatchCreates,
-			FlushInterval:         flushInterval,
-			CommitQueueMaxPending: cfg.CommitQueueMaxPending,
-			CacheDir:              stageDir,
-			Budget:                memoryBudget,
-			Perf:                  sharedCounters,
-			Logger:                logger.L(),
+			Policy:                  wbPolicy,
+			SyncMode:                wbSyncMode,
+			Exclusive:               cfg.Exclusive,
+			UploadConcurrency:       cfg.UploadConcurrency,
+			MaxBatchCreates:         maxBatchCreates,
+			FlushDebounce:           flushDebounce,
+			RemoteCommitWaitTimeout: cfg.RemoteCommitWaitTimeout,
+			CommitQueueMaxPending:   cfg.CommitQueueMaxPending,
+			CacheDir:                v2StageDir,
+			WriteCacheDir:           v2WriteCacheDir,
+			WriteCacheSizeMB:        wbCacheSizeMB,
+			WriteCacheFreeRatio:     cfg.WriteCacheFreeRatio,
+			Budget:                  memoryBudget,
+			Perf:                    sharedCounters,
+			Logger:                  logger.L(),
 		})
 		if err != nil {
 			return nil, fmt.Errorf("fuse: v2 writeback layer: %w", err)
@@ -270,11 +361,75 @@ func buildV2MainRuntime(
 		DefaultGID: &gid,
 	})
 
-	// Layer 5: Ultra-thin go-fuse RawFileSystem adapter wrapped by v2RuntimeFS.
+	// Layer 5: Inode-native git workspaces (omitted when disabled or on LayerFS).
+	var (
+		topFS inofs.Filesystem = posixFS
+		gitFS *inofsgit.GitFS
+	)
+	if cfg.EnableGitWorkspaces && binding.LayerID == "" {
+		gitFS, err = inofsgit.New(topFS, inofsgit.Config{
+			Client:             cl,
+			LocalRoot:          viewLocalRoot,
+			RemoteRoot:         remoteRoot,
+			SyncPolicy:         cfg.WritePolicy,
+			OnWorkspaceRefresh: sharedCounters.RecordGitWorkspaceRefresh,
+			Budget:             memoryBudget,
+			Events:             remoteFS,
+			DefaultUID:         &uid,
+			DefaultGID:         &gid,
+			Logger:             logger.L(),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("fuse: v2 git layer: %w", err)
+		}
+		topFS = gitFS
+	}
+
+	// Layer 6: Host-disk local overlay and transient SQLite -shm sidecar plane.
+	var localizeFS *inofsloc.LocalizeFS
+	if viewLocalRoot != "" {
+		locCfg := inofsloc.Config{
+			LocalRoot:                   viewLocalRoot,
+			LocalOnlyPatterns:           cfg.LocalOnlyPatterns,
+			LocalGitignoreAwarePatterns: cfg.LocalGitignoreAwarePatterns,
+			RemoteOnlyPatterns:          cfg.RemoteOnlyPatterns,
+			Profile:                     cfg.Profile,
+			ApplyBuiltinDefaults:        !cfg.DisableBuiltinOverlayDefaults,
+			QuotaBytes:                  cfg.LocalizeQuotaBytes,
+			FreeRatio:                   cfg.LocalizeFreeRatio,
+			DefaultUID:                  &uid,
+			DefaultGID:                  &gid,
+			Logger:                      logger.L(),
+		}
+		if gitFS != nil {
+			locCfg.DeclarativeLocal = gitFS.RoutesLocalCtx
+		}
+		if cacheBase != "" && !cfg.ReadOnly {
+			transientRoot := transientOverlayRoot(cacheBase, readCacheHash)
+			if mkErr := os.MkdirAll(transientRoot, 0o700); mkErr != nil {
+				fmt.Fprintf(os.Stderr, "drive9: transient local overlay init failed: %v (continuing without)\n", mkErr)
+			} else {
+				locCfg.TransientRoot = transientRoot
+			}
+		}
+		localizeFS, err = inofsloc.New(topFS, locCfg)
+		if err != nil {
+			return nil, fmt.Errorf("fuse: v2 localize layer: %w", err)
+		}
+		topFS = localizeFS
+	}
+
+	// Layer 7: Ultra-thin go-fuse RawFileSystem adapter wrapped by v2RuntimeFS.
+	var eventSource inofs.EventSource = remoteFS
+	if gitFS != nil {
+		eventSource = gitFS
+	}
 	v2 := &v2RuntimeFS{
 		remote:        remoteFS,
 		wb:            wbFS,
 		posix:         posixFS,
+		git:           gitFS,
+		localize:      localizeFS,
 		perf:          sharedCounters,
 		mountPt:       cfg.MountPoint,
 		rootTag:       remoteRoot,
@@ -282,7 +437,7 @@ func buildV2MainRuntime(
 		kernelLookups: make(map[uint64]int64),
 		kernelEntries: make(map[uint64]map[viewCacheEntry]struct{}),
 	}
-	v2.Adapter = adapter.New(posixFS, adapter.Config{
+	v2.Adapter = adapter.New(topFS, adapter.Config{
 		FSName:        "drive9",
 		ReadOnly:      cfg.ReadOnly,
 		Exclusive:     cfg.Exclusive,
@@ -291,7 +446,7 @@ func buildV2MainRuntime(
 		NegEntryTTL:   negEntryTTL,
 		DefaultUID:    &uid,
 		DefaultGID:    &gid,
-		Events:        remoteFS,
+		Events:        eventSource,
 		Perf:          sharedCounters,
 		Logger:        logger.L(),
 		OnEntryLookup: v2.onEntryLookup,
@@ -313,13 +468,15 @@ func buildV2MainRuntime(
 type v2RuntimeFS struct {
 	*adapter.Adapter
 
-	remote  *inofsremote.FS
-	wb      *inofswb.WritebackFS
-	posix   *inofsposix.PosixFS
-	perf    *perf.Counters
-	mountPt string
-	rootTag string
-	srvTag  string
+	remote   *inofsremote.FS
+	wb       *inofswb.WritebackFS
+	posix    *inofsposix.PosixFS
+	git      *inofsgit.GitFS
+	localize *inofsloc.LocalizeFS
+	perf     *perf.Counters
+	mountPt  string
+	rootTag  string
+	srvTag   string
 
 	drainMu           sync.Mutex
 	unmounted         atomic.Bool
@@ -456,6 +613,8 @@ func (v *v2RuntimeFS) SnapshotDrainPending(resp *mountcontrol.DrainResponse) {
 		resp.Pending.CommitQueueBytes = qs.PendingBytes
 		resp.Pending.CommitQueueInFlight = int(qs.InFlightOps)
 		resp.Pending.UploaderInFlight = int(qs.InFlightOps)
+		resp.Pending.UploaderCached = v.wb.StagedCount()
+		resp.Pending.UploaderCachedBytes = v.wb.SpilledBytes()
 	}
 }
 
@@ -467,8 +626,10 @@ func (v *v2RuntimeFS) QueueStats() *perf.QueueStats {
 	if v.wb != nil {
 		qs := v.wb.QueueStats()
 		stats.CommitPending = int(qs.PendingOps)
-		stats.CommitPendingBytes = qs.PendingBytes
+		stats.CommitPendingBytes = max(qs.PendingBytes, v.wb.SpilledBytes())
+		stats.UploaderQueued = v.wb.StagedCount()
 		stats.UploaderInFlight = int(qs.InFlightOps)
+		stats.DirtyInodes = int(qs.PendingOps)
 	}
 	return stats
 }
@@ -527,6 +688,22 @@ func (v *v2RuntimeFS) ViewSwitchPreflight() ReexecPreflightResult {
 		}
 		if n := v.posix.XattrCount(); n > 0 {
 			refuse("xattrs", "session-local extended attributes exist", n)
+		}
+	}
+	if v.localize != nil {
+		if reason, n := v.localize.ViewSwitchRefusal(); reason != "" || n > 0 {
+			if n <= 0 {
+				n = 1
+			}
+			refuse("extension_state", reason, n)
+		}
+	}
+	if v.git != nil {
+		if reason, n := v.git.ViewSwitchRefusal(); reason != "" || n > 0 {
+			if n <= 0 {
+				n = 1
+			}
+			refuse("extension_state", reason, n)
 		}
 	}
 	return ReexecPreflightResult{OK: len(refusals) == 0, Refusals: refusals}

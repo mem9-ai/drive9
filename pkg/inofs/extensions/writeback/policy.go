@@ -1,15 +1,16 @@
 // Package writeback provides an inode-keyed writeback buffer, configurable
 // durability policies (write-sync, close-sync, writeback strict/interactive),
-// local staging durability, and exclusive-mode async metadata batching.
+// spill-to-disk buffering, crash-recovery WAL staging, and exclusive-mode
+// async metadata batching.
 package writeback
 
 import (
+	"path/filepath"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
-	"github.com/mem9-ai/drive9/pkg/fusecomp/perf"
 )
 
 /* Durability Policies and Configuration */
@@ -38,29 +39,40 @@ const (
 )
 
 const (
-	defaultUploadConcurrency     = 8
-	defaultMaxBatchCreates       = 64
-	defaultMaxSegmentBytes       = 4 * 1024 * 1024
-	defaultFlushInterval         = 100 * time.Millisecond
-	defaultCommitQueueMaxPending = 1024
-	defaultMaxDirtyBytes         = 64 * 1024 * 1024
+	defaultUploadConcurrency       = 8
+	defaultMaxBatchCreates         = 64
+	defaultMaxSegmentBytes         = 4 * 1024 * 1024
+	defaultFlushInterval           = 100 * time.Millisecond
+	defaultCommitQueueMaxPending   = 1024
+	defaultMaxDirtyBytes           = 64 * 1024 * 1024
+	defaultWriteCacheSizeMB        = 1024
+	defaultWriteCacheFreeRatio     = 0.10
+	defaultSpillThresholdBytes     = 4 * 1024 * 1024
+	defaultRemoteCommitWaitTimeout = 5 * time.Second
 )
 
-// Config configures WritebackFS durability, concurrency, batching, and memory bounds.
+// Config configures WritebackFS durability, concurrency, batching, spill-to-disk,
+// debounce, and memory bounds.
 type Config struct {
-	Policy                Policy
-	SyncMode              SyncMode
-	Exclusive             bool
-	UploadConcurrency     int
-	MaxBatchCreates       int
-	MaxSegmentBytes       int
-	FlushInterval         time.Duration
-	CommitQueueMaxPending int
-	MaxDirtyBytes         int64
-	CacheDir              string
-	Budget                *membudget.Budget
-	Perf                  *perf.Counters
-	Logger                *zap.Logger
+	Policy                  Policy
+	SyncMode                SyncMode
+	Exclusive               bool
+	UploadConcurrency       int
+	MaxBatchCreates         int
+	MaxSegmentBytes         int
+	FlushInterval           time.Duration
+	FlushDebounce           time.Duration
+	RemoteCommitWaitTimeout time.Duration
+	CommitQueueMaxPending   int
+	MaxDirtyBytes           int64
+	CacheDir                string
+	WriteCacheDir           string
+	WriteCacheSizeMB        int64
+	WriteCacheFreeRatio     float64
+	SpillThresholdBytes     int64
+	Budget                  *membudget.Budget
+	Perf                    any
+	Logger                  *zap.Logger
 }
 
 func (c Config) withDefaults() Config {
@@ -83,11 +95,32 @@ func (c Config) withDefaults() Config {
 	if out.FlushInterval <= 0 {
 		out.FlushInterval = defaultFlushInterval
 	}
+	if out.FlushDebounce < 0 {
+		out.FlushDebounce = 0
+	}
+	if out.RemoteCommitWaitTimeout == 0 {
+		out.RemoteCommitWaitTimeout = defaultRemoteCommitWaitTimeout
+	}
 	if out.CommitQueueMaxPending <= 0 {
 		out.CommitQueueMaxPending = defaultCommitQueueMaxPending
 	}
 	if out.MaxDirtyBytes <= 0 {
 		out.MaxDirtyBytes = defaultMaxDirtyBytes
+	}
+	if out.WriteCacheDir == "" && out.CacheDir != "" {
+		out.WriteCacheDir = filepath.Join(out.CacheDir, "writecache")
+	}
+	if out.WriteCacheSizeMB == 0 {
+		out.WriteCacheSizeMB = defaultWriteCacheSizeMB
+	}
+	if out.WriteCacheFreeRatio == 0 {
+		out.WriteCacheFreeRatio = defaultWriteCacheFreeRatio
+	}
+	if out.SpillThresholdBytes == 0 {
+		out.SpillThresholdBytes = defaultSpillThresholdBytes
+		if maxBytes := out.writeCacheMaxBytes(); maxBytes > 0 && maxBytes/4 < out.SpillThresholdBytes {
+			out.SpillThresholdBytes = max(int64(4096), maxBytes/4)
+		}
 	}
 	if out.Logger == nil {
 		out.Logger = zap.NewNop()
@@ -101,4 +134,32 @@ func (c Config) deferCreates() bool {
 
 func (c Config) asyncWorkers() bool {
 	return c.Policy == PolicyWriteBack || c.deferCreates()
+}
+
+func (c Config) stageDir() string {
+	if c.CacheDir == "" {
+		return ""
+	}
+	return filepath.Join(c.CacheDir, "staging")
+}
+
+func (c Config) writeCacheMaxBytes() int64 {
+	if c.WriteCacheSizeMB < 0 {
+		return 0
+	}
+	return c.WriteCacheSizeMB * 1024 * 1024
+}
+
+func (c Config) effectiveFreeRatio() float64 {
+	if c.WriteCacheFreeRatio < 0 {
+		return 0
+	}
+	return c.WriteCacheFreeRatio
+}
+
+func (c Config) commitWaitTimeout() time.Duration {
+	if c.RemoteCommitWaitTimeout < 0 {
+		return 0
+	}
+	return c.RemoteCommitWaitTimeout
 }

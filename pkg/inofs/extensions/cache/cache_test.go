@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -250,12 +252,13 @@ func TestCacheMemoryBudgetDiskL2AndPrefetch(t *testing.T) {
 	_ = bf.Release(ctx)
 
 	cfs := New(backend, Config{
-		BlockSize:         4096,
-		MaxDataBytes:      64 * 1024,
-		DiskCacheDir:      diskDir,
-		DiskCacheMaxBytes: 1024 * 1024,
-		Budget:            budget,
-		ReadaheadBlocks:   2,
+		BlockSize:          4096,
+		MaxDataBytes:       64 * 1024,
+		DiskCacheDir:       diskDir,
+		DiskCacheMaxBytes:  1024 * 1024,
+		DiskCacheFreeRatio: -1,
+		Budget:             budget,
+		ReadaheadBlocks:    2,
 	})
 	t.Cleanup(func() { _ = cfs.Stop(ctx) })
 
@@ -314,5 +317,571 @@ func TestCacheMemoryBudgetDiskL2AndPrefetch(t *testing.T) {
 	}
 	if got := budget.UsedBy(membudget.ClassReadCache); got != 0 {
 		t.Fatalf("leaked read cache budget after Stop: %d", got)
+	}
+}
+
+func recordMaxAtomic(maxVal *atomic.Int64, cur int64) {
+	for {
+		prev := maxVal.Load()
+		if cur <= prev {
+			return
+		}
+		if maxVal.CompareAndSwap(prev, cur) {
+			return
+		}
+	}
+}
+
+func makePatternPayload(n int) []byte {
+	out := make([]byte, n)
+	for i := range out {
+		out[i] = byte((i*31 + i/4096*7 + 13) & 0xff)
+	}
+	return out
+}
+
+func listDiskBlockFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", dir, err)
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".blk") {
+			names = append(names, e.Name())
+		}
+	}
+	return names
+}
+
+func TestCacheParallelMultiBlockFetch(t *testing.T) {
+	ctx := context.Background()
+	backend := newCountingFS()
+	payload := makePatternPayload(20 * 1024) // 5 x 4 KiB blocks
+	attr, f, err := backend.mem.Create(ctx, inofs.RootIno, "multi.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := f.WriteAt(ctx, 0, payload); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_ = f.Release(ctx)
+
+	var inFlight atomic.Int64
+	var maxConcurrent atomic.Int64
+	backend.onReadAt = func(_ context.Context, _ uint64, _ int64) {
+		cur := inFlight.Add(1)
+		recordMaxAtomic(&maxConcurrent, cur)
+		time.Sleep(25 * time.Millisecond)
+		inFlight.Add(-1)
+	}
+
+	cfs := New(backend, Config{
+		BlockSize:               4096,
+		MaxDataBytes:            64 * 1024,
+		ParallelReadConcurrency: 4,
+		ReadaheadBlocks:         -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	// Single aligned ReadAt spanning 4 blocks must fetch concurrently and assemble exact bytes.
+	dst := make([]byte, 4*4096)
+	n, err := cfs.ReadAt(ctx, attr.Ino, 0, dst)
+	if err != nil || n != len(dst) {
+		t.Fatalf("parallel ReadAt: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(dst, payload[:len(dst)]) {
+		t.Fatalf("parallel ReadAt byte mismatch")
+	}
+	if got := maxConcurrent.Load(); got < 2 || got > 4 {
+		t.Fatalf("maxConcurrent = %d, want in [2, 4]", got)
+	}
+	if got := backend.readAts.Load(); got != 4 {
+		t.Fatalf("backend readAts = %d, want 4", got)
+	}
+
+	// Unaligned ReadAt spanning blocks 1..4: blocks 1..3 hit L1, block 4 misses and assembles cleanly.
+	unalignedOff := int64(4096 + 1234)
+	unalignedLen := 3*4096 + 500
+	unaligned := make([]byte, unalignedLen)
+	n, err = cfs.ReadAt(ctx, attr.Ino, unalignedOff, unaligned)
+	if err != nil || n != unalignedLen {
+		t.Fatalf("unaligned ReadAt: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(unaligned, payload[unalignedOff:unalignedOff+int64(unalignedLen)]) {
+		t.Fatalf("unaligned ReadAt byte mismatch across block boundaries")
+	}
+	if got := backend.readAts.Load(); got != 5 {
+		t.Fatalf("backend readAts after mixed hit/miss = %d, want 5", got)
+	}
+
+	// Sequential mode (ParallelReadConcurrency < 0) fetches strictly one block at a time.
+	seqBackend := newCountingFS()
+	seqAttr, sf, err := seqBackend.mem.Create(ctx, inofs.RootIno, "seq.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create seq: %v", err)
+	}
+	_, _ = sf.WriteAt(ctx, 0, payload[:4*4096])
+	_ = sf.Release(ctx)
+
+	var seqInFlight atomic.Int64
+	var seqMax atomic.Int64
+	seqBackend.onReadAt = func(_ context.Context, _ uint64, _ int64) {
+		cur := seqInFlight.Add(1)
+		recordMaxAtomic(&seqMax, cur)
+		time.Sleep(10 * time.Millisecond)
+		seqInFlight.Add(-1)
+	}
+	seqFS := New(seqBackend, Config{
+		BlockSize:               4096,
+		MaxDataBytes:            64 * 1024,
+		ParallelReadConcurrency: -1,
+		ReadaheadBlocks:         -1,
+	})
+	t.Cleanup(func() { _ = seqFS.Stop(ctx) })
+
+	seqDst := make([]byte, 4*4096)
+	n, err = seqFS.ReadAt(ctx, seqAttr.Ino, 0, seqDst)
+	if err != nil || n != len(seqDst) || !bytes.Equal(seqDst, payload[:len(seqDst)]) {
+		t.Fatalf("sequential ReadAt: n=%d err=%v", n, err)
+	}
+	if got := seqMax.Load(); got != 1 {
+		t.Fatalf("sequential maxConcurrent = %d, want 1", got)
+	}
+}
+
+func TestCacheParallelSingleflightDedupAndFence(t *testing.T) {
+	ctx := context.Background()
+	backend := newCountingFS()
+	payload := makePatternPayload(4 * 4096)
+	attr, f, err := backend.mem.Create(ctx, inofs.RootIno, "dedup.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_, _ = f.WriteAt(ctx, 0, payload)
+	_ = f.Release(ctx)
+
+	var inFlight atomic.Int64
+	var maxConcurrent atomic.Int64
+	backend.onReadAt = func(_ context.Context, _ uint64, _ int64) {
+		cur := inFlight.Add(1)
+		recordMaxAtomic(&maxConcurrent, cur)
+		time.Sleep(25 * time.Millisecond)
+		inFlight.Add(-1)
+	}
+
+	cfs := New(backend, Config{
+		BlockSize:               4096,
+		MaxDataBytes:            64 * 1024,
+		ParallelReadConcurrency: 4,
+		ReadaheadBlocks:         -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	const readers = 6
+	start := make(chan struct{})
+	errCh := make(chan error, readers)
+	var wg sync.WaitGroup
+	wg.Add(readers)
+	for range readers {
+		go func() {
+			defer wg.Done()
+			<-start
+			buf := make([]byte, len(payload))
+			n, rerr := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+			if rerr != nil {
+				errCh <- rerr
+				return
+			}
+			if n != len(payload) || !bytes.Equal(buf, payload) {
+				errCh <- errors.New("payload mismatch under concurrent parallel reads")
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for rerr := range errCh {
+		t.Fatalf("concurrent parallel ReadAt error: %v", rerr)
+	}
+
+	if got := backend.readAts.Load(); got != 4 {
+		t.Fatalf("expected singleflight dedup to issue 4 backend reads across %d readers, got %d", readers, got)
+	}
+	if got := maxConcurrent.Load(); got < 2 || got > 4 {
+		t.Fatalf("maxConcurrent = %d, want in [2, 4]", got)
+	}
+
+	// Verify generation fencing still rejects stale blocks fetched in parallel.
+	fenceBackend := newCountingFS()
+	v1 := bytes.Repeat([]byte("A"), 2*4096)
+	v2 := bytes.Repeat([]byte("B"), 2*4096)
+	fAttr, ff, err := fenceBackend.mem.Create(ctx, inofs.RootIno, "fence.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create fence: %v", err)
+	}
+	_, _ = ff.WriteAt(ctx, 0, v1)
+	_ = ff.Release(ctx)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	fenceBackend.onReadAt = func(_ context.Context, _ uint64, _ int64) {
+		once.Do(func() { close(entered) })
+		<-release
+	}
+	fenceFS := New(fenceBackend, Config{
+		BlockSize:               4096,
+		MaxDataBytes:            64 * 1024,
+		ParallelReadConcurrency: 4,
+		ReadaheadBlocks:         -1,
+	})
+	t.Cleanup(func() { _ = fenceFS.Stop(ctx) })
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, len(v1))
+		_, _ = fenceFS.ReadAt(ctx, fAttr.Ino, 0, buf)
+	}()
+
+	<-entered
+	if _, err := fenceBackend.mem.WriteAt(ctx, fAttr.Ino, 0, v2); err != nil {
+		t.Fatalf("write v2: %v", err)
+	}
+	fenceBackend.mem.EventHub().Publish(inofs.CacheEvent{Kind: inofs.EventResetAll})
+	close(release)
+	<-done
+
+	gotBuf := make([]byte, len(v2))
+	n, err := fenceFS.ReadAt(ctx, fAttr.Ino, 0, gotBuf)
+	if err != nil || n != len(v2) || !bytes.Equal(gotBuf, v2) {
+		t.Fatalf("post-reset parallel read returned stale bytes: n=%d err=%v", n, err)
+	}
+}
+
+func TestCacheDiskFreeRatioGuard(t *testing.T) {
+	ctx := context.Background()
+	backend := newCountingFS()
+	payload := makePatternPayload(4 * 4096)
+	attr, f, err := backend.mem.Create(ctx, inofs.RootIno, "disk.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_, _ = f.WriteAt(ctx, 0, payload)
+	_ = f.Release(ctx)
+
+	// Sanity check real platform statfs/GetDiskFreeSpaceEx implementation.
+	if ratio, ok := hostDiskFreeRatio(t.TempDir()); !ok || ratio < 0 || ratio > 1 {
+		t.Fatalf("hostDiskFreeRatio(TempDir) = (%f, %v), want ok=true and ratio in [0, 1]", ratio, ok)
+	}
+
+	var ratioBits atomic.Uint64
+	ratioBits.Store(math.Float64bits(0.50))
+	origFn := diskFreeRatioFn
+	diskFreeRatioFn = func(string) (float64, bool) {
+		return math.Float64frombits(ratioBits.Load()), true
+	}
+	t.Cleanup(func() { diskFreeRatioFn = origFn })
+
+	diskDir := t.TempDir()
+	cfs := New(backend, Config{
+		BlockSize:               4096,
+		MaxDataBytes:            64 * 1024,
+		DiskCacheDir:            diskDir,
+		DiskCacheMaxBytes:       1024 * 1024,
+		ParallelReadConcurrency: 1,
+		ReadaheadBlocks:         -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	// Populate known revision so L2 disk cache admits blocks.
+	if _, err := cfs.GetAttr(ctx, attr.Ino); err != nil {
+		t.Fatalf("getattr: %v", err)
+	}
+
+	// Read blocks 0 and 1 while host free ratio is healthy (0.50 >= default 0.10).
+	buf := make([]byte, 4096)
+	for blk := range 2 {
+		n, err := cfs.ReadAt(ctx, attr.Ino, int64(blk*4096), buf)
+		if err != nil || n != 4096 || !bytes.Equal(buf, payload[blk*4096:(blk+1)*4096]) {
+			t.Fatalf("healthy read block %d: n=%d err=%v", blk, n, err)
+		}
+	}
+	if files := listDiskBlockFiles(t, diskDir); len(files) != 2 {
+		t.Fatalf("expected 2 L2 disk block files before pressure, got %d (%v)", len(files), files)
+	}
+
+	// Drop host free ratio to 0.05 (below default 0.10): L2 must proactively evict
+	// existing files and skip writing block 2, while ReadAt still returns exact bytes!
+	ratioBits.Store(math.Float64bits(0.05))
+	n, err := cfs.ReadAt(ctx, attr.Ino, 2*4096, buf)
+	if err != nil || n != 4096 || !bytes.Equal(buf, payload[2*4096:3*4096]) {
+		t.Fatalf("low-disk ReadAt failed: n=%d err=%v", n, err)
+	}
+	if files := listDiskBlockFiles(t, diskDir); len(files) != 0 {
+		t.Fatalf("expected L2 disk cache to evict existing files and skip new write under low free ratio, got %d (%v)", len(files), files)
+	}
+
+	// Recover host free ratio to 0.50: L2 resumes writing new blocks cleanly.
+	ratioBits.Store(math.Float64bits(0.50))
+	n, err = cfs.ReadAt(ctx, attr.Ino, 3*4096, buf)
+	if err != nil || n != 4096 || !bytes.Equal(buf, payload[3*4096:4*4096]) {
+		t.Fatalf("recovered ReadAt failed: n=%d err=%v", n, err)
+	}
+	if files := listDiskBlockFiles(t, diskDir); len(files) != 1 {
+		t.Fatalf("expected L2 disk cache to resume caching after recovery, got %d (%v)", len(files), files)
+	}
+
+	// Partial recovery: evicting only the oldest block brings free ratio back above threshold.
+	partialDir := t.TempDir()
+	var partialEvicts atomic.Int32
+	diskFreeRatioFn = func(string) (float64, bool) {
+		r := math.Float64frombits(ratioBits.Load())
+		if r < 0.10 {
+			if partialEvicts.Add(1) >= 2 {
+				return 0.15, true
+			}
+			return 0.05, true
+		}
+		return r, true
+	}
+	partialFS := New(backend, Config{
+		BlockSize:               4096,
+		MaxDataBytes:            64 * 1024,
+		DiskCacheDir:            partialDir,
+		DiskCacheMaxBytes:       1024 * 1024,
+		ParallelReadConcurrency: 1,
+		ReadaheadBlocks:         -1,
+	})
+	t.Cleanup(func() { _ = partialFS.Stop(ctx) })
+	curAttr, err := partialFS.GetAttr(ctx, attr.Ino)
+	if err != nil {
+		t.Fatalf("partial getattr: %v", err)
+	}
+	for blk := range 2 {
+		if _, err := partialFS.ReadAt(ctx, attr.Ino, int64(blk*4096), buf); err != nil {
+			t.Fatalf("partial warm block %d: %v", blk, err)
+		}
+	}
+	ratioBits.Store(math.Float64bits(0.05))
+	if _, err := partialFS.ReadAt(ctx, attr.Ino, 2*4096, buf); err != nil {
+		t.Fatalf("partial low-disk read: %v", err)
+	}
+	remFiles := listDiskBlockFiles(t, partialDir)
+	if len(remFiles) != 1 || remFiles[0] != diskFileName(curAttr.Ino, curAttr.Revision, 1) {
+		t.Fatalf("expected oldest block 0 evicted and newer block 1 preserved, got %v", remFiles)
+	}
+
+	// Disabled guard (DiskCacheFreeRatio < 0) ignores low host free space.
+	disabledDir := t.TempDir()
+	diskFreeRatioFn = func(string) (float64, bool) { return 0.01, true }
+	disabledFS := New(backend, Config{
+		BlockSize:               4096,
+		MaxDataBytes:            64 * 1024,
+		DiskCacheDir:            disabledDir,
+		DiskCacheMaxBytes:       1024 * 1024,
+		DiskCacheFreeRatio:      -1,
+		ParallelReadConcurrency: 1,
+		ReadaheadBlocks:         -1,
+	})
+	t.Cleanup(func() { _ = disabledFS.Stop(ctx) })
+	if _, err := disabledFS.GetAttr(ctx, attr.Ino); err != nil {
+		t.Fatalf("disabled getattr: %v", err)
+	}
+	if _, err := disabledFS.ReadAt(ctx, attr.Ino, 0, buf); err != nil {
+		t.Fatalf("disabled read: %v", err)
+	}
+	if files := listDiskBlockFiles(t, disabledDir); len(files) != 1 {
+		t.Fatalf("expected DiskCacheFreeRatio < 0 to disable guard and write block, got %v", files)
+	}
+}
+
+func TestCacheDataTTLNoExpiryAndPositiveTTL(t *testing.T) {
+	ctx := context.Background()
+	backend := newCountingFS()
+	attr, f, err := backend.mem.Create(ctx, inofs.RootIno, "ttl.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_, _ = f.WriteAt(ctx, 0, []byte("initial"))
+	_ = f.Release(ctx)
+
+	// Negative DataTTL must remain negative even in Exclusive mode and never expire by time.
+	noExp := New(backend, Config{
+		BlockSize:       4096,
+		DataTTL:         -time.Nanosecond,
+		Exclusive:       true,
+		ReadaheadBlocks: -1,
+	})
+	t.Cleanup(func() { _ = noExp.Stop(ctx) })
+	if noExp.cfg.DataTTL >= 0 {
+		t.Fatalf("DataTTL < 0 overwritten by defaults: got %v", noExp.cfg.DataTTL)
+	}
+
+	buf := make([]byte, 32)
+	n, err := noExp.ReadAt(ctx, attr.Ino, 0, buf)
+	if err != nil || string(buf[:n]) != "initial" {
+		t.Fatalf("no-expiry read: %q %v", buf[:n], err)
+	}
+	if got, hit, stale := noExp.data.get(attr.Ino, 0, attr.Revision, time.Now().Add(24*time.Hour)); !hit || stale || string(got) != "initial" {
+		t.Fatalf("expected non-expiring block to hit 24h in future: hit=%v stale=%v data=%q", hit, stale, got)
+	}
+
+	// Revision / event invalidation still clears non-expiring data blocks.
+	_, _ = backend.mem.WriteAt(ctx, attr.Ino, 0, []byte("updated"))
+	noExp.onEvent(inofs.CacheEvent{Kind: inofs.EventDataChanged, Ino: attr.Ino})
+	n, err = noExp.ReadAt(ctx, attr.Ino, 0, buf)
+	if err != nil || string(buf[:n]) != "updated" {
+		t.Fatalf("post-event read on DataTTL < 0: %q %v", buf[:n], err)
+	}
+
+	// Positive DataTTL expires cached blocks once the TTL elapses.
+	ttlBackend := newCountingFS()
+	ttlAttr, tf, err := ttlBackend.mem.Create(ctx, inofs.RootIno, "short.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create short: %v", err)
+	}
+	_, _ = tf.WriteAt(ctx, 0, []byte("short-lived"))
+	_ = tf.Release(ctx)
+
+	shortTTL := New(ttlBackend, Config{
+		BlockSize:       4096,
+		DataTTL:         25 * time.Millisecond,
+		ReadaheadBlocks: -1,
+	})
+	t.Cleanup(func() { _ = shortTTL.Stop(ctx) })
+
+	if _, err := shortTTL.ReadAt(ctx, ttlAttr.Ino, 0, buf); err != nil {
+		t.Fatalf("short ttl read 1: %v", err)
+	}
+	if _, err := shortTTL.ReadAt(ctx, ttlAttr.Ino, 0, buf); err != nil {
+		t.Fatalf("short ttl read 2: %v", err)
+	}
+	if ttlBackend.readAts.Load() != 1 {
+		t.Fatalf("expected L1 hit before DataTTL expiry, got %d backend reads", ttlBackend.readAts.Load())
+	}
+	time.Sleep(45 * time.Millisecond)
+	if _, err := shortTTL.ReadAt(ctx, ttlAttr.Ino, 0, buf); err != nil {
+		t.Fatalf("short ttl read 3: %v", err)
+	}
+	if ttlBackend.readAts.Load() != 2 {
+		t.Fatalf("expected L1 miss after DataTTL expiry, got %d backend reads", ttlBackend.readAts.Load())
+	}
+}
+
+func TestCacheMaxFileSizeAndScanResistance(t *testing.T) {
+	ctx := context.Background()
+
+	// Case 1: MaxFileSize > 0 skips L1 admission for larger files while still
+	// serving them via parallel multi-block fetch without evicting hot small files.
+	backend := newCountingFS()
+	smallPayload := bytes.Repeat([]byte("S"), 4096)
+	largePayload := makePatternPayload(4 * 4096)
+	smallAttr, sf, err := backend.mem.Create(ctx, inofs.RootIno, "small.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create small: %v", err)
+	}
+	_, _ = sf.WriteAt(ctx, 0, smallPayload)
+	_ = sf.Release(ctx)
+
+	largeAttr, lf, err := backend.mem.Create(ctx, inofs.RootIno, "large.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create large: %v", err)
+	}
+	_, _ = lf.WriteAt(ctx, 0, largePayload)
+	_ = lf.Release(ctx)
+
+	var inFlight atomic.Int64
+	var maxConcurrent atomic.Int64
+	backend.onReadAt = func(_ context.Context, ino uint64, _ int64) {
+		if ino == largeAttr.Ino {
+			cur := inFlight.Add(1)
+			recordMaxAtomic(&maxConcurrent, cur)
+			time.Sleep(20 * time.Millisecond)
+			inFlight.Add(-1)
+		}
+	}
+
+	cfs := New(backend, Config{
+		BlockSize:               4096,
+		MaxDataBytes:            16 * 1024,
+		MaxFileSize:             8 * 1024,
+		ParallelReadConcurrency: 4,
+		ReadaheadBlocks:         -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	if _, err := cfs.GetAttr(ctx, smallAttr.Ino); err != nil {
+		t.Fatalf("getattr small: %v", err)
+	}
+	if _, err := cfs.GetAttr(ctx, largeAttr.Ino); err != nil {
+		t.Fatalf("getattr large: %v", err)
+	}
+
+	smallBuf := make([]byte, 4096)
+	if n, err := cfs.ReadAt(ctx, smallAttr.Ino, 0, smallBuf); err != nil || n != 4096 || !bytes.Equal(smallBuf, smallPayload) {
+		t.Fatalf("read small: n=%d err=%v", n, err)
+	}
+	largeBuf := make([]byte, len(largePayload))
+	if n, err := cfs.ReadAt(ctx, largeAttr.Ino, 0, largeBuf); err != nil || n != len(largePayload) || !bytes.Equal(largeBuf, largePayload) {
+		t.Fatalf("read large: n=%d err=%v", n, err)
+	}
+	if got := maxConcurrent.Load(); got < 2 {
+		t.Fatalf("expected large file > MaxFileSize to still fetch in parallel, maxConcurrent=%d", got)
+	}
+	if cfs.data.hasBlock(largeAttr.Ino, 0) {
+		t.Fatalf("expected file > MaxFileSize to skip L1 admission")
+	}
+	if !cfs.data.hasBlock(smallAttr.Ino, 0) {
+		t.Fatalf("expected hot small file to stay cached in L1")
+	}
+
+	// Case 2: MaxFileSize == 0 (default) caches all file sizes while preventing a
+	// sequential scan of one large file from thrashing hot small files out of L1.
+	scanBackend := newCountingFS()
+	hotInos := make([]uint64, 3)
+	for i := range hotInos {
+		a, hf, herr := scanBackend.mem.Create(ctx, inofs.RootIno, "hot-"+string(rune('a'+i)), 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if herr != nil {
+			t.Fatalf("create hot %d: %v", i, herr)
+		}
+		_, _ = hf.WriteAt(ctx, 0, bytes.Repeat([]byte{byte('a' + i)}, 4096))
+		_ = hf.Release(ctx)
+		hotInos[i] = a.Ino
+	}
+	scanAttr, scf, err := scanBackend.mem.Create(ctx, inofs.RootIno, "scan.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create scan: %v", err)
+	}
+	scanPayload := makePatternPayload(8 * 4096)
+	_, _ = scf.WriteAt(ctx, 0, scanPayload)
+	_ = scf.Release(ctx)
+
+	scanFS := New(scanBackend, Config{
+		BlockSize:               4096,
+		MaxDataBytes:            16 * 1024, // 4 blocks total; per-inode cap = 4 KiB
+		ParallelReadConcurrency: 1,
+		ReadaheadBlocks:         -1,
+	})
+	t.Cleanup(func() { _ = scanFS.Stop(ctx) })
+
+	blkBuf := make([]byte, 4096)
+	for _, ino := range hotInos {
+		if _, err := scanFS.ReadAt(ctx, ino, 0, blkBuf); err != nil {
+			t.Fatalf("warm hot %d: %v", ino, err)
+		}
+	}
+	for blk := range 8 {
+		n, err := scanFS.ReadAt(ctx, scanAttr.Ino, int64(blk*4096), blkBuf)
+		if err != nil || n != 4096 || !bytes.Equal(blkBuf, scanPayload[blk*4096:(blk+1)*4096]) {
+			t.Fatalf("scan block %d: n=%d err=%v", blk, n, err)
+		}
+	}
+	for _, ino := range hotInos {
+		if !scanFS.data.hasBlock(ino, 0) {
+			t.Fatalf("hot small file %d was thrashed out of L1 by large sequential scan", ino)
+		}
 	}
 }

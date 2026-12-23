@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +23,7 @@ import (
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
 
@@ -48,9 +51,11 @@ type v2MockMetaServer struct {
 	nodes   map[string]*v2TestNode
 	objects map[string][]byte
 
-	capProbes atomic.Int32
-	sseMu     sync.Mutex
-	sseChans  map[chan string]struct{}
+	capProbes       atomic.Int32
+	remoteMutations atomic.Int64
+	rejectCommitKey atomic.Value
+	sseMu           sync.Mutex
+	sseChans        map[chan string]struct{}
 }
 
 func newV2MockMetaServer(t *testing.T) *v2MockMetaServer {
@@ -114,6 +119,39 @@ func (m *v2MockMetaServer) mutateFileExternally(nodeID string, newData []byte) {
 		n.mtimeMs = time.Now().UnixMilli()
 		n.ctimeMs = n.mtimeMs
 	}
+}
+
+func (m *v2MockMetaServer) rootFileData(name string) ([]byte, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	root := m.nodes["root"]
+	if root == nil {
+		return nil, false
+	}
+	cid, ok := root.children[name]
+	if !ok {
+		return nil, false
+	}
+	n, ok := m.nodes[cid]
+	if !ok {
+		return nil, false
+	}
+	return append([]byte(nil), n.data...), true
+}
+
+func (m *v2MockMetaServer) setRejectCommitAPIKey(key string) {
+	m.rejectCommitKey.Store(key)
+}
+
+func (m *v2MockMetaServer) isCommitRejected(r *http.Request) bool {
+	v, _ := m.rejectCommitKey.Load().(string)
+	if v == "" {
+		return false
+	}
+	if r.Header.Get("X-API-Key") == v {
+		return true
+	}
+	return r.Header.Get("Authorization") == "Bearer "+v
 }
 
 func (m *v2MockMetaServer) attrLocked(n *v2TestNode) client.V2MetaAttr {
@@ -208,6 +246,11 @@ func (m *v2MockMetaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if r.URL.Path == "/v1/git-workspaces" || r.URL.Path == "/v1/git/workspaces" {
+		writeV2TestJSON(w, http.StatusOK, map[string]any{"workspaces": []any{}})
+		return
+	}
+
 	switch r.URL.Path {
 	case "/v2/meta/capabilities":
 		m.capProbes.Add(1)
@@ -262,6 +305,7 @@ func (m *v2MockMetaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeV2TestJSON(w, http.StatusOK, client.V2MetaGetAttrResponse{Attr: m.attrLocked(n)})
 	case "/v2/meta/setattr":
+		m.remoteMutations.Add(1)
 		var req client.V2MetaSetAttrRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		m.mu.Lock()
@@ -312,6 +356,7 @@ func (m *v2MockMetaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeV2TestJSON(w, http.StatusOK, client.V2MetaReadDirResponse{Entries: entries})
 	case "/v2/meta/create":
+		m.remoteMutations.Add(1)
 		var req client.V2MetaCreateRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		m.mu.Lock()
@@ -337,6 +382,7 @@ func (m *v2MockMetaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		p.children[req.Name] = id
 		writeV2TestJSON(w, http.StatusOK, client.V2MetaCreateResponse{Attr: m.attrLocked(n)})
 	case "/v2/meta/mkdir":
+		m.remoteMutations.Add(1)
 		var req client.V2MetaMkdirRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		m.mu.Lock()
@@ -359,6 +405,7 @@ func (m *v2MockMetaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		p.nlink++
 		writeV2TestJSON(w, http.StatusOK, client.V2MetaAttrResponse{Attr: m.attrLocked(n)})
 	case "/v2/meta/link":
+		m.remoteMutations.Add(1)
 		var req client.V2MetaLinkRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		m.mu.Lock()
@@ -369,6 +416,7 @@ func (m *v2MockMetaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		src.nlink++
 		writeV2TestJSON(w, http.StatusOK, client.V2MetaAttrResponse{Attr: m.attrLocked(src)})
 	case "/v2/meta/unlink":
+		m.remoteMutations.Add(1)
 		var req client.V2MetaUnlinkRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		m.mu.Lock()
@@ -389,6 +437,7 @@ func (m *v2MockMetaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeV2TestJSON(w, http.StatusOK, client.V2MetaOKResponse{OK: true})
 	case "/v2/meta/rename-file":
+		m.remoteMutations.Add(1)
 		var req client.V2MetaRenameFileRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		m.mu.Lock()
@@ -424,6 +473,7 @@ func (m *v2MockMetaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			Extents:          []client.V2MetaReadExtent{},
 		})
 	case "/v2/meta/batch-create":
+		m.remoteMutations.Add(1)
 		var req client.V2MetaBatchCreateRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		m.mu.Lock()
@@ -473,6 +523,7 @@ func (m *v2MockMetaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeV2TestJSON(w, http.StatusOK, client.V2MetaBatchReadResponse{Items: items})
 	case "/v2/meta/alloc-write":
+		m.remoteMutations.Add(1)
 		var req client.V2MetaAllocWriteRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		out := make([]client.V2MetaWriteBlock, len(req.Blocks))
@@ -488,6 +539,11 @@ func (m *v2MockMetaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			URLExpiresAtMs: time.Now().Add(time.Minute).UnixMilli(), Blocks: out,
 		})
 	case "/v2/meta/commit-write":
+		m.remoteMutations.Add(1)
+		if m.isCommitRejected(r) {
+			writeV2TestErr(w, http.StatusInternalServerError, "internal_error", 5, "simulated crash outage")
+			return
+		}
 		var req client.V2MetaCommitWriteRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		m.mu.Lock()
@@ -533,7 +589,7 @@ func (m *v2MockMetaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 /* Routing Matrix Tests */
 
-func TestV2MainRuntimeSelectionMatrix(t *testing.T) {
+func TestShouldUseV2MainRuntime(t *testing.T) {
 	ctx := context.Background()
 	v2Srv := newV2MockMetaServer(t)
 	v2Client := client.New(v2Srv.srv.URL, "test-key")
@@ -559,20 +615,116 @@ func TestV2MainRuntimeSelectionMatrix(t *testing.T) {
 	emptyTools := toolMounts{}
 	toolsPtr.Store(&emptyTools)
 
+	const testMountHash = "testhash01234567"
+
+	// Fresh cache dir: no legacy directories exist before or after probe.
+	freshCacheDir := t.TempDir()
+
+	// Clean/empty legacy staging dir (simulating clean umount before upgrade).
+	cleanLegacyCacheDir := t.TempDir()
+	cleanSt, err := staging.NewStaging(filepath.Join(cleanLegacyCacheDir, testMountHash))
+	if err != nil {
+		t.Fatalf("seed clean legacy staging: %v", err)
+	}
+	if err := cleanSt.Shadow.WriteFull("/done.txt", []byte("committed"), 0); err != nil {
+		t.Fatalf("seed clean shadow: %v", err)
+	}
+	if _, err := cleanSt.Pending.Put("/done.txt", 9, staging.PendingNew); err != nil {
+		t.Fatalf("seed clean pending: %v", err)
+	}
+	if err := cleanSt.Journal.Append(staging.JournalEntry{Op: staging.JournalCommit, Path: "/done.txt"}); err != nil {
+		t.Fatalf("seed clean journal commit: %v", err)
+	}
+	cleanSt.Pending.Remove("/done.txt")
+	cleanSt.Shadow.Remove("/done.txt")
+	cleanSt.Close()
+
+	// Crashed legacy staging dir with a pending uncommitted entry.
+	crashedLegacyCacheDir := t.TempDir()
+	crashedSt, err := staging.NewStaging(filepath.Join(crashedLegacyCacheDir, testMountHash))
+	if err != nil {
+		t.Fatalf("seed crashed legacy staging: %v", err)
+	}
+	if err := crashedSt.Shadow.WriteFull("/uncommitted.txt", []byte("must-not-lose"), 0); err != nil {
+		t.Fatalf("seed crashed shadow: %v", err)
+	}
+	if _, err := crashedSt.Pending.Put("/uncommitted.txt", 13, staging.PendingNew); err != nil {
+		t.Fatalf("seed crashed pending: %v", err)
+	}
+	crashedSt.Close()
+
+	// Legacy writecache leftover (.meta/.dat).
+	leftoverWCCacheDir := t.TempDir()
+	wcDir := cacheScopedDir(leftoverWCCacheDir, testMountHash, "writecache")
+	if err := os.MkdirAll(wcDir, 0o755); err != nil {
+		t.Fatalf("mkdir writecache: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wcDir, "abc.meta"), []byte("{}"), 0o600); err != nil {
+		t.Fatalf("write legacy .meta: %v", err)
+	}
+
 	tests := []struct {
-		name          string
-		cfg           MountConfig
-		cl            *client.Client
-		viewLocalRoot string
-		binding       mountstate.SwitchBinding
-		wantV2        bool
-		wantNoProbe   bool
+		name        string
+		cfg         MountConfig
+		cl          *client.Client
+		cacheBase   string
+		mountHash   string
+		binding     mountstate.SwitchBinding
+		wantV2      bool
+		wantNoProbe bool
 	}{
 		{
 			name:   "pure main with v2 server selects V2MainRuntime",
 			cfg:    MountConfig{Server: v2Srv.srv.URL},
 			cl:     v2Client,
 			wantV2: true,
+		},
+		{
+			name: "coding-agent main with local-root and git workspaces selects V2MainRuntime",
+			cfg: MountConfig{
+				Server:              v2Srv.srv.URL,
+				Profile:             "coding-agent",
+				LocalRoot:           t.TempDir(),
+				EnableGitWorkspaces: true,
+			},
+			cl:        v2Client,
+			cacheBase: freshCacheDir,
+			mountHash: testMountHash,
+			wantV2:    true,
+		},
+		{
+			name:      "clean empty legacy staging dir upgrades to V2MainRuntime",
+			cfg:       MountConfig{Server: v2Srv.srv.URL},
+			cl:        v2Client,
+			cacheBase: cleanLegacyCacheDir,
+			mountHash: testMountHash,
+			wantV2:    true,
+		},
+		{
+			name:        "non-empty crashed legacy staging dir stays on LegacyRuntime without probing",
+			cfg:         MountConfig{Server: v2Srv.srv.URL},
+			cl:          v2Client,
+			cacheBase:   crashedLegacyCacheDir,
+			mountHash:   testMountHash,
+			wantV2:      false,
+			wantNoProbe: true,
+		},
+		{
+			name:        "legacy writecache leftover stays on LegacyRuntime without probing",
+			cfg:         MountConfig{Server: v2Srv.srv.URL},
+			cl:          v2Client,
+			cacheBase:   leftoverWCCacheDir,
+			mountHash:   testMountHash,
+			wantV2:      false,
+			wantNoProbe: true,
+		},
+		{
+			name:      "read-only mount ignores legacy staging and selects V2MainRuntime",
+			cfg:       MountConfig{Server: v2Srv.srv.URL, ReadOnly: true},
+			cl:        v2Client,
+			cacheBase: crashedLegacyCacheDir,
+			mountHash: testMountHash,
+			wantV2:    true,
 		},
 		{
 			name:   "legacy server 404 falls back to LegacyRuntime",
@@ -608,21 +760,6 @@ func TestV2MainRuntimeSelectionMatrix(t *testing.T) {
 			wantNoProbe: true,
 		},
 		{
-			name:          "local-root overlay stays on LegacyRuntime without probing",
-			cfg:           MountConfig{Server: v2Srv.srv.URL, LocalRoot: "/tmp/local"},
-			cl:            v2Client,
-			viewLocalRoot: "/tmp/local",
-			wantV2:        false,
-			wantNoProbe:   true,
-		},
-		{
-			name:        "git workspace overlay stays on LegacyRuntime without probing",
-			cfg:         MountConfig{Server: v2Srv.srv.URL, EnableGitWorkspaces: true},
-			cl:          v2Client,
-			wantV2:      false,
-			wantNoProbe: true,
-		},
-		{
 			name:        "explicit extensions stay on LegacyRuntime without probing",
 			cfg:         MountConfig{Server: v2Srv.srv.URL, Extensions: []string{"core", "cache"}},
 			cl:          v2Client,
@@ -634,7 +771,7 @@ func TestV2MainRuntimeSelectionMatrix(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			before := v2Srv.capProbes.Load()
-			caps, got := shouldUseV2MainRuntime(ctx, tc.cfg, tc.cl, "/", tc.viewLocalRoot, tc.binding)
+			caps, got := shouldUseV2MainRuntime(ctx, tc.cfg, tc.cl, "/", tc.cacheBase, tc.mountHash, tc.binding)
 			if got != tc.wantV2 {
 				t.Fatalf("shouldUseV2MainRuntime = %v, want %v", got, tc.wantV2)
 			}
@@ -645,6 +782,14 @@ func TestV2MainRuntimeSelectionMatrix(t *testing.T) {
 				t.Fatalf("expected 0 /v2/meta/capabilities probes for ineligible mount, got +%d", v2Srv.capProbes.Load()-before)
 			}
 		})
+	}
+
+	// Verify fresh cache dir had zero legacy staging directories created.
+	for _, rel := range []string{"pending", "shadow", "journal.wal", "writecache"} {
+		p := filepath.Join(freshCacheDir, testMountHash, rel)
+		if _, statErr := os.Stat(p); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %s not to be created during fresh legacy staging probe", p)
+		}
 	}
 }
 
@@ -884,5 +1029,347 @@ func TestV2RuntimeReadOnlyOmitsWriteback(t *testing.T) {
 	var rootAttr gofuse.AttrOut
 	if st := v2.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: 1}}, &rootAttr); st != gofuse.OK {
 		t.Fatalf("expected OK on ReadOnly root GetAttr, got %v", st)
+	}
+}
+
+func TestV2RuntimeCodingAgentOverlayAndCrashRecovery(t *testing.T) {
+	ctx := context.Background()
+	srv := newV2MockMetaServer(t)
+	cl := client.New(srv.srv.URL, "test-key")
+	cl.SetActor("coding-agent-actor")
+
+	mp := t.TempDir()
+	localRoot := t.TempDir()
+	cacheDir := t.TempDir()
+	cfg := MountConfig{
+		Server:                 srv.srv.URL,
+		APIKey:                 "test-key",
+		MountPoint:             mp,
+		CacheDir:               cacheDir,
+		LocalRoot:              localRoot,
+		Profile:                "coding-agent",
+		EnableGitWorkspaces:    true,
+		WritePolicy:            "writeback",
+		SyncMode:               "interactive",
+		WriteCacheFreeRatio:    -1,
+		LocalizeFreeRatio:      -1,
+		DiskReadCacheFreeRatio: -1,
+		DefaultOwner:           &Owner{UID: 1000, GID: 1000},
+		PerfCounters:           true,
+	}
+
+	rt, err := buildViewRuntime(cfg, cl, "/", "coding-agent-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime coding-agent: %v", err)
+	}
+	if rt.fs != nil {
+		t.Fatal("expected coding-agent Main mount to select V2MainRuntime (rt.fs == nil)")
+	}
+	v2, ok := rt.runtimeFS().(*v2RuntimeFS)
+	if !ok || v2 == nil {
+		t.Fatalf("expected *v2RuntimeFS, got %T", rt.runtimeFS())
+	}
+	if v2.wb == nil || v2.git == nil || v2.localize == nil {
+		t.Fatalf("expected complete 6-layer stack (wb=%v git=%v localize=%v)", v2.wb != nil, v2.git != nil, v2.localize != nil)
+	}
+
+	v2.Init2(ctx)
+	if err := v2.StartErr(); err != nil {
+		t.Fatalf("Init2: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = rt.stop(context.Background())
+	})
+
+	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}, Pid: 77}
+
+	// 1. Normal remote file (main.go) commits via /v2/meta/* and survives Drain.
+	var mainOut gofuse.CreateOut
+	if st := v2.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: 1, Caller: caller},
+		Mode:     0o644,
+		Flags:    uint32(syscall.O_RDWR | syscall.O_CREAT | syscall.O_EXCL),
+	}, "main.go", &mainOut); st != gofuse.OK {
+		t.Fatalf("Create main.go: %v", st)
+	}
+	mainBody := []byte("package main\nfunc main() {}\n")
+	if n, st := v2.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: mainOut.NodeId, Caller: caller},
+		Fh:       mainOut.Fh,
+		Offset:   0,
+	}, mainBody); st != gofuse.OK || int(n) != len(mainBody) {
+		t.Fatalf("Write main.go: n=%d st=%v", n, st)
+	}
+	if st := v2.Flush(nil, &gofuse.FlushIn{InHeader: gofuse.InHeader{NodeId: mainOut.NodeId, Caller: caller}, Fh: mainOut.Fh}); st != gofuse.OK {
+		t.Fatalf("Flush main.go: %v", st)
+	}
+	v2.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: mainOut.NodeId, Caller: caller}, Fh: mainOut.Fh})
+
+	drainResp := v2.Drain(ctx)
+	if !drainResp.OK {
+		t.Fatalf("Drain after main.go: %+v", drainResp)
+	}
+	if drainResp.Pending.UploaderCachedBytes != 0 {
+		t.Fatalf("expected 0 spilled bytes after drain, got %d", drainResp.Pending.UploaderCachedBytes)
+	}
+	gotMain, ok := srv.rootFileData("main.go")
+	if !ok || !bytes.Equal(gotMain, mainBody) {
+		t.Fatalf("remote main.go = (%q, %v), want %q", string(gotMain), ok, string(mainBody))
+	}
+
+	// 2. Local-only node_modules/pkg/index.js stays on host overlay with zero remote mutations.
+	mutsBeforeLocal := srv.remoteMutations.Load()
+	var nmOut gofuse.EntryOut
+	if st := v2.Mkdir(nil, &gofuse.MkdirIn{InHeader: gofuse.InHeader{NodeId: 1, Caller: caller}, Mode: 0o755}, "node_modules", &nmOut); st != gofuse.OK {
+		t.Fatalf("Mkdir node_modules: %v", st)
+	}
+	var pkgOut gofuse.EntryOut
+	if st := v2.Mkdir(nil, &gofuse.MkdirIn{InHeader: gofuse.InHeader{NodeId: nmOut.NodeId, Caller: caller}, Mode: 0o755}, "pkg", &pkgOut); st != gofuse.OK {
+		t.Fatalf("Mkdir node_modules/pkg: %v", st)
+	}
+	var idxOut gofuse.CreateOut
+	if st := v2.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: pkgOut.NodeId, Caller: caller},
+		Mode:     0o644,
+		Flags:    uint32(syscall.O_RDWR | syscall.O_CREAT | syscall.O_EXCL),
+	}, "index.js", &idxOut); st != gofuse.OK {
+		t.Fatalf("Create node_modules/pkg/index.js: %v", st)
+	}
+	idxBody := []byte("module.exports = 42;\n")
+	if n, st := v2.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: idxOut.NodeId, Caller: caller},
+		Fh:       idxOut.Fh,
+		Offset:   0,
+	}, idxBody); st != gofuse.OK || int(n) != len(idxBody) {
+		t.Fatalf("Write index.js: n=%d st=%v", n, st)
+	}
+	if st := v2.Flush(nil, &gofuse.FlushIn{InHeader: gofuse.InHeader{NodeId: idxOut.NodeId, Caller: caller}, Fh: idxOut.Fh}); st != gofuse.OK {
+		t.Fatalf("Flush index.js: %v", st)
+	}
+	v2.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: idxOut.NodeId, Caller: caller}, Fh: idxOut.Fh})
+
+	if gotMuts := srv.remoteMutations.Load(); gotMuts != mutsBeforeLocal {
+		t.Fatalf("expected 0 remote mutations for local-only node_modules, got +%d", gotMuts-mutsBeforeLocal)
+	}
+	hostIdxPath := filepath.Join(localRoot, "overlay", "node_modules", "pkg", "index.js")
+	hostIdxBytes, err := os.ReadFile(hostIdxPath)
+	if err != nil {
+		t.Fatalf("read host overlay file %s: %v", hostIdxPath, err)
+	}
+	if !bytes.Equal(hostIdxBytes, idxBody) {
+		t.Fatalf("host overlay index.js = %q, want %q", string(hostIdxBytes), string(idxBody))
+	}
+
+	// Verify hybrid ReadDir merges remote main.go and local node_modules.
+	dirEntries, err := v2.localize.ReadDir(ctx, 1)
+	if err != nil {
+		t.Fatalf("hybrid ReadDir(/): %v", err)
+	}
+	seen := make(map[string]bool, len(dirEntries))
+	for _, de := range dirEntries {
+		seen[de.Name] = true
+	}
+	if !seen["main.go"] || !seen["node_modules"] {
+		t.Fatalf("hybrid ReadDir(/) missing expected entries: got %v", seen)
+	}
+
+	// 3. SQLite app.db (remote) + app.db-shm (transient local plane, zero remote mutations).
+	var dbOut gofuse.CreateOut
+	if st := v2.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: 1, Caller: caller},
+		Mode:     0o644,
+		Flags:    uint32(syscall.O_RDWR | syscall.O_CREAT | syscall.O_EXCL),
+	}, "app.db", &dbOut); st != gofuse.OK {
+		t.Fatalf("Create app.db: %v", st)
+	}
+	dbBody := []byte("SQLite format 3\x00")
+	if n, st := v2.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: dbOut.NodeId, Caller: caller},
+		Fh:       dbOut.Fh,
+		Offset:   0,
+	}, dbBody); st != gofuse.OK || int(n) != len(dbBody) {
+		t.Fatalf("Write app.db: n=%d st=%v", n, st)
+	}
+	if resp := v2.Drain(ctx); !resp.OK {
+		t.Fatalf("Drain app.db: %+v", resp)
+	}
+	if gotDB, ok := srv.rootFileData("app.db"); !ok || !bytes.Equal(gotDB, dbBody) {
+		t.Fatalf("remote app.db = (%q, %v), want %q", string(gotDB), ok, string(dbBody))
+	}
+
+	// Keep app.db open while creating and using transient app.db-shm.
+	mutsBeforeSHM := srv.remoteMutations.Load()
+	var shmOut gofuse.CreateOut
+	if st := v2.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: 1, Caller: caller},
+		Mode:     0o644,
+		Flags:    uint32(syscall.O_RDWR | syscall.O_CREAT | syscall.O_EXCL),
+	}, "app.db-shm", &shmOut); st != gofuse.OK {
+		t.Fatalf("Create app.db-shm: %v", st)
+	}
+	shmBody := []byte("wal-index-shm-bytes")
+	if n, st := v2.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: shmOut.NodeId, Caller: caller},
+		Fh:       shmOut.Fh,
+		Offset:   0,
+	}, shmBody); st != gofuse.OK || int(n) != len(shmBody) {
+		t.Fatalf("Write app.db-shm: n=%d st=%v", n, st)
+	}
+	shmBuf := make([]byte, 64)
+	shmRes, st := v2.Read(nil, &gofuse.ReadIn{
+		InHeader: gofuse.InHeader{NodeId: shmOut.NodeId, Caller: caller},
+		Fh:       shmOut.Fh,
+		Offset:   0,
+		Size:     64,
+	}, shmBuf)
+	if st != gofuse.OK {
+		t.Fatalf("Read app.db-shm: %v", st)
+	}
+	shmGot, _ := shmRes.Bytes(shmBuf)
+	if !bytes.Equal(shmGot, shmBody) {
+		t.Fatalf("Read app.db-shm = %q, want %q", string(shmGot), string(shmBody))
+	}
+	v2.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: shmOut.NodeId, Caller: caller}, Fh: shmOut.Fh})
+
+	if gotMuts := srv.remoteMutations.Load(); gotMuts != mutsBeforeSHM {
+		t.Fatalf("expected 0 remote mutations for transient app.db-shm, got +%d", gotMuts-mutsBeforeSHM)
+	}
+	if _, ok := srv.rootFileData("app.db-shm"); ok {
+		t.Fatal("app.db-shm must not appear on remote server")
+	}
+	if trRoot := v2.localize.TransientOverlayRoot(); trRoot == "" {
+		t.Fatal("expected non-empty TransientOverlayRoot")
+	} else if _, err := os.Stat(filepath.Join(trRoot, "app.db-shm")); err != nil {
+		t.Fatalf("expected app.db-shm in transient overlay %s: %v", trRoot, err)
+	}
+
+	// ViewSwitchPreflight must surface localize refusal while app.db / transient -shm exist.
+	pre := v2.ViewSwitchPreflight()
+	if pre.OK {
+		t.Fatal("expected ViewSwitchPreflight to refuse while app.db and transient app.db-shm exist")
+	}
+	hasExtRefusal := false
+	for _, ref := range pre.Refusals {
+		if ref.Gate == "extension_state" {
+			hasExtRefusal = true
+			break
+		}
+	}
+	if !hasExtRefusal {
+		t.Fatalf("expected extension_state refusal from localize in ViewSwitchPreflight, got %+v", pre.Refusals)
+	}
+
+	// Unlink transient -shm and release app.db with zero remote mutations for -shm.
+	if st := v2.Unlink(nil, &gofuse.InHeader{NodeId: 1, Caller: caller}, "app.db-shm"); st != gofuse.OK {
+		t.Fatalf("Unlink app.db-shm: %v", st)
+	}
+	if gotMuts := srv.remoteMutations.Load(); gotMuts != mutsBeforeSHM {
+		t.Fatalf("expected 0 remote mutations for Unlink app.db-shm, got +%d", gotMuts-mutsBeforeSHM)
+	}
+	v2.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: dbOut.NodeId, Caller: caller}, Fh: dbOut.Fh})
+
+	// 4. Simulated crash recovery: write crash.txt + Fsync (SyncInteractive) -> drop
+	// without Drain -> fresh V2MainRuntime Init2 replays WAL and commits exact bytes.
+	crashCacheDir := t.TempDir()
+	crashLocalRoot := t.TempDir()
+	crashMP := t.TempDir()
+
+	crashCfg1 := MountConfig{
+		Server:                 srv.srv.URL,
+		APIKey:                 "crash-session-1",
+		MountPoint:             crashMP,
+		CacheDir:               crashCacheDir,
+		LocalRoot:              crashLocalRoot,
+		Profile:                "coding-agent",
+		EnableGitWorkspaces:    true,
+		WritePolicy:            "writeback",
+		SyncMode:               "interactive",
+		WriteCacheFreeRatio:    -1,
+		LocalizeFreeRatio:      -1,
+		DiskReadCacheFreeRatio: -1,
+		DefaultOwner:           &Owner{UID: 1000, GID: 1000},
+	}
+	cl1 := client.New(srv.srv.URL, "crash-session-1")
+	cl1.SetActor("crash-session-1")
+	rtCrash1, err := buildViewRuntime(crashCfg1, cl1, "/", "crash-session-1", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime crash session 1: %v", err)
+	}
+	v2Crash1, ok := rtCrash1.runtimeFS().(*v2RuntimeFS)
+	if !ok {
+		t.Fatalf("expected *v2RuntimeFS for crash session 1, got %T", rtCrash1.runtimeFS())
+	}
+	v2Crash1.Init2(ctx)
+	if err := v2Crash1.StartErr(); err != nil {
+		t.Fatalf("Init2 crash session 1: %v", err)
+	}
+
+	var crashOut gofuse.CreateOut
+	if st := v2Crash1.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: 1, Caller: caller},
+		Mode:     0o644,
+		Flags:    uint32(syscall.O_RDWR | syscall.O_CREAT | syscall.O_EXCL),
+	}, "crash.txt", &crashOut); st != gofuse.OK {
+		t.Fatalf("Create crash.txt: %v", st)
+	}
+
+	// Reject remote commits for session 1 so Fsync stages to local WAL without uploading.
+	srv.setRejectCommitAPIKey("crash-session-1")
+	crashPayload := []byte("survives-crash-via-v2-wal-replay")
+	if n, st := v2Crash1.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: crashOut.NodeId, Caller: caller},
+		Fh:       crashOut.Fh,
+		Offset:   0,
+	}, crashPayload); st != gofuse.OK || int(n) != len(crashPayload) {
+		t.Fatalf("Write crash.txt: n=%d st=%v", n, st)
+	}
+	if st := v2Crash1.Fsync(nil, &gofuse.FsyncIn{
+		InHeader: gofuse.InHeader{NodeId: crashOut.NodeId, Caller: caller},
+		Fh:       crashOut.Fh,
+	}); st != gofuse.OK {
+		t.Fatalf("Fsync crash.txt (SyncInteractive): %v", st)
+	}
+	if staged := v2Crash1.wb.StagedCount(); staged == 0 {
+		t.Fatal("expected durable .wal staged on disk after SyncInteractive Fsync")
+	}
+
+	// Tear down session 1 while commits remain rejected so crash.txt never commits
+	// remotely and its .wal stays intact on disk for session 2 recovery.
+	_ = rtCrash1.stop(context.Background())
+
+	if remoteBefore, ok := srv.rootFileData("crash.txt"); !ok || len(remoteBefore) != 0 {
+		t.Fatalf("expected crash.txt empty on server before recovery, got (%q, %v)", string(remoteBefore), ok)
+	}
+
+	// Construct fresh V2MainRuntime with the same CacheDir & mock server.
+	crashCfg2 := crashCfg1
+	crashCfg2.APIKey = "crash-session-2"
+	cl2 := client.New(srv.srv.URL, "crash-session-2")
+	cl2.SetActor("crash-session-2")
+	rtCrash2, err := buildViewRuntime(crashCfg2, cl2, "/", "crash-session-2", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime crash session 2: %v", err)
+	}
+	v2Crash2, ok := rtCrash2.runtimeFS().(*v2RuntimeFS)
+	if !ok {
+		t.Fatalf("expected *v2RuntimeFS for crash session 2, got %T", rtCrash2.runtimeFS())
+	}
+	v2Crash2.Init2(ctx)
+	if err := v2Crash2.StartErr(); err != nil {
+		t.Fatalf("Init2 crash session 2 (WAL replay): %v", err)
+	}
+	t.Cleanup(func() {
+		_ = rtCrash2.stop(context.Background())
+	})
+
+	if recStats := v2Crash2.wb.RecoverStats(); recStats.RecoveredNodes < 1 {
+		t.Fatalf("expected Init2 WAL recovery to replay >= 1 node, got %+v", recStats)
+	}
+	if staged := v2Crash2.wb.StagedCount(); staged != 0 {
+		t.Fatalf("expected 0 .wal files remaining after recovery, got %d", staged)
+	}
+	gotCrash, ok := srv.rootFileData("crash.txt")
+	if !ok || !bytes.Equal(gotCrash, crashPayload) {
+		t.Fatalf("recovered remote crash.txt = (%q, %v), want %q", string(gotCrash), ok, string(crashPayload))
 	}
 }

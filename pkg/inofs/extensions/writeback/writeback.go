@@ -2,23 +2,97 @@ package writeback
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 	"github.com/mem9-ai/drive9/pkg/inofs"
 )
 
+/* Bounded Per-Inode Flush Lock */
+
+type flushLock chan struct{}
+
+func newFlushLock() flushLock {
+	return make(chan struct{}, 1)
+}
+
+func (l flushLock) tryLock() bool {
+	select {
+	case l <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l flushLock) lock(ctx context.Context, timeout time.Duration) error {
+	select {
+	case l <- struct{}{}:
+		return nil
+	default:
+	}
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case l <- struct{}{}:
+			return nil
+		case <-timer.C:
+			return inofs.ErrAgain
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l flushLock) unlock() {
+	<-l
+}
+
+func waitForChan(ctx context.Context, ch <-chan struct{}, timeout time.Duration) error {
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-ch:
+			return nil
+		case <-timer.C:
+			return inofs.ErrAgain
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 /* Per-Inode Dirty Writeback State */
 
 type inodeBuf struct {
-	flushMu sync.Mutex
+	flushMu flushLock
+	stageMu sync.Mutex
 
 	intervals      DirtyIntervals
 	inFlight       DirtyIntervals
+	activeSpill    *spillFile
 	hasLogicalSize bool
 	logicalSize    int64
 	hasTruncate    bool
@@ -28,9 +102,21 @@ type inodeBuf struct {
 	truncGen       uint64
 	meta           *dirtyMeta
 	metaGen        uint64
+	dirtyGen       uint64
+	intervalGen    uint64
+	flushGen       uint64
+	flushed        bool
+
 	stagedOnDisk   bool
+	stageFile      string
+	stagedDirtyGen uint64
+	stagedIsTemp   bool
+
 	budgetCharged  int64
+	dirtyAccounted int64
 	lastDirtyAt    time.Time
+	lastWriteAt    time.Time
+	bypassDebounce bool
 	lastModTime    time.Time
 	hasLastModTime bool
 }
@@ -74,20 +160,51 @@ func (b *inodeBuf) totalBufferedBytes() int64 {
 	return b.intervals.DirtyBytes() + b.inFlight.DirtyBytes()
 }
 
+func (b *inodeBuf) isReadyForBGFlush(now time.Time, debounce time.Duration, spillThreshold int64) bool {
+	if debounce <= 0 || b.bypassDebounce {
+		return true
+	}
+	if b.activeSpill != nil || b.intervals.HasSpilled() || b.inFlight.HasSpilled() {
+		return true
+	}
+	if spillThreshold > 0 && b.totalBufferedBytes() > spillThreshold {
+		return true
+	}
+	if b.lastWriteAt.IsZero() {
+		return true
+	}
+	return now.Sub(b.lastWriteAt) >= debounce
+}
+
+func (b *inodeBuf) detachActiveSpillLocked() {
+	if b.activeSpill != nil {
+		b.activeSpill.freeze()
+		b.activeSpill.release()
+		b.activeSpill = nil
+	}
+}
+
 /* WritebackFS Implementation */
 
 // WritebackFS wraps an inofs.Filesystem with inode-keyed write buffering,
-// durability policies, bounded async flushing, and exclusive-mode deferred
-// create batching.
+// spill-to-disk under memory pressure, CRC32-protected crash-recovery WAL
+// staging, configurable durability policies, debounce coalescing, bounded
+// remote commit waits, and exclusive-mode deferred create batching.
 //
-// Lock ordering (strictly enforced): drainMu -> inodeBuf.flushMu -> mu.
+// Lock ordering (strictly enforced):
+// drainMu -> inodeBuf.flushMu -> inodeBuf.stageMu -> mu -> spillFile.mu -> spillStore.mu / stageStore.mu.
 type WritebackFS struct {
 	inofs.BaseFS
 
 	cfg   Config
 	stage *stageStore
+	spill *spillStore
 
-	drainMu sync.Mutex
+	drainMu      sync.Mutex
+	recoverRunMu sync.Mutex
+
+	recoverStatsMu sync.RWMutex
+	recoverStats   RecoveryStats
 
 	mu              sync.Mutex
 	inodes          map[uint64]*inodeBuf
@@ -101,18 +218,22 @@ type WritebackFS struct {
 	openCounts      map[uint64]int
 
 	totalDirty     atomic.Int64
+	totalMemDirty  atomic.Int64
 	inFlightOps    atomic.Int64
 	completedOps   atomic.Int64
 	failedOps      atomic.Int64
 	batchesFlushed atomic.Int64
 
-	bgMu      sync.Mutex
-	bgStarted bool
-	bgStopped bool
-	bgCtx     context.Context
-	bgCancel  context.CancelFunc
-	bgWake    chan struct{}
-	bgWG      sync.WaitGroup
+	bgMu                sync.Mutex
+	bgStarted           bool
+	bgStopped           bool
+	reclaimerRegistered bool
+	bgCtx               context.Context
+	bgCancel            context.CancelFunc
+	bgWake              chan struct{}
+	bgBatchSem          chan struct{}
+	bgUploadSem         chan struct{}
+	bgWG                sync.WaitGroup
 }
 
 var (
@@ -121,11 +242,16 @@ var (
 	_ inofs.QueueMetrics = (*WritebackFS)(nil)
 )
 
-// New constructs a WritebackFS wrapping inner. Call Start to launch background
-// flush workers when using PolicyWriteBack or Exclusive deferred creates.
+// New constructs a WritebackFS wrapping inner. Call Start to run crash recovery,
+// sweep orphan spill files, register the memory-budget reclaimer, and launch
+// background flush workers when needed.
 func New(inner inofs.Filesystem, cfg Config) (*WritebackFS, error) {
 	cfg = cfg.withDefaults()
-	stage, err := openStageStore(cfg.CacheDir)
+	stage, err := openStageStore(cfg.stageDir(), cfg.Logger)
+	if err != nil {
+		return nil, err
+	}
+	spill, err := openSpillStore(cfg.WriteCacheDir, cfg.writeCacheMaxBytes(), cfg.effectiveFreeRatio(), cfg.Logger)
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +260,7 @@ func New(inner inofs.Filesystem, cfg Config) (*WritebackFS, error) {
 		BaseFS:          inofs.BaseFS{Inner: inner},
 		cfg:             cfg,
 		stage:           stage,
+		spill:           spill,
 		inodes:          make(map[uint64]*inodeBuf),
 		nextTempSeq:     1,
 		tempNodes:       make(map[uint64]*tempNode),
@@ -145,28 +272,67 @@ func New(inner inofs.Filesystem, cfg Config) (*WritebackFS, error) {
 		bgCtx:           bgCtx,
 		bgCancel:        bgCancel,
 		bgWake:          make(chan struct{}, 1),
+		bgBatchSem:      make(chan struct{}, 1),
+		bgUploadSem:     make(chan struct{}, cfg.UploadConcurrency),
 	}, nil
 }
 
-// Start initializes Inner and starts background flush workers when needed.
+// Start initializes Inner, sweeps orphan spill files, registers the memory
+// budget reclaimer, starts background flush workers when needed, and replays
+// any crash-recovery WAL files persisted on disk.
 func (w *WritebackFS) Start(ctx context.Context) error {
 	if err := w.Inner.Start(ctx); err != nil {
 		return err
 	}
+	if w.spill != nil {
+		w.spill.sweepOrphans()
+	}
+	w.registerReclaimer()
+	w.startWorkers()
+	return w.Recover(ctx)
+}
+
+func (w *WritebackFS) registerReclaimer() {
+	if w.cfg.Budget == nil || w.spill == nil {
+		return
+	}
+	w.bgMu.Lock()
+	if w.reclaimerRegistered || w.bgStopped {
+		w.bgMu.Unlock()
+		return
+	}
+	w.reclaimerRegistered = true
+	w.bgMu.Unlock()
+	w.cfg.Budget.RegisterReclaimer(membudget.ClassWriteCache, w.reclaimRAM)
+}
+
+func (w *WritebackFS) unregisterReclaimer() {
+	if w.cfg.Budget == nil {
+		return
+	}
+	w.bgMu.Lock()
+	registered := w.reclaimerRegistered
+	w.reclaimerRegistered = false
+	w.bgMu.Unlock()
+	if registered {
+		w.cfg.Budget.RegisterReclaimer(membudget.ClassWriteCache, nil)
+	}
+}
+
+func (w *WritebackFS) startWorkers() {
 	if !w.cfg.asyncWorkers() {
-		return nil
+		return
 	}
 	w.bgMu.Lock()
 	if w.bgStarted || w.bgStopped {
 		w.bgMu.Unlock()
-		return nil
+		return
 	}
 	w.bgStarted = true
 	w.bgWG.Add(1)
 	w.bgMu.Unlock()
 
 	go w.bgLoop()
-	return nil
 }
 
 func (w *WritebackFS) wakeWorkers() {
@@ -175,6 +341,8 @@ func (w *WritebackFS) wakeWorkers() {
 	default:
 	}
 }
+
+/* Telemetry Helpers */
 
 // QueueStats returns current writeback queue depth and flush counters.
 func (w *WritebackFS) QueueStats() inofs.Stats {
@@ -196,22 +364,51 @@ func (w *WritebackFS) QueueStats() inofs.Stats {
 	}
 }
 
-// HasLocalStage reports whether a durable local staging file exists for ino
-// (useful in tests verifying SyncInteractive Fsync durability).
+// RecoverStats returns a snapshot of the most recent WAL crash-recovery run.
+func (w *WritebackFS) RecoverStats() RecoveryStats {
+	w.recoverStatsMu.RLock()
+	defer w.recoverStatsMu.RUnlock()
+	return w.recoverStats
+}
+
+func (w *WritebackFS) setRecoverStats(stats RecoveryStats) {
+	w.recoverStatsMu.Lock()
+	w.recoverStats = stats
+	w.recoverStatsMu.Unlock()
+}
+
+// SpilledBytes returns the disk bytes currently occupied by active spill files.
+func (w *WritebackFS) SpilledBytes() int64 {
+	return w.spill.UsedBytes()
+}
+
+// StagedCount returns the number of durable .wal staging files currently on disk.
+func (w *WritebackFS) StagedCount() int {
+	return w.stage.Count()
+}
+
+// HasLocalStage reports whether a durable local staging file currently exists
+// for ino (useful in tests verifying SyncInteractive Fsync or Flush durability).
 func (w *WritebackFS) HasLocalStage(ino uint64) bool {
 	if w.stage == nil {
 		return false
 	}
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
+	var stageFile string
+	if buf := w.inodes[resolved]; buf != nil {
+		stageFile = buf.stageFile
+	} else if buf := w.inodes[ino]; buf != nil {
+		stageFile = buf.stageFile
+	}
 	w.mu.Unlock()
-	return w.stage.Exists(resolved) || w.stage.Exists(ino)
+	return stageFile != "" && w.stage.ExistsFile(stageFile)
 }
 
 func (w *WritebackFS) resolveInoLocked(ino uint64) uint64 {
 	if IsTempIno(ino) {
-		if real, ok := w.tempToReal[ino]; ok {
-			return real
+		if realIno, ok := w.tempToReal[ino]; ok {
+			return realIno
 		}
 	}
 	return ino
@@ -229,30 +426,34 @@ func (w *WritebackFS) visibleInoLocked(ino uint64) uint64 {
 func (w *WritebackFS) getOrCreateBufLocked(key uint64) *inodeBuf {
 	buf, ok := w.inodes[key]
 	if !ok {
-		buf = &inodeBuf{}
+		buf = &inodeBuf{flushMu: newFlushLock()}
 		w.inodes[key] = buf
 	}
 	return buf
 }
 
-func (w *WritebackFS) adjustAccountingLocked(buf *inodeBuf, target int64) {
-	if target == buf.budgetCharged {
-		return
-	}
-	if target < buf.budgetCharged {
-		freed := buf.budgetCharged - target
-		buf.budgetCharged = target
-		w.totalDirty.Add(-freed)
+// syncBufAccountingLocked reconciles buf's RAM budget charge and total dirty
+// byte counters against buf's current intervals and inFlight spans.
+func (w *WritebackFS) syncBufAccountingLocked(buf *inodeBuf) {
+	targetMem := buf.intervals.MemBytes() + buf.inFlight.MemBytes()
+	targetTotal := buf.totalBufferedBytes()
+
+	if targetMem != buf.budgetCharged {
+		diff := targetMem - buf.budgetCharged
+		buf.budgetCharged = targetMem
+		w.totalMemDirty.Add(diff)
 		if w.cfg.Budget != nil {
-			w.cfg.Budget.Release(membudget.ClassWriteBuffer, freed)
+			if diff < 0 {
+				w.cfg.Budget.Release(membudget.ClassWriteBuffer, -diff)
+			} else {
+				w.cfg.Budget.ForceCharge(membudget.ClassWriteBuffer, diff)
+			}
 		}
-		return
 	}
-	added := target - buf.budgetCharged
-	buf.budgetCharged = target
-	w.totalDirty.Add(added)
-	if w.cfg.Budget != nil {
-		w.cfg.Budget.ForceCharge(membudget.ClassWriteBuffer, added)
+	if targetTotal != buf.dirtyAccounted {
+		diff := targetTotal - buf.dirtyAccounted
+		buf.dirtyAccounted = targetTotal
+		w.totalDirty.Add(diff)
 	}
 }
 
@@ -264,6 +465,286 @@ func (w *WritebackFS) pendingCountLocked() int {
 		}
 	}
 	return n
+}
+
+/* Spill-to-Disk Memory Reclaimer and Write Path */
+
+// reclaimRAM implements membudget.Reclaimer. It spills dirty in-memory write
+// buffers to WriteCacheDir to free up to target RAM bytes without ever calling
+// Budget.Acquire/Charge or acquiring flushMu/drainMu.
+func (w *WritebackFS) reclaimRAM(target int64) int64 {
+	if w.spill == nil || target <= 0 {
+		return 0
+	}
+	type candidate struct {
+		ino         uint64
+		memBytes    int64
+		lastDirtyAt time.Time
+	}
+
+	w.mu.Lock()
+	var list []candidate
+	for ino, buf := range w.inodes {
+		if m := buf.intervals.MemBytes(); m > 0 {
+			list = append(list, candidate{
+				ino:         ino,
+				memBytes:    m,
+				lastDirtyAt: buf.lastDirtyAt,
+			})
+		}
+	}
+	w.mu.Unlock()
+
+	if len(list) == 0 {
+		return 0
+	}
+	// Spill largest / oldest buffers first so pressure resolves quickly.
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].memBytes != list[j].memBytes {
+			return list[i].memBytes > list[j].memBytes
+		}
+		return list[i].lastDirtyAt.Before(list[j].lastDirtyAt)
+	})
+
+	var totalFreed int64
+	for _, c := range list {
+		if totalFreed >= target {
+			break
+		}
+		freed, err := w.spillInodeMem(c.ino)
+		if err != nil {
+			if errors.Is(err, inofs.ErrNoSpace) {
+				break
+			}
+			continue
+		}
+		totalFreed += freed
+	}
+	return totalFreed
+}
+
+// spillInodeMem spills all currently unspilled in-memory spans of ino into a
+// disk spillFile, releasing the RAM bytes back to membudget.Budget.
+func (w *WritebackFS) spillInodeMem(ino uint64) (int64, error) {
+	if w.spill == nil {
+		return 0, inofs.ErrNoSpace
+	}
+
+	w.mu.Lock()
+	resolved := w.resolveInoLocked(ino)
+	buf := w.inodes[resolved]
+	if buf == nil || buf.intervals.MemBytes() == 0 {
+		w.mu.Unlock()
+		return 0, nil
+	}
+	candidates := buf.intervals.markMemSpansForSpill()
+	if len(candidates) == 0 {
+		w.mu.Unlock()
+		return 0, nil
+	}
+	sf := buf.activeSpill
+	if sf != nil && sf.isFrozen() {
+		sf = nil
+	}
+	if sf != nil {
+		sf.retain()
+	}
+	w.mu.Unlock()
+
+	clearFlags := func() {
+		w.mu.Lock()
+		if cur := w.inodes[w.resolveInoLocked(ino)]; cur != nil {
+			cur.intervals.clearSpillingFlags(candidates)
+		}
+		w.mu.Unlock()
+	}
+
+	var totalBytes int64
+	for _, c := range candidates {
+		totalBytes += int64(len(c.data))
+	}
+	if err := w.spill.checkQuota(totalBytes); err != nil {
+		sf.release()
+		clearFlags()
+		return 0, err
+	}
+
+	var heldFiles []*spillFile
+	if sf != nil {
+		heldFiles = append(heldFiles, sf)
+	}
+	releaseHeld := func() {
+		for _, h := range heldFiles {
+			h.release()
+		}
+	}
+
+	var err error
+	if sf == nil {
+		sf, err = w.spill.createFile(resolved)
+		if err != nil {
+			clearFlags()
+			return 0, err
+		}
+		heldFiles = append(heldFiles, sf)
+	}
+
+	reps := make([]spilledMemReplacement, 0, len(candidates))
+	for _, c := range candidates {
+		fileOff, werr := sf.append(c.data)
+		if errors.Is(werr, errSpillFrozen) {
+			sf, err = w.spill.createFile(resolved)
+			if err != nil {
+				releaseHeld()
+				clearFlags()
+				return 0, err
+			}
+			heldFiles = append(heldFiles, sf)
+			fileOff, werr = sf.append(c.data)
+		}
+		if werr != nil {
+			releaseHeld()
+			clearFlags()
+			return 0, werr
+		}
+		reps = append(reps, spilledMemReplacement{
+			start:   c.start,
+			data:    c.data,
+			spill:   sf,
+			fileOff: fileOff,
+		})
+	}
+
+	w.mu.Lock()
+	resolved = w.resolveInoLocked(ino)
+	buf = w.inodes[resolved]
+	var freedRAM int64
+	if buf != nil {
+		freedRAM = buf.intervals.commitSpilledMemSpans(reps)
+		if freedRAM > 0 && (buf.activeSpill == nil || buf.activeSpill.isFrozen()) {
+			buf.detachActiveSpillLocked()
+			sf.retain()
+			buf.activeSpill = sf
+		}
+		buf.intervalGen++
+		w.syncBufAccountingLocked(buf)
+	}
+	w.mu.Unlock()
+
+	releaseHeld()
+	return freedRAM, nil
+}
+
+func (w *WritebackFS) writeToSpill(ino uint64, off int64, data []byte) (int, error) {
+	reqBytes := int64(len(data))
+
+	for {
+		w.mu.Lock()
+		resolved := w.resolveInoLocked(ino)
+		buf := w.getOrCreateBufLocked(resolved)
+		sf := buf.activeSpill
+		snapGen := buf.intervalGen
+		if sf != nil && !sf.isFrozen() {
+			if fileOff, ok := buf.intervals.findInPlaceSpill(off, reqBytes, sf); ok {
+				sf.retain()
+				w.mu.Unlock()
+
+				err := sf.writeInPlace(fileOff, data)
+				if err == nil {
+					now := time.Now()
+					w.mu.Lock()
+					resolved = w.resolveInoLocked(ino)
+					cur := w.getOrCreateBufLocked(resolved)
+					if cur.intervalGen != snapGen {
+						cur.intervals.InsertSpilled(off, reqBytes, sf, fileOff)
+						cur.intervalGen++
+						w.syncBufAccountingLocked(cur)
+					}
+					end := off + reqBytes
+					if !cur.hasLogicalSize || end > cur.logicalSize {
+						cur.hasLogicalSize = true
+						cur.logicalSize = end
+					}
+					cur.dirtyGen++
+					cur.lastDirtyAt = now
+					cur.lastWriteAt = now
+					cur.lastModTime = now
+					cur.hasLastModTime = true
+					w.mu.Unlock()
+
+					sf.release()
+					if w.cfg.Policy == PolicyWriteBack {
+						w.wakeWorkers()
+					}
+					return len(data), nil
+				}
+				sf.release()
+				if errors.Is(err, errSpillFrozen) {
+					continue
+				}
+				return 0, err
+			}
+		}
+		if sf != nil && sf.isFrozen() {
+			sf = nil
+		}
+		if sf != nil {
+			sf.retain()
+		}
+		w.mu.Unlock()
+
+		createdNew := false
+		if sf == nil {
+			if err := w.spill.checkQuota(reqBytes); err != nil {
+				return 0, err
+			}
+			var err error
+			sf, err = w.spill.createFile(resolved)
+			if err != nil {
+				return 0, err
+			}
+			createdNew = true
+		}
+
+		fileOff, err := sf.append(data)
+		if err != nil {
+			sf.release()
+			if errors.Is(err, errSpillFrozen) {
+				continue
+			}
+			return 0, err
+		}
+
+		now := time.Now()
+		w.mu.Lock()
+		resolved = w.resolveInoLocked(ino)
+		buf = w.getOrCreateBufLocked(resolved)
+		if createdNew && (buf.activeSpill == nil || buf.activeSpill.isFrozen()) {
+			buf.detachActiveSpillLocked()
+			sf.retain()
+			buf.activeSpill = sf
+		}
+		buf.intervals.InsertSpilled(off, reqBytes, sf, fileOff)
+		end := off + reqBytes
+		if !buf.hasLogicalSize || end > buf.logicalSize {
+			buf.hasLogicalSize = true
+			buf.logicalSize = end
+		}
+		buf.dirtyGen++
+		buf.intervalGen++
+		buf.lastDirtyAt = now
+		buf.lastWriteAt = now
+		buf.lastModTime = now
+		buf.hasLastModTime = true
+		w.syncBufAccountingLocked(buf)
+		w.mu.Unlock()
+
+		sf.release()
+		if w.cfg.Policy == PolicyWriteBack {
+			w.wakeWorkers()
+		}
+		return len(data), nil
+	}
 }
 
 /* Core Filesystem Operations */
@@ -363,6 +844,9 @@ func (w *WritebackFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttr
 			newSz := *req.Size
 			buf.intervals.Truncate(newSz)
 			buf.inFlight.Truncate(newSz)
+			if newSz == 0 && buf.intervals.IsEmpty() && buf.inFlight.IsEmpty() {
+				buf.detachActiveSpillLocked()
+			}
 			buf.hasLogicalSize = true
 			buf.logicalSize = newSz
 			buf.hasTruncate = true
@@ -370,10 +854,13 @@ func (w *WritebackFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttr
 			buf.hasPendingSize = true
 			buf.pendingSize = newSz
 			buf.truncGen++
+			buf.dirtyGen++
+			buf.intervalGen++
 			buf.lastModTime = now
 			buf.hasLastModTime = true
 			buf.lastDirtyAt = now
-			w.adjustAccountingLocked(buf, buf.totalBufferedBytes())
+			buf.lastWriteAt = now
+			w.syncBufAccountingLocked(buf)
 		}
 		if req.Mode != nil || req.UID != nil || req.GID != nil || req.Atime != nil || req.Mtime != nil || req.Ctime != nil || req.KillSUIDGID {
 			if buf.meta == nil {
@@ -381,7 +868,9 @@ func (w *WritebackFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttr
 			}
 			buf.meta.merge(req, now)
 			buf.metaGen++
+			buf.dirtyGen++
 			buf.lastDirtyAt = now
+			buf.lastWriteAt = now
 		}
 		attr := tn.attr(buf.effectiveDirtySize(), buf.meta)
 		w.mu.Unlock()
@@ -398,7 +887,9 @@ func (w *WritebackFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttr
 		}
 		buf.meta.merge(req, now)
 		buf.metaGen++
+		buf.dirtyGen++
 		buf.lastDirtyAt = now
+		buf.lastWriteAt = now
 		w.mu.Unlock()
 		w.wakeWorkers()
 		return w.GetAttr(ctx, ino)
@@ -410,6 +901,9 @@ func (w *WritebackFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttr
 		buf := w.getOrCreateBufLocked(resolved)
 		buf.intervals.Truncate(newSz)
 		buf.inFlight.Truncate(newSz)
+		if newSz == 0 && buf.intervals.IsEmpty() && buf.inFlight.IsEmpty() {
+			buf.detachActiveSpillLocked()
+		}
 		buf.hasLogicalSize = true
 		buf.logicalSize = newSz
 		if !buf.hasTruncate || newSz < buf.truncateFloor {
@@ -419,10 +913,13 @@ func (w *WritebackFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttr
 		buf.hasPendingSize = true
 		buf.pendingSize = newSz
 		buf.truncGen++
+		buf.dirtyGen++
+		buf.intervalGen++
 		buf.lastModTime = now
 		buf.hasLastModTime = true
 		buf.lastDirtyAt = now
-		w.adjustAccountingLocked(buf, buf.totalBufferedBytes())
+		buf.lastWriteAt = now
+		w.syncBufAccountingLocked(buf)
 		if w.cfg.Policy == PolicyWriteBack && req.ExpectedRevision == 0 {
 			if req.Mode != nil || req.UID != nil || req.GID != nil || req.Atime != nil || req.Mtime != nil || req.Ctime != nil || req.KillSUIDGID {
 				if buf.meta == nil {
@@ -437,7 +934,7 @@ func (w *WritebackFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttr
 		}
 		w.mu.Unlock()
 		// CloseSync: flush pending writes then commit truncate synchronously.
-		if err := w.flushInode(ctx, ino); err != nil {
+		if err := w.flushInodeWithTimeout(ctx, ino, w.cfg.commitWaitTimeout()); err != nil {
 			return inofs.Attr{}, err
 		}
 		attr, err := w.Inner.SetAttr(ctx, resolved, req)
@@ -537,7 +1034,7 @@ func (w *WritebackFS) Create(ctx context.Context, parent uint64, name string, mo
 	tooMany := w.pendingCountLocked() >= w.cfg.CommitQueueMaxPending
 	w.mu.Unlock()
 	if tooMany {
-		if err := w.flushTempBatch(ctx, w.cfg.MaxBatchCreates); err != nil {
+		if err := w.flushTempBatch(ctx, w.cfg.MaxBatchCreates, false); err != nil {
 			return inofs.Attr{}, nil, err
 		}
 	}
@@ -556,13 +1053,18 @@ func (w *WritebackFS) Create(ctx context.Context, parent uint64, name string, mo
 		if int(flags)&os.O_TRUNC != 0 {
 			buf.intervals.Clear()
 			buf.inFlight.Clear()
+			buf.detachActiveSpillLocked()
 			buf.hasLogicalSize = true
 			buf.logicalSize = 0
 			buf.hasTruncate = true
 			buf.truncateFloor = 0
 			buf.hasPendingSize = true
 			buf.pendingSize = 0
-			w.adjustAccountingLocked(buf, 0)
+			buf.dirtyGen++
+			buf.intervalGen++
+			buf.lastDirtyAt = now
+			buf.lastWriteAt = now
+			w.syncBufAccountingLocked(buf)
 		}
 		attr := tn.attr(buf.effectiveDirtySize(), buf.meta)
 		w.openCounts[existingTemp]++
@@ -588,7 +1090,9 @@ func (w *WritebackFS) Create(ctx context.Context, parent uint64, name string, mo
 	buf := w.getOrCreateBufLocked(tempIno)
 	buf.hasLogicalSize = true
 	buf.logicalSize = 0
+	buf.dirtyGen++
 	buf.lastDirtyAt = now
+	buf.lastWriteAt = now
 	w.openCounts[tempIno]++
 	attr := tn.attr(0, nil)
 	w.mu.Unlock()
@@ -598,6 +1102,7 @@ func (w *WritebackFS) Create(ctx context.Context, parent uint64, name string, mo
 }
 
 func (w *WritebackFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
+	now := time.Now()
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
 	if _, isTemp := w.tempNodes[resolved]; isTemp {
@@ -605,13 +1110,18 @@ func (w *WritebackFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs
 			buf := w.getOrCreateBufLocked(resolved)
 			buf.intervals.Clear()
 			buf.inFlight.Clear()
+			buf.detachActiveSpillLocked()
 			buf.hasLogicalSize = true
 			buf.logicalSize = 0
 			buf.hasTruncate = true
 			buf.truncateFloor = 0
 			buf.hasPendingSize = true
 			buf.pendingSize = 0
-			w.adjustAccountingLocked(buf, 0)
+			buf.dirtyGen++
+			buf.intervalGen++
+			buf.lastDirtyAt = now
+			buf.lastWriteAt = now
+			w.syncBufAccountingLocked(buf)
 		}
 		w.openCounts[resolved]++
 		w.mu.Unlock()
@@ -628,12 +1138,17 @@ func (w *WritebackFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs
 		if buf, ok := w.inodes[resolved]; ok {
 			buf.intervals.Clear()
 			buf.inFlight.Clear()
+			buf.detachActiveSpillLocked()
 			buf.hasLogicalSize = true
 			buf.logicalSize = 0
 			buf.hasTruncate = true
 			buf.truncateFloor = 0
 			buf.hasPendingSize = false
-			w.adjustAccountingLocked(buf, 0)
+			buf.dirtyGen++
+			buf.intervalGen++
+			buf.lastDirtyAt = now
+			buf.lastWriteAt = now
+			w.syncBufAccountingLocked(buf)
 		}
 		w.mu.Unlock()
 	}
@@ -674,25 +1189,32 @@ func (w *WritebackFS) Unlink(ctx context.Context, parent uint64, name string) er
 		}
 		if waitCh, inFlight := w.inFlightCreates[tempIno]; inFlight {
 			w.mu.Unlock()
-			select {
-			case <-waitCh:
-				continue
-			case <-ctx.Done():
-				return ctx.Err()
+			if err := waitForChan(ctx, waitCh, w.cfg.commitWaitTimeout()); err != nil {
+				return err
 			}
+			continue
 		}
 		// Never materialized remotely: discard purely local temp node with zero RPCs.
 		delete(w.pendingDentries, dk)
 		delete(w.tempNodes, tempIno)
+		var stageFile string
 		if buf, ok := w.inodes[tempIno]; ok {
+			buf.detachActiveSpillLocked()
 			buf.intervals.Clear()
 			buf.inFlight.Clear()
-			w.adjustAccountingLocked(buf, 0)
+			buf.hasTruncate = false
+			buf.hasPendingSize = false
+			buf.meta = nil
+			buf.flushed = true
+			stageFile = buf.stageFile
+			buf.stageFile = ""
+			buf.stagedOnDisk = false
+			w.syncBufAccountingLocked(buf)
 			delete(w.inodes, tempIno)
 		}
 		w.mu.Unlock()
-		if w.stage != nil {
-			w.stage.Remove(tempIno)
+		if stageFile != "" && w.stage != nil {
+			w.stage.RemoveFile(stageFile)
 		}
 		return nil
 	}
@@ -717,7 +1239,7 @@ func (w *WritebackFS) Link(ctx context.Context, ino, newParent uint64, newName s
 		return inofs.Attr{}, err
 	}
 	if IsTempIno(ino) {
-		if err := w.materializeTempIno(ctx, ino); err != nil {
+		if err := w.materializeTempIno(ctx, ino, w.cfg.commitWaitTimeout()); err != nil {
 			return inofs.Attr{}, err
 		}
 	}
@@ -747,12 +1269,12 @@ func (w *WritebackFS) Rename(ctx context.Context, oldParent uint64, oldName stri
 	w.mu.Unlock()
 
 	if hasSrcTemp {
-		if err := w.materializeTempIno(ctx, srcTemp); err != nil {
+		if err := w.materializeTempIno(ctx, srcTemp, w.cfg.commitWaitTimeout()); err != nil {
 			return err
 		}
 	}
 	if hasDstTemp {
-		if err := w.materializeTempIno(ctx, dstTemp); err != nil {
+		if err := w.materializeTempIno(ctx, dstTemp, w.cfg.commitWaitTimeout()); err != nil {
 			return err
 		}
 	}
@@ -777,7 +1299,7 @@ func (w *WritebackFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []b
 		return w.Inner.ReadAt(ctx, resolved, off, dst)
 	}
 
-	// Purely local unmaterialized temp node: serve 100% from memory.
+	// Purely local unmaterialized temp node: serve 100% from local buffer / spill.
 	if isTemp {
 		logicalSize := buf.effectiveDirtySize()
 		if off >= logicalSize {
@@ -785,20 +1307,13 @@ func (w *WritebackFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []b
 			return 0, nil
 		}
 		want := min(int64(len(dst)), logicalSize-off)
-		clear(dst[:want])
-		buf.inFlight.OverlayInto(off, dst[:want])
-		buf.intervals.OverlayInto(off, dst[:want])
-		w.mu.Unlock()
-		return int(want), nil
+		return w.readLocalOverlayLocked(buf, off, dst[:want], true)
 	}
 
 	// Fast path: requested range is 100% covered by local dirty intervals (zero remote RPC).
 	readEnd := off + int64(len(dst))
 	if buf.intervals.CoversUnion(&buf.inFlight, off, readEnd) {
-		buf.inFlight.OverlayInto(off, dst)
-		buf.intervals.OverlayInto(off, dst)
-		w.mu.Unlock()
-		return len(dst), nil
+		return w.readLocalOverlayLocked(buf, off, dst, false)
 	}
 
 	// Fast path: file was truncated locally below off, so remote bytes >= floor are logically zero.
@@ -809,15 +1324,11 @@ func (w *WritebackFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []b
 			return 0, nil
 		}
 		want := min(int64(len(dst)), logicalSize-off)
-		clear(dst[:want])
-		buf.inFlight.OverlayInto(off, dst[:want])
-		buf.intervals.OverlayInto(off, dst[:want])
-		w.mu.Unlock()
-		return int(want), nil
+		return w.readLocalOverlayLocked(buf, off, dst[:want], true)
 	}
 	w.mu.Unlock()
 
-	// Mixed read: fetch base bytes from Inner, then overlay dirty ranges under lock.
+	// Mixed read: fetch base bytes from Inner, then overlay dirty ranges (RAM + spill).
 	base := make([]byte, len(dst))
 	baseN, err := w.Inner.ReadAt(ctx, resolved, off, base)
 	if err != nil {
@@ -852,10 +1363,36 @@ func (w *WritebackFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []b
 	want := min(int64(len(dst)), effEnd-off)
 	clear(dst[:want])
 	copy(dst[:min(int64(baseN), want)], base[:min(int64(baseN), want)])
-	buf.inFlight.OverlayInto(off, dst[:want])
-	buf.intervals.OverlayInto(off, dst[:want])
+	return w.readLocalOverlayLocked(buf, off, dst[:want], false)
+}
+
+// readLocalOverlayLocked overlays buf.inFlight then buf.intervals into dst and
+// always releases w.mu before returning.
+func (w *WritebackFS) readLocalOverlayLocked(buf *inodeBuf, off int64, dst []byte, zeroFirst bool) (int, error) {
+	want := int64(len(dst))
+	if !buf.inFlight.HasSpilledInRange(off, off+want) && !buf.intervals.HasSpilledInRange(off, off+want) {
+		if zeroFirst {
+			clear(dst)
+		}
+		buf.inFlight.OverlayInto(off, dst)
+		buf.intervals.OverlayInto(off, dst)
+		w.mu.Unlock()
+		return len(dst), nil
+	}
+
+	var ops []overlayOp
+	ops = buf.inFlight.collectOverlayOps(off, want, ops)
+	ops = buf.intervals.collectOverlayOps(off, want, ops)
 	w.mu.Unlock()
-	return int(want), nil
+
+	defer releaseOverlayOps(ops)
+	if zeroFirst {
+		clear(dst)
+	}
+	if err := applyOverlayOps(dst, ops); err != nil {
+		return 0, err
+	}
+	return len(dst), nil
 }
 
 func (w *WritebackFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
@@ -870,40 +1407,81 @@ func (w *WritebackFS) WriteAt(ctx context.Context, ino uint64, off int64, data [
 		return w.Inner.WriteAt(ctx, ino, off, data)
 	}
 
-	// Acquire memory budget and enforce dirty-byte backpressure BEFORE taking w.mu
-	// so membudget.Budget.Acquire can safely reclaim read cache without deadlock.
 	reqBytes := int64(len(data))
-	if err := w.ensureWriteRoom(ctx, ino, reqBytes); err != nil {
+
+	// Spill path: inode is already spilled or exceeds SpillThresholdBytes.
+	if w.spill != nil {
+		w.mu.Lock()
+		resolved := w.resolveInoLocked(ino)
+		buf := w.inodes[resolved]
+		alreadySpilled := buf != nil && buf.activeSpill != nil && !buf.activeSpill.isFrozen()
+		exceedsThreshold := w.cfg.SpillThresholdBytes > 0 &&
+			(reqBytes > w.cfg.SpillThresholdBytes ||
+				(buf != nil && buf.intervals.MemBytes()+reqBytes > w.cfg.SpillThresholdBytes))
+		hasMemToSpill := buf != nil && buf.intervals.MemBytes() > 0
+		w.mu.Unlock()
+
+		if alreadySpilled || exceedsThreshold {
+			if hasMemToSpill {
+				if _, err := w.spillInodeMem(resolved); err != nil {
+					return 0, err
+				}
+			}
+			return w.writeToSpill(ino, off, data)
+		}
+	}
+
+	// Acquire memory budget and enforce dirty-byte backpressure BEFORE taking w.mu
+	// so membudget.Budget.Acquire can safely invoke read-cache & writeback reclaimers.
+	useSpill, err := w.ensureWriteRoom(ctx, ino, reqBytes)
+	if err != nil {
 		return 0, err
+	}
+	if useSpill {
+		w.mu.Lock()
+		resolved := w.resolveInoLocked(ino)
+		hasMem := w.inodes[resolved] != nil && w.inodes[resolved].intervals.MemBytes() > 0
+		w.mu.Unlock()
+		if hasMem {
+			if _, serr := w.spillInodeMem(resolved); serr != nil {
+				return 0, serr
+			}
+		}
+		return w.writeToSpill(ino, off, data)
 	}
 
 	now := time.Now()
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
 	buf := w.getOrCreateBufLocked(resolved)
-	delta := buf.intervals.Insert(off, data)
-	end := off + int64(len(data))
+	buf.intervals.Insert(off, data)
+	end := off + reqBytes
 	if !buf.hasLogicalSize || end > buf.logicalSize {
 		buf.hasLogicalSize = true
 		buf.logicalSize = end
 	}
+	buf.dirtyGen++
+	buf.intervalGen++
 	buf.lastDirtyAt = now
+	buf.lastWriteAt = now
 	buf.lastModTime = now
 	buf.hasLastModTime = true
 
-	// Reconcile budget accounting: we already pre-acquired reqBytes from Budget;
-	// release any excess (when write overwrote existing dirty bytes, delta < reqBytes).
+	// Credit the pre-acquired Budget reservation so syncBufAccountingLocked releases
+	// any excess if this write overlapped existing dirty RAM bytes.
 	if w.cfg.Budget != nil {
-		if delta < reqBytes {
-			w.cfg.Budget.Release(membudget.ClassWriteBuffer, reqBytes-delta)
-		}
-		buf.budgetCharged += delta
-		w.totalDirty.Add(delta)
-	} else {
-		buf.budgetCharged += delta
-		w.totalDirty.Add(delta)
+		buf.budgetCharged += reqBytes
+		w.totalMemDirty.Add(reqBytes)
 	}
+	w.syncBufAccountingLocked(buf)
+	shouldSpillNow := w.spill != nil && w.cfg.SpillThresholdBytes > 0 && buf.intervals.MemBytes() > w.cfg.SpillThresholdBytes
 	w.mu.Unlock()
+
+	if shouldSpillNow {
+		if _, serr := w.spillInodeMem(resolved); serr != nil && !errors.Is(serr, inofs.ErrNoSpace) {
+			w.cfg.Logger.Warn("post-write spill failed", zap.Uint64("ino", resolved), zap.Error(serr))
+		}
+	}
 
 	if w.cfg.Policy == PolicyWriteBack {
 		w.wakeWorkers()
@@ -911,30 +1489,52 @@ func (w *WritebackFS) WriteAt(ctx context.Context, ino uint64, off int64, data [
 	return len(data), nil
 }
 
-func (w *WritebackFS) ensureWriteRoom(ctx context.Context, ino uint64, reqBytes int64) error {
-	if w.totalDirty.Load()+reqBytes > w.cfg.MaxDirtyBytes {
-		if err := w.flushInode(ctx, ino); err != nil {
-			return err
-		}
-		if w.totalDirty.Load()+reqBytes > w.cfg.MaxDirtyBytes {
-			_ = w.flushOneDirtyInode(ctx)
+func (w *WritebackFS) ensureWriteRoom(ctx context.Context, ino uint64, reqBytes int64) (useSpill bool, err error) {
+	if w.totalMemDirty.Load()+reqBytes > w.cfg.MaxDirtyBytes {
+		if w.spill != nil {
+			w.reclaimRAM(reqBytes)
+			if w.totalMemDirty.Load()+reqBytes > w.cfg.MaxDirtyBytes {
+				return true, nil
+			}
+		} else {
+			if err := w.flushInodeWithTimeout(ctx, ino, w.cfg.commitWaitTimeout()); err != nil {
+				return false, err
+			}
+			if w.totalMemDirty.Load()+reqBytes > w.cfg.MaxDirtyBytes {
+				_ = w.flushOneDirtyInode(ctx)
+			}
 		}
 	}
+
 	if w.cfg.Budget == nil {
-		return nil
+		return false, nil
 	}
+
+	// Budget.Acquire invokes registered reclaimers (read cache first, then writeback spill).
 	if err := w.cfg.Budget.Acquire(membudget.ClassWriteBuffer, reqBytes); err == nil {
-		return nil
+		return false, nil
 	}
-	// Budget exceeded: flush this inode and one more dirty inode to reclaim write buffers.
-	if err := w.flushInode(ctx, ino); err != nil {
-		return err
+
+	if w.spill != nil {
+		// In case Start() was not called (reclaimer not registered), spill directly.
+		if freed := w.reclaimRAM(reqBytes); freed > 0 {
+			if err := w.cfg.Budget.Acquire(membudget.ClassWriteBuffer, reqBytes); err == nil {
+				return false, nil
+			}
+		}
+		// Route directly to disk spill instead of returning ENOMEM.
+		return true, nil
+	}
+
+	// No spill directory configured: flush dirty inodes to remote to reclaim RAM.
+	if err := w.flushInodeWithTimeout(ctx, ino, w.cfg.commitWaitTimeout()); err != nil {
+		return false, err
 	}
 	_ = w.flushOneDirtyInode(ctx)
 	if err := w.cfg.Budget.Acquire(membudget.ClassWriteBuffer, reqBytes); err != nil {
-		return inofs.ErrNoMem
+		return false, inofs.ErrNoMem
 	}
-	return nil
+	return false, nil
 }
 
 func (w *WritebackFS) Flush(ctx context.Context, ino uint64) error {
@@ -942,7 +1542,7 @@ func (w *WritebackFS) Flush(ctx context.Context, ino uint64) error {
 	case PolicyWriteSync:
 		return w.Inner.Flush(ctx, ino)
 	case PolicyCloseSync:
-		if err := w.flushInode(ctx, ino); err != nil {
+		if err := w.flushInodeWithTimeout(ctx, ino, w.cfg.commitWaitTimeout()); err != nil {
 			return err
 		}
 		w.mu.Lock()
@@ -950,7 +1550,13 @@ func (w *WritebackFS) Flush(ctx context.Context, ino uint64) error {
 		w.mu.Unlock()
 		return w.Inner.Flush(ctx, resolved)
 	case PolicyWriteBack:
-		// WriteBack mode does not block close(2) on remote upload; wake workers.
+		// Persist closed dirty file to local WAL so kill -9 / power loss before
+		// background upload completes never drops closed user data.
+		if w.stage != nil {
+			if err := w.persistStageForInode(ino); err != nil {
+				return err
+			}
+		}
 		w.wakeWorkers()
 		return nil
 	default:
@@ -967,12 +1573,18 @@ func (w *WritebackFS) Fsync(ctx context.Context, ino uint64, dataSync bool) erro
 		if err := w.persistStageForInode(ino); err != nil {
 			return err
 		}
+		w.mu.Lock()
+		resolved := w.resolveInoLocked(ino)
+		if buf := w.inodes[resolved]; buf != nil {
+			buf.bypassDebounce = true
+		}
+		w.mu.Unlock()
 		w.wakeWorkers()
 		return nil
 	}
 
 	// CloseSync or WriteBack + SyncStrict: flush durably to Inner and fsync.
-	if err := w.flushInode(ctx, ino); err != nil {
+	if err := w.flushInodeWithTimeout(ctx, ino, w.cfg.commitWaitTimeout()); err != nil {
 		return err
 	}
 	w.mu.Lock()
@@ -1001,22 +1613,26 @@ func (w *WritebackFS) Fallocate(ctx context.Context, ino uint64, off, length int
 	if length == 0 {
 		return nil
 	}
+	now := time.Now()
 	if mode&inofs.FallocPunchHole != 0 {
 		if mode&inofs.FallocKeepSize == 0 {
 			return inofs.ErrInvalid
 		}
-		// Flush pending writes before punching a hole, or zero dirty range if temp node.
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
 		if _, isTemp := w.tempNodes[resolved]; isTemp {
 			buf := w.getOrCreateBufLocked(resolved)
 			buf.intervals.PunchRange(off, off+length)
-			w.adjustAccountingLocked(buf, buf.totalBufferedBytes())
+			buf.dirtyGen++
+			buf.intervalGen++
+			buf.lastDirtyAt = now
+			buf.lastWriteAt = now
+			w.syncBufAccountingLocked(buf)
 			w.mu.Unlock()
 			return nil
 		}
 		w.mu.Unlock()
-		if err := w.flushInode(ctx, ino); err != nil {
+		if err := w.flushInodeWithTimeout(ctx, ino, w.cfg.commitWaitTimeout()); err != nil {
 			return err
 		}
 		w.mu.Lock()
@@ -1036,13 +1652,16 @@ func (w *WritebackFS) Fallocate(ctx context.Context, ino uint64, off, length int
 				buf.logicalSize = end
 				buf.hasPendingSize = true
 				buf.pendingSize = end
+				buf.dirtyGen++
+				buf.lastDirtyAt = now
+				buf.lastWriteAt = now
 			}
 			w.mu.Unlock()
 			return nil
 		}
 		w.mu.Unlock()
 	}
-	if err := w.flushInode(ctx, ino); err != nil {
+	if err := w.flushInodeWithTimeout(ctx, ino, w.cfg.commitWaitTimeout()); err != nil {
 		return err
 	}
 	w.mu.Lock()
@@ -1055,21 +1674,156 @@ func (w *WritebackFS) persistStageForInode(ino uint64) error {
 	if w.stage == nil {
 		return nil
 	}
+	resolver, hasResolver := inofs.As[inofs.NodeIDResolver](w.Inner)
+	if !hasResolver {
+		return nil
+	}
+
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
+	_, isTemp := w.tempNodes[resolved]
 	buf := w.inodes[resolved]
-	if buf == nil || !buf.hasPendingFlush() {
+	if !isTemp && (buf == nil || !buf.hasPendingFlush()) {
 		w.mu.Unlock()
 		return nil
 	}
-	segs := buf.intervals.SnapshotSegments(w.cfg.MaxSegmentBytes)
-	logicalSize := buf.effectiveDirtySize()
-	hasTrunc := buf.hasTruncate
-	truncSz := buf.truncateFloor
-	buf.stagedOnDisk = true
+	if buf == nil {
+		buf = w.getOrCreateBufLocked(resolved)
+	}
 	w.mu.Unlock()
 
-	return w.stage.Persist(resolved, segs, logicalSize, hasTrunc, truncSz)
+	buf.stageMu.Lock()
+	defer buf.stageMu.Unlock()
+
+	w.mu.Lock()
+	resolved = w.resolveInoLocked(ino)
+	tn, isTemp := w.tempNodes[resolved]
+	curBuf := w.inodes[resolved]
+	if curBuf != nil {
+		buf = curBuf
+	}
+	if !isTemp && (buf == nil || !buf.hasPendingFlush()) {
+		w.mu.Unlock()
+		return nil
+	}
+	if buf.stagedOnDisk && buf.stageFile != "" && buf.stagedDirtyGen == buf.dirtyGen && buf.stagedIsTemp == isTemp {
+		w.mu.Unlock()
+		return nil
+	}
+
+	meta, err := buildStageRecordMeta(resolver, resolved, tn, isTemp, buf)
+	if err != nil {
+		w.mu.Unlock()
+		return err
+	}
+	refs := mergedSpanRefs(&buf.inFlight, &buf.intervals)
+	snapDirtyGen := buf.dirtyGen
+	snapIsTemp := isTemp
+	w.mu.Unlock()
+
+	defer releaseSpanRefs(refs)
+
+	newFile, err := w.stage.PersistStream(meta, refs)
+	if err != nil {
+		return err
+	}
+
+	var prevFile string
+	var discardNew bool
+	w.mu.Lock()
+	resolved = w.resolveInoLocked(ino)
+	_, stillTemp := w.tempNodes[resolved]
+	if !stillTemp && buf.flushed && !buf.hasPendingFlush() {
+		discardNew = true
+	} else {
+		prevFile = buf.stageFile
+		buf.stageFile = newFile
+		buf.stagedOnDisk = true
+		buf.stagedDirtyGen = snapDirtyGen
+		buf.stagedIsTemp = snapIsTemp
+	}
+	w.mu.Unlock()
+
+	if discardNew {
+		w.stage.RemoveFile(newFile)
+		return nil
+	}
+	if prevFile != "" && prevFile != newFile {
+		w.stage.RemoveFile(prevFile)
+	}
+	return nil
+}
+
+func buildStageRecordMeta(
+	resolver inofs.NodeIDResolver,
+	resolved uint64,
+	tn *tempNode,
+	isTemp bool,
+	buf *inodeBuf,
+) (stageRecordMeta, error) {
+	var m stageRecordMeta
+	if isTemp {
+		parentNodeID, ok := resolver.ResolveNodeID(tn.parentIno)
+		if !ok {
+			return m, fmt.Errorf("resolve parent node_id for ino %d: %w", tn.parentIno, inofs.ErrStale)
+		}
+		m.Kind = stageKindCreate
+		m.ParentNodeID = parentNodeID
+		m.Name = tn.name
+		m.Mode = tn.mode
+		m.UID = tn.uid
+		m.GID = tn.gid
+		m.LogicalSize = buf.effectiveDirtySize()
+		if tn.exclusive {
+			m.Flags |= stageFlagExclusive
+		}
+	} else {
+		nodeID, ok := resolver.ResolveNodeID(resolved)
+		if !ok {
+			return m, fmt.Errorf("resolve node_id for ino %d: %w", resolved, inofs.ErrStale)
+		}
+		m.Kind = stageKindNode
+		m.NodeID = nodeID
+		m.LogicalSize = buf.effectiveDirtySize()
+		if buf.hasTruncate {
+			m.Flags |= stageFlagHasTruncate
+			m.TruncateSize = buf.truncateFloor
+		}
+		if buf.hasPendingSize {
+			m.Flags |= stageFlagHasPendingSize
+		}
+	}
+
+	if dm := buf.meta; dm != nil {
+		if dm.mode != nil {
+			m.Flags |= stageFlagHasMode
+			m.Mode = *dm.mode
+		}
+		if dm.uid != nil {
+			m.Flags |= stageFlagHasUID
+			m.UID = *dm.uid
+		}
+		if dm.gid != nil {
+			m.Flags |= stageFlagHasGID
+			m.GID = *dm.gid
+		}
+		if dm.atime != nil {
+			m.Flags |= stageFlagHasAtime
+			m.Atime = *dm.atime
+		}
+		if dm.mtime != nil {
+			m.Flags |= stageFlagHasMtime
+			m.Mtime = *dm.mtime
+		}
+		if dm.ctime != nil {
+			m.Flags |= stageFlagHasCtime
+			m.Ctime = *dm.ctime
+		}
+		if dm.killSUIDGID {
+			m.Flags |= stageFlagKillSUIDGID
+		}
+	}
+	return m, nil
 }
 
 /* Writeback File Handle */
@@ -1110,7 +1864,7 @@ func (f *wbFile) Release(ctx context.Context) error {
 	defer f.fs.decOpen(f.ino)
 	var flushErr error
 	if f.fs.cfg.Policy == PolicyCloseSync {
-		flushErr = f.fs.flushInode(ctx, f.ino)
+		flushErr = f.fs.flushInodeWithTimeout(ctx, f.ino, f.fs.cfg.commitWaitTimeout())
 	}
 	var relErr error
 	if f.inner != nil {

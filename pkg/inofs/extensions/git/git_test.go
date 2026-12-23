@@ -1,0 +1,1393 @@
+package git
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
+	"github.com/mem9-ai/drive9/pkg/gitcache"
+	"github.com/mem9-ai/drive9/pkg/inofs"
+)
+
+/* Mock Git Workspace HTTP Server */
+
+type mockGitServer struct {
+	mu         sync.RWMutex
+	workspaces []client.GitWorkspace
+	trees      map[string]map[string][]client.GitTreeNode   // wsID -> commitSHA -> nodes
+	overlays   map[string]map[string]client.GitOverlayEntry // wsID -> relPath -> entry
+	states     map[string]client.GitState                   // wsID -> state
+	packs      map[string][]client.GitObjectPack            // wsID -> packs
+	listCalls  atomic.Int64
+	putCalls   atomic.Int64
+	failState  atomic.Bool
+}
+
+func newMockGitServer(t *testing.T) (*mockGitServer, *httptest.Server) {
+	t.Helper()
+	m := &mockGitServer{
+		trees:    make(map[string]map[string][]client.GitTreeNode),
+		overlays: make(map[string]map[string]client.GitOverlayEntry),
+		states:   make(map[string]client.GitState),
+		packs:    make(map[string][]client.GitObjectPack),
+	}
+	srv := httptest.NewServer(m)
+	t.Cleanup(srv.Close)
+	return m, srv
+}
+
+func (m *mockGitServer) addWorkspace(ws client.GitWorkspace) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ws.Status == "" {
+		ws.Status = "active"
+	}
+	if ws.CreatedAt.IsZero() {
+		ws.CreatedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	}
+	for i := range m.workspaces {
+		if m.workspaces[i].WorkspaceID == ws.WorkspaceID {
+			m.workspaces[i] = ws
+			return
+		}
+	}
+	m.workspaces = append(m.workspaces, ws)
+}
+
+func (m *mockGitServer) setTree(wsID, commitSHA string, nodes []client.GitTreeNode) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.trees[wsID] == nil {
+		m.trees[wsID] = make(map[string][]client.GitTreeNode)
+	}
+	m.trees[wsID][commitSHA] = append([]client.GitTreeNode(nil), nodes...)
+}
+
+func (m *mockGitServer) setOverlay(wsID string, entry client.GitOverlayEntry) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.overlays[wsID] == nil {
+		m.overlays[wsID] = make(map[string]client.GitOverlayEntry)
+	}
+	entry.WorkspaceID = wsID
+	if entry.UpdatedAt.IsZero() {
+		entry.UpdatedAt = time.Now().UTC()
+	}
+	m.overlays[wsID][strings.TrimPrefix(entry.Path, "/")] = entry
+}
+
+func (m *mockGitServer) overlaySnapshot(wsID string) map[string]client.GitOverlayEntry {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	src := m.overlays[wsID]
+	out := make(map[string]client.GitOverlayEntry, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func (m *mockGitServer) hasState(wsID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.states[wsID]
+	return ok
+}
+
+func (m *mockGitServer) packCount(wsID string) int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.packs[wsID])
+}
+
+func (m *mockGitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	if path == "/v1/git-workspaces" && r.Method == http.MethodGet {
+		m.listCalls.Add(1)
+		m.mu.RLock()
+		ws := append([]client.GitWorkspace(nil), m.workspaces...)
+		m.mu.RUnlock()
+		writeJSON(w, http.StatusOK, map[string]any{"workspaces": ws})
+		return
+	}
+
+	if !strings.HasPrefix(path, "/v1/git-workspaces/") {
+		http.NotFound(w, r)
+		return
+	}
+	rest := strings.TrimPrefix(path, "/v1/git-workspaces/")
+	parts := strings.Split(rest, "/")
+	if len(parts) < 2 {
+		http.NotFound(w, r)
+		return
+	}
+	wsID, sub := parts[0], parts[1]
+
+	switch sub {
+	case "tree":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		sha := r.URL.Query().Get("commit_sha")
+		m.mu.RLock()
+		var nodes []client.GitTreeNode
+		if byCommit := m.trees[wsID]; byCommit != nil {
+			nodes = append([]client.GitTreeNode(nil), byCommit[sha]...)
+		}
+		m.mu.RUnlock()
+		writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
+
+	case "overlay":
+		switch r.Method {
+		case http.MethodGet:
+			m.mu.RLock()
+			byPath := m.overlays[wsID]
+			entries := make([]client.GitOverlayEntry, 0, len(byPath))
+			for _, e := range byPath {
+				entries = append(entries, e)
+			}
+			m.mu.RUnlock()
+			writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+		case http.MethodPost:
+			var req client.GitOverlayEntryRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			m.putCalls.Add(1)
+			now := time.Now().UTC()
+			entry := client.GitOverlayEntry{
+				WorkspaceID: wsID,
+				Path:        strings.TrimPrefix(req.Path, "/"),
+				Op:          req.Op,
+				Kind:        req.Kind,
+				Mode:        req.Mode,
+				SizeBytes:   int64(len(req.Content)),
+				Content:     append([]byte(nil), req.Content...),
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}
+			m.setOverlay(wsID, entry)
+			writeJSON(w, http.StatusOK, entry)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+
+	case "git-state":
+		switch r.Method {
+		case http.MethodGet:
+			m.mu.RLock()
+			st, ok := m.states[wsID]
+			m.mu.RUnlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, http.StatusOK, st)
+		case http.MethodPost:
+			if m.failState.Load() {
+				http.Error(w, "git state upload unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			var req client.GitStateRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			st := client.GitState{
+				WorkspaceID:      wsID,
+				CheckpointCommit: req.CheckpointCommit,
+				StorageType:      req.StorageType,
+				ChecksumSHA256:   req.ChecksumSHA256,
+				SizeBytes:        req.SizeBytes,
+				Content:          append([]byte(nil), req.Content...),
+				UpdatedAt:        time.Now().UTC(),
+			}
+			m.mu.Lock()
+			m.states[wsID] = st
+			m.mu.Unlock()
+			writeJSON(w, http.StatusOK, st)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+
+	case "object-packs":
+		switch r.Method {
+		case http.MethodGet:
+			m.mu.RLock()
+			packs := append([]client.GitObjectPack(nil), m.packs[wsID]...)
+			m.mu.RUnlock()
+			if len(parts) == 3 {
+				packID := parts[2]
+				for _, p := range packs {
+					if p.PackID == packID {
+						writeJSON(w, http.StatusOK, p)
+						return
+					}
+				}
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"packs": packs})
+		case http.MethodPost:
+			var req client.GitObjectPackRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			sum := sha256.Sum256(req.Content)
+			m.mu.Lock()
+			packID := fmt.Sprintf("pack-%d", len(m.packs[wsID])+1)
+			pack := client.GitObjectPack{
+				WorkspaceID:    wsID,
+				PackID:         packID,
+				ChecksumSHA256: hex.EncodeToString(sum[:]),
+				SizeBytes:      int64(len(req.Content)),
+				Content:        append([]byte(nil), req.Content...),
+				CreatedAt:      time.Now().UTC(),
+			}
+			m.packs[wsID] = append(m.packs[wsID], pack)
+			m.mu.Unlock()
+			writeJSON(w, http.StatusOK, pack)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func readAllAt(t *testing.T, fs inofs.Filesystem, ino uint64) []byte {
+	t.Helper()
+	var out []byte
+	buf := make([]byte, 4096)
+	var off int64
+	for {
+		n, err := fs.ReadAt(context.Background(), ino, off, buf)
+		if err != nil {
+			t.Fatalf("ReadAt(ino=%d, off=%d): %v", ino, off, err)
+		}
+		if n == 0 {
+			break
+		}
+		out = append(out, buf[:n]...)
+		off += int64(n)
+	}
+	return out
+}
+
+/* Zero-Workspace Fast-Path Tests */
+
+func TestZeroWorkspaceFastPath(t *testing.T) {
+	mock, srv := newMockGitServer(t)
+	mem := inofs.NewMemFS()
+	var refreshCount atomic.Int32
+	var lastForced atomic.Bool
+
+	g, err := New(mem, Config{
+		Client: client.New(srv.URL, ""),
+		OnWorkspaceRefresh: func(forced bool) {
+			refreshCount.Add(1)
+			lastForced.Store(forced)
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		if err := g.Stop(ctx); err != nil {
+			t.Errorf("Stop: %v", err)
+		}
+	}()
+
+	if g.HasWorkspaces() {
+		t.Fatal("expected HasWorkspaces() == false for empty tenant")
+	}
+	if refreshCount.Load() != 1 || lastForced.Load() {
+		t.Fatalf("refreshCount=%d forced=%v, want 1/false", refreshCount.Load(), lastForced.Load())
+	}
+	listCallsAfterStart := mock.listCalls.Load()
+
+	// RoutesLocalCtx must immediately return false for all paths.
+	for _, p := range []string{"/repo/.git", "/repo/.git/HEAD", "/repo/main.go", "/.git", "/other/.git/config"} {
+		if g.RoutesLocalCtx(ctx, p) {
+			t.Fatalf("RoutesLocalCtx(%q) = true, want false with zero workspaces", p)
+		}
+	}
+	// Verify zero allocations on RoutesLocalCtx fast path.
+	allocs := testing.AllocsPerRun(100, func() {
+		if g.RoutesLocalCtx(ctx, "/repo/.git/HEAD") {
+			t.Fatal("unexpected true")
+		}
+		if g.RoutesLocalCtx(ctx, "/repo/main.go") {
+			t.Fatal("unexpected true")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("RoutesLocalCtx fast path allocated %.1f times, want 0", allocs)
+	}
+
+	// Full CRUD passthrough to MemFS with zero git overhead and zero GitInoBit inodes.
+	dirAttr, err := g.Mkdir(ctx, inofs.RootIno, "work", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if IsGitIno(dirAttr.Ino) {
+		t.Fatalf("expected non-git inode for passthrough dir, got %#x", dirAttr.Ino)
+	}
+
+	fileAttr, f, err := g.Create(ctx, dirAttr.Ino, "hello.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if IsGitIno(fileAttr.Ino) {
+		t.Fatalf("expected non-git inode for passthrough file, got %#x", fileAttr.Ino)
+	}
+	if _, err := f.WriteAt(ctx, 0, []byte("hello world")); err != nil {
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if err := f.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := f.Release(ctx); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	got := readAllAt(t, g, fileAttr.Ino)
+	if string(got) != "hello world" {
+		t.Fatalf("ReadAt = %q, want %q", got, "hello world")
+	}
+
+	entries, err := g.ReadDir(ctx, dirAttr.Ino)
+	if err != nil || len(entries) != 1 || entries[0].Name != "hello.txt" {
+		t.Fatalf("ReadDir = %+v, err=%v", entries, err)
+	}
+
+	if err := g.Rename(ctx, dirAttr.Ino, "hello.txt", dirAttr.Ino, "renamed.txt", 0); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	lookedUp, err := g.Lookup(ctx, dirAttr.Ino, "renamed.txt")
+	if err != nil || lookedUp.Ino != fileAttr.Ino {
+		t.Fatalf("Lookup after rename = %+v, err=%v", lookedUp, err)
+	}
+
+	linkAttr, err := g.Symlink(ctx, dirAttr.Ino, "ln", "renamed.txt")
+	if err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	target, err := g.ReadLink(ctx, linkAttr.Ino)
+	if err != nil || target != "renamed.txt" {
+		t.Fatalf("ReadLink = %q, err=%v", target, err)
+	}
+
+	// Verify MemFS holds the exact data directly.
+	memAttr, err := mem.Lookup(ctx, dirAttr.Ino, "renamed.txt")
+	if err != nil || memAttr.Size != 11 {
+		t.Fatalf("MemFS Lookup = %+v, err=%v", memAttr, err)
+	}
+
+	if err := g.Unlink(ctx, dirAttr.Ino, "ln"); err != nil {
+		t.Fatalf("Unlink ln: %v", err)
+	}
+	if err := g.Unlink(ctx, dirAttr.Ino, "renamed.txt"); err != nil {
+		t.Fatalf("Unlink renamed.txt: %v", err)
+	}
+	if err := g.Rmdir(ctx, inofs.RootIno, "work"); err != nil {
+		t.Fatalf("Rmdir work: %v", err)
+	}
+
+	if mock.listCalls.Load() != listCallsAfterStart {
+		t.Fatalf("hot-path ops issued %d extra ListGitWorkspaces calls, want 0", mock.listCalls.Load()-listCallsAfterStart)
+	}
+	if mock.putCalls.Load() != 0 {
+		t.Fatalf("hot-path ops issued %d PutGitOverlayEntry calls, want 0", mock.putCalls.Load())
+	}
+}
+
+/* Discovery, SSE Reset, RemoteRoot Scoping, and RoutesLocalCtx */
+
+func TestWorkspaceDiscoveryAndSSEReset(t *testing.T) {
+	mock, srv := newMockGitServer(t)
+	mem := inofs.NewMemFS()
+	localRoot := t.TempDir()
+
+	refreshCh := make(chan bool, 8)
+	g, err := New(mem, Config{
+		Client:     client.New(srv.URL, ""),
+		LocalRoot:  localRoot,
+		RemoteRoot: "/team",
+		OnWorkspaceRefresh: func(forced bool) {
+			refreshCh <- forced
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	// Initial startup refresh finds zero workspaces.
+	if forced := <-refreshCh; forced {
+		t.Fatal("initial refresh should have forced=false")
+	}
+	if g.HasWorkspaces() {
+		t.Fatal("expected no workspaces initially")
+	}
+
+	// Pending marker must route .git locally even while hasWorkspaces == false.
+	if err := gitcache.MarkWorkspacePending(ctx, localRoot, "/pending-repo"); err != nil {
+		t.Fatalf("MarkWorkspacePending: %v", err)
+	}
+	if !g.RoutesLocalCtx(ctx, "/pending-repo/.git") || !g.RoutesLocalCtx(ctx, "/pending-repo/.git/HEAD") {
+		t.Fatal("expected pending workspace .git paths to route locally")
+	}
+	if g.RoutesLocalCtx(ctx, "/pending-repo/main.go") {
+		t.Fatal("non-.git file under pending workspace should not route locally")
+	}
+	if err := gitcache.ClearWorkspacePending(ctx, localRoot, "/pending-repo"); err != nil {
+		t.Fatalf("ClearWorkspacePending: %v", err)
+	}
+
+	// Register one workspace inside RemoteRoot (/team/repo -> mount-local /repo)
+	// and one outside RemoteRoot (/other/repo -> ignored).
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: "ws-in",
+		RootPath:    "/team/repo",
+		HeadCommit:  "1111111111111111111111111111111111111111",
+	})
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: "ws-out",
+		RootPath:    "/other/repo",
+		HeadCommit:  "2222222222222222222222222222222222222222",
+	})
+
+	// Trigger SSE EventResetAll via Inner's EventHub.
+	mem.EventHub().Publish(inofs.CacheEvent{Kind: inofs.EventResetAll})
+
+	select {
+	case forced := <-refreshCh:
+		if !forced {
+			t.Fatal("SSE EventResetAll refresh should have forced=true")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SSE-triggered workspace refresh")
+	}
+
+	if !g.HasWorkspaces() {
+		t.Fatal("expected HasWorkspaces() == true after SSE refresh")
+	}
+
+	// Verify RoutesLocalCtx exact matching.
+	wantLocal := []string{"/repo/.git", "/repo/.git/HEAD", "/repo/.git/objects/pack/a.pack"}
+	for _, p := range wantLocal {
+		if !g.RoutesLocalCtx(ctx, p) {
+			t.Errorf("RoutesLocalCtx(%q) = false, want true", p)
+		}
+	}
+	wantRemote := []string{"/repo", "/repo/main.go", "/repo/.gitignore", "/other/.git", "/other/.git/HEAD", "/team/repo/.git"}
+	for _, p := range wantRemote {
+		if g.RoutesLocalCtx(ctx, p) {
+			t.Errorf("RoutesLocalCtx(%q) = true, want false", p)
+		}
+	}
+}
+
+/* HEAD Tree + Overlay Upsert + Whiteout + Base Merge */
+
+func TestWorkspaceHeadTreeAndOverlayMerge(t *testing.T) {
+	mock, srv := newMockGitServer(t)
+	mem := inofs.NewMemFS()
+	localRoot := t.TempDir()
+	ctx := context.Background()
+
+	headSHA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	readmeSHA := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	mainSHA := "cccccccccccccccccccccccccccccccccccccccc"
+	linkSHA := "dddddddddddddddddddddddddddddddddddddddd"
+	hiddenSHA := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	overriddenSHA := "ffffffffffffffffffffffffffffffffffffffff"
+
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: "ws-1",
+		RootPath:    "/repo",
+		HeadCommit:  headSHA,
+	})
+	mock.setTree("ws-1", headSHA, []client.GitTreeNode{
+		{Path: "README.md", Kind: "file", Mode: "100644", ObjectSHA: readmeSHA, SizeBytes: int64(len("# Drive9\n"))},
+		{Path: "src/main.go", Kind: "file", Mode: "100755", ObjectSHA: mainSHA, SizeBytes: int64(len("package main\n"))},
+		{Path: "entry-link", Kind: "symlink", Mode: "120000", ObjectSHA: linkSHA, SizeBytes: int64(len("src/main.go"))},
+		{Path: "hidden.txt", Kind: "file", Mode: "100644", ObjectSHA: hiddenSHA, SizeBytes: 6},
+		{Path: "overridden.txt", Kind: "file", Mode: "100644", ObjectSHA: overriddenSHA, SizeBytes: 4},
+	})
+
+	// Seed blobs into gitcache so HEAD-tree reads succeed cleanly without needing network/remote git clone.
+	for sha, content := range map[string]string{
+		readmeSHA:     "# Drive9\n",
+		mainSHA:       "package main\n",
+		linkSHA:       "src/main.go",
+		hiddenSHA:     "secret",
+		overriddenSHA: "base",
+	} {
+		if err := gitcache.WriteBlob(ctx, localRoot, "ws-1", headSHA, sha, []byte(content)); err != nil {
+			t.Fatalf("WriteBlob(%s): %v", sha, err)
+		}
+	}
+
+	// Seed server overlay: upsert overrides overridden.txt, whiteout hides hidden.txt and gone_base.txt,
+	// plus adds new file + symlink.
+	mock.setOverlay("ws-1", client.GitOverlayEntry{
+		Path:    "overridden.txt",
+		Op:      "upsert",
+		Kind:    "file",
+		Mode:    "100644",
+		Content: []byte("overlay-version"),
+	})
+	mock.setOverlay("ws-1", client.GitOverlayEntry{
+		Path: "hidden.txt",
+		Op:   "whiteout",
+		Kind: "file",
+	})
+	mock.setOverlay("ws-1", client.GitOverlayEntry{
+		Path: "gone_base.txt",
+		Op:   "whiteout",
+		Kind: "file",
+	})
+	mock.setOverlay("ws-1", client.GitOverlayEntry{
+		Path:    "added.txt",
+		Op:      "upsert",
+		Kind:    "file",
+		Mode:    "100644",
+		Content: []byte("brand-new"),
+	})
+	mock.setOverlay("ws-1", client.GitOverlayEntry{
+		Path:    "ovlink",
+		Op:      "upsert",
+		Kind:    "symlink",
+		Mode:    "120777",
+		Content: []byte("added.txt"),
+	})
+
+	// Seed Inner MemFS with /repo/base.txt and /repo/gone_base.txt.
+	repoMemAttr, err := mem.Mkdir(ctx, inofs.RootIno, "repo", 0o755)
+	if err != nil {
+		t.Fatalf("mem.Mkdir repo: %v", err)
+	}
+	for name, body := range map[string]string{
+		"base.txt":      "from-inner",
+		"gone_base.txt": "should-be-hidden",
+	} {
+		_, f, err := mem.Create(ctx, repoMemAttr.Ino, name, 0o644, uint32(os.O_CREATE|os.O_RDWR))
+		if err != nil {
+			t.Fatalf("mem.Create %s: %v", name, err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte(body)); err != nil {
+			t.Fatalf("mem.WriteAt %s: %v", name, err)
+		}
+		_ = f.Release(ctx)
+	}
+
+	g, err := New(mem, Config{
+		Client:    client.New(srv.URL, ""),
+		LocalRoot: localRoot,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	// ReadDir("/") should list repo once without duplicating the Inner entry.
+	rootEntries, err := g.ReadDir(ctx, inofs.RootIno)
+	if err != nil {
+		t.Fatalf("ReadDir(/): %v", err)
+	}
+	if len(rootEntries) != 1 || rootEntries[0].Name != "repo" {
+		t.Fatalf("ReadDir(/) = %+v, want [repo]", rootEntries)
+	}
+
+	repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+	if err != nil {
+		t.Fatalf("Lookup(repo): %v", err)
+	}
+
+	// ReadDir(/repo) merges HEAD tree + overlay + Inner minus whiteouts.
+	entries, err := g.ReadDir(ctx, repoAttr.Ino)
+	if err != nil {
+		t.Fatalf("ReadDir(/repo): %v", err)
+	}
+	names := make(map[string]inofs.DirEntry, len(entries))
+	for _, e := range entries {
+		names[e.Name] = e
+	}
+	for _, want := range []string{"README.md", "src", "entry-link", "overridden.txt", "added.txt", "ovlink", "base.txt"} {
+		if _, ok := names[want]; !ok {
+			t.Errorf("ReadDir(/repo) missing expected entry %q (got %v)", want, names)
+		}
+	}
+	for _, hidden := range []string{"hidden.txt", "gone_base.txt"} {
+		if _, ok := names[hidden]; ok {
+			t.Errorf("ReadDir(/repo) exposed whiteouted entry %q", hidden)
+		}
+		if _, err := g.Lookup(ctx, repoAttr.Ino, hidden); !errors.Is(err, inofs.ErrNotFound) {
+			t.Errorf("Lookup(%q) err = %v, want ErrNotFound", hidden, err)
+		}
+	}
+
+	// HEAD-tree file read & stable GitInoBit inode.
+	readmeAttr, err := g.Lookup(ctx, repoAttr.Ino, "README.md")
+	if err != nil {
+		t.Fatalf("Lookup(README.md): %v", err)
+	}
+	if !IsGitIno(readmeAttr.Ino) {
+		t.Fatalf("expected GitInoBit inode for HEAD tree file, got %#x", readmeAttr.Ino)
+	}
+	if readmeAttr.Ino != names["README.md"].Ino {
+		t.Fatalf("inode mismatch between ReadDir (%#x) and Lookup (%#x)", names["README.md"].Ino, readmeAttr.Ino)
+	}
+	if got := string(readAllAt(t, g, readmeAttr.Ino)); got != "# Drive9\n" {
+		t.Fatalf("README.md = %q, want %q", got, "# Drive9\n")
+	}
+
+	// Nested synthesized HEAD-tree directory + executable file.
+	srcAttr, err := g.Lookup(ctx, repoAttr.Ino, "src")
+	if err != nil || srcAttr.Kind != inofs.KindDir || !IsGitIno(srcAttr.Ino) {
+		t.Fatalf("Lookup(src) = %+v, err=%v", srcAttr, err)
+	}
+	mainAttr, err := g.Lookup(ctx, srcAttr.Ino, "main.go")
+	if err != nil || mainAttr.Mode != 0o755 {
+		t.Fatalf("Lookup(src/main.go) = %+v, err=%v", mainAttr, err)
+	}
+	if got := string(readAllAt(t, g, mainAttr.Ino)); got != "package main\n" {
+		t.Fatalf("src/main.go = %q, want %q", got, "package main\n")
+	}
+
+	// HEAD-tree symlink and overlay symlink.
+	linkAttr, err := g.Lookup(ctx, repoAttr.Ino, "entry-link")
+	if err != nil || linkAttr.Kind != inofs.KindSymlink {
+		t.Fatalf("Lookup(entry-link) = %+v, err=%v", linkAttr, err)
+	}
+	if target, err := g.ReadLink(ctx, linkAttr.Ino); err != nil || target != "src/main.go" {
+		t.Fatalf("ReadLink(entry-link) = %q, err=%v", target, err)
+	}
+	ovLinkAttr, err := g.Lookup(ctx, repoAttr.Ino, "ovlink")
+	if err != nil || ovLinkAttr.Kind != inofs.KindSymlink {
+		t.Fatalf("Lookup(ovlink) = %+v, err=%v", ovLinkAttr, err)
+	}
+	if target, err := g.ReadLink(ctx, ovLinkAttr.Ino); err != nil || target != "added.txt" {
+		t.Fatalf("ReadLink(ovlink) = %q, err=%v", target, err)
+	}
+
+	// Overlay upsert overrides HEAD-tree blob.
+	ovAttr, err := g.Lookup(ctx, repoAttr.Ino, "overridden.txt")
+	if err != nil {
+		t.Fatalf("Lookup(overridden.txt): %v", err)
+	}
+	if got := string(readAllAt(t, g, ovAttr.Ino)); got != "overlay-version" {
+		t.Fatalf("overridden.txt = %q, want %q", got, "overlay-version")
+	}
+
+	// Untouched Inner file still reads cleanly, and whiteouted Inner file was not deleted from Inner.
+	baseAttr, err := g.Lookup(ctx, repoAttr.Ino, "base.txt")
+	if err != nil {
+		t.Fatalf("Lookup(base.txt): %v", err)
+	}
+	if got := string(readAllAt(t, g, baseAttr.Ino)); got != "from-inner" {
+		t.Fatalf("base.txt = %q, want %q", got, "from-inner")
+	}
+	if _, err := mem.Lookup(ctx, repoMemAttr.Ino, "gone_base.txt"); err != nil {
+		t.Fatalf("whiteout should not delete base file in Inner: %v", err)
+	}
+}
+
+/* Virtual Workspace Root Without Inner Backing */
+
+func TestVirtualWorkspaceRootSynthesizedInReadDir(t *testing.T) {
+	mock, srv := newMockGitServer(t)
+	mem := inofs.NewMemFS()
+	ctx := context.Background()
+
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: "ws-nested",
+		RootPath:    "/org/project",
+		HeadCommit:  "1111111111111111111111111111111111111111",
+	})
+	mock.setOverlay("ws-nested", client.GitOverlayEntry{
+		Path:    "hello.txt",
+		Op:      "upsert",
+		Kind:    "file",
+		Mode:    "100644",
+		Content: []byte("hi"),
+	})
+
+	g, err := New(mem, Config{Client: client.New(srv.URL, "")})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	// Neither /org nor /org/project exist in MemFS; both must appear via ReadDir and Lookup.
+	rootEntries, err := g.ReadDir(ctx, inofs.RootIno)
+	if err != nil || len(rootEntries) != 1 || rootEntries[0].Name != "org" || !IsGitIno(rootEntries[0].Ino) {
+		t.Fatalf("ReadDir(/) = %+v, err=%v", rootEntries, err)
+	}
+	orgAttr, err := g.Lookup(ctx, inofs.RootIno, "org")
+	if err != nil || orgAttr.Ino != rootEntries[0].Ino || orgAttr.Kind != inofs.KindDir {
+		t.Fatalf("Lookup(org) = %+v, err=%v", orgAttr, err)
+	}
+	projAttr, err := g.Lookup(ctx, orgAttr.Ino, "project")
+	if err != nil || !IsGitIno(projAttr.Ino) || projAttr.Kind != inofs.KindDir {
+		t.Fatalf("Lookup(project) = %+v, err=%v", projAttr, err)
+	}
+	fileAttr, err := g.Lookup(ctx, projAttr.Ino, "hello.txt")
+	if err != nil {
+		t.Fatalf("Lookup(hello.txt): %v", err)
+	}
+	if got := string(readAllAt(t, g, fileAttr.Ino)); got != "hi" {
+		t.Fatalf("hello.txt = %q, want hi", got)
+	}
+	// Verify ".." navigation from virtual workspace root resolves cleanly back to /org.
+	parentAttr, err := g.Lookup(ctx, projAttr.Ino, "..")
+	if err != nil || parentAttr.Ino != orgAttr.Ino {
+		t.Fatalf("Lookup(..) from /org/project = %+v, err=%v, want ino=%#x", parentAttr, err, orgAttr.Ino)
+	}
+}
+
+/* Workspace Writes, Sync Policies, Unlink, Rename, ViewSwitchRefusal, and Drain */
+
+func TestWorkspaceMutationsAndDrain(t *testing.T) {
+	mock, srv := newMockGitServer(t)
+	mem := inofs.NewMemFS()
+	localRoot := t.TempDir()
+	ctx := context.Background()
+
+	headSHA := "1234567890abcdef1234567890abcdef12345678"
+	baseSHA := "abcdef1234567890abcdef1234567890abcdef12"
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: "ws-rw",
+		RootPath:    "/repo",
+		HeadCommit:  headSHA,
+	})
+	mock.setTree("ws-rw", headSHA, []client.GitTreeNode{
+		{Path: "tracked.txt", Kind: "file", Mode: "100644", ObjectSHA: baseSHA, SizeBytes: 11},
+	})
+	if err := gitcache.WriteBlob(ctx, localRoot, "ws-rw", headSHA, baseSHA, []byte("hello world")); err != nil {
+		t.Fatalf("WriteBlob: %v", err)
+	}
+
+	budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+	g, err := New(mem, Config{
+		Client:     client.New(srv.URL, ""),
+		LocalRoot:  localRoot,
+		SyncPolicy: "close-sync",
+		Budget:     budget,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	// ReexecRefusal is always active; ViewSwitchRefusal is clear when idle.
+	if reason, n := g.ReexecRefusal(); reason != "git_workspace" || n != 1 {
+		t.Fatalf("ReexecRefusal = (%q, %d), want (git_workspace, 1)", reason, n)
+	}
+	if reason, n := g.ViewSwitchRefusal(); reason != "" || n != 0 {
+		t.Fatalf("idle ViewSwitchRefusal = (%q, %d), want empty", reason, n)
+	}
+
+	repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+	if err != nil {
+		t.Fatalf("Lookup(repo): %v", err)
+	}
+
+	// Buffered Create + multi-chunk WriteAt under close-sync: nothing lands on
+	// server before Flush/Drain, while local reads and Lookup see it immediately.
+	createdAttr, fh, err := g.Create(ctx, repoAttr.Ino, "notes.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR))
+	if err != nil {
+		t.Fatalf("Create(notes.txt): %v", err)
+	}
+	if reason, n := g.ViewSwitchRefusal(); reason == "" || n != 1 {
+		t.Fatalf("open ViewSwitchRefusal = (%q, %d), want non-empty/1", reason, n)
+	}
+
+	for i, chunk := range []string{"one ", "two ", "three"} {
+		if _, err := fh.WriteAt(ctx, int64(i*4), []byte(chunk)); err != nil {
+			t.Fatalf("WriteAt chunk %d: %v", i, err)
+		}
+	}
+	if ov := mock.overlaySnapshot("ws-rw"); len(ov) != 0 {
+		t.Fatalf("expected zero overlay PUTs before Flush/Drain, got %+v", ov)
+	}
+	if got := string(readAllAt(t, g, createdAttr.Ino)); got != "one two three" {
+		t.Fatalf("unflushed ReadAt = %q, want %q", got, "one two three")
+	}
+	if curAttr, err := g.GetAttr(ctx, createdAttr.Ino); err != nil || curAttr.Size != 13 {
+		t.Fatalf("unflushed GetAttr = %+v, err=%v", curAttr, err)
+	}
+
+	// Drain commits open dirty handles cleanly to the server overlay.
+	if err := g.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	ov := mock.overlaySnapshot("ws-rw")
+	if e, ok := ov["notes.txt"]; !ok || e.Op != "upsert" || string(e.Content) != "one two three" {
+		t.Fatalf("server overlay after Drain = %+v", ov)
+	}
+	if err := fh.Release(ctx); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if reason, n := g.ViewSwitchRefusal(); reason != "" || n != 0 {
+		t.Fatalf("ViewSwitchRefusal after Release = (%q, %d), want empty", reason, n)
+	}
+	// Ensure workspace write never leaked into Inner MemFS.
+	if _, err := mem.Lookup(ctx, inofs.RootIno, "repo"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("workspace write leaked into Inner MemFS: err=%v", err)
+	}
+
+	// Modify an existing HEAD-tree file in place (preload HEAD blob + patch).
+	trackedAttr, err := g.Lookup(ctx, repoAttr.Ino, "tracked.txt")
+	if err != nil {
+		t.Fatalf("Lookup(tracked.txt): %v", err)
+	}
+	tf, err := g.Open(ctx, trackedAttr.Ino, uint32(os.O_RDWR))
+	if err != nil {
+		t.Fatalf("Open(tracked.txt): %v", err)
+	}
+	if _, err := tf.WriteAt(ctx, 6, []byte("drive9")); err != nil {
+		t.Fatalf("WriteAt(tracked.txt): %v", err)
+	}
+	if err := tf.Release(ctx); err != nil {
+		t.Fatalf("Release(tracked.txt): %v", err)
+	}
+	if got := string(readAllAt(t, g, trackedAttr.Ino)); got != "hello drive9" {
+		t.Fatalf("modified tracked.txt = %q, want %q", got, "hello drive9")
+	}
+
+	// SetAttr chmod + truncate on overlay file.
+	newMode := uint32(0o755)
+	newSize := int64(5)
+	updatedAttr, err := g.SetAttr(ctx, trackedAttr.Ino, inofs.SetAttrRequest{Mode: &newMode, Size: &newSize})
+	if err != nil || updatedAttr.Mode != 0o755 || updatedAttr.Size != 5 {
+		t.Fatalf("SetAttr = %+v, err=%v", updatedAttr, err)
+	}
+	if got := string(readAllAt(t, g, trackedAttr.Ino)); got != "hello" {
+		t.Fatalf("truncated tracked.txt = %q, want hello", got)
+	}
+
+	// Rename inside workspace preserves inode and records upsert + whiteout.
+	if err := g.Rename(ctx, repoAttr.Ino, "notes.txt", repoAttr.Ino, "renamed.txt", inofs.RenameNoReplace); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	if _, err := g.Lookup(ctx, repoAttr.Ino, "notes.txt"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("old name after rename err = %v, want ErrNotFound", err)
+	}
+	renAttr, err := g.Lookup(ctx, repoAttr.Ino, "renamed.txt")
+	if err != nil || renAttr.Ino != createdAttr.Ino {
+		t.Fatalf("Lookup(renamed.txt) = %+v, err=%v, want ino=%#x", renAttr, err, createdAttr.Ino)
+	}
+	if got := string(readAllAt(t, g, renAttr.Ino)); got != "one two three" {
+		t.Fatalf("renamed.txt = %q, want %q", got, "one two three")
+	}
+	if err := g.Rename(ctx, repoAttr.Ino, "tracked.txt", repoAttr.Ino, "renamed.txt", inofs.RenameNoReplace); !errors.Is(err, inofs.ErrExist) {
+		t.Fatalf("RenameNoReplace onto existing err = %v, want ErrExist", err)
+	}
+	// Cross-workspace/outside rename must return ErrCrossDev.
+	if err := g.Rename(ctx, repoAttr.Ino, "renamed.txt", inofs.RootIno, "outside.txt", 0); !errors.Is(err, inofs.ErrCrossDev) {
+		t.Fatalf("cross-boundary Rename err = %v, want ErrCrossDev", err)
+	}
+
+	// Mkdir, nested file, non-empty Rmdir refusal, then Unlink + Rmdir.
+	subAttr, err := g.Mkdir(ctx, repoAttr.Ino, "sub", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir(sub): %v", err)
+	}
+	_, sf, err := g.Create(ctx, subAttr.Ino, "child.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR))
+	if err != nil {
+		t.Fatalf("Create(sub/child.txt): %v", err)
+	}
+	if _, err := sf.WriteAt(ctx, 0, []byte("child")); err != nil {
+		t.Fatalf("WriteAt(sub/child.txt): %v", err)
+	}
+	if err := sf.Release(ctx); err != nil {
+		t.Fatalf("Release(sub/child.txt): %v", err)
+	}
+	if err := g.Rmdir(ctx, repoAttr.Ino, "sub"); !errors.Is(err, inofs.ErrNotEmpty) {
+		t.Fatalf("Rmdir non-empty dir err = %v, want ErrNotEmpty", err)
+	}
+	if err := g.Unlink(ctx, subAttr.Ino, "child.txt"); err != nil {
+		t.Fatalf("Unlink(sub/child.txt): %v", err)
+	}
+	if err := g.Rmdir(ctx, repoAttr.Ino, "sub"); err != nil {
+		t.Fatalf("Rmdir empty dir: %v", err)
+	}
+
+	// Unlink-while-open: open handle must not republish deleted file on Release.
+	_, ufh, err := g.Create(ctx, repoAttr.Ino, "ephemeral.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR))
+	if err != nil {
+		t.Fatalf("Create(ephemeral.txt): %v", err)
+	}
+	if _, err := ufh.WriteAt(ctx, 0, []byte("ghost")); err != nil {
+		t.Fatalf("WriteAt(ephemeral.txt): %v", err)
+	}
+	if err := g.Unlink(ctx, repoAttr.Ino, "ephemeral.txt"); err != nil {
+		t.Fatalf("Unlink(ephemeral.txt): %v", err)
+	}
+	if err := ufh.Release(ctx); err != nil {
+		t.Fatalf("Release(ephemeral.txt): %v", err)
+	}
+	if _, err := g.Lookup(ctx, repoAttr.Ino, "ephemeral.txt"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("unlinked file resurrected after handle release: err=%v", err)
+	}
+}
+
+func TestWorkspaceSyncPoliciesWriteSyncAndWriteback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("write-sync", func(t *testing.T) {
+		mock, srv := newMockGitServer(t)
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: "ws-sync", RootPath: "/repo"})
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "write-sync",
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		_, fh, err := g.Create(ctx, repoAttr.Ino, "sync.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if _, err := fh.WriteAt(ctx, 0, []byte("immediate")); err != nil {
+			t.Fatalf("WriteAt: %v", err)
+		}
+		// Under write-sync, server overlay must already contain the written bytes before Flush/Release.
+		ov := mock.overlaySnapshot("ws-sync")
+		if e, ok := ov["sync.txt"]; !ok || string(e.Content) != "immediate" {
+			t.Fatalf("write-sync did not commit immediately: %+v", ov)
+		}
+		_ = fh.Release(ctx)
+	})
+
+	t.Run("writeback", func(t *testing.T) {
+		mock, srv := newMockGitServer(t)
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: "ws-wb", RootPath: "/repo"})
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "writeback",
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		attr, fh, err := g.Create(ctx, repoAttr.Ino, "wb.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if _, err := fh.WriteAt(ctx, 0, []byte("async-data")); err != nil {
+			t.Fatalf("WriteAt: %v", err)
+		}
+		if err := fh.Flush(ctx); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if err := fh.Release(ctx); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+		// Local read sees the data immediately.
+		if got := string(readAllAt(t, g, attr.Ino)); got != "async-data" {
+			t.Fatalf("ReadAt = %q, want async-data", got)
+		}
+		// Drain guarantees server persistence.
+		if err := g.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+		ov := mock.overlaySnapshot("ws-wb")
+		if e, ok := ov["wb.txt"]; !ok || string(e.Content) != "async-data" {
+			t.Fatalf("writeback overlay after Drain = %+v", ov)
+		}
+	})
+}
+
+/* Local .git Checkpoint and Atomic Restore Lifecycle */
+
+func runGitTestCmd(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, stderr.String())
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestWorkspaceGitStateCheckpointAndRestore(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	t.Setenv(gitcache.EnvGitAllowLocalRepos, "1")
+
+	mock, srv := newMockGitServer(t)
+	localRoot := t.TempDir()
+	ctx := context.Background()
+
+	// Create a real local git repository under <localRoot>/overlay/repo plus a bare remote.
+	repoDir := filepath.Join(localRoot, "overlay", "repo")
+	bareDir := filepath.Join(t.TempDir(), "remote.git")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	runGitTestCmd(t, repoDir, "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	runGitTestCmd(t, repoDir, "add", "a.txt")
+	runGitTestCmd(t, repoDir, "-c", "user.name=tester", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init")
+	baseHead := runGitTestCmd(t, repoDir, "rev-parse", "HEAD")
+	runGitTestCmd(t, repoDir, "clone", "-q", "--bare", repoDir, bareDir)
+
+	// Make a second local commit not yet pushed to bare remote so pack upload is exercised.
+	if err := os.WriteFile(filepath.Join(repoDir, "b.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile b.txt: %v", err)
+	}
+	runGitTestCmd(t, repoDir, "add", "b.txt")
+	runGitTestCmd(t, repoDir, "-c", "user.name=tester", "-c", "user.email=t@example.com", "commit", "-q", "-m", "local-only")
+	localHead := runGitTestCmd(t, repoDir, "rev-parse", "HEAD")
+
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: "ws-ckpt",
+		RootPath:    "/repo",
+		RepoURL:     "file://" + filepath.ToSlash(bareDir),
+		HeadCommit:  baseHead,
+	})
+
+	g1, err := New(inofs.NewMemFS(), Config{
+		Client:             client.New(srv.URL, ""),
+		LocalRoot:          localRoot,
+		CheckpointDebounce: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New g1: %v", err)
+	}
+	if err := g1.Start(ctx); err != nil {
+		t.Fatalf("Start g1: %v", err)
+	}
+
+	// Trigger debounced checkpoint and flush via Drain.
+	g1.ScheduleGitStateCheckpoint("/repo/.git/index")
+	if err := g1.Drain(ctx); err != nil {
+		t.Fatalf("Drain g1: %v", err)
+	}
+	if err := g1.Stop(ctx); err != nil {
+		t.Fatalf("Stop g1: %v", err)
+	}
+	if err := g1.Start(ctx); !errors.Is(err, errGitRuntimeStopped) {
+		t.Fatalf("Start after Stop err = %v, want errGitRuntimeStopped", err)
+	}
+
+	if !mock.hasState("ws-ckpt") {
+		t.Fatal("checkpoint did not upload git state archive")
+	}
+	if mock.packCount("ws-ckpt") == 0 {
+		t.Fatal("checkpoint did not upload object pack for local-only commit")
+	}
+
+	// Simulate fresh mount with empty LocalRoot and verify atomic .git restore.
+	freshLocalRoot := t.TempDir()
+	g2, err := New(inofs.NewMemFS(), Config{
+		Client:    client.New(srv.URL, ""),
+		LocalRoot: freshLocalRoot,
+	})
+	if err != nil {
+		t.Fatalf("New g2: %v", err)
+	}
+	if err := g2.Start(ctx); err != nil {
+		t.Fatalf("Start g2: %v", err)
+	}
+	defer func() { _ = g2.Stop(ctx) }()
+
+	// Calling RoutesLocalCtx synchronously ensures local .git restore completes.
+	if !g2.RoutesLocalCtx(ctx, "/repo/.git/HEAD") {
+		t.Fatal("RoutesLocalCtx(/repo/.git/HEAD) = false, want true")
+	}
+	restoredRepo := filepath.Join(freshLocalRoot, "overlay", "repo")
+	restoredHead := runGitTestCmd(t, restoredRepo, "rev-parse", "HEAD")
+	if restoredHead != localHead {
+		t.Fatalf("restored HEAD = %s, want %s", restoredHead, localHead)
+	}
+
+	// Verify blobless unknown-size (-1) HEAD-tree lookup and read via persistent cat-file --batch.
+	blobSHA := runGitTestCmd(t, restoredRepo, "rev-parse", "HEAD:b.txt")
+	mock.setTree("ws-ckpt", baseHead, []client.GitTreeNode{
+		{Path: "b.txt", Kind: "file", Mode: "100644", ObjectSHA: blobSHA, SizeBytes: -1},
+	})
+	g2.Reload(ctx)
+	repoAttr, err := g2.Lookup(ctx, inofs.RootIno, "repo")
+	if err != nil {
+		t.Fatalf("Lookup(repo) on g2: %v", err)
+	}
+	bAttr, err := g2.Lookup(ctx, repoAttr.Ino, "b.txt")
+	if err != nil {
+		t.Fatalf("Lookup(b.txt) via cat-file: %v", err)
+	}
+	if bAttr.Size != 3 {
+		t.Fatalf("resolved blobless size = %d, want 3", bAttr.Size)
+	}
+	if got := string(readAllAt(t, g2, bAttr.Ino)); got != "v2\n" {
+		t.Fatalf("cat-file ReadAt(b.txt) = %q, want %q", got, "v2\\n")
+	}
+}
+
+/* Additional Edge-Case Tests */
+
+type zeroAllocStubFS struct {
+	inofs.BaseFS
+	attr inofs.Attr
+}
+
+func (s *zeroAllocStubFS) Lookup(context.Context, uint64, string) (inofs.Attr, error) {
+	return s.attr, nil
+}
+func (s *zeroAllocStubFS) GetAttr(context.Context, uint64) (inofs.Attr, error) { return s.attr, nil }
+func (s *zeroAllocStubFS) ReadDir(context.Context, uint64) ([]inofs.DirEntry, error) {
+	return nil, nil
+}
+func (s *zeroAllocStubFS) ReadAt(context.Context, uint64, int64, []byte) (int, error)  { return 0, nil }
+func (s *zeroAllocStubFS) WriteAt(context.Context, uint64, int64, []byte) (int, error) { return 0, nil }
+func (s *zeroAllocStubFS) Flush(context.Context, uint64) error                         { return nil }
+func (s *zeroAllocStubFS) Fsync(context.Context, uint64, bool) error                   { return nil }
+func (s *zeroAllocStubFS) Start(context.Context) error                                 { return nil }
+func (s *zeroAllocStubFS) Drain(context.Context) error                                 { return nil }
+func (s *zeroAllocStubFS) Stop(context.Context) error                                  { return nil }
+
+func TestZeroWorkspaceHotPathZeroAllocs(t *testing.T) {
+	_, srv := newMockGitServer(t)
+	stub := &zeroAllocStubFS{attr: inofs.Attr{Ino: 2, Kind: inofs.KindRegular, Mode: 0o644}}
+	g, err := New(stub, Config{Client: client.New(srv.URL, "")})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	buf := make([]byte, 16)
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _ = g.Lookup(ctx, inofs.RootIno, "file")
+		_, _ = g.GetAttr(ctx, 2)
+		_, _ = g.ReadDir(ctx, inofs.RootIno)
+		_, _ = g.ReadAt(ctx, 2, 0, buf)
+		_, _ = g.WriteAt(ctx, 2, 0, buf)
+		_ = g.Flush(ctx, 2)
+		_ = g.Fsync(ctx, 2, false)
+	})
+	if allocs != 0 {
+		t.Fatalf("zero-workspace hot path allocated %.1f times per run, want 0", allocs)
+	}
+}
+
+func TestModifyInnerBaseFileAndBudgetRelease(t *testing.T) {
+	mock, srv := newMockGitServer(t)
+	mem := inofs.NewMemFS()
+	ctx := context.Background()
+
+	// Seed Inner MemFS with /repo/base.txt.
+	repoMemAttr, err := mem.Mkdir(ctx, inofs.RootIno, "repo", 0o755)
+	if err != nil {
+		t.Fatalf("mem.Mkdir: %v", err)
+	}
+	baseMemAttr, mf, err := mem.Create(ctx, repoMemAttr.Ino, "base.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR))
+	if err != nil {
+		t.Fatalf("mem.Create: %v", err)
+	}
+	if _, err := mf.WriteAt(ctx, 0, []byte("hello base")); err != nil {
+		t.Fatalf("mem.WriteAt: %v", err)
+	}
+	_ = mf.Release(ctx)
+
+	mock.addWorkspace(client.GitWorkspace{WorkspaceID: "ws-base", RootPath: "/repo"})
+	budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+	g, err := New(mem, Config{
+		Client:     client.New(srv.URL, ""),
+		SyncPolicy: "close-sync",
+		Budget:     budget,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+	if err != nil {
+		t.Fatalf("Lookup(repo): %v", err)
+	}
+	baseAttr, err := g.Lookup(ctx, repoAttr.Ino, "base.txt")
+	if err != nil || baseAttr.Ino != baseMemAttr.Ino {
+		t.Fatalf("Lookup(base.txt) = %+v, err=%v, want ino=%d", baseAttr, err, baseMemAttr.Ino)
+	}
+
+	fh, err := g.Open(ctx, baseAttr.Ino, uint32(os.O_RDWR))
+	if err != nil {
+		t.Fatalf("Open(base.txt): %v", err)
+	}
+	if _, err := fh.WriteAt(ctx, 6, []byte("git!")); err != nil {
+		t.Fatalf("WriteAt(base.txt): %v", err)
+	}
+	if budget.Used() <= 0 {
+		t.Fatal("expected positive memory budget usage while handle buffer is live")
+	}
+	if err := fh.Release(ctx); err != nil {
+		t.Fatalf("Release(base.txt): %v", err)
+	}
+	if budget.Used() != 0 {
+		t.Fatalf("memory budget not released after handle close: used=%d", budget.Used())
+	}
+
+	// Reading via GitFS sees patched overlay; Inner MemFS remains untouched.
+	if got := string(readAllAt(t, g, baseAttr.Ino)); got != "hello git!" {
+		t.Fatalf("GitFS ReadAt(base.txt) = %q, want %q", got, "hello git!")
+	}
+	if got := string(readAllAt(t, mem, baseMemAttr.Ino)); got != "hello base" {
+		t.Fatalf("Inner MemFS base.txt mutated to %q, want %q", got, "hello base")
+	}
+}
+
+func TestWorkspaceDeletionReloadAndStopRetry(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	mock, srv := newMockGitServer(t)
+	localRoot := t.TempDir()
+	ctx := context.Background()
+
+	repoDir := filepath.Join(localRoot, "overlay", "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	runGitTestCmd(t, repoDir, "init", "-q", "-b", "main")
+	runGitTestCmd(t, repoDir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "seed")
+	head := runGitTestCmd(t, repoDir, "rev-parse", "HEAD")
+
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: "ws-retry",
+		RootPath:    "/repo",
+		HeadCommit:  head,
+	})
+	mock.failState.Store(true)
+
+	g, err := New(inofs.NewMemFS(), Config{
+		Client:    client.New(srv.URL, ""),
+		LocalRoot: localRoot,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Obtain a virtual git inode, then delete the workspace and reload.
+	repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+	if err != nil || !IsGitIno(repoAttr.Ino) {
+		t.Fatalf("Lookup(repo) = %+v, err=%v", repoAttr, err)
+	}
+
+	// First Stop fails because server rejects /git-state upload; retry succeeds once server recovers.
+	if err := g.Stop(ctx); err == nil {
+		t.Fatal("expected Stop to surface failed checkpoint upload")
+	}
+	mock.failState.Store(false)
+	if err := g.Stop(ctx); err != nil {
+		t.Fatalf("retry Stop: %v", err)
+	}
+	if !mock.hasState("ws-retry") {
+		t.Fatal("retry Stop did not upload git state")
+	}
+
+	// Verify marking workspace deleted clears HasWorkspaces and stale GitIno returns ErrNotFound.
+	g2, err := New(inofs.NewMemFS(), Config{Client: client.New(srv.URL, "")})
+	if err != nil {
+		t.Fatalf("New g2: %v", err)
+	}
+	if err := g2.Start(ctx); err != nil {
+		t.Fatalf("Start g2: %v", err)
+	}
+	defer func() { _ = g2.Stop(ctx) }()
+
+	attr2, err := g2.Lookup(ctx, inofs.RootIno, "repo")
+	if err != nil || !IsGitIno(attr2.Ino) {
+		t.Fatalf("Lookup(repo) on g2 = %+v, err=%v", attr2, err)
+	}
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: "ws-retry",
+		RootPath:    "/repo",
+		Status:      "deleted",
+	})
+	g2.Reload(ctx)
+	if g2.HasWorkspaces() {
+		t.Fatal("expected HasWorkspaces() == false after workspace deleted")
+	}
+	if _, err := g2.GetAttr(ctx, attr2.Ino); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("GetAttr on stale git inode = %v, want ErrNotFound", err)
+	}
+}

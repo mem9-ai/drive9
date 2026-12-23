@@ -171,12 +171,6 @@ func buildViewRuntime(
 	if err != nil {
 		return nil, err
 	}
-	if caps, ok := shouldUseV2MainRuntime(context.Background(), localCfg, cl, remoteRoot, viewLocalRoot, binding); ok {
-		return buildV2MainRuntime(localCfg, cl, remoteRoot, actorID, binding, caps, memoryBudget, sharedCounters)
-	}
-
-	applyExtentCapabilityGate(&localCfg, cl, wantExt)
-	built := map[string]fs.Handler{}
 
 	cacheBase := localCfg.CacheDir
 	if cacheBase == "" {
@@ -191,6 +185,26 @@ func buildViewRuntime(
 			return nil, err
 		}
 	}
+
+	if caps, ok := shouldUseV2MainRuntime(context.Background(), localCfg, cl, remoteRoot, cacheBase, mountHash, binding); ok {
+		return buildV2MainRuntime(
+			localCfg,
+			cl,
+			remoteRoot,
+			actorID,
+			viewLocalRoot,
+			cacheBase,
+			mountHash,
+			readCacheHash,
+			binding,
+			caps,
+			memoryBudget,
+			sharedCounters,
+		)
+	}
+
+	applyExtentCapabilityGate(&localCfg, cl, wantExt)
+	built := map[string]fs.Handler{}
 
 	var coreExt *core.Core
 	if wantExt["core"] {

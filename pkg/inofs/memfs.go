@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -924,4 +925,34 @@ func (m *MemFS) Fallocate(_ context.Context, ino uint64, off, length int64, mode
 		node.attr.Revision++
 	}
 	return nil
+}
+
+// ResolveNodeID implements NodeIDResolver using the stable in-memory inode number.
+func (m *MemFS) ResolveNodeID(ino uint64) (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.nodes[ino]; !ok {
+		return "", false
+	}
+	if ino == RootIno {
+		return "root", true
+	}
+	return strconv.FormatUint(ino, 10), true
+}
+
+// InternNodeID implements NodeIDResolver for crash-recovery tests against MemFS.
+func (m *MemFS) InternNodeID(_ context.Context, nodeID string) (uint64, error) {
+	if nodeID == "root" {
+		return RootIno, nil
+	}
+	ino, err := strconv.ParseUint(nodeID, 10, 64)
+	if err != nil {
+		return 0, ErrNotFound
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.nodes[ino]; !ok {
+		return 0, ErrNotFound
+	}
+	return ino, nil
 }

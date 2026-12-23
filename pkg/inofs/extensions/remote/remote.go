@@ -39,11 +39,12 @@ type FS struct {
 }
 
 var (
-	_ inofs.Filesystem   = (*FS)(nil)
-	_ inofs.BatchCreator = (*FS)(nil)
-	_ inofs.BatchWriter  = (*FS)(nil)
-	_ inofs.BatchReader  = (*FS)(nil)
-	_ inofs.EventSource  = (*FS)(nil)
+	_ inofs.Filesystem     = (*FS)(nil)
+	_ inofs.BatchCreator   = (*FS)(nil)
+	_ inofs.BatchWriter    = (*FS)(nil)
+	_ inofs.BatchReader    = (*FS)(nil)
+	_ inofs.EventSource    = (*FS)(nil)
+	_ inofs.NodeIDResolver = (*FS)(nil)
 )
 
 // New constructs a /v2/meta/* remote filesystem. Call Start before issuing
@@ -996,4 +997,37 @@ func (f *FS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, e
 		}
 	}
 	return out, nil
+}
+
+// ResolveNodeID implements inofs.NodeIDResolver, exposing the persistent server
+// node_id for a locally interned inode so writeback crash-recovery WAL entries
+// survive process restarts.
+func (f *FS) ResolveNodeID(ino uint64) (string, bool) {
+	return f.nodes.nodeID(ino)
+}
+
+// InternNodeID implements inofs.NodeIDResolver, resolving a persisted server
+// node_id back into a live local inode on mount startup recovery.
+func (f *FS) InternNodeID(ctx context.Context, nodeID string) (uint64, error) {
+	if nodeID == "" {
+		return 0, inofs.ErrInvalid
+	}
+	if existing, ok := f.nodes.inoOf(nodeID); ok {
+		return existing, nil
+	}
+	rootID, _ := f.nodes.nodeID(inofs.RootIno)
+	if nodeID == rootID {
+		return inofs.RootIno, nil
+	}
+	start := time.Now()
+	resp, err := f.cfg.Client.V2MetaGetAttr(ctx, client.V2MetaGetAttrRequest{
+		View:   f.cfg.View,
+		NodeID: nodeID,
+	})
+	f.recordOp("stat", err, start, 0)
+	if err != nil {
+		return 0, mapError(err)
+	}
+	attr := f.nodes.intern(resp.Attr, 0)
+	return attr.Ino, nil
 }

@@ -91,6 +91,14 @@ type QueueMetrics interface {
 	QueueStats() Stats
 }
 
+// NodeIDResolver maps volatile local inode numbers to persistent backend node
+// identifiers and back across process restarts (used by writeback crash
+// recovery).
+type NodeIDResolver interface {
+	ResolveNodeID(ino uint64) (string, bool)
+	InternNodeID(ctx context.Context, nodeID string) (uint64, error)
+}
+
 // Unwrapper allows walking a composed Filesystem chain to locate optional interfaces.
 type Unwrapper interface {
 	Unwrap() Filesystem

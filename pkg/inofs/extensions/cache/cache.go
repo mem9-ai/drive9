@@ -78,6 +78,12 @@ func New(inner inofs.Filesystem, cfg Config) *CacheFS {
 // CacheGen returns the current invalidation generation counter (for diagnostics/tests).
 func (c *CacheFS) CacheGen() uint64 { return c.cacheGen.Load() }
 
+func (c *CacheFS) recordCacheHit(kind string, hit bool) {
+	if c.cfg.Perf != nil {
+		c.cfg.Perf.RecordCacheHit(kind, hit)
+	}
+}
+
 func (c *CacheFS) spawnBG(fn func(context.Context)) {
 	c.bgMu.Lock()
 	if c.bgStopped {
@@ -242,10 +248,10 @@ func (c *CacheFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequ
 func (c *CacheFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
 	now := time.Now()
 	if entries, ok := c.meta.getDir(ino, now); ok {
-		c.cfg.Perf.RecordCacheHit("dir", true)
+		c.recordCacheHit("dir", true)
 		return entries, nil
 	}
-	c.cfg.Perf.RecordCacheHit("dir", false)
+	c.recordCacheHit("dir", false)
 
 	startGen := c.cacheGen.Load()
 	entries, err := c.Inner.ReadDir(ctx, ino)
@@ -433,6 +439,12 @@ func (c *CacheFS) Rename(ctx context.Context, oldParent uint64, oldName string, 
 	return err
 }
 
+type blockResult struct {
+	data    []byte
+	err     error
+	fetched bool
+}
+
 func (c *CacheFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
 	if off < 0 {
 		return 0, inofs.ErrInvalid
@@ -444,13 +456,148 @@ func (c *CacheFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte)
 		return c.Inner.ReadAt(ctx, ino, off, dst)
 	}
 	bs := c.data.blockSize()
-	bypassLimit := max(c.cfg.MaxDataBytes/4, bs)
+	bypassLimit := max(c.cfg.MaxDataBytes/4, int64(c.cfg.ParallelReadConcurrency)*bs)
 	if int64(len(dst)) > bypassLimit {
 		return c.Inner.ReadAt(ctx, ino, off, dst)
 	}
 
 	firstBlock := off / bs
 	lastBlock := (off + int64(len(dst)) - 1) / bs
+	if firstBlock == lastBlock || c.cfg.ParallelReadConcurrency <= 1 {
+		return c.readBlocksSequential(ctx, ino, off, dst, firstBlock, lastBlock, bs)
+	}
+
+	now := time.Now()
+	var knownRev int64
+	var knownSize int64
+	if attr, ok := c.meta.getAttr(ino, now); ok {
+		knownRev = attr.Revision
+		knownSize = attr.Size
+		if knownSize > 0 {
+			maxBlk := (knownSize - 1) / bs
+			if maxBlk >= firstBlock && lastBlock > maxBlk {
+				lastBlock = maxBlk
+			}
+		}
+	}
+	if firstBlock == lastBlock {
+		return c.readBlocksSequential(ctx, ino, off, dst, firstBlock, lastBlock, bs)
+	}
+
+	numBlocks := int(lastBlock - firstBlock + 1)
+	results := make([]blockResult, numBlocks)
+	misses := make([]int, 0, numBlocks)
+
+	// Fast L1 probe before launching parallel fetches.
+	for i := range numBlocks {
+		blkIdx := firstBlock + int64(i)
+		data, hit, stale := c.data.get(ino, blkIdx, knownRev, now)
+		if stale {
+			c.data.invalidateInode(ino)
+			misses = misses[:0]
+			for j := range numBlocks {
+				results[j] = blockResult{}
+				misses = append(misses, j)
+			}
+			break
+		}
+		if hit {
+			c.recordCacheHit("read", true)
+			results[i] = blockResult{data: data, fetched: true}
+			if len(misses) == 0 && int64(len(data)) < bs {
+				numBlocks = i + 1
+				results = results[:numBlocks]
+				break
+			}
+			continue
+		}
+		misses = append(misses, i)
+	}
+
+	if len(misses) == 1 {
+		idx := misses[0]
+		c.recordCacheHit("read", false)
+		data, err := c.fetchBlockUncached(ctx, ino, firstBlock+int64(idx), knownRev, knownSize)
+		results[idx] = blockResult{data: data, err: err, fetched: true}
+	} else if len(misses) > 1 {
+		workers := min(c.cfg.ParallelReadConcurrency, len(misses))
+		jobs := make(chan int, len(misses))
+		for _, idx := range misses {
+			jobs <- idx
+		}
+		close(jobs)
+
+		var firstFailed atomic.Bool
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if firstFailed.Load() {
+						return
+					}
+					if err := ctx.Err(); err != nil {
+						results[idx] = blockResult{err: err, fetched: true}
+						return
+					}
+					c.recordCacheHit("read", false)
+					blkIdx := firstBlock + int64(idx)
+					data, err := c.fetchBlockUncached(ctx, ino, blkIdx, knownRev, knownSize)
+					results[idx] = blockResult{data: data, err: err, fetched: true}
+					if err != nil && idx == 0 {
+						firstFailed.Store(true)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	written := 0
+	actualLast := firstBlock
+	var actualLastLen int64
+	for i := range numBlocks {
+		res := results[i]
+		if !res.fetched {
+			if written > 0 {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			break
+		}
+		if res.err != nil {
+			if written > 0 {
+				break
+			}
+			return 0, res.err
+		}
+		blkIdx := firstBlock + int64(i)
+		actualLast = blkIdx
+		actualLastLen = int64(len(res.data))
+		inBlkOff := int64(0)
+		if blkIdx == firstBlock {
+			inBlkOff = off - blkIdx*bs
+		}
+		if inBlkOff >= int64(len(res.data)) {
+			break
+		}
+		n := copy(dst[written:], res.data[inBlkOff:])
+		written += n
+		if written >= len(dst) || int64(len(res.data)) < bs {
+			break
+		}
+	}
+
+	if written > 0 {
+		c.maybeSpawnReadahead(ino, firstBlock, actualLast, actualLastLen)
+	}
+	return written, nil
+}
+
+func (c *CacheFS) readBlocksSequential(ctx context.Context, ino uint64, off int64, dst []byte, firstBlock, lastBlock, bs int64) (int, error) {
 	written := 0
 	actualLast := firstBlock
 	var actualLastLen int64
@@ -536,7 +683,7 @@ func (c *CacheFS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem
 		c.data.invalidateInode(attr.Ino)
 		c.putAttrIfNewer(attr, now)
 		if len(item.Data) > 0 && int64(len(item.Data)) <= c.data.blockSize() && attr.Size == int64(len(item.Data)) {
-			c.data.put(attr.Ino, 0, attr.Revision, item.Data, now)
+			c.data.put(attr.Ino, 0, attr.Revision, attr.Size, item.Data, now)
 		}
 	}
 	c.cacheGen.Add(1)
