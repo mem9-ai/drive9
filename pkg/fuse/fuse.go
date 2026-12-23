@@ -720,12 +720,13 @@ func (f *FS) stampOwner(ino uint64, caller fs.Caller) {
 }
 
 type deferredUnlink struct {
-	resourceID    string
-	retryOnActive bool // guarded by the entry lock
-	once          sync.Once
-	lockCh        chan struct{}
-	path          string
-	ino           uint64
+	resourceID     string
+	neverPublished bool // prepare-time proof that the original create never published
+	retryOnActive  bool // guarded by the entry lock
+	once           sync.Once
+	lockCh         chan struct{}
+	path           string
+	ino            uint64
 }
 
 func (d *deferredUnlink) sem() chan struct{} {
@@ -889,7 +890,7 @@ func (f *FS) runDeferredUnlinkLocked(parentCtx context.Context, pending *deferre
 	if cur, ok := f.inodes.GetInode(path); !ok || cur == pending.ino {
 		ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 		defer cancel()
-		op := &fs.Op{Kind: fs.OpUnlink, Path: path}
+		op := &fs.Op{Kind: fs.OpUnlink, Path: path, DeferredUnlinkNeverPublished: pending.neverPublished}
 		if f.layerFence == nil && f.statusClient.ViewBinding().LayerID == "" {
 			op.DeferredUnlinkID = &pending.resourceID
 		}
@@ -2791,13 +2792,14 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 			commitUnlink   func(func() bool, func() bool) error
 			finalizeUnlink func()
 			abortUnlink    func()
+			neverPublished func() bool
 			finishLegacy   func(bool) error
 		)
 		for _, h := range f.chain.Handlers() {
 			if prep, ok := h.(interface {
-				PrepareOpenUnlink(string, string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func())
+				PrepareOpenUnlink(string, string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func(), func() bool)
 			}); ok {
-				acquireLock, commitUnlink, finalizeUnlink, abortUnlink = prep.PrepareOpenUnlink(child, survivor)
+				acquireLock, commitUnlink, finalizeUnlink, abortUnlink, neverPublished = prep.PrepareOpenUnlink(child, survivor)
 				break
 			}
 			if prep, ok := h.(interface {
@@ -2870,6 +2872,11 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 				_ = finishLegacy(false)
 			}
 			return gofuse.Status(syscall.EROFS)
+		}
+		if neverPublished != nil {
+			// Must run while acquireLock still holds the writeback path lock and
+			// before commitUnlink clears pending/landed state.
+			pending.neverPublished = neverPublished()
 		}
 		if commitUnlink != nil {
 			if err := commitUnlink(isFenced, linearizeNoWAL); err != nil {

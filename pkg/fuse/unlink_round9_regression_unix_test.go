@@ -37,8 +37,8 @@ type round9UnlinkHook struct {
 	beforeCommit  func()
 }
 
-func (h *round9UnlinkHook) PrepareOpenUnlink(path, survivor string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func()) {
-	acquire, commit, finalize, abort := h.Writeback.PrepareOpenUnlink(path, survivor)
+func (h *round9UnlinkHook) PrepareOpenUnlink(path, survivor string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func(), func() bool) {
+	acquire, commit, finalize, abort, neverPublished := h.Writeback.PrepareOpenUnlink(path, survivor)
 	wrapAcquire := func(aborted func() bool) error {
 		if h.beforeAcquire != nil {
 			h.beforeAcquire()
@@ -55,7 +55,7 @@ func (h *round9UnlinkHook) PrepareOpenUnlink(path, survivor string) (func(func()
 		}
 		return commit(aborted, linearizeNoWAL)
 	}
-	return wrapAcquire, wrapCommit, finalize, abort
+	return wrapAcquire, wrapCommit, finalize, abort, neverPublished
 }
 
 func assertSwitchGatesClean(t *testing.T, f *FS) {

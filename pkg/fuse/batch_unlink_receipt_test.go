@@ -22,10 +22,12 @@ func TestCreatedMainDeferredUnlinkUsesCommitIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name, policy                                       string
 		batch, quotaFailed, syncOpen, replace, omitReceipt bool
+		head404                                            bool
 	}{
 		{name: "single", policy: "writeback"},
 		{name: "single_replaced", policy: "writeback", replace: true},
 		{name: "single_missing_receipt", policy: "writeback", replace: true, omitReceipt: true},
+		{name: "single_missing_receipt_head_404", policy: "writeback", omitReceipt: true, head404: true},
 		{name: "writeback_fsync_open", policy: "writeback", syncOpen: true},
 		{name: "close_sync_fsync_open", policy: "close-sync", syncOpen: true},
 		{name: "batch", policy: "writeback", batch: true, replace: true},
@@ -36,10 +38,14 @@ func TestCreatedMainDeferredUnlinkUsesCommitIdentity(t *testing.T) {
 			b := testbackend.NewBackend()
 			var batchCalls, items, singles, deletes atomic.Int32
 			var expectedID atomic.Value
+			var armHead404 atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.URL.Path == "/v1/status":
 					_, _ = w.Write([]byte(`{"status":"active","inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true}}`))
+					return
+				case r.Method == http.MethodHead && tc.head404 && r.URL.Path == "/v1/fs"+path && armHead404.CompareAndSwap(true, false):
+					w.WriteHeader(http.StatusNotFound)
 					return
 				case r.URL.Path == "/v1/fs:batch-write":
 					batchCalls.Add(1)
@@ -182,14 +188,26 @@ func TestCreatedMainDeferredUnlinkUsesCommitIdentity(t *testing.T) {
 				b.Seed(path, []byte("replacement"))
 				b.ObjectID(path)
 			}
+			if tc.head404 {
+				armHead404.Store(true)
+			}
 			releaseUnlinkFixture(f, out)
 			drain = f.Drain(ctx)
 			if tc.omitReceipt {
-				if !f.isDeferredUnlink(path) || deletes.Load() != 0 || drain.OK {
-					t.Fatalf("missing receipt: deferred=%v deletes=%d Drain=%t (%s)", f.isDeferredUnlink(path), deletes.Load(), drain.OK, drain.Error)
+				for i := 0; i < 2; i++ {
+					if i > 0 {
+						drain = f.Drain(ctx)
+					}
+					if !f.isDeferredUnlink(path) || deletes.Load() != 0 || drain.OK {
+						t.Fatalf("missing receipt Drain %d: deferred=%v deletes=%d Drain=%t (%s)", i+1, f.isDeferredUnlink(path), deletes.Load(), drain.OK, drain.Error)
+					}
 				}
-				if node, ok := b.Node(path); !ok || string(node.Data) != "replacement" {
-					t.Fatalf("replacement changed without a receipt: %+v", node)
+				if tc.replace {
+					if node, ok := b.Node(path); !ok || string(node.Data) != "replacement" {
+						t.Fatalf("replacement changed without a receipt: %+v", node)
+					}
+				} else if node, ok := b.Node(path); !ok || string(node.Data) != "original" || b.ObjectID(path) != id {
+					t.Fatalf("original changed without a receipt: %+v id=%q want=%q", node, b.ObjectID(path), id)
 				}
 				return
 			}
@@ -210,6 +228,75 @@ func TestCreatedMainDeferredUnlinkUsesCommitIdentity(t *testing.T) {
 					t.Fatalf("recreate: %v", st)
 				}
 				releaseUnlinkFixture(f, recreated)
+			}
+		})
+	}
+}
+
+func TestDeferredUnlinkUnpublishedLocalCreateSettles(t *testing.T) {
+	for _, write := range []bool{false, true} {
+		name := "empty"
+		if write {
+			name = "unflushed_write"
+		}
+		t.Run(name, func(t *testing.T) {
+			b := testbackend.NewBackend()
+			var puts, deletes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v1/status":
+					_, _ = w.Write([]byte(`{"status":"active","inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true}}`))
+					return
+				case r.Method == http.MethodPut:
+					puts.Add(1)
+				case r.Method == http.MethodDelete:
+					deletes.Add(1)
+				}
+				b.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+			cfg := MountConfig{
+				Server: server.URL, MountPoint: t.TempDir(), CacheDir: t.TempDir(),
+				Extensions:  []string{"core", "writeback", "specials", "cache"},
+				WritePolicy: "writeback", SyncMode: "strict", WritebackLazyStaging: true,
+				WriteBackBatchWindow: 120 * time.Millisecond, WriteBackBatchMaxFiles: 32,
+				WriteBackBatchMaxBytes: 1 << 20, UploadConcurrency: 1, WriteCacheFreeRatio: -1,
+			}
+			rt, err := buildViewRuntime(cfg, client.New(server.URL, ""), "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rt.stop(context.Background()) })
+			f := rt.fs
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			in := exclusiveCreateInput()
+			in.Flags = uint32(syscall.O_CREAT | syscall.O_RDWR | syscall.O_TRUNC)
+			var out gofuse.CreateOut
+			if st := f.Create(nil, in, "file", &out); st != gofuse.OK {
+				t.Fatalf("Create: %v", st)
+			}
+			if write {
+				if _, st := f.Write(nil, &gofuse.WriteIn{InHeader: gofuse.InHeader{NodeId: out.NodeId}, Fh: out.Fh}, []byte("local-only")); st != gofuse.OK {
+					t.Fatalf("Write: %v", st)
+				}
+			}
+			if st := f.Unlink(nil, rootHeader(), "file"); st != gofuse.OK {
+				t.Fatalf("Unlink: %v", st)
+			}
+			releaseUnlinkFixture(f, out)
+			if drain := f.Drain(ctx); !drain.OK {
+				t.Fatalf("Drain: %+v", drain)
+			}
+			if f.isDeferredUnlink("/file") {
+				t.Fatal("deferred unlink remained")
+			}
+			if puts.Load() != 0 || deletes.Load() != 0 {
+				t.Fatalf("remote traffic puts=%d deletes=%d, want none", puts.Load(), deletes.Load())
+			}
+			if _, ok := b.Node("/file"); ok {
+				t.Fatal("unpublished local file appeared remotely")
 			}
 		})
 	}

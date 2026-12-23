@@ -121,9 +121,9 @@ type publishedUnlinkGuardSpy struct {
 	prepared atomic.Int32
 }
 
-func (s *publishedUnlinkGuardSpy) PrepareOpenUnlink(string, string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func()) {
+func (s *publishedUnlinkGuardSpy) PrepareOpenUnlink(string, string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func(), func() bool) {
 	s.prepared.Add(1)
-	return nil, nil, nil, nil
+	return nil, nil, nil, nil, nil
 }
 
 func TestPublishedReadOnlyUnlinkRefusesOpenHandleBeforeWAL(t *testing.T) {

@@ -277,7 +277,7 @@ func TestPrepareOpenUnlinkAbortReenqueuesOverDyingCanceledInFlightEntry(t *testi
 		t.Fatal("timed out waiting for initial CommitQueue PUT to start")
 	}
 
-	acquireLock, _, _, abort := wb.PrepareOpenUnlink(targetPath, "")
+	acquireLock, _, _, abort, _ := wb.PrepareOpenUnlink(targetPath, "")
 	if err := acquireLock(nil); err != nil {
 		t.Fatalf("acquireLock: %v", err)
 	}

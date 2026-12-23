@@ -1608,11 +1608,14 @@ func (w *Writeback) WaitPathUnlinkUploads(p string) { w.waitUploaderPath(p) }
 //  4. abort (runs on lease-loss or pre-commit failure): preserves any stripped
 //     queued entry as PendingConflict on rollback, releases path lock(s), and
 //     closes unused prepared tempfiles.
+//  5. neverPublished reports, after acquireLock and before commit, whether the
+//     open create is proven unpublished and may settle an empty-ID 404 locally.
 func (w *Writeback) PrepareOpenUnlink(p, survivor string) (
 	acquireLock func(aborted func() bool) error,
 	commit func(aborted func() bool, linearizeNoWAL func() bool) error,
 	finalize func(),
 	abort func(),
+	neverPublished func() bool,
 ) {
 	hasSurvivor := survivor != "" && survivor != p
 	var (
@@ -2219,7 +2222,8 @@ func (w *Writeback) PrepareOpenUnlink(p, survivor string) (
 			w.uploader.Submit(survivor)
 		}
 	}
-	return acquireLock, commit, finalize, abort
+	neverPublished = func() bool { return w.openUnlinkNeverPublished(p) }
+	return acquireLock, commit, finalize, abort, neverPublished
 }
 
 // PreparePathUnlink captures live readers and waits for active transfers
@@ -2232,7 +2236,7 @@ func (w *Writeback) PreparePathUnlink(p string, hasSurvivor bool) func(bool) err
 	if hasSurvivor && w.survivorOf != nil {
 		survivor, _ = w.survivorOf(p)
 	}
-	acquireLock, commit, finalize, abort := w.PrepareOpenUnlink(p, survivor)
+	acquireLock, commit, finalize, abort, _ := w.PrepareOpenUnlink(p, survivor)
 	return func(doCommit bool) error {
 		if !doCommit {
 			abort()
@@ -3656,7 +3660,12 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				statErr = nil
 			}
 		}
-		if statErr != nil {
+		// Empty Main deferred IDs have no identity proof. Only a prepare-time
+		// proof that the create never published may retire the intent on a 404;
+		// otherwise fall through so Core rejects the empty conditional ID and
+		// the pending entry remains.
+		allowLocalDiscard := invalidPath || op.DeferredUnlinkID == nil || *op.DeferredUnlinkID != "" || op.DeferredUnlinkNeverPublished
+		if statErr != nil && allowLocalDiscard {
 			if w.rolledBack.Load() {
 				rollback()
 				return fs.Result{}, errLayerRolledBack
@@ -9547,6 +9556,44 @@ func (w *Writeback) hasPendingLocalState(path string) bool {
 		}
 	}
 	return w.opts.Staging != nil && w.opts.Staging.Pending.HasPending(path)
+}
+
+// openUnlinkNeverPublished proves that an open path is still an unflushed local
+// create and no upload could have published it. The facade calls it after
+// acquireLock has waited out in-flight work and before commit clears state.
+// It is deliberately conservative: any pending, staged, uploaded, or non-new
+// handle returns false, keeping the unlink pending.
+func (w *Writeback) openUnlinkNeverPublished(p string) bool {
+	if w == nil || p == "" || w.everLanded(p) || w.hasPendingLocalState(p) {
+		return false
+	}
+	if w.queue != nil && w.queue.HasPath(p) {
+		return false
+	}
+	if w.uploader != nil && w.uploader.IsQueuedOrActive(p) {
+		return false
+	}
+	w.regMu.Lock()
+	set := w.liveByPath[p]
+	handles := make([]*bufferingHandle, 0, len(set))
+	for h := range set {
+		handles = append(handles, h)
+	}
+	w.regMu.Unlock()
+	if len(handles) == 0 {
+		return false
+	}
+	for _, h := range handles {
+		h.mu.Lock()
+		pure := h.path == p && h.isNew && !h.landed && !h.unlinked && !h.closed &&
+			h.extent == nil && !h.stagedToCache && h.stagedHist == 0 && h.submitDone == nil &&
+			!h.conflictRejected
+		h.mu.Unlock()
+		if !pure {
+			return false
+		}
+	}
+	return true
 }
 
 // hasLiveUnlandedCreate reports whether any open, non-unlinked handle at path
