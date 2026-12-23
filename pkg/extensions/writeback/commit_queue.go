@@ -29,6 +29,7 @@ const (
 const shadowSpillCompareChunk = 8 << 20
 
 var errCommitPostUpload = errors.New("commit post-upload step failed")
+var errBatchPostCommit = errors.New("batch write committed with a post-commit error")
 
 var errCommitPayloadStale = errors.New("commit payload generation is stale")
 
@@ -82,6 +83,7 @@ type CommitEntry struct {
 	// which is stronger than comparing revisions: a revision can legitimately
 	// advance for reasons unrelated to who wrote the bytes.
 	LandedResourceID string
+	batchCreated     bool
 	// A refused chmod owns only the metadata step for this exact upload.
 	modeRetryRev int64
 	// ExtentCommitted reports that this entry landed through the extent
@@ -1546,6 +1548,12 @@ func isBatchWriteUnsupported(err error) bool {
 	return statusErr.StatusCode == http.StatusNotFound || statusErr.StatusCode == http.StatusMethodNotAllowed
 }
 
+// A Main batch item with a revision and an ID has committed, even if quota
+// bookkeeping failed. Leave other item failures on their existing retry path.
+func batchCommittedIdentity(result client.BatchWriteResult) bool {
+	return result.ResourceID != "" && result.Revision > 0 && (result.OK() || result.Status == http.StatusInternalServerError)
+}
+
 func batchWriteResultError(result client.BatchWriteResult) error {
 	return &client.StatusError{StatusCode: result.Status, Code: result.Code, Message: result.Error}
 }
@@ -2794,10 +2802,26 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 	failed := make([]failedBatchEntry, 0)
 	for i, result := range results {
 		entry := entries[i]
+		committed := batchCommittedIdentity(result) && cq.client.ViewBinding().LayerID == ""
+		if committed {
+			entry.LandedResourceID = result.ResourceID
+			entry.batchCreated = remoteItems[i].ExpectedRevision == 0
+		}
 		if cq.isEntryCanceled(entry) {
+			if committed && cq.OnUploaded != nil {
+				cq.OnUploaded(entry, result.Revision)
+			}
 			cq.removeFromQueue(entry)
 			cq.endInFlight(entry)
 			safeLogPrintf("commit queue: entry for %s was canceled after batch upload, skipping cleanup to preserve newer staged data", entry.Path)
+			continue
+		}
+		if committed && !result.OK() {
+			if cq.OnUploaded != nil {
+				cq.OnUploaded(entry, result.Revision)
+			}
+			cq.onCommitTerminalFailure(entry, fmt.Errorf("%w: %w", errBatchPostCommit, batchWriteResultError(result)))
+			cq.endInFlight(entry)
 			continue
 		}
 		if result.OK() {
@@ -3919,7 +3943,7 @@ func (cq *CommitQueue) unsettledPublication() error {
 	cq.mu.Lock()
 	defer cq.mu.Unlock()
 	for _, failure := range cq.terminalFailures {
-		if errors.Is(failure.err, errUnsettledMode) || errors.Is(failure.err, errRefusedAtShutdown) {
+		if errors.Is(failure.err, errUnsettledMode) || errors.Is(failure.err, errRefusedAtShutdown) || errors.Is(failure.err, errBatchPostCommit) {
 			return failure.err
 		}
 	}

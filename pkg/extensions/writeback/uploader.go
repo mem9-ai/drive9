@@ -47,6 +47,7 @@ type StagingGens struct {
 	ShadowGen          staging.ContentGen
 	TerminalFailureSeq uint64
 	ClassicEpoch       uint64
+	Inode              uint64
 }
 
 // SnapshotStagingGensFunc snapshots the pendingIndex and shadowStore
@@ -100,6 +101,8 @@ type WriteBackUploader struct {
 	// landing can clear exactly the failures it predates.
 	TerminalFailureSeq func(localPath string) uint64
 	OnSuccess          WriteBackSuccessFunc
+	onResourceCreated  func(path string, ino uint64, id string)
+	onBatchCommitError func(path string, err error)
 	// OnReadOnly receives an async 403 FS_READ_ONLY refusal immediately so
 	// the facade can stop admitting writes before its status refresh finishes.
 	OnReadOnly func(error)
@@ -721,6 +724,11 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		if ferr := u.pendingStagedViewLoss(localPath); ferr != nil {
 			return 0, nil, fmt.Errorf("staged image for %s was lost after an earlier failure: %w", localPath, ferr)
 		}
+		if u.TerminalFailureForPath != nil {
+			if err := u.TerminalFailureForPath(localPath); errors.Is(err, errBatchPostCommit) {
+				return 0, nil, err
+			}
+		}
 		return 0, nil, nil
 	case staging.StagedViewPendingChmod:
 		if err := u.applyPendingChmod(ctx, localPath, meta, meta.Generation, true); err != nil {
@@ -1207,6 +1215,22 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 	retryFailed := make([]string, 0)
 	for i, res := range results {
 		c := cands[i]
+		if batchCommittedIdentity(res) && u.client.ViewBinding().LayerID == "" {
+			if c.expectedRev == 0 && u.onResourceCreated != nil {
+				u.onResourceCreated(c.path, c.stagingGens.Inode, res.ResourceID)
+			}
+			if !res.OK() {
+				// Retire the confirmed bytes without discarding a new image.
+				if u.cache.RemoveIfGeneration(c.path, c.gen) && u.onBatchCommitError != nil {
+					u.onBatchCommitError(c.path, fmt.Errorf("%w: %w", errBatchPostCommit, batchWriteResultError(res)))
+				}
+				if u.perf != nil {
+					u.perf.uploaderFailure.add(1)
+				}
+				c.release()
+				continue
+			}
+		}
 		if !res.OK() {
 			if resultErr := batchWriteResultError(res); isFSReadOnlyError(resultErr) {
 				u.refusal.note(resultErr, u.OnReadOnly)

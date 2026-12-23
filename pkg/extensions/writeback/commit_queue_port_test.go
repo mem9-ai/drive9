@@ -3575,3 +3575,75 @@ func newEnabledPerfForTests() *fusePerfCounters {
 	p.enabled.Store(true)
 	return p
 }
+
+func TestCommitQueueBatchReceiptDoesNotReplayConfirmedQuotaFailure(t *testing.T) {
+	var batches, singles atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/status":
+			_, _ = w.Write([]byte(`{"inline_threshold":51200}`))
+		case "/v1/fs:batch-write":
+			batches.Add(1)
+			_, _ = w.Write([]byte(`{"results":[{"path":"/a","status":500,"revision":1,"resource_id":"committed","error":"quota bookkeeping"},{"path":"/b","status":200,"revision":1,"resource_id":"sibling"}]}`))
+		default:
+			singles.Add(1)
+			http.Error(w, "unexpected fallback", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(ts.Close)
+	st, err := staging.NewStaging(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	cl := newTestClient(ts.URL)
+	cl.Warm(t.Context())
+	q := NewCommitQueue(cl, st.Shadow, st.Pending, st.Journal, 1, 8)
+	q.ConfigureBatchWrite(120*time.Millisecond, 8, client.MaxBatchWriteBytes)
+	t.Cleanup(q.DrainAll)
+	received := make(chan string, 2)
+	q.OnUploaded = func(entry *CommitEntry, rev int64) {
+		if !entry.batchCreated || rev != 1 {
+			t.Errorf("receipt for %s: create=%v rev=%d", entry.Path, entry.batchCreated, rev)
+		}
+		received <- entry.LandedResourceID
+	}
+	for _, path := range []string{"/a", "/b"} {
+		if err := st.Shadow.WriteFull(path, []byte("x"), 0); err != nil {
+			t.Fatal(err)
+		}
+		pendingGen, err := st.Pending.PutWithBaseRev(path, 1, staging.PendingNew, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry := &CommitEntry{
+			Path: path, Size: 1, Kind: staging.PendingNew,
+			PendingIndexGen: pendingGen, ShadowGen: st.Shadow.ActiveGeneration(path),
+		}
+		if err := q.Enqueue(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := q.WaitIdle(ctx); err == nil || !strings.Contains(err.Error(), "quota bookkeeping") {
+		t.Fatalf("quota error = %v", err)
+	}
+	if batches.Load() != 1 || singles.Load() != 0 {
+		t.Fatalf("batches=%d singles=%d", batches.Load(), singles.Load())
+	}
+	for _, want := range []string{"committed", "sibling"} {
+		select {
+		case actual := <-received:
+			if actual != want {
+				t.Fatalf("receipt = %q, want %q", actual, want)
+			}
+		default:
+			t.Fatalf("missing receipt %q", want)
+		}
+	}
+	meta, ok := st.Pending.GetMeta("/a")
+	if !ok || meta.Kind != staging.PendingConflict || !st.Shadow.Has("/a") || st.Pending.HasPending("/b") {
+		t.Fatalf("quota failure staging: %+v", meta)
+	}
+}

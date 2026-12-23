@@ -436,15 +436,18 @@ type BatchWriteItem struct {
 // (or omitted). Other authorized content-only items may still commit. Backend
 // errors never map to 403; post-commit errors preserve their committed revision.
 // Only that per-item 403/0 is a definite authorization non-commit. Top-level
-// errors and other per-item errors do not establish whether content committed.
+// errors and item errors without a commit receipt do not establish whether
+// content committed. In Main, ResourceID with a positive Revision identifies
+// the committed object even when post-commit bookkeeping returns item status 500.
 // The server contract was introduced in https://github.com/tidbcloud/fs/pull/189;
 // see docs/design/fuse-durability-policy.md for client fallback semantics.
 type BatchWriteResult struct {
-	Path     string `json:"path"`
-	Status   int    `json:"status"`
-	Error    string `json:"error,omitempty"`
-	Code     string `json:"code,omitempty"`
-	Revision int64  `json:"revision,omitempty"`
+	Path       string `json:"path"`
+	Status     int    `json:"status"`
+	Error      string `json:"error,omitempty"`
+	Code       string `json:"code,omitempty"`
+	Revision   int64  `json:"revision,omitempty"`
+	ResourceID string `json:"resource_id,omitempty"` // Main object whose write was confirmed committed
 }
 
 // OK reports whether the per-path batch write result is successful.

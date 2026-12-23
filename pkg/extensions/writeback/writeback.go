@@ -905,6 +905,7 @@ func New(opts Options) (*Writeback, error) {
 				gens.TerminalFailureSeq = w.queue.PathTerminalFailureSeq(path)
 			}
 			gens.ClassicEpoch = w.currentClassicEpoch()
+			gens.Inode = w.fileInoOf(path, 0, false)
 			return gens
 		}
 		up.ResolveConflict = func(path string, meta *staging.WriteBackMeta, data []byte, conflictedBase int64) (int64, bool) {
@@ -955,6 +956,12 @@ func New(opts Options) (*Writeback, error) {
 			// payload with another's revision and let a later conflict
 			// "prove" the wrong image.
 			w.landedAt(path, committedRev, int64(len(data)), crc32.ChecksumIEEE(data), data)
+		}
+		up.onResourceCreated = w.publishCreatedResource
+		up.onBatchCommitError = func(path string, err error) {
+			if w.queue != nil {
+				w.queue.RecordTerminalFailureForPath(path, err)
+			}
 		}
 		up.OnSuccess = func(meta staging.WriteBackMeta, committedRev int64, gens StagingGens) {
 			unlock := w.pathLocks.lock(meta.Path)
@@ -1037,6 +1044,11 @@ func New(opts Options) (*Writeback, error) {
 		// success settles the committed entry in place (Landed carries the
 		// size for the inode/dir-cache refresh, onCommitQueueSuccess);
 		// PathLock keeps queue cleanup serialized with same-path staging.
+		q.OnUploaded = func(entry *CommitEntry, committedRev int64) {
+			if entry.batchCreated {
+				w.publishCreatedResource(entry.Path, entry.Inode, entry.LandedResourceID)
+			}
+		}
 		q.OnSuccess = func(entry *CommitEntry, committedRev int64) {
 			// A landing that left this path in EXTENT layout migrates the
 			// staging descriptor onto an engine handle. Without it the fd
@@ -11008,6 +11020,12 @@ func (w *Writeback) waitPathCommitCtx(ctx context.Context, path string) bool {
 	}
 }
 
+func (w *Writeback) publishCreatedResource(path string, ino uint64, id string) {
+	if ino != 0 && id != "" && w.opts.Events != nil {
+		w.opts.Events.Emit(fs.Event{Kind: fs.EventResourceCreated, Path: path, CreatedInode: ino, CreatedResourceID: id})
+	}
+}
+
 func (w *Writeback) invalidate(path string, size int64) {
 	w.invalidateRev(path, 0, size)
 }
@@ -12079,6 +12097,7 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 			ShadowSpill:      spill,
 			SnapshotID:       snapshotID,
 			ParentSnapshotID: parentSnapshotID,
+			Inode:            w.fileInoOf(stagePath, 0, false),
 		}
 		if w.opts.Events != nil {
 			w.opts.Events.Emit(fs.Event{Kind: fs.EventStaged, Path: stagePath, Size: entry.Size})

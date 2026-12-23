@@ -394,6 +394,9 @@ func New(opts Options) (*FS, error) {
 	// the async queue, SSE) flows through here.
 	f.events.On(fs.EventWrite, f.onLocalMutation)
 	f.events.On(fs.EventLanded, f.onLocalMutation)
+	f.events.On(fs.EventResourceCreated, func(e fs.Event) {
+		f.inodes.adoptCreatedResource(e.Path, e.CreatedInode, e.CreatedResourceID)
+	})
 	f.events.On(fs.EventDelete, f.onRemovedPath)
 	f.events.On(fs.EventInvalidated, f.onRemovedPath)
 	// A checkout/reset (SSE stream reset or disconnect) drops the local
@@ -2884,6 +2887,11 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 			}
 		} else if !linearizeNoWAL() {
 			return gofuse.EIO
+		}
+		if pending.resourceID == "" {
+			if entry, ok := f.inodes.GetEntry(ino); iok && ok {
+				pending.resourceID = entry.createdResourceID
+			}
 		}
 		pending.lock()
 		if survivor != "" {

@@ -22,6 +22,8 @@ const (
 	EventInvalidated                  // remote-origin change invalidated local knowledge
 	EventUnverified                   // event stream lost continuity; invalidate caches without replacing the file view
 	EventVerified                     // event stream caught up after a loss of continuity; revisions can be trusted again
+
+	EventResourceCreated // a remote create echoed the identity of the new resource
 )
 
 // String returns the event kind's name.
@@ -45,6 +47,8 @@ func (k EventKind) String() string {
 		return "unverified"
 	case EventVerified:
 		return "verified"
+	case EventResourceCreated:
+		return "resource_created"
 	}
 	return fmt.Sprintf("event(%d)", uint8(k))
 }
@@ -64,6 +68,10 @@ type Event struct {
 	// identity only when this is set.
 	HasSize bool
 	Epoch   uint64 // mutation epoch captured at handoff (see InodeTable)
+
+	// A creation receipt binds the remote ID to the inode that wrote the image.
+	CreatedResourceID string
+	CreatedInode      uint64
 	// KernelInvalidate asks the facade to flush the KERNEL caches for every
 	// inode in addition to the userspace tiers (a 401 view reset: the
 	// credential may now address a different namespace). A plain SSE
