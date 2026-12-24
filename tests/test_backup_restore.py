@@ -27,7 +27,12 @@ class RestoreCleanupTest(unittest.TestCase):
         calls = []
         archived = [{"backup_id": "older", "tenant_id": "src"}]
         source_reads = []
-        key_pair = lost_source or archive_failure
+        key_pair = lost_source or archive_failure or scenario == "wrong-marker"
+        clock = [0]
+        list_reads = []
+
+        def advance(seconds):
+            clock[0] += seconds
 
         def respond(req):
             url = urlsplit(req.full_url)
@@ -83,9 +88,15 @@ class RestoreCleanupTest(unittest.TestCase):
             if path == ROOT:
                 self.assertEqual(project, 200)
                 self.assertEqual(parse_qs(url.query)["display_name"], [rows["dst"]["display_name"]])
+                list_reads.append(path)
+                if scenario == "list-timeout" and len(list_reads) == 1:
+                    advance(16)
+                    raise TimeoutError()
                 return 200, {"tenants": [rows["dst"]]}
             if path == ROOT + "/src":
                 source_reads.append(path)
+                if scenario == "wrong-marker" and len(source_reads) == 1:
+                    return 200, dict(rows["src"], label={"smoke-run": "another-run"})
                 if scenario == "transient" and len(source_reads) == 2:
                     return 503, {}
             row = rows[path.split("/")[-1]]
@@ -101,15 +112,22 @@ class RestoreCleanupTest(unittest.TestCase):
         env = {"DRIVE9_TEST_BACKUP_ORG": "1", "DRIVE9_TEST_BACKUP_JWT_TOKEN": "fixture",
                "DRIVE9_TEST_SOURCE_PROJECT": "100", "DRIVE9_TEST_TARGET_PROJECT": "200"}
         env.update(DRIVE9_TIDBCLOUD_PUBLIC_KEY="pk", DRIVE9_TIDBCLOUD_PRIVATE_KEY="sk")
-        mode = "limit" if key_pair else "project"
+        mode = "smoke" if scenario == "wrong-marker" else "limit" if key_pair else "project"
         env["DRIVE9_TEST_BACKUP_LIMIT"] = "2"
         failure = ("provision" if lost_source else "create backup" if archive_failure else "restore")
+        error = failure + (".*409" if conflict else ".*500")
+        if scenario == "wrong-marker":
+            error = "unexpected smoke-run marker"
         with patch.dict(os.environ, env), patch.object(sys, "argv", [
             str(CASE), mode, "https://fixture.invalid", "unused", "."
-        ]), patch("urllib.request.OpenerDirector.open", open_request), patch("time.sleep"), \
+        ]), patch("urllib.request.OpenerDirector.open", open_request), patch("time.sleep", advance), \
+                patch("time.monotonic", side_effect=lambda: clock[0]), \
                 patch("sys.stderr", new_callable=io.StringIO) as errors:
-            with self.assertRaisesRegex(AssertionError, failure + (".*409" if conflict else ".*500")):
+            with self.assertRaisesRegex(AssertionError, error):
                 runpy.run_path(str(CASE))
+        if scenario == "wrong-marker":
+            self.assertEqual(len(source_reads), 1)
+            return deleted, errors.getvalue()
         self.assertEqual(calls, [] if key_pair else [200])
         scope = 123 if key_pair else 100
         self.assertNotIn((ROOT + "/src/backups/older", scope), deleted)
@@ -121,6 +139,16 @@ class RestoreCleanupTest(unittest.TestCase):
         if scenario == "transient":
             self.assertEqual(len(source_reads), 3)
         return deleted, errors.getvalue()
+
+    def test_accepted_source_with_foreign_marker_is_never_deleted(self):
+        deleted, errors = self.run_case("wrong-marker")
+        self.assertEqual(deleted, [])
+        self.assertIn("unverified placement", errors)
+
+    def test_retries_expired_tenant_list_poll(self):
+        deleted, errors = self.run_case("list-timeout")
+        self.assertIn((ROOT + "/dst", 200), deleted)
+        self.assertEqual(errors, "")
 
     def test_recovers_target_in_destination_project(self):
         deleted, errors = self.run_case()

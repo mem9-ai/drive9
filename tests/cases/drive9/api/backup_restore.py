@@ -47,6 +47,9 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 opener = urllib.request.build_opener(NoRedirect)
 tenants = {}
+# A 202 supplies a candidate ID, not proof that this run owns the tenant.
+# An absent entry means unchecked. A negative detail check is final.
+ownership = {}
 archives = set()
 pending = {}
 pending_archive = None
@@ -96,6 +99,10 @@ def expect(method, path, body=None, status=200, **kwargs):
     return result
 
 
+class PollTimeout(TimeoutError):
+    pass
+
+
 def poll(path, done, timeout=600, **kwargs):
     deadline = time.monotonic() + remaining(timeout)
     while time.monotonic() < deadline:
@@ -110,7 +117,7 @@ def poll(path, done, timeout=600, **kwargs):
             return result
         assert code == 200 or (path == "/v1/status" and code == 409), (path, code)
         time.sleep(3)
-    raise AssertionError(f"timed out waiting for {path}")
+    raise PollTimeout(f"timed out waiting for {path}")
 
 
 def wait_active(key, tid):
@@ -128,7 +135,7 @@ def create_tenant(path, body, name, project, *, restoring=False):
     if code == 202:
         target = data["target"] if restoring else data
         tid = target["tenant_id"]
-        assert tid and tid not in tenants, "missing or reused tenant ID"
+        assert tid and tid not in tenants and tid not in ownership, "missing or reused tenant ID"
         tenants[tid] = (name, project, expected)
         del pending[name]
     elif 400 <= code < 500 and code not in TRANSIENT:
@@ -230,9 +237,9 @@ def check_project():
     # A project-scoped caller cannot remove the target's project label.
     restore(jobs, {"project_id": 0}, status=403)
     rid, tid, _ = restore(jobs, {"project_id": TARGET}, project=TARGET)
-    assert expect("GET", source)["project_id"] == SOURCE
+    verify_placement(src_id, NAME, SOURCE, SOURCE)
     target = f"{TENANTS}/{tid}"
-    assert expect("GET", target, project=TARGET)["project_id"] == TARGET
+    verify_placement(tid, *tenants[tid])
     expect("GET", target, status=404)
     history = expect("GET", jobs)["items"]
     assert len(history) == 1 and history[0]["restore_id"] == rid
@@ -300,6 +307,7 @@ def write_files():
 
 
 def delete_source(archive):
+    assert ownership.get(src_id), "unverified source"
     code, _ = call("DELETE", source)
     assert code in (200, 202, 204), code
     deadline = time.monotonic() + remaining(600)
@@ -307,6 +315,7 @@ def delete_source(archive):
         code, tenant = call("GET", source)
         assert code in (200, 404), code
         if code == 404 or tenant["status"] == "deleted":
+            del tenants[src_id]
             break
         time.sleep(3)
     else:
@@ -334,8 +343,7 @@ def smoke():
         body = {"display_name": NAME + "-custom", "label": {**MARKER, "case": "custom"}, "max_file_count": 456} if deleted else {}
         rid, tid, key = restore(jobs, body)
         ids.add(rid)
-        target = expect("GET", f"{TENANTS}/{tid}")
-        assert target["display_name"] == (NAME + "-custom" if deleted else NAME + "-restored")
+        target = verify_placement(tid, *tenants[tid])
         assert target["label"] == {**MARKER, "case": "custom" if deleted else "source"}
         assert target["quota"]["config"]["max_file_count"] == (456 if deleted else 123)
         assert expect("GET", "/v1/fs/backup-small.txt", key=key) == small
@@ -354,13 +362,16 @@ def smoke():
 def verify_placement(tid, name, scope, expected):
     # A scoped 404 can mean wrong project. Retry transport and temporary
     # HTTP failures, but never retry an ownership mismatch as a success.
+    assert ownership.get(tid) is not False, "previous ownership mismatch"
     row = poll(f"{TENANTS}/{tid}", lambda _: True, project=scope, timeout=30)
+    ownership[tid] = False
     assert row["tenant_id"] == tid and row["display_name"] == name
-    assert row["label"].get("smoke-run") == MARKER["smoke-run"]
+    assert row["label"].get("smoke-run") == MARKER["smoke-run"], "unexpected smoke-run marker"
     actual = row.get("project_id")
     assert actual is None or (type(actual) is int and actual > 0)
     assert expected is UNKNOWN or actual == expected, "unexpected project"
-    return actual
+    ownership[tid] = True
+    return row
 
 
 def reconcile(name, scope, expected):
@@ -374,7 +385,7 @@ def reconcile(name, scope, expected):
     assert len(matches) == 1 and not page.get("next_page"), "ambiguous tenant list"
     row = matches[0]
     tid = row["tenant_id"]
-    assert tid and tid not in tenants
+    assert tid and tid not in tenants and tid not in ownership
     assert row["label"].get("smoke-run") == MARKER["smoke-run"]
     placement = row.get("project_id")
     assert expected is UNKNOWN or placement == expected
@@ -400,9 +411,12 @@ def recover(operation, *args):
         try:
             if operation(*args):
                 return True
+        except PollTimeout:
+            # One read budget expired. Retry within the shared cleanup reserve.
+            if time.monotonic() >= DEADLINE:
+                return False
         except Exception as exc:
-            # Reads already retry transient errors. A mismatched or ambiguous
-            # result must not turn into a deletion on a later observation.
+            # Never retry a mismatched or ambiguous result into a deletion.
             print(operation.__name__, type(exc).__name__, file=sys.stderr)
             return False
         if attempt < 2:
@@ -424,12 +438,14 @@ def cleanup():
 
     paths = [(path, SOURCE) for path in archives]
     for tid, (name, scope, expected) in reversed(list(tenants.items())):
-        if scope is not None and name not in pending:
-            try:
-                verify_placement(tid, name, scope, expected)
-            except Exception as exc:
-                failures.append(("unverified placement", tid, scope, type(exc).__name__))
-                continue
+        # Reconciled allocations already passed both list and detail checks.
+        # Recheck 202 allocations even for key pairs (scope=None).
+        verified = ownership.get(tid)
+        if name not in pending and verified is not False:
+            verified = recover(verify_placement, tid, name, scope, expected)
+        if not verified:
+            failures.append(("unverified placement", tid, scope))
+            continue
         paths.append((f"{TENANTS}/{tid}", scope))
     while paths and time.monotonic() < DEADLINE:
         retry = []
@@ -464,7 +480,8 @@ try:
     backups = source + "/backups"
     src_key = src["api_key"]
     wait_active(src_key, src_id)
-    source_project = verify_placement(src_id, NAME, SOURCE, source_project)
+    source_project = verify_placement(src_id, NAME, SOURCE, source_project).get("project_id")
+    tenants[src_id] = (NAME, SOURCE, source_project)
     if MODE == "free":
         assert create_backup({}, 402)["code"] == "free_backup_forbidden"
         assert not expect("GET", backups)["items"]

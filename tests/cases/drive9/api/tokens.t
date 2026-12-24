@@ -5,12 +5,12 @@ set -eu
 
 check shell --accept pass,unsupported --req 'drive9-tokens-lifecycle-and-pseudoroot' --claim 'scoped-tokens-issue-gate-list-toggle-refresh-revoke-and-pseudoroot' -- sh -c '
     python3 -I - "$SERVER" <<'\''PY'\''
-import json, os, secrets, sys, urllib.error, urllib.request
+import http.client, json, os, secrets, sys, time, urllib.error, urllib.request
 
 BASE = sys.argv[1].rstrip("/")
 OWNER = os.environ["API_KEY"]
 
-def req(method, path, body=None, auth=OWNER, extra_headers=None):
+def req(method, path, body=None, auth=OWNER, extra_headers=None, timeout=30):
     hdrs = {}
     if auth is not None:
         hdrs["Authorization"] = f"Bearer {auth}"
@@ -27,7 +27,7 @@ def req(method, path, body=None, auth=OWNER, extra_headers=None):
         hdrs.update(extra_headers)
     r = urllib.request.Request(BASE + path, data=data, method=method, headers=hdrs)
     try:
-        with urllib.request.urlopen(r, timeout=30) as resp:
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
             raw = resp.read()
             return resp.status, (json.loads(raw) if raw and b"{" in raw[:4] else raw.decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
@@ -67,22 +67,49 @@ def issue(body):
     return code, item
 
 
-def list_tokens(secret=None):
+def list_tokens(secret=None, deadline=None):
     offset = 0
     while True:
         path = "/v1/tokens" if offset == 0 else f"/v1/tokens?offset={offset}"
-        st, page = req("GET", path)
-        assert st == 200 and isinstance(page.get("tokens"), list), (st, offset)
+        timeout = 30 if deadline is None else min(5, deadline - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError("token list deadline")
+        st, page = req("GET", path, timeout=timeout)
+        if st in (408, 429, 500, 502, 503, 504):
+            raise ConnectionError("temporary token list failure", st)
+        assert st == 200 and isinstance(page, dict) and isinstance(page.get("tokens"), list), (st, offset)
         raw = json.dumps(page)
         assert "jwt_hash" not in raw and OWNER not in raw
         assert not secret or secret not in raw
-        assert all("token" not in t and "api_key" not in t for t in page["tokens"])
+        assert all(isinstance(t, dict) and isinstance(t.get("token_id"), str) and t["token_id"]
+                   and "token" not in t and "api_key" not in t for t in page["tokens"])
         yield from page["tokens"]
         nxt = page.get("next_offset")
         if nxt is None:
             return
         assert type(nxt) is int and nxt > offset, ("invalid next_offset", offset)
         offset = nxt
+
+
+def recover_token(subject):
+    # Never repeat the issue request. Discard partial scans and start at
+    # offset zero after transient errors or an empty, eventually consistent list.
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        match = None
+        try:
+            for item in list_tokens(deadline=deadline):
+                if (item.get("key_name") == subject and item.get("scope_kind") == "fs_scoped"
+                        and item.get("issued_by_provider") == "owner_key"):
+                    assert match is None, "ambiguous token issue"
+                    match = item["token_id"]
+        except (OSError, http.client.HTTPException):
+            pass
+        else:
+            if match is not None:
+                return match
+        time.sleep(max(0, min(1, deadline - time.monotonic())))
+    raise TimeoutError("unresolved token issue")
 
 
 try:
@@ -126,9 +153,9 @@ try:
     suf = secrets.token_hex(12)
     p1, p2, sec = f"pseudo-p1-{suf}", f"pseudo-p2-{suf}", f"pseudo-sec-{suf}"
     for dname in (p1, p2, sec):
+        dirs.append(dname)
         st, _ = req("POST", f"/v1/fs/{dname}?mkdir")
         assert st == 200
-        dirs.append(dname)
     assert req("PUT", f"/v1/fs/{p1}/a.txt", "a")[0] == 200
     assert req("PUT", f"/v1/fs/{sec}/hidden.txt", "hidden")[0] == 200
 
@@ -150,13 +177,7 @@ finally:
     failures = []
     for subject in pending:
         try:
-            matches = [t["token_id"] for t in list_tokens()
-                       if t.get("key_name") == subject and t.get("scope_kind") == "fs_scoped"
-                       and t.get("issued_by_provider") == "owner_key"]
-            if len(matches) == 1:
-                tokens.add(matches[0])
-            else:
-                failures.append(("unresolved issue", subject))
+            tokens.add(recover_token(subject))
         except Exception as exc:
             failures.append((subject, type(exc).__name__))
     paths = [f"/v1/tokens/{tid}" for tid in tokens]
@@ -164,7 +185,7 @@ finally:
     for path in paths:
         try:
             code, _ = req("DELETE", path)
-            if code not in (200, 204):
+            if code not in (200, 204) and not (code == 404 and path.startswith("/v1/fs/")):
                 failures.append((path, code))
         except Exception as exc:
             failures.append((path, type(exc).__name__))
