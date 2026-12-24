@@ -489,6 +489,14 @@ func (h *Handler) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, e
 			// same path cannot establish a replacement mapping before
 			// ForgetPath runs (same lock order as tryRenameOverOpen).
 			defer unlock()
+			if op.DeferredUnlinkID != nil && *op.DeferredUnlinkID == "" && !op.DeferredUnlinkNeverPublished {
+				// Extent creates do not carry conditional-delete receipts yet;
+				// preserve main's path-delete behavior instead of handing Core
+				// an empty identity (full identity handoff stays in #1212).
+				cp := *op
+				cp.DeferredUnlinkID = nil
+				op = &cp
+			}
 			res, err := next(ctx, op)
 			if err == nil {
 				h.classic.forget(op.Path)

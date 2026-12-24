@@ -466,6 +466,38 @@ func TestPublishedAccessRejectsAttributesRacingBindingRefresh(t *testing.T) {
 	}
 }
 
+func TestPublishedAccessRejectsPublishedFSIDChange(t *testing.T) {
+	handler := fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+		if op.Path != permissionTestPath || op.Kind != fs.OpGetAttr {
+			return next(ctx, op)
+		}
+		return fs.Result{Attr: &fs.Attr{
+			Kind: fs.KindFile, HasMode: true, Mode: 0o400,
+			ResourceID: "opaque-res-1", PublishedFSID: secondFSID,
+		}}, nil
+	})
+	f := newTestFS(t, newMemCore(), handler)
+	f.rootTag = "/"
+	f.publishedOpens = &publishedOpenCache{now: time.Now}
+	f.bindings = testBindingMap(t, nil, permissionTestRoot, fixtureFSID)
+	f.publishedOverlayRoutes = true
+	f.publishedBatch = &publishedSmallBatch{overlay: true}
+	f.inodes.Lookup("/deps", true, 0, time.Time{})
+	f.inodes.Lookup(permissionTestRoot, true, 0, time.Time{})
+	old := f.inodes.LookupWithIdentity(permissionTestPath, "opaque-res-1", 1, false, 0, time.Time{})
+	f.inodes.SetPublishedFSID(old, fixtureFSID)
+	st, handled := f.tryPublishedAccess(context.Background(), &gofuse.AccessIn{
+		InHeader: gofuse.InHeader{
+			NodeId: old,
+			Caller: gofuse.Caller{Owner: gofuse.Owner{Uid: f.uid, Gid: f.gid}},
+		},
+		Mask: 0b100,
+	})
+	if st != gofuse.Status(syscall.ESTALE) || !handled {
+		t.Fatalf("ACCESS for same ResourceID on different PublishedFSID = %v handled=%v, want ESTALE", st, handled)
+	}
+}
+
 func TestScopedSetAttrRestoresOwnerWhenLocalTimeUpdateFails(t *testing.T) {
 	old := permissionOwner{gid: 5102, hasGID: true}
 	var fixture accessPermissionFixture

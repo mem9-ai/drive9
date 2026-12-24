@@ -331,6 +331,201 @@ func TestDeferredUnlinkUnpublishedLocalCreateSettles(t *testing.T) {
 	}
 }
 
+func TestDeferredUnlinkLocallyStagedCreateSettles(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		flush     bool
+		open      bool
+		openFlags uint32
+	}{
+		{name: "flush_while_open", flush: true},
+		{name: "second_open_rdonly", open: true, openFlags: syscall.O_RDONLY},
+		{name: "second_open_rdwr", open: true, openFlags: syscall.O_RDWR},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := testbackend.NewBackend()
+			var puts, batches, deletes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v1/status":
+					_, _ = w.Write([]byte(`{"status":"active","inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true}}`))
+					return
+				case r.Method == http.MethodPut:
+					puts.Add(1)
+				case r.URL.Path == "/v1/fs:batch-write":
+					batches.Add(1)
+				case r.Method == http.MethodDelete:
+					deletes.Add(1)
+				}
+				b.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+			cfg := MountConfig{
+				Server: server.URL, MountPoint: t.TempDir(), CacheDir: t.TempDir(),
+				Extensions:  []string{"core", "writeback", "specials", "cache"},
+				WritePolicy: "writeback", SyncMode: "strict", WritebackLazyStaging: true,
+				WriteBackBatchWindow: 120 * time.Millisecond, WriteBackBatchMaxFiles: 32,
+				WriteBackBatchMaxBytes: 1 << 20, UploadConcurrency: 1, WriteCacheFreeRatio: -1,
+			}
+			rt, err := buildViewRuntime(cfg, client.New(server.URL, ""), "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rt.stop(context.Background()) })
+			f := rt.fs
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			in := exclusiveCreateInput()
+			in.Flags = uint32(syscall.O_CREAT | syscall.O_RDWR | syscall.O_TRUNC)
+			var out gofuse.CreateOut
+			if st := f.Create(nil, in, "file", &out); st != gofuse.OK {
+				t.Fatalf("Create: %v", st)
+			}
+			hdr := gofuse.InHeader{NodeId: out.NodeId}
+			if _, st := f.Write(nil, &gofuse.WriteIn{InHeader: hdr, Fh: out.Fh}, []byte("local-only")); st != gofuse.OK {
+				t.Fatalf("Write: %v", st)
+			}
+			var second gofuse.OpenOut
+			if tc.open {
+				if st := f.Open(nil, &gofuse.OpenIn{InHeader: hdr, Flags: tc.openFlags}, &second); st != gofuse.OK {
+					t.Fatalf("second Open: %v", st)
+				}
+			}
+			if tc.flush {
+				if st := f.Flush(nil, &gofuse.FlushIn{InHeader: hdr, Fh: out.Fh}); st != gofuse.OK {
+					t.Fatalf("Flush: %v", st)
+				}
+			}
+			if st := f.Unlink(nil, rootHeader(), "file"); st != gofuse.OK {
+				t.Fatalf("Unlink: %v", st)
+			}
+			if tc.open {
+				f.Release(nil, &gofuse.ReleaseIn{InHeader: hdr, Fh: second.Fh})
+			}
+			releaseUnlinkFixture(f, out)
+			if drain := f.Drain(ctx); !drain.OK || f.isDeferredUnlink("/file") {
+				t.Fatalf("Drain: %+v; deferred=%v", drain, f.isDeferredUnlink("/file"))
+			}
+			var recreated gofuse.CreateOut
+			if st := f.Create(nil, exclusiveCreateInput(), "file", &recreated); st != gofuse.OK {
+				t.Fatalf("recreate: %v", st)
+			}
+			releaseUnlinkFixture(f, recreated)
+			if puts.Load() != 0 || batches.Load() != 0 || deletes.Load() != 0 {
+				t.Fatalf("unexpected remote traffic: puts=%d batches=%d deletes=%d", puts.Load(), batches.Load(), deletes.Load())
+			}
+		})
+	}
+}
+
+func TestDeferredUnlinkNeverPublishedDoesNotOverrideKnownResourceID(t *testing.T) {
+	b := testbackend.NewBackend()
+	var batchCalls, items, deletes atomic.Int32
+	batchDone := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/status":
+			_, _ = w.Write([]byte(`{"status":"active","inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true}}`))
+			return
+		case r.URL.Path == "/v1/fs:batch-write":
+			batchCalls.Add(1)
+			var req struct{ Items []client.BatchWriteItem }
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode batch: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			items.Add(int32(len(req.Items)))
+			out := make([]client.BatchWriteResult, 0, len(req.Items))
+			for _, item := range req.Items {
+				b.Seed(item.Path, item.Data)
+				res := client.BatchWriteResult{Path: item.Path, Status: 200, Revision: 1, ResourceID: b.ObjectID(item.Path)}
+				if item.Path == "/file" {
+					res.Status, res.Error = 500, "post-commit quota failure"
+				}
+				out = append(out, res)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": out})
+			select {
+			case batchDone <- struct{}{}:
+			default:
+			}
+			return
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/fs/file":
+			deletes.Add(1)
+		}
+		b.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	cfg := MountConfig{
+		Server: server.URL, MountPoint: t.TempDir(), CacheDir: t.TempDir(),
+		Extensions:  []string{"core", "writeback", "specials", "cache"},
+		WritePolicy: "writeback", SyncMode: "strict", WritebackLazyStaging: true,
+		WriteBackBatchWindow: 120 * time.Millisecond, WriteBackBatchMaxFiles: 32,
+		WriteBackBatchMaxBytes: 1 << 20, UploadConcurrency: 1, WriteCacheFreeRatio: -1,
+	}
+	rt, err := buildViewRuntime(cfg, client.New(server.URL, ""), "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.stop(context.Background()) })
+	f := rt.fs
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	create := func(name string) gofuse.CreateOut {
+		in := exclusiveCreateInput()
+		in.Flags = uint32(syscall.O_CREAT | syscall.O_RDWR | syscall.O_TRUNC)
+		var out gofuse.CreateOut
+		if st := f.Create(nil, in, name, &out); st != gofuse.OK {
+			t.Fatalf("Create %s: %v", name, st)
+		}
+		if _, st := f.Write(nil, &gofuse.WriteIn{InHeader: gofuse.InHeader{NodeId: out.NodeId}, Fh: out.Fh}, []byte("original")); st != gofuse.OK {
+			t.Fatalf("Write %s: %v", name, st)
+		}
+		return out
+	}
+	fileFD := create("file")
+	siblingFD := create("sibling")
+	var coOpen gofuse.OpenOut
+	if st := f.Open(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: fileFD.NodeId}, Flags: syscall.O_RDWR}, &coOpen); st != gofuse.OK {
+		t.Fatalf("co-open /file: %v", st)
+	}
+	if st := f.Flush(nil, &gofuse.FlushIn{InHeader: gofuse.InHeader{NodeId: siblingFD.NodeId}, Fh: siblingFD.Fh}); st != gofuse.OK {
+		t.Fatalf("Flush sibling: %v", st)
+	}
+	releaseUnlinkFixture(f, siblingFD)
+	if st := f.Flush(nil, &gofuse.FlushIn{InHeader: gofuse.InHeader{NodeId: fileFD.NodeId}, Fh: fileFD.Fh}); st != gofuse.OK {
+		t.Fatalf("Flush file: %v", st)
+	}
+	releaseUnlinkFixture(f, fileFD)
+	select {
+	case <-batchDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("batch-write was not called")
+	}
+	rt.writeback.WaitPathUnlinkUploads("/file")
+	if batchCalls.Load() != 1 || items.Load() != 2 {
+		t.Fatalf("batch traffic = %d calls / %d items, want 1 / 2", batchCalls.Load(), items.Load())
+	}
+	entry, ok := f.inodes.GetEntry(fileFD.NodeId)
+	remoteID := b.ObjectID("/file")
+	if !ok || entry.ResourceID == "" || entry.ResourceID != remoteID {
+		t.Fatalf("receipt not bound to inode: ok=%v entry=%+v remoteID=%q", ok, entry, remoteID)
+	}
+	if st := f.Unlink(nil, rootHeader(), "file"); st != gofuse.OK {
+		t.Fatalf("Unlink /file: %v", st)
+	}
+	f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: fileFD.NodeId}, Fh: coOpen.Fh})
+	drain := f.Drain(ctx)
+	if node, ok := b.Node("/file"); ok {
+		t.Fatalf("committed Main file survived deferred unlink: data=%q backendID=%q receipt=%q deletes=%d batch=%d items=%d drain=%+v deferred=%v", node.Data, b.ObjectID("/file"), remoteID, deletes.Load(), batchCalls.Load(), items.Load(), drain, f.isDeferredUnlink("/file"))
+	}
+	if deletes.Load() != 1 || !drain.OK || f.isDeferredUnlink("/file") {
+		t.Fatalf("deletes=%d drain=%+v deferred=%v", deletes.Load(), drain, f.isDeferredUnlink("/file"))
+	}
+}
+
 func TestSyncCreateLostPutResponseStaysPending(t *testing.T) {
 	for _, policy := range []string{"write-sync", "close-sync"} {
 		t.Run(policy, func(t *testing.T) {

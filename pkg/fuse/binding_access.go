@@ -127,7 +127,8 @@ func (f *FS) tryPublishedAccess(ctx context.Context, input *gofuse.AccessIn) (go
 		var hint *fs.PathAttr
 		if bound {
 			hint, _ = f.publishedPathAttr(alias, old.Ino)
-			if hint != nil && (hint.Missing || !hint.Attr.HasMode || hint.Attr.ResourceID != old.ResourceID) {
+			if hint != nil && (hint.Missing || !hint.Attr.HasMode ||
+				publishedIdentityChanged(old.ResourceID, old.PublishedFSID, hint.Attr.ResourceID, hint.Attr.PublishedFSID)) {
 				hint = nil
 			}
 		}
@@ -144,7 +145,7 @@ func (f *FS) tryPublishedAccess(ctx context.Context, input *gofuse.AccessIn) (go
 			}
 		case res.Attr == nil:
 			status = gofuse.EIO
-		case (bound && res.Attr.ResourceID != old.ResourceID) ||
+		case (bound && publishedIdentityChanged(old.ResourceID, old.PublishedFSID, res.Attr.ResourceID, res.Attr.PublishedFSID)) ||
 			(scoped && !bound && fs.HasPublishedFSIdentity(res.Attr.ResourceID, res.Attr.PublishedFSID)):
 			status = gofuse.Status(syscall.ESTALE)
 		default:
@@ -200,7 +201,8 @@ func (f *FS) tryPublishedAccess(ctx context.Context, input *gofuse.AccessIn) (go
 }
 
 func samePermissionInode(old, live *InodeEntry) bool {
-	return live != nil && !live.Detached && live.ResourceID == old.ResourceID &&
+	return live != nil && !live.Detached &&
+		!publishedIdentityChanged(old.ResourceID, old.PublishedFSID, live.ResourceID, live.PublishedFSID) &&
 		live.IsDir == old.IsDir && live.PermissionSeq == old.PermissionSeq
 }
 

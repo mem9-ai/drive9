@@ -2875,7 +2875,7 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 			}
 			return gofuse.Status(syscall.EROFS)
 		}
-		if neverPublished != nil {
+		if neverPublished != nil && pending.resourceID == "" {
 			// Must run while acquireLock still holds the writeback path lock and
 			// before commitUnlink clears pending/landed state.
 			pending.neverPublished = neverPublished()
@@ -2901,6 +2901,9 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 			if entry, ok := f.inodes.GetEntry(ino); iok && ok {
 				pending.resourceID = entry.createdResourceID
 			}
+		}
+		if pending.resourceID != "" {
+			pending.neverPublished = false
 		}
 		pending.lock()
 		if survivor != "" {

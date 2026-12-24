@@ -3649,7 +3649,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			rollback()
 			return fs.Result{}, mapErr(err)
 		}
-		if !invalidPath && (op.DeferredUnlinkID == nil || *op.DeferredUnlinkID == "") {
+		locallyProven := op.DeferredUnlinkNeverPublished &&
+			(op.DeferredUnlinkID == nil || *op.DeferredUnlinkID == "")
+		if !invalidPath && !locallyProven && (op.DeferredUnlinkID == nil || *op.DeferredUnlinkID == "") {
 			_, statErr = w.opts.Client.StatCtx(ctx, w.remotePath(op.Path))
 			if statErr != nil && !client.IsNotFound(statErr) {
 				rollback()
@@ -3668,8 +3670,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		// that the create never published settles locally even when a peer owns
 		// the name (HEAD 200); without that proof, Core still rejects the empty
 		// conditional ID and keeps the pending entry.
-		allowLocalDiscard := invalidPath || op.DeferredUnlinkID == nil || *op.DeferredUnlinkID != "" || op.DeferredUnlinkNeverPublished
-		if (op.DeferredUnlinkNeverPublished || statErr != nil) && allowLocalDiscard {
+		allowLocalDiscard := invalidPath || op.DeferredUnlinkID == nil || *op.DeferredUnlinkID != "" || locallyProven
+		if (locallyProven || statErr != nil) && allowLocalDiscard {
 			if w.rolledBack.Load() {
 				rollback()
 				return fs.Result{}, errLayerRolledBack
@@ -9563,13 +9565,12 @@ func (w *Writeback) hasPendingLocalState(path string) bool {
 	return w.opts.Staging != nil && w.opts.Staging.Pending.HasPending(path)
 }
 
-// openUnlinkNeverPublished proves that an open path is still an unflushed local
-// create and no upload could have published it. The facade calls it after
-// acquireLock has waited out in-flight work and before commit clears state.
-// It is deliberately conservative: any pending, staged, uploaded, dispatched,
-// or non-new handle returns false, keeping the unlink pending.
+// openUnlinkNeverPublished proves that an open path is still a local create and
+// no upload could have published it. Local staging is allowed: acquireLock has
+// already canceled/waited out upload work, and any dispatched upload is recorded
+// on the creation generation below.
 func (w *Writeback) openUnlinkNeverPublished(p string) bool {
-	if w == nil || p == "" || w.everLanded(p) || w.hasPendingLocalState(p) {
+	if w == nil || p == "" || w.everLanded(p) || w.pathTerminalFailure(p) != nil {
 		return false
 	}
 	if w.queue != nil && w.queue.HasPath(p) {
@@ -9591,9 +9592,9 @@ func (w *Writeback) openUnlinkNeverPublished(p string) bool {
 	for _, h := range handles {
 		h.mu.Lock()
 		objGen := h.objGen
-		pure := h.path == p && objGen != 0 && h.isNew && !h.landed && !h.unlinked && !h.closed &&
-			h.extent == nil && !h.stagedToCache && h.stagedHist == 0 && h.submitDone == nil &&
-			!h.conflictRejected
+		createLineage := h.isNew || (h.reopenedNoCreat && h.inner == nil)
+		pure := h.path == p && objGen != 0 && createLineage && !h.landed && !h.unlinked && !h.closed &&
+			h.extent == nil && h.submitDone == nil && !h.conflictRejected
 		h.mu.Unlock()
 		if !pure || w.objCreateMayHaveDispatched(objGen) {
 			return false
@@ -10102,6 +10103,24 @@ func (w *Writeback) recordObjCreateDispatched(objGen uint64) {
 	w.objLandedMu.Lock()
 	w.objCreateDispatched[objGen] = struct{}{}
 	w.objLandedMu.Unlock()
+}
+
+func (w *Writeback) markPathCreateDispatched(path string) {
+	if w == nil || path == "" {
+		return
+	}
+	w.regMu.Lock()
+	handles := make([]*bufferingHandle, 0, len(w.liveByPath[path]))
+	for h := range w.liveByPath[path] {
+		handles = append(handles, h)
+	}
+	w.regMu.Unlock()
+	for _, h := range handles {
+		h.mu.Lock()
+		gen := h.objGen
+		h.mu.Unlock()
+		w.recordObjCreateDispatched(gen)
+	}
 }
 
 func (w *Writeback) objCreateMayHaveDispatched(objGen uint64) bool {

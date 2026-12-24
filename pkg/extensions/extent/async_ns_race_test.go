@@ -308,3 +308,26 @@ func TestDeferredUnlinkWaitsForExtentCloseBeforeConditionalDelete(t *testing.T) 
 		t.Fatalf("closed: err=%v calls=%d", err, calls)
 	}
 }
+
+func TestDeferredUnlinkEmptyIDFallsBackToPathDelete(t *testing.T) {
+	h := New(Options{})
+	const path = "/file"
+	empty := ""
+	h.handles[path] = []*engineHandle{{}}
+	op := &fs.Op{Kind: fs.OpUnlink, Path: path, DeferredUnlinkID: &empty}
+	calls := 0
+	next := func(_ context.Context, got *fs.Op) (fs.Result, error) {
+		calls++
+		if got.DeferredUnlinkID != nil {
+			t.Fatalf("extent fallback forwarded empty DeferredUnlinkID %q", *got.DeferredUnlinkID)
+		}
+		return fs.Result{}, nil
+	}
+	if _, err := h.Do(t.Context(), op, next); !errors.Is(err, syscall.EAGAIN) || calls != 0 {
+		t.Fatalf("open: err=%v calls=%d", err, calls)
+	}
+	delete(h.handles, path)
+	if _, err := h.Do(t.Context(), op, next); err != nil || calls != 1 {
+		t.Fatalf("closed: err=%v calls=%d", err, calls)
+	}
+}
