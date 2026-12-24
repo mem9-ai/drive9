@@ -16,7 +16,7 @@ SCRIPT = CASE.read_text().split("<<", 1)[1].split("\n", 1)[1].rsplit("\nPY\n", 1
 
 
 class TokenListTest(unittest.TestCase):
-    def run_issue(self, pages, *, lost_response=True, expected_error="500", returned_id="new"):
+    def run_issue(self, pages, *, response=None, expected_error="500"):
         issued, reads, deleted = [], [], []
 
         def respond(req):
@@ -30,9 +30,7 @@ class TokenListTest(unittest.TestCase):
                 if "subject" not in body:
                     return 400, {}
                 issued.append(body["subject"])
-                if lost_response:
-                    return 500, {}
-                return 201, dict(token_id=returned_id, token="fixture-scoped", scope_kind="fs_scoped")
+                return response if response is not None else (500, {})
             if req.method == "DELETE":
                 deleted.append(url.path)
                 return 200, {}
@@ -50,7 +48,7 @@ class TokenListTest(unittest.TestCase):
     def run_script(self, respond, expected_error):
         def urlopen(req, timeout):
             status, body = respond(req)
-            response = io.BytesIO(json.dumps(body).encode())
+            response = io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode())
             response.status = status
             return response
 
@@ -65,10 +63,29 @@ class TokenListTest(unittest.TestCase):
     def test_201_cannot_authorize_mutation_of_existing_owner(self):
         reads, deleted, errors = self.run_issue([
             lambda t: (200, {"tokens": [{"token_id": "existing-owner", "scope_kind": "owner"}, t]}),
-        ], lost_response=False, returned_id="existing-owner", expected_error="disagrees with owner list")
+        ], response=(201, dict(token_id="existing-owner", token="fixture-scoped", scope_kind="fs_scoped")),
+            expected_error="disagrees with owner list")
         self.assertEqual(reads, [""])
         self.assertEqual(deleted, ["/v1/tokens/new"])
         self.assertEqual(errors, "")
+
+    def test_malformed_201_recovers_only_the_verified_token(self):
+        for body in (b"", {}, {"token": 42}, {"token": ""}, {"token": "fixture-scoped"}):
+            with self.subTest(body=body):
+                reads, deleted, errors = self.run_issue([
+                    lambda t: (200, {"tokens": [{"token_id": "existing-owner", "scope_kind": "owner"}, t]}),
+                ], response=(201, body), expected_error="invalid token issue response")
+                self.assertEqual(reads, [""])
+                self.assertEqual(deleted, ["/v1/tokens/new"])
+                self.assertEqual(errors, "")
+
+    def test_ambiguous_201_verification_is_not_retried_in_cleanup(self):
+        reads, deleted, _ = self.run_issue([
+            lambda t: (200, {"tokens": [t, dict(t, token_id="other")]}),
+        ], response=(201, dict(token_id="new", token="fixture-scoped", scope_kind="fs_scoped")),
+            expected_error="ambiguous token issue")
+        self.assertEqual(reads, [""])
+        self.assertEqual(deleted, [])
 
     def run_lifecycle(self, fault, expected_error):
         issued, deleted, directories = [], [], []
@@ -130,7 +147,8 @@ class TokenListTest(unittest.TestCase):
         reads, deleted, errors = self.run_issue([
             lambda t: (200, {"tokens": [t], "next_offset": 1}),
             lambda t: (200, {"tokens": [{"token_id": "old", "key_name": "fixture-scoped"}]}),
-        ], lost_response=False, expected_error="owner list exposed the issued token")
+        ], response=(201, dict(token_id="new", token="fixture-scoped", scope_kind="fs_scoped")),
+            expected_error="owner list exposed the issued token")
         self.assertEqual(reads, ["", "offset=1"])
         self.assertEqual(deleted, ["/v1/tokens/new"])
         self.assertEqual(errors, "")

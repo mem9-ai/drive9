@@ -92,12 +92,18 @@ def call(method, path, body=None, *, key=None, project=SOURCE, timeout=180):
     return status, json.loads(raw) if raw[:1] == b"{" else {}
 
 
+def admin_absent(status, result):
+    # Deleted and project-hidden tenants share the quota resolver's 404.
+    # Only use this for an expected absence, never to establish ownership.
+    return status == 404 and result.get("code") in (None, "not_found", "quota_backend_not_found")
+
+
 def expect(method, path, body=None, status=200, **kwargs):
     code, result = call(method, path, body, **kwargs)
     # Responses can contain one-time credentials. Never log the whole object.
     assert code == status, (method, path, code, status)
     if code == 404:
-        assert result.get("code") in (None, "not_found"), (path, result.get("code"))
+        assert admin_absent(code, result), (path, result.get("code"))
     return result
 
 
@@ -315,12 +321,10 @@ def delete_source(archive):
     deadline = time.monotonic() + remaining(600)
     while time.monotonic() < deadline:
         code, tenant = call("GET", source)
-        assert code in (200, 404), code
-        if code == 404:
-            assert tenant.get("code") in (None, "not_found"), (source, tenant.get("code"))
-        if code == 404 or tenant["status"] == "deleted":
+        if admin_absent(code, tenant) or (code == 200 and tenant["status"] == "deleted"):
             del tenants[src_id]
             break
+        assert code == 200, (source, code, tenant.get("code"))
         time.sleep(3)
     else:
         raise AssertionError("source is still deleting")
@@ -465,7 +469,7 @@ def cleanup():
                         failures.append((path, project, code, "not_enabled"))
                         continue
                     status, detail = call("GET", path, project=project, timeout=10)
-                    if status == 404 and detail.get("code") in (None, "not_found"):
+                    if admin_absent(status, detail):
                         continue
                     if status == 200 and detail.get("status") == "deleted":
                         continue

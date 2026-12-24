@@ -99,6 +99,10 @@ class RestoreCleanupTest(unittest.TestCase):
                 self.assertEqual(project, 200)
                 if scenario == "delete-gone":
                     return 404, {"code": "not_found"}
+                if scenario == "delete-missing-tenant":
+                    return 404, {"code": "quota_backend_not_found", "error": "tenant not found"}
+                if scenario == "delete-read-disabled":
+                    return 404, {"code": "not_enabled", "error": "admin tenant API not enabled"}
                 return 200, {"status": "active"}
             if path == ROOT + "/src":
                 source_reads.append(path)
@@ -154,6 +158,8 @@ class RestoreCleanupTest(unittest.TestCase):
 
     def test_delete_404_requires_scoped_confirmation(self):
         for scenario, expected in (("delete-disabled", "not_enabled"),
+                                   ("delete-read-disabled", "not_enabled"),
+                                   ("delete-missing-tenant", ""),
                                    ("delete-active", "deletion unconfirmed"),
                                    ("delete-gone", "")):
             with self.subTest(scenario=scenario):

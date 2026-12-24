@@ -58,10 +58,15 @@ def issue(body):
     pending.add(subject)
     code, item = req("POST", "/v1/tokens", dict(body, subject=subject))
     if code == 201:
+        # The insert may have committed even if the response body was lost.
+        # Leave the subject pending until we have a usable response to verify.
+        assert isinstance(item, dict) and all(
+            isinstance(item.get(k), str) and item[k] for k in ("token", "token_id")
+        ), "invalid token issue response"
         # Only the unique scoped ID from the owner list is safe to clean up.
         # Never mutate the response ID before the two sources agree.
         try:
-            tid = track_token(subject, item.get("token"))
+            tid = track_token(subject, item["token"])
         finally:
             # A failed verification is final. Do not retry an ambiguous list.
             pending.remove(subject)
