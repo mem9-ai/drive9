@@ -830,11 +830,11 @@ func (g *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 			continue
 		}
 		if err := g.reconcilePendingRenamesFor(ctx, w.id, node.rel); err != nil {
-			if !inofs.IsWriteFlags(flags) && errors.Is(err, ErrRenameOutcomeIndeterminate) && g.onlyIndeterminatePendingDest(w.id, node.rel) {
-				// Allow read-only opens of a preserved indeterminate destination
-				// so callers can inspect and recover unsynced local bytes; all
-				// write/sync/drain/mutation paths fail closed with
-				// ErrRenameOutcomeIndeterminate.
+			if !inofs.IsWriteFlags(flags) && errors.Is(err, ErrRenameOutcomeIndeterminate) && g.onlyIndeterminatePendingPath(w.id, node.rel) {
+				// Allow read-only opens of preserved indeterminate source or
+				// destination paths so callers can inspect and recover unsynced
+				// local bytes; all write/sync/drain/mutation paths fail closed
+				// with ErrRenameOutcomeIndeterminate.
 			} else {
 				return nil, err
 			}

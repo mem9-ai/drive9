@@ -5707,6 +5707,238 @@ func TestAtomicOverlayRenameFailureModesAndPreconditions(t *testing.T) {
 		}
 	})
 
+	t.Run("indeterminate_with_dirty_source_handle_preserves_local_data_and_fails_closed", func(t *testing.T) {
+		for _, syncPolicy := range []string{"close-sync", "writeback"} {
+			t.Run(syncPolicy, func(t *testing.T) {
+				ctx := context.Background()
+				mock := newMock()
+				const wsID = "ws-rn-indet-dirty-src"
+				mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+				mock.setOverlay(wsID, client.GitOverlayEntry{
+					Path: "src.txt", Op: "upsert", Kind: "file", Mode: "100644", Content: []byte("SRC"),
+				})
+				mock.setOverlay(wsID, client.GitOverlayEntry{
+					Path: "dst.txt", Op: "upsert", Kind: "file", Mode: "100644", Content: []byte("OLD"),
+				})
+
+				var abortDown atomic.Bool
+				abortDown.Store(true)
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay/rename") {
+						http.Error(w, "rename unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay/rename/abort") && abortDown.Load() {
+						http.Error(w, "abort unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					mock.ServeHTTP(w, r)
+				}))
+				t.Cleanup(srv.Close)
+
+				budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+				g, err := New(inofs.NewMemFS(), Config{Client: client.New(srv.URL, ""), SyncPolicy: syncPolicy, Budget: budget})
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				if err := g.Start(ctx); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+
+				repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+				if err != nil {
+					t.Fatalf("Lookup(repo): %v", err)
+				}
+				srcAttr, err := g.Lookup(ctx, repoAttr.Ino, "src.txt")
+				if err != nil {
+					t.Fatalf("Lookup(src.txt): %v", err)
+				}
+
+				// Open src O_RDWR before Rename.
+				hSrc, err := g.Open(ctx, srcAttr.Ino, uint32(os.O_RDWR))
+				if err != nil {
+					t.Fatalf("Open(src.txt): %v", err)
+				}
+
+				// Non-committing 503 on Rename while abort is down leaves pending rename.
+				if err := g.Rename(ctx, repoAttr.Ino, "src.txt", repoAttr.Ino, "dst.txt", 0); err == nil {
+					t.Fatal("expected Rename to fail on 503")
+				}
+
+				// Another client updates BOTH src and dst so neither expected precondition matches.
+				mock.setOverlay(wsID, client.GitOverlayEntry{
+					Path: "src.txt", Op: "upsert", Kind: "file", Mode: "100644", Content: []byte("NEWSRC"),
+				})
+				mock.setOverlay(wsID, client.GitOverlayEntry{
+					Path: "dst.txt", Op: "upsert", Kind: "file", Mode: "100644", Content: []byte("NEWDST"),
+				})
+
+				// Write LOCAL through already-open hSrc while rename is pending (dst has NO dirty data).
+				if _, err := hSrc.WriteAt(ctx, 0, []byte("LOCAL")); err != nil {
+					t.Fatalf("hSrc.WriteAt(LOCAL): %v", err)
+				}
+
+				// Restore abort: Abort returns indeterminate; MUST preserve dirty src buffer and fail closed!
+				abortDown.Store(false)
+				if err := hSrc.Fsync(ctx, false); !errors.Is(err, ErrRenameOutcomeIndeterminate) {
+					t.Fatalf("hSrc.Fsync = %v, want ErrRenameOutcomeIndeterminate", err)
+				}
+				if err := hSrc.Flush(ctx); !errors.Is(err, ErrRenameOutcomeIndeterminate) {
+					t.Fatalf("hSrc.Flush = %v, want ErrRenameOutcomeIndeterminate", err)
+				}
+				if err := g.Drain(ctx); !errors.Is(err, ErrRenameOutcomeIndeterminate) {
+					t.Fatalf("Drain = %v, want ErrRenameOutcomeIndeterminate", err)
+				}
+				if err := g.Fsync(ctx, srcAttr.Ino, false); !errors.Is(err, ErrRenameOutcomeIndeterminate) {
+					t.Fatalf("g.Fsync(src) = %v, want ErrRenameOutcomeIndeterminate", err)
+				}
+				if _, err := g.Open(ctx, srcAttr.Ino, uint32(os.O_RDWR)); !errors.Is(err, ErrRenameOutcomeIndeterminate) {
+					t.Fatalf("Open(src, O_RDWR) = %v, want ErrRenameOutcomeIndeterminate", err)
+				}
+
+				// LOCAL bytes remain readable via hSrc, inode ReadAt, and read-only Open!
+				if got := readHandleAll(t, hSrc); got != "LOCAL" {
+					t.Fatalf("hSrc.ReadAt = %q, want LOCAL", got)
+				}
+				if got := string(readAllAt(t, g, srcAttr.Ino)); got != "LOCAL" {
+					t.Fatalf("ReadAt(src) = %q, want LOCAL", got)
+				}
+				hRO, err := g.Open(ctx, srcAttr.Ino, uint32(os.O_RDONLY))
+				if err != nil {
+					t.Fatalf("Open(src, O_RDONLY): %v", err)
+				}
+				if got := readHandleAll(t, hRO); got != "LOCAL" {
+					t.Fatalf("hRO.ReadAt = %q, want LOCAL", got)
+				}
+				if err := hRO.Release(ctx); err != nil {
+					t.Fatalf("hRO.Release: %v", err)
+				}
+
+				// hSrc.Release and Stop MUST fail closed and retain LOCAL in g.inodeBufs.
+				if err := hSrc.Release(ctx); !errors.Is(err, ErrRenameOutcomeIndeterminate) {
+					t.Fatalf("hSrc.Release = %v, want ErrRenameOutcomeIndeterminate", err)
+				}
+				srcAfterRelease, err := g.Lookup(ctx, repoAttr.Ino, "src.txt")
+				if err != nil || string(readAllAt(t, g, srcAfterRelease.Ino)) != "LOCAL" {
+					t.Fatalf("after Release local src = (%+v, %v), want LOCAL", srcAfterRelease, err)
+				}
+				hRO2, err := g.Open(ctx, srcAfterRelease.Ino, uint32(os.O_RDONLY))
+				if err != nil {
+					t.Fatalf("Open(src, O_RDONLY) after Release: %v", err)
+				}
+				if got := readHandleAll(t, hRO2); got != "LOCAL" {
+					t.Fatalf("hRO2.ReadAt after Release = %q, want LOCAL", got)
+				}
+				if err := hRO2.Release(ctx); err != nil {
+					t.Fatalf("hRO2.Release: %v", err)
+				}
+				if err := g.Stop(ctx); !errors.Is(err, ErrRenameOutcomeIndeterminate) {
+					t.Fatalf("Stop = %v, want ErrRenameOutcomeIndeterminate", err)
+				}
+				if mock.putCalls.Load() != 0 {
+					t.Fatalf("putCalls = %d, want 0", mock.putCalls.Load())
+				}
+				ov := mock.overlaySnapshot(wsID)
+				if ov["src.txt"].Op != "upsert" || string(ov["src.txt"].Content) != "NEWSRC" {
+					t.Fatalf("remote src.txt = %+v, want NEWSRC untouched", ov["src.txt"])
+				}
+				if ov["dst.txt"].Op != "upsert" || string(ov["dst.txt"].Content) != "NEWDST" {
+					t.Fatalf("remote dst.txt = %+v, want NEWDST untouched", ov["dst.txt"])
+				}
+			})
+		}
+	})
+
+	t.Run("indeterminate_with_concurrent_source_write_during_rename_preserves_local_data", func(t *testing.T) {
+		ctx := context.Background()
+		mock := newMock()
+		const wsID = "ws-rn-indet-concurrent-src"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path: "src.txt", Op: "upsert", Kind: "file", Mode: "100644", Content: []byte("SRC"),
+		})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path: "dst.txt", Op: "upsert", Kind: "file", Mode: "100644", Content: []byte("OLD"),
+		})
+
+		renameEntered := make(chan struct{})
+		releaseRename := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay/rename") {
+				close(renameEntered)
+				<-releaseRename
+				mock.setOverlay(wsID, client.GitOverlayEntry{
+					Path: "src.txt", Op: "upsert", Kind: "file", Mode: "100644", Content: []byte("NEWSRC"),
+				})
+				mock.setOverlay(wsID, client.GitOverlayEntry{
+					Path: "dst.txt", Op: "upsert", Kind: "file", Mode: "100644", Content: []byte("NEWDST"),
+				})
+				http.Error(w, "rename unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			mock.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{Client: client.New(srv.URL, ""), SyncPolicy: "close-sync", Budget: budget})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		srcAttr, err := g.Lookup(ctx, repoAttr.Ino, "src.txt")
+		if err != nil {
+			t.Fatalf("Lookup(src.txt): %v", err)
+		}
+		hSrc, err := g.Open(ctx, srcAttr.Ino, uint32(os.O_RDWR))
+		if err != nil {
+			t.Fatalf("Open(src.txt): %v", err)
+		}
+
+		renameDone := make(chan error, 1)
+		go func() {
+			renameDone <- g.Rename(ctx, repoAttr.Ino, "src.txt", repoAttr.Ino, "dst.txt", 0)
+		}()
+
+		<-renameEntered
+		// Concurrent write to already-open hSrc lands while Rename HTTP is in flight.
+		if _, err := hSrc.WriteAt(ctx, 0, []byte("LOCAL_INFLIGHT")); err != nil {
+			t.Fatalf("hSrc.WriteAt(LOCAL_INFLIGHT): %v", err)
+		}
+		close(releaseRename)
+
+		if err := <-renameDone; !errors.Is(err, ErrRenameOutcomeIndeterminate) {
+			t.Fatalf("Rename = %v, want ErrRenameOutcomeIndeterminate", err)
+		}
+		if err := hSrc.Fsync(ctx, false); !errors.Is(err, ErrRenameOutcomeIndeterminate) {
+			t.Fatalf("hSrc.Fsync = %v, want ErrRenameOutcomeIndeterminate", err)
+		}
+		if got := readHandleAll(t, hSrc); got != "LOCAL_INFLIGHT" {
+			t.Fatalf("hSrc.ReadAt = %q, want LOCAL_INFLIGHT", got)
+		}
+		if err := hSrc.Release(ctx); !errors.Is(err, ErrRenameOutcomeIndeterminate) {
+			t.Fatalf("hSrc.Release = %v, want ErrRenameOutcomeIndeterminate", err)
+		}
+		if err := g.Stop(ctx); !errors.Is(err, ErrRenameOutcomeIndeterminate) {
+			t.Fatalf("Stop = %v, want ErrRenameOutcomeIndeterminate", err)
+		}
+		if got := string(readAllAt(t, g, srcAttr.Ino)); got != "LOCAL_INFLIGHT" {
+			t.Fatalf("ReadAt(src) after Stop = %q, want LOCAL_INFLIGHT", got)
+		}
+		if mock.putCalls.Load() != 0 {
+			t.Fatalf("putCalls = %d, want 0", mock.putCalls.Load())
+		}
+	})
+
 	t.Run("abort_lost_response_retry_preserves_pc_dst_dir", func(t *testing.T) {
 		for _, cleanTreeSrc := range []bool{false, true} {
 			name := "overlay_src"

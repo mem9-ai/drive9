@@ -27,7 +27,7 @@ import (
 // Strict lock order:
 //
 //	mutatingPaths (sorted keys) -> sb.commitMu (sorted by ino) ->
-//	w.uploadMu -> g.bufMu -> sb.mu -> w.mu -> g.pendingMu
+//	w.uploadMu -> g.bufMu -> sb.mu (sorted by ino) -> w.mu -> g.pendingMu
 //	(g.nodeMu is also a leaf lock below g.bufMu / sb.mu)
 //
 // Never acquire g.bufMu while holding sb.mu, and never hold sb.mu across remote
@@ -327,41 +327,54 @@ func (g *FS) snapshotLiveBufsForPath(ctx context.Context, w *workspace, rel stri
 //     viewPath from the inode path table.
 //
 // Caller MUST hold w.uploadMu and MUST NOT hold g.bufMu or sb.mu.
+type detachTarget struct {
+	rel      string
+	viewPath string
+	entry    *overlayEntry
+}
+
 func (g *FS) commitUnlinkOrReplaceLocalState(
 	ctx context.Context,
 	w *workspace,
 	rel, viewPath string,
 	entry overlayEntry,
 ) uint64 {
-	oldIno, _ := g.commitDetachLocalState(ctx, w, rel, viewPath, &entry, false)
-	return oldIno
+	inos, _ := g.commitDetachTargets(ctx, w, []detachTarget{
+		{rel: rel, viewPath: viewPath, entry: &entry},
+	}, false)
+	if len(inos) == 0 {
+		return 0
+	}
+	return inos[0]
 }
 
-func (g *FS) commitDetachAndDeleteOverlayLocalState(
+// commitDetachTargets atomically snapshots and detaches all live buffers across
+// the given workspace targets, updates each target's overlay entry while
+// bumping its pending generation, and unlinks each target's path mapping.
+//
+// When abortIfUnsynced is true, the check-and-detach is atomic across ALL
+// targets: while holding w.uploadMu, g.bufMu, and every matching sb.mu (in
+// ascending sb.ino order), it verifies that NO target has a live dirty buffer
+// or a retained pending writeback commit before mutating any buffer, overlay
+// entry, or path mapping. If any target has unsynced local data, it returns
+// (nil, false) without detaching any path.
+//
+// Caller MUST hold w.uploadMu and MUST NOT hold g.bufMu, sb.mu, w.mu, or
+// g.pendingMu.
+func (g *FS) commitDetachTargets(
 	ctx context.Context,
 	w *workspace,
-	rel, viewPath string,
-) uint64 {
-	oldIno, _ := g.commitDetachLocalState(ctx, w, rel, viewPath, nil, false)
-	return oldIno
-}
-
-func (g *FS) commitDetachLocalStateIfSynced(
-	ctx context.Context,
-	w *workspace,
-	rel, viewPath string,
-	entry *overlayEntry,
-) (uint64, bool) {
-	return g.commitDetachLocalState(ctx, w, rel, viewPath, entry, true)
-}
-
-func (g *FS) commitDetachLocalState(
-	ctx context.Context,
-	w *workspace,
-	rel, viewPath string,
-	entry *overlayEntry,
+	targets []detachTarget,
 	abortIfUnsynced bool,
-) (uint64, bool) {
+) ([]uint64, bool) {
+	if len(targets) == 0 {
+		return nil, true
+	}
+	targetRels := make(map[string]struct{}, len(targets))
+	for _, t := range targets {
+		targetRels[t.rel] = struct{}{}
+	}
+
 	var snapErrs map[*sharedGitBuf]error
 	for {
 		g.bufMu.Lock()
@@ -369,7 +382,10 @@ func (g *FS) commitDetachLocalState(
 		var matching []*sharedGitBuf
 		for _, sb := range g.inodeBufs {
 			sb.mu.Lock()
-			match := !sb.unlinked && sb.w != nil && sb.w.id == w.id && sb.rel == rel
+			match := !sb.unlinked && sb.w != nil && sb.w.id == w.id
+			if match {
+				_, match = targetRels[sb.rel]
+			}
 			dirty := match && sb.dirty
 			needs := match && sb.refs > 0 && (!sb.snapshotted || sb.wb == nil || !sb.wb.CanMaterializeFull())
 			sb.mu.Unlock()
@@ -378,7 +394,7 @@ func (g *FS) commitDetachLocalState(
 			}
 			if abortIfUnsynced && dirty {
 				g.bufMu.Unlock()
-				return 0, false
+				return nil, false
 			}
 			matching = append(matching, sb)
 			if needs {
@@ -387,9 +403,13 @@ func (g *FS) commitDetachLocalState(
 				}
 			}
 		}
-		if abortIfUnsynced && g.hasPendingCommit(w.id, rel) {
-			g.bufMu.Unlock()
-			return 0, false
+		if abortIfUnsynced {
+			for _, t := range targets {
+				if g.hasPendingCommit(w.id, t.rel) {
+					g.bufMu.Unlock()
+					return nil, false
+				}
+			}
 		}
 		if len(needSnapshot) > 0 {
 			g.bufMu.Unlock()
@@ -406,16 +426,39 @@ func (g *FS) commitDetachLocalState(
 			continue
 		}
 
+		sort.Slice(matching, func(i, j int) bool { return matching[i].ino < matching[j].ino })
+		for _, sb := range matching {
+			sb.mu.Lock()
+		}
+		if abortIfUnsynced {
+			unsynced := false
+			for _, sb := range matching {
+				if sb.dirty {
+					unsynced = true
+					break
+				}
+			}
+			if !unsynced {
+				for _, t := range targets {
+					if g.hasPendingCommit(w.id, t.rel) {
+						unsynced = true
+						break
+					}
+				}
+			}
+			if unsynced {
+				for i := len(matching) - 1; i >= 0; i-- {
+					matching[i].mu.Unlock()
+				}
+				g.bufMu.Unlock()
+				return nil, false
+			}
+		}
+
 		if g.unlinkedBufs == nil {
 			g.unlinkedBufs = make(map[uint64]*sharedGitBuf)
 		}
-		for i, sb := range matching {
-			sb.mu.Lock()
-			if abortIfUnsynced && i == 0 && (sb.dirty || g.hasPendingCommit(w.id, rel)) {
-				sb.mu.Unlock()
-				g.bufMu.Unlock()
-				return 0, false
-			}
+		for _, sb := range matching {
 			sb.unlinked = true
 			if err := snapErrs[sb]; err != nil {
 				sb.unlinkedErr = err
@@ -434,14 +477,14 @@ func (g *FS) commitDetachLocalState(
 				if sb.wb != nil {
 					sz = sb.wb.Size()
 				} else if sb.unlinkedErr != nil && !sb.fresh {
-					if e, hit := w.lookup(rel); hit && e.Op == "upsert" {
+					if e, hit := w.lookup(sb.rel); hit && e.Op == "upsert" {
 						if e.remote {
 							sz = e.size
 						} else {
 							sz = int64(len(e.Content))
 						}
 					} else if sb.treeSHA != "" {
-						if n, _, ok := w.treeLookup(rel); ok && n.ObjectSHA == sb.treeSHA && n.SizeBytes >= 0 {
+						if n, _, ok := w.treeLookup(sb.rel); ok && n.ObjectSHA == sb.treeSHA && n.SizeBytes >= 0 {
 							sz = n.SizeBytes
 						}
 					}
@@ -485,16 +528,22 @@ func (g *FS) commitDetachLocalState(
 				}
 				writebuffer.Discard(&sb.wb)
 			}
-			sb.mu.Unlock()
 		}
-		if entry != nil {
-			g.setOverlayAndBumpPendingGen(w, rel, *entry)
-		} else {
-			g.deleteOverlayAndBumpPendingGen(w, rel)
+		for i := len(matching) - 1; i >= 0; i-- {
+			matching[i].mu.Unlock()
 		}
-		oldIno := g.unlinkPathMapping(viewPath)
+
+		detachedInos := make([]uint64, len(targets))
+		for i, t := range targets {
+			if t.entry != nil {
+				g.setOverlayAndBumpPendingGen(w, t.rel, *t.entry)
+			} else {
+				g.deleteOverlayAndBumpPendingGen(w, t.rel)
+			}
+			detachedInos[i] = g.unlinkPathMapping(t.viewPath)
+		}
 		g.bufMu.Unlock()
-		return oldIno, true
+		return detachedInos, true
 	}
 }
 
@@ -1604,11 +1653,14 @@ func (h *gitFile) Release(ctx context.Context) error {
 	for {
 		h.g.bufMu.Lock()
 		sb.mu.Lock()
-		if sb.refs == 1 && sb.dirty && !sb.unlinked && commitErr == nil {
+		if sb.refs == 1 && sb.dirty && !sb.unlinked && commitErr == nil &&
+			(h.writable || !h.g.onlyIndeterminatePendingPath(sb.w.id, sb.rel)) {
 			// Last open handle while dirty data still remains (e.g. a concurrent
 			// write/SetAttr landed during commit above, or a read-only handle
 			// outlived an inode-level mutation). Flush before releasing the last
-			// ref so dirty writes are not stranded.
+			// ref so dirty writes are not stranded; skip flushing on read-only
+			// recovery handles over a preserved indeterminate rename so read-only
+			// inspection closes cleanly while dirty bytes stay preserved.
 			sb.mu.Unlock()
 			h.g.bufMu.Unlock()
 			commitErr = commitFn()
@@ -1643,10 +1695,10 @@ var (
 	errPendingRenameBlocked = errors.New("git: overlay write blocked by unresolved rename")
 	// ErrRenameOutcomeIndeterminate is returned when an ambiguous git overlay
 	// rename cannot be proven committed or aborted by the server while unsynced
-	// local destination data exists. The unsynced destination bytes remain
+	// local source or destination data exists. The unsynced bytes remain
 	// preserved locally for recovery rather than being silently discarded or
 	// blindly uploaded over remote state.
-	ErrRenameOutcomeIndeterminate = fmt.Errorf("%w: indeterminate git overlay rename outcome; unsynced destination data preserved locally", inofs.ErrBusy)
+	ErrRenameOutcomeIndeterminate = fmt.Errorf("%w: indeterminate git overlay rename outcome; unsynced local data preserved", inofs.ErrBusy)
 )
 
 type pendingOverlayCommit struct {
@@ -1710,7 +1762,7 @@ func (g *FS) isPendingRenamePresentLocked(pr *pendingOverlayRename) bool {
 	return false
 }
 
-func (g *FS) onlyIndeterminatePendingDest(wsID, rel string) bool {
+func (g *FS) onlyIndeterminatePendingPath(wsID, rel string) bool {
 	g.pendingMu.Lock()
 	defer g.pendingMu.Unlock()
 	found := false
@@ -1719,7 +1771,7 @@ func (g *FS) onlyIndeterminatePendingDest(wsID, rel string) bool {
 			continue
 		}
 		if pr.relOld == rel || pr.relNew == rel {
-			if !pr.indeterminate || pr.relNew != rel {
+			if !pr.indeterminate {
 				return false
 			}
 			found = true
@@ -1728,29 +1780,40 @@ func (g *FS) onlyIndeterminatePendingDest(wsID, rel string) bool {
 	return found
 }
 
-// hasUnsyncedLocalDestData reports whether (wsID, relNew) has unsynced local
-// data in either a live dirty shared buffer or a retained pending writeback
-// commit. Caller MUST hold w.uploadMu and MUST NOT hold g.bufMu or sb.mu.
-func (g *FS) hasUnsyncedLocalDestData(wsID, relNew string) bool {
+// hasUnsyncedLocalPathData reports whether any of the given workspace paths has
+// unsynced local data in either a live dirty shared buffer or a retained
+// pending writeback commit. Caller MUST hold w.uploadMu and MUST NOT hold
+// g.bufMu or sb.mu.
+func (g *FS) hasUnsyncedLocalPathData(wsID string, rels ...string) bool {
 	g.bufMu.Lock()
 	defer g.bufMu.Unlock()
-	return g.hasUnsyncedLocalDestDataLocked(wsID, relNew)
+	return g.hasUnsyncedLocalPathDataLocked(wsID, rels...)
 }
 
-// hasUnsyncedLocalDestDataLocked checks for unsynced local data while the
+// hasUnsyncedLocalPathDataLocked checks for unsynced local data while the
 // caller holds w.uploadMu and g.bufMu (and MUST NOT hold sb.mu, w.mu, or
 // g.pendingMu). Checking live dirty buffers before pendingCommits prevents
 // missing a concurrent enqueueWritebackLocked handoff from sb.dirty to pc.
-func (g *FS) hasUnsyncedLocalDestDataLocked(wsID, relNew string) bool {
+func (g *FS) hasUnsyncedLocalPathDataLocked(wsID string, rels ...string) bool {
 	for _, sb := range g.inodeBufs {
 		sb.mu.Lock()
-		dirtyLive := !sb.unlinked && sb.dirty && sb.w != nil && sb.w.id == wsID && sb.rel == relNew
+		dirtyLive := !sb.unlinked && sb.dirty && sb.w != nil && sb.w.id == wsID
+		sbRel := sb.rel
 		sb.mu.Unlock()
 		if dirtyLive {
+			for _, rel := range rels {
+				if rel != "" && sbRel == rel {
+					return true
+				}
+			}
+		}
+	}
+	for _, rel := range rels {
+		if rel != "" && g.hasPendingCommit(wsID, rel) {
 			return true
 		}
 	}
-	return g.hasPendingCommit(wsID, relNew)
+	return false
 }
 
 func (g *FS) hasPendingRenameForLocked(wsID, rel string) bool {
@@ -1809,14 +1872,15 @@ func (g *FS) finalizeLocalRenameLocked(
 }
 
 // tryFinalizeIndeterminateRenameLocked safely reconciles local state when
-// AbortGitOverlayRename returns terminal outcome "indeterminate" ONLY if the
-// destination path has no unsynced local data (neither a retained pending
-// writeback commit nor a live dirty shared buffer).
+// AbortGitOverlayRename returns terminal outcome "indeterminate" ONLY if
+// neither the source nor destination path has unsynced local data (neither a
+// retained pending writeback commit nor a live dirty shared buffer).
 //
-// When unsynced destination bytes exist, it leaves destination local state,
-// pending commits, and live buffers intact and returns preserved=true so the
-// caller fails closed with ErrRenameOutcomeIndeterminate instead of silently
-// discarding unsynced bytes or blindly uploading them over unknown remote state.
+// When unsynced bytes exist on either path, it leaves local state, pending
+// commits, and live buffers intact on both paths and returns preserved=true so
+// the caller fails closed with ErrRenameOutcomeIndeterminate instead of
+// silently discarding unsynced bytes or blindly uploading them over unknown
+// remote state.
 //
 // Caller MUST hold w.uploadMu and MUST NOT hold g.bufMu or sb.mu.
 func (g *FS) tryFinalizeIndeterminateRenameLocked(
@@ -1825,11 +1889,18 @@ func (g *FS) tryFinalizeIndeterminateRenameLocked(
 	relOld, relNew, oldPath, newPath string,
 	remoteSrc, remoteDst *client.GitOverlayEntry,
 ) (oldIno, newIno uint64, preserved bool) {
-	if g.hasUnsyncedLocalDestData(w.id, relNew) {
+	if g.hasUnsyncedLocalPathData(w.id, relOld, relNew) {
 		return 0, 0, true
 	}
 
-	var dstEntryPtr *overlayEntry
+	var srcEntryPtr, dstEntryPtr *overlayEntry
+	if remoteSrc != nil {
+		srcEntry := overlayEntryFromClient(*remoteSrc)
+		if srcEntry.mtime.IsZero() {
+			srcEntry.mtime = time.Now()
+		}
+		srcEntryPtr = &srcEntry
+	}
 	if remoteDst != nil {
 		dstEntry := overlayEntryFromClient(*remoteDst)
 		if dstEntry.mtime.IsZero() {
@@ -1838,29 +1909,24 @@ func (g *FS) tryFinalizeIndeterminateRenameLocked(
 		dstEntryPtr = &dstEntry
 	}
 
-	var ok bool
-	newIno, ok = g.commitDetachLocalStateIfSynced(ctx, w, relNew, newPath, dstEntryPtr)
+	inos, ok := g.commitDetachTargets(ctx, w, []detachTarget{
+		{rel: relOld, viewPath: oldPath, entry: srcEntryPtr},
+		{rel: relNew, viewPath: newPath, entry: dstEntryPtr},
+	}, true)
 	if !ok {
 		return 0, 0, true
+	}
+	if srcEntryPtr != nil {
+		w.setRemoteOverlayConfirmed(relOld, *srcEntryPtr)
+	} else {
+		w.deleteRemoteOverlayConfirmed(relOld)
 	}
 	if dstEntryPtr != nil {
 		w.setRemoteOverlayConfirmed(relNew, *dstEntryPtr)
 	} else {
 		w.deleteRemoteOverlayConfirmed(relNew)
 	}
-
-	if remoteSrc != nil {
-		srcEntry := overlayEntryFromClient(*remoteSrc)
-		if srcEntry.mtime.IsZero() {
-			srcEntry.mtime = time.Now()
-		}
-		w.setRemoteOverlayConfirmed(relOld, srcEntry)
-		oldIno = g.commitUnlinkOrReplaceLocalState(ctx, w, relOld, oldPath, srcEntry)
-	} else {
-		w.deleteRemoteOverlayConfirmed(relOld)
-		oldIno = g.commitDetachAndDeleteOverlayLocalState(ctx, w, relOld, oldPath)
-	}
-	return oldIno, newIno, false
+	return inos[0], inos[1], false
 }
 
 func (g *FS) emitIndeterminateRenameEvents(
