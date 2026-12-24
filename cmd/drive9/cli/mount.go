@@ -357,6 +357,10 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		os.Exit(2)
 	}
 
+	if mountPoint == "" {
+		return fmt.Errorf("drive9 mount: empty mountpoint")
+	}
+
 	envExtentPatterns, err := consumeMountPolicyPatternsEnv(EnvMountExtentPatterns)
 	if err != nil {
 		return err

@@ -3496,10 +3496,27 @@ func TestMountCmdRejectsPublishedToolsOnObjectMount(t *testing.T) {
 	}
 }
 
+func TestMountCmdRejectsEmptyMountpoint(t *testing.T) {
+	for _, args := range [][]string{
+		{"--mode=fuse", ""},
+		{"--mode=fuse", "--foreground", ":/", ""},
+		{"--mode=fuse", "--read-ahead-kb=0", ":/", ""},
+		{"--mode=fuse", "--foreground", "--read-ahead-kb=0", ":/", ""},
+	} {
+		if err := MountCmd(args); err == nil || !strings.Contains(err.Error(), "empty mountpoint") {
+			t.Fatalf("MountCmd(%q) = %v, expected empty mountpoint error", args, err)
+		}
+	}
+}
+
 func TestMountCmdReadAheadKB(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the Windows FUSE bridge does not support mounting")
 	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
 	old := mountFuse
 	t.Cleanup(func() { mountFuse = old })
 	for _, value := range []string{"", "0", fmt.Sprint(os.Getpagesize() / 1024), "16384"} {
@@ -3509,7 +3526,7 @@ func TestMountCmdReadAheadKB(t *testing.T) {
 				got = opts
 				return nil
 			}
-			args := []string{"--foreground", "--mode=fuse", "--server", "https://drive9.example", "--api-key", "sk-test"}
+			args := []string{"--foreground", "--mode=fuse", "--server", srv.URL, "--api-key", "sk-test"}
 			if value != "" {
 				args = append(args, "--read-ahead-kb", value)
 			}

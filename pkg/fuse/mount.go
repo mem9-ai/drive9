@@ -842,6 +842,10 @@ func (cfg MountConfig) serverMountPoint() (string, error) {
 }
 
 func mountWithConfig(cfg MountConfig) error {
+	// filepath.Abs("") would silently select the worker's current directory.
+	if cfg.MountPoint == "" {
+		return fmt.Errorf("fuse: empty mountpoint")
+	}
 	if cfg.APIKey != "" && cfg.Token != "" {
 		return fmt.Errorf("fuse: APIKey and Token are mutually exclusive")
 	}

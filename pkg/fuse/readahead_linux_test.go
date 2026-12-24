@@ -1,12 +1,14 @@
 package fuse
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"golang.org/x/sys/unix"
 )
@@ -22,6 +24,28 @@ func TestReadAheadMountIdentity(t *testing.T) {
 	for _, dev := range []string{"8:1", "0:42", "0:43", "0:44", "0:45", "0:46", "0:4"} {
 		if matchesDrive9Mount(table, paths, dev, "drive9-a") != (dev == "0:43") {
 			t.Fatalf("unexpected match for %s", dev)
+		}
+	}
+}
+
+func TestReadAheadUnicodeMountPath(t *testing.T) {
+	const path = "/data/my\u00a0drive\u3000dir"
+	table := []byte("13 9 0:43 / " + path + " rw - fuse.drive9 drive9-a rw\n")
+	if !matchesDrive9Mount(table, map[string]bool{path: true}, "0:43", "drive9-a") {
+		t.Fatal("Unicode whitespace split the mount path")
+	}
+	if matchesDrive9Mount(table, map[string]bool{"/data/my": true}, "0:43", "drive9-a") {
+		t.Fatal("matched a truncated path")
+	}
+}
+
+func TestReadAheadRejectsEmptyMountpoint(t *testing.T) {
+	zero := uint32(0)
+	for _, kb := range []*uint32{nil, &zero} {
+		// An empty target must fail even before credential checks or client setup.
+		err := MountWithConfig(MountConfig{ReadAheadKB: kb})
+		if err == nil || !strings.Contains(err.Error(), "empty mountpoint") {
+			t.Fatalf("read-ahead supplied=%t: got %v", kb != nil, err)
 		}
 	}
 }
@@ -87,6 +111,42 @@ func TestReadAheadRejectsReplacementBeforeWrite(t *testing.T) {
 	}
 	if got, err := os.ReadFile(attr); err != nil || string(got) != "16384\n" {
 		t.Fatalf("matching BDI read back %q, %v", got, err)
+	}
+}
+
+func TestReadAheadProbeTimeout(t *testing.T) {
+	for _, stall := range []string{"open", "fstat"} {
+		t.Run(stall, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fd, err := unix.Open(".", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resume := make(chan struct{})
+				open := func() (int, error) {
+					if stall == "open" {
+						<-resume
+					}
+					return fd, nil
+				}
+				stat := func(fd int, st *unix.Stat_t) error {
+					if stall == "open" {
+						t.Error("started fstat after open timed out")
+					}
+					<-resume
+					return unix.Fstat(fd, st)
+				}
+				got, _, err := pinReadAheadDevice(open, stat)
+				close(resume)
+				synctest.Wait()
+				if got != -1 || !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("expected timeout without a pin, got fd=%d, err=%v", got, err)
+				}
+				if err := unix.Fstat(fd, &unix.Stat_t{}); !errors.Is(err, unix.EBADF) {
+					t.Fatalf("late descriptor still open: %v", err)
+				}
+			})
+		})
 	}
 }
 
