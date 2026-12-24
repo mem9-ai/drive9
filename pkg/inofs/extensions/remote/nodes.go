@@ -367,6 +367,9 @@ func (t *nodeTable) updateRevision(ino uint64, revision, size int64) {
 	if !ok {
 		return
 	}
+	if revision > 0 && entry.revision > revision {
+		return
+	}
 	if revision > entry.revision {
 		entry.revision = revision
 	}
@@ -415,6 +418,9 @@ func (t *nodeTable) count() int {
 }
 
 func (e *nodeEntry) applyV2Attr(a client.V2MetaAttr, expectZeroMode bool) {
+	if e.revision > 0 && a.Revision > 0 && a.Revision < e.revision {
+		return
+	}
 	e.kind = v2KindToInofs(a.Kind)
 	e.size = a.Size
 	e.revision = a.Revision

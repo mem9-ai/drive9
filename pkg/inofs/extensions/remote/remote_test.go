@@ -4292,3 +4292,48 @@ func TestRemoteNonStrictWriteSegmentsPreservesCASRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestNodeTableRejectsStaleRevisionSizeRollback(t *testing.T) {
+	nt := newNodeTable(64, 0, 0)
+	attr := nt.intern(client.V2MetaAttr{
+		NodeID:   "n-1213",
+		Kind:     client.V2MetaKindFile,
+		Size:     245760,
+		Revision: 11,
+		Mode:     0o644,
+	}, inofs.RootIno)
+	if attr.Revision != 11 || attr.Size != 245760 {
+		t.Fatalf("initial intern = rev %d size %d", attr.Revision, attr.Size)
+	}
+
+	// Late updateRevision for rev 10 must not roll back size to 224415.
+	nt.updateRevision(attr.Ino, 10, 224415)
+	meta, ok := nt.metaOf(attr.Ino)
+	if !ok || meta.revision != 11 || meta.size != 245760 {
+		t.Fatalf("after stale updateRevision: ok=%v rev=%d size=%d, want rev=11 size=245760", ok, meta.revision, meta.size)
+	}
+
+	// Late intern for rev 10 must not roll back revision or size.
+	late := nt.intern(client.V2MetaAttr{
+		NodeID:   "n-1213",
+		Kind:     client.V2MetaKindFile,
+		Size:     224415,
+		Revision: 10,
+		Mode:     0o644,
+	}, inofs.RootIno)
+	if late.Revision != 11 || late.Size != 245760 {
+		t.Fatalf("after stale intern: rev=%d size=%d, want rev=11 size=245760", late.Revision, late.Size)
+	}
+
+	// Legitimate truncate at a newer revision (rev 12) must still shrink size.
+	shrunk := nt.intern(client.V2MetaAttr{
+		NodeID:   "n-1213",
+		Kind:     client.V2MetaKindFile,
+		Size:     100,
+		Revision: 12,
+		Mode:     0o644,
+	}, inofs.RootIno)
+	if shrunk.Revision != 12 || shrunk.Size != 100 {
+		t.Fatalf("after newer truncate intern: rev=%d size=%d, want rev=12 size=100", shrunk.Revision, shrunk.Size)
+	}
+}

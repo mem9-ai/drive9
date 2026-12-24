@@ -560,6 +560,12 @@ func (m *metaCache) installDirLocked(dirIno uint64, entries []inofs.DirEntry, no
 		cp := entry
 		if entry.Attr != nil && (childAttrAllowed == nil || childAttrAllowed(entry.Ino)) {
 			attrCopy := *entry.Attr
+			if ae, ok := m.attrMap[entry.Ino]; ok {
+				item := ae.Value.(*attrEntry)
+				if attrCopy.Revision > 0 && item.attr.Revision > attrCopy.Revision {
+					attrCopy = item.attr
+				}
+			}
 			cp.Attr = &attrCopy
 		} else {
 			cp.Attr = nil

@@ -1738,3 +1738,50 @@ func TestCacheSingleflightFencedAcrossDataInvalidation(t *testing.T) {
 		}
 	})
 }
+
+func TestCacheLateStaleRevisionNeverRollsBackSize(t *testing.T) {
+	mc := newMetaCache(Config{
+		AttrTTL:         time.Minute,
+		EntryTTL:        time.Minute,
+		DirTTL:          5 * time.Minute,
+		MaxAttrEntries:  64,
+		MaxEntryEntries: 64,
+		MaxDirEntries:   16,
+	})
+	now := time.Now()
+	newer := inofs.Attr{Ino: 42, Kind: inofs.KindRegular, Size: 245760, Revision: 11}
+	stale := inofs.Attr{Ino: 42, Kind: inofs.KindRegular, Size: 224415, Revision: 10}
+	mc.putAttrIfNewer(newer, now)
+
+	// Late rev=10 attr update must be ignored.
+	mc.putAttrIfNewer(stale, now)
+	got, ok := mc.getAttr(42, now)
+	if !ok || got.Revision != 11 || got.Size != 245760 {
+		t.Fatalf("after late putAttrIfNewer: ok=%v rev=%d size=%d, want rev=11 size=245760", ok, got.Revision, got.Size)
+	}
+
+	// Stale ReadDir snapshot (rev=10) arriving after rev=11 must not store rev=10 in dir cache.
+	mc.putDir(inofs.RootIno, []inofs.DirEntry{{
+		Ino:  42,
+		Name: "fsx.testfile",
+		Kind: inofs.KindRegular,
+		Attr: &stale,
+	}}, now)
+	// Even after attrMap expires, dirMap entry must still reflect rev=11 size=245760.
+	entries, ok := mc.getDir(inofs.RootIno, now.Add(2*time.Minute))
+	if !ok || len(entries) != 1 || entries[0].Attr == nil {
+		t.Fatalf("getDir after attr expiry: ok=%v entries=%+v", ok, entries)
+	}
+	if entries[0].Attr.Revision != 11 || entries[0].Attr.Size != 245760 {
+		t.Fatalf("dir entry rolled back: rev=%d size=%d, want rev=11 size=245760",
+			entries[0].Attr.Revision, entries[0].Attr.Size)
+	}
+
+	// Legitimate truncate at rev=12 must still shrink cached size.
+	shrunk := inofs.Attr{Ino: 42, Kind: inofs.KindRegular, Size: 100, Revision: 12}
+	mc.putAttrIfNewer(shrunk, now)
+	got, ok = mc.getAttr(42, now)
+	if !ok || got.Revision != 12 || got.Size != 100 {
+		t.Fatalf("after legitimate truncate: ok=%v rev=%d size=%d, want rev=12 size=100", ok, got.Revision, got.Size)
+	}
+}
