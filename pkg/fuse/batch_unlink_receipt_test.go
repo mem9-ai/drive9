@@ -234,12 +234,17 @@ func TestCreatedMainDeferredUnlinkUsesCommitIdentity(t *testing.T) {
 }
 
 func TestDeferredUnlinkUnpublishedLocalCreateSettles(t *testing.T) {
-	for _, write := range []bool{false, true} {
-		name := "empty"
-		if write {
-			name = "unflushed_write"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		write bool
+		peer  bool
+	}{
+		{name: "empty"},
+		{name: "unflushed_write", write: true},
+		{name: "empty_with_peer", peer: true},
+		{name: "unflushed_write_with_peer", write: true, peer: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			b := testbackend.NewBackend()
 			var puts, deletes atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -277,13 +282,18 @@ func TestDeferredUnlinkUnpublishedLocalCreateSettles(t *testing.T) {
 			if st := f.Create(nil, in, "file", &out); st != gofuse.OK {
 				t.Fatalf("Create: %v", st)
 			}
-			if write {
+			if tc.write {
 				if _, st := f.Write(nil, &gofuse.WriteIn{InHeader: gofuse.InHeader{NodeId: out.NodeId}, Fh: out.Fh}, []byte("local-only")); st != gofuse.OK {
 					t.Fatalf("Write: %v", st)
 				}
 			}
 			if st := f.Unlink(nil, rootHeader(), "file"); st != gofuse.OK {
 				t.Fatalf("Unlink: %v", st)
+			}
+			var peerID string
+			if tc.peer {
+				b.Seed("/file", []byte("peer"))
+				peerID = b.ObjectID("/file")
 			}
 			releaseUnlinkFixture(f, out)
 			if drain := f.Drain(ctx); !drain.OK {
@@ -295,7 +305,26 @@ func TestDeferredUnlinkUnpublishedLocalCreateSettles(t *testing.T) {
 			if puts.Load() != 0 || deletes.Load() != 0 {
 				t.Fatalf("remote traffic puts=%d deletes=%d, want none", puts.Load(), deletes.Load())
 			}
-			if _, ok := b.Node("/file"); ok {
+			if tc.peer {
+				if node, ok := b.Node("/file"); !ok || string(node.Data) != "peer" || b.ObjectID("/file") != peerID {
+					t.Fatalf("peer changed: ok=%v data=%q id=%q want=%q", ok, node.Data, b.ObjectID("/file"), peerID)
+				}
+				ino := lookupFacade(t, f, "file")
+				var opened gofuse.OpenOut
+				if st := f.Open(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: ino}}, &opened); st != gofuse.OK {
+					t.Fatalf("Open peer: %v", st)
+				}
+				buf := make([]byte, 4)
+				rr, st := f.Read(nil, &gofuse.ReadIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: opened.Fh, Size: 4}, buf)
+				if st != gofuse.OK {
+					t.Fatalf("Read peer: %v", st)
+				}
+				got, rst := rr.Bytes(buf)
+				if rst != gofuse.OK || string(got) != "peer" {
+					t.Fatalf("Read peer = (%q, %v), want (%q, OK)", got, rst, "peer")
+				}
+				f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: opened.Fh})
+			} else if _, ok := b.Node("/file"); ok {
 				t.Fatal("unpublished local file appeared remotely")
 			}
 		})

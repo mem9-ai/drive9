@@ -3664,12 +3664,12 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				statErr = nil
 			}
 		}
-		// Empty Main deferred IDs have no identity proof. Only a prepare-time
-		// proof that the create never published may retire the intent on a 404;
-		// otherwise fall through so Core rejects the empty conditional ID and
-		// the pending entry remains.
+		// Empty Main deferred IDs have no identity proof. A prepare-time proof
+		// that the create never published settles locally even when a peer owns
+		// the name (HEAD 200); without that proof, Core still rejects the empty
+		// conditional ID and keeps the pending entry.
 		allowLocalDiscard := invalidPath || op.DeferredUnlinkID == nil || *op.DeferredUnlinkID != "" || op.DeferredUnlinkNeverPublished
-		if statErr != nil && allowLocalDiscard {
+		if (op.DeferredUnlinkNeverPublished || statErr != nil) && allowLocalDiscard {
 			if w.rolledBack.Load() {
 				rollback()
 				return fs.Result{}, errLayerRolledBack

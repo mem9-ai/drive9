@@ -886,6 +886,7 @@ func (f *FS) runDeferredUnlinkLocked(parentCtx context.Context, pending *deferre
 	}
 	path := pending.path
 	replaced := false
+	reveal := pending.neverPublished
 	// A name rebound to a newer inode is not the old object's to delete.
 	if cur, ok := f.inodes.GetInode(path); !ok || cur == pending.ino {
 		ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
@@ -896,11 +897,12 @@ func (f *FS) runDeferredUnlinkLocked(parentCtx context.Context, pending *deferre
 		}
 		_, err := f.dispatchErr(ctx, op)
 		replaced = errors.Is(err, client.ErrResourceMismatch)
+		reveal = replaced || pending.neverPublished
 		if err != nil && !replaced && fs.StatusOf(err) != gofuse.ENOENT {
 			pending.retryOnActive = isFSReadOnlyError(err) || errors.Is(err, syscall.EROFS)
 			return err
 		}
-		if !replaced {
+		if !reveal {
 			f.markNameNegative(path)
 		}
 	}
@@ -909,7 +911,7 @@ func (f *FS) runDeferredUnlinkLocked(parentCtx context.Context, pending *deferre
 		delete(f.deferredUnlinks, path)
 	}
 	f.mu.Unlock()
-	if replaced {
+	if reveal {
 		f.revealDeferredName(path)
 	}
 	return nil
