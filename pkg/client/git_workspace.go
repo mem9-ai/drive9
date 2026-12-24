@@ -166,6 +166,7 @@ type GitOverlayRenameAbortRequest struct {
 	SrcPath       string                  `json:"src_path"`
 	DstPath       string                  `json:"dst_path,omitempty"`
 	ExpectedSrc   *GitOverlayPrecondition `json:"expected_src"`
+	ExpectedDst   *GitOverlayPrecondition `json:"expected_dst,omitempty"`
 	SrcFenceEntry *GitOverlayEntryRequest `json:"src_fence_entry,omitempty"`
 }
 

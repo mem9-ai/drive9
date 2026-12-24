@@ -1380,6 +1380,27 @@ pub async fn object(
                     "expected_src.updated_at is required when expected_src.exists is true",
                 );
             }
+            let expected_dst = v.get("expected_dst").filter(|x| !x.is_null());
+            if let Some(ed) = expected_dst {
+                if dst_path.is_none() {
+                    return err_resp(400, "dst_path is required when expected_dst is set");
+                }
+                if let Err(msg) = validate_precondition(ed) {
+                    return err_resp(400, msg);
+                }
+                if ed["exists"].as_bool().unwrap_or(false)
+                    && ed["updated_at"]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+                {
+                    return err_resp(
+                        400,
+                        "expected_dst.updated_at is required when expected_dst.exists is true",
+                    );
+                }
+            }
 
             struct ParsedFence {
                 op: String,
@@ -1533,9 +1554,17 @@ pub async fn object(
             }
 
             // 3. If expected_src no longer matches, any delayed POST is already
-            // 409-fenced, but we cannot prove whether op_id committed earlier
-            // before subsequent writes erased its markers -> "indeterminate".
+            // 409-fenced. If expected_dst is provided and still matches dst,
+            // neither our rename nor any other write touched dst, proving the
+            // rename never committed -> "aborted" (no mutation needed).
+            // Otherwise we cannot prove whether op_id committed earlier before
+            // subsequent writes erased its markers -> "indeterminate".
             if !check_precondition(expected_src, src_row.as_ref()) {
+                if let Some(ed) = expected_dst
+                    && check_precondition(ed, dst_row.as_ref())
+                {
+                    return build_resp("aborted", src_row, dst_row);
+                }
                 return build_resp("indeterminate", src_row, dst_row);
             }
 

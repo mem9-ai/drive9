@@ -802,6 +802,28 @@ func (m *mockGitServer) serveOverlayRenameAbort(w http.ResponseWriter, r *http.R
 			return
 		}
 	}
+	if req.ExpectedDst != nil {
+		if dstPath == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "dst_path is required when expected_dst is set"})
+			return
+		}
+		if req.ExpectedDst.Exists {
+			ts := strings.TrimSpace(req.ExpectedDst.UpdatedAt)
+			if ts == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected_dst.updated_at is required when expected_dst.exists is true"})
+				return
+			}
+			if _, err := time.Parse(time.RFC3339Nano, ts); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid expected_dst.updated_at"})
+				return
+			}
+		} else if ts := strings.TrimSpace(req.ExpectedDst.UpdatedAt); ts != "" {
+			if _, err := time.Parse(time.RFC3339Nano, ts); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid expected_dst.updated_at"})
+				return
+			}
+		}
+	}
 
 	m.mu.Lock()
 	if m.overlays[wsID] == nil {
@@ -867,8 +889,15 @@ func (m *mockGitServer) serveOverlayRenameAbort(w http.ResponseWriter, r *http.R
 	}
 
 	// 3. If expected_src no longer matches, any delayed POST is already
-	// 409-fenced, but we cannot prove whether op_id committed earlier -> "indeterminate".
+	// 409-fenced. If expected_dst is provided and still matches dst, neither
+	// our rename nor any other write touched dst -> "aborted" (no mutation).
+	// Otherwise we cannot prove whether op_id committed earlier -> "indeterminate".
 	if !mockCheckPrecondition(req.ExpectedSrc, srcRow, hasSrc) {
+		if req.ExpectedDst != nil && mockCheckPrecondition(req.ExpectedDst, dstRow, hasDst) {
+			m.mu.Unlock()
+			writeJSON(w, http.StatusOK, buildResp("aborted", srcPtr, dstPtr))
+			return
+		}
 		m.mu.Unlock()
 		writeJSON(w, http.StatusOK, buildResp("indeterminate", srcPtr, dstPtr))
 		return

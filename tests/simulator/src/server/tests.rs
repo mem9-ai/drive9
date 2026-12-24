@@ -3036,6 +3036,29 @@ fn git_overlay_rename_abort_fences_delayed_rename_and_reports_committed() {
             "expected_src": {"exists": false},
             "src_fence_entry": {"path": "a.txt", "op": "upsert", "kind": "file"}
         }),
+        json!({
+            "op_id": "op-exp-dst-no-path",
+            "src_path": "a.txt",
+            "expected_src": {"exists": false},
+            "expected_dst": {"exists": false},
+            "src_fence_entry": {"path": "a.txt", "op": "upsert", "kind": "file"}
+        }),
+        json!({
+            "op_id": "op-exp-dst-no-ts",
+            "src_path": "a.txt",
+            "dst_path": "b.txt",
+            "expected_src": {"exists": false},
+            "expected_dst": {"exists": true, "op": "upsert"},
+            "src_fence_entry": {"path": "a.txt", "op": "upsert", "kind": "file"}
+        }),
+        json!({
+            "op_id": "op-exp-dst-bad-ts",
+            "src_path": "a.txt",
+            "dst_path": "b.txt",
+            "expected_src": {"exists": false},
+            "expected_dst": {"exists": true, "updated_at": "not-rfc3339"},
+            "src_fence_entry": {"path": "a.txt", "op": "upsert", "kind": "file"}
+        }),
     ] {
         let body = serde_json::to_vec(&bad).unwrap();
         let (st, _, _) = http(
@@ -3680,6 +3703,193 @@ fn git_overlay_rename_dst_marker_committed_and_double_overwrite_indeterminate() 
     assert_eq!(indv["dst_entry"]["content"].as_str(), Some(newdst_b64.as_str()));
     assert_eq!(indv["src_entry"]["storage_ref"].as_str(), Some(""));
     assert_eq!(indv["dst_entry"]["storage_ref"].as_str(), Some(""));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_overlay_rename_abort_expected_dst_proves_aborted_on_source_only_change() {
+    let dir = tmpdir("git-ws-overlay-rename-abort-exp-dst");
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let ws_body = serde_json::to_vec(&json!({
+        "root_path": "/repo-exp-dst",
+        "repo_url": "https://example.com/repo.git",
+    }))
+    .unwrap();
+    let (st, _, wb) = http(
+        &addr,
+        req("POST", "/v1/git-workspaces", Some(&auth), &[], &ws_body),
+        &ws_body,
+    );
+    assert_eq!(st, 200);
+    let wid = serde_json::from_slice::<Value>(&wb).unwrap()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Seed src.txt = SRC@Tsrc and dst.txt = OLD@T0.
+    let src_b64 = base64::engine::general_purpose::STANDARD.encode(b"SRC");
+    let old_b64 = base64::engine::general_purpose::STANDARD.encode(b"OLD");
+    let seed_src = serde_json::to_vec(&json!({
+        "path": "src.txt", "op": "upsert", "kind": "file", "mode": "100644", "content": src_b64,
+    }))
+    .unwrap();
+    let (st, _, sb) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay"), Some(&auth), &[], &seed_src),
+        &seed_src,
+    );
+    assert_eq!(st, 200);
+    let sv: Value = serde_json::from_slice(&sb).unwrap();
+    let src_ts = sv["updated_at"].as_str().unwrap().to_string();
+    let src_cs = sv["checksum_sha256"].as_str().unwrap().to_string();
+
+    let seed_dst = serde_json::to_vec(&json!({
+        "path": "dst.txt", "op": "upsert", "kind": "file", "mode": "100644", "content": old_b64,
+    }))
+    .unwrap();
+    let (st, _, db) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay"), Some(&auth), &[], &seed_dst),
+        &seed_dst,
+    );
+    assert_eq!(st, 200);
+    let dv: Value = serde_json::from_slice(&db).unwrap();
+    let dst_t0 = dv["updated_at"].as_str().unwrap().to_string();
+    let dst_cs = dv["checksum_sha256"].as_str().unwrap().to_string();
+
+    // Another client modifies ONLY src.txt = NEWSRC (dst.txt remains OLD@T0).
+    let newsrc_b64 = base64::engine::general_purpose::STANDARD.encode(b"NEWSRC");
+    let upsert_newsrc = serde_json::to_vec(&json!({
+        "path": "src.txt", "op": "upsert", "kind": "file", "mode": "100644", "content": newsrc_b64,
+    }))
+    .unwrap();
+    let (st, _, nsb) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay"), Some(&auth), &[], &upsert_newsrc),
+        &upsert_newsrc,
+    );
+    assert_eq!(st, 200);
+    let newsrc_ts = serde_json::from_slice::<Value>(&nsb).unwrap()["updated_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. With expected_dst = OLD@T0 -> proves rename never committed -> outcome="aborted" (no mutation).
+    let abort_with_dst = serde_json::to_vec(&json!({
+        "op_id": "op-src-only",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "mode": "100644",
+            "checksum_sha256": src_cs,
+            "size_bytes": 3,
+            "updated_at": src_ts,
+        },
+        "expected_dst": {
+            "exists": true,
+            "op": "upsert",
+            "mode": "100644",
+            "checksum_sha256": dst_cs,
+            "size_bytes": 3,
+            "updated_at": dst_t0,
+        },
+    }))
+    .unwrap();
+    let (st, _, ab) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"), Some(&auth), &[], &abort_with_dst),
+        &abort_with_dst,
+    );
+    assert_eq!(st, 200);
+    let av: Value = serde_json::from_slice(&ab).unwrap();
+    assert_eq!(av["outcome"].as_str(), Some("aborted"));
+    assert_eq!(av["src_entry"]["content"].as_str(), Some(newsrc_b64.as_str()));
+    assert_eq!(av["src_entry"]["updated_at"].as_str(), Some(newsrc_ts.as_str()));
+    assert_eq!(av["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(av["dst_entry"]["content"].as_str(), Some(old_b64.as_str()));
+    assert_eq!(av["dst_entry"]["updated_at"].as_str(), Some(dst_t0.as_str()));
+    assert_eq!(av["dst_entry"]["storage_ref"].as_str(), Some(""));
+
+    // 2. Without expected_dst -> cannot distinguish from double-overwrite -> outcome="indeterminate".
+    let abort_without_dst = serde_json::to_vec(&json!({
+        "op_id": "op-src-only",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "mode": "100644",
+            "checksum_sha256": src_cs,
+            "size_bytes": 3,
+            "updated_at": src_ts,
+        },
+    }))
+    .unwrap();
+    let (st, _, ab_no_dst) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"), Some(&auth), &[], &abort_without_dst),
+        &abort_without_dst,
+    );
+    assert_eq!(st, 200);
+    let av_no_dst: Value = serde_json::from_slice(&ab_no_dst).unwrap();
+    assert_eq!(av_no_dst["outcome"].as_str(), Some("indeterminate"));
+
+    // 3. Absent dst (expected_dst.exists == false) when src changed and dst still absent -> "aborted".
+    let abort_absent_dst = serde_json::to_vec(&json!({
+        "op_id": "op-absent-dst",
+        "src_path": "src.txt",
+        "dst_path": "never-existed.txt",
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "updated_at": src_ts,
+        },
+        "expected_dst": {
+            "exists": false,
+        },
+    }))
+    .unwrap();
+    let (st, _, ab_abs) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"), Some(&auth), &[], &abort_absent_dst),
+        &abort_absent_dst,
+    );
+    assert_eq!(st, 200);
+    let av_abs: Value = serde_json::from_slice(&ab_abs).unwrap();
+    assert_eq!(av_abs["outcome"].as_str(), Some("aborted"));
+    assert_eq!(av_abs["src_entry"]["updated_at"].as_str(), Some(newsrc_ts.as_str()));
+    assert!(av_abs.get("dst_entry").is_none());
+
+    // 4. Now ALSO overwrite dst.txt = NEWDST (both changed) -> expected_dst=OLD@T0 no longer matches -> "indeterminate"!
+    let newdst_b64 = base64::engine::general_purpose::STANDARD.encode(b"NEWDST");
+    let upsert_newdst = serde_json::to_vec(&json!({
+        "path": "dst.txt", "op": "upsert", "kind": "file", "mode": "100644", "content": newdst_b64,
+    }))
+    .unwrap();
+    let (st, _, _) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay"), Some(&auth), &[], &upsert_newdst),
+        &upsert_newdst,
+    );
+    assert_eq!(st, 200);
+
+    let (st, _, ab_both) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"), Some(&auth), &[], &abort_with_dst),
+        &abort_with_dst,
+    );
+    assert_eq!(st, 200);
+    let av_both: Value = serde_json::from_slice(&ab_both).unwrap();
+    assert_eq!(av_both["outcome"].as_str(), Some("indeterminate"));
+    assert_eq!(av_both["src_entry"]["content"].as_str(), Some(newsrc_b64.as_str()));
+    assert_eq!(av_both["dst_entry"]["content"].as_str(), Some(newdst_b64.as_str()));
 
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);

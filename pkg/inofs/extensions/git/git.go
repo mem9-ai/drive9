@@ -180,13 +180,11 @@ func (w *workspace) markRemoteUncertain(rel string) {
 	w.remoteUncertain[rel] = true
 }
 
-func (w *workspace) remotePrecondition(rel string) *client.GitOverlayPrecondition {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	if w.remoteUncertain[rel] {
-		return nil
-	}
+func (w *workspace) buildRemotePreconditionLocked(rel string, requireUpdatedAt bool) *client.GitOverlayPrecondition {
 	if e, ok := w.remoteOverlay[rel]; ok {
+		if requireUpdatedAt && e.serverUpdatedAt.IsZero() {
+			return nil
+		}
 		sz := int64(len(e.Content))
 		if e.Op == "whiteout" {
 			sz = 0
@@ -217,6 +215,28 @@ func (w *workspace) remotePrecondition(rel string) *client.GitOverlayPreconditio
 		return &client.GitOverlayPrecondition{Exists: false}
 	}
 	return nil
+}
+
+func (w *workspace) remotePrecondition(rel string) *client.GitOverlayPrecondition {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.remoteUncertain[rel] {
+		return nil
+	}
+	return w.buildRemotePreconditionLocked(rel, false)
+}
+
+// lastConfirmedRemotePrecondition returns the precondition for the last
+// server-confirmed overlay row at rel (or {Exists: false} once the remote
+// overlay has been loaded and rel is absent), even when w.remoteUncertain[rel]
+// is true. Because UpsertGitOverlayEntry and RenameGitOverlayEntry enforce
+// strictly monotonic millisecond updated_at timestamps, a matching precondition
+// on AbortGitOverlayRename proves neither an ambiguous write nor the rename
+// ever committed to rel.
+func (w *workspace) lastConfirmedRemotePrecondition(rel string) *client.GitOverlayPrecondition {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.buildRemotePreconditionLocked(rel, true)
 }
 
 func (w *workspace) rootPath() string {

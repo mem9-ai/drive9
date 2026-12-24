@@ -830,7 +830,14 @@ func (g *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 			continue
 		}
 		if err := g.reconcilePendingRenamesFor(ctx, w.id, node.rel); err != nil {
-			return nil, err
+			if !inofs.IsWriteFlags(flags) && errors.Is(err, ErrRenameOutcomeIndeterminate) && g.onlyIndeterminatePendingDest(w.id, node.rel) {
+				// Allow read-only opens of a preserved indeterminate destination
+				// so callers can inspect and recover unsynced local bytes; all
+				// write/sync/drain/mutation paths fail closed with
+				// ErrRenameOutcomeIndeterminate.
+			} else {
+				return nil, err
+			}
 		}
 		if cur, curOK := g.nodeForIno(ino); !curOK || cur.unlinked {
 			return nil, inofs.ErrNotFound
@@ -1451,6 +1458,10 @@ workspaceAware:
 	} else {
 		expectedDst = wNew.remotePrecondition(relNew)
 	}
+	expectedDstForAbort := wNew.lastConfirmedRemotePrecondition(relNew)
+	if expectedDstForAbort == nil && expectedDst != nil && (!expectedDst.Exists || expectedDst.UpdatedAt != "") {
+		expectedDstForAbort = expectedDst
+	}
 
 	var (
 		committedNew overlayEntry
@@ -1502,11 +1513,13 @@ renameLoop:
 					if getErr == nil && remoteDst != nil {
 						wNew.setRemoteOverlayConfirmed(relNew, overlayEntryFromClient(*remoteDst))
 						expectedDst = wNew.remotePrecondition(relNew)
+						expectedDstForAbort = wNew.lastConfirmedRemotePrecondition(relNew)
 						continue
 					}
 					if client.IsNotFound(getErr) {
 						wNew.deleteRemoteOverlayConfirmed(relNew)
 						expectedDst = &client.GitOverlayPrecondition{Exists: false}
+						expectedDstForAbort = &client.GitOverlayPrecondition{Exists: false}
 						continue
 					}
 					wOld.uploadMu.Unlock()
@@ -1527,6 +1540,7 @@ renameLoop:
 			SrcPath:       relOld,
 			DstPath:       relNew,
 			ExpectedSrc:   expectedSrc,
+			ExpectedDst:   expectedDstForAbort,
 			SrcFenceEntry: srcFenceReq,
 		})
 		abortCancel()
@@ -1571,10 +1585,40 @@ renameLoop:
 				wOld.uploadMu.Unlock()
 				return mapClientError(renameErr)
 			case "indeterminate":
-				oldIno, newIno := g.finalizeIndeterminateRenameLocked(
+				oldIno, newIno, preserved := g.tryFinalizeIndeterminateRenameLocked(
 					ctx, wOld, relOld, relNew, oldPath, newPath,
 					abortResp.SrcEntry, abortResp.DstEntry,
 				)
+				if preserved {
+					wOld.markRemoteUncertain(relOld)
+					wNew.markRemoteUncertain(relNew)
+					g.addPendingRename(&pendingOverlayRename{
+						ws:               wOld,
+						opID:             opID,
+						relOld:           relOld,
+						relNew:           relNew,
+						oldPath:          oldPath,
+						newPath:          newPath,
+						oldParent:        oldParent,
+						oldName:          oldName,
+						newParent:        newParent,
+						newName:          newName,
+						isDir:            srcAttr.Kind == inofs.KindDir,
+						dstFallback:      entry,
+						whiteoutOld:      whiteoutFallback,
+						expectedSrc:      expectedSrc,
+						expectedDst:      expectedDstForAbort,
+						srcFenceReq:      srcFenceReq,
+						indeterminate:    true,
+						indeterminateSrc: abortResp.SrcEntry,
+						indeterminateDst: abortResp.DstEntry,
+					})
+					wOld.uploadMu.Unlock()
+					return errors.Join(
+						mapClientError(renameErr),
+						fmt.Errorf("%w (op=%s, %s -> %s)", ErrRenameOutcomeIndeterminate, opID, relOld, relNew),
+					)
+				}
 				wOld.uploadMu.Unlock()
 				unlockSrc()
 				releaseGates()
@@ -1590,7 +1634,8 @@ renameLoop:
 		// retain any pre-existing pending writeback on dst fenced behind
 		// pendingOverlayRename so Drain/subsequent ops reconcile it once the
 		// server is reachable (superseding pc_dst on "committed", releasing
-		// pc_dst on "aborted").
+		// pc_dst on "aborted", or failing closed on "indeterminate" if
+		// unsynced destination data exists).
 		wOld.markRemoteUncertain(relOld)
 		wNew.markRemoteUncertain(relNew)
 		g.addPendingRename(&pendingOverlayRename{
@@ -1608,6 +1653,7 @@ renameLoop:
 			dstFallback: entry,
 			whiteoutOld: whiteoutFallback,
 			expectedSrc: expectedSrc,
+			expectedDst: expectedDstForAbort,
 			srcFenceReq: srcFenceReq,
 		})
 		wOld.uploadMu.Unlock()

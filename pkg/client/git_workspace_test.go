@@ -609,6 +609,11 @@ func TestRenameGitOverlayEntryAndStatus(t *testing.T) {
 			SrcPath:     "dir/clean.txt",
 			DstPath:     "dir/dst.txt",
 			ExpectedSrc: &GitOverlayPrecondition{Exists: false},
+			ExpectedDst: &GitOverlayPrecondition{
+				Exists:    true,
+				Op:        "upsert",
+				UpdatedAt: now.Format(time.RFC3339Nano),
+			},
 			SrcFenceEntry: &GitOverlayEntryRequest{
 				Path:    "dir/clean.txt",
 				Op:      "upsert",
@@ -625,6 +630,12 @@ func TestRenameGitOverlayEntryAndStatus(t *testing.T) {
 		}
 		if len(gotReqs) != 2 || gotReqs[1].SrcFenceEntry == nil || string(gotReqs[1].SrcFenceEntry.Content) != "orig" {
 			t.Fatalf("gotReqs = %+v", gotReqs)
+		}
+		if gotReqs[0].ExpectedDst != nil {
+			t.Fatalf("gotReqs[0].ExpectedDst = %+v, want nil when omitted", gotReqs[0].ExpectedDst)
+		}
+		if gotReqs[1].ExpectedDst == nil || !gotReqs[1].ExpectedDst.Exists || gotReqs[1].ExpectedDst.UpdatedAt != now.Format(time.RFC3339Nano) {
+			t.Fatalf("gotReqs[1].ExpectedDst = %+v, want Exists=true UpdatedAt=%s", gotReqs[1].ExpectedDst, now.Format(time.RFC3339Nano))
 		}
 
 		// Client-side validation checks.
