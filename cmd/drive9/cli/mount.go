@@ -205,6 +205,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	flushDebounce := fs.Duration("flush-debounce", -1, "debounce window for small-file flush coalescing (default 2s, 0 disables)")
 	lookupRetryCount := fs.Int("lookup-retry-count", defaultFuseLookupRetryCount, "detached retries after transient Lookup/GetAttr stat failures (set 0 to disable)")
 	lookupRetryTimeout := fs.Duration("lookup-retry-timeout", defaultFuseLookupRetryTimeout, "timeout per detached Lookup/GetAttr stat retry (must be > 0 when set)")
+	readAhead := fs.String("read-ahead-kb", "", "Linux FUSE read-ahead in KiB for files opened after tuning (page-size multiple, 0 disables, omit to inherit, requires writable sysfs)")
 	readConcurrency := fs.Int("read-concurrency", defaultFuseReadConcurrency, "maximum concurrent backend reads issued by FUSE")
 	parallelReadConcurrency := fs.Int("parallel-read-concurrency", defaultFuseParallelReadConcurrency, "maximum concurrent block reads for one large FUSE read")
 	parallelReadBlockSize := fs.Int64("parallel-read-block-size-mb", defaultFuseParallelReadBlockSizeMB, "block size in MB for parallel large-file reads")
@@ -356,6 +357,10 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		os.Exit(2)
 	}
 
+	if mountPoint == "" {
+		return fmt.Errorf("drive9 mount: empty mountpoint")
+	}
+
 	envExtentPatterns, err := consumeMountPolicyPatternsEnv(EnvMountExtentPatterns)
 	if err != nil {
 		return err
@@ -364,6 +369,9 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	effectiveExtentPatterns := explicitExtentPatterns
 
 	if objectLoc != nil {
+		if flagProvided(fs, "read-ahead-kb") {
+			return fmt.Errorf("drive9 mount: --read-ahead-kb is only supported with Drive9 FUSE mounts")
+		}
 		if *enableTools || publishedTools != nil {
 			return fmt.Errorf("published tools require a main-view FUSE mount")
 		}
@@ -485,6 +493,21 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	perfAddrGiven := flagProvided(fs, "perf-addr")
 	if err := validateLookupRetryFlags(*lookupRetryCount, *lookupRetryTimeout, lookupRetryCountGiven, lookupRetryTimeoutGiven); err != nil {
 		return err
+	}
+	var readAheadKB *uint32
+	if flagProvided(fs, "read-ahead-kb") {
+		n, err := strconv.ParseUint(*readAhead, 10, 32)
+		if err != nil {
+			return fmt.Errorf("drive9 mount: --read-ahead-kb must be a non-negative 32-bit integer")
+		}
+		if runtime.GOOS == "linux" {
+			pageKB := uint64(os.Getpagesize() / 1024)
+			if n%pageKB != 0 {
+				return fmt.Errorf("drive9 mount: --read-ahead-kb must be a multiple of the kernel page size (%d KiB)", pageKB)
+			}
+		}
+		kb := uint32(n)
+		readAheadKB = &kb
 	}
 	if *readConcurrency <= 0 {
 		return fmt.Errorf("drive9 mount: --read-concurrency must be > 0")
@@ -697,6 +720,9 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	}
 	if resolved == MountModeWebDAV && exclusiveGiven {
 		return fmt.Errorf("drive9 mount: --exclusive is only supported with --mode=fuse")
+	}
+	if resolved == MountModeWebDAV && readAheadKB != nil {
+		return fmt.Errorf("drive9 mount: --read-ahead-kb is only supported with --mode=fuse")
 	}
 	if resolved == MountModeWebDAV && readCacheTTLGiven {
 		return fmt.Errorf("drive9 mount: --read-cache-ttl is only supported with --mode=fuse")
@@ -1022,6 +1048,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		MemoryBudgetMode:             string(memoryBudgetModeVal),
 		LocalizeQuotaBytes:           *localizeQuotaMB << 20,
 		LocalizeFreeRatio:            *localizeFreeRatio,
+		ReadAheadKB:                  readAheadKB,
 		ReadConcurrency:              *readConcurrency,
 		ParallelReadConcurrency:      *parallelReadConcurrency,
 		ParallelReadBlockSize:        *parallelReadBlockSize << 20,

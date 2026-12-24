@@ -71,16 +71,15 @@ func boundedEvalSymlinks(path string, timeout time.Duration) (string, bool) {
 }
 
 // parseMountInfoMountPoints returns the decoded mount-point field (field 5)
-// of every /proc/self/mountinfo line. Raw spaces never occur inside
-// mountinfo fields — they are always octal-escaped — so plain field splitting
-// is safe.
+// of every /proc/self/mountinfo line. Only ASCII spaces separate fields.
+// Unicode whitespace is legal in paths and the kernel leaves it intact.
 func parseMountInfoMountPoints(data []byte) []string {
 	var mounts []string
 	for _, line := range strings.Split(string(data), "\n") {
 		if line == "" {
 			continue
 		}
-		fields := strings.Fields(line)
+		fields := strings.SplitN(line, " ", 6)
 		if len(fields) < 5 {
 			continue
 		}
