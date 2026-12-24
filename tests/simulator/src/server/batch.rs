@@ -12,7 +12,8 @@ use base64::Engine;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::store::{canonicalize, StoreError, TenantDb};
+use super::events::{EventMeta, RichEvent};
+use super::store::{base_name, canonicalize, StoreError, TenantDb};
 use super::{auth, body_json, err_code_resp, err_resp, json_resp, AppState};
 
 const MAX_BATCH_STAT_PATHS: usize = 256;
@@ -278,11 +279,18 @@ pub async fn batch_write(
             continue;
         }
         match t.put_file(&canon, &bytes, exp) {
-            Ok((rev, _inode)) => {
+            Ok((rev, inode)) => {
                 if has_mode {
                     let _ = t.set_mode(&canon, mode);
                 }
-                hub.publish(&canon, "write", &actor);
+                hub.publish_rich(RichEvent {
+                    path: canon.clone(),
+                    op: "write".into(),
+                    actor: actor.clone(),
+                    node_id: Some(inode),
+                    parent_node_id: t.parent_node_id_for_path(&canon),
+                    event_meta: EventMeta::src_name(base_name(&canon)),
+                });
                 results.push(json!({
                     "path": raw_path,
                     "status": 200,

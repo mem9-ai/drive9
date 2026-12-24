@@ -9,6 +9,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::events::{EventMeta, RichEvent};
 use super::store::{
     base_name, canonicalize, matches_etag, now_secs, read_etag, Node, StoreError, TenantDb,
     BLOCK_PART_SIZE, MAX_UPLOAD_BYTES,
@@ -144,7 +145,7 @@ fn store_err(e: StoreError) -> Response {
     }
 }
 
-fn infer_content_type(path: &str) -> &'static str {
+pub(crate) fn infer_content_type(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".go") || lower.ends_with(".py") || lower.ends_with(".rs") {
         "text/plain; charset=utf-8"
@@ -717,7 +718,14 @@ async fn fs_put(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response 
     if !parsed_tags.is_empty() {
         let _ = t.set_tags_map(&p, &parsed_tags);
     }
-    state.hubs.for_tenant(&t.id).publish(&p, "write", &req.actor());
+    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+        path: p.clone(),
+        op: "write".into(),
+        actor: req.actor(),
+        node_id: Some(inode.clone()),
+        parent_node_id: t.parent_node_id_for_path(&p0),
+        event_meta: EventMeta::src_name(base_name(&p0)),
+    });
     json_resp(
         200,
         json!({ "status": "ok", "revision": rev, "resource_id": inode, "size_bytes": req.body.len() }),
@@ -762,10 +770,20 @@ async fn fs_delete(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Respon
             Err(e) => return store_err(e),
         }
     }
+    let parent_node_id = t.parent_node_id_for_path(&p);
+    let removed_node_id = n.wire_node_id().to_string();
+    let src_name = base_name(&p);
     if let Err(e) = t.delete_tree(&p) {
         return store_err(e);
     }
-    state.hubs.for_tenant(&t.id).publish(&p, "delete", &req.actor());
+    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+        path: p.clone(),
+        op: "delete".into(),
+        actor: req.actor(),
+        node_id: Some(removed_node_id),
+        parent_node_id,
+        event_meta: EventMeta::src_name(src_name),
+    });
     super::extent::gc_sweep(state, t).await;
     json_resp(200, json!({ "status": "ok" }))
 }
@@ -1062,7 +1080,16 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             }
             match t.mkdir(&p, mode) {
                 Ok(()) => {
-                    state.hubs.for_tenant(&t.id).publish(&p, "mkdir", &actor);
+                    let node_id = t.node_id_for_path(&p);
+                    let parent_node_id = t.parent_node_id_for_path(&p);
+                    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                        path: p.clone(),
+                        op: "mkdir".into(),
+                        actor,
+                        node_id,
+                        parent_node_id,
+                        event_meta: EventMeta::src_name(base_name(&p)),
+                    });
                     json_resp(200, json!({ "status": "ok" }))
                 }
                 Err(StoreError::PathConflict) => err_code_resp(409, "path_conflict", "path conflict"),
@@ -1074,16 +1101,34 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
                 Ok(p) if p != "/" => p,
                 _ => return err_resp(400, "invalid file path"),
             };
+            let layout = req.sel("layout").unwrap_or_default();
+            if !layout.is_empty() && layout != "single" && layout != "extent" {
+                return err_resp(400, "layout must be single or extent");
+            }
             if t.get_node(&p).is_ok() || t.get_node(&format!("{p}/")).is_ok() {
                 return err_code_resp(409, "path_conflict", "path conflict");
             }
-            match t.put_file(&p, b"", 0) {
+            let created = if layout == "extent" {
+                t.create_empty_extent(&p, 0o644)
+            } else {
+                t.put_file(&p, b"", 0)
+            };
+            match created {
                 Ok((rev, inode)) => {
-                    state.hubs.for_tenant(&t.id).publish(&p, "write", &actor);
-                    json_resp(
-                        200,
-                        json!({ "status": "ok", "revision": rev, "resource_id": inode }),
-                    )
+                    let parent_node_id = t.parent_node_id_for_path(&p);
+                    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                        path: p.clone(),
+                        op: "create".into(),
+                        actor,
+                        node_id: Some(inode.clone()),
+                        parent_node_id,
+                        event_meta: EventMeta::src_name(base_name(&p)),
+                    });
+                    let mut resp = json!({ "status": "ok", "revision": rev, "resource_id": inode });
+                    if layout == "extent" {
+                        resp["content_layout"] = json!("extent");
+                    }
+                    json_resp(200, resp)
                 }
                 Err(StoreError::PathConflict) => err_code_resp(409, "path_conflict", "path conflict"),
                 Err(e) => store_err(e),
@@ -1106,11 +1151,38 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             } else {
                 format!("{src0}/")
             };
+            let src_node = t.get_node(&src).ok();
+            let src_node_id = src_node.as_ref().map(|n| n.wire_node_id().to_string());
+            let src_parent_id = t.parent_node_id_for_path(&src);
+            let dst_actual = if src_node.as_ref().is_some_and(|n| n.is_dir()) && !dst.ends_with('/') {
+                format!("{dst}/")
+            } else if src_node.as_ref().is_some_and(|n| !n.is_dir()) {
+                dst.trim_end_matches('/').to_string()
+            } else {
+                dst.clone()
+            };
+            let replaced_node_id = if src != dst_actual {
+                t.get_node(&dst_actual).ok().map(|n| n.wire_node_id().to_string())
+            } else {
+                None
+            };
             match t.rename(&src, &dst) {
                 Ok(rev) => {
+                    let dst_parent_id = t.parent_node_id_for_path(&dst_actual);
                     let hub = state.hubs.for_tenant(&t.id);
-                    hub.publish(&src, "delete", &actor);
-                    hub.publish(&dst, "rename", &actor);
+                    hub.publish_rich(RichEvent {
+                        path: dst_actual.clone(),
+                        op: "rename".into(),
+                        actor,
+                        node_id: src_node_id,
+                        parent_node_id: src_parent_id,
+                        event_meta: Some(EventMeta {
+                            src_name: Some(base_name(&src)),
+                            dst_parent_node_id: dst_parent_id,
+                            dst_name: Some(base_name(&dst_actual)),
+                            replaced_node_id,
+                        }),
+                    });
                     json_resp(200, json!({ "status": "ok", "revision": rev }))
                 }
                 Err(StoreError::NotFound) => err_resp(404, "not found"),
@@ -1130,7 +1202,16 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             };
             match t.clone().copy_async(state.s3.clone(), src, dst.clone()).await {
                 Ok(rev) => {
-                    state.hubs.for_tenant(&t.id).publish(&dst, "copy", &actor);
+                    let node_id = t.node_id_for_path(&dst);
+                    let parent_node_id = t.parent_node_id_for_path(&dst);
+                    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                        path: dst.clone(),
+                        op: "copy".into(),
+                        actor,
+                        node_id,
+                        parent_node_id,
+                        event_meta: EventMeta::src_name(base_name(&dst)),
+                    });
                     json_resp(200, json!({ "status": "ok", "revision": rev }))
                 }
                 Err(StoreError::NotFound) => err_resp(404, "not found"),
@@ -1225,7 +1306,15 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             ) {
                 Ok((_, _, true)) => err_resp(400, "setmeta is only supported on files"),
                 Ok((resolved, rev, false)) => {
-                    state.hubs.for_tenant(&t.id).publish(&resolved, "write", &actor);
+                    let node_id = t.node_id_for_path(&resolved);
+                    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                        path: resolved,
+                        op: "setmeta".into(),
+                        actor,
+                        node_id,
+                        parent_node_id: None,
+                        event_meta: None,
+                    });
                     json_resp(200, json!({ "status": "ok", "revision": rev }))
                 }
                 Err(StoreError::NotFound) => err_resp(404, "not found"),
@@ -1250,7 +1339,15 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             }
             match t.create_symlink(&dst, &target) {
                 Ok(inode) => {
-                    state.hubs.for_tenant(&t.id).publish(&dst, "write", &actor);
+                    let parent_node_id = t.parent_node_id_for_path(&dst);
+                    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                        path: dst.clone(),
+                        op: "symlink".into(),
+                        actor,
+                        node_id: Some(inode.clone()),
+                        parent_node_id,
+                        event_meta: EventMeta::src_name(base_name(&dst)),
+                    });
                     json_resp(
                         200,
                         json!({ "status": "ok", "revision": 1, "resource_id": inode }),
@@ -1282,7 +1379,24 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             }
             match t.create_alias(&dst, &master) {
                 Ok(()) => {
-                    state.hubs.for_tenant(&t.id).publish(&dst, "copy", &actor);
+                    let parent_node_id = t.parent_node_id_for_path(&dst);
+                    let hub = state.hubs.for_tenant(&t.id);
+                    hub.publish_rich(RichEvent {
+                        path: src.clone(),
+                        op: "hardlink".into(),
+                        actor: actor.clone(),
+                        node_id: Some(sn.inode.clone()),
+                        parent_node_id: None,
+                        event_meta: None,
+                    });
+                    hub.publish_rich(RichEvent {
+                        path: dst.clone(),
+                        op: "hardlink".into(),
+                        actor,
+                        node_id: Some(sn.inode.clone()),
+                        parent_node_id,
+                        event_meta: EventMeta::src_name(base_name(&dst)),
+                    });
                     json_resp(200, json!({ "status": "ok", "revision": sn.revision }))
                 }
                 Err(e) => store_err(e),
@@ -1293,7 +1407,7 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
                 Ok(p) => p,
                 Err(r) => return r,
             };
-            let (p, _) = match lookup(&t, &t.resolve(&p0)) {
+            let (p, n) = match lookup(&t, &t.resolve(&p0)) {
                 Ok(v) => v,
                 Err(_) => return err_resp(404, "not found"),
             };
@@ -1304,7 +1418,17 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
                 return err_resp(400, "chmod requires {\"mode\": <number>}");
             };
             match t.set_mode(&p, mode as i64) {
-                Ok(()) => json_resp(200, json!({ "status": "ok" })),
+                Ok(()) => {
+                    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                        path: p.clone(),
+                        op: "chmod".into(),
+                        actor,
+                        node_id: Some(n.wire_node_id().to_string()),
+                        parent_node_id: t.parent_node_id_for_path(&p0),
+                        event_meta: EventMeta::src_name(base_name(&p0)),
+                    });
+                    json_resp(200, json!({ "status": "ok" }))
+                }
                 Err(StoreError::NotFound) => err_resp(404, "not found"),
                 Err(e) => store_err(e),
             }

@@ -9,8 +9,10 @@ use axum::response::Response;
 use base64::Engine;
 use serde_json::{json, Value};
 
+use super::events::{EventMeta, RichEvent};
 use super::store::{
-    canonicalize, now_secs, StoreError, TenantDb, UploadRow, BLOCK_PART_SIZE, MAX_UPLOAD_BYTES,
+    base_name, canonicalize, now_secs, StoreError, TenantDb, UploadRow, BLOCK_PART_SIZE,
+    MAX_UPLOAD_BYTES,
 };
 use super::{err_code_resp, err_resp, json_resp, parse_query, AppState};
 
@@ -324,7 +326,14 @@ pub async fn v1_complete(
             t.set_upload_status(&id, "completed");
             t.drop_parts(&id);
             state.meta.drop_upload_owner(&id);
-            state.hubs.for_tenant(&t.id).publish(&row.path, "write", &actor);
+            state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                path: row.path.clone(),
+                op: "upload_complete".into(),
+                actor,
+                node_id: Some(inode.clone()),
+                parent_node_id: t.parent_node_id_for_path(&row.path),
+                event_meta: EventMeta::src_name(base_name(&row.path)),
+            });
             json_resp(200, json!({"status": "ok", "revision": rev, "resource_id": inode}))
         }
         Err(StoreError::PathConflict) => err_code_resp(409, "revision_conflict", "path conflict"),
@@ -723,7 +732,14 @@ pub async fn v2_complete(
             }
             t.set_upload_status(&id, "completed");
             t.drop_parts(&id);
-            state.hubs.for_tenant(&t.id).publish(&row.path, "write", &actor);
+            state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                path: row.path.clone(),
+                op: "upload_complete".into(),
+                actor,
+                node_id: Some(inode.clone()),
+                parent_node_id: t.parent_node_id_for_path(&row.path),
+                event_meta: EventMeta::src_name(base_name(&row.path)),
+            });
             super::extent::gc_sweep(state.clone(), t.clone()).await;
             json_resp(
                 200,
@@ -780,7 +796,7 @@ async fn complete_classic_v2(
     if !want_sha.is_empty() {
         verify_part_digest(&want_sha, &assembled)?;
     }
-    t.put_file_async(state.s3.clone(), row.path.clone(), assembled, row.expected_revision)
+    t.put_file_s3_async(state.s3.clone(), row.path.clone(), assembled, row.expected_revision)
         .await
         .map_err(|e| match e {
             StoreError::PathConflict => "revision conflict".into(),

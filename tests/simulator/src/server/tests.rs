@@ -1768,3 +1768,519 @@ fn setmeta_conditional_atomic_and_concurrent_replacement() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn v2_post(addr: &str, auth: Option<&str>, op: &str, body: &Value) -> (u16, Value) {
+    let raw = serde_json::to_vec(body).unwrap();
+    let (st, _, b) = http(
+        addr,
+        req(
+            "POST",
+            &format!("/v2/meta/{op}"),
+            auth,
+            &[("Content-Type", "application/json")],
+            &raw,
+        ),
+        &raw,
+    );
+    (st, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+fn v2_get(addr: &str, auth: Option<&str>, path: &str, extra: &[(&str, &str)]) -> (u16, Value) {
+    let (st, _, b) = http(addr, req("GET", path, auth, extra, &[]), &[]);
+    (st, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+fn get_presigned_range(url: &str, start: i64, end: i64) -> (u16, Vec<u8>) {
+    let without = url.strip_prefix("http://").expect("http url");
+    let (host, path) = without.split_once('/').unwrap();
+    let range = format!("bytes={start}-{end}");
+    let (st, _, body) = http(
+        &format!("http://{host}"),
+        req("GET", &format!("/{path}"), None, &[("Range", &range)], &[]),
+        &[],
+    );
+    (st, body)
+}
+
+#[test]
+fn v2_meta_capabilities_errors_and_namespace_roundtrip() {
+    let dir = tmpdir("v2m-ns");
+    let server = Server::start_with_threshold(None, &dir, 1024).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    // Unauthorized -> 401 UNAUTHORIZED (13)
+    let (st, v) = v2_get(&addr, None, "/v2/meta/capabilities?view=main", &[]);
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (401, Some("UNAUTHORIZED"), Some(13)));
+    let (st, v) = v2_get(&addr, Some("bad-key"), "/v2/meta/capabilities", &[]);
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (401, Some("UNAUTHORIZED"), Some(13)));
+
+    // Capabilities OK
+    let (st, caps) = v2_get(&addr, Some(&auth), "/v2/meta/capabilities?view=main", &[]);
+    assert_eq!(st, 200);
+    assert_eq!(caps["root_id"], "root");
+    assert_eq!(caps["view"]["kind"], "main");
+    assert_eq!(caps["capabilities"]["inline_threshold"], 1024);
+    assert_eq!(caps["capabilities"]["copy_range"], true);
+    assert_eq!(caps["capabilities"]["lookup_rel_path"], true);
+
+    // Layer views -> 501 VIEW_NOT_IMPLEMENTED (38); bad params/fence/JSON -> 400 INVALID_ARGUMENT (22)
+    let (st, v) = v2_get(&addr, Some(&auth), "/v2/meta/capabilities?view=working&layer_id=l1", &[]);
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (501, Some("VIEW_NOT_IMPLEMENTED"), Some(38)));
+    let (st, v) = v2_get(&addr, Some(&auth), "/v2/meta/capabilities?view=published", &[]);
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (501, Some("VIEW_NOT_IMPLEMENTED"), Some(38)));
+    let (st, v) = v2_get(&addr, Some(&auth), "/v2/meta/capabilities?view=main&layer_id=x", &[]);
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (400, Some("INVALID_ARGUMENT"), Some(22)));
+    let (st, v) = v2_get(&addr, Some(&auth), "/v2/meta/capabilities", &[("X-FS-Layer-Fence", "1")]);
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (400, Some("INVALID_ARGUMENT"), Some(22)));
+
+    // Unknown field, null body, trailing tokens -> 400 INVALID_ARGUMENT (22)
+    for raw in [
+        r#"{"node_id":"root","extra":1}"#,
+        r#"{"node_id":"root"}{}"#,
+        "null",
+        "",
+    ] {
+        let (st, _, b) = http(
+            &addr,
+            req("POST", "/v2/meta/getattr", Some(&auth), &[("Content-Type", "application/json")], raw.as_bytes()),
+            raw.as_bytes(),
+        );
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (400, Some("INVALID_ARGUMENT"), Some(22)), "raw={raw}");
+    }
+
+    // Name > 255 -> 400 NAME_TOO_LONG (36)
+    let long_name = "a".repeat(256);
+    let (st, v) = v2_post(&addr, Some(&auth), "lookup", &json!({"parent_id":"root","name":long_name}));
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (400, Some("NAME_TOO_LONG"), Some(36)));
+
+    // mkdir + create (single & default extent) + symlink + readlink + lookup rel_path + readdir + batch-read
+    let (st, d) = v2_post(&addr, Some(&auth), "mkdir", &json!({"parent_id":"root","name":"dir","mode":0o750}));
+    assert_eq!(st, 200);
+    let dir_id = d["attr"]["node_id"].as_str().unwrap().to_string();
+    assert_eq!(d["attr"]["mode"], 0o750);
+    assert_eq!(d["attr"]["nlink"], 2);
+
+    let (st, f1) = v2_post(&addr, Some(&auth), "create", &json!({
+        "parent_id": dir_id,
+        "name": "a.txt",
+        "layout": "single",
+        "exclusive": true,
+        "initial_inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"hello"),
+        "content_type": "text/plain"
+    }));
+    assert_eq!(st, 200);
+    let f1_id = f1["attr"]["node_id"].as_str().unwrap().to_string();
+    assert_eq!(f1["attr"]["storage_type"], "db9");
+    assert_eq!(f1["attr"]["size"], 5);
+
+    // Default layout is extent
+    let (st, f2) = v2_post(&addr, Some(&auth), "create", &json!({"parent_id":dir_id,"name":"e.bin","exclusive":true}));
+    assert_eq!(st, 200);
+    let f2_id = f2["attr"]["node_id"].as_str().unwrap().to_string();
+    assert_eq!(f2["attr"]["storage_type"], "extent");
+    assert_eq!(f2["attr"]["content_layout"], "extent");
+
+    // Non-exclusive create on existing with mismatched layout -> 409 LAYOUT_CONFLICT
+    let (st, v) = v2_post(&addr, Some(&auth), "create", &json!({"parent_id":dir_id,"name":"e.bin","layout":"single","exclusive":false}));
+    assert_eq!((st, v["code"].as_str(), v["remedy"].as_str()), (409, Some("LAYOUT_CONFLICT"), Some("use_compatible_write_mode")));
+
+    // Symlink + readlink (and non-symlink -> 400)
+    let (st, sym) = v2_post(&addr, Some(&auth), "symlink", &json!({"parent_id":dir_id,"name":"s","target":"./a.txt"}));
+    assert_eq!(st, 200);
+    let sym_id = sym["attr"]["node_id"].as_str().unwrap().to_string();
+    let (st, rl) = v2_post(&addr, Some(&auth), "readlink", &json!({"node_id":sym_id}));
+    assert_eq!((st, rl["target"].as_str()), (200, Some("./a.txt")));
+    let (st, v) = v2_post(&addr, Some(&auth), "readlink", &json!({"node_id":f1_id}));
+    assert_eq!((st, v["code"].as_str()), (400, Some("INVALID_ARGUMENT")));
+
+    // lookup rel_path returns full chain
+    let (st, lkp) = v2_post(&addr, Some(&auth), "lookup", &json!({"parent_id":"root","rel_path":"dir/a.txt"}));
+    assert_eq!(st, 200);
+    assert_eq!(lkp["attr"]["node_id"], f1_id);
+    assert_eq!(lkp["chain"].as_array().unwrap().len(), 2);
+
+    // Paginated readdir sorted by name + NOT_A_DIRECTORY on file
+    let (st, p1) = v2_post(&addr, Some(&auth), "readdir", &json!({"dir_id":dir_id,"limit":2,"include_attrs":true}));
+    assert_eq!(st, 200);
+    let e1: Vec<&str> = p1["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(e1, vec!["a.txt", "e.bin"]);
+    let cur = p1["next_cursor"].as_str().unwrap();
+    assert_eq!(cur, "e.bin");
+    let (st, p2) = v2_post(&addr, Some(&auth), "readdir", &json!({"dir_id":dir_id,"cursor":cur,"limit":2,"include_attrs":true}));
+    assert_eq!(st, 200);
+    let e2: Vec<&str> = p2["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(e2, vec!["s"]);
+    assert_eq!(p2["next_cursor"], "");
+    let (st, v) = v2_post(&addr, Some(&auth), "readdir", &json!({"dir_id":f1_id}));
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (409, Some("NOT_A_DIRECTORY"), Some(20)));
+
+    // batch-read: OK, NOT_INLINE (extent + dir), NOT_FOUND
+    let (st, br) = v2_post(&addr, Some(&auth), "batch-read", &json!({"node_ids":[f1_id, f2_id, dir_id, "missing"]}));
+    assert_eq!(st, 200);
+    let items = br["items"].as_array().unwrap();
+    assert_eq!(items[0]["status"], "OK");
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(items[0]["inline_data_base64"].as_str().unwrap()).unwrap(), b"hello");
+    assert_eq!(items[1]["status"], "NOT_INLINE");
+    assert_eq!(items[2]["status"], "NOT_INLINE");
+    assert_eq!(items[3]["status"], "NOT_FOUND");
+
+    // setattr tags set & explicit {} clear; metadata-only preserves revision
+    let (st, sa) = v2_post(&addr, Some(&auth), "setattr", &json!({"node_id":f1_id,"mode":0o600,"mtime_ms":1700000000123i64,"tags":{"k":"v"}}));
+    assert_eq!(st, 200);
+    assert_eq!(sa["attr"]["revision"], 1);
+    assert_eq!(sa["attr"]["mode"], 0o600);
+    assert_eq!(sa["attr"]["mtime_ms"], 1700000000123i64);
+    assert_eq!(sa["attr"]["tags"]["k"], "v");
+    let (st, sa2) = v2_post(&addr, Some(&auth), "setattr", &json!({"node_id":f1_id,"tags":{}}));
+    assert_eq!(st, 200);
+    assert!(sa2["attr"].get("tags").is_none());
+    let (st, ga) = v2_post(&addr, Some(&auth), "getattr", &json!({"node_id":f1_id,"include_tags":true}));
+    assert_eq!(st, 200);
+    assert!(ga["attr"].get("tags").is_none());
+
+    // unlink / rmdir error paths
+    let (st, v) = v2_post(&addr, Some(&auth), "unlink", &json!({"parent_id":"root","name":"dir"}));
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (409, Some("IS_A_DIRECTORY"), Some(21)));
+    let (st, v) = v2_post(&addr, Some(&auth), "rmdir", &json!({"parent_id":"root","name":"dir"}));
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (409, Some("NOT_EMPTY"), Some(39)));
+    let (st, v) = v2_post(&addr, Some(&auth), "rmdir", &json!({"parent_id":dir_id,"name":"a.txt"}));
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (409, Some("NOT_A_DIRECTORY"), Some(20)));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_meta_hardlink_master_unlink_preserves_inode_and_extent_data() {
+    let dir = tmpdir("v2m-hl");
+    let server = Server::start_with_threshold(None, &dir, 1024).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let (st, f) = v2_post(&addr, Some(&auth), "create", &json!({"parent_id":"root","name":"orig.ext","layout":"extent","exclusive":true}));
+    assert_eq!(st, 200);
+    let node_id = f["attr"]["node_id"].as_str().unwrap().to_string();
+
+    let payload = b"hardlink-extent-payload";
+    let digest = hex::encode(sha2::Sha256::digest(payload));
+    let (st, plan) = v2_post(&addr, Some(&auth), "alloc-write", &json!({
+        "node_id": node_id,
+        "expected_revision": 1,
+        "new_size": payload.len(),
+        "blocks": [{"chunk":0,"off":0,"size":payload.len(),"sha256":digest}]
+    }));
+    assert_eq!(st, 200);
+    let blk = &plan["blocks"][0];
+    put_presigned(blk["url"].as_str().unwrap(), &blk["headers"], payload);
+    let (st, _) = v2_post(&addr, Some(&auth), "commit-write", &json!({
+        "node_id": node_id,
+        "mode": "patch_extent",
+        "expected_revision": 1,
+        "upload_id": plan["upload_id"],
+        "new_size": payload.len(),
+        "slices": [{"chunk":0,"off":0,"len":payload.len(),"boff":0,"block_key":blk["block_key"],"block_size":payload.len()}]
+    }));
+    assert_eq!(st, 200);
+
+    // Create hardlink alias and unlink original master.
+    let (st, lk) = v2_post(&addr, Some(&auth), "link", &json!({"src_node_id":node_id,"dst_parent_id":"root","dst_name":"peer.ext"}));
+    assert_eq!(st, 200);
+    assert_eq!(lk["attr"]["node_id"], node_id);
+    assert_eq!(lk["attr"]["nlink"], 2);
+
+    let (st, _) = v2_post(&addr, Some(&auth), "unlink", &json!({"parent_id":"root","name":"orig.ext","expected_node_id":node_id}));
+    assert_eq!(st, 200);
+
+    // Inode ID, revision, nlink=1, and extent blocks must all survive on peer.ext!
+    let (st, ga) = v2_post(&addr, Some(&auth), "getattr", &json!({"node_id":node_id}));
+    assert_eq!(st, 200);
+    assert_eq!(ga["attr"]["node_id"], node_id);
+    assert_eq!(ga["attr"]["nlink"], 1);
+    assert_eq!(ga["attr"]["revision"], 2);
+
+    let (st, _, raw) = http(&addr, req("GET", "/v1/fs/peer.ext", Some(&auth), &[], &[]), &[]);
+    assert_eq!((st, raw.as_slice()), (200, payload.as_slice()));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_meta_alloc_idempotency_packed_slices_and_promotions() {
+    let dir = tmpdir("v2m-promo");
+    let server = Server::start_with_threshold(None, &dir, 128).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    // 1. Packed multi-slice block (non-zero boff) + idempotency + refresh + post-commit recovery
+    let (st, ef) = v2_post(&addr, Some(&auth), "create", &json!({"parent_id":"root","name":"packed.ext","layout":"extent","exclusive":true}));
+    assert_eq!(st, 200);
+    let eid = ef["attr"]["node_id"].as_str().unwrap().to_string();
+
+    let packed = b"AAAAABBBBB";
+    let sha = hex::encode(sha2::Sha256::digest(packed));
+    let alloc_body = json!({
+        "node_id": eid,
+        "expected_revision": 1,
+        "new_size": 105,
+        "idempotency_key": "idem-packed-1",
+        "blocks": [{"chunk":0,"off":0,"size":packed.len(),"sha256":sha}]
+    });
+    let (st, plan) = v2_post(&addr, Some(&auth), "alloc-write", &alloc_body);
+    assert_eq!(st, 200);
+    let uid = plan["upload_id"].as_str().unwrap().to_string();
+
+    // Idempotency conflict on mismatched new_size
+    let (st, err) = v2_post(&addr, Some(&auth), "alloc-write", &json!({
+        "node_id": eid,
+        "expected_revision": 1,
+        "new_size": 106,
+        "idempotency_key": "idem-packed-1",
+        "blocks": [{"chunk":0,"off":0,"size":packed.len(),"sha256":sha}]
+    }));
+    assert_eq!((st, err["code"].as_str(), err["errno"].as_i64()), (409, Some("IDEMPOTENCY_CONFLICT"), Some(22)));
+
+    // Refresh unauthorized block -> 429 BUDGET_EXCEEDED; authorized -> 200
+    let (st, err) = v2_post(&addr, Some(&auth), "alloc-write/refresh", &json!({
+        "node_id": eid, "upload_id": uid, "blocks": [{"sha256": "0".repeat(64)}]
+    }));
+    assert_eq!((st, err["code"].as_str(), err["errno"].as_i64()), (429, Some("BUDGET_EXCEEDED"), Some(28)));
+    let (st, ref_plan) = v2_post(&addr, Some(&auth), "alloc-write/refresh", &json!({
+        "node_id": eid, "upload_id": uid, "blocks": [{"sha256": sha}]
+    }));
+    assert_eq!(st, 200);
+    let rblk = &ref_plan["blocks"][0];
+    put_presigned(rblk["url"].as_str().unwrap(), &rblk["headers"], packed);
+
+    let commit_body = json!({
+        "node_id": eid,
+        "mode": "patch_extent",
+        "expected_revision": 1,
+        "upload_id": uid,
+        "new_size": 105,
+        "slices": [
+            {"chunk":0,"off":0,"len":5,"boff":0,"block_key":format!("x/{sha}"),"block_size":10},
+            {"chunk":0,"off":100,"len":5,"boff":5,"block_key":format!("x/{sha}"),"block_size":10}
+        ]
+    });
+    let (st, c1) = v2_post(&addr, Some(&auth), "commit-write", &commit_body);
+    assert_eq!((st, c1["committed_revision"].as_i64()), (200, Some(2)));
+    assert!(c1["attr"].is_object());
+
+    // Refresh after commit -> 410 UPLOAD_EXPIRED
+    let (st, err) = v2_post(&addr, Some(&auth), "alloc-write/refresh", &json!({
+        "node_id": eid, "upload_id": uid, "blocks": [{"sha256": sha}]
+    }));
+    assert_eq!((st, err["code"].as_str(), err["errno"].as_i64()), (410, Some("UPLOAD_EXPIRED"), Some(116)));
+
+    // Verify packed slices via read-plan (data + hole + data with boff=5)
+    let (st, rp) = v2_post(&addr, Some(&auth), "read-plan", &json!({"node_id":eid,"offset":0,"length":105}));
+    assert_eq!(st, 200);
+    let exts = rp["extents"].as_array().unwrap();
+    assert_eq!(exts.len(), 3);
+    assert_eq!((exts[0]["is_hole"].as_bool(), exts[0]["object_offset"].as_i64(), exts[0]["length"].as_i64()), (Some(false), Some(0), Some(5)));
+    assert_eq!((exts[1]["is_hole"].as_bool(), exts[1]["length"].as_i64()), (Some(true), Some(95)));
+    assert_eq!((exts[2]["is_hole"].as_bool(), exts[2]["object_offset"].as_i64(), exts[2]["length"].as_i64()), (Some(false), Some(5), Some(5)));
+    let (gst, gbytes) = get_presigned_range(exts[2]["url"].as_str().unwrap(), 5, 9);
+    assert_eq!((gst, gbytes.as_slice()), (206, b"BBBBB".as_slice()));
+
+    // Advance revision to 3 via setattr, then retry original commit -> attr must be None, committed_revision == 2!
+    let (st, _) = v2_post(&addr, Some(&auth), "setattr", &json!({"node_id":eid,"expected_revision":2,"size":106}));
+    assert_eq!(st, 200);
+    let (st, rec) = v2_post(&addr, Some(&auth), "commit-write", &commit_body);
+    assert_eq!((st, rec["committed_revision"].as_i64()), (200, Some(2)));
+    assert!(rec.get("attr").is_none());
+
+    // Post-commit alloc-write replay returns committed_revision=2, and mismatched replay returns IDEMPOTENCY_CONFLICT.
+    let (st, rep) = v2_post(&addr, Some(&auth), "alloc-write", &alloc_body);
+    assert_eq!((st, rep["committed_revision"].as_i64()), (200, Some(2)));
+    let (st, err) = v2_post(&addr, Some(&auth), "alloc-write", &json!({
+        "node_id": eid,
+        "expected_revision": 1,
+        "new_size": 999,
+        "idempotency_key": "idem-packed-1",
+        "blocks": [{"chunk":0,"off":0,"size":packed.len(),"sha256":sha}]
+    }));
+    assert_eq!((st, err["code"].as_str()), (409, Some("IDEMPOTENCY_CONFLICT")));
+
+    // 2. db9 -> extent promotion on oversize setattr(size), preserving node_id and prefix bytes
+    let (st, df) = v2_post(&addr, Some(&auth), "create", &json!({
+        "parent_id": "root",
+        "name": "grow.bin",
+        "layout": "single",
+        "exclusive": true,
+        "initial_inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"hi")
+    }));
+    assert_eq!(st, 200);
+    let did = df["attr"]["node_id"].as_str().unwrap().to_string();
+    let (st, grown) = v2_post(&addr, Some(&auth), "setattr", &json!({"node_id":did,"expected_revision":1,"size":200}));
+    assert_eq!(st, 200);
+    assert_eq!(grown["attr"]["node_id"], did);
+    assert_eq!(grown["attr"]["storage_type"], "extent");
+    assert_eq!(grown["attr"]["content_layout"], "extent");
+    assert_eq!(grown["attr"]["revision"], 2);
+    let (st, _, raw) = http(&addr, req("GET", "/v1/fs/grow.bin", Some(&auth), &[], &[]), &[]);
+    let mut want = b"hi".to_vec();
+    want.resize(200, 0);
+    assert_eq!((st, raw), (200, want));
+
+    // 3. s3/single -> extent promotion via patch_extent, and s3/single -> db9 via replace_inline
+    let s3_data = vec![b'S'; 256]; // > inline_threshold (128) -> s3/single
+    let (st, _, _) = http(&addr, req("PUT", "/v1/fs/s3file.bin", Some(&auth), &[], &s3_data), &s3_data);
+    assert_eq!(st, 200);
+    let (st, lkp) = v2_post(&addr, Some(&auth), "lookup", &json!({"parent_id":"root","name":"s3file.bin"}));
+    assert_eq!(st, 200);
+    let s3_id = lkp["attr"]["node_id"].as_str().unwrap().to_string();
+    assert_eq!(lkp["attr"]["storage_type"], "s3");
+
+    let patch = b"XYZ";
+    let psha = hex::encode(sha2::Sha256::digest(patch));
+    let (st, pplan) = v2_post(&addr, Some(&auth), "alloc-write", &json!({
+        "node_id": s3_id, "expected_revision": 1, "new_size": 256,
+        "blocks": [{"chunk":0,"off":10,"size":3,"sha256":psha}]
+    }));
+    assert_eq!(st, 200);
+    put_presigned(pplan["blocks"][0]["url"].as_str().unwrap(), &pplan["blocks"][0]["headers"], patch);
+    let (st, pdone) = v2_post(&addr, Some(&auth), "commit-write", &json!({
+        "node_id": s3_id, "mode": "patch_extent", "expected_revision": 1,
+        "upload_id": pplan["upload_id"], "new_size": 256,
+        "slices": [{"chunk":0,"off":10,"len":3,"boff":0,"block_key":format!("x/{psha}"),"block_size":3}]
+    }));
+    assert_eq!(st, 200);
+    assert_eq!(pdone["attr"]["storage_type"], "extent");
+    let (st, _, raw) = http(&addr, req("GET", "/v1/fs/s3file.bin", Some(&auth), &[], &[]), &[]);
+    let mut want_s3 = vec![b'S'; 256];
+    want_s3[10..13].copy_from_slice(b"XYZ");
+    assert_eq!((st, raw), (200, want_s3));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_meta_rename_preconditions_copy_range_and_inode_sse() {
+    let dir = tmpdir("v2m-ren-sse");
+    let server = Server::start_with_threshold(None, &dir, 1024).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    // Connect live SSE reader with since=0 and wait for initial heartbeat.
+    let mut sse = TcpStream::connect(addr.trim_start_matches("http://")).unwrap();
+    sse.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sse.write_all(
+        format!("GET /v1/events?since=0 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {auth}\r\n\r\n").as_bytes(),
+    )
+    .unwrap();
+    let mut init_buf = String::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = sse.read(&mut chunk).unwrap();
+        init_buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+        if init_buf.contains("event: heartbeat") {
+            break;
+        }
+    }
+
+    // Create directories and files to exercise rename-file, rename-dir, copy-range, and SSE fields.
+    let (_, d1) = v2_post(&addr, Some(&auth), "mkdir", &json!({"parent_id":"root","name":"d1"}));
+    let d1_id = d1["attr"]["node_id"].as_str().unwrap().to_string();
+    let (_, d1_child) = v2_post(&addr, Some(&auth), "mkdir", &json!({"parent_id":d1_id,"name":"sub"}));
+    let d1_child_id = d1_child["attr"]["node_id"].as_str().unwrap().to_string();
+
+    // Moving directory into own descendant -> 400 INVALID_ARGUMENT (22)
+    let (st, v) = v2_post(&addr, Some(&auth), "rename-dir", &json!({
+        "src_parent_id": "root", "src_name": "d1",
+        "dst_parent_id": d1_child_id, "dst_name": "loop"
+    }));
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (400, Some("INVALID_ARGUMENT"), Some(22)));
+
+    // Rename-file noreplace + same-dentry no-op + distinct hardlink conflict + CAS replace
+    let (_, f_src) = v2_post(&addr, Some(&auth), "create", &json!({
+        "parent_id": d1_id, "name": "src", "layout": "single", "exclusive": true,
+        "initial_inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"SRC")
+    }));
+    let src_id = f_src["attr"]["node_id"].as_str().unwrap().to_string();
+    let (_, f_dst) = v2_post(&addr, Some(&auth), "create", &json!({
+        "parent_id": d1_id, "name": "dst", "layout": "single", "exclusive": true,
+        "initial_inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"DST")
+    }));
+    let dst_id = f_dst["attr"]["node_id"].as_str().unwrap().to_string();
+    let (st, _) = v2_post(&addr, Some(&auth), "link", &json!({"src_node_id":src_id,"dst_parent_id":d1_id,"dst_name":"hl"}));
+    assert_eq!(st, 200);
+
+    let (st, _) = v2_post(&addr, Some(&auth), "rename-file", &json!({
+        "src_parent_id": d1_id, "src_name": "src", "dst_parent_id": d1_id, "dst_name": "src", "noreplace": true
+    }));
+    assert_eq!(st, 200);
+    let (st, v) = v2_post(&addr, Some(&auth), "rename-file", &json!({
+        "src_parent_id": d1_id, "src_name": "src", "dst_parent_id": d1_id, "dst_name": "hl", "noreplace": true
+    }));
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (409, Some("ALREADY_EXISTS"), Some(17)));
+
+    let (st, _) = v2_post(&addr, Some(&auth), "rename-file", &json!({
+        "src_parent_id": d1_id, "src_name": "src", "dst_parent_id": d1_id, "dst_name": "dst",
+        "expected_src_node_id": src_id, "expected_dst_node_id": dst_id, "expected_dst_revision": 1
+    }));
+    assert_eq!(st, 200);
+
+    // copy-range: s3/single source -> 409 LAYOUT_CONFLICT with remedy="use_client_copy"
+    let big = vec![b'B'; 2048];
+    let (st, _, _) = http(&addr, req("PUT", "/v1/fs/s3src.bin", Some(&auth), &[], &big), &big);
+    assert_eq!(st, 200);
+    let (_, s3_lkp) = v2_post(&addr, Some(&auth), "lookup", &json!({"parent_id":"root","name":"s3src.bin"}));
+    let s3_src_id = s3_lkp["attr"]["node_id"].as_str().unwrap().to_string();
+    let (_, ext_dst) = v2_post(&addr, Some(&auth), "create", &json!({"parent_id":"root","name":"crdst.ext","layout":"extent","exclusive":true}));
+    let ext_dst_id = ext_dst["attr"]["node_id"].as_str().unwrap().to_string();
+    let (st, v) = v2_post(&addr, Some(&auth), "copy-range", &json!({
+        "src_node_id": s3_src_id, "dst_node_id": ext_dst_id, "src_offset": 0, "dst_offset": 0, "length": 16
+    }));
+    assert_eq!((st, v["code"].as_str(), v["remedy"].as_str()), (409, Some("LAYOUT_CONFLICT"), Some("use_client_copy")));
+
+    // copy-range: extent -> extent overlapping self-copy
+    let (_, ext_src) = v2_post(&addr, Some(&auth), "create", &json!({"parent_id":"root","name":"crself.ext","layout":"extent","exclusive":true}));
+    let ext_src_id = ext_src["attr"]["node_id"].as_str().unwrap().to_string();
+    let seg = b"ABCDEFGH";
+    let sha = hex::encode(sha2::Sha256::digest(seg));
+    let (_, p) = v2_post(&addr, Some(&auth), "alloc-write", &json!({
+        "node_id": ext_src_id, "expected_revision": 1, "new_size": 8,
+        "blocks": [{"chunk":0,"off":0,"size":8,"sha256":sha}]
+    }));
+    put_presigned(p["blocks"][0]["url"].as_str().unwrap(), &p["blocks"][0]["headers"], seg);
+    let (st, _) = v2_post(&addr, Some(&auth), "commit-write", &json!({
+        "node_id": ext_src_id, "mode": "patch_extent", "expected_revision": 1,
+        "upload_id": p["upload_id"], "new_size": 8,
+        "slices": [{"chunk":0,"off":0,"len":8,"boff":0,"block_key":format!("x/{sha}"),"block_size":8}]
+    }));
+    assert_eq!(st, 200);
+    let (st, cr) = v2_post(&addr, Some(&auth), "copy-range", &json!({
+        "src_node_id": ext_src_id, "dst_node_id": ext_src_id, "src_offset": 0, "dst_offset": 4, "length": 8
+    }));
+    assert_eq!((st, cr["copied_bytes"].as_i64()), (200, Some(8)));
+    assert!(cr["event_seq"].as_i64().unwrap() > 0);
+    let (st, _, raw) = http(&addr, req("GET", "/v1/fs/crself.ext", Some(&auth), &[], &[]), &[]);
+    assert_eq!((st, raw.as_slice()), (200, b"ABCDABCDEFGH".as_slice()));
+
+    // Verify inode-aware SSE frames were emitted with node_id, parent_node_id, and event_meta!
+    let mut live_sse = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        match sse.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                live_sse.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                if live_sse.contains("/crself.ext") && live_sse.contains(&dst_id) {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(live_sse.contains(&format!("\"node_id\":\"{d1_id}\"")), "missing mkdir node_id:\n{live_sse}");
+    assert!(live_sse.contains("\"parent_node_id\":\"root\""), "missing root parent_node_id:\n{live_sse}");
+    assert!(live_sse.contains(&format!("\"replaced_node_id\":\"{dst_id}\"")), "missing rename replaced_node_id:\n{live_sse}");
+    assert!(live_sse.contains("\"src_name\":\"src\"") && live_sse.contains("\"dst_name\":\"dst\""), "missing rename event_meta names:\n{live_sse}");
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}

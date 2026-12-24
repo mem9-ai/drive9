@@ -111,6 +111,9 @@ pub struct Node {
     pub alias_of: Option<String>,
     pub symlink_target: Option<String>,
     pub inode: String,
+    pub content_type: String,
+    pub checksum_sha256: String,
+    pub mtime_ms: Option<i64>,
 }
 
 impl Node {
@@ -136,6 +139,19 @@ impl Node {
         } else {
             "single"
         }
+    }
+    pub fn wire_node_id(&self) -> &str {
+        if self.path == "/" {
+            "root"
+        } else {
+            &self.inode
+        }
+    }
+    pub fn effective_mtime_ms(&self) -> i64 {
+        self.mtime_ms.unwrap_or(self.mtime_ns / 1_000_000)
+    }
+    pub fn effective_ctime_ms(&self) -> i64 {
+        (self.btime_ns / 1_000_000).max(self.effective_mtime_ms())
     }
 }
 
@@ -222,7 +238,7 @@ fn decode_tags(raw: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn encode_tags(tags: &BTreeMap<String, String>) -> String {
+pub(crate) fn encode_tags(tags: &BTreeMap<String, String>) -> String {
     if tags.is_empty() {
         String::new()
     } else {
@@ -246,21 +262,24 @@ impl TenantDb {
         db.pragma_update(None, "busy_timeout", 10_000)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS file_nodes (
-                path           TEXT PRIMARY KEY,
-                kind           TEXT NOT NULL,
-                size           INTEGER NOT NULL DEFAULT 0,
-                revision       INTEGER NOT NULL DEFAULT 1,
-                data           BLOB,
-                s3_key         TEXT,
-                content_layout TEXT NOT NULL DEFAULT 'single',
-                alias_of       TEXT,
-                target         TEXT,
-                mode           INTEGER NOT NULL DEFAULT 420,
-                mtime_ns       INTEGER NOT NULL,
-                btime_ns       INTEGER NOT NULL,
-                tags           TEXT NOT NULL DEFAULT '',
-                description    TEXT NOT NULL DEFAULT '',
-                inode          TEXT NOT NULL DEFAULT (lower(hex(randomblob(16))))
+                path            TEXT PRIMARY KEY,
+                kind            TEXT NOT NULL,
+                size            INTEGER NOT NULL DEFAULT 0,
+                revision        INTEGER NOT NULL DEFAULT 1,
+                data            BLOB,
+                s3_key          TEXT,
+                content_layout  TEXT NOT NULL DEFAULT 'single',
+                alias_of        TEXT,
+                target          TEXT,
+                mode            INTEGER NOT NULL DEFAULT 420,
+                mtime_ns        INTEGER NOT NULL,
+                btime_ns        INTEGER NOT NULL,
+                tags            TEXT NOT NULL DEFAULT '',
+                description     TEXT NOT NULL DEFAULT '',
+                inode           TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+                content_type    TEXT NOT NULL DEFAULT '',
+                checksum_sha256 TEXT NOT NULL DEFAULT '',
+                mtime_ms        INTEGER
             );
             CREATE INDEX IF NOT EXISTS file_nodes_inode ON file_nodes(inode);
             CREATE TABLE IF NOT EXISTS extent_chunks (
@@ -280,18 +299,23 @@ impl TenantDb {
                 available_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS uploads (
-                upload_id         TEXT PRIMARY KEY,
-                mode              TEXT NOT NULL,
-                path              TEXT NOT NULL,
-                total_size        INTEGER NOT NULL,
-                part_size         INTEGER NOT NULL,
-                expected_revision INTEGER NOT NULL,
-                layout            TEXT NOT NULL DEFAULT 'single',
-                new_size          INTEGER NOT NULL DEFAULT 0,
-                status            TEXT NOT NULL,
-                created_at        INTEGER NOT NULL,
-                expires_at        INTEGER NOT NULL,
-                part_checksums    TEXT NOT NULL DEFAULT ''
+                upload_id          TEXT PRIMARY KEY,
+                mode               TEXT NOT NULL,
+                path               TEXT NOT NULL,
+                total_size         INTEGER NOT NULL,
+                part_size          INTEGER NOT NULL,
+                expected_revision  INTEGER NOT NULL,
+                layout             TEXT NOT NULL DEFAULT 'single',
+                new_size           INTEGER NOT NULL DEFAULT 0,
+                status             TEXT NOT NULL,
+                created_at         INTEGER NOT NULL,
+                expires_at         INTEGER NOT NULL,
+                part_checksums     TEXT NOT NULL DEFAULT '',
+                node_id            TEXT NOT NULL DEFAULT '',
+                idempotency_key    TEXT NOT NULL DEFAULT '',
+                alloc_fingerprint  TEXT NOT NULL DEFAULT '',
+                committed_revision INTEGER NOT NULL DEFAULT 0,
+                parts_total        INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS upload_parts (
                 upload_id TEXT NOT NULL,
@@ -302,15 +326,34 @@ impl TenantDb {
                 off       INTEGER NOT NULL DEFAULT 0,
                 data      BLOB,
                 PRIMARY KEY (upload_id, number)
+            );
+            CREATE TABLE IF NOT EXISTS upload_authorized_blocks (
+                upload_id TEXT NOT NULL,
+                block_sha TEXT NOT NULL,
+                size      INTEGER NOT NULL,
+                PRIMARY KEY (upload_id, block_sha)
             );",
         )?;
-        let _ = db.execute(
+        for alter in [
+            "ALTER TABLE file_nodes ADD COLUMN content_type TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE file_nodes ADD COLUMN checksum_sha256 TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE file_nodes ADD COLUMN mtime_ms INTEGER",
             "ALTER TABLE uploads ADD COLUMN part_checksums TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE uploads ADD COLUMN node_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE uploads ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE uploads ADD COLUMN alloc_fingerprint TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE uploads ADD COLUMN committed_revision INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE uploads ADD COLUMN parts_total INTEGER NOT NULL DEFAULT 0",
+        ] {
+            let _ = db.execute(alter, []);
+        }
+        let _ = db.execute(
+            "CREATE INDEX IF NOT EXISTS uploads_idem ON uploads(idempotency_key) WHERE idempotency_key != ''",
             [],
         );
         db.execute(
-            "INSERT OR IGNORE INTO file_nodes (path, kind, size, revision, mode, mtime_ns, btime_ns)
-             VALUES ('/', 'dir', 0, 1, 493, ?1, ?1)",
+            "INSERT OR IGNORE INTO file_nodes (path, kind, size, revision, mode, mtime_ns, btime_ns, inode)
+             VALUES ('/', 'dir', 0, 1, 493, ?1, ?1, 'root')",
             [now_ns()],
         )?;
         Ok(TenantDb {
@@ -321,7 +364,7 @@ impl TenantDb {
     }
 
     pub(crate) const COLS: &'static str =
-        "path, kind, size, revision, mode, mtime_ns, btime_ns, tags, description, content_layout, alias_of, target, inode";
+        "path, kind, size, revision, mode, mtime_ns, btime_ns, tags, description, content_layout, alias_of, target, inode, content_type, checksum_sha256, mtime_ms";
 
     pub(crate) fn row_to_node(r: &rusqlite::Row) -> rusqlite::Result<Node> {
         let raw_tags: String = r.get(7)?;
@@ -339,6 +382,9 @@ impl TenantDb {
             alias_of: r.get(10)?,
             symlink_target: r.get(11)?,
             inode: r.get(12)?,
+            content_type: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+            checksum_sha256: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
+            mtime_ms: r.get::<_, Option<i64>>(15)?,
         })
     }
 
@@ -414,7 +460,7 @@ impl TenantDb {
             .unwrap_or_default()
     }
 
-    fn get_node_conn(conn: &Connection, p: &str) -> Result<Node, StoreError> {
+    pub(crate) fn get_node_conn(conn: &Connection, p: &str) -> Result<Node, StoreError> {
         conn.query_row(
             &format!("SELECT {} FROM file_nodes WHERE path = ?1", Self::COLS),
             [p],
@@ -426,11 +472,135 @@ impl TenantDb {
         })
     }
 
-    fn resolve_conn(conn: &Connection, p: &str) -> String {
+    pub(crate) fn resolve_conn(conn: &Connection, p: &str) -> String {
         match Self::get_node_conn(conn, p) {
             Ok(n) => n.alias_of.unwrap_or_else(|| p.to_string()),
             Err(_) => p.to_string(),
         }
+    }
+
+    pub(crate) fn resolve_inode_conn(conn: &Connection, node_id: &str) -> Result<Node, StoreError> {
+        if node_id == "root" {
+            return Self::get_node_conn(conn, "/");
+        }
+        if let Ok(n) = conn.query_row(
+            &format!(
+                "SELECT {} FROM file_nodes WHERE inode = ?1 AND alias_of IS NULL LIMIT 1",
+                Self::COLS
+            ),
+            [node_id],
+            Self::row_to_node,
+        ) {
+            return Ok(n);
+        }
+        let alias_opt: Option<Option<String>> = conn
+            .query_row(
+                "SELECT alias_of FROM file_nodes WHERE inode = ?1 LIMIT 1",
+                [node_id],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(Some(master)) = alias_opt {
+            return Self::get_node_conn(conn, &master);
+        }
+        Err(StoreError::NotFound)
+    }
+
+    pub(crate) fn dir_subdir_count_conn(conn: &Connection, dir_path: &str) -> u32 {
+        let prefix = if dir_path.ends_with('/') {
+            dir_path.to_string()
+        } else {
+            format!("{dir_path}/")
+        };
+        let upper = format!("{prefix}\u{10FFFF}");
+        let mut stmt = match conn.prepare(
+            "SELECT path FROM file_nodes WHERE path > ?1 AND path < ?2 AND kind = 'dir'",
+        ) {
+            Ok(s) => s,
+            Err(_) => return 0,
+        };
+        let count = stmt
+            .query_map(rusqlite::params![&prefix, &upper], |r| r.get::<_, String>(0))
+            .ok()
+            .map(|rows| {
+                rows.flatten()
+                    .filter(|p| {
+                        let rest = p.strip_prefix(&prefix).unwrap_or("");
+                        !rest.is_empty() && !rest.trim_end_matches('/').contains('/')
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        count as u32
+    }
+
+    pub(crate) fn nlink_conn(conn: &Connection, n: &Node) -> u32 {
+        if n.is_dir() {
+            return 2u32.saturating_add(Self::dir_subdir_count_conn(conn, &n.path));
+        }
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_nodes WHERE inode = ?1",
+                [&n.inode],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        cnt.max(1) as u32
+    }
+
+    pub(crate) fn s3_key_conn(conn: &Connection, master_path: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT s3_key FROM file_nodes WHERE path = ?1",
+            [master_path],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+    }
+
+    pub(crate) fn inline_data_conn(conn: &Connection, master_path: &str) -> Vec<u8> {
+        conn.query_row(
+            "SELECT data FROM file_nodes WHERE path = ?1",
+            [master_path],
+            |r| r.get::<_, Option<Vec<u8>>>(0),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    }
+
+    pub(crate) fn storage_type_conn(conn: &Connection, master_path: &str, n: &Node) -> &'static str {
+        if n.is_dir() {
+            "dir"
+        } else if n.is_extent() {
+            "extent"
+        } else if Self::s3_key_conn(conn, master_path).is_some() {
+            "s3"
+        } else {
+            "db9"
+        }
+    }
+
+    pub fn node_id_for_path(&self, p: &str) -> Option<String> {
+        if p == "/" {
+            return Some("root".to_string());
+        }
+        let conn = self.db.lock().unwrap();
+        if let Ok(n) = Self::get_node_conn(&conn, p) {
+            return Some(n.wire_node_id().to_string());
+        }
+        if !p.ends_with('/') {
+            let slashed = format!("{p}/");
+            if let Ok(n) = Self::get_node_conn(&conn, &slashed) {
+                return Some(n.wire_node_id().to_string());
+            }
+        }
+        None
+    }
+
+    pub fn parent_node_id_for_path(&self, p: &str) -> Option<String> {
+        let parent = parent_path(p);
+        self.node_id_for_path(&parent)
     }
 
     fn ensure_parent_dirs_conn(conn: &Connection, p: &str) -> Result<(), StoreError> {
@@ -473,6 +643,7 @@ impl TenantDb {
             Err(StoreError::NotFound) => None,
             Err(e) => return Err(e),
         };
+        let checksum = hex::encode(Sha256::digest(data));
         let res = match existing {
             Some(existing) => {
                 if existing.is_dir() || existing.content_layout == "extent" {
@@ -485,8 +656,8 @@ impl TenantDb {
                 }
                 let rev = existing.revision + 1;
                 tx.execute(
-                    "UPDATE file_nodes SET kind='file', target=NULL, size=?1, revision=?2, data=?3, s3_key=NULL, mtime_ns=?4 WHERE path=?5",
-                    rusqlite::params![data.len() as i64, rev, Some(data.to_vec()), now, p],
+                    "UPDATE file_nodes SET kind='file', target=NULL, size=?1, revision=?2, data=?3, s3_key=NULL, checksum_sha256=?4, mtime_ns=?5, mtime_ms=NULL WHERE path=?6",
+                    rusqlite::params![data.len() as i64, rev, Some(data.to_vec()), checksum, now, p],
                 )
                 .map_err(map_sqlite_err)?;
                 (rev, existing.inode)
@@ -497,10 +668,11 @@ impl TenantDb {
                 }
                 let rev = 1;
                 let inode = random_inode();
+                let ctype = super::fs::infer_content_type(p);
                 tx.execute(
-                    "INSERT INTO file_nodes (path, kind, size, revision, data, s3_key, mode, mtime_ns, btime_ns, inode)
-                     VALUES (?1, 'file', ?2, ?3, ?4, NULL, 420, ?5, ?5, ?6)",
-                    rusqlite::params![p, data.len() as i64, rev, Some(data.to_vec()), now, inode],
+                    "INSERT INTO file_nodes (path, kind, size, revision, data, s3_key, mode, mtime_ns, btime_ns, inode, content_type, checksum_sha256)
+                     VALUES (?1, 'file', ?2, ?3, ?4, NULL, 420, ?5, ?5, ?6, ?7, ?8)",
+                    rusqlite::params![p, data.len() as i64, rev, Some(data.to_vec()), now, inode, ctype, checksum],
                 )
                 .map_err(map_sqlite_err)?;
                 (rev, inode)
@@ -527,15 +699,49 @@ impl TenantDb {
     ) -> Result<(i64, String), StoreError> {
         let resolved = self.resolve(&p);
         if (data.len() as i64) >= self.inline_threshold {
-            let probe_rev = self.get_node(&resolved).map(|n| n.revision + 1).unwrap_or(1);
-            let key = self.stage_s3_key(&data, &resolved, probe_rev);
-            super::s3::put_object(s3, key.clone(), data.clone())
+            self.put_file_s3_async(s3, resolved, data, expected_revision)
                 .await
-                .map_err(StoreError::S3)?;
-            self.put_s3_row(&resolved, data.len() as i64, key, expected_revision)
         } else {
             self.put_file(&p, &data, expected_revision)
         }
+    }
+
+    pub async fn put_file_s3_async(
+        self: Arc<Self>,
+        s3: super::s3::S3Conn,
+        p: String,
+        data: Vec<u8>,
+        expected_revision: i64,
+    ) -> Result<(i64, String), StoreError> {
+        let resolved = self.resolve(&p);
+        let probe_rev = self.get_node(&resolved).map(|n| n.revision + 1).unwrap_or(1);
+        let checksum = hex::encode(Sha256::digest(&data));
+        let key = self.stage_s3_key(&data, &resolved, probe_rev);
+        super::s3::put_object(s3, key.clone(), data.clone())
+            .await
+            .map_err(StoreError::S3)?;
+        self.put_s3_row(&resolved, data.len() as i64, key, &checksum, expected_revision)
+    }
+
+    pub fn create_empty_extent(&self, p: &str, mode: i64) -> Result<(i64, String), StoreError> {
+        let conn = self.db.lock().unwrap();
+        let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+        Self::ensure_parent_dirs_conn(&tx, p)?;
+        if Self::get_node_conn(&tx, p).is_ok()
+            || Self::get_node_conn(&tx, &format!("{p}/")).is_ok()
+        {
+            return Err(StoreError::PathConflict);
+        }
+        let now = now_ns();
+        let inode = random_inode();
+        tx.execute(
+            "INSERT INTO file_nodes (path, kind, size, revision, data, s3_key, content_layout, mode, mtime_ns, btime_ns, inode)
+             VALUES (?1, 'file', 0, 1, NULL, NULL, 'extent', ?2, ?3, ?3, ?4)",
+            rusqlite::params![p, mode & 0o7777, now, inode],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok((1, inode))
     }
 
     fn put_s3_row(
@@ -543,6 +749,7 @@ impl TenantDb {
         p: &str,
         size: i64,
         s3_key: String,
+        checksum: &str,
         expected_revision: i64,
     ) -> Result<(i64, String), StoreError> {
         let conn = self.db.lock().unwrap();
@@ -563,8 +770,8 @@ impl TenantDb {
                 }
                 let rev = existing.revision + 1;
                 tx.execute(
-                    "UPDATE file_nodes SET kind='file', target=NULL, size=?1, revision=?2, data=NULL, s3_key=?3, mtime_ns=?4 WHERE path=?5",
-                    rusqlite::params![size, rev, s3_key, now, p],
+                    "UPDATE file_nodes SET kind='file', target=NULL, size=?1, revision=?2, data=NULL, s3_key=?3, checksum_sha256=?4, mtime_ns=?5, mtime_ms=NULL WHERE path=?6",
+                    rusqlite::params![size, rev, s3_key, checksum, now, p],
                 )
                 .map_err(map_sqlite_err)?;
                 (rev, existing.inode)
@@ -574,10 +781,11 @@ impl TenantDb {
                     return Err(StoreError::PathConflict);
                 }
                 let inode = random_inode();
+                let ctype = super::fs::infer_content_type(p);
                 tx.execute(
-                    "INSERT INTO file_nodes (path, kind, size, revision, data, s3_key, mode, mtime_ns, btime_ns, inode)
-                     VALUES (?1, 'file', ?2, 1, NULL, ?3, 420, ?4, ?4, ?5)",
-                    rusqlite::params![p, size, s3_key, now, inode],
+                    "INSERT INTO file_nodes (path, kind, size, revision, data, s3_key, mode, mtime_ns, btime_ns, inode, content_type, checksum_sha256)
+                     VALUES (?1, 'file', ?2, 1, NULL, ?3, 420, ?4, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![p, size, s3_key, now, inode, ctype, checksum],
                 )
                 .map_err(map_sqlite_err)?;
                 (1, inode)
@@ -674,18 +882,25 @@ impl TenantDb {
             if let Some(master) = n.alias_of.clone()
                 && let Ok(m) = Self::get_node_conn(&conn, &master)
             {
+                n.kind = m.kind;
                 n.size = m.size;
                 n.revision = m.revision;
                 n.mtime_ns = m.mtime_ns;
+                n.btime_ns = m.btime_ns;
+                n.mtime_ms = m.mtime_ms;
                 n.mode = m.mode;
                 n.content_layout = m.content_layout;
+                n.tags = m.tags;
+                n.content_type = m.content_type;
+                n.checksum_sha256 = m.checksum_sha256;
+                n.symlink_target = m.symlink_target;
             }
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
     }
 
-    fn promote_master_to_alias_conn(
+    pub(crate) fn promote_master_to_alias_conn(
         conn: &Connection,
         old_master: &str,
         new_master: &str,
@@ -701,8 +916,12 @@ impl TenantDb {
                target = (SELECT target FROM file_nodes WHERE path = ?1),
                mode = (SELECT mode FROM file_nodes WHERE path = ?1),
                mtime_ns = (SELECT mtime_ns FROM file_nodes WHERE path = ?1),
+               btime_ns = (SELECT btime_ns FROM file_nodes WHERE path = ?1),
+               mtime_ms = (SELECT mtime_ms FROM file_nodes WHERE path = ?1),
                tags = (SELECT tags FROM file_nodes WHERE path = ?1),
                description = (SELECT description FROM file_nodes WHERE path = ?1),
+               content_type = (SELECT content_type FROM file_nodes WHERE path = ?1),
+               checksum_sha256 = (SELECT checksum_sha256 FROM file_nodes WHERE path = ?1),
                alias_of = NULL
              WHERE path = ?2",
             rusqlite::params![old_master, new_master],
@@ -721,7 +940,7 @@ impl TenantDb {
         Ok(())
     }
 
-    fn release_extent_refs_for_master_conn(conn: &Connection, master: &str) {
+    pub(crate) fn release_extent_refs_for_master_conn(conn: &Connection, master: &str) {
         let rows: Vec<String> = conn
             .prepare("SELECT slices FROM extent_chunks WHERE path = ?1")
             .ok()
@@ -741,7 +960,7 @@ impl TenantDb {
         let _ = conn.execute("DELETE FROM extent_chunks WHERE path = ?1", [master]);
     }
 
-    fn delete_tree_conn(conn: &Connection, p: &str) -> Result<(), StoreError> {
+    pub(crate) fn delete_tree_conn(conn: &Connection, p: &str) -> Result<(), StoreError> {
         if p.ends_with('/') {
             let upper = format!("{p}\u{10FFFF}");
             let masters_in_subtree: Vec<(String, String)> = {
@@ -1087,7 +1306,7 @@ impl TenantDb {
         .unwrap_or_default()
     }
 
-    fn set_extent_slices_tx(
+    pub(crate) fn set_extent_slices_tx(
         conn: &Connection,
         path: &str,
         chunk: i64,
@@ -1112,7 +1331,7 @@ impl TenantDb {
         Ok(())
     }
 
-    fn ref_inc_tx(conn: &Connection, key: &str, size: i64) -> rusqlite::Result<()> {
+    pub(crate) fn ref_inc_tx(conn: &Connection, key: &str, size: i64) -> rusqlite::Result<()> {
         conn.execute(
             "INSERT INTO extent_block_refs (block_key, refs, size) VALUES (?1, 1, ?2)
              ON CONFLICT(block_key) DO UPDATE SET refs = refs + 1",
@@ -1122,7 +1341,7 @@ impl TenantDb {
         Ok(())
     }
 
-    fn ref_dec_tx(conn: &Connection, key: &str) -> rusqlite::Result<()> {
+    pub(crate) fn ref_dec_tx(conn: &Connection, key: &str) -> rusqlite::Result<()> {
         let refs: i64 = conn
             .query_row(
                 "SELECT refs FROM extent_block_refs WHERE block_key = ?1",
@@ -1329,7 +1548,7 @@ impl TenantDb {
         match existing {
             Some(_) => {
                 tx.execute(
-                    "UPDATE file_nodes SET size=?1, revision=?2, mtime_ns=?3, content_layout='extent' WHERE path=?4",
+                    "UPDATE file_nodes SET size=?1, revision=?2, mtime_ns=?3, mtime_ms=NULL, content_layout='extent' WHERE path=?4",
                     rusqlite::params![new_size, rev, now, path],
                 )
                 .map_err(map_sqlite_err)?;
@@ -1546,7 +1765,7 @@ impl TenantDb {
 
 // ------------------------------------------------------------- path & time utils
 
-fn random_inode() -> String {
+pub(crate) fn random_inode() -> String {
     let mut buf = [0u8; 16];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         use std::io::Read;
