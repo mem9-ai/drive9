@@ -12,6 +12,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/perf"
 )
 
 /* Durability Policies and Configuration */
@@ -89,6 +90,7 @@ type Config struct {
 	StreamingChunkBytes     int64
 	StreamingMaxBatchBytes  int64
 	Budget                  *membudget.Budget
+	Perf                    *perf.Counters
 	Logger                  *zap.Logger
 }
 

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1950,4 +1951,150 @@ func TestV2RuntimeUserspacePermissionsFullStack(t *testing.T) {
 	if got, ok := srv.rootFileData("readonly.txt"); !ok || string(got) != "hello" {
 		t.Fatalf("readonly.txt on server = (%q, %v), want hello", string(got), ok)
 	}
+}
+
+func TestV2RuntimeOnUnmountPerfSummary(t *testing.T) {
+	t.Run("enabled", func(t *testing.T) {
+		ctx := context.Background()
+		srv := newV2MockMetaServer(t)
+		cl := client.New(srv.srv.URL, "v2-perf-key")
+		cl.SetActor("v2-perf-actor")
+
+		cfg := MountConfig{
+			Server:       srv.srv.URL,
+			APIKey:       "v2-perf-key",
+			MountPoint:   t.TempDir(),
+			CacheDir:     t.TempDir(),
+			WritePolicy:  "close-sync",
+			SyncMode:     "strict",
+			DefaultOwner: &Owner{UID: 1000, GID: 1000},
+			PerfCounters: true,
+		}
+		rt, err := buildViewRuntime(cfg, cl, "/", "v2-perf-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("buildViewRuntime: %v", err)
+		}
+		v2, ok := rt.runtimeFS().(*v2RuntimeFS)
+		if !ok {
+			t.Fatalf("expected *v2RuntimeFS, got %T", rt.runtimeFS())
+		}
+		v2.Init2(ctx)
+		if err := v2.StartErr(); err != nil {
+			t.Fatalf("Init2: %v", err)
+		}
+		t.Cleanup(func() { _ = rt.stop(context.Background()) })
+
+		caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}, Pid: 99}
+		var out gofuse.CreateOut
+		if st := v2.Create(nil, &gofuse.CreateIn{
+			InHeader: gofuse.InHeader{NodeId: gofuse.FUSE_ROOT_ID, Caller: caller},
+			Mode:     0o644,
+			Flags:    uint32(syscall.O_RDWR | syscall.O_CREAT | syscall.O_EXCL),
+		}, "perf.txt", &out); st != gofuse.OK {
+			t.Fatalf("Create perf.txt: %v", st)
+		}
+		if _, st := v2.Write(nil, &gofuse.WriteIn{
+			InHeader: gofuse.InHeader{NodeId: out.NodeId, Caller: caller},
+			Fh:       out.Fh,
+			Offset:   0,
+		}, []byte("perf-payload")); st != gofuse.OK {
+			t.Fatalf("Write perf.txt: %v", st)
+		}
+		if st := v2.Flush(nil, &gofuse.FlushIn{
+			InHeader: gofuse.InHeader{NodeId: out.NodeId, Caller: caller},
+			Fh:       out.Fh,
+		}); st != gofuse.OK {
+			t.Fatalf("Flush perf.txt: %v", st)
+		}
+		v2.Release(nil, &gofuse.ReleaseIn{
+			InHeader: gofuse.InHeader{NodeId: out.NodeId, Caller: caller},
+			Fh:       out.Fh,
+		})
+		if resp := v2.Drain(ctx); !resp.OK {
+			t.Fatalf("Drain: %+v", resp)
+		}
+
+		v2.perf.RecordGitWorkspaceRefresh(false)
+		v2.perf.RecordGitWorkspaceRefresh(true)
+
+		var buf bytes.Buffer
+		v2.stderr = &buf
+		v2.OnUnmount()
+
+		if !v2.Unmounted() {
+			t.Fatal("expected v2.Unmounted() to be true after OnUnmount")
+		}
+		got := buf.String()
+
+		const wantGitLine = "drive9: perf git_workspace refresh=2 forced_refresh=1\n"
+		if !strings.Contains(got, "drive9: FUSE perf summary uptime=") {
+			t.Fatalf("missing FUSE perf summary header in OnUnmount output:\n%s", got)
+		}
+		if !strings.Contains(got, "fuse perf summary (uptime ") {
+			t.Fatalf("missing perf summary body in OnUnmount output:\n%s", got)
+		}
+		if !strings.Contains(got, wantGitLine) {
+			t.Fatalf("missing %q in OnUnmount output:\n%s", wantGitLine, got)
+		}
+		if !strings.Contains(got, "drive9: perf remote ") {
+			t.Fatalf("missing remote perf line in OnUnmount output:\n%s", got)
+		}
+		if !strings.Contains(got, "drive9: perf fuse ") {
+			t.Fatalf("missing fuse perf line in OnUnmount output:\n%s", got)
+		}
+		commitRE := regexp.MustCompile(`(?m)^drive9: perf commit enqueue=\d+ enqueue_errors=0 retries=\d+ success=\d+ failure=0$`)
+		if !commitRE.MatchString(got) {
+			t.Fatalf("missing commit perf line matching %s in OnUnmount output:\n%s", commitRE, got)
+		}
+
+		idxSummary := strings.Index(got, "drive9: FUSE perf summary uptime=")
+		idxGit := strings.Index(got, "drive9: perf git_workspace ")
+		idxRemote := strings.Index(got, "drive9: perf remote ")
+		idxFuse := strings.Index(got, "drive9: perf fuse ")
+		idxCommit := strings.Index(got, "drive9: perf commit ")
+		if idxSummary < 0 || idxSummary >= idxGit || idxGit >= idxRemote || idxRemote >= idxFuse || idxFuse >= idxCommit {
+			t.Fatalf("unexpected perf summary section order (summary=%d git=%d remote=%d fuse=%d commit=%d):\n%s",
+				idxSummary, idxGit, idxRemote, idxFuse, idxCommit, got)
+		}
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		ctx := context.Background()
+		srv := newV2MockMetaServer(t)
+		cl := client.New(srv.srv.URL, "v2-noperf-key")
+
+		cfg := MountConfig{
+			Server:       srv.srv.URL,
+			APIKey:       "v2-noperf-key",
+			MountPoint:   t.TempDir(),
+			CacheDir:     t.TempDir(),
+			WritePolicy:  "close-sync",
+			SyncMode:     "strict",
+			PerfCounters: false,
+		}
+		rt, err := buildViewRuntime(cfg, cl, "/", "v2-noperf-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("buildViewRuntime: %v", err)
+		}
+		v2, ok := rt.runtimeFS().(*v2RuntimeFS)
+		if !ok {
+			t.Fatalf("expected *v2RuntimeFS, got %T", rt.runtimeFS())
+		}
+		v2.Init2(ctx)
+		if err := v2.StartErr(); err != nil {
+			t.Fatalf("Init2: %v", err)
+		}
+		t.Cleanup(func() { _ = rt.stop(context.Background()) })
+
+		var buf bytes.Buffer
+		v2.stderr = &buf
+		v2.OnUnmount()
+
+		if !v2.Unmounted() {
+			t.Fatal("expected v2.Unmounted() to be true after OnUnmount")
+		}
+		if buf.Len() != 0 {
+			t.Fatalf("expected no perf output when PerfCounters=false, got:\n%s", buf.String())
+		}
+	})
 }

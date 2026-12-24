@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -231,6 +232,47 @@ func (w *workspace) cleanTreeMtime() time.Time {
 	return time.Unix(base.Unix(), nsec).UTC()
 }
 
+func (w *workspace) topLevelChildNames(limit int) []string {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	seen := make(map[string]struct{})
+	add := func(rel string) {
+		if rel == "" {
+			return
+		}
+		name := rel
+		if idx := strings.IndexByte(rel, '/'); idx >= 0 {
+			name = rel[:idx]
+		}
+		if name != "" {
+			seen[name] = struct{}{}
+		}
+	}
+	for rel := range w.tree {
+		add(rel)
+		if limit > 0 && len(seen) >= limit {
+			break
+		}
+	}
+	if limit <= 0 || len(seen) < limit {
+		for rel := range w.overlay {
+			add(rel)
+			if limit > 0 && len(seen) >= limit {
+				break
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
 /* Virtual Inode and Directory Path Mapping */
 
 type gitNode struct {
@@ -262,6 +304,10 @@ type FS struct {
 
 	// hasWorkspaces gates the zero-overhead fast path.
 	hasWorkspaces atomic.Bool
+	// hasPendingRoots is true while at least one mount-local workspace root has
+	// been observed with a pre-registration pending marker and is not yet
+	// loaded in workspaces.
+	hasPendingRoots atomic.Bool
 
 	budgetMu sync.RWMutex
 	budget   *membudget.Budget
@@ -272,21 +318,25 @@ type FS struct {
 	ensureMu sync.Mutex
 	ckptMu   sync.Mutex
 
-	mu             sync.RWMutex
-	workspaces     []*workspace
-	loaded         bool
-	forceNext      bool
-	lastListAt     time.Time
-	localArmGen    string
-	localArmScanAt time.Time
-	indexRevision  int64
-	indexMtime     time.Time
-	indexScanAt    time.Time
-	freshRestored  map[string]bool
+	mu               sync.RWMutex
+	workspaces       []*workspace
+	loaded           bool
+	armed            bool
+	dormantConfirmed bool
+	forceNext        bool
+	lastListAt       time.Time
+	localArmGen      string
+	localArmScanAt   time.Time
+	indexRevision    int64
+	indexMtime       time.Time
+	indexScanAt      time.Time
+	freshRestored    map[string]bool
+	pendingRoots     map[string]struct{}
 
 	nodeMu     sync.RWMutex
 	nextGitSeq uint64
 	dirPaths   map[uint64]string
+	dirInos    map[string]uint64
 	nodesByIno map[uint64]*gitNode
 	inoByPath  map[string]uint64
 
@@ -354,8 +404,10 @@ func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 		budget:        cfg.Budget,
 		nextGitSeq:    1,
 		dirPaths:      map[uint64]string{inofs.RootIno: "/"},
+		dirInos:       map[string]uint64{"/": inofs.RootIno},
 		nodesByIno:    make(map[uint64]*gitNode),
 		inoByPath:     make(map[string]uint64),
+		pendingRoots:  make(map[string]struct{}),
 		gitLockOwners: make(map[uint64]map[uint64]struct{}),
 		inodeBufs:     make(map[uint64]*sharedGitBuf),
 		unlinkedBufs:  make(map[uint64]*sharedGitBuf),
@@ -425,11 +477,21 @@ func (g *FS) onInnerEvent(ev inofs.CacheEvent) {
 		g.mu.Lock()
 		g.loaded = false
 		g.forceNext = true
+		g.dormantConfirmed = false
 		g.mu.Unlock()
 		g.runBackground(func(ctx context.Context) {
 			refreshCtx, cancel := context.WithTimeout(ctx, defaultStartProbeTimeout)
 			defer cancel()
-			g.refreshWorkspaces(refreshCtx, true)
+			g.tryArmFromLocalSignals(true)
+			g.mu.RLock()
+			armed := g.armed
+			g.mu.RUnlock()
+			if !armed {
+				armed = g.maybeArmFromIndex(refreshCtx)
+			}
+			if armed {
+				g.refreshWorkspaces(refreshCtx, true)
+			}
 		})
 	}
 	if g.hub != nil {
@@ -452,25 +514,19 @@ func (g *FS) RoutesLocal(viewPath string) bool {
 }
 
 // RoutesLocalCtx reports view paths the git workspace plane declares local
-// (<wsRoot>/.git and <wsRoot>/.git/...), returning false immediately via an
-// atomic load when no workspaces exist.
+// (<wsRoot>/.git and <wsRoot>/.git/...), keeping dormant mounts at zero
+// ListGitWorkspaces refreshes while discovering newly registered local
+// workspaces immediately even while a pending marker remains present.
 func (g *FS) RoutesLocalCtx(ctx context.Context, viewPath string) bool {
 	if g == nil || !pathHasGitDirSegment(viewPath) {
 		return false
 	}
-	if !g.hasWorkspaces.Load() {
-		if g.localRoot != "" {
-			if root, ok := mountRootForGitDirPath(viewPath); ok && gitcache.WorkspacePending(ctx, g.localRoot, root) {
-				return true
-			}
-			if g.tryArmFromLocalSignals() {
-				if ctx == nil {
-					ctx = context.Background()
-				}
-				g.refreshWorkspaces(ctx, true)
-			}
-		}
-		if !g.hasWorkspaces.Load() {
+	if !g.hasWorkspaces.Load() && g.localRoot == "" {
+		g.mu.RLock()
+		dormant := !g.armed && g.dormantConfirmed
+		loaded := g.loaded
+		g.mu.RUnlock()
+		if dormant || loaded {
 			return false
 		}
 	}
@@ -481,15 +537,59 @@ func (g *FS) RoutesLocalCtx(ctx context.Context, viewPath string) bool {
 	if !ok {
 		return false
 	}
-	if g.localRoot != "" && gitcache.WorkspacePending(ctx, g.localRoot, root) {
+
+	pending := g.localRoot != "" && gitcache.WorkspacePending(ctx, g.localRoot, root)
+	knownRoot := g.isKnownWorkspaceRoot(root)
+	if pending && !knownRoot {
+		g.notePendingRoot(root)
+	} else if !pending {
+		g.clearPendingRoot(root)
+	}
+
+	if g.localRoot != "" {
+		// Bypass the DiscoveryWindow throttle when a pending workspace root is
+		// not yet registered (or another pending root is awaiting discovery) so
+		// `drive9 git clone --fast` registration markers are picked up
+		// immediately instead of waiting for DiscoveryWindow or RescanInterval.
+		bypassThrottle := (pending && !knownRoot) || g.hasActivePendingRoot(ctx)
+		g.tryArmFromLocalSignals(bypassThrottle)
+		g.ensureLoaded(ctx)
+	}
+
+	if pending {
+		cleaned := canonicalViewPath(viewPath)
+		if w, rel, found := g.workspaceFor(cleaned); found && w != nil && (rel == ".git" || strings.HasPrefix(rel, ".git/")) {
+			if g.localRoot != "" && !w.isRestoreLatched() {
+				_ = g.ensureWorkspaceState(ctx, w)
+			}
+		}
 		return true
 	}
+
+	g.mu.RLock()
+	armed := g.armed
+	dormantConfirmed := g.dormantConfirmed
+	loaded := g.loaded
+	g.mu.RUnlock()
+	if !armed && !dormantConfirmed {
+		if g.maybeArmFromIndex(ctx) {
+			armed = true
+			loaded = false
+		}
+	}
+	if !armed {
+		return false
+	}
+	if !loaded {
+		g.ensureLoaded(ctx)
+	}
+
 	cleaned := canonicalViewPath(viewPath)
-	w, rel, ok := g.workspaceFor(cleaned)
-	if !ok || w == nil {
+	w, rel, found := g.workspaceFor(cleaned)
+	if !found || w == nil {
 		g.reloadIfStale(ctx)
-		w, rel, ok = g.workspaceFor(cleaned)
-		if !ok || w == nil {
+		w, rel, found = g.workspaceFor(cleaned)
+		if !found || w == nil {
 			return false
 		}
 	}
@@ -504,8 +604,9 @@ func (g *FS) RoutesLocalCtx(ctx context.Context, viewPath string) bool {
 
 /* Lifecycle: Start and Drain */
 
-// Start initializes Inner, discovers any active git workspaces under
-// RemoteRoot, and launches the periodic workspace rescan loop.
+// Start initializes Inner, arms from local signals or the remote workspace
+// index if workspaces exist under RemoteRoot (staying dormant with zero
+// ListGitWorkspaces calls otherwise), and launches the periodic rescan loop.
 func (g *FS) Start(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -526,9 +627,17 @@ func (g *FS) Start(ctx context.Context) error {
 	g.started = true
 	g.backgroundMu.Unlock()
 
-	g.tryArmFromLocalSignals()
 	probeCtx, cancel := context.WithTimeout(ctx, defaultStartProbeTimeout)
-	g.refreshWorkspaces(probeCtx, false)
+	g.tryArmFromLocalSignals(true)
+	g.mu.RLock()
+	armed := g.armed
+	g.mu.RUnlock()
+	if !armed {
+		armed = g.maybeArmFromIndex(probeCtx)
+	}
+	if armed {
+		g.ensureLoaded(probeCtx)
+	}
 	cancel()
 
 	g.runBackground(func(rescanCtx context.Context) {
@@ -540,9 +649,15 @@ func (g *FS) Start(ctx context.Context) error {
 				return
 			case <-ticker.C:
 				tickCtx, tickCancel := context.WithTimeout(rescanCtx, defaultStartProbeTimeout)
-				localArmed := g.tryArmFromLocalSignals()
-				indexAdvanced := g.maybeRescanRemoteIndex(tickCtx)
-				if localArmed || indexAdvanced || g.hasWorkspaces.Load() {
+				localArmed := g.tryArmFromLocalSignals(false)
+				g.mu.RLock()
+				isArmed := g.armed
+				g.mu.RUnlock()
+				indexAdvanced := false
+				if isArmed {
+					indexAdvanced = g.maybeRescanRemoteIndex(tickCtx)
+				}
+				if isArmed && (localArmed || indexAdvanced || g.hasWorkspaces.Load()) {
 					g.refreshWorkspaces(tickCtx, localArmed || indexAdvanced)
 				}
 				tickCancel()
@@ -558,6 +673,11 @@ func (g *FS) Start(ctx context.Context) error {
 func (g *FS) Drain(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	// Discover any workspace registered locally right before Drain so its
+	// local .git state is included in checkpointAllGitWorkspaces.
+	if g.localRoot != "" && g.tryArmFromLocalSignals(true) {
+		g.ensureLoaded(ctx)
 	}
 	var errs []error
 	if err := g.flushOpenHandles(ctx); err != nil {
@@ -587,32 +707,57 @@ func (g *FS) Reload(ctx context.Context) {
 		ctx = context.Background()
 	}
 	g.mu.Lock()
+	g.armed = true
+	g.dormantConfirmed = false
 	g.loaded = false
 	g.forceNext = true
 	g.mu.Unlock()
 	g.refreshWorkspaces(ctx, true)
 }
 
+func (g *FS) ensureLoaded(ctx context.Context) {
+	g.mu.RLock()
+	loaded := g.loaded
+	armed := g.armed
+	g.mu.RUnlock()
+	if loaded || !armed {
+		return
+	}
+	g.ensureMu.Lock()
+	g.mu.RLock()
+	loaded = g.loaded
+	armed = g.armed
+	g.mu.RUnlock()
+	if loaded || !armed {
+		g.ensureMu.Unlock()
+		return
+	}
+	g.refreshWorkspacesLocked(ctx, false)
+}
+
 func (g *FS) reloadIfStale(ctx context.Context) {
 	g.mu.RLock()
+	armed := g.armed
 	stale := !g.loaded || time.Since(g.lastListAt) >= g.cfg.DiscoveryWindow
 	g.mu.RUnlock()
-	if !stale {
+	if !armed || !stale {
 		return
 	}
 	g.refreshWorkspaces(ctx, false)
 }
 
-func (g *FS) tryArmFromLocalSignals() bool {
+func (g *FS) tryArmFromLocalSignals(bypassThrottle bool) bool {
 	if g.localRoot == "" {
 		return false
 	}
 	now := time.Now()
-	g.mu.RLock()
-	lastScan := g.localArmScanAt
-	g.mu.RUnlock()
-	if !lastScan.IsZero() && now.Sub(lastScan) < g.cfg.DiscoveryWindow {
-		return false
+	if !bypassThrottle {
+		g.mu.RLock()
+		lastScan := g.localArmScanAt
+		g.mu.RUnlock()
+		if !lastScan.IsZero() && now.Sub(lastScan) < g.cfg.DiscoveryWindow {
+			return false
+		}
 	}
 	signal, gen := gitcache.LocalArmSignal(context.Background(), g.localRoot)
 	g.mu.Lock()
@@ -625,7 +770,9 @@ func (g *FS) tryArmFromLocalSignals() bool {
 	if gen != "" {
 		g.localArmGen = gen
 	}
-	if genAdvanced || !g.loaded {
+	if !g.armed || genAdvanced {
+		g.armed = true
+		g.dormantConfirmed = false
 		g.forceNext = true
 		g.loaded = false
 		return true
@@ -633,12 +780,67 @@ func (g *FS) tryArmFromLocalSignals() bool {
 	return false
 }
 
+// maybeArmFromIndex probes the remote workspace index once while dormant: an
+// entry rooted under RemoteRoot arms discovery; an absent (404) or
+// root-empty index confirms dormancy so ordinary traffic emits zero
+// ListGitWorkspaces calls until a local arm signal or reset arrives.
+func (g *FS) maybeArmFromIndex(ctx context.Context) bool {
+	g.mu.RLock()
+	confirmed := g.dormantConfirmed
+	armed := g.armed
+	g.mu.RUnlock()
+	if confirmed || armed {
+		return armed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	idx, rev, err := g.cl.ReadGitWorkspaceIndex(ctx)
+	if err != nil {
+		g.cfg.Logger.Debug("read git workspace index failed", zap.Error(err))
+		return false
+	}
+	relevant := false
+	if idx != nil {
+		for _, e := range idx.Workspaces {
+			if strings.TrimSpace(e.RootPath) == "" {
+				continue
+			}
+			if _, ok := g.localPathOf(e.RootPath); ok {
+				relevant = true
+				break
+			}
+		}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if rev > 0 {
+		g.indexRevision = rev
+		g.indexScanAt = time.Now()
+	}
+	if relevant {
+		g.armed = true
+		g.dormantConfirmed = false
+		g.forceNext = true
+		g.loaded = false
+		return true
+	}
+	if !g.armed {
+		g.dormantConfirmed = true
+	}
+	return g.armed
+}
+
 func (g *FS) maybeRescanRemoteIndex(ctx context.Context) bool {
 	g.mu.RLock()
+	armed := g.armed
 	lastScan := g.indexScanAt
 	prevRev := g.indexRevision
 	prevMT := g.indexMtime
 	g.mu.RUnlock()
+	if !armed {
+		return false
+	}
 	if !lastScan.IsZero() && time.Since(lastScan) < g.cfg.RescanInterval {
 		return false
 	}
@@ -649,7 +851,7 @@ func (g *FS) maybeRescanRemoteIndex(ctx context.Context) bool {
 	if err != nil || !exists {
 		return false
 	}
-	advanced := rev != prevRev || (!mtime.IsZero() && mtime.After(prevMT))
+	advanced := rev != prevRev || (!mtime.IsZero() && !prevMT.IsZero() && mtime.After(prevMT)) || (prevRev == 0 && prevMT.IsZero())
 	g.indexRevision = rev
 	g.indexMtime = mtime
 	if advanced {
@@ -659,8 +861,188 @@ func (g *FS) maybeRescanRemoteIndex(ctx context.Context) bool {
 	return advanced
 }
 
+func (g *FS) isKnownWorkspaceRoot(root string) bool {
+	root = canonicalViewPath(root)
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	for _, w := range g.workspaces {
+		if canonicalViewPath(w.rootPath()) == root {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *FS) notePendingRoot(root string) {
+	root = canonicalViewPath(root)
+	g.mu.Lock()
+	if g.pendingRoots == nil {
+		g.pendingRoots = make(map[string]struct{})
+	}
+	g.pendingRoots[root] = struct{}{}
+	g.hasPendingRoots.Store(true)
+	g.mu.Unlock()
+}
+
+func (g *FS) clearPendingRoot(root string) {
+	if !g.hasPendingRoots.Load() {
+		return
+	}
+	root = canonicalViewPath(root)
+	g.mu.Lock()
+	delete(g.pendingRoots, root)
+	if len(g.pendingRoots) == 0 {
+		g.hasPendingRoots.Store(false)
+	}
+	g.mu.Unlock()
+}
+
+func (g *FS) hasActivePendingRoot(ctx context.Context) bool {
+	if !g.hasPendingRoots.Load() {
+		return false
+	}
+	g.mu.RLock()
+	roots := make([]string, 0, len(g.pendingRoots))
+	for r := range g.pendingRoots {
+		roots = append(roots, r)
+	}
+	g.mu.RUnlock()
+	if len(roots) == 0 {
+		g.hasPendingRoots.Store(false)
+		return false
+	}
+	var stale []string
+	active := false
+	for _, r := range roots {
+		if g.isKnownWorkspaceRoot(r) || (g.localRoot != "" && !gitcache.WorkspacePending(ctx, g.localRoot, r)) {
+			stale = append(stale, r)
+			continue
+		}
+		active = true
+	}
+	if len(stale) > 0 {
+		g.mu.Lock()
+		for _, r := range stale {
+			delete(g.pendingRoots, r)
+		}
+		if len(g.pendingRoots) == 0 {
+			g.hasPendingRoots.Store(false)
+		}
+		g.mu.Unlock()
+	}
+	return active
+}
+
+// maybeDiscoverForMiss checks for newly registered local workspaces when a path
+// falls outside all known workspaces (or while hasWorkspaces is false).
+// Returns true if workspaces may have been updated.
+func (g *FS) maybeDiscoverForMiss(ctx context.Context, parentPath, childPath string, checkPendingOnDisk bool) bool {
+	if g.localRoot == "" {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	bypass := g.hasActivePendingRoot(ctx)
+	if !bypass && pathHasGitDirSegment(childPath) {
+		bypass = true
+	}
+	if !bypass && checkPendingOnDisk {
+		if parentPath != "" && !g.isKnownWorkspaceRoot(parentPath) && gitcache.WorkspacePending(ctx, g.localRoot, parentPath) {
+			g.notePendingRoot(parentPath)
+			bypass = true
+		} else if childPath != "" && childPath != "/" && !g.isKnownWorkspaceRoot(childPath) && gitcache.WorkspacePending(ctx, g.localRoot, childPath) {
+			g.notePendingRoot(childPath)
+			bypass = true
+		}
+	}
+	if g.tryArmFromLocalSignals(bypass) {
+		g.ensureLoaded(ctx)
+		return true
+	}
+	g.mu.RLock()
+	needWait := g.armed && !g.loaded
+	g.mu.RUnlock()
+	if needWait {
+		g.ensureLoaded(ctx)
+		return true
+	}
+	return false
+}
+
+const maxWorkspaceInvalidationChildEvents = 256
+
+func (g *FS) bindAndCollectWorkspaceInvalidations(w *workspace) []inofs.CacheEvent {
+	if w == nil {
+		return nil
+	}
+	root := canonicalViewPath(w.rootPath())
+	var events []inofs.CacheEvent
+
+	if root == "/" {
+		events = append(events, inofs.CacheEvent{
+			Kind:             inofs.EventDirChanged,
+			ParentIno:        inofs.RootIno,
+			Ino:              inofs.RootIno,
+			KernelInvalidate: true,
+		})
+		for _, name := range w.topLevelChildNames(maxWorkspaceInvalidationChildEvents) {
+			events = append(events, inofs.CacheEvent{
+				Kind:             inofs.EventEntryChanged,
+				ParentIno:        inofs.RootIno,
+				Name:             name,
+				KernelInvalidate: true,
+			})
+		}
+		return events
+	}
+
+	dirIno, hasDirIno := g.dirInoForPath(root)
+	if hasDirIno && dirIno != 0 && dirIno != inofs.RootIno {
+		g.internWorkspaceNode(w.id, "", root, true, dirIno, false)
+		events = append(events, inofs.CacheEvent{
+			Kind:             inofs.EventDirChanged,
+			ParentIno:        dirIno,
+			Ino:              dirIno,
+			KernelInvalidate: true,
+		})
+		for _, name := range w.topLevelChildNames(maxWorkspaceInvalidationChildEvents) {
+			events = append(events, inofs.CacheEvent{
+				Kind:             inofs.EventEntryChanged,
+				ParentIno:        dirIno,
+				Name:             name,
+				KernelInvalidate: true,
+			})
+		}
+	}
+
+	parentPath := parentViewPath(root)
+	if parentIno, hasParent := g.dirInoForPath(parentPath); hasParent && parentIno != 0 {
+		events = append(events, inofs.CacheEvent{
+			Kind:             inofs.EventEntryChanged,
+			ParentIno:        parentIno,
+			Name:             path.Base(root),
+			Ino:              dirIno,
+			KernelInvalidate: true,
+		})
+		if !hasDirIno {
+			events = append(events, inofs.CacheEvent{
+				Kind:             inofs.EventDirChanged,
+				ParentIno:        parentIno,
+				Ino:              parentIno,
+				KernelInvalidate: true,
+			})
+		}
+	}
+	return events
+}
+
 func (g *FS) refreshWorkspaces(ctx context.Context, forced bool) {
 	g.ensureMu.Lock()
+	g.refreshWorkspacesLocked(ctx, forced)
+}
+
+func (g *FS) refreshWorkspacesLocked(ctx context.Context, forced bool) {
 	g.mu.Lock()
 	if g.forceNext {
 		forced = true
@@ -684,6 +1066,8 @@ func (g *FS) refreshWorkspaces(ctx context.Context, forced bool) {
 		prev[w.id] = w
 	}
 	var ws []*workspace
+	var newlyAdded []*workspace
+	var changed []*workspace
 	for _, gw := range list {
 		if gw.WorkspaceID == "" || strings.TrimSpace(gw.RootPath) == "" {
 			continue
@@ -697,10 +1081,15 @@ func (g *FS) refreshWorkspaces(ctx context.Context, forced bool) {
 		}
 		var w *workspace
 		if existing, exists := prev[gw.WorkspaceID]; exists {
+			prevHead := existing.head()
+			prevRoot := existing.rootPath()
 			w = existing
 			w.setMeta(root, gw.HeadCommit, gw.RepoURL, gw.Mode == "fast-blobless", gw.CreatedAt)
 			w.setLinkedMeta(gw.WorkspaceKind, gw.CommonWorkspaceID, gw.GitDirRel, gw.WorktreeName)
 			delete(prev, gw.WorkspaceID)
+			if prevHead != gw.HeadCommit || prevRoot != root {
+				changed = append(changed, w)
+			}
 		} else {
 			w = &workspace{
 				id:            gw.WorkspaceID,
@@ -714,12 +1103,19 @@ func (g *FS) refreshWorkspaces(ctx context.Context, forced bool) {
 				gitDirRel:     gw.GitDirRel,
 				worktreeName:  gw.WorktreeName,
 			}
+			newlyAdded = append(newlyAdded, w)
 		}
 		ws = append(ws, w)
+		if g.pendingRoots != nil {
+			delete(g.pendingRoots, canonicalViewPath(root))
+		}
 	}
 	g.workspaces = ws
 	g.loaded = true
 	g.lastListAt = time.Now()
+	if len(g.pendingRoots) == 0 {
+		g.hasPendingRoots.Store(false)
+	}
 	g.mu.Unlock()
 
 	for _, w := range ws {
@@ -727,8 +1123,30 @@ func (g *FS) refreshWorkspaces(ctx context.Context, forced bool) {
 		g.refreshTree(ctx, w, forced)
 	}
 
+	var invalidations []inofs.CacheEvent
+	for _, w := range newlyAdded {
+		invalidations = append(invalidations, g.bindAndCollectWorkspaceInvalidations(w)...)
+	}
+	for _, w := range changed {
+		invalidations = append(invalidations, g.bindAndCollectWorkspaceInvalidations(w)...)
+	}
+	for _, dw := range prev {
+		if dirIno, ok := g.dirInoForPath(dw.rootPath()); ok && dirIno != 0 {
+			invalidations = append(invalidations, inofs.CacheEvent{
+				Kind:             inofs.EventDirChanged,
+				ParentIno:        dirIno,
+				Ino:              dirIno,
+				KernelInvalidate: true,
+			})
+		}
+	}
+
 	g.hasWorkspaces.Store(len(ws) > 0)
 	g.ensureMu.Unlock()
+
+	for _, ev := range invalidations {
+		g.emitEvent(ev)
+	}
 
 	if g.cfg.OnWorkspaceRefresh != nil {
 		g.cfg.OnWorkspaceRefresh(forced)
@@ -927,14 +1345,89 @@ func (g *FS) dirPathOf(dirIno uint64) (string, bool) {
 	return p, ok
 }
 
+func (g *FS) dirInoForPath(viewPath string) (uint64, bool) {
+	viewPath = canonicalViewPath(viewPath)
+	if viewPath == "/" {
+		return inofs.RootIno, true
+	}
+	g.nodeMu.RLock()
+	ino, ok := g.dirInos[viewPath]
+	g.nodeMu.RUnlock()
+	return ino, ok
+}
+
 func (g *FS) recordDirPath(dirIno uint64, viewPath string) {
 	if dirIno == 0 || viewPath == "" {
 		return
 	}
 	viewPath = canonicalViewPath(viewPath)
 	g.nodeMu.Lock()
+	if prevPath, ok := g.dirPaths[dirIno]; ok && prevPath != viewPath {
+		if cur, exists := g.dirInos[prevPath]; exists && cur == dirIno {
+			delete(g.dirInos, prevPath)
+		}
+	}
 	g.dirPaths[dirIno] = viewPath
+	if g.dirInos == nil {
+		g.dirInos = map[string]uint64{"/": inofs.RootIno}
+	}
+	g.dirInos[viewPath] = dirIno
 	g.nodeMu.Unlock()
+}
+
+func (g *FS) removeDirPath(viewPath string) {
+	viewPath = canonicalViewPath(viewPath)
+	if viewPath == "/" {
+		return
+	}
+	g.nodeMu.Lock()
+	if ino, ok := g.dirInos[viewPath]; ok {
+		delete(g.dirInos, viewPath)
+		if cur, exists := g.dirPaths[ino]; exists && cur == viewPath {
+			delete(g.dirPaths, ino)
+		}
+	}
+	g.nodeMu.Unlock()
+}
+
+func (g *FS) renameDirPath(oldPath, newPath string) {
+	oldPath = canonicalViewPath(oldPath)
+	newPath = canonicalViewPath(newPath)
+	if oldPath == "/" || newPath == "/" || oldPath == newPath {
+		return
+	}
+	g.nodeMu.Lock()
+	defer g.nodeMu.Unlock()
+	if dstIno, ok := g.dirInos[newPath]; ok {
+		delete(g.dirInos, newPath)
+		if cur, exists := g.dirPaths[dstIno]; exists && cur == newPath {
+			delete(g.dirPaths, dstIno)
+		}
+	}
+	oldPrefix := oldPath + "/"
+	type dirMove struct {
+		ino  uint64
+		oldP string
+		newP string
+	}
+	var moves []dirMove
+	if srcIno, ok := g.dirInos[oldPath]; ok {
+		moves = append(moves, dirMove{ino: srcIno, oldP: oldPath, newP: newPath})
+	}
+	for p, ino := range g.dirInos {
+		if strings.HasPrefix(p, oldPrefix) {
+			moves = append(moves, dirMove{ino: ino, oldP: p, newP: newPath + p[len(oldPath):]})
+		}
+	}
+	for _, m := range moves {
+		if cur, ok := g.dirInos[m.oldP]; ok && cur == m.ino {
+			delete(g.dirInos, m.oldP)
+		}
+	}
+	for _, m := range moves {
+		g.dirPaths[m.ino] = m.newP
+		g.dirInos[m.newP] = m.ino
+	}
 }
 
 func (g *FS) nodeForIno(ino uint64) (*gitNode, bool) {
@@ -984,6 +1477,10 @@ func (g *FS) internWorkspaceNode(wsID, rel, viewPath string, isDir bool, innerIn
 		}
 		if isDir {
 			g.dirPaths[existingIno] = viewPath
+			if g.dirInos == nil {
+				g.dirInos = map[string]uint64{"/": inofs.RootIno}
+			}
+			g.dirInos[viewPath] = existingIno
 		}
 		return existingIno
 	}
@@ -1010,6 +1507,10 @@ func (g *FS) internWorkspaceNode(wsID, rel, viewPath string, isDir bool, innerIn
 	g.inoByPath[viewPath] = ino
 	if isDir {
 		g.dirPaths[ino] = viewPath
+		if g.dirInos == nil {
+			g.dirInos = map[string]uint64{"/": inofs.RootIno}
+		}
+		g.dirInos[viewPath] = ino
 	}
 	return ino
 }
@@ -1024,6 +1525,9 @@ func (g *FS) unlinkPathMapping(viewPath string) uint64 {
 	}
 	delete(g.inoByPath, viewPath)
 	delete(g.dirPaths, ino)
+	if cur, exists := g.dirInos[viewPath]; exists && cur == ino {
+		delete(g.dirInos, viewPath)
+	}
 	if n, nok := g.nodesByIno[ino]; nok {
 		n.unlinked = true
 	}
@@ -1040,6 +1544,9 @@ func (g *FS) renamePathMapping(oldViewPath, newViewPath, wsID, newRel string, is
 		replacedIno = dstIno
 		delete(g.inoByPath, newViewPath)
 		delete(g.dirPaths, dstIno)
+		if cur, exists := g.dirInos[newViewPath]; exists && cur == dstIno {
+			delete(g.dirInos, newViewPath)
+		}
 		if dn, nok := g.nodesByIno[dstIno]; nok {
 			dn.unlinked = true
 		}
@@ -1056,7 +1563,14 @@ func (g *FS) renamePathMapping(oldViewPath, newViewPath, wsID, newRel string, is
 			sn.unlinked = false
 		}
 		if isDir {
+			if cur, exists := g.dirInos[oldViewPath]; exists && cur == srcIno {
+				delete(g.dirInos, oldViewPath)
+			}
 			g.dirPaths[srcIno] = newViewPath
+			if g.dirInos == nil {
+				g.dirInos = map[string]uint64{"/": inofs.RootIno}
+			}
+			g.dirInos[newViewPath] = srcIno
 		}
 	}
 	return movedIno, replacedIno

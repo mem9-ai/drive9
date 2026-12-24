@@ -1548,6 +1548,7 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 	w.mu.Unlock()
 	if tooMany {
 		if err := w.flushTempBatch(ctx, w.cfg.MaxBatchCreates, false); err != nil {
+			w.cfg.Perf.RecordCommitEnqueueError()
 			return inofs.Attr{}, nil, err
 		}
 	}
@@ -1594,19 +1595,11 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 	tempIno := inofs.TempInoBase + w.nextTempSeq
 	if tempIno >= inofs.TempInoEnd {
 		w.mu.Unlock()
+		w.cfg.Perf.RecordCommitEnqueueError()
 		return inofs.Attr{}, nil, inofs.ErrNoSpace
 	}
 	w.nextTempSeq++
-	tn := &tempNode{
-		tempIno:   tempIno,
-		parentIno: resParent,
-		name:      name,
-		mode:      mode & 0o7777,
-		exclusive: int(flags)&os.O_EXCL != 0,
-		atime:     now,
-		mtime:     now,
-		ctime:     now,
-	}
+	tn := newTempNode(tempIno, resParent, name, mode, int(flags)&os.O_EXCL != 0, now)
 	w.tempNodes[tempIno] = tn
 	w.tempOrder = append(w.tempOrder, tempIno)
 	w.pendingDentries[dk] = tempIno
@@ -2189,7 +2182,7 @@ func (w *FS) Flush(ctx context.Context, ino uint64) error {
 		// Persist closed dirty file to local WAL so kill -9 / power loss before
 		// background upload completes never drops closed user data.
 		if w.stage != nil {
-			if err := w.persistStageForInode(ino, !w.cfg.LazyStaging); err != nil {
+			if err := w.persistStageForInodeCtx(ctx, ino, !w.cfg.LazyStaging); err != nil {
 				return err
 			}
 		}
@@ -2206,7 +2199,7 @@ func (w *FS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
 	}
 
 	if w.cfg.Policy == PolicyWriteBack && w.cfg.SyncMode == SyncInteractive {
-		if err := w.persistStageForInode(ino, true); err != nil {
+		if err := w.persistStageForInodeCtx(ctx, ino, true); err != nil {
 			return err
 		}
 		w.mu.Lock()
@@ -2434,7 +2427,13 @@ func (w *FS) ensurePendingMaterializedStagesRewritten() error {
 	return nil
 }
 
+const inFlightCreateStageWait = 250 * time.Millisecond
+
 func (w *FS) persistStageForInode(ino uint64, syncNow bool) error {
+	return w.persistStageForInodeCtx(context.Background(), ino, syncNow)
+}
+
+func (w *FS) persistStageForInodeCtx(ctx context.Context, ino uint64, syncNow bool) error {
 	if w.stage == nil {
 		return nil
 	}
@@ -2443,10 +2442,34 @@ func (w *FS) persistStageForInode(ino uint64, syncNow bool) error {
 		return nil
 	}
 
+	waitedInFlightCreate := false
+	waitCreate := func(ch <-chan struct{}) error {
+		timer := time.NewTimer(inFlightCreateStageWait)
+		defer timer.Stop()
+		select {
+		case <-ch:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			waitedInFlightCreate = true
+			return nil
+		}
+	}
+
 	for {
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
 		_, isTemp := w.tempNodes[resolved]
+		if isTemp && !waitedInFlightCreate {
+			if doneCh := w.inFlightCreates[resolved]; doneCh != nil {
+				w.mu.Unlock()
+				if err := waitCreate(doneCh); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		buf := w.inodes[resolved]
 		if !isTemp && (buf == nil || !buf.hasPendingFlush()) {
 			w.mu.Unlock()
@@ -2457,7 +2480,13 @@ func (w *FS) persistStageForInode(ino uint64, syncNow bool) error {
 		}
 		w.mu.Unlock()
 
-		done, err := w.persistStageLockedBuf(resolver, ino, buf, syncNow)
+		done, waitCh, err := w.persistStageLockedBuf(resolver, ino, buf, syncNow, !waitedInFlightCreate)
+		if waitCh != nil {
+			if err := waitCreate(waitCh); err != nil {
+				return err
+			}
+			continue
+		}
 		if err != nil || done {
 			return err
 		}
@@ -2469,7 +2498,8 @@ func (w *FS) persistStageLockedBuf(
 	ino uint64,
 	buf *inodeBuf,
 	syncNow bool,
-) (bool, error) {
+	waitInFlightCreate bool,
+) (bool, <-chan struct{}, error) {
 	buf.stageMu.Lock()
 	defer buf.stageMu.Unlock()
 
@@ -2477,30 +2507,36 @@ func (w *FS) persistStageLockedBuf(
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
 		tn, isTemp := w.tempNodes[resolved]
+		if isTemp && waitInFlightCreate {
+			if doneCh := w.inFlightCreates[resolved]; doneCh != nil {
+				w.mu.Unlock()
+				return false, doneCh, nil
+			}
+		}
 		curBuf := w.inodes[resolved]
 		if curBuf != buf {
 			if !isTemp && (curBuf == nil || !curBuf.hasPendingFlush()) {
 				w.mu.Unlock()
-				return true, nil
+				return true, nil, nil
 			}
 			w.mu.Unlock()
-			return false, nil
+			return false, nil, nil
 		}
 		if !isTemp && !buf.hasPendingFlush() {
 			w.mu.Unlock()
-			return true, nil
+			return true, nil, nil
 		}
 		if buf.stagedOnDisk && buf.stageFile != "" && buf.stagedDirtyGen == buf.dirtyGen && buf.stagedIsTemp == isTemp {
 			if !syncNow || buf.stagedSynced {
 				w.mu.Unlock()
-				return true, nil
+				return true, nil, nil
 			}
 			existingFile := buf.stageFile
 			w.mu.Unlock()
 
 			existed, err := w.stage.SyncFile(existingFile)
 			if err != nil {
-				return true, err
+				return true, nil, err
 			}
 			if existed {
 				w.mu.Lock()
@@ -2508,7 +2544,7 @@ func (w *FS) persistStageLockedBuf(
 					buf.stagedSynced = true
 				}
 				w.mu.Unlock()
-				return true, nil
+				return true, nil, nil
 			}
 			// Staged file was removed before sync; re-check under w.mu and
 			// persist a fresh durable WAL if dirty data still remains.
@@ -2523,7 +2559,7 @@ func (w *FS) persistStageLockedBuf(
 		meta, err := buildStageRecordMeta(resolver, resolved, tn, isTemp, buf)
 		if err != nil {
 			w.mu.Unlock()
-			return true, err
+			return true, nil, err
 		}
 		var priorRefs []spanRef
 		if meta.hasPrior() {
@@ -2538,7 +2574,7 @@ func (w *FS) persistStageLockedBuf(
 		releaseSpanRefs(priorRefs)
 		releaseSpanRefs(refs)
 		if err != nil {
-			return true, err
+			return true, nil, err
 		}
 
 		var prevFile string
@@ -2573,12 +2609,12 @@ func (w *FS) persistStageLockedBuf(
 			if retryAsNode {
 				continue
 			}
-			return true, nil
+			return true, nil, nil
 		}
 		if prevFile != "" && prevFile != newFile {
 			w.stage.RemoveFile(prevFile)
 		}
-		return true, nil
+		return true, nil, nil
 	}
 }
 
@@ -2612,6 +2648,10 @@ func buildStageRecordMeta(
 		m.LogicalSize = buf.effectiveDirtySize()
 		if tn.exclusive {
 			m.Flags |= stageFlagExclusive
+		}
+		if !tn.mtime.IsZero() && tn.mtime.UnixMilli() > 0 {
+			m.Mtime = tn.mtime
+			m.Flags |= stageFlagHasCreateMtime
 		}
 	} else {
 		nodeID, ok := resolver.ResolveNodeID(resolved)
@@ -2678,6 +2718,13 @@ func buildStageRecordMeta(
 		if dm.mtime != nil {
 			m.Flags |= stageFlagHasMtime
 			m.Mtime = *dm.mtime
+			if isTemp {
+				if !m.Mtime.IsZero() && m.Mtime.UnixMilli() > 0 {
+					m.Flags |= stageFlagHasCreateMtime
+				} else {
+					m.Flags &^= stageFlagHasCreateMtime
+				}
+			}
 		}
 		if dm.ctime != nil {
 			m.Flags |= stageFlagHasCtime

@@ -206,9 +206,10 @@ func (w *FS) nextStreamBackoffDelay(now time.Time) (time.Duration, bool) {
 	return minRem, found
 }
 
-func (w *FS) recordStreamFailure(buf *inodeBuf, countOp bool) {
+func (w *FS) recordStreamFailure(buf *inodeBuf, countOp bool, err error) {
 	if countOp {
 		w.failedOps.Add(1)
+		w.recordCommitErr(err)
 	}
 	w.mu.Lock()
 	buf.streamFailCount++
@@ -239,7 +240,7 @@ func (w *FS) streamFlushInode(ctx context.Context, ino uint64, buf *inodeBuf) bo
 	if IsTempIno(ino) {
 		if err := w.materializeTempInoNoInline(ctx, ino, 0); err != nil {
 			// commitTempBatch already accounted failedOps on create failure.
-			w.recordStreamFailure(buf, false)
+			w.recordStreamFailure(buf, false, err)
 			return false
 		}
 	}
@@ -313,7 +314,7 @@ func (w *FS) streamFlushBatch(
 					return false
 				}
 			}
-			w.recordStreamFailure(buf, true)
+			w.recordStreamFailure(buf, true, err)
 			return false
 		}
 
@@ -373,6 +374,7 @@ func (w *FS) streamFlushBatch(
 
 	var committedAttr inofs.Attr
 	w.inFlightOps.Add(1)
+	w.cfg.Perf.RecordCommitEnqueue()
 	err := streamSpanRefBatches(refs, streamBatchLimit, func(segs []inofs.WriteSegment, _ bool) error {
 		wAttr, werr := inofs.ForwardWriteSegments(ctx, w.Inner, realIno, segs, nil)
 		if werr == nil && wAttr.Revision > 0 {
@@ -391,6 +393,7 @@ func (w *FS) streamFlushBatch(
 			}
 		}
 		w.failedOps.Add(1)
+		w.recordCommitErr(err)
 		w.mu.Lock()
 		buf.intervals.restoreUnder(&buf.inFlight)
 		buf.intervalGen++
@@ -455,5 +458,6 @@ func (w *FS) streamFlushBatch(
 	w.streamingFlushes.Add(1)
 	w.streamingBytes.Add(moved)
 	w.completedOps.Add(1)
+	w.cfg.Perf.RecordCommitSuccess()
 	return keepStreaming
 }

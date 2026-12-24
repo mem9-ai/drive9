@@ -153,6 +153,20 @@ type tempNode struct {
 	ctime     time.Time
 }
 
+func newTempNode(tempIno, parentIno uint64, name string, mode uint32, exclusive bool, now time.Time) *tempNode {
+	ts := now.Truncate(time.Millisecond)
+	return &tempNode{
+		tempIno:   tempIno,
+		parentIno: parentIno,
+		name:      name,
+		mode:      mode & 0o7777,
+		exclusive: exclusive,
+		atime:     ts,
+		mtime:     ts,
+		ctime:     ts,
+	}
+}
+
 func (t *tempNode) attr(size int64, meta *dirtyMeta) inofs.Attr {
 	a := inofs.Attr{
 		Ino:      t.tempIno,

@@ -20,8 +20,33 @@ import (
 
 func (g *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
-		return g.BaseFS.Lookup(ctx, parent, name)
+		if g.localRoot != "" && name != "." && name != ".." {
+			if parentPath, ok := g.dirPathOf(parent); ok {
+				if g.maybeDiscoverForMiss(ctx, parentPath, joinViewPath(parentPath, name), false) && g.hasWorkspaces.Load() {
+					goto workspaceAware
+				}
+			}
+		}
+		attr, err := g.BaseFS.Lookup(ctx, parent, name)
+		if err == nil {
+			if attr.Kind == inofs.KindDir && name != "." && name != ".." {
+				if parentPath, ok := g.dirPathOf(parent); ok {
+					g.recordDirPath(attr.Ino, joinViewPath(parentPath, name))
+				}
+			}
+			return attr, nil
+		}
+		if g.localRoot != "" && errors.Is(err, inofs.ErrNotFound) && name != "." && name != ".." {
+			if parentPath, ok := g.dirPathOf(parent); ok {
+				if g.maybeDiscoverForMiss(ctx, parentPath, joinViewPath(parentPath, name), true) && g.hasWorkspaces.Load() {
+					goto workspaceAware
+				}
+			}
+		}
+		return attr, err
 	}
+
+workspaceAware:
 	switch name {
 	case ".":
 		return g.GetAttr(ctx, parent)
@@ -42,6 +67,9 @@ func (g *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 
 	childPath := joinViewPath(parentPath, name)
 	w, rel, inWS := g.workspaceFor(childPath)
+	if !inWS && g.maybeDiscoverForMiss(ctx, parentPath, childPath, false) {
+		w, rel, inWS = g.workspaceFor(childPath)
+	}
 	if !inWS {
 		if g.isWorkspaceAncestor(childPath) {
 			return g.lookupWorkspaceRootOrAncestor(ctx, parent, name, childPath, nil)
@@ -50,12 +78,25 @@ func (g *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 			return inofs.Attr{}, inofs.ErrNotFound
 		}
 		attr, err := g.BaseFS.Lookup(ctx, parent, name)
-		if err == nil && attr.Kind == inofs.KindDir {
-			g.recordDirPath(attr.Ino, childPath)
+		if err == nil {
+			if attr.Kind == inofs.KindDir {
+				g.recordDirPath(attr.Ino, childPath)
+			}
+			return attr, nil
+		}
+		if errors.Is(err, inofs.ErrNotFound) && g.maybeDiscoverForMiss(ctx, parentPath, childPath, true) {
+			w, rel, inWS = g.workspaceFor(childPath)
+			if inWS {
+				goto inWorkspace
+			}
+			if g.isWorkspaceAncestor(childPath) {
+				return g.lookupWorkspaceRootOrAncestor(ctx, parent, name, childPath, nil)
+			}
 		}
 		return attr, err
 	}
 
+inWorkspace:
 	// Workspace root itself (e.g., /repo looked up from /).
 	if rel == "" {
 		return g.lookupWorkspaceRootOrAncestor(ctx, parent, name, childPath, w)
@@ -346,8 +387,27 @@ func (g *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 
 func (g *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
-		return g.BaseFS.ReadDir(ctx, ino)
+		if g.localRoot != "" {
+			if dirPath, ok := g.dirPathOf(ino); ok {
+				if g.maybeDiscoverForMiss(ctx, dirPath, dirPath, true) && g.hasWorkspaces.Load() {
+					goto workspaceAware
+				}
+			}
+		}
+		entries, err := g.BaseFS.ReadDir(ctx, ino)
+		if err == nil && len(entries) > 0 {
+			if dirPath, ok := g.dirPathOf(ino); ok {
+				for _, e := range entries {
+					if e.Kind == inofs.KindDir && e.Name != "." && e.Name != ".." {
+						g.recordDirPath(e.Ino, joinViewPath(dirPath, e.Name))
+					}
+				}
+			}
+		}
+		return entries, err
 	}
+
+workspaceAware:
 	dirPath, hasDirPath := g.dirPathOf(ino)
 	if !hasDirPath {
 		if IsGitIno(ino) {
@@ -357,6 +417,9 @@ func (g *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 	}
 
 	w, rel, inWS := g.workspaceFor(dirPath)
+	if !inWS && g.maybeDiscoverForMiss(ctx, dirPath, dirPath, true) {
+		w, rel, inWS = g.workspaceFor(dirPath)
+	}
 	if inWS {
 		return g.readDirWorkspace(ctx, ino, dirPath, w, rel)
 	}
@@ -617,8 +680,17 @@ func (g *FS) ReadLink(ctx context.Context, ino uint64) (string, error) {
 
 func (g *FS) Create(ctx context.Context, parent uint64, name string, mode, flags uint32) (inofs.Attr, inofs.File, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
+		if g.localRoot != "" && name != "." && name != ".." {
+			if parentPath, ok := g.dirPathOf(parent); ok {
+				if g.maybeDiscoverForMiss(ctx, parentPath, joinViewPath(parentPath, name), true) && g.hasWorkspaces.Load() {
+					goto workspaceAware
+				}
+			}
+		}
 		return g.BaseFS.Create(ctx, parent, name, mode, flags)
 	}
+
+workspaceAware:
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, nil, err
 	}
@@ -631,6 +703,9 @@ func (g *FS) Create(ctx context.Context, parent uint64, name string, mode, flags
 	}
 	childPath := joinViewPath(parentPath, name)
 	w, rel, inWS := g.workspaceFor(childPath)
+	if !inWS && g.maybeDiscoverForMiss(ctx, parentPath, childPath, true) {
+		w, rel, inWS = g.workspaceFor(childPath)
+	}
 	if !inWS {
 		if IsGitIno(parent) {
 			return inofs.Attr{}, nil, inofs.ErrReadOnly
@@ -707,8 +782,23 @@ func (g *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 
 func (g *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
-		return g.BaseFS.Mkdir(ctx, parent, name, mode)
+		if g.localRoot != "" && name != "." && name != ".." {
+			if parentPath, ok := g.dirPathOf(parent); ok {
+				if g.maybeDiscoverForMiss(ctx, parentPath, joinViewPath(parentPath, name), true) && g.hasWorkspaces.Load() {
+					goto workspaceAware
+				}
+			}
+		}
+		attr, err := g.BaseFS.Mkdir(ctx, parent, name, mode)
+		if err == nil && name != "." && name != ".." {
+			if parentPath, ok := g.dirPathOf(parent); ok {
+				g.recordDirPath(attr.Ino, joinViewPath(parentPath, name))
+			}
+		}
+		return attr, err
 	}
+
+workspaceAware:
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, err
 	}
@@ -721,6 +811,9 @@ func (g *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 	}
 	childPath := joinViewPath(parentPath, name)
 	w, rel, inWS := g.workspaceFor(childPath)
+	if !inWS && g.maybeDiscoverForMiss(ctx, parentPath, childPath, true) {
+		w, rel, inWS = g.workspaceFor(childPath)
+	}
 	if !inWS {
 		if IsGitIno(parent) {
 			return inofs.Attr{}, inofs.ErrReadOnly
@@ -762,8 +855,17 @@ func (g *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 
 func (g *FS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
+		if g.localRoot != "" && name != "." && name != ".." {
+			if parentPath, ok := g.dirPathOf(parent); ok {
+				if g.maybeDiscoverForMiss(ctx, parentPath, joinViewPath(parentPath, name), true) && g.hasWorkspaces.Load() {
+					goto workspaceAware
+				}
+			}
+		}
 		return g.BaseFS.Symlink(ctx, parent, name, target)
 	}
+
+workspaceAware:
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, err
 	}
@@ -782,6 +884,9 @@ func (g *FS) Symlink(ctx context.Context, parent uint64, name, target string) (i
 	}
 	childPath := joinViewPath(parentPath, name)
 	w, rel, inWS := g.workspaceFor(childPath)
+	if !inWS && g.maybeDiscoverForMiss(ctx, parentPath, childPath, true) {
+		w, rel, inWS = g.workspaceFor(childPath)
+	}
 	if !inWS {
 		if IsGitIno(parent) {
 			return inofs.Attr{}, inofs.ErrReadOnly
@@ -839,8 +944,17 @@ func (g *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (i
 
 func (g *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
+		if g.localRoot != "" && name != "." && name != ".." {
+			if parentPath, ok := g.dirPathOf(parent); ok {
+				if g.maybeDiscoverForMiss(ctx, parentPath, joinViewPath(parentPath, name), true) && g.hasWorkspaces.Load() {
+					goto workspaceAware
+				}
+			}
+		}
 		return g.BaseFS.Unlink(ctx, parent, name)
 	}
+
+workspaceAware:
 	if err := inofs.ValidateName(name); err != nil {
 		return err
 	}
@@ -853,6 +967,9 @@ func (g *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 	}
 	childPath := joinViewPath(parentPath, name)
 	w, rel, inWS := g.workspaceFor(childPath)
+	if !inWS && g.maybeDiscoverForMiss(ctx, parentPath, childPath, true) {
+		w, rel, inWS = g.workspaceFor(childPath)
+	}
 	if !inWS {
 		if IsGitIno(parent) {
 			return inofs.ErrNotFound
@@ -897,8 +1014,23 @@ func (g *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 
 func (g *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
-		return g.BaseFS.Rmdir(ctx, parent, name)
+		if g.localRoot != "" && name != "." && name != ".." {
+			if parentPath, ok := g.dirPathOf(parent); ok {
+				if g.maybeDiscoverForMiss(ctx, parentPath, joinViewPath(parentPath, name), true) && g.hasWorkspaces.Load() {
+					goto workspaceAware
+				}
+			}
+		}
+		err := g.BaseFS.Rmdir(ctx, parent, name)
+		if err == nil && name != "." && name != ".." {
+			if parentPath, ok := g.dirPathOf(parent); ok {
+				g.removeDirPath(joinViewPath(parentPath, name))
+			}
+		}
+		return err
 	}
+
+workspaceAware:
 	if err := inofs.ValidateName(name); err != nil {
 		return err
 	}
@@ -911,6 +1043,9 @@ func (g *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	}
 	childPath := joinViewPath(parentPath, name)
 	w, rel, inWS := g.workspaceFor(childPath)
+	if !inWS && g.maybeDiscoverForMiss(ctx, parentPath, childPath, true) {
+		w, rel, inWS = g.workspaceFor(childPath)
+	}
 	if !inWS {
 		if g.isWorkspaceAncestor(childPath) {
 			return inofs.ErrNotEmpty
@@ -918,7 +1053,11 @@ func (g *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 		if IsGitIno(parent) {
 			return inofs.ErrNotFound
 		}
-		return g.BaseFS.Rmdir(ctx, parent, name)
+		err := g.BaseFS.Rmdir(ctx, parent, name)
+		if err == nil {
+			g.removeDirPath(childPath)
+		}
+		return err
 	}
 	if rel == "" {
 		return inofs.ErrBusy
@@ -956,8 +1095,28 @@ func (g *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 
 func (g *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
 	if !g.hasWorkspaces.Load() && !IsGitIno(oldParent) && !IsGitIno(newParent) {
-		return g.BaseFS.Rename(ctx, oldParent, oldName, newParent, newName, flags)
+		oldParentPath, hasOld := g.dirPathOf(oldParent)
+		newParentPath, hasNew := g.dirPathOf(newParent)
+		if g.localRoot != "" {
+			if hasOld && oldName != "." && oldName != ".." {
+				if g.maybeDiscoverForMiss(ctx, oldParentPath, joinViewPath(oldParentPath, oldName), true) && g.hasWorkspaces.Load() {
+					goto workspaceAware
+				}
+			}
+			if hasNew && newName != "." && newName != ".." {
+				if g.maybeDiscoverForMiss(ctx, newParentPath, joinViewPath(newParentPath, newName), true) && g.hasWorkspaces.Load() {
+					goto workspaceAware
+				}
+			}
+		}
+		err := g.BaseFS.Rename(ctx, oldParent, oldName, newParent, newName, flags)
+		if err == nil && hasOld && hasNew && oldName != "." && oldName != ".." && newName != "." && newName != ".." {
+			g.renameDirPath(joinViewPath(oldParentPath, oldName), joinViewPath(newParentPath, newName))
+		}
+		return err
 	}
+
+workspaceAware:
 	if err := inofs.ValidateName(oldName); err != nil {
 		return err
 	}
@@ -981,16 +1140,21 @@ func (g *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	newPath := joinViewPath(newParentPath, newName)
 	wOld, relOld, oldInWS := g.workspaceFor(oldPath)
 	wNew, relNew, newInWS := g.workspaceFor(newPath)
+	if !oldInWS && !newInWS {
+		if (hasOldParent && g.maybeDiscoverForMiss(ctx, oldParentPath, oldPath, true)) ||
+			(hasNewParent && g.maybeDiscoverForMiss(ctx, newParentPath, newPath, true)) {
+			wOld, relOld, oldInWS = g.workspaceFor(oldPath)
+			wNew, relNew, newInWS = g.workspaceFor(newPath)
+		}
+	}
 
 	if !oldInWS && !newInWS {
 		if IsGitIno(oldParent) || IsGitIno(newParent) {
 			return inofs.ErrCrossDev
 		}
 		err := g.BaseFS.Rename(ctx, oldParent, oldName, newParent, newName, flags)
-		if err == nil {
-			if oldIno, ok := g.inoForPath(oldPath); ok {
-				g.recordDirPath(oldIno, newPath)
-			}
+		if err == nil && hasOldParent && hasNewParent {
+			g.renameDirPath(oldPath, newPath)
 		}
 		return err
 	}
@@ -1722,15 +1886,28 @@ func (g *FS) RemoveXattr(ctx context.Context, ino uint64, name string) error {
 
 func (g *FS) Mknod(ctx context.Context, parent uint64, name string, mode uint32, rdev uint32) (inofs.Attr, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
+		if g.localRoot != "" && name != "." && name != ".." {
+			if parentPath, ok := g.dirPathOf(parent); ok {
+				if g.maybeDiscoverForMiss(ctx, parentPath, joinViewPath(parentPath, name), true) && g.hasWorkspaces.Load() {
+					goto workspaceAware
+				}
+			}
+		}
 		return g.forwardMknod(ctx, parent, name, mode, rdev)
 	}
+
+workspaceAware:
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, err
 	}
 	parentPath, hasParentPath := g.dirPathOf(parent)
 	inWS := false
 	if hasParentPath {
-		_, _, inWS = g.workspaceFor(joinViewPath(parentPath, name))
+		childPath := joinViewPath(parentPath, name)
+		_, _, inWS = g.workspaceFor(childPath)
+		if !inWS && g.maybeDiscoverForMiss(ctx, parentPath, childPath, true) {
+			_, _, inWS = g.workspaceFor(childPath)
+		}
 	}
 	if IsGitIno(parent) || inWS {
 		if inofs.KindFromMode(mode) == inofs.KindRegular {
@@ -1968,11 +2145,32 @@ func (g *FS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dst
 }
 
 func (g *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
-	if !g.hasWorkspaces.Load() && !IsGitIno(ino) && g.Inner != nil {
-		if ds, ok := g.Inner.(inofs.DirStreamFS); ok {
-			return ds.ReadDirPage(ctx, ino, cursor, limit)
+	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
+		if g.localRoot != "" {
+			if dirPath, ok := g.dirPathOf(ino); ok {
+				if g.maybeDiscoverForMiss(ctx, dirPath, dirPath, true) && g.hasWorkspaces.Load() {
+					goto workspaceAware
+				}
+			}
+		}
+		if g.Inner != nil {
+			if ds, ok := g.Inner.(inofs.DirStreamFS); ok {
+				page, err := ds.ReadDirPage(ctx, ino, cursor, limit)
+				if err == nil && len(page.Entries) > 0 {
+					if dirPath, ok := g.dirPathOf(ino); ok {
+						for _, e := range page.Entries {
+							if e.Kind == inofs.KindDir && e.Name != "." && e.Name != ".." {
+								g.recordDirPath(e.Ino, joinViewPath(dirPath, e.Name))
+							}
+						}
+					}
+				}
+				return page, err
+			}
 		}
 	}
+
+workspaceAware:
 	entries, err := g.ReadDir(ctx, ino)
 	if err != nil {
 		return inofs.DirPage{}, err

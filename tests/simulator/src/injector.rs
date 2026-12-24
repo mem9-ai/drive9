@@ -398,9 +398,12 @@ fn path_pattern_matches(pat: &str, path: &str) -> bool {
     }
 }
 
-fn pattern_matches(pattern: &str, method: &str, path: &str) -> bool {
-    let trimmed = pattern.trim();
-    if trimmed.is_empty() || trimmed == "*" {
+fn single_pattern_matches(clause: &str, method: &str, path: &str) -> bool {
+    let trimmed = clause.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "*" {
         return true;
     }
     let mut it = trimmed.split_whitespace();
@@ -421,6 +424,18 @@ fn pattern_matches(pattern: &str, method: &str, path: &str) -> bool {
             }
         }
     }
+}
+
+fn pattern_matches(pattern: &str, method: &str, path: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return true;
+    }
+    trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .any(|c| single_pattern_matches(c, method, path))
 }
 
 #[derive(Clone)]
@@ -1098,6 +1113,7 @@ fn handle_conn(
                     && (200..300).contains(&status)
                     && (clean_path.starts_with("/v1/uploads")
                         || clean_path.starts_with("/v2/uploads")
+                        || clean_path.starts_with("/v2/meta/alloc-write")
                         || (method == "PATCH" && clean_path.starts_with("/v1/fs/")))
                     && !sh.lock().unwrap().faults.is_empty();
 
@@ -1853,6 +1869,265 @@ mod proxy_tests {
         }
         let applied = decide(&mut sh, "PUT", "/v1/fs/a").unwrap();
         assert_eq!(applied.fault, "zeta");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pattern_matches_single_and_multi_clause() {
+        // Wildcard and empty patterns.
+        assert!(pattern_matches("", "GET", "/v1/fs/a"));
+        assert!(pattern_matches("   ", "POST", "/v2/meta/commit-write"));
+        assert!(pattern_matches("*", "DELETE", "/v1/fs/a"));
+
+        // Single-clause method, pipe-method, prefix, and glob patterns.
+        assert!(pattern_matches("PUT", "PUT", "/v1/fs/a"));
+        assert!(pattern_matches("PUT", "put", "/s3/bucket/key"));
+        assert!(!pattern_matches("PUT", "POST", "/v2/meta/commit-write"));
+
+        assert!(pattern_matches("PUT|POST /v1/fs", "PUT", "/v1/fs/file.txt"));
+        assert!(pattern_matches("PUT|POST /v1/fs", "POST", "/v1/fs/file.txt?rename"));
+        assert!(!pattern_matches("PUT|POST /v1/fs", "GET", "/v1/fs/file.txt"));
+        assert!(!pattern_matches(
+            "PUT|POST /v1/fs",
+            "POST",
+            "/v2/meta/commit-write"
+        ));
+
+        assert!(pattern_matches("POST /*/uploads/*/complete", "POST", "/v2/uploads/u1/complete"));
+        assert!(!pattern_matches("POST /*/uploads/*/complete", "POST", "/v2/uploads/u1/abort"));
+        assert!(pattern_matches("/v2/meta/?ink", "POST", "/v2/meta/link"));
+        assert!(!pattern_matches("/v2/meta/?ink", "POST", "/v2/meta/unlink"));
+        assert!(pattern_matches("* /v2/meta/commit-write", "POST", "/v2/meta/commit-write"));
+
+        // Multi-clause comma-separated patterns.
+        let v1_v2_write =
+            "PUT /v1/fs,POST /v2/meta/commit-write,POST /v2/meta/alloc-write";
+        assert!(pattern_matches(v1_v2_write, "PUT", "/v1/fs/a.txt"));
+        assert!(pattern_matches(v1_v2_write, "POST", "/v2/meta/commit-write"));
+        assert!(pattern_matches(v1_v2_write, "POST", "/v2/meta/alloc-write"));
+        assert!(pattern_matches(
+            v1_v2_write,
+            "POST",
+            "/v2/meta/alloc-write/refresh"
+        ));
+        assert!(!pattern_matches(v1_v2_write, "PUT", "/s3/bucket/key"));
+        assert!(!pattern_matches(v1_v2_write, "GET", "/v2/meta/commit-write"));
+        assert!(!pattern_matches(v1_v2_write, "POST", "/v2/meta/lookup"));
+        assert!(!pattern_matches(v1_v2_write, "POST", "/v2/meta/batch-create"));
+
+        // Whitespace trimming around commas and ignoring empty clauses.
+        let spaced = "  PUT ,  POST /v2/meta/commit-write , , POST /v2/meta/alloc-write , ";
+        assert!(pattern_matches(spaced, "PUT", "/s3/obj"));
+        assert!(pattern_matches(spaced, "POST", "/v2/meta/commit-write"));
+        assert!(pattern_matches(spaced, "POST", "/v2/meta/alloc-write"));
+        assert!(!pattern_matches(spaced, "DELETE", "/v1/fs/a"));
+        assert!(!pattern_matches(spaced, "POST", "/v2/meta/unlink"));
+
+        // Only commas (no non-empty clause) matches nothing.
+        assert!(!pattern_matches(",,,", "PUT", "/v1/fs/a"));
+
+        // V2 rename / hardlink / unlink combined patterns.
+        let rename_pat = "POST /v1/fs,POST /v2/meta/rename-file,POST /v2/meta/rename-dir";
+        assert!(pattern_matches(rename_pat, "POST", "/v1/fs/dst?rename"));
+        assert!(pattern_matches(rename_pat, "POST", "/v2/meta/rename-file"));
+        assert!(pattern_matches(rename_pat, "POST", "/v2/meta/rename-dir"));
+        assert!(!pattern_matches(rename_pat, "POST", "/v2/meta/lookup"));
+        assert!(!pattern_matches(rename_pat, "GET", "/v2/meta/rename-file"));
+    }
+
+    #[test]
+    fn v2_meta_alloc_write_presign_rewrites_and_upload_mid_cut_truncates_json_post() {
+        let s3 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s3_addr = s3.local_addr().unwrap();
+        let seen_s3_puts: Arc<Mutex<Vec<(String, String, usize)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_s3_clone = seen_s3_puts.clone();
+        std::thread::spawn(move || {
+            for stream in s3.incoming() {
+                let mut sock = stream.unwrap();
+                let seen = seen_s3_clone.clone();
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let mut c = [0u8; 4096];
+                        let Ok(n) = sock.read(&mut c) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&c[..n]);
+                    }
+                    let head_end = find_head_end(&buf).unwrap();
+                    let head_s = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let req_line = head_s.lines().next().unwrap_or("").to_string();
+                    let host_hdr = head_s
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("Host")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let clen = parse_content_length(&head_s);
+                    let mut body = buf[head_end + 4..].to_vec();
+                    while body.len() < clen {
+                        let mut c = [0u8; 4096];
+                        match sock.read(&mut c) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => body.extend_from_slice(&c[..n]),
+                        }
+                    }
+                    seen.lock().unwrap().push((req_line, host_hdr, body.len()));
+                    if body.len() == clen {
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp);
+                    }
+                });
+            }
+        });
+
+        let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_addr = api.local_addr().unwrap();
+        let seen_commit_lens: Arc<Mutex<Vec<(usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_commit_clone = seen_commit_lens.clone();
+        std::thread::spawn(move || {
+            for stream in api.incoming() {
+                let mut sock = stream.unwrap();
+                let commits = seen_commit_clone.clone();
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let hdr_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        let mut c = [0u8; 1024];
+                        let Ok(n) = sock.read(&mut c) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&c[..n]);
+                    };
+                    let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                    let req_line = hdr_str.lines().next().unwrap_or("").to_string();
+                    let clen = parse_content_length(&hdr_str);
+                    while buf.len() < hdr_end + clen {
+                        let mut c = [0u8; 1024];
+                        let Ok(n) = sock.read(&mut c) else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&c[..n]);
+                    }
+                    let got_body = buf.len().saturating_sub(hdr_end);
+                    if req_line.contains("/v2/meta/commit-write") {
+                        commits.lock().unwrap().push((clen, got_body));
+                        if got_body < clen {
+                            return;
+                        }
+                        let body = b"{\"committed_revision\":2}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                        let _ = sock.write_all(body);
+                        return;
+                    }
+                    let body = serde_json::to_vec(&json!({
+                        "upload_id": "up-1",
+                        "blocks": [{
+                            "chunk": 0,
+                            "off": 0,
+                            "size": 4096,
+                            "sha256": "abcd",
+                            "block_key": "k1",
+                            "skip_upload": false,
+                            "url": format!("http://{s3_addr}/drive9/blocks/k1?X-Amz-SignedHeaders=host&X-Amz-Signature=cafebabe")
+                        }]
+                    }))
+                    .unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                    let _ = sock.write_all(&body);
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("d9-proxy-v2meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proxy = Proxy::start_bind(&format!("http://{api_addr}"), &dir, "127.0.0.1").unwrap();
+        proxy.register(FaultDef {
+            name: "midcut".into(),
+            effect: Effect::UploadMidCut,
+            pattern: Some("PUT,POST /v2/meta/commit-write,POST /v2/meta/alloc-write".into()),
+            count: 2,
+            phase: None,
+            after: None,
+            hold: Some(Duration::from_secs(10)),
+            delay: None,
+        });
+        proxy.arm("midcut");
+
+        // 1. POST /v2/meta/alloc-write is match #1 (< count 2): succeeds and rewrites S3 URL.
+        let alloc = http_request(
+            "POST",
+            &format!("{}/v2/meta/alloc-write", proxy.addr),
+            &[],
+            br#"{"node_id":"n1","expected_revision":1,"new_size":4096,"blocks":[]}"#,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(alloc.status, 200);
+        let aj: serde_json::Value = serde_json::from_slice(&alloc.body).unwrap();
+        let rewritten_url = aj["blocks"][0]["url"].as_str().unwrap().to_string();
+        assert!(
+            rewritten_url.starts_with(&format!("{}/__s3_proxy__/0/", proxy.addr)),
+            "expected rewritten /v2/meta/alloc-write S3 URL, got {rewritten_url}"
+        );
+        assert!(!proxy.fired("midcut"));
+
+        // 2. Presigned PUT is match #2: triggers upload-mid-cut and resets client socket.
+        let payload = vec![b'B'; 4096];
+        let cut_put = http_request("PUT", &rewritten_url, &[], &payload, Duration::from_secs(5));
+        assert!(cut_put.is_err(), "mid-cut PUT must fail with connection reset");
+        assert!(proxy.fired("midcut"));
+
+        // 3. While still held, POST /v2/meta/commit-write with a small JSON body is also cleanly truncated halfway.
+        let commit_payload = br#"{"node_id":"n1","mode":"patch_extent","expected_revision":1,"upload_id":"up-1","new_size":4096,"slices":[{"chunk":0,"off":0,"len":4096,"boff":0,"block_key":"k1","block_size":4096}]}"#;
+        let cut_commit = http_request(
+            "POST",
+            &format!("{}/v2/meta/commit-write", proxy.addr),
+            &[],
+            commit_payload,
+            Duration::from_secs(5),
+        );
+        assert!(cut_commit.is_err(), "mid-cut JSON POST must fail cleanly");
+        // Wait briefly for upstream server thread to record the truncated body length.
+        for _ in 0..40 {
+            if !seen_commit_lens.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let commits = seen_commit_lens.lock().unwrap().clone();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].0, commit_payload.len());
+        assert_eq!(commits[0].1, commit_payload.len() / 2);
+
+        // 4. After disarm, presigned S3 PUT replays cleanly with Host restored to s3_addr.
+        proxy.disarm("midcut");
+        let ok_put =
+            http_request("PUT", &rewritten_url, &[], &payload, Duration::from_secs(5)).unwrap();
+        assert_eq!(ok_put.status, 200);
+        let recorded = seen_s3_puts.lock().unwrap().clone();
+        assert!(recorded.iter().any(|(rl, host, len)| {
+            rl == "PUT /drive9/blocks/k1?X-Amz-SignedHeaders=host&X-Amz-Signature=cafebabe HTTP/1.1"
+                && host == &s3_addr.to_string()
+                && *len == 4096
+        }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

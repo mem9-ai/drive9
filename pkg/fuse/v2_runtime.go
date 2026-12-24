@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -472,6 +473,7 @@ func buildV2MainRuntime(
 			WriteCacheSizeMB:        wbCacheSizeMB,
 			WriteCacheFreeRatio:     cfg.WriteCacheFreeRatio,
 			Budget:                  memoryBudget,
+			Perf:                    sharedCounters,
 			Logger:                  logger.L(),
 		})
 		if err != nil {
@@ -612,6 +614,7 @@ type v2RuntimeFS struct {
 	git      *inofsgit.FS
 	localize *inofsloc.FS
 	perf     *perf.Counters
+	stderr   io.Writer // defaults to os.Stderr when nil; overridable in tests
 	mountPt  string
 	rootTag  string
 	srvTag   string
@@ -676,16 +679,31 @@ func (v *v2RuntimeFS) Stop(ctx context.Context) error {
 
 func (v *v2RuntimeFS) OnUnmount() {
 	v.unmounted.Store(true)
-	if v.perf != nil {
-		if summary := v.perf.SummaryString(); summary != "" {
-			fmt.Fprintf(os.Stderr, "drive9: FUSE perf summary uptime=%s\n%s",
-				v.perf.UptimeString(), summary)
-		}
-		for _, line := range v.perf.PerfLines() {
-			fmt.Fprintln(os.Stderr, line)
-		}
+	w := v.stderr
+	if w == nil {
+		w = os.Stderr
 	}
+	v.writePerfSummary(w)
 	v.Adapter.OnUnmount()
+}
+
+func (v *v2RuntimeFS) writePerfSummary(w io.Writer) {
+	if v.perf == nil {
+		return
+	}
+	if summary := v.perf.SummaryString(); summary != "" {
+		_, _ = fmt.Fprintf(w, "drive9: FUSE perf summary uptime=%s\n%s",
+			v.perf.UptimeString(), summary)
+	}
+	if line := v.perf.GitWorkspaceLine(); line != "" {
+		_, _ = fmt.Fprintln(w, line)
+	}
+	for _, line := range v.perf.PerfLines() {
+		_, _ = fmt.Fprintln(w, line)
+	}
+	if line := v.perf.CommitLine(); line != "" {
+		_, _ = fmt.Fprintln(w, line)
+	}
 }
 
 func (v *v2RuntimeFS) SyncFs(cancel <-chan struct{}, _ *gofuse.InHeader) gofuse.Status {

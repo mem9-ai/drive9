@@ -566,7 +566,15 @@ func (g *FS) resolveTreeNodeSize(ctx context.Context, w *workspace, head, rel, s
 			}
 		}
 	}
-	return g.blobSize(ctx, w, sha)
+	if sz := g.blobSize(ctx, w, sha); sz >= 0 {
+		return sz
+	}
+	if g.localRoot != "" && !w.isRestoreLatched() && (ctx == nil || ctx.Err() == nil) {
+		if err := g.ensureWorkspaceState(ctx, w); err == nil {
+			return g.blobSize(ctx, w, sha)
+		}
+	}
+	return -1
 }
 
 func (g *FS) blobSize(ctx context.Context, w *workspace, sha string) int64 {

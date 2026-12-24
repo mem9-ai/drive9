@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,6 +36,8 @@ type mockGitServer struct {
 	overlays   map[string]map[string]client.GitOverlayEntry // wsID -> relPath -> entry
 	states     map[string]client.GitState                   // wsID -> state
 	packs      map[string][]client.GitObjectPack            // wsID -> packs
+	indexRev   int64
+	noIndex    bool
 	listCalls  atomic.Int64
 	putCalls   atomic.Int64
 	failState  atomic.Bool
@@ -62,6 +65,7 @@ func (m *mockGitServer) addWorkspace(ws client.GitWorkspace) {
 	if ws.CreatedAt.IsZero() {
 		ws.CreatedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	}
+	m.indexRev++
 	for i := range m.workspaces {
 		if m.workspaces[i].WorkspaceID == ws.WorkspaceID {
 			m.workspaces[i] = ws
@@ -69,6 +73,50 @@ func (m *mockGitServer) addWorkspace(ws client.GitWorkspace) {
 		}
 	}
 	m.workspaces = append(m.workspaces, ws)
+}
+
+func (m *mockGitServer) serveWorkspaceIndex(w http.ResponseWriter, r *http.Request) {
+	m.mu.RLock()
+	noIndex := m.noIndex
+	rev := m.indexRev
+	var entries []client.GitWorkspaceIndexEntry
+	for _, ws := range m.workspaces {
+		if ws.Status == "deleted" || ws.WorkspaceID == "" || strings.TrimSpace(ws.RootPath) == "" {
+			continue
+		}
+		kind := ws.WorkspaceKind
+		if kind == "" {
+			kind = "main"
+		}
+		entries = append(entries, client.GitWorkspaceIndexEntry{
+			WorkspaceID:   ws.WorkspaceID,
+			RootPath:      ws.RootPath,
+			WorkspaceKind: kind,
+		})
+	}
+	m.mu.RUnlock()
+	if noIndex || len(entries) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	body, err := json.Marshal(client.GitWorkspaceIndex{
+		Version:    1,
+		Workspaces: entries,
+	})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if rev <= 0 {
+		rev = 1
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Dat9-Revision", strconv.FormatInt(rev, 10))
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
 }
 
 func (m *mockGitServer) setTree(wsID, commitSHA string, nodes []client.GitTreeNode) {
@@ -119,6 +167,10 @@ func (m *mockGitServer) packCount(wsID string) int {
 
 func (m *mockGitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
+	if path == "/v1/fs"+client.GitWorkspaceIndexPath {
+		m.serveWorkspaceIndex(w, r)
+		return
+	}
 	if path == "/v1/git-workspaces" && r.Method == http.MethodGet {
 		m.listCalls.Add(1)
 		m.mu.RLock()
@@ -332,8 +384,9 @@ func TestZeroWorkspaceFastPath(t *testing.T) {
 	if g.HasWorkspaces() {
 		t.Fatal("expected HasWorkspaces() == false for empty tenant")
 	}
-	if refreshCount.Load() != 1 || lastForced.Load() {
-		t.Fatalf("refreshCount=%d forced=%v, want 1/false", refreshCount.Load(), lastForced.Load())
+	if refreshCount.Load() != 0 || lastForced.Load() || mock.listCalls.Load() != 0 {
+		t.Fatalf("dormant start: refreshCount=%d forced=%v listCalls=%d, want 0/false/0",
+			refreshCount.Load(), lastForced.Load(), mock.listCalls.Load())
 	}
 	listCallsAfterStart := mock.listCalls.Load()
 
@@ -458,12 +511,12 @@ func TestWorkspaceDiscoveryAndSSEReset(t *testing.T) {
 	}
 	defer func() { _ = g.Stop(ctx) }()
 
-	// Initial startup refresh finds zero workspaces.
-	if forced := <-refreshCh; forced {
-		t.Fatal("initial refresh should have forced=false")
-	}
+	// Dormant start on empty tenant must not refresh or list workspaces.
 	if g.HasWorkspaces() {
 		t.Fatal("expected no workspaces initially")
+	}
+	if len(refreshCh) != 0 || mock.listCalls.Load() != 0 {
+		t.Fatalf("dormant start triggered refresh: ch=%d listCalls=%d", len(refreshCh), mock.listCalls.Load())
 	}
 
 	// Pending marker must route .git locally even while hasWorkspaces == false.
@@ -1828,5 +1881,577 @@ func TestGitCopyFileRangeOverlappingSelfCopy(t *testing.T) {
 	got2 := readAllAt(t, g, attr.Ino)
 	if !bytes.Equal(got2, want2) {
 		t.Fatalf("backward overlapping CopyFileRange corrupted bytes (len got=%d want=%d)", len(got2), len(want2))
+	}
+}
+
+/* Dormant-by-Default & Fast-Clone On-Demand Discovery Tests */
+
+func TestDormantMountZeroRefresh(t *testing.T) {
+	ctx := context.Background()
+	mock, srv := newMockGitServer(t)
+	mem := inofs.NewMemFS()
+	localRoot := t.TempDir()
+
+	var refreshCount, forcedCount atomic.Int32
+	g, err := New(mem, Config{
+		Client:          client.New(srv.URL, ""),
+		LocalRoot:       localRoot,
+		RescanInterval:  30 * time.Millisecond,
+		DiscoveryWindow: 20 * time.Millisecond,
+		OnWorkspaceRefresh: func(forced bool) {
+			refreshCount.Add(1)
+			if forced {
+				forcedCount.Add(1)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	// Mirror git-workspace-ondemand.t G0: ordinary FS ops + .git-like dir + .git probes.
+	dormantDir, err := g.Mkdir(ctx, inofs.RootIno, "dormant", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir(dormant): %v", err)
+	}
+	plainDir, err := g.Mkdir(ctx, dormantDir.Ino, "plain", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir(plain): %v", err)
+	}
+	if _, err := g.Mkdir(ctx, plainDir.Ino, ".git-like", 0o755); err != nil {
+		t.Fatalf("Mkdir(.git-like): %v", err)
+	}
+	for i := range 10 {
+		name := fmt.Sprintf("f-%d.txt", i)
+		attr, f, err := g.Create(ctx, plainDir.Ino, name, 0o644, uint32(os.O_CREATE|os.O_RDWR))
+		if err != nil {
+			t.Fatalf("Create(%s): %v", name, err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte(fmt.Sprintf("iter-%d\n", i))); err != nil {
+			t.Fatalf("WriteAt(%s): %v", name, err)
+		}
+		if err := f.Release(ctx); err != nil {
+			t.Fatalf("Release(%s): %v", name, err)
+		}
+		_ = readAllAt(t, g, attr.Ino)
+	}
+	if _, err := g.ReadDir(ctx, dormantDir.Ino); err != nil {
+		t.Fatalf("ReadDir(dormant): %v", err)
+	}
+	if _, err := g.ReadDirPage(ctx, dormantDir.Ino, "", 16); err != nil {
+		t.Fatalf("ReadDirPage(dormant): %v", err)
+	}
+
+	// Probe .git paths repeatedly while dormant: must stay at refresh == 0.
+	for range 5 {
+		if g.RoutesLocalCtx(ctx, "/dormant/plain/.git") {
+			t.Fatal("RoutesLocalCtx returned true on dormant mount")
+		}
+		if g.RoutesLocalCtx(ctx, "/dormant/plain/.git/HEAD") {
+			t.Fatal("RoutesLocalCtx returned true on dormant mount")
+		}
+		if _, err := g.Lookup(ctx, plainDir.Ino, ".git"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("Lookup(.git) on dormant mount = %v, want ErrNotFound", err)
+		}
+	}
+
+	// Even after periodic RescanInterval ticks, an SSE EventResetAll (initial_sync),
+	// and Drain, a dormant mount with no workspaces must emit zero refreshes.
+	mem.EventHub().Publish(inofs.CacheEvent{Kind: inofs.EventResetAll, KernelInvalidate: false})
+	time.Sleep(100 * time.Millisecond)
+	if err := g.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+
+	if refreshCount.Load() != 0 || forcedCount.Load() != 0 || mock.listCalls.Load() != 0 {
+		t.Fatalf("dormant mount refreshed: refresh=%d forced=%d listCalls=%d, want 0/0/0",
+			refreshCount.Load(), forcedCount.Load(), mock.listCalls.Load())
+	}
+	g.mu.RLock()
+	armed := g.armed
+	confirmed := g.dormantConfirmed
+	g.mu.RUnlock()
+	if armed || !confirmed {
+		t.Fatalf("dormant state: armed=%v dormantConfirmed=%v, want false/true", armed, confirmed)
+	}
+
+	// Subtree-scoped mount: a remote index entry outside RemoteRoot keeps mount dormant.
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: "ws-outside",
+		RootPath:    "/other/repo",
+		HeadCommit:  "1111111111111111111111111111111111111111",
+	})
+	var subRefreshes atomic.Int32
+	gSub, err := New(inofs.NewMemFS(), Config{
+		Client:     client.New(srv.URL, ""),
+		LocalRoot:  t.TempDir(),
+		RemoteRoot: "/team",
+		OnWorkspaceRefresh: func(bool) {
+			subRefreshes.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(sub): %v", err)
+	}
+	if err := gSub.Start(ctx); err != nil {
+		t.Fatalf("Start(sub): %v", err)
+	}
+	defer func() { _ = gSub.Stop(ctx) }()
+	if subRefreshes.Load() != 0 || mock.listCalls.Load() != 0 {
+		t.Fatalf("subtree mount armed from outside-root index entry: refreshes=%d listCalls=%d",
+			subRefreshes.Load(), mock.listCalls.Load())
+	}
+}
+
+func TestFastCloneBackToBackDiscoveryAndPreExistingDirIno(t *testing.T) {
+	ctx := context.Background()
+	mock, srv := newMockGitServer(t)
+	mem := inofs.NewMemFS()
+	localRoot := t.TempDir()
+
+	var refreshCount, forcedCount atomic.Int32
+	g, err := New(mem, Config{
+		Client:          client.New(srv.URL, ""),
+		LocalRoot:       localRoot,
+		SyncPolicy:      "close-sync",
+		DiscoveryWindow: 2 * time.Second,
+		RescanInterval:  60 * time.Second,
+		OnWorkspaceRefresh: func(forced bool) {
+			refreshCount.Add(1)
+			if forced {
+				forcedCount.Add(1)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var eventsMu sync.Mutex
+	var events []inofs.CacheEvent
+	unsub := g.Subscribe(func(ev inofs.CacheEvent) {
+		eventsMu.Lock()
+		events = append(events, ev)
+		eventsMu.Unlock()
+	})
+	defer unsub()
+
+	// 1. Start dormant mount: refresh == 0.
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	if refreshCount.Load() != 0 || forcedCount.Load() != 0 {
+		t.Fatalf("initial dormant mount: refresh=%d forced=%d, want 0/0", refreshCount.Load(), forcedCount.Load())
+	}
+
+	// 2. Create /repo-fast via Mkdir while hasWorkspaces == false (captures pre-existing remote ino).
+	repoFastAttr, err := g.Mkdir(ctx, inofs.RootIno, "repo-fast", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir(repo-fast): %v", err)
+	}
+	if IsGitIno(repoFastAttr.Ino) {
+		t.Fatalf("expected non-git inode from Mkdir while dormant, got %#x", repoFastAttr.Ino)
+	}
+	repoFastIno := repoFastAttr.Ino
+
+	// 3. MarkWorkspacePending + RoutesLocalCtx during git clone: returns true, refresh still 0.
+	if err := gitcache.MarkWorkspacePending(ctx, localRoot, "/repo-fast"); err != nil {
+		t.Fatalf("MarkWorkspacePending(repo-fast): %v", err)
+	}
+	if !g.RoutesLocalCtx(ctx, "/repo-fast/.git") {
+		t.Fatal("RoutesLocalCtx(/repo-fast/.git) = false while pending, want true")
+	}
+	if refreshCount.Load() != 0 || forcedCount.Load() != 0 {
+		t.Fatalf("pending clone should not refresh yet: refresh=%d forced=%d", refreshCount.Load(), forcedCount.Load())
+	}
+
+	// 4. Register repo-fast on mock server with HEAD tree + MarkWorkspaceRegistered
+	//    (leaving pending marker in place, matching cmd/drive9/cli/git.go).
+	const (
+		headSHA   = "1111111111111111111111111111111111111111"
+		readmeSHA = "2222222222222222222222222222222222222222"
+		guideSHA  = "3333333333333333333333333333333333333333"
+		file0SHA  = "4444444444444444444444444444444444444444"
+	)
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: "ws-fast",
+		RootPath:    "/repo-fast",
+		HeadCommit:  headSHA,
+		Mode:        "fast",
+	})
+	mock.setTree("ws-fast", headSHA, []client.GitTreeNode{
+		{Path: "README.md", Kind: "file", Mode: "100644", ObjectSHA: readmeSHA, SizeBytes: int64(len("Drive9 fixture\n"))},
+		{Path: "docs/guide.md", Kind: "file", Mode: "100644", ObjectSHA: guideSHA, SizeBytes: int64(len("guide\n"))},
+		{Path: "tree/dir00/file0000.txt", Kind: "file", Mode: "100644", ObjectSHA: file0SHA, SizeBytes: int64(len("f0\n"))},
+	})
+	for sha, body := range map[string]string{
+		readmeSHA: "Drive9 fixture\n",
+		guideSHA:  "guide\n",
+		file0SHA:  "f0\n",
+	} {
+		if err := gitcache.WriteBlob(ctx, localRoot, "ws-fast", headSHA, sha, []byte(body)); err != nil {
+			t.Fatalf("WriteBlob(%s): %v", sha, err)
+		}
+	}
+	if err := gitcache.MarkWorkspaceRegistered(ctx, localRoot, "ws-fast"); err != nil {
+		t.Fatalf("MarkWorkspaceRegistered(ws-fast): %v", err)
+	}
+
+	// 5. RoutesLocalCtx(/repo-fast/.git) must discover ws-fast immediately even with pending marker present!
+	if !g.RoutesLocalCtx(ctx, "/repo-fast/.git") {
+		t.Fatal("RoutesLocalCtx(/repo-fast/.git) = false after registration, want true")
+	}
+	if forcedCount.Load() != 1 || refreshCount.Load() != 1 {
+		t.Fatalf("after ws-fast discovery: refresh=%d forced=%d, want 1/1", refreshCount.Load(), forcedCount.Load())
+	}
+	if !g.HasWorkspaces() {
+		t.Fatal("expected HasWorkspaces() == true after ws-fast discovery")
+	}
+
+	// Verify kernel invalidation events were emitted for the pre-existing repoFastIno and its parent.
+	eventsMu.Lock()
+	var sawDirInvalid, sawEntryInvalid bool
+	for _, ev := range events {
+		if ev.Kind == inofs.EventDirChanged && ev.ParentIno == repoFastIno && ev.KernelInvalidate {
+			sawDirInvalid = true
+		}
+		if ev.Kind == inofs.EventEntryChanged && ev.ParentIno == inofs.RootIno && ev.Name == "repo-fast" && ev.KernelInvalidate {
+			sawEntryInvalid = true
+		}
+	}
+	eventsMu.Unlock()
+	if !sawDirInvalid || !sawEntryInvalid {
+		t.Fatalf("missing kernel invalidation events on workspace bind: dirInvalid=%v entryInvalid=%v", sawDirInvalid, sawEntryInvalid)
+	}
+
+	// 6. Using the SAME pre-existing repoFastIno (WITHOUT re-looking up /repo-fast from root!),
+	//    HEAD-tree lookups, ReadDir, ReadDirPage, and Create/Write/Flush must all route through ws-fast!
+	readmeAttr, err := g.Lookup(ctx, repoFastIno, "README.md")
+	if err != nil {
+		t.Fatalf("Lookup(repoFastIno, README.md): %v", err)
+	}
+	if got := string(readAllAt(t, g, readmeAttr.Ino)); got != "Drive9 fixture\n" {
+		t.Fatalf("README.md = %q, want %q", got, "Drive9 fixture\n")
+	}
+	docsAttr, err := g.Lookup(ctx, repoFastIno, "docs")
+	if err != nil || docsAttr.Kind != inofs.KindDir {
+		t.Fatalf("Lookup(repoFastIno, docs) = %+v, err=%v", docsAttr, err)
+	}
+	guideAttr, err := g.Lookup(ctx, docsAttr.Ino, "guide.md")
+	if err != nil {
+		t.Fatalf("Lookup(docs, guide.md): %v", err)
+	}
+	if got := string(readAllAt(t, g, guideAttr.Ino)); got != "guide\n" {
+		t.Fatalf("docs/guide.md = %q, want %q", got, "guide\n")
+	}
+	treeAttr, err := g.Lookup(ctx, repoFastIno, "tree")
+	if err != nil {
+		t.Fatalf("Lookup(repoFastIno, tree): %v", err)
+	}
+	dir00Attr, err := g.Lookup(ctx, treeAttr.Ino, "dir00")
+	if err != nil {
+		t.Fatalf("Lookup(tree, dir00): %v", err)
+	}
+	file0Attr, err := g.Lookup(ctx, dir00Attr.Ino, "file0000.txt")
+	if err != nil {
+		t.Fatalf("Lookup(dir00, file0000.txt): %v", err)
+	}
+	if got := string(readAllAt(t, g, file0Attr.Ino)); got != "f0\n" {
+		t.Fatalf("tree/dir00/file0000.txt = %q, want %q", got, "f0\n")
+	}
+
+	for _, file := range []struct {
+		name string
+		body string
+	}{
+		{name: "staged.txt", body: "staged-fast\n"},
+		{name: "untracked.txt", body: "untracked-fast\n"},
+	} {
+		_, fh, err := g.Create(ctx, repoFastIno, file.name, 0o644, uint32(os.O_CREATE|os.O_RDWR))
+		if err != nil {
+			t.Fatalf("Create(repoFastIno, %s): %v", file.name, err)
+		}
+		if _, err := fh.WriteAt(ctx, 0, []byte(file.body)); err != nil {
+			t.Fatalf("WriteAt(%s): %v", file.name, err)
+		}
+		if err := fh.Flush(ctx); err != nil {
+			t.Fatalf("Flush(%s): %v", file.name, err)
+		}
+		if err := fh.Release(ctx); err != nil {
+			t.Fatalf("Release(%s): %v", file.name, err)
+		}
+	}
+
+	entries, err := g.ReadDir(ctx, repoFastIno)
+	if err != nil {
+		t.Fatalf("ReadDir(repoFastIno): %v", err)
+	}
+	entryNames := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		entryNames[e.Name] = true
+	}
+	for _, want := range []string{"README.md", "docs", "tree", "staged.txt", "untracked.txt"} {
+		if !entryNames[want] {
+			t.Fatalf("ReadDir(repoFastIno) missing %q (got %v)", want, entryNames)
+		}
+	}
+	// Verify staged.txt and untracked.txt landed in ws-fast overlay and NOT in Inner MemFS.
+	ov := mock.overlaySnapshot("ws-fast")
+	if string(ov["staged.txt"].Content) != "staged-fast\n" || string(ov["untracked.txt"].Content) != "untracked-fast\n" {
+		t.Fatalf("ws-fast server overlay = %+v", ov)
+	}
+	if _, err := mem.Lookup(ctx, repoFastIno, "staged.txt"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("staged.txt leaked into Inner MemFS: err=%v", err)
+	}
+
+	// 7. Immediately (< 100ms later, well inside DiscoveryWindow=2s) clone a SECOND
+	//    workspace /repo-blobless and verify immediate discovery (forced_refresh >= 2).
+	repoBloblessAttr, err := g.Mkdir(ctx, inofs.RootIno, "repo-blobless", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir(repo-blobless): %v", err)
+	}
+	repoBloblessIno := repoBloblessAttr.Ino
+	if err := gitcache.MarkWorkspacePending(ctx, localRoot, "/repo-blobless"); err != nil {
+		t.Fatalf("MarkWorkspacePending(repo-blobless): %v", err)
+	}
+	if !g.RoutesLocalCtx(ctx, "/repo-blobless/.git") {
+		t.Fatal("RoutesLocalCtx(/repo-blobless/.git) = false while pending")
+	}
+	// Still only 1 refresh before repo-blobless registers!
+	if forcedCount.Load() != 1 || refreshCount.Load() != 1 {
+		t.Fatalf("pending repo-blobless triggered premature refresh: refresh=%d forced=%d",
+			refreshCount.Load(), forcedCount.Load())
+	}
+
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: "ws-blobless",
+		RootPath:    "/repo-blobless",
+		HeadCommit:  headSHA,
+		Mode:        "fast-blobless",
+	})
+	mock.setTree("ws-blobless", headSHA, []client.GitTreeNode{
+		{Path: "README.md", Kind: "file", Mode: "100644", ObjectSHA: readmeSHA, SizeBytes: int64(len("Drive9 blobless\n"))},
+	})
+	if err := gitcache.WriteBlob(ctx, localRoot, "ws-blobless", headSHA, readmeSHA, []byte("Drive9 blobless\n")); err != nil {
+		t.Fatalf("WriteBlob(ws-blobless): %v", err)
+	}
+	if err := gitcache.MarkWorkspaceRegistered(ctx, localRoot, "ws-blobless"); err != nil {
+		t.Fatalf("MarkWorkspaceRegistered(ws-blobless): %v", err)
+	}
+
+	// Discover immediately via Lookup(repoBloblessIno, "README.md") WITHOUT even calling
+	// RoutesLocalCtx again (simulating Linux kernel EntryTTL=60s caching .git!).
+	bloblessReadme, err := g.Lookup(ctx, repoBloblessIno, "README.md")
+	if err != nil {
+		t.Fatalf("Lookup(repoBloblessIno, README.md) immediately after registration: %v", err)
+	}
+	if got := string(readAllAt(t, g, bloblessReadme.Ino)); got != "Drive9 blobless\n" {
+		t.Fatalf("repo-blobless README.md = %q, want %q", got, "Drive9 blobless\n")
+	}
+	if forcedCount.Load() < 2 {
+		t.Fatalf("expected forced_refresh >= 2 after back-to-back clones, got forced=%d refresh=%d",
+			forcedCount.Load(), refreshCount.Load())
+	}
+
+	// 8. Perform repeated non-git ops after armed: refresh count must stay bounded (no per-op refresh storm).
+	refreshesBeforeBurst := refreshCount.Load()
+	outsideDir, err := g.Mkdir(ctx, inofs.RootIno, "outside", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir(outside): %v", err)
+	}
+	for i := range 30 {
+		name := fmt.Sprintf("idle-%d.txt", i)
+		attr, f, err := g.Create(ctx, outsideDir.Ino, name, 0o644, uint32(os.O_CREATE|os.O_RDWR))
+		if err != nil {
+			t.Fatalf("Create(%s): %v", name, err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("idle")); err != nil {
+			t.Fatalf("WriteAt(%s): %v", name, err)
+		}
+		if err := f.Release(ctx); err != nil {
+			t.Fatalf("Release(%s): %v", name, err)
+		}
+		if _, err := g.Lookup(ctx, outsideDir.Ino, name); err != nil {
+			t.Fatalf("Lookup(%s): %v", name, err)
+		}
+		_ = readAllAt(t, g, attr.Ino)
+	}
+	if _, err := g.ReadDir(ctx, outsideDir.Ino); err != nil {
+		t.Fatalf("ReadDir(outside): %v", err)
+	}
+	if delta := refreshCount.Load() - refreshesBeforeBurst; delta != 0 {
+		t.Fatalf("non-git burst on armed mount caused %d extra refreshes, want 0", delta)
+	}
+}
+
+func TestFreshCacheRemountIndexDiscovery(t *testing.T) {
+	ctx := context.Background()
+	mock, srv := newMockGitServer(t)
+	const (
+		headSHA   = "5555555555555555555555555555555555555555"
+		readmeSHA = "6666666666666666666666666666666666666666"
+	)
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: "ws-remount",
+		RootPath:    "/armed/ws1",
+		HeadCommit:  headSHA,
+	})
+	mock.setTree("ws-remount", headSHA, []client.GitTreeNode{
+		{Path: "README.md", Kind: "file", Mode: "100644", ObjectSHA: readmeSHA, SizeBytes: 15},
+	})
+
+	// Fresh empty LocalRoot (no local armed/pending markers): Start() must arm
+	// from the remote workspace index and discover /armed/ws1 immediately.
+	freshLocalRoot := t.TempDir()
+	if err := gitcache.WriteBlob(ctx, freshLocalRoot, "ws-remount", headSHA, readmeSHA, []byte("Drive9 fixture\n")); err != nil {
+		t.Fatalf("WriteBlob: %v", err)
+	}
+
+	var refreshes atomic.Int32
+	g, err := New(inofs.NewMemFS(), Config{
+		Client:    client.New(srv.URL, ""),
+		LocalRoot: freshLocalRoot,
+		OnWorkspaceRefresh: func(bool) {
+			refreshes.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	if !g.HasWorkspaces() || refreshes.Load() != 1 {
+		t.Fatalf("fresh-cache remount: hasWorkspaces=%v refreshes=%d, want true/1", g.HasWorkspaces(), refreshes.Load())
+	}
+	armedAttr, err := g.Lookup(ctx, inofs.RootIno, "armed")
+	if err != nil {
+		t.Fatalf("Lookup(armed): %v", err)
+	}
+	ws1Attr, err := g.Lookup(ctx, armedAttr.Ino, "ws1")
+	if err != nil {
+		t.Fatalf("Lookup(ws1): %v", err)
+	}
+	readmeAttr, err := g.Lookup(ctx, ws1Attr.Ino, "README.md")
+	if err != nil {
+		t.Fatalf("Lookup(README.md): %v", err)
+	}
+	if got := string(readAllAt(t, g, readmeAttr.Ino)); got != "Drive9 fixture\n" {
+		t.Fatalf("README.md = %q, want %q", got, "Drive9 fixture\n")
+	}
+}
+
+func TestOnDemandTwoBackToBackClonesThenFirstRepoStatus(t *testing.T) {
+	ctx := context.Background()
+	mock, srv := newMockGitServer(t)
+	mem := inofs.NewMemFS()
+	localRoot := t.TempDir()
+
+	var refreshCount, forcedCount atomic.Int32
+	g, err := New(mem, Config{
+		Client:          client.New(srv.URL, ""),
+		LocalRoot:       localRoot,
+		DiscoveryWindow: 2 * time.Second,
+		RescanInterval:  60 * time.Second,
+		OnWorkspaceRefresh: func(forced bool) {
+			refreshCount.Add(1)
+			if forced {
+				forcedCount.Add(1)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	// Mirrors git-workspace-ondemand.t G1+G3:
+	//   mkdir -p $MOUNT/armed
+	//   drive9 git clone --fast $URL $MOUNT/armed/ws1
+	//   drive9 git clone --fast $URL $MOUNT/armed/ws2
+	//   git -C $MOUNT/armed/ws1 status
+	armedAttr, err := g.Mkdir(ctx, inofs.RootIno, "armed", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir(armed): %v", err)
+	}
+
+	const (
+		headSHA   = "7777777777777777777777777777777777777777"
+		readmeSHA = "8888888888888888888888888888888888888888"
+	)
+
+	// Clone ws1: pending -> Mkdir -> RoutesLocalCtx -> register -> MarkWorkspaceRegistered.
+	ws1Attr, err := g.Mkdir(ctx, armedAttr.Ino, "ws1", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir(ws1): %v", err)
+	}
+	if err := gitcache.MarkWorkspacePending(ctx, localRoot, "/armed/ws1"); err != nil {
+		t.Fatalf("MarkWorkspacePending(ws1): %v", err)
+	}
+	if !g.RoutesLocalCtx(ctx, "/armed/ws1/.git") {
+		t.Fatal("RoutesLocalCtx(/armed/ws1/.git) = false while pending")
+	}
+	mock.addWorkspace(client.GitWorkspace{WorkspaceID: "ws1", RootPath: "/armed/ws1", HeadCommit: headSHA})
+	mock.setTree("ws1", headSHA, []client.GitTreeNode{
+		{Path: "README.md", Kind: "file", Mode: "100644", ObjectSHA: readmeSHA, SizeBytes: 15},
+	})
+	if err := gitcache.WriteBlob(ctx, localRoot, "ws1", headSHA, readmeSHA, []byte("Drive9 fixture\n")); err != nil {
+		t.Fatalf("WriteBlob(ws1): %v", err)
+	}
+	if err := gitcache.MarkWorkspaceRegistered(ctx, localRoot, "ws1"); err != nil {
+		t.Fatalf("MarkWorkspaceRegistered(ws1): %v", err)
+	}
+
+	// Immediately clone ws2 (no ops on ws1 in between!):
+	ws2Attr, err := g.Mkdir(ctx, armedAttr.Ino, "ws2", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir(ws2): %v", err)
+	}
+	if err := gitcache.MarkWorkspacePending(ctx, localRoot, "/armed/ws2"); err != nil {
+		t.Fatalf("MarkWorkspacePending(ws2): %v", err)
+	}
+	if !g.RoutesLocalCtx(ctx, "/armed/ws2/.git") {
+		t.Fatal("RoutesLocalCtx(/armed/ws2/.git) = false while pending")
+	}
+	mock.addWorkspace(client.GitWorkspace{WorkspaceID: "ws2", RootPath: "/armed/ws2", HeadCommit: headSHA})
+	mock.setTree("ws2", headSHA, []client.GitTreeNode{
+		{Path: "README.md", Kind: "file", Mode: "100644", ObjectSHA: readmeSHA, SizeBytes: 15},
+	})
+	if err := gitcache.WriteBlob(ctx, localRoot, "ws2", headSHA, readmeSHA, []byte("Drive9 fixture\n")); err != nil {
+		t.Fatalf("WriteBlob(ws2): %v", err)
+	}
+	if err := gitcache.MarkWorkspaceRegistered(ctx, localRoot, "ws2"); err != nil {
+		t.Fatalf("MarkWorkspaceRegistered(ws2): %v", err)
+	}
+
+	// Immediately run git status equivalent on ws1 (accesses ws1/.git and ws1/README.md).
+	if !g.RoutesLocalCtx(ctx, "/armed/ws1/.git") {
+		t.Fatal("RoutesLocalCtx(/armed/ws1/.git) = false after ws1+ws2 clones")
+	}
+	if _, err := g.Lookup(ctx, ws1Attr.Ino, "README.md"); err != nil {
+		t.Fatalf("Lookup(ws1, README.md): %v", err)
+	}
+	if _, err := g.Lookup(ctx, ws2Attr.Ino, "README.md"); err != nil {
+		t.Fatalf("Lookup(ws2, README.md): %v", err)
+	}
+
+	// Both clones must have triggered forced discovery (forced >= 2), with bounded total refreshes.
+	if forcedCount.Load() < 2 {
+		t.Fatalf("expected forced_refresh >= 2 after two --fast clones, got forced=%d refresh=%d",
+			forcedCount.Load(), refreshCount.Load())
+	}
+	if refreshCount.Load() > 4 {
+		t.Fatalf("refresh=%d unexpectedly high for two clones", refreshCount.Load())
 	}
 }

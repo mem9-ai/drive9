@@ -75,6 +75,7 @@ const (
 	stageFlagHasBaseRev       uint32 = 1 << 10
 	stageFlagHasPrior         uint32 = 1 << 11
 	stagePriorFlagHasBaseSize uint32 = 1 << 12
+	stageFlagHasCreateMtime   uint32 = 1 << 13
 )
 
 // RecoveryStats summarizes the outcome of WAL crash-recovery replay.
@@ -1460,13 +1461,67 @@ func (w *FS) replayWALRecord(
 		if err != nil {
 			return 0, name, err
 		}
-		flags := uint32(os.O_RDWR | os.O_CREATE | os.O_EXCL)
-		attr, f, err := w.Inner.Create(ctx, parentIno, meta.Name, meta.Mode, flags)
+
+		var (
+			attr inofs.Attr
+			f    inofs.File
+		)
+		hasCreateMtime := meta.Flags&stageFlagHasCreateMtime != 0 && meta.Mtime.UnixMilli() > 0
+		if hasCreateMtime {
+			if bc, ok := inofs.As[inofs.BatchCreator](w.Inner); ok {
+				createMtime := meta.Mtime
+				results, rpcErr := bc.BatchCreate(ctx, []inofs.BatchCreateItem{{
+					ParentIno: parentIno,
+					Name:      meta.Name,
+					Kind:      inofs.KindRegular,
+					Mode:      meta.Mode,
+					UID:       meta.UID,
+					GID:       meta.GID,
+					Exclusive: true,
+					Mtime:     &createMtime,
+				}})
+				if rpcErr != nil {
+					err = rpcErr
+				} else if len(results) != 1 {
+					err = inofs.ErrInvalid
+				} else {
+					attr = results[0].Attr
+					err = results[0].Err
+				}
+			} else {
+				flags := uint32(os.O_RDWR | os.O_CREATE | os.O_EXCL)
+				attr, f, err = w.Inner.Create(ctx, parentIno, meta.Name, meta.Mode, flags)
+			}
+		} else {
+			flags := uint32(os.O_RDWR | os.O_CREATE | os.O_EXCL)
+			attr, f, err = w.Inner.Create(ctx, parentIno, meta.Name, meta.Mode, flags)
+		}
 		if err != nil {
 			if errors.Is(err, inofs.ErrExist) {
-				return 0, name, fmt.Errorf("%w: %w", ErrRecoveryConflict, inofs.ErrExist)
+				adopted := false
+				if meta.Flags&stageFlagExclusive == 0 && hasCreateMtime {
+					existing, lerr := w.Inner.Lookup(ctx, parentIno, meta.Name)
+					if lerr == nil &&
+						existing.Kind == inofs.KindRegular &&
+						existing.Size == 0 &&
+						existing.Revision == 1 &&
+						existing.Mtime.UnixMilli() == meta.Mtime.UnixMilli() {
+						w.cfg.Logger.Info("adopting matching empty rev-1 stub during WAL create replay",
+							zap.String("file", name),
+							zap.String("name", meta.Name),
+							zap.Uint64("ino", existing.Ino),
+							zap.Int64("mtime_ms", meta.Mtime.UnixMilli()),
+						)
+						attr = existing
+						adopted = true
+					}
+				}
+				if !adopted {
+					return 0, name, fmt.Errorf("%w: %w", ErrRecoveryConflict, inofs.ErrExist)
+				}
+			} else {
+				return 0, name, w.wrapNodeWriteErr(ctx, parentIno, err)
 			}
-			return 0, name, w.wrapNodeWriteErr(ctx, parentIno, err)
 		}
 		if f != nil {
 			_ = f.Release(ctx)
@@ -1492,7 +1547,7 @@ func (w *FS) replayWALRecord(
 		promoted.ParentNodeID = ""
 		promoted.Name = ""
 		promoted.TruncateSize = 0
-		promoted.Flags &^= stageFlagExclusive | stageFlagHasTruncate
+		promoted.Flags &^= stageFlagExclusive | stageFlagHasTruncate | stageFlagHasCreateMtime
 		promoted.clearPrior()
 		if meta.LogicalSize > 0 || rd.main.count > 0 {
 			promoted.Flags |= stageFlagHasPendingSize

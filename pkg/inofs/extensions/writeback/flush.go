@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
@@ -440,6 +441,35 @@ func (w *FS) flushTempBatchCount(ctx context.Context, limit int, respectDebounce
 	return len(preps), w.commitTempBatch(ctx, preps, doneChans)
 }
 
+func isTransientCommitErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, inofs.ErrAgain) ||
+		errors.Is(err, inofs.ErrBusy) ||
+		errors.Is(err, inofs.ErrConflictRevision) ||
+		errors.Is(err, inofs.ErrLayoutConflict) ||
+		errors.Is(err, inofs.ErrDeadlock) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.EOF) {
+		return true
+	}
+	var netErr interface{ Timeout() bool }
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func (w *FS) recordCommitErr(err error) {
+	if w.cfg.Perf == nil || err == nil {
+		return
+	}
+	if isTransientCommitErr(err) {
+		w.cfg.Perf.RecordCommitRetry()
+	} else {
+		w.cfg.Perf.RecordCommitFailure()
+	}
+}
+
 func (w *FS) prepareCreateItemLocked(tn *tempNode, allowInline bool) preparedCreate {
 	item := inofs.BatchCreateItem{
 		ParentIno: w.resolveInoLocked(tn.parentIno),
@@ -449,6 +479,10 @@ func (w *FS) prepareCreateItemLocked(tn *tempNode, allowInline bool) preparedCre
 		UID:       tn.uid,
 		GID:       tn.gid,
 		Exclusive: tn.exclusive,
+	}
+	if !tn.mtime.IsZero() && tn.mtime.UnixMilli() > 0 {
+		mt := tn.mtime.Truncate(time.Millisecond)
+		item.Mtime = &mt
 	}
 	prep := preparedCreate{tn: tn, item: item}
 	buf := w.inodes[tn.tempIno]
@@ -508,6 +542,9 @@ func (w *FS) commitTempBatch(
 
 	w.inFlightOps.Add(int64(len(preps)))
 	defer w.inFlightOps.Add(-int64(len(preps)))
+	for range preps {
+		w.cfg.Perf.RecordCommitEnqueue()
+	}
 
 	var batchReceipt *inofs.LookupPinReceipt
 	batchCtx := ctx
@@ -552,6 +589,7 @@ func (w *FS) commitTempBatch(
 		buf := w.inodes[tn.tempIno]
 		if itemErr != nil {
 			w.failedOps.Add(1)
+			w.recordCommitErr(itemErr)
 			if firstErr == nil {
 				firstErr = itemErr
 			}
@@ -640,6 +678,7 @@ func (w *FS) commitTempBatch(
 			w.syncInoPinLocked(realIno)
 		}
 		w.completedOps.Add(1)
+		w.cfg.Perf.RecordCommitSuccess()
 		if !deferDone {
 			delete(w.inFlightCreates, tn.tempIno)
 			close(doneChans[i])
@@ -835,6 +874,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 
 	w.inFlightOps.Add(1)
 	defer w.inFlightOps.Add(-1)
+	w.cfg.Perf.RecordCommitEnqueue()
 
 	var (
 		err             error
@@ -926,6 +966,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 			err = verr
 		}
 		w.failedOps.Add(1)
+		w.recordCommitErr(err)
 		w.mu.Lock()
 		hadNewMutations := buf.dirtyGen != snapDirtyGen
 		buf.clearInFlightMetaLocked()
@@ -961,6 +1002,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	}
 
 	w.completedOps.Add(1)
+	w.cfg.Perf.RecordCommitSuccess()
 	var stageToRemove string
 	w.mu.Lock()
 	buf.inFlight.clear()

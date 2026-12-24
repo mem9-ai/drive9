@@ -314,3 +314,56 @@ func TestCountersLatencyPercentileBuckets(t *testing.T) {
 		t.Fatalf("lookup maxNS = %d, want 0", got)
 	}
 }
+
+func TestCountersCommitHooks(t *testing.T) {
+	// Nil and disabled counters are no-ops.
+	var nilCounters *Counters
+	nilCounters.RecordCommitEnqueue()
+	nilCounters.RecordCommitEnqueueError()
+	nilCounters.RecordCommitRetry()
+	nilCounters.RecordCommitSuccess()
+	nilCounters.RecordCommitFailure()
+	if line := nilCounters.CommitLine(); line != "" {
+		t.Fatalf("nil CommitLine = %q, want empty", line)
+	}
+
+	disabled := &Counters{}
+	disabled.RecordCommitEnqueue()
+	disabled.RecordCommitEnqueueError()
+	disabled.RecordCommitRetry()
+	disabled.RecordCommitSuccess()
+	disabled.RecordCommitFailure()
+	if disabled.commitEnqueue.load() != 0 || disabled.commitFailure.load() != 0 {
+		t.Fatalf("disabled counters mutated: enqueue=%d failure=%d",
+			disabled.commitEnqueue.load(), disabled.commitFailure.load())
+	}
+
+	counters := NewCounters(true)
+	counters.RecordCommitEnqueue()
+	counters.RecordCommitEnqueue()
+	counters.RecordCommitEnqueue()
+	counters.RecordCommitEnqueueError()
+	counters.RecordCommitRetry()
+	counters.RecordCommitRetry()
+	counters.RecordCommitSuccess()
+	counters.RecordCommitSuccess()
+	counters.RecordCommitFailure()
+
+	snap := counters.snapshot()
+	for key, want := range map[string]uint64{
+		"commit_enqueue":       3,
+		"commit_enqueue_error": 1,
+		"commit_retry":         2,
+		"commit_success":       2,
+		"commit_failure":       1,
+	} {
+		if got := snap.Counters[key]; got != want {
+			t.Fatalf("counter %s = %d, want %d", key, got, want)
+		}
+	}
+
+	wantLine := "drive9: perf commit enqueue=3 enqueue_errors=1 retries=2 success=2 failure=1"
+	if got := counters.CommitLine(); got != wantLine {
+		t.Fatalf("CommitLine = %q, want %q", got, wantLine)
+	}
+}
