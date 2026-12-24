@@ -3541,6 +3541,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					if movedCache && w.uploader != nil && !w.hasUnclosedStagedCacheOwner(survivor) {
 						w.uploader.Submit(survivor)
 					}
+					if w.uploader != nil {
+						w.uploader.clearTerminalFailure(op.Path)
+					}
 					return fs.Result{}, nil
 				}
 			}
@@ -3736,6 +3739,12 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				w.asyncNS.CancelQueuedChmods(op.Path, under)
 			}
 			w.forgetLanded(op.Path)
+			if w.uploader != nil {
+				w.uploader.clearTerminalFailure(op.Path)
+				if under {
+					w.uploader.clearTerminalFailurePrefix(prefix)
+				}
+			}
 			return fs.Result{}, nil
 		}
 		if w.rolledBack.Load() {
@@ -3747,6 +3756,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			rollback()
 			if op.DeferredUnlinkID != nil && errors.Is(err, client.ErrResourceMismatch) {
 				w.asyncNS.ClearChmodFailureIfSeq(op.Path, chmodFailSeq)
+				if w.uploader != nil {
+					w.uploader.clearTerminalFailure(op.Path)
+				}
 			}
 			return res, err
 		}
@@ -3764,6 +3776,12 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			w.wbCache.ClearViewLoss(op.Path)
 		}
 		w.forgetLanded(op.Path)
+		if w.uploader != nil {
+			w.uploader.clearTerminalFailure(op.Path)
+			if under {
+				w.uploader.clearTerminalFailurePrefix(prefix)
+			}
+		}
 		return res, nil
 	case fs.OpLink:
 		canon2, cerr := pathutil.Canonicalize(op.Path2)

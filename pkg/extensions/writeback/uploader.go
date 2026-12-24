@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -367,6 +368,18 @@ func (u *WriteBackUploader) isSelfFenced() bool {
 
 func (u *WriteBackUploader) clearTerminalFailure(path string) {
 	u.terminalFailures.Delete(path)
+}
+
+func (u *WriteBackUploader) clearTerminalFailurePrefix(prefix string) {
+	if prefix == "" {
+		return
+	}
+	u.terminalFailures.Range(func(key, _ any) bool {
+		if path, ok := key.(string); ok && strings.HasPrefix(path, prefix) {
+			u.terminalFailures.Delete(key)
+		}
+		return true
+	})
 }
 
 func (u *WriteBackUploader) pathTerminalFailure(path string) error {
