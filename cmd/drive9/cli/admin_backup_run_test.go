@@ -34,6 +34,38 @@ func backupRunOptions(t *testing.T, server string) adminBackupOptions {
 	}
 }
 
+func TestAdminBackupCreateOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"defaults", nil, `{}`},
+		{"blank name", []string{"--backup-name", "  "}, `{}`},
+		{"name", []string{"--backup-name", "  before upgrade  "}, `{"backup_name":"before upgrade"}`},
+		{"retention", []string{"--retention-days", "1"}, `{"retention":{"days":1}}`},
+		{"both", []string{"--backup-name", "备份", "--retention-days", "30"}, `{"backup_name":"备份","retention":{"days":30}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/admin/tenants/tnt_1/backups" || strings.TrimSpace(string(body)) != tc.want {
+					t.Errorf("unexpected request %s %s %s", r.Method, r.URL, body)
+				}
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = io.WriteString(w, `{"backup_id":"bk_1","backup_name":"server name","status":"pending"}`)
+			}))
+			defer srv.Close()
+			args := []string{"create", "--server", srv.URL, "--tenant-id", "tnt_1", "--tidbcloud-public-key", "pub", "--tidbcloud-private-key", "priv"}
+			var err error
+			out := captureStdout(t, func() { err = adminTenantBackup(append(args, tc.args...)) })
+			if err != nil || !strings.Contains(out, "server name") {
+				t.Fatalf("output = %q, err = %v", out, err)
+			}
+		})
+	}
+}
+
 // TestRunAdminBackupWaitFailurePrintsPolledState pins the blocking fix: a --wait
 // that ends on a failed job must print the polled row (status failed, last_error),
 // not the stale pending row accepted by the POST.
@@ -484,11 +516,12 @@ func TestRunAdminRestorePrintsTheCreatedTargetAndToken(t *testing.T) {
 			return
 		}
 		var body struct {
+			ProjectID   uint64            `json:"project_id"`
 			DisplayName string            `json:"display_name"`
 			Label       map[string]string `json:"label"`
 		}
 		raw, _ := io.ReadAll(r.Body)
-		if err := json.Unmarshal(raw, &body); err != nil || body.DisplayName != "restored-workspace" || body.Label["team"] != "ai" {
+		if err := json.Unmarshal(raw, &body); err != nil || body.ProjectID != 9007199254740993 || body.DisplayName != "restored-workspace" || body.Label["team"] != "ai" {
 			t.Errorf("restore body = %s", raw)
 		}
 		w.WriteHeader(http.StatusAccepted)
@@ -500,14 +533,15 @@ func TestRunAdminRestorePrintsTheCreatedTargetAndToken(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	opts := backupRunOptions(t, srv.URL)
-	opts.Command = "restore"
-	opts.BackupID = "bk_1"
-	opts.DisplayName = "restored-workspace"
-	opts.Labels = map[string]string{"team": "ai"}
-	opts.Wait = false
 	var err error
-	out := captureStdout(t, func() { err = runAdminBackup(opts) })
+	out := captureStdout(t, func() {
+		err = adminTenantBackup([]string{
+			"restore", "--server", srv.URL, "--tenant-id", "tnt_1",
+			"--tidbcloud-public-key", "pub", "--tidbcloud-private-key", "priv",
+			"--backup-id", "bk_1", "--project-id", "9007199254740993",
+			"--display-name", "restored-workspace", "--label", "team=ai", "--json",
+		})
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
