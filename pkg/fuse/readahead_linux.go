@@ -9,9 +9,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func setReadAheadKB(mountPoint, source string, kb uint32) error {
+	return setReadAheadKBAt(mountPoint, source, kb, procMountInfoPath, "/sys/class/bdi")
+}
+
 // Keep the mount pinned while updating the BDI. If the mount disappeared
 // before open, st_dev could belong to the parent filesystem instead.
-func setReadAheadKB(mountPoint string, kb uint32) error {
+func setReadAheadKBAt(mountPoint, source string, kb uint32, mountInfoPath, bdiDir string) error {
 	pageKB := uint32(os.Getpagesize() / 1024)
 	if kb%pageKB != 0 {
 		return fmt.Errorf("expected a multiple of the kernel page size (%d KiB)", pageKB)
@@ -25,22 +29,29 @@ func setReadAheadKB(mountPoint string, kb uint32) error {
 	if err := unix.Fstat(fd, &st); err != nil {
 		return err
 	}
-	dev := fmt.Sprintf("%d:%d", unix.Major(st.Dev), unix.Minor(st.Dev))
+	dev := readAheadDevice(st.Dev)
 	paths, _ := mountTableCandidates(mountPoint)
-	table, err := os.ReadFile(procMountInfoPath)
+	table, err := os.ReadFile(mountInfoPath)
 	if err != nil {
 		return err
 	}
-	if !matchesDrive9Mount(table, paths, dev) {
+	if !matchesDrive9Mount(table, paths, dev, source) {
 		return fmt.Errorf("could not verify Drive9 mount on device %s", dev)
 	}
-	return writeReadAheadKB(filepath.Join("/sys/class/bdi", dev, "read_ahead_kb"), kb)
+	return writeReadAheadKB(filepath.Join(bdiDir, dev, "read_ahead_kb"), kb)
 }
 
-func matchesDrive9Mount(table []byte, paths map[string]bool, dev string) bool {
+func readAheadDevice(dev uint64) string {
+	return fmt.Sprintf("%d:%d", unix.Major(dev), unix.Minor(dev))
+}
+
+func matchesDrive9Mount(table []byte, paths map[string]bool, dev, source string) bool {
+	if !strings.HasPrefix(source, "drive9-") || source == "drive9-" {
+		return false
+	}
 	for line := range strings.SplitSeq(string(table), "\n") {
 		left, right, ok := strings.Cut(line, " - ")
-		if !ok || !strings.HasPrefix(right, "fuse.drive9 drive9 ") {
+		if !ok || !strings.HasPrefix(right, "fuse.drive9 "+source+" ") {
 			continue
 		}
 		fields := strings.Fields(left)

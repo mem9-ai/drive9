@@ -81,16 +81,24 @@ throughput and memory pressure with your workload.
 drive9 mount --mode=fuse --read-ahead-kb 16384 :/ ~/drive9
 ```
 
-The value is in KiB and must be a multiple of the host page size. Explicit
-`0` disables kernel read-ahead for this mount. The window is per read stream
+On Linux, the CLI rejects values that are not a multiple of the host page
+size in KiB before starting the mount. Explicit `0` disables kernel read-ahead.
+The setting applies to files opened after tuning completes. Already-open
+streams can retain their previous window. The window is per read stream
 and does not reserve that much memory for every small file. Large windows
 can waste I/O and page cache when many readers consume only part of a file.
 Directory prefetch and Drive9's own read cache have separate settings.
 
-After mounting, Drive9 writes and verifies the device's
+With the flag set, Linux mounts use a unique `drive9-<id>` source and the
+usual `fuse.drive9` type. Drive9 verifies the mount identity before updating
+and checking the device's
 `/sys/class/bdi/<major>:<minor>/read_ahead_kb`. This requires a writable
 sysfs attribute (usually root). If tuning is unavailable, Drive9 warns and
 keeps the mount running. No privilege change is required for normal mounts.
+
+The background command can return before tuning finishes. Once the worker
+reports that the mount is ready, check the log path printed by the command
+for earlier warnings. Use `--foreground` to see warnings in the terminal.
 
 ### Two-Tier Workspace State
 

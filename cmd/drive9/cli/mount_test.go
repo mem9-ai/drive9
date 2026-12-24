@@ -3497,9 +3497,12 @@ func TestMountCmdRejectsPublishedToolsOnObjectMount(t *testing.T) {
 }
 
 func TestMountCmdReadAheadKB(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Windows FUSE bridge does not support mounting")
+	}
 	old := mountFuse
 	t.Cleanup(func() { mountFuse = old })
-	for _, value := range []string{"", "0", "16384"} {
+	for _, value := range []string{"", "0", fmt.Sprint(os.Getpagesize() / 1024), "16384"} {
 		t.Run("value="+value, func(t *testing.T) {
 			var got *mountFuseOptions
 			mountFuse = func(opts *mountFuseOptions) error {
@@ -3524,6 +3527,27 @@ func TestMountCmdReadAheadKB(t *testing.T) {
 				t.Fatalf("expected explicit read-ahead %s KiB", value)
 			}
 		})
+	}
+}
+
+func TestMountCmdRejectsMisalignedReadAheadKBBeforeStartup(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux kernel page alignment")
+	}
+	oldBG, oldSup, oldFuse := startMountBackground, startMountSupervisedBackground, mountFuse
+	t.Cleanup(func() {
+		startMountBackground, startMountSupervisedBackground, mountFuse = oldBG, oldSup, oldFuse
+	})
+	unexpected := errors.New("misaligned read-ahead reached mount dispatch")
+	startMountBackground = func(mountBackgroundRequest) error { return unexpected }
+	startMountSupervisedBackground = func(mountSuperviseStartRequest) error { return unexpected }
+	mountFuse = func(*mountFuseOptions) error { return unexpected }
+	for _, mode := range []string{"--foreground", "--no-supervise=false", "--no-supervise"} {
+		err := MountCmd([]string{mode, "--mode=fuse", "--read-ahead-kb=1", "--server", "https://drive9.example", "--api-key", "sk-test", t.TempDir()})
+		want := fmt.Sprintf("--read-ahead-kb must be a multiple of the kernel page size (%d KiB)", os.Getpagesize()/1024)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: expected %q, got %v", mode, want, err)
+		}
 	}
 }
 

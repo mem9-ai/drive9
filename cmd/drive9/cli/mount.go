@@ -205,7 +205,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	flushDebounce := fs.Duration("flush-debounce", -1, "debounce window for small-file flush coalescing (default 2s, 0 disables)")
 	lookupRetryCount := fs.Int("lookup-retry-count", defaultFuseLookupRetryCount, "detached retries after transient Lookup/GetAttr stat failures (set 0 to disable)")
 	lookupRetryTimeout := fs.Duration("lookup-retry-timeout", defaultFuseLookupRetryTimeout, "timeout per detached Lookup/GetAttr stat retry (must be > 0 when set)")
-	readAhead := fs.String("read-ahead-kb", "", "Linux FUSE kernel read-ahead in KiB (omit to inherit, 0 disables, requires writable sysfs)")
+	readAhead := fs.String("read-ahead-kb", "", "Linux FUSE read-ahead in KiB for files opened after tuning (page-size multiple, 0 disables, omit to inherit, requires writable sysfs)")
 	readConcurrency := fs.Int("read-concurrency", defaultFuseReadConcurrency, "maximum concurrent backend reads issued by FUSE")
 	parallelReadConcurrency := fs.Int("parallel-read-concurrency", defaultFuseParallelReadConcurrency, "maximum concurrent block reads for one large FUSE read")
 	parallelReadBlockSize := fs.Int64("parallel-read-block-size-mb", defaultFuseParallelReadBlockSizeMB, "block size in MB for parallel large-file reads")
@@ -495,6 +495,12 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		n, err := strconv.ParseUint(*readAhead, 10, 32)
 		if err != nil {
 			return fmt.Errorf("drive9 mount: --read-ahead-kb must be a non-negative 32-bit integer")
+		}
+		if runtime.GOOS == "linux" {
+			pageKB := uint64(os.Getpagesize() / 1024)
+			if n%pageKB != 0 {
+				return fmt.Errorf("drive9 mount: --read-ahead-kb must be a multiple of the kernel page size (%d KiB)", pageKB)
+			}
 		}
 		kb := uint32(n)
 		readAheadKB = &kb
