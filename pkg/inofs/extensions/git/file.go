@@ -60,6 +60,7 @@ type sharedGitBuf struct {
 	committedGen uint64
 	fresh        bool
 	unlinked     bool
+	unlinkedErr  error
 	snapshotted  bool
 	unlinkedAttr inofs.Attr
 }
@@ -172,20 +173,69 @@ func (g *FS) sharedBufsForWorkspace(wsID string) []*sharedGitBuf {
 	return out
 }
 
-func (g *FS) snapshotSharedBufsForPath(ctx context.Context, w *workspace, rel string) error {
-	bufs := g.sharedBufsForPath(w.id, rel)
-	for _, sb := range bufs {
-		if err := sb.snapshotForUnlink(ctx); err != nil {
-			return err
+// beginUnlinkOrReplacePath snapshots all live open buffers targeting (w.id, rel)
+// and installs a per-(wsID, rel) mutation gate under g.bufMu so no late Open or
+// Create can acquire a shared buffer while the remote whiteout or replacement
+// PUT is in flight. If snapshotting any live buffer fails (e.g. ENOMEM or a
+// backing read error), it returns that error before installing the gate or
+// issuing any remote mutation.
+//
+// Caller MUST hold w.uploadMu and MUST NOT hold g.bufMu or sb.mu.
+// The returned release closure MUST be called (before releasing w.uploadMu) to
+// remove and close the gate on both success and error paths.
+func (g *FS) beginUnlinkOrReplacePath(ctx context.Context, w *workspace, rel string) (func(), error) {
+	key := pendingKey(w.id, rel)
+	for {
+		g.bufMu.Lock()
+		var needSnapshot []*sharedGitBuf
+		for _, sb := range g.inodeBufs {
+			sb.mu.Lock()
+			match := !sb.unlinked && sb.w != nil && sb.w.id == w.id && sb.rel == rel
+			needs := match && sb.refs > 0 && (!sb.snapshotted || sb.wb == nil || !sb.wb.CanMaterializeFull())
+			sb.mu.Unlock()
+			if needs {
+				needSnapshot = append(needSnapshot, sb)
+			}
 		}
+		if len(needSnapshot) > 0 {
+			g.bufMu.Unlock()
+			for _, sb := range needSnapshot {
+				if err := sb.snapshotForUnlink(ctx); err != nil {
+					return nil, err
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if g.mutatingPaths == nil {
+			g.mutatingPaths = make(map[string]chan struct{})
+		}
+		gate := make(chan struct{})
+		g.mutatingPaths[key] = gate
+		g.bufMu.Unlock()
+
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				g.bufMu.Lock()
+				if g.mutatingPaths[key] == gate {
+					delete(g.mutatingPaths, key)
+				}
+				g.bufMu.Unlock()
+				close(gate)
+			})
+		}, nil
 	}
-	return nil
 }
 
 // commitUnlinkOrReplaceLocalState atomically finalizes local state after a
 // remote Unlink whiteout or Rename destination overwrite succeeds:
-//  1. Snapshots any live open handle that raced in while the remote HTTP call
-//     was in flight (while w.overlay[rel] still holds the pre-mutation entry).
+//  1. Defense-in-depth: snapshots any live open buffer not yet fully
+//     snapshotted (while w.overlay[rel] still holds the pre-mutation entry);
+//     if a snapshot fails, records sb.unlinkedErr rather than silently turning
+//     later reads into 0-byte EOF.
 //  2. Under g.bufMu, marks all matching buffers unlinked, moves still-open
 //     buffers into g.unlinkedBufs (discarding zero-ref buffers), atomically
 //     sets w.overlay[rel] = entry while bumping g.latestPendingGen, and unlinks
@@ -198,7 +248,7 @@ func (g *FS) commitUnlinkOrReplaceLocalState(
 	rel, viewPath string,
 	entry overlayEntry,
 ) uint64 {
-	var tried map[*sharedGitBuf]struct{}
+	var snapErrs map[*sharedGitBuf]error
 	for {
 		g.bufMu.Lock()
 		var needSnapshot []*sharedGitBuf
@@ -213,20 +263,21 @@ func (g *FS) commitUnlinkOrReplaceLocalState(
 			}
 			matching = append(matching, sb)
 			if needs {
-				if _, already := tried[sb]; !already {
+				if _, failed := snapErrs[sb]; !failed {
 					needSnapshot = append(needSnapshot, sb)
 				}
 			}
 		}
 		if len(needSnapshot) > 0 {
 			g.bufMu.Unlock()
-			if tried == nil {
-				tried = make(map[*sharedGitBuf]struct{}, len(needSnapshot))
+			if snapErrs == nil {
+				snapErrs = make(map[*sharedGitBuf]error, len(needSnapshot))
 			}
 			snapCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			for _, sb := range needSnapshot {
-				tried[sb] = struct{}{}
-				_ = sb.snapshotForUnlink(snapCtx)
+				if err := sb.snapshotForUnlink(snapCtx); err != nil {
+					snapErrs[sb] = err
+				}
 			}
 			cancel()
 			continue
@@ -238,21 +289,40 @@ func (g *FS) commitUnlinkOrReplaceLocalState(
 		for _, sb := range matching {
 			sb.mu.Lock()
 			sb.unlinked = true
+			if err := snapErrs[sb]; err != nil {
+				sb.unlinkedErr = err
+			} else if sb.refs > 0 && (!sb.snapshotted || sb.wb == nil || !sb.wb.CanMaterializeFull()) {
+				sb.unlinkedErr = inofs.ErrStale
+			}
 			if sb.wb != nil {
 				sb.wb.LoadPart = nil
-			}
-			sz := int64(0)
-			if sb.wb != nil {
-				sz = sb.wb.Size()
 			}
 			if sb.unlinkedAttr.Ino == 0 {
 				mt := sb.mtime
 				if mt.IsZero() {
 					mt = w.cleanTreeMtime()
 				}
+				sz := int64(0)
+				if sb.wb != nil {
+					sz = sb.wb.Size()
+				} else if sb.unlinkedErr != nil && !sb.fresh {
+					if e, hit := w.lookup(rel); hit && e.Op == "upsert" {
+						if e.remote {
+							sz = e.size
+						} else {
+							sz = int64(len(e.Content))
+						}
+					} else if sb.treeSHA != "" {
+						if n, _, ok := w.treeLookup(rel); ok && n.ObjectSHA == sb.treeSHA && n.SizeBytes >= 0 {
+							sz = n.SizeBytes
+						}
+					}
+				}
 				sb.unlinkedAttr = inofs.Attr{
 					Ino:      sb.ino,
 					Kind:     inofs.KindRegular,
+					Size:     sz,
+					Blocks:   inofs.CalcBlocks(sz),
 					UID:      *g.cfg.DefaultUID,
 					GID:      *g.cfg.DefaultGID,
 					Atime:    mt,
@@ -261,8 +331,14 @@ func (g *FS) commitUnlinkOrReplaceLocalState(
 					Revision: 1,
 				}
 			}
-			sb.unlinkedAttr.Size = sz
-			sb.unlinkedAttr.Blocks = inofs.CalcBlocks(sz)
+			if sb.wb != nil {
+				sz := sb.wb.Size()
+				sb.unlinkedAttr.Size = sz
+				sb.unlinkedAttr.Blocks = inofs.CalcBlocks(sz)
+			} else if sb.unlinkedErr == nil {
+				sb.unlinkedAttr.Size = 0
+				sb.unlinkedAttr.Blocks = 0
+			}
 			sb.unlinkedAttr.Mode = sb.mode
 			sb.unlinkedAttr.Nlink = 0
 			if !sb.mtime.IsZero() && !sb.mtime.Equal(sb.unlinkedAttr.Mtime) {
@@ -386,22 +462,44 @@ func (g *FS) abortNewSharedBuf(sb *sharedGitBuf, writable bool) {
 }
 
 func (g *FS) acquireSharedBuf(
+	ctx context.Context,
 	w *workspace,
 	ino, innerIno uint64,
 	viewPath, rel string,
 	flags, mode uint32,
 	newlyCreated bool,
 ) (sb *sharedGitBuf, createdNew bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	writable := inofs.IsWriteFlags(flags)
 	isCreate := flags&uint32(os.O_CREATE) != 0
 	wantTrunc := writable && flags&uint32(os.O_TRUNC) != 0
 
-	g.bufMu.Lock()
-	defer g.bufMu.Unlock()
-
-	if node, ok := g.nodeForIno(ino); ok && node.unlinked {
-		return nil, false, inofs.ErrNotFound
+	for {
+		g.bufMu.Lock()
+		if node, ok := g.nodeForIno(ino); ok {
+			if node.unlinked {
+				g.bufMu.Unlock()
+				return nil, false, inofs.ErrNotFound
+			}
+			if node.rel != "" {
+				rel = node.rel
+				viewPath = node.viewPath
+			}
+		}
+		if gate := g.mutatingPaths[pendingKey(w.id, rel)]; gate != nil {
+			g.bufMu.Unlock()
+			select {
+			case <-gate:
+				continue
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			}
+		}
+		break
 	}
+	defer g.bufMu.Unlock()
 
 	if g.inodeBufs == nil {
 		g.inodeBufs = make(map[uint64]*sharedGitBuf)
@@ -471,7 +569,7 @@ func (g *FS) acquireSharedBuf(
 	if sb.mode == 0 {
 		sb.mode = 0o644
 	}
-	if newlyCreated || wantTrunc {
+	if fresh {
 		sb.dirty = true
 		sb.dirtyGen = 1
 	}
@@ -491,7 +589,7 @@ func (g *FS) openWorkspaceHandle(
 	writable := inofs.IsWriteFlags(flags)
 	wantTrunc := writable && flags&uint32(os.O_TRUNC) != 0
 
-	sb, createdNew, err := g.acquireSharedBuf(w, ino, innerIno, viewPath, rel, flags, mode, newlyCreated)
+	sb, createdNew, err := g.acquireSharedBuf(ctx, w, ino, innerIno, viewPath, rel, flags, mode, newlyCreated)
 	if err != nil {
 		return nil, err
 	}
@@ -566,7 +664,7 @@ func (sb *sharedGitBuf) attr(ctx context.Context) inofs.Attr {
 				Revision: 1,
 			}
 		}
-		size := int64(0)
+		size := a.Size
 		if hasBuf {
 			size = bufSize
 		}
@@ -753,6 +851,10 @@ func (sb *sharedGitBuf) readAt(ctx context.Context, off int64, dst []byte) (int,
 	sb.mu.Lock()
 	defer sb.mu.Unlock()
 
+	if sb.unlinked && sb.unlinkedErr != nil {
+		return 0, sb.unlinkedErr
+	}
+
 	if sb.wb != nil {
 		if off >= sb.wb.Size() {
 			return 0, nil
@@ -813,6 +915,10 @@ func (sb *sharedGitBuf) writeAt(ctx context.Context, off int64, data []byte, fla
 		return 0, inofs.ErrInvalid
 	}
 	sb.mu.Lock()
+	if sb.unlinked && sb.unlinkedErr != nil {
+		sb.mu.Unlock()
+		return 0, sb.unlinkedErr
+	}
 	if err := sb.ensureBufferLocked(ctx); err != nil {
 		sb.mu.Unlock()
 		return 0, err
@@ -894,6 +1000,10 @@ func (sb *sharedGitBuf) applySetAttr(ctx context.Context, req inofs.SetAttrReque
 		return inofs.Attr{}, inofs.ErrInvalid
 	}
 	sb.mu.Lock()
+	if req.Size != nil && sb.unlinked && sb.unlinkedErr != nil {
+		sb.mu.Unlock()
+		return inofs.Attr{}, sb.unlinkedErr
+	}
 	mutated := false
 	if req.Size != nil {
 		size := *req.Size

@@ -11,7 +11,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
@@ -43,9 +45,10 @@ func assertNoSharedBufs(t *testing.T, g *FS, budget *membudget.Budget) {
 	g.bufMu.Lock()
 	n := len(g.inodeBufs)
 	nu := len(g.unlinkedBufs)
+	nm := len(g.mutatingPaths)
 	g.bufMu.Unlock()
-	if n != 0 || nu != 0 {
-		t.Fatalf("expected 0 live/unlinked shared buffers after close, got inodeBufs=%d unlinkedBufs=%d", n, nu)
+	if n != 0 || nu != 0 || nm != 0 {
+		t.Fatalf("expected 0 live/unlinked shared buffers and mutating gates after close, got inodeBufs=%d unlinkedBufs=%d mutatingPaths=%d", n, nu, nm)
 	}
 	if budget != nil && budget.Used() != 0 {
 		t.Fatalf("expected memory budget used == 0 after close, got %d", budget.Used())
@@ -1853,6 +1856,840 @@ func TestWritebackStaleFlushDoesNotResurrectUnlinkedFile(t *testing.T) {
 		}
 		if got := putSeq.Load(); got != 2 {
 			t.Fatalf("expected exactly 2 overlay POSTs (failed flush + whiteout), got %d", got)
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
+}
+
+type failingReadFS struct {
+	inofs.BaseFS
+	failRead atomic.Bool
+	err      error
+}
+
+func (f *failingReadFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+	if f.failRead.Load() {
+		return 0, f.err
+	}
+	return f.BaseFS.ReadAt(ctx, ino, off, dst)
+}
+
+func TestLateOpenDuringRemoteUnlinkAndRenameWithSnapshotFailure(t *testing.T) {
+	type openResult struct {
+		h   inofs.File
+		err error
+	}
+
+	t.Run("late_open_blocks_during_unlink_success", func(t *testing.T) {
+		ctx := context.Background()
+		mock := &mockGitServer{
+			trees:    make(map[string]map[string][]client.GitTreeNode),
+			overlays: make(map[string]map[string]client.GitOverlayEntry),
+			states:   make(map[string]client.GitState),
+			packs:    make(map[string][]client.GitObjectPack),
+		}
+		const wsID = "ws-late-unlink-ok"
+		const origContent = "important-original-payload"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "target.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: []byte(origContent),
+		})
+
+		var putSeq atomic.Int32
+		putStarted := make(chan struct{})
+		releasePut := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockPut := func() { releaseOnce.Do(func() { close(releasePut) }) }
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay") {
+				if putSeq.Add(1) == 1 {
+					close(putStarted)
+					<-releasePut
+				}
+			}
+			mock.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(unlockPut)
+
+		// Enforced 64-byte budget would reject any writebuffer allocation with ENOMEM
+		// if a late Open slipped in while the remote whiteout PUT was in flight.
+		budget := membudget.New(64, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "close-sync",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		targetAttr, err := g.Lookup(ctx, repoAttr.Ino, "target.txt")
+		if err != nil {
+			t.Fatalf("Lookup(target.txt): %v", err)
+		}
+
+		// Confirm NO pre-existing open buffer before Unlink starts.
+		g.bufMu.Lock()
+		preBufs := len(g.inodeBufs)
+		g.bufMu.Unlock()
+		if preBufs != 0 {
+			t.Fatalf("expected 0 pre-existing open buffers, got %d", preBufs)
+		}
+
+		unlinkErrCh := make(chan error, 1)
+		go func() {
+			unlinkErrCh <- g.Unlink(ctx, repoAttr.Ino, "target.txt")
+		}()
+		<-putStarted
+
+		g.bufMu.Lock()
+		_, hasGate := g.mutatingPaths[pendingKey(wsID, "target.txt")]
+		g.bufMu.Unlock()
+		if !hasGate {
+			t.Fatal("expected mutatingPaths gate to be armed while remote Unlink PUT is in flight")
+		}
+
+		openResCh := make(chan openResult, 1)
+		go func() {
+			h, oerr := g.Open(ctx, targetAttr.Ino, uint32(os.O_RDONLY))
+			openResCh <- openResult{h: h, err: oerr}
+		}()
+
+		// Verify Open remains gated while remote PUT is in flight and creates no buffer.
+		select {
+		case res := <-openResCh:
+			if res.h != nil {
+				_ = res.h.Release(ctx)
+			}
+			t.Fatalf("late Open returned while remote whiteout PUT was still in flight: %+v", res)
+		case <-time.After(30 * time.Millisecond):
+		}
+		g.bufMu.Lock()
+		midBufs := len(g.inodeBufs)
+		g.bufMu.Unlock()
+		if midBufs != 0 {
+			t.Fatalf("expected 0 buffers created while Unlink gate is held, got %d", midBufs)
+		}
+
+		// A gated Open whose context is canceled must wake up immediately with context.Canceled.
+		cancelCtx, cancelOpen := context.WithCancel(ctx)
+		cancelResCh := make(chan openResult, 1)
+		go func() {
+			h, oerr := g.Open(cancelCtx, targetAttr.Ino, uint32(os.O_RDONLY))
+			cancelResCh <- openResult{h: h, err: oerr}
+		}()
+		time.Sleep(10 * time.Millisecond)
+		cancelOpen()
+		cancelRes := <-cancelResCh
+		if !errors.Is(cancelRes.err, context.Canceled) || cancelRes.h != nil {
+			t.Fatalf("canceled gated Open = (%v, %v), want (nil, context.Canceled)", cancelRes.h, cancelRes.err)
+		}
+
+		// Release remote whiteout PUT (succeeds).
+		unlockPut()
+		if err := <-unlinkErrCh; err != nil {
+			t.Fatalf("Unlink: %v", err)
+		}
+
+		res := <-openResCh
+		if !errors.Is(res.err, inofs.ErrNotFound) || res.h != nil {
+			if res.h != nil {
+				_ = res.h.Release(ctx)
+			}
+			t.Fatalf("late Open after Unlink succeeded = (%v, %v), want (nil, ErrNotFound)", res.h, res.err)
+		}
+		if _, err := g.Lookup(ctx, repoAttr.Ino, "target.txt"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("Lookup(target.txt) after Unlink = %v, want ErrNotFound", err)
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
+
+	t.Run("late_open_succeeds_intact_when_unlink_put_fails", func(t *testing.T) {
+		ctx := context.Background()
+		mock := &mockGitServer{
+			trees:    make(map[string]map[string][]client.GitTreeNode),
+			overlays: make(map[string]map[string]client.GitOverlayEntry),
+			states:   make(map[string]client.GitState),
+			packs:    make(map[string][]client.GitObjectPack),
+		}
+		const wsID = "ws-late-unlink-fail"
+		const origContent = "important-original-payload"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "target.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: []byte(origContent),
+		})
+
+		var putSeq atomic.Int32
+		putStarted := make(chan struct{})
+		releasePut := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockPut := func() { releaseOnce.Do(func() { close(releasePut) }) }
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay") {
+				if putSeq.Add(1) == 1 {
+					close(putStarted)
+					<-releasePut
+					http.Error(w, "overlay unavailable", http.StatusServiceUnavailable)
+					return
+				}
+			}
+			mock.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(unlockPut)
+
+		budget := membudget.New(64, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "close-sync",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		targetAttr, err := g.Lookup(ctx, repoAttr.Ino, "target.txt")
+		if err != nil {
+			t.Fatalf("Lookup(target.txt): %v", err)
+		}
+
+		unlinkErrCh := make(chan error, 1)
+		go func() {
+			unlinkErrCh <- g.Unlink(ctx, repoAttr.Ino, "target.txt")
+		}()
+		<-putStarted
+
+		openResCh := make(chan openResult, 1)
+		go func() {
+			h, oerr := g.Open(ctx, targetAttr.Ino, uint32(os.O_RDONLY))
+			openResCh <- openResult{h: h, err: oerr}
+		}()
+
+		select {
+		case res := <-openResCh:
+			if res.h != nil {
+				_ = res.h.Release(ctx)
+			}
+			t.Fatalf("late Open returned while remote whiteout PUT was still in flight: %+v", res)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		// Fail the remote whiteout PUT.
+		unlockPut()
+		if err := <-unlinkErrCh; err == nil {
+			t.Fatal("expected Unlink to fail when remote PUT returns 503")
+		}
+
+		res := <-openResCh
+		if res.err != nil || res.h == nil {
+			t.Fatalf("late Open after failed Unlink = (%v, %v), want valid handle", res.h, res.err)
+		}
+		if got := readHandleAll(t, res.h); got != origContent {
+			_ = res.h.Release(ctx)
+			t.Fatalf("late handle ReadAt after failed Unlink = %q, want %q", got, origContent)
+		}
+		if st, err := g.GetAttr(ctx, targetAttr.Ino); err != nil || st.Size != int64(len(origContent)) || st.Nlink != 1 {
+			_ = res.h.Release(ctx)
+			t.Fatalf("GetAttr after failed Unlink = (%+v, %v), want Size=%d Nlink=1", st, err, len(origContent))
+		}
+		if err := res.h.Release(ctx); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
+
+	t.Run("late_open_blocks_during_rename_overwrite", func(t *testing.T) {
+		for _, failPut := range []bool{false, true} {
+			name := "put_succeeds"
+			if failPut {
+				name = "put_fails"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				mock := &mockGitServer{
+					trees:    make(map[string]map[string][]client.GitTreeNode),
+					overlays: make(map[string]map[string]client.GitOverlayEntry),
+					states:   make(map[string]client.GitState),
+					packs:    make(map[string][]client.GitObjectPack),
+				}
+				const wsID = "ws-late-rename"
+				const origDst = "original-dst-payload"
+				const newSrc = "replacement-src-payload"
+				mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+				mock.setOverlay(wsID, client.GitOverlayEntry{
+					Path:    "dst.txt",
+					Op:      "upsert",
+					Kind:    "file",
+					Mode:    "100644",
+					Content: []byte(origDst),
+				})
+				mock.setOverlay(wsID, client.GitOverlayEntry{
+					Path:    "src.txt",
+					Op:      "upsert",
+					Kind:    "file",
+					Mode:    "100644",
+					Content: []byte(newSrc),
+				})
+
+				var putSeq atomic.Int32
+				putStarted := make(chan struct{})
+				releasePut := make(chan struct{})
+				var releaseOnce sync.Once
+				unlockPut := func() { releaseOnce.Do(func() { close(releasePut) }) }
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay") {
+						if putSeq.Add(1) == 1 {
+							close(putStarted)
+							<-releasePut
+							if failPut {
+								http.Error(w, "overlay unavailable", http.StatusServiceUnavailable)
+								return
+							}
+						}
+					}
+					mock.ServeHTTP(w, r)
+				}))
+				t.Cleanup(srv.Close)
+				t.Cleanup(unlockPut)
+
+				budget := membudget.New(64, membudget.ModeEnforce, nil)
+				g, err := New(inofs.NewMemFS(), Config{
+					Client:     client.New(srv.URL, ""),
+					SyncPolicy: "close-sync",
+					Budget:     budget,
+				})
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				if err := g.Start(ctx); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				defer func() { _ = g.Stop(ctx) }()
+
+				repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+				if err != nil {
+					t.Fatalf("Lookup(repo): %v", err)
+				}
+				dstAttr, err := g.Lookup(ctx, repoAttr.Ino, "dst.txt")
+				if err != nil {
+					t.Fatalf("Lookup(dst.txt): %v", err)
+				}
+
+				renameErrCh := make(chan error, 1)
+				go func() {
+					renameErrCh <- g.Rename(ctx, repoAttr.Ino, "src.txt", repoAttr.Ino, "dst.txt", 0)
+				}()
+				<-putStarted
+
+				g.bufMu.Lock()
+				_, hasGate := g.mutatingPaths[pendingKey(wsID, "dst.txt")]
+				midBufs := len(g.inodeBufs)
+				g.bufMu.Unlock()
+				if !hasGate || midBufs != 0 {
+					t.Fatalf("expected gate armed with 0 buffers during Rename PUT, hasGate=%v bufs=%d", hasGate, midBufs)
+				}
+
+				openResCh := make(chan openResult, 1)
+				go func() {
+					h, oerr := g.Open(ctx, dstAttr.Ino, uint32(os.O_RDONLY))
+					openResCh <- openResult{h: h, err: oerr}
+				}()
+
+				select {
+				case res := <-openResCh:
+					if res.h != nil {
+						_ = res.h.Release(ctx)
+					}
+					t.Fatalf("late Open returned while Rename replacement PUT was still in flight: %+v", res)
+				case <-time.After(30 * time.Millisecond):
+				}
+
+				unlockPut()
+				renameErr := <-renameErrCh
+				res := <-openResCh
+
+				if failPut {
+					if renameErr == nil {
+						t.Fatal("expected Rename to fail when replacement PUT returns 503")
+					}
+					if res.err != nil || res.h == nil {
+						t.Fatalf("late Open after failed Rename = (%v, %v), want valid handle", res.h, res.err)
+					}
+					if got := readHandleAll(t, res.h); got != origDst {
+						_ = res.h.Release(ctx)
+						t.Fatalf("late handle ReadAt after failed Rename = %q, want %q", got, origDst)
+					}
+					if st, err := g.GetAttr(ctx, dstAttr.Ino); err != nil || st.Size != int64(len(origDst)) || st.Nlink != 1 {
+						_ = res.h.Release(ctx)
+						t.Fatalf("GetAttr after failed Rename = (%+v, %v), want Size=%d Nlink=1", st, err, len(origDst))
+					}
+					if err := res.h.Release(ctx); err != nil {
+						t.Fatalf("Release: %v", err)
+					}
+				} else {
+					if renameErr != nil {
+						t.Fatalf("Rename: %v", renameErr)
+					}
+					if !errors.Is(res.err, inofs.ErrNotFound) || res.h != nil {
+						if res.h != nil {
+							_ = res.h.Release(ctx)
+						}
+						t.Fatalf("late Open on replaced dst inode after Rename = (%v, %v), want (nil, ErrNotFound)", res.h, res.err)
+					}
+					curDst, err := g.Lookup(ctx, repoAttr.Ino, "dst.txt")
+					if err != nil {
+						t.Fatalf("Lookup(dst.txt) after Rename: %v", err)
+					}
+					if got := string(readAllAt(t, g, curDst.Ino)); got != newSrc {
+						t.Fatalf("replacement dst.txt = %q, want %q", got, newSrc)
+					}
+				}
+				assertNoSharedBufs(t, g, budget)
+			})
+		}
+	})
+
+	t.Run("existing_cold_handle_snapshot_enomem_aborts_unlink_and_keeps_data", func(t *testing.T) {
+		ctx := context.Background()
+		mock := &mockGitServer{
+			trees:    make(map[string]map[string][]client.GitTreeNode),
+			overlays: make(map[string]map[string]client.GitOverlayEntry),
+			states:   make(map[string]client.GitState),
+			packs:    make(map[string][]client.GitObjectPack),
+		}
+		const wsID = "ws-snapshot-enomem"
+		const origDst = "important-original-payload"
+		const newSrc = "replacement-src-payload"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "dst.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: []byte(origDst),
+		})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "src.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: []byte(newSrc),
+		})
+
+		var overlayPuts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay") {
+				overlayPuts.Add(1)
+			}
+			mock.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		tinyBudget := membudget.New(64, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "close-sync",
+			Budget:     tinyBudget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		dstAttr, err := g.Lookup(ctx, repoAttr.Ino, "dst.txt")
+		if err != nil {
+			t.Fatalf("Lookup(dst.txt): %v", err)
+		}
+
+		// Cold O_RDONLY open (no writebuffer allocated yet).
+		hCold, err := g.Open(ctx, dstAttr.Ino, uint32(os.O_RDONLY))
+		if err != nil {
+			t.Fatalf("Open(dst.txt): %v", err)
+		}
+
+		// Unlink must abort with ENOMEM BEFORE issuing any remote PUT.
+		if err := g.Unlink(ctx, repoAttr.Ino, "dst.txt"); !errors.Is(err, syscall.ENOMEM) {
+			t.Fatalf("Unlink under tiny budget = %v, want ENOMEM", err)
+		}
+		if got := overlayPuts.Load(); got != 0 {
+			t.Fatalf("expected 0 remote PUTs after Unlink snapshot ENOMEM, got %d", got)
+		}
+		if ov := mock.overlaySnapshot(wsID)["dst.txt"]; ov.Op != "upsert" || string(ov.Content) != origDst {
+			t.Fatalf("server overlay after failed Unlink = %+v, want intact %q", ov, origDst)
+		}
+		if got := readHandleAll(t, hCold); got != origDst {
+			t.Fatalf("hCold.ReadAt after failed Unlink = %q, want %q", got, origDst)
+		}
+
+		// Overwriting Rename must ALSO abort with ENOMEM BEFORE issuing any remote PUT.
+		if err := g.Rename(ctx, repoAttr.Ino, "src.txt", repoAttr.Ino, "dst.txt", 0); !errors.Is(err, syscall.ENOMEM) {
+			t.Fatalf("Rename overwrite under tiny budget = %v, want ENOMEM", err)
+		}
+		if got := overlayPuts.Load(); got != 0 {
+			t.Fatalf("expected 0 remote PUTs after Rename snapshot ENOMEM, got %d", got)
+		}
+		if ov := mock.overlaySnapshot(wsID)["dst.txt"]; ov.Op != "upsert" || string(ov.Content) != origDst {
+			t.Fatalf("server overlay after failed Rename = %+v, want intact %q", ov, origDst)
+		}
+		if st, err := g.Lookup(ctx, repoAttr.Ino, "dst.txt"); err != nil || st.Ino != dstAttr.Ino || st.Size != int64(len(origDst)) {
+			t.Fatalf("Lookup(dst.txt) after failed Rename = (%+v, %v), want intact Ino=%d Size=%d", st, err, dstAttr.Ino, len(origDst))
+		}
+		if got := readHandleAll(t, hCold); got != origDst {
+			t.Fatalf("hCold.ReadAt after failed Rename = %q, want %q", got, origDst)
+		}
+
+		// Relaxing the budget allows Rename to succeed while preserving hCold's original data.
+		largeBudget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g.SetMemoryBudget(largeBudget)
+		if err := g.Rename(ctx, repoAttr.Ino, "src.txt", repoAttr.Ino, "dst.txt", 0); err != nil {
+			t.Fatalf("Rename after relaxing budget: %v", err)
+		}
+		if got := readHandleAll(t, hCold); got != origDst {
+			t.Fatalf("hCold.ReadAt after Rename = %q, want %q", got, origDst)
+		}
+		if st, err := g.GetAttr(ctx, dstAttr.Ino); err != nil || st.Size != int64(len(origDst)) || st.Nlink != 0 {
+			t.Fatalf("GetAttr(old dst) after Rename = (%+v, %v), want Size=%d Nlink=0", st, err, len(origDst))
+		}
+		if err := hCold.Release(ctx); err != nil {
+			t.Fatalf("hCold.Release: %v", err)
+		}
+
+		// Verify Unlink recovery path as well on the replacement file.
+		newDstAttr, err := g.Lookup(ctx, repoAttr.Ino, "dst.txt")
+		if err != nil {
+			t.Fatalf("Lookup(new dst.txt): %v", err)
+		}
+		hCold2, err := g.Open(ctx, newDstAttr.Ino, uint32(os.O_RDONLY))
+		if err != nil {
+			t.Fatalf("Open(new dst.txt): %v", err)
+		}
+		putsBefore := overlayPuts.Load()
+		g.SetMemoryBudget(tinyBudget)
+		if err := g.Unlink(ctx, repoAttr.Ino, "dst.txt"); !errors.Is(err, syscall.ENOMEM) {
+			t.Fatalf("Unlink(new dst.txt) under tiny budget = %v, want ENOMEM", err)
+		}
+		if overlayPuts.Load() != putsBefore {
+			t.Fatalf("expected no remote PUT on second Unlink ENOMEM")
+		}
+		g.SetMemoryBudget(largeBudget)
+		if err := g.Unlink(ctx, repoAttr.Ino, "dst.txt"); err != nil {
+			t.Fatalf("Unlink(new dst.txt) after relaxing budget: %v", err)
+		}
+		if got := readHandleAll(t, hCold2); got != newSrc {
+			t.Fatalf("hCold2.ReadAt after Unlink = %q, want %q", got, newSrc)
+		}
+		if err := hCold2.Release(ctx); err != nil {
+			t.Fatalf("hCold2.Release: %v", err)
+		}
+		assertNoSharedBufs(t, g, largeBudget)
+		if tinyBudget.Used() != 0 {
+			t.Fatalf("expected tinyBudget.Used() == 0, got %d", tinyBudget.Used())
+		}
+	})
+
+	t.Run("existing_cold_handle_partial_hydration_failure_aborts_unlink_and_keeps_data", func(t *testing.T) {
+		ctx := context.Background()
+		mock := &mockGitServer{
+			trees:    make(map[string]map[string][]client.GitTreeNode),
+			overlays: make(map[string]map[string]client.GitOverlayEntry),
+			states:   make(map[string]client.GitState),
+			packs:    make(map[string][]client.GitObjectPack),
+		}
+		const wsID = "ws-hydration-fail"
+		const origContent = "lazy-inner-backing-data"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+
+		mem := inofs.NewMemFS()
+		repoMem, err := mem.Mkdir(ctx, inofs.RootIno, "repo", 0o755)
+		if err != nil {
+			t.Fatalf("mem.Mkdir: %v", err)
+		}
+		_, mf, err := mem.Create(ctx, repoMem.Ino, "inner.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR))
+		if err != nil {
+			t.Fatalf("mem.Create: %v", err)
+		}
+		if _, err := mf.WriteAt(ctx, 0, []byte(origContent)); err != nil {
+			t.Fatalf("mem.WriteAt: %v", err)
+		}
+		if err := mf.Release(ctx); err != nil {
+			t.Fatalf("mem.Release: %v", err)
+		}
+
+		readInjectErr := errors.New("injected inner read failure")
+		inner := &failingReadFS{BaseFS: inofs.BaseFS{Inner: mem}, err: readInjectErr}
+
+		var overlayPuts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay") {
+				overlayPuts.Add(1)
+			}
+			mock.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(inner, Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "close-sync",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		innerAttr, err := g.Lookup(ctx, repoAttr.Ino, "inner.txt")
+		if err != nil {
+			t.Fatalf("Lookup(inner.txt): %v", err)
+		}
+
+		hCold, err := g.Open(ctx, innerAttr.Ino, uint32(os.O_RDONLY))
+		if err != nil {
+			t.Fatalf("Open(inner.txt): %v", err)
+		}
+
+		inner.failRead.Store(true)
+		if err := g.Unlink(ctx, repoAttr.Ino, "inner.txt"); !errors.Is(err, readInjectErr) {
+			t.Fatalf("Unlink with hydration ReadAt failure = %v, want %v", err, readInjectErr)
+		}
+		if overlayPuts.Load() != 0 {
+			t.Fatalf("expected 0 remote PUTs after hydration failure, got %d", overlayPuts.Load())
+		}
+
+		// Once transient inner read failure clears, backing data and Unlink succeed intact.
+		inner.failRead.Store(false)
+		if got := readHandleAll(t, hCold); got != origContent {
+			t.Fatalf("hCold.ReadAt after failed hydration = %q, want %q", got, origContent)
+		}
+		if err := g.Unlink(ctx, repoAttr.Ino, "inner.txt"); err != nil {
+			t.Fatalf("Unlink after hydration recovery: %v", err)
+		}
+		if got := readHandleAll(t, hCold); got != origContent {
+			t.Fatalf("hCold.ReadAt after recovered Unlink = %q, want %q", got, origContent)
+		}
+		if st, err := g.GetAttr(ctx, innerAttr.Ino); err != nil || st.Size != int64(len(origContent)) || st.Nlink != 0 {
+			t.Fatalf("GetAttr after recovered Unlink = (%+v, %v), want Size=%d Nlink=0", st, err, len(origContent))
+		}
+		if err := hCold.Release(ctx); err != nil {
+			t.Fatalf("hCold.Release: %v", err)
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
+
+	t.Run("defensive_commit_records_snapshot_error_instead_of_eof", func(t *testing.T) {
+		ctx := context.Background()
+		mock, srv := newMockGitServer(t)
+		const wsID = "ws-defensive-err"
+		const origContent = "defensive-payload"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "def.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: []byte(origContent),
+		})
+
+		tinyBudget := membudget.New(64, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "close-sync",
+			Budget:     tinyBudget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		defAttr, err := g.Lookup(ctx, repoAttr.Ino, "def.txt")
+		if err != nil {
+			t.Fatalf("Lookup(def.txt): %v", err)
+		}
+
+		hCold, err := g.Open(ctx, defAttr.Ino, uint32(os.O_RDONLY))
+		if err != nil {
+			t.Fatalf("Open(def.txt): %v", err)
+		}
+
+		w := g.workspaceByID(wsID)
+		if w == nil {
+			t.Fatal("missing workspace")
+		}
+		w.uploadMu.Lock()
+		g.commitUnlinkOrReplaceLocalState(ctx, w, "def.txt", "/repo/def.txt", overlayEntry{Op: "whiteout", Kind: "file"})
+		w.uploadMu.Unlock()
+
+		// Must report the snapshot error rather than silent 0-byte EOF, and must
+		// retain the original non-zero size in Attr.
+		buf := make([]byte, 32)
+		if n, rerr := hCold.ReadAt(ctx, 0, buf); !errors.Is(rerr, syscall.ENOMEM) || n != 0 {
+			t.Fatalf("hCold.ReadAt after defensive snapshot failure = (%d, %v), want (0, ENOMEM)", n, rerr)
+		}
+		if st, err := g.GetAttr(ctx, defAttr.Ino); err != nil || st.Size != int64(len(origContent)) || st.Nlink != 0 {
+			t.Fatalf("GetAttr after defensive snapshot failure = (%+v, %v), want Size=%d Nlink=0", st, err, len(origContent))
+		}
+		if err := hCold.Release(ctx); err != nil {
+			t.Fatalf("hCold.Release: %v", err)
+		}
+		assertNoSharedBufs(t, g, tinyBudget)
+	})
+
+	t.Run("concurrent_create_recreates_fresh_inode_after_gated_unlink", func(t *testing.T) {
+		ctx := context.Background()
+		mock := &mockGitServer{
+			trees:    make(map[string]map[string][]client.GitTreeNode),
+			overlays: make(map[string]map[string]client.GitOverlayEntry),
+			states:   make(map[string]client.GitState),
+			packs:    make(map[string][]client.GitObjectPack),
+		}
+		const wsID = "ws-late-create-unlink"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "target.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: []byte("original-before-unlink"),
+		})
+
+		var putSeq atomic.Int32
+		putStarted := make(chan struct{})
+		releasePut := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockPut := func() { releaseOnce.Do(func() { close(releasePut) }) }
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay") {
+				if putSeq.Add(1) == 1 {
+					close(putStarted)
+					<-releasePut
+				}
+			}
+			mock.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(unlockPut)
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "close-sync",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		oldAttr, err := g.Lookup(ctx, repoAttr.Ino, "target.txt")
+		if err != nil {
+			t.Fatalf("Lookup(target.txt): %v", err)
+		}
+
+		unlinkErrCh := make(chan error, 1)
+		go func() {
+			unlinkErrCh <- g.Unlink(ctx, repoAttr.Ino, "target.txt")
+		}()
+		<-putStarted
+
+		type createResult struct {
+			attr inofs.Attr
+			h    inofs.File
+			err  error
+		}
+		createResCh := make(chan createResult, 1)
+		go func() {
+			attr, h, cerr := g.Create(ctx, repoAttr.Ino, "target.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR))
+			createResCh <- createResult{attr: attr, h: h, err: cerr}
+		}()
+
+		select {
+		case res := <-createResCh:
+			if res.h != nil {
+				_ = res.h.Release(ctx)
+			}
+			t.Fatalf("concurrent Create returned while Unlink PUT was still in flight: %+v", res)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		unlockPut()
+		if err := <-unlinkErrCh; err != nil {
+			t.Fatalf("Unlink: %v", err)
+		}
+
+		res := <-createResCh
+		if res.err != nil || res.h == nil {
+			t.Fatalf("concurrent Create after Unlink = (%+v, %v, %v), want fresh handle", res.attr, res.h, res.err)
+		}
+		if res.attr.Ino == oldAttr.Ino {
+			_ = res.h.Release(ctx)
+			t.Fatalf("recreated file reused unlinked inode %d", oldAttr.Ino)
+		}
+		if _, err := res.h.WriteAt(ctx, 0, []byte("recreated")); err != nil {
+			_ = res.h.Release(ctx)
+			t.Fatalf("WriteAt: %v", err)
+		}
+		if err := res.h.Release(ctx); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+		if got := string(readAllAt(t, g, res.attr.Ino)); got != "recreated" {
+			t.Fatalf("recreated target.txt = %q, want %q", got, "recreated")
 		}
 		assertNoSharedBufs(t, g, budget)
 	})

@@ -2678,10 +2678,6 @@ func buildStageRecordMeta(
 		if tn.exclusive {
 			m.Flags |= stageFlagExclusive
 		}
-		if !tn.mtime.IsZero() && tn.mtime.UnixMilli() > 0 {
-			m.Mtime = tn.mtime
-			m.Flags |= stageFlagHasCreateMtime
-		}
 	} else {
 		nodeID, ok := resolver.ResolveNodeID(resolved)
 		if !ok {
@@ -2750,13 +2746,6 @@ func buildStageRecordMeta(
 		if dm.mtime != nil {
 			m.Flags |= stageFlagHasMtime
 			m.Mtime = *dm.mtime
-			if isTemp {
-				if !m.Mtime.IsZero() && m.Mtime.UnixMilli() > 0 {
-					m.Flags |= stageFlagHasCreateMtime
-				} else {
-					m.Flags &^= stageFlagHasCreateMtime
-				}
-			}
 		}
 		if dm.ctime != nil {
 			m.Flags |= stageFlagHasCtime

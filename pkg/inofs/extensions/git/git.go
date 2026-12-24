@@ -351,15 +351,18 @@ type FS struct {
 	stopAttempt  *gitStopAttempt
 	bgRestoreSem chan struct{}
 
-	// bufMu protects inodeBufs (live linked buffers) and unlinkedBufs
+	// bufMu protects inodeBufs (live linked buffers), unlinkedBufs
 	// (detached buffers kept alive while open handles still reference an
-	// unlinked or overwritten inode).
+	// unlinked or overwritten inode), and mutatingPaths (per-(wsID, rel)
+	// gates held across remote Unlink/Rename-overwrite PUTs so late opens
+	// cannot slip in without a verified snapshot).
 	// Strict lock hierarchy across git:
 	//   sb.commitMu -> w.uploadMu -> g.bufMu -> sb.mu -> w.mu -> g.pendingMu
 	//   (g.nodeMu is also a leaf lock below g.bufMu / sb.mu)
-	bufMu        sync.Mutex
-	inodeBufs    map[uint64]*sharedGitBuf
-	unlinkedBufs map[uint64]*sharedGitBuf
+	bufMu         sync.Mutex
+	inodeBufs     map[uint64]*sharedGitBuf
+	unlinkedBufs  map[uint64]*sharedGitBuf
+	mutatingPaths map[string]chan struct{}
 	// openHandles tracks every open gitFile descriptor (ViewSwitchRefusal).
 	openHandles sync.Map
 
@@ -412,6 +415,7 @@ func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 		gitLockOwners: make(map[uint64]map[uint64]struct{}),
 		inodeBufs:     make(map[uint64]*sharedGitBuf),
 		unlinkedBufs:  make(map[uint64]*sharedGitBuf),
+		mutatingPaths: make(map[string]chan struct{}),
 		bgRestoreSem:  make(chan struct{}, 2),
 		blobCache:     make(map[string][]byte),
 	}

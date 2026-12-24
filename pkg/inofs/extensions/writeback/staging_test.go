@@ -73,314 +73,536 @@ func (g *gatedBatchCreateFS) Lookup(ctx context.Context, parent uint64, name str
 	return g.mem.Lookup(ctx, parent, name)
 }
 
-func TestRecoverSpilledCreateAdoptsMatchingEmptyRev1Stub(t *testing.T) {
-	ctx := context.Background()
-	mem := inofs.NewMemFS()
-	cacheDir := t.TempDir()
+func TestRecoverCreateRejectsIndistinguishableThirdPartyEmptyRev1Stub(t *testing.T) {
+	t.Run("non_exclusive_auto_mtime_spilled_create", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		cacheDir := t.TempDir()
 
-	// Block remote commits on wb1 so bgLoop cannot finish uploading before we
-	// simulate SIGKILL right after the remote 0-byte rev-1 stub is created.
-	spy1 := &spyFS{BaseFS: inofs.BaseFS{Inner: mem}, mem: mem}
-	block := make(chan struct{})
-	spy1.blockCh = block
+		// Block remote commits on wb1 so Client A's deferred create never reaches
+		// the server before crash.
+		spy1 := &spyFS{BaseFS: inofs.BaseFS{Inner: mem}, mem: mem}
+		block := make(chan struct{})
+		spy1.blockCh = block
 
-	wb1, err := New(spy1, Config{
-		Policy:              PolicyWriteBack,
-		SyncMode:            SyncInteractive,
-		Exclusive:           true,
-		FlushInterval:       time.Hour,
-		FlushDebounce:       time.Hour,
-		StreamingChunkBytes: -1,
-		SpillThresholdBytes: 512 * 1024,
-		CacheDir:            cacheDir,
-		WriteCacheFreeRatio: -1,
-	})
-	if err != nil {
-		t.Fatalf("new wb1: %v", err)
-	}
-	if err := wb1.Start(ctx); err != nil {
-		t.Fatalf("start wb1: %v", err)
-	}
-
-	// Simulate crash-recovery.t: non-exclusive create + 5 MiB spilled write
-	// (> inlineCap 4 MiB) + interactive Fsync persisting stageKindCreate WAL.
-	attr, f, err := wb1.Create(ctx, inofs.RootIno, "large-spill.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
-	if err != nil {
-		t.Fatalf("create large-spill.bin: %v", err)
-	}
-	if !IsTempIno(attr.Ino) {
-		t.Fatalf("expected temp inode, got %d", attr.Ino)
-	}
-
-	payload := make([]byte, 5*1024*1024)
-	fillPattern(payload, 42)
-	for off := 0; off < len(payload); off += 512 * 1024 {
-		if _, err := f.WriteAt(ctx, int64(off), payload[off:off+512*1024]); err != nil {
-			t.Fatalf("write at %d: %v", off, err)
+		wb1, err := New(spy1, Config{
+			Policy:              PolicyWriteBack,
+			SyncMode:            SyncInteractive,
+			Exclusive:           true,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			StreamingChunkBytes: -1,
+			SpillThresholdBytes: 512 * 1024,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb1: %v", err)
 		}
-	}
-	if wb1.SpilledBytes() == 0 {
-		t.Fatalf("expected large-spill.bin to spill to disk")
-	}
-	if err := f.Fsync(ctx, false); err != nil {
-		t.Fatalf("interactive fsync: %v", err)
-	}
-	_ = f.Release(ctx)
+		if err := wb1.Start(ctx); err != nil {
+			t.Fatalf("start wb1: %v", err)
+		}
 
-	// Simulate immediate SIGKILL before background upload or rewriteStages finishes.
-	wb1.bgCancel()
-	wb1.bgWG.Wait()
-	close(block)
+		attr, f, err := wb1.Create(ctx, inofs.RootIno, "large-spill.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
+		if err != nil {
+			t.Fatalf("create large-spill.bin: %v", err)
+		}
+		if !IsTempIno(attr.Ino) {
+			t.Fatalf("expected temp inode, got %d", attr.Ino)
+		}
 
-	if wb1.StagedCount() != 1 {
-		t.Fatalf("staged count = %d, want 1", wb1.StagedCount())
-	}
+		payload := make([]byte, 5*1024*1024)
+		fillPattern(payload, 42)
+		for off := 0; off < len(payload); off += 512 * 1024 {
+			if _, err := f.WriteAt(ctx, int64(off), payload[off:off+512*1024]); err != nil {
+				t.Fatalf("write at %d: %v", off, err)
+			}
+		}
+		if wb1.SpilledBytes() == 0 {
+			t.Fatalf("expected large-spill.bin to spill to disk")
+		}
+		if err := f.Fsync(ctx, false); err != nil {
+			t.Fatalf("interactive fsync: %v", err)
+		}
+		_ = f.Release(ctx)
 
-	// Verify WAL on disk has stageKindCreate + stageFlagHasCreateMtime without stageFlagHasMtime.
-	walFiles, _, err := wb1.stage.scanForRecovery()
-	if err != nil || len(walFiles) != 1 {
-		t.Fatalf("scanForRecovery: files=%v err=%v", walFiles, err)
-	}
-	rd, err := wb1.stage.verifyAndOpen(walFiles[0])
-	if err != nil {
-		t.Fatalf("verifyAndOpen: %v", err)
-	}
-	if rd.meta.Kind != stageKindCreate {
-		rd.close()
-		t.Fatalf("WAL kind = %d, want stageKindCreate", rd.meta.Kind)
-	}
-	if rd.meta.Flags&stageFlagHasCreateMtime == 0 || rd.meta.Mtime.UnixMilli() <= 0 {
-		rd.close()
-		t.Fatalf("WAL missing stageFlagHasCreateMtime: flags=0x%x mtime=%v", rd.meta.Flags, rd.meta.Mtime)
-	}
-	if rd.meta.Flags&stageFlagHasMtime != 0 {
-		rd.close()
-		t.Fatalf("WAL unexpectedly set stageFlagHasMtime without explicit SetAttr")
-	}
-	wantMtimeMs := rd.meta.Mtime.UnixMilli()
-	rd.close()
-
-	// Simulate commitTempBatch running ForwardBatchCreate (creating a 0-byte
-	// rev-1 stub on remote via prepareCreateItemLocked) and SIGKILL striking
-	// BEFORE rewriteStages rewrites the 5 MiB stageKindCreate WAL.
-	wb1.mu.Lock()
-	tn := wb1.tempNodes[attr.Ino]
-	if tn == nil {
+		wb1.mu.Lock()
+		tn := wb1.tempNodes[attr.Ino]
+		if tn == nil {
+			wb1.mu.Unlock()
+			t.Fatalf("expected tempNode for %d", attr.Ino)
+		}
+		autoMtime := tn.mtime.Truncate(time.Millisecond)
 		wb1.mu.Unlock()
-		t.Fatalf("expected tempNode for %d", attr.Ino)
-	}
-	if tn.mtime.Truncate(time.Millisecond) != tn.mtime {
-		wb1.mu.Unlock()
-		t.Fatalf("tempNode.mtime not truncated to ms: %v", tn.mtime)
-	}
-	prep := wb1.prepareCreateItemLocked(tn, true)
-	wb1.mu.Unlock()
 
-	if prep.tookInline {
-		t.Fatalf("5 MiB spilled file must not inline into BatchCreate")
-	}
-	if prep.item.Mtime == nil || prep.item.Mtime.UnixMilli() != wantMtimeMs {
-		t.Fatalf("prepareCreateItemLocked Mtime = %v, want %dms", prep.item.Mtime, wantMtimeMs)
-	}
-	res, err := inofs.ForwardBatchCreate(ctx, mem, []inofs.BatchCreateItem{prep.item})
-	if err != nil || len(res) != 1 || res[0].Err != nil {
-		t.Fatalf("ForwardBatchCreate stub: res=%+v err=%v", res, err)
-	}
-	if res[0].Attr.Size != 0 || res[0].Attr.Revision != 1 || res[0].Attr.Mtime.UnixMilli() != wantMtimeMs {
-		t.Fatalf("remote stub attr = %+v, want size=0 rev=1 mtime_ms=%d", res[0].Attr, wantMtimeMs)
-	}
+		// Simulate SIGKILL before Client A's deferred create reaches the server.
+		wb1.bgCancel()
+		wb1.bgWG.Wait()
+		close(block)
 
-	// Remount with fresh FS on the same CacheDir + remote MemFS.
-	wb2, err := New(mem, Config{
-		Policy:              PolicyWriteBack,
-		SyncMode:            SyncInteractive,
-		Exclusive:           true,
-		CacheDir:            cacheDir,
-		WriteCacheFreeRatio: -1,
+		if wb1.StagedCount() != 1 {
+			t.Fatalf("staged count = %d, want 1", wb1.StagedCount())
+		}
+
+		// Verify WAL on disk is stageKindCreate without legacy create-mtime flag or explicit mtime.
+		walFiles, _, err := wb1.stage.scanForRecovery()
+		if err != nil || len(walFiles) != 1 {
+			t.Fatalf("scanForRecovery: files=%v err=%v", walFiles, err)
+		}
+		rd, err := wb1.stage.verifyAndOpen(walFiles[0])
+		if err != nil {
+			t.Fatalf("verifyAndOpen: %v", err)
+		}
+		if rd.meta.Kind != stageKindCreate {
+			rd.close()
+			t.Fatalf("WAL kind = %d, want stageKindCreate", rd.meta.Kind)
+		}
+		if rd.meta.Flags&stageFlagLegacyCreateMtime != 0 {
+			rd.close()
+			t.Fatalf("new WAL must not set deprecated stageFlagLegacyCreateMtime: flags=0x%x", rd.meta.Flags)
+		}
+		if rd.meta.Flags&stageFlagHasMtime != 0 {
+			rd.close()
+			t.Fatalf("WAL unexpectedly set stageFlagHasMtime without explicit SetAttr")
+		}
+		rd.close()
+
+		// Another client creates an indistinguishable empty rev-1 file at the same
+		// name with the exact same millisecond mtime (distinct NodeID).
+		thirdPartyMtime := autoMtime
+		res, err := mem.BatchCreate(ctx, []inofs.BatchCreateItem{{
+			ParentIno:     inofs.RootIno,
+			Name:          "large-spill.bin",
+			Kind:          inofs.KindRegular,
+			Mode:          0o644,
+			Exclusive:     true,
+			Mtime:         &thirdPartyMtime,
+			MtimeExplicit: true,
+		}})
+		if err != nil || len(res) != 1 || res[0].Err != nil {
+			t.Fatalf("third-party BatchCreate: res=%+v err=%v", res, err)
+		}
+		thirdPartyAttr := res[0].Attr
+		thirdPartyNodeID, ok := mem.ResolveNodeID(thirdPartyAttr.Ino)
+		if !ok {
+			t.Fatalf("resolve third-party node_id for ino %d", thirdPartyAttr.Ino)
+		}
+		if thirdPartyAttr.Size != 0 || thirdPartyAttr.Revision != 1 || thirdPartyAttr.Mtime.UnixMilli() != autoMtime.UnixMilli() {
+			t.Fatalf("unexpected third-party stub attr = %+v, want size=0 rev=1 mtime_ms=%d", thirdPartyAttr, autoMtime.UnixMilli())
+		}
+
+		// Remount Client A: recovery MUST fail closed with ErrRecoveryConflict
+		// wrapping ErrExist, retain the WAL, and leave the third-party file untouched.
+		gated := newGatedBatchCreateFS(mem)
+		gated.onLookup = func(context.Context, uint64, string) (inofs.Attr, error) {
+			t.Fatalf("unexpected Lookup probe during stageKindCreate ErrExist conflict")
+			return inofs.Attr{}, nil
+		}
+		wb2, err := New(gated, Config{
+			Policy:              PolicyWriteBack,
+			SyncMode:            SyncInteractive,
+			Exclusive:           true,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb2: %v", err)
+		}
+		recErr := wb2.Start(ctx)
+		t.Cleanup(func() { _ = wb2.Stop(ctx) })
+
+		if !errors.Is(recErr, ErrRecoveryConflict) {
+			t.Fatalf("wb2 Start err = %v, want ErrRecoveryConflict", recErr)
+		}
+		if !errors.Is(recErr, inofs.ErrExist) {
+			t.Fatalf("wb2 Start err = %v, want wrapped inofs.ErrExist", recErr)
+		}
+		if wb2.StagedCount() != 1 {
+			t.Fatalf("WAL was not retained on conflict: staged=%d, want 1", wb2.StagedCount())
+		}
+		if rs := wb2.RecoverStats(); rs.RecoveredCreates != 0 || rs.FailedFiles != 1 {
+			t.Fatalf("unexpected recovery stats: %+v", rs)
+		}
+
+		gotAttr, err := mem.Lookup(ctx, inofs.RootIno, "large-spill.bin")
+		if err != nil {
+			t.Fatalf("lookup third-party large-spill.bin: %v", err)
+		}
+		gotNodeID, ok := mem.ResolveNodeID(gotAttr.Ino)
+		if !ok || gotNodeID != thirdPartyNodeID || gotAttr.Ino != thirdPartyAttr.Ino {
+			t.Fatalf("third-party identity changed: got ino=%d node=%q, want ino=%d node=%q",
+				gotAttr.Ino, gotNodeID, thirdPartyAttr.Ino, thirdPartyNodeID)
+		}
+		if gotAttr.Size != 0 || gotAttr.Revision != 1 || gotAttr.Mtime.UnixMilli() != autoMtime.UnixMilli() {
+			t.Fatalf("third-party file was mutated: got %+v, want size=0 rev=1 mtime_ms=%d", gotAttr, autoMtime.UnixMilli())
+		}
+		raw, err := mem.BatchRead(ctx, []uint64{gotAttr.Ino})
+		if err != nil {
+			t.Fatalf("read third-party large-spill.bin: %v", err)
+		}
+		if len(raw[gotAttr.Ino]) != 0 {
+			t.Fatalf("third-party file content modified: got %d bytes, want 0", len(raw[gotAttr.Ino]))
+		}
 	})
-	if err != nil {
-		t.Fatalf("new wb2: %v", err)
-	}
-	if err := wb2.Start(ctx); err != nil {
-		t.Fatalf("wb2 Start (recovery) failed: %v", err)
-	}
-	t.Cleanup(func() { _ = wb2.Stop(ctx) })
 
-	rs := wb2.RecoverStats()
-	if rs.RecoveredCreates != 1 || rs.FailedFiles != 0 || rs.RecoveredBytes != int64(len(payload)) || wb2.StagedCount() != 0 {
-		t.Fatalf("unexpected recovery stats: %+v staged=%d", rs, wb2.StagedCount())
-	}
+	t.Run("deferred_explicit_setattr_mtime_collision", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		cacheDir := t.TempDir()
 
-	gotAttr, err := mem.Lookup(ctx, inofs.RootIno, "large-spill.bin")
-	if err != nil {
-		t.Fatalf("lookup recovered large-spill.bin: %v", err)
-	}
-	if gotAttr.Ino != res[0].Attr.Ino {
-		t.Fatalf("recovered inode = %d, want adopted stub inode %d", gotAttr.Ino, res[0].Attr.Ino)
-	}
-	if gotAttr.Size != int64(len(payload)) {
-		t.Fatalf("recovered size = %d, want %d", gotAttr.Size, len(payload))
-	}
-	raw, err := mem.BatchRead(ctx, []uint64{gotAttr.Ino})
-	if err != nil {
-		t.Fatalf("read recovered large-spill.bin: %v", err)
-	}
-	if !bytes.Equal(raw[gotAttr.Ino], payload) {
-		t.Fatalf("recovered 5 MiB payload mismatch")
-	}
+		wb1, err := New(mem, Config{
+			Policy:              PolicyWriteBack,
+			SyncMode:            SyncInteractive,
+			Exclusive:           true,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			StreamingChunkBytes: -1,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb1: %v", err)
+		}
+		if err := wb1.Start(ctx); err != nil {
+			t.Fatalf("start wb1: %v", err)
+		}
+
+		// Client A creates a non-exclusive deferred file, writes payload, sets an
+		// explicit deferred SetAttr(Mtime) to a common timestamp, persists the WAL,
+		// and crashes before its deferred create reaches the server.
+		attr, f, err := wb1.Create(ctx, inofs.RootIno, "common-mtime.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create common-mtime.bin: %v", err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("client-a-local-payload")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		commonMtime := time.Date(2026, 6, 1, 12, 0, 0, 123_000_000, time.UTC)
+		if _, err := wb1.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Mtime: &commonMtime}); err != nil {
+			t.Fatalf("deferred SetAttr(Mtime): %v", err)
+		}
+		if err := f.Fsync(ctx, false); err != nil {
+			t.Fatalf("interactive fsync: %v", err)
+		}
+		_ = f.Release(ctx)
+
+		wb1.bgCancel()
+		wb1.bgWG.Wait()
+
+		// Confirm WAL has stageKindCreate + stageFlagHasMtime without deprecated create-mtime bit.
+		walFiles, _, err := wb1.stage.scanForRecovery()
+		if err != nil || len(walFiles) != 1 {
+			t.Fatalf("scanForRecovery: files=%v err=%v", walFiles, err)
+		}
+		rd, err := wb1.stage.verifyAndOpen(walFiles[0])
+		if err != nil {
+			t.Fatalf("verifyAndOpen: %v", err)
+		}
+		if rd.meta.Kind != stageKindCreate || rd.meta.Flags&stageFlagHasMtime == 0 || rd.meta.Flags&stageFlagLegacyCreateMtime != 0 {
+			rd.close()
+			t.Fatalf("unexpected WAL meta: kind=%d flags=0x%x", rd.meta.Kind, rd.meta.Flags)
+		}
+		if !rd.meta.Mtime.Equal(commonMtime) {
+			rd.close()
+			t.Fatalf("WAL explicit mtime = %v, want %v", rd.meta.Mtime, commonMtime)
+		}
+		rd.close()
+
+		// Client B calls BatchCreate creating an indistinguishable empty rev=1 file
+		// with that exact same explicit millisecond mtime and its own distinct NodeID.
+		clientBMtime := commonMtime
+		res, err := mem.BatchCreate(ctx, []inofs.BatchCreateItem{{
+			ParentIno:     inofs.RootIno,
+			Name:          "common-mtime.bin",
+			Kind:          inofs.KindRegular,
+			Mode:          0o644,
+			Exclusive:     true,
+			Mtime:         &clientBMtime,
+			MtimeExplicit: true,
+		}})
+		if err != nil || len(res) != 1 || res[0].Err != nil {
+			t.Fatalf("client B BatchCreate: res=%+v err=%v", res, err)
+		}
+		clientBAttr := res[0].Attr
+		clientBNodeID, ok := mem.ResolveNodeID(clientBAttr.Ino)
+		if !ok {
+			t.Fatalf("resolve client B node_id for ino %d", clientBAttr.Ino)
+		}
+		if clientBAttr.Size != 0 || clientBAttr.Revision != 1 || clientBAttr.Mtime.UnixMilli() != commonMtime.UnixMilli() {
+			t.Fatalf("unexpected client B attr: %+v", clientBAttr)
+		}
+
+		// Client A restarts and runs Start() recovery.
+		wb2, err := New(mem, Config{
+			Policy:              PolicyWriteBack,
+			SyncMode:            SyncInteractive,
+			Exclusive:           true,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb2: %v", err)
+		}
+		recErr := wb2.Start(ctx)
+		t.Cleanup(func() { _ = wb2.Stop(ctx) })
+
+		if !errors.Is(recErr, ErrRecoveryConflict) {
+			t.Fatalf("wb2 Start err = %v, want ErrRecoveryConflict", recErr)
+		}
+		if !errors.Is(recErr, inofs.ErrExist) {
+			t.Fatalf("wb2 Start err = %v, want wrapped inofs.ErrExist", recErr)
+		}
+		if wb2.StagedCount() != 1 {
+			t.Fatalf("WAL was not retained on conflict: staged=%d, want 1", wb2.StagedCount())
+		}
+
+		gotAttr, err := mem.Lookup(ctx, inofs.RootIno, "common-mtime.bin")
+		if err != nil {
+			t.Fatalf("lookup client B file: %v", err)
+		}
+		gotNodeID, ok := mem.ResolveNodeID(gotAttr.Ino)
+		if !ok || gotNodeID != clientBNodeID || gotAttr.Ino != clientBAttr.Ino {
+			t.Fatalf("client B identity changed: got ino=%d node=%q, want ino=%d node=%q",
+				gotAttr.Ino, gotNodeID, clientBAttr.Ino, clientBNodeID)
+		}
+		if gotAttr.Size != 0 || gotAttr.Revision != 1 || gotAttr.Mtime.UnixMilli() != commonMtime.UnixMilli() {
+			t.Fatalf("client B file was mutated: got %+v, want size=0 rev=1 mtime_ms=%d", gotAttr, commonMtime.UnixMilli())
+		}
+		raw, err := mem.BatchRead(ctx, []uint64{gotAttr.Ino})
+		if err != nil {
+			t.Fatalf("read client B file: %v", err)
+		}
+		if len(raw[gotAttr.Ino]) != 0 {
+			t.Fatalf("client B file content modified: got %q, want empty", raw[gotAttr.Ino])
+		}
+	})
+
+	t.Run("legacy_v3_wal_with_create_mtime_bit_decodes_and_conflicts_strictly", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		cacheDir := t.TempDir()
+
+		rootNodeID, ok := mem.ResolveNodeID(inofs.RootIno)
+		if !ok {
+			t.Fatalf("resolve root node_id")
+		}
+		st, err := openStageStore(filepath.Join(cacheDir, "staging"), nil)
+		if err != nil {
+			t.Fatalf("openStageStore: %v", err)
+		}
+
+		commonMtime := time.Date(2025, 1, 2, 3, 4, 5, 678_000_000, time.UTC)
+		payload := []byte("legacy-v3-create-wal-payload")
+		if _, err := st.PersistStream(stageRecordMeta{
+			Kind:         stageKindCreate,
+			ParentNodeID: rootNodeID,
+			Name:         "legacy-conflict.bin",
+			Flags:        stageFlagLegacyCreateMtime,
+			Mode:         0o644,
+			LogicalSize:  int64(len(payload)),
+			Mtime:        commonMtime,
+			OpID:         newStageOpID(),
+		}, []spanRef{{start: 0, length: int64(len(payload)), data: payload}}); err != nil {
+			t.Fatalf("persist legacy v3 WAL: %v", err)
+		}
+
+		// Seed matching empty rev=1 file on remote.
+		mt := commonMtime
+		res, err := mem.BatchCreate(ctx, []inofs.BatchCreateItem{{
+			ParentIno:     inofs.RootIno,
+			Name:          "legacy-conflict.bin",
+			Kind:          inofs.KindRegular,
+			Mode:          0o644,
+			Exclusive:     true,
+			Mtime:         &mt,
+			MtimeExplicit: true,
+		}})
+		if err != nil || len(res) != 1 || res[0].Err != nil {
+			t.Fatalf("seed legacy-conflict.bin: res=%+v err=%v", res, err)
+		}
+		seedAttr := res[0].Attr
+		seedNodeID, _ := mem.ResolveNodeID(seedAttr.Ino)
+
+		wb, err := New(mem, Config{
+			Policy:              PolicyWriteBack,
+			Exclusive:           true,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb: %v", err)
+		}
+		recErr := wb.Start(ctx)
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		if !errors.Is(recErr, ErrRecoveryConflict) || !errors.Is(recErr, inofs.ErrExist) {
+			t.Fatalf("legacy v3 WAL Start err = %v, want ErrRecoveryConflict wrapping ErrExist", recErr)
+		}
+		if rs := wb.RecoverStats(); rs.CorruptFiles != 0 || rs.FailedFiles != 1 {
+			t.Fatalf("legacy v3 WAL must decode cleanly and report conflict: stats=%+v", rs)
+		}
+		if wb.StagedCount() != 1 {
+			t.Fatalf("legacy v3 WAL not retained on conflict: staged=%d", wb.StagedCount())
+		}
+
+		gotAttr, err := mem.Lookup(ctx, inofs.RootIno, "legacy-conflict.bin")
+		if err != nil {
+			t.Fatalf("lookup legacy-conflict.bin: %v", err)
+		}
+		gotNodeID, _ := mem.ResolveNodeID(gotAttr.Ino)
+		if gotNodeID != seedNodeID || gotAttr.Size != 0 || gotAttr.Revision != 1 {
+			t.Fatalf("seed file mutated: got attr=%+v node=%q, want node=%q size=0 rev=1", gotAttr, gotNodeID, seedNodeID)
+		}
+	})
+
+	t.Run("legacy_v3_wal_with_create_mtime_bit_replays_cleanly_when_absent", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		cacheDir := t.TempDir()
+
+		rootNodeID, ok := mem.ResolveNodeID(inofs.RootIno)
+		if !ok {
+			t.Fatalf("resolve root node_id")
+		}
+		st, err := openStageStore(filepath.Join(cacheDir, "staging"), nil)
+		if err != nil {
+			t.Fatalf("openStageStore: %v", err)
+		}
+
+		oldMtime := time.Date(2020, 1, 2, 3, 4, 5, 678_000_000, time.UTC)
+		payload := []byte("legacy-v3-clean-replay-payload")
+		if _, err := st.PersistStream(stageRecordMeta{
+			Kind:         stageKindCreate,
+			ParentNodeID: rootNodeID,
+			Name:         "legacy-clean.bin",
+			Flags:        stageFlagLegacyCreateMtime,
+			Mode:         0o644,
+			LogicalSize:  int64(len(payload)),
+			Mtime:        oldMtime,
+			OpID:         newStageOpID(),
+		}, []spanRef{{start: 0, length: int64(len(payload)), data: payload}}); err != nil {
+			t.Fatalf("persist legacy v3 WAL: %v", err)
+		}
+
+		wb, err := New(mem, Config{
+			Policy:              PolicyWriteBack,
+			Exclusive:           true,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("legacy v3 WAL clean Start failed: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		if wb.StagedCount() != 0 {
+			t.Fatalf("staged count = %d, want 0", wb.StagedCount())
+		}
+		if rs := wb.RecoverStats(); rs.RecoveredCreates != 1 || rs.CorruptFiles != 0 || rs.FailedFiles != 0 {
+			t.Fatalf("unexpected recovery stats: %+v", rs)
+		}
+		gotAttr, err := mem.Lookup(ctx, inofs.RootIno, "legacy-clean.bin")
+		if err != nil {
+			t.Fatalf("lookup legacy-clean.bin: %v", err)
+		}
+		raw, err := mem.BatchRead(ctx, []uint64{gotAttr.Ino})
+		if err != nil {
+			t.Fatalf("read legacy-clean.bin: %v", err)
+		}
+		if !bytes.Equal(raw[gotAttr.Ino], payload) {
+			t.Fatalf("recovered payload = %q, want %q", raw[gotAttr.Ino], payload)
+		}
+		if gotAttr.Mtime.UnixMilli() == oldMtime.UnixMilli() {
+			t.Fatalf("legacy create-mtime bit must not be applied as explicit SetAttr(Mtime): got %v", gotAttr.Mtime)
+		}
+	})
 }
 
-func TestRecoverCreateReplayBatchCreateStampsMtimeForSubsequentCrash(t *testing.T) {
-	ctx := context.Background()
-	mem := inofs.NewMemFS()
-	cacheDir := t.TempDir()
-
-	wb1, err := New(mem, Config{
-		Policy:              PolicyWriteBack,
-		SyncMode:            SyncInteractive,
-		Exclusive:           true,
-		FlushInterval:       time.Hour,
-		FlushDebounce:       time.Hour,
-		StreamingChunkBytes: -1,
-		CacheDir:            cacheDir,
-		WriteCacheFreeRatio: -1,
-	})
-	if err != nil {
-		t.Fatalf("new wb1: %v", err)
-	}
-	if err := wb1.Start(ctx); err != nil {
-		t.Fatalf("start wb1: %v", err)
-	}
-
-	_, f, err := wb1.Create(ctx, inofs.RootIno, "double-crash.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	wantPayload := []byte("recovered-after-replay-crash-before-checkpoint")
-	if _, err := f.WriteAt(ctx, 0, wantPayload); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	if err := f.Flush(ctx); err != nil {
-		t.Fatalf("flush: %v", err)
-	}
-	_ = f.Release(ctx)
-	wb1.bgCancel()
-	wb1.bgWG.Wait()
-
-	// Save a copy of the original stageKindCreate WAL to simulate a crash right
-	// after replayWALRecord's bc.BatchCreate committed the stub on remote and
-	// before checkpointWAL could replace the WAL on disk.
-	walFiles, _, err := wb1.stage.scanForRecovery()
-	if err != nil || len(walFiles) != 1 {
-		t.Fatalf("scanForRecovery: files=%v err=%v", walFiles, err)
-	}
-	walPath := filepath.Join(cacheDir, "staging", walFiles[0])
-	origWALBytes, err := os.ReadFile(walPath)
-	if err != nil {
-		t.Fatalf("read original WAL: %v", err)
-	}
-
-	// Intercept BatchCreate during wb2.Recover: commit the item on MemFS, then
-	// simulate process crash by returning a transient error before promotion.
-	gated := newGatedBatchCreateFS(mem)
-	var batchCreateMtimeSet atomic.Bool
-	gated.onBatchCreate = func(ctx context.Context, items []inofs.BatchCreateItem) ([]inofs.BatchCreateResult, error) {
-		if len(items) == 1 && items[0].Mtime != nil && items[0].Exclusive {
-			batchCreateMtimeSet.Store(true)
-		}
-		res, berr := mem.BatchCreate(ctx, items)
-		if berr != nil || len(res) != 1 || res[0].Err != nil {
-			return res, berr
-		}
-		return nil, io.ErrUnexpectedEOF
-	}
-
-	wb2, err := New(gated, Config{
-		Policy:              PolicyWriteBack,
-		Exclusive:           true,
-		CacheDir:            cacheDir,
-		WriteCacheFreeRatio: -1,
-	})
-	if err != nil {
-		t.Fatalf("new wb2: %v", err)
-	}
-	if recErr := wb2.Start(ctx); !errors.Is(recErr, io.ErrUnexpectedEOF) {
-		t.Fatalf("wb2 Start err = %v, want io.ErrUnexpectedEOF", recErr)
-	}
-	_ = wb2.Stop(ctx)
-	if !batchCreateMtimeSet.Load() {
-		t.Fatalf("expected replayWALRecord to call BatchCreate with Exclusive=true and Mtime set")
-	}
-
-	// Ensure original stageKindCreate WAL is still on disk.
-	if err := os.WriteFile(walPath, origWALBytes, 0o600); err != nil {
-		t.Fatalf("restore WAL: %v", err)
-	}
-
-	// Now wb3 retries with the stub already created on remote by wb2's BatchCreate;
-	// because wb2 stamped our exact createMtime, wb3 adopts the stub and recovers cleanly!
-	wb3, err := New(mem, Config{
-		Policy:              PolicyWriteBack,
-		Exclusive:           true,
-		CacheDir:            cacheDir,
-		WriteCacheFreeRatio: -1,
-	})
-	if err != nil {
-		t.Fatalf("new wb3: %v", err)
-	}
-	if err := wb3.Start(ctx); err != nil {
-		t.Fatalf("wb3 Start failed: %v", err)
-	}
-	t.Cleanup(func() { _ = wb3.Stop(ctx) })
-
-	if wb3.StagedCount() != 0 {
-		t.Fatalf("wb3 staged count = %d, want 0", wb3.StagedCount())
-	}
-	gotAttr, err := mem.Lookup(ctx, inofs.RootIno, "double-crash.bin")
-	if err != nil {
-		t.Fatalf("lookup double-crash.bin: %v", err)
-	}
-	raw, _ := mem.BatchRead(ctx, []uint64{gotAttr.Ino})
-	if !bytes.Equal(raw[gotAttr.Ino], wantPayload) {
-		t.Fatalf("recovered payload = %q, want %q", raw[gotAttr.Ino], wantPayload)
-	}
-}
-
-func TestRecoverCreateStubAdoptionRejectsConflicts(t *testing.T) {
+func TestRecoverCreateAlwaysRejectsExistingTargets(t *testing.T) {
 	type conflictCase struct {
 		name      string
 		fileName  string
 		openFlags uint32
-		seed      func(t *testing.T, mem *inofs.MemFS, gated *gatedBatchCreateFS, name string, walMtime time.Time)
-		verify    func(t *testing.T, mem *inofs.MemFS, name string)
+		seed      func(t *testing.T, mem *inofs.MemFS, name string, createMtime time.Time) string
+		verify    func(t *testing.T, mem *inofs.MemFS, name string, wantNodeID string)
 	}
 
 	cases := []conflictCase{
 		{
-			name:      "non_empty_existing_file_same_mtime",
-			fileName:  "non-empty.bin",
+			name:      "indistinguishable_empty_rev1_same_mtime",
+			fileName:  "empty-rev1-same-mtime.bin",
 			openFlags: uint32(os.O_RDWR | os.O_CREATE),
-			seed: func(t *testing.T, mem *inofs.MemFS, _ *gatedBatchCreateFS, name string, walMtime time.Time) {
+			seed: func(t *testing.T, mem *inofs.MemFS, name string, createMtime time.Time) string {
 				t.Helper()
-				mt := walMtime
+				mt := createMtime
 				res, err := mem.BatchCreate(context.Background(), []inofs.BatchCreateItem{{
-					ParentIno: inofs.RootIno,
-					Name:      name,
-					Kind:      inofs.KindRegular,
-					Mode:      0o644,
-					Exclusive: true,
-					Data:      []byte("other writer data"),
-					Mtime:     &mt,
+					ParentIno:     inofs.RootIno,
+					Name:          name,
+					Kind:          inofs.KindRegular,
+					Mode:          0o644,
+					Exclusive:     true,
+					Mtime:         &mt,
+					MtimeExplicit: true,
 				}})
 				if err != nil || len(res) != 1 || res[0].Err != nil {
-					t.Fatalf("seed non-empty: res=%+v err=%v", res, err)
+					t.Fatalf("seed empty-rev1-same-mtime: res=%+v err=%v", res, err)
 				}
+				nid, ok := mem.ResolveNodeID(res[0].Attr.Ino)
+				if !ok {
+					t.Fatalf("resolve node_id for %s", name)
+				}
+				return nid
 			},
-			verify: func(t *testing.T, mem *inofs.MemFS, name string) {
+			verify: func(t *testing.T, mem *inofs.MemFS, name string, wantNodeID string) {
 				t.Helper()
 				a, err := mem.Lookup(context.Background(), inofs.RootIno, name)
 				if err != nil {
 					t.Fatalf("lookup %s: %v", name, err)
+				}
+				gotNodeID, _ := mem.ResolveNodeID(a.Ino)
+				if gotNodeID != wantNodeID {
+					t.Fatalf("%s node_id = %q, want %q", name, gotNodeID, wantNodeID)
+				}
+				if a.Size != 0 || a.Revision != 1 {
+					t.Fatalf("%s was mutated: attr=%+v", name, a)
+				}
+			},
+		},
+		{
+			name:      "non_empty_existing_file_same_mtime",
+			fileName:  "non-empty.bin",
+			openFlags: uint32(os.O_RDWR | os.O_CREATE),
+			seed: func(t *testing.T, mem *inofs.MemFS, name string, createMtime time.Time) string {
+				t.Helper()
+				mt := createMtime
+				res, err := mem.BatchCreate(context.Background(), []inofs.BatchCreateItem{{
+					ParentIno:     inofs.RootIno,
+					Name:          name,
+					Kind:          inofs.KindRegular,
+					Mode:          0o644,
+					Exclusive:     true,
+					Data:          []byte("other writer data"),
+					Mtime:         &mt,
+					MtimeExplicit: true,
+				}})
+				if err != nil || len(res) != 1 || res[0].Err != nil {
+					t.Fatalf("seed non-empty: res=%+v err=%v", res, err)
+				}
+				nid, _ := mem.ResolveNodeID(res[0].Attr.Ino)
+				return nid
+			},
+			verify: func(t *testing.T, mem *inofs.MemFS, name string, wantNodeID string) {
+				t.Helper()
+				a, err := mem.Lookup(context.Background(), inofs.RootIno, name)
+				if err != nil {
+					t.Fatalf("lookup %s: %v", name, err)
+				}
+				gotNodeID, _ := mem.ResolveNodeID(a.Ino)
+				if gotNodeID != wantNodeID {
+					t.Fatalf("%s node_id = %q, want %q", name, gotNodeID, wantNodeID)
 				}
 				raw, _ := mem.BatchRead(context.Background(), []uint64{a.Ino})
 				if string(raw[a.Ino]) != "other writer data" {
@@ -392,17 +614,18 @@ func TestRecoverCreateStubAdoptionRejectsConflicts(t *testing.T) {
 			name:      "empty_rev2_existing_file_same_mtime",
 			fileName:  "empty-rev2.bin",
 			openFlags: uint32(os.O_RDWR | os.O_CREATE),
-			seed: func(t *testing.T, mem *inofs.MemFS, _ *gatedBatchCreateFS, name string, walMtime time.Time) {
+			seed: func(t *testing.T, mem *inofs.MemFS, name string, createMtime time.Time) string {
 				t.Helper()
 				ctx := context.Background()
-				mt := walMtime
+				mt := createMtime
 				res, err := mem.BatchCreate(ctx, []inofs.BatchCreateItem{{
-					ParentIno: inofs.RootIno,
-					Name:      name,
-					Kind:      inofs.KindRegular,
-					Mode:      0o644,
-					Exclusive: true,
-					Mtime:     &mt,
+					ParentIno:     inofs.RootIno,
+					Name:          name,
+					Kind:          inofs.KindRegular,
+					Mode:          0o644,
+					Exclusive:     true,
+					Mtime:         &mt,
+					MtimeExplicit: true,
 				}})
 				if err != nil || len(res) != 1 || res[0].Err != nil {
 					t.Fatalf("seed empty-rev2: res=%+v err=%v", res, err)
@@ -413,15 +636,21 @@ func TestRecoverCreateStubAdoptionRejectsConflicts(t *testing.T) {
 				if err != nil {
 					t.Fatalf("bump rev: %v", err)
 				}
-				if updated.Size != 0 || updated.Revision < 2 || updated.Mtime.UnixMilli() != walMtime.UnixMilli() {
+				if updated.Size != 0 || updated.Revision < 2 || updated.Mtime.UnixMilli() != createMtime.UnixMilli() {
 					t.Fatalf("unexpected rev2 seed attr: %+v", updated)
 				}
+				nid, _ := mem.ResolveNodeID(res[0].Attr.Ino)
+				return nid
 			},
-			verify: func(t *testing.T, mem *inofs.MemFS, name string) {
+			verify: func(t *testing.T, mem *inofs.MemFS, name string, wantNodeID string) {
 				t.Helper()
 				a, err := mem.Lookup(context.Background(), inofs.RootIno, name)
 				if err != nil {
 					t.Fatalf("lookup %s: %v", name, err)
+				}
+				gotNodeID, _ := mem.ResolveNodeID(a.Ino)
+				if gotNodeID != wantNodeID {
+					t.Fatalf("%s node_id = %q, want %q", name, gotNodeID, wantNodeID)
 				}
 				if a.Size != 0 {
 					t.Fatalf("%s was overwritten: size=%d, want 0", name, a.Size)
@@ -432,26 +661,33 @@ func TestRecoverCreateStubAdoptionRejectsConflicts(t *testing.T) {
 			name:      "empty_rev1_different_mtime",
 			fileName:  "diff-mtime.bin",
 			openFlags: uint32(os.O_RDWR | os.O_CREATE),
-			seed: func(t *testing.T, mem *inofs.MemFS, _ *gatedBatchCreateFS, name string, walMtime time.Time) {
+			seed: func(t *testing.T, mem *inofs.MemFS, name string, createMtime time.Time) string {
 				t.Helper()
-				mt := walMtime.Add(time.Millisecond)
+				mt := createMtime.Add(time.Millisecond)
 				res, err := mem.BatchCreate(context.Background(), []inofs.BatchCreateItem{{
-					ParentIno: inofs.RootIno,
-					Name:      name,
-					Kind:      inofs.KindRegular,
-					Mode:      0o644,
-					Exclusive: true,
-					Mtime:     &mt,
+					ParentIno:     inofs.RootIno,
+					Name:          name,
+					Kind:          inofs.KindRegular,
+					Mode:          0o644,
+					Exclusive:     true,
+					Mtime:         &mt,
+					MtimeExplicit: true,
 				}})
 				if err != nil || len(res) != 1 || res[0].Err != nil {
 					t.Fatalf("seed diff-mtime: res=%+v err=%v", res, err)
 				}
+				nid, _ := mem.ResolveNodeID(res[0].Attr.Ino)
+				return nid
 			},
-			verify: func(t *testing.T, mem *inofs.MemFS, name string) {
+			verify: func(t *testing.T, mem *inofs.MemFS, name string, wantNodeID string) {
 				t.Helper()
 				a, err := mem.Lookup(context.Background(), inofs.RootIno, name)
 				if err != nil {
 					t.Fatalf("lookup %s: %v", name, err)
+				}
+				gotNodeID, _ := mem.ResolveNodeID(a.Ino)
+				if gotNodeID != wantNodeID {
+					t.Fatalf("%s node_id = %q, want %q", name, gotNodeID, wantNodeID)
 				}
 				if a.Size != 0 || a.Revision != 1 {
 					t.Fatalf("%s was mutated: attr=%+v", name, a)
@@ -462,26 +698,33 @@ func TestRecoverCreateStubAdoptionRejectsConflicts(t *testing.T) {
 			name:      "o_excl_wal_with_matching_empty_rev1_stub",
 			fileName:  "excl-matching.bin",
 			openFlags: uint32(os.O_RDWR | os.O_CREATE | os.O_EXCL),
-			seed: func(t *testing.T, mem *inofs.MemFS, _ *gatedBatchCreateFS, name string, walMtime time.Time) {
+			seed: func(t *testing.T, mem *inofs.MemFS, name string, createMtime time.Time) string {
 				t.Helper()
-				mt := walMtime
+				mt := createMtime
 				res, err := mem.BatchCreate(context.Background(), []inofs.BatchCreateItem{{
-					ParentIno: inofs.RootIno,
-					Name:      name,
-					Kind:      inofs.KindRegular,
-					Mode:      0o644,
-					Exclusive: true,
-					Mtime:     &mt,
+					ParentIno:     inofs.RootIno,
+					Name:          name,
+					Kind:          inofs.KindRegular,
+					Mode:          0o644,
+					Exclusive:     true,
+					Mtime:         &mt,
+					MtimeExplicit: true,
 				}})
 				if err != nil || len(res) != 1 || res[0].Err != nil {
 					t.Fatalf("seed excl-matching: res=%+v err=%v", res, err)
 				}
+				nid, _ := mem.ResolveNodeID(res[0].Attr.Ino)
+				return nid
 			},
-			verify: func(t *testing.T, mem *inofs.MemFS, name string) {
+			verify: func(t *testing.T, mem *inofs.MemFS, name string, wantNodeID string) {
 				t.Helper()
 				a, err := mem.Lookup(context.Background(), inofs.RootIno, name)
 				if err != nil {
 					t.Fatalf("lookup %s: %v", name, err)
+				}
+				gotNodeID, _ := mem.ResolveNodeID(a.Ino)
+				if gotNodeID != wantNodeID {
+					t.Fatalf("%s node_id = %q, want %q", name, gotNodeID, wantNodeID)
 				}
 				if a.Size != 0 || a.Revision != 1 {
 					t.Fatalf("%s was mutated despite O_EXCL: attr=%+v", name, a)
@@ -492,56 +735,29 @@ func TestRecoverCreateStubAdoptionRejectsConflicts(t *testing.T) {
 			name:      "non_regular_dir_existing_entry",
 			fileName:  "existing-dir",
 			openFlags: uint32(os.O_RDWR | os.O_CREATE),
-			seed: func(t *testing.T, mem *inofs.MemFS, _ *gatedBatchCreateFS, name string, walMtime time.Time) {
+			seed: func(t *testing.T, mem *inofs.MemFS, name string, createMtime time.Time) string {
 				t.Helper()
 				ctx := context.Background()
 				dirAttr, err := mem.Mkdir(ctx, inofs.RootIno, name, 0o755)
 				if err != nil {
 					t.Fatalf("seed mkdir: %v", err)
 				}
-				mt := walMtime
+				mt := createMtime
 				if _, err := mem.SetAttr(ctx, dirAttr.Ino, inofs.SetAttrRequest{Mtime: &mt}); err != nil {
 					t.Fatalf("set dir mtime: %v", err)
 				}
+				nid, _ := mem.ResolveNodeID(dirAttr.Ino)
+				return nid
 			},
-			verify: func(t *testing.T, mem *inofs.MemFS, name string) {
+			verify: func(t *testing.T, mem *inofs.MemFS, name string, wantNodeID string) {
 				t.Helper()
 				a, err := mem.Lookup(context.Background(), inofs.RootIno, name)
 				if err != nil || a.Kind != inofs.KindDir {
 					t.Fatalf("%s expected dir untouched: attr=%+v err=%v", name, a, err)
 				}
-			},
-		},
-		{
-			name:      "lookup_error_during_probe",
-			fileName:  "lookup-err.bin",
-			openFlags: uint32(os.O_RDWR | os.O_CREATE),
-			seed: func(t *testing.T, mem *inofs.MemFS, gated *gatedBatchCreateFS, name string, walMtime time.Time) {
-				t.Helper()
-				mt := walMtime
-				res, err := mem.BatchCreate(context.Background(), []inofs.BatchCreateItem{{
-					ParentIno: inofs.RootIno,
-					Name:      name,
-					Kind:      inofs.KindRegular,
-					Mode:      0o644,
-					Exclusive: true,
-					Mtime:     &mt,
-				}})
-				if err != nil || len(res) != 1 || res[0].Err != nil {
-					t.Fatalf("seed lookup-err: res=%+v err=%v", res, err)
-				}
-				gated.onLookup = func(context.Context, uint64, string) (inofs.Attr, error) {
-					return inofs.Attr{}, inofs.ErrAccess
-				}
-			},
-			verify: func(t *testing.T, mem *inofs.MemFS, name string) {
-				t.Helper()
-				a, err := mem.Lookup(context.Background(), inofs.RootIno, name)
-				if err != nil {
-					t.Fatalf("lookup %s: %v", name, err)
-				}
-				if a.Size != 0 || a.Revision != 1 {
-					t.Fatalf("%s was mutated despite lookup error: attr=%+v", name, a)
+				gotNodeID, _ := mem.ResolveNodeID(a.Ino)
+				if gotNodeID != wantNodeID {
+					t.Fatalf("%s node_id = %q, want %q", name, gotNodeID, wantNodeID)
 				}
 			},
 		},
@@ -570,7 +786,7 @@ func TestRecoverCreateStubAdoptionRejectsConflicts(t *testing.T) {
 				t.Fatalf("start wb1: %v", err)
 			}
 
-			_, f, err := wb1.Create(ctx, inofs.RootIno, tc.fileName, 0o644, tc.openFlags)
+			attr, f, err := wb1.Create(ctx, inofs.RootIno, tc.fileName, 0o644, tc.openFlags)
 			if err != nil {
 				t.Fatalf("create %s: %v", tc.fileName, err)
 			}
@@ -582,23 +798,25 @@ func TestRecoverCreateStubAdoptionRejectsConflicts(t *testing.T) {
 			}
 			_ = f.Release(ctx)
 
-			walFiles, _, err := wb1.stage.scanForRecovery()
-			if err != nil || len(walFiles) != 1 {
-				t.Fatalf("scanForRecovery: files=%v err=%v", walFiles, err)
+			wb1.mu.Lock()
+			tn := wb1.tempNodes[attr.Ino]
+			if tn == nil {
+				wb1.mu.Unlock()
+				t.Fatalf("expected tempNode for %s", tc.fileName)
 			}
-			rd, err := wb1.stage.verifyAndOpen(walFiles[0])
-			if err != nil {
-				t.Fatalf("verifyAndOpen: %v", err)
-			}
-			walMtime := rd.meta.Mtime
-			rd.close()
+			createMtime := tn.mtime.Truncate(time.Millisecond)
+			wb1.mu.Unlock()
 
 			wb1.bgCancel()
 			wb1.bgWG.Wait()
 
-			gated := newGatedBatchCreateFS(mem)
-			tc.seed(t, mem, gated, tc.fileName, walMtime)
+			wantNodeID := tc.seed(t, mem, tc.fileName, createMtime)
 
+			gated := newGatedBatchCreateFS(mem)
+			gated.onLookup = func(context.Context, uint64, string) (inofs.Attr, error) {
+				t.Fatalf("unexpected Lookup probe during stageKindCreate ErrExist conflict")
+				return inofs.Attr{}, nil
+			}
 			wb2, err := New(gated, Config{
 				Policy:              PolicyWriteBack,
 				Exclusive:           true,
@@ -620,7 +838,7 @@ func TestRecoverCreateStubAdoptionRejectsConflicts(t *testing.T) {
 			if wb2.StagedCount() != 1 {
 				t.Fatalf("WAL was not preserved on conflict: staged=%d", wb2.StagedCount())
 			}
-			tc.verify(t, mem, tc.fileName)
+			tc.verify(t, mem, tc.fileName, wantNodeID)
 		})
 	}
 }
