@@ -47,13 +47,43 @@ st, _ = req("POST", "/v1/tokens", {"ttl_seconds": 60, "scopes": [{"prefix": "/sc
 assert st == 400, st
 
 tokens = set()
+pending = set()
 dirs = []
 
+
 def issue(body):
-    code, item = req("POST", "/v1/tokens", body)
+    # A successful insert may outlive a lost response. The list API exposes
+    # the scoped subject as key_name, so give each attempt a unique marker.
+    subject = body["subject"] + "-" + secrets.token_hex(16)
+    pending.add(subject)
+    code, item = req("POST", "/v1/tokens", dict(body, subject=subject))
     if code == 201:
-        tokens.add(item["token_id"])
+        tid = item["token_id"]
+        assert tid
+        tokens.add(tid)
+        pending.remove(subject)
+    elif 400 <= code < 500:
+        pending.remove(subject)
     return code, item
+
+
+def list_tokens(secret=None):
+    offset = 0
+    while True:
+        path = "/v1/tokens" if offset == 0 else f"/v1/tokens?offset={offset}"
+        st, page = req("GET", path)
+        assert st == 200 and isinstance(page.get("tokens"), list), (st, offset)
+        raw = json.dumps(page)
+        assert "jwt_hash" not in raw and OWNER not in raw
+        assert not secret or secret not in raw
+        assert all("token" not in t and "api_key" not in t for t in page["tokens"])
+        yield from page["tokens"]
+        nxt = page.get("next_offset")
+        if nxt is None:
+            return
+        assert type(nxt) is int and nxt > offset, ("invalid next_offset", offset)
+        offset = nxt
+
 
 try:
     # 2) Issue scoped token + gate checks
@@ -68,19 +98,7 @@ try:
         assert st == 403, (m, p, st)
 
     # 3) Owner list omits secrets + deactivate/activate + refresh + revoke/delete
-    offset = 0
-    while True:
-        path = "/v1/tokens" if offset == 0 else f"/v1/tokens?offset={offset}"
-        st, page = req("GET", path)
-        assert st == 200 and isinstance(page.get("tokens"), list), (st, offset)
-        raw = json.dumps(page)
-        assert "jwt_hash" not in raw and s_tok not in raw and OWNER not in raw
-        assert all("token" not in t and "api_key" not in t for t in page["tokens"])
-        if any(t["token_id"] == s_id for t in page["tokens"]):
-            break
-        nxt = page.get("next_offset")
-        assert type(nxt) is int and nxt > offset, ("missing issued token", offset)
-        offset = nxt
+    assert any(t["token_id"] == s_id for t in list_tokens(s_tok)), "missing issued token"
 
     st, d = req("POST", f"/v1/tokens/{s_id}/deactivate", {})
     assert st == 200 and d.get("status") == "disabled"
@@ -130,6 +148,17 @@ try:
     assert req("GET", f"/v1/fs/{p1}/a.txt?tasks=1&unexpected=1", auth=ptok)[0] == 403
 finally:
     failures = []
+    for subject in pending:
+        try:
+            matches = [t["token_id"] for t in list_tokens()
+                       if t.get("key_name") == subject and t.get("scope_kind") == "fs_scoped"
+                       and t.get("issued_by_provider") == "owner_key"]
+            if len(matches) == 1:
+                tokens.add(matches[0])
+            else:
+                failures.append(("unresolved issue", subject))
+        except Exception as exc:
+            failures.append((subject, type(exc).__name__))
     paths = [f"/v1/tokens/{tid}" for tid in tokens]
     paths.extend(f"/v1/fs/{d}?recursive=1" for d in dirs)
     for path in paths:

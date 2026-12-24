@@ -49,7 +49,11 @@ opener = urllib.request.build_opener(NoRedirect)
 tenants = {}
 archives = set()
 pending = {}
-verified_projects = set()
+pending_archive = None
+# A key pair can select a project without any projectId query parameter.
+# Only a source create with a lost response has no known placement yet.
+UNKNOWN = object()
+source_project = SOURCE if SOURCE is not None else UNKNOWN
 
 
 def remaining(cap=180):
@@ -118,23 +122,49 @@ def wait_active(key, tid):
 def create_tenant(path, body, name, project, *, restoring=False):
     # Record the intent before sending. A timeout, malformed response or
     # server error can follow a successful allocation. Never repeat the POST.
-    pending[name] = project
+    expected = project if project is not None else source_project
+    pending[name] = (project, expected)
     code, data = call("POST", path, body)
     if code == 202:
         target = data["target"] if restoring else data
         tid = target["tenant_id"]
         assert tid and tid not in tenants, "missing or reused tenant ID"
-        tenants[tid] = project
+        tenants[tid] = (name, project, expected)
         del pending[name]
     elif 400 <= code < 500 and code not in TRANSIENT:
-        del pending[name]
+        # A restore conflict may come from queueing after allocation.
+        if not (restoring and code == 409):
+            del pending[name]
     return code, data
 
 
+def archive_ids():
+    # The largest scenario creates ten backups. Never infer ownership from
+    # a partial listing or from an item belonging to a different source.
+    page = poll(backups + "?limit=100", lambda _: True, timeout=15)
+    assert not page.get("next_before"), "partial backup listing"
+    ids = set()
+    for item in page["items"]:
+        assert item["tenant_id"] == src_id
+        bid = item["backup_id"]
+        assert bid and "/" not in bid
+        ids.add(bid)
+    return ids
+
+
 def create_backup(body, status=202):
+    global pending_archive
+    # A readback failure can hide a committed backup. Capture the baseline
+    # before sending the one and only POST, including negative test cases.
+    pending_archive = archive_ids()
     code, data = call("POST", backups, body)
     if code == 202:
-        archives.add(backups + "/" + data["backup_id"])
+        bid = data["backup_id"]
+        assert bid and bid not in pending_archive and "/" not in bid
+        archives.add(backups + "/" + bid)
+        pending_archive = None
+    elif 400 <= code < 500 and code not in TRANSIENT:
+        pending_archive = None
     assert code == status, ("create backup", code, status)
     return data
 
@@ -321,30 +351,63 @@ def smoke():
     delete_backup(archive)
 
 
-def verify_placement(tid, project, name):
-    # A scoped 404 may mean wrong project. Require a matching read before
-    # deleting a reconciled resource or accepting absence in that scope.
-    row = expect("GET", f"{TENANTS}/{tid}", project=project, timeout=10)
+def verify_placement(tid, name, scope, expected):
+    # A scoped 404 can mean wrong project. Retry transport and temporary
+    # HTTP failures, but never retry an ownership mismatch as a success.
+    row = poll(f"{TENANTS}/{tid}", lambda _: True, project=scope, timeout=30)
     assert row["tenant_id"] == tid and row["display_name"] == name
     assert row["label"].get("smoke-run") == MARKER["smoke-run"]
-    assert row.get("project_id") == project
-    verified_projects.add(tid)
+    actual = row.get("project_id")
+    assert actual is None or (type(actual) is int and actual > 0)
+    assert expected is UNKNOWN or actual == expected, "unexpected project"
+    return actual
 
 
-def reconcile(name, project):
-    # The display-name filter may also find partial matches. Refuse ambiguous
-    # or foreign results, even if they have the expected display name.
-    page = expect("GET", f"{TENANTS}?display_name={name}&page_size=100",
-                  project=project, timeout=10)
+def reconcile(name, scope, expected):
+    # The display-name filter can also find partial matches. When a key-pair
+    # source create failed, infer placement only if list and detail agree.
+    page = poll(f"{TENANTS}?display_name={name}&page_size=100", lambda _: True,
+                project=scope, timeout=15)
     matches = [row for row in page["tenants"] if row["display_name"] == name]
     if not matches:
         return False
     assert len(matches) == 1 and not page.get("next_page"), "ambiguous tenant list"
-    tid = matches[0]["tenant_id"]
+    row = matches[0]
+    tid = row["tenant_id"]
     assert tid and tid not in tenants
-    verify_placement(tid, project, name)
-    tenants[tid] = project
+    assert row["label"].get("smoke-run") == MARKER["smoke-run"]
+    placement = row.get("project_id")
+    assert expected is UNKNOWN or placement == expected
+    verify_placement(tid, name, scope, placement)
+    tenants[tid] = (name, scope, placement)
     return True
+
+
+def reconcile_archive():
+    # A source deletion preserves archives. Only reclaim the unique new
+    # archive on this verified run-owned tenant, never a pre-existing ID.
+    verify_placement(src_id, NAME, SOURCE, source_project)
+    new = archive_ids() - pending_archive
+    if not new:
+        return False
+    assert len(new) == 1, "ambiguous new backups"
+    archives.add(backups + "/" + new.pop())
+    return True
+
+
+def recover(operation, *args):
+    for attempt in range(3):
+        try:
+            if operation(*args):
+                return True
+        except Exception as exc:
+            # Reads already retry transient errors. A mismatched or ambiguous
+            # result must not turn into a deletion on a later observation.
+            print(operation.__name__, type(exc).__name__, file=sys.stderr)
+            return False
+        if attempt < 2:
+            time.sleep(3)
+    return False
 
 
 def cleanup():
@@ -353,27 +416,21 @@ def cleanup():
     # retrying conflicts so a busy archive cannot starve unrelated targets.
     DEADLINE = min(DEADLINE + 5 * 60, time.monotonic() + 5 * 60)
     failures = []
-    for name, project in pending.items():
-        for attempt in range(3):
-            try:
-                if reconcile(name, project):
-                    break
-            except Exception as exc:
-                print("reconcile", name, project, type(exc).__name__, file=sys.stderr)
-            if attempt < 2:
-                time.sleep(3)
-        else:
-            failures.append(("unresolved allocation", name, project))
+    for name, (scope, expected) in pending.items():
+        if not recover(reconcile, name, scope, expected):
+            failures.append(("unresolved allocation", name, scope))
+    if pending_archive is not None and not recover(reconcile_archive):
+        failures.append(("unresolved backup creation", src_id, NAME))
 
     paths = [(path, SOURCE) for path in archives]
-    for tid, project in reversed(list(tenants.items())):
-        if project is not None and tid not in verified_projects:
+    for tid, (name, scope, expected) in reversed(list(tenants.items())):
+        if scope is not None and name not in pending:
             try:
-                verify_placement(tid, project, NAME if tid == src_id else NAME + "-restored")
+                verify_placement(tid, name, scope, expected)
             except Exception as exc:
-                failures.append(("unverified placement", tid, project, type(exc).__name__))
+                failures.append(("unverified placement", tid, scope, type(exc).__name__))
                 continue
-        paths.append((f"{TENANTS}/{tid}", project))
+        paths.append((f"{TENANTS}/{tid}", scope))
     while paths and time.monotonic() < DEADLINE:
         retry = []
         for path, project in paths:
@@ -407,6 +464,7 @@ try:
     backups = source + "/backups"
     src_key = src["api_key"]
     wait_active(src_key, src_id)
+    source_project = verify_placement(src_id, NAME, SOURCE, source_project)
     if MODE == "free":
         assert create_backup({}, 402)["code"] == "free_backup_forbidden"
         assert not expect("GET", backups)["items"]

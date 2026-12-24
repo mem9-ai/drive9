@@ -17,25 +17,47 @@ ARCHIVE = ROOT + "/src/backups/bk"
 
 
 class RestoreCleanupTest(unittest.TestCase):
-    def run_case(self, *, foreign=False):
+    def run_case(self, scenario="queue"):
+        lost_source = scenario in ("source", "placement-mismatch")
+        archive_failure = scenario in ("archive", "missing-archive")
+        mismatch = scenario == "placement-mismatch"
+        conflict = scenario == "conflict"
         deleted = []
         rows = {}
         calls = []
+        archived = [{"backup_id": "older", "tenant_id": "src"}]
+        source_reads = []
+        key_pair = lost_source or archive_failure
 
         def respond(req):
             url = urlsplit(req.full_url)
             path = url.path
             if path == "/v1/status":
                 return 200, {"tenant_id": "src", "status": "active"}
-            project = int(parse_qs(url.query)["projectId"][0])
+            query = parse_qs(url.query)
+            if key_pair:
+                self.assertNotIn("projectId", query)
+                self.assertNotIn("orgId", query)
+                project = 123
+            else:
+                project = int(query["projectId"][0])
             if req.method == "DELETE":
                 deleted.append((path, project))
                 if path == ARCHIVE and deleted.count((path, project)) == 1:
                     return 409, {}
                 return 204, {}
             if path == ROOT and req.method == "POST":
-                rows["src"] = dict(json.loads(req.data), project_id=100, tenant_id="src")
+                rows["src"] = dict(json.loads(req.data), project_id=project, tenant_id="src")
+                if lost_source:
+                    return 500, {}
                 return 202, {"tenant_id": "src", "api_key": "source"}
+            if path == ROOT + "/src/backups":
+                if req.method == "GET":
+                    return 200, {"items": archived}
+                if scenario != "missing-archive":
+                    archived.append({"backup_id": "bk", "tenant_id": "src"})
+                if archive_failure:
+                    return 500, {}
             if path in (ROOT + "/src/backups", ARCHIVE):
                 return (202 if req.method == "POST" else 200), {
                     "status": "ready", "backup_id": "bk", "backup_name": "fixture",
@@ -48,13 +70,24 @@ class RestoreCleanupTest(unittest.TestCase):
                 # Provisioning committed, but queueing failed before a 202.
                 rows["dst"] = dict(rows["src"], tenant_id="dst", project_id=target,
                                    display_name=rows["src"]["display_name"] + "-restored")
-                if foreign:
+                if scenario == "foreign":
                     rows["dst"]["label"] = {"smoke-run": "another-run"}
+                if conflict:
+                    return 409, {"code": "TENANT_STATE_CONFLICT"}
                 return 500, {}
+            if path == ROOT and lost_source:
+                item = dict(rows["src"])
+                if mismatch:
+                    item["project_id"] = 456
+                return 200, {"tenants": [item]}
             if path == ROOT:
                 self.assertEqual(project, 200)
                 self.assertEqual(parse_qs(url.query)["display_name"], [rows["dst"]["display_name"]])
                 return 200, {"tenants": [rows["dst"]]}
+            if path == ROOT + "/src":
+                source_reads.append(path)
+                if scenario == "transient" and len(source_reads) == 2:
+                    return 503, {}
             row = rows[path.split("/")[-1]]
             self.assertEqual(project, row["project_id"])
             return 200, row
@@ -67,15 +100,26 @@ class RestoreCleanupTest(unittest.TestCase):
 
         env = {"DRIVE9_TEST_BACKUP_ORG": "1", "DRIVE9_TEST_BACKUP_JWT_TOKEN": "fixture",
                "DRIVE9_TEST_SOURCE_PROJECT": "100", "DRIVE9_TEST_TARGET_PROJECT": "200"}
+        env.update(DRIVE9_TIDBCLOUD_PUBLIC_KEY="pk", DRIVE9_TIDBCLOUD_PRIVATE_KEY="sk")
+        mode = "limit" if key_pair else "project"
+        env["DRIVE9_TEST_BACKUP_LIMIT"] = "2"
+        failure = ("provision" if lost_source else "create backup" if archive_failure else "restore")
         with patch.dict(os.environ, env), patch.object(sys, "argv", [
-            str(CASE), "project", "https://fixture.invalid", "unused", "."
+            str(CASE), mode, "https://fixture.invalid", "unused", "."
         ]), patch("urllib.request.OpenerDirector.open", open_request), patch("time.sleep"), \
                 patch("sys.stderr", new_callable=io.StringIO) as errors:
-            with self.assertRaisesRegex(AssertionError, "restore.*500"):
+            with self.assertRaisesRegex(AssertionError, failure + (".*409" if conflict else ".*500")):
                 runpy.run_path(str(CASE))
-        self.assertEqual(calls, [200])
-        self.assertEqual(deleted.count((ARCHIVE, 100)), 2)
-        self.assertIn((ROOT + "/src", 100), deleted)
+        self.assertEqual(calls, [] if key_pair else [200])
+        scope = 123 if key_pair else 100
+        self.assertNotIn((ROOT + "/src/backups/older", scope), deleted)
+        if not lost_source:
+            attempts = 0 if scenario == "missing-archive" else 2
+            self.assertEqual(deleted.count((ARCHIVE, scope)), attempts)
+        if not mismatch:
+            self.assertIn((ROOT + "/src", scope), deleted)
+        if scenario == "transient":
+            self.assertEqual(len(source_reads), 3)
         return deleted, errors.getvalue()
 
     def test_recovers_target_in_destination_project(self):
@@ -83,8 +127,34 @@ class RestoreCleanupTest(unittest.TestCase):
         self.assertIn((ROOT + "/dst", 200), deleted)
         self.assertEqual(errors, "")
 
+    def test_reconcile_conflict_after_provisioning(self):
+        deleted, errors = self.run_case("conflict")
+        self.assertIn((ROOT + "/dst", 200), deleted)
+        self.assertEqual(errors, "")
+
+    def test_retry_transient_cleanup_read(self):
+        deleted, errors = self.run_case("transient")
+        self.assertIn((ROOT + "/src", 100), deleted)
+        self.assertEqual(errors, "")
+
+    def test_recover_only_new_backup_after_failed_readback(self):
+        _, errors = self.run_case("archive")
+        self.assertEqual(errors, "")
+
+    def test_unresolved_backup_is_reported_without_deleting_older_archives(self):
+        _, errors = self.run_case("missing-archive")
+        self.assertIn("unresolved backup creation", errors)
+
+    def test_key_pair_source_uses_consistent_list_and_detail_placement(self):
+        deleted, errors = self.run_case("source")
+        self.assertIn((ROOT + "/src", 123), deleted)
+        self.assertEqual(errors, "")
+        deleted, errors = self.run_case("placement-mismatch")
+        self.assertFalse(deleted)
+        self.assertIn("unresolved allocation", errors)
+
     def test_same_name_different_owner_is_reported_and_preserved(self):
-        deleted, errors = self.run_case(foreign=True)
+        deleted, errors = self.run_case("foreign")
         self.assertNotIn(ROOT + "/dst", [path for path, _ in deleted])
         self.assertIn("unresolved allocation", errors)
 
