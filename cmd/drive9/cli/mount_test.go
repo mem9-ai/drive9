@@ -3527,6 +3527,13 @@ func TestMountCmdReadAheadKB(t *testing.T) {
 	}
 }
 
+func TestMountCmdRejectsReadAheadKBOnObjectMount(t *testing.T) {
+	err := MountCmd([]string{"--foreground", "--mode=fuse", "--read-ahead-kb=0", "s3://bucket/prefix/", t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), "--read-ahead-kb") {
+		t.Fatalf("expected unsupported read-ahead error, got %v", err)
+	}
+}
+
 func TestMountCmdRejectsInvalidReadAheadKB(t *testing.T) {
 	for _, args := range [][]string{
 		{"--mode=fuse", "--read-ahead-kb="},

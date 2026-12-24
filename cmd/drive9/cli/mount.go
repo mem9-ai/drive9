@@ -365,6 +365,9 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	effectiveExtentPatterns := explicitExtentPatterns
 
 	if objectLoc != nil {
+		if flagProvided(fs, "read-ahead-kb") {
+			return fmt.Errorf("drive9 mount: --read-ahead-kb is only supported with Drive9 FUSE mounts")
+		}
 		if *enableTools || publishedTools != nil {
 			return fmt.Errorf("published tools require a main-view FUSE mount")
 		}
