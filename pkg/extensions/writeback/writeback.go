@@ -1630,6 +1630,19 @@ func (w *Writeback) PrepareOpenUnlink(p, survivor string) (
 	abort func(),
 	neverPublished func() bool,
 ) {
+	return w.prepareUnlink(p, survivor, true)
+}
+
+// prepareUnlink is shared by open-file unlink and the direct path-unlink path.
+// waitForCreate is true only for the deferred open-unlink path, whose receipt
+// must not be lost by canceling an in-flight create.
+func (w *Writeback) prepareUnlink(p, survivor string, waitForCreate bool) (
+	acquireLock func(aborted func() bool) error,
+	commit func(aborted func() bool, linearizeNoWAL func() bool) error,
+	finalize func(),
+	abort func(),
+	neverPublished func() bool,
+) {
 	hasSurvivor := survivor != "" && survivor != p
 	var (
 		prepared         []preparedUnlinkSnapshot
@@ -1823,7 +1836,15 @@ func (w *Writeback) PrepareOpenUnlink(p, survivor string) (
 		const maxUnlinkSnapshotRefreshes = 4
 		for refresh := 0; ; refresh++ {
 			if w.opts.Staging != nil && w.queue != nil {
-				unlock, err := w.queue.AcquireCancelPathLock(p, isAborted)
+				var (
+					unlock func()
+					err    error
+				)
+				if waitForCreate {
+					unlock, err = w.queue.acquireOpenUnlinkLock(p, w.opts.RemoteCommitWaitTimeout, isAborted)
+				} else {
+					unlock, err = w.queue.AcquireCancelPathLock(p, isAborted)
+				}
 				if err != nil {
 					releaseUnlinkWatch()
 					return err
@@ -2249,7 +2270,7 @@ func (w *Writeback) PreparePathUnlink(p string, hasSurvivor bool) func(bool) err
 	if hasSurvivor && w.survivorOf != nil {
 		survivor, _ = w.survivorOf(p)
 	}
-	acquireLock, commit, finalize, abort, _ := w.PrepareOpenUnlink(p, survivor)
+	acquireLock, commit, finalize, abort, _ := w.prepareUnlink(p, survivor, false)
 	return func(doCommit bool) error {
 		if !doCommit {
 			abort()

@@ -203,6 +203,10 @@ func TestPrepareOpenUnlinkAbortReenqueuesOverDyingCanceledInFlightEntry(t *testi
 	const payload = "reenqueued-after-dying-worker"
 
 	b := testbackend.NewBackend()
+	// Seed an existing object so the first upload is an overwrite. Create
+	// receipts now take the open-unlink wait path, which this rollback test is
+	// not exercising.
+	b.Seed(targetPath, []byte("old"))
 	var holdFirstPut atomic.Bool
 	holdFirstPut.Store(true)
 	firstPutStarted := make(chan struct{})

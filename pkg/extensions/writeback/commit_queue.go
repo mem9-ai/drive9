@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
@@ -1064,6 +1065,57 @@ func (cq *CommitQueue) AcquireCancelPathLock(path string, aborted func() bool) (
 	return unlock, nil
 }
 
+// acquireOpenUnlinkLock cancels queued work and acquires path's lock, but
+// lets an already in-flight create finish within wait so its receipt reaches
+// the original inode before Unlink detaches the name. A timeout returns EAGAIN
+// without modifying the queue or canceling that create.
+func (cq *CommitQueue) acquireOpenUnlinkLock(path string, wait time.Duration, aborted func() bool) (func(), error) {
+	isAborted := func() bool {
+		return cq.isAbandoned() || (aborted != nil && aborted())
+	}
+	if isAborted() {
+		return nil, errLayerRolledBack
+	}
+	if wait == 0 {
+		wait = 5 * time.Second
+	}
+	var deadline time.Time
+	if wait > 0 {
+		deadline = time.Now().Add(wait)
+	}
+	for {
+		cancels, create := cq.cancelPathEntriesPreservingCreate(path)
+		if create == nil {
+			for _, cancel := range cancels {
+				cancel()
+			}
+			break
+		}
+		if isAborted() {
+			return nil, errLayerRolledBack
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return nil, syscall.EAGAIN
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	unlock := cq.lockPath(path)
+	if isAborted() {
+		cq.PreserveAbortedUnlinkLocked(path)
+		unlock()
+		return nil, errLayerRolledBack
+	}
+	for _, cancel := range cq.cancelPathEntries(path) {
+		cancel()
+	}
+	if isAborted() {
+		cq.PreserveAbortedUnlinkLocked(path)
+		unlock()
+		return nil, errLayerRolledBack
+	}
+	return unlock, nil
+}
+
 // FinishCancelPathLocked journals the unlink fence (and removes local state
 // when !preserveLocal) while the caller holds the per-path lock returned by
 // AcquireCancelPathLock.
@@ -1885,6 +1937,18 @@ func (cq *CommitQueue) hasImmediatePrefixLocked(prefix string) bool {
 // path canceled, drops the queued ones, and returns their cancel funcs for
 // the caller to fire outside cq.mu.
 func (cq *CommitQueue) cancelPathEntries(path string) []context.CancelFunc {
+	cancels, _ := cq.cancelPathEntriesMode(path, false)
+	return cancels
+}
+
+// cancelPathEntriesPreservingCreate leaves an in-flight create untouched so
+// its receipt can still arrive; queued entries remain untouched too until that
+// create finishes, so a timeout cannot discard work for a name that remains.
+func (cq *CommitQueue) cancelPathEntriesPreservingCreate(path string) ([]context.CancelFunc, *CommitEntry) {
+	return cq.cancelPathEntriesMode(path, true)
+}
+
+func (cq *CommitQueue) cancelPathEntriesMode(path string, preserveCreate bool) ([]context.CancelFunc, *CommitEntry) {
 	var cancels []context.CancelFunc
 	seen := make(map[*CommitEntry]struct{})
 	markCanceled := func(e *CommitEntry) {
@@ -1907,6 +1971,11 @@ func (cq *CommitQueue) cancelPathEntries(path string) []context.CancelFunc {
 
 	cq.mu.Lock()
 	defer cq.mu.Unlock()
+	if preserveCreate {
+		if e := cq.inFlight[path]; e != nil && !e.canceled && e.Kind == staging.PendingNew && e.BaseRev == 0 {
+			return nil, e
+		}
+	}
 	delete(cq.landed, path)
 	// The remembered failure belongs to the PUBLICATION that failed, not to
 	// the pathname: a cancel (unlink/rename/delete) retires it, or a
@@ -1946,7 +2015,7 @@ func (cq *CommitQueue) cancelPathEntries(path string) []context.CancelFunc {
 		delete(cq.queuedByPath, path)
 	}
 	cq.notifyParkedLocked()
-	return cancels
+	return cancels, nil
 }
 
 // cancelPath is the shared Unlink/Rmdir cancel. It returns an error when the

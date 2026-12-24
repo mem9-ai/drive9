@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -718,6 +719,195 @@ func TestLostCreateDefaultChainPreservesPeer(t *testing.T) {
 				!peerExists || string(node.Data) != "replacement" || b.ObjectID(path) != peerID {
 				t.Fatalf("unknown receipt lost guard: Drain=%+v deletes=%d pending=%v peer=(ok=%v data=%q id=%q) want peer %q",
 					drain, deletes.Load(), f.isDeferredUnlink(path), peerExists, node.Data, b.ObjectID(path), peerID)
+			}
+		})
+	}
+}
+
+func TestOpenUnlinkWaitsForInFlightCreateReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		wait        time.Duration
+		expectRetry bool
+	}{
+		{name: "delayed_response", wait: 2 * time.Second},
+		{name: "retry_after_timeout", wait: 150 * time.Millisecond, expectRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const path = "/doomed.txt"
+			b := testbackend.NewBackend()
+			var puts, deletes atomic.Int32
+			var remoteID, deleteID atomic.Value
+			putCommitted := make(chan struct{})
+			putCanceled := make(chan struct{}, 1)
+			releaseResponse := make(chan struct{})
+			var putOnce sync.Once
+			var releaseOnce sync.Once
+			releaseUpload := func() { releaseOnce.Do(func() { close(releaseResponse) }) }
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v1/status":
+					_, _ = w.Write([]byte(`{"status":"active","inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true,"extent_content_layout_v2":true,"completion_identity_v1":true}}`))
+					return
+				case r.Method == http.MethodPut && r.URL.Path == "/v1/fs"+path:
+					puts.Add(1)
+					if r.Header.Get("X-Dat9-Expected-Revision") != "0" {
+						t.Errorf("PUT is missing create-only precondition: %q", r.Header.Get("X-Dat9-Expected-Revision"))
+					}
+					rec := httptest.NewRecorder()
+					b.ServeHTTP(rec, r)
+					if rec.Code != http.StatusOK {
+						w.WriteHeader(rec.Code)
+						_, _ = w.Write(rec.Body.Bytes())
+						return
+					}
+					id := b.ObjectID(path)
+					var created struct {
+						Revision int64 `json:"revision"`
+					}
+					if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+						t.Errorf("decode committed create: %v", err)
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					responseBody, err := json.Marshal(map[string]any{
+						"status":      "ok",
+						"revision":    created.Revision,
+						"resource_id": id,
+					})
+					if err != nil {
+						t.Errorf("encode create response: %v", err)
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					remoteID.Store(id)
+					putOnce.Do(func() { close(putCommitted) })
+					select {
+					case <-r.Context().Done():
+						select {
+						case putCanceled <- struct{}{}:
+						default:
+						}
+						return
+					case <-releaseResponse:
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(rec.Code)
+					_, _ = w.Write(responseBody)
+					return
+				case r.Method == http.MethodDelete && r.URL.Path == "/v1/fs"+path:
+					deletes.Add(1)
+					if r.URL.Query().Get("kind") != "file-if-match" {
+						t.Errorf("DELETE kind = %q, want file-if-match", r.URL.Query().Get("kind"))
+					}
+					deleteID.Store(r.Header.Get("X-Dat9-Expected-Resource"))
+				}
+				b.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+
+			cfg := MountConfig{
+				Server: server.URL, MountPoint: t.TempDir(), CacheDir: t.TempDir(),
+				Extensions:  defaultExtensionOrder,
+				WritePolicy: "writeback", SyncMode: "interactive", WritebackLazyStaging: true,
+				RemoteCommitWaitTimeout: tc.wait, UploadConcurrency: 1, WriteCacheFreeRatio: -1,
+			}
+			rt, err := buildViewRuntime(cfg, client.New(server.URL, ""), "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rt.stop(context.Background()) })
+			t.Cleanup(releaseUpload)
+			f := rt.fs
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			in := exclusiveCreateInput()
+			in.Flags = uint32(syscall.O_CREAT | syscall.O_RDWR | syscall.O_TRUNC)
+			var out gofuse.CreateOut
+			if st := f.Create(nil, in, "doomed.txt", &out); st != gofuse.OK {
+				t.Fatalf("Create: %v", st)
+			}
+			hdr := gofuse.InHeader{NodeId: out.NodeId}
+			if _, st := f.Write(nil, &gofuse.WriteIn{InHeader: hdr, Fh: out.Fh}, []byte("doomed")); st != gofuse.OK {
+				t.Fatalf("Write: %v", st)
+			}
+			if st := f.Fsync(nil, &gofuse.FsyncIn{InHeader: hdr, Fh: out.Fh}); st != gofuse.OK {
+				t.Fatalf("Fsync: %v", st)
+			}
+			if st := f.Flush(nil, &gofuse.FlushIn{InHeader: hdr, Fh: out.Fh}); st != gofuse.OK {
+				t.Fatalf("Flush: %v", st)
+			}
+			awaitUnlinkTest(t, putCommitted)
+			wantID, _ := remoteID.Load().(string)
+			if wantID == "" {
+				t.Fatal("backend committed create without a resource ID")
+			}
+
+			unlinkDone := make(chan gofuse.Status, 1)
+			go func() { unlinkDone <- f.Unlink(nil, rootHeader(), "doomed.txt") }()
+
+			if tc.expectRetry {
+				if st := awaitUnlinkTest(t, unlinkDone); st != gofuse.EAGAIN {
+					t.Fatalf("Unlink before create response = %v, want EAGAIN", st)
+				}
+				select {
+				case <-putCanceled:
+					t.Fatal("timed-out Unlink canceled the in-flight create")
+				case <-time.After(100 * time.Millisecond):
+				}
+				if _, ok := f.inodes.GetEntry(out.NodeId); !ok {
+					t.Fatal("timed-out Unlink detached the inode")
+				}
+				if f.isDeferredUnlink(path) {
+					t.Fatal("timed-out Unlink registered a deferred delete")
+				}
+				releaseUpload()
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					entry, ok := f.inodes.GetEntry(out.NodeId)
+					if ok && entry.ResourceID == wantID {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("create receipt did not bind after response: ok=%v entry=%+v", ok, entry)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				if st := f.Unlink(nil, rootHeader(), "doomed.txt"); st != gofuse.OK {
+					t.Fatalf("retry Unlink: %v", st)
+				}
+			} else {
+				select {
+				case st := <-unlinkDone:
+					t.Fatalf("Unlink returned before create response: %v", st)
+				case <-time.After(100 * time.Millisecond):
+				}
+				select {
+				case <-putCanceled:
+					t.Fatal("Unlink canceled the in-flight create")
+				default:
+				}
+				releaseUpload()
+				if st := awaitUnlinkTest(t, unlinkDone); st != gofuse.OK {
+					t.Fatalf("Unlink after create response: %v", st)
+				}
+			}
+
+			releaseUnlinkFixture(f, out)
+			drain := f.Drain(ctx)
+			if !drain.OK || f.isDeferredUnlink(path) {
+				t.Fatalf("Drain: %+v; deferred=%v", drain, f.isDeferredUnlink(path))
+			}
+			if puts.Load() != 1 || deletes.Load() != 1 {
+				t.Fatalf("traffic puts=%d deletes=%d, want 1/1", puts.Load(), deletes.Load())
+			}
+			if got, _ := deleteID.Load().(string); got != wantID {
+				t.Fatalf("DELETE resource ID = %q, want %q", got, wantID)
+			}
+			if _, ok := b.Node(path); ok {
+				t.Fatalf("backend %s survived deferred unlink", path)
 			}
 		})
 	}
