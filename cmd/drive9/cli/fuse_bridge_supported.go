@@ -99,6 +99,7 @@ func mountFuseImpl(opts *mountFuseOptions) error {
 		WriteCacheSizeMB:              opts.WriteCacheSizeMB,
 		MemoryBudget:                  opts.MemoryBudget,
 		MemoryBudgetMode:              opts.MemoryBudgetMode,
+		ReadAheadKB:                   opts.ReadAheadKB,
 		ReadConcurrency:               opts.ReadConcurrency,
 		ParallelReadConcurrency:       opts.ParallelReadConcurrency,
 		ParallelReadBlockSize:         opts.ParallelReadBlockSize,

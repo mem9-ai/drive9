@@ -136,6 +136,7 @@ type MountConfig struct {
 	MemoryBudget     int64
 	MemoryBudgetMode string
 
+	ReadAheadKB             *uint32
 	ReadConcurrency         int
 	ParallelReadConcurrency int
 	ParallelReadBlockSize   int64
@@ -416,6 +417,7 @@ type MountOptions struct {
 	// read cache and writeback staging share it).
 	ExtentCacheSize              int64
 	UploadConcurrency            int           // background upload workers (default 16)
+	ReadAheadKB                  *uint32       // Linux only: nil preserves kernel settings, zero disables read-ahead
 	ReadConcurrency              int           // concurrent backend reads (default 24)
 	ParallelReadConcurrency      int           // concurrent block reads per large FUSE read (default 4)
 	ParallelReadBlockSize        int64         // block size for parallel reads (default 1MiB)
@@ -543,6 +545,7 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		WriteCacheSizeMB:              opts.WriteCacheSizeMB,
 		MemoryBudget:                  opts.MemoryBudget,
 		MemoryBudgetMode:              opts.MemoryBudgetMode,
+		ReadAheadKB:                   opts.ReadAheadKB,
 		ReadConcurrency:               opts.ReadConcurrency,
 		ParallelReadConcurrency:       opts.ParallelReadConcurrency,
 		ParallelReadBlockSize:         opts.ParallelReadBlockSize,
@@ -845,7 +848,21 @@ func verifyPublishedCredential(ctx context.Context, cfg MountConfig) publishedCr
 	}
 }
 
+// A relative path such as "." can still refer to the underlying directory
+// via the worker's cwd after mounting. Reopen the same absolute target that
+// we pass to go-fuse when tuning the new mount.
+func (cfg MountConfig) serverMountPoint() (string, error) {
+	if cfg.ReadAheadKB != nil && runtime.GOOS == "linux" {
+		return filepath.Abs(cfg.MountPoint)
+	}
+	return cfg.MountPoint, nil
+}
+
 func mountWithConfig(cfg MountConfig) error {
+	// filepath.Abs("") would silently select the worker's current directory.
+	if cfg.MountPoint == "" {
+		return fmt.Errorf("fuse: empty mountpoint")
+	}
 	if cfg.APIKey != "" && cfg.Token != "" {
 		return fmt.Errorf("fuse: APIKey and Token are mutually exclusive")
 	}
@@ -947,10 +964,14 @@ func mountWithConfig(cfg MountConfig) error {
 		}()
 	}
 
-	if err := os.MkdirAll(cfg.MountPoint, 0o755); err != nil {
-		return fmt.Errorf("fuse: create mount point %s: %w", cfg.MountPoint, err)
+	mountPoint, err := cfg.serverMountPoint()
+	if err != nil {
+		return fmt.Errorf("fuse: resolve mount point %q: %w", cfg.MountPoint, err)
 	}
-	server, err := gofuse.NewServer(mv.switcher.adapter, cfg.MountPoint, fuseOpts)
+	if err := os.MkdirAll(mountPoint, 0o755); err != nil {
+		return fmt.Errorf("fuse: create mount point %s: %w", mountPoint, err)
+	}
+	server, err := gofuse.NewServer(mv.switcher.adapter, mountPoint, fuseOpts)
 	if err != nil {
 		if shouldForceUnmountAfterNewServerError(err) {
 			fmt.Fprintf(os.Stderr, "drive9: mount startup failed during fuse server initialization failure at %s: %v\n", cfg.MountPoint, err)
@@ -1003,6 +1024,13 @@ func mountWithConfig(cfg MountConfig) error {
 			case <-time.After(10 * time.Second):
 			}
 			return ExitStartupTransientErr("fuse wait mount", err)
+		}
+	}
+	// FUSE_INIT can only lower the kernel's proposal. Tune this mount's
+	// backing device after negotiation, before announcing readiness.
+	if cfg.ReadAheadKB != nil {
+		if err := setReadAheadKB(mountPoint, fuseOpts.FsName, *cfg.ReadAheadKB); err != nil {
+			fmt.Fprintf(os.Stderr, "drive9: warning: --read-ahead-kb=%d on %q: %v (continuing mount)\n", *cfg.ReadAheadKB, mountPoint, err)
 		}
 	}
 	cacheDesc, shadowDesc := "none", "none"
@@ -1493,6 +1521,11 @@ func newGoFuseMountOptionsFor(goos string, cfg MountConfig) *gofuse.MountOptions
 		DirectMountStrict:    cfg.DirectMountStrict,
 	}
 	if goos == "linux" {
+		if cfg.ReadAheadKB != nil {
+			// Bind the post-WaitMount BDI update to this server, even if the
+			// target is replaced by another Drive9 mount before we open it.
+			opts.FsName = "drive9-" + rand.Text()
+		}
 		opts.MaxWrite = 1024 * 1024
 		opts.EnableWriteback = cfg.KernelWritebackCache && cfg.Exclusive && !cfg.ReadOnly && (cfg.WritePolicy == "" || cfg.WritePolicy == "writeback")
 		if cfg.AllowOther {
