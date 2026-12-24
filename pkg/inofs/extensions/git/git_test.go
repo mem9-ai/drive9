@@ -210,6 +210,17 @@ func (m *mockGitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "overlay":
 		switch r.Method {
 		case http.MethodGet:
+			if p := strings.TrimPrefix(r.URL.Query().Get("path"), "/"); p != "" {
+				m.mu.RLock()
+				entry, ok := m.overlays[wsID][p]
+				m.mu.RUnlock()
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				writeJSON(w, http.StatusOK, entry)
+				return
+			}
 			m.mu.RLock()
 			byPath := m.overlays[wsID]
 			entries := make([]client.GitOverlayEntry, 0, len(byPath))

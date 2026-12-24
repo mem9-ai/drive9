@@ -3632,4 +3632,229 @@ func TestRenameStep2FailureRollsBackDestination(t *testing.T) {
 		}
 		assertNoSharedBufs(t, g, budget)
 	})
+
+	for _, tc := range []struct {
+		name       string
+		seedDst    bool
+		corruptRes string // "truncate" or "hijack_drop"
+	}{
+		{name: "step2_committed_then_truncated_json_existing_dst", seedDst: true, corruptRes: "truncate"},
+		{name: "step2_committed_then_truncated_json_absent_dst", seedDst: false, corruptRes: "truncate"},
+		{name: "step2_committed_then_dropped_conn_absent_dst", seedDst: false, corruptRes: "hijack_drop"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mock := &mockGitServer{
+				trees:    make(map[string]map[string][]client.GitTreeNode),
+				overlays: make(map[string]map[string]client.GitOverlayEntry),
+				states:   make(map[string]client.GitState),
+				packs:    make(map[string][]client.GitObjectPack),
+			}
+			const wsID = "ws-rename-step2-lost-resp"
+			mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+			mock.setOverlay(wsID, client.GitOverlayEntry{
+				Path:    "src.txt",
+				Op:      "upsert",
+				Kind:    "file",
+				Mode:    "100644",
+				Content: []byte("precious-src"),
+			})
+			if tc.seedDst {
+				mock.setOverlay(wsID, client.GitOverlayEntry{
+					Path:    "dst.txt",
+					Op:      "upsert",
+					Kind:    "file",
+					Mode:    "100644",
+					Content: []byte("old-dst"),
+				})
+			}
+
+			var putSeq atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay") {
+					if putSeq.Add(1) == 2 {
+						// Apply step 2 whiteout on the server first, then corrupt/drop
+						// the HTTP response so PutGitOverlayEntry returns an error even
+						// though the whiteout already committed.
+						rec := httptest.NewRecorder()
+						mock.ServeHTTP(rec, r)
+						if tc.corruptRes == "hijack_drop" {
+							if hj, ok := w.(http.Hijacker); ok {
+								if conn, _, err := hj.Hijack(); err == nil {
+									_ = conn.Close()
+									return
+								}
+							}
+						}
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(`{"path":"src.txt","op":`)) // truncated JSON
+						return
+					}
+				}
+				mock.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+
+			budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+			g, err := New(inofs.NewMemFS(), Config{
+				Client:     client.New(srv.URL, ""),
+				SyncPolicy: "close-sync",
+				Budget:     budget,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if err := g.Start(ctx); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			defer func() { _ = g.Stop(ctx) }()
+
+			repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+			if err != nil {
+				t.Fatalf("Lookup(repo): %v", err)
+			}
+			srcAttr, err := g.Lookup(ctx, repoAttr.Ino, "src.txt")
+			if err != nil {
+				t.Fatalf("Lookup(src.txt): %v", err)
+			}
+
+			if err := g.Rename(ctx, repoAttr.Ino, "src.txt", repoAttr.Ino, "dst.txt", 0); err != nil {
+				t.Fatalf("expected Rename to complete after confirming committed whiteout, got %v", err)
+			}
+			if err := g.Drain(ctx); err != nil {
+				t.Fatalf("Drain: %v", err)
+			}
+
+			// Remote must NOT have been rolled back; source bytes must live at dst.txt.
+			ov := mock.overlaySnapshot(wsID)
+			if got := ov["dst.txt"]; got.Op != "upsert" || string(got.Content) != "precious-src" {
+				t.Fatalf("remote dst.txt = %+v, want upsert %q", got, "precious-src")
+			}
+			if got := ov["src.txt"]; got.Op != "whiteout" {
+				t.Fatalf("remote src.txt = %+v, want whiteout", got)
+			}
+			if got := putSeq.Load(); got != 2 {
+				t.Fatalf("expected 2 overlay POSTs (no destructive rollback POST), got %d", got)
+			}
+
+			// Local state and a fresh mount must both observe dst.txt == "precious-src".
+			dstAfter, err := g.Lookup(ctx, repoAttr.Ino, "dst.txt")
+			if err != nil || dstAfter.Ino != srcAttr.Ino {
+				t.Fatalf("Lookup(dst.txt) = (%+v, %v), want Ino=%d", dstAfter, err, srcAttr.Ino)
+			}
+			if got := string(readAllAt(t, g, dstAfter.Ino)); got != "precious-src" {
+				t.Fatalf("local dst.txt = %q, want %q", got, "precious-src")
+			}
+			if _, err := g.Lookup(ctx, repoAttr.Ino, "src.txt"); !errors.Is(err, inofs.ErrNotFound) {
+				t.Fatalf("Lookup(src.txt) = %v, want ErrNotFound", err)
+			}
+
+			fresh, err := New(inofs.NewMemFS(), Config{Client: client.New(srv.URL, ""), SyncPolicy: "close-sync"})
+			if err != nil {
+				t.Fatalf("fresh New: %v", err)
+			}
+			if err := fresh.Start(ctx); err != nil {
+				t.Fatalf("fresh Start: %v", err)
+			}
+			defer func() { _ = fresh.Stop(ctx) }()
+			fRepo, err := fresh.Lookup(ctx, inofs.RootIno, "repo")
+			if err != nil {
+				t.Fatalf("fresh Lookup(repo): %v", err)
+			}
+			fDst, err := fresh.Lookup(ctx, fRepo.Ino, "dst.txt")
+			if err != nil {
+				t.Fatalf("fresh Lookup(dst.txt): %v", err)
+			}
+			if got := string(readAllAt(t, fresh, fDst.Ino)); got != "precious-src" {
+				t.Fatalf("fresh mount dst.txt = %q, want %q", got, "precious-src")
+			}
+			if _, err := fresh.Lookup(ctx, fRepo.Ino, "src.txt"); !errors.Is(err, inofs.ErrNotFound) {
+				t.Fatalf("fresh mount Lookup(src.txt) = %v, want ErrNotFound", err)
+			}
+			assertNoSharedBufs(t, g, budget)
+		})
+	}
+
+	t.Run("step2_committed_then_lost_and_probe_unavailable_preserves_dst", func(t *testing.T) {
+		ctx := context.Background()
+		mock := &mockGitServer{
+			trees:    make(map[string]map[string][]client.GitTreeNode),
+			overlays: make(map[string]map[string]client.GitOverlayEntry),
+			states:   make(map[string]client.GitState),
+			packs:    make(map[string][]client.GitObjectPack),
+		}
+		const wsID = "ws-rename-step2-probe-fail"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "src.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: []byte("precious-src"),
+		})
+
+		var putSeq atomic.Int32
+		var probeFailed atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay") {
+				if putSeq.Add(1) == 2 {
+					rec := httptest.NewRecorder()
+					mock.ServeHTTP(rec, r)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"path":"src.txt","op":`)) // truncated JSON after commit
+					return
+				}
+			}
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/overlay") && r.URL.Query().Get("path") == "src.txt" {
+				probeFailed.Store(true)
+				http.Error(w, "probe unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			mock.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "close-sync",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+
+		if err := g.Rename(ctx, repoAttr.Ino, "src.txt", repoAttr.Ino, "dst.txt", 0); err == nil {
+			t.Fatal("expected Rename to return error when step 2 response is truncated and probe fails")
+		}
+		if !probeFailed.Load() {
+			t.Fatal("expected Rename error path to probe remote relOld")
+		}
+		if err := g.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+
+		// Because relOld status could not be confirmed intact, dst.txt must NOT
+		// be rolled back (or scheduled for rollback on Drain), preserving the
+		// remote copy of "precious-src".
+		ov := mock.overlaySnapshot(wsID)
+		if got := ov["dst.txt"]; got.Op != "upsert" || string(got.Content) != "precious-src" {
+			t.Fatalf("remote dst.txt = %+v, want preserved upsert %q", got, "precious-src")
+		}
+		if got := putSeq.Load(); got != 2 {
+			t.Fatalf("expected 2 overlay POSTs (no destructive rollback POST), got %d", got)
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
 }

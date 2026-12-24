@@ -1369,19 +1369,39 @@ workspaceAware:
 	}
 
 	// Step 2: persist source whiteout remotely BEFORE mutating any local state.
-	// If Step 2 fails, leave local state untouched and roll back remote dst.
-	committedOld, err := g.putOverlayRemoteOnly(ctx, wOld, relOld, overlayEntry{Op: "whiteout", Kind: whiteoutKind})
+	// An error from PutGitOverlayEntry does not prove the whiteout was rejected
+	// (e.g. a lost/truncated response or JSON decode failure after commit).
+	// Probe remote relOld before deciding whether to finish the rename or roll
+	// back relNew so we never destroy the only remaining remote copy of src.
+	whiteoutEntry := overlayEntry{Op: "whiteout", Kind: whiteoutKind}
+	committedOld, err := g.putOverlayRemoteOnly(ctx, wOld, relOld, whiteoutEntry)
 	if err != nil {
-		if hasRollbackDst {
-			rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			_, rbErr := g.putOverlayRemoteOnly(rollbackCtx, wNew, relNew, rollbackDst)
-			cancel()
-			if rbErr != nil && !g.hasPendingCommit(wNew.id, relNew) {
-				g.enqueueWritebackCommit(wNew, relNew, newPath, dstAttr.Ino, rollbackDst)
+		probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		remoteSrc, probeErr := g.cl.GetGitOverlayEntry(probeCtx, wOld.id, relOld)
+		probeCancel()
+		if probeErr == nil && remoteSrc != nil && remoteSrc.Op == "whiteout" {
+			// Step 2 actually committed on the server before the response
+			// failed. Finalize local rename state instead of rolling back dst.
+			committedOld = whiteoutEntry
+			if !remoteSrc.UpdatedAt.IsZero() {
+				committedOld.mtime = remoteSrc.UpdatedAt
+			} else {
+				committedOld.mtime = time.Now()
 			}
+		} else {
+			sourceConfirmedIntact := (probeErr == nil && remoteSrc != nil && remoteSrc.Op != "whiteout") ||
+				(probeErr != nil && client.IsNotFound(probeErr))
+			if sourceConfirmedIntact && hasRollbackDst {
+				rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				_, rbErr := g.putOverlayRemoteOnly(rollbackCtx, wNew, relNew, rollbackDst)
+				cancel()
+				if rbErr != nil && !g.hasPendingCommit(wNew.id, relNew) {
+					g.enqueueWritebackCommit(wNew, relNew, newPath, dstAttr.Ino, rollbackDst)
+				}
+			}
+			wOld.uploadMu.Unlock()
+			return err
 		}
-		wOld.uploadMu.Unlock()
-		return err
 	}
 
 	// Both remote PUTs succeeded; finalize local destination replacement and
