@@ -168,7 +168,8 @@ func TestDispatchHelpCommandShowsVisualTreeHelp(t *testing.T) {
 	for _, want := range []string{
 		"drive9 <command> [args] [flags]",
 		"drive9 fs <command> [arguments]",
-		"drive9 git <clone|worktree|hydrate>",
+		"drive9 git <setup|clone|worktree|hydrate>",
+		"drive9 git setup --json",
 		"Anonymous mode is a quick-start workspace hosted by TiDB",
 		"--tidbcloud-public-key KEY",
 		"--tidbcloud-private-key KEY",
