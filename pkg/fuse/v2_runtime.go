@@ -315,14 +315,25 @@ func buildV2MainRuntime(
 
 	// Layer 2: Inode-keyed metadata, directory, and block read cache.
 	prefetchEnabled := cfg.ReadDirPrefetch
+	cacheBlockSize := 0
+	if cfg.ParallelReadBlockSize > 0 {
+		bs := min(cfg.ParallelReadBlockSize, int64(4<<20))
+		cacheBlockSize = int(bs)
+	}
 	cacheFS := inofscache.New(remoteFS, inofscache.Config{
 		AttrTTL:                 attrTTL,
 		EntryTTL:                entryTTL,
+		DirTTL:                  dirTTL,
 		NegativeTTL:             negEntryTTL,
 		DataTTL:                 readCacheTTL,
 		MaxDirEntries:           cfg.DirCacheMaxEntries,
 		MaxDataBytes:            cfg.CacheSize,
-		MaxFileSize:             cfg.ReadCacheMaxFileBytes,
+		// Block-granular L1 cache uses scan-resistant per-inode self-eviction,
+		// so keep MaxFileSize=0 rather than applying legacy whole-file cutoff
+		// (ReadCacheMaxFileBytes=4 MiB), which would disable L1 & readahead for
+		// large files.
+		MaxFileSize:             0,
+		BlockSize:               cacheBlockSize,
 		ParallelReadConcurrency: cfg.ParallelReadConcurrency,
 		DiskCacheDir:            cacheDiskDir,
 		DiskCacheMaxBytes:       cacheDiskMaxBytes,
@@ -366,15 +377,27 @@ func buildV2MainRuntime(
 		if cfg.WriteCacheSizeMB < 0 {
 			wbCacheSizeMB = -1
 		}
+		// Legacy CLI defaults --commit-queue-max-pending=500 for the large-file
+		// CommitQueue while small-file bursts rode WriteBackCache (bounded only
+		// by WriteCacheSizeMB). V2 WritebackFS unifies both tracks under one
+		// queue already bounded by MaxDirtyBytes/WriteCacheSizeMB/Budget, so
+		// map the untouched legacy default to 0 (WritebackFS default 4096) while
+		// honoring any other explicit cap.
+		commitQueueMaxPending := cfg.CommitQueueMaxPending
+		if commitQueueMaxPending == 500 {
+			commitQueueMaxPending = 0
+		}
 		wbFS, err = inofswb.New(cacheFS, inofswb.Config{
 			Policy:                  wbPolicy,
 			SyncMode:                wbSyncMode,
 			Exclusive:               cfg.Exclusive,
+			LazyStaging:             cfg.WritebackLazyStaging,
+			SyncWindow:              cfg.WritebackSyncWindow,
 			UploadConcurrency:       cfg.UploadConcurrency,
 			MaxBatchCreates:         maxBatchCreates,
 			FlushDebounce:           flushDebounce,
 			RemoteCommitWaitTimeout: cfg.RemoteCommitWaitTimeout,
-			CommitQueueMaxPending:   cfg.CommitQueueMaxPending,
+			CommitQueueMaxPending:   commitQueueMaxPending,
 			CacheDir:                v2StageDir,
 			WriteCacheDir:           v2WriteCacheDir,
 			WriteCacheSizeMB:        wbCacheSizeMB,

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,6 +27,7 @@ const (
 	diskFreeCheckInterval = time.Second
 	diskFreeCheckEveryPut = 16
 	maxTrackedDiskInoGens = 65_536
+	readaheadStripeBytes  = 4 * 1024 * 1024
 )
 
 // diskFreeRatioFn probes host free-space ratio for diskBlockCache.
@@ -58,6 +60,12 @@ type readSeqState struct {
 	streak    int
 }
 
+type readaheadState struct {
+	blocks   []int64
+	eofBlock int64
+	active   int
+}
+
 type dataCache struct {
 	cfg  Config
 	pool *blockBufPool
@@ -75,6 +83,9 @@ type dataCache struct {
 
 	seqMu   sync.Mutex
 	readSeq map[uint64]readSeqState
+
+	raMu     sync.Mutex
+	raStates map[uint64]*readaheadState
 
 	disk *diskBlockCache
 }
@@ -100,6 +111,7 @@ func newDataCache(cfg Config) *dataCache {
 		lru:      list.New(),
 		inflight: make(map[blockKey]*inflightFetch),
 		readSeq:  make(map[uint64]readSeqState),
+		raStates: make(map[uint64]*readaheadState),
 		disk:     disk,
 	}
 }
@@ -172,6 +184,13 @@ func (d *dataCache) hasBlock(ino uint64, blockIdx int64) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	_, ok := d.blocks[blockKey{ino: ino, blockIdx: blockIdx}]
+	return ok
+}
+
+func (d *dataCache) isInflight(ino uint64, blockIdx int64) bool {
+	d.inflightMu.Lock()
+	_, ok := d.inflight[blockKey{ino: ino, blockIdx: blockIdx}]
+	d.inflightMu.Unlock()
 	return ok
 }
 
@@ -274,10 +293,35 @@ func (d *dataCache) invalidateInode(ino uint64) {
 	d.invalidateInodeL2(ino)
 }
 
+func (d *dataCache) clearReadaheadBlocks(ino uint64) {
+	d.raMu.Lock()
+	if st := d.raStates[ino]; st != nil {
+		st.blocks = nil
+		st.eofBlock = math.MaxInt64
+		if st.active <= 0 {
+			delete(d.raStates, ino)
+		}
+	}
+	d.raMu.Unlock()
+}
+
+func (d *dataCache) clearAllReadaheadBlocks() {
+	d.raMu.Lock()
+	for ino, st := range d.raStates {
+		st.blocks = nil
+		st.eofBlock = math.MaxInt64
+		if st.active <= 0 {
+			delete(d.raStates, ino)
+		}
+	}
+	d.raMu.Unlock()
+}
+
 func (d *dataCache) invalidateInodeL1(ino uint64) {
 	d.seqMu.Lock()
 	delete(d.readSeq, ino)
 	d.seqMu.Unlock()
+	d.clearReadaheadBlocks(ino)
 
 	d.mu.Lock()
 	d.removeInodeBlocksLocked(ino)
@@ -315,6 +359,7 @@ func (d *dataCache) invalidateRange(ino uint64, startOff, endOff int64) {
 	d.seqMu.Lock()
 	delete(d.readSeq, ino)
 	d.seqMu.Unlock()
+	d.clearReadaheadBlocks(ino)
 
 	bs := d.blockSize()
 	firstBlk := startOff / bs
@@ -645,6 +690,7 @@ func (d *dataCache) resetL1() {
 	d.seqMu.Lock()
 	d.readSeq = make(map[uint64]readSeqState)
 	d.seqMu.Unlock()
+	d.clearAllReadaheadBlocks()
 
 	d.mu.Lock()
 	for elem := d.lru.Front(); elem != nil; elem = elem.Next() {
@@ -730,8 +776,45 @@ func (d *dataCache) removeElemLocked(elem *list.Element) {
 	}
 }
 
+func (d *dataCache) maxReadaheadBlocks() int {
+	if !d.enabled() {
+		return 0
+	}
+	if d.cfg.ReadaheadBlocks < 0 || d.cfg.ReadaheadMaxBytes < 0 {
+		return 0
+	}
+	bs := d.blockSize()
+	if d.cfg.ReadaheadBlocks > 0 {
+		maxBlks := d.cfg.ReadaheadBlocks
+		if d.cfg.ReadaheadMaxBytes > 0 {
+			byBytes := max(1, int(d.cfg.ReadaheadMaxBytes/bs))
+			if byBytes < maxBlks {
+				maxBlks = byBytes
+			}
+		}
+		return maxBlks
+	}
+	if d.cfg.ReadaheadMaxBytes <= 0 {
+		return 0
+	}
+	return max(1, int(d.cfg.ReadaheadMaxBytes/bs))
+}
+
+func aheadForStreak(streak, maxAhead int) int {
+	if streak <= 0 || maxAhead <= 0 {
+		return 0
+	}
+	shift := min(streak-1, 30)
+	ahead := 1 << shift
+	if ahead > maxAhead {
+		return maxAhead
+	}
+	return ahead
+}
+
 func (d *dataCache) planReadahead(ino uint64, firstBlock, lastBlock int64, lastLen int64, knownSize int64) (int64, int) {
-	if d.cfg.ReadaheadBlocks <= 0 || !d.enabled() {
+	maxAhead := d.maxReadaheadBlocks()
+	if maxAhead <= 0 {
 		return 0, 0
 	}
 	bs := d.blockSize()
@@ -747,18 +830,29 @@ func (d *dataCache) planReadahead(ino uint64, firstBlock, lastBlock int64, lastL
 	}
 	st, exists := d.readSeq[ino]
 	ahead := 0
+	curWindow := int64(max(2, aheadForStreak(st.streak, maxAhead)))
 	switch {
-	case exists && firstBlock <= st.lastBlock+1 && lastBlock > st.lastBlock:
-		st.streak++
+	case exists && firstBlock <= st.lastBlock+curWindow && lastBlock > st.lastBlock:
+		if st.streak < 31 {
+			st.streak++
+		}
 		st.lastBlock = lastBlock
 		d.readSeq[ino] = st
-		ahead = min(d.cfg.ReadaheadBlocks, 1+st.streak)
-	case exists && lastBlock == st.lastBlock:
+		ahead = aheadForStreak(st.streak, maxAhead)
+	case exists && lastBlock <= st.lastBlock && firstBlock >= st.lastBlock-curWindow:
 		ahead = 0
 	default:
-		d.readSeq[ino] = readSeqState{lastBlock: lastBlock, streak: 0}
 		if firstBlock == 0 {
-			ahead = 1
+			initAhead := min(maxAhead, max(2, int(lastBlock-firstBlock+1)))
+			initStreak := 2
+			for aheadForStreak(initStreak, maxAhead) < initAhead && initStreak < 31 {
+				initStreak++
+			}
+			d.readSeq[ino] = readSeqState{lastBlock: lastBlock, streak: initStreak}
+			ahead = initAhead
+		} else {
+			d.readSeq[ino] = readSeqState{lastBlock: lastBlock, streak: 0}
+			ahead = 0
 		}
 	}
 	d.seqMu.Unlock()
@@ -1089,7 +1183,9 @@ func (c *CacheFS) fetchBlock(ctx context.Context, ino uint64, blockIdx int64, re
 	var knownSize int64
 	if attr, ok := c.meta.getAttr(ino, now); ok {
 		knownRev = attr.Revision
-		knownSize = attr.Size
+		if !attr.Virtual {
+			knownSize = attr.Size
+		}
 	}
 
 	buf, hit, stale := c.data.getRef(ino, blockIdx, knownRev, now)
@@ -1207,8 +1303,15 @@ func (c *CacheFS) loadBlockForSingleflight(ctx context.Context, ino uint64, bloc
 	}
 
 	bs := c.data.blockSize()
-	readBuf := c.data.pool.get(int(bs))
-	n, err := c.Inner.ReadAt(ctx, ino, blockIdx*bs, readBuf.data)
+	blockOff := blockIdx * bs
+	readLen := bs
+	if knownSize > blockOff {
+		if rem := knownSize - blockOff; rem < readLen {
+			readLen = rem
+		}
+	}
+	readBuf := c.data.pool.get(int(readLen))
+	n, err := c.Inner.ReadAt(ctx, ino, blockOff, readBuf.data)
 	if err != nil {
 		readBuf.Release()
 		return nil, err
@@ -1232,7 +1335,7 @@ func (c *CacheFS) loadBlockForSingleflight(ctx context.Context, ino uint64, bloc
 		if attr.Revision > 0 {
 			rev = attr.Revision
 		}
-		if attr.Size > 0 {
+		if !attr.Virtual && attr.Size > 0 {
 			size = attr.Size
 		}
 	}
@@ -1242,9 +1345,51 @@ func (c *CacheFS) loadBlockForSingleflight(ctx context.Context, ino uint64, bloc
 	return resBuf, nil
 }
 
+// orderReadaheadBlocks interleaves blocks round-robin across 4 MiB extent
+// stripes so concurrent readahead workers pull distinct 4 MiB S3 objects in
+// parallel instead of piling onto the same singleflight object fetch, while
+// always dispatching blocks[0] (the immediate next block) first.
+func orderReadaheadBlocks(blocks []int64, bs int64) []int64 {
+	if len(blocks) <= 2 || bs <= 0 || bs >= readaheadStripeBytes {
+		return blocks
+	}
+	blocksPerStripe := readaheadStripeBytes / bs
+	if blocksPerStripe <= 1 {
+		return blocks
+	}
+	firstStripe := blocks[0] / blocksPerStripe
+	lastStripe := blocks[len(blocks)-1] / blocksPerStripe
+	if firstStripe == lastStripe {
+		return blocks
+	}
+
+	var stripes [][]int64
+	start := 0
+	curStripe := firstStripe
+	for i := 1; i < len(blocks); i++ {
+		s := blocks[i] / blocksPerStripe
+		if s != curStripe {
+			stripes = append(stripes, blocks[start:i])
+			start = i
+			curStripe = s
+		}
+	}
+	stripes = append(stripes, blocks[start:])
+
+	out := make([]int64, 0, len(blocks))
+	for round := 0; len(out) < len(blocks); round++ {
+		for _, st := range stripes {
+			if round < len(st) {
+				out = append(out, st[round])
+			}
+		}
+	}
+	return out
+}
+
 func (c *CacheFS) maybeSpawnReadahead(ino uint64, firstBlock, lastBlock int64, lastLen int64) {
 	var knownSize int64
-	if attr, ok := c.meta.getAttr(ino, time.Now()); ok {
+	if attr, ok := c.meta.getAttr(ino, time.Now()); ok && !attr.Virtual {
 		knownSize = attr.Size
 	}
 	startBlock, count := c.data.planReadahead(ino, firstBlock, lastBlock, lastLen, knownSize)
@@ -1255,7 +1400,7 @@ func (c *CacheFS) maybeSpawnReadahead(ino uint64, firstBlock, lastBlock int64, l
 	blocks := make([]int64, 0, count)
 	for i := range count {
 		blk := startBlock + int64(i)
-		if !c.data.hasBlock(ino, blk) {
+		if !c.data.hasBlock(ino, blk) && !c.data.isInflight(ino, blk) {
 			blocks = append(blocks, blk)
 		}
 	}
@@ -1263,26 +1408,110 @@ func (c *CacheFS) maybeSpawnReadahead(ino uint64, firstBlock, lastBlock int64, l
 		return
 	}
 
-	c.spawnBG(func(ctx context.Context) {
-		bs := c.data.blockSize()
-		for _, blk := range blocks {
-			if ctx.Err() != nil {
-				return
-			}
-			if c.cfg.Budget != nil && !c.cfg.Budget.CanFit(bs) {
-				return
-			}
-			buf, err := c.fetchBlock(ctx, ino, blk, false)
-			if err != nil {
-				return
-			}
-			n := int64(buf.Len())
-			buf.Release()
-			if n < bs {
-				return
+	bs := c.data.blockSize()
+	blocks = orderReadaheadBlocks(blocks, bs)
+	maxWorkers := min(c.cfg.ParallelReadConcurrency, len(blocks))
+	if maxWorkers <= 0 {
+		maxWorkers = 1
+	}
+
+	c.data.raMu.Lock()
+	st := c.data.raStates[ino]
+	if st == nil {
+		st = &readaheadState{eofBlock: math.MaxInt64}
+		c.data.raStates[ino] = st
+	}
+	st.blocks = blocks
+	if st.active == 0 {
+		st.eofBlock = math.MaxInt64
+	}
+	need := maxWorkers - st.active
+	if need < 0 {
+		need = 0
+	}
+	st.active += need
+	c.data.raMu.Unlock()
+
+	if need == 0 {
+		return
+	}
+
+	spawned := 0
+	for range need {
+		if !c.spawnBGWithSem(c.readaheadSem, func(ctx context.Context) {
+			c.runReadaheadWorker(ctx, ino, bs)
+		}) {
+			break
+		}
+		spawned++
+	}
+	if unspawned := need - spawned; unspawned > 0 {
+		c.data.raMu.Lock()
+		if cur := c.data.raStates[ino]; cur != nil {
+			cur.active -= unspawned
+			if cur.active <= 0 {
+				delete(c.data.raStates, ino)
 			}
 		}
-	})
+		c.data.raMu.Unlock()
+	}
+}
+
+func (c *CacheFS) runReadaheadWorker(ctx context.Context, ino uint64, bs int64) {
+	defer func() {
+		c.data.raMu.Lock()
+		if st := c.data.raStates[ino]; st != nil {
+			st.active--
+			if st.active <= 0 {
+				delete(c.data.raStates, ino)
+			}
+		}
+		c.data.raMu.Unlock()
+	}()
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		c.data.raMu.Lock()
+		st := c.data.raStates[ino]
+		var blk int64
+		var ok bool
+		for st != nil && len(st.blocks) > 0 {
+			cand := st.blocks[0]
+			st.blocks = st.blocks[1:]
+			if cand < st.eofBlock {
+				blk = cand
+				ok = true
+				break
+			}
+		}
+		c.data.raMu.Unlock()
+		if !ok {
+			return
+		}
+		if c.cfg.Budget != nil && !c.cfg.Budget.CanFit(bs) {
+			c.data.clearReadaheadBlocks(ino)
+			return
+		}
+		if c.data.hasBlock(ino, blk) || c.data.isInflight(ino, blk) {
+			continue
+		}
+		buf, err := c.fetchBlock(ctx, ino, blk, false)
+		if err != nil {
+			c.data.clearReadaheadBlocks(ino)
+			return
+		}
+		n := int64(buf.Len())
+		buf.Release()
+		if n < bs {
+			c.data.raMu.Lock()
+			if st := c.data.raStates[ino]; st != nil && blk < st.eofBlock {
+				st.eofBlock = blk
+			}
+			c.data.raMu.Unlock()
+		}
+	}
 }
 
 func (c *CacheFS) maybeSpawnReadDirPrefetch(entries []inofs.DirEntry, startGen uint64) {

@@ -218,7 +218,7 @@ func (w *WritebackFS) recordStreamFailure(buf *inodeBuf, countOp bool) {
 }
 
 func (w *WritebackFS) streamingBatchLimit() int {
-	limit := int64(w.cfg.MaxSegmentBytes)
+	limit := int64(w.flushBatchLimit())
 	if w.cfg.StreamingMaxBatchBytes > limit {
 		limit = w.cfg.StreamingMaxBatchBytes
 	}
@@ -403,11 +403,7 @@ func (w *WritebackFS) streamFlushBatch(
 		buf.bypassDebounce = false
 		buf.flushed = true
 		buf.detachActiveSpillLocked()
-		if buf.stageFile != "" {
-			stageToRemove = buf.stageFile
-			buf.stageFile = ""
-			buf.stagedOnDisk = false
-		}
+		stageToRemove = buf.clearStageLocked()
 		w.syncBufAccountingLocked(buf)
 		if w.inodes[realIno] == buf {
 			delete(w.inodes, realIno)

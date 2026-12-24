@@ -486,10 +486,8 @@ func (w *WritebackFS) commitTempBatch(
 				buf.flushed = true
 				buf.flushGen++
 				w.syncBufAccountingLocked(buf)
-				if buf.stageFile != "" {
-					removeStageFiles = append(removeStageFiles, buf.stageFile)
-					buf.stageFile = ""
-					buf.stagedOnDisk = false
+				if stageFile := buf.clearStageLocked(); stageFile != "" {
+					removeStageFiles = append(removeStageFiles, stageFile)
 				}
 			}
 		}
@@ -569,9 +567,7 @@ func (w *WritebackFS) dropUnlinkedBuf(realIno uint64, buf *inodeBuf) {
 	buf.streamFailCount = 0
 	buf.streamBackoffUntil = time.Time{}
 	buf.flushGen++
-	stageFile = buf.stageFile
-	buf.stageFile = ""
-	buf.stagedOnDisk = false
+	stageFile = buf.clearStageLocked()
 	w.syncBufAccountingLocked(buf)
 	if w.inodes[realIno] == buf {
 		delete(w.inodes, realIno)
@@ -580,6 +576,10 @@ func (w *WritebackFS) dropUnlinkedBuf(realIno uint64, buf *inodeBuf) {
 	if stageFile != "" && w.stage != nil {
 		w.stage.RemoveFile(stageFile)
 	}
+}
+
+func (w *WritebackFS) flushBatchLimit() int {
+	return w.cfg.MaxSegmentBytes
 }
 
 func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) error {
@@ -639,7 +639,7 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 				_, err = inofs.ForwardWriteSegments(ctx, w.Inner, realIno, nil, expectedSize)
 			}
 		} else {
-			err = streamSpanRefBatches(refs, w.cfg.MaxSegmentBytes, func(segs []inofs.WriteSegment, final bool) error {
+			err = streamSpanRefBatches(refs, w.flushBatchLimit(), func(segs []inofs.WriteSegment, final bool) error {
 				var exp *int64
 				if final {
 					exp = expectedSize
@@ -697,11 +697,7 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 		buf.flushed = true
 		buf.streamReady = false
 		buf.detachActiveSpillLocked()
-		if buf.stageFile != "" {
-			stageToRemove = buf.stageFile
-			buf.stageFile = ""
-			buf.stagedOnDisk = false
-		}
+		stageToRemove = buf.clearStageLocked()
 		w.syncBufAccountingLocked(buf)
 		if w.inodes[realIno] == buf {
 			delete(w.inodes, realIno)
@@ -792,6 +788,13 @@ func (w *WritebackFS) flushDirtyInodesParallel(ctx context.Context) error {
 func (w *WritebackFS) Drain(ctx context.Context) error {
 	w.drainMu.Lock()
 	defer w.drainMu.Unlock()
+	defer func() {
+		if w.stage != nil {
+			if err := w.stage.SyncPending(); err != nil {
+				w.cfg.Logger.Warn("writeback drain stage sync failed", zap.Error(err))
+			}
+		}
+	}()
 
 	for range 32 {
 		if err := w.flushAllTempCreates(ctx); err != nil {
@@ -825,6 +828,12 @@ func (w *WritebackFS) Stop(ctx context.Context) error {
 	w.unregisterReclaimer()
 	w.bgCancel()
 	w.bgWG.Wait()
+
+	if w.stage != nil {
+		if err := w.stage.SyncPending(); err != nil {
+			w.cfg.Logger.Warn("writeback stop stage sync failed", zap.Error(err))
+		}
+	}
 
 	// Release any still-charged budget and spill files if Drain failed (e.g. backend down).
 	w.mu.Lock()

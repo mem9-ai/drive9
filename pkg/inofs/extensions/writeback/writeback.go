@@ -110,6 +110,7 @@ type inodeBuf struct {
 	flushed        bool
 
 	stagedOnDisk   bool
+	stagedSynced   bool
 	stageFile      string
 	stagedDirtyGen uint64
 	stagedIsTemp   bool
@@ -188,6 +189,14 @@ func (b *inodeBuf) detachActiveSpillLocked() {
 		b.activeSpill.release()
 		b.activeSpill = nil
 	}
+}
+
+func (b *inodeBuf) clearStageLocked() string {
+	name := b.stageFile
+	b.stageFile = ""
+	b.stagedOnDisk = false
+	b.stagedSynced = false
+	return name
 }
 
 /* WritebackFS Implementation */
@@ -286,7 +295,7 @@ func New(inner inofs.Filesystem, cfg Config) (*WritebackFS, error) {
 		bgCancel:        bgCancel,
 		bgWake:          make(chan struct{}, 1),
 		streamCh:        make(chan struct{}, 1),
-		bgBatchSem:      make(chan struct{}, min(4, max(1, cfg.UploadConcurrency))),
+		bgBatchSem:      make(chan struct{}, min(8, max(1, cfg.UploadConcurrency))),
 		bgUploadSem:     make(chan struct{}, cfg.UploadConcurrency),
 		bgStreamSem:     make(chan struct{}, cfg.streamConcurrency()),
 	}, nil
@@ -337,7 +346,8 @@ func (w *WritebackFS) unregisterReclaimer() {
 func (w *WritebackFS) startWorkers() {
 	needBG := w.cfg.asyncWorkers()
 	needStream := w.cfg.streamingEnabled()
-	if !needBG && !needStream {
+	needStageSync := w.stage != nil && w.cfg.LazyStaging && w.cfg.SyncWindow > 0
+	if !needBG && !needStream && !needStageSync {
 		return
 	}
 	w.bgMu.Lock()
@@ -352,6 +362,9 @@ func (w *WritebackFS) startWorkers() {
 	if needStream {
 		w.bgWG.Add(1)
 	}
+	if needStageSync {
+		w.bgWG.Add(1)
+	}
 	w.bgMu.Unlock()
 
 	if needBG {
@@ -359,6 +372,25 @@ func (w *WritebackFS) startWorkers() {
 	}
 	if needStream {
 		go w.streamLoop()
+	}
+	if needStageSync {
+		go w.stageSyncLoop()
+	}
+}
+
+func (w *WritebackFS) stageSyncLoop() {
+	defer w.bgWG.Done()
+	ticker := time.NewTicker(w.cfg.SyncWindow)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-w.bgCtx.Done():
+			return
+		case <-ticker.C:
+			if err := w.stage.SyncPending(); err != nil && w.bgCtx.Err() == nil {
+				w.cfg.Logger.Warn("writeback background stage sync failed", zap.Error(err))
+			}
+		}
 	}
 }
 
@@ -374,12 +406,7 @@ func (w *WritebackFS) wakeWorkers() {
 // QueueStats returns current writeback queue depth and flush counters.
 func (w *WritebackFS) QueueStats() inofs.Stats {
 	w.mu.Lock()
-	pending := int64(len(w.tempNodes))
-	for _, buf := range w.inodes {
-		if buf.hasPendingFlush() {
-			pending++
-		}
-	}
+	pending := int64(w.pendingCountLocked())
 	w.mu.Unlock()
 	return inofs.Stats{
 		PendingOps:     pending,
@@ -492,7 +519,10 @@ func (w *WritebackFS) syncBufAccountingLocked(buf *inodeBuf) {
 
 func (w *WritebackFS) pendingCountLocked() int {
 	n := len(w.tempNodes)
-	for _, b := range w.inodes {
+	for ino, b := range w.inodes {
+		if _, isTemp := w.tempNodes[ino]; isTemp {
+			continue
+		}
 		if b.hasPendingFlush() {
 			n++
 		}
@@ -1092,7 +1122,8 @@ func (w *WritebackFS) Create(ctx context.Context, parent uint64, name string, mo
 
 	// Backpressure when commit queue exceeds CommitQueueMaxPending.
 	w.mu.Lock()
-	tooMany := w.pendingCountLocked() >= w.cfg.CommitQueueMaxPending
+	tooMany := len(w.tempNodes)+len(w.inodes) >= w.cfg.CommitQueueMaxPending &&
+		w.pendingCountLocked() >= w.cfg.CommitQueueMaxPending
 	w.mu.Unlock()
 	if tooMany {
 		if err := w.flushTempBatch(ctx, w.cfg.MaxBatchCreates, false); err != nil {
@@ -1274,9 +1305,7 @@ func (w *WritebackFS) Unlink(ctx context.Context, parent uint64, name string) er
 			buf.meta = nil
 			buf.flushed = true
 			buf.streamReady = false
-			stageFile = buf.stageFile
-			buf.stageFile = ""
-			buf.stagedOnDisk = false
+			stageFile = buf.clearStageLocked()
 			w.syncBufAccountingLocked(buf)
 			delete(w.inodes, tempIno)
 		}
@@ -1669,7 +1698,7 @@ func (w *WritebackFS) Flush(ctx context.Context, ino uint64) error {
 		// Persist closed dirty file to local WAL so kill -9 / power loss before
 		// background upload completes never drops closed user data.
 		if w.stage != nil {
-			if err := w.persistStageForInode(ino); err != nil {
+			if err := w.persistStageForInode(ino, !w.cfg.LazyStaging); err != nil {
 				return err
 			}
 		}
@@ -1686,7 +1715,7 @@ func (w *WritebackFS) Fsync(ctx context.Context, ino uint64, dataSync bool) erro
 	}
 
 	if w.cfg.Policy == PolicyWriteBack && w.cfg.SyncMode == SyncInteractive {
-		if err := w.persistStageForInode(ino); err != nil {
+		if err := w.persistStageForInode(ino, true); err != nil {
 			return err
 		}
 		w.mu.Lock()
@@ -1841,7 +1870,7 @@ func (w *WritebackFS) Fallocate(ctx context.Context, ino uint64, off, length int
 	return inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
 }
 
-func (w *WritebackFS) persistStageForInode(ino uint64) error {
+func (w *WritebackFS) persistStageForInode(ino uint64, syncNow bool) error {
 	if w.stage == nil {
 		return nil
 	}
@@ -1866,63 +1895,90 @@ func (w *WritebackFS) persistStageForInode(ino uint64) error {
 	buf.stageMu.Lock()
 	defer buf.stageMu.Unlock()
 
-	w.mu.Lock()
-	resolved = w.resolveInoLocked(ino)
-	tn, isTemp := w.tempNodes[resolved]
-	curBuf := w.inodes[resolved]
-	if curBuf != nil {
-		buf = curBuf
-	}
-	if !isTemp && (buf == nil || !buf.hasPendingFlush()) {
+	for {
+		w.mu.Lock()
+		resolved = w.resolveInoLocked(ino)
+		tn, isTemp := w.tempNodes[resolved]
+		curBuf := w.inodes[resolved]
+		if curBuf != nil {
+			buf = curBuf
+		}
+		if !isTemp && (buf == nil || !buf.hasPendingFlush()) {
+			w.mu.Unlock()
+			return nil
+		}
+		if buf.stagedOnDisk && buf.stageFile != "" && buf.stagedDirtyGen == buf.dirtyGen && buf.stagedIsTemp == isTemp {
+			if !syncNow || buf.stagedSynced {
+				w.mu.Unlock()
+				return nil
+			}
+			existingFile := buf.stageFile
+			w.mu.Unlock()
+
+			existed, err := w.stage.SyncFile(existingFile)
+			if err != nil {
+				return err
+			}
+			if existed {
+				w.mu.Lock()
+				if buf.stageFile == existingFile {
+					buf.stagedSynced = true
+				}
+				w.mu.Unlock()
+				return nil
+			}
+			// Staged file was removed before sync; re-check under w.mu and
+			// persist a fresh durable WAL if dirty data still remains.
+			w.mu.Lock()
+			if buf.stageFile == existingFile {
+				_ = buf.clearStageLocked()
+			}
+			w.mu.Unlock()
+			continue
+		}
+
+		meta, err := buildStageRecordMeta(resolver, resolved, tn, isTemp, buf)
+		if err != nil {
+			w.mu.Unlock()
+			return err
+		}
+		refs := mergedSpanRefs(&buf.inFlight, &buf.intervals)
+		snapDirtyGen := buf.dirtyGen
+		snapIsTemp := isTemp
 		w.mu.Unlock()
+
+		newFile, err := w.stage.persistStream(meta, refs, syncNow)
+		releaseSpanRefs(refs)
+		if err != nil {
+			return err
+		}
+
+		var prevFile string
+		var discardNew bool
+		w.mu.Lock()
+		resolved = w.resolveInoLocked(ino)
+		_, stillTemp := w.tempNodes[resolved]
+		if !stillTemp && buf.flushed && !buf.hasPendingFlush() {
+			discardNew = true
+		} else {
+			prevFile = buf.stageFile
+			buf.stageFile = newFile
+			buf.stagedOnDisk = true
+			buf.stagedSynced = syncNow
+			buf.stagedDirtyGen = snapDirtyGen
+			buf.stagedIsTemp = snapIsTemp
+		}
+		w.mu.Unlock()
+
+		if discardNew {
+			w.stage.RemoveFile(newFile)
+			return nil
+		}
+		if prevFile != "" && prevFile != newFile {
+			w.stage.RemoveFile(prevFile)
+		}
 		return nil
 	}
-	if buf.stagedOnDisk && buf.stageFile != "" && buf.stagedDirtyGen == buf.dirtyGen && buf.stagedIsTemp == isTemp {
-		w.mu.Unlock()
-		return nil
-	}
-
-	meta, err := buildStageRecordMeta(resolver, resolved, tn, isTemp, buf)
-	if err != nil {
-		w.mu.Unlock()
-		return err
-	}
-	refs := mergedSpanRefs(&buf.inFlight, &buf.intervals)
-	snapDirtyGen := buf.dirtyGen
-	snapIsTemp := isTemp
-	w.mu.Unlock()
-
-	defer releaseSpanRefs(refs)
-
-	newFile, err := w.stage.PersistStream(meta, refs)
-	if err != nil {
-		return err
-	}
-
-	var prevFile string
-	var discardNew bool
-	w.mu.Lock()
-	resolved = w.resolveInoLocked(ino)
-	_, stillTemp := w.tempNodes[resolved]
-	if !stillTemp && buf.flushed && !buf.hasPendingFlush() {
-		discardNew = true
-	} else {
-		prevFile = buf.stageFile
-		buf.stageFile = newFile
-		buf.stagedOnDisk = true
-		buf.stagedDirtyGen = snapDirtyGen
-		buf.stagedIsTemp = snapIsTemp
-	}
-	w.mu.Unlock()
-
-	if discardNew {
-		w.stage.RemoveFile(newFile)
-		return nil
-	}
-	if prevFile != "" && prevFile != newFile {
-		w.stage.RemoveFile(prevFile)
-	}
-	return nil
 }
 
 func buildStageRecordMeta(

@@ -27,6 +27,12 @@ var (
 	walMagic       = [8]byte{'D', '9', 'W', 'B', 'W', 'A', 'L', 0}
 	errCorruptWAL  = errors.New("writeback: corrupt staging WAL")
 	walStreamChunk = 256 * 1024
+
+	walBufWriterPool = sync.Pool{
+		New: func() any {
+			return bufio.NewWriterSize(io.Discard, walStreamChunk)
+		},
+	}
 )
 
 const (
@@ -123,13 +129,21 @@ func (m stageRecordMeta) setAttrRequest() (inofs.SetAttrRequest, bool) {
 }
 
 // stageStore persists framed, CRC32-protected WAL records to <CacheDir>/staging/
-// with atomic file + directory fsync so closed or fsynced dirty files survive
-// process crashes (kill -9 / power loss) before background upload completes.
+// with atomic file + directory fsync (or deferred background SyncPending when
+// LazyStaging is enabled) so closed or fsynced dirty files survive process
+// crashes (kill -9 / power loss) before background upload completes.
 type stageStore struct {
-	dir    string
-	logger *zap.Logger
-	seq    atomic.Uint64
-	mu     sync.Mutex
+	dir        string
+	logger     *zap.Logger
+	seq        atomic.Uint64
+	syncMu     sync.Mutex
+	mu         sync.Mutex
+	dirtyFiles map[string]struct{}
+
+	syncFileFn func(string) (bool, error)
+	syncDirFn  func(string) error
+	fileSyncs  atomic.Int64
+	dirSyncs   atomic.Int64
 }
 
 func openStageStore(dir string, log *zap.Logger) (*stageStore, error) {
@@ -142,13 +156,23 @@ func openStageStore(dir string, log *zap.Logger) (*stageStore, error) {
 	if log == nil {
 		log = zap.NewNop()
 	}
-	return &stageStore{dir: dir, logger: log}, nil
+	return &stageStore{
+		dir:        dir,
+		logger:     log,
+		dirtyFiles: make(map[string]struct{}),
+		syncFileFn: syncExistingFile,
+		syncDirFn:  syncDir,
+	}, nil
 }
 
 // PersistStream atomically writes and fsyncs one WAL record, streaming payloads
 // from RAM and/or spill files without loading large files into memory.
 // Returns the basename of the newly committed .wal file.
 func (s *stageStore) PersistStream(meta stageRecordMeta, refs []spanRef) (string, error) {
+	return s.persistStream(meta, refs, true)
+}
+
+func (s *stageStore) persistStream(meta stageRecordMeta, refs []spanRef, syncNow bool) (string, error) {
 	if s == nil {
 		return "", nil
 	}
@@ -182,7 +206,12 @@ func (s *stageStore) PersistStream(meta stageRecordMeta, refs []spanRef) (string
 	hasher := crc32.NewIEEE()
 	_, _ = hasher.Write(hdr[12:16])
 
-	bw := bufio.NewWriterSize(f, walStreamChunk)
+	bw := walBufWriterPool.Get().(*bufio.Writer)
+	bw.Reset(f)
+	defer func() {
+		bw.Reset(io.Discard)
+		walBufWriterPool.Put(bw)
+	}()
 	mw := io.MultiWriter(bw, hasher)
 
 	if err := writeStageMeta(mw, meta); err != nil {
@@ -265,9 +294,12 @@ func (s *stageStore) PersistStream(meta stageRecordMeta, refs []spanRef) (string
 		cleanupTmp()
 		return "", fmt.Errorf("write stage crc32: %w", err)
 	}
-	if err := f.Sync(); err != nil {
-		cleanupTmp()
-		return "", fmt.Errorf("sync stage file: %w", err)
+	if syncNow {
+		if err := f.Sync(); err != nil {
+			cleanupTmp()
+			return "", fmt.Errorf("sync stage file: %w", err)
+		}
+		s.fileSyncs.Add(1)
 	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
@@ -276,9 +308,8 @@ func (s *stageStore) PersistStream(meta stageRecordMeta, refs []spanRef) (string
 
 	s.mu.Lock()
 	renameErr := os.Rename(tmp, dst)
-	var dirSyncErr error
-	if renameErr == nil {
-		dirSyncErr = syncDir(s.dir)
+	if renameErr == nil && !syncNow {
+		s.dirtyFiles[name] = struct{}{}
 	}
 	s.mu.Unlock()
 
@@ -286,22 +317,151 @@ func (s *stageStore) PersistStream(meta stageRecordMeta, refs []spanRef) (string
 		_ = os.Remove(tmp)
 		return "", fmt.Errorf("commit stage file: %w", renameErr)
 	}
-	if dirSyncErr != nil {
-		s.logger.Warn("writeback staging directory fsync failed",
-			zap.String("dir", s.dir),
-			zap.Error(dirSyncErr),
-		)
+	if syncNow {
+		if dirSyncErr := s.syncDirFn(s.dir); dirSyncErr != nil {
+			s.logger.Warn("writeback staging directory fsync failed",
+				zap.String("dir", s.dir),
+				zap.Error(dirSyncErr),
+			)
+		} else {
+			s.dirSyncs.Add(1)
+		}
 	}
 	return name, nil
 }
 
-// RemoveFile deletes a committed WAL file by basename.
+// SyncFile synchronously fsyncs a single lazily-staged WAL file and the staging
+// directory, clearing it from dirtyFiles. Returns (false, nil) if the file was
+// still marked dirty but no longer exists on disk.
+func (s *stageStore) SyncFile(name string) (bool, error) {
+	if s == nil || name == "" {
+		return false, nil
+	}
+	s.mu.Lock()
+	_, dirty := s.dirtyFiles[name]
+	s.mu.Unlock()
+	if !dirty {
+		return true, nil
+	}
+
+	existed, err := s.syncFileFn(filepath.Join(s.dir, name))
+	if err != nil {
+		return false, err
+	}
+	if !existed {
+		s.mu.Lock()
+		delete(s.dirtyFiles, name)
+		s.mu.Unlock()
+		return false, nil
+	}
+	s.fileSyncs.Add(1)
+	if dirSyncErr := s.syncDirFn(s.dir); dirSyncErr != nil {
+		s.logger.Warn("writeback staging directory fsync failed",
+			zap.String("dir", s.dir),
+			zap.Error(dirSyncErr),
+		)
+		return true, dirSyncErr
+	}
+	s.dirSyncs.Add(1)
+	s.mu.Lock()
+	delete(s.dirtyFiles, name)
+	s.mu.Unlock()
+	return true, nil
+}
+
+// SyncPending fsyncs all lazily-staged WAL files still awaiting durability,
+// followed by a single directory fsync. When no dirty WAL files are pending,
+// SyncPending returns immediately with zero disk I/O.
+func (s *stageStore) SyncPending() error {
+	if s == nil {
+		return nil
+	}
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
+	s.mu.Lock()
+	if len(s.dirtyFiles) == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	pending := make([]string, 0, len(s.dirtyFiles))
+	for name := range s.dirtyFiles {
+		pending = append(pending, name)
+	}
+	s.mu.Unlock()
+
+	var (
+		synced     []string
+		gone       []string
+		anyExisted bool
+		firstErr   error
+	)
+	for _, name := range pending {
+		existed, err := s.syncFileFn(filepath.Join(s.dir, name))
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if existed {
+			s.fileSyncs.Add(1)
+			anyExisted = true
+			synced = append(synced, name)
+		} else {
+			gone = append(gone, name)
+		}
+	}
+
+	var dirSyncErr error
+	if anyExisted {
+		dirSyncErr = s.syncDirFn(s.dir)
+		if dirSyncErr != nil {
+			s.logger.Warn("writeback staging directory fsync failed",
+				zap.String("dir", s.dir),
+				zap.Error(dirSyncErr),
+			)
+			if firstErr == nil {
+				firstErr = dirSyncErr
+			}
+		} else {
+			s.dirSyncs.Add(1)
+		}
+	}
+
+	if len(gone) > 0 || (dirSyncErr == nil && len(synced) > 0) {
+		s.mu.Lock()
+		for _, name := range gone {
+			delete(s.dirtyFiles, name)
+		}
+		if dirSyncErr == nil {
+			for _, name := range synced {
+				delete(s.dirtyFiles, name)
+			}
+		}
+		s.mu.Unlock()
+	}
+	return firstErr
+}
+
+func (s *stageStore) pendingSyncCount() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.dirtyFiles)
+}
+
+// RemoveFile deletes a committed WAL file by basename and removes it from the
+// pending-sync set so files uploaded before SyncWindow incur zero disk fsyncs.
 func (s *stageStore) RemoveFile(name string) {
 	if s == nil || name == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.dirtyFiles, name)
 	_ = os.Remove(filepath.Join(s.dir, name))
 }
 
@@ -375,6 +535,7 @@ func (s *stageStore) quarantine(name string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.dirtyFiles, name)
 	src := filepath.Join(s.dir, name)
 	dst := src + ".corrupt"
 	if err := os.Rename(src, dst); err != nil {
@@ -852,7 +1013,7 @@ func (w *WritebackFS) replayWALRecord(
 			expectedSize = &sz
 		}
 		applied := false
-		nBytes, err := rd.streamBatches(w.cfg.MaxSegmentBytes, func(segs []inofs.WriteSegment, final bool) error {
+		nBytes, err := rd.streamBatches(w.flushBatchLimit(), func(segs []inofs.WriteSegment, final bool) error {
 			applied = true
 			var exp *int64
 			if final {
@@ -898,7 +1059,7 @@ func (w *WritebackFS) replayWALRecord(
 			expectedSize = &sz
 		}
 		applied := false
-		nBytes, err := rd.streamBatches(w.cfg.MaxSegmentBytes, func(segs []inofs.WriteSegment, final bool) error {
+		nBytes, err := rd.streamBatches(w.flushBatchLimit(), func(segs []inofs.WriteSegment, final bool) error {
 			applied = true
 			var exp *int64
 			if final {

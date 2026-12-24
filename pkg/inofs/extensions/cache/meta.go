@@ -37,12 +37,32 @@ type dirEntryCache struct {
 	expiresAt time.Time
 }
 
+const (
+	maxTrackedDirMutGens = 65_536
+	maxTrackedAttrMutSeq = 65_536
+)
+
+type dirPrefetchFence struct {
+	resetGen     uint64
+	dirMutReset  uint64
+	dirMutGen    uint64
+	attrResetGen uint64
+	attrMutSeq   uint64
+}
+
 type metaCache struct {
 	cfg Config
 
 	mu      sync.Mutex
 	nextGen uint64
 	dirGens map[uint64]uint64
+
+	dirMutResetGen uint64
+	dirMutGen      map[uint64]uint64
+
+	attrResetGen   uint64
+	nextAttrMutSeq uint64
+	inoAttrMutSeq  map[uint64]uint64
 
 	attrMap  map[uint64]*list.Element
 	attrLRU  *list.List
@@ -55,16 +75,20 @@ type metaCache struct {
 
 func newMetaCache(cfg Config) *metaCache {
 	return &metaCache{
-		cfg:      cfg,
-		nextGen:  1,
-		dirGens:  make(map[uint64]uint64),
-		attrMap:  make(map[uint64]*list.Element),
-		attrLRU:  list.New(),
-		dentMap:  make(map[dentryKey]*list.Element),
-		dentLRU:  list.New(),
-		dirMap:   make(map[uint64]*list.Element),
-		dirLRU:   list.New(),
-		resetGen: 1,
+		cfg:            cfg,
+		nextGen:        1,
+		dirGens:        make(map[uint64]uint64),
+		dirMutResetGen: 1,
+		dirMutGen:      make(map[uint64]uint64),
+		attrResetGen:   1,
+		inoAttrMutSeq:  make(map[uint64]uint64),
+		attrMap:        make(map[uint64]*list.Element),
+		attrLRU:        list.New(),
+		dentMap:        make(map[dentryKey]*list.Element),
+		dentLRU:        list.New(),
+		dirMap:         make(map[uint64]*list.Element),
+		dirLRU:         list.New(),
+		resetGen:       1,
 	}
 }
 
@@ -87,7 +111,98 @@ func (m *metaCache) negEntryEnabled(name string) bool {
 }
 
 func (m *metaCache) dirEnabled() bool {
-	return m.cfg.EntryTTL > 0 && m.cfg.MaxDirEntries > 0
+	return m.cfg.DirTTL > 0 && m.cfg.MaxDirEntries > 0
+}
+
+func (m *metaCache) dirPrefetchSnapshot(dirIno uint64) dirPrefetchFence {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return dirPrefetchFence{
+		resetGen:     m.resetGen,
+		dirMutReset:  m.dirMutResetGen,
+		dirMutGen:    m.dirMutGen[dirIno],
+		attrResetGen: m.attrResetGen,
+		attrMutSeq:   m.nextAttrMutSeq,
+	}
+}
+
+func (m *metaCache) bumpDirMutGenLocked(dirIno uint64) {
+	if dirIno == 0 {
+		return
+	}
+	if _, exists := m.dirMutGen[dirIno]; !exists && len(m.dirMutGen) >= maxTrackedDirMutGens {
+		m.dirMutResetGen++
+		clear(m.dirMutGen)
+	}
+	m.dirMutGen[dirIno]++
+}
+
+func (m *metaCache) bumpDirMutGen(dirIno uint64) {
+	if dirIno == 0 {
+		return
+	}
+	m.mu.Lock()
+	m.bumpDirMutGenLocked(dirIno)
+	m.mu.Unlock()
+}
+
+func (m *metaCache) bumpDirMutGens(dirInos ...uint64) {
+	m.mu.Lock()
+	for _, ino := range dirInos {
+		m.bumpDirMutGenLocked(ino)
+	}
+	m.mu.Unlock()
+}
+
+func (m *metaCache) bumpBatchParentMutGens(items []inofs.BatchCreateItem) {
+	if len(items) == 0 {
+		return
+	}
+	m.mu.Lock()
+	for i := range items {
+		m.bumpDirMutGenLocked(items[i].ParentIno)
+	}
+	m.mu.Unlock()
+}
+
+func (m *metaCache) bumpInoAttrMutLocked(ino uint64) {
+	if ino == 0 {
+		return
+	}
+	if _, exists := m.inoAttrMutSeq[ino]; !exists && len(m.inoAttrMutSeq) >= maxTrackedAttrMutSeq {
+		m.attrResetGen++
+		clear(m.inoAttrMutSeq)
+	}
+	m.nextAttrMutSeq++
+	m.inoAttrMutSeq[ino] = m.nextAttrMutSeq
+}
+
+func (m *metaCache) bumpInoAttrMut(ino uint64) {
+	if ino == 0 {
+		return
+	}
+	m.mu.Lock()
+	m.bumpInoAttrMutLocked(ino)
+	m.mu.Unlock()
+}
+
+func (m *metaCache) hasFreshDir(dirIno uint64, now time.Time) bool {
+	if !m.dirEnabled() {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	elem, ok := m.dirMap[dirIno]
+	if !ok {
+		return false
+	}
+	dir := elem.Value.(*dirEntryCache)
+	if dir.dirGen != m.dirGens[dirIno] || now.After(dir.expiresAt) {
+		m.dirLRU.Remove(elem)
+		delete(m.dirMap, dirIno)
+		return false
+	}
+	return true
 }
 
 func (m *metaCache) getAttr(ino uint64, now time.Time) (inofs.Attr, bool) {
@@ -158,6 +273,7 @@ func (m *metaCache) putAttrIfNewer(attr inofs.Attr, now time.Time) bool {
 func (m *metaCache) invalidateAttr(ino uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.bumpInoAttrMutLocked(ino)
 	if elem, ok := m.attrMap[ino]; ok {
 		m.attrLRU.Remove(elem)
 		delete(m.attrMap, ino)
@@ -369,16 +485,16 @@ func (m *metaCache) warmDirEntries(dirIno uint64, entries []inofs.DirEntry, now 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.warmDirEntriesLocked(dirIno, entries, now)
+	return m.warmDirEntriesLocked(dirIno, entries, now, nil)
 }
 
-func (m *metaCache) warmDirEntriesLocked(dirIno uint64, entries []inofs.DirEntry, now time.Time) []uint64 {
+func (m *metaCache) warmDirEntriesLocked(dirIno uint64, entries []inofs.DirEntry, now time.Time, childAttrAllowed func(uint64) bool) []uint64 {
 	var revAdvancedInos []uint64
 	for _, entry := range entries {
 		if entry.Name == "." || entry.Name == ".." {
 			continue
 		}
-		if entry.Attr != nil && m.attrEnabled() {
+		if entry.Attr != nil && m.attrEnabled() && (childAttrAllowed == nil || childAttrAllowed(entry.Ino)) {
 			if elem, ok := m.attrMap[entry.Ino]; ok {
 				item := elem.Value.(*attrEntry)
 				if entry.Attr.Revision == 0 || item.attr.Revision <= entry.Attr.Revision {
@@ -413,27 +529,40 @@ func (m *metaCache) warmDirEntriesLocked(dirIno uint64, entries []inofs.DirEntry
 func (m *metaCache) putDir(dirIno uint64, entries []inofs.DirEntry, now time.Time) []uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.installDirLocked(dirIno, entries, now, nil)
+}
 
-	ttl := m.cfg.EntryTTL
-	if m.cfg.NegativeTTL > 0 && m.cfg.NegativeTTL < ttl {
-		ttl = m.cfg.NegativeTTL
+func (m *metaCache) putDirIfUnchanged(dirIno uint64, entries []inofs.DirEntry, fence dirPrefetchFence, now time.Time) ([]uint64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.resetGen != fence.resetGen || m.dirMutResetGen != fence.dirMutReset || m.dirMutGen[dirIno] != fence.dirMutGen {
+		return nil, false
 	}
+	revAdvanced := m.installDirLocked(dirIno, entries, now, func(ino uint64) bool {
+		return m.attrResetGen == fence.attrResetGen && m.inoAttrMutSeq[ino] <= fence.attrMutSeq
+	})
+	return revAdvanced, true
+}
 
-	revAdvancedInos := m.warmDirEntriesLocked(dirIno, entries, now)
+func (m *metaCache) installDirLocked(dirIno uint64, entries []inofs.DirEntry, now time.Time, childAttrAllowed func(uint64) bool) []uint64 {
+	revAdvancedInos := m.warmDirEntriesLocked(dirIno, entries, now, childAttrAllowed)
 
 	if !m.dirEnabled() || len(entries) > defaultMaxDirChildren {
 		return revAdvancedInos
 	}
 
+	ttl := m.cfg.DirTTL
 	children := make(map[string]inofs.DirEntry, len(entries))
 	for _, entry := range entries {
 		if entry.Name == "." || entry.Name == ".." {
 			continue
 		}
 		cp := entry
-		if entry.Attr != nil {
+		if entry.Attr != nil && (childAttrAllowed == nil || childAttrAllowed(entry.Ino)) {
 			attrCopy := *entry.Attr
 			cp.Attr = &attrCopy
+		} else {
+			cp.Attr = nil
 		}
 		children[entry.Name] = cp
 	}
@@ -511,20 +640,25 @@ func (m *metaCache) markDirEmpty(dirIno uint64, now time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	ttl := m.cfg.EntryTTL
-	if m.cfg.NegativeTTL > 0 && m.cfg.NegativeTTL < ttl {
-		ttl = m.cfg.NegativeTTL
-	}
 	dir := &dirEntryCache{
 		dirIno:    dirIno,
 		dirGen:    m.dirGens[dirIno],
 		entries:   make(map[string]inofs.DirEntry),
-		expiresAt: now.Add(ttl),
+		expiresAt: now.Add(m.cfg.DirTTL),
 	}
 	if elem, ok := m.dirMap[dirIno]; ok {
 		m.dirLRU.Remove(elem)
 	}
 	m.dirMap[dirIno] = m.dirLRU.PushFront(dir)
+	for m.dirLRU.Len() > m.cfg.MaxDirEntries {
+		back := m.dirLRU.Back()
+		if back == nil {
+			break
+		}
+		ev := back.Value.(*dirEntryCache)
+		delete(m.dirMap, ev.dirIno)
+		m.dirLRU.Remove(back)
+	}
 }
 
 func (m *metaCache) invalidateDir(dirIno uint64) {
@@ -532,6 +666,7 @@ func (m *metaCache) invalidateDir(dirIno uint64) {
 	defer m.mu.Unlock()
 	m.nextGen++
 	m.dirGens[dirIno] = m.nextGen
+	m.bumpDirMutGenLocked(dirIno)
 	if elem, ok := m.dirMap[dirIno]; ok {
 		m.dirLRU.Remove(elem)
 		delete(m.dirMap, dirIno)
@@ -541,6 +676,7 @@ func (m *metaCache) invalidateDir(dirIno uint64) {
 func (m *metaCache) invalidateDirListingOnly(dirIno uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.bumpDirMutGenLocked(dirIno)
 	if elem, ok := m.dirMap[dirIno]; ok {
 		m.dirLRU.Remove(elem)
 		delete(m.dirMap, dirIno)
@@ -553,6 +689,10 @@ func (m *metaCache) resetAll() {
 	m.resetGen++
 	m.nextGen++
 	m.dirGens = make(map[uint64]uint64)
+	m.dirMutResetGen++
+	m.dirMutGen = make(map[uint64]uint64)
+	m.attrResetGen++
+	m.inoAttrMutSeq = make(map[uint64]uint64)
 	m.attrMap = make(map[uint64]*list.Element)
 	m.attrLRU.Init()
 	m.dentMap = make(map[dentryKey]*list.Element)

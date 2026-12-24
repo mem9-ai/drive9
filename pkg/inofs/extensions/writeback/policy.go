@@ -42,9 +42,10 @@ const (
 const (
 	defaultUploadConcurrency      = 16
 	defaultMaxBatchCreates        = 64
-	defaultMaxSegmentBytes        = 16 * 1024 * 1024
+	defaultMaxSegmentBytes        = 64 * 1024 * 1024
+	minBudgetFlushBatchBytes      = 4 * 1024 * 1024
 	defaultFlushInterval          = 100 * time.Millisecond
-	defaultCommitQueueMaxPending  = 1024
+	defaultCommitQueueMaxPending  = 4096
 	defaultMaxDirtyBytes          = 64 * 1024 * 1024
 	defaultWriteCacheSizeMB       = 1024
 	defaultWriteCacheFreeRatio    = 0.10
@@ -65,6 +66,15 @@ type Config struct {
 	MaxSegmentBytes       int
 	FlushInterval         time.Duration
 	FlushDebounce         time.Duration
+	// LazyStaging defers per-file WAL fsync and directory fsync on foreground
+	// Flush (close) in PolicyWriteBack: the complete CRC32-framed WAL is still
+	// written and atomically renamed into staging so it survives process crashes
+	// (kill -9), while SyncWindow bounds power-loss durability in the background.
+	// Explicit Fsync(SyncInteractive) still fsyncs synchronously.
+	LazyStaging bool
+	// SyncWindow sets the periodic interval for background WAL fsyncing when
+	// LazyStaging is enabled. Zero or negative disables the periodic syncer.
+	SyncWindow time.Duration
 	// RemoteCommitWaitTimeout bounds how long foreground operations wait for an
 	// in-flight remote flush or materialization before returning inofs.ErrAgain.
 	// Zero (default) or negative waits until completion or ctx cancellation.
@@ -98,13 +108,28 @@ func (c Config) withDefaults() Config {
 		out.MaxBatchCreates = defaultMaxBatchCreates
 	}
 	if out.MaxSegmentBytes <= 0 {
-		out.MaxSegmentBytes = defaultMaxSegmentBytes
+		limit := defaultMaxSegmentBytes
+		if out.Budget != nil {
+			if budgetLim := out.Budget.Limit(); budgetLim > 0 {
+				half := (budgetLim / 2 / minBudgetFlushBatchBytes) * minBudgetFlushBatchBytes
+				if half < minBudgetFlushBatchBytes {
+					half = minBudgetFlushBatchBytes
+				}
+				if half < int64(limit) {
+					limit = int(half)
+				}
+			}
+		}
+		out.MaxSegmentBytes = limit
 	}
 	if out.FlushInterval <= 0 {
 		out.FlushInterval = defaultFlushInterval
 	}
 	if out.FlushDebounce < 0 {
 		out.FlushDebounce = 0
+	}
+	if out.SyncWindow < 0 {
+		out.SyncWindow = 0
 	}
 	if out.CommitQueueMaxPending <= 0 {
 		out.CommitQueueMaxPending = defaultCommitQueueMaxPending
