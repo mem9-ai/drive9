@@ -48,6 +48,8 @@ class RestoreCleanupTest(unittest.TestCase):
                 project = int(query["projectId"][0])
             if req.method == "DELETE":
                 deleted.append((path, project))
+                if path == ROOT + "/dst" and scenario.startswith("delete-"):
+                    return 404, {"code": "not_enabled"} if scenario == "delete-disabled" else {}
                 if path == ARCHIVE and deleted.count((path, project)) == 1:
                     return 409, {}
                 return 204, {}
@@ -93,6 +95,11 @@ class RestoreCleanupTest(unittest.TestCase):
                     advance(16)
                     raise TimeoutError()
                 return 200, {"tenants": [rows["dst"]]}
+            if path == ROOT + "/dst" and (path, 200) in deleted:
+                self.assertEqual(project, 200)
+                if scenario == "delete-gone":
+                    return 404, {"code": "not_found"}
+                return 200, {"status": "active"}
             if path == ROOT + "/src":
                 source_reads.append(path)
                 if scenario == "wrong-marker" and len(source_reads) == 1:
@@ -144,6 +151,18 @@ class RestoreCleanupTest(unittest.TestCase):
         deleted, errors = self.run_case("wrong-marker")
         self.assertEqual(deleted, [])
         self.assertIn("unverified placement", errors)
+
+    def test_delete_404_requires_scoped_confirmation(self):
+        for scenario, expected in (("delete-disabled", "not_enabled"),
+                                   ("delete-active", "deletion unconfirmed"),
+                                   ("delete-gone", "")):
+            with self.subTest(scenario=scenario):
+                deleted, errors = self.run_case(scenario)
+                self.assertIn((ROOT + "/dst", 200), deleted)
+                if expected:
+                    self.assertIn(expected, errors)
+                else:
+                    self.assertEqual(errors, "")
 
     def test_retries_expired_tenant_list_poll(self):
         deleted, errors = self.run_case("list-timeout")

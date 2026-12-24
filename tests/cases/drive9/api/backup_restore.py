@@ -96,6 +96,8 @@ def expect(method, path, body=None, status=200, **kwargs):
     code, result = call(method, path, body, **kwargs)
     # Responses can contain one-time credentials. Never log the whole object.
     assert code == status, (method, path, code, status)
+    if code == 404:
+        assert result.get("code") in (None, "not_found"), (path, result.get("code"))
     return result
 
 
@@ -314,6 +316,8 @@ def delete_source(archive):
     while time.monotonic() < deadline:
         code, tenant = call("GET", source)
         assert code in (200, 404), code
+        if code == 404:
+            assert tenant.get("code") in (None, "not_found"), (source, tenant.get("code"))
         if code == 404 or tenant["status"] == "deleted":
             del tenants[src_id]
             break
@@ -451,10 +455,22 @@ def cleanup():
         retry = []
         for path, project in paths:
             try:
-                code, _ = call("DELETE", path, project=project, timeout=10)
+                code, result = call("DELETE", path, project=project, timeout=10)
                 if code in TRANSIENT or code == 409:
                     retry.append((path, project))
-                elif code not in (200, 202, 204, 404):
+                elif code == 404:
+                    # The admin API can reject deletion before it even starts.
+                    # Confirm ambiguous responses using the same project scope.
+                    if result.get("code") == "not_enabled":
+                        failures.append((path, project, code, "not_enabled"))
+                        continue
+                    status, detail = call("GET", path, project=project, timeout=10)
+                    if status == 404 and detail.get("code") in (None, "not_found"):
+                        continue
+                    if status == 200 and detail.get("status") == "deleted":
+                        continue
+                    failures.append((path, project, "deletion unconfirmed", status, detail.get("code")))
+                elif code not in (200, 202, 204):
                     failures.append((path, project, code))
             except NETWORK_ERRORS:
                 retry.append((path, project))

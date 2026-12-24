@@ -58,20 +58,24 @@ def issue(body):
     pending.add(subject)
     code, item = req("POST", "/v1/tokens", dict(body, subject=subject))
     if code == 201:
-        tid = item["token_id"]
-        assert tid
-        tokens.add(tid)
-        pending.remove(subject)
+        # Only the unique scoped ID from the owner list is safe to clean up.
+        # Never mutate the response ID before the two sources agree.
+        try:
+            tid = track_token(subject, item.get("token"))
+        finally:
+            # A failed verification is final. Do not retry an ambiguous list.
+            pending.remove(subject)
+        assert tid == item["token_id"], "issued token ID disagrees with owner list"
     elif 400 <= code < 500:
         pending.remove(subject)
     return code, item
 
 
-def list_tokens(secret=None, deadline=None):
+def token_pages(deadline):
     offset = 0
     while True:
         path = "/v1/tokens" if offset == 0 else f"/v1/tokens?offset={offset}"
-        timeout = 30 if deadline is None else min(5, deadline - time.monotonic())
+        timeout = min(5, deadline - time.monotonic())
         if timeout <= 0:
             raise TimeoutError("token list deadline")
         st, page = req("GET", path, timeout=timeout)
@@ -80,10 +84,9 @@ def list_tokens(secret=None, deadline=None):
         assert st == 200 and isinstance(page, dict) and isinstance(page.get("tokens"), list), (st, offset)
         raw = json.dumps(page)
         assert "jwt_hash" not in raw and OWNER not in raw
-        assert not secret or secret not in raw, "owner list exposed the issued token"
         assert all(isinstance(t, dict) and isinstance(t.get("token_id"), str) and t["token_id"]
                    and "token" not in t and "api_key" not in t for t in page["tokens"])
-        yield from page["tokens"]
+        yield page["tokens"], raw
         nxt = page.get("next_offset")
         if nxt is None:
             return
@@ -91,22 +94,28 @@ def list_tokens(secret=None, deadline=None):
         offset = nxt
 
 
-def recover_token(subject):
+def track_token(subject, secret=None):
     # Never repeat the issue request. Discard partial scans and start at
     # offset zero after transient errors or an empty, eventually consistent list.
     deadline = time.monotonic() + 15
+    exposed = False
     while time.monotonic() < deadline:
         match = None
         try:
-            for item in list_tokens(deadline=deadline):
-                if (item.get("key_name") == subject and item.get("scope_kind") == "fs_scoped"
-                        and item.get("issued_by_provider") == "owner_key"):
-                    assert match is None, "ambiguous token issue"
-                    match = item["token_id"]
+            for entries, raw in token_pages(deadline):
+                if secret and secret in raw:
+                    exposed = True
+                for item in entries:
+                    if (item.get("key_name") == subject and item.get("scope_kind") == "fs_scoped"
+                            and item.get("issued_by_provider") == "owner_key"):
+                        assert match is None, "ambiguous token issue"
+                        match = item["token_id"]
         except (OSError, http.client.HTTPException):
             pass
         else:
             if match is not None:
+                tokens.add(match)
+                assert not exposed, "owner list exposed the issued token"
                 return match
         time.sleep(max(0, min(1, deadline - time.monotonic())))
     raise TimeoutError("unresolved token issue")
@@ -124,14 +133,7 @@ try:
         st, _ = req(m, p, b, auth=s_tok)
         assert st == 403, (m, p, st)
 
-    # 3) Owner list omits secrets + deactivate/activate + refresh + revoke/delete
-    # Exhaust the iterator so later pages also undergo the disclosure checks.
-    found = False
-    for item in list_tokens(s_tok):
-        if item["token_id"] == s_id:
-            found = True
-    assert found, "missing issued token"
-
+    # 3) Deactivate/activate + refresh + revoke/delete
     st, d = req("POST", f"/v1/tokens/{s_id}/deactivate", {})
     assert st == 200 and d.get("status") == "disabled"
     st, _ = req("POST", "/v1/tokens/refresh", {}, auth=s_tok)
@@ -146,13 +148,12 @@ try:
 
     st, rev = req("POST", "/v1/tokens/revoke", {"api_key": r_rot["token"]})
     assert st == 200 and rev == {"status": "ok"}, (st, rev)
+    assert req("POST", "/v1/tokens/refresh", {}, auth=r_rot["token"])[0] == 401, "revoked token refreshed"
     tokens.remove(r_iss["token_id"])
     st, dl = req("DELETE", f"/v1/tokens/{s_id}")
     assert st == 200 and dl == {"status": "ok"}, (st, dl)
-
+    assert req("POST", "/v1/tokens/refresh", {}, auth=s_tok)[0] == 401, "deleted token refreshed"
     tokens.remove(s_id)
-    for invalid in (r_rot["token"], s_tok):
-        assert req("POST", "/v1/tokens/refresh", {}, auth=invalid)[0] == 401
 
     # 4) Pseudoroot projected namespace
     suf = secrets.token_hex(12)
@@ -160,7 +161,9 @@ try:
     for dname in (p1, p2, sec):
         dirs.append(dname)
         st, _ = req("POST", f"/v1/fs/{dname}?mkdir")
-        assert st == 200
+        if st == 409:
+            dirs.pop()
+        assert st == 200, ("mkdir", st)
     assert req("PUT", f"/v1/fs/{p1}/a.txt", "a")[0] == 200
     assert req("PUT", f"/v1/fs/{sec}/hidden.txt", "hidden")[0] == 200
 
@@ -182,7 +185,7 @@ finally:
     failures = []
     for subject in pending:
         try:
-            tokens.add(recover_token(subject))
+            track_token(subject)
         except Exception as exc:
             failures.append((subject, type(exc).__name__))
     paths = [f"/v1/tokens/{tid}" for tid in tokens]

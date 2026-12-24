@@ -16,7 +16,7 @@ SCRIPT = CASE.read_text().split("<<", 1)[1].split("\n", 1)[1].rsplit("\nPY\n", 1
 
 
 class TokenListTest(unittest.TestCase):
-    def run_issue(self, pages, *, lost_response=True, expected_error="500"):
+    def run_issue(self, pages, *, lost_response=True, expected_error="500", returned_id="new"):
         issued, reads, deleted = [], [], []
 
         def respond(req):
@@ -32,7 +32,7 @@ class TokenListTest(unittest.TestCase):
                 issued.append(body["subject"])
                 if lost_response:
                     return 500, {}
-                return 201, dict(token_id="new", token="fixture-scoped", scope_kind="fs_scoped")
+                return 201, dict(token_id=returned_id, token="fixture-scoped", scope_kind="fs_scoped")
             if req.method == "DELETE":
                 deleted.append(url.path)
                 return 200, {}
@@ -43,6 +43,11 @@ class TokenListTest(unittest.TestCase):
                         issued_by_provider="owner_key")
             return pages[len(reads) - 1](item)
 
+        errors = self.run_script(respond, expected_error)
+        self.assertEqual(len(issued), 1)
+        return reads, deleted, errors
+
+    def run_script(self, respond, expected_error):
         def urlopen(req, timeout):
             status, body = respond(req)
             response = io.BytesIO(json.dumps(body).encode())
@@ -55,8 +60,71 @@ class TokenListTest(unittest.TestCase):
                 patch("sys.stderr", new_callable=io.StringIO) as errors:
             with self.assertRaisesRegex(AssertionError, expected_error):
                 exec(compile(SCRIPT, str(CASE), "exec"), {})
-        self.assertEqual(len(issued), 1)
-        return reads, deleted, errors.getvalue()
+        return errors.getvalue()
+
+    def test_201_cannot_authorize_mutation_of_existing_owner(self):
+        reads, deleted, errors = self.run_issue([
+            lambda t: (200, {"tokens": [{"token_id": "existing-owner", "scope_kind": "owner"}, t]}),
+        ], lost_response=False, returned_id="existing-owner", expected_error="disagrees with owner list")
+        self.assertEqual(reads, [""])
+        self.assertEqual(deleted, ["/v1/tokens/new"])
+        self.assertEqual(errors, "")
+
+    def run_lifecycle(self, fault, expected_error):
+        issued, deleted, directories = [], [], []
+
+        def respond(req):
+            path = urlsplit(req.full_url).path
+            auth = req.get_header("Authorization")
+            if path == "/v1/tokens/refresh":
+                if auth == "Bearer secret-second":
+                    return 200, {"token": "rotated", "token_id": "second"}
+                if auth == "Bearer rotated" and fault == "revoke":
+                    return 200, {}
+                if auth == "Bearer secret-first" and deleted and fault == "delete":
+                    return 200, {}
+                return 401, {}
+            if auth == "Bearer secret-first":
+                return 403, {}
+            if req.method == "DELETE":
+                deleted.append(path)
+                return 200, {"status": "ok"}
+            if req.method == "GET":
+                return 200, {"tokens": issued}
+            if path == "/v1/tokens":
+                if not auth:
+                    return 401, {}
+                body = json.loads(req.data)
+                if "subject" not in body:
+                    return 400, {}
+                tid = ("first", "second")[len(issued)]
+                issued.append(dict(token_id=tid, key_name=body["subject"], scope_kind="fs_scoped",
+                                   issued_by_provider="owner_key"))
+                return 201, dict(token_id=tid, token="secret-" + tid, scope_kind="fs_scoped")
+            if path.endswith("/deactivate"):
+                return 200, {"status": "disabled"}
+            if path.endswith("/activate"):
+                return 200, {"status": "active"}
+            if path.endswith("/revoke"):
+                return 200, {"status": "ok"}
+            if path.startswith("/v1/fs/"):
+                directories.append(path)
+                return (200 if len(directories) == 1 else 409), {}
+            self.fail(path)
+
+        self.assertEqual(self.run_script(respond, expected_error), "")
+        return deleted, directories
+
+    def test_successful_refresh_after_revoke_or_delete_retries_cleanup(self):
+        deleted, _ = self.run_lifecycle("revoke", "revoked token refreshed")
+        self.assertCountEqual(deleted, ["/v1/tokens/first", "/v1/tokens/second"])
+        deleted, _ = self.run_lifecycle("delete", "deleted token refreshed")
+        self.assertEqual(deleted, ["/v1/tokens/first"] * 2)
+
+    def test_mkdir_conflict_preserves_existing_path(self):
+        deleted, directories = self.run_lifecycle("mkdir", "mkdir.*409")
+        self.assertEqual(len(directories), 2)
+        self.assertEqual(deleted, ["/v1/tokens/first", directories[0]])
 
     def test_first_page_match_does_not_hide_secret_on_next_page(self):
         reads, deleted, errors = self.run_issue([
