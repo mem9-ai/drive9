@@ -131,6 +131,14 @@ func (t *nodeTable) internWithPrevRevMode(attr client.V2MetaAttr, parentHint uin
 }
 
 func (t *nodeTable) internWithOptions(attr client.V2MetaAttr, parentHint uint64, expectZeroMode, pin bool) (inofs.Attr, int64) {
+	pins := 0
+	if pin {
+		pins = 1
+	}
+	return t.internWithPins(attr, parentHint, expectZeroMode, pins)
+}
+
+func (t *nodeTable) internWithPins(attr client.V2MetaAttr, parentHint uint64, expectZeroMode bool, pins int) (inofs.Attr, int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -141,8 +149,8 @@ func (t *nodeTable) internWithOptions(attr client.V2MetaAttr, parentHint uint64,
 		if !entry.pinned && parentHint != 0 {
 			entry.parentIno = parentHint
 		}
-		if pin && !entry.pinned {
-			entry.pinCount++
+		if pins > 0 && !entry.pinned {
+			entry.pinCount += pins
 			if entry.lruElem != nil {
 				t.lru.Remove(entry.lruElem)
 				entry.lruElem = nil
@@ -162,8 +170,8 @@ func (t *nodeTable) internWithOptions(attr client.V2MetaAttr, parentHint uint64,
 	entry.applyV2Attr(attr, expectZeroMode)
 	t.byIno[ino] = entry
 	t.byNodeID[attr.NodeID] = ino
-	if pin {
-		entry.pinCount = 1
+	if pins > 0 {
+		entry.pinCount = pins
 	} else {
 		entry.lruElem = t.lru.PushFront(entry)
 		t.evictLocked()
@@ -184,6 +192,30 @@ func (t *nodeTable) pinIno(ino uint64) {
 		t.lru.Remove(entry.lruElem)
 		entry.lruElem = nil
 	}
+}
+
+func (t *nodeTable) tryPinIno(ino uint64) bool {
+	if ino == 0 {
+		return false
+	}
+	if ino == inofs.RootIno {
+		return true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	entry, ok := t.byIno[ino]
+	if !ok {
+		return false
+	}
+	if !entry.pinned {
+		entry.pinCount++
+		if entry.lruElem != nil {
+			t.lru.Remove(entry.lruElem)
+			entry.lruElem = nil
+		}
+	}
+	return true
 }
 
 func (t *nodeTable) unpinIno(ino uint64) {
@@ -285,6 +317,26 @@ func (t *nodeTable) metaOf(ino uint64) (nodeMeta, bool) {
 		t.lru.MoveToFront(entry.lruElem)
 	}
 	return entry.toNodeMeta(), true
+}
+
+func (t *nodeTable) attrOf(ino uint64) (inofs.Attr, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	entry, ok := t.byIno[ino]
+	if !ok {
+		return inofs.Attr{}, false
+	}
+	return t.toInofsAttr(entry), true
+}
+
+func (t *nodeTable) attrFromV2(ino uint64, a client.V2MetaAttr, rev int64) inofs.Attr {
+	entry := &nodeEntry{ino: ino}
+	entry.applyV2Attr(a, false)
+	if rev > 0 {
+		entry.revision = rev
+	}
+	return t.toInofsAttr(entry)
 }
 
 func (t *nodeTable) pinMetaOf(ino uint64) (nodeMeta, bool) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -2199,4 +2200,175 @@ func TestSplitExtentBlocksParallelSHA256Determinism(t *testing.T) {
 	for err := range errCh {
 		t.Fatal(err)
 	}
+}
+
+func TestReadPlanCacheInFlightEpochFencing(t *testing.T) {
+	ctx := context.Background()
+
+	runFlightCase := func(t *testing.T, triggerInvalidation func(t *testing.T, srv *mockV2Server, rfs *FS, ino uint64, nodeID string)) {
+		t.Helper()
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: false})
+		srv.waitForSSEClient(t)
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "plan-flight.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		nodeID, _ := rfs.NodeIDForIno(attr.Ino)
+
+		oldData := []byte("OLD-BEFORE-TRUNCATE")
+		oldSz := int64(len(oldData))
+		if _, err := rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: oldData}}, &oldSz); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		// Ensure cache starts empty before flight 1.
+		rfs.invalidateReadPlans(attr.Ino)
+
+		flight1Entered := make(chan struct{})
+		releaseFlight1 := make(chan struct{})
+		var releaseOnce sync.Once
+		release1 := func() { releaseOnce.Do(func() { close(releaseFlight1) }) }
+		defer release1()
+		var callSeq atomic.Int32
+
+		srv.hookMu.Lock()
+		srv.beforeReadPlan = func(w http.ResponseWriter, req client.V2MetaReadPlanRequest) bool {
+			if req.NodeID != nodeID {
+				return false
+			}
+			seq := callSeq.Add(1)
+			if seq != 1 {
+				return false
+			}
+			// Snapshot the stale rev-2 response BEFORE blocking so flight 1 returns
+			// genuinely stale pre-truncate data once unblocked.
+			srv.mu.Lock()
+			n := srv.nodes[nodeID]
+			staleAttr := srv.attrLocked(n)
+			stalePayload := append([]byte(nil), n.data...)
+			srv.mu.Unlock()
+
+			close(flight1Entered)
+			<-releaseFlight1
+
+			writeJSON(w, http.StatusOK, client.V2MetaReadPlanResponse{
+				Attr:             staleAttr,
+				InlineDataBase64: base64.StdEncoding.EncodeToString(stalePayload),
+				Extents:          []client.V2MetaReadExtent{},
+			})
+			return true
+		}
+		srv.hookMu.Unlock()
+
+		// 1. Start Read 1 and pause it inside /v2/meta/read-plan.
+		type readRes struct {
+			data []byte
+			err  error
+		}
+		read1Ch := make(chan readRes, 1)
+		go func() {
+			buf := make([]byte, 64)
+			n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, buf)
+			read1Ch <- readRes{data: buf[:n], err: rerr}
+		}()
+
+		select {
+		case <-flight1Entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for flight 1 to enter /v2/meta/read-plan")
+		}
+
+		// 2. Truncate the file on the server to rev 3 ("NEW!") and fire invalidation.
+		newData := []byte("NEW!")
+		srv.mu.Lock()
+		srv.nodes[nodeID].data = append([]byte(nil), newData...)
+		srv.nodes[nodeID].revision = 3
+		srv.mu.Unlock()
+		triggerInvalidation(t, srv, rfs, attr.Ino, nodeID)
+
+		// 3. While Read 1 is STILL paused in flight, Read 2 MUST start a NEW read-plan
+		//    flight (NOT join Read 1) and immediately observe the fresh truncated bytes!
+		read2Ch := make(chan readRes, 1)
+		go func() {
+			buf := make([]byte, 64)
+			n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, buf)
+			read2Ch <- readRes{data: buf[:n], err: rerr}
+		}()
+
+		select {
+		case r2 := <-read2Ch:
+			if r2.err != nil || string(r2.data) != string(newData) {
+				release1()
+				t.Fatalf("Read 2 = (%q, %v), want (%q, nil)", string(r2.data), r2.err, string(newData))
+			}
+		case <-time.After(3 * time.Second):
+			release1()
+			t.Fatal("Read 2 blocked on stale pre-invalidation flight 1!")
+		}
+
+		// 4. Unblock stale Read 1 and wait for it to finish.
+		release1()
+		select {
+		case r1 := <-read1Ch:
+			if r1.err != nil {
+				t.Fatalf("Read 1 err: %v", r1.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for flight 1 to finish")
+		}
+
+		// 5. Read 3 MUST still serve fresh truncated content from cache (read-plan count == 2).
+		buf3 := make([]byte, 64)
+		n3, err := rfs.ReadAt(ctx, attr.Ino, 0, buf3)
+		if err != nil || string(buf3[:n3]) != string(newData) {
+			t.Fatalf("Read 3 = (%q, %v), want (%q, nil)", string(buf3[:n3]), err, string(newData))
+		}
+		if got := srv.readPlanCalls.Load(); got != 2 {
+			t.Fatalf("read-plan count = %d, want 2", got)
+		}
+	}
+
+	t.Run("sse_setmeta_invalidates_inflight", func(t *testing.T) {
+		runFlightCase(t, func(t *testing.T, srv *mockV2Server, rfs *FS, ino uint64, nodeID string) {
+			t.Helper()
+			evCh := make(chan inofs.CacheEvent, 4)
+			unsub := rfs.Subscribe(func(ev inofs.CacheEvent) {
+				if ev.Ino == ino {
+					select {
+					case evCh <- ev:
+					default:
+					}
+				}
+			})
+			defer unsub()
+
+			srv.pushSSE("file_changed", client.ChangeEvent{
+				Seq:    srv.sseSeq.Add(1),
+				Op:     "setmeta",
+				Actor:  "other-client",
+				NodeID: nodeID,
+			})
+			select {
+			case <-evCh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for SSE setmeta event")
+			}
+		})
+	})
+
+	t.Run("clearAll_fences_inflight", func(t *testing.T) {
+		runFlightCase(t, func(t *testing.T, _ *mockV2Server, rfs *FS, _ uint64, _ string) {
+			t.Helper()
+			rfs.clearReadPlans()
+		})
+	})
+
+	t.Run("invalidateOlderRevision_fences_inflight", func(t *testing.T) {
+		runFlightCase(t, func(t *testing.T, _ *mockV2Server, rfs *FS, ino uint64, _ string) {
+			t.Helper()
+			rfs.invalidateReadPlansOlderThan(ino, 3)
+		})
+	})
 }

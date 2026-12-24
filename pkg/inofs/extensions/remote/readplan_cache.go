@@ -26,6 +26,13 @@ type readPlanKey struct {
 	chunkIdx int64
 }
 
+type readPlanInflightKey struct {
+	ino       uint64
+	chunkIdx  int64
+	globalGen uint64
+	inoGen    uint64
+}
+
 type cachedReadPlan struct {
 	key           readPlanKey
 	chunkStart    int64
@@ -52,15 +59,14 @@ type readPlanCache struct {
 	maxEntries int
 	nowFn      func() time.Time
 
-	mu      sync.Mutex
-	entries map[readPlanKey]*list.Element
-	byIno   map[uint64]map[int64]*list.Element
-	lru     *list.List
-	gen     uint64
-	inoGen  map[uint64]uint64
-
-	inflightMu sync.Mutex
-	inflight   map[readPlanKey]*readPlanFlight
+	mu        sync.Mutex
+	entries   map[readPlanKey]*list.Element
+	byIno     map[uint64]map[int64]*list.Element
+	lru       *list.List
+	gen       uint64
+	inoGen    map[uint64]uint64
+	inoMinRev map[uint64]int64
+	inflight  map[readPlanInflightKey]*readPlanFlight
 }
 
 func newReadPlanCache(maxEntries int) *readPlanCache {
@@ -74,7 +80,8 @@ func newReadPlanCache(maxEntries int) *readPlanCache {
 		byIno:      make(map[uint64]map[int64]*list.Element),
 		lru:        list.New(),
 		inoGen:     make(map[uint64]uint64),
-		inflight:   make(map[readPlanKey]*readPlanFlight),
+		inoMinRev:  make(map[uint64]int64),
+		inflight:   make(map[readPlanInflightKey]*readPlanFlight),
 	}
 }
 
@@ -182,15 +189,7 @@ func (e *cachedReadPlan) covers(off int64) bool {
 	return true
 }
 
-func (c *readPlanCache) get(ino uint64, chunkIdx int64) (*cachedReadPlan, bool) {
-	if c == nil {
-		return nil, false
-	}
-	now := c.now()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	key := readPlanKey{ino: ino, chunkIdx: chunkIdx}
+func (c *readPlanCache) getLocked(key readPlanKey, now time.Time) (*cachedReadPlan, bool) {
 	elem, ok := c.entries[key]
 	if !ok {
 		return nil, false
@@ -204,6 +203,16 @@ func (c *readPlanCache) get(ino uint64, chunkIdx int64) (*cachedReadPlan, bool) 
 	return entry, true
 }
 
+func (c *readPlanCache) get(ino uint64, chunkIdx int64) (*cachedReadPlan, bool) {
+	if c == nil {
+		return nil, false
+	}
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.getLocked(readPlanKey{ino: ino, chunkIdx: chunkIdx}, now)
+}
+
 func (c *readPlanCache) getOrFetch(
 	ctx context.Context,
 	ino uint64,
@@ -213,15 +222,25 @@ func (c *readPlanCache) getOrFetch(
 	if c == nil {
 		return fetch(ctx)
 	}
-	if entry, ok := c.get(ino, chunkIdx); ok {
-		return entry, nil
-	}
 
 	key := readPlanKey{ino: ino, chunkIdx: chunkIdx}
 	for {
-		c.inflightMu.Lock()
-		if existing, ok := c.inflight[key]; ok {
-			c.inflightMu.Unlock()
+		now := c.now()
+		c.mu.Lock()
+		if entry, ok := c.getLocked(key, now); ok {
+			c.mu.Unlock()
+			return entry, nil
+		}
+		globalGen := c.gen
+		inoGen := c.inoGen[ino]
+		flightKey := readPlanInflightKey{
+			ino:       ino,
+			chunkIdx:  chunkIdx,
+			globalGen: globalGen,
+			inoGen:    inoGen,
+		}
+		if existing, ok := c.inflight[flightKey]; ok {
+			c.mu.Unlock()
 			select {
 			case <-existing.done:
 				if existing.err != nil && ctx.Err() == nil &&
@@ -234,27 +253,20 @@ func (c *readPlanCache) getOrFetch(
 			}
 		}
 		flight := &readPlanFlight{done: make(chan struct{})}
-		c.inflight[key] = flight
-		c.inflightMu.Unlock()
+		c.inflight[flightKey] = flight
+		c.mu.Unlock()
 
 		entry, err := func() (*cachedReadPlan, error) {
 			defer func() {
-				c.inflightMu.Lock()
-				delete(c.inflight, key)
-				c.inflightMu.Unlock()
+				c.mu.Lock()
+				delete(c.inflight, flightKey)
+				c.mu.Unlock()
 				close(flight.done)
 			}()
 
-			// Re-check cache after claiming leadership in case a sibling just populated it.
-			if cached, ok := c.get(ino, chunkIdx); ok {
-				flight.entry = cached
-				return cached, nil
-			}
-
-			startGlobalGen, startInoGen := c.currentGen(ino)
 			fetched, ferr := fetch(ctx)
 			if ferr == nil && fetched != nil {
-				c.put(fetched, startGlobalGen, startInoGen)
+				c.put(fetched, globalGen, inoGen)
 			}
 			flight.entry = fetched
 			flight.err = ferr
@@ -262,12 +274,6 @@ func (c *readPlanCache) getOrFetch(
 		}()
 		return entry, err
 	}
-}
-
-func (c *readPlanCache) currentGen(ino uint64) (uint64, uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.gen, c.inoGen[ino]
 }
 
 func (c *readPlanCache) put(entry *cachedReadPlan, expectedGlobalGen, expectedInoGen uint64) {
@@ -284,6 +290,12 @@ func (c *readPlanCache) put(entry *cachedReadPlan, expectedGlobalGen, expectedIn
 
 	if c.gen != expectedGlobalGen || c.inoGen[entry.key.ino] != expectedInoGen {
 		return
+	}
+	if entry.revision > 0 && entry.revision < c.inoMinRev[entry.key.ino] {
+		return
+	}
+	if entry.revision > c.inoMinRev[entry.key.ino] && len(c.inoMinRev) < maxTrackedReadPlanGen {
+		c.inoMinRev[entry.key.ino] = entry.revision
 	}
 
 	// Evict any cached chunks of the same inode from an older revision.
@@ -339,19 +351,26 @@ func (c *readPlanCache) invalidateOlderRevision(ino uint64, observedRev int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	chunks, ok := c.byIno[ino]
-	if !ok || len(chunks) == 0 {
-		return
-	}
 	var stale []*list.Element
-	for _, elem := range chunks {
-		entry := elem.Value.(*cachedReadPlan)
-		if entry.revision < observedRev {
-			stale = append(stale, elem)
+	if chunks, ok := c.byIno[ino]; ok {
+		for _, elem := range chunks {
+			entry := elem.Value.(*cachedReadPlan)
+			if entry.revision < observedRev {
+				stale = append(stale, elem)
+			}
 		}
 	}
-	if len(stale) == 0 {
+	revAdvanced := observedRev > c.inoMinRev[ino]
+	if len(stale) == 0 && !revAdvanced {
 		return
+	}
+	if revAdvanced {
+		if len(c.inoMinRev) >= maxTrackedReadPlanGen {
+			c.gen++
+			clear(c.inoGen)
+			clear(c.inoMinRev)
+		}
+		c.inoMinRev[ino] = observedRev
 	}
 	c.bumpInoGenLocked(ino)
 	for _, elem := range stale {
@@ -368,6 +387,7 @@ func (c *readPlanCache) clearAll() {
 
 	c.gen++
 	clear(c.inoGen)
+	clear(c.inoMinRev)
 	c.entries = make(map[readPlanKey]*list.Element)
 	c.byIno = make(map[uint64]map[int64]*list.Element)
 	c.lru.Init()
@@ -375,6 +395,7 @@ func (c *readPlanCache) clearAll() {
 
 func (c *readPlanCache) invalidateInoLocked(ino uint64) {
 	c.bumpInoGenLocked(ino)
+	delete(c.inoMinRev, ino)
 	chunks, ok := c.byIno[ino]
 	if !ok {
 		return
@@ -392,6 +413,7 @@ func (c *readPlanCache) bumpInoGenLocked(ino uint64) {
 	if len(c.inoGen) >= maxTrackedReadPlanGen {
 		c.gen++
 		clear(c.inoGen)
+		clear(c.inoMinRev)
 	}
 	c.inoGen[ino]++
 }

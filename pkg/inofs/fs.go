@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 /* Core Filesystem and File Interfaces */
@@ -112,6 +113,100 @@ type NodeIDResolver interface {
 type InodePinner interface {
 	PinIno(ino uint64)
 	UnpinIno(ino uint64)
+}
+
+// TryInodePinner is an optional extension of InodePinner that atomically pins
+// ino only if its identity is currently live in the underlying node table.
+// Cache and adapter layers use TryPinIno to detect an evicted identity and
+// fall through to re-intern the node before publishing it to the kernel.
+type TryInodePinner interface {
+	InodePinner
+	TryPinIno(ino uint64) bool
+}
+
+// LookupPinReceipt is carried via WithLookupPin so the layer that interns or
+// resolves an inode identity can acquire a pin atomically while holding its
+// table lock—closing the race between returning Attr and the FUSE adapter
+// acquiring a kernel lookup reference.
+type LookupPinReceipt struct {
+	mu     sync.Mutex
+	counts map[uint64]int
+}
+
+// NewLookupPinReceipt constructs an empty receipt for one entry-publishing call.
+func NewLookupPinReceipt() *LookupPinReceipt {
+	return &LookupPinReceipt{}
+}
+
+// RecordPinned records one live pin acquired on behalf of the caller for ino.
+func (r *LookupPinReceipt) RecordPinned(ino uint64) {
+	if r == nil || ino <= RootIno {
+		return
+	}
+	r.mu.Lock()
+	if r.counts == nil {
+		r.counts = make(map[uint64]int, 1)
+	}
+	r.counts[ino]++
+	r.mu.Unlock()
+}
+
+// Take consumes one recorded pin for ino, returning true when the caller takes
+// ownership of a pre-acquired pin.
+func (r *LookupPinReceipt) Take(ino uint64) bool {
+	if r == nil || ino <= RootIno {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if n := r.counts[ino]; n > 0 {
+		if n == 1 {
+			delete(r.counts, ino)
+		} else {
+			r.counts[ino] = n - 1
+		}
+		return true
+	}
+	return false
+}
+
+// ReleaseAll unpins any unclaimed pins remaining in the receipt (for example on
+// an error path or when an entry was not published to the kernel).
+func (r *LookupPinReceipt) ReleaseAll(p InodePinner) {
+	if r == nil || p == nil {
+		return
+	}
+	r.mu.Lock()
+	left := r.counts
+	r.counts = nil
+	r.mu.Unlock()
+	for ino, n := range left {
+		for i := 0; i < n; i++ {
+			p.UnpinIno(ino)
+		}
+	}
+}
+
+type lookupPinCtxKey struct{}
+
+// WithLookupPin derives a context carrying receipt for atomic lookup-to-pin handoff.
+func WithLookupPin(ctx context.Context, receipt *LookupPinReceipt) context.Context {
+	if receipt == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, lookupPinCtxKey{}, receipt)
+}
+
+// LookupPinFrom extracts any LookupPinReceipt attached to ctx.
+func LookupPinFrom(ctx context.Context) *LookupPinReceipt {
+	if ctx == nil {
+		return nil
+	}
+	r, _ := ctx.Value(lookupPinCtxKey{}).(*LookupPinReceipt)
+	return r
 }
 
 // WriteCASOptions attaches optional server-enforced compare-and-swap and

@@ -52,6 +52,7 @@ var (
 	_ inofs.EventSource    = (*FS)(nil)
 	_ inofs.NodeIDResolver = (*FS)(nil)
 	_ inofs.InodePinner    = (*FS)(nil)
+	_ inofs.TryInodePinner = (*FS)(nil)
 	_ inofs.LseekFS        = (*FS)(nil)
 	_ inofs.DirStreamFS    = (*FS)(nil)
 	_ inofs.CopyRangeFS    = (*FS)(nil)
@@ -176,7 +177,15 @@ func (f *FS) internObservedMode(v2attr client.V2MetaAttr, parentHint uint64, exp
 }
 
 func (f *FS) internObservedOptions(v2attr client.V2MetaAttr, parentHint uint64, expectZeroMode, pin bool) inofs.Attr {
-	attr, prevRev := f.nodes.internWithOptions(v2attr, parentHint, expectZeroMode, pin)
+	pins := 0
+	if pin {
+		pins = 1
+	}
+	return f.internObservedWithPins(v2attr, parentHint, expectZeroMode, pins)
+}
+
+func (f *FS) internObservedWithPins(v2attr client.V2MetaAttr, parentHint uint64, expectZeroMode bool, pins int) inofs.Attr {
+	attr, prevRev := f.nodes.internWithPins(v2attr, parentHint, expectZeroMode, pins)
 	if attr.Revision > 0 {
 		if prevRev > 0 && attr.Revision > prevRev {
 			f.invalidateReadPlans(attr.Ino)
@@ -192,6 +201,12 @@ func (f *FS) internObservedOptions(v2attr client.V2MetaAttr, parentHint uint64, 
 // references exist.
 func (f *FS) PinIno(ino uint64) {
 	f.nodes.pinIno(ino)
+}
+
+// TryPinIno implements inofs.TryInodePinner, atomically pinning ino only when
+// its local inode-to-node_id mapping is currently live in the node table.
+func (f *FS) TryPinIno(ino uint64) bool {
+	return f.nodes.tryPinIno(ino)
 }
 
 // UnpinIno implements inofs.InodePinner, decrementing the pin count on ino and
@@ -352,11 +367,12 @@ func (f *FS) Stop(context.Context) error {
 /* Metadata and Namespace Operations */
 
 func (f *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+	receipt := inofs.LookupPinFrom(ctx)
 	switch name {
 	case ".":
-		return f.GetAttr(ctx, parent)
+		return f.getAttrWithPin(ctx, parent, receipt)
 	case "..":
-		return f.GetAttr(ctx, f.nodes.parentOf(parent))
+		return f.getAttrWithPin(ctx, f.nodes.parentOf(parent), receipt)
 	}
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, err
@@ -375,12 +391,15 @@ func (f *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	if err != nil {
 		return inofs.Attr{}, mapError(err)
 	}
-	attr := f.internObserved(resp.Attr, parent)
+	attr := f.internObservedOptions(resp.Attr, parent, false, receipt != nil)
+	if receipt != nil && attr.Ino > inofs.RootIno {
+		receipt.RecordPinned(attr.Ino)
+	}
 	f.nodes.setDentryHint(parent, name, attr.Ino)
 	return attr, nil
 }
 
-func (f *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+func (f *FS) getAttrWithPin(ctx context.Context, ino uint64, receipt *inofs.LookupPinReceipt) (inofs.Attr, error) {
 	nodeID, ok := f.nodes.nodeID(ino)
 	if !ok {
 		return inofs.Attr{}, inofs.ErrStale
@@ -394,7 +413,15 @@ func (f *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	if err != nil {
 		return inofs.Attr{}, mapError(err)
 	}
-	return f.internObserved(resp.Attr, 0), nil
+	attr := f.internObservedOptions(resp.Attr, 0, false, receipt != nil)
+	if receipt != nil && attr.Ino > inofs.RootIno {
+		receipt.RecordPinned(attr.Ino)
+	}
+	return attr, nil
+}
+
+func (f *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+	return f.getAttrWithPin(ctx, ino, nil)
 }
 
 func (f *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
@@ -655,16 +682,26 @@ func (f *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 		return inofs.Attr{}, nil, mapError(err)
 	}
 
-	attr := f.internObservedOptions(resp.Attr, parent, perm == 0, true)
+	receipt := inofs.LookupPinFrom(ctx)
+	pins := 1 // pin owned by the returned remoteFile handle
+	if receipt != nil {
+		pins++ // additional lookup pin handed off via receipt
+	}
+	attr := f.internObservedWithPins(resp.Attr, parent, perm == 0, pins)
 	f.nodes.setDentryHint(parent, name, attr.Ino)
 	if int(flags)&os.O_TRUNC != 0 && attr.Size > 0 {
 		var zero int64
 		if truncated, terr := f.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Size: &zero}); terr != nil {
-			f.UnpinIno(attr.Ino)
+			for range pins {
+				f.UnpinIno(attr.Ino)
+			}
 			return inofs.Attr{}, nil, terr
 		} else {
 			attr = truncated
 		}
+	}
+	if receipt != nil && attr.Ino > inofs.RootIno {
+		receipt.RecordPinned(attr.Ino)
 	}
 	return attr, &remoteFile{
 		fs:       f,
@@ -723,7 +760,11 @@ func (f *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 	if err != nil {
 		return inofs.Attr{}, mapError(err)
 	}
-	attr := f.internObservedMode(resp.Attr, parent, perm == 0)
+	receipt := inofs.LookupPinFrom(ctx)
+	attr := f.internObservedOptions(resp.Attr, parent, perm == 0, receipt != nil)
+	if receipt != nil && attr.Ino > inofs.RootIno {
+		receipt.RecordPinned(attr.Ino)
+	}
 	f.nodes.setDentryHint(parent, name, attr.Ino)
 	return attr, nil
 }
@@ -756,7 +797,11 @@ func (f *FS) Symlink(ctx context.Context, parent uint64, name, target string) (i
 	if err != nil {
 		return inofs.Attr{}, mapError(err)
 	}
-	attr := f.internObserved(resp.Attr, parent)
+	receipt := inofs.LookupPinFrom(ctx)
+	attr := f.internObservedOptions(resp.Attr, parent, false, receipt != nil)
+	if receipt != nil && attr.Ino > inofs.RootIno {
+		receipt.RecordPinned(attr.Ino)
+	}
 	f.nodes.setDentryHint(parent, name, attr.Ino)
 	return attr, nil
 }
@@ -787,7 +832,11 @@ func (f *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (i
 	if err != nil {
 		return inofs.Attr{}, mapError(err)
 	}
-	attr := f.internObserved(resp.Attr, 0)
+	receipt := inofs.LookupPinFrom(ctx)
+	attr := f.internObservedOptions(resp.Attr, 0, false, receipt != nil)
+	if receipt != nil && attr.Ino > inofs.RootIno {
+		receipt.RecordPinned(attr.Ino)
+	}
 	f.nodes.setDentryHint(newParent, newName, attr.Ino)
 	return attr, nil
 }
@@ -1028,7 +1077,11 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 				continue
 			}
 			expectZero := p.wire.Mode != nil && *p.wire.Mode == 0
-			attr := f.internObservedMode(*res.Attr, p.parentIno, expectZero)
+			receipt := inofs.LookupPinFrom(ctx)
+			attr := f.internObservedOptions(*res.Attr, p.parentIno, expectZero, receipt != nil)
+			if receipt != nil {
+				receipt.RecordPinned(attr.Ino)
+			}
 			f.nodes.setDentryHint(p.parentIno, p.wire.Name, attr.Ino)
 			if len(p.deferredData) > 0 {
 				sz := int64(len(p.deferredData))

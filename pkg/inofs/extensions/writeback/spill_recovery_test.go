@@ -775,9 +775,12 @@ func TestCrashRecoveryCorruptStaleAndTransientError(t *testing.T) {
 	// 1. Valid WAL for live file.
 	liveID, _ := mem.ResolveNodeID(liveAttr.Ino)
 	liveWAL, err := st.PersistStream(stageRecordMeta{
-		Kind:        stageKindNode,
-		NodeID:      liveID,
-		LogicalSize: int64(len("survived-corruption")),
+		Kind:         stageKindNode,
+		NodeID:       liveID,
+		Flags:        stageFlagHasBaseRev,
+		BaseRevision: liveAttr.Revision,
+		OpID:         newStageOpID(),
+		LogicalSize:  int64(len("survived-corruption")),
 	}, []spanRef{{start: 0, length: int64(len("survived-corruption")), data: []byte("survived-corruption")}})
 	if err != nil {
 		t.Fatalf("persist live WAL: %v", err)
@@ -786,9 +789,12 @@ func TestCrashRecoveryCorruptStaleAndTransientError(t *testing.T) {
 	// 2. Valid WAL for deleted file (stale on recovery).
 	delID, _ := mem.ResolveNodeID(delAttr.Ino)
 	if _, err := st.PersistStream(stageRecordMeta{
-		Kind:        stageKindNode,
-		NodeID:      delID,
-		LogicalSize: 5,
+		Kind:         stageKindNode,
+		NodeID:       delID,
+		Flags:        stageFlagHasBaseRev,
+		BaseRevision: delAttr.Revision,
+		OpID:         newStageOpID(),
+		LogicalSize:  5,
 	}, []spanRef{{start: 0, length: 5, data: []byte("stale")}}); err != nil {
 		t.Fatalf("persist stale WAL: %v", err)
 	}
@@ -847,10 +853,17 @@ func TestCrashRecoveryCorruptStaleAndTransientError(t *testing.T) {
 	}
 
 	// Transient network error must preserve .wal intact on disk and succeed on retry!
+	curLiveAttr, err := mem.GetAttr(ctx, liveAttr.Ino)
+	if err != nil {
+		t.Fatalf("getattr live.txt: %v", err)
+	}
 	if _, err := st.PersistStream(stageRecordMeta{
-		Kind:        stageKindNode,
-		NodeID:      liveID,
-		LogicalSize: int64(len("retry-after-transient")),
+		Kind:         stageKindNode,
+		NodeID:       liveID,
+		Flags:        stageFlagHasBaseRev,
+		BaseRevision: curLiveAttr.Revision,
+		OpID:         newStageOpID(),
+		LogicalSize:  int64(len("retry-after-transient")),
 	}, []spanRef{{start: 0, length: int64(len("retry-after-transient")), data: []byte("retry-after-transient")}}); err != nil {
 		t.Fatalf("persist retry WAL: %v", err)
 	}

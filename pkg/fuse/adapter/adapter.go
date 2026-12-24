@@ -380,17 +380,28 @@ func (a *Adapter) record(op string, start time.Time, status gofuse.Status, n uin
 
 /* Metadata and Namespace Syscalls */
 
-func (a *Adapter) notifyEntryLookup(parent, child uint64, name string) {
+func (a *Adapter) notifyEntryLookupWithReceipt(parent, child uint64, name string, receipt *inofs.LookupPinReceipt) {
 	if child <= inofs.RootIno {
 		return
 	}
+	prePinned := receipt.Take(child)
 	if a.pinner != nil {
 		a.pinMu.Lock()
-		if !a.pinStopped {
-			if a.pinnedLookups[child] == 0 {
+		switch {
+		case a.pinStopped:
+			if prePinned {
+				a.pinner.UnpinIno(child)
+			}
+		case a.pinnedLookups[child] == 0:
+			if !prePinned {
 				a.pinner.PinIno(child)
 			}
+			a.pinnedLookups[child] = 1
+		default:
 			a.pinnedLookups[child]++
+			if prePinned {
+				a.pinner.UnpinIno(child)
+			}
 		}
 		a.pinMu.Unlock()
 	}
@@ -401,7 +412,10 @@ func (a *Adapter) notifyEntryLookup(parent, child uint64, name string) {
 
 func (a *Adapter) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string, out *gofuse.EntryOut) gofuse.Status {
 	start := time.Now()
-	attr, err := a.fs.Lookup(reqContextWithHeader(cancel, header), header.NodeId, name)
+	receipt := inofs.NewLookupPinReceipt()
+	defer receipt.ReleaseAll(a.pinner)
+	ctx := inofs.WithLookupPin(reqContextWithHeader(cancel, header), receipt)
+	attr, err := a.fs.Lookup(ctx, header.NodeId, name)
 	if err != nil {
 		if errors.Is(err, inofs.ErrNotFound) && a.cfg.NegEntryTTL > 0 {
 			out.NodeId = 0
@@ -412,7 +426,7 @@ func (a *Adapter) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name s
 		return st
 	}
 	a.fillEntryOut(attr, out)
-	a.notifyEntryLookup(header.NodeId, attr.Ino, name)
+	a.notifyEntryLookupWithReceipt(header.NodeId, attr.Ino, name, receipt)
 	a.record("lookup", start, gofuse.OK, 0)
 	return gofuse.OK
 }
@@ -510,7 +524,9 @@ func (a *Adapter) Mknod(cancel <-chan struct{}, input *gofuse.MknodIn, name stri
 		a.record("mknod", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
-	ctx := reqContextWithHeader(cancel, &input.InHeader)
+	receipt := inofs.NewLookupPinReceipt()
+	defer receipt.ReleaseAll(a.pinner)
+	ctx := inofs.WithLookupPin(reqContextWithHeader(cancel, &input.InHeader), receipt)
 	mode := (input.Mode & syscall.S_IFMT) | ((input.Mode &^ input.Umask) & 0o7777)
 
 	var (
@@ -534,7 +550,7 @@ func (a *Adapter) Mknod(cancel <-chan struct{}, input *gofuse.MknodIn, name stri
 		return st
 	}
 	a.fillEntryOut(attr, out)
-	a.notifyEntryLookup(input.NodeId, attr.Ino, name)
+	a.notifyEntryLookupWithReceipt(input.NodeId, attr.Ino, name, receipt)
 	a.record("mknod", start, gofuse.OK, 0)
 	return gofuse.OK
 }
@@ -545,15 +561,18 @@ func (a *Adapter) Mkdir(cancel <-chan struct{}, input *gofuse.MkdirIn, name stri
 		a.record("mkdir", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
+	receipt := inofs.NewLookupPinReceipt()
+	defer receipt.ReleaseAll(a.pinner)
+	ctx := inofs.WithLookupPin(reqContextWithHeader(cancel, &input.InHeader), receipt)
 	mode := (input.Mode &^ input.Umask) & 0o7777
-	attr, err := a.fs.Mkdir(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, name, mode)
+	attr, err := a.fs.Mkdir(ctx, input.NodeId, name, mode)
 	if err != nil {
 		st := toStatus(err)
 		a.record("mkdir", start, st, 0)
 		return st
 	}
 	a.fillEntryOut(attr, out)
-	a.notifyEntryLookup(input.NodeId, attr.Ino, name)
+	a.notifyEntryLookupWithReceipt(input.NodeId, attr.Ino, name, receipt)
 	a.record("mkdir", start, gofuse.OK, 0)
 	return gofuse.OK
 }
@@ -597,14 +616,17 @@ func (a *Adapter) Link(cancel <-chan struct{}, input *gofuse.LinkIn, filename st
 		a.record("link", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
-	attr, err := a.fs.Link(reqContextWithHeader(cancel, &input.InHeader), input.Oldnodeid, input.NodeId, filename)
+	receipt := inofs.NewLookupPinReceipt()
+	defer receipt.ReleaseAll(a.pinner)
+	ctx := inofs.WithLookupPin(reqContextWithHeader(cancel, &input.InHeader), receipt)
+	attr, err := a.fs.Link(ctx, input.Oldnodeid, input.NodeId, filename)
 	if err != nil {
 		st := toStatus(err)
 		a.record("link", start, st, 0)
 		return st
 	}
 	a.fillEntryOut(attr, out)
-	a.notifyEntryLookup(input.NodeId, attr.Ino, filename)
+	a.notifyEntryLookupWithReceipt(input.NodeId, attr.Ino, filename, receipt)
 	a.record("link", start, gofuse.OK, 0)
 	return gofuse.OK
 }
@@ -615,14 +637,17 @@ func (a *Adapter) Symlink(cancel <-chan struct{}, header *gofuse.InHeader, point
 		a.record("symlink", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
-	attr, err := a.fs.Symlink(reqContextWithHeader(cancel, header), header.NodeId, linkName, pointedTo)
+	receipt := inofs.NewLookupPinReceipt()
+	defer receipt.ReleaseAll(a.pinner)
+	ctx := inofs.WithLookupPin(reqContextWithHeader(cancel, header), receipt)
+	attr, err := a.fs.Symlink(ctx, header.NodeId, linkName, pointedTo)
 	if err != nil {
 		st := toStatus(err)
 		a.record("symlink", start, st, 0)
 		return st
 	}
 	a.fillEntryOut(attr, out)
-	a.notifyEntryLookup(header.NodeId, attr.Ino, linkName)
+	a.notifyEntryLookupWithReceipt(header.NodeId, attr.Ino, linkName, receipt)
 	a.record("symlink", start, gofuse.OK, 0)
 	return gofuse.OK
 }
@@ -668,8 +693,11 @@ func (a *Adapter) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name st
 		a.record("create", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
+	receipt := inofs.NewLookupPinReceipt()
+	defer receipt.ReleaseAll(a.pinner)
+	ctx := inofs.WithLookupPin(reqContextWithHeader(cancel, &input.InHeader), receipt)
 	mode := (input.Mode &^ input.Umask) & 0o7777
-	attr, f, err := a.fs.Create(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, name, mode, input.Flags)
+	attr, f, err := a.fs.Create(ctx, input.NodeId, name, mode, input.Flags)
 	if err != nil {
 		st := toStatus(err)
 		a.record("create", start, st, 0)
@@ -681,7 +709,7 @@ func (a *Adapter) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name st
 	a.filesMu.Unlock()
 
 	a.fillEntryOut(attr, &out.EntryOut)
-	a.notifyEntryLookup(input.NodeId, attr.Ino, name)
+	a.notifyEntryLookupWithReceipt(input.NodeId, attr.Ino, name, receipt)
 	out.Fh = fh
 	out.OpenFlags = a.openOutFlags()
 	a.record("create", start, gofuse.OK, 0)
@@ -1141,26 +1169,98 @@ func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out 
 			break
 		}
 		e := stream.entries[idx]
-		entryOut := out.AddDirLookupEntry(gofuse.DirEntry{
+		if e.Name == "." || e.Name == ".." {
+			entryOut := out.AddDirLookupEntry(gofuse.DirEntry{
+				Ino:  e.Ino,
+				Name: e.Name,
+				Mode: e.Kind.SIFMT(),
+				Off:  uint64(idx + 1),
+			})
+			if entryOut == nil {
+				break
+			}
+			added++
+			continue
+		}
+
+		receipt := inofs.NewLookupPinReceipt()
+		var (
+			attr    inofs.Attr
+			hasAttr bool
+		)
+		if e.Attr != nil && e.Attr.Ino != 0 {
+			if e.Attr.Ino > inofs.RootIno {
+				if tp, ok := a.pinner.(inofs.TryInodePinner); ok {
+					if tp.TryPinIno(e.Attr.Ino) {
+						receipt.RecordPinned(e.Attr.Ino)
+						attr = *e.Attr
+						hasAttr = true
+					} else if lAttr, lerr := a.fs.Lookup(inofs.WithLookupPin(ctx, receipt), input.NodeId, e.Name); lerr == nil {
+						attr = lAttr
+						hasAttr = true
+					}
+				} else {
+					attr = *e.Attr
+					hasAttr = true
+				}
+			} else {
+				attr = *e.Attr
+				hasAttr = true
+			}
+		} else if e.Ino == 0 {
+			if lAttr, lerr := a.fs.Lookup(inofs.WithLookupPin(ctx, receipt), input.NodeId, e.Name); lerr == nil {
+				attr = lAttr
+				hasAttr = true
+			}
+		} else if e.Ino > inofs.RootIno {
+			if tp, ok := a.pinner.(inofs.TryInodePinner); ok {
+				if tp.TryPinIno(e.Ino) {
+					receipt.RecordPinned(e.Ino)
+					if gAttr, gerr := a.fs.GetAttr(ctx, e.Ino); gerr == nil {
+						attr = gAttr
+						hasAttr = true
+					}
+				} else if lAttr, lerr := a.fs.Lookup(inofs.WithLookupPin(ctx, receipt), input.NodeId, e.Name); lerr == nil {
+					attr = lAttr
+					hasAttr = true
+				}
+			} else if gAttr, gerr := a.fs.GetAttr(ctx, e.Ino); gerr == nil {
+				attr = gAttr
+				hasAttr = true
+			}
+		} else if gAttr, gerr := a.fs.GetAttr(ctx, e.Ino); gerr == nil {
+			attr = gAttr
+			hasAttr = true
+		}
+
+		dirEntry := gofuse.DirEntry{
 			Ino:  e.Ino,
 			Name: e.Name,
 			Mode: e.Kind.SIFMT(),
 			Off:  uint64(idx + 1),
-		})
+		}
+		if hasAttr {
+			dirEntry.Ino = attr.Ino
+			dirEntry.Mode = attr.Kind.SIFMT()
+			if attr.Ino != e.Ino {
+				attrCopy := attr
+				stream.entries[idx].Ino = attr.Ino
+				stream.entries[idx].Kind = attr.Kind
+				stream.entries[idx].Attr = &attrCopy
+			}
+		}
+
+		entryOut := out.AddDirLookupEntry(dirEntry)
 		if entryOut == nil {
+			receipt.ReleaseAll(a.pinner)
 			break
 		}
 		added++
-		if e.Name == "." || e.Name == ".." {
-			continue
-		}
-		if e.Attr != nil {
-			a.fillEntryOut(*e.Attr, entryOut)
-			a.notifyEntryLookup(input.NodeId, e.Attr.Ino, e.Name)
-		} else if attr, err := a.fs.GetAttr(ctx, e.Ino); err == nil {
+		if hasAttr {
 			a.fillEntryOut(attr, entryOut)
-			a.notifyEntryLookup(input.NodeId, attr.Ino, e.Name)
+			a.notifyEntryLookupWithReceipt(input.NodeId, attr.Ino, e.Name, receipt)
 		}
+		receipt.ReleaseAll(a.pinner)
 	}
 	stream.hasRead = true
 	a.record("readdirplus", start, gofuse.OK, 0)

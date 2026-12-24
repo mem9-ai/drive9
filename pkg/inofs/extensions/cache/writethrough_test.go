@@ -1244,6 +1244,359 @@ func TestCacheLseekAndCopyFileRange(t *testing.T) {
 	}
 }
 
+type strictReplayBackend struct {
+	inofs.BaseFS
+
+	mu        sync.Mutex
+	ino       uint64
+	nodeID    string
+	remoteRev int64
+	remoteBuf []byte
+	replayRev int64
+	getAttrs  atomic.Int64
+	readAts   atomic.Int64
+}
+
+func (b *strictReplayBackend) ResolveNodeID(ino uint64) (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ino == b.ino {
+		return b.nodeID, true
+	}
+	return "", false
+}
+
+func (b *strictReplayBackend) InternNodeID(context.Context, string) (uint64, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.ino, nil
+}
+
+func (b *strictReplayBackend) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+	b.mu.Lock()
+	if ino == b.ino {
+		rev := b.remoteRev
+		sz := int64(len(b.remoteBuf))
+		b.mu.Unlock()
+		b.getAttrs.Add(1)
+		return inofs.Attr{
+			Ino:      ino,
+			Kind:     inofs.KindRegular,
+			Size:     sz,
+			Mode:     0o644,
+			Nlink:    1,
+			Revision: rev,
+		}, nil
+	}
+	b.mu.Unlock()
+	return b.BaseFS.GetAttr(ctx, ino)
+}
+
+func (b *strictReplayBackend) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+	b.mu.Lock()
+	if ino == b.ino {
+		data := append([]byte(nil), b.remoteBuf...)
+		b.mu.Unlock()
+		b.readAts.Add(1)
+		if off >= int64(len(data)) {
+			return 0, nil
+		}
+		return copy(dst, data[off:]), nil
+	}
+	b.mu.Unlock()
+	return b.BaseFS.ReadAt(ctx, ino, off, dst)
+}
+
+func (b *strictReplayBackend) WriteSegments(
+	ctx context.Context,
+	ino uint64,
+	segments []inofs.WriteSegment,
+	expectedSize *int64,
+) (inofs.Attr, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ino != b.ino {
+		return inofs.Attr{}, inofs.ErrNotFound
+	}
+	sz := int64(len(b.remoteBuf))
+	if expectedSize != nil {
+		sz = *expectedSize
+	}
+	// Simulate idempotent replay of historical revision while remote is already at remoteRev.
+	return inofs.Attr{
+		Ino:      ino,
+		Kind:     inofs.KindRegular,
+		Size:     sz,
+		Mode:     0o644,
+		Nlink:    1,
+		Revision: b.replayRev,
+	}, nil
+}
+
+func (b *strictReplayBackend) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
+	return len(data), nil
+}
+
+func TestCacheStrictCASWriteInvalidatesInsteadOfPolluting(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	attr, f, err := mem.Create(ctx, inofs.RootIno, "strict.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_ = f.Release(ctx)
+
+	backend := &strictReplayBackend{
+		BaseFS:    inofs.BaseFS{Inner: mem},
+		ino:       attr.Ino,
+		nodeID:    "node-strict-1",
+		remoteRev: 1,
+		remoteBuf: []byte("initial-v1"),
+		replayRev: 3,
+	}
+
+	cfs := New(backend, Config{
+		BlockSize:       4096,
+		MaxDataBytes:    1 << 20,
+		DiskCacheDir:       t.TempDir(),
+		DiskCacheMaxBytes:  1 << 20,
+		DiskCacheFreeRatio: -1,
+		ReadaheadBlocks: -1,
+		AttrTTL:         time.Minute,
+		EntryTTL:        time.Minute,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	// Warm L1, L2, and attr cache at rev 1.
+	buf := make([]byte, 32)
+	n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+	if err != nil || string(buf[:n]) != "initial-v1" {
+		t.Fatalf("initial ReadAt = (%q, %v)", string(buf[:n]), err)
+	}
+	if gotAttr, err := cfs.GetAttr(ctx, attr.Ino); err != nil || gotAttr.Revision != 1 {
+		t.Fatalf("initial GetAttr = (%+v, %v)", gotAttr, err)
+	}
+
+	// Simulate Writer B advancing remote to rev 4 ("newB-rev4-data").
+	backend.mu.Lock()
+	backend.remoteRev = 4
+	backend.remoteBuf = []byte("newB-rev4-data")
+	backend.mu.Unlock()
+
+	// Replay Writer A's historical oldA (rev 3) under Strict CAS.
+	oldA := []byte("oldA-replay")
+	oldASize := int64(len(oldA))
+	strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+		ExpectedRevision: 2,
+		Strict:           true,
+		IdempotencyKey:   "wal-replay-1",
+	})
+	replayed, err := cfs.WriteSegments(strictCtx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: oldA}}, &oldASize)
+	if err != nil {
+		t.Fatalf("strict WriteSegments: %v", err)
+	}
+	if replayed.Revision != 3 {
+		t.Fatalf("replayed attr rev = %d, want 3", replayed.Revision)
+	}
+
+	// CacheFS MUST have invalidated attr + L1 + L2 instead of caching oldA/rev3!
+	getAttrBefore := backend.getAttrs.Load()
+	freshAttr, err := cfs.GetAttr(ctx, attr.Ino)
+	if err != nil {
+		t.Fatalf("post-replay GetAttr: %v", err)
+	}
+	if freshAttr.Revision != 4 || freshAttr.Size != int64(len("newB-rev4-data")) {
+		t.Fatalf("post-replay GetAttr = (rev=%d size=%d), want (4 %d)", freshAttr.Revision, freshAttr.Size, len("newB-rev4-data"))
+	}
+	if backend.getAttrs.Load() == getAttrBefore {
+		t.Fatal("post-replay GetAttr should have missed cache and fetched remote")
+	}
+
+	readsBefore := backend.readAts.Load()
+	n, err = cfs.ReadAt(ctx, attr.Ino, 0, buf)
+	if err != nil || string(buf[:n]) != "newB-rev4-data" {
+		t.Fatalf("post-replay ReadAt = (%q, %v), want %q", string(buf[:n]), err, "newB-rev4-data")
+	}
+	if backend.readAts.Load() == readsBefore {
+		t.Fatal("post-replay ReadAt should have missed L1/L2 cache and fetched remote")
+	}
+
+	// Also verify WriteAt with Strict: true invalidates without caching oldA.
+	backend.mu.Lock()
+	backend.remoteRev = 5
+	backend.remoteBuf = []byte("newC-rev5-data")
+	backend.mu.Unlock()
+
+	if _, err := cfs.WriteAt(strictCtx, attr.Ino, 0, oldA); err != nil {
+		t.Fatalf("strict WriteAt: %v", err)
+	}
+	freshAttr2, err := cfs.GetAttr(ctx, attr.Ino)
+	if err != nil || freshAttr2.Revision != 5 {
+		t.Fatalf("post-WriteAt GetAttr = (%+v, %v), want rev 5", freshAttr2, err)
+	}
+	n, err = cfs.ReadAt(ctx, attr.Ino, 0, buf)
+	if err != nil || string(buf[:n]) != "newC-rev5-data" {
+		t.Fatalf("post-WriteAt ReadAt = (%q, %v), want %q", string(buf[:n]), err, "newC-rev5-data")
+	}
+}
+
+type tryPinCacheBackend struct {
+	inofs.BaseFS
+
+	mu      sync.Mutex
+	live    map[uint64]string
+	byName  map[string]uint64
+	pins    map[uint64]int
+	nextIno uint64
+	lookups atomic.Int64
+}
+
+var _ inofs.TryInodePinner = (*tryPinCacheBackend)(nil)
+
+func newTryPinCacheBackend() *tryPinCacheBackend {
+	return &tryPinCacheBackend{
+		BaseFS:  inofs.BaseFS{Inner: inofs.NewMemFS()},
+		live:    map[uint64]string{inofs.RootIno: "/"},
+		byName:  make(map[string]uint64),
+		pins:    make(map[uint64]int),
+		nextIno: 100,
+	}
+}
+
+func (b *tryPinCacheBackend) PinIno(ino uint64) {
+	b.mu.Lock()
+	if _, ok := b.live[ino]; ok && ino > inofs.RootIno {
+		b.pins[ino]++
+	}
+	b.mu.Unlock()
+}
+
+func (b *tryPinCacheBackend) UnpinIno(ino uint64) {
+	b.mu.Lock()
+	if b.pins[ino] > 0 {
+		b.pins[ino]--
+	}
+	b.mu.Unlock()
+}
+
+func (b *tryPinCacheBackend) TryPinIno(ino uint64) bool {
+	if ino == inofs.RootIno {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.live[ino]; !ok {
+		return false
+	}
+	b.pins[ino]++
+	return true
+}
+
+func (b *tryPinCacheBackend) evict(ino uint64) {
+	b.mu.Lock()
+	if name, ok := b.live[ino]; ok && b.pins[ino] == 0 {
+		delete(b.live, ino)
+		if b.byName[name] == ino {
+			delete(b.byName, name)
+		}
+	}
+	b.mu.Unlock()
+}
+
+func (b *tryPinCacheBackend) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+	b.lookups.Add(1)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ino, ok := b.byName[name]
+	if !ok {
+		ino = b.nextIno
+		b.nextIno++
+		b.byName[name] = ino
+		b.live[ino] = name
+	}
+	if receipt := inofs.LookupPinFrom(ctx); receipt != nil {
+		b.pins[ino]++
+		receipt.RecordPinned(ino)
+	}
+	return inofs.Attr{Ino: ino, Kind: inofs.KindRegular, Mode: 0o644, Nlink: 1, Revision: 1}, nil
+}
+
+func (b *tryPinCacheBackend) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.live[ino]; !ok {
+		return inofs.Attr{}, inofs.ErrStale
+	}
+	return inofs.Attr{Ino: ino, Kind: inofs.KindRegular, Mode: 0o644, Nlink: 1, Revision: 1}, nil
+}
+
+func TestCacheLookupHitReinternsEvictedInodeViaTryPinIno(t *testing.T) {
+	ctx := context.Background()
+	backend := newTryPinCacheBackend()
+	cfs := New(backend, Config{
+		AttrTTL:  time.Minute,
+		EntryTTL: time.Minute,
+		DirTTL:   time.Minute,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	// 1. Initial unpinned Lookup populates CacheFS dentry + attr cache with ino=100.
+	firstAttr, err := cfs.Lookup(ctx, inofs.RootIno, "target.txt")
+	if err != nil || firstAttr.Ino != 100 {
+		t.Fatalf("first Lookup = (%+v, %v), want ino=100", firstAttr, err)
+	}
+	if backend.lookups.Load() != 1 {
+		t.Fatalf("lookups = %d, want 1", backend.lookups.Load())
+	}
+
+	// 2. Cached Lookup with receipt while ino=100 is live hits cache and atomically pins via TryPinIno.
+	r1 := inofs.NewLookupPinReceipt()
+	hitAttr, err := cfs.Lookup(inofs.WithLookupPin(ctx, r1), inofs.RootIno, "target.txt")
+	if err != nil || hitAttr.Ino != 100 {
+		t.Fatalf("cached Lookup = (%+v, %v), want ino=100", hitAttr, err)
+	}
+	if backend.lookups.Load() != 1 {
+		t.Fatalf("cached hit should not call backend Lookup: got %d", backend.lookups.Load())
+	}
+	if !r1.Take(100) {
+		t.Fatal("expected receipt to record TryPinIno pin for ino=100")
+	}
+	backend.UnpinIno(100)
+
+	// 3. Evict ino=100 from backend node table; CacheFS still holds stale dentry+attr for ino=100.
+	backend.evict(100)
+
+	// Lookup with receipt detects TryPinIno(100)==false, invalidates stale cache, and re-interns ino=101!
+	r2 := inofs.NewLookupPinReceipt()
+	reinterned, err := cfs.Lookup(inofs.WithLookupPin(ctx, r2), inofs.RootIno, "target.txt")
+	if err != nil {
+		t.Fatalf("re-intern Lookup: %v", err)
+	}
+	if reinterned.Ino != 101 {
+		t.Fatalf("re-interned ino = %d, want 101", reinterned.Ino)
+	}
+	if backend.lookups.Load() != 2 {
+		t.Fatalf("expected fallthrough backend Lookup (count=2), got %d", backend.lookups.Load())
+	}
+	if !r2.Take(101) {
+		t.Fatal("expected receipt to record atomic pin for re-interned ino=101")
+	}
+	backend.UnpinIno(101)
+
+	// 4. Dentry hit + attr miss on evicted ino=101 also falls through via TryPinIno without returning ErrStale!
+	cfs.meta.invalidateAttr(101)
+	backend.evict(101)
+	r3 := inofs.NewLookupPinReceipt()
+	reinterned2, err := cfs.Lookup(inofs.WithLookupPin(ctx, r3), inofs.RootIno, "target.txt")
+	if err != nil || reinterned2.Ino != 102 {
+		t.Fatalf("dentry-only evicted Lookup = (%+v, %v), want ino=102", reinterned2, err)
+	}
+	if !r3.Take(102) {
+		t.Fatal("expected receipt to record pin for ino=102")
+	}
+	backend.UnpinIno(102)
+}
+
 /* Benchmarks */
 
 func BenchmarkCacheSequentialReadHit(b *testing.B) {

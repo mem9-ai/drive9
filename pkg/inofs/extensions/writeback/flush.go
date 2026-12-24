@@ -287,6 +287,96 @@ func (w *WritebackFS) materializeTempInoInternal(ctx context.Context, tempIno ui
 	}
 }
 
+// materializeDirTempCreates materializes all deferred temp creates currently
+// pending in dirIno (batched via BatchCreate) so FsyncDir guarantees directory
+// entry durability on remote without flushing unrelated directories.
+func (w *WritebackFS) materializeDirTempCreates(ctx context.Context, dirIno uint64, waitTimeout time.Duration) error {
+	w.mu.Lock()
+	if len(w.tempNodes) == 0 {
+		w.mu.Unlock()
+		return nil
+	}
+	targets := make(map[uint64]struct{})
+	for tempIno, tn := range w.tempNodes {
+		if w.resolveInoLocked(tn.parentIno) == dirIno {
+			targets[tempIno] = struct{}{}
+		}
+	}
+	w.mu.Unlock()
+	if len(targets) == 0 {
+		return nil
+	}
+
+	limit := w.cfg.MaxBatchCreates
+	if limit <= 0 {
+		limit = defaultMaxBatchCreates
+	}
+
+	for len(targets) > 0 {
+		w.mu.Lock()
+		var (
+			preps     []preparedCreate
+			doneChans []chan struct{}
+			waitCh    chan struct{}
+		)
+		compacted := w.tempOrder[:0]
+		seenInOrder := make(map[uint64]struct{}, len(targets))
+		for _, tempIno := range w.tempOrder {
+			tn, ok := w.tempNodes[tempIno]
+			if !ok {
+				delete(targets, tempIno)
+				continue
+			}
+			compacted = append(compacted, tempIno)
+			if _, wanted := targets[tempIno]; !wanted {
+				continue
+			}
+			seenInOrder[tempIno] = struct{}{}
+			if w.resolveInoLocked(tn.parentIno) != dirIno {
+				delete(targets, tempIno)
+				continue
+			}
+			if ch, busy := w.inFlightCreates[tempIno]; busy {
+				if waitCh == nil {
+					waitCh = ch
+				}
+				continue
+			}
+			if len(preps) >= limit {
+				continue
+			}
+			doneCh := make(chan struct{})
+			w.inFlightCreates[tempIno] = doneCh
+			preps = append(preps, w.prepareCreateItemLocked(tn, true))
+			doneChans = append(doneChans, doneCh)
+		}
+		w.tempOrder = compacted
+		for tempIno := range targets {
+			if _, seen := seenInOrder[tempIno]; !seen {
+				if _, ok := w.tempNodes[tempIno]; !ok {
+					delete(targets, tempIno)
+				}
+			}
+		}
+		w.mu.Unlock()
+
+		if len(preps) > 0 {
+			if err := w.commitTempBatch(ctx, preps, doneChans); err != nil {
+				return err
+			}
+			continue
+		}
+		if waitCh != nil {
+			if err := waitForChan(ctx, waitCh, waitTimeout); err != nil {
+				return err
+			}
+			continue
+		}
+		return nil
+	}
+	return nil
+}
+
 type preparedCreate struct {
 	tn         *tempNode
 	item       inofs.BatchCreateItem
@@ -419,7 +509,14 @@ func (w *WritebackFS) commitTempBatch(
 	w.inFlightOps.Add(int64(len(preps)))
 	defer w.inFlightOps.Add(-int64(len(preps)))
 
-	results, rpcErr := inofs.ForwardBatchCreate(ctx, w.Inner, items)
+	var batchReceipt *inofs.LookupPinReceipt
+	batchCtx := ctx
+	if w.pinner != nil {
+		batchReceipt = inofs.NewLookupPinReceipt()
+		batchCtx = inofs.WithLookupPin(ctx, batchReceipt)
+		defer batchReceipt.ReleaseAll(w.pinner)
+	}
+	results, rpcErr := inofs.ForwardBatchCreate(batchCtx, w.Inner, items)
 	w.batchesFlushed.Add(1)
 
 	type stageRewrite struct {
@@ -503,6 +600,7 @@ func (w *WritebackFS) commitTempBatch(
 				if attr.Revision > 0 {
 					buf.baseRevision = attr.Revision
 					buf.hasBaseRevision = true
+					buf.baseRevErr = nil
 				}
 				if prep.tookInline || buf.stageOpID == "" {
 					buf.stageOpID = newStageOpID()
@@ -533,7 +631,16 @@ func (w *WritebackFS) commitTempBatch(
 			}
 		}
 		w.flushDoneSeq++
-		w.syncInoPinLocked(realIno)
+		if batchReceipt != nil && batchReceipt.Take(realIno) {
+			needPin := w.inodes[realIno] != nil || w.openCounts[realIno] > 0 || w.externalPins[realIno] > 0
+			if needPin && !w.pinnedInos[realIno] {
+				w.pinnedInos[realIno] = true
+			} else if !needPin || w.pinnedInos[realIno] {
+				w.pinner.UnpinIno(realIno)
+			}
+		} else {
+			w.syncInoPinLocked(realIno)
+		}
 		w.completedOps.Add(1)
 		if !deferDone {
 			delete(w.inFlightCreates, tn.tempIno)
@@ -626,6 +733,8 @@ func (w *WritebackFS) dropUnlinkedBuf(realIno uint64, buf *inodeBuf) {
 	w.mu.Lock()
 	buf.detachActiveSpillLocked()
 	buf.inFlight.Clear()
+	buf.inFlightOpID = ""
+	buf.inFlightDirtyGen = 0
 	buf.intervals.Clear()
 	buf.hasTruncate = false
 	buf.hasPendingSize = false
@@ -649,6 +758,16 @@ func (w *WritebackFS) dropUnlinkedBuf(realIno uint64, buf *inodeBuf) {
 
 func (w *WritebackFS) flushBatchLimit() int {
 	return w.cfg.MaxSegmentBytes
+}
+
+func stageBatchIdempotencyKey(opID string, batchNum int, final bool) string {
+	if opID == "" {
+		return ""
+	}
+	if batchNum == 0 && final {
+		return opID
+	}
+	return fmt.Sprintf("%s:s%d", opID, batchNum)
 }
 
 func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) error {
@@ -676,10 +795,13 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 		pendingMeta = &cp
 	}
 	snapMetaGen := buf.metaGen
+	snapDirtyGen := buf.dirtyGen
 	if buf.stageOpID == "" {
 		buf.stageOpID = newStageOpID()
 	}
-	stageOpID := buf.stageOpID
+	flightOpID := buf.stageOpID
+	buf.inFlightOpID = flightOpID
+	buf.inFlightDirtyGen = snapDirtyGen
 	w.mu.Unlock()
 
 	refsReleased := false
@@ -695,15 +817,19 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 	defer w.inFlightOps.Add(-1)
 
 	var (
-		err           error
-		committedAttr inofs.Attr
+		err             error
+		committedAttr   inofs.Attr
+		anyRemoteCommit bool
 	)
 	if hasTruncate && truncateFloor < finalSize {
 		floor := truncateFloor
 		tAttr, serr := w.Inner.SetAttr(ctx, realIno, inofs.SetAttrRequest{Size: &floor})
 		err = serr
-		if serr == nil && tAttr.Revision > 0 {
-			committedAttr = tAttr
+		if serr == nil {
+			anyRemoteCommit = true
+			if tAttr.Revision > 0 {
+				committedAttr = tAttr
+			}
 		}
 	}
 
@@ -717,15 +843,18 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 		if len(refs) == 0 {
 			if expectedSize != nil {
 				writeCtx := ctx
-				if stageOpID != "" {
+				if flightOpID != "" {
 					writeCtx = inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
-						IdempotencyKey: stageOpID,
+						IdempotencyKey: flightOpID,
 					})
 				}
 				wAttr, werr := inofs.ForwardWriteSegments(writeCtx, w.Inner, realIno, nil, expectedSize)
 				err = werr
-				if werr == nil && wAttr.Revision > 0 {
-					committedAttr = wAttr
+				if werr == nil {
+					anyRemoteCommit = true
+					if wAttr.Revision > 0 {
+						committedAttr = wAttr
+					}
 				}
 			}
 		} else {
@@ -736,19 +865,18 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 					exp = expectedSize
 				}
 				writeCtx := ctx
-				if stageOpID != "" {
-					idem := stageOpID
-					if batchNum != 0 || !final {
-						idem = fmt.Sprintf("%s:s%d", stageOpID, batchNum)
-					}
+				if idem := stageBatchIdempotencyKey(flightOpID, batchNum, final); idem != "" {
 					writeCtx = inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
 						IdempotencyKey: idem,
 					})
 				}
 				batchNum++
 				wAttr, werr := inofs.ForwardWriteSegments(writeCtx, w.Inner, realIno, segs, exp)
-				if werr == nil && wAttr.Revision > 0 {
-					committedAttr = wAttr
+				if werr == nil {
+					anyRemoteCommit = true
+					if wAttr.Revision > 0 {
+						committedAttr = wAttr
+					}
 				}
 				return werr
 			})
@@ -758,8 +886,11 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 	if err == nil && pendingMeta != nil {
 		mAttr, merr := w.Inner.SetAttr(ctx, realIno, pendingMeta.toSetAttrRequest())
 		err = merr
-		if merr == nil && mAttr.Revision > 0 {
-			committedAttr = mAttr
+		if merr == nil {
+			anyRemoteCommit = true
+			if mAttr.Revision > 0 {
+				committedAttr = mAttr
+			}
 		}
 	}
 
@@ -772,15 +903,30 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 		}
 		w.failedOps.Add(1)
 		w.mu.Lock()
+		hadNewMutations := buf.dirtyGen != snapDirtyGen
+		buf.inFlightOpID = ""
+		buf.inFlightDirtyGen = 0
 		buf.intervals.RestoreUnder(&buf.inFlight)
 		buf.intervalGen++
 		if committedAttr.Revision > 0 {
 			buf.baseRevision = committedAttr.Revision
 			buf.hasBaseRevision = true
+			buf.baseRevErr = nil
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {
 				buf.stagedDirtyGen = 0
 			}
+		} else if anyRemoteCommit || errors.Is(err, inofs.ErrIdempotencyConflict) {
+			buf.stageOpID = newStageOpID()
+			if buf.stagedOnDisk {
+				buf.stagedDirtyGen = 0
+			}
+		} else if hadNewMutations {
+			if buf.stageOpID == "" || buf.stageOpID == flightOpID {
+				buf.stageOpID = newStageOpID()
+			}
+		} else {
+			buf.stageOpID = flightOpID
 		}
 		buf.streamReady = w.hasStreamableChunkLocked(buf)
 		if buf.streamReady {
@@ -797,6 +943,8 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 	var stageToRemove string
 	w.mu.Lock()
 	buf.inFlight.Clear()
+	buf.inFlightOpID = ""
+	buf.inFlightDirtyGen = 0
 	if buf.truncGen == snapTruncGen {
 		buf.hasTruncate = false
 		buf.hasPendingSize = false
@@ -825,10 +973,11 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 		if committedAttr.Revision > 0 {
 			buf.baseRevision = committedAttr.Revision
 			buf.hasBaseRevision = true
-			buf.stageOpID = newStageOpID()
-			if buf.stagedOnDisk {
-				buf.stagedDirtyGen = 0
-			}
+			buf.baseRevErr = nil
+		}
+		buf.stageOpID = newStageOpID()
+		if buf.stagedOnDisk {
+			buf.stagedDirtyGen = 0
 		}
 		w.syncBufAccountingLocked(buf)
 	}

@@ -67,9 +67,9 @@ func (g *GitFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.A
 		}
 	}
 
-	// Live uncommitted handle (e.g. newly created file not yet flushed).
-	if h := g.liveHandleForPath(w.id, rel); h != nil {
-		return h.attr(ctx), nil
+	// Live uncommitted buffer (e.g. newly created file not yet flushed).
+	if sb := g.sharedBufForPath(w.id, rel); sb != nil {
+		return sb.attr(ctx), nil
 	}
 
 	// Server/local overlay log takes precedence over HEAD tree and base view.
@@ -182,8 +182,8 @@ func (g *GitFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.GetAttr(ctx, ino)
 	}
-	if h := g.liveHandleForIno(ino); h != nil {
-		return h.attr(ctx), nil
+	if sb := g.sharedBufForIno(ino); sb != nil {
+		return sb.attr(ctx), nil
 	}
 	node, ok := g.nodeForIno(ino)
 	if !ok {
@@ -250,21 +250,8 @@ func (g *GitFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrReques
 		return inofs.Attr{}, inofs.ErrInvalid
 	}
 
-	if h := g.liveHandleForIno(ino); h != nil {
-		if req.Mode != nil {
-			if err := h.setMode(ctx, *req.Mode); err != nil {
-				return inofs.Attr{}, err
-			}
-		}
-		if req.Size != nil {
-			if err := h.truncate(ctx, *req.Size); err != nil {
-				return inofs.Attr{}, err
-			}
-		}
-		if req.Mtime != nil {
-			h.setMtime(*req.Mtime)
-		}
-		return h.attr(ctx), nil
+	if sb := g.sharedBufForIno(ino); sb != nil {
+		return sb.applySetAttr(ctx, req)
 	}
 
 	node, ok := g.nodeForIno(ino)
@@ -338,6 +325,7 @@ func (g *GitFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrReques
 	}
 	if mutated {
 		w.uploadMu.Lock()
+		g.bumpPendingGen(w.id, node.rel)
 		err := g.putOverlay(ctx, w, node.rel, e)
 		w.uploadMu.Unlock()
 		if err != nil {
@@ -543,33 +531,27 @@ func (g *GitFS) readDirWorkspace(ctx context.Context, dirIno uint64, dirPath str
 		}
 	}
 
-	// Merge any live uncommitted handles created inside this directory.
-	g.openHandles.Range(func(key, _ any) bool {
-		h, ok := key.(*gitFile)
-		if !ok {
-			return true
-		}
-		h.mu.Lock()
-		unlinked := h.unlinked
-		ws := h.w
-		hRel := h.rel
-		h.mu.Unlock()
-		if unlinked || ws == nil || ws.id != w.id {
-			return true
+	// Merge any live uncommitted buffers created inside this directory.
+	for _, sb := range g.sharedBufsForWorkspace(w.id) {
+		sb.mu.Lock()
+		unlinked := sb.unlinked
+		hRel := sb.rel
+		sb.mu.Unlock()
+		if unlinked {
+			continue
 		}
 		name, ok := directChildName(prefixRel, hRel)
 		if !ok {
-			return true
+			continue
 		}
-		attr := h.attr(ctx)
+		attr := sb.attr(ctx)
 		out[name] = inofs.DirEntry{
 			Ino:  attr.Ino,
 			Name: name,
 			Kind: attr.Kind,
 			Attr: &attr,
 		}
-		return true
-	})
+	}
 
 	entries := make([]inofs.DirEntry, 0, len(out))
 	for _, e := range out {
@@ -674,24 +656,10 @@ func (g *GitFS) Create(ctx context.Context, parent uint64, name string, mode, fl
 		innerIno = existingAttr.Ino
 	}
 	ino := g.internWorkspaceNode(w.id, rel, childPath, false, innerIno, false)
-	h, err := g.claimWorkspaceOpen(w, ino, innerIno, childPath, rel, flags|uint32(os.O_CREATE), mode)
+	h, err := g.openWorkspaceHandle(ctx, w, ino, innerIno, childPath, rel, flags|uint32(os.O_CREATE), mode, !exists)
 	if err != nil {
 		return inofs.Attr{}, nil, err
 	}
-	if !exists || flags&uint32(os.O_TRUNC) != 0 {
-		h.mu.Lock()
-		h.dirty = true
-		h.fresh = true
-		h.wgen++
-		h.mu.Unlock()
-	}
-	if h.isSyncIntent() {
-		if err := h.commit(ctx); err != nil {
-			h.releaseBuffer()
-			return inofs.Attr{}, nil, err
-		}
-	}
-	g.trackHandle(h)
 	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: parent, Name: name, Ino: ino})
 	return h.attr(ctx), h, nil
 }
@@ -733,25 +701,7 @@ func (g *GitFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File,
 		return inofs.NewStatelessFile(g, ino, flags), nil
 	}
 
-	h, err := g.claimWorkspaceOpen(w, ino, node.innerIno, node.viewPath, node.rel, flags, 0)
-	if err != nil {
-		return nil, err
-	}
-	if inofs.IsWriteFlags(flags) && flags&uint32(os.O_TRUNC) != 0 {
-		h.mu.Lock()
-		h.fresh = true
-		h.dirty = true
-		h.wgen++
-		h.mu.Unlock()
-		if h.isSyncIntent() {
-			if cerr := h.commit(ctx); cerr != nil {
-				h.releaseBuffer()
-				return nil, cerr
-			}
-		}
-	}
-	g.trackHandle(h)
-	return h, nil
+	return g.openWorkspaceHandle(ctx, w, ino, node.innerIno, node.viewPath, node.rel, flags, 0, false)
 }
 
 func (g *GitFS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
@@ -920,33 +870,19 @@ func (g *GitFS) Unlink(ctx context.Context, parent uint64, name string) error {
 		return inofs.ErrIsDir
 	}
 
-	// Mark every open handle for this path unlinked so a later Flush/Release
+	// Mark every live buffer for this path unlinked so a later Flush/Release
 	// cannot republish the deleted file over a newly created one.
-	var marked []*gitFile
-	g.openHandles.Range(func(key, _ any) bool {
-		if h, ok := key.(*gitFile); ok {
-			h.mu.Lock()
-			match := h.w != nil && h.w.id == w.id && h.rel == rel
-			h.mu.Unlock()
-			if match {
-				h.markUnlinked()
-				marked = append(marked, h)
-			}
-		}
-		return true
-	})
+	marked := g.markSharedBufsUnlinkedForPath(w.id, rel)
 
 	w.uploadMu.Lock()
+	g.bumpPendingGen(w.id, rel)
 	putErr := g.putOverlay(ctx, w, rel, overlayEntry{Op: "whiteout", Kind: "file"})
 	w.uploadMu.Unlock()
 	if putErr != nil {
-		for _, h := range marked {
-			h.mu.Lock()
-			h.unlinked = false
-			h.mu.Unlock()
-		}
+		g.restoreSharedBufsUnlinked(marked)
 		return putErr
 	}
+	g.detachUnlinkedSharedBufs(marked)
 	oldIno := g.unlinkPathMapping(childPath)
 	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventInodeRemoved, ParentIno: parent, Name: name, Ino: oldIno})
 	g.scheduleGitStateCheckpoint(childPath)
@@ -1088,45 +1024,46 @@ func (g *GitFS) Rename(ctx context.Context, oldParent uint64, oldName string, ne
 		return dstErr
 	}
 
-	// Flush any live uncommitted handles for oldPath before moving the overlay entry.
-	var srcHandles []*gitFile
-	g.openHandles.Range(func(key, _ any) bool {
-		if h, ok := key.(*gitFile); ok {
-			h.mu.Lock()
-			match := !h.unlinked && h.w != nil && h.w.id == wOld.id && h.rel == relOld
-			h.mu.Unlock()
-			if match {
-				srcHandles = append(srcHandles, h)
-			}
+	// Flush any live uncommitted buffers for oldPath before moving the overlay
+	// entry. Hold commitMu across commit -> renameOverlay -> retarget so no
+	// concurrent Flush/Release can upload back to relOld after renameOverlay
+	// whiteouts it.
+	srcBufs := g.sharedBufsForPath(wOld.id, relOld)
+	sort.Slice(srcBufs, func(i, j int) bool { return srcBufs[i].ino < srcBufs[j].ino })
+	for _, sb := range srcBufs {
+		sb.commitMu.Lock()
+	}
+	unlockSrc := func() {
+		for i := len(srcBufs) - 1; i >= 0; i-- {
+			srcBufs[i].commitMu.Unlock()
 		}
-		return true
-	})
-	for _, h := range srcHandles {
-		if err := h.commit(ctx); err != nil {
+	}
+	for _, sb := range srcBufs {
+		if err := sb.commitLocked(ctx, 0); err != nil {
+			unlockSrc()
 			return err
 		}
 	}
 
+	// Mark any live buffers on the replaced destination unlinked before writing
+	// the moved entry so an in-flight destination commit cannot clobber it.
+	dstBufs := g.markSharedBufsUnlinkedForPath(wNew.id, relNew)
+
 	if err := g.renameOverlay(ctx, wOld, relOld, relNew, srcAttr); err != nil {
+		g.restoreSharedBufsUnlinked(dstBufs)
+		unlockSrc()
 		return err
 	}
 
-	// Mark any open handles on the replaced destination unlinked.
-	g.openHandles.Range(func(key, _ any) bool {
-		if h, ok := key.(*gitFile); ok {
-			h.mu.Lock()
-			match := !h.unlinked && h.w != nil && h.w.id == wNew.id && h.rel == relNew
-			h.mu.Unlock()
-			if match {
-				h.markUnlinked()
-			}
-		}
-		return true
-	})
+	g.detachUnlinkedSharedBufs(dstBufs)
 
-	// Retarget open source handles and update inode path table.
-	for _, h := range srcHandles {
-		h.retarget(newPath, relNew)
+	// Retarget live source buffers and update inode path table.
+	for _, sb := range srcBufs {
+		sb.retarget(newPath, relNew)
+	}
+	unlockSrc()
+	for _, sb := range srcBufs {
+		g.maybeEvictSharedBuf(sb)
 	}
 	movedIno, replacedIno := g.renamePathMapping(oldPath, newPath, wNew.id, relNew, srcAttr.Kind == inofs.KindDir)
 	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: oldParent, Name: oldName, Ino: movedIno})
@@ -1149,8 +1086,8 @@ func (g *GitFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (
 	if len(dst) == 0 {
 		return 0, nil
 	}
-	if h := g.liveHandleForIno(ino); h != nil {
-		return h.ReadAt(ctx, off, dst)
+	if sb := g.sharedBufForIno(ino); sb != nil {
+		return sb.readAt(ctx, off, dst)
 	}
 	node, ok := g.nodeForIno(ino)
 	if !ok {
@@ -1229,8 +1166,8 @@ func (g *GitFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte)
 	if off < 0 {
 		return 0, inofs.ErrInvalid
 	}
-	if h := g.liveHandleForIno(ino); h != nil && h.writable {
-		return h.WriteAt(ctx, off, data)
+	if sb := g.sharedBufForIno(ino); sb != nil {
+		return sb.inodeWriteAt(ctx, off, data)
 	}
 	node, ok := g.nodeForIno(ino)
 	if !ok {
@@ -1285,6 +1222,7 @@ func (g *GitFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte)
 		return len(data), nil
 	}
 	w.uploadMu.Lock()
+	g.bumpPendingGen(w.id, node.rel)
 	err := g.putOverlay(ctx, w, node.rel, entry)
 	w.uploadMu.Unlock()
 	if err != nil {
@@ -1299,8 +1237,11 @@ func (g *GitFS) Flush(ctx context.Context, ino uint64) error {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.Flush(ctx, ino)
 	}
-	if h := g.liveHandleForIno(ino); h != nil {
-		return h.Flush(ctx)
+	if sb := g.sharedBufForIno(ino); sb != nil {
+		if g.syncPolicy == "writeback" {
+			return sb.enqueueWriteback(ctx)
+		}
+		return sb.commit(ctx)
 	}
 	if node, ok := g.nodeForIno(ino); ok {
 		if g.syncPolicy != "writeback" {
@@ -1318,8 +1259,11 @@ func (g *GitFS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.Fsync(ctx, ino, dataSync)
 	}
-	if h := g.liveHandleForIno(ino); h != nil {
-		return h.Fsync(ctx, dataSync)
+	if sb := g.sharedBufForIno(ino); sb != nil {
+		if err := sb.commit(ctx); err != nil {
+			return err
+		}
+		return g.drainPendingCommitFor(ctx, sb.w.id, sb.currentRel())
 	}
 	if node, ok := g.nodeForIno(ino); ok {
 		return g.drainPendingCommitFor(ctx, node.wsID, node.rel)
@@ -1379,9 +1323,11 @@ func (g *GitFS) renameOverlay(ctx context.Context, w *workspace, relOld, relNew 
 		if e, hit := w.lookup(relOld); hit && e.Op == "upsert" {
 			w.uploadMu.Lock()
 			defer w.uploadMu.Unlock()
+			g.bumpPendingGen(w.id, relNew)
 			if err := g.putOverlay(ctx, w, relNew, e); err != nil {
 				return err
 			}
+			g.bumpPendingGen(w.id, relOld)
 			return g.putOverlay(ctx, w, relOld, overlayEntry{Op: "whiteout", Kind: "dir"})
 		}
 		return inofs.ErrCrossDev
@@ -1393,9 +1339,11 @@ func (g *GitFS) renameOverlay(ctx context.Context, w *workspace, relOld, relNew 
 		}
 		w.uploadMu.Lock()
 		defer w.uploadMu.Unlock()
+		g.bumpPendingGen(w.id, relNew)
 		if err := g.putOverlay(ctx, w, relNew, e); err != nil {
 			return err
 		}
+		g.bumpPendingGen(w.id, relOld)
 		return g.putOverlay(ctx, w, relOld, overlayEntry{Op: "whiteout", Kind: e.Kind})
 	}
 
@@ -1421,6 +1369,7 @@ func (g *GitFS) renameOverlay(ctx context.Context, w *workspace, relOld, relNew 
 			}
 			w.uploadMu.Lock()
 			defer w.uploadMu.Unlock()
+			g.bumpPendingGen(w.id, relNew)
 			if err := g.putOverlay(ctx, w, relNew, overlayEntry{
 				Op:           "upsert",
 				Kind:         n.Kind,
@@ -1430,6 +1379,7 @@ func (g *GitFS) renameOverlay(ctx context.Context, w *workspace, relOld, relNew 
 			}); err != nil {
 				return err
 			}
+			g.bumpPendingGen(w.id, relOld)
 			return g.putOverlay(ctx, w, relOld, overlayEntry{Op: "whiteout", Kind: n.Kind})
 		}
 	}
@@ -1445,9 +1395,11 @@ func (g *GitFS) renameOverlay(ctx context.Context, w *workspace, relOld, relNew 
 	}
 	w.uploadMu.Lock()
 	defer w.uploadMu.Unlock()
+	g.bumpPendingGen(w.id, relNew)
 	if err := g.putOverlay(ctx, w, relNew, mat); err != nil {
 		return err
 	}
+	g.bumpPendingGen(w.id, relOld)
 	return g.putOverlay(ctx, w, relOld, overlayEntry{Op: "whiteout", Kind: mat.Kind})
 }
 

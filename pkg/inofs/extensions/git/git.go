@@ -298,14 +298,18 @@ type GitFS struct {
 	stopAttempt  *gitStopAttempt
 	bgRestoreSem chan struct{}
 
-	// liveByIno indexes the newest open gitFile per inode (for GetAttr/ReadAt/SetAttr).
-	liveByIno sync.Map
-	// openHandles tracks every open gitFile descriptor (ViewSwitchRefusal, unlink, rename, drain).
+	// bufMu protects inodeBufs (ref-counted shared per-inode mutable buffers).
+	// Strict lock hierarchy across git:
+	//   sb.commitMu -> w.uploadMu -> g.bufMu -> sb.mu -> (w.mu, g.pendingMu, g.nodeMu)
+	bufMu     sync.Mutex
+	inodeBufs map[uint64]*sharedGitBuf
+	// openHandles tracks every open gitFile descriptor (ViewSwitchRefusal).
 	openHandles sync.Map
 
-	pendingMu      sync.Mutex
-	pendingCommits map[string]*pendingOverlayCommit
-	pendingWG      sync.WaitGroup
+	pendingMu        sync.Mutex
+	pendingCommits   map[string]*pendingOverlayCommit
+	latestPendingGen map[string]uint64
+	pendingWG        sync.WaitGroup
 
 	blobReads    singleFlight
 	blobCacheMu  sync.Mutex
@@ -342,6 +346,7 @@ func New(inner inofs.Filesystem, cfg Config) (*GitFS, error) {
 		dirPaths:     map[uint64]string{inofs.RootIno: "/"},
 		nodesByIno:   make(map[uint64]*gitNode),
 		inoByPath:    make(map[string]uint64),
+		inodeBufs:    make(map[uint64]*sharedGitBuf),
 		bgRestoreSem: make(chan struct{}, 2),
 		blobCache:    make(map[string][]byte),
 	}

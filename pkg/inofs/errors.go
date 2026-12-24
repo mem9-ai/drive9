@@ -28,8 +28,9 @@ var (
 	ErrAgain            = errors.New("inofs: resource temporarily unavailable")
 	ErrRange            = errors.New("inofs: result too large")
 	ErrTooBig           = errors.New("inofs: file too large")
-	ErrConflictRevision = errors.New("inofs: revision conflict")
-	ErrLayoutConflict   = errors.New("inofs: content layout conflict")
+	ErrConflictRevision    = errors.New("inofs: revision conflict")
+	ErrIdempotencyConflict = errors.New("inofs: idempotency conflict")
+	ErrLayoutConflict      = errors.New("inofs: content layout conflict")
 	ErrNoAttr           = errors.New("inofs: attribute not found")
 	ErrDeadlock         = errors.New("inofs: resource deadlock avoided")
 	ErrCrossDev         = errors.New("inofs: cross-device link")
@@ -89,6 +90,8 @@ func ToErrno(err error) syscall.Errno {
 		return syscall.EFBIG
 	case errors.Is(err, ErrConflictRevision):
 		return syscall.EAGAIN
+	case errors.Is(err, ErrIdempotencyConflict):
+		return syscall.EINVAL
 	case errors.Is(err, ErrLayoutConflict):
 		return syscall.EAGAIN
 	case errors.Is(err, ErrNoAttr):

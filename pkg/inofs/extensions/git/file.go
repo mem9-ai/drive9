@@ -16,156 +16,411 @@ import (
 	"github.com/mem9-ai/drive9/pkg/inofs"
 )
 
-/* Open Workspace File Handle */
+/* Shared Coherent Per-Inode Mutable Buffer */
 
-type gitFile struct {
-	g        *GitFS
-	w        *workspace
-	ino      uint64
+// sharedGitBuf holds the single coherent mutable byte buffer and metadata state
+// shared by all open descriptors and inode-level operations targeting a given
+// workspace inode.
+//
+// Strict lock order:
+//
+//	sb.commitMu -> w.uploadMu -> g.bufMu -> sb.mu -> (w.mu, g.pendingMu, g.nodeMu)
+//
+// Never acquire g.bufMu while holding sb.mu, and never hold sb.mu across remote
+// overlay uploads.
+type sharedGitBuf struct {
+	g   *GitFS
+	w   *workspace
+	ino uint64
+
+	// commitMu serializes remote whole-file overlay commits for this inode
+	// without holding mu across network I/O.
+	commitMu sync.Mutex
+
+	mu sync.Mutex
+
 	innerIno uint64
-	flags    uint32
-	writable bool
+	path     string
+	rel      string
+	mode     uint32
+	mtime    time.Time
 
-	// Clean-tree base snapshot captured at open so renames or tree refreshes
-	// cannot lose the original blob identity before first materialization.
+	// Clean-tree base snapshot captured at first open so renames or tree
+	// refreshes cannot lose the original blob identity before materialization.
 	treeSHA  string
 	treeHead string
 	treeRel  string
 
-	mu       sync.Mutex
-	path     string
-	rel      string
-	mode     uint32
-	buf      *writebuffer.WriteBuffer
-	dirty    bool
-	unlinked bool
-	fresh    bool
-	mtime    time.Time
-	wgen     uint64
+	wb           *writebuffer.WriteBuffer
+	refs         int
+	writableRefs int
+	dirty        bool
+	dirtyGen     uint64
+	committedGen uint64
+	fresh        bool
+	unlinked     bool
+}
+
+/* Open Workspace File Handle */
+
+type gitFile struct {
+	g        *GitFS
+	sb       *sharedGitBuf
+	ino      uint64
+	flags    uint32
+	writable bool
 
 	released atomic.Bool
 }
 
 var _ inofs.File = (*gitFile)(nil)
 
+func (g *GitFS) isGlobalSyncPolicy() bool {
+	return g.syncPolicy == "write-sync" || g.syncPolicy == "strict"
+}
+
 func (g *GitFS) trackHandle(h *gitFile) {
-	g.liveByIno.Store(h.ino, h)
 	g.openHandles.Store(h, h.ino)
 }
 
 func (g *GitFS) untrackHandle(h *gitFile) {
 	g.openHandles.Delete(h)
-	g.liveByIno.CompareAndDelete(h.ino, h)
 }
 
-func (g *GitFS) liveHandleForIno(ino uint64) *gitFile {
-	if v, ok := g.liveByIno.Load(ino); ok {
-		h := v.(*gitFile)
-		h.mu.Lock()
-		unlinked := h.unlinked
-		h.mu.Unlock()
-		if !unlinked {
-			return h
+/* Shared Inode Buffer Table Operations */
+
+func (g *GitFS) sharedBufForIno(ino uint64) *sharedGitBuf {
+	g.bufMu.Lock()
+	sb := g.inodeBufs[ino]
+	if sb != nil {
+		sb.mu.Lock()
+		unlinked := sb.unlinked
+		sb.mu.Unlock()
+		if unlinked {
+			sb = nil
+		}
+	}
+	g.bufMu.Unlock()
+	return sb
+}
+
+func (g *GitFS) sharedBufForPath(wsID, rel string) *sharedGitBuf {
+	g.bufMu.Lock()
+	defer g.bufMu.Unlock()
+	for _, sb := range g.inodeBufs {
+		sb.mu.Lock()
+		match := !sb.unlinked && sb.w != nil && sb.w.id == wsID && sb.rel == rel
+		sb.mu.Unlock()
+		if match {
+			return sb
 		}
 	}
 	return nil
 }
 
-func (g *GitFS) liveHandleForPath(wsID, rel string) *gitFile {
-	var found *gitFile
-	g.openHandles.Range(func(key, _ any) bool {
-		h, ok := key.(*gitFile)
-		if !ok {
-			return true
-		}
-		h.mu.Lock()
-		match := !h.unlinked && h.w != nil && h.w.id == wsID && h.rel == rel
-		h.mu.Unlock()
+func (g *GitFS) sharedBufsForPath(wsID, rel string) []*sharedGitBuf {
+	g.bufMu.Lock()
+	defer g.bufMu.Unlock()
+	var out []*sharedGitBuf
+	for _, sb := range g.inodeBufs {
+		sb.mu.Lock()
+		match := !sb.unlinked && sb.w != nil && sb.w.id == wsID && sb.rel == rel
+		sb.mu.Unlock()
 		if match {
-			found = h
-			return false
+			out = append(out, sb)
 		}
-		return true
-	})
-	return found
+	}
+	return out
 }
 
-func (g *GitFS) claimWorkspaceOpen(w *workspace, ino, innerIno uint64, viewPath, rel string, flags, mode uint32) (*gitFile, error) {
-	e, hit := w.lookup(rel)
+func (g *GitFS) sharedBufsForWorkspace(wsID string) []*sharedGitBuf {
+	g.bufMu.Lock()
+	defer g.bufMu.Unlock()
+	var out []*sharedGitBuf
+	for _, sb := range g.inodeBufs {
+		sb.mu.Lock()
+		match := !sb.unlinked && sb.w != nil && sb.w.id == wsID
+		sb.mu.Unlock()
+		if match {
+			out = append(out, sb)
+		}
+	}
+	return out
+}
+
+func (g *GitFS) markSharedBufsUnlinkedForPath(wsID, rel string) []*sharedGitBuf {
+	g.bufMu.Lock()
+	defer g.bufMu.Unlock()
+	var marked []*sharedGitBuf
+	for _, sb := range g.inodeBufs {
+		sb.mu.Lock()
+		if !sb.unlinked && sb.w != nil && sb.w.id == wsID && sb.rel == rel {
+			sb.unlinked = true
+			marked = append(marked, sb)
+		}
+		sb.mu.Unlock()
+	}
+	return marked
+}
+
+func (g *GitFS) restoreSharedBufsUnlinked(bufs []*sharedGitBuf) {
+	for _, sb := range bufs {
+		sb.mu.Lock()
+		sb.unlinked = false
+		sb.mu.Unlock()
+	}
+}
+
+func (g *GitFS) detachUnlinkedSharedBufs(bufs []*sharedGitBuf) {
+	if len(bufs) == 0 {
+		return
+	}
+	g.bufMu.Lock()
+	defer g.bufMu.Unlock()
+	for _, sb := range bufs {
+		sb.mu.Lock()
+		if cur, ok := g.inodeBufs[sb.ino]; ok && cur == sb {
+			delete(g.inodeBufs, sb.ino)
+		}
+		if sb.refs == 0 {
+			writebuffer.Discard(&sb.wb)
+		}
+		sb.mu.Unlock()
+	}
+}
+
+func (g *GitFS) maybeEvictSharedBuf(sb *sharedGitBuf) {
+	if sb == nil {
+		return
+	}
+	g.bufMu.Lock()
+	sb.mu.Lock()
+	if sb.refs == 0 && (!sb.dirty || sb.unlinked) {
+		if cur, ok := g.inodeBufs[sb.ino]; ok && cur == sb {
+			delete(g.inodeBufs, sb.ino)
+		}
+		writebuffer.Discard(&sb.wb)
+	}
+	sb.mu.Unlock()
+	g.bufMu.Unlock()
+}
+
+func (g *GitFS) releaseSharedBufRef(sb *sharedGitBuf, writable bool) {
+	if sb == nil {
+		return
+	}
+	g.bufMu.Lock()
+	sb.mu.Lock()
+	if writable && sb.writableRefs > 0 {
+		sb.writableRefs--
+	}
+	if sb.refs > 0 {
+		sb.refs--
+	}
+	if sb.refs == 0 && (!sb.dirty || sb.unlinked) {
+		if cur, ok := g.inodeBufs[sb.ino]; ok && cur == sb {
+			delete(g.inodeBufs, sb.ino)
+		}
+		writebuffer.Discard(&sb.wb)
+	}
+	sb.mu.Unlock()
+	g.bufMu.Unlock()
+}
+
+func (g *GitFS) abortNewSharedBuf(sb *sharedGitBuf, writable bool) {
+	if sb == nil {
+		return
+	}
+	g.bufMu.Lock()
+	sb.mu.Lock()
+	if writable && sb.writableRefs > 0 {
+		sb.writableRefs--
+	}
+	if sb.refs > 0 {
+		sb.refs--
+	}
+	if sb.refs == 0 {
+		if cur, ok := g.inodeBufs[sb.ino]; ok && cur == sb {
+			delete(g.inodeBufs, sb.ino)
+		}
+		writebuffer.Discard(&sb.wb)
+	}
+	sb.mu.Unlock()
+	g.bufMu.Unlock()
+}
+
+func (g *GitFS) acquireSharedBuf(
+	w *workspace,
+	ino, innerIno uint64,
+	viewPath, rel string,
+	flags, mode uint32,
+	newlyCreated bool,
+) (sb *sharedGitBuf, createdNew bool, err error) {
+	writable := inofs.IsWriteFlags(flags)
 	isCreate := flags&uint32(os.O_CREATE) != 0
-	if hit && e.Op == "whiteout" && !isCreate {
-		return nil, inofs.ErrNotFound
+	wantTrunc := writable && flags&uint32(os.O_TRUNC) != 0
+
+	g.bufMu.Lock()
+	defer g.bufMu.Unlock()
+
+	if g.inodeBufs == nil {
+		g.inodeBufs = make(map[uint64]*sharedGitBuf)
+	}
+	if existing, ok := g.inodeBufs[ino]; ok {
+		existing.mu.Lock()
+		if !existing.unlinked {
+			existing.refs++
+			if writable {
+				existing.writableRefs++
+			}
+			if existing.innerIno == 0 && innerIno != 0 {
+				existing.innerIno = innerIno
+			}
+			existing.mu.Unlock()
+			return existing, false, nil
+		}
+		existing.mu.Unlock()
+	}
+
+	e, hit := w.lookup(rel)
+	if hit && e.Op == "whiteout" && !isCreate && !newlyCreated {
+		return nil, false, inofs.ErrNotFound
 	}
 	if hit && e.Op != "whiteout" && e.Kind == "dir" {
-		return nil, inofs.ErrIsDir
+		return nil, false, inofs.ErrIsDir
 	}
-	fresh := (hit && e.Op == "whiteout") || (flags&uint32(os.O_TRUNC) != 0 && inofs.IsWriteFlags(flags))
+	fresh := newlyCreated || (hit && e.Op == "whiteout") || wantTrunc
 	if hit && e.Op == "whiteout" {
 		hit = false
 	}
 
-	h := &gitFile{
+	sb = &sharedGitBuf{
 		g:        g,
 		w:        w,
 		ino:      ino,
 		innerIno: innerIno,
 		path:     viewPath,
 		rel:      rel,
-		flags:    flags,
-		writable: inofs.IsWriteFlags(flags),
 		fresh:    fresh,
 		mtime:    time.Now(),
+		refs:     1,
+	}
+	if writable {
+		sb.writableRefs = 1
 	}
 	if hit {
-		h.mode = parseMode(e.Mode)
+		sb.mode = parseMode(e.Mode)
 		if !e.mtime.IsZero() {
-			h.mtime = e.mtime
+			sb.mtime = e.mtime
 		}
 	}
-	if h.mode == 0 {
-		h.mode = mode & 0o777
+	if sb.mode == 0 {
+		sb.mode = mode & 0o777
 	}
 	if n, head, ok := w.treeLookup(rel); ok {
 		if n.Kind == "dir" && !hit && !fresh {
-			return nil, inofs.ErrIsDir
+			return nil, false, inofs.ErrIsDir
 		}
-		if h.mode == 0 {
-			h.mode = parseMode(n.Mode)
+		if sb.mode == 0 {
+			sb.mode = parseMode(n.Mode)
 		}
 		if !hit && !fresh && n.Kind == "file" {
-			h.treeSHA, h.treeHead, h.treeRel = n.ObjectSHA, head, rel
+			sb.treeSHA, sb.treeHead, sb.treeRel = n.ObjectSHA, head, rel
 		}
 	}
-	if h.mode == 0 {
-		h.mode = 0o644
+	if sb.mode == 0 {
+		sb.mode = 0o644
 	}
+	if newlyCreated || wantTrunc {
+		sb.dirty = true
+		sb.dirtyGen = 1
+	}
+
+	g.inodeBufs[ino] = sb
+	return sb, true, nil
+}
+
+func (g *GitFS) openWorkspaceHandle(
+	ctx context.Context,
+	w *workspace,
+	ino, innerIno uint64,
+	viewPath, rel string,
+	flags, mode uint32,
+	newlyCreated bool,
+) (*gitFile, error) {
+	writable := inofs.IsWriteFlags(flags)
+	wantTrunc := writable && flags&uint32(os.O_TRUNC) != 0
+
+	sb, createdNew, err := g.acquireSharedBuf(w, ino, innerIno, viewPath, rel, flags, mode, newlyCreated)
+	if err != nil {
+		return nil, err
+	}
+
+	if !createdNew && wantTrunc {
+		if terr := sb.truncateToZero(); terr != nil {
+			g.releaseSharedBufRef(sb, writable)
+			return nil, terr
+		}
+	}
+
+	h := &gitFile{
+		g:        g,
+		sb:       sb,
+		ino:      ino,
+		flags:    flags,
+		writable: writable,
+	}
+
+	if (newlyCreated || wantTrunc) && h.isSyncIntent() {
+		if cerr := sb.commit(ctx); cerr != nil {
+			if createdNew {
+				g.abortNewSharedBuf(sb, writable)
+			} else {
+				g.releaseSharedBufRef(sb, writable)
+			}
+			return nil, cerr
+		}
+		if g.syncPolicy == "writeback" {
+			if derr := g.drainPendingCommitFor(ctx, sb.w.id, sb.currentRel()); derr != nil {
+				if createdNew {
+					g.abortNewSharedBuf(sb, writable)
+				} else {
+					g.releaseSharedBufRef(sb, writable)
+				}
+				return nil, derr
+			}
+		}
+	}
+
+	g.trackHandle(h)
 	return h, nil
 }
 
-func (h *gitFile) Ino() uint64 { return h.ino }
+/* sharedGitBuf Operations */
 
-func (h *gitFile) attr(ctx context.Context) inofs.Attr {
-	h.mu.Lock()
-	rel := h.rel
-	mode := h.mode
-	mtime := h.mtime
-	hasBuf := h.buf != nil
+func (sb *sharedGitBuf) attr(ctx context.Context) inofs.Attr {
+	sb.mu.Lock()
+	rel := sb.rel
+	mode := sb.mode
+	mtime := sb.mtime
+	hasBuf := sb.wb != nil
 	var bufSize int64
 	if hasBuf {
-		bufSize = h.buf.Size()
+		bufSize = sb.wb.Size()
 	}
-	fresh := h.fresh
-	treeSHA, treeHead, treeRel := h.treeSHA, h.treeHead, h.treeRel
-	h.mu.Unlock()
+	fresh := sb.fresh
+	treeSHA, treeHead, treeRel := sb.treeSHA, sb.treeHead, sb.treeRel
+	innerIno := sb.innerIno
+	sb.mu.Unlock()
 
 	size := int64(0)
 	if mtime.IsZero() {
-		mtime = h.w.cleanTreeMtime()
+		mtime = sb.w.cleanTreeMtime()
 	}
 	if hasBuf {
 		size = bufSize
 	} else if !fresh {
-		if e, hit := h.w.lookup(rel); hit && e.Op == "upsert" {
+		if e, hit := sb.w.lookup(rel); hit && e.Op == "upsert" {
 			if e.remote {
 				size = e.size
 			} else {
@@ -175,17 +430,17 @@ func (h *gitFile) attr(ctx context.Context) inofs.Attr {
 				mtime = e.mtime
 			}
 		} else if treeSHA != "" {
-			if n, _, ok := h.w.treeLookup(rel); ok && n.ObjectSHA == treeSHA && n.SizeBytes >= 0 {
+			if n, _, ok := sb.w.treeLookup(rel); ok && n.ObjectSHA == treeSHA && n.SizeBytes >= 0 {
 				size = n.SizeBytes
 			} else {
-				resolved := h.g.resolveTreeNodeSize(ctx, h.w, treeHead, treeRel, treeSHA)
-				h.w.noteTreeSize(rel, treeSHA, resolved)
+				resolved := sb.g.resolveTreeNodeSize(ctx, sb.w, treeHead, treeRel, treeSHA)
+				sb.w.noteTreeSize(rel, treeSHA, resolved)
 				if resolved >= 0 {
 					size = resolved
 				}
 			}
-		} else if h.innerIno != 0 && !IsGitIno(h.innerIno) {
-			if a, err := h.g.BaseFS.GetAttr(ctx, h.innerIno); err == nil {
+		} else if innerIno != 0 && !IsGitIno(innerIno) {
+			if a, err := sb.g.BaseFS.GetAttr(ctx, innerIno); err == nil {
 				size = a.Size
 				if !a.Mtime.IsZero() {
 					mtime = a.Mtime
@@ -197,14 +452,14 @@ func (h *gitFile) attr(ctx context.Context) inofs.Attr {
 		size = 0
 	}
 	return inofs.Attr{
-		Ino:      h.ino,
+		Ino:      sb.ino,
 		Kind:     inofs.KindRegular,
 		Size:     size,
 		Blocks:   inofs.CalcBlocks(size),
 		Mode:     mode,
 		Nlink:    1,
-		UID:      *h.g.cfg.DefaultUID,
-		GID:      *h.g.cfg.DefaultGID,
+		UID:      *sb.g.cfg.DefaultUID,
+		GID:      *sb.g.cfg.DefaultGID,
 		Atime:    mtime,
 		Mtime:    mtime,
 		Ctime:    mtime,
@@ -212,49 +467,50 @@ func (h *gitFile) attr(ctx context.Context) inofs.Attr {
 	}
 }
 
-func (h *gitFile) loadTreeBlob(ctx context.Context, head, rel, sha string) ([]byte, error) {
-	data, err := h.g.materializeTreeEntry(ctx, h.w, head, rel, sha)
-	if err != nil && !gitReadInterrupted(err) && h.g.localRoot != "" {
-		if restoreErr := h.g.ensureWorkspaceState(ctx, h.w); restoreErr == nil {
-			return h.g.materializeTreeEntry(ctx, h.w, head, rel, sha)
+func (sb *sharedGitBuf) loadTreeBlob(ctx context.Context, head, rel, sha string) ([]byte, error) {
+	data, err := sb.g.materializeTreeEntry(ctx, sb.w, head, rel, sha)
+	if err != nil && !gitReadInterrupted(err) && sb.g.localRoot != "" {
+		if restoreErr := sb.g.ensureWorkspaceState(ctx, sb.w); restoreErr == nil {
+			return sb.g.materializeTreeEntry(ctx, sb.w, head, rel, sha)
 		}
 	}
 	return data, err
 }
 
-func (h *gitFile) ReadAt(ctx context.Context, off int64, dst []byte) (int, error) {
+func (sb *sharedGitBuf) readAt(ctx context.Context, off int64, dst []byte) (int, error) {
 	if off < 0 {
 		return 0, inofs.ErrInvalid
 	}
 	if len(dst) == 0 {
 		return 0, nil
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
 
-	if h.buf != nil {
-		if off >= h.buf.Size() {
+	if sb.wb != nil {
+		if off >= sb.wb.Size() {
 			return 0, nil
 		}
-		if err := h.buf.EnsurePartsForWrite(off, int64(len(dst))); err != nil {
+		readLen := int64(len(dst))
+		if rem := sb.wb.Size() - off; rem < readLen {
+			readLen = rem
+		}
+		if readLen <= 0 {
+			return 0, nil
+		}
+		if err := sb.wb.EnsurePartsForWrite(off, readLen); err != nil {
 			return 0, err
 		}
-		clear(dst)
-		n := h.buf.ReadAt(off, dst)
-		if rem := h.buf.Size() - off; rem < int64(n) {
-			if rem < 0 {
-				rem = 0
-			}
-			n = int(rem)
-		}
-		return n, nil
+		target := dst[:readLen]
+		clear(target)
+		return sb.wb.ReadAt(off, target), nil
 	}
 
-	if h.fresh {
+	if sb.fresh {
 		return 0, nil
 	}
 
-	if e, hit := h.w.lookup(h.rel); hit {
+	if e, hit := sb.w.lookup(sb.rel); hit {
 		if e.Op == "whiteout" {
 			return 0, inofs.ErrNotFound
 		}
@@ -266,10 +522,10 @@ func (h *gitFile) ReadAt(ctx context.Context, off int64, dst []byte) (int, error
 		}
 	}
 
-	if h.treeSHA != "" {
-		data, err := h.loadTreeBlob(ctx, h.treeHead, h.treeRel, h.treeSHA)
+	if sb.treeSHA != "" {
+		data, err := sb.loadTreeBlob(ctx, sb.treeHead, sb.treeRel, sb.treeSHA)
 		if err == nil {
-			h.w.noteTreeSize(h.rel, h.treeSHA, int64(len(data)))
+			sb.w.noteTreeSize(sb.rel, sb.treeSHA, int64(len(data)))
 			if off >= int64(len(data)) {
 				return 0, nil
 			}
@@ -280,213 +536,307 @@ func (h *gitFile) ReadAt(ctx context.Context, off int64, dst []byte) (int, error
 		}
 	}
 
-	if h.innerIno != 0 && !IsGitIno(h.innerIno) {
-		return h.g.BaseFS.ReadAt(ctx, h.innerIno, off, dst)
+	if sb.innerIno != 0 && !IsGitIno(sb.innerIno) {
+		return sb.g.BaseFS.ReadAt(ctx, sb.innerIno, off, dst)
 	}
-	return h.g.readRemoteStream(ctx, h.path, off, dst)
+	return sb.g.readRemoteStream(ctx, sb.path, off, dst)
 }
 
-func (h *gitFile) WriteAt(ctx context.Context, off int64, data []byte) (int, error) {
-	if !h.writable {
-		return 0, inofs.ErrAccess
-	}
+func (sb *sharedGitBuf) writeAt(ctx context.Context, off int64, data []byte, flags uint32, syncCommit, writebackNow bool) (int, error) {
 	if off < 0 {
 		return 0, inofs.ErrInvalid
 	}
-	h.mu.Lock()
-	if err := h.ensureBufferLocked(ctx); err != nil {
-		h.mu.Unlock()
+	sb.mu.Lock()
+	if err := sb.ensureBufferLocked(ctx); err != nil {
+		sb.mu.Unlock()
 		return 0, err
 	}
-	if h.flags&uint32(os.O_APPEND) != 0 && off == 0 {
-		off = h.buf.Size()
+	if flags&uint32(os.O_APPEND) != 0 && off == 0 {
+		off = sb.wb.Size()
 	}
-	if _, err := h.buf.Write(off, data); err != nil {
-		h.mu.Unlock()
+	if _, err := sb.wb.Write(off, data); err != nil {
+		sb.mu.Unlock()
 		return 0, err
 	}
-	h.dirty = true
-	h.mtime = time.Now()
-	h.wgen++
-	syncIntent := h.isSyncIntent()
-	h.mu.Unlock()
+	sb.dirty = true
+	sb.dirtyGen++
+	sb.mtime = time.Now()
+	gen := sb.dirtyGen
+	sb.mu.Unlock()
 
-	if syncIntent {
-		if err := h.commit(ctx); err != nil {
+	if syncCommit {
+		if err := sb.commitUpTo(ctx, gen); err != nil {
+			return 0, err
+		}
+		if sb.g.syncPolicy == "writeback" {
+			if err := sb.g.drainPendingCommitFor(ctx, sb.w.id, sb.currentRel()); err != nil {
+				return 0, err
+			}
+		}
+	} else if writebackNow {
+		if err := sb.enqueueWriteback(ctx); err != nil {
 			return 0, err
 		}
 	}
 	return len(data), nil
 }
 
-func (h *gitFile) isSyncIntent() bool {
-	return h.flags&uint32(os.O_SYNC) != 0 ||
-		isDSyncFlag(h.flags) ||
-		h.g.syncPolicy == "write-sync" ||
-		h.g.syncPolicy == "strict"
+func (sb *sharedGitBuf) inodeWriteAt(ctx context.Context, off int64, data []byte) (int, error) {
+	sb.mu.Lock()
+	noWriter := sb.writableRefs == 0
+	sb.mu.Unlock()
+
+	syncCommit := sb.g.isGlobalSyncPolicy()
+	writebackNow := false
+	if !syncCommit && noWriter {
+		if sb.g.syncPolicy == "writeback" {
+			writebackNow = true
+		} else {
+			syncCommit = true
+		}
+	}
+	return sb.writeAt(ctx, off, data, 0, syncCommit, writebackNow)
 }
 
-func (h *gitFile) Flush(ctx context.Context) error {
-	if h.g.syncPolicy == "writeback" && !h.isSyncIntent() {
-		return h.enqueueWriteback(ctx)
+func (sb *sharedGitBuf) truncateToZero() error {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	if sb.wb != nil {
+		if err := sb.wb.Truncate(0); err != nil {
+			return err
+		}
+	} else {
+		sb.fresh = true
 	}
-	return h.commit(ctx)
+	sb.dirty = true
+	sb.dirtyGen++
+	sb.mtime = time.Now()
+	return nil
 }
 
-func (h *gitFile) Fsync(ctx context.Context, _ bool) error {
-	if err := h.commit(ctx); err != nil {
-		return err
+func (sb *sharedGitBuf) applySetAttr(ctx context.Context, req inofs.SetAttrRequest) (inofs.Attr, error) {
+	if req.Size != nil && *req.Size < 0 {
+		return inofs.Attr{}, inofs.ErrInvalid
 	}
-	return h.g.drainPendingCommitFor(ctx, h.w.id, h.currentRel())
+	sb.mu.Lock()
+	mutated := false
+	if req.Size != nil {
+		size := *req.Size
+		if size == 0 && sb.wb == nil {
+			sb.fresh = true
+		} else {
+			if err := sb.ensureBufferLocked(ctx); err != nil {
+				sb.mu.Unlock()
+				return inofs.Attr{}, err
+			}
+			if err := sb.wb.Truncate(size); err != nil {
+				sb.mu.Unlock()
+				return inofs.Attr{}, err
+			}
+		}
+		mutated = true
+	}
+	if req.Mode != nil {
+		sb.mode = *req.Mode & 0o777
+		mutated = true
+	}
+	if req.Mtime != nil {
+		sb.mtime = *req.Mtime
+	} else if mutated {
+		sb.mtime = time.Now()
+	}
+
+	var gen uint64
+	var syncNow, writebackNow bool
+	if mutated {
+		sb.dirty = true
+		sb.dirtyGen++
+		gen = sb.dirtyGen
+		if sb.g.isGlobalSyncPolicy() {
+			syncNow = true
+		} else if sb.writableRefs == 0 {
+			if sb.g.syncPolicy == "writeback" {
+				writebackNow = true
+			} else {
+				syncNow = true
+			}
+		}
+	}
+	sb.mu.Unlock()
+
+	if syncNow {
+		if err := sb.commitUpTo(ctx, gen); err != nil {
+			return inofs.Attr{}, err
+		}
+		if sb.g.syncPolicy == "writeback" {
+			if err := sb.g.drainPendingCommitFor(ctx, sb.w.id, sb.currentRel()); err != nil {
+				return inofs.Attr{}, err
+			}
+		}
+	} else if writebackNow {
+		if err := sb.enqueueWriteback(ctx); err != nil {
+			return inofs.Attr{}, err
+		}
+	}
+	return sb.attr(ctx), nil
 }
 
-func (h *gitFile) Release(ctx context.Context) error {
-	if h.released.Swap(true) {
-		return nil
-	}
-	defer h.releaseBuffer()
-	h.g.untrackHandle(h)
-
-	h.mu.Lock()
-	unlinked := h.unlinked
-	h.mu.Unlock()
-	if unlinked {
-		return nil
-	}
-	if h.g.syncPolicy == "writeback" && !h.isSyncIntent() {
-		return h.enqueueWriteback(ctx)
-	}
-	return h.commit(ctx)
-}
-
-func (h *gitFile) releaseBuffer() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	writebuffer.Discard(&h.buf)
-}
-
-func (h *gitFile) currentRel() string {
-	h.mu.Lock()
-	rel := h.rel
-	h.mu.Unlock()
+func (sb *sharedGitBuf) currentRel() string {
+	sb.mu.Lock()
+	rel := sb.rel
+	sb.mu.Unlock()
 	return rel
 }
 
-func (h *gitFile) truncate(ctx context.Context, size int64) error {
-	if size < 0 {
-		return inofs.ErrInvalid
-	}
-	h.mu.Lock()
-	if err := h.ensureBufferLocked(ctx); err != nil {
-		h.mu.Unlock()
-		return err
-	}
-	if err := h.buf.Truncate(size); err != nil {
-		h.mu.Unlock()
-		return err
-	}
-	h.dirty = true
-	h.mtime = time.Now()
-	h.wgen++
-	syncIntent := h.isSyncIntent()
-	h.mu.Unlock()
-	if syncIntent {
-		return h.commit(ctx)
-	}
-	return nil
+func (sb *sharedGitBuf) isUnlinked() bool {
+	sb.mu.Lock()
+	u := sb.unlinked
+	sb.mu.Unlock()
+	return u
 }
 
-func (h *gitFile) setMode(ctx context.Context, mode uint32) error {
-	h.mu.Lock()
-	h.mode = mode & 0o777
-	h.dirty = true
-	h.mtime = time.Now()
-	h.wgen++
-	syncIntent := h.isSyncIntent()
-	h.mu.Unlock()
-	if syncIntent {
-		return h.commit(ctx)
+func (sb *sharedGitBuf) retarget(newPath, newRel string) {
+	sb.mu.Lock()
+	sb.path = newPath
+	sb.rel = newRel
+	sb.mu.Unlock()
+}
+
+func (sb *sharedGitBuf) commit(ctx context.Context) error {
+	sb.mu.Lock()
+	if sb.unlinked || !sb.dirty {
+		sb.mu.Unlock()
+		return nil
 	}
-	return nil
+	targetGen := sb.dirtyGen
+	sb.mu.Unlock()
+	return sb.commitUpTo(ctx, targetGen)
 }
 
-func (h *gitFile) setMtime(t time.Time) {
-	h.mu.Lock()
-	h.mtime = t
-	h.mu.Unlock()
-}
-
-func (h *gitFile) markUnlinked() {
-	h.mu.Lock()
-	h.unlinked = true
-	h.mu.Unlock()
-}
-
-func (h *gitFile) retarget(newPath, newRel string) {
-	h.mu.Lock()
-	h.path = newPath
-	h.rel = newRel
-	h.mu.Unlock()
-}
-
-func (h *gitFile) snapshotForCommit(ctx context.Context) (image []byte, mode, rel, viewPath string, wgen uint64, ok bool, err error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.unlinked || !h.dirty {
-		return nil, "", "", "", 0, false, nil
+func (sb *sharedGitBuf) commitUpTo(ctx context.Context, targetGen uint64) error {
+	sb.commitMu.Lock()
+	err := sb.commitLocked(ctx, targetGen)
+	sb.commitMu.Unlock()
+	if err == nil {
+		sb.g.maybeEvictSharedBuf(sb)
 	}
-	if h.buf == nil {
-		if err := h.ensureBufferLocked(ctx); err != nil {
-			return nil, "", "", "", 0, false, err
+	return err
+}
+
+// commitLocked serializes remote whole-file uploads for this inode.
+// Caller MUST hold sb.commitMu and MUST NOT hold sb.mu or g.bufMu.
+func (sb *sharedGitBuf) commitLocked(ctx context.Context, targetGen uint64) error {
+	for {
+		sb.mu.Lock()
+		if sb.unlinked || !sb.dirty {
+			sb.mu.Unlock()
+			return nil
 		}
-		if h.buf == nil {
-			return nil, "", "", "", 0, false, nil
+		if targetGen > 0 && sb.committedGen >= targetGen {
+			sb.mu.Unlock()
+			return nil
+		}
+		if sb.wb == nil {
+			if err := sb.ensureBufferLocked(ctx); err != nil {
+				sb.mu.Unlock()
+				return err
+			}
+			if sb.wb == nil {
+				sb.mu.Unlock()
+				return nil
+			}
+		}
+		if err := sb.wb.LoadMissingParts(); err != nil {
+			sb.mu.Unlock()
+			return err
+		}
+		image := append([]byte(nil), sb.wb.Bytes()...)
+		mode := formatFileMode(sb.mode)
+		rel := sb.rel
+		viewPath := sb.path
+		gen := sb.dirtyGen
+		sb.mu.Unlock()
+
+		ws := sb.w
+		ws.uploadMu.Lock()
+		// Re-check unlinked under uploadMu so an Unlink or Rename overwrite
+		// that already landed cannot be resurrected by an in-flight commit.
+		if sb.isUnlinked() {
+			ws.uploadMu.Unlock()
+			return nil
+		}
+		sb.g.bumpPendingGen(ws.id, rel)
+		putErr := sb.g.putOverlay(ctx, ws, rel, overlayEntry{
+			Op:           "upsert",
+			Kind:         "file",
+			Content:      image,
+			Mode:         mode,
+			Materialized: true,
+		})
+		ws.uploadMu.Unlock()
+		if putErr != nil {
+			return putErr
+		}
+
+		sb.mu.Lock()
+		if gen > sb.committedGen {
+			sb.committedGen = gen
+		}
+		if sb.dirtyGen == gen {
+			sb.dirty = false
+			if sb.wb != nil {
+				sb.wb.ClearDirty()
+			}
+		}
+		done := targetGen == 0 || sb.committedGen >= targetGen || !sb.dirty || sb.unlinked
+		sb.mu.Unlock()
+
+		sb.g.emitEvent(inofs.CacheEvent{Kind: inofs.EventDataChanged, Ino: sb.ino})
+		sb.g.scheduleGitStateCheckpoint(viewPath)
+
+		if done {
+			return nil
 		}
 	}
-	if err := h.buf.LoadMissingParts(); err != nil {
-		return nil, "", "", "", 0, false, err
-	}
-	image = append([]byte(nil), h.buf.Bytes()...)
-	mode = formatFileMode(h.mode)
-	return image, mode, h.rel, h.path, h.wgen, true, nil
 }
 
-func (h *gitFile) commit(ctx context.Context) error {
-	image, mode, rel, viewPath, wgen, ok, err := h.snapshotForCommit(ctx)
-	if err != nil || !ok {
-		return err
+func (sb *sharedGitBuf) enqueueWriteback(ctx context.Context) error {
+	sb.commitMu.Lock()
+	err := sb.enqueueWritebackLocked(ctx)
+	sb.commitMu.Unlock()
+	if err == nil {
+		sb.g.maybeEvictSharedBuf(sb)
 	}
-	ws := h.w
-	ws.uploadMu.Lock()
-	putErr := h.g.putOverlay(ctx, ws, rel, overlayEntry{
-		Op:           "upsert",
-		Kind:         "file",
-		Content:      image,
-		Mode:         mode,
-		Materialized: true,
-	})
-	ws.uploadMu.Unlock()
-	if putErr != nil {
-		return putErr
+	return err
+}
+
+func (sb *sharedGitBuf) enqueueWritebackLocked(ctx context.Context) error {
+	sb.mu.Lock()
+	if sb.unlinked || !sb.dirty {
+		sb.mu.Unlock()
+		return nil
 	}
-	h.mu.Lock()
-	if h.wgen == wgen {
-		h.dirty = false
-		if h.buf != nil {
-			h.buf.ClearDirty()
+	if sb.wb == nil {
+		if err := sb.ensureBufferLocked(ctx); err != nil {
+			sb.mu.Unlock()
+			return err
+		}
+		if sb.wb == nil {
+			sb.mu.Unlock()
+			return nil
 		}
 	}
-	h.mu.Unlock()
-	h.g.emitEvent(inofs.CacheEvent{Kind: inofs.EventDataChanged, Ino: h.ino})
-	h.g.scheduleGitStateCheckpoint(viewPath)
-	return nil
-}
-
-func (h *gitFile) enqueueWriteback(ctx context.Context) error {
-	image, mode, rel, viewPath, wgen, ok, err := h.snapshotForCommit(ctx)
-	if err != nil || !ok {
+	if err := sb.wb.LoadMissingParts(); err != nil {
+		sb.mu.Unlock()
 		return err
 	}
+	image := append([]byte(nil), sb.wb.Bytes()...)
+	mode := formatFileMode(sb.mode)
+	rel := sb.rel
+	viewPath := sb.path
+	gen := sb.dirtyGen
+	sb.mu.Unlock()
+
 	entry := overlayEntry{
 		Op:           "upsert",
 		Kind:         "file",
@@ -495,51 +845,54 @@ func (h *gitFile) enqueueWriteback(ctx context.Context) error {
 		Materialized: true,
 		mtime:        time.Now(),
 	}
-	h.w.set(rel, entry)
-	h.mu.Lock()
-	if h.wgen == wgen {
-		h.dirty = false
-		if h.buf != nil {
-			h.buf.ClearDirty()
+	sb.w.set(rel, entry)
+
+	sb.mu.Lock()
+	if sb.dirtyGen == gen {
+		sb.dirty = false
+		if sb.wb != nil {
+			sb.wb.ClearDirty()
 		}
 	}
-	h.mu.Unlock()
-	h.g.enqueueWritebackCommit(h.w, rel, viewPath, h.ino, entry)
+	sb.mu.Unlock()
+
+	sb.g.enqueueWritebackCommit(sb.w, rel, viewPath, sb.ino, entry)
 	return nil
 }
 
-func (h *gitFile) ensureBufferLocked(ctx context.Context) (err error) {
-	if h.buf != nil {
+func (sb *sharedGitBuf) ensureBufferLocked(ctx context.Context) (err error) {
+	if sb.wb != nil {
 		return nil
 	}
-	buf := writebuffer.NewWriteBuffer(h.path, bufferedMaxTotal, 0)
-	buf.SetMemoryBudget(h.g.currentBudget())
+	buf := writebuffer.NewWriteBuffer(sb.path, bufferedMaxTotal, 0)
+	buf.SetMemoryBudget(sb.g.currentBudget())
 	defer func() {
 		if err != nil {
 			buf.Reset()
 			return
 		}
-		h.buf = buf
+		sb.wb = buf
+		sb.fresh = false
 	}()
 
-	if h.fresh {
+	if sb.fresh {
 		return nil
 	}
-	if e, hit := h.w.lookup(h.rel); hit && e.Op == "upsert" && e.Materialized {
+	if e, hit := sb.w.lookup(sb.rel); hit && e.Op == "upsert" && e.Materialized {
 		if _, err := buf.Write(0, e.Content); err != nil {
 			return err
 		}
 		buf.ClearDirty()
 		return nil
 	}
-	head, rel, sha := h.treeHead, h.treeRel, h.treeSHA
+	head, rel, sha := sb.treeHead, sb.treeRel, sb.treeSHA
 	if sha == "" {
-		if n, current, ok := h.w.treeLookup(h.rel); ok && n.Kind == "file" {
-			head, rel, sha = current, h.rel, n.ObjectSHA
+		if n, current, ok := sb.w.treeLookup(sb.rel); ok && n.Kind == "file" {
+			head, rel, sha = current, sb.rel, n.ObjectSHA
 		}
 	}
 	if sha != "" {
-		data, lerr := h.loadTreeBlob(ctx, head, rel, sha)
+		data, lerr := sb.loadTreeBlob(ctx, head, rel, sha)
 		if lerr == nil {
 			if _, werr := buf.Write(0, data); werr != nil {
 				return werr
@@ -547,22 +900,22 @@ func (h *gitFile) ensureBufferLocked(ctx context.Context) (err error) {
 			buf.ClearDirty()
 			return nil
 		}
-		if h.treeSHA != "" || gitReadInterrupted(lerr) {
+		if sb.treeSHA != "" || gitReadInterrupted(lerr) {
 			return lerr
 		}
 	}
 
 	// Preload from Inner if backed by an inner inode (works for both MemFS and remote.FS).
-	if h.innerIno != 0 && !IsGitIno(h.innerIno) {
-		attr, gerr := h.g.BaseFS.GetAttr(ctx, h.innerIno)
+	if sb.innerIno != 0 && !IsGitIno(sb.innerIno) {
+		attr, gerr := sb.g.BaseFS.GetAttr(ctx, sb.innerIno)
 		if gerr != nil && !errors.Is(gerr, inofs.ErrNotFound) {
 			return gerr
 		}
 		if gerr == nil && attr.Size > 0 {
 			partSize := buf.PartSize()
 			remoteSize := attr.Size
-			innerIno := h.innerIno
-			g := h.g
+			innerIno := sb.innerIno
+			g := sb.g
 			loadCtx := context.Background()
 			buf.LoadPart = func(partNum int) ([]byte, error) {
 				start := int64(partNum-1) * partSize
@@ -593,15 +946,15 @@ func (h *gitFile) ensureBufferLocked(ctx context.Context) (err error) {
 	}
 
 	// Fallback to remote client stat/range read when no innerIno is bound.
-	st, statErr := h.g.cl.StatCtx(ctx, h.g.remotePathOf(h.path))
+	st, statErr := sb.g.cl.StatCtx(ctx, sb.g.remotePathOf(sb.path))
 	if statErr != nil && !client.IsNotFound(statErr) {
 		return mapClientError(statErr)
 	}
 	if statErr == nil && st != nil && st.Size > 0 {
 		partSize := buf.PartSize()
 		remoteSize := st.Size
-		g := h.g
-		remotePath := h.g.remotePathOf(h.path)
+		g := sb.g
+		remotePath := sb.g.remotePathOf(sb.path)
 		loadCtx := context.Background()
 		buf.LoadPart = func(partNum int) ([]byte, error) {
 			start := int64(partNum-1) * partSize
@@ -629,6 +982,114 @@ func (h *gitFile) ensureBufferLocked(ctx context.Context) (err error) {
 	return nil
 }
 
+/* gitFile Methods */
+
+func (h *gitFile) Ino() uint64 { return h.ino }
+
+func (h *gitFile) attr(ctx context.Context) inofs.Attr {
+	return h.sb.attr(ctx)
+}
+
+func (h *gitFile) isSyncIntent() bool {
+	return h.flags&uint32(os.O_SYNC) != 0 ||
+		isDSyncFlag(h.flags) ||
+		h.g.isGlobalSyncPolicy()
+}
+
+func (h *gitFile) ReadAt(ctx context.Context, off int64, dst []byte) (int, error) {
+	return h.sb.readAt(ctx, off, dst)
+}
+
+func (h *gitFile) WriteAt(ctx context.Context, off int64, data []byte) (int, error) {
+	if !h.writable {
+		return 0, inofs.ErrAccess
+	}
+	return h.sb.writeAt(ctx, off, data, h.flags, h.isSyncIntent(), false)
+}
+
+func (h *gitFile) Flush(ctx context.Context) error {
+	if !h.writable {
+		return nil
+	}
+	if h.g.syncPolicy == "writeback" && !h.isSyncIntent() {
+		return h.sb.enqueueWriteback(ctx)
+	}
+	if err := h.sb.commit(ctx); err != nil {
+		return err
+	}
+	if h.isSyncIntent() && h.g.syncPolicy == "writeback" {
+		return h.g.drainPendingCommitFor(ctx, h.sb.w.id, h.sb.currentRel())
+	}
+	return nil
+}
+
+func (h *gitFile) Fsync(ctx context.Context, _ bool) error {
+	if err := h.sb.commit(ctx); err != nil {
+		return err
+	}
+	return h.g.drainPendingCommitFor(ctx, h.sb.w.id, h.sb.currentRel())
+}
+
+func (h *gitFile) Release(ctx context.Context) error {
+	if h.released.Swap(true) {
+		return nil
+	}
+	h.g.untrackHandle(h)
+
+	sb := h.sb
+	useWriteback := h.g.syncPolicy == "writeback" && !h.isSyncIntent()
+
+	commitFn := func() error {
+		if useWriteback {
+			return sb.enqueueWriteback(ctx)
+		}
+		if err := sb.commit(ctx); err != nil {
+			return err
+		}
+		if h.isSyncIntent() && h.g.syncPolicy == "writeback" {
+			return h.g.drainPendingCommitFor(ctx, sb.w.id, sb.currentRel())
+		}
+		return nil
+	}
+
+	var commitErr error
+	if h.writable {
+		commitErr = commitFn()
+	}
+
+	for {
+		h.g.bufMu.Lock()
+		sb.mu.Lock()
+		if sb.refs == 1 && sb.dirty && !sb.unlinked && commitErr == nil {
+			// Last open handle while dirty data still remains (e.g. a concurrent
+			// write/SetAttr landed during commit above, or a read-only handle
+			// outlived an inode-level mutation). Flush before releasing the last
+			// ref so dirty writes are not stranded.
+			sb.mu.Unlock()
+			h.g.bufMu.Unlock()
+			commitErr = commitFn()
+			continue
+		}
+		if h.writable && sb.writableRefs > 0 {
+			sb.writableRefs--
+		}
+		if sb.refs > 0 {
+			sb.refs--
+		}
+		if sb.refs == 0 && (!sb.dirty || sb.unlinked) {
+			if cur, ok := h.g.inodeBufs[sb.ino]; ok && cur == sb {
+				delete(h.g.inodeBufs, sb.ino)
+			}
+			writebuffer.Discard(&sb.wb)
+		}
+		sb.mu.Unlock()
+		h.g.bufMu.Unlock()
+		break
+	}
+
+	return commitErr
+}
+
 /* Async Writeback Overlay Commit Queue */
 
 type pendingOverlayCommit struct {
@@ -646,6 +1107,16 @@ func pendingKey(wsID, rel string) string {
 	return wsID + "\x00" + rel
 }
 
+func (g *GitFS) bumpPendingGen(wsID, rel string) {
+	key := pendingKey(wsID, rel)
+	g.pendingMu.Lock()
+	if g.latestPendingGen == nil {
+		g.latestPendingGen = make(map[string]uint64)
+	}
+	g.latestPendingGen[key]++
+	g.pendingMu.Unlock()
+}
+
 func (g *GitFS) hasPendingCommit(wsID, rel string) bool {
 	g.pendingMu.Lock()
 	_, ok := g.pendingCommits[pendingKey(wsID, rel)]
@@ -659,10 +1130,11 @@ func (g *GitFS) enqueueWritebackCommit(w *workspace, rel, viewPath string, ino u
 	if g.pendingCommits == nil {
 		g.pendingCommits = make(map[string]*pendingOverlayCommit)
 	}
-	gen := uint64(1)
-	if prev, ok := g.pendingCommits[key]; ok {
-		gen = prev.gen + 1
+	if g.latestPendingGen == nil {
+		g.latestPendingGen = make(map[string]uint64)
 	}
+	g.latestPendingGen[key]++
+	gen := g.latestPendingGen[key]
 	pc := &pendingOverlayCommit{
 		ws:       w,
 		rel:      rel,
@@ -684,7 +1156,13 @@ func (g *GitFS) enqueueWritebackCommit(w *workspace, rel, viewPath string, ino u
 		defer cancel()
 
 		w.uploadMu.Lock()
-		err := g.putOverlay(ctx, w, rel, entry)
+		g.pendingMu.Lock()
+		superseded := g.latestPendingGen[key] > pc.gen
+		g.pendingMu.Unlock()
+		var err error
+		if !superseded {
+			err = g.putOverlay(ctx, w, rel, entry)
+		}
 		w.uploadMu.Unlock()
 
 		g.pendingMu.Lock()
@@ -694,6 +1172,9 @@ func (g *GitFS) enqueueWritebackCommit(w *workspace, rel, viewPath string, ino u
 		}
 		g.pendingMu.Unlock()
 
+		if superseded {
+			return
+		}
 		if err != nil {
 			g.cfg.Logger.Warn("async git overlay commit failed",
 				zap.String("workspace_id", w.id),
@@ -720,9 +1201,16 @@ func (g *GitFS) drainPendingCommitFor(ctx context.Context, wsID, rel string) err
 		return ctx.Err()
 	}
 	if pc.err != nil {
-		// Retry synchronously on explicit Fsync/Drain boundary.
+		// Retry synchronously on explicit Fsync/Drain boundary unless a newer
+		// commit/unlink/rename has already superseded this snapshot.
 		pc.ws.uploadMu.Lock()
-		err := g.putOverlay(ctx, pc.ws, pc.rel, pc.entry)
+		g.pendingMu.Lock()
+		superseded := g.latestPendingGen[key] > pc.gen
+		g.pendingMu.Unlock()
+		var err error
+		if !superseded {
+			err = g.putOverlay(ctx, pc.ws, pc.rel, pc.entry)
+		}
 		pc.ws.uploadMu.Unlock()
 		if err != nil {
 			return err
@@ -737,16 +1225,16 @@ func (g *GitFS) drainPendingCommitFor(ctx context.Context, wsID, rel string) err
 }
 
 func (g *GitFS) flushOpenHandles(ctx context.Context) error {
-	var handles []*gitFile
-	g.openHandles.Range(func(key, _ any) bool {
-		if h, ok := key.(*gitFile); ok {
-			handles = append(handles, h)
-		}
-		return true
-	})
+	g.bufMu.Lock()
+	bufs := make([]*sharedGitBuf, 0, len(g.inodeBufs))
+	for _, sb := range g.inodeBufs {
+		bufs = append(bufs, sb)
+	}
+	g.bufMu.Unlock()
+
 	var errs []error
-	for _, h := range handles {
-		if err := h.commit(ctx); err != nil {
+	for _, sb := range bufs {
+		if err := sb.commit(ctx); err != nil {
 			errs = append(errs, err)
 		}
 	}

@@ -1181,7 +1181,7 @@ func wrapRecoveryErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, inofs.ErrConflictRevision) {
+	if errors.Is(err, inofs.ErrConflictRevision) || errors.Is(err, inofs.ErrIdempotencyConflict) {
 		return fmt.Errorf("%w: %w", ErrRecoveryConflict, err)
 	}
 	return err
@@ -1232,7 +1232,7 @@ func (w *WritebackFS) replayWALRecord(
 			if errors.Is(err, inofs.ErrExist) {
 				return 0, name, fmt.Errorf("%w: %w", ErrRecoveryConflict, inofs.ErrExist)
 			}
-			return 0, name, err
+			return 0, name, wrapRecoveryErr(err)
 		}
 		if f != nil {
 			_ = f.Release(ctx)
@@ -1268,6 +1268,9 @@ func (w *WritebackFS) replayWALRecord(
 		} else {
 			promoted.BaseRevision = 0
 			promoted.Flags &^= stageFlagHasBaseRev
+		}
+		if promoted.OpID == "" {
+			promoted.OpID = newStageOpID()
 		}
 
 		var cpErr error
@@ -1306,8 +1309,11 @@ func (w *WritebackFS) replayNodeWAL(
 	}()
 
 	meta := rd.meta
+	if !meta.hasBaseRevision() {
+		return 0, currentName, fmt.Errorf("%w: node %s WAL missing trusted base revision", ErrRecoveryConflict, meta.NodeID)
+	}
 	curRev := meta.BaseRevision
-	strictCAS := meta.hasBaseRevision()
+	strictCAS := true
 
 	// Pre-check revision mismatch before mutating remote state.
 	// Protects inline files (no upload-session idempotency table on server) and
@@ -1408,14 +1414,7 @@ func (w *WritebackFS) replayNodeWAL(
 		if final {
 			exp = expectedSize
 		}
-		var idem string
-		if meta.OpID != "" {
-			if batchNum == 0 && final {
-				idem = meta.OpID
-			} else {
-				idem = fmt.Sprintf("%s:s%d", meta.OpID, batchNum)
-			}
-		}
+		idem := stageBatchIdempotencyKey(meta.OpID, batchNum, final)
 		wAttr, werr := inofs.ForwardWriteSegments(stepCtx(idem), w.Inner, targetIno, segs, exp)
 		releasePooledBufs(rented)
 		if werr != nil {

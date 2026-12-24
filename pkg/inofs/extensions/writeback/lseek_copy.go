@@ -349,19 +349,25 @@ func (w *WritebackFS) ReadDirPage(ctx context.Context, ino uint64, cursor string
 	}
 	w.mu.Unlock()
 
+	outerReceipt := inofs.LookupPinFrom(ctx)
 	if !hasPendingDirMut && w.Inner != nil {
 		if ds, ok := w.Inner.(inofs.DirStreamFS); ok {
-			page, err := ds.ReadDirPage(ctx, resDir, cursor, limit)
+			innerCtx, innerReceipt := w.wrapLookupPinCtx(ctx, outerReceipt)
+			if innerReceipt != nil {
+				defer innerReceipt.ReleaseAll(w.pinner)
+			}
+			page, err := ds.ReadDirPage(innerCtx, resDir, cursor, limit)
 			if err != nil {
 				return inofs.DirPage{}, err
 			}
 			w.mu.Lock()
 			for i := range page.Entries {
 				e := &page.Entries[i]
-				visIno := w.visibleInoLocked(e.Ino)
+				realIno := e.Ino
+				visIno := w.visibleInoLocked(realIno)
 				if e.Attr != nil {
 					a := *e.Attr
-					if buf, ok := w.inodes[e.Ino]; ok {
+					if buf, ok := w.inodes[realIno]; ok {
 						a.Size = buf.effectiveSize(a.Size)
 						a.Blocks = inofs.CalcBlocks(a.Size)
 						if buf.meta != nil {
@@ -372,15 +378,34 @@ func (w *WritebackFS) ReadDirPage(ctx context.Context, ino uint64, cursor string
 					e.Attr = &a
 				}
 				e.Ino = visIno
+				w.adoptInnerLookupPinLocked(innerReceipt, outerReceipt, realIno, visIno)
 			}
 			w.mu.Unlock()
 			return page, nil
 		}
 	}
 
-	entries, err := w.ReadDir(ctx, ino)
+	readDirCtx := ctx
+	var fullReceipt *inofs.LookupPinReceipt
+	if outerReceipt != nil {
+		fullReceipt = inofs.NewLookupPinReceipt()
+		readDirCtx = inofs.WithLookupPin(ctx, fullReceipt)
+		defer fullReceipt.ReleaseAll(w)
+	}
+	entries, err := w.ReadDir(readDirCtx, ino)
 	if err != nil {
 		return inofs.DirPage{}, err
 	}
-	return inofs.PaginateDirEntries(entries, cursor, limit)
+	page, err := inofs.PaginateDirEntries(entries, cursor, limit)
+	if err != nil {
+		return inofs.DirPage{}, err
+	}
+	if fullReceipt != nil {
+		for _, e := range page.Entries {
+			if fullReceipt.Take(e.Ino) {
+				outerReceipt.RecordPinned(e.Ino)
+			}
+		}
+	}
+	return page, nil
 }

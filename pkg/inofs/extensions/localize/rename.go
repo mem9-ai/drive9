@@ -2,16 +2,40 @@ package localize
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	iofs "io/fs"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/inofs"
 	"github.com/mem9-ai/drive9/pkg/pathutil"
 )
+
+const remoteRenameTempPrefix = ".drive9-rename-"
+
+const remoteRenameCleanupTimeout = 5 * time.Second
+
+var renameTempSeq atomic.Uint64
+
+func randomRenameTempName() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return remoteRenameTempPrefix + hex.EncodeToString(b[:]) + ".tmp"
+	}
+	return fmt.Sprintf("%s%x-%d.tmp", remoteRenameTempPrefix, time.Now().UnixNano(), renameTempSeq.Add(1))
+}
+
+func (l *LocalizeFS) cleanupRemoteTemp(ctx context.Context, remoteParent uint64, tmpName string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), remoteRenameCleanupTimeout)
+	defer cancel()
+	_ = l.Inner.Unlink(cleanupCtx, remoteParent, tmpName)
+}
 
 /* Four-Direction Rename (Local<->Local, Remote<->Remote, Local<->Remote) */
 
@@ -477,7 +501,7 @@ func (l *LocalizeFS) renameLocalToRemote(
 			return err
 		}
 	} else {
-		if err := l.copyLocalLeafToRemote(ctx, srcOv, oldPath, remoteNewParent, newName, srcInfo, existingDst != nil); err != nil {
+		if err := l.copyLocalLeafToRemote(ctx, srcOv, oldPath, remoteNewParent, newName, srcInfo, flags&inofs.RenameNoReplace); err != nil {
 			return err
 		}
 	}
@@ -500,20 +524,24 @@ func (l *LocalizeFS) copyLocalLeafToRemote(
 	remoteParent uint64,
 	newName string,
 	srcInfo iofs.FileInfo,
-	replaceExisting bool,
+	renameFlags uint32,
 ) error {
-	if replaceExisting {
-		if err := l.Inner.Unlink(ctx, remoteParent, newName); err != nil && !errors.Is(err, inofs.ErrNotFound) {
-			return err
-		}
-	}
+	// Validate and open the local source BEFORE touching the remote plane so
+	// any source read/open failure leaves an existing remote destination intact.
 	if srcInfo.Mode()&iofs.ModeSymlink != 0 {
 		target, err := srcOv.Readlink(oldPath)
 		if err != nil {
 			return mapOSError(err)
 		}
-		_, err = l.Inner.Symlink(ctx, remoteParent, newName, target)
-		return err
+		tmpName := randomRenameTempName()
+		if _, err := l.Inner.Symlink(ctx, remoteParent, tmpName, target); err != nil {
+			return err
+		}
+		if err := l.Inner.Rename(ctx, remoteParent, tmpName, remoteParent, newName, renameFlags); err != nil {
+			l.cleanupRemoteTemp(ctx, remoteParent, tmpName)
+			return err
+		}
+		return nil
 	}
 	if !srcInfo.Mode().IsRegular() {
 		return inofs.ErrNoSys
@@ -525,22 +553,34 @@ func (l *LocalizeFS) copyLocalLeafToRemote(
 	}
 	defer func() { _ = srcFile.Close() }()
 
+	tmpName := randomRenameTempName()
 	mode := localFileMode(srcInfo.Mode())
-	attr, rf, err := l.Inner.Create(ctx, remoteParent, newName, mode, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
+	attr, rf, err := l.Inner.Create(ctx, remoteParent, tmpName, mode, uint32(os.O_WRONLY|os.O_CREATE|os.O_EXCL))
 	if err != nil {
 		return err
 	}
+	staged := false
+	defer func() {
+		if !staged {
+			l.cleanupRemoteTemp(ctx, remoteParent, tmpName)
+		}
+	}()
+
 	buf := make([]byte, 64*1024)
 	var off int64
 	for {
 		n, rerr := srcFile.Read(buf)
-		if n > 0 {
-			written, werr := rf.WriteAt(ctx, off, buf[:n])
+		for pos := 0; pos < n; {
+			written, werr := rf.WriteAt(ctx, off, buf[pos:n])
 			if werr != nil {
 				_ = rf.Release(ctx)
-				_ = l.Inner.Unlink(ctx, remoteParent, newName)
 				return werr
 			}
+			if written <= 0 {
+				_ = rf.Release(ctx)
+				return io.ErrShortWrite
+			}
+			pos += written
 			off += int64(written)
 		}
 		if errors.Is(rerr, io.EOF) {
@@ -548,13 +588,11 @@ func (l *LocalizeFS) copyLocalLeafToRemote(
 		}
 		if rerr != nil {
 			_ = rf.Release(ctx)
-			_ = l.Inner.Unlink(ctx, remoteParent, newName)
 			return mapOSError(rerr)
 		}
 	}
 	if err := rf.Flush(ctx); err != nil {
 		_ = rf.Release(ctx)
-		_ = l.Inner.Unlink(ctx, remoteParent, newName)
 		return err
 	}
 	if err := rf.Release(ctx); err != nil {
@@ -565,6 +603,10 @@ func (l *LocalizeFS) copyLocalLeafToRemote(
 		Mode:  &mode,
 		Mtime: &mtime,
 	})
+	if err := l.Inner.Rename(ctx, remoteParent, tmpName, remoteParent, newName, renameFlags); err != nil {
+		return err
+	}
+	staged = true
 	return nil
 }
 
@@ -637,7 +679,7 @@ func (l *LocalizeFS) copyLocalDirToRemote(
 				return cerr
 			}
 		} else {
-			if cerr := l.copyLocalLeafToRemote(ctx, srcOv, childOldPath, dstDirIno, e.Name(), childInfo, false); cerr != nil {
+			if cerr := l.copyLocalLeafToRemote(ctx, srcOv, childOldPath, dstDirIno, e.Name(), childInfo, 0); cerr != nil {
 				if createdDir {
 					_ = l.removeRemoteSubtree(ctx, remoteParent, newName, dstDirIno)
 					l.dirs.removePrefix(newPath)

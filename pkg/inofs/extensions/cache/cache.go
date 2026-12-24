@@ -26,9 +26,10 @@ const (
 type CacheFS struct {
 	inofs.BaseFS
 
-	cfg  Config
-	meta *metaCache
-	data *dataCache
+	cfg    Config
+	meta   *metaCache
+	data   *dataCache
+	pinner inofs.InodePinner
 
 	cacheGen atomic.Uint64
 
@@ -66,12 +67,14 @@ var (
 func New(inner inofs.Filesystem, cfg Config) *CacheFS {
 	cfg = cfg.withDefaults()
 	resolver, _ := inofs.As[inofs.NodeIDResolver](inner)
+	pinner, _ := inofs.As[inofs.InodePinner](inner)
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	c := &CacheFS{
 		BaseFS:         inofs.BaseFS{Inner: inner},
 		cfg:            cfg,
 		meta:           newMetaCache(cfg),
 		data:           newDataCache(cfg, resolver),
+		pinner:         pinner,
 		inoExtGen:      make(map[uint64]uint64),
 		inoActiveWrite: make(map[uint64]int),
 		inoWriteSeq:    make(map[uint64]uint64),
@@ -361,6 +364,23 @@ func (c *CacheFS) putAttrIfNewer(attr inofs.Attr, now time.Time) {
 
 /* Core Filesystem Operations */
 
+func (c *CacheFS) tryAcquireLookupPin(ctx context.Context, ino uint64) bool {
+	receipt := inofs.LookupPinFrom(ctx)
+	if receipt == nil || ino <= inofs.RootIno || c.pinner == nil {
+		return true
+	}
+	if tp, ok := c.pinner.(inofs.TryInodePinner); ok {
+		if !tp.TryPinIno(ino) {
+			return false
+		}
+		receipt.RecordPinned(ino)
+		return true
+	}
+	c.pinner.PinIno(ino)
+	receipt.RecordPinned(ino)
+	return true
+}
+
 func (c *CacheFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
 	if len(name) > inofs.MaxNameLen {
 		return inofs.Attr{}, inofs.ErrNameTooLong
@@ -372,16 +392,34 @@ func (c *CacheFS) Lookup(ctx context.Context, parent uint64, name string) (inofs
 		return inofs.Attr{}, inofs.ErrNotFound
 	case lookupHitPositive:
 		if attr, ok := c.meta.getAttr(childIno, now); ok {
-			return attr, nil
+			if c.tryAcquireLookupPin(ctx, attr.Ino) {
+				return attr, nil
+			}
+			c.meta.invalidateDentry(parent, name)
+			c.meta.invalidateAttr(childIno)
+			c.meta.invalidateDirListingOnly(parent)
+			break
+		}
+		if !c.tryAcquireLookupPin(ctx, childIno) {
+			c.meta.invalidateDentry(parent, name)
+			c.meta.invalidateAttr(childIno)
+			c.meta.invalidateDirListingOnly(parent)
+			break
 		}
 		attr, err := c.GetAttr(ctx, childIno)
 		if err == nil {
 			return attr, nil
 		}
-		if !errors.Is(err, inofs.ErrNotFound) {
+		if receipt := inofs.LookupPinFrom(ctx); receipt != nil && childIno > inofs.RootIno && c.pinner != nil {
+			if receipt.Take(childIno) {
+				c.pinner.UnpinIno(childIno)
+			}
+		}
+		if !errors.Is(err, inofs.ErrNotFound) && !errors.Is(err, inofs.ErrStale) {
 			return inofs.Attr{}, err
 		}
 		c.meta.invalidateDentry(parent, name)
+		c.meta.invalidateAttr(childIno)
 		c.meta.invalidateDirListingOnly(parent)
 	}
 
@@ -923,6 +961,8 @@ func (c *CacheFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byt
 	if off < 0 {
 		return 0, inofs.ErrInvalid
 	}
+	casOpts, hasCAS := inofs.WriteCASFrom(ctx)
+	strictCAS := hasCAS && casOpts.Strict
 	if len(data) > 0 {
 		if _, ok := c.Inner.(inofs.BatchWriter); ok {
 			if _, err := c.WriteSegments(ctx, ino, []inofs.WriteSegment{{Offset: off, Data: data}}, nil); err != nil {
@@ -937,7 +977,7 @@ func (c *CacheFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byt
 	n, err := c.Inner.WriteAt(ctx, ino, off, data)
 	c.bumpInodeExtGen(ino)
 	c.meta.invalidateAttr(ino)
-	if err != nil || n == 0 {
+	if strictCAS || err != nil || n == 0 {
 		c.data.invalidateInode(ino)
 	} else {
 		c.data.invalidateRange(ino, off, off+int64(n))
@@ -1006,6 +1046,20 @@ func (c *CacheFS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem
 func (c *CacheFS) WriteSegments(ctx context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
 	if c.Inner == nil {
 		return inofs.Attr{}, inofs.ErrNoSys
+	}
+	if casOpts, ok := inofs.WriteCASFrom(ctx); ok && casOpts.Strict {
+		// Strict-CAS writes (e.g. WAL recovery / idempotent replay) may resolve
+		// to an earlier committed revision while remote state has already moved
+		// ahead. Never write-through segments or historical attrs into L1/L2.
+		c.cacheGen.Add(1)
+		c.bumpInodeExtGen(ino)
+		c.meta.bumpInoAttrMut(ino)
+		attr, err := inofs.ForwardWriteSegments(ctx, c.Inner, ino, segments, expectedSize)
+		c.bumpInodeExtGen(ino)
+		c.meta.invalidateAttr(ino)
+		c.data.invalidateInode(ino)
+		c.cacheGen.Add(1)
+		return attr, err
 	}
 	c.cacheGen.Add(1)
 	c.meta.bumpInoAttrMut(ino)
@@ -1203,13 +1257,15 @@ func (f *cachedFile) WriteAt(ctx context.Context, off int64, data []byte) (int, 
 	if !f.writable {
 		return 0, inofs.ErrAccess
 	}
+	casOpts, hasCAS := inofs.WriteCASFrom(ctx)
+	strictCAS := hasCAS && casOpts.Strict
 	f.fs.cacheGen.Add(1)
 	f.fs.bumpInodeExtGen(f.ino)
 	f.fs.meta.bumpInoAttrMut(f.ino)
 	n, err := f.inner.WriteAt(ctx, off, data)
 	f.fs.bumpInodeExtGen(f.ino)
 	f.fs.meta.invalidateAttr(f.ino)
-	if err != nil || n == 0 || f.appendMode {
+	if strictCAS || err != nil || n == 0 || f.appendMode {
 		f.fs.data.invalidateInode(f.ino)
 	} else {
 		f.fs.data.invalidateRange(f.ino, off, off+int64(n))

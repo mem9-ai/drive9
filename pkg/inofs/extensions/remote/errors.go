@@ -57,8 +57,10 @@ func mapV2MetaError(me *client.V2MetaError) error {
 		return inofs.ErrNameTooLong
 	case client.V2MetaErrCodeViewNotImplemented:
 		return inofs.ErrNoSys
-	case client.V2MetaErrCodeInvalidArgument, client.V2MetaErrCodeIdempotencyConflict:
+	case client.V2MetaErrCodeInvalidArgument:
 		return inofs.ErrInvalid
+	case client.V2MetaErrCodeIdempotencyConflict:
+		return inofs.ErrIdempotencyConflict
 	case client.V2MetaErrCodeRangeNotSatisfiable:
 		return inofs.ErrRange
 	case client.V2MetaErrCodePayloadTooLarge:

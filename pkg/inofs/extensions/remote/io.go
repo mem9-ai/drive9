@@ -897,10 +897,8 @@ func (f *FS) commitExtentOnce(
 		return inofs.Attr{}, 0, retryable, err
 	}
 	if plan.CommittedRevision > 0 {
-		f.invalidateReadPlans(ino)
-		f.nodes.updateRevision(ino, plan.CommittedRevision, newSize)
-		attr, gerr := f.GetAttr(ctx, ino)
-		return attr, plan.CommittedRevision, false, gerr
+		attr := f.resolveCommittedAttr(ctx, ino, plan.CommittedRevision, newSize)
+		return attr, plan.CommittedRevision, false, nil
 	}
 	if len(plan.Blocks) != len(dirty) {
 		return inofs.Attr{}, 0, false, fmt.Errorf("alloc-write returned %d blocks for %d dirty blocks", len(plan.Blocks), len(dirty))
@@ -1114,12 +1112,56 @@ func (f *FS) finishCommitAttr(
 ) (inofs.Attr, error) {
 	f.invalidateReadPlans(ino)
 	if resp != nil && resp.Attr != nil {
-		return f.nodes.intern(*resp.Attr, 0), nil
+		interned := f.nodes.intern(*resp.Attr, 0)
+		wantRev := resp.CommittedRevision
+		if wantRev <= 0 {
+			wantRev = resp.Attr.Revision
+		}
+		if wantRev > 0 && interned.Revision != wantRev {
+			return f.nodes.attrFromV2(interned.Ino, *resp.Attr, wantRev), nil
+		}
+		return interned, nil
 	}
 	if resp != nil && resp.CommittedRevision > 0 {
-		f.nodes.updateRevision(ino, resp.CommittedRevision, fallbackSize)
+		return f.resolveCommittedAttr(ctx, ino, resp.CommittedRevision, fallbackSize), nil
 	}
 	return f.GetAttr(ctx, ino)
+}
+
+func (f *FS) resolveCommittedAttr(ctx context.Context, ino uint64, committedRev, targetSize int64) inofs.Attr {
+	f.invalidateReadPlans(ino)
+	f.nodes.updateRevision(ino, committedRev, targetSize)
+
+	fresh, gerr := f.GetAttr(ctx, ino)
+	if gerr == nil && fresh.Revision == committedRev {
+		return fresh
+	}
+
+	var attr inofs.Attr
+	if gerr == nil {
+		attr = fresh
+	} else if cached, ok := f.nodes.attrOf(ino); ok {
+		attr = cached
+	} else {
+		attr = inofs.Attr{
+			Ino:   ino,
+			Kind:  inofs.KindRegular,
+			Mode:  normalizeMode(inofs.KindRegular, 0),
+			Nlink: 1,
+			UID:   *f.cfg.DefaultUID,
+			GID:   *f.cfg.DefaultGID,
+		}
+	}
+	attr.Ino = ino
+	if attr.Kind == "" {
+		attr.Kind = inofs.KindRegular
+	}
+	attr.Revision = committedRev
+	if targetSize >= 0 {
+		attr.Size = targetSize
+		attr.Blocks = inofs.CalcBlocks(targetSize)
+	}
+	return attr
 }
 
 func (f *FS) refreshMeta(ctx context.Context, ino uint64, meta *nodeMeta) error {

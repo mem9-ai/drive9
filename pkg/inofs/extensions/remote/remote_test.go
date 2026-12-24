@@ -99,6 +99,8 @@ type mockV2Server struct {
 
 	hookMu            sync.RWMutex
 	onReadPlan        func(req client.V2MetaReadPlanRequest)
+	beforeReadPlan    func(w http.ResponseWriter, req client.V2MetaReadPlanRequest) bool
+	beforeGetAttr     func(w http.ResponseWriter, req client.V2MetaGetAttrRequest) bool
 	onSetAttr         func(req client.V2MetaSetAttrRequest)
 	onS3Get           func(key string, r *http.Request)
 	beforeS3Put       func(w http.ResponseWriter, key string) bool
@@ -528,6 +530,12 @@ func (m *mockV2Server) handleGetAttr(w http.ResponseWriter, r *http.Request) {
 	m.getAttrCalls.Add(1)
 	var req client.V2MetaGetAttrRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	m.hookMu.RLock()
+	before := m.beforeGetAttr
+	m.hookMu.RUnlock()
+	if before != nil && before(w, req) {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n, ok := m.nodes[req.NodeID]
@@ -992,8 +1000,12 @@ func (m *mockV2Server) handleReadPlan(w http.ResponseWriter, r *http.Request) {
 	var req client.V2MetaReadPlanRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	m.hookMu.RLock()
+	before := m.beforeReadPlan
 	hook := m.onReadPlan
 	m.hookMu.RUnlock()
+	if before != nil && before(w, req) {
+		return
+	}
 	if hook != nil {
 		hook(req)
 	}
@@ -4004,8 +4016,11 @@ func TestRemoteDeterministicIdempotencyKeyAndCommittedReplay(t *testing.T) {
 		if err != nil {
 			t.Fatalf("idempotent replay WriteSegments: %v", err)
 		}
-		if replayAttr.Revision != 3 {
-			t.Fatalf("replayAttr.Revision = %d, want 3 (latest server attr)", replayAttr.Revision)
+		if replayAttr.Revision != 2 {
+			t.Fatalf("replayAttr.Revision = %d, want 2 (plan.CommittedRevision)", replayAttr.Revision)
+		}
+		if meta, ok := rfs.nodes.metaOf(attr.Ino); !ok || meta.revision != 3 {
+			t.Fatalf("nodeTable meta after replay = (ok=%v, rev=%d), want (true, 3) without rollback", ok, meta.revision)
 		}
 
 		mu.Lock()
@@ -4336,4 +4351,321 @@ func TestNodeTableRejectsStaleRevisionSizeRollback(t *testing.T) {
 	if shrunk.Revision != 12 || shrunk.Size != 100 {
 		t.Fatalf("after newer truncate intern: rev=%d size=%d, want rev=12 size=100", shrunk.Revision, shrunk.Size)
 	}
+}
+
+func TestRemoteMapIdempotencyConflictError(t *testing.T) {
+	raw := &client.V2MetaError{
+		StatusCode: http.StatusConflict,
+		Code:       client.V2MetaErrCodeIdempotencyConflict,
+		Message:    "idempotency key reused with different payload",
+	}
+	mapped := mapError(raw)
+	if !errors.Is(mapped, inofs.ErrIdempotencyConflict) {
+		t.Fatalf("mapError(IDEMPOTENCY_CONFLICT) = %v, want ErrIdempotencyConflict", mapped)
+	}
+	if errors.Is(mapped, inofs.ErrInvalid) {
+		t.Fatalf("mapError(IDEMPOTENCY_CONFLICT) must not match ErrInvalid: %v", mapped)
+	}
+	if errno := inofs.ToErrno(mapped); errno != syscall.EINVAL {
+		t.Fatalf("ToErrno(ErrIdempotencyConflict) = %v, want EINVAL", errno)
+	}
+}
+
+func TestRemoteIdempotentReplayRevisionAndCommitAttrIsolation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("multi_batch_replay_never_advances_to_concurrent_writer_revision", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		srv.mu.Lock()
+		srv.caps.MaxBlockSize = 32
+		srv.caps.ChunkWindowSize = 64
+		srv.caps.MaxCommitWrites = 2
+		srv.readPlanLimit = 64
+		srv.mu.Unlock()
+
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "multi-replay.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		// Advance server past rev 2 (Writer B) with distinct size and payload.
+		writerB := bytes.Repeat([]byte("B"), 140)
+		writerBSize := int64(len(writerB))
+		writerBAttr, err := rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: writerB}}, &writerBSize)
+		if err != nil || writerBAttr.Revision <= 2 {
+			t.Fatalf("seed Writer B: attr=%+v err=%v", writerBAttr, err)
+		}
+		writerBRev := writerBAttr.Revision
+
+		// Replay a 2-batch strict-CAS write from rev 1: batch 0 replays CommittedRevision=2,
+		// so batch 1 MUST send ExpectedRevision=2 (NOT writerBRev!) and fail with ErrConflictRevision.
+		var (
+			mu        sync.Mutex
+			allocReqs []client.V2MetaAllocWriteRequest
+		)
+		srv.hookMu.Lock()
+		srv.beforeAllocWrite = func(w http.ResponseWriter, req client.V2MetaAllocWriteRequest) bool {
+			mu.Lock()
+			allocReqs = append(allocReqs, req)
+			mu.Unlock()
+			if req.IdempotencyKey == "wal-replay:b0" {
+				writeJSON(w, http.StatusOK, client.V2MetaAllocWriteResponse{
+					UploadID:          "up_replay_b0",
+					CommittedRevision: 2,
+				})
+				return true
+			}
+			return false
+		}
+		srv.hookMu.Unlock()
+
+		segs := []inofs.WriteSegment{
+			{Offset: 0, Data: bytes.Repeat([]byte("X"), 8)},
+			{Offset: 16, Data: bytes.Repeat([]byte("Y"), 8)},
+			{Offset: 32, Data: bytes.Repeat([]byte("Z"), 8)},
+		}
+		strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			ExpectedRevision: 1,
+			Strict:           true,
+			IdempotencyKey:   "wal-replay",
+		})
+		_, err = rfs.WriteSegments(strictCtx, attr.Ino, segs, nil)
+		if !errors.Is(err, inofs.ErrConflictRevision) {
+			t.Fatalf("multi-batch replay err = %v, want ErrConflictRevision", err)
+		}
+
+		mu.Lock()
+		if len(allocReqs) != 2 {
+			mu.Unlock()
+			t.Fatalf("alloc-write count = %d, want 2 (%+v)", len(allocReqs), allocReqs)
+		}
+		if allocReqs[0].ExpectedRevision != 1 || allocReqs[1].ExpectedRevision != 2 {
+			mu.Unlock()
+			t.Fatalf("expected revisions = [%d, %d], want [1, 2]", allocReqs[0].ExpectedRevision, allocReqs[1].ExpectedRevision)
+		}
+		mu.Unlock()
+
+		// nodeTable stays at writerBRev and Writer B's data is untouched.
+		if meta, ok := rfs.nodes.metaOf(attr.Ino); !ok || meta.revision != writerBRev || meta.size != writerBSize {
+			t.Fatalf("nodeTable after conflict = (ok=%v rev=%d size=%d), want (true %d %d)", ok, meta.revision, meta.size, writerBRev, writerBSize)
+		}
+		got := make([]byte, len(writerB))
+		n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, got)
+		if rerr != nil || n != len(writerB) || !bytes.Equal(got, writerB) {
+			t.Fatalf("Writer B data corrupted: n=%d err=%v", n, rerr)
+		}
+	})
+
+	t.Run("replay_getattr_error_still_returns_committed_revision", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "replay-getattr-err.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		srv.hookMu.Lock()
+		srv.beforeAllocWrite = func(w http.ResponseWriter, req client.V2MetaAllocWriteRequest) bool {
+			writeJSON(w, http.StatusOK, client.V2MetaAllocWriteResponse{
+				UploadID:          "up_done",
+				CommittedRevision: 2,
+			})
+			return true
+		}
+		srv.beforeGetAttr = func(w http.ResponseWriter, req client.V2MetaGetAttrRequest) bool {
+			writeV2Err(w, http.StatusNotFound, client.V2MetaErrCodeNotFound, 2, "unlinked later")
+			return true
+		}
+		srv.hookMu.Unlock()
+
+		payload := bytes.Repeat([]byte("A"), 96)
+		sz := int64(len(payload))
+		strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			ExpectedRevision: 1,
+			Strict:           true,
+			IdempotencyKey:   "wal-err-getattr",
+		})
+		got, err := rfs.WriteSegments(strictCtx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if err != nil {
+			t.Fatalf("WriteSegments replay with GetAttr error: %v", err)
+		}
+		if got.Ino != attr.Ino || got.Revision != 2 || got.Size != sz || got.Kind != inofs.KindRegular {
+			t.Fatalf("replay attr = %+v, want ino=%d rev=2 size=%d kind=regular", got, attr.Ino, sz)
+		}
+	})
+
+	t.Run("commit_write_nil_attr_returns_committed_revision_when_remote_moved_ahead", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "commit-nil-attr.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		nodeID, _ := rfs.NodeIDForIno(attr.Ino)
+
+		// Commit succeeds at rev 2 with Attr==nil, and another writer immediately advances
+		// server to rev 3 before the follow-up GetAttr executes.
+		srv.hookMu.Lock()
+		srv.beforeCommitWrite = func(w http.ResponseWriter, req client.V2MetaCommitWriteRequest) bool {
+			srv.mu.Lock()
+			n := srv.nodes[nodeID]
+			n.revision = 3
+			n.data = bytes.Repeat([]byte("B"), 120)
+			srv.mu.Unlock()
+			writeJSON(w, http.StatusOK, client.V2MetaCommitWriteResponse{
+				CommittedRevision: 2,
+				Attr:              nil,
+			})
+			return true
+		}
+		srv.hookMu.Unlock()
+
+		payload := bytes.Repeat([]byte("A"), 96)
+		sz := int64(len(payload))
+		committed, err := rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if err != nil {
+			t.Fatalf("WriteSegments: %v", err)
+		}
+		if committed.Ino != attr.Ino || committed.Revision != 2 || committed.Size != sz {
+			t.Fatalf("committed = (ino=%d rev=%d size=%d), want (%d 2 %d)", committed.Ino, committed.Revision, committed.Size, attr.Ino, sz)
+		}
+		if meta, ok := rfs.nodes.metaOf(attr.Ino); !ok || meta.revision != 3 || meta.size != 120 {
+			t.Fatalf("nodeTable after commit-write nil attr = (ok=%v rev=%d size=%d), want (true 3 120)", ok, meta.revision, meta.size)
+		}
+	})
+
+	t.Run("commit_write_attr_older_than_nodetable_returns_committed_revision", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "commit-older-attr.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		nodeID, _ := rfs.NodeIDForIno(attr.Ino)
+
+		// Pre-advance nodeTable to rev 3 (simulating a concurrent GetAttr/SSE).
+		rfs.nodes.intern(client.V2MetaAttr{
+			NodeID:        nodeID,
+			Kind:          client.V2MetaKindFile,
+			Size:          150,
+			Revision:      3,
+			Mode:          0o644,
+			StorageType:   "extent",
+			ContentLayout: "extent",
+		}, inofs.RootIno)
+
+		srv.hookMu.Lock()
+		srv.beforeCommitWrite = func(w http.ResponseWriter, req client.V2MetaCommitWriteRequest) bool {
+			writeJSON(w, http.StatusOK, client.V2MetaCommitWriteResponse{
+				CommittedRevision: 2,
+				Attr: &client.V2MetaAttr{
+					NodeID:        nodeID,
+					Kind:          client.V2MetaKindFile,
+					Size:          96,
+					Revision:      2,
+					Mode:          0o644,
+					StorageType:   "extent",
+					ContentLayout: "extent",
+				},
+			})
+			return true
+		}
+		srv.hookMu.Unlock()
+
+		payload := bytes.Repeat([]byte("A"), 96)
+		sz := int64(len(payload))
+		strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			ExpectedRevision: 1,
+			Strict:           true,
+		})
+		committed, err := rfs.WriteSegments(strictCtx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if err != nil {
+			t.Fatalf("WriteSegments: %v", err)
+		}
+		if committed.Revision != 2 || committed.Size != 96 {
+			t.Fatalf("committed = (rev=%d size=%d), want (2 96)", committed.Revision, committed.Size)
+		}
+		if meta, ok := rfs.nodes.metaOf(attr.Ino); !ok || meta.revision != 3 || meta.size != 150 {
+			t.Fatalf("nodeTable must stay at rev 3 size 150, got ok=%v rev=%d size=%d", ok, meta.revision, meta.size)
+		}
+	})
+}
+
+func TestRemoteTryPinInoAndAtomicLookupPinReceipt(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockV2Server(t)
+	rfs := newTestRemoteFS(t, srv, Config{Exclusive: true, MaxNodes: 1})
+
+	// Seed two files on server without keeping pins.
+	for _, name := range []string{"a.txt", "b.txt"} {
+		_, fh, err := rfs.Create(ctx, inofs.RootIno, name, 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create %s: %v", name, err)
+		}
+		_ = fh.Release(ctx)
+	}
+
+	// Lookup A with receipt -> atomically pinned before returning; Lookup B must NOT evict A!
+	receiptA := inofs.NewLookupPinReceipt()
+	attrA, err := rfs.Lookup(inofs.WithLookupPin(ctx, receiptA), inofs.RootIno, "a.txt")
+	if err != nil {
+		t.Fatalf("Lookup a.txt: %v", err)
+	}
+	if _, err := rfs.Lookup(ctx, inofs.RootIno, "b.txt"); err != nil {
+		t.Fatalf("Lookup b.txt: %v", err)
+	}
+	if _, err := rfs.GetAttr(ctx, attrA.Ino); err != nil {
+		t.Fatalf("GetAttr(A) while pinned via receipt failed (evicted!): %v", err)
+	}
+
+	// Root is always pinnable; 0 is never pinnable.
+	if !rfs.TryPinIno(inofs.RootIno) {
+		t.Fatal("TryPinIno(RootIno) = false, want true")
+	}
+	if rfs.TryPinIno(0) {
+		t.Fatal("TryPinIno(0) = true, want false")
+	}
+
+	// Release receipt pin on A -> next two unpinned lookups evict A cleanly, and TryPinIno(A) returns false.
+	receiptA.ReleaseAll(rfs)
+	if _, err := rfs.Lookup(ctx, inofs.RootIno, "b.txt"); err != nil {
+		t.Fatalf("Lookup b.txt: %v", err)
+	}
+	_, fhC, err := rfs.Create(ctx, inofs.RootIno, "c.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("Create c.txt: %v", err)
+	}
+	_ = fhC.Release(ctx)
+	if rfs.TryPinIno(attrA.Ino) {
+		t.Fatalf("TryPinIno(evicted A=%d) = true, want false", attrA.Ino)
+	}
+
+	// Create with receipt acquires 2 pins: releasing the file handle still keeps the receipt pin live!
+	receiptD := inofs.NewLookupPinReceipt()
+	attrD, fhD, err := rfs.Create(inofs.WithLookupPin(ctx, receiptD), inofs.RootIno, "d.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("Create d.txt with receipt: %v", err)
+	}
+	_ = fhD.Release(ctx) // drops file-handle pin only; receipt pin must still protect D!
+	if _, err := rfs.Lookup(ctx, inofs.RootIno, "b.txt"); err != nil {
+		t.Fatalf("Lookup b.txt: %v", err)
+	}
+	if _, err := rfs.Lookup(ctx, inofs.RootIno, "c.txt"); err != nil {
+		t.Fatalf("Lookup c.txt: %v", err)
+	}
+	if _, err := rfs.GetAttr(ctx, attrD.Ino); err != nil {
+		t.Fatalf("GetAttr(D) failed after Release while receipt pin held: %v", err)
+	}
+	if !receiptD.Take(attrD.Ino) {
+		t.Fatal("expected receiptD to record pin for D")
+	}
+	rfs.UnpinIno(attrD.Ino)
 }

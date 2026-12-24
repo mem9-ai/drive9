@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 	"github.com/mem9-ai/drive9/pkg/inofs"
 )
 
@@ -1161,12 +1162,15 @@ func TestRecoverSameNodeRevisionConflictPreservesNewerData(t *testing.T) {
 		}
 	})
 
-	t.Run("v1_wal_backward_compatibility_and_bad_versions", func(t *testing.T) {
+	t.Run("v1_wal_refuses_unversioned_node_and_recovers_excl_create_and_quarantines_bad_versions", func(t *testing.T) {
 		mem := inofs.NewMemFS()
 		cacheDir := t.TempDir()
 		stageDir := filepath.Join(cacheDir, "staging")
 
 		existingAttr, ef, _ := mem.Create(ctx, inofs.RootIno, "legacy-node.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if _, err := ef.WriteAt(ctx, 0, []byte("newer-remote-v2")); err != nil {
+			t.Fatalf("seed legacy-node.txt: %v", err)
+		}
 		_ = ef.Release(ctx)
 		nodeID, _ := mem.ResolveNodeID(existingAttr.Ino)
 		rootID, _ := mem.ResolveNodeID(inofs.RootIno)
@@ -1205,13 +1209,15 @@ func TestRecoverSameNodeRevisionConflictPreservesNewerData(t *testing.T) {
 		if err != nil {
 			t.Fatalf("new wb: %v", err)
 		}
-		if err := wb.Start(ctx); err != nil {
-			t.Fatalf("start wb on legacy v1 WALs: %v", err)
-		}
+		recErr := wb.Start(ctx)
 		t.Cleanup(func() { _ = wb.Stop(ctx) })
 
+		if !errors.Is(recErr, ErrRecoveryConflict) {
+			t.Fatalf("start wb on legacy v1 node WAL err = %v, want ErrRecoveryConflict", recErr)
+		}
+
 		rs := wb.RecoverStats()
-		if rs.RecoveredNodes != 1 || rs.RecoveredCreates != 1 || rs.CorruptFiles != 2 || wb.StagedCount() != 0 {
+		if rs.RecoveredNodes != 0 || rs.RecoveredCreates != 1 || rs.CorruptFiles != 2 || rs.FailedFiles != 1 || wb.StagedCount() != 1 {
 			t.Fatalf("unexpected v1 recovery stats: %+v staged=%d", rs, wb.StagedCount())
 		}
 		createdAttr, err := mem.Lookup(ctx, inofs.RootIno, "legacy-created.txt")
@@ -1219,8 +1225,9 @@ func TestRecoverSameNodeRevisionConflictPreservesNewerData(t *testing.T) {
 			t.Fatalf("lookup legacy-created.txt: %v", err)
 		}
 		raw, _ := mem.BatchRead(ctx, []uint64{existingAttr.Ino, createdAttr.Ino})
-		if string(raw[existingAttr.Ino]) != "legacy-v1" || string(raw[createdAttr.Ino]) != "created-v1" {
-			t.Fatalf("legacy v1 replay mismatch: node=%q created=%q", raw[existingAttr.Ino], raw[createdAttr.Ino])
+		if string(raw[existingAttr.Ino]) != "newer-remote-v2" || string(raw[createdAttr.Ino]) != "created-v1" {
+			t.Fatalf("legacy v1 replay mismatch: node=%q (want newer-remote-v2) created=%q (want created-v1)",
+				raw[existingAttr.Ino], raw[createdAttr.Ino])
 		}
 	})
 }
@@ -1638,5 +1645,842 @@ func TestTempInoExternalPinTransferredOnMaterializationAndUnpinnedOnForget(t *te
 	wb.UnpinIno(realSparse.Ino)
 	if mock.pinCount(realSparse.Ino) != 0 {
 		t.Fatalf("late UnpinIno after Stop corrupted pin count: %d", mock.pinCount(realSparse.Ino))
+	}
+}
+
+/* Round-3 Regression Tests: P0-1 OpID Rotation, P0-3 BaseRevision, FsyncDir, TryPinIno + LookupPinReceipt */
+
+func TestInFlightCommitWithNewerWriteRotatesStageOpID(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("inflight_oldA_committed_while_newA_fsynced_uses_fresh_opid", func(t *testing.T) {
+		mock := newCASMockFS()
+		cacheDir := t.TempDir()
+
+		seedAttr, seedF, err := mock.mem.Create(ctx, inofs.RootIno, "extent-newer.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		if _, err := seedF.WriteAt(ctx, 0, []byte("init")); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		_ = seedF.Release(ctx)
+		mock.setStorageType(seedAttr.Ino, "extent")
+		initAttr, _ := mock.mem.GetAttr(ctx, seedAttr.Ino) // rev 2
+
+		wb1, err := New(mock, Config{
+			Policy:              PolicyWriteBack,
+			SyncMode:            SyncInteractive,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb1: %v", err)
+		}
+		if err := wb1.Start(ctx); err != nil {
+			t.Fatalf("start wb1: %v", err)
+		}
+
+		// 1. Write "oldA" + interactive Fsync -> stages WAL with K1 and triggers bg flush.
+		if _, err := wb1.WriteAt(ctx, seedAttr.Ino, 0, []byte("oldA")); err != nil {
+			t.Fatalf("write oldA: %v", err)
+		}
+
+		// Intercept WriteSegments so oldA commits on remote (rev 2 -> rev 3), then
+		// pauses BEFORE flushLockedBuf returns to clear buf.inFlight.
+		committedOldA := make(chan struct{})
+		releaseOldA := make(chan struct{})
+		var oldAKey atomic.Value
+		mock.mu.Lock()
+		mock.onWriteSegs = func(wctx context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64) error {
+			opts, _ := inofs.WriteCASFrom(wctx)
+			oldAKey.Store(opts.IdempotencyKey)
+			// Commit oldA directly on remote (simulating server commit before response returns).
+			attr, werr := mock.mem.WriteSegments(wctx, ino, segments, expectedSize)
+			if werr != nil {
+				return werr
+			}
+			mock.mu.Lock()
+			mock.committedKeys[opts.IdempotencyKey] = attr
+			mock.mu.Unlock()
+			close(committedOldA)
+			<-releaseOldA
+			return io.ErrUnexpectedEOF
+		}
+		mock.mu.Unlock()
+
+		if err := wb1.Fsync(ctx, seedAttr.Ino, false); err != nil {
+			t.Fatalf("fsync oldA: %v", err)
+		}
+
+		// Wait for oldA to commit remotely while still paused in flushLockedBuf.
+		select {
+		case <-committedOldA:
+		case <-time.After(2 * time.Second):
+			close(releaseOldA)
+			t.Fatalf("timed out waiting for oldA commit")
+		}
+		k1, _ := oldAKey.Load().(string)
+		if k1 == "" {
+			close(releaseOldA)
+			t.Fatalf("expected non-empty idempotency key K1 for oldA")
+		}
+
+		// 2. While oldA is still inFlight, write "newA" + interactive Fsync!
+		if _, err := wb1.WriteAt(ctx, seedAttr.Ino, 0, []byte("newA")); err != nil {
+			close(releaseOldA)
+			t.Fatalf("write newA: %v", err)
+		}
+		if err := wb1.Fsync(ctx, seedAttr.Ino, false); err != nil {
+			close(releaseOldA)
+			t.Fatalf("fsync newA: %v", err)
+		}
+
+		// Inspect staged WAL on disk: OpID MUST be K2 != K1, BaseRevision == initAttr.Revision.
+		walFiles, _, err := wb1.stage.scanForRecovery()
+		if err != nil || len(walFiles) != 1 {
+			close(releaseOldA)
+			t.Fatalf("scanForRecovery: files=%v err=%v", walFiles, err)
+		}
+		rd, err := wb1.stage.verifyAndOpen(walFiles[0])
+		if err != nil {
+			close(releaseOldA)
+			t.Fatalf("verifyAndOpen: %v", err)
+		}
+		k2 := rd.meta.OpID
+		baseRev := rd.meta.BaseRevision
+		rd.close()
+		if k2 == "" || k2 == k1 {
+			close(releaseOldA)
+			t.Fatalf("WAL reused in-flight idempotency key: K2=%q K1=%q", k2, k1)
+		}
+		if baseRev != initAttr.Revision {
+			close(releaseOldA)
+			t.Fatalf("WAL BaseRevision = %d, want %d", baseRev, initAttr.Revision)
+		}
+
+		// 3. Simulate crash (cancel workers without draining) and restart.
+		wb1.bgCancel()
+		close(releaseOldA)
+		wb1.bgWG.Wait()
+
+		mock.mu.Lock()
+		mock.onWriteSegs = nil
+		mock.mu.Unlock()
+
+		wb2, err := New(mock, Config{
+			Policy:              PolicyWriteBack,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb2: %v", err)
+		}
+		recErr := wb2.Start(ctx)
+		t.Cleanup(func() { _ = wb2.Stop(ctx) })
+
+		// Restart replays K2 with ExpectedRevision=2 against remote rev 3 ("oldA"):
+		// MUST return ErrRecoveryConflict and keep WAL intact so "newA" is never lost!
+		if !errors.Is(recErr, ErrRecoveryConflict) || !errors.Is(recErr, inofs.ErrConflictRevision) {
+			t.Fatalf("Recover err = %v, want ErrRecoveryConflict wrapping ErrConflictRevision", recErr)
+		}
+		if wb2.StagedCount() != 1 {
+			t.Fatalf("expected WAL preserved on conflict, staged=%d", wb2.StagedCount())
+		}
+		raw, _ := mock.mem.BatchRead(ctx, []uint64{seedAttr.Ino})
+		if string(raw[seedAttr.Ino]) != "oldA" {
+			t.Fatalf("remote content = %q, want oldA", raw[seedAttr.Ino])
+		}
+	})
+
+	t.Run("failed_flush_without_new_mutations_preserves_idempotency_key", func(t *testing.T) {
+		mock := newCASMockFS()
+		cacheDir := t.TempDir()
+
+		seedAttr, seedF, err := mock.mem.Create(ctx, inofs.RootIno, "retry-same.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		_ = seedF.Release(ctx)
+
+		wb, err := New(mock, Config{
+			Policy:              PolicyWriteBack,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("start wb: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		if _, err := wb.WriteAt(ctx, seedAttr.Ino, 0, []byte("same-payload")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		mock.mu.Lock()
+		mock.onWriteSegs = func(context.Context, uint64, []inofs.WriteSegment, *int64) error {
+			return io.ErrUnexpectedEOF
+		}
+		mock.mu.Unlock()
+		if err := wb.Drain(ctx); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("first drain = %v, want EOF", err)
+		}
+
+		mock.mu.Lock()
+		mock.onWriteSegs = nil
+		mock.mu.Unlock()
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("second drain = %v", err)
+		}
+		calls := mock.recordedCalls()
+		if len(calls) < 2 {
+			t.Fatalf("expected >= 2 WriteSegments calls, got %d", len(calls))
+		}
+		k1 := calls[len(calls)-2].opts.IdempotencyKey
+		k2 := calls[len(calls)-1].opts.IdempotencyKey
+		if k1 == "" || k1 != k2 {
+			t.Fatalf("identical payload retry changed idempotency key: k1=%q k2=%q", k1, k2)
+		}
+	})
+
+	t.Run("replay_idempotency_conflict_returns_recovery_conflict_and_keeps_wal", func(t *testing.T) {
+		mock := newCASMockFS()
+		cacheDir := t.TempDir()
+		stageDir := filepath.Join(cacheDir, "staging")
+
+		seedAttr, seedF, err := mock.mem.Create(ctx, inofs.RootIno, "idem-conflict.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		_ = seedF.Release(ctx)
+		mock.setStorageType(seedAttr.Ino, "extent")
+
+		st, err := openStageStore(stageDir, nil)
+		if err != nil {
+			t.Fatalf("openStageStore: %v", err)
+		}
+		nodeID, _ := mock.ResolveNodeID(seedAttr.Ino)
+		if _, err := st.PersistStream(stageRecordMeta{
+			Kind:         stageKindNode,
+			NodeID:       nodeID,
+			Flags:        stageFlagHasBaseRev,
+			BaseRevision: seedAttr.Revision,
+			OpID:         newStageOpID(),
+			LogicalSize:  4,
+		}, []spanRef{{start: 0, length: 4, data: []byte("newA")}}); err != nil {
+			t.Fatalf("persist WAL: %v", err)
+		}
+
+		mock.mu.Lock()
+		mock.onWriteSegs = func(context.Context, uint64, []inofs.WriteSegment, *int64) error {
+			return inofs.ErrIdempotencyConflict
+		}
+		mock.mu.Unlock()
+
+		wb, err := New(mock, Config{
+			Policy:              PolicyWriteBack,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb: %v", err)
+		}
+		recErr := wb.Start(ctx)
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		if !errors.Is(recErr, ErrRecoveryConflict) || !errors.Is(recErr, inofs.ErrIdempotencyConflict) {
+			t.Fatalf("Recover err = %v, want ErrRecoveryConflict wrapping ErrIdempotencyConflict", recErr)
+		}
+		if wb.StagedCount() != 1 {
+			t.Fatalf("ErrIdempotencyConflict must preserve WAL, staged=%d", wb.StagedCount())
+		}
+	})
+}
+
+type failingGetAttrFS struct {
+	inofs.BaseFS
+	mem     *inofs.MemFS
+	fail    atomic.Bool
+	zeroRev atomic.Bool
+	err     error
+}
+
+var (
+	_ inofs.NodeIDResolver = (*failingGetAttrFS)(nil)
+	_ inofs.BatchWriter    = (*failingGetAttrFS)(nil)
+)
+
+func (f *failingGetAttrFS) ResolveNodeID(ino uint64) (string, bool) {
+	return f.mem.ResolveNodeID(ino)
+}
+
+func (f *failingGetAttrFS) InternNodeID(ctx context.Context, nodeID string) (uint64, error) {
+	return f.mem.InternNodeID(ctx, nodeID)
+}
+
+func (f *failingGetAttrFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+	if f.fail.Load() {
+		return inofs.Attr{}, f.err
+	}
+	attr, err := f.mem.GetAttr(ctx, ino)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	if f.zeroRev.Load() {
+		attr.Revision = 0
+	}
+	return attr, nil
+}
+
+func (f *failingGetAttrFS) WriteSegments(ctx context.Context, ino uint64, segs []inofs.WriteSegment, exp *int64) (inofs.Attr, error) {
+	return f.mem.WriteSegments(ctx, ino, segs, exp)
+}
+
+func TestMissingBaseRevisionFailsSafelyAndRefusesUnversionedWAL(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("getattr_504_fails_write_and_setattr_without_leaking_budget_or_staging_wal", func(t *testing.T) {
+		mem := inofs.NewMemFS()
+		err504 := errors.New("http 504 gateway timeout")
+		inner := &failingGetAttrFS{BaseFS: inofs.BaseFS{Inner: mem}, mem: mem, err: err504}
+		cacheDir := t.TempDir()
+		budget := membudget.New(1024*1024, membudget.ModeEnforce, nil)
+
+		seedAttr, sf, err := mem.Create(ctx, inofs.RootIno, "missing-base.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		if _, err := sf.WriteAt(ctx, 0, []byte("seed")); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		_ = sf.Release(ctx)
+
+		wb, err := New(inner, Config{
+			Policy:              PolicyWriteBack,
+			SyncMode:            SyncInteractive,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+			Budget:              budget,
+		})
+		if err != nil {
+			t.Fatalf("new wb: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("start wb: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		h, err := wb.Open(ctx, seedAttr.Ino, uint32(os.O_RDWR))
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = h.Release(ctx) }()
+
+		inner.fail.Store(true)
+		if _, err := h.WriteAt(ctx, 0, []byte("oldA")); !errors.Is(err, err504) {
+			t.Fatalf("WriteAt under GetAttr 504 err = %v, want 504", err)
+		}
+		sz := int64(2)
+		if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &sz}); !errors.Is(err, err504) {
+			t.Fatalf("SetAttr under GetAttr 504 err = %v, want 504", err)
+		}
+		if wb.StagedCount() != 0 {
+			t.Fatalf("expected 0 staged WAL files after failed base rev capture, got %d", wb.StagedCount())
+		}
+		if used := budget.UsedBy(membudget.ClassWriteBuffer); used != 0 {
+			t.Fatalf("budget leaked %d bytes on failed WriteAt", used)
+		}
+	})
+
+	t.Run("zero_revision_backend_refuses_to_stage_unversioned_node_wal", func(t *testing.T) {
+		mem := inofs.NewMemFS()
+		inner := &failingGetAttrFS{BaseFS: inofs.BaseFS{Inner: mem}, mem: mem}
+		inner.zeroRev.Store(true)
+		cacheDir := t.TempDir()
+
+		seedAttr, sf, err := mem.Create(ctx, inofs.RootIno, "zero-rev.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		_ = sf.Release(ctx)
+
+		wb, err := New(inner, Config{
+			Policy:              PolicyWriteBack,
+			SyncMode:            SyncInteractive,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("start wb: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		if _, err := wb.WriteAt(ctx, seedAttr.Ino, 0, []byte("oldA")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := wb.Fsync(ctx, seedAttr.Ino, false); err == nil {
+			t.Fatalf("Fsync unexpectedly succeeded without a trusted BaseRevision")
+		}
+		if wb.StagedCount() != 0 {
+			t.Fatalf("expected 0 unversioned WAL files on disk, got %d", wb.StagedCount())
+		}
+	})
+
+	t.Run("unversioned_v2_node_wal_refused_without_mutating_remote", func(t *testing.T) {
+		mock := newCASMockFS()
+		cacheDir := t.TempDir()
+		stageDir := filepath.Join(cacheDir, "staging")
+
+		seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "unversioned-v2.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		if _, err := sf.WriteAt(ctx, 0, []byte("newB")); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		_ = sf.Release(ctx)
+
+		st, err := openStageStore(stageDir, nil)
+		if err != nil {
+			t.Fatalf("openStageStore: %v", err)
+		}
+		nodeID, _ := mock.ResolveNodeID(seedAttr.Ino)
+		if _, err := st.PersistStream(stageRecordMeta{
+			Kind:         stageKindNode,
+			NodeID:       nodeID,
+			BaseRevision: 0,
+			OpID:         newStageOpID(),
+			LogicalSize:  4,
+		}, []spanRef{{start: 0, length: 4, data: []byte("oldA")}}); err != nil {
+			t.Fatalf("persist unversioned v2 WAL: %v", err)
+		}
+
+		wb, err := New(mock, Config{
+			Policy:              PolicyWriteBack,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb: %v", err)
+		}
+		recErr := wb.Start(ctx)
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		if !errors.Is(recErr, ErrRecoveryConflict) {
+			t.Fatalf("Recover err = %v, want ErrRecoveryConflict", recErr)
+		}
+		if mock.writeSegCount.Load() != 0 || mock.setAttrCount.Load() != 0 {
+			t.Fatalf("unversioned WAL issued mutating RPCs: writes=%d setattrs=%d",
+				mock.writeSegCount.Load(), mock.setAttrCount.Load())
+		}
+		if wb.StagedCount() != 1 {
+			t.Fatalf("unversioned WAL must be preserved on disk, staged=%d", wb.StagedCount())
+		}
+		raw, _ := mock.mem.BatchRead(ctx, []uint64{seedAttr.Ino})
+		if string(raw[seedAttr.Ino]) != "newB" {
+			t.Fatalf("remote overwritten by unversioned WAL: got %q, want newB", raw[seedAttr.Ino])
+		}
+	})
+}
+
+func TestFsyncDirMaterializesDeferredCreates(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	cacheDir := t.TempDir()
+
+	dirA, err := mem.Mkdir(ctx, inofs.RootIno, "dirA", 0o755)
+	if err != nil {
+		t.Fatalf("mkdir dirA: %v", err)
+	}
+	dirB, err := mem.Mkdir(ctx, inofs.RootIno, "dirB", 0o755)
+	if err != nil {
+		t.Fatalf("mkdir dirB: %v", err)
+	}
+
+	wb1, err := New(mem, Config{
+		Policy:              PolicyWriteBack,
+		Exclusive:           true,
+		FlushInterval:       time.Hour,
+		FlushDebounce:       time.Hour,
+		CacheDir:            cacheDir,
+		WriteCacheFreeRatio: -1,
+	})
+	if err != nil {
+		t.Fatalf("new wb1: %v", err)
+	}
+	if err := wb1.Start(ctx); err != nil {
+		t.Fatalf("start wb1: %v", err)
+	}
+
+	// Empty deferred create in dirA (no WriteAt, no Fsync, no WAL).
+	emptyAttr, emptyF, err := wb1.Create(ctx, dirA.Ino, "empty.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("create empty.txt: %v", err)
+	}
+	if !IsTempIno(emptyAttr.Ino) {
+		t.Fatalf("expected tempIno for empty.txt, got %d", emptyAttr.Ino)
+	}
+	_ = emptyF.Release(ctx)
+
+	// Unrelated deferred create in dirB must NOT be flushed by FsyncDir(dirA).
+	otherAttr, otherF, err := wb1.Create(ctx, dirB.Ino, "other.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("create other.txt: %v", err)
+	}
+	if !IsTempIno(otherAttr.Ino) {
+		t.Fatalf("expected tempIno for other.txt, got %d", otherAttr.Ino)
+	}
+	_ = otherF.Release(ctx)
+
+	// Confirm empty.txt is absent from Inner before FsyncDir.
+	if _, err := mem.Lookup(ctx, dirA.Ino, "empty.txt"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("expected empty.txt absent on Inner before FsyncDir, err=%v", err)
+	}
+
+	// FsyncDir(dirA) MUST materialize empty.txt directly onto Inner without flushing dirB.
+	if err := wb1.FsyncDir(ctx, dirA.Ino); err != nil {
+		t.Fatalf("FsyncDir(dirA): %v", err)
+	}
+	if _, err := mem.Lookup(ctx, dirA.Ino, "empty.txt"); err != nil {
+		t.Fatalf("empty.txt missing on Inner immediately after FsyncDir(dirA): %v", err)
+	}
+	if _, err := mem.Lookup(ctx, dirB.Ino, "other.txt"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("FsyncDir(dirA) unexpectedly flushed unrelated dirB: err=%v", err)
+	}
+
+	// Simulate crash without Drain; fresh WritebackFS restart must still see empty.txt.
+	wb1.bgCancel()
+	wb1.bgWG.Wait()
+
+	wb2, err := New(mem, Config{
+		Policy:              PolicyWriteBack,
+		Exclusive:           true,
+		CacheDir:            cacheDir,
+		WriteCacheFreeRatio: -1,
+	})
+	if err != nil {
+		t.Fatalf("new wb2: %v", err)
+	}
+	if err := wb2.Start(ctx); err != nil {
+		t.Fatalf("start wb2: %v", err)
+	}
+	t.Cleanup(func() { _ = wb2.Stop(ctx) })
+
+	gotAttr, err := wb2.Lookup(ctx, dirA.Ino, "empty.txt")
+	if err != nil || gotAttr.Size != 0 {
+		t.Fatalf("empty.txt after restart = %+v err=%v, want size 0", gotAttr, err)
+	}
+}
+
+type tryPinningMockFS struct {
+	*pinningMockFS
+	evicted map[uint64]bool
+}
+
+var (
+	_ inofs.TryInodePinner = (*tryPinningMockFS)(nil)
+	_ inofs.DirStreamFS    = (*tryPinningMockFS)(nil)
+)
+
+func newTryPinningMockFS() *tryPinningMockFS {
+	return &tryPinningMockFS{
+		pinningMockFS: newPinningMockFS(),
+		evicted:       make(map[uint64]bool),
+	}
+}
+
+func (p *tryPinningMockFS) setEvicted(ino uint64, evicted bool) {
+	p.mu.Lock()
+	if evicted {
+		p.evicted[ino] = true
+	} else {
+		delete(p.evicted, ino)
+	}
+	p.mu.Unlock()
+}
+
+func (p *tryPinningMockFS) TryPinIno(ino uint64) bool {
+	if ino <= inofs.RootIno {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.evicted[ino] {
+		return false
+	}
+	p.pins[ino]++
+	p.pinCalls++
+	return true
+}
+
+func (p *tryPinningMockFS) recordReceiptPin(ctx context.Context, ino uint64) {
+	if r := inofs.LookupPinFrom(ctx); r != nil && ino > inofs.RootIno {
+		p.PinIno(ino)
+		r.RecordPinned(ino)
+	}
+}
+
+func (p *tryPinningMockFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+	attr, err := p.mem.Lookup(ctx, parent, name)
+	if err == nil {
+		p.recordReceiptPin(ctx, attr.Ino)
+	}
+	return attr, err
+}
+
+func (p *tryPinningMockFS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
+	attr, f, err := p.mem.Create(ctx, parent, name, mode, flags)
+	if err == nil {
+		p.recordReceiptPin(ctx, attr.Ino)
+	}
+	return attr, f, err
+}
+
+func (p *tryPinningMockFS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
+	attr, err := p.mem.Mkdir(ctx, parent, name, mode)
+	if err == nil {
+		p.recordReceiptPin(ctx, attr.Ino)
+	}
+	return attr, err
+}
+
+func (p *tryPinningMockFS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
+	attr, err := p.mem.Symlink(ctx, parent, name, target)
+	if err == nil {
+		p.recordReceiptPin(ctx, attr.Ino)
+	}
+	return attr, err
+}
+
+func (p *tryPinningMockFS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
+	attr, err := p.mem.Link(ctx, ino, newParent, newName)
+	if err == nil {
+		p.recordReceiptPin(ctx, attr.Ino)
+	}
+	return attr, err
+}
+
+func (p *tryPinningMockFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+	entries, err := p.mem.ReadDir(ctx, ino)
+	if err == nil {
+		for _, e := range entries {
+			p.recordReceiptPin(ctx, e.Ino)
+		}
+	}
+	return entries, err
+}
+
+func (p *tryPinningMockFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+	entries, err := p.mem.ReadDir(ctx, ino)
+	if err != nil {
+		return inofs.DirPage{}, err
+	}
+	page, err := inofs.PaginateDirEntries(entries, cursor, limit)
+	if err == nil {
+		for _, e := range page.Entries {
+			p.recordReceiptPin(ctx, e.Ino)
+		}
+	}
+	return page, err
+}
+
+func (p *tryPinningMockFS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]inofs.BatchCreateResult, error) {
+	res, err := p.mem.BatchCreate(ctx, items)
+	if err == nil {
+		for _, r := range res {
+			if r.Err == nil {
+				p.recordReceiptPin(ctx, r.Attr.Ino)
+			}
+		}
+	}
+	return res, err
+}
+
+func TestWritebackTryPinInoAndLookupPinReceipt(t *testing.T) {
+	ctx := context.Background()
+	mock := newTryPinningMockFS()
+
+	wb, err := New(mock, Config{
+		Policy:              PolicyWriteBack,
+		Exclusive:           true,
+		FlushInterval:       time.Hour,
+		FlushDebounce:       time.Hour,
+		WriteCacheFreeRatio: -1,
+	})
+	if err != nil {
+		t.Fatalf("new wb: %v", err)
+	}
+	if err := wb.Start(ctx); err != nil {
+		t.Fatalf("start wb: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+	// 1. Discoverable via inofs.As[inofs.TryInodePinner].
+	tp, ok := inofs.As[inofs.TryInodePinner](wb)
+	if !ok || tp != wb {
+		t.Fatalf("expected inofs.As[TryInodePinner](wb) == wb, got ok=%v tp=%v", ok, tp)
+	}
+	if !wb.TryPinIno(0) || !wb.TryPinIno(inofs.RootIno) {
+		t.Fatalf("TryPinIno(<= RootIno) must return true")
+	}
+
+	// 2. Deferred Create with LookupPinReceipt acquires tempIno pin atomically;
+	// Deferred Lookup with LookupPinReceipt acquires a second pin; both transfer
+	// cleanly to realIno on materialization and release cleanly via UnpinIno(tempIno).
+	rCreate := inofs.NewLookupPinReceipt()
+	tempAttr, tempF, err := wb.Create(inofs.WithLookupPin(ctx, rCreate), inofs.RootIno, "def-receipt.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("deferred create: %v", err)
+	}
+	if !IsTempIno(tempAttr.Ino) {
+		t.Fatalf("expected tempIno, got %d", tempAttr.Ino)
+	}
+	if !rCreate.Take(tempAttr.Ino) {
+		t.Fatalf("expected LookupPinReceipt to record deferred Create tempIno")
+	}
+	rCreate.ReleaseAll(wb)
+
+	rLookup := inofs.NewLookupPinReceipt()
+	lookedAttr, err := wb.Lookup(inofs.WithLookupPin(ctx, rLookup), inofs.RootIno, "def-receipt.txt")
+	if err != nil || lookedAttr.Ino != tempAttr.Ino {
+		t.Fatalf("deferred lookup: attr=%+v err=%v", lookedAttr, err)
+	}
+	if !rLookup.Take(tempAttr.Ino) {
+		t.Fatalf("expected LookupPinReceipt to record deferred Lookup tempIno")
+	}
+	rLookup.ReleaseAll(wb)
+
+	// TryPinIno on live unmaterialized tempIno succeeds.
+	if !wb.TryPinIno(tempAttr.Ino) {
+		t.Fatalf("TryPinIno on live tempIno returned false")
+	}
+	// Release file handle and materialize; 3 external pins transferred -> underlying pinCount == 1.
+	_ = tempF.Release(ctx)
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	realAttr, err := mock.mem.Lookup(ctx, inofs.RootIno, "def-receipt.txt")
+	if err != nil {
+		t.Fatalf("lookup materialized: %v", err)
+	}
+	if mock.pinCount(realAttr.Ino) != 1 {
+		t.Fatalf("materialized realIno pinCount = %d, want 1", mock.pinCount(realAttr.Ino))
+	}
+
+	// Lookup after materialization with LookupPinReceipt adopts inner pin under visible tempIno
+	// without double-pinning mock!
+	rPost := inofs.NewLookupPinReceipt()
+	postAttr, err := wb.Lookup(inofs.WithLookupPin(ctx, rPost), inofs.RootIno, "def-receipt.txt")
+	if err != nil || postAttr.Ino != tempAttr.Ino {
+		t.Fatalf("post-mat lookup: attr=%+v err=%v", postAttr, err)
+	}
+	if !rPost.Take(tempAttr.Ino) {
+		t.Fatalf("expected LookupPinReceipt to record visible tempIno after materialization")
+	}
+	rPost.ReleaseAll(wb)
+	if mock.pinCount(realAttr.Ino) != 1 {
+		t.Fatalf("post-mat lookup double-pinned mock: pinCount = %d, want 1", mock.pinCount(realAttr.Ino))
+	}
+
+	// Unpin all 4 external pins via tempIno -> underlying pin drops to 0 cleanly!
+	for i := range 3 {
+		wb.UnpinIno(tempAttr.Ino)
+		if mock.pinCount(realAttr.Ino) != 1 {
+			t.Fatalf("after unpin %d expected pinCount 1, got %d", i+1, mock.pinCount(realAttr.Ino))
+		}
+	}
+	wb.UnpinIno(tempAttr.Ino)
+	if mock.pinCount(realAttr.Ino) != 0 || mock.totalPinned() != 0 {
+		t.Fatalf("after final unpin expected 0 pins, got pin=%d total=%d", mock.pinCount(realAttr.Ino), mock.totalPinned())
+	}
+
+	// 3. TryPinIno on evicted materialized tempIno / realIno returns false without pinning.
+	mock.setEvicted(realAttr.Ino, true)
+	if wb.TryPinIno(tempAttr.Ino) || wb.TryPinIno(realAttr.Ino) {
+		t.Fatalf("TryPinIno must return false when inner node table evicted the inode")
+	}
+	if mock.totalPinned() != 0 {
+		t.Fatalf("failed TryPinIno leaked pins: %d", mock.totalPinned())
+	}
+	mock.setEvicted(realAttr.Ino, false)
+	if !wb.TryPinIno(tempAttr.Ino) {
+		t.Fatalf("TryPinIno must return true when inner node is live")
+	}
+	if mock.pinCount(realAttr.Ino) != 1 {
+		t.Fatalf("TryPinIno pinCount = %d, want 1", mock.pinCount(realAttr.Ino))
+	}
+	wb.UnpinIno(tempAttr.Ino)
+	if mock.totalPinned() != 0 {
+		t.Fatalf("after unpin expected 0 pins, got %d", mock.totalPinned())
+	}
+
+	// 4. TryPinIno on unlinked tempIno returns false.
+	unlinkedAttr, uf, err := wb.Create(ctx, inofs.RootIno, "to-unlink.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("create to-unlink: %v", err)
+	}
+	_ = uf.Release(ctx)
+	if err := wb.Unlink(ctx, inofs.RootIno, "to-unlink.txt"); err != nil {
+		t.Fatalf("unlink to-unlink: %v", err)
+	}
+	if wb.TryPinIno(unlinkedAttr.Ino) {
+		t.Fatalf("TryPinIno on unlinked tempIno must return false")
+	}
+
+	// 5. Mkdir, Symlink, Link, ReadDir, and ReadDirPage with LookupPinReceipt:
+	// zero pin leaks after ReleaseAll(wb).
+	rDir := inofs.NewLookupPinReceipt()
+	dirAttr, err := wb.Mkdir(inofs.WithLookupPin(ctx, rDir), inofs.RootIno, "pin-dir", 0o755)
+	if err != nil || !rDir.Take(dirAttr.Ino) {
+		t.Fatalf("Mkdir with receipt: attr=%+v err=%v", dirAttr, err)
+	}
+	if mock.pinCount(dirAttr.Ino) != 1 {
+		t.Fatalf("Mkdir pinCount = %d, want 1", mock.pinCount(dirAttr.Ino))
+	}
+	wb.UnpinIno(dirAttr.Ino)
+
+	rSym := inofs.NewLookupPinReceipt()
+	symAttr, err := wb.Symlink(inofs.WithLookupPin(ctx, rSym), inofs.RootIno, "pin-sym", "def-receipt.txt")
+	if err != nil || !rSym.Take(symAttr.Ino) {
+		t.Fatalf("Symlink with receipt: attr=%+v err=%v", symAttr, err)
+	}
+	wb.UnpinIno(symAttr.Ino)
+
+	rLink := inofs.NewLookupPinReceipt()
+	linkAttr, err := wb.Link(inofs.WithLookupPin(ctx, rLink), tempAttr.Ino, inofs.RootIno, "pin-link")
+	if err != nil || !rLink.Take(linkAttr.Ino) {
+		t.Fatalf("Link with receipt: attr=%+v err=%v", linkAttr, err)
+	}
+	wb.UnpinIno(linkAttr.Ino)
+
+	rRD := inofs.NewLookupPinReceipt()
+	entries, err := wb.ReadDir(inofs.WithLookupPin(ctx, rRD), inofs.RootIno)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("ReadDir with receipt: len=%d err=%v", len(entries), err)
+	}
+	rRD.ReleaseAll(wb)
+
+	rPage := inofs.NewLookupPinReceipt()
+	page, err := wb.ReadDirPage(inofs.WithLookupPin(ctx, rPage), inofs.RootIno, "", 2)
+	if err != nil || len(page.Entries) != 2 {
+		t.Fatalf("ReadDirPage with receipt: len=%d err=%v", len(page.Entries), err)
+	}
+	rPage.ReleaseAll(wb)
+
+	if mock.totalPinned() != 0 {
+		t.Fatalf("LookupPinReceipt operations leaked %d pins on mock", mock.totalPinned())
 	}
 }

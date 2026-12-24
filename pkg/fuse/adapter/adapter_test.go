@@ -778,3 +778,493 @@ func TestAdapterInodePinnerLookupForgetAndStop(t *testing.T) {
 		t.Fatalf("after post-Stop Forget: pinCount=%d, want 0", got)
 	}
 }
+
+// evictingMax1FS simulates a remote.FS node table with MaxNodes=1, implementing
+// inofs.TryInodePinner and atomic LookupPinReceipt pinning under its table lock.
+type evictingMax1FS struct {
+	inofs.BaseFS
+
+	mu        sync.Mutex
+	maxNodes  int
+	nextIno   uint64
+	files     map[string][]byte
+	byIno     map[uint64]string
+	byName    map[string]uint64
+	pins      map[uint64]int
+	lruOrder  []uint64 // oldest first; contains ONLY unpinned non-root inodes
+	afterLook func(name string, ino uint64)
+}
+
+var _ inofs.TryInodePinner = (*evictingMax1FS)(nil)
+
+func newEvictingMax1FS(files map[string][]byte) *evictingMax1FS {
+	cp := make(map[string][]byte, len(files))
+	for k, v := range files {
+		cp[k] = append([]byte(nil), v...)
+	}
+	return &evictingMax1FS{
+		BaseFS:   inofs.BaseFS{Inner: inofs.NewMemFS()},
+		maxNodes: 1,
+		nextIno:  2,
+		files:    cp,
+		byIno:    make(map[uint64]string),
+		byName:   make(map[string]uint64),
+		pins:     make(map[uint64]int),
+	}
+}
+
+func (f *evictingMax1FS) removeLRULocked(ino uint64) {
+	for i, cur := range f.lruOrder {
+		if cur == ino {
+			f.lruOrder = append(f.lruOrder[:i], f.lruOrder[i+1:]...)
+			return
+		}
+	}
+}
+
+func (f *evictingMax1FS) evictLocked() {
+	for len(f.lruOrder) > f.maxNodes {
+		victim := f.lruOrder[0]
+		f.lruOrder = f.lruOrder[1:]
+		if f.pins[victim] > 0 {
+			continue
+		}
+		if name, ok := f.byIno[victim]; ok {
+			delete(f.byIno, victim)
+			if f.byName[name] == victim {
+				delete(f.byName, name)
+			}
+		}
+	}
+}
+
+func (f *evictingMax1FS) internLocked(name string, pin bool) uint64 {
+	if ino, ok := f.byName[name]; ok {
+		if pin {
+			f.pins[ino]++
+			f.removeLRULocked(ino)
+		} else if f.pins[ino] == 0 {
+			f.removeLRULocked(ino)
+			f.lruOrder = append(f.lruOrder, ino)
+		}
+		return ino
+	}
+	ino := f.nextIno
+	f.nextIno++
+	f.byIno[ino] = name
+	f.byName[name] = ino
+	if pin {
+		f.pins[ino] = 1
+	} else {
+		f.lruOrder = append(f.lruOrder, ino)
+		f.evictLocked()
+	}
+	return ino
+}
+
+func (f *evictingMax1FS) PinIno(ino uint64) {
+	if ino <= inofs.RootIno {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.byIno[ino]; !ok {
+		return
+	}
+	f.pins[ino]++
+	f.removeLRULocked(ino)
+}
+
+func (f *evictingMax1FS) TryPinIno(ino uint64) bool {
+	if ino == 0 {
+		return false
+	}
+	if ino == inofs.RootIno {
+		return true
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.byIno[ino]; !ok {
+		return false
+	}
+	f.pins[ino]++
+	f.removeLRULocked(ino)
+	return true
+}
+
+func (f *evictingMax1FS) UnpinIno(ino uint64) {
+	if ino <= inofs.RootIno {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pins[ino] <= 0 {
+		return
+	}
+	f.pins[ino]--
+	if f.pins[ino] == 0 {
+		if _, ok := f.byIno[ino]; ok {
+			f.lruOrder = append(f.lruOrder, ino)
+			f.evictLocked()
+		}
+	}
+}
+
+func (f *evictingMax1FS) pinCount(ino uint64) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pins[ino]
+}
+
+func (f *evictingMax1FS) isLive(ino uint64) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.byIno[ino]
+	return ok
+}
+
+func (f *evictingMax1FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+	if name == "." || name == ".." {
+		return inofs.Attr{Ino: inofs.RootIno, Kind: inofs.KindDir, Mode: 0o755, Nlink: 2, Revision: 1}, nil
+	}
+	f.mu.Lock()
+	data, ok := f.files[name]
+	if !ok {
+		f.mu.Unlock()
+		return inofs.Attr{}, inofs.ErrNotFound
+	}
+	receipt := inofs.LookupPinFrom(ctx)
+	ino := f.internLocked(name, receipt != nil)
+	if receipt != nil && ino > inofs.RootIno {
+		receipt.RecordPinned(ino)
+	}
+	hook := f.afterLook
+	f.mu.Unlock()
+
+	if hook != nil {
+		hook(name, ino)
+	}
+	return inofs.Attr{
+		Ino:      ino,
+		Kind:     inofs.KindRegular,
+		Size:     int64(len(data)),
+		Mode:     0o644,
+		Nlink:    1,
+		Revision: 1,
+	}, nil
+}
+
+func (f *evictingMax1FS) GetAttr(_ context.Context, ino uint64) (inofs.Attr, error) {
+	if ino == inofs.RootIno {
+		return inofs.Attr{Ino: inofs.RootIno, Kind: inofs.KindDir, Mode: 0o755, Nlink: 2, Revision: 1}, nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name, ok := f.byIno[ino]
+	if !ok {
+		return inofs.Attr{}, inofs.ErrStale
+	}
+	return inofs.Attr{
+		Ino:      ino,
+		Kind:     inofs.KindRegular,
+		Size:     int64(len(f.files[name])),
+		Mode:     0o644,
+		Nlink:    1,
+		Revision: 1,
+	}, nil
+}
+
+func (f *evictingMax1FS) Open(_ context.Context, ino uint64, _ uint32) (inofs.File, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.byIno[ino]; !ok {
+		return nil, inofs.ErrStale
+	}
+	f.pins[ino]++
+	f.removeLRULocked(ino)
+	return &evictingMax1File{fs: f, ino: ino}, nil
+}
+
+func (f *evictingMax1FS) ReadDir(_ context.Context, ino uint64) ([]inofs.DirEntry, error) {
+	if ino != inofs.RootIno {
+		return nil, inofs.ErrNotDir
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]inofs.DirEntry, 0, len(f.files))
+	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
+		data, ok := f.files[name]
+		if !ok {
+			continue
+		}
+		// ReadDir interns WITHOUT pinning, just like remote.FS.ReadDirPage!
+		childIno := f.internLocked(name, false)
+		attr := inofs.Attr{
+			Ino:      childIno,
+			Kind:     inofs.KindRegular,
+			Size:     int64(len(data)),
+			Mode:     0o644,
+			Nlink:    1,
+			Revision: 1,
+		}
+		out = append(out, inofs.DirEntry{
+			Ino:  childIno,
+			Name: name,
+			Kind: inofs.KindRegular,
+			Attr: &attr,
+		})
+	}
+	return out, nil
+}
+
+type evictingMax1File struct {
+	fs          *evictingMax1FS
+	ino         uint64
+	releaseOnce sync.Once
+}
+
+func (h *evictingMax1File) Ino() uint64 { return h.ino }
+func (h *evictingMax1File) ReadAt(_ context.Context, off int64, dst []byte) (int, error) {
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	name, ok := h.fs.byIno[h.ino]
+	if !ok {
+		return 0, inofs.ErrStale
+	}
+	data := h.fs.files[name]
+	if off >= int64(len(data)) {
+		return 0, nil
+	}
+	return copy(dst, data[off:]), nil
+}
+func (h *evictingMax1File) WriteAt(context.Context, int64, []byte) (int, error) {
+	return 0, inofs.ErrReadOnly
+}
+func (h *evictingMax1File) Flush(context.Context) error        { return nil }
+func (h *evictingMax1File) Fsync(context.Context, bool) error  { return nil }
+func (h *evictingMax1File) Release(context.Context) error {
+	h.releaseOnce.Do(func() { h.fs.UnpinIno(h.ino) })
+	return nil
+}
+
+func TestAdapterAtomicLookupPinHandoffMaxNodes1Race(t *testing.T) {
+	ctx := context.Background()
+	backend := newEvictingMax1FS(map[string][]byte{
+		"a.txt": []byte("alpha"),
+		"b.txt": []byte("bravo"),
+		"c.txt": []byte("charlie"),
+	})
+
+	// Pause right after inner Lookup("a.txt") returns — BEFORE Adapter calls
+	// notifyEntryLookupWithReceipt — and run Lookup("b.txt") + Lookup("c.txt")
+	// concurrently to force LRU eviction with MaxNodes=1!
+	lookupAReturned := make(chan struct{})
+	releaseLookupA := make(chan struct{})
+	var gateOnce sync.Once
+	backend.afterLook = func(name string, _ uint64) {
+		if name == "a.txt" {
+			gateOnce.Do(func() {
+				close(lookupAReturned)
+				<-releaseLookupA
+			})
+		}
+	}
+
+	cfs := cache.New(backend, cache.Config{
+		Exclusive: true,
+		AttrTTL:   time.Minute,
+		EntryTTL:  time.Minute,
+		DirTTL:    time.Minute,
+	})
+	a := New(cfs, Config{FSName: "drive9-max1-race-test", Exclusive: true})
+	if err := a.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Stop(ctx) })
+
+	// 1. Start Adapter.Lookup("a.txt") and wait until inner Lookup("a.txt") has returned.
+	var (
+		outA gofuse.EntryOut
+		stA  gofuse.Status
+		wg   sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		stA = a.Lookup(nil, &gofuse.InHeader{NodeId: inofs.RootIno}, "a.txt", &outA)
+	}()
+
+	select {
+	case <-lookupAReturned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Lookup(a.txt) barrier")
+	}
+
+	// 2. While Lookup(a.txt) is paused before notifyEntryLookupWithReceipt, run
+	//    unpinned backend Lookups for b.txt and c.txt (forcing LRU eviction under MaxNodes=1).
+	if _, err := backend.Lookup(ctx, inofs.RootIno, "b.txt"); err != nil {
+		close(releaseLookupA)
+		t.Fatalf("concurrent Lookup(b.txt): %v", err)
+	}
+	if _, err := backend.Lookup(ctx, inofs.RootIno, "c.txt"); err != nil {
+		close(releaseLookupA)
+		t.Fatalf("concurrent Lookup(c.txt): %v", err)
+	}
+
+	// 3. Unblock Lookup(a.txt) and verify A was NEVER evicted!
+	close(releaseLookupA)
+	wg.Wait()
+	if stA != gofuse.OK {
+		t.Fatalf("Lookup(a.txt) = %v, want OK", stA)
+	}
+	inoA := outA.NodeId
+	if got := backend.pinCount(inoA); got != 1 {
+		t.Fatalf("after Lookup(a.txt): pinCount=%d, want 1", got)
+	}
+
+	// 4. GetAttr(A) and Open(A) + Read(A) MUST succeed (NO ESTALE!).
+	var attrA gofuse.AttrOut
+	if st := a.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: inoA}}, &attrA); st != gofuse.OK {
+		t.Fatalf("GetAttr(A) = %v, want OK (must not be ESTALE)", st)
+	}
+	var openOut gofuse.OpenOut
+	if st := a.Open(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: inoA}, Flags: uint32(os.O_RDONLY)}, &openOut); st != gofuse.OK {
+		t.Fatalf("Open(A) = %v, want OK (must not be ESTALE)", st)
+	}
+	a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: inoA}, Fh: openOut.Fh})
+
+	// 5. Second Lookup(a.txt) hits CacheFS -> TryPinIno -> Adapter releases redundant
+	//    pre-pin so backend pinCount remains 1 while nlookup becomes 2.
+	var outA2 gofuse.EntryOut
+	if st := a.Lookup(nil, &gofuse.InHeader{NodeId: inofs.RootIno}, "a.txt", &outA2); st != gofuse.OK || outA2.NodeId != inoA {
+		t.Fatalf("second Lookup(a.txt) = (%v, ino=%d), want (OK, %d)", st, outA2.NodeId, inoA)
+	}
+	if got := backend.pinCount(inoA); got != 1 {
+		t.Fatalf("after 2nd Lookup(a.txt): pinCount=%d, want 1 (no redundant pin leak)", got)
+	}
+
+	// 6. Forget(A, 2) releases the pin cleanly so A can be evicted afterward.
+	a.Forget(inoA, 2)
+	if got := backend.pinCount(inoA); got != 0 {
+		t.Fatalf("after Forget(A, 2): pinCount=%d, want 0", got)
+	}
+	// Evict A by touching b.txt and c.txt unpinned.
+	_, _ = backend.Lookup(ctx, inofs.RootIno, "b.txt")
+	_, _ = backend.Lookup(ctx, inofs.RootIno, "c.txt")
+	if backend.isLive(inoA) {
+		t.Fatalf("expected evicted A (ino=%d) to leave node table after Forget", inoA)
+	}
+
+	// 7. CacheFS.Lookup hit on the now-evicted A MUST detect TryPinIno==false and re-intern cleanly!
+	var outA3 gofuse.EntryOut
+	if st := a.Lookup(nil, &gofuse.InHeader{NodeId: inofs.RootIno}, "a.txt", &outA3); st != gofuse.OK {
+		t.Fatalf("post-eviction Lookup(a.txt) = %v, want OK", st)
+	}
+	if outA3.NodeId == inoA {
+		t.Fatalf("post-eviction Lookup returned stale evicted ino %d", outA3.NodeId)
+	}
+	if !backend.isLive(outA3.NodeId) || backend.pinCount(outA3.NodeId) != 1 {
+		t.Fatalf("re-interned A (ino=%d): live=%v pinCount=%d, want true, 1", outA3.NodeId, backend.isLive(outA3.NodeId), backend.pinCount(outA3.NodeId))
+	}
+	a.Forget(outA3.NodeId, 1)
+}
+
+func TestAdapterReadDirPlusReinternsEvictedAndNoPinLeakOnFullBuffer(t *testing.T) {
+	ctx := context.Background()
+	backend := newEvictingMax1FS(map[string][]byte{
+		"a.txt": []byte("alpha"),
+		"b.txt": []byte("bravo"),
+		"c.txt": []byte("charlie"),
+	})
+	cfs := cache.New(backend, cache.Config{
+		Exclusive: true,
+		AttrTTL:   time.Minute,
+		EntryTTL:  time.Minute,
+		DirTTL:    time.Minute,
+	})
+	a := New(cfs, Config{FSName: "drive9-rdp-pin-test", Exclusive: true})
+	if err := a.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Stop(ctx) })
+
+	// OpenDir calls ReadDir without pinning; with MaxNodes=1, a.txt and b.txt are
+	// evicted by the time c.txt is interned!
+	var dirOut gofuse.OpenOut
+	if st := a.OpenDir(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: inofs.RootIno}}, &dirOut); st != gofuse.OK {
+		t.Fatalf("OpenDir: %v", st)
+	}
+
+	// Find the exact buffer size that fits ".", "..", and "a.txt", then rejects "b.txt".
+	var exact3Len int
+	for sz := 64; sz <= 4096; sz += 8 {
+		probe := gofuse.NewDirEntryList(make([]byte, sz), 0)
+		ok1 := probe.AddDirLookupEntry(gofuse.DirEntry{Ino: 1, Name: ".", Mode: syscall.S_IFDIR, Off: 1}) != nil
+		ok2 := ok1 && probe.AddDirLookupEntry(gofuse.DirEntry{Ino: 1, Name: "..", Mode: syscall.S_IFDIR, Off: 2}) != nil
+		ok3 := ok2 && probe.AddDirLookupEntry(gofuse.DirEntry{Ino: 2, Name: "a.txt", Mode: syscall.S_IFREG, Off: 3}) != nil
+		ok4 := ok3 && probe.AddDirLookupEntry(gofuse.DirEntry{Ino: 3, Name: "b.txt", Mode: syscall.S_IFREG, Off: 4}) != nil
+		if ok3 && !ok4 {
+			exact3Len = sz
+			break
+		}
+	}
+	if exact3Len == 0 {
+		t.Fatal("failed to determine 3-entry DirEntryList buffer size")
+	}
+
+	smallBuf := make([]byte, exact3Len)
+	dlist1 := gofuse.NewDirEntryList(smallBuf, 0)
+	if st := a.ReadDirPlus(nil, &gofuse.ReadIn{InHeader: gofuse.InHeader{NodeId: inofs.RootIno}, Fh: dirOut.Fh, Offset: 0}, dlist1); st != gofuse.OK {
+		t.Fatalf("ReadDirPlus(small): %v", st)
+	}
+	if dlist1.Offset != 3 {
+		t.Fatalf("small ReadDirPlus offset = %d, want 3 ('.', '..', 'a.txt')", dlist1.Offset)
+	}
+
+	// Only a.txt should be pinned; b.txt was rejected by full buffer and MUST NOT leak a pin!
+	backend.mu.Lock()
+	inoA := backend.byName["a.txt"]
+	inoB := backend.byName["b.txt"]
+	pinA := backend.pins[inoA]
+	pinB := backend.pins[inoB]
+	backend.mu.Unlock()
+	if inoA == 0 || pinA != 1 {
+		t.Fatalf("a.txt after partial ReadDirPlus: ino=%d pin=%d, want live & pin=1", inoA, pinA)
+	}
+	if pinB != 0 {
+		t.Fatalf("buffer-full rejected b.txt leaked pin: pinCount=%d, want 0", pinB)
+	}
+
+	// Second ReadDirPlus from Offset=3 emits "b.txt" and "c.txt" cleanly and pins both!
+	bigBuf := make([]byte, 4096)
+	dlist2 := gofuse.NewDirEntryList(bigBuf, dlist1.Offset)
+	if st := a.ReadDirPlus(nil, &gofuse.ReadIn{InHeader: gofuse.InHeader{NodeId: inofs.RootIno}, Fh: dirOut.Fh, Offset: dlist1.Offset}, dlist2); st != gofuse.OK {
+		t.Fatalf("ReadDirPlus(rest): %v", st)
+	}
+	if dlist2.Offset != 5 {
+		t.Fatalf("rest ReadDirPlus offset = %d, want 5", dlist2.Offset)
+	}
+
+	// All three entries MUST now be live and pinned (no ESTALE on GetAttr!).
+	backend.mu.Lock()
+	finalInos := map[string]uint64{
+		"a.txt": backend.byName["a.txt"],
+		"b.txt": backend.byName["b.txt"],
+		"c.txt": backend.byName["c.txt"],
+	}
+	backend.mu.Unlock()
+	for name, ino := range finalInos {
+		if ino == 0 || backend.pinCount(ino) != 1 {
+			t.Fatalf("%s after ReadDirPlus: ino=%d pinCount=%d, want live & 1", name, ino, backend.pinCount(ino))
+		}
+		var attrOut gofuse.AttrOut
+		if st := a.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: ino}}, &attrOut); st != gofuse.OK {
+			t.Fatalf("GetAttr(%s, ino=%d) = %v, want OK", name, ino, st)
+		}
+		a.Forget(ino, 1)
+		if got := backend.pinCount(ino); got != 0 {
+			t.Fatalf("after Forget(%s): pinCount=%d, want 0", name, got)
+		}
+	}
+	a.ReleaseDir(&gofuse.ReleaseIn{Fh: dirOut.Fh})
+}
