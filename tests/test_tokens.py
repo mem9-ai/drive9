@@ -1,4 +1,4 @@
-"""Exercise the token case after an issue commits but its response is lost."""
+"""Exercise owner-list validation and cleanup after a lost token response."""
 
 import io
 import json
@@ -15,12 +15,14 @@ CASE = Path(__file__).parent / "cases/drive9/api/tokens.t"
 SCRIPT = CASE.read_text().split("<<", 1)[1].split("\n", 1)[1].rsplit("\nPY\n", 1)[0]
 
 
-class TokenCleanupTest(unittest.TestCase):
-    def run_issue(self, pages):
+class TokenListTest(unittest.TestCase):
+    def run_issue(self, pages, *, lost_response=True, expected_error="500"):
         issued, reads, deleted = [], [], []
 
         def respond(req):
             url = urlsplit(req.full_url)
+            if req.get_header("Authorization") == "Bearer fixture-scoped":
+                return 403, {}
             if req.method == "POST":
                 if not req.has_header("Authorization"):
                     return 401, {}
@@ -28,7 +30,9 @@ class TokenCleanupTest(unittest.TestCase):
                 if "subject" not in body:
                     return 400, {}
                 issued.append(body["subject"])
-                return 500, {}
+                if lost_response:
+                    return 500, {}
+                return 201, dict(token_id="new", token="fixture-scoped", scope_kind="fs_scoped")
             if req.method == "DELETE":
                 deleted.append(url.path)
                 return 200, {}
@@ -49,10 +53,19 @@ class TokenCleanupTest(unittest.TestCase):
             "-", "https://fixture.invalid"
         ]), patch("urllib.request.urlopen", urlopen), patch("time.sleep"), \
                 patch("sys.stderr", new_callable=io.StringIO) as errors:
-            with self.assertRaisesRegex(AssertionError, "500"):
+            with self.assertRaisesRegex(AssertionError, expected_error):
                 exec(compile(SCRIPT, str(CASE), "exec"), {})
         self.assertEqual(len(issued), 1)
         return reads, deleted, errors.getvalue()
+
+    def test_first_page_match_does_not_hide_secret_on_next_page(self):
+        reads, deleted, errors = self.run_issue([
+            lambda t: (200, {"tokens": [t], "next_offset": 1}),
+            lambda t: (200, {"tokens": [{"token_id": "old", "key_name": "fixture-scoped"}]}),
+        ], lost_response=False, expected_error="owner list exposed the issued token")
+        self.assertEqual(reads, ["", "offset=1"])
+        self.assertEqual(deleted, ["/v1/tokens/new"])
+        self.assertEqual(errors, "")
 
     def test_restart_scan_after_transient_page_and_empty_list(self):
         reads, deleted, errors = self.run_issue([

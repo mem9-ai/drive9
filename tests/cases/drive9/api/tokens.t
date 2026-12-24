@@ -80,7 +80,7 @@ def list_tokens(secret=None, deadline=None):
         assert st == 200 and isinstance(page, dict) and isinstance(page.get("tokens"), list), (st, offset)
         raw = json.dumps(page)
         assert "jwt_hash" not in raw and OWNER not in raw
-        assert not secret or secret not in raw
+        assert not secret or secret not in raw, "owner list exposed the issued token"
         assert all(isinstance(t, dict) and isinstance(t.get("token_id"), str) and t["token_id"]
                    and "token" not in t and "api_key" not in t for t in page["tokens"])
         yield from page["tokens"]
@@ -125,7 +125,12 @@ try:
         assert st == 403, (m, p, st)
 
     # 3) Owner list omits secrets + deactivate/activate + refresh + revoke/delete
-    assert any(t["token_id"] == s_id for t in list_tokens(s_tok)), "missing issued token"
+    # Exhaust the iterator so later pages also undergo the disclosure checks.
+    found = False
+    for item in list_tokens(s_tok):
+        if item["token_id"] == s_id:
+            found = True
+    assert found, "missing issued token"
 
     st, d = req("POST", f"/v1/tokens/{s_id}/deactivate", {})
     assert st == 200 and d.get("status") == "disabled"
