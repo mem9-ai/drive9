@@ -1295,6 +1295,80 @@ func TestConcurrentLocalOperationsRace(t *testing.T) {
 	}
 }
 
+func TestQuotaRetireDoesNotClobberRecycledInodeReservation(t *testing.T) {
+	dir := t.TempDir()
+	q, err := newOverlayQuota(dir, 1<<20, 0, nil)
+	if err != nil {
+		t.Fatalf("newOverlayQuota: %v", err)
+	}
+
+	// Simulate file A created and written (16 bytes) under host inode key "dev:42".
+	const recycledKey = "dev:42"
+	fA, err := os.Create(filepath.Join(dir, "a.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fA.Write([]byte("0123456789abcdef")); err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	resA, err := q.admitLocked(recycledKey, "a.js", 0, 16, 16)
+	q.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resA.file = fA
+	q.settleWrite(resA)
+	_ = fA.Close()
+
+	// Unlink snapshots cutoffSeq BEFORE os.Remove frees the inode.
+	cutoff := q.SnapshotSeq()
+	if err := os.Remove(filepath.Join(dir, "a.js")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before unlink calls retireIdentityBefore, another worker creates file B
+	// which recycles the exact same host inode key "dev:42" and starts writing.
+	fB, err := os.Create(filepath.Join(dir, "b.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	resB, err := q.admitLocked(recycledKey, "b.js", 0, 16, 16)
+	q.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fB.Write([]byte("fedcba9876543210")); err != nil {
+		t.Fatal(err)
+	}
+	resB.file = fB
+
+	// File A's unlink now finishes retiring and releasing its 16 bytes.
+	// Because file B's booking was admitted after cutoff, it must NOT be retired
+	// or have its paid mark cleared.
+	q.retireIdentityBefore(recycledKey, "a.js", 16, 0, cutoff)
+	q.release(16)
+
+	// File B settles its write and is later unlinked.
+	q.settleWrite(resB)
+	_ = fB.Close()
+	if used := q.Used(); used != 16 {
+		t.Fatalf("quota used while file B is live = %d, want 16", used)
+	}
+
+	cutoffB := q.SnapshotSeq()
+	if err := os.Remove(filepath.Join(dir, "b.js")); err != nil {
+		t.Fatal(err)
+	}
+	q.retireIdentityBefore(recycledKey, "b.js", 16, 0, cutoffB)
+	q.release(16)
+
+	if used := q.Used(); used != 0 {
+		t.Fatalf("quota used after both unlinks = %d, want 0", used)
+	}
+}
+
 /* 13. Remote Scaffolding Pruning, Rmdir Guard, RemoteOnly Carve-Out, and Event Invalidation */
 
 func TestRemoteRenameScaffoldingAndRmdirGuard(t *testing.T) {

@@ -1228,6 +1228,7 @@ func (l *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 		if info.IsDir() {
 			return inofs.ErrIsDir
 		}
+		cutoffSeq := ov.QuotaSnapshotSeq()
 		if rerr := ov.Remove(viewPath); rerr != nil {
 			return mapOSError(rerr)
 		}
@@ -1236,7 +1237,7 @@ func (l *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 			if backingLinkCount(info) > 1 {
 				baseline = info.Size()
 			}
-			ov.RetireFile(info, "", viewPath, info.Size(), baseline)
+			ov.RetireFileBefore(info, "", viewPath, info.Size(), baseline, cutoffSeq)
 			if backingLinkCount(info) <= 1 {
 				ov.ReleaseBytes(info.Size())
 			}

@@ -33,6 +33,7 @@ type overlayQuota struct {
 
 	mu          sync.Mutex
 	used        int64
+	nextSeq     uint64
 	lastCheck   int64
 	cachedFree  int64
 	cachedTotal int64
@@ -94,6 +95,16 @@ func (q *overlayQuota) Refusals() int64 {
 	return q.refusals
 }
 
+func (q *overlayQuota) SnapshotSeq() uint64 {
+	if q == nil {
+		return 0
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.nextSeq++
+	return q.nextSeq
+}
+
 type pendingReservation struct {
 	key           string
 	paths         []string
@@ -101,6 +112,7 @@ type pendingReservation struct {
 	end           int64
 	admittedTotal int64
 	bookings      int
+	createdSeq    uint64
 	retired       bool
 	poolResolved  bool
 }
@@ -108,6 +120,7 @@ type pendingReservation struct {
 type paidMark struct {
 	size  int64
 	owner *pendingReservation
+	seq   uint64
 }
 
 type writeReservation struct {
@@ -224,7 +237,8 @@ func (q *overlayQuota) admitLocked(key, rel string, cur, end, writeLen int64) (w
 		q.reserved = make(map[string]*pendingReservation)
 	}
 	if booking == nil {
-		booking = &pendingReservation{key: key, startSize: res.preSize}
+		q.nextSeq++
+		booking = &pendingReservation{key: key, startSize: res.preSize, createdSeq: q.nextSeq}
 		q.reserved[key] = booking
 	}
 	q.indexLocked(booking, rel)
@@ -293,7 +307,8 @@ func (q *overlayQuota) setPaidLocked(key string, size int64, booking *pendingRes
 	if q.paid == nil {
 		q.paid = make(map[string]paidMark)
 	}
-	q.paid[key] = paidMark{size: size, owner: booking}
+	q.nextSeq++
+	q.paid[key] = paidMark{size: size, owner: booking, seq: q.nextSeq}
 }
 
 func (q *overlayQuota) settlePaidLocked(booking *pendingReservation, charged int64) {
@@ -435,35 +450,50 @@ func (q *overlayQuota) resizeLocked(cur, newSize int64) (resizeReservation, erro
 	return out, nil
 }
 
-func (q *overlayQuota) retirePathLocked(rel string, size, baseline int64) {
+func (q *overlayQuota) retirePathLocked(rel string, size, baseline int64, cutoffSeq uint64) {
 	keys := make([]string, 0, len(q.byPath[rel]))
 	for booking := range q.byPath[rel] {
+		if cutoffSeq > 0 && booking.createdSeq > cutoffSeq {
+			continue
+		}
 		keys = append(keys, booking.key)
 		q.retireLocked(booking, size)
 	}
 	for _, key := range keys {
-		q.setPaidLocked(key, baseline, nil)
+		q.setPaidBeforeLocked(key, baseline, cutoffSeq)
 	}
 	if rel != "" {
-		q.setPaidLocked("path:"+rel, baseline, nil)
+		q.setPaidBeforeLocked("path:"+rel, baseline, cutoffSeq)
 	}
 }
 
-func (q *overlayQuota) retireIdentity(key, rel string, size, baseline int64) {
+func (q *overlayQuota) setPaidBeforeLocked(key string, baseline int64, cutoffSeq uint64) {
+	if key == "" {
+		return
+	}
+	if cutoffSeq > 0 {
+		if mark, ok := q.paid[key]; ok && mark.seq > cutoffSeq {
+			return
+		}
+	}
+	q.setPaidLocked(key, baseline, nil)
+}
+
+func (q *overlayQuota) retireIdentityBefore(key, rel string, size, baseline int64, cutoffSeq uint64) {
 	if q == nil {
 		return
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if key != "" {
-		if booking := q.reserved[key]; booking != nil {
+		if booking := q.reserved[key]; booking != nil && (cutoffSeq == 0 || booking.createdSeq <= cutoffSeq) {
 			q.retireLocked(booking, size)
 		}
-		q.setPaidLocked(key, baseline, nil)
+		q.setPaidBeforeLocked(key, baseline, cutoffSeq)
 	}
-	q.retirePathLocked(rel, size, baseline)
+	q.retirePathLocked(rel, size, baseline, cutoffSeq)
 	if key != "" && rel != "" {
-		if mark, ok := q.paid["path:"+rel]; ok && mark.owner == nil {
+		if mark, ok := q.paid["path:"+rel]; ok && mark.owner == nil && (cutoffSeq == 0 || mark.seq <= cutoffSeq) {
 			delete(q.paid, "path:"+rel)
 		}
 	}
@@ -475,7 +505,7 @@ func (q *overlayQuota) retirePath(rel string, size, baseline int64) {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.retirePathLocked(rel, size, baseline)
+	q.retirePathLocked(rel, size, baseline, 0)
 }
 
 func (q *overlayQuota) admitGrowthLocked(growth, required int64) error {

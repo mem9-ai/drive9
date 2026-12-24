@@ -178,7 +178,18 @@ func (o *overlay) SettleWrite(res writeReservation) {
 	o.quota.settleWrite(res)
 }
 
+func (o *overlay) QuotaSnapshotSeq() uint64 {
+	if o == nil || o.quota == nil {
+		return 0
+	}
+	return o.quota.SnapshotSeq()
+}
+
 func (o *overlay) RetireFile(info iofs.FileInfo, key, viewPath string, size, baseline int64) {
+	o.RetireFileBefore(info, key, viewPath, size, baseline, 0)
+}
+
+func (o *overlay) RetireFileBefore(info iofs.FileInfo, key, viewPath string, size, baseline int64, cutoffSeq uint64) {
 	if o == nil || o.quota == nil {
 		return
 	}
@@ -191,7 +202,7 @@ func (o *overlay) RetireFile(info iofs.FileInfo, key, viewPath string, size, bas
 			key = id
 		}
 	}
-	o.quota.retireIdentity(key, rel, size, baseline)
+	o.quota.retireIdentityBefore(key, rel, size, baseline, cutoffSeq)
 }
 
 func (o *overlay) RetireMutation(viewPath string, size, baseline int64) {
@@ -551,6 +562,11 @@ func (o *overlay) Rename(oldPath, newPath string, noReplace bool) error {
 		}
 	}
 
+	cutoffSeq := uint64(0)
+	if o.quota != nil {
+		cutoffSeq = o.quota.SnapshotSeq()
+	}
+
 	err = os.Rename(oldAbs, newAbs)
 	if errors.Is(err, syscall.ENAMETOOLONG) {
 		err = o.renameLongPath(oldAbs, newAbs)
@@ -560,14 +576,14 @@ func (o *overlay) Rename(oldPath, newPath string, noReplace bool) error {
 			o.ReleaseBytes(replacedBytes)
 		}
 		if srcKnown {
-			o.RetireFile(srcInfo, "", oldPath, srcSize, srcSize)
+			o.RetireFileBefore(srcInfo, "", oldPath, srcSize, srcSize, cutoffSeq)
 		}
 		if dstKnown {
 			dstBaseline := int64(0)
 			if !releaseDest {
 				dstBaseline = dstSize
 			}
-			o.RetireFile(dstInfo, "", newPath, dstSize, dstBaseline)
+			o.RetireFileBefore(dstInfo, "", newPath, dstSize, dstBaseline, cutoffSeq)
 		} else if !srcKnown {
 			o.RetirePathNow(newPath)
 		}
