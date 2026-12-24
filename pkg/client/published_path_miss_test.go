@@ -76,3 +76,59 @@ func TestStatPublishedPathMissProofHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishedPathMissProofIsScopedToMatchingClient(t *testing.T) {
+	const (
+		code       = "X-Drive9-Error-Code"
+		fsIDHeader = "X-Drive9-Published-FS-ID"
+		id         = "tnt_01arz3ndektsv4rrffq69g5fav"
+	)
+	for _, tc := range []struct {
+		name      string
+		published bool
+		headerID  string
+		wantProof bool
+	}{
+		{name: "main rejects unexpected proof", published: false, headerID: id},
+		{name: "published rejects mismatched FS ID", published: true, headerID: "tnt_01arz3ndektsv4rrffq69g5faw"},
+		{name: "published accepts matching FS ID", published: true, headerID: id, wantProof: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set(code, "PUBLISHED_PATH_NOT_FOUND")
+				w.Header().Set(fsIDHeader, tc.headerID)
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"path not found","code":"PUBLISHED_PATH_NOT_FOUND"}`))
+			}))
+			t.Cleanup(srv.Close)
+
+			var cl *Client
+			if tc.published {
+				cl = publishedClientForTest(t, srv.URL, "owner", id)
+			} else {
+				cl = New(srv.URL, "owner")
+			}
+			methods := map[string]func(*Client) error{
+				"list":          func(c *Client) error { _, err := c.ListCtx(t.Context(), "/missing"); return err },
+				"read":          func(c *Client) error { _, err := c.ReadCtx(t.Context(), "/missing"); return err },
+				"read-at":       func(c *Client) error { _, err := c.ReadAtCtx(t.Context(), "/missing", 0, 4); return err },
+				"stat-metadata": func(c *Client) error { _, err := c.StatMetadataCtx(t.Context(), "/missing"); return err },
+			}
+			for name, call := range methods {
+				err := call(cl)
+				var se *StatusError
+				if !errors.As(err, &se) || se.StatusCode != http.StatusNotFound {
+					t.Fatalf("%s error = %v, want 404 StatusError", name, err)
+				}
+				if tc.wantProof {
+					if se.PublishedPathMiss == nil || se.PublishedPathMiss.FSID != id {
+						t.Fatalf("%s proof = %+v, want %s", name, se.PublishedPathMiss, id)
+					}
+				} else if se.PublishedPathMiss != nil {
+					t.Fatalf("%s unexpected proof = %+v", name, se.PublishedPathMiss)
+				}
+			}
+		})
+	}
+}

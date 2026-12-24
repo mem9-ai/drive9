@@ -331,3 +331,29 @@ func TestDeferredUnlinkEmptyIDFallsBackToPathDelete(t *testing.T) {
 		t.Fatalf("closed: err=%v calls=%d", err, calls)
 	}
 }
+
+func TestDeferredUnlinkMismatchForgetsExtentState(t *testing.T) {
+	f := newFakeV2(t)
+	eng := NewEngine(EngineConfig{
+		Client:     client.New(f.URL, ""),
+		RemoteRoot: "/",
+		CacheDir:   engineCacheDir(t),
+	})
+	h := New(Options{Engine: eng, Events: fs.NewEventBus()})
+	const path = "/replaced.bin"
+	h.classic.mark(path, 1, "res-1")
+	eng.Bridge.RememberPathForTest(inoFor(eng.Bridge.fullPath(path)), path)
+	id := "res-1"
+	_, err := h.Do(t.Context(), &fs.Op{Kind: fs.OpUnlink, Path: path, DeferredUnlinkID: &id}, func(context.Context, *fs.Op) (fs.Result, error) {
+		return fs.Result{}, client.ErrResourceMismatch
+	})
+	if !errors.Is(err, client.ErrResourceMismatch) {
+		t.Fatalf("unlink error = %v, want ErrResourceMismatch", err)
+	}
+	if h.IsKnownClassic(path, 1) {
+		t.Fatal("classic layout cache kept stale state after resource mismatch")
+	}
+	if got := eng.Bridge.PathsOf(path); got != "" {
+		t.Fatalf("bridge path mapping = %q, want cleared", got)
+	}
+}

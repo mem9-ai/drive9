@@ -2,6 +2,7 @@ package extent
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -498,7 +499,7 @@ func (h *Handler) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, e
 				op = &cp
 			}
 			res, err := next(ctx, op)
-			if err == nil {
+			if err == nil || errors.Is(err, client.ErrResourceMismatch) {
 				h.classic.forget(op.Path)
 				if h.opts.Engine != nil && h.opts.Engine.Bridge != nil {
 					h.opts.Engine.Bridge.ForgetPath(op.Path)

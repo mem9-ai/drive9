@@ -275,7 +275,7 @@ function validateExecSelection(workspace: RuntimeWorkspace | undefined, sandbox:
     if (Object.prototype.hasOwnProperty.call(workspace, "deps_layer_id")) {
       throw new RuntimeStartError("invalid_request", "workspace.deps_layer_id is no longer supported; use deps_fs_id");
     }
-    if (Object.prototype.hasOwnProperty.call(workspace, "deps_fs_id")) {
+    if (workspace.deps_fs_id !== undefined) {
       const deps = workspace.deps_fs_id;
       // Same FS Tenant ID grammar as publishedfs.ValidateID: 1-64 ASCII
       // characters, first alphanumeric, the remainder alphanumeric/_/-.

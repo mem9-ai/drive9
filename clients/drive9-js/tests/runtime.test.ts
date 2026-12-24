@@ -65,6 +65,22 @@ describe("runtime exec", () => {
     })).rejects.toBeInstanceOf(RuntimeStartError);
   });
 
+  it("accepts explicit undefined deps_fs_id as absent", async () => {
+    server.use(http.post("http://localhost:9009/v1/runtime/exec", async ({ request }) => {
+      const payload = await request.json() as Record<string, unknown>;
+      expect(payload).toEqual({ argv: ["true"], workspace: { root: "/" } });
+      return new HttpResponse([
+        `{"type":"started","execution_id":"rex_12345678","sandbox":"new"}`,
+        `{"type":"exit","execution_id":"rex_12345678","exit_code":0,"duration_ms":1}`,
+        "",
+      ].join("\n"), { headers: { "Content-Type": "application/x-ndjson" } });
+    }));
+    await expect(new Client("http://localhost:9009", "test-key").exec({
+      argv: ["true"],
+      workspace: { root: "/", deps_fs_id: undefined },
+    })).resolves.toMatchObject({ exitCode: 0 });
+  });
+
   it("enforces the FS Tenant ID grammar for deps_fs_id", async () => {
     const client = new Client("http://localhost:9009", "test-key");
     for (const deps of ["-x", "--help", "_x", "a.b", "a b", "a/b", " a", "é", "a".repeat(65)]) {

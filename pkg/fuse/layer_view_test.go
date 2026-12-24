@@ -15,6 +15,9 @@ import (
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/extensions/extent"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/perf"
+	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
 
 func layerStartupTestConfig(t *testing.T, server, layer, root string) MountConfig {
@@ -345,5 +348,59 @@ func TestPrepareMountViewClassifiesLeaseRequestConflict(t *testing.T) {
 			}
 			assertMountExit(t, err, ExitLayerLeaseBusy, ExitReasonLayerLeaseBusy)
 		})
+	}
+}
+
+func TestLayerStartInitializesMainBindingMap(t *testing.T) {
+	const layerID = "layer_01j8z6kh2m9q7w3r5t6y8v0p1c"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/layers/task=bindings":
+			_ = json.NewEncoder(w).Encode(client.LayerInfo{
+				LayerID: layerID, BaseRootPath: "/workspace", State: "active", Fence: 0,
+			})
+		case r.Method == http.MethodHead && r.URL.Path == "/v1/views/"+layerID+"/v1/fs/workspace":
+			w.Header().Set("X-Dat9-IsDir", "true")
+		case r.Method == http.MethodHead && r.URL.Path == "/v1/views/"+layerID+"/v1/fs/workspace/a.txt":
+			w.Header().Set("X-Dat9-Revision", "1")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cfg := layerStartupTestConfig(t, ts.URL, "task=bindings", "/")
+	cfg.ReadOnly, cfg.RemoteRootDefaulted = true, true
+	mv, err := prepareMountView(t.Context(), cfg, client.New(ts.URL, cfg.APIKey), "mnt-bindings")
+	if err != nil {
+		t.Fatalf("prepareMountView: %v", err)
+	}
+	defer func() { _ = mv.close(context.Background()) }()
+	if mv.switcher.cfg.fsBindings == nil {
+		t.Fatal("Layer start left fsBindings nil")
+	}
+	if mv.switcher.current.fs.bindings != nil {
+		t.Fatal("Layer runtime exposed Main Published FS bindings")
+	}
+
+	var sharedExtent *extent.Engine
+	mainRT, err := buildViewRuntime(
+		mv.switcher.cfg, client.New(ts.URL, cfg.APIKey), mv.switcher.remoteRoot, "mnt-main",
+		mountstate.SwitchBinding{ReadOnly: true}, nil, mv.memoryBudget, perf.NewCounters(false), &sharedExtent,
+	)
+	if err != nil {
+		t.Fatalf("build Main runtime: %v", err)
+	}
+	defer func() { _ = mainRT.stop(context.Background()) }()
+	if mainRT.fs.bindings == nil {
+		t.Fatal("Main runtime built after Layer start has nil bindings")
+	}
+	got, err := (&mountViewSwitch{current: mainRT}).fsBindings(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("fsBindings after Layer -> Main: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("bindings = %v, want empty", got)
 	}
 }

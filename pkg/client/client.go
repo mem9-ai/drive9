@@ -143,7 +143,7 @@ type StatusError struct {
 	// the request was measured against and what was left of it). Nil when the
 	// response carried none.
 	RateLimit *RateLimitInfo
-	// PublishedPathMiss is set for a HEAD miss with verified proof headers.
+	// PublishedPathMiss is set for a read/HEAD miss with verified proof headers.
 	PublishedPathMiss *PublishedPathMiss
 }
 
@@ -1624,7 +1624,10 @@ func (c *Client) DeleteFileConditionalCtx(ctx context.Context, path string, expe
 // DeleteFileIfMatchCtx removes only the named Main resource. A proven miss
 // is already settled. Older servers reject this kind instead of ignoring the ID.
 func (c *Client) DeleteFileIfMatchCtx(ctx context.Context, path, id string) error {
-	if c.view.LayerID != "" || c.publishedFSID != "" || id == "" || strings.TrimSpace(id) != id || strings.Contains(id, ",") {
+	if c.view.LayerID != "" || c.publishedFSID != "" {
+		return fmt.Errorf("%w: conditional delete requires a Main resource ID", viewprotocol.ErrUnsupportedInLayerView)
+	}
+	if id == "" || strings.TrimSpace(id) != id || strings.Contains(id, ",") {
 		return fmt.Errorf("conditional delete requires a Main resource ID")
 	}
 	req, err := c.newFSRequest(ctx, http.MethodDelete, path, "?kind=file-if-match", nil)
@@ -1906,10 +1909,18 @@ func readError(resp *http.Response) error {
 	default:
 		statusErr.Message = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(body))
 	}
-	if resp.StatusCode == http.StatusNotFound {
+	if resp.StatusCode == http.StatusNotFound && resp.Request != nil && resp.Request.URL != nil {
 		codes := resp.Header.Values("X-Drive9-Error-Code")
 		ids := resp.Header.Values("X-Drive9-Published-FS-ID")
-		if len(codes) == 1 && codes[0] == "PUBLISHED_PATH_NOT_FOUND" && len(ids) == 1 && ids[0] != "" {
+		expected := ""
+		if i := strings.Index(resp.Request.URL.Path, "/v1/published-fs/"); i >= 0 {
+			id, tail, ok := strings.Cut(resp.Request.URL.Path[i+len("/v1/published-fs/"):], "/")
+			if ok && id != "" && (tail == "v1/fs" || strings.HasPrefix(tail, "v1/fs/") || strings.HasPrefix(tail, "v1/fs:")) {
+				expected = id
+			}
+		}
+		if len(codes) == 1 && codes[0] == "PUBLISHED_PATH_NOT_FOUND" && len(ids) == 1 && ids[0] != "" &&
+			ids[0] == expected {
 			statusErr.PublishedPathMiss = &PublishedPathMiss{FSID: ids[0]}
 		}
 	}

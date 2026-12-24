@@ -976,6 +976,7 @@ func New(opts Options) (*Writeback, error) {
 			// finishing says nothing about an image that died after it. This runs
 			// before the chmod early return: a chmod lands the image too.
 			w.wbCache.ClearViewLossIfGeneration(meta.Path, meta.Generation)
+			up.clearTerminalFailure(meta.Path)
 			if meta.Kind == staging.PendingChmod {
 				return
 			}
@@ -1393,6 +1394,9 @@ func (w *Writeback) pathTerminalFailure(path string) error {
 	if w.queue != nil {
 		return w.queue.PathTerminalFailure(path)
 	}
+	if w.uploader != nil {
+		return w.uploader.pathTerminalFailure(path)
+	}
 	return nil
 }
 
@@ -1401,6 +1405,9 @@ func (w *Writeback) pathTerminalFailure(path string) error {
 func (w *Writeback) WaitCommitQueueIdle(ctx context.Context) error {
 	if w.queue != nil {
 		return w.queue.WaitIdle(ctx)
+	}
+	if w.uploader != nil {
+		return w.uploader.terminalFailure()
 	}
 	return nil
 }
@@ -1500,6 +1507,8 @@ func (w *Writeback) Stop(ctx context.Context) error {
 		if stopErr == nil {
 			stopErr = w.queue.unsettledPublication()
 		}
+	} else if stopErr == nil && w.uploader != nil {
+		stopErr = w.uploader.terminalFailure()
 	}
 	if w.asyncNS != nil {
 		w.asyncNS.Stop()
@@ -10892,6 +10901,9 @@ func (w *Writeback) landedAt(path string, rev, size int64, crc uint32, image []b
 	if w.queue != nil {
 		w.queue.ClearPathCommitErr(path)
 	}
+	if w.uploader != nil {
+		w.uploader.clearTerminalFailure(path)
+	}
 }
 
 func (w *Writeback) forgetLanded(path string) {
@@ -11323,6 +11335,9 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 			h.w.wbCache.ClearViewLossIfGeneration(commitPath, landBoundGen)
 			if committedRev <= 0 && h.w.queue != nil {
 				h.w.queue.ClearPathCommitErr(commitPath)
+			}
+			if h.w.uploader != nil {
+				h.w.uploader.clearTerminalFailure(commitPath)
 			}
 			var crc uint32
 			var img []byte
@@ -12602,6 +12617,9 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 		// the bytes having landed.
 		if h.w.queue != nil {
 			h.w.queue.ClearPathCommitErr(h.path)
+		}
+		if h.w.uploader != nil {
+			h.w.uploader.clearTerminalFailure(h.path)
 		}
 		return h.applyPendingMode(ctx)
 	}

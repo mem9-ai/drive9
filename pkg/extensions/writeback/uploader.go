@@ -85,6 +85,9 @@ type WriteBackUploader struct {
 	// Per-path in-flight tracking.
 	inflightMu sync.Mutex
 	inflight   map[string]*pathState
+	// terminalFailures holds post-commit batch errors after the cache entry
+	// was retired, so an idle uploader cannot report success.
+	terminalFailures sync.Map // local path -> error
 
 	batchMu       sync.Mutex
 	batchWindow   time.Duration
@@ -340,6 +343,9 @@ func (u *WriteBackUploader) WaitIdle(ctx context.Context) error {
 					}
 				}
 			}
+			if err := u.terminalFailure(); err != nil {
+				return err
+			}
 			return nil
 		}
 		select {
@@ -357,6 +363,31 @@ func (u *WriteBackUploader) isSelfFenced() bool {
 	default:
 		return false
 	}
+}
+
+func (u *WriteBackUploader) clearTerminalFailure(path string) {
+	u.terminalFailures.Delete(path)
+}
+
+func (u *WriteBackUploader) pathTerminalFailure(path string) error {
+	if path == "" {
+		return nil
+	}
+	if value, ok := u.terminalFailures.Load(path); ok {
+		if err, ok := value.(error); ok {
+			return err
+		}
+	}
+	return nil
+}
+
+func (u *WriteBackUploader) terminalFailure() error {
+	var first error
+	u.terminalFailures.Range(func(_, value any) bool {
+		first, _ = value.(error)
+		return first == nil
+	})
+	return first
 }
 
 // abandonLayer stops dispatching writes but leaves staged images on disk.
@@ -1229,8 +1260,12 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 			u.publishCreateReceipt(c.path, c.stagingGens.Inode, c.expectedRev, res.ResourceID)
 			if !res.OK() {
 				// Retire the confirmed bytes without discarding a new image.
-				if u.cache.RemoveIfGeneration(c.path, c.gen) && u.onBatchCommitError != nil {
-					u.onBatchCommitError(c.path, fmt.Errorf("%w: %w", errBatchPostCommit, batchWriteResultError(res)))
+				if u.cache.RemoveIfGeneration(c.path, c.gen) {
+					commitErr := fmt.Errorf("%w: %w", errBatchPostCommit, batchWriteResultError(res))
+					u.terminalFailures.Store(c.path, commitErr)
+					if u.onBatchCommitError != nil {
+						u.onBatchCommitError(c.path, commitErr)
+					}
 				}
 				if u.perf != nil {
 					u.perf.uploaderFailure.add(1)

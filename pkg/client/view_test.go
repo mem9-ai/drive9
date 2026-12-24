@@ -347,3 +347,34 @@ func TestListViewBoundIsPerResponse(t *testing.T) {
 		t.Fatalf("ResponseBytes = %d, want %d", result.ResponseBytes, total)
 	}
 }
+
+func TestWithPublishedFSFromLayerDropsViewBinding(t *testing.T) {
+	const lid = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
+	base := New("http://127.0.0.1:1", "key")
+	layer, err := base.WithView(ViewBinding{LayerID: lid, Fence: 1})
+	require.NoError(t, err)
+	require.Equal(t, lid, layer.ViewBinding().LayerID)
+
+	published, err := layer.WithPublishedFS("A")
+	require.NoError(t, err)
+	require.Equal(t, ViewBinding{}, published.ViewBinding())
+}
+
+func TestDeleteFileIfMatchCtxRejectsNonMainViews(t *testing.T) {
+	const lid = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
+	base := New("http://127.0.0.1:1", "key")
+	layer, err := base.WithView(ViewBinding{LayerID: lid, Fence: 1})
+	require.NoError(t, err)
+	published, err := base.WithPublishedFS("A")
+	require.NoError(t, err)
+
+	for name, c := range map[string]*Client{"layer": layer, "published": published} {
+		err := c.DeleteFileIfMatchCtx(context.Background(), "/file", "res-1")
+		if !errors.Is(err, viewprotocol.ErrUnsupportedInLayerView) {
+			t.Fatalf("%s DeleteFileIfMatchCtx error = %v, want ErrUnsupportedInLayerView", name, err)
+		}
+	}
+	if err := base.DeleteFileIfMatchCtx(context.Background(), "/file", ""); err == nil || errors.Is(err, viewprotocol.ErrUnsupportedInLayerView) {
+		t.Fatalf("main empty-ID error = %v, want untyped identity error", err)
+	}
+}

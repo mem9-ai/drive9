@@ -103,6 +103,9 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 		}
 		cfg.fsBindings = new(atomic.Pointer[publishedBindings])
 		cfg.fsBindings.Store(&bindings)
+	} else {
+		cfg.fsBindings = new(atomic.Pointer[publishedBindings])
+		cfg.fsBindings.Store(&publishedBindings{})
 	}
 	jPath, err := mountstate.SwitchScopedJournalPath(scope, actorID)
 	if err != nil {
