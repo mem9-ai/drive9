@@ -5,7 +5,7 @@ set -eu
 
 check shell --accept pass,unsupported --req 'drive9-tokens-lifecycle-and-pseudoroot' --claim 'scoped-tokens-issue-gate-list-toggle-refresh-revoke-and-pseudoroot' -- sh -c '
     python3 -I - "$SERVER" <<'\''PY'\''
-import json, os, sys, time, urllib.error, urllib.request
+import json, os, secrets, sys, urllib.error, urllib.request
 
 BASE = sys.argv[1].rstrip("/")
 OWNER = os.environ["API_KEY"]
@@ -46,68 +46,102 @@ st, _ = req("POST", "/v1/tokens", {"ttl_seconds": 60, "scopes": [{"prefix": "/sc
             extra_headers={"X-TiDBCloud-Public-Key": "pub", "X-TiDBCloud-Private-Key": "priv"})
 assert st == 400, st
 
-# 2) Issue scoped token + gate checks
-st, issued = req("POST", "/v1/tokens", {"subject": "sim-scoped", "ttl_seconds": 3600, "scopes": [{"prefix": "/e2e-tokens", "ops": ["read", "list"]}]})
-assert st == 201 and issued.get("scope_kind") == "fs_scoped", st
-s_tok, s_id = issued["token"], issued["token_id"]
+tokens = set()
+dirs = []
 
-for m, p, b in [("POST", "/v1/tokens", {"ttl_seconds": 60, "scopes": [{"prefix": "/x", "ops": ["read"]}]}),
-                ("GET", "/v1/tokens", None),
-                ("DELETE", f"/v1/tokens/{s_id}", None)]:
-    st, _ = req(m, p, b, auth=s_tok)
-    assert st == 403, (m, p, st)
+def issue(body):
+    code, item = req("POST", "/v1/tokens", body)
+    if code == 201:
+        tokens.add(item["token_id"])
+    return code, item
 
-# 3) Owner list omits secrets + deactivate/activate + refresh + revoke/delete
-st, lst = req("GET", "/v1/tokens")
-assert st == 200 and isinstance(lst.get("tokens"), list) and any(t["token_id"] == s_id for t in lst["tokens"])
-raw_lst = json.dumps(lst)
-assert "jwt_hash" not in raw_lst and s_tok not in raw_lst
+try:
+    # 2) Issue scoped token + gate checks
+    st, issued = issue({"subject": "sim-scoped", "ttl_seconds": 3600, "scopes": [{"prefix": "/e2e-tokens", "ops": ["read", "list"]}]})
+    assert st == 201 and issued.get("scope_kind") == "fs_scoped", st
+    s_tok, s_id = issued["token"], issued["token_id"]
 
-st, d = req("POST", f"/v1/tokens/{s_id}/deactivate", {})
-assert st == 200 and d.get("status") == "disabled"
-st, _ = req("POST", "/v1/tokens/refresh", {}, auth=s_tok)
-assert st == 401, st
-st, a = req("POST", f"/v1/tokens/{s_id}/activate", {})
-assert st == 200 and a.get("status") == "active"
+    for m, p, b in [("POST", "/v1/tokens", {"ttl_seconds": 60, "scopes": [{"prefix": "/x", "ops": ["read"]}]}),
+                    ("GET", "/v1/tokens", None),
+                    ("DELETE", f"/v1/tokens/{s_id}", None)]:
+        st, _ = req(m, p, b, auth=s_tok)
+        assert st == 403, (m, p, st)
 
-st, r_iss = req("POST", "/v1/tokens", {"subject": "sim-refresh", "ttl_seconds": 3600, "scopes": [{"prefix": "/e2e-tokens", "ops": ["read"]}]})
-assert st == 201
-st, r_rot = req("POST", "/v1/tokens/refresh", {}, auth=r_iss["token"])
-assert st == 200 and r_rot["token"] != r_iss["token"] and r_rot["token_id"] == r_iss["token_id"]
+    # 3) Owner list omits secrets + deactivate/activate + refresh + revoke/delete
+    offset = 0
+    while True:
+        path = "/v1/tokens" if offset == 0 else f"/v1/tokens?offset={offset}"
+        st, page = req("GET", path)
+        assert st == 200 and isinstance(page.get("tokens"), list), (st, offset)
+        raw = json.dumps(page)
+        assert "jwt_hash" not in raw and s_tok not in raw and OWNER not in raw
+        assert all("token" not in t and "api_key" not in t for t in page["tokens"])
+        if any(t["token_id"] == s_id for t in page["tokens"]):
+            break
+        nxt = page.get("next_offset")
+        assert type(nxt) is int and nxt > offset, ("missing issued token", offset)
+        offset = nxt
 
-st, rev = req("POST", "/v1/tokens/revoke", {"api_key": r_rot["token"]})
-assert st == 200 and rev == {"status": "ok"}, (st, rev)
-st, dl = req("DELETE", f"/v1/tokens/{s_id}")
-assert st == 200 and dl == {"status": "ok"}, (st, dl)
+    st, d = req("POST", f"/v1/tokens/{s_id}/deactivate", {})
+    assert st == 200 and d.get("status") == "disabled"
+    st, _ = req("POST", "/v1/tokens/refresh", {}, auth=s_tok)
+    assert st == 401, st
+    st, a = req("POST", f"/v1/tokens/{s_id}/activate", {})
+    assert st == 200 and a.get("status") == "active"
 
-for invalid in (r_rot["token"], s_tok):
-    assert req("POST", "/v1/tokens/refresh", {}, auth=invalid)[0] == 401
+    st, r_iss = issue({"subject": "sim-refresh", "ttl_seconds": 3600, "scopes": [{"prefix": "/e2e-tokens", "ops": ["read"]}]})
+    assert st == 201
+    st, r_rot = req("POST", "/v1/tokens/refresh", {}, auth=r_iss["token"])
+    assert st == 200 and r_rot["token"] != r_iss["token"] and r_rot["token_id"] == r_iss["token_id"]
 
-# 4) Pseudoroot projected namespace
-suf = f"{int(time.time())}-{os.getpid()}"
-p1, p2, sec = f"pseudo-p1-{suf}", f"pseudo-p2-{suf}", f"pseudo-sec-{suf}"
-for dname in (p1, p2, sec):
-    st, _ = req("POST", f"/v1/fs/{dname}?mkdir")
-    assert st == 200
-assert req("PUT", f"/v1/fs/{p1}/a.txt", "a")[0] == 200
-assert req("PUT", f"/v1/fs/{sec}/hidden.txt", "hidden")[0] == 200
+    st, rev = req("POST", "/v1/tokens/revoke", {"api_key": r_rot["token"]})
+    assert st == 200 and rev == {"status": "ok"}, (st, rev)
+    tokens.remove(r_iss["token_id"])
+    st, dl = req("DELETE", f"/v1/tokens/{s_id}")
+    assert st == 200 and dl == {"status": "ok"}, (st, dl)
 
-st, ps = req("POST", "/v1/tokens", {
-    "subject": "sim-pseudo", "ttl_seconds": 600,
-    "scopes": [{"prefix": "/", "ops": ["pseudoroot"]},
-               {"prefix": f"/{p1}", "ops": ["read", "list"]},
-               {"prefix": f"/{p2}", "ops": ["read", "list"]}]
-})
-assert st == 201
-ptok, pid = ps["token"], ps["token_id"]
-st, root_ls = req("GET", "/v1/fs/?list", auth=ptok)
-assert st == 200 and sorted(e["name"] for e in root_ls["entries"]) == sorted([p1, p2])
-assert req("GET", f"/v1/fs/{sec}?list", auth=ptok)[0] == 404
-assert req("GET", f"/v1/fs/{sec}/hidden.txt", auth=ptok)[0] == 403
-assert req("GET", f"/v1/fs/{p1}/a.txt?tasks=1", auth=ptok)[0] == 200
-assert req("GET", f"/v1/fs/{p1}/a.txt?tasks=1&unexpected=1", auth=ptok)[0] == 403
-assert req("DELETE", f"/v1/tokens/{pid}")[0] == 200
-for dname in (p1, p2, sec):
-    req("DELETE", f"/v1/fs/{dname}?recursive=1")
+    tokens.remove(s_id)
+    for invalid in (r_rot["token"], s_tok):
+        assert req("POST", "/v1/tokens/refresh", {}, auth=invalid)[0] == 401
+
+    # 4) Pseudoroot projected namespace
+    suf = secrets.token_hex(12)
+    p1, p2, sec = f"pseudo-p1-{suf}", f"pseudo-p2-{suf}", f"pseudo-sec-{suf}"
+    for dname in (p1, p2, sec):
+        st, _ = req("POST", f"/v1/fs/{dname}?mkdir")
+        assert st == 200
+        dirs.append(dname)
+    assert req("PUT", f"/v1/fs/{p1}/a.txt", "a")[0] == 200
+    assert req("PUT", f"/v1/fs/{sec}/hidden.txt", "hidden")[0] == 200
+
+    st, ps = issue({
+        "subject": "sim-pseudo", "ttl_seconds": 600,
+        "scopes": [{"prefix": "/", "ops": ["pseudoroot"]},
+                   {"prefix": f"/{p1}", "ops": ["read", "list"]},
+                   {"prefix": f"/{p2}", "ops": ["read", "list"]}]
+    })
+    assert st == 201
+    ptok, pid = ps["token"], ps["token_id"]
+    st, root_ls = req("GET", "/v1/fs/?list", auth=ptok)
+    assert st == 200 and sorted(e["name"] for e in root_ls["entries"]) == sorted([p1, p2])
+    assert req("GET", f"/v1/fs/{sec}?list", auth=ptok)[0] == 404
+    assert req("GET", f"/v1/fs/{sec}/hidden.txt", auth=ptok)[0] == 403
+    assert req("GET", f"/v1/fs/{p1}/a.txt?tasks=1", auth=ptok)[0] == 200
+    assert req("GET", f"/v1/fs/{p1}/a.txt?tasks=1&unexpected=1", auth=ptok)[0] == 403
+finally:
+    failures = []
+    paths = [f"/v1/tokens/{tid}" for tid in tokens]
+    paths.extend(f"/v1/fs/{d}?recursive=1" for d in dirs)
+    for path in paths:
+        try:
+            code, _ = req("DELETE", path)
+            if code not in (200, 204):
+                failures.append((path, code))
+        except Exception as exc:
+            failures.append((path, type(exc).__name__))
+    if failures:
+        print("cleanup failed", failures, file=sys.stderr)
+        if sys.exc_info()[0] is None:
+            raise AssertionError("cleanup failed")
 PY
 '

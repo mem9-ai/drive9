@@ -1,6 +1,7 @@
 """Backup API scenarios. Only resources created in this invocation are deleted."""
 
 import hashlib
+import http.client
 import json
 import os
 import secrets
@@ -12,10 +13,17 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+if not __debug__:
+    raise RuntimeError("backup checks and cleanup ownership guards require assertions")
+
 MODE, SERVER, CLI, RUN_DIR = sys.argv[1:]
 BASE = SERVER.rstrip("/")
 TENANTS = "/v1/admin/tenants"
-NAME = "backup-api-" + secrets.token_hex(6)
+NAME = "backup-api-" + secrets.token_hex(12)
+# The server copies labels during provisioning, even if queueing later fails.
+MARKER = {"smoke-run": secrets.token_hex(16)}
+TRANSIENT = (408, 429, 500, 502, 503, 504)
+NETWORK_ERRORS = (OSError, http.client.HTTPException)
 # Leave time for cleanup before the 30-minute case deadline.
 DEADLINE = time.monotonic() + 24 * 60
 SOURCE = TARGET = None
@@ -40,6 +48,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 opener = urllib.request.build_opener(NoRedirect)
 tenants = {}
 archives = set()
+pending = {}
+verified_projects = set()
 
 
 def remaining(cap=180):
@@ -48,7 +58,7 @@ def remaining(cap=180):
     return min(cap, left)
 
 
-def call(method, path, body=None, *, key=None, project=SOURCE, cleanup=False):
+def call(method, path, body=None, *, key=None, project=SOURCE, timeout=180):
     headers = {"Authorization": f"Bearer {key}"} if key else dict(AUTH)
     if not key and project is not None:
         sep = "&" if "?" in path else "?"
@@ -60,7 +70,7 @@ def call(method, path, body=None, *, key=None, project=SOURCE, cleanup=False):
         headers["Content-Type"] = "application/octet-stream"
     req = urllib.request.Request(BASE + path, data=body, method=method, headers=headers)
     try:
-        with opener.open(req, timeout=15 if cleanup else remaining()) as resp:
+        with opener.open(req, timeout=remaining(timeout)) as resp:
             status, raw = resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         # Only a file read may redirect. Never forward credentials to object storage.
@@ -85,17 +95,40 @@ def expect(method, path, body=None, status=200, **kwargs):
 def poll(path, done, timeout=600, **kwargs):
     deadline = time.monotonic() + remaining(timeout)
     while time.monotonic() < deadline:
-        code, result = call("GET", path, **kwargs)
+        try:
+            code, result = call("GET", path, timeout=deadline - time.monotonic(), **kwargs)
+        except NETWORK_ERRORS:
+            code = 503
+        if code in TRANSIENT:
+            time.sleep(3)
+            continue
         if code == 200 and done(result):
             return result
-        assert code == 200 or (path == "/v1/status" and code in (409, 503)), (path, code)
+        assert code == 200 or (path == "/v1/status" and code == 409), (path, code)
         time.sleep(3)
     raise AssertionError(f"timed out waiting for {path}")
 
 
-def wait_active(key):
+def wait_active(key, tid):
     assert key
-    poll("/v1/status", lambda data: data["status"] == "active", key=key)
+    status = poll("/v1/status", lambda data: data["status"] == "active", key=key)
+    assert status["tenant_id"] == tid, ("key belongs to a different tenant", tid)
+
+
+def create_tenant(path, body, name, project, *, restoring=False):
+    # Record the intent before sending. A timeout, malformed response or
+    # server error can follow a successful allocation. Never repeat the POST.
+    pending[name] = project
+    code, data = call("POST", path, body)
+    if code == 202:
+        target = data["target"] if restoring else data
+        tid = target["tenant_id"]
+        assert tid and tid not in tenants, "missing or reused tenant ID"
+        tenants[tid] = project
+        del pending[name]
+    elif 400 <= code < 500 and code not in TRANSIENT:
+        del pending[name]
+    return code, data
 
 
 def create_backup(body, status=202):
@@ -127,21 +160,19 @@ def check_retention(item, days):
 
 def delete_backup(path):
     expect("DELETE", path, status=204)
-    archives.remove(path)
     expect("GET", path, status=404)
+    archives.remove(path)
 
 
 def restore(jobs, body, project=SOURCE, status=202):
-    code, job = call("POST", jobs, body)
-    target = job.get("target") or {}
-    tid = target.get("tenant_id")
-    if code == 202 and tid:
-        assert tid not in tenants, "restore reused a tenant"
-        tenants[tid] = project
+    name = body.get("display_name", NAME + "-restored")
+    code, job = create_tenant(jobs, body, name, project, restoring=True)
     assert code == status, ("restore", code, status)
     if status != 202:
         return
-    assert tid and target.get("api_key")
+    target = job["target"]
+    tid = target["tenant_id"]
+    assert target.get("api_key")
     assert job["source"]["tenant_id"] == src_id
     rid = job["restore_id"]
     path = jobs + "/" + rid
@@ -149,7 +180,7 @@ def restore(jobs, body, project=SOURCE, status=202):
     assert result["status"] == "ready", (rid, result["status"])
     assert result["restore_id"] == rid and result["target"]["tenant_id"] == tid
     assert "api_key" not in result["target"]
-    wait_active(target["api_key"])
+    wait_active(target["api_key"], tid)
     return rid, tid, target["api_key"]
 
 
@@ -226,6 +257,10 @@ def write_files():
     home.mkdir(exist_ok=True)
     # Only the source's owner token is needed for the multipart fixture.
     env = dict(PATH=os.environ["PATH"], HOME=str(home), DRIVE9_SERVER=BASE, DRIVE9_API_KEY=src_key)
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy",
+                "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"):
+        if var in os.environ:
+            env[var] = os.environ[var]
     subprocess.run([CLI, "fs", "cp", str(fixture), ":/backup-large.bin"], env=env,
                    check=True, stdout=subprocess.DEVNULL, timeout=remaining())
     stat = subprocess.run([CLI, "fs", "stat", "-o", "json", ":/backup-large.bin"], env=env,
@@ -266,12 +301,12 @@ def smoke():
                    for b in expect("GET", backups)["items"])
         # The first restore inherits the source metadata. The second supplies
         # explicit overrides and exercises the archive after source deletion.
-        body = {"display_name": NAME + "-custom", "label": {"case": "custom"}, "max_file_count": 456} if deleted else {}
+        body = {"display_name": NAME + "-custom", "label": {**MARKER, "case": "custom"}, "max_file_count": 456} if deleted else {}
         rid, tid, key = restore(jobs, body)
         ids.add(rid)
         target = expect("GET", f"{TENANTS}/{tid}")
         assert target["display_name"] == (NAME + "-custom" if deleted else NAME + "-restored")
-        assert target["label"] == {"case": "custom" if deleted else "source"}
+        assert target["label"] == {**MARKER, "case": "custom" if deleted else "source"}
         assert target["quota"]["config"]["max_file_count"] == (456 if deleted else 123)
         assert expect("GET", "/v1/fs/backup-small.txt", key=key) == small
         large = expect("GET", "/v1/fs/backup-large.bin", key=key)
@@ -286,34 +321,92 @@ def smoke():
     delete_backup(archive)
 
 
+def verify_placement(tid, project, name):
+    # A scoped 404 may mean wrong project. Require a matching read before
+    # deleting a reconciled resource or accepting absence in that scope.
+    row = expect("GET", f"{TENANTS}/{tid}", project=project, timeout=10)
+    assert row["tenant_id"] == tid and row["display_name"] == name
+    assert row["label"].get("smoke-run") == MARKER["smoke-run"]
+    assert row.get("project_id") == project
+    verified_projects.add(tid)
+
+
+def reconcile(name, project):
+    # The display-name filter may also find partial matches. Refuse ambiguous
+    # or foreign results, even if they have the expected display name.
+    page = expect("GET", f"{TENANTS}?display_name={name}&page_size=100",
+                  project=project, timeout=10)
+    matches = [row for row in page["tenants"] if row["display_name"] == name]
+    if not matches:
+        return False
+    assert len(matches) == 1 and not page.get("next_page"), "ambiguous tenant list"
+    tid = matches[0]["tenant_id"]
+    assert tid and tid not in tenants
+    verify_placement(tid, project, name)
+    tenants[tid] = project
+    return True
+
+
 def cleanup():
+    global DEADLINE
+    # Share the reserve across all resources. Try every deletion before
+    # retrying conflicts so a busy archive cannot starve unrelated targets.
+    DEADLINE = min(DEADLINE + 5 * 60, time.monotonic() + 5 * 60)
     failures = []
+    for name, project in pending.items():
+        for attempt in range(3):
+            try:
+                if reconcile(name, project):
+                    break
+            except Exception as exc:
+                print("reconcile", name, project, type(exc).__name__, file=sys.stderr)
+            if attempt < 2:
+                time.sleep(3)
+        else:
+            failures.append(("unresolved allocation", name, project))
+
     paths = [(path, SOURCE) for path in archives]
-    paths.extend((f"{TENANTS}/{tid}", project) for tid, project in reversed(list(tenants.items())))
-    for path, project in paths:
-        try:
-            status, _ = call("DELETE", path, project=project, cleanup=True)
-            if status not in (200, 202, 204, 404):
-                failures.append((path, status))
-        except Exception as exc:
-            failures.append((path, type(exc).__name__))
-    if failures:
-        print("cleanup failures", failures, file=sys.stderr)
+    for tid, project in reversed(list(tenants.items())):
+        if project is not None and tid not in verified_projects:
+            try:
+                verify_placement(tid, project, NAME if tid == src_id else NAME + "-restored")
+            except Exception as exc:
+                failures.append(("unverified placement", tid, project, type(exc).__name__))
+                continue
+        paths.append((f"{TENANTS}/{tid}", project))
+    while paths and time.monotonic() < DEADLINE:
+        retry = []
+        for path, project in paths:
+            try:
+                code, _ = call("DELETE", path, project=project, timeout=10)
+                if code in TRANSIENT or code == 409:
+                    retry.append((path, project))
+                elif code not in (200, 202, 204, 404):
+                    failures.append((path, project, code))
+            except NETWORK_ERRORS:
+                retry.append((path, project))
+            except Exception as exc:
+                failures.append((path, project, type(exc).__name__))
+        paths = retry
+        if paths:
+            time.sleep(3)
+    if failures or paths:
+        print("cleanup failures", failures + paths, file=sys.stderr)
         if sys.exc_info()[0] is None:
             raise AssertionError("cleanup failed")
 
 
 try:
-    request = {"display_name": NAME}
+    request = {"display_name": NAME, "label": MARKER}
     if MODE == "smoke":
-        request.update(label={"case": "source"}, max_file_count=123)
-    src = expect("POST", TENANTS, request, 202)
+        request.update(label={**MARKER, "case": "source"}, max_file_count=123)
+    code, src = create_tenant(TENANTS, request, NAME, SOURCE)
+    assert code == 202, ("provision", code)
     src_id = src["tenant_id"]
-    tenants[src_id] = SOURCE
     source = f"{TENANTS}/{src_id}"
     backups = source + "/backups"
     src_key = src["api_key"]
-    wait_active(src_key)
+    wait_active(src_key, src_id)
     if MODE == "free":
         assert create_backup({}, 402)["code"] == "free_backup_forbidden"
         assert not expect("GET", backups)["items"]
