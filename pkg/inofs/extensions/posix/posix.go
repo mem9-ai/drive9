@@ -638,6 +638,65 @@ func (p *PosixFS) Link(ctx context.Context, ino, newParent uint64, newName strin
 	return attr, nil
 }
 
+const maxUnlinkRelockAttempts = 8
+
+// lockAndVerifyUnlinkTarget serializes concurrent Unlink and overwriting Rename
+// operations on any regular target inode (regardless of initial Nlink),
+// re-verifies the dentry inside the exclusive inode lock so Nlink is fresh, and
+// prepares an orphan snapshot when the last link is about to be removed while
+// handles remain open.
+//
+// When skipIno != 0 and the verified dentry resolves to skipIno (e.g. Rename of
+// two hardlinks to the same inode), it unlocks immediately without preparing an
+// orphan.
+func (p *PosixFS) lockAndVerifyUnlinkTarget(
+	ctx context.Context,
+	parent uint64,
+	name string,
+	parentAttr inofs.Attr,
+	initial inofs.Attr,
+	skipIno uint64,
+) (target inofs.Attr, unlock func(), prepared *orphanEntry, err error) {
+	target = initial
+	for range maxUnlinkRelockAttempts {
+		if target.Kind != inofs.KindRegular {
+			return target, nil, nil, nil
+		}
+		if skipIno != 0 && target.Ino == skipIno {
+			return target, nil, nil, nil
+		}
+		u := p.lockIno(target.Ino)
+		fresh, lerr := p.Inner.Lookup(ctx, parent, name)
+		if lerr != nil {
+			u()
+			return inofs.Attr{}, nil, nil, lerr
+		}
+		p.meta.apply(&fresh)
+		if fresh.Ino != target.Ino {
+			u()
+			if serr := p.checkSticky(ctx, parentAttr, fresh); serr != nil {
+				return inofs.Attr{}, nil, nil, serr
+			}
+			target = fresh
+			continue
+		}
+		if serr := p.checkSticky(ctx, parentAttr, fresh); serr != nil {
+			u()
+			return inofs.Attr{}, nil, nil, serr
+		}
+		target = fresh
+		if target.Nlink <= 1 && p.OpenHandleCount(target.Ino) > 0 && !p.orphans.Contains(target.Ino) {
+			prepared, target, err = p.prepareOrphan(ctx, target)
+			if err != nil {
+				u()
+				return inofs.Attr{}, nil, nil, err
+			}
+		}
+		return target, u, prepared, nil
+	}
+	return inofs.Attr{}, nil, nil, inofs.ErrAgain
+}
+
 func (p *PosixFS) Unlink(ctx context.Context, parent uint64, name string) error {
 	if err := inofs.ValidateName(name); err != nil {
 		return err
@@ -677,18 +736,14 @@ func (p *PosixFS) Unlink(ctx context.Context, parent uint64, name string) error 
 		if err := p.checkSticky(ctx, parentAttr, attr); err != nil {
 			return err
 		}
-		target = attr
-		hasTarget = true
-		if target.Kind == inofs.KindRegular && target.Nlink <= 1 && !p.orphans.Contains(target.Ino) {
-			unlockTarget = p.lockIno(target.Ino)
-			if p.OpenHandleCount(target.Ino) > 0 && !p.orphans.Contains(target.Ino) {
-				preparedOrphan, target, err = p.prepareOrphan(ctx, target)
-				if err != nil {
-					unlockTarget()
-					return err
-				}
-			}
+		lockedTarget, u, prep, lerr := p.lockAndVerifyUnlinkTarget(ctx, parent, name, parentAttr, attr, 0)
+		if lerr != nil {
+			return lerr
 		}
+		target = lockedTarget
+		hasTarget = true
+		unlockTarget = u
+		preparedOrphan = prep
 	}
 
 	if err := p.Inner.Unlink(ctx, parent, name); err != nil {
@@ -838,37 +893,45 @@ func (p *PosixFS) Rename(ctx context.Context, oldParent uint64, oldName string, 
 				if dstAttr.Kind == inofs.KindDir {
 					return inofs.ErrIsDir
 				}
-				replacedBackend = dstAttr
-				hasReplacedBackend = true
-				if dstAttr.Kind == inofs.KindRegular && dstAttr.Nlink <= 1 && !p.orphans.Contains(dstAttr.Ino) {
-					unlockReplaced = p.lockIno(dstAttr.Ino)
-					if p.OpenHandleCount(dstAttr.Ino) > 0 && !p.orphans.Contains(dstAttr.Ino) {
-						preparedOrphan, replacedBackend, err = p.prepareOrphan(ctx, dstAttr)
-						if err != nil {
-							unlockReplaced()
-							return err
+				lockedDst, u, prep, lerr := p.lockAndVerifyUnlinkTarget(ctx, newParent, newName, newParentAttr, dstAttr, 0)
+				if lerr != nil {
+					if !errors.Is(lerr, inofs.ErrNotFound) {
+						return lerr
+					}
+				} else {
+					if lockedDst.Kind == inofs.KindDir {
+						if prep != nil {
+							prep.close()
 						}
+						if u != nil {
+							u()
+						}
+						return inofs.ErrIsDir
 					}
-				}
-				if uerr := p.Inner.Unlink(ctx, newParent, newName); uerr != nil {
+					replacedBackend = lockedDst
+					hasReplacedBackend = true
+					unlockReplaced = u
+					preparedOrphan = prep
+					if uerr := p.Inner.Unlink(ctx, newParent, newName); uerr != nil {
+						if preparedOrphan != nil {
+							preparedOrphan.close()
+						}
+						if unlockReplaced != nil {
+							unlockReplaced()
+						}
+						return uerr
+					}
 					if preparedOrphan != nil {
-						preparedOrphan.close()
-					}
-					if unlockReplaced != nil {
-						unlockReplaced()
-					}
-					return uerr
-				}
-				if preparedOrphan != nil {
-					p.handlesMu.RLock()
-					stillOpen := p.openHandles[replacedBackend.Ino] > 0
-					if stillOpen {
-						p.orphans.insertPrepared(preparedOrphan)
-						detached = true
-					}
-					p.handlesMu.RUnlock()
-					if !stillOpen {
-						preparedOrphan.close()
+						p.handlesMu.RLock()
+						stillOpen := p.openHandles[replacedBackend.Ino] > 0
+						if stillOpen {
+							p.orphans.insertPrepared(preparedOrphan)
+							detached = true
+						}
+						p.handlesMu.RUnlock()
+						if !stillOpen {
+							preparedOrphan.close()
+						}
 					}
 				}
 			} else if !errors.Is(err, inofs.ErrNotFound) {
@@ -1005,17 +1068,27 @@ func (p *PosixFS) Rename(ctx context.Context, oldParent uint64, oldName string, 
 				}
 			}
 			if !noreplace && src.Ino != dst.Ino {
-				dstAttr = dst
-				hasDst = true
-				if dst.Kind == inofs.KindRegular && dst.Nlink <= 1 && !p.orphans.Contains(dst.Ino) {
-					unlockDst = p.lockIno(dst.Ino)
-					if p.OpenHandleCount(dst.Ino) > 0 && !p.orphans.Contains(dst.Ino) {
-						preparedOrphan, dstAttr, err = p.prepareOrphan(ctx, dst)
-						if err != nil {
-							unlockDst()
-							return err
+				if dst.Kind == inofs.KindRegular {
+					lockedDst, u, prep, lerr := p.lockAndVerifyUnlinkTarget(ctx, newParent, newName, newParentAttr, dst, src.Ino)
+					if lerr != nil {
+						if !errors.Is(lerr, inofs.ErrNotFound) {
+							return lerr
 						}
+					} else if lockedDst.Ino != src.Ino {
+						if *p.cfg.EnableSpecials && p.specials.hasAny() && lockedDst.Kind == inofs.KindDir && len(p.specials.listDir(lockedDst.Ino)) > 0 {
+							if src.Kind != inofs.KindDir {
+								return inofs.ErrIsDir
+							}
+							return inofs.ErrNotEmpty
+						}
+						dstAttr = lockedDst
+						hasDst = true
+						unlockDst = u
+						preparedOrphan = prep
 					}
+				} else {
+					dstAttr = dst
+					hasDst = true
 				}
 			}
 		}

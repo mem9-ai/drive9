@@ -31,6 +31,7 @@ const (
 	diskFreeCheckInterval = time.Second
 	diskFreeCheckEveryPut = 16
 	maxTrackedDiskInoGens = 65_536
+	maxTrackedReadInoGens = 65_536
 	readaheadStripeBytes  = 4 * 1024 * 1024
 
 	diskFilePrefixV2   = "v2-"
@@ -48,6 +49,13 @@ var diskFreeRatioFn = hostDiskFreeRatio
 type blockKey struct {
 	ino      uint64
 	blockIdx int64
+}
+
+type inflightKey struct {
+	ino      uint64
+	blockIdx int64
+	inoGen   uint64
+	resetGen uint64
 }
 
 type cachedBlock struct {
@@ -89,8 +97,10 @@ type dataCache struct {
 	lru       *list.List
 	usedBytes int64
 
-	inflightMu sync.Mutex
-	inflight   map[blockKey]*inflightFetch
+	inflightMu   sync.Mutex
+	inflight     map[inflightKey]*inflightFetch
+	inoReadGen   map[uint64]uint64
+	readResetGen uint64
 
 	seqMu   sync.Mutex
 	readSeq map[uint64]readSeqState
@@ -113,17 +123,19 @@ func newDataCache(cfg Config, resolver inofs.NodeIDResolver) *dataCache {
 		}
 	}
 	return &dataCache{
-		cfg:      cfg,
-		pool:     newBlockBufPool(),
-		blocks:   make(map[blockKey]*list.Element),
-		byIno:    make(map[uint64]map[int64]*list.Element),
-		inoLRU:   make(map[uint64]*list.List),
-		inoBytes: make(map[uint64]int64),
-		lru:      list.New(),
-		inflight: make(map[blockKey]*inflightFetch),
-		readSeq:  make(map[uint64]readSeqState),
-		raStates: make(map[uint64]*readaheadState),
-		disk:     disk,
+		cfg:          cfg,
+		pool:         newBlockBufPool(),
+		blocks:       make(map[blockKey]*list.Element),
+		byIno:        make(map[uint64]map[int64]*list.Element),
+		inoLRU:       make(map[uint64]*list.List),
+		inoBytes:     make(map[uint64]int64),
+		lru:          list.New(),
+		inflight:     make(map[inflightKey]*inflightFetch),
+		inoReadGen:   make(map[uint64]uint64),
+		readResetGen: 1,
+		readSeq:      make(map[uint64]readSeqState),
+		raStates:     make(map[uint64]*readaheadState),
+		disk:         disk,
 	}
 }
 
@@ -198,9 +210,51 @@ func (d *dataCache) hasBlock(ino uint64, blockIdx int64) bool {
 	return ok
 }
 
+func (d *dataCache) currentInflightKeyLocked(ino uint64, blockIdx int64) inflightKey {
+	return inflightKey{
+		ino:      ino,
+		blockIdx: blockIdx,
+		inoGen:   d.inoReadGen[ino],
+		resetGen: d.readResetGen,
+	}
+}
+
+func (d *dataCache) readEpoch(ino uint64) (inoGen, resetGen uint64) {
+	d.inflightMu.Lock()
+	inoGen = d.inoReadGen[ino]
+	resetGen = d.readResetGen
+	d.inflightMu.Unlock()
+	return inoGen, resetGen
+}
+
+func (d *dataCache) isReadEpochCurrent(ino, inoGen, resetGen uint64) bool {
+	curInoGen, curResetGen := d.readEpoch(ino)
+	return curInoGen == inoGen && curResetGen == resetGen
+}
+
+func (d *dataCache) bumpInodeReadGen(ino uint64) {
+	if ino == 0 {
+		return
+	}
+	d.inflightMu.Lock()
+	if _, exists := d.inoReadGen[ino]; !exists && len(d.inoReadGen) >= maxTrackedReadInoGens {
+		d.readResetGen++
+		clear(d.inoReadGen)
+	}
+	d.inoReadGen[ino]++
+	d.inflightMu.Unlock()
+}
+
+func (d *dataCache) bumpReadResetGen() {
+	d.inflightMu.Lock()
+	d.readResetGen++
+	clear(d.inoReadGen)
+	d.inflightMu.Unlock()
+}
+
 func (d *dataCache) isInflight(ino uint64, blockIdx int64) bool {
 	d.inflightMu.Lock()
-	_, ok := d.inflight[blockKey{ino: ino, blockIdx: blockIdx}]
+	_, ok := d.inflight[d.currentInflightKeyLocked(ino, blockIdx)]
 	d.inflightMu.Unlock()
 	return ok
 }
@@ -236,6 +290,63 @@ func (d *dataCache) putBufL1(ino uint64, blockIdx int64, revision int64, fileSiz
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.putBufL1Locked(ino, blockIdx, revision, fileSize, buf, now)
+}
+
+// putBufL1IfEpoch inserts buf into L1 only if cacheGen still matches startGen
+// and the inode's read epoch still matches (inoGen, resetGen). Checking the
+// read epoch under d.mu while invalidators bump readGen before acquiring d.mu
+// prevents check-then-insert races from installing stale blocks after an
+// invalidation. Returns true if the epoch was still current.
+func (d *dataCache) putBufL1IfEpoch(
+	ino uint64,
+	blockIdx int64,
+	revision int64,
+	fileSize int64,
+	buf *blockBuf,
+	now time.Time,
+	cacheGen *atomic.Uint64,
+	startGen uint64,
+	inoGen uint64,
+	resetGen uint64,
+) bool {
+	if !d.enabled() || buf.Len() == 0 {
+		return false
+	}
+	if int64(buf.Len()) > d.cfg.MaxDataBytes || d.exceedsMaxFileSize(blockIdx, fileSize, buf.Len()) {
+		return (cacheGen == nil || cacheGen.Load() == startGen) && d.isReadEpochCurrent(ino, inoGen, resetGen)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if (cacheGen != nil && cacheGen.Load() != startGen) || !d.isReadEpochCurrent(ino, inoGen, resetGen) {
+		return false
+	}
+	d.putBufL1Locked(ino, blockIdx, revision, fileSize, buf, now)
+	return true
+}
+
+func (d *dataCache) putBufIfEpoch(
+	ino uint64,
+	blockIdx int64,
+	revision int64,
+	fileSize int64,
+	buf *blockBuf,
+	now time.Time,
+	cacheGen *atomic.Uint64,
+	startGen uint64,
+	inoGen uint64,
+	resetGen uint64,
+) {
+	if !d.putBufL1IfEpoch(ino, blockIdx, revision, fileSize, buf, now, cacheGen, startGen, inoGen, resetGen) {
+		return
+	}
+	if d.disk != nil && revision > 0 {
+		if (cacheGen != nil && cacheGen.Load() != startGen) || !d.isReadEpochCurrent(ino, inoGen, resetGen) {
+			return
+		}
+		if diskKey, ok := d.disk.resolveKey(ino); ok {
+			d.disk.put(ino, diskKey, revision, blockIdx, buf.Bytes())
+		}
+	}
 }
 
 func (d *dataCache) putBufL1Locked(ino uint64, blockIdx int64, revision int64, fileSize int64, buf *blockBuf, now time.Time) bool {
@@ -331,6 +442,7 @@ func (d *dataCache) clearAllReadaheadBlocks() {
 }
 
 func (d *dataCache) invalidateInodeL1(ino uint64) {
+	d.bumpInodeReadGen(ino)
 	d.seqMu.Lock()
 	delete(d.readSeq, ino)
 	d.seqMu.Unlock()
@@ -370,6 +482,7 @@ func (d *dataCache) invalidateRange(ino uint64, startOff, endOff int64) {
 	if endOff <= startOff {
 		return
 	}
+	d.bumpInodeReadGen(ino)
 	d.seqMu.Lock()
 	delete(d.readSeq, ino)
 	d.seqMu.Unlock()
@@ -560,6 +673,7 @@ func (d *dataCache) applyWriteThroughL1(
 		d.invalidateInodeL1(ino)
 		return nil, true
 	}
+	d.bumpInodeReadGen(ino)
 
 	bs := d.blockSize()
 	enabled := d.enabled()
@@ -701,6 +815,7 @@ func (d *dataCache) applyWriteThroughL1(
 // resetL1 clears all in-memory data blocks and releases charged budget bytes.
 // L2 disk cache remains valid because it is keyed by (diskKey, blockSize, revision, blockIdx).
 func (d *dataCache) resetL1() {
+	d.bumpReadResetGen()
 	d.seqMu.Lock()
 	d.readSeq = make(map[uint64]readSeqState)
 	d.seqMu.Unlock()
@@ -1348,12 +1463,8 @@ func (dc *diskBlockCache) removeEntryLocked(entry *diskBlockEntry) {
 func (c *CacheFS) fetchBlock(ctx context.Context, ino uint64, blockIdx int64, recordPerf bool) (*blockBuf, error) {
 	now := time.Now()
 	var knownRev int64
-	var knownSize int64
 	if attr, ok := c.meta.getAttr(ino, now); ok {
 		knownRev = attr.Revision
-		if !attr.Virtual {
-			knownSize = attr.Size
-		}
 	}
 
 	buf, hit, stale := c.data.getRef(ino, blockIdx, knownRev, now)
@@ -1370,12 +1481,12 @@ func (c *CacheFS) fetchBlock(ctx context.Context, ino uint64, blockIdx int64, re
 		c.recordCacheHit("read", false)
 	}
 
-	return c.fetchBlockUncached(ctx, ino, blockIdx, knownRev, knownSize)
+	return c.fetchBlockUncached(ctx, ino, blockIdx)
 }
 
-func (c *CacheFS) fetchBlockUncached(ctx context.Context, ino uint64, blockIdx int64, knownRev int64, knownSize int64) (*blockBuf, error) {
-	key := blockKey{ino: ino, blockIdx: blockIdx}
+func (c *CacheFS) fetchBlockUncached(ctx context.Context, ino uint64, blockIdx int64) (*blockBuf, error) {
 	c.data.inflightMu.Lock()
+	key := c.data.currentInflightKeyLocked(ino, blockIdx)
 	if existing, ok := c.data.inflight[key]; ok {
 		existing.remaining++
 		c.data.inflightMu.Unlock()
@@ -1395,7 +1506,7 @@ func (c *CacheFS) fetchBlockUncached(ctx context.Context, ino uint64, blockIdx i
 		}
 	}()
 
-	resBuf, resErr := c.loadBlockForSingleflight(ctx, ino, blockIdx, knownRev, knownSize)
+	resBuf, resErr := c.loadBlockForSingleflight(ctx, key)
 	completed = true
 	return c.finishInflight(key, flight, resBuf, resErr)
 }
@@ -1428,9 +1539,11 @@ func (c *CacheFS) waitInflight(ctx context.Context, existing *inflightFetch) (*b
 	}
 }
 
-func (c *CacheFS) finishInflight(key blockKey, flight *inflightFetch, resBuf *blockBuf, resErr error) (*blockBuf, error) {
+func (c *CacheFS) finishInflight(key inflightKey, flight *inflightFetch, resBuf *blockBuf, resErr error) (*blockBuf, error) {
 	c.data.inflightMu.Lock()
-	delete(c.data.inflight, key)
+	if c.data.inflight[key] == flight {
+		delete(c.data.inflight, key)
+	}
 	flight.doneFlag = true
 	flight.buf = resBuf
 	flight.err = resErr
@@ -1449,24 +1562,34 @@ func (c *CacheFS) finishInflight(key blockKey, flight *inflightFetch, resBuf *bl
 	return leaderBuf, resErr
 }
 
-func (c *CacheFS) loadBlockForSingleflight(ctx context.Context, ino uint64, blockIdx int64, knownRev int64, knownSize int64) (*blockBuf, error) {
+func (c *CacheFS) loadBlockForSingleflight(ctx context.Context, key inflightKey) (*blockBuf, error) {
+	ino := key.ino
+	blockIdx := key.blockIdx
+
+	startGen := c.cacheGen.Load()
+	now := time.Now()
+	var knownRev int64
+	var knownSize int64
+	if attr, ok := c.meta.getAttr(ino, now); ok {
+		knownRev = attr.Revision
+		if !attr.Virtual {
+			knownSize = attr.Size
+		}
+	}
+
 	// Re-check L1 after claiming singleflight leadership in case a sibling
 	// populated the block just before we acquired inflightMu.
-	if buf, hit, stale := c.data.getRef(ino, blockIdx, knownRev, time.Now()); hit {
+	if buf, hit, stale := c.data.getRef(ino, blockIdx, knownRev, now); hit {
 		return buf, nil
 	} else if stale {
 		c.data.invalidateInode(ino)
 	}
 
-	startGen := c.cacheGen.Load()
-
 	// Check L2 disk cache if revision is known.
 	if knownRev > 0 && c.data.disk != nil {
 		if diskKey, ok := c.data.disk.resolveKey(ino); ok {
 			if diskBuf, hit := c.data.disk.getBuf(c.data.pool, ino, diskKey, knownRev, blockIdx); hit {
-				if c.cacheGen.Load() == startGen {
-					c.data.putBufL1(ino, blockIdx, knownRev, knownSize, diskBuf, time.Now())
-				}
+				c.data.putBufL1IfEpoch(ino, blockIdx, knownRev, knownSize, diskBuf, time.Now(), &c.cacheGen, startGen, key.inoGen, key.resetGen)
 				return diskBuf, nil
 			}
 		}
@@ -1509,9 +1632,7 @@ func (c *CacheFS) loadBlockForSingleflight(ctx context.Context, ino uint64, bloc
 			size = attr.Size
 		}
 	}
-	if c.cacheGen.Load() == startGen {
-		c.data.putBuf(ino, blockIdx, rev, size, resBuf, time.Now())
-	}
+	c.data.putBufIfEpoch(ino, blockIdx, rev, size, resBuf, time.Now(), &c.cacheGen, startGen, key.inoGen, key.resetGen)
 	return resBuf, nil
 }
 

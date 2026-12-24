@@ -304,7 +304,7 @@ func (w *WritebackFS) streamFlushBatch(
 		w.mu.Unlock()
 
 		w.inFlightOps.Add(1)
-		_, err := w.Inner.SetAttr(ctx, realIno, inofs.SetAttrRequest{Size: &floor})
+		tAttr, err := w.Inner.SetAttr(ctx, realIno, inofs.SetAttrRequest{Size: &floor})
 		w.inFlightOps.Add(-1)
 		if err != nil {
 			if errors.Is(err, inofs.ErrNotFound) {
@@ -319,6 +319,14 @@ func (w *WritebackFS) streamFlushBatch(
 		if w.inodes[realIno] != buf {
 			w.mu.Unlock()
 			return false
+		}
+		if tAttr.Revision > 0 {
+			buf.baseRevision = tAttr.Revision
+			buf.hasBaseRevision = true
+			buf.stageOpID = newStageOpID()
+			if buf.stagedOnDisk {
+				buf.stagedDirtyGen = 0
+			}
 		}
 		if buf.truncGen == snapTruncGen {
 			buf.hasTruncate = false
@@ -362,9 +370,13 @@ func (w *WritebackFS) streamFlushBatch(
 	}
 	defer releaseRefs()
 
+	var committedAttr inofs.Attr
 	w.inFlightOps.Add(1)
 	err := streamSpanRefBatches(refs, streamBatchLimit, func(segs []inofs.WriteSegment, _ bool) error {
-		_, werr := inofs.ForwardWriteSegments(ctx, w.Inner, realIno, segs, nil)
+		wAttr, werr := inofs.ForwardWriteSegments(ctx, w.Inner, realIno, segs, nil)
+		if werr == nil && wAttr.Revision > 0 {
+			committedAttr = wAttr
+		}
 		return werr
 	})
 	w.inFlightOps.Add(-1)
@@ -379,6 +391,14 @@ func (w *WritebackFS) streamFlushBatch(
 		w.mu.Lock()
 		buf.intervals.RestoreUnder(&buf.inFlight)
 		buf.intervalGen++
+		if committedAttr.Revision > 0 {
+			buf.baseRevision = committedAttr.Revision
+			buf.hasBaseRevision = true
+			buf.stageOpID = newStageOpID()
+			if buf.stagedOnDisk {
+				buf.stagedDirtyGen = 0
+			}
+		}
 		buf.streamFailCount++
 		buf.streamBackoffUntil = time.Now().Add(streamBackoffDuration(buf.streamFailCount))
 		buf.streamReady = w.hasStreamableChunkLocked(buf)
@@ -397,6 +417,7 @@ func (w *WritebackFS) streamFlushBatch(
 	buf.streamFailCount = 0
 	buf.streamBackoffUntil = time.Time{}
 	buf.flushGen++
+	w.flushDoneSeq++
 	buf.streamReady = w.hasStreamableChunkLocked(buf)
 	if !buf.hasPendingFlush() {
 		buf.hasLogicalSize = false
@@ -410,6 +431,14 @@ func (w *WritebackFS) streamFlushBatch(
 			w.syncInoPinLocked(realIno)
 		}
 	} else {
+		if committedAttr.Revision > 0 {
+			buf.baseRevision = committedAttr.Revision
+			buf.hasBaseRevision = true
+			buf.stageOpID = newStageOpID()
+			if buf.stagedOnDisk {
+				buf.stagedDirtyGen = 0
+			}
+		}
 		w.syncBufAccountingLocked(buf)
 		keepStreaming = buf.streamReady && w.inodes[realIno] == buf
 	}

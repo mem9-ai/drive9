@@ -3,6 +3,7 @@ package writeback
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -479,6 +480,10 @@ func (w *WritebackFS) commitTempBatch(
 			w.openCounts[realIno] += c
 			delete(w.openCounts, tn.tempIno)
 		}
+		if extPins, ok := w.externalPins[tn.tempIno]; ok {
+			w.externalPins[realIno] += extPins
+			delete(w.externalPins, tn.tempIno)
+		}
 		deferDone := false
 		if buf != nil {
 			if prep.tookInline {
@@ -495,6 +500,13 @@ func (w *WritebackFS) commitTempBatch(
 			delete(w.inodes, tn.tempIno)
 			if buf.hasPendingFlush() {
 				w.inodes[realIno] = buf
+				if attr.Revision > 0 {
+					buf.baseRevision = attr.Revision
+					buf.hasBaseRevision = true
+				}
+				if prep.tookInline || buf.stageOpID == "" {
+					buf.stageOpID = newStageOpID()
+				}
 				if w.stage != nil && buf.stagedOnDisk && buf.stagedIsTemp {
 					w.stagedTempRealInos[realIno] = struct{}{}
 					deferDone = true
@@ -520,6 +532,7 @@ func (w *WritebackFS) commitTempBatch(
 				}
 			}
 		}
+		w.flushDoneSeq++
 		w.syncInoPinLocked(realIno)
 		w.completedOps.Add(1)
 		if !deferDone {
@@ -663,6 +676,10 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 		pendingMeta = &cp
 	}
 	snapMetaGen := buf.metaGen
+	if buf.stageOpID == "" {
+		buf.stageOpID = newStageOpID()
+	}
+	stageOpID := buf.stageOpID
 	w.mu.Unlock()
 
 	refsReleased := false
@@ -677,10 +694,17 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 	w.inFlightOps.Add(1)
 	defer w.inFlightOps.Add(-1)
 
-	var err error
+	var (
+		err           error
+		committedAttr inofs.Attr
+	)
 	if hasTruncate && truncateFloor < finalSize {
 		floor := truncateFloor
-		_, err = w.Inner.SetAttr(ctx, realIno, inofs.SetAttrRequest{Size: &floor})
+		tAttr, serr := w.Inner.SetAttr(ctx, realIno, inofs.SetAttrRequest{Size: &floor})
+		err = serr
+		if serr == nil && tAttr.Revision > 0 {
+			committedAttr = tAttr
+		}
 	}
 
 	var expectedSize *int64
@@ -692,22 +716,51 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 	if err == nil {
 		if len(refs) == 0 {
 			if expectedSize != nil {
-				_, err = inofs.ForwardWriteSegments(ctx, w.Inner, realIno, nil, expectedSize)
+				writeCtx := ctx
+				if stageOpID != "" {
+					writeCtx = inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+						IdempotencyKey: stageOpID,
+					})
+				}
+				wAttr, werr := inofs.ForwardWriteSegments(writeCtx, w.Inner, realIno, nil, expectedSize)
+				err = werr
+				if werr == nil && wAttr.Revision > 0 {
+					committedAttr = wAttr
+				}
 			}
 		} else {
+			batchNum := 0
 			err = streamSpanRefBatches(refs, w.flushBatchLimit(), func(segs []inofs.WriteSegment, final bool) error {
 				var exp *int64
 				if final {
 					exp = expectedSize
 				}
-				_, werr := inofs.ForwardWriteSegments(ctx, w.Inner, realIno, segs, exp)
+				writeCtx := ctx
+				if stageOpID != "" {
+					idem := stageOpID
+					if batchNum != 0 || !final {
+						idem = fmt.Sprintf("%s:s%d", stageOpID, batchNum)
+					}
+					writeCtx = inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+						IdempotencyKey: idem,
+					})
+				}
+				batchNum++
+				wAttr, werr := inofs.ForwardWriteSegments(writeCtx, w.Inner, realIno, segs, exp)
+				if werr == nil && wAttr.Revision > 0 {
+					committedAttr = wAttr
+				}
 				return werr
 			})
 		}
 	}
 
 	if err == nil && pendingMeta != nil {
-		_, err = w.Inner.SetAttr(ctx, realIno, pendingMeta.toSetAttrRequest())
+		mAttr, merr := w.Inner.SetAttr(ctx, realIno, pendingMeta.toSetAttrRequest())
+		err = merr
+		if merr == nil && mAttr.Revision > 0 {
+			committedAttr = mAttr
+		}
 	}
 
 	if err != nil {
@@ -721,6 +774,14 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 		w.mu.Lock()
 		buf.intervals.RestoreUnder(&buf.inFlight)
 		buf.intervalGen++
+		if committedAttr.Revision > 0 {
+			buf.baseRevision = committedAttr.Revision
+			buf.hasBaseRevision = true
+			buf.stageOpID = newStageOpID()
+			if buf.stagedOnDisk {
+				buf.stagedDirtyGen = 0
+			}
+		}
 		buf.streamReady = w.hasStreamableChunkLocked(buf)
 		if buf.streamReady {
 			buf.streamFailCount++
@@ -747,6 +808,7 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 	buf.streamBackoffUntil = time.Time{}
 	buf.streamReady = w.hasStreamableChunkLocked(buf)
 	buf.flushGen++
+	w.flushDoneSeq++
 	if !buf.hasPendingFlush() {
 		buf.hasLogicalSize = false
 		buf.bypassDebounce = false
@@ -760,6 +822,14 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 			w.syncInoPinLocked(realIno)
 		}
 	} else {
+		if committedAttr.Revision > 0 {
+			buf.baseRevision = committedAttr.Revision
+			buf.hasBaseRevision = true
+			buf.stageOpID = newStageOpID()
+			if buf.stagedOnDisk {
+				buf.stagedDirtyGen = 0
+			}
+		}
 		w.syncBufAccountingLocked(buf)
 	}
 	w.mu.Unlock()
@@ -902,6 +972,7 @@ func (w *WritebackFS) Stop(ctx context.Context) error {
 		delete(w.inodes, ino)
 	}
 	clear(w.stagedTempRealInos)
+	clear(w.externalPins)
 	for ino := range w.pinnedInos {
 		delete(w.pinnedInos, ino)
 		if w.pinner != nil {

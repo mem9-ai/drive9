@@ -297,6 +297,7 @@ func (c *CacheFS) onEvent(ev inofs.CacheEvent) {
 		if ev.Ino != 0 {
 			c.bumpInodeExtGen(ev.Ino)
 			c.meta.invalidateAttr(ev.Ino)
+			c.data.bumpInodeReadGen(ev.Ino)
 		}
 	case inofs.EventDataChanged:
 		if ev.Ino != 0 {
@@ -796,7 +797,7 @@ func (c *CacheFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte)
 	if len(misses) == 1 {
 		idx := misses[0]
 		c.recordCacheHit("read", false)
-		buf, err := c.fetchBlockUncached(ctx, ino, firstBlock+int64(idx), knownRev, knownSize)
+		buf, err := c.fetchBlockUncached(ctx, ino, firstBlock+int64(idx))
 		results[idx] = blockResult{buf: buf, err: err, fetched: true}
 	} else if len(misses) > 1 {
 		workers := min(c.cfg.ParallelReadConcurrency, len(misses))
@@ -822,7 +823,7 @@ func (c *CacheFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte)
 					}
 					c.recordCacheHit("read", false)
 					blkIdx := firstBlock + int64(idx)
-					buf, err := c.fetchBlockUncached(ctx, ino, blkIdx, knownRev, knownSize)
+					buf, err := c.fetchBlockUncached(ctx, ino, blkIdx)
 					results[idx] = blockResult{buf: buf, err: err, fetched: true}
 					if err != nil && idx == 0 {
 						firstFailed.Store(true)

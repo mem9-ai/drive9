@@ -404,6 +404,10 @@ func (f *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	if req.Size != nil && *req.Size < 0 {
 		return inofs.Attr{}, inofs.ErrInvalid
 	}
+	casOpts, _ := inofs.WriteCASFrom(ctx)
+	if req.ExpectedRevision == 0 && casOpts.Strict && casOpts.ExpectedRevision > 0 {
+		req.ExpectedRevision = casOpts.ExpectedRevision
+	}
 	meta, ok := f.nodes.metaOf(ino)
 	if !ok {
 		return inofs.Attr{}, inofs.ErrStale

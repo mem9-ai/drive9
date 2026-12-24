@@ -114,6 +114,39 @@ type InodePinner interface {
 	UnpinIno(ino uint64)
 }
 
+// WriteCASOptions attaches optional server-enforced compare-and-swap and
+// idempotency controls to a context passed through Filesystem write paths
+// (WriteSegments, WriteAt, SetAttr) without bypassing middleware wrappers.
+type WriteCASOptions struct {
+	// ExpectedRevision, when > 0 with Strict=true, pins the write to that
+	// exact remote revision; backends MUST NOT silently refresh and retry on
+	// revision conflict, returning ErrConflictRevision instead.
+	ExpectedRevision int64
+	Strict           bool
+	// IdempotencyKey, when non-empty, provides a stable client-chosen key for
+	// resumable extent allocations across crash/retry windows.
+	IdempotencyKey string
+}
+
+type writeCASCtxKey struct{}
+
+// WithWriteCAS returns a derived context carrying opts for downstream backends.
+func WithWriteCAS(ctx context.Context, opts WriteCASOptions) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, writeCASCtxKey{}, opts)
+}
+
+// WriteCASFrom extracts any WriteCASOptions attached to ctx.
+func WriteCASFrom(ctx context.Context) (WriteCASOptions, bool) {
+	if ctx == nil {
+		return WriteCASOptions{}, false
+	}
+	opts, ok := ctx.Value(writeCASCtxKey{}).(WriteCASOptions)
+	return opts, ok
+}
+
 // DirPage holds one cursor-paginated slice of directory entries.
 type DirPage struct {
 	Entries    []DirEntry

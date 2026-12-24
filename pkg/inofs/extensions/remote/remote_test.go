@@ -89,6 +89,8 @@ type mockV2Server struct {
 	rangeGetCalls     atomic.Int32
 	readPlanCalls     atomic.Int32
 	readDirCalls      atomic.Int32
+	getAttrCalls      atomic.Int32
+	setAttrCalls      atomic.Int32
 	inlineCommitCalls atomic.Int32
 	extentCommitCalls atomic.Int32
 	batchCreateCalls  atomic.Int32
@@ -97,6 +99,7 @@ type mockV2Server struct {
 
 	hookMu            sync.RWMutex
 	onReadPlan        func(req client.V2MetaReadPlanRequest)
+	onSetAttr         func(req client.V2MetaSetAttrRequest)
 	onS3Get           func(key string, r *http.Request)
 	beforeS3Put       func(w http.ResponseWriter, key string) bool
 	onCopyRange       func(w http.ResponseWriter, req client.V2MetaCopyRangeRequest) bool
@@ -522,6 +525,7 @@ func (m *mockV2Server) handleLookup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *mockV2Server) handleGetAttr(w http.ResponseWriter, r *http.Request) {
+	m.getAttrCalls.Add(1)
 	var req client.V2MetaGetAttrRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	m.mu.Lock()
@@ -535,8 +539,15 @@ func (m *mockV2Server) handleGetAttr(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *mockV2Server) handleSetAttr(w http.ResponseWriter, r *http.Request) {
+	m.setAttrCalls.Add(1)
 	var req client.V2MetaSetAttrRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	m.hookMu.RLock()
+	hook := m.onSetAttr
+	m.hookMu.RUnlock()
+	if hook != nil {
+		hook(req)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n, ok := m.nodes[req.NodeID]
@@ -3386,4 +3397,898 @@ func TestRemoteInodePinningPreventsEvictionAndReturnsStale(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestRemoteStrictCASWriteSegmentsInline(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. replace_inline with Strict: true and ExpectedRevision: 1 when server is at rev 2
+	// (even though local nodeTable also knows rev 2!) must send expected_revision=1,
+	// fail on the first attempt with ErrConflictRevision, do 0 refreshes/retries,
+	// and leave server content untouched.
+	t.Run("replace_inline_conflict_no_retry", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "strict-replace.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		if attr.Revision != 1 {
+			t.Fatalf("initial revision = %d, want 1", attr.Revision)
+		}
+
+		// Advance file to rev 2 (updates both server and local nodeTable cache).
+		v2Data := []byte("rev2-authoritative")
+		v2Size := int64(len(v2Data))
+		updated, err := rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: v2Data}}, &v2Size)
+		if err != nil {
+			t.Fatalf("advance to rev 2: %v", err)
+		}
+		if updated.Revision != 2 {
+			t.Fatalf("updated revision = %d, want 2", updated.Revision)
+		}
+
+		var (
+			mu         sync.Mutex
+			commitReqs []client.V2MetaCommitWriteRequest
+		)
+		srv.hookMu.Lock()
+		srv.onCommitWrite = func(req client.V2MetaCommitWriteRequest) {
+			mu.Lock()
+			commitReqs = append(commitReqs, req)
+			mu.Unlock()
+		}
+		srv.hookMu.Unlock()
+		getAttrBefore := srv.getAttrCalls.Load()
+
+		strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			ExpectedRevision: 1,
+			Strict:           true,
+		})
+		staleData := []byte("stale-rev1-write")
+		staleSize := int64(len(staleData))
+		_, err = rfs.WriteSegments(strictCtx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: staleData}}, &staleSize)
+		if !errors.Is(err, inofs.ErrConflictRevision) {
+			t.Fatalf("strict replace_inline err = %v, want ErrConflictRevision", err)
+		}
+
+		mu.Lock()
+		if len(commitReqs) != 1 {
+			mu.Unlock()
+			t.Fatalf("commit-write attempts = %d, want 1 (no retry)", len(commitReqs))
+		}
+		if commitReqs[0].Mode != client.V2MetaCommitReplaceInline || commitReqs[0].ExpectedRevision != 1 {
+			mu.Unlock()
+			t.Fatalf("commit-write req = %+v, want replace_inline expected_revision=1", commitReqs[0])
+		}
+		mu.Unlock()
+
+		if got := srv.getAttrCalls.Load() - getAttrBefore; got != 0 {
+			t.Fatalf("GetAttr refresh calls = %d, want 0", got)
+		}
+
+		// Verify server content and revision are untouched.
+		got := make([]byte, len(v2Data)+16)
+		n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, got)
+		if rerr != nil || !bytes.Equal(got[:n], v2Data) {
+			t.Fatalf("server content = %q err=%v, want %q", got[:n], rerr, v2Data)
+		}
+	})
+
+	// 2. patch_inline with Strict: true and ExpectedRevision: 1 when server is at rev 2.
+	t.Run("patch_inline_conflict_no_retry", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "strict-patch.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		v2Data := []byte("abcdefgh")
+		v2Size := int64(len(v2Data))
+		if _, err := rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: v2Data}}, &v2Size); err != nil {
+			t.Fatalf("advance to rev 2: %v", err)
+		}
+
+		var (
+			mu         sync.Mutex
+			commitReqs []client.V2MetaCommitWriteRequest
+		)
+		srv.hookMu.Lock()
+		srv.onCommitWrite = func(req client.V2MetaCommitWriteRequest) {
+			mu.Lock()
+			commitReqs = append(commitReqs, req)
+			mu.Unlock()
+		}
+		srv.hookMu.Unlock()
+		getAttrBefore := srv.getAttrCalls.Load()
+
+		strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			ExpectedRevision: 1,
+			Strict:           true,
+		})
+		_, err = rfs.WriteSegments(strictCtx, attr.Ino, []inofs.WriteSegment{{Offset: 2, Data: []byte("ZZ")}}, nil)
+		if !errors.Is(err, inofs.ErrConflictRevision) {
+			t.Fatalf("strict patch_inline err = %v, want ErrConflictRevision", err)
+		}
+
+		mu.Lock()
+		if len(commitReqs) != 1 {
+			mu.Unlock()
+			t.Fatalf("commit-write attempts = %d, want 1 (no retry)", len(commitReqs))
+		}
+		if commitReqs[0].Mode != client.V2MetaCommitPatchInline || commitReqs[0].ExpectedRevision != 1 {
+			mu.Unlock()
+			t.Fatalf("commit-write req = %+v, want patch_inline expected_revision=1", commitReqs[0])
+		}
+		mu.Unlock()
+
+		if got := srv.getAttrCalls.Load() - getAttrBefore; got != 0 {
+			t.Fatalf("GetAttr refresh calls = %d, want 0", got)
+		}
+
+		got := make([]byte, len(v2Data)+8)
+		n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, got)
+		if rerr != nil || !bytes.Equal(got[:n], v2Data) {
+			t.Fatalf("server content = %q err=%v, want %q", got[:n], rerr, v2Data)
+		}
+	})
+
+	// 3. Layout conflict under Strict: true when another writer promoted file to extent at rev 2:
+	// refreshMeta sees rev 2 != expected rev 1 and immediately fails with ErrConflictRevision
+	// without falling through to alloc-write.
+	t.Run("layout_conflict_rev_changed_fails_strict", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "strict-layout.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		nodeID, _ := rfs.NodeIDForIno(attr.Ino)
+
+		// Concurrently promote file on server to extent at rev 2 without updating rfs cache.
+		srv.mu.Lock()
+		n := srv.nodes[nodeID]
+		n.storageType = "extent"
+		n.contentLayout = "extent"
+		n.data = bytes.Repeat([]byte("E"), 96)
+		n.revision = 2
+		srv.mu.Unlock()
+
+		// Return LAYOUT_CONFLICT before revision check to exercise the layout-conflict branch.
+		srv.hookMu.Lock()
+		srv.beforeCommitWrite = func(w http.ResponseWriter, req client.V2MetaCommitWriteRequest) bool {
+			if req.Mode == client.V2MetaCommitReplaceInline {
+				writeV2Err(w, http.StatusConflict, client.V2MetaErrCodeLayoutConflict, 22, "layout conflict")
+				return true
+			}
+			return false
+		}
+		srv.hookMu.Unlock()
+		allocBefore := srv.allocWriteCalls.Load()
+
+		strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			ExpectedRevision: 1,
+			Strict:           true,
+		})
+		sz := int64(5)
+		_, err = rfs.WriteSegments(strictCtx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("hello")}}, &sz)
+		if !errors.Is(err, inofs.ErrConflictRevision) {
+			t.Fatalf("layout conflict strict err = %v, want ErrConflictRevision", err)
+		}
+		if got := srv.allocWriteCalls.Load() - allocBefore; got != 0 {
+			t.Fatalf("alloc-write calls after layout+rev conflict = %d, want 0", got)
+		}
+	})
+
+	// 4. Transient 503 under Strict: true on inline commit:
+	// - If server remains at rev 1, retry keeps expected_revision=1 and succeeds.
+	// - If server moved to rev 2 while 503 occurred, strict refresh returns ErrConflictRevision.
+	t.Run("transient_retry_preserves_strict_rev", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr1, fh1, err := rfs.Create(ctx, inofs.RootIno, "strict-transient-ok.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create ok file: %v", err)
+		}
+		_ = fh1.Release(ctx)
+
+		var calls atomic.Int32
+		srv.hookMu.Lock()
+		srv.beforeCommitWrite = func(w http.ResponseWriter, req client.V2MetaCommitWriteRequest) bool {
+			if req.ExpectedRevision != 1 {
+				t.Errorf("unexpected expected_revision = %d, want 1", req.ExpectedRevision)
+			}
+			if calls.Add(1) == 1 {
+				writeV2Err(w, http.StatusServiceUnavailable, client.V2MetaErrCodeInternal, 5, "transient 503")
+				return true
+			}
+			return false
+		}
+		srv.hookMu.Unlock()
+
+		strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{ExpectedRevision: 1, Strict: true})
+		payload := []byte("ok-after-503")
+		sz := int64(len(payload))
+		updated, err := rfs.WriteSegments(strictCtx, attr1.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if err != nil {
+			t.Fatalf("strict transient retry should succeed at rev 1: %v", err)
+		}
+		if updated.Revision != 2 || calls.Load() != 2 {
+			t.Fatalf("rev=%d calls=%d, want rev=2 calls=2", updated.Revision, calls.Load())
+		}
+
+		// Now test concurrent bump to rev 2 during transient 503 -> must NOT overwrite rev 2.
+		attr2, fh2, err := rfs.Create(ctx, inofs.RootIno, "strict-transient-conflict.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create conflict file: %v", err)
+		}
+		_ = fh2.Release(ctx)
+		nodeID2, _ := rfs.NodeIDForIno(attr2.Ino)
+
+		var calls2 atomic.Int32
+		srv.hookMu.Lock()
+		srv.beforeCommitWrite = func(w http.ResponseWriter, _ client.V2MetaCommitWriteRequest) bool {
+			if calls2.Add(1) == 1 {
+				srv.mu.Lock()
+				srv.nodes[nodeID2].data = []byte("winner-rev2")
+				srv.nodes[nodeID2].revision = 2
+				srv.mu.Unlock()
+				writeV2Err(w, http.StatusServiceUnavailable, client.V2MetaErrCodeInternal, 5, "transient 503")
+				return true
+			}
+			return false
+		}
+		srv.hookMu.Unlock()
+
+		loser := []byte("loser")
+		loserSz := int64(len(loser))
+		_, err = rfs.WriteSegments(strictCtx, attr2.Ino, []inofs.WriteSegment{{Offset: 0, Data: loser}}, &loserSz)
+		if !errors.Is(err, inofs.ErrConflictRevision) {
+			t.Fatalf("strict transient conflict err = %v, want ErrConflictRevision", err)
+		}
+		if calls2.Load() != 1 {
+			t.Fatalf("expected 1 commit-write attempt before strict refresh caught rev bump, got %d", calls2.Load())
+		}
+		srv.mu.Lock()
+		gotData := append([]byte(nil), srv.nodes[nodeID2].data...)
+		srv.mu.Unlock()
+		if string(gotData) != "winner-rev2" {
+			t.Fatalf("server content = %q, want winner-rev2", gotData)
+		}
+	})
+
+	// 5. Empty segments with expectedSize != nil (truncate-only) forwards ExpectedRevision to SetAttr.
+	t.Run("truncate_only_forwards_strict_rev", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "strict-trunc.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		v2Data := []byte("keep-this-data")
+		v2Size := int64(len(v2Data))
+		if _, err := rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: v2Data}}, &v2Size); err != nil {
+			t.Fatalf("advance to rev 2: %v", err)
+		}
+
+		var gotReqs []client.V2MetaSetAttrRequest
+		srv.hookMu.Lock()
+		srv.onSetAttr = func(req client.V2MetaSetAttrRequest) {
+			gotReqs = append(gotReqs, req)
+		}
+		srv.hookMu.Unlock()
+		getAttrBefore := srv.getAttrCalls.Load()
+
+		strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{ExpectedRevision: 1, Strict: true})
+		zero := int64(0)
+		_, err = rfs.WriteSegments(strictCtx, attr.Ino, nil, &zero)
+		if !errors.Is(err, inofs.ErrConflictRevision) {
+			t.Fatalf("strict truncate-only WriteSegments err = %v, want ErrConflictRevision", err)
+		}
+		if len(gotReqs) != 1 || gotReqs[0].ExpectedRevision != 1 {
+			t.Fatalf("SetAttr requests = %+v, want 1 request with ExpectedRevision=1", gotReqs)
+		}
+		if got := srv.getAttrCalls.Load() - getAttrBefore; got != 0 {
+			t.Fatalf("GetAttr refresh calls = %d, want 0", got)
+		}
+	})
+}
+
+func TestRemoteStrictCASWriteSegmentsExtent(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Conflict at alloc-write (server at rev 2, cached at rev 2, strict expected rev 1):
+	// fails on first alloc-write with ErrConflictRevision, 0 PUTs, 0 commit-writes, 0 GetAttr.
+	t.Run("alloc_write_conflict_no_retry", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "strict-ext-alloc.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		// Write > InlineThreshold (64 bytes) to promote to extent at rev 2.
+		v2Payload := bytes.Repeat([]byte("V"), 96)
+		v2Size := int64(len(v2Payload))
+		updated, err := rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: v2Payload}}, &v2Size)
+		if err != nil {
+			t.Fatalf("advance to rev 2: %v", err)
+		}
+		if updated.Revision != 2 {
+			t.Fatalf("updated revision = %d, want 2", updated.Revision)
+		}
+
+		var allocReqs []client.V2MetaAllocWriteRequest
+		srv.hookMu.Lock()
+		srv.onAllocWrite = func(req client.V2MetaAllocWriteRequest) {
+			allocReqs = append(allocReqs, req)
+		}
+		srv.hookMu.Unlock()
+		putBefore := srv.putBlockCalls.Load()
+		commitBefore := srv.extentCommitCalls.Load()
+		getAttrBefore := srv.getAttrCalls.Load()
+
+		strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			ExpectedRevision: 1,
+			Strict:           true,
+		})
+		stalePayload := bytes.Repeat([]byte("S"), 96)
+		staleSize := int64(len(stalePayload))
+		_, err = rfs.WriteSegments(strictCtx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: stalePayload}}, &staleSize)
+		if !errors.Is(err, inofs.ErrConflictRevision) {
+			t.Fatalf("strict extent alloc-write err = %v, want ErrConflictRevision", err)
+		}
+		if len(allocReqs) != 1 || allocReqs[0].ExpectedRevision != 1 {
+			t.Fatalf("alloc-write requests = %+v, want 1 request with ExpectedRevision=1", allocReqs)
+		}
+		if got := srv.putBlockCalls.Load() - putBefore; got != 0 {
+			t.Fatalf("S3 PUT calls = %d, want 0", got)
+		}
+		if got := srv.extentCommitCalls.Load() - commitBefore; got != 0 {
+			t.Fatalf("commit-write calls = %d, want 0", got)
+		}
+		if got := srv.getAttrCalls.Load() - getAttrBefore; got != 0 {
+			t.Fatalf("GetAttr calls = %d, want 0", got)
+		}
+
+		got := make([]byte, len(v2Payload))
+		n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, got)
+		if rerr != nil || n != len(v2Payload) || !bytes.Equal(got, v2Payload) {
+			t.Fatalf("server content corrupted: n=%d err=%v", n, rerr)
+		}
+	})
+
+	// 2. Conflict at commit-write: alloc-write succeeds at rev 1, then concurrent writer
+	// bumps server to rev 2 before commit-write runs -> commit-write gets 409 and returns
+	// ErrConflictRevision on the first attempt with 0 retries and rev 2 content preserved.
+	t.Run("commit_write_conflict_no_retry", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "strict-ext-commit.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		nodeID, _ := rfs.NodeIDForIno(attr.Ino)
+
+		winnerPayload := bytes.Repeat([]byte("W"), 96)
+		var (
+			mu          sync.Mutex
+			commitReqs  []client.V2MetaCommitWriteRequest
+			allocReqs   []client.V2MetaAllocWriteRequest
+			bumpedToRev bool
+		)
+		srv.hookMu.Lock()
+		srv.onAllocWrite = func(req client.V2MetaAllocWriteRequest) {
+			mu.Lock()
+			allocReqs = append(allocReqs, req)
+			mu.Unlock()
+		}
+		srv.beforeCommitWrite = func(_ http.ResponseWriter, req client.V2MetaCommitWriteRequest) bool {
+			mu.Lock()
+			commitReqs = append(commitReqs, req)
+			shouldBump := !bumpedToRev
+			bumpedToRev = true
+			mu.Unlock()
+			if shouldBump {
+				srv.mu.Lock()
+				n := srv.nodes[nodeID]
+				sum := sha256.Sum256(winnerPayload)
+				bk := "x/" + hex.EncodeToString(sum[:])
+				srv.objects[bk] = append([]byte(nil), winnerPayload...)
+				n.storageType = "extent"
+				n.contentLayout = "extent"
+				n.data = append([]byte(nil), winnerPayload...)
+				n.extents = []mockExtentSpan{{fileOff: 0, length: int64(len(winnerPayload)), blockKey: bk}}
+				n.revision = 2
+				srv.mu.Unlock()
+			}
+			return false
+		}
+		srv.hookMu.Unlock()
+		getAttrBefore := srv.getAttrCalls.Load()
+
+		strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			ExpectedRevision: 1,
+			Strict:           true,
+		})
+		loserPayload := bytes.Repeat([]byte("L"), 96)
+		loserSize := int64(len(loserPayload))
+		_, err = rfs.WriteSegments(strictCtx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: loserPayload}}, &loserSize)
+		if !errors.Is(err, inofs.ErrConflictRevision) {
+			t.Fatalf("strict extent commit-write err = %v, want ErrConflictRevision", err)
+		}
+
+		mu.Lock()
+		if len(allocReqs) != 1 || allocReqs[0].ExpectedRevision != 1 {
+			mu.Unlock()
+			t.Fatalf("alloc-write attempts = %d (expected 1 at rev 1)", len(allocReqs))
+		}
+		if len(commitReqs) != 1 || commitReqs[0].ExpectedRevision != 1 {
+			mu.Unlock()
+			t.Fatalf("commit-write attempts = %d (expected 1 at rev 1)", len(commitReqs))
+		}
+		mu.Unlock()
+
+		if got := srv.getAttrCalls.Load() - getAttrBefore; got != 0 {
+			t.Fatalf("GetAttr refresh calls = %d, want 0", got)
+		}
+
+		got := make([]byte, len(winnerPayload))
+		n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, got)
+		if rerr != nil || n != len(winnerPayload) || !bytes.Equal(got, winnerPayload) {
+			t.Fatalf("winner content corrupted: n=%d err=%v", n, rerr)
+		}
+	})
+
+	// 3. Transient 500 on commit-write (which bubbles out of client HTTP retries to
+	// commitExtentSegments) under Strict: true + IdempotencyKey retries with the
+	// SAME expected_revision and SAME batchIdemKey (no revision refresh).
+	t.Run("transient_commit_retry_keeps_rev_and_idem_key", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "strict-ext-transient.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		var (
+			mu          sync.Mutex
+			allocReqs   []client.V2MetaAllocWriteRequest
+			commitFails atomic.Int32
+		)
+		srv.hookMu.Lock()
+		srv.onAllocWrite = func(req client.V2MetaAllocWriteRequest) {
+			mu.Lock()
+			allocReqs = append(allocReqs, req)
+			mu.Unlock()
+		}
+		srv.beforeCommitWrite = func(w http.ResponseWriter, req client.V2MetaCommitWriteRequest) bool {
+			if req.Mode == client.V2MetaCommitPatchExtent && commitFails.Add(1) == 1 {
+				writeV2Err(w, http.StatusInternalServerError, client.V2MetaErrCodeInternal, 5, "transient 500")
+				return true
+			}
+			return false
+		}
+		srv.hookMu.Unlock()
+		getAttrBefore := srv.getAttrCalls.Load()
+
+		strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			ExpectedRevision: 1,
+			Strict:           true,
+			IdempotencyKey:   "op-retry",
+		})
+		payload := bytes.Repeat([]byte("R"), 96)
+		sz := int64(len(payload))
+		updated, err := rfs.WriteSegments(strictCtx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if err != nil {
+			t.Fatalf("WriteSegments strict transient retry: %v", err)
+		}
+		if updated.Revision != 2 {
+			t.Fatalf("updated revision = %d, want 2", updated.Revision)
+		}
+		mu.Lock()
+		if len(allocReqs) != 2 {
+			mu.Unlock()
+			t.Fatalf("alloc-write calls = %d, want 2", len(allocReqs))
+		}
+		for i, req := range allocReqs {
+			if req.ExpectedRevision != 1 || req.IdempotencyKey != "op-retry:b0" {
+				mu.Unlock()
+				t.Fatalf("allocReqs[%d] = (rev=%d, idem=%q), want (1, op-retry:b0)", i, req.ExpectedRevision, req.IdempotencyKey)
+			}
+		}
+		mu.Unlock()
+		if got := srv.getAttrCalls.Load() - getAttrBefore; got != 0 {
+			t.Fatalf("GetAttr refresh calls = %d, want 0 (strict extent retry must not refresh)", got)
+		}
+	})
+}
+
+func TestRemoteDeterministicIdempotencyKeyAndCommittedReplay(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Single-batch extent write sends deterministic "op-123:b0", and a replay where
+	// server returns CommittedRevision > 0 succeeds idempotently with 0 PUTs / 0 commits
+	// and without overwriting newer server data.
+	t.Run("single_batch_and_committed_revision_replay", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "idem.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		var (
+			mu        sync.Mutex
+			idemKeys  []string
+			replayHit bool
+		)
+		srv.hookMu.Lock()
+		srv.onAllocWrite = func(req client.V2MetaAllocWriteRequest) {
+			mu.Lock()
+			idemKeys = append(idemKeys, req.IdempotencyKey)
+			mu.Unlock()
+		}
+		srv.hookMu.Unlock()
+
+		idemCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			IdempotencyKey: "op-123",
+		})
+		payload := bytes.Repeat([]byte("A"), 96)
+		sz := int64(len(payload))
+		committed, err := rfs.WriteSegments(idemCtx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if err != nil {
+			t.Fatalf("first extent WriteSegments: %v", err)
+		}
+		if committed.Revision != 2 {
+			t.Fatalf("first commit rev = %d, want 2", committed.Revision)
+		}
+
+		// Simulate another writer advancing the file to rev 3 with newer data.
+		newerPayload := bytes.Repeat([]byte("N"), 96)
+		newerSize := int64(len(newerPayload))
+		rev3Attr, err := rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: newerPayload}}, &newerSize)
+		if err != nil {
+			t.Fatalf("advance to rev 3: %v", err)
+		}
+		if rev3Attr.Revision != 3 {
+			t.Fatalf("rev3Attr.Revision = %d, want 3", rev3Attr.Revision)
+		}
+
+		// Replay the original op-123 write; server recognizes "op-123:b0" was already
+		// committed at rev 2 and returns CommittedRevision=2.
+		srv.hookMu.Lock()
+		srv.beforeAllocWrite = func(w http.ResponseWriter, req client.V2MetaAllocWriteRequest) bool {
+			if req.IdempotencyKey == "op-123:b0" {
+				mu.Lock()
+				replayHit = true
+				mu.Unlock()
+				writeJSON(w, http.StatusOK, client.V2MetaAllocWriteResponse{
+					UploadID:          "up_completed_1",
+					CommittedRevision: 2,
+				})
+				return true
+			}
+			return false
+		}
+		srv.hookMu.Unlock()
+
+		putBefore := srv.putBlockCalls.Load()
+		commitBefore := srv.extentCommitCalls.Load()
+
+		replayCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			ExpectedRevision: 1,
+			Strict:           true,
+			IdempotencyKey:   "op-123",
+		})
+		replayAttr, err := rfs.WriteSegments(replayCtx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if err != nil {
+			t.Fatalf("idempotent replay WriteSegments: %v", err)
+		}
+		if replayAttr.Revision != 3 {
+			t.Fatalf("replayAttr.Revision = %d, want 3 (latest server attr)", replayAttr.Revision)
+		}
+
+		mu.Lock()
+		if !replayHit {
+			mu.Unlock()
+			t.Fatal("expected server beforeAllocWrite to see replayed op-123:b0")
+		}
+		if len(idemKeys) < 3 || idemKeys[0] != "op-123:b0" || idemKeys[len(idemKeys)-1] != "op-123:b0" {
+			mu.Unlock()
+			t.Fatalf("observed idempotency keys = %v, want op-123:b0 on first and replay calls", idemKeys)
+		}
+		mu.Unlock()
+
+		if got := srv.putBlockCalls.Load() - putBefore; got != 0 {
+			t.Fatalf("replay S3 PUTs = %d, want 0", got)
+		}
+		if got := srv.extentCommitCalls.Load() - commitBefore; got != 0 {
+			t.Fatalf("replay commit-writes = %d, want 0", got)
+		}
+
+		// Newer rev 3 content must NOT have been overwritten.
+		got := make([]byte, len(newerPayload))
+		n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, got)
+		if rerr != nil || n != len(newerPayload) || !bytes.Equal(got, newerPayload) {
+			t.Fatalf("rev 3 content overwritten by replay: n=%d err=%v", n, rerr)
+		}
+	})
+
+	// 2. Multi-batch extent upload under Strict: true + IdempotencyKey advances expected_revision
+	// across batches and emits deterministic :b0, :b1, ... keys.
+	t.Run("multi_batch_strict_cas_and_keys", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		srv.mu.Lock()
+		srv.caps.MaxBlockSize = 32
+		srv.caps.ChunkWindowSize = 64
+		srv.caps.MaxCommitWrites = 2
+		srv.readPlanLimit = 64
+		srv.mu.Unlock()
+
+		var (
+			mu        sync.Mutex
+			allocReqs []client.V2MetaAllocWriteRequest
+		)
+		srv.hookMu.Lock()
+		srv.onAllocWrite = func(req client.V2MetaAllocWriteRequest) {
+			mu.Lock()
+			allocReqs = append(allocReqs, req)
+			mu.Unlock()
+		}
+		srv.hookMu.Unlock()
+
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "multi-batch-idem.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		// 5 disjoint 8-byte segments with MaxCommitWrites=2 -> 3 batches (:b0, :b1, :b2).
+		segs := make([]inofs.WriteSegment, 5)
+		for i := range segs {
+			segs[i] = inofs.WriteSegment{
+				Offset: int64(i * 16),
+				Data:   bytes.Repeat([]byte{byte('A' + i)}, 8),
+			}
+		}
+		strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			ExpectedRevision: 1,
+			Strict:           true,
+			IdempotencyKey:   "op-multi",
+		})
+		committed, err := rfs.WriteSegments(strictCtx, attr.Ino, segs, nil)
+		if err != nil {
+			t.Fatalf("multi-batch strict WriteSegments: %v", err)
+		}
+		if committed.Revision != 4 {
+			t.Fatalf("final revision = %d, want 4 (1 + 3 batches)", committed.Revision)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(allocReqs) != 3 {
+			t.Fatalf("alloc-write batches = %d, want 3", len(allocReqs))
+		}
+		for i, req := range allocReqs {
+			wantKey := fmt.Sprintf("op-multi:b%d", i)
+			wantRev := int64(1 + i)
+			if req.IdempotencyKey != wantKey || req.ExpectedRevision != wantRev {
+				t.Fatalf("batch[%d] = (idem=%q, rev=%d), want (%q, %d)",
+					i, req.IdempotencyKey, req.ExpectedRevision, wantKey, wantRev)
+			}
+		}
+	})
+
+	// 3. Long base idempotency keys are deterministically bounded <= 200 chars (< 255 server limit).
+	t.Run("long_idempotency_key_bounded", func(t *testing.T) {
+		longKey1 := strings.Repeat("k", 240) + "a"
+		longKey2 := strings.Repeat("k", 240) + "b"
+		k1b0 := batchIdempotencyKey(longKey1, 0)
+		k1b0Again := batchIdempotencyKey(longKey1, 0)
+		k1b1 := batchIdempotencyKey(longKey1, 1)
+		k2b0 := batchIdempotencyKey(longKey2, 0)
+
+		if k1b0 != k1b0Again {
+			t.Fatalf("non-deterministic long key: %q vs %q", k1b0, k1b0Again)
+		}
+		if k1b0 == k1b1 {
+			t.Fatalf("batch 0 and batch 1 collided: %q", k1b0)
+		}
+		if k1b0 == k2b0 {
+			t.Fatalf("distinct long keys collided: %q", k1b0)
+		}
+		for _, k := range []string{k1b0, k1b1, k2b0} {
+			if len(k) == 0 || len(k) > maxIdempotencyKeyLen {
+				t.Fatalf("bounded key len = %d (%q), want (0, %d]", len(k), k, maxIdempotencyKeyLen)
+			}
+		}
+	})
+}
+
+func TestRemoteSetAttrStrictCAS(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockV2Server(t)
+	rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+	attr, fh, err := rfs.Create(ctx, inofs.RootIno, "setattr-cas.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	_ = fh.Release(ctx)
+
+	// Advance file to rev 2 with 10 bytes.
+	v2Data := []byte("0123456789")
+	v2Size := int64(len(v2Data))
+	updated, err := rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: v2Data}}, &v2Size)
+	if err != nil {
+		t.Fatalf("advance to rev 2: %v", err)
+	}
+	if updated.Revision != 2 {
+		t.Fatalf("updated revision = %d, want 2", updated.Revision)
+	}
+
+	var (
+		mu          sync.Mutex
+		setAttrReqs []client.V2MetaSetAttrRequest
+	)
+	srv.hookMu.Lock()
+	srv.onSetAttr = func(req client.V2MetaSetAttrRequest) {
+		mu.Lock()
+		setAttrReqs = append(setAttrReqs, req)
+		mu.Unlock()
+	}
+	srv.hookMu.Unlock()
+	getAttrBefore := srv.getAttrCalls.Load()
+
+	// 1. SetAttr with WithWriteCAS(ExpectedRevision=1, Strict=true) sends expected_revision=1
+	// and fails on 409 without retrying or refreshing.
+	strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+		ExpectedRevision: 1,
+		Strict:           true,
+	})
+	truncTo := int64(4)
+	_, err = rfs.SetAttr(strictCtx, attr.Ino, inofs.SetAttrRequest{Size: &truncTo})
+	if !errors.Is(err, inofs.ErrConflictRevision) {
+		t.Fatalf("strict SetAttr(Size) err = %v, want ErrConflictRevision", err)
+	}
+
+	mu.Lock()
+	if len(setAttrReqs) != 1 || setAttrReqs[0].ExpectedRevision != 1 {
+		mu.Unlock()
+		t.Fatalf("SetAttr requests = %+v, want 1 call with ExpectedRevision=1", setAttrReqs)
+	}
+	mu.Unlock()
+
+	if got := srv.getAttrCalls.Load() - getAttrBefore; got != 0 {
+		t.Fatalf("GetAttr refresh calls = %d, want 0", got)
+	}
+
+	// Verify file size and content are untouched.
+	got := make([]byte, 16)
+	n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, got)
+	if rerr != nil || !bytes.Equal(got[:n], v2Data) {
+		t.Fatalf("file content after rejected SetAttr = %q err=%v, want %q", got[:n], rerr, v2Data)
+	}
+
+	// 2. SetAttr(Mode) with strict CAS also sends expected_revision=1 and fails without retry.
+	mode600 := uint32(0o600)
+	_, err = rfs.SetAttr(strictCtx, attr.Ino, inofs.SetAttrRequest{Mode: &mode600})
+	if !errors.Is(err, inofs.ErrConflictRevision) {
+		t.Fatalf("strict SetAttr(Mode) err = %v, want ErrConflictRevision", err)
+	}
+	mu.Lock()
+	if len(setAttrReqs) != 2 || setAttrReqs[1].ExpectedRevision != 1 {
+		mu.Unlock()
+		t.Fatalf("SetAttr(Mode) requests = %+v, want 2nd call with ExpectedRevision=1", setAttrReqs)
+	}
+	mu.Unlock()
+
+	// 3. Explicit req.ExpectedRevision takes precedence over context WriteCASOptions.
+	explicitAttr, err := rfs.SetAttr(strictCtx, attr.Ino, inofs.SetAttrRequest{
+		Size:             &truncTo,
+		ExpectedRevision: 2,
+	})
+	if err != nil {
+		t.Fatalf("explicit ExpectedRevision=2 SetAttr failed: %v", err)
+	}
+	if explicitAttr.Size != 4 || explicitAttr.Revision != 3 {
+		t.Fatalf("explicit SetAttr attr = (size=%d, rev=%d), want (4, 3)", explicitAttr.Size, explicitAttr.Revision)
+	}
+}
+
+func TestRemoteNonStrictWriteSegmentsPreservesCASRetry(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Inline path without Strict: true refreshes revision and succeeds on 409 REVISION_CONFLICT.
+	t.Run("inline_auto_retry", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "nonstrict-inline.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		nodeID, _ := rfs.NodeIDForIno(attr.Ino)
+
+		// Bump server revision behind rfs's back (rfs still caches rev 1).
+		srv.mu.Lock()
+		srv.nodes[nodeID].data = []byte("concurrent")
+		srv.nodes[nodeID].revision = 2
+		srv.mu.Unlock()
+
+		// Even with ExpectedRevision set, Strict: false must preserve existing retry behavior.
+		nonStrictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			ExpectedRevision: 1,
+			Strict:           false,
+		})
+		payload := []byte("after-retry")
+		sz := int64(len(payload))
+		updated, err := rfs.WriteSegments(nonStrictCtx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if err != nil {
+			t.Fatalf("non-strict inline WriteSegments should retry and succeed: %v", err)
+		}
+		if updated.Revision != 3 {
+			t.Fatalf("updated revision = %d, want 3", updated.Revision)
+		}
+		got := make([]byte, len(payload))
+		n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, got)
+		if rerr != nil || !bytes.Equal(got[:n], payload) {
+			t.Fatalf("readback = %q err=%v, want %q", got[:n], rerr, payload)
+		}
+	})
+
+	// 2. Extent path without Strict: true refreshes revision and succeeds on 409 REVISION_CONFLICT.
+	t.Run("extent_auto_retry", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "nonstrict-extent.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		nodeID, _ := rfs.NodeIDForIno(attr.Ino)
+
+		// Bump server revision behind rfs's back (rfs still caches rev 1).
+		srv.mu.Lock()
+		srv.nodes[nodeID].revision = 2
+		srv.mu.Unlock()
+
+		payload := bytes.Repeat([]byte("Z"), 96)
+		sz := int64(len(payload))
+		updated, err := rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if err != nil {
+			t.Fatalf("non-strict extent WriteSegments should retry and succeed: %v", err)
+		}
+		if updated.Revision != 3 {
+			t.Fatalf("updated revision = %d, want 3", updated.Revision)
+		}
+		got := make([]byte, len(payload))
+		n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, got)
+		if rerr != nil || n != len(payload) || !bytes.Equal(got, payload) {
+			t.Fatalf("readback mismatch: n=%d err=%v", n, rerr)
+		}
+	})
 }

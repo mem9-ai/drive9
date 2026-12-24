@@ -27,8 +27,9 @@ type countingFS struct {
 	readAts    atomic.Int64
 	batchReads atomic.Int64
 
-	onLookup func(ctx context.Context, parent uint64, name string)
-	onReadAt func(ctx context.Context, ino uint64, off int64)
+	onLookup      func(ctx context.Context, parent uint64, name string)
+	onReadAt      func(ctx context.Context, ino uint64, off int64)
+	onAfterReadAt func(ctx context.Context, ino uint64, off int64, n int, err error)
 }
 
 func newCountingFS() *countingFS {
@@ -59,7 +60,11 @@ func (c *countingFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []by
 	if c.onReadAt != nil {
 		c.onReadAt(ctx, ino, off)
 	}
-	return c.mem.ReadAt(ctx, ino, off, dst)
+	n, err := c.mem.ReadAt(ctx, ino, off, dst)
+	if c.onAfterReadAt != nil {
+		c.onAfterReadAt(ctx, ino, off, n, err)
+	}
+	return n, err
 }
 
 func (c *countingFS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, error) {
@@ -1263,4 +1268,473 @@ func TestCacheDiskL2CrossMountKeyStabilityAndBlockSizeIsolation(t *testing.T) {
 		t.Fatalf("expected session-scoped L2 hits with 0 extra reads: b1=%d b2=%d",
 			noResBackend1.readAts.Load(), noResBackend2.readAts.Load())
 	}
+}
+
+func TestCacheSingleflightFencedAcrossDataInvalidation(t *testing.T) {
+	t.Run("EventDataChangedFencesTruncatedReadFlight", func(t *testing.T) {
+		ctx := context.Background()
+		backend := newCountingFS()
+		attr, f, err := backend.mem.Create(ctx, inofs.RootIno, "pr1203.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("abcd")); err != nil {
+			t.Fatalf("write abcd: %v", err)
+		}
+		_ = f.Release(ctx)
+
+		diskDir := t.TempDir()
+		cfs := New(backend, Config{
+			BlockSize:          4096,
+			MaxDataBytes:       64 * 1024,
+			DiskCacheDir:       diskDir,
+			DiskCacheMaxBytes:  1024 * 1024,
+			DiskCacheFreeRatio: -1,
+			ReadaheadBlocks:    -1,
+		})
+		t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+		// Warm attr so knownRev > 0 (exercises both L1 and L2 admission paths).
+		if _, err := cfs.GetAttr(ctx, attr.Ino); err != nil {
+			t.Fatalf("getattr: %v", err)
+		}
+
+		read1Entered := make(chan struct{})
+		read1Release := make(chan struct{})
+		var callSeq atomic.Int32
+		backend.onAfterReadAt = func(_ context.Context, _ uint64, _ int64, _ int, _ error) {
+			if callSeq.Add(1) == 1 {
+				close(read1Entered)
+				<-read1Release
+			}
+		}
+
+		type readResult struct {
+			data string
+			err  error
+		}
+		read1Done := make(chan readResult, 1)
+		go func() {
+			buf := make([]byte, 16)
+			n, rerr := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+			read1Done <- readResult{data: string(buf[:n]), err: rerr}
+		}()
+
+		<-read1Entered
+
+		// Remote truncates file to "" and delivers SSE EventDataChanged while
+		// Read #1 is still paused holding old bytes "abcd".
+		zero := int64(0)
+		if _, err := backend.mem.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Size: &zero}); err != nil {
+			t.Fatalf("remote truncate: %v", err)
+		}
+		backend.mem.EventHub().Publish(inofs.CacheEvent{Kind: inofs.EventDataChanged, Ino: attr.Ino})
+
+		// Read #2 arrives AFTER EventDataChanged while Read #1 is STILL blocked.
+		// It must NOT join Read #1 or block on Read #1, and must return "" (EOF).
+		read2Done := make(chan readResult, 1)
+		go func() {
+			buf := make([]byte, 16)
+			n, rerr := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+			read2Done <- readResult{data: string(buf[:n]), err: rerr}
+		}()
+
+		select {
+		case res2 := <-read2Done:
+			if res2.err != nil || res2.data != "" {
+				t.Fatalf("read #2 after EventDataChanged: got (%q, %v), want (\"\", nil)", res2.data, res2.err)
+			}
+		case <-time.After(2 * time.Second):
+			close(read1Release)
+			t.Fatal("read #2 blocked on stale pre-invalidation singleflight read #1")
+		}
+
+		// Now unblock Read #1: it returns its pre-truncation snapshot "abcd" to
+		// caller #1 without polluting L1 or L2.
+		close(read1Release)
+		res1 := <-read1Done
+		if res1.err != nil || res1.data != "abcd" {
+			t.Fatalf("read #1 result: got (%q, %v), want (\"abcd\", nil)", res1.data, res1.err)
+		}
+
+		if cfs.data.hasBlock(attr.Ino, 0) {
+			t.Fatalf("stale read #1 polluted L1 cache after EventDataChanged")
+		}
+		if files := listDiskBlockFiles(t, diskDir); len(files) != 0 {
+			t.Fatalf("stale read #1 polluted L2 disk cache after EventDataChanged: %v", files)
+		}
+		cfs.data.inflightMu.Lock()
+		inflightLen := len(cfs.data.inflight)
+		cfs.data.inflightMu.Unlock()
+		if inflightLen != 0 {
+			t.Fatalf("expected empty inflight map after reads finish, got %d", inflightLen)
+		}
+
+		// Read #3 must still observe "" (EOF) after Read #1 completed.
+		buf := make([]byte, 16)
+		n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+		if err != nil || n != 0 {
+			t.Fatalf("read #3 after read #1 unblocked: got (%q, %v), want (\"\", nil)", string(buf[:n]), err)
+		}
+	})
+
+	t.Run("StaleFlightCompletionDoesNotClobberNewGenerationFlight", func(t *testing.T) {
+		ctx := context.Background()
+		backend := newCountingFS()
+		attr, f, err := backend.mem.Create(ctx, inofs.RootIno, "overlap.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("old1")); err != nil {
+			t.Fatalf("write old1: %v", err)
+		}
+		_ = f.Release(ctx)
+
+		cfs := New(backend, Config{BlockSize: 4096, ReadaheadBlocks: -1})
+		t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+		read1Entered := make(chan struct{})
+		read1Release := make(chan struct{})
+		read2Entered := make(chan struct{})
+		read2Release := make(chan struct{})
+		var callSeq atomic.Int32
+		backend.onAfterReadAt = func(_ context.Context, _ uint64, _ int64, _ int, _ error) {
+			switch callSeq.Add(1) {
+			case 1:
+				close(read1Entered)
+				<-read1Release
+			case 2:
+				close(read2Entered)
+				<-read2Release
+			}
+		}
+
+		type readResult struct {
+			data string
+			err  error
+		}
+		read1Done := make(chan readResult, 1)
+		go func() {
+			buf := make([]byte, 16)
+			n, rerr := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+			read1Done <- readResult{data: string(buf[:n]), err: rerr}
+		}()
+		<-read1Entered
+
+		// Overwrite remotely and invalidate while Read #1 is blocked.
+		if _, err := backend.mem.WriteAt(ctx, attr.Ino, 0, []byte("new2")); err != nil {
+			t.Fatalf("write new2: %v", err)
+		}
+		backend.mem.EventHub().Publish(inofs.CacheEvent{Kind: inofs.EventDataChanged, Ino: attr.Ino})
+
+		// Start Read #2 in the new generation and pause it mid-flight.
+		read2Done := make(chan readResult, 1)
+		go func() {
+			buf := make([]byte, 16)
+			n, rerr := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+			read2Done <- readResult{data: string(buf[:n]), err: rerr}
+		}()
+		select {
+		case <-read2Entered:
+		case <-time.After(2 * time.Second):
+			close(read1Release)
+			close(read2Release)
+			t.Fatal("read #2 did not start a fresh backend read after EventDataChanged")
+		}
+
+		// Finish Read #1 while Read #2 is STILL in flight: Read #1 must NOT delete Read #2's flight!
+		close(read1Release)
+		res1 := <-read1Done
+		if res1.err != nil || res1.data != "old1" {
+			close(read2Release)
+			t.Fatalf("read #1: got (%q, %v), want (\"old1\", nil)", res1.data, res1.err)
+		}
+
+		// Read #3 in the new generation must still find and coalesce onto Read #2's flight.
+		read3Done := make(chan readResult, 1)
+		go func() {
+			buf := make([]byte, 16)
+			n, rerr := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+			read3Done <- readResult{data: string(buf[:n]), err: rerr}
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			cfs.data.inflightMu.Lock()
+			key := cfs.data.currentInflightKeyLocked(attr.Ino, 0)
+			fl := cfs.data.inflight[key]
+			joined := fl != nil && fl.remaining == 2
+			cfs.data.inflightMu.Unlock()
+			if joined {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		close(read2Release)
+		res2 := <-read2Done
+		res3 := <-read3Done
+		if res2.err != nil || res2.data != "new2" {
+			t.Fatalf("read #2: got (%q, %v), want (\"new2\", nil)", res2.data, res2.err)
+		}
+		if res3.err != nil || res3.data != "new2" {
+			t.Fatalf("read #3: got (%q, %v), want (\"new2\", nil)", res3.data, res3.err)
+		}
+		if got := backend.readAts.Load(); got != 2 {
+			t.Fatalf("expected 2 total backend ReadAt calls (1 old gen + 1 coalesced new gen), got %d", got)
+		}
+	})
+
+	t.Run("EventResetAllFencesInflightSingleflight", func(t *testing.T) {
+		ctx := context.Background()
+		backend := newCountingFS()
+		attr, f, err := backend.mem.Create(ctx, inofs.RootIno, "reset.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("v1")); err != nil {
+			t.Fatalf("write v1: %v", err)
+		}
+		_ = f.Release(ctx)
+
+		cfs := New(backend, Config{BlockSize: 4096, ReadaheadBlocks: -1})
+		t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+		read1Entered := make(chan struct{})
+		read1Release := make(chan struct{})
+		var callSeq atomic.Int32
+		backend.onAfterReadAt = func(_ context.Context, _ uint64, _ int64, _ int, _ error) {
+			if callSeq.Add(1) == 1 {
+				close(read1Entered)
+				<-read1Release
+			}
+		}
+
+		type readResult struct {
+			data string
+			err  error
+		}
+		read1Done := make(chan readResult, 1)
+		go func() {
+			buf := make([]byte, 16)
+			n, rerr := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+			read1Done <- readResult{data: string(buf[:n]), err: rerr}
+		}()
+		<-read1Entered
+
+		// Overwrite and publish EventResetAll while Read #1 is STILL blocked.
+		if _, err := backend.mem.WriteAt(ctx, attr.Ino, 0, []byte("v2")); err != nil {
+			t.Fatalf("write v2: %v", err)
+		}
+		backend.mem.EventHub().Publish(inofs.CacheEvent{Kind: inofs.EventResetAll})
+
+		// Read #2 must bypass Read #1 immediately and return "v2".
+		read2Done := make(chan readResult, 1)
+		go func() {
+			buf := make([]byte, 16)
+			n, rerr := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+			read2Done <- readResult{data: string(buf[:n]), err: rerr}
+		}()
+
+		select {
+		case res2 := <-read2Done:
+			if res2.err != nil || res2.data != "v2" {
+				close(read1Release)
+				t.Fatalf("read #2 after EventResetAll: got (%q, %v), want (\"v2\", nil)", res2.data, res2.err)
+			}
+		case <-time.After(2 * time.Second):
+			close(read1Release)
+			t.Fatal("read #2 blocked on stale pre-reset singleflight read #1")
+		}
+
+		close(read1Release)
+		res1 := <-read1Done
+		if res1.err != nil || res1.data != "v1" {
+			t.Fatalf("read #1: got (%q, %v), want (\"v1\", nil)", res1.data, res1.err)
+		}
+
+		// Read #3 must still serve "v2" from L1 (Read #1 did not overwrite it with "v1").
+		buf := make([]byte, 16)
+		n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+		if err != nil || string(buf[:n]) != "v2" {
+			t.Fatalf("read #3 after read #1 unblocked: got (%q, %v), want (\"v2\", nil)", string(buf[:n]), err)
+		}
+		if got := backend.readAts.Load(); got != 2 {
+			t.Fatalf("expected 2 backend ReadAt calls (read #3 served from fresh L1), got %d", got)
+		}
+	})
+
+	t.Run("SameGenerationConcurrentReadsStillCoalesce", func(t *testing.T) {
+		ctx := context.Background()
+		backend := newCountingFS()
+		attr, f, err := backend.mem.Create(ctx, inofs.RootIno, "coalesce.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("shared-bytes")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		_ = f.Release(ctx)
+
+		cfs := New(backend, Config{BlockSize: 4096, ReadaheadBlocks: -1})
+		t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+		read1Entered := make(chan struct{})
+		read1Release := make(chan struct{})
+		var callSeq atomic.Int32
+		backend.onAfterReadAt = func(_ context.Context, _ uint64, _ int64, _ int, _ error) {
+			if callSeq.Add(1) == 1 {
+				close(read1Entered)
+				<-read1Release
+			}
+		}
+
+		type readResult struct {
+			data string
+			err  error
+		}
+		read1Done := make(chan readResult, 1)
+		go func() {
+			buf := make([]byte, 32)
+			n, rerr := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+			read1Done <- readResult{data: string(buf[:n]), err: rerr}
+		}()
+		<-read1Entered
+
+		read2Done := make(chan readResult, 1)
+		go func() {
+			buf := make([]byte, 32)
+			n, rerr := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+			read2Done <- readResult{data: string(buf[:n]), err: rerr}
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		joined := false
+		for time.Now().Before(deadline) {
+			cfs.data.inflightMu.Lock()
+			key := cfs.data.currentInflightKeyLocked(attr.Ino, 0)
+			fl := cfs.data.inflight[key]
+			joined = fl != nil && fl.remaining == 2
+			cfs.data.inflightMu.Unlock()
+			if joined {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if !joined {
+			close(read1Release)
+			t.Fatal("read #2 did not coalesce onto same-generation read #1 flight")
+		}
+
+		close(read1Release)
+		res1 := <-read1Done
+		res2 := <-read2Done
+		if res1.err != nil || res1.data != "shared-bytes" {
+			t.Fatalf("read #1: got (%q, %v), want (\"shared-bytes\", nil)", res1.data, res1.err)
+		}
+		if res2.err != nil || res2.data != "shared-bytes" {
+			t.Fatalf("read #2: got (%q, %v), want (\"shared-bytes\", nil)", res2.data, res2.err)
+		}
+		if got := backend.readAts.Load(); got != 1 {
+			t.Fatalf("expected same-generation concurrent reads to coalesce into 1 backend ReadAt, got %d", got)
+		}
+	})
+
+	t.Run("LocalWriteAndTruncateFenceInflightSingleflight", func(t *testing.T) {
+		ctx := context.Background()
+		backend := newCountingFS()
+		attr, f, err := backend.mem.Create(ctx, inofs.RootIno, "local-mut.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("abcd")); err != nil {
+			t.Fatalf("write abcd: %v", err)
+		}
+		_ = f.Release(ctx)
+
+		cfs := New(backend, Config{BlockSize: 4096, ReadaheadBlocks: -1})
+		t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+		read1Entered := make(chan struct{})
+		read1Release := make(chan struct{})
+		var callSeq atomic.Int32
+		backend.onAfterReadAt = func(_ context.Context, _ uint64, _ int64, _ int, _ error) {
+			if callSeq.Add(1) == 1 {
+				close(read1Entered)
+				<-read1Release
+			}
+		}
+
+		type readResult struct {
+			data string
+			err  error
+		}
+		read1Done := make(chan readResult, 1)
+		go func() {
+			buf := make([]byte, 16)
+			n, rerr := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+			read1Done <- readResult{data: string(buf[:n]), err: rerr}
+		}()
+		<-read1Entered
+
+		// Local WriteAt through CacheFS while Read #1 is blocked.
+		if _, err := cfs.WriteAt(ctx, attr.Ino, 0, []byte("wxyz")); err != nil {
+			close(read1Release)
+			t.Fatalf("local WriteAt: %v", err)
+		}
+
+		read2Done := make(chan readResult, 1)
+		go func() {
+			buf := make([]byte, 16)
+			n, rerr := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+			read2Done <- readResult{data: string(buf[:n]), err: rerr}
+		}()
+		select {
+		case res2 := <-read2Done:
+			if res2.err != nil || res2.data != "wxyz" {
+				close(read1Release)
+				t.Fatalf("read #2 after local WriteAt: got (%q, %v), want (\"wxyz\", nil)", res2.data, res2.err)
+			}
+		case <-time.After(2 * time.Second):
+			close(read1Release)
+			t.Fatal("read #2 blocked on stale pre-write singleflight read #1")
+		}
+
+		close(read1Release)
+		res1 := <-read1Done
+		if res1.err != nil || res1.data != "abcd" {
+			t.Fatalf("read #1: got (%q, %v), want (\"abcd\", nil)", res1.data, res1.err)
+		}
+
+		buf := make([]byte, 16)
+		n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+		if err != nil || string(buf[:n]) != "wxyz" {
+			t.Fatalf("read #3 after read #1 unblocked: got (%q, %v), want (\"wxyz\", nil)", string(buf[:n]), err)
+		}
+	})
+
+	t.Run("InoReadGenCapRolloverBumpsResetGen", func(t *testing.T) {
+		dc := newDataCache(Config{BlockSize: 4096, MaxDataBytes: 64 * 1024}, nil)
+		initialInoGen, initialResetGen := dc.readEpoch(1)
+		if initialInoGen != 0 || initialResetGen != 1 {
+			t.Fatalf("initial epoch = (%d, %d), want (0, 1)", initialInoGen, initialResetGen)
+		}
+		for i := uint64(1); i <= maxTrackedReadInoGens; i++ {
+			dc.bumpInodeReadGen(i)
+		}
+		// Bumping an already-tracked inode at cap must not roll over readResetGen.
+		dc.bumpInodeReadGen(1)
+		g1, r1 := dc.readEpoch(1)
+		if g1 != 2 || r1 != 1 {
+			t.Fatalf("re-bump tracked inode at cap: epoch = (%d, %d), want (2, 1)", g1, r1)
+		}
+		// Bumping a brand-new inode beyond cap must increment readResetGen and clear map.
+		dc.bumpInodeReadGen(maxTrackedReadInoGens + 1)
+		gNew, rNew := dc.readEpoch(maxTrackedReadInoGens + 1)
+		gOld, rOld := dc.readEpoch(1)
+		if rNew != 2 || gNew != 1 || rOld != 2 || gOld != 0 {
+			t.Fatalf("post-rollover epochs: new=(%d,%d) old=(%d,%d), want new=(1,2) old=(0,2)",
+				gNew, rNew, gOld, rOld)
+		}
+	})
 }

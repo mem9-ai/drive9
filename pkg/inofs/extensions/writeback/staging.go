@@ -3,7 +3,9 @@ package writeback
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -25,13 +27,15 @@ import (
 
 var (
 	// ErrRecoveryConflict is returned by Recover when a deferred-create WAL
-	// record collides with an existing entry at the same parent/name, refusing
+	// record collides with an existing entry at the same parent/name or when a
+	// node WAL's BaseRevision no longer matches the remote revision, refusing
 	// to overwrite another writer's file.
 	ErrRecoveryConflict = errors.New("writeback: recovery create conflict")
 
-	walMagic       = [8]byte{'D', '9', 'W', 'B', 'W', 'A', 'L', 0}
-	errCorruptWAL  = errors.New("writeback: corrupt staging WAL")
-	walStreamChunk = 256 * 1024
+	walMagic             = [8]byte{'D', '9', 'W', 'B', 'W', 'A', 'L', 0}
+	errCorruptWAL        = errors.New("writeback: corrupt staging WAL")
+	walStreamChunk       = 256 * 1024
+	stageOpIDFallbackSeq atomic.Uint64
 
 	walBufWriterPool = sync.Pool{
 		New: func() any {
@@ -40,8 +44,17 @@ var (
 	}
 )
 
+func newStageOpID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	seq := stageOpIDFallbackSeq.Add(1)
+	return fmt.Sprintf("%016x%016x", uint64(time.Now().UnixNano()), seq)
+}
+
 const (
-	walVersion      uint16 = 1
+	walVersion      uint16 = 2
 	walHeaderBytes         = 16
 	walMaxSegBytes         = 4 * 1024 * 1024
 	walMaxStringLen        = 64 * 1024
@@ -59,6 +72,7 @@ const (
 	stageFlagHasCtime       uint32 = 1 << 7
 	stageFlagKillSUIDGID    uint32 = 1 << 8
 	stageFlagExclusive      uint32 = 1 << 9
+	stageFlagHasBaseRev     uint32 = 1 << 10
 )
 
 // RecoveryStats summarizes the outcome of WAL crash-recovery replay.
@@ -87,10 +101,15 @@ type stageRecordMeta struct {
 	Atime        time.Time
 	Mtime        time.Time
 	Ctime        time.Time
+	BaseRevision int64
+	OpID         string
 }
 
 func (m stageRecordMeta) hasTruncate() bool    { return m.Flags&stageFlagHasTruncate != 0 }
 func (m stageRecordMeta) hasPendingSize() bool { return m.Flags&stageFlagHasPendingSize != 0 }
+func (m stageRecordMeta) hasBaseRevision() bool {
+	return m.Flags&stageFlagHasBaseRev != 0 && m.BaseRevision > 0
+}
 
 func (m stageRecordMeta) setAttrRequest() (inofs.SetAttrRequest, bool) {
 	var req inofs.SetAttrRequest
@@ -550,11 +569,14 @@ func (s *stageStore) quarantine(name string) {
 /* Streaming WAL Reader and Validator */
 
 type walReader struct {
-	f        *os.File
-	br       *bufio.Reader
-	meta     stageRecordMeta
-	segCount uint32
-	segsRead uint32
+	f             *os.File
+	br            *bufio.Reader
+	meta          stageRecordMeta
+	segCount      uint32
+	segsRead      uint32
+	hasPendingHdr bool
+	pendingOff    int64
+	pendingLen    int
 }
 
 func (s *stageStore) verifyAndOpen(name string) (*walReader, error) {
@@ -578,7 +600,7 @@ func (s *stageStore) verifyAndOpen(name string) (*walReader, error) {
 	expectedCRC := binary.LittleEndian.Uint32(hdr[8:12])
 	ver := binary.LittleEndian.Uint16(hdr[12:14])
 	kind := hdr[14]
-	if ver != walVersion {
+	if ver == 0 || ver > walVersion {
 		return closeOnErr(fmt.Errorf("%w: unsupported version %d", errCorruptWAL, ver))
 	}
 	if kind != stageKindNode && kind != stageKindCreate {
@@ -601,7 +623,7 @@ func (s *stageStore) verifyAndOpen(name string) (*walReader, error) {
 		return closeOnErr(err)
 	}
 	br := bufio.NewReaderSize(f, walStreamChunk)
-	meta, err := readStageMeta(br, kind)
+	meta, err := readStageMeta(br, kind, ver)
 	if err != nil {
 		return closeOnErr(fmt.Errorf("%w: metadata: %v", errCorruptWAL, err))
 	}
@@ -625,7 +647,7 @@ func (r *walReader) close() {
 	}
 }
 
-func (r *walReader) streamBatches(maxBatchBytes int, fn func(segs []inofs.WriteSegment, final bool) error) (int64, error) {
+func (r *walReader) readNextBatch(maxBatchBytes int) ([]inofs.WriteSegment, []pooledBuf, int64, bool, error) {
 	if maxBatchBytes < 4096 {
 		maxBatchBytes = 4096
 	}
@@ -634,37 +656,37 @@ func (r *walReader) streamBatches(maxBatchBytes int, fn func(segs []inofs.WriteS
 		batch      []inofs.WriteSegment
 		rented     []pooledBuf
 		batchBytes int
-		totalBytes int64
 		segHdr     [12]byte
 	)
-	defer func() {
-		releasePooledBufs(rented)
-	}()
-
-	flushBatch := func(final bool) error {
-		err := fn(batch, final)
-		releasePooledBufs(rented)
-		rented = rented[:0]
-		batch = batch[:0]
-		batchBytes = 0
-		return err
-	}
 
 	for r.segsRead < r.segCount {
-		if _, err := io.ReadFull(r.br, segHdr[:]); err != nil {
-			return totalBytes, fmt.Errorf("%w: segment header: %v", errCorruptWAL, err)
-		}
-		off := int64(binary.LittleEndian.Uint64(segHdr[0:8]))
-		segLen := int(binary.LittleEndian.Uint32(segHdr[8:12]))
-		if off < 0 || segLen < 0 || segLen > walMaxSegBytes {
-			return totalBytes, fmt.Errorf("%w: invalid segment off=%d len=%d", errCorruptWAL, off, segLen)
+		var (
+			off    int64
+			segLen int
+		)
+		if r.hasPendingHdr {
+			off = r.pendingOff
+			segLen = r.pendingLen
+		} else {
+			if _, err := io.ReadFull(r.br, segHdr[:]); err != nil {
+				releasePooledBufs(rented)
+				return nil, nil, 0, false, fmt.Errorf("%w: segment header: %v", errCorruptWAL, err)
+			}
+			off = int64(binary.LittleEndian.Uint64(segHdr[0:8]))
+			segLen = int(binary.LittleEndian.Uint32(segHdr[8:12]))
+			if off < 0 || segLen < 0 || segLen > walMaxSegBytes {
+				releasePooledBufs(rented)
+				return nil, nil, 0, false, fmt.Errorf("%w: invalid segment off=%d len=%d", errCorruptWAL, off, segLen)
+			}
 		}
 
 		if batchBytes > 0 && batchBytes+segLen > maxBatchBytes {
-			if err := flushBatch(false); err != nil {
-				return totalBytes, err
-			}
+			r.hasPendingHdr = true
+			r.pendingOff = off
+			r.pendingLen = segLen
+			return batch, rented, int64(batchBytes), false, nil
 		}
+		r.hasPendingHdr = false
 
 		if n := len(batch); n > 0 && batch[n-1].Offset+int64(len(batch[n-1].Data)) == off &&
 			len(batch[n-1].Data)+segLen <= maxSegCoalesce {
@@ -675,7 +697,8 @@ func (r *walReader) streamBatches(maxBatchBytes int, fn func(segs []inofs.WriteS
 				dst := last.Data[:needLen]
 				if segLen > 0 {
 					if _, err := io.ReadFull(r.br, dst[oldLen:needLen]); err != nil {
-						return totalBytes, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
+						releasePooledBufs(rented)
+						return nil, nil, 0, false, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
 					}
 				}
 				last.Data = dst
@@ -685,7 +708,8 @@ func (r *walReader) streamBatches(maxBatchBytes int, fn func(segs []inofs.WriteS
 				copy(dst[:oldLen], last.Data)
 				if segLen > 0 {
 					if _, err := io.ReadFull(r.br, dst[oldLen:needLen]); err != nil {
-						return totalBytes, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
+						releasePooledBufs(rented)
+						return nil, nil, 0, false, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
 					}
 				}
 				last.Data = dst[:needLen]
@@ -695,29 +719,181 @@ func (r *walReader) streamBatches(maxBatchBytes int, fn func(segs []inofs.WriteS
 			rented = append(rented, pb)
 			if segLen > 0 {
 				if _, err := io.ReadFull(r.br, data); err != nil {
-					return totalBytes, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
+					releasePooledBufs(rented)
+					return nil, nil, 0, false, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
 				}
 			}
 			batch = append(batch, inofs.WriteSegment{Offset: off, Data: data})
 		}
 
 		r.segsRead++
-		totalBytes += int64(segLen)
 		batchBytes += segLen
 	}
 
 	// Ensure no trailing unparsed bytes remain after the last declared segment.
 	var extra [1]byte
 	if n, err := r.br.Read(extra[:]); n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
-		return totalBytes, fmt.Errorf("%w: trailing bytes after segments", errCorruptWAL)
+		releasePooledBufs(rented)
+		return nil, nil, 0, false, fmt.Errorf("%w: trailing bytes after segments", errCorruptWAL)
 	}
 
-	if len(batch) > 0 {
-		if err := flushBatch(true); err != nil {
-			return totalBytes, err
+	return batch, rented, int64(batchBytes), true, nil
+}
+
+// persistFromReader atomically writes and fsyncs a new WAL record with meta,
+// streaming all remaining unread segments from rd directly to disk without
+// buffering the full payload in RAM.
+func (s *stageStore) persistFromReader(meta stageRecordMeta, rd *walReader, syncNow bool) (string, error) {
+	if s == nil {
+		return "", nil
+	}
+	seq := s.seq.Add(1)
+	name := fmt.Sprintf("%020d-%08d.wal", time.Now().UnixNano(), seq)
+	dst := filepath.Join(s.dir, name)
+	tmp := dst + ".tmp"
+
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("open stage temp %s: %w", tmp, err)
+	}
+	cleanupTmp := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+
+	var hdr [walHeaderBytes]byte
+	copy(hdr[0:8], walMagic[:])
+	binary.LittleEndian.PutUint16(hdr[12:14], walVersion)
+	hdr[14] = meta.Kind
+	hdr[15] = 0
+	if _, err := f.Write(hdr[:]); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("write stage header: %w", err)
+	}
+
+	hasher := crc32.NewIEEE()
+	_, _ = hasher.Write(hdr[12:16])
+
+	bw := walBufWriterPool.Get().(*bufio.Writer)
+	bw.Reset(f)
+	defer func() {
+		bw.Reset(io.Discard)
+		walBufWriterPool.Put(bw)
+	}()
+	mw := io.MultiWriter(bw, hasher)
+
+	if err := writeStageMeta(mw, meta); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("write stage metadata: %w", err)
+	}
+
+	var remCount uint32
+	if rd != nil && rd.segsRead < rd.segCount {
+		remCount = rd.segCount - rd.segsRead
+	}
+	if err := writeUint32(mw, remCount); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("write stage segment count: %w", err)
+	}
+
+	if rd != nil {
+		if remCount > 0 {
+			copyPB, copyBuf := ioBufPool.get(walStreamChunk)
+			defer ioBufPool.put(copyPB)
+			var segHdr [12]byte
+			for range remCount {
+				var (
+					off    int64
+					segLen int
+				)
+				if rd.hasPendingHdr {
+					off = rd.pendingOff
+					segLen = rd.pendingLen
+					rd.hasPendingHdr = false
+				} else {
+					if _, err := io.ReadFull(rd.br, segHdr[:]); err != nil {
+						cleanupTmp()
+						return "", fmt.Errorf("%w: segment header: %v", errCorruptWAL, err)
+					}
+					off = int64(binary.LittleEndian.Uint64(segHdr[0:8]))
+					segLen = int(binary.LittleEndian.Uint32(segHdr[8:12]))
+					if off < 0 || segLen < 0 || segLen > walMaxSegBytes {
+						cleanupTmp()
+						return "", fmt.Errorf("%w: invalid segment off=%d len=%d", errCorruptWAL, off, segLen)
+					}
+				}
+				binary.LittleEndian.PutUint64(segHdr[0:8], uint64(off))
+				binary.LittleEndian.PutUint32(segHdr[8:12], uint32(segLen))
+				if _, err := mw.Write(segHdr[:]); err != nil {
+					cleanupTmp()
+					return "", fmt.Errorf("write stage segment header: %w", err)
+				}
+				rem := int64(segLen)
+				for rem > 0 {
+					n := min(rem, int64(len(copyBuf)))
+					if _, err := io.ReadFull(rd.br, copyBuf[:n]); err != nil {
+						cleanupTmp()
+						return "", fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
+					}
+					if _, err := mw.Write(copyBuf[:n]); err != nil {
+						cleanupTmp()
+						return "", fmt.Errorf("write stage segment payload: %w", err)
+					}
+					rem -= n
+				}
+				rd.segsRead++
+			}
+		}
+		var extra [1]byte
+		if n, err := rd.br.Read(extra[:]); n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
+			cleanupTmp()
+			return "", fmt.Errorf("%w: trailing bytes after segments", errCorruptWAL)
 		}
 	}
-	return totalBytes, nil
+
+	if err := bw.Flush(); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("flush stage buffer: %w", err)
+	}
+	var crcBuf [4]byte
+	binary.LittleEndian.PutUint32(crcBuf[:], hasher.Sum32())
+	if _, err := f.WriteAt(crcBuf[:], 8); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("write stage crc32: %w", err)
+	}
+	if syncNow {
+		if err := f.Sync(); err != nil {
+			cleanupTmp()
+			return "", fmt.Errorf("sync stage file: %w", err)
+		}
+		s.fileSyncs.Add(1)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("close stage file: %w", err)
+	}
+
+	s.mu.Lock()
+	renameErr := os.Rename(tmp, dst)
+	if renameErr == nil && !syncNow {
+		s.dirtyFiles[name] = struct{}{}
+	}
+	s.mu.Unlock()
+	if renameErr != nil {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("commit stage file: %w", renameErr)
+	}
+	if syncNow {
+		if dirSyncErr := s.syncDirFn(s.dir); dirSyncErr != nil {
+			s.logger.Warn("writeback staging directory fsync failed",
+				zap.String("dir", s.dir),
+				zap.Error(dirSyncErr),
+			)
+		} else {
+			s.dirSyncs.Add(1)
+		}
+	}
+	return name, nil
 }
 
 /* Binary Encoding Helpers */
@@ -785,8 +961,9 @@ func writeStageMeta(w io.Writer, m stageRecordMeta) error {
 		binary.LittleEndian.PutUint64(fixed[32:40], uint64(m.Atime.UnixNano()))
 		binary.LittleEndian.PutUint64(fixed[40:48], uint64(m.Mtime.UnixNano()))
 		binary.LittleEndian.PutUint64(fixed[48:56], uint64(m.Ctime.UnixNano()))
-		_, err := w.Write(fixed[:])
-		return err
+		if _, err := w.Write(fixed[:]); err != nil {
+			return err
+		}
 	case stageKindCreate:
 		if err := writeString(w, m.ParentNodeID); err != nil {
 			return err
@@ -803,14 +980,21 @@ func writeStageMeta(w io.Writer, m stageRecordMeta) error {
 		binary.LittleEndian.PutUint64(fixed[24:32], uint64(m.Atime.UnixNano()))
 		binary.LittleEndian.PutUint64(fixed[32:40], uint64(m.Mtime.UnixNano()))
 		binary.LittleEndian.PutUint64(fixed[40:48], uint64(m.Ctime.UnixNano()))
-		_, err := w.Write(fixed[:])
-		return err
+		if _, err := w.Write(fixed[:]); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("unknown stage record kind %d", m.Kind)
 	}
+	var revBuf [8]byte
+	binary.LittleEndian.PutUint64(revBuf[:], uint64(m.BaseRevision))
+	if _, err := w.Write(revBuf[:]); err != nil {
+		return err
+	}
+	return writeString(w, m.OpID)
 }
 
-func readStageMeta(r io.Reader, kind uint8) (stageRecordMeta, error) {
+func readStageMeta(r io.Reader, kind uint8, version uint16) (stageRecordMeta, error) {
 	m := stageRecordMeta{Kind: kind}
 	switch kind {
 	case stageKindNode:
@@ -837,7 +1021,6 @@ func readStageMeta(r io.Reader, kind uint8) (stageRecordMeta, error) {
 		if m.LogicalSize < 0 || (m.hasTruncate() && m.TruncateSize < 0) {
 			return m, errors.New("negative size in node WAL")
 		}
-		return m, nil
 	case stageKindCreate:
 		var err error
 		if m.ParentNodeID, err = readString(r); err != nil {
@@ -864,10 +1047,24 @@ func readStageMeta(r io.Reader, kind uint8) (stageRecordMeta, error) {
 		if m.LogicalSize < 0 {
 			return m, errors.New("negative size in create WAL")
 		}
-		return m, nil
 	default:
 		return m, fmt.Errorf("unknown stage record kind %d", kind)
 	}
+	if version >= 2 {
+		var revBuf [8]byte
+		if _, err := io.ReadFull(r, revBuf[:]); err != nil {
+			return m, err
+		}
+		m.BaseRevision = int64(binary.LittleEndian.Uint64(revBuf[:]))
+		if m.BaseRevision < 0 {
+			return m, errors.New("negative base_revision in WAL")
+		}
+		var err error
+		if m.OpID, err = readString(r); err != nil {
+			return m, err
+		}
+	}
+	return m, nil
 }
 
 /* WritebackFS WAL Crash Recovery */
@@ -875,8 +1072,9 @@ func readStageMeta(r io.Reader, kind uint8) (stageRecordMeta, error) {
 // Recover replays any pending crash-recovery WAL files from <CacheDir>/staging/
 // onto Inner. Stale .tmp files are deleted, corrupted/truncated WAL files are
 // quarantined without aborting startup, stale WALs for deleted remote nodes are
-// pruned, and transient backend errors leave the corresponding .wal intact on
-// disk so no committed user data is ever silently dropped.
+// pruned, and conflict or transient backend errors leave the corresponding
+// (possibly checkpointed) .wal intact on disk so no committed user data is ever
+// silently dropped or overwritten.
 func (w *WritebackFS) Recover(ctx context.Context) error {
 	if w.stage == nil {
 		return nil
@@ -930,31 +1128,31 @@ func (w *WritebackFS) Recover(ctx context.Context) error {
 			continue
 		}
 
-		nBytes, replayErr := w.replayWALRecord(ctx, resolver, rd)
-		rd.close()
+		origKind := rd.meta.Kind
+		nBytes, finalName, replayErr := w.replayWALRecord(ctx, resolver, name, rd)
 
 		if replayErr != nil {
 			if errors.Is(replayErr, errCorruptWAL) {
 				w.cfg.Logger.Warn("quarantining corrupt writeback WAL payload",
-					zap.String("file", name),
+					zap.String("file", finalName),
 					zap.Error(replayErr),
 				)
-				w.stage.quarantine(name)
+				w.stage.quarantine(finalName)
 				stats.CorruptFiles++
 				continue
 			}
 			if errors.Is(replayErr, inofs.ErrNotFound) {
 				w.cfg.Logger.Warn("removing stale writeback WAL for deleted remote node",
-					zap.String("file", name),
-					zap.Uint8("kind", rd.meta.Kind),
+					zap.String("file", finalName),
+					zap.Uint8("kind", origKind),
 				)
-				w.stage.RemoveFile(name)
+				w.stage.RemoveFile(finalName)
 				stats.StaleRemoved++
 				continue
 			}
-			// Transient error: keep .wal intact on disk so data is never lost.
+			// Conflict or transient error: keep finalName intact on disk so data is never lost.
 			w.cfg.Logger.Warn("writeback WAL recovery deferred after backend error",
-				zap.String("file", name),
+				zap.String("file", finalName),
 				zap.Error(replayErr),
 			)
 			stats.FailedFiles++
@@ -965,9 +1163,9 @@ func (w *WritebackFS) Recover(ctx context.Context) error {
 		}
 
 		// Remove WAL ONLY after remote commit has fully succeeded.
-		w.stage.RemoveFile(name)
+		w.stage.RemoveFile(finalName)
 		stats.RecoveredBytes += nBytes
-		if rd.meta.Kind == stageKindCreate {
+		if origKind == stageKindCreate {
 			stats.RecoveredCreates++
 		} else {
 			stats.RecoveredNodes++
@@ -979,110 +1177,322 @@ func (w *WritebackFS) Recover(ctx context.Context) error {
 	return firstErr
 }
 
+func wrapRecoveryErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, inofs.ErrConflictRevision) {
+		return fmt.Errorf("%w: %w", ErrRecoveryConflict, err)
+	}
+	return err
+}
+
+func (w *WritebackFS) checkpointWAL(
+	currentName string,
+	rd *walReader,
+	nextMeta stageRecordMeta,
+) (string, *walReader, error) {
+	cpName, err := w.stage.persistFromReader(nextMeta, rd, true)
+	if err != nil {
+		return currentName, rd, err
+	}
+	if rd != nil {
+		rd.close()
+	}
+	w.stage.RemoveFile(currentName)
+	reopened, err := w.stage.verifyAndOpen(cpName)
+	if err != nil {
+		return cpName, nil, err
+	}
+	return cpName, reopened, nil
+}
+
 func (w *WritebackFS) replayWALRecord(
 	ctx context.Context,
 	resolver inofs.NodeIDResolver,
+	name string,
 	rd *walReader,
-) (int64, error) {
-	meta := rd.meta
-	var targetIno uint64
+) (int64, string, error) {
+	defer func() {
+		if rd != nil {
+			rd.close()
+		}
+	}()
 
+	meta := rd.meta
 	switch meta.Kind {
 	case stageKindCreate:
 		parentIno, err := resolver.InternNodeID(ctx, meta.ParentNodeID)
 		if err != nil {
-			return 0, err
+			return 0, name, err
 		}
 		flags := uint32(os.O_RDWR | os.O_CREATE | os.O_EXCL)
 		attr, f, err := w.Inner.Create(ctx, parentIno, meta.Name, meta.Mode, flags)
 		if err != nil {
 			if errors.Is(err, inofs.ErrExist) {
-				return 0, fmt.Errorf("%w: %w", ErrRecoveryConflict, inofs.ErrExist)
+				return 0, name, fmt.Errorf("%w: %w", ErrRecoveryConflict, inofs.ErrExist)
 			}
-			return 0, err
+			return 0, name, err
 		}
 		if f != nil {
 			_ = f.Release(ctx)
 		}
-		targetIno = attr.Ino
 
-		var expectedSize *int64
+		// Empty deferred create with no pending metadata is complete once created.
+		if meta.LogicalSize == 0 && rd.segCount == 0 {
+			if _, hasMeta := meta.setAttrRequest(); !hasMeta {
+				return 0, name, nil
+			}
+		}
+
+		// Immediately promote the WAL on disk from stageKindCreate to stageKindNode
+		// BEFORE writing any data or metadata so an interrupted replay retries
+		// against the created NodeID instead of colliding with O_EXCL.
+		nodeID, ok := resolver.ResolveNodeID(attr.Ino)
+		if !ok {
+			return 0, name, fmt.Errorf("resolve created node_id for ino %d: %w", attr.Ino, inofs.ErrStale)
+		}
+		promoted := meta
+		promoted.Kind = stageKindNode
+		promoted.NodeID = nodeID
+		promoted.ParentNodeID = ""
+		promoted.Name = ""
+		promoted.TruncateSize = 0
+		promoted.Flags &^= stageFlagExclusive | stageFlagHasTruncate
 		if meta.LogicalSize > 0 || rd.segCount > 0 {
-			sz := meta.LogicalSize
-			expectedSize = &sz
+			promoted.Flags |= stageFlagHasPendingSize
 		}
-		applied := false
-		nBytes, err := rd.streamBatches(w.flushBatchLimit(), func(segs []inofs.WriteSegment, final bool) error {
-			applied = true
-			var exp *int64
-			if final {
-				exp = expectedSize
-			}
-			_, werr := inofs.ForwardWriteSegments(ctx, w.Inner, targetIno, segs, exp)
-			return werr
-		})
-		if err != nil {
-			return nBytes, err
+		if attr.Revision > 0 {
+			promoted.BaseRevision = attr.Revision
+			promoted.Flags |= stageFlagHasBaseRev
+		} else {
+			promoted.BaseRevision = 0
+			promoted.Flags &^= stageFlagHasBaseRev
 		}
-		if !applied && expectedSize != nil {
-			if _, err := inofs.ForwardWriteSegments(ctx, w.Inner, targetIno, nil, expectedSize); err != nil {
-				return nBytes, err
-			}
+
+		var cpErr error
+		name, rd, cpErr = w.checkpointWAL(name, rd, promoted)
+		if cpErr != nil {
+			return 0, name, cpErr
 		}
-		if req, hasMeta := meta.setAttrRequest(); hasMeta {
-			if _, err := w.Inner.SetAttr(ctx, targetIno, req); err != nil {
-				return nBytes, err
-			}
-		}
-		return nBytes, nil
+		nextRD := rd
+		rd = nil
+		return w.replayNodeWAL(ctx, attr.Ino, name, nextRD)
 
 	case stageKindNode:
 		ino, err := resolver.InternNodeID(ctx, meta.NodeID)
 		if err != nil {
-			return 0, err
+			return 0, name, err
 		}
-		targetIno = ino
-
-		// If the file was truncated below its final logical size before writing past
-		// the truncate floor, zero the hole by truncating down to TruncateSize first.
-		if meta.hasTruncate() && meta.TruncateSize < meta.LogicalSize {
-			floor := meta.TruncateSize
-			if _, err := w.Inner.SetAttr(ctx, targetIno, inofs.SetAttrRequest{Size: &floor}); err != nil {
-				return 0, err
-			}
-		}
-
-		var expectedSize *int64
-		if meta.hasTruncate() || meta.hasPendingSize() {
-			sz := meta.LogicalSize
-			expectedSize = &sz
-		}
-		applied := false
-		nBytes, err := rd.streamBatches(w.flushBatchLimit(), func(segs []inofs.WriteSegment, final bool) error {
-			applied = true
-			var exp *int64
-			if final {
-				exp = expectedSize
-			}
-			_, werr := inofs.ForwardWriteSegments(ctx, w.Inner, targetIno, segs, exp)
-			return werr
-		})
-		if err != nil {
-			return nBytes, err
-		}
-		if !applied && expectedSize != nil {
-			if _, err := inofs.ForwardWriteSegments(ctx, w.Inner, targetIno, nil, expectedSize); err != nil {
-				return nBytes, err
-			}
-		}
-		if req, hasMeta := meta.setAttrRequest(); hasMeta {
-			if _, err := w.Inner.SetAttr(ctx, targetIno, req); err != nil {
-				return nBytes, err
-			}
-		}
-		return nBytes, nil
+		nextRD := rd
+		rd = nil
+		return w.replayNodeWAL(ctx, ino, name, nextRD)
 
 	default:
-		return 0, fmt.Errorf("%w: unsupported kind %d", errCorruptWAL, meta.Kind)
+		return 0, name, fmt.Errorf("%w: unsupported kind %d", errCorruptWAL, meta.Kind)
 	}
+}
+
+func (w *WritebackFS) replayNodeWAL(
+	ctx context.Context,
+	targetIno uint64,
+	currentName string,
+	rd *walReader,
+) (int64, string, error) {
+	defer func() {
+		if rd != nil {
+			rd.close()
+		}
+	}()
+
+	meta := rd.meta
+	curRev := meta.BaseRevision
+	strictCAS := meta.hasBaseRevision()
+
+	// Pre-check revision mismatch before mutating remote state.
+	// Protects inline files (no upload-session idempotency table on server) and
+	// test mock filesystems from overwriting newer remote revisions.
+	if strictCAS {
+		curAttr, gerr := w.Inner.GetAttr(ctx, targetIno)
+		if gerr != nil {
+			return 0, currentName, gerr
+		}
+		if curAttr.Revision > 0 && curAttr.Revision != curRev {
+			hasExtentDataStep := curAttr.StorageType == "extent" && meta.OpID != "" &&
+				(!meta.hasTruncate() || meta.TruncateSize >= meta.LogicalSize) &&
+				rd.segCount > 0
+			if !hasExtentDataStep {
+				return 0, currentName, fmt.Errorf("%w: %w", ErrRecoveryConflict, inofs.ErrConflictRevision)
+			}
+		}
+	}
+
+	stepCtx := func(idem string) context.Context {
+		if !strictCAS && idem == "" {
+			return ctx
+		}
+		return inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			ExpectedRevision: curRev,
+			Strict:           strictCAS,
+			IdempotencyKey:   idem,
+		})
+	}
+	stepOpKey := func(tag string) string {
+		if meta.OpID == "" {
+			return ""
+		}
+		if tag == "" {
+			return meta.OpID
+		}
+		return meta.OpID + ":" + tag
+	}
+
+	// Step 1: Pre-write truncate when truncated below final logical size.
+	if meta.hasTruncate() && meta.TruncateSize < meta.LogicalSize {
+		floor := meta.TruncateSize
+		tReq := inofs.SetAttrRequest{Size: &floor}
+		if strictCAS {
+			tReq.ExpectedRevision = curRev
+		}
+		truncAttr, err := w.Inner.SetAttr(stepCtx(stepOpKey("trunc")), targetIno, tReq)
+		if err != nil {
+			return 0, currentName, wrapRecoveryErr(err)
+		}
+		if truncAttr.Revision > 0 {
+			curRev = truncAttr.Revision
+		}
+
+		// Checkpoint WAL immediately so retry after truncate never replays
+		// truncate or self-conflicts against the pre-truncate revision.
+		cpMeta := meta
+		cpMeta.Flags &^= stageFlagHasTruncate
+		cpMeta.TruncateSize = 0
+		cpMeta.Flags |= stageFlagHasPendingSize
+		if curRev > 0 {
+			cpMeta.BaseRevision = curRev
+			cpMeta.Flags |= stageFlagHasBaseRev
+			strictCAS = true
+		}
+		cpMeta.OpID = newStageOpID()
+		var cpErr error
+		currentName, rd, cpErr = w.checkpointWAL(currentName, rd, cpMeta)
+		if cpErr != nil {
+			return 0, currentName, cpErr
+		}
+		meta = cpMeta
+	}
+
+	// Step 2: Stream and apply data segment batches (and final expectedSize).
+	var expectedSize *int64
+	if meta.hasTruncate() || meta.hasPendingSize() {
+		sz := meta.LogicalSize
+		expectedSize = &sz
+	}
+
+	var (
+		totalBytes int64
+		applied    bool
+		batchNum   int
+	)
+	for {
+		segs, rented, batchBytes, final, rerr := rd.readNextBatch(w.flushBatchLimit())
+		if rerr != nil {
+			return totalBytes, currentName, rerr
+		}
+		if len(segs) == 0 && final {
+			releasePooledBufs(rented)
+			break
+		}
+		applied = true
+		var exp *int64
+		if final {
+			exp = expectedSize
+		}
+		var idem string
+		if meta.OpID != "" {
+			if batchNum == 0 && final {
+				idem = meta.OpID
+			} else {
+				idem = fmt.Sprintf("%s:s%d", meta.OpID, batchNum)
+			}
+		}
+		wAttr, werr := inofs.ForwardWriteSegments(stepCtx(idem), w.Inner, targetIno, segs, exp)
+		releasePooledBufs(rented)
+		if werr != nil {
+			return totalBytes, currentName, wrapRecoveryErr(werr)
+		}
+		totalBytes += batchBytes
+		if wAttr.Revision > 0 {
+			curRev = wAttr.Revision
+		}
+		if final {
+			break
+		}
+
+		// Checkpoint remaining uncommitted segments with the advanced BaseRevision
+		// and a fresh OpID so interrupted multi-batch replay resumes cleanly.
+		cpMeta := meta
+		cpMeta.Flags &^= stageFlagHasTruncate
+		cpMeta.TruncateSize = 0
+		if expectedSize != nil {
+			cpMeta.Flags |= stageFlagHasPendingSize
+		}
+		if curRev > 0 {
+			cpMeta.BaseRevision = curRev
+			cpMeta.Flags |= stageFlagHasBaseRev
+			strictCAS = true
+		}
+		cpMeta.OpID = newStageOpID()
+		var cpErr error
+		currentName, rd, cpErr = w.checkpointWAL(currentName, rd, cpMeta)
+		if cpErr != nil {
+			return totalBytes, currentName, cpErr
+		}
+		meta = cpMeta
+		batchNum = 0
+	}
+
+	if !applied && expectedSize != nil {
+		wAttr, werr := inofs.ForwardWriteSegments(stepCtx(stepOpKey("")), w.Inner, targetIno, nil, expectedSize)
+		if werr != nil {
+			return totalBytes, currentName, wrapRecoveryErr(werr)
+		}
+		if wAttr.Revision > 0 {
+			curRev = wAttr.Revision
+		}
+	}
+
+	// Step 3: Post-write metadata SetAttr.
+	if req, hasMeta := meta.setAttrRequest(); hasMeta {
+		if applied || expectedSize != nil {
+			// Checkpoint to a 0-segment metadata-only WAL before SetAttr so a
+			// failure during metadata commit never re-applies data writes.
+			cpMeta := meta
+			cpMeta.Flags &^= stageFlagHasTruncate | stageFlagHasPendingSize
+			cpMeta.TruncateSize = 0
+			if curRev > 0 {
+				cpMeta.BaseRevision = curRev
+				cpMeta.Flags |= stageFlagHasBaseRev
+				strictCAS = true
+			}
+			cpMeta.OpID = newStageOpID()
+			rd.close()
+			rd = nil
+			cpName, cpErr := w.stage.persistStream(cpMeta, nil, true)
+			if cpErr != nil {
+				return totalBytes, currentName, cpErr
+			}
+			w.stage.RemoveFile(currentName)
+			currentName = cpName
+			meta = cpMeta
+		}
+		if strictCAS && curRev > 0 {
+			req.ExpectedRevision = curRev
+		}
+		if _, err := w.Inner.SetAttr(stepCtx(stepOpKey("meta")), targetIno, req); err != nil {
+			return totalBytes, currentName, wrapRecoveryErr(err)
+		}
+	}
+
+	return totalBytes, currentName, nil
 }

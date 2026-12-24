@@ -511,10 +511,17 @@ func (f *FS) WriteSegments(
 		}
 	}
 
+	casOpts, _ := inofs.WriteCASFrom(ctx)
+	strictCAS := casOpts.Strict && casOpts.ExpectedRevision > 0
+
 	normalized := normalizeWriteSegments(segments, expectedSize)
 	if len(normalized) == 0 {
 		if expectedSize != nil {
-			return f.SetAttr(ctx, ino, inofs.SetAttrRequest{Size: expectedSize})
+			req := inofs.SetAttrRequest{Size: expectedSize}
+			if strictCAS {
+				req.ExpectedRevision = casOpts.ExpectedRevision
+			}
+			return f.SetAttr(ctx, ino, req)
 		}
 		return f.GetAttr(ctx, ino)
 	}
@@ -532,9 +539,12 @@ func (f *FS) WriteSegments(
 	if !ok {
 		return inofs.Attr{}, inofs.ErrStale
 	}
+	if strictCAS {
+		meta.revision = casOpts.ExpectedRevision
+	}
 
 	overallStart := time.Now()
-	attr, err := f.commitSegments(ctx, ino, meta, normalized, maxEnd, expectedSize)
+	attr, err := f.commitSegments(ctx, ino, meta, normalized, maxEnd, expectedSize, casOpts)
 	f.recordOp("write", err, overallStart, totalBytes)
 	return attr, err
 }
@@ -546,14 +556,19 @@ func (f *FS) commitSegments(
 	segs []inofs.WriteSegment,
 	maxEnd int64,
 	expectedSize *int64,
+	casOpts inofs.WriteCASOptions,
 ) (inofs.Attr, error) {
 	caps := f.currentCaps()
 	inlineLimit := f.effectiveInlineThreshold(caps)
+	strictCAS := casOpts.Strict && casOpts.ExpectedRevision > 0
+	if strictCAS {
+		meta.revision = casOpts.ExpectedRevision
+	}
 
 	// Fast paths 1 & 2: single-segment inline commits on non-extent files.
 	if len(segs) == 1 {
 		for attempt := 0; attempt < maxWriteRetries; attempt++ {
-			if meta.revision == 0 {
+			if !strictCAS && meta.revision == 0 {
 				if gerr := f.refreshMeta(ctx, ino, &meta); gerr != nil {
 					return inofs.Attr{}, gerr
 				}
@@ -580,19 +595,31 @@ func (f *FS) commitSegments(
 					if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
 						return inofs.Attr{}, rerr
 					}
+					if strictCAS && meta.revision != casOpts.ExpectedRevision {
+						return inofs.Attr{}, inofs.ErrConflictRevision
+					}
 					break
+				}
+				if strictCAS && client.IsV2MetaRevisionConflict(err) {
+					return inofs.Attr{}, mapError(err)
 				}
 				if attempt+1 < maxWriteRetries && ctx.Err() == nil {
 					if isTransientWriteRetryable(err) {
 						if berr := waitBackoff(ctx, retryDelay(attempt, err)); berr != nil {
 							return inofs.Attr{}, berr
 						}
-						if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
-							return inofs.Attr{}, rerr
+						if strictCAS {
+							if rerr := f.refreshMetaStrict(ctx, ino, &meta, casOpts.ExpectedRevision); rerr != nil {
+								return inofs.Attr{}, rerr
+							}
+						} else {
+							if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
+								return inofs.Attr{}, rerr
+							}
 						}
 						continue
 					}
-					if client.IsV2MetaRevisionConflict(err) {
+					if !strictCAS && client.IsV2MetaRevisionConflict(err) {
 						if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
 							return inofs.Attr{}, rerr
 						}
@@ -621,19 +648,31 @@ func (f *FS) commitSegments(
 					if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
 						return inofs.Attr{}, rerr
 					}
+					if strictCAS && meta.revision != casOpts.ExpectedRevision {
+						return inofs.Attr{}, inofs.ErrConflictRevision
+					}
 					break
+				}
+				if strictCAS && client.IsV2MetaRevisionConflict(err) {
+					return inofs.Attr{}, mapError(err)
 				}
 				if attempt+1 < maxWriteRetries && ctx.Err() == nil {
 					if isTransientWriteRetryable(err) {
 						if berr := waitBackoff(ctx, retryDelay(attempt, err)); berr != nil {
 							return inofs.Attr{}, berr
 						}
-						if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
-							return inofs.Attr{}, rerr
+						if strictCAS {
+							if rerr := f.refreshMetaStrict(ctx, ino, &meta, casOpts.ExpectedRevision); rerr != nil {
+								return inofs.Attr{}, rerr
+							}
+						} else {
+							if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
+								return inofs.Attr{}, rerr
+							}
 						}
 						continue
 					}
-					if client.IsV2MetaRevisionConflict(err) {
+					if !strictCAS && client.IsV2MetaRevisionConflict(err) {
 						if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
 							return inofs.Attr{}, rerr
 						}
@@ -651,7 +690,7 @@ func (f *FS) commitSegments(
 	// pieces into shared blocks, and commit in sequential batches capped at
 	// effectiveMaxExtentSlices(caps). Also transparently promotes db9/single
 	// and s3/single files to extent in place.
-	return f.commitExtentSegments(ctx, ino, meta, segs, expectedSize, caps)
+	return f.commitExtentSegments(ctx, ino, meta, segs, expectedSize, caps, casOpts)
 }
 
 type extentPiece struct {
@@ -714,6 +753,7 @@ func (f *FS) commitExtentSegments(
 	segs []inofs.WriteSegment,
 	expectedSize *int64,
 	caps client.V2MetaCapabilities,
+	casOpts inofs.WriteCASOptions,
 ) (inofs.Attr, error) {
 	maxBlockSize := caps.MaxBlockSize
 	if maxBlockSize <= 0 {
@@ -726,7 +766,11 @@ func (f *FS) commitExtentSegments(
 	maxSlices := effectiveMaxExtentSlices(caps)
 	pieces := splitExtentPieces(segs, maxBlockSize, chunkWindowSize)
 
+	strictCAS := casOpts.Strict && casOpts.ExpectedRevision > 0
+	expectedRev := casOpts.ExpectedRevision
+
 	var lastAttr inofs.Attr
+	batchIdx := 0
 	for pos := 0; pos < len(pieces); {
 		blocks, refs, consumed := packExtentBatch(pieces[pos:], maxBlockSize, chunkWindowSize, maxSlices)
 		isFinal := pos+consumed >= len(pieces)
@@ -740,13 +784,23 @@ func (f *FS) commitExtentSegments(
 
 		dirty, payloadBySHA := buildDirtyBlocks(blocks)
 
+		var batchIdemKey string
+		if casOpts.IdempotencyKey != "" {
+			batchIdemKey = batchIdempotencyKey(casOpts.IdempotencyKey, batchIdx)
+		} else if strictCAS {
+			batchIdemKey = randomIdempotencyKey()
+		}
+
 		var (
-			attr    inofs.Attr
-			lastErr error
-			ok      bool
+			attr         inofs.Attr
+			committedRev int64
+			lastErr      error
+			ok           bool
 		)
 		for attempt := 0; attempt < maxWriteRetries; attempt++ {
-			if meta.revision == 0 {
+			if strictCAS {
+				meta.revision = expectedRev
+			} else if meta.revision == 0 {
 				if gerr := f.refreshMeta(ctx, ino, &meta); gerr != nil {
 					return inofs.Attr{}, gerr
 				}
@@ -757,9 +811,17 @@ func (f *FS) commitExtentSegments(
 				batchNewSize = *expectedSize
 			}
 
-			committed, retryable, err := f.commitExtentOnce(ctx, ino, meta, dirty, payloadBySHA, refs, batchNewSize)
+			idemKey := batchIdemKey
+			if idemKey == "" {
+				idemKey = randomIdempotencyKey()
+			}
+
+			committed, commRev, retryable, err := f.commitExtentOnce(
+				ctx, ino, meta, dirty, payloadBySHA, refs, batchNewSize, idemKey, strictCAS,
+			)
 			if err == nil {
 				attr = committed
+				committedRev = commRev
 				ok = true
 				break
 			}
@@ -772,8 +834,15 @@ func (f *FS) commitExtentSegments(
 					return inofs.Attr{}, berr
 				}
 			}
-			if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
-				return inofs.Attr{}, rerr
+			if strictCAS {
+				meta.revision = expectedRev
+				if casOpts.IdempotencyKey == "" && client.IsV2MetaUploadExpired(err) {
+					batchIdemKey = randomIdempotencyKey()
+				}
+			} else {
+				if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
+					return inofs.Attr{}, rerr
+				}
 			}
 		}
 		if !ok {
@@ -781,11 +850,21 @@ func (f *FS) commitExtentSegments(
 		}
 
 		lastAttr = attr
-		meta.revision = attr.Revision
+		if strictCAS {
+			if committedRev > 0 {
+				expectedRev = committedRev
+			} else {
+				expectedRev = attr.Revision
+			}
+			meta.revision = expectedRev
+		} else {
+			meta.revision = attr.Revision
+		}
 		meta.size = attr.Size
 		meta.storageType = attr.StorageType
 		meta.contentLayout = attr.ContentLayout
 		pos += consumed
+		batchIdx++
 	}
 	return lastAttr, nil
 }
@@ -798,8 +877,12 @@ func (f *FS) commitExtentOnce(
 	payloadBySHA map[string][]byte,
 	refs []packedSliceRef,
 	newSize int64,
-) (inofs.Attr, bool, error) {
-	idemKey := randomIdempotencyKey()
+	idemKey string,
+	strictCAS bool,
+) (inofs.Attr, int64, bool, error) {
+	if idemKey == "" {
+		idemKey = randomIdempotencyKey()
+	}
 	plan, err := f.cfg.Client.V2MetaAllocWrite(ctx, client.V2MetaAllocWriteRequest{
 		View:             f.cfg.View,
 		NodeID:           meta.nodeID,
@@ -809,22 +892,23 @@ func (f *FS) commitExtentOnce(
 		Blocks:           dirty,
 	})
 	if err != nil {
-		retryable := ctx.Err() == nil && (client.IsV2MetaRevisionConflict(err) || isTransientWriteRetryable(err))
-		return inofs.Attr{}, retryable, err
+		retryable := ctx.Err() == nil &&
+			((!strictCAS && client.IsV2MetaRevisionConflict(err)) || isTransientWriteRetryable(err))
+		return inofs.Attr{}, 0, retryable, err
 	}
 	if plan.CommittedRevision > 0 {
 		f.invalidateReadPlans(ino)
 		f.nodes.updateRevision(ino, plan.CommittedRevision, newSize)
 		attr, gerr := f.GetAttr(ctx, ino)
-		return attr, false, gerr
+		return attr, plan.CommittedRevision, false, gerr
 	}
 	if len(plan.Blocks) != len(dirty) {
-		return inofs.Attr{}, false, fmt.Errorf("alloc-write returned %d blocks for %d dirty blocks", len(plan.Blocks), len(dirty))
+		return inofs.Attr{}, 0, false, fmt.Errorf("alloc-write returned %d blocks for %d dirty blocks", len(plan.Blocks), len(dirty))
 	}
 
 	if uerr := f.uploadAllocatedBlocks(ctx, meta.nodeID, plan, payloadBySHA); uerr != nil {
 		retryable := ctx.Err() == nil && (client.IsV2MetaUploadExpired(uerr) || isTransientWriteRetryable(uerr))
-		return inofs.Attr{}, retryable, uerr
+		return inofs.Attr{}, 0, retryable, uerr
 	}
 
 	slices := make([]client.V2MetaSlice, len(refs))
@@ -850,13 +934,18 @@ func (f *FS) commitExtentOnce(
 		Slices:           slices,
 	})
 	if err != nil {
-		retryable := ctx.Err() == nil && (client.IsV2MetaRevisionConflict(err) ||
-			client.IsV2MetaUploadExpired(err) ||
-			isTransientWriteRetryable(err))
-		return inofs.Attr{}, retryable, err
+		retryable := ctx.Err() == nil &&
+			((!strictCAS && client.IsV2MetaRevisionConflict(err)) ||
+				client.IsV2MetaUploadExpired(err) ||
+				isTransientWriteRetryable(err))
+		return inofs.Attr{}, 0, retryable, err
 	}
 	attr, ferr := f.finishCommitAttr(ctx, ino, commitResp, newSize)
-	return attr, false, ferr
+	committedRev := attr.Revision
+	if commitResp != nil && commitResp.CommittedRevision > 0 {
+		committedRev = commitResp.CommittedRevision
+	}
+	return attr, committedRev, false, ferr
 }
 
 func (f *FS) uploadAllocatedBlocks(
@@ -1039,6 +1128,21 @@ func (f *FS) refreshMeta(ctx context.Context, ino uint64, meta *nodeMeta) error 
 		return err
 	}
 	meta.revision = fresh.Revision
+	meta.size = fresh.Size
+	meta.storageType = fresh.StorageType
+	meta.contentLayout = fresh.ContentLayout
+	return nil
+}
+
+func (f *FS) refreshMetaStrict(ctx context.Context, ino uint64, meta *nodeMeta, expectedRev int64) error {
+	fresh, err := f.GetAttr(ctx, ino)
+	if err != nil {
+		return err
+	}
+	if fresh.Revision != expectedRev {
+		return inofs.ErrConflictRevision
+	}
+	meta.revision = expectedRev
 	meta.size = fresh.Size
 	meta.storageType = fresh.StorageType
 	meta.contentLayout = fresh.ContentLayout
@@ -1369,6 +1473,20 @@ func hashPreparedBlocks(blocks []preparedBlock) {
 		}()
 	}
 	wg.Wait()
+}
+
+const maxIdempotencyKeyLen = 200
+
+func batchIdempotencyKey(baseKey string, batchIdx int) string {
+	if baseKey == "" {
+		return randomIdempotencyKey()
+	}
+	candidate := fmt.Sprintf("%s:b%d", baseKey, batchIdx)
+	if len(candidate) <= maxIdempotencyKeyLen {
+		return candidate
+	}
+	sum := sha256.Sum256([]byte(baseKey))
+	return fmt.Sprintf("v2i-%s:b%d", hex.EncodeToString(sum[:]), batchIdx)
 }
 
 func randomIdempotencyKey() string {

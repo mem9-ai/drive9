@@ -19,6 +19,7 @@ type hookFS struct {
 	mem *inofs.MemFS
 
 	mu       sync.Mutex
+	onLookup func(ctx context.Context, parent uint64, name string) (bool, inofs.Attr, error)
 	onUnlink func(ctx context.Context, parent uint64, name string) (bool, error)
 	onRename func(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) (bool, error)
 }
@@ -29,6 +30,18 @@ func newHookFS() *hookFS {
 		BaseFS: inofs.BaseFS{Inner: mem},
 		mem:    mem,
 	}
+}
+
+func (h *hookFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+	h.mu.Lock()
+	cb := h.onLookup
+	h.mu.Unlock()
+	if cb != nil {
+		if handled, attr, err := cb(ctx, parent, name); handled {
+			return attr, err
+		}
+	}
+	return h.mem.Lookup(ctx, parent, name)
 }
 
 func (h *hookFS) Unlink(ctx context.Context, parent uint64, name string) error {
@@ -464,4 +477,376 @@ func TestPosixConcurrentOpenUnlinkReleaseRaceStress(t *testing.T) {
 	if leakedLocks != 0 {
 		t.Fatalf("inoLocks leaked after stress: len=%d", leakedLocks)
 	}
+}
+
+func TestPosixConcurrentUnlinkBothHardlinksPreservesOpenFD(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Deterministic barrier test: BOTH Unlink calls observe Nlink == 2 in
+	// their initial Lookup before either acquires lockIno.
+	t.Run("deterministic_nlink2_barrier", func(t *testing.T) {
+		hfs := newHookFS()
+		pfs := New(hfs, Config{SpillDir: t.TempDir()})
+		t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+		subDir, err := pfs.Mkdir(ctx, inofs.RootIno, "hard-dir", 0o755)
+		if err != nil {
+			t.Fatalf("mkdir hard-dir: %v", err)
+		}
+		attr, f, err := pfs.Create(ctx, inofs.RootIno, "r-hard1", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("create r-hard1: %v", err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("hardlink-payload")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		linkAttr, err := pfs.Link(ctx, attr.Ino, subDir.Ino, "r-hard2")
+		if err != nil {
+			t.Fatalf("link r-hard2: %v", err)
+		}
+		if linkAttr.Nlink != 2 {
+			t.Fatalf("Nlink after Link = %d, want 2", linkAttr.Nlink)
+		}
+
+		// Synchronize the first Lookup of each Unlink so both observe Nlink == 2
+		// simultaneously before either locks the inode.
+		var arrived atomic.Int32
+		bothLookedUp := make(chan struct{})
+		var closeOnce sync.Once
+		hfs.mu.Lock()
+		hfs.onLookup = func(ctx context.Context, parent uint64, name string) (bool, inofs.Attr, error) {
+			if (parent == inofs.RootIno && name == "r-hard1") || (parent == subDir.Ino && name == "r-hard2") {
+				a, lerr := hfs.mem.Lookup(ctx, parent, name)
+				if lerr == nil && a.Nlink == 2 && arrived.Add(1) <= 2 {
+					if arrived.Load() == 2 {
+						closeOnce.Do(func() { close(bothLookedUp) })
+					}
+					select {
+					case <-bothLookedUp:
+					case <-time.After(5 * time.Second):
+						return true, inofs.Attr{}, errors.New("barrier timeout")
+					}
+				}
+				return true, a, lerr
+			}
+			return false, inofs.Attr{}, nil
+		}
+		hfs.mu.Unlock()
+
+		var wg sync.WaitGroup
+		err1Ch := make(chan error, 1)
+		err2Ch := make(chan error, 1)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			err1Ch <- pfs.Unlink(ctx, inofs.RootIno, "r-hard1")
+		}()
+		go func() {
+			defer wg.Done()
+			err2Ch <- pfs.Unlink(ctx, subDir.Ino, "r-hard2")
+		}()
+		wg.Wait()
+
+		if err := <-err1Ch; err != nil {
+			t.Fatalf("Unlink r-hard1 failed: %v", err)
+		}
+		if err := <-err2Ch; err != nil {
+			t.Fatalf("Unlink r-hard2 failed: %v", err)
+		}
+
+		// Both directory links must be gone, yet the open FD must remain intact via OrphanTable.
+		if _, err := hfs.mem.Lookup(ctx, inofs.RootIno, "r-hard1"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("r-hard1 still exists: err=%v", err)
+		}
+		if _, err := hfs.mem.Lookup(ctx, subDir.Ino, "r-hard2"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("r-hard2 still exists: err=%v", err)
+		}
+		if !pfs.Orphans().Contains(attr.Ino) {
+			t.Fatalf("expected inode %d in OrphanTable after concurrent hardlink unlinks", attr.Ino)
+		}
+
+		got := make([]byte, 64)
+		n, err := f.ReadAt(ctx, 0, got)
+		if err != nil || string(got[:n]) != "hardlink-payload" {
+			t.Fatalf("open FD ReadAt = %q err=%v, want %q", got[:n], err, "hardlink-payload")
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("still-writable")); err != nil {
+			t.Fatalf("open FD WriteAt failed: %v", err)
+		}
+		if err := f.Fsync(ctx, false); err != nil {
+			t.Fatalf("open FD Fsync failed: %v", err)
+		}
+		st, err := pfs.GetAttr(ctx, attr.Ino)
+		if err != nil || st.Nlink != 0 {
+			t.Fatalf("orphan GetAttr = %+v err=%v, want Nlink=0", st, err)
+		}
+		if err := f.Release(ctx); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+		if pfs.Orphans().Len() != 0 {
+			t.Fatalf("orphan leaked after release: len=%d", pfs.Orphans().Len())
+		}
+		pfs.inoLocksMu.Lock()
+		leaked := len(pfs.inoLocks)
+		pfs.inoLocksMu.Unlock()
+		if leaked != 0 {
+			t.Fatalf("inoLocks leaked: %d", leaked)
+		}
+	})
+
+	// 2. Concurrent Unlink of the exact same dentry: one succeeds, one gets ErrNotFound, open FD survives.
+	t.Run("same_dentry_concurrent_unlink", func(t *testing.T) {
+		hfs := newHookFS()
+		pfs := New(hfs, Config{SpillDir: t.TempDir()})
+		t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+		attr, f, err := pfs.Create(ctx, inofs.RootIno, "dup.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("same-dentry")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+
+		var arrived atomic.Int32
+		bothLookedUp := make(chan struct{})
+		var closeOnce sync.Once
+		hfs.mu.Lock()
+		hfs.onLookup = func(ctx context.Context, parent uint64, name string) (bool, inofs.Attr, error) {
+			if parent == inofs.RootIno && name == "dup.txt" {
+				a, lerr := hfs.mem.Lookup(ctx, parent, name)
+				if lerr == nil && arrived.Add(1) <= 2 {
+					if arrived.Load() == 2 {
+						closeOnce.Do(func() { close(bothLookedUp) })
+					}
+					select {
+					case <-bothLookedUp:
+					case <-time.After(5 * time.Second):
+						return true, inofs.Attr{}, errors.New("barrier timeout")
+					}
+				}
+				return true, a, lerr
+			}
+			return false, inofs.Attr{}, nil
+		}
+		hfs.mu.Unlock()
+
+		err1Ch := make(chan error, 1)
+		err2Ch := make(chan error, 1)
+		go func() { err1Ch <- pfs.Unlink(ctx, inofs.RootIno, "dup.txt") }()
+		go func() { err2Ch <- pfs.Unlink(ctx, inofs.RootIno, "dup.txt") }()
+		e1, e2 := <-err1Ch, <-err2Ch
+		okCount := 0
+		notFoundCount := 0
+		for _, e := range []error{e1, e2} {
+			if e == nil {
+				okCount++
+			} else if errors.Is(e, inofs.ErrNotFound) {
+				notFoundCount++
+			} else {
+				t.Fatalf("unexpected concurrent Unlink err: %v", e)
+			}
+		}
+		if okCount != 1 || notFoundCount != 1 {
+			t.Fatalf("expected 1 nil + 1 ErrNotFound, got e1=%v e2=%v", e1, e2)
+		}
+		if !pfs.Orphans().Contains(attr.Ino) {
+			t.Fatalf("expected inode %d preserved in OrphanTable", attr.Ino)
+		}
+		buf := make([]byte, 32)
+		n, err := f.ReadAt(ctx, 0, buf)
+		if err != nil || string(buf[:n]) != "same-dentry" {
+			t.Fatalf("ReadAt = %q err=%v", buf[:n], err)
+		}
+		_ = f.Release(ctx)
+		if pfs.Orphans().Len() != 0 {
+			t.Fatalf("orphan leaked after release")
+		}
+	})
+}
+
+func TestPosixConcurrentUnlinkAndOverwritingRenameHardlinksPreservesOpenFD(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("unlink_races_overwriting_rename_with_barrier", func(t *testing.T) {
+		hfs := newHookFS()
+		pfs := New(hfs, Config{SpillDir: t.TempDir()})
+		t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+		subDir, err := pfs.Mkdir(ctx, inofs.RootIno, "hard-dir", 0o755)
+		if err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		attr, f, err := pfs.Create(ctx, inofs.RootIno, "r-hard1", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("create target: %v", err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("original-hardlink-data")); err != nil {
+			t.Fatalf("write target: %v", err)
+		}
+		if _, err := pfs.Link(ctx, attr.Ino, subDir.Ino, "r-hard2"); err != nil {
+			t.Fatalf("link r-hard2: %v", err)
+		}
+
+		_, srcF, err := pfs.Create(ctx, inofs.RootIno, "replacement", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("create replacement: %v", err)
+		}
+		if _, err := srcF.WriteAt(ctx, 0, []byte("replacement-data")); err != nil {
+			t.Fatalf("write replacement: %v", err)
+		}
+		_ = srcF.Release(ctx)
+
+		// Force BOTH Unlink(root, "r-hard1") and Rename(root, "replacement", subDir, "r-hard2")
+		// to observe Nlink == 2 before either acquires lockIno(attr.Ino).
+		var arrived atomic.Int32
+		bothLookedUp := make(chan struct{})
+		var closeOnce sync.Once
+		hfs.mu.Lock()
+		hfs.onLookup = func(ctx context.Context, parent uint64, name string) (bool, inofs.Attr, error) {
+			if (parent == inofs.RootIno && name == "r-hard1") || (parent == subDir.Ino && name == "r-hard2") {
+				a, lerr := hfs.mem.Lookup(ctx, parent, name)
+				if lerr == nil && a.Nlink == 2 && arrived.Add(1) <= 2 {
+					if arrived.Load() == 2 {
+						closeOnce.Do(func() { close(bothLookedUp) })
+					}
+					select {
+					case <-bothLookedUp:
+					case <-time.After(5 * time.Second):
+						return true, inofs.Attr{}, errors.New("barrier timeout")
+					}
+				}
+				return true, a, lerr
+			}
+			return false, inofs.Attr{}, nil
+		}
+		hfs.mu.Unlock()
+
+		unlinkErrCh := make(chan error, 1)
+		renameErrCh := make(chan error, 1)
+		go func() {
+			unlinkErrCh <- pfs.Unlink(ctx, inofs.RootIno, "r-hard1")
+		}()
+		go func() {
+			renameErrCh <- pfs.Rename(ctx, inofs.RootIno, "replacement", subDir.Ino, "r-hard2", 0)
+		}()
+
+		if err := <-unlinkErrCh; err != nil {
+			t.Fatalf("Unlink r-hard1 failed: %v", err)
+		}
+		if err := <-renameErrCh; err != nil {
+			t.Fatalf("Rename onto r-hard2 failed: %v", err)
+		}
+
+		// Open FD on original inode must survive in OrphanTable with original content.
+		if !pfs.Orphans().Contains(attr.Ino) {
+			t.Fatalf("expected original inode %d detached into OrphanTable", attr.Ino)
+		}
+		got := make([]byte, 64)
+		n, err := f.ReadAt(ctx, 0, got)
+		if err != nil || string(got[:n]) != "original-hardlink-data" {
+			t.Fatalf("open FD ReadAt = %q err=%v, want %q", got[:n], err, "original-hardlink-data")
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("orphan-updated")); err != nil {
+			t.Fatalf("open FD WriteAt failed: %v", err)
+		}
+
+		// /hard-dir/r-hard2 must now point to replacement-data.
+		newAttr, err := pfs.Lookup(ctx, subDir.Ino, "r-hard2")
+		if err != nil {
+			t.Fatalf("lookup replaced r-hard2: %v", err)
+		}
+		if newAttr.Ino == attr.Ino {
+			t.Fatalf("r-hard2 still points to old inode %d", attr.Ino)
+		}
+		newBuf := make([]byte, 64)
+		nn, err := pfs.ReadAt(ctx, newAttr.Ino, 0, newBuf)
+		if err != nil || string(newBuf[:nn]) != "replacement-data" {
+			t.Fatalf("replaced r-hard2 content = %q err=%v, want %q", newBuf[:nn], err, "replacement-data")
+		}
+
+		if err := f.Release(ctx); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+		if pfs.Orphans().Len() != 0 {
+			t.Fatalf("orphan leaked after release: len=%d", pfs.Orphans().Len())
+		}
+		pfs.inoLocksMu.Lock()
+		leaked := len(pfs.inoLocks)
+		pfs.inoLocksMu.Unlock()
+		if leaked != 0 {
+			t.Fatalf("inoLocks leaked: %d", leaked)
+		}
+	})
+
+	t.Run("two_overwriting_renames_on_both_hardlinks", func(t *testing.T) {
+		hfs := newHookFS()
+		pfs := New(hfs, Config{SpillDir: t.TempDir()})
+		t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+		attr, f, err := pfs.Create(ctx, inofs.RootIno, "link-a", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("create link-a: %v", err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("keep-alive")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if _, err := pfs.Link(ctx, attr.Ino, inofs.RootIno, "link-b"); err != nil {
+			t.Fatalf("link link-b: %v", err)
+		}
+		for _, src := range []string{"src-a", "src-b"} {
+			_, sf, cerr := pfs.Create(ctx, inofs.RootIno, src, 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+			if cerr != nil {
+				t.Fatalf("create %s: %v", src, cerr)
+			}
+			_ = sf.Release(ctx)
+		}
+
+		var arrived atomic.Int32
+		bothLookedUp := make(chan struct{})
+		var closeOnce sync.Once
+		hfs.mu.Lock()
+		hfs.onLookup = func(ctx context.Context, parent uint64, name string) (bool, inofs.Attr, error) {
+			if parent == inofs.RootIno && (name == "link-a" || name == "link-b") {
+				a, lerr := hfs.mem.Lookup(ctx, parent, name)
+				if lerr == nil && a.Nlink == 2 && arrived.Add(1) <= 2 {
+					if arrived.Load() == 2 {
+						closeOnce.Do(func() { close(bothLookedUp) })
+					}
+					select {
+					case <-bothLookedUp:
+					case <-time.After(5 * time.Second):
+						return true, inofs.Attr{}, errors.New("barrier timeout")
+					}
+				}
+				return true, a, lerr
+			}
+			return false, inofs.Attr{}, nil
+		}
+		hfs.mu.Unlock()
+
+		e1Ch := make(chan error, 1)
+		e2Ch := make(chan error, 1)
+		go func() { e1Ch <- pfs.Rename(ctx, inofs.RootIno, "src-a", inofs.RootIno, "link-a", 0) }()
+		go func() { e2Ch <- pfs.Rename(ctx, inofs.RootIno, "src-b", inofs.RootIno, "link-b", 0) }()
+		if err := <-e1Ch; err != nil {
+			t.Fatalf("rename src-a -> link-a: %v", err)
+		}
+		if err := <-e2Ch; err != nil {
+			t.Fatalf("rename src-b -> link-b: %v", err)
+		}
+
+		if !pfs.Orphans().Contains(attr.Ino) {
+			t.Fatalf("expected inode %d preserved in OrphanTable", attr.Ino)
+		}
+		got := make([]byte, 32)
+		n, err := f.ReadAt(ctx, 0, got)
+		if err != nil || string(got[:n]) != "keep-alive" {
+			t.Fatalf("open FD ReadAt = %q err=%v, want %q", got[:n], err, "keep-alive")
+		}
+		_ = f.Release(ctx)
+		if pfs.Orphans().Len() != 0 {
+			t.Fatalf("orphan leaked after release")
+		}
+	})
 }
