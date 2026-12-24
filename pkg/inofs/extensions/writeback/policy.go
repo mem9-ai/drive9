@@ -55,7 +55,7 @@ const (
 	defaultStreamingMaxBatchCap   = 64 * 1024 * 1024
 )
 
-// Config configures WritebackFS durability, concurrency, batching, spill-to-disk,
+// Config configures FS durability, concurrency, batching, spill-to-disk,
 // debounce, and memory bounds.
 type Config struct {
 	Policy                Policy
@@ -89,7 +89,6 @@ type Config struct {
 	StreamingChunkBytes     int64
 	StreamingMaxBatchBytes  int64
 	Budget                  *membudget.Budget
-	Perf                    any
 	Logger                  *zap.Logger
 }
 

@@ -103,51 +103,51 @@ func (s *spyFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrReques
 	return s.mem.SetAttr(ctx, ino, req)
 }
 
-func resolveBackendIno(wb *WritebackFS, ino uint64) uint64 {
+func resolveBackendIno(wb *FS, ino uint64) uint64 {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
 	return wb.resolveInoLocked(ino)
 }
 
 func TestDirtyIntervalsCoalesceAndRestore(t *testing.T) {
-	var d DirtyIntervals
-	if delta := d.Insert(0, []byte("aaaa")); delta != 4 {
+	var d dirtyIntervals
+	if delta := d.insert(0, []byte("aaaa")); delta != 4 {
 		t.Fatalf("delta = %d, want 4", delta)
 	}
-	if delta := d.Insert(4, []byte("bbbb")); delta != 4 {
+	if delta := d.insert(4, []byte("bbbb")); delta != 4 {
 		t.Fatalf("delta = %d, want 4", delta)
 	}
-	if delta := d.Insert(2, []byte("XX")); delta != 0 {
+	if delta := d.insert(2, []byte("XX")); delta != 0 {
 		t.Fatalf("in-place delta = %d, want 0", delta)
 	}
-	if !d.CoversRange(0, 8) {
+	if !d.coversRange(0, 8) {
 		t.Fatalf("expected [0..8) covered")
 	}
 	buf := make([]byte, 8)
-	d.OverlayInto(0, buf)
+	d.overlayInto(0, buf)
 	if string(buf) != "aaXXbbbb" {
 		t.Fatalf("overlay = %q, want aaXXbbbb", buf)
 	}
 
 	// Truncate and punch hole.
-	if freed := d.Truncate(6); freed != 2 {
+	if freed := d.truncate(6); freed != 2 {
 		t.Fatalf("truncate freed = %d, want 2", freed)
 	}
-	if freed := d.PunchRange(1, 3); freed != 2 {
+	if freed := d.punchRange(1, 3); freed != 2 {
 		t.Fatalf("punch freed = %d, want 2", freed)
 	}
-	if d.DirtyBytes() != 4 {
-		t.Fatalf("dirtyBytes = %d, want 4", d.DirtyBytes())
+	if d.dirtyBytes() != 4 {
+		t.Fatalf("dirtyBytes = %d, want 4", d.dirtyBytes())
 	}
 
-	// RestoreUnder keeps newer foreground writes over rolled-back older writes.
-	var older DirtyIntervals
-	older.Insert(0, []byte("012345"))
-	var newer DirtyIntervals
-	newer.Insert(2, []byte("ZZ"))
-	newer.RestoreUnder(&older)
+	// restoreUnder keeps newer foreground writes over rolled-back older writes.
+	var older dirtyIntervals
+	older.insert(0, []byte("012345"))
+	var newer dirtyIntervals
+	newer.insert(2, []byte("ZZ"))
+	newer.restoreUnder(&older)
 	out := make([]byte, 6)
-	newer.OverlayInto(0, out)
+	newer.overlayInto(0, out)
 	if string(out) != "01ZZ45" {
 		t.Fatalf("restore-under = %q, want 01ZZ45", out)
 	}

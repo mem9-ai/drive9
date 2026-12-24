@@ -12,9 +12,9 @@ import (
 
 /* Pure Ino <-> NodeID Bijective Table */
 
-// maxRemoteIno keeps remote-assigned inode numbers strictly below
-// posix.SpecialInoBase (1 << 60) and writeback.TempInoBit (1 << 62).
-const maxRemoteIno uint64 = (1 << 60) - 1
+// maxRemoteIno keeps remote-assigned inode numbers strictly below the virtual
+// inode partitions (git, localize, posix special, writeback temp).
+const maxRemoteIno uint64 = inofs.RemoteInoMax
 
 type nodeEntry struct {
 	ino              uint64

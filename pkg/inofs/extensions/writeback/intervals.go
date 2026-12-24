@@ -71,21 +71,20 @@ type spilledMemReplacement struct {
 	fileOff int64
 }
 
-// DirtyIntervals stores non-overlapping, ascending dirty byte ranges for one inode.
+// dirtyIntervals stores non-overlapping, ascending dirty byte ranges for one inode.
 // Spans may live in RAM (charged to membudget) or on disk in a refcounted spillFile.
-type DirtyIntervals struct {
-	spans        []span
-	dirtyBytes   int64
-	memBytes     int64
-	spilledBytes int64
+type dirtyIntervals struct {
+	spans      []span
+	totalBytes int64
+	mem        int64
+	spilled    int64
 }
 
-func (d *DirtyIntervals) DirtyBytes() int64   { return d.dirtyBytes }
-func (d *DirtyIntervals) MemBytes() int64     { return d.memBytes }
-func (d *DirtyIntervals) SpilledBytes() int64 { return d.spilledBytes }
-func (d *DirtyIntervals) HasSpilled() bool    { return d.spilledBytes > 0 }
-func (d *DirtyIntervals) IsEmpty() bool       { return len(d.spans) == 0 }
-func (d *DirtyIntervals) Len() int            { return len(d.spans) }
+func (d *dirtyIntervals) dirtyBytes() int64   { return d.totalBytes }
+func (d *dirtyIntervals) memBytes() int64     { return d.mem }
+func (d *dirtyIntervals) spilledBytes() int64 { return d.spilled }
+func (d *dirtyIntervals) hasSpilled() bool    { return d.spilled > 0 }
+func (d *dirtyIntervals) isEmpty() bool       { return len(d.spans) == 0 }
 
 // alignUpChunk rounds off up to the next multiple of chunkSize without overflow.
 func alignUpChunk(off, chunkSize int64) int64 {
@@ -96,10 +95,10 @@ func alignUpChunk(off, chunkSize int64) int64 {
 	return off + (chunkSize - rem)
 }
 
-// HasFullAlignedChunk reports whether d contains at least one contiguous run of
+// hasFullAlignedChunk reports whether d contains at least one contiguous run of
 // spans completely covering an aligned [k*chunkSize, (k+1)*chunkSize) window.
-func (d *DirtyIntervals) HasFullAlignedChunk(chunkSize int64) bool {
-	if chunkSize <= 0 || d.dirtyBytes < chunkSize || len(d.spans) == 0 {
+func (d *dirtyIntervals) hasFullAlignedChunk(chunkSize int64) bool {
+	if chunkSize <= 0 || d.totalBytes < chunkSize || len(d.spans) == 0 {
 		return false
 	}
 	runStart := d.spans[0].start
@@ -128,11 +127,11 @@ func (d *DirtyIntervals) HasFullAlignedChunk(chunkSize int64) bool {
 	return false
 }
 
-// MoveAlignedChunksTo extracts completed chunkSize-aligned byte windows up to
+// moveAlignedChunksTo extracts completed chunkSize-aligned byte windows up to
 // maxBytes from d into dst while leaving unaligned leading and trailing tails
 // in d. Spill file refcounts and RAM/spilled accounting are preserved exactly.
-func (d *DirtyIntervals) MoveAlignedChunksTo(dst *DirtyIntervals, chunkSize, maxBytes int64) int64 {
-	if dst == nil || chunkSize <= 0 || maxBytes < chunkSize || d.dirtyBytes < chunkSize || len(d.spans) == 0 {
+func (d *dirtyIntervals) moveAlignedChunksTo(dst *dirtyIntervals, chunkSize, maxBytes int64) int64 {
+	if dst == nil || chunkSize <= 0 || maxBytes < chunkSize || d.totalBytes < chunkSize || len(d.spans) == 0 {
 		return 0
 	}
 	maxAligned := (maxBytes / chunkSize) * chunkSize
@@ -296,22 +295,22 @@ func (d *DirtyIntervals) MoveAlignedChunksTo(dst *DirtyIntervals, chunkSize, max
 	}
 
 	d.spans = kept
-	d.memBytes = keptMem
-	d.spilledBytes = keptSpill
-	d.dirtyBytes = keptMem + keptSpill
+	d.mem = keptMem
+	d.spilled = keptSpill
+	d.totalBytes = keptMem + keptSpill
 
-	if dst.IsEmpty() {
+	if dst.isEmpty() {
 		dst.spans = extracted
-		dst.memBytes = extMem
-		dst.spilledBytes = extSpill
-		dst.dirtyBytes = extMem + extSpill
+		dst.mem = extMem
+		dst.spilled = extSpill
+		dst.totalBytes = extMem + extSpill
 	} else {
 		for _, s := range extracted {
 			if s.isSpilled() {
-				dst.InsertSpilled(s.start, s.length, s.spill, s.fileOff)
+				dst.insertSpilled(s.start, s.length, s.spill, s.fileOff)
 				s.spill.release()
 			} else {
-				dst.Insert(s.start, s.data)
+				dst.insert(s.start, s.data)
 			}
 		}
 	}
@@ -325,7 +324,7 @@ type byteRange struct {
 
 // mergedDirtyRanges returns the sorted, merged union of byte ranges covered by
 // a and b without copying payload bytes or retaining spill references.
-func mergedDirtyRanges(a, b *DirtyIntervals) []byteRange {
+func mergedDirtyRanges(a, b *dirtyIntervals) []byteRange {
 	var total int
 	if a != nil {
 		total += len(a.spans)
@@ -377,45 +376,45 @@ func mergedDirtyRanges(a, b *DirtyIntervals) []byteRange {
 	return out
 }
 
-func (d *DirtyIntervals) MaxEnd() (int64, bool) {
+func (d *dirtyIntervals) maxEnd() (int64, bool) {
 	if len(d.spans) == 0 {
 		return 0, false
 	}
 	return d.spans[len(d.spans)-1].end(), true
 }
 
-func (d *DirtyIntervals) Clear() int64 {
-	freed := d.dirtyBytes
+func (d *dirtyIntervals) clear() int64 {
+	freed := d.totalBytes
 	for i := range d.spans {
 		if d.spans[i].spill != nil {
 			d.spans[i].spill.release()
 		}
 	}
 	d.spans = nil
-	d.dirtyBytes = 0
-	d.memBytes = 0
-	d.spilledBytes = 0
+	d.totalBytes = 0
+	d.mem = 0
+	d.spilled = 0
 	return freed
 }
 
-// Insert writes data at off in RAM, coalescing overlapping or touching mutable
+// insert writes data at off in RAM, coalescing overlapping or touching mutable
 // RAM intervals up to maxMergeSpanBytes. Returns the signed delta in dirtyBytes.
-func (d *DirtyIntervals) Insert(off int64, data []byte) int64 {
+func (d *dirtyIntervals) insert(off int64, data []byte) int64 {
 	if len(data) == 0 {
 		return 0
 	}
 	newStart := off
 	newLen := int64(len(data))
 	newEnd := off + newLen
-	oldDirty := d.dirtyBytes
+	oldDirty := d.totalBytes
 
 	// Fast path: empty intervals or sequential append onto the last span.
 	if n := len(d.spans); n == 0 {
 		cp := make([]byte, len(data))
 		copy(cp, data)
 		d.spans = append(d.spans, span{start: newStart, length: newLen, data: cp})
-		d.memBytes = newLen
-		d.dirtyBytes = newLen
+		d.mem = newLen
+		d.totalBytes = newLen
 		return newLen
 	} else {
 		last := &d.spans[n-1]
@@ -424,18 +423,18 @@ func (d *DirtyIntervals) Insert(off int64, data []byte) int64 {
 			newStart == lastEnd && len(last.data)+len(data) <= maxMergeSpanBytes {
 			last.data = appendSpanData(last.data, data)
 			last.length = int64(len(last.data))
-			d.memBytes += newLen
-			d.dirtyBytes += newLen
-			return d.dirtyBytes - oldDirty
+			d.mem += newLen
+			d.totalBytes += newLen
+			return d.totalBytes - oldDirty
 		}
 		if newStart > lastEnd || (newStart == lastEnd &&
 			(last.isSpilled() || last.immutable || last.spilling || len(last.data)+len(data) > maxMergeSpanBytes)) {
 			cp := make([]byte, len(data))
 			copy(cp, data)
 			d.spans = append(d.spans, span{start: newStart, length: newLen, data: cp})
-			d.memBytes += newLen
-			d.dirtyBytes += newLen
-			return d.dirtyBytes - oldDirty
+			d.mem += newLen
+			d.totalBytes += newLen
+			return d.totalBytes - oldDirty
 		}
 	}
 
@@ -542,7 +541,7 @@ func (d *DirtyIntervals) Insert(off int64, data []byte) int64 {
 	}
 
 	d.replaceSpans(first, endIdx, replacement)
-	return d.dirtyBytes - oldDirty
+	return d.totalBytes - oldDirty
 }
 
 // appendSpanData appends src onto dst using power-of-two capacity growth
@@ -562,32 +561,32 @@ func appendSpanData(dst, src []byte) []byte {
 	return append(grown, src...)
 }
 
-// InsertSpilled records a spilled byte range backed by sf at fileOff. It retains
+// insertSpilled records a spilled byte range backed by sf at fileOff. It retains
 // sf as needed, coalesces contiguous extents on the same spillFile, and trims
 // any overlapped RAM or spilled spans. Returns the signed delta in dirtyBytes.
-func (d *DirtyIntervals) InsertSpilled(off, length int64, sf *spillFile, fileOff int64) int64 {
+func (d *dirtyIntervals) insertSpilled(off, length int64, sf *spillFile, fileOff int64) int64 {
 	if length <= 0 || sf == nil {
 		return 0
 	}
 	newStart := off
 	newEnd := off + length
-	oldDirty := d.dirtyBytes
+	oldDirty := d.totalBytes
 
 	// Fast path: coalesce sequential append onto the last spilled span on the same spillFile.
 	if n := len(d.spans); n > 0 {
 		last := &d.spans[n-1]
 		if last.spill == sf && last.end() == newStart && last.fileOff+last.length == fileOff {
 			last.length += length
-			d.spilledBytes += length
-			d.dirtyBytes += length
-			return d.dirtyBytes - oldDirty
+			d.spilled += length
+			d.totalBytes += length
+			return d.totalBytes - oldDirty
 		}
 		if newStart >= last.end() {
 			sf.retain()
 			d.spans = append(d.spans, span{start: newStart, length: length, spill: sf, fileOff: fileOff})
-			d.spilledBytes += length
-			d.dirtyBytes += length
-			return d.dirtyBytes - oldDirty
+			d.spilled += length
+			d.totalBytes += length
+			return d.totalBytes - oldDirty
 		}
 	}
 
@@ -648,10 +647,10 @@ func (d *DirtyIntervals) InsertSpilled(off, length int64, sf *spillFile, fileOff
 
 	d.replaceSpans(first, endIdx, replacement)
 	d.coalesceSpilledAround(first, len(replacement))
-	return d.dirtyBytes - oldDirty
+	return d.totalBytes - oldDirty
 }
 
-func (d *DirtyIntervals) replaceSpans(first, endIdx int, replacement []span) {
+func (d *dirtyIntervals) replaceSpans(first, endIdx int, replacement []span) {
 	var removedMem, removedSpill int64
 	for i := first; i < endIdx; i++ {
 		s := d.spans[i]
@@ -677,12 +676,12 @@ func (d *DirtyIntervals) replaceSpans(first, endIdx int, replacement []span) {
 	next = append(next, replacement...)
 	next = append(next, d.spans[endIdx:]...)
 	d.spans = next
-	d.memBytes = d.memBytes - removedMem + addedMem
-	d.spilledBytes = d.spilledBytes - removedSpill + addedSpill
-	d.dirtyBytes = d.memBytes + d.spilledBytes
+	d.mem = d.mem - removedMem + addedMem
+	d.spilled = d.spilled - removedSpill + addedSpill
+	d.totalBytes = d.mem + d.spilled
 }
 
-func (d *DirtyIntervals) coalesceSpilledAround(pos, inserted int) {
+func (d *dirtyIntervals) coalesceSpilledAround(pos, inserted int) {
 	if len(d.spans) < 2 {
 		return
 	}
@@ -710,7 +709,7 @@ func (d *DirtyIntervals) coalesceSpilledAround(pos, inserted int) {
 
 // findInPlaceSpill checks whether [off, off+length) is completely contained
 // inside an existing span backed by sf, returning the file offset inside sf.
-func (d *DirtyIntervals) findInPlaceSpill(off, length int64, sf *spillFile) (int64, bool) {
+func (d *dirtyIntervals) findInPlaceSpill(off, length int64, sf *spillFile) (int64, bool) {
 	if length <= 0 || sf == nil || len(d.spans) == 0 {
 		return 0, false
 	}
@@ -727,20 +726,20 @@ func (d *DirtyIntervals) findInPlaceSpill(off, length int64, sf *spillFile) (int
 	return 0, false
 }
 
-// Truncate discards all dirty bytes at or beyond newSize and returns freed dirtyBytes.
-func (d *DirtyIntervals) Truncate(newSize int64) int64 {
+// truncate discards all dirty bytes at or beyond newSize and returns freed dirtyBytes.
+func (d *dirtyIntervals) truncate(newSize int64) int64 {
 	if len(d.spans) == 0 {
 		return 0
 	}
-	oldDirty := d.dirtyBytes
+	oldDirty := d.totalBytes
 	keep := len(d.spans)
 	for keep > 0 && d.spans[keep-1].start >= newSize {
 		s := d.spans[keep-1]
 		if s.isSpilled() {
-			d.spilledBytes -= s.length
+			d.spilled -= s.length
 			s.spill.release()
 		} else {
-			d.memBytes -= s.length
+			d.mem -= s.length
 		}
 		keep--
 	}
@@ -751,27 +750,27 @@ func (d *DirtyIntervals) Truncate(newSize int64) int64 {
 			trimmed := last.end() - newSize
 			if last.isSpilled() {
 				last.length = newSize - last.start
-				d.spilledBytes -= trimmed
+				d.spilled -= trimmed
 			} else {
 				keepLen := newSize - last.start
 				last.data = append([]byte(nil), last.data[:keepLen]...)
 				last.length = keepLen
 				last.immutable = false
 				last.spilling = false
-				d.memBytes -= trimmed
+				d.mem -= trimmed
 			}
 		}
 	}
-	d.dirtyBytes = d.memBytes + d.spilledBytes
-	return oldDirty - d.dirtyBytes
+	d.totalBytes = d.mem + d.spilled
+	return oldDirty - d.totalBytes
 }
 
-// PunchRange removes dirty bytes in [start, end) and returns freed dirtyBytes.
-func (d *DirtyIntervals) PunchRange(start, end int64) int64 {
+// punchRange removes dirty bytes in [start, end) and returns freed dirtyBytes.
+func (d *dirtyIntervals) punchRange(start, end int64) int64 {
 	if start >= end || len(d.spans) == 0 {
 		return 0
 	}
-	oldDirty := d.dirtyBytes
+	oldDirty := d.totalBytes
 	next := make([]span, 0, len(d.spans))
 	var newMem, newSpill int64
 	for _, s := range d.spans {
@@ -815,14 +814,14 @@ func (d *DirtyIntervals) PunchRange(start, end int64) int64 {
 		}
 	}
 	d.spans = next
-	d.memBytes = newMem
-	d.spilledBytes = newSpill
-	d.dirtyBytes = newMem + newSpill
-	return oldDirty - d.dirtyBytes
+	d.mem = newMem
+	d.spilled = newSpill
+	d.totalBytes = newMem + newSpill
+	return oldDirty - d.totalBytes
 }
 
-// CoversRange reports whether [start, end) is 100% covered by contiguous dirty spans.
-func (d *DirtyIntervals) CoversRange(start, end int64) bool {
+// coversRange reports whether [start, end) is 100% covered by contiguous dirty spans.
+func (d *dirtyIntervals) coversRange(start, end int64) bool {
 	if start >= end {
 		return true
 	}
@@ -844,8 +843,8 @@ func (d *DirtyIntervals) CoversRange(start, end int64) bool {
 	return covered >= end
 }
 
-// CoversUnion reports whether [start, end) is covered by the union of d and other.
-func (d *DirtyIntervals) CoversUnion(other *DirtyIntervals, start, end int64) bool {
+// coversUnion reports whether [start, end) is covered by the union of d and other.
+func (d *dirtyIntervals) coversUnion(other *dirtyIntervals, start, end int64) bool {
 	cur := start
 	for cur < end {
 		nextA := d.endCovering(cur)
@@ -862,7 +861,7 @@ func (d *DirtyIntervals) CoversUnion(other *DirtyIntervals, start, end int64) bo
 	return true
 }
 
-func (d *DirtyIntervals) endCovering(pos int64) int64 {
+func (d *dirtyIntervals) endCovering(pos int64) int64 {
 	idx := sort.Search(len(d.spans), func(i int) bool {
 		return d.spans[i].end() > pos
 	})
@@ -872,9 +871,9 @@ func (d *DirtyIntervals) endCovering(pos int64) int64 {
 	return d.spans[idx].end()
 }
 
-// HasSpilledInRange reports whether any spilled span overlaps [start, end).
-func (d *DirtyIntervals) HasSpilledInRange(start, end int64) bool {
-	if d.spilledBytes == 0 || start >= end {
+// hasSpilledInRange reports whether any spilled span overlaps [start, end).
+func (d *dirtyIntervals) hasSpilledInRange(start, end int64) bool {
+	if d.spilled == 0 || start >= end {
 		return false
 	}
 	idx := sort.Search(len(d.spans), func(i int) bool {
@@ -892,8 +891,8 @@ func (d *DirtyIntervals) HasSpilledInRange(start, end int64) bool {
 	return false
 }
 
-// OverlayInto copies any in-memory dirty bytes overlapping [off, off+len(dst)) into dst.
-func (d *DirtyIntervals) OverlayInto(off int64, dst []byte) {
+// overlayInto copies any in-memory dirty bytes overlapping [off, off+len(dst)) into dst.
+func (d *dirtyIntervals) overlayInto(off int64, dst []byte) {
 	if len(dst) == 0 || len(d.spans) == 0 {
 		return
 	}
@@ -917,7 +916,7 @@ func (d *DirtyIntervals) OverlayInto(off int64, dst []byte) {
 
 // collectOverlayOps appends read operations for spans overlapping [off, off+length).
 // RAM spans are marked immutable (zero-copy slice); spilled spans retain a ref.
-func (d *DirtyIntervals) collectOverlayOps(off, length int64, ops []overlayOp) []overlayOp {
+func (d *dirtyIntervals) collectOverlayOps(off, length int64, ops []overlayOp) []overlayOp {
 	if length <= 0 || len(d.spans) == 0 {
 		return ops
 	}
@@ -969,35 +968,35 @@ func applyOverlayOps(dst []byte, ops []overlayOp) error {
 	return nil
 }
 
-// MoveFrom moves all spans from src into d (O(1) swap when d is empty),
+// moveFrom moves all spans from src into d (O(1) swap when d is empty),
 // transferring all spillFile references directly without copying.
-func (d *DirtyIntervals) MoveFrom(src *DirtyIntervals) {
-	if src == nil || src.IsEmpty() {
+func (d *dirtyIntervals) moveFrom(src *dirtyIntervals) {
+	if src == nil || src.isEmpty() {
 		return
 	}
-	if d.IsEmpty() {
+	if d.isEmpty() {
 		*d = *src
-		*src = DirtyIntervals{}
+		*src = dirtyIntervals{}
 		return
 	}
 	// Overlay src on top of d.
 	for _, s := range src.spans {
 		if s.isSpilled() {
-			d.InsertSpilled(s.start, s.length, s.spill, s.fileOff)
+			d.insertSpilled(s.start, s.length, s.spill, s.fileOff)
 			s.spill.release()
 		} else {
-			d.Insert(s.start, s.data)
+			d.insert(s.start, s.data)
 		}
 	}
 	src.spans = nil
-	src.dirtyBytes = 0
-	src.memBytes = 0
-	src.spilledBytes = 0
+	src.totalBytes = 0
+	src.mem = 0
+	src.spilled = 0
 }
 
 // snapshotSpanRefs returns read-only span references without copying payload bytes.
 // RAM spans are marked immutable and spilled spans retain 1 reference each.
-func (d *DirtyIntervals) snapshotSpanRefs() []spanRef {
+func (d *dirtyIntervals) snapshotSpanRefs() []spanRef {
 	if len(d.spans) == 0 {
 		return nil
 	}
@@ -1027,18 +1026,18 @@ func (d *DirtyIntervals) snapshotSpanRefs() []spanRef {
 // mergedSpanRefs snapshots the union of older (underneath) and newer (on top)
 // without copying payload bytes. Spilled entries in the returned slice each hold
 // 1 reference that the caller must release via releaseSpanRefs.
-func mergedSpanRefs(older, newer *DirtyIntervals) []spanRef {
-	if older == nil || older.IsEmpty() {
+func mergedSpanRefs(older, newer *dirtyIntervals) []spanRef {
+	if older == nil || older.isEmpty() {
 		if newer == nil {
 			return nil
 		}
 		return newer.snapshotSpanRefs()
 	}
-	if newer == nil || newer.IsEmpty() {
+	if newer == nil || newer.isEmpty() {
 		return older.snapshotSpanRefs()
 	}
 
-	var tmp DirtyIntervals
+	var tmp dirtyIntervals
 	for i := range older.spans {
 		s := &older.spans[i]
 		if s.isSpilled() {
@@ -1049,7 +1048,7 @@ func mergedSpanRefs(older, newer *DirtyIntervals) []spanRef {
 				spill:   s.spill,
 				fileOff: s.fileOff,
 			})
-			tmp.spilledBytes += s.length
+			tmp.spilled += s.length
 		} else {
 			s.immutable = true
 			tmp.spans = append(tmp.spans, span{
@@ -1058,15 +1057,15 @@ func mergedSpanRefs(older, newer *DirtyIntervals) []spanRef {
 				data:      s.data[:len(s.data):len(s.data)],
 				immutable: true,
 			})
-			tmp.memBytes += s.length
+			tmp.mem += s.length
 		}
 	}
-	tmp.dirtyBytes = tmp.memBytes + tmp.spilledBytes
+	tmp.totalBytes = tmp.mem + tmp.spilled
 
 	for i := range newer.spans {
 		s := &newer.spans[i]
 		if s.isSpilled() {
-			tmp.InsertSpilled(s.start, s.length, s.spill, s.fileOff)
+			tmp.insertSpilled(s.start, s.length, s.spill, s.fileOff)
 		} else {
 			s.immutable = true
 			tmp.overlayImmutableMemSpan(s.start, s.data[:len(s.data):len(s.data)])
@@ -1086,7 +1085,7 @@ func mergedSpanRefs(older, newer *DirtyIntervals) []spanRef {
 	return refs
 }
 
-func (d *DirtyIntervals) overlayImmutableMemSpan(off int64, data []byte) {
+func (d *dirtyIntervals) overlayImmutableMemSpan(off int64, data []byte) {
 	if len(data) == 0 {
 		return
 	}
@@ -1153,8 +1152,8 @@ func (d *DirtyIntervals) overlayImmutableMemSpan(off int64, data []byte) {
 
 // markMemSpansForSpill marks all unspilled RAM spans as immutable+spilling and
 // returns their slice headers for out-of-lock disk spill without copying RAM.
-func (d *DirtyIntervals) markMemSpansForSpill() []memSpillCandidate {
-	if d.memBytes == 0 {
+func (d *dirtyIntervals) markMemSpansForSpill() []memSpillCandidate {
+	if d.mem == 0 {
 		return nil
 	}
 	var out []memSpillCandidate
@@ -1173,7 +1172,7 @@ func (d *DirtyIntervals) markMemSpansForSpill() []memSpillCandidate {
 	return out
 }
 
-func (d *DirtyIntervals) clearSpillingFlags(candidates []memSpillCandidate) {
+func (d *dirtyIntervals) clearSpillingFlags(candidates []memSpillCandidate) {
 	for _, c := range candidates {
 		idx := sort.Search(len(d.spans), func(i int) bool {
 			return d.spans[i].start >= c.start
@@ -1186,7 +1185,7 @@ func (d *DirtyIntervals) clearSpillingFlags(candidates []memSpillCandidate) {
 
 // commitSpilledMemSpans replaces still-identical RAM spans with their spilled
 // counterparts, returning the exact RAM bytes freed.
-func (d *DirtyIntervals) commitSpilledMemSpans(reps []spilledMemReplacement) int64 {
+func (d *dirtyIntervals) commitSpilledMemSpans(reps []spilledMemReplacement) int64 {
 	var freedRAM int64
 	for _, rep := range reps {
 		idx := sort.Search(len(d.spans), func(i int) bool {
@@ -1210,29 +1209,29 @@ func (d *DirtyIntervals) commitSpilledMemSpans(reps []spilledMemReplacement) int
 			spill:   rep.spill,
 			fileOff: rep.fileOff,
 		}
-		d.memBytes -= nBytes
-		d.spilledBytes += nBytes
+		d.mem -= nBytes
+		d.spilled += nBytes
 		freedRAM += nBytes
 	}
 	if freedRAM > 0 && len(d.spans) > 1 {
 		d.coalesceSpilledAround(0, len(d.spans))
 	}
-	d.dirtyBytes = d.memBytes + d.spilledBytes
+	d.totalBytes = d.mem + d.spilled
 	return freedRAM
 }
 
-// TakeSegments drains all in-memory dirty spans in ascending order, coalescing
+// takeSegments drains all in-memory dirty spans in ascending order, coalescing
 // touching spans up to maxSegBytes and splitting larger spans.
 // Only used for purely in-memory spans (e.g. inline BatchCreate).
-func (d *DirtyIntervals) TakeSegments(maxSegBytes int) []inofs.WriteSegment {
+func (d *dirtyIntervals) takeSegments(maxSegBytes int) []inofs.WriteSegment {
 	if maxSegBytes < 4096 {
 		maxSegBytes = 4096
 	}
 	oldSpans := d.spans
 	d.spans = nil
-	d.dirtyBytes = 0
-	d.memBytes = 0
-	d.spilledBytes = 0
+	d.totalBytes = 0
+	d.mem = 0
+	d.spilled = 0
 
 	var out []inofs.WriteSegment
 	for _, s := range oldSpans {
@@ -1444,25 +1443,25 @@ func streamSpanRefBatches(
 	return nil
 }
 
-// RestoreUnder merges older spans underneath d so newer writes in d always win.
+// restoreUnder merges older spans underneath d so newer writes in d always win.
 // Both older and d may contain mixed RAM and spilled spans without loading
 // spilled data back into RAM. Returns the signed delta in dirtyBytes of d.
-func (d *DirtyIntervals) RestoreUnder(older *DirtyIntervals) int64 {
-	if older == nil || older.IsEmpty() {
+func (d *dirtyIntervals) restoreUnder(older *dirtyIntervals) int64 {
+	if older == nil || older.isEmpty() {
 		return 0
 	}
-	oldDirty := d.dirtyBytes
+	oldDirty := d.totalBytes
 	merged := *older
-	*older = DirtyIntervals{}
+	*older = dirtyIntervals{}
 
 	for _, newer := range d.spans {
 		if newer.isSpilled() {
-			merged.InsertSpilled(newer.start, newer.length, newer.spill, newer.fileOff)
+			merged.insertSpilled(newer.start, newer.length, newer.spill, newer.fileOff)
 			newer.spill.release()
 		} else {
-			merged.Insert(newer.start, newer.data)
+			merged.insert(newer.start, newer.data)
 		}
 	}
 	*d = merged
-	return d.dirtyBytes - oldDirty
+	return d.totalBytes - oldDirty
 }

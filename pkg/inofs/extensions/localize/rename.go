@@ -31,7 +31,7 @@ func randomRenameTempName() string {
 	return fmt.Sprintf("%s%x-%d.tmp", remoteRenameTempPrefix, time.Now().UnixNano(), renameTempSeq.Add(1))
 }
 
-func (l *LocalizeFS) cleanupRemoteTemp(ctx context.Context, remoteParent uint64, tmpName string) {
+func (l *FS) cleanupRemoteTemp(ctx context.Context, remoteParent uint64, tmpName string) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), remoteRenameCleanupTimeout)
 	defer cancel()
 	_ = l.Inner.Unlink(cleanupCtx, remoteParent, tmpName)
@@ -39,7 +39,7 @@ func (l *LocalizeFS) cleanupRemoteTemp(ctx context.Context, remoteParent uint64,
 
 /* Four-Direction Rename (Local<->Local, Remote<->Remote, Local<->Remote) */
 
-func (l *LocalizeFS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+func (l *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
 	if err := inofs.ValidateName(oldName); err != nil {
 		return err
 	}
@@ -133,7 +133,7 @@ func (l *LocalizeFS) Rename(ctx context.Context, oldParent uint64, oldName strin
 	}
 }
 
-func (l *LocalizeFS) resolveParentDir(ino uint64) (isLocal bool, plane localPlane, viewPath string, ok bool, err error) {
+func (l *FS) resolveParentDir(ino uint64) (isLocal bool, plane localPlane, viewPath string, ok bool, err error) {
 	if IsLocalIno(ino) {
 		snap, found := l.localNodes.snapshot(ino)
 		if !found || snap.path == "" {
@@ -153,7 +153,7 @@ func (l *LocalizeFS) resolveParentDir(ino uint64) (isLocal bool, plane localPlan
 	return false, planeRemote, p, found, nil
 }
 
-func (l *LocalizeFS) classifyRenameSource(
+func (l *FS) classifyRenameSource(
 	ctx context.Context,
 	oldParent uint64,
 	oldName string,
@@ -204,7 +204,7 @@ func (l *LocalizeFS) classifyRenameSource(
 	return planeRemote, false, inofs.Attr{}, false, nil
 }
 
-func (l *LocalizeFS) classifyRenameDest(ctx context.Context, newParentLocal bool, newParentPlane localPlane, newPath string, srcIsDir bool) localPlane {
+func (l *FS) classifyRenameDest(ctx context.Context, newParentLocal bool, newParentPlane localPlane, newPath string, srcIsDir bool) localPlane {
 	if l.transientFor(newPath, srcIsDir) != nil {
 		return planeTransient
 	}
@@ -220,7 +220,7 @@ func (l *LocalizeFS) classifyRenameDest(ctx context.Context, newParentLocal bool
 	return planeRemote
 }
 
-func (l *LocalizeFS) renameRemoteOnly(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+func (l *FS) renameRemoteOnly(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
 	if l.Inner == nil {
 		return inofs.ErrNoSys
 	}
@@ -248,7 +248,7 @@ func (l *LocalizeFS) renameRemoteOnly(ctx context.Context, oldParent uint64, old
 
 /* Local -> Local Rename */
 
-func (l *LocalizeFS) renameLocalToLocal(ctx context.Context, srcPlane, dstPlane localPlane, oldPath, newPath string, flags uint32) error {
+func (l *FS) renameLocalToLocal(ctx context.Context, srcPlane, dstPlane localPlane, oldPath, newPath string, flags uint32) error {
 	if flags&inofs.RenameExchange != 0 {
 		return inofs.ErrInvalid
 	}
@@ -297,7 +297,7 @@ func (l *LocalizeFS) renameLocalToLocal(ctx context.Context, srcPlane, dstPlane 
 	return nil
 }
 
-func (l *LocalizeFS) copyLocalToLocalOverlay(srcOv, dstOv *overlay, oldPath, newPath string, srcInfo iofs.FileInfo) error {
+func (l *FS) copyLocalToLocalOverlay(srcOv, dstOv *overlay, oldPath, newPath string, srcInfo iofs.FileInfo) error {
 	if srcInfo.IsDir() {
 		return inofs.ErrIsDir
 	}
@@ -325,7 +325,7 @@ func (l *LocalizeFS) copyLocalToLocalOverlay(srcOv, dstOv *overlay, oldPath, new
 
 /* Remote -> Remote Rename With Backing Subtree Coherence */
 
-func (l *LocalizeFS) renameRemoteToRemote(
+func (l *FS) renameRemoteToRemote(
 	ctx context.Context,
 	oldParent uint64,
 	oldName string,
@@ -367,7 +367,7 @@ func (l *LocalizeFS) renameRemoteToRemote(
 	return nil
 }
 
-func (l *LocalizeFS) pruneRenameDestParents(
+func (l *FS) pruneRenameDestParents(
 	ctx context.Context,
 	oldParent uint64,
 	oldName string,
@@ -400,7 +400,7 @@ func (l *LocalizeFS) pruneRenameDestParents(
 	return nil
 }
 
-func (l *LocalizeFS) migrateOverlaySubtree(ov *overlay, plane localPlane, oldPath, newPath string) error {
+func (l *FS) migrateOverlaySubtree(ov *overlay, plane localPlane, oldPath, newPath string) error {
 	if ov == nil {
 		return nil
 	}
@@ -436,7 +436,7 @@ func (l *LocalizeFS) migrateOverlaySubtree(ov *overlay, plane localPlane, oldPat
 
 /* Local -> Remote Rename */
 
-func (l *LocalizeFS) renameLocalToRemote(
+func (l *FS) renameLocalToRemote(
 	ctx context.Context,
 	srcPlane localPlane,
 	oldPath string,
@@ -517,7 +517,7 @@ func (l *LocalizeFS) renameLocalToRemote(
 	return nil
 }
 
-func (l *LocalizeFS) copyLocalLeafToRemote(
+func (l *FS) copyLocalLeafToRemote(
 	ctx context.Context,
 	srcOv *overlay,
 	oldPath string,
@@ -610,7 +610,7 @@ func (l *LocalizeFS) copyLocalLeafToRemote(
 	return nil
 }
 
-func (l *LocalizeFS) copyLocalDirToRemote(
+func (l *FS) copyLocalDirToRemote(
 	ctx context.Context,
 	srcOv *overlay,
 	srcPlane localPlane,
@@ -693,7 +693,7 @@ func (l *LocalizeFS) copyLocalDirToRemote(
 
 /* Remote -> Local Rename (With Quota Enforcement and Rollback) */
 
-func (l *LocalizeFS) renameRemoteToLocal(
+func (l *FS) renameRemoteToLocal(
 	ctx context.Context,
 	oldParent uint64,
 	oldName string,
@@ -779,7 +779,7 @@ func (l *LocalizeFS) renameRemoteToLocal(
 	return nil
 }
 
-func (l *LocalizeFS) copyRemoteLeafToLocal(
+func (l *FS) copyRemoteLeafToLocal(
 	ctx context.Context,
 	srcAttr inofs.Attr,
 	dstOv *overlay,
@@ -844,7 +844,7 @@ func (l *LocalizeFS) copyRemoteLeafToLocal(
 // writeStreamToOverlay atomically writes a regular file into dstOv via a
 // sibling temp file while enforcing byte quota and free-space ratio before
 // replacing the destination.
-func (l *LocalizeFS) writeStreamToOverlay(
+func (l *FS) writeStreamToOverlay(
 	dstOv *overlay,
 	newPath string,
 	mode uint32,
@@ -998,7 +998,7 @@ func (q *quotaStreamWriter) Write(p []byte) (int, error) {
 	return q.w.Write(p)
 }
 
-func (l *LocalizeFS) copyRemoteDirToLocal(
+func (l *FS) copyRemoteDirToLocal(
 	ctx context.Context,
 	srcAttr inofs.Attr,
 	oldPath string,
@@ -1058,7 +1058,7 @@ func (l *LocalizeFS) copyRemoteDirToLocal(
 	return nil
 }
 
-func (l *LocalizeFS) mergeOverlayDescendants(oldPath, newPath string) error {
+func (l *FS) mergeOverlayDescendants(oldPath, newPath string) error {
 	if l.overlay == nil {
 		return nil
 	}
@@ -1082,7 +1082,7 @@ func (l *LocalizeFS) mergeOverlayDescendants(oldPath, newPath string) error {
 
 /* Subtree Cleanup Helpers */
 
-func (l *LocalizeFS) removeLocalFileQuotaAware(ov *overlay, plane localPlane, viewPath string) error {
+func (l *FS) removeLocalFileQuotaAware(ov *overlay, plane localPlane, viewPath string) error {
 	unlock := func() {}
 	if ov.Quota() != nil {
 		unlock = ov.ReplaceLock(viewPath)
@@ -1113,7 +1113,7 @@ func (l *LocalizeFS) removeLocalFileQuotaAware(ov *overlay, plane localPlane, vi
 	return nil
 }
 
-func (l *LocalizeFS) removeLocalSubtree(ov *overlay, plane localPlane, viewPath string) error {
+func (l *FS) removeLocalSubtree(ov *overlay, plane localPlane, viewPath string) error {
 	info, err := ov.Lstat(viewPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -1142,7 +1142,7 @@ func (l *LocalizeFS) removeLocalSubtree(ov *overlay, plane localPlane, viewPath 
 	return nil
 }
 
-func (l *LocalizeFS) removeRemoteSubtree(ctx context.Context, parent uint64, name string, dirIno uint64) error {
+func (l *FS) removeRemoteSubtree(ctx context.Context, parent uint64, name string, dirIno uint64) error {
 	entries, err := l.Inner.ReadDir(ctx, dirIno)
 	if err != nil {
 		if errors.Is(err, inofs.ErrNotFound) {

@@ -1844,8 +1844,8 @@ func TestRemoteSubtreeRootMount(t *testing.T) {
 
 	// Mount RemoteRoot = "/a/b": RootIno (1) must pin directly to b's node_id!
 	subFS := newTestRemoteFS(t, srv, Config{RemoteRoot: "/a/b", Exclusive: true})
-	dirBNodeID, _ := rootFS.NodeIDForIno(dirB.Ino)
-	subRootNodeID, ok := subFS.NodeIDForIno(inofs.RootIno)
+	dirBNodeID, _ := rootFS.ResolveNodeID(dirB.Ino)
+	subRootNodeID, ok := subFS.ResolveNodeID(inofs.RootIno)
 	if !ok || subRootNodeID != dirBNodeID {
 		t.Fatalf("expected RootIno to map to %q, got %q (ok=%v)", dirBNodeID, subRootNodeID, ok)
 	}
@@ -1854,8 +1854,8 @@ func TestRemoteSubtreeRootMount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("subtree Lookup: %v", err)
 	}
-	origID, _ := rootFS.NodeIDForIno(fAttr.Ino)
-	subID, _ := subFS.NodeIDForIno(child.Ino)
+	origID, _ := rootFS.ResolveNodeID(fAttr.Ino)
+	subID, _ := subFS.ResolveNodeID(child.Ino)
 	if origID != subID {
 		t.Fatalf("expected same node_id %q, got %q", origID, subID)
 	}
@@ -2149,10 +2149,10 @@ func TestRemoteSSEInodeInvalidation(t *testing.T) {
 	}
 	_ = fh2.Release(ctx)
 
-	dirAID, _ := rfs.NodeIDForIno(dirA.Ino)
-	dirBID, _ := rfs.NodeIDForIno(dirB.Ino)
-	f1ID, _ := rfs.NodeIDForIno(f1.Ino)
-	f2ID, _ := rfs.NodeIDForIno(f2.Ino)
+	dirAID, _ := rfs.ResolveNodeID(dirA.Ino)
+	dirBID, _ := rfs.ResolveNodeID(dirB.Ino)
+	f1ID, _ := rfs.ResolveNodeID(f1.Ino)
+	f2ID, _ := rfs.ResolveNodeID(f2.Ino)
 
 	evCh := make(chan inofs.CacheEvent, 32)
 	unsub := rfs.Subscribe(func(ev inofs.CacheEvent) {
@@ -2312,8 +2312,8 @@ func TestNodeTableBoundedLRUAndRootPinning(t *testing.T) {
 			NodeID: fmt.Sprintf("n_%d", i),
 			Kind:   client.V2MetaKindFile,
 		}, inofs.RootIno)
-		if a.Ino >= (1 << 60) {
-			t.Fatalf("inode %d collided with reserved special/temp range", a.Ino)
+		if a.Ino > inofs.RemoteInoMax {
+			t.Fatalf("inode %d exceeded RemoteInoMax (%d)", a.Ino, inofs.RemoteInoMax)
 		}
 		inos = append(inos, a.Ino)
 	}
@@ -2333,6 +2333,17 @@ func TestNodeTableBoundedLRUAndRootPinning(t *testing.T) {
 	nt.forgetIno(inos[5])
 	if _, ok := nt.nodeID(inos[5]); ok {
 		t.Fatalf("expected forgotten inode %d to be removed", inos[5])
+	}
+
+	// Verify allocator wraps at RemoteInoMax without colliding with GitInoBase.
+	nt.nextIno = inofs.RemoteInoMax
+	atMax := nt.intern(client.V2MetaAttr{NodeID: "n_max", Kind: client.V2MetaKindFile}, inofs.RootIno)
+	if atMax.Ino != inofs.RemoteInoMax {
+		t.Fatalf("expected inode %d at upper bound, got %d", inofs.RemoteInoMax, atMax.Ino)
+	}
+	wrapped := nt.intern(client.V2MetaAttr{NodeID: "n_wrap", Kind: client.V2MetaKindFile}, inofs.RootIno)
+	if wrapped.Ino < inofs.RemoteInoMin || wrapped.Ino > inofs.RemoteInoMax {
+		t.Fatalf("wrapped inode %d out of [%d, %d]", wrapped.Ino, inofs.RemoteInoMin, inofs.RemoteInoMax)
 	}
 }
 
@@ -3259,7 +3270,7 @@ func TestRemoteInodePinningPreventsEvictionAndReturnsStale(t *testing.T) {
 	_ = fh3.Release(ctx)
 
 	// churn-1.txt was unpinned and evicted by churn-2.txt; accessing it MUST return ErrStale (not ErrNotFound).
-	if _, ok := rfs.NodeIDForIno(a2.Ino); ok {
+	if _, ok := rfs.ResolveNodeID(a2.Ino); ok {
 		t.Fatalf("expected unpinned churn-1.txt (ino=%d) to be evicted under MaxNodes=1", a2.Ino)
 	}
 	checkStale := func(op string, err error) {
@@ -3316,7 +3327,7 @@ func TestRemoteInodePinningPreventsEvictionAndReturnsStale(t *testing.T) {
 
 	// Meanwhile, pinned-open.txt (a1) MUST survive eviction, ForgetIno, and repeated re-interning.
 	rfs.ForgetIno(a1.Ino)
-	if _, ok := rfs.NodeIDForIno(a1.Ino); !ok {
+	if _, ok := rfs.ResolveNodeID(a1.Ino); !ok {
 		t.Fatalf("ForgetIno must not drop actively pinned inode %d", a1.Ino)
 	}
 	if _, err := rfs.GetAttr(ctx, a1.Ino); err != nil {
@@ -3346,13 +3357,13 @@ func TestRemoteInodePinningPreventsEvictionAndReturnsStale(t *testing.T) {
 		t.Fatalf("Create churn-3.txt: %v", err)
 	}
 	_ = fh4.Release(ctx)
-	if _, ok := rfs.NodeIDForIno(a1.Ino); !ok {
+	if _, ok := rfs.ResolveNodeID(a1.Ino); !ok {
 		t.Fatalf("explicitly pinned inode %d was evicted prematurely", a1.Ino)
 	}
 
 	// Dropping final pin returns a1 to LRU, allowing subsequent churn to evict it.
 	pinner.UnpinIno(a1.Ino)
-	if _, ok := rfs.NodeIDForIno(a1.Ino); !ok {
+	if _, ok := rfs.ResolveNodeID(a1.Ino); !ok {
 		t.Fatalf("newly unpinned inode %d should enter MRU front before subsequent churn", a1.Ino)
 	}
 	a5, fh5, err := rfs.Create(ctx, inofs.RootIno, "churn-4.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
@@ -3360,7 +3371,7 @@ func TestRemoteInodePinningPreventsEvictionAndReturnsStale(t *testing.T) {
 		t.Fatalf("Create churn-4.txt: %v", err)
 	}
 	_ = fh5.Release(ctx)
-	if _, ok := rfs.NodeIDForIno(a1.Ino); ok {
+	if _, ok := rfs.ResolveNodeID(a1.Ino); ok {
 		t.Fatalf("unpinned inode %d should have been evicted after churn-4.txt (ino=%d)", a1.Ino, a5.Ino)
 	}
 	if _, err := rfs.GetAttr(ctx, a1.Ino); !errors.Is(err, inofs.ErrStale) {
@@ -3375,7 +3386,7 @@ func TestRemoteInodePinningPreventsEvictionAndReturnsStale(t *testing.T) {
 		t.Fatalf("Unlink churn-4.txt: %v", err)
 	}
 	// Remove node from mock server so GetAttr receives confirmed HTTP 404 NOT_FOUND.
-	a5NodeID, ok := rfs.NodeIDForIno(a5.Ino)
+	a5NodeID, ok := rfs.ResolveNodeID(a5.Ino)
 	if !ok {
 		t.Fatal("expected pinned a5 to remain locally mapped")
 	}
@@ -3562,7 +3573,7 @@ func TestRemoteStrictCASWriteSegmentsInline(t *testing.T) {
 			t.Fatalf("Create: %v", err)
 		}
 		_ = fh.Release(ctx)
-		nodeID, _ := rfs.NodeIDForIno(attr.Ino)
+		nodeID, _ := rfs.ResolveNodeID(attr.Ino)
 
 		// Concurrently promote file on server to extent at rev 2 without updating rfs cache.
 		srv.mu.Lock()
@@ -3643,7 +3654,7 @@ func TestRemoteStrictCASWriteSegmentsInline(t *testing.T) {
 			t.Fatalf("Create conflict file: %v", err)
 		}
 		_ = fh2.Release(ctx)
-		nodeID2, _ := rfs.NodeIDForIno(attr2.Ino)
+		nodeID2, _ := rfs.ResolveNodeID(attr2.Ino)
 
 		var calls2 atomic.Int32
 		srv.hookMu.Lock()
@@ -3795,7 +3806,7 @@ func TestRemoteStrictCASWriteSegmentsExtent(t *testing.T) {
 			t.Fatalf("Create: %v", err)
 		}
 		_ = fh.Release(ctx)
-		nodeID, _ := rfs.NodeIDForIno(attr.Ino)
+		nodeID, _ := rfs.ResolveNodeID(attr.Ino)
 
 		winnerPayload := bytes.Repeat([]byte("W"), 96)
 		var (
@@ -4245,7 +4256,7 @@ func TestRemoteNonStrictWriteSegmentsPreservesCASRetry(t *testing.T) {
 			t.Fatalf("Create: %v", err)
 		}
 		_ = fh.Release(ctx)
-		nodeID, _ := rfs.NodeIDForIno(attr.Ino)
+		nodeID, _ := rfs.ResolveNodeID(attr.Ino)
 
 		// Bump server revision behind rfs's back (rfs still caches rev 1).
 		srv.mu.Lock()
@@ -4284,7 +4295,7 @@ func TestRemoteNonStrictWriteSegmentsPreservesCASRetry(t *testing.T) {
 			t.Fatalf("Create: %v", err)
 		}
 		_ = fh.Release(ctx)
-		nodeID, _ := rfs.NodeIDForIno(attr.Ino)
+		nodeID, _ := rfs.ResolveNodeID(attr.Ino)
 
 		// Bump server revision behind rfs's back (rfs still caches rev 1).
 		srv.mu.Lock()
@@ -4507,7 +4518,7 @@ func TestRemoteIdempotentReplayRevisionAndCommitAttrIsolation(t *testing.T) {
 			t.Fatalf("Create: %v", err)
 		}
 		_ = fh.Release(ctx)
-		nodeID, _ := rfs.NodeIDForIno(attr.Ino)
+		nodeID, _ := rfs.ResolveNodeID(attr.Ino)
 
 		// Commit succeeds at rev 2 with Attr==nil, and another writer immediately advances
 		// server to rev 3 before the follow-up GetAttr executes.
@@ -4549,7 +4560,7 @@ func TestRemoteIdempotentReplayRevisionAndCommitAttrIsolation(t *testing.T) {
 			t.Fatalf("Create: %v", err)
 		}
 		_ = fh.Release(ctx)
-		nodeID, _ := rfs.NodeIDForIno(attr.Ino)
+		nodeID, _ := rfs.ResolveNodeID(attr.Ino)
 
 		// Pre-advance nodeTable to rev 3 (simulating a concurrent GetAttr/SSE).
 		rfs.nodes.intern(client.V2MetaAttr{

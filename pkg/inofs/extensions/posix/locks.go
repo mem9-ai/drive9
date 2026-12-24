@@ -37,10 +37,10 @@ type lockWaiter struct {
 	typ   inofs.LockType
 }
 
-// LockTable implements POSIX advisory byte-range locking (fcntl F_GETLK /
+// lockTable implements POSIX advisory byte-range locking (fcntl F_GETLK /
 // F_SETLK / F_SETLKW) with interval splitting, coalescing, context
 // cancellation, and wait-for-graph deadlock detection.
-type LockTable struct {
+type lockTable struct {
 	mu           sync.Mutex
 	locks        map[uint64][]heldLock
 	waiters      map[uint64][]lockWaiter
@@ -48,17 +48,17 @@ type LockTable struct {
 	changed      chan struct{}
 }
 
-// NewLockTable initializes an empty mount-local byte-range lock table.
-func NewLockTable() *LockTable {
-	return &LockTable{
+// newLockTable initializes an empty mount-local byte-range lock table.
+func newLockTable() *lockTable {
+	return &lockTable{
 		locks:   make(map[uint64][]heldLock),
 		waiters: make(map[uint64][]lockWaiter),
 		changed: make(chan struct{}),
 	}
 }
 
-// Count returns the total number of currently held advisory byte-range locks.
-func (t *LockTable) Count() int {
+// count returns the total number of currently held advisory byte-range locks.
+func (t *lockTable) count() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	total := 0
@@ -68,8 +68,8 @@ func (t *LockTable) Count() int {
 	return total
 }
 
-// GetLk checks whether acquiring lk on ino would conflict with an existing lock.
-func (t *LockTable) GetLk(_ context.Context, ino uint64, lk inofs.FileLock) (inofs.FileLock, bool, error) {
+// getLk checks whether acquiring lk on ino would conflict with an existing lock.
+func (t *lockTable) getLk(_ context.Context, ino uint64, lk inofs.FileLock) (inofs.FileLock, bool, error) {
 	if lk.Start > lk.End {
 		return inofs.FileLock{}, false, inofs.ErrInvalid
 	}
@@ -99,8 +99,8 @@ func (t *LockTable) GetLk(_ context.Context, ino uint64, lk inofs.FileLock) (ino
 	return inofs.FileLock{}, false, nil
 }
 
-// SetLk acquires, upgrades, downgrades, or releases a POSIX byte-range lock.
-func (t *LockTable) SetLk(ctx context.Context, ino uint64, lk inofs.FileLock, blocking bool) error {
+// setLk acquires, upgrades, downgrades, or releases a POSIX byte-range lock.
+func (t *lockTable) setLk(ctx context.Context, ino uint64, lk inofs.FileLock, blocking bool) error {
 	if lk.Start > lk.End {
 		return inofs.ErrInvalid
 	}
@@ -170,7 +170,7 @@ func (t *LockTable) SetLk(ctx context.Context, ino uint64, lk inofs.FileLock, bl
 	}
 }
 
-func (t *LockTable) tryAcquireLocked(ino uint64, owner uint64, pid uint32, start, end uint64, typ inofs.LockType) bool {
+func (t *lockTable) tryAcquireLocked(ino uint64, owner uint64, pid uint32, start, end uint64, typ inofs.LockType) bool {
 	for _, held := range t.locks[ino] {
 		if held.conflicts(owner, start, end, typ) {
 			return false
@@ -212,7 +212,7 @@ func (t *LockTable) tryAcquireLocked(ino uint64, owner uint64, pid uint32, start
 	return true
 }
 
-func (t *LockTable) removeRangeLocked(ino uint64, owner uint64, start, end uint64) {
+func (t *lockTable) removeRangeLocked(ino uint64, owner uint64, start, end uint64) {
 	existing := t.locks[ino]
 	if len(existing) == 0 {
 		return
@@ -241,7 +241,7 @@ func (t *LockTable) removeRangeLocked(ino uint64, owner uint64, start, end uint6
 	t.locks[ino] = normalizeLocks(updated)
 }
 
-func (t *LockTable) removeWaiterLocked(owner uint64, waiterID uint64) {
+func (t *lockTable) removeWaiterLocked(owner uint64, waiterID uint64) {
 	list := t.waiters[owner]
 	for i, w := range list {
 		if w.id == waiterID {
@@ -256,7 +256,7 @@ func (t *LockTable) removeWaiterLocked(owner uint64, waiterID uint64) {
 	}
 }
 
-func (t *LockTable) wouldDeadlockLocked(waiter uint64, ino uint64, start, end uint64, typ inofs.LockType) bool {
+func (t *lockTable) wouldDeadlockLocked(waiter uint64, ino uint64, start, end uint64, typ inofs.LockType) bool {
 	visited := make(map[uint64]struct{})
 	var queue []uint64
 	for _, held := range t.locks[ino] {
@@ -291,7 +291,7 @@ func (t *LockTable) wouldDeadlockLocked(waiter uint64, ino uint64, start, end ui
 	return false
 }
 
-func (t *LockTable) notifyLocked() {
+func (t *lockTable) notifyLocked() {
 	close(t.changed)
 	t.changed = make(chan struct{})
 }

@@ -354,3 +354,133 @@ func TestLocalizeCopyFileRangePlanesAndQuota(t *testing.T) {
 		t.Fatalf("zero-len CopyFileRange = (%d, %v), want (0, nil)", n, err)
 	}
 }
+
+func TestLocalizeCopyFileRangeLargeOverlappingSelfCopy(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	l := mustNewLocalize(t, mem, Config{
+		LocalRoot:         t.TempDir(),
+		LocalOnlyPatterns: []string{"node_modules"},
+	})
+
+	dirAttr, err := l.Mkdir(ctx, inofs.RootIno, "node_modules", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+
+	// Build a 600 KiB deterministic payload (> 256 KiB copy chunk size) so the
+	// backward overlapping loop exercises multiple chunks.
+	const totalSize = 600 * 1024
+	orig := make([]byte, totalSize)
+	for i := range orig {
+		orig[i] = byte((i*31 + 7) & 0xff)
+	}
+	fAttr := mustWriteFile(t, l, dirAttr.Ino, "overlap.bin", orig)
+
+	// Forward overlapping self-copy: [0, 400 KiB) -> [128 KiB, 528 KiB).
+	const (
+		copyLen = 400 * 1024
+		shift   = 128 * 1024
+	)
+	n, err := l.CopyFileRange(ctx, fAttr.Ino, 0, fAttr.Ino, shift, copyLen)
+	if err != nil || n != copyLen {
+		t.Fatalf("forward overlapping CopyFileRange = (%d, %v), want (%d, nil)", n, err, copyLen)
+	}
+	want := append([]byte(nil), orig...)
+	copy(want[shift:shift+copyLen], orig[:copyLen])
+	got := mustReadFile(t, l, fAttr.Ino)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("forward overlapping CopyFileRange corrupted bytes (len got=%d want=%d)", len(got), len(want))
+	}
+
+	// Backward overlapping self-copy: [128 KiB, 528 KiB) -> [0, 400 KiB).
+	n, err = l.CopyFileRange(ctx, fAttr.Ino, shift, fAttr.Ino, 0, copyLen)
+	if err != nil || n != copyLen {
+		t.Fatalf("backward overlapping CopyFileRange = (%d, %v), want (%d, nil)", n, err, copyLen)
+	}
+	want2 := append([]byte(nil), want...)
+	copy(want2[:copyLen], want[shift:shift+copyLen])
+	got2 := mustReadFile(t, l, fAttr.Ino)
+	if !bytes.Equal(got2, want2) {
+		t.Fatalf("backward overlapping CopyFileRange corrupted bytes (len got=%d want=%d)", len(got2), len(want2))
+	}
+}
+
+func TestLocalFileConcurrentReadWriteFsyncReleaseRace(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	l := mustNewLocalize(t, mem, Config{
+		LocalRoot:         t.TempDir(),
+		LocalOnlyPatterns: []string{"node_modules"},
+	})
+
+	dirAttr, err := l.Mkdir(ctx, inofs.RootIno, "node_modules", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+
+	for iter := 0; iter < 15; iter++ {
+		_, f, err := l.Create(ctx, dirAttr.Ino, "race.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
+		if err != nil {
+			t.Fatalf("iter %d Create: %v", iter, err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("initial-payload")); err != nil {
+			t.Fatalf("iter %d seed WriteAt: %v", iter, err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			<-start
+			buf := make([]byte, 32)
+			for i := 0; i < 100; i++ {
+				if _, rerr := f.ReadAt(ctx, 0, buf); rerr != nil && !errors.Is(rerr, inofs.ErrStale) {
+					t.Errorf("ReadAt unexpected err: %v", rerr)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 100; i++ {
+				if _, werr := f.WriteAt(ctx, 0, []byte("updated-payload")); werr != nil && !errors.Is(werr, inofs.ErrStale) {
+					t.Errorf("WriteAt unexpected err: %v", werr)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 50; i++ {
+				if serr := f.Fsync(ctx, true); serr != nil && !errors.Is(serr, inofs.ErrStale) {
+					t.Errorf("Fsync unexpected err: %v", serr)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			if rerr := f.Release(ctx); rerr != nil {
+				t.Errorf("Release unexpected err: %v", rerr)
+			}
+		}()
+		close(start)
+		wg.Wait()
+
+		// Post-Release operations must deterministically fail with ErrStale.
+		if _, rerr := f.ReadAt(ctx, 0, make([]byte, 8)); !errors.Is(rerr, inofs.ErrStale) {
+			t.Fatalf("post-Release ReadAt err = %v, want ErrStale", rerr)
+		}
+		if _, werr := f.WriteAt(ctx, 0, []byte("x")); !errors.Is(werr, inofs.ErrStale) {
+			t.Fatalf("post-Release WriteAt err = %v, want ErrStale", werr)
+		}
+		if serr := f.Fsync(ctx, false); !errors.Is(serr, inofs.ErrStale) {
+			t.Fatalf("post-Release Fsync err = %v, want ErrStale", serr)
+		}
+	}
+}

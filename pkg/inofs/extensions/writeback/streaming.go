@@ -28,15 +28,15 @@ func streamBackoffDuration(failCount int) time.Duration {
 	return d
 }
 
-func (w *WritebackFS) hasStreamableChunkLocked(buf *inodeBuf) bool {
+func (w *FS) hasStreamableChunkLocked(buf *inodeBuf) bool {
 	if !w.cfg.streamingEnabled() || buf == nil {
 		return false
 	}
-	return buf.intervals.DirtyBytes() >= w.cfg.StreamingChunkBytes &&
-		buf.intervals.HasFullAlignedChunk(w.cfg.StreamingChunkBytes)
+	return buf.intervals.dirtyBytes() >= w.cfg.StreamingChunkBytes &&
+		buf.intervals.hasFullAlignedChunk(w.cfg.StreamingChunkBytes)
 }
 
-func (w *WritebackFS) maybeSignalStreamLocked(buf *inodeBuf) bool {
+func (w *FS) maybeSignalStreamLocked(buf *inodeBuf) bool {
 	if !w.hasStreamableChunkLocked(buf) {
 		return false
 	}
@@ -44,14 +44,14 @@ func (w *WritebackFS) maybeSignalStreamLocked(buf *inodeBuf) bool {
 	return true
 }
 
-func (w *WritebackFS) wakeStreaming() {
+func (w *FS) wakeStreaming() {
 	select {
 	case w.streamCh <- struct{}{}:
 	default:
 	}
 }
 
-func (w *WritebackFS) streamLoop() {
+func (w *FS) streamLoop(bgCtx context.Context) {
 	defer w.bgWG.Done()
 
 	var (
@@ -74,16 +74,16 @@ func (w *WritebackFS) streamLoop() {
 
 	for {
 		select {
-		case <-w.bgCtx.Done():
+		case <-bgCtx.Done():
 			return
 		case <-w.streamCh:
 		case <-retryCh:
 			retryCh = nil
 		}
-		if w.bgCtx.Err() != nil {
+		if bgCtx.Err() != nil {
 			return
 		}
-		w.dispatchStreamWork()
+		w.dispatchStreamWork(bgCtx)
 
 		if delay, waiting := w.nextStreamBackoffDelay(time.Now()); waiting {
 			stopRetryTimer()
@@ -102,7 +102,7 @@ func (w *WritebackFS) streamLoop() {
 	}
 }
 
-func (w *WritebackFS) dispatchStreamWork() {
+func (w *FS) dispatchStreamWork(bgCtx context.Context) {
 	now := time.Now()
 
 	type streamJob struct {
@@ -119,7 +119,7 @@ func (w *WritebackFS) dispatchStreamWork() {
 		if !buf.streamBackoffUntil.IsZero() && now.Before(buf.streamBackoffUntil) {
 			continue
 		}
-		if !buf.inFlight.IsEmpty() || len(buf.flushMu) > 0 || buf.flushWaiters.Load() > 0 {
+		if !buf.inFlight.isEmpty() || len(buf.flushMu) > 0 || buf.flushWaiters.Load() > 0 {
 			continue
 		}
 		if !w.hasStreamableChunkLocked(buf) {
@@ -139,7 +139,7 @@ dispatch:
 	w.mu.Unlock()
 
 	for _, job := range jobs {
-		if w.bgCtx.Err() != nil {
+		if bgCtx.Err() != nil {
 			w.mu.Lock()
 			job.buf.streamingActive = false
 			w.mu.Unlock()
@@ -177,12 +177,12 @@ dispatch:
 				}
 				w.bgWG.Done()
 			}()
-			busy = w.streamFlushInode(w.bgCtx, ino, buf)
+			busy = w.streamFlushInode(bgCtx, ino, buf)
 		}(job.ino, job.buf)
 	}
 }
 
-func (w *WritebackFS) nextStreamBackoffDelay(now time.Time) (time.Duration, bool) {
+func (w *FS) nextStreamBackoffDelay(now time.Time) (time.Duration, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -206,7 +206,7 @@ func (w *WritebackFS) nextStreamBackoffDelay(now time.Time) (time.Duration, bool
 	return minRem, found
 }
 
-func (w *WritebackFS) recordStreamFailure(buf *inodeBuf, countOp bool) {
+func (w *FS) recordStreamFailure(buf *inodeBuf, countOp bool) {
 	if countOp {
 		w.failedOps.Add(1)
 	}
@@ -217,7 +217,7 @@ func (w *WritebackFS) recordStreamFailure(buf *inodeBuf, countOp bool) {
 	w.mu.Unlock()
 }
 
-func (w *WritebackFS) streamingBatchLimit() int {
+func (w *FS) streamingBatchLimit() int {
 	limit := int64(w.flushBatchLimit())
 	if w.cfg.StreamingMaxBatchBytes > limit {
 		limit = w.cfg.StreamingMaxBatchBytes
@@ -235,7 +235,7 @@ func (w *WritebackFS) streamingBatchLimit() int {
 // aligned batches without dropping back through streamCh unless ctx is
 // canceled or a foreground Flush/Fsync/Drain waiter is queued on buf.flushMu.
 // Returns true if buf.flushMu was already held or yielded to a waiter.
-func (w *WritebackFS) streamFlushInode(ctx context.Context, ino uint64, buf *inodeBuf) bool {
+func (w *FS) streamFlushInode(ctx context.Context, ino uint64, buf *inodeBuf) bool {
 	if IsTempIno(ino) {
 		if err := w.materializeTempInoNoInline(ctx, ino, 0); err != nil {
 			// commitTempBatch already accounted failedOps on create failure.
@@ -282,7 +282,7 @@ func (w *WritebackFS) streamFlushInode(ctx context.Context, ino uint64, buf *ino
 // streamFlushBatch executes one aligned streaming upload batch for buf while
 // buf.flushMu is held, releasing w.mu across remote I/O and returning true if
 // another full aligned batch is immediately ready on buf.
-func (w *WritebackFS) streamFlushBatch(
+func (w *FS) streamFlushBatch(
 	ctx context.Context,
 	realIno uint64,
 	buf *inodeBuf,
@@ -340,17 +340,17 @@ func (w *WritebackFS) streamFlushBatch(
 	}
 
 	// w.mu is held upon exiting the truncate loop above.
-	if !buf.inFlight.IsEmpty() {
+	if !buf.inFlight.isEmpty() {
 		w.mu.Unlock()
 		return false
 	}
-	moved := buf.intervals.MoveAlignedChunksTo(&buf.inFlight, w.cfg.StreamingChunkBytes, w.cfg.StreamingMaxBatchBytes)
+	moved := buf.intervals.moveAlignedChunksTo(&buf.inFlight, w.cfg.StreamingChunkBytes, w.cfg.StreamingMaxBatchBytes)
 	if moved == 0 {
 		buf.streamReady = false
 		w.mu.Unlock()
 		return false
 	}
-	if buf.inFlight.HasSpilled() {
+	if buf.inFlight.hasSpilled() {
 		// Freeze and detach the active spill file so foreground writes start a
 		// fresh spill file while streaming reads immutable ranges and reclaims
 		// disk quota as older spill files drain to zero refs.
@@ -390,7 +390,7 @@ func (w *WritebackFS) streamFlushBatch(
 		}
 		w.failedOps.Add(1)
 		w.mu.Lock()
-		buf.intervals.RestoreUnder(&buf.inFlight)
+		buf.intervals.restoreUnder(&buf.inFlight)
 		buf.intervalGen++
 		if committedAttr.Revision > 0 {
 			buf.baseRevision = committedAttr.Revision
@@ -415,7 +415,7 @@ func (w *WritebackFS) streamFlushBatch(
 		keepStreaming bool
 	)
 	w.mu.Lock()
-	buf.inFlight.Clear()
+	buf.inFlight.clear()
 	buf.streamFailCount = 0
 	buf.streamBackoffUntil = time.Time{}
 	buf.flushGen++

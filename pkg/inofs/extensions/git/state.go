@@ -373,7 +373,7 @@ func gitObjectInfoBatch(ctx context.Context, gitDir string, ids []string) (map[s
 	return out, nil
 }
 
-func (g *GitFS) buildLocalGitObjectPack(ctx context.Context, gitDir, baseCommit string, tips []string) (pack []byte, complete bool, err error) {
+func (g *FS) buildLocalGitObjectPack(ctx context.Context, gitDir, baseCommit string, tips []string) (pack []byte, complete bool, err error) {
 	baseObjects, baseTrees, err := collectBaseCommitObjectsNoLazy(ctx, gitDir, baseCommit)
 	if err != nil {
 		return nil, false, err
@@ -512,7 +512,7 @@ func shouldSkipGitObjectStatePath(rel string) bool {
 		(len(parts) == 2 && parts[0] == "worktrees" && strings.HasPrefix(parts[1], ".drive9-git-state-restore-"))
 }
 
-func (g *GitFS) archiveLocalGitStateDir(gitDir string) ([]byte, error) {
+func (g *FS) archiveLocalGitStateDir(gitDir string) ([]byte, error) {
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
@@ -588,7 +588,7 @@ func (g *GitFS) archiveLocalGitStateDir(gitDir string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func (g *GitFS) extractGitArchive(content []byte, dst string) error {
+func (g *FS) extractGitArchive(content []byte, dst string) error {
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		return err
 	}
@@ -691,7 +691,7 @@ func gitDirLooksUsable(ctx context.Context, gitDir string) bool {
 
 /* Checkpoint Scheduling and Execution */
 
-func (g *GitFS) gitDirFor(root string) string {
+func (g *FS) gitDirFor(root string) string {
 	local := strings.TrimSuffix(strings.TrimSpace(root), "/")
 	if local == "" {
 		local = "/"
@@ -705,7 +705,7 @@ func (g *GitFS) gitDirFor(root string) string {
 	return filepath.Join(g.localRoot, "overlay", local[1:], ".git")
 }
 
-func (g *GitFS) checkpointGitDir(w *workspace) (string, bool) {
+func (g *FS) checkpointGitDir(w *workspace) (string, bool) {
 	if w == nil || g.localRoot == "" {
 		return "", false
 	}
@@ -726,11 +726,11 @@ func (g *GitFS) checkpointGitDir(w *workspace) (string, bool) {
 // ScheduleGitStateCheckpoint debounces a .git state checkpoint for the
 // workspace owning viewPath (typically invoked by an outer localize layer when
 // writes land under <wsRoot>/.git/...).
-func (g *GitFS) ScheduleGitStateCheckpoint(viewPath string) {
+func (g *FS) ScheduleGitStateCheckpoint(viewPath string) {
 	g.scheduleGitStateCheckpoint(viewPath)
 }
 
-func (g *GitFS) scheduleGitStateCheckpoint(viewPath string) {
+func (g *FS) scheduleGitStateCheckpoint(viewPath string) {
 	if g == nil || g.checkpoints == nil || g.localRoot == "" || !g.hasWorkspaces.Load() {
 		return
 	}
@@ -765,7 +765,7 @@ func (g *GitFS) scheduleGitStateCheckpoint(viewPath string) {
 	})
 }
 
-func (g *GitFS) checkpointWorkspace(ctx context.Context, w *workspace, gitDir string) error {
+func (g *FS) checkpointWorkspace(ctx context.Context, w *workspace, gitDir string) error {
 	if g.cl == nil {
 		return nil
 	}
@@ -822,7 +822,7 @@ func (g *GitFS) checkpointWorkspace(ctx context.Context, w *workspace, gitDir st
 	return err
 }
 
-func (g *GitFS) checkpointAllGitWorkspaces(ctx context.Context) error {
+func (g *FS) checkpointAllGitWorkspaces(ctx context.Context) error {
 	if g == nil || g.localRoot == "" {
 		return nil
 	}
@@ -852,7 +852,7 @@ func (g *GitFS) checkpointAllGitWorkspaces(ctx context.Context) error {
 
 /* Workspace .git State Restore */
 
-func (g *GitFS) ensureWorkspaceState(ctx context.Context, w *workspace) error {
+func (g *FS) ensureWorkspaceState(ctx context.Context, w *workspace) error {
 	if g.localRoot == "" || w == nil || w.isRestoreLatched() {
 		return nil
 	}
@@ -899,7 +899,7 @@ func (g *GitFS) ensureWorkspaceState(ctx context.Context, w *workspace) error {
 	})
 }
 
-func (g *GitFS) restoreWorkspaceState(ctx context.Context, w *workspace) error {
+func (g *FS) restoreWorkspaceState(ctx context.Context, w *workspace) error {
 	if g.cl == nil {
 		return nil
 	}
@@ -995,7 +995,7 @@ func (g *GitFS) restoreWorkspaceState(ctx context.Context, w *workspace) error {
 	return nil
 }
 
-func (g *GitFS) swapLinkedGitDir(w *workspace, expectedCommonGitDir, expectedGitDir, preparedGitDir string) error {
+func (g *FS) swapLinkedGitDir(w *workspace, expectedCommonGitDir, expectedGitDir, preparedGitDir string) error {
 	commonID := w.commonWorkspaceID()
 	if err := g.withRegistryReadLock(func() error {
 		return g.swapLinkedGitDirLocked(w, commonID, expectedCommonGitDir, expectedGitDir, preparedGitDir)
@@ -1008,7 +1008,7 @@ func (g *GitFS) swapLinkedGitDir(w *workspace, expectedCommonGitDir, expectedGit
 	return g.verifyLinkedRestoreTarget(w, expectedGitDir)
 }
 
-func (g *GitFS) swapLinkedGitDirLocked(w *workspace, commonID, expectedCommonGitDir, expectedGitDir, preparedGitDir string) error {
+func (g *FS) swapLinkedGitDirLocked(w *workspace, commonID, expectedCommonGitDir, expectedGitDir, preparedGitDir string) error {
 	common := g.workspaceByIDLocked(commonID)
 	if common == nil || common.id == w.id {
 		return fmt.Errorf("git: linked workspace common repository went away during restore")
@@ -1037,7 +1037,7 @@ func (g *GitFS) swapLinkedGitDirLocked(w *workspace, commonID, expectedCommonGit
 	})
 }
 
-func (g *GitFS) verifyLinkedRestoreTarget(w *workspace, expectedGitDir string) error {
+func (g *FS) verifyLinkedRestoreTarget(w *workspace, expectedGitDir string) error {
 	common := g.workspaceByID(w.commonWorkspaceID())
 	if common == nil || common.id == w.id {
 		return fmt.Errorf("git: linked workspace common repository went away during restore")
@@ -1052,7 +1052,7 @@ func (g *GitFS) verifyLinkedRestoreTarget(w *workspace, expectedGitDir string) e
 	return nil
 }
 
-func (g *GitFS) markFreshRestored(gitDir string) {
+func (g *FS) markFreshRestored(gitDir string) {
 	entries, err := os.ReadDir(filepath.Join(gitDir, "worktrees"))
 	if err != nil {
 		return
@@ -1069,7 +1069,7 @@ func (g *GitFS) markFreshRestored(gitDir string) {
 	g.mu.Unlock()
 }
 
-func (g *GitFS) wasFreshRestored(dir string) bool {
+func (g *FS) wasFreshRestored(dir string) bool {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.freshRestored[filepath.Clean(dir)]
@@ -1131,7 +1131,7 @@ func ensureWorktreeCommondir(gitDir string) error {
 	return os.WriteFile(p, []byte("../..\n"), 0o644)
 }
 
-func writeWorktreeGitPointer(g *GitFS, root, linkedGitDir string) error {
+func writeWorktreeGitPointer(g *FS, root, linkedGitDir string) error {
 	if g.localRoot == "" {
 		return nil
 	}
@@ -1148,7 +1148,7 @@ func writeWorktreeGitPointer(g *GitFS, root, linkedGitDir string) error {
 	return os.WriteFile(pointer, []byte("gitdir: "+linkedGitDir+"\n"), 0o644)
 }
 
-func (g *GitFS) restoreGitObjectsFromRemote(ctx context.Context, w *workspace, gitDir string) error {
+func (g *FS) restoreGitObjectsFromRemote(ctx context.Context, w *workspace, gitDir string) error {
 	repoURL := strings.TrimSpace(w.repo())
 	if repoURL == "" {
 		return fmt.Errorf("git workspace %s has no repo URL for object restore", w.id)
@@ -1196,7 +1196,7 @@ func (g *GitFS) restoreGitObjectsFromRemote(ctx context.Context, w *workspace, g
 	return os.Rename(tmpGit, gitDir)
 }
 
-func (g *GitFS) restoreGitObjectPacks(ctx context.Context, w *workspace, gitDir string) error {
+func (g *FS) restoreGitObjectPacks(ctx context.Context, w *workspace, gitDir string) error {
 	packs, err := g.cl.ListGitObjectPacks(ctx, w.id)
 	if err != nil {
 		if client.IsNotFound(err) {
@@ -1275,7 +1275,7 @@ func missingTreeObjectsNoLazy(ctx context.Context, gitDir, treeOID string) ([]st
 
 // MaterializeHeadTree prefetches all missing blobs in HEAD's tree for a
 // restored blobless workspace in a single batched promisor fetch.
-func (g *GitFS) MaterializeHeadTree(ctx context.Context, gitDir string) error {
+func (g *FS) MaterializeHeadTree(ctx context.Context, gitDir string) error {
 	if g.cl == nil {
 		return nil
 	}

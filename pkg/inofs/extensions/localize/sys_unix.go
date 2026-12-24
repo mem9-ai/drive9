@@ -56,16 +56,6 @@ func backingLinkCount(info iofs.FileInfo) uint64 {
 	return 1
 }
 
-func statfsCapacity(root string) (int64, int64, error) {
-	var stat unix.Statfs_t
-	if err := unix.Statfs(root, &stat); err != nil {
-		return 0, 0, err
-	}
-	total := int64(stat.Blocks) * int64(stat.Bsize)
-	free := int64(stat.Bavail) * int64(stat.Bsize)
-	return total, free, nil
-}
-
 func fillLocalAttr(attr *inofs.Attr, info iofs.FileInfo, defaultUID, defaultGID *uint32) {
 	attr.Blocks = inofs.CalcBlocks(info.Size())
 	attr.Nlink = 1
@@ -160,7 +150,7 @@ func lseekLocal(f *os.File, offset int64, whence int) (int64, error) {
 // directories under viewPath in ov using symlink-safe directory-relative fds.
 // If any local-classified or transient entry exists under viewPath, it returns
 // inofs.ErrNotEmpty.
-func (l *LocalizeFS) pruneBackingDirs(ctx context.Context, viewPath string) error {
+func (l *FS) pruneBackingDirs(ctx context.Context, viewPath string) error {
 	if l.overlay == nil {
 		return nil
 	}

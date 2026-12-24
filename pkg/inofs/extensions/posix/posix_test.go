@@ -47,16 +47,16 @@ func TestPosixDeletedOpenInMemoryAndMultiHandle(t *testing.T) {
 		t.Fatalf("second open: %v", err)
 	}
 
-	// Unlink while 2 handles are open detaches inode into in-memory OrphanTable.
+	// Unlink while 2 handles are open detaches inode into in-memory orphanTable.
 	if err := pfs.Unlink(ctx, inofs.RootIno, "temp.txt"); err != nil {
 		t.Fatalf("unlink: %v", err)
 	}
 	if _, err := pfs.Lookup(ctx, inofs.RootIno, "temp.txt"); !errors.Is(err, inofs.ErrNotFound) {
 		t.Fatalf("lookup after unlink: got %v, want ErrNotFound", err)
 	}
-	if !pfs.Orphans().Contains(attr.Ino) || pfs.Orphans().IsSpilled(attr.Ino) {
+	if !pfs.orphans.contains(attr.Ino) || pfs.orphans.isSpilled(attr.Ino) {
 		t.Fatalf("expected in-memory orphan (contains=%v spilled=%v)",
-			pfs.Orphans().Contains(attr.Ino), pfs.Orphans().IsSpilled(attr.Ino))
+			pfs.orphans.contains(attr.Ino), pfs.orphans.isSpilled(attr.Ino))
 	}
 
 	gotAttr, err := pfs.GetAttr(ctx, attr.Ino)
@@ -84,13 +84,13 @@ func TestPosixDeletedOpenInMemoryAndMultiHandle(t *testing.T) {
 	if err := f1.Release(ctx); err != nil {
 		t.Fatalf("release f1: %v", err)
 	}
-	if !pfs.Orphans().Contains(attr.Ino) {
+	if !pfs.orphans.contains(attr.Ino) {
 		t.Fatalf("orphan removed prematurely while f2 still open")
 	}
 	if err := f2.Release(ctx); err != nil {
 		t.Fatalf("release f2: %v", err)
 	}
-	if pfs.Orphans().Contains(attr.Ino) {
+	if pfs.orphans.contains(attr.Ino) {
 		t.Fatalf("orphan leaked after last handle released")
 	}
 }
@@ -119,9 +119,9 @@ func TestPosixDeletedOpenDiskSpillOver4MiBAndAutoSpill(t *testing.T) {
 	if err := pfs.Unlink(ctx, inofs.RootIno, "big.bin"); err != nil {
 		t.Fatalf("unlink big: %v", err)
 	}
-	if !pfs.Orphans().Contains(attr.Ino) || !pfs.Orphans().IsSpilled(attr.Ino) {
+	if !pfs.orphans.contains(attr.Ino) || !pfs.orphans.isSpilled(attr.Ino) {
 		t.Fatalf("expected 5 MiB orphan to spill to disk (contains=%v spilled=%v)",
-			pfs.Orphans().Contains(attr.Ino), pfs.Orphans().IsSpilled(attr.Ino))
+			pfs.orphans.contains(attr.Ino), pfs.orphans.isSpilled(attr.Ino))
 	}
 
 	// Spill file is immediately unlinked on creation so SpillDir stays empty!
@@ -144,8 +144,8 @@ func TestPosixDeletedOpenDiskSpillOver4MiBAndAutoSpill(t *testing.T) {
 		t.Fatalf("spilled append read: %q err=%v", gotExtra[:n], err)
 	}
 	_ = f.Release(ctx)
-	if pfs.Orphans().Len() != 0 {
-		t.Fatalf("expected 0 orphans after release, got %d", pfs.Orphans().Len())
+	if pfs.OrphanCount() != 0 {
+		t.Fatalf("expected 0 orphans after release, got %d", pfs.OrphanCount())
 	}
 
 	// 2. Replacing Rename detaches small open file, which auto-spills when grown > 4 MiB.
@@ -163,14 +163,14 @@ func TestPosixDeletedOpenDiskSpillOver4MiBAndAutoSpill(t *testing.T) {
 	if err := pfs.Rename(ctx, inofs.RootIno, "src.bin", inofs.RootIno, "dst.bin", 0); err != nil {
 		t.Fatalf("replacing rename: %v", err)
 	}
-	if !pfs.Orphans().Contains(dstAttr.Ino) || pfs.Orphans().IsSpilled(dstAttr.Ino) {
+	if !pfs.orphans.contains(dstAttr.Ino) || pfs.orphans.isSpilled(dstAttr.Ino) {
 		t.Fatalf("expected small replaced file in memory initially")
 	}
 	growSz := int64(DefaultSpillThreshold + 1024)
 	if _, err := pfs.SetAttr(ctx, dstAttr.Ino, inofs.SetAttrRequest{Size: &growSz}); err != nil {
 		t.Fatalf("grow orphan past threshold: %v", err)
 	}
-	if !pfs.Orphans().IsSpilled(dstAttr.Ino) {
+	if !pfs.orphans.isSpilled(dstAttr.Ino) {
 		t.Fatalf("expected grown orphan to auto-spill to disk")
 	}
 	_ = dstF.Release(ctx)
@@ -812,5 +812,126 @@ func TestPosixAccessAndPermissionEnforcement(t *testing.T) {
 	}
 	if err := dpfs.Access(ownerCtx, roAttr.Ino, inofs.AccessW); !errors.Is(err, inofs.ErrAccess) {
 		t.Fatalf("DefaultPermissions=true Access should still check mode, got %v", err)
+	}
+}
+
+func TestPosixCopyFileRangeOverlapAndSetIDMtimeCleanup(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	defUID, defGID := uint32(1000), uint32(1000)
+	pfs := New(mem, Config{
+		SpillDir:   t.TempDir(),
+		DefaultUID: &defUID,
+		DefaultGID: &defGID,
+	})
+	t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+	rootCtx := inofs.WithCaller(ctx, 0, 0)
+	nonRootCtx := inofs.WithCaller(ctx, 1000, 1000)
+
+	// 1. Overlapping forward self-copy (> 256 KiB buffer) on a detached orphan must not corrupt bytes.
+	oAttr, oF, err := pfs.Create(rootCtx, inofs.RootIno, "orphan-ov.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create orphan-ov: %v", err)
+	}
+	orig := make([]byte, 600*1024)
+	for i := range orig {
+		orig[i] = byte(i*17 + 3)
+	}
+	if _, err := oF.WriteAt(rootCtx, 0, orig); err != nil {
+		t.Fatalf("write orphan-ov: %v", err)
+	}
+	if err := pfs.Unlink(rootCtx, inofs.RootIno, "orphan-ov.bin"); err != nil {
+		t.Fatalf("unlink orphan-ov: %v", err)
+	}
+	if pfs.OrphanCount() != 1 {
+		t.Fatalf("OrphanCount = %d, want 1", pfs.OrphanCount())
+	}
+
+	const copyLen = 512 * 1024
+	const dstOff = 100 * 1024
+	nOv, err := pfs.CopyFileRange(rootCtx, oAttr.Ino, 0, oAttr.Ino, dstOff, copyLen)
+	if err != nil || nOv != copyLen {
+		t.Fatalf("orphan overlapping self-copy: n=%d err=%v", nOv, err)
+	}
+	wantOv := make([]byte, dstOff+copyLen)
+	copy(wantOv, orig)
+	copy(wantOv[dstOff:], orig[:copyLen])
+	gotOv := make([]byte, len(wantOv))
+	if n, err := oF.ReadAt(rootCtx, 0, gotOv); err != nil || n != len(wantOv) || !bytes.Equal(gotOv, wantOv) {
+		t.Fatalf("orphan overlapping self-copy corrupted data: n=%d err=%v", n, err)
+	}
+	_ = oF.Release(rootCtx)
+	if pfs.OrphanCount() != 0 {
+		t.Fatalf("OrphanCount after release = %d, want 0", pfs.OrphanCount())
+	}
+
+	// 2. CopyFileRange on regular file clears explicit mtime and clears SUID/SGID for non-root caller.
+	srcAttr, srcF, err := pfs.Create(rootCtx, inofs.RootIno, "cfr-src.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create cfr-src: %v", err)
+	}
+	if _, err := srcF.WriteAt(rootCtx, 0, []byte("payload-bytes")); err != nil {
+		t.Fatalf("write cfr-src: %v", err)
+	}
+	_ = srcF.Release(rootCtx)
+
+	dstAttr, dstF, err := pfs.Create(rootCtx, inofs.RootIno, "cfr-dst.bin", 0o6777, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create cfr-dst: %v", err)
+	}
+	_ = dstF.Release(rootCtx)
+
+	oldMtime := time.Unix(1_600_000_000, 0)
+	if _, err := pfs.SetAttr(rootCtx, dstAttr.Ino, inofs.SetAttrRequest{Mtime: &oldMtime}); err != nil {
+		t.Fatalf("set explicit mtime on cfr-dst: %v", err)
+	}
+	copied, err := pfs.CopyFileRange(nonRootCtx, srcAttr.Ino, 0, dstAttr.Ino, 0, 7)
+	if err != nil || copied != 7 {
+		t.Fatalf("CopyFileRange: copied=%d err=%v", copied, err)
+	}
+	afterCFR, err := pfs.GetAttr(rootCtx, dstAttr.Ino)
+	if err != nil {
+		t.Fatalf("getattr after CopyFileRange: %v", err)
+	}
+	if afterCFR.Mode != 0o0777 {
+		t.Fatalf("CopyFileRange did not clear SUID/SGID: mode=%#o, want 0777", afterCFR.Mode)
+	}
+	if !afterCFR.Mtime.After(oldMtime) {
+		t.Fatalf("CopyFileRange kept stale explicit mtime %v (got %v)", oldMtime, afterCFR.Mtime)
+	}
+
+	// 3. Fallocate on regular file clears explicit mtime and clears SUID/SGID for non-root caller.
+	faAttr, faF, err := pfs.Create(rootCtx, inofs.RootIno, "falloc-suid.bin", 0o6777, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create falloc-suid: %v", err)
+	}
+	if _, err := faF.WriteAt(rootCtx, 0, []byte("abcdef")); err != nil {
+		t.Fatalf("write falloc-suid: %v", err)
+	}
+	_ = faF.Release(rootCtx)
+	if _, err := pfs.SetAttr(rootCtx, faAttr.Ino, inofs.SetAttrRequest{Mtime: &oldMtime}); err != nil {
+		t.Fatalf("set explicit mtime on falloc-suid: %v", err)
+	}
+	if err := pfs.Fallocate(nonRootCtx, faAttr.Ino, 1, 3, inofs.FallocPunchHole|inofs.FallocKeepSize); err != nil {
+		t.Fatalf("Fallocate punch hole: %v", err)
+	}
+	afterFA, err := pfs.GetAttr(rootCtx, faAttr.Ino)
+	if err != nil {
+		t.Fatalf("getattr after Fallocate: %v", err)
+	}
+	if afterFA.Mode != 0o0777 {
+		t.Fatalf("Fallocate did not clear SUID/SGID: mode=%#o, want 0777", afterFA.Mode)
+	}
+	if !afterFA.Mtime.After(oldMtime) {
+		t.Fatalf("Fallocate kept stale explicit mtime %v (got %v)", oldMtime, afterFA.Mtime)
+	}
+
+	// 4. Special inode partition bounds delegate to [inofs.SpecialInoBase, inofs.SpecialInoEnd).
+	if !IsSpecialIno(inofs.SpecialInoBase) || !IsSpecialIno(inofs.SpecialInoEnd-1) {
+		t.Fatalf("expected SpecialInoBase..SpecialInoEnd-1 to satisfy IsSpecialIno")
+	}
+	if IsSpecialIno(inofs.SpecialInoBase-1) || IsSpecialIno(inofs.SpecialInoEnd) || IsSpecialIno(inofs.TempInoBase) {
+		t.Fatalf("out-of-range inodes must not satisfy IsSpecialIno")
 	}
 }

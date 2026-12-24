@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mem9-ai/drive9/pkg/inofs"
+	"github.com/mem9-ai/drive9/pkg/inofs/internal/diskutil"
 	"github.com/mem9-ai/drive9/pkg/logger"
 )
 
@@ -621,6 +622,11 @@ func (q *overlayQuota) measure() (int64, error) {
 		return nil
 	})
 	return total, err
+}
+
+func statfsCapacity(root string) (total, free int64, err error) {
+	avail, totalBytes, err := diskutil.SpaceStats(root)
+	return totalBytes, avail, err
 }
 
 func statBackingSize(root, rel string) (int64, error) {

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -67,11 +67,11 @@ func (f *fullCountingFS) ReadDirPage(ctx context.Context, ino uint64, cursor str
 	f.readDirPages.Add(1)
 	rawCursor := cursor
 	if f.opaqueCursors && cursor != "" {
-		var idx int
-		if _, err := fmt.Sscanf(cursor, "tok-%d", &idx); err != nil {
+		stripped, ok := strings.CutPrefix(cursor, "tok-")
+		if !ok {
 			return inofs.DirPage{}, inofs.ErrInvalid
 		}
-		rawCursor = strconv.Itoa(idx)
+		rawCursor = stripped
 	}
 	page, err := f.mem.ReadDirPage(ctx, ino, rawCursor, limit)
 	if err != nil {
@@ -93,7 +93,7 @@ func (f *fullCountingFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOf
 	return f.mem.CopyFileRange(ctx, srcIno, srcOff, dstIno, dstOff, length)
 }
 
-func readAllViaCache(t *testing.T, ctx context.Context, cfs *CacheFS, ino uint64, size int64, chunk int) []byte {
+func readAllViaCache(t *testing.T, ctx context.Context, cfs *FS, ino uint64, size int64, chunk int) []byte {
 	t.Helper()
 	out := make([]byte, 0, size)
 	buf := make([]byte, chunk)
@@ -209,7 +209,7 @@ func TestCacheWriteThroughFullFileZeroBackendReads(t *testing.T) {
 		t.Fatalf("expected 0 backend reads for full-covered cold attr write, got %d", backend.readAts.Load()-readsBefore)
 	}
 
-	// Case 3: Direct CacheFS.WriteAt on BatchWriter inner routes through WriteSegments with 0 backend reads!
+	// Case 3: Direct FS.WriteAt on BatchWriter inner routes through WriteSegments with 0 backend reads!
 	attr3, f3, err := cfs.Create(ctx, inofs.RootIno, "direct-writeat.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
 	if err != nil {
 		t.Fatalf("create writeat: %v", err)
@@ -716,7 +716,7 @@ func TestCacheWriteThroughCASRevisionJumpInvalidatesStaleData(t *testing.T) {
 		t.Fatalf("expected revision jump %d -> %d, got %d", a1.Revision, a1.Revision+2, a3.Revision)
 	}
 
-	// CacheFS MUST NOT patch "X" onto stale rev1 "abcd" ("Xbcd"); it must read "XbcZ"!
+	// FS MUST NOT patch "X" onto stale rev1 "abcd" ("Xbcd"); it must read "XbcZ"!
 	n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf)
 	if err != nil || string(buf[:n]) != "XbcZ" {
 		t.Fatalf("post-CAS-jump ReadAt = %q (err=%v), want XbcZ", string(buf[:n]), err)
@@ -1399,7 +1399,7 @@ func TestCacheStrictCASWriteInvalidatesInsteadOfPolluting(t *testing.T) {
 		t.Fatalf("replayed attr rev = %d, want 3", replayed.Revision)
 	}
 
-	// CacheFS MUST have invalidated attr + L1 + L2 instead of caching oldA/rev3!
+	// FS MUST have invalidated attr + L1 + L2 instead of caching oldA/rev3!
 	getAttrBefore := backend.getAttrs.Load()
 	freshAttr, err := cfs.GetAttr(ctx, attr.Ino)
 	if err != nil {
@@ -1540,7 +1540,7 @@ func TestCacheLookupHitReinternsEvictedInodeViaTryPinIno(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = cfs.Stop(ctx) })
 
-	// 1. Initial unpinned Lookup populates CacheFS dentry + attr cache with ino=100.
+	// 1. Initial unpinned Lookup populates FS dentry + attr cache with ino=100.
 	firstAttr, err := cfs.Lookup(ctx, inofs.RootIno, "target.txt")
 	if err != nil || firstAttr.Ino != 100 {
 		t.Fatalf("first Lookup = (%+v, %v), want ino=100", firstAttr, err)
@@ -1563,7 +1563,7 @@ func TestCacheLookupHitReinternsEvictedInodeViaTryPinIno(t *testing.T) {
 	}
 	backend.UnpinIno(100)
 
-	// 3. Evict ino=100 from backend node table; CacheFS still holds stale dentry+attr for ino=100.
+	// 3. Evict ino=100 from backend node table; FS still holds stale dentry+attr for ino=100.
 	backend.evict(100)
 
 	// Lookup with receipt detects TryPinIno(100)==false, invalidates stale cache, and re-interns ino=101!

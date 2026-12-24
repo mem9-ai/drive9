@@ -9,12 +9,13 @@ import (
 /* Exclusive-Mode Temporary Inodes and Dirty Metadata Overlay */
 
 // TempInoBit marks locally allocated deferred-create inode numbers before
-// remote materialization. Disjoint from posix.SpecialInoBase (1 << 60).
-const TempInoBit uint64 = 1 << 62
+// remote materialization. Bounded by [inofs.TempInoBase, inofs.TempInoEnd).
+const TempInoBit uint64 = inofs.TempInoBase
 
-// IsTempIno reports whether ino was allocated locally for an async Create.
+// IsTempIno reports whether ino belongs to the writeback temporary inode
+// partition [inofs.TempInoBase, inofs.TempInoEnd).
 func IsTempIno(ino uint64) bool {
-	return (ino & TempInoBit) != 0
+	return inofs.IsTempIno(ino)
 }
 
 type dentryKey struct {

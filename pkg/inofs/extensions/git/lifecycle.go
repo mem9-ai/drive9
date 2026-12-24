@@ -21,14 +21,14 @@ type gitStopAttempt struct {
 // ReexecRefusal reports that the git workspace extension refuses live process
 // re-exec outright because its in-memory workspace state and virtual inode
 // table cannot survive a handoff.
-func (g *GitFS) ReexecRefusal() (string, int) {
+func (g *FS) ReexecRefusal() (string, int) {
 	return "git_workspace", 1
 }
 
 // ViewSwitchRefusal allows a view switch when no workspace file handles are
 // open; Stop joins all background tasks and flushes checkpoints before
 // replacement.
-func (g *GitFS) ViewSwitchRefusal() (string, int) {
+func (g *FS) ViewSwitchRefusal() (string, int) {
 	if g == nil {
 		return "", 0
 	}
@@ -47,7 +47,7 @@ func (g *GitFS) ViewSwitchRefusal() (string, int) {
 
 // runBackground launches a background task bounded by Stop. Returns false once
 // Stop has closed admission.
-func (g *GitFS) runBackground(run func(context.Context)) bool {
+func (g *FS) runBackground(run func(context.Context)) bool {
 	g.backgroundMu.Lock()
 	defer g.backgroundMu.Unlock()
 	if g.stopping {
@@ -75,7 +75,7 @@ func (g *GitFS) runBackground(run func(context.Context)) bool {
 
 // runForeground runs synchronous workspace work (such as an on-demand .git
 // restore or git subprocess) under the same Stop barrier as background tasks.
-func (g *GitFS) runForeground(ctx context.Context, run func(context.Context) error) error {
+func (g *FS) runForeground(ctx context.Context, run func(context.Context) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -105,10 +105,10 @@ func (g *GitFS) runForeground(ctx context.Context, run func(context.Context) err
 
 // Stop closes task admission, cancels and joins discovery/restore tasks,
 // flushes pending overlay commits and .git checkpoints, unsubscribes from
-// events, and stops Inner. A caller timeout does not relinquish directory
-// ownership: a subsequent Stop waits on the same cleanup or retries a failed
-// final upload.
-func (g *GitFS) Stop(ctx context.Context) error {
+// events, and always stops Inner. A caller timeout cancels the bounded flush
+// context so cleanup goroutines cannot leak, and a subsequent Stop retries any
+// failed final upload.
+func (g *FS) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -119,6 +119,7 @@ func (g *GitFS) Stop(ctx context.Context) error {
 	if unsub != nil {
 		unsub()
 	}
+	g.releaseAllGitLocks()
 
 	g.backgroundMu.Lock()
 	if !g.stopping {
@@ -129,22 +130,32 @@ func (g *GitFS) Stop(ctx context.Context) error {
 	}
 	attempt := g.stopAttempt
 	if attempt == nil {
+		var (
+			stopCtx    context.Context
+			stopCancel context.CancelFunc
+		)
+		if _, hasDeadline := ctx.Deadline(); hasDeadline {
+			stopCtx, stopCancel = context.WithCancel(ctx)
+		} else {
+			stopCtx, stopCancel = context.WithTimeout(ctx, defaultCheckpointTimeout)
+		}
 		attempt = &gitStopAttempt{done: make(chan struct{})}
 		g.stopAttempt = attempt
 		go func() {
+			defer stopCancel()
 			g.closeBatchReaders()
 			g.backgroundWG.Wait()
 			var errs []error
-			if err := g.flushOpenHandles(context.Background()); err != nil {
+			if err := g.flushOpenHandles(stopCtx); err != nil {
 				errs = append(errs, err)
 			}
-			if err := g.drainPendingCommits(context.Background()); err != nil {
+			if err := g.drainPendingCommits(stopCtx); err != nil {
 				errs = append(errs, err)
 			}
-			if g.checkpoints != nil {
+			if g.checkpoints != nil && stopCtx.Err() == nil {
 				g.checkpoints.FlushAll()
 			}
-			if err := g.checkpointAllGitWorkspaces(context.Background()); err != nil {
+			if err := g.checkpointAllGitWorkspaces(stopCtx); err != nil {
 				errs = append(errs, err)
 			}
 			attempt.err = errors.Join(errs...)
@@ -158,11 +169,13 @@ func (g *GitFS) Stop(ctx context.Context) error {
 	}
 	g.backgroundMu.Unlock()
 
+	var stopErr error
 	select {
 	case <-attempt.done:
-		innerErr := g.BaseFS.Stop(ctx)
-		return errors.Join(attempt.err, innerErr)
+		stopErr = attempt.err
 	case <-ctx.Done():
-		return ctx.Err()
+		stopErr = ctx.Err()
 	}
+	innerErr := g.BaseFS.Stop(ctx)
+	return errors.Join(stopErr, innerErr)
 }

@@ -56,25 +56,27 @@ type localTable struct {
 	byIno            map[uint64]*localNode
 	byPath           map[planePathKey]*localNode
 	byHost           map[planeHostKey]*localNode
+	onEvict          func(uint64)
 }
 
-func newLocalTable() *localTable {
+func newLocalTable(onEvict func(uint64)) *localTable {
 	return &localTable{
 		nextOverlaySeq:   1,
 		nextTransientSeq: 1,
 		byIno:            make(map[uint64]*localNode),
 		byPath:           make(map[planePathKey]*localNode),
 		byHost:           make(map[planeHostKey]*localNode),
+		onEvict:          onEvict,
 	}
 }
 
 func (t *localTable) allocInoLocked(plane localPlane) uint64 {
 	if plane == planeTransient {
-		ino := LocalInoBit | transientInoSubBit | t.nextTransientSeq
+		ino := inofs.LocalInoBase | transientInoSubBit | t.nextTransientSeq
 		t.nextTransientSeq++
 		return ino
 	}
-	ino := LocalInoBit | t.nextOverlaySeq
+	ino := inofs.LocalInoBase | t.nextOverlaySeq
 	t.nextOverlaySeq++
 	return ino
 }
@@ -85,19 +87,20 @@ func (t *localTable) resolve(plane localPlane, viewPath string, info iofs.FileIn
 	hostID, hasHostID := hostFileIdentity(info)
 	pk := planePathKey{plane: plane, path: viewPath}
 
+	var evicted uint64
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	if node, ok := t.byPath[pk]; ok {
 		if hasHostID && node.hasHostID && node.hostID != hostID {
-			t.detachPathLocked(node, viewPath)
+			evicted, _ = t.detachPathLocked(node, viewPath)
 		} else {
 			if hasHostID && !node.hasHostID {
 				node.hostID = hostID
 				node.hasHostID = true
 				t.byHost[planeHostKey{plane: plane, id: hostID}] = node
 			}
-			return node.ino
+			ino := node.ino
+			t.mu.Unlock()
+			return ino
 		}
 	}
 
@@ -106,7 +109,12 @@ func (t *localTable) resolve(plane localPlane, viewPath string, info iofs.FileIn
 		if node, ok := t.byHost[hk]; ok {
 			if !info.IsDir() && backingLinkCount(info) > 1 {
 				t.addPathLocked(node, viewPath)
-				return node.ino
+				ino := node.ino
+				t.mu.Unlock()
+				if evicted != 0 && t.onEvict != nil {
+					t.onEvict(evicted)
+				}
+				return ino
 			}
 			// A recycled host (dev, ino) with Nlink <= 1 (or any directory)
 			// cannot be a hardlink to an existing path; evict the stale host
@@ -130,6 +138,10 @@ func (t *localTable) resolve(plane localPlane, viewPath string, info iofs.FileIn
 	if hasHostID {
 		t.byHost[planeHostKey{plane: plane, id: hostID}] = node
 	}
+	t.mu.Unlock()
+	if evicted != 0 && t.onEvict != nil {
+		t.onEvict(evicted)
+	}
 	return ino
 }
 
@@ -137,11 +149,11 @@ func (t *localTable) resolve(plane localPlane, viewPath string, info iofs.FileIn
 func (t *localTable) addAlias(ino uint64, newPath string, info iofs.FileInfo) {
 	hostID, hasHostID := hostFileIdentity(info)
 
+	var evicted uint64
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	node, ok := t.byIno[ino]
 	if !ok {
+		t.mu.Unlock()
 		return
 	}
 	if hasHostID && !node.hasHostID {
@@ -151,9 +163,13 @@ func (t *localTable) addAlias(ino uint64, newPath string, info iofs.FileInfo) {
 	}
 	pk := planePathKey{plane: node.plane, path: newPath}
 	if prev, exists := t.byPath[pk]; exists && prev != node {
-		t.detachPathLocked(prev, newPath)
+		evicted, _ = t.detachPathLocked(prev, newPath)
 	}
 	t.addPathLocked(node, newPath)
+	t.mu.Unlock()
+	if evicted != 0 && t.onEvict != nil {
+		t.onEvict(evicted)
+	}
 }
 
 func (t *localTable) addPathLocked(node *localNode, viewPath string) {
@@ -167,7 +183,7 @@ func (t *localTable) addPathLocked(node *localNode, viewPath string) {
 	node.paths = append(node.paths, viewPath)
 }
 
-func (t *localTable) detachPathLocked(node *localNode, viewPath string) {
+func (t *localTable) detachPathLocked(node *localNode, viewPath string) (uint64, bool) {
 	pk := planePathKey{plane: node.plane, path: viewPath}
 	if t.byPath[pk] == node {
 		delete(t.byPath, pk)
@@ -178,12 +194,12 @@ func (t *localTable) detachPathLocked(node *localNode, viewPath string) {
 			break
 		}
 	}
-	t.gcNodeLocked(node)
+	return t.gcNodeLocked(node)
 }
 
-func (t *localTable) gcNodeLocked(node *localNode) {
+func (t *localTable) gcNodeLocked(node *localNode) (uint64, bool) {
 	if len(node.paths) > 0 || len(node.openFiles) > 0 {
-		return
+		return 0, false
 	}
 	delete(t.byIno, node.ino)
 	if node.hasHostID {
@@ -192,6 +208,7 @@ func (t *localTable) gcNodeLocked(node *localNode) {
 			delete(t.byHost, hk)
 		}
 	}
+	return node.ino, true
 }
 
 func (t *localTable) snapshot(ino uint64) (localNodeSnapshot, bool) {
@@ -252,28 +269,36 @@ func (t *localTable) attachOpenFile(ino uint64, lf *localFile) {
 
 func (t *localTable) detachOpenFile(ino uint64, lf *localFile) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	node, ok := t.byIno[ino]
 	if !ok {
+		t.mu.Unlock()
 		return
 	}
 	delete(node.openFiles, lf)
-	t.gcNodeLocked(node)
+	evicted, _ := t.gcNodeLocked(node)
+	t.mu.Unlock()
+	if evicted != 0 && t.onEvict != nil {
+		t.onEvict(evicted)
+	}
 }
 
 func (t *localTable) unlinkPath(plane localPlane, viewPath string) {
+	var evicted uint64
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	pk := planePathKey{plane: plane, path: viewPath}
 	if node, ok := t.byPath[pk]; ok {
-		t.detachPathLocked(node, viewPath)
+		evicted, _ = t.detachPathLocked(node, viewPath)
+	}
+	t.mu.Unlock()
+	if evicted != 0 && t.onEvict != nil {
+		t.onEvict(evicted)
 	}
 }
 
 func (t *localTable) unlinkPrefix(plane localPlane, prefixPath string) {
 	prefix := strings.TrimSuffix(prefixPath, "/") + "/"
+	var evicted []uint64
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	var targets []string
 	for pk := range t.byPath {
 		if pk.plane != plane {
@@ -286,7 +311,15 @@ func (t *localTable) unlinkPrefix(plane localPlane, prefixPath string) {
 	for _, p := range targets {
 		pk := planePathKey{plane: plane, path: p}
 		if node, ok := t.byPath[pk]; ok {
-			t.detachPathLocked(node, p)
+			if ev, ok := t.detachPathLocked(node, p); ok {
+				evicted = append(evicted, ev)
+			}
+		}
+	}
+	t.mu.Unlock()
+	if t.onEvict != nil {
+		for _, ino := range evicted {
+			t.onEvict(ino)
 		}
 	}
 }
@@ -300,13 +333,13 @@ func (t *localTable) renamePrefix(plane localPlane, oldPath, newPath string) {
 	oldPrefix := strings.TrimSuffix(oldPath, "/") + "/"
 	newPrefix := strings.TrimSuffix(newPath, "/") + "/"
 
+	var evicted uint64
 	t.mu.Lock()
-	defer t.mu.Unlock()
 
 	srcNode := t.byPath[planePathKey{plane: plane, path: oldPath}]
 	dstKey := planePathKey{plane: plane, path: newPath}
 	if dstNode, ok := t.byPath[dstKey]; ok && dstNode != srcNode {
-		t.detachPathLocked(dstNode, newPath)
+		evicted, _ = t.detachPathLocked(dstNode, newPath)
 	}
 
 	type move struct {
@@ -337,6 +370,10 @@ func (t *localTable) renamePrefix(plane localPlane, oldPath, newPath string) {
 	}
 	for _, m := range moves {
 		t.byPath[planePathKey{plane: plane, path: m.newP}] = m.node
+	}
+	t.mu.Unlock()
+	if evicted != 0 && t.onEvict != nil {
+		t.onEvict(evicted)
 	}
 }
 

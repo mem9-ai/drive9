@@ -54,7 +54,7 @@ type cachedIgnoreFile struct {
 // Inner (inofs.Filesystem via Lookup + ReadAt) walking directory ancestors,
 // with a local-overlay fallback for .git and .git/info/exclude when .git is
 // routed locally.
-func (l *LocalizeFS) gitIgnoreCheck(ctx context.Context, viewPath string, dirHint bool) (confirmed, verified bool) {
+func (l *FS) gitIgnoreCheck(ctx context.Context, viewPath string, dirHint bool) (confirmed, verified bool) {
 	dir := viewPath
 	if !dirHint && !strings.HasSuffix(viewPath, "/") {
 		dir = pathutil.DirOf(viewPath)
@@ -116,7 +116,7 @@ func evalIgnoreRules(set *ignoreRuleset, root, rel string, isDir bool) bool {
 	return decision
 }
 
-func (l *LocalizeFS) loadIgnoreRules(ctx context.Context, root, dir string) *ignoreRuleset {
+func (l *FS) loadIgnoreRules(ctx context.Context, root, dir string) *ignoreRuleset {
 	var dirs []string
 	for cur := dir; ; cur = pathutil.DirOf(cur) {
 		dirs = append(dirs, cur)
@@ -172,7 +172,7 @@ func (l *LocalizeFS) loadIgnoreRules(ctx context.Context, root, dir string) *ign
 	return set
 }
 
-func (l *LocalizeFS) repoRoot(ctx context.Context, dir string) (string, bool) {
+func (l *FS) repoRoot(ctx context.Context, dir string) (string, bool) {
 	l.ignoreMu.Lock()
 	root, ok := l.repoRoots[dir]
 	l.ignoreMu.Unlock()
@@ -204,7 +204,7 @@ func (l *LocalizeFS) repoRoot(ctx context.Context, dir string) (string, bool) {
 	return "", false
 }
 
-func (l *LocalizeFS) hasGitMarker(ctx context.Context, dir string) bool {
+func (l *FS) hasGitMarker(ctx context.Context, dir string) bool {
 	if l.Inner != nil {
 		if dirIno, ok := l.resolveRemoteDir(ctx, dir); ok {
 			if _, err := l.Inner.Lookup(ctx, dirIno, ".git"); err == nil {
@@ -222,7 +222,7 @@ func (l *LocalizeFS) hasGitMarker(ctx context.Context, dir string) bool {
 
 // resolveRemoteDir resolves a canonical directory viewPath to its remote
 // directory inode using dirCache and walking missing segments via Inner.Lookup.
-func (l *LocalizeFS) resolveRemoteDir(ctx context.Context, dirPath string) (uint64, bool) {
+func (l *FS) resolveRemoteDir(ctx context.Context, dirPath string) (uint64, bool) {
 	if l.Inner == nil {
 		return 0, false
 	}
@@ -258,7 +258,7 @@ func (l *LocalizeFS) resolveRemoteDir(ctx context.Context, dirPath string) (uint
 	return curIno, true
 }
 
-func (l *LocalizeFS) readIgnoreFile(ctx context.Context, viewPath string, allowOverlayFallback bool) (string, bool) {
+func (l *FS) readIgnoreFile(ctx context.Context, viewPath string, allowOverlayFallback bool) (string, bool) {
 	l.ignoreMu.Lock()
 	cached, ok := l.ignoreFiles[viewPath]
 	l.ignoreMu.Unlock()
@@ -287,7 +287,7 @@ func (l *LocalizeFS) readIgnoreFile(ctx context.Context, viewPath string, allowO
 	return body, exists
 }
 
-func (l *LocalizeFS) fetchInnerIgnoreFile(ctx context.Context, viewPath string) (string, bool) {
+func (l *FS) fetchInnerIgnoreFile(ctx context.Context, viewPath string) (string, bool) {
 	if l.Inner == nil {
 		return "", false
 	}
@@ -342,7 +342,7 @@ func isGitMarkerOrIgnoreName(name string) bool {
 	return name == ".gitignore" || name == ".git" || name == "exclude"
 }
 
-func (l *LocalizeFS) trackIgnoreFileIno(ino uint64, viewPath string) {
+func (l *FS) trackIgnoreFileIno(ino uint64, viewPath string) {
 	if IsLocalIno(ino) || !isGitIgnoreFileName(viewPath) {
 		return
 	}
@@ -354,7 +354,7 @@ func (l *LocalizeFS) trackIgnoreFileIno(ino uint64, viewPath string) {
 	l.ignoreMu.Unlock()
 }
 
-func (l *LocalizeFS) isTrackedIgnoreFileIno(ino uint64) bool {
+func (l *FS) isTrackedIgnoreFileIno(ino uint64) bool {
 	if IsLocalIno(ino) {
 		return false
 	}
@@ -364,7 +364,7 @@ func (l *LocalizeFS) isTrackedIgnoreFileIno(ino uint64) bool {
 	return ok
 }
 
-func (l *LocalizeFS) invalidateIfGitIgnoreIno(ino uint64) {
+func (l *FS) invalidateIfGitIgnoreIno(ino uint64) {
 	if IsLocalIno(ino) {
 		return
 	}
@@ -377,7 +377,7 @@ func (l *LocalizeFS) invalidateIfGitIgnoreIno(ino uint64) {
 	l.ignoreMu.Unlock()
 }
 
-func (l *LocalizeFS) invalidateGitIgnoreForPath(viewPath string, maybeDir bool) {
+func (l *FS) invalidateGitIgnoreForPath(viewPath string, maybeDir bool) {
 	base := pathutil.BaseName(viewPath)
 	if !maybeDir && !isGitMarkerOrIgnoreName(base) && !strings.Contains(viewPath, "/.git/") {
 		return
@@ -406,7 +406,7 @@ func (l *LocalizeFS) invalidateGitIgnoreForPath(viewPath string, maybeDir bool) 
 	l.ignoreMu.Unlock()
 }
 
-func (l *LocalizeFS) invalidateGitIgnoreAll() {
+func (l *FS) invalidateGitIgnoreAll() {
 	l.ignoreMu.Lock()
 	clear(l.repoRoots)
 	clear(l.ignoreFiles)
@@ -415,7 +415,7 @@ func (l *LocalizeFS) invalidateGitIgnoreAll() {
 	l.ignoreMu.Unlock()
 }
 
-func (l *LocalizeFS) onInnerEvent(ev inofs.CacheEvent) {
+func (l *FS) onInnerEvent(ev inofs.CacheEvent) {
 	switch ev.Kind {
 	case inofs.EventResetAll:
 		l.invalidateGitIgnoreAll()

@@ -10,12 +10,10 @@ import (
 
 /* Sparse Lseek (SEEK_DATA / SEEK_HOLE) and Coherent CopyFileRange */
 
-const copyRangeChunkBytes = 256 * 1024
-
 // Lseek implements inofs.LseekFS with full coherence across uncommitted dirty
 // writeback buffers, in-flight uploads, unmaterialized temp nodes, and pending
 // truncations.
-func (w *WritebackFS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
+func (w *FS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
 	if offset < 0 || (whence != inofs.SeekData && whence != inofs.SeekHole) {
 		return 0, inofs.ErrInvalid
 	}
@@ -181,8 +179,8 @@ func rangeCovering(ranges []byteRange, pos int64) (int64, bool) {
 // CopyFileRange implements inofs.CopyRangeFS. Clean real inodes and large
 // copies (>= StreamingChunkBytes) delegate to Inner so remote backends can
 // perform extent-deduped server-side copies; smaller or dirty/temp-inode copies
-// execute coherently through WritebackFS's own ReadAt/WriteAt buffers.
-func (w *WritebackFS) CopyFileRange(
+// execute coherently through FS's own ReadAt/WriteAt buffers.
+func (w *FS) CopyFileRange(
 	ctx context.Context,
 	srcIno uint64,
 	srcOff int64,
@@ -245,97 +243,13 @@ func (w *WritebackFS) CopyFileRange(
 		return inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
 	}
 
-	return w.copyFileRangeBuffered(ctx, srcIno, srcOff, dstIno, dstOff, length)
-}
-
-func (w *WritebackFS) copyFileRangeBuffered(
-	ctx context.Context,
-	srcIno uint64,
-	srcOff int64,
-	dstIno uint64,
-	dstOff int64,
-	length int64,
-) (int64, error) {
-	srcAttr, err := w.GetAttr(ctx, srcIno)
-	if err != nil {
-		return 0, err
-	}
-	if srcAttr.Kind == inofs.KindDir {
-		return 0, inofs.ErrIsDir
-	}
-	dstAttr, err := w.GetAttr(ctx, dstIno)
-	if err != nil {
-		return 0, err
-	}
-	if dstAttr.Kind == inofs.KindDir {
-		return 0, inofs.ErrIsDir
-	}
-	if srcOff >= srcAttr.Size {
-		return 0, nil
-	}
-
-	toCopy := min(length, srcAttr.Size-srcOff)
-	bufSize := int(min(toCopy, int64(copyRangeChunkBytes)))
-	pb, buf := ioBufPool.get(bufSize)
-	defer ioBufPool.put(pb)
-
-	w.mu.Lock()
-	sameInode := w.resolveInoLocked(srcIno) == w.resolveInoLocked(dstIno)
-	w.mu.Unlock()
-
-	// Copy backwards when overlapping forward within the same inode so earlier
-	// writes do not clobber unread source bytes.
-	if sameInode && dstOff > srcOff && dstOff < srcOff+toCopy {
-		var copied int64
-		for remaining := toCopy; remaining > 0; {
-			step := min(remaining, int64(len(buf)))
-			rel := remaining - step
-			n, rerr := w.ReadAt(ctx, srcIno, srcOff+rel, buf[:step])
-			if rerr != nil {
-				return copied, rerr
-			}
-			if n == 0 {
-				break
-			}
-			wn, werr := w.WriteAt(ctx, dstIno, dstOff+rel, buf[:n])
-			copied += int64(wn)
-			if werr != nil {
-				return copied, werr
-			}
-			if wn < n {
-				break
-			}
-			remaining -= int64(n)
-		}
-		return copied, nil
-	}
-
-	var copied int64
-	for copied < toCopy {
-		want := min(toCopy-copied, int64(len(buf)))
-		n, rerr := w.ReadAt(ctx, srcIno, srcOff+copied, buf[:want])
-		if rerr != nil {
-			return copied, rerr
-		}
-		if n == 0 {
-			break
-		}
-		wn, werr := w.WriteAt(ctx, dstIno, dstOff+copied, buf[:n])
-		copied += int64(wn)
-		if werr != nil {
-			return copied, werr
-		}
-		if wn < n {
-			break
-		}
-	}
-	return copied, nil
+	return inofs.CopyFileRangeFallback(ctx, w, resSrc, srcOff, resDst, dstOff, length)
 }
 
 // ReadDirPage streams directory pages directly from Inner when dir has no
 // pending deferred temp creates/deletes, patching any dirty file size/meta
 // overlays onto the returned page in O(len(page)).
-func (w *WritebackFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
 	w.mu.Lock()
 	resDir := w.resolveInoLocked(ino)
 	hasPendingDirMut := IsTempIno(resDir)

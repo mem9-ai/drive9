@@ -11,12 +11,14 @@ import (
 	"fmt"
 	"io"
 	iofs "io/fs"
+	"math"
 	"os"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -25,12 +27,13 @@ import (
 	"github.com/mem9-ai/drive9/pkg/pathutil"
 )
 
-/* LocalizeFS Layer */
+/* FS Layer */
 
-// LocalizeFS wraps an inner inofs.Filesystem with a bit-partitioned host-disk
-// local overlay ([LocalInoBit, 1<<60)), disk quota enforcement, a transient
-// SQLite -shm sidecar plane, and hybrid directory merging.
-type LocalizeFS struct {
+// FS wraps an inner inofs.Filesystem with a bit-partitioned host-disk
+// local overlay ([inofs.LocalInoBase, inofs.LocalInoEnd)), disk quota
+// enforcement, a transient SQLite -shm sidecar plane, and hybrid directory
+// merging.
+type FS struct {
 	inofs.BaseFS
 
 	cfg       Config
@@ -55,27 +58,29 @@ type LocalizeFS struct {
 	ignoreSets     map[string]*ignoreRuleset
 	ignoreFileInos map[uint64]string
 
+	lockOwnersMu    sync.Mutex
+	localLockOwners map[uint64]map[uint64]struct{}
+
 	unsubMu sync.Mutex
 	unsub   func()
 }
 
 var (
-	_ inofs.Filesystem   = (*LocalizeFS)(nil)
-	_ inofs.SpecialFS    = (*LocalizeFS)(nil)
-	_ inofs.FallocateFS  = (*LocalizeFS)(nil)
-	_ inofs.AccessFS     = (*LocalizeFS)(nil)
-	_ inofs.LseekFS      = (*LocalizeFS)(nil)
-	_ inofs.CopyRangeFS  = (*LocalizeFS)(nil)
-	_ inofs.DirStreamFS  = (*LocalizeFS)(nil)
-	_ inofs.BatchCreator = (*LocalizeFS)(nil)
-	_ inofs.BatchWriter  = (*LocalizeFS)(nil)
-	_ inofs.BatchReader  = (*LocalizeFS)(nil)
+	_ inofs.Filesystem  = (*FS)(nil)
+	_ inofs.XattrFS     = (*FS)(nil)
+	_ inofs.SpecialFS   = (*FS)(nil)
+	_ inofs.LockFS      = (*FS)(nil)
+	_ inofs.FallocateFS = (*FS)(nil)
+	_ inofs.AccessFS    = (*FS)(nil)
+	_ inofs.LseekFS     = (*FS)(nil)
+	_ inofs.CopyRangeFS = (*FS)(nil)
+	_ inofs.DirStreamFS = (*FS)(nil)
 )
 
-// New constructs a LocalizeFS wrapping inner with cfg. The persistent overlay
+// New constructs a localize FS wrapping inner with cfg. The persistent overlay
 // directory (<LocalRoot>/overlay) is created and its quota initialized when
 // LocalRoot is set and either pattern rules or DeclarativeLocal are active.
-func New(inner inofs.Filesystem, cfg Config) (*LocalizeFS, error) {
+func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 	log := cfg.Logger
 	if log == nil {
 		log = logger.L()
@@ -104,14 +109,13 @@ func New(inner inofs.Filesystem, cfg Config) (*LocalizeFS, error) {
 		}
 	}
 
-	l := &LocalizeFS{
+	l := &FS{
 		BaseFS:           inofs.BaseFS{Inner: inner},
 		cfg:              cfg,
 		log:              log,
 		policy:           policy,
 		overlay:          ov,
 		transient:        tr,
-		localNodes:       newLocalTable(),
 		dirs:             newDirCache(),
 		openDBs:          make(map[string]int),
 		unlinked:         make(map[string]bool),
@@ -120,7 +124,9 @@ func New(inner inofs.Filesystem, cfg Config) (*LocalizeFS, error) {
 		ignoreFiles:      make(map[string]cachedIgnoreFile),
 		ignoreSets:       make(map[string]*ignoreRuleset),
 		ignoreFileInos:   make(map[uint64]string),
+		localLockOwners:  make(map[uint64]map[uint64]struct{}),
 	}
+	l.localNodes = newLocalTable(l.releaseLocalLocks)
 
 	if inner != nil {
 		if evSource, ok := inofs.As[inofs.EventSource](inner); ok {
@@ -132,37 +138,37 @@ func New(inner inofs.Filesystem, cfg Config) (*LocalizeFS, error) {
 
 // OverlayRoot returns the persistent host-disk overlay directory path
 // (<LocalRoot>/overlay), or empty string if LocalRoot was blank.
-func (l *LocalizeFS) OverlayRoot() string {
+func (l *FS) OverlayRoot() string {
 	return l.overlay.Root()
 }
 
 // TransientOverlayRoot returns the transient sidecar backing directory path,
 // or empty string if the transient plane is disabled.
-func (l *LocalizeFS) TransientOverlayRoot() string {
+func (l *FS) TransientOverlayRoot() string {
 	return l.transient.Root()
 }
 
 // OverlayQuotaUsed reports the bytes currently accounted to the persistent
 // overlay quota (0 when quota is disabled).
-func (l *LocalizeFS) OverlayQuotaUsed() int64 {
+func (l *FS) OverlayQuotaUsed() int64 {
 	return l.overlay.Quota().Used()
 }
 
 // OverlayQuotaRefusals reports how many local writes were refused by quota.
-func (l *LocalizeFS) OverlayQuotaRefusals() int64 {
+func (l *FS) OverlayQuotaRefusals() int64 {
 	return l.overlay.Quota().Refusals()
 }
 
 /* Routing Helpers */
 
-func (l *LocalizeFS) overlayForPlane(plane localPlane) *overlay {
+func (l *FS) overlayForPlane(plane localPlane) *overlay {
 	if plane == planeTransient {
 		return l.transient
 	}
 	return l.overlay
 }
 
-func (l *LocalizeFS) mightClassifyLocal(ctx context.Context, viewPath string) bool {
+func (l *FS) mightClassifyLocal(ctx context.Context, viewPath string) bool {
 	if l.overlay == nil || reservedViewPath(viewPath) {
 		return false
 	}
@@ -172,7 +178,7 @@ func (l *LocalizeFS) mightClassifyLocal(ctx context.Context, viewPath string) bo
 	return l.cfg.DeclarativeLocal != nil && l.cfg.DeclarativeLocal(ctx, viewPath)
 }
 
-func (l *LocalizeFS) classifiesLocal(ctx context.Context, viewPath string, dirHint bool) bool {
+func (l *FS) classifiesLocal(ctx context.Context, viewPath string, dirHint bool) bool {
 	if l.overlay == nil || reservedViewPath(viewPath) {
 		return false
 	}
@@ -187,7 +193,7 @@ func (l *LocalizeFS) classifiesLocal(ctx context.Context, viewPath string, dirHi
 	return l.cfg.DeclarativeLocal != nil && l.cfg.DeclarativeLocal(ctx, viewPath)
 }
 
-func (l *LocalizeFS) overlayFor(ctx context.Context, viewPath string, dirHint bool) (*overlay, localPlane) {
+func (l *FS) overlayFor(ctx context.Context, viewPath string, dirHint bool) (*overlay, localPlane) {
 	if tr := l.transientFor(viewPath, dirHint); tr != nil {
 		return tr, planeTransient
 	}
@@ -197,7 +203,7 @@ func (l *LocalizeFS) overlayFor(ctx context.Context, viewPath string, dirHint bo
 	return nil, planeRemote
 }
 
-func (l *LocalizeFS) targetOverlayFor(ctx context.Context, parent uint64, viewPath string, dirHint bool) (*overlay, localPlane) {
+func (l *FS) targetOverlayFor(ctx context.Context, parent uint64, viewPath string, dirHint bool) (*overlay, localPlane) {
 	if ov, plane := l.overlayFor(ctx, viewPath, dirHint); ov != nil {
 		return ov, plane
 	}
@@ -214,7 +220,7 @@ func (l *LocalizeFS) targetOverlayFor(ctx context.Context, parent uint64, viewPa
 	return nil, planeRemote
 }
 
-func (l *LocalizeFS) attrFromLocalInfo(ino uint64, info iofs.FileInfo) inofs.Attr {
+func (l *FS) attrFromLocalInfo(ino uint64, info iofs.FileInfo) inofs.Attr {
 	attr := inofs.Attr{
 		Ino:      ino,
 		Kind:     kindFromFileInfo(info),
@@ -232,7 +238,7 @@ func reservedViewPath(viewPath string) bool {
 
 /* Core inofs.Filesystem Implementation */
 
-func (l *LocalizeFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+func (l *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
 	if IsLocalIno(parent) {
 		return l.lookupInLocalDir(ctx, parent, name)
 	}
@@ -299,7 +305,7 @@ func (l *LocalizeFS) Lookup(ctx context.Context, parent uint64, name string) (in
 	return attr, nil
 }
 
-func (l *LocalizeFS) lookupInLocalDir(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+func (l *FS) lookupInLocalDir(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
 	snap, ok := l.localNodes.snapshot(parent)
 	if !ok || snap.path == "" {
 		return inofs.Attr{}, inofs.ErrNotFound
@@ -366,7 +372,7 @@ func (l *LocalizeFS) lookupInLocalDir(ctx context.Context, parent uint64, name s
 	return l.attrFromLocalInfo(ino, info), nil
 }
 
-func (l *LocalizeFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+func (l *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	if !IsLocalIno(ino) {
 		return l.BaseFS.GetAttr(ctx, ino)
 	}
@@ -394,7 +400,7 @@ func (l *LocalizeFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error
 		}
 	}
 	if snap.openAny != nil {
-		info, err := snap.openAny.file.Stat()
+		info, err := snap.openAny.stat()
 		if err != nil {
 			return inofs.Attr{}, mapOSError(err)
 		}
@@ -405,7 +411,7 @@ func (l *LocalizeFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error
 	return inofs.Attr{}, inofs.ErrNotFound
 }
 
-func (l *LocalizeFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
+func (l *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
 	if !IsLocalIno(ino) {
 		attr, err := l.BaseFS.SetAttr(ctx, ino, req)
 		if err == nil && req.Size != nil {
@@ -503,13 +509,13 @@ func (l *LocalizeFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrR
 		if snap.path != "" {
 			err := ov.Chmod(snap.path, targetMode)
 			if errors.Is(err, os.ErrNotExist) && snap.openAny != nil {
-				err = snap.openAny.file.Chmod(posixFileMode(targetMode))
+				err = snap.openAny.chmod(targetMode)
 			}
 			if err != nil {
 				return inofs.Attr{}, mapOSError(err)
 			}
 		} else {
-			if err := snap.openAny.file.Chmod(posixFileMode(targetMode)); err != nil {
+			if err := snap.openAny.chmod(targetMode); err != nil {
 				return inofs.Attr{}, mapOSError(err)
 			}
 		}
@@ -527,13 +533,13 @@ func (l *LocalizeFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrR
 		if snap.path != "" {
 			err := ov.Lchown(snap.path, uid, gid)
 			if errors.Is(err, os.ErrNotExist) && snap.openAny != nil {
-				err = snap.openAny.file.Chown(uid, gid)
+				err = snap.openAny.chown(uid, gid)
 			}
 			if err != nil {
 				return inofs.Attr{}, mapOSError(err)
 			}
 		} else {
-			if err := snap.openAny.file.Chown(uid, gid); err != nil {
+			if err := snap.openAny.chown(uid, gid); err != nil {
 				return inofs.Attr{}, mapOSError(err)
 			}
 		}
@@ -559,7 +565,7 @@ func (l *LocalizeFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrR
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					if snap.openAny != nil {
-						_ = futimesLocal(snap.openAny.file, atime, mtime)
+						_ = snap.openAny.futimes(atime, mtime)
 					} else if !l.wasUnlinked(snap.path) {
 						return inofs.Attr{}, mapOSError(err)
 					}
@@ -568,7 +574,7 @@ func (l *LocalizeFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrR
 				}
 			}
 		} else if snap.openAny != nil {
-			_ = futimesLocal(snap.openAny.file, atime, mtime)
+			_ = snap.openAny.futimes(atime, mtime)
 		}
 	}
 
@@ -578,7 +584,7 @@ func (l *LocalizeFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrR
 	return l.GetAttr(ctx, ino)
 }
 
-func (l *LocalizeFS) truncateLocalPath(ov *overlay, viewPath string, newSize int64) error {
+func (l *FS) truncateLocalPath(ov *overlay, viewPath string, newSize int64) error {
 	unlock := func() {}
 	if ov.Quota() != nil {
 		unlock = ov.ReplaceLock(viewPath)
@@ -598,7 +604,7 @@ func (l *LocalizeFS) truncateLocalPath(ov *overlay, viewPath string, newSize int
 	return nil
 }
 
-func (l *LocalizeFS) truncateLocalOpenFile(ov *overlay, openWritable, openAny *localFile, newSize int64) error {
+func (l *FS) truncateLocalOpenFile(ov *overlay, openWritable, openAny *localFile, newSize int64) error {
 	target := openWritable
 	if target == nil {
 		target = openAny
@@ -606,19 +612,10 @@ func (l *LocalizeFS) truncateLocalOpenFile(ov *overlay, openWritable, openAny *l
 	if target == nil {
 		return inofs.ErrNotFound
 	}
-	res, err := ov.AdmitFileResize(target.file, newSize)
-	if err != nil {
-		return mapOSError(err)
-	}
-	if err := target.file.Truncate(newSize); err != nil {
-		ov.ReconcileResize(res)
-		return mapOSError(err)
-	}
-	ov.ResolveCharge(res.charge, res.admitted)
-	return nil
+	return target.truncate(ov, newSize)
 }
 
-func (l *LocalizeFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+func (l *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
 	if IsLocalIno(ino) {
 		return l.readLocalDir(ctx, ino)
 	}
@@ -724,7 +721,7 @@ func (l *LocalizeFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry,
 	return out, nil
 }
 
-func (l *LocalizeFS) readLocalDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+func (l *FS) readLocalDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
 	snap, ok := l.localNodes.snapshot(ino)
 	if !ok || snap.path == "" {
 		return nil, inofs.ErrNotFound
@@ -793,7 +790,7 @@ func (l *LocalizeFS) readLocalDir(ctx context.Context, ino uint64) ([]inofs.DirE
 	return out, nil
 }
 
-func (l *LocalizeFS) ReadLink(ctx context.Context, ino uint64) (string, error) {
+func (l *FS) ReadLink(ctx context.Context, ino uint64) (string, error) {
 	if !IsLocalIno(ino) {
 		return l.BaseFS.ReadLink(ctx, ino)
 	}
@@ -808,7 +805,7 @@ func (l *LocalizeFS) ReadLink(ctx context.Context, ino uint64) (string, error) {
 	return target, nil
 }
 
-func (l *LocalizeFS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
+func (l *FS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, nil, err
 	}
@@ -903,7 +900,7 @@ func openOverlayFileWithWritebackUpgrade(ov *overlay, viewPath string, openFlags
 	return file, openFlags, err
 }
 
-func (l *LocalizeFS) createLocal(ov *overlay, plane localPlane, viewPath string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
+func (l *FS) createLocal(ov *overlay, plane localPlane, viewPath string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
 	openFlags := (int(flags) &^ os.O_APPEND) | os.O_CREATE
 	if flags == 0 {
 		openFlags = os.O_RDWR | os.O_CREATE
@@ -949,7 +946,7 @@ func (l *LocalizeFS) createLocal(ov *overlay, plane localPlane, viewPath string,
 	return l.attrFromLocalInfo(ino, info), lf, nil
 }
 
-func (l *LocalizeFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
+func (l *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
 	if IsLocalIno(ino) {
 		return l.openLocal(ino, flags)
 	}
@@ -980,7 +977,7 @@ func (l *LocalizeFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.
 	}, nil
 }
 
-func (l *LocalizeFS) openLocal(ino uint64, flags uint32) (inofs.File, error) {
+func (l *FS) openLocal(ino uint64, flags uint32) (inofs.File, error) {
 	snap, ok := l.localNodes.snapshot(ino)
 	if !ok {
 		return nil, inofs.ErrNotFound
@@ -1027,7 +1024,7 @@ func (l *LocalizeFS) openLocal(ino uint64, flags uint32) (inofs.File, error) {
 	return lf, nil
 }
 
-func (l *LocalizeFS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
+func (l *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, err
 	}
@@ -1084,7 +1081,7 @@ func (l *LocalizeFS) Mkdir(ctx context.Context, parent uint64, name string, mode
 	return attr, err
 }
 
-func (l *LocalizeFS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
+func (l *FS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, err
 	}
@@ -1136,7 +1133,7 @@ func (l *LocalizeFS) Symlink(ctx context.Context, parent uint64, name, target st
 	return attr, err
 }
 
-func (l *LocalizeFS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
+func (l *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
 	if err := inofs.ValidateName(newName); err != nil {
 		return inofs.Attr{}, err
 	}
@@ -1192,7 +1189,7 @@ func (l *LocalizeFS) Link(ctx context.Context, ino, newParent uint64, newName st
 	return l.attrFromLocalInfo(ino, info), nil
 }
 
-func (l *LocalizeFS) Unlink(ctx context.Context, parent uint64, name string) error {
+func (l *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 	if err := inofs.ValidateName(name); err != nil {
 		return err
 	}
@@ -1269,7 +1266,7 @@ func (l *LocalizeFS) Unlink(ctx context.Context, parent uint64, name string) err
 	return nil
 }
 
-func (l *LocalizeFS) Rmdir(ctx context.Context, parent uint64, name string) error {
+func (l *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	if err := inofs.ValidateName(name); err != nil {
 		return err
 	}
@@ -1336,7 +1333,7 @@ func (l *LocalizeFS) Rmdir(ctx context.Context, parent uint64, name string) erro
 	return nil
 }
 
-func (l *LocalizeFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+func (l *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
 	if !IsLocalIno(ino) {
 		return l.BaseFS.ReadAt(ctx, ino, off, dst)
 	}
@@ -1372,7 +1369,7 @@ func (l *LocalizeFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []by
 	return n, nil
 }
 
-func (l *LocalizeFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
+func (l *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
 	if !IsLocalIno(ino) {
 		n, err := l.BaseFS.WriteAt(ctx, ino, off, data)
 		if err == nil {
@@ -1417,7 +1414,7 @@ func (l *LocalizeFS) WriteAt(ctx context.Context, ino uint64, off int64, data []
 	return n, nil
 }
 
-func (l *LocalizeFS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
+func (l *FS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
 	if !IsLocalIno(ino) {
 		return l.BaseFS.Fsync(ctx, ino, dataSync)
 	}
@@ -1434,7 +1431,7 @@ func (l *LocalizeFS) Fsync(ctx context.Context, ino uint64, dataSync bool) error
 	return mapOSError(l.overlayForPlane(snap.plane).SyncDir(snap.path))
 }
 
-func (l *LocalizeFS) FsyncDir(ctx context.Context, ino uint64) error {
+func (l *FS) FsyncDir(ctx context.Context, ino uint64) error {
 	if !IsLocalIno(ino) {
 		return l.BaseFS.FsyncDir(ctx, ino)
 	}
@@ -1453,7 +1450,7 @@ func (l *LocalizeFS) FsyncDir(ctx context.Context, ino uint64) error {
 	return mapOSError(ov.SyncDir(snap.path))
 }
 
-func (l *LocalizeFS) Flush(ctx context.Context, ino uint64) error {
+func (l *FS) Flush(ctx context.Context, ino uint64) error {
 	if !IsLocalIno(ino) {
 		return l.BaseFS.Flush(ctx, ino)
 	}
@@ -1465,15 +1462,7 @@ func (l *LocalizeFS) Flush(ctx context.Context, ino uint64) error {
 
 /* Lifecycle and ViewSwitch / Reexec Gates */
 
-func (l *LocalizeFS) Start(ctx context.Context) error {
-	return l.BaseFS.Start(ctx)
-}
-
-func (l *LocalizeFS) Drain(ctx context.Context) error {
-	return l.BaseFS.Drain(ctx)
-}
-
-func (l *LocalizeFS) Stop(ctx context.Context) error {
+func (l *FS) Stop(ctx context.Context) error {
 	l.unsubMu.Lock()
 	unsub := l.unsub
 	l.unsub = nil
@@ -1482,6 +1471,7 @@ func (l *LocalizeFS) Stop(ctx context.Context) error {
 		unsub()
 	}
 	l.localNodes.closeAllOpenFiles()
+	l.releaseAllLocalLocks()
 	l.clearTransientRoot()
 	return l.BaseFS.Stop(ctx)
 }
@@ -1489,7 +1479,7 @@ func (l *LocalizeFS) Stop(ctx context.Context) error {
 // ReexecRefusal reports overlay state a process re-exec would strand. An
 // enabled persistent overlay refuses re-exec; otherwise ViewSwitchRefusal is
 // consulted for open handles and transient entries.
-func (l *LocalizeFS) ReexecRefusal() (string, int) {
+func (l *FS) ReexecRefusal() (string, int) {
 	if l.overlay != nil {
 		return "user/profile local overlay is enabled", 1
 	}
@@ -1499,7 +1489,7 @@ func (l *LocalizeFS) ReexecRefusal() (string, int) {
 // ViewSwitchRefusal permits ordinary disk-backed persistent overlay files to
 // remain across a view switch, refusing only when open handles or transient
 // sidecar state would be stranded.
-func (l *LocalizeFS) ViewSwitchRefusal() (string, int) {
+func (l *FS) ViewSwitchRefusal() (string, int) {
 	openLocal := l.localNodes.openHandleCount()
 	l.openDBMu.Lock()
 	openDB := len(l.openDBs)
@@ -1521,7 +1511,7 @@ func (l *LocalizeFS) ViewSwitchRefusal() (string, int) {
 
 /* Optional Interface Implementations */
 
-func (l *LocalizeFS) Mknod(ctx context.Context, parent uint64, name string, mode uint32, rdev uint32) (inofs.Attr, error) {
+func (l *FS) Mknod(ctx context.Context, parent uint64, name string, mode uint32, rdev uint32) (inofs.Attr, error) {
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, err
 	}
@@ -1566,11 +1556,11 @@ func (l *LocalizeFS) Mknod(ctx context.Context, parent uint64, name string, mode
 	return l.attrFromLocalInfo(ino, info), nil
 }
 
-func (l *LocalizeFS) forwardMknod(ctx context.Context, parent uint64, name string, mode uint32, rdev uint32) (inofs.Attr, error) {
+func (l *FS) forwardMknod(ctx context.Context, parent uint64, name string, mode uint32, rdev uint32) (inofs.Attr, error) {
 	if l.Inner == nil {
 		return inofs.Attr{}, inofs.ErrNoSys
 	}
-	if sp, ok := inofs.As[inofs.SpecialFS](l.Inner); ok {
+	if sp, ok := l.Inner.(inofs.SpecialFS); ok {
 		return sp.Mknod(ctx, parent, name, mode, rdev)
 	}
 	if inofs.KindFromMode(mode) == inofs.KindRegular {
@@ -1584,7 +1574,176 @@ func (l *LocalizeFS) forwardMknod(ctx context.Context, parent uint64, name strin
 	return inofs.Attr{}, inofs.ErrNoSys
 }
 
-func (l *LocalizeFS) Access(ctx context.Context, ino uint64, mask uint32) error {
+func (l *FS) GetXattr(ctx context.Context, ino uint64, name string) ([]byte, error) {
+	if !IsLocalIno(ino) {
+		if xfs, ok := inofs.As[inofs.XattrFS](l.Inner); ok {
+			return xfs.GetXattr(ctx, ino, name)
+		}
+	}
+	if _, err := l.GetAttr(ctx, ino); err != nil {
+		return nil, err
+	}
+	if name == "" {
+		return nil, inofs.ErrInvalid
+	}
+	return nil, inofs.ErrNoAttr
+}
+
+func (l *FS) SetXattr(ctx context.Context, ino uint64, name string, value []byte, flags uint32) error {
+	if !IsLocalIno(ino) {
+		if xfs, ok := inofs.As[inofs.XattrFS](l.Inner); ok {
+			return xfs.SetXattr(ctx, ino, name, value, flags)
+		}
+	}
+	if _, err := l.GetAttr(ctx, ino); err != nil {
+		return err
+	}
+	if name == "" {
+		return inofs.ErrInvalid
+	}
+	return inofs.ErrNotSup
+}
+
+func (l *FS) ListXattr(ctx context.Context, ino uint64) ([]string, error) {
+	if !IsLocalIno(ino) {
+		if xfs, ok := inofs.As[inofs.XattrFS](l.Inner); ok {
+			return xfs.ListXattr(ctx, ino)
+		}
+	}
+	if _, err := l.GetAttr(ctx, ino); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+func (l *FS) RemoveXattr(ctx context.Context, ino uint64, name string) error {
+	if !IsLocalIno(ino) {
+		if xfs, ok := inofs.As[inofs.XattrFS](l.Inner); ok {
+			return xfs.RemoveXattr(ctx, ino, name)
+		}
+	}
+	if _, err := l.GetAttr(ctx, ino); err != nil {
+		return err
+	}
+	if name == "" {
+		return inofs.ErrInvalid
+	}
+	return inofs.ErrNoAttr
+}
+
+func (l *FS) GetLk(ctx context.Context, ino uint64, lk inofs.FileLock) (inofs.FileLock, bool, error) {
+	lfs, ok := inofs.As[inofs.LockFS](l.Inner)
+	if !ok {
+		return inofs.FileLock{}, false, inofs.ErrNoSys
+	}
+	if IsLocalIno(ino) {
+		if _, err := l.GetAttr(ctx, ino); err != nil {
+			return inofs.FileLock{}, false, err
+		}
+	}
+	return lfs.GetLk(ctx, ino, lk)
+}
+
+func (l *FS) SetLk(ctx context.Context, ino uint64, lk inofs.FileLock, blocking bool) error {
+	lfs, ok := inofs.As[inofs.LockFS](l.Inner)
+	if !ok {
+		return inofs.ErrNoSys
+	}
+	if !IsLocalIno(ino) {
+		return lfs.SetLk(ctx, ino, lk, blocking)
+	}
+	owner := lk.EffectiveOwner()
+	if lk.Type == inofs.LockUnlock {
+		err := lfs.SetLk(ctx, ino, lk, blocking)
+		if err == nil && lk.Start == 0 && lk.End == math.MaxUint64 {
+			l.lockOwnersMu.Lock()
+			if owners := l.localLockOwners[ino]; owners != nil {
+				delete(owners, owner)
+				if len(owners) == 0 {
+					delete(l.localLockOwners, ino)
+				}
+			}
+			l.lockOwnersMu.Unlock()
+		}
+		return err
+	}
+	if _, err := l.GetAttr(ctx, ino); err != nil {
+		return err
+	}
+	if err := lfs.SetLk(ctx, ino, lk, blocking); err != nil {
+		return err
+	}
+	l.lockOwnersMu.Lock()
+	if _, alive := l.localNodes.snapshot(ino); !alive {
+		l.lockOwnersMu.Unlock()
+		_ = lfs.SetLk(context.Background(), ino, inofs.FileLock{
+			Start: 0,
+			End:   math.MaxUint64,
+			Type:  inofs.LockUnlock,
+			Owner: owner,
+		}, false)
+		return inofs.ErrNotFound
+	}
+	if l.localLockOwners == nil {
+		l.localLockOwners = make(map[uint64]map[uint64]struct{})
+	}
+	owners := l.localLockOwners[ino]
+	if owners == nil {
+		owners = make(map[uint64]struct{}, 1)
+		l.localLockOwners[ino] = owners
+	}
+	owners[owner] = struct{}{}
+	l.lockOwnersMu.Unlock()
+	return nil
+}
+
+func (l *FS) releaseLocalLocks(ino uint64) {
+	l.lockOwnersMu.Lock()
+	owners := l.localLockOwners[ino]
+	delete(l.localLockOwners, ino)
+	l.lockOwnersMu.Unlock()
+	if len(owners) == 0 || l.Inner == nil {
+		return
+	}
+	lfs, ok := inofs.As[inofs.LockFS](l.Inner)
+	if !ok {
+		return
+	}
+	for owner := range owners {
+		_ = lfs.SetLk(context.Background(), ino, inofs.FileLock{
+			Start: 0,
+			End:   math.MaxUint64,
+			Type:  inofs.LockUnlock,
+			Owner: owner,
+		}, false)
+	}
+}
+
+func (l *FS) releaseAllLocalLocks() {
+	l.lockOwnersMu.Lock()
+	all := l.localLockOwners
+	l.localLockOwners = make(map[uint64]map[uint64]struct{})
+	l.lockOwnersMu.Unlock()
+	if len(all) == 0 || l.Inner == nil {
+		return
+	}
+	lfs, ok := inofs.As[inofs.LockFS](l.Inner)
+	if !ok {
+		return
+	}
+	for ino, owners := range all {
+		for owner := range owners {
+			_ = lfs.SetLk(context.Background(), ino, inofs.FileLock{
+				Start: 0,
+				End:   math.MaxUint64,
+				Type:  inofs.LockUnlock,
+				Owner: owner,
+			}, false)
+		}
+	}
+}
+
+func (l *FS) Access(ctx context.Context, ino uint64, mask uint32) error {
 	if !IsLocalIno(ino) {
 		return inofs.ForwardAccess(ctx, l.Inner, ino, mask)
 	}
@@ -1596,39 +1755,10 @@ func (l *LocalizeFS) Access(ctx context.Context, ino uint64, mask uint32) error 
 	if !ok {
 		return nil
 	}
-	m := mask & (inofs.AccessR | inofs.AccessW | inofs.AccessX)
-	if m == 0 {
-		return nil
-	}
-	if caller.UID == 0 {
-		if m&inofs.AccessX == 0 || attr.Kind == inofs.KindDir || attr.Mode&0o111 != 0 {
-			return nil
-		}
-		return inofs.ErrAccess
-	}
-	uid, gid := attr.UID, attr.GID
-	if !attr.HasOwner && uid == 0 && gid == 0 {
-		if l.cfg.DefaultUID != nil {
-			uid = *l.cfg.DefaultUID
-		}
-		if l.cfg.DefaultGID != nil {
-			gid = *l.cfg.DefaultGID
-		}
-	}
-	shift := uint32(0)
-	switch {
-	case caller.UID == uid:
-		shift = 6
-	case caller.GID == gid:
-		shift = 3
-	}
-	if ((attr.Mode >> shift) & m) != m {
-		return inofs.ErrAccess
-	}
-	return nil
+	return inofs.CheckAccess(attr, caller, mask, l.cfg.DefaultUID, l.cfg.DefaultGID, nil)
 }
 
-func (l *LocalizeFS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
+func (l *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
 	if !IsLocalIno(ino) {
 		if l.Inner == nil {
 			return inofs.ErrNoSys
@@ -1653,33 +1783,25 @@ func (l *LocalizeFS) Fallocate(ctx context.Context, ino uint64, off, length int6
 	}
 	ov := l.overlayForPlane(snap.plane)
 
-	var (
-		f        *os.File
-		closeF   bool
-		openPath string
-	)
 	if snap.openWritable != nil {
-		f = snap.openWritable.file
-		openPath = snap.path
-	} else if snap.path != "" {
-		var err error
-		f, err = ov.OpenFile(snap.path, os.O_RDWR, 0)
-		if err != nil {
-			return mapOSError(err)
+		err := snap.openWritable.fallocate(ov, snap.path, off, length, mode)
+		if !errors.Is(err, inofs.ErrStale) || snap.path == "" {
+			return err
 		}
-		closeF = true
-		openPath = snap.path
-	} else {
+	}
+	if snap.path == "" {
 		return inofs.ErrNotFound
 	}
-	if closeF {
-		defer func() { _ = f.Close() }()
+	f, err := ov.OpenFile(snap.path, os.O_RDWR, 0)
+	if err != nil {
+		return mapOSError(err)
 	}
+	defer func() { _ = f.Close() }()
 
 	if length == 0 {
-		info, err := f.Stat()
-		if err != nil {
-			return mapOSError(err)
+		info, serr := f.Stat()
+		if serr != nil {
+			return mapOSError(serr)
 		}
 		if info.IsDir() {
 			return inofs.ErrIsDir
@@ -1690,9 +1812,9 @@ func (l *LocalizeFS) Fallocate(ctx context.Context, ino uint64, off, length int6
 	// Enforce byte quota and free-space floor when fallocate may grow the file.
 	if mode&inofs.FallocPunchHole == 0 && mode&inofs.FallocKeepSize == 0 {
 		end := off + length
-		res, err := ov.AdmitFileWrite(f, openPath, end, length)
-		if err != nil {
-			return mapOSError(err)
+		res, aerr := ov.AdmitFileWrite(f, snap.path, end, length)
+		if aerr != nil {
+			return mapOSError(aerr)
 		}
 		ferr := fallocateLocal(f, off, length, mode)
 		ov.SettleWrite(res)
@@ -1701,7 +1823,7 @@ func (l *LocalizeFS) Fallocate(ctx context.Context, ino uint64, off, length int6
 	return fallocateLocal(f, off, length, mode)
 }
 
-func (l *LocalizeFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+func (l *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
 	if !IsLocalIno(ino) && l.Inner != nil {
 		if ds, ok := l.Inner.(inofs.DirStreamFS); ok {
 			dirPath, hasPath := l.dirs.pathOf(ino)
@@ -1741,7 +1863,7 @@ func (l *LocalizeFS) ReadDirPage(ctx context.Context, ino uint64, cursor string,
 	return inofs.PaginateDirEntries(entries, cursor, limit)
 }
 
-func (l *LocalizeFS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
+func (l *FS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -1775,14 +1897,7 @@ func (l *LocalizeFS) Lseek(ctx context.Context, ino uint64, offset int64, whence
 	return 0, inofs.ErrNotFound
 }
 
-// plainFilesystem exposes only the core inofs.Filesystem methods so
-// inofs.ForwardCopyFileRange falls back to chunked ReadAt/WriteAt through l
-// without recursing back into LocalizeFS.CopyFileRange.
-type plainFilesystem struct {
-	inofs.Filesystem
-}
-
-func (l *LocalizeFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+func (l *FS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -1820,270 +1935,8 @@ func (l *LocalizeFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff in
 	if srcOff >= srcAttr.Size {
 		return 0, nil
 	}
-	wantLen := length
-	if avail := srcAttr.Size - srcOff; wantLen > avail {
-		wantLen = avail
-	}
-	if srcIno == dstIno && srcOff < dstOff && srcOff+wantLen > dstOff {
-		return l.copyFileRangeBackward(ctx, srcIno, srcOff, dstOff, wantLen)
-	}
-	return inofs.ForwardCopyFileRange(ctx, plainFilesystem{l}, srcIno, srcOff, dstIno, dstOff, wantLen)
-}
-
-func (l *LocalizeFS) copyFileRangeBackward(ctx context.Context, ino uint64, srcOff, dstOff, length int64) (int64, error) {
-	const copyBufSize = 256 * 1024
-	bufSize := copyBufSize
-	if length < int64(bufSize) {
-		bufSize = int(length)
-	}
-	buf := make([]byte, bufSize)
-	var copied int64
-	for rem := length; rem > 0; {
-		step := int64(len(buf))
-		if rem < step {
-			step = rem
-		}
-		pos := rem - step
-		n, rerr := l.ReadAt(ctx, ino, srcOff+pos, buf[:step])
-		if rerr != nil {
-			return copied, rerr
-		}
-		if n == 0 {
-			break
-		}
-		wn, werr := l.WriteAt(ctx, ino, dstOff+pos, buf[:n])
-		copied += int64(wn)
-		if werr != nil {
-			return copied, werr
-		}
-		rem -= step
-	}
-	return copied, nil
-}
-
-func (l *LocalizeFS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]inofs.BatchCreateResult, error) {
-	if l.Inner == nil {
-		return nil, inofs.ErrNoSys
-	}
-	if len(items) == 0 {
-		return nil, nil
-	}
-	hasLocal := false
-	if l.overlay != nil || l.transient != nil {
-		for _, item := range items {
-			if IsLocalIno(item.ParentIno) {
-				hasLocal = true
-				break
-			}
-			if parentPath, ok := l.dirs.pathOf(item.ParentIno); ok {
-				vp := joinDir(parentPath, item.Name)
-				if l.transientFor(vp, item.Kind == inofs.KindDir) != nil || l.mightClassifyLocal(ctx, vp) {
-					hasLocal = true
-					break
-				}
-			}
-		}
-	}
-	if !hasLocal {
-		results, err := inofs.ForwardBatchCreate(ctx, l.Inner, items)
-		for i, item := range items {
-			if err != nil || i >= len(results) || results[i].Err != nil {
-				continue
-			}
-			if parentPath, ok := l.dirs.pathOf(item.ParentIno); ok {
-				vp := joinDir(parentPath, item.Name)
-				if item.Kind == inofs.KindDir {
-					l.dirs.record(results[i].Attr.Ino, vp)
-				}
-				l.invalidateGitIgnoreForPath(vp, item.Kind == inofs.KindDir)
-			}
-		}
-		return results, err
-	}
-
-	results := make([]inofs.BatchCreateResult, len(items))
-	var remoteItems []inofs.BatchCreateItem
-	var remoteIdx []int
-	for i, item := range items {
-		isLocal := IsLocalIno(item.ParentIno)
-		if !isLocal {
-			if parentPath, ok := l.dirs.pathOf(item.ParentIno); ok {
-				vp := joinDir(parentPath, item.Name)
-				ov, _ := l.overlayFor(ctx, vp, item.Kind == inofs.KindDir)
-				isLocal = ov != nil
-			}
-		}
-		if isLocal {
-			results[i] = l.createSingleBatchItem(ctx, item)
-		} else {
-			remoteItems = append(remoteItems, item)
-			remoteIdx = append(remoteIdx, i)
-		}
-	}
-	if len(remoteItems) > 0 {
-		remRes, err := inofs.ForwardBatchCreate(ctx, l.Inner, remoteItems)
-		if err != nil {
-			return results, err
-		}
-		for j, r := range remRes {
-			idx := remoteIdx[j]
-			results[idx] = r
-			if r.Err == nil {
-				item := remoteItems[j]
-				if parentPath, ok := l.dirs.pathOf(item.ParentIno); ok {
-					vp := joinDir(parentPath, item.Name)
-					if item.Kind == inofs.KindDir {
-						l.dirs.record(r.Attr.Ino, vp)
-					}
-					l.invalidateGitIgnoreForPath(vp, item.Kind == inofs.KindDir)
-				}
-			}
-		}
-	}
-	return results, nil
-}
-
-func (l *LocalizeFS) createSingleBatchItem(ctx context.Context, item inofs.BatchCreateItem) inofs.BatchCreateResult {
-	switch item.Kind {
-	case inofs.KindDir:
-		attr, err := l.Mkdir(ctx, item.ParentIno, item.Name, item.Mode)
-		return inofs.BatchCreateResult{Attr: attr, Err: err}
-	case inofs.KindSymlink:
-		attr, err := l.Symlink(ctx, item.ParentIno, item.Name, item.Target)
-		return inofs.BatchCreateResult{Attr: attr, Err: err}
-	default:
-		flags := uint32(os.O_RDWR | os.O_CREATE)
-		if item.Exclusive {
-			flags |= uint32(os.O_EXCL)
-		}
-		attr, f, err := l.Create(ctx, item.ParentIno, item.Name, item.Mode, flags)
-		if err != nil {
-			return inofs.BatchCreateResult{Err: err}
-		}
-		if len(item.Data) > 0 {
-			if _, werr := f.WriteAt(ctx, 0, item.Data); werr != nil {
-				_ = f.Release(ctx)
-				return inofs.BatchCreateResult{Err: werr}
-			}
-		}
-		_ = f.Release(ctx)
-		if item.Mtime != nil {
-			if updated, serr := l.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Mtime: item.Mtime}); serr == nil {
-				attr = updated
-			}
-		} else if len(item.Data) > 0 {
-			if updated, gerr := l.GetAttr(ctx, attr.Ino); gerr == nil {
-				attr = updated
-			}
-		}
-		return inofs.BatchCreateResult{Attr: attr}
-	}
-}
-
-func (l *LocalizeFS) WriteSegments(ctx context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
-	if !IsLocalIno(ino) {
-		if l.Inner == nil {
-			return inofs.Attr{}, inofs.ErrNoSys
-		}
-		attr, err := inofs.ForwardWriteSegments(ctx, l.Inner, ino, segments, expectedSize)
-		if err == nil {
-			l.invalidateIfGitIgnoreIno(ino)
-		}
-		return attr, err
-	}
-	for _, seg := range segments {
-		if len(seg.Data) == 0 {
-			continue
-		}
-		if _, err := l.WriteAt(ctx, ino, seg.Offset, seg.Data); err != nil {
-			return inofs.Attr{}, err
-		}
-	}
-	if expectedSize != nil {
-		return l.SetAttr(ctx, ino, inofs.SetAttrRequest{Size: expectedSize})
-	}
-	return l.GetAttr(ctx, ino)
-}
-
-func (l *LocalizeFS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, error) {
-	if len(inos) == 0 {
-		return map[uint64][]byte{}, nil
-	}
-	var remoteInos, localInos []uint64
-	for _, ino := range inos {
-		if IsLocalIno(ino) {
-			localInos = append(localInos, ino)
-		} else {
-			remoteInos = append(remoteInos, ino)
-		}
-	}
-	if len(localInos) == 0 && l.Inner != nil {
-		if br, ok := inofs.As[inofs.BatchReader](l.Inner); ok {
-			return br.BatchRead(ctx, remoteInos)
-		}
-	}
-	out := make(map[uint64][]byte, len(inos))
-	if len(remoteInos) > 0 && l.Inner != nil {
-		if br, ok := inofs.As[inofs.BatchReader](l.Inner); ok {
-			rem, err := br.BatchRead(ctx, remoteInos)
-			if err != nil {
-				return nil, err
-			}
-			for k, v := range rem {
-				out[k] = v
-			}
-		} else {
-			for _, ino := range remoteInos {
-				data, err := readWholeInode(ctx, l.Inner, ino)
-				if err != nil {
-					if errors.Is(err, inofs.ErrNotFound) || errors.Is(err, inofs.ErrIsDir) {
-						continue
-					}
-					return nil, err
-				}
-				out[ino] = data
-			}
-		}
-	}
-	for _, ino := range localInos {
-		data, err := readWholeInode(ctx, l, ino)
-		if err != nil {
-			if errors.Is(err, inofs.ErrNotFound) || errors.Is(err, inofs.ErrIsDir) {
-				continue
-			}
-			return nil, err
-		}
-		out[ino] = data
-	}
-	return out, nil
-}
-
-func readWholeInode(ctx context.Context, fs inofs.Filesystem, ino uint64) ([]byte, error) {
-	attr, err := fs.GetAttr(ctx, ino)
-	if err != nil {
-		return nil, err
-	}
-	if attr.Kind == inofs.KindDir {
-		return nil, inofs.ErrIsDir
-	}
-	if attr.Size <= 0 {
-		return nil, nil
-	}
-	buf := make([]byte, attr.Size)
-	var off int64
-	for off < attr.Size {
-		n, rerr := fs.ReadAt(ctx, ino, off, buf[off:])
-		if n > 0 {
-			off += int64(n)
-		}
-		if rerr != nil {
-			return nil, rerr
-		}
-		if n == 0 {
-			break
-		}
-	}
-	return buf[:off], nil
+	wantLen := min(length, srcAttr.Size-srcOff)
+	return inofs.CopyFileRangeFallback(ctx, l, srcIno, srcOff, dstIno, dstOff, wantLen)
 }
 
 /* Open File Handles */
@@ -2092,7 +1945,7 @@ func readWholeInode(ctx context.Context, fs inofs.Filesystem, ino uint64) ([]byt
 // files, preserving native kernel deleted-open semantics when unlinked while
 // open.
 type localFile struct {
-	fs       *LocalizeFS
+	fs       *FS
 	ino      uint64
 	plane    localPlane
 	ov       *overlay
@@ -2129,6 +1982,89 @@ func (f *localFile) BackingFD() (uintptr, bool) {
 	return fd, true
 }
 
+func (f *localFile) stat() (iofs.FileInfo, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.released.Load() || f.file == nil {
+		return nil, inofs.ErrNotFound
+	}
+	return f.file.Stat()
+}
+
+func (f *localFile) chmod(mode uint32) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.released.Load() || f.file == nil {
+		return inofs.ErrNotFound
+	}
+	return f.file.Chmod(posixFileMode(mode))
+}
+
+func (f *localFile) chown(uid, gid int) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.released.Load() || f.file == nil {
+		return inofs.ErrNotFound
+	}
+	return f.file.Chown(uid, gid)
+}
+
+func (f *localFile) futimes(atime, mtime time.Time) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.released.Load() || f.file == nil {
+		return inofs.ErrNotFound
+	}
+	return futimesLocal(f.file, atime, mtime)
+}
+
+func (f *localFile) truncate(ov *overlay, newSize int64) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.released.Load() || f.file == nil {
+		return inofs.ErrNotFound
+	}
+	res, err := ov.AdmitFileResize(f.file, newSize)
+	if err != nil {
+		return mapOSError(err)
+	}
+	if err := f.file.Truncate(newSize); err != nil {
+		ov.ReconcileResize(res)
+		return mapOSError(err)
+	}
+	ov.ResolveCharge(res.charge, res.admitted)
+	return nil
+}
+
+func (f *localFile) fallocate(ov *overlay, openPath string, off, length int64, mode uint32) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.released.Load() || f.file == nil {
+		return inofs.ErrStale
+	}
+	if length == 0 {
+		info, err := f.file.Stat()
+		if err != nil {
+			return mapOSError(err)
+		}
+		if info.IsDir() {
+			return inofs.ErrIsDir
+		}
+		return nil
+	}
+	if mode&inofs.FallocPunchHole == 0 && mode&inofs.FallocKeepSize == 0 {
+		end := off + length
+		res, err := ov.AdmitFileWrite(f.file, openPath, end, length)
+		if err != nil {
+			return mapOSError(err)
+		}
+		ferr := fallocateLocal(f.file, off, length, mode)
+		ov.SettleWrite(res)
+		return ferr
+	}
+	return fallocateLocal(f.file, off, length, mode)
+}
+
 func (f *localFile) lseek(offset int64, whence int) (int64, error) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -2147,6 +2083,11 @@ func (f *localFile) ReadAt(ctx context.Context, off int64, dst []byte) (int, err
 	}
 	if len(dst) == 0 {
 		return 0, nil
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.released.Load() || f.file == nil {
+		return 0, inofs.ErrStale
 	}
 	n, err := f.file.ReadAt(dst, off)
 	if errors.Is(err, io.EOF) {
@@ -2175,13 +2116,20 @@ func (f *localFile) WriteAt(ctx context.Context, off int64, data []byte) (int, e
 	if curPath == "" {
 		curPath = f.origPath
 	}
+	f.mu.RLock()
+	if f.released.Load() || f.file == nil {
+		f.mu.RUnlock()
+		return 0, inofs.ErrStale
+	}
 	end := off + int64(len(data))
 	res, err := f.ov.AdmitFileWrite(f.file, curPath, end, int64(len(data)))
 	if err != nil {
+		f.mu.RUnlock()
 		return 0, mapOSError(err)
 	}
 	n, werr := f.file.WriteAt(data, off)
 	f.ov.SettleWrite(res)
+	f.mu.RUnlock()
 	if werr != nil {
 		return n, mapOSError(werr)
 	}
@@ -2197,6 +2145,11 @@ func (f *localFile) Fsync(ctx context.Context, _ bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.released.Load() || f.file == nil {
+		return inofs.ErrStale
+	}
 	return mapOSError(f.file.Sync())
 }
 
@@ -2210,7 +2163,12 @@ func (f *localFile) closeUnderlying() error {
 		f.mu.Unlock()
 		return nil
 	}
-	err := f.file.Close()
+	file := f.file
+	f.file = nil
+	var err error
+	if file != nil {
+		err = file.Close()
+	}
 	f.mu.Unlock()
 	f.fs.localNodes.detachOpenFile(f.ino, f)
 	f.fs.noteDBClose(f.origPath)
@@ -2222,7 +2180,7 @@ func (f *localFile) closeUnderlying() error {
 // (invalidating cached ignore rules on write). Ordinary remote files return
 // the inner handle unwrapped.
 type remoteTrackedFile struct {
-	fs       *LocalizeFS
+	fs       *FS
 	inner    inofs.File
 	ino      uint64
 	dbPath   string

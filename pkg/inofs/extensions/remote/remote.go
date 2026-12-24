@@ -261,11 +261,6 @@ func (f *FS) SnapshotInos() []uint64 {
 	return f.nodes.snapshotInos()
 }
 
-// NodeIDForIno returns the server node_id currently mapped to ino.
-func (f *FS) NodeIDForIno(ino uint64) (string, bool) {
-	return f.nodes.nodeID(ino)
-}
-
 /* Lifecycle */
 
 func (f *FS) Start(ctx context.Context) error {

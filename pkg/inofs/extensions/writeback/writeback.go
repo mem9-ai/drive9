@@ -92,8 +92,8 @@ type inodeBuf struct {
 	flushWaiters atomic.Int32
 	stageMu      sync.Mutex
 
-	intervals      DirtyIntervals
-	inFlight       DirtyIntervals
+	intervals      dirtyIntervals
+	inFlight       dirtyIntervals
 	activeSpill    *spillFile
 	hasLogicalSize bool
 	logicalSize    int64
@@ -135,7 +135,7 @@ type inodeBuf struct {
 }
 
 func (b *inodeBuf) hasDirtyData() bool {
-	return !b.intervals.IsEmpty() || !b.inFlight.IsEmpty()
+	return !b.intervals.isEmpty() || !b.inFlight.isEmpty()
 }
 
 func (b *inodeBuf) hasPendingFlush() bool {
@@ -150,10 +150,10 @@ func (b *inodeBuf) effectiveDirtySize() int64 {
 	if b.hasLogicalSize && b.logicalSize > sz {
 		sz = b.logicalSize
 	}
-	if end, ok := b.inFlight.MaxEnd(); ok && end > sz {
+	if end, ok := b.inFlight.maxEnd(); ok && end > sz {
 		sz = end
 	}
-	if end, ok := b.intervals.MaxEnd(); ok && end > sz {
+	if end, ok := b.intervals.maxEnd(); ok && end > sz {
 		sz = end
 	}
 	return sz
@@ -170,14 +170,14 @@ func (b *inodeBuf) effectiveSize(remoteSize int64) int64 {
 }
 
 func (b *inodeBuf) totalBufferedBytes() int64 {
-	return b.intervals.DirtyBytes() + b.inFlight.DirtyBytes()
+	return b.intervals.dirtyBytes() + b.inFlight.dirtyBytes()
 }
 
 func (b *inodeBuf) isReadyForBGFlush(now time.Time, debounce time.Duration, spillThreshold int64) bool {
 	if debounce <= 0 || b.bypassDebounce {
 		return true
 	}
-	if b.activeSpill != nil || b.intervals.HasSpilled() || b.inFlight.HasSpilled() {
+	if b.activeSpill != nil || b.intervals.hasSpilled() || b.inFlight.hasSpilled() {
 		return true
 	}
 	if spillThreshold > 0 && b.totalBufferedBytes() > spillThreshold {
@@ -212,9 +212,9 @@ func (b *inodeBuf) markDirtyLocked() {
 	b.stageOpID = newStageOpID()
 }
 
-/* WritebackFS Implementation */
+/* FS Implementation */
 
-// WritebackFS wraps an inofs.Filesystem with inode-keyed write buffering,
+// FS wraps an inofs.Filesystem with inode-keyed write buffering,
 // spill-to-disk under memory pressure, CRC32-protected crash-recovery WAL
 // staging, configurable durability policies, debounce coalescing, bounded
 // remote commit waits, and exclusive-mode deferred create batching.
@@ -222,7 +222,7 @@ func (b *inodeBuf) markDirtyLocked() {
 // Lock ordering (strictly enforced):
 // drainMu -> inodeBuf.flushMu -> inodeBuf.stageMu -> mu -> spillFile.mu -> spillStore.mu / stageStore.mu
 // (and leaf InodePinner lock under mu).
-type WritebackFS struct {
+type FS struct {
 	inofs.BaseFS
 
 	cfg    Config
@@ -264,7 +264,6 @@ type WritebackFS struct {
 	bgStarted           bool
 	bgStopped           bool
 	reclaimerRegistered bool
-	bgCtx               context.Context
 	bgCancel            context.CancelFunc
 	bgWake              chan struct{}
 	streamCh            chan struct{}
@@ -275,20 +274,20 @@ type WritebackFS struct {
 }
 
 var (
-	_ inofs.Filesystem     = (*WritebackFS)(nil)
-	_ inofs.FallocateFS    = (*WritebackFS)(nil)
-	_ inofs.QueueMetrics   = (*WritebackFS)(nil)
-	_ inofs.LseekFS        = (*WritebackFS)(nil)
-	_ inofs.CopyRangeFS    = (*WritebackFS)(nil)
-	_ inofs.DirStreamFS    = (*WritebackFS)(nil)
-	_ inofs.InodePinner    = (*WritebackFS)(nil)
-	_ inofs.TryInodePinner = (*WritebackFS)(nil)
+	_ inofs.Filesystem     = (*FS)(nil)
+	_ inofs.FallocateFS    = (*FS)(nil)
+	_ inofs.QueueMetrics   = (*FS)(nil)
+	_ inofs.LseekFS        = (*FS)(nil)
+	_ inofs.CopyRangeFS    = (*FS)(nil)
+	_ inofs.DirStreamFS    = (*FS)(nil)
+	_ inofs.InodePinner    = (*FS)(nil)
+	_ inofs.TryInodePinner = (*FS)(nil)
 )
 
-// New constructs a WritebackFS wrapping inner. Call Start to run crash recovery,
+// New constructs an FS wrapping inner. Call Start to run crash recovery,
 // sweep orphan spill files, register the memory-budget reclaimer, and launch
 // background flush workers when needed.
-func New(inner inofs.Filesystem, cfg Config) (*WritebackFS, error) {
+func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 	cfg = cfg.withDefaults()
 	stage, err := openStageStore(cfg.stageDir(), cfg.Logger)
 	if err != nil {
@@ -299,8 +298,7 @@ func New(inner inofs.Filesystem, cfg Config) (*WritebackFS, error) {
 		return nil, err
 	}
 	pinner, _ := inofs.As[inofs.InodePinner](inner)
-	bgCtx, bgCancel := context.WithCancel(context.Background())
-	return &WritebackFS{
+	return &FS{
 		BaseFS:             inofs.BaseFS{Inner: inner},
 		cfg:                cfg,
 		stage:              stage,
@@ -317,8 +315,7 @@ func New(inner inofs.Filesystem, cfg Config) (*WritebackFS, error) {
 		externalPins:       make(map[uint64]int),
 		pinnedInos:         make(map[uint64]bool),
 		stagedTempRealInos: make(map[uint64]struct{}),
-		bgCtx:              bgCtx,
-		bgCancel:           bgCancel,
+		bgCancel:           func() {},
 		bgWake:             make(chan struct{}, 1),
 		streamCh:           make(chan struct{}, 1),
 		bgBatchSem:         make(chan struct{}, min(8, max(1, cfg.UploadConcurrency))),
@@ -327,22 +324,26 @@ func New(inner inofs.Filesystem, cfg Config) (*WritebackFS, error) {
 	}, nil
 }
 
-// Start initializes Inner, sweeps orphan spill files, registers the memory
-// budget reclaimer, starts background flush workers when needed, and replays
-// any crash-recovery WAL files persisted on disk.
-func (w *WritebackFS) Start(ctx context.Context) error {
-	if err := w.Inner.Start(ctx); err != nil {
+// Start initializes Inner, sweeps orphan spill files, replays any
+// crash-recovery WAL files persisted on disk, registers the memory budget
+// reclaimer, and starts background flush workers when needed.
+func (w *FS) Start(ctx context.Context) error {
+	if err := w.BaseFS.Start(ctx); err != nil {
 		return err
 	}
 	if w.spill != nil {
 		w.spill.sweepOrphans()
 	}
+	if err := w.Recover(ctx); err != nil {
+		_ = w.BaseFS.Stop(context.Background())
+		return err
+	}
 	w.registerReclaimer()
 	w.startWorkers()
-	return w.Recover(ctx)
+	return nil
 }
 
-func (w *WritebackFS) registerReclaimer() {
+func (w *FS) registerReclaimer() {
 	if w.cfg.Budget == nil || w.spill == nil {
 		return
 	}
@@ -356,7 +357,7 @@ func (w *WritebackFS) registerReclaimer() {
 	w.cfg.Budget.RegisterReclaimer(membudget.ClassWriteCache, w.reclaimRAM)
 }
 
-func (w *WritebackFS) unregisterReclaimer() {
+func (w *FS) unregisterReclaimer() {
 	if w.cfg.Budget == nil {
 		return
 	}
@@ -369,7 +370,7 @@ func (w *WritebackFS) unregisterReclaimer() {
 	}
 }
 
-func (w *WritebackFS) startWorkers() {
+func (w *FS) startWorkers() {
 	needBG := w.cfg.asyncWorkers()
 	needStream := w.cfg.streamingEnabled()
 	needStageSync := w.stage != nil && w.cfg.LazyStaging && w.cfg.SyncWindow > 0
@@ -381,6 +382,8 @@ func (w *WritebackFS) startWorkers() {
 		w.bgMu.Unlock()
 		return
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	w.bgCancel = bgCancel
 	w.bgStarted = true
 	if needBG {
 		w.bgWG.Add(1)
@@ -394,33 +397,33 @@ func (w *WritebackFS) startWorkers() {
 	w.bgMu.Unlock()
 
 	if needBG {
-		go w.bgLoop()
+		go w.bgLoop(bgCtx)
 	}
 	if needStream {
-		go w.streamLoop()
+		go w.streamLoop(bgCtx)
 	}
 	if needStageSync {
-		go w.stageSyncLoop()
+		go w.stageSyncLoop(bgCtx)
 	}
 }
 
-func (w *WritebackFS) stageSyncLoop() {
+func (w *FS) stageSyncLoop(bgCtx context.Context) {
 	defer w.bgWG.Done()
 	ticker := time.NewTicker(w.cfg.SyncWindow)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-w.bgCtx.Done():
+		case <-bgCtx.Done():
 			return
 		case <-ticker.C:
-			if err := w.stage.SyncPending(); err != nil && w.bgCtx.Err() == nil {
+			if err := w.stage.SyncPending(); err != nil && bgCtx.Err() == nil {
 				w.cfg.Logger.Warn("writeback background stage sync failed", zap.Error(err))
 			}
 		}
 	}
 }
 
-func (w *WritebackFS) wakeWorkers() {
+func (w *FS) wakeWorkers() {
 	select {
 	case w.bgWake <- struct{}{}:
 	default:
@@ -430,7 +433,7 @@ func (w *WritebackFS) wakeWorkers() {
 /* Telemetry Helpers */
 
 // QueueStats returns current writeback queue depth and flush counters.
-func (w *WritebackFS) QueueStats() inofs.Stats {
+func (w *FS) QueueStats() inofs.Stats {
 	w.mu.Lock()
 	pending := int64(w.pendingCountLocked())
 	w.mu.Unlock()
@@ -445,37 +448,37 @@ func (w *WritebackFS) QueueStats() inofs.Stats {
 }
 
 // RecoverStats returns a snapshot of the most recent WAL crash-recovery run.
-func (w *WritebackFS) RecoverStats() RecoveryStats {
+func (w *FS) RecoverStats() RecoveryStats {
 	w.recoverStatsMu.RLock()
 	defer w.recoverStatsMu.RUnlock()
 	return w.recoverStats
 }
 
-func (w *WritebackFS) setRecoverStats(stats RecoveryStats) {
+func (w *FS) setRecoverStats(stats RecoveryStats) {
 	w.recoverStatsMu.Lock()
 	w.recoverStats = stats
 	w.recoverStatsMu.Unlock()
 }
 
 // SpilledBytes returns the disk bytes currently occupied by active spill files.
-func (w *WritebackFS) SpilledBytes() int64 {
+func (w *FS) SpilledBytes() int64 {
 	return w.spill.UsedBytes()
 }
 
 // StagedCount returns the number of durable .wal staging files currently on disk.
-func (w *WritebackFS) StagedCount() int {
+func (w *FS) StagedCount() int {
 	return w.stage.Count()
 }
 
 // StreamingStats returns the number of proactive streaming chunk uploads
 // completed and the total bytes uploaded via streaming chunks.
-func (w *WritebackFS) StreamingStats() (flushes int64, bytes int64) {
+func (w *FS) StreamingStats() (flushes int64, bytes int64) {
 	return w.streamingFlushes.Load(), w.streamingBytes.Load()
 }
 
 // HasLocalStage reports whether a durable local staging file currently exists
 // for ino (useful in tests verifying SyncInteractive Fsync or Flush durability).
-func (w *WritebackFS) HasLocalStage(ino uint64) bool {
+func (w *FS) HasLocalStage(ino uint64) bool {
 	if w.stage == nil {
 		return false
 	}
@@ -491,7 +494,7 @@ func (w *WritebackFS) HasLocalStage(ino uint64) bool {
 	return stageFile != "" && w.stage.ExistsFile(stageFile)
 }
 
-func (w *WritebackFS) resolveInoLocked(ino uint64) uint64 {
+func (w *FS) resolveInoLocked(ino uint64) uint64 {
 	if IsTempIno(ino) {
 		if realIno, ok := w.tempToReal[ino]; ok {
 			return realIno
@@ -500,7 +503,7 @@ func (w *WritebackFS) resolveInoLocked(ino uint64) uint64 {
 	return ino
 }
 
-func (w *WritebackFS) visibleInoLocked(ino uint64) uint64 {
+func (w *FS) visibleInoLocked(ino uint64) uint64 {
 	if !IsTempIno(ino) {
 		if temp, ok := w.realToTemp[ino]; ok {
 			return temp
@@ -512,7 +515,7 @@ func (w *WritebackFS) visibleInoLocked(ino uint64) uint64 {
 // PinIno records an external inode pin (such as a FUSE kernel lookup ref)
 // and propagates it to the underlying InodePinner once the inode is backed by
 // a real remote inode (including across deferred tempIno materialization).
-func (w *WritebackFS) PinIno(ino uint64) {
+func (w *FS) PinIno(ino uint64) {
 	if ino <= inofs.RootIno {
 		return
 	}
@@ -526,7 +529,7 @@ func (w *WritebackFS) PinIno(ino uint64) {
 // TryPinIno implements inofs.TryInodePinner, atomically pinning ino only when
 // its identity is currently live (either a live deferred tempIno or a live
 // underlying inode).
-func (w *WritebackFS) TryPinIno(ino uint64) bool {
+func (w *FS) TryPinIno(ino uint64) bool {
 	if ino <= inofs.RootIno {
 		return true
 	}
@@ -553,7 +556,7 @@ func (w *WritebackFS) TryPinIno(ino uint64) bool {
 	return true
 }
 
-func (w *WritebackFS) tryPinInnerLocked(ino uint64) bool {
+func (w *FS) tryPinInnerLocked(ino uint64) bool {
 	if w.pinner == nil {
 		return true
 	}
@@ -565,7 +568,7 @@ func (w *WritebackFS) tryPinInnerLocked(ino uint64) bool {
 }
 
 // UnpinIno releases one external inode pin previously acquired via PinIno.
-func (w *WritebackFS) UnpinIno(ino uint64) {
+func (w *FS) UnpinIno(ino uint64) {
 	if ino <= inofs.RootIno {
 		return
 	}
@@ -580,7 +583,7 @@ func (w *WritebackFS) UnpinIno(ino uint64) {
 	w.mu.Unlock()
 }
 
-func (w *WritebackFS) wrapLookupPinCtx(ctx context.Context, outerReceipt *inofs.LookupPinReceipt) (context.Context, *inofs.LookupPinReceipt) {
+func (w *FS) wrapLookupPinCtx(ctx context.Context, outerReceipt *inofs.LookupPinReceipt) (context.Context, *inofs.LookupPinReceipt) {
 	if outerReceipt == nil {
 		return ctx, nil
 	}
@@ -588,7 +591,7 @@ func (w *WritebackFS) wrapLookupPinCtx(ctx context.Context, outerReceipt *inofs.
 	return inofs.WithLookupPin(ctx, innerReceipt), innerReceipt
 }
 
-func (w *WritebackFS) adoptInnerLookupPinLocked(
+func (w *FS) adoptInnerLookupPinLocked(
 	innerReceipt, outerReceipt *inofs.LookupPinReceipt,
 	realIno, visibleIno uint64,
 ) {
@@ -607,7 +610,7 @@ func (w *WritebackFS) adoptInnerLookupPinLocked(
 	outerReceipt.RecordPinned(visibleIno)
 }
 
-func (w *WritebackFS) syncInoPinLocked(ino uint64) {
+func (w *FS) syncInoPinLocked(ino uint64) {
 	if ino == 0 || ino == inofs.RootIno || IsTempIno(ino) {
 		return
 	}
@@ -625,12 +628,12 @@ func (w *WritebackFS) syncInoPinLocked(ino uint64) {
 	}
 }
 
-func (w *WritebackFS) clearBufStageLocked(ino uint64, buf *inodeBuf) string {
+func (w *FS) clearBufStageLocked(ino uint64, buf *inodeBuf) string {
 	delete(w.stagedTempRealInos, ino)
 	return buf.clearStageLocked()
 }
 
-func (w *WritebackFS) getOrCreateBufLocked(key uint64) *inodeBuf {
+func (w *FS) getOrCreateBufLocked(key uint64) *inodeBuf {
 	buf, ok := w.inodes[key]
 	if !ok {
 		buf = &inodeBuf{
@@ -645,11 +648,11 @@ func (w *WritebackFS) getOrCreateBufLocked(key uint64) *inodeBuf {
 	return buf
 }
 
-func (w *WritebackFS) needsBaseRevision() bool {
+func (w *FS) needsBaseRevision() bool {
 	return w.stage != nil && w.cfg.Policy == PolicyWriteBack
 }
 
-func (w *WritebackFS) captureBaseRevisionIfClean(ctx context.Context, ino uint64) (int64, bool, uint64, error) {
+func (w *FS) captureBaseRevisionIfClean(ctx context.Context, ino uint64) (int64, bool, uint64, error) {
 	if !w.needsBaseRevision() {
 		return 0, false, 0, nil
 	}
@@ -676,7 +679,7 @@ func (w *WritebackFS) captureBaseRevisionIfClean(ctx context.Context, ino uint64
 // refreshBaseRevLocked re-fetches Inner.GetAttr outside w.mu if ino is a clean
 // real inode whose baseRevision was not yet captured (or was captured before a
 // concurrent flush completed). Caller holds w.mu on entry and exit.
-func (w *WritebackFS) refreshBaseRevLocked(
+func (w *FS) refreshBaseRevLocked(
 	ctx context.Context,
 	ino uint64,
 	baseRev int64,
@@ -736,8 +739,8 @@ func setBufBaseRevisionLocked(buf *inodeBuf, rev int64, hasRev bool) {
 
 // syncBufAccountingLocked reconciles buf's RAM budget charge and total dirty
 // byte counters against buf's current intervals and inFlight spans.
-func (w *WritebackFS) syncBufAccountingLocked(buf *inodeBuf) {
-	targetMem := buf.intervals.MemBytes() + buf.inFlight.MemBytes()
+func (w *FS) syncBufAccountingLocked(buf *inodeBuf) {
+	targetMem := buf.intervals.memBytes() + buf.inFlight.memBytes()
 	targetTotal := buf.totalBufferedBytes()
 
 	if targetMem != buf.budgetCharged {
@@ -759,7 +762,7 @@ func (w *WritebackFS) syncBufAccountingLocked(buf *inodeBuf) {
 	}
 }
 
-func (w *WritebackFS) pendingCountLocked() int {
+func (w *FS) pendingCountLocked() int {
 	n := len(w.tempNodes)
 	for ino, b := range w.inodes {
 		if _, isTemp := w.tempNodes[ino]; isTemp {
@@ -777,7 +780,7 @@ func (w *WritebackFS) pendingCountLocked() int {
 // reclaimRAM implements membudget.Reclaimer. It spills dirty in-memory write
 // buffers to WriteCacheDir to free up to target RAM bytes without ever calling
 // Budget.Acquire/Charge or acquiring flushMu/drainMu.
-func (w *WritebackFS) reclaimRAM(target int64) int64 {
+func (w *FS) reclaimRAM(target int64) int64 {
 	if w.spill == nil || target <= 0 {
 		return 0
 	}
@@ -790,7 +793,7 @@ func (w *WritebackFS) reclaimRAM(target int64) int64 {
 	w.mu.Lock()
 	var list []candidate
 	for ino, buf := range w.inodes {
-		if m := buf.intervals.MemBytes(); m > 0 {
+		if m := buf.intervals.memBytes(); m > 0 {
 			list = append(list, candidate{
 				ino:         ino,
 				memBytes:    m,
@@ -830,7 +833,7 @@ func (w *WritebackFS) reclaimRAM(target int64) int64 {
 
 // spillInodeMem spills all currently unspilled in-memory spans of ino into a
 // disk spillFile, releasing the RAM bytes back to membudget.Budget.
-func (w *WritebackFS) spillInodeMem(ino uint64) (int64, error) {
+func (w *FS) spillInodeMem(ino uint64) (int64, error) {
 	if w.spill == nil {
 		return 0, inofs.ErrNoSpace
 	}
@@ -838,7 +841,7 @@ func (w *WritebackFS) spillInodeMem(ino uint64) (int64, error) {
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
 	buf := w.inodes[resolved]
-	if buf == nil || buf.intervals.MemBytes() == 0 {
+	if buf == nil || buf.intervals.memBytes() == 0 {
 		w.mu.Unlock()
 		return 0, nil
 	}
@@ -940,7 +943,7 @@ func (w *WritebackFS) spillInodeMem(ino uint64) (int64, error) {
 	return freedRAM, nil
 }
 
-func (w *WritebackFS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byte, baseRev int64, hasBaseRev bool, snapSeq uint64) (int, error) {
+func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byte, baseRev int64, hasBaseRev bool, snapSeq uint64) (int, error) {
 	reqBytes := int64(len(data))
 
 	for {
@@ -974,7 +977,7 @@ func (w *WritebackFS) writeToSpill(ctx context.Context, ino uint64, off int64, d
 					cur := w.getOrCreateBufLocked(resolved)
 					setBufBaseRevisionLocked(cur, curBaseRev, curHasBaseRev)
 					if cur.intervalGen != snapGen {
-						cur.intervals.InsertSpilled(off, reqBytes, sf, fileOff)
+						cur.intervals.insertSpilled(off, reqBytes, sf, fileOff)
 						cur.intervalGen++
 						w.syncBufAccountingLocked(cur)
 					}
@@ -1052,7 +1055,7 @@ func (w *WritebackFS) writeToSpill(ctx context.Context, ino uint64, off int64, d
 			sf.retain()
 			buf.activeSpill = sf
 		}
-		buf.intervals.InsertSpilled(off, reqBytes, sf, fileOff)
+		buf.intervals.insertSpilled(off, reqBytes, sf, fileOff)
 		end := off + reqBytes
 		if !buf.hasLogicalSize || end > buf.logicalSize {
 			buf.hasLogicalSize = true
@@ -1081,7 +1084,7 @@ func (w *WritebackFS) writeToSpill(ctx context.Context, ino uint64, off int64, d
 
 /* Core Filesystem Operations */
 
-func (w *WritebackFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+func (w *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
 	if len(name) > inofs.MaxNameLen {
 		return inofs.Attr{}, inofs.ErrNameTooLong
 	}
@@ -1119,7 +1122,7 @@ func (w *WritebackFS) Lookup(ctx context.Context, parent uint64, name string) (i
 	return w.overlayAttrWithPin(attr, innerReceipt, outerReceipt), nil
 }
 
-func (w *WritebackFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+func (w *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
 	if tn, ok := w.tempNodes[resolved]; ok {
@@ -1143,11 +1146,11 @@ func (w *WritebackFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, erro
 	return w.overlayAttr(attr), nil
 }
 
-func (w *WritebackFS) overlayAttr(attr inofs.Attr) inofs.Attr {
+func (w *FS) overlayAttr(attr inofs.Attr) inofs.Attr {
 	return w.overlayAttrWithPin(attr, nil, nil)
 }
 
-func (w *WritebackFS) overlayAttrWithPin(
+func (w *FS) overlayAttrWithPin(
 	attr inofs.Attr,
 	innerReceipt, outerReceipt *inofs.LookupPinReceipt,
 ) inofs.Attr {
@@ -1173,7 +1176,7 @@ func (w *WritebackFS) overlayAttrWithPin(
 	return attr
 }
 
-func (w *WritebackFS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
+func (w *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
 	w.mu.Lock()
 	resParent := w.resolveInoLocked(parent)
 	w.mu.Unlock()
@@ -1190,7 +1193,7 @@ func (w *WritebackFS) Mkdir(ctx context.Context, parent uint64, name string, mod
 	return w.overlayAttrWithPin(attr, innerReceipt, outerReceipt), nil
 }
 
-func (w *WritebackFS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
+func (w *FS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
 	w.mu.Lock()
 	resParent := w.resolveInoLocked(parent)
 	w.mu.Unlock()
@@ -1207,7 +1210,7 @@ func (w *WritebackFS) Symlink(ctx context.Context, parent uint64, name, target s
 	return w.overlayAttrWithPin(attr, innerReceipt, outerReceipt), nil
 }
 
-func (w *WritebackFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
+func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
 	if req.Size != nil && *req.Size < 0 {
 		return inofs.Attr{}, inofs.ErrInvalid
 	}
@@ -1239,9 +1242,9 @@ func (w *WritebackFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttr
 		buf := w.getOrCreateBufLocked(resolved)
 		if req.Size != nil {
 			newSz := *req.Size
-			buf.intervals.Truncate(newSz)
-			buf.inFlight.Truncate(newSz)
-			if newSz == 0 && buf.intervals.IsEmpty() && buf.inFlight.IsEmpty() {
+			buf.intervals.truncate(newSz)
+			buf.inFlight.truncate(newSz)
+			if newSz == 0 && buf.intervals.isEmpty() && buf.inFlight.isEmpty() {
 				buf.detachActiveSpillLocked()
 			}
 			buf.hasLogicalSize = true
@@ -1309,9 +1312,9 @@ func (w *WritebackFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttr
 		}
 		buf := w.getOrCreateBufLocked(resolved)
 		setBufBaseRevisionLocked(buf, baseRev, hasBaseRev)
-		buf.intervals.Truncate(newSz)
-		buf.inFlight.Truncate(newSz)
-		if newSz == 0 && buf.intervals.IsEmpty() && buf.inFlight.IsEmpty() {
+		buf.intervals.truncate(newSz)
+		buf.inFlight.truncate(newSz)
+		if newSz == 0 && buf.intervals.isEmpty() && buf.inFlight.isEmpty() {
 			buf.detachActiveSpillLocked()
 		}
 		buf.hasLogicalSize = true
@@ -1372,7 +1375,7 @@ func (w *WritebackFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttr
 	return w.overlayAttr(attr), nil
 }
 
-func (w *WritebackFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+func (w *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
 	w.mu.Lock()
 	resDir := w.resolveInoLocked(ino)
 	w.mu.Unlock()
@@ -1461,7 +1464,7 @@ func canDeferCreateName(name string) bool {
 	return err == nil && canon == "/"+name
 }
 
-func (w *WritebackFS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
+func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
 	// Enforce NameTooLong / invalid names BEFORE creating any local state.
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, nil, err
@@ -1517,8 +1520,8 @@ func (w *WritebackFS) Create(ctx context.Context, parent uint64, name string, mo
 		tn := w.tempNodes[existingTemp]
 		buf := w.getOrCreateBufLocked(existingTemp)
 		if int(flags)&os.O_TRUNC != 0 {
-			buf.intervals.Clear()
-			buf.inFlight.Clear()
+			buf.intervals.clear()
+			buf.inFlight.clear()
 			buf.detachActiveSpillLocked()
 			buf.hasLogicalSize = true
 			buf.logicalSize = 0
@@ -1544,7 +1547,11 @@ func (w *WritebackFS) Create(ctx context.Context, parent uint64, name string, mo
 		return attr, &wbFile{fs: w, ino: existingTemp, writable: true}, nil
 	}
 
-	tempIno := TempInoBit | w.nextTempSeq
+	tempIno := inofs.TempInoBase + w.nextTempSeq
+	if tempIno >= inofs.TempInoEnd {
+		w.mu.Unlock()
+		return inofs.Attr{}, nil, inofs.ErrNoSpace
+	}
 	w.nextTempSeq++
 	tn := &tempNode{
 		tempIno:   tempIno,
@@ -1577,15 +1584,15 @@ func (w *WritebackFS) Create(ctx context.Context, parent uint64, name string, mo
 	return attr, &wbFile{fs: w, ino: tempIno, writable: true}, nil
 }
 
-func (w *WritebackFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
+func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
 	now := time.Now()
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
 	if _, isTemp := w.tempNodes[resolved]; isTemp {
 		if int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags) {
 			buf := w.getOrCreateBufLocked(resolved)
-			buf.intervals.Clear()
-			buf.inFlight.Clear()
+			buf.intervals.clear()
+			buf.inFlight.clear()
 			buf.detachActiveSpillLocked()
 			buf.hasLogicalSize = true
 			buf.logicalSize = 0
@@ -1616,8 +1623,8 @@ func (w *WritebackFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs
 		w.mu.Lock()
 		if buf, ok := w.inodes[resolved]; ok {
 			hadBuf = true
-			buf.intervals.Clear()
-			buf.inFlight.Clear()
+			buf.intervals.clear()
+			buf.inFlight.clear()
 			buf.detachActiveSpillLocked()
 			buf.hasLogicalSize = true
 			buf.logicalSize = 0
@@ -1659,7 +1666,7 @@ func (w *WritebackFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs
 	return &wbFile{fs: w, ino: ino, inner: innerFile, writable: inofs.IsWriteFlags(flags)}, nil
 }
 
-func (w *WritebackFS) incOpen(ino uint64) {
+func (w *FS) incOpen(ino uint64) {
 	w.mu.Lock()
 	key := w.resolveInoLocked(ino)
 	w.openCounts[key]++
@@ -1667,7 +1674,7 @@ func (w *WritebackFS) incOpen(ino uint64) {
 	w.mu.Unlock()
 }
 
-func (w *WritebackFS) decOpen(ino uint64) {
+func (w *FS) decOpen(ino uint64) {
 	w.mu.Lock()
 	key := w.resolveInoLocked(ino)
 	if c := w.openCounts[key]; c <= 1 {
@@ -1679,7 +1686,7 @@ func (w *WritebackFS) decOpen(ino uint64) {
 	w.mu.Unlock()
 }
 
-func (w *WritebackFS) Unlink(ctx context.Context, parent uint64, name string) error {
+func (w *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 	if err := inofs.ValidateName(name); err != nil {
 		return err
 	}
@@ -1708,8 +1715,8 @@ func (w *WritebackFS) Unlink(ctx context.Context, parent uint64, name string) er
 		var stageFile string
 		if buf, ok := w.inodes[tempIno]; ok {
 			buf.detachActiveSpillLocked()
-			buf.intervals.Clear()
-			buf.inFlight.Clear()
+			buf.intervals.clear()
+			buf.inFlight.clear()
 			buf.hasTruncate = false
 			buf.hasPendingSize = false
 			buf.meta = nil
@@ -1728,7 +1735,7 @@ func (w *WritebackFS) Unlink(ctx context.Context, parent uint64, name string) er
 	}
 }
 
-func (w *WritebackFS) hasPendingChildInDirLocked(dirIno uint64) bool {
+func (w *FS) hasPendingChildInDirLocked(dirIno uint64) bool {
 	for _, tn := range w.tempNodes {
 		if w.resolveInoLocked(tn.parentIno) == dirIno {
 			return true
@@ -1737,7 +1744,7 @@ func (w *WritebackFS) hasPendingChildInDirLocked(dirIno uint64) bool {
 	return false
 }
 
-func (w *WritebackFS) Rmdir(ctx context.Context, parent uint64, name string) error {
+func (w *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	if err := inofs.ValidateName(name); err != nil {
 		return err
 	}
@@ -1761,7 +1768,7 @@ func (w *WritebackFS) Rmdir(ctx context.Context, parent uint64, name string) err
 	return w.Inner.Rmdir(ctx, resParent, name)
 }
 
-func (w *WritebackFS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
+func (w *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
 	if err := inofs.ValidateName(newName); err != nil {
 		return inofs.Attr{}, err
 	}
@@ -1789,7 +1796,7 @@ func (w *WritebackFS) Link(ctx context.Context, ino, newParent uint64, newName s
 	return w.overlayAttrWithPin(attr, innerReceipt, outerReceipt), nil
 }
 
-func (w *WritebackFS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+func (w *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
 	if err := inofs.ValidateName(oldName); err != nil {
 		return err
 	}
@@ -1849,7 +1856,7 @@ func (w *WritebackFS) Rename(ctx context.Context, oldParent uint64, oldName stri
 	return w.Inner.Rename(ctx, resOld, oldName, resNew, newName, flags)
 }
 
-func (w *WritebackFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+func (w *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
 	if off < 0 {
 		return 0, inofs.ErrInvalid
 	}
@@ -1880,7 +1887,7 @@ func (w *WritebackFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []b
 
 	// Fast path: requested range is 100% covered by local dirty intervals (zero remote RPC).
 	readEnd := off + int64(len(dst))
-	if buf.intervals.CoversUnion(&buf.inFlight, off, readEnd) {
+	if buf.intervals.coversUnion(&buf.inFlight, off, readEnd) {
 		return w.readLocalOverlayLocked(buf, off, dst, false)
 	}
 
@@ -1936,14 +1943,14 @@ func (w *WritebackFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []b
 
 // readLocalOverlayLocked overlays buf.inFlight then buf.intervals into dst and
 // always releases w.mu before returning.
-func (w *WritebackFS) readLocalOverlayLocked(buf *inodeBuf, off int64, dst []byte, zeroFirst bool) (int, error) {
+func (w *FS) readLocalOverlayLocked(buf *inodeBuf, off int64, dst []byte, zeroFirst bool) (int, error) {
 	want := int64(len(dst))
-	if !buf.inFlight.HasSpilledInRange(off, off+want) && !buf.intervals.HasSpilledInRange(off, off+want) {
+	if !buf.inFlight.hasSpilledInRange(off, off+want) && !buf.intervals.hasSpilledInRange(off, off+want) {
 		if zeroFirst {
 			clear(dst)
 		}
-		buf.inFlight.OverlayInto(off, dst)
-		buf.intervals.OverlayInto(off, dst)
+		buf.inFlight.overlayInto(off, dst)
+		buf.intervals.overlayInto(off, dst)
 		w.mu.Unlock()
 		return len(dst), nil
 	}
@@ -1963,7 +1970,7 @@ func (w *WritebackFS) readLocalOverlayLocked(buf *inodeBuf, off int64, dst []byt
 	return len(dst), nil
 }
 
-func (w *WritebackFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
+func (w *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
 	if off < 0 {
 		return 0, inofs.ErrInvalid
 	}
@@ -1989,8 +1996,8 @@ func (w *WritebackFS) WriteAt(ctx context.Context, ino uint64, off int64, data [
 		alreadySpilled := buf != nil && buf.activeSpill != nil && !buf.activeSpill.isFrozen()
 		exceedsThreshold := w.cfg.SpillThresholdBytes > 0 &&
 			(reqBytes > w.cfg.SpillThresholdBytes ||
-				(buf != nil && buf.intervals.MemBytes()+reqBytes > w.cfg.SpillThresholdBytes))
-		hasMemToSpill := buf != nil && buf.intervals.MemBytes() > 0
+				(buf != nil && buf.intervals.memBytes()+reqBytes > w.cfg.SpillThresholdBytes))
+		hasMemToSpill := buf != nil && buf.intervals.memBytes() > 0
 		w.mu.Unlock()
 
 		if alreadySpilled || exceedsThreshold {
@@ -2012,7 +2019,7 @@ func (w *WritebackFS) WriteAt(ctx context.Context, ino uint64, off int64, data [
 	if useSpill {
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
-		hasMem := w.inodes[resolved] != nil && w.inodes[resolved].intervals.MemBytes() > 0
+		hasMem := w.inodes[resolved] != nil && w.inodes[resolved].intervals.memBytes() > 0
 		w.mu.Unlock()
 		if hasMem {
 			if _, serr := w.spillInodeMem(resolved); serr != nil {
@@ -2034,7 +2041,7 @@ func (w *WritebackFS) WriteAt(ctx context.Context, ino uint64, off int64, data [
 	}
 	buf := w.getOrCreateBufLocked(resolved)
 	setBufBaseRevisionLocked(buf, baseRev, hasBaseRev)
-	buf.intervals.Insert(off, data)
+	buf.intervals.insert(off, data)
 	end := off + reqBytes
 	if !buf.hasLogicalSize || end > buf.logicalSize {
 		buf.hasLogicalSize = true
@@ -2055,7 +2062,7 @@ func (w *WritebackFS) WriteAt(ctx context.Context, ino uint64, off int64, data [
 	}
 	w.syncBufAccountingLocked(buf)
 	streamReady := w.maybeSignalStreamLocked(buf)
-	shouldSpillNow := w.spill != nil && w.cfg.SpillThresholdBytes > 0 && buf.intervals.MemBytes() > w.cfg.SpillThresholdBytes
+	shouldSpillNow := w.spill != nil && w.cfg.SpillThresholdBytes > 0 && buf.intervals.memBytes() > w.cfg.SpillThresholdBytes
 	w.mu.Unlock()
 
 	if streamReady {
@@ -2074,7 +2081,7 @@ func (w *WritebackFS) WriteAt(ctx context.Context, ino uint64, off int64, data [
 	return len(data), nil
 }
 
-func (w *WritebackFS) ensureWriteRoom(ctx context.Context, ino uint64, reqBytes int64) (useSpill bool, err error) {
+func (w *FS) ensureWriteRoom(ctx context.Context, ino uint64, reqBytes int64) (useSpill bool, err error) {
 	if w.totalMemDirty.Load()+reqBytes > w.cfg.MaxDirtyBytes {
 		if w.spill != nil {
 			w.reclaimRAM(reqBytes)
@@ -2122,7 +2129,7 @@ func (w *WritebackFS) ensureWriteRoom(ctx context.Context, ino uint64, reqBytes 
 	return false, nil
 }
 
-func (w *WritebackFS) Flush(ctx context.Context, ino uint64) error {
+func (w *FS) Flush(ctx context.Context, ino uint64) error {
 	switch w.cfg.Policy {
 	case PolicyWriteSync:
 		return w.Inner.Flush(ctx, ino)
@@ -2149,7 +2156,7 @@ func (w *WritebackFS) Flush(ctx context.Context, ino uint64) error {
 	}
 }
 
-func (w *WritebackFS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
+func (w *FS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
 	if w.cfg.Policy == PolicyWriteSync {
 		return w.Inner.Fsync(ctx, ino, dataSync)
 	}
@@ -2178,7 +2185,7 @@ func (w *WritebackFS) Fsync(ctx context.Context, ino uint64, dataSync bool) erro
 	return w.Inner.Fsync(ctx, resolved, dataSync)
 }
 
-func (w *WritebackFS) FsyncDir(ctx context.Context, ino uint64) error {
+func (w *FS) FsyncDir(ctx context.Context, ino uint64) error {
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
 	w.mu.Unlock()
@@ -2196,7 +2203,7 @@ func (w *WritebackFS) FsyncDir(ctx context.Context, ino uint64) error {
 	return w.Inner.FsyncDir(ctx, resolved)
 }
 
-func (w *WritebackFS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
+func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
 	if off < 0 || length < 0 {
 		return inofs.ErrInvalid
 	}
@@ -2220,10 +2227,10 @@ func (w *WritebackFS) Fallocate(ctx context.Context, ino uint64, off, length int
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
 		if _, isTemp := w.tempNodes[resolved]; isTemp && w.inFlightCreates[resolved] == nil &&
-			(w.inodes[resolved] == nil || w.inodes[resolved].inFlight.IsEmpty()) {
+			(w.inodes[resolved] == nil || w.inodes[resolved].inFlight.isEmpty()) {
 			buf := w.getOrCreateBufLocked(resolved)
 			prevSize := buf.effectiveDirtySize()
-			buf.intervals.PunchRange(off, off+length)
+			buf.intervals.punchRange(off, off+length)
 			if prevSize > 0 {
 				buf.hasLogicalSize = true
 				buf.logicalSize = prevSize
@@ -2256,10 +2263,10 @@ func (w *WritebackFS) Fallocate(ctx context.Context, ino uint64, off, length int
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
 		if _, isTemp := w.tempNodes[resolved]; isTemp && w.inFlightCreates[resolved] == nil &&
-			(w.inodes[resolved] == nil || w.inodes[resolved].inFlight.IsEmpty()) {
+			(w.inodes[resolved] == nil || w.inodes[resolved].inFlight.isEmpty()) {
 			buf := w.getOrCreateBufLocked(resolved)
 			targetSize := buf.effectiveDirtySize()
-			buf.intervals.PunchRange(off, end)
+			buf.intervals.punchRange(off, end)
 			if mode&inofs.FallocKeepSize == 0 && end > targetSize {
 				targetSize = end
 			}
@@ -2294,7 +2301,7 @@ func (w *WritebackFS) Fallocate(ctx context.Context, ino uint64, off, length int
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
 		if _, isTemp := w.tempNodes[resolved]; isTemp && w.inFlightCreates[resolved] == nil &&
-			(w.inodes[resolved] == nil || w.inodes[resolved].inFlight.IsEmpty()) {
+			(w.inodes[resolved] == nil || w.inodes[resolved].inFlight.isEmpty()) {
 			buf := w.getOrCreateBufLocked(resolved)
 			if end > buf.effectiveDirtySize() {
 				buf.hasLogicalSize = true
@@ -2324,7 +2331,7 @@ func (w *WritebackFS) Fallocate(ctx context.Context, ino uint64, off, length int
 // ensureNodeStageRewritten guarantees that if ino has already materialized to
 // a real inode and still has a stageKindCreate WAL on disk, it is atomically
 // rewritten to a stageKindNode WAL before any namespace mutation proceeds.
-func (w *WritebackFS) ensureNodeStageRewritten(ino uint64) error {
+func (w *FS) ensureNodeStageRewritten(ino uint64) error {
 	if w.stage == nil {
 		return nil
 	}
@@ -2344,7 +2351,7 @@ func (w *WritebackFS) ensureNodeStageRewritten(ino uint64) error {
 	return w.persistStageForInode(resolved, syncNow)
 }
 
-func (w *WritebackFS) ensurePendingMaterializedStagesRewritten() error {
+func (w *FS) ensurePendingMaterializedStagesRewritten() error {
 	if w.stage == nil {
 		return nil
 	}
@@ -2367,7 +2374,7 @@ func (w *WritebackFS) ensurePendingMaterializedStagesRewritten() error {
 	return nil
 }
 
-func (w *WritebackFS) persistStageForInode(ino uint64, syncNow bool) error {
+func (w *FS) persistStageForInode(ino uint64, syncNow bool) error {
 	if w.stage == nil {
 		return nil
 	}
@@ -2397,7 +2404,7 @@ func (w *WritebackFS) persistStageForInode(ino uint64, syncNow bool) error {
 	}
 }
 
-func (w *WritebackFS) persistStageLockedBuf(
+func (w *FS) persistStageLockedBuf(
 	resolver inofs.NodeIDResolver,
 	ino uint64,
 	buf *inodeBuf,
@@ -2601,7 +2608,7 @@ func buildStageRecordMeta(
 /* Writeback File Handle */
 
 type wbFile struct {
-	fs       *WritebackFS
+	fs       *FS
 	ino      uint64
 	inner    inofs.File
 	writable bool

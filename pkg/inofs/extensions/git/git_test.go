@@ -1,12 +1,14 @@
 package git
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1303,9 +1305,9 @@ func TestModifyInnerBaseFileAndBudgetRelease(t *testing.T) {
 		t.Fatalf("memory budget not released after handle close: used=%d", budget.Used())
 	}
 
-	// Reading via GitFS sees patched overlay; Inner MemFS remains untouched.
+	// Reading via FS sees patched overlay; Inner MemFS remains untouched.
 	if got := string(readAllAt(t, g, baseAttr.Ino)); got != "hello git!" {
-		t.Fatalf("GitFS ReadAt(base.txt) = %q, want %q", got, "hello git!")
+		t.Fatalf("FS ReadAt(base.txt) = %q, want %q", got, "hello git!")
 	}
 	if got := string(readAllAt(t, mem, baseMemAttr.Ino)); got != "hello base" {
 		t.Fatalf("Inner MemFS base.txt mutated to %q, want %q", got, "hello base")
@@ -1389,5 +1391,442 @@ func TestWorkspaceDeletionReloadAndStopRetry(t *testing.T) {
 	}
 	if _, err := g2.GetAttr(ctx, attr2.Ino); !errors.Is(err, inofs.ErrNotFound) {
 		t.Fatalf("GetAttr on stale git inode = %v, want ErrNotFound", err)
+	}
+}
+
+type mockGitInnerOptionalFS struct {
+	*inofs.MemFS
+	mu         sync.Mutex
+	xattrs     map[uint64]map[string][]byte
+	locks      map[uint64]map[uint64]inofs.FileLock
+	mknodCalls atomic.Int64
+	stopCalls  atomic.Int64
+}
+
+func newMockGitInnerOptionalFS() *mockGitInnerOptionalFS {
+	return &mockGitInnerOptionalFS{
+		MemFS:  inofs.NewMemFS(),
+		xattrs: make(map[uint64]map[string][]byte),
+		locks:  make(map[uint64]map[uint64]inofs.FileLock),
+	}
+}
+
+func (m *mockGitInnerOptionalFS) Stop(ctx context.Context) error {
+	m.stopCalls.Add(1)
+	return m.MemFS.Stop(ctx)
+}
+
+func (m *mockGitInnerOptionalFS) GetXattr(_ context.Context, ino uint64, name string) ([]byte, error) {
+	if IsGitIno(ino) {
+		return nil, inofs.ErrStale
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if attrs := m.xattrs[ino]; attrs != nil {
+		if v, ok := attrs[name]; ok {
+			return append([]byte(nil), v...), nil
+		}
+	}
+	return nil, inofs.ErrNoAttr
+}
+
+func (m *mockGitInnerOptionalFS) SetXattr(_ context.Context, ino uint64, name string, value []byte, _ uint32) error {
+	if IsGitIno(ino) {
+		return inofs.ErrStale
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.xattrs[ino] == nil {
+		m.xattrs[ino] = make(map[string][]byte)
+	}
+	m.xattrs[ino][name] = append([]byte(nil), value...)
+	return nil
+}
+
+func (m *mockGitInnerOptionalFS) ListXattr(_ context.Context, ino uint64) ([]string, error) {
+	if IsGitIno(ino) {
+		return nil, inofs.ErrStale
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	attrs := m.xattrs[ino]
+	if len(attrs) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(attrs))
+	for k := range attrs {
+		out = append(out, k)
+	}
+	return out, nil
+}
+
+func (m *mockGitInnerOptionalFS) RemoveXattr(_ context.Context, ino uint64, name string) error {
+	if IsGitIno(ino) {
+		return inofs.ErrStale
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	attrs := m.xattrs[ino]
+	if attrs == nil {
+		return inofs.ErrNoAttr
+	}
+	if _, ok := attrs[name]; !ok {
+		return inofs.ErrNoAttr
+	}
+	delete(attrs, name)
+	return nil
+}
+
+func (m *mockGitInnerOptionalFS) Mknod(_ context.Context, parent uint64, name string, mode uint32, rdev uint32) (inofs.Attr, error) {
+	m.mknodCalls.Add(1)
+	if IsGitIno(parent) {
+		return inofs.Attr{}, inofs.ErrStale
+	}
+	return inofs.Attr{
+		Ino:   7777,
+		Kind:  inofs.KindFromMode(mode),
+		Mode:  mode & 0o7777,
+		Nlink: 1,
+		Rdev:  rdev,
+	}, nil
+}
+
+func (m *mockGitInnerOptionalFS) GetLk(_ context.Context, ino uint64, lk inofs.FileLock) (inofs.FileLock, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	owner := lk.EffectiveOwner()
+	for o, held := range m.locks[ino] {
+		if o != owner && held.Start <= lk.End && lk.Start <= held.End && (held.Type == inofs.LockWrite || lk.Type == inofs.LockWrite) {
+			return held, true, nil
+		}
+	}
+	return inofs.FileLock{}, false, nil
+}
+
+func (m *mockGitInnerOptionalFS) SetLk(_ context.Context, ino uint64, lk inofs.FileLock, _ bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	owner := lk.EffectiveOwner()
+	if lk.Type == inofs.LockUnlock {
+		if owners := m.locks[ino]; owners != nil {
+			delete(owners, owner)
+			if len(owners) == 0 {
+				delete(m.locks, ino)
+			}
+		}
+		return nil
+	}
+	for o, held := range m.locks[ino] {
+		if o != owner && held.Start <= lk.End && lk.Start <= held.End && (held.Type == inofs.LockWrite || lk.Type == inofs.LockWrite) {
+			return inofs.ErrAgain
+		}
+	}
+	if m.locks[ino] == nil {
+		m.locks[ino] = make(map[uint64]inofs.FileLock)
+	}
+	m.locks[ino][owner] = lk
+	return nil
+}
+
+func (m *mockGitInnerOptionalFS) lockCount(ino uint64) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.locks[ino])
+}
+
+func TestGitXattrMknodLockFSAndFallocate(t *testing.T) {
+	ctx := context.Background()
+	mock, srv := newMockGitServer(t)
+	inner := newMockGitInnerOptionalFS()
+
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: "ws-opt",
+		RootPath:    "/repo",
+		HeadCommit:  "0123456789abcdef0123456789abcdef01234567",
+	})
+	mock.setOverlay("ws-opt", client.GitOverlayEntry{
+		Path:    "hello.txt",
+		Op:      "upsert",
+		Kind:    "file",
+		Mode:    "100644",
+		Content: []byte("hello"),
+	})
+
+	g, err := New(inner, Config{Client: client.New(srv.URL, "")})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+	if err != nil || !IsGitIno(repoAttr.Ino) {
+		t.Fatalf("Lookup(repo) = %+v, err=%v", repoAttr, err)
+	}
+	helloAttr, err := g.Lookup(ctx, repoAttr.Ino, "hello.txt")
+	if err != nil || !IsGitIno(helloAttr.Ino) {
+		t.Fatalf("Lookup(hello.txt) = %+v, err=%v", helloAttr, err)
+	}
+
+	// 1. XattrFS on git inodes must NOT jump to Inner (which would return ErrStale).
+	if _, err := g.GetXattr(ctx, helloAttr.Ino, "user.k"); !errors.Is(err, inofs.ErrNoAttr) {
+		t.Fatalf("GetXattr(git) = %v, want ErrNoAttr", err)
+	}
+	if names, err := g.ListXattr(ctx, helloAttr.Ino); err != nil || names != nil {
+		t.Fatalf("ListXattr(git) = (%v, %v), want (nil, nil)", names, err)
+	}
+	if err := g.SetXattr(ctx, helloAttr.Ino, "user.k", []byte("v"), 0); !errors.Is(err, inofs.ErrNotSup) {
+		t.Fatalf("SetXattr(git) = %v, want ErrNotSup", err)
+	}
+	if err := g.RemoveXattr(ctx, helloAttr.Ino, "user.k"); !errors.Is(err, inofs.ErrNoAttr) {
+		t.Fatalf("RemoveXattr(git) = %v, want ErrNoAttr", err)
+	}
+
+	// Non-git inode delegates XattrFS to Inner.
+	extAttr, extFile, err := g.Create(ctx, inofs.RootIno, "outside.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("Create outside.txt: %v", err)
+	}
+	_ = extFile.Release(ctx)
+	if err := g.SetXattr(ctx, extAttr.Ino, "user.k", []byte("v"), 0); err != nil {
+		t.Fatalf("SetXattr(outside): %v", err)
+	}
+	if got, err := g.GetXattr(ctx, extAttr.Ino, "user.k"); err != nil || string(got) != "v" {
+		t.Fatalf("GetXattr(outside) = (%q, %v), want (\"v\", nil)", got, err)
+	}
+
+	// 2. SpecialFS (Mknod): regular inside git workspace routes through Create; FIFO returns ErrNotSup (never ErrStale!).
+	regAttr, err := g.Mknod(ctx, repoAttr.Ino, "mknod-reg.txt", inofs.KindRegular.SIFMT()|0o644, 0)
+	if err != nil || !IsGitIno(regAttr.Ino) {
+		t.Fatalf("Mknod regular in git ws = (%+v, %v), want GitIno", regAttr, err)
+	}
+	if inner.mknodCalls.Load() != 0 {
+		t.Fatalf("Mknod regular in git ws called Inner: %d", inner.mknodCalls.Load())
+	}
+	if _, err := g.Mknod(ctx, repoAttr.Ino, "mknod-fifo", inofs.KindFifo.SIFMT()|0o644, 0); !errors.Is(err, inofs.ErrNotSup) {
+		t.Fatalf("Mknod FIFO in git ws = %v, want ErrNotSup", err)
+	}
+	if inner.mknodCalls.Load() != 0 {
+		t.Fatalf("Mknod FIFO in git ws called Inner: %d", inner.mknodCalls.Load())
+	}
+	// Mknod outside git workspace delegates to Inner SpecialFS.
+	extFifo, err := g.Mknod(ctx, inofs.RootIno, "ext-fifo", inofs.KindFifo.SIFMT()|0o644, 0)
+	if err != nil || extFifo.Kind != inofs.KindFifo || inner.mknodCalls.Load() != 1 {
+		t.Fatalf("Mknod outside git ws = (%+v, %v), calls=%d", extFifo, err, inner.mknodCalls.Load())
+	}
+
+	// 3. Fallocate on git inode grows file without recursing infinitely.
+	if err := g.Fallocate(ctx, regAttr.Ino, 0, 16, 0); err != nil {
+		t.Fatalf("Fallocate(git): %v", err)
+	}
+	if st, err := g.GetAttr(ctx, regAttr.Ino); err != nil || st.Size != 16 {
+		t.Fatalf("after Fallocate(git): attr=%+v err=%v", st, err)
+	}
+
+	// 4. LockFS on git inodes cleans up locks on Unlink (and after final Release when unlinked open).
+	if err := g.SetLk(ctx, regAttr.Ino, inofs.FileLock{Start: 0, End: 16, Type: inofs.LockWrite, Owner: 1}, false); err != nil {
+		t.Fatalf("SetLk(git): %v", err)
+	}
+	if _, conflict, err := g.GetLk(ctx, regAttr.Ino, inofs.FileLock{Start: 4, End: 8, Type: inofs.LockRead, Owner: 2}); err != nil || !conflict {
+		t.Fatalf("GetLk(git) conflict = (%v, %v), want (true, nil)", conflict, err)
+	}
+	if err := g.Unlink(ctx, repoAttr.Ino, "mknod-reg.txt"); err != nil {
+		t.Fatalf("Unlink(mknod-reg.txt): %v", err)
+	}
+	if n := inner.lockCount(regAttr.Ino); n != 0 {
+		t.Fatalf("stale git lock left after Unlink: %d", n)
+	}
+	if _, err := g.GetXattr(ctx, regAttr.Ino, "user.k"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("GetXattr(unlinked git) = %v, want ErrNotFound", err)
+	}
+
+	// Unlinked-while-open retains lock until final Release.
+	openAttr, openF, err := g.Create(ctx, repoAttr.Ino, "open-lock.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("Create open-lock.txt: %v", err)
+	}
+	if err := g.SetLk(ctx, openAttr.Ino, inofs.FileLock{Start: 0, End: 8, Type: inofs.LockWrite, Owner: 9}, false); err != nil {
+		t.Fatalf("SetLk(open git): %v", err)
+	}
+	if err := g.Unlink(ctx, repoAttr.Ino, "open-lock.txt"); err != nil {
+		t.Fatalf("Unlink(open-lock.txt): %v", err)
+	}
+	if n := inner.lockCount(openAttr.Ino); n != 1 {
+		t.Fatalf("lock dropped while git handle still open: count=%d", n)
+	}
+	if err := openF.Release(ctx); err != nil {
+		t.Fatalf("Release(open-lock.txt): %v", err)
+	}
+	if n := inner.lockCount(openAttr.Ino); n != 0 {
+		t.Fatalf("stale git lock left after final Release: %d", n)
+	}
+}
+
+func TestGitStopCancelledAndShortDeadlineStillStopsInner(t *testing.T) {
+	// Case 1: Stop with an already-cancelled context must still call Inner.Stop.
+	{
+		_, srv := newMockGitServer(t)
+		inner := newMockGitInnerOptionalFS()
+		g, err := New(inner, Config{Client: client.New(srv.URL, "")})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_ = g.Stop(canceledCtx)
+		if inner.stopCalls.Load() != 1 {
+			t.Fatalf("cancelled Stop did not call Inner.Stop: calls=%d", inner.stopCalls.Load())
+		}
+	}
+
+	// Case 2: Stop with a short deadline while overlay flush stalls on the server
+	// must bound the stop goroutine (cancelling the in-flight HTTP request) and
+	// still call Inner.Stop without hanging.
+	{
+		mock := &mockGitServer{
+			trees:    make(map[string]map[string][]client.GitTreeNode),
+			overlays: make(map[string]map[string]client.GitOverlayEntry),
+			states:   make(map[string]client.GitState),
+			packs:    make(map[string][]client.GitObjectPack),
+		}
+		mock.addWorkspace(client.GitWorkspace{
+			WorkspaceID: "ws-stall",
+			RootPath:    "/repo",
+			HeadCommit:  "0123456789abcdef0123456789abcdef01234567",
+		})
+		stallCh := make(chan struct{})
+		reqCancelled := make(chan struct{}, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay") {
+				// Drain body so net/http starts background read to observe client disconnect.
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case <-r.Context().Done():
+					select {
+					case reqCancelled <- struct{}{}:
+					default:
+					}
+				case <-stallCh:
+				}
+				w.WriteHeader(http.StatusRequestTimeout)
+				return
+			}
+			mock.ServeHTTP(w, r)
+		}))
+		defer func() {
+			close(stallCh)
+			srv.Close()
+		}()
+
+		inner := newMockGitInnerOptionalFS()
+		g, err := New(inner, Config{Client: client.New(srv.URL, "")})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		repoAttr, err := g.Lookup(context.Background(), inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		_, f, err := g.Create(context.Background(), repoAttr.Ino, "dirty.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create(dirty.txt): %v", err)
+		}
+		if _, err := f.WriteAt(context.Background(), 0, []byte("unflushed")); err != nil {
+			t.Fatalf("WriteAt: %v", err)
+		}
+
+		stopCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		err = g.Stop(stopCtx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Stop with short deadline err = %v, want DeadlineExceeded", err)
+		}
+		if inner.stopCalls.Load() != 1 {
+			t.Fatalf("short-deadline Stop did not call Inner.Stop: calls=%d", inner.stopCalls.Load())
+		}
+		select {
+		case <-reqCancelled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight overlay commit was not cancelled when Stop ctx expired")
+		}
+	}
+}
+
+func TestGitCopyFileRangeOverlappingSelfCopy(t *testing.T) {
+	ctx := context.Background()
+	mock, srv := newMockGitServer(t)
+
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: "ws-copy",
+		RootPath:    "/repo",
+		HeadCommit:  "0123456789abcdef0123456789abcdef01234567",
+	})
+
+	g, err := New(inofs.NewMemFS(), Config{Client: client.New(srv.URL, "")})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+	if err != nil {
+		t.Fatalf("Lookup(repo): %v", err)
+	}
+
+	// Build a 600 KiB deterministic payload (> 256 KiB copy chunk size) to
+	// exercise multi-chunk backward copying on overlapping same-inode ranges.
+	const totalSize = 600 * 1024
+	orig := make([]byte, totalSize)
+	for i := range orig {
+		orig[i] = byte((i*17 + 3) & 0xff)
+	}
+	attr, f, err := g.Create(ctx, repoAttr.Ino, "overlap.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := f.WriteAt(ctx, 0, orig); err != nil {
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if err := f.Release(ctx); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	const (
+		copyLen = 400 * 1024
+		shift   = 128 * 1024
+	)
+	n, err := g.CopyFileRange(ctx, attr.Ino, 0, attr.Ino, shift, copyLen)
+	if err != nil || n != copyLen {
+		t.Fatalf("forward overlapping CopyFileRange = (%d, %v), want (%d, nil)", n, err, copyLen)
+	}
+	want := append([]byte(nil), orig...)
+	copy(want[shift:shift+copyLen], orig[:copyLen])
+	got := readAllAt(t, g, attr.Ino)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("forward overlapping CopyFileRange corrupted bytes (len got=%d want=%d)", len(got), len(want))
+	}
+
+	// Backward overlapping self-copy: [128 KiB, 528 KiB) -> [0, 400 KiB).
+	n, err = g.CopyFileRange(ctx, attr.Ino, shift, attr.Ino, 0, copyLen)
+	if err != nil || n != copyLen {
+		t.Fatalf("backward overlapping CopyFileRange = (%d, %v), want (%d, nil)", n, err, copyLen)
+	}
+	want2 := append([]byte(nil), want...)
+	copy(want2[:copyLen], want[shift:shift+copyLen])
+	got2 := readAllAt(t, g, attr.Ino)
+	if !bytes.Equal(got2, want2) {
+		t.Fatalf("backward overlapping CopyFileRange corrupted bytes (len got=%d want=%d)", len(got2), len(want2))
 	}
 }

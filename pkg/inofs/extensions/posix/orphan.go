@@ -31,9 +31,9 @@ type orphanEntry struct {
 	file *os.File
 }
 
-// OrphanTable stores detached regular files whose last directory link was
+// orphanTable stores detached regular files whose last directory link was
 // removed while one or more file descriptors remained open.
-type OrphanTable struct {
+type orphanTable struct {
 	spillDir       string
 	spillThreshold int64
 
@@ -41,22 +41,22 @@ type OrphanTable struct {
 	entries map[uint64]*orphanEntry
 }
 
-// NewOrphanTable constructs an OrphanTable with optional spillDir and threshold.
-func NewOrphanTable(spillDir string, spillThreshold int64) *OrphanTable {
+// newOrphanTable constructs an orphanTable with optional spillDir and threshold.
+func newOrphanTable(spillDir string, spillThreshold int64) *orphanTable {
 	if spillDir == "" {
 		spillDir = os.TempDir()
 	}
 	if spillThreshold <= 0 {
 		spillThreshold = DefaultSpillThreshold
 	}
-	return &OrphanTable{
+	return &orphanTable{
 		spillDir:       spillDir,
 		spillThreshold: spillThreshold,
 		entries:        make(map[uint64]*orphanEntry),
 	}
 }
 
-func (t *OrphanTable) createUnlinkedTempFile() (*os.File, error) {
+func (t *orphanTable) createUnlinkedTempFile() (*os.File, error) {
 	if err := os.MkdirAll(t.spillDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create orphan spill dir: %w", err)
 	}
@@ -69,10 +69,10 @@ func (t *OrphanTable) createUnlinkedTempFile() (*os.File, error) {
 	return f, nil
 }
 
-// PrepareFrom streams the contents of attr.Ino from src into either an
+// prepareFrom streams the contents of attr.Ino from src into either an
 // in-memory buffer (<= spillThreshold) or an immediately-unlinked spill file
-// (> spillThreshold) without holding OrphanTable locks during I/O.
-func (t *OrphanTable) PrepareFrom(ctx context.Context, src inofs.Filesystem, attr inofs.Attr) (*orphanEntry, error) {
+// (> spillThreshold) without holding orphanTable locks during I/O.
+func (t *orphanTable) prepareFrom(ctx context.Context, src inofs.Filesystem, attr inofs.Attr) (*orphanEntry, error) {
 	now := time.Now()
 	attr.Nlink = 0
 	attr.Ctime = now
@@ -148,7 +148,7 @@ func (t *OrphanTable) PrepareFrom(ctx context.Context, src inofs.Filesystem, att
 	return entry, nil
 }
 
-func (t *OrphanTable) insertPrepared(e *orphanEntry) {
+func (t *orphanTable) insertPrepared(e *orphanEntry) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if prev, ok := t.entries[e.attr.Ino]; ok && prev != e {
@@ -167,7 +167,7 @@ func (e *orphanEntry) close() {
 	e.mem = nil
 }
 
-func (e *orphanEntry) spillLocked(t *OrphanTable) error {
+func (e *orphanEntry) spillLocked(t *orphanTable) error {
 	if e.file != nil {
 		return nil
 	}
@@ -186,21 +186,21 @@ func (e *orphanEntry) spillLocked(t *OrphanTable) error {
 	return nil
 }
 
-func (t *OrphanTable) get(ino uint64) (*orphanEntry, bool) {
+func (t *orphanTable) get(ino uint64) (*orphanEntry, bool) {
 	t.mu.RLock()
 	e, ok := t.entries[ino]
 	t.mu.RUnlock()
 	return e, ok
 }
 
-// Contains reports whether ino is currently detached in the orphan table.
-func (t *OrphanTable) Contains(ino uint64) bool {
+// contains reports whether ino is currently detached in the orphan table.
+func (t *orphanTable) contains(ino uint64) bool {
 	_, ok := t.get(ino)
 	return ok
 }
 
-// IsSpilled reports whether ino is an orphan backed by an unlinked disk spill file.
-func (t *OrphanTable) IsSpilled(ino uint64) bool {
+// isSpilled reports whether ino is an orphan backed by an unlinked disk spill file.
+func (t *orphanTable) isSpilled(ino uint64) bool {
 	e, ok := t.get(ino)
 	if !ok {
 		return false
@@ -210,15 +210,15 @@ func (t *OrphanTable) IsSpilled(ino uint64) bool {
 	return e.file != nil
 }
 
-// Len returns the number of active orphaned inodes.
-func (t *OrphanTable) Len() int {
+// len returns the number of active orphaned inodes.
+func (t *orphanTable) len() int {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return len(t.entries)
 }
 
-// Remove deletes ino from the table and closes any associated spill file.
-func (t *OrphanTable) Remove(ino uint64) {
+// remove deletes ino from the table and closes any associated spill file.
+func (t *orphanTable) remove(ino uint64) {
 	t.mu.Lock()
 	e, ok := t.entries[ino]
 	delete(t.entries, ino)
@@ -228,8 +228,8 @@ func (t *OrphanTable) Remove(ino uint64) {
 	}
 }
 
-// CloseAll removes and closes all orphaned entries.
-func (t *OrphanTable) CloseAll() {
+// closeAll removes and closes all orphaned entries.
+func (t *orphanTable) closeAll() {
 	t.mu.Lock()
 	entries := t.entries
 	t.entries = make(map[uint64]*orphanEntry)
@@ -239,7 +239,7 @@ func (t *OrphanTable) CloseAll() {
 	}
 }
 
-func (t *OrphanTable) GetAttr(ino uint64) (inofs.Attr, bool) {
+func (t *orphanTable) getAttr(ino uint64) (inofs.Attr, bool) {
 	e, ok := t.get(ino)
 	if !ok {
 		return inofs.Attr{}, false
@@ -249,7 +249,7 @@ func (t *OrphanTable) GetAttr(ino uint64) (inofs.Attr, bool) {
 	return e.attr, true
 }
 
-func (t *OrphanTable) ReadAt(ino uint64, off int64, dst []byte) (int, bool, error) {
+func (t *orphanTable) readAt(ino uint64, off int64, dst []byte) (int, bool, error) {
 	e, ok := t.get(ino)
 	if !ok {
 		return 0, false, nil
@@ -281,7 +281,7 @@ func (t *OrphanTable) ReadAt(ino uint64, off int64, dst []byte) (int, bool, erro
 	return int(avail), true, nil
 }
 
-func (t *OrphanTable) WriteAt(ino uint64, off int64, data []byte) (int, bool, error) {
+func (t *orphanTable) writeAt(ino uint64, off int64, data []byte) (int, bool, error) {
 	e, ok := t.get(ino)
 	if !ok {
 		return 0, false, nil
@@ -321,7 +321,7 @@ func (t *OrphanTable) WriteAt(ino uint64, off int64, data []byte) (int, bool, er
 	return len(data), true, nil
 }
 
-func (t *OrphanTable) SetAttr(ino uint64, req inofs.SetAttrRequest) (inofs.Attr, bool, error) {
+func (t *orphanTable) setAttr(ino uint64, req inofs.SetAttrRequest) (inofs.Attr, bool, error) {
 	e, ok := t.get(ino)
 	if !ok {
 		return inofs.Attr{}, false, nil
@@ -392,7 +392,7 @@ func (t *OrphanTable) SetAttr(ino uint64, req inofs.SetAttrRequest) (inofs.Attr,
 	return e.attr, true, nil
 }
 
-func (t *OrphanTable) Fallocate(ino uint64, off, length int64, mode uint32) (bool, error) {
+func (t *orphanTable) fallocate(ino uint64, off, length int64, mode uint32) (bool, error) {
 	e, ok := t.get(ino)
 	if !ok {
 		return false, nil

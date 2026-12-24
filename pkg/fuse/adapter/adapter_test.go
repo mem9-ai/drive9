@@ -81,7 +81,6 @@ func TestFullStackRawFuseSyscalls(t *testing.T) {
 		SyncMode:  writeback.SyncStrict,
 		Exclusive: true,
 		Budget:    budget,
-		Perf:      counters,
 	})
 	if err != nil {
 		t.Fatalf("new writeback: %v", err)
@@ -1133,7 +1132,7 @@ func TestAdapterAtomicLookupPinHandoffMaxNodes1Race(t *testing.T) {
 	}
 	a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: inoA}, Fh: openOut.Fh})
 
-	// 5. Second Lookup(a.txt) hits CacheFS -> TryPinIno -> Adapter releases redundant
+	// 5. Second Lookup(a.txt) hits cache.FS -> TryPinIno -> Adapter releases redundant
 	//    pre-pin so backend pinCount remains 1 while nlookup becomes 2.
 	var outA2 gofuse.EntryOut
 	if st := a.Lookup(nil, &gofuse.InHeader{NodeId: inofs.RootIno}, "a.txt", &outA2); st != gofuse.OK || outA2.NodeId != inoA {
@@ -1155,7 +1154,7 @@ func TestAdapterAtomicLookupPinHandoffMaxNodes1Race(t *testing.T) {
 		t.Fatalf("expected evicted A (ino=%d) to leave node table after Forget", inoA)
 	}
 
-	// 7. CacheFS.Lookup hit on the now-evicted A MUST detect TryPinIno==false and re-intern cleanly!
+	// 7. cache.FS.Lookup hit on the now-evicted A MUST detect TryPinIno==false and re-intern cleanly!
 	var outA3 gofuse.EntryOut
 	if st := a.Lookup(nil, &gofuse.InHeader{NodeId: inofs.RootIno}, "a.txt", &outA3); st != gofuse.OK {
 		t.Fatalf("post-eviction Lookup(a.txt) = %v, want OK", st)

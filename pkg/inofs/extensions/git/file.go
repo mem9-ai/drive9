@@ -29,7 +29,7 @@ import (
 // Never acquire g.bufMu while holding sb.mu, and never hold sb.mu across remote
 // overlay uploads.
 type sharedGitBuf struct {
-	g   *GitFS
+	g   *FS
 	w   *workspace
 	ino uint64
 
@@ -64,7 +64,7 @@ type sharedGitBuf struct {
 /* Open Workspace File Handle */
 
 type gitFile struct {
-	g        *GitFS
+	g        *FS
 	sb       *sharedGitBuf
 	ino      uint64
 	flags    uint32
@@ -75,21 +75,24 @@ type gitFile struct {
 
 var _ inofs.File = (*gitFile)(nil)
 
-func (g *GitFS) isGlobalSyncPolicy() bool {
+func (g *FS) isGlobalSyncPolicy() bool {
 	return g.syncPolicy == "write-sync" || g.syncPolicy == "strict"
 }
 
-func (g *GitFS) trackHandle(h *gitFile) {
+func (g *FS) trackHandle(h *gitFile) {
 	g.openHandles.Store(h, h.ino)
 }
 
-func (g *GitFS) untrackHandle(h *gitFile) {
+func (g *FS) untrackHandle(h *gitFile) {
 	g.openHandles.Delete(h)
+	if IsGitIno(h.ino) {
+		g.releaseGitLocksIfDead(h.ino)
+	}
 }
 
 /* Shared Inode Buffer Table Operations */
 
-func (g *GitFS) sharedBufForIno(ino uint64) *sharedGitBuf {
+func (g *FS) sharedBufForIno(ino uint64) *sharedGitBuf {
 	g.bufMu.Lock()
 	sb := g.inodeBufs[ino]
 	if sb != nil {
@@ -104,7 +107,7 @@ func (g *GitFS) sharedBufForIno(ino uint64) *sharedGitBuf {
 	return sb
 }
 
-func (g *GitFS) sharedBufForPath(wsID, rel string) *sharedGitBuf {
+func (g *FS) sharedBufForPath(wsID, rel string) *sharedGitBuf {
 	g.bufMu.Lock()
 	defer g.bufMu.Unlock()
 	for _, sb := range g.inodeBufs {
@@ -118,7 +121,7 @@ func (g *GitFS) sharedBufForPath(wsID, rel string) *sharedGitBuf {
 	return nil
 }
 
-func (g *GitFS) sharedBufsForPath(wsID, rel string) []*sharedGitBuf {
+func (g *FS) sharedBufsForPath(wsID, rel string) []*sharedGitBuf {
 	g.bufMu.Lock()
 	defer g.bufMu.Unlock()
 	var out []*sharedGitBuf
@@ -133,7 +136,7 @@ func (g *GitFS) sharedBufsForPath(wsID, rel string) []*sharedGitBuf {
 	return out
 }
 
-func (g *GitFS) sharedBufsForWorkspace(wsID string) []*sharedGitBuf {
+func (g *FS) sharedBufsForWorkspace(wsID string) []*sharedGitBuf {
 	g.bufMu.Lock()
 	defer g.bufMu.Unlock()
 	var out []*sharedGitBuf
@@ -148,7 +151,7 @@ func (g *GitFS) sharedBufsForWorkspace(wsID string) []*sharedGitBuf {
 	return out
 }
 
-func (g *GitFS) markSharedBufsUnlinkedForPath(wsID, rel string) []*sharedGitBuf {
+func (g *FS) markSharedBufsUnlinkedForPath(wsID, rel string) []*sharedGitBuf {
 	g.bufMu.Lock()
 	defer g.bufMu.Unlock()
 	var marked []*sharedGitBuf
@@ -163,7 +166,7 @@ func (g *GitFS) markSharedBufsUnlinkedForPath(wsID, rel string) []*sharedGitBuf 
 	return marked
 }
 
-func (g *GitFS) restoreSharedBufsUnlinked(bufs []*sharedGitBuf) {
+func (g *FS) restoreSharedBufsUnlinked(bufs []*sharedGitBuf) {
 	for _, sb := range bufs {
 		sb.mu.Lock()
 		sb.unlinked = false
@@ -171,7 +174,7 @@ func (g *GitFS) restoreSharedBufsUnlinked(bufs []*sharedGitBuf) {
 	}
 }
 
-func (g *GitFS) detachUnlinkedSharedBufs(bufs []*sharedGitBuf) {
+func (g *FS) detachUnlinkedSharedBufs(bufs []*sharedGitBuf) {
 	if len(bufs) == 0 {
 		return
 	}
@@ -189,7 +192,7 @@ func (g *GitFS) detachUnlinkedSharedBufs(bufs []*sharedGitBuf) {
 	}
 }
 
-func (g *GitFS) maybeEvictSharedBuf(sb *sharedGitBuf) {
+func (g *FS) maybeEvictSharedBuf(sb *sharedGitBuf) {
 	if sb == nil {
 		return
 	}
@@ -205,7 +208,7 @@ func (g *GitFS) maybeEvictSharedBuf(sb *sharedGitBuf) {
 	g.bufMu.Unlock()
 }
 
-func (g *GitFS) releaseSharedBufRef(sb *sharedGitBuf, writable bool) {
+func (g *FS) releaseSharedBufRef(sb *sharedGitBuf, writable bool) {
 	if sb == nil {
 		return
 	}
@@ -227,7 +230,7 @@ func (g *GitFS) releaseSharedBufRef(sb *sharedGitBuf, writable bool) {
 	g.bufMu.Unlock()
 }
 
-func (g *GitFS) abortNewSharedBuf(sb *sharedGitBuf, writable bool) {
+func (g *FS) abortNewSharedBuf(sb *sharedGitBuf, writable bool) {
 	if sb == nil {
 		return
 	}
@@ -249,7 +252,7 @@ func (g *GitFS) abortNewSharedBuf(sb *sharedGitBuf, writable bool) {
 	g.bufMu.Unlock()
 }
 
-func (g *GitFS) acquireSharedBuf(
+func (g *FS) acquireSharedBuf(
 	w *workspace,
 	ino, innerIno uint64,
 	viewPath, rel string,
@@ -340,7 +343,7 @@ func (g *GitFS) acquireSharedBuf(
 	return sb, true, nil
 }
 
-func (g *GitFS) openWorkspaceHandle(
+func (g *FS) openWorkspaceHandle(
 	ctx context.Context,
 	w *workspace,
 	ino, innerIno uint64,
@@ -1107,7 +1110,7 @@ func pendingKey(wsID, rel string) string {
 	return wsID + "\x00" + rel
 }
 
-func (g *GitFS) bumpPendingGen(wsID, rel string) {
+func (g *FS) bumpPendingGen(wsID, rel string) {
 	key := pendingKey(wsID, rel)
 	g.pendingMu.Lock()
 	if g.latestPendingGen == nil {
@@ -1117,14 +1120,14 @@ func (g *GitFS) bumpPendingGen(wsID, rel string) {
 	g.pendingMu.Unlock()
 }
 
-func (g *GitFS) hasPendingCommit(wsID, rel string) bool {
+func (g *FS) hasPendingCommit(wsID, rel string) bool {
 	g.pendingMu.Lock()
 	_, ok := g.pendingCommits[pendingKey(wsID, rel)]
 	g.pendingMu.Unlock()
 	return ok
 }
 
-func (g *GitFS) enqueueWritebackCommit(w *workspace, rel, viewPath string, ino uint64, entry overlayEntry) {
+func (g *FS) enqueueWritebackCommit(w *workspace, rel, viewPath string, ino uint64, entry overlayEntry) {
 	key := pendingKey(w.id, rel)
 	g.pendingMu.Lock()
 	if g.pendingCommits == nil {
@@ -1187,7 +1190,7 @@ func (g *GitFS) enqueueWritebackCommit(w *workspace, rel, viewPath string, ino u
 	}()
 }
 
-func (g *GitFS) drainPendingCommitFor(ctx context.Context, wsID, rel string) error {
+func (g *FS) drainPendingCommitFor(ctx context.Context, wsID, rel string) error {
 	key := pendingKey(wsID, rel)
 	g.pendingMu.Lock()
 	pc := g.pendingCommits[key]
@@ -1224,7 +1227,7 @@ func (g *GitFS) drainPendingCommitFor(ctx context.Context, wsID, rel string) err
 	return nil
 }
 
-func (g *GitFS) flushOpenHandles(ctx context.Context) error {
+func (g *FS) flushOpenHandles(ctx context.Context) error {
 	g.bufMu.Lock()
 	bufs := make([]*sharedGitBuf, 0, len(g.inodeBufs))
 	for _, sb := range g.inodeBufs {
@@ -1241,7 +1244,7 @@ func (g *GitFS) flushOpenHandles(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func (g *GitFS) drainPendingCommits(ctx context.Context) error {
+func (g *FS) drainPendingCommits(ctx context.Context) error {
 	waitDone := make(chan struct{})
 	go func() {
 		g.pendingWG.Wait()

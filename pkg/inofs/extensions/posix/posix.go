@@ -12,7 +12,7 @@ import (
 	"github.com/mem9-ai/drive9/pkg/inofs"
 )
 
-/* PosixFS Configuration and Layer */
+/* FS Configuration and Layer */
 
 // Config tunes single-mount POSIX semantics (orphan spill directory/threshold,
 // special file support, default numeric ownership, and kernel default_permissions).
@@ -53,18 +53,18 @@ type inoLockEntry struct {
 	refs int
 }
 
-// PosixFS adds single-mount POSIX semantics on top of an inofs.Filesystem:
+// FS adds single-mount POSIX semantics on top of an inofs.Filesystem:
 // open handle tracking, deleted-open orphans with disk spill, advisory
 // byte-range locks, session-local xattrs, and mount-local special files.
 //
 // Lock ordering (strictly enforced):
 // inoLock(ino) (or ascending ino order for CopyFileRange) -> handlesMu -> orphans.mu.
-type PosixFS struct {
+type FS struct {
 	inofs.BaseFS
 
 	cfg      Config
-	orphans  *OrphanTable
-	locks    *LockTable
+	orphans  *orphanTable
+	locks    *lockTable
 	xattrs   *xattrStore
 	specials *specialTable
 	meta     *posixMetaTable
@@ -77,25 +77,25 @@ type PosixFS struct {
 }
 
 var (
-	_ inofs.Filesystem  = (*PosixFS)(nil)
-	_ inofs.XattrFS     = (*PosixFS)(nil)
-	_ inofs.SpecialFS   = (*PosixFS)(nil)
-	_ inofs.LockFS      = (*PosixFS)(nil)
-	_ inofs.FallocateFS = (*PosixFS)(nil)
-	_ inofs.AccessFS    = (*PosixFS)(nil)
-	_ inofs.LseekFS     = (*PosixFS)(nil)
-	_ inofs.CopyRangeFS = (*PosixFS)(nil)
-	_ inofs.DirStreamFS = (*PosixFS)(nil)
+	_ inofs.Filesystem  = (*FS)(nil)
+	_ inofs.XattrFS     = (*FS)(nil)
+	_ inofs.SpecialFS   = (*FS)(nil)
+	_ inofs.LockFS      = (*FS)(nil)
+	_ inofs.FallocateFS = (*FS)(nil)
+	_ inofs.AccessFS    = (*FS)(nil)
+	_ inofs.LseekFS     = (*FS)(nil)
+	_ inofs.CopyRangeFS = (*FS)(nil)
+	_ inofs.DirStreamFS = (*FS)(nil)
 )
 
-// New wraps inner with PosixFS.
-func New(inner inofs.Filesystem, cfg Config) *PosixFS {
+// New wraps inner with FS.
+func New(inner inofs.Filesystem, cfg Config) *FS {
 	cfg = cfg.withDefaults()
-	return &PosixFS{
+	return &FS{
 		BaseFS:      inofs.BaseFS{Inner: inner},
 		cfg:         cfg,
-		orphans:     NewOrphanTable(cfg.SpillDir, cfg.SpillThreshold),
-		locks:       NewLockTable(),
+		orphans:     newOrphanTable(cfg.SpillDir, cfg.SpillThreshold),
+		locks:       newLockTable(),
 		xattrs:      newXattrStore(),
 		specials:    newSpecialTable(),
 		meta:        newPosixMetaTable(),
@@ -104,7 +104,7 @@ func New(inner inofs.Filesystem, cfg Config) *PosixFS {
 	}
 }
 
-func (p *PosixFS) acquireInoLockEntry(ino uint64) *inoLockEntry {
+func (p *FS) acquireInoLockEntry(ino uint64) *inoLockEntry {
 	p.inoLocksMu.Lock()
 	e, ok := p.inoLocks[ino]
 	if !ok {
@@ -116,7 +116,7 @@ func (p *PosixFS) acquireInoLockEntry(ino uint64) *inoLockEntry {
 	return e
 }
 
-func (p *PosixFS) releaseInoLockEntry(ino uint64, e *inoLockEntry) {
+func (p *FS) releaseInoLockEntry(ino uint64, e *inoLockEntry) {
 	p.inoLocksMu.Lock()
 	e.refs--
 	if e.refs == 0 && p.inoLocks[ino] == e {
@@ -125,7 +125,7 @@ func (p *PosixFS) releaseInoLockEntry(ino uint64, e *inoLockEntry) {
 	p.inoLocksMu.Unlock()
 }
 
-func (p *PosixFS) rlockIno(ino uint64) func() {
+func (p *FS) rlockIno(ino uint64) func() {
 	e := p.acquireInoLockEntry(ino)
 	e.mu.RLock()
 	return func() {
@@ -134,7 +134,7 @@ func (p *PosixFS) rlockIno(ino uint64) func() {
 	}
 }
 
-func (p *PosixFS) lockIno(ino uint64) func() {
+func (p *FS) lockIno(ino uint64) func() {
 	e := p.acquireInoLockEntry(ino)
 	e.mu.Lock()
 	return func() {
@@ -143,40 +143,40 @@ func (p *PosixFS) lockIno(ino uint64) func() {
 	}
 }
 
-// Orphans exposes the mount's OrphanTable for diagnostics and tests.
-func (p *PosixFS) Orphans() *OrphanTable { return p.orphans }
+// OrphanCount reports the number of currently active deleted-open orphan files.
+func (p *FS) OrphanCount() int { return p.orphans.len() }
 
 // HeldLockCount reports the total number of currently held POSIX locks.
-func (p *PosixFS) HeldLockCount() int { return p.locks.Count() }
+func (p *FS) HeldLockCount() int { return p.locks.count() }
 
 // SpecialCount reports the number of mount-local special files.
-func (p *PosixFS) SpecialCount() int {
+func (p *FS) SpecialCount() int {
 	p.specials.mu.RLock()
 	defer p.specials.mu.RUnlock()
 	return len(p.specials.byIno)
 }
 
 // XattrCount reports the number of inodes holding session-local extended attributes.
-func (p *PosixFS) XattrCount() int {
+func (p *FS) XattrCount() int {
 	p.xattrs.mu.RLock()
 	defer p.xattrs.mu.RUnlock()
 	return len(p.xattrs.attrs)
 }
 
 // OpenHandleCount reports the number of currently open handles for ino.
-func (p *PosixFS) OpenHandleCount(ino uint64) int {
+func (p *FS) OpenHandleCount(ino uint64) int {
 	p.handlesMu.RLock()
 	defer p.handlesMu.RUnlock()
 	return p.openHandles[ino]
 }
 
-func (p *PosixFS) addOpenHandle(ino uint64) {
+func (p *FS) addOpenHandle(ino uint64) {
 	p.handlesMu.Lock()
 	p.openHandles[ino]++
 	p.handlesMu.Unlock()
 }
 
-func (p *PosixFS) releaseOpenHandle(ino uint64) {
+func (p *FS) releaseOpenHandle(ino uint64) {
 	p.handlesMu.Lock()
 	c := p.openHandles[ino]
 	isLast := c <= 1
@@ -185,15 +185,15 @@ func (p *PosixFS) releaseOpenHandle(ino uint64) {
 	} else {
 		p.openHandles[ino] = c - 1
 	}
-	if isLast && p.orphans.Contains(ino) {
-		p.orphans.Remove(ino)
+	if isLast && p.orphans.contains(ino) {
+		p.orphans.remove(ino)
 		p.xattrs.DeleteInode(ino)
 		p.meta.delete(ino)
 	}
 	p.handlesMu.Unlock()
 }
 
-func (p *PosixFS) prepareOrphan(ctx context.Context, attr inofs.Attr) (*orphanEntry, inofs.Attr, error) {
+func (p *FS) prepareOrphan(ctx context.Context, attr inofs.Attr) (*orphanEntry, inofs.Attr, error) {
 	// Flush buffered writeback data so the snapshot captures all recent writes.
 	_ = p.Inner.Flush(ctx, attr.Ino)
 	if fresh, err := p.Inner.GetAttr(ctx, attr.Ino); err == nil {
@@ -205,7 +205,7 @@ func (p *PosixFS) prepareOrphan(ctx context.Context, attr inofs.Attr) (*orphanEn
 		return nil, attr, nil
 	}
 	p.meta.apply(&attr)
-	entry, err := p.orphans.PrepareFrom(ctx, p.Inner, attr)
+	entry, err := p.orphans.prepareFrom(ctx, p.Inner, attr)
 	if err != nil {
 		if errors.Is(err, inofs.ErrNotFound) {
 			return nil, attr, nil
@@ -217,7 +217,7 @@ func (p *PosixFS) prepareOrphan(ctx context.Context, attr inofs.Attr) (*orphanEn
 
 /* Core Filesystem Operations */
 
-func (p *PosixFS) Access(ctx context.Context, ino uint64, mask uint32) error {
+func (p *FS) Access(ctx context.Context, ino uint64, mask uint32) error {
 	defer p.rlockIno(ino)()
 	attr, err := p.getAttrLocked(ctx, ino)
 	if err != nil {
@@ -234,7 +234,7 @@ func (p *PosixFS) Access(ctx context.Context, ino uint64, mask uint32) error {
 	return nil
 }
 
-func (p *PosixFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+func (p *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
 	if len(name) > inofs.MaxNameLen {
 		return inofs.Attr{}, inofs.ErrNameTooLong
 	}
@@ -259,8 +259,8 @@ func (p *PosixFS) Lookup(ctx context.Context, parent uint64, name string) (inofs
 	return attr, nil
 }
 
-func (p *PosixFS) getAttrLocked(ctx context.Context, ino uint64) (inofs.Attr, error) {
-	if attr, ok := p.orphans.GetAttr(ino); ok {
+func (p *FS) getAttrLocked(ctx context.Context, ino uint64) (inofs.Attr, error) {
+	if attr, ok := p.orphans.getAttr(ino); ok {
 		return attr, nil
 	}
 	if IsSpecialIno(ino) {
@@ -280,12 +280,12 @@ func (p *PosixFS) getAttrLocked(ctx context.Context, ino uint64) (inofs.Attr, er
 	return attr, nil
 }
 
-func (p *PosixFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+func (p *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	defer p.rlockIno(ino)()
 	return p.getAttrLocked(ctx, ino)
 }
 
-func (p *PosixFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
+func (p *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
 	if req.UID != nil && *req.UID == chownPreserveID {
 		req.UID = nil
 	}
@@ -295,7 +295,7 @@ func (p *PosixFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequ
 
 	defer p.rlockIno(ino)()
 
-	isOrphan := p.orphans.Contains(ino)
+	isOrphan := p.orphans.contains(ino)
 	isSpecial := !isOrphan && IsSpecialIno(ino)
 	if isSpecial && !*p.cfg.EnableSpecials {
 		return inofs.Attr{}, inofs.ErrNotFound
@@ -371,7 +371,7 @@ func (p *PosixFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequ
 	}
 
 	if isOrphan {
-		attr, ok, oerr := p.orphans.SetAttr(ino, req)
+		attr, ok, oerr := p.orphans.setAttr(ino, req)
 		if oerr != nil {
 			return inofs.Attr{}, oerr
 		}
@@ -423,7 +423,7 @@ func (p *PosixFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequ
 	return attr, nil
 }
 
-func (p *PosixFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+func (p *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
 	if IsSpecialIno(ino) {
 		return nil, inofs.ErrNotDir
 	}
@@ -454,15 +454,15 @@ func (p *PosixFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, er
 	return out, nil
 }
 
-func (p *PosixFS) ReadLink(ctx context.Context, ino uint64) (string, error) {
+func (p *FS) ReadLink(ctx context.Context, ino uint64) (string, error) {
 	defer p.rlockIno(ino)()
-	if IsSpecialIno(ino) || p.orphans.Contains(ino) {
+	if IsSpecialIno(ino) || p.orphans.contains(ino) {
 		return "", inofs.ErrInvalid
 	}
 	return p.Inner.ReadLink(ctx, ino)
 }
 
-func (p *PosixFS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
+func (p *FS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, nil, err
 	}
@@ -497,7 +497,7 @@ func (p *PosixFS) Create(ctx context.Context, parent uint64, name string, mode u
 	}, nil
 }
 
-func (p *PosixFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
+func (p *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
 	defer p.rlockIno(ino)()
 	if caller, ok := p.permCaller(ctx); ok {
 		attr, err := p.getAttrLocked(ctx, ino)
@@ -513,7 +513,7 @@ func (p *PosixFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.Fil
 		}
 	}
 	p.handlesMu.Lock()
-	if p.orphans.Contains(ino) {
+	if p.orphans.contains(ino) {
 		p.openHandles[ino]++
 		p.handlesMu.Unlock()
 		return &posixFile{fs: p, ino: ino, writable: inofs.IsWriteFlags(flags)}, nil
@@ -537,7 +537,7 @@ func (p *PosixFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.Fil
 	return &posixFile{fs: p, ino: ino, inner: innerFile, writable: inofs.IsWriteFlags(flags)}, nil
 }
 
-func (p *PosixFS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
+func (p *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, err
 	}
@@ -562,7 +562,7 @@ func (p *PosixFS) Mkdir(ctx context.Context, parent uint64, name string, mode ui
 	return attr, nil
 }
 
-func (p *PosixFS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
+func (p *FS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, err
 	}
@@ -587,7 +587,7 @@ func (p *PosixFS) Symlink(ctx context.Context, parent uint64, name, target strin
 	return attr, nil
 }
 
-func (p *PosixFS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
+func (p *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
 	if err := inofs.ValidateName(newName); err != nil {
 		return inofs.Attr{}, err
 	}
@@ -598,7 +598,7 @@ func (p *PosixFS) Link(ctx context.Context, ino, newParent uint64, newName strin
 		return inofs.Attr{}, err
 	}
 	defer p.rlockIno(ino)()
-	if p.orphans.Contains(ino) {
+	if p.orphans.contains(ino) {
 		return inofs.Attr{}, inofs.ErrNotFound
 	}
 	if IsSpecialIno(ino) {
@@ -649,7 +649,7 @@ const maxUnlinkRelockAttempts = 8
 // When skipIno != 0 and the verified dentry resolves to skipIno (e.g. Rename of
 // two hardlinks to the same inode), it unlocks immediately without preparing an
 // orphan.
-func (p *PosixFS) lockAndVerifyUnlinkTarget(
+func (p *FS) lockAndVerifyUnlinkTarget(
 	ctx context.Context,
 	parent uint64,
 	name string,
@@ -685,7 +685,7 @@ func (p *PosixFS) lockAndVerifyUnlinkTarget(
 			return inofs.Attr{}, nil, nil, serr
 		}
 		target = fresh
-		if target.Nlink <= 1 && p.OpenHandleCount(target.Ino) > 0 && !p.orphans.Contains(target.Ino) {
+		if target.Nlink <= 1 && p.OpenHandleCount(target.Ino) > 0 && !p.orphans.contains(target.Ino) {
 			prepared, target, err = p.prepareOrphan(ctx, target)
 			if err != nil {
 				u()
@@ -697,7 +697,7 @@ func (p *PosixFS) lockAndVerifyUnlinkTarget(
 	return inofs.Attr{}, nil, nil, inofs.ErrAgain
 }
 
-func (p *PosixFS) Unlink(ctx context.Context, parent uint64, name string) error {
+func (p *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 	if err := inofs.ValidateName(name); err != nil {
 		return err
 	}
@@ -785,7 +785,7 @@ func (p *PosixFS) Unlink(ctx context.Context, parent uint64, name string) error 
 	return nil
 }
 
-func (p *PosixFS) Rmdir(ctx context.Context, parent uint64, name string) error {
+func (p *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	if err := inofs.ValidateName(name); err != nil {
 		return err
 	}
@@ -823,7 +823,7 @@ func (p *PosixFS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	return nil
 }
 
-func (p *PosixFS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+func (p *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
 	if err := inofs.ValidateName(oldName); err != nil {
 		return err
 	}
@@ -1148,9 +1148,9 @@ func (p *PosixFS) Rename(ctx context.Context, oldParent uint64, oldName string, 
 	return nil
 }
 
-func (p *PosixFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+func (p *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
 	defer p.rlockIno(ino)()
-	if n, ok, err := p.orphans.ReadAt(ino, off, dst); ok {
+	if n, ok, err := p.orphans.readAt(ino, off, dst); ok {
 		return n, err
 	}
 	if IsSpecialIno(ino) {
@@ -1159,13 +1159,11 @@ func (p *PosixFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte)
 	return p.Inner.ReadAt(ctx, ino, off, dst)
 }
 
-func (p *PosixFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
+func (p *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
 	defer p.rlockIno(ino)()
-	if n, ok, err := p.orphans.WriteAt(ino, off, data); ok {
+	if n, ok, err := p.orphans.writeAt(ino, off, data); ok {
 		if err == nil && n > 0 {
-			if caller, has := inofs.CallerFrom(ctx); has && caller.UID != 0 && p.meta.hasSetID(ino) {
-				p.clearSetIDOnWriteLocked(ctx, ino)
-			}
+			p.clearSetIDIfNeededLocked(ctx, ino)
 		}
 		return n, err
 	}
@@ -1175,45 +1173,43 @@ func (p *PosixFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byt
 	n, err := p.Inner.WriteAt(ctx, ino, off, data)
 	if err == nil && n > 0 {
 		p.meta.clearExplicitMtime(ino)
-		if caller, has := inofs.CallerFrom(ctx); has && caller.UID != 0 && p.meta.hasSetID(ino) {
-			p.clearSetIDOnWriteLocked(ctx, ino)
-		}
+		p.clearSetIDIfNeededLocked(ctx, ino)
 	}
 	return n, err
 }
 
-func (p *PosixFS) Flush(ctx context.Context, ino uint64) error {
+func (p *FS) Flush(ctx context.Context, ino uint64) error {
 	defer p.rlockIno(ino)()
-	if p.orphans.Contains(ino) || IsSpecialIno(ino) {
+	if p.orphans.contains(ino) || IsSpecialIno(ino) {
 		return nil
 	}
 	return p.Inner.Flush(ctx, ino)
 }
 
-func (p *PosixFS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
+func (p *FS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
 	defer p.rlockIno(ino)()
-	if p.orphans.Contains(ino) || IsSpecialIno(ino) {
+	if p.orphans.contains(ino) || IsSpecialIno(ino) {
 		return nil
 	}
 	return p.Inner.Fsync(ctx, ino, dataSync)
 }
 
 // FsyncDir delegates strictly to Inner.FsyncDir without triggering a global Drain.
-func (p *PosixFS) FsyncDir(ctx context.Context, ino uint64) error {
+func (p *FS) FsyncDir(ctx context.Context, ino uint64) error {
 	if IsSpecialIno(ino) {
 		return inofs.ErrNotDir
 	}
 	return p.Inner.FsyncDir(ctx, ino)
 }
 
-func (p *PosixFS) Stop(ctx context.Context) error {
-	p.orphans.CloseAll()
-	return p.Inner.Stop(ctx)
+func (p *FS) Stop(ctx context.Context) error {
+	p.orphans.closeAll()
+	return p.BaseFS.Stop(ctx)
 }
 
 /* Optional POSIX Capability Interfaces */
 
-func (p *PosixFS) Mknod(ctx context.Context, parent uint64, name string, mode uint32, rdev uint32) (inofs.Attr, error) {
+func (p *FS) Mknod(ctx context.Context, parent uint64, name string, mode uint32, rdev uint32) (inofs.Attr, error) {
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, err
 	}
@@ -1259,7 +1255,7 @@ func (p *PosixFS) Mknod(ctx context.Context, parent uint64, name string, mode ui
 	return attr, nil
 }
 
-func (p *PosixFS) GetXattr(ctx context.Context, ino uint64, name string) ([]byte, error) {
+func (p *FS) GetXattr(ctx context.Context, ino uint64, name string) ([]byte, error) {
 	defer p.rlockIno(ino)()
 	if _, err := p.getAttrLocked(ctx, ino); err != nil {
 		return nil, err
@@ -1267,7 +1263,7 @@ func (p *PosixFS) GetXattr(ctx context.Context, ino uint64, name string) ([]byte
 	return p.xattrs.Get(ino, name)
 }
 
-func (p *PosixFS) SetXattr(ctx context.Context, ino uint64, name string, value []byte, flags uint32) error {
+func (p *FS) SetXattr(ctx context.Context, ino uint64, name string, value []byte, flags uint32) error {
 	defer p.rlockIno(ino)()
 	if _, err := p.getAttrLocked(ctx, ino); err != nil {
 		return err
@@ -1275,7 +1271,7 @@ func (p *PosixFS) SetXattr(ctx context.Context, ino uint64, name string, value [
 	return p.xattrs.Set(ino, name, value, flags)
 }
 
-func (p *PosixFS) ListXattr(ctx context.Context, ino uint64) ([]string, error) {
+func (p *FS) ListXattr(ctx context.Context, ino uint64) ([]string, error) {
 	defer p.rlockIno(ino)()
 	if _, err := p.getAttrLocked(ctx, ino); err != nil {
 		return nil, err
@@ -1283,7 +1279,7 @@ func (p *PosixFS) ListXattr(ctx context.Context, ino uint64) ([]string, error) {
 	return p.xattrs.List(ino), nil
 }
 
-func (p *PosixFS) RemoveXattr(ctx context.Context, ino uint64, name string) error {
+func (p *FS) RemoveXattr(ctx context.Context, ino uint64, name string) error {
 	defer p.rlockIno(ino)()
 	if _, err := p.getAttrLocked(ctx, ino); err != nil {
 		return err
@@ -1291,29 +1287,40 @@ func (p *PosixFS) RemoveXattr(ctx context.Context, ino uint64, name string) erro
 	return p.xattrs.Remove(ino, name)
 }
 
-func (p *PosixFS) GetLk(ctx context.Context, ino uint64, lk inofs.FileLock) (inofs.FileLock, bool, error) {
-	return p.locks.GetLk(ctx, ino, lk)
+func (p *FS) GetLk(ctx context.Context, ino uint64, lk inofs.FileLock) (inofs.FileLock, bool, error) {
+	return p.locks.getLk(ctx, ino, lk)
 }
 
-func (p *PosixFS) SetLk(ctx context.Context, ino uint64, lk inofs.FileLock, blocking bool) error {
-	return p.locks.SetLk(ctx, ino, lk, blocking)
+func (p *FS) SetLk(ctx context.Context, ino uint64, lk inofs.FileLock, blocking bool) error {
+	return p.locks.setLk(ctx, ino, lk, blocking)
 }
 
-func (p *PosixFS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
+func (p *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
 	defer p.rlockIno(ino)()
-	if ok, err := p.orphans.Fallocate(ino, off, length, mode); ok {
+	modifiesData := length > 0 && (mode&(inofs.FallocPunchHole|inofs.FallocZeroRange) != 0 || mode&inofs.FallocKeepSize == 0)
+	if ok, err := p.orphans.fallocate(ino, off, length, mode); ok {
+		if err == nil && modifiesData {
+			p.clearSetIDIfNeededLocked(ctx, ino)
+		}
 		return err
 	}
 	if IsSpecialIno(ino) {
 		return inofs.ErrInvalid
 	}
-	return inofs.ForwardFallocate(ctx, p.Inner, ino, off, length, mode)
+	if err := inofs.ForwardFallocate(ctx, p.Inner, ino, off, length, mode); err != nil {
+		return err
+	}
+	if modifiesData {
+		p.meta.clearExplicitMtime(ino)
+		p.clearSetIDIfNeededLocked(ctx, ino)
+	}
+	return nil
 }
 
 /* Orphan-Aware File Handle */
 
 type posixFile struct {
-	fs       *PosixFS
+	fs       *FS
 	ino      uint64
 	inner    inofs.File
 	writable bool
@@ -1324,7 +1331,7 @@ func (f *posixFile) Ino() uint64 { return f.ino }
 
 func (f *posixFile) ReadAt(ctx context.Context, off int64, dst []byte) (int, error) {
 	defer f.fs.rlockIno(f.ino)()
-	if n, ok, err := f.fs.orphans.ReadAt(f.ino, off, dst); ok {
+	if n, ok, err := f.fs.orphans.readAt(f.ino, off, dst); ok {
 		return n, err
 	}
 	if f.inner == nil {
@@ -1338,11 +1345,9 @@ func (f *posixFile) WriteAt(ctx context.Context, off int64, data []byte) (int, e
 		return 0, inofs.ErrAccess
 	}
 	defer f.fs.rlockIno(f.ino)()
-	if n, ok, err := f.fs.orphans.WriteAt(f.ino, off, data); ok {
+	if n, ok, err := f.fs.orphans.writeAt(f.ino, off, data); ok {
 		if err == nil && n > 0 {
-			if caller, has := inofs.CallerFrom(ctx); has && caller.UID != 0 && f.fs.meta.hasSetID(f.ino) {
-				f.fs.clearSetIDOnWriteLocked(ctx, f.ino)
-			}
+			f.fs.clearSetIDIfNeededLocked(ctx, f.ino)
 		}
 		return n, err
 	}
@@ -1352,16 +1357,14 @@ func (f *posixFile) WriteAt(ctx context.Context, off int64, data []byte) (int, e
 	n, err := f.inner.WriteAt(ctx, off, data)
 	if err == nil && n > 0 {
 		f.fs.meta.clearExplicitMtime(f.ino)
-		if caller, has := inofs.CallerFrom(ctx); has && caller.UID != 0 && f.fs.meta.hasSetID(f.ino) {
-			f.fs.clearSetIDOnWriteLocked(ctx, f.ino)
-		}
+		f.fs.clearSetIDIfNeededLocked(ctx, f.ino)
 	}
 	return n, err
 }
 
 func (f *posixFile) Flush(ctx context.Context) error {
 	defer f.fs.rlockIno(f.ino)()
-	if f.fs.orphans.Contains(f.ino) {
+	if f.fs.orphans.contains(f.ino) {
 		return nil
 	}
 	if f.inner == nil {
@@ -1372,7 +1375,7 @@ func (f *posixFile) Flush(ctx context.Context) error {
 
 func (f *posixFile) Fsync(ctx context.Context, dataSync bool) error {
 	defer f.fs.rlockIno(f.ino)()
-	if f.fs.orphans.Contains(f.ino) {
+	if f.fs.orphans.contains(f.ino) {
 		return nil
 	}
 	if f.inner == nil {
@@ -1386,7 +1389,7 @@ func (f *posixFile) Release(ctx context.Context) error {
 		return nil
 	}
 	unlock := f.fs.rlockIno(f.ino)
-	wasOrphan := f.fs.orphans.Contains(f.ino)
+	wasOrphan := f.fs.orphans.contains(f.ino)
 	f.fs.releaseOpenHandle(f.ino)
 	var err error
 	if f.inner != nil {
@@ -1402,7 +1405,7 @@ func (f *posixFile) Release(ctx context.Context) error {
 // BackingFD forwards zero-copy splice FD access to the underlying open file
 // when this handle has not transitioned into an in-memory/spilled orphan.
 func (f *posixFile) BackingFD() (uintptr, bool) {
-	if f.released.Load() || f.inner == nil || f.fs.orphans.Contains(f.ino) {
+	if f.released.Load() || f.inner == nil || f.fs.orphans.contains(f.ino) {
 		return 0, false
 	}
 	fdp, ok := f.inner.(inofs.BackingFDProvider)
@@ -1412,11 +1415,7 @@ func (f *posixFile) BackingFD() (uintptr, bool) {
 	return fdp.BackingFD()
 }
 
-type posixPlainFS struct {
-	inofs.Filesystem
-}
-
-func (p *PosixFS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
+func (p *FS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
 	if offset < 0 || (whence != inofs.SeekData && whence != inofs.SeekHole) {
 		return 0, inofs.ErrInvalid
 	}
@@ -1424,7 +1423,7 @@ func (p *PosixFS) Lseek(ctx context.Context, ino uint64, offset int64, whence in
 		return 0, inofs.ErrInvalid
 	}
 	defer p.rlockIno(ino)()
-	if p.orphans.Contains(ino) {
+	if p.orphans.contains(ino) {
 		attr, err := p.getAttrLocked(ctx, ino)
 		if err != nil {
 			return 0, err
@@ -1440,7 +1439,7 @@ func (p *PosixFS) Lseek(ctx context.Context, ino uint64, offset int64, whence in
 	return inofs.ForwardLseek(ctx, p.Inner, ino, offset, whence)
 }
 
-func (p *PosixFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+func (p *FS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
 	if srcOff < 0 || dstOff < 0 || length < 0 {
 		return 0, inofs.ErrInvalid
 	}
@@ -1466,15 +1465,20 @@ func (p *PosixFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64
 		}
 		unlockFirst()
 	}
-	if p.orphans.Contains(srcIno) || p.orphans.Contains(dstIno) {
+	if p.orphans.contains(srcIno) || p.orphans.contains(dstIno) {
 		unlockAll()
-		return inofs.ForwardCopyFileRange(ctx, posixPlainFS{p}, srcIno, srcOff, dstIno, dstOff, length)
+		return inofs.CopyFileRangeFallback(ctx, p, srcIno, srcOff, dstIno, dstOff, length)
 	}
 	defer unlockAll()
-	return inofs.ForwardCopyFileRange(ctx, p.Inner, srcIno, srcOff, dstIno, dstOff, length)
+	n, err := inofs.ForwardCopyFileRange(ctx, p.Inner, srcIno, srcOff, dstIno, dstOff, length)
+	if n > 0 {
+		p.meta.clearExplicitMtime(dstIno)
+		p.clearSetIDIfNeededLocked(ctx, dstIno)
+	}
+	return n, err
 }
 
-func (p *PosixFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+func (p *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
 	if IsSpecialIno(ino) {
 		return inofs.DirPage{}, inofs.ErrNotDir
 	}

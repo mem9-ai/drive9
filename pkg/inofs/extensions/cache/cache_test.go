@@ -15,6 +15,7 @@ import (
 
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 	"github.com/mem9-ai/drive9/pkg/inofs"
+	"github.com/mem9-ai/drive9/pkg/inofs/internal/diskutil"
 )
 
 type countingFS struct {
@@ -579,8 +580,8 @@ func TestCacheDiskFreeRatioGuard(t *testing.T) {
 	_ = f.Release(ctx)
 
 	// Sanity check real platform statfs/GetDiskFreeSpaceEx implementation.
-	if ratio, ok := hostDiskFreeRatio(t.TempDir()); !ok || ratio < 0 || ratio > 1 {
-		t.Fatalf("hostDiskFreeRatio(TempDir) = (%f, %v), want ok=true and ratio in [0, 1]", ratio, ok)
+	if ratio, ok := diskutil.FreeRatio(t.TempDir()); !ok || ratio < 0 || ratio > 1 {
+		t.Fatalf("diskutil.FreeRatio(TempDir) = (%f, %v), want ok=true and ratio in [0, 1]", ratio, ok)
 	}
 
 	var ratioBits atomic.Uint64
@@ -1677,7 +1678,7 @@ func TestCacheSingleflightFencedAcrossDataInvalidation(t *testing.T) {
 		}()
 		<-read1Entered
 
-		// Local WriteAt through CacheFS while Read #1 is blocked.
+		// Local WriteAt through FS while Read #1 is blocked.
 		if _, err := cfs.WriteAt(ctx, attr.Ino, 0, []byte("wxyz")); err != nil {
 			close(read1Release)
 			t.Fatalf("local WriteAt: %v", err)
@@ -1783,5 +1784,44 @@ func TestCacheLateStaleRevisionNeverRollsBackSize(t *testing.T) {
 	got, ok = mc.getAttr(42, now)
 	if !ok || got.Revision != 12 || got.Size != 100 {
 		t.Fatalf("after legitimate truncate: ok=%v rev=%d size=%d, want rev=12 size=100", ok, got.Revision, got.Size)
+	}
+}
+
+func TestCacheStopIdempotentNilInnerAndCancelsBG(t *testing.T) {
+	ctx := context.Background()
+	hub := inofs.NewEventHub()
+	budget := membudget.New(32*1024, membudget.ModeEnforce, nil)
+
+	// Nil inner + event source + budget without Start must Stop cleanly and idempotently.
+	cfs := New(nil, Config{
+		Events: hub,
+		Budget: budget,
+	})
+
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	if !cfs.spawnBGWithSem(cfs.bgSem, func(bgCtx context.Context) {
+		close(started)
+		<-bgCtx.Done()
+		close(canceled)
+	}) {
+		t.Fatal("expected spawnBGWithSem to accept work before Stop")
+	}
+	<-started
+
+	if err := cfs.Stop(ctx); err != nil {
+		t.Fatalf("first Stop: %v", err)
+	}
+	select {
+	case <-canceled:
+	default:
+		t.Fatal("expected active background task to be canceled before Stop returned")
+	}
+	if cfs.spawnBGWithSem(cfs.bgSem, func(context.Context) {}) {
+		t.Fatal("expected spawnBGWithSem to reject work after Stop")
+	}
+	// Second Stop must be a safe no-op.
+	if err := cfs.Stop(ctx); err != nil {
+		t.Fatalf("second Stop: %v", err)
 	}
 }

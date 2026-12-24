@@ -407,8 +407,8 @@ func TestReadPlanCacheInvalidation(t *testing.T) {
 	}
 
 	// 3. SSE EventDataChanged for f1 invalidates f1 without evicting f2.
-	f1ID, _ := rfs.NodeIDForIno(f1.Ino)
-	f2ID, _ := rfs.NodeIDForIno(f2.Ino)
+	f1ID, _ := rfs.ResolveNodeID(f1.Ino)
+	f2ID, _ := rfs.ResolveNodeID(f2.Ino)
 	overwriteNode := func(nodeID string, payload []byte) {
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
@@ -1422,7 +1422,7 @@ func TestRemoteCopyFileRangeServerZeroCopyAndFallback(t *testing.T) {
 	}
 
 	// 2. REVISION_CONFLICT triggers dst refresh + retry cleanly with 0 S3 ops.
-	dstID, _ := rfs.NodeIDForIno(dstAttr.Ino)
+	dstID, _ := rfs.ResolveNodeID(dstAttr.Ino)
 	srv.mu.Lock()
 	srv.nodes[dstID].revision += 5
 	srv.mu.Unlock()
@@ -2216,7 +2216,7 @@ func TestReadPlanCacheInFlightEpochFencing(t *testing.T) {
 			t.Fatalf("Create: %v", err)
 		}
 		_ = fh.Release(ctx)
-		nodeID, _ := rfs.NodeIDForIno(attr.Ino)
+		nodeID, _ := rfs.ResolveNodeID(attr.Ino)
 
 		oldData := []byte("OLD-BEFORE-TRUNCATE")
 		oldSz := int64(len(oldData))

@@ -494,6 +494,9 @@ func ForwardAccess(ctx context.Context, fs Filesystem, ino uint64, mask uint32) 
 // ForwardBatchCreate invokes BatchCreator on fs if available, otherwise falls
 // back to individual Create/Mkdir/Symlink/WriteAt operations.
 func ForwardBatchCreate(ctx context.Context, fs Filesystem, items []BatchCreateItem) ([]BatchCreateResult, error) {
+	if fs == nil {
+		return nil, ErrNoSys
+	}
 	if bc, ok := fs.(BatchCreator); ok {
 		return bc.BatchCreate(ctx, items)
 	}
@@ -549,6 +552,9 @@ func createSingleItem(ctx context.Context, fs Filesystem, item BatchCreateItem) 
 // ForwardWriteSegments invokes BatchWriter on fs if available, otherwise
 // applies segments and optional truncation via WriteAt and SetAttr.
 func ForwardWriteSegments(ctx context.Context, fs Filesystem, ino uint64, segments []WriteSegment, expectedSize *int64) (Attr, error) {
+	if fs == nil {
+		return Attr{}, ErrNoSys
+	}
 	if bw, ok := fs.(BatchWriter); ok {
 		return bw.WriteSegments(ctx, ino, segments, expectedSize)
 	}
@@ -569,6 +575,9 @@ func ForwardWriteSegments(ctx context.Context, fs Filesystem, ino uint64, segmen
 // ForwardFallocate invokes FallocateFS on fs if available, otherwise emulates
 // standard preallocation, hole punching, and zero-range via SetAttr and WriteAt.
 func ForwardFallocate(ctx context.Context, fs Filesystem, ino uint64, off, length int64, mode uint32) error {
+	if fs == nil {
+		return ErrNoSys
+	}
 	if fa, ok := fs.(FallocateFS); ok {
 		return fa.Fallocate(ctx, ino, off, length, mode)
 	}
@@ -635,8 +644,12 @@ func writeZeroRange(ctx context.Context, fs Filesystem, ino uint64, start, end i
 }
 
 // ForwardCopyFileRange delegates to CopyRangeFS when implemented by fs, or
-// performs a chunked ReadAt/WriteAt copy fallback.
+// performs a chunked ReadAt/WriteAt copy fallback (handling overlapping
+// same-inode ranges safely).
 func ForwardCopyFileRange(ctx context.Context, fs Filesystem, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+	if fs == nil {
+		return 0, ErrNoSys
+	}
 	if srcOff < 0 || dstOff < 0 || length < 0 {
 		return 0, ErrInvalid
 	}
@@ -646,18 +659,72 @@ func ForwardCopyFileRange(ctx context.Context, fs Filesystem, srcIno uint64, src
 	if cr, ok := fs.(CopyRangeFS); ok {
 		return cr.CopyFileRange(ctx, srcIno, srcOff, dstIno, dstOff, length)
 	}
-	const copyBufSize = 256 * 1024
-	bufSize := copyBufSize
-	if length < int64(bufSize) {
-		bufSize = int(length)
+	return CopyFileRangeFallback(ctx, fs, srcIno, srcOff, dstIno, dstOff, length)
+}
+
+// CopyFileRangeFallback copies length bytes from (srcIno, srcOff) to
+// (dstIno, dstOff) using fs.ReadAt and fs.WriteAt without re-entering
+// CopyRangeFS. When copying forward into an overlapping range on the same
+// inode (srcOff < dstOff && srcOff+length > dstOff), it copies chunks backward
+// so unread source bytes are never clobbered.
+func CopyFileRangeFallback(ctx context.Context, fs Filesystem, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+	if fs == nil {
+		return 0, ErrNoSys
 	}
-	buf := make([]byte, bufSize)
+	if srcOff < 0 || dstOff < 0 || length < 0 {
+		return 0, ErrInvalid
+	}
+	if length == 0 {
+		return 0, nil
+	}
+	const copyBufSize = 256 * 1024
+
+	// Same-inode forward overlap: copy backward from the end of the available
+	// source range so earlier chunks never overwrite unread bytes.
+	if srcIno == dstIno && srcOff < dstOff && srcOff+length > dstOff {
+		attr, err := fs.GetAttr(ctx, srcIno)
+		if err != nil {
+			return 0, err
+		}
+		if attr.Kind == KindDir {
+			return 0, ErrIsDir
+		}
+		if srcOff >= attr.Size {
+			return 0, nil
+		}
+		toCopy := min(length, attr.Size-srcOff)
+		if toCopy <= 0 {
+			return 0, nil
+		}
+		buf := make([]byte, min(toCopy, int64(copyBufSize)))
+		var copied int64
+		for rem := toCopy; rem > 0; {
+			step := min(rem, int64(len(buf)))
+			pos := rem - step
+			n, rerr := fs.ReadAt(ctx, srcIno, srcOff+pos, buf[:step])
+			if rerr != nil {
+				return copied, rerr
+			}
+			if n == 0 {
+				return copied, nil
+			}
+			wn, werr := fs.WriteAt(ctx, dstIno, dstOff+pos, buf[:n])
+			copied += int64(wn)
+			if werr != nil {
+				return copied, werr
+			}
+			if int64(wn) < int64(n) {
+				return copied, nil
+			}
+			rem = pos
+		}
+		return copied, nil
+	}
+
+	buf := make([]byte, min(length, int64(copyBufSize)))
 	var copied int64
 	for copied < length {
-		want := int64(len(buf))
-		if rem := length - copied; rem < want {
-			want = rem
-		}
+		want := min(length-copied, int64(len(buf)))
 		n, rerr := fs.ReadAt(ctx, srcIno, srcOff+copied, buf[:want])
 		if rerr != nil {
 			return copied, rerr
@@ -680,6 +747,9 @@ func ForwardCopyFileRange(ctx context.Context, fs Filesystem, srcIno uint64, src
 // ForwardLseek delegates to LseekFS when implemented by fs, or treats the file
 // as a single dense data extent [0, size) with a virtual hole at EOF.
 func ForwardLseek(ctx context.Context, fs Filesystem, ino uint64, offset int64, whence int) (int64, error) {
+	if fs == nil {
+		return 0, ErrNoSys
+	}
 	if offset < 0 {
 		return 0, ErrInvalid
 	}

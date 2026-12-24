@@ -86,7 +86,7 @@ func (s *specialRecordingFS) Mknod(_ context.Context, parent uint64, name string
 	}, nil
 }
 
-func mustNewLocalize(t *testing.T, inner inofs.Filesystem, cfg Config) *LocalizeFS {
+func mustNewLocalize(t *testing.T, inner inofs.Filesystem, cfg Config) *FS {
 	t.Helper()
 	if cfg.FreeRatio == 0 {
 		cfg.FreeRatio = -1
@@ -306,7 +306,7 @@ func TestCodingAgentDefaultsAndGitignoreGate(t *testing.T) {
 		t.Fatalf("Rmdir remote target: %v", err)
 	}
 
-	// Update .gitignore through LocalizeFS (testing live cache invalidation) to ignore target/.
+	// Update .gitignore through FS (testing live cache invalidation) to ignore target/.
 	igFile, err := l.Open(ctx, igAttr.Ino, uint32(os.O_RDWR|os.O_TRUNC))
 	if err != nil {
 		t.Fatalf("Open .gitignore: %v", err)
@@ -1167,9 +1167,9 @@ func TestViewSwitchAndReexecRefusal(t *testing.T) {
 	}
 }
 
-/* 11. Optional Interfaces: SpecialFS, FallocateFS, BatchCreator/Writer/Reader */
+/* 11. Optional Interfaces: SpecialFS, FallocateFS, XattrFS, LockFS */
 
-func TestOptionalInterfacesSpecialFallocateBatch(t *testing.T) {
+func TestOptionalInterfacesSpecialFallocate(t *testing.T) {
 	ctx := context.Background()
 	inner := &specialRecordingFS{MemFS: inofs.NewMemFS()}
 	l := mustNewLocalize(t, inner, Config{
@@ -1230,29 +1230,6 @@ func TestOptionalInterfacesSpecialFallocateBatch(t *testing.T) {
 	}
 	if st, err := l.GetAttr(ctx, remFile.Ino); err != nil || st.Size != 16 {
 		t.Fatalf("remote Fallocate size = %d err=%v", st.Size, err)
-	}
-
-	// BatchCreate (mixed remote + local), BatchWriter (WriteSegments), BatchReader.
-	results, err := l.BatchCreate(ctx, []inofs.BatchCreateItem{
-		{ParentIno: inofs.RootIno, Name: "batch-remote.txt", Kind: inofs.KindRegular, Mode: 0o644, Data: []byte("R1")},
-		{ParentIno: nmDir.Ino, Name: "batch-local.txt", Kind: inofs.KindRegular, Mode: 0o644, Data: []byte("L1")},
-	})
-	if err != nil || len(results) != 2 || results[0].Err != nil || results[1].Err != nil {
-		t.Fatalf("BatchCreate: results=%+v err=%v", results, err)
-	}
-	if IsLocalIno(results[0].Attr.Ino) || !IsLocalIno(results[1].Attr.Ino) {
-		t.Fatalf("BatchCreate inode partition mismatch: %+v", results)
-	}
-
-	if _, err := l.WriteSegments(ctx, results[1].Attr.Ino, []inofs.WriteSegment{{Offset: 2, Data: []byte("23")}}, nil); err != nil {
-		t.Fatalf("WriteSegments local: %v", err)
-	}
-	batchData, err := l.BatchRead(ctx, []uint64{results[0].Attr.Ino, results[1].Attr.Ino})
-	if err != nil {
-		t.Fatalf("BatchRead: %v", err)
-	}
-	if string(batchData[results[0].Attr.Ino]) != "R1" || string(batchData[results[1].Attr.Ino]) != "L123" {
-		t.Fatalf("BatchRead mismatch: %q / %q", batchData[results[0].Attr.Ino], batchData[results[1].Attr.Ino])
 	}
 }
 
@@ -1488,7 +1465,7 @@ func TestLocalTableRecycledHostInodeDoesNotAliasDyingPath(t *testing.T) {
 		t.Skip("platform does not expose host file identity")
 	}
 
-	tbl := newLocalTable()
+	tbl := newLocalTable(nil)
 	oldIno := tbl.resolve(planeOverlay, "/node_modules/a.js", info)
 	// Simulate Linux reusing the same host (dev, ino) with Nlink == 1 for a
 	// newly created file before the concurrent Unlink calls unlinkPath.
@@ -1505,5 +1482,253 @@ func TestLocalTableRecycledHostInodeDoesNotAliasDyingPath(t *testing.T) {
 	snap, ok = tbl.snapshot(newIno)
 	if !ok || snap.path != "/node_modules/b.js" {
 		t.Fatalf("delayed unlinkPath corrupted recycled inode: ok=%v snap=%+v", ok, snap)
+	}
+}
+
+type mockXattrLockFS struct {
+	*inofs.MemFS
+	mu     sync.Mutex
+	xattrs map[uint64]map[string][]byte
+	locks  map[uint64]map[uint64]inofs.FileLock // ino -> owner -> lock
+}
+
+func newMockXattrLockFS() *mockXattrLockFS {
+	return &mockXattrLockFS{
+		MemFS:  inofs.NewMemFS(),
+		xattrs: make(map[uint64]map[string][]byte),
+		locks:  make(map[uint64]map[uint64]inofs.FileLock),
+	}
+}
+
+func (m *mockXattrLockFS) GetXattr(_ context.Context, ino uint64, name string) ([]byte, error) {
+	if IsLocalIno(ino) {
+		return nil, inofs.ErrStale
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if attrs := m.xattrs[ino]; attrs != nil {
+		if v, ok := attrs[name]; ok {
+			return append([]byte(nil), v...), nil
+		}
+	}
+	return nil, inofs.ErrNoAttr
+}
+
+func (m *mockXattrLockFS) SetXattr(_ context.Context, ino uint64, name string, value []byte, _ uint32) error {
+	if IsLocalIno(ino) {
+		return inofs.ErrStale
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.xattrs[ino] == nil {
+		m.xattrs[ino] = make(map[string][]byte)
+	}
+	m.xattrs[ino][name] = append([]byte(nil), value...)
+	return nil
+}
+
+func (m *mockXattrLockFS) ListXattr(_ context.Context, ino uint64) ([]string, error) {
+	if IsLocalIno(ino) {
+		return nil, inofs.ErrStale
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	attrs := m.xattrs[ino]
+	if len(attrs) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, len(attrs))
+	for k := range attrs {
+		names = append(names, k)
+	}
+	return names, nil
+}
+
+func (m *mockXattrLockFS) RemoveXattr(_ context.Context, ino uint64, name string) error {
+	if IsLocalIno(ino) {
+		return inofs.ErrStale
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	attrs := m.xattrs[ino]
+	if attrs == nil {
+		return inofs.ErrNoAttr
+	}
+	if _, ok := attrs[name]; !ok {
+		return inofs.ErrNoAttr
+	}
+	delete(attrs, name)
+	return nil
+}
+
+func (m *mockXattrLockFS) GetLk(_ context.Context, ino uint64, lk inofs.FileLock) (inofs.FileLock, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	owner := lk.EffectiveOwner()
+	for o, held := range m.locks[ino] {
+		if o != owner && held.Start <= lk.End && lk.Start <= held.End && (held.Type == inofs.LockWrite || lk.Type == inofs.LockWrite) {
+			return held, true, nil
+		}
+	}
+	return inofs.FileLock{}, false, nil
+}
+
+func (m *mockXattrLockFS) SetLk(_ context.Context, ino uint64, lk inofs.FileLock, _ bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	owner := lk.EffectiveOwner()
+	if lk.Type == inofs.LockUnlock {
+		if owners := m.locks[ino]; owners != nil {
+			delete(owners, owner)
+			if len(owners) == 0 {
+				delete(m.locks, ino)
+			}
+		}
+		return nil
+	}
+	for o, held := range m.locks[ino] {
+		if o != owner && held.Start <= lk.End && lk.Start <= held.End && (held.Type == inofs.LockWrite || lk.Type == inofs.LockWrite) {
+			return inofs.ErrAgain
+		}
+	}
+	if m.locks[ino] == nil {
+		m.locks[ino] = make(map[uint64]inofs.FileLock)
+	}
+	m.locks[ino][owner] = lk
+	return nil
+}
+
+func (m *mockXattrLockFS) lockCount(ino uint64) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.locks[ino])
+}
+
+func TestLocalizeXattrNoStaleAndRemoteDelegation(t *testing.T) {
+	ctx := context.Background()
+	inner := newMockXattrLockFS()
+	l := mustNewLocalize(t, inner, Config{
+		LocalRoot:         t.TempDir(),
+		LocalOnlyPatterns: []string{"node_modules"},
+	})
+
+	nmDir, err := l.Mkdir(ctx, inofs.RootIno, "node_modules", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	locFile := mustWriteFile(t, l, nmDir.Ino, "local.js", []byte("hi"))
+
+	// Local inodes must be intercepted by localize.FS and never reach Inner to return ErrStale.
+	if _, err := l.GetXattr(ctx, locFile.Ino, "user.foo"); !errors.Is(err, inofs.ErrNoAttr) {
+		t.Fatalf("GetXattr(local) = %v, want ErrNoAttr", err)
+	}
+	if names, err := l.ListXattr(ctx, locFile.Ino); err != nil || names != nil {
+		t.Fatalf("ListXattr(local) = (%v, %v), want (nil, nil)", names, err)
+	}
+	if err := l.SetXattr(ctx, locFile.Ino, "user.foo", []byte("bar"), 0); !errors.Is(err, inofs.ErrNotSup) {
+		t.Fatalf("SetXattr(local) = %v, want ErrNotSup", err)
+	}
+	if err := l.RemoveXattr(ctx, locFile.Ino, "user.foo"); !errors.Is(err, inofs.ErrNoAttr) {
+		t.Fatalf("RemoveXattr(local) = %v, want ErrNoAttr", err)
+	}
+
+	// Deleted local inode must return ErrNotFound.
+	if err := l.Unlink(ctx, nmDir.Ino, "local.js"); err != nil {
+		t.Fatalf("Unlink: %v", err)
+	}
+	if _, err := l.GetXattr(ctx, locFile.Ino, "user.foo"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("GetXattr(deleted local) = %v, want ErrNotFound", err)
+	}
+
+	// Remote inodes delegate to inner XattrFS.
+	remFile := mustWriteFile(t, l, inofs.RootIno, "remote.txt", []byte("rem"))
+	if err := l.SetXattr(ctx, remFile.Ino, "user.tag", []byte("v1"), 0); err != nil {
+		t.Fatalf("SetXattr(remote): %v", err)
+	}
+	val, err := l.GetXattr(ctx, remFile.Ino, "user.tag")
+	if err != nil || string(val) != "v1" {
+		t.Fatalf("GetXattr(remote) = (%q, %v), want (\"v1\", nil)", val, err)
+	}
+	names, err := l.ListXattr(ctx, remFile.Ino)
+	if err != nil || len(names) != 1 || names[0] != "user.tag" {
+		t.Fatalf("ListXattr(remote) = (%v, %v), want [user.tag]", names, err)
+	}
+	if err := l.RemoveXattr(ctx, remFile.Ino, "user.tag"); err != nil {
+		t.Fatalf("RemoveXattr(remote): %v", err)
+	}
+	if _, err := l.GetXattr(ctx, remFile.Ino, "user.tag"); !errors.Is(err, inofs.ErrNoAttr) {
+		t.Fatalf("GetXattr(remote after remove) = %v, want ErrNoAttr", err)
+	}
+}
+
+func TestLocalizeLockFSUnlinkCleanup(t *testing.T) {
+	ctx := context.Background()
+	inner := newMockXattrLockFS()
+	l := mustNewLocalize(t, inner, Config{
+		LocalRoot:         t.TempDir(),
+		LocalOnlyPatterns: []string{"node_modules"},
+	})
+
+	nmDir, err := l.Mkdir(ctx, inofs.RootIno, "node_modules", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+
+	// 1. Unlink with no open handles immediately cleans up local locks.
+	locFile := mustWriteFile(t, l, nmDir.Ino, "locked.db", []byte("data"))
+	if err := l.SetLk(ctx, locFile.Ino, inofs.FileLock{Start: 0, End: 10, Type: inofs.LockWrite, Owner: 1}, false); err != nil {
+		t.Fatalf("SetLk local: %v", err)
+	}
+	if _, conflict, err := l.GetLk(ctx, locFile.Ino, inofs.FileLock{Start: 5, End: 8, Type: inofs.LockRead, Owner: 2}); err != nil || !conflict {
+		t.Fatalf("GetLk conflict = (%v, %v), want (true, nil)", conflict, err)
+	}
+	if err := l.Unlink(ctx, nmDir.Ino, "locked.db"); err != nil {
+		t.Fatalf("Unlink: %v", err)
+	}
+	if n := inner.lockCount(locFile.Ino); n != 0 {
+		t.Fatalf("stale locks left after local Unlink: %d", n)
+	}
+
+	// 2. Unlinked-while-open retains lock until final Release, then cleans it up.
+	openAttr, f, err := l.Create(ctx, nmDir.Ino, "open-locked.db", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := l.SetLk(ctx, openAttr.Ino, inofs.FileLock{Start: 0, End: 10, Type: inofs.LockWrite, Owner: 7}, false); err != nil {
+		t.Fatalf("SetLk open local: %v", err)
+	}
+	if err := l.Unlink(ctx, nmDir.Ino, "open-locked.db"); err != nil {
+		t.Fatalf("Unlink open local: %v", err)
+	}
+	if n := inner.lockCount(openAttr.Ino); n != 1 {
+		t.Fatalf("lock dropped prematurely while handle still open: count=%d", n)
+	}
+	if err := f.Release(ctx); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if n := inner.lockCount(openAttr.Ino); n != 0 {
+		t.Fatalf("stale lock left after final Release of unlinked local file: %d", n)
+	}
+}
+
+type nonSpecialPassthroughFS struct {
+	inofs.BaseFS
+}
+
+func TestLocalizeForwardMknodDoesNotBypassIntermediateLayer(t *testing.T) {
+	ctx := context.Background()
+	specialInner := &specialRecordingFS{MemFS: inofs.NewMemFS()}
+	middle := &nonSpecialPassthroughFS{BaseFS: inofs.BaseFS{Inner: specialInner}}
+	l := mustNewLocalize(t, middle, Config{
+		LocalRoot:         t.TempDir(),
+		LocalOnlyPatterns: []string{"node_modules"},
+	})
+
+	// Special FIFO on remote dir must NOT jump past `middle` into `specialInner`.
+	if _, err := l.Mknod(ctx, inofs.RootIno, "pipe", syscall.S_IFIFO|0o644, 0); !errors.Is(err, inofs.ErrNoSys) {
+		t.Fatalf("Mknod FIFO past non-SpecialFS middle = %v, want ErrNoSys", err)
+	}
+	if specialInner.mknodCalls != 0 {
+		t.Fatalf("forwardMknod bypassed intermediate layer: specialInner.mknodCalls = %d", specialInner.mknodCalls)
 	}
 }

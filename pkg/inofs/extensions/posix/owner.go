@@ -284,7 +284,7 @@ func applyEntryToAttr(attr *inofs.Attr, e posixMetaEntry) {
 	}
 }
 
-/* PosixFS Owner and Permission Helpers */
+/* FS Owner and Permission Helpers */
 
 func hasPOSIXAccess(caller inofs.Caller, isDir bool, ownerUID, ownerGID, mode, mask uint32) bool {
 	mask &= inofs.AccessR | inofs.AccessW | inofs.AccessX
@@ -323,7 +323,7 @@ func openAccessMask(flags uint32) uint32 {
 	return mask
 }
 
-func (p *PosixFS) effectiveOwner(attr inofs.Attr) (uint32, uint32) {
+func (p *FS) effectiveOwner(attr inofs.Attr) (uint32, uint32) {
 	uid, gid := attr.UID, attr.GID
 	if !attr.HasOwner && uid == 0 && gid == 0 {
 		uid, gid = *p.cfg.DefaultUID, *p.cfg.DefaultGID
@@ -331,14 +331,14 @@ func (p *PosixFS) effectiveOwner(attr inofs.Attr) (uint32, uint32) {
 	return uid, gid
 }
 
-func (p *PosixFS) permCaller(ctx context.Context) (inofs.Caller, bool) {
+func (p *FS) permCaller(ctx context.Context) (inofs.Caller, bool) {
 	if p.cfg.DefaultPermissions {
 		return inofs.Caller{}, false
 	}
 	return inofs.CallerFrom(ctx)
 }
 
-func (p *PosixFS) checkDirAccess(ctx context.Context, dirIno uint64, mask uint32) (inofs.Attr, error) {
+func (p *FS) checkDirAccess(ctx context.Context, dirIno uint64, mask uint32) (inofs.Attr, error) {
 	caller, ok := p.permCaller(ctx)
 	if !ok {
 		return inofs.Attr{}, nil
@@ -357,7 +357,7 @@ func (p *PosixFS) checkDirAccess(ctx context.Context, dirIno uint64, mask uint32
 	return attr, nil
 }
 
-func (p *PosixFS) checkSticky(ctx context.Context, parentAttr, childAttr inofs.Attr) error {
+func (p *FS) checkSticky(ctx context.Context, parentAttr, childAttr inofs.Attr) error {
 	caller, ok := p.permCaller(ctx)
 	if !ok || caller.UID == 0 || parentAttr.Mode&0o1000 == 0 {
 		return nil
@@ -373,7 +373,7 @@ func (p *PosixFS) checkSticky(ctx context.Context, parentAttr, childAttr inofs.A
 	return inofs.ErrPermission
 }
 
-func (p *PosixFS) callerIdentity(ctx context.Context) (uid, gid uint32, caller inofs.Caller, hasCaller bool) {
+func (p *FS) callerIdentity(ctx context.Context) (uid, gid uint32, caller inofs.Caller, hasCaller bool) {
 	if c, ok := inofs.CallerFrom(ctx); ok {
 		return c.UID, c.GID, c, true
 	}
@@ -383,7 +383,7 @@ func (p *PosixFS) callerIdentity(ctx context.Context) (uid, gid uint32, caller i
 // childInitOwnerAndMode resolves the initial (uid, gid, mode) for a newly
 // created node under parent following POSIX / Linux inode_init_owner rules,
 // including S_ISGID group/mode inheritance from parent.
-func (p *PosixFS) childInitOwnerAndMode(ctx context.Context, parent uint64, mode uint32, isDir bool) (uid, gid, effectiveMode uint32) {
+func (p *FS) childInitOwnerAndMode(ctx context.Context, parent uint64, mode uint32, isDir bool) (uid, gid, effectiveMode uint32) {
 	callerUID, callerGID, caller, hasCaller := p.callerIdentity(ctx)
 	uid = callerUID
 	gid = callerGID
@@ -406,7 +406,7 @@ func (p *PosixFS) childInitOwnerAndMode(ctx context.Context, parent uint64, mode
 	return uid, gid, effectiveMode
 }
 
-func (p *PosixFS) clearSetIDOnWriteLocked(ctx context.Context, ino uint64) {
+func (p *FS) clearSetIDOnWriteLocked(ctx context.Context, ino uint64) {
 	attr, err := p.getAttrLocked(ctx, ino)
 	if err != nil {
 		return
@@ -424,13 +424,19 @@ func (p *PosixFS) clearSetIDOnWriteLocked(ctx context.Context, ino uint64) {
 		p.meta.noteSetID(ino, false)
 		return
 	}
-	if p.orphans.Contains(ino) {
-		_, _, _ = p.orphans.SetAttr(ino, inofs.SetAttrRequest{Mode: &cleared})
+	if p.orphans.contains(ino) {
+		_, _, _ = p.orphans.setAttr(ino, inofs.SetAttrRequest{Mode: &cleared})
 		p.meta.noteSetID(ino, cleared&0o6000 != 0)
 		return
 	}
 	if _, err := p.Inner.SetAttr(ctx, ino, inofs.SetAttrRequest{Mode: &cleared}); err == nil {
 		p.meta.noteSetID(ino, cleared&0o6000 != 0)
 		p.meta.bumpCtime(ino, time.Now())
+	}
+}
+
+func (p *FS) clearSetIDIfNeededLocked(ctx context.Context, ino uint64) {
+	if caller, has := inofs.CallerFrom(ctx); has && caller.UID != 0 && p.meta.hasSetID(ino) {
+		p.clearSetIDOnWriteLocked(ctx, ino)
 	}
 }

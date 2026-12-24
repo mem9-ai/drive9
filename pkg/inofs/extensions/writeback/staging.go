@@ -30,7 +30,7 @@ var (
 	// record collides with an existing entry at the same parent/name or when a
 	// node WAL's BaseRevision no longer matches the remote revision, refusing
 	// to overwrite another writer's file.
-	ErrRecoveryConflict = errors.New("writeback: recovery create conflict")
+	ErrRecoveryConflict = errors.New("writeback: recovery conflict")
 
 	walMagic             = [8]byte{'D', '9', 'W', 'B', 'W', 'A', 'L', 0}
 	errCorruptWAL        = errors.New("writeback: corrupt staging WAL")
@@ -1067,7 +1067,7 @@ func readStageMeta(r io.Reader, kind uint8, version uint16) (stageRecordMeta, er
 	return m, nil
 }
 
-/* WritebackFS WAL Crash Recovery */
+/* FS WAL Crash Recovery */
 
 // Recover replays any pending crash-recovery WAL files from <CacheDir>/staging/
 // onto Inner. Stale .tmp files are deleted, corrupted/truncated WAL files are
@@ -1075,7 +1075,7 @@ func readStageMeta(r io.Reader, kind uint8, version uint16) (stageRecordMeta, er
 // pruned, and conflict or transient backend errors leave the corresponding
 // (possibly checkpointed) .wal intact on disk so no committed user data is ever
 // silently dropped or overwritten.
-func (w *WritebackFS) Recover(ctx context.Context) error {
+func (w *FS) Recover(ctx context.Context) error {
 	if w.stage == nil {
 		return nil
 	}
@@ -1187,7 +1187,7 @@ func wrapRecoveryErr(err error) error {
 	return err
 }
 
-func (w *WritebackFS) checkpointWAL(
+func (w *FS) checkpointWAL(
 	currentName string,
 	rd *walReader,
 	nextMeta stageRecordMeta,
@@ -1207,7 +1207,7 @@ func (w *WritebackFS) checkpointWAL(
 	return cpName, reopened, nil
 }
 
-func (w *WritebackFS) replayWALRecord(
+func (w *FS) replayWALRecord(
 	ctx context.Context,
 	resolver inofs.NodeIDResolver,
 	name string,
@@ -1296,7 +1296,7 @@ func (w *WritebackFS) replayWALRecord(
 	}
 }
 
-func (w *WritebackFS) replayNodeWAL(
+func (w *FS) replayNodeWAL(
 	ctx context.Context,
 	targetIno uint64,
 	currentName string,

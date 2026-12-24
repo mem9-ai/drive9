@@ -137,7 +137,7 @@ func assertNoRenameTempFiles(t *testing.T, fs inofs.Filesystem, dirIno uint64) {
 	}
 }
 
-func setupAtomicRenameFixture(t *testing.T) (context.Context, *faultyRemoteFS, *LocalizeFS, inofs.Attr, inofs.Attr, string) {
+func setupAtomicRenameFixture(t *testing.T) (context.Context, *faultyRemoteFS, *FS, inofs.Attr, inofs.Attr, string) {
 	t.Helper()
 	ctx := context.Background()
 	remote := newFaultyRemoteFS()

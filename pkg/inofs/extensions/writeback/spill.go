@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mem9-ai/drive9/pkg/inofs"
+	"github.com/mem9-ai/drive9/pkg/inofs/internal/diskutil"
 )
 
 /* Spill-to-Disk Store and Refcounted Spill Files */
@@ -58,7 +59,7 @@ func openSpillStore(dir string, maxBytes int64, freeRatio float64, log *zap.Logg
 		maxBytes:    maxBytes,
 		freeRatio:   freeRatio,
 		logger:      log,
-		diskSpaceFn: diskSpaceStats,
+		diskSpaceFn: diskutil.SpaceStats,
 		active:      make(map[string]*spillFile),
 	}, nil
 }

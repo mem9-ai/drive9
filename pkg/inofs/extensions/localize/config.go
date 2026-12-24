@@ -4,21 +4,20 @@ import (
 	"context"
 
 	"go.uber.org/zap"
+
+	"github.com/mem9-ai/drive9/pkg/inofs"
 )
 
 /* Local Inode Bit Partition */
 
 const (
-	// LocalInoBit reserves the [1<<59, 1<<60) inode space for local overlay
-	// and transient sidecar nodes, strictly disjoint from remote (< 1<<58),
-	// git (1<<58), posix.SpecialInoBase (1<<60), and writeback.TempInoBit (1<<62).
-	LocalInoBit uint64 = 1 << 59
-
-	// localInoEnd is the exclusive upper bound of the localize inode partition.
-	localInoEnd uint64 = 1 << 60
+	// LocalInoBit reserves the [inofs.LocalInoBase, inofs.LocalInoEnd) inode
+	// space for local overlay and transient sidecar nodes, strictly disjoint
+	// from remote, git, posix special, and writeback temp partitions.
+	LocalInoBit uint64 = inofs.LocalInoBase
 
 	// transientInoSubBit distinguishes transient SQLite -shm sidecar inodes
-	// inside the [LocalInoBit, localInoEnd) partition.
+	// inside the [inofs.LocalInoBase, inofs.LocalInoEnd) partition.
 	transientInoSubBit uint64 = 1 << 57
 
 	// DefaultFreeRatio is the default minimum host filesystem free-space ratio
@@ -28,7 +27,7 @@ const (
 
 // IsLocalIno reports whether ino belongs to the localize inode partition.
 func IsLocalIno(ino uint64) bool {
-	return ino >= LocalInoBit && ino < localInoEnd
+	return inofs.IsLocalIno(ino)
 }
 
 // IsTransientIno reports whether ino belongs to the transient sidecar plane.
@@ -38,7 +37,7 @@ func IsTransientIno(ino uint64) bool {
 
 /* Configuration */
 
-// Config configures LocalizeFS.
+// Config configures FS.
 type Config struct {
 	// LocalRoot anchors the persistent host-disk overlay (<LocalRoot>/overlay).
 	// Blank disables the persistent local overlay.

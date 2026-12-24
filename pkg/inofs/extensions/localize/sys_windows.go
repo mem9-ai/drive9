@@ -36,18 +36,6 @@ func backingLinkCount(iofs.FileInfo) uint64 {
 	return 1
 }
 
-func statfsCapacity(root string) (int64, int64, error) {
-	ptr, err := windows.UTF16PtrFromString(root)
-	if err != nil {
-		return 0, 0, err
-	}
-	var freeAvail, totalBytes, totalFree uint64
-	if err := windows.GetDiskFreeSpaceEx(ptr, &freeAvail, &totalBytes, &totalFree); err != nil {
-		return 0, 0, err
-	}
-	return int64(totalBytes), int64(freeAvail), nil
-}
-
 func fillLocalAttr(attr *inofs.Attr, info iofs.FileInfo, defaultUID, defaultGID *uint32) {
 	attr.Blocks = inofs.CalcBlocks(info.Size())
 	attr.Nlink = 1
@@ -152,7 +140,7 @@ func fallocateLocal(f *os.File, off, length int64, mode uint32) error {
 	return nil
 }
 
-func (l *LocalizeFS) pruneBackingDirs(ctx context.Context, viewPath string) error {
+func (l *FS) pruneBackingDirs(ctx context.Context, viewPath string) error {
 	if l.overlay == nil {
 		return nil
 	}

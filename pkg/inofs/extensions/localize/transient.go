@@ -12,7 +12,7 @@ import (
 
 const maxSQLiteCandidateInos = 4096
 
-func (l *LocalizeFS) noteDBOpen(viewPath string) {
+func (l *FS) noteDBOpen(viewPath string) {
 	if viewPath == "" || pathutil.BaseName(viewPath) == "-shm" {
 		return
 	}
@@ -24,7 +24,7 @@ func (l *LocalizeFS) noteDBOpen(viewPath string) {
 	}
 }
 
-func (l *LocalizeFS) noteDBClose(viewPath string) {
+func (l *FS) noteDBClose(viewPath string) {
 	if viewPath == "" || pathutil.BaseName(viewPath) == "-shm" {
 		return
 	}
@@ -46,7 +46,7 @@ func (l *LocalizeFS) noteDBClose(viewPath string) {
 	}
 }
 
-func (l *LocalizeFS) noteUnlinked(viewPath string) {
+func (l *FS) noteUnlinked(viewPath string) {
 	if viewPath == "" {
 		return
 	}
@@ -57,7 +57,7 @@ func (l *LocalizeFS) noteUnlinked(viewPath string) {
 	}
 }
 
-func (l *LocalizeFS) wasUnlinked(viewPath string) bool {
+func (l *FS) wasUnlinked(viewPath string) bool {
 	l.openDBMu.Lock()
 	defer l.openDBMu.Unlock()
 	return l.unlinked[viewPath]
@@ -66,7 +66,7 @@ func (l *LocalizeFS) wasUnlinked(viewPath string) bool {
 // transientFor routes SQLite WAL-index scratch files (*-shm) to the transient
 // plane while the database (or one of its -wal/-journal sidecars) has an open
 // handle. Matches pkg/extensions/localize/transient.go verbatim.
-func (l *LocalizeFS) transientFor(viewPath string, dirHint bool) *overlay {
+func (l *FS) transientFor(viewPath string, dirHint bool) *overlay {
 	if l.transient == nil || dirHint || reservedViewPath(viewPath) {
 		return nil
 	}
@@ -85,7 +85,7 @@ func (l *LocalizeFS) transientFor(viewPath string, dirHint bool) *overlay {
 
 // transientEntryCount counts entries in the transient backing root; returns -1
 // when the root cannot be read.
-func (l *LocalizeFS) transientEntryCount() int {
+func (l *FS) transientEntryCount() int {
 	if l.transient == nil {
 		return 0
 	}
@@ -99,7 +99,7 @@ func (l *LocalizeFS) transientEntryCount() int {
 	return len(entries)
 }
 
-func (l *LocalizeFS) pruneTransientParents(viewPath string) {
+func (l *FS) pruneTransientParents(viewPath string) {
 	if l.transient == nil {
 		return
 	}
@@ -115,7 +115,7 @@ func (l *LocalizeFS) pruneTransientParents(viewPath string) {
 	}
 }
 
-func (l *LocalizeFS) clearTransientRoot() {
+func (l *FS) clearTransientRoot() {
 	if l.transient == nil {
 		return
 	}
@@ -160,7 +160,7 @@ func isSQLiteDBOrSidecarName(name string) bool {
 	return false
 }
 
-func (l *LocalizeFS) trackSQLiteCandidate(ino uint64, viewPath string) {
+func (l *FS) trackSQLiteCandidate(ino uint64, viewPath string) {
 	if l.transient == nil || IsLocalIno(ino) || viewPath == "" {
 		return
 	}
@@ -172,7 +172,7 @@ func (l *LocalizeFS) trackSQLiteCandidate(ino uint64, viewPath string) {
 	l.sqliteMu.Unlock()
 }
 
-func (l *LocalizeFS) lookupSQLiteCandidate(ino uint64) (string, bool) {
+func (l *FS) lookupSQLiteCandidate(ino uint64) (string, bool) {
 	if l.transient == nil || IsLocalIno(ino) {
 		return "", false
 	}
@@ -182,7 +182,7 @@ func (l *LocalizeFS) lookupSQLiteCandidate(ino uint64) (string, bool) {
 	return p, ok
 }
 
-func (l *LocalizeFS) forgetSQLiteCandidatePath(viewPath string) {
+func (l *FS) forgetSQLiteCandidatePath(viewPath string) {
 	if l.transient == nil || viewPath == "" {
 		return
 	}
@@ -196,7 +196,7 @@ func (l *LocalizeFS) forgetSQLiteCandidatePath(viewPath string) {
 	l.sqliteMu.Unlock()
 }
 
-func (l *LocalizeFS) renameSQLiteCandidatePrefix(oldPath, newPath string) {
+func (l *FS) renameSQLiteCandidatePrefix(oldPath, newPath string) {
 	if l.transient == nil || oldPath == "" || newPath == "" || oldPath == newPath {
 		return
 	}

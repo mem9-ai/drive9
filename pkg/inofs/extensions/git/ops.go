@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"sort"
@@ -17,7 +18,7 @@ import (
 
 /* Core inofs.Filesystem Operations */
 
-func (g *GitFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+func (g *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
 		return g.BaseFS.Lookup(ctx, parent, name)
 	}
@@ -132,7 +133,7 @@ func (g *GitFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.A
 	return attr, nil
 }
 
-func (g *GitFS) lookupDotDot(ctx context.Context, dirIno uint64) (inofs.Attr, error) {
+func (g *FS) lookupDotDot(ctx context.Context, dirIno uint64) (inofs.Attr, error) {
 	if dirIno == inofs.RootIno {
 		return g.BaseFS.GetAttr(ctx, inofs.RootIno)
 	}
@@ -156,7 +157,7 @@ func (g *GitFS) lookupDotDot(ctx context.Context, dirIno uint64) (inofs.Attr, er
 	return g.BaseFS.GetAttr(ctx, inofs.RootIno)
 }
 
-func (g *GitFS) lookupWorkspaceRootOrAncestor(ctx context.Context, parent uint64, name, childPath string, w *workspace) (inofs.Attr, error) {
+func (g *FS) lookupWorkspaceRootOrAncestor(ctx context.Context, parent uint64, name, childPath string, w *workspace) (inofs.Attr, error) {
 	wsID := ""
 	virtualAncestor := true
 	mtime := gitCleanTreeDefaultMtime
@@ -178,7 +179,7 @@ func (g *GitFS) lookupWorkspaceRootOrAncestor(ctx context.Context, parent uint64
 	return g.syntheticDirAttr(ino, mtime), nil
 }
 
-func (g *GitFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+func (g *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.GetAttr(ctx, ino)
 	}
@@ -242,7 +243,7 @@ func (g *GitFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	return inofs.Attr{}, inofs.ErrNotFound
 }
 
-func (g *GitFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
+func (g *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.SetAttr(ctx, ino, req)
 	}
@@ -343,7 +344,7 @@ func (g *GitFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrReques
 	return g.overlayAttr(ino, w, e), nil
 }
 
-func (g *GitFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+func (g *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.ReadDir(ctx, ino)
 	}
@@ -414,7 +415,7 @@ func (g *GitFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, erro
 	return out, nil
 }
 
-func (g *GitFS) readDirWorkspace(ctx context.Context, dirIno uint64, dirPath string, w *workspace, prefixRel string) ([]inofs.DirEntry, error) {
+func (g *FS) readDirWorkspace(ctx context.Context, dirIno uint64, dirPath string, w *workspace, prefixRel string) ([]inofs.DirEntry, error) {
 	if prefixRel == "" && g.localRoot != "" && !w.isRestoreLatched() {
 		_ = g.ensureWorkspaceState(ctx, w)
 		if err := ctx.Err(); err != nil {
@@ -561,7 +562,7 @@ func (g *GitFS) readDirWorkspace(ctx context.Context, dirIno uint64, dirPath str
 	return entries, nil
 }
 
-func (g *GitFS) ReadLink(ctx context.Context, ino uint64) (string, error) {
+func (g *FS) ReadLink(ctx context.Context, ino uint64) (string, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.ReadLink(ctx, ino)
 	}
@@ -614,7 +615,7 @@ func (g *GitFS) ReadLink(ctx context.Context, ino uint64) (string, error) {
 	return "", inofs.ErrNotFound
 }
 
-func (g *GitFS) Create(ctx context.Context, parent uint64, name string, mode, flags uint32) (inofs.Attr, inofs.File, error) {
+func (g *FS) Create(ctx context.Context, parent uint64, name string, mode, flags uint32) (inofs.Attr, inofs.File, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
 		return g.BaseFS.Create(ctx, parent, name, mode, flags)
 	}
@@ -664,7 +665,7 @@ func (g *GitFS) Create(ctx context.Context, parent uint64, name string, mode, fl
 	return h.attr(ctx), h, nil
 }
 
-func (g *GitFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
+func (g *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.Open(ctx, ino, flags)
 	}
@@ -704,7 +705,7 @@ func (g *GitFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File,
 	return g.openWorkspaceHandle(ctx, w, ino, node.innerIno, node.viewPath, node.rel, flags, 0, false)
 }
 
-func (g *GitFS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
+func (g *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
 		return g.BaseFS.Mkdir(ctx, parent, name, mode)
 	}
@@ -759,7 +760,7 @@ func (g *GitFS) Mkdir(ctx context.Context, parent uint64, name string, mode uint
 	return g.overlayAttr(ino, w, e), nil
 }
 
-func (g *GitFS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
+func (g *FS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
 		return g.BaseFS.Symlink(ctx, parent, name, target)
 	}
@@ -814,7 +815,7 @@ func (g *GitFS) Symlink(ctx context.Context, parent uint64, name, target string)
 	return g.overlayAttr(ino, w, e), nil
 }
 
-func (g *GitFS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
+func (g *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) && !IsGitIno(newParent) {
 		return g.BaseFS.Link(ctx, ino, newParent, newName)
 	}
@@ -836,7 +837,7 @@ func (g *GitFS) Link(ctx context.Context, ino, newParent uint64, newName string)
 	return g.BaseFS.Link(ctx, ino, newParent, newName)
 }
 
-func (g *GitFS) Unlink(ctx context.Context, parent uint64, name string) error {
+func (g *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
 		return g.BaseFS.Unlink(ctx, parent, name)
 	}
@@ -884,12 +885,15 @@ func (g *GitFS) Unlink(ctx context.Context, parent uint64, name string) error {
 	}
 	g.detachUnlinkedSharedBufs(marked)
 	oldIno := g.unlinkPathMapping(childPath)
+	if IsGitIno(oldIno) {
+		g.releaseGitLocksIfDead(oldIno)
+	}
 	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventInodeRemoved, ParentIno: parent, Name: name, Ino: oldIno})
 	g.scheduleGitStateCheckpoint(childPath)
 	return nil
 }
 
-func (g *GitFS) Rmdir(ctx context.Context, parent uint64, name string) error {
+func (g *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
 		return g.BaseFS.Rmdir(ctx, parent, name)
 	}
@@ -940,12 +944,15 @@ func (g *GitFS) Rmdir(ctx context.Context, parent uint64, name string) error {
 		return putErr
 	}
 	oldIno := g.unlinkPathMapping(childPath)
+	if IsGitIno(oldIno) {
+		g.releaseGitLocksIfDead(oldIno)
+	}
 	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventInodeRemoved, ParentIno: parent, Name: name, Ino: oldIno})
 	g.scheduleGitStateCheckpoint(childPath)
 	return nil
 }
 
-func (g *GitFS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+func (g *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
 	if !g.hasWorkspaces.Load() && !IsGitIno(oldParent) && !IsGitIno(newParent) {
 		return g.BaseFS.Rename(ctx, oldParent, oldName, newParent, newName, flags)
 	}
@@ -1066,6 +1073,9 @@ func (g *GitFS) Rename(ctx context.Context, oldParent uint64, oldName string, ne
 		g.maybeEvictSharedBuf(sb)
 	}
 	movedIno, replacedIno := g.renamePathMapping(oldPath, newPath, wNew.id, relNew, srcAttr.Kind == inofs.KindDir)
+	if IsGitIno(replacedIno) {
+		g.releaseGitLocksIfDead(replacedIno)
+	}
 	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: oldParent, Name: oldName, Ino: movedIno})
 	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: newParent, Name: newName, Ino: movedIno})
 	if replacedIno != 0 {
@@ -1076,7 +1086,7 @@ func (g *GitFS) Rename(ctx context.Context, oldParent uint64, oldName string, ne
 	return nil
 }
 
-func (g *GitFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+func (g *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.ReadAt(ctx, ino, off, dst)
 	}
@@ -1159,7 +1169,7 @@ func (g *GitFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (
 	return g.readRemoteStream(ctx, node.viewPath, off, dst)
 }
 
-func (g *GitFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
+func (g *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.WriteAt(ctx, ino, off, data)
 	}
@@ -1233,7 +1243,7 @@ func (g *GitFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte)
 	return len(data), nil
 }
 
-func (g *GitFS) Flush(ctx context.Context, ino uint64) error {
+func (g *FS) Flush(ctx context.Context, ino uint64) error {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.Flush(ctx, ino)
 	}
@@ -1255,7 +1265,7 @@ func (g *GitFS) Flush(ctx context.Context, ino uint64) error {
 	return g.BaseFS.Flush(ctx, ino)
 }
 
-func (g *GitFS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
+func (g *FS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.Fsync(ctx, ino, dataSync)
 	}
@@ -1274,7 +1284,7 @@ func (g *GitFS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
 	return g.BaseFS.Fsync(ctx, ino, dataSync)
 }
 
-func (g *GitFS) FsyncDir(ctx context.Context, ino uint64) error {
+func (g *FS) FsyncDir(ctx context.Context, ino uint64) error {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.FsyncDir(ctx, ino)
 	}
@@ -1284,19 +1294,19 @@ func (g *GitFS) FsyncDir(ctx context.Context, ino uint64) error {
 	return g.BaseFS.FsyncDir(ctx, ino)
 }
 
-func (g *GitFS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
+func (g *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return inofs.ForwardFallocate(ctx, g.Inner, ino, off, length, mode)
 	}
 	if _, ok := g.nodeForIno(ino); ok || IsGitIno(ino) {
-		return inofs.ForwardFallocate(ctx, g, ino, off, length, mode)
+		return inofs.ForwardFallocate(ctx, struct{ inofs.Filesystem }{g}, ino, off, length, mode)
 	}
 	return inofs.ForwardFallocate(ctx, g.Inner, ino, off, length, mode)
 }
 
 /* Overlay Persistence and Helpers */
 
-func (g *GitFS) putOverlay(ctx context.Context, w *workspace, rel string, e overlayEntry) error {
+func (g *FS) putOverlay(ctx context.Context, w *workspace, rel string, e overlayEntry) error {
 	if len(e.Content) > 0 {
 		e.Content = append([]byte(nil), e.Content...)
 	}
@@ -1315,7 +1325,7 @@ func (g *GitFS) putOverlay(ctx context.Context, w *workspace, rel string, e over
 	return nil
 }
 
-func (g *GitFS) renameOverlay(ctx context.Context, w *workspace, relOld, relNew string, srcAttr inofs.Attr) error {
+func (g *FS) renameOverlay(ctx context.Context, w *workspace, relOld, relNew string, srcAttr inofs.Attr) error {
 	if srcAttr.Kind == inofs.KindDir {
 		if w.hasEntriesUnder(relOld + "/") {
 			return inofs.ErrCrossDev
@@ -1403,7 +1413,7 @@ func (g *GitFS) renameOverlay(ctx context.Context, w *workspace, relOld, relNew 
 	return g.putOverlay(ctx, w, relOld, overlayEntry{Op: "whiteout", Kind: mat.Kind})
 }
 
-func (g *GitFS) materializeEntryForMutation(ctx context.Context, w *workspace, node *gitNode) (overlayEntry, error) {
+func (g *FS) materializeEntryForMutation(ctx context.Context, w *workspace, node *gitNode) (overlayEntry, error) {
 	if e, hit := w.lookup(node.rel); hit && e.Op == "upsert" && e.Materialized {
 		return e, nil
 	}
@@ -1486,7 +1496,7 @@ func (g *GitFS) materializeEntryForMutation(ctx context.Context, w *workspace, n
 	return overlayEntry{}, inofs.ErrNotFound
 }
 
-func (g *GitFS) readRemoteStream(ctx context.Context, viewPath string, off int64, dst []byte) (int, error) {
+func (g *FS) readRemoteStream(ctx context.Context, viewPath string, off int64, dst []byte) (int, error) {
 	rc, err := g.cl.ReadStreamRange(ctx, g.remotePathOf(viewPath), off, int64(len(dst)))
 	if err != nil {
 		return 0, mapClientError(err)
@@ -1499,7 +1509,7 @@ func (g *GitFS) readRemoteStream(ctx context.Context, viewPath string, off int64
 	return n, rerr
 }
 
-func (g *GitFS) overlayAttr(ino uint64, w *workspace, e overlayEntry) inofs.Attr {
+func (g *FS) overlayAttr(ino uint64, w *workspace, e overlayEntry) inofs.Attr {
 	kind := kindFromOverlay(e.Kind)
 	mode := parseMode(e.Mode)
 	if mode == 0 {
@@ -1533,7 +1543,7 @@ func (g *GitFS) overlayAttr(ino uint64, w *workspace, e overlayEntry) inofs.Attr
 	}
 }
 
-func (g *GitFS) syntheticDirAttr(ino uint64, mtime time.Time) inofs.Attr {
+func (g *FS) syntheticDirAttr(ino uint64, mtime time.Time) inofs.Attr {
 	if mtime.IsZero() {
 		mtime = gitCleanTreeDefaultMtime
 	}
@@ -1619,13 +1629,272 @@ func mapClientError(err error) error {
 	return err
 }
 
-type gitPlainFS struct {
-	inofs.Filesystem
+/* Optional Interface Implementations */
+
+func (g *FS) GetXattr(ctx context.Context, ino uint64, name string) ([]byte, error) {
+	if !IsGitIno(ino) {
+		if g.hasWorkspaces.Load() {
+			if node, ok := g.nodeForIno(ino); ok && node.unlinked {
+				return nil, inofs.ErrNotFound
+			}
+		}
+		if xfs, ok := inofs.As[inofs.XattrFS](g.Inner); ok {
+			return xfs.GetXattr(ctx, ino, name)
+		}
+	}
+	if _, err := g.GetAttr(ctx, ino); err != nil {
+		return nil, err
+	}
+	if name == "" {
+		return nil, inofs.ErrInvalid
+	}
+	return nil, inofs.ErrNoAttr
 }
 
-var _ inofs.AccessFS = (*GitFS)(nil)
+func (g *FS) SetXattr(ctx context.Context, ino uint64, name string, value []byte, flags uint32) error {
+	if !IsGitIno(ino) {
+		if g.hasWorkspaces.Load() {
+			if node, ok := g.nodeForIno(ino); ok && node.unlinked {
+				return inofs.ErrNotFound
+			}
+		}
+		if xfs, ok := inofs.As[inofs.XattrFS](g.Inner); ok {
+			return xfs.SetXattr(ctx, ino, name, value, flags)
+		}
+	}
+	if _, err := g.GetAttr(ctx, ino); err != nil {
+		return err
+	}
+	if name == "" {
+		return inofs.ErrInvalid
+	}
+	return inofs.ErrNotSup
+}
 
-func (g *GitFS) Access(ctx context.Context, ino uint64, mask uint32) error {
+func (g *FS) ListXattr(ctx context.Context, ino uint64) ([]string, error) {
+	if !IsGitIno(ino) {
+		if g.hasWorkspaces.Load() {
+			if node, ok := g.nodeForIno(ino); ok && node.unlinked {
+				return nil, inofs.ErrNotFound
+			}
+		}
+		if xfs, ok := inofs.As[inofs.XattrFS](g.Inner); ok {
+			return xfs.ListXattr(ctx, ino)
+		}
+	}
+	if _, err := g.GetAttr(ctx, ino); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+func (g *FS) RemoveXattr(ctx context.Context, ino uint64, name string) error {
+	if !IsGitIno(ino) {
+		if g.hasWorkspaces.Load() {
+			if node, ok := g.nodeForIno(ino); ok && node.unlinked {
+				return inofs.ErrNotFound
+			}
+		}
+		if xfs, ok := inofs.As[inofs.XattrFS](g.Inner); ok {
+			return xfs.RemoveXattr(ctx, ino, name)
+		}
+	}
+	if _, err := g.GetAttr(ctx, ino); err != nil {
+		return err
+	}
+	if name == "" {
+		return inofs.ErrInvalid
+	}
+	return inofs.ErrNoAttr
+}
+
+func (g *FS) Mknod(ctx context.Context, parent uint64, name string, mode uint32, rdev uint32) (inofs.Attr, error) {
+	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
+		return g.forwardMknod(ctx, parent, name, mode, rdev)
+	}
+	if err := inofs.ValidateName(name); err != nil {
+		return inofs.Attr{}, err
+	}
+	parentPath, hasParentPath := g.dirPathOf(parent)
+	inWS := false
+	if hasParentPath {
+		_, _, inWS = g.workspaceFor(joinViewPath(parentPath, name))
+	}
+	if IsGitIno(parent) || inWS {
+		if inofs.KindFromMode(mode) == inofs.KindRegular {
+			attr, f, err := g.Create(ctx, parent, name, mode&0o7777, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+			if err != nil {
+				return inofs.Attr{}, err
+			}
+			if rerr := f.Release(ctx); rerr != nil {
+				return inofs.Attr{}, rerr
+			}
+			return attr, nil
+		}
+		if IsGitIno(parent) && !hasParentPath {
+			return inofs.Attr{}, inofs.ErrNotFound
+		}
+		return inofs.Attr{}, inofs.ErrNotSup
+	}
+	return g.forwardMknod(ctx, parent, name, mode, rdev)
+}
+
+func (g *FS) forwardMknod(ctx context.Context, parent uint64, name string, mode uint32, rdev uint32) (inofs.Attr, error) {
+	if g.Inner == nil {
+		return inofs.Attr{}, inofs.ErrNoSys
+	}
+	if sfs, ok := inofs.As[inofs.SpecialFS](g.Inner); ok {
+		return sfs.Mknod(ctx, parent, name, mode, rdev)
+	}
+	if inofs.KindFromMode(mode) == inofs.KindRegular {
+		attr, f, err := g.Inner.Create(ctx, parent, name, mode&0o7777, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			return inofs.Attr{}, err
+		}
+		_ = f.Release(ctx)
+		return attr, nil
+	}
+	return inofs.Attr{}, inofs.ErrNoSys
+}
+
+func (g *FS) hasOpenHandleForIno(ino uint64) bool {
+	found := false
+	g.openHandles.Range(func(_, v any) bool {
+		if vIno, ok := v.(uint64); ok && vIno == ino {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func (g *FS) isGitInoAlive(ino uint64) bool {
+	node, ok := g.nodeForIno(ino)
+	if !ok {
+		return false
+	}
+	if !node.unlinked {
+		return true
+	}
+	return g.hasOpenHandleForIno(ino)
+}
+
+func (g *FS) GetLk(ctx context.Context, ino uint64, lk inofs.FileLock) (inofs.FileLock, bool, error) {
+	lfs, ok := inofs.As[inofs.LockFS](g.Inner)
+	if !ok {
+		return inofs.FileLock{}, false, inofs.ErrNoSys
+	}
+	if IsGitIno(ino) && !g.isGitInoAlive(ino) {
+		return inofs.FileLock{}, false, inofs.ErrNotFound
+	}
+	return lfs.GetLk(ctx, ino, lk)
+}
+
+func (g *FS) SetLk(ctx context.Context, ino uint64, lk inofs.FileLock, blocking bool) error {
+	lfs, ok := inofs.As[inofs.LockFS](g.Inner)
+	if !ok {
+		return inofs.ErrNoSys
+	}
+	if !IsGitIno(ino) {
+		return lfs.SetLk(ctx, ino, lk, blocking)
+	}
+	owner := lk.EffectiveOwner()
+	if lk.Type == inofs.LockUnlock {
+		err := lfs.SetLk(ctx, ino, lk, blocking)
+		if err == nil && lk.Start == 0 && lk.End == math.MaxUint64 {
+			g.lockOwnersMu.Lock()
+			if owners := g.gitLockOwners[ino]; owners != nil {
+				delete(owners, owner)
+				if len(owners) == 0 {
+					delete(g.gitLockOwners, ino)
+				}
+			}
+			g.lockOwnersMu.Unlock()
+		}
+		return err
+	}
+	if !g.isGitInoAlive(ino) {
+		return inofs.ErrNotFound
+	}
+	if err := lfs.SetLk(ctx, ino, lk, blocking); err != nil {
+		return err
+	}
+	g.lockOwnersMu.Lock()
+	if !g.isGitInoAlive(ino) {
+		g.lockOwnersMu.Unlock()
+		_ = lfs.SetLk(context.Background(), ino, inofs.FileLock{
+			Start: 0,
+			End:   math.MaxUint64,
+			Type:  inofs.LockUnlock,
+			Owner: owner,
+		}, false)
+		return inofs.ErrNotFound
+	}
+	if g.gitLockOwners == nil {
+		g.gitLockOwners = make(map[uint64]map[uint64]struct{})
+	}
+	owners := g.gitLockOwners[ino]
+	if owners == nil {
+		owners = make(map[uint64]struct{}, 1)
+		g.gitLockOwners[ino] = owners
+	}
+	owners[owner] = struct{}{}
+	g.lockOwnersMu.Unlock()
+	return nil
+}
+
+func (g *FS) releaseGitLocksIfDead(ino uint64) {
+	g.lockOwnersMu.Lock()
+	if g.isGitInoAlive(ino) {
+		g.lockOwnersMu.Unlock()
+		return
+	}
+	owners := g.gitLockOwners[ino]
+	delete(g.gitLockOwners, ino)
+	g.lockOwnersMu.Unlock()
+	if len(owners) == 0 || g.Inner == nil {
+		return
+	}
+	lfs, ok := inofs.As[inofs.LockFS](g.Inner)
+	if !ok {
+		return
+	}
+	for owner := range owners {
+		_ = lfs.SetLk(context.Background(), ino, inofs.FileLock{
+			Start: 0,
+			End:   math.MaxUint64,
+			Type:  inofs.LockUnlock,
+			Owner: owner,
+		}, false)
+	}
+}
+
+func (g *FS) releaseAllGitLocks() {
+	g.lockOwnersMu.Lock()
+	all := g.gitLockOwners
+	g.gitLockOwners = make(map[uint64]map[uint64]struct{})
+	g.lockOwnersMu.Unlock()
+	if len(all) == 0 || g.Inner == nil {
+		return
+	}
+	lfs, ok := inofs.As[inofs.LockFS](g.Inner)
+	if !ok {
+		return
+	}
+	for ino, owners := range all {
+		for owner := range owners {
+			_ = lfs.SetLk(context.Background(), ino, inofs.FileLock{
+				Start: 0,
+				End:   math.MaxUint64,
+				Type:  inofs.LockUnlock,
+				Owner: owner,
+			}, false)
+		}
+	}
+}
+
+func (g *FS) Access(ctx context.Context, ino uint64, mask uint32) error {
 	if !IsGitIno(ino) {
 		return inofs.ForwardAccess(ctx, g.Inner, ino, mask)
 	}
@@ -1637,39 +1906,10 @@ func (g *GitFS) Access(ctx context.Context, ino uint64, mask uint32) error {
 	if !ok {
 		return nil
 	}
-	m := mask & (inofs.AccessR | inofs.AccessW | inofs.AccessX)
-	if m == 0 {
-		return nil
-	}
-	if caller.UID == 0 {
-		if m&inofs.AccessX == 0 || attr.Kind == inofs.KindDir || attr.Mode&0o111 != 0 {
-			return nil
-		}
-		return inofs.ErrAccess
-	}
-	uid, gid := attr.UID, attr.GID
-	if !attr.HasOwner && uid == 0 && gid == 0 {
-		if g.cfg.DefaultUID != nil {
-			uid = *g.cfg.DefaultUID
-		}
-		if g.cfg.DefaultGID != nil {
-			gid = *g.cfg.DefaultGID
-		}
-	}
-	shift := uint32(0)
-	switch {
-	case caller.UID == uid:
-		shift = 6
-	case caller.GID == gid:
-		shift = 3
-	}
-	if ((attr.Mode >> shift) & m) != m {
-		return inofs.ErrAccess
-	}
-	return nil
+	return inofs.CheckAccess(attr, caller, mask, g.cfg.DefaultUID, g.cfg.DefaultGID, nil)
 }
 
-func (g *GitFS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
+func (g *FS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
 	if offset < 0 || (whence != inofs.SeekData && whence != inofs.SeekHole) {
 		return 0, inofs.ErrInvalid
 	}
@@ -1695,20 +1935,27 @@ func (g *GitFS) Lseek(ctx context.Context, ino uint64, offset int64, whence int)
 	return inofs.ForwardLseek(ctx, g.Inner, ino, offset, whence)
 }
 
-func (g *GitFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+func (g *FS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
 	if srcOff < 0 || dstOff < 0 || length < 0 {
 		return 0, inofs.ErrInvalid
 	}
 	if length == 0 {
 		return 0, nil
 	}
-	if !IsGitIno(srcIno) && !IsGitIno(dstIno) {
+	if !g.hasWorkspaces.Load() && !IsGitIno(srcIno) && !IsGitIno(dstIno) {
 		return inofs.ForwardCopyFileRange(ctx, g.Inner, srcIno, srcOff, dstIno, dstOff, length)
 	}
-	return inofs.ForwardCopyFileRange(ctx, gitPlainFS{g}, srcIno, srcOff, dstIno, dstOff, length)
+	if !IsGitIno(srcIno) && !IsGitIno(dstIno) {
+		_, srcInWS := g.nodeForIno(srcIno)
+		_, dstInWS := g.nodeForIno(dstIno)
+		if !srcInWS && !dstInWS {
+			return inofs.ForwardCopyFileRange(ctx, g.Inner, srcIno, srcOff, dstIno, dstOff, length)
+		}
+	}
+	return inofs.CopyFileRangeFallback(ctx, g, srcIno, srcOff, dstIno, dstOff, length)
 }
 
-func (g *GitFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+func (g *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) && g.Inner != nil {
 		if ds, ok := g.Inner.(inofs.DirStreamFS); ok {
 			return ds.ReadDirPage(ctx, ino, cursor, limit)

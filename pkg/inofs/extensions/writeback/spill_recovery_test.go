@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -171,7 +172,7 @@ func TestSpillBudgetReclaimerUnderExternalPressure(t *testing.T) {
 	}
 
 	// External component acquires 512 KiB from the shared 1 MiB budget;
-	// Budget must invoke WritebackFS's registered reclaimer to spill RAM to disk!
+	// Budget must invoke FS's registered reclaimer to spill RAM to disk!
 	if err := budget.Acquire(membudget.ClassReadCache, 512*1024); err != nil {
 		t.Fatalf("external Acquire should succeed via writeback reclaimer: %v", err)
 	}
@@ -474,7 +475,7 @@ func TestCrashRecoveryExistingNodeFsyncInteractive(t *testing.T) {
 		t.Fatalf("expected MemFS untouched before recovery")
 	}
 
-	// Restart with a fresh WritebackFS on the same CacheDir + MemFS.
+	// Restart with a fresh FS on the same CacheDir + MemFS.
 	wb2, err := New(mem, Config{
 		Policy:              PolicyWriteBack,
 		SyncMode:            SyncInteractive,
@@ -1060,7 +1061,7 @@ func TestRemoteCommitWaitTimeoutBoundsMetadataOps(t *testing.T) {
 	for {
 		wb.mu.Lock()
 		buf := wb.inodes[existingAttr.Ino]
-		inFlight := buf != nil && !buf.inFlight.IsEmpty()
+		inFlight := buf != nil && !buf.inFlight.isEmpty()
 		wb.mu.Unlock()
 		if inFlight {
 			break
@@ -1129,7 +1130,7 @@ func TestDefaultRemoteCommitWaitTimeoutWaitsAndRespectsContext(t *testing.T) {
 		for {
 			wb.mu.Lock()
 			buf := wb.inodes[attr.Ino]
-			inFlight := buf != nil && !buf.inFlight.IsEmpty()
+			inFlight := buf != nil && !buf.inFlight.isEmpty()
 			wb.mu.Unlock()
 			if inFlight {
 				break
@@ -1205,7 +1206,7 @@ func TestDefaultRemoteCommitWaitTimeoutWaitsAndRespectsContext(t *testing.T) {
 		for {
 			wb.mu.Lock()
 			buf := wb.inodes[attr.Ino]
-			inFlight := buf != nil && !buf.inFlight.IsEmpty()
+			inFlight := buf != nil && !buf.inFlight.isEmpty()
 			wb.mu.Unlock()
 			if inFlight {
 				break
@@ -1280,7 +1281,7 @@ func TestDefaultRemoteCommitWaitTimeoutWaitsAndRespectsContext(t *testing.T) {
 		for {
 			wb.mu.Lock()
 			buf := wb.inodes[attr.Ino]
-			inFlight := buf != nil && !buf.inFlight.IsEmpty()
+			inFlight := buf != nil && !buf.inFlight.isEmpty()
 			wb.mu.Unlock()
 			if inFlight {
 				break
@@ -1430,6 +1431,96 @@ func TestSpillConcurrentReadWriteFlushRace(t *testing.T) {
 	gotAttr, err := spy.mem.GetAttr(ctx, resolveBackendIno(wb, attr.Ino))
 	if err != nil || gotAttr.Size == 0 {
 		t.Fatalf("final attr = %+v err=%v", gotAttr, err)
+	}
+}
+
+type stopCountFS struct {
+	inofs.BaseFS
+	mem   *inofs.MemFS
+	stops atomic.Int64
+}
+
+func (s *stopCountFS) ResolveNodeID(ino uint64) (string, bool) {
+	return s.mem.ResolveNodeID(ino)
+}
+
+func (s *stopCountFS) InternNodeID(ctx context.Context, nodeID string) (uint64, error) {
+	return s.mem.InternNodeID(ctx, nodeID)
+}
+
+func (s *stopCountFS) Stop(ctx context.Context) error {
+	s.stops.Add(1)
+	return s.BaseFS.Stop(ctx)
+}
+
+func TestStartRecoveryFailureCleansUpWithoutLeakingWorkers(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	cacheDir := t.TempDir()
+
+	// Pre-create a conflicting file on mem and plant a deferred-create WAL for the same name.
+	_, preF, err := mem.Create(ctx, inofs.RootIno, "conflict.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("pre-create: %v", err)
+	}
+	_ = preF.Release(ctx)
+
+	st, err := openStageStore(filepath.Join(cacheDir, "staging"), nil)
+	if err != nil {
+		t.Fatalf("openStageStore: %v", err)
+	}
+	rootID, _ := mem.ResolveNodeID(inofs.RootIno)
+	if _, err := st.PersistStream(stageRecordMeta{
+		Kind:         stageKindCreate,
+		ParentNodeID: rootID,
+		Name:         "conflict.txt",
+		Mode:         0o644,
+		LogicalSize:  4,
+		OpID:         newStageOpID(),
+	}, []spanRef{{start: 0, length: 4, data: []byte("data")}}); err != nil {
+		t.Fatalf("persist conflict WAL: %v", err)
+	}
+
+	wrapped := &stopCountFS{BaseFS: inofs.BaseFS{Inner: mem}, mem: mem}
+	budget := membudget.New(4*1024*1024, membudget.ModeEnforce, nil)
+	wb, err := New(wrapped, Config{
+		Policy:              PolicyWriteBack,
+		Exclusive:           true,
+		LazyStaging:         true,
+		SyncWindow:          10 * time.Millisecond,
+		CacheDir:            cacheDir,
+		WriteCacheFreeRatio: -1,
+		Budget:              budget,
+	})
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+
+	err = wb.Start(ctx)
+	if !errors.Is(err, ErrRecoveryConflict) {
+		t.Fatalf("Start err = %v, want ErrRecoveryConflict", err)
+	}
+
+	wb.bgMu.Lock()
+	started := wb.bgStarted
+	reclaimer := wb.reclaimerRegistered
+	wb.bgMu.Unlock()
+	if started {
+		t.Fatalf("Start leaked background workers on Recover failure")
+	}
+	if reclaimer {
+		t.Fatalf("Start leaked budget reclaimer registration on Recover failure")
+	}
+	if wrapped.stops.Load() != 1 {
+		t.Fatalf("expected Start to stop Inner on Recover failure, stops=%d", wrapped.stops.Load())
+	}
+
+	// Verify TempIno partition bounds match [inofs.TempInoBase, inofs.TempInoEnd).
+	if !IsTempIno(inofs.TempInoBase) || !IsTempIno(inofs.TempInoEnd-1) {
+		t.Fatalf("expected TempInoBase..TempInoEnd-1 to satisfy IsTempIno")
+	}
+	if IsTempIno(inofs.TempInoBase-1) || IsTempIno(inofs.TempInoEnd) || IsTempIno(inofs.SpecialInoBase) {
+		t.Fatalf("out-of-range inodes must not satisfy IsTempIno")
 	}
 }
 

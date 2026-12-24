@@ -1053,7 +1053,7 @@ func TestV2RuntimeEndToEndRawFileSystem(t *testing.T) {
 	}
 
 	// 4. SSE invalidation: foreign mutation updates cached content on shared inode.
-	nodeID, ok := v2.remote.NodeIDForIno(createOut.NodeId)
+	nodeID, ok := v2.remote.ResolveNodeID(createOut.NodeId)
 	if !ok {
 		t.Fatalf("expected node_id for ino %d", createOut.NodeId)
 	}

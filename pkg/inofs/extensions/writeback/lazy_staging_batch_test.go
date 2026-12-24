@@ -239,7 +239,7 @@ func TestLazyStagingSyncWindowBackgroundSyncerAndCrashRecovery(t *testing.T) {
 		t.Fatalf("expected crash-unsynced.txt absent before recovery, err=%v", err)
 	}
 
-	// Restart fresh WritebackFS on the same CacheDir + MemFS and verify full replay.
+	// Restart fresh FS on the same CacheDir + MemFS and verify full replay.
 	wb2, err := New(mem, Config{
 		Policy:              PolicyWriteBack,
 		LazyStaging:         true,

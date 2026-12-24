@@ -21,6 +21,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/mem9-ai/drive9/pkg/inofs/internal/diskutil"
 )
 
 /* Immutable Content-Addressed BlockKey L2 Disk Cache */
@@ -40,7 +42,7 @@ const (
 var (
 	// blockCacheFreeRatioFn probes host free-space ratio for blockCache.
 	// Tests may replace this hook before constructing FS to simulate low disk space.
-	blockCacheFreeRatioFn = hostDiskFreeRatio
+	blockCacheFreeRatioFn = diskutil.FreeRatio
 
 	blockCRCMagic = [4]byte{'D', '9', 'B', 'K'}
 	crc32cTable   = crc32.MakeTable(crc32.Castagnoli)

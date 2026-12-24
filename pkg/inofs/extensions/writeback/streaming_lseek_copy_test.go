@@ -718,24 +718,24 @@ func TestSpillSplitRefcountingRace(t *testing.T) {
 		t.Fatalf("append: %v", err)
 	}
 
-	var src, dst DirtyIntervals
-	src.InsertSpilled(startOff, spanLen, sf, fileOff)
+	var src, dst dirtyIntervals
+	src.insertSpilled(startOff, spanLen, sf, fileOff)
 	// Release creator's local handle; src holds the sole reference (refs == 1).
 	sf.release()
 
-	if !src.HasFullAlignedChunk(chunkSize) {
-		t.Fatalf("expected HasFullAlignedChunk true for [1 MiB, 9 MiB)")
+	if !src.hasFullAlignedChunk(chunkSize) {
+		t.Fatalf("expected hasFullAlignedChunk true for [1 MiB, 9 MiB)")
 	}
 
-	moved := src.MoveAlignedChunksTo(&dst, chunkSize, 16*1024*1024)
+	moved := src.moveAlignedChunksTo(&dst, chunkSize, 16*1024*1024)
 	if moved != chunkSize {
 		t.Fatalf("moved = %d, want %d", moved, chunkSize)
 	}
-	if dst.SpilledBytes() != chunkSize || dst.DirtyBytes() != chunkSize {
-		t.Fatalf("dst accounting: spilled=%d dirty=%d", dst.SpilledBytes(), dst.DirtyBytes())
+	if dst.spilledBytes() != chunkSize || dst.dirtyBytes() != chunkSize {
+		t.Fatalf("dst accounting: spilled=%d dirty=%d", dst.spilledBytes(), dst.dirtyBytes())
 	}
-	if src.SpilledBytes() != spanLen-chunkSize || src.DirtyBytes() != spanLen-chunkSize {
-		t.Fatalf("src accounting: spilled=%d dirty=%d", src.SpilledBytes(), src.DirtyBytes())
+	if src.spilledBytes() != spanLen-chunkSize || src.dirtyBytes() != spanLen-chunkSize {
+		t.Fatalf("src accounting: spilled=%d dirty=%d", src.spilledBytes(), src.dirtyBytes())
 	}
 	if got := sf.refs.Load(); got != 3 {
 		t.Fatalf("expected sf.refs == 3 (left + mid + right), got %d", got)
@@ -744,7 +744,7 @@ func TestSpillSplitRefcountingRace(t *testing.T) {
 	// Read middle, left, and right concurrently under -race while releasing middle!
 	var wg sync.WaitGroup
 	midRefs := dst.snapshotSpanRefs()
-	dst.Clear() // drops dst's ref; midRefs + left + right still keep sf alive!
+	dst.clear() // drops dst's ref; midRefs + left + right still keep sf alive!
 
 	wg.Add(2)
 	go func() {
@@ -801,7 +801,7 @@ func TestSpillSplitRefcountingRace(t *testing.T) {
 	}
 
 	// Clearing src must release the last two refs and unlink the spill file.
-	src.Clear()
+	src.clear()
 	if store.UsedBytes() != 0 {
 		t.Fatalf("UsedBytes after clearing all refs = %d, want 0", store.UsedBytes())
 	}
@@ -1449,26 +1449,26 @@ func TestStreamingZeroStarvationOnFlushWaiters(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		policy Policy
-		syncOp func(wb *WritebackFS, f inofs.File) error
+		syncOp func(wb *FS, f inofs.File) error
 	}{
 		{
 			name:   "Flush",
 			policy: PolicyCloseSync,
-			syncOp: func(_ *WritebackFS, f inofs.File) error {
+			syncOp: func(_ *FS, f inofs.File) error {
 				return f.Flush(ctx)
 			},
 		},
 		{
 			name:   "Fsync",
 			policy: PolicyWriteBack,
-			syncOp: func(_ *WritebackFS, f inofs.File) error {
+			syncOp: func(_ *FS, f inofs.File) error {
 				return f.Fsync(ctx, true)
 			},
 		},
 		{
 			name:   "Drain",
 			policy: PolicyWriteBack,
-			syncOp: func(wb *WritebackFS, _ inofs.File) error {
+			syncOp: func(wb *FS, _ inofs.File) error {
 				return wb.Drain(ctx)
 			},
 		},
@@ -1731,12 +1731,12 @@ func TestStreamingZeroCopyAlignedRAMSegments(t *testing.T) {
 	)
 
 	// 1. 16 x 4 MiB aligned RAM spans pass straight through zero-copy in ONE batch.
-	var d DirtyIntervals
+	var d dirtyIntervals
 	for i := range numChunks {
 		buf := make([]byte, chunk)
 		buf[0] = byte(i + 1)
 		buf[chunk-1] = byte(i + 17)
-		d.Insert(int64(i)*chunk, buf)
+		d.insert(int64(i)*chunk, buf)
 	}
 	refs := d.snapshotSpanRefs()
 	if len(refs) != numChunks {

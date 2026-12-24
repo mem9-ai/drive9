@@ -21,9 +21,9 @@ const (
 	cacheDirCursorPrefix = "cache-idx:"
 )
 
-// CacheFS wraps an inofs.Filesystem with generation-fenced metadata, dentry,
+// FS wraps an inofs.Filesystem with generation-fenced metadata, dentry,
 // directory, and LRU data block caches invalidated strictly by inode events.
-type CacheFS struct {
+type FS struct {
 	inofs.BaseFS
 
 	cfg    Config
@@ -41,8 +41,8 @@ type CacheFS struct {
 
 	bgMu         sync.Mutex
 	bgStopped    bool
-	bgCtx        context.Context
-	bgCancel     context.CancelFunc
+	bgNextID     uint64
+	bgCancels    map[uint64]context.CancelFunc
 	bgWG         sync.WaitGroup
 	bgSem        chan struct{}
 	readaheadSem chan struct{}
@@ -53,23 +53,22 @@ type CacheFS struct {
 }
 
 var (
-	_ inofs.Filesystem   = (*CacheFS)(nil)
-	_ inofs.BatchCreator = (*CacheFS)(nil)
-	_ inofs.BatchWriter  = (*CacheFS)(nil)
-	_ inofs.BatchReader  = (*CacheFS)(nil)
-	_ inofs.FallocateFS  = (*CacheFS)(nil)
-	_ inofs.DirStreamFS  = (*CacheFS)(nil)
-	_ inofs.LseekFS      = (*CacheFS)(nil)
-	_ inofs.CopyRangeFS  = (*CacheFS)(nil)
+	_ inofs.Filesystem   = (*FS)(nil)
+	_ inofs.BatchCreator = (*FS)(nil)
+	_ inofs.BatchWriter  = (*FS)(nil)
+	_ inofs.BatchReader  = (*FS)(nil)
+	_ inofs.FallocateFS  = (*FS)(nil)
+	_ inofs.DirStreamFS  = (*FS)(nil)
+	_ inofs.LseekFS      = (*FS)(nil)
+	_ inofs.CopyRangeFS  = (*FS)(nil)
 )
 
-// New builds a CacheFS wrapping inner with the provided configuration.
-func New(inner inofs.Filesystem, cfg Config) *CacheFS {
+// New builds an FS wrapping inner with the provided configuration.
+func New(inner inofs.Filesystem, cfg Config) *FS {
 	cfg = cfg.withDefaults()
 	resolver, _ := inofs.As[inofs.NodeIDResolver](inner)
 	pinner, _ := inofs.As[inofs.InodePinner](inner)
-	bgCtx, bgCancel := context.WithCancel(context.Background())
-	c := &CacheFS{
+	c := &FS{
 		BaseFS:         inofs.BaseFS{Inner: inner},
 		cfg:            cfg,
 		meta:           newMetaCache(cfg),
@@ -78,8 +77,7 @@ func New(inner inofs.Filesystem, cfg Config) *CacheFS {
 		inoExtGen:      make(map[uint64]uint64),
 		inoActiveWrite: make(map[uint64]int),
 		inoWriteSeq:    make(map[uint64]uint64),
-		bgCtx:          bgCtx,
-		bgCancel:       bgCancel,
+		bgCancels:      make(map[uint64]context.CancelFunc),
 		bgSem:          make(chan struct{}, 8),
 		readaheadSem:   make(chan struct{}, max(4, cfg.ParallelReadConcurrency*2)),
 		dirPrefetch:    newLookupDirPrefetcher(),
@@ -103,20 +101,17 @@ func New(inner inofs.Filesystem, cfg Config) *CacheFS {
 	return c
 }
 
-// CacheGen returns the current invalidation generation counter (for diagnostics/tests).
-func (c *CacheFS) CacheGen() uint64 { return c.cacheGen.Load() }
-
-func (c *CacheFS) recordCacheHit(kind string, hit bool) {
+func (c *FS) recordCacheHit(kind string, hit bool) {
 	if c.cfg.Perf != nil {
 		c.cfg.Perf.RecordCacheHit(kind, hit)
 	}
 }
 
-func (c *CacheFS) spawnBG(fn func(context.Context)) {
+func (c *FS) spawnBG(fn func(context.Context)) {
 	_ = c.spawnBGWithSem(c.bgSem, fn)
 }
 
-func (c *CacheFS) spawnBGWithSem(sem chan struct{}, fn func(context.Context)) bool {
+func (c *FS) spawnBGWithSem(sem chan struct{}, fn func(context.Context)) bool {
 	c.bgMu.Lock()
 	if c.bgStopped {
 		c.bgMu.Unlock()
@@ -128,15 +123,26 @@ func (c *CacheFS) spawnBGWithSem(sem chan struct{}, fn func(context.Context)) bo
 		c.bgMu.Unlock()
 		return false
 	}
+	bgCtx, cancel := context.WithCancel(context.Background())
+	c.bgNextID++
+	id := c.bgNextID
+	if c.bgCancels == nil {
+		c.bgCancels = make(map[uint64]context.CancelFunc)
+	}
+	c.bgCancels[id] = cancel
 	c.bgWG.Add(1)
 	c.bgMu.Unlock()
 
 	go func() {
 		defer func() {
+			cancel()
+			c.bgMu.Lock()
+			delete(c.bgCancels, id)
+			c.bgMu.Unlock()
 			<-sem
 			c.bgWG.Done()
 		}()
-		fn(c.bgCtx)
+		fn(bgCtx)
 	}()
 	return true
 }
@@ -148,7 +154,7 @@ type inodeWriteToken struct {
 	overlapped bool
 }
 
-func (c *CacheFS) bumpInodeExtGen(ino uint64) {
+func (c *FS) bumpInodeExtGen(ino uint64) {
 	if ino == 0 {
 		return
 	}
@@ -161,13 +167,13 @@ func (c *CacheFS) bumpInodeExtGen(ino uint64) {
 	c.inoMutMu.Unlock()
 }
 
-func (c *CacheFS) bumpResetGen() {
+func (c *FS) bumpResetGen() {
 	c.inoMutMu.Lock()
 	c.extResetGen.Add(1)
 	c.inoMutMu.Unlock()
 }
 
-func (c *CacheFS) beginInodeWrite(ino uint64) inodeWriteToken {
+func (c *FS) beginInodeWrite(ino uint64) inodeWriteToken {
 	c.inoMutMu.Lock()
 	defer c.inoMutMu.Unlock()
 	if len(c.inoWriteSeq) >= maxTrackedExtInvGens && len(c.inoActiveWrite) == 0 {
@@ -185,7 +191,7 @@ func (c *CacheFS) beginInodeWrite(ino uint64) inodeWriteToken {
 	}
 }
 
-func (c *CacheFS) endInodeWriteError(ino uint64) {
+func (c *FS) endInodeWriteError(ino uint64) {
 	c.inoMutMu.Lock()
 	if c.inoActiveWrite[ino] > 1 {
 		c.inoActiveWrite[ino]--
@@ -200,14 +206,14 @@ func (c *CacheFS) endInodeWriteError(ino uint64) {
 	c.inoMutMu.Unlock()
 }
 
-func (c *CacheFS) isInodeClean(ino uint64, tok inodeWriteToken) bool {
+func (c *FS) isInodeClean(ino uint64, tok inodeWriteToken) bool {
 	c.inoMutMu.Lock()
 	clean := c.inoExtGen[ino] == tok.extGen && c.extResetGen.Load() == tok.resetGen
 	c.inoMutMu.Unlock()
 	return clean
 }
 
-func (c *CacheFS) commitWriteThrough(
+func (c *FS) commitWriteThrough(
 	ino uint64,
 	tok inodeWriteToken,
 	prevAttr inofs.Attr,
@@ -293,7 +299,7 @@ func (c *CacheFS) commitWriteThrough(
 	}
 }
 
-func (c *CacheFS) onEvent(ev inofs.CacheEvent) {
+func (c *FS) onEvent(ev inofs.CacheEvent) {
 	c.cacheGen.Add(1)
 	switch ev.Kind {
 	case inofs.EventAttrChanged:
@@ -356,7 +362,7 @@ func (c *CacheFS) onEvent(ev inofs.CacheEvent) {
 	c.cacheGen.Add(1)
 }
 
-func (c *CacheFS) putAttrIfNewer(attr inofs.Attr, now time.Time) {
+func (c *FS) putAttrIfNewer(attr inofs.Attr, now time.Time) {
 	if c.meta.putAttrIfNewer(attr, now) {
 		c.data.invalidateInode(attr.Ino)
 	}
@@ -364,7 +370,7 @@ func (c *CacheFS) putAttrIfNewer(attr inofs.Attr, now time.Time) {
 
 /* Core Filesystem Operations */
 
-func (c *CacheFS) tryAcquireLookupPin(ctx context.Context, ino uint64) bool {
+func (c *FS) tryAcquireLookupPin(ctx context.Context, ino uint64) bool {
 	receipt := inofs.LookupPinFrom(ctx)
 	if receipt == nil || ino <= inofs.RootIno || c.pinner == nil {
 		return true
@@ -381,7 +387,7 @@ func (c *CacheFS) tryAcquireLookupPin(ctx context.Context, ino uint64) bool {
 	return true
 }
 
-func (c *CacheFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+func (c *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
 	if len(name) > inofs.MaxNameLen {
 		return inofs.Attr{}, inofs.ErrNameTooLong
 	}
@@ -443,7 +449,7 @@ func (c *CacheFS) Lookup(ctx context.Context, parent uint64, name string) (inofs
 	return attr, nil
 }
 
-func (c *CacheFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+func (c *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	now := time.Now()
 	if attr, ok := c.meta.getAttr(ino, now); ok {
 		return attr, nil
@@ -459,7 +465,7 @@ func (c *CacheFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	return attr, nil
 }
 
-func (c *CacheFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
+func (c *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
 	c.cacheGen.Add(1)
 	c.meta.bumpInoAttrMut(ino)
 	if req.Size == nil {
@@ -491,7 +497,7 @@ func (c *CacheFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequ
 	return attr, nil
 }
 
-func (c *CacheFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
 	now := time.Now()
 	if entries, ok := c.meta.getDir(ino, now); ok {
 		c.recordCacheHit("dir", true)
@@ -514,7 +520,7 @@ func (c *CacheFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, er
 	return entries, nil
 }
 
-func (c *CacheFS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
+func (c *FS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
 	c.cacheGen.Add(1)
 	c.meta.bumpDirMutGen(parent)
 	attr, innerFile, err := c.Inner.Create(ctx, parent, name, mode, flags)
@@ -543,7 +549,7 @@ func (c *CacheFS) Create(ctx context.Context, parent uint64, name string, mode u
 	}, nil
 }
 
-func (c *CacheFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
+func (c *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
 	trunc := int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags)
 	if trunc {
 		c.cacheGen.Add(1)
@@ -575,7 +581,7 @@ func (c *CacheFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.Fil
 	}, nil
 }
 
-func (c *CacheFS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
+func (c *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
 	c.cacheGen.Add(1)
 	c.meta.bumpDirMutGen(parent)
 	attr, err := c.Inner.Mkdir(ctx, parent, name, mode)
@@ -597,7 +603,7 @@ func (c *CacheFS) Mkdir(ctx context.Context, parent uint64, name string, mode ui
 	return attr, nil
 }
 
-func (c *CacheFS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
+func (c *FS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
 	c.cacheGen.Add(1)
 	c.meta.bumpDirMutGen(parent)
 	attr, err := c.Inner.Symlink(ctx, parent, name, target)
@@ -618,7 +624,7 @@ func (c *CacheFS) Symlink(ctx context.Context, parent uint64, name, target strin
 	return attr, nil
 }
 
-func (c *CacheFS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
+func (c *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
 	c.cacheGen.Add(1)
 	c.meta.bumpDirMutGen(newParent)
 	c.meta.bumpInoAttrMut(ino)
@@ -641,7 +647,7 @@ func (c *CacheFS) Link(ctx context.Context, ino, newParent uint64, newName strin
 	return attr, nil
 }
 
-func (c *CacheFS) Unlink(ctx context.Context, parent uint64, name string) error {
+func (c *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 	childIno, hasChild := c.meta.peekChildForInvalidation(parent, name)
 	c.cacheGen.Add(1)
 	c.meta.bumpDirMutGen(parent)
@@ -669,7 +675,7 @@ func (c *CacheFS) Unlink(ctx context.Context, parent uint64, name string) error 
 	return nil
 }
 
-func (c *CacheFS) Rmdir(ctx context.Context, parent uint64, name string) error {
+func (c *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	childIno, hasChild := c.meta.peekChildForInvalidation(parent, name)
 	c.cacheGen.Add(1)
 	c.meta.bumpDirMutGen(parent)
@@ -696,7 +702,7 @@ func (c *CacheFS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	return nil
 }
 
-func (c *CacheFS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
 	srcIno, hasSrc := c.meta.peekChildForInvalidation(oldParent, oldName)
 	dstIno, hasDst := c.meta.peekChildForInvalidation(newParent, newName)
 
@@ -737,7 +743,7 @@ type blockResult struct {
 	fetched bool
 }
 
-func (c *CacheFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
 	if off < 0 {
 		return 0, inofs.ErrInvalid
 	}
@@ -916,7 +922,7 @@ func (c *CacheFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte)
 	return written, nil
 }
 
-func (c *CacheFS) readBlocksSequential(ctx context.Context, ino uint64, off int64, dst []byte, firstBlock, lastBlock, bs int64) (int, error) {
+func (c *FS) readBlocksSequential(ctx context.Context, ino uint64, off int64, dst []byte, firstBlock, lastBlock, bs int64) (int, error) {
 	written := 0
 	actualLast := firstBlock
 	var actualLastLen int64
@@ -954,7 +960,7 @@ func (c *CacheFS) readBlocksSequential(ctx context.Context, ino uint64, off int6
 	return written, nil
 }
 
-func (c *CacheFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
+func (c *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
 	if c.Inner == nil {
 		return 0, inofs.ErrNoSys
 	}
@@ -986,7 +992,7 @@ func (c *CacheFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byt
 	return n, err
 }
 
-func (c *CacheFS) Stop(ctx context.Context) error {
+func (c *FS) Stop(ctx context.Context) error {
 	c.unsubMu.Lock()
 	unsub := c.unsub
 	c.unsub = nil
@@ -997,8 +1003,12 @@ func (c *CacheFS) Stop(ctx context.Context) error {
 
 	c.bgMu.Lock()
 	c.bgStopped = true
+	cancels := c.bgCancels
+	c.bgCancels = nil
 	c.bgMu.Unlock()
-	c.bgCancel()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	c.bgWG.Wait()
 
 	c.bumpResetGen()
@@ -1010,12 +1020,12 @@ func (c *CacheFS) Stop(ctx context.Context) error {
 	if c.cfg.Budget != nil {
 		c.cfg.Budget.RegisterReclaimer(membudget.ClassReadCache, nil)
 	}
-	return c.Inner.Stop(ctx)
+	return c.BaseFS.Stop(ctx)
 }
 
 /* Optional Interface Pass-Through With Coherent Cache Maintenance */
 
-func (c *CacheFS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]inofs.BatchCreateResult, error) {
+func (c *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]inofs.BatchCreateResult, error) {
 	c.cacheGen.Add(1)
 	c.meta.bumpBatchParentMutGens(items)
 	results, err := inofs.ForwardBatchCreate(ctx, c.Inner, items)
@@ -1043,7 +1053,7 @@ func (c *CacheFS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem
 	return results, err
 }
 
-func (c *CacheFS) WriteSegments(ctx context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
+func (c *FS) WriteSegments(ctx context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
 	if c.Inner == nil {
 		return inofs.Attr{}, inofs.ErrNoSys
 	}
@@ -1079,7 +1089,7 @@ func (c *CacheFS) WriteSegments(ctx context.Context, ino uint64, segments []inof
 	return attr, nil
 }
 
-func (c *CacheFS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, error) {
+func (c *FS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, error) {
 	if br, ok := inofs.As[inofs.BatchReader](c.Inner); ok {
 		return br.BatchRead(ctx, inos)
 	}
@@ -1100,7 +1110,7 @@ func (c *CacheFS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]by
 	return out, nil
 }
 
-func (c *CacheFS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
+func (c *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
 	c.cacheGen.Add(1)
 	c.bumpInodeExtGen(ino)
 	c.meta.bumpInoAttrMut(ino)
@@ -1143,7 +1153,7 @@ func sliceDirPage(entries []inofs.DirEntry, start int, limit int) inofs.DirPage 
 	return inofs.DirPage{Entries: page, NextCursor: nextCursor}
 }
 
-func (c *CacheFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+func (c *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
 	if c.Inner == nil {
 		return inofs.DirPage{}, inofs.ErrNoSys
 	}
@@ -1207,14 +1217,14 @@ func (c *CacheFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, li
 	return sliceDirPage(entries, startIdx, limit), nil
 }
 
-func (c *CacheFS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
+func (c *FS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
 	if c.Inner == nil {
 		return 0, inofs.ErrNoSys
 	}
 	return inofs.ForwardLseek(ctx, c.Inner, ino, offset, whence)
 }
 
-func (c *CacheFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+func (c *FS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
 	if c.Inner == nil {
 		return 0, inofs.ErrNoSys
 	}
@@ -1240,7 +1250,7 @@ func (c *CacheFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64
 /* Cached File Handle */
 
 type cachedFile struct {
-	fs         *CacheFS
+	fs         *FS
 	ino        uint64
 	inner      inofs.File
 	writable   bool

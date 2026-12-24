@@ -19,14 +19,12 @@ import (
 /* Inode Bit Partition */
 
 // GitInoBit marks virtual inode numbers assigned to git-workspace HEAD tree
-// and overlay entries. Strictly disjoint from remote (< 1<<58),
-// localize.LocalInoBit (1<<59), posix.SpecialInoBase (1<<60), and
-// writeback.TempInoBit (1<<62).
-const GitInoBit uint64 = 1 << 58
+// and overlay entries, matching inofs.GitInoBase ([inofs.GitInoBase, inofs.GitInoEnd)).
+const GitInoBit uint64 = inofs.GitInoBase
 
 // IsGitIno reports whether ino belongs to the git workspace virtual inode space.
 func IsGitIno(ino uint64) bool {
-	return (ino & GitInoBit) != 0
+	return inofs.IsGitIno(ino)
 }
 
 /* Timing and Buffer Constants */

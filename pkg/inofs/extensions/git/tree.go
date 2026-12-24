@@ -28,7 +28,7 @@ func gitReadInterrupted(err error) bool {
 		errors.Is(err, errGitRuntimeStopped)
 }
 
-func (g *GitFS) loadRemoteOverlay(ctx context.Context, w *workspace) {
+func (g *FS) loadRemoteOverlay(ctx context.Context, w *workspace) {
 	w.mu.RLock()
 	before := make(map[string]overlayEntry, len(w.overlay))
 	for rel, e := range w.overlay {
@@ -95,7 +95,7 @@ func sameOverlayEntry(a, b overlayEntry) bool {
 		a.mtime.Equal(b.mtime) && bytes.Equal(a.Content, b.Content)
 }
 
-func (g *GitFS) loadTree(ctx context.Context, w *workspace, head string) {
+func (g *FS) loadTree(ctx context.Context, w *workspace, head string) {
 	nodes, err := g.cl.ListGitTree(ctx, w.id, head)
 	if err != nil {
 		return
@@ -142,7 +142,7 @@ func (w *workspace) treeLookup(rel string) (client.GitTreeNode, string, bool) {
 	return n, w.treeLoaded, ok
 }
 
-func (g *GitFS) treeAttr(ino uint64, n client.GitTreeNode, mtime time.Time) inofs.Attr {
+func (g *FS) treeAttr(ino uint64, n client.GitTreeNode, mtime time.Time) inofs.Attr {
 	kind := kindFromOverlay(n.Kind)
 	mode := parseMode(n.Mode)
 	if mode == 0 {
@@ -223,7 +223,7 @@ func (s *singleFlight) do(ctx context.Context, key string, fn func() ([]byte, er
 	}
 }
 
-func (g *GitFS) cacheBlob(key string, data []byte) {
+func (g *FS) cacheBlob(key string, data []byte) {
 	g.blobCacheMu.Lock()
 	defer g.blobCacheMu.Unlock()
 	if g.blobCache == nil {
@@ -238,7 +238,7 @@ func (g *GitFS) cacheBlob(key string, data []byte) {
 	g.blobCache[key] = data
 }
 
-func (g *GitFS) cachedBlob(key string) ([]byte, bool) {
+func (g *FS) cachedBlob(key string) ([]byte, bool) {
 	g.blobCacheMu.Lock()
 	defer g.blobCacheMu.Unlock()
 	d, ok := g.blobCache[key]
@@ -248,10 +248,12 @@ func (g *GitFS) cachedBlob(key string) ([]byte, bool) {
 /* Persistent git cat-file Batch Reader */
 
 type catFileBatch struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	gitDir         string
-	gate           chan struct{}
+	closed chan struct{}
+	gitDir string
+	gate   chan struct{}
+
+	procMu         sync.Mutex
+	isClosedFlag   bool
 	content, sizes *catFileProcess
 }
 
@@ -262,9 +264,9 @@ type catFileProcess struct {
 	stdout *bufio.Reader
 }
 
-func startCatFileProc(ctx context.Context, gitDir, option string) (*catFileProcess, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	cmd := newGitCommandContext(ctx, "--git-dir", gitDir, "cat-file", option)
+func startCatFileProc(gitDir, option string) (*catFileProcess, error) {
+	cmdCtx, cancel := context.WithCancel(context.Background())
+	cmd := newGitCommandContext(cmdCtx, "--git-dir", gitDir, "cat-file", option)
 	allowProtocols := gitcache.GitAllowedProtocols
 	if gitcache.GitAllowLocalRepos() {
 		allowProtocols = gitcache.GitLocalAllowedProtocols
@@ -305,13 +307,39 @@ func (p *catFileProcess) close() {
 	_ = p.cmd.Wait()
 }
 
+func (b *catFileBatch) isClosed() bool {
+	select {
+	case <-b.closed:
+		return true
+	default:
+		return false
+	}
+}
+
 func (b *catFileBatch) close() {
-	b.cancel()
+	b.procMu.Lock()
+	if !b.isClosedFlag {
+		b.isClosedFlag = true
+		close(b.closed)
+	}
+	contentProc := b.content
+	sizesProc := b.sizes
+	b.procMu.Unlock()
+	if contentProc != nil {
+		contentProc.cancel()
+	}
+	if sizesProc != nil {
+		sizesProc.cancel()
+	}
 	b.gate <- struct{}{}
 	defer func() { <-b.gate }()
-	b.content.close()
-	b.sizes.close()
+	b.procMu.Lock()
+	contentProc = b.content
+	sizesProc = b.sizes
 	b.content, b.sizes = nil, nil
+	b.procMu.Unlock()
+	contentProc.close()
+	sizesProc.close()
 }
 
 func (p *catFileProcess) blob(sha string, content bool) ([]byte, int64, error) {
@@ -355,32 +383,50 @@ func (b *catFileBatch) query(ctx context.Context, sha string, content bool) ([]b
 		defer func() { <-b.gate }()
 	case <-ctx.Done():
 		return nil, -1, ctx.Err()
-	case <-b.ctx.Done():
+	case <-b.closed:
 		return nil, -1, errGitRuntimeStopped
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, -1, err
 	}
-	if b.ctx.Err() != nil {
+	if b.isClosed() {
 		return nil, -1, errGitRuntimeStopped
 	}
+	b.procMu.Lock()
 	slot, option := &b.sizes, "--batch-check"
 	if content {
 		slot, option = &b.content, "--batch"
 	}
-	if *slot == nil {
-		p, err := startCatFileProc(b.ctx, b.gitDir, option)
+	p := *slot
+	b.procMu.Unlock()
+
+	if p == nil {
+		proc, err := startCatFileProc(b.gitDir, option)
 		if err != nil {
 			return nil, -1, err
 		}
-		*slot = p
+		b.procMu.Lock()
+		if b.isClosedFlag {
+			b.procMu.Unlock()
+			proc.close()
+			return nil, -1, errGitRuntimeStopped
+		}
+		*slot = proc
+		b.procMu.Unlock()
+		p = proc
 	}
-	p := *slot
 	stopCancel := context.AfterFunc(ctx, p.cancel)
 	data, size, err := p.blob(sha, content)
-	if !stopCancel() || err != nil || ctx.Err() != nil {
+	if !stopCancel() || err != nil || ctx.Err() != nil || b.isClosed() {
+		b.procMu.Lock()
+		if *slot == p {
+			*slot = nil
+		}
+		b.procMu.Unlock()
 		p.close()
-		*slot = nil
+	}
+	if b.isClosed() {
+		return nil, -1, errGitRuntimeStopped
 	}
 	if ctx.Err() != nil {
 		return nil, -1, ctx.Err()
@@ -388,7 +434,7 @@ func (b *catFileBatch) query(ctx context.Context, sha string, content bool) ([]b
 	return data, size, err
 }
 
-func (g *GitFS) batchReaderFor(gitDir string) *catFileBatch {
+func (g *FS) batchReaderFor(gitDir string) *catFileBatch {
 	if g == nil || gitDir == "" {
 		return nil
 	}
@@ -405,13 +451,12 @@ func (g *GitFS) batchReaderFor(gitDir string) *catFileBatch {
 	if b, ok := g.batchReaders[gitDir]; ok {
 		return b
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	b := &catFileBatch{gitDir: gitDir, ctx: ctx, cancel: cancel, gate: make(chan struct{}, 1)}
+	b := &catFileBatch{gitDir: gitDir, closed: make(chan struct{}), gate: make(chan struct{}, 1)}
 	g.batchReaders[gitDir] = b
 	return b
 }
 
-func (g *GitFS) evictBatchReader(gitDir string) {
+func (g *FS) evictBatchReader(gitDir string) {
 	if g == nil || gitDir == "" {
 		return
 	}
@@ -427,7 +472,7 @@ func (g *GitFS) evictBatchReader(gitDir string) {
 	}
 }
 
-func (g *GitFS) closeBatchReaders() {
+func (g *FS) closeBatchReaders() {
 	if g == nil {
 		return
 	}
@@ -440,7 +485,7 @@ func (g *GitFS) closeBatchReaders() {
 	}
 }
 
-func (g *GitFS) resolveWorkspaceGitDir(w *workspace) string {
+func (g *FS) resolveWorkspaceGitDir(w *workspace) string {
 	if dir, ok := g.checkpointGitDir(w); ok {
 		return dir
 	}
@@ -449,7 +494,7 @@ func (g *GitFS) resolveWorkspaceGitDir(w *workspace) string {
 
 /* Blob Materialization Entry Points */
 
-func (g *GitFS) materializeTreeEntry(ctx context.Context, w *workspace, head, rel, sha string) ([]byte, error) {
+func (g *FS) materializeTreeEntry(ctx context.Context, w *workspace, head, rel, sha string) ([]byte, error) {
 	if !isGitObjectID(sha) {
 		return nil, fmt.Errorf("git: invalid tree node object ID")
 	}
@@ -476,7 +521,7 @@ func (g *GitFS) materializeTreeEntry(ctx context.Context, w *workspace, head, re
 	return g.materializeBlob(ctx, w, sha)
 }
 
-func (g *GitFS) materializeBlob(ctx context.Context, w *workspace, sha string) ([]byte, error) {
+func (g *FS) materializeBlob(ctx context.Context, w *workspace, sha string) ([]byte, error) {
 	if !isGitObjectID(sha) {
 		return nil, fmt.Errorf("git: invalid tree node object ID")
 	}
@@ -505,7 +550,7 @@ func (g *GitFS) materializeBlob(ctx context.Context, w *workspace, sha string) (
 	return data, err
 }
 
-func (g *GitFS) resolveTreeNodeSize(ctx context.Context, w *workspace, head, rel, sha string) int64 {
+func (g *FS) resolveTreeNodeSize(ctx context.Context, w *workspace, head, rel, sha string) int64 {
 	if g.localRoot != "" {
 		if ctx == nil {
 			ctx = context.Background()
@@ -524,7 +569,7 @@ func (g *GitFS) resolveTreeNodeSize(ctx context.Context, w *workspace, head, rel
 	return g.blobSize(ctx, w, sha)
 }
 
-func (g *GitFS) blobSize(ctx context.Context, w *workspace, sha string) int64 {
+func (g *FS) blobSize(ctx context.Context, w *workspace, sha string) int64 {
 	if g.localRoot == "" || !isGitObjectID(sha) {
 		return -1
 	}
@@ -549,7 +594,7 @@ func (g *GitFS) blobSize(ctx context.Context, w *workspace, sha string) int64 {
 	return size
 }
 
-func (g *GitFS) readGitBlobObject(ctx context.Context, gitDir, sha, mode string) ([]byte, error) {
+func (g *FS) readGitBlobObject(ctx context.Context, gitDir, sha, mode string) ([]byte, error) {
 	var out []byte
 	err := g.runForeground(ctx, func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {

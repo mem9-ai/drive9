@@ -454,7 +454,7 @@ func TestCrashRecoverySparseDeferredWriteFlushReleaseRename(t *testing.T) {
 		t.Fatalf("expected final empty before recovery, got size=%d", preFinal.Size)
 	}
 
-	// Restart fresh WritebackFS on the same CacheDir + MemFS.
+	// Restart fresh FS on the same CacheDir + MemFS.
 	wb2, err := New(mem, Config{
 		Policy:              PolicyWriteBack,
 		Exclusive:           true,
@@ -1430,7 +1430,7 @@ func TestRecoverMultiBatchAndTruncateCheckpointsProgress(t *testing.T) {
 	}
 	mock.mu.Unlock()
 
-	newRecoverWB := func() *WritebackFS {
+	newRecoverWB := func() *FS {
 		t.Helper()
 		wb, err := New(mock, Config{
 			Policy:              PolicyWriteBack,
@@ -1545,7 +1545,7 @@ func TestTempInoExternalPinTransferredOnMaterializationAndUnpinnedOnForget(t *te
 		t.Fatalf("start wb: %v", err)
 	}
 
-	// Verify WritebackFS itself implements inofs.InodePinner and is discoverable via inofs.As.
+	// Verify FS itself implements inofs.InodePinner and is discoverable via inofs.As.
 	pinner, ok := inofs.As[inofs.InodePinner](wb)
 	if !ok || pinner != wb {
 		t.Fatalf("expected inofs.As[InodePinner](wb) == wb, got ok=%v pinner=%v", ok, pinner)
@@ -1587,7 +1587,7 @@ func TestTempInoExternalPinTransferredOnMaterializationAndUnpinnedOnForget(t *te
 		t.Fatalf("realIno pin count after inline materialization + release = %d, want 1", mock.pinCount(realInline.Ino))
 	}
 
-	// Kernel FORGET passes the original tempIno to UnpinIno; WritebackFS must
+	// Kernel FORGET passes the original tempIno to UnpinIno; FS must
 	// resolve tempIno -> realIno and release the underlying pin.
 	wb.UnpinIno(inlineAttr.Ino)
 	if mock.pinCount(realInline.Ino) != 0 || mock.totalPinned() != 0 {
@@ -2161,7 +2161,7 @@ func TestFsyncDirMaterializesDeferredCreates(t *testing.T) {
 		t.Fatalf("FsyncDir(dirA) unexpectedly flushed unrelated dirB: err=%v", err)
 	}
 
-	// Simulate crash without Drain; fresh WritebackFS restart must still see empty.txt.
+	// Simulate crash without Drain; fresh FS restart must still see empty.txt.
 	wb1.bgCancel()
 	wb1.bgWG.Wait()
 

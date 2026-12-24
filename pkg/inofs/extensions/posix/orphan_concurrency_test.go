@@ -122,8 +122,8 @@ func TestPosixConcurrentFailingUnlinkPreservesWriteAndFsync(t *testing.T) {
 	if err := <-writeDone; err != nil {
 		t.Fatalf("concurrent WriteAt+Fsync err = %v, want nil", err)
 	}
-	if pfs.Orphans().Len() != 0 {
-		t.Fatalf("failed Unlink leaked %d orphan entries", pfs.Orphans().Len())
+	if pfs.OrphanCount() != 0 {
+		t.Fatalf("failed Unlink leaked %d orphan entries", pfs.OrphanCount())
 	}
 
 	// Both open handle and backend must contain "new".
@@ -205,8 +205,8 @@ func TestPosixConcurrentSucceedingUnlinkPreservesWriteAndFsync(t *testing.T) {
 	if _, err := hfs.mem.Lookup(ctx, inofs.RootIno, "target.txt"); !errors.Is(err, inofs.ErrNotFound) {
 		t.Fatalf("expected target.txt unlinked from backend, err=%v", err)
 	}
-	if !pfs.Orphans().Contains(attr.Ino) {
-		t.Fatalf("expected inode %d in OrphanTable", attr.Ino)
+	if !pfs.orphans.contains(attr.Ino) {
+		t.Fatalf("expected inode %d in orphanTable", attr.Ino)
 	}
 
 	gotHandle := make([]byte, 16)
@@ -218,8 +218,8 @@ func TestPosixConcurrentSucceedingUnlinkPreservesWriteAndFsync(t *testing.T) {
 	if err := f.Release(ctx); err != nil {
 		t.Fatalf("release: %v", err)
 	}
-	if pfs.Orphans().Len() != 0 {
-		t.Fatalf("orphan leaked after release: len=%d", pfs.Orphans().Len())
+	if pfs.OrphanCount() != 0 {
+		t.Fatalf("orphan leaked after release: len=%d", pfs.OrphanCount())
 	}
 }
 
@@ -284,8 +284,8 @@ func TestPosixConcurrentFailingOverwritingRenamePreservesWriteAndFsync(t *testin
 	if err := <-writeDone; err != nil {
 		t.Fatalf("concurrent WriteAt+Fsync err = %v, want nil", err)
 	}
-	if pfs.Orphans().Len() != 0 {
-		t.Fatalf("failed Rename leaked %d orphan entries", pfs.Orphans().Len())
+	if pfs.OrphanCount() != 0 {
+		t.Fatalf("failed Rename leaked %d orphan entries", pfs.OrphanCount())
 	}
 
 	gotHandle := make([]byte, 16)
@@ -344,8 +344,8 @@ func TestPosixConcurrentFailingOverwritingRenamePreservesWriteAndFsync(t *testin
 	if err := <-writeDone2; err != nil {
 		t.Fatalf("concurrent WriteAt+Fsync (special rename) err = %v, want nil", err)
 	}
-	if pfs.Orphans().Len() != 0 {
-		t.Fatalf("failed special-over-regular Rename leaked %d orphans", pfs.Orphans().Len())
+	if pfs.OrphanCount() != 0 {
+		t.Fatalf("failed special-over-regular Rename leaked %d orphans", pfs.OrphanCount())
 	}
 	n2, err := dstF.ReadAt(ctx, 0, gotHandle)
 	if err != nil || string(gotHandle[:n2]) != "ne2" {
@@ -460,7 +460,7 @@ func TestPosixConcurrentOpenUnlinkReleaseRaceStress(t *testing.T) {
 		if pfs.OpenHandleCount(attr.Ino) != 0 {
 			t.Fatalf("iter %d leaked open handles: %d", i, pfs.OpenHandleCount(attr.Ino))
 		}
-		if pfs.Orphans().Contains(attr.Ino) {
+		if pfs.orphans.contains(attr.Ino) {
 			t.Fatalf("iter %d leaked orphan entry for ino %d", i, attr.Ino)
 		}
 	}
@@ -468,8 +468,8 @@ func TestPosixConcurrentOpenUnlinkReleaseRaceStress(t *testing.T) {
 	if got := unexpectedErrs.Load(); got != 0 {
 		t.Fatalf("encountered %d unexpected errors during Open/Unlink/Release stress", got)
 	}
-	if pfs.Orphans().Len() != 0 {
-		t.Fatalf("orphans leaked after stress: len=%d", pfs.Orphans().Len())
+	if pfs.OrphanCount() != 0 {
+		t.Fatalf("orphans leaked after stress: len=%d", pfs.OrphanCount())
 	}
 	pfs.inoLocksMu.Lock()
 	leakedLocks := len(pfs.inoLocks)
@@ -554,15 +554,15 @@ func TestPosixConcurrentUnlinkBothHardlinksPreservesOpenFD(t *testing.T) {
 			t.Fatalf("Unlink r-hard2 failed: %v", err)
 		}
 
-		// Both directory links must be gone, yet the open FD must remain intact via OrphanTable.
+		// Both directory links must be gone, yet the open FD must remain intact via orphanTable.
 		if _, err := hfs.mem.Lookup(ctx, inofs.RootIno, "r-hard1"); !errors.Is(err, inofs.ErrNotFound) {
 			t.Fatalf("r-hard1 still exists: err=%v", err)
 		}
 		if _, err := hfs.mem.Lookup(ctx, subDir.Ino, "r-hard2"); !errors.Is(err, inofs.ErrNotFound) {
 			t.Fatalf("r-hard2 still exists: err=%v", err)
 		}
-		if !pfs.Orphans().Contains(attr.Ino) {
-			t.Fatalf("expected inode %d in OrphanTable after concurrent hardlink unlinks", attr.Ino)
+		if !pfs.orphans.contains(attr.Ino) {
+			t.Fatalf("expected inode %d in orphanTable after concurrent hardlink unlinks", attr.Ino)
 		}
 
 		got := make([]byte, 64)
@@ -583,8 +583,8 @@ func TestPosixConcurrentUnlinkBothHardlinksPreservesOpenFD(t *testing.T) {
 		if err := f.Release(ctx); err != nil {
 			t.Fatalf("release: %v", err)
 		}
-		if pfs.Orphans().Len() != 0 {
-			t.Fatalf("orphan leaked after release: len=%d", pfs.Orphans().Len())
+		if pfs.OrphanCount() != 0 {
+			t.Fatalf("orphan leaked after release: len=%d", pfs.OrphanCount())
 		}
 		pfs.inoLocksMu.Lock()
 		leaked := len(pfs.inoLocks)
@@ -650,8 +650,8 @@ func TestPosixConcurrentUnlinkBothHardlinksPreservesOpenFD(t *testing.T) {
 		if okCount != 1 || notFoundCount != 1 {
 			t.Fatalf("expected 1 nil + 1 ErrNotFound, got e1=%v e2=%v", e1, e2)
 		}
-		if !pfs.Orphans().Contains(attr.Ino) {
-			t.Fatalf("expected inode %d preserved in OrphanTable", attr.Ino)
+		if !pfs.orphans.contains(attr.Ino) {
+			t.Fatalf("expected inode %d preserved in orphanTable", attr.Ino)
 		}
 		buf := make([]byte, 32)
 		n, err := f.ReadAt(ctx, 0, buf)
@@ -659,7 +659,7 @@ func TestPosixConcurrentUnlinkBothHardlinksPreservesOpenFD(t *testing.T) {
 			t.Fatalf("ReadAt = %q err=%v", buf[:n], err)
 		}
 		_ = f.Release(ctx)
-		if pfs.Orphans().Len() != 0 {
+		if pfs.OrphanCount() != 0 {
 			t.Fatalf("orphan leaked after release")
 		}
 	})
@@ -738,9 +738,9 @@ func TestPosixConcurrentUnlinkAndOverwritingRenameHardlinksPreservesOpenFD(t *te
 			t.Fatalf("Rename onto r-hard2 failed: %v", err)
 		}
 
-		// Open FD on original inode must survive in OrphanTable with original content.
-		if !pfs.Orphans().Contains(attr.Ino) {
-			t.Fatalf("expected original inode %d detached into OrphanTable", attr.Ino)
+		// Open FD on original inode must survive in orphanTable with original content.
+		if !pfs.orphans.contains(attr.Ino) {
+			t.Fatalf("expected original inode %d detached into orphanTable", attr.Ino)
 		}
 		got := make([]byte, 64)
 		n, err := f.ReadAt(ctx, 0, got)
@@ -768,8 +768,8 @@ func TestPosixConcurrentUnlinkAndOverwritingRenameHardlinksPreservesOpenFD(t *te
 		if err := f.Release(ctx); err != nil {
 			t.Fatalf("release: %v", err)
 		}
-		if pfs.Orphans().Len() != 0 {
-			t.Fatalf("orphan leaked after release: len=%d", pfs.Orphans().Len())
+		if pfs.OrphanCount() != 0 {
+			t.Fatalf("orphan leaked after release: len=%d", pfs.OrphanCount())
 		}
 		pfs.inoLocksMu.Lock()
 		leaked := len(pfs.inoLocks)
@@ -836,8 +836,8 @@ func TestPosixConcurrentUnlinkAndOverwritingRenameHardlinksPreservesOpenFD(t *te
 			t.Fatalf("rename src-b -> link-b: %v", err)
 		}
 
-		if !pfs.Orphans().Contains(attr.Ino) {
-			t.Fatalf("expected inode %d preserved in OrphanTable", attr.Ino)
+		if !pfs.orphans.contains(attr.Ino) {
+			t.Fatalf("expected inode %d preserved in orphanTable", attr.Ino)
 		}
 		got := make([]byte, 32)
 		n, err := f.ReadAt(ctx, 0, got)
@@ -845,7 +845,7 @@ func TestPosixConcurrentUnlinkAndOverwritingRenameHardlinksPreservesOpenFD(t *te
 			t.Fatalf("open FD ReadAt = %q err=%v, want %q", got[:n], err, "keep-alive")
 		}
 		_ = f.Release(ctx)
-		if pfs.Orphans().Len() != 0 {
+		if pfs.OrphanCount() != 0 {
 			t.Fatalf("orphan leaked after release")
 		}
 	})

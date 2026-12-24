@@ -373,6 +373,13 @@ func buildV2MainRuntime(
 	if err != nil {
 		return nil, fmt.Errorf("fuse: v2 remote backend: %w", err)
 	}
+	var builtTop inofs.Filesystem = remoteFS
+	succeeded := false
+	defer func() {
+		if !succeeded && builtTop != nil {
+			_ = builtTop.Stop(context.Background())
+		}
+	}()
 
 	// Layer 2: Inode-keyed metadata, directory, and block read cache.
 	prefetchEnabled := cfg.ReadDirPrefetch
@@ -409,11 +416,12 @@ func buildV2MainRuntime(
 		Perf:                    sharedCounters,
 		Logger:                  logger.L(),
 	})
+	builtTop = cacheFS
 
 	// Layer 3: Writeback buffer with spill-to-disk and crash-recovery WAL (omitted when ReadOnly).
 	var (
 		dataLayer inofs.Filesystem = cacheFS
-		wbFS      *inofswb.WritebackFS
+		wbFS      *inofswb.FS
 	)
 	if !cfg.ReadOnly {
 		maxBatchCreates := cfg.WriteBackBatchMaxFiles
@@ -440,9 +448,9 @@ func buildV2MainRuntime(
 		}
 		// Legacy CLI defaults --commit-queue-max-pending=500 for the large-file
 		// CommitQueue while small-file bursts rode WriteBackCache (bounded only
-		// by WriteCacheSizeMB). V2 WritebackFS unifies both tracks under one
+		// by WriteCacheSizeMB). V2 writeback.FS unifies both tracks under one
 		// queue already bounded by MaxDirtyBytes/WriteCacheSizeMB/Budget, so
-		// map the untouched legacy default to 0 (WritebackFS default 4096) while
+		// map the untouched legacy default to 0 (writeback.FS default 4096) while
 		// honoring any other explicit cap.
 		commitQueueMaxPending := cfg.CommitQueueMaxPending
 		if commitQueueMaxPending == 500 {
@@ -464,13 +472,13 @@ func buildV2MainRuntime(
 			WriteCacheSizeMB:        wbCacheSizeMB,
 			WriteCacheFreeRatio:     cfg.WriteCacheFreeRatio,
 			Budget:                  memoryBudget,
-			Perf:                    sharedCounters,
 			Logger:                  logger.L(),
 		})
 		if err != nil {
 			return nil, fmt.Errorf("fuse: v2 writeback layer: %w", err)
 		}
 		dataLayer = wbFS
+		builtTop = dataLayer
 	}
 
 	// Layer 4: Single-mount POSIX semantics (deleted-open orphans, locks, xattrs, specials).
@@ -485,11 +493,12 @@ func buildV2MainRuntime(
 		DefaultGID:         &gid,
 		DefaultPermissions: defaultPermissions,
 	})
+	builtTop = posixFS
 
 	// Layer 5: Inode-native git workspaces (omitted when disabled or on LayerFS).
 	var (
 		topFS inofs.Filesystem = posixFS
-		gitFS *inofsgit.GitFS
+		gitFS *inofsgit.FS
 	)
 	if cfg.EnableGitWorkspaces && binding.LayerID == "" {
 		gitFS, err = inofsgit.New(topFS, inofsgit.Config{
@@ -508,10 +517,11 @@ func buildV2MainRuntime(
 			return nil, fmt.Errorf("fuse: v2 git layer: %w", err)
 		}
 		topFS = gitFS
+		builtTop = topFS
 	}
 
 	// Layer 6: Host-disk local overlay and transient SQLite -shm sidecar plane.
-	var localizeFS *inofsloc.LocalizeFS
+	var localizeFS *inofsloc.FS
 	if viewLocalRoot != "" {
 		locCfg := inofsloc.Config{
 			LocalRoot:                   viewLocalRoot,
@@ -532,7 +542,7 @@ func buildV2MainRuntime(
 		if cacheBase != "" && !cfg.ReadOnly {
 			transientRoot := transientOverlayRoot(cacheBase, readCacheHash)
 			if mkErr := os.MkdirAll(transientRoot, 0o700); mkErr != nil {
-				fmt.Fprintf(os.Stderr, "drive9: transient local overlay init failed: %v (continuing without)\n", mkErr)
+				logger.L().Warn("transient local overlay init failed; continuing without", zap.Error(mkErr))
 			} else {
 				locCfg.TransientRoot = transientRoot
 			}
@@ -542,6 +552,7 @@ func buildV2MainRuntime(
 			return nil, fmt.Errorf("fuse: v2 localize layer: %w", err)
 		}
 		topFS = localizeFS
+		builtTop = topFS
 	}
 
 	// Layer 7: Ultra-thin go-fuse RawFileSystem adapter wrapped by v2RuntimeFS.
@@ -579,6 +590,7 @@ func buildV2MainRuntime(
 		OnForget:           v2.onForget,
 	})
 
+	succeeded = true
 	return &mountRuntime{
 		binding:  binding,
 		rfs:      v2,
@@ -595,10 +607,10 @@ type v2RuntimeFS struct {
 	*adapter.Adapter
 
 	remote   *inofsremote.FS
-	wb       *inofswb.WritebackFS
-	posix    *inofsposix.PosixFS
-	git      *inofsgit.GitFS
-	localize *inofsloc.LocalizeFS
+	wb       *inofswb.FS
+	posix    *inofsposix.FS
+	git      *inofsgit.FS
+	localize *inofsloc.FS
 	perf     *perf.Counters
 	mountPt  string
 	rootTag  string
@@ -806,7 +818,7 @@ func (v *v2RuntimeFS) ViewSwitchPreflight() ReexecPreflightResult {
 		refuse("fuse_locks", "FUSE locks are held", n)
 	}
 	if v.posix != nil {
-		if n := v.posix.Orphans().Len(); n > 0 {
+		if n := v.posix.OrphanCount(); n > 0 {
 			refuse("orphans", "deleted-open orphan files exist", n)
 		}
 		if n := v.posix.SpecialCount(); n > 0 {

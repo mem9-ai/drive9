@@ -23,6 +23,7 @@ import (
 
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 	"github.com/mem9-ai/drive9/pkg/inofs"
+	"github.com/mem9-ai/drive9/pkg/inofs/internal/diskutil"
 )
 
 /* Bounded LRU Block Data Cache, Optional Disk L2, and Prefetcher */
@@ -43,8 +44,8 @@ const (
 var diskSessionFallbackSeq atomic.Uint64
 
 // diskFreeRatioFn probes host free-space ratio for diskBlockCache.
-// Tests may replace this hook before constructing CacheFS to simulate low disk space.
-var diskFreeRatioFn = hostDiskFreeRatio
+// Tests may replace this hook before constructing FS to simulate low disk space.
+var diskFreeRatioFn = diskutil.FreeRatio
 
 type blockKey struct {
 	ino      uint64
@@ -1460,7 +1461,7 @@ func (dc *diskBlockCache) removeEntryLocked(entry *diskBlockEntry) {
 
 /* Fetch With Singleflight and Generation Fencing */
 
-func (c *CacheFS) fetchBlock(ctx context.Context, ino uint64, blockIdx int64, recordPerf bool) (*blockBuf, error) {
+func (c *FS) fetchBlock(ctx context.Context, ino uint64, blockIdx int64, recordPerf bool) (*blockBuf, error) {
 	now := time.Now()
 	var knownRev int64
 	if attr, ok := c.meta.getAttr(ino, now); ok {
@@ -1484,7 +1485,7 @@ func (c *CacheFS) fetchBlock(ctx context.Context, ino uint64, blockIdx int64, re
 	return c.fetchBlockUncached(ctx, ino, blockIdx)
 }
 
-func (c *CacheFS) fetchBlockUncached(ctx context.Context, ino uint64, blockIdx int64) (*blockBuf, error) {
+func (c *FS) fetchBlockUncached(ctx context.Context, ino uint64, blockIdx int64) (*blockBuf, error) {
 	c.data.inflightMu.Lock()
 	key := c.data.currentInflightKeyLocked(ino, blockIdx)
 	if existing, ok := c.data.inflight[key]; ok {
@@ -1511,7 +1512,7 @@ func (c *CacheFS) fetchBlockUncached(ctx context.Context, ino uint64, blockIdx i
 	return c.finishInflight(key, flight, resBuf, resErr)
 }
 
-func (c *CacheFS) waitInflight(ctx context.Context, existing *inflightFetch) (*blockBuf, error) {
+func (c *FS) waitInflight(ctx context.Context, existing *inflightFetch) (*blockBuf, error) {
 	select {
 	case <-existing.done:
 		c.data.inflightMu.Lock()
@@ -1539,7 +1540,7 @@ func (c *CacheFS) waitInflight(ctx context.Context, existing *inflightFetch) (*b
 	}
 }
 
-func (c *CacheFS) finishInflight(key inflightKey, flight *inflightFetch, resBuf *blockBuf, resErr error) (*blockBuf, error) {
+func (c *FS) finishInflight(key inflightKey, flight *inflightFetch, resBuf *blockBuf, resErr error) (*blockBuf, error) {
 	c.data.inflightMu.Lock()
 	if c.data.inflight[key] == flight {
 		delete(c.data.inflight, key)
@@ -1562,7 +1563,7 @@ func (c *CacheFS) finishInflight(key inflightKey, flight *inflightFetch, resBuf 
 	return leaderBuf, resErr
 }
 
-func (c *CacheFS) loadBlockForSingleflight(ctx context.Context, key inflightKey) (*blockBuf, error) {
+func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey) (*blockBuf, error) {
 	ino := key.ino
 	blockIdx := key.blockIdx
 
@@ -1678,7 +1679,7 @@ func orderReadaheadBlocks(blocks []int64, bs int64) []int64 {
 	return out
 }
 
-func (c *CacheFS) maybeSpawnReadahead(ino uint64, firstBlock, lastBlock int64, lastLen int64) {
+func (c *FS) maybeSpawnReadahead(ino uint64, firstBlock, lastBlock int64, lastLen int64) {
 	var knownSize int64
 	if attr, ok := c.meta.getAttr(ino, time.Now()); ok && !attr.Virtual {
 		knownSize = attr.Size
@@ -1748,7 +1749,7 @@ func (c *CacheFS) maybeSpawnReadahead(ino uint64, firstBlock, lastBlock int64, l
 	}
 }
 
-func (c *CacheFS) runReadaheadWorker(ctx context.Context, ino uint64, bs int64) {
+func (c *FS) runReadaheadWorker(ctx context.Context, ino uint64, bs int64) {
 	defer func() {
 		c.data.raMu.Lock()
 		if st := c.data.raStates[ino]; st != nil {
@@ -1805,7 +1806,7 @@ func (c *CacheFS) runReadaheadWorker(ctx context.Context, ino uint64, bs int64) 
 	}
 }
 
-func (c *CacheFS) maybeSpawnReadDirPrefetch(entries []inofs.DirEntry, startGen uint64) {
+func (c *FS) maybeSpawnReadDirPrefetch(entries []inofs.DirEntry, startGen uint64) {
 	if !*c.cfg.PrefetchOnReadDir || !c.data.enabled() || c.cfg.PrefetchMaxFiles <= 0 {
 		return
 	}

@@ -29,12 +29,16 @@ type MemFS struct {
 }
 
 var (
-	_ Filesystem   = (*MemFS)(nil)
-	_ BatchCreator = (*MemFS)(nil)
-	_ BatchWriter  = (*MemFS)(nil)
-	_ BatchReader  = (*MemFS)(nil)
-	_ FallocateFS  = (*MemFS)(nil)
-	_ EventSource  = (*MemFS)(nil)
+	_ Filesystem     = (*MemFS)(nil)
+	_ BatchCreator   = (*MemFS)(nil)
+	_ BatchWriter    = (*MemFS)(nil)
+	_ BatchReader    = (*MemFS)(nil)
+	_ FallocateFS    = (*MemFS)(nil)
+	_ EventSource    = (*MemFS)(nil)
+	_ NodeIDResolver = (*MemFS)(nil)
+	_ DirStreamFS    = (*MemFS)(nil)
+	_ CopyRangeFS    = (*MemFS)(nil)
+	_ LseekFS        = (*MemFS)(nil)
 )
 
 // NewMemFS initializes an empty in-memory filesystem containing only RootIno.
@@ -983,28 +987,7 @@ func (m *MemFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limi
 	if err != nil {
 		return DirPage{}, err
 	}
-	start := 0
-	if cursor != "" {
-		idx, perr := strconv.Atoi(cursor)
-		if perr != nil || idx < 0 {
-			return DirPage{}, ErrInvalid
-		}
-		start = idx
-	}
-	if start >= len(entries) {
-		return DirPage{}, nil
-	}
-	end := len(entries)
-	if limit > 0 && start+limit < end {
-		end = start + limit
-	}
-	nextCursor := ""
-	if end < len(entries) {
-		nextCursor = strconv.Itoa(end)
-	}
-	page := make([]DirEntry, end-start)
-	copy(page, entries[start:end])
-	return DirPage{Entries: page, NextCursor: nextCursor}, nil
+	return PaginateDirEntries(entries, cursor, limit)
 }
 
 // CopyFileRange implements CopyRangeFS directly on MemFS byte slices.

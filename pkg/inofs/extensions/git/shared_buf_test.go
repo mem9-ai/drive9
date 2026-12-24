@@ -37,7 +37,7 @@ func readHandleAll(t *testing.T, f inofs.File) string {
 	return string(out)
 }
 
-func assertNoSharedBufs(t *testing.T, g *GitFS, budget *membudget.Budget) {
+func assertNoSharedBufs(t *testing.T, g *FS, budget *membudget.Budget) {
 	t.Helper()
 	g.bufMu.Lock()
 	n := len(g.inodeBufs)

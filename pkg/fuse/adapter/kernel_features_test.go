@@ -339,7 +339,7 @@ func TestAdapterZeroCopyReadResultFdOnLocalizeAndSpy(t *testing.T) {
 	}
 	spyAdapter.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: 42}, Fh: openOut.Fh})
 
-	// 2. End-to-end with LocalizeFS: full read, offset read, partial EOF read,
+	// 2. End-to-end with localize.FS: full read, offset read, partial EOF read,
 	// past-EOF read, and O_WRONLY RMW read.
 	mem := inofs.NewMemFS()
 	loc, err := localize.New(mem, localize.Config{
@@ -472,7 +472,7 @@ func TestAdapterCopyFileRangeAndLseek(t *testing.T) {
 		t.Fatalf("readonly CopyFileRange status = %v, want EROFS", st)
 	}
 
-	// Full CopyFileRange + Lseek through Adapter over LocalizeFS + MemFS.
+	// Full CopyFileRange + Lseek through Adapter over localize.FS + MemFS.
 	mem := inofs.NewMemFS()
 	loc, err := localize.New(mem, localize.Config{
 		LocalRoot:         t.TempDir(),

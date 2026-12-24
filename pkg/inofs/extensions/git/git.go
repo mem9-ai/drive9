@@ -51,7 +51,7 @@ type workspace struct {
 	treeLoaded     string
 	restoreWait    chan struct{}
 	restoreLatched bool
-	// lastCheckpoint is accessed under GitFS.ckptMu.
+	// lastCheckpoint is accessed under FS.ckptMu.
 	lastCheckpoint string
 }
 
@@ -243,13 +243,13 @@ type gitNode struct {
 	unlinked        bool
 }
 
-/* GitFS Middleware */
+/* FS Middleware */
 
-// GitFS wraps an inofs.Filesystem with inode-native git-workspace fast-clone
+// FS wraps an inofs.Filesystem with inode-native git-workspace fast-clone
 // support. When no git workspaces exist, every hot-path operation forwards
 // straight to Inner via a single atomic load with zero mutex contention or
 // allocations.
-type GitFS struct {
+type FS struct {
 	inofs.BaseFS
 
 	cfg         Config
@@ -290,6 +290,9 @@ type GitFS struct {
 	nodesByIno map[uint64]*gitNode
 	inoByPath  map[string]uint64
 
+	lockOwnersMu  sync.Mutex
+	gitLockOwners map[uint64]map[uint64]struct{}
+
 	backgroundMu sync.Mutex
 	backgroundWG sync.WaitGroup
 	background   map[*gitBackgroundTask]struct{}
@@ -319,36 +322,41 @@ type GitFS struct {
 }
 
 var (
-	_ inofs.Filesystem  = (*GitFS)(nil)
-	_ inofs.EventSource = (*GitFS)(nil)
-	_ inofs.FallocateFS = (*GitFS)(nil)
-	_ inofs.LseekFS     = (*GitFS)(nil)
-	_ inofs.CopyRangeFS = (*GitFS)(nil)
-	_ inofs.DirStreamFS = (*GitFS)(nil)
+	_ inofs.Filesystem  = (*FS)(nil)
+	_ inofs.EventSource = (*FS)(nil)
+	_ inofs.XattrFS     = (*FS)(nil)
+	_ inofs.SpecialFS   = (*FS)(nil)
+	_ inofs.LockFS      = (*FS)(nil)
+	_ inofs.FallocateFS = (*FS)(nil)
+	_ inofs.AccessFS    = (*FS)(nil)
+	_ inofs.LseekFS     = (*FS)(nil)
+	_ inofs.CopyRangeFS = (*FS)(nil)
+	_ inofs.DirStreamFS = (*FS)(nil)
 )
 
-// New constructs a GitFS wrapping inner with the provided configuration.
-func New(inner inofs.Filesystem, cfg Config) (*GitFS, error) {
+// New constructs a git FS wrapping inner with the provided configuration.
+func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 	if cfg.Client == nil {
 		return nil, errors.New("git: client is required")
 	}
 	cfg = cfg.withDefaults()
-	g := &GitFS{
-		BaseFS:       inofs.BaseFS{Inner: inner},
-		cfg:          cfg,
-		cl:           cfg.Client,
-		localRoot:    cfg.LocalRoot,
-		remoteRoot:   cfg.RemoteRoot,
-		syncPolicy:   cfg.SyncPolicy,
-		hub:          inofs.NewEventHub(),
-		budget:       cfg.Budget,
-		nextGitSeq:   1,
-		dirPaths:     map[uint64]string{inofs.RootIno: "/"},
-		nodesByIno:   make(map[uint64]*gitNode),
-		inoByPath:    make(map[string]uint64),
-		inodeBufs:    make(map[uint64]*sharedGitBuf),
-		bgRestoreSem: make(chan struct{}, 2),
-		blobCache:    make(map[string][]byte),
+	g := &FS{
+		BaseFS:        inofs.BaseFS{Inner: inner},
+		cfg:           cfg,
+		cl:            cfg.Client,
+		localRoot:     cfg.LocalRoot,
+		remoteRoot:    cfg.RemoteRoot,
+		syncPolicy:    cfg.SyncPolicy,
+		hub:           inofs.NewEventHub(),
+		budget:        cfg.Budget,
+		nextGitSeq:    1,
+		dirPaths:      map[uint64]string{inofs.RootIno: "/"},
+		nodesByIno:    make(map[uint64]*gitNode),
+		inoByPath:     make(map[string]uint64),
+		gitLockOwners: make(map[uint64]map[uint64]struct{}),
+		inodeBufs:     make(map[uint64]*sharedGitBuf),
+		bgRestoreSem:  make(chan struct{}, 2),
+		blobCache:     make(map[string][]byte),
 	}
 	if g.localRoot != "" {
 		g.checkpoints = debounce.NewFlushDebouncer(cfg.CheckpointDebounce)
@@ -367,23 +375,23 @@ func New(inner inofs.Filesystem, cfg Config) (*GitFS, error) {
 }
 
 // HasWorkspaces reports whether any git workspaces are currently discovered.
-func (g *GitFS) HasWorkspaces() bool {
+func (g *FS) HasWorkspaces() bool {
 	if g == nil {
 		return false
 	}
 	return g.hasWorkspaces.Load()
 }
 
-// Subscribe registers an inode cache invalidation subscriber on GitFS's EventHub.
-func (g *GitFS) Subscribe(fn func(inofs.CacheEvent)) func() {
+// Subscribe registers an inode cache invalidation subscriber on FS's EventHub.
+func (g *FS) Subscribe(fn func(inofs.CacheEvent)) func() {
 	if g == nil || g.hub == nil {
 		return func() {}
 	}
 	return g.hub.Subscribe(fn)
 }
 
-// EventHub returns GitFS's cache invalidation hub.
-func (g *GitFS) EventHub() *inofs.EventHub {
+// EventHub returns FS's cache invalidation hub.
+func (g *FS) EventHub() *inofs.EventHub {
 	if g == nil {
 		return nil
 	}
@@ -392,7 +400,7 @@ func (g *GitFS) EventHub() *inofs.EventHub {
 
 // SetMemoryBudget updates the process-wide memory budget charged by workspace
 // handle write buffers.
-func (g *GitFS) SetMemoryBudget(b *membudget.Budget) {
+func (g *FS) SetMemoryBudget(b *membudget.Budget) {
 	if g == nil {
 		return
 	}
@@ -401,14 +409,14 @@ func (g *GitFS) SetMemoryBudget(b *membudget.Budget) {
 	g.budgetMu.Unlock()
 }
 
-func (g *GitFS) currentBudget() *membudget.Budget {
+func (g *FS) currentBudget() *membudget.Budget {
 	g.budgetMu.RLock()
 	b := g.budget
 	g.budgetMu.RUnlock()
 	return b
 }
 
-func (g *GitFS) onInnerEvent(ev inofs.CacheEvent) {
+func (g *FS) onInnerEvent(ev inofs.CacheEvent) {
 	if ev.Kind == inofs.EventResetAll {
 		g.mu.Lock()
 		g.loaded = false
@@ -425,7 +433,7 @@ func (g *GitFS) onInnerEvent(ev inofs.CacheEvent) {
 	}
 }
 
-func (g *GitFS) emitEvent(ev inofs.CacheEvent) {
+func (g *FS) emitEvent(ev inofs.CacheEvent) {
 	if g.hub != nil {
 		g.hub.Publish(ev)
 	}
@@ -435,14 +443,14 @@ func (g *GitFS) emitEvent(ev inofs.CacheEvent) {
 
 // RoutesLocal reports view paths that must land on the local overlay
 // (<LocalRoot>/overlay) rather than remote storage.
-func (g *GitFS) RoutesLocal(viewPath string) bool {
+func (g *FS) RoutesLocal(viewPath string) bool {
 	return g.RoutesLocalCtx(context.Background(), viewPath)
 }
 
 // RoutesLocalCtx reports view paths the git workspace plane declares local
 // (<wsRoot>/.git and <wsRoot>/.git/...), returning false immediately via an
 // atomic load when no workspaces exist.
-func (g *GitFS) RoutesLocalCtx(ctx context.Context, viewPath string) bool {
+func (g *FS) RoutesLocalCtx(ctx context.Context, viewPath string) bool {
 	if g == nil || !pathHasGitDirSegment(viewPath) {
 		return false
 	}
@@ -494,7 +502,7 @@ func (g *GitFS) RoutesLocalCtx(ctx context.Context, viewPath string) bool {
 
 // Start initializes Inner, discovers any active git workspaces under
 // RemoteRoot, and launches the periodic workspace rescan loop.
-func (g *GitFS) Start(ctx context.Context) error {
+func (g *FS) Start(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -543,7 +551,7 @@ func (g *GitFS) Start(ctx context.Context) error {
 // Drain commits all dirty workspace handles and pending writeback overlays,
 // flushes debounced .git checkpoints, persists local .git state, and drains
 // Inner.
-func (g *GitFS) Drain(ctx context.Context) error {
+func (g *FS) Drain(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -570,7 +578,7 @@ func (g *GitFS) Drain(ctx context.Context) error {
 
 // Reload forces a synchronous refresh of the git workspace list, overlays, and
 // HEAD trees.
-func (g *GitFS) Reload(ctx context.Context) {
+func (g *FS) Reload(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -581,7 +589,7 @@ func (g *GitFS) Reload(ctx context.Context) {
 	g.refreshWorkspaces(ctx, true)
 }
 
-func (g *GitFS) reloadIfStale(ctx context.Context) {
+func (g *FS) reloadIfStale(ctx context.Context) {
 	g.mu.RLock()
 	stale := !g.loaded || time.Since(g.lastListAt) >= g.cfg.DiscoveryWindow
 	g.mu.RUnlock()
@@ -591,7 +599,7 @@ func (g *GitFS) reloadIfStale(ctx context.Context) {
 	g.refreshWorkspaces(ctx, false)
 }
 
-func (g *GitFS) tryArmFromLocalSignals() bool {
+func (g *FS) tryArmFromLocalSignals() bool {
 	if g.localRoot == "" {
 		return false
 	}
@@ -621,7 +629,7 @@ func (g *GitFS) tryArmFromLocalSignals() bool {
 	return false
 }
 
-func (g *GitFS) maybeRescanRemoteIndex(ctx context.Context) bool {
+func (g *FS) maybeRescanRemoteIndex(ctx context.Context) bool {
 	g.mu.RLock()
 	lastScan := g.indexScanAt
 	prevRev := g.indexRevision
@@ -647,7 +655,7 @@ func (g *GitFS) maybeRescanRemoteIndex(ctx context.Context) bool {
 	return advanced
 }
 
-func (g *GitFS) refreshWorkspaces(ctx context.Context, forced bool) {
+func (g *FS) refreshWorkspaces(ctx context.Context, forced bool) {
 	g.ensureMu.Lock()
 	g.mu.Lock()
 	if g.forceNext {
@@ -740,7 +748,7 @@ func (g *GitFS) refreshWorkspaces(ctx context.Context, forced bool) {
 	}
 }
 
-func (g *GitFS) refreshTree(ctx context.Context, w *workspace, forced bool) {
+func (g *FS) refreshTree(ctx context.Context, w *workspace, forced bool) {
 	head := w.head()
 	if head == "" {
 		return
@@ -757,7 +765,7 @@ func (g *GitFS) refreshTree(ctx context.Context, w *workspace, forced bool) {
 
 /* Workspace Path Resolution */
 
-func (g *GitFS) localPathOf(remote string) (string, bool) {
+func (g *FS) localPathOf(remote string) (string, bool) {
 	p := strings.TrimSuffix(strings.TrimSpace(remote), "/")
 	if p == "" {
 		p = "/"
@@ -778,7 +786,7 @@ func (g *GitFS) localPathOf(remote string) (string, bool) {
 	return "", false
 }
 
-func (g *GitFS) remotePathOf(viewPath string) string {
+func (g *FS) remotePathOf(viewPath string) string {
 	root := g.remoteRoot
 	if root == "" || root == "/" {
 		return viewPath
@@ -789,7 +797,7 @@ func (g *GitFS) remotePathOf(viewPath string) string {
 	return root + viewPath
 }
 
-func (g *GitFS) workspaceByID(id string) *workspace {
+func (g *FS) workspaceByID(id string) *workspace {
 	if id == "" {
 		return nil
 	}
@@ -798,7 +806,7 @@ func (g *GitFS) workspaceByID(id string) *workspace {
 	return g.workspaceByIDLocked(id)
 }
 
-func (g *GitFS) workspaceByIDLocked(id string) *workspace {
+func (g *FS) workspaceByIDLocked(id string) *workspace {
 	if id == "" {
 		return nil
 	}
@@ -810,7 +818,7 @@ func (g *GitFS) workspaceByIDLocked(id string) *workspace {
 	return nil
 }
 
-func (g *GitFS) withRegistryReadLock(fn func() error) error {
+func (g *FS) withRegistryReadLock(fn func() error) error {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return fn()
@@ -818,7 +826,7 @@ func (g *GitFS) withRegistryReadLock(fn func() error) error {
 
 // workspaceFor returns the workspace whose root is the longest prefix of
 // viewPath, plus the workspace-relative path (no leading slash).
-func (g *GitFS) workspaceFor(viewPath string) (*workspace, string, bool) {
+func (g *FS) workspaceFor(viewPath string) (*workspace, string, bool) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	var best *workspace
@@ -845,7 +853,7 @@ func (g *GitFS) workspaceFor(viewPath string) (*workspace, string, bool) {
 
 // workspaceChildDirs returns sorted immediate child directory names under
 // dirPath that are either a workspace root or an ancestor of a workspace root.
-func (g *GitFS) workspaceChildDirs(dirPath string) []string {
+func (g *FS) workspaceChildDirs(dirPath string) []string {
 	dirPath = canonicalViewPath(dirPath)
 	g.mu.RLock()
 	defer g.mu.RUnlock()
@@ -887,7 +895,7 @@ func (g *GitFS) workspaceChildDirs(dirPath string) []string {
 
 // isWorkspaceAncestor reports whether viewPath is a strict ancestor of at least
 // one discovered workspace root.
-func (g *GitFS) isWorkspaceAncestor(viewPath string) bool {
+func (g *FS) isWorkspaceAncestor(viewPath string) bool {
 	viewPath = canonicalViewPath(viewPath)
 	if viewPath == "/" {
 		return g.hasWorkspaces.Load()
@@ -905,7 +913,7 @@ func (g *GitFS) isWorkspaceAncestor(viewPath string) bool {
 
 /* Inode and Directory Path Table Helpers */
 
-func (g *GitFS) dirPathOf(dirIno uint64) (string, bool) {
+func (g *FS) dirPathOf(dirIno uint64) (string, bool) {
 	if dirIno == inofs.RootIno {
 		return "/", true
 	}
@@ -915,7 +923,7 @@ func (g *GitFS) dirPathOf(dirIno uint64) (string, bool) {
 	return p, ok
 }
 
-func (g *GitFS) recordDirPath(dirIno uint64, viewPath string) {
+func (g *FS) recordDirPath(dirIno uint64, viewPath string) {
 	if dirIno == 0 || viewPath == "" {
 		return
 	}
@@ -925,7 +933,7 @@ func (g *GitFS) recordDirPath(dirIno uint64, viewPath string) {
 	g.nodeMu.Unlock()
 }
 
-func (g *GitFS) nodeForIno(ino uint64) (*gitNode, bool) {
+func (g *FS) nodeForIno(ino uint64) (*gitNode, bool) {
 	g.nodeMu.RLock()
 	n, ok := g.nodesByIno[ino]
 	if !ok {
@@ -937,7 +945,7 @@ func (g *GitFS) nodeForIno(ino uint64) (*gitNode, bool) {
 	return &cp, true
 }
 
-func (g *GitFS) inoForPath(viewPath string) (uint64, bool) {
+func (g *FS) inoForPath(viewPath string) (uint64, bool) {
 	viewPath = canonicalViewPath(viewPath)
 	if viewPath == "/" {
 		return inofs.RootIno, true
@@ -951,7 +959,7 @@ func (g *GitFS) inoForPath(viewPath string) (uint64, bool) {
 // internWorkspaceNode returns the stable inode for viewPath inside workspace w,
 // allocating a GitInoBit inode if none exists yet. If innerIno is non-zero, it
 // is associated with the node (or used directly if no inode is bound yet).
-func (g *GitFS) internWorkspaceNode(wsID, rel, viewPath string, isDir bool, innerIno uint64, virtualAncestor bool) uint64 {
+func (g *FS) internWorkspaceNode(wsID, rel, viewPath string, isDir bool, innerIno uint64, virtualAncestor bool) uint64 {
 	viewPath = canonicalViewPath(viewPath)
 	if viewPath == "/" {
 		return inofs.RootIno
@@ -980,7 +988,7 @@ func (g *GitFS) internWorkspaceNode(wsID, rel, viewPath string, isDir bool, inne
 	if innerIno != 0 && !IsGitIno(innerIno) {
 		ino = innerIno
 	} else {
-		ino = GitInoBit | g.nextGitSeq
+		ino = inofs.GitInoBase | g.nextGitSeq
 		g.nextGitSeq++
 	}
 	n := &gitNode{
@@ -999,7 +1007,7 @@ func (g *GitFS) internWorkspaceNode(wsID, rel, viewPath string, isDir bool, inne
 	return ino
 }
 
-func (g *GitFS) unlinkPathMapping(viewPath string) uint64 {
+func (g *FS) unlinkPathMapping(viewPath string) uint64 {
 	viewPath = canonicalViewPath(viewPath)
 	g.nodeMu.Lock()
 	defer g.nodeMu.Unlock()
@@ -1015,7 +1023,7 @@ func (g *GitFS) unlinkPathMapping(viewPath string) uint64 {
 	return ino
 }
 
-func (g *GitFS) renamePathMapping(oldViewPath, newViewPath, wsID, newRel string, isDir bool) (movedIno, replacedIno uint64) {
+func (g *FS) renamePathMapping(oldViewPath, newViewPath, wsID, newRel string, isDir bool) (movedIno, replacedIno uint64) {
 	oldViewPath = canonicalViewPath(oldViewPath)
 	newViewPath = canonicalViewPath(newViewPath)
 	g.nodeMu.Lock()

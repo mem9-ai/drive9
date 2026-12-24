@@ -43,7 +43,7 @@ const (
 )
 
 // Config tunes metadata TTLs, data block sizing, prefetching, and integration
-// hooks for CacheFS. Zero values select sensible defaults. Negative metadata
+// hooks for FS. Zero values select sensible defaults. Negative metadata
 // TTLs or sizes disable the corresponding tier; a negative DataTTL disables
 // time-based expiry for cached data blocks (leaving revision, event, local
 // mutation, and LRU/budget invalidation active).

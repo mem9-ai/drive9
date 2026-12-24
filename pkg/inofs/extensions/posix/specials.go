@@ -10,16 +10,16 @@ import (
 
 /* Mount-Local Special Files (FIFOs, Sockets, Devices) */
 
-// SpecialInoBase reserves inode numbers [1<<60, 1<<61) for mount-local special
-// files (disjoint from writeback.TempInoBit = 1<<62).
+// SpecialInoBase and SpecialInoEnd mirror the central POSIX special inode
+// partition [inofs.SpecialInoBase, inofs.SpecialInoEnd).
 const (
-	SpecialInoBase uint64 = 1 << 60
-	SpecialInoEnd  uint64 = 1 << 61
+	SpecialInoBase uint64 = inofs.SpecialInoBase
+	SpecialInoEnd  uint64 = inofs.SpecialInoEnd
 )
 
 // IsSpecialIno reports whether ino belongs to a mount-local special node.
 func IsSpecialIno(ino uint64) bool {
-	return ino >= SpecialInoBase && ino < SpecialInoEnd
+	return inofs.IsSpecialIno(ino)
 }
 
 func isSpecialKind(k inofs.NodeKind) bool {
@@ -45,7 +45,7 @@ type specialTable struct {
 
 func newSpecialTable() *specialTable {
 	return &specialTable{
-		nextIno: SpecialInoBase,
+		nextIno: inofs.SpecialInoBase,
 		byIno:   make(map[uint64]*inofs.Attr),
 		dentry:  make(map[specialKey]uint64),
 	}
@@ -72,6 +72,9 @@ func (s *specialTable) insert(parent uint64, name string, kind inofs.NodeKind, m
 	k := specialKey{parent: parent, name: name}
 	if _, exists := s.dentry[k]; exists {
 		return inofs.Attr{}, inofs.ErrExist
+	}
+	if s.nextIno >= inofs.SpecialInoEnd {
+		return inofs.Attr{}, inofs.ErrNoSpace
 	}
 	now := time.Now()
 	ino := s.nextIno

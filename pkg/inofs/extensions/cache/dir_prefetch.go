@@ -111,7 +111,7 @@ func (p *lookupDirPrefetcher) reset() {
 	p.mu.Unlock()
 }
 
-func (c *CacheFS) noteLookupMiss(parentIno uint64, name string) {
+func (c *FS) noteLookupMiss(parentIno uint64, name string) {
 	if c.dirPrefetch == nil || c.cfg.DisableLookupDirPrefetch || !c.meta.dirEnabled() {
 		return
 	}
