@@ -622,6 +622,8 @@ fn batch_routes_mounts_journals_and_percent_encoded_paths() {
     let bwv: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(bwv["results"][0]["status"], 200);
     assert_eq!(bwv["results"][1]["status"], 200);
+    assert!(bwv["results"][0]["resource_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(bwv["results"][1]["resource_id"].as_str().is_some_and(|s| !s.is_empty()));
 
     let bs = br#"{"paths":["/b/a.txt","/b/missing.txt"],"include_checksum":true}"#;
     let (st, _, b) = http(&addr, req("POST", "/v1/fs:batch-stat", Some(&auth), &[], bs), bs);
@@ -630,6 +632,7 @@ fn batch_routes_mounts_journals_and_percent_encoded_paths() {
     assert_eq!(bsv["results"][0]["status"], 200);
     assert_eq!(bsv["results"][0]["mode"], 416);
     assert_eq!(bsv["results"][0]["checksum_sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(bsv["results"][0]["resource_id"], bwv["results"][0]["resource_id"]);
     assert_eq!(bsv["results"][1]["status"], 404);
 
     let br = br#"{"paths":["/b/a.txt","/b/b.txt"],"max_bytes":8}"#;
@@ -1765,6 +1768,145 @@ fn setmeta_conditional_atomic_and_concurrent_replacement() {
 
     let live = t.get_node("/doc.md").unwrap();
     assert_eq!(live.description, "replacement-must-survive");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn conditional_delete_file_if_match_contract() {
+    let dir = tmpdir("if-match");
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let body = b"original";
+    let (st, _, b) = http(&addr, req("PUT", "/v1/fs/match.txt", Some(&auth), &[], body), body);
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+    let created: Value = serde_json::from_slice(&b).unwrap();
+    let original_id = created["resource_id"].as_str().unwrap().to_string();
+    assert!(!original_id.is_empty());
+
+    // Missing, empty, duplicate, and comma-bearing headers fail closed.
+    let (st, _, b) = http(&addr, req("DELETE", "/v1/fs/match.txt?kind=file-if-match", Some(&auth), &[], &[]), &[]);
+    assert_eq!(st, 400);
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["code"], "invalid_expected_resource");
+
+    let (st, _, b) = http(
+        &addr,
+        req("DELETE", "/v1/fs/match.txt?kind=file-if-match", Some(&auth), &[("X-Dat9-Expected-Resource", "")], &[]),
+        &[],
+    );
+    assert_eq!(st, 400);
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["code"], "invalid_expected_resource");
+
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "DELETE",
+            "/v1/fs/match.txt?kind=file-if-match",
+            Some(&auth),
+            &[("X-Dat9-Expected-Resource", original_id.as_str()), ("X-Dat9-Expected-Resource", original_id.as_str())],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 400);
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["code"], "invalid_expected_resource");
+
+    let (st, _, b) = http(
+        &addr,
+        req("DELETE", "/v1/fs/match.txt?kind=file-if-match", Some(&auth), &[("X-Dat9-Expected-Resource", "old,new")], &[]),
+        &[],
+    );
+    assert_eq!(st, 400);
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["code"], "invalid_expected_resource");
+
+    let (st, _, _) = http(
+        &addr,
+        req(
+            "DELETE",
+            "/v1/fs/match.txt?kind=file&kind=file-if-match",
+            Some(&auth),
+            &[("X-Dat9-Expected-Resource", original_id.as_str())],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 400);
+
+    let (st, _, _) = http(
+        &addr,
+        req(
+            "DELETE",
+            "/v1/fs/match.txt?kind=file-if-match&recursive=1",
+            Some(&auth),
+            &[("X-Dat9-Expected-Resource", original_id.as_str())],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 400);
+
+    let (st, _, _) = http(&addr, req("GET", "/v1/fs/match.txt", Some(&auth), &[], &[]), &[]);
+    assert_eq!(st, 200);
+
+    // A directory is a resource mismatch, not a path miss.
+    let (st, _, _) = http(&addr, req("POST", "/v1/fs/dir?mkdir=1", Some(&auth), &[], &[]), &[]);
+    assert_eq!(st, 200);
+    let (st, _, b) = http(
+        &addr,
+        req("DELETE", "/v1/fs/dir?kind=file-if-match", Some(&auth), &[("X-Dat9-Expected-Resource", original_id.as_str())], &[]),
+        &[],
+    );
+    assert_eq!(st, 409);
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["code"], "RESOURCE_MISMATCH");
+
+    // Matching resource deletes; a second delete is a typed path miss.
+    let (st, _, _) = http(
+        &addr,
+        req("DELETE", "/v1/fs/match.txt?kind=file-if-match", Some(&auth), &[("X-Dat9-Expected-Resource", original_id.as_str())], &[]),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let (st, _, b) = http(
+        &addr,
+        req("DELETE", "/v1/fs/match.txt?kind=file-if-match", Some(&auth), &[("X-Dat9-Expected-Resource", original_id.as_str())], &[]),
+        &[],
+    );
+    assert_eq!(st, 404);
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["code"], "PATH_NOT_FOUND");
+
+    // Recreate under the same path; the old identity must not delete it.
+    let replacement = b"replacement";
+    let (st, _, b) = http(&addr, req("PUT", "/v1/fs/match.txt", Some(&auth), &[], replacement), replacement);
+    assert_eq!(st, 200);
+    let created: Value = serde_json::from_slice(&b).unwrap();
+    let replacement_id = created["resource_id"].as_str().unwrap().to_string();
+    assert_ne!(replacement_id, original_id);
+    let (st, _, b) = http(
+        &addr,
+        req("DELETE", "/v1/fs/match.txt?kind=file-if-match", Some(&auth), &[("X-Dat9-Expected-Resource", original_id.as_str())], &[]),
+        &[],
+    );
+    assert_eq!(st, 409);
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["code"], "RESOURCE_MISMATCH");
+    let (st, _, b) = http(&addr, req("GET", "/v1/fs/match.txt", Some(&auth), &[], &[]), &[]);
+    assert_eq!(st, 200);
+    assert_eq!(b, replacement);
+
+    let (st, _, _) = http(
+        &addr,
+        req("DELETE", "/v1/fs/match.txt?kind=file-if-match", Some(&auth), &[("X-Dat9-Expected-Resource", replacement_id.as_str())], &[]),
+        &[],
+    );
+    assert_eq!(st, 200);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

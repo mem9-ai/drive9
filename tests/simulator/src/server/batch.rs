@@ -278,7 +278,7 @@ pub async fn batch_write(
             continue;
         }
         match t.put_file(&canon, &bytes, exp) {
-            Ok((rev, _inode)) => {
+            Ok((rev, inode)) => {
                 if has_mode {
                     let _ = t.set_mode(&canon, mode);
                 }
@@ -287,6 +287,7 @@ pub async fn batch_write(
                     "path": raw_path,
                     "status": 200,
                     "revision": rev,
+                    "resource_id": inode,
                 }));
             }
             Err(StoreError::PathConflict) => {

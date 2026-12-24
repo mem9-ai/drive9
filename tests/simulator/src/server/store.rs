@@ -156,6 +156,7 @@ pub fn matches_etag(header_raw: &str, etag: &str) -> bool {
 #[derive(Debug)]
 pub enum StoreError {
     NotFound,
+    ResourceMismatch,
     PathConflict,
     InvalidPath(String),
     S3(String),
@@ -812,6 +813,27 @@ impl TenantDb {
         let conn = self.db.lock().unwrap();
         let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
         Self::delete_tree_conn(&tx, p)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Atomically delete a non-directory node only when its inode matches expected.
+    pub fn delete_file_if_match(&self, p: &str, expected: &str) -> Result<(), StoreError> {
+        let conn = self.db.lock().unwrap();
+        let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+        let (path, node) = match Self::get_node_conn(&tx, p) {
+            Ok(node) => (p.to_string(), node),
+            Err(StoreError::NotFound) if !p.ends_with('/') => {
+                let slashed = format!("{p}/");
+                let node = Self::get_node_conn(&tx, &slashed)?;
+                (slashed, node)
+            }
+            Err(err) => return Err(err),
+        };
+        if node.is_dir() || node.inode != expected {
+            return Err(StoreError::ResourceMismatch);
+        }
+        Self::delete_tree_conn(&tx, &path)?;
         tx.commit().map_err(map_sqlite_err)?;
         Ok(())
     }
