@@ -490,14 +490,6 @@ func (h *Handler) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, e
 			// same path cannot establish a replacement mapping before
 			// ForgetPath runs (same lock order as tryRenameOverOpen).
 			defer unlock()
-			if op.DeferredUnlinkID != nil && *op.DeferredUnlinkID == "" && !op.DeferredUnlinkNeverPublished {
-				// Extent creates do not carry conditional-delete receipts yet;
-				// preserve main's path-delete behavior instead of handing Core
-				// an empty identity (full identity handoff stays in #1212).
-				cp := *op
-				cp.DeferredUnlinkID = nil
-				op = &cp
-			}
 			res, err := next(ctx, op)
 			if err == nil || errors.Is(err, client.ErrResourceMismatch) {
 				h.classic.forget(op.Path)
@@ -1429,6 +1421,8 @@ type engineHandle struct {
 	fh     uint64
 	caller fs.Caller
 	vctx   vfs.LogContext
+	// createdResourceID is captured before Release retires the bridge state.
+	createdResourceID string
 	// released is set (under Handler.mu) by the Release that is retiring
 	// this handle. It makes the "am I the last close" decision atomic: two
 	// concurrent releases each mark themselves and then count the handles
@@ -1439,6 +1433,39 @@ type engineHandle struct {
 	// kernel FUSE_FLUSH -> FUSE_RELEASE dispatch grace window without stalling
 	// rmdir when a duplicated fd closed only one reference.
 	flushedAtNano atomic.Int64
+}
+
+func (e *engineHandle) CreatedResourceID() string {
+	if e == nil {
+		return ""
+	}
+	if e.plane != nil {
+		e.plane.mu.Lock()
+		id := e.createdResourceID
+		e.plane.mu.Unlock()
+		if id != "" {
+			return id
+		}
+	}
+	if e.plane == nil || e.plane.opts.Engine == nil || e.plane.opts.Engine.Bridge == nil {
+		return ""
+	}
+	return e.plane.opts.Engine.Bridge.publicationIdentity(e.ino)
+}
+
+func (e *engineHandle) captureCreatedResourceID() {
+	if e == nil || e.plane == nil || e.plane.opts.Engine == nil || e.plane.opts.Engine.Bridge == nil {
+		return
+	}
+	id := e.plane.opts.Engine.Bridge.publicationIdentity(e.ino)
+	if id == "" {
+		return
+	}
+	e.plane.mu.Lock()
+	if e.createdResourceID == "" {
+		e.createdResourceID = id
+	}
+	e.plane.mu.Unlock()
 }
 
 const sentinelFlushDispatchGrace = 25 * time.Millisecond
@@ -1679,6 +1706,7 @@ func (e *engineHandle) Release(ctx context.Context) error {
 	} else {
 		landErr = e.plane.opts.Engine.FlushFile(ctx, uint64(e.ino))
 	}
+	e.captureCreatedResourceID()
 	e.plane.release(e)
 	return landErr
 }

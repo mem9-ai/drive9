@@ -917,6 +917,53 @@ func (f *FS) runDeferredUnlinkLocked(parentCtx context.Context, pending *deferre
 	return nil
 }
 
+func handleCreatedResource(h fs.Handle) string {
+	for i := 0; h != nil && i < 8; i++ {
+		if hr, ok := h.(fs.HandleCreatedResource); ok {
+			if id := hr.CreatedResourceID(); id != "" {
+				return id
+			}
+		}
+		switch u := h.(type) {
+		case interface{ UnwrapHandle() fs.Handle }:
+			h = u.UnwrapHandle()
+		case interface{ Unwrap() fs.Handle }:
+			h = u.Unwrap()
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+// recordCreatedResource binds a handle's own creation receipt to the original
+// inode, including a deferred unlink whose path has already been removed.
+func (f *FS) recordCreatedResource(path string, ino uint64, id string) {
+	if id == "" || ino == 0 {
+		return
+	}
+	f.inodes.adoptCreatedResource(path, ino, id)
+	f.mu.Lock()
+	var pending []*deferredUnlink
+	for _, entry := range f.deferredUnlinks {
+		if entry != nil && entry.ino == ino {
+			pending = append(pending, entry)
+		}
+	}
+	f.mu.Unlock()
+	for _, entry := range pending {
+		entry.lock()
+		f.mu.Lock()
+		current := f.deferredUnlinks[entry.path] == entry
+		f.mu.Unlock()
+		if current && entry.resourceID == "" {
+			entry.resourceID = id
+			entry.neverPublished = false
+		}
+		entry.unlock()
+	}
+}
+
 // flushDeferredUnlink lands a postponed deletion now: a fresh creator of
 // the same name (create/mkdir/mknod/symlink/link/rename target) must not
 // collide with the old entry's not-yet-deleted remote inode.
@@ -2902,6 +2949,17 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 				pending.resourceID = entry.createdResourceID
 			}
 		}
+		if pending.resourceID == "" && iok {
+			for _, h := range f.openIdx.SnapshotPath(child) {
+				if h == nil || h.ino != ino {
+					continue
+				}
+				if id := handleCreatedResource(h.h); id != "" {
+					pending.resourceID = id
+					break
+				}
+			}
+		}
 		if pending.resourceID != "" {
 			pending.neverPublished = false
 		}
@@ -2911,14 +2969,22 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 		} else {
 			f.openIdx.UnlinkPath(child)
 		}
-		siblings := f.inodes.SurvivingAliases(child)
-		f.inodes.RemoveLinkPreserve(child)
-		f.dropSiblingRows(child, siblings)
+		// Register before detaching the path so a concurrent Release's receipt
+		// either lands in the inode entry (re-read here) or waits on pending.lock.
 		if iok {
 			f.mu.Lock()
 			f.deferredUnlinks[child] = pending
 			f.mu.Unlock()
+			if pending.resourceID == "" {
+				if entry, ok := f.inodes.GetEntry(ino); ok && entry.createdResourceID != "" {
+					pending.resourceID = entry.createdResourceID
+					pending.neverPublished = false
+				}
+			}
 		}
+		siblings := f.inodes.SurvivingAliases(child)
+		f.inodes.RemoveLinkPreserve(child)
+		f.dropSiblingRows(child, siblings)
 		for _, h := range f.chain.Handlers() {
 			if survivor != "" {
 				if rt, ok := h.(interface{ RetargetPath(string, string) }); ok {
@@ -4138,12 +4204,17 @@ func (f *FS) Release(cancel <-chan struct{}, input *gofuse.ReleaseIn) {
 	if h, ok := f.handles.drop(input.Fh); ok {
 		h.releasing.Store(true)
 		var rerr error
+		var createdID string
 		start := time.Now()
 		if h.h != nil {
 			unlock := f.pathLocks.HandleLock(input.Fh)
 			rerr = h.h.Release(ctx)
 			f.noteWriteError(rerr)
+			createdID = handleCreatedResource(h.h)
 			unlock()
+		}
+		if createdID != "" {
+			f.recordCreatedResource(h.path, h.ino, createdID)
 		}
 		f.openIdx.Remove(h)
 		f.recordHandleOp(fs.OpRelease, start, rerr, 0)

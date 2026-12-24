@@ -15,6 +15,7 @@ import (
 
 	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
 
@@ -623,6 +624,176 @@ func TestSyncCreateLostPutResponseStaysPending(t *testing.T) {
 			}
 			if node, ok := b.Node(path); !ok || string(node.Data) != "original" || b.ObjectID(path) != remoteID {
 				t.Fatalf("remote original changed: node=%+v id=%q want=%q", node, b.ObjectID(path), remoteID)
+			}
+		})
+	}
+}
+
+func TestLostCreateDefaultChainPreservesPeer(t *testing.T) {
+	for _, policy := range []string{"write-sync", "close-sync"} {
+		t.Run(policy, func(t *testing.T) {
+			const path = "/file"
+			b := testbackend.NewBackend()
+			var puts, deletes atomic.Int32
+			var armCommit502 atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v1/status":
+					_, _ = w.Write([]byte(`{"status":"active","inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true,"extent_content_layout_v2":true,"completion_identity_v1":true}}`))
+					return
+				case r.Method == http.MethodPut && r.URL.Path == "/v1/fs"+path:
+					puts.Add(1)
+					if r.Header.Get("X-Dat9-Expected-Revision") != "0" {
+						t.Errorf("PUT is missing its create-only precondition: %q", r.Header.Get("X-Dat9-Expected-Revision"))
+					}
+					if armCommit502.CompareAndSwap(true, false) {
+						rec := httptest.NewRecorder()
+						b.ServeHTTP(rec, r)
+						if rec.Code != http.StatusOK {
+							t.Errorf("backend create failed: %d %s", rec.Code, rec.Body.String())
+						}
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+				case r.Method == http.MethodDelete && r.URL.Path == "/v1/fs"+path:
+					deletes.Add(1)
+				}
+				b.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+			cfg := MountConfig{
+				Server: server.URL, MountPoint: t.TempDir(), CacheDir: t.TempDir(),
+				Extensions:  defaultExtensionOrder,
+				WritePolicy: policy, SyncMode: "strict", WritebackLazyStaging: true,
+				WriteBackBatchWindow: 120 * time.Millisecond, WriteBackBatchMaxFiles: 32,
+				WriteBackBatchMaxBytes: 1 << 20, UploadConcurrency: 1, WriteCacheFreeRatio: -1,
+			}
+			rt, err := buildViewRuntime(cfg, client.New(server.URL, ""), "/", "test-actor", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rt.stop(context.Background()) })
+			f := rt.fs
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			in := exclusiveCreateInput()
+			in.Flags = uint32(syscall.O_CREAT | syscall.O_RDWR | syscall.O_TRUNC)
+			var out gofuse.CreateOut
+			if st := f.Create(nil, in, "file", &out); st != gofuse.OK {
+				t.Fatalf("Create: %v", st)
+			}
+			armCommit502.Store(true)
+			hdr := gofuse.InHeader{NodeId: out.NodeId}
+			if policy == "write-sync" {
+				if _, st := f.Write(nil, &gofuse.WriteIn{InHeader: hdr, Fh: out.Fh}, []byte("original")); st != gofuse.EAGAIN {
+					t.Fatalf("write-sync Write = %v, want EAGAIN", st)
+				}
+			} else {
+				if _, st := f.Write(nil, &gofuse.WriteIn{InHeader: hdr, Fh: out.Fh}, []byte("original")); st != gofuse.OK {
+					t.Fatalf("close-sync Write = %v", st)
+				}
+				if st := f.Fsync(nil, &gofuse.FsyncIn{InHeader: hdr, Fh: out.Fh}); st != gofuse.EAGAIN {
+					t.Fatalf("close-sync Fsync = %v, want EAGAIN", st)
+				}
+			}
+			if puts.Load() != 1 {
+				t.Fatalf("create-only PUT count = %d, want 1", puts.Load())
+			}
+			remote, ok := b.Node(path)
+			if !ok || string(remote.Data) != "original" {
+				t.Fatalf("remote create did not commit: ok=%v data=%q", ok, remote.Data)
+			}
+			if st := f.Unlink(nil, rootHeader(), "file"); st != gofuse.OK {
+				t.Fatalf("Unlink: %v", st)
+			}
+			b.Remove(path)
+			b.Seed(path, []byte("replacement"))
+			peerID := b.ObjectID(path)
+			releaseUnlinkFixture(f, out)
+
+			drain := f.Drain(ctx)
+			node, peerExists := b.Node(path)
+			if drain.OK || deletes.Load() != 0 || !f.isDeferredUnlink(path) ||
+				!peerExists || string(node.Data) != "replacement" || b.ObjectID(path) != peerID {
+				t.Fatalf("unknown receipt lost guard: Drain=%+v deletes=%d pending=%v peer=(ok=%v data=%q id=%q) want peer %q",
+					drain, deletes.Load(), f.isDeferredUnlink(path), peerExists, node.Data, b.ObjectID(path), peerID)
+			}
+		})
+	}
+}
+
+type receiptFixtureHandle struct {
+	id        string
+	onRelease func(*receiptFixtureHandle)
+}
+
+func (h *receiptFixtureHandle) Read(context.Context, int64, []byte) (int, error) { return 0, nil }
+func (h *receiptFixtureHandle) Write(context.Context, int64, []byte) error       { return nil }
+func (h *receiptFixtureHandle) Sync(context.Context) error                       { return nil }
+func (h *receiptFixtureHandle) Flush(context.Context) error                      { return nil }
+func (h *receiptFixtureHandle) Release(context.Context) error {
+	if h.onRelease != nil {
+		h.onRelease(h)
+	}
+	return nil
+}
+func (h *receiptFixtureHandle) CreatedResourceID() string { return h.id }
+
+type receiptFixtureWrapper struct{ fs.Handle }
+
+func (h *receiptFixtureWrapper) UnwrapHandle() fs.Handle { return h.Handle }
+
+type receiptFixtureHandler struct {
+	handle  *receiptFixtureHandle
+	gotID   string
+	gotKind bool
+}
+
+func (h *receiptFixtureHandler) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+	switch op.Kind {
+	case fs.OpCreate:
+		return fs.Result{
+			Attr:   &fs.Attr{Kind: fs.KindFile, Mode: 0o644, HasMode: true},
+			Handle: &receiptFixtureWrapper{Handle: h.handle},
+		}, nil
+	case fs.OpUnlink:
+		h.gotKind = op.DeferredUnlinkID != nil
+		if op.DeferredUnlinkID != nil {
+			h.gotID = *op.DeferredUnlinkID
+		}
+		return fs.Result{}, nil
+	default:
+		return next(ctx, op)
+	}
+}
+
+func TestDeferredUnlinkBindsHandleCreationReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		before, atRelease, want string
+	}{
+		{name: "known_before_unlink", before: "res-known", want: "res-known"},
+		{name: "late_on_release", atRelease: "res-late", want: "res-late"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &receiptFixtureHandle{id: tc.before}
+			h.onRelease = func(h *receiptFixtureHandle) { h.id = tc.atRelease }
+			handler := &receiptFixtureHandler{handle: h}
+			f := newTestFS(t, newMemCore(), handler)
+			var out gofuse.CreateOut
+			if st := f.Create(nil, exclusiveCreateInput(), "file", &out); st != gofuse.OK {
+				t.Fatalf("Create: %v", st)
+			}
+			if st := f.Unlink(nil, rootHeader(), "file"); st != gofuse.OK {
+				t.Fatalf("Unlink: %v", st)
+			}
+			releaseUnlinkFixture(f, out)
+			if !handler.gotKind || handler.gotID != tc.want {
+				t.Fatalf("deferred unlink receipt = (%v, %q), want (true, %q)", handler.gotKind, handler.gotID, tc.want)
+			}
+			if f.isDeferredUnlink("/file") {
+				t.Fatal("deferred unlink remained pending after successful conditional dispatch")
 			}
 		})
 	}

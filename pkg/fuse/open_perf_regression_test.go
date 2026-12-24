@@ -50,7 +50,7 @@ func newDefaultStackTestRuntime(t *testing.T, b *testbackend.Backend, batchWindo
 		case r.URL.Path == "/v1/status" && r.Method == http.MethodGet:
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"status":           "ok",
+				"status":           "active",
 				"max_upload_bytes": 1 << 30,
 				"inline_threshold": 50000,
 				"storage_capabilities": map[string]any{

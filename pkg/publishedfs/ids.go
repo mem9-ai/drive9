@@ -2,9 +2,10 @@
 package publishedfs
 
 import (
-	"crypto/rand"
 	"fmt"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
 // ValidateID enforces the FS Tenant ID grammar: 1-64 ASCII bytes, starting
@@ -54,25 +55,11 @@ func ValidateRequestID(id string) error {
 
 // NewRequestID returns a canonical lowercase UUID v4.
 func NewRequestID() (string, error) {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
+	id, err := uuid.NewRandom()
+	if err != nil {
 		return "", fmt.Errorf("generate request id: %w", err)
 	}
-	raw[6] = raw[6]&0x0f | 0x40
-	raw[8] = raw[8]&0x3f | 0x80
-	const hexDigits = "0123456789abcdef"
-	var out [36]byte
-	out[8], out[13], out[18], out[23] = '-', '-', '-', '-'
-	j := 0
-	for i, b := range raw {
-		if i == 4 || i == 6 || i == 8 || i == 10 {
-			j++
-		}
-		out[j] = hexDigits[b>>4]
-		out[j+1] = hexDigits[b&0x0f]
-		j += 2
-	}
-	return string(out[:]), nil
+	return id.String(), nil
 }
 
 // RestoreIDForRequest maps a request UUID to the corresponding restore job ID.

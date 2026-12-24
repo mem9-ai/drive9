@@ -40,6 +40,7 @@ type mountRuntime struct {
 	staging    *staging.Staging
 	syncMode   string
 	policy     writeback.Policy
+	readOnly   bool // effective runtime permission, including permanent publication
 	stopped    bool
 }
 
@@ -581,6 +582,11 @@ func buildViewRuntime(
 	f.viewLocalState = localCfg.LocalRoot != ""
 	if sseExt != nil {
 		sseExt.Attach(f.Ctx.Inodes, f.Ctx.Notify)
+		bus.On(fs.EventVerified, func(fs.Event) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			writeState.refresh(ctx, cl)
+		})
 	}
 	if layerLease != nil && layerLease.LayerID != "" {
 		f.layerFence = layerLease
@@ -598,5 +604,6 @@ func buildViewRuntime(
 		staging:    stagingLedger,
 		syncMode:   syncMode,
 		policy:     policy,
+		readOnly:   localCfg.ReadOnly,
 	}, nil
 }

@@ -309,7 +309,7 @@ func TestDeferredUnlinkWaitsForExtentCloseBeforeConditionalDelete(t *testing.T) 
 	}
 }
 
-func TestDeferredUnlinkEmptyIDFallsBackToPathDelete(t *testing.T) {
+func TestDeferredUnlinkUnknownIDPreservesConditionalGuard(t *testing.T) {
 	h := New(Options{})
 	const path = "/file"
 	empty := ""
@@ -318,8 +318,8 @@ func TestDeferredUnlinkEmptyIDFallsBackToPathDelete(t *testing.T) {
 	calls := 0
 	next := func(_ context.Context, got *fs.Op) (fs.Result, error) {
 		calls++
-		if got.DeferredUnlinkID != nil {
-			t.Fatalf("extent fallback forwarded empty DeferredUnlinkID %q", *got.DeferredUnlinkID)
+		if got.DeferredUnlinkID == nil || *got.DeferredUnlinkID != "" || got.DeferredUnlinkNeverPublished {
+			t.Fatalf("extent lost unknown conditional identity: id=%v neverPublished=%v", got.DeferredUnlinkID, got.DeferredUnlinkNeverPublished)
 		}
 		return fs.Result{}, nil
 	}

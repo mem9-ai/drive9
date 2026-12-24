@@ -6,7 +6,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -64,6 +66,98 @@ func TestMountViewSwitchPublicationAdmission(t *testing.T) {
 			require.Equal(t, uint64(2), sw.journal.Snapshot().Generation)
 		})
 	}
+}
+
+func TestMountViewSwitchPermanentPublicationRecovery(t *testing.T) {
+	for _, phase := range []string{"after build", "after install"} {
+		t.Run(phase, func(t *testing.T) {
+			sw, fb, _, _ := viewSwitchFixture(t)
+			ctx := t.Context()
+
+			resp := sw.apply(ctx, mountcontrol.SwitchRequest{
+				MountID: "mount-1", OperationID: "op_to_l1", ExpectedGeneration: 1, Layer: "L1",
+			})
+			require.Empty(t, resp.Error)
+			require.Equal(t, uint64(2), sw.journal.Snapshot().Generation)
+			require.Equal(t, "layer_01j00000000000000000000001", sw.current.binding.LayerID)
+
+			publish := func(callCtx context.Context) {
+				fb.mu.Lock()
+				fb.status = "published"
+				fb.mu.Unlock()
+				sw.cfg.writeState.refresh(callCtx, sw.baseClient)
+			}
+			switch phase {
+			case "after build":
+				build := sw.buildRuntime
+				var once sync.Once
+				sw.buildRuntime = func(bctx context.Context, b mountstate.SwitchBinding, lease *layerMountBinding) (*mountRuntime, error) {
+					rt, err := build(bctx, b, lease)
+					if err == nil && b.LayerID == "" {
+						once.Do(func() { publish(bctx) })
+					}
+					return rt, err
+				}
+			case "after install":
+				base := sw.notifier
+				var once sync.Once
+				sw.notifier = &notifyingViewCache{notify: func() {
+					if sw.journal.Snapshot().Pending == nil {
+						return
+					}
+					once.Do(func() { publish(ctx) })
+				}, next: base}
+			}
+
+			req := mountcontrol.SwitchRequest{
+				MountID: "mount-1", OperationID: "op_back_main", ExpectedGeneration: 2, Layer: "main",
+			}
+			resp = sw.apply(ctx, req)
+			if phase == "after install" {
+				require.Equal(t, mountcontrol.CodeSwitchRecovering, resp.Code)
+				require.NotNil(t, sw.journal.Snapshot().Pending)
+				require.True(t, sw.pendingInstalled)
+				resp = sw.apply(ctx, req)
+			}
+			require.Empty(t, resp.Error)
+			require.NotNil(t, resp.Receipt)
+			require.Equal(t, uint64(3), resp.Receipt.Generation)
+			require.Empty(t, resp.Receipt.Target.LayerID)
+			require.False(t, resp.Receipt.Target.ReadOnly)
+			require.Nil(t, sw.journal.Snapshot().Pending)
+			require.NotNil(t, sw.current)
+			require.True(t, sw.current.readOnly)
+			require.Nil(t, sw.current.writeback)
+			require.Nil(t, sw.current.staging)
+			require.True(t, sw.cfg.writeState.permanentlyBlocked())
+
+			var attrOut gofuse.AttrOut
+			require.Equal(t, gofuse.OK, sw.adapter.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: 1}}, &attrOut))
+			var entryOut gofuse.EntryOut
+			require.Equal(t, gofuse.Status(syscall.EROFS), sw.adapter.Mkdir(nil, &gofuse.MkdirIn{InHeader: gofuse.InHeader{NodeId: 1}}, "new-dir", &entryOut))
+
+			replay := sw.apply(ctx, req)
+			require.Empty(t, replay.Error)
+			require.NotNil(t, replay.Receipt)
+			require.Equal(t, resp.Receipt.Generation, replay.Receipt.Generation)
+			require.Equal(t, resp.Receipt.Target, replay.Receipt.Target)
+		})
+	}
+}
+
+type notifyingViewCache struct {
+	notify func()
+	next   viewCacheNotifier
+}
+
+func (n *notifyingViewCache) InodeNotify(node uint64, off, length int64) gofuse.Status {
+	n.notify()
+	return n.next.InodeNotify(node, off, length)
+}
+
+func (n *notifyingViewCache) EntryNotify(parent uint64, name string) gofuse.Status {
+	n.notify()
+	return n.next.EntryNotify(parent, name)
 }
 
 func TestMountViewSwitchPreflightBusyAndPendingUnbindGate(t *testing.T) {

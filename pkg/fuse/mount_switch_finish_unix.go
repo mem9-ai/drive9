@@ -68,7 +68,7 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 		}
 	}
 
-	if !s.switchReady(ctx) {
+	if !s.recoveryReady(ctx, dec.Target) {
 		return s.recoveringResp(dec, syscall.EBUSY)
 	}
 	targetLease, errResp := s.reverifyPendingTargetLeaseLocked(ctx, snap, dec)
@@ -77,7 +77,7 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 	}
 
 	if s.current != nil && !s.outgoingStopped {
-		if !s.switchReady(ctx) {
+		if !s.recoveryReady(ctx, dec.Target) {
 			return s.recoveringResp(dec, syscall.EBUSY)
 		}
 		if err := s.current.stop(ctx); err != nil {
@@ -85,28 +85,61 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 		}
 		s.outgoingStopped = true
 	}
-	if !s.switchReady(ctx) {
+	if !s.recoveryReady(ctx, dec.Target) {
 		return s.recoveringResp(dec, syscall.EBUSY)
 	}
-	if s.pendingTarget == nil {
+	buildPending := func() error {
 		rt, berr := s.buildRuntime(ctx, dec.Target, targetLease)
 		if berr != nil {
-			return s.recoveringResp(dec, berr)
+			return berr
 		}
 		startCtx, startCancel := context.WithTimeout(ctx, 20*time.Second)
 		rt.fs.Init2(startCtx)
 		startCancel()
 		if serr := rt.fs.StartErr(); serr != nil {
 			_ = rt.stop(context.Background())
-			return s.recoveringResp(dec, serr)
+			return serr
 		}
 		s.pendingTarget = rt
+		return nil
+	}
+	discardPending := func() error {
+		if s.pendingTarget == nil {
+			return nil
+		}
+		if err := s.pendingTarget.stop(ctx); err != nil {
+			return err
+		}
+		s.pendingTarget = nil
+		s.pendingInstalled = false
+		return nil
+	}
+	if s.pendingTarget != nil && !s.pendingTarget.readOnly &&
+		dec.Target.LayerID == "" && s.cfg.writeState.permanentlyBlocked() {
+		if err := discardPending(); err != nil {
+			return s.recoveringResp(dec, err)
+		}
+	}
+	if s.pendingTarget == nil {
+		if err := buildPending(); err != nil {
+			return s.recoveringResp(dec, err)
+		}
 	}
 
 	if err := s.fence(ctx); err != nil {
 		return s.recoveringResp(dec, err)
 	}
-	if !s.cfg.ReadOnly && s.cfg.writeState.writesBlocked() {
+	// A provisional runtime built before publication contains writeback; rebuild it read-only.
+	if dec.Target.LayerID == "" && s.cfg.writeState.permanentlyBlocked() &&
+		s.pendingTarget != nil && !s.pendingTarget.readOnly {
+		if err := discardPending(); err != nil {
+			return s.recoveringResp(dec, err)
+		}
+		if err := buildPending(); err != nil {
+			return s.recoveringResp(dec, err)
+		}
+	}
+	if !s.recoveryTargetCompatible(dec.Target, s.pendingTarget) {
 		return s.recoveringResp(dec, syscall.EBUSY)
 	}
 	if !s.pendingInstalled {
@@ -131,7 +164,7 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 		if s.adapter.unmounted.Load() {
 			return errViewUnmounted
 		}
-		if !s.cfg.ReadOnly && s.cfg.writeState.writesBlocked() {
+		if !s.recoveryTargetCompatible(dec.Target, s.pendingTarget) {
 			return syscall.EBUSY
 		}
 		var cerr error
@@ -160,6 +193,30 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 		OperationID: dec.OperationID,
 		Receipt:     &completed,
 	}
+}
+
+// recoveryReady reports whether a committed switch may proceed. A permanent
+// publication permits a Main target to finish read-only, while temporary
+// lifecycle blocks keep recovery paused.
+func (s *mountViewSwitch) recoveryReady(ctx context.Context, target mountstate.SwitchBinding) bool {
+	if s.cfg.ReadOnly {
+		return true
+	}
+	if s.cfg.writeState.refresh(ctx, s.baseClient) {
+		return true
+	}
+	return target.LayerID == "" && s.cfg.writeState.permanentlyBlocked()
+}
+
+// recoveryTargetCompatible accepts an active target or a read-only Main runtime
+// after permanent publication. Temporary blocks and writable Layer targets
+// remain in recovery.
+func (s *mountViewSwitch) recoveryTargetCompatible(target mountstate.SwitchBinding, rt *mountRuntime) bool {
+	if s.cfg.ReadOnly || !s.cfg.writeState.writesBlocked() {
+		return true
+	}
+	return target.LayerID == "" && s.cfg.writeState.permanentlyBlocked() &&
+		rt != nil && rt.readOnly
 }
 
 func (s *mountViewSwitch) reverifyPendingTargetLeaseLocked(
