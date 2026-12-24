@@ -355,7 +355,8 @@ type FS struct {
 	// (detached buffers kept alive while open handles still reference an
 	// unlinked or overwritten inode).
 	// Strict lock hierarchy across git:
-	//   sb.commitMu -> w.uploadMu -> g.bufMu -> sb.mu -> (w.mu, g.pendingMu, g.nodeMu)
+	//   sb.commitMu -> w.uploadMu -> g.bufMu -> sb.mu -> w.mu -> g.pendingMu
+	//   (g.nodeMu is also a leaf lock below g.bufMu / sb.mu)
 	bufMu        sync.Mutex
 	inodeBufs    map[uint64]*sharedGitBuf
 	unlinkedBufs map[uint64]*sharedGitBuf

@@ -1502,3 +1502,358 @@ func TestColdHandlePreservedAcrossRenameAndUnlink(t *testing.T) {
 		assertNoSharedBufs(t, g, budget)
 	})
 }
+
+func TestWritebackStaleFlushDoesNotClobberNewerWrite(t *testing.T) {
+	ctx := context.Background()
+	mock := &mockGitServer{
+		trees:    make(map[string]map[string][]client.GitTreeNode),
+		overlays: make(map[string]map[string]client.GitOverlayEntry),
+		states:   make(map[string]client.GitState),
+		packs:    make(map[string][]client.GitObjectPack),
+	}
+	const wsID = "ws-writeback-stale"
+	mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+
+	var putSeq atomic.Int32
+	upload1Started := make(chan struct{})
+	releaseUpload1 := make(chan struct{})
+	upload2Started := make(chan struct{})
+	releaseUpload2 := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay") {
+			switch putSeq.Add(1) {
+			case 1:
+				close(upload1Started)
+				<-releaseUpload1
+			case 2:
+				close(upload2Started)
+				<-releaseUpload2
+			}
+		}
+		mock.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+	g, err := New(inofs.NewMemFS(), Config{
+		Client:     client.New(srv.URL, ""),
+		SyncPolicy: "writeback",
+		Budget:     budget,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+	if err != nil {
+		t.Fatalf("Lookup(repo): %v", err)
+	}
+	fileAttr, h, err := g.Create(ctx, repoAttr.Ino, "staged.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR|os.O_TRUNC))
+	if err != nil {
+		t.Fatalf("Create(staged.txt): %v", err)
+	}
+
+	// Simulate sh dup2/close flushing the empty newly-created file before printf writes.
+	if err := h.Flush(ctx); err != nil {
+		t.Fatalf("first Flush (empty): %v", err)
+	}
+	<-upload1Started
+
+	// While the empty overlay POST is mid-flight, write "staged-fast\n", flush, and release.
+	const want = "staged-fast\n"
+	if _, err := h.WriteAt(ctx, 0, []byte(want)); err != nil {
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if err := h.Flush(ctx); err != nil {
+		t.Fatalf("second Flush: %v", err)
+	}
+	if err := h.Release(ctx); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	// Unblock upload #1 ("") and wait until upload #2 starts (proving goroutine #1
+	// finished its HTTP call, overlay completion check, and uploadMu.Unlock(), while
+	// upload #2 is still blocked in flight).
+	close(releaseUpload1)
+	<-upload2Started
+
+	// GetAttr and ReadAt MUST immediately return "staged-fast\n" (12 bytes), NEVER "" (0 bytes).
+	attr, err := g.GetAttr(ctx, fileAttr.Ino)
+	if err != nil {
+		t.Fatalf("GetAttr after stale upload #1 completed: %v", err)
+	}
+	if attr.Size != int64(len(want)) {
+		t.Fatalf("GetAttr size after stale upload #1 = %d, want %d", attr.Size, len(want))
+	}
+	if got := string(readAllAt(t, g, fileAttr.Ino)); got != want {
+		t.Fatalf("ReadAt after stale upload #1 = %q (len=%d), want %q (len=%d)", got, len(got), want, len(want))
+	}
+
+	// Unblock upload #2 and drain; the server overlay must hold "staged-fast\n" (12 bytes).
+	close(releaseUpload2)
+	if err := g.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+
+	ov := mock.overlaySnapshot(wsID)
+	entry, ok := ov["staged.txt"]
+	if !ok {
+		t.Fatal("missing staged.txt in server overlay after Drain")
+	}
+	if string(entry.Content) != want || entry.SizeBytes != int64(len(want)) {
+		t.Fatalf("server overlay = {content:%q size_bytes:%d}, want {%q %d}", string(entry.Content), entry.SizeBytes, want, len(want))
+	}
+	assertNoSharedBufs(t, g, budget)
+}
+
+func TestWritebackStaleFlushDoesNotResurrectUnlinkedFile(t *testing.T) {
+	t.Run("concurrent_unlink_while_flush_inflight", func(t *testing.T) {
+		ctx := context.Background()
+		mock := &mockGitServer{
+			trees:    make(map[string]map[string][]client.GitTreeNode),
+			overlays: make(map[string]map[string]client.GitOverlayEntry),
+			states:   make(map[string]client.GitState),
+			packs:    make(map[string][]client.GitObjectPack),
+		}
+		const wsID = "ws-wb-unlink-inflight"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+
+		var putSeq atomic.Int32
+		upload1Started := make(chan struct{})
+		releaseUpload1 := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay") {
+				if putSeq.Add(1) == 1 {
+					close(upload1Started)
+					<-releaseUpload1
+				}
+			}
+			mock.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "writeback",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		_, h, err := g.Create(ctx, repoAttr.Ino, "staged.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR|os.O_TRUNC))
+		if err != nil {
+			t.Fatalf("Create(staged.txt): %v", err)
+		}
+		if err := h.Flush(ctx); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if err := h.Release(ctx); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+		<-upload1Started
+
+		unlinkErrCh := make(chan error, 1)
+		go func() {
+			unlinkErrCh <- g.Unlink(ctx, repoAttr.Ino, "staged.txt")
+		}()
+
+		close(releaseUpload1)
+		if err := <-unlinkErrCh; err != nil {
+			t.Fatalf("Unlink(staged.txt): %v", err)
+		}
+		if err := g.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+		if _, err := g.Lookup(ctx, repoAttr.Ino, "staged.txt"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("Lookup(staged.txt) after Unlink = %v, want ErrNotFound", err)
+		}
+		if ov := mock.overlaySnapshot(wsID)["staged.txt"]; ov.Op != "whiteout" {
+			t.Fatalf("server overlay Op = %q, want whiteout", ov.Op)
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
+
+	t.Run("late_flush_during_inflight_unlink_whiteout", func(t *testing.T) {
+		ctx := context.Background()
+		mock := &mockGitServer{
+			trees:    make(map[string]map[string][]client.GitTreeNode),
+			overlays: make(map[string]map[string]client.GitOverlayEntry),
+			states:   make(map[string]client.GitState),
+			packs:    make(map[string][]client.GitObjectPack),
+		}
+		const wsID = "ws-wb-unlink-late-flush"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+
+		var putSeq atomic.Int32
+		whiteoutStarted := make(chan struct{})
+		releaseWhiteout := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay") {
+				if putSeq.Add(1) == 1 {
+					close(whiteoutStarted)
+					<-releaseWhiteout
+				}
+			}
+			mock.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "writeback",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		_, h, err := g.Create(ctx, repoAttr.Ino, "staged.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR|os.O_TRUNC))
+		if err != nil {
+			t.Fatalf("Create(staged.txt): %v", err)
+		}
+
+		// Start Unlink and block its whiteout POST mid-flight while h is still open.
+		unlinkErrCh := make(chan error, 1)
+		go func() {
+			unlinkErrCh <- g.Unlink(ctx, repoAttr.Ino, "staged.txt")
+		}()
+		<-whiteoutStarted
+
+		// A writeback Flush racing in while Unlink's whiteout is mid-flight MUST be
+		// superseded when commitUnlinkOrReplaceLocalState finishes and MUST NOT
+		// upload or resurrect staged.txt.
+		if _, err := h.WriteAt(ctx, 0, []byte("late-write")); err != nil {
+			t.Fatalf("WriteAt: %v", err)
+		}
+		if err := h.Flush(ctx); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if err := h.Release(ctx); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+
+		close(releaseWhiteout)
+		if err := <-unlinkErrCh; err != nil {
+			t.Fatalf("Unlink(staged.txt): %v", err)
+		}
+		if err := g.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+		if _, err := g.Lookup(ctx, repoAttr.Ino, "staged.txt"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("Lookup(staged.txt) after Unlink+Drain = %v, want ErrNotFound", err)
+		}
+		if ov := mock.overlaySnapshot(wsID)["staged.txt"]; ov.Op != "whiteout" {
+			t.Fatalf("server overlay Op = %q, want whiteout", ov.Op)
+		}
+		if got := putSeq.Load(); got != 1 {
+			t.Fatalf("expected only 1 overlay POST (whiteout), got %d", got)
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
+
+	t.Run("failed_flush_superseded_by_unlink_not_retried_on_drain", func(t *testing.T) {
+		ctx := context.Background()
+		mock := &mockGitServer{
+			trees:    make(map[string]map[string][]client.GitTreeNode),
+			overlays: make(map[string]map[string]client.GitOverlayEntry),
+			states:   make(map[string]client.GitState),
+			packs:    make(map[string][]client.GitObjectPack),
+		}
+		const wsID = "ws-wb-unlink-retry"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+
+		var putSeq atomic.Int32
+		upload1Started := make(chan struct{})
+		releaseUpload1 := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay") {
+				if putSeq.Add(1) == 1 {
+					close(upload1Started)
+					<-releaseUpload1
+					http.Error(w, "transient error", http.StatusServiceUnavailable)
+					return
+				}
+			}
+			mock.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "writeback",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		_, h, err := g.Create(ctx, repoAttr.Ino, "staged.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR|os.O_TRUNC))
+		if err != nil {
+			t.Fatalf("Create(staged.txt): %v", err)
+		}
+		if err := h.Flush(ctx); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if err := h.Release(ctx); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+		<-upload1Started
+		close(releaseUpload1)
+
+		// Wait for the failed pending commit goroutine to finish before unlinking.
+		g.pendingWG.Wait()
+
+		if err := g.Unlink(ctx, repoAttr.Ino, "staged.txt"); err != nil {
+			t.Fatalf("Unlink(staged.txt): %v", err)
+		}
+		if err := g.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+		if _, err := g.Lookup(ctx, repoAttr.Ino, "staged.txt"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("Lookup(staged.txt) after Unlink+Drain = %v, want ErrNotFound", err)
+		}
+		if ov := mock.overlaySnapshot(wsID)["staged.txt"]; ov.Op != "whiteout" {
+			t.Fatalf("server overlay Op = %q, want whiteout", ov.Op)
+		}
+		if got := putSeq.Load(); got != 2 {
+			t.Fatalf("expected exactly 2 overlay POSTs (failed flush + whiteout), got %d", got)
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
+}

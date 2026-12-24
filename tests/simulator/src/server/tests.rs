@@ -2284,3 +2284,144 @@ fn v2_meta_rename_preconditions_copy_range_and_inode_sse() {
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn git_workspace_overlay_populates_size_bytes_from_content() {
+    let dir = tmpdir("git-ws-overlay-size");
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let create_body = serde_json::to_vec(&json!({
+        "root_path": "/repos/overlay-size",
+        "repo_url": "file:///tmp/fixture.git",
+        "branch_name": "main",
+        "base_commit": "1111111111111111111111111111111111111111",
+        "head_commit": "1111111111111111111111111111111111111111",
+        "mode": "fast"
+    }))
+    .unwrap();
+    let (st, _, wb) = http(
+        &addr,
+        req("POST", "/v1/git-workspaces", Some(&auth), &[], &create_body),
+        &create_body,
+    );
+    assert_eq!(st, 200);
+    let wid = serde_json::from_slice::<Value>(&wb).unwrap()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Omitted size_bytes is populated from decoded base64 inline content.
+    let payload = b"staged-fast\n";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+    let post_body = serde_json::to_vec(&json!({
+        "path": "staged.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "content": b64,
+    }))
+    .unwrap();
+    let (st, _, pb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &post_body,
+        ),
+        &post_body,
+    );
+    assert_eq!(st, 200);
+    let pv: Value = serde_json::from_slice(&pb).unwrap();
+    assert_eq!(pv["size_bytes"].as_i64(), Some(payload.len() as i64));
+
+    // Verify GET /overlay?path=... and GET /overlay both return the populated size_bytes.
+    let (st, _, gb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay?path=staged.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let gv: Value = serde_json::from_slice(&gb).unwrap();
+    assert_eq!(gv["size_bytes"].as_i64(), Some(payload.len() as i64));
+    assert_eq!(gv["content"].as_str(), Some(b64.as_str()));
+
+    let (st, _, lb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let lv: Value = serde_json::from_slice(&lb).unwrap();
+    let entries = lv["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["path"].as_str(), Some("staged.txt"));
+    assert_eq!(entries[0]["size_bytes"].as_i64(), Some(payload.len() as i64));
+
+    // 2. Explicit size_bytes == 0 with inline content also gets populated.
+    let zero_body = serde_json::to_vec(&json!({
+        "path": "zero-size.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "size_bytes": 0,
+        "content": b64,
+    }))
+    .unwrap();
+    let (st, _, zb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &zero_body,
+        ),
+        &zero_body,
+    );
+    assert_eq!(st, 200);
+    let zv: Value = serde_json::from_slice(&zb).unwrap();
+    assert_eq!(zv["size_bytes"].as_i64(), Some(payload.len() as i64));
+
+    // 3. Explicit non-zero size_bytes is preserved (e.g., remote S3 overlay entry).
+    let remote_body = serde_json::to_vec(&json!({
+        "path": "large.bin",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "size_bytes": 4096,
+    }))
+    .unwrap();
+    let (st, _, rb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &remote_body,
+        ),
+        &remote_body,
+    );
+    assert_eq!(st, 200);
+    let rv: Value = serde_json::from_slice(&rb).unwrap();
+    assert_eq!(rv["size_bytes"].as_i64(), Some(4096));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -76,6 +76,7 @@ const (
 	stageFlagHasPrior         uint32 = 1 << 11
 	stagePriorFlagHasBaseSize uint32 = 1 << 12
 	stageFlagHasCreateMtime   uint32 = 1 << 13
+	stagePriorFlagStreaming   uint32 = 1 << 14
 )
 
 // RecoveryStats summarizes the outcome of WAL crash-recovery replay.
@@ -131,6 +132,9 @@ func (m stageRecordMeta) priorHasPendingSize() bool {
 }
 func (m stageRecordMeta) priorHasBaseSize() bool {
 	return m.PriorFlags&stagePriorFlagHasBaseSize != 0 && m.PriorBaseSize >= 0
+}
+func (m stageRecordMeta) priorIsStreaming() bool {
+	return m.PriorFlags&stagePriorFlagStreaming != 0
 }
 func (m *stageRecordMeta) clearPrior() {
 	m.Flags &^= stageFlagHasPrior
@@ -1638,9 +1642,13 @@ func (w *FS) replayNodeWAL(
 			simSize = meta.PriorBaseSize
 		}
 		priorBatchNum := 0
+		priorBatchLimit := w.flushBatchLimit()
+		if meta.priorIsStreaming() {
+			priorBatchLimit = w.streamingBatchLimit()
+		}
 
 		for probeRev < curAttr.Revision {
-			segs, rented, _, final, rerr := rd.readNextPriorBatch(w.flushBatchLimit())
+			segs, rented, _, final, rerr := rd.readNextPriorBatch(priorBatchLimit)
 			if rerr != nil {
 				return 0, currentName, rerr
 			}

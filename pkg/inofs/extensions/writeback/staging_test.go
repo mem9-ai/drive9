@@ -3,6 +3,8 @@ package writeback
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -983,4 +985,900 @@ func TestWritebackPerfCommitCounters(t *testing.T) {
 			t.Fatalf("after recovery drain: success=%d, want 2", c["commit_success"])
 		}
 	})
+}
+
+func TestPrepareCreateItemLockedMtimeExplicit(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+
+	wb, err := New(mem, Config{
+		Policy:              PolicyWriteBack,
+		Exclusive:           true,
+		FlushInterval:       time.Hour,
+		FlushDebounce:       time.Hour,
+		StreamingChunkBytes: -1,
+		WriteCacheFreeRatio: -1,
+	})
+	if err != nil {
+		t.Fatalf("new wb: %v", err)
+	}
+	if err := wb.Start(ctx); err != nil {
+		t.Fatalf("start wb: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+	// 1. Auto-stamped tn.mtime keeps MtimeExplicit == false.
+	aAuto, fAuto, err := wb.Create(ctx, inofs.RootIno, "auto-mtime.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create auto: %v", err)
+	}
+	_ = fAuto.Release(ctx)
+
+	wb.mu.Lock()
+	prepAuto := wb.prepareCreateItemLocked(wb.tempNodes[aAuto.Ino], true)
+	wb.mu.Unlock()
+	if prepAuto.item.Mtime == nil {
+		t.Fatalf("expected auto-stamped Mtime on BatchCreateItem")
+	}
+	if prepAuto.item.MtimeExplicit {
+		t.Fatalf("auto-stamped tn.mtime must keep MtimeExplicit = false")
+	}
+
+	// 2. Non-mtime SetAttr (e.g. Mode) keeps MtimeExplicit == false.
+	aMode, fMode, err := wb.Create(ctx, inofs.RootIno, "mode-only.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create mode-only: %v", err)
+	}
+	_ = fMode.Release(ctx)
+	newMode := uint32(0o600)
+	if _, err := wb.SetAttr(ctx, aMode.Ino, inofs.SetAttrRequest{Mode: &newMode}); err != nil {
+		t.Fatalf("setattr mode: %v", err)
+	}
+
+	wb.mu.Lock()
+	prepMode := wb.prepareCreateItemLocked(wb.tempNodes[aMode.Ino], true)
+	wb.mu.Unlock()
+	if prepMode.item.Mtime == nil {
+		t.Fatalf("expected auto-stamped Mtime with mode-only SetAttr")
+	}
+	if prepMode.item.MtimeExplicit {
+		t.Fatalf("mode-only SetAttr must keep MtimeExplicit = false")
+	}
+
+	// 3. Explicit SetAttr(Mtime) sets MtimeExplicit == true.
+	aExp, fExp, err := wb.Create(ctx, inofs.RootIno, "explicit-mtime.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create explicit: %v", err)
+	}
+	_ = fExp.Release(ctx)
+	explicitMT := time.Date(2024, 5, 6, 7, 8, 9, 0, time.UTC)
+	if _, err := wb.SetAttr(ctx, aExp.Ino, inofs.SetAttrRequest{Mtime: &explicitMT}); err != nil {
+		t.Fatalf("setattr mtime: %v", err)
+	}
+
+	wb.mu.Lock()
+	prepExp := wb.prepareCreateItemLocked(wb.tempNodes[aExp.Ino], true)
+	wb.mu.Unlock()
+	if prepExp.item.Mtime == nil || !prepExp.item.Mtime.Equal(explicitMT) {
+		t.Fatalf("explicit Mtime = %v, want %v", prepExp.item.Mtime, explicitMT)
+	}
+	if !prepExp.item.MtimeExplicit {
+		t.Fatalf("explicit SetAttr(Mtime) must set MtimeExplicit = true")
+	}
+}
+
+type strictExtentCommit struct {
+	attr        inofs.Attr
+	fingerprint [32]byte
+}
+
+// strictExtentCASFS models the extent v2 server's strict CAS revision checks
+// and idempotency-key payload fingerprinting (returning ErrIdempotencyConflict
+// if an IdempotencyKey is reused with a mismatched segment payload or NewSize,
+// and ErrConflictRevision if strict ExpectedRevision mismatches remote rev).
+type strictExtentCASFS struct {
+	inofs.BaseFS
+	mem *inofs.MemFS
+
+	mu            sync.Mutex
+	storageTypes  map[uint64]string
+	committed     map[string]strictExtentCommit
+	idemConflicts atomic.Int64
+	revConflicts  atomic.Int64
+	onWriteSegs   func(ctx context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64) (handled bool, attr inofs.Attr, err error)
+}
+
+var (
+	_ inofs.NodeIDResolver = (*strictExtentCASFS)(nil)
+	_ inofs.BatchWriter    = (*strictExtentCASFS)(nil)
+	_ inofs.BatchCreator   = (*strictExtentCASFS)(nil)
+)
+
+func newStrictExtentCASFS() *strictExtentCASFS {
+	mem := inofs.NewMemFS()
+	return &strictExtentCASFS{
+		BaseFS:       inofs.BaseFS{Inner: mem},
+		mem:          mem,
+		storageTypes: make(map[uint64]string),
+		committed:    make(map[string]strictExtentCommit),
+	}
+}
+
+func (s *strictExtentCASFS) setStorageType(ino uint64, st string) {
+	s.mu.Lock()
+	s.storageTypes[ino] = st
+	s.mu.Unlock()
+}
+
+func (s *strictExtentCASFS) ResolveNodeID(ino uint64) (string, bool) {
+	return s.mem.ResolveNodeID(ino)
+}
+
+func (s *strictExtentCASFS) InternNodeID(ctx context.Context, nodeID string) (uint64, error) {
+	return s.mem.InternNodeID(ctx, nodeID)
+}
+
+func (s *strictExtentCASFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+	attr, err := s.mem.GetAttr(ctx, ino)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	s.mu.Lock()
+	if st, ok := s.storageTypes[ino]; ok {
+		attr.StorageType = st
+	}
+	s.mu.Unlock()
+	return attr, nil
+}
+
+func (s *strictExtentCASFS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]inofs.BatchCreateResult, error) {
+	return s.mem.BatchCreate(ctx, items)
+}
+
+func fingerprintWriteSegments(ino uint64, newSize int64, segments []inofs.WriteSegment) [32]byte {
+	h := sha256.New()
+	var buf [16]byte
+	binary.LittleEndian.PutUint64(buf[0:8], ino)
+	binary.LittleEndian.PutUint64(buf[8:16], uint64(newSize))
+	_, _ = h.Write(buf[:])
+	var (
+		hasRun bool
+		runEnd int64
+	)
+	for _, seg := range segments {
+		if len(seg.Data) == 0 {
+			continue
+		}
+		if !hasRun || seg.Offset != runEnd {
+			var offBuf [8]byte
+			binary.LittleEndian.PutUint64(offBuf[:], uint64(seg.Offset))
+			_, _ = h.Write([]byte{'|'})
+			_, _ = h.Write(offBuf[:])
+			hasRun = true
+		}
+		_, _ = h.Write(seg.Data)
+		runEnd = seg.Offset + int64(len(seg.Data))
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func (s *strictExtentCASFS) commitNow(ctx context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
+	opts, hasOpts := inofs.WriteCASFrom(ctx)
+	var newSize int64
+	if expectedSize != nil {
+		newSize = *expectedSize
+	} else {
+		cur, err := s.mem.GetAttr(ctx, ino)
+		if err != nil {
+			return inofs.Attr{}, err
+		}
+		newSize = cur.Size
+		for _, seg := range segments {
+			if end := seg.Offset + int64(len(seg.Data)); end > newSize {
+				newSize = end
+			}
+		}
+	}
+	fp := fingerprintWriteSegments(ino, newSize, segments)
+
+	if hasOpts && opts.IdempotencyKey != "" {
+		s.mu.Lock()
+		prev, done := s.committed[opts.IdempotencyKey]
+		s.mu.Unlock()
+		if done {
+			if prev.fingerprint != fp {
+				s.idemConflicts.Add(1)
+				return inofs.Attr{}, inofs.ErrIdempotencyConflict
+			}
+			return prev.attr, nil
+		}
+	}
+
+	if hasOpts && opts.Strict && opts.ExpectedRevision > 0 {
+		cur, err := s.mem.GetAttr(ctx, ino)
+		if err != nil {
+			return inofs.Attr{}, err
+		}
+		if cur.Revision != opts.ExpectedRevision {
+			s.revConflicts.Add(1)
+			return inofs.Attr{}, inofs.ErrConflictRevision
+		}
+	}
+
+	attr, err := s.mem.WriteSegments(ctx, ino, segments, expectedSize)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	s.mu.Lock()
+	if st, ok := s.storageTypes[ino]; ok {
+		attr.StorageType = st
+	}
+	if hasOpts && opts.IdempotencyKey != "" {
+		s.committed[opts.IdempotencyKey] = strictExtentCommit{
+			attr:        attr,
+			fingerprint: fp,
+		}
+	}
+	s.mu.Unlock()
+	return attr, nil
+}
+
+func (s *strictExtentCASFS) WriteSegments(ctx context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
+	s.mu.Lock()
+	cb := s.onWriteSegs
+	s.mu.Unlock()
+	if cb != nil {
+		if handled, attr, err := cb(ctx, ino, segments, expectedSize); handled {
+			return attr, err
+		}
+	}
+	return s.commitNow(ctx, ino, segments, expectedSize)
+}
+
+func readSingleWALMeta(t *testing.T, st *stageStore) (stageRecordMeta, []inofs.WriteSegment) {
+	t.Helper()
+	walFiles, _, err := st.scanForRecovery()
+	if err != nil || len(walFiles) != 1 {
+		t.Fatalf("scanForRecovery: files=%v err=%v", walFiles, err)
+	}
+	rd, err := st.verifyAndOpen(walFiles[0])
+	if err != nil {
+		t.Fatalf("verifyAndOpen(%s): %v", walFiles[0], err)
+	}
+	defer rd.close()
+	meta := rd.meta
+	var mainSegs []inofs.WriteSegment
+	for {
+		segs, rented, _, final, rerr := rd.readNextBatch(walMaxSegBytes)
+		if rerr != nil {
+			t.Fatalf("readNextBatch: %v", rerr)
+		}
+		for _, s := range segs {
+			mainSegs = append(mainSegs, inofs.WriteSegment{
+				Offset: s.Offset,
+				Data:   append([]byte(nil), s.Data...),
+			})
+		}
+		releasePooledBufs(rented)
+		if final {
+			break
+		}
+	}
+	return meta, mainSegs
+}
+
+func TestStreamingMidFlightFsyncCrashRecovery(t *testing.T) {
+	const chunkSize = 64 * 1024
+
+	type subCase struct {
+		name              string
+		maxSegBytes       int
+		streamMaxBatch    int64
+		initialLen        int
+		extraWriteAfter   bool
+		expectPrior       bool
+		expectExactOpSame bool
+	}
+
+	cases := []subCase{
+		{
+			name:            "same_dirtyGen_partial_stream_no_idempotency_conflict",
+			maxSegBytes:     chunkSize,
+			streamMaxBatch:  chunkSize,
+			initialLen:      chunkSize + 16*1024, // 64 KiB aligned chunk in flight + 16 KiB tail in intervals
+			extraWriteAfter: false,
+			expectPrior:     true,
+		},
+		{
+			name:            "bumped_dirtyGen_additional_writes_mid_flight",
+			maxSegBytes:     chunkSize,
+			streamMaxBatch:  chunkSize,
+			initialLen:      chunkSize + 16*1024,
+			extraWriteAfter: true,
+			expectPrior:     true,
+		},
+		{
+			name:            "streaming_batch_limit_exceeds_flush_batch_limit_partial",
+			maxSegBytes:     chunkSize,
+			streamMaxBatch:  2 * chunkSize,       // 128 KiB streaming batch vs 64 KiB flush batch
+			initialLen:      2*chunkSize + 12*1024,
+			extraWriteAfter: false,
+			expectPrior:     true,
+		},
+		{
+			name:              "same_dirtyGen_exact_aligned_stream_reuses_opid",
+			maxSegBytes:       chunkSize,
+			streamMaxBatch:    chunkSize,
+			initialLen:        chunkSize, // exact 64 KiB aligned chunk; buf.intervals empty
+			extraWriteAfter:   false,
+			expectPrior:       false,
+			expectExactOpSame: true,
+		},
+		{
+			name:            "streaming_batch_limit_exceeds_flush_batch_limit_exact_aligned",
+			maxSegBytes:     chunkSize,
+			streamMaxBatch:  2 * chunkSize, // 128 KiB streaming batch vs 64 KiB flush batch; intervals empty
+			initialLen:      2 * chunkSize,
+			extraWriteAfter: false,
+			expectPrior:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mock := newStrictExtentCASFS()
+			cacheDir := t.TempDir()
+
+			seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "stream-midflight.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("seed create: %v", err)
+			}
+			_ = sf.Release(ctx)
+			mock.setStorageType(seedAttr.Ino, "extent")
+			if seedAttr.Revision != 1 {
+				t.Fatalf("seed revision = %d, want 1", seedAttr.Revision)
+			}
+
+			committedCh := make(chan struct{})
+			releaseCh := make(chan struct{})
+			var streamKey atomic.Value
+			var commitOnce sync.Once
+			mock.mu.Lock()
+			mock.onWriteSegs = func(wctx context.Context, ino uint64, segs []inofs.WriteSegment, expectedSize *int64) (bool, inofs.Attr, error) {
+				opts, _ := inofs.WriteCASFrom(wctx)
+				if opts.IdempotencyKey == "" {
+					t.Errorf("streamFlushBatch missing IdempotencyKey")
+				}
+				streamKey.Store(opts.IdempotencyKey)
+				attr, werr := mock.commitNow(wctx, ino, segs, expectedSize)
+				if werr != nil {
+					return true, inofs.Attr{}, werr
+				}
+				if attr.Revision != 2 {
+					t.Errorf("expected stream commit rev 2, got %d", attr.Revision)
+				}
+				commitOnce.Do(func() { close(committedCh) })
+				<-releaseCh
+				// Return error without updating client baseRevision/WAL to simulate
+				// SIGKILL immediately after the server committed rev 1 -> 2.
+				return true, inofs.Attr{}, io.ErrUnexpectedEOF
+			}
+			mock.mu.Unlock()
+
+			wb1, err := New(mock, Config{
+				Policy:                 PolicyWriteBack,
+				SyncMode:               SyncInteractive,
+				FlushInterval:          time.Hour,
+				FlushDebounce:          time.Hour,
+				MaxSegmentBytes:        tc.maxSegBytes,
+				StreamingChunkBytes:    chunkSize,
+				StreamingMaxBatchBytes: tc.streamMaxBatch,
+				CacheDir:               cacheDir,
+				WriteCacheFreeRatio:    -1,
+			})
+			if err != nil {
+				t.Fatalf("new wb1: %v", err)
+			}
+			if err := wb1.Start(ctx); err != nil {
+				t.Fatalf("start wb1: %v", err)
+			}
+
+			want := make([]byte, tc.initialLen)
+			fillPattern(want, 77)
+			if _, err := wb1.WriteAt(ctx, seedAttr.Ino, 0, want); err != nil {
+				close(releaseCh)
+				t.Fatalf("write initial: %v", err)
+			}
+
+			select {
+			case <-committedCh:
+			case <-time.After(3 * time.Second):
+				close(releaseCh)
+				t.Fatalf("timed out waiting for streamFlushBatch to commit chunk(s)")
+			}
+
+			gotStreamKey, _ := streamKey.Load().(string)
+			if gotStreamKey == "" {
+				close(releaseCh)
+				t.Fatalf("expected non-empty streaming IdempotencyKey")
+			}
+
+			if tc.extraWriteAfter {
+				// Overwrite part of the already-streamed chunk and append a new tail,
+				// bumping buf.dirtyGen beyond buf.inFlightDirtyGen.
+				overwrite := bytes.Repeat([]byte("Z"), 4096)
+				if _, err := wb1.WriteAt(ctx, seedAttr.Ino, 0, overwrite); err != nil {
+					close(releaseCh)
+					t.Fatalf("write overwrite: %v", err)
+				}
+				copy(want[0:4096], overwrite)
+
+				extraTail := make([]byte, 32*1024)
+				fillPattern(extraTail, 99)
+				if _, err := wb1.WriteAt(ctx, seedAttr.Ino, int64(len(want)), extraTail); err != nil {
+					close(releaseCh)
+					t.Fatalf("write extraTail: %v", err)
+				}
+				want = append(want, extraTail...)
+			} else {
+				// Verify dirtyGen == inFlightDirtyGen right before interactive Fsync.
+				wb1.mu.Lock()
+				buf := wb1.inodes[seedAttr.Ino]
+				sameGen := buf != nil && buf.dirtyGen == buf.inFlightDirtyGen
+				wb1.mu.Unlock()
+				if !sameGen {
+					close(releaseCh)
+					t.Fatalf("expected dirtyGen == inFlightDirtyGen before Fsync")
+				}
+			}
+
+			// Interactive Fsync while streamFlushBatch is mid-flight at BaseRevision=1.
+			if err := wb1.Fsync(ctx, seedAttr.Ino, false); err != nil {
+				close(releaseCh)
+				t.Fatalf("interactive Fsync: %v", err)
+			}
+
+			meta, _ := readSingleWALMeta(t, wb1.stage)
+			if meta.Kind != stageKindNode || meta.BaseRevision != 1 {
+				close(releaseCh)
+				t.Fatalf("WAL meta = %+v, want stageKindNode BaseRevision=1", meta)
+			}
+			if tc.expectPrior {
+				if !meta.hasPrior() {
+					close(releaseCh)
+					t.Fatalf("expected stageFlagHasPrior set on WAL, got flags=0x%x", meta.Flags)
+				}
+				if !meta.priorIsStreaming() {
+					close(releaseCh)
+					t.Fatalf("expected stagePriorFlagStreaming set in PriorFlags=0x%x", meta.PriorFlags)
+				}
+				if meta.priorHasPendingSize() {
+					close(releaseCh)
+					t.Fatalf("streaming prior must NOT set stageFlagHasPendingSize: PriorFlags=0x%x", meta.PriorFlags)
+				}
+				if meta.PriorOpID != gotStreamKey {
+					close(releaseCh)
+					t.Fatalf("WAL PriorOpID = %q, want %q", meta.PriorOpID, gotStreamKey)
+				}
+				if meta.OpID == "" || meta.OpID == gotStreamKey {
+					close(releaseCh)
+					t.Fatalf("WAL OpID = %q must be distinct from PriorOpID = %q to avoid IDEMPOTENCY_CONFLICT", meta.OpID, gotStreamKey)
+				}
+			} else if tc.expectExactOpSame {
+				if meta.hasPrior() {
+					close(releaseCh)
+					t.Fatalf("exact-match streaming WAL unexpectedly set stageFlagHasPrior: %+v", meta)
+				}
+				if meta.OpID != gotStreamKey {
+					close(releaseCh)
+					t.Fatalf("exact-match streaming WAL OpID = %q, want %q", meta.OpID, gotStreamKey)
+				}
+			}
+
+			// Simulate SIGKILL (cancel workers without Drain, then unblock mock).
+			wb1.bgCancel()
+			close(releaseCh)
+			wb1.bgWG.Wait()
+
+			mock.mu.Lock()
+			mock.onWriteSegs = nil
+			mock.mu.Unlock()
+
+			// Remount and recover on the same CacheDir + remote state (currently rev 2).
+			wb2, err := New(mock, Config{
+				Policy:                 PolicyWriteBack,
+				SyncMode:               SyncInteractive,
+				MaxSegmentBytes:        tc.maxSegBytes,
+				StreamingChunkBytes:    chunkSize,
+				StreamingMaxBatchBytes: tc.streamMaxBatch,
+				CacheDir:               cacheDir,
+				WriteCacheFreeRatio:    -1,
+			})
+			if err != nil {
+				t.Fatalf("new wb2: %v", err)
+			}
+			if err := wb2.Start(ctx); err != nil {
+				t.Fatalf("remount recovery failed: %v (revConflicts=%d idemConflicts=%d)",
+					err, mock.revConflicts.Load(), mock.idemConflicts.Load())
+			}
+			t.Cleanup(func() { _ = wb2.Stop(ctx) })
+
+			if wb2.StagedCount() != 0 {
+				t.Fatalf("expected WAL = 0 after recovery, got %d", wb2.StagedCount())
+			}
+			if rs := wb2.RecoverStats(); rs.RecoveredNodes != 1 || rs.FailedFiles != 0 {
+				t.Fatalf("unexpected recovery stats: %+v", rs)
+			}
+			if mock.idemConflicts.Load() != 0 || mock.revConflicts.Load() != 0 {
+				t.Fatalf("unexpected conflicts during recovery: idem=%d rev=%d",
+					mock.idemConflicts.Load(), mock.revConflicts.Load())
+			}
+			raw, err := mock.mem.BatchRead(ctx, []uint64{seedAttr.Ino})
+			if err != nil {
+				t.Fatalf("read recovered bytes: %v", err)
+			}
+			if !bytes.Equal(raw[seedAttr.Ino], want) {
+				t.Fatalf("recovered bytes mismatch: got len=%d want len=%d", len(raw[seedAttr.Ino]), len(want))
+			}
+		})
+	}
+}
+
+func TestStreamingPreStagedFsyncMultiBatchCheckpointingCrashRecovery(t *testing.T) {
+	const chunkSize = 64 * 1024
+	const totalLen = 2*chunkSize + 16*1024 // chunk 0 [0..64K), chunk 1 [64..128K), tail [128..144K)
+
+	type crashPoint int
+	const (
+		crashAfterBatch1PreCheckpoint crashPoint = iota
+		crashBeforeBatch2CommitAfterCheckpoint
+		crashAfterBatch2PreCheckpoint
+	)
+
+	cases := []struct {
+		name  string
+		point crashPoint
+	}{
+		{name: "crash_after_batch1_before_post_checkpoint", point: crashAfterBatch1PreCheckpoint},
+		{name: "crash_after_batch1_checkpoint_before_batch2_commit", point: crashBeforeBatch2CommitAfterCheckpoint},
+		{name: "crash_after_batch2_before_post_checkpoint", point: crashAfterBatch2PreCheckpoint},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mock := newStrictExtentCASFS()
+			cacheDir := t.TempDir()
+
+			seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "pre-staged-stream.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("seed create: %v", err)
+			}
+			_ = sf.Release(ctx)
+			mock.setStorageType(seedAttr.Ino, "extent")
+
+			wb1, err := New(mock, Config{
+				Policy:                 PolicyWriteBack,
+				SyncMode:               SyncInteractive,
+				FlushInterval:          time.Hour,
+				FlushDebounce:          time.Hour,
+				MaxSegmentBytes:        chunkSize,
+				StreamingChunkBytes:    chunkSize,
+				StreamingMaxBatchBytes: chunkSize,
+				CacheDir:               cacheDir,
+				WriteCacheFreeRatio:    -1,
+			})
+			if err != nil {
+				t.Fatalf("new wb1: %v", err)
+			}
+			if err := wb1.Start(ctx); err != nil {
+				t.Fatalf("start wb1: %v", err)
+			}
+
+			want := make([]byte, totalLen)
+			fillPattern(want, 123)
+
+			// Seed buf with 1 byte, hold buf.flushMu so streaming/bg workers cannot
+			// start before Fsync writes the pre-stream WAL at BaseRevision = 1.
+			if _, err := wb1.WriteAt(ctx, seedAttr.Ino, 0, want[:1]); err != nil {
+				t.Fatalf("seed write: %v", err)
+			}
+			wb1.mu.Lock()
+			buf := wb1.inodes[seedAttr.Ino]
+			wb1.mu.Unlock()
+			if buf == nil || !buf.flushMu.tryLock() {
+				t.Fatalf("failed to lock buf.flushMu before pre-stream Fsync")
+			}
+
+			if _, err := wb1.WriteAt(ctx, seedAttr.Ino, 0, want); err != nil {
+				buf.flushMu.unlock()
+				t.Fatalf("write full payload: %v", err)
+			}
+			if err := wb1.Fsync(ctx, seedAttr.Ino, false); err != nil {
+				buf.flushMu.unlock()
+				t.Fatalf("pre-stream Fsync: %v", err)
+			}
+
+			// Verify pre-stream WAL is at BaseRevision = 1 with no Prior.
+			preMeta, _ := readSingleWALMeta(t, wb1.stage)
+			if preMeta.BaseRevision != 1 || preMeta.hasPrior() {
+				buf.flushMu.unlock()
+				t.Fatalf("pre-stream WAL = %+v, want BaseRevision=1 without prior", preMeta)
+			}
+
+			hitCrashPoint := make(chan struct{})
+			releaseCrash := make(chan struct{})
+			var crashOnce sync.Once
+			var batchCall atomic.Int32
+
+			mock.mu.Lock()
+			mock.onWriteSegs = func(wctx context.Context, ino uint64, segs []inofs.WriteSegment, expectedSize *int64) (bool, inofs.Attr, error) {
+				callNum := batchCall.Add(1)
+				opts, _ := inofs.WriteCASFrom(wctx)
+				if opts.IdempotencyKey == "" {
+					t.Errorf("batch %d missing IdempotencyKey", callNum)
+				}
+
+				switch callNum {
+				case 1:
+					// Before batch 1 HTTP upload started, pre-refresh MUST have updated
+					// the WAL on disk with BaseRevision=1 and PriorOpID == batch 1 key.
+					m1, _ := readSingleWALMeta(t, wb1.stage)
+					if m1.BaseRevision != 1 || !m1.hasPrior() || !m1.priorIsStreaming() || m1.PriorOpID != opts.IdempotencyKey || m1.OpID == opts.IdempotencyKey {
+						t.Errorf("batch 1 pre-refreshed WAL invalid: meta=%+v batch1Key=%q", m1, opts.IdempotencyKey)
+					}
+					attr, werr := mock.commitNow(wctx, ino, segs, expectedSize)
+					if werr != nil {
+						return true, inofs.Attr{}, werr
+					}
+					if attr.Revision != 2 {
+						t.Errorf("batch 1 rev = %d, want 2", attr.Revision)
+					}
+					if tc.point == crashAfterBatch1PreCheckpoint {
+						crashOnce.Do(func() { close(hitCrashPoint) })
+						<-releaseCrash
+						return true, inofs.Attr{}, io.ErrUnexpectedEOF
+					}
+					return true, attr, nil
+
+				case 2:
+					// Before batch 2 started, post-commit checkpoint of batch 1 MUST
+					// have advanced WAL BaseRevision to 2 and dropped chunk 0 [0..64K),
+					// and batch 2's pre-refresh MUST have recorded PriorOpID == batch 2 key.
+					m2, mainSegs := readSingleWALMeta(t, wb1.stage)
+					if m2.BaseRevision != 2 || !m2.hasPrior() || !m2.priorIsStreaming() || m2.PriorOpID != opts.IdempotencyKey || m2.OpID == opts.IdempotencyKey {
+						t.Errorf("batch 2 WAL invalid: meta=%+v batch2Key=%q", m2, opts.IdempotencyKey)
+					}
+					if len(mainSegs) == 0 || mainSegs[0].Offset != chunkSize {
+						t.Errorf("expected batch 1 chunk [0..%d) dropped from checkpointed WAL, got first main seg off=%d len=%d",
+							chunkSize, mainSegs[0].Offset, len(mainSegs))
+					}
+
+					if tc.point == crashBeforeBatch2CommitAfterCheckpoint {
+						crashOnce.Do(func() { close(hitCrashPoint) })
+						<-releaseCrash
+						return true, inofs.Attr{}, io.ErrUnexpectedEOF
+					}
+					attr, werr := mock.commitNow(wctx, ino, segs, expectedSize)
+					if werr != nil {
+						return true, inofs.Attr{}, werr
+					}
+					if attr.Revision != 3 {
+						t.Errorf("batch 2 rev = %d, want 3", attr.Revision)
+					}
+					crashOnce.Do(func() { close(hitCrashPoint) })
+					<-releaseCrash
+					return true, inofs.Attr{}, io.ErrUnexpectedEOF
+
+				default:
+					return true, inofs.Attr{}, io.ErrUnexpectedEOF
+				}
+			}
+			mock.mu.Unlock()
+
+			// Clear bypassDebounce so streamLoop (not bgLoop) drives the multi-batch stream.
+			wb1.mu.Lock()
+			buf.bypassDebounce = false
+			wb1.mu.Unlock()
+			buf.flushMu.unlock()
+			wb1.wakeStreaming()
+
+			select {
+			case <-hitCrashPoint:
+			case <-time.After(3 * time.Second):
+				close(releaseCrash)
+				t.Fatalf("timed out waiting for streaming crash point %s", tc.name)
+			}
+
+			// Simulate SIGKILL at the chosen crash point.
+			wb1.bgCancel()
+			close(releaseCrash)
+			wb1.bgWG.Wait()
+
+			mock.mu.Lock()
+			mock.onWriteSegs = nil
+			mock.mu.Unlock()
+
+			// Remount and recover.
+			wb2, err := New(mock, Config{
+				Policy:                 PolicyWriteBack,
+				SyncMode:               SyncInteractive,
+				MaxSegmentBytes:        chunkSize,
+				StreamingChunkBytes:    chunkSize,
+				StreamingMaxBatchBytes: chunkSize,
+				CacheDir:               cacheDir,
+				WriteCacheFreeRatio:    -1,
+			})
+			if err != nil {
+				t.Fatalf("new wb2: %v", err)
+			}
+			if err := wb2.Start(ctx); err != nil {
+				t.Fatalf("remount recovery failed at %s: %v (revConflicts=%d idemConflicts=%d)",
+					tc.name, err, mock.revConflicts.Load(), mock.idemConflicts.Load())
+			}
+			t.Cleanup(func() { _ = wb2.Stop(ctx) })
+
+			if wb2.StagedCount() != 0 {
+				t.Fatalf("expected WAL = 0 after recovery, got %d", wb2.StagedCount())
+			}
+			if rs := wb2.RecoverStats(); rs.RecoveredNodes != 1 || rs.FailedFiles != 0 {
+				t.Fatalf("unexpected recovery stats: %+v", rs)
+			}
+			if mock.idemConflicts.Load() != 0 || mock.revConflicts.Load() != 0 {
+				t.Fatalf("unexpected conflicts: idem=%d rev=%d", mock.idemConflicts.Load(), mock.revConflicts.Load())
+			}
+			raw, err := mock.mem.BatchRead(ctx, []uint64{seedAttr.Ino})
+			if err != nil {
+				t.Fatalf("read recovered bytes: %v", err)
+			}
+			if !bytes.Equal(raw[seedAttr.Ino], want) {
+				t.Fatalf("recovered bytes mismatch: got len=%d want len=%d", len(raw[seedAttr.Ino]), len(want))
+			}
+		})
+	}
+}
+
+func TestStreamingTruncateRefreshesStagedWALBeforeChunkUpload(t *testing.T) {
+	const chunkSize = 64 * 1024
+	ctx := context.Background()
+	mock := newStrictExtentCASFS()
+	cacheDir := t.TempDir()
+
+	// Seed a 100 KiB remote extent file (rev 2).
+	seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "trunc-stream.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("seed create: %v", err)
+	}
+	if _, err := sf.WriteAt(ctx, 0, bytes.Repeat([]byte("O"), 100*1024)); err != nil {
+		t.Fatalf("seed write: %v", err)
+	}
+	_ = sf.Release(ctx)
+	mock.setStorageType(seedAttr.Ino, "extent")
+
+	wb1, err := New(mock, Config{
+		Policy:                 PolicyWriteBack,
+		SyncMode:               SyncInteractive,
+		FlushInterval:          time.Hour,
+		FlushDebounce:          time.Hour,
+		MaxSegmentBytes:        chunkSize,
+		StreamingChunkBytes:    chunkSize,
+		StreamingMaxBatchBytes: chunkSize,
+		CacheDir:               cacheDir,
+		WriteCacheFreeRatio:    -1,
+	})
+	if err != nil {
+		t.Fatalf("new wb1: %v", err)
+	}
+	if err := wb1.Start(ctx); err != nil {
+		t.Fatalf("start wb1: %v", err)
+	}
+
+	// Truncate to 0, hold flushMu, write 80 KiB (1 aligned chunk + 16 KiB tail), Fsync.
+	zero := int64(0)
+	if _, err := wb1.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &zero}); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	wb1.mu.Lock()
+	buf := wb1.inodes[seedAttr.Ino]
+	wb1.mu.Unlock()
+	if buf == nil || !buf.flushMu.tryLock() {
+		t.Fatalf("failed to lock buf.flushMu")
+	}
+
+	want := make([]byte, chunkSize+16*1024)
+	fillPattern(want, 211)
+	if _, err := wb1.WriteAt(ctx, seedAttr.Ino, 0, want); err != nil {
+		buf.flushMu.unlock()
+		t.Fatalf("write: %v", err)
+	}
+	if err := wb1.Fsync(ctx, seedAttr.Ino, false); err != nil {
+		buf.flushMu.unlock()
+		t.Fatalf("fsync: %v", err)
+	}
+
+	preMeta, _ := readSingleWALMeta(t, wb1.stage)
+	if preMeta.BaseRevision != 2 || !preMeta.hasTruncate() {
+		buf.flushMu.unlock()
+		t.Fatalf("pre-stream WAL = %+v, want BaseRevision=2 with hasTruncate", preMeta)
+	}
+
+	hitChunk := make(chan struct{})
+	releaseChunk := make(chan struct{})
+	var hitOnce sync.Once
+	mock.mu.Lock()
+	mock.onWriteSegs = func(wctx context.Context, ino uint64, segs []inofs.WriteSegment, expectedSize *int64) (bool, inofs.Attr, error) {
+		opts, _ := inofs.WriteCASFrom(wctx)
+		// Truncate (rev 2 -> 3) MUST have refreshed WAL to BaseRevision=3,
+		// cleared hasTruncate, and pre-refresh MUST have attached PriorOpID.
+		m, _ := readSingleWALMeta(t, wb1.stage)
+		if m.BaseRevision != 3 || m.hasTruncate() || !m.hasPrior() || !m.priorIsStreaming() || m.PriorOpID != opts.IdempotencyKey {
+			t.Errorf("post-truncate WAL invalid before chunk upload: meta=%+v key=%q", m, opts.IdempotencyKey)
+		}
+		attr, werr := mock.commitNow(wctx, ino, segs, expectedSize)
+		if werr != nil {
+			return true, inofs.Attr{}, werr
+		}
+		if attr.Revision != 4 {
+			t.Errorf("chunk commit rev = %d, want 4", attr.Revision)
+		}
+		hitOnce.Do(func() { close(hitChunk) })
+		<-releaseChunk
+		return true, inofs.Attr{}, io.ErrUnexpectedEOF
+	}
+	mock.mu.Unlock()
+
+	wb1.mu.Lock()
+	buf.bypassDebounce = false
+	wb1.mu.Unlock()
+	buf.flushMu.unlock()
+	wb1.wakeStreaming()
+
+	select {
+	case <-hitChunk:
+	case <-time.After(3 * time.Second):
+		close(releaseChunk)
+		t.Fatalf("timed out waiting for streaming chunk after truncate")
+	}
+
+	wb1.bgCancel()
+	close(releaseChunk)
+	wb1.bgWG.Wait()
+
+	mock.mu.Lock()
+	mock.onWriteSegs = nil
+	mock.mu.Unlock()
+
+	wb2, err := New(mock, Config{
+		Policy:                 PolicyWriteBack,
+		SyncMode:               SyncInteractive,
+		MaxSegmentBytes:        chunkSize,
+		StreamingChunkBytes:    chunkSize,
+		StreamingMaxBatchBytes: chunkSize,
+		CacheDir:               cacheDir,
+		WriteCacheFreeRatio:    -1,
+	})
+	if err != nil {
+		t.Fatalf("new wb2: %v", err)
+	}
+	if err := wb2.Start(ctx); err != nil {
+		t.Fatalf("remount recovery failed: %v", err)
+	}
+	t.Cleanup(func() { _ = wb2.Stop(ctx) })
+
+	if wb2.StagedCount() != 0 {
+		t.Fatalf("expected WAL = 0 after recovery, got %d", wb2.StagedCount())
+	}
+	if mock.idemConflicts.Load() != 0 || mock.revConflicts.Load() != 0 {
+		t.Fatalf("unexpected conflicts: idem=%d rev=%d", mock.idemConflicts.Load(), mock.revConflicts.Load())
+	}
+	raw, err := mock.mem.BatchRead(ctx, []uint64{seedAttr.Ino})
+	if err != nil {
+		t.Fatalf("read recovered bytes: %v", err)
+	}
+	if !bytes.Equal(raw[seedAttr.Ino], want) {
+		t.Fatalf("recovered bytes mismatch: got len=%d want len=%d", len(raw[seedAttr.Ino]), len(want))
+	}
 }

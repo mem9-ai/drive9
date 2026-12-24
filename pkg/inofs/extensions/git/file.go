@@ -24,7 +24,8 @@ import (
 //
 // Strict lock order:
 //
-//	sb.commitMu -> w.uploadMu -> g.bufMu -> sb.mu -> (w.mu, g.pendingMu, g.nodeMu)
+//	sb.commitMu -> w.uploadMu -> g.bufMu -> sb.mu -> w.mu -> g.pendingMu
+//	(g.nodeMu is also a leaf lock below g.bufMu / sb.mu)
 //
 // Never acquire g.bufMu while holding sb.mu, and never hold sb.mu across remote
 // overlay uploads.
@@ -186,8 +187,9 @@ func (g *FS) snapshotSharedBufsForPath(ctx context.Context, w *workspace, rel st
 //  1. Snapshots any live open handle that raced in while the remote HTTP call
 //     was in flight (while w.overlay[rel] still holds the pre-mutation entry).
 //  2. Under g.bufMu, marks all matching buffers unlinked, moves still-open
-//     buffers into g.unlinkedBufs (discarding zero-ref buffers), applies
-//     w.set(rel, entry), and unlinks viewPath from the inode path table.
+//     buffers into g.unlinkedBufs (discarding zero-ref buffers), atomically
+//     sets w.overlay[rel] = entry while bumping g.latestPendingGen, and unlinks
+//     viewPath from the inode path table.
 //
 // Caller MUST hold w.uploadMu and MUST NOT hold g.bufMu or sb.mu.
 func (g *FS) commitUnlinkOrReplaceLocalState(
@@ -281,7 +283,7 @@ func (g *FS) commitUnlinkOrReplaceLocalState(
 			}
 			sb.mu.Unlock()
 		}
-		w.set(rel, entry)
+		g.setOverlayAndBumpPendingGen(w, rel, entry)
 		oldIno := g.unlinkPathMapping(viewPath)
 		g.bufMu.Unlock()
 		return oldIno
@@ -308,7 +310,7 @@ func (g *FS) commitRenameFinishLocalState(
 		}
 		sb.mu.Unlock()
 	}
-	w.set(relOld, whiteoutOld)
+	g.setOverlayAndBumpPendingGen(w, relOld, whiteoutOld)
 	movedIno, replacedIno = g.renamePathMapping(oldPath, newPath, w.id, relNew, isDir)
 	g.bufMu.Unlock()
 	return movedIno, replacedIno
@@ -1033,8 +1035,8 @@ func (sb *sharedGitBuf) commitLocked(ctx context.Context, targetGen uint64) erro
 			ws.uploadMu.Unlock()
 			return nil
 		}
-		sb.g.bumpPendingGen(ws.id, rel)
-		putErr := sb.g.putOverlay(ctx, ws, rel, overlayEntry{
+		pendingGen := sb.g.bumpPendingGen(ws.id, rel)
+		putErr := sb.g.putOverlay(ctx, ws, rel, pendingGen, overlayEntry{
 			Op:           "upsert",
 			Kind:         "file",
 			Content:      image,
@@ -1102,9 +1104,6 @@ func (sb *sharedGitBuf) enqueueWritebackLocked(ctx context.Context) error {
 	mode := formatFileMode(sb.mode)
 	rel := sb.rel
 	viewPath := sb.path
-	gen := sb.dirtyGen
-	sb.mu.Unlock()
-
 	entry := overlayEntry{
 		Op:           "upsert",
 		Kind:         "file",
@@ -1113,18 +1112,16 @@ func (sb *sharedGitBuf) enqueueWritebackLocked(ctx context.Context) error {
 		Materialized: true,
 		mtime:        time.Now(),
 	}
-	sb.w.set(rel, entry)
-
-	sb.mu.Lock()
-	if sb.dirtyGen == gen {
-		sb.dirty = false
-		if sb.wb != nil {
-			sb.wb.ClearDirty()
-		}
+	// Publish w.overlay[rel] and pending commit generation atomically while
+	// holding sb.mu (sb.commitMu -> sb.mu -> w.mu -> g.pendingMu) before
+	// clearing sb.dirty so Release cannot evict sb ahead of w.overlay and an
+	// Unlink/Rename cannot race past sb.unlinked to be resurrected.
+	sb.g.enqueueWritebackCommit(sb.w, rel, viewPath, sb.ino, entry)
+	sb.dirty = false
+	if sb.wb != nil {
+		sb.wb.ClearDirty()
 	}
 	sb.mu.Unlock()
-
-	sb.g.enqueueWritebackCommit(sb.w, rel, viewPath, sb.ino, entry)
 	return nil
 }
 
@@ -1384,14 +1381,48 @@ func pendingKey(wsID, rel string) string {
 	return wsID + "\x00" + rel
 }
 
-func (g *FS) bumpPendingGen(wsID, rel string) {
+func (g *FS) bumpPendingGen(wsID, rel string) uint64 {
 	key := pendingKey(wsID, rel)
 	g.pendingMu.Lock()
 	if g.latestPendingGen == nil {
 		g.latestPendingGen = make(map[string]uint64)
 	}
 	g.latestPendingGen[key]++
+	gen := g.latestPendingGen[key]
 	g.pendingMu.Unlock()
+	return gen
+}
+
+func (g *FS) setOverlayIfCurrent(w *workspace, rel string, gen uint64, entry overlayEntry) bool {
+	key := pendingKey(w.id, rel)
+	w.mu.Lock()
+	g.pendingMu.Lock()
+	current := g.latestPendingGen[key] == gen
+	if current {
+		if w.overlay == nil {
+			w.overlay = make(map[string]overlayEntry)
+		}
+		w.overlay[rel] = entry
+	}
+	g.pendingMu.Unlock()
+	w.mu.Unlock()
+	return current
+}
+
+func (g *FS) setOverlayAndBumpPendingGen(w *workspace, rel string, entry overlayEntry) {
+	key := pendingKey(w.id, rel)
+	w.mu.Lock()
+	g.pendingMu.Lock()
+	if w.overlay == nil {
+		w.overlay = make(map[string]overlayEntry)
+	}
+	w.overlay[rel] = entry
+	if g.latestPendingGen == nil {
+		g.latestPendingGen = make(map[string]uint64)
+	}
+	g.latestPendingGen[key]++
+	g.pendingMu.Unlock()
+	w.mu.Unlock()
 }
 
 func (g *FS) hasPendingCommit(wsID, rel string) bool {
@@ -1403,7 +1434,12 @@ func (g *FS) hasPendingCommit(wsID, rel string) bool {
 
 func (g *FS) enqueueWritebackCommit(w *workspace, rel, viewPath string, ino uint64, entry overlayEntry) {
 	key := pendingKey(w.id, rel)
+	w.mu.Lock()
 	g.pendingMu.Lock()
+	if w.overlay == nil {
+		w.overlay = make(map[string]overlayEntry)
+	}
+	w.overlay[rel] = entry
 	if g.pendingCommits == nil {
 		g.pendingCommits = make(map[string]*pendingOverlayCommit)
 	}
@@ -1424,6 +1460,7 @@ func (g *FS) enqueueWritebackCommit(w *workspace, rel, viewPath string, ino uint
 	g.pendingCommits[key] = pc
 	g.pendingWG.Add(1)
 	g.pendingMu.Unlock()
+	w.mu.Unlock()
 
 	go func() {
 		defer g.pendingWG.Done()
@@ -1436,18 +1473,39 @@ func (g *FS) enqueueWritebackCommit(w *workspace, rel, viewPath string, ino uint
 		g.pendingMu.Lock()
 		superseded := g.latestPendingGen[key] > pc.gen
 		g.pendingMu.Unlock()
-		var err error
+		var (
+			committed overlayEntry
+			err       error
+		)
 		if !superseded {
-			err = g.putOverlay(ctx, w, rel, entry)
+			committed, err = g.putOverlayRemoteOnly(ctx, w, rel, entry)
+		}
+		if !superseded && err == nil {
+			w.mu.Lock()
+			g.pendingMu.Lock()
+			if g.latestPendingGen[key] == pc.gen {
+				if w.overlay == nil {
+					w.overlay = make(map[string]overlayEntry)
+				}
+				w.overlay[rel] = committed
+			} else {
+				superseded = true
+			}
+			pc.err = nil
+			if cur, ok := g.pendingCommits[key]; ok && cur == pc {
+				delete(g.pendingCommits, key)
+			}
+			g.pendingMu.Unlock()
+			w.mu.Unlock()
+		} else {
+			g.pendingMu.Lock()
+			pc.err = err
+			if cur, ok := g.pendingCommits[key]; ok && cur == pc && err == nil {
+				delete(g.pendingCommits, key)
+			}
+			g.pendingMu.Unlock()
 		}
 		w.uploadMu.Unlock()
-
-		g.pendingMu.Lock()
-		pc.err = err
-		if cur, ok := g.pendingCommits[key]; ok && cur == pc && err == nil {
-			delete(g.pendingCommits, key)
-		}
-		g.pendingMu.Unlock()
 
 		if superseded {
 			return
@@ -1482,21 +1540,40 @@ func (g *FS) drainPendingCommitFor(ctx context.Context, wsID, rel string) error 
 		// commit/unlink/rename has already superseded this snapshot.
 		pc.ws.uploadMu.Lock()
 		g.pendingMu.Lock()
-		superseded := g.latestPendingGen[key] > pc.gen
+		superseded := g.latestPendingGen[key] > pc.gen || g.pendingCommits[key] != pc
 		g.pendingMu.Unlock()
-		var err error
+		var (
+			committed overlayEntry
+			err       error
+		)
 		if !superseded {
-			err = g.putOverlay(ctx, pc.ws, pc.rel, pc.entry)
+			committed, err = g.putOverlayRemoteOnly(ctx, pc.ws, pc.rel, pc.entry)
+		}
+		if !superseded && err == nil {
+			pc.ws.mu.Lock()
+			g.pendingMu.Lock()
+			if g.latestPendingGen[key] == pc.gen {
+				if pc.ws.overlay == nil {
+					pc.ws.overlay = make(map[string]overlayEntry)
+				}
+				pc.ws.overlay[pc.rel] = committed
+			}
+			if cur, ok := g.pendingCommits[key]; ok && cur == pc {
+				delete(g.pendingCommits, key)
+			}
+			g.pendingMu.Unlock()
+			pc.ws.mu.Unlock()
+		} else if err == nil {
+			g.pendingMu.Lock()
+			if cur, ok := g.pendingCommits[key]; ok && cur == pc {
+				delete(g.pendingCommits, key)
+			}
+			g.pendingMu.Unlock()
 		}
 		pc.ws.uploadMu.Unlock()
 		if err != nil {
 			return err
 		}
-		g.pendingMu.Lock()
-		if cur, ok := g.pendingCommits[key]; ok && cur == pc {
-			delete(g.pendingCommits, key)
-		}
-		g.pendingMu.Unlock()
 	}
 	return nil
 }

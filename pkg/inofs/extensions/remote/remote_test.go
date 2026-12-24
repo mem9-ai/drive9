@@ -101,7 +101,8 @@ type mockV2Server struct {
 	onReadPlan        func(req client.V2MetaReadPlanRequest)
 	beforeReadPlan    func(w http.ResponseWriter, req client.V2MetaReadPlanRequest) bool
 	beforeGetAttr     func(w http.ResponseWriter, req client.V2MetaGetAttrRequest) bool
-	onSetAttr         func(req client.V2MetaSetAttrRequest)
+	onSetAttr               func(req client.V2MetaSetAttrRequest)
+	onBatchCreate           func(req client.V2MetaBatchCreateRequest)
 	onS3Get           func(key string, r *http.Request)
 	beforeS3Put       func(w http.ResponseWriter, key string) bool
 	onCopyRange       func(w http.ResponseWriter, req client.V2MetaCopyRangeRequest) bool
@@ -1158,6 +1159,12 @@ func (m *mockV2Server) handleBatchCreate(w http.ResponseWriter, r *http.Request)
 	m.batchCreateCalls.Add(1)
 	var req client.V2MetaBatchCreateRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	m.hookMu.RLock()
+	hook := m.onBatchCreate
+	m.hookMu.RUnlock()
+	if hook != nil {
+		hook(req)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if len(req.Items) > m.caps.MaxBatchCreateItems {
@@ -4950,4 +4957,276 @@ func TestRemoteDisambiguateUploadNotFound(t *testing.T) {
 			t.Fatalf("inline commit-write should not issue extra V2MetaGetAttr probe, got %d", got)
 		}
 	})
+}
+
+func TestRemoteBatchCreateDeferredMtime(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("auto_stamped_mtime_skips_post_write_setattr", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		var (
+			mu        sync.Mutex
+			batchReqs []client.V2MetaBatchCreateRequest
+		)
+		srv.hookMu.Lock()
+		srv.onBatchCreate = func(req client.V2MetaBatchCreateRequest) {
+			mu.Lock()
+			batchReqs = append(batchReqs, req)
+			mu.Unlock()
+		}
+		srv.hookMu.Unlock()
+
+		payload := bytes.Repeat([]byte("A"), 96) // > InlineThreshold (64) -> deferred WriteSegments
+		stamp := time.UnixMilli(1700000123456)
+		results, err := rfs.BatchCreate(ctx, []inofs.BatchCreateItem{{
+			ParentIno:     inofs.RootIno,
+			Name:          "deferred-auto.bin",
+			Kind:          inofs.KindRegular,
+			Mode:          0o644,
+			Exclusive:     true,
+			Data:          payload,
+			Mtime:         &stamp,
+			MtimeExplicit: false,
+		}})
+		if err != nil {
+			t.Fatalf("BatchCreate: %v", err)
+		}
+		if len(results) != 1 || results[0].Err != nil {
+			t.Fatalf("BatchCreate results = %+v, want 1 ok result", results)
+		}
+
+		mu.Lock()
+		if len(batchReqs) != 1 || len(batchReqs[0].Items) != 1 {
+			mu.Unlock()
+			t.Fatalf("captured batch-create requests = %+v, want 1 item", batchReqs)
+		}
+		wireMtime := batchReqs[0].Items[0].MtimeMs
+		mu.Unlock()
+		if wireMtime == nil || *wireMtime != stamp.UnixMilli() {
+			t.Fatalf("wire.MtimeMs = %v, want %d", wireMtime, stamp.UnixMilli())
+		}
+		if got := srv.extentCommitCalls.Load(); got != 1 {
+			t.Fatalf("extentCommitCalls = %d, want 1", got)
+		}
+		if got := srv.setAttrCalls.Load(); got != 0 {
+			t.Fatalf("setAttrCalls = %d, want 0 for non-explicit mtime", got)
+		}
+
+		buf := make([]byte, len(payload))
+		n, err := rfs.ReadAt(ctx, results[0].Attr.Ino, 0, buf)
+		if err != nil || n != len(payload) || !bytes.Equal(buf, payload) {
+			t.Fatalf("ReadAt deferred-auto.bin = (%d, %v), want %d matching bytes", n, err, len(payload))
+		}
+	})
+
+	t.Run("explicit_mtime_issues_post_write_setattr", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		var (
+			mu          sync.Mutex
+			batchReqs   []client.V2MetaBatchCreateRequest
+			setAttrReqs []client.V2MetaSetAttrRequest
+		)
+		srv.hookMu.Lock()
+		srv.onBatchCreate = func(req client.V2MetaBatchCreateRequest) {
+			mu.Lock()
+			batchReqs = append(batchReqs, req)
+			mu.Unlock()
+		}
+		srv.onCommitWrite = func(req client.V2MetaCommitWriteRequest) {
+			// Simulate production commit-write overwriting mtime with server clock.
+			srv.mu.Lock()
+			if n, ok := srv.nodes[req.NodeID]; ok {
+				n.mtimeMs = time.Now().UnixMilli()
+			}
+			srv.mu.Unlock()
+		}
+		srv.onSetAttr = func(req client.V2MetaSetAttrRequest) {
+			mu.Lock()
+			setAttrReqs = append(setAttrReqs, req)
+			mu.Unlock()
+		}
+		srv.hookMu.Unlock()
+
+		payload := bytes.Repeat([]byte("B"), 96) // > InlineThreshold (64) -> deferred WriteSegments
+		explicitMtime := time.UnixMilli(1690000654321)
+		results, err := rfs.BatchCreate(ctx, []inofs.BatchCreateItem{{
+			ParentIno:     inofs.RootIno,
+			Name:          "deferred-explicit.bin",
+			Kind:          inofs.KindRegular,
+			Mode:          0o644,
+			Exclusive:     true,
+			Data:          payload,
+			Mtime:         &explicitMtime,
+			MtimeExplicit: true,
+		}})
+		if err != nil {
+			t.Fatalf("BatchCreate: %v", err)
+		}
+		if len(results) != 1 || results[0].Err != nil {
+			t.Fatalf("BatchCreate results = %+v, want 1 ok result", results)
+		}
+
+		mu.Lock()
+		if len(batchReqs) != 1 || len(batchReqs[0].Items) != 1 {
+			mu.Unlock()
+			t.Fatalf("captured batch-create requests = %+v, want 1 item", batchReqs)
+		}
+		wireMtime := batchReqs[0].Items[0].MtimeMs
+		capturedSetAttrs := append([]client.V2MetaSetAttrRequest(nil), setAttrReqs...)
+		mu.Unlock()
+
+		if wireMtime == nil || *wireMtime != explicitMtime.UnixMilli() {
+			t.Fatalf("wire.MtimeMs = %v, want %d", wireMtime, explicitMtime.UnixMilli())
+		}
+		if got := srv.extentCommitCalls.Load(); got != 1 {
+			t.Fatalf("extentCommitCalls = %d, want 1", got)
+		}
+		if got := srv.setAttrCalls.Load(); got != 1 {
+			t.Fatalf("setAttrCalls = %d, want 1 for explicit mtime", got)
+		}
+		if len(capturedSetAttrs) != 1 || capturedSetAttrs[0].MtimeMs == nil || *capturedSetAttrs[0].MtimeMs != explicitMtime.UnixMilli() {
+			t.Fatalf("captured SetAttr requests = %+v, want 1 with MtimeMs=%d", capturedSetAttrs, explicitMtime.UnixMilli())
+		}
+		if got := results[0].Attr.Mtime.UnixMilli(); got != explicitMtime.UnixMilli() {
+			t.Fatalf("returned attr Mtime = %d, want %d", got, explicitMtime.UnixMilli())
+		}
+
+		buf := make([]byte, len(payload))
+		n, err := rfs.ReadAt(ctx, results[0].Attr.Ino, 0, buf)
+		if err != nil || n != len(payload) || !bytes.Equal(buf, payload) {
+			t.Fatalf("ReadAt deferred-explicit.bin = (%d, %v), want %d matching bytes", n, err, len(payload))
+		}
+	})
+}
+
+func TestRemoteOpMetricClassification(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockV2Server(t)
+
+	var (
+		mu  sync.Mutex
+		ops []string
+	)
+	takeCounts := func() map[string]int {
+		mu.Lock()
+		defer mu.Unlock()
+		counts := make(map[string]int, len(ops))
+		for _, op := range ops {
+			counts[op]++
+		}
+		ops = ops[:0]
+		return counts
+	}
+
+	rfs := newTestRemoteFS(t, srv, Config{
+		Exclusive: true,
+		OnRemoteOp: func(name string, _ error, _ time.Duration, _ uint64) {
+			mu.Lock()
+			ops = append(ops, name)
+			mu.Unlock()
+		},
+	})
+	// Discard Start() stat ops.
+	takeCounts()
+
+	// 1. Regular-file Create emits "write", not "mutation".
+	fAttr, fh, err := rfs.Create(ctx, inofs.RootIno, "created.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	_ = fh.Release(ctx)
+	counts := takeCounts()
+	if counts["write"] != 1 || counts["mutation"] != 0 {
+		t.Fatalf("Create ops = %v, want write=1 mutation=0", counts)
+	}
+
+	// 2. Create layout-conflict retry also emits "write", not "mutation".
+	srv.seedSparseExtent("root", "existing-ext.bin", 128, map[int64][]byte{0: bytes.Repeat([]byte("E"), 32)})
+	_, fhExt, err := rfs.Create(ctx, inofs.RootIno, "existing-ext.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("Create layout-conflict retry: %v", err)
+	}
+	_ = fhExt.Release(ctx)
+	counts = takeCounts()
+	if counts["write"] != 2 || counts["mutation"] != 0 {
+		t.Fatalf("Create layout-conflict ops = %v, want write=2 mutation=0", counts)
+	}
+
+	// 3. Regular-file BatchCreate (explicit KindRegular, empty default Kind, and mixed file+dir) emits "write".
+	bres, err := rfs.BatchCreate(ctx, []inofs.BatchCreateItem{
+		{ParentIno: inofs.RootIno, Name: "batch-reg.txt", Kind: inofs.KindRegular, Mode: 0o644, Exclusive: true, Data: []byte("abc")},
+		{ParentIno: inofs.RootIno, Name: "batch-default.txt", Mode: 0o644, Exclusive: true, Data: []byte("def")},
+		{ParentIno: inofs.RootIno, Name: "batch-mixed-dir", Kind: inofs.KindDir, Mode: 0o755},
+	})
+	if err != nil {
+		t.Fatalf("BatchCreate regular/mixed: %v", err)
+	}
+	for i, r := range bres {
+		if r.Err != nil {
+			t.Fatalf("BatchCreate regular/mixed[%d]: %v", i, r.Err)
+		}
+	}
+	counts = takeCounts()
+	if counts["write"] != 1 || counts["mutation"] != 0 {
+		t.Fatalf("regular-file BatchCreate ops = %v, want write=1 mutation=0", counts)
+	}
+
+	// 4. Directory-only BatchCreate emits "mutation", not "write".
+	dirRes, err := rfs.BatchCreate(ctx, []inofs.BatchCreateItem{
+		{ParentIno: inofs.RootIno, Name: "dir-only-1", Kind: inofs.KindDir, Mode: 0o755},
+		{ParentIno: inofs.RootIno, Name: "dir-only-2", Kind: inofs.KindDir, Mode: 0o755},
+	})
+	if err != nil {
+		t.Fatalf("BatchCreate dir-only: %v", err)
+	}
+	for i, r := range dirRes {
+		if r.Err != nil {
+			t.Fatalf("BatchCreate dir-only[%d]: %v", i, r.Err)
+		}
+	}
+	counts = takeCounts()
+	if counts["mutation"] != 1 || counts["write"] != 0 {
+		t.Fatalf("dir-only BatchCreate ops = %v, want mutation=1 write=0", counts)
+	}
+
+	// 5. Mkdir emits "mutation".
+	if _, err := rfs.Mkdir(ctx, inofs.RootIno, "mk-dir", 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	counts = takeCounts()
+	if counts["mutation"] != 1 || counts["write"] != 0 {
+		t.Fatalf("Mkdir ops = %v, want mutation=1 write=0", counts)
+	}
+
+	// 6. SetAttr emits "mutation".
+	mode := uint32(0o600)
+	if _, err := rfs.SetAttr(ctx, fAttr.Ino, inofs.SetAttrRequest{Mode: &mode}); err != nil {
+		t.Fatalf("SetAttr: %v", err)
+	}
+	counts = takeCounts()
+	if counts["mutation"] != 1 || counts["write"] != 0 {
+		t.Fatalf("SetAttr ops = %v, want mutation=1 write=0", counts)
+	}
+
+	// 7. Rename emits "mutation" (plus pre-lookup "stat"), not "write".
+	if err := rfs.Rename(ctx, inofs.RootIno, "created.txt", inofs.RootIno, "renamed.txt", 0); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	counts = takeCounts()
+	if counts["mutation"] != 1 || counts["write"] != 0 {
+		t.Fatalf("Rename ops = %v, want mutation=1 write=0", counts)
+	}
+
+	// 8. Unlink emits "mutation".
+	if err := rfs.Unlink(ctx, inofs.RootIno, "renamed.txt"); err != nil {
+		t.Fatalf("Unlink: %v", err)
+	}
+	counts = takeCounts()
+	if counts["mutation"] != 1 || counts["write"] != 0 {
+		t.Fatalf("Unlink ops = %v, want mutation=1 write=0", counts)
+	}
 }

@@ -656,7 +656,7 @@ func (f *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 		Layout:    layout,
 		Exclusive: exclusive,
 	})
-	f.recordOp("mutation", err, start, 0)
+	f.recordOp("write", err, start, 0)
 	if err != nil && !exclusive && client.IsV2MetaLayoutConflict(err) {
 		altLayout := "extent"
 		if layout == "extent" {
@@ -671,7 +671,7 @@ func (f *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 			Layout:    altLayout,
 			Exclusive: false,
 		})
-		f.recordOp("mutation", err, start, 0)
+		f.recordOp("write", err, start, 0)
 	}
 	if err != nil {
 		return inofs.Attr{}, nil, mapError(err)
@@ -1029,15 +1029,19 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 			return nil
 		}
 		wireItems := make([]client.V2MetaBatchCreateItem, len(batch))
+		opName := "mutation"
 		for i, p := range batch {
 			wireItems[i] = p.wire
+			if p.item.Kind == "" || p.item.Kind == inofs.KindRegular {
+				opName = "write"
+			}
 		}
 		start := time.Now()
 		resp, err := f.cfg.Client.V2MetaBatchCreate(ctx, client.V2MetaBatchCreateRequest{
 			View:  f.cfg.View,
 			Items: wireItems,
 		})
-		f.recordOp("mutation", err, start, uint64(batchBytes))
+		f.recordOp(opName, err, start, uint64(batchBytes))
 		if err != nil {
 			mapped := mapError(err)
 			for _, p := range batch {
@@ -1152,7 +1156,9 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 			if int64(len(item.Data)) > inlineLimit || encLen > maxBytes {
 				wire.Layout = "extent"
 				deferredData = item.Data
-				deferredMtime = item.Mtime
+				if item.MtimeExplicit {
+					deferredMtime = item.Mtime
+				}
 			} else {
 				wire.Layout = f.cfg.DefaultLayout
 				if len(item.Data) > 0 {
@@ -1210,7 +1216,7 @@ func (f *FS) fallbackBatchCreateItem(ctx context.Context, item inofs.BatchCreate
 		}
 		attr = updated
 	}
-	if item.Mtime != nil {
+	if item.Mtime != nil && item.MtimeExplicit {
 		if mAttr, merr := f.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Mtime: item.Mtime}); merr == nil {
 			attr = mAttr
 		}

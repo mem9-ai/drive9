@@ -122,7 +122,9 @@ type inodeBuf struct {
 	stageOpID              string
 	inFlightOpID           string
 	inFlightDirtyGen       uint64
-	inFlightRefs           []spanRef // non-owning view of flushLockedBuf's refs; cleared under w.mu before releaseRefs()
+	inFlightRefs           []spanRef // non-owning view of flushLockedBuf's/streamFlushBatch's refs; cleared under w.mu before releaseRefs()
+	inFlightPartial        bool
+	inFlightStreaming      bool
 	inFlightBaseRev        int64
 	inFlightBaseSize       int64
 	inFlightHasBaseSize    bool
@@ -226,6 +228,8 @@ func (b *inodeBuf) clearInFlightMetaLocked() {
 	b.inFlightOpID = ""
 	b.inFlightDirtyGen = 0
 	b.inFlightRefs = nil
+	b.inFlightPartial = false
+	b.inFlightStreaming = false
 	b.inFlightBaseRev = 0
 	b.inFlightBaseSize = 0
 	b.inFlightHasBaseSize = false
@@ -2502,7 +2506,17 @@ func (w *FS) persistStageLockedBuf(
 ) (bool, <-chan struct{}, error) {
 	buf.stageMu.Lock()
 	defer buf.stageMu.Unlock()
+	return w.persistStageWithStageMuLocked(resolver, ino, buf, syncNow, waitInFlightCreate, false)
+}
 
+func (w *FS) persistStageWithStageMuLocked(
+	resolver inofs.NodeIDResolver,
+	ino uint64,
+	buf *inodeBuf,
+	syncNow bool,
+	waitInFlightCreate bool,
+	forceRewrite bool,
+) (bool, <-chan struct{}, error) {
 	for {
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
@@ -2526,7 +2540,7 @@ func (w *FS) persistStageLockedBuf(
 			w.mu.Unlock()
 			return true, nil, nil
 		}
-		if buf.stagedOnDisk && buf.stageFile != "" && buf.stagedDirtyGen == buf.dirtyGen && buf.stagedIsTemp == isTemp {
+		if !forceRewrite && buf.stagedOnDisk && buf.stageFile != "" && buf.stagedDirtyGen == buf.dirtyGen && buf.stagedIsTemp == isTemp {
 			if !syncNow || buf.stagedSynced {
 				w.mu.Unlock()
 				return true, nil, nil
@@ -2555,6 +2569,7 @@ func (w *FS) persistStageLockedBuf(
 			w.mu.Unlock()
 			continue
 		}
+		forceRewrite = false
 
 		meta, err := buildStageRecordMeta(resolver, resolved, tn, isTemp, buf)
 		if err != nil {
@@ -2568,6 +2583,8 @@ func (w *FS) persistStageLockedBuf(
 		refs := mergedSpanRefs(&buf.inFlight, &buf.intervals)
 		snapDirtyGen := buf.dirtyGen
 		snapIsTemp := isTemp
+		snapBaseRev := buf.baseRevision
+		snapInFlightOpID := buf.inFlightOpID
 		w.mu.Unlock()
 
 		newFile, err := w.stage.persistStreamWithPrior(meta, priorRefs, refs, syncNow)
@@ -2579,7 +2596,7 @@ func (w *FS) persistStageLockedBuf(
 
 		var prevFile string
 		var discardNew bool
-		var retryAsNode bool
+		var retryWAL bool
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
 		_, stillTemp := w.tempNodes[resolved]
@@ -2590,7 +2607,15 @@ func (w *FS) persistStageLockedBuf(
 			// stageKindCreate WAL. Discard the stale create WAL and retry so we
 			// persist a stageKindNode WAL keyed by the real persistent NodeID.
 			discardNew = true
-			retryAsNode = true
+			retryWAL = true
+		} else if !snapIsTemp && !stillTemp &&
+			(buf.baseRevision != snapBaseRev || (buf.inFlightOpID != "" && buf.inFlightOpID != snapInFlightOpID)) {
+			// A background flush/stream advanced baseRevision or started a new
+			// in-flight upload while we were writing newFile. Discard the stale
+			// snapshot and retry so the installed WAL carries the latest
+			// BaseRevision and PriorOpID provenance.
+			discardNew = true
+			retryWAL = true
 		} else {
 			prevFile = buf.stageFile
 			buf.stageFile = newFile
@@ -2606,7 +2631,7 @@ func (w *FS) persistStageLockedBuf(
 
 		if discardNew {
 			w.stage.RemoveFile(newFile)
-			if retryAsNode {
+			if retryWAL {
 				continue
 			}
 			return true, nil, nil
@@ -2626,7 +2651,11 @@ func buildStageRecordMeta(
 	buf *inodeBuf,
 ) (stageRecordMeta, error) {
 	var m stageRecordMeta
-	if buf.inFlightOpID != "" && buf.dirtyGen == buf.inFlightDirtyGen {
+	inFlightExactMatch := buf.inFlightOpID != "" &&
+		!buf.inFlightPartial &&
+		buf.dirtyGen == buf.inFlightDirtyGen &&
+		buf.intervals.isEmpty()
+	if inFlightExactMatch {
 		m.OpID = buf.inFlightOpID
 	} else {
 		if buf.stageOpID == "" || buf.stageOpID == buf.inFlightOpID {
@@ -2677,7 +2706,7 @@ func buildStageRecordMeta(
 		m.BaseRevision = buf.baseRevision
 		m.Flags |= stageFlagHasBaseRev
 		if buf.inFlightOpID != "" &&
-			buf.dirtyGen != buf.inFlightDirtyGen &&
+			!inFlightExactMatch &&
 			len(buf.inFlightRefs) > 0 &&
 			buf.inFlightBaseRev > 0 &&
 			buf.baseRevision == buf.inFlightBaseRev {
@@ -2694,6 +2723,9 @@ func buildStageRecordMeta(
 			if buf.inFlightHasBaseSize && buf.inFlightBaseSize >= 0 {
 				m.PriorFlags |= stagePriorFlagHasBaseSize
 				m.PriorBaseSize = buf.inFlightBaseSize
+			}
+			if buf.inFlightStreaming {
+				m.PriorFlags |= stagePriorFlagStreaming
 			}
 		}
 	}

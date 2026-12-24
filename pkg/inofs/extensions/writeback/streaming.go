@@ -280,6 +280,36 @@ func (w *FS) streamFlushInode(ctx context.Context, ino uint64, buf *inodeBuf) bo
 	}
 }
 
+// refreshStagedWALLockedFlush refreshes an existing on-disk WAL for buf while
+// buf.flushMu is held (strict lock ordering: flushMu -> stageMu -> mu).
+// It waits out any concurrent foreground persistStageLockedBuf so no stale WAL
+// can race ahead of a streaming commit or revision advance, and returns nil
+// immediately with zero disk I/O if buf has no WAL staged on disk.
+func (w *FS) refreshStagedWALLockedFlush(realIno uint64, buf *inodeBuf, syncNow bool) error {
+	if w.stage == nil {
+		return nil
+	}
+	resolver, hasResolver := inofs.As[inofs.NodeIDResolver](w.Inner)
+	if !hasResolver {
+		return nil
+	}
+
+	buf.stageMu.Lock()
+	defer buf.stageMu.Unlock()
+
+	w.mu.Lock()
+	if w.inodes[realIno] != buf || !buf.stagedOnDisk {
+		w.mu.Unlock()
+		return nil
+	}
+	syncNow = syncNow || buf.stagedSynced
+	buf.stagedDirtyGen = 0
+	w.mu.Unlock()
+
+	_, _, err := w.persistStageWithStageMuLocked(resolver, realIno, buf, syncNow, false, true)
+	return err
+}
+
 // streamFlushBatch executes one aligned streaming upload batch for buf while
 // buf.flushMu is held, releasing w.mu across remote I/O and returning true if
 // another full aligned batch is immediately ready on buf.
@@ -323,21 +353,35 @@ func (w *FS) streamFlushBatch(
 			w.mu.Unlock()
 			return false
 		}
+		var (
+			needTruncRefresh bool
+			truncSyncNow     bool
+		)
 		if tAttr.Revision > 0 {
 			updateBufBaseRevisionLocked(buf, tAttr)
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {
 				buf.stagedDirtyGen = 0
+				truncSyncNow = buf.stagedSynced
 			}
+			needTruncRefresh = w.stage != nil
 		}
 		if buf.truncGen == snapTruncGen {
 			buf.hasTruncate = false
 			if buf.hasPendingSize && buf.pendingSize == floor {
 				buf.hasPendingSize = false
 			}
-			break
+			if !needTruncRefresh {
+				break
+			}
 		}
 		w.mu.Unlock()
+		if needTruncRefresh {
+			if rerr := w.refreshStagedWALLockedFlush(realIno, buf, truncSyncNow); rerr != nil {
+				w.recordStreamFailure(buf, false, rerr)
+				return false
+			}
+		}
 	}
 
 	// w.mu is held upon exiting the truncate loop above.
@@ -348,7 +392,23 @@ func (w *FS) streamFlushBatch(
 	moved := buf.intervals.moveAlignedChunksTo(&buf.inFlight, w.cfg.StreamingChunkBytes, w.cfg.StreamingMaxBatchBytes)
 	if moved == 0 {
 		buf.streamReady = false
+		var stageToRemove string
+		if !buf.hasPendingFlush() {
+			buf.hasLogicalSize = false
+			buf.bypassDebounce = false
+			buf.flushed = true
+			buf.detachActiveSpillLocked()
+			stageToRemove = w.clearBufStageLocked(realIno, buf)
+			w.syncBufAccountingLocked(buf)
+			if w.inodes[realIno] == buf {
+				delete(w.inodes, realIno)
+				w.syncInoPinLocked(realIno)
+			}
+		}
 		w.mu.Unlock()
+		if stageToRemove != "" && w.stage != nil {
+			w.stage.RemoveFile(stageToRemove)
+		}
 		return false
 	}
 	if buf.inFlight.hasSpilled() {
@@ -358,9 +418,39 @@ func (w *FS) streamFlushBatch(
 		buf.detachActiveSpillLocked()
 	}
 	refs := buf.inFlight.snapshotSpanRefs()
+	partial := !buf.intervals.isEmpty() ||
+		buf.hasTruncate ||
+		buf.hasPendingSize ||
+		!buf.meta.isEmpty() ||
+		moved > int64(w.flushBatchLimit())
+	var flightOpID string
+	if !partial && buf.stageOpID != "" {
+		flightOpID = buf.stageOpID
+	} else {
+		flightOpID = newStageOpID()
+	}
+	buf.inFlightOpID = flightOpID
+	buf.inFlightDirtyGen = buf.dirtyGen
+	buf.inFlightRefs = refs
+	buf.inFlightPartial = partial
+	buf.inFlightStreaming = true
+	if buf.hasBaseRevision && buf.baseRevision > 0 {
+		buf.inFlightBaseRev = buf.baseRevision
+	} else {
+		buf.inFlightBaseRev = 0
+	}
+	buf.inFlightBaseSize = buf.baseSize
+	buf.inFlightHasBaseSize = buf.hasBaseSize
+	buf.inFlightLogicalSize = buf.effectiveDirtySize()
+	buf.inFlightHasTruncate = false
+	buf.inFlightTruncateFloor = 0
+	buf.inFlightHasPendingSize = false
+
 	buf.intervalGen++
 	buf.streamReady = w.hasStreamableChunkLocked(buf)
 	w.syncBufAccountingLocked(buf)
+	needPreRefresh := w.stage != nil
+	stagedSynced := buf.stagedSynced
 	w.mu.Unlock()
 
 	refsReleased := false
@@ -372,11 +462,35 @@ func (w *FS) streamFlushBatch(
 	}
 	defer releaseRefs()
 
+	if needPreRefresh {
+		if rerr := w.refreshStagedWALLockedFlush(realIno, buf, stagedSynced); rerr != nil {
+			w.mu.Lock()
+			buf.clearInFlightMetaLocked()
+			buf.intervals.restoreUnder(&buf.inFlight)
+			buf.intervalGen++
+			buf.streamFailCount++
+			buf.streamBackoffUntil = time.Now().Add(streamBackoffDuration(buf.streamFailCount))
+			buf.streamReady = w.hasStreamableChunkLocked(buf)
+			w.syncBufAccountingLocked(buf)
+			w.mu.Unlock()
+			releaseRefs()
+			return false
+		}
+	}
+
 	var committedAttr inofs.Attr
 	w.inFlightOps.Add(1)
 	w.cfg.Perf.RecordCommitEnqueue()
-	err := streamSpanRefBatches(refs, streamBatchLimit, func(segs []inofs.WriteSegment, _ bool) error {
-		wAttr, werr := inofs.ForwardWriteSegments(ctx, w.Inner, realIno, segs, nil)
+	batchNum := 0
+	err := streamSpanRefBatches(refs, streamBatchLimit, func(segs []inofs.WriteSegment, final bool) error {
+		writeCtx := ctx
+		if idem := stageBatchIdempotencyKey(flightOpID, batchNum, final); idem != "" {
+			writeCtx = inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+				IdempotencyKey: idem,
+			})
+		}
+		batchNum++
+		wAttr, werr := inofs.ForwardWriteSegments(writeCtx, w.Inner, realIno, segs, nil)
 		if werr == nil && wAttr.Revision > 0 {
 			committedAttr = wAttr
 		}
@@ -394,11 +508,23 @@ func (w *FS) streamFlushBatch(
 		}
 		w.failedOps.Add(1)
 		w.recordCommitErr(err)
+		var (
+			needErrRefresh bool
+			errSyncNow     bool
+		)
 		w.mu.Lock()
+		buf.clearInFlightMetaLocked()
 		buf.intervals.restoreUnder(&buf.inFlight)
 		buf.intervalGen++
 		if committedAttr.Revision > 0 {
 			updateBufBaseRevisionLocked(buf, committedAttr)
+			buf.stageOpID = newStageOpID()
+			if buf.stagedOnDisk {
+				buf.stagedDirtyGen = 0
+				errSyncNow = buf.stagedSynced
+			}
+			needErrRefresh = w.stage != nil && buf.hasPendingFlush()
+		} else if errors.Is(err, inofs.ErrIdempotencyConflict) {
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {
 				buf.stagedDirtyGen = 0
@@ -410,15 +536,21 @@ func (w *FS) streamFlushBatch(
 		w.syncBufAccountingLocked(buf)
 		w.mu.Unlock()
 		releaseRefs()
+		if needErrRefresh {
+			_ = w.refreshStagedWALLockedFlush(realIno, buf, errSyncNow)
+		}
 		return false
 	}
 
 	var (
-		stageToRemove string
-		keepStreaming bool
+		stageToRemove   string
+		keepStreaming   bool
+		needPostRefresh bool
+		postSyncNow     bool
 	)
 	w.mu.Lock()
 	buf.inFlight.clear()
+	buf.clearInFlightMetaLocked()
 	buf.streamFailCount = 0
 	buf.streamBackoffUntil = time.Time{}
 	buf.flushGen++
@@ -442,7 +574,9 @@ func (w *FS) streamFlushBatch(
 		buf.stageOpID = newStageOpID()
 		if buf.stagedOnDisk {
 			buf.stagedDirtyGen = 0
+			postSyncNow = buf.stagedSynced
 		}
+		needPostRefresh = w.stage != nil && w.inodes[realIno] == buf
 		w.syncBufAccountingLocked(buf)
 		keepStreaming = buf.streamReady && w.inodes[realIno] == buf
 	}
@@ -455,9 +589,18 @@ func (w *FS) streamFlushBatch(
 		w.stage.RemoveFile(stageToRemove)
 	}
 
+	var postRefreshErr error
+	if needPostRefresh {
+		postRefreshErr = w.refreshStagedWALLockedFlush(realIno, buf, postSyncNow)
+	}
+
 	w.streamingFlushes.Add(1)
 	w.streamingBytes.Add(moved)
 	w.completedOps.Add(1)
 	w.cfg.Perf.RecordCommitSuccess()
+	if postRefreshErr != nil {
+		w.recordStreamFailure(buf, false, postRefreshErr)
+		return false
+	}
 	return keepStreaming
 }

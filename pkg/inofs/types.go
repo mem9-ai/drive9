@@ -271,9 +271,10 @@ type BatchCreateItem struct {
 	UID       uint32
 	GID       uint32
 	Exclusive bool
-	Data      []byte
-	Target    string
-	Mtime     *time.Time
+	Data          []byte
+	Target        string
+	Mtime         *time.Time
+	MtimeExplicit bool
 }
 
 // BatchCreateResult carries the per-item outcome of a BatchCreate call.

@@ -504,6 +504,7 @@ func (w *FS) prepareCreateItemLocked(tn *tempNode, allowInline bool) preparedCre
 		if buf.meta.mtime != nil {
 			mt := *buf.meta.mtime
 			prep.item.Mtime = &mt
+			prep.item.MtimeExplicit = true
 		}
 		prep.metaFolded = buf.meta.atime == nil && buf.meta.ctime == nil && !buf.meta.killSUIDGID
 	}
@@ -850,6 +851,8 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	buf.inFlightOpID = flightOpID
 	buf.inFlightDirtyGen = snapDirtyGen
 	buf.inFlightRefs = refs
+	buf.inFlightPartial = false
+	buf.inFlightStreaming = false
 	if buf.hasBaseRevision && buf.baseRevision > 0 {
 		buf.inFlightBaseRev = buf.baseRevision
 	} else {

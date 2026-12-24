@@ -536,6 +536,12 @@ pub async fn object(
                 v["created_at"] = json!(ts);
             }
             v["updated_at"] = json!(ts);
+            if let Some(b64) = v.get("content").and_then(Value::as_str)
+                && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64)
+                && v.get("size_bytes").and_then(Value::as_i64).unwrap_or(0) == 0
+            {
+                v["size_bytes"] = json!(raw.len() as i64);
+            }
             let conn = t.db.lock().unwrap();
             let _ = conn.execute(
                 "INSERT OR REPLACE INTO git_ws_overlays (workspace_id, path, payload_json) VALUES (?1, ?2, ?3)",

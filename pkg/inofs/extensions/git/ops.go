@@ -367,8 +367,8 @@ func (g *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	}
 	if mutated {
 		w.uploadMu.Lock()
-		g.bumpPendingGen(w.id, node.rel)
-		err := g.putOverlay(ctx, w, node.rel, e)
+		pendingGen := g.bumpPendingGen(w.id, node.rel)
+		err := g.putOverlay(ctx, w, node.rel, pendingGen, e)
 		w.uploadMu.Unlock()
 		if err != nil {
 			return inofs.Attr{}, err
@@ -841,7 +841,8 @@ workspaceAware:
 		Mode: formatDirMode(perm),
 	}
 	w.uploadMu.Lock()
-	err := g.putOverlay(ctx, w, rel, entry)
+	pendingGen := g.bumpPendingGen(w.id, rel)
+	err := g.putOverlay(ctx, w, rel, pendingGen, entry)
 	w.uploadMu.Unlock()
 	if err != nil {
 		return inofs.Attr{}, err
@@ -908,7 +909,8 @@ workspaceAware:
 		Materialized: true,
 	}
 	w.uploadMu.Lock()
-	err := g.putOverlay(ctx, w, rel, entry)
+	pendingGen := g.bumpPendingGen(w.id, rel)
+	err := g.putOverlay(ctx, w, rel, pendingGen, entry)
 	w.uploadMu.Unlock()
 	if err != nil {
 		return inofs.Attr{}, err
@@ -1079,7 +1081,8 @@ workspaceAware:
 	}
 
 	w.uploadMu.Lock()
-	putErr := g.putOverlay(ctx, w, rel, overlayEntry{Op: "whiteout", Kind: "dir"})
+	pendingGen := g.bumpPendingGen(w.id, rel)
+	putErr := g.putOverlay(ctx, w, rel, pendingGen, overlayEntry{Op: "whiteout", Kind: "dir"})
 	w.uploadMu.Unlock()
 	if putErr != nil {
 		return putErr
@@ -1417,13 +1420,12 @@ func (g *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 		mtime:        time.Now(),
 	}
 	if g.syncPolicy == "writeback" {
-		w.set(node.rel, entry)
 		g.enqueueWritebackCommit(w, node.rel, node.viewPath, ino, entry)
 		return len(data), nil
 	}
 	w.uploadMu.Lock()
-	g.bumpPendingGen(w.id, node.rel)
-	err := g.putOverlay(ctx, w, node.rel, entry)
+	pendingGen := g.bumpPendingGen(w.id, node.rel)
+	err := g.putOverlay(ctx, w, node.rel, pendingGen, entry)
 	w.uploadMu.Unlock()
 	if err != nil {
 		return 0, err
@@ -1520,12 +1522,12 @@ func (g *FS) putOverlayRemoteOnly(ctx context.Context, w *workspace, rel string,
 	return e, nil
 }
 
-func (g *FS) putOverlay(ctx context.Context, w *workspace, rel string, e overlayEntry) error {
+func (g *FS) putOverlay(ctx context.Context, w *workspace, rel string, pendingGen uint64, e overlayEntry) error {
 	committed, err := g.putOverlayRemoteOnly(ctx, w, rel, e)
 	if err != nil {
 		return err
 	}
-	w.set(rel, committed)
+	g.setOverlayIfCurrent(w, rel, pendingGen, committed)
 	return nil
 }
 
