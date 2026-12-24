@@ -758,6 +758,19 @@ func ExampleClient_eventsLayersGitAndJournal() {
 		})
 		_, _ = c.GetGitOverlayEntry(ctx, ws.WorkspaceID, "README.md")
 		_, _ = c.ListGitOverlayEntries(ctx, ws.WorkspaceID)
+		_, _ = c.RenameGitOverlayEntry(ctx, ws.WorkspaceID, drive9.GitOverlayRenameRequest{
+			OpID:    "rn-cookbook-1",
+			SrcPath: "README.md",
+			DstPath: "README-renamed.md",
+			DstEntry: drive9.GitOverlayEntryRequest{
+				Path:    "README-renamed.md",
+				Op:      "upsert",
+				Kind:    "file",
+				Mode:    "100644",
+				Content: []byte("overlay"),
+			},
+		})
+		_, _ = c.GetGitOverlayRenameStatus(ctx, ws.WorkspaceID, "rn-cookbook-1", "README.md", "README-renamed.md")
 		// Prefer index removal before workspace delete so FUSE does not arm on a
 		// stale existence signal. Examples intentionally ignore network errors.
 		if err := c.RemoveGitWorkspaceIndexEntry(ctx, ws.WorkspaceID); err == nil {
@@ -1099,6 +1112,7 @@ var coveredClientMethods = map[string]bool{
 	"GetExtentReadPlan":                      true,
 	"GetGitObjectPack":                       true,
 	"GetGitOverlayEntry":                     true,
+	"GetGitOverlayRenameStatus":              true,
 	"GetGitState":                            true,
 	"GetGitWorkspace":                        true,
 	"GetGitWorkspaceByRoot":                  true,
@@ -1157,6 +1171,7 @@ var coveredClientMethods = map[string]bool{
 	"RemoveGitWorkspaceIndexEntry":           true,
 	"Rename":                                 true,
 	"RenameCtx":                              true,
+	"RenameGitOverlayEntry":                  true,
 	"ResolveReadTarget":                      true,
 	"ResumeUpload":                           true,
 	"ResumeUploadWithSummary":                true,
