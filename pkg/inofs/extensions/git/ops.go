@@ -1518,8 +1518,9 @@ renameLoop:
 		}
 
 		// Ambiguous error (transport, EOF/truncated JSON, 5xx, timeout/cancel):
-		// establish a terminal outcome ("committed" or "aborted") via the
-		// server's abort/fence endpoint with a short detached timeout.
+		// establish a terminal outcome ("committed", "aborted", or
+		// "indeterminate") via the server's abort/fence endpoint with a short
+		// detached timeout.
 		abortCtx, abortCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		abortResp, abortErr := g.cl.AbortGitOverlayRename(abortCtx, wOld.id, client.GitOverlayRenameAbortRequest{
 			OpID:          opID,
@@ -1568,6 +1569,19 @@ renameLoop:
 				// any pre-existing pending writeback on dst so Drain/Stop can
 				// upload it cleanly.
 				wOld.uploadMu.Unlock()
+				return mapClientError(renameErr)
+			case "indeterminate":
+				oldIno, newIno := g.finalizeIndeterminateRenameLocked(
+					ctx, wOld, relOld, relNew, oldPath, newPath,
+					abortResp.SrcEntry, abortResp.DstEntry,
+				)
+				wOld.uploadMu.Unlock()
+				unlockSrc()
+				releaseGates()
+				for _, sb := range srcBufs {
+					g.maybeEvictSharedBuf(sb)
+				}
+				g.emitIndeterminateRenameEvents(oldParent, oldName, newParent, newName, oldPath, newPath, oldIno, newIno)
 				return mapClientError(renameErr)
 			}
 		}

@@ -3292,6 +3292,394 @@ fn git_overlay_rename_abort_fences_delayed_rename_and_reports_committed() {
     assert_eq!(acv["src_entry"]["storage_ref"].as_str(), Some(""));
     assert_eq!(acv["dst_entry"]["path"].as_str(), Some("dst.txt"));
     assert_eq!(acv["dst_entry"]["content"].as_str(), Some(src_b64.as_str()));
+    assert_eq!(acv["dst_entry"]["storage_ref"].as_str(), Some(""));
+
+    // 5. Clean-tree abort retry is ALSO idempotent via rename-abort-op: (NOT "indeterminate"!).
+    let (st, _, cab2) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"),
+            Some(&auth),
+            &[],
+            &abort_clean_body,
+        ),
+        &abort_clean_body,
+    );
+    assert_eq!(st, 200);
+    let cav2: Value = serde_json::from_slice(&cab2).unwrap();
+    assert_eq!(cav2["outcome"].as_str(), Some("aborted"));
+    assert_eq!(cav2["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(
+        cav2["src_entry"]["updated_at"].as_str(),
+        cav["src_entry"]["updated_at"].as_str()
+    );
+
+    // A different op_id attempting abort against the same fenced clean-tree row returns "indeterminate".
+    let diff_op_abort = serde_json::to_vec(&json!({
+        "op_id": "op-other-clean",
+        "src_path": "clean.txt",
+        "dst_path": "clean-dst.txt",
+        "expected_src": {"exists": false},
+        "src_fence_entry": {
+            "path": "clean.txt",
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": clean_b64,
+        }
+    }))
+    .unwrap();
+    let (st, _, dab) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"),
+            Some(&auth),
+            &[],
+            &diff_op_abort,
+        ),
+        &diff_op_abort,
+    );
+    assert_eq!(st, 200);
+    let dav: Value = serde_json::from_slice(&dab).unwrap();
+    assert_eq!(dav["outcome"].as_str(), Some("indeterminate"));
+    assert_eq!(dav["src_entry"]["storage_ref"].as_str(), Some(""));
+
+    // Neither GET /overlay?path=... nor GET /overlay leaks any internal marker.
+    let (st, _, glb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let gls = String::from_utf8_lossy(&glb);
+    assert!(!gls.contains("rename-op:"), "leaked rename-op: {gls}");
+    assert!(!gls.contains("rename-dst-op:"), "leaked rename-dst-op: {gls}");
+    assert!(
+        !gls.contains("rename-abort-op:"),
+        "leaked rename-abort-op: {gls}"
+    );
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_overlay_rename_dst_marker_committed_and_double_overwrite_indeterminate() {
+    let dir = tmpdir("git-ws-overlay-rename-dst-marker");
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let ws_body = serde_json::to_vec(&json!({
+        "root_path": "/repo-dst-marker",
+        "repo_url": "https://example.com/repo.git",
+    }))
+    .unwrap();
+    let (st, _, wb) = http(
+        &addr,
+        req("POST", "/v1/git-workspaces", Some(&auth), &[], &ws_body),
+        &ws_body,
+    );
+    assert_eq!(st, 200);
+    let wid = serde_json::from_slice::<Value>(&wb).unwrap()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Seed src.txt = SRC and verify monotonic updated_at + forgery stripping on POST /overlay.
+    let src_b64 = base64::engine::general_purpose::STANDARD.encode(b"SRC");
+    let seed_src = serde_json::to_vec(&json!({
+        "path": "src.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "storage_ref": "rename-dst-op:forged-op:deadbeef",
+        "content": src_b64,
+    }))
+    .unwrap();
+    let (st, _, sb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &seed_src,
+        ),
+        &seed_src,
+    );
+    assert_eq!(st, 200);
+    let sv: Value = serde_json::from_slice(&sb).unwrap();
+    assert_eq!(sv["storage_ref"].as_str(), Some(""));
+    let src_ts = sv["updated_at"].as_str().unwrap().to_string();
+    let src_cs = sv["checksum_sha256"].as_str().unwrap().to_string();
+
+    // Forged storage_ref must not fool GET /overlay/rename.
+    let (st, _, fg) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename?op_id=forged-op&src_path=other.txt&dst_path=src.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fg).unwrap()["committed"].as_bool(),
+        Some(false)
+    );
+
+    // Commit atomic rename src.txt -> dst.txt with op-qiffang.
+    let rename_payload = json!({
+        "op_id": "op-qiffang",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "dst_entry": {
+            "path": "dst.txt",
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": src_b64,
+        },
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "mode": "100644",
+            "checksum_sha256": src_cs,
+            "size_bytes": 3,
+            "updated_at": src_ts,
+        },
+        "expected_dst": {"exists": false},
+    });
+    let rename_body = serde_json::to_vec(&rename_payload).unwrap();
+    let (st, _, rb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &rename_body,
+        ),
+        &rename_body,
+    );
+    assert_eq!(st, 200);
+    let rbs = String::from_utf8_lossy(&rb);
+    assert!(!rbs.contains("rename-op:") && !rbs.contains("rename-dst-op:"));
+    let rv: Value = serde_json::from_slice(&rb).unwrap();
+    let src_wo_ts = rv["src_entry"]["updated_at"].as_str().unwrap().to_string();
+    let dst_ts = rv["dst_entry"]["updated_at"].as_str().unwrap().to_string();
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&src_wo_ts)
+            .unwrap()
+            .timestamp_millis()
+            >= chrono::DateTime::parse_from_rfc3339(&src_ts)
+                .unwrap()
+                .timestamp_millis()
+                + 1
+    );
+
+    // Another client upserts src.txt = NEWSRC, erasing src's whiteout marker!
+    let newsrc_b64 = base64::engine::general_purpose::STANDARD.encode(b"NEWSRC");
+    let upsert_newsrc = serde_json::to_vec(&json!({
+        "path": "src.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "content": newsrc_b64,
+    }))
+    .unwrap();
+    let (st, _, nsb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &upsert_newsrc,
+        ),
+        &upsert_newsrc,
+    );
+    assert_eq!(st, 200);
+    let nsv: Value = serde_json::from_slice(&nsb).unwrap();
+    let newsrc_ts = nsv["updated_at"].as_str().unwrap().to_string();
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&newsrc_ts)
+            .unwrap()
+            .timestamp_millis()
+            >= chrono::DateTime::parse_from_rfc3339(&src_wo_ts)
+                .unwrap()
+                .timestamp_millis()
+                + 1
+    );
+
+    // 1. POST /overlay/rename/abort STILL proves "committed" via dst's rename-dst-op: marker!
+    let abort_body = serde_json::to_vec(&json!({
+        "op_id": "op-qiffang",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "mode": "100644",
+            "checksum_sha256": src_cs,
+            "size_bytes": 3,
+            "updated_at": src_ts,
+        },
+    }))
+    .unwrap();
+    let (st, _, ab) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"),
+            Some(&auth),
+            &[],
+            &abort_body,
+        ),
+        &abort_body,
+    );
+    assert_eq!(st, 200);
+    let abs = String::from_utf8_lossy(&ab);
+    assert!(!abs.contains("rename-op:") && !abs.contains("rename-dst-op:") && !abs.contains("rename-abort-op:"));
+    let av: Value = serde_json::from_slice(&ab).unwrap();
+    assert_eq!(av["outcome"].as_str(), Some("committed"));
+    assert_eq!(av["src_entry"]["op"].as_str(), Some("upsert"));
+    assert_eq!(av["src_entry"]["content"].as_str(), Some(newsrc_b64.as_str()));
+    assert_eq!(av["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(av["dst_entry"]["content"].as_str(), Some(src_b64.as_str()));
+    assert_eq!(av["dst_entry"]["storage_ref"].as_str(), Some(""));
+
+    // 2. GET /overlay/rename ALSO recognizes committed=true via dst's marker!
+    let (st, _, stb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename?op_id=op-qiffang&src_path=src.txt&dst_path=dst.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let stbs = String::from_utf8_lossy(&stb);
+    assert!(!stbs.contains("rename-dst-op:"));
+    let stv: Value = serde_json::from_slice(&stb).unwrap();
+    assert_eq!(stv["committed"].as_bool(), Some(true));
+    assert_eq!(stv["src_entry"]["content"].as_str(), Some(newsrc_b64.as_str()));
+    assert_eq!(stv["dst_entry"]["content"].as_str(), Some(src_b64.as_str()));
+
+    // 3. POST /overlay/rename replay ALSO recognizes replayed=true via dst's marker without clobbering NEWSRC!
+    let (st, _, repb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &rename_body,
+        ),
+        &rename_body,
+    );
+    assert_eq!(st, 200);
+    let repbs = String::from_utf8_lossy(&repb);
+    assert!(!repbs.contains("rename-dst-op:"));
+    let repv: Value = serde_json::from_slice(&repb).unwrap();
+    assert_eq!(repv["replayed"].as_bool(), Some(true));
+    assert_eq!(repv["src_entry"]["content"].as_str(), Some(newsrc_b64.as_str()));
+    assert_eq!(repv["dst_entry"]["content"].as_str(), Some(src_b64.as_str()));
+
+    // Reusing op-qiffang with a different payload still conflicts (409) via dst's marker.
+    let diff_body = serde_json::to_vec(&json!({
+        "op_id": "op-qiffang",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "dst_entry": {
+            "path": "dst.txt",
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": newsrc_b64,
+        },
+    }))
+    .unwrap();
+    let (st, _, _) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &diff_body,
+        ),
+        &diff_body,
+    );
+    assert_eq!(st, 409);
+
+    // 4. Now overwrite dst.txt = NEWDST as well -> BOTH markers erased!
+    let newdst_b64 = base64::engine::general_purpose::STANDARD.encode(b"NEWDST");
+    let upsert_newdst = serde_json::to_vec(&json!({
+        "path": "dst.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "content": newdst_b64,
+    }))
+    .unwrap();
+    let (st, _, ndb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &upsert_newdst,
+        ),
+        &upsert_newdst,
+    );
+    assert_eq!(st, 200);
+    let ndv: Value = serde_json::from_slice(&ndb).unwrap();
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(ndv["updated_at"].as_str().unwrap())
+            .unwrap()
+            .timestamp_millis()
+            >= chrono::DateTime::parse_from_rfc3339(&dst_ts)
+                .unwrap()
+                .timestamp_millis()
+                + 1
+    );
+
+    // POST /overlay/rename/abort MUST return "indeterminate" (NOT "aborted"!) with live NEWSRC / NEWDST.
+    let (st, _, indb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"),
+            Some(&auth),
+            &[],
+            &abort_body,
+        ),
+        &abort_body,
+    );
+    assert_eq!(st, 200);
+    let indv: Value = serde_json::from_slice(&indb).unwrap();
+    assert_eq!(indv["outcome"].as_str(), Some("indeterminate"));
+    assert_eq!(indv["src_entry"]["content"].as_str(), Some(newsrc_b64.as_str()));
+    assert_eq!(indv["dst_entry"]["content"].as_str(), Some(newdst_b64.as_str()));
+    assert_eq!(indv["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(indv["dst_entry"]["storage_ref"].as_str(), Some(""));
 
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);

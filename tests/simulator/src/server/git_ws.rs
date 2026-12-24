@@ -17,6 +17,8 @@ use super::{auth, body_json, err_resp, json_resp, parse_query, percent_decode, r
 const GIT_OVERLAY_PAGE_SIZE: usize = 200;
 const GIT_OVERLAY_MAX_PAGE_SIZE: usize = 1000;
 const RENAME_OP_PREFIX: &str = "rename-op:";
+const RENAME_DST_OP_PREFIX: &str = "rename-dst-op:";
+const RENAME_ABORT_OP_PREFIX: &str = "rename-abort-op:";
 const MAX_RENAME_OP_ID_LEN: usize = 128;
 
 fn now_rfc3339_millis() -> String {
@@ -27,6 +29,22 @@ fn millis_to_rfc3339(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         .unwrap_or_else(now_rfc3339_millis)
+}
+
+fn parse_updated_at_ms(row: Option<&Value>) -> Option<i64> {
+    row.and_then(|r| r["updated_at"].as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp_millis())
+}
+
+fn next_monotonic_millis(prevs: &[Option<&Value>]) -> String {
+    let mut next_ms = chrono::Utc::now().timestamp_millis();
+    for prev in prevs {
+        if let Some(prev_ms) = parse_updated_at_ms(*prev) {
+            next_ms = next_ms.max(prev_ms.saturating_add(1));
+        }
+    }
+    millis_to_rfc3339(next_ms)
 }
 
 fn validate_overlay_path(raw: &str) -> Result<String, &'static str> {
@@ -72,8 +90,26 @@ fn validate_rename_op_id(op_id: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn is_internal_storage_ref(storage_type: &str, storage_ref: &str) -> bool {
+    storage_type.is_empty()
+        && (storage_ref.starts_with(RENAME_OP_PREFIX)
+            || storage_ref.starts_with(RENAME_DST_OP_PREFIX)
+            || storage_ref.starts_with(RENAME_ABORT_OP_PREFIX))
+}
+
+fn sanitize_storage_ref<'a>(storage_type: &str, storage_ref: &'a str) -> &'a str {
+    if is_internal_storage_ref(storage_type, storage_ref) {
+        ""
+    } else {
+        storage_ref
+    }
+}
+
 fn parse_rename_marker(row: &Value) -> Option<(&str, &str)> {
     if row["op"].as_str() != Some("whiteout") {
+        return None;
+    }
+    if !row["storage_type"].as_str().unwrap_or("").is_empty() {
         return None;
     }
     let sref = row["storage_ref"].as_str()?;
@@ -85,23 +121,47 @@ fn parse_rename_marker(row: &Value) -> Option<(&str, &str)> {
     Some((op_id, fp))
 }
 
+fn parse_rename_dst_marker(row: &Value) -> Option<(&str, &str)> {
+    if row["op"].as_str() == Some("whiteout") {
+        return None;
+    }
+    if !row["storage_type"].as_str().unwrap_or("").is_empty() {
+        return None;
+    }
+    let sref = row["storage_ref"].as_str()?;
+    let rest = sref.strip_prefix(RENAME_DST_OP_PREFIX)?;
+    let (op_id, fp) = rest.split_once(':')?;
+    if op_id.is_empty() || fp.is_empty() {
+        return None;
+    }
+    Some((op_id, fp))
+}
+
+fn parse_rename_abort_marker(row: &Value) -> Option<&str> {
+    if !row["storage_type"].as_str().unwrap_or("").is_empty() {
+        return None;
+    }
+    let sref = row["storage_ref"].as_str()?;
+    let op_id = sref.strip_prefix(RENAME_ABORT_OP_PREFIX)?;
+    if op_id.is_empty() {
+        return None;
+    }
+    Some(op_id)
+}
+
 fn sanitize_overlay_entry(mut v: Value) -> Value {
-    if v.get("storage_ref")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.starts_with(RENAME_OP_PREFIX))
-    {
+    let st = v["storage_type"].as_str().unwrap_or("");
+    let sr = v["storage_ref"].as_str().unwrap_or("");
+    if is_internal_storage_ref(st, sr) {
         v["storage_ref"] = json!("");
     }
     v
 }
 
 fn sanitized_storage_ref(row: &Value) -> &str {
-    let s = row["storage_ref"].as_str().unwrap_or("");
-    if s.starts_with(RENAME_OP_PREFIX) {
-        ""
-    } else {
-        s
-    }
+    let st = row["storage_type"].as_str().unwrap_or("");
+    let sr = row["storage_ref"].as_str().unwrap_or("");
+    sanitize_storage_ref(st, sr)
 }
 
 fn effective_checksum(row: &Value) -> String {
@@ -783,13 +843,11 @@ pub async fn object(
             if path.is_empty() {
                 return err_resp(400, "overlay path required");
             }
-            if v.get("storage_ref")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.starts_with(RENAME_OP_PREFIX))
-            {
-                return err_resp(400, "invalid storage_ref");
-            }
-            let ts = now_rfc3339_millis();
+            let st = v["storage_type"].as_str().unwrap_or("").trim().to_string();
+            v["storage_type"] = json!(st);
+            let sr = sanitize_storage_ref(&st, v["storage_ref"].as_str().unwrap_or("").trim())
+                .to_string();
+            v["storage_ref"] = json!(sr);
             v["workspace_id"] = json!(id);
             if v.get("op")
                 .and_then(Value::as_str)
@@ -806,7 +864,6 @@ pub async fn object(
                 v["kind"] = json!("file");
             }
             let op = v["op"].as_str().unwrap_or("upsert").to_string();
-            let st = v["storage_type"].as_str().unwrap_or("").to_string();
             if op == "whiteout" {
                 v["size_bytes"] = json!(0);
                 v["checksum_sha256"] = json!("");
@@ -827,7 +884,10 @@ pub async fn object(
                 }
             }
             let conn = t.db.lock().unwrap();
-            let existing_created = query_overlay_row(&conn, id, &path)
+            let existing_row = query_overlay_row(&conn, id, &path);
+            let ts = next_monotonic_millis(&[existing_row.as_ref()]);
+            let existing_created = existing_row
+                .as_ref()
                 .and_then(|r| r["created_at"].as_str().map(String::from));
             if v.get("created_at").and_then(Value::as_str).is_none() {
                 v["created_at"] = json!(existing_created.unwrap_or_else(|| ts.clone()));
@@ -963,14 +1023,11 @@ pub async fn object(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let dst_storage_ref = dst_entry["storage_ref"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if dst_storage_ref.starts_with(RENAME_OP_PREFIX) {
-                return err_resp(400, "invalid dst_entry.storage_ref");
-            }
+            let dst_storage_ref = sanitize_storage_ref(
+                &dst_storage_type,
+                dst_entry["storage_ref"].as_str().unwrap_or("").trim(),
+            )
+            .to_string();
             let dst_storage_ref_hash = dst_entry["storage_ref_hash"]
                 .as_str()
                 .unwrap_or("")
@@ -1086,27 +1143,42 @@ pub async fn object(
             let src_row = query_overlay_row(&tx, id, &src_path);
             let dst_row = query_overlay_row(&tx, id, &dst_path);
 
-            // Idempotency check FIRST before checking preconditions.
-            if !op_id.is_empty()
-                && let Some(sr) = &src_row
-                && let Some((stored_op, stored_fp)) = parse_rename_marker(sr)
-                && stored_op == op_id
-            {
-                if stored_fp != fp {
-                    return err_resp(409, "git overlay conflict: op_id reused with different payload");
+            // Idempotency check FIRST before checking preconditions (check BOTH src and dst markers).
+            if !op_id.is_empty() {
+                let matched_fp = src_row
+                    .as_ref()
+                    .and_then(parse_rename_marker)
+                    .filter(|(stored_op, _)| *stored_op == op_id)
+                    .map(|(_, stored_fp)| stored_fp)
+                    .or_else(|| {
+                        dst_row
+                            .as_ref()
+                            .and_then(parse_rename_dst_marker)
+                            .filter(|(stored_op, _)| *stored_op == op_id)
+                            .map(|(_, stored_fp)| stored_fp)
+                    });
+                if let Some(stored_fp) = matched_fp {
+                    if stored_fp != fp {
+                        return err_resp(
+                            409,
+                            "git overlay conflict: op_id reused with different payload",
+                        );
+                    }
+                    let src_out = src_row
+                        .map(sanitize_overlay_entry)
+                        .unwrap_or_else(|| json!({}));
+                    let dst_out = dst_row
+                        .map(sanitize_overlay_entry)
+                        .unwrap_or_else(|| json!({}));
+                    return json_resp(
+                        200,
+                        json!({
+                            "src_entry": src_out,
+                            "dst_entry": dst_out,
+                            "replayed": true,
+                        }),
+                    );
                 }
-                let src_out = sanitize_overlay_entry(sr.clone());
-                let dst_out = dst_row
-                    .map(sanitize_overlay_entry)
-                    .unwrap_or_else(|| json!({}));
-                return json_resp(
-                    200,
-                    json!({
-                        "src_entry": src_out,
-                        "dst_entry": dst_out,
-                        "replayed": true,
-                    }),
-                );
             }
 
             if let Some(es) = expected_src
@@ -1120,12 +1192,20 @@ pub async fn object(
                 return err_resp(409, "git overlay conflict: destination precondition failed");
             }
 
-            let now_ts = now_rfc3339_millis();
+            let now_ts = next_monotonic_millis(&[src_row.as_ref(), dst_row.as_ref()]);
             let dst_created = dst_row
                 .as_ref()
                 .and_then(|r| r["created_at"].as_str())
                 .map(String::from)
                 .unwrap_or_else(|| now_ts.clone());
+            let dst_stored_ref = if !op_id.is_empty()
+                && dst_storage_type.is_empty()
+                && dst_storage_ref.is_empty()
+            {
+                format!("{RENAME_DST_OP_PREFIX}{op_id}:{fp}")
+            } else {
+                dst_storage_ref.clone()
+            };
             let mut dst_val = json!({
                 "workspace_id": id,
                 "path": dst_path,
@@ -1133,7 +1213,7 @@ pub async fn object(
                 "kind": dst_kind,
                 "mode": dst_mode,
                 "storage_type": dst_storage_type,
-                "storage_ref": dst_storage_ref,
+                "storage_ref": dst_stored_ref,
                 "storage_ref_hash": dst_storage_ref_hash,
                 "checksum_sha256": dst_checksum,
                 "size_bytes": dst_size_bytes,
@@ -1226,23 +1306,27 @@ pub async fn object(
 
             let conn = t.db.lock().unwrap();
             ensure_tables(&conn);
-            let Some(src_row) = query_overlay_row(&conn, id, &src_path) else {
-                return json_resp(200, json!({ "committed": false }));
-            };
-            let Some((stored_op, _)) = parse_rename_marker(&src_row) else {
-                return json_resp(200, json!({ "committed": false }));
-            };
-            if stored_op != op_id {
+            let src_row = query_overlay_row(&conn, id, &src_path);
+            let dst_row = dst_path
+                .as_deref()
+                .and_then(|dp| query_overlay_row(&conn, id, dp));
+            let src_committed = src_row
+                .as_ref()
+                .and_then(parse_rename_marker)
+                .is_some_and(|(stored_op, _)| stored_op == op_id);
+            let dst_committed = dst_row
+                .as_ref()
+                .and_then(parse_rename_dst_marker)
+                .is_some_and(|(stored_op, _)| stored_op == op_id);
+            if !src_committed && !dst_committed {
                 return json_resp(200, json!({ "committed": false }));
             }
-            let mut resp = json!({
-                "committed": true,
-                "src_entry": sanitize_overlay_entry(src_row),
-            });
-            if let Some(dp) = dst_path
-                && let Some(dst_row) = query_overlay_row(&conn, id, &dp)
-            {
-                resp["dst_entry"] = sanitize_overlay_entry(dst_row);
+            let mut resp = json!({ "committed": true });
+            if let Some(sr) = src_row {
+                resp["src_entry"] = sanitize_overlay_entry(sr);
+            }
+            if let Some(dr) = dst_row {
+                resp["dst_entry"] = sanitize_overlay_entry(dr);
             }
             json_resp(200, resp)
         }
@@ -1342,10 +1426,11 @@ pub async fn object(
                 }
                 let f_mode = fe["mode"].as_str().unwrap_or("").trim().to_string();
                 let f_storage_type = fe["storage_type"].as_str().unwrap_or("").trim().to_string();
-                let f_storage_ref = fe["storage_ref"].as_str().unwrap_or("").trim().to_string();
-                if f_storage_ref.starts_with(RENAME_OP_PREFIX) {
-                    return err_resp(400, "invalid src_fence_entry.storage_ref");
-                }
+                let f_storage_ref = sanitize_storage_ref(
+                    &f_storage_type,
+                    fe["storage_ref"].as_str().unwrap_or("").trim(),
+                )
+                .to_string();
                 let f_storage_ref_hash = fe["storage_ref_hash"]
                     .as_str()
                     .unwrap_or("")
@@ -1425,31 +1510,45 @@ pub async fn object(
                 json_resp(200, resp)
             };
 
-            // 1. Check src whiteout marker FIRST -> already committed.
-            if let Some(sr) = &src_row
-                && let Some((stored_op, _)) = parse_rename_marker(sr)
-                && stored_op == op_id
-            {
-                return build_resp("committed", Some(sr.clone()), dst_row);
+            // 1. Check committed markers FIRST (src whiteout OR dst inline) -> already committed.
+            let src_committed = src_row
+                .as_ref()
+                .and_then(parse_rename_marker)
+                .is_some_and(|(stored_op, _)| stored_op == op_id);
+            let dst_committed = dst_row
+                .as_ref()
+                .and_then(parse_rename_dst_marker)
+                .is_some_and(|(stored_op, _)| stored_op == op_id);
+            if src_committed || dst_committed {
+                return build_resp("committed", src_row, dst_row);
             }
 
-            // 2. If expected_src already fails to match, delayed POST is already fenced.
-            if !check_precondition(expected_src, src_row.as_ref()) {
+            // 2. Check own abort marker on src -> idempotent retry of a previous Abort.
+            let src_aborted_by_self = src_row
+                .as_ref()
+                .and_then(parse_rename_abort_marker)
+                .is_some_and(|stored_op| stored_op == op_id);
+            if src_aborted_by_self {
                 return build_resp("aborted", src_row, dst_row);
             }
 
-            // 3. Overlay source still matches expected_src -> advance updated_at by >= 1ms.
+            // 3. If expected_src no longer matches, any delayed POST is already
+            // 409-fenced, but we cannot prove whether op_id committed earlier
+            // before subsequent writes erased its markers -> "indeterminate".
+            if !check_precondition(expected_src, src_row.as_ref()) {
+                return build_resp("indeterminate", src_row, dst_row);
+            }
+
+            // 4. Overlay source still matches expected_src -> advance updated_at
+            // by >= 1ms and stamp rename-abort-op:<opID> if inline.
             if expected_exists {
                 let mut src_val = src_row.unwrap();
-                let cur_ms = src_val["updated_at"]
-                    .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.timestamp_millis())
-                    .unwrap_or(0);
-                let bumped_ms = chrono::Utc::now()
-                    .timestamp_millis()
-                    .max(cur_ms.saturating_add(1));
-                src_val["updated_at"] = json!(millis_to_rfc3339(bumped_ms));
+                src_val["updated_at"] = json!(next_monotonic_millis(&[Some(&src_val)]));
+                if src_val["storage_type"].as_str().unwrap_or("").is_empty()
+                    && sanitized_storage_ref(&src_val).is_empty()
+                {
+                    src_val["storage_ref"] = json!(format!("{RENAME_ABORT_OP_PREFIX}{op_id}"));
+                }
                 if tx
                     .execute(
                         "INSERT OR REPLACE INTO git_ws_overlays (workspace_id, path, payload_json) VALUES (?1, ?2, ?3)",
@@ -1463,14 +1562,21 @@ pub async fn object(
                 return build_resp("aborted", Some(src_val), dst_row);
             }
 
-            // 4. Clean-tree source (expected_src.exists == false) -> insert src_fence_entry.
+            // 5. Clean-tree source (expected_src.exists == false) -> insert
+            // src_fence_entry with rename-abort-op:<opID> if inline.
             let Some(fence) = parsed_fence else {
                 return err_resp(
                     400,
                     "src_fence_entry is required when expected_src.exists is false",
                 );
             };
-            let now_ts = now_rfc3339_millis();
+            let now_ts = next_monotonic_millis(&[]);
+            let fence_stored_ref =
+                if fence.storage_type.is_empty() && fence.storage_ref.is_empty() {
+                    format!("{RENAME_ABORT_OP_PREFIX}{op_id}")
+                } else {
+                    fence.storage_ref
+                };
             let mut src_val = json!({
                 "workspace_id": id,
                 "path": src_path,
@@ -1478,7 +1584,7 @@ pub async fn object(
                 "kind": fence.kind,
                 "mode": fence.mode,
                 "storage_type": fence.storage_type,
-                "storage_ref": fence.storage_ref,
+                "storage_ref": fence_stored_ref,
                 "storage_ref_hash": fence.storage_ref_hash,
                 "checksum_sha256": fence.checksum,
                 "size_bytes": fence.size_bytes,

@@ -46,17 +46,33 @@ type mockGitServer struct {
 	failState         atomic.Bool
 }
 
-const mockRenameOpPrefix = "rename-op:"
+const (
+	mockRenameOpPrefix      = "rename-op:"
+	mockRenameDstOpPrefix   = "rename-dst-op:"
+	mockRenameAbortOpPrefix = "rename-abort-op:"
+)
+
+func isMockInternalStorageRef(storageType, storageRef string) bool {
+	return strings.TrimSpace(storageType) == "" &&
+		(strings.HasPrefix(storageRef, mockRenameOpPrefix) ||
+			strings.HasPrefix(storageRef, mockRenameDstOpPrefix) ||
+			strings.HasPrefix(storageRef, mockRenameAbortOpPrefix))
+}
+
+func sanitizeMockStorageRef(storageType, storageRef string) string {
+	if isMockInternalStorageRef(storageType, storageRef) {
+		return ""
+	}
+	return storageRef
+}
 
 func sanitizeMockOverlayEntry(e client.GitOverlayEntry) client.GitOverlayEntry {
-	if strings.HasPrefix(e.StorageRef, mockRenameOpPrefix) {
-		e.StorageRef = ""
-	}
+	e.StorageRef = sanitizeMockStorageRef(e.StorageType, e.StorageRef)
 	return e
 }
 
 func parseMockRenameMarker(e client.GitOverlayEntry) (opID, fp string, ok bool) {
-	if e.Op != "whiteout" || !strings.HasPrefix(e.StorageRef, mockRenameOpPrefix) {
+	if e.Op != "whiteout" || strings.TrimSpace(e.StorageType) != "" || !strings.HasPrefix(e.StorageRef, mockRenameOpPrefix) {
 		return "", "", false
 	}
 	rest := strings.TrimPrefix(e.StorageRef, mockRenameOpPrefix)
@@ -65,6 +81,43 @@ func parseMockRenameMarker(e client.GitOverlayEntry) (opID, fp string, ok bool) 
 		return "", "", false
 	}
 	return opID, fp, true
+}
+
+func parseMockRenameDstMarker(e client.GitOverlayEntry) (opID, fp string, ok bool) {
+	if e.Op == "whiteout" || strings.TrimSpace(e.StorageType) != "" || !strings.HasPrefix(e.StorageRef, mockRenameDstOpPrefix) {
+		return "", "", false
+	}
+	rest := strings.TrimPrefix(e.StorageRef, mockRenameDstOpPrefix)
+	opID, fp, ok = strings.Cut(rest, ":")
+	if !ok || opID == "" || fp == "" {
+		return "", "", false
+	}
+	return opID, fp, true
+}
+
+func parseMockRenameAbortMarker(e client.GitOverlayEntry) (opID string, ok bool) {
+	if strings.TrimSpace(e.StorageType) != "" || !strings.HasPrefix(e.StorageRef, mockRenameAbortOpPrefix) {
+		return "", false
+	}
+	opID = strings.TrimPrefix(e.StorageRef, mockRenameAbortOpPrefix)
+	if opID == "" {
+		return "", false
+	}
+	return opID, true
+}
+
+func mockNextMonotonicMillis(prevs ...*client.GitOverlayEntry) time.Time {
+	next := time.Now().UTC().Truncate(time.Millisecond)
+	for _, p := range prevs {
+		if p == nil || p.UpdatedAt.IsZero() {
+			continue
+		}
+		minNext := p.UpdatedAt.UTC().Truncate(time.Millisecond).Add(time.Millisecond)
+		if minNext.After(next) {
+			next = minNext
+		}
+	}
+	return next
 }
 
 func mockEffectiveChecksum(e client.GitOverlayEntry) string {
@@ -81,7 +134,7 @@ func mockEffectiveChecksum(e client.GitOverlayEntry) string {
 	return ""
 }
 
-func mockComputeRenameFingerprint(req client.GitOverlayRenameRequest, dstOp, dstKind, dstChecksum string, dstSize int64, srcWhiteoutKind string) string {
+func mockComputeRenameFingerprint(req client.GitOverlayRenameRequest, dstOp, dstKind, dstStorageType, dstStorageRef, dstChecksum string, dstSize int64, srcWhiteoutKind string) string {
 	contentSum := sha256.Sum256(req.DstEntry.Content)
 	raw, _ := json.Marshal([]any{
 		req.SrcPath,
@@ -89,8 +142,8 @@ func mockComputeRenameFingerprint(req client.GitOverlayRenameRequest, dstOp, dst
 		dstOp,
 		dstKind,
 		strings.TrimSpace(req.DstEntry.Mode),
-		strings.TrimSpace(req.DstEntry.StorageType),
-		strings.TrimSpace(req.DstEntry.StorageRef),
+		dstStorageType,
+		dstStorageRef,
 		strings.TrimSpace(req.DstEntry.StorageRefHash),
 		dstChecksum,
 		dstSize,
@@ -241,6 +294,8 @@ func (m *mockGitServer) setOverlay(wsID string, entry client.GitOverlayEntry) {
 	if entry.Kind == "" {
 		entry.Kind = "file"
 	}
+	entry.StorageType = strings.TrimSpace(entry.StorageType)
+	entry.StorageRef = sanitizeMockStorageRef(entry.StorageType, strings.TrimSpace(entry.StorageRef))
 	if entry.Op == "whiteout" {
 		entry.SizeBytes = 0
 		entry.ChecksumSHA256 = ""
@@ -254,15 +309,20 @@ func (m *mockGitServer) setOverlay(wsID string, entry client.GitOverlayEntry) {
 		}
 	}
 	rel := strings.TrimPrefix(entry.Path, "/")
+	prev, hasPrev := m.overlays[wsID][rel]
 	if entry.UpdatedAt.IsZero() {
-		now := time.Now().UTC().Truncate(time.Millisecond)
-		if prev, ok := m.overlays[wsID][rel]; ok && !now.After(prev.UpdatedAt.UTC().Truncate(time.Millisecond)) {
-			now = prev.UpdatedAt.UTC().Truncate(time.Millisecond).Add(time.Millisecond)
+		var prevPtr *client.GitOverlayEntry
+		if hasPrev {
+			prevPtr = &prev
 		}
-		entry.UpdatedAt = now
+		entry.UpdatedAt = mockNextMonotonicMillis(prevPtr)
 	}
 	if entry.CreatedAt.IsZero() {
-		entry.CreatedAt = entry.UpdatedAt
+		if hasPrev && !prev.CreatedAt.IsZero() {
+			entry.CreatedAt = prev.CreatedAt
+		} else {
+			entry.CreatedAt = entry.UpdatedAt
+		}
 	}
 	m.overlays[wsID][rel] = entry
 }
@@ -505,15 +565,26 @@ func (m *mockGitServer) serveOverlayRename(w http.ResponseWriter, r *http.Reques
 			dstEntry, hasDst = m.overlays[wsID][dstPath]
 		}
 		m.mu.RUnlock()
-		storedOp, _, ok := parseMockRenameMarker(srcEntry)
-		if !hasSrc || !ok || storedOp != opID {
+		srcCommitted := false
+		if hasSrc {
+			if storedOp, _, ok := parseMockRenameMarker(srcEntry); ok && storedOp == opID {
+				srcCommitted = true
+			}
+		}
+		dstCommitted := false
+		if hasDst {
+			if storedOp, _, ok := parseMockRenameDstMarker(dstEntry); ok && storedOp == opID {
+				dstCommitted = true
+			}
+		}
+		if !srcCommitted && !dstCommitted {
 			writeJSON(w, http.StatusOK, client.GitOverlayRenameStatusResponse{Committed: false})
 			return
 		}
-		srcOut := sanitizeMockOverlayEntry(srcEntry)
-		resp := client.GitOverlayRenameStatusResponse{
-			Committed: true,
-			SrcEntry:  &srcOut,
+		resp := client.GitOverlayRenameStatusResponse{Committed: true}
+		if hasSrc {
+			srcOut := sanitizeMockOverlayEntry(srcEntry)
+			resp.SrcEntry = &srcOut
 		}
 		if hasDst {
 			dstOut := sanitizeMockOverlayEntry(dstEntry)
@@ -554,18 +625,20 @@ func (m *mockGitServer) serveOverlayRename(w http.ResponseWriter, r *http.Reques
 		if req.SrcWhiteout != nil && strings.TrimSpace(req.SrcWhiteout.Kind) != "" {
 			srcWhiteoutKind = strings.TrimSpace(req.SrcWhiteout.Kind)
 		}
+		dstStorageType := strings.TrimSpace(req.DstEntry.StorageType)
+		dstStorageRef := sanitizeMockStorageRef(dstStorageType, strings.TrimSpace(req.DstEntry.StorageRef))
 		dstSize := req.DstEntry.SizeBytes
 		if dstSize == 0 && len(req.DstEntry.Content) > 0 {
 			dstSize = int64(len(req.DstEntry.Content))
 		}
 		dstChecksum := strings.ToLower(strings.TrimSpace(req.DstEntry.ChecksumSHA256))
-		if dstChecksum == "" && strings.TrimSpace(req.DstEntry.StorageType) == "" && dstSize == int64(len(req.DstEntry.Content)) {
+		if dstChecksum == "" && dstStorageType == "" && dstSize == int64(len(req.DstEntry.Content)) {
 			sum := sha256.Sum256(req.DstEntry.Content)
 			dstChecksum = hex.EncodeToString(sum[:])
 		}
 		req.SrcPath = srcPath
 		req.DstPath = dstPath
-		fp := mockComputeRenameFingerprint(req, dstOp, dstKind, dstChecksum, dstSize, srcWhiteoutKind)
+		fp := mockComputeRenameFingerprint(req, dstOp, dstKind, dstStorageType, dstStorageRef, dstChecksum, dstSize, srcWhiteoutKind)
 
 		m.mu.Lock()
 		if m.overlays[wsID] == nil {
@@ -574,10 +647,26 @@ func (m *mockGitServer) serveOverlayRename(w http.ResponseWriter, r *http.Reques
 		srcRow, hasSrc := m.overlays[wsID][srcPath]
 		dstRow, hasDst := m.overlays[wsID][dstPath]
 
-		if req.OpID != "" && hasSrc {
-			if storedOp, storedFP, ok := parseMockRenameMarker(srcRow); ok && storedOp == req.OpID {
+		if req.OpID != "" {
+			var (
+				matched   bool
+				matchedFP string
+			)
+			if hasSrc {
+				if storedOp, storedFP, ok := parseMockRenameMarker(srcRow); ok && storedOp == req.OpID {
+					matched = true
+					matchedFP = storedFP
+				}
+			}
+			if !matched && hasDst {
+				if storedOp, storedFP, ok := parseMockRenameDstMarker(dstRow); ok && storedOp == req.OpID {
+					matched = true
+					matchedFP = storedFP
+				}
+			}
+			if matched {
 				m.mu.Unlock()
-				if storedFP != fp {
+				if matchedFP != fp {
 					writeJSON(w, http.StatusConflict, map[string]string{"error": "git overlay conflict: op_id reused with different payload"})
 					return
 				}
@@ -601,10 +690,21 @@ func (m *mockGitServer) serveOverlayRename(w http.ResponseWriter, r *http.Reques
 			return
 		}
 
-		now := time.Now().UTC().Truncate(time.Millisecond)
+		var srcPrevPtr, dstPrevPtr *client.GitOverlayEntry
+		if hasSrc {
+			srcPrevPtr = &srcRow
+		}
+		if hasDst {
+			dstPrevPtr = &dstRow
+		}
+		now := mockNextMonotonicMillis(srcPrevPtr, dstPrevPtr)
 		dstCreated := now
 		if hasDst && !dstRow.CreatedAt.IsZero() {
 			dstCreated = dstRow.CreatedAt
+		}
+		dstStoredRef := dstStorageRef
+		if req.OpID != "" && dstStorageType == "" && dstStorageRef == "" {
+			dstStoredRef = mockRenameDstOpPrefix + req.OpID + ":" + fp
 		}
 		newDst := client.GitOverlayEntry{
 			WorkspaceID:    wsID,
@@ -612,8 +712,8 @@ func (m *mockGitServer) serveOverlayRename(w http.ResponseWriter, r *http.Reques
 			Op:             dstOp,
 			Kind:           dstKind,
 			Mode:           strings.TrimSpace(req.DstEntry.Mode),
-			StorageType:    strings.TrimSpace(req.DstEntry.StorageType),
-			StorageRef:     strings.TrimSpace(req.DstEntry.StorageRef),
+			StorageType:    dstStorageType,
+			StorageRef:     dstStoredRef,
 			StorageRefHash: strings.TrimSpace(req.DstEntry.StorageRefHash),
 			ChecksumSHA256: dstChecksum,
 			SizeBytes:      dstSize,
@@ -729,47 +829,66 @@ func (m *mockGitServer) serveOverlayRenameAbort(w http.ResponseWriter, r *http.R
 		return resp
 	}
 
+	var srcPtr *client.GitOverlayEntry
+	if hasSrc {
+		srcPtr = &srcRow
+	}
 	var dstPtr *client.GitOverlayEntry
 	if hasDst {
 		dstPtr = &dstRow
 	}
 
-	// 1. Check src whiteout marker FIRST -> already committed.
+	// 1. Check committed markers FIRST (src whiteout OR dst inline) -> already committed.
+	srcCommitted := false
 	if hasSrc {
 		if storedOp, _, ok := parseMockRenameMarker(srcRow); ok && storedOp == req.OpID {
+			srcCommitted = true
+		}
+	}
+	dstCommitted := false
+	if hasDst {
+		if storedOp, _, ok := parseMockRenameDstMarker(dstRow); ok && storedOp == req.OpID {
+			dstCommitted = true
+		}
+	}
+	if srcCommitted || dstCommitted {
+		m.mu.Unlock()
+		writeJSON(w, http.StatusOK, buildResp("committed", srcPtr, dstPtr))
+		return
+	}
+
+	// 2. Check own abort marker on src -> idempotent retry of a previous Abort.
+	if hasSrc {
+		if storedOp, ok := parseMockRenameAbortMarker(srcRow); ok && storedOp == req.OpID {
 			m.mu.Unlock()
-			writeJSON(w, http.StatusOK, buildResp("committed", &srcRow, dstPtr))
+			writeJSON(w, http.StatusOK, buildResp("aborted", srcPtr, dstPtr))
 			return
 		}
 	}
 
-	// 2. If expected_src already fails to match, delayed POST is already fenced.
+	// 3. If expected_src no longer matches, any delayed POST is already
+	// 409-fenced, but we cannot prove whether op_id committed earlier -> "indeterminate".
 	if !mockCheckPrecondition(req.ExpectedSrc, srcRow, hasSrc) {
-		var srcPtr *client.GitOverlayEntry
-		if hasSrc {
-			srcPtr = &srcRow
-		}
 		m.mu.Unlock()
-		writeJSON(w, http.StatusOK, buildResp("aborted", srcPtr, dstPtr))
+		writeJSON(w, http.StatusOK, buildResp("indeterminate", srcPtr, dstPtr))
 		return
 	}
 
-	// 3. Overlay source still matches expected_src -> advance updated_at by >= 1ms.
+	// 4. Overlay source still matches expected_src -> advance updated_at by >= 1ms
+	// and stamp rename-abort-op:<opID> if inline.
 	if req.ExpectedSrc.Exists {
-		nowMs := time.Now().UTC().Truncate(time.Millisecond)
-		nextMs := srcRow.UpdatedAt.UTC().Truncate(time.Millisecond).Add(time.Millisecond)
-		if nowMs.After(nextMs) {
-			nextMs = nowMs
+		srcRow.UpdatedAt = mockNextMonotonicMillis(&srcRow)
+		if strings.TrimSpace(srcRow.StorageType) == "" && sanitizeMockStorageRef(srcRow.StorageType, srcRow.StorageRef) == "" {
+			srcRow.StorageRef = mockRenameAbortOpPrefix + req.OpID
 		}
-		srcRow.UpdatedAt = nextMs
 		m.overlays[wsID][srcPath] = srcRow
 		m.mu.Unlock()
 		writeJSON(w, http.StatusOK, buildResp("aborted", &srcRow, dstPtr))
 		return
 	}
 
-	// 4. Clean-tree source -> insert src_fence_entry.
-	now := time.Now().UTC().Truncate(time.Millisecond)
+	// 5. Clean-tree source -> insert src_fence_entry with rename-abort-op:<opID> if inline.
+	now := mockNextMonotonicMillis()
 	fenceOp := strings.TrimSpace(req.SrcFenceEntry.Op)
 	if fenceOp == "" {
 		fenceOp = "upsert"
@@ -778,14 +897,19 @@ func (m *mockGitServer) serveOverlayRenameAbort(w http.ResponseWriter, r *http.R
 	if fenceKind == "" {
 		fenceKind = "file"
 	}
+	fenceStorageType := strings.TrimSpace(req.SrcFenceEntry.StorageType)
+	fenceStorageRef := sanitizeMockStorageRef(fenceStorageType, strings.TrimSpace(req.SrcFenceEntry.StorageRef))
 	fenceSize := req.SrcFenceEntry.SizeBytes
 	if fenceSize == 0 && len(req.SrcFenceEntry.Content) > 0 {
 		fenceSize = int64(len(req.SrcFenceEntry.Content))
 	}
 	fenceChecksum := strings.ToLower(strings.TrimSpace(req.SrcFenceEntry.ChecksumSHA256))
-	if fenceChecksum == "" && strings.TrimSpace(req.SrcFenceEntry.StorageType) == "" && fenceSize == int64(len(req.SrcFenceEntry.Content)) {
+	if fenceChecksum == "" && fenceStorageType == "" && fenceSize == int64(len(req.SrcFenceEntry.Content)) {
 		sum := sha256.Sum256(req.SrcFenceEntry.Content)
 		fenceChecksum = hex.EncodeToString(sum[:])
+	}
+	if fenceStorageType == "" && fenceStorageRef == "" {
+		fenceStorageRef = mockRenameAbortOpPrefix + req.OpID
 	}
 	fence := client.GitOverlayEntry{
 		WorkspaceID:    wsID,
@@ -793,8 +917,8 @@ func (m *mockGitServer) serveOverlayRenameAbort(w http.ResponseWriter, r *http.R
 		Op:             fenceOp,
 		Kind:           fenceKind,
 		Mode:           strings.TrimSpace(req.SrcFenceEntry.Mode),
-		StorageType:    strings.TrimSpace(req.SrcFenceEntry.StorageType),
-		StorageRef:     strings.TrimSpace(req.SrcFenceEntry.StorageRef),
+		StorageType:    fenceStorageType,
+		StorageRef:     fenceStorageRef,
 		StorageRefHash: strings.TrimSpace(req.SrcFenceEntry.StorageRefHash),
 		ChecksumSHA256: fenceChecksum,
 		SizeBytes:      fenceSize,

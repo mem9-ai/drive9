@@ -170,7 +170,7 @@ type GitOverlayRenameAbortRequest struct {
 }
 
 type GitOverlayRenameAbortResponse struct {
-	Outcome  string           `json:"outcome"` // "committed" | "aborted"
+	Outcome  string           `json:"outcome"` // "committed" | "aborted" | "indeterminate"
 	SrcEntry *GitOverlayEntry `json:"src_entry,omitempty"`
 	DstEntry *GitOverlayEntry `json:"dst_entry,omitempty"`
 }

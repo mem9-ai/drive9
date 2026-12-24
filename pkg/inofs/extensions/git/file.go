@@ -333,6 +333,23 @@ func (g *FS) commitUnlinkOrReplaceLocalState(
 	rel, viewPath string,
 	entry overlayEntry,
 ) uint64 {
+	return g.commitDetachLocalState(ctx, w, rel, viewPath, &entry)
+}
+
+func (g *FS) commitDetachAndDeleteOverlayLocalState(
+	ctx context.Context,
+	w *workspace,
+	rel, viewPath string,
+) uint64 {
+	return g.commitDetachLocalState(ctx, w, rel, viewPath, nil)
+}
+
+func (g *FS) commitDetachLocalState(
+	ctx context.Context,
+	w *workspace,
+	rel, viewPath string,
+	entry *overlayEntry,
+) uint64 {
 	var snapErrs map[*sharedGitBuf]error
 	for {
 		g.bufMu.Lock()
@@ -444,7 +461,11 @@ func (g *FS) commitUnlinkOrReplaceLocalState(
 			}
 			sb.mu.Unlock()
 		}
-		g.setOverlayAndBumpPendingGen(w, rel, entry)
+		if entry != nil {
+			g.setOverlayAndBumpPendingGen(w, rel, *entry)
+		} else {
+			g.deleteOverlayAndBumpPendingGen(w, rel)
+		}
 		oldIno := g.unlinkPathMapping(viewPath)
 		g.bufMu.Unlock()
 		return oldIno
@@ -1708,6 +1729,71 @@ func (g *FS) finalizeLocalRenameLocked(
 	return movedIno, replacedIno
 }
 
+// finalizeIndeterminateRenameLocked safely reconciles local state when
+// AbortGitOverlayRename returns terminal outcome "indeterminate" (neither our
+// committed marker nor our abort marker nor expected_src matched; any delayed
+// rename POST is already 409-fenced, but the server cannot prove our rename
+// never committed). Both dst and src are refreshed from live server entries,
+// stale open handles are detached/unlinked, and any pre-rename pending commit
+// on either path is superseded so it cannot overwrite live remote bytes.
+//
+// Caller MUST hold w.uploadMu and MUST NOT hold g.bufMu or sb.mu.
+func (g *FS) finalizeIndeterminateRenameLocked(
+	ctx context.Context,
+	w *workspace,
+	relOld, relNew, oldPath, newPath string,
+	remoteSrc, remoteDst *client.GitOverlayEntry,
+) (oldIno, newIno uint64) {
+	if remoteDst != nil {
+		dstEntry := overlayEntryFromClient(*remoteDst)
+		if dstEntry.mtime.IsZero() {
+			dstEntry.mtime = time.Now()
+		}
+		w.setRemoteOverlayConfirmed(relNew, dstEntry)
+		newIno = g.commitUnlinkOrReplaceLocalState(ctx, w, relNew, newPath, dstEntry)
+	} else {
+		w.deleteRemoteOverlayConfirmed(relNew)
+		newIno = g.commitDetachAndDeleteOverlayLocalState(ctx, w, relNew, newPath)
+	}
+
+	if remoteSrc != nil {
+		srcEntry := overlayEntryFromClient(*remoteSrc)
+		if srcEntry.mtime.IsZero() {
+			srcEntry.mtime = time.Now()
+		}
+		w.setRemoteOverlayConfirmed(relOld, srcEntry)
+		oldIno = g.commitUnlinkOrReplaceLocalState(ctx, w, relOld, oldPath, srcEntry)
+	} else {
+		w.deleteRemoteOverlayConfirmed(relOld)
+		oldIno = g.commitDetachAndDeleteOverlayLocalState(ctx, w, relOld, oldPath)
+	}
+	return oldIno, newIno
+}
+
+func (g *FS) emitIndeterminateRenameEvents(
+	oldParent uint64, oldName string,
+	newParent uint64, newName string,
+	oldPath, newPath string,
+	oldIno, newIno uint64,
+) {
+	if IsGitIno(oldIno) {
+		g.releaseGitLocksIfDead(oldIno)
+	}
+	if IsGitIno(newIno) {
+		g.releaseGitLocksIfDead(newIno)
+	}
+	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: oldParent, Name: oldName, Ino: oldIno})
+	if oldIno != 0 {
+		g.emitEvent(inofs.CacheEvent{Kind: inofs.EventInodeRemoved, ParentIno: oldParent, Name: oldName, Ino: oldIno})
+	}
+	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: newParent, Name: newName, Ino: newIno})
+	if newIno != 0 {
+		g.emitEvent(inofs.CacheEvent{Kind: inofs.EventInodeRemoved, ParentIno: newParent, Name: newName, Ino: newIno})
+	}
+	g.scheduleGitStateCheckpoint(oldPath)
+	g.scheduleGitStateCheckpoint(newPath)
+}
+
 func (g *FS) emitRenameEvents(
 	oldParent uint64, oldName string,
 	newParent uint64, newName string,
@@ -1853,6 +1939,15 @@ func (g *FS) reconcilePendingRenamesMatching(ctx context.Context, match func(*pe
 			g.removePendingRename(pr)
 			pr.ws.uploadMu.Unlock()
 
+		case "indeterminate":
+			oldIno, newIno := g.finalizeIndeterminateRenameLocked(
+				ctx, pr.ws, pr.relOld, pr.relNew, pr.oldPath, pr.newPath,
+				abortResp.SrcEntry, abortResp.DstEntry,
+			)
+			g.removePendingRename(pr)
+			pr.ws.uploadMu.Unlock()
+			g.emitIndeterminateRenameEvents(pr.oldParent, pr.oldName, pr.newParent, pr.newName, pr.oldPath, pr.newPath, oldIno, newIno)
+
 		default:
 			pr.ws.uploadMu.Unlock()
 			recordFailure(oldKey, newKey, fmt.Errorf("git overlay rename abort %s: unexpected outcome %q", pr.opID, abortResp.Outcome))
@@ -1904,6 +1999,23 @@ func (g *FS) setOverlayAndBumpPendingGen(w *workspace, rel string, entry overlay
 		w.overlay = make(map[string]overlayEntry)
 	}
 	w.overlay[rel] = entry
+	if g.latestPendingGen == nil {
+		g.latestPendingGen = make(map[string]uint64)
+	}
+	g.latestPendingGen[key]++
+	newGen := g.latestPendingGen[key]
+	if cur, ok := g.pendingCommits[key]; ok && cur.gen < newGen {
+		delete(g.pendingCommits, key)
+	}
+	g.pendingMu.Unlock()
+	w.mu.Unlock()
+}
+
+func (g *FS) deleteOverlayAndBumpPendingGen(w *workspace, rel string) {
+	key := pendingKey(w.id, rel)
+	w.mu.Lock()
+	g.pendingMu.Lock()
+	delete(w.overlay, rel)
 	if g.latestPendingGen == nil {
 		g.latestPendingGen = make(map[string]uint64)
 	}
