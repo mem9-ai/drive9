@@ -23,6 +23,12 @@ fn now_rfc3339_millis() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+fn millis_to_rfc3339(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_else(now_rfc3339_millis)
+}
+
 fn validate_overlay_path(raw: &str) -> Result<String, &'static str> {
     if raw.is_empty() {
         return Err("path is required");
@@ -1241,6 +1247,263 @@ pub async fn object(
             json_resp(200, resp)
         }
         ([_, "overlay", "rename"], _) => err_resp(405, "method not allowed"),
+        ([id, "overlay", "rename", "abort"], "POST") => {
+            if get_ws_by_id(&t, id).is_none() {
+                return err_resp(404, "workspace not found");
+            }
+            let Ok(v) = body_json(body).await else {
+                return err_resp(400, "invalid JSON");
+            };
+            let op_id = v["op_id"].as_str().unwrap_or("").to_string();
+            if op_id.is_empty() {
+                return err_resp(400, "op_id is required");
+            }
+            if let Err(msg) = validate_rename_op_id(&op_id) {
+                return err_resp(400, msg);
+            }
+            let src_path = match validate_overlay_path(v["src_path"].as_str().unwrap_or("")) {
+                Ok(p) => p,
+                Err(msg) => return err_resp(400, &format!("invalid src_path: {msg}")),
+            };
+            let dst_path = match v.get("dst_path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                Some(raw) => match validate_overlay_path(raw) {
+                    Ok(p) => {
+                        if p == src_path {
+                            return err_resp(400, "src_path and dst_path must differ");
+                        }
+                        Some(p)
+                    }
+                    Err(msg) => return err_resp(400, &format!("invalid dst_path: {msg}")),
+                },
+                None => None,
+            };
+            let Some(expected_src) = v.get("expected_src").filter(|x| !x.is_null()) else {
+                return err_resp(400, "expected_src is required");
+            };
+            if let Err(msg) = validate_precondition(expected_src) {
+                return err_resp(400, msg);
+            }
+            let expected_exists = expected_src["exists"].as_bool().unwrap_or(false);
+            if expected_exists
+                && expected_src["updated_at"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+            {
+                return err_resp(
+                    400,
+                    "expected_src.updated_at is required when expected_src.exists is true",
+                );
+            }
+
+            struct ParsedFence {
+                op: String,
+                kind: String,
+                mode: String,
+                storage_type: String,
+                storage_ref: String,
+                storage_ref_hash: String,
+                base_object_sha: String,
+                checksum: String,
+                size_bytes: i64,
+                content_b64: Option<String>,
+            }
+            let mut parsed_fence: Option<ParsedFence> = None;
+            if !expected_exists {
+                let Some(fe) = v.get("src_fence_entry").filter(|e| e.is_object()) else {
+                    return err_resp(
+                        400,
+                        "src_fence_entry is required when expected_src.exists is false",
+                    );
+                };
+                if let Some(fp) = fe.get("path").and_then(Value::as_str)
+                    && !fp.is_empty()
+                    && fp != src_path
+                {
+                    return err_resp(400, "src_fence_entry.path must match src_path");
+                }
+                let f_op = {
+                    let raw = fe["op"].as_str().unwrap_or("").trim();
+                    if raw.is_empty() { "upsert" } else { raw }.to_string()
+                };
+                if f_op == "whiteout" {
+                    return err_resp(400, "src_fence_entry.op cannot be whiteout");
+                }
+                if !matches!(f_op.as_str(), "upsert" | "chmod" | "symlink") {
+                    return err_resp(400, "invalid src_fence_entry.op");
+                }
+                let f_kind = {
+                    let raw = fe["kind"].as_str().unwrap_or("").trim();
+                    if raw.is_empty() { "file" } else { raw }.to_string()
+                };
+                if !is_valid_overlay_kind(&f_kind) {
+                    return err_resp(400, "invalid src_fence_entry.kind");
+                }
+                let f_mode = fe["mode"].as_str().unwrap_or("").trim().to_string();
+                let f_storage_type = fe["storage_type"].as_str().unwrap_or("").trim().to_string();
+                let f_storage_ref = fe["storage_ref"].as_str().unwrap_or("").trim().to_string();
+                if f_storage_ref.starts_with(RENAME_OP_PREFIX) {
+                    return err_resp(400, "invalid src_fence_entry.storage_ref");
+                }
+                let f_storage_ref_hash = fe["storage_ref_hash"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let f_base_object_sha = fe["base_object_sha"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let f_content_b64 = fe.get("content").and_then(Value::as_str).map(String::from);
+                let f_raw_content = match &f_content_b64 {
+                    Some(b64) if !b64.is_empty() => {
+                        match base64::engine::general_purpose::STANDARD.decode(b64) {
+                            Ok(raw) => raw,
+                            Err(_) => return err_resp(400, "invalid src_fence_entry.content base64"),
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                let mut f_size_bytes = fe.get("size_bytes").and_then(Value::as_i64).unwrap_or(0);
+                if f_size_bytes < 0 {
+                    return err_resp(400, "src_fence_entry.size_bytes must be non-negative");
+                }
+                if f_size_bytes == 0 && !f_raw_content.is_empty() {
+                    f_size_bytes = f_raw_content.len() as i64;
+                } else if !f_raw_content.is_empty() && f_size_bytes != f_raw_content.len() as i64 {
+                    return err_resp(
+                        400,
+                        "src_fence_entry.size_bytes does not match content length",
+                    );
+                }
+                let mut f_checksum = fe["checksum_sha256"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if f_checksum.is_empty()
+                    && f_storage_type.is_empty()
+                    && f_size_bytes == f_raw_content.len() as i64
+                {
+                    f_checksum = hex::encode(Sha256::digest(&f_raw_content));
+                }
+                parsed_fence = Some(ParsedFence {
+                    op: f_op,
+                    kind: f_kind,
+                    mode: f_mode,
+                    storage_type: f_storage_type,
+                    storage_ref: f_storage_ref,
+                    storage_ref_hash: f_storage_ref_hash,
+                    base_object_sha: f_base_object_sha,
+                    checksum: f_checksum,
+                    size_bytes: f_size_bytes,
+                    content_b64: f_content_b64,
+                });
+            }
+
+            let mut conn = t.db.lock().unwrap();
+            ensure_tables(&conn);
+            let Ok(tx) =
+                conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            else {
+                return err_resp(500, "begin transaction failed");
+            };
+
+            let src_row = query_overlay_row(&tx, id, &src_path);
+            let dst_row = dst_path.as_deref().and_then(|dp| query_overlay_row(&tx, id, dp));
+
+            let build_resp = |outcome: &str, src_e: Option<Value>, dst_e: Option<Value>| {
+                let mut resp = json!({ "outcome": outcome });
+                if let Some(se) = src_e {
+                    resp["src_entry"] = sanitize_overlay_entry(se);
+                }
+                if let Some(de) = dst_e {
+                    resp["dst_entry"] = sanitize_overlay_entry(de);
+                }
+                json_resp(200, resp)
+            };
+
+            // 1. Check src whiteout marker FIRST -> already committed.
+            if let Some(sr) = &src_row
+                && let Some((stored_op, _)) = parse_rename_marker(sr)
+                && stored_op == op_id
+            {
+                return build_resp("committed", Some(sr.clone()), dst_row);
+            }
+
+            // 2. If expected_src already fails to match, delayed POST is already fenced.
+            if !check_precondition(expected_src, src_row.as_ref()) {
+                return build_resp("aborted", src_row, dst_row);
+            }
+
+            // 3. Overlay source still matches expected_src -> advance updated_at by >= 1ms.
+            if expected_exists {
+                let mut src_val = src_row.unwrap();
+                let cur_ms = src_val["updated_at"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.timestamp_millis())
+                    .unwrap_or(0);
+                let bumped_ms = chrono::Utc::now()
+                    .timestamp_millis()
+                    .max(cur_ms.saturating_add(1));
+                src_val["updated_at"] = json!(millis_to_rfc3339(bumped_ms));
+                if tx
+                    .execute(
+                        "INSERT OR REPLACE INTO git_ws_overlays (workspace_id, path, payload_json) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![id, src_path, src_val.to_string()],
+                    )
+                    .is_err()
+                    || tx.commit().is_err()
+                {
+                    return err_resp(500, "overlay rename abort commit failed");
+                }
+                return build_resp("aborted", Some(src_val), dst_row);
+            }
+
+            // 4. Clean-tree source (expected_src.exists == false) -> insert src_fence_entry.
+            let Some(fence) = parsed_fence else {
+                return err_resp(
+                    400,
+                    "src_fence_entry is required when expected_src.exists is false",
+                );
+            };
+            let now_ts = now_rfc3339_millis();
+            let mut src_val = json!({
+                "workspace_id": id,
+                "path": src_path,
+                "op": fence.op,
+                "kind": fence.kind,
+                "mode": fence.mode,
+                "storage_type": fence.storage_type,
+                "storage_ref": fence.storage_ref,
+                "storage_ref_hash": fence.storage_ref_hash,
+                "checksum_sha256": fence.checksum,
+                "size_bytes": fence.size_bytes,
+                "base_object_sha": fence.base_object_sha,
+                "created_at": now_ts,
+                "updated_at": now_ts,
+            });
+            if let Some(b64) = fence.content_b64
+                && !b64.is_empty()
+            {
+                src_val["content"] = json!(b64);
+            }
+            if tx
+                .execute(
+                    "INSERT OR REPLACE INTO git_ws_overlays (workspace_id, path, payload_json) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![id, src_path, src_val.to_string()],
+                )
+                .is_err()
+                || tx.commit().is_err()
+            {
+                return err_resp(500, "overlay rename abort commit failed");
+            }
+            build_resp("aborted", Some(src_val), dst_row)
+        }
+        ([_, "overlay", "rename", "abort"], _) => err_resp(405, "method not allowed"),
         ([_], _) => err_resp(405, "method not allowed"),
         _ => err_resp(404, "not found"),
     }

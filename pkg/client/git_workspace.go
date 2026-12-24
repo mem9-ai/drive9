@@ -161,6 +161,20 @@ type GitOverlayRenameStatusResponse struct {
 	DstEntry  *GitOverlayEntry `json:"dst_entry,omitempty"`
 }
 
+type GitOverlayRenameAbortRequest struct {
+	OpID          string                  `json:"op_id"`
+	SrcPath       string                  `json:"src_path"`
+	DstPath       string                  `json:"dst_path,omitempty"`
+	ExpectedSrc   *GitOverlayPrecondition `json:"expected_src"`
+	SrcFenceEntry *GitOverlayEntryRequest `json:"src_fence_entry,omitempty"`
+}
+
+type GitOverlayRenameAbortResponse struct {
+	Outcome  string           `json:"outcome"` // "committed" | "aborted"
+	SrcEntry *GitOverlayEntry `json:"src_entry,omitempty"`
+	DstEntry *GitOverlayEntry `json:"dst_entry,omitempty"`
+}
+
 func (c *Client) UpsertGitWorkspace(ctx context.Context, req GitWorkspaceRequest) (*GitWorkspace, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -616,6 +630,44 @@ func (c *Client) GetGitOverlayRenameStatus(ctx context.Context, workspaceID, opI
 	var out GitOverlayRenameStatusResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, fmt.Errorf("decode git overlay rename status: %w", err)
+	}
+	return &out, nil
+}
+
+func (c *Client) AbortGitOverlayRename(ctx context.Context, workspaceID string, req GitOverlayRenameAbortRequest) (*GitOverlayRenameAbortResponse, error) {
+	if strings.TrimSpace(workspaceID) == "" {
+		return nil, fmt.Errorf("workspaceID must not be empty")
+	}
+	if strings.TrimSpace(req.OpID) == "" {
+		return nil, fmt.Errorf("opID must not be empty")
+	}
+	if strings.TrimSpace(req.SrcPath) == "" {
+		return nil, fmt.Errorf("srcPath must not be empty")
+	}
+	if req.ExpectedSrc == nil {
+		return nil, fmt.Errorf("expectedSrc must not be nil")
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	u := c.baseURL + "/v1/git-workspaces/" + url.PathEscape(workspaceID) + "/overlay/rename/abort"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := c.do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		return nil, readError(resp)
+	}
+	var out GitOverlayRenameAbortResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("decode git overlay rename abort response: %w", err)
 	}
 	return &out, nil
 }

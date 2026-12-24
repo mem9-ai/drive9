@@ -42,6 +42,7 @@ type mockGitServer struct {
 	putCalls          atomic.Int64
 	renameCalls       atomic.Int64
 	renameStatusCalls atomic.Int64
+	renameAbortCalls  atomic.Int64
 	failState         atomic.Bool
 }
 
@@ -252,13 +253,18 @@ func (m *mockGitServer) setOverlay(wsID string, entry client.GitOverlayEntry) {
 			entry.ChecksumSHA256 = hex.EncodeToString(sum[:])
 		}
 	}
+	rel := strings.TrimPrefix(entry.Path, "/")
 	if entry.UpdatedAt.IsZero() {
-		entry.UpdatedAt = time.Now().UTC().Truncate(time.Millisecond)
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		if prev, ok := m.overlays[wsID][rel]; ok && !now.After(prev.UpdatedAt.UTC().Truncate(time.Millisecond)) {
+			now = prev.UpdatedAt.UTC().Truncate(time.Millisecond).Add(time.Millisecond)
+		}
+		entry.UpdatedAt = now
 	}
 	if entry.CreatedAt.IsZero() {
 		entry.CreatedAt = entry.UpdatedAt
 	}
-	m.overlays[wsID][strings.TrimPrefix(entry.Path, "/")] = entry
+	m.overlays[wsID][rel] = entry
 }
 
 func (m *mockGitServer) overlaySnapshot(wsID string) map[string]client.GitOverlayEntry {
@@ -332,6 +338,10 @@ func (m *mockGitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			m.serveOverlayRename(w, r, wsID)
 			return
 		}
+		if len(parts) == 4 && parts[2] == "rename" && parts[3] == "abort" {
+			m.serveOverlayRenameAbort(w, r, wsID)
+			return
+		}
 		switch r.Method {
 		case http.MethodGet:
 			if p := strings.TrimPrefix(r.URL.Query().Get("path"), "/"); p != "" {
@@ -360,7 +370,6 @@ func (m *mockGitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			m.putCalls.Add(1)
-			now := time.Now().UTC().Truncate(time.Millisecond)
 			entry := client.GitOverlayEntry{
 				WorkspaceID:    wsID,
 				Path:           strings.TrimPrefix(req.Path, "/"),
@@ -374,8 +383,6 @@ func (m *mockGitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				SizeBytes:      req.SizeBytes,
 				BaseObjectSHA:  req.BaseObjectSHA,
 				Content:        append([]byte(nil), req.Content...),
-				CreatedAt:      now,
-				UpdatedAt:      now,
 			}
 			m.setOverlay(wsID, entry)
 			m.mu.RLock()
@@ -644,6 +651,161 @@ func (m *mockGitServer) serveOverlayRename(w http.ResponseWriter, r *http.Reques
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+func (m *mockGitServer) serveOverlayRenameAbort(w http.ResponseWriter, r *http.Request, wsID string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	m.renameAbortCalls.Add(1)
+	var req client.GitOverlayRenameAbortRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if req.OpID == "" || len(req.OpID) > 128 || strings.ContainsAny(req.OpID, " \t\r\n\x00:") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid op_id"})
+		return
+	}
+	srcPath := strings.TrimPrefix(req.SrcPath, "/")
+	dstPath := strings.TrimPrefix(req.DstPath, "/")
+	if srcPath == "" || (dstPath != "" && dstPath == srcPath) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid src_path or dst_path"})
+		return
+	}
+	if req.ExpectedSrc == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected_src is required"})
+		return
+	}
+	if req.ExpectedSrc.Exists {
+		ts := strings.TrimSpace(req.ExpectedSrc.UpdatedAt)
+		if ts == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected_src.updated_at is required when expected_src.exists is true"})
+			return
+		}
+		if _, err := time.Parse(time.RFC3339Nano, ts); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid expected_src.updated_at"})
+			return
+		}
+	} else {
+		if req.SrcFenceEntry == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "src_fence_entry is required when expected_src.exists is false"})
+			return
+		}
+		fOp := strings.TrimSpace(req.SrcFenceEntry.Op)
+		if fOp == "" {
+			fOp = "upsert"
+		}
+		if fOp == "whiteout" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "src_fence_entry.op cannot be whiteout"})
+			return
+		}
+	}
+
+	m.mu.Lock()
+	if m.overlays[wsID] == nil {
+		m.overlays[wsID] = make(map[string]client.GitOverlayEntry)
+	}
+	srcRow, hasSrc := m.overlays[wsID][srcPath]
+	var (
+		dstRow client.GitOverlayEntry
+		hasDst bool
+	)
+	if dstPath != "" {
+		dstRow, hasDst = m.overlays[wsID][dstPath]
+	}
+
+	buildResp := func(outcome string, src *client.GitOverlayEntry, dst *client.GitOverlayEntry) client.GitOverlayRenameAbortResponse {
+		resp := client.GitOverlayRenameAbortResponse{Outcome: outcome}
+		if src != nil {
+			s := sanitizeMockOverlayEntry(*src)
+			resp.SrcEntry = &s
+		}
+		if dst != nil {
+			d := sanitizeMockOverlayEntry(*dst)
+			resp.DstEntry = &d
+		}
+		return resp
+	}
+
+	var dstPtr *client.GitOverlayEntry
+	if hasDst {
+		dstPtr = &dstRow
+	}
+
+	// 1. Check src whiteout marker FIRST -> already committed.
+	if hasSrc {
+		if storedOp, _, ok := parseMockRenameMarker(srcRow); ok && storedOp == req.OpID {
+			m.mu.Unlock()
+			writeJSON(w, http.StatusOK, buildResp("committed", &srcRow, dstPtr))
+			return
+		}
+	}
+
+	// 2. If expected_src already fails to match, delayed POST is already fenced.
+	if !mockCheckPrecondition(req.ExpectedSrc, srcRow, hasSrc) {
+		var srcPtr *client.GitOverlayEntry
+		if hasSrc {
+			srcPtr = &srcRow
+		}
+		m.mu.Unlock()
+		writeJSON(w, http.StatusOK, buildResp("aborted", srcPtr, dstPtr))
+		return
+	}
+
+	// 3. Overlay source still matches expected_src -> advance updated_at by >= 1ms.
+	if req.ExpectedSrc.Exists {
+		nowMs := time.Now().UTC().Truncate(time.Millisecond)
+		nextMs := srcRow.UpdatedAt.UTC().Truncate(time.Millisecond).Add(time.Millisecond)
+		if nowMs.After(nextMs) {
+			nextMs = nowMs
+		}
+		srcRow.UpdatedAt = nextMs
+		m.overlays[wsID][srcPath] = srcRow
+		m.mu.Unlock()
+		writeJSON(w, http.StatusOK, buildResp("aborted", &srcRow, dstPtr))
+		return
+	}
+
+	// 4. Clean-tree source -> insert src_fence_entry.
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	fenceOp := strings.TrimSpace(req.SrcFenceEntry.Op)
+	if fenceOp == "" {
+		fenceOp = "upsert"
+	}
+	fenceKind := strings.TrimSpace(req.SrcFenceEntry.Kind)
+	if fenceKind == "" {
+		fenceKind = "file"
+	}
+	fenceSize := req.SrcFenceEntry.SizeBytes
+	if fenceSize == 0 && len(req.SrcFenceEntry.Content) > 0 {
+		fenceSize = int64(len(req.SrcFenceEntry.Content))
+	}
+	fenceChecksum := strings.ToLower(strings.TrimSpace(req.SrcFenceEntry.ChecksumSHA256))
+	if fenceChecksum == "" && strings.TrimSpace(req.SrcFenceEntry.StorageType) == "" && fenceSize == int64(len(req.SrcFenceEntry.Content)) {
+		sum := sha256.Sum256(req.SrcFenceEntry.Content)
+		fenceChecksum = hex.EncodeToString(sum[:])
+	}
+	fence := client.GitOverlayEntry{
+		WorkspaceID:    wsID,
+		Path:           srcPath,
+		Op:             fenceOp,
+		Kind:           fenceKind,
+		Mode:           strings.TrimSpace(req.SrcFenceEntry.Mode),
+		StorageType:    strings.TrimSpace(req.SrcFenceEntry.StorageType),
+		StorageRef:     strings.TrimSpace(req.SrcFenceEntry.StorageRef),
+		StorageRefHash: strings.TrimSpace(req.SrcFenceEntry.StorageRefHash),
+		ChecksumSHA256: fenceChecksum,
+		SizeBytes:      fenceSize,
+		BaseObjectSHA:  strings.TrimSpace(req.SrcFenceEntry.BaseObjectSHA),
+		Content:        append([]byte(nil), req.SrcFenceEntry.Content...),
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	m.overlays[wsID][srcPath] = fence
+	m.mu.Unlock()
+	writeJSON(w, http.StatusOK, buildResp("aborted", &fence, dstPtr))
 }
 
 func readAllAt(t *testing.T, fs inofs.Filesystem, ino uint64) []byte {

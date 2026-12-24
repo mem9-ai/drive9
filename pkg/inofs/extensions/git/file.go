@@ -3,6 +3,7 @@ package git
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"sort"
@@ -1239,6 +1240,13 @@ func (sb *sharedGitBuf) commitLocked(ctx context.Context, targetGen uint64) erro
 			ws.uploadMu.Unlock()
 			return nil
 		}
+		if sb.g.hasPendingRenameFor(ws.id, rel) {
+			ws.uploadMu.Unlock()
+			if err := sb.g.reconcilePendingRenamesFor(ctx, ws.id, rel); err != nil {
+				return err
+			}
+			continue
+		}
 		putErr := sb.g.putOverlay(ctx, ws, rel, overlayEntry{
 			Op:           "upsert",
 			Kind:         "file",
@@ -1289,48 +1297,58 @@ func (sb *sharedGitBuf) enqueueWriteback(ctx context.Context) error {
 }
 
 func (sb *sharedGitBuf) enqueueWritebackLocked(ctx context.Context) error {
-	sb.mu.Lock()
-	if sb.unlinked || !sb.dirty {
-		sb.mu.Unlock()
-		return nil
-	}
-	if sb.wb == nil {
-		if err := sb.ensureBufferLocked(ctx); err != nil {
-			sb.mu.Unlock()
-			return err
-		}
-		if sb.wb == nil {
+	for {
+		sb.mu.Lock()
+		if sb.unlinked || !sb.dirty {
 			sb.mu.Unlock()
 			return nil
 		}
-	}
-	if err := sb.wb.LoadMissingParts(); err != nil {
+		if sb.g.hasPendingRenameFor(sb.w.id, sb.rel) {
+			rel := sb.rel
+			sb.mu.Unlock()
+			if err := sb.g.reconcilePendingRenamesFor(ctx, sb.w.id, rel); err != nil {
+				return err
+			}
+			continue
+		}
+		if sb.wb == nil {
+			if err := sb.ensureBufferLocked(ctx); err != nil {
+				sb.mu.Unlock()
+				return err
+			}
+			if sb.wb == nil {
+				sb.mu.Unlock()
+				return nil
+			}
+		}
+		if err := sb.wb.LoadMissingParts(); err != nil {
+			sb.mu.Unlock()
+			return err
+		}
+		image := append([]byte(nil), sb.wb.Bytes()...)
+		mode := formatFileMode(sb.mode)
+		rel := sb.rel
+		viewPath := sb.path
+		entry := overlayEntry{
+			Op:           "upsert",
+			Kind:         "file",
+			Content:      image,
+			Mode:         mode,
+			Materialized: true,
+			mtime:        time.Now(),
+		}
+		// Publish w.overlay[rel] and pending commit generation atomically while
+		// holding sb.mu (sb.commitMu -> sb.mu -> w.mu -> g.pendingMu) before
+		// clearing sb.dirty so Release cannot evict sb ahead of w.overlay and an
+		// Unlink/Rename cannot race past sb.unlinked to be resurrected.
+		sb.g.enqueueWritebackCommit(sb.w, rel, viewPath, sb.ino, entry)
+		sb.dirty = false
+		if sb.wb != nil {
+			sb.wb.ClearDirty()
+		}
 		sb.mu.Unlock()
-		return err
+		return nil
 	}
-	image := append([]byte(nil), sb.wb.Bytes()...)
-	mode := formatFileMode(sb.mode)
-	rel := sb.rel
-	viewPath := sb.path
-	entry := overlayEntry{
-		Op:           "upsert",
-		Kind:         "file",
-		Content:      image,
-		Mode:         mode,
-		Materialized: true,
-		mtime:        time.Now(),
-	}
-	// Publish w.overlay[rel] and pending commit generation atomically while
-	// holding sb.mu (sb.commitMu -> sb.mu -> w.mu -> g.pendingMu) before
-	// clearing sb.dirty so Release cannot evict sb ahead of w.overlay and an
-	// Unlink/Rename cannot race past sb.unlinked to be resurrected.
-	sb.g.enqueueWritebackCommit(sb.w, rel, viewPath, sb.ino, entry)
-	sb.dirty = false
-	if sb.wb != nil {
-		sb.wb.ClearDirty()
-	}
-	sb.mu.Unlock()
-	return nil
 }
 
 func (sb *sharedGitBuf) ensureBufferLocked(ctx context.Context) (err error) {
@@ -1574,6 +1592,8 @@ func (h *gitFile) Release(ctx context.Context) error {
 
 /* Async Writeback Overlay Commit Queue */
 
+var errPendingRenameBlocked = errors.New("git: overlay write blocked by unresolved rename")
+
 type pendingOverlayCommit struct {
 	ws       *workspace
 	rel      string
@@ -1599,6 +1619,8 @@ type pendingOverlayRename struct {
 	isDir       bool
 	dstFallback overlayEntry
 	whiteoutOld overlayEntry
+	expectedSrc *client.GitOverlayPrecondition
+	srcFenceReq *client.GitOverlayEntryRequest
 }
 
 func (g *FS) addPendingRename(pr *pendingOverlayRename) {
@@ -1631,9 +1653,7 @@ func (g *FS) isPendingRenamePresent(pr *pendingOverlayRename) bool {
 	return false
 }
 
-func (g *FS) hasPendingRenameFor(wsID, rel string) bool {
-	g.pendingMu.Lock()
-	defer g.pendingMu.Unlock()
+func (g *FS) hasPendingRenameForLocked(wsID, rel string) bool {
 	for _, pr := range g.pendingRenames {
 		if pr.ws.id == wsID && (pr.relOld == rel || pr.relNew == rel) {
 			return true
@@ -1642,15 +1662,10 @@ func (g *FS) hasPendingRenameFor(wsID, rel string) bool {
 	return false
 }
 
-func (g *FS) cancelPendingCommit(wsID, rel string) {
-	key := pendingKey(wsID, rel)
+func (g *FS) hasPendingRenameFor(wsID, rel string) bool {
 	g.pendingMu.Lock()
-	if g.latestPendingGen == nil {
-		g.latestPendingGen = make(map[string]uint64)
-	}
-	g.latestPendingGen[key]++
-	delete(g.pendingCommits, key)
-	g.pendingMu.Unlock()
+	defer g.pendingMu.Unlock()
+	return g.hasPendingRenameForLocked(wsID, rel)
 }
 
 func (g *FS) waitPendingCommitDone(ctx context.Context, wsID, rel string) error {
@@ -1749,6 +1764,14 @@ func (g *FS) reconcilePendingRenamesMatching(ctx context.Context, match func(*pe
 		errs       []error
 		failedKeys map[string]bool
 	)
+	recordFailure := func(oldKey, newKey string, err error) {
+		if failedKeys == nil {
+			failedKeys = make(map[string]bool)
+		}
+		failedKeys[oldKey] = true
+		failedKeys[newKey] = true
+		errs = append(errs, err)
+	}
 	for _, pr := range toCheck {
 		oldKey := pendingKey(pr.ws.id, pr.relOld)
 		newKey := pendingKey(pr.ws.id, pr.relNew)
@@ -1762,22 +1785,29 @@ func (g *FS) reconcilePendingRenamesMatching(ctx context.Context, match func(*pe
 			continue
 		}
 
-		status, err := g.cl.GetGitOverlayRenameStatus(ctx, pr.ws.id, pr.opID, pr.relOld, pr.relNew)
+		abortResp, err := g.cl.AbortGitOverlayRename(ctx, pr.ws.id, client.GitOverlayRenameAbortRequest{
+			OpID:          pr.opID,
+			SrcPath:       pr.relOld,
+			DstPath:       pr.relNew,
+			ExpectedSrc:   pr.expectedSrc,
+			SrcFenceEntry: pr.srcFenceReq,
+		})
 		if err != nil {
 			pr.ws.uploadMu.Unlock()
-			if failedKeys == nil {
-				failedKeys = make(map[string]bool)
-			}
-			failedKeys[oldKey] = true
-			failedKeys[newKey] = true
-			errs = append(errs, mapClientError(err))
+			recordFailure(oldKey, newKey, mapClientError(err))
+			continue
+		}
+		if abortResp == nil {
+			pr.ws.uploadMu.Unlock()
+			recordFailure(oldKey, newKey, fmt.Errorf("git overlay rename abort %s: empty response", pr.opID))
 			continue
 		}
 
-		if status != nil && status.Committed {
+		switch abortResp.Outcome {
+		case "committed":
 			committedNew := pr.dstFallback
-			if status.DstEntry != nil {
-				committedNew = overlayEntryFromClient(*status.DstEntry)
+			if abortResp.DstEntry != nil {
+				committedNew = overlayEntryFromClient(*abortResp.DstEntry)
 				if committedNew.mtime.IsZero() {
 					committedNew.mtime = time.Now()
 				}
@@ -1789,8 +1819,8 @@ func (g *FS) reconcilePendingRenamesMatching(ctx context.Context, match func(*pe
 			}
 
 			committedOld := pr.whiteoutOld
-			if status.SrcEntry != nil {
-				committedOld = overlayEntryFromClient(*status.SrcEntry)
+			if abortResp.SrcEntry != nil {
+				committedOld = overlayEntryFromClient(*abortResp.SrcEntry)
 				if committedOld.mtime.IsZero() {
 					committedOld.mtime = time.Now()
 				}
@@ -1808,11 +1838,25 @@ func (g *FS) reconcilePendingRenamesMatching(ctx context.Context, match func(*pe
 			g.removePendingRename(pr)
 			pr.ws.uploadMu.Unlock()
 			g.emitRenameEvents(pr.oldParent, pr.oldName, pr.newParent, pr.newName, pr.oldPath, pr.newPath, movedIno, replacedIno)
-			continue
-		}
 
-		g.removePendingRename(pr)
-		pr.ws.uploadMu.Unlock()
+		case "aborted":
+			if abortResp.SrcEntry != nil {
+				pr.ws.setRemoteOverlayConfirmed(pr.relOld, overlayEntryFromClient(*abortResp.SrcEntry))
+			} else {
+				pr.ws.markRemoteUncertain(pr.relOld)
+			}
+			if abortResp.DstEntry != nil && !g.hasPendingCommit(pr.ws.id, pr.relNew) {
+				pr.ws.setRemoteOverlayConfirmed(pr.relNew, overlayEntryFromClient(*abortResp.DstEntry))
+			}
+			// Rename is terminally aborted and fenced at the server: leave any
+			// retained pending writeback on dst intact so Drain/Stop flushes it.
+			g.removePendingRename(pr)
+			pr.ws.uploadMu.Unlock()
+
+		default:
+			pr.ws.uploadMu.Unlock()
+			recordFailure(oldKey, newKey, fmt.Errorf("git overlay rename abort %s: unexpected outcome %q", pr.opID, abortResp.Outcome))
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -1921,12 +1965,15 @@ func (g *FS) enqueueWritebackCommit(w *workspace, rel, viewPath string, ino uint
 		w.uploadMu.Lock()
 		g.pendingMu.Lock()
 		superseded := g.latestPendingGen[key] > pc.gen
+		blockedByRename := !superseded && g.hasPendingRenameForLocked(w.id, rel)
 		g.pendingMu.Unlock()
 		var (
 			committed overlayEntry
 			err       error
 		)
-		if !superseded {
+		if blockedByRename {
+			err = errPendingRenameBlocked
+		} else if !superseded {
 			committed, err = g.putOverlayRemoteOnly(ctx, w, rel, entry)
 		}
 		if !superseded && err == nil {
@@ -1974,28 +2021,37 @@ func (g *FS) enqueueWritebackCommit(w *workspace, rel, viewPath string, ino uint
 }
 
 func (g *FS) drainPendingCommitFor(ctx context.Context, wsID, rel string) error {
-	if err := g.reconcilePendingRenamesFor(ctx, wsID, rel); err != nil {
-		return err
-	}
-	key := pendingKey(wsID, rel)
-	g.pendingMu.Lock()
-	pc := g.pendingCommits[key]
-	g.pendingMu.Unlock()
-	if pc == nil {
-		return nil
-	}
-	select {
-	case <-pc.done:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	if pc.err != nil {
+	for {
+		if err := g.reconcilePendingRenamesFor(ctx, wsID, rel); err != nil {
+			return err
+		}
+		key := pendingKey(wsID, rel)
+		g.pendingMu.Lock()
+		pc := g.pendingCommits[key]
+		g.pendingMu.Unlock()
+		if pc == nil {
+			return nil
+		}
+		select {
+		case <-pc.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if pc.err == nil {
+			return nil
+		}
 		// Retry synchronously on explicit Fsync/Drain boundary unless a newer
-		// commit/unlink/rename has already superseded this snapshot.
+		// commit/unlink/rename has already superseded this snapshot or a
+		// concurrent unresolved rename now fences this path.
 		pc.ws.uploadMu.Lock()
 		g.pendingMu.Lock()
 		superseded := g.latestPendingGen[key] > pc.gen || g.pendingCommits[key] != pc
+		blockedByRename := !superseded && g.hasPendingRenameForLocked(pc.ws.id, pc.rel)
 		g.pendingMu.Unlock()
+		if blockedByRename {
+			pc.ws.uploadMu.Unlock()
+			continue
+		}
 		var (
 			committed overlayEntry
 			err       error
@@ -2025,11 +2081,8 @@ func (g *FS) drainPendingCommitFor(ctx context.Context, wsID, rel string) error 
 			g.pendingMu.Unlock()
 		}
 		pc.ws.uploadMu.Unlock()
-		if err != nil {
-			return err
-		}
+		return err
 	}
-	return nil
 }
 
 func (g *FS) flushOpenHandles(ctx context.Context) error {
@@ -2075,6 +2128,9 @@ func (g *FS) drainPendingCommits(ctx context.Context) error {
 	g.pendingMu.Unlock()
 
 	for _, pc := range remaining {
+		if g.hasPendingRenameFor(pc.ws.id, pc.rel) {
+			continue
+		}
 		if err := g.drainPendingCommitFor(ctx, pc.ws.id, pc.rel); err != nil {
 			errs = append(errs, err)
 		}

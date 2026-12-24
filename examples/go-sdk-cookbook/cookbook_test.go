@@ -771,6 +771,16 @@ func ExampleClient_eventsLayersGitAndJournal() {
 			},
 		})
 		_, _ = c.GetGitOverlayRenameStatus(ctx, ws.WorkspaceID, "rn-cookbook-1", "README.md", "README-renamed.md")
+		_, _ = c.AbortGitOverlayRename(ctx, ws.WorkspaceID, drive9.GitOverlayRenameAbortRequest{
+			OpID:    "rn-cookbook-1",
+			SrcPath: "README.md",
+			DstPath: "README-renamed.md",
+			ExpectedSrc: &drive9.GitOverlayPrecondition{
+				Exists:    true,
+				Op:        "upsert",
+				UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			},
+		})
 		// Prefer index removal before workspace delete so FUSE does not arm on a
 		// stale existence signal. Examples intentionally ignore network errors.
 		if err := c.RemoveGitWorkspaceIndexEntry(ctx, ws.WorkspaceID); err == nil {
@@ -1028,6 +1038,7 @@ func ExampleClient_v2Meta() {
 }
 
 var coveredClientMethods = map[string]bool{
+	"AbortGitOverlayRename":                  true,
 	"AdminCreateBackup":                      true,
 	"AdminListBackups":                       true,
 	"AdminGetBackup":                         true,

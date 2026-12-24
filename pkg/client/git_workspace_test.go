@@ -534,4 +534,119 @@ func TestRenameGitOverlayEntryAndStatus(t *testing.T) {
 			t.Fatalf("gotQueries = %v", gotQueries)
 		}
 	})
+
+	t.Run("abort_rename_committed_and_aborted", func(t *testing.T) {
+		var gotReqs []GitOverlayRenameAbortRequest
+		now := time.Date(2026, 12, 24, 15, 30, 0, 123000000, time.UTC)
+		bumped := now.Add(time.Millisecond)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/git-workspaces/ws-ab/overlay/rename/abort" {
+				http.NotFound(w, r)
+				return
+			}
+			var req GitOverlayRenameAbortRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			gotReqs = append(gotReqs, req)
+			w.Header().Set("Content-Type", "application/json")
+			if req.OpID == "op-committed" {
+				_ = json.NewEncoder(w).Encode(GitOverlayRenameAbortResponse{
+					Outcome: "committed",
+					SrcEntry: &GitOverlayEntry{
+						WorkspaceID: "ws-ab",
+						Path:        req.SrcPath,
+						Op:          "whiteout",
+						Kind:        "file",
+						UpdatedAt:   now,
+					},
+					DstEntry: &GitOverlayEntry{
+						WorkspaceID: "ws-ab",
+						Path:        req.DstPath,
+						Op:          "upsert",
+						Kind:        "file",
+						Content:     []byte("moved"),
+						UpdatedAt:   now,
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(GitOverlayRenameAbortResponse{
+				Outcome: "aborted",
+				SrcEntry: &GitOverlayEntry{
+					WorkspaceID: "ws-ab",
+					Path:        req.SrcPath,
+					Op:          "upsert",
+					Kind:        "file",
+					Content:     []byte("orig"),
+					UpdatedAt:   bumped,
+				},
+			})
+		}))
+		t.Cleanup(srv.Close)
+
+		c := New(srv.URL, "test-key")
+		respCommitted, err := c.AbortGitOverlayRename(context.Background(), "ws-ab", GitOverlayRenameAbortRequest{
+			OpID:    "op-committed",
+			SrcPath: "dir/a.txt",
+			DstPath: "dir/b.txt",
+			ExpectedSrc: &GitOverlayPrecondition{
+				Exists:    true,
+				Op:        "upsert",
+				UpdatedAt: now.Format(time.RFC3339Nano),
+			},
+		})
+		if err != nil {
+			t.Fatalf("AbortGitOverlayRename(committed): %v", err)
+		}
+		if respCommitted.Outcome != "committed" || respCommitted.SrcEntry == nil || respCommitted.SrcEntry.Op != "whiteout" || respCommitted.DstEntry == nil || string(respCommitted.DstEntry.Content) != "moved" {
+			t.Fatalf("respCommitted = %+v", respCommitted)
+		}
+
+		respAborted, err := c.AbortGitOverlayRename(context.Background(), "ws-ab", GitOverlayRenameAbortRequest{
+			OpID:        "op-aborted",
+			SrcPath:     "dir/clean.txt",
+			DstPath:     "dir/dst.txt",
+			ExpectedSrc: &GitOverlayPrecondition{Exists: false},
+			SrcFenceEntry: &GitOverlayEntryRequest{
+				Path:    "dir/clean.txt",
+				Op:      "upsert",
+				Kind:    "file",
+				Mode:    "100644",
+				Content: []byte("orig"),
+			},
+		})
+		if err != nil {
+			t.Fatalf("AbortGitOverlayRename(aborted): %v", err)
+		}
+		if respAborted.Outcome != "aborted" || respAborted.SrcEntry == nil || !respAborted.SrcEntry.UpdatedAt.Equal(bumped) {
+			t.Fatalf("respAborted = %+v", respAborted)
+		}
+		if len(gotReqs) != 2 || gotReqs[1].SrcFenceEntry == nil || string(gotReqs[1].SrcFenceEntry.Content) != "orig" {
+			t.Fatalf("gotReqs = %+v", gotReqs)
+		}
+
+		// Client-side validation checks.
+		if _, err := c.AbortGitOverlayRename(context.Background(), "", GitOverlayRenameAbortRequest{
+			OpID: "op-1", SrcPath: "a", ExpectedSrc: &GitOverlayPrecondition{Exists: false},
+		}); err == nil {
+			t.Fatal("expected error for empty workspaceID")
+		}
+		if _, err := c.AbortGitOverlayRename(context.Background(), "ws-ab", GitOverlayRenameAbortRequest{
+			OpID: "", SrcPath: "a", ExpectedSrc: &GitOverlayPrecondition{Exists: false},
+		}); err == nil {
+			t.Fatal("expected error for empty opID")
+		}
+		if _, err := c.AbortGitOverlayRename(context.Background(), "ws-ab", GitOverlayRenameAbortRequest{
+			OpID: "op-1", SrcPath: "", ExpectedSrc: &GitOverlayPrecondition{Exists: false},
+		}); err == nil {
+			t.Fatal("expected error for empty srcPath")
+		}
+		if _, err := c.AbortGitOverlayRename(context.Background(), "ws-ab", GitOverlayRenameAbortRequest{
+			OpID: "op-1", SrcPath: "a", ExpectedSrc: nil,
+		}); err == nil {
+			t.Fatal("expected error for nil expectedSrc")
+		}
+	})
 }

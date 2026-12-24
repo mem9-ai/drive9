@@ -1413,6 +1413,34 @@ workspaceAware:
 	whiteoutFallback := overlayEntry{Op: "whiteout", Kind: whiteoutKind}
 
 	expectedSrc := wOld.remotePrecondition(relOld)
+	if expectedSrc == nil || (expectedSrc.Exists && expectedSrc.UpdatedAt == "") {
+		remoteSrc, getErr := g.cl.GetGitOverlayEntry(ctx, wOld.id, relOld)
+		switch {
+		case getErr == nil && remoteSrc != nil:
+			wOld.setRemoteOverlayConfirmed(relOld, overlayEntryFromClient(*remoteSrc))
+			expectedSrc = wOld.remotePrecondition(relOld)
+		case client.IsNotFound(getErr):
+			wOld.deleteRemoteOverlayConfirmed(relOld)
+			expectedSrc = &client.GitOverlayPrecondition{Exists: false}
+		case getErr != nil:
+			wOld.uploadMu.Unlock()
+			return mapClientError(getErr)
+		default:
+			wOld.uploadMu.Unlock()
+			return fmt.Errorf("git overlay entry %s: empty response", relOld)
+		}
+	}
+	var srcFenceReq *client.GitOverlayEntryRequest
+	if !expectedSrc.Exists {
+		srcFenceReq = &client.GitOverlayEntryRequest{
+			Path:    relOld,
+			Op:      entry.Op,
+			Kind:    entry.Kind,
+			Mode:    entry.Mode,
+			Content: append([]byte(nil), entry.Content...),
+		}
+	}
+
 	var expectedDst *client.GitOverlayPrecondition
 	if flags&inofs.RenameNoReplace != 0 {
 		if pre := wNew.remotePrecondition(relNew); pre != nil && (!pre.Exists || pre.Op == "whiteout") {
@@ -1428,6 +1456,7 @@ workspaceAware:
 		committedNew overlayEntry
 		committedOld overlayEntry
 	)
+renameLoop:
 	for attempt := 0; attempt < 2; attempt++ {
 		opID := newRenameOpID()
 		req := client.GitOverlayRenameRequest{
@@ -1458,7 +1487,7 @@ workspaceAware:
 				committedOld = whiteoutFallback
 				committedOld.mtime = time.Now()
 			}
-			break
+			break renameLoop
 		}
 
 		if isDefiniteGitClientRejection(renameErr) {
@@ -1489,42 +1518,65 @@ workspaceAware:
 		}
 
 		// Ambiguous error (transport, EOF/truncated JSON, 5xx, timeout/cancel):
-		// immediately probe read-only status with a short detached timeout.
-		probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		status, probeErr := g.cl.GetGitOverlayRenameStatus(probeCtx, wOld.id, opID, relOld, relNew)
-		probeCancel()
-		if probeErr == nil && status != nil && status.Committed {
-			if status.DstEntry != nil {
-				committedNew = overlayEntryFromClient(*status.DstEntry)
-				if committedNew.mtime.IsZero() {
+		// establish a terminal outcome ("committed" or "aborted") via the
+		// server's abort/fence endpoint with a short detached timeout.
+		abortCtx, abortCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		abortResp, abortErr := g.cl.AbortGitOverlayRename(abortCtx, wOld.id, client.GitOverlayRenameAbortRequest{
+			OpID:          opID,
+			SrcPath:       relOld,
+			DstPath:       relNew,
+			ExpectedSrc:   expectedSrc,
+			SrcFenceEntry: srcFenceReq,
+		})
+		abortCancel()
+		if abortErr == nil && abortResp != nil {
+			switch abortResp.Outcome {
+			case "committed":
+				if abortResp.DstEntry != nil {
+					committedNew = overlayEntryFromClient(*abortResp.DstEntry)
+					if committedNew.mtime.IsZero() {
+						committedNew.mtime = time.Now()
+					}
+					wNew.setRemoteOverlayConfirmed(relNew, committedNew)
+				} else {
+					committedNew = entry
 					committedNew.mtime = time.Now()
+					wNew.markRemoteUncertain(relNew)
 				}
-				wNew.setRemoteOverlayConfirmed(relNew, committedNew)
-			} else {
-				committedNew = entry
-				committedNew.mtime = time.Now()
-				wNew.markRemoteUncertain(relNew)
-			}
-			if status.SrcEntry != nil {
-				committedOld = overlayEntryFromClient(*status.SrcEntry)
-				if committedOld.mtime.IsZero() {
+				if abortResp.SrcEntry != nil {
+					committedOld = overlayEntryFromClient(*abortResp.SrcEntry)
+					if committedOld.mtime.IsZero() {
+						committedOld.mtime = time.Now()
+					}
+					wOld.setRemoteOverlayConfirmed(relOld, committedOld)
+				} else {
+					committedOld = whiteoutFallback
 					committedOld.mtime = time.Now()
+					wOld.markRemoteUncertain(relOld)
 				}
-				wOld.setRemoteOverlayConfirmed(relOld, committedOld)
-			} else {
-				committedOld = whiteoutFallback
-				committedOld.mtime = time.Now()
-				wOld.markRemoteUncertain(relOld)
+				break renameLoop
+			case "aborted":
+				if abortResp.SrcEntry != nil {
+					wOld.setRemoteOverlayConfirmed(relOld, overlayEntryFromClient(*abortResp.SrcEntry))
+				} else {
+					wOld.markRemoteUncertain(relOld)
+				}
+				if abortResp.DstEntry != nil && !g.hasPendingCommit(wNew.id, relNew) {
+					wNew.setRemoteOverlayConfirmed(relNew, overlayEntryFromClient(*abortResp.DstEntry))
+				}
+				// Rename is terminally aborted and fenced at the server: retain
+				// any pre-existing pending writeback on dst so Drain/Stop can
+				// upload it cleanly.
+				wOld.uploadMu.Unlock()
+				return mapClientError(renameErr)
 			}
-			break
 		}
 
-		// Still unresolved (either probe failed or status.Committed == false
-		// while a delayed POST may still land): supersede any pre-existing
-		// pending writeback on dst so stale pre-rename bytes can never clobber
-		// a committed or late-arriving rename, mark both paths uncertain, and
-		// record pendingOverlayRename for Drain/subsequent ops to reconcile.
-		g.cancelPendingCommit(wNew.id, relNew)
+		// Still unresolved (abort failed or returned an unexpected outcome):
+		// retain any pre-existing pending writeback on dst fenced behind
+		// pendingOverlayRename so Drain/subsequent ops reconcile it once the
+		// server is reachable (superseding pc_dst on "committed", releasing
+		// pc_dst on "aborted").
 		wOld.markRemoteUncertain(relOld)
 		wNew.markRemoteUncertain(relNew)
 		g.addPendingRename(&pendingOverlayRename{
@@ -1541,6 +1593,8 @@ workspaceAware:
 			isDir:       srcAttr.Kind == inofs.KindDir,
 			dstFallback: entry,
 			whiteoutOld: whiteoutFallback,
+			expectedSrc: expectedSrc,
+			srcFenceReq: srcFenceReq,
 		})
 		wOld.uploadMu.Unlock()
 		return mapClientError(renameErr)
