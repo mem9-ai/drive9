@@ -417,6 +417,40 @@ All batch endpoints accept `POST` only; any other HTTP method returns `405 Metho
 6. **Runtime Execution (`/v1/runtime/*`)**: `GET /v1/runtime/capabilities`, streaming `POST /v1/runtime/exec` (`application/x-ndjson`), async `POST|GET /v1/runtime/executions*` + `/cancel`.
 7. **Admin Control Plane (`/v1/admin/*`)**: organization tenants, tenant pools, object backends, embedding/extract provider configs, Loki log queries, and cross-region migration orchestration.
 
+### 8.1 Backup and restore prerequisites
+
+The backup and token scenarios target a deployed `drive9-server` with the
+`[prod-ext]` APIs. The legacy Go server in this checkout lacks these extensions.
+
+Run `drive9/api/backup-restore-api` against a paid organization with a backup worker.
+Set `DRIVE9_TIDBCLOUD_PUBLIC_KEY` and `DRIVE9_TIDBCLOUD_PRIVATE_KEY` in the environment.
+The case creates a temporary source and two restore targets. It checks backup names,
+per-backup retention (1–30 days), inheritance of the tenant default, restore metadata,
+events on both file systems, and recovery of inline and object-backed bytes after deletion.
+
+If a create or restore response is lost, cleanup uses the `display_name` substring
+filter on `GET /v1/admin/tenants`. It requires one exact name match and checks the
+tenant ID, display name, `label["smoke-run"]` and project placement (including an
+absent `project_id`) against `GET /v1/admin/tenants/{id}` before deletion.
+
+The separate `backup-policy` tier runs only the scenarios whose prerequisites are set.
+Use a staging deployment and supply a simulator tenant via `DRIVE9_API_KEY` when the
+deployment disables anonymous provisioning. The tests create their own temporary tenants.
+
+| Case | Required environment and access |
+|---|---|
+| `drive9/api/backup-free` | Set `DRIVE9_TEST_FREE_BACKUP=1` and use the key pair of a free organization with a spare tenant slot. Creation must return 402 and `free_backup_forbidden`. |
+| `drive9/api/backup-limit` | Use the paid key pair and set `DRIVE9_TEST_BACKUP_LIMIT` to the configured per-tenant limit (1–10). Creates that many backups and expects 409 and `backup_limit_reached` on the next request. |
+| `drive9/api/backup-project` | Set `DRIVE9_TEST_BACKUP_JWT_TOKEN` (raw JWT), `DRIVE9_TEST_BACKUP_ORG`, `DRIVE9_TEST_SOURCE_PROJECT` and `DRIVE9_TEST_TARGET_PROJECT`. Use two distinct projects with tenant read and modify access in both. Requires inner authentication. |
+
+### 8.2 Token prerequisites
+
+`drive9/api/tokens` requires owner access to `GET /v1/tokens`. Each page returns
+`tokens` and an optional `next_offset` for the next request's `offset`. The case
+checks every page for leaked credentials. Only 404 and 501 on the initial probe
+indicate an unsupported deployment. A 405 fails the case. Set
+`DRIVE9_REQUIRE_TOKENS=1` to make an unsupported endpoint fail the case too.
+
 ---
 
 ## 9. Error Envelopes, Status Codes & Limits
