@@ -455,27 +455,30 @@ def cleanup():
             failures.append(("unverified placement", tid, scope))
             continue
         paths.append((f"{TENANTS}/{tid}", scope))
+    # Once deletion is accepted or ambiguous, retry only the scoped read.
+    confirming = set()
     while paths and time.monotonic() < DEADLINE:
         retry = []
         for path, project in paths:
             try:
-                code, result = call("DELETE", path, project=project, timeout=10)
-                if code in TRANSIENT or code == 409:
+                if path not in confirming:
+                    code, result = call("DELETE", path, project=project, timeout=10)
+                    if code in TRANSIENT or code == 409:
+                        retry.append((path, project))
+                        continue
+                    if code in (200, 204):
+                        continue
+                    if code not in (202, 404) or result.get("code") == "not_enabled":
+                        failures.append((path, project, code, result.get("code")))
+                        continue
+                    confirming.add(path)
+                status, detail = call("GET", path, project=project, timeout=10)
+                if admin_absent(status, detail) or (status == 200 and detail.get("status") == "deleted"):
+                    continue
+                if status in TRANSIENT or (status == 200 and detail.get("status") == "deleting"):
                     retry.append((path, project))
-                elif code == 404:
-                    # The admin API can reject deletion before it even starts.
-                    # Confirm ambiguous responses using the same project scope.
-                    if result.get("code") == "not_enabled":
-                        failures.append((path, project, code, "not_enabled"))
-                        continue
-                    status, detail = call("GET", path, project=project, timeout=10)
-                    if admin_absent(status, detail):
-                        continue
-                    if status == 200 and detail.get("status") == "deleted":
-                        continue
+                else:
                     failures.append((path, project, "deletion unconfirmed", status, detail.get("code")))
-                elif code not in (200, 202, 204):
-                    failures.append((path, project, code))
             except NETWORK_ERRORS:
                 retry.append((path, project))
             except Exception as exc:

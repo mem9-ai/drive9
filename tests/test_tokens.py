@@ -56,7 +56,7 @@ class TokenListTest(unittest.TestCase):
             "-", "https://fixture.invalid"
         ]), patch("urllib.request.urlopen", urlopen), patch("time.sleep"), \
                 patch("sys.stderr", new_callable=io.StringIO) as errors:
-            with self.assertRaisesRegex(AssertionError, expected_error):
+            with self.assertRaisesRegex((AssertionError, TimeoutError), expected_error):
                 exec(compile(SCRIPT, str(CASE), "exec"), {})
         return errors.getvalue()
 
@@ -87,18 +87,38 @@ class TokenListTest(unittest.TestCase):
         self.assertEqual(reads, [""])
         self.assertEqual(deleted, [])
 
+    def test_201_owner_list_timeout_leaves_subject_for_cleanup(self):
+        with patch("time.monotonic", return_value=0) as clock:
+            def unavailable(_):
+                clock.return_value = 16
+                return 503, {}
+
+            reads, deleted, errors = self.run_issue([
+                unavailable, lambda t: (200, {"tokens": [t]}),
+            ], response=(201, dict(token_id="new", token="fixture-scoped", scope_kind="fs_scoped")),
+                expected_error="unresolved token issue")
+        self.assertEqual(reads, ["", ""])
+        self.assertEqual(deleted, ["/v1/tokens/new"])
+        self.assertEqual(errors, "")
+
     def run_lifecycle(self, fault, expected_error):
         issued, deleted, directories = [], [], []
+        activated = False
 
         def respond(req):
+            nonlocal activated
             path = urlsplit(req.full_url).path
             auth = req.get_header("Authorization")
             if path == "/v1/tokens/refresh":
                 if auth == "Bearer secret-second":
                     return 200, {"token": "rotated", "token_id": "second"}
-                if auth == "Bearer rotated" and fault == "revoke":
+                if auth == "Bearer rotated" and fault != "broken-rotation":
+                    return 200, {"token": "latest-second", "token_id": "second"}
+                if auth == "Bearer secret-first" and activated and fault != "broken-activation":
+                    return 200, {"token": "latest-first", "token_id": "first"}
+                if auth == "Bearer latest-second" and fault == "revoke":
                     return 200, {}
-                if auth == "Bearer secret-first" and deleted and fault == "delete":
+                if auth == "Bearer latest-first" and deleted and fault == "delete":
                     return 200, {}
                 return 401, {}
             if auth == "Bearer secret-first":
@@ -121,8 +141,10 @@ class TokenListTest(unittest.TestCase):
             if path.endswith("/deactivate"):
                 return 200, {"status": "disabled"}
             if path.endswith("/activate"):
+                activated = True
                 return 200, {"status": "active"}
             if path.endswith("/revoke"):
+                self.assertEqual(json.loads(req.data)["api_key"], "latest-second")
                 return 200, {"status": "ok"}
             if path.startswith("/v1/fs/"):
                 directories.append(path)
@@ -137,6 +159,12 @@ class TokenListTest(unittest.TestCase):
         self.assertCountEqual(deleted, ["/v1/tokens/first", "/v1/tokens/second"])
         deleted, _ = self.run_lifecycle("delete", "deleted token refreshed")
         self.assertEqual(deleted, ["/v1/tokens/first"] * 2)
+
+    def test_unusable_credentials_cannot_pass_invalidation_checks(self):
+        deleted, _ = self.run_lifecycle("broken-rotation", "refresh.*401")
+        self.assertCountEqual(deleted, ["/v1/tokens/first", "/v1/tokens/second"])
+        deleted, _ = self.run_lifecycle("broken-activation", "refresh.*401")
+        self.assertEqual(deleted, ["/v1/tokens/first"])
 
     def test_mkdir_conflict_preserves_existing_path(self):
         deleted, directories = self.run_lifecycle("mkdir", "mkdir.*409")

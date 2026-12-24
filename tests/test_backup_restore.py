@@ -30,6 +30,7 @@ class RestoreCleanupTest(unittest.TestCase):
         key_pair = lost_source or archive_failure or scenario == "wrong-marker"
         clock = [0]
         list_reads = []
+        confirmations = []
 
         def advance(seconds):
             clock[0] += seconds
@@ -49,6 +50,8 @@ class RestoreCleanupTest(unittest.TestCase):
             if req.method == "DELETE":
                 deleted.append((path, project))
                 if path == ROOT + "/dst" and scenario.startswith("delete-"):
+                    if scenario in ("delete-accepted", "delete-stuck"):
+                        return 202, {"status": "deleting"}
                     return 404, {"code": "not_enabled"} if scenario == "delete-disabled" else {}
                 if path == ARCHIVE and deleted.count((path, project)) == 1:
                     return 409, {}
@@ -97,6 +100,13 @@ class RestoreCleanupTest(unittest.TestCase):
                 return 200, {"tenants": [rows["dst"]]}
             if path == ROOT + "/dst" and (path, 200) in deleted:
                 self.assertEqual(project, 200)
+                confirmations.append(path)
+                if scenario == "delete-stuck" or (scenario == "delete-accepted" and len(confirmations) == 1):
+                    return 200, {"status": "deleting"}
+                if scenario == "delete-transient" and len(confirmations) == 1:
+                    return 503, {}
+                if scenario in ("delete-accepted", "delete-transient"):
+                    return 404, {"code": "not_found"}
                 if scenario == "delete-gone":
                     return 404, {"code": "not_found"}
                 if scenario == "delete-missing-tenant":
@@ -149,6 +159,8 @@ class RestoreCleanupTest(unittest.TestCase):
             self.assertIn((ROOT + "/src", scope), deleted)
         if scenario == "transient":
             self.assertEqual(len(source_reads), 3)
+        if scenario in ("delete-accepted", "delete-transient"):
+            self.assertEqual(len(confirmations), 2)
         return deleted, errors.getvalue()
 
     def test_accepted_source_with_foreign_marker_is_never_deleted(self):
@@ -174,6 +186,16 @@ class RestoreCleanupTest(unittest.TestCase):
         deleted, errors = self.run_case("list-timeout")
         self.assertIn((ROOT + "/dst", 200), deleted)
         self.assertEqual(errors, "")
+
+    def test_cleanup_retries_confirmation_without_repeating_delete(self):
+        for scenario in ("delete-accepted", "delete-transient", "delete-stuck"):
+            with self.subTest(scenario=scenario):
+                deleted, errors = self.run_case(scenario)
+                self.assertEqual(deleted.count((ROOT + "/dst", 200)), 1)
+                if scenario == "delete-stuck":
+                    self.assertIn(ROOT + "/dst", errors)
+                else:
+                    self.assertEqual(errors, "")
 
     def test_recovers_target_in_destination_project(self):
         deleted, errors = self.run_case()

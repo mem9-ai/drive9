@@ -65,11 +65,14 @@ def issue(body):
         ), "invalid token issue response"
         # Only the unique scoped ID from the owner list is safe to clean up.
         # Never mutate the response ID before the two sources agree.
+        # Only a transient timeout warrants a fresh scan during cleanup.
+        # An ambiguous or malformed listing remains a hard stop.
+        pending.remove(subject)
         try:
             tid = track_token(subject, item["token"])
-        finally:
-            # A failed verification is final. Do not retry an ambiguous list.
-            pending.remove(subject)
+        except TimeoutError:
+            pending.add(subject)
+            raise
         assert tid == item["token_id"], "issued token ID disagrees with owner list"
     elif 400 <= code < 500:
         pending.remove(subject)
@@ -126,6 +129,14 @@ def track_token(subject, secret=None):
     raise TimeoutError("unresolved token issue")
 
 
+def rotate(token, tid):
+    st, item = req("POST", "/v1/tokens/refresh", {}, auth=token)
+    assert st == 200 and item["token_id"] == tid, ("refresh", st)
+    rotated = item["token"]
+    assert isinstance(rotated, str) and rotated and rotated != token
+    return rotated
+
+
 try:
     # 2) Issue scoped token + gate checks
     st, issued = issue({"subject": "sim-scoped", "ttl_seconds": 3600, "scopes": [{"prefix": "/e2e-tokens", "ops": ["read", "list"]}]})
@@ -148,13 +159,14 @@ try:
 
     st, r_iss = issue({"subject": "sim-refresh", "ttl_seconds": 3600, "scopes": [{"prefix": "/e2e-tokens", "ops": ["read"]}]})
     assert st == 201
-    st, r_rot = req("POST", "/v1/tokens/refresh", {}, auth=r_iss["token"])
-    assert st == 200 and r_rot["token"] != r_iss["token"] and r_rot["token_id"] == r_iss["token_id"]
-
-    st, rev = req("POST", "/v1/tokens/revoke", {"api_key": r_rot["token"]})
+    r_tok = rotate(r_iss["token"], r_iss["token_id"])
+    # Prove the rotated and reactivated credentials work before invalidation.
+    r_tok = rotate(r_tok, r_iss["token_id"])
+    st, rev = req("POST", "/v1/tokens/revoke", {"api_key": r_tok})
     assert st == 200 and rev == {"status": "ok"}, (st, rev)
-    assert req("POST", "/v1/tokens/refresh", {}, auth=r_rot["token"])[0] == 401, "revoked token refreshed"
+    assert req("POST", "/v1/tokens/refresh", {}, auth=r_tok)[0] == 401, "revoked token refreshed"
     tokens.remove(r_iss["token_id"])
+    s_tok = rotate(s_tok, s_id)
     st, dl = req("DELETE", f"/v1/tokens/{s_id}")
     assert st == 200 and dl == {"status": "ok"}, (st, dl)
     assert req("POST", "/v1/tokens/refresh", {}, auth=s_tok)[0] == 401, "deleted token refreshed"
