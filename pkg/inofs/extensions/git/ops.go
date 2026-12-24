@@ -2,6 +2,8 @@ package git
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -307,6 +309,11 @@ func (g *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	)
 	for {
 		if sb := g.sharedBufOrUnlinkedForIno(ino); sb != nil {
+			if !sb.isUnlinked() {
+				if err := g.reconcilePendingRenamesFor(ctx, sb.w.id, sb.currentRel()); err != nil {
+					return inofs.Attr{}, err
+				}
+			}
 			return sb.applySetAttr(ctx, req)
 		}
 
@@ -343,6 +350,10 @@ func (g *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		var err error
 		releaseGate, err = g.acquireMutationGates(ctx, pendingKey(w.id, rel))
 		if err != nil {
+			return inofs.Attr{}, err
+		}
+		if err := g.reconcilePendingRenamesFor(ctx, w.id, rel); err != nil {
+			releaseGate()
 			return inofs.Attr{}, err
 		}
 		if sb := g.sharedBufOrUnlinkedForIno(ino); sb != nil {
@@ -750,6 +761,9 @@ workspaceAware:
 	if rel == "" {
 		return inofs.Attr{}, nil, inofs.ErrIsDir
 	}
+	if err := g.reconcilePendingRenamesFor(ctx, w.id, rel); err != nil {
+		return inofs.Attr{}, nil, err
+	}
 
 	for {
 		existingAttr, existsErr := g.Lookup(ctx, parent, name)
@@ -813,6 +827,14 @@ func (g *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 		if waited, err := g.waitMutationGate(ctx, w.id, node.rel); err != nil {
 			return nil, err
 		} else if waited {
+			continue
+		}
+		if err := g.reconcilePendingRenamesFor(ctx, w.id, node.rel); err != nil {
+			return nil, err
+		}
+		if cur, curOK := g.nodeForIno(ino); !curOK || cur.unlinked {
+			return nil, inofs.ErrNotFound
+		} else if cur.rel != node.rel {
 			continue
 		}
 
@@ -887,6 +909,9 @@ workspaceAware:
 	if rel == "" {
 		return inofs.Attr{}, inofs.ErrExist
 	}
+	if err := g.reconcilePendingRenamesFor(ctx, w.id, rel); err != nil {
+		return inofs.Attr{}, err
+	}
 	if _, err := g.Lookup(ctx, parent, name); err == nil {
 		return inofs.Attr{}, inofs.ErrExist
 	}
@@ -955,6 +980,9 @@ workspaceAware:
 	}
 	if rel == "" {
 		return inofs.Attr{}, inofs.ErrExist
+	}
+	if err := g.reconcilePendingRenamesFor(ctx, w.id, rel); err != nil {
+		return inofs.Attr{}, err
 	}
 	if _, err := g.Lookup(ctx, parent, name); err == nil {
 		return inofs.Attr{}, inofs.ErrExist
@@ -1040,26 +1068,23 @@ workspaceAware:
 		return inofs.ErrIsDir
 	}
 
-	attr, err := g.Lookup(ctx, parent, name)
-	if err != nil {
-		return err
-	}
-	if attr.Kind == inofs.KindDir {
-		return inofs.ErrIsDir
-	}
-
 	// Gate concurrent opens/renames/unlinks on (w.id, rel) BEFORE acquiring
 	// w.uploadMu (strict lock order: mutatingPaths -> sb.commitMu -> w.uploadMu),
-	// re-verify the target exists, snapshot any live open buffers so cold
-	// descriptors keep the original content and metadata, then commit local
-	// unlink state atomically after the remote whiteout PUT succeeds.
+	// reconcile any prior unresolved rename on rel, verify the target exists,
+	// snapshot any live open buffers so cold descriptors keep the original
+	// content and metadata, then commit local unlink state atomically after the
+	// remote whiteout PUT succeeds.
 	releaseGate, err := g.acquireMutationGates(ctx, pendingKey(w.id, rel))
 	if err != nil {
 		return err
 	}
 	defer releaseGate()
 
-	attr, err = g.Lookup(ctx, parent, name)
+	if err := g.reconcilePendingRenamesFor(ctx, w.id, rel); err != nil {
+		return err
+	}
+
+	attr, err := g.Lookup(ctx, parent, name)
 	if err != nil {
 		return err
 	}
@@ -1139,6 +1164,16 @@ workspaceAware:
 		return inofs.ErrBusy
 	}
 
+	releaseGate, err := g.acquireMutationGates(ctx, pendingKey(w.id, rel))
+	if err != nil {
+		return err
+	}
+	defer releaseGate()
+
+	if err := g.reconcilePendingRenamesFor(ctx, w.id, rel); err != nil {
+		return err
+	}
+
 	attr, err := g.Lookup(ctx, parent, name)
 	if err != nil {
 		return err
@@ -1161,6 +1196,7 @@ workspaceAware:
 		return putErr
 	}
 	oldIno := g.unlinkPathMapping(childPath)
+	releaseGate()
 	if IsGitIno(oldIno) {
 		g.releaseGitLocksIfDead(oldIno)
 	}
@@ -1244,49 +1280,74 @@ workspaceAware:
 		return inofs.ErrInvalid
 	}
 	if relOld == relNew {
+		if err := g.reconcilePendingRenamesFor(ctx, wOld.id, relOld); err != nil {
+			return err
+		}
 		_, err := g.Lookup(ctx, oldParent, oldName)
 		return err
 	}
 
-	srcAttr, err := g.Lookup(ctx, oldParent, oldName)
-	if err != nil {
-		return err
-	}
-	dstAttr, dstErr := g.Lookup(ctx, newParent, newName)
-	if dstErr == nil {
-		if flags&inofs.RenameNoReplace != 0 {
-			return inofs.ErrExist
-		}
-		if srcAttr.Kind == inofs.KindDir && dstAttr.Kind != inofs.KindDir {
-			return inofs.ErrNotDir
-		}
-		if srcAttr.Kind != inofs.KindDir && dstAttr.Kind == inofs.KindDir {
-			return inofs.ErrIsDir
-		}
-		if dstAttr.Kind == inofs.KindDir {
-			dstChildren, lerr := g.ReadDir(ctx, dstAttr.Ino)
-			if lerr == nil && len(dstChildren) > 0 {
-				return inofs.ErrNotEmpty
-			}
-		}
-	} else if !errors.Is(dstErr, inofs.ErrNotFound) {
-		return dstErr
-	}
-
 	// Gate BOTH source and destination paths in sorted key order before
-	// collecting srcBufs so concurrent Open/WriteAt/SetAttr on src cannot race
-	// into relOld while Rename is in flight, and concurrent Rename(a,b)/Rename(b,a)
-	// or Rename/Unlink can never deadlock.
+	// reconciling prior pending renames or collecting srcBufs so concurrent
+	// Open/WriteAt/SetAttr on src cannot race into relOld while Rename is in
+	// flight, and concurrent Rename(a,b)/Rename(b,a) or Rename/Unlink can
+	// never deadlock.
 	releaseGates, err := g.acquireMutationGates(ctx, pendingKey(wOld.id, relOld), pendingKey(wNew.id, relNew))
 	if err != nil {
 		return err
 	}
 	defer releaseGates()
 
+	// Reconcile any prior unresolved renames touching either path before
+	// inspecting local state or preconditions.
+	if err := g.reconcilePendingRenamesFor(ctx, wOld.id, relOld, relNew); err != nil {
+		return err
+	}
+	// Wait for any currently running async writeback goroutine on dst WITHOUT
+	// retrying if it failed, so no background PUT to dst can race with our
+	// rename or precondition read.
+	if err := g.waitPendingCommitDone(ctx, wNew.id, relNew); err != nil {
+		return err
+	}
+
+	// Validate source/destination existence and flags before flushing srcBufs
+	// so invalid renames (ENOENT, EEXIST with RenameNoReplace, ENOTEMPTY, etc.)
+	// fail fast without extra network writes.
+	validateRenameTargets := func() (inofs.Attr, inofs.Attr, error, error) {
+		sAttr, sErr := g.Lookup(ctx, oldParent, oldName)
+		if sErr != nil {
+			return inofs.Attr{}, inofs.Attr{}, nil, sErr
+		}
+		dAttr, dErr := g.Lookup(ctx, newParent, newName)
+		if dErr == nil {
+			if flags&inofs.RenameNoReplace != 0 {
+				return inofs.Attr{}, inofs.Attr{}, nil, inofs.ErrExist
+			}
+			if sAttr.Kind == inofs.KindDir && dAttr.Kind != inofs.KindDir {
+				return inofs.Attr{}, inofs.Attr{}, nil, inofs.ErrNotDir
+			}
+			if sAttr.Kind != inofs.KindDir && dAttr.Kind == inofs.KindDir {
+				return inofs.Attr{}, inofs.Attr{}, nil, inofs.ErrIsDir
+			}
+			if dAttr.Kind == inofs.KindDir {
+				dstChildren, lerr := g.ReadDir(ctx, dAttr.Ino)
+				if lerr == nil && len(dstChildren) > 0 {
+					return inofs.Attr{}, inofs.Attr{}, nil, inofs.ErrNotEmpty
+				}
+			}
+		} else if !errors.Is(dErr, inofs.ErrNotFound) {
+			return inofs.Attr{}, inofs.Attr{}, nil, dErr
+		}
+		return sAttr, dAttr, dErr, nil
+	}
+	if _, _, _, verr := validateRenameTargets(); verr != nil {
+		return verr
+	}
+
 	// Flush any live uncommitted buffers for oldPath before moving the overlay
-	// entry. Hold commitMu across commit -> remote PUTs -> retarget so no
-	// concurrent Flush/Release on an already-open handle can upload back to
-	// relOld after Rename whiteouts it.
+	// entry. Hold commitMu across commit -> atomic remote rename -> retarget
+	// so no concurrent Flush/Release on an already-open handle can upload back
+	// to relOld after Rename whiteouts it.
 	srcBufs := g.sharedBufsForPath(wOld.id, relOld)
 	sort.Slice(srcBufs, func(i, j int) bool { return srcBufs[i].ino < srcBufs[j].ino })
 	for _, sb := range srcBufs {
@@ -1312,36 +1373,20 @@ workspaceAware:
 		return err
 	}
 
-	// Re-lookup source and destination under both gates in case an earlier
-	// mutation changed either path while we waited.
-	srcAttr, err = g.Lookup(ctx, oldParent, oldName)
-	if err != nil {
-		return err
-	}
-	dstAttr, dstErr = g.Lookup(ctx, newParent, newName)
-	if dstErr == nil {
-		if flags&inofs.RenameNoReplace != 0 {
-			return inofs.ErrExist
-		}
-		if srcAttr.Kind == inofs.KindDir && dstAttr.Kind != inofs.KindDir {
-			return inofs.ErrNotDir
-		}
-		if srcAttr.Kind != inofs.KindDir && dstAttr.Kind == inofs.KindDir {
-			return inofs.ErrIsDir
-		}
-		if dstAttr.Kind == inofs.KindDir {
-			dstChildren, lerr := g.ReadDir(ctx, dstAttr.Ino)
-			if lerr == nil && len(dstChildren) > 0 {
-				return inofs.ErrNotEmpty
-			}
-		}
-	} else if !errors.Is(dstErr, inofs.ErrNotFound) {
-		return dstErr
+	srcAttr, _, _, verr := validateRenameTargets()
+	if verr != nil {
+		return verr
 	}
 
 	entry, whiteoutKind, err := g.prepareRenameOverlayEntry(ctx, wOld, relOld, oldPath, srcAttr)
 	if err != nil {
 		return err
+	}
+	if entry.Op == "" {
+		entry.Op = "upsert"
+	}
+	if whiteoutKind == "" {
+		whiteoutKind = "file"
 	}
 
 	wOld.uploadMu.Lock()
@@ -1352,83 +1397,166 @@ workspaceAware:
 		wOld.uploadMu.Unlock()
 		return err
 	}
-	rollbackDst, hasRollbackDst, err := g.captureRollbackOverlayEntry(
-		ctx, wNew, relNew, newPath, dstAttr, dstErr, whiteoutKind,
+
+	dstEntryReq := client.GitOverlayEntryRequest{
+		Path:    relNew,
+		Op:      entry.Op,
+		Kind:    entry.Kind,
+		Mode:    entry.Mode,
+		Content: append([]byte(nil), entry.Content...),
+	}
+	srcWhiteoutReq := &client.GitOverlayEntryRequest{
+		Path: relOld,
+		Op:   "whiteout",
+		Kind: whiteoutKind,
+	}
+	whiteoutFallback := overlayEntry{Op: "whiteout", Kind: whiteoutKind}
+
+	expectedSrc := wOld.remotePrecondition(relOld)
+	var expectedDst *client.GitOverlayPrecondition
+	if flags&inofs.RenameNoReplace != 0 {
+		if pre := wNew.remotePrecondition(relNew); pre != nil && (!pre.Exists || pre.Op == "whiteout") {
+			expectedDst = pre
+		} else {
+			expectedDst = &client.GitOverlayPrecondition{Exists: false}
+		}
+	} else {
+		expectedDst = wNew.remotePrecondition(relNew)
+	}
+
+	var (
+		committedNew overlayEntry
+		committedOld overlayEntry
 	)
-	if err != nil {
-		wOld.uploadMu.Unlock()
-		return err
-	}
-
-	// Step 1: persist destination entry remotely without mutating local state
-	// or bumping latestPendingGen yet.
-	committedNew, err := g.putOverlayRemoteOnly(ctx, wNew, relNew, entry)
-	if err != nil {
-		wOld.uploadMu.Unlock()
-		return err
-	}
-
-	// Step 2: persist source whiteout remotely BEFORE mutating any local state.
-	// An error from PutGitOverlayEntry does not prove the whiteout was rejected
-	// (e.g. a lost/truncated response or JSON decode failure after commit).
-	// Probe remote relOld before deciding whether to finish the rename or roll
-	// back relNew so we never destroy the only remaining remote copy of src.
-	whiteoutEntry := overlayEntry{Op: "whiteout", Kind: whiteoutKind}
-	committedOld, err := g.putOverlayRemoteOnly(ctx, wOld, relOld, whiteoutEntry)
-	if err != nil {
-		probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		remoteSrc, probeErr := g.cl.GetGitOverlayEntry(probeCtx, wOld.id, relOld)
-		probeCancel()
-		if probeErr == nil && remoteSrc != nil && remoteSrc.Op == "whiteout" {
-			// Step 2 actually committed on the server before the response
-			// failed. Finalize local rename state instead of rolling back dst.
-			committedOld = whiteoutEntry
-			if !remoteSrc.UpdatedAt.IsZero() {
-				committedOld.mtime = remoteSrc.UpdatedAt
+	for attempt := 0; attempt < 2; attempt++ {
+		opID := newRenameOpID()
+		req := client.GitOverlayRenameRequest{
+			OpID:        opID,
+			SrcPath:     relOld,
+			DstPath:     relNew,
+			DstEntry:    dstEntryReq,
+			SrcWhiteout: srcWhiteoutReq,
+			ExpectedSrc: expectedSrc,
+			ExpectedDst: expectedDst,
+		}
+		resp, renameErr := g.cl.RenameGitOverlayEntry(ctx, wOld.id, req)
+		if renameErr == nil {
+			if resp != nil {
+				committedNew = overlayEntryFromClient(resp.DstEntry)
+				if committedNew.mtime.IsZero() {
+					committedNew.mtime = time.Now()
+				}
+				committedOld = overlayEntryFromClient(resp.SrcEntry)
+				if committedOld.mtime.IsZero() {
+					committedOld.mtime = time.Now()
+				}
+				wNew.setRemoteOverlayConfirmed(relNew, committedNew)
+				wOld.setRemoteOverlayConfirmed(relOld, committedOld)
 			} else {
+				committedNew = entry
+				committedNew.mtime = time.Now()
+				committedOld = whiteoutFallback
 				committedOld.mtime = time.Now()
 			}
-		} else {
-			sourceConfirmedIntact := (probeErr == nil && remoteSrc != nil && remoteSrc.Op != "whiteout") ||
-				(probeErr != nil && client.IsNotFound(probeErr))
-			if sourceConfirmedIntact && hasRollbackDst {
-				rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-				_, rbErr := g.putOverlayRemoteOnly(rollbackCtx, wNew, relNew, rollbackDst)
-				cancel()
-				if rbErr != nil && !g.hasPendingCommit(wNew.id, relNew) {
-					g.enqueueWritebackCommit(wNew, relNew, newPath, dstAttr.Ino, rollbackDst)
+			break
+		}
+
+		if isDefiniteGitClientRejection(renameErr) {
+			if isGitOverlayDstConflict(renameErr) {
+				if flags&inofs.RenameNoReplace != 0 {
+					wNew.markRemoteUncertain(relNew)
+					wOld.uploadMu.Unlock()
+					return inofs.ErrExist
+				}
+				if attempt == 0 {
+					remoteDst, getErr := g.cl.GetGitOverlayEntry(ctx, wNew.id, relNew)
+					if getErr == nil && remoteDst != nil {
+						wNew.setRemoteOverlayConfirmed(relNew, overlayEntryFromClient(*remoteDst))
+						expectedDst = wNew.remotePrecondition(relNew)
+						continue
+					}
+					if client.IsNotFound(getErr) {
+						wNew.deleteRemoteOverlayConfirmed(relNew)
+						expectedDst = &client.GitOverlayPrecondition{Exists: false}
+						continue
+					}
+					wOld.uploadMu.Unlock()
+					return mapClientError(getErr)
 				}
 			}
 			wOld.uploadMu.Unlock()
-			return err
+			return mapClientError(renameErr)
 		}
+
+		// Ambiguous error (transport, EOF/truncated JSON, 5xx, timeout/cancel):
+		// immediately probe read-only status with a short detached timeout.
+		probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		status, probeErr := g.cl.GetGitOverlayRenameStatus(probeCtx, wOld.id, opID, relOld, relNew)
+		probeCancel()
+		if probeErr == nil && status != nil && status.Committed {
+			if status.DstEntry != nil {
+				committedNew = overlayEntryFromClient(*status.DstEntry)
+				if committedNew.mtime.IsZero() {
+					committedNew.mtime = time.Now()
+				}
+				wNew.setRemoteOverlayConfirmed(relNew, committedNew)
+			} else {
+				committedNew = entry
+				committedNew.mtime = time.Now()
+				wNew.markRemoteUncertain(relNew)
+			}
+			if status.SrcEntry != nil {
+				committedOld = overlayEntryFromClient(*status.SrcEntry)
+				if committedOld.mtime.IsZero() {
+					committedOld.mtime = time.Now()
+				}
+				wOld.setRemoteOverlayConfirmed(relOld, committedOld)
+			} else {
+				committedOld = whiteoutFallback
+				committedOld.mtime = time.Now()
+				wOld.markRemoteUncertain(relOld)
+			}
+			break
+		}
+
+		// Still unresolved (either probe failed or status.Committed == false
+		// while a delayed POST may still land): supersede any pre-existing
+		// pending writeback on dst so stale pre-rename bytes can never clobber
+		// a committed or late-arriving rename, mark both paths uncertain, and
+		// record pendingOverlayRename for Drain/subsequent ops to reconcile.
+		g.cancelPendingCommit(wNew.id, relNew)
+		wOld.markRemoteUncertain(relOld)
+		wNew.markRemoteUncertain(relNew)
+		g.addPendingRename(&pendingOverlayRename{
+			ws:          wOld,
+			opID:        opID,
+			relOld:      relOld,
+			relNew:      relNew,
+			oldPath:     oldPath,
+			newPath:     newPath,
+			oldParent:   oldParent,
+			oldName:     oldName,
+			newParent:   newParent,
+			newName:     newName,
+			isDir:       srcAttr.Kind == inofs.KindDir,
+			dstFallback: entry,
+			whiteoutOld: whiteoutFallback,
+		})
+		wOld.uploadMu.Unlock()
+		return mapClientError(renameErr)
 	}
 
-	// Both remote PUTs succeeded; finalize local destination replacement and
-	// source retargeting/whiteout atomically.
-	replacedIno := g.commitUnlinkOrReplaceLocalState(ctx, wNew, relNew, newPath, committedNew)
-	movedIno, r2 := g.commitRenameFinishLocalState(
-		wOld, relOld, relNew, oldPath, newPath, srcAttr.Kind == inofs.KindDir, committedOld,
+	movedIno, replacedIno := g.finalizeLocalRenameLocked(
+		ctx, wOld, relOld, relNew, oldPath, newPath,
+		srcAttr.Kind == inofs.KindDir, committedNew, committedOld,
 	)
-	if replacedIno == 0 {
-		replacedIno = r2
-	}
 	wOld.uploadMu.Unlock()
 	unlockSrc()
 	releaseGates()
 	for _, sb := range srcBufs {
 		g.maybeEvictSharedBuf(sb)
 	}
-	if IsGitIno(replacedIno) {
-		g.releaseGitLocksIfDead(replacedIno)
-	}
-	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: oldParent, Name: oldName, Ino: movedIno})
-	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: newParent, Name: newName, Ino: movedIno})
-	if replacedIno != 0 {
-		g.emitEvent(inofs.CacheEvent{Kind: inofs.EventInodeRemoved, ParentIno: newParent, Name: newName, Ino: replacedIno})
-	}
-	g.scheduleGitStateCheckpoint(oldPath)
-	g.scheduleGitStateCheckpoint(newPath)
+	g.emitRenameEvents(oldParent, oldName, newParent, newName, oldPath, newPath, movedIno, replacedIno)
 	return nil
 }
 
@@ -1530,6 +1658,11 @@ func (g *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 	)
 	for {
 		if sb := g.sharedBufOrUnlinkedForIno(ino); sb != nil {
+			if !sb.isUnlinked() {
+				if err := g.reconcilePendingRenamesFor(ctx, sb.w.id, sb.currentRel()); err != nil {
+					return 0, err
+				}
+			}
 			return sb.inodeWriteAt(ctx, off, data)
 		}
 		var ok bool
@@ -1558,6 +1691,10 @@ func (g *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 		var err error
 		releaseGate, err = g.acquireMutationGates(ctx, pendingKey(w.id, rel))
 		if err != nil {
+			return 0, err
+		}
+		if err := g.reconcilePendingRenamesFor(ctx, w.id, rel); err != nil {
+			releaseGate()
 			return 0, err
 		}
 		if sb := g.sharedBufOrUnlinkedForIno(ino); sb != nil {
@@ -1693,11 +1830,46 @@ func (g *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 
 /* Overlay Persistence and Helpers */
 
+func newRenameOpID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "rn-" + hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("rn-%x", time.Now().UnixNano())
+}
+
+func isDefiniteGitClientRejection(err error) bool {
+	var se *client.StatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.StatusCode {
+	case http.StatusBadRequest,
+		http.StatusUnauthorized,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusMethodNotAllowed,
+		http.StatusConflict,
+		http.StatusRequestEntityTooLarge,
+		http.StatusUnprocessableEntity:
+		return true
+	default:
+		return false
+	}
+}
+
+func isGitOverlayDstConflict(err error) bool {
+	var se *client.StatusError
+	return errors.As(err, &se) &&
+		se.StatusCode == http.StatusConflict &&
+		strings.Contains(strings.ToLower(se.Message), "destination precondition failed")
+}
+
 func (g *FS) putOverlayRemoteOnly(ctx context.Context, w *workspace, rel string, e overlayEntry) (overlayEntry, error) {
 	if len(e.Content) > 0 {
 		e.Content = append([]byte(nil), e.Content...)
 	}
-	_, err := g.cl.PutGitOverlayEntry(ctx, w.id, client.GitOverlayEntryRequest{
+	resp, err := g.cl.PutGitOverlayEntry(ctx, w.id, client.GitOverlayEntryRequest{
 		Path:    rel,
 		Op:      e.Op,
 		Kind:    e.Kind,
@@ -1705,10 +1877,31 @@ func (g *FS) putOverlayRemoteOnly(ctx context.Context, w *workspace, rel string,
 		Content: e.Content,
 	})
 	if err != nil {
+		if !isDefiniteGitClientRejection(err) {
+			w.markRemoteUncertain(rel)
+		}
 		return overlayEntry{}, mapClientError(err)
 	}
-	e.mtime = time.Now()
-	return e, nil
+	committed := e
+	committed.mtime = time.Now()
+	if resp != nil {
+		committed.serverUpdatedAt = resp.UpdatedAt
+		committed.serverChecksum = resp.ChecksumSHA256
+		committed.serverStorageType = resp.StorageType
+		committed.serverStorageRef = resp.StorageRef
+		if !resp.UpdatedAt.IsZero() {
+			committed.mtime = resp.UpdatedAt
+		}
+		if e.Op == "whiteout" {
+			committed.size = 0
+		} else if resp.SizeBytes > 0 {
+			committed.size = resp.SizeBytes
+		} else {
+			committed.size = int64(len(committed.Content))
+		}
+	}
+	w.setRemoteOverlayConfirmed(rel, committed)
+	return committed, nil
 }
 
 func (g *FS) putOverlay(ctx context.Context, w *workspace, rel string, e overlayEntry) error {
@@ -1759,41 +1952,6 @@ func (g *FS) materializeRemoteOverlayEntry(
 	e.Materialized = true
 	e.size = int64(total)
 	return e, nil
-}
-
-func (g *FS) captureRollbackOverlayEntry(
-	ctx context.Context,
-	wNew *workspace,
-	relNew, newPath string,
-	dstAttr inofs.Attr,
-	dstErr error,
-	fallbackWhiteoutKind string,
-) (overlayEntry, bool, error) {
-	if prev, hit := wNew.lookup(relNew); hit {
-		if prev.Op == "upsert" && prev.remote {
-			mat, err := g.materializeRemoteOverlayEntry(ctx, newPath, dstAttr.Ino, prev)
-			if err != nil {
-				return overlayEntry{}, false, err
-			}
-			return mat, true, nil
-		}
-		return prev, true, nil
-	}
-	if dstErr == nil {
-		if dstAttr.Kind == inofs.KindDir {
-			return overlayEntry{
-				Op:   "upsert",
-				Kind: "dir",
-				Mode: formatDirMode(dstAttr.Mode),
-			}, true, nil
-		}
-		prev, _, err := g.prepareRenameOverlayEntry(ctx, wNew, relNew, newPath, dstAttr)
-		if err != nil {
-			return overlayEntry{}, false, err
-		}
-		return prev, true, nil
-	}
-	return overlayEntry{Op: "whiteout", Kind: fallbackWhiteoutKind}, true, nil
 }
 
 func (g *FS) prepareRenameOverlayEntry(ctx context.Context, w *workspace, relOld, viewPath string, srcAttr inofs.Attr) (overlayEntry, string, error) {

@@ -1183,6 +1183,11 @@ func (sb *sharedGitBuf) commit(ctx context.Context) error {
 }
 
 func (sb *sharedGitBuf) commitUpTo(ctx context.Context, targetGen uint64) error {
+	if !sb.isUnlinked() {
+		if err := sb.g.reconcilePendingRenamesFor(ctx, sb.w.id, sb.currentRel()); err != nil {
+			return err
+		}
+	}
 	sb.commitMu.Lock()
 	err := sb.commitLocked(ctx, targetGen)
 	sb.commitMu.Unlock()
@@ -1269,6 +1274,11 @@ func (sb *sharedGitBuf) commitLocked(ctx context.Context, targetGen uint64) erro
 }
 
 func (sb *sharedGitBuf) enqueueWriteback(ctx context.Context) error {
+	if !sb.isUnlinked() {
+		if err := sb.g.reconcilePendingRenamesFor(ctx, sb.w.id, sb.currentRel()); err != nil {
+			return err
+		}
+	}
 	sb.commitMu.Lock()
 	err := sb.enqueueWritebackLocked(ctx)
 	sb.commitMu.Unlock()
@@ -1575,6 +1585,238 @@ type pendingOverlayCommit struct {
 	err      error
 }
 
+type pendingOverlayRename struct {
+	ws          *workspace
+	opID        string
+	relOld      string
+	relNew      string
+	oldPath     string
+	newPath     string
+	oldParent   uint64
+	oldName     string
+	newParent   uint64
+	newName     string
+	isDir       bool
+	dstFallback overlayEntry
+	whiteoutOld overlayEntry
+}
+
+func (g *FS) addPendingRename(pr *pendingOverlayRename) {
+	g.pendingMu.Lock()
+	g.pendingRenames = append(g.pendingRenames, pr)
+	g.pendingMu.Unlock()
+}
+
+func (g *FS) removePendingRename(pr *pendingOverlayRename) {
+	g.pendingMu.Lock()
+	for i, cur := range g.pendingRenames {
+		if cur == pr {
+			copy(g.pendingRenames[i:], g.pendingRenames[i+1:])
+			g.pendingRenames[len(g.pendingRenames)-1] = nil
+			g.pendingRenames = g.pendingRenames[:len(g.pendingRenames)-1]
+			break
+		}
+	}
+	g.pendingMu.Unlock()
+}
+
+func (g *FS) isPendingRenamePresent(pr *pendingOverlayRename) bool {
+	g.pendingMu.Lock()
+	defer g.pendingMu.Unlock()
+	for _, cur := range g.pendingRenames {
+		if cur == pr {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *FS) hasPendingRenameFor(wsID, rel string) bool {
+	g.pendingMu.Lock()
+	defer g.pendingMu.Unlock()
+	for _, pr := range g.pendingRenames {
+		if pr.ws.id == wsID && (pr.relOld == rel || pr.relNew == rel) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *FS) cancelPendingCommit(wsID, rel string) {
+	key := pendingKey(wsID, rel)
+	g.pendingMu.Lock()
+	if g.latestPendingGen == nil {
+		g.latestPendingGen = make(map[string]uint64)
+	}
+	g.latestPendingGen[key]++
+	delete(g.pendingCommits, key)
+	g.pendingMu.Unlock()
+}
+
+func (g *FS) waitPendingCommitDone(ctx context.Context, wsID, rel string) error {
+	key := pendingKey(wsID, rel)
+	g.pendingMu.Lock()
+	pc := g.pendingCommits[key]
+	g.pendingMu.Unlock()
+	if pc == nil {
+		return nil
+	}
+	select {
+	case <-pc.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// finalizeLocalRenameLocked applies a confirmed atomic rename to local inode,
+// buffer, and overlay tables. Caller MUST hold w.uploadMu and MUST NOT hold
+// g.bufMu or sb.mu.
+func (g *FS) finalizeLocalRenameLocked(
+	ctx context.Context,
+	w *workspace,
+	relOld, relNew, oldPath, newPath string,
+	isDir bool,
+	committedNew, committedOld overlayEntry,
+) (movedIno, replacedIno uint64) {
+	if committedNew.Op == "whiteout" {
+		replacedIno = g.commitUnlinkOrReplaceLocalState(ctx, w, relNew, newPath, committedNew)
+		movedIno = g.commitUnlinkOrReplaceLocalState(ctx, w, relOld, oldPath, committedOld)
+		return movedIno, replacedIno
+	}
+	replacedIno = g.commitUnlinkOrReplaceLocalState(ctx, w, relNew, newPath, committedNew)
+	var r2 uint64
+	movedIno, r2 = g.commitRenameFinishLocalState(w, relOld, relNew, oldPath, newPath, isDir, committedOld)
+	if replacedIno == 0 {
+		replacedIno = r2
+	}
+	return movedIno, replacedIno
+}
+
+func (g *FS) emitRenameEvents(
+	oldParent uint64, oldName string,
+	newParent uint64, newName string,
+	oldPath, newPath string,
+	movedIno, replacedIno uint64,
+) {
+	if IsGitIno(replacedIno) {
+		g.releaseGitLocksIfDead(replacedIno)
+	}
+	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: oldParent, Name: oldName, Ino: movedIno})
+	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: newParent, Name: newName, Ino: movedIno})
+	if replacedIno != 0 {
+		g.emitEvent(inofs.CacheEvent{Kind: inofs.EventInodeRemoved, ParentIno: newParent, Name: newName, Ino: replacedIno})
+	}
+	g.scheduleGitStateCheckpoint(oldPath)
+	g.scheduleGitStateCheckpoint(newPath)
+}
+
+func (g *FS) reconcilePendingRenamesFor(ctx context.Context, wsID string, rels ...string) error {
+	if wsID == "" || len(rels) == 0 {
+		return nil
+	}
+	return g.reconcilePendingRenamesMatching(ctx, func(pr *pendingOverlayRename) bool {
+		if pr.ws.id != wsID {
+			return false
+		}
+		for _, r := range rels {
+			if r != "" && (pr.relOld == r || pr.relNew == r) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func (g *FS) reconcileAllPendingRenames(ctx context.Context) error {
+	return g.reconcilePendingRenamesMatching(ctx, func(*pendingOverlayRename) bool { return true })
+}
+
+func (g *FS) reconcilePendingRenamesMatching(ctx context.Context, match func(*pendingOverlayRename) bool) error {
+	g.pendingMu.Lock()
+	var toCheck []*pendingOverlayRename
+	for _, pr := range g.pendingRenames {
+		if match(pr) {
+			toCheck = append(toCheck, pr)
+		}
+	}
+	g.pendingMu.Unlock()
+	if len(toCheck) == 0 {
+		return nil
+	}
+
+	var (
+		errs       []error
+		failedKeys map[string]bool
+	)
+	for _, pr := range toCheck {
+		oldKey := pendingKey(pr.ws.id, pr.relOld)
+		newKey := pendingKey(pr.ws.id, pr.relNew)
+		if failedKeys != nil && (failedKeys[oldKey] || failedKeys[newKey]) {
+			continue
+		}
+
+		pr.ws.uploadMu.Lock()
+		if !g.isPendingRenamePresent(pr) {
+			pr.ws.uploadMu.Unlock()
+			continue
+		}
+
+		status, err := g.cl.GetGitOverlayRenameStatus(ctx, pr.ws.id, pr.opID, pr.relOld, pr.relNew)
+		if err != nil {
+			pr.ws.uploadMu.Unlock()
+			if failedKeys == nil {
+				failedKeys = make(map[string]bool)
+			}
+			failedKeys[oldKey] = true
+			failedKeys[newKey] = true
+			errs = append(errs, mapClientError(err))
+			continue
+		}
+
+		if status != nil && status.Committed {
+			committedNew := pr.dstFallback
+			if status.DstEntry != nil {
+				committedNew = overlayEntryFromClient(*status.DstEntry)
+				if committedNew.mtime.IsZero() {
+					committedNew.mtime = time.Now()
+				}
+				pr.ws.setRemoteOverlayConfirmed(pr.relNew, committedNew)
+			} else {
+				if committedNew.mtime.IsZero() {
+					committedNew.mtime = time.Now()
+				}
+			}
+
+			committedOld := pr.whiteoutOld
+			if status.SrcEntry != nil {
+				committedOld = overlayEntryFromClient(*status.SrcEntry)
+				if committedOld.mtime.IsZero() {
+					committedOld.mtime = time.Now()
+				}
+				pr.ws.setRemoteOverlayConfirmed(pr.relOld, committedOld)
+			} else {
+				if committedOld.mtime.IsZero() {
+					committedOld.mtime = time.Now()
+				}
+			}
+
+			movedIno, replacedIno := g.finalizeLocalRenameLocked(
+				ctx, pr.ws, pr.relOld, pr.relNew, pr.oldPath, pr.newPath,
+				pr.isDir, committedNew, committedOld,
+			)
+			g.removePendingRename(pr)
+			pr.ws.uploadMu.Unlock()
+			g.emitRenameEvents(pr.oldParent, pr.oldName, pr.newParent, pr.newName, pr.oldPath, pr.newPath, movedIno, replacedIno)
+			continue
+		}
+
+		g.removePendingRename(pr)
+		pr.ws.uploadMu.Unlock()
+	}
+	return errors.Join(errs...)
+}
+
 func pendingKey(wsID, rel string) string {
 	return wsID + "\x00" + rel
 }
@@ -1732,6 +1974,9 @@ func (g *FS) enqueueWritebackCommit(w *workspace, rel, viewPath string, ino uint
 }
 
 func (g *FS) drainPendingCommitFor(ctx context.Context, wsID, rel string) error {
+	if err := g.reconcilePendingRenamesFor(ctx, wsID, rel); err != nil {
+		return err
+	}
 	key := pendingKey(wsID, rel)
 	g.pendingMu.Lock()
 	pc := g.pendingCommits[key]
@@ -1805,6 +2050,11 @@ func (g *FS) flushOpenHandles(ctx context.Context) error {
 }
 
 func (g *FS) drainPendingCommits(ctx context.Context) error {
+	var errs []error
+	if err := g.reconcileAllPendingRenames(ctx); err != nil {
+		errs = append(errs, err)
+	}
+
 	waitDone := make(chan struct{})
 	go func() {
 		g.pendingWG.Wait()
@@ -1813,7 +2063,8 @@ func (g *FS) drainPendingCommits(ctx context.Context) error {
 	select {
 	case <-waitDone:
 	case <-ctx.Done():
-		return ctx.Err()
+		errs = append(errs, ctx.Err())
+		return errors.Join(errs...)
 	}
 
 	g.pendingMu.Lock()
@@ -1823,7 +2074,6 @@ func (g *FS) drainPendingCommits(ctx context.Context) error {
 	}
 	g.pendingMu.Unlock()
 
-	var errs []error
 	for _, pc := range remaining {
 		if err := g.drainPendingCommitFor(ctx, pc.ws.id, pc.rel); err != nil {
 			errs = append(errs, err)

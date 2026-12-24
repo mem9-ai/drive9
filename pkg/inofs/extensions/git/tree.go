@@ -28,11 +28,53 @@ func gitReadInterrupted(err error) bool {
 		errors.Is(err, errGitRuntimeStopped)
 }
 
+func overlayEntryFromClient(ge client.GitOverlayEntry) overlayEntry {
+	e := overlayEntry{
+		Op:                ge.Op,
+		Kind:              ge.Kind,
+		Mode:              ge.Mode,
+		Content:           append([]byte(nil), ge.Content...),
+		mtime:             ge.UpdatedAt,
+		serverUpdatedAt:   ge.UpdatedAt,
+		serverChecksum:    ge.ChecksumSHA256,
+		serverStorageType: ge.StorageType,
+		serverStorageRef:  ge.StorageRef,
+	}
+	if e.Kind == "" {
+		e.Kind = "file"
+	}
+	if e.Op == "" {
+		e.Op = "upsert"
+	}
+	if len(e.Content) == 0 && ge.SizeBytes > 0 {
+		e.remote = true
+		e.size = ge.SizeBytes
+	} else if e.Op == "whiteout" {
+		e.size = 0
+	} else {
+		e.size = int64(len(e.Content))
+	}
+	if !e.remote && (e.Kind == "file" || e.Kind == "symlink") && e.Op != "whiteout" {
+		e.Materialized = true
+	}
+	return e
+}
+
 func (g *FS) loadRemoteOverlay(ctx context.Context, w *workspace) {
 	w.mu.RLock()
 	before := make(map[string]overlayEntry, len(w.overlay))
 	for rel, e := range w.overlay {
 		before[rel] = e
+	}
+	beforeRemote := make(map[string]overlayEntry, len(w.remoteOverlay))
+	for rel, e := range w.remoteOverlay {
+		beforeRemote[rel] = e
+	}
+	beforeUncertain := make(map[string]bool, len(w.remoteUncertain))
+	for rel, u := range w.remoteUncertain {
+		if u {
+			beforeUncertain[rel] = true
+		}
 	}
 	w.mu.RUnlock()
 
@@ -42,36 +84,39 @@ func (g *FS) loadRemoteOverlay(ctx context.Context, w *workspace) {
 	}
 
 	overlay := make(map[string]overlayEntry, len(entries))
+	remoteOverlay := make(map[string]overlayEntry, len(entries))
 	for _, ge := range entries {
-		e := overlayEntry{
-			Op:      ge.Op,
-			Kind:    ge.Kind,
-			Mode:    ge.Mode,
-			Content: ge.Content,
-			mtime:   ge.UpdatedAt,
-		}
-		if e.Kind == "" {
-			e.Kind = "file"
-		}
-		if e.Op == "" {
-			e.Op = "upsert"
-		}
-		if len(e.Content) == 0 && ge.SizeBytes > 0 {
-			e.remote = true
-			e.size = ge.SizeBytes
-		}
-		if !e.remote && (e.Kind == "file" || e.Kind == "symlink") {
-			e.Materialized = true
-		}
 		rel := strings.TrimPrefix(ge.Path, "/")
-		if rel != "" {
-			overlay[rel] = e
+		if rel == "" {
+			continue
 		}
+		e := overlayEntryFromClient(ge)
+		overlay[rel] = e
+		remoteOverlay[rel] = e
 	}
 
 	w.mu.Lock()
+	for rel, e := range w.remoteOverlay {
+		old, existed := beforeRemote[rel]
+		if !existed || !sameRemoteOverlayEntry(old, e) {
+			remoteOverlay[rel] = e
+		}
+	}
+	for rel := range beforeRemote {
+		if _, still := w.remoteOverlay[rel]; !still {
+			delete(remoteOverlay, rel)
+		}
+	}
+	w.remoteOverlay = remoteOverlay
+	w.remoteOverlayLoaded = true
+	for rel := range beforeUncertain {
+		if !g.hasPendingRenameFor(w.id, rel) && !g.hasPendingCommit(w.id, rel) {
+			delete(w.remoteUncertain, rel)
+		}
+	}
+
 	for rel, e := range w.overlay {
-		if g.hasPendingCommit(w.id, rel) {
+		if g.hasPendingCommit(w.id, rel) || g.hasPendingRenameFor(w.id, rel) {
 			overlay[rel] = e
 			continue
 		}
@@ -93,6 +138,14 @@ func sameOverlayEntry(a, b overlayEntry) bool {
 	return a.Op == b.Op && a.Kind == b.Kind && a.Mode == b.Mode &&
 		a.remote == b.remote && a.size == b.size &&
 		a.mtime.Equal(b.mtime) && bytes.Equal(a.Content, b.Content)
+}
+
+func sameRemoteOverlayEntry(a, b overlayEntry) bool {
+	return sameOverlayEntry(a, b) &&
+		a.serverUpdatedAt.Equal(b.serverUpdatedAt) &&
+		a.serverChecksum == b.serverChecksum &&
+		a.serverStorageType == b.serverStorageType &&
+		a.serverStorageRef == b.serverStorageRef
 }
 
 func (g *FS) loadTree(ctx context.Context, w *workspace, head string) {

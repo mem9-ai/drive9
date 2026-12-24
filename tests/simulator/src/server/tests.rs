@@ -2626,3 +2626,355 @@ fn git_workspace_overlay_pagination() {
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn git_workspace_overlay_atomic_rename_and_status() {
+    let dir = tmpdir("git-ws-overlay-rename");
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let create_body = serde_json::to_vec(&json!({
+        "root_path": "/repos/overlay-rename",
+        "repo_url": "file:///tmp/fixture.git",
+        "branch_name": "main",
+        "base_commit": "3333333333333333333333333333333333333333",
+        "head_commit": "3333333333333333333333333333333333333333",
+        "mode": "fast"
+    }))
+    .unwrap();
+    let (st, _, wb) = http(
+        &addr,
+        req("POST", "/v1/git-workspaces", Some(&auth), &[], &create_body),
+        &create_body,
+    );
+    assert_eq!(st, 200);
+    let wid = serde_json::from_slice::<Value>(&wb).unwrap()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Seed src.txt in overlay.
+    let src_b64 = base64::engine::general_purpose::STANDARD.encode(b"src-content");
+    let seed_body = serde_json::to_vec(&json!({
+        "path": "src.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "content": src_b64,
+    }))
+    .unwrap();
+    let (st, _, sb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &seed_body,
+        ),
+        &seed_body,
+    );
+    assert_eq!(st, 200);
+    let src_seeded: Value = serde_json::from_slice(&sb).unwrap();
+    let src_updated_at = src_seeded["updated_at"].as_str().unwrap().to_string();
+    let src_checksum = src_seeded["checksum_sha256"].as_str().unwrap().to_string();
+    assert!(!src_checksum.is_empty());
+
+    // 1. GET status before rename reports committed=false.
+    let (st, _, stb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename?op_id=op-1&src_path=src.txt&dst_path=dst.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let stv: Value = serde_json::from_slice(&stb).unwrap();
+    assert_eq!(stv["committed"].as_bool(), Some(false));
+    assert!(stv.get("src_entry").is_none());
+
+    // 2. Validation rejections -> 400.
+    for bad_req in [
+        json!({
+            "op_id": "bad:id",
+            "src_path": "src.txt",
+            "dst_path": "dst.txt",
+            "dst_entry": {"path": "dst.txt", "op": "upsert", "kind": "file", "content": src_b64}
+        }),
+        json!({
+            "op_id": "bad id",
+            "src_path": "src.txt",
+            "dst_path": "dst.txt",
+            "dst_entry": {"path": "dst.txt", "op": "upsert", "kind": "file", "content": src_b64}
+        }),
+        json!({
+            "op_id": "op-same",
+            "src_path": "src.txt",
+            "dst_path": "src.txt",
+            "dst_entry": {"path": "src.txt", "op": "upsert", "kind": "file", "content": src_b64}
+        }),
+        json!({
+            "op_id": "op-wo",
+            "src_path": "src.txt",
+            "dst_path": "dst.txt",
+            "dst_entry": {"path": "dst.txt", "op": "whiteout", "kind": "file"}
+        }),
+    ] {
+        let body = serde_json::to_vec(&bad_req).unwrap();
+        let (st, _, _) = http(
+            &addr,
+            req(
+                "POST",
+                &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+                Some(&auth),
+                &[],
+                &body,
+            ),
+            &body,
+        );
+        assert_eq!(st, 400, "expected 400 for {bad_req}");
+    }
+
+    // 3. Precondition mismatches -> 409 with exact source/destination error messages.
+    let bad_src_pre = serde_json::to_vec(&json!({
+        "op_id": "op-src-mismatch",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "dst_entry": {"path": "dst.txt", "op": "upsert", "kind": "file", "mode": "100644", "content": src_b64},
+        "expected_src": {"exists": true, "op": "upsert", "checksum_sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+        "expected_dst": {"exists": false},
+    }))
+    .unwrap();
+    let (st, _, eb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &bad_src_pre,
+        ),
+        &bad_src_pre,
+    );
+    assert_eq!(st, 409);
+    assert!(
+        String::from_utf8_lossy(&eb).contains("source precondition failed"),
+        "unexpected error body: {}",
+        String::from_utf8_lossy(&eb)
+    );
+
+    let bad_dst_pre = serde_json::to_vec(&json!({
+        "op_id": "op-dst-mismatch",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "dst_entry": {"path": "dst.txt", "op": "upsert", "kind": "file", "mode": "100644", "content": src_b64},
+        "expected_src": {"exists": true, "op": "upsert", "mode": "100644", "checksum_sha256": src_checksum, "size_bytes": 11, "updated_at": src_updated_at},
+        "expected_dst": {"exists": true, "op": "upsert"},
+    }))
+    .unwrap();
+    let (st, _, eb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &bad_dst_pre,
+        ),
+        &bad_dst_pre,
+    );
+    assert_eq!(st, 409);
+    assert!(
+        String::from_utf8_lossy(&eb).contains("destination precondition failed"),
+        "unexpected error body: {}",
+        String::from_utf8_lossy(&eb)
+    );
+
+    // 4. Normal atomic rename with matching preconditions succeeds and strips internal marker.
+    let rename_payload = json!({
+        "op_id": "op-1",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "dst_entry": {
+            "path": "dst.txt",
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": src_b64,
+        },
+        "src_whiteout": {
+            "path": "src.txt",
+            "op": "whiteout",
+            "kind": "file",
+        },
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "mode": "100644",
+            "checksum_sha256": src_checksum,
+            "size_bytes": 11,
+            "updated_at": src_updated_at,
+        },
+        "expected_dst": {
+            "exists": false,
+        },
+    });
+    let rename_body = serde_json::to_vec(&rename_payload).unwrap();
+    let (st, _, rb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &rename_body,
+        ),
+        &rename_body,
+    );
+    assert_eq!(st, 200);
+    let rv: Value = serde_json::from_slice(&rb).unwrap();
+    assert_eq!(rv["src_entry"]["op"].as_str(), Some("whiteout"));
+    assert_eq!(rv["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(rv["dst_entry"]["path"].as_str(), Some("dst.txt"));
+    assert_eq!(rv["dst_entry"]["content"].as_str(), Some(src_b64.as_str()));
+    assert!(!rv.get("replayed").and_then(Value::as_bool).unwrap_or(false));
+
+    // Neither GET /overlay?path=src.txt nor GET /overlay leaks the internal marker.
+    let (st, _, gsb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay?path=src.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let gsv: Value = serde_json::from_slice(&gsb).unwrap();
+    assert_eq!(gsv["storage_ref"].as_str(), Some(""));
+    let (st, _, glb) = http(
+        &addr,
+        req("GET", &format!("/v1/git-workspaces/{wid}/overlay"), Some(&auth), &[], &[]),
+        &[],
+    );
+    assert_eq!(st, 200);
+    assert!(!String::from_utf8_lossy(&glb).contains("rename-op:"));
+
+    // 5. Concurrent independent writer updates dst.txt to "newer-dst".
+    let newer_b64 = base64::engine::general_purpose::STANDARD.encode(b"newer-dst");
+    let newer_body = serde_json::to_vec(&json!({
+        "path": "dst.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "content": newer_b64,
+    }))
+    .unwrap();
+    let (st, _, _) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &newer_body,
+        ),
+        &newer_body,
+    );
+    assert_eq!(st, 200);
+
+    // 6. Idempotent replay with same op_id + payload returns replayed=true WITHOUT clobbering dst.txt!
+    let (st, _, repb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &rename_body,
+        ),
+        &rename_body,
+    );
+    assert_eq!(st, 200);
+    let repv: Value = serde_json::from_slice(&repb).unwrap();
+    assert_eq!(repv["replayed"].as_bool(), Some(true));
+    assert_eq!(repv["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(repv["dst_entry"]["content"].as_str(), Some(newer_b64.as_str()));
+
+    // 7. Reusing the same op_id with a different payload returns 409 conflict.
+    let diff_body = serde_json::to_vec(&json!({
+        "op_id": "op-1",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "dst_entry": {
+            "path": "dst.txt",
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": newer_b64,
+        },
+    }))
+    .unwrap();
+    let (st, _, diff_eb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &diff_body,
+        ),
+        &diff_body,
+    );
+    assert_eq!(st, 409);
+    assert!(
+        String::from_utf8_lossy(&diff_eb).contains("op_id reused with different payload"),
+        "unexpected conflict body: {}",
+        String::from_utf8_lossy(&diff_eb)
+    );
+
+    // 8. GET status returns committed=true with live dst_entry="newer-dst" and sanitized src_entry.
+    let (st, _, stb2) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename?op_id=op-1&src_path=src.txt&dst_path=dst.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let stv2: Value = serde_json::from_slice(&stb2).unwrap();
+    assert_eq!(stv2["committed"].as_bool(), Some(true));
+    assert_eq!(stv2["src_entry"]["op"].as_str(), Some("whiteout"));
+    assert_eq!(stv2["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(stv2["dst_entry"]["content"].as_str(), Some(newer_b64.as_str()));
+
+    // Wrong op_id reports committed=false.
+    let (st, _, stb3) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename?op_id=op-other&src_path=src.txt&dst_path=dst.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let stv3: Value = serde_json::from_slice(&stb3).unwrap();
+    assert_eq!(stv3["committed"].as_bool(), Some(false));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -30,17 +30,116 @@ import (
 /* Mock Git Workspace HTTP Server */
 
 type mockGitServer struct {
-	mu         sync.RWMutex
-	workspaces []client.GitWorkspace
-	trees      map[string]map[string][]client.GitTreeNode   // wsID -> commitSHA -> nodes
-	overlays   map[string]map[string]client.GitOverlayEntry // wsID -> relPath -> entry
-	states     map[string]client.GitState                   // wsID -> state
-	packs      map[string][]client.GitObjectPack            // wsID -> packs
-	indexRev   int64
-	noIndex    bool
-	listCalls  atomic.Int64
-	putCalls   atomic.Int64
-	failState  atomic.Bool
+	mu                sync.RWMutex
+	workspaces        []client.GitWorkspace
+	trees             map[string]map[string][]client.GitTreeNode   // wsID -> commitSHA -> nodes
+	overlays          map[string]map[string]client.GitOverlayEntry // wsID -> relPath -> entry
+	states            map[string]client.GitState                   // wsID -> state
+	packs             map[string][]client.GitObjectPack            // wsID -> packs
+	indexRev          int64
+	noIndex           bool
+	listCalls         atomic.Int64
+	putCalls          atomic.Int64
+	renameCalls       atomic.Int64
+	renameStatusCalls atomic.Int64
+	failState         atomic.Bool
+}
+
+const mockRenameOpPrefix = "rename-op:"
+
+func sanitizeMockOverlayEntry(e client.GitOverlayEntry) client.GitOverlayEntry {
+	if strings.HasPrefix(e.StorageRef, mockRenameOpPrefix) {
+		e.StorageRef = ""
+	}
+	return e
+}
+
+func parseMockRenameMarker(e client.GitOverlayEntry) (opID, fp string, ok bool) {
+	if e.Op != "whiteout" || !strings.HasPrefix(e.StorageRef, mockRenameOpPrefix) {
+		return "", "", false
+	}
+	rest := strings.TrimPrefix(e.StorageRef, mockRenameOpPrefix)
+	opID, fp, ok = strings.Cut(rest, ":")
+	if !ok || opID == "" || fp == "" {
+		return "", "", false
+	}
+	return opID, fp, true
+}
+
+func mockEffectiveChecksum(e client.GitOverlayEntry) string {
+	if cs := strings.TrimSpace(e.ChecksumSHA256); cs != "" {
+		return strings.ToLower(cs)
+	}
+	if e.Op == "whiteout" || e.StorageType != "" {
+		return ""
+	}
+	if e.SizeBytes == int64(len(e.Content)) {
+		sum := sha256.Sum256(e.Content)
+		return hex.EncodeToString(sum[:])
+	}
+	return ""
+}
+
+func mockComputeRenameFingerprint(req client.GitOverlayRenameRequest, dstOp, dstKind, dstChecksum string, dstSize int64, srcWhiteoutKind string) string {
+	contentSum := sha256.Sum256(req.DstEntry.Content)
+	raw, _ := json.Marshal([]any{
+		req.SrcPath,
+		req.DstPath,
+		dstOp,
+		dstKind,
+		strings.TrimSpace(req.DstEntry.Mode),
+		strings.TrimSpace(req.DstEntry.StorageType),
+		strings.TrimSpace(req.DstEntry.StorageRef),
+		strings.TrimSpace(req.DstEntry.StorageRefHash),
+		dstChecksum,
+		dstSize,
+		strings.TrimSpace(req.DstEntry.BaseObjectSHA),
+		hex.EncodeToString(contentSum[:]),
+		srcWhiteoutKind,
+	})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func mockCheckPrecondition(exp *client.GitOverlayPrecondition, actual client.GitOverlayEntry, exists bool) bool {
+	if exp == nil {
+		return true
+	}
+	if !exp.Exists {
+		return !exists
+	}
+	if !exists {
+		return false
+	}
+	sanitized := sanitizeMockOverlayEntry(actual)
+	if exp.Op != "" && sanitized.Op != exp.Op {
+		return false
+	}
+	if exp.Mode != "" && sanitized.Mode != exp.Mode {
+		return false
+	}
+	if exp.StorageType != "" && sanitized.StorageType != exp.StorageType {
+		return false
+	}
+	if exp.StorageRef != "" && sanitized.StorageRef != exp.StorageRef {
+		return false
+	}
+	if exp.ChecksumSHA256 != "" && !strings.EqualFold(mockEffectiveChecksum(sanitized), exp.ChecksumSHA256) {
+		return false
+	}
+	if exp.SizeBytes != nil && sanitized.SizeBytes != *exp.SizeBytes {
+		return false
+	}
+	if exp.UpdatedAt != "" {
+		expT, err := time.Parse(time.RFC3339Nano, exp.UpdatedAt)
+		if err != nil {
+			return false
+		}
+		if sanitized.UpdatedAt.IsZero() || expT.UnixMilli() != sanitized.UpdatedAt.UnixMilli() {
+			return false
+		}
+	}
+	return true
 }
 
 func newMockGitServer(t *testing.T) (*mockGitServer, *httptest.Server) {
@@ -135,8 +234,29 @@ func (m *mockGitServer) setOverlay(wsID string, entry client.GitOverlayEntry) {
 		m.overlays[wsID] = make(map[string]client.GitOverlayEntry)
 	}
 	entry.WorkspaceID = wsID
+	if entry.Op == "" {
+		entry.Op = "upsert"
+	}
+	if entry.Kind == "" {
+		entry.Kind = "file"
+	}
+	if entry.Op == "whiteout" {
+		entry.SizeBytes = 0
+		entry.ChecksumSHA256 = ""
+	} else {
+		if entry.SizeBytes == 0 && len(entry.Content) > 0 {
+			entry.SizeBytes = int64(len(entry.Content))
+		}
+		if entry.ChecksumSHA256 == "" && entry.StorageType == "" && entry.SizeBytes == int64(len(entry.Content)) {
+			sum := sha256.Sum256(entry.Content)
+			entry.ChecksumSHA256 = hex.EncodeToString(sum[:])
+		}
+	}
 	if entry.UpdatedAt.IsZero() {
-		entry.UpdatedAt = time.Now().UTC()
+		entry.UpdatedAt = time.Now().UTC().Truncate(time.Millisecond)
+	}
+	if entry.CreatedAt.IsZero() {
+		entry.CreatedAt = entry.UpdatedAt
 	}
 	m.overlays[wsID][strings.TrimPrefix(entry.Path, "/")] = entry
 }
@@ -147,7 +267,7 @@ func (m *mockGitServer) overlaySnapshot(wsID string) map[string]client.GitOverla
 	src := m.overlays[wsID]
 	out := make(map[string]client.GitOverlayEntry, len(src))
 	for k, v := range src {
-		out[k] = v
+		out[k] = sanitizeMockOverlayEntry(v)
 	}
 	return out
 }
@@ -208,6 +328,10 @@ func (m *mockGitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
 
 	case "overlay":
+		if len(parts) == 3 && parts[2] == "rename" {
+			m.serveOverlayRename(w, r, wsID)
+			return
+		}
 		switch r.Method {
 		case http.MethodGet:
 			if p := strings.TrimPrefix(r.URL.Query().Get("path"), "/"); p != "" {
@@ -218,14 +342,14 @@ func (m *mockGitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					http.NotFound(w, r)
 					return
 				}
-				writeJSON(w, http.StatusOK, entry)
+				writeJSON(w, http.StatusOK, sanitizeMockOverlayEntry(entry))
 				return
 			}
 			m.mu.RLock()
 			byPath := m.overlays[wsID]
 			entries := make([]client.GitOverlayEntry, 0, len(byPath))
 			for _, e := range byPath {
-				entries = append(entries, e)
+				entries = append(entries, sanitizeMockOverlayEntry(e))
 			}
 			m.mu.RUnlock()
 			writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
@@ -236,20 +360,28 @@ func (m *mockGitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			m.putCalls.Add(1)
-			now := time.Now().UTC()
+			now := time.Now().UTC().Truncate(time.Millisecond)
 			entry := client.GitOverlayEntry{
-				WorkspaceID: wsID,
-				Path:        strings.TrimPrefix(req.Path, "/"),
-				Op:          req.Op,
-				Kind:        req.Kind,
-				Mode:        req.Mode,
-				SizeBytes:   int64(len(req.Content)),
-				Content:     append([]byte(nil), req.Content...),
-				CreatedAt:   now,
-				UpdatedAt:   now,
+				WorkspaceID:    wsID,
+				Path:           strings.TrimPrefix(req.Path, "/"),
+				Op:             req.Op,
+				Kind:           req.Kind,
+				Mode:           req.Mode,
+				StorageType:    req.StorageType,
+				StorageRef:     req.StorageRef,
+				StorageRefHash: req.StorageRefHash,
+				ChecksumSHA256: req.ChecksumSHA256,
+				SizeBytes:      req.SizeBytes,
+				BaseObjectSHA:  req.BaseObjectSHA,
+				Content:        append([]byte(nil), req.Content...),
+				CreatedAt:      now,
+				UpdatedAt:      now,
 			}
 			m.setOverlay(wsID, entry)
-			writeJSON(w, http.StatusOK, entry)
+			m.mu.RLock()
+			stored := sanitizeMockOverlayEntry(m.overlays[wsID][entry.Path])
+			m.mu.RUnlock()
+			writeJSON(w, http.StatusOK, stored)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -343,6 +475,175 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (m *mockGitServer) serveOverlayRename(w http.ResponseWriter, r *http.Request, wsID string) {
+	switch r.Method {
+	case http.MethodGet:
+		m.renameStatusCalls.Add(1)
+		opID := r.URL.Query().Get("op_id")
+		srcPath := strings.TrimPrefix(r.URL.Query().Get("src_path"), "/")
+		dstPath := strings.TrimPrefix(r.URL.Query().Get("dst_path"), "/")
+		if opID == "" || srcPath == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "op_id and src_path are required"})
+			return
+		}
+		m.mu.RLock()
+		srcEntry, hasSrc := m.overlays[wsID][srcPath]
+		var (
+			dstEntry client.GitOverlayEntry
+			hasDst   bool
+		)
+		if dstPath != "" {
+			dstEntry, hasDst = m.overlays[wsID][dstPath]
+		}
+		m.mu.RUnlock()
+		storedOp, _, ok := parseMockRenameMarker(srcEntry)
+		if !hasSrc || !ok || storedOp != opID {
+			writeJSON(w, http.StatusOK, client.GitOverlayRenameStatusResponse{Committed: false})
+			return
+		}
+		srcOut := sanitizeMockOverlayEntry(srcEntry)
+		resp := client.GitOverlayRenameStatusResponse{
+			Committed: true,
+			SrcEntry:  &srcOut,
+		}
+		if hasDst {
+			dstOut := sanitizeMockOverlayEntry(dstEntry)
+			resp.DstEntry = &dstOut
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case http.MethodPost:
+		m.renameCalls.Add(1)
+		var req client.GitOverlayRenameRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		srcPath := strings.TrimPrefix(req.SrcPath, "/")
+		dstPath := strings.TrimPrefix(req.DstPath, "/")
+		if srcPath == "" || dstPath == "" || srcPath == dstPath {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid src_path or dst_path"})
+			return
+		}
+		if len(req.OpID) > 128 || strings.ContainsAny(req.OpID, " \t\r\n\x00:") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid op_id"})
+			return
+		}
+		dstOp := strings.TrimSpace(req.DstEntry.Op)
+		if dstOp == "" {
+			dstOp = "upsert"
+		}
+		if dstOp == "whiteout" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "dst_entry.op cannot be whiteout"})
+			return
+		}
+		dstKind := strings.TrimSpace(req.DstEntry.Kind)
+		if dstKind == "" {
+			dstKind = "file"
+		}
+		srcWhiteoutKind := dstKind
+		if req.SrcWhiteout != nil && strings.TrimSpace(req.SrcWhiteout.Kind) != "" {
+			srcWhiteoutKind = strings.TrimSpace(req.SrcWhiteout.Kind)
+		}
+		dstSize := req.DstEntry.SizeBytes
+		if dstSize == 0 && len(req.DstEntry.Content) > 0 {
+			dstSize = int64(len(req.DstEntry.Content))
+		}
+		dstChecksum := strings.ToLower(strings.TrimSpace(req.DstEntry.ChecksumSHA256))
+		if dstChecksum == "" && strings.TrimSpace(req.DstEntry.StorageType) == "" && dstSize == int64(len(req.DstEntry.Content)) {
+			sum := sha256.Sum256(req.DstEntry.Content)
+			dstChecksum = hex.EncodeToString(sum[:])
+		}
+		req.SrcPath = srcPath
+		req.DstPath = dstPath
+		fp := mockComputeRenameFingerprint(req, dstOp, dstKind, dstChecksum, dstSize, srcWhiteoutKind)
+
+		m.mu.Lock()
+		if m.overlays[wsID] == nil {
+			m.overlays[wsID] = make(map[string]client.GitOverlayEntry)
+		}
+		srcRow, hasSrc := m.overlays[wsID][srcPath]
+		dstRow, hasDst := m.overlays[wsID][dstPath]
+
+		if req.OpID != "" && hasSrc {
+			if storedOp, storedFP, ok := parseMockRenameMarker(srcRow); ok && storedOp == req.OpID {
+				m.mu.Unlock()
+				if storedFP != fp {
+					writeJSON(w, http.StatusConflict, map[string]string{"error": "git overlay conflict: op_id reused with different payload"})
+					return
+				}
+				writeJSON(w, http.StatusOK, client.GitOverlayRenameResponse{
+					SrcEntry: sanitizeMockOverlayEntry(srcRow),
+					DstEntry: sanitizeMockOverlayEntry(dstRow),
+					Replayed: true,
+				})
+				return
+			}
+		}
+
+		if !mockCheckPrecondition(req.ExpectedSrc, srcRow, hasSrc) {
+			m.mu.Unlock()
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "git overlay conflict: source precondition failed"})
+			return
+		}
+		if !mockCheckPrecondition(req.ExpectedDst, dstRow, hasDst) {
+			m.mu.Unlock()
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "git overlay conflict: destination precondition failed"})
+			return
+		}
+
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		dstCreated := now
+		if hasDst && !dstRow.CreatedAt.IsZero() {
+			dstCreated = dstRow.CreatedAt
+		}
+		newDst := client.GitOverlayEntry{
+			WorkspaceID:    wsID,
+			Path:           dstPath,
+			Op:             dstOp,
+			Kind:           dstKind,
+			Mode:           strings.TrimSpace(req.DstEntry.Mode),
+			StorageType:    strings.TrimSpace(req.DstEntry.StorageType),
+			StorageRef:     strings.TrimSpace(req.DstEntry.StorageRef),
+			StorageRefHash: strings.TrimSpace(req.DstEntry.StorageRefHash),
+			ChecksumSHA256: dstChecksum,
+			SizeBytes:      dstSize,
+			BaseObjectSHA:  strings.TrimSpace(req.DstEntry.BaseObjectSHA),
+			Content:        append([]byte(nil), req.DstEntry.Content...),
+			CreatedAt:      dstCreated,
+			UpdatedAt:      now,
+		}
+		srcCreated := now
+		if hasSrc && !srcRow.CreatedAt.IsZero() {
+			srcCreated = srcRow.CreatedAt
+		}
+		marker := ""
+		if req.OpID != "" {
+			marker = mockRenameOpPrefix + req.OpID + ":" + fp
+		}
+		newSrc := client.GitOverlayEntry{
+			WorkspaceID: wsID,
+			Path:        srcPath,
+			Op:          "whiteout",
+			Kind:        srcWhiteoutKind,
+			StorageRef:  marker,
+			CreatedAt:   srcCreated,
+			UpdatedAt:   now,
+		}
+		m.overlays[wsID][dstPath] = newDst
+		m.overlays[wsID][srcPath] = newSrc
+		m.mu.Unlock()
+
+		writeJSON(w, http.StatusOK, client.GitOverlayRenameResponse{
+			SrcEntry: sanitizeMockOverlayEntry(newSrc),
+			DstEntry: sanitizeMockOverlayEntry(newDst),
+		})
+
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 func readAllAt(t *testing.T, fs inofs.Filesystem, ino uint64) []byte {

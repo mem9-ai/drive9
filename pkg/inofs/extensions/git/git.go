@@ -3,6 +3,7 @@ package git
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"path"
 	"sort"
@@ -23,14 +24,18 @@ import (
 /* Workspace Data Structures */
 
 type overlayEntry struct {
-	Op           string // "upsert" | "whiteout"
-	Kind         string // "file" | "dir" | "symlink"
-	Mode         string
-	remote       bool
-	size         int64
-	Content      []byte
-	Materialized bool
-	mtime        time.Time
+	Op                string // "upsert" | "whiteout"
+	Kind              string // "file" | "dir" | "symlink"
+	Mode              string
+	remote            bool
+	size              int64
+	Content           []byte
+	Materialized      bool
+	mtime             time.Time
+	serverUpdatedAt   time.Time
+	serverChecksum    string
+	serverStorageType string
+	serverStorageRef  string
 }
 
 type workspace struct {
@@ -45,13 +50,16 @@ type workspace struct {
 	worktreeName  string
 	createdAt     time.Time
 
-	mu             sync.RWMutex
-	uploadMu       sync.Mutex
-	overlay        map[string]overlayEntry // rel path (no leading slash) -> entry
-	tree           map[string]client.GitTreeNode
-	treeLoaded     string
-	restoreWait    chan struct{}
-	restoreLatched bool
+	mu                  sync.RWMutex
+	uploadMu            sync.Mutex
+	overlay             map[string]overlayEntry // rel path (no leading slash) -> entry
+	remoteOverlay       map[string]overlayEntry // server-confirmed remote overlay entries only
+	remoteOverlayLoaded bool
+	remoteUncertain     map[string]bool
+	tree                map[string]client.GitTreeNode
+	treeLoaded          string
+	restoreWait         chan struct{}
+	restoreLatched      bool
 	// lastCheckpoint is accessed under FS.ckptMu.
 	lastCheckpoint string
 }
@@ -144,6 +152,71 @@ func (w *workspace) set(rel string, e overlayEntry) {
 		w.overlay = make(map[string]overlayEntry)
 	}
 	w.overlay[rel] = e
+}
+
+func (w *workspace) setRemoteOverlayConfirmed(rel string, e overlayEntry) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.remoteOverlay == nil {
+		w.remoteOverlay = make(map[string]overlayEntry)
+	}
+	w.remoteOverlay[rel] = e
+	delete(w.remoteUncertain, rel)
+}
+
+func (w *workspace) deleteRemoteOverlayConfirmed(rel string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.remoteOverlay, rel)
+	delete(w.remoteUncertain, rel)
+}
+
+func (w *workspace) markRemoteUncertain(rel string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.remoteUncertain == nil {
+		w.remoteUncertain = make(map[string]bool)
+	}
+	w.remoteUncertain[rel] = true
+}
+
+func (w *workspace) remotePrecondition(rel string) *client.GitOverlayPrecondition {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.remoteUncertain[rel] {
+		return nil
+	}
+	if e, ok := w.remoteOverlay[rel]; ok {
+		sz := int64(len(e.Content))
+		if e.Op == "whiteout" {
+			sz = 0
+		} else if e.remote {
+			sz = e.size
+		}
+		cs := e.serverChecksum
+		if cs == "" && e.serverStorageType == "" && e.Op != "whiteout" && !e.remote {
+			sum := sha256.Sum256(e.Content)
+			cs = hex.EncodeToString(sum[:])
+		}
+		var ts string
+		if !e.serverUpdatedAt.IsZero() {
+			ts = e.serverUpdatedAt.UTC().Format(time.RFC3339Nano)
+		}
+		return &client.GitOverlayPrecondition{
+			Exists:         true,
+			Op:             e.Op,
+			Mode:           e.Mode,
+			StorageType:    e.serverStorageType,
+			StorageRef:     e.serverStorageRef,
+			ChecksumSHA256: cs,
+			SizeBytes:      &sz,
+			UpdatedAt:      ts,
+		}
+	}
+	if w.remoteOverlayLoaded {
+		return &client.GitOverlayPrecondition{Exists: false}
+	}
+	return nil
 }
 
 func (w *workspace) rootPath() string {
@@ -370,6 +443,7 @@ type FS struct {
 	pendingMu        sync.Mutex
 	pendingCommits   map[string]*pendingOverlayCommit
 	latestPendingGen map[string]uint64
+	pendingRenames   []*pendingOverlayRename
 	pendingWG        sync.WaitGroup
 
 	blobReads    singleFlight

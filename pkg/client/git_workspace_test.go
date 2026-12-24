@@ -3,12 +3,14 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestListGitOverlayEntriesMultiPage(t *testing.T) {
@@ -346,6 +348,190 @@ func TestListGitOverlayEntriesStalledCursor(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "repeated cursor") {
 			t.Fatalf("err = %v, want repeated cursor", err)
+		}
+	})
+}
+
+func TestRenameGitOverlayEntryAndStatus(t *testing.T) {
+	t.Run("atomic_rename_and_preconditions", func(t *testing.T) {
+		var gotReq GitOverlayRenameRequest
+		now := time.Date(2026, 12, 24, 15, 30, 0, 123000000, time.UTC)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/git-workspaces/ws-rn/overlay/rename" {
+				http.NotFound(w, r)
+				return
+			}
+			if err := json.NewDecoder(r.Body).Decode(&gotReq); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(GitOverlayRenameResponse{
+				SrcEntry: GitOverlayEntry{
+					WorkspaceID: "ws-rn",
+					Path:        gotReq.SrcPath,
+					Op:          "whiteout",
+					Kind:        "file",
+					UpdatedAt:   now,
+				},
+				DstEntry: GitOverlayEntry{
+					WorkspaceID:    "ws-rn",
+					Path:           gotReq.DstPath,
+					Op:             "upsert",
+					Kind:           "file",
+					Mode:           gotReq.DstEntry.Mode,
+					SizeBytes:      int64(len(gotReq.DstEntry.Content)),
+					ChecksumSHA256: "deadbeef",
+					Content:        gotReq.DstEntry.Content,
+					UpdatedAt:      now,
+				},
+				Replayed: false,
+			})
+		}))
+		t.Cleanup(srv.Close)
+
+		c := New(srv.URL, "test-key")
+		srcSize := int64(3)
+		resp, err := c.RenameGitOverlayEntry(context.Background(), "ws-rn", GitOverlayRenameRequest{
+			OpID:    "rn-op-1",
+			SrcPath: "dir/src.txt",
+			DstPath: "dir/dst.txt",
+			DstEntry: GitOverlayEntryRequest{
+				Path:    "dir/dst.txt",
+				Op:      "upsert",
+				Kind:    "file",
+				Mode:    "100644",
+				Content: []byte("abc"),
+			},
+			SrcWhiteout: &GitOverlayEntryRequest{
+				Path: "dir/src.txt",
+				Op:   "whiteout",
+				Kind: "file",
+			},
+			ExpectedSrc: &GitOverlayPrecondition{
+				Exists:    true,
+				Op:        "upsert",
+				Mode:      "100644",
+				SizeBytes: &srcSize,
+				UpdatedAt: now.Format(time.RFC3339Nano),
+			},
+			ExpectedDst: &GitOverlayPrecondition{
+				Exists: false,
+			},
+		})
+		if err != nil {
+			t.Fatalf("RenameGitOverlayEntry: %v", err)
+		}
+		if gotReq.OpID != "rn-op-1" || gotReq.SrcPath != "dir/src.txt" || gotReq.DstPath != "dir/dst.txt" {
+			t.Fatalf("server got req = %+v", gotReq)
+		}
+		if gotReq.ExpectedSrc == nil || !gotReq.ExpectedSrc.Exists || gotReq.ExpectedSrc.SizeBytes == nil || *gotReq.ExpectedSrc.SizeBytes != 3 {
+			t.Fatalf("server got ExpectedSrc = %+v", gotReq.ExpectedSrc)
+		}
+		if gotReq.ExpectedDst == nil || gotReq.ExpectedDst.Exists {
+			t.Fatalf("server got ExpectedDst = %+v", gotReq.ExpectedDst)
+		}
+		if resp.SrcEntry.Op != "whiteout" || resp.DstEntry.Path != "dir/dst.txt" || string(resp.DstEntry.Content) != "abc" {
+			t.Fatalf("resp = %+v", resp)
+		}
+		if resp.Replayed {
+			t.Fatalf("resp.Replayed = true, want false")
+		}
+	})
+
+	t.Run("conflict_and_quota_status_errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			msg    string
+		}{
+			{name: "dst_conflict", status: http.StatusConflict, msg: "git overlay conflict: destination precondition failed"},
+			{name: "src_conflict", status: http.StatusConflict, msg: "git overlay conflict: source precondition failed"},
+			{name: "quota_413", status: http.StatusRequestEntityTooLarge, msg: "git overlay quota exceeded"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": tc.msg})
+				}))
+				t.Cleanup(srv.Close)
+
+				c := New(srv.URL, "test-key")
+				_, err := c.RenameGitOverlayEntry(context.Background(), "ws-err", GitOverlayRenameRequest{
+					OpID:    "op-1",
+					SrcPath: "a",
+					DstPath: "b",
+					DstEntry: GitOverlayEntryRequest{
+						Path: "b",
+						Op:   "upsert",
+						Kind: "file",
+					},
+				})
+				var se *StatusError
+				if !errors.As(err, &se) {
+					t.Fatalf("err = %T (%v), want *StatusError", err, err)
+				}
+				if se.StatusCode != tc.status || se.Message != tc.msg {
+					t.Fatalf("StatusError = {Code:%d Msg:%q}, want {%d %q}", se.StatusCode, se.Message, tc.status, tc.msg)
+				}
+				if tc.status == http.StatusConflict && !errors.Is(err, ErrConflict) {
+					t.Fatalf("expected errors.Is(err, ErrConflict) for 409")
+				}
+			})
+		}
+	})
+
+	t.Run("get_rename_status_committed_and_uncommitted", func(t *testing.T) {
+		var gotQueries []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/v1/git-workspaces/ws-st/overlay/rename" {
+				http.NotFound(w, r)
+				return
+			}
+			gotQueries = append(gotQueries, r.URL.RawQuery)
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("op_id") == "op-committed" {
+				_ = json.NewEncoder(w).Encode(GitOverlayRenameStatusResponse{
+					Committed: true,
+					SrcEntry: &GitOverlayEntry{
+						WorkspaceID: "ws-st",
+						Path:        r.URL.Query().Get("src_path"),
+						Op:          "whiteout",
+						Kind:        "file",
+					},
+					DstEntry: &GitOverlayEntry{
+						WorkspaceID: "ws-st",
+						Path:        r.URL.Query().Get("dst_path"),
+						Op:          "upsert",
+						Kind:        "file",
+						Content:     []byte("moved"),
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(GitOverlayRenameStatusResponse{Committed: false})
+		}))
+		t.Cleanup(srv.Close)
+
+		c := New(srv.URL, "test-key")
+		st, err := c.GetGitOverlayRenameStatus(context.Background(), "ws-st", "op-committed", "dir/a.txt", "dir/b.txt")
+		if err != nil {
+			t.Fatalf("GetGitOverlayRenameStatus(committed): %v", err)
+		}
+		if !st.Committed || st.SrcEntry == nil || st.SrcEntry.Op != "whiteout" || st.DstEntry == nil || string(st.DstEntry.Content) != "moved" {
+			t.Fatalf("status = %+v", st)
+		}
+
+		st2, err := c.GetGitOverlayRenameStatus(context.Background(), "ws-st", "op-missing", "dir/a.txt", "")
+		if err != nil {
+			t.Fatalf("GetGitOverlayRenameStatus(uncommitted): %v", err)
+		}
+		if st2.Committed || st2.SrcEntry != nil || st2.DstEntry != nil {
+			t.Fatalf("status2 = %+v, want uncommitted with nil entries", st2)
+		}
+		if len(gotQueries) != 2 || strings.Contains(gotQueries[1], "dst_path=") {
+			t.Fatalf("gotQueries = %v", gotQueries)
 		}
 	})
 }
