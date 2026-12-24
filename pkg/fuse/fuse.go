@@ -395,7 +395,7 @@ func New(opts Options) (*FS, error) {
 	f.events.On(fs.EventWrite, f.onLocalMutation)
 	f.events.On(fs.EventLanded, f.onLocalMutation)
 	f.events.On(fs.EventResourceCreated, func(e fs.Event) {
-		f.inodes.adoptCreatedResource(e.Path, e.CreatedInode, e.CreatedResourceID)
+		f.inodes.adoptCreatedResource(e.CreatedInode, e.CreatedResourceID)
 	})
 	f.events.On(fs.EventDelete, f.onRemovedPath)
 	f.events.On(fs.EventInvalidated, f.onRemovedPath)
@@ -938,11 +938,11 @@ func handleCreatedResource(h fs.Handle) string {
 
 // recordCreatedResource binds a handle's own creation receipt to the original
 // inode, including a deferred unlink whose path has already been removed.
-func (f *FS) recordCreatedResource(path string, ino uint64, id string) {
+func (f *FS) recordCreatedResource(ino uint64, id string) {
 	if id == "" || ino == 0 {
 		return
 	}
-	f.inodes.adoptCreatedResource(path, ino, id)
+	f.inodes.adoptCreatedResource(ino, id)
 	f.mu.Lock()
 	var pending []*deferredUnlink
 	for _, entry := range f.deferredUnlinks {
@@ -4214,7 +4214,7 @@ func (f *FS) Release(cancel <-chan struct{}, input *gofuse.ReleaseIn) {
 			unlock()
 		}
 		if createdID != "" {
-			f.recordCreatedResource(h.path, h.ino, createdID)
+			f.recordCreatedResource(h.ino, createdID)
 		}
 		f.openIdx.Remove(h)
 		f.recordHandleOp(fs.OpRelease, start, rerr, 0)

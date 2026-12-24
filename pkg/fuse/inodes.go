@@ -1035,12 +1035,12 @@ func (m *InodeToPath) SetIdentity(ino uint64, resourceID string, nlink uint32) {
 	}
 }
 
-// adoptCreatedResource records a commit echo only for its still-bound local inode.
-func (m *InodeToPath) adoptCreatedResource(path string, ino uint64, id string) bool {
+// adoptCreatedResource records a commit echo only for its original bound inode.
+func (m *InodeToPath) adoptCreatedResource(ino uint64, id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e := m.byInode[ino]
-	if id == "" || m.byPath[path] != ino || e == nil || e.Detached || e.IsDir || e.OverlayRetired || e.PublishedFSID != "" ||
+	if id == "" || e == nil || e.Detached || e.Unlinked || len(e.Paths) == 0 || e.IsDir || e.OverlayRetired || e.PublishedFSID != "" ||
 		(e.ResourceID != "" && e.ResourceID != id) {
 		return false
 	}

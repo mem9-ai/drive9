@@ -745,9 +745,10 @@ type receiptFixtureWrapper struct{ fs.Handle }
 func (h *receiptFixtureWrapper) UnwrapHandle() fs.Handle { return h.Handle }
 
 type receiptFixtureHandler struct {
-	handle  *receiptFixtureHandle
-	gotID   string
-	gotKind bool
+	handle   *receiptFixtureHandle
+	gotID    string
+	gotKind  bool
+	onRename func()
 }
 
 func (h *receiptFixtureHandler) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
@@ -761,6 +762,11 @@ func (h *receiptFixtureHandler) Do(ctx context.Context, op *fs.Op, next fs.Next)
 		h.gotKind = op.DeferredUnlinkID != nil
 		if op.DeferredUnlinkID != nil {
 			h.gotID = *op.DeferredUnlinkID
+		}
+		return fs.Result{}, nil
+	case fs.OpRename:
+		if h.onRename != nil {
+			h.onRename()
 		}
 		return fs.Result{}, nil
 	default:
@@ -808,15 +814,68 @@ func TestBatchReceiptCannotBindReplacementInode(t *testing.T) {
 	if replacement == original {
 		t.Fatal("fixture did not allocate a replacement inode")
 	}
-	if table.adoptCreatedResource(path, original, "old-receipt") {
+	if table.adoptCreatedResource(original, "old-receipt") {
 		t.Fatal("late receipt was adopted by a replaced inode")
 	}
 	table.SetIdentity(replacement, "peer", 1)
-	if table.adoptCreatedResource(path, replacement, "old-receipt") {
+	if table.adoptCreatedResource(replacement, "old-receipt") {
 		t.Fatal("late receipt overwrote a known different identity")
 	}
 	entry, _ := table.GetEntry(replacement)
 	if entry.ResourceID != "peer" || entry.createdResourceID != "" {
 		t.Fatalf("replacement identity changed: %+v", entry)
+	}
+}
+
+func TestCreatedReceiptSurvivesConcurrentRename(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		renameEntered := make(chan struct{})
+		releaseEntered := make(chan struct{})
+		proceed := make(chan struct{})
+		h := &receiptFixtureHandle{id: "res-rename"}
+		h.onRelease = func(*receiptFixtureHandle) {
+			close(releaseEntered)
+			<-proceed
+		}
+		handler := &receiptFixtureHandler{
+			handle: h,
+			onRename: func() {
+				close(renameEntered)
+				<-proceed
+			},
+		}
+		f := newTestFS(t, newMemCore(), handler)
+		var out gofuse.CreateOut
+		if st := f.Create(nil, exclusiveCreateInput(), "file", &out); st != gofuse.OK {
+			t.Fatalf("iteration %d Create: %v", i, st)
+		}
+
+		renameDone := make(chan gofuse.Status, 1)
+		go func() {
+			renameDone <- f.Rename(nil, &gofuse.RenameIn{
+				InHeader: gofuse.InHeader{NodeId: 1},
+				Newdir:   1,
+			}, "file", "moved")
+		}()
+		awaitUnlinkTest(t, renameEntered)
+		releaseDone := make(chan struct{})
+		go func() {
+			releaseUnlinkFixture(f, out)
+			close(releaseDone)
+		}()
+		awaitUnlinkTest(t, releaseEntered)
+		close(proceed)
+
+		if st := awaitUnlinkTest(t, renameDone); st != gofuse.OK {
+			t.Fatalf("iteration %d Rename: %v", i, st)
+		}
+		awaitUnlinkTest(t, releaseDone)
+		entry, ok := f.inodes.GetEntry(out.NodeId)
+		if !ok || entry.ResourceID != "res-rename" || entry.createdResourceID != "res-rename" {
+			t.Fatalf("iteration %d receipt lost after rename: ok=%v entry=%+v", i, ok, entry)
+		}
+		if path, ok := f.inodes.GetPath(out.NodeId); !ok || path != "/moved" {
+			t.Fatalf("iteration %d path=%q ok=%v, want /moved", i, path, ok)
+		}
 	}
 }
