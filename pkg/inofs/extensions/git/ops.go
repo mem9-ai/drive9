@@ -183,7 +183,7 @@ func (g *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.GetAttr(ctx, ino)
 	}
-	if sb := g.sharedBufForIno(ino); sb != nil {
+	if sb := g.sharedBufOrUnlinkedForIno(ino); sb != nil {
 		return sb.attr(ctx), nil
 	}
 	node, ok := g.nodeForIno(ino)
@@ -251,7 +251,7 @@ func (g *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		return inofs.Attr{}, inofs.ErrInvalid
 	}
 
-	if sb := g.sharedBufForIno(ino); sb != nil {
+	if sb := g.sharedBufOrUnlinkedForIno(ino); sb != nil {
 		return sb.applySetAttr(ctx, req)
 	}
 
@@ -871,20 +871,22 @@ func (g *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 		return inofs.ErrIsDir
 	}
 
-	// Mark every live buffer for this path unlinked so a later Flush/Release
-	// cannot republish the deleted file over a newly created one.
-	marked := g.markSharedBufsUnlinkedForPath(w.id, rel)
-
+	// Snapshot any live open buffers for this path before mutating remote or
+	// local overlay state so cold descriptors keep the original content and
+	// metadata, then commit local unlink state atomically under g.bufMu.
 	w.uploadMu.Lock()
+	if err := g.snapshotSharedBufsForPath(ctx, w, rel); err != nil {
+		w.uploadMu.Unlock()
+		return err
+	}
 	g.bumpPendingGen(w.id, rel)
-	putErr := g.putOverlay(ctx, w, rel, overlayEntry{Op: "whiteout", Kind: "file"})
-	w.uploadMu.Unlock()
+	committed, putErr := g.putOverlayRemoteOnly(ctx, w, rel, overlayEntry{Op: "whiteout", Kind: "file"})
 	if putErr != nil {
-		g.restoreSharedBufsUnlinked(marked)
+		w.uploadMu.Unlock()
 		return putErr
 	}
-	g.detachUnlinkedSharedBufs(marked)
-	oldIno := g.unlinkPathMapping(childPath)
+	oldIno := g.commitUnlinkOrReplaceLocalState(ctx, w, rel, childPath, committed)
+	w.uploadMu.Unlock()
 	if IsGitIno(oldIno) {
 		g.releaseGitLocksIfDead(oldIno)
 	}
@@ -1052,27 +1054,51 @@ func (g *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 		}
 	}
 
-	// Mark any live buffers on the replaced destination unlinked before writing
-	// the moved entry so an in-flight destination commit cannot clobber it.
-	dstBufs := g.markSharedBufsUnlinkedForPath(wNew.id, relNew)
-
-	if err := g.renameOverlay(ctx, wOld, relOld, relNew, srcAttr); err != nil {
-		g.restoreSharedBufsUnlinked(dstBufs)
+	entry, whiteoutKind, err := g.prepareRenameOverlayEntry(ctx, wOld, relOld, srcAttr)
+	if err != nil {
 		unlockSrc()
 		return err
 	}
 
-	g.detachUnlinkedSharedBufs(dstBufs)
-
-	// Retarget live source buffers and update inode path table.
-	for _, sb := range srcBufs {
-		sb.retarget(newPath, relNew)
+	wOld.uploadMu.Lock()
+	// Snapshot any live open buffers on the replaced destination BEFORE
+	// mutating remote or local overlay state so cold descriptors retain the
+	// original content and metadata.
+	if err := g.snapshotSharedBufsForPath(ctx, wNew, relNew); err != nil {
+		wOld.uploadMu.Unlock()
+		unlockSrc()
+		return err
 	}
+	g.bumpPendingGen(wNew.id, relNew)
+	committedNew, err := g.putOverlayRemoteOnly(ctx, wNew, relNew, entry)
+	if err != nil {
+		wOld.uploadMu.Unlock()
+		unlockSrc()
+		return err
+	}
+	replacedIno := g.commitUnlinkOrReplaceLocalState(ctx, wNew, relNew, newPath, committedNew)
+
+	g.bumpPendingGen(wOld.id, relOld)
+	committedOld, err := g.putOverlayRemoteOnly(ctx, wOld, relOld, overlayEntry{Op: "whiteout", Kind: whiteoutKind})
+	if err != nil {
+		wOld.uploadMu.Unlock()
+		unlockSrc()
+		if IsGitIno(replacedIno) {
+			g.releaseGitLocksIfDead(replacedIno)
+		}
+		return err
+	}
+	movedIno, r2 := g.commitRenameFinishLocalState(
+		wOld, relOld, relNew, oldPath, newPath, srcAttr.Kind == inofs.KindDir, committedOld,
+	)
+	if replacedIno == 0 {
+		replacedIno = r2
+	}
+	wOld.uploadMu.Unlock()
 	unlockSrc()
 	for _, sb := range srcBufs {
 		g.maybeEvictSharedBuf(sb)
 	}
-	movedIno, replacedIno := g.renamePathMapping(oldPath, newPath, wNew.id, relNew, srcAttr.Kind == inofs.KindDir)
 	if IsGitIno(replacedIno) {
 		g.releaseGitLocksIfDead(replacedIno)
 	}
@@ -1096,7 +1122,7 @@ func (g *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	if len(dst) == 0 {
 		return 0, nil
 	}
-	if sb := g.sharedBufForIno(ino); sb != nil {
+	if sb := g.sharedBufOrUnlinkedForIno(ino); sb != nil {
 		return sb.readAt(ctx, off, dst)
 	}
 	node, ok := g.nodeForIno(ino)
@@ -1176,7 +1202,7 @@ func (g *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 	if off < 0 {
 		return 0, inofs.ErrInvalid
 	}
-	if sb := g.sharedBufForIno(ino); sb != nil {
+	if sb := g.sharedBufOrUnlinkedForIno(ino); sb != nil {
 		return sb.inodeWriteAt(ctx, off, data)
 	}
 	node, ok := g.nodeForIno(ino)
@@ -1247,7 +1273,10 @@ func (g *FS) Flush(ctx context.Context, ino uint64) error {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.Flush(ctx, ino)
 	}
-	if sb := g.sharedBufForIno(ino); sb != nil {
+	if sb := g.sharedBufOrUnlinkedForIno(ino); sb != nil {
+		if sb.isUnlinked() {
+			return nil
+		}
 		if g.syncPolicy == "writeback" {
 			return sb.enqueueWriteback(ctx)
 		}
@@ -1269,7 +1298,10 @@ func (g *FS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		return g.BaseFS.Fsync(ctx, ino, dataSync)
 	}
-	if sb := g.sharedBufForIno(ino); sb != nil {
+	if sb := g.sharedBufOrUnlinkedForIno(ino); sb != nil {
+		if sb.isUnlinked() {
+			return nil
+		}
 		if err := sb.commit(ctx); err != nil {
 			return err
 		}
@@ -1306,7 +1338,7 @@ func (g *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 
 /* Overlay Persistence and Helpers */
 
-func (g *FS) putOverlay(ctx context.Context, w *workspace, rel string, e overlayEntry) error {
+func (g *FS) putOverlayRemoteOnly(ctx context.Context, w *workspace, rel string, e overlayEntry) (overlayEntry, error) {
 	if len(e.Content) > 0 {
 		e.Content = append([]byte(nil), e.Content...)
 	}
@@ -1318,43 +1350,37 @@ func (g *FS) putOverlay(ctx context.Context, w *workspace, rel string, e overlay
 		Content: e.Content,
 	})
 	if err != nil {
-		return mapClientError(err)
+		return overlayEntry{}, mapClientError(err)
 	}
 	e.mtime = time.Now()
-	w.set(rel, e)
+	return e, nil
+}
+
+func (g *FS) putOverlay(ctx context.Context, w *workspace, rel string, e overlayEntry) error {
+	committed, err := g.putOverlayRemoteOnly(ctx, w, rel, e)
+	if err != nil {
+		return err
+	}
+	w.set(rel, committed)
 	return nil
 }
 
-func (g *FS) renameOverlay(ctx context.Context, w *workspace, relOld, relNew string, srcAttr inofs.Attr) error {
+func (g *FS) prepareRenameOverlayEntry(ctx context.Context, w *workspace, relOld string, srcAttr inofs.Attr) (overlayEntry, string, error) {
 	if srcAttr.Kind == inofs.KindDir {
 		if w.hasEntriesUnder(relOld + "/") {
-			return inofs.ErrCrossDev
+			return overlayEntry{}, "", inofs.ErrCrossDev
 		}
 		if e, hit := w.lookup(relOld); hit && e.Op == "upsert" {
-			w.uploadMu.Lock()
-			defer w.uploadMu.Unlock()
-			g.bumpPendingGen(w.id, relNew)
-			if err := g.putOverlay(ctx, w, relNew, e); err != nil {
-				return err
-			}
-			g.bumpPendingGen(w.id, relOld)
-			return g.putOverlay(ctx, w, relOld, overlayEntry{Op: "whiteout", Kind: "dir"})
+			return e, "dir", nil
 		}
-		return inofs.ErrCrossDev
+		return overlayEntry{}, "", inofs.ErrCrossDev
 	}
 
 	if e, hit := w.lookup(relOld); hit {
 		if e.Op == "whiteout" {
-			return inofs.ErrNotFound
+			return overlayEntry{}, "", inofs.ErrNotFound
 		}
-		w.uploadMu.Lock()
-		defer w.uploadMu.Unlock()
-		g.bumpPendingGen(w.id, relNew)
-		if err := g.putOverlay(ctx, w, relNew, e); err != nil {
-			return err
-		}
-		g.bumpPendingGen(w.id, relOld)
-		return g.putOverlay(ctx, w, relOld, overlayEntry{Op: "whiteout", Kind: e.Kind})
+		return e, e.Kind, nil
 	}
 
 	if n, head, tok := w.treeLookup(relOld); tok && (n.Kind == "file" || n.Kind == "symlink") && n.ObjectSHA != "" {
@@ -1366,7 +1392,7 @@ func (g *FS) renameOverlay(ctx context.Context, w *workspace, relOld, relNew str
 		}
 		if merr != nil {
 			if gitReadInterrupted(merr) {
-				return merr
+				return overlayEntry{}, "", merr
 			}
 		} else {
 			mode := strings.TrimSpace(n.Mode)
@@ -1377,40 +1403,26 @@ func (g *FS) renameOverlay(ctx context.Context, w *workspace, relOld, relNew str
 					mode = "100644"
 				}
 			}
-			w.uploadMu.Lock()
-			defer w.uploadMu.Unlock()
-			g.bumpPendingGen(w.id, relNew)
-			if err := g.putOverlay(ctx, w, relNew, overlayEntry{
+			return overlayEntry{
 				Op:           "upsert",
 				Kind:         n.Kind,
 				Content:      data,
 				Mode:         mode,
 				Materialized: true,
-			}); err != nil {
-				return err
-			}
-			g.bumpPendingGen(w.id, relOld)
-			return g.putOverlay(ctx, w, relOld, overlayEntry{Op: "whiteout", Kind: n.Kind})
+			}, n.Kind, nil
 		}
 	}
 
 	// Base content from Inner: read and re-upsert in overlay.
 	node, ok := g.nodeForIno(srcAttr.Ino)
 	if !ok {
-		return inofs.ErrNotFound
+		return overlayEntry{}, "", inofs.ErrNotFound
 	}
 	mat, err := g.materializeEntryForMutation(ctx, w, node)
 	if err != nil {
-		return err
+		return overlayEntry{}, "", err
 	}
-	w.uploadMu.Lock()
-	defer w.uploadMu.Unlock()
-	g.bumpPendingGen(w.id, relNew)
-	if err := g.putOverlay(ctx, w, relNew, mat); err != nil {
-		return err
-	}
-	g.bumpPendingGen(w.id, relOld)
-	return g.putOverlay(ctx, w, relOld, overlayEntry{Op: "whiteout", Kind: mat.Kind})
+	return mat, mat.Kind, nil
 }
 
 func (g *FS) materializeEntryForMutation(ctx context.Context, w *workspace, node *gitNode) (overlayEntry, error) {

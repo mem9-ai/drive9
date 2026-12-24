@@ -105,10 +105,11 @@ type mockV2Server struct {
 	onS3Get           func(key string, r *http.Request)
 	beforeS3Put       func(w http.ResponseWriter, key string) bool
 	onCopyRange       func(w http.ResponseWriter, req client.V2MetaCopyRangeRequest) bool
-	onAllocWrite      func(req client.V2MetaAllocWriteRequest)
-	beforeAllocWrite  func(w http.ResponseWriter, req client.V2MetaAllocWriteRequest) bool
-	onCommitWrite     func(req client.V2MetaCommitWriteRequest)
-	beforeCommitWrite func(w http.ResponseWriter, req client.V2MetaCommitWriteRequest) bool
+	onAllocWrite            func(req client.V2MetaAllocWriteRequest)
+	beforeAllocWrite        func(w http.ResponseWriter, req client.V2MetaAllocWriteRequest) bool
+	beforeAllocWriteRefresh func(w http.ResponseWriter, req client.V2MetaAllocWriteRefreshRequest) bool
+	onCommitWrite           func(req client.V2MetaCommitWriteRequest)
+	beforeCommitWrite       func(w http.ResponseWriter, req client.V2MetaCommitWriteRequest) bool
 
 	sseMu      sync.Mutex
 	sseClients map[chan string]struct{}
@@ -1340,6 +1341,12 @@ func (m *mockV2Server) handleAllocWriteRefresh(w http.ResponseWriter, r *http.Re
 	m.refreshCalls.Add(1)
 	var req client.V2MetaAllocWriteRefreshRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	m.hookMu.RLock()
+	before := m.beforeAllocWriteRefresh
+	m.hookMu.RUnlock()
+	if before != nil && before(w, req) {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	sess, ok := m.uploads[req.UploadID]
@@ -4679,4 +4686,268 @@ func TestRemoteTryPinInoAndAtomicLookupPinReceipt(t *testing.T) {
 		t.Fatal("expected receiptD to record pin for D")
 	}
 	rfs.UnpinIno(attrD.Ino)
+}
+
+func TestRemoteDisambiguateUploadNotFound(t *testing.T) {
+	ctx := context.Background()
+	payload := bytes.Repeat([]byte("X"), 96) // > default mock InlineThreshold (64) -> extent path
+
+	t.Run("commit_write_missing_upload_live_node_returns_stale", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "live.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		srv.hookMu.Lock()
+		srv.beforeCommitWrite = func(w http.ResponseWriter, _ client.V2MetaCommitWriteRequest) bool {
+			writeV2Err(w, http.StatusNotFound, client.V2MetaErrCodeNotFound, 2, "node or upload not found")
+			return true
+		}
+		srv.hookMu.Unlock()
+
+		getAttrBefore := srv.getAttrCalls.Load()
+		sz := int64(len(payload))
+		_, err = rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if !errors.Is(err, inofs.ErrStale) {
+			t.Fatalf("WriteSegments err = %v, want errors.Is(_, inofs.ErrStale)", err)
+		}
+		if errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("WriteSegments err = %v, must NOT match inofs.ErrNotFound for live node", err)
+		}
+		if got := srv.getAttrCalls.Load() - getAttrBefore; got != 1 {
+			t.Fatalf("expected 1 V2MetaGetAttr probe, got %d", got)
+		}
+		if got := srv.allocWriteCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 alloc-write attempt (no retry on missing upload), got %d", got)
+		}
+	})
+
+	t.Run("commit_write_missing_upload_getattr_503_not_errnotfound", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			code   string
+			errno  int
+			strict bool
+		}{
+			{name: "errno11_unavailable", code: "UNAVAILABLE", errno: 11, strict: false},
+			{name: "errno0_service_unavailable_strict", code: "SERVICE_UNAVAILABLE", errno: 0, strict: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newMockV2Server(t)
+				rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+				attr, fh, err := rfs.Create(ctx, inofs.RootIno, "probe503.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+				if err != nil {
+					t.Fatalf("Create: %v", err)
+				}
+				_ = fh.Release(ctx)
+				nodeID, _ := rfs.ResolveNodeID(attr.Ino)
+
+				srv.hookMu.Lock()
+				srv.beforeCommitWrite = func(w http.ResponseWriter, _ client.V2MetaCommitWriteRequest) bool {
+					writeV2Err(w, http.StatusNotFound, client.V2MetaErrCodeNotFound, 2, "node or upload not found")
+					return true
+				}
+				srv.beforeGetAttr = func(w http.ResponseWriter, req client.V2MetaGetAttrRequest) bool {
+					if req.NodeID == nodeID {
+						writeV2Err(w, http.StatusServiceUnavailable, tc.code, tc.errno, "backend unavailable")
+						return true
+					}
+					return false
+				}
+				srv.hookMu.Unlock()
+
+				wctx := ctx
+				if tc.strict {
+					wctx = inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+						ExpectedRevision: attr.Revision,
+						Strict:           true,
+						IdempotencyKey:   "idem-503",
+					})
+				}
+				getAttrBefore := srv.getAttrCalls.Load()
+				sz := int64(len(payload))
+				_, err = rfs.WriteSegments(wctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+				if err == nil {
+					t.Fatal("WriteSegments = nil, want non-nil error")
+				}
+				if errors.Is(err, inofs.ErrNotFound) {
+					t.Fatalf("WriteSegments err = %v, must NOT match inofs.ErrNotFound when getattr fails with 503", err)
+				}
+				if got := srv.getAttrCalls.Load() - getAttrBefore; got < 1 {
+					t.Fatalf("expected >= 1 V2MetaGetAttr probe, got %d", got)
+				}
+				if got := srv.allocWriteCalls.Load(); got != 1 {
+					t.Fatalf("expected 1 alloc-write attempt (no retry), got %d", got)
+				}
+			})
+		}
+	})
+
+	t.Run("commit_write_real_deleted_node_returns_not_found", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "deleted.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		nodeID, _ := rfs.ResolveNodeID(attr.Ino)
+
+		srv.hookMu.Lock()
+		srv.beforeCommitWrite = func(w http.ResponseWriter, _ client.V2MetaCommitWriteRequest) bool {
+			srv.mu.Lock()
+			delete(srv.nodes, nodeID)
+			srv.mu.Unlock()
+			writeV2Err(w, http.StatusNotFound, client.V2MetaErrCodeNotFound, 2, "node or upload not found")
+			return true
+		}
+		srv.hookMu.Unlock()
+
+		getAttrBefore := srv.getAttrCalls.Load()
+		sz := int64(len(payload))
+		_, err = rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("WriteSegments err = %v, want errors.Is(_, inofs.ErrNotFound)", err)
+		}
+		if got := srv.getAttrCalls.Load() - getAttrBefore; got != 1 {
+			t.Fatalf("expected 1 V2MetaGetAttr confirmation probe, got %d", got)
+		}
+	})
+
+	t.Run("alloc_write_refresh_missing_upload_live_node_returns_stale", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "refresh-live.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		srv.expirePutOnce.Store(1)
+		srv.hookMu.Lock()
+		srv.beforeAllocWriteRefresh = func(w http.ResponseWriter, _ client.V2MetaAllocWriteRefreshRequest) bool {
+			writeV2Err(w, http.StatusNotFound, client.V2MetaErrCodeNotFound, 2, "node or upload not found")
+			return true
+		}
+		srv.hookMu.Unlock()
+
+		getAttrBefore := srv.getAttrCalls.Load()
+		sz := int64(len(payload))
+		_, err = rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if !errors.Is(err, inofs.ErrStale) {
+			t.Fatalf("WriteSegments err = %v, want errors.Is(_, inofs.ErrStale)", err)
+		}
+		if errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("WriteSegments err = %v, must NOT match inofs.ErrNotFound for live node", err)
+		}
+		if got := srv.refreshCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 refresh call, got %d", got)
+		}
+		if got := srv.getAttrCalls.Load() - getAttrBefore; got != 1 {
+			t.Fatalf("expected 1 V2MetaGetAttr probe, got %d", got)
+		}
+	})
+
+	t.Run("alloc_write_refresh_missing_upload_getattr_503_not_errnotfound", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "refresh-503.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		nodeID, _ := rfs.ResolveNodeID(attr.Ino)
+
+		srv.expirePutOnce.Store(1)
+		srv.hookMu.Lock()
+		srv.beforeAllocWriteRefresh = func(w http.ResponseWriter, _ client.V2MetaAllocWriteRefreshRequest) bool {
+			writeV2Err(w, http.StatusNotFound, client.V2MetaErrCodeNotFound, 2, "node or upload not found")
+			return true
+		}
+		srv.beforeGetAttr = func(w http.ResponseWriter, req client.V2MetaGetAttrRequest) bool {
+			if req.NodeID == nodeID {
+				writeV2Err(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", 0, "backend unavailable")
+				return true
+			}
+			return false
+		}
+		srv.hookMu.Unlock()
+
+		sz := int64(len(payload))
+		_, err = rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if err == nil {
+			t.Fatal("WriteSegments = nil, want non-nil error")
+		}
+		if errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("WriteSegments err = %v, must NOT match inofs.ErrNotFound when getattr fails with 503", err)
+		}
+		if got := srv.allocWriteCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 alloc-write attempt (no retry), got %d", got)
+		}
+	})
+
+	t.Run("alloc_write_refresh_real_deleted_node_returns_not_found", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "refresh-deleted.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		nodeID, _ := rfs.ResolveNodeID(attr.Ino)
+
+		srv.expirePutOnce.Store(1)
+		srv.hookMu.Lock()
+		srv.beforeAllocWriteRefresh = func(w http.ResponseWriter, _ client.V2MetaAllocWriteRefreshRequest) bool {
+			srv.mu.Lock()
+			delete(srv.nodes, nodeID)
+			srv.mu.Unlock()
+			writeV2Err(w, http.StatusNotFound, client.V2MetaErrCodeNotFound, 2, "node or upload not found")
+			return true
+		}
+		srv.hookMu.Unlock()
+
+		sz := int64(len(payload))
+		_, err = rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("WriteSegments err = %v, want errors.Is(_, inofs.ErrNotFound)", err)
+		}
+	})
+
+	t.Run("inline_commit_write_deleted_node_returns_not_found_directly", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "inline-deleted.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		nodeID, _ := rfs.ResolveNodeID(attr.Ino)
+
+		srv.mu.Lock()
+		delete(srv.nodes, nodeID)
+		srv.mu.Unlock()
+
+		getAttrBefore := srv.getAttrCalls.Load()
+		inlineData := []byte("small")
+		sz := int64(len(inlineData))
+		_, err = rfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: inlineData}}, &sz)
+		if !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("inline WriteSegments err = %v, want errors.Is(_, inofs.ErrNotFound)", err)
+		}
+		if got := srv.getAttrCalls.Load() - getAttrBefore; got != 0 {
+			t.Fatalf("inline commit-write should not issue extra V2MetaGetAttr probe, got %d", got)
+		}
+	})
 }

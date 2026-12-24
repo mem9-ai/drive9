@@ -603,6 +603,13 @@ func (l *FS) copyLocalLeafToRemote(
 		Mode:  &mode,
 		Mtime: &mtime,
 	})
+	if rs, ok := inofs.As[inofs.RemoteSyncer](l.Inner); ok {
+		if err := rs.SyncRemote(ctx, attr.Ino); err != nil {
+			return err
+		}
+	} else if err := l.Inner.Fsync(ctx, attr.Ino, false); err != nil && !errors.Is(err, inofs.ErrNoSys) {
+		return err
+	}
 	if err := l.Inner.Rename(ctx, remoteParent, tmpName, remoteParent, newName, renameFlags); err != nil {
 		return err
 	}

@@ -598,9 +598,7 @@ func (w *FS) commitTempBatch(
 			if buf.hasPendingFlush() {
 				w.inodes[realIno] = buf
 				if attr.Revision > 0 {
-					buf.baseRevision = attr.Revision
-					buf.hasBaseRevision = true
-					buf.baseRevErr = nil
+					updateBufBaseRevisionLocked(buf, attr)
 				}
 				if prep.tookInline || buf.stageOpID == "" {
 					buf.stageOpID = newStageOpID()
@@ -728,13 +726,23 @@ func (w *FS) flushInodeWithTimeout(ctx context.Context, ino uint64, waitTimeout 
 	return err
 }
 
+func (w *FS) verifyRemoteDeleted(ctx context.Context, targetIno uint64) (bool, error) {
+	_, gerr := w.Inner.GetAttr(ctx, targetIno)
+	if gerr == nil {
+		return false, fmt.Errorf("remote write returned not found while inode %d still exists: %w", targetIno, inofs.ErrStale)
+	}
+	if errors.Is(gerr, inofs.ErrNotFound) {
+		return true, nil
+	}
+	return false, fmt.Errorf("verify inode %d after write not found: %w", targetIno, gerr)
+}
+
 func (w *FS) dropUnlinkedBuf(realIno uint64, buf *inodeBuf) {
 	var stageFile string
 	w.mu.Lock()
 	buf.detachActiveSpillLocked()
 	buf.inFlight.clear()
-	buf.inFlightOpID = ""
-	buf.inFlightDirtyGen = 0
+	buf.clearInFlightMetaLocked()
 	buf.intervals.clear()
 	buf.hasTruncate = false
 	buf.hasPendingSize = false
@@ -802,6 +810,18 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	flightOpID := buf.stageOpID
 	buf.inFlightOpID = flightOpID
 	buf.inFlightDirtyGen = snapDirtyGen
+	buf.inFlightRefs = refs
+	if buf.hasBaseRevision && buf.baseRevision > 0 {
+		buf.inFlightBaseRev = buf.baseRevision
+	} else {
+		buf.inFlightBaseRev = 0
+	}
+	buf.inFlightBaseSize = buf.baseSize
+	buf.inFlightHasBaseSize = buf.hasBaseSize
+	buf.inFlightLogicalSize = finalSize
+	buf.inFlightHasTruncate = hasTruncate
+	buf.inFlightTruncateFloor = truncateFloor
+	buf.inFlightHasPendingSize = hasPendingSize
 	w.mu.Unlock()
 
 	refsReleased := false
@@ -896,22 +916,23 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 
 	if err != nil {
 		if errors.Is(err, inofs.ErrNotFound) {
-			// Inode was unlinked before async flush completed; drop stale buffer cleanly.
-			w.dropUnlinkedBuf(realIno, buf)
-			releaseRefs()
-			return nil
+			deleted, verr := w.verifyRemoteDeleted(ctx, realIno)
+			if deleted {
+				// Confirmed inode was unlinked before async flush completed; drop stale buffer cleanly.
+				w.dropUnlinkedBuf(realIno, buf)
+				releaseRefs()
+				return nil
+			}
+			err = verr
 		}
 		w.failedOps.Add(1)
 		w.mu.Lock()
 		hadNewMutations := buf.dirtyGen != snapDirtyGen
-		buf.inFlightOpID = ""
-		buf.inFlightDirtyGen = 0
+		buf.clearInFlightMetaLocked()
 		buf.intervals.restoreUnder(&buf.inFlight)
 		buf.intervalGen++
 		if committedAttr.Revision > 0 {
-			buf.baseRevision = committedAttr.Revision
-			buf.hasBaseRevision = true
-			buf.baseRevErr = nil
+			updateBufBaseRevisionLocked(buf, committedAttr)
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {
 				buf.stagedDirtyGen = 0
@@ -943,8 +964,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	var stageToRemove string
 	w.mu.Lock()
 	buf.inFlight.clear()
-	buf.inFlightOpID = ""
-	buf.inFlightDirtyGen = 0
+	buf.clearInFlightMetaLocked()
 	if buf.truncGen == snapTruncGen {
 		buf.hasTruncate = false
 		buf.hasPendingSize = false
@@ -971,9 +991,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		}
 	} else {
 		if committedAttr.Revision > 0 {
-			buf.baseRevision = committedAttr.Revision
-			buf.hasBaseRevision = true
-			buf.baseRevErr = nil
+			updateBufBaseRevisionLocked(buf, committedAttr)
 		}
 		buf.stageOpID = newStageOpID()
 		if buf.stagedOnDisk {
@@ -1120,6 +1138,7 @@ func (w *FS) Stop(ctx context.Context) error {
 		buf.detachActiveSpillLocked()
 		buf.intervals.clear()
 		buf.inFlight.clear()
+		buf.clearInFlightMetaLocked()
 		w.syncBufAccountingLocked(buf)
 		delete(w.inodes, ino)
 	}

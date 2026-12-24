@@ -3,6 +3,7 @@ package git
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -41,9 +42,10 @@ func assertNoSharedBufs(t *testing.T, g *FS, budget *membudget.Budget) {
 	t.Helper()
 	g.bufMu.Lock()
 	n := len(g.inodeBufs)
+	nu := len(g.unlinkedBufs)
 	g.bufMu.Unlock()
-	if n != 0 {
-		t.Fatalf("expected 0 live shared buffers after close, got %d", n)
+	if n != 0 || nu != 0 {
+		t.Fatalf("expected 0 live/unlinked shared buffers after close, got inodeBufs=%d unlinkedBufs=%d", n, nu)
 	}
 	if budget != nil && budget.Used() != 0 {
 		t.Fatalf("expected memory budget used == 0 after close, got %d", budget.Used())
@@ -772,4 +774,731 @@ func TestSharedInodeBufferInodeWriteAtAndReadOnlyHandleCoherence(t *testing.T) {
 		t.Fatalf("overlay after dual O_APPEND = %q, want %q", got, wantAppend)
 	}
 	assertNoSharedBufs(t, g, budget)
+}
+
+func TestColdHandlePreservedAcrossRenameAndUnlink(t *testing.T) {
+	t.Run("overlay_rename_overwrite", func(t *testing.T) {
+		ctx := context.Background()
+		mock, srv := newMockGitServer(t)
+		const wsID = "ws-cold-rename"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "dst.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: []byte("old"),
+		})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "src.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100755",
+			Content: []byte("new-longer-content"),
+		})
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "close-sync",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		dstAttr, err := g.Lookup(ctx, repoAttr.Ino, "dst.txt")
+		if err != nil {
+			t.Fatalf("Lookup(dst.txt): %v", err)
+		}
+
+		// Cold O_RDONLY open: do NOT call ReadAt/WriteAt before Rename.
+		hOld, err := g.Open(ctx, dstAttr.Ino, uint32(os.O_RDONLY))
+		if err != nil {
+			t.Fatalf("Open(dst.txt): %v", err)
+		}
+
+		if err := g.Rename(ctx, repoAttr.Ino, "src.txt", repoAttr.Ino, "dst.txt", 0); err != nil {
+			t.Fatalf("Rename(src.txt -> dst.txt): %v", err)
+		}
+
+		// Cold handle must read original "old" and expose original attr (size 3, nlink 0).
+		if got := readHandleAll(t, hOld); got != "old" {
+			t.Fatalf("hOld.ReadAt after Rename = %q, want %q", got, "old")
+		}
+		oldStat, err := g.GetAttr(ctx, dstAttr.Ino)
+		if err != nil {
+			t.Fatalf("GetAttr(oldIno) while open: %v", err)
+		}
+		if oldStat.Size != 3 || oldStat.Nlink != 0 || oldStat.Mode != 0o644 {
+			t.Fatalf("GetAttr(oldIno) = %+v, want Size=3 Nlink=0 Mode=0644", oldStat)
+		}
+		if hAttr := hOld.(*gitFile).attr(ctx); hAttr.Size != 3 || hAttr.Nlink != 0 || hAttr.Mode != 0o644 {
+			t.Fatalf("hOld.attr = %+v, want Size=3 Nlink=0 Mode=0644", hAttr)
+		}
+
+		// Lookup("dst.txt") + Open must see the replacement "new-longer-content".
+		newDstAttr, err := g.Lookup(ctx, repoAttr.Ino, "dst.txt")
+		if err != nil {
+			t.Fatalf("Lookup(dst.txt) after Rename: %v", err)
+		}
+		if newDstAttr.Ino == dstAttr.Ino {
+			t.Fatalf("replacement dst.txt reused old inode %d", dstAttr.Ino)
+		}
+		hNew, err := g.Open(ctx, newDstAttr.Ino, uint32(os.O_RDONLY))
+		if err != nil {
+			t.Fatalf("Open(new dst.txt): %v", err)
+		}
+		if got := readHandleAll(t, hNew); got != "new-longer-content" {
+			t.Fatalf("hNew.ReadAt = %q, want %q", got, "new-longer-content")
+		}
+		if err := hNew.Release(ctx); err != nil {
+			t.Fatalf("hNew.Release: %v", err)
+		}
+
+		// Releasing hOld frees the snapshot and drops memory budget back to 0.
+		if err := hOld.Release(ctx); err != nil {
+			t.Fatalf("hOld.Release: %v", err)
+		}
+		if _, err := g.GetAttr(ctx, dstAttr.Ino); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("GetAttr(oldIno) after Release = %v, want ErrNotFound", err)
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
+
+	t.Run("overlay_unlink", func(t *testing.T) {
+		ctx := context.Background()
+		mock, srv := newMockGitServer(t)
+		const wsID = "ws-cold-unlink"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "dst.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100640",
+			Content: []byte("old"),
+		})
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "close-sync",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		dstAttr, err := g.Lookup(ctx, repoAttr.Ino, "dst.txt")
+		if err != nil {
+			t.Fatalf("Lookup(dst.txt): %v", err)
+		}
+
+		// Cold O_RDONLY open: no prior ReadAt/WriteAt before Unlink.
+		hOld, err := g.Open(ctx, dstAttr.Ino, uint32(os.O_RDONLY))
+		if err != nil {
+			t.Fatalf("Open(dst.txt): %v", err)
+		}
+
+		if err := g.Unlink(ctx, repoAttr.Ino, "dst.txt"); err != nil {
+			t.Fatalf("Unlink(dst.txt): %v", err)
+		}
+
+		if _, err := g.Lookup(ctx, repoAttr.Ino, "dst.txt"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("Lookup(dst.txt) after Unlink = %v, want ErrNotFound", err)
+		}
+		if got := readHandleAll(t, hOld); got != "old" {
+			t.Fatalf("hOld.ReadAt after Unlink = %q, want %q", got, "old")
+		}
+		oldStat, err := g.GetAttr(ctx, dstAttr.Ino)
+		if err != nil {
+			t.Fatalf("GetAttr(oldIno) while open after Unlink: %v", err)
+		}
+		if oldStat.Size != 3 || oldStat.Nlink != 0 || oldStat.Mode != 0o640 {
+			t.Fatalf("GetAttr(oldIno) = %+v, want Size=3 Nlink=0 Mode=0640", oldStat)
+		}
+
+		// Creating a new file at the same path while hOld is still open must
+		// not interfere with hOld or vice versa.
+		newAttr, hNew, err := g.Create(ctx, repoAttr.Ino, "dst.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR))
+		if err != nil {
+			t.Fatalf("Create(dst.txt): %v", err)
+		}
+		if _, err := hNew.WriteAt(ctx, 0, []byte("recreated")); err != nil {
+			t.Fatalf("hNew.WriteAt: %v", err)
+		}
+		if err := hNew.Release(ctx); err != nil {
+			t.Fatalf("hNew.Release: %v", err)
+		}
+		if got := readHandleAll(t, hOld); got != "old" {
+			t.Fatalf("hOld.ReadAt after recreate = %q, want %q", got, "old")
+		}
+		if got := string(readAllAt(t, g, newAttr.Ino)); got != "recreated" {
+			t.Fatalf("recreated dst.txt = %q, want %q", got, "recreated")
+		}
+
+		if err := hOld.Release(ctx); err != nil {
+			t.Fatalf("hOld.Release: %v", err)
+		}
+		if _, err := g.GetAttr(ctx, dstAttr.Ino); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("GetAttr(oldIno) after Release = %v, want ErrNotFound", err)
+		}
+		if got := string(readAllAt(t, g, newAttr.Ino)); got != "recreated" {
+			t.Fatalf("recreated dst.txt after hOld.Release = %q, want %q", got, "recreated")
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
+
+	t.Run("head_tree_unlink_and_rename_overwrite", func(t *testing.T) {
+		ctx := context.Background()
+		mock, srv := newMockGitServer(t)
+		localRoot := t.TempDir()
+		const wsID = "ws-cold-head"
+		const headSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		const blob1SHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		const blob2SHA = "cccccccccccccccccccccccccccccccccccccccc"
+
+		mock.addWorkspace(client.GitWorkspace{
+			WorkspaceID: wsID,
+			RootPath:    "/repo",
+			HeadCommit:  headSHA,
+		})
+		mock.setTree(wsID, headSHA, []client.GitTreeNode{
+			{Path: "head_unlink.txt", Kind: "file", Mode: "100644", ObjectSHA: blob1SHA, SizeBytes: 7},
+			{Path: "head_rename.txt", Kind: "file", Mode: "100644", ObjectSHA: blob2SHA, SizeBytes: 7},
+		})
+		if err := gitcache.WriteBlob(ctx, localRoot, wsID, headSHA, blob1SHA, []byte("head-v1")); err != nil {
+			t.Fatalf("WriteBlob 1: %v", err)
+		}
+		if err := gitcache.WriteBlob(ctx, localRoot, wsID, headSHA, blob2SHA, []byte("head-v2")); err != nil {
+			t.Fatalf("WriteBlob 2: %v", err)
+		}
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "src.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: []byte("overlay-replacement"),
+		})
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			LocalRoot:  localRoot,
+			SyncPolicy: "close-sync",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		h1Attr, err := g.Lookup(ctx, repoAttr.Ino, "head_unlink.txt")
+		if err != nil {
+			t.Fatalf("Lookup(head_unlink.txt): %v", err)
+		}
+		h2Attr, err := g.Lookup(ctx, repoAttr.Ino, "head_rename.txt")
+		if err != nil {
+			t.Fatalf("Lookup(head_rename.txt): %v", err)
+		}
+
+		// Cold O_RDONLY handles on HEAD-tree files (never in overlay).
+		hUnlink, err := g.Open(ctx, h1Attr.Ino, uint32(os.O_RDONLY))
+		if err != nil {
+			t.Fatalf("Open(head_unlink.txt): %v", err)
+		}
+		hRename, err := g.Open(ctx, h2Attr.Ino, uint32(os.O_RDONLY))
+		if err != nil {
+			t.Fatalf("Open(head_rename.txt): %v", err)
+		}
+
+		if err := g.Unlink(ctx, repoAttr.Ino, "head_unlink.txt"); err != nil {
+			t.Fatalf("Unlink(head_unlink.txt): %v", err)
+		}
+		if err := g.Rename(ctx, repoAttr.Ino, "src.txt", repoAttr.Ino, "head_rename.txt", 0); err != nil {
+			t.Fatalf("Rename(src.txt -> head_rename.txt): %v", err)
+		}
+
+		if got := readHandleAll(t, hUnlink); got != "head-v1" {
+			t.Fatalf("hUnlink.ReadAt = %q, want %q", got, "head-v1")
+		}
+		if st, err := g.GetAttr(ctx, h1Attr.Ino); err != nil || st.Size != 7 || st.Nlink != 0 {
+			t.Fatalf("GetAttr(head_unlink oldIno) = (%+v, %v), want Size=7 Nlink=0", st, err)
+		}
+		if _, err := g.Lookup(ctx, repoAttr.Ino, "head_unlink.txt"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("Lookup(head_unlink.txt) after Unlink = %v, want ErrNotFound", err)
+		}
+
+		if got := readHandleAll(t, hRename); got != "head-v2" {
+			t.Fatalf("hRename.ReadAt = %q, want %q", got, "head-v2")
+		}
+		if st, err := g.GetAttr(ctx, h2Attr.Ino); err != nil || st.Size != 7 || st.Nlink != 0 {
+			t.Fatalf("GetAttr(head_rename oldIno) = (%+v, %v), want Size=7 Nlink=0", st, err)
+		}
+		replacedAttr, err := g.Lookup(ctx, repoAttr.Ino, "head_rename.txt")
+		if err != nil {
+			t.Fatalf("Lookup(head_rename.txt) after Rename: %v", err)
+		}
+		if got := string(readAllAt(t, g, replacedAttr.Ino)); got != "overlay-replacement" {
+			t.Fatalf("new head_rename.txt = %q, want %q", got, "overlay-replacement")
+		}
+
+		if err := hUnlink.Release(ctx); err != nil {
+			t.Fatalf("hUnlink.Release: %v", err)
+		}
+		if err := hRename.Release(ctx); err != nil {
+			t.Fatalf("hRename.Release: %v", err)
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
+
+	t.Run("empty_file_rename_overwrite", func(t *testing.T) {
+		ctx := context.Background()
+		mock, srv := newMockGitServer(t)
+		const wsID = "ws-cold-empty"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "empty.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: nil,
+		})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "nonempty.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: []byte("non-empty-payload"),
+		})
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "close-sync",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		emptyAttr, err := g.Lookup(ctx, repoAttr.Ino, "empty.txt")
+		if err != nil {
+			t.Fatalf("Lookup(empty.txt): %v", err)
+		}
+
+		hEmpty, err := g.Open(ctx, emptyAttr.Ino, uint32(os.O_RDONLY))
+		if err != nil {
+			t.Fatalf("Open(empty.txt): %v", err)
+		}
+
+		if err := g.Rename(ctx, repoAttr.Ino, "nonempty.txt", repoAttr.Ino, "empty.txt", 0); err != nil {
+			t.Fatalf("Rename(nonempty.txt -> empty.txt): %v", err)
+		}
+
+		// Cold handle on 0-byte empty file must still read 0 bytes, never the replacement.
+		buf := make([]byte, 64)
+		n, err := hEmpty.ReadAt(ctx, 0, buf)
+		if err != nil || n != 0 {
+			t.Fatalf("hEmpty.ReadAt after Rename = (%d, %q, %v), want (0, \"\", nil)", n, string(buf[:n]), err)
+		}
+		if st, err := g.GetAttr(ctx, emptyAttr.Ino); err != nil || st.Size != 0 || st.Nlink != 0 {
+			t.Fatalf("GetAttr(empty oldIno) = (%+v, %v), want Size=0 Nlink=0", st, err)
+		}
+		newAttr, err := g.Lookup(ctx, repoAttr.Ino, "empty.txt")
+		if err != nil {
+			t.Fatalf("Lookup(empty.txt) after Rename: %v", err)
+		}
+		if got := string(readAllAt(t, g, newAttr.Ino)); got != "non-empty-payload" {
+			t.Fatalf("replaced empty.txt = %q, want %q", got, "non-empty-payload")
+		}
+
+		if err := hEmpty.Release(ctx); err != nil {
+			t.Fatalf("hEmpty.Release: %v", err)
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
+
+	t.Run("cold_rdwr_handle_write_after_rename_overwrite", func(t *testing.T) {
+		ctx := context.Background()
+		mock, srv := newMockGitServer(t)
+		const wsID = "ws-cold-rdwr"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "dst.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: []byte("old"),
+		})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "src.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: []byte("new"),
+		})
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "close-sync",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		dstAttr, err := g.Lookup(ctx, repoAttr.Ino, "dst.txt")
+		if err != nil {
+			t.Fatalf("Lookup(dst.txt): %v", err)
+		}
+
+		// Cold O_RDWR handle: no prior read/write before Rename overwrite.
+		hOld, err := g.Open(ctx, dstAttr.Ino, uint32(os.O_RDWR))
+		if err != nil {
+			t.Fatalf("Open(dst.txt O_RDWR): %v", err)
+		}
+		if err := g.Rename(ctx, repoAttr.Ino, "src.txt", repoAttr.Ino, "dst.txt", 0); err != nil {
+			t.Fatalf("Rename: %v", err)
+		}
+
+		if _, err := hOld.WriteAt(ctx, 3, []byte("!")); err != nil {
+			t.Fatalf("hOld.WriteAt after Rename: %v", err)
+		}
+		if got := readHandleAll(t, hOld); got != "old!" {
+			t.Fatalf("hOld.ReadAt = %q, want %q", got, "old!")
+		}
+		if st, err := g.GetAttr(ctx, dstAttr.Ino); err != nil || st.Size != 4 || st.Nlink != 0 {
+			t.Fatalf("GetAttr(oldIno) = (%+v, %v), want Size=4 Nlink=0", st, err)
+		}
+
+		if err := hOld.Flush(ctx); err != nil {
+			t.Fatalf("hOld.Flush: %v", err)
+		}
+		if err := hOld.Fsync(ctx, false); err != nil {
+			t.Fatalf("hOld.Fsync: %v", err)
+		}
+		if err := hOld.Release(ctx); err != nil {
+			t.Fatalf("hOld.Release: %v", err)
+		}
+
+		// Unlinked O_RDWR handle must NEVER clobber the replacement "new".
+		ov := mock.overlaySnapshot(wsID)
+		if got := string(ov["dst.txt"].Content); got != "new" {
+			t.Fatalf("remote overlay dst.txt = %q, want %q", got, "new")
+		}
+		curDst, err := g.Lookup(ctx, repoAttr.Ino, "dst.txt")
+		if err != nil || string(readAllAt(t, g, curDst.Ino)) != "new" {
+			t.Fatalf("local dst.txt after hOld.Release = (%+v, %v)", curDst, err)
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
+
+	t.Run("inner_base_cold_handle_rename_overwrite", func(t *testing.T) {
+		ctx := context.Background()
+		mock, srv := newMockGitServer(t)
+		mem := inofs.NewMemFS()
+		const wsID = "ws-cold-inner"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+
+		repoMem, err := mem.Mkdir(ctx, inofs.RootIno, "repo", 0o755)
+		if err != nil {
+			t.Fatalf("mem.Mkdir: %v", err)
+		}
+		_, mf, err := mem.Create(ctx, repoMem.Ino, "inner.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR))
+		if err != nil {
+			t.Fatalf("mem.Create: %v", err)
+		}
+		if _, err := mf.WriteAt(ctx, 0, []byte("from-inner")); err != nil {
+			t.Fatalf("mem.WriteAt: %v", err)
+		}
+		if err := mf.Release(ctx); err != nil {
+			t.Fatalf("mem.Release: %v", err)
+		}
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "src.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: []byte("overlay-new"),
+		})
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(mem, Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "close-sync",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		innerAttr, err := g.Lookup(ctx, repoAttr.Ino, "inner.txt")
+		if err != nil {
+			t.Fatalf("Lookup(inner.txt): %v", err)
+		}
+
+		hOld, err := g.Open(ctx, innerAttr.Ino, uint32(os.O_RDONLY))
+		if err != nil {
+			t.Fatalf("Open(inner.txt): %v", err)
+		}
+		if err := g.Rename(ctx, repoAttr.Ino, "src.txt", repoAttr.Ino, "inner.txt", 0); err != nil {
+			t.Fatalf("Rename: %v", err)
+		}
+
+		if got := readHandleAll(t, hOld); got != "from-inner" {
+			t.Fatalf("hOld.ReadAt = %q, want %q", got, "from-inner")
+		}
+		if st, err := g.GetAttr(ctx, innerAttr.Ino); err != nil || st.Size != 10 || st.Nlink != 0 {
+			t.Fatalf("GetAttr(oldIno) = (%+v, %v), want Size=10 Nlink=0", st, err)
+		}
+		newAttr, err := g.Lookup(ctx, repoAttr.Ino, "inner.txt")
+		if err != nil || string(readAllAt(t, g, newAttr.Ino)) != "overlay-new" {
+			t.Fatalf("replacement inner.txt = (%+v, %v)", newAttr, err)
+		}
+
+		if err := hOld.Release(ctx); err != nil {
+			t.Fatalf("hOld.Release: %v", err)
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
+
+	t.Run("concurrent_open_read_rename_unlink_race", func(t *testing.T) {
+		ctx := context.Background()
+		mock, srv := newMockGitServer(t)
+		const wsID = "ws-cold-race"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "close-sync",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+
+		for iter := 0; iter < 16; iter++ {
+			oldContent := fmt.Sprintf("old-content-%02d", iter)
+			newContent := fmt.Sprintf("new-replacement-payload-%02d", iter)
+
+			dstAttr, fDst, err := g.Create(ctx, repoAttr.Ino, "target.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR|os.O_TRUNC))
+			if err != nil {
+				t.Fatalf("iter %d Create target: %v", iter, err)
+			}
+			if _, err := fDst.WriteAt(ctx, 0, []byte(oldContent)); err != nil {
+				t.Fatalf("iter %d Write target: %v", iter, err)
+			}
+			if err := fDst.Release(ctx); err != nil {
+				t.Fatalf("iter %d Release target: %v", iter, err)
+			}
+
+			_, fSrc, err := g.Create(ctx, repoAttr.Ino, "source.txt", 0o644, uint32(os.O_CREATE|os.O_RDWR|os.O_TRUNC))
+			if err != nil {
+				t.Fatalf("iter %d Create source: %v", iter, err)
+			}
+			if _, err := fSrc.WriteAt(ctx, 0, []byte(newContent)); err != nil {
+				t.Fatalf("iter %d Write source: %v", iter, err)
+			}
+			if err := fSrc.Release(ctx); err != nil {
+				t.Fatalf("iter %d Release source: %v", iter, err)
+			}
+
+			// One guaranteed cold handle opened before mutation.
+			hCold, err := g.Open(ctx, dstAttr.Ino, uint32(os.O_RDONLY))
+			if err != nil {
+				t.Fatalf("iter %d Open cold: %v", iter, err)
+			}
+
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+			for r := 0; r < 3; r++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-startCh
+					h, oerr := g.Open(ctx, dstAttr.Ino, uint32(os.O_RDONLY))
+					if oerr != nil {
+						if !errors.Is(oerr, inofs.ErrNotFound) {
+							t.Errorf("iter %d concurrent Open err = %v", iter, oerr)
+						}
+						return
+					}
+					got := readHandleAll(t, h)
+					if got != oldContent {
+						t.Errorf("iter %d racing handle read %q, want %q", iter, got, oldContent)
+					}
+					_, _ = g.GetAttr(ctx, dstAttr.Ino)
+					if rerr := h.Release(ctx); rerr != nil {
+						t.Errorf("iter %d racing Release: %v", iter, rerr)
+					}
+				}()
+			}
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				if iter%2 == 0 {
+					if err := g.Rename(ctx, repoAttr.Ino, "source.txt", repoAttr.Ino, "target.txt", 0); err != nil {
+						t.Errorf("iter %d Rename: %v", iter, err)
+					}
+				} else {
+					if err := g.Unlink(ctx, repoAttr.Ino, "target.txt"); err != nil {
+						t.Errorf("iter %d Unlink: %v", iter, err)
+					}
+				}
+			}()
+
+			close(startCh)
+			wg.Wait()
+
+			if got := readHandleAll(t, hCold); got != oldContent {
+				t.Fatalf("iter %d hCold.ReadAt = %q, want %q", iter, got, oldContent)
+			}
+			if st, err := g.GetAttr(ctx, dstAttr.Ino); err != nil || st.Size != int64(len(oldContent)) || st.Nlink != 0 {
+				t.Fatalf("iter %d GetAttr(oldIno) = (%+v, %v), want Size=%d Nlink=0", iter, st, err, len(oldContent))
+			}
+			if err := hCold.Release(ctx); err != nil {
+				t.Fatalf("iter %d hCold.Release: %v", iter, err)
+			}
+
+			// Clean up remaining file(s) before next iteration.
+			_ = g.Unlink(ctx, repoAttr.Ino, "target.txt")
+			_ = g.Unlink(ctx, repoAttr.Ino, "source.txt")
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
+
+	t.Run("failed_unlink_preserves_linked_state_and_frees_budget_on_release", func(t *testing.T) {
+		ctx := context.Background()
+		mock := &mockGitServer{
+			trees:    make(map[string]map[string][]client.GitTreeNode),
+			overlays: make(map[string]map[string]client.GitOverlayEntry),
+			states:   make(map[string]client.GitState),
+			packs:    make(map[string][]client.GitObjectPack),
+		}
+		const wsID = "ws-cold-fail-unlink"
+		mock.addWorkspace(client.GitWorkspace{WorkspaceID: wsID, RootPath: "/repo"})
+		mock.setOverlay(wsID, client.GitOverlayEntry{
+			Path:    "keep.txt",
+			Op:      "upsert",
+			Kind:    "file",
+			Mode:    "100644",
+			Content: []byte("still-here"),
+		})
+
+		var failOverlay atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/overlay") && failOverlay.Load() {
+				http.Error(w, "overlay unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			mock.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		budget := membudget.New(16<<20, membudget.ModeEnforce, nil)
+		g, err := New(inofs.NewMemFS(), Config{
+			Client:     client.New(srv.URL, ""),
+			SyncPolicy: "close-sync",
+			Budget:     budget,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := g.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = g.Stop(ctx) }()
+
+		repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatalf("Lookup(repo): %v", err)
+		}
+		keepAttr, err := g.Lookup(ctx, repoAttr.Ino, "keep.txt")
+		if err != nil {
+			t.Fatalf("Lookup(keep.txt): %v", err)
+		}
+
+		hCold, err := g.Open(ctx, keepAttr.Ino, uint32(os.O_RDONLY))
+		if err != nil {
+			t.Fatalf("Open(keep.txt): %v", err)
+		}
+
+		failOverlay.Store(true)
+		if err := g.Unlink(ctx, repoAttr.Ino, "keep.txt"); err == nil {
+			t.Fatal("expected Unlink to fail while overlay endpoint returns 503")
+		}
+		failOverlay.Store(false)
+
+		if st, err := g.Lookup(ctx, repoAttr.Ino, "keep.txt"); err != nil || st.Ino != keepAttr.Ino || st.Nlink != 1 || st.Size != 10 {
+			t.Fatalf("Lookup after failed Unlink = (%+v, %v), want Ino=%d Nlink=1 Size=10", st, err, keepAttr.Ino)
+		}
+		if got := readHandleAll(t, hCold); got != "still-here" {
+			t.Fatalf("hCold.ReadAt after failed Unlink = %q, want %q", got, "still-here")
+		}
+		if err := hCold.Release(ctx); err != nil {
+			t.Fatalf("hCold.Release: %v", err)
+		}
+		assertNoSharedBufs(t, g, budget)
+	})
 }

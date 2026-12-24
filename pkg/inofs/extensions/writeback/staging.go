@@ -54,7 +54,7 @@ func newStageOpID() string {
 }
 
 const (
-	walVersion      uint16 = 2
+	walVersion      uint16 = 3
 	walHeaderBytes         = 16
 	walMaxSegBytes         = 4 * 1024 * 1024
 	walMaxStringLen        = 64 * 1024
@@ -62,17 +62,19 @@ const (
 	stageKindNode   uint8 = 1
 	stageKindCreate uint8 = 2
 
-	stageFlagHasTruncate    uint32 = 1 << 0
-	stageFlagHasPendingSize uint32 = 1 << 1
-	stageFlagHasMode        uint32 = 1 << 2
-	stageFlagHasUID         uint32 = 1 << 3
-	stageFlagHasGID         uint32 = 1 << 4
-	stageFlagHasAtime       uint32 = 1 << 5
-	stageFlagHasMtime       uint32 = 1 << 6
-	stageFlagHasCtime       uint32 = 1 << 7
-	stageFlagKillSUIDGID    uint32 = 1 << 8
-	stageFlagExclusive      uint32 = 1 << 9
-	stageFlagHasBaseRev     uint32 = 1 << 10
+	stageFlagHasTruncate      uint32 = 1 << 0
+	stageFlagHasPendingSize   uint32 = 1 << 1
+	stageFlagHasMode          uint32 = 1 << 2
+	stageFlagHasUID           uint32 = 1 << 3
+	stageFlagHasGID           uint32 = 1 << 4
+	stageFlagHasAtime         uint32 = 1 << 5
+	stageFlagHasMtime         uint32 = 1 << 6
+	stageFlagHasCtime         uint32 = 1 << 7
+	stageFlagKillSUIDGID      uint32 = 1 << 8
+	stageFlagExclusive        uint32 = 1 << 9
+	stageFlagHasBaseRev       uint32 = 1 << 10
+	stageFlagHasPrior         uint32 = 1 << 11
+	stagePriorFlagHasBaseSize uint32 = 1 << 12
 )
 
 // RecoveryStats summarizes the outcome of WAL crash-recovery replay.
@@ -103,12 +105,39 @@ type stageRecordMeta struct {
 	Ctime        time.Time
 	BaseRevision int64
 	OpID         string
+
+	// Optional in-flight predecessor provenance (WAL v3, stageFlagHasPrior).
+	PriorOpID         string
+	PriorFlags        uint32
+	PriorLogicalSize  int64
+	PriorTruncateSize int64
+	PriorBaseSize     int64
 }
 
 func (m stageRecordMeta) hasTruncate() bool    { return m.Flags&stageFlagHasTruncate != 0 }
 func (m stageRecordMeta) hasPendingSize() bool { return m.Flags&stageFlagHasPendingSize != 0 }
 func (m stageRecordMeta) hasBaseRevision() bool {
 	return m.Flags&stageFlagHasBaseRev != 0 && m.BaseRevision > 0
+}
+func (m stageRecordMeta) hasPrior() bool {
+	return m.Flags&stageFlagHasPrior != 0 && m.PriorOpID != ""
+}
+func (m stageRecordMeta) priorHasTruncate() bool {
+	return m.PriorFlags&stageFlagHasTruncate != 0
+}
+func (m stageRecordMeta) priorHasPendingSize() bool {
+	return m.PriorFlags&stageFlagHasPendingSize != 0
+}
+func (m stageRecordMeta) priorHasBaseSize() bool {
+	return m.PriorFlags&stagePriorFlagHasBaseSize != 0 && m.PriorBaseSize >= 0
+}
+func (m *stageRecordMeta) clearPrior() {
+	m.Flags &^= stageFlagHasPrior
+	m.PriorOpID = ""
+	m.PriorFlags = 0
+	m.PriorLogicalSize = 0
+	m.PriorTruncateSize = 0
+	m.PriorBaseSize = 0
 }
 
 func (m stageRecordMeta) setAttrRequest() (inofs.SetAttrRequest, bool) {
@@ -192,12 +221,81 @@ func openStageStore(dir string, log *zap.Logger) (*stageStore, error) {
 // from RAM and/or spill files without loading large files into memory.
 // Returns the basename of the newly committed .wal file.
 func (s *stageStore) PersistStream(meta stageRecordMeta, refs []spanRef) (string, error) {
-	return s.persistStream(meta, refs, true)
+	return s.persistStreamWithPrior(meta, nil, refs, true)
 }
 
 func (s *stageStore) persistStream(meta stageRecordMeta, refs []spanRef, syncNow bool) (string, error) {
+	return s.persistStreamWithPrior(meta, nil, refs, syncNow)
+}
+
+func writeStageSegments(mw io.Writer, refs []spanRef) error {
+	// Count segments after splitting any span larger than walMaxSegBytes.
+	var segCount uint64
+	for _, r := range refs {
+		if r.length <= 0 {
+			continue
+		}
+		segCount += uint64((r.length + walMaxSegBytes - 1) / walMaxSegBytes)
+	}
+	if err := writeUint32(mw, uint32(segCount)); err != nil {
+		return fmt.Errorf("write stage segment count: %w", err)
+	}
+
+	var (
+		copyPB  = pooledBuf{class: -1}
+		copyBuf []byte
+	)
+	defer func() {
+		ioBufPool.put(copyPB)
+	}()
+	var segHdr [12]byte
+	for _, r := range refs {
+		pos := r.start
+		rem := r.length
+		srcOff := int64(0)
+		for rem > 0 {
+			step := min(rem, int64(walMaxSegBytes))
+			binary.LittleEndian.PutUint64(segHdr[0:8], uint64(pos))
+			binary.LittleEndian.PutUint32(segHdr[8:12], uint32(step))
+			if _, err := mw.Write(segHdr[:]); err != nil {
+				return fmt.Errorf("write stage segment header: %w", err)
+			}
+			if r.spill != nil {
+				if copyBuf == nil {
+					copyPB, copyBuf = ioBufPool.get(walStreamChunk)
+				}
+				chunkRem := step
+				chunkOff := r.fileOff + srcOff
+				for chunkRem > 0 {
+					n := min(chunkRem, int64(len(copyBuf)))
+					if err := r.spill.readAt(chunkOff, copyBuf[:n]); err != nil {
+						return fmt.Errorf("read spill for stage: %w", err)
+					}
+					if _, err := mw.Write(copyBuf[:n]); err != nil {
+						return fmt.Errorf("write spill stage payload: %w", err)
+					}
+					chunkOff += n
+					chunkRem -= n
+				}
+			} else if step > 0 {
+				if _, err := mw.Write(r.data[srcOff : srcOff+step]); err != nil {
+					return fmt.Errorf("write ram stage payload: %w", err)
+				}
+			}
+			pos += step
+			srcOff += step
+			rem -= step
+		}
+	}
+	return nil
+}
+
+func (s *stageStore) persistStreamWithPrior(meta stageRecordMeta, priorRefs, refs []spanRef, syncNow bool) (string, error) {
 	if s == nil {
 		return "", nil
+	}
+	if !meta.hasPrior() {
+		meta.clearPrior()
 	}
 	seq := s.seq.Add(1)
 	name := fmt.Sprintf("%020d-%08d.wal", time.Now().UnixNano(), seq)
@@ -242,68 +340,17 @@ func (s *stageStore) persistStream(meta stageRecordMeta, refs []spanRef, syncNow
 		return "", fmt.Errorf("write stage metadata: %w", err)
 	}
 
-	// Count segments after splitting any span larger than walMaxSegBytes.
-	var segCount uint64
-	for _, r := range refs {
-		if r.length <= 0 {
-			continue
+	// Write predecessor segments BEFORE main merged segments so the WAL file
+	// always terminates with the latest main payload bytes.
+	if meta.hasPrior() {
+		if err := writeStageSegments(mw, priorRefs); err != nil {
+			cleanupTmp()
+			return "", err
 		}
-		segCount += uint64((r.length + walMaxSegBytes - 1) / walMaxSegBytes)
 	}
-	if err := writeUint32(mw, uint32(segCount)); err != nil {
+	if err := writeStageSegments(mw, refs); err != nil {
 		cleanupTmp()
-		return "", fmt.Errorf("write stage segment count: %w", err)
-	}
-
-	var (
-		copyPB  = pooledBuf{class: -1}
-		copyBuf []byte
-	)
-	defer func() {
-		ioBufPool.put(copyPB)
-	}()
-	var segHdr [12]byte
-	for _, r := range refs {
-		pos := r.start
-		rem := r.length
-		srcOff := int64(0)
-		for rem > 0 {
-			step := min(rem, int64(walMaxSegBytes))
-			binary.LittleEndian.PutUint64(segHdr[0:8], uint64(pos))
-			binary.LittleEndian.PutUint32(segHdr[8:12], uint32(step))
-			if _, err := mw.Write(segHdr[:]); err != nil {
-				cleanupTmp()
-				return "", fmt.Errorf("write stage segment header: %w", err)
-			}
-			if r.spill != nil {
-				if copyBuf == nil {
-					copyPB, copyBuf = ioBufPool.get(walStreamChunk)
-				}
-				chunkRem := step
-				chunkOff := r.fileOff + srcOff
-				for chunkRem > 0 {
-					n := min(chunkRem, int64(len(copyBuf)))
-					if err := r.spill.readAt(chunkOff, copyBuf[:n]); err != nil {
-						cleanupTmp()
-						return "", fmt.Errorf("read spill for stage: %w", err)
-					}
-					if _, err := mw.Write(copyBuf[:n]); err != nil {
-						cleanupTmp()
-						return "", fmt.Errorf("write spill stage payload: %w", err)
-					}
-					chunkOff += n
-					chunkRem -= n
-				}
-			} else if step > 0 {
-				if _, err := mw.Write(r.data[srcOff : srcOff+step]); err != nil {
-					cleanupTmp()
-					return "", fmt.Errorf("write ram stage payload: %w", err)
-				}
-			}
-			pos += step
-			srcOff += step
-			rem -= step
-		}
+		return "", err
 	}
 
 	if err := bw.Flush(); err != nil {
@@ -568,15 +615,21 @@ func (s *stageStore) quarantine(name string) {
 
 /* Streaming WAL Reader and Validator */
 
+type walSegCursor struct {
+	count      uint32
+	read       uint32
+	hasPending bool
+	pendingOff int64
+	pendingRem int
+}
+
 type walReader struct {
-	f             *os.File
-	br            *bufio.Reader
-	meta          stageRecordMeta
-	segCount      uint32
-	segsRead      uint32
-	hasPendingHdr bool
-	pendingOff    int64
-	pendingLen    int
+	f         *os.File
+	br        *bufio.Reader
+	meta      stageRecordMeta
+	prior     walSegCursor
+	priorDone bool
+	main      walSegCursor
 }
 
 func (s *stageStore) verifyAndOpen(name string) (*walReader, error) {
@@ -627,17 +680,29 @@ func (s *stageStore) verifyAndOpen(name string) (*walReader, error) {
 	if err != nil {
 		return closeOnErr(fmt.Errorf("%w: metadata: %v", errCorruptWAL, err))
 	}
-	segCount, err := readUint32(br)
-	if err != nil {
-		return closeOnErr(fmt.Errorf("%w: segment count: %v", errCorruptWAL, err))
+
+	rd := &walReader{
+		f:    f,
+		br:   br,
+		meta: meta,
+	}
+	if ver >= 3 && meta.Flags&stageFlagHasPrior != 0 {
+		priorSegCount, err := readUint32(br)
+		if err != nil {
+			return closeOnErr(fmt.Errorf("%w: prior segment count: %v", errCorruptWAL, err))
+		}
+		rd.prior.count = priorSegCount
+		rd.priorDone = false
+	} else {
+		segCount, err := readUint32(br)
+		if err != nil {
+			return closeOnErr(fmt.Errorf("%w: segment count: %v", errCorruptWAL, err))
+		}
+		rd.main.count = segCount
+		rd.priorDone = true
 	}
 
-	return &walReader{
-		f:        f,
-		br:       br,
-		meta:     meta,
-		segCount: segCount,
-	}, nil
+	return rd, nil
 }
 
 func (r *walReader) close() {
@@ -647,11 +712,16 @@ func (r *walReader) close() {
 	}
 }
 
-func (r *walReader) readNextBatch(maxBatchBytes int) ([]inofs.WriteSegment, []pooledBuf, int64, bool, error) {
+func readNextBatchFrom(
+	br *bufio.Reader,
+	cur *walSegCursor,
+	maxBatchBytes int,
+	checkEOF bool,
+) ([]inofs.WriteSegment, []pooledBuf, int64, bool, error) {
 	if maxBatchBytes < 4096 {
 		maxBatchBytes = 4096
 	}
-	maxSegCoalesce := min(maxBatchBytes, walMaxSegBytes)
+	maxSegCoalesce := min(maxBatchBytes, maxMergeSpanBytes)
 	var (
 		batch      []inofs.WriteSegment
 		rented     []pooledBuf
@@ -659,93 +729,190 @@ func (r *walReader) readNextBatch(maxBatchBytes int) ([]inofs.WriteSegment, []po
 		segHdr     [12]byte
 	)
 
-	for r.segsRead < r.segCount {
+	for cur.read < cur.count || cur.hasPending {
+		if batchBytes >= maxBatchBytes {
+			return batch, rented, int64(batchBytes), false, nil
+		}
+
 		var (
-			off    int64
-			segLen int
+			off int64
+			rem int
 		)
-		if r.hasPendingHdr {
-			off = r.pendingOff
-			segLen = r.pendingLen
+		if cur.hasPending {
+			off = cur.pendingOff
+			rem = cur.pendingRem
 		} else {
-			if _, err := io.ReadFull(r.br, segHdr[:]); err != nil {
+			if _, err := io.ReadFull(br, segHdr[:]); err != nil {
 				releasePooledBufs(rented)
 				return nil, nil, 0, false, fmt.Errorf("%w: segment header: %v", errCorruptWAL, err)
 			}
 			off = int64(binary.LittleEndian.Uint64(segHdr[0:8]))
-			segLen = int(binary.LittleEndian.Uint32(segHdr[8:12]))
+			segLen := int(binary.LittleEndian.Uint32(segHdr[8:12]))
 			if off < 0 || segLen < 0 || segLen > walMaxSegBytes {
 				releasePooledBufs(rented)
 				return nil, nil, 0, false, fmt.Errorf("%w: invalid segment off=%d len=%d", errCorruptWAL, off, segLen)
 			}
-		}
-
-		if batchBytes > 0 && batchBytes+segLen > maxBatchBytes {
-			r.hasPendingHdr = true
-			r.pendingOff = off
-			r.pendingLen = segLen
-			return batch, rented, int64(batchBytes), false, nil
-		}
-		r.hasPendingHdr = false
-
-		if n := len(batch); n > 0 && batch[n-1].Offset+int64(len(batch[n-1].Data)) == off &&
-			len(batch[n-1].Data)+segLen <= maxSegCoalesce {
-			last := &batch[n-1]
-			oldLen := len(last.Data)
-			needLen := oldLen + segLen
-			if needLen <= cap(last.Data) {
-				dst := last.Data[:needLen]
-				if segLen > 0 {
-					if _, err := io.ReadFull(r.br, dst[oldLen:needLen]); err != nil {
-						releasePooledBufs(rented)
-						return nil, nil, 0, false, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
-					}
-				}
-				last.Data = dst
-			} else {
-				pb, dst := ioBufPool.get(needLen)
-				rented = append(rented, pb)
-				copy(dst[:oldLen], last.Data)
-				if segLen > 0 {
-					if _, err := io.ReadFull(r.br, dst[oldLen:needLen]); err != nil {
-						releasePooledBufs(rented)
-						return nil, nil, 0, false, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
-					}
-				}
-				last.Data = dst[:needLen]
+			if segLen == 0 {
+				cur.read++
+				continue
 			}
+			rem = segLen
+		}
+
+		space := maxBatchBytes - batchBytes
+
+		// Coalesce adjacent segments up to min(space, maxSegCoalesce-len(last.Data)),
+		// matching streamSpanRefBatches batch/segment boundaries exactly.
+		if n := len(batch); n > 0 && batch[n-1].Offset+int64(len(batch[n-1].Data)) == off {
+			mergeRoom := maxSegCoalesce - len(batch[n-1].Data)
+			if mergeRoom > 0 {
+				step := min(rem, min(space, mergeRoom))
+				last := &batch[n-1]
+				oldLen := len(last.Data)
+				needLen := oldLen + step
+				if needLen <= cap(last.Data) {
+					dst := last.Data[:needLen]
+					if _, err := io.ReadFull(br, dst[oldLen:needLen]); err != nil {
+						releasePooledBufs(rented)
+						return nil, nil, 0, false, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
+					}
+					last.Data = dst
+				} else {
+					pb, dst := ioBufPool.get(needLen)
+					rented = append(rented, pb)
+					copy(dst[:oldLen], last.Data)
+					if _, err := io.ReadFull(br, dst[oldLen:needLen]); err != nil {
+						releasePooledBufs(rented)
+						return nil, nil, 0, false, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
+					}
+					last.Data = dst[:needLen]
+				}
+				off += int64(step)
+				rem -= step
+				batchBytes += step
+				if rem > 0 {
+					cur.hasPending = true
+					cur.pendingOff = off
+					cur.pendingRem = rem
+				} else {
+					cur.hasPending = false
+					cur.read++
+				}
+				continue
+			}
+		}
+
+		step := min(rem, min(space, maxSegCoalesce))
+		pb, data := ioBufPool.get(step)
+		rented = append(rented, pb)
+		if _, err := io.ReadFull(br, data); err != nil {
+			releasePooledBufs(rented)
+			return nil, nil, 0, false, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
+		}
+		batch = append(batch, inofs.WriteSegment{Offset: off, Data: data})
+		off += int64(step)
+		rem -= step
+		batchBytes += step
+		if rem > 0 {
+			cur.hasPending = true
+			cur.pendingOff = off
+			cur.pendingRem = rem
 		} else {
-			pb, data := ioBufPool.get(segLen)
-			rented = append(rented, pb)
-			if segLen > 0 {
-				if _, err := io.ReadFull(r.br, data); err != nil {
-					releasePooledBufs(rented)
-					return nil, nil, 0, false, fmt.Errorf("%w: segment payload: %v", errCorruptWAL, err)
-				}
-			}
-			batch = append(batch, inofs.WriteSegment{Offset: off, Data: data})
+			cur.hasPending = false
+			cur.read++
 		}
-
-		r.segsRead++
-		batchBytes += segLen
 	}
 
-	// Ensure no trailing unparsed bytes remain after the last declared segment.
-	var extra [1]byte
-	if n, err := r.br.Read(extra[:]); n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
-		releasePooledBufs(rented)
-		return nil, nil, 0, false, fmt.Errorf("%w: trailing bytes after segments", errCorruptWAL)
+	if checkEOF {
+		// Ensure no trailing unparsed bytes remain after the last declared segment.
+		var extra [1]byte
+		if n, err := br.Read(extra[:]); n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
+			releasePooledBufs(rented)
+			return nil, nil, 0, false, fmt.Errorf("%w: trailing bytes after segments", errCorruptWAL)
+		}
 	}
 
 	return batch, rented, int64(batchBytes), true, nil
 }
 
+func (r *walReader) readNextPriorBatch(maxBatchBytes int) ([]inofs.WriteSegment, []pooledBuf, int64, bool, error) {
+	if r.priorDone {
+		return nil, nil, 0, true, nil
+	}
+	batch, rented, nBytes, final, err := readNextBatchFrom(r.br, &r.prior, maxBatchBytes, false)
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
+	if final {
+		segCount, serr := readUint32(r.br)
+		if serr != nil {
+			releasePooledBufs(rented)
+			return nil, nil, 0, false, fmt.Errorf("%w: segment count: %v", errCorruptWAL, serr)
+		}
+		r.main.count = segCount
+		r.priorDone = true
+	}
+	return batch, rented, nBytes, final, nil
+}
+
+func (r *walReader) skipRemainingPrior() error {
+	if r.priorDone {
+		return nil
+	}
+	if r.prior.hasPending {
+		if _, err := io.CopyN(io.Discard, r.br, int64(r.prior.pendingRem)); err != nil {
+			return fmt.Errorf("%w: skip prior payload: %v", errCorruptWAL, err)
+		}
+		r.prior.hasPending = false
+		r.prior.read++
+	}
+	var segHdr [12]byte
+	for r.prior.read < r.prior.count {
+		if _, err := io.ReadFull(r.br, segHdr[:]); err != nil {
+			return fmt.Errorf("%w: skip prior header: %v", errCorruptWAL, err)
+		}
+		off := int64(binary.LittleEndian.Uint64(segHdr[0:8]))
+		segLen := int(binary.LittleEndian.Uint32(segHdr[8:12]))
+		if off < 0 || segLen < 0 || segLen > walMaxSegBytes {
+			return fmt.Errorf("%w: invalid prior segment off=%d len=%d", errCorruptWAL, off, segLen)
+		}
+		if segLen > 0 {
+			if _, err := io.CopyN(io.Discard, r.br, int64(segLen)); err != nil {
+				return fmt.Errorf("%w: skip prior payload: %v", errCorruptWAL, err)
+			}
+		}
+		r.prior.read++
+	}
+	segCount, err := readUint32(r.br)
+	if err != nil {
+		return fmt.Errorf("%w: segment count: %v", errCorruptWAL, err)
+	}
+	r.main.count = segCount
+	r.priorDone = true
+	return nil
+}
+
+func (r *walReader) readNextBatch(maxBatchBytes int) ([]inofs.WriteSegment, []pooledBuf, int64, bool, error) {
+	if !r.priorDone {
+		if err := r.skipRemainingPrior(); err != nil {
+			return nil, nil, 0, false, err
+		}
+	}
+	return readNextBatchFrom(r.br, &r.main, maxBatchBytes, true)
+}
+
 // persistFromReader atomically writes and fsyncs a new WAL record with meta,
-// streaming all remaining unread segments from rd directly to disk without
+// streaming all remaining unread main segments from rd directly to disk without
 // buffering the full payload in RAM.
 func (s *stageStore) persistFromReader(meta stageRecordMeta, rd *walReader, syncNow bool) (string, error) {
 	if s == nil {
 		return "", nil
+	}
+	meta.clearPrior()
+	if rd != nil && !rd.priorDone {
+		if err := rd.skipRemainingPrior(); err != nil {
+			return "", err
+		}
 	}
 	seq := s.seq.Add(1)
 	name := fmt.Sprintf("%020d-%08d.wal", time.Now().UnixNano(), seq)
@@ -788,8 +955,8 @@ func (s *stageStore) persistFromReader(meta stageRecordMeta, rd *walReader, sync
 	}
 
 	var remCount uint32
-	if rd != nil && rd.segsRead < rd.segCount {
-		remCount = rd.segCount - rd.segsRead
+	if rd != nil && rd.main.read < rd.main.count {
+		remCount = rd.main.count - rd.main.read
 	}
 	if err := writeUint32(mw, remCount); err != nil {
 		cleanupTmp()
@@ -806,10 +973,10 @@ func (s *stageStore) persistFromReader(meta stageRecordMeta, rd *walReader, sync
 					off    int64
 					segLen int
 				)
-				if rd.hasPendingHdr {
-					off = rd.pendingOff
-					segLen = rd.pendingLen
-					rd.hasPendingHdr = false
+				if rd.main.hasPending {
+					off = rd.main.pendingOff
+					segLen = rd.main.pendingRem
+					rd.main.hasPending = false
 				} else {
 					if _, err := io.ReadFull(rd.br, segHdr[:]); err != nil {
 						cleanupTmp()
@@ -841,7 +1008,7 @@ func (s *stageStore) persistFromReader(meta stageRecordMeta, rd *walReader, sync
 					}
 					rem -= n
 				}
-				rd.segsRead++
+				rd.main.read++
 			}
 		}
 		var extra [1]byte
@@ -991,7 +1158,29 @@ func writeStageMeta(w io.Writer, m stageRecordMeta) error {
 	if _, err := w.Write(revBuf[:]); err != nil {
 		return err
 	}
-	return writeString(w, m.OpID)
+	if err := writeString(w, m.OpID); err != nil {
+		return err
+	}
+	if m.Flags&stageFlagHasPrior != 0 {
+		if m.Kind != stageKindNode {
+			return errors.New("prior provenance only valid for node WAL")
+		}
+		if m.PriorOpID == "" {
+			return errors.New("empty prior_op_id in WAL")
+		}
+		if err := writeString(w, m.PriorOpID); err != nil {
+			return err
+		}
+		var priorFixed [28]byte
+		binary.LittleEndian.PutUint32(priorFixed[0:4], m.PriorFlags)
+		binary.LittleEndian.PutUint64(priorFixed[4:12], uint64(m.PriorLogicalSize))
+		binary.LittleEndian.PutUint64(priorFixed[12:20], uint64(m.PriorTruncateSize))
+		binary.LittleEndian.PutUint64(priorFixed[20:28], uint64(m.PriorBaseSize))
+		if _, err := w.Write(priorFixed[:]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func readStageMeta(r io.Reader, kind uint8, version uint16) (stageRecordMeta, error) {
@@ -1062,6 +1251,33 @@ func readStageMeta(r io.Reader, kind uint8, version uint16) (stageRecordMeta, er
 		var err error
 		if m.OpID, err = readString(r); err != nil {
 			return m, err
+		}
+	}
+	if m.Flags&stageFlagHasPrior != 0 {
+		if version < 3 {
+			return m, fmt.Errorf("prior flag unsupported in WAL version %d", version)
+		}
+		if kind != stageKindNode {
+			return m, errors.New("prior provenance only valid for node WAL")
+		}
+		var err error
+		if m.PriorOpID, err = readString(r); err != nil {
+			return m, err
+		}
+		if m.PriorOpID == "" {
+			return m, errors.New("empty prior_op_id in WAL")
+		}
+		var priorFixed [28]byte
+		if _, err := io.ReadFull(r, priorFixed[:]); err != nil {
+			return m, err
+		}
+		m.PriorFlags = binary.LittleEndian.Uint32(priorFixed[0:4])
+		m.PriorLogicalSize = int64(binary.LittleEndian.Uint64(priorFixed[4:12]))
+		m.PriorTruncateSize = int64(binary.LittleEndian.Uint64(priorFixed[12:20]))
+		m.PriorBaseSize = int64(binary.LittleEndian.Uint64(priorFixed[20:28]))
+		if m.PriorLogicalSize < 0 || (m.priorHasTruncate() && m.PriorTruncateSize < 0) ||
+			(m.priorHasBaseSize() && m.PriorBaseSize < 0) {
+			return m, errors.New("negative prior size in node WAL")
 		}
 	}
 	return m, nil
@@ -1187,6 +1403,24 @@ func wrapRecoveryErr(err error) error {
 	return err
 }
 
+func (w *FS) wrapNodeWriteErr(ctx context.Context, targetIno uint64, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, inofs.ErrNotFound) {
+		deleted, verr := w.verifyRemoteDeleted(ctx, targetIno)
+		if deleted {
+			return err
+		}
+		return verr
+	}
+	return wrapRecoveryErr(err)
+}
+
+func isExtentAttr(a inofs.Attr) bool {
+	return a.StorageType == "extent" || a.ContentLayout == "extent"
+}
+
 func (w *FS) checkpointWAL(
 	currentName string,
 	rd *walReader,
@@ -1232,14 +1466,14 @@ func (w *FS) replayWALRecord(
 			if errors.Is(err, inofs.ErrExist) {
 				return 0, name, fmt.Errorf("%w: %w", ErrRecoveryConflict, inofs.ErrExist)
 			}
-			return 0, name, wrapRecoveryErr(err)
+			return 0, name, w.wrapNodeWriteErr(ctx, parentIno, err)
 		}
 		if f != nil {
 			_ = f.Release(ctx)
 		}
 
 		// Empty deferred create with no pending metadata is complete once created.
-		if meta.LogicalSize == 0 && rd.segCount == 0 {
+		if meta.LogicalSize == 0 && rd.main.count == 0 {
 			if _, hasMeta := meta.setAttrRequest(); !hasMeta {
 				return 0, name, nil
 			}
@@ -1259,7 +1493,8 @@ func (w *FS) replayWALRecord(
 		promoted.Name = ""
 		promoted.TruncateSize = 0
 		promoted.Flags &^= stageFlagExclusive | stageFlagHasTruncate
-		if meta.LogicalSize > 0 || rd.segCount > 0 {
+		promoted.clearPrior()
+		if meta.LogicalSize > 0 || rd.main.count > 0 {
 			promoted.Flags |= stageFlagHasPendingSize
 		}
 		if attr.Revision > 0 {
@@ -1318,15 +1553,114 @@ func (w *FS) replayNodeWAL(
 	// Pre-check revision mismatch before mutating remote state.
 	// Protects inline files (no upload-session idempotency table on server) and
 	// test mock filesystems from overwriting newer remote revisions.
-	if strictCAS {
-		curAttr, gerr := w.Inner.GetAttr(ctx, targetIno)
-		if gerr != nil {
-			return 0, currentName, gerr
+	curAttr, gerr := w.Inner.GetAttr(ctx, targetIno)
+	if gerr != nil {
+		return 0, currentName, gerr
+	}
+
+	if curAttr.Revision > curRev && meta.hasPrior() {
+		// Remote revision advanced beyond meta.BaseRevision while an in-flight
+		// predecessor (PriorOpID) was concurrently committing. Probe PriorOpID
+		// under strict CAS at probeRev < curAttr.Revision (non-mutating on the
+		// server) to prove whether every revision bump from BaseRevision to
+		// curAttr.Revision came exclusively from our own predecessor.
+		canProvePrior := isExtentAttr(curAttr) &&
+			rd.prior.count > 0 &&
+			(!meta.priorHasTruncate() || meta.PriorTruncateSize >= meta.PriorLogicalSize)
+		if !canProvePrior {
+			return 0, currentName, fmt.Errorf("%w: %w", ErrRecoveryConflict, inofs.ErrConflictRevision)
 		}
+
+		var priorExpectedSize *int64
+		if meta.priorHasTruncate() || meta.priorHasPendingSize() {
+			sz := meta.PriorLogicalSize
+			priorExpectedSize = &sz
+		}
+
+		probeRev := curRev
+		simSize := int64(-1)
+		if meta.priorHasBaseSize() {
+			simSize = meta.PriorBaseSize
+		}
+		priorBatchNum := 0
+
+		for probeRev < curAttr.Revision {
+			segs, rented, _, final, rerr := rd.readNextPriorBatch(w.flushBatchLimit())
+			if rerr != nil {
+				return 0, currentName, rerr
+			}
+			if len(segs) == 0 && final {
+				releasePooledBufs(rented)
+				break
+			}
+			var exp *int64
+			if final && priorExpectedSize != nil {
+				exp = priorExpectedSize
+			} else if simSize >= 0 {
+				for _, s := range segs {
+					if end := s.Offset + int64(len(s.Data)); end > simSize {
+						simSize = end
+					}
+				}
+				if simSize != curAttr.Size {
+					sz := simSize
+					exp = &sz
+				}
+			}
+			idem := stageBatchIdempotencyKey(meta.PriorOpID, priorBatchNum, final)
+			priorBatchNum++
+			probeCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+				ExpectedRevision: probeRev,
+				Strict:           true,
+				IdempotencyKey:   idem,
+			})
+			pAttr, perr := inofs.ForwardWriteSegments(probeCtx, w.Inner, targetIno, segs, exp)
+			releasePooledBufs(rented)
+			if perr != nil {
+				return 0, currentName, w.wrapNodeWriteErr(ctx, targetIno, perr)
+			}
+			if pAttr.Revision <= probeRev {
+				return 0, currentName, fmt.Errorf("%w: predecessor probe returned non-advancing revision %d (expected > %d)",
+					ErrRecoveryConflict, pAttr.Revision, probeRev)
+			}
+			probeRev = pAttr.Revision
+			if pAttr.Size >= 0 {
+				simSize = pAttr.Size
+			}
+			if probeRev == curAttr.Revision || final {
+				break
+			}
+		}
+
+		if probeRev != curAttr.Revision {
+			return 0, currentName, fmt.Errorf("%w: remote revision %d advanced beyond predecessor commit %d",
+				ErrRecoveryConflict, curAttr.Revision, probeRev)
+		}
+
+		if err := rd.skipRemainingPrior(); err != nil {
+			return 0, currentName, err
+		}
+		cpMeta := meta
+		cpMeta.clearPrior()
+		cpMeta.BaseRevision = probeRev
+		cpMeta.Flags |= stageFlagHasBaseRev
+		var cpErr error
+		currentName, rd, cpErr = w.checkpointWAL(currentName, rd, cpMeta)
+		if cpErr != nil {
+			return 0, currentName, cpErr
+		}
+		meta = cpMeta
+		curRev = probeRev
+	} else {
+		if err := rd.skipRemainingPrior(); err != nil {
+			return 0, currentName, err
+		}
+		meta.clearPrior()
+
 		if curAttr.Revision > 0 && curAttr.Revision != curRev {
-			hasExtentDataStep := curAttr.StorageType == "extent" && meta.OpID != "" &&
+			hasExtentDataStep := isExtentAttr(curAttr) && meta.OpID != "" &&
 				(!meta.hasTruncate() || meta.TruncateSize >= meta.LogicalSize) &&
-				rd.segCount > 0
+				rd.main.count > 0
 			if !hasExtentDataStep {
 				return 0, currentName, fmt.Errorf("%w: %w", ErrRecoveryConflict, inofs.ErrConflictRevision)
 			}
@@ -1362,7 +1696,7 @@ func (w *FS) replayNodeWAL(
 		}
 		truncAttr, err := w.Inner.SetAttr(stepCtx(stepOpKey("trunc")), targetIno, tReq)
 		if err != nil {
-			return 0, currentName, wrapRecoveryErr(err)
+			return 0, currentName, w.wrapNodeWriteErr(ctx, targetIno, err)
 		}
 		if truncAttr.Revision > 0 {
 			curRev = truncAttr.Revision
@@ -1418,7 +1752,7 @@ func (w *FS) replayNodeWAL(
 		wAttr, werr := inofs.ForwardWriteSegments(stepCtx(idem), w.Inner, targetIno, segs, exp)
 		releasePooledBufs(rented)
 		if werr != nil {
-			return totalBytes, currentName, wrapRecoveryErr(werr)
+			return totalBytes, currentName, w.wrapNodeWriteErr(ctx, targetIno, werr)
 		}
 		totalBytes += batchBytes
 		if wAttr.Revision > 0 {
@@ -1454,7 +1788,7 @@ func (w *FS) replayNodeWAL(
 	if !applied && expectedSize != nil {
 		wAttr, werr := inofs.ForwardWriteSegments(stepCtx(stepOpKey("")), w.Inner, targetIno, nil, expectedSize)
 		if werr != nil {
-			return totalBytes, currentName, wrapRecoveryErr(werr)
+			return totalBytes, currentName, w.wrapNodeWriteErr(ctx, targetIno, werr)
 		}
 		if wAttr.Revision > 0 {
 			curRev = wAttr.Revision
@@ -1489,7 +1823,7 @@ func (w *FS) replayNodeWAL(
 			req.ExpectedRevision = curRev
 		}
 		if _, err := w.Inner.SetAttr(stepCtx(stepOpKey("meta")), targetIno, req); err != nil {
-			return totalBytes, currentName, wrapRecoveryErr(err)
+			return totalBytes, currentName, w.wrapNodeWriteErr(ctx, targetIno, err)
 		}
 	}
 

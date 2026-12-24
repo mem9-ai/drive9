@@ -99,6 +99,14 @@ type QueueMetrics interface {
 	QueueStats() Stats
 }
 
+// RemoteSyncer forces all buffered dirty data, metadata, and deferred creation
+// state for ino to be durably committed to the remote backend (not merely
+// staged to a local WAL). Cross-plane publishers such as localize atomic
+// rename use this barrier before exposing a replacement via Rename.
+type RemoteSyncer interface {
+	SyncRemote(ctx context.Context, ino uint64) error
+}
+
 // NodeIDResolver maps volatile local inode numbers to persistent backend node
 // identifiers and back across process restarts (used by writeback crash
 // recovery).

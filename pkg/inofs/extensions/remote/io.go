@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"runtime"
 	"sort"
@@ -905,6 +906,9 @@ func (f *FS) commitExtentOnce(
 	}
 
 	if uerr := f.uploadAllocatedBlocks(ctx, meta.nodeID, plan, payloadBySHA); uerr != nil {
+		if mapped := mapError(uerr); errors.Is(mapped, inofs.ErrNotFound) {
+			return inofs.Attr{}, 0, false, f.disambiguateUploadNotFound(ctx, meta.nodeID, plan.UploadID, mapped)
+		}
 		retryable := ctx.Err() == nil && (client.IsV2MetaUploadExpired(uerr) || isTransientWriteRetryable(uerr))
 		return inofs.Attr{}, 0, retryable, uerr
 	}
@@ -932,6 +936,9 @@ func (f *FS) commitExtentOnce(
 		Slices:           slices,
 	})
 	if err != nil {
+		if mapped := mapError(err); errors.Is(mapped, inofs.ErrNotFound) {
+			return inofs.Attr{}, 0, false, f.disambiguateUploadNotFound(ctx, meta.nodeID, plan.UploadID, mapped)
+		}
 		retryable := ctx.Err() == nil &&
 			((!strictCAS && client.IsV2MetaRevisionConflict(err)) ||
 				client.IsV2MetaUploadExpired(err) ||
@@ -944,6 +951,33 @@ func (f *FS) commitExtentOnce(
 		committedRev = commitResp.CommittedRevision
 	}
 	return attr, committedRev, false, ferr
+}
+
+// disambiguateUploadNotFound distinguishes a missing/lost upload session from a
+// genuinely deleted remote inode when /v2/meta/commit-write or
+// /v2/meta/alloc-write/refresh returns HTTP 404 NOT_FOUND. Callers such as
+// writeback treat inofs.ErrNotFound as proof that the remote inode was unlinked
+// and drop dirty buffers and WAL state, so ErrNotFound must only be returned
+// after V2MetaGetAttr explicitly confirms the inode itself is gone.
+func (f *FS) disambiguateUploadNotFound(ctx context.Context, nodeID, uploadID string, err error) error {
+	if !errors.Is(err, inofs.ErrNotFound) {
+		return err
+	}
+	_, gerr := f.cfg.Client.V2MetaGetAttr(ctx, client.V2MetaGetAttrRequest{
+		View:   f.cfg.View,
+		NodeID: nodeID,
+	})
+	if gerr == nil {
+		return fmt.Errorf("extent upload %s missing for live node %s: %w", uploadID, nodeID, inofs.ErrStale)
+	}
+	if client.IsV2MetaNotFound(gerr) {
+		return err
+	}
+	mapped := mapError(gerr)
+	if errors.Is(mapped, inofs.ErrNotFound) {
+		return fmt.Errorf("confirm node %s after upload not found: %s", nodeID, mapped.Error())
+	}
+	return fmt.Errorf("confirm node %s after upload not found: %w", nodeID, mapped)
 }
 
 func (f *FS) uploadAllocatedBlocks(

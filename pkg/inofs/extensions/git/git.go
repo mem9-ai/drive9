@@ -301,11 +301,14 @@ type FS struct {
 	stopAttempt  *gitStopAttempt
 	bgRestoreSem chan struct{}
 
-	// bufMu protects inodeBufs (ref-counted shared per-inode mutable buffers).
+	// bufMu protects inodeBufs (live linked buffers) and unlinkedBufs
+	// (detached buffers kept alive while open handles still reference an
+	// unlinked or overwritten inode).
 	// Strict lock hierarchy across git:
 	//   sb.commitMu -> w.uploadMu -> g.bufMu -> sb.mu -> (w.mu, g.pendingMu, g.nodeMu)
-	bufMu     sync.Mutex
-	inodeBufs map[uint64]*sharedGitBuf
+	bufMu        sync.Mutex
+	inodeBufs    map[uint64]*sharedGitBuf
+	unlinkedBufs map[uint64]*sharedGitBuf
 	// openHandles tracks every open gitFile descriptor (ViewSwitchRefusal).
 	openHandles sync.Map
 
@@ -355,6 +358,7 @@ func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 		inoByPath:     make(map[string]uint64),
 		gitLockOwners: make(map[uint64]map[uint64]struct{}),
 		inodeBufs:     make(map[uint64]*sharedGitBuf),
+		unlinkedBufs:  make(map[uint64]*sharedGitBuf),
 		bgRestoreSem:  make(chan struct{}, 2),
 		blobCache:     make(map[string][]byte),
 	}
@@ -986,8 +990,11 @@ func (g *FS) internWorkspaceNode(wsID, rel, viewPath string, isDir bool, innerIn
 
 	var ino uint64
 	if innerIno != 0 && !IsGitIno(innerIno) {
-		ino = innerIno
-	} else {
+		if prev, exists := g.nodesByIno[innerIno]; !exists || !prev.unlinked {
+			ino = innerIno
+		}
+	}
+	if ino == 0 {
 		ino = inofs.GitInoBase | g.nextGitSeq
 		g.nextGitSeq++
 	}

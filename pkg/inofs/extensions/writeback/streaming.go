@@ -308,8 +308,10 @@ func (w *FS) streamFlushBatch(
 		w.inFlightOps.Add(-1)
 		if err != nil {
 			if errors.Is(err, inofs.ErrNotFound) {
-				w.dropUnlinkedBuf(realIno, buf)
-				return false
+				if deleted, _ := w.verifyRemoteDeleted(ctx, realIno); deleted {
+					w.dropUnlinkedBuf(realIno, buf)
+					return false
+				}
 			}
 			w.recordStreamFailure(buf, true)
 			return false
@@ -321,9 +323,7 @@ func (w *FS) streamFlushBatch(
 			return false
 		}
 		if tAttr.Revision > 0 {
-			buf.baseRevision = tAttr.Revision
-			buf.hasBaseRevision = true
-			buf.baseRevErr = nil
+			updateBufBaseRevisionLocked(buf, tAttr)
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {
 				buf.stagedDirtyGen = 0
@@ -384,18 +384,18 @@ func (w *FS) streamFlushBatch(
 
 	if err != nil {
 		if errors.Is(err, inofs.ErrNotFound) {
-			w.dropUnlinkedBuf(realIno, buf)
-			releaseRefs()
-			return false
+			if deleted, _ := w.verifyRemoteDeleted(ctx, realIno); deleted {
+				w.dropUnlinkedBuf(realIno, buf)
+				releaseRefs()
+				return false
+			}
 		}
 		w.failedOps.Add(1)
 		w.mu.Lock()
 		buf.intervals.restoreUnder(&buf.inFlight)
 		buf.intervalGen++
 		if committedAttr.Revision > 0 {
-			buf.baseRevision = committedAttr.Revision
-			buf.hasBaseRevision = true
-			buf.baseRevErr = nil
+			updateBufBaseRevisionLocked(buf, committedAttr)
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {
 				buf.stagedDirtyGen = 0
@@ -434,9 +434,7 @@ func (w *FS) streamFlushBatch(
 		}
 	} else {
 		if committedAttr.Revision > 0 {
-			buf.baseRevision = committedAttr.Revision
-			buf.hasBaseRevision = true
-			buf.baseRevErr = nil
+			updateBufBaseRevisionLocked(buf, committedAttr)
 		}
 		buf.stageOpID = newStageOpID()
 		if buf.stagedOnDisk {

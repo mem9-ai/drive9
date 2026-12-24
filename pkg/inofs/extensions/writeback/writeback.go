@@ -109,17 +109,27 @@ type inodeBuf struct {
 	flushGen       uint64
 	flushed        bool
 
-	stagedOnDisk     bool
-	stagedSynced     bool
-	stageFile        string
-	stagedDirtyGen   uint64
-	stagedIsTemp     bool
-	baseRevision     int64
-	hasBaseRevision  bool
-	baseRevErr       error
-	stageOpID        string
-	inFlightOpID     string
-	inFlightDirtyGen uint64
+	stagedOnDisk           bool
+	stagedSynced           bool
+	stageFile              string
+	stagedDirtyGen         uint64
+	stagedIsTemp           bool
+	baseRevision           int64
+	hasBaseRevision        bool
+	baseSize               int64
+	hasBaseSize            bool
+	baseRevErr             error
+	stageOpID              string
+	inFlightOpID           string
+	inFlightDirtyGen       uint64
+	inFlightRefs           []spanRef // non-owning view of flushLockedBuf's refs; cleared under w.mu before releaseRefs()
+	inFlightBaseRev        int64
+	inFlightBaseSize       int64
+	inFlightHasBaseSize    bool
+	inFlightLogicalSize    int64
+	inFlightHasTruncate    bool
+	inFlightTruncateFloor  int64
+	inFlightHasPendingSize bool
 
 	budgetCharged      int64
 	dirtyAccounted     int64
@@ -212,6 +222,19 @@ func (b *inodeBuf) markDirtyLocked() {
 	b.stageOpID = newStageOpID()
 }
 
+func (b *inodeBuf) clearInFlightMetaLocked() {
+	b.inFlightOpID = ""
+	b.inFlightDirtyGen = 0
+	b.inFlightRefs = nil
+	b.inFlightBaseRev = 0
+	b.inFlightBaseSize = 0
+	b.inFlightHasBaseSize = false
+	b.inFlightLogicalSize = 0
+	b.inFlightHasTruncate = false
+	b.inFlightTruncateFloor = 0
+	b.inFlightHasPendingSize = false
+}
+
 /* FS Implementation */
 
 // FS wraps an inofs.Filesystem with inode-keyed write buffering,
@@ -277,6 +300,7 @@ var (
 	_ inofs.Filesystem     = (*FS)(nil)
 	_ inofs.FallocateFS    = (*FS)(nil)
 	_ inofs.QueueMetrics   = (*FS)(nil)
+	_ inofs.RemoteSyncer   = (*FS)(nil)
 	_ inofs.LseekFS        = (*FS)(nil)
 	_ inofs.CopyRangeFS    = (*FS)(nil)
 	_ inofs.DirStreamFS    = (*FS)(nil)
@@ -503,6 +527,13 @@ func (w *FS) resolveInoLocked(ino uint64) uint64 {
 	return ino
 }
 
+func (w *FS) resolveIno(ino uint64) uint64 {
+	w.mu.Lock()
+	resolved := w.resolveInoLocked(ino)
+	w.mu.Unlock()
+	return resolved
+}
+
 func (w *FS) visibleInoLocked(ino uint64) uint64 {
 	if !IsTempIno(ino) {
 		if temp, ok := w.realToTemp[ino]; ok {
@@ -652,9 +683,9 @@ func (w *FS) needsBaseRevision() bool {
 	return w.stage != nil && w.cfg.Policy == PolicyWriteBack
 }
 
-func (w *FS) captureBaseRevisionIfClean(ctx context.Context, ino uint64) (int64, bool, uint64, error) {
+func (w *FS) captureBaseRevisionIfClean(ctx context.Context, ino uint64) (int64, int64, bool, uint64, error) {
 	if !w.needsBaseRevision() {
-		return 0, false, 0, nil
+		return 0, 0, false, 0, nil
 	}
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
@@ -664,16 +695,16 @@ func (w *FS) captureBaseRevisionIfClean(ctx context.Context, ino uint64) (int64,
 	needFetch := !isTemp && !IsTempIno(resolved) && (buf == nil || !buf.hasBaseRevision)
 	w.mu.Unlock()
 	if !needFetch {
-		return 0, false, snapSeq, nil
+		return 0, 0, false, snapSeq, nil
 	}
 	attr, err := w.Inner.GetAttr(ctx, resolved)
 	if err != nil {
-		return 0, false, snapSeq, err
+		return 0, 0, false, snapSeq, err
 	}
 	if attr.Revision <= 0 {
-		return 0, false, snapSeq, nil
+		return 0, 0, false, snapSeq, nil
 	}
-	return attr.Revision, true, snapSeq, nil
+	return attr.Revision, attr.Size, true, snapSeq, nil
 }
 
 // refreshBaseRevLocked re-fetches Inner.GetAttr outside w.mu if ino is a clean
@@ -683,23 +714,24 @@ func (w *FS) refreshBaseRevLocked(
 	ctx context.Context,
 	ino uint64,
 	baseRev int64,
+	baseSize int64,
 	hasBaseRev bool,
 	snapSeq uint64,
-) (uint64, int64, bool, error) {
+) (uint64, int64, int64, bool, error) {
 	for {
 		resolved := w.resolveInoLocked(ino)
 		if !w.needsBaseRevision() {
-			return resolved, 0, false, nil
+			return resolved, 0, 0, false, nil
 		}
 		_, isTemp := w.tempNodes[resolved]
 		if isTemp || IsTempIno(resolved) {
-			return resolved, baseRev, hasBaseRev, nil
+			return resolved, baseRev, baseSize, hasBaseRev, nil
 		}
 		if buf := w.inodes[resolved]; buf != nil && buf.hasBaseRevision {
-			return resolved, buf.baseRevision, true, nil
+			return resolved, buf.baseRevision, buf.baseSize, true, nil
 		}
 		if hasBaseRev && w.flushDoneSeq == snapSeq {
-			return resolved, baseRev, true, nil
+			return resolved, baseRev, baseSize, true, nil
 		}
 		target := resolved
 		seqBefore := w.flushDoneSeq
@@ -708,10 +740,10 @@ func (w *FS) refreshBaseRevLocked(
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
 		if buf := w.inodes[resolved]; buf != nil && buf.hasBaseRevision {
-			return resolved, buf.baseRevision, true, nil
+			return resolved, buf.baseRevision, buf.baseSize, true, nil
 		}
 		if err != nil {
-			return resolved, 0, false, err
+			return resolved, 0, 0, false, err
 		}
 		if w.flushDoneSeq != seqBefore {
 			snapSeq = w.flushDoneSeq
@@ -719,22 +751,35 @@ func (w *FS) refreshBaseRevLocked(
 			continue
 		}
 		if attr.Revision > 0 {
-			return resolved, attr.Revision, true, nil
+			return resolved, attr.Revision, attr.Size, true, nil
 		}
-		return resolved, 0, false, nil
+		return resolved, 0, 0, false, nil
 	}
 }
 
-func setBufBaseRevisionLocked(buf *inodeBuf, rev int64, hasRev bool) {
+func setBufBaseRevisionLocked(buf *inodeBuf, rev, size int64, hasRev bool) {
 	if !hasRev || rev <= 0 || buf.hasBaseRevision {
 		return
 	}
 	buf.baseRevision = rev
 	buf.hasBaseRevision = true
+	buf.baseSize = size
+	buf.hasBaseSize = size >= 0
 	buf.baseRevErr = nil
 	if buf.stageOpID == "" {
 		buf.stageOpID = newStageOpID()
 	}
+}
+
+func updateBufBaseRevisionLocked(buf *inodeBuf, attr inofs.Attr) {
+	if attr.Revision <= 0 {
+		return
+	}
+	buf.baseRevision = attr.Revision
+	buf.hasBaseRevision = true
+	buf.baseSize = attr.Size
+	buf.hasBaseSize = attr.Size >= 0
+	buf.baseRevErr = nil
 }
 
 // syncBufAccountingLocked reconciles buf's RAM budget charge and total dirty
@@ -943,20 +988,20 @@ func (w *FS) spillInodeMem(ino uint64) (int64, error) {
 	return freedRAM, nil
 }
 
-func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byte, baseRev int64, hasBaseRev bool, snapSeq uint64) (int, error) {
+func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byte, baseRev, baseSize int64, hasBaseRev bool, snapSeq uint64) (int, error) {
 	reqBytes := int64(len(data))
 
 	for {
 		w.mu.Lock()
-		resolved, curBaseRev, curHasBaseRev, revErr := w.refreshBaseRevLocked(ctx, ino, baseRev, hasBaseRev, snapSeq)
+		resolved, curBaseRev, curBaseSize, curHasBaseRev, revErr := w.refreshBaseRevLocked(ctx, ino, baseRev, baseSize, hasBaseRev, snapSeq)
 		if revErr != nil {
 			w.mu.Unlock()
 			return 0, revErr
 		}
-		baseRev, hasBaseRev = curBaseRev, curHasBaseRev
+		baseRev, baseSize, hasBaseRev = curBaseRev, curBaseSize, curHasBaseRev
 		ioSnapSeq := w.flushDoneSeq
 		buf := w.getOrCreateBufLocked(resolved)
-		setBufBaseRevisionLocked(buf, baseRev, hasBaseRev)
+		setBufBaseRevisionLocked(buf, baseRev, baseSize, hasBaseRev)
 		sf := buf.activeSpill
 		snapGen := buf.intervalGen
 		if sf != nil && !sf.isFrozen() {
@@ -968,14 +1013,14 @@ func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byt
 				if err == nil {
 					now := time.Now()
 					w.mu.Lock()
-					resolved, curBaseRev, curHasBaseRev, revErr = w.refreshBaseRevLocked(ctx, ino, baseRev, hasBaseRev, ioSnapSeq)
+					resolved, curBaseRev, curBaseSize, curHasBaseRev, revErr = w.refreshBaseRevLocked(ctx, ino, baseRev, baseSize, hasBaseRev, ioSnapSeq)
 					if revErr != nil {
 						w.mu.Unlock()
 						sf.release()
 						return 0, revErr
 					}
 					cur := w.getOrCreateBufLocked(resolved)
-					setBufBaseRevisionLocked(cur, curBaseRev, curHasBaseRev)
+					setBufBaseRevisionLocked(cur, curBaseRev, curBaseSize, curHasBaseRev)
 					if cur.intervalGen != snapGen {
 						cur.intervals.insertSpilled(off, reqBytes, sf, fileOff)
 						cur.intervalGen++
@@ -1042,14 +1087,14 @@ func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byt
 
 		now := time.Now()
 		w.mu.Lock()
-		resolved, curBaseRev, curHasBaseRev, revErr = w.refreshBaseRevLocked(ctx, ino, baseRev, hasBaseRev, ioSnapSeq)
+		resolved, curBaseRev, curBaseSize, curHasBaseRev, revErr = w.refreshBaseRevLocked(ctx, ino, baseRev, baseSize, hasBaseRev, ioSnapSeq)
 		if revErr != nil {
 			w.mu.Unlock()
 			sf.release()
 			return 0, revErr
 		}
 		buf = w.getOrCreateBufLocked(resolved)
-		setBufBaseRevisionLocked(buf, curBaseRev, curHasBaseRev)
+		setBufBaseRevisionLocked(buf, curBaseRev, curBaseSize, curHasBaseRev)
 		if createdNew && (buf.activeSpill == nil || buf.activeSpill.isFrozen()) {
 			buf.detachActiveSpillLocked()
 			sf.retain()
@@ -1222,12 +1267,13 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 
 	var (
 		baseRev    int64
+		baseSize   int64
 		hasBaseRev bool
 		snapSeq    uint64
 		revErr     error
 	)
 	if req.Size != nil || (req.ExpectedRevision == 0 && (w.cfg.Exclusive || w.cfg.Policy == PolicyWriteBack)) {
-		baseRev, hasBaseRev, snapSeq, revErr = w.captureBaseRevisionIfClean(ctx, ino)
+		baseRev, baseSize, hasBaseRev, snapSeq, revErr = w.captureBaseRevisionIfClean(ctx, ino)
 		if revErr != nil {
 			return inofs.Attr{}, revErr
 		}
@@ -1282,13 +1328,13 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	// Non-size metadata-only SetAttr in Exclusive / WriteBack mode: coalesce locally.
 	metaOnly := req.Size == nil && req.ExpectedRevision == 0 && (w.cfg.Exclusive || w.cfg.Policy == PolicyWriteBack)
 	if metaOnly {
-		resolved, baseRev, hasBaseRev, revErr = w.refreshBaseRevLocked(ctx, ino, baseRev, hasBaseRev, snapSeq)
+		resolved, baseRev, baseSize, hasBaseRev, revErr = w.refreshBaseRevLocked(ctx, ino, baseRev, baseSize, hasBaseRev, snapSeq)
 		if revErr != nil {
 			w.mu.Unlock()
 			return inofs.Attr{}, revErr
 		}
 		buf := w.getOrCreateBufLocked(resolved)
-		setBufBaseRevisionLocked(buf, baseRev, hasBaseRev)
+		setBufBaseRevisionLocked(buf, baseRev, baseSize, hasBaseRev)
 		if buf.meta == nil {
 			buf.meta = &dirtyMeta{}
 		}
@@ -1305,13 +1351,13 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	// Size change (truncate): update dirty intervals & truncate floor.
 	if req.Size != nil {
 		newSz := *req.Size
-		resolved, baseRev, hasBaseRev, revErr = w.refreshBaseRevLocked(ctx, ino, baseRev, hasBaseRev, snapSeq)
+		resolved, baseRev, baseSize, hasBaseRev, revErr = w.refreshBaseRevLocked(ctx, ino, baseRev, baseSize, hasBaseRev, snapSeq)
 		if revErr != nil {
 			w.mu.Unlock()
 			return inofs.Attr{}, revErr
 		}
 		buf := w.getOrCreateBufLocked(resolved)
-		setBufBaseRevisionLocked(buf, baseRev, hasBaseRev)
+		setBufBaseRevisionLocked(buf, baseRev, baseSize, hasBaseRev)
 		buf.intervals.truncate(newSz)
 		buf.inFlight.truncate(newSz)
 		if newSz == 0 && buf.intervals.isEmpty() && buf.inFlight.isEmpty() {
@@ -1366,9 +1412,7 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	if attr.Revision > 0 {
 		w.mu.Lock()
 		if buf := w.inodes[resolved]; buf != nil {
-			buf.baseRevision = attr.Revision
-			buf.hasBaseRevision = true
-			buf.baseRevErr = nil
+			updateBufBaseRevisionLocked(buf, attr)
 		}
 		w.mu.Unlock()
 	}
@@ -1636,6 +1680,8 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 			buf.intervalGen++
 			buf.hasBaseRevision = false
 			buf.baseRevision = 0
+			buf.hasBaseSize = false
+			buf.baseSize = 0
 			buf.baseRevErr = nil
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
@@ -1648,9 +1694,7 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 			w.mu.Lock()
 			if buf, ok := w.inodes[resolved]; ok {
 				if gerr == nil && truncAttr.Revision > 0 {
-					buf.baseRevision = truncAttr.Revision
-					buf.hasBaseRevision = true
-					buf.baseRevErr = nil
+					updateBufBaseRevisionLocked(buf, truncAttr)
 					buf.stageOpID = newStageOpID()
 					if buf.stagedOnDisk {
 						buf.stagedDirtyGen = 0
@@ -1983,7 +2027,7 @@ func (w *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 	}
 
 	reqBytes := int64(len(data))
-	baseRev, hasBaseRev, snapSeq, revErr := w.captureBaseRevisionIfClean(ctx, ino)
+	baseRev, baseSize, hasBaseRev, snapSeq, revErr := w.captureBaseRevisionIfClean(ctx, ino)
 	if revErr != nil {
 		return 0, revErr
 	}
@@ -2006,7 +2050,7 @@ func (w *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 					return 0, err
 				}
 			}
-			return w.writeToSpill(ctx, ino, off, data, baseRev, hasBaseRev, snapSeq)
+			return w.writeToSpill(ctx, ino, off, data, baseRev, baseSize, hasBaseRev, snapSeq)
 		}
 	}
 
@@ -2026,12 +2070,12 @@ func (w *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 				return 0, serr
 			}
 		}
-		return w.writeToSpill(ctx, ino, off, data, baseRev, hasBaseRev, snapSeq)
+		return w.writeToSpill(ctx, ino, off, data, baseRev, baseSize, hasBaseRev, snapSeq)
 	}
 
 	now := time.Now()
 	w.mu.Lock()
-	resolved, baseRev, hasBaseRev, revErr := w.refreshBaseRevLocked(ctx, ino, baseRev, hasBaseRev, snapSeq)
+	resolved, baseRev, baseSize, hasBaseRev, revErr := w.refreshBaseRevLocked(ctx, ino, baseRev, baseSize, hasBaseRev, snapSeq)
 	if revErr != nil {
 		w.mu.Unlock()
 		if w.cfg.Budget != nil {
@@ -2040,7 +2084,7 @@ func (w *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 		return 0, revErr
 	}
 	buf := w.getOrCreateBufLocked(resolved)
-	setBufBaseRevisionLocked(buf, baseRev, hasBaseRev)
+	setBufBaseRevisionLocked(buf, baseRev, baseSize, hasBaseRev)
 	buf.intervals.insert(off, data)
 	end := off + reqBytes
 	if !buf.hasLogicalSize || end > buf.logicalSize {
@@ -2179,10 +2223,26 @@ func (w *FS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
 	if err := w.flushInodeWithTimeout(ctx, ino, w.cfg.commitWaitTimeout()); err != nil {
 		return err
 	}
-	w.mu.Lock()
-	resolved := w.resolveInoLocked(ino)
-	w.mu.Unlock()
-	return w.Inner.Fsync(ctx, resolved, dataSync)
+	return w.Inner.Fsync(ctx, w.resolveIno(ino), dataSync)
+}
+
+// SyncRemote implements inofs.RemoteSyncer, forcing all buffered dirty data,
+// metadata, and deferred creation state for ino to be durably committed to
+// Inner regardless of Policy or SyncMode.
+func (w *FS) SyncRemote(ctx context.Context, ino uint64) error {
+	if w.cfg.Policy == PolicyWriteSync {
+		if w.Inner == nil {
+			return nil
+		}
+		return w.Inner.Fsync(ctx, w.resolveIno(ino), false)
+	}
+	if err := w.flushInodeWithTimeout(ctx, ino, w.cfg.commitWaitTimeout()); err != nil {
+		return err
+	}
+	if w.Inner != nil {
+		return w.Inner.Fsync(ctx, w.resolveIno(ino), false)
+	}
+	return nil
 }
 
 func (w *FS) FsyncDir(ctx context.Context, ino uint64) error {
@@ -2465,12 +2525,17 @@ func (w *FS) persistStageLockedBuf(
 			w.mu.Unlock()
 			return true, err
 		}
+		var priorRefs []spanRef
+		if meta.hasPrior() {
+			priorRefs = cloneSpanRefsLocked(buf.inFlightRefs)
+		}
 		refs := mergedSpanRefs(&buf.inFlight, &buf.intervals)
 		snapDirtyGen := buf.dirtyGen
 		snapIsTemp := isTemp
 		w.mu.Unlock()
 
-		newFile, err := w.stage.persistStream(meta, refs, syncNow)
+		newFile, err := w.stage.persistStreamWithPrior(meta, priorRefs, refs, syncNow)
+		releaseSpanRefs(priorRefs)
 		releaseSpanRefs(refs)
 		if err != nil {
 			return true, err
@@ -2571,6 +2636,26 @@ func buildStageRecordMeta(
 		}
 		m.BaseRevision = buf.baseRevision
 		m.Flags |= stageFlagHasBaseRev
+		if buf.inFlightOpID != "" &&
+			buf.dirtyGen != buf.inFlightDirtyGen &&
+			len(buf.inFlightRefs) > 0 &&
+			buf.inFlightBaseRev > 0 &&
+			buf.baseRevision == buf.inFlightBaseRev {
+			m.Flags |= stageFlagHasPrior
+			m.PriorOpID = buf.inFlightOpID
+			m.PriorLogicalSize = buf.inFlightLogicalSize
+			if buf.inFlightHasTruncate {
+				m.PriorFlags |= stageFlagHasTruncate
+				m.PriorTruncateSize = buf.inFlightTruncateFloor
+			}
+			if buf.inFlightHasPendingSize {
+				m.PriorFlags |= stageFlagHasPendingSize
+			}
+			if buf.inFlightHasBaseSize && buf.inFlightBaseSize >= 0 {
+				m.PriorFlags |= stagePriorFlagHasBaseSize
+				m.PriorBaseSize = buf.inFlightBaseSize
+			}
+		}
 	}
 
 	if dm := buf.meta; dm != nil {
@@ -2603,6 +2688,20 @@ func buildStageRecordMeta(
 		}
 	}
 	return m, nil
+}
+
+func cloneSpanRefsLocked(src []spanRef) []spanRef {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]spanRef, len(src))
+	for i, r := range src {
+		if r.spill != nil {
+			r.spill.retain()
+		}
+		out[i] = r
+	}
+	return out
 }
 
 /* Writeback File Handle */

@@ -59,6 +59,8 @@ type sharedGitBuf struct {
 	committedGen uint64
 	fresh        bool
 	unlinked     bool
+	snapshotted  bool
+	unlinkedAttr inofs.Attr
 }
 
 /* Open Workspace File Handle */
@@ -102,6 +104,24 @@ func (g *FS) sharedBufForIno(ino uint64) *sharedGitBuf {
 		if unlinked {
 			sb = nil
 		}
+	}
+	g.bufMu.Unlock()
+	return sb
+}
+
+func (g *FS) sharedBufOrUnlinkedForIno(ino uint64) *sharedGitBuf {
+	g.bufMu.Lock()
+	sb := g.inodeBufs[ino]
+	if sb != nil {
+		sb.mu.Lock()
+		unlinked := sb.unlinked
+		sb.mu.Unlock()
+		if unlinked {
+			sb = nil
+		}
+	}
+	if sb == nil {
+		sb = g.unlinkedBufs[ino]
 	}
 	g.bufMu.Unlock()
 	return sb
@@ -151,45 +171,147 @@ func (g *FS) sharedBufsForWorkspace(wsID string) []*sharedGitBuf {
 	return out
 }
 
-func (g *FS) markSharedBufsUnlinkedForPath(wsID, rel string) []*sharedGitBuf {
+func (g *FS) snapshotSharedBufsForPath(ctx context.Context, w *workspace, rel string) error {
+	bufs := g.sharedBufsForPath(w.id, rel)
+	for _, sb := range bufs {
+		if err := sb.snapshotForUnlink(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// commitUnlinkOrReplaceLocalState atomically finalizes local state after a
+// remote Unlink whiteout or Rename destination overwrite succeeds:
+//  1. Snapshots any live open handle that raced in while the remote HTTP call
+//     was in flight (while w.overlay[rel] still holds the pre-mutation entry).
+//  2. Under g.bufMu, marks all matching buffers unlinked, moves still-open
+//     buffers into g.unlinkedBufs (discarding zero-ref buffers), applies
+//     w.set(rel, entry), and unlinks viewPath from the inode path table.
+//
+// Caller MUST hold w.uploadMu and MUST NOT hold g.bufMu or sb.mu.
+func (g *FS) commitUnlinkOrReplaceLocalState(
+	ctx context.Context,
+	w *workspace,
+	rel, viewPath string,
+	entry overlayEntry,
+) uint64 {
+	var tried map[*sharedGitBuf]struct{}
+	for {
+		g.bufMu.Lock()
+		var needSnapshot []*sharedGitBuf
+		var matching []*sharedGitBuf
+		for _, sb := range g.inodeBufs {
+			sb.mu.Lock()
+			match := !sb.unlinked && sb.w != nil && sb.w.id == w.id && sb.rel == rel
+			needs := match && sb.refs > 0 && (!sb.snapshotted || sb.wb == nil || !sb.wb.CanMaterializeFull())
+			sb.mu.Unlock()
+			if !match {
+				continue
+			}
+			matching = append(matching, sb)
+			if needs {
+				if _, already := tried[sb]; !already {
+					needSnapshot = append(needSnapshot, sb)
+				}
+			}
+		}
+		if len(needSnapshot) > 0 {
+			g.bufMu.Unlock()
+			if tried == nil {
+				tried = make(map[*sharedGitBuf]struct{}, len(needSnapshot))
+			}
+			snapCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			for _, sb := range needSnapshot {
+				tried[sb] = struct{}{}
+				_ = sb.snapshotForUnlink(snapCtx)
+			}
+			cancel()
+			continue
+		}
+
+		if g.unlinkedBufs == nil {
+			g.unlinkedBufs = make(map[uint64]*sharedGitBuf)
+		}
+		for _, sb := range matching {
+			sb.mu.Lock()
+			sb.unlinked = true
+			if sb.wb != nil {
+				sb.wb.LoadPart = nil
+			}
+			sz := int64(0)
+			if sb.wb != nil {
+				sz = sb.wb.Size()
+			}
+			if sb.unlinkedAttr.Ino == 0 {
+				mt := sb.mtime
+				if mt.IsZero() {
+					mt = w.cleanTreeMtime()
+				}
+				sb.unlinkedAttr = inofs.Attr{
+					Ino:      sb.ino,
+					Kind:     inofs.KindRegular,
+					UID:      *g.cfg.DefaultUID,
+					GID:      *g.cfg.DefaultGID,
+					Atime:    mt,
+					Mtime:    mt,
+					Ctime:    mt,
+					Revision: 1,
+				}
+			}
+			sb.unlinkedAttr.Size = sz
+			sb.unlinkedAttr.Blocks = inofs.CalcBlocks(sz)
+			sb.unlinkedAttr.Mode = sb.mode
+			sb.unlinkedAttr.Nlink = 0
+			if !sb.mtime.IsZero() && !sb.mtime.Equal(sb.unlinkedAttr.Mtime) {
+				sb.unlinkedAttr.Mtime = sb.mtime
+				sb.unlinkedAttr.Ctime = sb.mtime
+				sb.unlinkedAttr.Atime = sb.mtime
+			}
+			if cur, ok := g.inodeBufs[sb.ino]; ok && cur == sb {
+				delete(g.inodeBufs, sb.ino)
+			}
+			if sb.refs > 0 {
+				g.unlinkedBufs[sb.ino] = sb
+			} else {
+				if cur, ok := g.unlinkedBufs[sb.ino]; ok && cur == sb {
+					delete(g.unlinkedBufs, sb.ino)
+				}
+				writebuffer.Discard(&sb.wb)
+			}
+			sb.mu.Unlock()
+		}
+		w.set(rel, entry)
+		oldIno := g.unlinkPathMapping(viewPath)
+		g.bufMu.Unlock()
+		return oldIno
+	}
+}
+
+// commitRenameFinishLocalState atomically retargets live source buffers to the
+// destination path, applies the source whiteout, and updates the inode path
+// table under g.bufMu.
+//
+// Caller MUST hold w.uploadMu and MUST NOT hold g.bufMu or sb.mu.
+func (g *FS) commitRenameFinishLocalState(
+	w *workspace,
+	relOld, relNew, oldPath, newPath string,
+	isDir bool,
+	whiteoutOld overlayEntry,
+) (movedIno, replacedIno uint64) {
 	g.bufMu.Lock()
-	defer g.bufMu.Unlock()
-	var marked []*sharedGitBuf
 	for _, sb := range g.inodeBufs {
 		sb.mu.Lock()
-		if !sb.unlinked && sb.w != nil && sb.w.id == wsID && sb.rel == rel {
-			sb.unlinked = true
-			marked = append(marked, sb)
+		if !sb.unlinked && sb.w != nil && sb.w.id == w.id && sb.rel == relOld {
+			sb.path = newPath
+			sb.rel = relNew
 		}
 		sb.mu.Unlock()
 	}
-	return marked
-}
-
-func (g *FS) restoreSharedBufsUnlinked(bufs []*sharedGitBuf) {
-	for _, sb := range bufs {
-		sb.mu.Lock()
-		sb.unlinked = false
-		sb.mu.Unlock()
-	}
-}
-
-func (g *FS) detachUnlinkedSharedBufs(bufs []*sharedGitBuf) {
-	if len(bufs) == 0 {
-		return
-	}
-	g.bufMu.Lock()
-	defer g.bufMu.Unlock()
-	for _, sb := range bufs {
-		sb.mu.Lock()
-		if cur, ok := g.inodeBufs[sb.ino]; ok && cur == sb {
-			delete(g.inodeBufs, sb.ino)
-		}
-		if sb.refs == 0 {
-			writebuffer.Discard(&sb.wb)
-		}
-		sb.mu.Unlock()
-	}
+	w.set(relOld, whiteoutOld)
+	movedIno, replacedIno = g.renamePathMapping(oldPath, newPath, w.id, relNew, isDir)
+	g.bufMu.Unlock()
+	return movedIno, replacedIno
 }
 
 func (g *FS) maybeEvictSharedBuf(sb *sharedGitBuf) {
@@ -201,6 +323,9 @@ func (g *FS) maybeEvictSharedBuf(sb *sharedGitBuf) {
 	if sb.refs == 0 && (!sb.dirty || sb.unlinked) {
 		if cur, ok := g.inodeBufs[sb.ino]; ok && cur == sb {
 			delete(g.inodeBufs, sb.ino)
+		}
+		if cur, ok := g.unlinkedBufs[sb.ino]; ok && cur == sb {
+			delete(g.unlinkedBufs, sb.ino)
 		}
 		writebuffer.Discard(&sb.wb)
 	}
@@ -224,6 +349,9 @@ func (g *FS) releaseSharedBufRef(sb *sharedGitBuf, writable bool) {
 		if cur, ok := g.inodeBufs[sb.ino]; ok && cur == sb {
 			delete(g.inodeBufs, sb.ino)
 		}
+		if cur, ok := g.unlinkedBufs[sb.ino]; ok && cur == sb {
+			delete(g.unlinkedBufs, sb.ino)
+		}
 		writebuffer.Discard(&sb.wb)
 	}
 	sb.mu.Unlock()
@@ -246,6 +374,9 @@ func (g *FS) abortNewSharedBuf(sb *sharedGitBuf, writable bool) {
 		if cur, ok := g.inodeBufs[sb.ino]; ok && cur == sb {
 			delete(g.inodeBufs, sb.ino)
 		}
+		if cur, ok := g.unlinkedBufs[sb.ino]; ok && cur == sb {
+			delete(g.unlinkedBufs, sb.ino)
+		}
 		writebuffer.Discard(&sb.wb)
 	}
 	sb.mu.Unlock()
@@ -265,6 +396,10 @@ func (g *FS) acquireSharedBuf(
 
 	g.bufMu.Lock()
 	defer g.bufMu.Unlock()
+
+	if node, ok := g.nodeForIno(ino); ok && node.unlinked {
+		return nil, false, inofs.ErrNotFound
+	}
 
 	if g.inodeBufs == nil {
 		g.inodeBufs = make(map[uint64]*sharedGitBuf)
@@ -403,6 +538,8 @@ func (g *FS) openWorkspaceHandle(
 
 func (sb *sharedGitBuf) attr(ctx context.Context) inofs.Attr {
 	sb.mu.Lock()
+	unlinked := sb.unlinked
+	unlinkedAttr := sb.unlinkedAttr
 	rel := sb.rel
 	mode := sb.mode
 	mtime := sb.mtime
@@ -415,6 +552,36 @@ func (sb *sharedGitBuf) attr(ctx context.Context) inofs.Attr {
 	treeSHA, treeHead, treeRel := sb.treeSHA, sb.treeHead, sb.treeRel
 	innerIno := sb.innerIno
 	sb.mu.Unlock()
+
+	if unlinked {
+		a := unlinkedAttr
+		if a.Ino == 0 {
+			a = inofs.Attr{
+				Ino:      sb.ino,
+				Kind:     inofs.KindRegular,
+				UID:      *sb.g.cfg.DefaultUID,
+				GID:      *sb.g.cfg.DefaultGID,
+				Revision: 1,
+			}
+		}
+		size := int64(0)
+		if hasBuf {
+			size = bufSize
+		}
+		if size < 0 {
+			size = 0
+		}
+		a.Size = size
+		a.Blocks = inofs.CalcBlocks(size)
+		a.Mode = mode
+		a.Nlink = 0
+		if !mtime.IsZero() && !mtime.Equal(a.Mtime) {
+			a.Mtime = mtime
+			a.Ctime = mtime
+			a.Atime = mtime
+		}
+		return a
+	}
 
 	size := int64(0)
 	if mtime.IsZero() {
@@ -470,6 +637,100 @@ func (sb *sharedGitBuf) attr(ctx context.Context) inofs.Attr {
 	}
 }
 
+// captureAttrLocked builds the current pre-unlink Attr snapshot while holding
+// sb.mu, syncing sb.mtime from the active backing entry when needed.
+func (sb *sharedGitBuf) captureAttrLocked(ctx context.Context) inofs.Attr {
+	mode := sb.mode
+	mtime := sb.mtime
+	if mtime.IsZero() {
+		mtime = sb.w.cleanTreeMtime()
+	}
+	size := int64(0)
+	uid := *sb.g.cfg.DefaultUID
+	gid := *sb.g.cfg.DefaultGID
+	atime := mtime
+	ctime := mtime
+	if sb.wb != nil {
+		size = sb.wb.Size()
+	} else if !sb.fresh {
+		if e, hit := sb.w.lookup(sb.rel); hit && e.Op == "upsert" {
+			if e.remote {
+				size = e.size
+			} else {
+				size = int64(len(e.Content))
+			}
+			if !e.mtime.IsZero() {
+				mtime = e.mtime
+				atime = mtime
+				ctime = mtime
+			}
+		} else if sb.treeSHA != "" {
+			if n, _, ok := sb.w.treeLookup(sb.rel); ok && n.ObjectSHA == sb.treeSHA && n.SizeBytes >= 0 {
+				size = n.SizeBytes
+			}
+		} else if sb.innerIno != 0 && !IsGitIno(sb.innerIno) {
+			if a, err := sb.g.BaseFS.GetAttr(ctx, sb.innerIno); err == nil {
+				size = a.Size
+				if !a.Mtime.IsZero() {
+					mtime = a.Mtime
+					atime = a.Atime
+					ctime = a.Ctime
+				}
+				if a.HasOwner {
+					uid = a.UID
+					gid = a.GID
+				}
+			}
+		}
+	}
+	if size < 0 {
+		size = 0
+	}
+	sb.mtime = mtime
+	return inofs.Attr{
+		Ino:      sb.ino,
+		Kind:     inofs.KindRegular,
+		Size:     size,
+		Blocks:   inofs.CalcBlocks(size),
+		Mode:     mode,
+		Nlink:    0,
+		UID:      uid,
+		GID:      gid,
+		Atime:    atime,
+		Mtime:    mtime,
+		Ctime:    ctime,
+		Revision: 1,
+	}
+}
+
+// snapshotForUnlink materializes the original content and metadata into sb
+// before an Unlink or overwriting Rename mutates w.overlay or remote state.
+// Caller MUST NOT hold g.bufMu or sb.mu.
+func (sb *sharedGitBuf) snapshotForUnlink(ctx context.Context) error {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	if sb.refs == 0 {
+		return nil
+	}
+	origAttr := sb.captureAttrLocked(ctx)
+	if err := sb.ensureBufferLocked(ctx); err != nil {
+		return err
+	}
+	if sb.wb != nil {
+		if !sb.wb.CanMaterializeFull() {
+			if err := sb.wb.LoadMissingParts(); err != nil {
+				return err
+			}
+		}
+		origAttr.Size = sb.wb.Size()
+		origAttr.Blocks = inofs.CalcBlocks(origAttr.Size)
+	}
+	origAttr.Nlink = 0
+	sb.unlinkedAttr = origAttr
+	sb.snapshotted = true
+	return nil
+}
+
 func (sb *sharedGitBuf) loadTreeBlob(ctx context.Context, head, rel, sha string) ([]byte, error) {
 	data, err := sb.g.materializeTreeEntry(ctx, sb.w, head, rel, sha)
 	if err != nil && !gitReadInterrupted(err) && sb.g.localRoot != "" {
@@ -509,7 +770,7 @@ func (sb *sharedGitBuf) readAt(ctx context.Context, off int64, dst []byte) (int,
 		return sb.wb.ReadAt(off, target), nil
 	}
 
-	if sb.fresh {
+	if sb.unlinked || sb.fresh {
 		return 0, nil
 	}
 
@@ -565,6 +826,10 @@ func (sb *sharedGitBuf) writeAt(ctx context.Context, off int64, data []byte, fla
 	sb.dirtyGen++
 	sb.mtime = time.Now()
 	gen := sb.dirtyGen
+	if sb.unlinked {
+		syncCommit = false
+		writebackNow = false
+	}
 	sb.mu.Unlock()
 
 	if syncCommit {
@@ -587,7 +852,12 @@ func (sb *sharedGitBuf) writeAt(ctx context.Context, off int64, data []byte, fla
 func (sb *sharedGitBuf) inodeWriteAt(ctx context.Context, off int64, data []byte) (int, error) {
 	sb.mu.Lock()
 	noWriter := sb.writableRefs == 0
+	unlinked := sb.unlinked
 	sb.mu.Unlock()
+
+	if unlinked {
+		return sb.writeAt(ctx, off, data, 0, false, false)
+	}
 
 	syncCommit := sb.g.isGlobalSyncPolicy()
 	writebackNow := false
@@ -625,7 +895,7 @@ func (sb *sharedGitBuf) applySetAttr(ctx context.Context, req inofs.SetAttrReque
 	mutated := false
 	if req.Size != nil {
 		size := *req.Size
-		if size == 0 && sb.wb == nil {
+		if size == 0 && sb.wb == nil && !sb.unlinked {
 			sb.fresh = true
 		} else {
 			if err := sb.ensureBufferLocked(ctx); err != nil {
@@ -655,13 +925,15 @@ func (sb *sharedGitBuf) applySetAttr(ctx context.Context, req inofs.SetAttrReque
 		sb.dirty = true
 		sb.dirtyGen++
 		gen = sb.dirtyGen
-		if sb.g.isGlobalSyncPolicy() {
-			syncNow = true
-		} else if sb.writableRefs == 0 {
-			if sb.g.syncPolicy == "writeback" {
-				writebackNow = true
-			} else {
+		if !sb.unlinked {
+			if sb.g.isGlobalSyncPolicy() {
 				syncNow = true
+			} else if sb.writableRefs == 0 {
+				if sb.g.syncPolicy == "writeback" {
+					writebackNow = true
+				} else {
+					syncNow = true
+				}
 			}
 		}
 	}
@@ -696,13 +968,6 @@ func (sb *sharedGitBuf) isUnlinked() bool {
 	u := sb.unlinked
 	sb.mu.Unlock()
 	return u
-}
-
-func (sb *sharedGitBuf) retarget(newPath, newRel string) {
-	sb.mu.Lock()
-	sb.path = newPath
-	sb.rel = newRel
-	sb.mu.Unlock()
 }
 
 func (sb *sharedGitBuf) commit(ctx context.Context) error {
@@ -1011,7 +1276,7 @@ func (h *gitFile) WriteAt(ctx context.Context, off int64, data []byte) (int, err
 }
 
 func (h *gitFile) Flush(ctx context.Context) error {
-	if !h.writable {
+	if !h.writable || h.sb.isUnlinked() {
 		return nil
 	}
 	if h.g.syncPolicy == "writeback" && !h.isSyncIntent() {
@@ -1027,6 +1292,9 @@ func (h *gitFile) Flush(ctx context.Context) error {
 }
 
 func (h *gitFile) Fsync(ctx context.Context, _ bool) error {
+	if h.sb.isUnlinked() {
+		return nil
+	}
 	if err := h.sb.commit(ctx); err != nil {
 		return err
 	}
@@ -1043,6 +1311,9 @@ func (h *gitFile) Release(ctx context.Context) error {
 	useWriteback := h.g.syncPolicy == "writeback" && !h.isSyncIntent()
 
 	commitFn := func() error {
+		if sb.isUnlinked() {
+			return nil
+		}
 		if useWriteback {
 			return sb.enqueueWriteback(ctx)
 		}
@@ -1082,6 +1353,9 @@ func (h *gitFile) Release(ctx context.Context) error {
 		if sb.refs == 0 && (!sb.dirty || sb.unlinked) {
 			if cur, ok := h.g.inodeBufs[sb.ino]; ok && cur == sb {
 				delete(h.g.inodeBufs, sb.ino)
+			}
+			if cur, ok := h.g.unlinkedBufs[sb.ino]; ok && cur == sb {
+				delete(h.g.unlinkedBufs, sb.ino)
 			}
 			writebuffer.Discard(&sb.wb)
 		}
