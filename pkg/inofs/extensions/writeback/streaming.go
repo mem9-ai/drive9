@@ -403,10 +403,11 @@ func (w *WritebackFS) streamFlushBatch(
 		buf.bypassDebounce = false
 		buf.flushed = true
 		buf.detachActiveSpillLocked()
-		stageToRemove = buf.clearStageLocked()
+		stageToRemove = w.clearBufStageLocked(realIno, buf)
 		w.syncBufAccountingLocked(buf)
 		if w.inodes[realIno] == buf {
 			delete(w.inodes, realIno)
+			w.syncInoPinLocked(realIno)
 		}
 	} else {
 		w.syncBufAccountingLocked(buf)

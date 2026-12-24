@@ -51,6 +51,7 @@ var (
 	_ inofs.BatchReader    = (*FS)(nil)
 	_ inofs.EventSource    = (*FS)(nil)
 	_ inofs.NodeIDResolver = (*FS)(nil)
+	_ inofs.InodePinner    = (*FS)(nil)
 	_ inofs.LseekFS        = (*FS)(nil)
 	_ inofs.DirStreamFS    = (*FS)(nil)
 	_ inofs.CopyRangeFS    = (*FS)(nil)
@@ -171,7 +172,11 @@ func (f *FS) internObserved(v2attr client.V2MetaAttr, parentHint uint64) inofs.A
 }
 
 func (f *FS) internObservedMode(v2attr client.V2MetaAttr, parentHint uint64, expectZeroMode bool) inofs.Attr {
-	attr, prevRev := f.nodes.internWithPrevRevMode(v2attr, parentHint, expectZeroMode)
+	return f.internObservedOptions(v2attr, parentHint, expectZeroMode, false)
+}
+
+func (f *FS) internObservedOptions(v2attr client.V2MetaAttr, parentHint uint64, expectZeroMode, pin bool) inofs.Attr {
+	attr, prevRev := f.nodes.internWithOptions(v2attr, parentHint, expectZeroMode, pin)
 	if attr.Revision > 0 {
 		if prevRev > 0 && attr.Revision > prevRev {
 			f.invalidateReadPlans(attr.Ino)
@@ -180,6 +185,54 @@ func (f *FS) internObservedMode(v2attr client.V2MetaAttr, parentHint uint64, exp
 		}
 	}
 	return attr
+}
+
+// PinIno implements inofs.InodePinner, incrementing the pin count on ino so
+// LRU eviction cannot drop its local inode-to-node_id mapping while live
+// references exist.
+func (f *FS) PinIno(ino uint64) {
+	f.nodes.pinIno(ino)
+}
+
+// UnpinIno implements inofs.InodePinner, decrementing the pin count on ino and
+// returning it to LRU eviction eligibility once no pins remain.
+func (f *FS) UnpinIno(ino uint64) {
+	f.nodes.unpinIno(ino)
+}
+
+type remoteFile struct {
+	fs          *FS
+	ino         uint64
+	writable    bool
+	releaseOnce sync.Once
+}
+
+func (h *remoteFile) Ino() uint64 { return h.ino }
+
+func (h *remoteFile) ReadAt(ctx context.Context, off int64, dst []byte) (int, error) {
+	return h.fs.ReadAt(ctx, h.ino, off, dst)
+}
+
+func (h *remoteFile) WriteAt(ctx context.Context, off int64, data []byte) (int, error) {
+	if !h.writable {
+		return 0, inofs.ErrAccess
+	}
+	return h.fs.WriteAt(ctx, h.ino, off, data)
+}
+
+func (h *remoteFile) Flush(ctx context.Context) error {
+	return h.fs.Flush(ctx, h.ino)
+}
+
+func (h *remoteFile) Fsync(ctx context.Context, dataSync bool) error {
+	return h.fs.Fsync(ctx, h.ino, dataSync)
+}
+
+func (h *remoteFile) Release(context.Context) error {
+	h.releaseOnce.Do(func() {
+		h.fs.UnpinIno(h.ino)
+	})
+	return nil
 }
 
 // ForgetIno drops a non-root inode mapping from the bijective node table.
@@ -310,7 +363,7 @@ func (f *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	}
 	parentID, ok := f.nodes.nodeID(parent)
 	if !ok {
-		return inofs.Attr{}, inofs.ErrNotFound
+		return inofs.Attr{}, inofs.ErrStale
 	}
 	start := time.Now()
 	resp, err := f.cfg.Client.V2MetaLookup(ctx, client.V2MetaLookupRequest{
@@ -330,7 +383,7 @@ func (f *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 func (f *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	nodeID, ok := f.nodes.nodeID(ino)
 	if !ok {
-		return inofs.Attr{}, inofs.ErrNotFound
+		return inofs.Attr{}, inofs.ErrStale
 	}
 	start := time.Now()
 	resp, err := f.cfg.Client.V2MetaGetAttr(ctx, client.V2MetaGetAttrRequest{
@@ -353,7 +406,7 @@ func (f *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	}
 	meta, ok := f.nodes.metaOf(ino)
 	if !ok {
-		return inofs.Attr{}, inofs.ErrNotFound
+		return inofs.Attr{}, inofs.ErrStale
 	}
 
 	var modePtr *uint32
@@ -462,7 +515,7 @@ func (f *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 	}
 	dirID, ok := f.nodes.nodeID(ino)
 	if !ok {
-		return inofs.DirPage{}, inofs.ErrNotFound
+		return inofs.DirPage{}, inofs.ErrStale
 	}
 	if limit == 0 {
 		limit = defaultReadDirPageLimit
@@ -539,7 +592,7 @@ func (f *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 func (f *FS) ReadLink(ctx context.Context, ino uint64) (string, error) {
 	nodeID, ok := f.nodes.nodeID(ino)
 	if !ok {
-		return "", inofs.ErrNotFound
+		return "", inofs.ErrStale
 	}
 	start := time.Now()
 	resp, err := f.cfg.Client.V2MetaReadLink(ctx, client.V2MetaReadLinkRequest{
@@ -562,7 +615,7 @@ func (f *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 	}
 	parentID, ok := f.nodes.nodeID(parent)
 	if !ok {
-		return inofs.Attr{}, nil, inofs.ErrNotFound
+		return inofs.Attr{}, nil, inofs.ErrStale
 	}
 	perm := mode & 0o7777
 	exclusive := int(flags)&os.O_EXCL != 0
@@ -598,17 +651,22 @@ func (f *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 		return inofs.Attr{}, nil, mapError(err)
 	}
 
-	attr := f.internObservedMode(resp.Attr, parent, perm == 0)
+	attr := f.internObservedOptions(resp.Attr, parent, perm == 0, true)
 	f.nodes.setDentryHint(parent, name, attr.Ino)
 	if int(flags)&os.O_TRUNC != 0 && attr.Size > 0 {
 		var zero int64
 		if truncated, terr := f.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Size: &zero}); terr != nil {
+			f.UnpinIno(attr.Ino)
 			return inofs.Attr{}, nil, terr
 		} else {
 			attr = truncated
 		}
 	}
-	return attr, inofs.NewStatelessFile(f, attr.Ino, flags|uint32(os.O_RDWR)), nil
+	return attr, &remoteFile{
+		fs:       f,
+		ino:      attr.Ino,
+		writable: inofs.IsWriteFlags(flags | uint32(os.O_RDWR)),
+	}, nil
 }
 
 func (f *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
@@ -616,20 +674,26 @@ func (f *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 	if f.cfg.ReadOnly && writable {
 		return nil, inofs.ErrReadOnly
 	}
-	meta, ok := f.nodes.metaOf(ino)
+	meta, ok := f.nodes.pinMetaOf(ino)
 	if !ok {
-		return nil, inofs.ErrNotFound
+		return nil, inofs.ErrStale
 	}
 	if meta.kind == inofs.KindDir && writable {
+		f.UnpinIno(ino)
 		return nil, inofs.ErrIsDir
 	}
 	if writable && int(flags)&os.O_TRUNC != 0 && meta.kind == inofs.KindRegular {
 		var zero int64
 		if _, err := f.SetAttr(ctx, ino, inofs.SetAttrRequest{Size: &zero}); err != nil {
+			f.UnpinIno(ino)
 			return nil, err
 		}
 	}
-	return inofs.NewStatelessFile(f, ino, flags), nil
+	return &remoteFile{
+		fs:       f,
+		ino:      ino,
+		writable: writable,
+	}, nil
 }
 
 func (f *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
@@ -641,7 +705,7 @@ func (f *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 	}
 	parentID, ok := f.nodes.nodeID(parent)
 	if !ok {
-		return inofs.Attr{}, inofs.ErrNotFound
+		return inofs.Attr{}, inofs.ErrStale
 	}
 	perm := mode & 0o7777
 	start := time.Now()
@@ -675,7 +739,7 @@ func (f *FS) Symlink(ctx context.Context, parent uint64, name, target string) (i
 	}
 	parentID, ok := f.nodes.nodeID(parent)
 	if !ok {
-		return inofs.Attr{}, inofs.ErrNotFound
+		return inofs.Attr{}, inofs.ErrStale
 	}
 	start := time.Now()
 	resp, err := f.cfg.Client.V2MetaSymlink(ctx, client.V2MetaSymlinkRequest{
@@ -702,11 +766,11 @@ func (f *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (i
 	}
 	srcNodeID, ok := f.nodes.nodeID(ino)
 	if !ok {
-		return inofs.Attr{}, inofs.ErrNotFound
+		return inofs.Attr{}, inofs.ErrStale
 	}
 	dstParentID, ok := f.nodes.nodeID(newParent)
 	if !ok {
-		return inofs.Attr{}, inofs.ErrNotFound
+		return inofs.Attr{}, inofs.ErrStale
 	}
 	start := time.Now()
 	resp, err := f.cfg.Client.V2MetaLink(ctx, client.V2MetaLinkRequest{
@@ -733,7 +797,7 @@ func (f *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 	}
 	parentID, ok := f.nodes.nodeID(parent)
 	if !ok {
-		return inofs.ErrNotFound
+		return inofs.ErrStale
 	}
 	start := time.Now()
 	_, err := f.cfg.Client.V2MetaUnlink(ctx, client.V2MetaUnlinkRequest{
@@ -760,7 +824,7 @@ func (f *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	}
 	parentID, ok := f.nodes.nodeID(parent)
 	if !ok {
-		return inofs.ErrNotFound
+		return inofs.ErrStale
 	}
 	start := time.Now()
 	_, err := f.cfg.Client.V2MetaRmdir(ctx, client.V2MetaRmdirRequest{
@@ -794,11 +858,11 @@ func (f *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	}
 	oldParentID, ok := f.nodes.nodeID(oldParent)
 	if !ok {
-		return inofs.ErrNotFound
+		return inofs.ErrStale
 	}
 	newParentID, ok := f.nodes.nodeID(newParent)
 	if !ok {
-		return inofs.ErrNotFound
+		return inofs.ErrStale
 	}
 
 	// Inspect the source kind authoritatively via /v2/meta/lookup so rename
@@ -990,7 +1054,7 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 		}
 		parentID, ok := f.nodes.nodeID(item.ParentIno)
 		if !ok {
-			results[idx] = inofs.BatchCreateResult{Err: inofs.ErrNotFound}
+			results[idx] = inofs.BatchCreateResult{Err: inofs.ErrStale}
 			continue
 		}
 
@@ -1084,7 +1148,7 @@ func (f *FS) fallbackBatchCreateItem(ctx context.Context, item inofs.BatchCreate
 		return inofs.Attr{}, err
 	}
 	if fh != nil {
-		_ = fh.Release(ctx)
+		defer func() { _ = fh.Release(ctx) }()
 	}
 	if len(item.Data) > 0 {
 		sz := int64(len(item.Data))

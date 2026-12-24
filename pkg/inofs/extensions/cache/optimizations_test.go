@@ -458,7 +458,7 @@ func TestCacheReadaheadPlanRampAndStripeOrdering(t *testing.T) {
 	dc := newDataCache((Config{
 		BlockSize:    bs,
 		MaxDataBytes: 64 * 1024 * 1024,
-	}).withDefaults())
+	}).withDefaults(), nil)
 
 	if got := dc.maxReadaheadBlocks(); got != 16 {
 		t.Fatalf("default 16 MiB maxReadaheadBlocks for 1 MiB blocks = %d, want 16", got)
@@ -514,15 +514,15 @@ func TestCacheReadaheadPlanRampAndStripeOrdering(t *testing.T) {
 	}
 
 	// Explicit ReadaheadBlocks > 0 caps window; < 0 disables readahead.
-	dcCap := newDataCache((Config{BlockSize: bs, ReadaheadBlocks: 3}).withDefaults())
+	dcCap := newDataCache((Config{BlockSize: bs, ReadaheadBlocks: 3}).withDefaults(), nil)
 	if got := dcCap.maxReadaheadBlocks(); got != 3 {
 		t.Fatalf("explicit ReadaheadBlocks=3 maxReadaheadBlocks = %d, want 3", got)
 	}
-	dcOff := newDataCache((Config{BlockSize: bs, ReadaheadBlocks: -1}).withDefaults())
+	dcOff := newDataCache((Config{BlockSize: bs, ReadaheadBlocks: -1}).withDefaults(), nil)
 	if got := dcOff.maxReadaheadBlocks(); got != 0 {
 		t.Fatalf("ReadaheadBlocks=-1 maxReadaheadBlocks = %d, want 0", got)
 	}
-	dcBytesOff := newDataCache((Config{BlockSize: bs, ReadaheadMaxBytes: -1}).withDefaults())
+	dcBytesOff := newDataCache((Config{BlockSize: bs, ReadaheadMaxBytes: -1}).withDefaults(), nil)
 	if got := dcBytesOff.maxReadaheadBlocks(); got != 0 {
 		t.Fatalf("ReadaheadMaxBytes=-1 maxReadaheadBlocks = %d, want 0", got)
 	}

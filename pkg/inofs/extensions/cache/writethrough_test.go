@@ -667,6 +667,148 @@ func TestCacheTruncateShrinkGrowAndSparseWritePreservation(t *testing.T) {
 	}
 }
 
+func TestCacheWriteThroughCASRevisionJumpInvalidatesStaleData(t *testing.T) {
+	ctx := context.Background()
+	backend := newFullCountingFS()
+	diskDir := t.TempDir()
+	const blockSize = 4096
+
+	cfs := New(backend, Config{
+		BlockSize:          blockSize,
+		MaxDataBytes:       1024 * 1024,
+		DiskCacheDir:       diskDir,
+		DiskCacheMaxBytes:  4 * 1024 * 1024,
+		DiskCacheFreeRatio: -1,
+		ReadaheadBlocks:    -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	// 1. Client A caches "abcd" at rev 1 (no SSE delivery for foreign mutations below).
+	attr, f, err := backend.mem.Create(ctx, inofs.RootIno, "cas.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := f.WriteAt(ctx, 0, []byte("abcd")); err != nil {
+		t.Fatalf("seed write: %v", err)
+	}
+	_ = f.Release(ctx)
+
+	a1, err := cfs.GetAttr(ctx, attr.Ino)
+	if err != nil {
+		t.Fatalf("getattr rev1: %v", err)
+	}
+	buf := make([]byte, 16)
+	if n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf); err != nil || string(buf[:n]) != "abcd" {
+		t.Fatalf("warm read: %q err=%v", buf[:n], err)
+	}
+
+	// Client B mutates byte 3 ("abcd" -> "abcZ", advancing rev1 -> rev1+1) directly in backend without SSE!
+	if _, err := backend.mem.WriteAt(ctx, attr.Ino, 3, []byte("Z")); err != nil {
+		t.Fatalf("client B write: %v", err)
+	}
+
+	// Client A writes "X" at offset 0 via WriteSegments; CAS commits on top of Client B's rev -> rev1+2 ("XbcZ").
+	a3, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("X")}}, nil)
+	if err != nil {
+		t.Fatalf("client A WriteSegments: %v", err)
+	}
+	if a3.Revision != a1.Revision+2 {
+		t.Fatalf("expected revision jump %d -> %d, got %d", a1.Revision, a1.Revision+2, a3.Revision)
+	}
+
+	// CacheFS MUST NOT patch "X" onto stale rev1 "abcd" ("Xbcd"); it must read "XbcZ"!
+	n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+	if err != nil || string(buf[:n]) != "XbcZ" {
+		t.Fatalf("post-CAS-jump ReadAt = %q (err=%v), want XbcZ", string(buf[:n]), err)
+	}
+
+	// 2. Normal contiguous rev -> rev+1 partial WriteSegments MUST still hit L1 with 0 backend reads!
+	readsBefore := backend.readAts.Load()
+	a4, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 1, Data: []byte("Y")}}, nil)
+	if err != nil {
+		t.Fatalf("contiguous WriteSegments: %v", err)
+	}
+	if a4.Revision != a3.Revision+1 {
+		t.Fatalf("expected contiguous rev %d -> %d, got %d", a3.Revision, a3.Revision+1, a4.Revision)
+	}
+	n, err = cfs.ReadAt(ctx, attr.Ino, 0, buf)
+	if err != nil || string(buf[:n]) != "XYcZ" {
+		t.Fatalf("contiguous ReadAt = %q (err=%v), want XYcZ", string(buf[:n]), err)
+	}
+	if backend.readAts.Load() != readsBefore {
+		t.Fatalf("expected 0 backend reads after contiguous rev+1 WriteSegments, got %d", backend.readAts.Load()-readsBefore)
+	}
+
+	// 3. Multi-block CAS jump: Client B mutates untouched block 1 while Client A patches block 0.
+	multiAttr, mf, err := cfs.Create(ctx, inofs.RootIno, "multi-cas.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create multi: %v", err)
+	}
+	_ = mf.Release(ctx)
+	seed := append(bytes.Repeat([]byte{'A'}, blockSize), bytes.Repeat([]byte{'B'}, blockSize)...)
+	seedSz := int64(len(seed))
+	if _, err := cfs.WriteSegments(ctx, multiAttr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seed}}, &seedSz); err != nil {
+		t.Fatalf("seed multi: %v", err)
+	}
+	// Client B overwrites block 1 directly without SSE.
+	foreignBlk1 := bytes.Repeat([]byte{'F'}, blockSize)
+	if _, err := backend.mem.WriteAt(ctx, multiAttr.Ino, blockSize, foreignBlk1); err != nil {
+		t.Fatalf("client B block 1: %v", err)
+	}
+	// Client A patches 1 byte in block 0 (rev jumps by +2).
+	if _, err := cfs.WriteSegments(ctx, multiAttr.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte{'X'}}}, nil); err != nil {
+		t.Fatalf("client A block 0 patch: %v", err)
+	}
+	gotMulti := readAllViaCache(t, ctx, cfs, multiAttr.Ino, seedSz, blockSize)
+	wantMulti := append(bytes.Repeat([]byte{'A'}, blockSize), foreignBlk1...)
+	wantMulti[0] = 'X'
+	if !bytes.Equal(gotMulti, wantMulti) {
+		t.Fatalf("multi-block CAS jump served stale block data")
+	}
+
+	// 4. SetAttr(Size) CAS jump: Client B mutates content before Client A shrinks size.
+	truncAttr, tf, err := cfs.Create(ctx, inofs.RootIno, "trunc-cas.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create trunc-cas: %v", err)
+	}
+	_ = tf.Release(ctx)
+	sz4 := int64(4)
+	if _, err := cfs.WriteSegments(ctx, truncAttr.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("abcd")}}, &sz4); err != nil {
+		t.Fatalf("seed trunc-cas: %v", err)
+	}
+	if _, err := backend.mem.WriteAt(ctx, truncAttr.Ino, 0, []byte("ZZZZ")); err != nil {
+		t.Fatalf("client B overwrite: %v", err)
+	}
+	sz2 := int64(2)
+	if _, err := cfs.SetAttr(ctx, truncAttr.Ino, inofs.SetAttrRequest{Size: &sz2}); err != nil {
+		t.Fatalf("client A SetAttr shrink: %v", err)
+	}
+	n, err = cfs.ReadAt(ctx, truncAttr.Ino, 0, buf)
+	if err != nil || string(buf[:n]) != "ZZ" {
+		t.Fatalf("post-SetAttr CAS jump ReadAt = %q (err=%v), want ZZ", string(buf[:n]), err)
+	}
+
+	// 5. Empty WriteSegments(nil, nil) observing a foreign rev+1 same-size write must invalidate stale L1.
+	emptyAttr, ef, err := cfs.Create(ctx, inofs.RootIno, "empty-seg.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create empty-seg: %v", err)
+	}
+	_ = ef.Release(ctx)
+	if _, err := cfs.WriteSegments(ctx, emptyAttr.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("abcd")}}, &sz4); err != nil {
+		t.Fatalf("seed empty-seg: %v", err)
+	}
+	if _, err := backend.mem.WriteAt(ctx, emptyAttr.Ino, 0, []byte("QQQQ")); err != nil {
+		t.Fatalf("client B same-size write: %v", err)
+	}
+	if _, err := cfs.WriteSegments(ctx, emptyAttr.Ino, nil, nil); err != nil {
+		t.Fatalf("empty WriteSegments: %v", err)
+	}
+	n, err = cfs.ReadAt(ctx, emptyAttr.Ino, 0, buf)
+	if err != nil || string(buf[:n]) != "QQQQ" {
+		t.Fatalf("post-empty-WriteSegments ReadAt = %q (err=%v), want QQQQ", string(buf[:n]), err)
+	}
+}
+
 /* Refcounted Buffer Pool & Concurrency Stress Tests */
 
 func TestBufPoolClassesRefcountingAndZeroing(t *testing.T) {

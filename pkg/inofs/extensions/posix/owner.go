@@ -406,8 +406,8 @@ func (p *PosixFS) childInitOwnerAndMode(ctx context.Context, parent uint64, mode
 	return uid, gid, effectiveMode
 }
 
-func (p *PosixFS) clearSetIDOnWrite(ctx context.Context, ino uint64) {
-	attr, err := p.GetAttr(ctx, ino)
+func (p *PosixFS) clearSetIDOnWriteLocked(ctx context.Context, ino uint64) {
+	attr, err := p.getAttrLocked(ctx, ino)
 	if err != nil {
 		return
 	}

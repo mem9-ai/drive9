@@ -1022,6 +1022,9 @@ func (c *Client) V2MetaCopyRange(ctx context.Context, req V2MetaCopyRangeRequest
 // headers plus Range, never forwards drive9 Bearer credentials or X-Dat9-Actor,
 // and reuses the client's pooled HTTP transport.
 func (c *Client) V2MetaFetchPresignedRange(ctx context.Context, presignedURL string, headers map[string]string, off, length int64) ([]byte, error) {
+	if err := c.checkV2MetaView(http.MethodGet, "/v2/meta/presigned-get"); err != nil {
+		return nil, err
+	}
 	if presignedURL == "" {
 		return nil, fmt.Errorf("v2/meta presigned GET: URL is required")
 	}
@@ -1087,6 +1090,9 @@ func (c *Client) V2MetaFetchPresignedRange(ctx context.Context, presignedURL str
 // the server-returned headers, never sends drive9 Bearer auth or X-Dat9-Actor,
 // and reuses the client's pooled HTTP transport.
 func (c *Client) V2MetaPutPresignedBlock(ctx context.Context, presignedURL string, headers map[string]string, data []byte) error {
+	if err := c.checkV2MetaView(http.MethodPut, "/v2/meta/presigned-put"); err != nil {
+		return err
+	}
 	if presignedURL == "" {
 		return fmt.Errorf("v2/meta presigned PUT: URL is required")
 	}
@@ -1134,7 +1140,51 @@ const (
 	v2MetaBaseRetryBackoff    = 50 * time.Millisecond
 )
 
+func isV2MetaReadEndpoint(method, endpoint string) bool {
+	pathOnly, _, _ := strings.Cut(endpoint, "?")
+	if method == http.MethodGet {
+		return pathOnly == "/v2/meta/capabilities" || pathOnly == "/v2/meta/presigned-get"
+	}
+	if method != http.MethodPost {
+		return false
+	}
+	switch pathOnly {
+	case "/v2/meta/lookup",
+		"/v2/meta/getattr",
+		"/v2/meta/readdir",
+		"/v2/meta/readlink",
+		"/v2/meta/read-plan",
+		"/v2/meta/batch-read":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) checkV2MetaView(method, endpoint string) error {
+	if c == nil {
+		return nil
+	}
+	if c.publishedLayer != "" || c.view.LayerID != "" {
+		return &V2MetaError{
+			StatusCode: http.StatusNotImplemented,
+			Code:       V2MetaErrCodeViewNotImplemented,
+			Errno:      38,
+			Message:    "v2/meta API is not supported on layer-bound client",
+		}
+	}
+	if !isV2MetaReadEndpoint(method, endpoint) && c.view.WriteGuard != nil {
+		if err := c.view.WriteGuard(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *Client) doV2Meta(ctx context.Context, method, endpoint string, reqBody, dst any, idempotent bool) error {
+	if err := c.checkV2MetaView(method, endpoint); err != nil {
+		return err
+	}
 	var payload []byte
 	if reqBody != nil {
 		var err error

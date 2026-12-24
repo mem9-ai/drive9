@@ -261,16 +261,16 @@ func (w *WritebackFS) materializeTempInoNoInline(ctx context.Context, tempIno ui
 func (w *WritebackFS) materializeTempInoInternal(ctx context.Context, tempIno uint64, waitTimeout time.Duration, allowInline bool) error {
 	for {
 		w.mu.Lock()
-		if _, resolved := w.tempToReal[tempIno]; resolved {
-			w.mu.Unlock()
-			return nil
-		}
 		if waitCh, inFlight := w.inFlightCreates[tempIno]; inFlight {
 			w.mu.Unlock()
 			if err := waitForChan(ctx, waitCh, waitTimeout); err != nil {
 				return err
 			}
 			continue
+		}
+		if _, resolved := w.tempToReal[tempIno]; resolved {
+			w.mu.Unlock()
+			return nil
 		}
 		tn, exists := w.tempNodes[tempIno]
 		if !exists {
@@ -421,8 +421,21 @@ func (w *WritebackFS) commitTempBatch(
 	results, rpcErr := inofs.ForwardBatchCreate(ctx, w.Inner, items)
 	w.batchesFlushed.Add(1)
 
+	type stageRewrite struct {
+		idx     int
+		tempIno uint64
+		realIno uint64
+		syncNow bool
+	}
+	type deferredDone struct {
+		idx     int
+		tempIno uint64
+	}
+
 	var firstErr error
 	var removeStageFiles []string
+	var rewriteStages []stageRewrite
+	var deferredRemoves []deferredDone
 
 	w.mu.Lock()
 	for i, prep := range preps {
@@ -466,6 +479,7 @@ func (w *WritebackFS) commitTempBatch(
 			w.openCounts[realIno] += c
 			delete(w.openCounts, tn.tempIno)
 		}
+		deferDone := false
 		if buf != nil {
 			if prep.tookInline {
 				buf.inFlight.Clear()
@@ -481,27 +495,68 @@ func (w *WritebackFS) commitTempBatch(
 			delete(w.inodes, tn.tempIno)
 			if buf.hasPendingFlush() {
 				w.inodes[realIno] = buf
+				if w.stage != nil && buf.stagedOnDisk && buf.stagedIsTemp {
+					w.stagedTempRealInos[realIno] = struct{}{}
+					deferDone = true
+					rewriteStages = append(rewriteStages, stageRewrite{
+						idx:     i,
+						tempIno: tn.tempIno,
+						realIno: realIno,
+						syncNow: buf.stagedSynced,
+					})
+				}
 			} else {
 				buf.detachActiveSpillLocked()
 				buf.flushed = true
 				buf.flushGen++
 				w.syncBufAccountingLocked(buf)
-				if stageFile := buf.clearStageLocked(); stageFile != "" {
+				if stageFile := w.clearBufStageLocked(tn.tempIno, buf); stageFile != "" {
 					removeStageFiles = append(removeStageFiles, stageFile)
+					deferDone = true
+					deferredRemoves = append(deferredRemoves, deferredDone{
+						idx:     i,
+						tempIno: tn.tempIno,
+					})
 				}
 			}
 		}
+		w.syncInoPinLocked(realIno)
 		w.completedOps.Add(1)
-		delete(w.inFlightCreates, tn.tempIno)
-		close(doneChans[i])
+		if !deferDone {
+			delete(w.inFlightCreates, tn.tempIno)
+			close(doneChans[i])
+		}
 	}
 	w.mu.Unlock()
 
-	if w.stage != nil {
-		for _, f := range removeStageFiles {
-			w.stage.RemoveFile(f)
+	if len(removeStageFiles) > 0 {
+		if w.stage != nil {
+			for _, f := range removeStageFiles {
+				w.stage.RemoveFile(f)
+			}
 		}
+		w.mu.Lock()
+		for _, d := range deferredRemoves {
+			delete(w.inFlightCreates, d.tempIno)
+			close(doneChans[d.idx])
+		}
+		w.mu.Unlock()
 	}
+
+	if len(rewriteStages) > 0 {
+		for _, rw := range rewriteStages {
+			if rwErr := w.persistStageForInode(rw.realIno, rw.syncNow); rwErr != nil && firstErr == nil {
+				firstErr = rwErr
+			}
+		}
+		w.mu.Lock()
+		for _, rw := range rewriteStages {
+			delete(w.inFlightCreates, rw.tempIno)
+			close(doneChans[rw.idx])
+		}
+		w.mu.Unlock()
+	}
+
 	return firstErr
 }
 
@@ -567,10 +622,11 @@ func (w *WritebackFS) dropUnlinkedBuf(realIno uint64, buf *inodeBuf) {
 	buf.streamFailCount = 0
 	buf.streamBackoffUntil = time.Time{}
 	buf.flushGen++
-	stageFile = buf.clearStageLocked()
+	stageFile = w.clearBufStageLocked(realIno, buf)
 	w.syncBufAccountingLocked(buf)
 	if w.inodes[realIno] == buf {
 		delete(w.inodes, realIno)
+		w.syncInoPinLocked(realIno)
 	}
 	w.mu.Unlock()
 	if stageFile != "" && w.stage != nil {
@@ -697,10 +753,11 @@ func (w *WritebackFS) flushLockedBuf(ctx context.Context, realIno uint64, buf *i
 		buf.flushed = true
 		buf.streamReady = false
 		buf.detachActiveSpillLocked()
-		stageToRemove = buf.clearStageLocked()
+		stageToRemove = w.clearBufStageLocked(realIno, buf)
 		w.syncBufAccountingLocked(buf)
 		if w.inodes[realIno] == buf {
 			delete(w.inodes, realIno)
+			w.syncInoPinLocked(realIno)
 		}
 	} else {
 		w.syncBufAccountingLocked(buf)
@@ -835,13 +892,21 @@ func (w *WritebackFS) Stop(ctx context.Context) error {
 		}
 	}
 
-	// Release any still-charged budget and spill files if Drain failed (e.g. backend down).
+	// Release any still-charged budget, spill files, and inode pins if Drain failed (e.g. backend down).
 	w.mu.Lock()
-	for _, buf := range w.inodes {
+	for ino, buf := range w.inodes {
 		buf.detachActiveSpillLocked()
 		buf.intervals.Clear()
 		buf.inFlight.Clear()
 		w.syncBufAccountingLocked(buf)
+		delete(w.inodes, ino)
+	}
+	clear(w.stagedTempRealInos)
+	for ino := range w.pinnedInos {
+		delete(w.pinnedInos, ino)
+		if w.pinner != nil {
+			w.pinner.UnpinIno(ino)
+		}
 	}
 	w.mu.Unlock()
 

@@ -186,7 +186,11 @@ func buildViewRuntime(
 		}
 	}
 
-	if caps, ok := shouldUseV2MainRuntime(context.Background(), localCfg, cl, remoteRoot, cacheBase, mountHash, binding); ok {
+	caps, useV2, err := shouldUseV2MainRuntime(context.Background(), localCfg, cl, remoteRoot, cacheBase, mountHash, binding)
+	if err != nil {
+		return nil, err
+	}
+	if useV2 {
 		return buildV2MainRuntime(
 			localCfg,
 			cl,

@@ -24,6 +24,11 @@ import (
 /* Production Crash-Recovery WAL Staging Store */
 
 var (
+	// ErrRecoveryConflict is returned by Recover when a deferred-create WAL
+	// record collides with an existing entry at the same parent/name, refusing
+	// to overwrite another writer's file.
+	ErrRecoveryConflict = errors.New("writeback: recovery create conflict")
+
 	walMagic       = [8]byte{'D', '9', 'W', 'B', 'W', 'A', 'L', 0}
 	errCorruptWAL  = errors.New("writeback: corrupt staging WAL")
 	walStreamChunk = 256 * 1024
@@ -86,7 +91,6 @@ type stageRecordMeta struct {
 
 func (m stageRecordMeta) hasTruncate() bool    { return m.Flags&stageFlagHasTruncate != 0 }
 func (m stageRecordMeta) hasPendingSize() bool { return m.Flags&stageFlagHasPendingSize != 0 }
-func (m stageRecordMeta) isExclusive() bool    { return m.Flags&stageFlagExclusive != 0 }
 
 func (m stageRecordMeta) setAttrRequest() (inofs.SetAttrRequest, bool) {
 	var req inofs.SetAttrRequest
@@ -546,11 +550,11 @@ func (s *stageStore) quarantine(name string) {
 /* Streaming WAL Reader and Validator */
 
 type walReader struct {
-	f         *os.File
-	br        *bufio.Reader
-	meta      stageRecordMeta
-	segCount  uint32
-	segsRead  uint32
+	f        *os.File
+	br       *bufio.Reader
+	meta     stageRecordMeta
+	segCount uint32
+	segsRead uint32
 }
 
 func (s *stageStore) verifyAndOpen(name string) (*walReader, error) {
@@ -989,20 +993,15 @@ func (w *WritebackFS) replayWALRecord(
 		if err != nil {
 			return 0, err
 		}
-		flags := uint32(os.O_RDWR | os.O_CREATE)
-		if meta.isExclusive() {
-			flags |= uint32(os.O_EXCL)
-		}
+		flags := uint32(os.O_RDWR | os.O_CREATE | os.O_EXCL)
 		attr, f, err := w.Inner.Create(ctx, parentIno, meta.Name, meta.Mode, flags)
 		if err != nil {
-			if !errors.Is(err, inofs.ErrExist) {
-				return 0, err
+			if errors.Is(err, inofs.ErrExist) {
+				return 0, fmt.Errorf("%w: %w", ErrRecoveryConflict, inofs.ErrExist)
 			}
-			attr, err = w.Inner.Lookup(ctx, parentIno, meta.Name)
-			if err != nil {
-				return 0, err
-			}
-		} else if f != nil {
+			return 0, err
+		}
+		if f != nil {
 			_ = f.Release(ctx)
 		}
 		targetIno = attr.Ino

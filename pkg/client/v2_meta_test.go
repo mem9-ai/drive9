@@ -1094,3 +1094,166 @@ func TestV2MetaCopyRangeAndFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestV2MetaRejectedOnLayerBoundClientsAndWriteGuard(t *testing.T) {
+	const layerID = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
+	ctx := context.Background()
+
+	var httpCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		t.Errorf("unexpected HTTP request on isolated client: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	base := New(srv.URL, "secret-token")
+
+	workingClient, err := base.WithView(ViewBinding{LayerID: layerID, Fence: 3})
+	if err != nil {
+		t.Fatalf("WithView: %v", err)
+	}
+	workingGuardedClient, err := base.WithView(ViewBinding{
+		LayerID: layerID,
+		Fence:   1,
+		WriteGuard: func() error {
+			return errors.New("write guard should be preempted by VIEW_NOT_IMPLEMENTED")
+		},
+	})
+	if err != nil {
+		t.Fatalf("WithView guarded: %v", err)
+	}
+	publishedClient, err := base.WithPublishedLayer(layerID)
+	if err != nil {
+		t.Fatalf("WithPublishedLayer: %v", err)
+	}
+
+	assertLayerRejected := func(t *testing.T, op string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected VIEW_NOT_IMPLEMENTED error, got nil", op)
+		}
+		var me *V2MetaError
+		if !errors.As(err, &me) {
+			t.Fatalf("%s: expected *V2MetaError, got %T (%v)", op, err, err)
+		}
+		if me.StatusCode != http.StatusNotImplemented || me.Code != V2MetaErrCodeViewNotImplemented || me.Errno != 38 {
+			t.Fatalf("%s: got %+v, want status=501 code=VIEW_NOT_IMPLEMENTED errno=38", op, me)
+		}
+		if !IsV2MetaUnsupported(err) || !errors.Is(err, syscall.ENOSYS) {
+			t.Fatalf("%s: expected IsV2MetaUnsupported and ENOSYS for %v", op, err)
+		}
+	}
+
+	allV2Ops := func(c *Client, presignedBase string) []struct {
+		name string
+		read bool
+		call func() error
+	} {
+		mode := uint32(0o644)
+		return []struct {
+			name string
+			read bool
+			call func() error
+		}{
+			{"V2MetaCapabilities", true, func() error { _, e := c.V2MetaCapabilities(ctx, V2MetaView{Kind: V2MetaViewMain}); return e }},
+			{"V2MetaLookup", true, func() error { _, e := c.V2MetaLookup(ctx, V2MetaLookupRequest{ParentID: "root", Name: "a"}); return e }},
+			{"V2MetaGetAttr", true, func() error { _, e := c.V2MetaGetAttr(ctx, V2MetaGetAttrRequest{NodeID: "root"}); return e }},
+			{"V2MetaReadDir", true, func() error { _, e := c.V2MetaReadDir(ctx, V2MetaReadDirRequest{DirID: "root"}); return e }},
+			{"V2MetaReadLink", true, func() error { _, e := c.V2MetaReadLink(ctx, V2MetaReadLinkRequest{NodeID: "n1"}); return e }},
+			{"V2MetaReadPlan", true, func() error { _, e := c.V2MetaReadPlan(ctx, V2MetaReadPlanRequest{NodeID: "n1"}); return e }},
+			{"V2MetaBatchRead", true, func() error { _, e := c.V2MetaBatchRead(ctx, V2MetaBatchReadRequest{NodeIDs: []string{"n1"}}); return e }},
+			{"V2MetaFetchPresignedRange", true, func() error { _, e := c.V2MetaFetchPresignedRange(ctx, presignedBase+"/obj", nil, 0, 4); return e }},
+			{"V2MetaCreate", false, func() error { _, e := c.V2MetaCreate(ctx, V2MetaCreateRequest{ParentID: "root", Name: "a"}); return e }},
+			{"V2MetaBatchCreate", false, func() error { _, e := c.V2MetaBatchCreate(ctx, V2MetaBatchCreateRequest{}); return e }},
+			{"V2MetaMkdir", false, func() error { _, e := c.V2MetaMkdir(ctx, V2MetaMkdirRequest{ParentID: "root", Name: "d"}); return e }},
+			{"V2MetaSymlink", false, func() error {
+				_, e := c.V2MetaSymlink(ctx, V2MetaSymlinkRequest{ParentID: "root", Name: "s", Target: "a"})
+				return e
+			}},
+			{"V2MetaLink", false, func() error {
+				_, e := c.V2MetaLink(ctx, V2MetaLinkRequest{SrcNodeID: "n1", DstParentID: "root", DstName: "l"})
+				return e
+			}},
+			{"V2MetaSetAttr", false, func() error { _, e := c.V2MetaSetAttr(ctx, V2MetaSetAttrRequest{NodeID: "n1", Mode: &mode}); return e }},
+			{"V2MetaAllocWrite", false, func() error { _, e := c.V2MetaAllocWrite(ctx, V2MetaAllocWriteRequest{NodeID: "n1"}); return e }},
+			{"V2MetaAllocWriteRefresh", false, func() error {
+				_, e := c.V2MetaAllocWriteRefresh(ctx, V2MetaAllocWriteRefreshRequest{NodeID: "n1", UploadID: "u1"})
+				return e
+			}},
+			{"V2MetaCommitWrite", false, func() error {
+				_, e := c.V2MetaCommitWrite(ctx, V2MetaCommitWriteRequest{NodeID: "n1", Mode: V2MetaCommitReplaceInline})
+				return e
+			}},
+			{"V2MetaAppend", false, func() error { _, e := c.V2MetaAppend(ctx, V2MetaAppendRequest{NodeID: "n1"}); return e }},
+			{"V2MetaUnlink", false, func() error { _, e := c.V2MetaUnlink(ctx, V2MetaUnlinkRequest{ParentID: "root", Name: "a"}); return e }},
+			{"V2MetaRmdir", false, func() error { _, e := c.V2MetaRmdir(ctx, V2MetaRmdirRequest{ParentID: "root", Name: "d"}); return e }},
+			{"V2MetaRenameFile", false, func() error {
+				_, e := c.V2MetaRenameFile(ctx, V2MetaRenameFileRequest{SrcParentID: "root", SrcName: "a", DstParentID: "root", DstName: "b"})
+				return e
+			}},
+			{"V2MetaRenameDir", false, func() error {
+				_, e := c.V2MetaRenameDir(ctx, V2MetaRenameDirRequest{SrcParentID: "root", SrcName: "d1", DstParentID: "root", DstName: "d2"})
+				return e
+			}},
+			{"V2MetaCopyRange", false, func() error {
+				_, e := c.V2MetaCopyRange(ctx, V2MetaCopyRangeRequest{SrcNodeID: "n1", DstNodeID: "n2", Length: 4})
+				return e
+			}},
+			{"V2MetaPutPresignedBlock", false, func() error { return c.V2MetaPutPresignedBlock(ctx, presignedBase+"/put", nil, []byte("x")) }},
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		cli  *Client
+	}{
+		{"working_layer", workingClient},
+		{"working_layer_with_guard", workingGuardedClient},
+		{"published_layer", publishedClient},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, op := range allV2Ops(tc.cli, srv.URL) {
+				assertLayerRejected(t, op.name, op.call())
+			}
+		})
+	}
+	if got := httpCalls.Load(); got != 0 {
+		t.Fatalf("layer-bound clients sent %d HTTP requests, want 0", got)
+	}
+
+	// Main client with WriteGuard blocks all mutating v2/meta endpoints before HTTP,
+	// while permitting read endpoints and presigned GET.
+	var readHits atomic.Int32
+	readSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		readHits.Add(1)
+		if r.URL.Path == "/obj" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("abcd"))
+			return
+		}
+		writeTestJSON(t, w, http.StatusOK, map[string]any{})
+	}))
+	defer readSrv.Close()
+
+	guardErr := errors.New("main write guard blocked")
+	mainGuarded := New(readSrv.URL, "secret-token")
+	mainGuarded.view.WriteGuard = func() error { return guardErr }
+
+	var wantReads int32
+	for _, op := range allV2Ops(mainGuarded, readSrv.URL) {
+		if op.read {
+			wantReads++
+			if err := op.call(); err != nil {
+				t.Fatalf("main guarded read %s failed: %v", op.name, err)
+			}
+			continue
+		}
+		if err := op.call(); !errors.Is(err, guardErr) {
+			t.Fatalf("main guarded write %s: got %v, want %v", op.name, err, guardErr)
+		}
+	}
+	if got := readHits.Load(); got != wantReads {
+		t.Fatalf("main guarded client issued %d HTTP requests, want %d (reads only)", got, wantReads)
+	}
+}

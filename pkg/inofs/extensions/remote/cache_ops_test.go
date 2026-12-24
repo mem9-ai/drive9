@@ -441,7 +441,8 @@ func TestReadPlanCacheInvalidation(t *testing.T) {
 		t.Fatalf("after SSE write ReadAt f1 = %q err=%v", string(buf[:n]), err)
 	}
 
-	// 4. SSE EventAttrChanged invalidates f2.
+	// 4. SSE setattr & setmeta emit EventDataChanged (covers truncate) and invalidate f2;
+	// chmod emits EventAttrChanged and also invalidates f2's read-plan.
 	callsBefore = srv.readPlanCalls.Load()
 	srv.pushSSE("file_changed", client.ChangeEvent{
 		Seq:          2,
@@ -450,7 +451,7 @@ func TestReadPlanCacheInvalidation(t *testing.T) {
 		NodeID:       f2ID,
 		ParentNodeID: "root",
 	})
-	waitEvent(inofs.EventAttrChanged, f2.Ino)
+	waitEvent(inofs.EventDataChanged, f2.Ino)
 	if _, err := rfs.ReadAt(ctx, f2.Ino, 0, buf[:16]); err != nil {
 		t.Fatalf("ReadAt f2 after SSE setattr: %v", err)
 	}
@@ -458,10 +459,42 @@ func TestReadPlanCacheInvalidation(t *testing.T) {
 		t.Fatalf("expected f2 read-plan re-fetch after SSE setattr")
 	}
 
-	// 5. SSE EventInodeRemoved (unlink) invalidates f1.
 	callsBefore = srv.readPlanCalls.Load()
 	srv.pushSSE("file_changed", client.ChangeEvent{
 		Seq:          3,
+		Op:           "setmeta",
+		Actor:        "other",
+		NodeID:       f2ID,
+		ParentNodeID: "root",
+	})
+	waitEvent(inofs.EventDataChanged, f2.Ino)
+	if _, err := rfs.ReadAt(ctx, f2.Ino, 0, buf[:16]); err != nil {
+		t.Fatalf("ReadAt f2 after SSE setmeta: %v", err)
+	}
+	if srv.readPlanCalls.Load() != callsBefore+1 {
+		t.Fatalf("expected f2 read-plan re-fetch after SSE setmeta")
+	}
+
+	callsBefore = srv.readPlanCalls.Load()
+	srv.pushSSE("file_changed", client.ChangeEvent{
+		Seq:          4,
+		Op:           "chmod",
+		Actor:        "other",
+		NodeID:       f2ID,
+		ParentNodeID: "root",
+	})
+	waitEvent(inofs.EventAttrChanged, f2.Ino)
+	if _, err := rfs.ReadAt(ctx, f2.Ino, 0, buf[:16]); err != nil {
+		t.Fatalf("ReadAt f2 after SSE chmod: %v", err)
+	}
+	if srv.readPlanCalls.Load() != callsBefore+1 {
+		t.Fatalf("expected f2 read-plan re-fetch after SSE chmod")
+	}
+
+	// 5. SSE EventInodeRemoved (unlink) invalidates f1.
+	callsBefore = srv.readPlanCalls.Load()
+	srv.pushSSE("file_changed", client.ChangeEvent{
+		Seq:          5,
 		Op:           "unlink",
 		Actor:        "other",
 		NodeID:       f1ID,
@@ -475,14 +508,26 @@ func TestReadPlanCacheInvalidation(t *testing.T) {
 		t.Fatalf("expected f1 read-plan re-fetch after SSE unlink")
 	}
 
-	// 6. SSE EventResetAll clears entire read-plan cache.
+	// 6. SSE EventResetAll clears entire read-plan cache (retention_gap and seq_too_old).
 	if rfs.readPlans.len() == 0 {
 		t.Fatal("expected non-empty readPlanCache before reset")
 	}
-	srv.pushSSE("reset", client.ResetEvent{Seq: 4, Reason: "retention_gap"})
+	srv.pushSSE("reset", client.ResetEvent{Seq: 6, Reason: "retention_gap"})
 	waitEvent(inofs.EventResetAll, 0)
 	if got := rfs.readPlans.len(); got != 0 {
 		t.Fatalf("after SSE reset, readPlanCache len = %d, want 0", got)
+	}
+
+	if _, err := rfs.ReadAt(ctx, f2.Ino, 0, buf[:16]); err != nil {
+		t.Fatalf("rewarm f2 before seq_too_old reset: %v", err)
+	}
+	if rfs.readPlans.len() == 0 {
+		t.Fatal("expected non-empty readPlanCache before seq_too_old reset")
+	}
+	srv.pushSSE("reset", client.ResetEvent{Seq: 7, Reason: "seq_too_old", NodeID: f2ID})
+	waitEvent(inofs.EventResetAll, 0)
+	if got := rfs.readPlans.len(); got != 0 {
+		t.Fatalf("after seq_too_old SSE reset, readPlanCache len = %d, want 0", got)
 	}
 
 	// 7. GetAttr observing newer revision invalidates stale cached read-plan.
@@ -959,8 +1004,8 @@ func TestRemoteLseekSparseAndDense(t *testing.T) {
 	if _, err := rfs.Lseek(ctx, inofs.RootIno, 0, 99); !errors.Is(err, inofs.ErrInvalid) {
 		t.Fatalf("invalid whence: got %v, want ErrInvalid", err)
 	}
-	if _, err := rfs.Lseek(ctx, 999999, 0, inofs.SeekData); !errors.Is(err, inofs.ErrNotFound) {
-		t.Fatalf("missing ino: got %v, want ErrNotFound", err)
+	if _, err := rfs.Lseek(ctx, 999999, 0, inofs.SeekData); !errors.Is(err, inofs.ErrStale) {
+		t.Fatalf("missing ino: got %v, want ErrStale", err)
 	}
 	if _, err := rfs.Lseek(ctx, inofs.RootIno, 0, inofs.SeekData); !errors.Is(err, inofs.ErrIsDir) {
 		t.Fatalf("dir lseek: got %v, want ErrIsDir", err)
@@ -1129,8 +1174,8 @@ func TestRemoteReadDirPagePagination(t *testing.T) {
 	if _, err := rfs.ReadDirPage(ctx, dirAttr.Ino, "", -1); !errors.Is(err, inofs.ErrInvalid) {
 		t.Fatalf("negative limit: got %v, want ErrInvalid", err)
 	}
-	if _, err := rfs.ReadDirPage(ctx, 999999, "", 2); !errors.Is(err, inofs.ErrNotFound) {
-		t.Fatalf("missing dir: got %v, want ErrNotFound", err)
+	if _, err := rfs.ReadDirPage(ctx, 999999, "", 2); !errors.Is(err, inofs.ErrStale) {
+		t.Fatalf("missing dir: got %v, want ErrStale", err)
 	}
 
 	var (
@@ -1196,8 +1241,8 @@ func TestRemoteCopyFileRangeDedupAndEdgeCases(t *testing.T) {
 	if _, err := rfs.CopyFileRange(ctx, inofs.RootIno, 0, inofs.RootIno, 0, 10); !errors.Is(err, inofs.ErrIsDir) {
 		t.Fatalf("dir CopyFileRange = %v, want ErrIsDir", err)
 	}
-	if _, err := rfs.CopyFileRange(ctx, 999999, 0, inofs.RootIno, 0, 10); !errors.Is(err, inofs.ErrNotFound) {
-		t.Fatalf("missing src CopyFileRange = %v, want ErrNotFound", err)
+	if _, err := rfs.CopyFileRange(ctx, 999999, 0, inofs.RootIno, 0, 10); !errors.Is(err, inofs.ErrStale) {
+		t.Fatalf("missing src CopyFileRange = %v, want ErrStale", err)
 	}
 
 	srcAttr, fhSrc, err := rfs.Create(ctx, inofs.RootIno, "src.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))

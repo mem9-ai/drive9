@@ -106,6 +106,14 @@ type NodeIDResolver interface {
 	InternNodeID(ctx context.Context, nodeID string) (uint64, error)
 }
 
+// InodePinner pins local inode identity mappings in the underlying node table
+// while upper layers hold live references (open handles, dirty/staged buffers,
+// or FUSE kernel lookup references) so LRU eviction cannot break identity.
+type InodePinner interface {
+	PinIno(ino uint64)
+	UnpinIno(ino uint64)
+}
+
 // DirPage holds one cursor-paginated slice of directory entries.
 type DirPage struct {
 	Entries    []DirEntry

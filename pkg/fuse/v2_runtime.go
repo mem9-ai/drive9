@@ -43,7 +43,9 @@ const v2CapabilitiesProbeTimeout = 5 * time.Second
 // shouldUseV2MainRuntime decides at session start whether a mount qualifies for
 // the pure inode-addressed /v2/meta/* stack. LayerFS, published-tools, explicit
 // extension-pinned mounts, mounts with uncommitted legacy staging data, and
-// legacy servers without /v2/meta/* stay on LegacyRuntime unchanged. No
+// legacy servers without /v2/meta/* stay on LegacyRuntime unchanged — unless
+// uncommitted V2 writeback WAL files exist on disk, in which case it fails
+// closed with an actionable error instead of silently skipping V2 recovery. No
 // per-request fallback ever happens once selected.
 func shouldUseV2MainRuntime(
 	ctx context.Context,
@@ -53,18 +55,41 @@ func shouldUseV2MainRuntime(
 	cacheBase string,
 	mountHash string,
 	binding mountstate.SwitchBinding,
-) (*client.V2MetaCapabilitiesResponse, bool) {
+) (*client.V2MetaCapabilitiesResponse, bool, error) {
+	var (
+		v2Pending bool
+		v2Detail  string
+	)
+	if !cfg.ReadOnly && cacheBase != "" && mountHash != "" {
+		v2Pending, v2Detail = hasV2PendingStaging(cacheBase, mountHash)
+	}
+	refuseFallback := func(reason string, cause error) (*client.V2MetaCapabilitiesResponse, bool, error) {
+		if !v2Pending {
+			return nil, false, nil
+		}
+		if cause != nil {
+			return nil, false, fmt.Errorf(
+				"fuse: refusing fallback to legacy runtime while uncommitted v2 writeback staging exists (%s); restore v2 connectivity or recover pending WAL before remounting (%s: %w)",
+				v2Detail, reason, cause,
+			)
+		}
+		return nil, false, fmt.Errorf(
+			"fuse: refusing fallback to legacy runtime while uncommitted v2 writeback staging exists (%s); recover pending WAL on v2 main runtime before switching (%s)",
+			v2Detail, reason,
+		)
+	}
+
 	if cl == nil {
-		return nil, false
+		return refuseFallback("missing API client", nil)
 	}
 	if binding.LayerID != "" {
-		return nil, false
+		return refuseFallback(fmt.Sprintf("mount targets layer %q", binding.LayerID), nil)
 	}
 	if cfg.publishedTools != nil {
-		return nil, false
+		return refuseFallback("published tools overlay requires legacy runtime", nil)
 	}
 	if len(cfg.Extensions) > 0 {
-		return nil, false
+		return refuseFallback("explicit --extensions requires legacy runtime", nil)
 	}
 	if !cfg.ReadOnly && cacheBase != "" && mountHash != "" {
 		if pending, detail := hasLegacyPendingStaging(cacheBase, mountHash); pending {
@@ -73,7 +98,7 @@ func shouldUseV2MainRuntime(
 				zap.String("remote_root", remoteRoot),
 				zap.String("mount_hash", mountHash),
 				zap.String("detail", detail))
-			return nil, false
+			return refuseFallback(fmt.Sprintf("legacy staging also pending: %s", detail), nil)
 		}
 	}
 
@@ -86,21 +111,57 @@ func shouldUseV2MainRuntime(
 				zap.String("server", cfg.Server),
 				zap.String("remote_root", remoteRoot),
 				zap.Error(err))
-			return nil, false
+			return refuseFallback("server does not support /v2/meta/*", err)
 		}
 		logger.Warn(ctx, "v2_meta_capabilities_probe_failed_using_legacy_runtime",
 			zap.String("server", cfg.Server),
 			zap.String("remote_root", remoteRoot),
 			zap.Error(err))
-		return nil, false
+		return refuseFallback("v2 capabilities probe failed", err)
 	}
 	if caps == nil || !slices.Contains(caps.SupportedViews, string(client.V2MetaViewMain)) {
 		logger.Info(ctx, "v2_meta_main_view_not_advertised_using_legacy_runtime",
 			zap.String("server", cfg.Server),
 			zap.String("remote_root", remoteRoot))
-		return nil, false
+		return refuseFallback("server did not advertise v2 main view", nil)
 	}
-	return caps, true
+	return caps, true, nil
+}
+
+func v2StagingDir(cacheBase, mountHash string) string {
+	base := cacheScopedDir(cacheBase, mountHash, "v2-stage")
+	if base == "" {
+		return ""
+	}
+	return filepath.Join(base, "staging")
+}
+
+// hasV2PendingStaging inspects the V2 writeback WAL staging directory for
+// uncommitted crash-recovery .wal files without creating directories when
+// absent. It fails closed on non-ErrNotExist read errors so startup cannot
+// silently fall back to LegacyRuntime and skip V2 crash recovery.
+func hasV2PendingStaging(cacheBase, mountHash string) (bool, string) {
+	if cacheBase == "" || mountHash == "" {
+		return false, ""
+	}
+	stageDir := v2StagingDir(cacheBase, mountHash)
+	entries, err := os.ReadDir(stageDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, ""
+		}
+		return true, fmt.Sprintf("read v2 staging dir %s: %v", stageDir, err)
+	}
+	walCount := 0
+	for _, ent := range entries {
+		if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".wal") {
+			walCount++
+		}
+	}
+	if walCount > 0 {
+		return true, fmt.Sprintf("%d uncommitted v2 WAL file(s) in %s", walCount, stageDir)
+	}
+	return false, ""
 }
 
 // hasLegacyPendingStaging inspects the legacy staging directory and writecache

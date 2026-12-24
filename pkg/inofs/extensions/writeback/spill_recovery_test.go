@@ -646,23 +646,28 @@ func TestCrashRecoveryDeferredExclusiveCreate(t *testing.T) {
 		t.Fatalf("expected deferred.txt absent from MemFS before crash, got err=%v", err)
 	}
 
-	// Also create a second deferred file whose empty entry already exists on MemFS
-	// (simulating crash between Create and WriteSegments).
+	// Also create a second deferred file whose path already exists on MemFS
+	// (simulating another writer creating the same name before recovery runs).
+	// Recovery must NOT overwrite the existing file and must preserve the WAL.
 	_, f2, err := wb1.Create(ctx, inofs.RootIno, "already.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
 	if err != nil {
 		t.Fatalf("create 2: %v", err)
 	}
-	payload2 := []byte("idempotent-exist-recovery")
+	payload2 := []byte("deferred-conflict-payload")
 	if _, err := f2.WriteAt(ctx, 0, payload2); err != nil {
 		t.Fatalf("write 2: %v", err)
 	}
 	if err := f2.Flush(ctx); err != nil {
 		t.Fatalf("flush 2: %v", err)
 	}
-	// Pre-create empty already.txt directly on MemFS before recovery runs.
+	// Pre-create already.txt with existing content directly on MemFS before recovery runs.
+	existingPayload := []byte("other-writer-data")
 	_, preF, err := mem.Create(ctx, inofs.RootIno, "already.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
 	if err != nil {
 		t.Fatalf("mem pre-create: %v", err)
+	}
+	if _, err := preF.WriteAt(ctx, 0, existingPayload); err != nil {
+		t.Fatalf("mem pre-write: %v", err)
 	}
 	_ = preF.Release(ctx)
 
@@ -680,13 +685,13 @@ func TestCrashRecoveryDeferredExclusiveCreate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new wb2: %v", err)
 	}
-	if err := wb2.Start(ctx); err != nil {
-		t.Fatalf("start wb2: %v", err)
+	if err := wb2.Start(ctx); !errors.Is(err, ErrRecoveryConflict) || !errors.Is(err, inofs.ErrExist) {
+		t.Fatalf("start wb2 = %v, want ErrRecoveryConflict wrapping ErrExist", err)
 	}
 	t.Cleanup(func() { _ = wb2.Stop(ctx) })
 
-	if wb2.RecoverStats().RecoveredCreates != 2 || wb2.StagedCount() != 0 {
-		t.Fatalf("unexpected recovery stats: %+v staged=%d", wb2.RecoverStats(), wb2.StagedCount())
+	if rs := wb2.RecoverStats(); rs.RecoveredCreates != 1 || rs.FailedFiles != 1 || wb2.StagedCount() != 1 {
+		t.Fatalf("unexpected recovery stats: %+v staged=%d", rs, wb2.StagedCount())
 	}
 
 	a1, err := mem.Lookup(ctx, inofs.RootIno, "deferred.txt")
@@ -701,8 +706,27 @@ func TestCrashRecoveryDeferredExclusiveCreate(t *testing.T) {
 	if !bytes.Equal(raw[a1.Ino], payload) {
 		t.Fatalf("deferred.txt content = %q, want %q", raw[a1.Ino], payload)
 	}
-	if !bytes.Equal(raw[a2.Ino], payload2) {
-		t.Fatalf("already.txt content = %q, want %q", raw[a2.Ino], payload2)
+	if !bytes.Equal(raw[a2.Ino], existingPayload) {
+		t.Fatalf("already.txt was overwritten: got %q, want %q", raw[a2.Ino], existingPayload)
+	}
+
+	// Once the conflicting path is removed, re-running Recover replays the preserved WAL cleanly.
+	if err := mem.Unlink(ctx, inofs.RootIno, "already.txt"); err != nil {
+		t.Fatalf("unlink conflicting already.txt: %v", err)
+	}
+	if err := wb2.Recover(ctx); err != nil {
+		t.Fatalf("retry recover after resolving conflict: %v", err)
+	}
+	if rs := wb2.RecoverStats(); rs.RecoveredCreates != 1 || rs.FailedFiles != 0 || wb2.StagedCount() != 0 {
+		t.Fatalf("unexpected retry recovery stats: %+v staged=%d", rs, wb2.StagedCount())
+	}
+	a2Recovered, err := mem.Lookup(ctx, inofs.RootIno, "already.txt")
+	if err != nil {
+		t.Fatalf("lookup recovered already.txt: %v", err)
+	}
+	rawRecovered, _ := mem.BatchRead(ctx, []uint64{a2Recovered.Ino})
+	if !bytes.Equal(rawRecovered[a2Recovered.Ino], payload2) {
+		t.Fatalf("recovered already.txt content = %q, want %q", rawRecovered[a2Recovered.Ino], payload2)
 	}
 
 	// Verify normal Drain of a large spilled deferred exclusive create also cleans up spill + WAL.

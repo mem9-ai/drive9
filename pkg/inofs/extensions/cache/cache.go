@@ -65,12 +65,13 @@ var (
 // New builds a CacheFS wrapping inner with the provided configuration.
 func New(inner inofs.Filesystem, cfg Config) *CacheFS {
 	cfg = cfg.withDefaults()
+	resolver, _ := inofs.As[inofs.NodeIDResolver](inner)
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	c := &CacheFS{
 		BaseFS:         inofs.BaseFS{Inner: inner},
 		cfg:            cfg,
 		meta:           newMetaCache(cfg),
-		data:           newDataCache(cfg),
+		data:           newDataCache(cfg, resolver),
 		inoExtGen:      make(map[uint64]uint64),
 		inoActiveWrite: make(map[uint64]int),
 		inoWriteSeq:    make(map[uint64]uint64),
@@ -250,10 +251,15 @@ func (c *CacheFS) commitWriteThrough(
 		if hasPrevAttr {
 			prevRev = prevAttr.Revision
 		}
-		if len(segments) == 0 && hasPrevAttr && prevAttr.Size == attr.Size && prevRev == attr.Revision && !concurrentLocal {
+		if len(normalized) == 0 && hasPrevAttr && prevAttr.Size == attr.Size && prevRev == attr.Revision && !concurrentLocal {
 			c.meta.putAttrIfNewer(attr, now)
 		} else {
-			contiguous := prevRev > 0 && attr.Revision > prevRev && !concurrentLocal
+			hasSizeChange := !hasPrevAttr || prevAttr.Size != attr.Size
+			// Require strictly contiguous revision advancement (prevRev+1) before
+			// reusing untouched cached blocks or patching partial blocks: a CAS
+			// retry after a concurrent client's mutation jumps by >=2 revisions,
+			// so stale prevRev bytes must never be merged with our partial write.
+			contiguous := prevRev > 0 && attr.Revision == prevRev+1 && !concurrentLocal && (len(normalized) > 0 || hasSizeChange)
 			l2Writes, invalidateL2 = c.data.applyWriteThroughL1(
 				ino, prevRev, attr.Revision, attr.Size, normalized, touched, contiguous, now,
 			)
@@ -272,11 +278,13 @@ func (c *CacheFS) commitWriteThrough(
 			}
 		}()
 		if !concurrentExt && c.data.disk != nil && attr.Revision > 0 {
-			for _, w := range l2Writes {
-				if !c.isInodeClean(ino, tok) {
-					break
+			if diskKey, ok := c.data.disk.resolveKey(ino); ok {
+				for _, w := range l2Writes {
+					if !c.isInodeClean(ino, tok) {
+						break
+					}
+					c.data.disk.put(ino, diskKey, attr.Revision, w.blockIdx, w.buf.Bytes())
 				}
-				c.data.disk.put(ino, attr.Revision, w.blockIdx, w.buf.Bytes())
 			}
 		}
 	}

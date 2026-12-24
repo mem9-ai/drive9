@@ -3,6 +3,9 @@ package cache
 import (
 	"container/list"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,7 +32,14 @@ const (
 	diskFreeCheckEveryPut = 16
 	maxTrackedDiskInoGens = 65_536
 	readaheadStripeBytes  = 4 * 1024 * 1024
+
+	diskFilePrefixV2   = "v2-"
+	diskNodeKeyPrefix  = "n-"
+	diskSessKeyPrefix  = "s-"
+	diskNodeHashHexLen = 32 // 16-byte / 128-bit SHA-256 prefix
 )
+
+var diskSessionFallbackSeq atomic.Uint64
 
 // diskFreeRatioFn probes host free-space ratio for diskBlockCache.
 // Tests may replace this hook before constructing CacheFS to simulate low disk space.
@@ -90,10 +101,10 @@ type dataCache struct {
 	disk *diskBlockCache
 }
 
-func newDataCache(cfg Config) *dataCache {
+func newDataCache(cfg Config, resolver inofs.NodeIDResolver) *dataCache {
 	var disk *diskBlockCache
 	if cfg.DiskCacheDir != "" && cfg.DiskCacheMaxBytes > 0 {
-		d, err := openDiskBlockCache(cfg.DiskCacheDir, cfg.DiskCacheMaxBytes, cfg.DiskCacheFreeRatio)
+		d, err := openDiskBlockCache(cfg.DiskCacheDir, cfg.DiskCacheMaxBytes, cfg.DiskCacheFreeRatio, int64(cfg.BlockSize), resolver)
 		if err != nil {
 			cfg.Logger.Warn("failed to initialize L2 disk cache, continuing memory-only",
 				zap.String("dir", cfg.DiskCacheDir), zap.Error(err))
@@ -209,7 +220,9 @@ func (d *dataCache) putBuf(ino uint64, blockIdx int64, revision int64, fileSize 
 	}
 	d.putBufL1(ino, blockIdx, revision, fileSize, buf, now)
 	if d.disk != nil && revision > 0 {
-		d.disk.put(ino, revision, blockIdx, buf.Bytes())
+		if diskKey, ok := d.disk.resolveKey(ino); ok {
+			d.disk.put(ino, diskKey, revision, blockIdx, buf.Bytes())
+		}
 	}
 }
 
@@ -345,7 +358,8 @@ func (d *dataCache) removeInodeBlocksLocked(ino uint64) {
 
 func (d *dataCache) invalidateInodeL2(ino uint64) {
 	if d.disk != nil {
-		d.disk.invalidateInode(ino)
+		diskKey, _ := d.disk.resolveKey(ino)
+		d.disk.invalidateInode(ino, diskKey)
 	}
 }
 
@@ -685,7 +699,7 @@ func (d *dataCache) applyWriteThroughL1(
 }
 
 // resetL1 clears all in-memory data blocks and releases charged budget bytes.
-// L2 disk cache remains valid because it is keyed by (ino, revision, blockIdx).
+// L2 disk cache remains valid because it is keyed by (diskKey, blockSize, revision, blockIdx).
 func (d *dataCache) resetL1() {
 	d.seqMu.Lock()
 	d.readSeq = make(map[uint64]readSeqState)
@@ -877,24 +891,30 @@ func (d *dataCache) planReadahead(ino uint64, firstBlock, lastBlock int64, lastL
 /* Optional L2 Disk Block Cache */
 
 type diskBlockEntry struct {
-	name string
-	size int64
-	elem *list.Element
+	name    string
+	diskKey string
+	size    int64
+	elem    *list.Element
 }
 
 type diskBlockCache struct {
 	dir         string
 	maxBytes    int64
+	blockSize   int64
 	freeRatio   float64
 	freeRatioFn func(string) (float64, bool)
+	resolver    inofs.NodeIDResolver
+	sessionID   string
 	tmpSeq      atomic.Uint64
 
 	mu               sync.Mutex
 	files            map[string]*diskBlockEntry
+	byKey            map[string]map[string]*diskBlockEntry
 	order            *list.List
 	total            int64
 	genEpoch         uint64
-	inoGen           map[uint64]uint64
+	keyGen           map[string]uint64
+	inoToKey         map[uint64]string
 	putsSinceCheck   int
 	lastFreeCheck    time.Time
 	lastFreeRatio    float64
@@ -902,7 +922,60 @@ type diskBlockCache struct {
 	lastCheckedTotal int64
 }
 
-func openDiskBlockCache(dir string, maxBytes int64, freeRatio float64) (*diskBlockCache, error) {
+func newDiskSessionID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	v := uint64(time.Now().UnixNano()) ^ (diskSessionFallbackSeq.Add(1) * 0x9e3779b97f4a7c15)
+	return fmt.Sprintf("%016x", v)
+}
+
+func nodeDiskKey(nodeID string) string {
+	sum := sha256.Sum256([]byte(nodeID))
+	return diskNodeKeyPrefix + hex.EncodeToString(sum[:16])
+}
+
+func diskFileName(diskKey string, blockSize, rev, blk int64) string {
+	return fmt.Sprintf("%s%s-%d-%d-%d.blk", diskFilePrefixV2, diskKey, blockSize, rev, blk)
+}
+
+func parseNodeDiskBlockKey(name string) (string, bool) {
+	if !strings.HasPrefix(name, diskFilePrefixV2+diskNodeKeyPrefix) || !strings.HasSuffix(name, ".blk") {
+		return "", false
+	}
+	body := name[len(diskFilePrefixV2) : len(name)-len(".blk")]
+	keyLen := len(diskNodeKeyPrefix) + diskNodeHashHexLen
+	if len(body) <= keyLen+1 || body[keyLen] != '-' {
+		return "", false
+	}
+	hexPart := body[len(diskNodeKeyPrefix):keyLen]
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", false
+		}
+	}
+	parts := strings.Split(body[keyLen+1:], "-")
+	if len(parts) != 3 {
+		return "", false
+	}
+	bs, err1 := strconv.ParseInt(parts[0], 10, 64)
+	rev, err2 := strconv.ParseInt(parts[1], 10, 64)
+	blk, err3 := strconv.ParseInt(parts[2], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil || bs <= 0 || rev <= 0 || blk < 0 {
+		return "", false
+	}
+	return body[:keyLen], true
+}
+
+func openDiskBlockCache(
+	dir string,
+	maxBytes int64,
+	freeRatio float64,
+	blockSize int64,
+	resolver inofs.NodeIDResolver,
+) (*diskBlockCache, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -912,17 +985,25 @@ func openDiskBlockCache(dir string, maxBytes int64, freeRatio float64) (*diskBlo
 	dc := &diskBlockCache{
 		dir:         dir,
 		maxBytes:    maxBytes,
+		blockSize:   blockSize,
 		freeRatio:   freeRatio,
 		freeRatioFn: diskFreeRatioFn,
+		resolver:    resolver,
 		files:       make(map[string]*diskBlockEntry),
+		byKey:       make(map[string]map[string]*diskBlockEntry),
 		order:       list.New(),
-		inoGen:      make(map[uint64]uint64),
+		keyGen:      make(map[string]uint64),
+		inoToKey:    make(map[uint64]string),
+	}
+	if resolver == nil {
+		dc.sessionID = newDiskSessionID()
 	}
 
 	type recoveredFile struct {
-		name  string
-		size  int64
-		mtime time.Time
+		name    string
+		diskKey string
+		size    int64
+		mtime   time.Time
 	}
 	var recovered []recoveredFile
 	entries, err := os.ReadDir(dir)
@@ -939,11 +1020,22 @@ func openDiskBlockCache(dir string, maxBytes int64, freeRatio float64) (*diskBlo
 			if !strings.HasSuffix(name, ".blk") {
 				continue
 			}
+			// Remove legacy volatile-ino files (b-*.blk) and stale session-scoped
+			// files (v2-s-*.blk) so prior mounts can never collide or waste quota.
+			if strings.HasPrefix(name, "b-") || strings.HasPrefix(name, diskFilePrefixV2+diskSessKeyPrefix) {
+				_ = os.Remove(filepath.Join(dir, name))
+				continue
+			}
+			diskKey, ok := parseNodeDiskBlockKey(name)
+			if !ok {
+				continue
+			}
 			if info, ierr := e.Info(); ierr == nil {
 				recovered = append(recovered, recoveredFile{
-					name:  name,
-					size:  info.Size(),
-					mtime: info.ModTime(),
+					name:    name,
+					diskKey: diskKey,
+					size:    info.Size(),
+					mtime:   info.ModTime(),
 				})
 			}
 		}
@@ -957,9 +1049,10 @@ func openDiskBlockCache(dir string, maxBytes int64, freeRatio float64) (*diskBlo
 
 	dc.mu.Lock()
 	for _, item := range recovered {
-		entry := &diskBlockEntry{name: item.name, size: item.size}
+		entry := &diskBlockEntry{name: item.name, diskKey: item.diskKey, size: item.size}
 		entry.elem = dc.order.PushFront(entry)
 		dc.files[item.name] = entry
+		dc.addByKeyLocked(entry)
 		dc.total += item.size
 	}
 	dc.evictToMaxLocked()
@@ -977,12 +1070,60 @@ func openDiskBlockCache(dir string, maxBytes int64, freeRatio float64) (*diskBlo
 	return dc, nil
 }
 
-func diskFileName(ino uint64, rev int64, blk int64) string {
-	return fmt.Sprintf("b-%d-%d-%d.blk", ino, rev, blk)
+func (dc *diskBlockCache) resolveKey(ino uint64) (string, bool) {
+	if dc == nil {
+		return "", false
+	}
+	if dc.resolver != nil {
+		nodeID, ok := dc.resolver.ResolveNodeID(ino)
+		if !ok || nodeID == "" {
+			return "", false
+		}
+		return nodeDiskKey(nodeID), true
+	}
+	return fmt.Sprintf("%s%s-%d", diskSessKeyPrefix, dc.sessionID, ino), true
 }
 
-func (dc *diskBlockCache) getBuf(pool *blockBufPool, ino uint64, rev int64, blk int64) (*blockBuf, bool) {
-	name := diskFileName(ino, rev, blk)
+func (dc *diskBlockCache) addByKeyLocked(entry *diskBlockEntry) {
+	m := dc.byKey[entry.diskKey]
+	if m == nil {
+		m = make(map[string]*diskBlockEntry)
+		dc.byKey[entry.diskKey] = m
+	}
+	m[entry.name] = entry
+}
+
+func (dc *diskBlockCache) delByKeyLocked(entry *diskBlockEntry) {
+	if m, ok := dc.byKey[entry.diskKey]; ok {
+		delete(m, entry.name)
+		if len(m) == 0 {
+			delete(dc.byKey, entry.diskKey)
+		}
+	}
+}
+
+func (dc *diskBlockCache) recordInoKeyLocked(ino uint64, diskKey string) {
+	if ino == 0 || diskKey == "" {
+		return
+	}
+	if _, exists := dc.inoToKey[ino]; !exists && len(dc.inoToKey) >= maxTrackedDiskInoGens {
+		for k, dk := range dc.inoToKey {
+			if _, active := dc.byKey[dk]; !active {
+				delete(dc.inoToKey, k)
+			}
+		}
+		if len(dc.inoToKey) >= maxTrackedDiskInoGens {
+			clear(dc.inoToKey)
+		}
+	}
+	dc.inoToKey[ino] = diskKey
+}
+
+func (dc *diskBlockCache) getBuf(pool *blockBufPool, ino uint64, diskKey string, rev int64, blk int64) (*blockBuf, bool) {
+	if diskKey == "" {
+		return nil, false
+	}
+	name := diskFileName(diskKey, dc.blockSize, rev, blk)
 	f, err := os.Open(filepath.Join(dc.dir, name))
 	if err != nil {
 		dc.dropMissing(name)
@@ -991,7 +1132,7 @@ func (dc *diskBlockCache) getBuf(pool *blockBufPool, ino uint64, rev int64, blk 
 	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
-	if err != nil || info.Size() <= 0 || info.Size() > dc.maxBytes {
+	if err != nil || info.Size() <= 0 || info.Size() > dc.maxBytes || (dc.blockSize > 0 && info.Size() > dc.blockSize) {
 		return nil, false
 	}
 	buf := pool.get(int(info.Size()))
@@ -1000,6 +1141,7 @@ func (dc *diskBlockCache) getBuf(pool *blockBufPool, ino uint64, rev int64, blk 
 		return nil, false
 	}
 	dc.mu.Lock()
+	dc.recordInoKeyLocked(ino, diskKey)
 	if entry, ok := dc.files[name]; ok && entry.elem != nil {
 		dc.order.MoveToFront(entry.elem)
 	}
@@ -1011,6 +1153,7 @@ func (dc *diskBlockCache) dropMissing(name string) {
 	dc.mu.Lock()
 	if entry, ok := dc.files[name]; ok {
 		delete(dc.files, name)
+		dc.delByKeyLocked(entry)
 		if entry.elem != nil {
 			dc.order.Remove(entry.elem)
 			entry.elem = nil
@@ -1026,17 +1169,18 @@ func (dc *diskBlockCache) dropMissing(name string) {
 	dc.mu.Unlock()
 }
 
-func (dc *diskBlockCache) put(ino uint64, rev int64, blk int64, data []byte) {
+func (dc *diskBlockCache) put(ino uint64, diskKey string, rev int64, blk int64, data []byte) {
 	sz := int64(len(data))
-	if sz == 0 || sz > dc.maxBytes {
+	if diskKey == "" || sz == 0 || sz > dc.maxBytes {
 		return
 	}
-	name := diskFileName(ino, rev, blk)
+	name := diskFileName(diskKey, dc.blockSize, rev, blk)
 	now := time.Now()
 
 	dc.mu.Lock()
+	dc.recordInoKeyLocked(ino, diskKey)
 	epoch := dc.genEpoch
-	gen := dc.inoGen[ino]
+	gen := dc.keyGen[diskKey]
 	if dc.freeRatio > 0 && dc.freeRatioFn != nil {
 		var prevSize int64
 		if existing, ok := dc.files[name]; ok {
@@ -1076,7 +1220,7 @@ func (dc *diskBlockCache) put(ino uint64, rev int64, blk int64, data []byte) {
 
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
-	if dc.genEpoch != epoch || dc.inoGen[ino] != gen ||
+	if dc.genEpoch != epoch || dc.keyGen[diskKey] != gen ||
 		(dc.freeRatio > 0 && dc.lastFreeRatioOK && dc.lastFreeRatio < dc.freeRatio) {
 		_ = os.Remove(tmp)
 		return
@@ -1085,38 +1229,61 @@ func (dc *diskBlockCache) put(ino uint64, rev int64, blk int64, data []byte) {
 		_ = os.Remove(tmp)
 		return
 	}
+	dc.recordInoKeyLocked(ino, diskKey)
 	if existing, ok := dc.files[name]; ok {
 		dc.total -= existing.size
 		existing.size = sz
 		dc.total += sz
 		dc.order.MoveToFront(existing.elem)
 	} else {
-		entry := &diskBlockEntry{name: name, size: sz}
+		entry := &diskBlockEntry{name: name, diskKey: diskKey, size: sz}
 		entry.elem = dc.order.PushFront(entry)
 		dc.files[name] = entry
+		dc.addByKeyLocked(entry)
 		dc.total += sz
 	}
 	dc.evictToMaxLocked()
 }
 
-func (dc *diskBlockCache) invalidateInode(ino uint64) {
-	prefix := fmt.Sprintf("b-%d-", ino)
+func (dc *diskBlockCache) invalidateInode(ino uint64, diskKey string) {
 	dc.mu.Lock()
-	if len(dc.inoGen) >= maxTrackedDiskInoGens {
-		dc.genEpoch++
-		clear(dc.inoGen)
+	var keys [2]string
+	nKeys := 0
+	if diskKey != "" {
+		keys[nKeys] = diskKey
+		nKeys++
 	}
-	dc.inoGen[ino]++
+	if prevKey, ok := dc.inoToKey[ino]; ok {
+		delete(dc.inoToKey, ino)
+		if prevKey != "" && (nKeys == 0 || keys[0] != prevKey) {
+			keys[nKeys] = prevKey
+			nKeys++
+		}
+	}
+	if nKeys == 0 {
+		dc.mu.Unlock()
+		return
+	}
+
 	var remove []string
-	for name, entry := range dc.files {
-		if strings.HasPrefix(name, prefix) {
-			remove = append(remove, name)
-			if entry.elem != nil {
-				dc.order.Remove(entry.elem)
-				entry.elem = nil
+	for i := range nKeys {
+		k := keys[i]
+		if len(dc.keyGen) >= maxTrackedDiskInoGens {
+			dc.genEpoch++
+			clear(dc.keyGen)
+		}
+		dc.keyGen[k]++
+		if entries, ok := dc.byKey[k]; ok {
+			for name, entry := range entries {
+				remove = append(remove, name)
+				if entry.elem != nil {
+					dc.order.Remove(entry.elem)
+					entry.elem = nil
+				}
+				dc.total -= entry.size
+				delete(dc.files, name)
 			}
-			dc.total -= entry.size
-			delete(dc.files, name)
+			delete(dc.byKey, k)
 		}
 	}
 	if dc.total < 0 {
@@ -1164,6 +1331,7 @@ func (dc *diskBlockCache) removeEntryLocked(entry *diskBlockEntry) {
 		return
 	}
 	delete(dc.files, entry.name)
+	dc.delByKeyLocked(entry)
 	if entry.elem != nil {
 		dc.order.Remove(entry.elem)
 		entry.elem = nil
@@ -1294,11 +1462,13 @@ func (c *CacheFS) loadBlockForSingleflight(ctx context.Context, ino uint64, bloc
 
 	// Check L2 disk cache if revision is known.
 	if knownRev > 0 && c.data.disk != nil {
-		if diskBuf, ok := c.data.disk.getBuf(c.data.pool, ino, knownRev, blockIdx); ok {
-			if c.cacheGen.Load() == startGen {
-				c.data.putBufL1(ino, blockIdx, knownRev, knownSize, diskBuf, time.Now())
+		if diskKey, ok := c.data.disk.resolveKey(ino); ok {
+			if diskBuf, hit := c.data.disk.getBuf(c.data.pool, ino, diskKey, knownRev, blockIdx); hit {
+				if c.cacheGen.Load() == startGen {
+					c.data.putBufL1(ino, blockIdx, knownRev, knownSize, diskBuf, time.Now())
+				}
+				return diskBuf, nil
 			}
-			return diskBuf, nil
 		}
 	}
 

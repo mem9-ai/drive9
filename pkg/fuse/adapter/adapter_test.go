@@ -662,3 +662,119 @@ func TestAdapterAccessOpenDirAndTruncatePermissions(t *testing.T) {
 	}
 	a.ReleaseDir(&gofuse.ReleaseIn{Fh: openDirOut.Fh})
 }
+
+type pinnerSpyFS struct {
+	inofs.BaseFS
+
+	mu       sync.Mutex
+	pins     map[uint64]int
+	pinOps   int
+	unpinOps int
+}
+
+var _ inofs.InodePinner = (*pinnerSpyFS)(nil)
+
+func (p *pinnerSpyFS) PinIno(ino uint64) {
+	p.mu.Lock()
+	p.pins[ino]++
+	p.pinOps++
+	p.mu.Unlock()
+}
+
+func (p *pinnerSpyFS) UnpinIno(ino uint64) {
+	p.mu.Lock()
+	p.pins[ino]--
+	p.unpinOps++
+	p.mu.Unlock()
+}
+
+func (p *pinnerSpyFS) pinCount(ino uint64) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pins[ino]
+}
+
+func TestAdapterInodePinnerLookupForgetAndStop(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	spy := &pinnerSpyFS{
+		BaseFS: inofs.BaseFS{Inner: mem},
+		pins:   make(map[uint64]int),
+	}
+	cfs := cache.New(spy, cache.Config{Exclusive: true})
+	a := New(cfs, Config{FSName: "drive9-pin-test", Exclusive: true})
+	if err := a.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	// Create file -> nlookup=1 -> PinIno called once.
+	var cOut gofuse.CreateOut
+	if st := a.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+		Flags:    uint32(os.O_RDWR | os.O_CREATE | os.O_EXCL),
+		Mode:     0o644,
+	}, "pinned.txt", &cOut); st != gofuse.OK {
+		t.Fatalf("create: %v", st)
+	}
+	fileIno := cOut.NodeId
+	a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: fileIno}, Fh: cOut.Fh})
+
+	if got := spy.pinCount(fileIno); got != 1 {
+		t.Fatalf("after Create: pinCount=%d, want 1", got)
+	}
+	if got := spy.pinCount(inofs.RootIno); got != 0 {
+		t.Fatalf("root inode must never be pinned, got %d", got)
+	}
+
+	// Two additional Lookups increment kernel nlookup to 3 without calling PinIno again.
+	var lOut gofuse.EntryOut
+	for range 2 {
+		if st := a.Lookup(nil, &gofuse.InHeader{NodeId: inofs.RootIno}, "pinned.txt", &lOut); st != gofuse.OK {
+			t.Fatalf("lookup: %v", st)
+		}
+	}
+	if got := spy.pinCount(fileIno); got != 1 {
+		t.Fatalf("after extra Lookups: pinCount=%d, want 1", got)
+	}
+
+	// Partial Forget(1) leaves nlookup=2 -> still pinned.
+	a.Forget(fileIno, 1)
+	if got := spy.pinCount(fileIno); got != 1 {
+		t.Fatalf("after partial Forget: pinCount=%d, want 1", got)
+	}
+
+	// Oversized Forget(10) drops nlookup to 0 -> UnpinIno called exactly once (no underflow).
+	a.Forget(fileIno, 10)
+	if got := spy.pinCount(fileIno); got != 0 {
+		t.Fatalf("after full Forget: pinCount=%d, want 0", got)
+	}
+	// Duplicate Forget after count is already 0 is a no-op.
+	a.Forget(fileIno, 5)
+	if got := spy.pinCount(fileIno); got != 0 {
+		t.Fatalf("after duplicate Forget: pinCount=%d, want 0", got)
+	}
+
+	// Create a directory left pinned at Stop -> Stop must unpin cleanly once.
+	var dOut gofuse.EntryOut
+	if st := a.Mkdir(nil, &gofuse.MkdirIn{
+		InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+		Mode:     0o755,
+	}, "dir-pin", &dOut); st != gofuse.OK {
+		t.Fatalf("mkdir: %v", st)
+	}
+	if got := spy.pinCount(dOut.NodeId); got != 1 {
+		t.Fatalf("after Mkdir: pinCount=%d, want 1", got)
+	}
+
+	if err := a.Stop(ctx); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if got := spy.pinCount(dOut.NodeId); got != 0 {
+		t.Fatalf("after Stop: pinCount=%d, want 0", got)
+	}
+	// Late Forget after Stop must not underflow.
+	a.Forget(dOut.NodeId, 1)
+	if got := spy.pinCount(dOut.NodeId); got != 0 {
+		t.Fatalf("after post-Stop Forget: pinCount=%d, want 0", got)
+	}
+}

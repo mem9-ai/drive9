@@ -45,7 +45,7 @@ func (f *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	}
 	nodeID, ok := f.nodes.nodeID(ino)
 	if !ok {
-		return 0, inofs.ErrNotFound
+		return 0, inofs.ErrStale
 	}
 
 	overallStart := time.Now()
@@ -530,7 +530,7 @@ func (f *FS) WriteSegments(
 
 	meta, ok := f.nodes.metaOf(ino)
 	if !ok {
-		return inofs.Attr{}, inofs.ErrNotFound
+		return inofs.Attr{}, inofs.ErrStale
 	}
 
 	overallStart := time.Now()
@@ -1388,7 +1388,7 @@ func (f *FS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (i
 	}
 	meta, ok := f.nodes.metaOf(ino)
 	if !ok {
-		return 0, inofs.ErrNotFound
+		return 0, inofs.ErrStale
 	}
 	if meta.kind == inofs.KindDir {
 		return 0, inofs.ErrIsDir
@@ -1598,11 +1598,11 @@ func (f *FS) CopyFileRange(
 	}
 	srcMeta, ok := f.nodes.metaOf(srcIno)
 	if !ok {
-		return 0, inofs.ErrNotFound
+		return 0, inofs.ErrStale
 	}
 	dstMeta, ok := f.nodes.metaOf(dstIno)
 	if !ok {
-		return 0, inofs.ErrNotFound
+		return 0, inofs.ErrStale
 	}
 	if srcMeta.kind == inofs.KindDir || dstMeta.kind == inofs.KindDir {
 		return 0, inofs.ErrIsDir

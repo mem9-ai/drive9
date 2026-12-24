@@ -92,6 +92,11 @@ type Adapter struct {
 
 	dirsMu   sync.RWMutex
 	openDirs map[uint64]*openDirStream
+
+	pinner        inofs.InodePinner
+	pinMu         sync.Mutex
+	pinStopped    bool
+	pinnedLookups map[uint64]uint64
 }
 
 var _ gofuse.RawFileSystem = (*Adapter)(nil)
@@ -99,13 +104,19 @@ var _ gofuse.RawFileSystem = (*Adapter)(nil)
 // New builds an Adapter serving fs through go-fuse RawFileSystem.
 func New(fs inofs.Filesystem, cfg Config) *Adapter {
 	cfg = cfg.withDefaults()
-	return &Adapter{
+	pinner, _ := inofs.As[inofs.InodePinner](fs)
+	a := &Adapter{
 		RawFileSystem: gofuse.NewDefaultRawFileSystem(),
 		fs:            fs,
 		cfg:           cfg,
+		pinner:        pinner,
 		openFiles:     make(map[uint64]openFileEntry),
 		openDirs:      make(map[uint64]*openDirStream),
 	}
+	if pinner != nil {
+		a.pinnedLookups = make(map[uint64]uint64)
+	}
+	return a
 }
 
 func (a *Adapter) String() string { return a.cfg.FSName }
@@ -227,6 +238,16 @@ func (a *Adapter) Stop(ctx context.Context) error {
 	a.dirsMu.Lock()
 	a.openDirs = make(map[uint64]*openDirStream)
 	a.dirsMu.Unlock()
+
+	if a.pinner != nil {
+		a.pinMu.Lock()
+		a.pinStopped = true
+		for ino := range a.pinnedLookups {
+			a.pinner.UnpinIno(ino)
+		}
+		clear(a.pinnedLookups)
+		a.pinMu.Unlock()
+	}
 
 	stopErr := a.fs.Stop(ctx)
 	if drainErr != nil {
@@ -360,7 +381,20 @@ func (a *Adapter) record(op string, start time.Time, status gofuse.Status, n uin
 /* Metadata and Namespace Syscalls */
 
 func (a *Adapter) notifyEntryLookup(parent, child uint64, name string) {
-	if a.cfg.OnEntryLookup != nil && child > inofs.RootIno {
+	if child <= inofs.RootIno {
+		return
+	}
+	if a.pinner != nil {
+		a.pinMu.Lock()
+		if !a.pinStopped {
+			if a.pinnedLookups[child] == 0 {
+				a.pinner.PinIno(child)
+			}
+			a.pinnedLookups[child]++
+		}
+		a.pinMu.Unlock()
+	}
+	if a.cfg.OnEntryLookup != nil {
 		a.cfg.OnEntryLookup(parent, child, name)
 	}
 }
@@ -384,6 +418,18 @@ func (a *Adapter) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name s
 }
 
 func (a *Adapter) Forget(nodeid, nlookup uint64) {
+	if a.pinner != nil && nodeid > inofs.RootIno && nlookup > 0 {
+		a.pinMu.Lock()
+		if cur := a.pinnedLookups[nodeid]; cur > 0 {
+			if nlookup >= cur {
+				delete(a.pinnedLookups, nodeid)
+				a.pinner.UnpinIno(nodeid)
+			} else {
+				a.pinnedLookups[nodeid] = cur - nlookup
+			}
+		}
+		a.pinMu.Unlock()
+	}
 	if a.cfg.OnForget != nil {
 		a.cfg.OnForget(nodeid, nlookup)
 	}

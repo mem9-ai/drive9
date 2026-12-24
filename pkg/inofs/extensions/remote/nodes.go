@@ -17,22 +17,23 @@ import (
 const maxRemoteIno uint64 = (1 << 60) - 1
 
 type nodeEntry struct {
-	ino           uint64
-	nodeID        string
-	parentIno     uint64
-	kind          inofs.NodeKind
-	size          int64
-	revision      int64
+	ino              uint64
+	nodeID           string
+	parentIno        uint64
+	kind             inofs.NodeKind
+	size             int64
+	revision         int64
 	mode             uint32
 	explicitZeroMode bool
 	nlink            uint32
-	storageType   string
-	contentLayout string
-	mtimeMs       int64
-	ctimeMs       int64
-	virtual       bool
-	pinned        bool
-	lruElem       *list.Element
+	storageType      string
+	contentLayout    string
+	mtimeMs          int64
+	ctimeMs          int64
+	virtual          bool
+	pinned           bool
+	pinCount         int
+	lruElem          *list.Element
 }
 
 type nodeMeta struct {
@@ -126,6 +127,10 @@ func (t *nodeTable) intern(attr client.V2MetaAttr, parentHint uint64) inofs.Attr
 }
 
 func (t *nodeTable) internWithPrevRevMode(attr client.V2MetaAttr, parentHint uint64, expectZeroMode bool) (inofs.Attr, int64) {
+	return t.internWithOptions(attr, parentHint, expectZeroMode, false)
+}
+
+func (t *nodeTable) internWithOptions(attr client.V2MetaAttr, parentHint uint64, expectZeroMode, pin bool) (inofs.Attr, int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -136,7 +141,13 @@ func (t *nodeTable) internWithPrevRevMode(attr client.V2MetaAttr, parentHint uin
 		if !entry.pinned && parentHint != 0 {
 			entry.parentIno = parentHint
 		}
-		if entry.lruElem != nil {
+		if pin && !entry.pinned {
+			entry.pinCount++
+			if entry.lruElem != nil {
+				t.lru.Remove(entry.lruElem)
+				entry.lruElem = nil
+			}
+		} else if entry.pinCount == 0 && !entry.pinned && entry.lruElem != nil {
 			t.lru.MoveToFront(entry.lruElem)
 		}
 		return t.toInofsAttr(entry), prevRev
@@ -149,11 +160,45 @@ func (t *nodeTable) internWithPrevRevMode(attr client.V2MetaAttr, parentHint uin
 		parentIno: parentHint,
 	}
 	entry.applyV2Attr(attr, expectZeroMode)
-	entry.lruElem = t.lru.PushFront(entry)
 	t.byIno[ino] = entry
 	t.byNodeID[attr.NodeID] = ino
-	t.evictLocked()
+	if pin {
+		entry.pinCount = 1
+	} else {
+		entry.lruElem = t.lru.PushFront(entry)
+		t.evictLocked()
+	}
 	return t.toInofsAttr(entry), 0
+}
+
+func (t *nodeTable) pinIno(ino uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	entry := t.byIno[ino]
+	if entry == nil || entry.pinned {
+		return
+	}
+	entry.pinCount++
+	if entry.lruElem != nil {
+		t.lru.Remove(entry.lruElem)
+		entry.lruElem = nil
+	}
+}
+
+func (t *nodeTable) unpinIno(ino uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	entry := t.byIno[ino]
+	if entry == nil || entry.pinned || entry.pinCount <= 0 {
+		return
+	}
+	entry.pinCount--
+	if entry.pinCount == 0 && entry.lruElem == nil {
+		entry.lruElem = t.lru.PushFront(entry)
+		t.evictLocked()
+	}
 }
 
 func (t *nodeTable) allocInoLocked() uint64 {
@@ -178,7 +223,7 @@ func (t *nodeTable) evictLocked() {
 		entry := back.Value.(*nodeEntry)
 		t.lru.Remove(back)
 		entry.lruElem = nil
-		if entry.pinned {
+		if entry.pinned || entry.pinCount > 0 {
 			continue
 		}
 		delete(t.byIno, entry.ino)
@@ -196,7 +241,7 @@ func (t *nodeTable) nodeID(ino uint64) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if entry.lruElem != nil {
+	if entry.pinCount == 0 && !entry.pinned && entry.lruElem != nil {
 		t.lru.MoveToFront(entry.lruElem)
 	}
 	return entry.nodeID, true
@@ -213,6 +258,21 @@ func (t *nodeTable) inoOf(nodeID string) (uint64, bool) {
 	return ino, ok
 }
 
+func (e *nodeEntry) toNodeMeta() nodeMeta {
+	return nodeMeta{
+		ino:              e.ino,
+		nodeID:           e.nodeID,
+		parentIno:        e.parentIno,
+		kind:             e.kind,
+		size:             e.size,
+		revision:         e.revision,
+		mode:             e.mode,
+		explicitZeroMode: e.explicitZeroMode,
+		storageType:      e.storageType,
+		contentLayout:    e.contentLayout,
+	}
+}
+
 func (t *nodeTable) metaOf(ino uint64) (nodeMeta, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -221,21 +281,28 @@ func (t *nodeTable) metaOf(ino uint64) (nodeMeta, bool) {
 	if !ok {
 		return nodeMeta{}, false
 	}
-	if entry.lruElem != nil {
+	if entry.pinCount == 0 && !entry.pinned && entry.lruElem != nil {
 		t.lru.MoveToFront(entry.lruElem)
 	}
-	return nodeMeta{
-		ino:           entry.ino,
-		nodeID:        entry.nodeID,
-		parentIno:     entry.parentIno,
-		kind:          entry.kind,
-		size:          entry.size,
-		revision:         entry.revision,
-		mode:             entry.mode,
-		explicitZeroMode: entry.explicitZeroMode,
-		storageType:      entry.storageType,
-		contentLayout: entry.contentLayout,
-	}, true
+	return entry.toNodeMeta(), true
+}
+
+func (t *nodeTable) pinMetaOf(ino uint64) (nodeMeta, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	entry, ok := t.byIno[ino]
+	if !ok {
+		return nodeMeta{}, false
+	}
+	if !entry.pinned {
+		entry.pinCount++
+		if entry.lruElem != nil {
+			t.lru.Remove(entry.lruElem)
+			entry.lruElem = nil
+		}
+	}
+	return entry.toNodeMeta(), true
 }
 
 func (t *nodeTable) parentOf(ino uint64) uint64 {
@@ -316,7 +383,7 @@ func (t *nodeTable) forgetIno(ino uint64) {
 	defer t.mu.Unlock()
 
 	entry, ok := t.byIno[ino]
-	if !ok || entry.pinned {
+	if !ok || entry.pinned || entry.pinCount > 0 {
 		return
 	}
 	if entry.lruElem != nil {

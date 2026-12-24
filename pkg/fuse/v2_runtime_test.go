@@ -771,7 +771,10 @@ func TestShouldUseV2MainRuntime(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			before := v2Srv.capProbes.Load()
-			caps, got := shouldUseV2MainRuntime(ctx, tc.cfg, tc.cl, "/", tc.cacheBase, tc.mountHash, tc.binding)
+			caps, got, err := shouldUseV2MainRuntime(ctx, tc.cfg, tc.cl, "/", tc.cacheBase, tc.mountHash, tc.binding)
+			if err != nil {
+				t.Fatalf("shouldUseV2MainRuntime unexpected error: %v", err)
+			}
 			if got != tc.wantV2 {
 				t.Fatalf("shouldUseV2MainRuntime = %v, want %v", got, tc.wantV2)
 			}
@@ -784,12 +787,156 @@ func TestShouldUseV2MainRuntime(t *testing.T) {
 		})
 	}
 
-	// Verify fresh cache dir had zero legacy staging directories created.
-	for _, rel := range []string{"pending", "shadow", "journal.wal", "writecache"} {
+	// Verify fresh cache dir had zero legacy or v2 staging directories created.
+	for _, rel := range []string{"pending", "shadow", "journal.wal", "writecache", "v2-stage"} {
 		p := filepath.Join(freshCacheDir, testMountHash, rel)
 		if _, statErr := os.Stat(p); !os.IsNotExist(statErr) {
-			t.Fatalf("expected %s not to be created during fresh legacy staging probe", p)
+			t.Fatalf("expected %s not to be created during fresh staging probe", p)
 		}
+	}
+}
+
+func TestShouldUseV2MainRuntimeV2PendingWALFailClosed(t *testing.T) {
+	ctx := context.Background()
+	v2Srv := newV2MockMetaServer(t)
+	v2Client := client.New(v2Srv.srv.URL, "test-key")
+
+	transient503 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(transient503.Close)
+	transientClient := client.New(transient503.URL, "test-key")
+
+	legacy404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(legacy404.Close)
+
+	const testMountHash = "v2walhash0123456"
+
+	// 1. Absent v2-stage/staging dir + transient 503 falls back cleanly to LegacyRuntime.
+	absentBase := t.TempDir()
+	if caps, useV2, err := shouldUseV2MainRuntime(ctx, MountConfig{Server: transient503.URL}, transientClient, "/", absentBase, testMountHash, mountstate.SwitchBinding{}); err != nil || useV2 || caps != nil {
+		t.Fatalf("absent v2 staging + transient 503 = (%v, %v, %v), want (nil, false, nil)", caps, useV2, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(absentBase, testMountHash, "v2-stage")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected v2-stage not to be created when absent, statErr=%v", statErr)
+	}
+
+	// 2. Empty v2-stage/staging dir (no .wal files) + transient 503 falls back cleanly to LegacyRuntime.
+	emptyStageBase := t.TempDir()
+	emptyStageDir := v2StagingDir(emptyStageBase, testMountHash)
+	if err := os.MkdirAll(emptyStageDir, 0o755); err != nil {
+		t.Fatalf("mkdir empty v2 stage: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyStageDir, "orphan.wal.tmp"), []byte("tmp"), 0o600); err != nil {
+		t.Fatalf("write tmp file: %v", err)
+	}
+	if caps, useV2, err := shouldUseV2MainRuntime(ctx, MountConfig{Server: transient503.URL}, transientClient, "/", emptyStageBase, testMountHash, mountstate.SwitchBinding{}); err != nil || useV2 || caps != nil {
+		t.Fatalf("empty v2 staging + transient 503 = (%v, %v, %v), want (nil, false, nil)", caps, useV2, err)
+	}
+
+	// 3. Pending .wal file in v2-stage/staging must refuse fallback to LegacyRuntime!
+	walBase := t.TempDir()
+	walDir := v2StagingDir(walBase, testMountHash)
+	if err := os.MkdirAll(walDir, 0o755); err != nil {
+		t.Fatalf("mkdir v2 wal dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(walDir, "00000000000000000001-00000001.wal"), []byte("D9WBWAL\x00"), 0o600); err != nil {
+		t.Fatalf("seed v2 .wal: %v", err)
+	}
+
+	// 3a. Transient 503 probe failure -> error (never silent fallback).
+	if _, useV2, err := shouldUseV2MainRuntime(ctx, MountConfig{Server: transient503.URL}, transientClient, "/", walBase, testMountHash, mountstate.SwitchBinding{}); err == nil || useV2 {
+		t.Fatalf("pending v2 .wal + transient 503 = (useV2=%v, err=%v), want (false, non-nil err)", useV2, err)
+	}
+	// 3b. Legacy 404 server -> error.
+	if _, useV2, err := shouldUseV2MainRuntime(ctx, MountConfig{Server: legacy404.URL}, client.New(legacy404.URL, "k"), "/", walBase, testMountHash, mountstate.SwitchBinding{}); err == nil || useV2 {
+		t.Fatalf("pending v2 .wal + 404 = (useV2=%v, err=%v), want (false, non-nil err)", useV2, err)
+	}
+	// 3c. Explicit --extensions / layer binding -> error.
+	if _, useV2, err := shouldUseV2MainRuntime(ctx, MountConfig{Server: v2Srv.srv.URL, Extensions: []string{"core"}}, v2Client, "/", walBase, testMountHash, mountstate.SwitchBinding{}); err == nil || useV2 {
+		t.Fatalf("pending v2 .wal + explicit extensions = (useV2=%v, err=%v), want (false, non-nil err)", useV2, err)
+	}
+	if _, useV2, err := shouldUseV2MainRuntime(ctx, MountConfig{Server: v2Srv.srv.URL}, v2Client, "/", walBase, testMountHash, mountstate.SwitchBinding{LayerID: "layer_01"}); err == nil || useV2 {
+		t.Fatalf("pending v2 .wal + layer binding = (useV2=%v, err=%v), want (false, non-nil err)", useV2, err)
+	}
+	// 3d. Healthy V2 server selects V2MainRuntime so startup recovery replays the WAL.
+	if caps, useV2, err := shouldUseV2MainRuntime(ctx, MountConfig{Server: v2Srv.srv.URL}, v2Client, "/", walBase, testMountHash, mountstate.SwitchBinding{}); err != nil || !useV2 || caps == nil {
+		t.Fatalf("pending v2 .wal + healthy v2 server = (%v, %v, %v), want (caps, true, nil)", caps, useV2, err)
+	}
+
+	// 4. Non-ErrNotExist ReadDir failure on v2-stage/staging fails closed.
+	corruptBase := t.TempDir()
+	corruptStagePath := v2StagingDir(corruptBase, testMountHash)
+	if err := os.MkdirAll(filepath.Dir(corruptStagePath), 0o755); err != nil {
+		t.Fatalf("mkdir parent: %v", err)
+	}
+	if err := os.WriteFile(corruptStagePath, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatalf("write blocking file: %v", err)
+	}
+	if _, useV2, err := shouldUseV2MainRuntime(ctx, MountConfig{Server: transient503.URL}, transientClient, "/", corruptBase, testMountHash, mountstate.SwitchBinding{}); err == nil || useV2 {
+		t.Fatalf("unreadable v2 staging + transient 503 = (useV2=%v, err=%v), want (false, non-nil err)", useV2, err)
+	}
+
+	// 5. End-to-end buildViewRuntime check with a REAL V2 WAL produced by SyncInteractive Fsync.
+	realCacheDir := t.TempDir()
+	realMP := t.TempDir()
+	cfg1 := MountConfig{
+		Server:                 v2Srv.srv.URL,
+		APIKey:                 "wal-guard-session-1",
+		MountPoint:             realMP,
+		CacheDir:               realCacheDir,
+		WritePolicy:            "writeback",
+		SyncMode:               "interactive",
+		WriteCacheFreeRatio:    -1,
+		DiskReadCacheFreeRatio: -1,
+		DefaultOwner:           &Owner{UID: 1000, GID: 1000},
+	}
+	cl1 := client.New(v2Srv.srv.URL, cfg1.APIKey)
+	cl1.SetActor(cfg1.APIKey)
+	rt1, err := buildViewRuntime(cfg1, cl1, "/", cfg1.APIKey, mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildViewRuntime session 1: %v", err)
+	}
+	v2rt1, ok := rt1.runtimeFS().(*v2RuntimeFS)
+	if !ok {
+		t.Fatalf("expected *v2RuntimeFS, got %T", rt1.runtimeFS())
+	}
+	v2rt1.Init2(ctx)
+	if err := v2rt1.StartErr(); err != nil {
+		t.Fatalf("Init2 session 1: %v", err)
+	}
+
+	caller := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}, Pid: 88}
+	var cOut gofuse.CreateOut
+	if st := v2rt1.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: 1, Caller: caller},
+		Mode:     0o644,
+		Flags:    uint32(syscall.O_RDWR | syscall.O_CREAT | syscall.O_EXCL),
+	}, "guard.txt", &cOut); st != gofuse.OK {
+		t.Fatalf("Create guard.txt: %v", st)
+	}
+	v2Srv.setRejectCommitAPIKey(cfg1.APIKey)
+	if _, st := v2rt1.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: cOut.NodeId, Caller: caller},
+		Fh:       cOut.Fh,
+		Offset:   0,
+	}, []byte("must-recover-on-v2")); st != gofuse.OK {
+		t.Fatalf("Write guard.txt: %v", st)
+	}
+	if st := v2rt1.Fsync(nil, &gofuse.FsyncIn{
+		InHeader: gofuse.InHeader{NodeId: cOut.NodeId, Caller: caller},
+		Fh:       cOut.Fh,
+	}); st != gofuse.OK {
+		t.Fatalf("Fsync guard.txt: %v", st)
+	}
+	_ = rt1.stop(context.Background())
+
+	// Remount with the same mountPoint+cacheDir+server URL when /v2/meta/capabilities fails transiently
+	// (we point the HTTP client at transient503 while preserving cfg1.Server so mountHash matches!).
+	if _, err := buildViewRuntime(cfg1, transientClient, "/", "wal-guard-session-2", mountstate.SwitchBinding{}, nil, nil, nil, nil); err == nil {
+		t.Fatal("expected buildViewRuntime to fail closed when real V2 WAL exists and capabilities probe fails")
 	}
 }
 

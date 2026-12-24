@@ -2226,7 +2226,7 @@ func TestRemoteSSEInodeInvalidation(t *testing.T) {
 		t.Fatalf("expected legacy fallback EventResetAll{KernelInvalidate:false}, got %+v", legacyEv)
 	}
 
-	// 5. retention_gap ResetEvent -> EventResetAll{KernelInvalidate: true}.
+	// 5. retention_gap and seq_too_old ResetEvents -> EventResetAll{KernelInvalidate: true}.
 	srv.pushSSE("reset", client.ResetEvent{
 		Seq:    5,
 		Reason: "retention_gap",
@@ -2234,6 +2234,48 @@ func TestRemoteSSEInodeInvalidation(t *testing.T) {
 	gapEv := collect(1)[0]
 	if gapEv.Kind != inofs.EventResetAll || !gapEv.KernelInvalidate {
 		t.Fatalf("expected retention_gap EventResetAll{KernelInvalidate:true}, got %+v", gapEv)
+	}
+
+	srv.pushSSE("reset", client.ResetEvent{
+		Seq:          6,
+		Reason:       "seq_too_old",
+		NodeID:       f1ID,
+		ParentNodeID: dirAID,
+	})
+	seqOldEv := collect(1)[0]
+	if seqOldEv.Kind != inofs.EventResetAll || !seqOldEv.KernelInvalidate {
+		t.Fatalf("expected seq_too_old EventResetAll{KernelInvalidate:true}, got %+v", seqOldEv)
+	}
+
+	// 6. setmeta and setattr emit EventDataChanged (covers truncate/size change), while chmod emits EventAttrChanged.
+	for i, op := range []string{"setmeta", "setattr"} {
+		srv.pushSSE("file_changed", client.ChangeEvent{
+			Seq:          uint64(7 + i),
+			Op:           op,
+			Actor:        "other-mount",
+			NodeID:       f1ID,
+			ParentNodeID: dirAID,
+			EventMeta:    &client.FSEventMeta{SrcName: "f1"},
+		})
+		smEvs := collect(2)
+		if smEvs[0].Kind != inofs.EventDataChanged || smEvs[0].Ino != f1.Ino || !smEvs[0].KernelInvalidate {
+			t.Fatalf("op=%s: expected EventDataChanged on f1 ino %d, got %+v", op, f1.Ino, smEvs[0])
+		}
+		if smEvs[1].Kind != inofs.EventEntryChanged || smEvs[1].ParentIno != dirA.Ino || smEvs[1].Name != "f1" {
+			t.Fatalf("op=%s: expected EventEntryChanged on dirA/f1, got %+v", op, smEvs[1])
+		}
+	}
+
+	srv.pushSSE("file_changed", client.ChangeEvent{
+		Seq:          9,
+		Op:           "chmod",
+		Actor:        "other-mount",
+		NodeID:       f1ID,
+		ParentNodeID: dirAID,
+	})
+	chmodEv := collect(1)[0]
+	if chmodEv.Kind != inofs.EventAttrChanged || chmodEv.Ino != f1.Ino || !chmodEv.KernelInvalidate {
+		t.Fatalf("expected chmod EventAttrChanged on f1 ino %d, got %+v", f1.Ino, chmodEv)
 	}
 }
 
@@ -3155,4 +3197,193 @@ func TestRemoteTransientWriteRetries(t *testing.T) {
 			t.Fatalf("extent readback mismatch: n=%d err=%v", n, rerr)
 		}
 	})
+}
+
+func TestRemoteInodePinningPreventsEvictionAndReturnsStale(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockV2Server(t)
+	rfs := newTestRemoteFS(t, srv, Config{
+		Exclusive: true,
+		MaxNodes:  1,
+	})
+
+	// Verify inofs.As resolves InodePinner on remote.FS.
+	pinner, ok := inofs.As[inofs.InodePinner](rfs)
+	if !ok {
+		t.Fatal("expected remote.FS to implement inofs.InodePinner")
+	}
+
+	// 1. Open handle from Create pins inode against MaxNodes=1 LRU eviction.
+	a1, fh1, err := rfs.Create(ctx, inofs.RootIno, "pinned-open.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("Create pinned-open.txt: %v", err)
+	}
+	if _, err := fh1.WriteAt(ctx, 0, []byte("still-alive")); err != nil {
+		t.Fatalf("WriteAt pinned-open.txt: %v", err)
+	}
+
+	// Create and release two other files to churn the MaxNodes=1 LRU.
+	a2, fh2, err := rfs.Create(ctx, inofs.RootIno, "churn-1.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("Create churn-1.txt: %v", err)
+	}
+	_ = fh2.Release(ctx)
+
+	a3, fh3, err := rfs.Create(ctx, inofs.RootIno, "churn-2.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("Create churn-2.txt: %v", err)
+	}
+	_ = fh3.Release(ctx)
+
+	// churn-1.txt was unpinned and evicted by churn-2.txt; accessing it MUST return ErrStale (not ErrNotFound).
+	if _, ok := rfs.NodeIDForIno(a2.Ino); ok {
+		t.Fatalf("expected unpinned churn-1.txt (ino=%d) to be evicted under MaxNodes=1", a2.Ino)
+	}
+	checkStale := func(op string, err error) {
+		t.Helper()
+		if !errors.Is(err, inofs.ErrStale) {
+			t.Fatalf("%s on evicted ino: got %v, want ErrStale", op, err)
+		}
+		if errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("%s on evicted ino must NOT match ErrNotFound: %v", op, err)
+		}
+	}
+	_, err = rfs.GetAttr(ctx, a2.Ino)
+	checkStale("GetAttr", err)
+	_, err = rfs.Lookup(ctx, a2.Ino, "child")
+	checkStale("Lookup", err)
+	mode600 := uint32(0o600)
+	_, err = rfs.SetAttr(ctx, a2.Ino, inofs.SetAttrRequest{Mode: &mode600})
+	checkStale("SetAttr", err)
+	_, err = rfs.ReadDirPage(ctx, a2.Ino, "", 10)
+	checkStale("ReadDirPage", err)
+	_, err = rfs.ReadLink(ctx, a2.Ino)
+	checkStale("ReadLink", err)
+	_, _, err = rfs.Create(ctx, a2.Ino, "x", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	checkStale("Create", err)
+	_, err = rfs.Open(ctx, a2.Ino, uint32(os.O_RDONLY))
+	checkStale("Open", err)
+	_, err = rfs.Mkdir(ctx, a2.Ino, "d", 0o755)
+	checkStale("Mkdir", err)
+	_, err = rfs.Symlink(ctx, a2.Ino, "s", "target")
+	checkStale("Symlink", err)
+	_, err = rfs.Link(ctx, a2.Ino, inofs.RootIno, "l")
+	checkStale("Link(src)", err)
+	_, err = rfs.Link(ctx, a3.Ino, a2.Ino, "l")
+	checkStale("Link(dstParent)", err)
+	checkStale("Unlink", rfs.Unlink(ctx, a2.Ino, "x"))
+	checkStale("Rmdir", rfs.Rmdir(ctx, a2.Ino, "x"))
+	checkStale("Rename(oldParent)", rfs.Rename(ctx, a2.Ino, "x", inofs.RootIno, "y", 0))
+	checkStale("Rename(newParent)", rfs.Rename(ctx, inofs.RootIno, "x", a2.Ino, "y", 0))
+	bres, berr := rfs.BatchCreate(ctx, []inofs.BatchCreateItem{{ParentIno: a2.Ino, Name: "b", Kind: inofs.KindRegular, Mode: 0o644}})
+	if berr != nil || len(bres) != 1 {
+		t.Fatalf("BatchCreate unexpected top-level error: res=%+v err=%v", bres, berr)
+	}
+	checkStale("BatchCreate", bres[0].Err)
+	_, err = rfs.ReadAt(ctx, a2.Ino, 0, make([]byte, 8))
+	checkStale("ReadAt", err)
+	_, err = rfs.WriteSegments(ctx, a2.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("x")}}, nil)
+	checkStale("WriteSegments", err)
+	_, err = rfs.Lseek(ctx, a2.Ino, 0, inofs.SeekData)
+	checkStale("Lseek", err)
+	_, err = rfs.CopyFileRange(ctx, a2.Ino, 0, a3.Ino, 0, 1)
+	checkStale("CopyFileRange(src)", err)
+	_, err = rfs.CopyFileRange(ctx, a3.Ino, 0, a2.Ino, 0, 1)
+	checkStale("CopyFileRange(dst)", err)
+
+	// Meanwhile, pinned-open.txt (a1) MUST survive eviction, ForgetIno, and repeated re-interning.
+	rfs.ForgetIno(a1.Ino)
+	if _, ok := rfs.NodeIDForIno(a1.Ino); !ok {
+		t.Fatalf("ForgetIno must not drop actively pinned inode %d", a1.Ino)
+	}
+	if _, err := rfs.GetAttr(ctx, a1.Ino); err != nil {
+		t.Fatalf("GetAttr on pinned inode after churn: %v", err)
+	}
+	buf := make([]byte, 32)
+	n, err := fh1.ReadAt(ctx, 0, buf)
+	if err != nil || string(buf[:n]) != "still-alive" {
+		t.Fatalf("ReadAt pinned-open.txt = (%q, %v), want still-alive", string(buf[:n]), err)
+	}
+
+	// 2. Open adds a second pin; Release is idempotent via sync.Once and does not underflow.
+	fh1b, err := rfs.Open(ctx, a1.Ino, uint32(os.O_RDONLY))
+	if err != nil {
+		t.Fatalf("second Open pinned-open.txt: %v", err)
+	}
+	pinner.PinIno(a1.Ino) // pinCount now 3 (fh1 + fh1b + explicit pin)
+
+	// Calling fh1.Release twice must only drop 1 pin.
+	_ = fh1.Release(ctx)
+	_ = fh1.Release(ctx)
+	_ = fh1b.Release(ctx)
+
+	// Explicit pin still protects a1 from eviction under new lookups/creates.
+	a4, fh4, err := rfs.Create(ctx, inofs.RootIno, "churn-3.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("Create churn-3.txt: %v", err)
+	}
+	_ = fh4.Release(ctx)
+	if _, ok := rfs.NodeIDForIno(a1.Ino); !ok {
+		t.Fatalf("explicitly pinned inode %d was evicted prematurely", a1.Ino)
+	}
+
+	// Dropping final pin returns a1 to LRU, allowing subsequent churn to evict it.
+	pinner.UnpinIno(a1.Ino)
+	if _, ok := rfs.NodeIDForIno(a1.Ino); !ok {
+		t.Fatalf("newly unpinned inode %d should enter MRU front before subsequent churn", a1.Ino)
+	}
+	a5, fh5, err := rfs.Create(ctx, inofs.RootIno, "churn-4.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("Create churn-4.txt: %v", err)
+	}
+	_ = fh5.Release(ctx)
+	if _, ok := rfs.NodeIDForIno(a1.Ino); ok {
+		t.Fatalf("unpinned inode %d should have been evicted after churn-4.txt (ino=%d)", a1.Ino, a5.Ino)
+	}
+	if _, err := rfs.GetAttr(ctx, a1.Ino); !errors.Is(err, inofs.ErrStale) {
+		t.Fatalf("GetAttr on newly evicted a1 = %v, want ErrStale", err)
+	}
+
+	// 3. Confirmed remote 404 on a still-mapped inode MUST still return ErrNotFound (not ErrStale).
+	_ = a4
+	pinner.PinIno(a5.Ino)
+	defer pinner.UnpinIno(a5.Ino)
+	if err := rfs.Unlink(ctx, inofs.RootIno, "churn-4.txt"); err != nil {
+		t.Fatalf("Unlink churn-4.txt: %v", err)
+	}
+	// Remove node from mock server so GetAttr receives confirmed HTTP 404 NOT_FOUND.
+	a5NodeID, ok := rfs.NodeIDForIno(a5.Ino)
+	if !ok {
+		t.Fatal("expected pinned a5 to remain locally mapped")
+	}
+	srv.mu.Lock()
+	delete(srv.nodes, a5NodeID)
+	srv.mu.Unlock()
+	if _, err := rfs.GetAttr(ctx, a5.Ino); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("confirmed remote 404 GetAttr = %v, want ErrNotFound", err)
+	}
+
+	// 4. Concurrent Create/Open/Release under MaxNodes=1 with -race must never lose an open handle.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			name := fmt.Sprintf("conc-%d.txt", idx)
+			attr, fh, cerr := rfs.Create(ctx, inofs.RootIno, name, 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+			if cerr != nil {
+				t.Errorf("concurrent Create %s: %v", name, cerr)
+				return
+			}
+			defer func() { _ = fh.Release(ctx) }()
+			if _, werr := fh.WriteAt(ctx, 0, []byte(name)); werr != nil {
+				t.Errorf("concurrent WriteAt %s (ino=%d): %v", name, attr.Ino, werr)
+				return
+			}
+			if _, gerr := rfs.GetAttr(ctx, attr.Ino); gerr != nil {
+				t.Errorf("concurrent GetAttr %s (ino=%d): %v", name, attr.Ino, gerr)
+			}
+		}(i)
+	}
+	wg.Wait()
 }

@@ -93,7 +93,7 @@ func isFullResetEvent(reset *client.ResetEvent) bool {
 		return true
 	}
 	switch strings.ToLower(reset.Reason) {
-	case "retention_gap", "initial_sync", "overflow", "buffer_overflow":
+	case "retention_gap", "seq_too_old", "initial_sync", "overflow", "buffer_overflow":
 		return true
 	}
 	return !hasInodeIdentifiers(reset.NodeID, reset.ParentNodeID, reset.EventMeta)
@@ -196,7 +196,24 @@ func (f *FS) dispatchInodeEvent(op, nodeID, parentNodeID string, meta *client.FS
 			})
 		}
 
-	case "setmeta", "setattr", "chmod":
+	case "setmeta", "setattr":
+		if hasIno {
+			f.publishEvent(inofs.CacheEvent{
+				Kind:             inofs.EventDataChanged,
+				Ino:              ino,
+				KernelInvalidate: true,
+			})
+		}
+		if hasParent && srcName != "" {
+			f.publishEvent(inofs.CacheEvent{
+				Kind:             inofs.EventEntryChanged,
+				ParentIno:        parentIno,
+				Name:             srcName,
+				KernelInvalidate: true,
+			})
+		}
+
+	case "chmod":
 		if hasIno {
 			f.publishEvent(inofs.CacheEvent{
 				Kind:             inofs.EventAttrChanged,

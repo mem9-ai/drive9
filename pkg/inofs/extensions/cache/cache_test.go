@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -670,8 +671,13 @@ func TestCacheDiskFreeRatioGuard(t *testing.T) {
 		t.Fatalf("partial low-disk read: %v", err)
 	}
 	remFiles := listDiskBlockFiles(t, partialDir)
-	if len(remFiles) != 1 || remFiles[0] != diskFileName(curAttr.Ino, curAttr.Revision, 1) {
-		t.Fatalf("expected oldest block 0 evicted and newer block 1 preserved, got %v", remFiles)
+	wantKey, ok := partialFS.data.disk.resolveKey(curAttr.Ino)
+	if !ok {
+		t.Fatalf("resolveKey(%d) failed", curAttr.Ino)
+	}
+	wantFile := diskFileName(wantKey, partialFS.data.blockSize(), curAttr.Revision, 1)
+	if len(remFiles) != 1 || remFiles[0] != wantFile {
+		t.Fatalf("expected oldest block 0 evicted and newer block 1 preserved (%s), got %v", wantFile, remFiles)
 	}
 
 	// Disabled guard (DiskCacheFreeRatio < 0) ignores low host free space.
@@ -936,5 +942,325 @@ func TestCacheUnlinkAndRenameInvalidateAttrAfterEntryTTLExpiry(t *testing.T) {
 	got2, err := cfs.GetAttr(ctx, dst.Ino)
 	if err != nil || got2.Nlink != 1 {
 		t.Fatalf("after unlink hardlink past EntryTTL: nlink=%d err=%v, want 1", got2.Nlink, err)
+	}
+}
+
+/* Cross-Mount L2 Disk Cache Key Stability Tests */
+
+type staticDiskNode struct {
+	nodeID string
+	rev    int64
+	data   []byte
+}
+
+type staticNodeFS struct {
+	inofs.BaseFS
+
+	mu      sync.RWMutex
+	nodes   map[uint64]*staticDiskNode
+	readAts atomic.Int64
+}
+
+func newStaticNodeFS() *staticNodeFS {
+	return &staticNodeFS{nodes: make(map[uint64]*staticDiskNode)}
+}
+
+func (s *staticNodeFS) putNode(ino uint64, nodeID string, rev int64, data []byte) {
+	s.mu.Lock()
+	s.nodes[ino] = &staticDiskNode{nodeID: nodeID, rev: rev, data: append([]byte(nil), data...)}
+	s.mu.Unlock()
+}
+
+func (s *staticNodeFS) GetAttr(_ context.Context, ino uint64) (inofs.Attr, error) {
+	s.mu.RLock()
+	n, ok := s.nodes[ino]
+	s.mu.RUnlock()
+	if !ok {
+		return inofs.Attr{}, inofs.ErrNotFound
+	}
+	return inofs.Attr{
+		Ino:      ino,
+		Kind:     inofs.KindRegular,
+		Mode:     0o644,
+		Nlink:    1,
+		Size:     int64(len(n.data)),
+		Revision: n.rev,
+	}, nil
+}
+
+func (s *staticNodeFS) ReadAt(_ context.Context, ino uint64, off int64, dst []byte) (int, error) {
+	s.readAts.Add(1)
+	s.mu.RLock()
+	n, ok := s.nodes[ino]
+	s.mu.RUnlock()
+	if !ok {
+		return 0, inofs.ErrNotFound
+	}
+	if off >= int64(len(n.data)) {
+		return 0, nil
+	}
+	return copy(dst, n.data[off:]), nil
+}
+
+type resolvableStaticNodeFS struct {
+	*staticNodeFS
+}
+
+var _ inofs.NodeIDResolver = (*resolvableStaticNodeFS)(nil)
+
+func (r *resolvableStaticNodeFS) ResolveNodeID(ino uint64) (string, bool) {
+	r.mu.RLock()
+	n, ok := r.nodes[ino]
+	r.mu.RUnlock()
+	if !ok || n.nodeID == "" {
+		return "", false
+	}
+	return n.nodeID, true
+}
+
+func (r *resolvableStaticNodeFS) InternNodeID(_ context.Context, nodeID string) (uint64, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for ino, n := range r.nodes {
+		if n.nodeID == nodeID {
+			return ino, nil
+		}
+	}
+	return 0, inofs.ErrNotFound
+}
+
+func TestCacheDiskL2CrossMountKeyStabilityAndBlockSizeIsolation(t *testing.T) {
+	ctx := context.Background()
+	sharedDir := t.TempDir()
+
+	// Seed legacy volatile-ino file (b-*.blk) and stale session file (v2-s-*.blk)
+	// before opening Mount 1 so we verify startup cleanup removes both.
+	legacyFile := filepath.Join(sharedDir, "b-2-1-0.blk")
+	staleSessFile := filepath.Join(sharedDir, "v2-s-deadbeef01234567-2-4096-1-0.blk")
+	if err := os.WriteFile(legacyFile, []byte("POISON_LEGACY"), 0o600); err != nil {
+		t.Fatalf("seed legacy file: %v", err)
+	}
+	if err := os.WriteFile(staleSessFile, []byte("POISON_SESSION"), 0o600); err != nil {
+		t.Fatalf("seed stale session file: %v", err)
+	}
+
+	payloadA := append(bytes.Repeat([]byte("AAAA"), 1024), bytes.Repeat([]byte("aaaa"), 1024)...) // 8 KiB
+	payloadB := bytes.Repeat([]byte("BBBB"), 1024)                                                // 4 KiB
+
+	// Mount 1: nodeA assigned volatile local ino=2, rev=1.
+	backend1 := &resolvableStaticNodeFS{staticNodeFS: newStaticNodeFS()}
+	backend1.putNode(2, "nodeA-persistent-id", 1, payloadA)
+	mount1 := New(backend1, Config{
+		BlockSize:          4096,
+		MaxDataBytes:       64 * 1024,
+		DiskCacheDir:       sharedDir,
+		DiskCacheMaxBytes:  1024 * 1024,
+		DiskCacheFreeRatio: -1,
+		ReadaheadBlocks:    -1,
+	})
+	t.Cleanup(func() { _ = mount1.Stop(ctx) })
+
+	// Legacy b-*.blk and stale v2-s-*.blk must be removed on open.
+	if _, err := os.Stat(legacyFile); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy b-*.blk removed on open, stat err=%v", err)
+	}
+	if _, err := os.Stat(staleSessFile); !os.IsNotExist(err) {
+		t.Fatalf("expected stale v2-s-*.blk removed on open, stat err=%v", err)
+	}
+
+	if _, err := mount1.GetAttr(ctx, 2); err != nil {
+		t.Fatalf("mount1 getattr: %v", err)
+	}
+	buf4k := make([]byte, 4096)
+	if n, err := mount1.ReadAt(ctx, 2, 0, buf4k); err != nil || n != 4096 || !bytes.Equal(buf4k, payloadA[:4096]) {
+		t.Fatalf("mount1 read nodeA: n=%d err=%v got=%q", n, err, buf4k[:min(n, 8)])
+	}
+	if backend1.readAts.Load() != 1 {
+		t.Fatalf("mount1 readAts = %d, want 1", backend1.readAts.Load())
+	}
+
+	// Mount 2: nodeB ALSO assigned local ino=2, rev=1 on the SAME DiskCacheDir!
+	backend2 := &resolvableStaticNodeFS{staticNodeFS: newStaticNodeFS()}
+	backend2.putNode(2, "nodeB-persistent-id", 1, payloadB)
+	mount2 := New(backend2, Config{
+		BlockSize:          4096,
+		MaxDataBytes:       64 * 1024,
+		DiskCacheDir:       sharedDir,
+		DiskCacheMaxBytes:  1024 * 1024,
+		DiskCacheFreeRatio: -1,
+		ReadaheadBlocks:    -1,
+	})
+	t.Cleanup(func() { _ = mount2.Stop(ctx) })
+
+	if _, err := mount2.GetAttr(ctx, 2); err != nil {
+		t.Fatalf("mount2 getattr: %v", err)
+	}
+	if n, err := mount2.ReadAt(ctx, 2, 0, buf4k); err != nil || n != 4096 || !bytes.Equal(buf4k, payloadB) {
+		t.Fatalf("mount2 read nodeB collided with nodeA! n=%d err=%v got=%q", n, err, buf4k[:min(n, 8)])
+	}
+	if backend2.readAts.Load() != 1 {
+		t.Fatalf("mount2 readAts = %d, want 1", backend2.readAts.Load())
+	}
+
+	// Reset L1 on Mount 1 and Mount 2: each must hit its own L2 entry with ZERO collision and ZERO backend reads.
+	mount1.onEvent(inofs.CacheEvent{Kind: inofs.EventResetAll})
+	mount2.onEvent(inofs.CacheEvent{Kind: inofs.EventResetAll})
+	_, _ = mount1.GetAttr(ctx, 2)
+	_, _ = mount2.GetAttr(ctx, 2)
+	if n, err := mount1.ReadAt(ctx, 2, 0, buf4k); err != nil || n != 4096 || !bytes.Equal(buf4k, payloadA[:4096]) {
+		t.Fatalf("mount1 L2 read mismatch: n=%d err=%v", n, err)
+	}
+	if n, err := mount2.ReadAt(ctx, 2, 0, buf4k); err != nil || n != 4096 || !bytes.Equal(buf4k, payloadB) {
+		t.Fatalf("mount2 L2 read mismatch: n=%d err=%v", n, err)
+	}
+	if backend1.readAts.Load() != 1 || backend2.readAts.Load() != 1 {
+		t.Fatalf("expected 0 extra backend reads on L2 hits: m1=%d m2=%d", backend1.readAts.Load(), backend2.readAts.Load())
+	}
+
+	// Mount 3: remount where nodeA receives a DIFFERENT volatile local ino=99, rev=1.
+	// Must still hit Mount 1's L2 disk cache with ZERO backend ReadAt calls!
+	backend3 := &resolvableStaticNodeFS{staticNodeFS: newStaticNodeFS()}
+	backend3.putNode(99, "nodeA-persistent-id", 1, payloadA)
+	mount3 := New(backend3, Config{
+		BlockSize:          4096,
+		MaxDataBytes:       64 * 1024,
+		DiskCacheDir:       sharedDir,
+		DiskCacheMaxBytes:  1024 * 1024,
+		DiskCacheFreeRatio: -1,
+		ReadaheadBlocks:    -1,
+	})
+	t.Cleanup(func() { _ = mount3.Stop(ctx) })
+
+	if _, err := mount3.GetAttr(ctx, 99); err != nil {
+		t.Fatalf("mount3 getattr: %v", err)
+	}
+	if n, err := mount3.ReadAt(ctx, 99, 0, buf4k); err != nil || n != 4096 || !bytes.Equal(buf4k, payloadA[:4096]) {
+		t.Fatalf("mount3 cross-remount L2 read mismatch: n=%d err=%v", n, err)
+	}
+	if backend3.readAts.Load() != 0 {
+		t.Fatalf("expected 0 backend ReadAt calls on mount3 cross-remount L2 hit, got %d", backend3.readAts.Load())
+	}
+
+	// Mount 4: same nodeA (rev=1), DIFFERENT BlockSize=8192. Must NOT serve the 4096-byte L2 block!
+	backend4 := &resolvableStaticNodeFS{staticNodeFS: newStaticNodeFS()}
+	backend4.putNode(2, "nodeA-persistent-id", 1, payloadA)
+	mount4 := New(backend4, Config{
+		BlockSize:          8192,
+		MaxDataBytes:       64 * 1024,
+		DiskCacheDir:       sharedDir,
+		DiskCacheMaxBytes:  1024 * 1024,
+		DiskCacheFreeRatio: -1,
+		ReadaheadBlocks:    -1,
+	})
+	t.Cleanup(func() { _ = mount4.Stop(ctx) })
+
+	if _, err := mount4.GetAttr(ctx, 2); err != nil {
+		t.Fatalf("mount4 getattr: %v", err)
+	}
+	buf8k := make([]byte, 8192)
+	if n, err := mount4.ReadAt(ctx, 2, 0, buf8k); err != nil || n != 8192 || !bytes.Equal(buf8k, payloadA) {
+		t.Fatalf("mount4 BlockSize=8192 read returned wrong size/content: n=%d err=%v", n, err)
+	}
+	if backend4.readAts.Load() != 1 {
+		t.Fatalf("expected 1 backend ReadAt when BlockSize changed (4096->8192), got %d", backend4.readAts.Load())
+	}
+
+	// Unresolvable inode (ResolveNodeID returns false) must skip L2 completely and never fall back to local ino.
+	unresDir := t.TempDir()
+	unresBackend := &resolvableStaticNodeFS{staticNodeFS: newStaticNodeFS()}
+	unresBackend.putNode(7, "", 1, payloadB) // empty nodeID -> ResolveNodeID returns ("", false)
+	unresMount := New(unresBackend, Config{
+		BlockSize:          4096,
+		MaxDataBytes:       64 * 1024,
+		DiskCacheDir:       unresDir,
+		DiskCacheMaxBytes:  1024 * 1024,
+		DiskCacheFreeRatio: -1,
+		ReadaheadBlocks:    -1,
+	})
+	t.Cleanup(func() { _ = unresMount.Stop(ctx) })
+
+	_, _ = unresMount.GetAttr(ctx, 7)
+	if n, err := unresMount.ReadAt(ctx, 7, 0, buf4k); err != nil || n != 4096 || !bytes.Equal(buf4k, payloadB) {
+		t.Fatalf("unresolvable read failed: n=%d err=%v", n, err)
+	}
+	if files := listDiskBlockFiles(t, unresDir); len(files) != 0 {
+		t.Fatalf("expected 0 L2 files written when ResolveNodeID fails, got %v", files)
+	}
+
+	// Invalidate after ResolveNodeID stops resolving ino must still delete L2 file via inoToKey.
+	invDir := t.TempDir()
+	invBackend := &resolvableStaticNodeFS{staticNodeFS: newStaticNodeFS()}
+	invBackend.putNode(5, "ephemeral-node-5", 1, payloadB)
+	invMount := New(invBackend, Config{
+		BlockSize:          4096,
+		MaxDataBytes:       64 * 1024,
+		DiskCacheDir:       invDir,
+		DiskCacheMaxBytes:  1024 * 1024,
+		DiskCacheFreeRatio: -1,
+		ReadaheadBlocks:    -1,
+	})
+	t.Cleanup(func() { _ = invMount.Stop(ctx) })
+	_, _ = invMount.GetAttr(ctx, 5)
+	if _, err := invMount.ReadAt(ctx, 5, 0, buf4k); err != nil {
+		t.Fatalf("invMount warm read: %v", err)
+	}
+	if files := listDiskBlockFiles(t, invDir); len(files) != 1 {
+		t.Fatalf("expected 1 L2 file before invalidation, got %v", files)
+	}
+	invBackend.mu.Lock()
+	delete(invBackend.nodes, 5)
+	invBackend.mu.Unlock()
+	invMount.onEvent(inofs.CacheEvent{Kind: inofs.EventInodeRemoved, Ino: 5})
+	if files := listDiskBlockFiles(t, invDir); len(files) != 0 {
+		t.Fatalf("expected L2 file removed even after ResolveNodeID stopped knowing ino, got %v", files)
+	}
+
+	// Non-NodeIDResolver backends use session-scoped v2-s-<session>-<ino>-... keys and never collide.
+	noResDir := t.TempDir()
+	noResBackend1 := newStaticNodeFS()
+	noResBackend1.putNode(2, "", 1, bytes.Repeat([]byte("1111"), 1024))
+	noResBackend2 := newStaticNodeFS()
+	noResBackend2.putNode(2, "", 1, bytes.Repeat([]byte("2222"), 1024))
+
+	noResMount1 := New(noResBackend1, Config{
+		BlockSize:          4096,
+		MaxDataBytes:       64 * 1024,
+		DiskCacheDir:       noResDir,
+		DiskCacheMaxBytes:  1024 * 1024,
+		DiskCacheFreeRatio: -1,
+		ReadaheadBlocks:    -1,
+	})
+	t.Cleanup(func() { _ = noResMount1.Stop(ctx) })
+	noResMount2 := New(noResBackend2, Config{
+		BlockSize:          4096,
+		MaxDataBytes:       64 * 1024,
+		DiskCacheDir:       noResDir,
+		DiskCacheMaxBytes:  1024 * 1024,
+		DiskCacheFreeRatio: -1,
+		ReadaheadBlocks:    -1,
+	})
+	t.Cleanup(func() { _ = noResMount2.Stop(ctx) })
+
+	_, _ = noResMount1.GetAttr(ctx, 2)
+	_, _ = noResMount2.GetAttr(ctx, 2)
+	if n, err := noResMount1.ReadAt(ctx, 2, 0, buf4k); err != nil || n != 4096 || !bytes.Equal(buf4k, bytes.Repeat([]byte("1111"), 1024)) {
+		t.Fatalf("noResMount1 initial read failed: n=%d err=%v", n, err)
+	}
+	if n, err := noResMount2.ReadAt(ctx, 2, 0, buf4k); err != nil || n != 4096 || !bytes.Equal(buf4k, bytes.Repeat([]byte("2222"), 1024)) {
+		t.Fatalf("noResMount2 collided with noResMount1! n=%d err=%v", n, err)
+	}
+	noResMount1.onEvent(inofs.CacheEvent{Kind: inofs.EventResetAll})
+	noResMount2.onEvent(inofs.CacheEvent{Kind: inofs.EventResetAll})
+	_, _ = noResMount1.GetAttr(ctx, 2)
+	_, _ = noResMount2.GetAttr(ctx, 2)
+	if n, err := noResMount1.ReadAt(ctx, 2, 0, buf4k); err != nil || n != 4096 || !bytes.Equal(buf4k, bytes.Repeat([]byte("1111"), 1024)) {
+		t.Fatalf("noResMount1 L2 read mismatch: n=%d err=%v", n, err)
+	}
+	if n, err := noResMount2.ReadAt(ctx, 2, 0, buf4k); err != nil || n != 4096 || !bytes.Equal(buf4k, bytes.Repeat([]byte("2222"), 1024)) {
+		t.Fatalf("noResMount2 L2 read mismatch: n=%d err=%v", n, err)
+	}
+	if noResBackend1.readAts.Load() != 1 || noResBackend2.readAts.Load() != 1 {
+		t.Fatalf("expected session-scoped L2 hits with 0 extra reads: b1=%d b2=%d",
+			noResBackend1.readAts.Load(), noResBackend2.readAts.Load())
 	}
 }

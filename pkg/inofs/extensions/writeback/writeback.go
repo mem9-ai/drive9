@@ -115,9 +115,9 @@ type inodeBuf struct {
 	stagedDirtyGen uint64
 	stagedIsTemp   bool
 
-	budgetCharged  int64
-	dirtyAccounted int64
-	lastDirtyAt    time.Time
+	budgetCharged      int64
+	dirtyAccounted     int64
+	lastDirtyAt        time.Time
 	lastWriteAt        time.Time
 	bypassDebounce     bool
 	lastModTime        time.Time
@@ -196,6 +196,8 @@ func (b *inodeBuf) clearStageLocked() string {
 	b.stageFile = ""
 	b.stagedOnDisk = false
 	b.stagedSynced = false
+	b.stagedIsTemp = false
+	b.stagedDirtyGen = 0
 	return name
 }
 
@@ -207,13 +209,15 @@ func (b *inodeBuf) clearStageLocked() string {
 // remote commit waits, and exclusive-mode deferred create batching.
 //
 // Lock ordering (strictly enforced):
-// drainMu -> inodeBuf.flushMu -> inodeBuf.stageMu -> mu -> spillFile.mu -> spillStore.mu / stageStore.mu.
+// drainMu -> inodeBuf.flushMu -> inodeBuf.stageMu -> mu -> spillFile.mu -> spillStore.mu / stageStore.mu
+// (and leaf InodePinner lock under mu).
 type WritebackFS struct {
 	inofs.BaseFS
 
-	cfg   Config
-	stage *stageStore
-	spill *spillStore
+	cfg    Config
+	stage  *stageStore
+	spill  *spillStore
+	pinner inofs.InodePinner
 
 	drainMu      sync.Mutex
 	recoverRunMu sync.Mutex
@@ -221,16 +225,18 @@ type WritebackFS struct {
 	recoverStatsMu sync.RWMutex
 	recoverStats   RecoveryStats
 
-	mu              sync.Mutex
-	inodes          map[uint64]*inodeBuf
-	nextTempSeq     uint64
-	tempNodes       map[uint64]*tempNode
-	tempOrder       []uint64
-	pendingDentries map[dentryKey]uint64
-	inFlightCreates map[uint64]chan struct{}
-	tempToReal      map[uint64]uint64
-	realToTemp      map[uint64]uint64
-	openCounts      map[uint64]int
+	mu                 sync.Mutex
+	inodes             map[uint64]*inodeBuf
+	nextTempSeq        uint64
+	tempNodes          map[uint64]*tempNode
+	tempOrder          []uint64
+	pendingDentries    map[dentryKey]uint64
+	inFlightCreates    map[uint64]chan struct{}
+	tempToReal         map[uint64]uint64
+	realToTemp         map[uint64]uint64
+	openCounts         map[uint64]int
+	pinnedInos         map[uint64]bool
+	stagedTempRealInos map[uint64]struct{}
 
 	totalDirty       atomic.Int64
 	totalMemDirty    atomic.Int64
@@ -277,27 +283,31 @@ func New(inner inofs.Filesystem, cfg Config) (*WritebackFS, error) {
 	if err != nil {
 		return nil, err
 	}
+	pinner, _ := inofs.As[inofs.InodePinner](inner)
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &WritebackFS{
-		BaseFS:          inofs.BaseFS{Inner: inner},
-		cfg:             cfg,
-		stage:           stage,
-		spill:           spill,
-		inodes:          make(map[uint64]*inodeBuf),
-		nextTempSeq:     1,
-		tempNodes:       make(map[uint64]*tempNode),
-		pendingDentries: make(map[dentryKey]uint64),
-		inFlightCreates: make(map[uint64]chan struct{}),
-		tempToReal:      make(map[uint64]uint64),
-		realToTemp:      make(map[uint64]uint64),
-		openCounts:      make(map[uint64]int),
-		bgCtx:           bgCtx,
-		bgCancel:        bgCancel,
-		bgWake:          make(chan struct{}, 1),
-		streamCh:        make(chan struct{}, 1),
-		bgBatchSem:      make(chan struct{}, min(8, max(1, cfg.UploadConcurrency))),
-		bgUploadSem:     make(chan struct{}, cfg.UploadConcurrency),
-		bgStreamSem:     make(chan struct{}, cfg.streamConcurrency()),
+		BaseFS:             inofs.BaseFS{Inner: inner},
+		cfg:                cfg,
+		stage:              stage,
+		spill:              spill,
+		pinner:             pinner,
+		inodes:             make(map[uint64]*inodeBuf),
+		nextTempSeq:        1,
+		tempNodes:          make(map[uint64]*tempNode),
+		pendingDentries:    make(map[dentryKey]uint64),
+		inFlightCreates:    make(map[uint64]chan struct{}),
+		tempToReal:         make(map[uint64]uint64),
+		realToTemp:         make(map[uint64]uint64),
+		openCounts:         make(map[uint64]int),
+		pinnedInos:         make(map[uint64]bool),
+		stagedTempRealInos: make(map[uint64]struct{}),
+		bgCtx:              bgCtx,
+		bgCancel:           bgCancel,
+		bgWake:             make(chan struct{}, 1),
+		streamCh:           make(chan struct{}, 1),
+		bgBatchSem:         make(chan struct{}, min(8, max(1, cfg.UploadConcurrency))),
+		bgUploadSem:        make(chan struct{}, cfg.UploadConcurrency),
+		bgStreamSem:        make(chan struct{}, cfg.streamConcurrency()),
 	}, nil
 }
 
@@ -483,11 +493,35 @@ func (w *WritebackFS) visibleInoLocked(ino uint64) uint64 {
 	return ino
 }
 
+func (w *WritebackFS) syncInoPinLocked(ino uint64) {
+	if ino == 0 || ino == inofs.RootIno || IsTempIno(ino) {
+		return
+	}
+	needPin := w.inodes[ino] != nil || w.openCounts[ino] > 0
+	if needPin && !w.pinnedInos[ino] {
+		w.pinnedInos[ino] = true
+		if w.pinner != nil {
+			w.pinner.PinIno(ino)
+		}
+	} else if !needPin && w.pinnedInos[ino] {
+		delete(w.pinnedInos, ino)
+		if w.pinner != nil {
+			w.pinner.UnpinIno(ino)
+		}
+	}
+}
+
+func (w *WritebackFS) clearBufStageLocked(ino uint64, buf *inodeBuf) string {
+	delete(w.stagedTempRealInos, ino)
+	return buf.clearStageLocked()
+}
+
 func (w *WritebackFS) getOrCreateBufLocked(key uint64) *inodeBuf {
 	buf, ok := w.inodes[key]
 	if !ok {
 		buf = &inodeBuf{flushMu: newFlushLock()}
 		w.inodes[key] = buf
+		w.syncInoPinLocked(key)
 	}
 	return buf
 }
@@ -1258,6 +1292,7 @@ func (w *WritebackFS) incOpen(ino uint64) {
 	w.mu.Lock()
 	key := w.resolveInoLocked(ino)
 	w.openCounts[key]++
+	w.syncInoPinLocked(key)
 	w.mu.Unlock()
 }
 
@@ -1269,6 +1304,7 @@ func (w *WritebackFS) decOpen(ino uint64) {
 	} else {
 		w.openCounts[key] = c - 1
 	}
+	w.syncInoPinLocked(key)
 	w.mu.Unlock()
 }
 
@@ -1283,6 +1319,9 @@ func (w *WritebackFS) Unlink(ctx context.Context, parent uint64, name string) er
 		tempIno, isPending := w.pendingDentries[dk]
 		if !isPending {
 			w.mu.Unlock()
+			if err := w.ensurePendingMaterializedStagesRewritten(); err != nil {
+				return err
+			}
 			return w.Inner.Unlink(ctx, resParent, name)
 		}
 		if waitCh, inFlight := w.inFlightCreates[tempIno]; inFlight {
@@ -1305,9 +1344,10 @@ func (w *WritebackFS) Unlink(ctx context.Context, parent uint64, name string) er
 			buf.meta = nil
 			buf.flushed = true
 			buf.streamReady = false
-			stageFile = buf.clearStageLocked()
+			stageFile = w.clearBufStageLocked(tempIno, buf)
 			w.syncBufAccountingLocked(buf)
 			delete(w.inodes, tempIno)
+			w.syncInoPinLocked(tempIno)
 		}
 		w.mu.Unlock()
 		if stageFile != "" && w.stage != nil {
@@ -1359,6 +1399,9 @@ func (w *WritebackFS) Link(ctx context.Context, ino, newParent uint64, newName s
 			return inofs.Attr{}, err
 		}
 	}
+	if err := w.ensureNodeStageRewritten(ino); err != nil {
+		return inofs.Attr{}, err
+	}
 	w.mu.Lock()
 	resIno := w.resolveInoLocked(ino)
 	resParent := w.resolveInoLocked(newParent)
@@ -1394,11 +1437,20 @@ func (w *WritebackFS) Rename(ctx context.Context, oldParent uint64, oldName stri
 		if err := w.materializeTempIno(ctx, srcTemp, w.cfg.commitWaitTimeout()); err != nil {
 			return err
 		}
+		if err := w.ensureNodeStageRewritten(srcTemp); err != nil {
+			return err
+		}
 	}
 	if hasDstTemp {
 		if err := w.materializeTempIno(ctx, dstTemp, w.cfg.commitWaitTimeout()); err != nil {
 			return err
 		}
+		if err := w.ensureNodeStageRewritten(dstTemp); err != nil {
+			return err
+		}
+	}
+	if err := w.ensurePendingMaterializedStagesRewritten(); err != nil {
+		return err
 	}
 	if flags&inofs.RenameNoReplace == 0 {
 		w.mu.Lock()
@@ -1870,6 +1922,52 @@ func (w *WritebackFS) Fallocate(ctx context.Context, ino uint64, off, length int
 	return inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
 }
 
+// ensureNodeStageRewritten guarantees that if ino has already materialized to
+// a real inode and still has a stageKindCreate WAL on disk, it is atomically
+// rewritten to a stageKindNode WAL before any namespace mutation proceeds.
+func (w *WritebackFS) ensureNodeStageRewritten(ino uint64) error {
+	if w.stage == nil {
+		return nil
+	}
+	w.mu.Lock()
+	resolved := w.resolveInoLocked(ino)
+	_, isTemp := w.tempNodes[resolved]
+	buf := w.inodes[resolved]
+	needRewrite := !isTemp && buf != nil && buf.stagedOnDisk && buf.stagedIsTemp
+	syncNow := false
+	if needRewrite {
+		syncNow = buf.stagedSynced
+	}
+	w.mu.Unlock()
+	if !needRewrite {
+		return nil
+	}
+	return w.persistStageForInode(resolved, syncNow)
+}
+
+func (w *WritebackFS) ensurePendingMaterializedStagesRewritten() error {
+	if w.stage == nil {
+		return nil
+	}
+	w.mu.Lock()
+	if len(w.stagedTempRealInos) == 0 {
+		w.mu.Unlock()
+		return nil
+	}
+	inos := make([]uint64, 0, len(w.stagedTempRealInos))
+	for ino := range w.stagedTempRealInos {
+		inos = append(inos, ino)
+	}
+	w.mu.Unlock()
+
+	for _, ino := range inos {
+		if err := w.ensureNodeStageRewritten(ino); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (w *WritebackFS) persistStageForInode(ino uint64, syncNow bool) error {
 	if w.stage == nil {
 		return nil
@@ -1879,45 +1977,64 @@ func (w *WritebackFS) persistStageForInode(ino uint64, syncNow bool) error {
 		return nil
 	}
 
-	w.mu.Lock()
-	resolved := w.resolveInoLocked(ino)
-	_, isTemp := w.tempNodes[resolved]
-	buf := w.inodes[resolved]
-	if !isTemp && (buf == nil || !buf.hasPendingFlush()) {
+	for {
+		w.mu.Lock()
+		resolved := w.resolveInoLocked(ino)
+		_, isTemp := w.tempNodes[resolved]
+		buf := w.inodes[resolved]
+		if !isTemp && (buf == nil || !buf.hasPendingFlush()) {
+			w.mu.Unlock()
+			return nil
+		}
+		if buf == nil {
+			buf = w.getOrCreateBufLocked(resolved)
+		}
 		w.mu.Unlock()
-		return nil
-	}
-	if buf == nil {
-		buf = w.getOrCreateBufLocked(resolved)
-	}
-	w.mu.Unlock()
 
+		done, err := w.persistStageLockedBuf(resolver, ino, buf, syncNow)
+		if err != nil || done {
+			return err
+		}
+	}
+}
+
+func (w *WritebackFS) persistStageLockedBuf(
+	resolver inofs.NodeIDResolver,
+	ino uint64,
+	buf *inodeBuf,
+	syncNow bool,
+) (bool, error) {
 	buf.stageMu.Lock()
 	defer buf.stageMu.Unlock()
 
 	for {
 		w.mu.Lock()
-		resolved = w.resolveInoLocked(ino)
+		resolved := w.resolveInoLocked(ino)
 		tn, isTemp := w.tempNodes[resolved]
 		curBuf := w.inodes[resolved]
-		if curBuf != nil {
-			buf = curBuf
-		}
-		if !isTemp && (buf == nil || !buf.hasPendingFlush()) {
+		if curBuf != buf {
+			if !isTemp && (curBuf == nil || !curBuf.hasPendingFlush()) {
+				w.mu.Unlock()
+				return true, nil
+			}
 			w.mu.Unlock()
-			return nil
+			return false, nil
+		}
+		if !isTemp && !buf.hasPendingFlush() {
+			w.mu.Unlock()
+			return true, nil
 		}
 		if buf.stagedOnDisk && buf.stageFile != "" && buf.stagedDirtyGen == buf.dirtyGen && buf.stagedIsTemp == isTemp {
 			if !syncNow || buf.stagedSynced {
 				w.mu.Unlock()
-				return nil
+				return true, nil
 			}
 			existingFile := buf.stageFile
 			w.mu.Unlock()
 
 			existed, err := w.stage.SyncFile(existingFile)
 			if err != nil {
-				return err
+				return true, err
 			}
 			if existed {
 				w.mu.Lock()
@@ -1925,13 +2042,13 @@ func (w *WritebackFS) persistStageForInode(ino uint64, syncNow bool) error {
 					buf.stagedSynced = true
 				}
 				w.mu.Unlock()
-				return nil
+				return true, nil
 			}
 			// Staged file was removed before sync; re-check under w.mu and
 			// persist a fresh durable WAL if dirty data still remains.
 			w.mu.Lock()
 			if buf.stageFile == existingFile {
-				_ = buf.clearStageLocked()
+				_ = w.clearBufStageLocked(resolved, buf)
 			}
 			w.mu.Unlock()
 			continue
@@ -1940,7 +2057,7 @@ func (w *WritebackFS) persistStageForInode(ino uint64, syncNow bool) error {
 		meta, err := buildStageRecordMeta(resolver, resolved, tn, isTemp, buf)
 		if err != nil {
 			w.mu.Unlock()
-			return err
+			return true, err
 		}
 		refs := mergedSpanRefs(&buf.inFlight, &buf.intervals)
 		snapDirtyGen := buf.dirtyGen
@@ -1950,16 +2067,23 @@ func (w *WritebackFS) persistStageForInode(ino uint64, syncNow bool) error {
 		newFile, err := w.stage.persistStream(meta, refs, syncNow)
 		releaseSpanRefs(refs)
 		if err != nil {
-			return err
+			return true, err
 		}
 
 		var prevFile string
 		var discardNew bool
+		var retryAsNode bool
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
 		_, stillTemp := w.tempNodes[resolved]
-		if !stillTemp && buf.flushed && !buf.hasPendingFlush() {
+		if !stillTemp && (w.inodes[resolved] != buf || (buf.flushed && !buf.hasPendingFlush())) {
 			discardNew = true
+		} else if snapIsTemp && !stillTemp {
+			// The temp inode materialized while persistStream was writing a
+			// stageKindCreate WAL. Discard the stale create WAL and retry so we
+			// persist a stageKindNode WAL keyed by the real persistent NodeID.
+			discardNew = true
+			retryAsNode = true
 		} else {
 			prevFile = buf.stageFile
 			buf.stageFile = newFile
@@ -1967,17 +2091,23 @@ func (w *WritebackFS) persistStageForInode(ino uint64, syncNow bool) error {
 			buf.stagedSynced = syncNow
 			buf.stagedDirtyGen = snapDirtyGen
 			buf.stagedIsTemp = snapIsTemp
+			if !snapIsTemp {
+				delete(w.stagedTempRealInos, resolved)
+			}
 		}
 		w.mu.Unlock()
 
 		if discardNew {
 			w.stage.RemoveFile(newFile)
-			return nil
+			if retryAsNode {
+				continue
+			}
+			return true, nil
 		}
 		if prevFile != "" && prevFile != newFile {
 			w.stage.RemoveFile(prevFile)
 		}
-		return nil
+		return true, nil
 	}
 }
 
