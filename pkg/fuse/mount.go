@@ -125,6 +125,7 @@ type MountConfig struct {
 	MemoryBudget     int64
 	MemoryBudgetMode string
 
+	ReadAheadKB             *uint32
 	ReadConcurrency         int
 	ParallelReadConcurrency int
 	ParallelReadBlockSize   int64
@@ -403,6 +404,7 @@ type MountOptions struct {
 	// read cache and writeback staging share it).
 	ExtentCacheSize              int64
 	UploadConcurrency            int           // background upload workers (default 16)
+	ReadAheadKB                  *uint32       // Linux only: nil preserves kernel settings, zero disables read-ahead
 	ReadConcurrency              int           // concurrent backend reads (default 24)
 	ParallelReadConcurrency      int           // concurrent block reads per large FUSE read (default 4)
 	ParallelReadBlockSize        int64         // block size for parallel reads (default 1MiB)
@@ -526,6 +528,7 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		WriteCacheSizeMB:              opts.WriteCacheSizeMB,
 		MemoryBudget:                  opts.MemoryBudget,
 		MemoryBudgetMode:              opts.MemoryBudgetMode,
+		ReadAheadKB:                   opts.ReadAheadKB,
 		ReadConcurrency:               opts.ReadConcurrency,
 		ParallelReadConcurrency:       opts.ParallelReadConcurrency,
 		ParallelReadBlockSize:         opts.ParallelReadBlockSize,
@@ -1002,6 +1005,13 @@ func mountWithConfig(cfg MountConfig) error {
 			case <-time.After(10 * time.Second):
 			}
 			return ExitStartupTransientErr("fuse wait mount", err)
+		}
+	}
+	// FUSE_INIT can only lower the kernel's proposal. Tune this mount's
+	// backing device after negotiation, before announcing readiness.
+	if cfg.ReadAheadKB != nil {
+		if err := setReadAheadKB(cfg.MountPoint, *cfg.ReadAheadKB); err != nil {
+			fmt.Fprintf(os.Stderr, "drive9: warning: --read-ahead-kb=%d on %q: %v (continuing mount)\n", *cfg.ReadAheadKB, cfg.MountPoint, err)
 		}
 	}
 	cacheDesc, shadowDesc := "none", "none"

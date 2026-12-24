@@ -808,6 +808,7 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 				{Title: "FUSE read path", Flags: []visualHelpFlag{
 					{Name: "--lookup-retry-count N", Desc: "detached retries after transient Lookup/GetAttr stat failures; 0 disables"},
 					{Name: "--lookup-retry-timeout DURATION", Desc: "timeout per detached Lookup/GetAttr stat retry"},
+					{Name: "--read-ahead-kb N", Desc: "Linux FUSE kernel read-ahead in KiB (omit to inherit, 0 disables; best effort)"},
 					{Name: "--read-concurrency N", Desc: "maximum concurrent backend reads issued by FUSE"},
 					{Name: "--parallel-read-concurrency N", Desc: "maximum concurrent block reads for one large FUSE read"},
 					{Name: "--parallel-read-block-size-mb MB", Desc: "block size for parallel large-file reads"},

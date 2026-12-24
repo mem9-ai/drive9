@@ -3495,3 +3495,49 @@ func TestMountCmdRejectsPublishedToolsOnObjectMount(t *testing.T) {
 		}
 	}
 }
+
+func TestMountCmdReadAheadKB(t *testing.T) {
+	old := mountFuse
+	t.Cleanup(func() { mountFuse = old })
+	for _, value := range []string{"", "0", "16384"} {
+		t.Run("value="+value, func(t *testing.T) {
+			var got *mountFuseOptions
+			mountFuse = func(opts *mountFuseOptions) error {
+				got = opts
+				return nil
+			}
+			args := []string{"--foreground", "--mode=fuse", "--server", "https://drive9.example", "--api-key", "sk-test"}
+			if value != "" {
+				args = append(args, "--read-ahead-kb", value)
+			}
+			if err := MountCmd(append(args, t.TempDir())); err != nil {
+				t.Fatal(err)
+			}
+			if got == nil {
+				t.Fatal("mountFuse was not called")
+			}
+			if value == "" {
+				if got.ReadAheadKB != nil {
+					t.Fatal("omitted read-ahead must leave the kernel default alone")
+				}
+			} else if got.ReadAheadKB == nil || fmt.Sprint(*got.ReadAheadKB) != value {
+				t.Fatalf("expected explicit read-ahead %s KiB", value)
+			}
+		})
+	}
+}
+
+func TestMountCmdRejectsInvalidReadAheadKB(t *testing.T) {
+	for _, args := range [][]string{
+		{"--mode=fuse", "--read-ahead-kb="},
+		{"--mode=fuse", "--read-ahead-kb=-1"},
+		{"--mode=fuse", "--read-ahead-kb=4MiB"},
+		{"--mode=fuse", "--read-ahead-kb=4294967296"},
+		{"--mode=webdav", "--read-ahead-kb=0"},
+	} {
+		args = append(args, "--server", "https://drive9.example", "--api-key", "sk-test", t.TempDir())
+		if err := MountCmd(args); err == nil || !strings.Contains(err.Error(), "read-ahead-kb") {
+			t.Fatalf("MountCmd(%v) = %v, expected read-ahead validation error", args, err)
+		}
+	}
+}

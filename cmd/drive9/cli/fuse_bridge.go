@@ -80,6 +80,7 @@ type mountFuseOptions struct {
 	WriteCacheSizeMB             int64
 	MemoryBudget                 int64
 	MemoryBudgetMode             string
+	ReadAheadKB                  *uint32
 	ReadConcurrency              int
 	ParallelReadConcurrency      int
 	ParallelReadBlockSize        int64

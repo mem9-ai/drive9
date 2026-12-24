@@ -71,6 +71,27 @@ drive9 fs archive :/proj ./proj.tar.gz --profile coding-agent
 drive9 fs archive :/proj --stdout | tar -tzf -    # stream to stdout for piping
 ```
 
+### Linux FUSE read-ahead
+
+Omit `--read-ahead-kb` to keep the kernel setting without accessing sysfs.
+For large sequential reads, try a 16 MiB window on a test mount and measure
+throughput and memory pressure with your workload.
+
+```bash
+drive9 mount --mode=fuse --read-ahead-kb 16384 :/ ~/drive9
+```
+
+The value is in KiB and must be a multiple of the host page size. Explicit
+`0` disables kernel read-ahead for this mount. The window is per read stream
+and does not reserve that much memory for every small file. Large windows
+can waste I/O and page cache when many readers consume only part of a file.
+Directory prefetch and Drive9's own read cache have separate settings.
+
+After mounting, Drive9 writes and verifies the device's
+`/sys/class/bdi/<major>:<minor>/read_ahead_kb`. This requires a writable
+sysfs attribute (usually root). If tuning is unavailable, Drive9 warns and
+keeps the mount running. No privilege change is required for normal mounts.
+
 ### Two-Tier Workspace State
 
 Source files and work products are durable workspace state. `.git`, dependencies,
