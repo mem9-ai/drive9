@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,7 +25,8 @@ import (
 //
 // Strict lock order:
 //
-//	sb.commitMu -> w.uploadMu -> g.bufMu -> sb.mu -> w.mu -> g.pendingMu
+//	mutatingPaths (sorted keys) -> sb.commitMu (sorted by ino) ->
+//	w.uploadMu -> g.bufMu -> sb.mu -> w.mu -> g.pendingMu
 //	(g.nodeMu is also a leaf lock below g.bufMu / sb.mu)
 //
 // Never acquire g.bufMu while holding sb.mu, and never hold sb.mu across remote
@@ -173,18 +175,118 @@ func (g *FS) sharedBufsForWorkspace(wsID string) []*sharedGitBuf {
 	return out
 }
 
-// beginUnlinkOrReplacePath snapshots all live open buffers targeting (w.id, rel)
-// and installs a per-(wsID, rel) mutation gate under g.bufMu so no late Open or
-// Create can acquire a shared buffer while the remote whiteout or replacement
-// PUT is in flight. If snapshotting any live buffer fails (e.g. ENOMEM or a
-// backing read error), it returns that error before installing the gate or
-// issuing any remote mutation.
+// acquireMutationGates acquires per-(wsID, rel) mutation gates in sorted
+// lexicographic key order so concurrent Rename(a, b) + Rename(b, a) or
+// Rename + Unlink can never deadlock.
 //
-// Caller MUST hold w.uploadMu and MUST NOT hold g.bufMu or sb.mu.
-// The returned release closure MUST be called (before releasing w.uploadMu) to
-// remove and close the gate on both success and error paths.
-func (g *FS) beginUnlinkOrReplacePath(ctx context.Context, w *workspace, rel string) (func(), error) {
-	key := pendingKey(w.id, rel)
+// Caller MUST NOT hold sb.commitMu, w.uploadMu, g.bufMu, or sb.mu.
+// The returned release closure is idempotent and releases every acquired gate.
+func (g *FS) acquireMutationGates(ctx context.Context, keys ...string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(keys) == 0 {
+		return func() {}, nil
+	}
+	sorted := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if k != "" {
+			sorted = append(sorted, k)
+		}
+	}
+	if len(sorted) == 0 {
+		return func() {}, nil
+	}
+	sort.Strings(sorted)
+	unique := sorted[:0]
+	for _, k := range sorted {
+		if len(unique) == 0 || unique[len(unique)-1] != k {
+			unique = append(unique, k)
+		}
+	}
+
+	type heldGate struct {
+		key  string
+		gate chan struct{}
+	}
+	acquired := make([]heldGate, 0, len(unique))
+	releaseAll := func() {
+		g.bufMu.Lock()
+		for _, h := range acquired {
+			if g.mutatingPaths[h.key] == h.gate {
+				delete(g.mutatingPaths, h.key)
+			}
+		}
+		g.bufMu.Unlock()
+		for _, h := range acquired {
+			close(h.gate)
+		}
+	}
+
+	for _, key := range unique {
+		for {
+			g.bufMu.Lock()
+			if existing := g.mutatingPaths[key]; existing != nil {
+				g.bufMu.Unlock()
+				select {
+				case <-existing:
+					continue
+				case <-ctx.Done():
+					releaseAll()
+					return nil, ctx.Err()
+				}
+			}
+			if g.mutatingPaths == nil {
+				g.mutatingPaths = make(map[string]chan struct{})
+			}
+			gate := make(chan struct{})
+			g.mutatingPaths[key] = gate
+			acquired = append(acquired, heldGate{key: key, gate: gate})
+			g.bufMu.Unlock()
+			break
+		}
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(releaseAll)
+	}, nil
+}
+
+// waitMutationGate blocks until any in-flight mutation gate on (wsID, rel)
+// closes. It returns waited=true when it blocked so callers can re-read
+// nodeForIno in case the inode moved or was unlinked while gated.
+//
+// Caller MUST NOT hold sb.commitMu, w.uploadMu, g.bufMu, or sb.mu.
+func (g *FS) waitMutationGate(ctx context.Context, wsID, rel string) (bool, error) {
+	if rel == "" {
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key := pendingKey(wsID, rel)
+	g.bufMu.Lock()
+	gate := g.mutatingPaths[key]
+	g.bufMu.Unlock()
+	if gate == nil {
+		return false, nil
+	}
+	select {
+	case <-gate:
+		return true, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+// snapshotLiveBufsForPath snapshots all live open buffers targeting (w.id, rel)
+// so cold descriptors retain the original content and metadata before an Unlink
+// whiteout or Rename overwrite mutates remote or local overlay state.
+//
+// Caller MUST already hold the mutation gate for (w.id, rel) and w.uploadMu,
+// and MUST NOT hold g.bufMu or sb.mu.
+func (g *FS) snapshotLiveBufsForPath(ctx context.Context, w *workspace, rel string) error {
 	for {
 		g.bufMu.Lock()
 		var needSnapshot []*sharedGitBuf
@@ -197,36 +299,18 @@ func (g *FS) beginUnlinkOrReplacePath(ctx context.Context, w *workspace, rel str
 				needSnapshot = append(needSnapshot, sb)
 			}
 		}
-		if len(needSnapshot) > 0 {
-			g.bufMu.Unlock()
-			for _, sb := range needSnapshot {
-				if err := sb.snapshotForUnlink(ctx); err != nil {
-					return nil, err
-				}
-			}
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		if g.mutatingPaths == nil {
-			g.mutatingPaths = make(map[string]chan struct{})
-		}
-		gate := make(chan struct{})
-		g.mutatingPaths[key] = gate
 		g.bufMu.Unlock()
-
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				g.bufMu.Lock()
-				if g.mutatingPaths[key] == gate {
-					delete(g.mutatingPaths, key)
-				}
-				g.bufMu.Unlock()
-				close(gate)
-			})
-		}, nil
+		if len(needSnapshot) == 0 {
+			return nil
+		}
+		for _, sb := range needSnapshot {
+			if err := sb.snapshotForUnlink(ctx); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 }
 
@@ -386,8 +470,8 @@ func (g *FS) commitRenameFinishLocalState(
 		}
 		sb.mu.Unlock()
 	}
-	g.setOverlayAndBumpPendingGen(w, relOld, whiteoutOld)
 	movedIno, replacedIno = g.renamePathMapping(oldPath, newPath, w.id, relNew, isDir)
+	g.setOverlayAndBumpPendingGen(w, relOld, whiteoutOld)
 	g.bufMu.Unlock()
 	return movedIno, replacedIno
 }
@@ -467,7 +551,7 @@ func (g *FS) acquireSharedBuf(
 	ino, innerIno uint64,
 	viewPath, rel string,
 	flags, mode uint32,
-	newlyCreated bool,
+	newlyCreated, pinPath bool,
 ) (sb *sharedGitBuf, createdNew bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -475,6 +559,7 @@ func (g *FS) acquireSharedBuf(
 	writable := inofs.IsWriteFlags(flags)
 	isCreate := flags&uint32(os.O_CREATE) != 0
 	wantTrunc := writable && flags&uint32(os.O_TRUNC) != 0
+	origRel := rel
 
 	for {
 		g.bufMu.Lock()
@@ -484,6 +569,10 @@ func (g *FS) acquireSharedBuf(
 				return nil, false, inofs.ErrNotFound
 			}
 			if node.rel != "" {
+				if pinPath && node.rel != origRel {
+					g.bufMu.Unlock()
+					return nil, false, inofs.ErrNotFound
+				}
 				rel = node.rel
 				viewPath = node.viewPath
 			}
@@ -584,12 +673,12 @@ func (g *FS) openWorkspaceHandle(
 	ino, innerIno uint64,
 	viewPath, rel string,
 	flags, mode uint32,
-	newlyCreated bool,
+	newlyCreated, pinPath bool,
 ) (*gitFile, error) {
 	writable := inofs.IsWriteFlags(flags)
 	wantTrunc := writable && flags&uint32(os.O_TRUNC) != 0
 
-	sb, createdNew, err := g.acquireSharedBuf(ctx, w, ino, innerIno, viewPath, rel, flags, mode, newlyCreated)
+	sb, createdNew, err := g.acquireSharedBuf(ctx, w, ino, innerIno, viewPath, rel, flags, mode, newlyCreated, pinPath)
 	if err != nil {
 		return nil, err
 	}
@@ -1145,8 +1234,7 @@ func (sb *sharedGitBuf) commitLocked(ctx context.Context, targetGen uint64) erro
 			ws.uploadMu.Unlock()
 			return nil
 		}
-		pendingGen := sb.g.bumpPendingGen(ws.id, rel)
-		putErr := sb.g.putOverlay(ctx, ws, rel, pendingGen, overlayEntry{
+		putErr := sb.g.putOverlay(ctx, ws, rel, overlayEntry{
 			Op:           "upsert",
 			Kind:         "file",
 			Content:      image,
@@ -1491,32 +1579,35 @@ func pendingKey(wsID, rel string) string {
 	return wsID + "\x00" + rel
 }
 
-func (g *FS) bumpPendingGen(wsID, rel string) uint64 {
+func (g *FS) currentPendingGen(wsID, rel string) uint64 {
 	key := pendingKey(wsID, rel)
 	g.pendingMu.Lock()
-	if g.latestPendingGen == nil {
-		g.latestPendingGen = make(map[string]uint64)
-	}
-	g.latestPendingGen[key]++
 	gen := g.latestPendingGen[key]
 	g.pendingMu.Unlock()
 	return gen
 }
 
-func (g *FS) setOverlayIfCurrent(w *workspace, rel string, gen uint64, entry overlayEntry) bool {
+func (g *FS) commitOverlayIfUnchanged(w *workspace, rel string, preGen uint64, entry overlayEntry) bool {
 	key := pendingKey(w.id, rel)
 	w.mu.Lock()
 	g.pendingMu.Lock()
-	current := g.latestPendingGen[key] == gen
-	if current {
+	unchanged := g.latestPendingGen[key] == preGen
+	if unchanged {
 		if w.overlay == nil {
 			w.overlay = make(map[string]overlayEntry)
 		}
 		w.overlay[rel] = entry
+		if g.latestPendingGen == nil {
+			g.latestPendingGen = make(map[string]uint64)
+		}
+		g.latestPendingGen[key]++
+		if cur, ok := g.pendingCommits[key]; ok && cur.gen <= preGen {
+			delete(g.pendingCommits, key)
+		}
 	}
 	g.pendingMu.Unlock()
 	w.mu.Unlock()
-	return current
+	return unchanged
 }
 
 func (g *FS) setOverlayAndBumpPendingGen(w *workspace, rel string, entry overlayEntry) {
@@ -1531,15 +1622,21 @@ func (g *FS) setOverlayAndBumpPendingGen(w *workspace, rel string, entry overlay
 		g.latestPendingGen = make(map[string]uint64)
 	}
 	g.latestPendingGen[key]++
+	newGen := g.latestPendingGen[key]
+	if cur, ok := g.pendingCommits[key]; ok && cur.gen < newGen {
+		delete(g.pendingCommits, key)
+	}
 	g.pendingMu.Unlock()
 	w.mu.Unlock()
 }
 
 func (g *FS) hasPendingCommit(wsID, rel string) bool {
+	key := pendingKey(wsID, rel)
 	g.pendingMu.Lock()
-	_, ok := g.pendingCommits[pendingKey(wsID, rel)]
+	pc, ok := g.pendingCommits[key]
+	active := ok && pc != nil && g.latestPendingGen[key] == pc.gen
 	g.pendingMu.Unlock()
-	return ok
+	return active
 }
 
 func (g *FS) enqueueWritebackCommit(w *workspace, rel, viewPath string, ino uint64, entry overlayEntry) {
@@ -1627,7 +1724,9 @@ func (g *FS) enqueueWritebackCommit(w *workspace, rel, viewPath string, ino uint
 				zap.Error(err))
 			return
 		}
-		g.emitEvent(inofs.CacheEvent{Kind: inofs.EventDataChanged, Ino: ino})
+		if ino != 0 {
+			g.emitEvent(inofs.CacheEvent{Kind: inofs.EventDataChanged, Ino: ino})
+		}
 		g.scheduleGitStateCheckpoint(viewPath)
 	}()
 }

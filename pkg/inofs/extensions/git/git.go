@@ -357,7 +357,8 @@ type FS struct {
 	// gates held across remote Unlink/Rename-overwrite PUTs so late opens
 	// cannot slip in without a verified snapshot).
 	// Strict lock hierarchy across git:
-	//   sb.commitMu -> w.uploadMu -> g.bufMu -> sb.mu -> w.mu -> g.pendingMu
+	//   mutatingPaths (sorted keys) -> sb.commitMu (sorted by ino) ->
+	//   w.uploadMu -> g.bufMu -> sb.mu -> w.mu -> g.pendingMu
 	//   (g.nodeMu is also a leaf lock below g.bufMu / sb.mu)
 	bufMu         sync.Mutex
 	inodeBufs     map[uint64]*sharedGitBuf

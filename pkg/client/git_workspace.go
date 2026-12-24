@@ -457,24 +457,67 @@ func (c *Client) GetGitOverlayEntry(ctx context.Context, workspaceID, relPath st
 }
 
 func (c *Client) ListGitOverlayEntries(ctx context.Context, workspaceID string) ([]GitOverlayEntry, error) {
+	var (
+		all   []GitOverlayEntry
+		after string
+		seen  map[string]struct{}
+	)
+	for {
+		entries, nextAfter, err := c.listGitOverlayEntriesPage(ctx, workspaceID, after)
+		if err != nil {
+			return nil, err
+		}
+		if len(all) == 0 {
+			all = entries
+		} else {
+			all = append(all, entries...)
+		}
+		if nextAfter == "" {
+			break
+		}
+		if nextAfter == after {
+			return nil, fmt.Errorf("list git overlay entries %s: non-advancing cursor %q", workspaceID, nextAfter)
+		}
+		if len(entries) == 0 {
+			return nil, fmt.Errorf("list git overlay entries %s: empty page with next_after %q", workspaceID, nextAfter)
+		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		if _, repeated := seen[nextAfter]; repeated {
+			return nil, fmt.Errorf("list git overlay entries %s: repeated cursor %q", workspaceID, nextAfter)
+		}
+		seen[nextAfter] = struct{}{}
+		after = nextAfter
+	}
+	return all, nil
+}
+
+func (c *Client) listGitOverlayEntriesPage(ctx context.Context, workspaceID, after string) ([]GitOverlayEntry, string, error) {
 	u := c.baseURL + "/v1/git-workspaces/" + url.PathEscape(workspaceID) + "/overlay"
+	if after != "" {
+		values := url.Values{}
+		values.Set("after", after)
+		u += "?" + values.Encode()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	resp, err := c.do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
-		return nil, readError(resp)
+		return nil, "", readError(resp)
 	}
 	var out struct {
-		Entries []GitOverlayEntry `json:"entries"`
+		Entries   []GitOverlayEntry `json:"entries"`
+		NextAfter string            `json:"next_after"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode git overlay entries: %w", err)
+		return nil, "", fmt.Errorf("decode git overlay entries: %w", err)
 	}
-	return out.Entries, nil
+	return out.Entries, out.NextAfter, nil
 }

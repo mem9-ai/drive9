@@ -12,7 +12,25 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::store::{canonicalize, now_secs, StoreError, TenantDb};
-use super::{auth, body_json, err_resp, json_resp, parse_query, random_hex, AppState};
+use super::{auth, body_json, err_resp, json_resp, parse_query, percent_decode, random_hex, AppState};
+
+const GIT_OVERLAY_PAGE_SIZE: usize = 200;
+const GIT_OVERLAY_MAX_PAGE_SIZE: usize = 1000;
+
+fn query_param(raw: Option<&str>, key: &str) -> Option<String> {
+    raw?.split('&').filter(|s| !s.is_empty()).find_map(|kv| {
+        let (k, v) = match kv.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (kv, ""),
+        };
+        let dec = |s: &str| percent_decode(&s.replace('+', " "));
+        if dec(k) == key {
+            Some(dec(v))
+        } else {
+            None
+        }
+    })
+}
 
 fn rfc3339_secs(secs: i64) -> String {
     chrono::DateTime::from_timestamp(secs, 0)
@@ -553,12 +571,9 @@ pub async fn object(
             if get_ws_by_id(&t, id).is_none() {
                 return err_resp(404, "workspace not found");
             }
-            let path_q = query
-                .iter()
-                .find(|(k, _)| k == "path")
-                .and_then(|(_, v)| v.clone());
-            let conn = t.db.lock().unwrap();
+            let path_q = query_param(raw_query.0.as_deref(), "path").filter(|s| !s.is_empty());
             if let Some(p) = path_q {
+                let conn = t.db.lock().unwrap();
                 return match conn.query_row(
                     "SELECT payload_json FROM git_ws_overlays WHERE workspace_id = ?1 AND path = ?2",
                     rusqlite::params![id, p],
@@ -568,20 +583,52 @@ pub async fn object(
                     Err(_) => err_resp(404, "overlay entry not found"),
                 };
             }
-            let entries: Vec<Value> = conn
-                .prepare("SELECT payload_json FROM git_ws_overlays WHERE workspace_id = ?1 ORDER BY path")
+            let limit = match query_param(raw_query.0.as_deref(), "limit")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => match raw.parse::<i64>() {
+                    Ok(parsed) if parsed > 0 => (parsed as usize).min(GIT_OVERLAY_MAX_PAGE_SIZE),
+                    _ => return err_resp(400, "limit must be a positive integer"),
+                },
+                None => GIT_OVERLAY_PAGE_SIZE,
+            };
+            let after = query_param(raw_query.0.as_deref(), "after").unwrap_or_default();
+            let conn = t.db.lock().unwrap();
+            let mut rows: Vec<(String, Value)> = conn
+                .prepare(
+                    "SELECT path, payload_json FROM git_ws_overlays
+                     WHERE workspace_id = ?1 AND path > ?2
+                     ORDER BY path
+                     LIMIT ?3",
+                )
                 .ok()
                 .and_then(|mut s| {
-                    s.query_map([id], |r| r.get::<_, String>(0))
-                        .ok()
-                        .map(|rs| {
-                            rs.flatten()
-                                .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
-                                .collect()
-                        })
+                    s.query_map(rusqlite::params![id, after, (limit + 1) as i64], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .ok()
+                    .map(|rs| {
+                        rs.flatten()
+                            .filter_map(|(p, raw)| {
+                                serde_json::from_str::<Value>(&raw).ok().map(|v| (p, v))
+                            })
+                            .collect()
+                    })
                 })
                 .unwrap_or_default();
-            json_resp(200, json!({ "entries": entries }))
+            let next_after = if rows.len() > limit {
+                rows.truncate(limit);
+                rows.last().map(|(p, _)| p.clone())
+            } else {
+                None
+            };
+            let entries: Vec<Value> = rows.into_iter().map(|(_, v)| v).collect();
+            let mut resp = json!({ "entries": entries });
+            if let Some(next) = next_after {
+                resp["next_after"] = json!(next);
+            }
+            json_resp(200, resp)
         }
         ([_], _) => err_resp(405, "method not allowed"),
         _ => err_resp(404, "not found"),

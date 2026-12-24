@@ -2425,3 +2425,204 @@ fn git_workspace_overlay_populates_size_bytes_from_content() {
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn git_workspace_overlay_pagination() {
+    let dir = tmpdir("git-ws-overlay-pages");
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let create_body = serde_json::to_vec(&json!({
+        "root_path": "/repos/overlay-pages",
+        "repo_url": "file:///tmp/fixture.git",
+        "branch_name": "main",
+        "base_commit": "2222222222222222222222222222222222222222",
+        "head_commit": "2222222222222222222222222222222222222222",
+        "mode": "fast"
+    }))
+    .unwrap();
+    let (st, _, wb) = http(
+        &addr,
+        req("POST", "/v1/git-workspaces", Some(&auth), &[], &create_body),
+        &create_body,
+    );
+    assert_eq!(st, 200);
+    let wid = serde_json::from_slice::<Value>(&wb).unwrap()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Seed 201 overlay entries in reverse order so ORDER BY path is exercised too.
+    let b64 = base64::engine::general_purpose::STANDARD.encode(b"x");
+    for i in (0..201).rev() {
+        let post_body = serde_json::to_vec(&json!({
+            "path": format!("entry-{i:03}.txt"),
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": b64,
+        }))
+        .unwrap();
+        let (st, _, _) = http(
+            &addr,
+            req(
+                "POST",
+                &format!("/v1/git-workspaces/{wid}/overlay"),
+                Some(&auth),
+                &[],
+                &post_body,
+            ),
+            &post_body,
+        );
+        assert_eq!(st, 200);
+    }
+
+    // Default page size (200): page 1 has 200 entries + next_after, page 2 has 1 entry + no next_after.
+    let (st, _, p1b) = http(
+        &addr,
+        req("GET", &format!("/v1/git-workspaces/{wid}/overlay"), Some(&auth), &[], &[]),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let p1: Value = serde_json::from_slice(&p1b).unwrap();
+    let p1_entries = p1["entries"].as_array().unwrap();
+    assert_eq!(p1_entries.len(), 200);
+    assert_eq!(p1_entries[0]["path"].as_str(), Some("entry-000.txt"));
+    assert_eq!(p1_entries[199]["path"].as_str(), Some("entry-199.txt"));
+    assert_eq!(p1["next_after"].as_str(), Some("entry-199.txt"));
+
+    let (st, _, p2b) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay?after=entry-199.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let p2: Value = serde_json::from_slice(&p2b).unwrap();
+    let p2_entries = p2["entries"].as_array().unwrap();
+    assert_eq!(p2_entries.len(), 1);
+    assert_eq!(p2_entries[0]["path"].as_str(), Some("entry-200.txt"));
+    assert!(p2.get("next_after").is_none(), "final page must omit next_after: {p2}");
+
+    // Custom limit=50 walks all 201 entries in 5 pages.
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        pages += 1;
+        let path = match &cursor {
+            Some(c) => format!("/v1/git-workspaces/{wid}/overlay?limit=50&after={c}"),
+            None => format!("/v1/git-workspaces/{wid}/overlay?limit=50"),
+        };
+        let (st, _, pb) = http(&addr, req("GET", &path, Some(&auth), &[], &[]), &[]);
+        assert_eq!(st, 200);
+        let pv: Value = serde_json::from_slice(&pb).unwrap();
+        for e in pv["entries"].as_array().unwrap() {
+            collected.push(e["path"].as_str().unwrap().to_string());
+        }
+        match pv.get("next_after").and_then(Value::as_str) {
+            Some(next) => cursor = Some(next.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 5);
+    assert_eq!(collected.len(), 201);
+    for (i, got) in collected.iter().enumerate() {
+        assert_eq!(got, &format!("entry-{i:03}.txt"));
+    }
+
+    // Over-max limit clamps to 1000 (returns all 201 entries in one page); invalid limits return 400.
+    let (st, _, allb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay?limit=2000"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let allv: Value = serde_json::from_slice(&allb).unwrap();
+    assert_eq!(allv["entries"].as_array().unwrap().len(), 201);
+    assert!(allv.get("next_after").is_none());
+
+    for bad in ["0", "-5", "abc"] {
+        let (st, _, _) = http(
+            &addr,
+            req(
+                "GET",
+                &format!("/v1/git-workspaces/{wid}/overlay?limit={bad}"),
+                Some(&auth),
+                &[],
+                &[],
+            ),
+            &[],
+        );
+        assert_eq!(st, 400, "limit={bad} must return 400");
+    }
+
+    // Form-encoded space in after cursor (+ and %20) works seamlessly with Go url.Values.Encode().
+    for name in [" a.txt", "a.txt"] {
+        let post_body = serde_json::to_vec(&json!({
+            "path": name,
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": b64,
+        }))
+        .unwrap();
+        let (st, _, _) = http(
+            &addr,
+            req(
+                "POST",
+                &format!("/v1/git-workspaces/{wid}/overlay"),
+                Some(&auth),
+                &[],
+                &post_body,
+            ),
+            &post_body,
+        );
+        assert_eq!(st, 200);
+    }
+    let (st, _, sb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay?limit=1"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let sv: Value = serde_json::from_slice(&sb).unwrap();
+    assert_eq!(sv["entries"][0]["path"].as_str(), Some(" a.txt"));
+    assert_eq!(sv["next_after"].as_str(), Some(" a.txt"));
+
+    let (st, _, sb2) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay?limit=1&after=+a.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let sv2: Value = serde_json::from_slice(&sb2).unwrap();
+    assert_eq!(sv2["entries"][0]["path"].as_str(), Some("a.txt"));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
