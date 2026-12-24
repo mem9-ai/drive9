@@ -24,6 +24,7 @@ var ErrAdminBackupResponse = errors.New("admin backup: undecodable response")
 // the finer step the worker is in, which the server reports separately.
 type AdminBackup struct {
 	BackupID       string     `json:"backup_id"`
+	BackupName     string     `json:"backup_name,omitempty"`
 	TenantID       string     `json:"tenant_id"`
 	Status         string     `json:"status"`
 	Phase          string     `json:"phase,omitempty"`
@@ -72,10 +73,18 @@ type AdminRestore struct {
 	LastError   string                 `json:"last_error,omitempty"`
 }
 
+// AdminBackupCreateRequest overrides the generated name and retention for one backup.
+type AdminBackupCreateRequest struct {
+	BackupName string                `json:"backup_name,omitempty"`
+	Retention  *AdminBackupRetention `json:"retention,omitempty"`
+}
+
 // AdminRestoreCreateRequest names the file system a restore creates. A restore
 // never merges an archive into live metadata, so there is no target tenant to
 // pass: the server provisions the new file system from these fields.
 type AdminRestoreCreateRequest struct {
+	// ProjectID selects the target project. Nil inherits the caller's scope.
+	ProjectID   *uint64           `json:"project_id,omitempty"`
 	DisplayName string            `json:"display_name,omitempty"`
 	Label       map[string]string `json:"label,omitempty"`
 }
@@ -85,8 +94,7 @@ type AdminRestoreList struct {
 	Items []AdminRestore `json:"items"`
 }
 
-// AdminBackupRetention is the retention group of a tenant's backup setting: the
-// window a backup created now gets.
+// AdminBackupRetention is the retention window for one backup or the tenant default.
 type AdminBackupRetention struct {
 	Days int `json:"days"`
 }
@@ -240,14 +248,19 @@ func (c *Client) doAdminBackupRequest(ctx context.Context, method, target, publi
 	return nil
 }
 
-// AdminCreateBackup queues a logical backup of one tenant.
+// AdminCreateBackup queues a backup with the server defaults.
 func (c *Client) AdminCreateBackup(ctx context.Context, tenantID, publicKey, privateKey string) (*AdminBackup, error) {
+	return c.AdminCreateBackupWithOptions(ctx, tenantID, AdminBackupCreateRequest{}, publicKey, privateKey)
+}
+
+// AdminCreateBackupWithOptions queues a backup without changing the tenant setting.
+func (c *Client) AdminCreateBackupWithOptions(ctx context.Context, tenantID string, request AdminBackupCreateRequest, publicKey, privateKey string) (*AdminBackup, error) {
 	target, err := c.adminBackupCollectionURL(tenantID)
 	if err != nil {
 		return nil, err
 	}
 	var out AdminBackup
-	if err := c.doAdminBackupRequest(ctx, http.MethodPost, target, publicKey, privateKey, struct{}{}, &out); err != nil {
+	if err := c.doAdminBackupRequest(ctx, http.MethodPost, target, publicKey, privateKey, request, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

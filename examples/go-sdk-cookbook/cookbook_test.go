@@ -659,6 +659,19 @@ func ExampleClient_quota() {
 	_, _ = fsClient.MintObjectCredentials(ctx, "s3://example/customer-prefix/a.txt", false)
 }
 
+func ExampleClient_AdminCreateBackupWithOptions() {
+	c := drive9.New("https://drive9.example.com", "")
+	// Override retention for this snapshot only, leaving the tenant setting intact.
+	backup, err := c.AdminCreateBackupWithOptions(context.Background(), "tnt_abc123", drive9.AdminBackupCreateRequest{
+		BackupName: "before-upgrade",
+		Retention:  &drive9.AdminBackupRetention{Days: 14},
+	}, "tidbcloud-public-key", "tidbcloud-private-key")
+	if err != nil {
+		return
+	}
+	fmt.Println(backup.BackupID, backup.BackupName)
+}
+
 func ExampleClient_eventsLayersGitAndJournal() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1004,6 +1017,7 @@ func ExampleClient_adminMigration() {
 
 var coveredClientMethods = map[string]bool{
 	"AdminCreateBackup":                      true,
+	"AdminCreateBackupWithOptions":           true,
 	"AdminListBackups":                       true,
 	"AdminGetBackup":                         true,
 	"AdminDeleteBackup":                      true,

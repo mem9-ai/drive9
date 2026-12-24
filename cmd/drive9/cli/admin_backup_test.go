@@ -45,6 +45,15 @@ func TestAdminBackupCommandValidation(t *testing.T) {
 		{name: "before only for list", command: "create", args: with("--before", "2026-01-02T03:04:05Z"), want: "--before is only valid"},
 		{name: "timeout needs wait", command: "create", args: with("--timeout", "1s"), want: "--timeout is only meaningful with --wait"},
 		{name: "yes only for delete", command: "get", args: with("--backup-id", "bk_1", "-y"), want: "--yes is only valid for backup delete"},
+		{name: "name on list", command: "list", args: with("--backup-name", "x"), want: "--backup-name"},
+		{name: "long name", command: "create", args: with("--backup-name", strings.Repeat("备", 129)), want: "--backup-name"},
+		{name: "control in name", command: "create", args: with("--backup-name", "a\nb"), want: "--backup-name"},
+		{name: "zero retention", command: "create", args: with("--retention-days", "0"), want: "--retention-days"},
+		{name: "long retention", command: "create", args: with("--retention-days", "31"), want: "--retention-days"},
+		{name: "retention on setting", command: "setting", args: with("set", "--retention-days", "7"), want: "--retention-days"},
+		{name: "project on create", command: "create", args: with("--project-id", "1"), want: "--project-id"},
+		{name: "negative project", command: "restore", args: with("--backup-id", "bk_1", "--project-id", "-1"), want: "--project-id"},
+		{name: "project overflow", command: "restore", args: with("--backup-id", "bk_1", "--project-id", "18446744073709551616"), want: "--project-id"},
 		{name: "days on create", command: "create", args: with("--days", "30"), want: "only valid with setting set"},
 		{name: "limit cap", command: "list", args: with("--limit", "101"), want: "--limit must be"},
 		{name: "before format", command: "list", args: with("--before", "yesterday"), want: "--before must be an RFC3339"},
@@ -106,6 +115,13 @@ func TestAdminBackupCommandParsesValidCall(t *testing.T) {
 		"--backup-id", "bk_1", "--wait"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if defaultRestore.ProjectID != nil {
+		t.Fatal("restore unexpectedly overrides the project")
+	}
+	zero, err := parseAdminBackupCommand("restore", append(append([]string{}, common...), "--backup-id", "bk_1", "--project-id", "0"))
+	if err != nil || zero.ProjectID == nil || *zero.ProjectID != 0 {
+		t.Fatalf("explicit zero project = %v, err = %v", zero.ProjectID, err)
 	}
 	if defaultRestore.Timeout != adminRestoreWaitDefault {
 		t.Fatalf("restore default timeout = %s, want %s", defaultRestore.Timeout, adminRestoreWaitDefault)
