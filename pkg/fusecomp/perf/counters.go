@@ -447,6 +447,46 @@ func (p *Counters) CommitLine() string {
 		p.commitSuccess.load(), p.commitFailure.load())
 }
 
+// RecordCommitEnqueue counts one writeback commit enqueued or dispatched. Nil-safe.
+func (p *Counters) RecordCommitEnqueue() {
+	if p == nil || !p.isEnabled() {
+		return
+	}
+	p.commitEnqueue.add(1)
+}
+
+// RecordCommitEnqueueError counts one rejected writeback commit enqueue. Nil-safe.
+func (p *Counters) RecordCommitEnqueueError() {
+	if p == nil || !p.isEnabled() {
+		return
+	}
+	p.commitEnqueueError.add(1)
+}
+
+// RecordCommitRetry counts one transient writeback commit retry. Nil-safe.
+func (p *Counters) RecordCommitRetry() {
+	if p == nil || !p.isEnabled() {
+		return
+	}
+	p.commitRetry.add(1)
+}
+
+// RecordCommitSuccess counts one writeback commit that succeeded remotely. Nil-safe.
+func (p *Counters) RecordCommitSuccess() {
+	if p == nil || !p.isEnabled() {
+		return
+	}
+	p.commitSuccess.add(1)
+}
+
+// RecordCommitFailure counts one non-retryable or terminal writeback commit failure. Nil-safe.
+func (p *Counters) RecordCommitFailure() {
+	if p == nil || !p.isEnabled() {
+		return
+	}
+	p.commitFailure.add(1)
+}
+
 // SummaryString renders the unmount summary (v1 printSummary): one line
 // per op with observations — totals, errors, and p95/p99 latencies. Empty
 // when disabled.

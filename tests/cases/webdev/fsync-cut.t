@@ -28,7 +28,7 @@ while [ "$i" -lt 10 ]; do
 done
 sample settled
 
-fault cut blackhole --pattern 'PUT' --count 40 \
+fault cut blackhole --pattern 'PUT,POST /v2/meta/commit-write,POST /v2/meta/alloc-write,POST /v2/meta/batch-create' --count 40 \
     --hold 8s --expect may-fail-inflight
 arm cut
 

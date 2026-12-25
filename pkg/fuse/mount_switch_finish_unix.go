@@ -62,8 +62,8 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 		}
 		s.pendingPause = pause
 	}
-	if len(s.pendingPlan.inodes) == 0 && s.current != nil && s.current.fs != nil {
-		if plan, perr := prepareViewCacheInvalidation(s.current.fs.inodes.Snapshot()); perr == nil {
+	if len(s.pendingPlan.inodes) == 0 && s.current.runtimeFS() != nil {
+		if plan, perr := s.current.runtimeFS().ViewCachePlan(); perr == nil {
 			s.pendingPlan = plan
 		}
 	}
@@ -85,9 +85,9 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 			return s.recoveringResp(dec, berr)
 		}
 		startCtx, startCancel := context.WithTimeout(ctx, 20*time.Second)
-		rt.fs.Init2(startCtx)
+		rt.runtimeFS().Init2(startCtx)
 		startCancel()
-		if serr := rt.fs.StartErr(); serr != nil {
+		if serr := rt.runtimeFS().StartErr(); serr != nil {
 			_ = rt.stop(context.Background())
 			return s.recoveringResp(dec, serr)
 		}
@@ -100,11 +100,11 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 	if !s.pendingInstalled {
 		curGen := s.adapter.currentTarget().generation
 		if curGen == dec.Generation {
-			if err := s.adapter.replaceTargetAtGeneration(ctx, pause, dec.Generation, s.pendingTarget.fs); err != nil {
+			if err := s.adapter.replaceTargetAtGeneration(ctx, pause, dec.Generation, s.pendingTarget.runtimeFS()); err != nil {
 				return s.recoveringResp(dec, err)
 			}
 		} else {
-			if err := s.adapter.installTargetAtGeneration(ctx, pause, curGen, dec.Generation, s.pendingTarget.fs); err != nil {
+			if err := s.adapter.installTargetAtGeneration(ctx, pause, curGen, dec.Generation, s.pendingTarget.runtimeFS()); err != nil {
 				return s.recoveringResp(dec, err)
 			}
 		}

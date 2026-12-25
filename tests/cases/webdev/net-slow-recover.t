@@ -5,9 +5,9 @@ set -eu
 FILES=${FILES:-80}
 export FILES
 
-fault slow-link delay --pattern 'PUT' --count 20 \
+fault slow-link delay --pattern 'PUT,POST /v2/meta/commit-write,POST /v2/meta/alloc-write,POST /v2/meta/batch-create' --count 20 \
     --hold 20s --expect slower-not-broken --delay 2s
-fault cut-variant blackhole --pattern 'PUT' --count 20 \
+fault cut-variant blackhole --pattern 'PUT,POST /v2/meta/commit-write,POST /v2/meta/alloc-write,POST /v2/meta/batch-create' --count 20 \
     --hold 8s --expect may-fail-inflight
 
 arm slow-link

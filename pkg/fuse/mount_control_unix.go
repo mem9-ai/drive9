@@ -29,7 +29,7 @@ type mountControlServer struct {
 	connMu     sync.Mutex
 	conns      map[net.Conn]context.CancelFunc
 	handlers   sync.WaitGroup
-	fs         *FS
+	fs         runtimeFS
 	listener   net.Listener
 	socketPath string
 	mountPt    string
@@ -39,26 +39,26 @@ type mountControlServer struct {
 	drainMu    sync.Mutex
 }
 
-func startMountControlServer(mountPoint, layer string, fs *FS) (*mountControlServer, error) {
+func startMountControlServer(mountPoint, layer string, fs runtimeFS) (*mountControlServer, error) {
 	return startMountControlServerWithView(mountPoint, layer, fs, nil)
 }
 
 func startMountViewControlServer(mountPoint string, view *mountViewSwitch) (*mountControlServer, error) {
-	if view == nil || view.journal == nil || view.adapter == nil || view.current == nil || view.current.fs == nil {
+	if view == nil || view.journal == nil || view.adapter == nil || view.current.runtimeFS() == nil {
 		return nil, errors.New("incomplete mount view control")
 	}
-	return startMountControlServerWithView(mountPoint, view.current.binding.LayerID, view.current.fs, view)
+	return startMountControlServerWithView(mountPoint, view.current.binding.LayerID, view.current.runtimeFS(), view)
 }
 
-func startMountControlServerWithView(mountPoint, layer string, fs *FS, view *mountViewSwitch) (*mountControlServer, error) {
+func startMountControlServerWithView(mountPoint, layer string, fs runtimeFS, view *mountViewSwitch) (*mountControlServer, error) {
 	socketPath := mountstate.ControlSocketPath(mountPoint)
 	ln, lock, err := listenMountControl(socketPath)
 	if err != nil {
 		return nil, err
 	}
 	mp := mountPoint
-	if mp == "" && fs != nil {
-		mp = fs.mountPoint()
+	if mp == "" && !isNilRuntimeFS(fs) {
+		mp = fs.MountPoint()
 	}
 	if abs, err := filepath.Abs(mp); err == nil && mp != "" {
 		mp = abs
@@ -246,8 +246,8 @@ func (s *mountControlServer) status(op string) mountcontrol.StatusResponse {
 		Layer:      &layer,
 	}
 	if s.view == nil {
-		if s.fs != nil {
-			resp.RemoteRoot = s.fs.rootTag
+		if !isNilRuntimeFS(s.fs) {
+			resp.RemoteRoot = s.fs.RemoteRootTag()
 		}
 		return resp
 	}
@@ -277,8 +277,8 @@ func (s *mountControlServer) mountPoint() string {
 	if s.mountPt != "" {
 		return s.mountPt
 	}
-	if s.fs != nil {
-		return s.fs.mountPoint()
+	if !isNilRuntimeFS(s.fs) {
+		return s.fs.MountPoint()
 	}
 	return ""
 }

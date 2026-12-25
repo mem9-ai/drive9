@@ -771,6 +771,29 @@ func ExampleClient_eventsLayersGitAndJournal() {
 		})
 		_, _ = c.GetGitOverlayEntry(ctx, ws.WorkspaceID, "README.md")
 		_, _ = c.ListGitOverlayEntries(ctx, ws.WorkspaceID)
+		_, _ = c.RenameGitOverlayEntry(ctx, ws.WorkspaceID, drive9.GitOverlayRenameRequest{
+			OpID:    "rn-cookbook-1",
+			SrcPath: "README.md",
+			DstPath: "README-renamed.md",
+			DstEntry: drive9.GitOverlayEntryRequest{
+				Path:    "README-renamed.md",
+				Op:      "upsert",
+				Kind:    "file",
+				Mode:    "100644",
+				Content: []byte("overlay"),
+			},
+		})
+		_, _ = c.GetGitOverlayRenameStatus(ctx, ws.WorkspaceID, "rn-cookbook-1", "README.md", "README-renamed.md")
+		_, _ = c.AbortGitOverlayRename(ctx, ws.WorkspaceID, drive9.GitOverlayRenameAbortRequest{
+			OpID:    "rn-cookbook-1",
+			SrcPath: "README.md",
+			DstPath: "README-renamed.md",
+			ExpectedSrc: &drive9.GitOverlayPrecondition{
+				Exists:    true,
+				Op:        "upsert",
+				UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			},
+		})
 		// Prefer index removal before workspace delete so FUSE does not arm on a
 		// stale existence signal. Examples intentionally ignore network errors.
 		if err := c.RemoveGitWorkspaceIndexEntry(ctx, ws.WorkspaceID); err == nil {
@@ -1015,7 +1038,20 @@ func ExampleClient_adminMigration() {
 	})
 }
 
+func ExampleClient_v2Meta() {
+	ctx := context.Background()
+	c := drive9.New("https://api.drive9.example.com", "d9_example_key")
+	view := drive9.V2MetaView{Kind: drive9.V2MetaViewMain}
+	_, _ = c.V2MetaCapabilities(ctx, view)
+	_, _ = c.V2MetaLookup(ctx, drive9.V2MetaLookupRequest{
+		View:     view,
+		ParentID: "root",
+		Name:     "hello.txt",
+	})
+}
+
 var coveredClientMethods = map[string]bool{
+	"AbortGitOverlayRename":                  true,
 	"AdminCreateBackup":                      true,
 	"AdminCreateBackupWithOptions":           true,
 	"AdminListBackups":                       true,
@@ -1101,6 +1137,7 @@ var coveredClientMethods = map[string]bool{
 	"GetExtentReadPlan":                      true,
 	"GetGitObjectPack":                       true,
 	"GetGitOverlayEntry":                     true,
+	"GetGitOverlayRenameStatus":              true,
 	"GetGitState":                            true,
 	"GetGitWorkspace":                        true,
 	"GetGitWorkspaceByRoot":                  true,
@@ -1159,6 +1196,7 @@ var coveredClientMethods = map[string]bool{
 	"RemoveGitWorkspaceIndexEntry":           true,
 	"Rename":                                 true,
 	"RenameCtx":                              true,
+	"RenameGitOverlayEntry":                  true,
 	"ResolveReadTarget":                      true,
 	"ResumeUpload":                           true,
 	"ResumeUploadWithSummary":                true,
@@ -1253,6 +1291,32 @@ var coveredClientMethods = map[string]bool{
 	"PublishLayer":           true,
 
 	"ReadPublishedSmallBatch": true,
+
+	// V2 inode-based metadata and data plane client contract.
+	"V2MetaAllocWrite":         true,
+	"V2MetaAllocWriteRefresh":  true,
+	"V2MetaAppend":             true,
+	"V2MetaBatchCreate":        true,
+	"V2MetaBatchRead":          true,
+	"V2MetaCapabilities":       true,
+	"V2MetaCommitWrite":        true,
+	"V2MetaCopyRange":          true,
+	"V2MetaCreate":             true,
+	"V2MetaFetchPresignedRange": true,
+	"V2MetaGetAttr":            true,
+	"V2MetaLink":               true,
+	"V2MetaLookup":             true,
+	"V2MetaMkdir":              true,
+	"V2MetaPutPresignedBlock":  true,
+	"V2MetaReadDir":            true,
+	"V2MetaReadLink":           true,
+	"V2MetaReadPlan":           true,
+	"V2MetaRenameDir":          true,
+	"V2MetaRenameFile":         true,
+	"V2MetaRmdir":              true,
+	"V2MetaSetAttr":            true,
+	"V2MetaSymlink":            true,
+	"V2MetaUnlink":             true,
 }
 
 func TestClientMethodExampleCoverage(t *testing.T) {

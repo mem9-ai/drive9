@@ -10,6 +10,7 @@ pub mod mounts;
 pub mod s3;
 pub mod store;
 pub mod uploads;
+pub mod v2_meta;
 
 #[cfg(test)]
 mod tests;
@@ -205,6 +206,7 @@ fn router(state: Arc<AppState>) -> axum::Router {
         .route("/v1/uploads/{*rest}", any(v1_uploads_route))
         .route("/v2/uploads/initiate", post(v2_initiate_route))
         .route("/v2/uploads/{*rest}", any(v2_uploads_route))
+        .route("/v2/meta/{*rest}", any(v2_meta::handle))
         .layer(axum::extract::DefaultBodyLimit::max(
             256 * 1024 * 1024,
         ))

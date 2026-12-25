@@ -66,6 +66,12 @@ type MountConfig struct {
 	// cached reads and staged writes stays JuiceFS's own LRU decision.
 	ExtentCacheSize        int64
 	DiskReadCacheFreeRatio float64
+	// BlockCacheDirs optionally overrides the immutable 4 MiB BlockKey L2 disk
+	// cache location with one or more host directories (for multi-NVMe striping).
+	BlockCacheDirs []string
+	// BlockCacheVerifyCRC enables Castagnoli CRC32C integrity checks on the
+	// immutable 4 MiB BlockKey L2 disk cache (corrupt files auto-heal from S3).
+	BlockCacheVerifyCRC bool
 
 	DirTTL           time.Duration
 	AttrTTL          time.Duration
@@ -86,6 +92,11 @@ type MountConfig struct {
 	Exclusive        bool
 	SyncMode         string
 	WritePolicy      string
+
+	// KernelWritebackCache explicitly opts into Linux FUSE_CAP_WRITEBACK_CACHE
+	// (default false). Only takes effect on Linux when Exclusive is true,
+	// ReadOnly is false, and WritePolicy is "" or "writeback".
+	KernelWritebackCache bool
 
 	WritebackLazyStaging bool
 	WritebackSyncWindow  time.Duration
@@ -360,6 +371,8 @@ type MountOptions struct {
 	ReadCacheTTL           time.Duration // ReadCache TTL (default 30s)
 	DiskReadCacheSize      int64         // disk read cache max size in bytes (default 1GiB)
 	DiskReadCacheFreeRatio float64       // min free-space ratio before disk read cache evicts (default 0.10)
+	BlockCacheDirs         []string      // optional multi-directory NVMe stripe roots for immutable 4 MiB BlockKey cache
+	BlockCacheVerifyCRC    bool          // verify Castagnoli CRC32C checksums on BlockKey disk cache files
 	DirTTL                 time.Duration // DirCache TTL (default 10s)
 	AttrTTL                time.Duration // kernel attr cache TTL (default 60s)
 	EntryTTL               time.Duration // kernel entry cache TTL (default 60s)
@@ -423,6 +436,7 @@ type MountOptions struct {
 	DirCacheMaxEntries           int
 	TrustLocalEvents             bool
 	Exclusive                    bool
+	KernelWritebackCache         bool
 	AllowOther                   bool
 	ReadOnly                     bool
 	Debug                        bool
@@ -487,6 +501,8 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		DiskReadCacheSize:             opts.DiskReadCacheSize,
 		ExtentCacheSize:               opts.ExtentCacheSize,
 		DiskReadCacheFreeRatio:        opts.DiskReadCacheFreeRatio,
+		BlockCacheDirs:                opts.BlockCacheDirs,
+		BlockCacheVerifyCRC:           opts.BlockCacheVerifyCRC,
 		DirTTL:                        opts.DirTTL,
 		AttrTTL:                       opts.AttrTTL,
 		EntryTTL:                      opts.EntryTTL,
@@ -502,6 +518,7 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		PrefetchTimeout:               opts.PrefetchTimeout,
 		TrustLocalEvents:              opts.TrustLocalEvents,
 		Exclusive:                     opts.Exclusive,
+		KernelWritebackCache:          opts.KernelWritebackCache,
 		SyncMode:                      opts.SyncMode.configString(),
 		WritePolicy:                   opts.WritePolicy.String(),
 		WritebackLazyStaging:          opts.WritebackLazyStaging,
@@ -874,7 +891,7 @@ func mountWithConfig(cfg MountConfig) error {
 
 	cfg.RemoteRoot = mv.remoteRoot
 	rt := mv.switcher.currentRuntime()
-	f := rt.fs
+	f := rt.runtimeFS()
 	fuseOpts := newGoFuseMountOptions(cfg)
 
 	profiler, err := perf.StartProfiler(cfg.toProfilingOptions())
@@ -888,28 +905,12 @@ func mountWithConfig(cfg MountConfig) error {
 		return fmt.Errorf("fuse: continuous perf: %w", err)
 	}
 	perfRecorder.SetEnv(&perf.ContinuousPerfEnv{
-		MountPoint: f.mountPoint(), RemoteRoot: f.remoteRootTag(), Server: f.serverTag(),
+		MountPoint: f.MountPoint(), RemoteRoot: f.RemoteRootTag(), Server: f.ServerTag(),
 		SyncMode: rt.syncMode, WritePolicy: cfg.WritePolicy, Profile: cfg.Profile,
 	})
-	perfRecorder.SetPerf(f.perf)
+	perfRecorder.SetPerf(f.PerfCounters())
 	perfRecorder.SetQueueStats(func() *perf.QueueStats {
-		cur := mv.switcher.currentRuntime()
-		if cur == nil || cur.fs == nil {
-			return nil
-		}
-		stats := &perf.QueueStats{
-			OpenFileHandles:      cur.fs.HandleCount(),
-			OpenDirectoryHandles: cur.fs.DirCount(),
-		}
-		if cur.writeback != nil {
-			if q := cur.writeback.Queue(); q != nil {
-				stats.CommitPending = q.Pending()
-				_, stats.CommitPendingBytes = q.PendingStats()
-			}
-			stats.UploaderQueued, stats.UploaderInFlight = cur.writeback.UploaderSnapshot()
-			stats.DirtyInodes = cur.writeback.DirtyHandleCount()
-		}
-		return stats
+		return mv.switcher.currentRuntime().queueStats()
 	})
 	defer perfRecorder.Stop()
 
@@ -1506,17 +1507,18 @@ func newGoFuseMountOptions(cfg MountConfig) *gofuse.MountOptions {
 // testable on any host.
 func newGoFuseMountOptionsFor(goos string, cfg MountConfig) *gofuse.MountOptions {
 	opts := &gofuse.MountOptions{
-		FsName:             "drive9",
-		Name:               "drive9",
-		MaxReadAhead:       8 * 1024 * 1024,
-		MaxWrite:           128 * 1024,
-		MaxBackground:      32,
-		EnableLocks:        true,
-		Debug:              cfg.Debug,
-		AllowOther:         cfg.AllowOther,
-		EnableDirectIoMmap: true,
-		SyncRead:           cfg.SyncRead,
-		DirectMountStrict:  cfg.DirectMountStrict,
+		FsName:               "drive9",
+		Name:                 "drive9",
+		MaxReadAhead:         8 * 1024 * 1024,
+		MaxWrite:             128 * 1024,
+		MaxBackground:        64,
+		EnableLocks:          true,
+		EnableSymlinkCaching: true,
+		Debug:                cfg.Debug,
+		AllowOther:           cfg.AllowOther,
+		EnableDirectIoMmap:   true,
+		SyncRead:             cfg.SyncRead,
+		DirectMountStrict:    cfg.DirectMountStrict,
 	}
 	if goos == "linux" {
 		if cfg.ReadAheadKB != nil {
@@ -1525,6 +1527,7 @@ func newGoFuseMountOptionsFor(goos string, cfg MountConfig) *gofuse.MountOptions
 			opts.FsName = "drive9-" + rand.Text()
 		}
 		opts.MaxWrite = 1024 * 1024
+		opts.EnableWriteback = cfg.KernelWritebackCache && cfg.Exclusive && !cfg.ReadOnly && (cfg.WritePolicy == "" || cfg.WritePolicy == "writeback")
 		if cfg.AllowOther {
 			opts.Options = append(opts.Options, "default_permissions")
 		}

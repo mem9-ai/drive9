@@ -1,0 +1,1297 @@
+package cache
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
+	"github.com/mem9-ai/drive9/pkg/inofs"
+)
+
+/* Inode-Keyed Caching Filesystem Middleware */
+
+const (
+	maxTrackedExtInvGens = 65_536
+	cacheDirCursorPrefix = "cache-idx:"
+)
+
+// FS wraps an inofs.Filesystem with generation-fenced metadata, dentry,
+// directory, and LRU data block caches invalidated strictly by inode events.
+type FS struct {
+	inofs.BaseFS
+
+	cfg    Config
+	meta   *metaCache
+	data   *dataCache
+	pinner inofs.InodePinner
+
+	cacheGen atomic.Uint64
+
+	inoMutMu       sync.Mutex
+	inoExtGen      map[uint64]uint64
+	inoActiveWrite map[uint64]int
+	inoWriteSeq    map[uint64]uint64
+	extResetGen    atomic.Uint64
+
+	bgMu         sync.Mutex
+	bgStopped    bool
+	bgNextID     uint64
+	bgCancels    map[uint64]context.CancelFunc
+	bgWG         sync.WaitGroup
+	bgSem        chan struct{}
+	readaheadSem chan struct{}
+	dirPrefetch  *lookupDirPrefetcher
+
+	unsubMu sync.Mutex
+	unsub   func()
+}
+
+var (
+	_ inofs.Filesystem   = (*FS)(nil)
+	_ inofs.BatchCreator = (*FS)(nil)
+	_ inofs.BatchWriter  = (*FS)(nil)
+	_ inofs.BatchReader  = (*FS)(nil)
+	_ inofs.FallocateFS  = (*FS)(nil)
+	_ inofs.DirStreamFS  = (*FS)(nil)
+	_ inofs.LseekFS      = (*FS)(nil)
+	_ inofs.CopyRangeFS  = (*FS)(nil)
+)
+
+// New builds an FS wrapping inner with the provided configuration.
+func New(inner inofs.Filesystem, cfg Config) *FS {
+	cfg = cfg.withDefaults()
+	resolver, _ := inofs.As[inofs.NodeIDResolver](inner)
+	pinner, _ := inofs.As[inofs.InodePinner](inner)
+	c := &FS{
+		BaseFS:         inofs.BaseFS{Inner: inner},
+		cfg:            cfg,
+		meta:           newMetaCache(cfg),
+		data:           newDataCache(cfg, resolver),
+		pinner:         pinner,
+		inoExtGen:      make(map[uint64]uint64),
+		inoActiveWrite: make(map[uint64]int),
+		inoWriteSeq:    make(map[uint64]uint64),
+		bgCancels:      make(map[uint64]context.CancelFunc),
+		bgSem:          make(chan struct{}, 8),
+		readaheadSem:   make(chan struct{}, max(4, cfg.ParallelReadConcurrency*2)),
+		dirPrefetch:    newLookupDirPrefetcher(),
+	}
+	c.cacheGen.Store(1)
+	c.extResetGen.Store(1)
+
+	if cfg.Budget != nil {
+		cfg.Budget.RegisterReclaimer(membudget.ClassReadCache, c.data.reclaim)
+	}
+
+	evSource := cfg.Events
+	if evSource == nil && !cfg.Exclusive {
+		if src, ok := inofs.As[inofs.EventSource](inner); ok {
+			evSource = src
+		}
+	}
+	if evSource != nil {
+		c.unsub = evSource.Subscribe(c.onEvent)
+	}
+	return c
+}
+
+func (c *FS) recordCacheHit(kind string, hit bool) {
+	if c.cfg.Perf != nil {
+		c.cfg.Perf.RecordCacheHit(kind, hit)
+	}
+}
+
+func (c *FS) spawnBG(fn func(context.Context)) {
+	_ = c.spawnBGWithSem(c.bgSem, fn)
+}
+
+func (c *FS) spawnBGWithSem(sem chan struct{}, fn func(context.Context)) bool {
+	c.bgMu.Lock()
+	if c.bgStopped {
+		c.bgMu.Unlock()
+		return false
+	}
+	select {
+	case sem <- struct{}{}:
+	default:
+		c.bgMu.Unlock()
+		return false
+	}
+	bgCtx, cancel := context.WithCancel(context.Background())
+	c.bgNextID++
+	id := c.bgNextID
+	if c.bgCancels == nil {
+		c.bgCancels = make(map[uint64]context.CancelFunc)
+	}
+	c.bgCancels[id] = cancel
+	c.bgWG.Add(1)
+	c.bgMu.Unlock()
+
+	go func() {
+		defer func() {
+			cancel()
+			c.bgMu.Lock()
+			delete(c.bgCancels, id)
+			c.bgMu.Unlock()
+			<-sem
+			c.bgWG.Done()
+		}()
+		fn(bgCtx)
+	}()
+	return true
+}
+
+type inodeWriteToken struct {
+	extGen     uint64
+	resetGen   uint64
+	seq        uint64
+	overlapped bool
+}
+
+func (c *FS) bumpInodeExtGen(ino uint64) {
+	if ino == 0 {
+		return
+	}
+	c.inoMutMu.Lock()
+	if len(c.inoExtGen) >= maxTrackedExtInvGens {
+		c.extResetGen.Add(1)
+		clear(c.inoExtGen)
+	}
+	c.inoExtGen[ino]++
+	c.inoMutMu.Unlock()
+}
+
+func (c *FS) bumpResetGen() {
+	c.inoMutMu.Lock()
+	c.extResetGen.Add(1)
+	c.inoMutMu.Unlock()
+}
+
+func (c *FS) beginInodeWrite(ino uint64) inodeWriteToken {
+	c.inoMutMu.Lock()
+	defer c.inoMutMu.Unlock()
+	if len(c.inoWriteSeq) >= maxTrackedExtInvGens && len(c.inoActiveWrite) == 0 {
+		c.extResetGen.Add(1)
+		clear(c.inoWriteSeq)
+	}
+	c.inoWriteSeq[ino]++
+	seq := c.inoWriteSeq[ino]
+	c.inoActiveWrite[ino]++
+	return inodeWriteToken{
+		extGen:     c.inoExtGen[ino],
+		resetGen:   c.extResetGen.Load(),
+		seq:        seq,
+		overlapped: c.inoActiveWrite[ino] > 1,
+	}
+}
+
+func (c *FS) endInodeWriteError(ino uint64) {
+	c.inoMutMu.Lock()
+	if c.inoActiveWrite[ino] > 1 {
+		c.inoActiveWrite[ino]--
+	} else {
+		delete(c.inoActiveWrite, ino)
+	}
+	if len(c.inoExtGen) >= maxTrackedExtInvGens {
+		c.extResetGen.Add(1)
+		clear(c.inoExtGen)
+	}
+	c.inoExtGen[ino]++
+	c.inoMutMu.Unlock()
+}
+
+func (c *FS) isInodeClean(ino uint64, tok inodeWriteToken) bool {
+	c.inoMutMu.Lock()
+	clean := c.inoExtGen[ino] == tok.extGen && c.extResetGen.Load() == tok.resetGen
+	c.inoMutMu.Unlock()
+	return clean
+}
+
+func (c *FS) commitWriteThrough(
+	ino uint64,
+	tok inodeWriteToken,
+	prevAttr inofs.Attr,
+	hasPrevAttr bool,
+	attr inofs.Attr,
+	segments []inofs.WriteSegment,
+) {
+	now := time.Now()
+	var normalized []inofs.WriteSegment
+	var touched []touchedBlock
+	if attr.Revision > 0 && attr.Size > 0 && len(segments) > 0 {
+		normalized = normalizeWriteSegments(segments, attr.Size)
+		touched = buildTouchedBlocks(normalized, attr.Size, c.data.blockSize())
+	}
+
+	var l2Writes []l2BlockWrite
+	var invalidateL2 bool
+	var concurrentExt bool
+
+	c.inoMutMu.Lock()
+	if c.inoActiveWrite[ino] > 1 {
+		c.inoActiveWrite[ino]--
+	} else {
+		delete(c.inoActiveWrite, ino)
+	}
+	concurrentLocal := tok.overlapped || c.inoWriteSeq[ino] != tok.seq || c.inoActiveWrite[ino] > 0
+	concurrentExt = c.inoExtGen[ino] != tok.extGen || c.extResetGen.Load() != tok.resetGen
+
+	switch {
+	case concurrentExt:
+		c.meta.invalidateAttr(ino)
+		c.data.invalidateInodeL1(ino)
+		invalidateL2 = true
+	case attr.Revision <= 0:
+		c.data.invalidateInodeL1(ino)
+		invalidateL2 = true
+		c.meta.putAttrIfNewer(attr, now)
+	default:
+		if curAttr, ok := c.meta.getAttr(ino, now); ok && curAttr.Revision > attr.Revision {
+			c.inoMutMu.Unlock()
+			return
+		}
+		prevRev := int64(0)
+		if hasPrevAttr {
+			prevRev = prevAttr.Revision
+		}
+		if len(normalized) == 0 && hasPrevAttr && prevAttr.Size == attr.Size && prevRev == attr.Revision && !concurrentLocal {
+			c.meta.putAttrIfNewer(attr, now)
+		} else {
+			hasSizeChange := !hasPrevAttr || prevAttr.Size != attr.Size
+			// Require strictly contiguous revision advancement (prevRev+1) before
+			// reusing untouched cached blocks or patching partial blocks: a CAS
+			// retry after a concurrent client's mutation jumps by >=2 revisions,
+			// so stale prevRev bytes must never be merged with our partial write.
+			contiguous := prevRev > 0 && attr.Revision == prevRev+1 && !concurrentLocal && (len(normalized) > 0 || hasSizeChange)
+			l2Writes, invalidateL2 = c.data.applyWriteThroughL1(
+				ino, prevRev, attr.Revision, attr.Size, normalized, touched, contiguous, now,
+			)
+			c.meta.putAttrIfNewer(attr, now)
+		}
+	}
+	c.inoMutMu.Unlock()
+
+	if invalidateL2 {
+		c.data.invalidateInodeL2(ino)
+	}
+	if len(l2Writes) > 0 {
+		defer func() {
+			for _, w := range l2Writes {
+				w.buf.Release()
+			}
+		}()
+		if !concurrentExt && c.data.disk != nil && attr.Revision > 0 {
+			if diskKey, ok := c.data.disk.resolveKey(ino); ok {
+				for _, w := range l2Writes {
+					if !c.isInodeClean(ino, tok) {
+						break
+					}
+					c.data.disk.put(ino, diskKey, attr.Revision, w.blockIdx, w.buf.Bytes())
+				}
+			}
+		}
+	}
+}
+
+func (c *FS) onEvent(ev inofs.CacheEvent) {
+	c.cacheGen.Add(1)
+	switch ev.Kind {
+	case inofs.EventAttrChanged:
+		if ev.Ino != 0 {
+			c.bumpInodeExtGen(ev.Ino)
+			c.meta.invalidateAttr(ev.Ino)
+			c.data.bumpInodeReadGen(ev.Ino)
+		}
+	case inofs.EventDataChanged:
+		if ev.Ino != 0 {
+			c.bumpInodeExtGen(ev.Ino)
+			c.meta.invalidateAttr(ev.Ino)
+			c.data.invalidateInode(ev.Ino)
+		}
+	case inofs.EventEntryChanged:
+		if ev.ParentIno != 0 {
+			if ev.Name != "" {
+				c.meta.invalidateDentry(ev.ParentIno, ev.Name)
+			} else {
+				c.meta.invalidateDir(ev.ParentIno)
+			}
+			c.meta.invalidateDirListingOnly(ev.ParentIno)
+			c.meta.invalidateAttr(ev.ParentIno)
+		}
+		if ev.Ino != 0 {
+			c.bumpInodeExtGen(ev.Ino)
+			c.meta.invalidateAttr(ev.Ino)
+		}
+	case inofs.EventDirChanged:
+		dirIno := ev.ParentIno
+		if dirIno == 0 {
+			dirIno = ev.Ino
+		}
+		if dirIno != 0 {
+			c.meta.invalidateAttr(dirIno)
+			c.meta.invalidateDir(dirIno)
+		}
+	case inofs.EventInodeRemoved:
+		if ev.ParentIno != 0 {
+			if ev.Name != "" {
+				c.meta.invalidateDentry(ev.ParentIno, ev.Name)
+			}
+			c.meta.invalidateDirListingOnly(ev.ParentIno)
+			c.meta.invalidateAttr(ev.ParentIno)
+		}
+		if ev.Ino != 0 {
+			c.bumpInodeExtGen(ev.Ino)
+			c.meta.invalidateAttr(ev.Ino)
+			c.meta.invalidateDir(ev.Ino)
+			c.data.invalidateInode(ev.Ino)
+		}
+	case inofs.EventResetAll:
+		c.bumpResetGen()
+		c.meta.resetAll()
+		c.data.resetL1()
+		if c.dirPrefetch != nil {
+			c.dirPrefetch.reset()
+		}
+	}
+	c.cacheGen.Add(1)
+}
+
+func (c *FS) putAttrIfNewer(attr inofs.Attr, now time.Time) {
+	if c.meta.putAttrIfNewer(attr, now) {
+		c.data.invalidateInode(attr.Ino)
+	}
+}
+
+/* Core Filesystem Operations */
+
+func (c *FS) tryAcquireLookupPin(ctx context.Context, ino uint64) bool {
+	receipt := inofs.LookupPinFrom(ctx)
+	if receipt == nil || ino <= inofs.RootIno || c.pinner == nil {
+		return true
+	}
+	if tp, ok := c.pinner.(inofs.TryInodePinner); ok {
+		if !tp.TryPinIno(ino) {
+			return false
+		}
+		receipt.RecordPinned(ino)
+		return true
+	}
+	c.pinner.PinIno(ino)
+	receipt.RecordPinned(ino)
+	return true
+}
+
+func (c *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+	if len(name) > inofs.MaxNameLen {
+		return inofs.Attr{}, inofs.ErrNameTooLong
+	}
+	now := time.Now()
+	childIno, res := c.meta.getDentry(parent, name, now)
+	switch res {
+	case lookupHitNegative:
+		return inofs.Attr{}, inofs.ErrNotFound
+	case lookupHitPositive:
+		if attr, ok := c.meta.getAttr(childIno, now); ok {
+			if c.tryAcquireLookupPin(ctx, attr.Ino) {
+				return attr, nil
+			}
+			c.meta.invalidateDentry(parent, name)
+			c.meta.invalidateAttr(childIno)
+			c.meta.invalidateDirListingOnly(parent)
+			break
+		}
+		if !c.tryAcquireLookupPin(ctx, childIno) {
+			c.meta.invalidateDentry(parent, name)
+			c.meta.invalidateAttr(childIno)
+			c.meta.invalidateDirListingOnly(parent)
+			break
+		}
+		attr, err := c.GetAttr(ctx, childIno)
+		if err == nil {
+			return attr, nil
+		}
+		if receipt := inofs.LookupPinFrom(ctx); receipt != nil && childIno > inofs.RootIno && c.pinner != nil {
+			if receipt.Take(childIno) {
+				c.pinner.UnpinIno(childIno)
+			}
+		}
+		if !errors.Is(err, inofs.ErrNotFound) && !errors.Is(err, inofs.ErrStale) {
+			return inofs.Attr{}, err
+		}
+		c.meta.invalidateDentry(parent, name)
+		c.meta.invalidateAttr(childIno)
+		c.meta.invalidateDirListingOnly(parent)
+	}
+
+	startGen := c.cacheGen.Load()
+	attr, err := c.Inner.Lookup(ctx, parent, name)
+	if err != nil {
+		if errors.Is(err, inofs.ErrNotFound) {
+			if c.cacheGen.Load() == startGen {
+				c.meta.putDentryNegative(parent, name, time.Now())
+			}
+			c.noteLookupMiss(parent, name)
+		}
+		return inofs.Attr{}, err
+	}
+	if c.cacheGen.Load() == startGen {
+		ts := time.Now()
+		c.meta.putDentryPositive(parent, name, attr.Ino, ts)
+		c.putAttrIfNewer(attr, ts)
+	}
+	c.noteLookupMiss(parent, name)
+	return attr, nil
+}
+
+func (c *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+	now := time.Now()
+	if attr, ok := c.meta.getAttr(ino, now); ok {
+		return attr, nil
+	}
+	startGen := c.cacheGen.Load()
+	attr, err := c.Inner.GetAttr(ctx, ino)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	if c.cacheGen.Load() == startGen {
+		c.putAttrIfNewer(attr, time.Now())
+	}
+	return attr, nil
+}
+
+func (c *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
+	c.cacheGen.Add(1)
+	c.meta.bumpInoAttrMut(ino)
+	if req.Size == nil {
+		attr, err := c.Inner.SetAttr(ctx, ino, req)
+		if err != nil {
+			c.meta.invalidateAttr(ino)
+			c.cacheGen.Add(1)
+			return inofs.Attr{}, err
+		}
+		c.meta.bumpInoAttrMut(ino)
+		c.putAttrIfNewer(attr, time.Now())
+		c.cacheGen.Add(1)
+		return attr, nil
+	}
+
+	prevAttr, hasPrevAttr := c.meta.getAttr(ino, time.Now())
+	tok := c.beginInodeWrite(ino)
+	attr, err := c.Inner.SetAttr(ctx, ino, req)
+	if err != nil {
+		c.endInodeWriteError(ino)
+		c.meta.invalidateAttr(ino)
+		c.data.invalidateInode(ino)
+		c.cacheGen.Add(1)
+		return inofs.Attr{}, err
+	}
+	c.meta.bumpInoAttrMut(ino)
+	c.commitWriteThrough(ino, tok, prevAttr, hasPrevAttr, attr, nil)
+	c.cacheGen.Add(1)
+	return attr, nil
+}
+
+func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+	now := time.Now()
+	if entries, ok := c.meta.getDir(ino, now); ok {
+		c.recordCacheHit("dir", true)
+		return entries, nil
+	}
+	c.recordCacheHit("dir", false)
+
+	startGen := c.cacheGen.Load()
+	entries, err := c.Inner.ReadDir(ctx, ino)
+	if err != nil {
+		return nil, err
+	}
+	if c.cacheGen.Load() == startGen {
+		revAdvanced := c.meta.putDir(ino, entries, time.Now())
+		for _, changedIno := range revAdvanced {
+			c.data.invalidateInode(changedIno)
+		}
+		c.maybeSpawnReadDirPrefetch(entries, startGen)
+	}
+	return entries, nil
+}
+
+func (c *FS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
+	c.cacheGen.Add(1)
+	c.meta.bumpDirMutGen(parent)
+	attr, innerFile, err := c.Inner.Create(ctx, parent, name, mode, flags)
+	if err != nil {
+		c.meta.invalidateDentry(parent, name)
+		c.meta.invalidateDirListingOnly(parent)
+		c.cacheGen.Add(1)
+		return inofs.Attr{}, nil, err
+	}
+	now := time.Now()
+	c.bumpInodeExtGen(attr.Ino)
+	c.meta.bumpDirMutGen(parent)
+	c.meta.bumpInoAttrMut(attr.Ino)
+	c.meta.touchParentAttr(parent, 0, now)
+	c.meta.putDentryPositive(parent, name, attr.Ino, now)
+	c.meta.dirAddChild(parent, name, attr, now)
+	c.data.invalidateInode(attr.Ino)
+	c.putAttrIfNewer(attr, now)
+	c.cacheGen.Add(1)
+	return attr, &cachedFile{
+		fs:         c,
+		ino:        attr.Ino,
+		inner:      innerFile,
+		writable:   inofs.IsWriteFlags(flags | uint32(os.O_RDWR)),
+		appendMode: int(flags)&os.O_APPEND != 0,
+	}, nil
+}
+
+func (c *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
+	trunc := int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags)
+	if trunc {
+		c.cacheGen.Add(1)
+		c.bumpInodeExtGen(ino)
+		c.meta.bumpInoAttrMut(ino)
+	}
+	innerFile, err := c.Inner.Open(ctx, ino, flags)
+	if err != nil {
+		if trunc {
+			c.bumpInodeExtGen(ino)
+			c.meta.invalidateAttr(ino)
+			c.data.invalidateInode(ino)
+			c.cacheGen.Add(1)
+		}
+		return nil, err
+	}
+	if trunc {
+		c.bumpInodeExtGen(ino)
+		c.meta.invalidateAttr(ino)
+		c.data.invalidateInode(ino)
+		c.cacheGen.Add(1)
+	}
+	return &cachedFile{
+		fs:         c,
+		ino:        ino,
+		inner:      innerFile,
+		writable:   inofs.IsWriteFlags(flags),
+		appendMode: int(flags)&os.O_APPEND != 0,
+	}, nil
+}
+
+func (c *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
+	c.cacheGen.Add(1)
+	c.meta.bumpDirMutGen(parent)
+	attr, err := c.Inner.Mkdir(ctx, parent, name, mode)
+	if err != nil {
+		c.meta.invalidateDentry(parent, name)
+		c.meta.invalidateDirListingOnly(parent)
+		c.cacheGen.Add(1)
+		return inofs.Attr{}, err
+	}
+	now := time.Now()
+	c.meta.bumpDirMutGen(parent)
+	c.meta.bumpInoAttrMut(attr.Ino)
+	c.meta.touchParentAttr(parent, 1, now)
+	c.meta.putDentryPositive(parent, name, attr.Ino, now)
+	c.meta.dirAddChild(parent, name, attr, now)
+	c.meta.markDirEmpty(attr.Ino, now)
+	c.putAttrIfNewer(attr, now)
+	c.cacheGen.Add(1)
+	return attr, nil
+}
+
+func (c *FS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
+	c.cacheGen.Add(1)
+	c.meta.bumpDirMutGen(parent)
+	attr, err := c.Inner.Symlink(ctx, parent, name, target)
+	if err != nil {
+		c.meta.invalidateDentry(parent, name)
+		c.meta.invalidateDirListingOnly(parent)
+		c.cacheGen.Add(1)
+		return inofs.Attr{}, err
+	}
+	now := time.Now()
+	c.meta.bumpDirMutGen(parent)
+	c.meta.bumpInoAttrMut(attr.Ino)
+	c.meta.touchParentAttr(parent, 0, now)
+	c.meta.putDentryPositive(parent, name, attr.Ino, now)
+	c.meta.dirAddChild(parent, name, attr, now)
+	c.putAttrIfNewer(attr, now)
+	c.cacheGen.Add(1)
+	return attr, nil
+}
+
+func (c *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
+	c.cacheGen.Add(1)
+	c.meta.bumpDirMutGen(newParent)
+	c.meta.bumpInoAttrMut(ino)
+	attr, err := c.Inner.Link(ctx, ino, newParent, newName)
+	if err != nil {
+		c.meta.invalidateAttr(ino)
+		c.meta.invalidateDentry(newParent, newName)
+		c.meta.invalidateDirListingOnly(newParent)
+		c.cacheGen.Add(1)
+		return inofs.Attr{}, err
+	}
+	now := time.Now()
+	c.meta.bumpDirMutGen(newParent)
+	c.meta.bumpInoAttrMut(ino)
+	c.meta.touchParentAttr(newParent, 0, now)
+	c.meta.putDentryPositive(newParent, newName, attr.Ino, now)
+	c.meta.dirAddChild(newParent, newName, attr, now)
+	c.putAttrIfNewer(attr, now)
+	c.cacheGen.Add(1)
+	return attr, nil
+}
+
+func (c *FS) Unlink(ctx context.Context, parent uint64, name string) error {
+	childIno, hasChild := c.meta.peekChildForInvalidation(parent, name)
+	c.cacheGen.Add(1)
+	c.meta.bumpDirMutGen(parent)
+	if hasChild {
+		c.meta.bumpInoAttrMut(childIno)
+	}
+	err := c.Inner.Unlink(ctx, parent, name)
+	if err != nil {
+		c.meta.invalidateDentry(parent, name)
+		c.meta.invalidateDirListingOnly(parent)
+		c.cacheGen.Add(1)
+		return err
+	}
+	ts := time.Now()
+	c.meta.bumpDirMutGen(parent)
+	c.meta.touchParentAttr(parent, 0, ts)
+	c.meta.dirRemoveChild(parent, name)
+	c.meta.putDentryNegative(parent, name, ts)
+	if hasChild {
+		c.bumpInodeExtGen(childIno)
+		c.meta.invalidateAttr(childIno)
+		c.data.invalidateInode(childIno)
+	}
+	c.cacheGen.Add(1)
+	return nil
+}
+
+func (c *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
+	childIno, hasChild := c.meta.peekChildForInvalidation(parent, name)
+	c.cacheGen.Add(1)
+	c.meta.bumpDirMutGen(parent)
+	if hasChild {
+		c.meta.bumpDirMutGen(childIno)
+	}
+	err := c.Inner.Rmdir(ctx, parent, name)
+	if err != nil {
+		c.meta.invalidateDentry(parent, name)
+		c.meta.invalidateDirListingOnly(parent)
+		c.cacheGen.Add(1)
+		return err
+	}
+	ts := time.Now()
+	c.meta.bumpDirMutGen(parent)
+	c.meta.touchParentAttr(parent, -1, ts)
+	c.meta.dirRemoveChild(parent, name)
+	c.meta.putDentryNegative(parent, name, ts)
+	if hasChild {
+		c.meta.invalidateAttr(childIno)
+		c.meta.invalidateDir(childIno)
+	}
+	c.cacheGen.Add(1)
+	return nil
+}
+
+func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+	srcIno, hasSrc := c.meta.peekChildForInvalidation(oldParent, oldName)
+	dstIno, hasDst := c.meta.peekChildForInvalidation(newParent, newName)
+
+	c.cacheGen.Add(1)
+	c.meta.bumpDirMutGens(oldParent, newParent)
+	if hasSrc {
+		c.meta.bumpInoAttrMut(srcIno)
+	}
+	if hasDst {
+		c.meta.bumpInoAttrMut(dstIno)
+	}
+	err := c.Inner.Rename(ctx, oldParent, oldName, newParent, newName, flags)
+	c.meta.invalidateAttr(oldParent)
+	c.meta.invalidateAttr(newParent)
+	c.meta.invalidateDentry(oldParent, oldName)
+	c.meta.invalidateDentry(newParent, newName)
+	c.meta.invalidateDirListingOnly(oldParent)
+	c.meta.invalidateDirListingOnly(newParent)
+	if hasSrc {
+		c.meta.invalidateAttr(srcIno)
+	}
+	if hasDst && (!hasSrc || dstIno != srcIno) {
+		c.bumpInodeExtGen(dstIno)
+		c.meta.invalidateAttr(dstIno)
+		c.meta.invalidateDir(dstIno)
+		c.data.invalidateInode(dstIno)
+	}
+	if err == nil && flags&inofs.RenameExchange == 0 && (oldParent != newParent || oldName != newName) {
+		c.meta.putDentryNegative(oldParent, oldName, time.Now())
+	}
+	c.cacheGen.Add(1)
+	return err
+}
+
+type blockResult struct {
+	buf     *blockBuf
+	err     error
+	fetched bool
+}
+
+func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+	if off < 0 {
+		return 0, inofs.ErrInvalid
+	}
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if !c.data.enabled() {
+		return c.Inner.ReadAt(ctx, ino, off, dst)
+	}
+	bs := c.data.blockSize()
+	bypassLimit := max(c.cfg.MaxDataBytes/4, int64(c.cfg.ParallelReadConcurrency)*bs)
+	if int64(len(dst)) > bypassLimit {
+		return c.Inner.ReadAt(ctx, ino, off, dst)
+	}
+
+	now := time.Now()
+	var knownRev int64
+	var knownSize int64
+	var hasKnownAttr bool
+	if attr, ok := c.meta.getAttr(ino, now); ok {
+		if attr.Kind == inofs.KindRegular && !attr.Virtual && off >= attr.Size {
+			return 0, nil
+		}
+		hasKnownAttr = true
+		knownRev = attr.Revision
+		if !attr.Virtual {
+			knownSize = attr.Size
+		}
+	}
+
+	firstBlock := off / bs
+	lastBlock := (off + int64(len(dst)) - 1) / bs
+	if hasKnownAttr && knownSize > 0 {
+		maxBlk := (knownSize - 1) / bs
+		if maxBlk >= firstBlock && lastBlock > maxBlk {
+			lastBlock = maxBlk
+		}
+	}
+	if firstBlock == lastBlock || c.cfg.ParallelReadConcurrency <= 1 {
+		return c.readBlocksSequential(ctx, ino, off, dst, firstBlock, lastBlock, bs)
+	}
+
+	numBlocks := int(lastBlock - firstBlock + 1)
+	var stackResults [8]blockResult
+	var stackMisses [8]int
+	var results []blockResult
+	var misses []int
+	if numBlocks <= len(stackResults) {
+		results = stackResults[:numBlocks]
+		misses = stackMisses[:0]
+	} else {
+		results = make([]blockResult, numBlocks)
+		misses = make([]int, 0, numBlocks)
+	}
+	defer func() {
+		for i := range results {
+			if results[i].buf != nil {
+				results[i].buf.Release()
+				results[i].buf = nil
+			}
+		}
+	}()
+
+	// Fast L1 probe before launching parallel fetches.
+	for i := range numBlocks {
+		blkIdx := firstBlock + int64(i)
+		buf, hit, stale := c.data.getRef(ino, blkIdx, knownRev, now)
+		if stale {
+			c.data.invalidateInode(ino)
+			for j := range i {
+				if results[j].buf != nil {
+					results[j].buf.Release()
+				}
+				results[j] = blockResult{}
+			}
+			misses = misses[:0]
+			for j := range numBlocks {
+				misses = append(misses, j)
+			}
+			break
+		}
+		if hit {
+			c.recordCacheHit("read", true)
+			results[i] = blockResult{buf: buf, fetched: true}
+			if len(misses) == 0 && int64(buf.Len()) < bs {
+				numBlocks = i + 1
+				results = results[:numBlocks]
+				break
+			}
+			continue
+		}
+		misses = append(misses, i)
+	}
+
+	if len(misses) == 1 {
+		idx := misses[0]
+		c.recordCacheHit("read", false)
+		buf, err := c.fetchBlockUncached(ctx, ino, firstBlock+int64(idx))
+		results[idx] = blockResult{buf: buf, err: err, fetched: true}
+	} else if len(misses) > 1 {
+		workers := min(c.cfg.ParallelReadConcurrency, len(misses))
+		jobs := make(chan int, len(misses))
+		for _, idx := range misses {
+			jobs <- idx
+		}
+		close(jobs)
+
+		var firstFailed atomic.Bool
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if firstFailed.Load() {
+						return
+					}
+					if err := ctx.Err(); err != nil {
+						results[idx] = blockResult{err: err, fetched: true}
+						return
+					}
+					c.recordCacheHit("read", false)
+					blkIdx := firstBlock + int64(idx)
+					buf, err := c.fetchBlockUncached(ctx, ino, blkIdx)
+					results[idx] = blockResult{buf: buf, err: err, fetched: true}
+					if err != nil && idx == 0 {
+						firstFailed.Store(true)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	written := 0
+	actualLast := firstBlock
+	var actualLastLen int64
+	for i := range numBlocks {
+		res := results[i]
+		if !res.fetched {
+			if written > 0 {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			break
+		}
+		if res.err != nil {
+			if written > 0 {
+				break
+			}
+			return 0, res.err
+		}
+		data := res.buf.Bytes()
+		blkIdx := firstBlock + int64(i)
+		actualLast = blkIdx
+		actualLastLen = int64(len(data))
+		inBlkOff := int64(0)
+		if blkIdx == firstBlock {
+			inBlkOff = off - blkIdx*bs
+		}
+		if inBlkOff >= int64(len(data)) {
+			break
+		}
+		n := copy(dst[written:], data[inBlkOff:])
+		written += n
+		if written >= len(dst) || int64(len(data)) < bs {
+			break
+		}
+	}
+
+	if written > 0 {
+		c.maybeSpawnReadahead(ino, firstBlock, actualLast, actualLastLen)
+	}
+	return written, nil
+}
+
+func (c *FS) readBlocksSequential(ctx context.Context, ino uint64, off int64, dst []byte, firstBlock, lastBlock, bs int64) (int, error) {
+	written := 0
+	actualLast := firstBlock
+	var actualLastLen int64
+
+	for blkIdx := firstBlock; blkIdx <= lastBlock; blkIdx++ {
+		blk, err := c.fetchBlock(ctx, ino, blkIdx, true)
+		if err != nil {
+			if written > 0 {
+				return written, nil
+			}
+			return 0, err
+		}
+		data := blk.Bytes()
+		actualLast = blkIdx
+		actualLastLen = int64(len(data))
+		inBlkOff := int64(0)
+		if blkIdx == firstBlock {
+			inBlkOff = off - blkIdx*bs
+		}
+		if inBlkOff >= int64(len(data)) {
+			blk.Release()
+			break
+		}
+		n := copy(dst[written:], data[inBlkOff:])
+		blk.Release()
+		written += n
+		if written >= len(dst) || actualLastLen < bs {
+			break
+		}
+	}
+
+	if written > 0 {
+		c.maybeSpawnReadahead(ino, firstBlock, actualLast, actualLastLen)
+	}
+	return written, nil
+}
+
+func (c *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
+	if c.Inner == nil {
+		return 0, inofs.ErrNoSys
+	}
+	if off < 0 {
+		return 0, inofs.ErrInvalid
+	}
+	casOpts, hasCAS := inofs.WriteCASFrom(ctx)
+	strictCAS := hasCAS && casOpts.Strict
+	if len(data) > 0 {
+		if _, ok := c.Inner.(inofs.BatchWriter); ok {
+			if _, err := c.WriteSegments(ctx, ino, []inofs.WriteSegment{{Offset: off, Data: data}}, nil); err != nil {
+				return 0, err
+			}
+			return len(data), nil
+		}
+	}
+	c.cacheGen.Add(1)
+	c.bumpInodeExtGen(ino)
+	c.meta.bumpInoAttrMut(ino)
+	n, err := c.Inner.WriteAt(ctx, ino, off, data)
+	c.bumpInodeExtGen(ino)
+	c.meta.invalidateAttr(ino)
+	if strictCAS || err != nil || n == 0 {
+		c.data.invalidateInode(ino)
+	} else {
+		c.data.invalidateRange(ino, off, off+int64(n))
+	}
+	c.cacheGen.Add(1)
+	return n, err
+}
+
+func (c *FS) Stop(ctx context.Context) error {
+	c.unsubMu.Lock()
+	unsub := c.unsub
+	c.unsub = nil
+	c.unsubMu.Unlock()
+	if unsub != nil {
+		unsub()
+	}
+
+	c.bgMu.Lock()
+	c.bgStopped = true
+	cancels := c.bgCancels
+	c.bgCancels = nil
+	c.bgMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	c.bgWG.Wait()
+
+	c.bumpResetGen()
+	c.meta.resetAll()
+	c.data.resetL1()
+	if c.dirPrefetch != nil {
+		c.dirPrefetch.reset()
+	}
+	if c.cfg.Budget != nil {
+		c.cfg.Budget.RegisterReclaimer(membudget.ClassReadCache, nil)
+	}
+	return c.BaseFS.Stop(ctx)
+}
+
+/* Optional Interface Pass-Through With Coherent Cache Maintenance */
+
+func (c *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]inofs.BatchCreateResult, error) {
+	c.cacheGen.Add(1)
+	c.meta.bumpBatchParentMutGens(items)
+	results, err := inofs.ForwardBatchCreate(ctx, c.Inner, items)
+	c.meta.bumpBatchParentMutGens(items)
+	now := time.Now()
+	for i, item := range items {
+		if err != nil || i >= len(results) || results[i].Err != nil {
+			c.meta.invalidateDentry(item.ParentIno, item.Name)
+			c.meta.invalidateDirListingOnly(item.ParentIno)
+			continue
+		}
+		attr := results[i].Attr
+		c.bumpInodeExtGen(attr.Ino)
+		c.meta.bumpInoAttrMut(attr.Ino)
+		c.meta.touchParentAttr(item.ParentIno, 0, now)
+		c.meta.putDentryPositive(item.ParentIno, item.Name, attr.Ino, now)
+		c.meta.dirAddChild(item.ParentIno, item.Name, attr, now)
+		c.data.invalidateInode(attr.Ino)
+		c.putAttrIfNewer(attr, now)
+		if len(item.Data) > 0 && int64(len(item.Data)) <= c.data.blockSize() && attr.Size == int64(len(item.Data)) {
+			c.data.put(attr.Ino, 0, attr.Revision, attr.Size, item.Data, now)
+		}
+	}
+	c.cacheGen.Add(1)
+	return results, err
+}
+
+func (c *FS) WriteSegments(ctx context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
+	if c.Inner == nil {
+		return inofs.Attr{}, inofs.ErrNoSys
+	}
+	if casOpts, ok := inofs.WriteCASFrom(ctx); ok && casOpts.Strict {
+		// Strict-CAS writes (e.g. WAL recovery / idempotent replay) may resolve
+		// to an earlier committed revision while remote state has already moved
+		// ahead. Never write-through segments or historical attrs into L1/L2.
+		c.cacheGen.Add(1)
+		c.bumpInodeExtGen(ino)
+		c.meta.bumpInoAttrMut(ino)
+		attr, err := inofs.ForwardWriteSegments(ctx, c.Inner, ino, segments, expectedSize)
+		c.bumpInodeExtGen(ino)
+		c.meta.invalidateAttr(ino)
+		c.data.invalidateInode(ino)
+		c.cacheGen.Add(1)
+		return attr, err
+	}
+	c.cacheGen.Add(1)
+	c.meta.bumpInoAttrMut(ino)
+	prevAttr, hasPrevAttr := c.meta.getAttr(ino, time.Now())
+	tok := c.beginInodeWrite(ino)
+	attr, err := inofs.ForwardWriteSegments(ctx, c.Inner, ino, segments, expectedSize)
+	if err != nil {
+		c.endInodeWriteError(ino)
+		c.meta.invalidateAttr(ino)
+		c.data.invalidateInode(ino)
+		c.cacheGen.Add(1)
+		return inofs.Attr{}, err
+	}
+	c.meta.bumpInoAttrMut(ino)
+	c.commitWriteThrough(ino, tok, prevAttr, hasPrevAttr, attr, segments)
+	c.cacheGen.Add(1)
+	return attr, nil
+}
+
+func (c *FS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, error) {
+	if br, ok := inofs.As[inofs.BatchReader](c.Inner); ok {
+		return br.BatchRead(ctx, inos)
+	}
+	out := make(map[uint64][]byte, len(inos))
+	buf := make([]byte, c.data.blockSize())
+	for _, ino := range inos {
+		n, err := c.ReadAt(ctx, ino, 0, buf)
+		if err != nil {
+			if errors.Is(err, inofs.ErrNotFound) || errors.Is(err, inofs.ErrIsDir) {
+				continue
+			}
+			return nil, err
+		}
+		cp := make([]byte, n)
+		copy(cp, buf[:n])
+		out[ino] = cp
+	}
+	return out, nil
+}
+
+func (c *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
+	c.cacheGen.Add(1)
+	c.bumpInodeExtGen(ino)
+	c.meta.bumpInoAttrMut(ino)
+	err := inofs.ForwardFallocate(ctx, c.Inner, ino, off, length, mode)
+	c.bumpInodeExtGen(ino)
+	c.meta.invalidateAttr(ino)
+	c.data.invalidateInode(ino)
+	c.cacheGen.Add(1)
+	return err
+}
+
+func parseCacheDirCursor(cursor string) (int, bool, error) {
+	if cursor == "" {
+		return 0, true, nil
+	}
+	if strings.HasPrefix(cursor, cacheDirCursorPrefix) {
+		idx, err := strconv.Atoi(strings.TrimPrefix(cursor, cacheDirCursorPrefix))
+		if err != nil || idx < 0 {
+			return 0, true, inofs.ErrInvalid
+		}
+		return idx, true, nil
+	}
+	return 0, false, nil
+}
+
+func sliceDirPage(entries []inofs.DirEntry, start int, limit int) inofs.DirPage {
+	if start >= len(entries) {
+		return inofs.DirPage{}
+	}
+	end := len(entries)
+	if limit > 0 && start+limit < end {
+		end = start + limit
+	}
+	nextCursor := ""
+	if end < len(entries) {
+		nextCursor = cacheDirCursorPrefix + strconv.Itoa(end)
+	}
+	page := make([]inofs.DirEntry, end-start)
+	copy(page, entries[start:end])
+	return inofs.DirPage{Entries: page, NextCursor: nextCursor}
+}
+
+func (c *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+	if c.Inner == nil {
+		return inofs.DirPage{}, inofs.ErrNoSys
+	}
+	startIdx, isCacheCursor, err := parseCacheDirCursor(cursor)
+	if err != nil {
+		return inofs.DirPage{}, err
+	}
+
+	now := time.Now()
+	if isCacheCursor {
+		if entries, ok := c.meta.getDir(ino, now); ok {
+			c.recordCacheHit("dir", true)
+			return sliceDirPage(entries, startIdx, limit), nil
+		}
+	}
+
+	// If a cache-originated cursor outlived the directory TTL, refresh via
+	// ReadDir rather than sending a synthetic cursor token to the backend.
+	if cursor != "" && isCacheCursor {
+		entries, rerr := c.ReadDir(ctx, ino)
+		if rerr != nil {
+			return inofs.DirPage{}, rerr
+		}
+		return sliceDirPage(entries, startIdx, limit), nil
+	}
+
+	if ds, ok := c.Inner.(inofs.DirStreamFS); ok {
+		c.recordCacheHit("dir", false)
+		startGen := c.cacheGen.Load()
+		page, derr := ds.ReadDirPage(ctx, ino, cursor, limit)
+		if derr != nil {
+			return inofs.DirPage{}, derr
+		}
+		if c.cacheGen.Load() == startGen {
+			ts := time.Now()
+			var revAdvanced []uint64
+			if cursor == "" && page.NextCursor == "" {
+				revAdvanced = c.meta.putDir(ino, page.Entries, ts)
+				c.maybeSpawnReadDirPrefetch(page.Entries, startGen)
+			} else {
+				revAdvanced = c.meta.warmDirEntries(ino, page.Entries, ts)
+			}
+			for _, changedIno := range revAdvanced {
+				c.data.invalidateInode(changedIno)
+			}
+		}
+		return page, nil
+	}
+
+	if !isCacheCursor {
+		idx, perr := strconv.Atoi(cursor)
+		if perr != nil || idx < 0 {
+			return inofs.DirPage{}, inofs.ErrInvalid
+		}
+		startIdx = idx
+	}
+	entries, rerr := c.ReadDir(ctx, ino)
+	if rerr != nil {
+		return inofs.DirPage{}, rerr
+	}
+	return sliceDirPage(entries, startIdx, limit), nil
+}
+
+func (c *FS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
+	if c.Inner == nil {
+		return 0, inofs.ErrNoSys
+	}
+	return inofs.ForwardLseek(ctx, c.Inner, ino, offset, whence)
+}
+
+func (c *FS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+	if c.Inner == nil {
+		return 0, inofs.ErrNoSys
+	}
+	if srcOff < 0 || dstOff < 0 || length < 0 {
+		return 0, inofs.ErrInvalid
+	}
+	if length == 0 {
+		return 0, nil
+	}
+	c.cacheGen.Add(1)
+	c.bumpInodeExtGen(dstIno)
+	c.meta.bumpInoAttrMut(dstIno)
+	copied, err := inofs.ForwardCopyFileRange(ctx, c.Inner, srcIno, srcOff, dstIno, dstOff, length)
+	if copied > 0 || err != nil {
+		c.bumpInodeExtGen(dstIno)
+		c.meta.invalidateAttr(dstIno)
+		c.data.invalidateInode(dstIno)
+	}
+	c.cacheGen.Add(1)
+	return copied, err
+}
+
+/* Cached File Handle */
+
+type cachedFile struct {
+	fs         *FS
+	ino        uint64
+	inner      inofs.File
+	writable   bool
+	appendMode bool
+}
+
+func (f *cachedFile) Ino() uint64 { return f.ino }
+
+func (f *cachedFile) ReadAt(ctx context.Context, off int64, dst []byte) (int, error) {
+	return f.fs.ReadAt(ctx, f.ino, off, dst)
+}
+
+func (f *cachedFile) WriteAt(ctx context.Context, off int64, data []byte) (int, error) {
+	if !f.writable {
+		return 0, inofs.ErrAccess
+	}
+	casOpts, hasCAS := inofs.WriteCASFrom(ctx)
+	strictCAS := hasCAS && casOpts.Strict
+	f.fs.cacheGen.Add(1)
+	f.fs.bumpInodeExtGen(f.ino)
+	f.fs.meta.bumpInoAttrMut(f.ino)
+	n, err := f.inner.WriteAt(ctx, off, data)
+	f.fs.bumpInodeExtGen(f.ino)
+	f.fs.meta.invalidateAttr(f.ino)
+	if strictCAS || err != nil || n == 0 || f.appendMode {
+		f.fs.data.invalidateInode(f.ino)
+	} else {
+		f.fs.data.invalidateRange(f.ino, off, off+int64(n))
+	}
+	f.fs.cacheGen.Add(1)
+	return n, err
+}
+
+func (f *cachedFile) Flush(ctx context.Context) error {
+	return f.inner.Flush(ctx)
+}
+
+func (f *cachedFile) Fsync(ctx context.Context, dataSync bool) error {
+	return f.inner.Fsync(ctx, dataSync)
+}
+
+func (f *cachedFile) Release(ctx context.Context) error {
+	return f.inner.Release(ctx)
+}

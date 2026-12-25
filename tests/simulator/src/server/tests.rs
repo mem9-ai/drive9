@@ -1768,3 +1768,2129 @@ fn setmeta_conditional_atomic_and_concurrent_replacement() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn v2_post(addr: &str, auth: Option<&str>, op: &str, body: &Value) -> (u16, Value) {
+    let raw = serde_json::to_vec(body).unwrap();
+    let (st, _, b) = http(
+        addr,
+        req(
+            "POST",
+            &format!("/v2/meta/{op}"),
+            auth,
+            &[("Content-Type", "application/json")],
+            &raw,
+        ),
+        &raw,
+    );
+    (st, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+fn v2_get(addr: &str, auth: Option<&str>, path: &str, extra: &[(&str, &str)]) -> (u16, Value) {
+    let (st, _, b) = http(addr, req("GET", path, auth, extra, &[]), &[]);
+    (st, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+fn get_presigned_range(url: &str, start: i64, end: i64) -> (u16, Vec<u8>) {
+    let without = url.strip_prefix("http://").expect("http url");
+    let (host, path) = without.split_once('/').unwrap();
+    let range = format!("bytes={start}-{end}");
+    let (st, _, body) = http(
+        &format!("http://{host}"),
+        req("GET", &format!("/{path}"), None, &[("Range", &range)], &[]),
+        &[],
+    );
+    (st, body)
+}
+
+#[test]
+fn v2_meta_capabilities_errors_and_namespace_roundtrip() {
+    let dir = tmpdir("v2m-ns");
+    let server = Server::start_with_threshold(None, &dir, 1024).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    // Unauthorized -> 401 UNAUTHORIZED (13)
+    let (st, v) = v2_get(&addr, None, "/v2/meta/capabilities?view=main", &[]);
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (401, Some("UNAUTHORIZED"), Some(13)));
+    let (st, v) = v2_get(&addr, Some("bad-key"), "/v2/meta/capabilities", &[]);
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (401, Some("UNAUTHORIZED"), Some(13)));
+
+    // Capabilities OK
+    let (st, caps) = v2_get(&addr, Some(&auth), "/v2/meta/capabilities?view=main", &[]);
+    assert_eq!(st, 200);
+    assert_eq!(caps["root_id"], "root");
+    assert_eq!(caps["view"]["kind"], "main");
+    assert_eq!(caps["capabilities"]["inline_threshold"], 1024);
+    assert_eq!(caps["capabilities"]["copy_range"], true);
+    assert_eq!(caps["capabilities"]["lookup_rel_path"], true);
+
+    // Layer views -> 501 VIEW_NOT_IMPLEMENTED (38); bad params/fence/JSON -> 400 INVALID_ARGUMENT (22)
+    let (st, v) = v2_get(&addr, Some(&auth), "/v2/meta/capabilities?view=working&layer_id=l1", &[]);
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (501, Some("VIEW_NOT_IMPLEMENTED"), Some(38)));
+    let (st, v) = v2_get(&addr, Some(&auth), "/v2/meta/capabilities?view=published", &[]);
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (501, Some("VIEW_NOT_IMPLEMENTED"), Some(38)));
+    let (st, v) = v2_get(&addr, Some(&auth), "/v2/meta/capabilities?view=main&layer_id=x", &[]);
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (400, Some("INVALID_ARGUMENT"), Some(22)));
+    let (st, v) = v2_get(&addr, Some(&auth), "/v2/meta/capabilities", &[("X-FS-Layer-Fence", "1")]);
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (400, Some("INVALID_ARGUMENT"), Some(22)));
+
+    // Unknown field, null body, trailing tokens -> 400 INVALID_ARGUMENT (22)
+    for raw in [
+        r#"{"node_id":"root","extra":1}"#,
+        r#"{"node_id":"root"}{}"#,
+        "null",
+        "",
+    ] {
+        let (st, _, b) = http(
+            &addr,
+            req("POST", "/v2/meta/getattr", Some(&auth), &[("Content-Type", "application/json")], raw.as_bytes()),
+            raw.as_bytes(),
+        );
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (400, Some("INVALID_ARGUMENT"), Some(22)), "raw={raw}");
+    }
+
+    // Name > 255 -> 400 NAME_TOO_LONG (36)
+    let long_name = "a".repeat(256);
+    let (st, v) = v2_post(&addr, Some(&auth), "lookup", &json!({"parent_id":"root","name":long_name}));
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (400, Some("NAME_TOO_LONG"), Some(36)));
+
+    // mkdir + create (single & default extent) + symlink + readlink + lookup rel_path + readdir + batch-read
+    let (st, d) = v2_post(&addr, Some(&auth), "mkdir", &json!({"parent_id":"root","name":"dir","mode":0o750}));
+    assert_eq!(st, 200);
+    let dir_id = d["attr"]["node_id"].as_str().unwrap().to_string();
+    assert_eq!(d["attr"]["mode"], 0o750);
+    assert_eq!(d["attr"]["nlink"], 2);
+
+    let (st, f1) = v2_post(&addr, Some(&auth), "create", &json!({
+        "parent_id": dir_id,
+        "name": "a.txt",
+        "layout": "single",
+        "exclusive": true,
+        "initial_inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"hello"),
+        "content_type": "text/plain"
+    }));
+    assert_eq!(st, 200);
+    let f1_id = f1["attr"]["node_id"].as_str().unwrap().to_string();
+    assert_eq!(f1["attr"]["storage_type"], "db9");
+    assert_eq!(f1["attr"]["size"], 5);
+
+    // Default layout is extent
+    let (st, f2) = v2_post(&addr, Some(&auth), "create", &json!({"parent_id":dir_id,"name":"e.bin","exclusive":true}));
+    assert_eq!(st, 200);
+    let f2_id = f2["attr"]["node_id"].as_str().unwrap().to_string();
+    assert_eq!(f2["attr"]["storage_type"], "extent");
+    assert_eq!(f2["attr"]["content_layout"], "extent");
+
+    // Non-exclusive create on existing with mismatched layout -> 409 LAYOUT_CONFLICT
+    let (st, v) = v2_post(&addr, Some(&auth), "create", &json!({"parent_id":dir_id,"name":"e.bin","layout":"single","exclusive":false}));
+    assert_eq!((st, v["code"].as_str(), v["remedy"].as_str()), (409, Some("LAYOUT_CONFLICT"), Some("use_compatible_write_mode")));
+
+    // Symlink + readlink (and non-symlink -> 400)
+    let (st, sym) = v2_post(&addr, Some(&auth), "symlink", &json!({"parent_id":dir_id,"name":"s","target":"./a.txt"}));
+    assert_eq!(st, 200);
+    let sym_id = sym["attr"]["node_id"].as_str().unwrap().to_string();
+    let (st, rl) = v2_post(&addr, Some(&auth), "readlink", &json!({"node_id":sym_id}));
+    assert_eq!((st, rl["target"].as_str()), (200, Some("./a.txt")));
+    let (st, v) = v2_post(&addr, Some(&auth), "readlink", &json!({"node_id":f1_id}));
+    assert_eq!((st, v["code"].as_str()), (400, Some("INVALID_ARGUMENT")));
+
+    // lookup rel_path returns full chain
+    let (st, lkp) = v2_post(&addr, Some(&auth), "lookup", &json!({"parent_id":"root","rel_path":"dir/a.txt"}));
+    assert_eq!(st, 200);
+    assert_eq!(lkp["attr"]["node_id"], f1_id);
+    assert_eq!(lkp["chain"].as_array().unwrap().len(), 2);
+
+    // Paginated readdir sorted by name + NOT_A_DIRECTORY on file
+    let (st, p1) = v2_post(&addr, Some(&auth), "readdir", &json!({"dir_id":dir_id,"limit":2,"include_attrs":true}));
+    assert_eq!(st, 200);
+    let e1: Vec<&str> = p1["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(e1, vec!["a.txt", "e.bin"]);
+    let cur = p1["next_cursor"].as_str().unwrap();
+    assert_eq!(cur, "e.bin");
+    let (st, p2) = v2_post(&addr, Some(&auth), "readdir", &json!({"dir_id":dir_id,"cursor":cur,"limit":2,"include_attrs":true}));
+    assert_eq!(st, 200);
+    let e2: Vec<&str> = p2["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(e2, vec!["s"]);
+    assert_eq!(p2["next_cursor"], "");
+    let (st, v) = v2_post(&addr, Some(&auth), "readdir", &json!({"dir_id":f1_id}));
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (409, Some("NOT_A_DIRECTORY"), Some(20)));
+
+    // batch-read: OK, NOT_INLINE (extent + dir), NOT_FOUND
+    let (st, br) = v2_post(&addr, Some(&auth), "batch-read", &json!({"node_ids":[f1_id, f2_id, dir_id, "missing"]}));
+    assert_eq!(st, 200);
+    let items = br["items"].as_array().unwrap();
+    assert_eq!(items[0]["status"], "OK");
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(items[0]["inline_data_base64"].as_str().unwrap()).unwrap(), b"hello");
+    assert_eq!(items[1]["status"], "NOT_INLINE");
+    assert_eq!(items[2]["status"], "NOT_INLINE");
+    assert_eq!(items[3]["status"], "NOT_FOUND");
+
+    // setattr tags set & explicit {} clear; metadata-only preserves revision
+    let (st, sa) = v2_post(&addr, Some(&auth), "setattr", &json!({"node_id":f1_id,"mode":0o600,"mtime_ms":1700000000123i64,"tags":{"k":"v"}}));
+    assert_eq!(st, 200);
+    assert_eq!(sa["attr"]["revision"], 1);
+    assert_eq!(sa["attr"]["mode"], 0o600);
+    assert_eq!(sa["attr"]["mtime_ms"], 1700000000123i64);
+    assert_eq!(sa["attr"]["tags"]["k"], "v");
+    let (st, sa2) = v2_post(&addr, Some(&auth), "setattr", &json!({"node_id":f1_id,"tags":{}}));
+    assert_eq!(st, 200);
+    assert!(sa2["attr"].get("tags").is_none());
+    let (st, ga) = v2_post(&addr, Some(&auth), "getattr", &json!({"node_id":f1_id,"include_tags":true}));
+    assert_eq!(st, 200);
+    assert!(ga["attr"].get("tags").is_none());
+
+    // unlink / rmdir error paths
+    let (st, v) = v2_post(&addr, Some(&auth), "unlink", &json!({"parent_id":"root","name":"dir"}));
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (409, Some("IS_A_DIRECTORY"), Some(21)));
+    let (st, v) = v2_post(&addr, Some(&auth), "rmdir", &json!({"parent_id":"root","name":"dir"}));
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (409, Some("NOT_EMPTY"), Some(39)));
+    let (st, v) = v2_post(&addr, Some(&auth), "rmdir", &json!({"parent_id":dir_id,"name":"a.txt"}));
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (409, Some("NOT_A_DIRECTORY"), Some(20)));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_meta_hardlink_master_unlink_preserves_inode_and_extent_data() {
+    let dir = tmpdir("v2m-hl");
+    let server = Server::start_with_threshold(None, &dir, 1024).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let (st, f) = v2_post(&addr, Some(&auth), "create", &json!({"parent_id":"root","name":"orig.ext","layout":"extent","exclusive":true}));
+    assert_eq!(st, 200);
+    let node_id = f["attr"]["node_id"].as_str().unwrap().to_string();
+
+    let payload = b"hardlink-extent-payload";
+    let digest = hex::encode(sha2::Sha256::digest(payload));
+    let (st, plan) = v2_post(&addr, Some(&auth), "alloc-write", &json!({
+        "node_id": node_id,
+        "expected_revision": 1,
+        "new_size": payload.len(),
+        "blocks": [{"chunk":0,"off":0,"size":payload.len(),"sha256":digest}]
+    }));
+    assert_eq!(st, 200);
+    let blk = &plan["blocks"][0];
+    put_presigned(blk["url"].as_str().unwrap(), &blk["headers"], payload);
+    let (st, _) = v2_post(&addr, Some(&auth), "commit-write", &json!({
+        "node_id": node_id,
+        "mode": "patch_extent",
+        "expected_revision": 1,
+        "upload_id": plan["upload_id"],
+        "new_size": payload.len(),
+        "slices": [{"chunk":0,"off":0,"len":payload.len(),"boff":0,"block_key":blk["block_key"],"block_size":payload.len()}]
+    }));
+    assert_eq!(st, 200);
+
+    // Create hardlink alias and unlink original master.
+    let (st, lk) = v2_post(&addr, Some(&auth), "link", &json!({"src_node_id":node_id,"dst_parent_id":"root","dst_name":"peer.ext"}));
+    assert_eq!(st, 200);
+    assert_eq!(lk["attr"]["node_id"], node_id);
+    assert_eq!(lk["attr"]["nlink"], 2);
+
+    let (st, _) = v2_post(&addr, Some(&auth), "unlink", &json!({"parent_id":"root","name":"orig.ext","expected_node_id":node_id}));
+    assert_eq!(st, 200);
+
+    // Inode ID, revision, nlink=1, and extent blocks must all survive on peer.ext!
+    let (st, ga) = v2_post(&addr, Some(&auth), "getattr", &json!({"node_id":node_id}));
+    assert_eq!(st, 200);
+    assert_eq!(ga["attr"]["node_id"], node_id);
+    assert_eq!(ga["attr"]["nlink"], 1);
+    assert_eq!(ga["attr"]["revision"], 2);
+
+    let (st, _, raw) = http(&addr, req("GET", "/v1/fs/peer.ext", Some(&auth), &[], &[]), &[]);
+    assert_eq!((st, raw.as_slice()), (200, payload.as_slice()));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_meta_alloc_idempotency_packed_slices_and_promotions() {
+    let dir = tmpdir("v2m-promo");
+    let server = Server::start_with_threshold(None, &dir, 128).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    // 1. Packed multi-slice block (non-zero boff) + idempotency + refresh + post-commit recovery
+    let (st, ef) = v2_post(&addr, Some(&auth), "create", &json!({"parent_id":"root","name":"packed.ext","layout":"extent","exclusive":true}));
+    assert_eq!(st, 200);
+    let eid = ef["attr"]["node_id"].as_str().unwrap().to_string();
+
+    let packed = b"AAAAABBBBB";
+    let sha = hex::encode(sha2::Sha256::digest(packed));
+    let alloc_body = json!({
+        "node_id": eid,
+        "expected_revision": 1,
+        "new_size": 105,
+        "idempotency_key": "idem-packed-1",
+        "blocks": [{"chunk":0,"off":0,"size":packed.len(),"sha256":sha}]
+    });
+    let (st, plan) = v2_post(&addr, Some(&auth), "alloc-write", &alloc_body);
+    assert_eq!(st, 200);
+    let uid = plan["upload_id"].as_str().unwrap().to_string();
+
+    // Idempotency conflict on mismatched new_size
+    let (st, err) = v2_post(&addr, Some(&auth), "alloc-write", &json!({
+        "node_id": eid,
+        "expected_revision": 1,
+        "new_size": 106,
+        "idempotency_key": "idem-packed-1",
+        "blocks": [{"chunk":0,"off":0,"size":packed.len(),"sha256":sha}]
+    }));
+    assert_eq!((st, err["code"].as_str(), err["errno"].as_i64()), (409, Some("IDEMPOTENCY_CONFLICT"), Some(22)));
+
+    // Refresh unauthorized block -> 429 BUDGET_EXCEEDED; authorized -> 200
+    let (st, err) = v2_post(&addr, Some(&auth), "alloc-write/refresh", &json!({
+        "node_id": eid, "upload_id": uid, "blocks": [{"sha256": "0".repeat(64)}]
+    }));
+    assert_eq!((st, err["code"].as_str(), err["errno"].as_i64()), (429, Some("BUDGET_EXCEEDED"), Some(28)));
+    let (st, ref_plan) = v2_post(&addr, Some(&auth), "alloc-write/refresh", &json!({
+        "node_id": eid, "upload_id": uid, "blocks": [{"sha256": sha}]
+    }));
+    assert_eq!(st, 200);
+    let rblk = &ref_plan["blocks"][0];
+    put_presigned(rblk["url"].as_str().unwrap(), &rblk["headers"], packed);
+
+    let commit_body = json!({
+        "node_id": eid,
+        "mode": "patch_extent",
+        "expected_revision": 1,
+        "upload_id": uid,
+        "new_size": 105,
+        "slices": [
+            {"chunk":0,"off":0,"len":5,"boff":0,"block_key":format!("x/{sha}"),"block_size":10},
+            {"chunk":0,"off":100,"len":5,"boff":5,"block_key":format!("x/{sha}"),"block_size":10}
+        ]
+    });
+    let (st, c1) = v2_post(&addr, Some(&auth), "commit-write", &commit_body);
+    assert_eq!((st, c1["committed_revision"].as_i64()), (200, Some(2)));
+    assert!(c1["attr"].is_object());
+
+    // Refresh after commit -> 410 UPLOAD_EXPIRED
+    let (st, err) = v2_post(&addr, Some(&auth), "alloc-write/refresh", &json!({
+        "node_id": eid, "upload_id": uid, "blocks": [{"sha256": sha}]
+    }));
+    assert_eq!((st, err["code"].as_str(), err["errno"].as_i64()), (410, Some("UPLOAD_EXPIRED"), Some(116)));
+
+    // Verify packed slices via read-plan (data + hole + data with boff=5)
+    let (st, rp) = v2_post(&addr, Some(&auth), "read-plan", &json!({"node_id":eid,"offset":0,"length":105}));
+    assert_eq!(st, 200);
+    let exts = rp["extents"].as_array().unwrap();
+    assert_eq!(exts.len(), 3);
+    assert_eq!((exts[0]["is_hole"].as_bool(), exts[0]["object_offset"].as_i64(), exts[0]["length"].as_i64()), (Some(false), Some(0), Some(5)));
+    assert_eq!((exts[1]["is_hole"].as_bool(), exts[1]["length"].as_i64()), (Some(true), Some(95)));
+    assert_eq!((exts[2]["is_hole"].as_bool(), exts[2]["object_offset"].as_i64(), exts[2]["length"].as_i64()), (Some(false), Some(5), Some(5)));
+    let (gst, gbytes) = get_presigned_range(exts[2]["url"].as_str().unwrap(), 5, 9);
+    assert_eq!((gst, gbytes.as_slice()), (206, b"BBBBB".as_slice()));
+
+    // Advance revision to 3 via setattr, then retry original commit -> attr must be None, committed_revision == 2!
+    let (st, _) = v2_post(&addr, Some(&auth), "setattr", &json!({"node_id":eid,"expected_revision":2,"size":106}));
+    assert_eq!(st, 200);
+    let (st, rec) = v2_post(&addr, Some(&auth), "commit-write", &commit_body);
+    assert_eq!((st, rec["committed_revision"].as_i64()), (200, Some(2)));
+    assert!(rec.get("attr").is_none());
+
+    // Post-commit alloc-write replay returns committed_revision=2, and mismatched replay returns IDEMPOTENCY_CONFLICT.
+    let (st, rep) = v2_post(&addr, Some(&auth), "alloc-write", &alloc_body);
+    assert_eq!((st, rep["committed_revision"].as_i64()), (200, Some(2)));
+    let (st, err) = v2_post(&addr, Some(&auth), "alloc-write", &json!({
+        "node_id": eid,
+        "expected_revision": 1,
+        "new_size": 999,
+        "idempotency_key": "idem-packed-1",
+        "blocks": [{"chunk":0,"off":0,"size":packed.len(),"sha256":sha}]
+    }));
+    assert_eq!((st, err["code"].as_str()), (409, Some("IDEMPOTENCY_CONFLICT")));
+
+    // 2. db9 -> extent promotion on oversize setattr(size), preserving node_id and prefix bytes
+    let (st, df) = v2_post(&addr, Some(&auth), "create", &json!({
+        "parent_id": "root",
+        "name": "grow.bin",
+        "layout": "single",
+        "exclusive": true,
+        "initial_inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"hi")
+    }));
+    assert_eq!(st, 200);
+    let did = df["attr"]["node_id"].as_str().unwrap().to_string();
+    let (st, grown) = v2_post(&addr, Some(&auth), "setattr", &json!({"node_id":did,"expected_revision":1,"size":200}));
+    assert_eq!(st, 200);
+    assert_eq!(grown["attr"]["node_id"], did);
+    assert_eq!(grown["attr"]["storage_type"], "extent");
+    assert_eq!(grown["attr"]["content_layout"], "extent");
+    assert_eq!(grown["attr"]["revision"], 2);
+    let (st, _, raw) = http(&addr, req("GET", "/v1/fs/grow.bin", Some(&auth), &[], &[]), &[]);
+    let mut want = b"hi".to_vec();
+    want.resize(200, 0);
+    assert_eq!((st, raw), (200, want));
+
+    // 3. s3/single -> extent promotion via patch_extent, and s3/single -> db9 via replace_inline
+    let s3_data = vec![b'S'; 256]; // > inline_threshold (128) -> s3/single
+    let (st, _, _) = http(&addr, req("PUT", "/v1/fs/s3file.bin", Some(&auth), &[], &s3_data), &s3_data);
+    assert_eq!(st, 200);
+    let (st, lkp) = v2_post(&addr, Some(&auth), "lookup", &json!({"parent_id":"root","name":"s3file.bin"}));
+    assert_eq!(st, 200);
+    let s3_id = lkp["attr"]["node_id"].as_str().unwrap().to_string();
+    assert_eq!(lkp["attr"]["storage_type"], "s3");
+
+    let patch = b"XYZ";
+    let psha = hex::encode(sha2::Sha256::digest(patch));
+    let (st, pplan) = v2_post(&addr, Some(&auth), "alloc-write", &json!({
+        "node_id": s3_id, "expected_revision": 1, "new_size": 256,
+        "blocks": [{"chunk":0,"off":10,"size":3,"sha256":psha}]
+    }));
+    assert_eq!(st, 200);
+    put_presigned(pplan["blocks"][0]["url"].as_str().unwrap(), &pplan["blocks"][0]["headers"], patch);
+    let (st, pdone) = v2_post(&addr, Some(&auth), "commit-write", &json!({
+        "node_id": s3_id, "mode": "patch_extent", "expected_revision": 1,
+        "upload_id": pplan["upload_id"], "new_size": 256,
+        "slices": [{"chunk":0,"off":10,"len":3,"boff":0,"block_key":format!("x/{psha}"),"block_size":3}]
+    }));
+    assert_eq!(st, 200);
+    assert_eq!(pdone["attr"]["storage_type"], "extent");
+    let (st, _, raw) = http(&addr, req("GET", "/v1/fs/s3file.bin", Some(&auth), &[], &[]), &[]);
+    let mut want_s3 = vec![b'S'; 256];
+    want_s3[10..13].copy_from_slice(b"XYZ");
+    assert_eq!((st, raw), (200, want_s3));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_meta_rename_preconditions_copy_range_and_inode_sse() {
+    let dir = tmpdir("v2m-ren-sse");
+    let server = Server::start_with_threshold(None, &dir, 1024).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    // Connect live SSE reader with since=0 and wait for initial heartbeat.
+    let mut sse = TcpStream::connect(addr.trim_start_matches("http://")).unwrap();
+    sse.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sse.write_all(
+        format!("GET /v1/events?since=0 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {auth}\r\n\r\n").as_bytes(),
+    )
+    .unwrap();
+    let mut init_buf = String::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = sse.read(&mut chunk).unwrap();
+        init_buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+        if init_buf.contains("event: heartbeat") {
+            break;
+        }
+    }
+
+    // Create directories and files to exercise rename-file, rename-dir, copy-range, and SSE fields.
+    let (_, d1) = v2_post(&addr, Some(&auth), "mkdir", &json!({"parent_id":"root","name":"d1"}));
+    let d1_id = d1["attr"]["node_id"].as_str().unwrap().to_string();
+    let (_, d1_child) = v2_post(&addr, Some(&auth), "mkdir", &json!({"parent_id":d1_id,"name":"sub"}));
+    let d1_child_id = d1_child["attr"]["node_id"].as_str().unwrap().to_string();
+
+    // Moving directory into own descendant -> 400 INVALID_ARGUMENT (22)
+    let (st, v) = v2_post(&addr, Some(&auth), "rename-dir", &json!({
+        "src_parent_id": "root", "src_name": "d1",
+        "dst_parent_id": d1_child_id, "dst_name": "loop"
+    }));
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (400, Some("INVALID_ARGUMENT"), Some(22)));
+
+    // Rename-file noreplace + same-dentry no-op + distinct hardlink conflict + CAS replace
+    let (_, f_src) = v2_post(&addr, Some(&auth), "create", &json!({
+        "parent_id": d1_id, "name": "src", "layout": "single", "exclusive": true,
+        "initial_inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"SRC")
+    }));
+    let src_id = f_src["attr"]["node_id"].as_str().unwrap().to_string();
+    let (_, f_dst) = v2_post(&addr, Some(&auth), "create", &json!({
+        "parent_id": d1_id, "name": "dst", "layout": "single", "exclusive": true,
+        "initial_inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"DST")
+    }));
+    let dst_id = f_dst["attr"]["node_id"].as_str().unwrap().to_string();
+    let (st, _) = v2_post(&addr, Some(&auth), "link", &json!({"src_node_id":src_id,"dst_parent_id":d1_id,"dst_name":"hl"}));
+    assert_eq!(st, 200);
+
+    let (st, _) = v2_post(&addr, Some(&auth), "rename-file", &json!({
+        "src_parent_id": d1_id, "src_name": "src", "dst_parent_id": d1_id, "dst_name": "src", "noreplace": true
+    }));
+    assert_eq!(st, 200);
+    let (st, v) = v2_post(&addr, Some(&auth), "rename-file", &json!({
+        "src_parent_id": d1_id, "src_name": "src", "dst_parent_id": d1_id, "dst_name": "hl", "noreplace": true
+    }));
+    assert_eq!((st, v["code"].as_str(), v["errno"].as_i64()), (409, Some("ALREADY_EXISTS"), Some(17)));
+
+    let (st, _) = v2_post(&addr, Some(&auth), "rename-file", &json!({
+        "src_parent_id": d1_id, "src_name": "src", "dst_parent_id": d1_id, "dst_name": "dst",
+        "expected_src_node_id": src_id, "expected_dst_node_id": dst_id, "expected_dst_revision": 1
+    }));
+    assert_eq!(st, 200);
+
+    // copy-range: s3/single source -> 409 LAYOUT_CONFLICT with remedy="use_client_copy"
+    let big = vec![b'B'; 2048];
+    let (st, _, _) = http(&addr, req("PUT", "/v1/fs/s3src.bin", Some(&auth), &[], &big), &big);
+    assert_eq!(st, 200);
+    let (_, s3_lkp) = v2_post(&addr, Some(&auth), "lookup", &json!({"parent_id":"root","name":"s3src.bin"}));
+    let s3_src_id = s3_lkp["attr"]["node_id"].as_str().unwrap().to_string();
+    let (_, ext_dst) = v2_post(&addr, Some(&auth), "create", &json!({"parent_id":"root","name":"crdst.ext","layout":"extent","exclusive":true}));
+    let ext_dst_id = ext_dst["attr"]["node_id"].as_str().unwrap().to_string();
+    let (st, v) = v2_post(&addr, Some(&auth), "copy-range", &json!({
+        "src_node_id": s3_src_id, "dst_node_id": ext_dst_id, "src_offset": 0, "dst_offset": 0, "length": 16
+    }));
+    assert_eq!((st, v["code"].as_str(), v["remedy"].as_str()), (409, Some("LAYOUT_CONFLICT"), Some("use_client_copy")));
+
+    // copy-range: extent -> extent overlapping self-copy
+    let (_, ext_src) = v2_post(&addr, Some(&auth), "create", &json!({"parent_id":"root","name":"crself.ext","layout":"extent","exclusive":true}));
+    let ext_src_id = ext_src["attr"]["node_id"].as_str().unwrap().to_string();
+    let seg = b"ABCDEFGH";
+    let sha = hex::encode(sha2::Sha256::digest(seg));
+    let (_, p) = v2_post(&addr, Some(&auth), "alloc-write", &json!({
+        "node_id": ext_src_id, "expected_revision": 1, "new_size": 8,
+        "blocks": [{"chunk":0,"off":0,"size":8,"sha256":sha}]
+    }));
+    put_presigned(p["blocks"][0]["url"].as_str().unwrap(), &p["blocks"][0]["headers"], seg);
+    let (st, _) = v2_post(&addr, Some(&auth), "commit-write", &json!({
+        "node_id": ext_src_id, "mode": "patch_extent", "expected_revision": 1,
+        "upload_id": p["upload_id"], "new_size": 8,
+        "slices": [{"chunk":0,"off":0,"len":8,"boff":0,"block_key":format!("x/{sha}"),"block_size":8}]
+    }));
+    assert_eq!(st, 200);
+    let (st, cr) = v2_post(&addr, Some(&auth), "copy-range", &json!({
+        "src_node_id": ext_src_id, "dst_node_id": ext_src_id, "src_offset": 0, "dst_offset": 4, "length": 8
+    }));
+    assert_eq!((st, cr["copied_bytes"].as_i64()), (200, Some(8)));
+    assert!(cr["event_seq"].as_i64().unwrap() > 0);
+    let (st, _, raw) = http(&addr, req("GET", "/v1/fs/crself.ext", Some(&auth), &[], &[]), &[]);
+    assert_eq!((st, raw.as_slice()), (200, b"ABCDABCDEFGH".as_slice()));
+
+    // Verify inode-aware SSE frames were emitted with node_id, parent_node_id, and event_meta!
+    let mut live_sse = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        match sse.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                live_sse.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                if live_sse.contains("/crself.ext") && live_sse.contains(&dst_id) {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(live_sse.contains(&format!("\"node_id\":\"{d1_id}\"")), "missing mkdir node_id:\n{live_sse}");
+    assert!(live_sse.contains("\"parent_node_id\":\"root\""), "missing root parent_node_id:\n{live_sse}");
+    assert!(live_sse.contains(&format!("\"replaced_node_id\":\"{dst_id}\"")), "missing rename replaced_node_id:\n{live_sse}");
+    assert!(live_sse.contains("\"src_name\":\"src\"") && live_sse.contains("\"dst_name\":\"dst\""), "missing rename event_meta names:\n{live_sse}");
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_workspace_overlay_populates_size_bytes_from_content() {
+    let dir = tmpdir("git-ws-overlay-size");
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let create_body = serde_json::to_vec(&json!({
+        "root_path": "/repos/overlay-size",
+        "repo_url": "file:///tmp/fixture.git",
+        "branch_name": "main",
+        "base_commit": "1111111111111111111111111111111111111111",
+        "head_commit": "1111111111111111111111111111111111111111",
+        "mode": "fast"
+    }))
+    .unwrap();
+    let (st, _, wb) = http(
+        &addr,
+        req("POST", "/v1/git-workspaces", Some(&auth), &[], &create_body),
+        &create_body,
+    );
+    assert_eq!(st, 200);
+    let wid = serde_json::from_slice::<Value>(&wb).unwrap()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Omitted size_bytes is populated from decoded base64 inline content.
+    let payload = b"staged-fast\n";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+    let post_body = serde_json::to_vec(&json!({
+        "path": "staged.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "content": b64,
+    }))
+    .unwrap();
+    let (st, _, pb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &post_body,
+        ),
+        &post_body,
+    );
+    assert_eq!(st, 200);
+    let pv: Value = serde_json::from_slice(&pb).unwrap();
+    assert_eq!(pv["size_bytes"].as_i64(), Some(payload.len() as i64));
+
+    // Verify GET /overlay?path=... and GET /overlay both return the populated size_bytes.
+    let (st, _, gb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay?path=staged.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let gv: Value = serde_json::from_slice(&gb).unwrap();
+    assert_eq!(gv["size_bytes"].as_i64(), Some(payload.len() as i64));
+    assert_eq!(gv["content"].as_str(), Some(b64.as_str()));
+
+    let (st, _, lb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let lv: Value = serde_json::from_slice(&lb).unwrap();
+    let entries = lv["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["path"].as_str(), Some("staged.txt"));
+    assert_eq!(entries[0]["size_bytes"].as_i64(), Some(payload.len() as i64));
+
+    // 2. Explicit size_bytes == 0 with inline content also gets populated.
+    let zero_body = serde_json::to_vec(&json!({
+        "path": "zero-size.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "size_bytes": 0,
+        "content": b64,
+    }))
+    .unwrap();
+    let (st, _, zb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &zero_body,
+        ),
+        &zero_body,
+    );
+    assert_eq!(st, 200);
+    let zv: Value = serde_json::from_slice(&zb).unwrap();
+    assert_eq!(zv["size_bytes"].as_i64(), Some(payload.len() as i64));
+
+    // 3. Explicit non-zero size_bytes is preserved (e.g., remote S3 overlay entry).
+    let remote_body = serde_json::to_vec(&json!({
+        "path": "large.bin",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "size_bytes": 4096,
+    }))
+    .unwrap();
+    let (st, _, rb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &remote_body,
+        ),
+        &remote_body,
+    );
+    assert_eq!(st, 200);
+    let rv: Value = serde_json::from_slice(&rb).unwrap();
+    assert_eq!(rv["size_bytes"].as_i64(), Some(4096));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_workspace_overlay_pagination() {
+    let dir = tmpdir("git-ws-overlay-pages");
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let create_body = serde_json::to_vec(&json!({
+        "root_path": "/repos/overlay-pages",
+        "repo_url": "file:///tmp/fixture.git",
+        "branch_name": "main",
+        "base_commit": "2222222222222222222222222222222222222222",
+        "head_commit": "2222222222222222222222222222222222222222",
+        "mode": "fast"
+    }))
+    .unwrap();
+    let (st, _, wb) = http(
+        &addr,
+        req("POST", "/v1/git-workspaces", Some(&auth), &[], &create_body),
+        &create_body,
+    );
+    assert_eq!(st, 200);
+    let wid = serde_json::from_slice::<Value>(&wb).unwrap()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Seed 201 overlay entries in reverse order so ORDER BY path is exercised too.
+    let b64 = base64::engine::general_purpose::STANDARD.encode(b"x");
+    for i in (0..201).rev() {
+        let post_body = serde_json::to_vec(&json!({
+            "path": format!("entry-{i:03}.txt"),
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": b64,
+        }))
+        .unwrap();
+        let (st, _, _) = http(
+            &addr,
+            req(
+                "POST",
+                &format!("/v1/git-workspaces/{wid}/overlay"),
+                Some(&auth),
+                &[],
+                &post_body,
+            ),
+            &post_body,
+        );
+        assert_eq!(st, 200);
+    }
+
+    // Default page size (200): page 1 has 200 entries + next_after, page 2 has 1 entry + no next_after.
+    let (st, _, p1b) = http(
+        &addr,
+        req("GET", &format!("/v1/git-workspaces/{wid}/overlay"), Some(&auth), &[], &[]),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let p1: Value = serde_json::from_slice(&p1b).unwrap();
+    let p1_entries = p1["entries"].as_array().unwrap();
+    assert_eq!(p1_entries.len(), 200);
+    assert_eq!(p1_entries[0]["path"].as_str(), Some("entry-000.txt"));
+    assert_eq!(p1_entries[199]["path"].as_str(), Some("entry-199.txt"));
+    assert_eq!(p1["next_after"].as_str(), Some("entry-199.txt"));
+
+    let (st, _, p2b) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay?after=entry-199.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let p2: Value = serde_json::from_slice(&p2b).unwrap();
+    let p2_entries = p2["entries"].as_array().unwrap();
+    assert_eq!(p2_entries.len(), 1);
+    assert_eq!(p2_entries[0]["path"].as_str(), Some("entry-200.txt"));
+    assert!(p2.get("next_after").is_none(), "final page must omit next_after: {p2}");
+
+    // Custom limit=50 walks all 201 entries in 5 pages.
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        pages += 1;
+        let path = match &cursor {
+            Some(c) => format!("/v1/git-workspaces/{wid}/overlay?limit=50&after={c}"),
+            None => format!("/v1/git-workspaces/{wid}/overlay?limit=50"),
+        };
+        let (st, _, pb) = http(&addr, req("GET", &path, Some(&auth), &[], &[]), &[]);
+        assert_eq!(st, 200);
+        let pv: Value = serde_json::from_slice(&pb).unwrap();
+        for e in pv["entries"].as_array().unwrap() {
+            collected.push(e["path"].as_str().unwrap().to_string());
+        }
+        match pv.get("next_after").and_then(Value::as_str) {
+            Some(next) => cursor = Some(next.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 5);
+    assert_eq!(collected.len(), 201);
+    for (i, got) in collected.iter().enumerate() {
+        assert_eq!(got, &format!("entry-{i:03}.txt"));
+    }
+
+    // Over-max limit clamps to 1000 (returns all 201 entries in one page); invalid limits return 400.
+    let (st, _, allb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay?limit=2000"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let allv: Value = serde_json::from_slice(&allb).unwrap();
+    assert_eq!(allv["entries"].as_array().unwrap().len(), 201);
+    assert!(allv.get("next_after").is_none());
+
+    for bad in ["0", "-5", "abc"] {
+        let (st, _, _) = http(
+            &addr,
+            req(
+                "GET",
+                &format!("/v1/git-workspaces/{wid}/overlay?limit={bad}"),
+                Some(&auth),
+                &[],
+                &[],
+            ),
+            &[],
+        );
+        assert_eq!(st, 400, "limit={bad} must return 400");
+    }
+
+    // Form-encoded space in after cursor (+ and %20) works seamlessly with Go url.Values.Encode().
+    for name in [" a.txt", "a.txt"] {
+        let post_body = serde_json::to_vec(&json!({
+            "path": name,
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": b64,
+        }))
+        .unwrap();
+        let (st, _, _) = http(
+            &addr,
+            req(
+                "POST",
+                &format!("/v1/git-workspaces/{wid}/overlay"),
+                Some(&auth),
+                &[],
+                &post_body,
+            ),
+            &post_body,
+        );
+        assert_eq!(st, 200);
+    }
+    let (st, _, sb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay?limit=1"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let sv: Value = serde_json::from_slice(&sb).unwrap();
+    assert_eq!(sv["entries"][0]["path"].as_str(), Some(" a.txt"));
+    assert_eq!(sv["next_after"].as_str(), Some(" a.txt"));
+
+    let (st, _, sb2) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay?limit=1&after=+a.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let sv2: Value = serde_json::from_slice(&sb2).unwrap();
+    assert_eq!(sv2["entries"][0]["path"].as_str(), Some("a.txt"));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_workspace_overlay_atomic_rename_and_status() {
+    let dir = tmpdir("git-ws-overlay-rename");
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let create_body = serde_json::to_vec(&json!({
+        "root_path": "/repos/overlay-rename",
+        "repo_url": "file:///tmp/fixture.git",
+        "branch_name": "main",
+        "base_commit": "3333333333333333333333333333333333333333",
+        "head_commit": "3333333333333333333333333333333333333333",
+        "mode": "fast"
+    }))
+    .unwrap();
+    let (st, _, wb) = http(
+        &addr,
+        req("POST", "/v1/git-workspaces", Some(&auth), &[], &create_body),
+        &create_body,
+    );
+    assert_eq!(st, 200);
+    let wid = serde_json::from_slice::<Value>(&wb).unwrap()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Seed src.txt in overlay.
+    let src_b64 = base64::engine::general_purpose::STANDARD.encode(b"src-content");
+    let seed_body = serde_json::to_vec(&json!({
+        "path": "src.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "content": src_b64,
+    }))
+    .unwrap();
+    let (st, _, sb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &seed_body,
+        ),
+        &seed_body,
+    );
+    assert_eq!(st, 200);
+    let src_seeded: Value = serde_json::from_slice(&sb).unwrap();
+    let src_updated_at = src_seeded["updated_at"].as_str().unwrap().to_string();
+    let src_checksum = src_seeded["checksum_sha256"].as_str().unwrap().to_string();
+    assert!(!src_checksum.is_empty());
+
+    // 1. GET status before rename reports committed=false.
+    let (st, _, stb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename?op_id=op-1&src_path=src.txt&dst_path=dst.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let stv: Value = serde_json::from_slice(&stb).unwrap();
+    assert_eq!(stv["committed"].as_bool(), Some(false));
+    assert!(stv.get("src_entry").is_none());
+
+    // 2. Validation rejections -> 400.
+    for bad_req in [
+        json!({
+            "op_id": "bad:id",
+            "src_path": "src.txt",
+            "dst_path": "dst.txt",
+            "dst_entry": {"path": "dst.txt", "op": "upsert", "kind": "file", "content": src_b64}
+        }),
+        json!({
+            "op_id": "bad id",
+            "src_path": "src.txt",
+            "dst_path": "dst.txt",
+            "dst_entry": {"path": "dst.txt", "op": "upsert", "kind": "file", "content": src_b64}
+        }),
+        json!({
+            "op_id": "op-same",
+            "src_path": "src.txt",
+            "dst_path": "src.txt",
+            "dst_entry": {"path": "src.txt", "op": "upsert", "kind": "file", "content": src_b64}
+        }),
+        json!({
+            "op_id": "op-wo",
+            "src_path": "src.txt",
+            "dst_path": "dst.txt",
+            "dst_entry": {"path": "dst.txt", "op": "whiteout", "kind": "file"}
+        }),
+    ] {
+        let body = serde_json::to_vec(&bad_req).unwrap();
+        let (st, _, _) = http(
+            &addr,
+            req(
+                "POST",
+                &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+                Some(&auth),
+                &[],
+                &body,
+            ),
+            &body,
+        );
+        assert_eq!(st, 400, "expected 400 for {bad_req}");
+    }
+
+    // 3. Precondition mismatches -> 409 with exact source/destination error messages.
+    let bad_src_pre = serde_json::to_vec(&json!({
+        "op_id": "op-src-mismatch",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "dst_entry": {"path": "dst.txt", "op": "upsert", "kind": "file", "mode": "100644", "content": src_b64},
+        "expected_src": {"exists": true, "op": "upsert", "checksum_sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+        "expected_dst": {"exists": false},
+    }))
+    .unwrap();
+    let (st, _, eb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &bad_src_pre,
+        ),
+        &bad_src_pre,
+    );
+    assert_eq!(st, 409);
+    assert!(
+        String::from_utf8_lossy(&eb).contains("source precondition failed"),
+        "unexpected error body: {}",
+        String::from_utf8_lossy(&eb)
+    );
+
+    let bad_dst_pre = serde_json::to_vec(&json!({
+        "op_id": "op-dst-mismatch",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "dst_entry": {"path": "dst.txt", "op": "upsert", "kind": "file", "mode": "100644", "content": src_b64},
+        "expected_src": {"exists": true, "op": "upsert", "mode": "100644", "checksum_sha256": src_checksum, "size_bytes": 11, "updated_at": src_updated_at},
+        "expected_dst": {"exists": true, "op": "upsert"},
+    }))
+    .unwrap();
+    let (st, _, eb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &bad_dst_pre,
+        ),
+        &bad_dst_pre,
+    );
+    assert_eq!(st, 409);
+    assert!(
+        String::from_utf8_lossy(&eb).contains("destination precondition failed"),
+        "unexpected error body: {}",
+        String::from_utf8_lossy(&eb)
+    );
+
+    // 4. Normal atomic rename with matching preconditions succeeds and strips internal marker.
+    let rename_payload = json!({
+        "op_id": "op-1",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "dst_entry": {
+            "path": "dst.txt",
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": src_b64,
+        },
+        "src_whiteout": {
+            "path": "src.txt",
+            "op": "whiteout",
+            "kind": "file",
+        },
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "mode": "100644",
+            "checksum_sha256": src_checksum,
+            "size_bytes": 11,
+            "updated_at": src_updated_at,
+        },
+        "expected_dst": {
+            "exists": false,
+        },
+    });
+    let rename_body = serde_json::to_vec(&rename_payload).unwrap();
+    let (st, _, rb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &rename_body,
+        ),
+        &rename_body,
+    );
+    assert_eq!(st, 200);
+    let rv: Value = serde_json::from_slice(&rb).unwrap();
+    assert_eq!(rv["src_entry"]["op"].as_str(), Some("whiteout"));
+    assert_eq!(rv["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(rv["dst_entry"]["path"].as_str(), Some("dst.txt"));
+    assert_eq!(rv["dst_entry"]["content"].as_str(), Some(src_b64.as_str()));
+    assert!(!rv.get("replayed").and_then(Value::as_bool).unwrap_or(false));
+
+    // Neither GET /overlay?path=src.txt nor GET /overlay leaks the internal marker.
+    let (st, _, gsb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay?path=src.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let gsv: Value = serde_json::from_slice(&gsb).unwrap();
+    assert_eq!(gsv["storage_ref"].as_str(), Some(""));
+    let (st, _, glb) = http(
+        &addr,
+        req("GET", &format!("/v1/git-workspaces/{wid}/overlay"), Some(&auth), &[], &[]),
+        &[],
+    );
+    assert_eq!(st, 200);
+    assert!(!String::from_utf8_lossy(&glb).contains("rename-op:"));
+
+    // 5. Concurrent independent writer updates dst.txt to "newer-dst".
+    let newer_b64 = base64::engine::general_purpose::STANDARD.encode(b"newer-dst");
+    let newer_body = serde_json::to_vec(&json!({
+        "path": "dst.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "content": newer_b64,
+    }))
+    .unwrap();
+    let (st, _, _) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &newer_body,
+        ),
+        &newer_body,
+    );
+    assert_eq!(st, 200);
+
+    // 6. Idempotent replay with same op_id + payload returns replayed=true WITHOUT clobbering dst.txt!
+    let (st, _, repb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &rename_body,
+        ),
+        &rename_body,
+    );
+    assert_eq!(st, 200);
+    let repv: Value = serde_json::from_slice(&repb).unwrap();
+    assert_eq!(repv["replayed"].as_bool(), Some(true));
+    assert_eq!(repv["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(repv["dst_entry"]["content"].as_str(), Some(newer_b64.as_str()));
+
+    // 7. Reusing the same op_id with a different payload returns 409 conflict.
+    let diff_body = serde_json::to_vec(&json!({
+        "op_id": "op-1",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "dst_entry": {
+            "path": "dst.txt",
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": newer_b64,
+        },
+    }))
+    .unwrap();
+    let (st, _, diff_eb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &diff_body,
+        ),
+        &diff_body,
+    );
+    assert_eq!(st, 409);
+    assert!(
+        String::from_utf8_lossy(&diff_eb).contains("op_id reused with different payload"),
+        "unexpected conflict body: {}",
+        String::from_utf8_lossy(&diff_eb)
+    );
+
+    // 8. GET status returns committed=true with live dst_entry="newer-dst" and sanitized src_entry.
+    let (st, _, stb2) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename?op_id=op-1&src_path=src.txt&dst_path=dst.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let stv2: Value = serde_json::from_slice(&stb2).unwrap();
+    assert_eq!(stv2["committed"].as_bool(), Some(true));
+    assert_eq!(stv2["src_entry"]["op"].as_str(), Some("whiteout"));
+    assert_eq!(stv2["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(stv2["dst_entry"]["content"].as_str(), Some(newer_b64.as_str()));
+
+    // Wrong op_id reports committed=false.
+    let (st, _, stb3) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename?op_id=op-other&src_path=src.txt&dst_path=dst.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let stv3: Value = serde_json::from_slice(&stb3).unwrap();
+    assert_eq!(stv3["committed"].as_bool(), Some(false));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_overlay_rename_abort_fences_delayed_rename_and_reports_committed() {
+    let dir = tmpdir("git-ws-overlay-rename-abort");
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let ws_body = serde_json::to_vec(&json!({
+        "root_path": "/repo",
+        "repo_url": "https://example.com/repo.git",
+    }))
+    .unwrap();
+    let (st, _, wb) = http(
+        &addr,
+        req("POST", "/v1/git-workspaces", Some(&auth), &[], &ws_body),
+        &ws_body,
+    );
+    assert_eq!(st, 200);
+    let wid = serde_json::from_slice::<Value>(&wb).unwrap()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Validation rejections -> 400.
+    for bad in [
+        json!({
+            "src_path": "a.txt",
+            "expected_src": {"exists": false},
+            "src_fence_entry": {"path": "a.txt", "op": "upsert", "kind": "file"}
+        }),
+        json!({
+            "op_id": "op-no-exp",
+            "src_path": "a.txt"
+        }),
+        json!({
+            "op_id": "op-no-ts",
+            "src_path": "a.txt",
+            "expected_src": {"exists": true, "op": "upsert"}
+        }),
+        json!({
+            "op_id": "op-no-fence",
+            "src_path": "a.txt",
+            "expected_src": {"exists": false}
+        }),
+        json!({
+            "op_id": "op-wo-fence",
+            "src_path": "a.txt",
+            "expected_src": {"exists": false},
+            "src_fence_entry": {"path": "a.txt", "op": "whiteout", "kind": "file"}
+        }),
+        json!({
+            "op_id": "op-same-path",
+            "src_path": "a.txt",
+            "dst_path": "a.txt",
+            "expected_src": {"exists": false},
+            "src_fence_entry": {"path": "a.txt", "op": "upsert", "kind": "file"}
+        }),
+        json!({
+            "op_id": "op-exp-dst-no-path",
+            "src_path": "a.txt",
+            "expected_src": {"exists": false},
+            "expected_dst": {"exists": false},
+            "src_fence_entry": {"path": "a.txt", "op": "upsert", "kind": "file"}
+        }),
+        json!({
+            "op_id": "op-exp-dst-no-ts",
+            "src_path": "a.txt",
+            "dst_path": "b.txt",
+            "expected_src": {"exists": false},
+            "expected_dst": {"exists": true, "op": "upsert"},
+            "src_fence_entry": {"path": "a.txt", "op": "upsert", "kind": "file"}
+        }),
+        json!({
+            "op_id": "op-exp-dst-bad-ts",
+            "src_path": "a.txt",
+            "dst_path": "b.txt",
+            "expected_src": {"exists": false},
+            "expected_dst": {"exists": true, "updated_at": "not-rfc3339"},
+            "src_fence_entry": {"path": "a.txt", "op": "upsert", "kind": "file"}
+        }),
+    ] {
+        let body = serde_json::to_vec(&bad).unwrap();
+        let (st, _, _) = http(
+            &addr,
+            req(
+                "POST",
+                &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"),
+                Some(&auth),
+                &[],
+                &body,
+            ),
+            &body,
+        );
+        assert_eq!(st, 400, "expected 400 for {bad}");
+    }
+
+    // 2. Overlay-src abort bumps updated_at by >= 1ms and fences delayed POST -> 409!
+    let src_b64 = base64::engine::general_purpose::STANDARD.encode(b"overlay-src");
+    let seed_src = serde_json::to_vec(&json!({
+        "path": "src.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "content": src_b64,
+    }))
+    .unwrap();
+    let (st, _, sb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &seed_src,
+        ),
+        &seed_src,
+    );
+    assert_eq!(st, 200);
+    let seeded: Value = serde_json::from_slice(&sb).unwrap();
+    let orig_ts = seeded["updated_at"].as_str().unwrap().to_string();
+    let orig_cs = seeded["checksum_sha256"].as_str().unwrap().to_string();
+
+    let abort_overlay_body = serde_json::to_vec(&json!({
+        "op_id": "op-delayed-overlay",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "mode": "100644",
+            "checksum_sha256": orig_cs,
+            "size_bytes": 11,
+            "updated_at": orig_ts,
+        }
+    }))
+    .unwrap();
+    let (st, _, ab) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"),
+            Some(&auth),
+            &[],
+            &abort_overlay_body,
+        ),
+        &abort_overlay_body,
+    );
+    assert_eq!(st, 200);
+    let av: Value = serde_json::from_slice(&ab).unwrap();
+    assert_eq!(av["outcome"].as_str(), Some("aborted"));
+    let bumped_ts = av["src_entry"]["updated_at"].as_str().unwrap().to_string();
+    assert_ne!(bumped_ts, orig_ts);
+    let orig_ms = chrono::DateTime::parse_from_rfc3339(&orig_ts)
+        .unwrap()
+        .timestamp_millis();
+    let bumped_ms = chrono::DateTime::parse_from_rfc3339(&bumped_ts)
+        .unwrap()
+        .timestamp_millis();
+    assert!(bumped_ms >= orig_ms + 1, "bumped_ms={bumped_ms} orig_ms={orig_ms}");
+
+    // Delayed POST carrying original expected_src MUST be rejected with 409!
+    let delayed_overlay_rename = serde_json::to_vec(&json!({
+        "op_id": "op-delayed-overlay",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "dst_entry": {
+            "path": "dst.txt",
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": src_b64,
+        },
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "mode": "100644",
+            "checksum_sha256": orig_cs,
+            "size_bytes": 11,
+            "updated_at": orig_ts,
+        },
+        "expected_dst": {"exists": false},
+    }))
+    .unwrap();
+    let (st, _, _) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &delayed_overlay_rename,
+        ),
+        &delayed_overlay_rename,
+    );
+    assert_eq!(st, 409);
+
+    // Repeating abort is idempotent and does not advance updated_at again.
+    let (st, _, ab2) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"),
+            Some(&auth),
+            &[],
+            &abort_overlay_body,
+        ),
+        &abort_overlay_body,
+    );
+    assert_eq!(st, 200);
+    let av2: Value = serde_json::from_slice(&ab2).unwrap();
+    assert_eq!(av2["outcome"].as_str(), Some("aborted"));
+    assert_eq!(av2["src_entry"]["updated_at"].as_str(), Some(bumped_ts.as_str()));
+
+    // 3. Clean-tree-src abort (expected_src.exists == false) inserts src_fence_entry and fences delayed POST -> 409!
+    let clean_b64 = base64::engine::general_purpose::STANDARD.encode(b"clean-tree-bytes");
+    let abort_clean_body = serde_json::to_vec(&json!({
+        "op_id": "op-delayed-clean",
+        "src_path": "clean.txt",
+        "dst_path": "clean-dst.txt",
+        "expected_src": {"exists": false},
+        "src_fence_entry": {
+            "path": "clean.txt",
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": clean_b64,
+        }
+    }))
+    .unwrap();
+    let (st, _, cab) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"),
+            Some(&auth),
+            &[],
+            &abort_clean_body,
+        ),
+        &abort_clean_body,
+    );
+    assert_eq!(st, 200);
+    let cav: Value = serde_json::from_slice(&cab).unwrap();
+    assert_eq!(cav["outcome"].as_str(), Some("aborted"));
+    assert_eq!(cav["src_entry"]["path"].as_str(), Some("clean.txt"));
+    assert_eq!(cav["src_entry"]["content"].as_str(), Some(clean_b64.as_str()));
+
+    let delayed_clean_rename = serde_json::to_vec(&json!({
+        "op_id": "op-delayed-clean",
+        "src_path": "clean.txt",
+        "dst_path": "clean-dst.txt",
+        "dst_entry": {
+            "path": "clean-dst.txt",
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": clean_b64,
+        },
+        "expected_src": {"exists": false},
+        "expected_dst": {"exists": false},
+    }))
+    .unwrap();
+    let (st, _, _) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &delayed_clean_rename,
+        ),
+        &delayed_clean_rename,
+    );
+    assert_eq!(st, 409);
+
+    // 4. Post-commit abort returns outcome="committed" with sanitized src_entry and live dst_entry!
+    let commit_rename = serde_json::to_vec(&json!({
+        "op_id": "op-commit-first",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "dst_entry": {
+            "path": "dst.txt",
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": src_b64,
+        },
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "updated_at": bumped_ts,
+        },
+        "expected_dst": {"exists": false},
+    }))
+    .unwrap();
+    let (st, _, _) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &commit_rename,
+        ),
+        &commit_rename,
+    );
+    assert_eq!(st, 200);
+
+    let abort_after_commit = serde_json::to_vec(&json!({
+        "op_id": "op-commit-first",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "updated_at": bumped_ts,
+        }
+    }))
+    .unwrap();
+    let (st, _, acb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"),
+            Some(&auth),
+            &[],
+            &abort_after_commit,
+        ),
+        &abort_after_commit,
+    );
+    assert_eq!(st, 200);
+    let acv: Value = serde_json::from_slice(&acb).unwrap();
+    assert_eq!(acv["outcome"].as_str(), Some("committed"));
+    assert_eq!(acv["src_entry"]["op"].as_str(), Some("whiteout"));
+    assert_eq!(acv["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(acv["dst_entry"]["path"].as_str(), Some("dst.txt"));
+    assert_eq!(acv["dst_entry"]["content"].as_str(), Some(src_b64.as_str()));
+    assert_eq!(acv["dst_entry"]["storage_ref"].as_str(), Some(""));
+
+    // 5. Clean-tree abort retry is ALSO idempotent via rename-abort-op: (NOT "indeterminate"!).
+    let (st, _, cab2) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"),
+            Some(&auth),
+            &[],
+            &abort_clean_body,
+        ),
+        &abort_clean_body,
+    );
+    assert_eq!(st, 200);
+    let cav2: Value = serde_json::from_slice(&cab2).unwrap();
+    assert_eq!(cav2["outcome"].as_str(), Some("aborted"));
+    assert_eq!(cav2["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(
+        cav2["src_entry"]["updated_at"].as_str(),
+        cav["src_entry"]["updated_at"].as_str()
+    );
+
+    // A different op_id attempting abort against the same fenced clean-tree row returns "indeterminate".
+    let diff_op_abort = serde_json::to_vec(&json!({
+        "op_id": "op-other-clean",
+        "src_path": "clean.txt",
+        "dst_path": "clean-dst.txt",
+        "expected_src": {"exists": false},
+        "src_fence_entry": {
+            "path": "clean.txt",
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": clean_b64,
+        }
+    }))
+    .unwrap();
+    let (st, _, dab) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"),
+            Some(&auth),
+            &[],
+            &diff_op_abort,
+        ),
+        &diff_op_abort,
+    );
+    assert_eq!(st, 200);
+    let dav: Value = serde_json::from_slice(&dab).unwrap();
+    assert_eq!(dav["outcome"].as_str(), Some("indeterminate"));
+    assert_eq!(dav["src_entry"]["storage_ref"].as_str(), Some(""));
+
+    // Neither GET /overlay?path=... nor GET /overlay leaks any internal marker.
+    let (st, _, glb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let gls = String::from_utf8_lossy(&glb);
+    assert!(!gls.contains("rename-op:"), "leaked rename-op: {gls}");
+    assert!(!gls.contains("rename-dst-op:"), "leaked rename-dst-op: {gls}");
+    assert!(
+        !gls.contains("rename-abort-op:"),
+        "leaked rename-abort-op: {gls}"
+    );
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_overlay_rename_dst_marker_committed_and_double_overwrite_indeterminate() {
+    let dir = tmpdir("git-ws-overlay-rename-dst-marker");
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let ws_body = serde_json::to_vec(&json!({
+        "root_path": "/repo-dst-marker",
+        "repo_url": "https://example.com/repo.git",
+    }))
+    .unwrap();
+    let (st, _, wb) = http(
+        &addr,
+        req("POST", "/v1/git-workspaces", Some(&auth), &[], &ws_body),
+        &ws_body,
+    );
+    assert_eq!(st, 200);
+    let wid = serde_json::from_slice::<Value>(&wb).unwrap()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Seed src.txt = SRC and verify monotonic updated_at + forgery stripping on POST /overlay.
+    let src_b64 = base64::engine::general_purpose::STANDARD.encode(b"SRC");
+    let seed_src = serde_json::to_vec(&json!({
+        "path": "src.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "storage_ref": "rename-dst-op:forged-op:deadbeef",
+        "content": src_b64,
+    }))
+    .unwrap();
+    let (st, _, sb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &seed_src,
+        ),
+        &seed_src,
+    );
+    assert_eq!(st, 200);
+    let sv: Value = serde_json::from_slice(&sb).unwrap();
+    assert_eq!(sv["storage_ref"].as_str(), Some(""));
+    let src_ts = sv["updated_at"].as_str().unwrap().to_string();
+    let src_cs = sv["checksum_sha256"].as_str().unwrap().to_string();
+
+    // Forged storage_ref must not fool GET /overlay/rename.
+    let (st, _, fg) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename?op_id=forged-op&src_path=other.txt&dst_path=src.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fg).unwrap()["committed"].as_bool(),
+        Some(false)
+    );
+
+    // Commit atomic rename src.txt -> dst.txt with op-qiffang.
+    let rename_payload = json!({
+        "op_id": "op-qiffang",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "dst_entry": {
+            "path": "dst.txt",
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": src_b64,
+        },
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "mode": "100644",
+            "checksum_sha256": src_cs,
+            "size_bytes": 3,
+            "updated_at": src_ts,
+        },
+        "expected_dst": {"exists": false},
+    });
+    let rename_body = serde_json::to_vec(&rename_payload).unwrap();
+    let (st, _, rb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &rename_body,
+        ),
+        &rename_body,
+    );
+    assert_eq!(st, 200);
+    let rbs = String::from_utf8_lossy(&rb);
+    assert!(!rbs.contains("rename-op:") && !rbs.contains("rename-dst-op:"));
+    let rv: Value = serde_json::from_slice(&rb).unwrap();
+    let src_wo_ts = rv["src_entry"]["updated_at"].as_str().unwrap().to_string();
+    let dst_ts = rv["dst_entry"]["updated_at"].as_str().unwrap().to_string();
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&src_wo_ts)
+            .unwrap()
+            .timestamp_millis()
+            >= chrono::DateTime::parse_from_rfc3339(&src_ts)
+                .unwrap()
+                .timestamp_millis()
+                + 1
+    );
+
+    // Another client upserts src.txt = NEWSRC, erasing src's whiteout marker!
+    let newsrc_b64 = base64::engine::general_purpose::STANDARD.encode(b"NEWSRC");
+    let upsert_newsrc = serde_json::to_vec(&json!({
+        "path": "src.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "content": newsrc_b64,
+    }))
+    .unwrap();
+    let (st, _, nsb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &upsert_newsrc,
+        ),
+        &upsert_newsrc,
+    );
+    assert_eq!(st, 200);
+    let nsv: Value = serde_json::from_slice(&nsb).unwrap();
+    let newsrc_ts = nsv["updated_at"].as_str().unwrap().to_string();
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&newsrc_ts)
+            .unwrap()
+            .timestamp_millis()
+            >= chrono::DateTime::parse_from_rfc3339(&src_wo_ts)
+                .unwrap()
+                .timestamp_millis()
+                + 1
+    );
+
+    // 1. POST /overlay/rename/abort STILL proves "committed" via dst's rename-dst-op: marker!
+    let abort_body = serde_json::to_vec(&json!({
+        "op_id": "op-qiffang",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "mode": "100644",
+            "checksum_sha256": src_cs,
+            "size_bytes": 3,
+            "updated_at": src_ts,
+        },
+    }))
+    .unwrap();
+    let (st, _, ab) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"),
+            Some(&auth),
+            &[],
+            &abort_body,
+        ),
+        &abort_body,
+    );
+    assert_eq!(st, 200);
+    let abs = String::from_utf8_lossy(&ab);
+    assert!(!abs.contains("rename-op:") && !abs.contains("rename-dst-op:") && !abs.contains("rename-abort-op:"));
+    let av: Value = serde_json::from_slice(&ab).unwrap();
+    assert_eq!(av["outcome"].as_str(), Some("committed"));
+    assert_eq!(av["src_entry"]["op"].as_str(), Some("upsert"));
+    assert_eq!(av["src_entry"]["content"].as_str(), Some(newsrc_b64.as_str()));
+    assert_eq!(av["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(av["dst_entry"]["content"].as_str(), Some(src_b64.as_str()));
+    assert_eq!(av["dst_entry"]["storage_ref"].as_str(), Some(""));
+
+    // 2. GET /overlay/rename ALSO recognizes committed=true via dst's marker!
+    let (st, _, stb) = http(
+        &addr,
+        req(
+            "GET",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename?op_id=op-qiffang&src_path=src.txt&dst_path=dst.txt"),
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let stbs = String::from_utf8_lossy(&stb);
+    assert!(!stbs.contains("rename-dst-op:"));
+    let stv: Value = serde_json::from_slice(&stb).unwrap();
+    assert_eq!(stv["committed"].as_bool(), Some(true));
+    assert_eq!(stv["src_entry"]["content"].as_str(), Some(newsrc_b64.as_str()));
+    assert_eq!(stv["dst_entry"]["content"].as_str(), Some(src_b64.as_str()));
+
+    // 3. POST /overlay/rename replay ALSO recognizes replayed=true via dst's marker without clobbering NEWSRC!
+    let (st, _, repb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &rename_body,
+        ),
+        &rename_body,
+    );
+    assert_eq!(st, 200);
+    let repbs = String::from_utf8_lossy(&repb);
+    assert!(!repbs.contains("rename-dst-op:"));
+    let repv: Value = serde_json::from_slice(&repb).unwrap();
+    assert_eq!(repv["replayed"].as_bool(), Some(true));
+    assert_eq!(repv["src_entry"]["content"].as_str(), Some(newsrc_b64.as_str()));
+    assert_eq!(repv["dst_entry"]["content"].as_str(), Some(src_b64.as_str()));
+
+    // Reusing op-qiffang with a different payload still conflicts (409) via dst's marker.
+    let diff_body = serde_json::to_vec(&json!({
+        "op_id": "op-qiffang",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "dst_entry": {
+            "path": "dst.txt",
+            "op": "upsert",
+            "kind": "file",
+            "mode": "100644",
+            "content": newsrc_b64,
+        },
+    }))
+    .unwrap();
+    let (st, _, _) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename"),
+            Some(&auth),
+            &[],
+            &diff_body,
+        ),
+        &diff_body,
+    );
+    assert_eq!(st, 409);
+
+    // 4. Now overwrite dst.txt = NEWDST as well -> BOTH markers erased!
+    let newdst_b64 = base64::engine::general_purpose::STANDARD.encode(b"NEWDST");
+    let upsert_newdst = serde_json::to_vec(&json!({
+        "path": "dst.txt",
+        "op": "upsert",
+        "kind": "file",
+        "mode": "100644",
+        "content": newdst_b64,
+    }))
+    .unwrap();
+    let (st, _, ndb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay"),
+            Some(&auth),
+            &[],
+            &upsert_newdst,
+        ),
+        &upsert_newdst,
+    );
+    assert_eq!(st, 200);
+    let ndv: Value = serde_json::from_slice(&ndb).unwrap();
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(ndv["updated_at"].as_str().unwrap())
+            .unwrap()
+            .timestamp_millis()
+            >= chrono::DateTime::parse_from_rfc3339(&dst_ts)
+                .unwrap()
+                .timestamp_millis()
+                + 1
+    );
+
+    // POST /overlay/rename/abort MUST return "indeterminate" (NOT "aborted"!) with live NEWSRC / NEWDST.
+    let (st, _, indb) = http(
+        &addr,
+        req(
+            "POST",
+            &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"),
+            Some(&auth),
+            &[],
+            &abort_body,
+        ),
+        &abort_body,
+    );
+    assert_eq!(st, 200);
+    let indv: Value = serde_json::from_slice(&indb).unwrap();
+    assert_eq!(indv["outcome"].as_str(), Some("indeterminate"));
+    assert_eq!(indv["src_entry"]["content"].as_str(), Some(newsrc_b64.as_str()));
+    assert_eq!(indv["dst_entry"]["content"].as_str(), Some(newdst_b64.as_str()));
+    assert_eq!(indv["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(indv["dst_entry"]["storage_ref"].as_str(), Some(""));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_overlay_rename_abort_expected_dst_proves_aborted_on_source_only_change() {
+    let dir = tmpdir("git-ws-overlay-rename-abort-exp-dst");
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let ws_body = serde_json::to_vec(&json!({
+        "root_path": "/repo-exp-dst",
+        "repo_url": "https://example.com/repo.git",
+    }))
+    .unwrap();
+    let (st, _, wb) = http(
+        &addr,
+        req("POST", "/v1/git-workspaces", Some(&auth), &[], &ws_body),
+        &ws_body,
+    );
+    assert_eq!(st, 200);
+    let wid = serde_json::from_slice::<Value>(&wb).unwrap()["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Seed src.txt = SRC@Tsrc and dst.txt = OLD@T0.
+    let src_b64 = base64::engine::general_purpose::STANDARD.encode(b"SRC");
+    let old_b64 = base64::engine::general_purpose::STANDARD.encode(b"OLD");
+    let seed_src = serde_json::to_vec(&json!({
+        "path": "src.txt", "op": "upsert", "kind": "file", "mode": "100644", "content": src_b64,
+    }))
+    .unwrap();
+    let (st, _, sb) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay"), Some(&auth), &[], &seed_src),
+        &seed_src,
+    );
+    assert_eq!(st, 200);
+    let sv: Value = serde_json::from_slice(&sb).unwrap();
+    let src_ts = sv["updated_at"].as_str().unwrap().to_string();
+    let src_cs = sv["checksum_sha256"].as_str().unwrap().to_string();
+
+    let seed_dst = serde_json::to_vec(&json!({
+        "path": "dst.txt", "op": "upsert", "kind": "file", "mode": "100644", "content": old_b64,
+    }))
+    .unwrap();
+    let (st, _, db) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay"), Some(&auth), &[], &seed_dst),
+        &seed_dst,
+    );
+    assert_eq!(st, 200);
+    let dv: Value = serde_json::from_slice(&db).unwrap();
+    let dst_t0 = dv["updated_at"].as_str().unwrap().to_string();
+    let dst_cs = dv["checksum_sha256"].as_str().unwrap().to_string();
+
+    // Another client modifies ONLY src.txt = NEWSRC (dst.txt remains OLD@T0).
+    let newsrc_b64 = base64::engine::general_purpose::STANDARD.encode(b"NEWSRC");
+    let upsert_newsrc = serde_json::to_vec(&json!({
+        "path": "src.txt", "op": "upsert", "kind": "file", "mode": "100644", "content": newsrc_b64,
+    }))
+    .unwrap();
+    let (st, _, nsb) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay"), Some(&auth), &[], &upsert_newsrc),
+        &upsert_newsrc,
+    );
+    assert_eq!(st, 200);
+    let newsrc_ts = serde_json::from_slice::<Value>(&nsb).unwrap()["updated_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. With expected_dst = OLD@T0 -> proves rename never committed -> outcome="aborted" (no mutation).
+    let abort_with_dst = serde_json::to_vec(&json!({
+        "op_id": "op-src-only",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "mode": "100644",
+            "checksum_sha256": src_cs,
+            "size_bytes": 3,
+            "updated_at": src_ts,
+        },
+        "expected_dst": {
+            "exists": true,
+            "op": "upsert",
+            "mode": "100644",
+            "checksum_sha256": dst_cs,
+            "size_bytes": 3,
+            "updated_at": dst_t0,
+        },
+    }))
+    .unwrap();
+    let (st, _, ab) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"), Some(&auth), &[], &abort_with_dst),
+        &abort_with_dst,
+    );
+    assert_eq!(st, 200);
+    let av: Value = serde_json::from_slice(&ab).unwrap();
+    assert_eq!(av["outcome"].as_str(), Some("aborted"));
+    assert_eq!(av["src_entry"]["content"].as_str(), Some(newsrc_b64.as_str()));
+    assert_eq!(av["src_entry"]["updated_at"].as_str(), Some(newsrc_ts.as_str()));
+    assert_eq!(av["src_entry"]["storage_ref"].as_str(), Some(""));
+    assert_eq!(av["dst_entry"]["content"].as_str(), Some(old_b64.as_str()));
+    assert_eq!(av["dst_entry"]["updated_at"].as_str(), Some(dst_t0.as_str()));
+    assert_eq!(av["dst_entry"]["storage_ref"].as_str(), Some(""));
+
+    // 2. Without expected_dst -> cannot distinguish from double-overwrite -> outcome="indeterminate".
+    let abort_without_dst = serde_json::to_vec(&json!({
+        "op_id": "op-src-only",
+        "src_path": "src.txt",
+        "dst_path": "dst.txt",
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "mode": "100644",
+            "checksum_sha256": src_cs,
+            "size_bytes": 3,
+            "updated_at": src_ts,
+        },
+    }))
+    .unwrap();
+    let (st, _, ab_no_dst) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"), Some(&auth), &[], &abort_without_dst),
+        &abort_without_dst,
+    );
+    assert_eq!(st, 200);
+    let av_no_dst: Value = serde_json::from_slice(&ab_no_dst).unwrap();
+    assert_eq!(av_no_dst["outcome"].as_str(), Some("indeterminate"));
+
+    // 3. Absent dst (expected_dst.exists == false) when src changed and dst still absent -> "aborted".
+    let abort_absent_dst = serde_json::to_vec(&json!({
+        "op_id": "op-absent-dst",
+        "src_path": "src.txt",
+        "dst_path": "never-existed.txt",
+        "expected_src": {
+            "exists": true,
+            "op": "upsert",
+            "updated_at": src_ts,
+        },
+        "expected_dst": {
+            "exists": false,
+        },
+    }))
+    .unwrap();
+    let (st, _, ab_abs) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"), Some(&auth), &[], &abort_absent_dst),
+        &abort_absent_dst,
+    );
+    assert_eq!(st, 200);
+    let av_abs: Value = serde_json::from_slice(&ab_abs).unwrap();
+    assert_eq!(av_abs["outcome"].as_str(), Some("aborted"));
+    assert_eq!(av_abs["src_entry"]["updated_at"].as_str(), Some(newsrc_ts.as_str()));
+    assert!(av_abs.get("dst_entry").is_none());
+
+    // 4. Now ALSO overwrite dst.txt = NEWDST (both changed) -> expected_dst=OLD@T0 no longer matches -> "indeterminate"!
+    let newdst_b64 = base64::engine::general_purpose::STANDARD.encode(b"NEWDST");
+    let upsert_newdst = serde_json::to_vec(&json!({
+        "path": "dst.txt", "op": "upsert", "kind": "file", "mode": "100644", "content": newdst_b64,
+    }))
+    .unwrap();
+    let (st, _, _) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay"), Some(&auth), &[], &upsert_newdst),
+        &upsert_newdst,
+    );
+    assert_eq!(st, 200);
+
+    let (st, _, ab_both) = http(
+        &addr,
+        req("POST", &format!("/v1/git-workspaces/{wid}/overlay/rename/abort"), Some(&auth), &[], &abort_with_dst),
+        &abort_with_dst,
+    );
+    assert_eq!(st, 200);
+    let av_both: Value = serde_json::from_slice(&ab_both).unwrap();
+    assert_eq!(av_both["outcome"].as_str(), Some("indeterminate"));
+    assert_eq!(av_both["src_entry"]["content"].as_str(), Some(newsrc_b64.as_str()));
+    assert_eq!(av_both["dst_entry"]["content"].as_str(), Some(newdst_b64.as_str()));
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
