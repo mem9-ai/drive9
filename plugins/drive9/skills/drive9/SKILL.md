@@ -127,6 +127,13 @@ drive9 ctx add --name handoff --server https://api.drive9.ai --api-key "$(cat /t
 drive9 ctx use handoff
 ```
 
+### 3. Atomic multi-file staging in SDKs (`client.transaction` / `Client.Transaction`)
+
+When building in TypeScript (`npm install drive9`, `v0.5.0+`) or Go (`github.com/mem9-ai/drive9/pkg/client`) and publishing multiple related files together, use `client.transaction(async (tx) => { ... })` (or `cli.Transaction(ctx, func(tx *client.Tx) error { ... })`). Staged mutations run on an isolated LayerFS view and commit in one server-side database transaction:
+
+- Callback errors and `409 MERGE_CONFLICT` rejections (checked across modified paths and required parent directories) discard the entire batch before commit so partial files never leak onto `main`.
+- If a network timeout or 5xx occurs *after* merge dispatch, catch `isTransactionOutcomeUnknown(err)` (`client.IsTransactionOutcomeUnknown(err)` in Go) and inspect target files before retrying, because the server commit may already have succeeded. Read-only paths are not locked, and external non-`tx` side effects are not rolled back.
+
 ## Remote Workspace Execution (`drive9 exec`)
 
 When the connected Drive9 server has remote execution enabled, run commands in a disposable cloud executor/sandbox mounted against `/workspace`:
