@@ -3082,3 +3082,239 @@ func TestOnDemandTwoBackToBackClonesThenFirstRepoStatus(t *testing.T) {
 		t.Fatalf("refresh=%d unexpectedly high for two clones", refreshCount.Load())
 	}
 }
+
+func TestWorkspaceParentDirMtimeAdvancesOnMutations(t *testing.T) {
+	ctx := context.Background()
+	mock, srv := newMockGitServer(t)
+	mem := inofs.NewMemFS()
+	if _, err := mem.Mkdir(ctx, inofs.RootIno, "repo", 0o755); err != nil {
+		t.Fatalf("mem.Mkdir(repo): %v", err)
+	}
+
+	const (
+		wsID      = "ws-dir-mtime"
+		headSHA   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		fileSHA   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: wsID,
+		RootPath:    "/repo",
+		HeadCommit:  headSHA,
+		CreatedAt:   time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+	})
+	mock.setTree(wsID, headSHA, []client.GitTreeNode{
+		{Path: "src", Kind: "dir", Mode: "040000"},
+		{Path: "src/main.go", Kind: "file", Mode: "100644", ObjectSHA: fileSHA, SizeBytes: 12},
+	})
+
+	g, err := New(mem, Config{
+		Client:         client.New(srv.URL, ""),
+		RescanInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	repoAttr, err := g.Lookup(ctx, inofs.RootIno, "repo")
+	if err != nil {
+		t.Fatalf("Lookup(repo): %v", err)
+	}
+	assertAttrAfter := func(label string, dirIno uint64, parentIno uint64, name string, prev time.Time) time.Time {
+		t.Helper()
+		ga, err := g.GetAttr(ctx, dirIno)
+		if err != nil {
+			t.Fatalf("%s GetAttr: %v", label, err)
+		}
+		if !ga.Mtime.After(prev) {
+			t.Fatalf("%s GetAttr mtime did not advance: got %v <= prev %v", label, ga.Mtime, prev)
+		}
+		if !ga.Ctime.After(prev) {
+			t.Fatalf("%s GetAttr ctime did not advance: got %v <= prev %v", label, ga.Ctime, prev)
+		}
+		la, err := g.Lookup(ctx, parentIno, name)
+		if err != nil {
+			t.Fatalf("%s Lookup: %v", label, err)
+		}
+		if !la.Mtime.Equal(ga.Mtime) {
+			t.Fatalf("%s Lookup mtime %v != GetAttr mtime %v", label, la.Mtime, ga.Mtime)
+		}
+		entries, err := g.ReadDir(ctx, parentIno)
+		if err != nil {
+			t.Fatalf("%s ReadDir: %v", label, err)
+		}
+		found := false
+		for _, e := range entries {
+			if e.Name == name {
+				found = true
+				if e.Attr == nil || !e.Attr.Mtime.Equal(ga.Mtime) {
+					t.Fatalf("%s ReadDir entry %q attr=%v, want mtime %v", label, name, e.Attr, ga.Mtime)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("%s ReadDir missing %q", label, name)
+		}
+		return ga.Mtime
+	}
+
+	// 1. Overlay directory (reproduces git core.untrackedCache scenario in fast_worktree):
+	//    mkdir agent-bench -> mkdir agent-bench/generated -> mkdir agent-bench/worktree.
+	abAttr, err := g.Mkdir(ctx, repoAttr.Ino, "agent-bench", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir(agent-bench): %v", err)
+	}
+	repoMtime := assertAttrAfter("root after Mkdir(agent-bench)", repoAttr.Ino, inofs.RootIno, "repo", repoAttr.Mtime)
+
+	genAttr, err := g.Mkdir(ctx, abAttr.Ino, "generated", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir(generated): %v", err)
+	}
+	abMtime := assertAttrAfter("agent-bench after Mkdir(generated)", abAttr.Ino, repoAttr.Ino, "agent-bench", abAttr.Mtime)
+
+	// Even when the server timestamp on agent-bench is slightly ahead of local time,
+	// Mkdir(worktree) must still strictly advance agent-bench's mtime.
+	wtAttr, err := g.Mkdir(ctx, abAttr.Ino, "worktree", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir(worktree): %v", err)
+	}
+	abMtime = assertAttrAfter("agent-bench after Mkdir(worktree)", abAttr.Ino, repoAttr.Ino, "agent-bench", abMtime)
+
+	// Create file inside worktree advances worktree's mtime.
+	_, f, err := g.Create(ctx, wtAttr.Ino, "unstaged.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
+	if err != nil {
+		t.Fatalf("Create(unstaged.txt): %v", err)
+	}
+	if _, err := f.WriteAt(ctx, 0, []byte("hello")); err != nil {
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if err := f.Release(ctx); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	wtMtime := assertAttrAfter("worktree after Create(unstaged.txt)", wtAttr.Ino, abAttr.Ino, "worktree", wtAttr.Mtime)
+
+	// Symlink + Rename + Unlink + Rmdir all advance parent dir mtimes.
+	if _, err := g.Symlink(ctx, wtAttr.Ino, "link.txt", "unstaged.txt"); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	wtMtime = assertAttrAfter("worktree after Symlink", wtAttr.Ino, abAttr.Ino, "worktree", wtMtime)
+
+	if err := g.Rename(ctx, wtAttr.Ino, "link.txt", genAttr.Ino, "moved-link.txt", 0); err != nil {
+		t.Fatalf("Rename across dirs: %v", err)
+	}
+	_ = assertAttrAfter("worktree after Rename src", wtAttr.Ino, abAttr.Ino, "worktree", wtMtime)
+	genMtime := assertAttrAfter("generated after Rename dst", genAttr.Ino, abAttr.Ino, "generated", genAttr.Mtime)
+
+	if err := g.Unlink(ctx, genAttr.Ino, "moved-link.txt"); err != nil {
+		t.Fatalf("Unlink: %v", err)
+	}
+	_ = assertAttrAfter("generated after Unlink", genAttr.Ino, abAttr.Ino, "generated", genMtime)
+
+	if err := g.Rmdir(ctx, abAttr.Ino, "generated"); err != nil {
+		t.Fatalf("Rmdir(generated): %v", err)
+	}
+	_ = assertAttrAfter("agent-bench after Rmdir(generated)", abAttr.Ino, repoAttr.Ino, "agent-bench", abMtime)
+
+	// Explicit SetAttr(Mtime) backwards on overlay dir is respected, and a later child mutation advances above it.
+	past := time.Date(2020, 5, 1, 0, 0, 0, 0, time.UTC)
+	sa, err := g.SetAttr(ctx, abAttr.Ino, inofs.SetAttrRequest{Mtime: &past})
+	if err != nil {
+		t.Fatalf("SetAttr(Mtime): %v", err)
+	}
+	if !sa.Mtime.Equal(past) {
+		t.Fatalf("SetAttr(Mtime) = %v, want %v", sa.Mtime, past)
+	}
+	if _, err := g.Mkdir(ctx, abAttr.Ino, "after-utime", 0o755); err != nil {
+		t.Fatalf("Mkdir(after-utime): %v", err)
+	}
+	_ = assertAttrAfter("agent-bench after utime+Mkdir", abAttr.Ino, repoAttr.Ino, "agent-bench", past)
+
+	// 2. Clean HEAD-tree directory ("src") also advances mtime on child Create.
+	srcAttr, err := g.Lookup(ctx, repoAttr.Ino, "src")
+	if err != nil {
+		t.Fatalf("Lookup(src): %v", err)
+	}
+	_, sf, err := g.Create(ctx, srcAttr.Ino, "extra.go", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
+	if err != nil {
+		t.Fatalf("Create(src/extra.go): %v", err)
+	}
+	_ = sf.Release(ctx)
+	srcMtime := assertAttrAfter("HEAD-tree src after Create", srcAttr.Ino, repoAttr.Ino, "src", srcAttr.Mtime)
+
+	// 3. Remote overlay refresh adding an entry advances the affected parent directory's mtime.
+	mock.mu.Lock()
+	if mock.overlays[wsID] == nil {
+		mock.overlays[wsID] = make(map[string]client.GitOverlayEntry)
+	}
+	mock.overlays[wsID]["src/remote_added.go"] = client.GitOverlayEntry{
+		Path:      "src/remote_added.go",
+		Op:        "upsert",
+		Kind:      "file",
+		Mode:      "100644",
+		Content:   []byte("package main\n"),
+		SizeBytes: 13,
+		UpdatedAt: time.Now().UTC(),
+	}
+	mock.mu.Unlock()
+	g.Reload(ctx)
+	_ = assertAttrAfter("HEAD-tree src after remote overlay add", srcAttr.Ino, repoAttr.Ino, "src", srcMtime)
+	_ = repoMtime
+}
+
+func TestRmdirDeletedWorkspaceRootRefreshesLocalSignal(t *testing.T) {
+	ctx := context.Background()
+	mock, srv := newMockGitServer(t)
+	mem := inofs.NewMemFS()
+	localRoot := t.TempDir()
+
+	if _, err := mem.Mkdir(ctx, inofs.RootIno, "linked", 0o755); err != nil {
+		t.Fatalf("mem.Mkdir(linked): %v", err)
+	}
+
+	const wsID = "ws-linked-rm"
+	mock.addWorkspace(client.GitWorkspace{
+		WorkspaceID: wsID,
+		RootPath:    "/linked",
+		HeadCommit:  "cccccccccccccccccccccccccccccccccccccccc",
+	})
+
+	g, err := New(mem, Config{
+		Client:         client.New(srv.URL, ""),
+		LocalRoot:      localRoot,
+		RescanInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := g.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = g.Stop(ctx) }()
+
+	if _, err := g.Lookup(ctx, inofs.RootIno, "linked"); err != nil {
+		t.Fatalf("Lookup(linked): %v", err)
+	}
+	// While workspace is active, removing its root returns ErrBusy.
+	if err := g.Rmdir(ctx, inofs.RootIno, "linked"); !errors.Is(err, inofs.ErrBusy) {
+		t.Fatalf("Rmdir active workspace root = %v, want ErrBusy", err)
+	}
+
+	// Simulate `drive9 git worktree remove --fast`: delete workspace on server and
+	// advance the local arm signal before os.Remove(target).
+	mock.mu.Lock()
+	mock.workspaces = nil
+	mock.mu.Unlock()
+	if err := gitcache.MarkWorkspaceDeleted(ctx, localRoot, wsID); err != nil {
+		t.Fatalf("MarkWorkspaceDeleted: %v", err)
+	}
+
+	if err := g.Rmdir(ctx, inofs.RootIno, "linked"); err != nil {
+		t.Fatalf("Rmdir deleted workspace root = %v, want nil", err)
+	}
+	if _, err := mem.Lookup(ctx, inofs.RootIno, "linked"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("mem.Lookup(linked) after Rmdir = %v, want ErrNotFound", err)
+	}
+}

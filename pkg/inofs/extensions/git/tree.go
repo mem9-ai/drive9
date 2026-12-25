@@ -96,6 +96,7 @@ func (g *FS) loadRemoteOverlay(ctx context.Context, w *workspace) {
 	}
 
 	w.mu.Lock()
+	wasLoaded := w.remoteOverlayLoaded
 	for rel, e := range w.remoteOverlay {
 		old, existed := beforeRemote[rel]
 		if !existed || !sameRemoteOverlayEntry(old, e) {
@@ -128,6 +129,20 @@ func (g *FS) loadRemoteOverlay(ctx context.Context, w *workspace) {
 	for rel := range before {
 		if _, still := w.overlay[rel]; !still {
 			delete(overlay, rel)
+		}
+	}
+	if wasLoaded {
+		now := time.Now().UTC()
+		for rel, e := range overlay {
+			old, existed := before[rel]
+			if !existed || old.Op != e.Op {
+				w.touchDirMtimeLocked(relDir(rel), now)
+			}
+		}
+		for rel := range before {
+			if _, still := overlay[rel]; !still {
+				w.touchDirMtimeLocked(relDir(rel), now)
+			}
 		}
 	}
 	w.overlay = overlay

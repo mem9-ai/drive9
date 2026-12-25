@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/gitcache"
 	"github.com/mem9-ai/drive9/pkg/inofs"
 )
 
@@ -129,7 +130,7 @@ inWorkspace:
 			}
 		}
 		ino := g.internWorkspaceNode(w.id, rel, childPath, kind == inofs.KindDir, innerIno, false)
-		return g.overlayAttr(ino, w, e), nil
+		return applyDirMtime(w, rel, g.overlayAttr(ino, w, e)), nil
 	}
 
 	// Fast-clone HEAD tree entry.
@@ -143,7 +144,7 @@ inWorkspace:
 				}
 			}
 			ino := g.internWorkspaceNode(w.id, rel, childPath, kind == inofs.KindDir, innerIno, false)
-			attr := g.treeAttr(ino, n, w.cleanTreeMtime())
+			attr := applyDirMtime(w, rel, g.treeAttr(ino, n, w.cleanTreeMtime()))
 			if n.SizeBytes < 0 && (n.Kind == "file" || n.Kind == "symlink") && n.ObjectSHA != "" {
 				size := g.resolveTreeNodeSize(ctx, w, head, rel, n.ObjectSHA)
 				if err := ctx.Err(); err != nil {
@@ -173,7 +174,7 @@ inWorkspace:
 	}
 	ino := g.internWorkspaceNode(w.id, rel, childPath, attr.Kind == inofs.KindDir, attr.Ino, false)
 	attr.Ino = ino
-	return attr, nil
+	return applyDirMtime(w, rel, attr), nil
 }
 
 func (g *FS) lookupDotDot(ctx context.Context, dirIno uint64) (inofs.Attr, error) {
@@ -213,12 +214,15 @@ func (g *FS) lookupWorkspaceRootOrAncestor(ctx context.Context, parent uint64, n
 		if attr, err := g.BaseFS.Lookup(ctx, parent, name); err == nil {
 			ino := g.internWorkspaceNode(wsID, "", childPath, true, attr.Ino, virtualAncestor)
 			attr.Ino = ino
-			return attr, nil
+			return applyDirMtime(w, "", attr), nil
 		} else if !errors.Is(err, inofs.ErrNotFound) {
 			return inofs.Attr{}, err
 		}
 	}
 	ino := g.internWorkspaceNode(wsID, "", childPath, true, 0, virtualAncestor)
+	if w != nil {
+		mtime = w.effectiveDirMtime("", mtime)
+	}
 	return g.syntheticDirAttr(ino, mtime), nil
 }
 
@@ -255,9 +259,13 @@ func (g *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 		}
 		if node.rel == "" {
 			if node.innerIno != 0 && !IsGitIno(node.innerIno) {
-				return g.BaseFS.GetAttr(ctx, node.innerIno)
+				attr, err := g.BaseFS.GetAttr(ctx, node.innerIno)
+				if err != nil {
+					return inofs.Attr{}, err
+				}
+				return applyDirMtime(w, "", attr), nil
 			}
-			return g.syntheticDirAttr(ino, w.cleanTreeMtime()), nil
+			return g.syntheticDirAttr(ino, w.effectiveDirMtime("", w.cleanTreeMtime())), nil
 		}
 
 		if e, hit := w.lookup(node.rel); hit {
@@ -267,10 +275,10 @@ func (g *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 				}
 				return inofs.Attr{}, inofs.ErrNotFound
 			}
-			return g.overlayAttr(ino, w, e), nil
+			return applyDirMtime(w, node.rel, g.overlayAttr(ino, w, e)), nil
 		}
 		if n, head, tok := w.treeLookup(node.rel); tok {
-			attr := g.treeAttr(ino, n, w.cleanTreeMtime())
+			attr := applyDirMtime(w, node.rel, g.treeAttr(ino, n, w.cleanTreeMtime()))
 			if n.SizeBytes < 0 && (n.Kind == "file" || n.Kind == "symlink") && n.ObjectSHA != "" {
 				size := g.resolveTreeNodeSize(ctx, w, head, node.rel, n.ObjectSHA)
 				if err := ctx.Err(); err != nil {
@@ -285,7 +293,11 @@ func (g *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 			return attr, nil
 		}
 		if node.innerIno != 0 && !IsGitIno(node.innerIno) {
-			return g.BaseFS.GetAttr(ctx, node.innerIno)
+			attr, err := g.BaseFS.GetAttr(ctx, node.innerIno)
+			if err != nil {
+				return inofs.Attr{}, err
+			}
+			return applyDirMtime(w, node.rel, attr), nil
 		}
 		if cur, curOK := g.nodeForIno(ino); curOK && !cur.unlinked && cur.rel != node.rel {
 			continue
@@ -410,6 +422,9 @@ func (g *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	if req.Mtime != nil && !mutated {
 		e.mtime = *req.Mtime
 		w.set(node.rel, e)
+		if e.Kind == "dir" {
+			w.clearDirMtime(node.rel)
+		}
 	}
 	if mutated {
 		w.uploadMu.Lock()
@@ -422,13 +437,16 @@ func (g *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 			e, _ = w.lookup(node.rel)
 			e.mtime = *req.Mtime
 			w.set(node.rel, e)
+			if e.Kind == "dir" {
+				w.clearDirMtime(node.rel)
+			}
 		}
 		e, _ = w.lookup(node.rel)
 		releaseGate()
 		g.emitEvent(inofs.CacheEvent{Kind: inofs.EventAttrChanged, Ino: ino})
 		g.scheduleGitStateCheckpoint(node.viewPath)
 	}
-	return g.overlayAttr(ino, w, e), nil
+	return applyDirMtime(w, node.rel, g.overlayAttr(ino, w, e)), nil
 }
 
 func (g *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
@@ -488,6 +506,10 @@ workspaceAware:
 		}
 		if cw, crel, ok := g.workspaceFor(childPath); ok && crel == "" {
 			g.internWorkspaceNode(cw.id, "", childPath, true, e.Ino, false)
+			if e.Attr != nil {
+				cp := applyDirMtime(cw, "", *e.Attr)
+				e.Attr = &cp
+			}
 		}
 		byName[e.Name] = e
 	}
@@ -504,7 +526,7 @@ workspaceAware:
 		if ok && crel == "" {
 			wsID = cw.id
 			virtualAncestor = false
-			mtime = cw.cleanTreeMtime()
+			mtime = cw.effectiveDirMtime("", cw.cleanTreeMtime())
 		}
 		childIno := g.internWorkspaceNode(wsID, "", childPath, true, 0, virtualAncestor)
 		attr := g.syntheticDirAttr(childIno, mtime)
@@ -551,7 +573,7 @@ func (g *FS) readDirWorkspace(ctx context.Context, dirIno uint64, dirPath string
 			childIno := g.internWorkspaceNode(w.id, childRel, childPath, e.Kind == inofs.KindDir, e.Ino, false)
 			e.Ino = childIno
 			if e.Attr != nil {
-				cp := *e.Attr
+				cp := applyDirMtime(w, childRel, *e.Attr)
 				cp.Ino = childIno
 				e.Attr = &cp
 			}
@@ -605,7 +627,7 @@ func (g *FS) readDirWorkspace(ctx context.Context, dirIno uint64, dirPath string
 		childPath := joinViewPath(dirPath, row.name)
 		kind := kindFromOverlay(row.entry.Kind)
 		childIno := g.internWorkspaceNode(w.id, row.rel, childPath, kind == inofs.KindDir, 0, false)
-		attr := g.overlayAttr(childIno, w, row.entry)
+		attr := applyDirMtime(w, row.rel, g.overlayAttr(childIno, w, row.entry))
 		out[row.name] = inofs.DirEntry{
 			Ino:  childIno,
 			Name: row.name,
@@ -621,7 +643,7 @@ func (g *FS) readDirWorkspace(ctx context.Context, dirIno uint64, dirPath string
 		childPath := joinViewPath(dirPath, row.name)
 		kind := kindFromOverlay(row.node.Kind)
 		childIno := g.internWorkspaceNode(w.id, row.rel, childPath, kind == inofs.KindDir, 0, false)
-		attr := g.treeAttr(childIno, row.node, cleanMtime)
+		attr := applyDirMtime(w, row.rel, g.treeAttr(childIno, row.node, cleanMtime))
 		if row.node.SizeBytes < 0 && (row.node.Kind == "file" || row.node.Kind == "symlink") && row.node.ObjectSHA != "" {
 			size := g.resolveTreeNodeSize(ctx, w, head, row.rel, row.node.ObjectSHA)
 			if err := ctx.Err(); err != nil {
@@ -791,6 +813,9 @@ workspaceAware:
 			}
 			return inofs.Attr{}, nil, err
 		}
+		if !exists {
+			w.touchDirMtime(relDir(rel))
+		}
 		g.emitEvent(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: parent, Name: name, Ino: ino})
 		return h.attr(ctx), h, nil
 	}
@@ -939,10 +964,11 @@ workspaceAware:
 		return inofs.Attr{}, err
 	}
 	ino := g.internWorkspaceNode(w.id, rel, childPath, true, 0, false)
+	w.touchDirMtime(relDir(rel))
 	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: parent, Name: name, Ino: ino})
 	g.scheduleGitStateCheckpoint(childPath)
 	e, _ := w.lookup(rel)
-	return g.overlayAttr(ino, w, e), nil
+	return applyDirMtime(w, rel, g.overlayAttr(ino, w, e)), nil
 }
 
 func (g *FS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
@@ -1009,6 +1035,7 @@ workspaceAware:
 		return inofs.Attr{}, err
 	}
 	ino := g.internWorkspaceNode(w.id, rel, childPath, false, 0, false)
+	w.touchDirMtime(relDir(rel))
 	g.emitEvent(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: parent, Name: name, Ino: ino})
 	g.scheduleGitStateCheckpoint(childPath)
 	e, _ := w.lookup(rel)
@@ -1110,6 +1137,7 @@ workspaceAware:
 		return putErr
 	}
 	oldIno := g.commitUnlinkOrReplaceLocalState(ctx, w, rel, childPath, committed)
+	w.touchDirMtime(relDir(rel))
 	w.uploadMu.Unlock()
 	releaseGate()
 	if IsGitIno(oldIno) {
@@ -1168,6 +1196,26 @@ workspaceAware:
 		return err
 	}
 	if rel == "" {
+		// If a workspace was just removed via CLI (e.g. `drive9 git worktree
+		// remove --fast`), a local deleted marker or arm signal may have
+		// landed since our last refresh. Refresh once before refusing with
+		// EBUSY so removing the empty worktree root succeeds cleanly.
+		if g.localRoot != "" && (gitcache.WorkspaceDeleted(ctx, g.localRoot, w.id) || g.tryArmFromLocalSignals(true)) {
+			g.refreshWorkspaces(ctx, true)
+			if _, _, stillInWS := g.workspaceFor(childPath); !stillInWS {
+				if g.isWorkspaceAncestor(childPath) {
+					return inofs.ErrNotEmpty
+				}
+				if IsGitIno(parent) {
+					return inofs.ErrNotFound
+				}
+				err := g.BaseFS.Rmdir(ctx, parent, name)
+				if err == nil {
+					g.removeDirPath(childPath)
+				}
+				return err
+			}
+		}
 		return inofs.ErrBusy
 	}
 
@@ -1198,6 +1246,10 @@ workspaceAware:
 
 	w.uploadMu.Lock()
 	putErr := g.putOverlay(ctx, w, rel, overlayEntry{Op: "whiteout", Kind: "dir"})
+	if putErr == nil {
+		w.clearDirMtime(rel)
+		w.touchDirMtime(relDir(rel))
+	}
 	w.uploadMu.Unlock()
 	if putErr != nil {
 		return putErr

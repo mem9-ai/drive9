@@ -58,6 +58,8 @@ type workspace struct {
 	remoteUncertain     map[string]bool
 	tree                map[string]client.GitTreeNode
 	treeLoaded          string
+	dirMtimes           map[string]time.Time // monotonic mtime/ctime bumps for dirs mutated in this workspace
+	rootBaseMtime       time.Time
 	restoreWait         chan struct{}
 	restoreLatched      bool
 	// lastCheckpoint is accessed under FS.ckptMu.
@@ -152,6 +154,112 @@ func (w *workspace) set(rel string, e overlayEntry) {
 		w.overlay = make(map[string]overlayEntry)
 	}
 	w.overlay[rel] = e
+}
+
+// relDir returns the workspace-relative parent directory of rel, or "" when
+// rel is a direct child of the workspace root.
+func relDir(rel string) string {
+	rel = strings.Trim(strings.TrimSpace(rel), "/")
+	if rel == "" {
+		return ""
+	}
+	idx := strings.LastIndexByte(rel, '/')
+	if idx <= 0 {
+		return ""
+	}
+	return rel[:idx]
+}
+
+func (w *workspace) observeRootBaseMtime(t time.Time) {
+	if t.IsZero() {
+		return
+	}
+	w.mu.RLock()
+	need := t.After(w.rootBaseMtime)
+	w.mu.RUnlock()
+	if !need {
+		return
+	}
+	w.mu.Lock()
+	if t.After(w.rootBaseMtime) {
+		w.rootBaseMtime = t
+	}
+	w.mu.Unlock()
+}
+
+func (w *workspace) dirMtime(rel string) (time.Time, bool) {
+	w.mu.RLock()
+	t, ok := w.dirMtimes[rel]
+	w.mu.RUnlock()
+	return t, ok
+}
+
+func (w *workspace) clearDirMtime(rel string) {
+	w.mu.Lock()
+	delete(w.dirMtimes, rel)
+	w.mu.Unlock()
+}
+
+// touchDirMtime monotonically advances the directory mtime/ctime for rel
+// ("" for the workspace root) so POSIX directory-mtime consumers such as
+// git's core.untrackedCache observe a strictly newer timestamp after any
+// directory entry mutation (Create, Mkdir, Symlink, Unlink, Rmdir, Rename).
+func (w *workspace) touchDirMtime(rel string) time.Time {
+	now := time.Now().UTC()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.touchDirMtimeLocked(rel, now)
+}
+
+func (w *workspace) touchDirMtimeLocked(rel string, now time.Time) time.Time {
+	if w.dirMtimes == nil {
+		w.dirMtimes = make(map[string]time.Time)
+	}
+	prev := w.dirMtimes[rel]
+	if rel == "" {
+		if w.rootBaseMtime.After(prev) {
+			prev = w.rootBaseMtime
+		}
+	} else if e, ok := w.overlay[rel]; ok && e.mtime.After(prev) {
+		prev = e.mtime
+	}
+	clean := w.createdAt
+	if clean.IsZero() {
+		clean = gitCleanTreeDefaultMtime
+	} else {
+		clean = clean.UTC().Truncate(time.Second)
+	}
+	if clean.After(prev) {
+		prev = clean
+	}
+	if !now.After(prev) {
+		now = prev.Add(time.Microsecond)
+	}
+	w.dirMtimes[rel] = now
+	return now
+}
+
+func (w *workspace) effectiveDirMtime(rel string, base time.Time) time.Time {
+	if dm, ok := w.dirMtime(rel); ok && dm.After(base) {
+		return dm
+	}
+	return base
+}
+
+func applyDirMtime(w *workspace, rel string, attr inofs.Attr) inofs.Attr {
+	if w == nil || attr.Kind != inofs.KindDir {
+		return attr
+	}
+	if rel == "" && !attr.Mtime.IsZero() {
+		w.observeRootBaseMtime(attr.Mtime)
+	}
+	if dm, ok := w.dirMtime(rel); ok && dm.After(attr.Mtime) {
+		attr.Mtime = dm
+		if dm.After(attr.Ctime) {
+			attr.Ctime = dm
+		}
+	}
+	return attr
 }
 
 func (w *workspace) setRemoteOverlayConfirmed(rel string, e overlayEntry) {

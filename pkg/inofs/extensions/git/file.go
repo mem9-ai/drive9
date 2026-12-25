@@ -1857,6 +1857,17 @@ func (g *FS) finalizeLocalRenameLocked(
 	isDir bool,
 	committedNew, committedOld overlayEntry,
 ) (movedIno, replacedIno uint64) {
+	defer func() {
+		oldParentRel := relDir(relOld)
+		newParentRel := relDir(relNew)
+		w.touchDirMtime(oldParentRel)
+		if newParentRel != oldParentRel {
+			w.touchDirMtime(newParentRel)
+		}
+		if isDir {
+			w.clearDirMtime(relOld)
+		}
+	}()
 	if committedNew.Op == "whiteout" {
 		replacedIno = g.commitUnlinkOrReplaceLocalState(ctx, w, relNew, newPath, committedNew)
 		movedIno = g.commitUnlinkOrReplaceLocalState(ctx, w, relOld, oldPath, committedOld)
