@@ -1267,3 +1267,127 @@ func TestAdapterReadDirPlusReinternsEvictedAndNoPinLeakOnFullBuffer(t *testing.T
 	}
 	a.ReleaseDir(&gofuse.ReleaseIn{Fh: dirOut.Fh})
 }
+
+func TestAdapterReadDirPlusDoesNotPoisonDcacheAfterRename(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	for _, name := range []string{"a.txt", "b.tmp", "c.txt"} {
+		_, f, err := mem.Create(ctx, inofs.RootIno, name, 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create(%s): %v", name, err)
+		}
+		_ = f.Release(ctx)
+	}
+
+	var lookups []string
+	var mu sync.Mutex
+	a := New(mem, Config{
+		EntryTTL: 30 * time.Second,
+		AttrTTL:  30 * time.Second,
+		OnEntryLookup: func(parent, child uint64, name string) {
+			mu.Lock()
+			lookups = append(lookups, name)
+			mu.Unlock()
+		},
+	})
+	if err := a.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = a.Stop(ctx) }()
+
+	// Scenario 1: OpenDir -> Rename("b.tmp" -> "b.final") -> ReadDirPlus(Offset=0).
+	// ReadDirPlus MUST rewind the stale OpenDir snapshot and NEVER emit "b.tmp"
+	// into kernel dcache!
+	var openOut1 gofuse.OpenOut
+	if st := a.OpenDir(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: inofs.RootIno}}, &openOut1); st != gofuse.OK {
+		t.Fatalf("OpenDir(1): %v", st)
+	}
+	if st := a.Rename(nil, &gofuse.RenameIn{
+		InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+		Newdir:   inofs.RootIno,
+	}, "b.tmp", "b.final"); st != gofuse.OK {
+		t.Fatalf("Rename(b.tmp -> b.final): %v", st)
+	}
+
+	buf1 := make([]byte, 4096)
+	dlist1 := gofuse.NewDirEntryList(buf1, 0)
+	if st := a.ReadDirPlus(nil, &gofuse.ReadIn{InHeader: gofuse.InHeader{NodeId: inofs.RootIno}, Fh: openOut1.Fh, Offset: 0}, dlist1); st != gofuse.OK {
+		t.Fatalf("ReadDirPlus(1): %v", st)
+	}
+	a.ReleaseDir(&gofuse.ReleaseIn{Fh: openOut1.Fh})
+
+	mu.Lock()
+	got1 := append([]string(nil), lookups...)
+	lookups = nil
+	mu.Unlock()
+	for _, n := range got1 {
+		if n == "b.tmp" {
+			t.Fatalf("ReadDirPlus(Offset=0) after Rename resurrected stale dentry %q in lookups=%v", n, got1)
+		}
+	}
+	foundFinal := false
+	for _, n := range got1 {
+		if n == "b.final" {
+			foundFinal = true
+		}
+	}
+	if !foundFinal {
+		t.Fatalf("ReadDirPlus(Offset=0) after Rename did not emit refreshed entry b.final; lookups=%v", got1)
+	}
+
+	// Scenario 2: Multi-page ReadDirPlus(Offset=0, page 1) -> Rename("b.final" -> "b.v2")
+	// -> ReadDirPlus(Offset>0, page 2). Remaining entries from the pre-rename snapshot
+	// MUST be emitted with entryOut.NodeId == 0 (no OnEntryLookup / no kernel dcache link).
+	var openOut2 gofuse.OpenOut
+	if st := a.OpenDir(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: inofs.RootIno}}, &openOut2); st != gofuse.OK {
+		t.Fatalf("OpenDir(2): %v", st)
+	}
+
+	// Size smallBuf to hold exactly '.', '..', and 'a.txt' (offset 3), leaving 'b.final' and 'c.txt' for page 2.
+	var smallBuf []byte
+	for sz := 128; sz <= 4096; sz += 8 {
+		probe := gofuse.NewDirEntryList(make([]byte, sz), 0)
+		ok1 := probe.AddDirLookupEntry(gofuse.DirEntry{Ino: 1, Name: ".", Mode: syscall.S_IFDIR, Off: 1}) != nil
+		ok2 := ok1 && probe.AddDirLookupEntry(gofuse.DirEntry{Ino: 1, Name: "..", Mode: syscall.S_IFDIR, Off: 2}) != nil
+		ok3 := ok2 && probe.AddDirLookupEntry(gofuse.DirEntry{Ino: 2, Name: "a.txt", Mode: syscall.S_IFREG, Off: 3}) != nil
+		ok4 := ok3 && probe.AddDirLookupEntry(gofuse.DirEntry{Ino: 3, Name: "b.final", Mode: syscall.S_IFREG, Off: 4}) != nil
+		if ok3 && !ok4 {
+			smallBuf = make([]byte, sz)
+			break
+		}
+	}
+	if len(smallBuf) == 0 {
+		t.Fatal("failed to determine 3-entry DirEntryList buffer size")
+	}
+
+	dlist2a := gofuse.NewDirEntryList(smallBuf, 0)
+	if st := a.ReadDirPlus(nil, &gofuse.ReadIn{InHeader: gofuse.InHeader{NodeId: inofs.RootIno}, Fh: openOut2.Fh, Offset: 0}, dlist2a); st != gofuse.OK {
+		t.Fatalf("ReadDirPlus(2a): %v", st)
+	}
+	if dlist2a.Offset != 3 {
+		t.Fatalf("page 1 offset = %d, want 3", dlist2a.Offset)
+	}
+	mu.Lock()
+	lookups = nil
+	mu.Unlock()
+
+	if st := a.Rename(nil, &gofuse.RenameIn{
+		InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+		Newdir:   inofs.RootIno,
+	}, "b.final", "b.v2"); st != gofuse.OK {
+		t.Fatalf("Rename(b.final -> b.v2): %v", st)
+	}
+
+	dlist2b := gofuse.NewDirEntryList(make([]byte, 4096), dlist2a.Offset)
+	if st := a.ReadDirPlus(nil, &gofuse.ReadIn{InHeader: gofuse.InHeader{NodeId: inofs.RootIno}, Fh: openOut2.Fh, Offset: dlist2a.Offset}, dlist2b); st != gofuse.OK {
+		t.Fatalf("ReadDirPlus(2b): %v", st)
+	}
+	a.ReleaseDir(&gofuse.ReleaseIn{Fh: openOut2.Fh})
+
+	mu.Lock()
+	got2 := append([]string(nil), lookups...)
+	mu.Unlock()
+	if len(got2) != 0 {
+		t.Fatalf("multi-page ReadDirPlus after Rename must suppress kernel dcache EntryOut (NodeId=0), got lookups=%v", got2)
+	}
+}

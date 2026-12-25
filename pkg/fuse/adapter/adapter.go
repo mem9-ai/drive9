@@ -57,14 +57,24 @@ type openFileEntry struct {
 	ino  uint64
 }
 
+const dirMutShards = 256
+
+type dirMutSlot struct {
+	gen    atomic.Uint64
+	active atomic.Int32
+}
+
 type openDirStream struct {
-	mu         sync.Mutex
-	ino        uint64
-	entries    []inofs.DirEntry // starts with ".", ".."
-	nextCursor string
-	exhausted  bool
-	streaming  bool
-	hasRead    bool
+	mu           sync.Mutex
+	ino          uint64
+	entries      []inofs.DirEntry // starts with ".", ".."
+	nextCursor   string
+	exhausted    bool
+	streaming    bool
+	hasRead      bool
+	snapGen      uint64
+	snapReset    uint64
+	entriesFresh bool
 }
 
 // Adapter is an ultra-thin go-fuse RawFileSystem facade over an inofs.Filesystem.
@@ -93,6 +103,9 @@ type Adapter struct {
 	dirsMu   sync.RWMutex
 	openDirs map[uint64]*openDirStream
 
+	dirMuts     [dirMutShards]dirMutSlot
+	dirResetGen atomic.Uint64
+
 	pinner        inofs.InodePinner
 	pinMu         sync.Mutex
 	pinStopped    bool
@@ -120,6 +133,58 @@ func New(fs inofs.Filesystem, cfg Config) *Adapter {
 }
 
 func (a *Adapter) String() string { return a.cfg.FSName }
+
+func (a *Adapter) dirMutSlot(dirIno uint64) *dirMutSlot {
+	idx := (dirIno ^ (dirIno >> 32) ^ (dirIno >> 16)) & (dirMutShards - 1)
+	return &a.dirMuts[idx]
+}
+
+// beginDirMut marks a namespace mutation on dirIno as in-flight and advances
+// its mutation generation before and after the underlying operation so
+// concurrent or previously opened ReadDirPlus streams never re-insert stale
+// dentries into the kernel dcache.
+func (a *Adapter) beginDirMut(dirIno uint64) func() {
+	slot := a.dirMutSlot(dirIno)
+	slot.active.Add(1)
+	slot.gen.Add(1)
+	return func() {
+		slot.gen.Add(1)
+		slot.active.Add(-1)
+	}
+}
+
+func (a *Adapter) beginDirMutPair(dirA, dirB uint64) func() {
+	endA := a.beginDirMut(dirA)
+	if dirB == dirA {
+		return endA
+	}
+	endB := a.beginDirMut(dirB)
+	return func() {
+		endB()
+		endA()
+	}
+}
+
+func (a *Adapter) bumpDirMut(dirIno uint64) {
+	if dirIno != 0 {
+		a.dirMutSlot(dirIno).gen.Add(1)
+	}
+}
+
+func (a *Adapter) snapshotDirMut(dirIno uint64) (gen, resetGen uint64, busy bool) {
+	slot := a.dirMutSlot(dirIno)
+	resetGen = a.dirResetGen.Load()
+	gen = slot.gen.Load()
+	busy = slot.active.Load() > 0
+	return gen, resetGen, busy
+}
+
+func (a *Adapter) dirMutUnchanged(dirIno, snapGen, snapReset uint64) bool {
+	slot := a.dirMutSlot(dirIno)
+	return a.dirResetGen.Load() == snapReset &&
+		slot.active.Load() == 0 &&
+		slot.gen.Load() == snapGen
+}
 
 /* Lifecycle, Server Binding, and Observability Hooks */
 
@@ -412,12 +477,14 @@ func (a *Adapter) notifyEntryLookupWithReceipt(parent, child uint64, name string
 
 func (a *Adapter) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string, out *gofuse.EntryOut) gofuse.Status {
 	start := time.Now()
+	snapGen, snapReset, busy := a.snapshotDirMut(header.NodeId)
 	receipt := inofs.NewLookupPinReceipt()
 	defer receipt.ReleaseAll(a.pinner)
 	ctx := inofs.WithLookupPin(reqContextWithHeader(cancel, header), receipt)
 	attr, err := a.fs.Lookup(ctx, header.NodeId, name)
+	unchanged := !busy && a.dirMutUnchanged(header.NodeId, snapGen, snapReset)
 	if err != nil {
-		if errors.Is(err, inofs.ErrNotFound) && a.cfg.NegEntryTTL > 0 {
+		if errors.Is(err, inofs.ErrNotFound) && a.cfg.NegEntryTTL > 0 && unchanged {
 			out.NodeId = 0
 			out.SetEntryTimeout(a.cfg.NegEntryTTL)
 		}
@@ -426,6 +493,9 @@ func (a *Adapter) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name s
 		return st
 	}
 	a.fillEntryOut(attr, out)
+	if !unchanged {
+		out.SetEntryTimeout(0)
+	}
 	a.notifyEntryLookupWithReceipt(header.NodeId, attr.Ino, name, receipt)
 	a.record("lookup", start, gofuse.OK, 0)
 	return gofuse.OK
@@ -524,6 +594,7 @@ func (a *Adapter) Mknod(cancel <-chan struct{}, input *gofuse.MknodIn, name stri
 		a.record("mknod", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
+	defer a.beginDirMut(input.NodeId)()
 	receipt := inofs.NewLookupPinReceipt()
 	defer receipt.ReleaseAll(a.pinner)
 	ctx := inofs.WithLookupPin(reqContextWithHeader(cancel, &input.InHeader), receipt)
@@ -561,6 +632,7 @@ func (a *Adapter) Mkdir(cancel <-chan struct{}, input *gofuse.MkdirIn, name stri
 		a.record("mkdir", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
+	defer a.beginDirMut(input.NodeId)()
 	receipt := inofs.NewLookupPinReceipt()
 	defer receipt.ReleaseAll(a.pinner)
 	ctx := inofs.WithLookupPin(reqContextWithHeader(cancel, &input.InHeader), receipt)
@@ -583,6 +655,7 @@ func (a *Adapter) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name s
 		a.record("unlink", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
+	defer a.beginDirMut(header.NodeId)()
 	st := toStatus(a.fs.Unlink(reqContextWithHeader(cancel, header), header.NodeId, name))
 	a.record("unlink", start, st, 0)
 	return st
@@ -594,6 +667,7 @@ func (a *Adapter) Rmdir(cancel <-chan struct{}, header *gofuse.InHeader, name st
 		a.record("rmdir", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
+	defer a.beginDirMut(header.NodeId)()
 	st := toStatus(a.fs.Rmdir(reqContextWithHeader(cancel, header), header.NodeId, name))
 	a.record("rmdir", start, st, 0)
 	return st
@@ -605,6 +679,7 @@ func (a *Adapter) Rename(cancel <-chan struct{}, input *gofuse.RenameIn, oldName
 		a.record("rename", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
+	defer a.beginDirMutPair(input.NodeId, input.Newdir)()
 	st := toStatus(a.fs.Rename(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, oldName, input.Newdir, newName, input.Flags))
 	a.record("rename", start, st, 0)
 	return st
@@ -616,6 +691,7 @@ func (a *Adapter) Link(cancel <-chan struct{}, input *gofuse.LinkIn, filename st
 		a.record("link", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
+	defer a.beginDirMut(input.NodeId)()
 	receipt := inofs.NewLookupPinReceipt()
 	defer receipt.ReleaseAll(a.pinner)
 	ctx := inofs.WithLookupPin(reqContextWithHeader(cancel, &input.InHeader), receipt)
@@ -637,6 +713,7 @@ func (a *Adapter) Symlink(cancel <-chan struct{}, header *gofuse.InHeader, point
 		a.record("symlink", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
+	defer a.beginDirMut(header.NodeId)()
 	receipt := inofs.NewLookupPinReceipt()
 	defer receipt.ReleaseAll(a.pinner)
 	ctx := inofs.WithLookupPin(reqContextWithHeader(cancel, header), receipt)
@@ -693,6 +770,7 @@ func (a *Adapter) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name st
 		a.record("create", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
 	}
+	defer a.beginDirMut(input.NodeId)()
 	receipt := inofs.NewLookupPinReceipt()
 	defer receipt.ReleaseAll(a.pinner)
 	ctx := inofs.WithLookupPin(reqContextWithHeader(cancel, &input.InHeader), receipt)
@@ -969,11 +1047,12 @@ func (a *Adapter) resolveParentIno(ctx context.Context, ino uint64) uint64 {
 // implements inofs.DirStreamFS) or the full directory listing (for overlay
 // layers that merge planes via ReadDir). Never uses inofs.As, which would
 // bypass upper overlay layers.
-func (a *Adapter) loadDirInitial(ctx context.Context, ino uint64) ([]inofs.DirEntry, string, bool, bool, error) {
+func (a *Adapter) loadDirInitial(ctx context.Context, ino uint64) ([]inofs.DirEntry, string, bool, bool, uint64, uint64, bool, error) {
+	snapGen, snapReset, busy := a.snapshotDirMut(ino)
 	if ds, ok := a.fs.(inofs.DirStreamFS); ok {
 		page, err := ds.ReadDirPage(ctx, ino, "", a.cfg.DirPageSize)
 		if err != nil {
-			return nil, "", false, false, err
+			return nil, "", false, false, 0, 0, false, err
 		}
 		parentIno := a.resolveParentIno(ctx, ino)
 		entries := make([]inofs.DirEntry, 0, len(page.Entries)+2)
@@ -982,12 +1061,13 @@ func (a *Adapter) loadDirInitial(ctx context.Context, ino uint64) ([]inofs.DirEn
 			inofs.DirEntry{Ino: parentIno, Name: "..", Kind: inofs.KindDir},
 		)
 		entries = append(entries, page.Entries...)
-		return entries, page.NextCursor, page.NextCursor == "", true, nil
+		fresh := !busy && a.dirMutUnchanged(ino, snapGen, snapReset)
+		return entries, page.NextCursor, page.NextCursor == "", true, snapGen, snapReset, fresh, nil
 	}
 
 	children, err := a.fs.ReadDir(ctx, ino)
 	if err != nil {
-		return nil, "", false, false, err
+		return nil, "", false, false, 0, 0, false, err
 	}
 	parentIno := a.resolveParentIno(ctx, ino)
 	entries := make([]inofs.DirEntry, 0, len(children)+2)
@@ -996,11 +1076,12 @@ func (a *Adapter) loadDirInitial(ctx context.Context, ino uint64) ([]inofs.DirEn
 		inofs.DirEntry{Ino: parentIno, Name: "..", Kind: inofs.KindDir},
 	)
 	entries = append(entries, children...)
-	return entries, "", true, false, nil
+	fresh := !busy && a.dirMutUnchanged(ino, snapGen, snapReset)
+	return entries, "", true, false, snapGen, snapReset, fresh, nil
 }
 
 func (a *Adapter) rewindDirStreamLocked(ctx context.Context, stream *openDirStream) error {
-	entries, nextCursor, exhausted, streaming, err := a.loadDirInitial(ctx, stream.ino)
+	entries, nextCursor, exhausted, streaming, snapGen, snapReset, fresh, err := a.loadDirInitial(ctx, stream.ino)
 	if err != nil {
 		return err
 	}
@@ -1008,6 +1089,9 @@ func (a *Adapter) rewindDirStreamLocked(ctx context.Context, stream *openDirStre
 	stream.nextCursor = nextCursor
 	stream.exhausted = exhausted
 	stream.streaming = streaming
+	stream.snapGen = snapGen
+	stream.snapReset = snapReset
+	stream.entriesFresh = fresh
 	return nil
 }
 
@@ -1022,6 +1106,9 @@ func (a *Adapter) ensureDirIndexLocked(ctx context.Context, stream *openDirStrea
 		page, err := ds.ReadDirPage(ctx, stream.ino, prevCursor, a.cfg.DirPageSize)
 		if err != nil {
 			return false, err
+		}
+		if stream.entriesFresh && !a.dirMutUnchanged(stream.ino, stream.snapGen, stream.snapReset) {
+			stream.entriesFresh = false
 		}
 		stream.entries = append(stream.entries, page.Entries...)
 		stream.nextCursor = page.NextCursor
@@ -1049,7 +1136,7 @@ func (a *Adapter) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gof
 			return st
 		}
 	}
-	entries, nextCursor, exhausted, streaming, err := a.loadDirInitial(ctx, input.NodeId)
+	entries, nextCursor, exhausted, streaming, snapGen, snapReset, fresh, err := a.loadDirInitial(ctx, input.NodeId)
 	if err != nil {
 		st := toStatus(err)
 		a.record("opendir", start, st, 0)
@@ -1057,11 +1144,14 @@ func (a *Adapter) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gof
 	}
 
 	stream := &openDirStream{
-		ino:        input.NodeId,
-		entries:    entries,
-		nextCursor: nextCursor,
-		exhausted:  exhausted,
-		streaming:  streaming,
+		ino:          input.NodeId,
+		entries:      entries,
+		nextCursor:   nextCursor,
+		exhausted:    exhausted,
+		streaming:    streaming,
+		snapGen:      snapGen,
+		snapReset:    snapReset,
+		entriesFresh: fresh,
 	}
 
 	fh := a.allocFH()
@@ -1146,7 +1236,7 @@ func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out 
 		a.record("readdirplus", start, gofuse.OK, 0)
 		return gofuse.OK
 	}
-	if input.Offset == 0 && stream.hasRead {
+	if input.Offset == 0 && (stream.hasRead || !stream.entriesFresh || !a.dirMutUnchanged(stream.ino, stream.snapGen, stream.snapReset)) {
 		if err := a.rewindDirStreamLocked(ctx, stream); err != nil {
 			st := toStatus(err)
 			a.record("readdirplus", start, st, 0)
@@ -1183,54 +1273,65 @@ func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out 
 			continue
 		}
 
+		// Only populate kernel dcache EntryOut when the directory snapshot is
+		// guaranteed unmodified since fetch. Leaving entryOut.NodeId == 0 tells
+		// Linux fuse_direntplus_link to return the name to getdents64 without
+		// resurrecting deleted/renamed dentries into kernel dcache.
+		allowDcache := stream.entriesFresh && a.dirMutUnchanged(stream.ino, stream.snapGen, stream.snapReset)
 		receipt := inofs.NewLookupPinReceipt()
 		var (
 			attr    inofs.Attr
 			hasAttr bool
 		)
-		if e.Attr != nil && e.Attr.Ino != 0 {
-			if e.Attr.Ino > inofs.RootIno {
-				if tp, ok := a.pinner.(inofs.TryInodePinner); ok {
-					if tp.TryPinIno(e.Attr.Ino) {
-						receipt.RecordPinned(e.Attr.Ino)
+		if allowDcache {
+			if e.Attr != nil && e.Attr.Ino != 0 {
+				if e.Attr.Ino > inofs.RootIno {
+					if tp, ok := a.pinner.(inofs.TryInodePinner); ok {
+						if tp.TryPinIno(e.Attr.Ino) {
+							receipt.RecordPinned(e.Attr.Ino)
+							attr = *e.Attr
+							hasAttr = true
+						} else if lAttr, lerr := a.fs.Lookup(inofs.WithLookupPin(ctx, receipt), input.NodeId, e.Name); lerr == nil {
+							attr = lAttr
+							hasAttr = true
+						}
+					} else {
 						attr = *e.Attr
-						hasAttr = true
-					} else if lAttr, lerr := a.fs.Lookup(inofs.WithLookupPin(ctx, receipt), input.NodeId, e.Name); lerr == nil {
-						attr = lAttr
 						hasAttr = true
 					}
 				} else {
 					attr = *e.Attr
 					hasAttr = true
 				}
-			} else {
-				attr = *e.Attr
-				hasAttr = true
-			}
-		} else if e.Ino == 0 {
-			if lAttr, lerr := a.fs.Lookup(inofs.WithLookupPin(ctx, receipt), input.NodeId, e.Name); lerr == nil {
-				attr = lAttr
-				hasAttr = true
-			}
-		} else if e.Ino > inofs.RootIno {
-			if tp, ok := a.pinner.(inofs.TryInodePinner); ok {
-				if tp.TryPinIno(e.Ino) {
-					receipt.RecordPinned(e.Ino)
-					if gAttr, gerr := a.fs.GetAttr(ctx, e.Ino); gerr == nil {
-						attr = gAttr
+			} else if e.Ino == 0 {
+				if lAttr, lerr := a.fs.Lookup(inofs.WithLookupPin(ctx, receipt), input.NodeId, e.Name); lerr == nil {
+					attr = lAttr
+					hasAttr = true
+				}
+			} else if e.Ino > inofs.RootIno {
+				if tp, ok := a.pinner.(inofs.TryInodePinner); ok {
+					if tp.TryPinIno(e.Ino) {
+						receipt.RecordPinned(e.Ino)
+						if gAttr, gerr := a.fs.GetAttr(ctx, e.Ino); gerr == nil {
+							attr = gAttr
+							hasAttr = true
+						}
+					} else if lAttr, lerr := a.fs.Lookup(inofs.WithLookupPin(ctx, receipt), input.NodeId, e.Name); lerr == nil {
+						attr = lAttr
 						hasAttr = true
 					}
-				} else if lAttr, lerr := a.fs.Lookup(inofs.WithLookupPin(ctx, receipt), input.NodeId, e.Name); lerr == nil {
-					attr = lAttr
+				} else if gAttr, gerr := a.fs.GetAttr(ctx, e.Ino); gerr == nil {
+					attr = gAttr
 					hasAttr = true
 				}
 			} else if gAttr, gerr := a.fs.GetAttr(ctx, e.Ino); gerr == nil {
 				attr = gAttr
 				hasAttr = true
 			}
-		} else if gAttr, gerr := a.fs.GetAttr(ctx, e.Ino); gerr == nil {
-			attr = gAttr
-			hasAttr = true
+			if hasAttr && !a.dirMutUnchanged(stream.ino, stream.snapGen, stream.snapReset) {
+				hasAttr = false
+				stream.entriesFresh = false
+			}
 		}
 
 		dirEntry := gofuse.DirEntry{
