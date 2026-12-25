@@ -7,6 +7,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -45,13 +46,14 @@ func TestMountViewSwitchUsesTerminalReadOnlyState(t *testing.T) {
 }
 
 func TestMountViewSwitchRebuildsPendingWritableRuntimeAfterRefusal(t *testing.T) {
-	sw, _, _, _ := viewSwitchFixture(t)
+	sw, fb, _, _ := viewSwitchFixture(t)
 	ctrl := startViewControlFixture(t, sw)
 	ctx := context.Background()
 
 	var fenceCalls atomic.Int32
 	origFence := sw.fence
 	sw.mu.Lock()
+	sw.timing = layerLeaseTiming{renewInterval: 20 * time.Millisecond, callTimeout: 500 * time.Millisecond}
 	sw.fence = func(fctx context.Context) error {
 		if fenceCalls.Add(1) == 2 {
 			return errors.New("injected post-build fence interruption")
@@ -70,12 +72,17 @@ func TestMountViewSwitchRebuildsPendingWritableRuntimeAfterRefusal(t *testing.T)
 
 	sw.mu.Lock()
 	writable := sw.pendingTarget
+	committedLease := sw.pendingLease
+	pendingInstalled := sw.pendingInstalled
+	sw.cfg.writeState.noteReadOnlyResponse()
+	sw.mu.Unlock()
+
 	require.NotNil(t, writable)
 	require.NotNil(t, writable.writeback)
 	require.NotNil(t, writable.staging)
-	require.False(t, sw.pendingInstalled)
-	sw.cfg.writeState.noteReadOnlyResponse()
-	sw.mu.Unlock()
+	require.NotNil(t, committedLease)
+	require.Same(t, committedLease, writable.layerLease)
+	require.False(t, pendingInstalled)
 
 	resp, err := mountcontrol.RequestSwitch(ctx, ctrl.SocketPath(), req)
 	require.NoError(t, err)
@@ -85,10 +92,32 @@ func TestMountViewSwitchRebuildsPendingWritableRuntimeAfterRefusal(t *testing.T)
 	sw.mu.Lock()
 	installed := sw.current
 	writableStopped := writable.stopped
+	var installedLease *layerMountBinding
+	if installed != nil {
+		installedLease = installed.layerLease
+	}
 	sw.mu.Unlock()
 	require.NotSame(t, writable, installed)
 	require.True(t, writableStopped)
 	require.Nil(t, installed.writeback)
 	require.Nil(t, installed.staging)
 	require.True(t, installed.fs.publishedWritesBlocked())
+	require.NotNil(t, installedLease)
+	require.Same(t, committedLease, installedLease)
+	if installedLease.renewDone == nil {
+		t.Fatal("installed runtime lease has no renewal loop")
+	}
+	select {
+	case <-installedLease.renewDone:
+		t.Fatal("installed runtime lease renewal stopped after rebuild")
+	default:
+	}
+	fb.mu.Lock()
+	renewsAfterReplay := fb.renewCnt
+	fb.mu.Unlock()
+	require.Eventually(t, func() bool {
+		fb.mu.Lock()
+		defer fb.mu.Unlock()
+		return fb.renewCnt > renewsAfterReplay
+	}, 2*time.Second, 10*time.Millisecond, "installed runtime lease renewal must continue after rebuild")
 }

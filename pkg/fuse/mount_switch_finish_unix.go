@@ -67,6 +67,15 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 			s.pendingPlan = plan
 		}
 	}
+	// pendingTarget.stop stops its lease's renewal, so discard the provisional
+	// writable runtime before reverify starts renewal for the replacement.
+	if !s.pendingInstalled && mountRuntimeReadOnly(&s.cfg) && s.pendingTarget != nil &&
+		(s.pendingTarget.writeback != nil || s.pendingTarget.staging != nil) {
+		if err := s.pendingTarget.stop(ctx); err != nil {
+			return s.recoveringResp(dec, err)
+		}
+		s.pendingTarget = nil
+	}
 
 	targetLease, errResp := s.reverifyPendingTargetLeaseLocked(ctx, snap, dec)
 	if errResp != nil {
@@ -78,13 +87,6 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 			return s.recoveringResp(dec, err)
 		}
 		s.outgoingStopped = true
-	}
-	if !s.pendingInstalled && mountRuntimeReadOnly(&s.cfg) && s.pendingTarget != nil &&
-		(s.pendingTarget.writeback != nil || s.pendingTarget.staging != nil) {
-		if err := s.pendingTarget.stop(ctx); err != nil {
-			return s.recoveringResp(dec, err)
-		}
-		s.pendingTarget = nil
 	}
 	if s.pendingTarget == nil {
 		rt, berr := s.buildRuntime(ctx, dec.Target, targetLease)
