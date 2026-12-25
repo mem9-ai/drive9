@@ -1,19 +1,19 @@
 ---
 name: drive9
-description: TiDB Cloud Filesystem provides persistent, searchable storage for AI agents. Store, read, mount, and semantically search files across sessions and agent handoffs using the drive9 CLI or native drive9 MCP server.
+description: Drive9 (TiDB Cloud Filesystem) provides persistent, multi-mount cloud workspaces for AI agents. Mount shared workspaces across sandboxes, branch isolated multi-agent attempts with LayerFS, delegate path-scoped tokens, run remote sandbox commands via drive9 exec, or connect over stdio MCP.
 metadata:
-  version: 0.2.0
+  version: 0.3.0
   homepage: https://drive9.ai
   repository: https://github.com/mem9-ai/drive9
 ---
 
-# TiDB Cloud Filesystem
+# Drive9 (TiDB Cloud Filesystem)
 
-TiDB Cloud Filesystem is a persistent, searchable network filesystem for AI agents built on TiDB and S3. Files written to TiDB Cloud Filesystem survive context resets, container restarts, and cross-agent handoffs.
+Drive9 is an open-source (Apache-2.0) persistent workspace filesystem and runtime layer for AI agents, built on TiDB and object storage. Files stored in Drive9 survive context resets, container restarts, multi-sandbox fan-out, and cross-agent handoffs.
 
 ## Setup
 
-Install the `drive9` CLI and provision a context if `drive9 ctx show` does not already report an active context:
+Install the `drive9` CLI and provision a workspace context if `drive9 ctx show` does not already report an active context:
 
 ```bash
 # macOS / Linux
@@ -27,11 +27,11 @@ irm https://drive9.ai/install.ps1 | iex
 drive9 create
 ```
 
-`drive9 create` provisions a workspace and writes credentials to `~/.drive9/config`. Never copy or print raw API keys or vault tokens into chat messages or source files.
+`drive9 create` provisions a workspace and writes credentials to `~/.drive9/config`. Never copy or print raw API keys or bearer tokens into chat messages or committed files.
 
 ## Native MCP Server
 
-If your host supports the Model Context Protocol (Claude Code, Claude Desktop, Cursor, Windsurf, VS Code, or Kimi), start the built-in stdio MCP server:
+If your host supports the Model Context Protocol (Claude Code, Claude Desktop, OpenAI Codex, Cursor, Windsurf, VS Code, OpenHands), start the built-in stdio MCP server:
 
 ```bash
 drive9 mcp
@@ -40,11 +40,11 @@ drive9 mcp
 Optional safety flags:
 
 - `--context <name>`: pin to a specific owner or `fs_scoped` context
-- `--root <dir>`: client-side path prefix for file operations (for example `/workspace`); server-side symlinks follow server resolution, so use an `fs_scoped` token for server-enforced workspace isolation
-- `--read-only`: expose only read-only tools (`drive9_ls`, `drive9_stat`, `drive9_read`, `drive9_grep`, `drive9_find`)
+- `--root <dir>`: client-side path prefix for file operations (for example `/workspace`); pair with an `fs_scoped` token for server-enforced path isolation
+- `--read-only`: expose only the 5 read-only tools (`drive9_ls`, `drive9_stat`, `drive9_read`, `drive9_grep`, `drive9_find`)
 - `--max-read-bytes <n>`: default and maximum byte cap enforced on every `drive9_read` call (default `262144`)
 
-Exposed MCP tools: `drive9_ls`, `drive9_stat`, `drive9_read`, `drive9_write`, `drive9_append`, `drive9_mkdir`, `drive9_mv`, `drive9_rm`, `drive9_grep`, `drive9_find`. Vault secrets and admin endpoints are never exposed over MCP.
+Exposed MCP tools (10 total): `drive9_ls`, `drive9_stat`, `drive9_read`, `drive9_write`, `drive9_append`, `drive9_mkdir`, `drive9_mv`, `drive9_rm`, `drive9_grep`, `drive9_find`. Vault secrets and admin endpoints are never exposed over MCP.
 
 ## CLI Quick Reference
 
@@ -54,9 +54,11 @@ Remote paths use a leading `:` prefix (for example `:/notes/plan.md`). Parent di
 # Contexts
 drive9 ctx show
 drive9 ctx ls
+drive9 ctx ls --scoped
 drive9 ctx use <name>
 
 # File operations
+drive9 fs mkdir :/runs/job-1
 drive9 fs ls :/
 drive9 fs cp ./local.md :/notes/plan.md
 drive9 fs cp - :/notes/summary.md          # upload from stdin
@@ -69,14 +71,74 @@ drive9 fs rm :/notes/final.md
 # Semantic + structural search
 drive9 fs grep "pricing strategy" /
 drive9 fs find / -name "*.md" -tag topic=pricing
-
-# Local FUSE mount
-drive9 mount :/workspace ~/drive9-workspace
-drive9 umount ~/drive9-workspace
 ```
 
-## When to Use drive9
+## Multi-Mount Shared Workspaces
 
-- **Persist deliverables and handoff state**: Save reports, configs, plans, or intermediate artifacts to TiDB Cloud Filesystem so later sessions or other agents can continue without redoing work.
-- **Retrieve prior work**: Prefer `drive9_grep` / `drive9 fs grep` for conceptual natural-language lookup and `drive9_find` / `drive9 fs find` for filename, tag, date, or size filters.
-- **Keep scopes narrow**: When running unattended agents, prefer an `fs_scoped` token (`drive9 token issue`) or `drive9 mcp --root <dir> [--read-only]`.
+Mount a persistent Drive9 workspace locally or inside multiple sandboxes simultaneously:
+
+```bash
+# Default mount: multi-mount safe with real-time SSE cache invalidation
+mkdir -p ~/drive9-workspace
+drive9 mount :/ ~/drive9-workspace
+
+# Ensure buffered writeback is flushed before handoff or unmount
+drive9 mount drain ~/drive9-workspace
+drive9 umount --require-drain ~/drive9-workspace
+```
+
+- **Default shared mode (`--exclusive=false`)**: Safe when a laptop mount, cloud sandboxes, and out-of-band `drive9 fs` / MCP / SDK calls share the same workspace. Best for human-agent handoffs and parallel workers writing to disjoint subdirectories (e.g. `:/runs/job-1/worker-a/`, `:/runs/job-1/worker-b/`). Concurrent edits to the exact same file do not auto-merge.
+- **Read-only & sole-writer flags**: Pass `--read-only` for pure reader sandboxes; pass `--exclusive` only when a single FUSE mount is guaranteed to be the sole writer with no external API/CLI mutations.
+
+## Multi-Agent Collaboration: LayerFS Branches & Scoped Handoffs
+
+### 1. Isolated parallel attempts (`drive9 fs layer`)
+
+When multiple agents modify overlapping files (such as competing code fixes), give each agent an isolated Copy-on-Write LayerFS branch instead of writing to the same path on Main:
+
+```bash
+drive9 fs layer create :/ --name agent-a
+drive9 fs layer create :/ --name agent-b
+
+# Read/write through a layer via CLI or FUSE mount
+drive9 fs cp --layer agent-a ./fix.patch :/repo/fix.patch
+drive9 mount --layer agent-a ./work-a
+
+# Inspect, merge with server-side conflict detection, or discard
+drive9 fs layer inspect agent-a
+drive9 fs layer merge agent-a
+drive9 fs layer rm agent-b
+```
+
+### 2. Least-privilege cross-agent handoff (`drive9 token issue`)
+
+Mint a short-lived, path-scoped `fs_scoped` token when handing a workspace subtree to another agent or container:
+
+```bash
+# Producer mints a 1-hour scoped token restricted to /project
+drive9 token issue --ttl 1h --allow /:pseudoroot --allow /project:read,list,write --print
+
+# Recipient configures a context on another machine/container (pass token via secret env/file)
+drive9 ctx add --name handoff --server https://api.drive9.ai --api-key "$SCOPED_TOKEN"
+```
+
+## Remote Workspace Execution (`drive9 exec`)
+
+When the connected Drive9 server has remote execution enabled, run commands in a disposable cloud executor/sandbox mounted against `/workspace`:
+
+```bash
+# Run against a remote workspace path (works from any OS, with or without a local mount)
+drive9 exec -w repo 'npm test'
+
+# Isolated clean sandbox, read-only verification, or against a specific LayerFS branch
+drive9 exec --fresh --read-only -w repo 'pytest -q'
+drive9 exec --layer agent-a -w repo 'go test ./...'
+```
+
+Note: Inside a local Linux FUSE mount, `drive9 exec` automatically drains local writeback and tracks your current subdirectory. On macOS/Windows default WebDAV mounts or outside a mount, always pass `-w <path>` explicitly after uploading local files.
+
+## When to Use Drive9
+
+- **Cross-session & cross-sandbox persistence**: Keep datasets, repos, build artifacts, and plans alive across ephemeral containers and agent handoffs.
+- **Parallel multi-agent workflows**: Use default shared mounts with disjoint subdirectories for map-reduce/research fan-out, and `drive9 fs layer` branches when agents edit overlapping files.
+- **Least-privilege delegation**: Issue narrow `fs_scoped` tokens (`drive9 token issue`) or run `drive9 mcp --root <dir> [--read-only]` for untrusted or specialized subagents.

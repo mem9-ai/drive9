@@ -1,7 +1,16 @@
 {
   "name": "drive9",
   "version": "0.5.0",
-  "description": "TypeScript SDK for drive9 — an agent-native filesystem with semantic search",
+  "description": "TypeScript SDK for Drive9 — persistent cloud filesystem and workspace runtime for AI agents",
+  "homepage": "https://drive9.ai",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mem9-ai/drive9.git",
+    "directory": "clients/drive9-js"
+  },
+  "bugs": {
+    "url": "https://github.com/mem9-ai/drive9/issues"
+  },
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -39,7 +48,16 @@
   "keywords": [
     "drive9",
     "filesystem",
-    "sdk"
+    "sdk",
+    "ai-agents",
+    "agent-infrastructure",
+    "agent-workspace",
+    "multi-agent",
+    "sandbox",
+    "fuse",
+    "mcp",
+    "just-bash",
+    "semantic-search"
   ],
   "license": "Apache-2.0",
   "peerDependencies": {
