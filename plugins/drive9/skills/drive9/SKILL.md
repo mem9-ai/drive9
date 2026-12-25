@@ -54,7 +54,7 @@ Remote paths use a leading `:` prefix (for example `:/notes/plan.md`). Parent di
 # Contexts
 drive9 ctx show
 drive9 ctx ls
-drive9 ctx ls --scoped
+drive9 ctx list --scoped
 drive9 ctx use <name>
 
 # File operations
@@ -97,8 +97,8 @@ drive9 umount --require-drain ~/drive9-workspace
 When multiple agents modify overlapping files (such as competing code fixes), give each agent an isolated Copy-on-Write LayerFS branch instead of writing to the same path on Main:
 
 ```bash
-drive9 fs layer create :/ --name agent-a
-drive9 fs layer create :/ --name agent-b
+drive9 fs layer create --name agent-a :/
+drive9 fs layer create --name agent-b :/
 
 # Read/write through a layer via CLI or FUSE mount
 drive9 fs cp --layer agent-a ./fix.patch :/repo/fix.patch
