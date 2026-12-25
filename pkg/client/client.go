@@ -436,18 +436,15 @@ type BatchWriteItem struct {
 // (or omitted). Other authorized content-only items may still commit. Backend
 // errors never map to 403; post-commit errors preserve their committed revision.
 // Only that per-item 403/0 is a definite authorization non-commit. Top-level
-// errors and item errors without a commit receipt do not establish whether
-// content committed. In Main, ResourceID with a positive Revision identifies
-// the committed object even when post-commit bookkeeping returns item status 500.
+// errors and other per-item errors do not establish whether content committed.
 // The server contract was introduced in https://github.com/tidbcloud/fs/pull/189;
 // see docs/design/fuse-durability-policy.md for client fallback semantics.
 type BatchWriteResult struct {
-	Path       string `json:"path"`
-	Status     int    `json:"status"`
-	Error      string `json:"error,omitempty"`
-	Code       string `json:"code,omitempty"`
-	Revision   int64  `json:"revision,omitempty"`
-	ResourceID string `json:"resource_id,omitempty"` // Main object whose write was confirmed committed
+	Path     string `json:"path"`
+	Status   int    `json:"status"`
+	Error    string `json:"error,omitempty"`
+	Code     string `json:"code,omitempty"`
+	Revision int64  `json:"revision,omitempty"`
 }
 
 // OK reports whether the per-path batch write result is successful.
@@ -1619,42 +1616,6 @@ func (c *Client) DeleteFileConditionalCtx(ctx context.Context, path string, expe
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDeleteSuccessBodyBytes))
 	return nil
-}
-
-// DeleteFileIfMatchCtx removes only the named Main resource. A proven miss
-// is already settled. Older servers reject this kind instead of ignoring the ID.
-func (c *Client) DeleteFileIfMatchCtx(ctx context.Context, path, id string) error {
-	if c.view.LayerID != "" || c.publishedFSID != "" {
-		return fmt.Errorf("%w: conditional delete requires a Main resource ID", viewprotocol.ErrUnsupportedInLayerView)
-	}
-	if id == "" || strings.TrimSpace(id) != id || strings.Contains(id, ",") {
-		return fmt.Errorf("conditional delete requires a Main resource ID")
-	}
-	req, err := c.newFSRequest(ctx, http.MethodDelete, path, "?kind=file-if-match", nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("X-Dat9-Expected-Resource", id)
-	resp, err := c.doNoRedirect(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDeleteSuccessBodyBytes))
-		return nil
-	}
-	err = readError(resp)
-	var se *StatusError
-	if errors.As(err, &se) {
-		switch {
-		case se.StatusCode == http.StatusNotFound && se.Code == "PATH_NOT_FOUND":
-			return nil
-		case se.StatusCode == http.StatusConflict && se.Code == "RESOURCE_MISMATCH":
-			return ErrResourceMismatch
-		}
-	}
-	return err
 }
 
 // DeleteDirCtx removes an empty directory with a server-side type hint.

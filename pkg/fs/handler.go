@@ -81,12 +81,6 @@ type HandleLseek interface {
 	Lseek(ctx context.Context, off int64, whence uint32) (int64, error)
 }
 
-// HandleCreatedResource reports the ResourceID echoed by this handle's own
-// successful create. Empty means the handle has no creation receipt.
-type HandleCreatedResource interface {
-	CreatedResourceID() string
-}
-
 // ForgetKeeper is implemented by handlers whose pending state (staged
 // buffers, queued commits) must keep a forgotten inode's path mapping
 // alive.

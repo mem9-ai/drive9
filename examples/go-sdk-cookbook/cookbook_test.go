@@ -93,10 +93,7 @@ func ExampleClient_filesystemCRUDAndMetadata() {
 	_, _ = c.CreateFileCtx(ctx, "/workspace/empty-ctx.txt")
 	// The identity echo is optional: a server that reports it lets a caller
 	// bind later writes to the object THIS create produced.
-	if _, id, err := c.CreateFileCreatedCtx(ctx, "/workspace/empty-created.txt"); err == nil && id != "" {
-		// Delete only the original Main file. Never fall back to a path-only delete.
-		_ = c.DeleteFileIfMatchCtx(ctx, "/workspace/empty-created.txt", id)
-	}
+	_, _, _ = c.CreateFileCreatedCtx(ctx, "/workspace/empty-created.txt")
 	// The completion-identity contract is negotiated up front: a caller that
 	// must bind later writes to the published object decides BEFORE publishing.
 	_ = c.CachedCompletionIdentitySupported()
@@ -1092,7 +1089,6 @@ var coveredClientMethods = map[string]bool{
 	"DeleteDirCtx":                           true,
 	"DeleteFileConditionalCtx":               true,
 	"DeleteFileCtx":                          true,
-	"DeleteFileIfMatchCtx":                   true,
 	"DeleteGitWorkspace":                     true,
 	"DeleteVaultSecret":                      true,
 	"CommitExtentPatch":                      true,

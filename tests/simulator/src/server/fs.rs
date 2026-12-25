@@ -134,29 +134,9 @@ fn lookup(t: &Arc<TenantDb>, p: &str) -> Result<(String, Node), StoreError> {
     Err(StoreError::NotFound)
 }
 
-fn required_expected_resource(req: &FsReq) -> Result<String, Response> {
-    let values = req.headers.get_all("x-dat9-expected-resource");
-    let mut it = values.iter();
-    let Some(value) = it.next() else {
-        return Err(err_code_resp(400, "invalid_expected_resource", "one X-Dat9-Expected-Resource header is required"));
-    };
-    if it.next().is_some() {
-        return Err(err_code_resp(400, "invalid_expected_resource", "one X-Dat9-Expected-Resource header is required"));
-    }
-    let Ok(raw) = value.to_str() else {
-        return Err(err_code_resp(400, "invalid_expected_resource", "invalid X-Dat9-Expected-Resource header"));
-    };
-    let expected = raw.trim();
-    if expected.is_empty() || expected.contains(',') {
-        return Err(err_code_resp(400, "invalid_expected_resource", "one X-Dat9-Expected-Resource header is required"));
-    }
-    Ok(expected.to_string())
-}
-
 fn store_err(e: StoreError) -> Response {
     match e {
         StoreError::NotFound => err_resp(404, "not found"),
-        StoreError::ResourceMismatch => err_code_resp(409, "RESOURCE_MISMATCH", "path names a different resource"),
         StoreError::PathConflict => err_code_resp(409, "path_conflict", "path conflict"),
         StoreError::InvalidPath(msg) => err_resp(400, &msg),
         StoreError::S3(msg) => err_code_resp(503, "s3_unavailable", &msg),
@@ -746,18 +726,12 @@ async fn fs_put(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response 
 
 async fn fs_delete(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response {
     let kind_q = req.sel("kind");
-    let kind_count = req.query.iter().filter(|(k, _)| k == "kind").count();
-    let recursive = req.has("recursive") && req.sel("recursive").as_deref() != Some("0");
-    if kind_count > 1 || (kind_q.as_deref() == Some("file-if-match") && req.has("recursive")) {
-        return err_resp(400, "invalid delete selector");
-    }
     if let Some(k) = kind_q.as_deref()
         && !k.is_empty()
         && k != "file"
         && k != "dir"
-        && k != "file-if-match"
     {
-        return err_resp(400, "invalid delete kind (expected file, dir, or file-if-match)");
+        return err_resp(400, "invalid delete kind (expected file or dir)");
     }
     let p0 = match fs_path(&req, false) {
         Ok(p) => p,
@@ -766,26 +740,11 @@ async fn fs_delete(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Respon
     if p0 == "/" {
         return err_resp(400, "cannot delete root directory");
     }
-    if kind_q.as_deref() == Some("file-if-match") {
-        let expected = match required_expected_resource(&req) {
-            Ok(id) => id,
-            Err(resp) => return resp,
-        };
-        return match t.delete_file_if_match(&p0, &expected) {
-            Ok(()) => {
-                state.hubs.for_tenant(&t.id).publish(&p0, "delete", &req.actor());
-                super::extent::gc_sweep(state, t).await;
-                json_resp(200, json!({ "status": "ok" }))
-            }
-            Err(StoreError::NotFound) => err_code_resp(404, "PATH_NOT_FOUND", "path not found"),
-            Err(StoreError::ResourceMismatch) => err_code_resp(409, "RESOURCE_MISMATCH", "path names a different resource"),
-            Err(e) => store_err(e),
-        };
-    }
     let (p, n) = match lookup(&t, &p0) {
         Ok(v) => v,
         Err(_) => return err_resp(404, "not found"),
     };
+    let recursive = req.has("recursive") && req.sel("recursive").as_deref() != Some("0");
     if !recursive {
         if kind_q.as_deref() == Some("file") && n.is_dir() {
             return err_resp(400, "target is a directory");

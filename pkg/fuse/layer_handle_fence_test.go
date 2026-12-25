@@ -201,10 +201,10 @@ func (b *unlinkUploadBarrier) PreparePathUnlink(path string, survivor bool) func
 	return finish
 }
 
-func (b *unlinkUploadBarrier) PrepareOpenUnlink(path, survivor string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func(), func() bool) {
-	acquireLock, commit, finalize, abort, neverPublished := b.Writeback.PrepareOpenUnlink(path, survivor)
+func (b *unlinkUploadBarrier) PrepareOpenUnlink(path, survivor string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func()) {
+	acquireLock, commit, finalize, abort := b.Writeback.PrepareOpenUnlink(path, survivor)
 	b.wait()
-	return acquireLock, commit, finalize, abort, neverPublished
+	return acquireLock, commit, finalize, abort
 }
 
 func TestSecondOpenDuringUnlinkKeepsAnonymousImage(t *testing.T) {
@@ -279,7 +279,7 @@ type blockingCommitUnlink struct {
 	onceRollback  sync.Once
 }
 
-func (b *blockingCommitUnlink) PrepareOpenUnlink(string, string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func(), func() bool) {
+func (b *blockingCommitUnlink) PrepareOpenUnlink(string, string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func()) {
 	acquire := func(func() bool) error {
 		b.onceEnter.Do(func() { close(b.commitEntered) })
 		<-b.commitProceed
@@ -295,7 +295,7 @@ func (b *blockingCommitUnlink) PrepareOpenUnlink(string, string) (func(func() bo
 	abort := func() {
 		b.onceRollback.Do(func() { close(b.rollbackSeen) })
 	}
-	return acquire, commit, finalize, abort, nil
+	return acquire, commit, finalize, abort
 }
 
 // TestSelfFenceNotBlockedBySlowUnlinkCommit verifies that holding an open-file
@@ -468,8 +468,8 @@ func (b *phasedUnlinkPauseBarrier) wait() {
 	b.once.Do(func() { close(b.entered); <-b.proceed })
 }
 
-func (b *phasedUnlinkPauseBarrier) PrepareOpenUnlink(path, survivor string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func(), func() bool) {
-	acquireLock, commit, finalize, abort, neverPublished := b.Writeback.PrepareOpenUnlink(path, survivor)
+func (b *phasedUnlinkPauseBarrier) PrepareOpenUnlink(path, survivor string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func()) {
+	acquireLock, commit, finalize, abort := b.Writeback.PrepareOpenUnlink(path, survivor)
 	wrappedAcquire := func(aborted func() bool) error {
 		if b.pauseBeforeCancel {
 			b.wait()
@@ -480,7 +480,7 @@ func (b *phasedUnlinkPauseBarrier) PrepareOpenUnlink(path, survivor string) (fun
 		}
 		return err
 	}
-	return wrappedAcquire, commit, finalize, abort, neverPublished
+	return wrappedAcquire, commit, finalize, abort
 }
 
 // TestSelfFenceDuringRealWritebackUnlinkPreservesStagedState exercises a real

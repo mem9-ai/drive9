@@ -203,10 +203,6 @@ func TestPrepareOpenUnlinkAbortReenqueuesOverDyingCanceledInFlightEntry(t *testi
 	const payload = "reenqueued-after-dying-worker"
 
 	b := testbackend.NewBackend()
-	// Seed an existing object so the first upload is an overwrite. Create
-	// receipts now take the open-unlink wait path, which this rollback test is
-	// not exercising.
-	b.Seed(targetPath, []byte("old"))
 	var holdFirstPut atomic.Bool
 	holdFirstPut.Store(true)
 	firstPutStarted := make(chan struct{})
@@ -281,7 +277,7 @@ func TestPrepareOpenUnlinkAbortReenqueuesOverDyingCanceledInFlightEntry(t *testi
 		t.Fatal("timed out waiting for initial CommitQueue PUT to start")
 	}
 
-	acquireLock, _, _, abort, _ := wb.PrepareOpenUnlink(targetPath, "")
+	acquireLock, _, _, abort := wb.PrepareOpenUnlink(targetPath, "")
 	if err := acquireLock(nil); err != nil {
 		t.Fatalf("acquireLock: %v", err)
 	}

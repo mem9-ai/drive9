@@ -340,12 +340,6 @@ type Op struct {
 	// uses it to classify an existing file or directory for async chmod even
 	// after the directory listing cache TTL expires; nil means cold/unknown.
 	KnownAttr *Attr
-	// DeferredUnlinkID is non-nil for deferred Main unlink. Empty means
-	// identity unknown, never permission to delete by path.
-	DeferredUnlinkID *string
-	// DeferredUnlinkNeverPublished is true only when the facade and writeback
-	// proved the original create never published and future uploads are fenced.
-	DeferredUnlinkNeverPublished bool
 	// SkipRemotePrefetch keeps mutable workspace I/O away from a projected namespace.
 	SkipRemotePrefetch bool
 	// ExtentClassicConfirmed is set by extent.Handler when it positively

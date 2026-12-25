@@ -283,7 +283,6 @@ Because `resource_id` is the inode UUID/hex identity, the `ETag` changes on ever
 - Query parameters:
   - `?recursive` (`?recursive=1`): recursively deletes a directory subtree (`200 {"status": "ok"}`).
   - `?kind=file` or `?kind=dir`: optional type assertion; any other `kind` value returns `400`. `?kind=file` on a directory or `?kind=dir` on a non-directory returns `400`/`409`.
-  - `?kind=file-if-match`: Main-only conditional delete. Requires exactly one non-empty, comma-free `X-Dat9-Expected-Resource` header (missing, empty, duplicate, or malformed header, duplicate `kind`, or any `recursive` parameter returns `400`; missing header code is `invalid_expected_resource`). Delete compares the expected resource and removes the object atomically: a matching object returns `200`, a missing path returns `404 PATH_NOT_FOUND`, and a directory or different resource returns `409 RESOURCE_MISMATCH`.
 - Deleting a non-empty directory without `?recursive` returns `409` (`directory_not_empty`).
 - Deleting a non-existent path returns `404`.
 
@@ -318,7 +317,7 @@ All batch endpoints accept `POST` only; any other HTTP method returns `405 Metho
   - Item `len(data) >= inline_threshold`: per-item `status: 413` (storage untouched).
   - `expected_revision == 0`: create-only (`409` if exists); `> 0`: exact CAS (`409` on mismatch or missing); `< 0`: upsert.
   - Directory or extent target: per-item `status: 409`.
-  - Winning items commit and return `{"path", "status": 200, "revision": <new_rev>, "resource_id": <committed inode>}`.
+  - Winning items commit and return `{"path", "status": 200, "revision": <new_rev>}`.
 
 ### 5.4 `POST /v1/fs:batch-upload` & `/v1/fs:batch-upload:complete` `[prod-ext]`
 - Grouped image batch upload (`type: "image"`, `transport: "proxy" | "presigned"`, default limit 20 items).

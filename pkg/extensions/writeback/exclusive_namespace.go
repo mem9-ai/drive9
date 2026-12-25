@@ -86,16 +86,10 @@ func (w *Writeback) HasPendingClassicImage(path string) bool {
 }
 
 func (w *Writeback) beforeAsyncUpload(ctx context.Context, localPath string) error {
-	if w == nil {
+	if w == nil || w.asyncNS == nil {
 		return nil
 	}
-	if w.asyncNS != nil {
-		if err := w.asyncNS.WaitBeforeUpload(ctx, localPath); err != nil {
-			return err
-		}
-	}
-	w.markPathCreateDispatched(localPath)
-	return nil
+	return w.asyncNS.WaitBeforeUpload(ctx, localPath)
 }
 
 func splitParentBaseLocal(p string) (string, string) {

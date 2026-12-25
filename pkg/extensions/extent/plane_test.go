@@ -3845,37 +3845,11 @@ func TestCreateEchoBindsWithoutStat(t *testing.T) {
 	if bound == "" {
 		t.Fatal("no identity bound after an echoing create")
 	}
-	if got := eh.CreatedResourceID(); got != bound {
-		t.Fatalf("handle creation receipt = %q, want %q", got, bound)
-	}
 	f.mu.Lock()
 	after := f.ids["/d/e.bin"]
 	f.mu.Unlock()
 	if bound == after {
 		t.Fatalf("bound the replacement's identity %q instead of the created object", after)
-	}
-}
-
-func TestEngineHandleEmptyCreateReceiptSurvivesRelease(t *testing.T) {
-	f := newFakeV2(t)
-	f.setDir("/d", true)
-	h := newTestHandler(t, f, 0)
-	res, _, _ := dispatchCreate(context.Background(), h, "/d/empty.bin", syscall.O_RDWR|syscall.O_CREAT)
-	eh := res.Handle.(*engineHandle)
-	if got := eh.CreatedResourceID(); got != "" {
-		t.Fatalf("receipt before empty materialization = %q", got)
-	}
-	if err := eh.Release(context.Background()); err != nil {
-		t.Fatalf("Release: %v", err)
-	}
-	f.mu.Lock()
-	want := f.ids["/d/empty.bin"]
-	f.mu.Unlock()
-	if want == "" {
-		t.Fatal("final release did not materialize an attributed empty file")
-	}
-	if got := eh.CreatedResourceID(); got != want {
-		t.Fatalf("receipt after final release = %q, want %q", got, want)
 	}
 }
 

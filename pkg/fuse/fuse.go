@@ -394,9 +394,6 @@ func New(opts Options) (*FS, error) {
 	// the async queue, SSE) flows through here.
 	f.events.On(fs.EventWrite, f.onLocalMutation)
 	f.events.On(fs.EventLanded, f.onLocalMutation)
-	f.events.On(fs.EventResourceCreated, func(e fs.Event) {
-		f.inodes.adoptCreatedResource(e.CreatedInode, e.CreatedResourceID)
-	})
 	f.events.On(fs.EventDelete, f.onRemovedPath)
 	f.events.On(fs.EventInvalidated, f.onRemovedPath)
 	// A checkout/reset (SSE stream reset or disconnect) drops the local
@@ -720,12 +717,10 @@ func (f *FS) stampOwner(ino uint64, caller fs.Caller) {
 }
 
 type deferredUnlink struct {
-	resourceID     string
-	neverPublished bool // prepare-time proof that the original create never published
-	once           sync.Once
-	lockCh         chan struct{}
-	path           string
-	ino            uint64
+	once   sync.Once
+	lockCh chan struct{}
+	path   string
+	ino    uint64
 }
 
 func (d *deferredUnlink) sem() chan struct{} {
@@ -780,18 +775,6 @@ func (f *FS) maybeRunDeferredUnlink(ino uint64) {
 	}
 }
 
-func (f *FS) revealDeferredName(path string) {
-	// A cached negative or complete parent listing can hide the current occupant.
-	parent, name := parentDirOf(path), pathpkg.Base(path)
-	if f.Ctx.DirCache != nil {
-		f.Ctx.DirCache.Invalidate(parent)
-	}
-	if parentIno, ok := f.inodes.GetInode(parent); ok {
-		f.InvalidateEntry(parentIno, name)
-	}
-	f.epoch.NextEpoch(path)
-}
-
 // runDeferredUnlink serializes cleanup without holding the filesystem mutex
 // during I/O. Waiters recheck ownership after acquiring the entry's lock: a
 // completed deletion must never run again against a replacement object.
@@ -822,82 +805,21 @@ func (f *FS) runDeferredUnlinkLocked(parentCtx context.Context, pending *deferre
 		return syscall.EROFS
 	}
 	path := pending.path
-	replaced := false
-	reveal := pending.neverPublished
 	// A name rebound to a newer inode is not the old object's to delete.
 	if cur, ok := f.inodes.GetInode(path); !ok || cur == pending.ino {
 		ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 		defer cancel()
-		op := &fs.Op{Kind: fs.OpUnlink, Path: path, DeferredUnlinkNeverPublished: pending.neverPublished}
-		if f.layerFence == nil && f.viewClient.ViewBinding().LayerID == "" {
-			op.DeferredUnlinkID = &pending.resourceID
-		}
-		_, err := f.dispatchErr(ctx, op)
-		replaced = errors.Is(err, client.ErrResourceMismatch)
-		reveal = replaced || pending.neverPublished
-		if err != nil && !replaced && fs.StatusOf(err) != gofuse.ENOENT {
+		if _, err := f.dispatchErr(ctx, &fs.Op{Kind: fs.OpUnlink, Path: path}); err != nil && fs.StatusOf(err) != gofuse.ENOENT {
 			return err
 		}
-		if !reveal {
-			f.markNameNegative(path)
-		}
+		f.markNameNegative(path)
 	}
 	f.mu.Lock()
 	if f.deferredUnlinks[path] == pending {
 		delete(f.deferredUnlinks, path)
 	}
 	f.mu.Unlock()
-	if reveal {
-		f.revealDeferredName(path)
-	}
 	return nil
-}
-
-func handleCreatedResource(h fs.Handle) string {
-	for i := 0; h != nil && i < 8; i++ {
-		if hr, ok := h.(fs.HandleCreatedResource); ok {
-			if id := hr.CreatedResourceID(); id != "" {
-				return id
-			}
-		}
-		switch u := h.(type) {
-		case interface{ UnwrapHandle() fs.Handle }:
-			h = u.UnwrapHandle()
-		case interface{ Unwrap() fs.Handle }:
-			h = u.Unwrap()
-		default:
-			return ""
-		}
-	}
-	return ""
-}
-
-// recordCreatedResource binds a handle's own creation receipt to the original
-// inode, including a deferred unlink whose path has already been removed.
-func (f *FS) recordCreatedResource(ino uint64, id string) {
-	if id == "" || ino == 0 {
-		return
-	}
-	f.inodes.adoptCreatedResource(ino, id)
-	f.mu.Lock()
-	var pending []*deferredUnlink
-	for _, entry := range f.deferredUnlinks {
-		if entry != nil && entry.ino == ino {
-			pending = append(pending, entry)
-		}
-	}
-	f.mu.Unlock()
-	for _, entry := range pending {
-		entry.lock()
-		f.mu.Lock()
-		current := f.deferredUnlinks[entry.path] == entry
-		f.mu.Unlock()
-		if current && entry.resourceID == "" {
-			entry.resourceID = id
-			entry.neverPublished = false
-		}
-		entry.unlock()
-	}
 }
 
 // flushDeferredUnlink lands a postponed deletion now: a fresh creator of
@@ -2756,10 +2678,6 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 		// the last close — deferring the delete keeps fd reads working in a
 		// sync core with no local data plane.
 		ino, iok := f.inodes.GetInode(child)
-		pending := &deferredUnlink{path: child, ino: ino}
-		if entry, ok := f.inodes.GetEntry(ino); iok && ok {
-			pending.resourceID = entry.ResourceID
-		}
 		if !iok || survivor == child {
 			survivor = ""
 		} else if survivor != "" {
@@ -2777,14 +2695,13 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 			commitUnlink   func(func() bool, func() bool) error
 			finalizeUnlink func()
 			abortUnlink    func()
-			neverPublished func() bool
 			finishLegacy   func(bool) error
 		)
 		for _, h := range f.chain.Handlers() {
 			if prep, ok := h.(interface {
-				PrepareOpenUnlink(string, string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func(), func() bool)
+				PrepareOpenUnlink(string, string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func())
 			}); ok {
-				acquireLock, commitUnlink, finalizeUnlink, abortUnlink, neverPublished = prep.PrepareOpenUnlink(child, survivor)
+				acquireLock, commitUnlink, finalizeUnlink, abortUnlink = prep.PrepareOpenUnlink(child, survivor)
 				break
 			}
 			if prep, ok := h.(interface {
@@ -2858,11 +2775,6 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 			}
 			return gofuse.Status(syscall.EROFS)
 		}
-		if neverPublished != nil && pending.resourceID == "" {
-			// Must run while acquireLock still holds the writeback path lock and
-			// before commitUnlink clears pending/landed state.
-			pending.neverPublished = neverPublished()
-		}
 		if commitUnlink != nil {
 			if err := commitUnlink(isFenced, linearizeNoWAL); err != nil {
 				if isFenced() {
@@ -2880,47 +2792,21 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 		} else if !linearizeNoWAL() {
 			return gofuse.EIO
 		}
-		if pending.resourceID == "" {
-			if entry, ok := f.inodes.GetEntry(ino); iok && ok {
-				pending.resourceID = entry.createdResourceID
-			}
-		}
-		if pending.resourceID == "" && iok {
-			for _, h := range f.openIdx.SnapshotPath(child) {
-				if h == nil || h.ino != ino {
-					continue
-				}
-				if id := handleCreatedResource(h.h); id != "" {
-					pending.resourceID = id
-					break
-				}
-			}
-		}
-		if pending.resourceID != "" {
-			pending.neverPublished = false
-		}
+		pending := &deferredUnlink{path: child, ino: ino}
 		pending.lock()
 		if survivor != "" {
 			f.openIdx.RetargetPath(child, survivor)
 		} else {
 			f.openIdx.UnlinkPath(child)
 		}
-		// Register before detaching the path so a concurrent Release's receipt
-		// either lands in the inode entry (re-read here) or waits on pending.lock.
+		siblings := f.inodes.SurvivingAliases(child)
+		f.inodes.RemoveLinkPreserve(child)
+		f.dropSiblingRows(child, siblings)
 		if iok {
 			f.mu.Lock()
 			f.deferredUnlinks[child] = pending
 			f.mu.Unlock()
-			if pending.resourceID == "" {
-				if entry, ok := f.inodes.GetEntry(ino); ok && entry.createdResourceID != "" {
-					pending.resourceID = entry.createdResourceID
-					pending.neverPublished = false
-				}
-			}
 		}
-		siblings := f.inodes.SurvivingAliases(child)
-		f.inodes.RemoveLinkPreserve(child)
-		f.dropSiblingRows(child, siblings)
 		for _, h := range f.chain.Handlers() {
 			if survivor != "" {
 				if rt, ok := h.(interface{ RetargetPath(string, string) }); ok {
@@ -4140,17 +4026,12 @@ func (f *FS) Release(cancel <-chan struct{}, input *gofuse.ReleaseIn) {
 	if h, ok := f.handles.drop(input.Fh); ok {
 		h.releasing.Store(true)
 		var rerr error
-		var createdID string
 		start := time.Now()
 		if h.h != nil {
 			unlock := f.pathLocks.HandleLock(input.Fh)
 			rerr = h.h.Release(ctx)
 			f.noteWriteError(rerr)
-			createdID = handleCreatedResource(h.h)
 			unlock()
-		}
-		if createdID != "" {
-			f.recordCreatedResource(h.ino, createdID)
 		}
 		f.openIdx.Remove(h)
 		f.recordHandleOp(fs.OpRelease, start, rerr, 0)

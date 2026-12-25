@@ -271,9 +271,6 @@ type Writeback struct {
 	nextObjGen   atomic.Uint64
 	objLandedMu  sync.Mutex
 	objLandedSeq map[uint64]uint64
-	// objCreateDispatched records creation generations that may already have
-	// reached the network, even when an error left every handle looking local.
-	objCreateDispatched map[uint64]struct{}
 	// landedMu/landed is the recently-landed table (landedAt).
 	landedMu         sync.Mutex
 	landed           map[string]landedInfo
@@ -774,11 +771,10 @@ func New(opts Options) (*Writeback, error) {
 		preload = writebuffer.MaxPreloadSize
 	}
 	w := &Writeback{opts: opts, root: root, preload: preload, interactive: opts.SyncMode == "interactive",
-		perfShim:            &fusePerfCounters{},
-		liveByPath:          make(map[string]map[*bufferingHandle]struct{}),
-		liveByObj:           make(map[uint64]map[*bufferingHandle]struct{}),
-		objLandedSeq:        make(map[uint64]uint64),
-		objCreateDispatched: make(map[uint64]struct{})}
+		perfShim:     &fusePerfCounters{},
+		liveByPath:   make(map[string]map[*bufferingHandle]struct{}),
+		liveByObj:    make(map[uint64]map[*bufferingHandle]struct{}),
+		objLandedSeq: make(map[uint64]uint64)}
 	w.extentGlobs = extentGlobs
 	w.extentMatchCutoff = opts.ExtentThreshold
 	w.perfShim.enabled.Store(true)
@@ -909,7 +905,6 @@ func New(opts Options) (*Writeback, error) {
 				gens.TerminalFailureSeq = w.queue.PathTerminalFailureSeq(path)
 			}
 			gens.ClassicEpoch = w.currentClassicEpoch()
-			gens.Inode = w.fileInoOf(path, 0, false)
 			return gens
 		}
 		up.ResolveConflict = func(path string, meta *staging.WriteBackMeta, data []byte, conflictedBase int64) (int64, bool) {
@@ -961,12 +956,6 @@ func New(opts Options) (*Writeback, error) {
 			// "prove" the wrong image.
 			w.landedAt(path, committedRev, int64(len(data)), crc32.ChecksumIEEE(data), data)
 		}
-		up.onResourceCreated = w.publishCreatedResource
-		up.onBatchCommitError = func(path string, err error) {
-			if w.queue != nil {
-				w.queue.RecordTerminalFailureForPath(path, err)
-			}
-		}
 		up.OnSuccess = func(meta staging.WriteBackMeta, committedRev int64, gens StagingGens) {
 			unlock := w.pathLocks.lock(meta.Path)
 			defer unlock()
@@ -976,7 +965,6 @@ func New(opts Options) (*Writeback, error) {
 			// finishing says nothing about an image that died after it. This runs
 			// before the chmod early return: a chmod lands the image too.
 			w.wbCache.ClearViewLossIfGeneration(meta.Path, meta.Generation)
-			up.clearTerminalFailure(meta.Path)
 			if meta.Kind == staging.PendingChmod {
 				return
 			}
@@ -1049,9 +1037,6 @@ func New(opts Options) (*Writeback, error) {
 		// success settles the committed entry in place (Landed carries the
 		// size for the inode/dir-cache refresh, onCommitQueueSuccess);
 		// PathLock keeps queue cleanup serialized with same-path staging.
-		q.OnUploaded = func(entry *CommitEntry, _ int64) {
-			w.publishCreatedResource(entry.Path, entry.Inode, entry.createdResourceID)
-		}
 		q.OnSuccess = func(entry *CommitEntry, committedRev int64) {
 			// A landing that left this path in EXTENT layout migrates the
 			// staging descriptor onto an engine handle. Without it the fd
@@ -1394,9 +1379,6 @@ func (w *Writeback) pathTerminalFailure(path string) error {
 	if w.queue != nil {
 		return w.queue.PathTerminalFailure(path)
 	}
-	if w.uploader != nil {
-		return w.uploader.pathTerminalFailure(path)
-	}
 	return nil
 }
 
@@ -1405,9 +1387,6 @@ func (w *Writeback) pathTerminalFailure(path string) error {
 func (w *Writeback) WaitCommitQueueIdle(ctx context.Context) error {
 	if w.queue != nil {
 		return w.queue.WaitIdle(ctx)
-	}
-	if w.uploader != nil {
-		return w.uploader.terminalFailure()
 	}
 	return nil
 }
@@ -1505,8 +1484,6 @@ func (w *Writeback) Stop(ctx context.Context) error {
 		if stopErr == nil {
 			stopErr = w.queue.unsettledPublication()
 		}
-	} else if stopErr == nil && w.uploader != nil {
-		stopErr = w.uploader.terminalFailure()
 	}
 	if w.asyncNS != nil {
 		w.asyncNS.Stop()
@@ -1619,27 +1596,11 @@ func (w *Writeback) WaitPathUnlinkUploads(p string) { w.waitUploaderPath(p) }
 //  4. abort (runs on lease-loss or pre-commit failure): preserves any stripped
 //     queued entry as PendingConflict on rollback, releases path lock(s), and
 //     closes unused prepared tempfiles.
-//  5. neverPublished reports, after acquireLock and before commit, whether the
-//     open create is proven unpublished and may settle an empty-ID 404 locally.
 func (w *Writeback) PrepareOpenUnlink(p, survivor string) (
 	acquireLock func(aborted func() bool) error,
 	commit func(aborted func() bool, linearizeNoWAL func() bool) error,
 	finalize func(),
 	abort func(),
-	neverPublished func() bool,
-) {
-	return w.prepareUnlink(p, survivor, true)
-}
-
-// prepareUnlink is shared by open-file unlink and the direct path-unlink path.
-// waitForCreate is true only for the deferred open-unlink path, whose receipt
-// must not be lost by canceling an in-flight create.
-func (w *Writeback) prepareUnlink(p, survivor string, waitForCreate bool) (
-	acquireLock func(aborted func() bool) error,
-	commit func(aborted func() bool, linearizeNoWAL func() bool) error,
-	finalize func(),
-	abort func(),
-	neverPublished func() bool,
 ) {
 	hasSurvivor := survivor != "" && survivor != p
 	var (
@@ -1834,15 +1795,7 @@ func (w *Writeback) prepareUnlink(p, survivor string, waitForCreate bool) (
 		const maxUnlinkSnapshotRefreshes = 4
 		for refresh := 0; ; refresh++ {
 			if w.opts.Staging != nil && w.queue != nil {
-				var (
-					unlock func()
-					err    error
-				)
-				if waitForCreate {
-					unlock, err = w.queue.acquireOpenUnlinkLock(p, w.opts.RemoteCommitWaitTimeout, isAborted)
-				} else {
-					unlock, err = w.queue.AcquireCancelPathLock(p, isAborted)
-				}
+				unlock, err := w.queue.AcquireCancelPathLock(p, isAborted)
 				if err != nil {
 					releaseUnlinkWatch()
 					return err
@@ -2254,8 +2207,7 @@ func (w *Writeback) prepareUnlink(p, survivor string, waitForCreate bool) (
 			w.uploader.Submit(survivor)
 		}
 	}
-	neverPublished = func() bool { return w.openUnlinkNeverPublished(p) }
-	return acquireLock, commit, finalize, abort, neverPublished
+	return acquireLock, commit, finalize, abort
 }
 
 // PreparePathUnlink captures live readers and waits for active transfers
@@ -2268,7 +2220,7 @@ func (w *Writeback) PreparePathUnlink(p string, hasSurvivor bool) func(bool) err
 	if hasSurvivor && w.survivorOf != nil {
 		survivor, _ = w.survivorOf(p)
 	}
-	acquireLock, commit, finalize, abort, _ := w.prepareUnlink(p, survivor, false)
+	acquireLock, commit, finalize, abort := w.PrepareOpenUnlink(p, survivor)
 	return func(doCommit bool) error {
 		if !doCommit {
 			abort()
@@ -3358,8 +3310,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		w.track(h)
 		return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: mode}, Handle: h}, nil
 	case fs.OpUnlink, fs.OpRmdir:
-		// The asynchronous queue only carries paths. Keep conditional deletes synchronous.
-		if w.exclusiveAsyncNS() && op.DeferredUnlinkID == nil {
+		if w.exclusiveAsyncNS() {
 			if op.Kind == fs.OpUnlink {
 				if res, err, handled := w.handleExclusiveAsyncUnlink(ctx, op); handled {
 					return res, err
@@ -3560,9 +3511,6 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					if movedCache && w.uploader != nil && !w.hasUnclosedStagedCacheOwner(survivor) {
 						w.uploader.Submit(survivor)
 					}
-					if w.uploader != nil {
-						w.uploader.clearTerminalFailure(op.Path)
-					}
 					return fs.Result{}, nil
 				}
 			}
@@ -3675,14 +3623,13 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			rb.Rollback()
 			w.submitOrphanedCacheForRollback(op.Path, under)
 		}
-		chmodFailSeq, err := w.asyncNS.waitUnlinkNamespace(ctx, op.Path, under)
-		if err != nil {
-			rollback()
-			return fs.Result{}, mapErr(err)
+		if w.asyncNS != nil {
+			if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, op.Path, under); err != nil {
+				rollback()
+				return fs.Result{}, mapErr(err)
+			}
 		}
-		locallyProven := op.DeferredUnlinkNeverPublished &&
-			(op.DeferredUnlinkID == nil || *op.DeferredUnlinkID == "")
-		if !invalidPath && !locallyProven && (op.DeferredUnlinkID == nil || *op.DeferredUnlinkID == "") {
+		if !invalidPath {
 			_, statErr = w.opts.Client.StatCtx(ctx, w.remotePath(op.Path))
 			if statErr != nil && !client.IsNotFound(statErr) {
 				rollback()
@@ -3697,12 +3644,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				statErr = nil
 			}
 		}
-		// Empty Main deferred IDs have no identity proof. A prepare-time proof
-		// that the create never published settles locally even when a peer owns
-		// the name (HEAD 200); without that proof, Core still rejects the empty
-		// conditional ID and keeps the pending entry.
-		allowLocalDiscard := invalidPath || op.DeferredUnlinkID == nil || *op.DeferredUnlinkID != "" || locallyProven
-		if (locallyProven || statErr != nil) && allowLocalDiscard {
+		if statErr != nil {
 			if w.rolledBack.Load() {
 				rollback()
 				return fs.Result{}, errLayerRolledBack
@@ -3758,12 +3700,6 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				w.asyncNS.CancelQueuedChmods(op.Path, under)
 			}
 			w.forgetLanded(op.Path)
-			if w.uploader != nil {
-				w.uploader.clearTerminalFailure(op.Path)
-				if under {
-					w.uploader.clearTerminalFailurePrefix(prefix)
-				}
-			}
 			return fs.Result{}, nil
 		}
 		if w.rolledBack.Load() {
@@ -3773,12 +3709,6 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		res, err := next(ctx, op)
 		if err != nil {
 			rollback()
-			if op.DeferredUnlinkID != nil && errors.Is(err, client.ErrResourceMismatch) {
-				w.asyncNS.ClearChmodFailureIfSeq(op.Path, chmodFailSeq)
-				if w.uploader != nil {
-					w.uploader.clearTerminalFailure(op.Path)
-				}
-			}
 			return res, err
 		}
 		rb.Commit()
@@ -3795,12 +3725,6 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			w.wbCache.ClearViewLoss(op.Path)
 		}
 		w.forgetLanded(op.Path)
-		if w.uploader != nil {
-			w.uploader.clearTerminalFailure(op.Path)
-			if under {
-				w.uploader.clearTerminalFailurePrefix(prefix)
-			}
-		}
 		return res, nil
 	case fs.OpLink:
 		canon2, cerr := pathutil.Canonicalize(op.Path2)
@@ -8181,7 +8105,6 @@ func (w *Writeback) retireLocked(h *bufferingHandle) {
 				delete(w.liveByObj, h.objGen)
 				w.objLandedMu.Lock()
 				delete(w.objLandedSeq, h.objGen)
-				delete(w.objCreateDispatched, h.objGen)
 				w.objLandedMu.Unlock()
 			}
 		}
@@ -9611,44 +9534,6 @@ func (w *Writeback) hasPendingLocalState(path string) bool {
 	return w.opts.Staging != nil && w.opts.Staging.Pending.HasPending(path)
 }
 
-// openUnlinkNeverPublished proves that an open path is still a local create and
-// no upload could have published it. Local staging is allowed: acquireLock has
-// already canceled/waited out upload work, and any dispatched upload is recorded
-// on the creation generation below.
-func (w *Writeback) openUnlinkNeverPublished(p string) bool {
-	if w == nil || p == "" || w.everLanded(p) || w.pathTerminalFailure(p) != nil {
-		return false
-	}
-	if w.queue != nil && w.queue.HasPath(p) {
-		return false
-	}
-	if w.uploader != nil && w.uploader.IsQueuedOrActive(p) {
-		return false
-	}
-	w.regMu.Lock()
-	set := w.liveByPath[p]
-	handles := make([]*bufferingHandle, 0, len(set))
-	for h := range set {
-		handles = append(handles, h)
-	}
-	w.regMu.Unlock()
-	if len(handles) == 0 {
-		return false
-	}
-	for _, h := range handles {
-		h.mu.Lock()
-		objGen := h.objGen
-		createLineage := h.isNew || (h.reopenedNoCreat && h.inner == nil)
-		pure := h.path == p && objGen != 0 && createLineage && !h.landed && !h.unlinked && !h.closed &&
-			h.extent == nil && h.submitDone == nil && !h.conflictRejected
-		h.mu.Unlock()
-		if !pure || w.objCreateMayHaveDispatched(objGen) {
-			return false
-		}
-	}
-	return true
-}
-
 // hasLiveUnlandedCreate reports whether any open, non-unlinked handle at path
 // is an unlanded local creation (isNew && !landed).
 func (w *Writeback) hasLiveUnlandedCreate(path string) bool {
@@ -9955,19 +9840,8 @@ func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.R
 	} else if openEpoch == 1 {
 		h.landedEpoch = 1
 	}
-	w.regMu.Lock()
-	_, registered := w.liveByPath[op.Path][src]
-	if registered {
-		w.trackLocked(h)
-	}
-	w.regMu.Unlock()
+	w.track(h)
 	unlock()
-	if !registered {
-		if h.pendingShadowGen != 0 && w.opts.Staging != nil {
-			w.opts.Staging.Shadow.Unpin(h.pendingShadowGen)
-		}
-		return fs.Result{}, false, nil
-	}
 
 	if trunc {
 		// Serialize with co-open sibling Write + propagation by object identity
@@ -10140,43 +10014,6 @@ func (w *Writeback) recordObjLandedSeq(objGen, seq uint64) {
 		w.objLandedSeq[objGen] = seq
 	}
 	w.objLandedMu.Unlock()
-}
-
-func (w *Writeback) recordObjCreateDispatched(objGen uint64) {
-	if w == nil || objGen == 0 {
-		return
-	}
-	w.objLandedMu.Lock()
-	w.objCreateDispatched[objGen] = struct{}{}
-	w.objLandedMu.Unlock()
-}
-
-func (w *Writeback) markPathCreateDispatched(path string) {
-	if w == nil || path == "" {
-		return
-	}
-	w.regMu.Lock()
-	handles := make([]*bufferingHandle, 0, len(w.liveByPath[path]))
-	for h := range w.liveByPath[path] {
-		handles = append(handles, h)
-	}
-	w.regMu.Unlock()
-	for _, h := range handles {
-		h.mu.Lock()
-		gen := h.objGen
-		h.mu.Unlock()
-		w.recordObjCreateDispatched(gen)
-	}
-}
-
-func (w *Writeback) objCreateMayHaveDispatched(objGen uint64) bool {
-	if w == nil || objGen == 0 {
-		return false
-	}
-	w.objLandedMu.Lock()
-	_, ok := w.objCreateDispatched[objGen]
-	w.objLandedMu.Unlock()
-	return ok
 }
 
 func (w *Writeback) objLandedMutSeq(objGen uint64) uint64 {
@@ -10938,9 +10775,6 @@ func (w *Writeback) landedAt(path string, rev, size int64, crc uint32, image []b
 	if w.queue != nil {
 		w.queue.ClearPathCommitErr(path)
 	}
-	if w.uploader != nil {
-		w.uploader.clearTerminalFailure(path)
-	}
 }
 
 func (w *Writeback) forgetLanded(path string) {
@@ -11169,12 +11003,6 @@ func (w *Writeback) waitPathCommitCtx(ctx context.Context, path string) bool {
 	}
 }
 
-func (w *Writeback) publishCreatedResource(path string, ino uint64, id string) {
-	if ino != 0 && id != "" && w.opts.Events != nil {
-		w.opts.Events.Emit(fs.Event{Kind: fs.EventResourceCreated, Path: path, CreatedInode: ino, CreatedResourceID: id})
-	}
-}
-
 func (w *Writeback) invalidate(path string, size int64) {
 	w.invalidateRev(path, 0, size)
 }
@@ -11244,7 +11072,6 @@ func (r *bufferReader) ReadAt(p []byte, off int64) (int, error) {
 func (h *bufferingHandle) commitInline(ctx context.Context) error {
 	h.mu.Lock()
 	commitPath := h.path
-	commitIno := h.w.fileInoOf(commitPath, 0, false)
 	size := int64(0)
 	if h.buf != nil {
 		size = h.buf.Size()
@@ -11335,15 +11162,7 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 		return newReader, size, false
 	}
 
-	onCreate := func(id string) {
-		if isNew && h.w.opts.Client.ViewBinding().LayerID == "" {
-			h.w.publishCreatedResource(commitPath, commitIno, id)
-		}
-	}
-	if isNew {
-		h.w.recordObjCreateDispatched(commitObjGen)
-	}
-	committedRev, err := h.w.commitReaderOptHook(ctx, commitPath, newReader, size, isNew && size == 0, baseRev, onSelfConflict, onCreate)
+	committedRev, err := h.w.commitReaderOptHook(ctx, commitPath, newReader, size, isNew && size == 0, baseRev, onSelfConflict)
 	if isStatusEAGAIN(err) {
 		// The conflict path could not attribute the row. If this handle
 		// streamed a previous image the server still holds byte-exactly,
@@ -11359,7 +11178,7 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 					h.selfLandSize, h.selfLandSum = 0, [sha256.Size]byte{}
 					h.mu.Unlock()
 					baseRev = adopted.rev
-					committedRev, err = h.w.commitReaderOptHook(ctx, commitPath, newReader, size, false, baseRev, onSelfConflict, onCreate)
+					committedRev, err = h.w.commitReaderOptHook(ctx, commitPath, newReader, size, false, baseRev, onSelfConflict)
 				}
 			}
 		}
@@ -11372,9 +11191,6 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 			h.w.wbCache.ClearViewLossIfGeneration(commitPath, landBoundGen)
 			if committedRev <= 0 && h.w.queue != nil {
 				h.w.queue.ClearPathCommitErr(commitPath)
-			}
-			if h.w.uploader != nil {
-				h.w.uploader.clearTerminalFailure(commitPath)
 			}
 			var crc uint32
 			var img []byte
@@ -11498,7 +11314,7 @@ func (w *Writeback) detachCommitContext(parent context.Context, size int64) (con
 // zero-byte file lands through the create endpoint first (v1 flushHandle's
 // CreateFileCtx), falling back to the conditional write — the two endpoints
 // differ server-side in permissions and event fan-out.
-func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newReader func() io.Reader, size int64, emptyCreate bool, expectedRev int64, onSelfConflict func() (func() io.Reader, int64, bool), onCreate func(string)) (int64, error) {
+func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newReader func() io.Reader, size int64, emptyCreate bool, expectedRev int64, onSelfConflict func() (func() io.Reader, int64, bool)) (int64, error) {
 	rp := w.remotePath(path)
 	// syncDataCommitContext + releaseTimeout: commits detach from the
 	// FUSE cancel channel (a kernel interrupt must not fail a server-side
@@ -11514,8 +11330,7 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 		// v1 fallback order: create endpoint first; any failure (conflict
 		// against a raced create included) falls back to the conditional
 		// write below.
-		if rev, id, err := w.opts.Client.CreateFileCreatedCtx(ctx, rp); err == nil {
-			onCreate(id)
+		if rev, err := w.opts.Client.CreateFileCtx(ctx, rp); err == nil {
 			w.bumpUnlinkWatchSeq(path)
 			return rev, nil
 		}
@@ -11537,9 +11352,7 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 				return 0, mapErr(err)
 			}
 		}
-		// Only an acknowledged create can seed a local inode's identity.
-		var resourceID string
-		writeCtx := client.WithCompletedResourceSink(ctx, &resourceID)
+		// (see the routing comment above)
 		var werr error
 		if w.opts.ExtentTakeover && size == 0 && !emptyCreate && expected > 0 {
 			if st, serr := w.opts.Client.StatCtx(ctx, rp); serr == nil && st != nil && st.ContentLayout == client.ContentLayoutExtent {
@@ -11557,11 +11370,8 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 			if threshold := w.opts.Client.CachedSmallFileThreshold(); threshold > 0 && size < threshold {
 				data := make([]byte, size)
 				if n, rerr := io.ReadFull(newReader(), data); rerr == nil && int64(n) == size {
-					rev, perr := w.opts.Client.WriteCtxConditionalWithRevision(writeCtx, rp, data, expected)
+					rev, perr := w.opts.Client.WriteCtxConditionalWithRevision(ctx, rp, data, expected)
 					if perr == nil {
-						if expected == 0 {
-							onCreate(resourceID)
-						}
 						w.bumpUnlinkWatchSeq(path)
 						return rev, nil
 					}
@@ -11571,7 +11381,7 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 		}
 		var streamedRev int64
 		if werr == nil {
-			sctx := client.WithCompletedRevisionSink(writeCtx, &streamedRev)
+			sctx := client.WithCompletedRevisionSink(ctx, &streamedRev)
 			werr = w.opts.Client.WriteStreamConditional(sctx, rp, newReader(), size, nil, expected)
 		}
 		if werr != nil {
@@ -11593,9 +11403,6 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 				return 0, &fs.StatusError{Path: path, Status: gofuse.EAGAIN}
 			}
 			return 0, mapErr(werr)
-		}
-		if expected == 0 {
-			onCreate(resourceID)
 		}
 		w.bumpUnlinkWatchSeq(path)
 		return streamedRev, nil
@@ -12267,7 +12074,6 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 			ShadowSpill:      spill,
 			SnapshotID:       snapshotID,
 			ParentSnapshotID: parentSnapshotID,
-			Inode:            w.fileInoOf(stagePath, 0, false),
 		}
 		if w.opts.Events != nil {
 			w.opts.Events.Emit(fs.Event{Kind: fs.EventStaged, Path: stagePath, Size: entry.Size})
@@ -12654,9 +12460,6 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 		// the bytes having landed.
 		if h.w.queue != nil {
 			h.w.queue.ClearPathCommitErr(h.path)
-		}
-		if h.w.uploader != nil {
-			h.w.uploader.clearTerminalFailure(h.path)
 		}
 		return h.applyPendingMode(ctx)
 	}

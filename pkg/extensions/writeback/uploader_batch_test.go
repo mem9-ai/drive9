@@ -3,11 +3,9 @@ package writeback
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -319,114 +317,5 @@ func TestAmbiguousBatchDoesNotAcknowledgeForeignIdenticalBytes(t *testing.T) {
 	}
 	if foreignMode.Load() != 0o644 {
 		t.Fatalf("foreignMode mutated to %o", foreignMode.Load())
-	}
-}
-
-func TestWriteBackUploaderBatchQuotaErrorSurfacesWithoutQueue(t *testing.T) {
-	var (
-		failA      atomic.Bool
-		batchCalls atomic.Int32
-	)
-	failA.Store(true)
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true}}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/fs:batch-write":
-			batchCalls.Add(1)
-			var req struct {
-				Items []client.BatchWriteItem `json:"items"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			results := make([]client.BatchWriteResult, len(req.Items))
-			for i, item := range req.Items {
-				if item.Path == "/a" && failA.Load() {
-					results[i] = client.BatchWriteResult{
-						Path: item.Path, Status: http.StatusInternalServerError,
-						Revision: 1, ResourceID: "res-a", Error: "quota bookkeeping",
-					}
-					continue
-				}
-				results[i] = client.BatchWriteResult{
-					Path: item.Path, Status: http.StatusOK, Revision: 1,
-					ResourceID: "res-" + strings.TrimPrefix(item.Path, "/"),
-				}
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
-		default:
-			t.Errorf("unexpected request %s %s", r.Method, r.URL)
-			http.Error(w, "unexpected request", http.StatusBadRequest)
-		}
-	}))
-	defer ts.Close()
-
-	cache, err := staging.NewWriteBackCache(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cl := client.New(ts.URL, "")
-	cl.Warm(t.Context())
-	wb, err := New(Options{
-		Policy:            PolicyWriteBack,
-		Client:            cl,
-		WriteCache:        cache,
-		UploadConcurrency: 1,
-		BatchWindow:       50 * time.Millisecond,
-		BatchMaxFiles:     8,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
-	if enabled, _, _, _ := wb.uploader.batchParams(); !enabled {
-		t.Fatal("uploader batch mode is not enabled")
-	}
-
-	stage := func(path string) {
-		t.Helper()
-		if err := cache.Put(path, []byte("x"), 1, staging.PendingNew); err != nil {
-			t.Fatal(err)
-		}
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	stage("/a")
-	stage("/b")
-	wb.uploader.Submit("/a")
-	wb.uploader.Submit("/b")
-	if err := wb.uploader.WaitIdle(ctx); !errors.Is(err, errBatchPostCommit) || !strings.Contains(err.Error(), "quota bookkeeping") {
-		t.Fatalf("uploader WaitIdle error = %v (batch calls %d), want batch post-commit quota failure", err, batchCalls.Load())
-	}
-	if got := batchCalls.Load(); got != 1 {
-		t.Fatalf("batch calls = %d, want 1 (no single-write fallback)", got)
-	}
-	if err := wb.pathTerminalFailure("/a"); !errors.Is(err, errBatchPostCommit) {
-		t.Fatalf("pathTerminalFailure = %v, want batch post-commit failure", err)
-	}
-	if err := wb.WaitCommitQueueIdle(ctx); !errors.Is(err, errBatchPostCommit) {
-		t.Fatalf("WaitCommitQueueIdle = %v, want batch post-commit failure", err)
-	}
-	if err := wb.Drain(ctx); !errors.Is(err, errBatchPostCommit) {
-		t.Fatalf("Drain = %v, want batch post-commit failure", err)
-	}
-
-	failA.Store(false)
-	stage("/a")
-	stage("/c")
-	wb.uploader.Submit("/a")
-	wb.uploader.Submit("/c")
-	if err := wb.uploader.WaitIdle(ctx); err != nil {
-		t.Fatalf("uploader WaitIdle after landing replacement = %v", err)
-	}
-	if err := wb.pathTerminalFailure("/a"); err != nil {
-		t.Fatalf("pathTerminalFailure after landing replacement = %v", err)
-	}
-	if err := wb.Drain(ctx); err != nil {
-		t.Fatalf("Drain after landing replacement = %v", err)
 	}
 }

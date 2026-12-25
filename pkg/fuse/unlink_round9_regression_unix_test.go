@@ -37,8 +37,8 @@ type round9UnlinkHook struct {
 	beforeCommit  func()
 }
 
-func (h *round9UnlinkHook) PrepareOpenUnlink(path, survivor string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func(), func() bool) {
-	acquire, commit, finalize, abort, neverPublished := h.Writeback.PrepareOpenUnlink(path, survivor)
+func (h *round9UnlinkHook) PrepareOpenUnlink(path, survivor string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func()) {
+	acquire, commit, finalize, abort := h.Writeback.PrepareOpenUnlink(path, survivor)
 	wrapAcquire := func(aborted func() bool) error {
 		if h.beforeAcquire != nil {
 			h.beforeAcquire()
@@ -55,7 +55,7 @@ func (h *round9UnlinkHook) PrepareOpenUnlink(path, survivor string) (func(func()
 		}
 		return commit(aborted, linearizeNoWAL)
 	}
-	return wrapAcquire, wrapCommit, finalize, abort, neverPublished
+	return wrapAcquire, wrapCommit, finalize, abort
 }
 
 func assertSwitchGatesClean(t *testing.T, f *FS) {
@@ -664,7 +664,7 @@ func TestHardlinkSurvivorReversibleTransferAndConcurrentUnlink(t *testing.T) {
 		for iter := 0; iter < 15; iter++ {
 			b := testbackend.NewBackend()
 			b.Seed("/a", []byte("seed"))
-			b.SeedHardlink("/a", "/b")
+			b.Seed("/b", []byte("seed"))
 			srv := httptest.NewServer(b)
 
 			cl := client.New(srv.URL, "")
@@ -684,7 +684,7 @@ func TestHardlinkSurvivorReversibleTransferAndConcurrentUnlink(t *testing.T) {
 			require.NoError(t, err)
 
 			ino := lookupFacade(t, f, "a")
-			require.Equal(t, ino, lookupFacade(t, f, "b"))
+			require.True(t, f.inodes.AddAlias(ino, "/b", "", 2, false, 4, time.Now()))
 			hdr := gofuse.InHeader{NodeId: ino}
 			var oa, ob gofuse.OpenOut
 			require.Equal(t, gofuse.OK, f.Open(nil, &gofuse.OpenIn{InHeader: hdr, Flags: syscall.O_RDWR}, &oa))

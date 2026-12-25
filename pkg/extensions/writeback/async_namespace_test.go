@@ -1341,24 +1341,3 @@ func TestExclusiveRenameTargetAbsentRespectsRemoteMayExistAndDirCachePositive(t 
 		}
 	})
 }
-
-func TestDeferredMainUnlinkDoesNotClearNewerChmodFailure(t *testing.T) {
-	const path = "/file"
-	ch, wb := newStack(t, PolicyWriteBack, testbackend.NewBackend())
-	t.Cleanup(func() { _ = ch.Stop(context.Background()) })
-	q := wb.asyncNS
-	id := "original"
-	q.failedByPath[path] = asyncNSFailure{seq: 1, kind: nsOpChmod, err: syscall.EACCES}
-	_, err := wb.Do(t.Context(), &fs.Op{Kind: fs.OpUnlink, Path: path, DeferredUnlinkID: &id}, func(context.Context, *fs.Op) (fs.Result, error) {
-		q.mu.Lock()
-		q.failedByPath[path] = asyncNSFailure{seq: 2, kind: nsOpChmod, err: syscall.ENOSPC}
-		q.mu.Unlock()
-		return fs.Result{}, client.ErrResourceMismatch
-	})
-	if err != client.ErrResourceMismatch {
-		t.Fatalf("unlink error = %v", err)
-	}
-	if err := q.WaitPath(t.Context(), path); err != syscall.ENOSPC {
-		t.Fatalf("newer chmod failure = %v, want ENOSPC", err)
-	}
-}

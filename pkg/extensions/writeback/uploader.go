@@ -7,7 +7,6 @@ import (
 	"math"
 	"net/http"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,7 +47,6 @@ type StagingGens struct {
 	ShadowGen          staging.ContentGen
 	TerminalFailureSeq uint64
 	ClassicEpoch       uint64
-	Inode              uint64
 }
 
 // SnapshotStagingGensFunc snapshots the pendingIndex and shadowStore
@@ -86,9 +84,6 @@ type WriteBackUploader struct {
 	// Per-path in-flight tracking.
 	inflightMu sync.Mutex
 	inflight   map[string]*pathState
-	// terminalFailures holds post-commit batch errors after the cache entry
-	// was retired, so an idle uploader cannot report success.
-	terminalFailures sync.Map // local path -> error
 
 	batchMu       sync.Mutex
 	batchWindow   time.Duration
@@ -105,8 +100,6 @@ type WriteBackUploader struct {
 	// landing can clear exactly the failures it predates.
 	TerminalFailureSeq func(localPath string) uint64
 	OnSuccess          WriteBackSuccessFunc
-	onResourceCreated  func(path string, ino uint64, id string)
-	onBatchCommitError func(path string, err error)
 	// OnReadOnly receives an async 403 FS_READ_ONLY refusal immediately so
 	// the facade can latch this mount read-only until remount.
 	OnReadOnly func(error)
@@ -344,9 +337,6 @@ func (u *WriteBackUploader) WaitIdle(ctx context.Context) error {
 					}
 				}
 			}
-			if err := u.terminalFailure(); err != nil {
-				return err
-			}
 			return nil
 		}
 		select {
@@ -364,43 +354,6 @@ func (u *WriteBackUploader) isSelfFenced() bool {
 	default:
 		return false
 	}
-}
-
-func (u *WriteBackUploader) clearTerminalFailure(path string) {
-	u.terminalFailures.Delete(path)
-}
-
-func (u *WriteBackUploader) clearTerminalFailurePrefix(prefix string) {
-	if prefix == "" {
-		return
-	}
-	u.terminalFailures.Range(func(key, _ any) bool {
-		if path, ok := key.(string); ok && strings.HasPrefix(path, prefix) {
-			u.terminalFailures.Delete(key)
-		}
-		return true
-	})
-}
-
-func (u *WriteBackUploader) pathTerminalFailure(path string) error {
-	if path == "" {
-		return nil
-	}
-	if value, ok := u.terminalFailures.Load(path); ok {
-		if err, ok := value.(error); ok {
-			return err
-		}
-	}
-	return nil
-}
-
-func (u *WriteBackUploader) terminalFailure() error {
-	var first error
-	u.terminalFailures.Range(func(_, value any) bool {
-		first, _ = value.(error)
-		return first == nil
-	})
-	return first
 }
 
 // abandonLayer stops dispatching writes but leaves staged images on disk.
@@ -761,11 +714,6 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		if ferr := u.pendingStagedViewLoss(localPath); ferr != nil {
 			return 0, nil, fmt.Errorf("staged image for %s was lost after an earlier failure: %w", localPath, ferr)
 		}
-		if u.TerminalFailureForPath != nil {
-			if err := u.TerminalFailureForPath(localPath); errors.Is(err, errBatchPostCommit) {
-				return 0, nil, err
-			}
-		}
 		return 0, nil, nil
 	case staging.StagedViewPendingChmod:
 		if err := u.applyPendingChmod(ctx, localPath, meta, meta.Generation, true); err != nil {
@@ -812,12 +760,9 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	successGens.WriteBackGen = gen
 	successGens.TerminalFailureSeq = failureSeq
 	var committedRev int64
-	var resourceID string
 	threshold := u.directPutThreshold()
 	useDirectPUT := meta.Size == 0 || (threshold > 0 && meta.Size < threshold)
 	put := func(ctx context.Context, rev int64) (int64, error) {
-		resourceID = ""
-		ctx = client.WithCompletedResourceSink(ctx, &resourceID)
 		if useDirectPUT {
 			return u.client.WriteCtxConditionalWithRevision(ctx, u.remotePath(localPath), data, rev)
 		}
@@ -846,7 +791,6 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		}
 		return 0, nil, err
 	}
-	u.publishCreateReceipt(localPath, syncGens.Inode, expectedRevision, resourceID)
 	// The landed record is written before the expected+1 fabrication below
 	// applies: a landed record may only carry a revision the upload itself
 	// reported. A completion that echoed no revision leaves committedRev 0,
@@ -1056,12 +1000,6 @@ func (u *WriteBackUploader) worker() {
 	}
 }
 
-func (u *WriteBackUploader) publishCreateReceipt(path string, ino uint64, expectedRevision int64, id string) {
-	if expectedRevision == 0 && id != "" && u.onResourceCreated != nil && u.client.ViewBinding().LayerID == "" {
-		u.onResourceCreated(path, ino, id)
-	}
-}
-
 type uploaderBatchCandidate struct {
 	path        string
 	meta        *staging.WriteBackMeta
@@ -1259,24 +1197,6 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 	retryFailed := make([]string, 0)
 	for i, res := range results {
 		c := cands[i]
-		if batchCommittedIdentity(res) && u.client.ViewBinding().LayerID == "" {
-			u.publishCreateReceipt(c.path, c.stagingGens.Inode, c.expectedRev, res.ResourceID)
-			if !res.OK() {
-				// Retire the confirmed bytes without discarding a new image.
-				if u.cache.RemoveIfGeneration(c.path, c.gen) {
-					commitErr := fmt.Errorf("%w: %w", errBatchPostCommit, batchWriteResultError(res))
-					u.terminalFailures.Store(c.path, commitErr)
-					if u.onBatchCommitError != nil {
-						u.onBatchCommitError(c.path, commitErr)
-					}
-				}
-				if u.perf != nil {
-					u.perf.uploaderFailure.add(1)
-				}
-				c.release()
-				continue
-			}
-		}
 		if !res.OK() {
 			if resultErr := batchWriteResultError(res); isFSReadOnlyError(resultErr) {
 				u.refusal.note(resultErr, u.OnReadOnly)
@@ -1441,15 +1361,13 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout(meta.Size))
 		uploadStart := time.Now()
-		var resourceID string
-		committedRev, lastErr = uploadBufferedRemoteFileWithRevision(client.WithCompletedResourceSink(ctx, &resourceID), u.client, u.remotePath(localPath), data, expectedRevision)
+		committedRev, lastErr = uploadBufferedRemoteFileWithRevision(ctx, u.client, u.remotePath(localPath), data, expectedRevision)
 		cancel()
 		if u.perf != nil {
 			u.perf.recordRemoteOp(perfRemoteWrite, lastErr, time.Since(uploadStart), uint64(len(data)))
 		}
 
 		if lastErr == nil {
-			u.publishCreateReceipt(localPath, stagingGens.Inode, expectedRevision, resourceID)
 			break
 		}
 		if isFSReadOnlyError(lastErr) {

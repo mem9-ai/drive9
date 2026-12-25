@@ -33,9 +33,6 @@ type InodeEntry struct {
 	HasMode       bool   // true when mode is explicitly known (including 0)
 	// PermissionSeq is odd while a guarded SETATTR is unsettled.
 	PermissionSeq uint64
-
-	// A trusted create echo is available to an unlink waiting for a landing.
-	createdResourceID string
 	// Ordinary writes may still be active when LINK adds a protected alias.
 	unscopedPermissionSeq    uint64
 	unscopedPermissionWrites uint32
@@ -1035,23 +1032,6 @@ func (m *InodeToPath) SetIdentity(ino uint64, resourceID string, nlink uint32) {
 	}
 }
 
-// adoptCreatedResource records a commit echo only for its original bound inode.
-func (m *InodeToPath) adoptCreatedResource(ino uint64, id string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	e := m.byInode[ino]
-	if id == "" || e == nil || e.Detached || e.Unlinked || len(e.Paths) == 0 || e.IsDir || e.OverlayRetired || e.PublishedFSID != "" ||
-		(e.ResourceID != "" && e.ResourceID != id) {
-		return false
-	}
-	if existing := m.byID[inodeIdentity{"", id}]; existing != 0 && existing != ino {
-		return false
-	}
-	m.setIdentityLocked(e, id)
-	e.createdResourceID = id
-	return true
-}
-
 // UpdateLinkCount updates the known hardlink count for an inode.
 func (m *InodeToPath) UpdateLinkCount(ino uint64, nlink uint32) {
 	if nlink == 0 {
@@ -1314,7 +1294,6 @@ func (m *InodeToPath) dropIdentityLocked(entry *InodeEntry) {
 	if entry.ResourceID != "" {
 		m.unindexLocked(entry)
 		entry.ResourceID = ""
-		entry.createdResourceID = ""
 	}
 }
 
@@ -1950,7 +1929,6 @@ func (m *InodeToPath) setIdentityLocked(entry *InodeEntry, resourceID string) {
 		clearTimeOverridesLocked(entry)
 	}
 	entry.ResourceID = resourceID
-	entry.createdResourceID = ""
 	if key != "" {
 		m.byID[inodeIdentity{entry.PublishedFSID, key}] = entry.Ino
 	}

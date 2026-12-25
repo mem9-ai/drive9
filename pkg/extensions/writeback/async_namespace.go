@@ -1002,15 +1002,8 @@ func (q *asyncNamespaceQueue) WaitExactPathIgnoringChmodFailures(ctx context.Con
 // failed earlier chmod does not prevent deleting the target. Callers clear
 // those ignored chmod failures via CancelQueuedChmods once the delete commits.
 func (q *asyncNamespaceQueue) WaitPathIgnoringChmodFailures(ctx context.Context, path string, recursive bool) error {
-	_, err := q.waitUnlinkNamespace(ctx, path, recursive)
-	return err
-}
-
-// waitUnlinkNamespace also records the exact-path chmod failure that preceded
-// the delete so a replacement result can retire only that failure.
-func (q *asyncNamespaceQueue) waitUnlinkNamespace(ctx context.Context, path string, recursive bool) (uint64, error) {
 	if q == nil {
-		return 0, nil
+		return nil
 	}
 	p := nsCleanPath(path)
 	q.mu.Lock()
@@ -1018,22 +1011,18 @@ func (q *asyncNamespaceQueue) waitUnlinkNamespace(ctx context.Context, path stri
 	if err := q.waitCondLocked(ctx, func() bool {
 		return !q.hasAnyOverlapLocked(p)
 	}); err != nil {
-		return 0, err
+		return err
 	}
-	var chmodFailSeq uint64
 	for fp, f := range q.failedByPath {
 		if !nsOpOverlapsTarget(fp, f.kind, p) {
 			continue
 		}
 		if f.kind == nsOpChmod && (fp == p || (recursive && nsIsDescendant(fp, p))) {
-			if fp == p {
-				chmodFailSeq = f.seq
-			}
 			continue
 		}
-		return 0, f.err
+		return f.err
 	}
-	return chmodFailSeq, nil
+	return nil
 }
 
 // WaitPathForSyncChmod waits for overlapping queued/in-flight ops on path to
