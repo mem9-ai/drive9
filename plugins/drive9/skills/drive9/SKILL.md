@@ -27,7 +27,7 @@ irm https://drive9.ai/install.ps1 | iex
 drive9 create
 ```
 
-`drive9 create` provisions a workspace and writes credentials to `~/.drive9/config`. Never copy or print raw API keys or bearer tokens into chat messages or committed files.
+`drive9 create` provisions a workspace and writes credentials to `~/.drive9/config` (if another context is already active, switch to the newly created context with `drive9 ctx use <name>`). Never copy or print raw API keys or bearer tokens into chat messages, tool stdout transcripts, or committed files.
 
 ## Native MCP Server
 
@@ -40,7 +40,7 @@ drive9 mcp
 Optional safety flags:
 
 - `--context <name>`: pin to a specific owner or `fs_scoped` context
-- `--root <dir>`: client-side path prefix for file operations (for example `/workspace`); pair with an `fs_scoped` token for server-enforced path isolation
+- `--root <dir>`: client-side convenience path prefix for trusted agents (for example `/workspace`); server-side symlinks follow server resolution, so always require an `fs_scoped` token (`drive9 token issue`) for server-enforced isolation of untrusted subagents
 - `--read-only`: expose only the 5 read-only tools (`drive9_ls`, `drive9_stat`, `drive9_read`, `drive9_grep`, `drive9_find`)
 - `--max-read-bytes <n>`: default and maximum byte cap enforced on every `drive9_read` call (default `262144`)
 
@@ -48,7 +48,7 @@ Exposed MCP tools (10 total): `drive9_ls`, `drive9_stat`, `drive9_read`, `drive9
 
 ## CLI Quick Reference
 
-Remote paths use a leading `:` prefix (for example `:/notes/plan.md`). Parent directories are created automatically.
+Remote paths use a leading `:` prefix (for example `:/notes/plan.md`). Parent directories are created automatically on `cp`; `mkdir` takes one path at a time.
 
 ```bash
 # Contexts
@@ -75,34 +75,38 @@ drive9 fs find / -name "*.md" -tag topic=pricing
 
 ## Multi-Mount Shared Workspaces
 
-Mount a persistent Drive9 workspace locally or inside multiple sandboxes simultaneously:
+Mount a persistent Drive9 workspace locally or inside multiple sandboxes simultaneously. Linux defaults to FUSE; macOS and Windows default to WebDAV unless `--mode=fuse` is specified on macOS (with FUSE installed):
 
 ```bash
-# Default mount: multi-mount safe with real-time SSE cache invalidation
+# Linux FUSE mount (default) — multi-mount safe with SSE cache invalidation
 mkdir -p ~/drive9-workspace
 drive9 mount :/ ~/drive9-workspace
 
-# Ensure buffered writeback is flushed before handoff or unmount
+# Flush FUSE writeback buffers before handoff or unmount (FUSE mounts only)
 drive9 mount drain ~/drive9-workspace
 drive9 umount --require-drain ~/drive9-workspace
+
+# Default macOS / Windows WebDAV mount (no writeback drain command needed)
+drive9 mount :/ ~/drive9-workspace
+drive9 umount ~/drive9-workspace
 ```
 
 - **Default shared mode (`--exclusive=false`)**: Safe when a laptop mount, cloud sandboxes, and out-of-band `drive9 fs` / MCP / SDK calls share the same workspace. Best for human-agent handoffs and parallel workers writing to disjoint subdirectories (e.g. `:/runs/job-1/worker-a/`, `:/runs/job-1/worker-b/`). Concurrent edits to the exact same file do not auto-merge.
-- **Read-only & sole-writer flags**: Pass `--read-only` for pure reader sandboxes; pass `--exclusive` only when a single FUSE mount is guaranteed to be the sole writer with no external API/CLI mutations.
+- **Read-only & sole-writer flags**: Pass `--read-only` for pure reader sandboxes; pass `--exclusive` (FUSE only) only when a single FUSE mount is guaranteed to be the sole writer with no external API/CLI mutations.
 
 ## Multi-Agent Collaboration: LayerFS Branches & Scoped Handoffs
 
 ### 1. Isolated parallel attempts (`drive9 fs layer`)
 
-When multiple agents modify overlapping files (such as competing code fixes), give each agent an isolated Copy-on-Write LayerFS branch instead of writing to the same path on Main:
+When multiple agents modify overlapping files (such as competing code fixes), give each agent an isolated Copy-on-Write LayerFS branch instead of writing to the same path on Main (place flags before the base path `:/`):
 
 ```bash
 drive9 fs layer create --name agent-a :/
 drive9 fs layer create --name agent-b :/
 
-# Read/write through a layer via CLI or FUSE mount
+# Read/write through a layer via CLI on any OS, or via FUSE (--layer requires FUSE)
 drive9 fs cp --layer agent-a ./fix.patch :/repo/fix.patch
-drive9 mount --layer agent-a ./work-a
+drive9 mount --layer agent-a ./work-a          # Linux FUSE (add --mode=fuse on macOS)
 
 # Inspect, merge with server-side conflict detection, or discard
 drive9 fs layer inspect agent-a
@@ -112,14 +116,15 @@ drive9 fs layer rm agent-b
 
 ### 2. Least-privilege cross-agent handoff (`drive9 token issue`)
 
-Mint a short-lived, path-scoped `fs_scoped` token when handing a workspace subtree to another agent or container:
+Mint a short-lived, path-scoped `fs_scoped` token when handing a workspace subtree to another agent or container. Redirect `--print` to a mode `0600` file so bearer tokens never appear in agent tool transcripts:
 
 ```bash
-# Producer mints a 1-hour scoped token restricted to /project
-drive9 token issue --ttl 1h --allow /:pseudoroot --allow /project:read,list,write --print
+# Producer writes a 1-hour scoped token restricted to /project into a 0600 file
+(umask 077 && drive9 token issue --ttl 1h --allow /:pseudoroot --allow /project:read,list,write --print > /tmp/handoff.token)
 
-# Recipient configures a context on another machine/container (pass token via secret env/file)
-drive9 ctx add --name handoff --server https://api.drive9.ai --api-key "$SCOPED_TOKEN"
+# Recipient configures and activates the scoped context on another machine/container
+drive9 ctx add --name handoff --server https://api.drive9.ai --api-key "$(cat /tmp/handoff.token)"
+drive9 ctx use handoff
 ```
 
 ## Remote Workspace Execution (`drive9 exec`)
@@ -127,18 +132,19 @@ drive9 ctx add --name handoff --server https://api.drive9.ai --api-key "$SCOPED_
 When the connected Drive9 server has remote execution enabled, run commands in a disposable cloud executor/sandbox mounted against `/workspace`:
 
 ```bash
-# Run against a remote workspace path (works from any OS, with or without a local mount)
-drive9 exec -w repo 'npm test'
+# Inside a local Linux/macOS FUSE mount: omit -w to auto-drain local writeback and infer cwd
+cd ~/drive9-workspace/repo
+drive9 exec npm test
 
-# Isolated clean sandbox, read-only verification, or against a specific LayerFS branch
+# Explicit remote workspace path (required on WebDAV or without a local mount; skips local mount drain)
 drive9 exec --fresh --read-only -w repo 'pytest -q'
 drive9 exec --layer agent-a -w repo 'go test ./...'
 ```
 
-Note: Inside a local Linux FUSE mount, `drive9 exec` automatically drains local writeback and tracks your current subdirectory. On macOS/Windows default WebDAV mounts or outside a mount, always pass `-w <path>` explicitly after uploading local files.
+Note: Passing `-w <path>` targets the remote server path directly and skips local FUSE mount discovery and automatic writeback drain—run `drive9 mount drain <mountpoint>` first if you have unflushed local FUSE edits before calling `drive9 exec -w ...`.
 
 ## When to Use Drive9
 
 - **Cross-session & cross-sandbox persistence**: Keep datasets, repos, build artifacts, and plans alive across ephemeral containers and agent handoffs.
 - **Parallel multi-agent workflows**: Use default shared mounts with disjoint subdirectories for map-reduce/research fan-out, and `drive9 fs layer` branches when agents edit overlapping files.
-- **Least-privilege delegation**: Issue narrow `fs_scoped` tokens (`drive9 token issue`) or run `drive9 mcp --root <dir> [--read-only]` for untrusted or specialized subagents.
+- **Least-privilege delegation**: Always require server-enforced `fs_scoped` tokens (`drive9 token issue`) for untrusted subagents or external containers; use `drive9 mcp --root <dir> [--read-only]` as a convenience path restriction for trusted specialized subagents.
