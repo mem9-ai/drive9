@@ -13,22 +13,30 @@
 
 </div>
 
-Drive9 gives AI agents a durable workspace that can be mounted from any
-sandbox, forked for parallel attempts, checkpointed, rolled back, and committed
-with server-side conflict detection.
+[Drive9](https://drive9.ai/) is a persistent filesystem for AI agents.
+Mount the same directory in multiple sandboxes and keep the files when
+the sandboxes shut down. On servers with [remote execution](docs/guides/runtime-exec.md),
+run commands against the workspace with `drive9 exec`.
 
-Local disks run the process. Git stores the final result. **Drive9 keeps the
-working state in between.**
+[Try a multi-agent workspace](docs/guides/multi-agent-workspace.md).
+Two agents save their test results. A reviewer reads both files after the
+workers exit. Try the first example with just the CLI.
+
+For competing edits to the same file, use [LayerFS](#layerfs-attempts)
+to isolate each attempt and check for conflicts when you merge.
+
+For a handoff between two FUSE sandboxes, use the same Drive9 workspace
+in both. Start with an existing remote directory named `:/repo`.
 
 ```bash
 # Sandbox A mounts the workspace and starts working.
-drive9 mount --mode=fuse :/repo ./work
-mkdir -p ./work/notes
-printf 'fix attempt A\n' > ./work/notes/run-42.txt
-drive9 umount ./work
+drive9 mount --mode=fuse :/repo ./work &&
+mkdir -p ./work/notes &&
+printf 'fix attempt A\n' > ./work/notes/run-42.txt &&
+drive9 umount --require-drain ./work
 
 # Sandbox A is gone. Sandbox B mounts the same workspace and continues.
-drive9 mount --mode=fuse :/repo ./work
+drive9 mount --mode=fuse :/repo ./work &&
 cat ./work/notes/run-42.txt
 ```
 
@@ -284,14 +292,17 @@ agents are still working.
 
 ## Quick Start
 
-Build the binaries:
+[Install the CLI](https://drive9.ai/). If you need a hosted workspace,
+run `drive9 create` once. Then [hand off two test results between agents](docs/guides/multi-agent-workspace.md#set-up-one-workspace).
+
+You can also build the binaries from source.
 
 ```bash
 go build -o bin/drive9 ./cmd/drive9
 go build -o bin/drive9-server ./cmd/drive9-server
 ```
 
-Connect to a Drive9 server and mount a workspace:
+If you already have an API key, connect to your server and mount a workspace.
 
 ```bash
 bin/drive9 ctx add --name dev --server https://api.drive9.ai --api-key "$DRIVE9_API_KEY"
@@ -322,6 +333,7 @@ cat ~/drive9/run-42.txt
 
 ## Documentation
 
+- [Shared workspaces for multiple AI agents and sandboxes](docs/guides/multi-agent-workspace.md)
 - [LayerFS V1 design](docs/design/layered-filesystem-v1-design.md)
 - [Pack/unpack profile spec](docs/design/pack-unpack-profile-spec.md)
 - [Git fast clone workspace design](docs/design/git-fast-clone-workspace.md)

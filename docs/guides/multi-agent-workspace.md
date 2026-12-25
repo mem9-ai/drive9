@@ -1,0 +1,144 @@
+# Share a persistent Drive9 workspace across AI agent sandboxes
+
+Two agents can mount the same Drive9 directory at different local paths.
+For multi-agent collaboration, give each agent its own output file.
+A reviewer in a new sandbox can read both results after the workers exit.
+
+| What do the agents need to do? | Use |
+| --- | --- |
+| Hand off files without a mount | [Drive9 CLI](#hand-off-test-results-without-fuse) |
+| Run tools that expect local paths | [Multiple FUSE mounts](#mount-one-directory-in-two-sandboxes) |
+| Check the results in a fresh runtime | [Remote execution](#read-both-results-in-a-fresh-sandbox) |
+| Try competing edits to the same file | [Separate LayerFS snapshots](#isolate-competing-edits-with-layerfs) |
+
+## Set up one workspace
+
+[Install the Drive9 CLI](https://drive9.ai/) in each environment. If you
+need a workspace, run `drive9 create` **once**. This provisions a hosted
+workspace and saves a local context. Creating a workspace in each sandbox
+would put the agents on different drives.
+
+For a first run, use one terminal and a test workspace. For separate
+sandboxes, configure access to the same drive through your runtime's secret
+manager. [Scope each agent's access](../../README.md#scoped-workspace-access)
+to the paths and operations it needs. Keep credentials out of prompts.
+
+Use an unused directory for each run. Replace `checks-42` throughout if
+that directory already exists. Create it once on the coordinator.
+
+```bash
+drive9 fs mkdir :/checks-42
+```
+
+## Hand off test results without FUSE
+
+These commands use sample test results. Run the first line as the API agent
+and the second as the web agent. The `:` prefix selects a remote path.
+
+```bash
+printf 'api: 12 passed\n' | drive9 fs cp - :/checks-42/api.txt
+printf 'web: 1 failed (checkout)\n' | drive9 fs cp - :/checks-42/web.txt
+```
+
+After both uploads succeed, give the reviewer the path `:/checks-42`.
+The reviewer can use a new terminal with access to the same drive.
+
+```bash
+drive9 fs cat :/checks-42/api.txt
+drive9 fs cat :/checks-42/web.txt
+```
+
+The reviewer can now pick up the failed checkout test.
+
+```text
+api: 12 passed
+web: 1 failed (checkout)
+```
+
+If your reviewer is a coding agent with the Drive9 CLI, give it this task.
+
+> Read `:/checks-42/api.txt` and `:/checks-42/web.txt` with `drive9 fs cat`.
+> Report the failing test and quote the line that identifies it. If a file
+> is missing, report the missing path. Leave both files unchanged.
+
+## Mount one directory in two sandboxes
+
+Use this alternative when test runners write to local files. Use two Linux
+sandboxes with FUSE support. If you ran the CLI example, create a new
+directory and replace `checks-42` in the remaining commands.
+Leave `--exclusive` off whenever another mount or API client can write.
+
+In sandbox A, mount the directory and save the API result.
+
+```bash
+mkdir ./api-work &&
+drive9 mount --mode=fuse :/checks-42 ./api-work &&
+printf 'api: 12 passed\n' > ./api-work/api.txt &&
+drive9 mount drain ./api-work
+```
+
+Leave A mounted. In sandbox B, use a different mount point for the same
+remote directory.
+
+```bash
+mkdir ./web-work &&
+drive9 mount --mode=fuse :/checks-42 ./web-work &&
+printf 'web: 1 failed (checkout)\n' > ./web-work/web.txt &&
+drive9 mount drain ./web-work
+```
+
+Wait for both drains to succeed before signaling the reviewer. Stop the
+writers. Run `drive9 umount --require-drain ./api-work` in A and
+`drive9 umount --require-drain ./web-work` in B. If either command fails,
+keep that sandbox alive and check the error before retrying.
+
+Use the two `drive9 fs cat` commands above to verify the files from a third
+environment. Shared mounts do not merge concurrent edits to the same file.
+Keep results outside local-only paths such as dependency caches.
+
+## Read both results in a fresh sandbox
+
+If your server enables [remote execution](runtime-exec.md), run the review
+on Drive9. The command below requests a fresh sandbox with a read-only
+workspace. Expect the same two lines.
+
+```bash
+drive9 exec --fresh --read-only -w checks-42 -- cat api.txt web.txt
+```
+
+The `-w` flag selects the remote working directory. It skips the upload of
+pending local edits. Use it after the uploads or drains complete. Only a
+local FUSE mount supports automatic directory detection when you omit `-w`.
+For WebDAV, pass `-w` explicitly. Drive9 keeps the files across runtimes.
+A fresh sandbox does not resume processes or recover model context.
+
+## Isolate competing edits with LayerFS
+
+If both agents want to propose the next debugging step in `next.txt`,
+give each one a writable layer. On a server with LayerFS, create the first
+layer and fork it **before** either agent edits a file. Use new layer names
+for each run. Run these commands in one shell. Stop if any command fails.
+
+```bash
+a=$(drive9 fs layer create --name checkout-a :/checks-42) &&
+b=$(drive9 fs layer fork --name checkout-b "$a")
+```
+
+Try two different notes at the same path. Each agent can read its own copy.
+
+```bash
+printf 'Check the cart total\n' | drive9 fs cp --layer "$a" - :/checks-42/next.txt
+printf 'Check the payment form\n' | drive9 fs cp --layer "$b" - :/checks-42/next.txt
+drive9 fs cat --layer "$a" :/checks-42/next.txt
+drive9 fs cat --layer "$b" :/checks-42/next.txt
+```
+
+The first read should mention the cart and the second should mention the
+payment form. For tools that need a mounted directory, follow the
+[LayerFS mount instructions](../../README.md#layerfs-attempts).
+
+Unmount any writable layer before merging. If you choose A, run
+`drive9 fs layer merge "$a"`. Verify the result with
+`drive9 fs cat :/checks-42/next.txt`. If the merge reports a conflict,
+inspect A with `drive9 fs layer inspect "$a"` before deciding what to keep.
+Discard B with `drive9 fs layer rm "$b"` only when you no longer need it.
