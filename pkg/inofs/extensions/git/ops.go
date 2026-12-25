@@ -263,6 +263,7 @@ func (g *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 				if err != nil {
 					return inofs.Attr{}, err
 				}
+				attr.Ino = ino
 				return applyDirMtime(w, "", attr), nil
 			}
 			return g.syntheticDirAttr(ino, w.effectiveDirMtime("", w.cleanTreeMtime())), nil
@@ -342,7 +343,21 @@ func (g *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		}
 		if node.virtualAncestor || node.rel == "" {
 			if node.innerIno != 0 && !IsGitIno(node.innerIno) {
-				return g.BaseFS.SetAttr(ctx, node.innerIno, req)
+				attr, err := g.BaseFS.SetAttr(ctx, node.innerIno, req)
+				if err != nil {
+					return inofs.Attr{}, err
+				}
+				if !node.virtualAncestor {
+					if w := g.workspaceByID(node.wsID); w != nil {
+						if req.Mtime != nil {
+							w.resetRootMtime(attr.Mtime)
+						} else {
+							attr = applyDirMtime(w, "", attr)
+						}
+					}
+				}
+				attr.Ino = ino
+				return attr, nil
 			}
 			if req.Size != nil {
 				return inofs.Attr{}, inofs.ErrIsDir

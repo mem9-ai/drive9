@@ -157,9 +157,10 @@ func (w *workspace) set(rel string, e overlayEntry) {
 }
 
 // relDir returns the workspace-relative parent directory of rel, or "" when
-// rel is a direct child of the workspace root.
+// rel is a direct child of the workspace root. Leading and trailing whitespace
+// in path components is significant and must be preserved.
 func relDir(rel string) string {
-	rel = strings.Trim(strings.TrimSpace(rel), "/")
+	rel = strings.Trim(rel, "/")
 	if rel == "" {
 		return ""
 	}
@@ -197,6 +198,13 @@ func (w *workspace) dirMtime(rel string) (time.Time, bool) {
 func (w *workspace) clearDirMtime(rel string) {
 	w.mu.Lock()
 	delete(w.dirMtimes, rel)
+	w.mu.Unlock()
+}
+
+func (w *workspace) resetRootMtime(t time.Time) {
+	w.mu.Lock()
+	delete(w.dirMtimes, "")
+	w.rootBaseMtime = t
 	w.mu.Unlock()
 }
 

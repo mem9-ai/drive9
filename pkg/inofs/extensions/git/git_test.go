@@ -3261,7 +3261,97 @@ func TestWorkspaceParentDirMtimeAdvancesOnMutations(t *testing.T) {
 	mock.mu.Unlock()
 	g.Reload(ctx)
 	_ = assertAttrAfter("HEAD-tree src after remote overlay add", srcAttr.Ino, repoAttr.Ino, "src", srcMtime)
-	_ = repoMtime
+
+	// 4. Leading-whitespace directory (" src") preserves its exact parent key and
+	//    does not bump the unrelated sibling directory ("src").
+	spacedAttr, err := g.Mkdir(ctx, repoAttr.Ino, " src", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir(\" src\"): %v", err)
+	}
+	repoMtime = assertAttrAfter("root after Mkdir(\" src\")", repoAttr.Ino, inofs.RootIno, "repo", repoMtime)
+	srcBeforeSpaced, err := g.GetAttr(ctx, srcAttr.Ino)
+	if err != nil {
+		t.Fatalf("GetAttr(src) before spaced mutation: %v", err)
+	}
+	_, spf, err := g.Create(ctx, spacedAttr.Ino, "new.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
+	if err != nil {
+		t.Fatalf("Create(\" src/new.txt\"): %v", err)
+	}
+	_ = spf.Release(ctx)
+	spacedMtime := assertAttrAfter("leading-space dir after Create", spacedAttr.Ino, repoAttr.Ino, " src", spacedAttr.Mtime)
+	if err := g.Unlink(ctx, spacedAttr.Ino, "new.txt"); err != nil {
+		t.Fatalf("Unlink(\" src/new.txt\"): %v", err)
+	}
+	_ = assertAttrAfter("leading-space dir after Unlink", spacedAttr.Ino, repoAttr.Ino, " src", spacedMtime)
+	srcAfterSpaced, err := g.GetAttr(ctx, srcAttr.Ino)
+	if err != nil {
+		t.Fatalf("GetAttr(src) after spaced mutation: %v", err)
+	}
+	if !srcAfterSpaced.Mtime.Equal(srcBeforeSpaced.Mtime) {
+		t.Fatalf("unrelated \"src\" mtime changed from %v to %v after mutating \" src\"", srcBeforeSpaced.Mtime, srcAfterSpaced.Mtime)
+	}
+
+	// 5. Explicit SetAttr(Mtime) on an Inner-backed workspace root clears the
+	//    dirMtimes[""] override so SetAttr, GetAttr, Lookup, and ReadDir all agree,
+	//    while SetAttr(Mode) without Mtime and failed SetAttr preserve the bumped timestamp.
+	mode := uint32(0o750)
+	modeAttr, err := g.SetAttr(ctx, repoAttr.Ino, inofs.SetAttrRequest{Mode: &mode})
+	if err != nil {
+		t.Fatalf("SetAttr(root, Mode): %v", err)
+	}
+	if !modeAttr.Mtime.Equal(repoMtime) {
+		t.Fatalf("SetAttr(root, Mode) mtime = %v, want bumped %v", modeAttr.Mtime, repoMtime)
+	}
+	rootPast := time.Date(2019, 4, 1, 0, 0, 0, 0, time.UTC)
+	badSize := int64(1)
+	if _, err := g.SetAttr(ctx, repoAttr.Ino, inofs.SetAttrRequest{Size: &badSize, Mtime: &rootPast}); !errors.Is(err, inofs.ErrIsDir) {
+		t.Fatalf("SetAttr(root, Size+Mtime) err = %v, want ErrIsDir", err)
+	}
+	if ga, err := g.GetAttr(ctx, repoAttr.Ino); err != nil || !ga.Mtime.Equal(repoMtime) {
+		t.Fatalf("GetAttr(root) after failed SetAttr = %v err=%v, want bumped %v", ga.Mtime, err, repoMtime)
+	}
+	rootSA, err := g.SetAttr(ctx, repoAttr.Ino, inofs.SetAttrRequest{Mtime: &rootPast})
+	if err != nil {
+		t.Fatalf("SetAttr(root, Mtime): %v", err)
+	}
+	if !rootSA.Mtime.Equal(rootPast) {
+		t.Fatalf("SetAttr(root, Mtime) = %v, want %v", rootSA.Mtime, rootPast)
+	}
+	rootGA, err := g.GetAttr(ctx, repoAttr.Ino)
+	if err != nil {
+		t.Fatalf("GetAttr(root) after SetAttr: %v", err)
+	}
+	if !rootGA.Mtime.Equal(rootPast) {
+		t.Fatalf("GetAttr(root) mtime = %v, want %v", rootGA.Mtime, rootPast)
+	}
+	rootLA, err := g.Lookup(ctx, inofs.RootIno, "repo")
+	if err != nil {
+		t.Fatalf("Lookup(repo) after SetAttr: %v", err)
+	}
+	if !rootLA.Mtime.Equal(rootPast) {
+		t.Fatalf("Lookup(repo) mtime = %v, want %v", rootLA.Mtime, rootPast)
+	}
+	rootEntries, err := g.ReadDir(ctx, inofs.RootIno)
+	if err != nil {
+		t.Fatalf("ReadDir(/) after SetAttr: %v", err)
+	}
+	foundRoot := false
+	for _, e := range rootEntries {
+		if e.Name == "repo" {
+			foundRoot = true
+			if e.Attr == nil || !e.Attr.Mtime.Equal(rootPast) {
+				t.Fatalf("ReadDir(/) repo attr=%v, want mtime %v", e.Attr, rootPast)
+			}
+		}
+	}
+	if !foundRoot {
+		t.Fatalf("ReadDir(/) missing repo")
+	}
+	// A subsequent child mutation on the root strictly advances past rootPast.
+	if _, err := g.Mkdir(ctx, repoAttr.Ino, "after-root-utime", 0o755); err != nil {
+		t.Fatalf("Mkdir(after-root-utime): %v", err)
+	}
+	_ = assertAttrAfter("root after utime+Mkdir", repoAttr.Ino, inofs.RootIno, "repo", rootPast)
 }
 
 func TestRmdirDeletedWorkspaceRootRefreshesLocalSignal(t *testing.T) {
