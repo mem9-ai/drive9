@@ -6530,6 +6530,9 @@ func (h *bufferingHandle) syncOwnState(ctx context.Context) error {
 	// data that exists only locally. Anything a landing above already
 	// retired has been cleared (or generation-fenced out) by then.
 	if err := h.w.pathTerminalFailure(syncPath); err != nil {
+		if isFSReadOnlyError(err) {
+			return mapErr(err)
+		}
 		return fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 	}
 	h.mu.Lock()

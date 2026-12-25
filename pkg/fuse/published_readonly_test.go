@@ -683,50 +683,54 @@ func TestPublishedForegroundReadOnlyBlocksWritebackSync(t *testing.T) {
 	}
 }
 
-func TestPublishedCloseSyncFirstFsyncRefusalBlocksReplay(t *testing.T) {
-	backend := testbackend.NewBackend()
-	backend.Seed("/accepted", []byte("before"))
-	var acceptedPuts atomic.Int32
-	var denyPuts atomic.Bool
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := strings.TrimSuffix(r.URL.Path, "/")
-		if r.Method == http.MethodPut && path == "/v1/fs/accepted" {
-			acceptedPuts.Add(1)
-			if denyPuts.Load() {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(`{"code":"FS_READ_ONLY","error":"frozen"}`))
-				return
+func TestPublishedFirstFsyncRefusalBlocksReplay(t *testing.T) {
+	for _, policy := range []string{"close-sync", "writeback"} {
+		t.Run(policy, func(t *testing.T) {
+			backend := testbackend.NewBackend()
+			backend.Seed("/accepted", []byte("before"))
+			var acceptedPuts atomic.Int32
+			var denyPuts atomic.Bool
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				path := strings.TrimSuffix(r.URL.Path, "/")
+				if r.Method == http.MethodPut && path == "/v1/fs/accepted" {
+					acceptedPuts.Add(1)
+					if denyPuts.Load() {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = w.Write([]byte(`{"code":"FS_READ_ONLY","error":"frozen"}`))
+						return
+					}
+				}
+				backend.ServeHTTP(w, r)
+			})
+			f, _ := newPublishedWritebackFacade(t, policy, handler)
+			ino, fh := openPublishedWritebackFile(t, f, "accepted", []byte("after!"))
+
+			denyPuts.Store(true)
+			if st := f.Fsync(nil, &gofuse.FsyncIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh}); st != gofuse.Status(syscall.EROFS) {
+				t.Fatalf("first fsync = %v, want EROFS", st)
 			}
-		}
-		backend.ServeHTTP(w, r)
-	})
-	f, _ := newPublishedWritebackFacade(t, "close-sync", handler)
-	ino, fh := openPublishedWritebackFile(t, f, "accepted", []byte("after!"))
+			if acceptedPuts.Load() != 1 {
+				t.Fatalf("first fsync PUTs = %d, want 1", acceptedPuts.Load())
+			}
 
-	denyPuts.Store(true)
-	if st := f.Fsync(nil, &gofuse.FsyncIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh}); st != gofuse.Status(syscall.EROFS) {
-		t.Fatalf("first fsync = %v, want EROFS", st)
-	}
-	if acceptedPuts.Load() != 1 {
-		t.Fatalf("first fsync PUTs = %d, want 1", acceptedPuts.Load())
-	}
-
-	denyPuts.Store(false)
-	if st := f.Fsync(nil, &gofuse.FsyncIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh}); st != gofuse.Status(syscall.EROFS) {
-		t.Fatalf("second fsync = %v, want EROFS", st)
-	}
-	if st := f.Flush(nil, &gofuse.FlushIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh}); st != gofuse.Status(syscall.EROFS) {
-		t.Fatalf("flush = %v, want EROFS", st)
-	}
-	if acceptedPuts.Load() != 1 {
-		t.Fatalf("PUTs after blocked replay = %d, want 1", acceptedPuts.Load())
-	}
-	if resp := f.Drain(t.Context()); resp.OK {
-		t.Fatal("Drain reported success after refused synchronous write")
-	}
-	f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh})
-	if acceptedPuts.Load() != 1 {
-		t.Fatalf("PUTs after Release = %d, want 1", acceptedPuts.Load())
+			denyPuts.Store(false)
+			if st := f.Fsync(nil, &gofuse.FsyncIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh}); st != gofuse.Status(syscall.EROFS) {
+				t.Fatalf("second fsync = %v, want EROFS", st)
+			}
+			if st := f.Flush(nil, &gofuse.FlushIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh}); st != gofuse.Status(syscall.EROFS) {
+				t.Fatalf("flush = %v, want EROFS", st)
+			}
+			if acceptedPuts.Load() != 1 {
+				t.Fatalf("PUTs after blocked replay = %d, want 1", acceptedPuts.Load())
+			}
+			if resp := f.Drain(t.Context()); resp.OK {
+				t.Fatal("Drain reported success after refused synchronous write")
+			}
+			f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh})
+			if acceptedPuts.Load() != 1 {
+				t.Fatalf("PUTs after Release = %d, want 1", acceptedPuts.Load())
+			}
+		})
 	}
 }

@@ -690,3 +690,91 @@ func TestPublishedRefusalBlocksForegroundSyncAndKeepsStaging(t *testing.T) {
 		t.Fatalf("PUTs after Release = %d, want 0", puts.Load())
 	}
 }
+
+func TestPublishedRefusalWritebackStrictFsyncPreservesStatus(t *testing.T) {
+	for _, code := range []string{"FS_READ_ONLY", "FORBIDDEN"} {
+		t.Run(code, func(t *testing.T) {
+			var puts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v1/status" && r.Method == http.MethodGet:
+					_, _ = fmt.Fprint(w, `{"status":"active","max_upload_bytes":1073741824,"inline_threshold":1048576}`)
+				case r.Method == http.MethodHead:
+					http.NotFound(w, r)
+				case r.Method == http.MethodPut:
+					puts.Add(1)
+					// Let strict Sync finish staging and check the gate before the
+					// queue worker observes the terminal response.
+					time.Sleep(50 * time.Millisecond)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = fmt.Fprintf(w, `{"code":%q,"error":"denied"}`, code)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer srv.Close()
+
+			cl := newTestClient(srv.URL)
+			ledger, err := staging.NewStaging(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ledger.Close()
+			wb, err := New(Options{
+				Policy:   PolicyWriteBack,
+				Client:   cl,
+				SyncMode: "strict",
+				Staging:  ledger,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := wb.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = wb.Stop(context.Background()) }()
+
+			terminal, err := core.New(cl, core.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain, err := fs.NewChain(wb, terminal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			res, err := chain.Dispatch(ctx, &fs.Op{
+				Kind:  fs.OpCreate,
+				Path:  "/strict-status",
+				Flags: uint32(syscall.O_CREAT | syscall.O_WRONLY | syscall.O_TRUNC),
+				Mode:  0o644,
+			})
+			if err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			if err := res.Handle.Write(ctx, 0, []byte("payload")); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+
+			err = res.Handle.Sync(ctx)
+			if code == "FS_READ_ONLY" {
+				if got := fs.StatusOf(err); got != gofuse.Status(syscall.EROFS) {
+					t.Fatalf("first Sync = %v (err=%v), want EROFS", got, err)
+				}
+				if got := fs.StatusOf(res.Handle.Sync(ctx)); got != gofuse.Status(syscall.EROFS) || puts.Load() != 1 {
+					t.Fatalf("second Sync = %v PUTs=%d, want EROFS/1", got, puts.Load())
+				}
+			} else {
+				if got := fs.StatusOf(err); got != gofuse.Status(syscall.EIO) {
+					t.Fatalf("FORBIDDEN Sync = %v (err=%v), want EIO", got, err)
+				}
+				if blocked := wb.refusal.blocked(); blocked != nil {
+					t.Fatalf("ordinary FORBIDDEN latched read-only refusal: %v", blocked)
+				}
+			}
+			_ = res.Handle.Release(ctx)
+		})
+	}
+}
