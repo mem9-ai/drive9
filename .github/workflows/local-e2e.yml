@@ -165,6 +165,8 @@ jobs:
       - name: Setup Rust (when building simulator from source)
         if: steps.prebuilt.outputs.used_prebuilt != 'true'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
 
       - name: Cache fstest target suite bundles (when building simulator from source)
         if: steps.prebuilt.outputs.used_prebuilt != 'true'
