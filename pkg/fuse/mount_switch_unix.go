@@ -404,11 +404,6 @@ func (s *mountViewSwitch) drain(ctx context.Context) mountcontrol.DrainResponse 
 	return s.current.fs.Drain(ctx)
 }
 
-// A lifecycle probe never grants a lease. Keep I/O outside the idle callback.
-func (s *mountViewSwitch) switchReady(ctx context.Context) bool {
-	return s.cfg.ReadOnly || s.cfg.writeState.refresh(ctx, s.baseClient)
-}
-
 func (s *mountViewSwitch) apply(ctx context.Context, req mountcontrol.SwitchRequest) mountcontrol.SwitchResponse {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -462,9 +457,6 @@ func (s *mountViewSwitch) apply(ctx context.Context, req mountcontrol.SwitchRequ
 			}
 			if req.ExpectedGeneration != snap.Generation {
 				return switchErrResp(req, viewprotocol.CodeConflict, "CONFLICT", fmt.Errorf("expected_generation %d != current %d", req.ExpectedGeneration, snap.Generation))
-			}
-			if !s.switchReady(ctx) {
-				return classifyPreDecisionError(req, syscall.EBUSY)
 			}
 			if s.pendingPause == nil {
 				p, perr := s.adapter.admission.pause()
@@ -559,9 +551,6 @@ func (s *mountViewSwitch) executeSwitchPrecheckedLocked(
 	var targetInfo *client.LayerInfo
 	var baseRoot string
 	var observedEvenFence int64
-	if !s.switchReady(ctx) {
-		return classifyPreDecisionError(req, syscall.EBUSY)
-	}
 
 	if isMain {
 		if !recoveringFromRevoked && snap.Binding.LayerID == "" {
@@ -727,17 +716,8 @@ func (s *mountViewSwitch) executeSwitchPrecheckedLocked(
 		}
 	}
 
-	state := s.cfg.writeState
-	var epoch uint64
-	if !s.cfg.ReadOnly {
-		epoch = state.refusalEpoch.Load()
-	}
-	ready := s.switchReady(ctx)
 	var decideErr error
 	idleErr := pause.atIdle(ctx, func() error {
-		if !ready || !s.cfg.ReadOnly && (state.writesBlocked() || state.refusalEpoch.Load() != epoch) {
-			return syscall.EBUSY
-		}
 		if !recoveringFromRevoked {
 			if cerr := s.adapter.checkViewSwitch(s.current.fs); cerr != nil {
 				return cerr

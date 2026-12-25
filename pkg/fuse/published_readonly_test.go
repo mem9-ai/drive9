@@ -20,78 +20,45 @@ import (
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/fs"
-	"github.com/mem9-ai/drive9/pkg/fusecomp/dircache"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
 
-func TestMountWriteStateTemporaryBlockReopensAndPublishIsPermanent(t *testing.T) {
+func TestMountWriteStateReadOnlyRefusalIsTerminal(t *testing.T) {
 	s := newMountWriteState(false)
 	if s.writesBlocked() {
 		t.Fatal("active mount started blocked")
 	}
-	s.observe("publishing")
-	if !s.writesBlocked() {
-		t.Fatal("publishing mount admitted writes")
+	s.noteReadOnlyResponse()
+	if !s.writesBlocked() || !s.permanentlyBlocked() {
+		t.Fatal("FS_READ_ONLY refusal did not latch the mount read-only")
 	}
-	s.observe("active")
-	if s.writesBlocked() {
-		t.Fatal("failed publication did not reopen the originally writable mount")
-	}
-	s.observe("published")
 	var wg sync.WaitGroup
 	for range 32 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			s.observe("active")
+			s.noteReadOnlyResponse()
 		}()
 	}
 	wg.Wait()
-	if !s.writesBlocked() {
-		t.Fatal("published state regressed to active")
+	if !s.writesBlocked() || !s.permanentlyBlocked() {
+		t.Fatal("read-only refusal was not terminal")
 	}
 }
 
 func TestMountWriteStatePreservesOriginalReadOnly(t *testing.T) {
 	s := newMountWriteState(true)
-	s.observe("active")
-	if !s.writesBlocked() {
+	if !s.writesBlocked() || s.permanentlyBlocked() {
 		t.Fatal("originally read-only mount admitted writes")
 	}
-	s.observe("published")
-	s.observe("active")
-	if !s.writesBlocked() {
-		t.Fatal("published read-only state regressed")
+	s.noteReadOnlyResponse()
+	if !s.writesBlocked() || !s.permanentlyBlocked() {
+		t.Fatal("published read-only state did not become terminal")
 	}
 }
 
-func TestMountWriteStateRefreshAndReadOnlyError(t *testing.T) {
-	var status atomic.Value
-	status.Store("active")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/status" {
-			t.Errorf("unexpected path %s", r.URL.Path)
-		}
-		_, _ = w.Write([]byte(`{"status":"` + status.Load().(string) + `","tenant_id":"A"}`))
-	}))
-	defer srv.Close()
-	s := newMountWriteState(false)
-	cl := client.New(srv.URL, "")
-	s.refresh(context.Background(), cl)
-	if s.writesBlocked() {
-		t.Fatal("active refresh left mount blocked")
-	}
-	status.Store("published")
-	s.refresh(context.Background(), cl)
-	if !s.writesBlocked() {
-		t.Fatal("published refresh did not block")
-	}
-	status.Store("active")
-	s.refresh(context.Background(), cl)
-	if !s.writesBlocked() {
-		t.Fatal("published refresh reopened on a stale active response")
-	}
+func TestMountWriteStateReadOnlyErrorValidation(t *testing.T) {
 	if !isFSReadOnlyError(&client.StatusError{StatusCode: 403, Code: "FS_READ_ONLY"}) {
 		t.Fatal("FS_READ_ONLY was not recognized")
 	}
@@ -102,7 +69,7 @@ func TestMountWriteStateRefreshAndReadOnlyError(t *testing.T) {
 
 func TestPublishedWritesBlockedAtFacade(t *testing.T) {
 	f := &FS{writeState: newMountWriteState(false)}
-	f.writeState.observe("publishing")
+	f.writeState.noteReadOnlyResponse()
 	for _, op := range []*fs.Op{
 		{Kind: fs.OpWrite, Path: "/f"},
 		{Kind: fs.OpUnlink, Path: "/f"},
@@ -127,7 +94,7 @@ func (s *publishedUnlinkGuardSpy) PrepareOpenUnlink(string, string) (func(func()
 }
 
 func TestPublishedReadOnlyUnlinkRefusesOpenHandleBeforeWAL(t *testing.T) {
-	for _, stateName := range []string{"publishing", "published"} {
+	for _, stateName := range []string{"fs_read_only", "published"} {
 		t.Run(stateName, func(t *testing.T) {
 			core := newMemCore()
 			core.paths["/held"] = &memEntry{data: []byte("accepted locally"), mode: 0o644}
@@ -146,7 +113,7 @@ func TestPublishedReadOnlyUnlinkRefusesOpenHandleBeforeWAL(t *testing.T) {
 			if st := f.Open(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: entry.NodeId}, Flags: syscall.O_RDWR}, &opened); st != gofuse.OK {
 				t.Fatalf("open = %v", st)
 			}
-			f.writeState.observe(stateName)
+			f.writeState.noteReadOnlyResponse()
 
 			if st := f.Unlink(nil, rootHeader(), "held"); st != gofuse.Status(syscall.EROFS) {
 				t.Fatalf("open-FD unlink = %v, want EROFS", st)
@@ -163,13 +130,8 @@ func TestPublishedReadOnlyUnlinkRefusesOpenHandleBeforeWAL(t *testing.T) {
 			if !f.openIdx.HasOpenPath("/held") {
 				t.Fatal("EROFS removed the open descriptor")
 			}
-			if stateName == "publishing" {
-				// The publication may still roll back; the already-refused
-				// unlink must not come back to life on close.
-				f.writeState.observe("active")
-				if f.publishedWritesBlocked() {
-					t.Fatal("publishing rollback did not reopen the originally writable mount")
-				}
+			if !f.publishedWritesBlocked() {
+				t.Fatal("read-only refusal did not keep the write gate closed")
 			}
 			f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: entry.NodeId}, Fh: opened.Fh})
 			if f.isDeferredUnlink("/held") {
@@ -188,28 +150,11 @@ func TestPublishedReadOnlyUnlinkRefusesOpenHandleBeforeWAL(t *testing.T) {
 	}
 }
 
-func newWriteStateStatusServer(t *testing.T, status *atomic.Value) *client.Client {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/status" {
-			t.Errorf("unexpected path %s", r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		_, _ = w.Write([]byte(`{"status":"` + status.Load().(string) + `","max_upload_bytes":1024,"inline_threshold":16}`))
-	}))
-	t.Cleanup(srv.Close)
-	return client.New(srv.URL, "key")
-}
-
-func TestPublishedDeferredUnlinkRollbackRetriesCleanup(t *testing.T) {
+func TestDeferredUnlinkRefusedOnReadOnlyRequiresRemount(t *testing.T) {
 	backend := newMemCore()
 	f := newTestFS(t, backend)
 	f.defaultPermissions = true
 	f.attachWriteState(newMountWriteState(false))
-	var status atomic.Value
-	status.Store("active")
-	cl := newWriteStateStatusServer(t, &status)
 
 	original := createUnlinkFixture(t, f, "same")
 	if !f.isDeferredUnlink("/same") {
@@ -218,134 +163,72 @@ func TestPublishedDeferredUnlinkRollbackRetriesCleanup(t *testing.T) {
 	if _, ok := backend.get("/same"); !ok {
 		t.Fatal("an open-FD unlink reached the remote before its last close")
 	}
-	status.Store("publishing")
-	f.writeState.refresh(t.Context(), cl)
-	if !f.publishedWritesBlocked() {
-		t.Fatal("publishing did not close the write gate")
-	}
+	f.writeState.noteReadOnlyResponse()
 	releaseUnlinkFixture(f, original)
 	if !f.isDeferredUnlink("/same") {
-		t.Fatal("blocked last close dropped the deferred unlink")
+		t.Fatal("read-only refusal dropped the deferred unlink")
 	}
 	if _, ok := backend.get("/same"); !ok {
-		t.Fatal("blocked last close accidentally deleted the remote file")
+		t.Fatal("read-only refusal deleted the remote file")
 	}
 
-	status.Store("active")
-	f.writeState.refresh(t.Context(), cl)
-	waitFor(t, 3*time.Second, func() bool { return !f.isDeferredUnlink("/same") })
-	if _, ok := backend.get("/same"); ok {
-		t.Fatal("rollback to active did not eventually clean up the deferred unlink")
+	if !f.publishedWritesBlocked() || !f.isDeferredUnlink("/same") {
+		t.Fatal("refused deferred unlink was not preserved")
 	}
+	if resp := f.Drain(t.Context()); resp.OK {
+		t.Fatal("drain reported success with a refused deferred unlink")
+	}
+
+	remounted := newTestFS(t, backend)
+	remounted.defaultPermissions = true
 	var out gofuse.EntryOut
-	if st := f.Lookup(nil, rootHeader(), "same", &out); st != gofuse.ENOENT {
-		t.Fatalf("lookup after cleanup = %v, want ENOENT", st)
-	}
-
-	// Recreate the same name after the deferred cleanup completed. A late
-	// retry must not delete this replacement.
-	var replacement gofuse.CreateOut
-	if st := f.Create(nil, exclusiveCreateInput(), "same", &replacement); st != gofuse.OK {
-		t.Fatalf("same-name recreation after cleanup = %v", st)
-	}
-	status.Store("active")
-	f.writeState.refresh(t.Context(), cl)
-	if st := f.Lookup(nil, rootHeader(), "same", &out); st != gofuse.OK || out.NodeId != replacement.NodeId {
-		t.Fatalf("replacement lookup = %v inode=%d, want %d", st, out.NodeId, replacement.NodeId)
-	}
-	if _, ok := backend.get("/same"); !ok {
-		t.Fatal("late rollback retry deleted the recreated file")
-	}
-	status.Store("published")
-	f.writeState.refresh(t.Context(), cl)
-	if !f.publishedWritesBlocked() {
-		t.Fatal("publication after recreation did not close the write gate")
-	}
-	if st := f.Lookup(nil, rootHeader(), "same", &out); st != gofuse.OK || out.NodeId != replacement.NodeId {
-		t.Fatalf("recreated file visibility after publication = %v inode=%d, want %d", st, out.NodeId, replacement.NodeId)
-	}
-	releaseUnlinkFixture(f, replacement)
-}
-
-func TestPublishedDeferredUnlinkPublishedRestoresAuthoritativeName(t *testing.T) {
-	for _, missState := range []string{"complete-miss", "session-miss"} {
-		t.Run(missState, func(t *testing.T) {
-			backend := testbackend.NewBackend()
-			var status atomic.Value
-			status.Store("active")
-			f, cl := newExclusiveStatusFS(t, backend, &status)
-			f.defaultPermissions = true
-			f.attachWriteState(newMountWriteState(false))
-
-			var original gofuse.CreateOut
-			if st := f.Create(nil, exclusiveCreateInput(), "same", &original); st != gofuse.OK {
-				t.Fatalf("create = %v", st)
-			}
-			dc := f.Ctx.DirCache.(*dircache.DirCache)
-			switch missState {
-			case "complete-miss":
-				dc.Put("/", []fs.DirEntryInfo{{Name: "same"}})
-			case "session-miss":
-				dc.MarkSessionCreatedDir("/")
-				dc.Upsert("/", fs.DirEntryInfo{Name: "same"})
-			}
-			if _, kind := dc.LookupNamespace("/", "same"); kind != fs.LookupPositive {
-				t.Fatalf("fixture cache kind = %v, want positive", kind)
-			}
-			if st := f.Unlink(nil, rootHeader(), "same"); st != gofuse.OK {
-				t.Fatalf("unlink = %v", st)
-			}
-			status.Store("publishing")
-			f.writeState.refresh(t.Context(), cl)
-			releaseUnlinkFixture(f, original)
-			if !f.isDeferredUnlink("/same") {
-				t.Fatal("blocked last close dropped the deferred unlink")
-			}
-			if _, ok := backend.Node("/same"); !ok {
-				t.Fatal("blocked last close deleted the published snapshot object")
-			}
-
-			status.Store("published")
-			f.writeState.refresh(t.Context(), cl)
-			if f.isDeferredUnlink("/same") {
-				t.Fatal("published state left a stuck deferred unlink tombstone")
-			}
-			if _, ok := backend.Node("/same"); !ok {
-				t.Fatal("published reconciliation deleted the authoritative server object")
-			}
-			var out gofuse.EntryOut
-			if st := f.Lookup(nil, rootHeader(), "same", &out); st != gofuse.OK {
-				t.Fatalf("lookup of authoritative file after publication = %v (stale %s marker)", st, missState)
-			}
-			if _, ok := f.inodes.GetInode("/same"); !ok {
-				t.Fatal("published reconciliation did not restore the visible inode")
-			}
-			if st := f.Create(nil, exclusiveCreateInput(), "same", &gofuse.CreateOut{}); st != gofuse.Status(syscall.EROFS) {
-				t.Fatalf("same-name recreation on published mount = %v, want EROFS", st)
-			}
-			if _, ok := backend.Node("/same"); !ok {
-				t.Fatal("rejected recreation deleted the authoritative server object")
-			}
-			// A stale active observation must not make the published state writable
-			// or rerun the refused deletion.
-			status.Store("active")
-			f.writeState.refresh(t.Context(), cl)
-			if st := f.Lookup(nil, rootHeader(), "same", &out); st != gofuse.OK {
-				t.Fatalf("lookup after stale active response = %v, want OK", st)
-			}
-		})
+	if st := remounted.Lookup(nil, rootHeader(), "same", &out); st != gofuse.OK {
+		t.Fatalf("remounted lookup = %v, want authoritative remote file", st)
 	}
 }
 
-func newExclusiveStatusFS(t *testing.T, backend *testbackend.Backend, status *atomic.Value) (*FS, *client.Client) {
+func TestDeferredUnlinkRefusedOnPublishedDoesNotDeleteRemote(t *testing.T) {
+	backend := testbackend.NewBackend()
+	f, _ := newExclusiveFS(t, backend)
+	f.defaultPermissions = true
+	f.attachWriteState(newMountWriteState(false))
+
+	var original gofuse.CreateOut
+	if st := f.Create(nil, exclusiveCreateInput(), "same", &original); st != gofuse.OK {
+		t.Fatalf("create = %v", st)
+	}
+	if st := f.Unlink(nil, rootHeader(), "same"); st != gofuse.OK {
+		t.Fatalf("unlink = %v", st)
+	}
+	f.writeState.noteReadOnlyResponse()
+	releaseUnlinkFixture(f, original)
+	if !f.isDeferredUnlink("/same") {
+		t.Fatal("read-only refusal dropped the deferred unlink")
+	}
+	if _, ok := backend.Node("/same"); !ok {
+		t.Fatal("read-only refusal deleted the authoritative server object")
+	}
+	if !f.publishedWritesBlocked() || !f.isDeferredUnlink("/same") {
+		t.Fatal("refused deferred unlink was not preserved")
+	}
+	if st := f.Create(nil, exclusiveCreateInput(), "same", &gofuse.CreateOut{}); st != gofuse.Status(syscall.EROFS) {
+		t.Fatalf("same-name recreation on read-only mount = %v, want EROFS", st)
+	}
+	if _, ok := backend.Node("/same"); !ok {
+		t.Fatal("rejected recreation deleted the authoritative server object")
+	}
+
+	remounted, _ := newExclusiveFS(t, backend)
+	remounted.defaultPermissions = true
+	var out gofuse.EntryOut
+	if st := remounted.Lookup(nil, rootHeader(), "same", &out); st != gofuse.OK {
+		t.Fatalf("remounted lookup = %v, want authoritative server file", st)
+	}
+}
+
+func newExclusiveFS(t *testing.T, backend *testbackend.Backend) (*FS, *client.Client) {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/status" {
-			_, _ = w.Write([]byte(`{"status":"` + status.Load().(string) + `","max_upload_bytes":1024,"inline_threshold":16}`))
-			return
-		}
-		backend.ServeHTTP(w, r)
-	}))
+	srv := httptest.NewServer(backend)
 	t.Cleanup(srv.Close)
 	cl := client.New(srv.URL, "key")
 	terminal, err := core.New(cl, core.Options{Exclusive: true})
@@ -372,7 +255,7 @@ func TestPublishedFreshMountStatusBuildsEffectiveReadOnlyConfig(t *testing.T) {
 		wantPermanent bool
 	}{
 		{"active", false, false, false},
-		{"read_only", false, true, false},
+		{"read_only", false, false, false},
 		{"published", true, true, true},
 	} {
 		t.Run(tc.status, func(t *testing.T) {
@@ -399,12 +282,6 @@ func TestPublishedFreshMountStatusBuildsEffectiveReadOnlyConfig(t *testing.T) {
 			if got := mountRuntimeReadOnly(&MountConfig{writeState: state}); got != tc.wantPermanent {
 				t.Fatalf("runtime read-only=%v, want %v", got, tc.wantPermanent)
 			}
-			if tc.status == "read_only" {
-				state.observe("active")
-				if state.writesBlocked() {
-					t.Fatal("migration read fence became permanent")
-				}
-			}
 		})
 	}
 	if !mountRuntimeReadOnly(&MountConfig{ReadOnly: true}) {
@@ -412,37 +289,20 @@ func TestPublishedFreshMountStatusBuildsEffectiveReadOnlyConfig(t *testing.T) {
 	}
 }
 
-func TestPublishedWriteStateNotifiedByPreservedReadOnlyCause(t *testing.T) {
-	statusRead := make(chan struct{})
-	releaseStatus := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/status" {
-			t.Errorf("unexpected path %s", r.URL.Path)
-		}
-		close(statusRead)
-		<-releaseStatus
-		_, _ = w.Write([]byte(`{"status":"active","max_upload_bytes":1024,"inline_threshold":16}`))
-	}))
-	defer srv.Close()
+func TestPublishedWriteStateLatchesPreservedReadOnlyCause(t *testing.T) {
 	state := newMountWriteState(false)
-	f := &FS{writeState: state, statusClient: client.New(srv.URL, "key")}
+	f := &FS{writeState: state}
 	wrapped := &fs.StatusError{
 		Status: gofuse.Status(syscall.EROFS),
 		Err:    &client.StatusError{StatusCode: http.StatusForbidden, Code: "FS_READ_ONLY", Message: "tenant frozen"},
 	}
 	f.noteWriteError(wrapped)
-	if !state.writesBlocked() {
-		t.Fatal("FS_READ_ONLY cause did not block new writes immediately")
-	}
-	<-statusRead
-	close(releaseStatus)
-	waitFor(t, 2*time.Second, func() bool { return !state.writesBlocked() })
-	if state.writesBlocked() || state.permanentlyBlocked() {
-		t.Fatal("temporary read-only refresh unexpectedly became permanent")
+	if !state.writesBlocked() || !state.permanentlyBlocked() {
+		t.Fatal("FS_READ_ONLY cause did not latch the mount permanently read-only")
 	}
 
 	ordinaryState := newMountWriteState(false)
-	ordinary := &FS{writeState: ordinaryState, statusClient: client.New("http://127.0.0.1:1", "key")}
+	ordinary := &FS{writeState: ordinaryState}
 	ordinary.noteWriteError(&fs.StatusError{
 		Status: gofuse.Status(syscall.EACCES),
 		Err:    &client.StatusError{StatusCode: http.StatusForbidden, Code: "FORBIDDEN", Message: "permission denied"},
@@ -453,8 +313,8 @@ func TestPublishedWriteStateNotifiedByPreservedReadOnlyCause(t *testing.T) {
 }
 
 func TestPublishedFreshMountRuntimeSkipsWritebackAndKeepsOldStaging(t *testing.T) {
-	state := newMountWriteState(false)
-	state.observe("published")
+	state := newMountWriteState(true)
+	state.noteReadOnlyResponse()
 	cacheDir := t.TempDir()
 	cfg := MountConfig{
 		MountPoint:          t.TempDir(),
@@ -670,14 +530,19 @@ func TestPublishedStartupAdmissionBeforeLedger(t *testing.T) {
 }
 
 func TestDeferredUnlinkResourceFence(t *testing.T) {
-	for _, mode := range []string{"rollback", "ordinary EIO", "same object", "before close", "missing"} {
+	for _, mode := range []string{"transient delete", "ordinary EIO", "same object", "before close", "missing"} {
 		t.Run(mode, func(t *testing.T) {
 			const path = "/same"
 			b := testbackend.NewBackend()
 			var attempts atomic.Int32
 			gate := fs.HandlerFunc(func(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
-				if op.Kind == fs.OpUnlink && attempts.Add(1) == 1 && mode == "ordinary EIO" {
-					return fs.Result{}, syscall.EIO
+				if op.Kind == fs.OpUnlink && attempts.Add(1) == 1 {
+					switch mode {
+					case "transient delete":
+						return fs.Result{}, &client.StatusError{StatusCode: http.StatusServiceUnavailable, Message: "unavailable"}
+					case "ordinary EIO":
+						return fs.Result{}, syscall.EIO
+					}
 				}
 				return next(ctx, op)
 			})
@@ -693,10 +558,6 @@ func TestDeferredUnlinkResourceFence(t *testing.T) {
 			}
 			terminal.Attach(f.Ctx.DirCache.(core.NamespaceCache))
 			f.attachWriteState(newMountWriteState(false))
-			var status atomic.Value
-			status.Store("active")
-			cl := newWriteStateStatusServer(t, &status)
-			f.writeState.refresh(t.Context(), cl)
 			fd := createUnlinkFixture(t, f, "same")
 			original := b.ObjectID(path)
 			f.mu.Lock()
@@ -705,23 +566,12 @@ func TestDeferredUnlinkResourceFence(t *testing.T) {
 			if original == "" || !f.isDeferredUnlink(path) {
 				t.Fatal("no deferred remote file")
 			}
-			if mode != "before close" {
-				if mode != "ordinary EIO" {
-					status.Store("publishing")
-					f.writeState.refresh(t.Context(), cl)
-				}
-				releaseUnlinkFixture(f, fd)
-				if !f.isDeferredUnlink(path) || b.ObjectID(path) != original {
-					t.Fatal("lost pending delete")
-				}
-			}
-			status.Store("active")
 			peer := client.New(srv.URL, "")
-			if mode != "same object" {
+			if mode == "before close" || mode == "missing" {
 				if err := peer.Delete(path); err != nil {
 					t.Fatal(err)
 				}
-				if mode != "missing" {
+				if mode == "before close" {
 					if err := peer.Write(path, []byte("peer")); err != nil {
 						t.Fatal(err)
 					}
@@ -730,15 +580,21 @@ func TestDeferredUnlinkResourceFence(t *testing.T) {
 					}
 				}
 			}
-			if mode == "before close" {
-				releaseUnlinkFixture(f, fd)
-			} else {
-				f.writeState.refresh(t.Context(), cl)
-			}
-			if mode == "ordinary EIO" {
-				f.retryDeferredUnlinksAfterReadOnly()
-				if attempts.Load() != 1 || !f.isDeferredUnlink(path) {
-					t.Error("active refresh retried ordinary EIO")
+			releaseUnlinkFixture(f, fd)
+			if mode == "transient delete" || mode == "ordinary EIO" {
+				if !f.isDeferredUnlink(path) || b.ObjectID(path) != original {
+					t.Fatal("failed delete dropped the pending intent")
+				}
+				if mode == "transient delete" {
+					if err := peer.Delete(path); err != nil {
+						t.Fatal(err)
+					}
+					if err := peer.Write(path, []byte("peer")); err != nil {
+						t.Fatal(err)
+					}
+					if b.ObjectID(path) == original {
+						t.Fatal("expected replacement")
+					}
 				}
 				if err := f.drainDeferredUnlinks(t.Context()); err != nil {
 					t.Fatal(err)
@@ -750,7 +606,7 @@ func TestDeferredUnlinkResourceFence(t *testing.T) {
 				t.Fatal(err)
 			}
 			n, ok := b.Node(path)
-			if mode == "same object" || mode == "missing" {
+			if mode == "same object" || mode == "missing" || mode == "ordinary EIO" {
 				if ok {
 					t.Fatal("old file remains")
 				}
@@ -795,7 +651,6 @@ func TestDeferredUnlinkUncertainNeverFallsBack(t *testing.T) {
 			f.attachWriteState(newMountWriteState(false))
 			fd := createUnlinkFixture(t, f, "same")
 			releaseUnlinkFixture(f, fd)
-			f.retryDeferredUnlinksAfterReadOnly()
 			if deletes.Load() != 1 || !f.isDeferredUnlink("/same") {
 				t.Fatalf("unsettled status %d: deletes=%d pending=%v", status, deletes.Load(), f.isDeferredUnlink("/same"))
 			}

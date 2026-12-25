@@ -85,8 +85,6 @@ type CommitEntry struct {
 	// advance for reasons unrelated to who wrote the bytes.
 	LandedResourceID  string
 	createdResourceID string
-	// A refused chmod owns only the metadata step for this exact upload.
-	modeRetryRev int64
 	// ExtentCommitted reports that this entry landed through the extent
 	// content-layout path (promotion or incremental PATCH), not classic PUT.
 	ExtentCommitted bool
@@ -230,7 +228,7 @@ type CommitQueue struct {
 	OnCleanup CommitCleanupFunc
 
 	// OnReadOnly receives an async 403 FS_READ_ONLY refusal immediately so
-	// the facade can stop admitting writes before its status refresh finishes.
+	// the facade can latch this mount read-only until remount.
 	OnReadOnly func(error)
 	refusal    *publishedRefusal
 
@@ -625,9 +623,6 @@ func (cq *CommitQueue) WaitIdle(ctx context.Context) error {
 		snap := cq.snapshotLocked()
 		cq.mu.Unlock()
 		if snap.Pending == 0 && snap.InFlight == 0 && snap.Delayed == 0 {
-			if snap.Conflicts > 0 && cq.refusal != nil && cq.refusal.last.Load() == permanentlyPublished {
-				return permanentlyPublished
-			}
 			return cq.unsettledPublication()
 		}
 		select {
@@ -1684,32 +1679,9 @@ func (cq *CommitQueue) delayZeroTruncateLocked(entry *CommitEntry) {
 }
 
 func (cq *CommitQueue) holdRefused(entry *CommitEntry, err error) {
-	if err == permanentlyPublished {
-		cq.onCommitTerminalFailure(entry, err)
-		return
-	}
-	if !cq.delayRefused(entry) {
-		// Release parked successors without marking the staged generation done or conflicted.
-		cq.preservePendingFailure(entry, fmt.Errorf("%w: %s: %w", errRefusedAtShutdown, entry.Path, err))
-	}
-}
-
-func (cq *CommitQueue) delayRefused(entry *CommitEntry) bool {
-	cq.mu.Lock()
-	defer cq.mu.Unlock()
-	if cq.stopped || entry.canceled {
-		return false
-	}
-	if cq.delayed == nil {
-		cq.delayed = make(map[*CommitEntry]*time.Timer)
-	}
-	if _, exists := cq.delayed[entry]; exists {
-		return true
-	}
-	cq.delayed[entry] = time.AfterFunc(publishedReadOnlyRetryDelay, func() {
-		cq.dispatchDelayed(entry)
-	})
-	return true
+	// Keep the staged generation and stop this mount's queue. A fresh mount can
+	// recover the pending work; the current mount stays read-only until remount.
+	cq.preservePendingFailure(entry, fmt.Errorf("%w: %s: %w", errRefusedAtShutdown, entry.Path, err))
 }
 
 func (cq *CommitQueue) dispatchDelayed(entry *CommitEntry) {
@@ -2478,10 +2450,6 @@ func (cq *CommitQueue) commitOne(entry *CommitEntry) {
 		entryCancel()
 	}()
 
-	if entry.modeRetryRev > 0 {
-		cq.resumeMode(entryCtx, entry)
-		return
-	}
 	var lastErr error
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		// Re-check cancelation between retries.
@@ -2697,7 +2665,7 @@ func (cq *CommitQueue) canAddToBatch(entry *CommitEntry, seenPaths map[string]st
 }
 
 func (cq *CommitQueue) batchWriteEligible(entry *CommitEntry) bool {
-	if cq == nil || entry == nil || entry.canceled || entry.modeRetryRev > 0 || entry.ShadowSpill || cq.shadows == nil || cq.client == nil {
+	if cq == nil || entry == nil || entry.canceled || entry.ShadowSpill || cq.shadows == nil || cq.client == nil {
 		return false
 	}
 	if entry.Kind == staging.PendingOverwrite && entry.BaseRev <= 0 {
@@ -2810,7 +2778,7 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 	var results []client.BatchWriteResult
 	err = cq.rejectAbandonedLayer()
 	if err == nil {
-		err = cq.refusal.check(ctx, cq.client)
+		err = cq.refusal.blocked()
 	}
 	if err == nil && cq.BeforeUpload != nil {
 		for _, entry := range entries {
@@ -3243,7 +3211,7 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (rev
 		return 0, fmt.Errorf("no shadow store")
 	}
 
-	if err := cq.refusal.check(ctx, cq.client); err != nil {
+	if err := cq.refusal.blocked(); err != nil {
 		return 0, err
 	}
 	if cq.BeforeUpload != nil {
@@ -3420,7 +3388,6 @@ func (cq *CommitQueue) onCommitSuccess(entry *CommitEntry, expectedRevision, com
 
 func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRevision, committedRev int64, remoteModeAlreadyApplied bool) error {
 	// A derived revision is sufficient for bookkeeping, not a delayed chmod.
-	echoedRev := committedRev
 	committedRev = committedRevisionForExpectedRevision(expectedRevision, committedRev)
 	cq.rememberLanded(entry.Path, committedRev, entry.Size, cq.checksumLandedPayload(entry), entry.SnapshotID, entry.liveAncestors...)
 	cq.recordCommitSeq(entry.Path)
@@ -3432,11 +3399,7 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 		cq.OnUploaded(entry, committedRev)
 	}
 
-	err := cq.finishUpload(context.Background(), entry, committedRev, remoteModeAlreadyApplied)
-	if isFSReadOnlyError(err) && entry.LandedResourceID != "" && echoedRev > 0 {
-		entry.modeRetryRev = echoedRev
-	}
-	return err
+	return cq.finishUpload(context.Background(), entry, committedRev, remoteModeAlreadyApplied)
 }
 
 func (cq *CommitQueue) finishUpload(parent context.Context, entry *CommitEntry, committedRev int64, remoteModeAlreadyApplied bool) error {
@@ -3447,9 +3410,6 @@ func (cq *CommitQueue) finishUpload(parent context.Context, entry *CommitEntry, 
 	applyMode, applyHasMode := entry.Mode, entry.HasMode
 	if cq.index != nil {
 		meta, ok := cq.index.GetMeta(entry.Path)
-		if entry.modeRetryRev > 0 && entry.PendingIndexGen != 0 && (!ok || meta.Generation != entry.PendingIndexGen) {
-			return fmt.Errorf("staged chmod superseded: %s", entry.Path)
-		}
 		if ok && meta.HasMode {
 			applyMode, applyHasMode = meta.Mode, true
 		}
@@ -3467,19 +3427,14 @@ func (cq *CommitQueue) finishUpload(parent context.Context, entry *CommitEntry, 
 			}
 			return applyErr
 		}
-		if entry.modeRetryRev > 0 {
-			// A 404 after revalidation must not retry by name on a replacement.
-			err = apply()
-		} else {
-			err = retryPostUploadMode(ctx, apply)
-		}
+		err = retryPostUploadMode(ctx, apply)
 		cancel()
 		if err != nil {
 			refused := isFSReadOnlyError(err)
 			if refused {
 				cq.refusal.note(err, cq.OnReadOnly)
 			}
-			if refused || entry.modeRetryRev > 0 {
+			if refused {
 				return fmt.Errorf("%w: chmod %s: %w", errCommitPostUpload, entry.Path, err)
 			}
 			// Chmod is a best-effort metadata operation. The file data has
@@ -3505,9 +3460,6 @@ func (cq *CommitQueue) finishUpload(parent context.Context, entry *CommitEntry, 
 		}
 	}
 
-	if entry.modeRetryRev > 0 && cq.isEntryCanceled(entry) {
-		return nil
-	}
 	// Write durable commit record BEFORE cleaning up local state so that
 	// crash recovery never re-uploads an already committed entry.
 	var markerErr error
@@ -4053,52 +4005,10 @@ func (cq *CommitQueue) unsettledPublication() error {
 	return nil
 }
 
-func (cq *CommitQueue) resumeMode(ctx context.Context, entry *CommitEntry) {
-	cq.mu.Lock()
-	stopped := cq.stopped
-	cq.mu.Unlock()
-	if stopped {
-		cq.onCommitPostUploadFailure(entry, fmt.Errorf("queue stopped before chmod of %s", entry.Path))
-		return
-	}
-	if err := cq.refusal.check(ctx, cq.client); err != nil {
-		cq.onCommitPostUploadFailure(entry, err)
-		return
-	}
-	unlock := cq.lockPath(entry.Path)
-	defer unlock()
-	if cq.isEntryCanceled(entry) || cq.discardSupersededEntry(entry) {
-		return
-	}
-
-	// The HEAD can detect a replacement but cannot make path-only chmod atomic.
-	probe, cancel := context.WithTimeout(ctx, 10*time.Second)
-	st, err := cq.client.StatCtx(probe, cq.remotePath(entry.Path))
-	cancel()
-	if cq.isEntryCanceled(entry) {
-		return
-	}
-	if err == nil && (st.IsDir || st.ResourceID != entry.LandedResourceID || st.Revision != entry.modeRetryRev ||
-		entry.ShadowGen != 0 && cq.shadows.ActiveGeneration(entry.Path) != entry.ShadowGen) {
-		err = fmt.Errorf("chmod target changed: %s", entry.Path)
-	}
-	if err == nil {
-		err = cq.rejectAbandonedLayer()
-	}
-	if err == nil {
-		err = cq.finishUpload(ctx, entry, entry.modeRetryRev, false)
-	}
-	if err != nil {
-		cq.onCommitPostUploadFailure(entry, err)
-	}
-}
-
 func (cq *CommitQueue) onCommitPostUploadFailure(entry *CommitEntry, err error) {
 	refused := isFSReadOnlyError(err)
-	if refused && entry.modeRetryRev > 0 && err != permanentlyPublished && cq.delayRefused(entry) {
-		return
-	}
-	if refused || entry.modeRetryRev > 0 {
+	if refused {
+		cq.refusal.note(err, cq.OnReadOnly)
 		err = fmt.Errorf("%w: %w", errUnsettledMode, err)
 	}
 	// The DATA landed but the post-upload work (deferred chmod, tags) did

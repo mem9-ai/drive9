@@ -40,7 +40,6 @@ type mountRuntime struct {
 	staging    *staging.Staging
 	syncMode   string
 	policy     writeback.Policy
-	readOnly   bool // effective runtime permission, including permanent publication
 	stopped    bool
 }
 
@@ -114,8 +113,8 @@ func buildMountMemoryBudget(cfg MountConfig) (*membudget.Budget, error) {
 }
 
 // mountRuntimeReadOnly is the effective read-only state used to assemble a
-// mount runtime. A permanent published observation must disable the staging
-// and writeback planes even when the caller did not pass --read-only.
+// mount runtime. A terminal read-only refusal must disable the staging and
+// writeback planes even when the caller did not pass --read-only.
 func mountRuntimeReadOnly(cfg *MountConfig) bool {
 	return cfg.ReadOnly || cfg.writeState != nil && cfg.writeState.permanentlyBlocked()
 }
@@ -144,7 +143,7 @@ func buildViewRuntime(
 	localCfg := cfg
 	localCfg.RemoteRoot = remoteRoot
 	if mountRuntimeReadOnly(&localCfg) {
-		// A fresh mount of a published tenant has no writable local plane to
+		// A terminal read-only runtime has no writable local plane to
 		// recover. Leave the old staging files in place, but never build a
 		// writeback extension that could serve those uncommitted bytes.
 		localCfg.ReadOnly = true
@@ -564,7 +563,7 @@ func buildViewRuntime(
 		writeState = newMountWriteState(localCfg.ReadOnly)
 	}
 	f.attachWriteState(writeState)
-	f.statusClient = cl
+	f.viewClient = cl
 	if binding.LayerID == "" {
 		f.publishedOverlayRoutes = viewLocalRoot != "" || wantExt["specials"] || gitExt != nil
 		f.bindings = localCfg.fsBindings
@@ -582,11 +581,6 @@ func buildViewRuntime(
 	f.viewLocalState = localCfg.LocalRoot != ""
 	if sseExt != nil {
 		sseExt.Attach(f.Ctx.Inodes, f.Ctx.Notify)
-		bus.On(fs.EventVerified, func(fs.Event) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			writeState.refresh(ctx, cl)
-		})
 	}
 	if layerLease != nil && layerLease.LayerID != "" {
 		f.layerFence = layerLease
@@ -604,6 +598,5 @@ func buildViewRuntime(
 		staging:    stagingLedger,
 		syncMode:   syncMode,
 		policy:     policy,
-		readOnly:   localCfg.ReadOnly,
 	}, nil
 }

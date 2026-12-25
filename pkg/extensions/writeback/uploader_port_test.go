@@ -603,11 +603,12 @@ func TestWriteBackUploader_UploadFailRetainsCache(t *testing.T) {
 }
 
 func TestWriteBackUploader_ReadOnlyDoesNotRetryAndRetainsCache(t *testing.T) {
-	var puts atomic.Int32
+	var puts, statusGets atomic.Int32
 	var notified atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/status" {
-			_, _ = w.Write([]byte(`{"status":"published"}`))
+			statusGets.Add(1)
+			http.Error(w, "status probe must not run", http.StatusInternalServerError)
 			return
 		}
 		if r.Method == http.MethodPut {
@@ -627,6 +628,14 @@ func TestWriteBackUploader_ReadOnlyDoesNotRetryAndRetainsCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	uploader.Submit("/readonly.txt")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := uploader.WaitIdle(ctx); !isFSReadOnlyError(err) {
+		t.Fatalf("WaitIdle = %v, want FS_READ_ONLY", err)
+	}
+	if got := statusGets.Load(); got != 0 {
+		t.Fatalf("status probes = %d, want 0", got)
+	}
 	uploader.DrainAll()
 	if got := puts.Load(); got != 1 {
 		t.Fatalf("PUT attempts = %d, want 1 for a permanent read-only refusal", got)
@@ -639,32 +648,22 @@ func TestWriteBackUploader_ReadOnlyDoesNotRetryAndRetainsCache(t *testing.T) {
 	}
 }
 
-func TestWriteBackUploader_TemporaryReadOnlyRetriesAfterActive(t *testing.T) {
-	oldDelay := publishedReadOnlyRetryDelay
-	publishedReadOnlyRetryDelay = 20 * time.Millisecond
-	t.Cleanup(func() { publishedReadOnlyRetryDelay = oldDelay })
-
-	var publishing atomic.Bool
-	publishing.Store(true)
-	var puts atomic.Int32
+func TestWriteBackUploader_ReadOnlyDoesNotRetryAfterActive(t *testing.T) {
+	var puts, statusGets atomic.Int32
+	refused := make(chan struct{}, 1)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/status" {
-			state := "active"
-			if publishing.Load() {
-				state = "publishing"
-			}
-			_, _ = w.Write([]byte(`{"status":"` + state + `"}`))
+			statusGets.Add(1)
+			http.Error(w, "status probe must not run", http.StatusInternalServerError)
 			return
 		}
 		if r.Method == http.MethodPut {
-			if publishing.Load() {
-				puts.Add(1)
+			if puts.Add(1) == 1 {
 				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(`{"code":"FS_READ_ONLY","error":"tenant is publishing"}`))
-				publishing.Store(false) // the failed publication is rolled back to active
+				_, _ = w.Write([]byte(`{"code":"FS_READ_ONLY","error":"frozen"}`))
+				refused <- struct{}{}
 				return
 			}
-			puts.Add(1)
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -674,19 +673,30 @@ func TestWriteBackUploader_TemporaryReadOnlyRetriesAfterActive(t *testing.T) {
 
 	cache, _ := staging.NewWriteBackCache(t.TempDir())
 	uploader := NewWriteBackUploader(newTestClient(ts.URL), cache, 1)
+	uploader.OnReadOnly = func(error) {}
 	if err := cache.Put("/temporary.txt", []byte("retry me"), 9, staging.PendingNew); err != nil {
 		t.Fatal(err)
 	}
 	uploader.Submit("/temporary.txt")
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && (puts.Load() < 2 || pendingStillThere(cache, "/temporary.txt")) {
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-refused:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upload did not hit read-only refusal")
 	}
-	if got := puts.Load(); got != 2 {
-		t.Fatalf("PUT attempts = %d, want the temporary refusal retried once after active", got)
+	uploader.Submit("/temporary.txt")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := uploader.WaitIdle(ctx); !isFSReadOnlyError(err) {
+		t.Fatalf("WaitIdle = %v, want FS_READ_ONLY", err)
 	}
-	if _, ok := cache.Get("/temporary.txt"); ok {
-		t.Fatal("retried upload did not clear the local pending image")
+	if got := puts.Load(); got != 1 {
+		t.Fatalf("PUT attempts = %d, want 1", got)
+	}
+	if got := statusGets.Load(); got != 0 {
+		t.Fatalf("status probes = %d, want 0", got)
+	}
+	if !pendingStillThere(cache, "/temporary.txt") {
+		t.Fatal("read-only refusal cleared the local pending image")
 	}
 	uploader.DrainAll()
 }

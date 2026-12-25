@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -13,94 +11,43 @@ import (
 	"github.com/mem9-ai/drive9/pkg/client"
 )
 
-// mountWriteState gates new mutations on an existing mount after its tenant
-// becomes read-only. A temporary publishing state may reopen on active; a
-// published observation is permanent and never regresses.
-type mountWriteState struct {
-	originalReadOnly bool
-	blocked          atomic.Bool
+const (
+	mountWritable uint32 = iota
+	mountReadOnly
+	mountPermanentReadOnly
+)
 
-	mu             sync.Mutex
-	permanent      bool
-	statusObserver func(string)
-	refusalEpoch   atomic.Uint64
-	refreshMu      sync.Mutex
+// mountWriteState gates mutations on an existing mount after publication or a
+// read-only refusal. A publication refusal is terminal for this mount and
+// requires a remount to recover. Migration read_only remains enforced by the
+// server's A_READ_ONLY fence so its rollback semantics stay unchanged.
+type mountWriteState struct {
+	state atomic.Uint32
 }
 
 func newMountWriteState(originalReadOnly bool) *mountWriteState {
-	s := &mountWriteState{originalReadOnly: originalReadOnly}
-	s.blocked.Store(originalReadOnly)
+	s := &mountWriteState{}
+	if originalReadOnly {
+		s.state.Store(mountReadOnly)
+	}
 	return s
 }
 
-func (s *mountWriteState) observe(status string) {
-	if s == nil {
-		return
-	}
-	status = strings.TrimSpace(status)
-	s.mu.Lock()
-	s.observeLocked(status)
-	observer := s.statusObserver
-	s.mu.Unlock()
-	if observer != nil && status != "" {
-		observer(status)
-	}
-}
-
-func (s *mountWriteState) setStatusObserver(observer func(string)) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	s.statusObserver = observer
-	s.mu.Unlock()
-}
-
-func (s *mountWriteState) observeLocked(status string) {
-	status = strings.TrimSpace(status)
-	switch status {
-	case "":
-		return
-	case "active":
-		if s.permanent {
-			s.blocked.Store(true)
-			return
-		}
-		s.blocked.Store(s.originalReadOnly)
-	case "published":
-		s.permanent = true
-		s.blocked.Store(true)
-	default:
-		// publishing and every other non-active lifecycle state cannot admit
-		// new writes. Only an authoritative active response may reopen.
-		s.blocked.Store(true)
-	}
-}
-
 func (s *mountWriteState) writesBlocked() bool {
-	return s != nil && s.blocked.Load()
+	return s != nil && s.state.Load() != mountWritable
 }
 
 func (s *mountWriteState) permanentlyBlocked() bool {
-	if s == nil {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.permanent
+	return s != nil && s.state.Load() == mountPermanentReadOnly
 }
 
 func (s *mountWriteState) noteReadOnlyResponse() {
-	if s == nil {
-		return
+	if s != nil {
+		s.state.Store(mountPermanentReadOnly)
 	}
-	s.mu.Lock()
-	s.blocked.Store(true)
-	s.refusalEpoch.Add(1)
-	s.mu.Unlock()
 }
 
-// Check the live state before opening the switch journal or any prior ledger.
+// Check the live state once before opening the switch journal or any prior ledger.
 func publishedMountWriteState(cfg *MountConfig, baseClient *client.Client) (*mountWriteState, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -112,7 +59,7 @@ func publishedMountWriteState(cfg *MountConfig, baseClient *client.Client) (*mou
 		return nil, ExitStartupTransientErr("cannot verify tenant status", err)
 	}
 	switch status {
-	case "active", "read_only": // Preserve the existing migration fence.
+	case "active", "read_only": // migration read_only stays server-fenced
 	case "published":
 		cfg.ReadOnly = true
 	case "failed", "suspended", "deleting", "deleted":
@@ -121,38 +68,10 @@ func publishedMountWriteState(cfg *MountConfig, baseClient *client.Client) (*mou
 		return nil, ExitStartupTransientErr("tenant is not ready for mounting", nil)
 	}
 	state := newMountWriteState(cfg.ReadOnly)
-	state.observe(status)
+	if status == "published" {
+		state.noteReadOnlyResponse()
+	}
 	return state, nil
-}
-
-// refresh loads one authoritative status. Requests serialize: a refusal that
-// arrives while an earlier status GET is in flight must not be dropped, and
-// the stale answer must not reopen a mount that has since been refused.
-func (s *mountWriteState) refresh(ctx context.Context, cl *client.Client) bool {
-	if s == nil || cl == nil {
-		return false
-	}
-	s.refreshMu.Lock()
-	defer s.refreshMu.Unlock()
-	epoch := s.refusalEpoch.Load()
-	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	status, err := cl.GetTenantStatus(callCtx)
-	if err != nil {
-		return false
-	}
-	status = strings.TrimSpace(status)
-	s.mu.Lock()
-	var observer func(string)
-	if s.refusalEpoch.Load() == epoch {
-		s.observeLocked(status)
-		observer = s.statusObserver
-	}
-	s.mu.Unlock()
-	if observer != nil {
-		observer(strings.TrimSpace(status))
-	}
-	return s.refusalEpoch.Load() == epoch && !s.writesBlocked()
 }
 
 func isFSReadOnlyError(err error) bool {
@@ -162,7 +81,6 @@ func isFSReadOnlyError(err error) bool {
 
 func (f *FS) attachWriteState(state *mountWriteState) {
 	f.writeState = state
-	state.setStatusObserver(f.writeStateStatusChanged)
 }
 
 func (f *FS) publishedWritesBlocked() bool {
@@ -181,12 +99,10 @@ func (f *FS) writableHandleForReadOnly(fh uint64) bool {
 }
 
 // noteWriteError reacts to the server's explicit read-only refusal without
-// trusting either a stale initial status or a local cache. The authoritative
-// refresh is asynchronous so the failed operation still reports immediately.
+// querying status. The refusal is terminal for this mount until remount.
 func (f *FS) noteWriteError(err error) {
-	if !isFSReadOnlyError(err) || f.writeState == nil || f.statusClient == nil {
+	if !isFSReadOnlyError(err) || f.writeState == nil {
 		return
 	}
 	f.writeState.noteReadOnlyResponse()
-	go f.writeState.refresh(context.Background(), f.statusClient)
 }

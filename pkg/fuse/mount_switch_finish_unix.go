@@ -68,79 +68,34 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 		}
 	}
 
-	if !s.recoveryReady(ctx, dec.Target) {
-		return s.recoveringResp(dec, syscall.EBUSY)
-	}
 	targetLease, errResp := s.reverifyPendingTargetLeaseLocked(ctx, snap, dec)
 	if errResp != nil {
 		return *errResp
 	}
 
 	if s.current != nil && !s.outgoingStopped {
-		if !s.recoveryReady(ctx, dec.Target) {
-			return s.recoveringResp(dec, syscall.EBUSY)
-		}
 		if err := s.current.stop(ctx); err != nil {
 			return s.recoveringResp(dec, err)
 		}
 		s.outgoingStopped = true
 	}
-	if !s.recoveryReady(ctx, dec.Target) {
-		return s.recoveringResp(dec, syscall.EBUSY)
-	}
-	buildPending := func() error {
+	if s.pendingTarget == nil {
 		rt, berr := s.buildRuntime(ctx, dec.Target, targetLease)
 		if berr != nil {
-			return berr
+			return s.recoveringResp(dec, berr)
 		}
 		startCtx, startCancel := context.WithTimeout(ctx, 20*time.Second)
 		rt.fs.Init2(startCtx)
 		startCancel()
 		if serr := rt.fs.StartErr(); serr != nil {
 			_ = rt.stop(context.Background())
-			return serr
+			return s.recoveringResp(dec, serr)
 		}
 		s.pendingTarget = rt
-		return nil
-	}
-	discardPending := func() error {
-		if s.pendingTarget == nil {
-			return nil
-		}
-		if err := s.pendingTarget.stop(ctx); err != nil {
-			return err
-		}
-		s.pendingTarget = nil
-		s.pendingInstalled = false
-		return nil
-	}
-	if s.pendingTarget != nil && !s.pendingTarget.readOnly &&
-		dec.Target.LayerID == "" && s.cfg.writeState.permanentlyBlocked() {
-		if err := discardPending(); err != nil {
-			return s.recoveringResp(dec, err)
-		}
-	}
-	if s.pendingTarget == nil {
-		if err := buildPending(); err != nil {
-			return s.recoveringResp(dec, err)
-		}
 	}
 
 	if err := s.fence(ctx); err != nil {
 		return s.recoveringResp(dec, err)
-	}
-	// A provisional runtime built before publication contains writeback; rebuild it read-only.
-	if dec.Target.LayerID == "" && s.cfg.writeState.permanentlyBlocked() &&
-		s.pendingTarget != nil && !s.pendingTarget.readOnly {
-		if err := discardPending(); err != nil {
-			return s.recoveringResp(dec, err)
-		}
-		if err := buildPending(); err != nil {
-			return s.recoveringResp(dec, err)
-		}
-	}
-	if !s.recoveryTargetCompatible(dec.Target, s.pendingTarget) {
-		return s.recoveringResp(dec, syscall.EBUSY)
 	}
 	if !s.pendingInstalled {
 		curGen := s.adapter.currentTarget().generation
@@ -163,9 +118,6 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 	err := pause.resumeAtIdle(ctx, func() error {
 		if s.adapter.unmounted.Load() {
 			return errViewUnmounted
-		}
-		if !s.recoveryTargetCompatible(dec.Target, s.pendingTarget) {
-			return syscall.EBUSY
 		}
 		var cerr error
 		completed, cerr = s.journal.Complete(dec.OperationID)
@@ -193,30 +145,6 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 		OperationID: dec.OperationID,
 		Receipt:     &completed,
 	}
-}
-
-// recoveryReady reports whether a committed switch may proceed. A permanent
-// publication permits a Main target to finish read-only, while temporary
-// lifecycle blocks keep recovery paused.
-func (s *mountViewSwitch) recoveryReady(ctx context.Context, target mountstate.SwitchBinding) bool {
-	if s.cfg.ReadOnly {
-		return true
-	}
-	if s.cfg.writeState.refresh(ctx, s.baseClient) {
-		return true
-	}
-	return target.LayerID == "" && s.cfg.writeState.permanentlyBlocked()
-}
-
-// recoveryTargetCompatible accepts an active target or a read-only Main runtime
-// after permanent publication. Temporary blocks and writable Layer targets
-// remain in recovery.
-func (s *mountViewSwitch) recoveryTargetCompatible(target mountstate.SwitchBinding, rt *mountRuntime) bool {
-	if s.cfg.ReadOnly || !s.cfg.writeState.writesBlocked() {
-		return true
-	}
-	return target.LayerID == "" && s.cfg.writeState.permanentlyBlocked() &&
-		rt != nil && rt.readOnly
 }
 
 func (s *mountViewSwitch) reverifyPendingTargetLeaseLocked(
@@ -354,9 +282,6 @@ func (s *mountViewSwitch) recoveringResp(dec mountstate.SwitchReceipt, cause err
 }
 
 func isRevokedTargetError(err error) bool {
-	if isFSReadOnlyError(err) {
-		return false
-	}
 	if client.IsNotFound(err) || errors.Is(err, client.ErrConflict) || client.IsForbidden(err) {
 		return true
 	}

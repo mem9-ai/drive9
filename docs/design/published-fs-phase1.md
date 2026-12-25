@@ -528,7 +528,7 @@ open the switch journal and process prior operations
 | `publishing`, missing/unrecognized status, unavailable status route, invalid response, timeout, network error, 429 or 5xx | `ExitStartupTransientErr`, worker exit **6**, even for a requested read-only mount | No ready signal, switch journal changes, recovery, rename, quarantine, compaction or upload. |
 | Explicit authentication/permission failure, confirmed failed, suspended, deleting or deleted tenant | Retain permanent startup rejection (5). | No writable start. |
 | Pending, provisioning or restoring | Preserve retryable unavailability. | Never serve an incomplete target. |
-| Migration `read_only` or `migration_state=migrated` | Preserve the migration read fence and existing rejection of a migrated source. Keep `A_READ_ONLY` distinct from `FS_READ_ONLY`. | Do not mark a migration as permanently published. Keep original migration and rollback semantics. |
+| Migration `read_only` or `migration_state=migrated` | Preserve the server-side migration read fence and existing rejection of a migrated source. Keep `A_READ_ONLY` distinct from `FS_READ_ONLY`; do not latch it into the publication write gate. | Do not mark a migration as permanently published. Keep original migration and rollback semantics. |
 
 Keep existing usage and Layer lease busy classifications (2 and 8).
 `cmd/drive9/cli/mount.go:734–750,3121–3145` runs a separate migration probe
@@ -557,18 +557,17 @@ binding update uses §4.1 and does not rebuild the workspace.
 
 | Point | Required action | Failure boundary |
 |---|---|---|
-| Replay and preflight | Honor an existing operation ID, generation and receipt first. For a new writable target check fresh eligibility before acquiring a writable lease or stopping service. Check the explicit recovery path before discarding a revoked target. | A new switch with uncertain eligibility or a temporary freeze returns existing `BUSY` or `PREPARE_FAILED`. Keep the old runtime. Do not erase a pending decision. |
-| Before `DecideWithLayerRef` | Refresh outside `pause.atIdle` when necessary. Inside the idle check revalidate refusal epoch, permanent block and the original switch preconditions. | Stop provisional renewal and use `rollbackPreDecision` including pending unbind cleanup. If persistence is uncertain, keep the pause and return `RECOVERING`. |
-| After decision, before outgoing `stop` | In `finishPendingLocked` recheck lifecycle admission before stopping the old runtime. Keep Layer lease verification and lifecycle errors separate. | Preserve operation ID, generation, pause and pending receipt. Return `RECOVERING` on transient errors. Do not roll back a committed decision or classify a temporary refusal as target revocation. |
-| After stop, before build or retry | Recheck before constructing a writable runtime. Honor `outgoingStopped`, `pendingTarget` and `pendingInstalled` on replay. Never use a stale writable configuration to recover historical data. | Stay in existing recovery while uncertain or freezing. On active continue the same decision. On permanent publication allow only a compatible read-only runtime. A genuinely revoked writable Layer lease follows the existing revoked-target procedure. |
-| Initialization through completion | Check the shared refusal state at handoff, including a previously built target. Retain generation fencing, cache invalidation, `Complete` and idle resume. | Never report success before the installed view and durable receipt agree. An old observer cannot reopen a new runtime. |
+| Replay and preflight | Honor an existing operation ID, generation and receipt first. For a new writable target check fresh eligibility before acquiring a writable lease or stopping service. Check the explicit recovery path before discarding a revoked target. | A new switch with uncertain eligibility returns existing `BUSY` or `PREPARE_FAILED`. Keep the old runtime. Do not erase a pending decision. |
+| Before `DecideWithLayerRef` | Inside the idle check revalidate the original switch preconditions. Do not add publication-specific status or write-state checks. | Stop provisional renewal and use `rollbackPreDecision` including pending unbind cleanup. If persistence is uncertain, keep the pause and return `RECOVERING`. |
+| After decision, before outgoing `stop` | Reverify the pending target lease through the existing endpoint. | Preserve operation ID, generation, pause and pending receipt. Return `RECOVERING` on transient errors; do not roll back a committed decision. Server 403 failures, including `FS_READ_ONLY`, follow the existing target-revocation classification. |
+| After stop, before build or retry | Honor `outgoingStopped`, `pendingTarget` and `pendingInstalled` on replay. `buildViewRuntime` derives effective read-only from `cfg.ReadOnly` or the terminal write state. | Never reintroduce a writable runtime after a terminal refusal. A revoked writable Layer lease follows the existing revoked-target procedure. |
+| Initialization through completion | Retain generation fencing, cache invalidation, `Complete` and idle resume. | Never report success before the installed view and durable receipt agree. |
 
-Implementation anchors are `pkg/fuse/mount_switch_unix.go:407–518,543–614,642–751`,
-`mount_switch_finish_unix.go:32–145,150–229,264–296`,
-`mount_view_unix.go:329–349` and `mount_runtime.go:54–75,116–121,155–184`.
-Use the existing switch and refresh serialization. Keep network and disk
-work outside the write-state mutex. Do not wait on a callback while holding
-a lock the callback needs.
+Implementation anchors are `pkg/fuse/mount_switch_unix.go`,
+`pkg/fuse/mount_switch_finish_unix.go`, `pkg/fuse/mount_view_unix.go` and
+`pkg/fuse/mount_runtime.go`. Use the existing switch journal, admission pause,
+cache invalidation and runtime lifecycle; do not add a publication observer or
+delayed switch retry.
 
 ### 3.3 Running mounts retain their descriptors and durability contracts
 
@@ -580,22 +579,22 @@ the existing mount mode and renewing the lease without adding a handshake
 `pkg/client/mount_lease.go:43–73`). A `read_write` registration for D
 does not block publishing A.
 
-Keep `mountWriteState`, `originalReadOnly`, the atomic write gate,
-`permanent`, `refusalEpoch`, `refreshMu` and the status observer
-(`pkg/fuse/published_readonly.go:19–35,93–115,148–156,191–256`).
-Refresh after registration, successful heartbeat/re-registration, reconnect
-and an explicit 403 `FS_READ_ONLY` (`mount_lease.go:190–214`).
-Publish a refusal immediately. Apply an active result only if its request
-has not been superseded by a refusal and permanent publication was never
-observed. Notify the current runtime outside the state mutex.
+Keep `mountWriteState` as a single atomic write gate with a terminal published
+state (`pkg/fuse/published_readonly.go`). Startup checks status once: `active`
+and migration `read_only` use the caller's permission ceiling, `published` sets
+the effective read-only ceiling and terminal state, `publishing` exits 6, and
+permanent unavailable states exit 5. A runtime `FS_READ_ONLY` latches the mount
+permanently read-only; do not add heartbeat/SSE status polling, query status,
+retry in place, or reopen it. Recovery requires remount. Migration `read_only`
+stays enforced by the server's `A_READ_ONLY` fence so rollback remains
+reversible.
 
 | Transition | Foreground | Existing work |
 |---|---|---|
-| Active → publishing or explicit `FS_READ_ONLY` | Reject new writes, writable opens, creates, truncation, attribute and namespace changes with `EROFS`. Keep reads, open read handles, identity, SSE and lease renewal. | Retain dirty bytes and pending ownership. A refusal alone cannot distinguish temporary and permanent. |
-| Refusal → unavailable status | Stay mounted and blocked. | No repeated data submissions while waiting for authoritative status. |
+| Active → explicit `FS_READ_ONLY` or `published` | Latch the mount permanently read-only and reject writes, writable opens, creates, truncation, attribute and namespace changes with `EROFS`. Keep reads, open read handles, identity, SSE and lease renewal. | Retain dirty bytes and pending ownership. Stop publication-specific retries and status probes. |
+| Terminal refusal → active or unavailable status | Stay mounted and blocked until remount. | Preserve local data and let `WaitPath` / `Drain` report unsettled work; never reopen in place. |
 | Active → unavailable status without refusal | Preserve existing ordinary offline behavior. | Keep prior retry, conditional write and conflict rules. |
-| Publishing → fresh active | Restore only the mount's original rights. | Resume eligible work under its original generation and base revision. Never blindly overwrite newer content. |
-| Publishing → published, then stale active | Permanent refusal wins through runtime rebuilds. | Stop retries of refused work, retain recoverable copies and diagnostics. No cross-drive visibility of local bytes. |
+| Deleted or otherwise unavailable tenant | Keep the existing per-request failure behavior; mount is not hot-unmounted. | Preserve local staging and report failures through the existing writeback paths. |
 
 Keep the facade checks in `pkg/fuse/fuse.go:2181,2524,2707,3183,3508,3821,4873`
 and the error cause through `pkg/extensions/core/errors.go:35` and
@@ -607,16 +606,14 @@ and the error cause through `pkg/extensions/core/errors.go:35` and
   durable. Release cannot retroactively fail a successful write. Retain a
   recoverable image and identify pending work on drain. Exercise auto,
   interactive, fsync, close-sync, write-sync, O_SYNC and O_DSYNC.
-- **Deferred unlink.** On active retry only an owned tombstone after the
-  last descriptor closes. Recheck aliases and replacement inodes. On
-  published discard refused tombstones and invalidate the parent listing,
-  session misses and kernel entry so the remote name is visible again
-  (`fuse.go:699–806`). Cover exclusive mode.
+- **Deferred unlink.** A read-only refusal leaves the local tombstone pending;
+  last close and drain return `EROFS` without deleting the remote name. Do not
+  auto-retry on `active` or reconcile from a lifecycle callback. Remounting
+  exposes the authoritative server file. Cover exclusive mode.
   - B1 protects deferred Main deletes from peer replacement. Capture the
     original ResourceID before detaching the name, including the identity
     echoed by create. Never recover it from a later HEAD. Last close, explicit
-    drain, namespace flush and rollback use the same serialized conditional
-    delete. Only publication refusals qualify for automatic retry on active.
+    drain and namespace flush use the same serialized conditional delete.
   - Send DELETE with only `kind=file-if-match` and the required
     `X-Dat9-Expected-Resource`. Settle on 200 or 404 `PATH_NOT_FOUND`.
     On 409 `RESOURCE_MISMATCH`, retire only the old intent and invalidate
@@ -624,8 +621,8 @@ and the error cause through `pkg/extensions/core/errors.go:35` and
     missing identity, old-server 400, unproven 404/409 and lost responses.
     Never fall back to path-only DELETE. Keep ordinary unlink, local-only
     cleanup, Working Layer and permanent publication behavior unchanged.
-  - Plan (60–100 CLI production lines, Medium across both repos): first
-    reproduce rollback and active EIO with a peer replacement, then wire
+  - Plan (60–100 CLI production lines, Medium across both repos): reproduce
+    transient-delete and active EIO cases with a peer replacement, then wire
     identity through SDK, Core and extensions, then filter retries and
     invalidate stale negatives. Check same-object cleanup, new occupant
     visibility, stale retries, unsupported servers and concurrent drains.
@@ -637,52 +634,50 @@ and the error cause through `pkg/extensions/core/errors.go:35` and
     same-name operation after last close. Roll out FS support first.
   - Singapore Linux tests on the candidate used the FUSE facade, Core and
     loopback HTTP. Both peer replacements survived. An ordinary EIO needed
-    explicit drain, while a publication refusal resumed on active. The SDK
+    explicit drain; a publication refusal stays terminal until remount. The SDK
     replayed the paired server handler responses. This does not establish
     a live kernel mount against the paired server.
-- **Background commits.** The current `tenantPublishedReadOnly` collapses
-  query failure and temporary states. `CommitQueue.commitOne` and
-  `WriteBackUploader.uploadOne` schedule retries, and `WaitIdle` or path
-  drains can force delayed entries early. Use the same authoritative
-  mount decision for initial dispatch, timed/forced retries and batches.
-  Reuse `OnReadOnly`, existing `BeforeUpload` checks, ownership and wakeup
-  paths (`writeback.go:872–886,1015–1034`, `exclusive_namespace.go:84–89`).
-  Keep temporarily blocked entries pending through the original queue/cache
-  owner. A skipped attempt must neither consume a success callback nor
-  lose its retry opportunity. Resume only after confirmed active. Preserve
-  a terminal refusal without repeated PUTs or successful drain reports.
+- **Background commits.** `OnReadOnly` latches the facade immediately.
+  Reuse `BeforeUpload` checks, ownership and wakeup paths
+  (`writeback.go:872–886,1015–1034`, `exclusive_namespace.go:84–89`).
+  Stop publication-specific status probing and delayed retry timers. Keep the
+  original queue/cache entries, leave successful items settled once, and
+  surface refused work through `WaitPath`, `WaitIdle` and `Drain`. A refused
+  upload/chmod must not be retried in place or reported as a successful
+  drain; a fresh mount may recover pending data if the tenant is active.
 - **Partial results.** Preserve per-item `code` through
   `pkg/client/client.go:442–447` and `commit_queue.go:1542–1544`.
   A top-level refusal must not fan out into single writes. Settle successful
   items once. Retain only failed work, including a refused chmod after a
-  successful content upload. Distinguish ordinary scoped chmod denial.
+  successful content upload, without a same-mount chmod retry. Distinguish
+  ordinary scoped chmod denial.
   Cover `commit_queue.go:609–625,1619–1706,2482–2500,2752–2807,3312–3335`,
   `uploader.go:370–380,860–871,1164–1189,1381–1394` and
   `async_namespace.go:815–847,895–915` in `pkg/extensions/writeback/`.
 
-Before changing retry code, count status and data requests under a sustained
-403 followed by 503, with and without WaitPath, WaitIdle and shutdown. Test
-the uploader's early return on a failed prerequisite and its synchronous
-fallback after stop. Prove that cancellation, replacement and repeated
-active observations cannot lose ownership or submit a stale generation.
-If the existing hooks cannot preserve ownership, bring the failing trace
-to review before introducing a new interface, lock or worker.
+Before changing retry code, count data requests under a sustained 403
+followed by 503, with and without WaitPath, WaitIdle and shutdown. Test the
+uploader's early return on a failed prerequisite and its synchronous fallback
+after stop. Prove that cancellation, replacement and a terminal refusal cannot
+lose ownership or submit a stale generation, and that no runtime status probe
+is added. If the existing hooks cannot preserve ownership, bring the failing
+trace to review before introducing a new interface, lock or worker.
 
-### 3.4 Remove the superseded recovery path after protecting switches
+### 3.4 Remove the superseded recovery path
 
 | File | Remove | Keep |
 |---|---|---|
-| `pkg/fuse/published_readonly.go:25–27,43–49,67–97,121–137,162–185,205–214` | `statusUnknown`, accessors, `beforeActive`, hook installation/execution and cached fallback | Original permission ceiling, permanent state, refusal epoch, observer and serialized refresh |
-| `pkg/fuse/mount_runtime.go:123–153,204–213,289–318,486,645–669` | `quarantineUnknownStatusWriteState`, directory moves, `deferWritebackRecovery`, gate and deferred callback | `mountRuntimeReadOnly`, original staging recovery and compaction, `OnReadOnly`, current observer |
+| `pkg/fuse/published_readonly.go:25–27,43–49,67–97,121–137,162–185,205–214` | `statusUnknown`, accessors, `beforeActive`, hook installation/execution and cached fallback | Original permission ceiling, terminal refusal latch, startup admission |
+| `pkg/fuse/mount_runtime.go:123–153,204–213,289–318,486,645–669` | `quarantineUnknownStatusWriteState`, directory moves, `deferWritebackRecovery`, gate and deferred callback | `mountRuntimeReadOnly`, original staging recovery and compaction, `OnReadOnly`, terminal write state |
 | `pkg/extensions/writeback/writeback.go:172–177,326–330,1319–1358,2615–2626` | `RecoveryGate`, `ResumeRecovery`, `recoveryPending`, `recoveryMu`, strict resume branch and dispatch bypass | Original `Start` ordering, error handling and ledger/uploader ownership snapshot |
 | `pkg/extensions/writeback/exclusive_namespace.go:74,326–329` | Pending-visibility shortcuts specific to deferred recovery | Normal pending probes, including Bind conflict checks |
 
-The sole production call to `ResumeRecovery` is the hook at
-`mount_runtime.go:653`. Its mutex does not serialize `Start` or `Stop`.
-Delete the hook and lock together. Restore the active startup sequence from
-`5b9f0612` (`mount_runtime.go:239–253`, `writeback.go:1301–1340`).
-Leave existing `.status-unknown-*` directories untouched. Never merge or
-delete them automatically.
+Do not reintroduce `RecoveryGate`, `ResumeRecovery`, status observers,
+background publication retries or switch-specific status checks. Keep the
+normal active startup sequence from `5b9f0612`
+(`mount_runtime.go:239–253`, `writeback.go:1301–1340`). Leave existing
+`.status-unknown-*` directories untouched. Never merge or delete them
+automatically.
 
 **Separate ordinary writeback issues remain open.** Single pending
 `.meta` read failures can still be skipped (`pkg/fusecomp/staging/pending_index.go:186–189`).
@@ -1027,7 +1022,7 @@ includes ports and rearrangements. Do not add it to these increments.
 | C2a-1 | Implement §3.1 startup classification and capability initialization. | 33 | V7 new process and supervised restart with unchanged ledger on denial. |
 | C2a-2 | Protect new switches and decided recovery at the §3.2 boundaries. | 41 | V7/V8 interleavings, idempotent receipt replay and valid lease ownership. |
 | C2a-3 | Remove §3.4 quarantine and delayed recovery. Restore normal startup and pending probes. | 6 | No deferred machinery or new quarantine. Original active recovery and pending Bind conflict tests pass. |
-| R5 · C2a | Fix refused foreground/background handoff, delayed and forced retries, partial batch and mode error propagation. | 173 | V7 preserves reads and data through refusal, outages, rollback and permanent publication. |
+| R5 · C2a | Fix refused foreground/background handoff, partial batch and terminal refusal propagation; remount recovers, without same-mount publication reopen. | 173 | V7 preserves reads and local data through refusal, outages and publication; recovery requires remount. |
 | R7 · C1 | Tighten source/target/status checks, publish help and warning. Distinguish mount and writer conflicts and explain same-name retries. Pair with F3a/F3b. | 42 | V1–V5, V1-M, V1-O and V4-D. Verify current permissions, both-deleted 404, placed waiting targets and replay before and after a deliberate same-name retry. |
 | B-CLI · C1 | Go sourced response validation and CLI deadline, output and recovery guidance. Pair with B-FS. | 59 | V3-B and U4. Reject sourced 202, verify original 201 and ready replay 200, state conflict versus task failure, timeout recovery and key replacement. |
 | R8 · E1 | Decode bounded start errors in Go and JS. Recognize only the trusted dependency 503 before generic 5xx. Check CLI output and async HTTP fixtures. | 29 | V8, V8-E and V9. Verify provider, rejection versus unknown outcome, one submission and no command after failed Prepare. |
@@ -1399,17 +1394,18 @@ journal and a preexisting isolation directory. Compare their paths,
 identities and digests, and count opens, renames, compactions and uploads.
 Test both a new worker and repeated supervised starts against every row
 of §3.1, then allow active or published. For running writable mounts use
-the missed-registration cases from V1-M. Exercise a refusal during an
-older status GET, sustained 503, forced drain, ordinary offline operation,
-dirty handles, deferred unlink with exclusive negative caching and every
-§3.2 switch boundary. Verify read handles, heartbeat, durable local bytes,
-conditional replay and zero repeated data submissions while blocked.
-Replace quarantine and deferred-start expectations in
-`pkg/fuse/published_readonly_test.go:495–985` and retire tests specific
-to the deleted gate in `pkg/extensions/writeback/recovery_gate_test.go`.
-Retain published-start, rollback, original read-only and deferred-unlink
-coverage. Extend `mount_switch_recovery_unix_test.go:22–393` and
-`fs_binding_control_unix_test.go:18–129` with true races.
+the missed-registration cases from V1-M. Exercise an explicit
+`FS_READ_ONLY` latch, absence of runtime status probes or reopening, sustained
+503, forced drain, ordinary offline operation, dirty handles, deferred
+unlink with exclusive negative caching and every §3.2 switch boundary.
+Verify read handles, heartbeat, durable local bytes, conditional replay
+and zero repeated data submissions while blocked.
+Keep startup admission, original read-only, terminal refusal, remount and
+deferred-unlink coverage in `pkg/fuse/published_readonly_test.go`, and keep
+ordinary switch and revoked-target coverage in
+`pkg/fuse/mount_switch_recovery_unix_test.go` and
+`pkg/fuse/fs_binding_control_unix_test.go`. Do not add publication-specific
+switch recovery tests.
 
 **V8-E · One submission per start.** Capture the same trusted
 pre-admission 503 on both FS HTTP paths. Replay the synchronous response

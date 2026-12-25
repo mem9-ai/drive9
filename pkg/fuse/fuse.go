@@ -117,7 +117,7 @@ type FS struct {
 	publishedBatch         *publishedSmallBatch
 	interruptiblePublished bool
 	writeState             *mountWriteState
-	statusClient           *client.Client
+	viewClient             *client.Client
 
 	chain, bindingChain *fs.Chain
 	// Ctx is the framework Context shared with every plugin. Its Inodes,
@@ -722,7 +722,6 @@ func (f *FS) stampOwner(ino uint64, caller fs.Caller) {
 type deferredUnlink struct {
 	resourceID     string
 	neverPublished bool // prepare-time proof that the original create never published
-	retryOnActive  bool // guarded by the entry lock
 	once           sync.Once
 	lockCh         chan struct{}
 	path           string
@@ -781,67 +780,6 @@ func (f *FS) maybeRunDeferredUnlink(ino uint64) {
 	}
 }
 
-// writeStateStatusChanged reconciles tombstones that were blocked by a
-// read-only refusal when the authoritative lifecycle changes again.
-func (f *FS) writeStateStatusChanged(status string) {
-	switch status {
-	case "active":
-		// A failed publish may reopen the mount. Retry deferred remote deletes
-		// without waiting for an unrelated later operation or another close.
-		f.mu.Lock()
-		hasPending := len(f.deferredUnlinks) > 0
-		f.mu.Unlock()
-		if hasPending {
-			go f.retryDeferredUnlinksAfterReadOnly()
-		}
-	case "published":
-		// The publication is permanent: the server still has the names whose
-		// deferred DELETE was refused. Drop the dead tombstones and make the
-		// authoritative server entries visible again.
-		f.clearDeferredUnlinksAfterPublish()
-	}
-}
-
-func (f *FS) retryDeferredUnlinksAfterReadOnly() {
-	if f == nil || f.publishedWritesBlocked() {
-		return
-	}
-	f.mu.Lock()
-	pending := make([]*deferredUnlink, 0, len(f.deferredUnlinks))
-	for _, entry := range f.deferredUnlinks {
-		pending = append(pending, entry)
-	}
-	f.mu.Unlock()
-	for _, entry := range pending {
-		entry.lock()
-		if !entry.retryOnActive {
-			entry.unlock()
-			continue
-		}
-		err := f.runDeferredUnlinkLocked(context.Background(), entry, true)
-		entry.unlock()
-		if err != nil {
-			if fs.StatusOf(err) == gofuse.Status(syscall.EROFS) {
-				continue
-			}
-			logger.L().Error("deferred unlink failed after read-only rollback", zap.String("path", entry.path), zap.Error(err))
-		}
-	}
-}
-
-func (f *FS) clearDeferredUnlinksAfterPublish() {
-	f.mu.Lock()
-	pending := make([]*deferredUnlink, 0, len(f.deferredUnlinks))
-	for path, entry := range f.deferredUnlinks {
-		pending = append(pending, entry)
-		delete(f.deferredUnlinks, path)
-	}
-	f.mu.Unlock()
-	for _, entry := range pending {
-		f.revealDeferredName(entry.path)
-	}
-}
-
 func (f *FS) revealDeferredName(path string) {
 	// A cached negative or complete parent listing can hide the current occupant.
 	parent, name := parentDirOf(path), pathpkg.Base(path)
@@ -880,8 +818,7 @@ func (f *FS) runDeferredUnlinkLocked(parentCtx context.Context, pending *deferre
 	if !current || (requireClosed && f.openIdx.HasOpenInode(pending.ino)) {
 		return nil
 	}
-	pending.retryOnActive = f.publishedWritesBlocked()
-	if pending.retryOnActive {
+	if f.publishedWritesBlocked() {
 		return syscall.EROFS
 	}
 	path := pending.path
@@ -892,14 +829,13 @@ func (f *FS) runDeferredUnlinkLocked(parentCtx context.Context, pending *deferre
 		ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 		defer cancel()
 		op := &fs.Op{Kind: fs.OpUnlink, Path: path, DeferredUnlinkNeverPublished: pending.neverPublished}
-		if f.layerFence == nil && f.statusClient.ViewBinding().LayerID == "" {
+		if f.layerFence == nil && f.viewClient.ViewBinding().LayerID == "" {
 			op.DeferredUnlinkID = &pending.resourceID
 		}
 		_, err := f.dispatchErr(ctx, op)
 		replaced = errors.Is(err, client.ErrResourceMismatch)
 		reveal = replaced || pending.neverPublished
 		if err != nil && !replaced && fs.StatusOf(err) != gofuse.ENOENT {
-			pending.retryOnActive = isFSReadOnlyError(err) || errors.Is(err, syscall.EROFS)
 			return err
 		}
 		if !reveal {

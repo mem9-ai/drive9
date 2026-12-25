@@ -107,28 +107,17 @@ func TestCommitQueueConditionalCommitSuccess(t *testing.T) {
 	}
 }
 
-func TestCommitQueueTemporaryReadOnlyRetriesAfterActive(t *testing.T) {
-	oldDelay := publishedReadOnlyRetryDelay
-	publishedReadOnlyRetryDelay = 20 * time.Millisecond
-	t.Cleanup(func() { publishedReadOnlyRetryDelay = oldDelay })
-
-	var state atomic.Value
-	state.Store("publishing")
-	var puts atomic.Int32
+func TestCommitQueueReadOnlyRefusalIsTerminal(t *testing.T) {
+	var puts, statusGets atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
-			_, _ = w.Write([]byte(`{"status":"` + state.Load().(string) + `"}`))
+			statusGets.Add(1)
+			http.Error(w, "status probe must not run", http.StatusInternalServerError)
 		case r.Method == http.MethodPut:
-			n := puts.Add(1)
-			if n == 1 {
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(`{"code":"FS_READ_ONLY","error":"tenant is publishing"}`))
-				state.Store("active") // the failed publication is rolled back
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"ok","revision":8}`))
+			puts.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"code":"FS_READ_ONLY","error":"frozen"}`))
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusInternalServerError)
@@ -162,18 +151,25 @@ func TestCommitQueueTemporaryReadOnlyRetriesAfterActive(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && (puts.Load() < 2 || pending.HasPending("/ok.txt")) {
-		time.Sleep(5 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := cq.WaitIdle(ctx); !isFSReadOnlyError(err) {
+		t.Fatalf("WaitIdle = %v, want FS_READ_ONLY", err)
 	}
-	if got := puts.Load(); got != 2 {
-		t.Fatalf("PUT attempts = %d, want 2 after the temporary freeze cleared", got)
+	if err := cq.WaitPathOutcome("/ok.txt", time.Second); !isFSReadOnlyError(err) {
+		t.Fatalf("WaitPathOutcome = %v, want FS_READ_ONLY", err)
 	}
-	if pending.HasPending("/ok.txt") {
-		t.Fatal("pending entry was not committed after the retry reached active")
+	if got := puts.Load(); got != 1 {
+		t.Fatalf("PUT attempts = %d, want 1", got)
+	}
+	if got := statusGets.Load(); got != 0 {
+		t.Fatalf("status probes = %d, want 0", got)
 	}
 	if got := notified.Load(); got != 1 {
 		t.Fatalf("OnReadOnly calls = %d, want immediate notification once", got)
+	}
+	if cq.HasPath("/ok.txt") || !pending.HasPending("/ok.txt") || !shadow.Has("/ok.txt") {
+		t.Fatalf("queue=%v pending=%v shadow=%v, want staged work preserved", cq.Snapshot(), pending.HasPending("/ok.txt"), shadow.Has("/ok.txt"))
 	}
 	cq.DrainAll()
 }

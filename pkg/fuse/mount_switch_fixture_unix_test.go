@@ -37,7 +37,6 @@ type fakeSwitchBackend struct {
 	mu         sync.Mutex
 	mainFiles  map[string][]byte
 	layers     map[string]*fakeLayerState
-	status     string
 	bindCalls  int
 	unbindOps  []client.LayerMountUnbindRequest
 	renewCnt   int
@@ -50,7 +49,6 @@ type fakeSwitchBackend struct {
 func newFakeSwitchBackend(t *testing.T) (*fakeSwitchBackend, *httptest.Server) {
 	t.Helper()
 	fb := &fakeSwitchBackend{
-		status:    "active",
 		mainFiles: map[string][]byte{"/seed.txt": []byte("main-v1")},
 		layers: map[string]*fakeLayerState{
 			"layer_01j00000000000000000000001": {
@@ -76,7 +74,7 @@ func (b *fakeSwitchBackend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if r.URL.Path == "/v1/status" {
-		_ = json.NewEncoder(w).Encode(map[string]any{"status": b.status, "tenant_id": "consumer-C", "small_file_threshold": 50000})
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "active", "tenant_id": "consumer-C", "small_file_threshold": 50000})
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/fs") {

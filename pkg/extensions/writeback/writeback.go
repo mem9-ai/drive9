@@ -1495,8 +1495,6 @@ func (w *Writeback) Stop(ctx context.Context) error {
 	}
 	var stopErr error
 	if w.asyncNS != nil {
-		// Wake refused workers before waiting for uploads that depend on them.
-		w.asyncNS.stopRetries()
 		stopErr = w.asyncNS.WaitIdle(ctx)
 	}
 	if w.uploader != nil {

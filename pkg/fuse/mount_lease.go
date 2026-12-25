@@ -86,29 +86,22 @@ type mountLeaseReporter struct {
 	// stderr. Both are set by startMountLeaseWith.
 	sleep func(context.Context, time.Duration) bool
 	logf  func(format string, args ...any)
-	// onHeartbeat runs after registration or a successful heartbeat. Mount
-	// write state uses it to refresh its authoritative tenant status.
-	onHeartbeat func(context.Context)
 }
 
 func startMountLease(parent context.Context, cl *client.Client, mountID, mountPoint string, readOnly bool) *mountLeaseReporter {
-	return startMountLeaseWithHook(parent, cl, mountID, mountPoint, readOnly, nil)
-}
-
-func startMountLeaseWithHook(parent context.Context, cl *client.Client, mountID, mountPoint string, readOnly bool, hook func(context.Context)) *mountLeaseReporter {
 	mode := "read_write"
 	if readOnly {
 		mode = "read_only"
 	}
 	host, _ := os.Hostname()
-	return startMountLeaseWithOptions(parent, cl, client.MountLeaseRequest{
+	return startMountLeaseWith(parent, cl, client.MountLeaseRequest{
 		MountID:    mountID,
 		MountPoint: mountPoint,
 		Host:       host,
 		PID:        int64(os.Getpid()),
 		Mode:       mode,
 		TTLSeconds: int(mountLeaseTTL / time.Second),
-	}, sleepContext, stderrLogf, hook)
+	}, sleepContext, stderrLogf)
 }
 
 // stderrLogf is the production log seam. Tests inject their own logf, so the
@@ -118,22 +111,17 @@ func stderrLogf(format string, args ...any) {
 }
 
 func startMountLeaseWith(parent context.Context, cl *client.Client, req client.MountLeaseRequest, sleep func(context.Context, time.Duration) bool, logf func(string, ...any)) *mountLeaseReporter {
-	return startMountLeaseWithOptions(parent, cl, req, sleep, logf, nil)
-}
-
-func startMountLeaseWithOptions(parent context.Context, cl *client.Client, req client.MountLeaseRequest, sleep func(context.Context, time.Duration) bool, logf func(string, ...any), hook func(context.Context)) *mountLeaseReporter {
 	if cl == nil || req.MountID == "" || req.MountPoint == "" {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(parent)
 	l := &mountLeaseReporter{
-		cl:          cl,
-		req:         req,
-		cancel:      cancel,
-		done:        make(chan struct{}),
-		sleep:       sleep,
-		logf:        logf,
-		onHeartbeat: hook,
+		cl:     cl,
+		req:    req,
+		cancel: cancel,
+		done:   make(chan struct{}),
+		sleep:  sleep,
+		logf:   logf,
 	}
 	go l.run(ctx)
 	return l
@@ -189,9 +177,6 @@ func (l *mountLeaseReporter) run(ctx context.Context) {
 				}
 			}
 			registered = true
-			if l.onHeartbeat != nil {
-				l.onHeartbeat(ctx)
-			}
 			// A successful registration does not prove the lease is healthy yet
 			// (the first heartbeat may still be rejected), so the reported class
 			// is only cleared by a successful heartbeat. That keeps one line per
@@ -210,9 +195,6 @@ func (l *mountLeaseReporter) run(ctx context.Context) {
 		class := classifyMountLeaseFailure(ctx, err)
 		switch class {
 		case leaseFailureNone:
-			if l.onHeartbeat != nil {
-				l.onHeartbeat(ctx)
-			}
 			if reported != leaseFailureNone {
 				l.logf("drive9: mount lease heartbeat recovered\n")
 				reported = leaseFailureNone

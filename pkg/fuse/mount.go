@@ -1045,8 +1045,7 @@ func mountWithConfig(cfg MountConfig) error {
 	}
 	fmt.Fprint(os.Stderr, readyMessage(cfg.MountPoint, cfg.Server, actorID, cfg.ReadOnly, policyString(rt.policy), cacheDesc, shadowDesc, cfg.OmitProcessStateCredentials))
 
-	lease := startMountLeaseWithHook(context.Background(), baseClient, actorID, cfg.MountPoint, cfg.ReadOnly,
-		func(ctx context.Context) { writeState.refresh(ctx, baseClient) })
+	lease := startMountLease(context.Background(), baseClient, actorID, cfg.MountPoint, cfg.ReadOnly)
 	defer lease.Close()
 
 	sigCh := make(chan os.Signal, 2)
