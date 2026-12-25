@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -17,6 +18,7 @@ import (
 	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
+	"github.com/mem9-ai/drive9/pkg/extensions/writeback"
 	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
@@ -310,6 +312,46 @@ func TestPublishedWriteStateLatchesPreservedReadOnlyCause(t *testing.T) {
 	}
 }
 
+type publishedReadOnlySink struct {
+	fs.HandlerFunc
+	calls atomic.Int32
+	mu    sync.Mutex
+	err   error
+}
+
+func (s *publishedReadOnlySink) NotePublishedReadOnly(err error) {
+	s.calls.Add(1)
+	s.mu.Lock()
+	s.err = err
+	s.mu.Unlock()
+}
+
+func TestPublishedWriteStateForwardsToWritebackGate(t *testing.T) {
+	sink := &publishedReadOnlySink{HandlerFunc: func(context.Context, *fs.Op, fs.Next) (fs.Result, error) {
+		return fs.Result{}, nil
+	}}
+	f, err := New(Options{Extensions: []fs.Handler{sink}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.attachWriteState(newMountWriteState(false))
+	refusal := &client.StatusError{StatusCode: http.StatusForbidden, Code: "FS_READ_ONLY", Message: "frozen"}
+	f.noteWriteError(&fs.StatusError{Status: gofuse.Status(syscall.EROFS), Err: refusal})
+	if sink.calls.Load() != 1 {
+		t.Fatalf("writeback gate calls = %d, want 1", sink.calls.Load())
+	}
+	sink.mu.Lock()
+	got := sink.err
+	sink.mu.Unlock()
+	if !errors.Is(got, refusal) {
+		t.Fatalf("writeback gate err = %v, want original refusal", got)
+	}
+	f.noteWriteError(&fs.StatusError{Status: gofuse.EACCES, Err: &client.StatusError{StatusCode: http.StatusForbidden, Code: "FORBIDDEN"}})
+	if sink.calls.Load() != 1 {
+		t.Fatalf("ordinary 403 called writeback gate %d times, want 1", sink.calls.Load())
+	}
+}
+
 func TestPublishedFreshMountRuntimeSkipsWritebackAndKeepsOldStaging(t *testing.T) {
 	state := newMountWriteState(true)
 	state.noteReadOnlyResponse()
@@ -524,5 +566,167 @@ func TestPublishedStartupAdmissionBeforeLedger(t *testing.T) {
 				t.Fatalf("prior data=%q error=%v", data, err)
 			}
 		})
+	}
+}
+
+func newPublishedWritebackFacade(t *testing.T, policy string, handler http.Handler) (*FS, *writeback.Writeback) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	cl := client.New(srv.URL, "")
+	cfg := MountConfig{
+		MountPoint:          t.TempDir(),
+		CacheDir:            t.TempDir(),
+		Server:              srv.URL,
+		WritePolicy:         policy,
+		SyncMode:            "strict",
+		WriteCacheFreeRatio: -1,
+		Extensions:          []string{"core", "writeback"},
+		writeState:          newMountWriteState(false),
+	}
+	rt, err := buildViewRuntime(cfg, cl, "/", "published-readonly-writeback", mountstate.SwitchBinding{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.stop(context.Background()) })
+	rt.fs.Init2(t.Context())
+	if err := rt.fs.StartErr(); err != nil {
+		t.Fatal(err)
+	}
+	if rt.writeback == nil {
+		t.Fatal("writeback runtime missing")
+	}
+	return rt.fs, rt.writeback
+}
+
+func openPublishedWritebackFile(t *testing.T, f *FS, name string, data []byte) (uint64, uint64) {
+	t.Helper()
+	var entry gofuse.EntryOut
+	if st := f.Lookup(nil, rootHeader(), name, &entry); st != gofuse.OK {
+		t.Fatalf("lookup %s = %v", name, st)
+	}
+	var opened gofuse.OpenOut
+	if st := f.Open(nil, &gofuse.OpenIn{
+		InHeader: gofuse.InHeader{NodeId: entry.NodeId},
+		Flags:    uint32(syscall.O_WRONLY),
+	}, &opened); st != gofuse.OK {
+		t.Fatalf("open %s = %v", name, st)
+	}
+	if n, st := f.Write(nil, &gofuse.WriteIn{
+		InHeader: gofuse.InHeader{NodeId: entry.NodeId},
+		Fh:       opened.Fh,
+		Offset:   0,
+	}, data); st != gofuse.OK || n != uint32(len(data)) {
+		t.Fatalf("write %s = (%d, %v)", name, n, st)
+	}
+	return entry.NodeId, opened.Fh
+}
+
+func TestPublishedForegroundReadOnlyBlocksWritebackSync(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy string
+	}{
+		{"writeback", "writeback"},
+		{"close-sync", "close-sync"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := testbackend.NewBackend()
+			backend.Seed("/other", []byte("other"))
+			backend.Seed("/accepted", []byte("before"))
+			var acceptedPuts, otherDeletes atomic.Int32
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				path := strings.TrimSuffix(r.URL.Path, "/")
+				switch {
+				case r.Method == http.MethodPut && path == "/v1/fs/accepted":
+					acceptedPuts.Add(1)
+					backend.ServeHTTP(w, r)
+				case r.Method == http.MethodDelete && path == "/v1/fs/other":
+					otherDeletes.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(`{"code":"FS_READ_ONLY","error":"frozen"}`))
+				default:
+					backend.ServeHTTP(w, r)
+				}
+			})
+			f, _ := newPublishedWritebackFacade(t, tc.policy, handler)
+			ino, fh := openPublishedWritebackFile(t, f, "accepted", []byte("after!"))
+
+			if st := f.Unlink(nil, rootHeader(), "other"); st != gofuse.Status(syscall.EROFS) {
+				t.Fatalf("unlink /other = %v, want EROFS", st)
+			}
+			if otherDeletes.Load() != 1 {
+				t.Fatalf("DELETE /other calls = %d, want 1", otherDeletes.Load())
+			}
+			if !f.publishedWritesBlocked() {
+				t.Fatal("FS_READ_ONLY did not latch the mount")
+			}
+
+			if st := f.Fsync(nil, &gofuse.FsyncIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh}); st != gofuse.Status(syscall.EROFS) {
+				t.Fatalf("fsync = %v, want EROFS", st)
+			}
+			if st := f.Flush(nil, &gofuse.FlushIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh}); st != gofuse.Status(syscall.EROFS) {
+				t.Fatalf("flush = %v, want EROFS", st)
+			}
+			if acceptedPuts.Load() != 0 {
+				t.Fatalf("PUT /accepted after foreground refusal = %d, want 0", acceptedPuts.Load())
+			}
+			if resp := f.Drain(t.Context()); resp.OK {
+				t.Fatal("Drain reported success after refused synchronous write")
+			}
+			f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh})
+			if acceptedPuts.Load() != 0 {
+				t.Fatalf("PUT /accepted after Release = %d, want 0", acceptedPuts.Load())
+			}
+		})
+	}
+}
+
+func TestPublishedCloseSyncFirstFsyncRefusalBlocksReplay(t *testing.T) {
+	backend := testbackend.NewBackend()
+	backend.Seed("/accepted", []byte("before"))
+	var acceptedPuts atomic.Int32
+	var denyPuts atomic.Bool
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimSuffix(r.URL.Path, "/")
+		if r.Method == http.MethodPut && path == "/v1/fs/accepted" {
+			acceptedPuts.Add(1)
+			if denyPuts.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":"FS_READ_ONLY","error":"frozen"}`))
+				return
+			}
+		}
+		backend.ServeHTTP(w, r)
+	})
+	f, _ := newPublishedWritebackFacade(t, "close-sync", handler)
+	ino, fh := openPublishedWritebackFile(t, f, "accepted", []byte("after!"))
+
+	denyPuts.Store(true)
+	if st := f.Fsync(nil, &gofuse.FsyncIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh}); st != gofuse.Status(syscall.EROFS) {
+		t.Fatalf("first fsync = %v, want EROFS", st)
+	}
+	if acceptedPuts.Load() != 1 {
+		t.Fatalf("first fsync PUTs = %d, want 1", acceptedPuts.Load())
+	}
+
+	denyPuts.Store(false)
+	if st := f.Fsync(nil, &gofuse.FsyncIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh}); st != gofuse.Status(syscall.EROFS) {
+		t.Fatalf("second fsync = %v, want EROFS", st)
+	}
+	if st := f.Flush(nil, &gofuse.FlushIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh}); st != gofuse.Status(syscall.EROFS) {
+		t.Fatalf("flush = %v, want EROFS", st)
+	}
+	if acceptedPuts.Load() != 1 {
+		t.Fatalf("PUTs after blocked replay = %d, want 1", acceptedPuts.Load())
+	}
+	if resp := f.Drain(t.Context()); resp.OK {
+		t.Fatal("Drain reported success after refused synchronous write")
+	}
+	f.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh})
+	if acceptedPuts.Load() != 1 {
+		t.Fatalf("PUTs after Release = %d, want 1", acceptedPuts.Load())
 	}
 }

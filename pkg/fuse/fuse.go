@@ -117,6 +117,7 @@ type FS struct {
 	publishedBatch         *publishedSmallBatch
 	interruptiblePublished bool
 	writeState             *mountWriteState
+	writebackReadOnly      func(error)
 	viewClient             *client.Client
 
 	chain, bindingChain *fs.Chain
@@ -358,6 +359,9 @@ func New(opts Options) (*FS, error) {
 		if it, ok := h.(interface{ SetInodeTable(fs.InodeTable) }); ok {
 			// Alias-truncate sync walks the inode's hardlink paths.
 			it.SetInodeTable(f.Ctx.Inodes)
+		}
+		if r, ok := h.(interface{ NotePublishedReadOnly(error) }); ok {
+			f.writebackReadOnly = r.NotePublishedReadOnly
 		}
 		if mb, ok := h.(interface {
 			SetMemoryBudget(*membudget.Budget)

@@ -8,10 +8,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	gofuse "github.com/hanwen/go-fuse/v2/fuse"
+
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/extensions/core"
+	"github.com/mem9-ai/drive9/pkg/fs"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 )
 
@@ -500,5 +505,188 @@ func TestPublishedRefusalMigratedMode(t *testing.T) {
 	}
 	if err := h.flushMigratedMode(t.Context()); !isFSReadOnlyError(err) || !h.hasPendingMode {
 		t.Fatalf("flush lost pending mode: %v", err)
+	}
+}
+
+func TestPublishedRefusalBlocksCloseSyncSynchronousReplay(t *testing.T) {
+	var puts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status" && r.Method == http.MethodGet {
+			_, _ = fmt.Fprint(w, `{"status":"active","max_upload_bytes":1073741824,"inline_threshold":1048576}`)
+			return
+		}
+		switch r.Method {
+		case http.MethodHead:
+			http.NotFound(w, r)
+		case http.MethodPut:
+			puts.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprint(w, `{"code":"FS_READ_ONLY","error":"frozen"}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	cl := newTestClient(srv.URL)
+	cache, err := staging.NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := staging.NewStaging(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	wb, err := New(Options{
+		Policy:     PolicyCloseSync,
+		Client:     cl,
+		SyncMode:   "strict",
+		WriteCache: cache,
+		Staging:    ledger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wb.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = wb.Stop(context.Background()) }()
+
+	terminal, err := core.New(cl, core.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, err := fs.NewChain(wb, terminal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+	res, err := chain.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/accepted",
+		Flags: uint32(syscall.O_CREAT | syscall.O_WRONLY | syscall.O_TRUNC),
+		Mode:  0o644,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := res.Handle.Write(ctx, 0, []byte("payload")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if got := fs.StatusOf(res.Handle.Sync(ctx)); got != gofuse.Status(syscall.EROFS) {
+		t.Fatalf("first Sync = %v, want EROFS", got)
+	}
+	if puts.Load() != 1 {
+		t.Fatalf("first Sync PUTs = %d, want 1", puts.Load())
+	}
+	if got := fs.StatusOf(res.Handle.Sync(ctx)); got != gofuse.Status(syscall.EROFS) {
+		t.Fatalf("second Sync = %v, want EROFS", got)
+	}
+	if got := fs.StatusOf(res.Handle.Flush(ctx)); got != gofuse.Status(syscall.EROFS) {
+		t.Fatalf("Flush = %v, want EROFS", got)
+	}
+	if puts.Load() != 1 {
+		t.Fatalf("PUTs after blocked Sync/Flush = %d, want 1", puts.Load())
+	}
+	_ = res.Handle.Release(ctx)
+	if puts.Load() != 1 {
+		t.Fatalf("PUTs after Release = %d, want 1", puts.Load())
+	}
+	if err := wb.Drain(ctx); err == nil {
+		t.Fatal("Drain succeeded after refused close-sync writes")
+	}
+}
+
+func TestPublishedRefusalBlocksForegroundSyncAndKeepsStaging(t *testing.T) {
+	var puts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/status" && r.Method == http.MethodGet:
+			_, _ = fmt.Fprint(w, `{"status":"active","max_upload_bytes":1073741824,"inline_threshold":1048576}`)
+		case r.Method == http.MethodHead:
+			http.NotFound(w, r)
+		case r.Method == http.MethodPut:
+			puts.Add(1)
+			_, _ = fmt.Fprint(w, `{"revision":1}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	cl := newTestClient(srv.URL)
+	cache, err := staging.NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := staging.NewStaging(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	wb, err := New(Options{
+		Policy:     PolicyWriteBack,
+		Client:     cl,
+		SyncMode:   "strict",
+		WriteCache: cache,
+		Staging:    ledger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wb.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = wb.Stop(context.Background()) }()
+
+	terminal, err := core.New(cl, core.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, err := fs.NewChain(wb, terminal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+	res, err := chain.Dispatch(ctx, &fs.Op{
+		Kind:  fs.OpCreate,
+		Path:  "/foreground",
+		Flags: uint32(syscall.O_CREAT | syscall.O_WRONLY | syscall.O_TRUNC),
+		Mode:  0o644,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := res.Handle.Write(ctx, 0, []byte("payload")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	wb.NotePublishedReadOnly(&client.StatusError{
+		StatusCode: http.StatusForbidden,
+		Code:       "FS_READ_ONLY",
+		Message:    "frozen",
+	})
+	if got := fs.StatusOf(res.Handle.Sync(ctx)); got != gofuse.Status(syscall.EROFS) {
+		t.Fatalf("Sync after foreground refusal = %v, want EROFS", got)
+	}
+	_ = res.Handle.Flush(ctx)
+	if puts.Load() != 0 {
+		t.Fatalf("PUTs after foreground refusal = %d, want 0", puts.Load())
+	}
+	if !ledger.Shadow.Has("/foreground") || !ledger.Pending.HasPending("/foreground") {
+		t.Fatal("foreground refusal dropped local staging")
+	}
+	if err := wb.Drain(ctx); err == nil {
+		t.Fatal("Drain succeeded after refused foreground write")
+	}
+	_ = res.Handle.Release(ctx)
+	if puts.Load() != 0 {
+		t.Fatalf("PUTs after Release = %d, want 0", puts.Load())
 	}
 }

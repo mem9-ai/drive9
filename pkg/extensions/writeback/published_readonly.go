@@ -39,3 +39,12 @@ func (p *publishedRefusal) blocked() error {
 	}
 	return nil
 }
+
+// NotePublishedReadOnly joins a terminal refusal already observed by the FUSE
+// facade to the gate shared by foreground and background writeback submissions.
+func (w *Writeback) NotePublishedReadOnly(err error) {
+	if w == nil {
+		return
+	}
+	w.refusal.note(err, nil)
+}

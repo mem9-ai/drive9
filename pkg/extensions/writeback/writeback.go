@@ -165,9 +165,9 @@ type Options struct {
 	// WriteCache injects an existing cache instance (tests); it wins over
 	// WriteCacheDir.
 	WriteCache *staging.WriteBackCache
-	// OnReadOnly is called as soon as an asynchronous writeback upload or
+	// OnReadOnly is called as soon as a synchronous or asynchronous writeback
 	// commit receives 403 FS_READ_ONLY. The facade uses it to block new
-	// mutations before the status re-read completes; it is not a retry hook.
+	// mutations immediately; it is not a retry hook.
 	OnReadOnly func(error)
 }
 
@@ -194,7 +194,10 @@ func (w *Writeback) tryClaimExtentOpen(ctx context.Context, op *fs.Op) (fs.Resul
 type Writeback struct {
 	// rolledBack fences every inline commit after a layer rollback.
 	rolledBack atomic.Bool
-	opts       Options
+	// refusal is the shared terminal FS_READ_ONLY latch for foreground handle
+	// commits and background writeback workers.
+	refusal *publishedRefusal
+	opts    Options
 	// migrationLogged/migrationLogMu rate-limit the migration-refusal line
 	// to one per path per minute.
 	migrationLogged          map[string]time.Time
@@ -860,6 +863,7 @@ func New(opts Options) (*Writeback, error) {
 		}
 	}
 	refusal := &publishedRefusal{}
+	w.refusal = refusal
 	if opts.Policy == PolicyWriteBack && opts.Client != nil {
 		w.asyncNS = newAsyncNamespaceQueue(opts.Client, root, opts.UploadConcurrency, w.perfShim)
 		w.asyncNS.onChmodRevert = w.onAsyncChmodRevert
@@ -4932,10 +4936,17 @@ func (h *bufferingHandle) applyExplicitMigratedMode(ctx context.Context, mode ui
 	if unlinked {
 		return nil
 	}
+	if err := h.w.refusal.blocked(); err != nil {
+		return mapErr(err)
+	}
 	err := retryPostUploadMode(ctx, func() error {
 		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(path), mode&0o777)
 	})
 	if err != nil {
+		h.w.refusal.note(err, h.w.opts.OnReadOnly)
+		if blocked := h.w.refusal.blocked(); blocked != nil {
+			return mapErr(blocked)
+		}
 		if client.IsForbidden(err) && !isFSReadOnlyError(err) {
 			// A token that cannot chmod can never satisfy an older pre-migration
 			// deferred mode either, so clear that stale obligation, but ALWAYS
@@ -4972,10 +4983,17 @@ func (h *bufferingHandle) flushMigratedMode(ctx context.Context) error {
 	if !has || unlinked {
 		return nil
 	}
+	if err := h.w.refusal.blocked(); err != nil {
+		return mapErr(err)
+	}
 	err := retryPostUploadMode(ctx, func() error {
 		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(path), mode&0o777)
 	})
 	if err != nil {
+		h.w.refusal.note(err, h.w.opts.OnReadOnly)
+		if blocked := h.w.refusal.blocked(); blocked != nil {
+			return mapErr(blocked)
+		}
 		if client.IsForbidden(err) && !isFSReadOnlyError(err) {
 			h.mu.Lock()
 			if h.modeSeq == seq {
@@ -6452,6 +6470,9 @@ func (h *bufferingHandle) syncOwnState(ctx context.Context) error {
 	}
 	if err := h.commitLocked(ctx); err != nil {
 		return err
+	}
+	if err := h.w.refusal.blocked(); err != nil {
+		return mapErr(err)
 	}
 	// fsync is a durability barrier: under the async queue policy the image
 	// is staged+enqueued — wait for THIS path to land, not the whole queue
@@ -11329,6 +11350,9 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 	}
 	unlockCommit := w.commitLocks.lock(path)
 	defer unlockCommit()
+	if err := w.refusal.blocked(); err != nil {
+		return 0, mapErr(err)
+	}
 	if emptyCreate {
 		// v1 fallback order: create endpoint first; any failure (conflict
 		// against a raced create included) falls back to the conditional
@@ -11336,12 +11360,20 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 		if rev, err := w.opts.Client.CreateFileCtx(ctx, rp); err == nil {
 			w.bumpUnlinkWatchSeq(path)
 			return rev, nil
+		} else {
+			w.refusal.note(err, w.opts.OnReadOnly)
+			if blocked := w.refusal.blocked(); blocked != nil {
+				return 0, mapErr(blocked)
+			}
 		}
 	}
 	// Upload through the size-aware client path (commitWhole): inline
 	// PUTs below the threshold, multipart above it — the server rejects
 	// large plain PUTs with "missing X-Dat9-Part-Checksums".
 	for attempt := 0; attempt <= commitRetries; attempt++ {
+		if err := w.refusal.blocked(); err != nil {
+			return 0, mapErr(err)
+		}
 		// The conditional write carries the image's CAPTURED base. Only a
 		// missing lineage discovers the remote revision, and a conflict may
 		// advance the base only on same-origin proof: refreshing it blindly
@@ -11352,6 +11384,7 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 			if st, err := w.opts.Client.StatCtx(ctx, rp); err == nil {
 				expected = st.Revision
 			} else if !client.IsNotFound(err) {
+				w.refusal.note(err, w.opts.OnReadOnly)
 				return 0, mapErr(err)
 			}
 		}
@@ -11359,6 +11392,9 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 		var werr error
 		if w.opts.ExtentTakeover && size == 0 && !emptyCreate && expected > 0 {
 			if st, serr := w.opts.Client.StatCtx(ctx, rp); serr == nil && st != nil && st.ContentLayout == client.ContentLayoutExtent {
+				if err := w.refusal.blocked(); err != nil {
+					return 0, mapErr(err)
+				}
 				var landedRev int64
 				pctx := client.WithCompletedRevisionSink(ctx, &landedRev)
 				if perr := w.opts.Client.CommitExtentPatch(pctx, rp, 0, nil, expected); perr == nil {
@@ -11367,9 +11403,15 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 				} else {
 					werr = perr
 				}
+			} else if isFSReadOnlyError(serr) {
+				w.refusal.note(serr, w.opts.OnReadOnly)
+				return 0, mapErr(serr)
 			}
 		}
 		if werr == nil {
+			if err := w.refusal.blocked(); err != nil {
+				return 0, mapErr(err)
+			}
 			if threshold := w.opts.Client.CachedSmallFileThreshold(); threshold > 0 && size < threshold {
 				data := make([]byte, size)
 				if n, rerr := io.ReadFull(newReader(), data); rerr == nil && int64(n) == size {
@@ -11388,6 +11430,10 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 			werr = w.opts.Client.WriteStreamConditional(sctx, rp, newReader(), size, nil, expected)
 		}
 		if werr != nil {
+			w.refusal.note(werr, w.opts.OnReadOnly)
+			if blocked := w.refusal.blocked(); blocked != nil {
+				return 0, mapErr(blocked)
+			}
 			if errors.Is(werr, client.ErrConflict) {
 				if st, serr := w.opts.Client.StatCtx(ctx, rp); serr == nil && st != nil {
 					if st.Revision == expected || w.landedCoversInode(path, st.Revision) {
@@ -12515,6 +12561,9 @@ func (h *bufferingHandle) commitPatched(ctx context.Context) (rev int64, attempt
 	if !applicable {
 		return 0, false, nil
 	}
+	if err := h.w.refusal.blocked(); err != nil {
+		return 0, true, mapErr(err)
+	}
 	// Read after the applicability gate and outside h.mu: the loss bound may hit
 	// the disk, and a non-applicable write must not pay for it.
 	patchBoundGen := uint64(0)
@@ -12541,8 +12590,14 @@ func (h *bufferingHandle) commitPatched(ctx context.Context) (rev int64, attempt
 	} else if client.IsNotFound(serr) {
 		// The object vanished; the full-write path recreates it.
 		return 0, false, nil
+	} else if isFSReadOnlyError(serr) {
+		h.w.refusal.note(serr, h.w.opts.OnReadOnly)
+		return 0, true, mapErr(serr)
 	} else {
 		return 0, false, mapErr(serr)
+	}
+	if err := h.w.refusal.blocked(); err != nil {
+		return 0, true, mapErr(err)
 	}
 	perr := h.w.opts.Client.PatchFile(ctx, rp, size, dirty,
 		func(partNumber int, partSize int64, origData []byte) ([]byte, error) {
@@ -12556,6 +12611,10 @@ func (h *bufferingHandle) commitPatched(ctx context.Context) (rev int64, attempt
 		client.WithExpectedRevision(expected),
 	)
 	if perr != nil {
+		h.w.refusal.note(perr, h.w.opts.OnReadOnly)
+		if err := h.w.refusal.blocked(); err != nil {
+			return 0, true, mapErr(err)
+		}
 		if client.IsUnsupportedStorageTargetErr(perr) {
 			// Observed: this object does not accept partial updates;
 			// remember the class and land the edit as a full write.
@@ -12690,6 +12749,9 @@ func (h *bufferingHandle) finishStreaming(ctx context.Context) error {
 	if stream == nil || !stream.Started() {
 		return nil
 	}
+	if err := h.w.refusal.blocked(); err != nil {
+		return mapErr(err)
+	}
 	h.mu.Lock()
 	size := int64(0)
 	var dirtyParts map[int][]byte
@@ -12698,7 +12760,14 @@ func (h *bufferingHandle) finishStreaming(ctx context.Context) error {
 		dirtyParts = h.buf.DirtyStreamedParts()
 	}
 	h.mu.Unlock()
-	return stream.FinishStreaming(ctx, size, 0, nil, dirtyParts)
+	err := stream.FinishStreaming(ctx, size, 0, nil, dirtyParts)
+	if err != nil {
+		h.w.refusal.note(err, h.w.opts.OnReadOnly)
+		if blocked := h.w.refusal.blocked(); blocked != nil {
+			return mapErr(blocked)
+		}
+	}
+	return err
 }
 
 type writeCacheSnapshot struct {
@@ -13058,6 +13127,9 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 // has landed (flush-time mode application). The server may briefly 404 a
 // path chmod right after its create upload — retries (postUploadMode).
 func (h *bufferingHandle) applyPendingMode(ctx context.Context) error {
+	if err := h.w.refusal.blocked(); err != nil {
+		return mapErr(err)
+	}
 	h.mu.Lock()
 	mode, has := h.pendingMode, h.hasPendingMode
 	h.pendingMode, h.hasPendingMode = 0, false
@@ -13073,6 +13145,12 @@ func (h *bufferingHandle) applyPendingMode(ctx context.Context) error {
 		// only; the full 0o7777 stays in the local view.
 		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(h.path), mode&0o777)
 	})
+	if err != nil {
+		h.w.refusal.note(err, h.w.opts.OnReadOnly)
+		if blocked := h.w.refusal.blocked(); blocked != nil {
+			return mapErr(blocked)
+		}
+	}
 	if err != nil && client.IsNotFound(err) {
 		// the server can 404 a path
 		// chmod while the node is visible by stat; keep the mode local.

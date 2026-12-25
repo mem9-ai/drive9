@@ -101,8 +101,13 @@ func (f *FS) writableHandleForReadOnly(fh uint64) bool {
 // noteWriteError reacts to the server's explicit read-only refusal without
 // querying status. The refusal is terminal for this mount until remount.
 func (f *FS) noteWriteError(err error) {
-	if !isFSReadOnlyError(err) || f.writeState == nil {
+	if !isFSReadOnlyError(err) {
 		return
 	}
-	f.writeState.noteReadOnlyResponse()
+	if f.writeState != nil {
+		f.writeState.noteReadOnlyResponse()
+	}
+	if f.writebackReadOnly != nil {
+		f.writebackReadOnly(err)
+	}
 }
