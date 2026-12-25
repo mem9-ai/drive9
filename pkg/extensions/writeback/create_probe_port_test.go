@@ -336,6 +336,56 @@ func TestPortPendingOverwriteAppendRebasesNewerStage(t *testing.T) {
 	}
 }
 
+func TestAppendAckAcrossCreateRebase(t *testing.T) {
+	ts := httptest.NewServer(testbackend.NewBackend())
+	defer ts.Close()
+	cache, err := staging.NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wb, err := New(Options{Policy: PolicyWriteBack, Client: client.New(ts.URL, ""), WriteCache: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := wb.putWriteCacheSnapshot("/f", []byte("a"), staging.PendingNew, 0, 0644, true, 0, nil, stageFullDurable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := wb.putWriteCacheSnapshot("/f", []byte("ab"), staging.PendingNew, 0, 0644, true, first, []uint64{first}, stageFullDurable)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The third open observes the second payload before the create lands.
+	res, ok := wb.openPendingWritable(&fs.Op{Kind: fs.OpCreate, Path: "/f", Flags: uint32(syscall.O_WRONLY | syscall.O_APPEND)})
+	if !ok {
+		t.Fatal("pending append open failed")
+	}
+	h := res.Handle.(*bufferingHandle)
+	wb.uploader.OnSuccess(staging.WriteBackMeta{Path: "/f", Generation: first, Kind: staging.PendingNew}, 1, StagingGens{})
+	uploaded, ok := cache.GetMeta("/f")
+	if !ok || uploaded.Generation == second || uploaded.PutGen() != second || uploaded.BaseRev != 1 {
+		t.Fatalf("create acknowledgement did not rebase second payload: %+v", uploaded)
+	}
+	if err := h.Write(t.Context(), 2, []byte("c")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.stageToWriteCache(t.Context(), stageFullDurable); err != nil {
+		t.Fatal(err)
+	}
+
+	// The second upload completes after the third append has staged.
+	cache.RemoveIfGeneration("/f", uploaded.Generation)
+	wb.uploader.OnSuccess(*uploaded, 2, StagingGens{})
+	if h.baseRev != 2 {
+		t.Errorf("live append base = %d, want 2", h.baseRev)
+	}
+	meta, data, ok := cache.GetMetaAndView("/f")
+	if !ok || meta.BaseRev != 2 || string(data) != "abc" {
+		t.Errorf("staged append = %+v %q, want base 2 and abc", meta, data)
+	}
+}
+
 // Cache and pending-index generation counters are independent; a queue
 // acknowledgement with a coincidentally equal number must not advance a
 // cache-backed handle's base.
