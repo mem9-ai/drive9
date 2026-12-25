@@ -418,29 +418,60 @@ void client.watchEventsWithLifecycle(
 
 ## Layer filesystem API
 
-The SDK exposes typed LayerFS calls for agent sandbox workflows that need an
-overlay before committing to the base filesystem:
+### Publish two files in one filesystem transaction
+
+Suppose your agent updates a release manifest and its notes. If the notes
+generator fails, the shared workspace should keep both old files. Use
+`client.transaction` to stage both writes. For an existing `/release/`
+directory, run the following code.
 
 ```typescript
-const layer = await client.createFSLayer({
-  base_root_path: "/agents/run-42/",
-  name: "attempt-1",
-  actor_id: "agent-a"
-});
-
-await client.upsertFSLayerEntry(layer.layer_id, {
-  path: "/agents/run-42/README.md",
-  op: "upsert",
-  kind: "file",
-  content: new TextEncoder().encode("updated\n")
-});
-
-const diff = await client.diffFSLayer(layer.layer_id);
-const checkpoint = await client.checkpointFSLayer(layer.layer_id, { label: "before-commit" });
-const commit = await client.commitFSLayer(layer.layer_id);
+const encode = new TextEncoder();
+await client.transaction(async tx => {
+  await tx.write("/release/manifest.txt", encode.encode("v2"));
+  await tx.write("/release/notes.txt", encode.encode("v2"));
+}, { baseRootPath: "/release/" });
 ```
 
-Use ordinary `/v1/fs` methods when you do not need an explicit layer.
+A thrown error discards the staged writes. If the callback succeeds,
+Drive9 tries to merge them together. A conflicting edit to the manifest
+can reject the entire merge, including the change to the notes.
+
+### Try a failed release
+
+Save [transaction.mjs](../../clients/drive9-js/examples/transaction.mjs)
+in an empty local directory. Use a supported Node.js version. Set `DRIVE9_SERVER`
+and `DRIVE9_API_KEY` for a disposable workspace that supports LayerFS.
+The script creates a unique remote directory and removes it on success.
+If a check fails, inspect the directory it printed.
+
+```bash
+npm install drive9@0.5.0
+node transaction.mjs
+```
+
+Each row shows the files on the main workspace after the indicated step.
+
+```text
+Event                Manifest     Notes
+Start                v1           v1
+Callback threw       v1           v1
+Before merge         v1           v1
+After merge          v2           v2
+Merge conflict       v2-hold      v2
+```
+
+In the last attempt, the agent stages v3 for both files. A separate write
+to the main workspace puts the manifest on hold. Drive9 rejects the merge
+with `MERGE_CONFLICT`. The hold survives and the notes stay at v2.
+
+Only writes through `tx` participate. External actions such as sending a
+release email cannot be undone. Read-only paths stay unlocked, so separate
+reads can span a commit. If the merge outcome is unknown, check the files
+and layer before retrying. See the [SDK transaction limits and error handling](../../clients/drive9-js/README.md#atomic-multi-file-staging-clienttransaction).
+
+Use [explicit layers](../../clients/drive9-js/README.md#layerfs) when
+you want to keep a conflicting attempt for inspection.
 
 ## Git workspace API
 
