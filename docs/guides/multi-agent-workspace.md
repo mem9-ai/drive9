@@ -18,9 +18,17 @@ need a workspace, run `drive9 create` **once**. This provisions a hosted
 workspace and saves a local context. Creating a workspace in each sandbox
 would put the agents on different drives.
 
-For a first run, use one terminal and a test workspace. For separate
-sandboxes, configure access to the same drive through your runtime's secret
-manager. [Scope each agent's access](../../README.md#scoped-workspace-access)
+For a first run, use one terminal and a test workspace. If you use a saved
+context, start a shell without `DRIVE9_API_KEY` or `DRIVE9_VAULT_TOKEN` set.
+These variables override the saved credentials.
+
+If a context is already active, `drive9 create` leaves it selected. To use
+the new workspace, run `drive9 ctx use NAME` with the name printed by
+`drive9 create`. Check the active context with `drive9 ctx show` before
+writing files.
+
+For separate sandboxes, configure access to the same drive through your
+runtime's secret manager. [Scope each agent's access](../../README.md#scoped-workspace-access)
 to the paths and operations it needs. Keep credentials out of prompts.
 
 Use an unused directory for each run. Replace `checks-42` throughout if

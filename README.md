@@ -293,7 +293,7 @@ agents are still working.
 ## Quick Start
 
 [Install the CLI](https://drive9.ai/). If you need a hosted workspace,
-run `drive9 create` once. Then [hand off two test results between agents](docs/guides/multi-agent-workspace.md#set-up-one-workspace).
+run `drive9 create` once. [Select the workspace and hand off two test results](docs/guides/multi-agent-workspace.md#set-up-one-workspace).
 
 You can also build the binaries from source.
 
