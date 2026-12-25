@@ -20,17 +20,15 @@ startup admission, write refusal and read validation requirements below.
 
 ## 1. Scope and review baseline
 
-The product authority is the 2026-12-20 FS checkout's
-`claude-notes/drive9-published-fs-proposal.md` (A1–A13). The wire authority is
-`.sisyphus/plans/drive9-published-fs-shared-contracts.md` (D0, D1–D7).
-`.sisyphus/plans/drive9-published-fs-implementation-plan.md` §§2.2–2.3 and
-5.1 assign the work and define the comparison. These are local FS documents.
+The product authority is the Published FS proposal (A1–A13). The wire
+authority is the shared Published FS contract (D0, D1–D7), and the paired
+implementation plan §§2.2–2.3 and 5.1 define the work and comparison.
 The tables below specify what this client consumes and how to verify it.
 Resolve any contract change jointly in D0 first.
 
-Line references describe the reviewed `codex/1195-published-fs` working tree
-at `5b9f0612` **including its uncommitted and untracked files**. References
-prefixed `FS/` describe the server working tree based on `45e127d5`.
+Line references describe the reviewed client working tree at `5b9f0612`
+**including its uncommitted and untracked files**. References marked
+"paired FS" describe the server working tree based on `45e127d5`.
 Neither commit alone identifies a candidate build. The previous document's
 completion claim is withdrawn. The 2026-12-18 snapshot reported a build,
 lint and selected Go/JS checks, FUSE compilation only, cache timing and
@@ -159,7 +157,7 @@ for a transition that did not take effect. Preserve Migration's drain
 and snapshot/COW.
 
 **Isolation order (V1-O).** Keep existing cluster-loss confirmation.
-In `FS/pkg/meta/db_pool_orphan.go:85–135` include `publishing` in both
+In the paired FS `pkg/meta/db_pool_orphan.go:85–135`, include `publishing` in both
 the locking selection and failure update, exclude `published` from
 both, and align cache eviction with affected tenants. Preserve pool
 identity checks, Placement transition to deleting, capacity reset and
@@ -391,8 +389,8 @@ Admin Delete rights. Ordinary Restore retains its existing behavior.
 **Retained B and DELETE (V4-D).** Authenticate each request as usual.
 Invalid credentials fail without revealing B. Preserve the real entry
 point through the shared delete handler, including data-plane DELETE
-without Acquire (`FS/pkg/server/auth.go:902,1116–1119` and
-`tenant_delete.go:102–149`). Before any destructive step use the
+without Acquire (paired FS `pkg/server/auth.go:902,1116–1119` and
+`pkg/server/tenant_delete.go:102–149`). Before any destructive step use the
 existing transaction and D3.1 lock order to reread B, R, Placement,
 Namespace and Job and verify who owns the disposition. Key revocation,
 cached authorization, delayed first delivery and `failed` alone are
@@ -445,8 +443,8 @@ existing flags and can generate a new UUID when the operator deliberately
 starts a new create.
 
 Reuse the existing effective-name fallback and uniqueness check
-(`FS/pkg/meta/meta.go:4702–4722`) and ordinary Shared quota accounting
-(`FS/pkg/meta/tidbcloud_free_quota.go:63–94`). Verify both independently
+(paired FS `pkg/meta/meta.go:4702–4722`) and ordinary Shared quota accounting
+(paired FS `pkg/meta/tidbcloud_free_quota.go:63–94`). Verify both independently
 under V3/V4.
 
 ### 2.5 C1 implementation points
@@ -484,14 +482,14 @@ under V3/V4.
   credentials and redirect refusal. Tighten `pkg/client/admin_tenants.go:163–301`
   for exact statuses, IDs, kind and credential checks. Keep the ordinary
   branch at `:135–160` and the archive APIs intact.
-- The reviewed FS snapshot compares creators at
-  `FS/pkg/server/admin_tenant_clone.go:266–296` and
-  `FS/pkg/server/admin_tenant_clone_job.go:50–59`. F3a replaces the split
-  acceptance and provisioning at `FS/pkg/server/admin_tenant_clone.go:152–246`
+- The reviewed paired FS snapshot compares creators at
+  `pkg/server/admin_tenant_clone.go:266–296` and
+  `pkg/server/admin_tenant_clone_job.go:50–59`. F3a replaces the split
+  acceptance and provisioning at `pkg/server/admin_tenant_clone.go:152–246`
   with §2.4's single commit. F3b owns terminal and stale decisions in
-  `FS/pkg/meta/tenant_clone.go` and `FS/pkg/meta/backup_queue.go`. Keep the
+  `pkg/meta/tenant_clone.go` and `pkg/meta/backup_queue.go`. Keep the
   existing automatic versus operator distinction in
-  `FS/pkg/meta/db_pool.go:1876–1896`. Use D0 D2–D3 for paired fixtures.
+  `pkg/meta/db_pool.go:1876–1896`. Use D0 D2–D3 for paired fixtures.
   These changes require no client placement selector, Job API or grant.
 
 ## 3. C2a Original drive, new mount and running mount
@@ -510,7 +508,7 @@ open the switch journal and process prior operations
    principal. Use a fresh `GET /v1/status` with the existing five-second
    budget. FS authenticates then reads the authoritative tenant row and
    derives status and capabilities from it. Failure must not yield cached
-   active (`FS/pkg/server/server.go:3465–3488,3530–3541`).
+   active (paired FS `pkg/server/server.go:3465–3488,3530–3541`).
 2. Reuse the successful response to initialize the new client's capability
    cache once. Share the existing validation and cache population in
    `pkg/client/client.go:686–716` with the fresh fetch at `:719–745,788–797`.
@@ -733,7 +731,7 @@ authorizes a remote read.
 
 **Fix ordinary LIST fallback.** The fallback at `published_bindings.go:145–150`
 currently sends `/src/runtime?list=1`. FS requires `/src/runtime/?list=1`
-for a non-root ordinary list (`FS/pkg/server/published_fs_read.go:331–336`).
+for a non-root ordinary list (paired FS `pkg/server/published_fs_read.go:331–336`).
 Use `pathutil.CanonicalizeDir` only for this published ordinary LIST.
 Preserve the exact lookup path and query mode on continuations. Never move
 an `after` cursor between modes. Correct the mock at
@@ -857,10 +855,10 @@ all object GETs. Check `read_context.go:108–196,205–279`,
 `extent_v2.go:161–257,295–421,454–518,1687–1765` and
 `pkg/fuse/binding_extent_read.go:60–197`.
 
-**F4 dependency.** The reviewed server still selects `StreamOnly`, bypasses
+**F4 dependency.** The reviewed paired FS server still selects `StreamOnly`, bypasses
 the plan, proxies Single and keys sibling batching on `PublishedRoot`
-(`FS/pkg/server/server.go:3740,3787–3789,3929–3939,5129–5135`). It also
-registers `leasePublishedRead` (`FS/pkg/server/published_fs_auth.go:164`).
+(`pkg/server/server.go:3740,3787–3789,3929–3939,5129–5135`). It also
+registers `leasePublishedRead` (`pkg/server/published_fs_auth.go:164`).
 S1–S3 must land together. Keep backend references, P2, archive, write and
 maintenance protections. Ordinary reads require no DB read lease, grace
 period or instant revocation of already issued URLs or local bytes. FS must
@@ -1443,7 +1441,7 @@ Worker queues. Match region, architecture, storage layout, topology,
 concurrency, memory budgets and warmup. Collect expected path, mode, size,
 link and per-file and seeded-range digests independently at publication.
 
-Reproduce the Guest defaults from `FS/pkg/microvmagent/mount_linux.go:112–151`
+Reproduce the Guest defaults from the paired FS `pkg/microvmagent/mount_linux.go:112–151`
 and `agentcore_linux.go:39–72`. Run the foreground mount in its own
 process. After readiness, bind with §4.1 or the baseline's `fs layer bind`.
 

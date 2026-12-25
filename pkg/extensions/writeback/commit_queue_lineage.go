@@ -576,6 +576,11 @@ func (cq *CommitQueue) commitGrownPayload(ctx context.Context, entry *CommitEntr
 }
 
 func (cq *CommitQueue) finishResolveFailure(ctx context.Context, entry *CommitEntry, err error) {
+	if isFSReadOnlyError(err) {
+		cq.refusal.note(err, cq.OnReadOnly)
+		cq.holdRefused(entry, err)
+		return
+	}
 	if cq.isEntryCanceled(entry) || ctx.Err() != nil {
 		// Cancellation preserves owned staging for retry; it is not a content conflict.
 		cq.removeFromQueue(entry)

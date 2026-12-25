@@ -1485,6 +1485,9 @@ func (w *Writeback) Stop(ctx context.Context) error {
 			stopErr = w.queue.unsettledPublication()
 		}
 	}
+	if stopErr == nil && w.uploader != nil {
+		stopErr = w.uploader.unsettledError()
+	}
 	if w.asyncNS != nil {
 		w.asyncNS.Stop()
 	}

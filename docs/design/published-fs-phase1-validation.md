@@ -56,8 +56,8 @@ For 1,302 VM inputs the sorted sha256sum manifest hashes are
 before and `0629cfba0910c7766d015372ad5a25bc06ce33213c669d1800bd1e2ca93ffb1f`
 after. Later test-only additions did not change the measured binary.
 
-On esp-emu-test-ap-southeast-1 use Rex Remote Session, the existing G/D
-fixture, read-only D, coding-agent, a fresh local overlay and cache, no
+On a Linux x86-64 test VM, use a remote terminal session with the existing
+G/D fixture, read-only D, coding-agent, a fresh local overlay and cache, no
 readdir prefetch, and G bound at /deps/bench. A temporary Go build overlay
 timestamped reset delivery, attribute hits, pin reuse, block hits and HTTP
 responses. Hold the first reset until before Bind or after the first
@@ -106,13 +106,13 @@ not establish continuing server authorization.
 
 ## X1 client rerun
 
-The final Rex run on esp-emu-test used `/home/ubuntu/pfs-cli-1195-x1-1797767787462-final`.
+The final validation run used a temporary working directory on a Linux x86-64 test VM.
 All 1,300 selected local files matched the VM manifest
 `b8a9f880cece0c9f4f03d18f4a8243159d3da59acf20969eb3f89e2bffac9345`.
 The Linux binary SHA-256 was
 `e52ca60f2efc4b3b2ceb9ef4c8e2db82b31bd2c667a333cb4244b58988f45551`.
 The first compile exposed a stale MountOptions assignment. It was removed
-before the full rerun. All four final Rex sessions exited zero.
+before the full rerun. All four final remote test sessions exited zero.
 
 | Evidence | Coverage |
 |---|---|
@@ -147,8 +147,8 @@ The manifest covers Go sources, module files, the Makefile, the CLI update
 verification key and client testdata. The Linux CLI SHA-256 is
 `714db84967cc8fcad8c5812e5b7328844e3dc7d8e35854d3e5198455622b2783`.
 JavaScript was checked separately. All FUSE tests, compiled CLI process
-probes and real mounts ran on esp-emu-test in us-west-2 through Rex.
-The run directory is `/home/ubuntu/pfs-cli-1195-v7-1797765920356`.
+probes and real mounts ran on a Linux x86-64 test VM. The run directory was
+a temporary path on that VM.
 
 | V7extra failure | Contract and correction |
 |---|---|

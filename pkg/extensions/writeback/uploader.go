@@ -330,14 +330,7 @@ func (u *WriteBackUploader) WaitIdle(ctx context.Context) error {
 	for {
 		queued, inFlight := u.PendingStats()
 		if queued == 0 && inFlight == 0 {
-			if u.refusal != nil && u.cache != nil {
-				if blocked := u.refusal.blocked(); blocked != nil {
-					if count, _, _ := u.cache.PendingSummary(); count > 0 {
-						return blocked
-					}
-				}
-			}
-			return nil
+			return u.unsettledError()
 		}
 		select {
 		case <-ctx.Done():
@@ -345,6 +338,20 @@ func (u *WriteBackUploader) WaitIdle(ctx context.Context) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+func (u *WriteBackUploader) unsettledError() error {
+	if u == nil || u.refusal == nil || u.cache == nil {
+		return nil
+	}
+	blocked := u.refusal.blocked()
+	if blocked == nil {
+		return nil
+	}
+	if count, _, _ := u.cache.PendingSummary(); count > 0 {
+		return blocked
+	}
+	return nil
 }
 
 func (u *WriteBackUploader) isSelfFenced() bool {

@@ -79,6 +79,13 @@ func (s *mountViewSwitch) finishPendingLocked(ctx context.Context, opID string) 
 		}
 		s.outgoingStopped = true
 	}
+	if !s.pendingInstalled && mountRuntimeReadOnly(&s.cfg) && s.pendingTarget != nil &&
+		(s.pendingTarget.writeback != nil || s.pendingTarget.staging != nil) {
+		if err := s.pendingTarget.stop(ctx); err != nil {
+			return s.recoveringResp(dec, err)
+		}
+		s.pendingTarget = nil
+	}
 	if s.pendingTarget == nil {
 		rt, berr := s.buildRuntime(ctx, dec.Target, targetLease)
 		if berr != nil {

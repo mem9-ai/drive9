@@ -578,7 +578,7 @@ func (s *mountViewSwitch) executeSwitchPrecheckedLocked(
 		baseRoot = canonBase
 		targetInfo = info
 
-		if !s.cfg.ReadOnly {
+		if !mountRuntimeReadOnly(&s.cfg) {
 			if info.Fence%2 == 1 && !info.MountExpired {
 				return switchErrResp(req, viewprotocol.CodeLayerMountConflict, "CONFLICT",
 					fmt.Errorf("layer %s already has an active exclusive mount lease", info.LayerID))
@@ -659,12 +659,13 @@ func (s *mountViewSwitch) executeSwitchPrecheckedLocked(
 		return classifyPreDecisionError(req, cause)
 	}
 
-	targetBinding := mountstate.SwitchBinding{ReadOnly: s.cfg.ReadOnly}
+	readOnly := mountRuntimeReadOnly(&s.cfg)
+	targetBinding := mountstate.SwitchBinding{ReadOnly: readOnly}
 	var newLease *layerMountBinding
 	if !isMain {
 		targetBinding.LayerID = targetInfo.LayerID
 		targetBinding.BaseRootPath = baseRoot
-		if !s.cfg.ReadOnly {
+		if !readOnly {
 			if ierr := s.journal.AppendBindIntent(mountstate.PendingUnbind{
 				LayerID:     targetInfo.LayerID,
 				MountID:     snap.MountID,

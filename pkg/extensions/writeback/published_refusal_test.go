@@ -1,6 +1,7 @@
 package writeback
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -122,6 +123,186 @@ func TestPublishedRefusalQueueRetainsPendingForRemount(t *testing.T) {
 	}
 }
 
+func TestPublishedRefusalConflictResolutionRetainsPending(t *testing.T) {
+	const path = "/conflict-readonly"
+	var puts, stats, reads, notified atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			stats.Add(1)
+			w.Header().Set("X-Dat9-Revision", "10")
+			w.Header().Set("Content-Length", "12")
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			reads.Add(1)
+			_, _ = w.Write([]byte("server-data!"))
+		case http.MethodPut:
+			if puts.Add(1) == 1 {
+				http.Error(w, `{"error":"revision conflict"}`, http.StatusConflict)
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprint(w, `{"code":"FS_READ_ONLY","error":"frozen"}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	shadow, err := staging.NewShadowStoreWithQuota(t.TempDir(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shadow.Close()
+	pending, err := staging.NewPendingIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shadow.WriteFull(path, []byte("local-data!"), 5); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pending.PutWithBaseRev(path, 12, staging.PendingOverwrite, 5); err != nil {
+		t.Fatal(err)
+	}
+	cq := NewCommitQueue(newTestClient(srv.URL), shadow, pending, nil, 1, 8)
+	defer cq.DrainAll()
+	cq.OnReadOnly = func(error) { notified.Add(1) }
+	if err := cq.Enqueue(attachTestStagingGens(shadow, pending, &CommitEntry{
+		Path: path, BaseRev: 5, Size: 12, Kind: staging.PendingOverwrite,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := cq.WaitIdle(ctx); !isFSReadOnlyError(err) {
+		t.Fatalf("WaitIdle = %v, want FS_READ_ONLY", err)
+	}
+	if err := cq.WaitPathOutcome(path, time.Second); !isFSReadOnlyError(err) {
+		t.Fatalf("WaitPathOutcome = %v, want FS_READ_ONLY", err)
+	}
+	if puts.Load() != 2 || stats.Load() != 1 || reads.Load() != 1 || notified.Load() != 1 {
+		t.Fatalf("PUT=%d HEAD=%d GET=%d notified=%d", puts.Load(), stats.Load(), reads.Load(), notified.Load())
+	}
+	meta, ok := pending.GetMeta(path)
+	if !ok || meta.Kind != staging.PendingOverwrite || !shadow.Has(path) {
+		t.Fatalf("pending meta=%+v ok=%v shadow=%v, want preserved overwrite", meta, ok, shadow.Has(path))
+	}
+}
+
+func TestPublishedRefusalGrowthResolutionRetainsPending(t *testing.T) {
+	const path = "/grown-readonly"
+	const headerSnapshot = "header-snapshot"
+	const grownSnapshot = "grown-snapshot"
+	header := bytes.Repeat([]byte("H"), 4096)
+	grown := append(append([]byte(nil), header...), bytes.Repeat([]byte("G"), 8192)...)
+	var puts, heads, gets, notified atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/fs"+path {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		switch r.Method {
+		case http.MethodPut:
+			body := new(bytes.Buffer)
+			if _, err := body.ReadFrom(r.Body); err != nil {
+				t.Errorf("read PUT body: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			puts.Add(1)
+			if bytes.Equal(body.Bytes(), header) {
+				_, _ = fmt.Fprint(w, `{"revision":1}`)
+				return
+			}
+			if r.Header.Get("X-Dat9-Expected-Revision") == "0" {
+				http.Error(w, `{"error":"revision conflict"}`, http.StatusConflict)
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprint(w, `{"code":"FS_READ_ONLY","error":"frozen"}`)
+		case http.MethodHead:
+			heads.Add(1)
+			w.Header().Set("X-Dat9-Revision", "1")
+			w.Header().Set("Content-Length", fmt.Sprint(len(header)))
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			gets.Add(1)
+			_, _ = w.Write(header)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	shadow, err := staging.NewShadowStoreWithQuota(t.TempDir(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shadow.Close()
+	pending, err := staging.NewPendingIndex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newTestClient(srv.URL)
+	c.SetSmallFileThresholdForTests(1 << 20)
+	cq := NewCommitQueue(c, shadow, pending, nil, 1, 8)
+	defer cq.DrainAll()
+	cq.OnReadOnly = func(error) { notified.Add(1) }
+
+	if err := shadow.WriteFull(path, header, 0); err != nil {
+		t.Fatal(err)
+	}
+	headerPending, err := pending.PutWithBaseRevAndModeAndLineage(path, int64(len(header)), staging.PendingNew, 0, 0, false, headerSnapshot, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cq.Enqueue(&CommitEntry{
+		Path: path, BaseRev: 0, PayloadBaseRev: 0, PayloadBaseRevSet: true,
+		Size: int64(len(header)), Kind: staging.PendingNew, MutationSeq: 1,
+		ShadowGen: shadow.ActiveGeneration(path), PendingIndexGen: headerPending,
+		SnapshotID: headerSnapshot, liveLineageProof: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := cq.WaitIdle(ctx); err != nil {
+		t.Fatalf("first WaitIdle = %v", err)
+	}
+
+	if err := shadow.WriteFull(path, grown, 0); err != nil {
+		t.Fatal(err)
+	}
+	grownPending, err := pending.PutWithBaseRevAndModeAndLineage(path, int64(len(grown)), staging.PendingNew, 0, 0, false, grownSnapshot, headerSnapshot, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cq.Enqueue(&CommitEntry{
+		Path: path, BaseRev: 0, PayloadBaseRev: 0, PayloadBaseRevSet: true,
+		Size: int64(len(grown)), Kind: staging.PendingNew, MutationSeq: 2,
+		ShadowGen: shadow.ActiveGeneration(path), PendingIndexGen: grownPending,
+		SnapshotID: grownSnapshot, ParentSnapshotID: headerSnapshot, liveLineageProof: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cq.WaitIdle(ctx); !isFSReadOnlyError(err) {
+		t.Fatalf("grown WaitIdle = %v, want FS_READ_ONLY", err)
+	}
+	if err := cq.WaitPathOutcome(path, time.Second); !isFSReadOnlyError(err) {
+		t.Fatalf("WaitPathOutcome = %v, want FS_READ_ONLY", err)
+	}
+	if puts.Load() != 3 || heads.Load() != 1 || gets.Load() != 1 || notified.Load() != 1 {
+		t.Fatalf("PUT=%d HEAD=%d GET=%d notified=%d", puts.Load(), heads.Load(), gets.Load(), notified.Load())
+	}
+	meta, ok := pending.GetMeta(path)
+	if !ok || meta.Kind != staging.PendingNew || !shadow.Has(path) {
+		t.Fatalf("pending meta=%+v ok=%v shadow=%v, want preserved create", meta, ok, shadow.Has(path))
+	}
+}
+
 func TestPublishedRefusalUploaderRetainsCache(t *testing.T) {
 	const path = "/readonly"
 	var puts, statusGets, notified atomic.Int32
@@ -171,7 +352,12 @@ func TestPublishedRefusalUploaderRetainsCache(t *testing.T) {
 	if data, ok := cache.Get(path); !ok || string(data) != "preserve me" {
 		t.Fatalf("cache = %q %v, want preserved", data, ok)
 	}
-	u.DrainAll()
+	if err := (&Writeback{uploader: u, queue: &CommitQueue{stopped: true}}).Stop(ctx); !isFSReadOnlyError(err) {
+		t.Fatalf("Stop = %v, want FS_READ_ONLY", err)
+	}
+	if data, ok := cache.Get(path); !ok || string(data) != "preserve me" {
+		t.Fatalf("cache after Stop = %q %v, want preserved", data, ok)
+	}
 }
 
 func TestPublishedRefusalBatchOwnership(t *testing.T) {
