@@ -3882,6 +3882,16 @@ func (cq *CommitQueue) onCommitPostUploadFailure(entry *CommitEntry, err error) 
 	refused := isFSReadOnlyError(err)
 	if refused {
 		cq.refusal.note(err, cq.OnReadOnly)
+		// The content already landed. Keep the local record for manual recovery,
+		// but prevent a fresh active mount from replaying it as PendingNew.
+		if cq.index != nil {
+			marked, merr := cq.index.MarkConflictIfGeneration(entry.Path, entry.PendingIndexGen)
+			if merr != nil {
+				safeLogPrintf("commit queue: failed to mark post-upload refusal for %s as conflict: %v", entry.Path, merr)
+			} else if !marked {
+				safeLogPrintf("commit queue: skipped post-upload conflict marker for %s; newer pending generation exists", entry.Path)
+			}
+		}
 		err = fmt.Errorf("%w: %w", errUnsettledMode, err)
 	}
 	// The DATA landed but the post-upload work (deferred chmod, tags) did
