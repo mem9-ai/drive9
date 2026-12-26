@@ -13,6 +13,8 @@ drive9 exec -e CI=1 -e GITHUB_TOKEN -t 20m -- make -j8 test
 The server must have remote exec enabled. Otherwise the command reports
 `remote exec is not enabled on this server`.
 
+To review files from two workers, [read both results in a fresh sandbox](multi-agent-workspace.md#read-both-results-in-a-fresh-sandbox).
+
 ## What to expect
 
 - **Where it runs.** Your whole drive is at `/workspace`. Inside a local
