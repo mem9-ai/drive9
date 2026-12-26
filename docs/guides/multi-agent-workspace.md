@@ -38,6 +38,9 @@ that directory already exists. Create it once on the coordinator.
 drive9 fs mkdir :/checks-42
 ```
 
+If the server reports that the workspace is still provisioning, wait a few
+seconds and rerun `drive9 fs mkdir :/checks-42`.
+
 ## Hand off test results without FUSE
 
 These commands use sample test results. Run the first line as the API agent
@@ -79,7 +82,6 @@ Leave `--exclusive` off whenever another mount or API client can write.
 In sandbox A, mount the directory and save the API result.
 
 ```bash
-mkdir ./api-work &&
 drive9 mount --mode=fuse :/checks-42 ./api-work &&
 printf 'api: 12 passed\n' > ./api-work/api.txt &&
 drive9 mount drain ./api-work
@@ -89,7 +91,6 @@ Leave A mounted. In sandbox B, use a different mount point for the same
 remote directory.
 
 ```bash
-mkdir ./web-work &&
 drive9 mount --mode=fuse :/checks-42 ./web-work &&
 printf 'web: 1 failed (checkout)\n' > ./web-work/web.txt &&
 drive9 mount drain ./web-work
@@ -106,19 +107,18 @@ Keep results outside local-only paths such as dependency caches.
 
 ## Read both results in a fresh sandbox
 
-If your server enables [remote execution](runtime-exec.md), run the review
-on Drive9. The command below requests a fresh sandbox with a read-only
-workspace. Expect the same two lines.
+A fresh sandbox mounts the whole drive. A path-scoped token cannot start
+one, even with `--read-only`. If you have a scoped token, use the
+[two `drive9 fs cat` commands](#hand-off-test-results-without-fuse)
+to read the files directly.
+
+If your server enables [remote execution](runtime-exec.md), a trusted
+coordinator with an owner API key can run this command after both uploads
+or drains finish. Expect the same two lines.
 
 ```bash
 drive9 exec --fresh --read-only -w checks-42 -- cat api.txt web.txt
 ```
-
-The `-w` flag selects the remote working directory. It skips the upload of
-pending local edits. Use it after the uploads or drains complete. Only a
-local FUSE mount supports automatic directory detection when you omit `-w`.
-For WebDAV, pass `-w` explicitly. Drive9 keeps the files across runtimes.
-A fresh sandbox does not resume processes or recover model context.
 
 ## Isolate competing edits with LayerFS
 

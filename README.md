@@ -18,17 +18,12 @@ Mount the same directory in multiple sandboxes and keep the files when
 the sandboxes shut down. On servers with [remote execution](docs/guides/runtime-exec.md),
 run commands against the workspace with `drive9 exec`.
 
-[Try a multi-agent workspace](docs/guides/multi-agent-workspace.md).
-Two agents save their test results. A reviewer reads both files after the
-workers exit. Try the first example with just the CLI.
-
-For competing edits to the same file, use [LayerFS](#layerfs-attempts)
-to isolate each attempt and check for conflicts when you merge.
-
-For a handoff between two FUSE sandboxes, use the same Drive9 workspace
-in both. Start with an existing remote directory named `:/repo`.
+[Hand off test results between agents](docs/guides/multi-agent-workspace.md)
+with just the CLI, or use [LayerFS](#layerfs-attempts) to isolate competing
+edits and check for conflicts at merge time.
 
 ```bash
+# Use the same drive with an existing :/repo directory in both sandboxes.
 # Sandbox A mounts the workspace and starts working.
 drive9 mount --mode=fuse :/repo ./work &&
 mkdir -p ./work/notes &&
@@ -315,7 +310,7 @@ Simulate a sandbox handoff:
 ```bash
 # Sandbox A
 printf 'notes from run 42\n' > ~/drive9/run-42.txt
-bin/drive9 umount ~/drive9
+bin/drive9 umount --require-drain ~/drive9
 
 # Sandbox B
 bin/drive9 mount --mode=fuse :/ ~/drive9
