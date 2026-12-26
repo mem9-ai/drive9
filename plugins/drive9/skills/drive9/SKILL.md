@@ -40,7 +40,7 @@ drive9 mcp
 Optional safety flags:
 
 - `--context <name>`: pin to a specific owner or `fs_scoped` context
-- `--root <dir>`: client-side convenience path prefix for trusted agents (for example `/workspace`); server-side symlinks follow server resolution, so always require an `fs_scoped` token (`drive9 token issue`) for server-enforced isolation of untrusted subagents
+- `--root <dir>`: client-side convenience path prefix for trusted specialized subagents (for example `/workspace`); it is not server-enforced authorization and retains owner credentials under an owner context. Always require an `fs_scoped` token (`drive9 token issue`) for untrusted subagents
 - `--read-only`: expose only the 5 read-only tools (`drive9_ls`, `drive9_stat`, `drive9_read`, `drive9_grep`, `drive9_find`)
 - `--max-read-bytes <n>`: default and maximum byte cap enforced on every `drive9_read` call (default `262144`)
 
@@ -78,7 +78,7 @@ drive9 fs find / -name "*.md" -tag topic=pricing
 Mount a persistent Drive9 workspace locally or inside multiple sandboxes simultaneously. Linux defaults to FUSE; macOS and Windows default to WebDAV unless `--mode=fuse` is specified on macOS (with FUSE installed):
 
 ```bash
-# Linux FUSE mount (default) — multi-mount safe with SSE cache invalidation
+# Linux FUSE mount (default; on macOS with FUSE installed, add --mode=fuse)
 mkdir -p ~/drive9-workspace
 drive9 mount :/ ~/drive9-workspace
 
@@ -86,13 +86,17 @@ drive9 mount :/ ~/drive9-workspace
 drive9 mount drain ~/drive9-workspace
 drive9 umount --require-drain ~/drive9-workspace
 
-# Default macOS / Windows WebDAV mount (no writeback drain command needed)
+# Default macOS WebDAV mount (no writeback drain command needed)
 drive9 mount :/ ~/drive9-workspace
 drive9 umount ~/drive9-workspace
+
+# Default Windows WebDAV mount (requires a drive letter such as X:)
+drive9 mount :/ X:
+drive9 umount X:
 ```
 
 - **Default shared mode (`--exclusive=false`)**: Safe when a laptop mount, cloud sandboxes, and out-of-band `drive9 fs` / MCP / SDK calls share the same workspace. Best for human-agent handoffs and parallel workers writing to disjoint subdirectories (e.g. `:/runs/job-1/worker-a/`, `:/runs/job-1/worker-b/`). Concurrent edits to the exact same file do not auto-merge.
-- **Read-only & sole-writer flags**: Pass `--read-only` for pure reader sandboxes; pass `--exclusive` (FUSE only) only when a single FUSE mount is guaranteed to be the sole writer with no external API/CLI mutations.
+- **Read-only & sole-writer flags (FUSE only)**: Pass `--read-only` for pure reader sandboxes on FUSE mounts (Linux default, or macOS with `--mode=fuse` and FUSE installed; default macOS/Windows WebDAV rejects `--read-only`). Pass `--exclusive` (FUSE only) only when a single FUSE mount is guaranteed to be the sole writer with no external API/CLI mutations.
 
 ## Multi-Agent Collaboration: LayerFS Branches & Scoped Handoffs
 
@@ -116,27 +120,32 @@ drive9 fs layer rm agent-b
 
 ### 2. Least-privilege cross-agent handoff (`drive9 token issue`)
 
-Mint a short-lived, path-scoped `fs_scoped` token when handing a workspace subtree to another agent or container. Redirect `--print` to a mode `0600` file so bearer tokens never appear in agent tool transcripts:
+Mint a short-lived, path-scoped `fs_scoped` token when handing a workspace subtree to another agent or container. Write `--print` into a fresh private (`0700`) directory so bearer tokens never appear in tool stdout transcripts or inherit permissive permissions from an existing file:
 
 ```bash
-# Producer writes a 1-hour scoped token restricted to /project into a 0600 file
-(umask 077 && drive9 token issue --ttl 1h --allow /:pseudoroot --allow /project:read,list,write --print > /tmp/handoff.token)
+# Producer writes a 1-hour scoped token restricted to /project and notes the issuing server URL
+TOKEN_DIR="$(mktemp -d)" && chmod 700 "$TOKEN_DIR"
+(umask 077 && drive9 token issue --ttl 1h --allow /:pseudoroot --allow /project:read,list,write --print > "$TOKEN_DIR/handoff.token")
+drive9 ctx show --json   # share the "server" URL alongside handoff.token over a secret channel
 
-# Recipient configures and activates the scoped context on another machine/container
-drive9 ctx add --name handoff --server https://api.drive9.ai --api-key "$(cat /tmp/handoff.token)"
+# Recipient registers and activates the handoff context against the issuing server URL
+drive9 ctx add --name handoff --server "$SERVER_URL" --api-key "$(cat "$HANDOFF_TOKEN_FILE")"
 drive9 ctx use handoff
+drive9 fs ls :/project
 ```
+
+`ctx add` stores its local entry as `owner`-typed (`ctx list --scoped` omits `handoff`, and local expiry is not tracked), while the server still enforces the token's `fs_scoped` path/TTL permissions and rejects `drive9 exec --fresh` (`403`)—work within the allowed subtree via `drive9 fs` or `drive9 mcp`. Revoke from the recipient with `drive9 token revoke --api-key-file "$HANDOFF_TOKEN_FILE"`, or revoke by local name on the issuing machine.
 
 ### 3. Atomic multi-file staging in SDKs (`client.transaction` / `Client.Transaction`)
 
-When building in TypeScript (`npm install drive9`, `v0.5.0+`) or Go (`github.com/mem9-ai/drive9/pkg/client`) and publishing multiple related files together, use `client.transaction(async (tx) => { ... })` (or `cli.Transaction(ctx, func(tx *client.Tx) error { ... })`). Staged mutations run on an isolated LayerFS view and commit in one server-side database transaction:
+When building in TypeScript (`npm install drive9`, `v0.5.0+`) or Go (`github.com/mem9-ai/drive9/pkg/client`) and publishing multiple related files together, use `client.transaction(async (tx) => { ... })` (or `cli.Transaction(ctx, func(ctx context.Context, tx *client.Tx) error { ... })`). Staged mutations run on an isolated LayerFS view and commit in one server-side database transaction:
 
-- Callback errors and `409 MERGE_CONFLICT` rejections (checked across modified paths and required parent directories) discard the entire batch before commit so partial files never leak onto `main`.
+- Callback errors and `409 MERGE_CONFLICT` rejections (checked across modified paths and required parent directories) never commit to `main` and trigger immediate Layer deletion (if cleanup deletion fails, a cleanup error is reported and the isolated Layer remains uncommitted until its server lease expires).
 - If a network timeout or 5xx occurs *after* merge dispatch, catch `isTransactionOutcomeUnknown(err)` (`client.IsTransactionOutcomeUnknown(err)` in Go) and inspect target files before retrying, because the server commit may already have succeeded. Read-only paths are not locked, and external non-`tx` side effects are not rolled back.
 
 ## Remote Workspace Execution (`drive9 exec`)
 
-When the connected Drive9 server has remote execution enabled, run commands in a disposable cloud executor/sandbox mounted against `/workspace`:
+When the connected Drive9 server has remote execution enabled (using workspace owner credentials), run commands in a disposable cloud executor/sandbox mounted against `/workspace`:
 
 ```bash
 # Inside a local Linux/macOS FUSE mount: omit -w to auto-drain local writeback and infer cwd
@@ -154,4 +163,4 @@ Note: Passing `-w <path>` targets the remote server path directly and skips loca
 
 - **Cross-session & cross-sandbox persistence**: Keep datasets, repos, build artifacts, and plans alive across ephemeral containers and agent handoffs.
 - **Parallel multi-agent workflows**: Use default shared mounts with disjoint subdirectories for map-reduce/research fan-out, and `drive9 fs layer` branches when agents edit overlapping files.
-- **Least-privilege delegation**: Always require server-enforced `fs_scoped` tokens (`drive9 token issue`) for untrusted subagents or external containers; use `drive9 mcp --root <dir> [--read-only]` as a convenience path restriction for trusted specialized subagents.
+- **Least-privilege delegation**: Always require server-enforced `fs_scoped` tokens (`drive9 token issue`) for untrusted subagents or external containers; `--root <dir>` on `drive9 mcp` is a client-side convenience prefix for trusted specialized subagents only, not an isolation boundary.
