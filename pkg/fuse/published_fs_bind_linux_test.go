@@ -832,6 +832,53 @@ func TestInodePublishedFSBindKernel(t *testing.T) {
 		assertKernelFile(t, filepath.Join(stack.mp, "deps/go/tool.txt"), "published-A")
 	})
 
+	t.Run("first lookup reuses only its own verified root", func(t *testing.T) {
+		stack := newPublishedKernelStack(t, nil)
+		const path = "/.deps"
+		check := func(want int32, mode os.FileMode) uint64 {
+			t.Helper()
+			info, err := os.Stat(filepath.Join(stack.mp, path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != mode {
+				t.Fatalf("root mode = %o, want %o", info.Mode().Perm(), mode)
+			}
+			if caps, attrs := stack.mock.publishedCaps.Load(), stack.mock.publishedGetAttrs.Load(); caps != want || attrs != want {
+				t.Fatalf("after lookup: capabilities=%d getattr=%d, want %d each", caps, attrs, want)
+			}
+			return info.Sys().(*syscall.Stat_t).Ino
+		}
+		setRoot := func(mode uint32) {
+			tree := newPublishedKernelTree()
+			tree.nodes["root"].attr.Mode = mode
+			stack.mock.mu.Lock()
+			stack.mock.published["drive_a"] = tree
+			stack.mock.mu.Unlock()
+		}
+		setRoot(0o751)
+		if err := stack.requestBind(path, "drive_a"); err != nil {
+			t.Fatal(err)
+		}
+		old := check(1, 0o751)
+		setRoot(0o711)
+		if err := stack.requestBind(path, "drive_a"); err != nil {
+			t.Fatal(err)
+		}
+		if check(2, 0o751) != old {
+			t.Fatal("repeat probe replaced the live target")
+		}
+		if err := stack.requestUnbind(path, "drive_a"); err != nil {
+			t.Fatal(err)
+		}
+		if err := stack.requestBind(path, "drive_a"); err != nil {
+			t.Fatal(err)
+		}
+		if check(3, 0o711) == old {
+			t.Fatal("rebind reused the retired target")
+		}
+	})
+
 	t.Run("Root.Stat skips unused parent attributes", func(t *testing.T) {
 		stack := newPublishedKernelStack(t, func(_ string, cfg *MountConfig) { cfg.AllowOther = true })
 		if err := stack.requestBind("/.deps", "drive_a"); err != nil {

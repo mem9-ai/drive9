@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/inofs"
@@ -606,7 +607,9 @@ func TestPublishedRemoteStartValidationAndRetry(t *testing.T) {
 				}
 				return publishedReply{}, false
 			})
-			rfs := s.newRemote(t, nil)
+			rfs := s.newRemote(t, func(cfg *Config) {
+				cfg.OnPublishedRoot = func(inofs.Attr, time.Time) { t.Error("invalid probe seeded the cache") }
+			})
 			err := rfs.Start(ctx)
 			if err == nil {
 				t.Fatal("Start succeeded with invalid root probe")
@@ -619,6 +622,22 @@ func TestPublishedRemoteStartValidationAndRetry(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("canceled root probe leaves no cached attributes", func(t *testing.T) {
+		s := newPublishedProbeServer(t)
+		probeCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		s.setNodeReply(func(string) (publishedReply, bool) {
+			cancel()
+			return okPublishedReply(validPublishedRoot()), true
+		})
+		rfs := s.newRemote(t, func(cfg *Config) {
+			cfg.OnPublishedRoot = func(inofs.Attr, time.Time) { t.Error("canceled probe seeded the cache") }
+		})
+		if err := rfs.Start(probeCtx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Start = %v, want cancellation", err)
+		}
+	})
 
 	t.Run("transient caps failure retries", func(t *testing.T) {
 		s := newPublishedProbeServer(t)

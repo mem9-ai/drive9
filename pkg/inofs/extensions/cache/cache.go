@@ -450,6 +450,14 @@ func (c *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	return attr, nil
 }
 
+// SeedPublishedRoot populates the ordinary attribute cache during target startup.
+// Time spent probing and installing the binding counts against the original TTL.
+func (c *FS) SeedPublishedRoot(root inofs.Attr, probeStart time.Time) {
+	if root.Ino == inofs.RootIno && root.Kind == inofs.KindDir {
+		c.putAttrIfNewer(root, probeStart)
+	}
+}
+
 func (c *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	now := time.Now()
 	if attr, ok := c.meta.getAttr(ino, now); ok {

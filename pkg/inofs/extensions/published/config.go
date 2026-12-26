@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -104,6 +105,8 @@ func (c Config) buildBranch(spec TargetSpec) (inofs.Filesystem, error) {
 	if spec.Client == nil {
 		return nil, errors.New("published: target requires a client")
 	}
+	// Start runs only after this target's cache has been constructed.
+	var branch *inofscache.FS
 	remoteFS, err := inofsremote.New(inofsremote.Config{
 		Client:     spec.Client,
 		RemoteRoot: "/",
@@ -113,6 +116,9 @@ func (c Config) buildBranch(spec TargetSpec) (inofs.Filesystem, error) {
 		DefaultUID: spec.DefaultUID,
 		DefaultGID: spec.DefaultGID,
 		Logger:     spec.Logger,
+		OnPublishedRoot: func(root inofs.Attr, start time.Time) {
+			branch.SeedPublishedRoot(root, start)
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -123,7 +129,8 @@ func (c Config) buildBranch(spec TargetSpec) (inofs.Filesystem, error) {
 	cacheCfg.Budget = spec.Budget
 	cacheCfg.Logger = spec.Logger
 	cacheCfg.DiskCacheDir = spec.CacheDir
-	return inofscache.New(remoteFS, cacheCfg), nil
+	branch = inofscache.New(remoteFS, cacheCfg)
+	return branch, nil
 }
 
 func targetCacheDir(base, scope, fsid string, generation uint64) string {

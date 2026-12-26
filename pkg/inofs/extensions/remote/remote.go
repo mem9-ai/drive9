@@ -403,8 +403,16 @@ func (f *FS) startPublished(ctx context.Context) error {
 		f.recordOp("stat", err, start, 0)
 		return mapped
 	}
+	// The transport may deliver a complete response concurrently with cancellation.
+	if err := ctx.Err(); err != nil {
+		f.recordOp("stat", err, start, 0)
+		return f.mapError(err)
+	}
 	f.recordOp("stat", nil, start, 0)
-	f.nodes.pinRoot(rootResp.Attr.NodeID, rootResp.Attr)
+	root := f.nodes.pinRoot(rootResp.Attr.NodeID, rootResp.Attr)
+	if f.cfg.OnPublishedRoot != nil {
+		f.cfg.OnPublishedRoot(root, start)
+	}
 	return nil
 }
 

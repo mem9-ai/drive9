@@ -12,6 +12,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/inofs"
 )
 
 const (
@@ -60,7 +61,9 @@ type Config struct {
 	// OnReadOnly is called synchronously when a Main mutation receives a server
 	// READ_ONLY error (including from a background writeback flush).
 	OnReadOnly func()
-	Logger     *zap.Logger
+	// OnPublishedRoot receives the verified root and start time of its getattr probe.
+	OnPublishedRoot func(inofs.Attr, time.Time)
+	Logger          *zap.Logger
 }
 
 func (c Config) withDefaults() Config {
