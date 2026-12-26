@@ -37,16 +37,16 @@ type nodeEntry struct {
 }
 
 type nodeMeta struct {
-	ino           uint64
-	nodeID        string
-	parentIno     uint64
-	kind          inofs.NodeKind
-	size          int64
+	ino              uint64
+	nodeID           string
+	parentIno        uint64
+	kind             inofs.NodeKind
+	size             int64
 	revision         int64
 	mode             uint32
 	explicitZeroMode bool
 	storageType      string
-	contentLayout string
+	contentLayout    string
 }
 
 type dentryHintKey struct {
@@ -428,6 +428,28 @@ func (t *nodeTable) updateRevision(ino uint64, revision, size int64) {
 	if size >= 0 {
 		entry.size = size
 	}
+}
+
+// updateExistingV2Attr refreshes metadata/revision for an already-tracked
+// node_id without allocating a new inode. Batch responses can carry optional
+// attrs without changing the existing BatchReader contract.
+func (t *nodeTable) updateExistingV2Attr(attr client.V2MetaAttr) (inofs.Attr, int64, bool) {
+	if attr.NodeID == "" {
+		return inofs.Attr{}, 0, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ino, ok := t.byNodeID[attr.NodeID]
+	if !ok {
+		return inofs.Attr{}, 0, false
+	}
+	entry := t.byIno[ino]
+	if entry == nil {
+		return inofs.Attr{}, 0, false
+	}
+	prevRev := entry.revision
+	entry.applyV2Attr(attr, false)
+	return t.toInofsAttr(entry), prevRev, true
 }
 
 func (t *nodeTable) forgetIno(ino uint64) {

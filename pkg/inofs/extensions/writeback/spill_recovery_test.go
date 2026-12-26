@@ -1503,7 +1503,7 @@ func TestStartRecoveryFailureCleansUpWithoutLeakingWorkers(t *testing.T) {
 
 	wb.bgMu.Lock()
 	started := wb.bgStarted
-	reclaimer := wb.reclaimerRegistered
+	reclaimer := wb.reclaimerToken != (membudget.ReclaimerToken{})
 	wb.bgMu.Unlock()
 	if started {
 		t.Fatalf("Start leaked background workers on Recover failure")

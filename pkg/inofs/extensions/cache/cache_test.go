@@ -1825,3 +1825,25 @@ func TestCacheStopIdempotentNilInnerAndCancelsBG(t *testing.T) {
 		t.Fatalf("second Stop: %v", err)
 	}
 }
+
+func TestCacheStopUnregistersOnlyOwnReclaimer(t *testing.T) {
+	ctx := context.Background()
+	budget := membudget.New(500, membudget.ModeEnforce, nil)
+	first := New(nil, Config{BlockSize: 4096, Budget: budget})
+	second := New(nil, Config{BlockSize: 4096, Budget: budget})
+	t.Cleanup(func() { _ = second.Stop(ctx) })
+
+	second.data.put(42, 0, 1, 400, make([]byte, 400), time.Now())
+	if got := budget.UsedBy(membudget.ClassReadCache); got != 400 {
+		t.Fatalf("read cache charge = %d, want 400", got)
+	}
+	if err := first.Stop(ctx); err != nil {
+		t.Fatalf("stop first: %v", err)
+	}
+	if err := budget.Acquire(membudget.ClassWriteBuffer, 500); err != nil {
+		t.Fatalf("second cache reclaimer was removed by first Stop: %v", err)
+	}
+	if second.data.hasBlock(42, 0) {
+		t.Fatal("second cache was not reclaimed")
+	}
+}

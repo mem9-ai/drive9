@@ -44,7 +44,8 @@ type ReadCache struct {
 	// budget, when set, is charged for the bytes this cache retains. A short
 	// budget degrades the cache (entries are not retained); it never fails
 	// the read that was being cached.
-	budget *membudget.Budget
+	budget         *membudget.Budget
+	reclaimerToken membudget.ReclaimerToken
 }
 
 // cacheEntry holds a single cached file's data and metadata.
@@ -95,12 +96,16 @@ func (rc *ReadCache) SetMemoryBudget(b *membudget.Budget) {
 		return
 	}
 	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.budget != nil {
+		rc.budget.UnregisterReclaimer(rc.reclaimerToken)
+	}
+	rc.reclaimerToken = membudget.ReclaimerToken{}
 	rc.budget = b
-	rc.mu.Unlock()
 	if b != nil {
 		// Cached read images are the cheapest bytes to give back when a
 		// write buffer needs room.
-		b.RegisterReclaimer(membudget.ClassReadCache, rc.ReclaimBytes)
+		rc.reclaimerToken = b.RegisterReclaimer(membudget.ClassReadCache, rc.ReclaimBytes)
 	}
 }
 

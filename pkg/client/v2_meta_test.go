@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -1162,7 +1163,10 @@ func TestV2MetaRejectedOnLayerBoundClientsAndWriteGuard(t *testing.T) {
 			{"V2MetaReadDir", true, func() error { _, e := c.V2MetaReadDir(ctx, V2MetaReadDirRequest{DirID: "root"}); return e }},
 			{"V2MetaReadLink", true, func() error { _, e := c.V2MetaReadLink(ctx, V2MetaReadLinkRequest{NodeID: "n1"}); return e }},
 			{"V2MetaReadPlan", true, func() error { _, e := c.V2MetaReadPlan(ctx, V2MetaReadPlanRequest{NodeID: "n1"}); return e }},
-			{"V2MetaBatchRead", true, func() error { _, e := c.V2MetaBatchRead(ctx, V2MetaBatchReadRequest{NodeIDs: []string{"n1"}}); return e }},
+			{"V2MetaBatchRead", true, func() error {
+				_, e := c.V2MetaBatchRead(ctx, V2MetaBatchReadRequest{NodeIDs: []string{"n1"}})
+				return e
+			}},
 			{"V2MetaFetchPresignedRange", true, func() error { _, e := c.V2MetaFetchPresignedRange(ctx, presignedBase+"/obj", nil, 0, 4); return e }},
 			{"V2MetaCreate", false, func() error { _, e := c.V2MetaCreate(ctx, V2MetaCreateRequest{ParentID: "root", Name: "a"}); return e }},
 			{"V2MetaBatchCreate", false, func() error { _, e := c.V2MetaBatchCreate(ctx, V2MetaBatchCreateRequest{}); return e }},
@@ -1256,4 +1260,341 @@ func TestV2MetaRejectedOnLayerBoundClientsAndWriteGuard(t *testing.T) {
 	if got := readHits.Load(); got != wantReads {
 		t.Fatalf("main guarded client issued %d HTTP requests, want %d (reads only)", got, wantReads)
 	}
+}
+
+func TestV2MetaPublishedWireAndResponseMeta(t *testing.T) {
+	const driveID = "drive_a"
+	seen := map[string]bool{}
+	sampleAttr := V2MetaAttr{NodeID: "n_file", Kind: V2MetaKindFile, Size: 4, Revision: 3, Mode: 0o644, Nlink: 1}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen[r.URL.Path] = true
+		if got := r.Header.Get("Authorization"); got != "Bearer key" {
+			t.Errorf("%s Authorization = %q, want Bearer key", r.URL.Path, got)
+		}
+		w.Header().Set(V2MetaPublishedFSIDHeader, driveID)
+		switch r.URL.Path {
+		case "/v2/meta/capabilities":
+			if r.URL.Query().Get("view") != string(V2MetaViewPublished) || r.URL.Query().Get("drive_id") != driveID {
+				t.Errorf("capabilities query = %q, want view=published&drive_id=%s", r.URL.RawQuery, driveID)
+			}
+			writeTestJSON(t, w, http.StatusOK, V2MetaCapabilitiesResponse{
+				DriveID: driveID, View: V2MetaView{Kind: V2MetaViewPublished, DriveID: driveID},
+				BaseRootPath: "/", SupportedViews: []string{string(V2MetaViewPublished)}, RootID: "root",
+				ReadOnly: true, PseudoRoots: []string{}, EventSeq: 7,
+			})
+		case "/v2/meta/lookup":
+			var req V2MetaLookupRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode lookup: %v", err)
+			}
+			assertPublishedView(t, req.View, driveID)
+			writeTestJSON(t, w, http.StatusOK, V2MetaLookupResponse{Attr: sampleAttr})
+		case "/v2/meta/getattr":
+			var req V2MetaGetAttrRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode getattr: %v", err)
+			}
+			assertPublishedView(t, req.View, driveID)
+			writeTestJSON(t, w, http.StatusOK, V2MetaGetAttrResponse{Attr: sampleAttr})
+		case "/v2/meta/readdir":
+			var req V2MetaReadDirRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode readdir: %v", err)
+			}
+			assertPublishedView(t, req.View, driveID)
+			writeTestJSON(t, w, http.StatusOK, V2MetaReadDirResponse{Entries: []V2MetaDirEntry{{Name: "f", NodeID: "n_file", Kind: V2MetaKindFile}}})
+		case "/v2/meta/readlink":
+			var req V2MetaReadLinkRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode readlink: %v", err)
+			}
+			assertPublishedView(t, req.View, driveID)
+			writeTestJSON(t, w, http.StatusOK, V2MetaReadLinkResponse{Target: "../target"})
+		case "/v2/meta/read-plan":
+			var req V2MetaReadPlanRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode read-plan: %v", err)
+			}
+			assertPublishedView(t, req.View, driveID)
+			writeTestJSON(t, w, http.StatusOK, V2MetaReadPlanResponse{Attr: sampleAttr, InlineDataBase64: "YWJjZA=="})
+		case "/v2/meta/batch-read":
+			var req V2MetaBatchReadRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode batch-read: %v", err)
+			}
+			assertPublishedView(t, req.View, driveID)
+			writeTestJSON(t, w, http.StatusOK, V2MetaBatchReadResponse{Items: []V2MetaBatchItem{{
+				NodeID: "n_file", Status: V2MetaBatchStatusOK, InlineDataBase64: "YWJjZA==", Revision: 3, Attr: &sampleAttr,
+			}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "key")
+	view := V2MetaView{Kind: V2MetaViewPublished, DriveID: driveID}
+	caps, err := c.V2MetaCapabilities(context.Background(), view)
+	if err != nil || !reflect.DeepEqual(caps.PublishedFSID, []string{driveID}) {
+		t.Fatalf("capabilities = (%+v, %v), want PublishedFSID [%s]", caps, err, driveID)
+	}
+	if _, err := c.V2MetaLookup(context.Background(), V2MetaLookupRequest{View: view, ParentID: "root", Name: "f"}); err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	getattr, err := c.V2MetaGetAttr(context.Background(), V2MetaGetAttrRequest{View: view, NodeID: "n_file"})
+	if err != nil || !reflect.DeepEqual(getattr.PublishedFSID, []string{driveID}) {
+		t.Fatalf("getattr = (%+v, %v)", getattr, err)
+	}
+	readdir, err := c.V2MetaReadDir(context.Background(), V2MetaReadDirRequest{View: view, DirID: "root"})
+	if err != nil || !reflect.DeepEqual(readdir.PublishedFSID, []string{driveID}) {
+		t.Fatalf("readdir = (%+v, %v)", readdir, err)
+	}
+	readlink, err := c.V2MetaReadLink(context.Background(), V2MetaReadLinkRequest{View: view, NodeID: "n_link"})
+	if err != nil || !reflect.DeepEqual(readlink.PublishedFSID, []string{driveID}) {
+		t.Fatalf("readlink = (%+v, %v)", readlink, err)
+	}
+	plan, err := c.V2MetaReadPlan(context.Background(), V2MetaReadPlanRequest{View: view, NodeID: "n_file", Length: 4})
+	if err != nil || !reflect.DeepEqual(plan.PublishedFSID, []string{driveID}) {
+		t.Fatalf("read-plan = (%+v, %v)", plan, err)
+	}
+	batch, err := c.V2MetaBatchRead(context.Background(), V2MetaBatchReadRequest{View: view, NodeIDs: []string{"n_file"}})
+	if err != nil || !reflect.DeepEqual(batch.PublishedFSID, []string{driveID}) {
+		t.Fatalf("batch-read = (%+v, %v)", batch, err)
+	}
+	if len(batch.Items) != 1 || batch.Items[0].Attr == nil || batch.Items[0].Attr.NodeID != "n_file" {
+		t.Fatalf("batch attrs = %+v", batch.Items)
+	}
+	for _, path := range []string{"/v2/meta/capabilities", "/v2/meta/lookup", "/v2/meta/getattr", "/v2/meta/readdir", "/v2/meta/readlink", "/v2/meta/read-plan", "/v2/meta/batch-read"} {
+		if !seen[path] {
+			t.Errorf("published wire did not call %s", path)
+		}
+	}
+
+	raw, err := json.Marshal(V2MetaLookupResponse{
+		V2MetaResponseMeta: V2MetaResponseMeta{PublishedFSID: []string{driveID}},
+		Attr:               V2MetaAttr{NodeID: "n_file"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "PublishedFSID") || strings.Contains(string(raw), "drive_a") {
+		t.Fatalf("response meta leaked into JSON: %s", raw)
+	}
+}
+
+func assertPublishedView(t *testing.T, view V2MetaView, wantDriveID string) {
+	t.Helper()
+	if view.Kind != V2MetaViewPublished || view.DriveID != wantDriveID {
+		t.Errorf("view = %+v, want published/%s", view, wantDriveID)
+	}
+}
+
+func validPublishedCapabilities(driveID string) *V2MetaCapabilitiesResponse {
+	return &V2MetaCapabilitiesResponse{
+		V2MetaResponseMeta: V2MetaResponseMeta{PublishedFSID: []string{driveID}},
+		DriveID:            driveID,
+		View:               V2MetaView{Kind: V2MetaViewPublished, DriveID: driveID},
+		BaseRootPath:       "/",
+		SupportedViews:     []string{string(V2MetaViewPublished)},
+		RootID:             "root",
+		ReadOnly:           true,
+		PseudoRoots:        []string{},
+		EventSeq:           1,
+	}
+}
+
+func TestV2MetaPublishedCapabilitiesAndRootValidation(t *testing.T) {
+	const driveID = "drive_a"
+	for _, tc := range []struct {
+		name   string
+		mutate func(*V2MetaCapabilitiesResponse)
+	}{
+		{"valid", func(*V2MetaCapabilitiesResponse) {}},
+		{"wrong drive_id", func(c *V2MetaCapabilitiesResponse) { c.DriveID = "other" }},
+		{"wrong view kind", func(c *V2MetaCapabilitiesResponse) { c.View.Kind = V2MetaViewMain }},
+		{"wrong view drive_id", func(c *V2MetaCapabilitiesResponse) { c.View.DriveID = "other" }},
+		{"wrong base root", func(c *V2MetaCapabilitiesResponse) { c.BaseRootPath = "/sub" }},
+		{"wrong root id", func(c *V2MetaCapabilitiesResponse) { c.RootID = "other" }},
+		{"not read only", func(c *V2MetaCapabilitiesResponse) { c.ReadOnly = false }},
+		{"missing supported view", func(c *V2MetaCapabilitiesResponse) { c.SupportedViews = []string{"main"} }},
+		{"non-empty pseudo roots", func(c *V2MetaCapabilitiesResponse) { c.PseudoRoots = []string{"/p"} }},
+		{"missing header", func(c *V2MetaCapabilitiesResponse) { c.PublishedFSID = nil }},
+		{"duplicate header", func(c *V2MetaCapabilitiesResponse) { c.PublishedFSID = []string{driveID, driveID} }},
+		{"wrong header", func(c *V2MetaCapabilitiesResponse) { c.PublishedFSID = []string{"other"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caps := validPublishedCapabilities(driveID)
+			tc.mutate(caps)
+			err := ValidateV2MetaPublishedCapabilities(caps, driveID)
+			if tc.name == "valid" {
+				if err != nil {
+					t.Fatalf("valid capabilities rejected: %v", err)
+				}
+				return
+			}
+			assertPublishedProtocolError(t, err)
+		})
+	}
+
+	validRoot := func() *V2MetaGetAttrResponse {
+		return &V2MetaGetAttrResponse{
+			V2MetaResponseMeta: V2MetaResponseMeta{PublishedFSID: []string{driveID}},
+			Attr:               V2MetaAttr{NodeID: "root", Kind: V2MetaKindDir},
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*V2MetaGetAttrResponse)
+	}{
+		{"valid", func(*V2MetaGetAttrResponse) {}},
+		{"not a dir", func(r *V2MetaGetAttrResponse) { r.Attr.Kind = V2MetaKindFile }},
+		{"wrong node id", func(r *V2MetaGetAttrResponse) { r.Attr.NodeID = "n1" }},
+		{"missing header", func(r *V2MetaGetAttrResponse) { r.PublishedFSID = nil }},
+		{"duplicate header", func(r *V2MetaGetAttrResponse) { r.PublishedFSID = []string{driveID, driveID} }},
+		{"wrong header", func(r *V2MetaGetAttrResponse) { r.PublishedFSID = []string{"other"} }},
+	} {
+		t.Run("root/"+tc.name, func(t *testing.T) {
+			resp := validRoot()
+			tc.mutate(resp)
+			err := ValidateV2MetaPublishedRoot(resp, driveID)
+			if tc.name == "valid" {
+				if err != nil {
+					t.Fatalf("valid root rejected: %v", err)
+				}
+				return
+			}
+			assertPublishedProtocolError(t, err)
+		})
+	}
+	if err := ValidateV2MetaPublishedHeader([]string{driveID}, driveID); err != nil {
+		t.Fatalf("valid header rejected: %v", err)
+	}
+	for _, values := range [][]string{nil, {}, {"other"}, {driveID, driveID}} {
+		assertPublishedProtocolError(t, ValidateV2MetaPublishedHeader(values, driveID))
+	}
+}
+
+func assertPublishedProtocolError(t *testing.T, err error) {
+	t.Helper()
+	var pe *PublishedError
+	if !errors.As(err, &pe) {
+		t.Fatalf("error = %T (%v), want *PublishedError", err, err)
+	}
+	if pe.Kind != PublishedErrorProtocol || pe.Errno != syscall.EIO {
+		t.Fatalf("PublishedError = %+v, want kind=protocol errno=EIO", pe)
+	}
+	if errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("protocol error must not match ENOENT: %v", err)
+	}
+}
+
+func publishedMetaErr(status int, code string, errno int, headers ...string) *V2MetaError {
+	return &V2MetaError{
+		StatusCode:    status,
+		Code:          code,
+		Errno:         errno,
+		Message:       "test error",
+		PublishedFSID: headers,
+	}
+}
+
+func TestV2MetaPublishedErrorClassification(t *testing.T) {
+	const driveID = "drive_a"
+	for _, tc := range []struct {
+		name       string
+		verified   bool
+		err        error
+		wantKind   PublishedErrorKind
+		wantErrno  syscall.Errno
+		wantENOENT bool
+	}{
+		{"unverified bare 404", false, publishedMetaErr(404, "", 0), PublishedErrorUnsupported, syscall.EIO, false},
+		{"unverified bare 400", false, publishedMetaErr(400, "", 0), PublishedErrorUnsupported, syscall.EIO, false},
+		{"unverified bare 501", false, publishedMetaErr(501, "", 0), PublishedErrorUnsupported, syscall.EIO, false},
+		{"unverified fs not found", false, publishedMetaErr(404, V2MetaErrCodePublishedFSNotFound, 2), PublishedErrorPermanent, syscall.EIO, false},
+		{"unverified path not found", false, publishedMetaErr(404, V2MetaErrCodePublishedPathNotFound, 2, driveID), PublishedErrorProtocol, syscall.EIO, false},
+		{"unverified unavailable", false, publishedMetaErr(503, V2MetaErrCodePublishedFSUnavailable, 11), PublishedErrorTransient, syscall.EAGAIN, false},
+		{"unverified rate limited", false, publishedMetaErr(429, "", 0), PublishedErrorTransient, syscall.EAGAIN, false},
+		{"unverified access denied", false, publishedMetaErr(403, V2MetaErrCodeAccessDenied, 13), PublishedErrorPermanent, syscall.EACCES, false},
+		{"unverified timeout", false, publishedMetaErr(504, V2MetaErrCodeTimeout, 110), PublishedErrorTransient, syscall.ETIMEDOUT, false},
+		{"verified path miss", true, publishedMetaErr(404, V2MetaErrCodePublishedPathNotFound, 2, driveID), PublishedErrorPermanent, syscall.ENOENT, true},
+		{"verified path miss missing header", true, publishedMetaErr(404, V2MetaErrCodePublishedPathNotFound, 2), PublishedErrorProtocol, syscall.EIO, false},
+		{"verified path miss duplicate header", true, publishedMetaErr(404, V2MetaErrCodePublishedPathNotFound, 2, driveID, driveID), PublishedErrorProtocol, syscall.EIO, false},
+		{"verified path miss wrong header", true, publishedMetaErr(404, V2MetaErrCodePublishedPathNotFound, 2, "other"), PublishedErrorProtocol, syscall.EIO, false},
+		{"verified fs not found", true, publishedMetaErr(404, V2MetaErrCodePublishedFSNotFound, 2), PublishedErrorPermanent, syscall.EIO, false},
+		{"verified invalid argument", true, publishedMetaErr(400, V2MetaErrCodeInvalidArgument, 22), PublishedErrorPermanent, syscall.EINVAL, false},
+		{"verified name too long", true, publishedMetaErr(400, V2MetaErrCodeNameTooLong, 36), PublishedErrorPermanent, syscall.ENAMETOOLONG, false},
+		{"verified not a directory", true, publishedMetaErr(409, V2MetaErrCodeNotADirectory, 20), PublishedErrorPermanent, syscall.ENOTDIR, false},
+		{"verified is a directory", true, publishedMetaErr(409, V2MetaErrCodeIsADirectory, 21), PublishedErrorPermanent, syscall.EISDIR, false},
+		{"verified revision conflict", true, publishedMetaErr(409, V2MetaErrCodeRevisionConflict, 11), PublishedErrorPermanent, syscall.EAGAIN, false},
+		{"verified range", true, publishedMetaErr(416, V2MetaErrCodeRangeNotSatisfiable, 22, driveID), PublishedErrorPermanent, syscall.ERANGE, false},
+		{"verified range missing header", true, publishedMetaErr(416, V2MetaErrCodeRangeNotSatisfiable, 22), PublishedErrorProtocol, syscall.EIO, false},
+		{"verified invalid argument wrong errno", true, publishedMetaErr(400, V2MetaErrCodeInvalidArgument, 99), PublishedErrorProtocol, syscall.EIO, false},
+		{"verified unlisted conflict", true, publishedMetaErr(409, V2MetaErrCodeLayoutConflict, 22), PublishedErrorProtocol, syscall.EIO, false},
+		{"verified read only", true, publishedMetaErr(403, V2MetaErrCodeReadOnly, 30), PublishedErrorPermanent, syscall.EROFS, false},
+		{"verified access denied", true, publishedMetaErr(403, V2MetaErrCodeAccessDenied, 13), PublishedErrorPermanent, syscall.EACCES, false},
+		{"verified unauthorized", true, publishedMetaErr(401, V2MetaErrCodeUnauthorized, 13), PublishedErrorPermanent, syscall.EACCES, false},
+		{"verified unavailable", true, publishedMetaErr(503, V2MetaErrCodePublishedFSUnavailable, 11), PublishedErrorTransient, syscall.EAGAIN, false},
+		{"verified internal", true, publishedMetaErr(500, V2MetaErrCodeInternal, 5), PublishedErrorTransient, syscall.EAGAIN, false},
+		{"verified canceled", true, publishedMetaErr(499, V2MetaErrCodeCanceled, 125), PublishedErrorTransient, syscall.ECANCELED, false},
+		{"verified timeout", true, publishedMetaErr(504, V2MetaErrCodeTimeout, 110), PublishedErrorTransient, syscall.ETIMEDOUT, false},
+		{"verified unexpected 404", true, publishedMetaErr(404, "OTHER", 2), PublishedErrorProtocol, syscall.EIO, false},
+		{"context canceled", true, context.Canceled, PublishedErrorTransient, syscall.ECANCELED, false},
+		{"context deadline", true, context.DeadlineExceeded, PublishedErrorTransient, syscall.ETIMEDOUT, false},
+		{"network timeout", true, &net.DNSError{Err: "timeout", IsTimeout: true}, PublishedErrorTransient, syscall.ETIMEDOUT, false},
+		{"network failure", true, &net.DNSError{Err: "dns"}, PublishedErrorTransient, syscall.EAGAIN, false},
+		{"protocol decode", true, &V2MetaProtocolError{Endpoint: "/v2/meta/getattr", Err: io.ErrUnexpectedEOF}, PublishedErrorProtocol, syscall.EIO, false},
+		{"unknown error", true, errors.New("boom"), PublishedErrorProtocol, syscall.EIO, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClassifyV2MetaPublishedError(tc.err, driveID, tc.verified)
+			var pe *PublishedError
+			if !errors.As(got, &pe) {
+				t.Fatalf("error = %T (%v), want *PublishedError", got, got)
+			}
+			if pe.Kind != tc.wantKind || pe.Errno != tc.wantErrno {
+				t.Fatalf("PublishedError = %+v, want kind=%s errno=%v", pe, tc.wantKind, tc.wantErrno)
+			}
+			if errors.Is(got, syscall.ENOENT) != tc.wantENOENT {
+				t.Fatalf("errors.Is(%v, ENOENT) = %v, want %v", got, errors.Is(got, syscall.ENOENT), tc.wantENOENT)
+			}
+		})
+	}
+
+	for _, raw := range []*V2MetaError{
+		publishedMetaErr(404, V2MetaErrCodePublishedFSNotFound, 2),
+		publishedMetaErr(404, V2MetaErrCodePublishedPathNotFound, 2, driveID),
+	} {
+		if errors.Is(raw, syscall.ENOENT) || IsV2MetaNotFound(raw) || IsV2MetaUnsupported(raw) {
+			t.Fatalf("raw published 404 leaked generic classification: %+v", raw)
+		}
+	}
+	if !IsV2MetaNotFound(&V2MetaError{StatusCode: 404, Message: "main miss"}) {
+		t.Fatal("generic main 404 IsV2MetaNotFound regressed")
+	}
+}
+
+func TestV2MetaPublishedHeaderCaptureOnError(t *testing.T) {
+	const driveID = "drive_a"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add(V2MetaPublishedFSIDHeader, driveID)
+		w.Header().Add(V2MetaPublishedFSIDHeader, "drive_b")
+		writeTestJSON(t, w, http.StatusNotFound, V2MetaErrorResponse{Code: V2MetaErrCodePublishedPathNotFound, Errno: 2, Message: "missing"})
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "key")
+	_, err := c.V2MetaGetAttr(context.Background(), V2MetaGetAttrRequest{
+		View: V2MetaView{Kind: V2MetaViewPublished, DriveID: driveID}, NodeID: "n1",
+	})
+	var me *V2MetaError
+	if !errors.As(err, &me) {
+		t.Fatalf("error = %T (%v), want *V2MetaError", err, err)
+	}
+	if !reflect.DeepEqual(me.PublishedFSID, []string{driveID, "drive_b"}) {
+		t.Fatalf("error PublishedFSID = %v, want raw duplicate header values", me.PublishedFSID)
+	}
+	classified := ClassifyV2MetaPublishedError(me, driveID, true)
+	assertPublishedProtocolError(t, classified)
 }

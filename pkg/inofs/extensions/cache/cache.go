@@ -26,10 +26,11 @@ const (
 type FS struct {
 	inofs.BaseFS
 
-	cfg    Config
-	meta   *metaCache
-	data   *dataCache
-	pinner inofs.InodePinner
+	cfg            Config
+	meta           *metaCache
+	data           *dataCache
+	pinner         inofs.InodePinner
+	reclaimerToken membudget.ReclaimerToken
 
 	cacheGen atomic.Uint64
 
@@ -86,7 +87,7 @@ func New(inner inofs.Filesystem, cfg Config) *FS {
 	c.extResetGen.Store(1)
 
 	if cfg.Budget != nil {
-		cfg.Budget.RegisterReclaimer(membudget.ClassReadCache, c.data.reclaim)
+		c.reclaimerToken = cfg.Budget.RegisterReclaimer(membudget.ClassReadCache, c.data.reclaim)
 	}
 
 	evSource := cfg.Events
@@ -1018,7 +1019,8 @@ func (c *FS) Stop(ctx context.Context) error {
 		c.dirPrefetch.reset()
 	}
 	if c.cfg.Budget != nil {
-		c.cfg.Budget.RegisterReclaimer(membudget.ClassReadCache, nil)
+		c.cfg.Budget.UnregisterReclaimer(c.reclaimerToken)
+		c.reclaimerToken = membudget.ReclaimerToken{}
 	}
 	return c.BaseFS.Stop(ctx)
 }

@@ -387,6 +387,12 @@ func runFS(args []string) {
 	if topLayerRef != "" && sub == "layer" {
 		fatal("fs layer", fmt.Errorf("--layer cannot be combined with 'drive9 fs layer' control commands"))
 	}
+	if topLayerRef != "" && (sub == "bind" || sub == "binding" || sub == "unbind") {
+		fatal("fs "+sub, fmt.Errorf("--layer cannot be combined with 'drive9 fs %s' control commands; switch to the main view first", sub))
+	}
+	if (sub == "bind" || sub == "binding" || sub == "unbind") && hasLayerViewFlag(rest) {
+		fatal("fs "+sub, fmt.Errorf("--layer and --fence cannot be combined with 'drive9 fs %s'; switch to the main view first", sub))
+	}
 
 	// Only commands that may upload pay the /v1/status warm RTT. Read-only
 	// commands (cat/ls/stat/tasks/rm/grep/find) and namespace-only writes (mv,
@@ -444,6 +450,8 @@ func runFS(args []string) {
 		err = cli.Archive(c, rest)
 	case "layer":
 		err = cli.Layer(c, rest)
+	case "bind", "binding", "unbind":
+		err = cli.FSBinding(sub, rest)
 	case "-h", "-help", "--help", "help":
 		fsUsage(0)
 	default:
@@ -453,6 +461,18 @@ func runFS(args []string) {
 	if err != nil {
 		fatal("fs "+sub, err)
 	}
+}
+
+func hasLayerViewFlag(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg == "--layer" || arg == "--fence" || strings.HasPrefix(arg, "--layer=") || strings.HasPrefix(arg, "--fence=") {
+			return true
+		}
+	}
+	return false
 }
 
 func fatal(cmd string, err error) {
@@ -618,6 +638,12 @@ commands:
     --stdout             write archive to stdout (pipe-friendly)
     --flat               strip directory hierarchy; archive basenames only
     --output <path>      output file path
+  bind --mount <mountpoint> --fs-id ID --path <path> [--json]
+                       bind one read-only Published FS into a main FUSE mount
+  binding --mount <mountpoint> [--json]
+                       show the Published FS bound to a main FUSE mount
+  unbind --mount <mountpoint> --path <path> [--expected-fs-id ID] [--json]
+                       remove a Published FS binding from a main FUSE mount
   layer <command>      manage filesystem layers
     create [flags] <base-root>
     ls [--after ID] [--limit N] [--json]

@@ -32,6 +32,7 @@ const (
 type V2MetaView struct {
 	Kind    V2MetaViewKind `json:"kind"`
 	LayerID string         `json:"layer_id,omitempty"`
+	DriveID string         `json:"drive_id,omitempty"` // published 必填
 }
 
 // V2MetaKind identifies the POSIX entry type of a /v2/meta/* node.
@@ -89,7 +90,25 @@ const (
 	V2MetaErrCodeTimeout             = "TIMEOUT"
 	V2MetaErrCodeCanceled            = "CANCELED"
 	V2MetaErrCodeInternal            = "INTERNAL"
+
+	V2MetaErrCodePublishedFSNotFound    = "PUBLISHED_FS_NOT_FOUND"
+	V2MetaErrCodePublishedPathNotFound  = "PUBLISHED_PATH_NOT_FOUND"
+	V2MetaErrCodePublishedFSUnavailable = "PUBLISHED_FS_UNAVAILABLE"
+	V2MetaPublishedFSIDHeader           = "X-Drive9-Published-FS-ID"
 )
+
+// V2MetaResponseMeta carries non-JSON response proof metadata. It is embedded
+// in the seven published-capable read responses and never changes their JSON body.
+type V2MetaResponseMeta struct {
+	PublishedFSID []string `json:"-"`
+}
+
+func (m *V2MetaResponseMeta) setPublishedFSID(values []string) {
+	if m == nil {
+		return
+	}
+	m.PublishedFSID = append([]string(nil), values...)
+}
 
 /* Wire Request and Response Types */
 
@@ -137,6 +156,7 @@ func (r *V2MetaErrorResponse) ToError(statusCode int) *V2MetaError {
 
 // V2MetaCapabilitiesResponse is returned by GET /v2/meta/capabilities.
 type V2MetaCapabilitiesResponse struct {
+	V2MetaResponseMeta
 	DriveID        string             `json:"drive_id"`
 	View           V2MetaView         `json:"view"`
 	BaseRootPath   string             `json:"base_root_path"`
@@ -179,6 +199,7 @@ type V2MetaLookupRequest struct {
 
 // V2MetaLookupResponse is returned by POST /v2/meta/lookup.
 type V2MetaLookupResponse struct {
+	V2MetaResponseMeta
 	Attr  V2MetaAttr         `json:"attr"`
 	Chain []V2MetaLookupStep `json:"chain,omitempty"`
 }
@@ -203,7 +224,10 @@ type V2MetaAttrResponse struct {
 }
 
 // V2MetaGetAttrResponse is the response type for POST /v2/meta/getattr.
-type V2MetaGetAttrResponse = V2MetaAttrResponse
+type V2MetaGetAttrResponse struct {
+	V2MetaResponseMeta
+	Attr V2MetaAttr `json:"attr"`
+}
 
 // V2MetaCreateResponse is the response type for POST /v2/meta/create.
 type V2MetaCreateResponse = V2MetaAttrResponse
@@ -219,6 +243,7 @@ type V2MetaReadDirRequest struct {
 
 // V2MetaReadDirResponse is returned by POST /v2/meta/readdir.
 type V2MetaReadDirResponse struct {
+	V2MetaResponseMeta
 	Entries    []V2MetaDirEntry `json:"entries"`
 	NextCursor string           `json:"next_cursor"`
 }
@@ -240,6 +265,7 @@ type V2MetaReadLinkRequest struct {
 
 // V2MetaReadLinkResponse is returned by POST /v2/meta/readlink.
 type V2MetaReadLinkResponse struct {
+	V2MetaResponseMeta
 	Target string `json:"target"`
 }
 
@@ -254,6 +280,7 @@ type V2MetaReadPlanRequest struct {
 
 // V2MetaReadPlanResponse is returned by POST /v2/meta/read-plan.
 type V2MetaReadPlanResponse struct {
+	V2MetaResponseMeta
 	Attr             V2MetaAttr         `json:"attr"`
 	InlineDataBase64 string             `json:"inline_data_base64"`
 	Extents          []V2MetaReadExtent `json:"extents"`
@@ -280,15 +307,17 @@ type V2MetaBatchReadRequest struct {
 
 // V2MetaBatchReadResponse is returned by POST /v2/meta/batch-read.
 type V2MetaBatchReadResponse struct {
+	V2MetaResponseMeta
 	Items []V2MetaBatchItem `json:"items"`
 }
 
 // V2MetaBatchItem is one per-node result from POST /v2/meta/batch-read.
 type V2MetaBatchItem struct {
-	NodeID           string `json:"node_id"`
-	Status           string `json:"status"`
-	InlineDataBase64 string `json:"inline_data_base64"`
-	Revision         int64  `json:"revision"`
+	NodeID           string      `json:"node_id"`
+	Status           string      `json:"status"`
+	InlineDataBase64 string      `json:"inline_data_base64"`
+	Revision         int64       `json:"revision"`
+	Attr             *V2MetaAttr `json:"attr,omitempty"`
 }
 
 // V2MetaCreateRequest creates (or opens when Exclusive is false) a file under ParentID.
@@ -542,13 +571,80 @@ type V2MetaCopyRangeResponse struct {
 
 // V2MetaError represents a non-2xx HTTP response from a /v2/meta/* endpoint.
 type V2MetaError struct {
+	StatusCode    int
+	Code          string
+	Errno         int
+	Message       string
+	Remedy        string
+	RetryAfter    time.Duration
+	RateLimit     *RateLimitInfo
+	PublishedFSID []string
+}
+
+// V2MetaProtocolError marks malformed successful /v2/meta/* responses (for
+// example invalid JSON) separately from transport failures.
+type V2MetaProtocolError struct {
+	Endpoint string
+	Err      error
+}
+
+func (e *V2MetaProtocolError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("decode %s response: %v", e.Endpoint, e.Err)
+}
+
+func (e *V2MetaProtocolError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// PublishedErrorKind classifies a Published FS view failure for bind
+// preflight exit-code mapping and runtime error translation.
+type PublishedErrorKind string
+
+const (
+	PublishedErrorUnsupported PublishedErrorKind = "unsupported"
+	PublishedErrorPermanent   PublishedErrorKind = "permanent"
+	PublishedErrorTransient   PublishedErrorKind = "transient"
+	PublishedErrorProtocol    PublishedErrorKind = "protocol"
+)
+
+// PublishedError carries the classified result for a Published FS request.
+// Unwrap exposes only the already-classified errno, never the raw V2MetaError,
+// so generic 404/errno-2 handling cannot bypass Published proof checks.
+type PublishedError struct {
+	Kind       PublishedErrorKind
 	StatusCode int
 	Code       string
-	Errno      int
+	Errno      syscall.Errno
 	Message    string
-	Remedy     string
-	RetryAfter time.Duration
-	RateLimit  *RateLimitInfo
+}
+
+func (e *PublishedError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	if e.Code != "" && e.StatusCode != 0 {
+		if e.Message != "" {
+			return fmt.Sprintf("published HTTP %d %s: %s", e.StatusCode, e.Code, e.Message)
+		}
+		return fmt.Sprintf("published HTTP %d %s", e.StatusCode, e.Code)
+	}
+	if e.Message != "" {
+		return "published: " + e.Message
+	}
+	return "published: " + string(e.Kind)
+}
+
+func (e *PublishedError) Unwrap() error {
+	if e == nil || e.Errno == 0 {
+		return nil
+	}
+	return e.Errno
 }
 
 func (e *V2MetaError) Error() string {
@@ -571,6 +667,9 @@ func (e *V2MetaError) Error() string {
 // syscall.Errno values so errors.Is works across Linux and macOS.
 func (e *V2MetaError) Unwrap() error {
 	if e == nil {
+		return nil
+	}
+	if strings.HasPrefix(e.Code, "PUBLISHED_") || len(e.PublishedFSID) > 0 {
 		return nil
 	}
 	if mapped := v2MetaCodeToSyscall(e.Code); mapped != 0 {
@@ -603,6 +702,9 @@ func (e *V2MetaError) Unwrap() error {
 // Is supports errors.Is(err, ErrConflict) for HTTP 409 responses.
 func (e *V2MetaError) Is(target error) bool {
 	if e == nil {
+		return false
+	}
+	if strings.HasPrefix(e.Code, "PUBLISHED_") || len(e.PublishedFSID) > 0 {
 		return false
 	}
 	return target == ErrConflict && e.StatusCode == http.StatusConflict
@@ -701,7 +803,8 @@ func v2MetaLinuxErrnoToSyscall(errno int) syscall.Errno {
 // IsV2MetaNotFound reports whether err is a /v2/meta/* NOT_FOUND / 404 error.
 func IsV2MetaNotFound(err error) bool {
 	var me *V2MetaError
-	return errors.As(err, &me) && (me.StatusCode == http.StatusNotFound || me.Code == V2MetaErrCodeNotFound)
+	return errors.As(err, &me) && !strings.HasPrefix(me.Code, "PUBLISHED_") && len(me.PublishedFSID) == 0 &&
+		(me.StatusCode == http.StatusNotFound || me.Code == V2MetaErrCodeNotFound)
 }
 
 // IsV2MetaConflict reports whether err is an HTTP 409 /v2/meta/* conflict error.
@@ -732,7 +835,8 @@ func IsV2MetaCompactRequired(err error) bool {
 // view is not implemented on the server (HTTP 404 or 501).
 func IsV2MetaUnsupported(err error) bool {
 	var me *V2MetaError
-	return errors.As(err, &me) && (me.StatusCode == http.StatusNotFound || me.StatusCode == http.StatusNotImplemented)
+	return errors.As(err, &me) && !strings.HasPrefix(me.Code, "PUBLISHED_") && len(me.PublishedFSID) == 0 &&
+		(me.StatusCode == http.StatusNotFound || me.StatusCode == http.StatusNotImplemented)
 }
 
 // IsV2MetaCopyRangeFallback reports whether a /v2/meta/copy-range error should
@@ -786,6 +890,234 @@ func IsV2MetaAccessDenied(err error) bool {
 	return errors.As(err, &me) && me.Code == V2MetaErrCodeAccessDenied
 }
 
+const (
+	statusClientClosedRequest      = 499
+	publishedErrnoInvalidArgument  = 22
+	publishedErrnoNameTooLong      = 36
+	publishedErrnoNotDirectory     = 20
+	publishedErrnoIsDirectory      = 21
+	publishedErrnoRevisionConflict = 11
+)
+
+func v2MetaContainsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func v2MetaHasUniquePublishedFSID(values []string, driveID string) bool {
+	return driveID != "" && len(values) == 1 && values[0] == driveID
+}
+
+func newPublishedError(kind PublishedErrorKind, statusCode int, code string, errno syscall.Errno, message string) *PublishedError {
+	return &PublishedError{Kind: kind, StatusCode: statusCode, Code: code, Errno: errno, Message: message}
+}
+
+func publishedProtocolError(message string) *PublishedError {
+	return newPublishedError(PublishedErrorProtocol, 0, "", syscall.EIO, message)
+}
+
+// ValidateV2MetaPublishedHeader verifies the raw X-Drive9-Published-FS-ID
+// header values captured from a Published FS response.
+func ValidateV2MetaPublishedHeader(values []string, driveID string) error {
+	if !v2MetaHasUniquePublishedFSID(values, driveID) {
+		return publishedProtocolError("response is missing a unique matching " + V2MetaPublishedFSIDHeader)
+	}
+	return nil
+}
+
+// ValidateV2MetaPublishedCapabilities verifies the Published FS #650
+// capabilities response before it is used for a target.
+func ValidateV2MetaPublishedCapabilities(resp *V2MetaCapabilitiesResponse, driveID string) error {
+	if resp == nil {
+		return publishedProtocolError("nil published capabilities response")
+	}
+	if driveID == "" || resp.DriveID != driveID {
+		return publishedProtocolError("published capabilities drive_id mismatch")
+	}
+	if resp.View.Kind != V2MetaViewPublished || resp.View.DriveID != driveID {
+		return publishedProtocolError("published capabilities view mismatch")
+	}
+	if resp.BaseRootPath != "/" {
+		return publishedProtocolError("published capabilities base_root_path must be /")
+	}
+	if resp.RootID != "root" {
+		return publishedProtocolError("published capabilities root_id must be root")
+	}
+	if !resp.ReadOnly {
+		return publishedProtocolError("published capabilities read_only must be true")
+	}
+	if !v2MetaContainsString(resp.SupportedViews, string(V2MetaViewPublished)) {
+		return publishedProtocolError("published capabilities do not advertise published view")
+	}
+	if len(resp.PseudoRoots) != 0 {
+		return publishedProtocolError("published capabilities pseudo_roots must be empty")
+	}
+	return ValidateV2MetaPublishedHeader(resp.PublishedFSID, driveID)
+}
+
+// ValidateV2MetaPublishedRoot verifies the root probe used to complete
+// publishedVerified on a target.
+func ValidateV2MetaPublishedRoot(resp *V2MetaGetAttrResponse, driveID string) error {
+	if resp == nil {
+		return publishedProtocolError("nil published root response")
+	}
+	if err := ValidateV2MetaPublishedHeader(resp.PublishedFSID, driveID); err != nil {
+		return err
+	}
+	if resp.Attr.Kind != V2MetaKindDir || resp.Attr.NodeID != "root" {
+		return publishedProtocolError("published root probe did not return the root directory")
+	}
+	return nil
+}
+
+// ClassifyV2MetaPublishedError is the single Published FS error classifier.
+// verified is false while a new target is still probing capabilities/root and
+// true after both probes succeed.
+func ClassifyV2MetaPublishedError(err error, driveID string, verified bool) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return newPublishedError(PublishedErrorTransient, 0, V2MetaErrCodeCanceled, syscall.ECANCELED, "request canceled")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return newPublishedError(PublishedErrorTransient, 0, V2MetaErrCodeTimeout, syscall.ETIMEDOUT, "request timed out")
+	}
+	var protocolErr *V2MetaProtocolError
+	if errors.As(err, &protocolErr) {
+		return publishedProtocolError(protocolErr.Error())
+	}
+	var me *V2MetaError
+	if errors.As(err, &me) {
+		return classifyPublishedV2MetaError(me, driveID, verified)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		if netErr.Timeout() {
+			return newPublishedError(PublishedErrorTransient, 0, V2MetaErrCodeTimeout, syscall.ETIMEDOUT, err.Error())
+		}
+		return newPublishedError(PublishedErrorTransient, 0, "", syscall.EAGAIN, err.Error())
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) {
+		return newPublishedError(PublishedErrorTransient, 0, "", syscall.EAGAIN, err.Error())
+	}
+	return publishedProtocolError("unrecognized published response error: " + err.Error())
+}
+
+func classifyPublishedV2MetaError(me *V2MetaError, driveID string, verified bool) error {
+	if me == nil {
+		return nil
+	}
+	if me.Code == V2MetaErrCodeCanceled || me.StatusCode == statusClientClosedRequest {
+		return newPublishedError(PublishedErrorTransient, me.StatusCode, me.Code, syscall.ECANCELED, me.Message)
+	}
+	if me.Code == V2MetaErrCodeTimeout || me.StatusCode == http.StatusGatewayTimeout {
+		return newPublishedError(PublishedErrorTransient, me.StatusCode, me.Code, syscall.ETIMEDOUT, me.Message)
+	}
+	if !verified {
+		switch {
+		case me.Code == V2MetaErrCodePublishedFSNotFound:
+			if me.StatusCode == http.StatusNotFound {
+				return newPublishedError(PublishedErrorPermanent, me.StatusCode, me.Code, syscall.EIO, "published filesystem not found")
+			}
+			return newPublishedError(PublishedErrorProtocol, me.StatusCode, me.Code, syscall.EIO, "invalid published filesystem error")
+		case me.Code == V2MetaErrCodePublishedPathNotFound:
+			if me.StatusCode == http.StatusNotFound {
+				return newPublishedError(PublishedErrorProtocol, me.StatusCode, me.Code, syscall.EIO, "published path is unavailable before verification")
+			}
+			return newPublishedError(PublishedErrorProtocol, me.StatusCode, me.Code, syscall.EIO, "invalid published path error")
+		case me.Code == V2MetaErrCodePublishedFSUnavailable:
+			if me.StatusCode == http.StatusServiceUnavailable {
+				return newPublishedError(PublishedErrorTransient, me.StatusCode, me.Code, syscall.EAGAIN, "published filesystem unavailable")
+			}
+			return newPublishedError(PublishedErrorProtocol, me.StatusCode, me.Code, syscall.EIO, "invalid published unavailable error")
+		case strings.HasPrefix(me.Code, "PUBLISHED_"):
+			return newPublishedError(PublishedErrorProtocol, me.StatusCode, me.Code, syscall.EIO, "unexpected published response")
+		case me.StatusCode == http.StatusBadRequest || me.StatusCode == http.StatusNotFound || me.StatusCode == http.StatusNotImplemented:
+			return newPublishedError(PublishedErrorUnsupported, me.StatusCode, me.Code, syscall.EIO, "published view is not supported")
+		case me.StatusCode == http.StatusUnauthorized:
+			return newPublishedError(PublishedErrorPermanent, me.StatusCode, me.Code, syscall.EACCES, "unauthorized")
+		case me.StatusCode == http.StatusForbidden:
+			if me.Code == V2MetaErrCodeReadOnly {
+				return newPublishedError(PublishedErrorPermanent, me.StatusCode, me.Code, syscall.EROFS, "published view is read-only")
+			}
+			return newPublishedError(PublishedErrorPermanent, me.StatusCode, me.Code, syscall.EACCES, "access denied")
+		case me.StatusCode == http.StatusTooManyRequests || me.StatusCode >= 500:
+			return newPublishedError(PublishedErrorTransient, me.StatusCode, me.Code, syscall.EAGAIN, "transient published failure")
+		default:
+			return newPublishedError(PublishedErrorProtocol, me.StatusCode, me.Code, syscall.EIO, "invalid pre-verification published response")
+		}
+	}
+
+	switch me.Code {
+	case V2MetaErrCodePublishedPathNotFound:
+		if me.StatusCode == http.StatusNotFound && v2MetaHasUniquePublishedFSID(me.PublishedFSID, driveID) {
+			return newPublishedError(PublishedErrorPermanent, me.StatusCode, me.Code, syscall.ENOENT, "published path not found")
+		}
+		return newPublishedError(PublishedErrorProtocol, me.StatusCode, me.Code, syscall.EIO, "published path miss without a unique matching proof")
+	case V2MetaErrCodePublishedFSNotFound:
+		if me.StatusCode == http.StatusNotFound {
+			return newPublishedError(PublishedErrorPermanent, me.StatusCode, me.Code, syscall.EIO, "published filesystem not found")
+		}
+		return newPublishedError(PublishedErrorProtocol, me.StatusCode, me.Code, syscall.EIO, "invalid published filesystem error")
+	case V2MetaErrCodePublishedFSUnavailable:
+		if me.StatusCode == http.StatusServiceUnavailable {
+			return newPublishedError(PublishedErrorTransient, me.StatusCode, me.Code, syscall.EAGAIN, "published filesystem unavailable")
+		}
+		return newPublishedError(PublishedErrorProtocol, me.StatusCode, me.Code, syscall.EIO, "invalid published unavailable error")
+	}
+
+	switch me.StatusCode {
+	case http.StatusUnauthorized:
+		return newPublishedError(PublishedErrorPermanent, me.StatusCode, me.Code, syscall.EACCES, "unauthorized")
+	case http.StatusForbidden:
+		if me.Code == V2MetaErrCodeReadOnly {
+			return newPublishedError(PublishedErrorPermanent, me.StatusCode, me.Code, syscall.EROFS, "published view is read-only")
+		}
+		if me.Code == V2MetaErrCodeAccessDenied {
+			return newPublishedError(PublishedErrorPermanent, me.StatusCode, me.Code, syscall.EACCES, "access denied")
+		}
+		return newPublishedError(PublishedErrorProtocol, me.StatusCode, me.Code, syscall.EIO, "unexpected forbidden published response")
+	case http.StatusTooManyRequests:
+		return newPublishedError(PublishedErrorTransient, me.StatusCode, me.Code, syscall.EAGAIN, "rate limited")
+	}
+	if errno, ok := publishedAllowlistErrno(me, driveID); ok {
+		return newPublishedError(PublishedErrorPermanent, me.StatusCode, me.Code, errno, me.Message)
+	}
+	if me.StatusCode == http.StatusNotImplemented || me.StatusCode == http.StatusBadRequest || me.StatusCode == http.StatusNotFound || me.StatusCode == http.StatusConflict {
+		return newPublishedError(PublishedErrorProtocol, me.StatusCode, me.Code, syscall.EIO, "unexpected published response")
+	}
+	if me.StatusCode >= 500 {
+		return newPublishedError(PublishedErrorTransient, me.StatusCode, me.Code, syscall.EAGAIN, "transient published failure")
+	}
+	return newPublishedError(PublishedErrorProtocol, me.StatusCode, me.Code, syscall.EIO, "unexpected published response")
+}
+
+func publishedAllowlistErrno(me *V2MetaError, driveID string) (syscall.Errno, bool) {
+	switch {
+	case me.StatusCode == http.StatusBadRequest && me.Code == V2MetaErrCodeInvalidArgument && me.Errno == publishedErrnoInvalidArgument:
+		return syscall.EINVAL, true
+	case me.StatusCode == http.StatusBadRequest && me.Code == V2MetaErrCodeNameTooLong && me.Errno == publishedErrnoNameTooLong:
+		return syscall.ENAMETOOLONG, true
+	case me.StatusCode == http.StatusConflict && me.Code == V2MetaErrCodeNotADirectory && me.Errno == publishedErrnoNotDirectory:
+		return syscall.ENOTDIR, true
+	case me.StatusCode == http.StatusConflict && me.Code == V2MetaErrCodeIsADirectory && me.Errno == publishedErrnoIsDirectory:
+		return syscall.EISDIR, true
+	case me.StatusCode == http.StatusConflict && me.Code == V2MetaErrCodeRevisionConflict && me.Errno == publishedErrnoRevisionConflict:
+		return syscall.EAGAIN, true
+	case me.StatusCode == http.StatusRequestedRangeNotSatisfiable && me.Code == V2MetaErrCodeRangeNotSatisfiable && me.Errno == publishedErrnoInvalidArgument:
+		if v2MetaHasUniquePublishedFSID(me.PublishedFSID, driveID) {
+			return syscall.ERANGE, true
+		}
+	}
+	return 0, false
+}
+
 /* Client RPC Methods (All 22 /v2/meta/* Endpoints) */
 
 // V2MetaCapabilities calls GET /v2/meta/capabilities for view.
@@ -797,6 +1129,9 @@ func (c *Client) V2MetaCapabilities(ctx context.Context, view V2MetaView) (*V2Me
 	}
 	if view.LayerID != "" {
 		q.Set("layer_id", view.LayerID)
+	}
+	if view.DriveID != "" {
+		q.Set("drive_id", view.DriveID)
 	}
 	if encoded := q.Encode(); encoded != "" {
 		endpoint += "?" + encoded
@@ -1254,10 +1589,14 @@ func (c *Client) doV2Meta(ctx context.Context, method, endpoint string, reqBody,
 			return nil
 		}
 
+		publishedFSID := append([]string(nil), resp.Header.Values(V2MetaPublishedFSIDHeader)...)
 		decErr := json.NewDecoder(resp.Body).Decode(dst)
 		_ = resp.Body.Close()
 		if decErr != nil {
-			return fmt.Errorf("decode %s response: %w", endpoint, decErr)
+			return &V2MetaProtocolError{Endpoint: endpoint, Err: decErr}
+		}
+		if setter, ok := dst.(interface{ setPublishedFSID([]string) }); ok {
+			setter.setPublishedFSID(publishedFSID)
 		}
 		return nil
 	}
@@ -1267,9 +1606,10 @@ func (c *Client) doV2Meta(ctx context.Context, method, endpoint string, reqBody,
 func readV2MetaError(resp *http.Response) *V2MetaError {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	metaErr := &V2MetaError{
-		StatusCode: resp.StatusCode,
-		RetryAfter: retryAfterFromHeaders(resp.Header),
-		RateLimit:  rateLimitInfoFromHeaders(resp.Header),
+		StatusCode:    resp.StatusCode,
+		RetryAfter:    retryAfterFromHeaders(resp.Header),
+		RateLimit:     rateLimitInfoFromHeaders(resp.Header),
+		PublishedFSID: append([]string(nil), resp.Header.Values(V2MetaPublishedFSIDHeader)...),
 	}
 	var env V2MetaErrorResponse
 	if json.Unmarshal(body, &env) == nil && (env.Code != "" || env.Message != "" || env.Errno != 0) {

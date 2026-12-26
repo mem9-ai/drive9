@@ -41,22 +41,34 @@ func runToolMounts(args []string) error {
 // A supervisor may have recorded a socket in another runtime directory.
 // Resolve the named mount before any write. Never try a second writer.
 func requestToolMounts(point string, update *mountcontrol.ToolMountUpdate) (map[string]string, error) {
+	point, socket, err := resolveMountControlSocket(point)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := mountcontrol.RequestToolMounts(context.Background(), socket, point, update)
+	if err != nil {
+		return nil, fmt.Errorf("mount %q: %w", point, err)
+	}
+	return resp.ToolMounts, nil
+}
+
+func resolveMountControlSocket(point string) (string, string, error) {
 	if strings.TrimSpace(point) == "" {
-		return nil, errors.New("a local FUSE mountpoint is required")
+		return "", "", errors.New("a local FUSE mountpoint is required")
 	}
 	point, err := filepath.Abs(backgroundMountStatePoint(point))
 	if err != nil {
-		return nil, err
+		return "", "", err
 	}
 	candidates := mountstate.ControlSocketPathCandidates(point)
 	state, _, err := mountstate.ReadProcessState(point)
 	if err == nil && state.ControlSocket != "" {
 		if state.MountKind != "" && state.MountKind != mountstate.MountKindFUSE {
-			return nil, fmt.Errorf("%q is not a FUSE mount", point)
+			return "", "", fmt.Errorf("%q is not a FUSE mount", point)
 		}
 		candidates = append(candidates, state.ControlSocket)
 	} else if err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("mount %q: %w", point, err)
+		return "", "", fmt.Errorf("mount %q: %w", point, err)
 	}
 	var socket string
 	var found os.FileInfo
@@ -69,22 +81,18 @@ func requestToolMounts(point string, update *mountcontrol.ToolMountUpdate) (map[
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return "", "", err
 		}
 		if err := mountstate.CheckRegisteredControlSocket(path); err != nil {
-			return nil, err
+			return "", "", err
 		}
 		if found != nil && !os.SameFile(found, info) {
-			return nil, fmt.Errorf("ambiguous control sockets for mount %q", point)
+			return "", "", fmt.Errorf("ambiguous control sockets for mount %q", point)
 		}
 		socket, found = path, info
 	}
 	if socket == "" {
-		return nil, fmt.Errorf("no control socket for mount %q", point)
+		return "", "", fmt.Errorf("no control socket for mount %q", point)
 	}
-	resp, err := mountcontrol.RequestToolMounts(context.Background(), socket, point, update)
-	if err != nil {
-		return nil, fmt.Errorf("mount %q: %w", point, err)
-	}
-	return resp.ToolMounts, nil
+	return point, socket, nil
 }

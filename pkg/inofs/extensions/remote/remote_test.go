@@ -97,15 +97,15 @@ type mockV2Server struct {
 	batchReadCalls    atomic.Int32
 	copyRangeCalls    atomic.Int32
 
-	hookMu            sync.RWMutex
-	onReadPlan        func(req client.V2MetaReadPlanRequest)
-	beforeReadPlan    func(w http.ResponseWriter, req client.V2MetaReadPlanRequest) bool
-	beforeGetAttr     func(w http.ResponseWriter, req client.V2MetaGetAttrRequest) bool
+	hookMu                  sync.RWMutex
+	onReadPlan              func(req client.V2MetaReadPlanRequest)
+	beforeReadPlan          func(w http.ResponseWriter, req client.V2MetaReadPlanRequest) bool
+	beforeGetAttr           func(w http.ResponseWriter, req client.V2MetaGetAttrRequest) bool
 	onSetAttr               func(req client.V2MetaSetAttrRequest)
 	onBatchCreate           func(req client.V2MetaBatchCreateRequest)
-	onS3Get           func(key string, r *http.Request)
-	beforeS3Put       func(w http.ResponseWriter, key string) bool
-	onCopyRange       func(w http.ResponseWriter, req client.V2MetaCopyRangeRequest) bool
+	onS3Get                 func(key string, r *http.Request)
+	beforeS3Put             func(w http.ResponseWriter, key string) bool
+	onCopyRange             func(w http.ResponseWriter, req client.V2MetaCopyRangeRequest) bool
 	onAllocWrite            func(req client.V2MetaAllocWriteRequest)
 	beforeAllocWrite        func(w http.ResponseWriter, req client.V2MetaAllocWriteRequest) bool
 	beforeAllocWriteRefresh func(w http.ResponseWriter, req client.V2MetaAllocWriteRefreshRequest) bool

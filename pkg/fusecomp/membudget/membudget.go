@@ -85,6 +85,17 @@ func ParseMode(name string) (Mode, error) {
 // Release; it must not call Acquire or Charge.
 type Reclaimer func(target int64) int64
 
+// ReclaimerToken identifies one registered reclaimer. Its zero value is
+// invalid, so a nil Budget or nil reclaimer can be returned safely.
+type ReclaimerToken struct {
+	id uint64
+}
+
+type reclaimerEntry struct {
+	token ReclaimerToken
+	fn    Reclaimer
+}
+
 // Budget is one process-wide memory budget. A nil *Budget is a no-op.
 type Budget struct {
 	limit int64
@@ -103,9 +114,10 @@ type Budget struct {
 
 	// acquireMu serializes reclamation so two acquisitions cannot both
 	// count the same freed bytes.
-	acquireMu  sync.Mutex
-	reclaimMu  sync.Mutex
-	reclaimers map[Class]Reclaimer
+	acquireMu      sync.Mutex
+	reclaimMu      sync.Mutex
+	reclaimers     map[Class][]reclaimerEntry
+	nextReclaimSeq uint64
 
 	overruns   atomic.Int64
 	refusals   atomic.Int64
@@ -126,7 +138,7 @@ func New(limit int64, mode Mode, log *zap.Logger) *Budget {
 		limit:      limit,
 		mode:       mode,
 		log:        log,
-		reclaimers: map[Class]Reclaimer{},
+		reclaimers: map[Class][]reclaimerEntry{},
 	}
 }
 
@@ -208,20 +220,39 @@ func (b *Budget) Refusals() int64 {
 	return b.refusals.Load()
 }
 
-// RegisterReclaimer installs (or with nil clears) the reclaim hook for a
-// class. Only the caches register one; buffers and the inode table are not
-// reclaimable.
-func (b *Budget) RegisterReclaimer(class Class, fn Reclaimer) {
-	if b == nil {
+// RegisterReclaimer adds a reclaim hook for class and returns its token. A nil
+// budget or reclaimer is a no-op that returns the zero token.
+func (b *Budget) RegisterReclaimer(class Class, fn Reclaimer) ReclaimerToken {
+	if b == nil || fn == nil {
+		return ReclaimerToken{}
+	}
+	b.reclaimMu.Lock()
+	defer b.reclaimMu.Unlock()
+	b.nextReclaimSeq++
+	token := ReclaimerToken{id: b.nextReclaimSeq}
+	b.reclaimers[class] = append(b.reclaimers[class], reclaimerEntry{token: token, fn: fn})
+	return token
+}
+
+// UnregisterReclaimer removes the reclaimer associated with token. Repeated
+// calls are harmless and never affect another registration in the same class.
+func (b *Budget) UnregisterReclaimer(token ReclaimerToken) {
+	if b == nil || token == (ReclaimerToken{}) {
 		return
 	}
 	b.reclaimMu.Lock()
 	defer b.reclaimMu.Unlock()
-	if fn == nil {
-		delete(b.reclaimers, class)
-		return
+	for class, entries := range b.reclaimers {
+		for i, entry := range entries {
+			if entry.token != token {
+				continue
+			}
+			copy(entries[i:], entries[i+1:])
+			entries[len(entries)-1] = reclaimerEntry{}
+			b.reclaimers[class] = entries[:len(entries)-1]
+			return
+		}
 	}
-	b.reclaimers[class] = fn
 }
 
 // Charge adds n bytes to the class without attempting reclamation. It returns
@@ -496,11 +527,11 @@ func (b *Budget) reclaim(deficit int64) int64 {
 		return 0
 	}
 	b.reclaimMu.Lock()
-	reclaimers := make([]Reclaimer, 0, len(b.reclaimers))
+	reclaimers := make([]Reclaimer, 0, len(b.reclaimers[ClassReadCache])+len(b.reclaimers[ClassWriteCache]))
 	// Deterministic order: the read cache is the cheapest tier to lose.
 	for _, class := range [...]Class{ClassReadCache, ClassWriteCache} {
-		if fn, ok := b.reclaimers[class]; ok {
-			reclaimers = append(reclaimers, fn)
+		for _, entry := range b.reclaimers[class] {
+			reclaimers = append(reclaimers, entry.fn)
 		}
 	}
 	b.reclaimMu.Unlock()

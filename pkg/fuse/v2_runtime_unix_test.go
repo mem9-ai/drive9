@@ -5,6 +5,7 @@ package fuse
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"syscall"
 	"testing"
@@ -124,6 +125,80 @@ func TestV2RuntimeControlServerAndViewSwitchPrepare(t *testing.T) {
 	if err := pause.resume(); err != nil {
 		t.Fatalf("pause.resume: %v", err)
 	}
+}
+
+func TestV2StartupStatusGateRunsBeforeSwitchJournal(t *testing.T) {
+	runtimeDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	t.Setenv("TMPDIR", runtimeDir)
+
+	srv := newV2MockMetaServer(t)
+	srv.setStatus(http.StatusServiceUnavailable, "", "")
+	mp := t.TempDir()
+	cfg := MountConfig{
+		Server:     srv.srv.URL,
+		APIKey:     "test-key",
+		MountPoint: mp,
+		CacheDir:   t.TempDir(),
+		RemoteRoot: "/",
+		Exclusive:  true,
+		SyncMode:   "strict",
+	}
+	base := client.New(srv.srv.URL, cfg.APIKey)
+	const actorID = "status-gate-actor"
+	mv, err := prepareMountView(context.Background(), cfg, base, actorID)
+	if err == nil || mv != nil {
+		t.Fatalf("prepareMountView = (%v, %v), want startup failure", mv, err)
+	}
+	requireMountExitCode(t, err, ExitStartupTransient)
+	if srv.capProbes.Load() != 1 || srv.statusCalls.Load() != 1 {
+		t.Fatalf("startup probes: caps=%d status=%d, want 1/1", srv.capProbes.Load(), srv.statusCalls.Load())
+	}
+	reqs := srv.requestsSnapshot()
+	capIdx, statusIdx := -1, -1
+	for i, path := range reqs {
+		switch path {
+		case "/v2/meta/capabilities":
+			if capIdx < 0 {
+				capIdx = i
+			}
+		case "/v1/status":
+			if statusIdx < 0 {
+				statusIdx = i
+			}
+		}
+	}
+	if capIdx < 0 || statusIdx < 0 || capIdx >= statusIdx {
+		t.Fatalf("request order = %v, want capabilities before status", reqs)
+	}
+
+	scope, err := mountstate.SwitchScope(
+		cfg.Server,
+		mountCredentialKind(&cfg)+":"+sha256HexString(mountCredentialSecret(&cfg)),
+		"/",
+		resolveCanonicalStateMountPoint(mp),
+	)
+	if err != nil {
+		t.Fatalf("SwitchScope: %v", err)
+	}
+	jPath, err := mountstate.SwitchScopedJournalPath(scope, actorID)
+	if err != nil {
+		t.Fatalf("SwitchScopedJournalPath: %v", err)
+	}
+	if _, statErr := os.Stat(jPath); !os.IsNotExist(statErr) {
+		t.Fatalf("switch journal exists after status failure: %s (%v)", jPath, statErr)
+	}
+
+	t.Run("403 status fails before journal", func(t *testing.T) {
+		srv := newV2MockMetaServer(t)
+		srv.setStatus(http.StatusForbidden, "", "")
+		base := client.New(srv.srv.URL, cfg.APIKey)
+		mv, err := prepareMountView(context.Background(), cfg, base, "status-403-actor")
+		if err == nil || mv != nil {
+			t.Fatalf("prepareMountView = (%v, %v), want permanent failure", mv, err)
+		}
+		requireMountExitCode(t, err, ExitStartupPermanent)
+	})
 }
 
 type v2ForgettingNotifier struct {
