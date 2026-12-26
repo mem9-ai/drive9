@@ -134,7 +134,7 @@ drive9 ctx use handoff
 drive9 fs ls :/project
 ```
 
-`ctx add` stores its local entry as `owner`-typed (`ctx list --scoped` omits `handoff`, and local expiry is not tracked), while the server still enforces the token's `fs_scoped` path/TTL permissions and rejects `drive9 exec --fresh` (`403`)—work within the allowed subtree via `drive9 fs` or `drive9 mcp`. Revoke from the recipient with `drive9 token revoke --api-key-file "$HANDOFF_TOKEN_FILE"`, or revoke by local name on the issuing machine.
+`ctx add` stores its local entry as `owner`-typed (`ctx list --scoped` omits `handoff`, and local expiry is not tracked), while the server still enforces the token's `fs_scoped` path/TTL permissions and rejects `drive9 exec --fresh` (`403`)—work within the allowed subtree via `drive9 fs` or `drive9 mcp`. Revoking a token requires workspace owner credentials on the issuing machine: run `drive9 token revoke --api-key-file "$TOKEN_DIR/handoff.token"` with the owner context active (or name the token on issue, `drive9 token issue <name> ...`, and run `drive9 token revoke <name>`).
 
 ### 3. Atomic multi-file staging in SDKs (`client.transaction` / `Client.Transaction`)
 
