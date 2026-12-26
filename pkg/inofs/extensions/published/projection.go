@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/inofs"
+	"github.com/mem9-ai/drive9/pkg/inofs/extensions/remote"
 	"github.com/mem9-ai/drive9/pkg/pathutil"
 )
 
@@ -415,6 +416,25 @@ func (r *Router) syntheticNextChild(ctx context.Context, t *Target, synthPath st
 	return name, attr, err == nil, err
 }
 
+// mappedParent only translates identity. GetAttr still enforces the target's
+// cache TTL and validates the remote response on a miss.
+func (t *Target) mappedParent(branch uint64) uint64 {
+	src, ok := t.branchResolver.(*remote.FS)
+	if !ok {
+		return 0
+	}
+	parent, ok := src.PublishedDirParent(branch)
+	if !ok {
+		return 0
+	}
+	t.router.mu.Lock()
+	defer t.router.mu.Unlock()
+	if m := t.byBranch[parent]; m != nil {
+		return m.global
+	}
+	return 0
+}
+
 func (r *Router) lookupPublished(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
 	m, t, branch, ok := r.mappingSnapshot(parent)
 	if !ok || t == nil {
@@ -441,6 +461,15 @@ func (r *Router) lookupPublished(ctx context.Context, parent uint64, name string
 				return r.lookupInTarget(ctx, t, branch, name)
 			}
 			return r.projectedAncestorAttr(ctx, b, len(b.components)-1)
+		}
+		// OpenDir asks for ".." without a lookup pin. Keep the normal pin
+		// handoff for kernel lookups and the projection rules above for roots.
+		if inofs.LookupPinFrom(ctx) == nil {
+			if ino := t.mappedParent(branch); ino != 0 {
+				if attr, err := r.GetAttr(ctx, ino); !errors.Is(err, inofs.ErrStale) {
+					return attr, err
+				}
+			}
 		}
 		return r.lookupInTarget(ctx, t, branch, name)
 	}

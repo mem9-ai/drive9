@@ -7,8 +7,10 @@ import (
 	"sort"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/inofs"
 )
 
@@ -478,4 +480,102 @@ func entryNames(entries []inofs.DirEntry) []string {
 		out[i] = e.Name
 	}
 	return out
+}
+
+func TestPublishedConcurrentDirPages(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &Router{}
+		fs := newFakeMain()
+		first := &Target{router: r, branch: fs, started: true}
+		second := &Target{router: r, branch: fs, started: true}
+		gate := make(chan struct{})
+		fs.readDirPageHook = func(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+			select {
+			case <-gate:
+				return inofs.DirPage{NextCursor: cursor + "next"}, nil
+			case <-ctx.Done():
+				return inofs.DirPage{}, ctx.Err()
+			}
+		}
+		read := func(ctx context.Context, target *Target, ino uint64, cursor string, limit int) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				page, err := r.readBranchDirPage(ctx, target, ino, cursor, limit)
+				if err == nil && page.NextCursor != cursor+"next" {
+					t.Errorf("unexpected page: %+v", page)
+				}
+				done <- err
+			}()
+			return done
+		}
+		ctx := t.Context()
+		leaderCtx, stopLeader := context.WithCancel(ctx)
+		defer stopLeader()
+		waitCtx, stopWait := context.WithCancel(ctx)
+		defer stopWait()
+		leader := read(leaderCtx, first, 1, "", 10)
+		synctest.Wait()
+		waiter := read(waitCtx, first, 1, "", 10)
+		others := []<-chan error{
+			read(ctx, first, 1, "", 10),
+			read(ctx, first, 1, "", 10),
+			read(ctx, first, 1, "cursor", 10),
+			read(ctx, first, 1, "", 11),
+			read(ctx, first, 2, "", 10),
+			read(ctx, second, 1, "", 10),
+		}
+		synctest.Wait()
+		if got := fs.readDirPageCalls.Load(); got != 5 {
+			t.Errorf("backend calls = %d, want one for each of five distinct target/page keys", got)
+		}
+		stopWait()
+		requireErr(t, "canceled waiter", <-waiter, context.Canceled)
+		stopLeader()
+		requireErr(t, "canceled leader", <-leader, context.Canceled)
+		synctest.Wait()
+		if got := fs.readDirPageCalls.Load(); got != 6 {
+			t.Errorf("calls after cancellation = %d, want one replacement fetch", got)
+		}
+		close(gate)
+		for _, done := range others {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := <-read(ctx, first, 1, "", 10); err != nil || fs.readDirPageCalls.Load() != 7 {
+			t.Fatalf("completed flight reused: calls=%d err=%v", fs.readDirPageCalls.Load(), err)
+		}
+	})
+}
+
+func TestPublishedDirPageServerCancellationIsShared(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := newFakeMain()
+		target := &Target{router: &Router{}}
+		leader, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		serverErr := &client.PublishedError{StatusCode: 499, Code: client.V2MetaErrCodeCanceled}
+		fs.readDirPageHook = func(ctx context.Context, _ uint64, _ string, _ int) (inofs.DirPage, error) {
+			<-leader.Done()
+			return inofs.DirPage{}, errors.Join(context.Canceled, serverErr)
+		}
+		done := make(chan error, 2)
+		read := func(ctx context.Context) {
+			_, err := target.readPage(ctx, fs, dirPageKey{ino: 1, limit: 1})
+			done <- err
+		}
+		go read(leader)
+		synctest.Wait()
+		go read(t.Context())
+		synctest.Wait()
+		cancel()
+		for range 2 {
+			if err := <-done; !errors.Is(err, serverErr) {
+				t.Fatalf("lost server response: %v", err)
+			}
+		}
+		if n := fs.readDirPageCalls.Load(); n != 1 {
+			t.Fatalf("server cancellation caused %d fetches", n)
+		}
+	})
 }

@@ -18,6 +18,16 @@ func (f *FS) isPublishedView() bool {
 	return f.cfg.View.Kind == client.V2MetaViewPublished
 }
 
+// PublishedDirParent returns the parent observed by lookup or readdir.
+// Only directories inside an immutable Published tree have a stable parent.
+func (f *FS) PublishedDirParent(ino uint64) (uint64, bool) {
+	if !f.isPublishedView() || ino == inofs.RootIno {
+		return 0, false
+	}
+	meta, ok := f.nodes.metaOf(ino)
+	return meta.parentIno, ok && meta.kind == inofs.KindDir && meta.parentIno != 0
+}
+
 // mapError translates a remote error. Main uses the existing mapper; Published
 // always goes through the shared Published classifier before exposing a
 // sentinel, so PUBLISHED_* responses can never leak as generic ENOENT.

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 
+	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/inofs"
 )
 
@@ -129,13 +131,72 @@ func (r *Router) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, err
 	}
 }
 
+type dirPageKey struct {
+	ino    uint64
+	cursor string
+	limit  int
+}
+
+type dirPageFlight struct {
+	done  chan struct{}
+	page  inofs.DirPage
+	err   error
+	retry bool
+}
+
+// Only share overlapping reads of the same immutable target. The leader runs
+// inline so a FUSE interrupt can still cancel its HTTP request.
+func (t *Target) readPage(ctx context.Context, ds inofs.DirStreamFS, key dirPageKey) (inofs.DirPage, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return inofs.DirPage{}, err
+		}
+		t.router.mu.Lock()
+		if f := t.pages[key]; f != nil {
+			t.router.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return inofs.DirPage{}, ctx.Err()
+			case <-f.done:
+				if f.retry {
+					continue
+				}
+				if err := ctx.Err(); err != nil {
+					return inofs.DirPage{}, err
+				}
+				return f.page, f.err
+			}
+		}
+		if t.pages == nil {
+			t.pages = make(map[dirPageKey]*dirPageFlight)
+		}
+		f := &dirPageFlight{done: make(chan struct{})}
+		t.pages[key] = f
+		t.router.mu.Unlock()
+
+		defer func() {
+			t.router.mu.Lock()
+			delete(t.pages, key)
+			close(f.done)
+			t.router.mu.Unlock()
+		}()
+		f.page, f.err = ds.ReadDirPage(ctx, key.ino, key.cursor, key.limit)
+		// A late interrupt must not turn a server 499/504 into a retry.
+		if cause := ctx.Err(); cause != nil && errors.Is(f.err, cause) {
+			var pe *client.PublishedError
+			f.retry = !errors.As(f.err, &pe) || pe.StatusCode == 0
+		}
+		return f.page, f.err
+	}
+}
+
 func (r *Router) readBranchDirPage(ctx context.Context, target *Target, branch uint64, cursor string, limit int) (inofs.DirPage, error) {
 	if err := target.ensureStarted(ctx); err != nil {
 		return inofs.DirPage{}, err
 	}
 	var page inofs.DirPage
 	if ds, ok := inofs.As[inofs.DirStreamFS](target.branch); ok {
-		p, err := ds.ReadDirPage(ctx, branch, cursor, limit)
+		p, err := target.readPage(ctx, ds, dirPageKey{ino: branch, cursor: cursor, limit: limit})
 		if err != nil {
 			return inofs.DirPage{}, err
 		}

@@ -33,6 +33,7 @@ type Target struct {
 	retired           bool
 	bindingPath       string
 	bindingComponents []string
+	pages             map[dirPageKey]*dirPageFlight
 	byNode            map[string]*inoMapping
 	byBranch          map[uint64]*inoMapping
 	synth             map[string]*inoMapping

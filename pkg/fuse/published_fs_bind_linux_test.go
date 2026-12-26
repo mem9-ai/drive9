@@ -72,12 +72,13 @@ func (t *publishedKernelTree) addFile(parent, name, id, data string) {
 }
 
 type publishedKernelMock struct {
-	base          *v2MockMetaServer
-	srv           *httptest.Server
-	mu            sync.Mutex
-	published     map[string]*publishedKernelTree
-	publishedCaps atomic.Int32
-	mutations     atomic.Int32
+	base              *v2MockMetaServer
+	srv               *httptest.Server
+	mu                sync.Mutex
+	published         map[string]*publishedKernelTree
+	publishedCaps     atomic.Int32
+	publishedGetAttrs atomic.Int32
+	mutations         atomic.Int32
 
 	interruptDirTID     atomic.Int32
 	gateReadPlanOn      atomic.Bool
@@ -279,6 +280,7 @@ func (m *publishedKernelMock) handlePublished(w http.ResponseWriter, r *http.Req
 		w.Header().Set(client.V2MetaPublishedFSIDHeader, driveID)
 		writeV2TestJSON(w, http.StatusOK, client.V2MetaLookupResponse{Attr: publishedKernelAttr(child)})
 	case "/v2/meta/getattr":
+		m.publishedGetAttrs.Add(1)
 		var req client.V2MetaGetAttrRequest
 		if json.Unmarshal(body, &req) != nil {
 			writePublishedKernelErr(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, driveID, false)
@@ -828,6 +830,38 @@ func TestInodePublishedFSBindKernel(t *testing.T) {
 			t.Fatal("bind did not finish after Main read")
 		}
 		assertKernelFile(t, filepath.Join(stack.mp, "deps/go/tool.txt"), "published-A")
+	})
+
+	t.Run("Root.Stat skips unused parent attributes", func(t *testing.T) {
+		stack := newPublishedKernelStack(t, func(_ string, cfg *MountConfig) { cfg.AllowOther = true })
+		if err := stack.requestBind("/.deps", "drive_a"); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(filepath.Join(stack.mp, ".deps"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = root.Close() }()
+		before := stack.mock.publishedGetAttrs.Load()
+		if _, err := root.Stat("nested/inside.txt"); err != nil {
+			t.Fatal(err)
+		}
+		router := stack.raw.currentTarget().fs.(*v2RuntimeFS).publishedFS
+		bound, err := router.Lookup(t.Context(), inofs.RootIno, ".deps")
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested, err := router.Lookup(t.Context(), bound.Ino, "nested")
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent, err := router.Lookup(t.Context(), nested.Ino, "..")
+		if err != nil || parent.Ino != bound.Ino || parent.Kind != inofs.KindDir {
+			t.Fatalf("nested parent = %+v, %v, want binding root %d", parent, err, bound.Ino)
+		}
+		if got := stack.mock.publishedGetAttrs.Load() - before; got != 0 {
+			t.Fatalf("Stat through a cached parent issued %d extra Published getattr requests", got)
+		}
 	})
 
 	t.Run("Root.Stat retries interrupted Published OpenDir", func(t *testing.T) {
