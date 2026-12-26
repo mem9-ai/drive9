@@ -290,19 +290,22 @@ agents are still working.
 [Install the CLI](https://drive9.ai/). If you need a hosted workspace,
 run `drive9 create` once. [Select the workspace and hand off two test results](docs/guides/multi-agent-workspace.md#set-up-one-workspace).
 
-You can also build the binaries from source.
+To build from source instead, run these commands in the repository root.
+The last command adds the binaries to this shell's `PATH`.
 
 ```bash
 go build -o bin/drive9 ./cmd/drive9
 go build -o bin/drive9-server ./cmd/drive9-server
+export PATH="$PWD/bin:$PATH"
 ```
 
-If you already have an API key, connect to your server and mount a workspace.
+If you already have a hosted owner key in `DRIVE9_API_KEY`, use an unused
+context name and a FUSE-capable machine.
 
 ```bash
-bin/drive9 ctx add --name dev --server https://api.drive9.ai --api-key "$DRIVE9_API_KEY"
-bin/drive9 ctx use dev
-bin/drive9 mount --mode=fuse :/ ~/drive9
+drive9 ctx add --name dev --server https://api.drive9.ai --api-key "$DRIVE9_API_KEY"
+drive9 ctx use dev
+drive9 mount --mode=fuse :/ ~/drive9
 ```
 
 Simulate a sandbox handoff:
@@ -310,10 +313,10 @@ Simulate a sandbox handoff:
 ```bash
 # Sandbox A
 printf 'notes from run 42\n' > ~/drive9/run-42.txt
-bin/drive9 umount --require-drain ~/drive9
+drive9 umount --require-drain ~/drive9
 
 # Sandbox B
-bin/drive9 mount --mode=fuse :/ ~/drive9
+drive9 mount --mode=fuse :/ ~/drive9
 cat ~/drive9/run-42.txt
 ```
 
