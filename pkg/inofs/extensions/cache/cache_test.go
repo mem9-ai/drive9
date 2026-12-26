@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
@@ -71,6 +72,38 @@ func (c *countingFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []by
 func (c *countingFS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, error) {
 	c.batchReads.Add(1)
 	return c.mem.BatchRead(ctx, inos)
+}
+
+func TestPublishedRootProbeTTLAndInvalidation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backend := newCountingFS()
+		c := New(backend, Config{Exclusive: true, AttrTTL: time.Minute})
+		defer func() { _ = c.Stop(context.Background()) }()
+		root := inofs.Attr{Ino: inofs.RootIno, Kind: inofs.KindDir, Mode: 0o751, Revision: 1}
+		start := time.Now()
+		time.Sleep(40 * time.Second)
+		c.SeedPublishedRoot(root, start)
+		got, err := c.GetAttr(t.Context(), inofs.RootIno)
+		if err != nil || got != root || backend.getAttrs.Load() != 0 {
+			t.Fatalf("cached probe = %+v, %v, fetches=%d", got, err, backend.getAttrs.Load())
+		}
+		time.Sleep(21 * time.Second)
+		if _, err := c.GetAttr(t.Context(), inofs.RootIno); err != nil || backend.getAttrs.Load() != 1 {
+			t.Fatalf("expired probe: err=%v fetches=%d", err, backend.getAttrs.Load())
+		}
+		c.SeedPublishedRoot(root, time.Now())
+		c.onEvent(inofs.CacheEvent{Kind: inofs.EventAttrChanged, Ino: inofs.RootIno})
+		if _, err := c.GetAttr(t.Context(), inofs.RootIno); err != nil || backend.getAttrs.Load() != 2 {
+			t.Fatalf("invalidated probe: err=%v fetches=%d", err, backend.getAttrs.Load())
+		}
+
+		disabled := New(backend, Config{Exclusive: true, AttrTTL: -1})
+		defer func() { _ = disabled.Stop(context.Background()) }()
+		disabled.SeedPublishedRoot(root, time.Now())
+		if _, err := disabled.GetAttr(t.Context(), inofs.RootIno); err != nil || backend.getAttrs.Load() != 3 {
+			t.Fatalf("disabled cache: err=%v fetches=%d", err, backend.getAttrs.Load())
+		}
+	})
 }
 
 func TestCacheMetaDentryAndExclusiveLockFiles(t *testing.T) {
@@ -1823,5 +1856,27 @@ func TestCacheStopIdempotentNilInnerAndCancelsBG(t *testing.T) {
 	// Second Stop must be a safe no-op.
 	if err := cfs.Stop(ctx); err != nil {
 		t.Fatalf("second Stop: %v", err)
+	}
+}
+
+func TestCacheStopUnregistersOnlyOwnReclaimer(t *testing.T) {
+	ctx := context.Background()
+	budget := membudget.New(500, membudget.ModeEnforce, nil)
+	first := New(nil, Config{BlockSize: 4096, Budget: budget})
+	second := New(nil, Config{BlockSize: 4096, Budget: budget})
+	t.Cleanup(func() { _ = second.Stop(ctx) })
+
+	second.data.put(42, 0, 1, 400, make([]byte, 400), time.Now())
+	if got := budget.UsedBy(membudget.ClassReadCache); got != 400 {
+		t.Fatalf("read cache charge = %d, want 400", got)
+	}
+	if err := first.Stop(ctx); err != nil {
+		t.Fatalf("stop first: %v", err)
+	}
+	if err := budget.Acquire(membudget.ClassWriteBuffer, 500); err != nil {
+		t.Fatalf("second cache reclaimer was removed by first Stop: %v", err)
+	}
+	if second.data.hasBlock(42, 0) {
+		t.Fatal("second cache was not reclaimed")
 	}
 }

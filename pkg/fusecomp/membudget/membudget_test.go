@@ -2,6 +2,7 @@ package membudget
 
 import (
 	"errors"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -26,7 +27,10 @@ func TestNilBudgetIsNoop(t *testing.T) {
 	if got := b.Snapshot(); got.Over || got.Limit != 0 {
 		t.Fatalf("nil Snapshot = %+v", got)
 	}
-	b.RegisterReclaimer(ClassReadCache, func(int64) int64 { return 0 })
+	if tok := b.RegisterReclaimer(ClassReadCache, func(int64) int64 { return 0 }); tok != (ReclaimerToken{}) {
+		t.Fatalf("nil budget RegisterReclaimer token = %v, want zero", tok)
+	}
+	b.UnregisterReclaimer(ReclaimerToken{id: 1})
 }
 
 func TestChargeTracksClassesAndLimits(t *testing.T) {
@@ -207,6 +211,88 @@ func TestReclaimerOrderIsDeterministic(t *testing.T) {
 		if order[i] != want[i] {
 			t.Fatalf("reclaimer order = %v, want %v", order, want)
 		}
+	}
+}
+
+func TestReclaimerTokensSameClassOrderAndUnregister(t *testing.T) {
+	b := New(100, ModeEnforce, nil)
+	var order []string
+	tokA := b.RegisterReclaimer(ClassReadCache, func(int64) int64 {
+		order = append(order, "a")
+		return 0
+	})
+	tokB := b.RegisterReclaimer(ClassReadCache, func(int64) int64 {
+		order = append(order, "b")
+		return 0
+	})
+	tokC := b.RegisterReclaimer(ClassReadCache, func(int64) int64 {
+		order = append(order, "c")
+		return 0
+	})
+	if tokA == tokB || tokB == tokC || tokA == tokC || tokA == (ReclaimerToken{}) {
+		t.Fatalf("tokens are not distinct/comparable: %v %v %v", tokA, tokB, tokC)
+	}
+	_ = map[ReclaimerToken]struct{}{tokA: {}, tokB: {}, tokC: {}}
+
+	b.UnregisterReclaimer(tokB)
+	b.UnregisterReclaimer(tokB) // repeated unregister is a no-op
+	if err := b.Charge(ClassWriteBuffer, 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Acquire(ClassWriteBuffer, 10); !errors.Is(err, ErrExceeded) {
+		t.Fatalf("Acquire = %v, want ErrExceeded", err)
+	}
+	if want := []string{"a", "c"}; !reflect.DeepEqual(order, want) {
+		t.Fatalf("same-class reclaim order = %v, want %v", order, want)
+	}
+
+	if tok := b.RegisterReclaimer(ClassReadCache, nil); tok != (ReclaimerToken{}) {
+		t.Fatalf("nil reclaimer token = %v, want zero", tok)
+	}
+	order = nil
+	_ = b.Acquire(ClassWriteBuffer, 10)
+	if want := []string{"a", "c"}; !reflect.DeepEqual(order, want) {
+		t.Fatalf("nil registration cleared existing reclaimers: order=%v, want %v", order, want)
+	}
+
+	b.UnregisterReclaimer(tokA)
+	b.UnregisterReclaimer(tokC)
+	order = nil
+	_ = b.Acquire(ClassWriteBuffer, 10)
+	if len(order) != 0 {
+		t.Fatalf("reclaimers after unregister = %v, want none", order)
+	}
+}
+
+func TestReclaimersShareDeficitWithoutDoubleCounting(t *testing.T) {
+	b := New(100, ModeEnforce, nil)
+	var targets []int64
+	b.RegisterReclaimer(ClassReadCache, func(target int64) int64 {
+		targets = append(targets, target)
+		freed := min(target, int64(40))
+		b.Release(ClassReadCache, freed)
+		return freed
+	})
+	b.RegisterReclaimer(ClassReadCache, func(target int64) int64 {
+		targets = append(targets, target)
+		freed := min(target, int64(20))
+		b.Release(ClassReadCache, freed)
+		return freed
+	})
+	if err := b.Charge(ClassReadCache, 80); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Charge(ClassWriteBuffer, 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Acquire(ClassWriteBuffer, 50); err != nil {
+		t.Fatalf("Acquire = %v", err)
+	}
+	if want := []int64{50, 10}; !reflect.DeepEqual(targets, want) {
+		t.Fatalf("reclaim targets = %v, want %v", targets, want)
+	}
+	if got := b.Used(); got != 100 {
+		t.Fatalf("Used = %d, want 100", got)
 	}
 }
 

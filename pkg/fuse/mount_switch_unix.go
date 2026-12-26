@@ -22,6 +22,7 @@ type mountViewSwitch struct {
 	mu           sync.Mutex
 	goos         string
 	cfg          MountConfig
+	startup      *mountStartupState
 	baseClient   *client.Client
 	remoteRoot   string
 	actorID      string
@@ -66,6 +67,14 @@ func (s *mountViewSwitch) currentRuntime() *mountRuntime {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.current
+}
+
+func (s *mountViewSwitch) readOnlyState() *mountReadOnlyState {
+	if s.startup == nil {
+		s.startup = s.cfg.startupState()
+		s.cfg.startup = s.startup
+	}
+	return s.startup.readOnly
 }
 
 func (s *mountViewSwitch) toolMounts(ctx context.Context, update *mountcontrol.ToolMountUpdate) (map[string]string, error) {
@@ -395,6 +404,16 @@ func (s *mountViewSwitch) apply(ctx context.Context, req mountcontrol.SwitchRequ
 		return switchErrResp(req, mountcontrol.CodeSwitchUnsupported, "UNSUPPORTED", mountcontrol.ErrSwitchUnsupported)
 	}
 	isMain, layerRef, _ := req.NormalizedTarget()
+	if !isMain && s.current != nil {
+		if rfs := s.current.runtimeFS(); rfs != nil {
+			if v2, ok := rfs.(*v2RuntimeFS); ok && v2.publishedFS != nil {
+				if path, _, bound := v2.publishedFS.ActiveBinding(); bound {
+					return switchErrResp(req, mountcontrol.CodeSwitchUnsupported, "UNSUPPORTED",
+						fmt.Errorf("published fs binding at %q requires unbind before switching to a layer view", path))
+				}
+			}
+		}
+	}
 	if !isMain && s.cfg.publishedTools != nil && len(*s.cfg.publishedTools.Load()) != 0 {
 		return switchErrResp(req, mountcontrol.CodeSwitchUnsupported, "UNSUPPORTED", errors.New("published tools require the main view"))
 	}
@@ -550,8 +569,9 @@ func (s *mountViewSwitch) executeSwitchPrecheckedLocked(
 		}
 		baseRoot = canonBase
 		targetInfo = info
+		activeReadOnly := s.readOnlyState().Active()
 
-		if !s.cfg.ReadOnly {
+		if !activeReadOnly {
 			if info.Fence%2 == 1 && !info.MountExpired {
 				return switchErrResp(req, viewprotocol.CodeLayerMountConflict, "CONFLICT",
 					fmt.Errorf("layer %s already has an active exclusive mount lease", info.LayerID))
@@ -632,12 +652,13 @@ func (s *mountViewSwitch) executeSwitchPrecheckedLocked(
 		return classifyPreDecisionError(req, cause)
 	}
 
-	targetBinding := mountstate.SwitchBinding{ReadOnly: s.cfg.ReadOnly}
+	activeReadOnly := s.readOnlyState().Active()
+	targetBinding := mountstate.SwitchBinding{ReadOnly: activeReadOnly}
 	var newLease *layerMountBinding
 	if !isMain {
 		targetBinding.LayerID = targetInfo.LayerID
 		targetBinding.BaseRootPath = baseRoot
-		if !s.cfg.ReadOnly {
+		if !activeReadOnly {
 			if ierr := s.journal.AppendBindIntent(mountstate.PendingUnbind{
 				LayerID:     targetInfo.LayerID,
 				MountID:     snap.MountID,

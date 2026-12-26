@@ -52,11 +52,19 @@ type v2MockMetaServer struct {
 	nodes   map[string]*v2TestNode
 	objects map[string][]byte
 
-	capProbes       atomic.Int32
-	remoteMutations atomic.Int64
-	rejectCommitKey atomic.Value
-	sseMu           sync.Mutex
-	sseChans        map[chan string]struct{}
+	capProbes        atomic.Int32
+	remoteMutations  atomic.Int64
+	statusCalls      atomic.Int32
+	rootGetAttrCalls atomic.Int32
+	rejectCommitKey  atomic.Value
+	sseMu            sync.Mutex
+	sseChans         map[chan string]struct{}
+
+	statusCode        int
+	status            string
+	statusRaw         string
+	readOnlyMutations atomic.Bool
+	requests          []string
 }
 
 func newV2MockMetaServer(t *testing.T) *v2MockMetaServer {
@@ -75,12 +83,28 @@ func newV2MockMetaServer(t *testing.T) *v2MockMetaServer {
 				children: make(map[string]string),
 			},
 		},
-		objects:  make(map[string][]byte),
-		sseChans: make(map[chan string]struct{}),
+		objects:    make(map[string][]byte),
+		sseChans:   make(map[chan string]struct{}),
+		statusCode: http.StatusOK,
+		status:     "active",
 	}
 	m.srv = httptest.NewServer(http.HandlerFunc(m.serveHTTP))
 	t.Cleanup(m.srv.Close)
 	return m
+}
+
+func (m *v2MockMetaServer) setStatus(code int, status, raw string) {
+	m.mu.Lock()
+	m.statusCode = code
+	m.status = status
+	m.statusRaw = raw
+	m.mu.Unlock()
+}
+
+func (m *v2MockMetaServer) requestsSnapshot() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.requests...)
 }
 
 func (m *v2MockMetaServer) waitSSE(t *testing.T) {
@@ -188,6 +212,38 @@ func writeV2TestErr(w http.ResponseWriter, status int, code string, errno int, m
 }
 
 func (m *v2MockMetaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	m.requests = append(m.requests, r.URL.Path)
+	m.mu.Unlock()
+	if r.URL.Path == "/v1/status" && r.Method == http.MethodGet {
+		m.statusCalls.Add(1)
+		m.mu.Lock()
+		code, status, raw := m.statusCode, m.status, m.statusRaw
+		m.mu.Unlock()
+		if code == 0 {
+			code = http.StatusOK
+		}
+		if code != http.StatusOK {
+			if raw != "" {
+				http.Error(w, raw, code)
+			} else {
+				http.Error(w, "status unavailable", code)
+			}
+			return
+		}
+		if raw != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			_, _ = io.WriteString(w, raw)
+			return
+		}
+		writeV2TestJSON(w, code, map[string]any{
+			"status":           status,
+			"max_upload_bytes": 1 << 30,
+			"inline_threshold": 64 << 10,
+		})
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/s3/") {
 		key := strings.TrimPrefix(r.URL.Path, "/s3/")
 		if r.Method == http.MethodPut {
@@ -251,6 +307,16 @@ func (m *v2MockMetaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeV2TestJSON(w, http.StatusOK, map[string]any{"workspaces": []any{}})
 		return
 	}
+	switch r.URL.Path {
+	case "/v2/meta/setattr", "/v2/meta/create", "/v2/meta/mkdir", "/v2/meta/link",
+		"/v2/meta/unlink", "/v2/meta/rename-file", "/v2/meta/batch-create",
+		"/v2/meta/alloc-write", "/v2/meta/commit-write":
+		if m.readOnlyMutations.Load() {
+			m.remoteMutations.Add(1)
+			writeV2TestErr(w, http.StatusForbidden, client.V2MetaErrCodeReadOnly, 30, "tenant is read-only")
+			return
+		}
+	}
 
 	switch r.URL.Path {
 	case "/v2/meta/capabilities":
@@ -297,6 +363,9 @@ func (m *v2MockMetaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/v2/meta/getattr":
 		var req client.V2MetaGetAttrRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.NodeID == "root" {
+			m.rootGetAttrCalls.Add(1)
+		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		n, ok := m.nodes[req.NodeID]
@@ -654,6 +723,18 @@ func TestShouldUseV2MainRuntime(t *testing.T) {
 	}
 	crashedSt.Close()
 
+	t.Run("persisted binding refuses legacy recovery fallback", func(t *testing.T) {
+		cfg := MountConfig{
+			Server:           v2Srv.srv.URL,
+			publishedBinding: &publishedBindingInput{Path: "/deps/go", FSID: "drive_a"},
+		}
+		_, useV2, err := resolveV2Startup(context.Background(), cfg, v2Client, "/", crashedLegacyCacheDir, testMountHash, mountstate.SwitchBinding{})
+		if useV2 || err == nil {
+			t.Fatalf("resolveV2Startup = (useV2=%v, %v), want explicit startup failure", useV2, err)
+		}
+		requireMountExitCode(t, err, ExitStartupTransient)
+	})
+
 	// Legacy writecache leftover (.meta/.dat).
 	leftoverWCCacheDir := t.TempDir()
 	wcDir := cacheScopedDir(leftoverWCCacheDir, testMountHash, "writecache")
@@ -702,22 +783,20 @@ func TestShouldUseV2MainRuntime(t *testing.T) {
 			wantV2:    true,
 		},
 		{
-			name:        "non-empty crashed legacy staging dir stays on LegacyRuntime without probing",
-			cfg:         MountConfig{Server: v2Srv.srv.URL},
-			cl:          v2Client,
-			cacheBase:   crashedLegacyCacheDir,
-			mountHash:   testMountHash,
-			wantV2:      false,
-			wantNoProbe: true,
+			name:      "non-empty crashed legacy staging dir stays on LegacyRuntime after v2 probe and status",
+			cfg:       MountConfig{Server: v2Srv.srv.URL},
+			cl:        v2Client,
+			cacheBase: crashedLegacyCacheDir,
+			mountHash: testMountHash,
+			wantV2:    false,
 		},
 		{
-			name:        "legacy writecache leftover stays on LegacyRuntime without probing",
-			cfg:         MountConfig{Server: v2Srv.srv.URL},
-			cl:          v2Client,
-			cacheBase:   leftoverWCCacheDir,
-			mountHash:   testMountHash,
-			wantV2:      false,
-			wantNoProbe: true,
+			name:      "legacy writecache leftover stays on LegacyRuntime after v2 probe and status",
+			cfg:       MountConfig{Server: v2Srv.srv.URL},
+			cl:        v2Client,
+			cacheBase: leftoverWCCacheDir,
+			mountHash: testMountHash,
+			wantV2:    false,
 		},
 		{
 			name:      "read-only mount ignores legacy staging and selects V2MainRuntime",

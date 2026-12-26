@@ -1492,3 +1492,41 @@ func TestGetMigrationStateBypassesLifetimeStatusCache(t *testing.T) {
 		t.Fatalf("state after transition = %q, err=%v", got, err)
 	}
 }
+
+func TestGetTenantStatusBypassesLifetimeStatusCache(t *testing.T) {
+	var mu sync.Mutex
+	status := "active"
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		mu.Lock()
+		current := status
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"`+current+`","max_upload_bytes":1048576,"inline_threshold":65536}`)
+	}))
+	defer ts.Close()
+
+	c := New(ts.URL, "")
+	c.Warm(t.Context())
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("Warm hits = %d, want 1", got)
+	}
+	mu.Lock()
+	status = "published"
+	mu.Unlock()
+	got, err := c.GetTenantStatus(t.Context())
+	if err != nil || got != "published" {
+		t.Fatalf("GetTenantStatus = (%q, %v), want (published, nil)", got, err)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("fresh status hits = %d, want 2", got)
+	}
+	cached, err := c.tenantStatus(t.Context())
+	if err != nil || cached.Status != "active" {
+		t.Fatalf("cached status = (%+v, %v), want active", cached, err)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("cached status unexpectedly refetched: hits=%d", got)
+	}
+}

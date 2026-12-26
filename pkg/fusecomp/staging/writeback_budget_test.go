@@ -86,3 +86,29 @@ func TestWriteBackCacheReclaimsUnderPressure(t *testing.T) {
 		t.Fatal("reclaim dropped the pending entry (metadata must survive)")
 	}
 }
+
+func TestWriteBackCacheDetachKeepsOtherReclaimers(t *testing.T) {
+	first, err := NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := NewWriteBackCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := membudget.New(500, membudget.ModeEnforce, nil)
+	first.SetMemoryBudget(budget)
+	second.SetMemoryBudget(budget)
+	payload := make([]byte, 400)
+	if err := second.Put("/b.txt", payload, int64(len(payload)), PendingNew); err != nil {
+		t.Fatal(err)
+	}
+
+	first.SetMemoryBudget(nil)
+	if err := budget.Acquire(membudget.ClassWriteBuffer, 500); err != nil {
+		t.Fatalf("second cache reclaimer was removed: %v", err)
+	}
+	if second.HasInMemoryPayload("/b.txt") {
+		t.Fatal("second cache payload was not reclaimed")
+	}
+}

@@ -12,23 +12,24 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/inofs"
 )
 
 const (
-	defaultInlineThreshold     int64 = 64 << 10
-	defaultMaxInlineBytes      int64 = 4 << 20
-	defaultMaxBlockSize        int64 = 4 << 20
-	defaultChunkWindowSize     int64 = 64 << 20
-	defaultMaxReadPlanBlocks         = 512
-	defaultMaxBatchReadItems         = 128
-	defaultMaxBatchReadBytes         = 4 << 20
-	defaultMaxBatchCreateItems       = 64
-	defaultMaxBatchCreateBytes int64 = 4 << 20
-	defaultReadDirPageLimit          = 500
-	defaultReadConcurrency           = 16
-	defaultUploadConcurrency         = 8
-	defaultMaxNodes                  = 262_144
-	defaultReadPlanCacheEntries      = 4096
+	defaultInlineThreshold      int64 = 64 << 10
+	defaultMaxInlineBytes       int64 = 4 << 20
+	defaultMaxBlockSize         int64 = 4 << 20
+	defaultChunkWindowSize      int64 = 64 << 20
+	defaultMaxReadPlanBlocks          = 512
+	defaultMaxBatchReadItems          = 128
+	defaultMaxBatchReadBytes          = 4 << 20
+	defaultMaxBatchCreateItems        = 64
+	defaultMaxBatchCreateBytes  int64 = 4 << 20
+	defaultReadDirPageLimit           = 500
+	defaultReadConcurrency            = 16
+	defaultUploadConcurrency          = 8
+	defaultMaxNodes                   = 262_144
+	defaultReadPlanCacheEntries       = 4096
 	defaultBlockCacheMaxBytes   int64 = 512 << 20
 	defaultBlockCacheFreeRatio        = 0.10
 	defaultBlockCacheMaxOpenFDs       = 128
@@ -57,7 +58,12 @@ type Config struct {
 	BlockCacheMaxOpenFDs int
 	BlockCacheVerifyCRC  bool
 	OnRemoteOp           func(name string, err error, dur time.Duration, bytes uint64)
-	Logger               *zap.Logger
+	// OnReadOnly is called synchronously when a Main mutation receives a server
+	// READ_ONLY error (including from a background writeback flush).
+	OnReadOnly func()
+	// OnPublishedRoot receives the verified root and start time of its getattr probe.
+	OnPublishedRoot func(inofs.Attr, time.Time)
+	Logger          *zap.Logger
 }
 
 func (c Config) withDefaults() Config {

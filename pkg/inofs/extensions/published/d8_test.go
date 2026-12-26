@@ -1,0 +1,264 @@
+package published
+
+import (
+	"context"
+	"os"
+	"testing"
+
+	"github.com/mem9-ai/drive9/pkg/inofs"
+)
+
+func TestPublishedLookupReceiptPinMarksOldMainHandleShadowed(t *testing.T) {
+	ctx := context.Background()
+	main := newFakeMain()
+	outer := seedMainDir(t, main, inofs.RootIno, "outer")
+	oldP := seedMainDir(t, main, outer.Ino, "go")
+	seedFile(t, main.mem, oldP.Ino, "late.txt", "late")
+	branch := newFakeBranch()
+	r := newTestRouter(t, main, nil, branch)
+
+	outerAttr, err := r.Lookup(ctx, inofs.RootIno, "outer")
+	if err != nil {
+		t.Fatalf("observe outer: %v", err)
+	}
+	receipt := inofs.NewLookupPinReceipt()
+	oldPAttr, err := r.Lookup(inofs.WithLookupPin(ctx, receipt), outerAttr.Ino, "go")
+	if err != nil {
+		t.Fatalf("receipt lookup old P: %v", err)
+	}
+	if !receipt.Take(oldPAttr.Ino) {
+		t.Fatal("Main lookup did not hand off a pre-acquired lookup pin")
+	}
+	if got := main.pinner.count(oldPAttr.Ino); got != 1 {
+		t.Fatalf("Main lookup pin count = %d, want 1", got)
+	}
+
+	bindTestTarget(t, r, branch, "/outer/go")
+	r.mu.Lock()
+	_, shadowed := r.shadowed[oldPAttr.Ino]
+	r.mu.Unlock()
+	if !shadowed {
+		t.Fatal("old Main lookup-pinned inode was not marked shadowed")
+	}
+	mode := uint32(0o600)
+	_, err = r.SetAttr(ctx, oldPAttr.Ino, inofs.SetAttrRequest{Mode: &mode})
+	requireErr(t, "SetAttr on shadowed lookup-pinned inode", err, inofs.ErrReadOnly)
+	late, err := r.Lookup(ctx, oldPAttr.Ino, "late.txt")
+	if err != nil {
+		t.Fatalf("old Main dir Lookup late.txt: %v", err)
+	}
+	_, err = r.WriteAt(ctx, late.Ino, 0, []byte("x"))
+	requireErr(t, "inherited shadowed child WriteAt", err, inofs.ErrReadOnly)
+
+	r.Unbind()
+	// Adapter Forget releases the lookup pin through the composite pinner.
+	r.UnpinIno(oldPAttr.Ino)
+	if got := main.pinner.count(oldPAttr.Ino); got != 0 {
+		t.Fatalf("Main lookup pin count after Forget = %d, want 0", got)
+	}
+	if _, err := r.SetAttr(ctx, oldPAttr.Ino, inofs.SetAttrRequest{Mode: &mode}); err != nil {
+		t.Fatalf("SetAttr after unbind and Forget: %v", err)
+	}
+}
+
+func TestPublishedAncestorHintsSurviveUnrelatedMainEvents(t *testing.T) {
+	ctx := context.Background()
+	main := newFakeMain()
+	deps := seedMainDir(t, main, inofs.RootIno, "deps")
+	seedMainDir(t, main, inofs.RootIno, "other")
+	branch := newFakeBranch()
+	events := inofs.NewEventHub()
+	r := newTestRouter(t, main, func(cfg *Config) { cfg.MainEvents = events }, branch)
+	bindTestTarget(t, r, branch, "/deps/go")
+
+	rootDeps, err := r.Lookup(ctx, inofs.RootIno, "deps")
+	if err != nil || rootDeps.Ino != deps.Ino {
+		t.Fatalf("Lookup deps = (%+v, %v), want %d", rootDeps, err, deps.Ino)
+	}
+	events.Publish(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: 999_999, Name: "unrelated"})
+	pRoot, err := r.Lookup(ctx, rootDeps.Ino, "go")
+	if err != nil || !inofs.IsPublishedIno(pRoot.Ino) {
+		t.Fatalf("P lookup after unrelated event = (%+v, %v)", pRoot, err)
+	}
+
+	events.Publish(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: inofs.RootIno, Name: "deps"})
+	rootDeps2, err := r.Lookup(ctx, inofs.RootIno, "deps")
+	if err != nil || rootDeps2.Ino != deps.Ino {
+		t.Fatalf("re-resolved deps = (%+v, %v), want %d", rootDeps2, err, deps.Ino)
+	}
+	pRoot2, err := r.Lookup(ctx, rootDeps2.Ino, "go")
+	if err != nil || !inofs.IsPublishedIno(pRoot2.Ino) {
+		t.Fatalf("P lookup after related event = (%+v, %v)", pRoot2, err)
+	}
+}
+
+func TestMainDentryIndexCapsAndProtectedEdges(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("edge cap evicts unprotected oldest edge", func(t *testing.T) {
+		main := newFakeMain()
+		a := seedFile(t, main.mem, inofs.RootIno, "a", "a")
+		seedFile(t, main.mem, inofs.RootIno, "b", "b")
+		seedFile(t, main.mem, inofs.RootIno, "c", "c")
+		r := newTestRouter(t, main, func(cfg *Config) {
+			cfg.MaxDentryEdges = 2
+			cfg.MaxDentryNodes = 16
+		}, nil)
+		if _, err := r.Lookup(ctx, inofs.RootIno, "a"); err != nil {
+			t.Fatal(err)
+		}
+		r.PinIno(a.Ino)
+		if _, err := r.Lookup(ctx, inofs.RootIno, "b"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Lookup(ctx, inofs.RootIno, "c"); err != nil {
+			t.Fatal(err)
+		}
+		r.index.mu.Lock()
+		edgeCount := len(r.index.edges)
+		_, hasA := r.index.edges[dentryKey{parent: inofs.RootIno, name: "a"}]
+		_, hasB := r.index.edges[dentryKey{parent: inofs.RootIno, name: "b"}]
+		_, hasC := r.index.edges[dentryKey{parent: inofs.RootIno, name: "c"}]
+		r.index.mu.Unlock()
+		if edgeCount != 2 || !hasA || hasB || !hasC {
+			t.Fatalf("edges after cap: count=%d a=%v b=%v c=%v, want count=2 a=true b=false c=true", edgeCount, hasA, hasB, hasC)
+		}
+	})
+
+	t.Run("node cap and reset event", func(t *testing.T) {
+		main := newFakeMain()
+		seedFile(t, main.mem, inofs.RootIno, "a", "a")
+		seedFile(t, main.mem, inofs.RootIno, "b", "b")
+		seedFile(t, main.mem, inofs.RootIno, "c", "c")
+		events := inofs.NewEventHub()
+		r := newTestRouter(t, main, func(cfg *Config) {
+			cfg.MainEvents = events
+			cfg.MaxDentryNodes = 3
+			cfg.MaxDentryEdges = 16
+		}, nil)
+		a, err := r.Lookup(ctx, inofs.RootIno, "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.PinIno(a.Ino)
+		if _, err := r.Lookup(ctx, inofs.RootIno, "b"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Lookup(ctx, inofs.RootIno, "c"); err != nil {
+			t.Fatal(err)
+		}
+		r.index.mu.Lock()
+		nodes := len(r.index.nodeRefs)
+		_, hasA := r.index.edges[dentryKey{parent: inofs.RootIno, name: "a"}]
+		_, hasB := r.index.edges[dentryKey{parent: inofs.RootIno, name: "b"}]
+		r.index.mu.Unlock()
+		if nodes > 3 || !hasA || hasB {
+			t.Fatalf("nodes=%d a=%v b=%v, want nodes<=3 with protected a and evicted b", nodes, hasA, hasB)
+		}
+		events.Publish(inofs.CacheEvent{Kind: inofs.EventResetAll})
+		r.index.mu.Lock()
+		edgeCount := len(r.index.edges)
+		r.index.mu.Unlock()
+		if edgeCount != 0 {
+			t.Fatalf("edges after EventResetAll = %d, want 0", edgeCount)
+		}
+	})
+}
+
+func TestPublishedResetWithOpenAncestor(t *testing.T) {
+	ctx := t.Context()
+	main := newFakeMain()
+	deps := seedMainDir(t, main, inofs.RootIno, "deps")
+	seedMainDir(t, main, deps.Ino, "go")
+	events := inofs.NewEventHub()
+	branch := newFakeBranch()
+	r := newTestRouter(t, main, func(cfg *Config) { cfg.MainEvents = events }, branch)
+	bindTestTarget(t, r, branch, "/deps/go")
+	if _, err := r.Lookup(ctx, inofs.RootIno, "deps"); err != nil {
+		t.Fatal(err)
+	}
+	r.PinIno(deps.Ino)
+	defer r.UnpinIno(deps.Ino)
+	reset := func() { events.Publish(inofs.CacheEvent{Kind: inofs.EventResetAll}) }
+	reset()
+	if got, err := r.Lookup(ctx, deps.Ino, "go"); err != nil || !inofs.IsPublishedIno(got.Ino) {
+		t.Errorf("lookup via open ancestor after reset = %d, %v", got.Ino, err)
+	}
+	reset()
+	if entries, err := r.ReadDir(ctx, deps.Ino); err != nil || len(entries) != 1 || entries[0].Name != "go" || !inofs.IsPublishedIno(entries[0].Ino) {
+		t.Errorf("listing via open ancestor after reset = %v, %v", entries, err)
+	}
+	reset()
+	requireErr(t, "rmdir via open ancestor after reset", r.Rmdir(ctx, deps.Ino, "go"), inofs.ErrBusy)
+}
+
+func TestD8EvictedHardlink(t *testing.T) {
+	ctx := t.Context()
+	main := newFakeMain()
+	dir := seedMainDir(t, main, inofs.RootIno, "deps")
+	file := seedFile(t, main.mem, dir.Ino, "inside", "data")
+	if _, err := main.mem.Link(ctx, file.Ino, inofs.RootIno, "outside"); err != nil {
+		t.Fatal(err)
+	}
+	r := newTestRouter(t, main, func(cfg *Config) { cfg.MaxDentryEdges = 2 }, nil)
+	for _, key := range []dentryKey{{inofs.RootIno, "deps"}, {dir.Ino, "inside"}, {inofs.RootIno, "outside"}} {
+		if _, err := r.Lookup(ctx, key.parent, key.name); err != nil {
+			t.Fatal(err)
+		}
+		if key.name == "inside" {
+			r.PinIno(file.Ino)
+			r.UnpinIno(file.Ino)
+		}
+	}
+	f, err := r.Open(ctx, file.Ino, uint32(os.O_RDWR))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Release(ctx) }()
+	requireErr(t, "evicted inside alias", r.CheckBindBusy(ctx, "/deps"), inofs.ErrBusy)
+}
+
+func TestD8DirectoryChurn(t *testing.T) {
+	idx := newMainDentryIndex(3, 2)
+	for ino := uint64(2); ino < 100; ino++ {
+		idx.record(inofs.RootIno, "dir", ino, true, false)
+	}
+	if len(idx.byChild[2]) != 0 || len(idx.nodeRefs) != 2 {
+		t.Error("replaced directory retained")
+	}
+	idx.clear()
+	if len(idx.byChild) != 0 || len(idx.nodeRefs) != 0 || len(idx.edges) != 0 {
+		t.Error("directory retained after reset")
+	}
+}
+
+func TestD8CleanDirectoryScan(t *testing.T) {
+	main := newFakeMain()
+	dir := seedMainDir(t, main, inofs.RootIno, "dir")
+	plain := seedFile(t, main.mem, inofs.RootIno, "plain", "x")
+	r := newTestRouter(t, main, nil, nil)
+	if _, err := r.ReadDir(t.Context(), inofs.RootIno); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.index.byChild[plain.Ino]) != 0 || len(r.index.byChild[dir.Ino]) != 1 {
+		t.Fatal("ordinary directory scan must retain directory edges only for single-link clean entries")
+	}
+	r.PinIno(plain.Ino)
+
+	r.RecordKernelEntry(inofs.RootIno, plain.Ino, "plain")
+	f, err := r.Open(t.Context(), plain.Ino, uint32(os.O_RDWR))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.CheckBindBusy(t.Context(), "/dir"); err != nil {
+		t.Fatalf("READDIRPLUS outside binding blocked bind: %v", err)
+	}
+	requireErr(t, "READDIRPLUS inside binding", r.CheckBindBusy(t.Context(), "/plain"), inofs.ErrBusy)
+	if err := f.Release(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r.UnpinIno(plain.Ino)
+	if len(r.index.byChild[plain.Ino]) != 0 {
+		t.Fatal("clean file retained after last Forget")
+	}
+}

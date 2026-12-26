@@ -120,7 +120,8 @@ type WriteBackCache struct {
 	// budget, when set, is charged for the in-memory payloads this cache
 	// retains, so the write-back cache shows up in the process-level memory
 	// budget alongside the read cache and the write buffers.
-	budget *membudget.Budget
+	budget         *membudget.Budget
+	reclaimerToken membudget.ReclaimerToken
 
 	// pathLocks serializes file I/O for the same remotePath. Each entry
 	// tracks a mutex and the number of goroutines waiting to use it.
@@ -357,12 +358,16 @@ func (c *WriteBackCache) SetMemoryBudget(b *membudget.Budget) {
 		return
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.budget != nil {
+		c.budget.UnregisterReclaimer(c.reclaimerToken)
+	}
+	c.reclaimerToken = membudget.ReclaimerToken{}
 	c.budget = b
-	c.mu.Unlock()
 	if b != nil {
 		// The .dat files stay authoritative, so dropping the in-memory
 		// copies is a safe way to give bytes back under pressure.
-		b.RegisterReclaimer(membudget.ClassWriteCache, c.ReclaimBytes)
+		c.reclaimerToken = b.RegisterReclaimer(membudget.ClassWriteCache, c.ReclaimBytes)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -37,6 +38,9 @@ type FS struct {
 	rootID string
 	hasCap bool
 
+	publishedVerified atomic.Bool
+
+	startMu   sync.Mutex
 	lifeMu    sync.Mutex
 	started   bool
 	stopped   bool
@@ -65,6 +69,19 @@ func New(cfg Config) (*FS, error) {
 		return nil, errors.New("remote: nil client")
 	}
 	cfg = cfg.withDefaults()
+	if cfg.View.Kind == client.V2MetaViewPublished {
+		if cfg.View.DriveID == "" {
+			return nil, errors.New("remote: published view requires drive_id")
+		}
+		if cfg.View.LayerID != "" {
+			return nil, errors.New("remote: published view does not accept layer_id")
+		}
+		if cfg.RemoteRoot != "/" {
+			return nil, errors.New("remote: published view requires RemoteRoot /")
+		}
+		cfg.ReadOnly = true
+		cfg.Exclusive = true
+	}
 	var rpCache *readPlanCache
 	if cfg.ReadPlanCacheEntries > 0 {
 		rpCache = newReadPlanCache(cfg.ReadPlanCacheEntries)
@@ -264,58 +281,73 @@ func (f *FS) SnapshotInos() []uint64 {
 /* Lifecycle */
 
 func (f *FS) Start(ctx context.Context) error {
+	f.startMu.Lock()
+	defer f.startMu.Unlock()
+
 	f.lifeMu.Lock()
-	if f.started {
+	if f.started || f.stopped {
 		f.lifeMu.Unlock()
 		return nil
 	}
 	f.lifeMu.Unlock()
 
-	f.capsMu.RLock()
-	hasCap := f.hasCap
-	baseRootID := f.rootID
-	f.capsMu.RUnlock()
-
-	if !hasCap {
-		start := time.Now()
-		resp, err := f.cfg.Client.V2MetaCapabilities(ctx, f.cfg.View)
-		f.recordOp("stat", err, start, 0)
-		if err != nil {
-			return mapError(err)
+	if f.isPublishedView() {
+		if err := f.startPublished(ctx); err != nil {
+			return err
 		}
-		f.applyCapabilities(resp)
-		f.capsMu.RLock()
-		baseRootID = f.rootID
-		f.capsMu.RUnlock()
-	}
-
-	if f.cfg.RemoteRoot == "/" {
-		start := time.Now()
-		resp, err := f.cfg.Client.V2MetaGetAttr(ctx, client.V2MetaGetAttrRequest{
-			View:   f.cfg.View,
-			NodeID: baseRootID,
-		})
-		f.recordOp("stat", err, start, 0)
-		if err != nil {
-			return mapError(err)
-		}
-		f.nodes.pinRoot(resp.Attr.NodeID, resp.Attr)
 	} else {
-		rel := strings.TrimPrefix(f.cfg.RemoteRoot, "/")
-		start := time.Now()
-		resp, err := f.cfg.Client.V2MetaLookup(ctx, client.V2MetaLookupRequest{
-			View:     f.cfg.View,
-			ParentID: baseRootID,
-			RelPath:  rel,
-		})
-		f.recordOp("stat", err, start, 0)
-		if err != nil {
-			return mapError(err)
+		f.capsMu.RLock()
+		hasCap := f.hasCap
+		baseRootID := f.rootID
+		f.capsMu.RUnlock()
+
+		if !hasCap {
+			start := time.Now()
+			resp, err := f.cfg.Client.V2MetaCapabilities(ctx, f.cfg.View)
+			if err != nil {
+				mapped := f.mapError(err)
+				f.recordOp("stat", err, start, 0)
+				return mapped
+			}
+			f.recordOp("stat", nil, start, 0)
+			f.applyCapabilities(resp)
+			f.capsMu.RLock()
+			baseRootID = f.rootID
+			f.capsMu.RUnlock()
 		}
-		if resp.Attr.Kind != client.V2MetaKindDir {
-			return fmt.Errorf("remote root %q: %w", f.cfg.RemoteRoot, inofs.ErrNotDir)
+
+		if f.cfg.RemoteRoot == "/" {
+			start := time.Now()
+			resp, err := f.cfg.Client.V2MetaGetAttr(ctx, client.V2MetaGetAttrRequest{
+				View:   f.cfg.View,
+				NodeID: baseRootID,
+			})
+			if err != nil {
+				mapped := f.mapError(err)
+				f.recordOp("stat", err, start, 0)
+				return mapped
+			}
+			f.recordOp("stat", nil, start, 0)
+			f.nodes.pinRoot(resp.Attr.NodeID, resp.Attr)
+		} else {
+			rel := strings.TrimPrefix(f.cfg.RemoteRoot, "/")
+			start := time.Now()
+			resp, err := f.cfg.Client.V2MetaLookup(ctx, client.V2MetaLookupRequest{
+				View:     f.cfg.View,
+				ParentID: baseRootID,
+				RelPath:  rel,
+			})
+			if err != nil {
+				mapped := f.mapError(err)
+				f.recordOp("stat", err, start, 0)
+				return mapped
+			}
+			f.recordOp("stat", nil, start, 0)
+			if resp.Attr.Kind != client.V2MetaKindDir {
+				return fmt.Errorf("remote root %q: %w", f.cfg.RemoteRoot, inofs.ErrNotDir)
+			}
+			f.nodes.pinRoot(resp.Attr.NodeID, resp.Attr)
 		}
-		f.nodes.pinRoot(resp.Attr.NodeID, resp.Attr)
 	}
 
 	f.lifeMu.Lock()
@@ -325,11 +357,62 @@ func (f *FS) Start(ctx context.Context) error {
 	}
 	if !f.started {
 		f.started = true
-		if !f.cfg.Exclusive {
+		if f.isPublishedView() {
+			f.publishedVerified.Store(true)
+		} else if !f.cfg.Exclusive {
 			f.startSSELocked()
 		}
 	}
 	f.lifeMu.Unlock()
+	return nil
+}
+
+func (f *FS) startPublished(ctx context.Context) error {
+	start := time.Now()
+	resp, err := f.cfg.Client.V2MetaCapabilities(ctx, f.cfg.View)
+	if err != nil {
+		mapped := f.mapError(err)
+		f.recordOp("stat", err, start, 0)
+		return mapped
+	}
+	if err := client.ValidateV2MetaPublishedCapabilities(resp, f.cfg.View.DriveID); err != nil {
+		mapped := f.mapError(err)
+		f.recordOp("stat", err, start, 0)
+		return mapped
+	}
+	f.recordOp("stat", nil, start, 0)
+	f.applyCapabilities(resp)
+
+	start = time.Now()
+	rootResp, err := f.cfg.Client.V2MetaGetAttr(ctx, client.V2MetaGetAttrRequest{
+		View:   f.cfg.View,
+		NodeID: resp.RootID,
+	})
+	if err != nil {
+		mapped := f.mapError(err)
+		f.recordOp("stat", err, start, 0)
+		return mapped
+	}
+	if err := client.ValidateV2MetaPublishedRoot(rootResp, f.cfg.View.DriveID); err != nil {
+		mapped := f.mapError(err)
+		f.recordOp("stat", err, start, 0)
+		return mapped
+	}
+	if err := validatePublishedV2Attr(rootResp.Attr); err != nil {
+		mapped := f.mapError(err)
+		f.recordOp("stat", err, start, 0)
+		return mapped
+	}
+	// The transport may deliver a complete response concurrently with cancellation.
+	if err := ctx.Err(); err != nil {
+		f.recordOp("stat", err, start, 0)
+		return f.mapError(err)
+	}
+	f.recordOp("stat", nil, start, 0)
+	root := f.nodes.pinRoot(rootResp.Attr.NodeID, rootResp.Attr)
+	if f.cfg.OnPublishedRoot != nil {
+		f.cfg.OnPublishedRoot(root, start)
+	}
 	return nil
 }
 
@@ -382,10 +465,17 @@ func (f *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 		ParentID: parentID,
 		Name:     name,
 	})
-	f.recordOp("stat", err, start, 0)
 	if err != nil {
-		return inofs.Attr{}, mapError(err)
+		mapped := f.mapError(err)
+		f.recordOp("stat", err, start, 0)
+		return inofs.Attr{}, mapped
 	}
+	if err := f.validatePublishedLookupResponse(resp); err != nil {
+		mapped := f.mapError(err)
+		f.recordOp("stat", err, start, 0)
+		return inofs.Attr{}, mapped
+	}
+	f.recordOp("stat", nil, start, 0)
 	attr := f.internObservedOptions(resp.Attr, parent, false, receipt != nil)
 	if receipt != nil && attr.Ino > inofs.RootIno {
 		receipt.RecordPinned(attr.Ino)
@@ -404,10 +494,17 @@ func (f *FS) getAttrWithPin(ctx context.Context, ino uint64, receipt *inofs.Look
 		View:   f.cfg.View,
 		NodeID: nodeID,
 	})
-	f.recordOp("stat", err, start, 0)
 	if err != nil {
-		return inofs.Attr{}, mapError(err)
+		mapped := f.mapError(err)
+		f.recordOp("stat", err, start, 0)
+		return inofs.Attr{}, mapped
 	}
+	if err := f.validatePublishedGetAttrResponse(resp, nodeID); err != nil {
+		mapped := f.mapError(err)
+		f.recordOp("stat", err, start, 0)
+		return inofs.Attr{}, mapped
+	}
+	f.recordOp("stat", nil, start, 0)
 	attr := f.internObservedOptions(resp.Attr, 0, false, receipt != nil)
 	if receipt != nil && attr.Ino > inofs.RootIno {
 		receipt.RecordPinned(attr.Ino)
@@ -514,7 +611,7 @@ func (f *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 			return f.internObservedMode(resp.Attr, 0, modePtr != nil && *modePtr == 0), nil
 		}
 		lastErr = err
-		if explicitRev == 0 && (client.IsV2MetaRevisionConflict(err) || isExtentTransientRetryable(err)) {
+		if explicitRev == 0 && (f.isRevisionConflict(err) || isExtentTransientRetryable(err)) {
 			if attempt+1 < attempts {
 				if isExtentTransientRetryable(err) {
 					if berr := waitBackoff(ctx, retryDelay(attempt, err)); berr != nil {
@@ -529,9 +626,9 @@ func (f *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 				continue
 			}
 		}
-		return inofs.Attr{}, mapError(err)
+		return inofs.Attr{}, f.mutationError(err)
 	}
-	return inofs.Attr{}, mapError(lastErr)
+	return inofs.Attr{}, f.mutationError(lastErr)
 }
 
 // ReadDirPage implements inofs.DirStreamFS for cursor-paginated directory reads.
@@ -554,10 +651,17 @@ func (f *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 		Limit:        limit,
 		IncludeAttrs: true,
 	})
-	f.recordOp("list", err, start, 0)
 	if err != nil {
-		return inofs.DirPage{}, mapError(err)
+		mapped := f.mapError(err)
+		f.recordOp("list", err, start, 0)
+		return inofs.DirPage{}, mapped
 	}
+	if err := f.validatePublishedReadDirResponse(resp); err != nil {
+		mapped := f.mapError(err)
+		f.recordOp("list", err, start, 0)
+		return inofs.DirPage{}, mapped
+	}
+	f.recordOp("list", nil, start, 0)
 	entries := make([]inofs.DirEntry, 0, len(resp.Entries))
 	for _, item := range resp.Entries {
 		var v2attr client.V2MetaAttr
@@ -625,10 +729,17 @@ func (f *FS) ReadLink(ctx context.Context, ino uint64) (string, error) {
 		View:   f.cfg.View,
 		NodeID: nodeID,
 	})
-	f.recordOp("stat", err, start, 0)
 	if err != nil {
-		return "", mapError(err)
+		mapped := f.mapError(err)
+		f.recordOp("stat", err, start, 0)
+		return "", mapped
 	}
+	if err := f.validatePublishedReadLinkResponse(resp); err != nil {
+		mapped := f.mapError(err)
+		f.recordOp("stat", err, start, 0)
+		return "", mapped
+	}
+	f.recordOp("stat", nil, start, 0)
 	return resp.Target, nil
 }
 
@@ -674,7 +785,7 @@ func (f *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 		f.recordOp("write", err, start, 0)
 	}
 	if err != nil {
-		return inofs.Attr{}, nil, mapError(err)
+		return inofs.Attr{}, nil, f.mutationError(err)
 	}
 
 	receipt := inofs.LookupPinFrom(ctx)
@@ -753,7 +864,7 @@ func (f *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 	})
 	f.recordOp("mutation", err, start, 0)
 	if err != nil {
-		return inofs.Attr{}, mapError(err)
+		return inofs.Attr{}, f.mutationError(err)
 	}
 	receipt := inofs.LookupPinFrom(ctx)
 	attr := f.internObservedOptions(resp.Attr, parent, perm == 0, receipt != nil)
@@ -790,7 +901,7 @@ func (f *FS) Symlink(ctx context.Context, parent uint64, name, target string) (i
 	})
 	f.recordOp("mutation", err, start, 0)
 	if err != nil {
-		return inofs.Attr{}, mapError(err)
+		return inofs.Attr{}, f.mutationError(err)
 	}
 	receipt := inofs.LookupPinFrom(ctx)
 	attr := f.internObservedOptions(resp.Attr, parent, false, receipt != nil)
@@ -825,7 +936,7 @@ func (f *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (i
 	})
 	f.recordOp("mutation", err, start, 0)
 	if err != nil {
-		return inofs.Attr{}, mapError(err)
+		return inofs.Attr{}, f.mutationError(err)
 	}
 	receipt := inofs.LookupPinFrom(ctx)
 	attr := f.internObservedOptions(resp.Attr, 0, false, receipt != nil)
@@ -855,7 +966,7 @@ func (f *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 	})
 	f.recordOp("mutation", err, start, 0)
 	if err != nil {
-		return mapError(err)
+		return f.mutationError(err)
 	}
 	if childIno, ok := f.nodes.takeDentryHint(parent, name); ok {
 		f.invalidateReadPlans(childIno)
@@ -882,7 +993,7 @@ func (f *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	})
 	f.recordOp("mutation", err, start, 0)
 	if err != nil {
-		return mapError(err)
+		return f.mutationError(err)
 	}
 	_, _ = f.nodes.takeDentryHint(parent, name)
 	return nil
@@ -923,7 +1034,7 @@ func (f *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	})
 	f.recordOp("stat", err, srcLookupStart, 0)
 	if err != nil {
-		return mapError(err)
+		return f.mapError(err)
 	}
 	srcAttr := f.nodes.intern(srcResp.Attr, oldParent)
 	noReplace := flags&inofs.RenameNoReplace != 0
@@ -943,7 +1054,7 @@ func (f *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 				return inofs.ErrExist
 			}
 			if !client.IsV2MetaNotFound(dstErr) {
-				return mapError(dstErr)
+				return f.mapError(dstErr)
 			}
 		}
 		_, err = f.cfg.Client.V2MetaRenameDir(ctx, client.V2MetaRenameDirRequest{
@@ -968,7 +1079,7 @@ func (f *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	}
 	f.recordOp("mutation", err, start, 0)
 	if err != nil {
-		return mapError(err)
+		return f.mutationError(err)
 	}
 	f.nodes.setParentHint(srcAttr.Ino, newParent)
 	_, _ = f.nodes.takeDentryHint(oldParent, oldName)
@@ -1043,7 +1154,7 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 		})
 		f.recordOp(opName, err, start, uint64(batchBytes))
 		if err != nil {
-			mapped := mapError(err)
+			mapped := f.mutationError(err)
 			for _, p := range batch {
 				results[p.origIdx] = inofs.BatchCreateResult{Err: mapped}
 			}
@@ -1068,7 +1179,7 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 					}
 					continue
 				}
-				results[p.origIdx] = inofs.BatchCreateResult{Err: mapError(rawErr)}
+				results[p.origIdx] = inofs.BatchCreateResult{Err: f.mutationError(rawErr)}
 				continue
 			}
 			if res.Attr == nil {
@@ -1271,6 +1382,58 @@ func (f *FS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, e
 		})
 		var totalBytes uint64
 		if err == nil {
+			if verr := f.validatePublishedBatchReadResponse(resp); verr != nil {
+				err = verr
+			}
+		}
+		if err == nil && f.isPublishedView() {
+			decoded := make([][]byte, len(resp.Items))
+			for i, item := range resp.Items {
+				if item.Status != client.V2MetaBatchStatusOK {
+					continue
+				}
+				data, decErr := base64.StdEncoding.DecodeString(item.InlineDataBase64)
+				if decErr != nil {
+					err = publishedProtocolError("decode published batch-read inline data")
+					break
+				}
+				decoded[i] = data
+			}
+			if err == nil {
+				for i, item := range resp.Items {
+					if item.Attr != nil {
+						attr := *item.Attr
+						if attr.NodeID == "" {
+							attr.NodeID = item.NodeID
+						}
+						if attr.Revision == 0 && item.Revision > 0 {
+							attr.Revision = item.Revision
+						}
+						if updated, prevRev, ok := f.nodes.updateExistingV2Attr(attr); ok && updated.Revision > 0 {
+							if prevRev > 0 && updated.Revision > prevRev {
+								f.invalidateReadPlans(updated.Ino)
+							} else {
+								f.invalidateReadPlansOlderThan(updated.Ino, updated.Revision)
+							}
+						}
+					}
+					if item.Status != client.V2MetaBatchStatusOK {
+						continue
+					}
+					ino, ok := byID[item.NodeID]
+					if !ok {
+						continue
+					}
+					data := decoded[i]
+					out[ino] = data
+					totalBytes += uint64(len(data))
+					if item.Attr == nil && item.Revision > 0 {
+						f.invalidateReadPlansOlderThan(ino, item.Revision)
+						f.nodes.updateRevision(ino, item.Revision, int64(len(data)))
+					}
+				}
+			}
+		} else if err == nil {
 			for _, item := range resp.Items {
 				if item.Status != client.V2MetaBatchStatusOK {
 					continue
@@ -1293,7 +1456,7 @@ func (f *FS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, e
 		}
 		f.recordOp("read", err, start, totalBytes)
 		if err != nil {
-			return out, mapError(err)
+			return out, f.mapError(err)
 		}
 	}
 	return out, nil
@@ -1324,10 +1487,17 @@ func (f *FS) InternNodeID(ctx context.Context, nodeID string) (uint64, error) {
 		View:   f.cfg.View,
 		NodeID: nodeID,
 	})
-	f.recordOp("stat", err, start, 0)
 	if err != nil {
-		return 0, mapError(err)
+		mapped := f.mapError(err)
+		f.recordOp("stat", err, start, 0)
+		return 0, mapped
 	}
+	if err := f.validatePublishedGetAttrResponse(resp, nodeID); err != nil {
+		mapped := f.mapError(err)
+		f.recordOp("stat", err, start, 0)
+		return 0, mapped
+	}
+	f.recordOp("stat", nil, start, 0)
 	attr := f.internObserved(resp.Attr, 0)
 	return attr.Ino, nil
 }

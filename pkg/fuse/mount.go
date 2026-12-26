@@ -1,6 +1,7 @@
 package fuse
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -44,6 +45,8 @@ type MountConfig struct {
 	Token               string
 	PublishedTools      map[string]string
 	publishedTools      *atomic.Pointer[toolMounts]
+	startup             *mountStartupState
+	publishedBinding    *publishedBindingInput
 	MountPoint          string
 	RemoteRoot          string
 	RemoteRootDefaulted bool
@@ -808,44 +811,86 @@ const (
 	publishedScopeRestricted
 )
 
-// verifyPublishedCredential checks the actual mount credential, including keys
+type publishedCredentialCheck struct {
+	scope     publishedCredentialScope
+	transient bool
+	err       error
+}
+
+// checkPublishedCredential checks the actual mount credential, including keys
 // replayed through a worker's environment. API-key shape does not identify its
 // scope. The existing token list is an owner-only, read-only endpoint.
-func verifyPublishedCredential(ctx context.Context, cfg MountConfig) publishedCredentialScope {
+func checkPublishedCredential(ctx context.Context, cfg MountConfig) publishedCredentialCheck {
 	if cfg.Token != "" {
-		return publishedScopeRestricted
+		return publishedCredentialCheck{scope: publishedScopeRestricted, err: errors.New("delegated token cannot own a published fs binding")}
 	}
 	if cfg.APIKey == "" {
-		return publishedScopeUnknown
+		return publishedCredentialCheck{scope: publishedScopeUnknown, err: errors.New("missing API key")}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(cfg.Server, "/")+"/v1/tokens?limit=1", nil)
 	if err != nil {
-		return publishedScopeUnknown
+		return publishedCredentialCheck{scope: publishedScopeUnknown, err: err}
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	// A redirect or an unrelated successful response is not owner proof.
 	resp, err := http.DefaultTransport.RoundTrip(req)
 	if err != nil {
-		return publishedScopeUnknown
+		return publishedCredentialCheck{scope: publishedScopeUnknown, transient: true, err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return publishedCredentialCheck{scope: publishedScopeUnknown, transient: true, err: err}
+	}
 	var proof struct {
 		Tokens []json.RawMessage `json:"tokens"`
 		Error  string            `json:"error"`
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&proof) != nil {
-		return publishedScopeUnknown
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	if decoder.Decode(&proof) != nil {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
+			return publishedCredentialCheck{scope: publishedScopeUnknown, transient: true, err: fmt.Errorf("token proof HTTP %d", resp.StatusCode)}
+		}
+		return publishedCredentialCheck{scope: publishedScopeUnknown, err: errors.New("malformed token proof")}
+	}
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return publishedCredentialCheck{scope: publishedScopeUnknown, err: errors.New("token proof has trailing data")}
 	}
 	switch {
 	case resp.StatusCode == http.StatusOK && proof.Tokens != nil:
-		return publishedScopeOwner
+		return publishedCredentialCheck{scope: publishedScopeOwner}
 	case resp.StatusCode == http.StatusForbidden && proof.Error == "scoped token cannot manage tokens":
-		return publishedScopeRestricted
+		return publishedCredentialCheck{scope: publishedScopeRestricted, err: errors.New("scoped token cannot own a published fs binding")}
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError:
+		return publishedCredentialCheck{scope: publishedScopeUnknown, transient: true, err: fmt.Errorf("token proof HTTP %d", resp.StatusCode)}
 	default:
-		return publishedScopeUnknown
+		return publishedCredentialCheck{
+			scope: publishedScopeUnknown,
+			err:   fmt.Errorf("token proof HTTP %d: %s", resp.StatusCode, proof.Error),
+		}
 	}
+}
+
+// verifyPublishedCredential checks the actual mount credential, including keys
+// replayed through a worker's environment. API-key shape does not identify its
+// scope. The existing token list is an owner-only, read-only endpoint.
+func verifyPublishedCredential(ctx context.Context, cfg MountConfig) publishedCredentialScope {
+	return checkPublishedCredential(ctx, cfg).scope
+}
+
+func requirePublishedOwnerCredential(ctx context.Context, cfg MountConfig) error {
+	result := checkPublishedCredential(ctx, cfg)
+	if result.scope == publishedScopeOwner {
+		return nil
+	}
+	detail := "published fs binding requires verified whole-drive owner credentials"
+	if result.transient {
+		return ExitStartupTransientErr(detail, result.err)
+	}
+	return ExitStartupPermanentErr(detail, result.err)
 }
 
 // A relative path such as "." can still refer to the underlying directory
@@ -869,6 +914,8 @@ func mountWithConfig(cfg MountConfig) error {
 	if cfg.APIKey == "" && cfg.Token == "" {
 		return fmt.Errorf("fuse: either APIKey or Token is required")
 	}
+	startup := newMountStartupState(cfg.ReadOnly)
+	cfg.startup = startup
 
 	var baseClient *client.Client
 	if cfg.Token != "" {
@@ -892,7 +939,10 @@ func mountWithConfig(cfg MountConfig) error {
 	cfg.RemoteRoot = mv.remoteRoot
 	rt := mv.switcher.currentRuntime()
 	f := rt.runtimeFS()
-	fuseOpts := newGoFuseMountOptions(cfg)
+	initialReadOnly := startup.readOnly.Initial()
+	mountCfg := cfg
+	mountCfg.ReadOnly = initialReadOnly
+	fuseOpts := newGoFuseMountOptions(mountCfg)
 
 	profiler, err := perf.StartProfiler(cfg.toProfilingOptions())
 	if err != nil {
@@ -1043,9 +1093,9 @@ func mountWithConfig(cfg MountConfig) error {
 	if mv.memoryBudget != nil {
 		fmt.Fprintf(os.Stderr, "drive9: memory budget: %s\n", mv.memoryBudget.Snapshot().String())
 	}
-	fmt.Fprint(os.Stderr, readyMessage(cfg.MountPoint, cfg.Server, actorID, cfg.ReadOnly, policyString(rt.policy), cacheDesc, shadowDesc, cfg.OmitProcessStateCredentials))
+	fmt.Fprint(os.Stderr, readyMessage(cfg.MountPoint, cfg.Server, actorID, initialReadOnly, policyString(rt.policy), cacheDesc, shadowDesc, cfg.OmitProcessStateCredentials))
 
-	lease := startMountLease(context.Background(), baseClient, actorID, cfg.MountPoint, cfg.ReadOnly)
+	lease := startMountLease(context.Background(), baseClient, actorID, cfg.MountPoint, initialReadOnly)
 	defer lease.Close()
 
 	sigCh := make(chan os.Signal, 2)

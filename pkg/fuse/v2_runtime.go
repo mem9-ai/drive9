@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -30,6 +29,7 @@ import (
 	inofsgit "github.com/mem9-ai/drive9/pkg/inofs/extensions/git"
 	inofsloc "github.com/mem9-ai/drive9/pkg/inofs/extensions/localize"
 	inofsposix "github.com/mem9-ai/drive9/pkg/inofs/extensions/posix"
+	inofspublished "github.com/mem9-ai/drive9/pkg/inofs/extensions/published"
 	inofsremote "github.com/mem9-ai/drive9/pkg/inofs/extensions/remote"
 	inofswb "github.com/mem9-ai/drive9/pkg/inofs/extensions/writeback"
 	"github.com/mem9-ai/drive9/pkg/logger"
@@ -41,13 +41,10 @@ import (
 
 const v2CapabilitiesProbeTimeout = 5 * time.Second
 
-// shouldUseV2MainRuntime decides at session start whether a mount qualifies for
-// the pure inode-addressed /v2/meta/* stack. LayerFS, published-tools, explicit
-// extension-pinned mounts, mounts with uncommitted legacy staging data, and
-// legacy servers without /v2/meta/* stay on LegacyRuntime unchanged — unless
-// uncommitted V2 writeback WAL files exist on disk, in which case it fails
-// closed with an actionable error instead of silently skipping V2 recovery. No
-// per-request fallback ever happens once selected.
+// shouldUseV2MainRuntime is the direct-startup form of the selection helper. It
+// performs main v2 eligibility/capabilities, the one fresh startup status gate,
+// and the pending staging/WAL decision. Mount lifecycles reuse a shared
+// mountStartupState through resolveV2Startup so rebuilds never re-fetch status.
 func shouldUseV2MainRuntime(
 	ctx context.Context,
 	cfg MountConfig,
@@ -57,76 +54,9 @@ func shouldUseV2MainRuntime(
 	mountHash string,
 	binding mountstate.SwitchBinding,
 ) (*client.V2MetaCapabilitiesResponse, bool, error) {
-	var (
-		v2Pending bool
-		v2Detail  string
-	)
-	if !cfg.ReadOnly && cacheBase != "" && mountHash != "" {
-		v2Pending, v2Detail = hasV2PendingStaging(cacheBase, mountHash)
-	}
-	refuseFallback := func(reason string, cause error) (*client.V2MetaCapabilitiesResponse, bool, error) {
-		if !v2Pending {
-			return nil, false, nil
-		}
-		if cause != nil {
-			return nil, false, fmt.Errorf(
-				"fuse: refusing fallback to legacy runtime while uncommitted v2 writeback staging exists (%s); restore v2 connectivity or recover pending WAL before remounting (%s: %w)",
-				v2Detail, reason, cause,
-			)
-		}
-		return nil, false, fmt.Errorf(
-			"fuse: refusing fallback to legacy runtime while uncommitted v2 writeback staging exists (%s); recover pending WAL on v2 main runtime before switching (%s)",
-			v2Detail, reason,
-		)
-	}
-
-	if cl == nil {
-		return refuseFallback("missing API client", nil)
-	}
-	if binding.LayerID != "" {
-		return refuseFallback(fmt.Sprintf("mount targets layer %q", binding.LayerID), nil)
-	}
-	if cfg.publishedTools != nil {
-		return refuseFallback("published tools overlay requires legacy runtime", nil)
-	}
-	if len(cfg.Extensions) > 0 {
-		return refuseFallback("explicit --extensions requires legacy runtime", nil)
-	}
-	if !cfg.ReadOnly && cacheBase != "" && mountHash != "" {
-		if pending, detail := hasLegacyPendingStaging(cacheBase, mountHash); pending {
-			logger.Warn(ctx, "legacy_pending_staging_detected_using_legacy_runtime",
-				zap.String("server", cfg.Server),
-				zap.String("remote_root", remoteRoot),
-				zap.String("mount_hash", mountHash),
-				zap.String("detail", detail))
-			return refuseFallback(fmt.Sprintf("legacy staging also pending: %s", detail), nil)
-		}
-	}
-
-	probeCtx, cancel := context.WithTimeout(ctx, v2CapabilitiesProbeTimeout)
-	defer cancel()
-	caps, err := cl.V2MetaCapabilities(probeCtx, client.V2MetaView{Kind: client.V2MetaViewMain})
-	if err != nil {
-		if client.IsV2MetaUnsupported(err) {
-			logger.Info(ctx, "v2_meta_unsupported_using_legacy_runtime",
-				zap.String("server", cfg.Server),
-				zap.String("remote_root", remoteRoot),
-				zap.Error(err))
-			return refuseFallback("server does not support /v2/meta/*", err)
-		}
-		logger.Warn(ctx, "v2_meta_capabilities_probe_failed_using_legacy_runtime",
-			zap.String("server", cfg.Server),
-			zap.String("remote_root", remoteRoot),
-			zap.Error(err))
-		return refuseFallback("v2 capabilities probe failed", err)
-	}
-	if caps == nil || !slices.Contains(caps.SupportedViews, string(client.V2MetaViewMain)) {
-		logger.Info(ctx, "v2_meta_main_view_not_advertised_using_legacy_runtime",
-			zap.String("server", cfg.Server),
-			zap.String("remote_root", remoteRoot))
-		return refuseFallback("server did not advertise v2 main view", nil)
-	}
-	return caps, true, nil
+	localCfg := cfg
+	localCfg.startup = cfg.startupState()
+	return resolveV2Startup(ctx, localCfg, cl, remoteRoot, cacheBase, mountHash, binding)
 }
 
 func v2StagingDir(cacheBase, mountHash string) string {
@@ -255,7 +185,12 @@ func buildV2MainRuntime(
 	caps *client.V2MetaCapabilitiesResponse,
 	memoryBudget *membudget.Budget,
 	sharedCounters *perf.Counters,
+	readOnlyState *mountReadOnlyState,
 ) (*mountRuntime, error) {
+	if readOnlyState == nil {
+		readOnlyState = inofspublished.NewReadOnlyState(cfg.ReadOnly)
+	}
+	cfg.ReadOnly = readOnlyState.Active()
 	if sharedCounters == nil {
 		sharedCounters = perf.NewCounters(cfg.PerfCounters || cfg.PerfSamplesPath != "")
 	}
@@ -369,6 +304,7 @@ func buildV2MainRuntime(
 		BlockCacheFreeRatio: cfg.DiskReadCacheFreeRatio,
 		BlockCacheVerifyCRC: cfg.BlockCacheVerifyCRC,
 		OnRemoteOp:          onRemoteOp,
+		OnReadOnly:          readOnlyState.Latch,
 		Logger:              logger.L(),
 	})
 	if err != nil {
@@ -390,13 +326,13 @@ func buildV2MainRuntime(
 		cacheBlockSize = int(bs)
 	}
 	cacheFS := inofscache.New(remoteFS, inofscache.Config{
-		AttrTTL:                 attrTTL,
-		EntryTTL:                entryTTL,
-		DirTTL:                  dirTTL,
-		NegativeTTL:             negEntryTTL,
-		DataTTL:                 readCacheTTL,
-		MaxDirEntries:           cfg.DirCacheMaxEntries,
-		MaxDataBytes:            cfg.CacheSize,
+		AttrTTL:       attrTTL,
+		EntryTTL:      entryTTL,
+		DirTTL:        dirTTL,
+		NegativeTTL:   negEntryTTL,
+		DataTTL:       readCacheTTL,
+		MaxDirEntries: cfg.DirCacheMaxEntries,
+		MaxDataBytes:  cfg.CacheSize,
 		// Block-granular L1 cache uses scan-resistant per-inode self-eviction,
 		// so keep MaxFileSize=0 rather than applying legacy whole-file cutoff
 		// (ReadCacheMaxFileBytes=4 MiB), which would disable L1 & readahead for
@@ -557,17 +493,73 @@ func buildV2MainRuntime(
 		builtTop = topFS
 	}
 
-	// Layer 7: Ultra-thin go-fuse RawFileSystem adapter wrapped by v2RuntimeFS.
 	var eventSource inofs.EventSource = remoteFS
 	if gitFS != nil {
 		eventSource = gitFS
 	}
+
+	// Layer 7: Published FS composite router above the whole Main stack.
+	publishedCacheCfg := inofscache.Config{
+		AttrTTL:                 attrTTL,
+		EntryTTL:                entryTTL,
+		DirTTL:                  dirTTL,
+		NegativeTTL:             negEntryTTL,
+		DataTTL:                 readCacheTTL,
+		MaxDirEntries:           cfg.DirCacheMaxEntries,
+		MaxDataBytes:            cfg.CacheSize,
+		BlockSize:               cacheBlockSize,
+		ParallelReadConcurrency: cfg.ParallelReadConcurrency,
+		DiskCacheMaxBytes:       cacheDiskMaxBytes,
+		DiskCacheFreeRatio:      cfg.DiskReadCacheFreeRatio,
+		PrefetchOnReadDir:       &prefetchEnabled,
+		PrefetchMaxFiles:        cfg.PrefetchMaxFiles,
+		PrefetchMaxFileBytes:    cfg.PrefetchMaxFileBytes,
+		PrefetchMaxBytes:        cfg.PrefetchMaxBytes,
+		Exclusive:               true,
+		Budget:                  memoryBudget,
+		Perf:                    sharedCounters,
+		Logger:                  logger.L(),
+	}
+	pubFS, err := inofspublished.New(inofspublished.Config{
+		Main:              topFS,
+		Client:            cl,
+		Scope:             mountHash,
+		RemoteRoot:        remoteRoot,
+		CacheBase:         cacheBase,
+		Cache:             publishedCacheCfg,
+		Budget:            memoryBudget,
+		MainEvents:        eventSource,
+		DefaultUID:        &uid,
+		DefaultGID:        &gid,
+		ReadOnly:          readOnlyState,
+		WritebackSnapshot: wbFS.PendingSnapshot,
+		HasPendingWrite:   wbFS.HasPendingWrite,
+		Logger:            logger.L(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("fuse: v2 published router: %w", err)
+	}
+	topFS = pubFS
+	builtTop = pubFS
+	if cfg.publishedBinding != nil {
+		target, terr := pubFS.NewTarget(inofspublished.TargetSpec{FSID: cfg.publishedBinding.FSID})
+		if terr != nil {
+			return nil, fmt.Errorf("fuse: restore published binding target: %w", terr)
+		}
+		if aerr := pubFS.ActivateBinding(target, cfg.publishedBinding.Path); aerr != nil {
+			return nil, fmt.Errorf("fuse: restore published binding %q: %w", cfg.publishedBinding.Path, aerr)
+		}
+	}
+
+	// Layer 8: Ultra-thin go-fuse RawFileSystem adapter wrapped by v2RuntimeFS.
 	v2 := &v2RuntimeFS{
 		remote:        remoteFS,
 		wb:            wbFS,
 		posix:         posixFS,
 		git:           gitFS,
 		localize:      localizeFS,
+		publishedFS:   pubFS,
+		readOnly:      readOnlyState,
 		perf:          sharedCounters,
 		mountPt:       cfg.MountPoint,
 		rootTag:       remoteRoot,
@@ -608,16 +600,18 @@ func buildV2MainRuntime(
 type v2RuntimeFS struct {
 	*adapter.Adapter
 
-	remote   *inofsremote.FS
-	wb       *inofswb.FS
-	posix    *inofsposix.FS
-	git      *inofsgit.FS
-	localize *inofsloc.FS
-	perf     *perf.Counters
-	stderr   io.Writer // defaults to os.Stderr when nil; overridable in tests
-	mountPt  string
-	rootTag  string
-	srvTag   string
+	remote      *inofsremote.FS
+	wb          *inofswb.FS
+	posix       *inofsposix.FS
+	git         *inofsgit.FS
+	localize    *inofsloc.FS
+	publishedFS *inofspublished.Router
+	readOnly    *mountReadOnlyState
+	perf        *perf.Counters
+	stderr      io.Writer // defaults to os.Stderr when nil; overridable in tests
+	mountPt     string
+	rootTag     string
+	srvTag      string
 
 	drainMu           sync.Mutex
 	unmounted         atomic.Bool
@@ -636,6 +630,9 @@ var _ runtimeFS = (*v2RuntimeFS)(nil)
 func (v *v2RuntimeFS) onEntryLookup(parent, child uint64, name string) {
 	if child <= inofs.RootIno {
 		return
+	}
+	if v.publishedFS != nil {
+		v.publishedFS.RecordKernelEntry(parent, child, name)
 	}
 	v.refMu.Lock()
 	v.kernelLookups[child]++
@@ -791,10 +788,14 @@ func (v *v2RuntimeFS) QueueStats() *perf.QueueStats {
 }
 
 func (v *v2RuntimeFS) HeldLockCount() int {
-	if v.posix == nil {
-		return 0
+	total := 0
+	if v.posix != nil {
+		total += v.posix.HeldLockCount()
 	}
-	return v.posix.HeldLockCount()
+	if v.publishedFS != nil {
+		total += v.publishedFS.LocalHeldLockCount()
+	}
+	return total
 }
 
 func (v *v2RuntimeFS) NonRootKernelLookupCount() int {

@@ -72,6 +72,8 @@ type openDirStream struct {
 	exhausted    bool
 	streaming    bool
 	hasRead      bool
+	pinned       bool
+	stale        bool
 	snapGen      uint64
 	snapReset    uint64
 	entriesFresh bool
@@ -110,6 +112,7 @@ type Adapter struct {
 	pinMu         sync.Mutex
 	pinStopped    bool
 	pinnedLookups map[uint64]uint64
+	pinnedDirs    map[uint64]int
 }
 
 var _ gofuse.RawFileSystem = (*Adapter)(nil)
@@ -128,6 +131,7 @@ func New(fs inofs.Filesystem, cfg Config) *Adapter {
 	}
 	if pinner != nil {
 		a.pinnedLookups = make(map[uint64]uint64)
+		a.pinnedDirs = make(map[uint64]int)
 	}
 	return a
 }
@@ -307,6 +311,12 @@ func (a *Adapter) Stop(ctx context.Context) error {
 	if a.pinner != nil {
 		a.pinMu.Lock()
 		a.pinStopped = true
+		for ino, count := range a.pinnedDirs {
+			for range count {
+				a.pinner.UnpinIno(ino)
+			}
+		}
+		clear(a.pinnedDirs)
 		for ino := range a.pinnedLookups {
 			a.pinner.UnpinIno(ino)
 		}
@@ -356,6 +366,15 @@ func toStatus(err error) gofuse.Status {
 		return gofuse.ENOATTR
 	}
 	return gofuse.Status(inofs.ToErrno(err))
+}
+
+// Only a FUSE interrupt on this request makes a locally canceled read retryable.
+func readStatus(cancel <-chan struct{}, err error) gofuse.Status {
+	st := toStatus(err)
+	if st == gofuse.Status(syscall.ECANCELED) && reqContext(cancel).Err() != nil && errors.Is(err, inofs.ErrLocalCanceled) {
+		return gofuse.EINTR
+	}
+	return st
 }
 
 func setFuseTime(sec *uint64, nsec *uint32, t time.Time) {
@@ -488,7 +507,7 @@ func (a *Adapter) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name s
 			out.NodeId = 0
 			out.SetEntryTimeout(a.cfg.NegEntryTTL)
 		}
-		st := toStatus(err)
+		st := readStatus(cancel, err)
 		a.record("lookup", start, st, 0)
 		return st
 	}
@@ -523,7 +542,7 @@ func (a *Adapter) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *
 	start := time.Now()
 	attr, err := a.fs.GetAttr(reqContextWithHeader(cancel, &input.InHeader), input.NodeId)
 	if err != nil {
-		st := toStatus(err)
+		st := readStatus(cancel, err)
 		a.record("getattr", start, st, 0)
 		return st
 	}
@@ -733,7 +752,7 @@ func (a *Adapter) Readlink(cancel <-chan struct{}, header *gofuse.InHeader) ([]b
 	start := time.Now()
 	target, err := a.fs.ReadLink(reqContextWithHeader(cancel, header), header.NodeId)
 	if err != nil {
-		st := toStatus(err)
+		st := readStatus(cancel, err)
 		a.record("readlink", start, st, 0)
 		return nil, st
 	}
@@ -746,7 +765,7 @@ func (a *Adapter) Access(cancel <-chan struct{}, input *gofuse.AccessIn) gofuse.
 	ctx := reqContextWithHeader(cancel, &input.InHeader)
 	if a.cfg.ReadOnly && input.Mask&gofuse.W_OK != 0 {
 		if _, err := a.fs.GetAttr(ctx, input.NodeId); err != nil {
-			st := toStatus(err)
+			st := readStatus(cancel, err)
 			a.record("access", start, st, 0)
 			return st
 		}
@@ -754,7 +773,7 @@ func (a *Adapter) Access(cancel <-chan struct{}, input *gofuse.AccessIn) gofuse.
 		return gofuse.EROFS
 	}
 	if err := inofs.ForwardAccess(ctx, a.fs, input.NodeId, input.Mask); err != nil {
-		st := toStatus(err)
+		st := readStatus(cancel, err)
 		a.record("access", start, st, 0)
 		return st
 	}
@@ -863,7 +882,7 @@ func (a *Adapter) Read(cancel <-chan struct{}, input *gofuse.ReadIn, buf []byte)
 		n, err = a.fs.ReadAt(ctx, input.NodeId, int64(input.Offset), buf)
 	}
 	if err != nil {
-		st := toStatus(err)
+		st := readStatus(cancel, err)
 		a.record("read", start, st, 0)
 		return nil, st
 	}
@@ -1022,7 +1041,7 @@ func (a *Adapter) Lseek(cancel <-chan struct{}, in *gofuse.LseekIn, out *gofuse.
 	}
 	off, err := lf.Lseek(reqContextWithHeader(cancel, &in.InHeader), in.NodeId, int64(in.Offset), whence)
 	if err != nil {
-		return toStatus(err)
+		return readStatus(cancel, err)
 	}
 	if off < 0 {
 		return gofuse.EIO
@@ -1092,6 +1111,7 @@ func (a *Adapter) rewindDirStreamLocked(ctx context.Context, stream *openDirStre
 	stream.snapGen = snapGen
 	stream.snapReset = snapReset
 	stream.entriesFresh = fresh
+	stream.stale = false
 	return nil
 }
 
@@ -1131,14 +1151,14 @@ func (a *Adapter) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gof
 	ctx := reqContextWithHeader(cancel, &input.InHeader)
 	if !a.cfg.DefaultPermissions {
 		if err := inofs.ForwardAccess(ctx, a.fs, input.NodeId, inofs.AccessR); err != nil {
-			st := toStatus(err)
+			st := readStatus(cancel, err)
 			a.record("opendir", start, st, 0)
 			return st
 		}
 	}
 	entries, nextCursor, exhausted, streaming, snapGen, snapReset, fresh, err := a.loadDirInitial(ctx, input.NodeId)
 	if err != nil {
-		st := toStatus(err)
+		st := readStatus(cancel, err)
 		a.record("opendir", start, st, 0)
 		return st
 	}
@@ -1152,6 +1172,18 @@ func (a *Adapter) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gof
 		snapGen:      snapGen,
 		snapReset:    snapReset,
 		entriesFresh: fresh,
+	}
+	if a.pinner != nil && input.NodeId > inofs.RootIno {
+		a.pinMu.Lock()
+		if !a.pinStopped {
+			if a.pinnedDirs == nil {
+				a.pinnedDirs = make(map[uint64]int)
+			}
+			a.pinner.PinIno(input.NodeId)
+			a.pinnedDirs[input.NodeId]++
+			stream.pinned = true
+		}
+		a.pinMu.Unlock()
 	}
 
 	fh := a.allocFH()
@@ -1181,9 +1213,9 @@ func (a *Adapter) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gof
 		a.record("readdir", start, gofuse.OK, 0)
 		return gofuse.OK
 	}
-	if input.Offset == 0 && stream.hasRead {
+	if stream.stale || (input.Offset == 0 && stream.hasRead) {
 		if err := a.rewindDirStreamLocked(ctx, stream); err != nil {
-			st := toStatus(err)
+			st := readStatus(cancel, err)
 			a.record("readdir", start, st, 0)
 			return st
 		}
@@ -1196,7 +1228,7 @@ func (a *Adapter) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gof
 			if added > 0 {
 				break
 			}
-			st := toStatus(err)
+			st := readStatus(cancel, err)
 			a.record("readdir", start, st, 0)
 			return st
 		}
@@ -1236,9 +1268,9 @@ func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out 
 		a.record("readdirplus", start, gofuse.OK, 0)
 		return gofuse.OK
 	}
-	if input.Offset == 0 && (stream.hasRead || !stream.entriesFresh || !a.dirMutUnchanged(stream.ino, stream.snapGen, stream.snapReset)) {
+	if stream.stale || (input.Offset == 0 && (stream.hasRead || !stream.entriesFresh || !a.dirMutUnchanged(stream.ino, stream.snapGen, stream.snapReset))) {
 		if err := a.rewindDirStreamLocked(ctx, stream); err != nil {
-			st := toStatus(err)
+			st := readStatus(cancel, err)
 			a.record("readdirplus", start, st, 0)
 			return st
 		}
@@ -1251,7 +1283,7 @@ func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out 
 			if added > 0 {
 				break
 			}
-			st := toStatus(err)
+			st := readStatus(cancel, err)
 			a.record("readdirplus", start, st, 0)
 			return st
 		}
@@ -1370,8 +1402,55 @@ func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out 
 
 func (a *Adapter) ReleaseDir(input *gofuse.ReleaseIn) {
 	a.dirsMu.Lock()
+	stream := a.openDirs[input.Fh]
 	delete(a.openDirs, input.Fh)
 	a.dirsMu.Unlock()
+	if stream == nil || !stream.pinned || a.pinner == nil {
+		return
+	}
+	a.pinMu.Lock()
+	if !a.pinStopped && a.pinnedDirs[stream.ino] > 0 {
+		if a.pinnedDirs[stream.ino] == 1 {
+			delete(a.pinnedDirs, stream.ino)
+		} else {
+			a.pinnedDirs[stream.ino]--
+		}
+		a.pinner.UnpinIno(stream.ino)
+	}
+	a.pinMu.Unlock()
+}
+
+// MarkDirsStale forces already-open directory streams for the listed inodes to
+// reload the current namespace on their next ReadDir or ReadDirPlus, even when
+// the kernel resumes at a non-zero offset. Published target streams are never
+// passed here; they keep serving their pinned target generation.
+func (a *Adapter) MarkDirsStale(inos []uint64) {
+	if a == nil || len(inos) == 0 {
+		return
+	}
+	targets := make(map[uint64]struct{}, len(inos))
+	for _, ino := range inos {
+		if ino != 0 {
+			targets[ino] = struct{}{}
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	a.dirsMu.RLock()
+	var streams []*openDirStream
+	for _, stream := range a.openDirs {
+		if _, ok := targets[stream.ino]; ok {
+			streams = append(streams, stream)
+		}
+	}
+	a.dirsMu.RUnlock()
+	for _, stream := range streams {
+		stream.mu.Lock()
+		stream.stale = true
+		stream.entriesFresh = false
+		stream.mu.Unlock()
+	}
 }
 
 func (a *Adapter) FsyncDir(cancel <-chan struct{}, input *gofuse.FsyncIn) gofuse.Status {
