@@ -368,6 +368,15 @@ func toStatus(err error) gofuse.Status {
 	return gofuse.Status(inofs.ToErrno(err))
 }
 
+// Only a FUSE interrupt on this request makes a locally canceled read retryable.
+func readStatus(cancel <-chan struct{}, err error) gofuse.Status {
+	st := toStatus(err)
+	if st == gofuse.Status(syscall.ECANCELED) && reqContext(cancel).Err() != nil && errors.Is(err, inofs.ErrLocalCanceled) {
+		return gofuse.EINTR
+	}
+	return st
+}
+
 func setFuseTime(sec *uint64, nsec *uint32, t time.Time) {
 	if t.IsZero() {
 		return
@@ -498,7 +507,7 @@ func (a *Adapter) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name s
 			out.NodeId = 0
 			out.SetEntryTimeout(a.cfg.NegEntryTTL)
 		}
-		st := toStatus(err)
+		st := readStatus(cancel, err)
 		a.record("lookup", start, st, 0)
 		return st
 	}
@@ -533,7 +542,7 @@ func (a *Adapter) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *
 	start := time.Now()
 	attr, err := a.fs.GetAttr(reqContextWithHeader(cancel, &input.InHeader), input.NodeId)
 	if err != nil {
-		st := toStatus(err)
+		st := readStatus(cancel, err)
 		a.record("getattr", start, st, 0)
 		return st
 	}
@@ -743,7 +752,7 @@ func (a *Adapter) Readlink(cancel <-chan struct{}, header *gofuse.InHeader) ([]b
 	start := time.Now()
 	target, err := a.fs.ReadLink(reqContextWithHeader(cancel, header), header.NodeId)
 	if err != nil {
-		st := toStatus(err)
+		st := readStatus(cancel, err)
 		a.record("readlink", start, st, 0)
 		return nil, st
 	}
@@ -756,7 +765,7 @@ func (a *Adapter) Access(cancel <-chan struct{}, input *gofuse.AccessIn) gofuse.
 	ctx := reqContextWithHeader(cancel, &input.InHeader)
 	if a.cfg.ReadOnly && input.Mask&gofuse.W_OK != 0 {
 		if _, err := a.fs.GetAttr(ctx, input.NodeId); err != nil {
-			st := toStatus(err)
+			st := readStatus(cancel, err)
 			a.record("access", start, st, 0)
 			return st
 		}
@@ -764,7 +773,7 @@ func (a *Adapter) Access(cancel <-chan struct{}, input *gofuse.AccessIn) gofuse.
 		return gofuse.EROFS
 	}
 	if err := inofs.ForwardAccess(ctx, a.fs, input.NodeId, input.Mask); err != nil {
-		st := toStatus(err)
+		st := readStatus(cancel, err)
 		a.record("access", start, st, 0)
 		return st
 	}
@@ -873,7 +882,7 @@ func (a *Adapter) Read(cancel <-chan struct{}, input *gofuse.ReadIn, buf []byte)
 		n, err = a.fs.ReadAt(ctx, input.NodeId, int64(input.Offset), buf)
 	}
 	if err != nil {
-		st := toStatus(err)
+		st := readStatus(cancel, err)
 		a.record("read", start, st, 0)
 		return nil, st
 	}
@@ -1032,7 +1041,7 @@ func (a *Adapter) Lseek(cancel <-chan struct{}, in *gofuse.LseekIn, out *gofuse.
 	}
 	off, err := lf.Lseek(reqContextWithHeader(cancel, &in.InHeader), in.NodeId, int64(in.Offset), whence)
 	if err != nil {
-		return toStatus(err)
+		return readStatus(cancel, err)
 	}
 	if off < 0 {
 		return gofuse.EIO
@@ -1142,14 +1151,14 @@ func (a *Adapter) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gof
 	ctx := reqContextWithHeader(cancel, &input.InHeader)
 	if !a.cfg.DefaultPermissions {
 		if err := inofs.ForwardAccess(ctx, a.fs, input.NodeId, inofs.AccessR); err != nil {
-			st := toStatus(err)
+			st := readStatus(cancel, err)
 			a.record("opendir", start, st, 0)
 			return st
 		}
 	}
 	entries, nextCursor, exhausted, streaming, snapGen, snapReset, fresh, err := a.loadDirInitial(ctx, input.NodeId)
 	if err != nil {
-		st := toStatus(err)
+		st := readStatus(cancel, err)
 		a.record("opendir", start, st, 0)
 		return st
 	}
@@ -1206,7 +1215,7 @@ func (a *Adapter) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gof
 	}
 	if stream.stale || (input.Offset == 0 && stream.hasRead) {
 		if err := a.rewindDirStreamLocked(ctx, stream); err != nil {
-			st := toStatus(err)
+			st := readStatus(cancel, err)
 			a.record("readdir", start, st, 0)
 			return st
 		}
@@ -1219,7 +1228,7 @@ func (a *Adapter) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gof
 			if added > 0 {
 				break
 			}
-			st := toStatus(err)
+			st := readStatus(cancel, err)
 			a.record("readdir", start, st, 0)
 			return st
 		}
@@ -1261,7 +1270,7 @@ func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out 
 	}
 	if stream.stale || (input.Offset == 0 && (stream.hasRead || !stream.entriesFresh || !a.dirMutUnchanged(stream.ino, stream.snapGen, stream.snapReset))) {
 		if err := a.rewindDirStreamLocked(ctx, stream); err != nil {
-			st := toStatus(err)
+			st := readStatus(cancel, err)
 			a.record("readdirplus", start, st, 0)
 			return st
 		}
@@ -1274,7 +1283,7 @@ func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out 
 			if added > 0 {
 				break
 			}
-			st := toStatus(err)
+			st := readStatus(cancel, err)
 			a.record("readdirplus", start, st, 0)
 			return st
 		}

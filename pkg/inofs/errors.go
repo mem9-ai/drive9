@@ -3,6 +3,7 @@ package inofs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"syscall"
 )
@@ -37,6 +38,10 @@ var (
 	ErrBusy             = errors.New("inofs: device or resource busy")
 	ErrNXIO             = errors.New("inofs: no such device or address")
 )
+
+// ErrLocalCanceled distinguishes a canceled client request from a server
+// cancellation when both carry ECANCELED.
+var ErrLocalCanceled = fmt.Errorf("inofs: local request: %w", context.Canceled)
 
 // ToErrno maps an inofs or context error into a POSIX syscall.Errno.
 func ToErrno(err error) syscall.Errno {

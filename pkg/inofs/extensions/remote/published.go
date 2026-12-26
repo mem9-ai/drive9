@@ -76,6 +76,9 @@ func mapPublishedError(pe *client.PublishedError) error {
 	case syscall.EROFS:
 		return fmt.Errorf("%w: %w", inofs.ErrReadOnly, pe)
 	case syscall.ECANCELED:
+		if pe.StatusCode == 0 {
+			return fmt.Errorf("%w: %w", inofs.ErrLocalCanceled, pe)
+		}
 		return fmt.Errorf("%w: %w", context.Canceled, pe)
 	case syscall.ETIMEDOUT:
 		return fmt.Errorf("%w: %w", context.DeadlineExceeded, pe)

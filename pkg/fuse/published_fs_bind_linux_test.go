@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,7 +28,9 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fuse/adapter"
 	"github.com/mem9-ai/drive9/pkg/inofs"
+	"github.com/mem9-ai/drive9/pkg/inofs/extensions/remote"
 	"github.com/mem9-ai/drive9/pkg/mountcontrol"
 )
 
@@ -76,6 +79,7 @@ type publishedKernelMock struct {
 	publishedCaps atomic.Int32
 	mutations     atomic.Int32
 
+	interruptDirTID     atomic.Int32
 	gateReadPlanOn      atomic.Bool
 	gateReadPlanEntered chan struct{}
 	gateReadPlanRelease chan struct{}
@@ -291,6 +295,19 @@ func (m *publishedKernelMock) handlePublished(w http.ResponseWriter, r *http.Req
 		var req client.V2MetaReadDirRequest
 		if json.Unmarshal(body, &req) != nil {
 			writePublishedKernelErr(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, driveID, false)
+			return
+		}
+		if tid := m.interruptDirTID.Swap(0); tid != 0 {
+			// Interrupt the thread blocked in openat only after its HTTP request arrives.
+			if err := unix.Tgkill(os.Getpid(), int(tid), unix.SIGURG); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+				http.Error(w, "FUSE interrupt did not cancel readdir", http.StatusInternalServerError)
+			}
 			return
 		}
 		dir := tree.nodes[req.DirID]
@@ -813,6 +830,29 @@ func TestInodePublishedFSBindKernel(t *testing.T) {
 		assertKernelFile(t, filepath.Join(stack.mp, "deps/go/tool.txt"), "published-A")
 	})
 
+	t.Run("Root.Stat retries interrupted Published OpenDir", func(t *testing.T) {
+		stack := newPublishedKernelStack(t, nil)
+		if err := stack.requestBind("/.deps", "drive_a"); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(filepath.Join(stack.mp, ".deps"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = root.Close() }()
+
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		stack.mock.interruptDirTID.Store(int32(unix.Gettid()))
+		info, err := root.Stat("nested/inside.txt")
+		if err != nil {
+			t.Fatalf("Stat through interrupted parent: %v", err)
+		}
+		if stack.mock.interruptDirTID.Load() != 0 || info.Size() != int64(len("A-inside")) {
+			t.Fatalf("expected interrupted readdir followed by a successful retry, got %v", info)
+		}
+	})
+
 	t.Run("open ancestor survives SSE reset", func(t *testing.T) {
 		stack := newPublishedKernelStack(t, func(_ string, cfg *MountConfig) {
 			cfg.Exclusive = false
@@ -988,4 +1028,117 @@ func slicesContainsString(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+type failedPublishedGetAttr struct {
+	inofs.BaseFS
+	err error
+}
+
+func (f *failedPublishedGetAttr) GetAttr(context.Context, uint64) (inofs.Attr, error) {
+	return inofs.Attr{}, f.err
+}
+
+// Exercise the Published remote directly below the adapter so cache hits cannot
+// mask canceled RPCs. Only FUSE interrupts should become retryable EINTR.
+func TestInodePublishedFSInterruptStatus(t *testing.T) {
+	mock := newPublishedKernelMock(t)
+	var reject atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reject.Load() {
+			writeV2TestErr(w, 499, client.V2MetaErrCodeCanceled, 125, "server canceled")
+			return
+		}
+		mock.serveHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	fs, err := remote.New(remote.Config{
+		Client: client.New(srv.URL, "owner-key"),
+		View:   client.V2MetaView{Kind: client.V2MetaViewPublished, DriveID: "drive_a"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := adapter.New(fs, adapter.Config{DefaultPermissions: true, DirPageSize: 1})
+	if err := a.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.Stop(context.Background()) })
+
+	root := gofuse.InHeader{NodeId: inofs.RootIno}
+	var entry gofuse.EntryOut
+	if st := a.Lookup(nil, &root, "tool.txt", &entry); st != gofuse.OK {
+		t.Fatal(st)
+	}
+	file := gofuse.InHeader{NodeId: entry.NodeId}
+	var dir gofuse.OpenOut
+	if st := a.OpenDir(nil, &gofuse.OpenIn{InHeader: root}, &dir); st != gofuse.OK {
+		t.Fatal(st)
+	}
+	defer a.ReleaseDir(&gofuse.ReleaseIn{Fh: dir.Fh})
+	// Skip dot entries and the first page to force the next readdir RPC.
+	page := &gofuse.ReadIn{InHeader: root, Fh: dir.Fh, Offset: 3}
+	for _, tc := range []struct {
+		name   string
+		server bool
+		want   gofuse.Status
+	}{
+		{"FUSE interrupt", false, gofuse.EINTR},
+		{"HTTP 499", true, gofuse.Status(syscall.ECANCELED)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reject.Store(tc.server)
+			cancel := make(chan struct{})
+			if !tc.server {
+				close(cancel)
+			}
+			check := func(op string, got gofuse.Status) {
+				t.Helper()
+				if got != tc.want {
+					t.Errorf("%s = %v, want %v", op, got, tc.want)
+				}
+			}
+			check("OpenDir", a.OpenDir(cancel, &gofuse.OpenIn{InHeader: root}, &gofuse.OpenOut{}))
+			check("ReadDir", a.ReadDir(cancel, page, gofuse.NewDirEntryList(make([]byte, 4096), page.Offset)))
+			check("ReadDirPlus", a.ReadDirPlus(cancel, page, gofuse.NewDirEntryList(make([]byte, 4096), page.Offset)))
+			check("Lookup", a.Lookup(cancel, &root, "nested", &gofuse.EntryOut{}))
+			check("GetAttr", a.GetAttr(cancel, &gofuse.GetAttrIn{InHeader: file}, &gofuse.AttrOut{}))
+			check("Access", a.Access(cancel, &gofuse.AccessIn{InHeader: file, Mask: gofuse.R_OK}))
+			_, st := a.Readlink(cancel, &file)
+			check("Readlink", st)
+			_, st = a.Read(cancel, &gofuse.ReadIn{InHeader: file, Size: 1}, make([]byte, 1))
+			check("Read", st)
+			check("Lseek", a.Lseek(cancel, &gofuse.LseekIn{InHeader: file, Whence: inofs.SeekData}, &gofuse.LseekOut{}))
+			if got := a.DirCount(); got != 1 {
+				t.Errorf("open directory count = %d, want 1", got)
+			}
+		})
+	}
+
+	// A late interrupt must not overwrite a completed server response, and a
+	// different request's cancellation must not make this one retryable.
+	reject.Store(true)
+	_, serverErr := fs.GetAttr(t.Context(), file.NodeId)
+	reject.Store(false)
+	canceled, stop := context.WithCancel(t.Context())
+	stop()
+	_, localErr := fs.GetAttr(canceled, file.NodeId)
+	interrupted := make(chan struct{})
+	close(interrupted)
+	for _, tc := range []struct {
+		name   string
+		err    error
+		cancel <-chan struct{}
+		want   gofuse.Status
+	}{
+		{"late interrupt after HTTP 499", serverErr, interrupted, gofuse.Status(syscall.ECANCELED)},
+		{"live request", localErr, make(chan struct{}), gofuse.Status(syscall.ECANCELED)},
+		{"no interrupt channel", localErr, nil, gofuse.Status(syscall.ECANCELED)},
+		{"unrelated errno", syscall.EACCES, interrupted, gofuse.EACCES},
+	} {
+		a := adapter.New(&failedPublishedGetAttr{err: tc.err}, adapter.Config{})
+		if got := a.GetAttr(tc.cancel, &gofuse.GetAttrIn{InHeader: file}, &gofuse.AttrOut{}); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }
