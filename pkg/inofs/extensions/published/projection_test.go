@@ -752,3 +752,49 @@ func TestPublishedDirectRootSearch(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishedShallowAccess(t *testing.T) {
+	uid := uint32(1001)
+	ctx := inofs.WithCaller(t.Context(), uid, uid)
+	main := newFakeMain()
+	a := seedMainDir(t, main, inofs.RootIno, "a")
+	private, err := main.mem.Mkdir(ctx, a.Ino, "private", 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedFile(t, main.mem, a.Ino, "sibling", "data")
+	stack := posix.New(cache.New(main, cache.Config{Exclusive: true}), posix.Config{DefaultUID: &uid, DefaultGID: &uid})
+	b := newFakeBranch()
+	r := newTestRouter(t, stack, nil, b)
+	bindTestTarget(t, r, b, "/a/private/sub/deps")
+	for _, k := range []dentryKey{{inofs.RootIno, "a"}, {a.Ino, "private"}, {a.Ino, "sibling"}} {
+		want, err := stack.Lookup(ctx, k.parent, k.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := r.Lookup(ctx, k.parent, k.name); err != nil || got.Ino != want.Ino {
+			t.Errorf("lookup %s = %d, %v, want %d", k.name, got.Ino, err, want.Ino)
+		}
+	}
+	for _, k := range []dentryKey{{inofs.RootIno, "a"}, {a.Ino, "private"}, {private.Ino, "sub"}} {
+		if err := r.Access(ctx, k.parent, inofs.AccessR); err != nil {
+			t.Fatal(err)
+		}
+		page, err := r.ReadDirPage(ctx, k.parent, "", 1)
+		if err != nil || len(page.Entries) != 1 || page.Entries[0].Name != k.name {
+			t.Errorf("listing %d = %+v, %v, want %s", k.parent, page, err, k.name)
+		} else if k.parent == private.Ino && (page.Entries[0].Attr != nil || page.Entries[0].Ino != 0) {
+			t.Error("non-searchable directory published child attributes")
+		}
+	}
+	if _, f, err := r.Create(ctx, a.Ino, "newfile", 0644, uint32(os.O_RDWR)); err != nil {
+		t.Errorf("sibling create: %v", err)
+	} else {
+		_ = f.Release(ctx)
+	}
+	_, err = r.Lookup(ctx, private.Ino, "sub")
+	requireErr(t, "search denied", err, inofs.ErrAccess)
+	if got, err := r.Lookup(t.Context(), private.Ino, "sub"); err != nil || !inofs.IsPublishedIno(got.Ino) {
+		t.Fatalf("deeper projected child = %d, %v", got.Ino, err)
+	}
+}

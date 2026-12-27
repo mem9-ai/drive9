@@ -672,23 +672,12 @@ func (r *Router) Lookup(ctx context.Context, parent uint64, name string) (inofs.
 		return inofs.Attr{}, err
 	}
 	if b, ok := r.activeBindingSnapshot(); ok {
-		root := parent == inofs.RootIno
-		if (root && name == b.components[0]) || (!root && r.mayBeAncestor(parent)) {
-			positions, err := r.resolveAncestors(ctx, b)
-			if err != nil {
-				return inofs.Attr{}, err
-			}
-			if depth, ok := ancestorDepthForIno(positions, parent); ok && name == b.components[depth] {
-				// Main.Lookup checks each intermediate parent, but the final
-				// component comes from Published. The synthetic root is 0755.
-				syntheticRoot := root && r.cfg.RemoteRoot == "/"
-				if depth+1 == len(b.components) && !syntheticRoot {
-					if err := r.checkProjectedAccess(ctx, parent, inofs.AccessX); err != nil {
-						return inofs.Attr{}, err
-					}
-				}
-				return r.projectedChildAttr(ctx, b, positions, depth)
-			}
+		pos, err := r.projectionParent(ctx, b, parent)
+		if err != nil {
+			return inofs.Attr{}, err
+		}
+		if pos.real && name == b.components[pos.depth] {
+			return r.projectedChildAttr(ctx, b, pos)
 		}
 	}
 	attr, err := r.main.Lookup(ctx, parent, name)
@@ -1088,13 +1077,23 @@ func (r *Router) Rename(ctx context.Context, oldParent uint64, oldName string, n
 		return inofs.ErrNoSys
 	}
 	srcIno, srcDir, srcNlink := r.index.source(oldState.mainIno, oldName)
+	var dstIno uint64
+	var dstDir bool
+	var dstNlink uint32
+	if flags&inofs.RenameExchange != 0 {
+		dstIno, dstDir, dstNlink = r.index.source(newState.mainIno, newName)
+	}
 	err = r.main.Rename(ctx, oldState.mainIno, oldName, newState.mainIno, newName, flags)
 	if err != nil {
 		return r.observeMainError(err)
 	}
 	r.index.removeKey(oldState.mainIno, oldName)
 	r.index.removeKey(newState.mainIno, newName)
-	if flags&inofs.RenameExchange == 0 && srcIno != 0 {
+	if dstIno != 0 {
+		r.index.record(oldState.mainIno, oldName, dstIno, dstDir, dstNlink)
+		r.inheritMainMark(oldState.mainIno, dstIno)
+	}
+	if srcIno != 0 {
 		r.index.record(newState.mainIno, newName, srcIno, srcDir, srcNlink)
 		r.inheritMainMark(newState.mainIno, srcIno)
 	}

@@ -144,6 +144,12 @@ func (idx *mainDentryIndex) setProtected(ino uint64, protected bool) {
 	idx.mu.Unlock()
 }
 
+func (idx *mainDentryIndex) needsLinkProof(ino uint64) bool {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	return idx.incomplete[ino] || idx.aliasOverflow
+}
+
 func (idx *mainDentryIndex) forgetCleanFile(ino uint64) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
@@ -152,7 +158,7 @@ func (idx *mainDentryIndex) forgetCleanFile(ino uint64) {
 	}
 	for key := range idx.byChild[ino] {
 		if rec := idx.edges[key]; !rec.isDir && rec.nlink <= 1 {
-			idx.removeEdgeLocked(rec)
+			idx.loseEdgeLocked(rec)
 		}
 	}
 }
@@ -226,7 +232,7 @@ func (idx *mainDentryIndex) removeEdgeLocked(rec *dentryRecord) {
 // A cache invalidation or eviction is not evidence of an unlink. Remember
 // lost hardlinks even after the last edge leaves the index.
 func (idx *mainDentryIndex) loseEdgeLocked(rec *dentryRecord) {
-	if !rec.isDir && (rec.nlink > 1 || len(idx.byChild[rec.child]) > 1) {
+	if !rec.isDir && (rec.nlink != 1 || len(idx.byChild[rec.child]) > 1) {
 		if idx.incomplete[rec.child] || len(idx.incomplete) < idx.maxNodes {
 			idx.incomplete[rec.child] = true
 		} else {

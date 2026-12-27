@@ -584,6 +584,30 @@ func assertKernelReadOnly(t *testing.T, err error) {
 func TestInodePublishedFSBindKernel(t *testing.T) {
 	requirePublishedKernelFuse(t)
 
+	t.Run("exchange keeps outside inode writable", func(t *testing.T) {
+		stack := newPublishedKernelStack(t, nil)
+		outside := filepath.Join(stack.mp, "outside")
+		inside := filepath.Join(stack.mp, "deps/go/pipe")
+		// POSIX handles FIFO exchanges locally even when remote rejects exchange.
+		for _, path := range []string{outside, inside} {
+			if err := unix.Mkfifo(path, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := unix.Renameat2(unix.AT_FDCWD, outside, unix.AT_FDCWD, inside, unix.RENAME_EXCHANGE); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(outside, 0640); err != nil {
+			t.Fatal(err)
+		}
+		if err := stack.requestBind("/deps/go", "drive_a"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(outside, 0600); err != nil {
+			t.Fatalf("chmod exchanged Main FIFO after bind: %v", err)
+		}
+	})
+
 	t.Run("lifecycle", func(t *testing.T) {
 		stack := newPublishedKernelStack(t, nil)
 		mp := stack.mp

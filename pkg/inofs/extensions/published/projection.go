@@ -211,79 +211,66 @@ func (r *Router) targetBindingSnapshot(t *Target) (bindingSnapshot, bool) {
 	}, true
 }
 
-// Keep candidates across SSE resets: an open dirfd can bypass root lookup.
-// Callers verify the current path before routing through a candidate.
-func (r *Router) mayBeAncestor(ino uint64) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return slices.Contains(r.ancestorHints, ino)
-}
-
-func (r *Router) setAncestorHints(b bindingSnapshot, positions []projectedAncestor) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.active != b.target || r.activePath != b.path {
-		return
-	}
-	r.ancestorHints = r.ancestorHints[:0]
-	for i := 1; i < len(positions); i++ {
-		if positions[i].real {
-			r.ancestorHints = append(r.ancestorHints, positions[i].mainIno)
+// Hints survive SSE resets for open dirfds. Verify only the path to the
+// caller's directory: descendants may require unrelated search permissions.
+func (r *Router) projectionParent(ctx context.Context, b bindingSnapshot, ino uint64) (projectedAncestor, error) {
+	depth := 0
+	if ino != inofs.RootIno {
+		r.mu.Lock()
+		depth = slices.Index(r.ancestorHints, ino) + 1
+		r.mu.Unlock()
+		if depth == 0 || depth >= len(b.components) {
+			return projectedAncestor{}, nil
 		}
 	}
+	pos, err := r.resolveAncestor(ctx, b, depth)
+	if pos.mainIno != ino {
+		return projectedAncestor{}, err
+	}
+	return pos, err
 }
 
-func (r *Router) resolveAncestors(ctx context.Context, b bindingSnapshot) ([]projectedAncestor, error) {
-	if len(b.components) == 0 {
-		return nil, inofs.ErrInvalid
-	}
-	positions := make([]projectedAncestor, len(b.components))
-	positions[0] = projectedAncestor{depth: 0, path: "/", mainIno: inofs.RootIno, real: true}
-	for i := 0; i < len(b.components)-1; i++ {
-		cur := positions[i]
-		comp := b.components[i]
-		nextPath := joinProjectedPath(cur.path, comp)
-		if !cur.real {
-			positions[i+1] = projectedAncestor{depth: i + 1, path: nextPath}
-			continue
-		}
-		attr, err := r.main.Lookup(ctx, cur.mainIno, comp)
-		// Adapter releases unused intermediate pins through Router.UnpinIno too.
-		r.trackMainReceiptPin(ctx, attr.Ino)
+func (r *Router) resolveAncestor(ctx context.Context, b bindingSnapshot, depth int) (projectedAncestor, error) {
+	pos := projectedAncestor{path: "/", mainIno: inofs.RootIno, real: true}
+	for pos.depth < depth {
+		next, err := r.nextAncestor(ctx, b, pos)
 		if err != nil {
-			if errors.Is(err, inofs.ErrNotFound) || errors.Is(err, inofs.ErrNotDir) {
-				positions[i+1] = projectedAncestor{depth: i + 1, path: nextPath}
-				continue
-			}
-			return nil, err
+			return projectedAncestor{}, err
 		}
-		r.observeMainEdge(cur.mainIno, comp, attr)
-		if attr.Kind != inofs.KindDir {
-			positions[i+1] = projectedAncestor{depth: i + 1, path: nextPath}
-			continue
-		}
-		positions[i+1] = projectedAncestor{
-			depth:   i + 1,
-			path:    nextPath,
-			mainIno: attr.Ino,
-			real:    true,
-			attr:    attr,
-		}
+		pos = next
 	}
-	r.setAncestorHints(b, positions)
-	return positions, nil
+	return pos, nil
 }
 
-func ancestorDepthForIno(positions []projectedAncestor, ino uint64) (int, bool) {
-	if ino == inofs.RootIno {
-		return 0, true
+func (r *Router) nextAncestor(ctx context.Context, b bindingSnapshot, cur projectedAncestor) (projectedAncestor, error) {
+	comp := b.components[cur.depth]
+	next := projectedAncestor{depth: cur.depth + 1, path: joinProjectedPath(cur.path, comp)}
+	if !cur.real {
+		return next, nil
 	}
-	for i := 1; i < len(positions); i++ {
-		if positions[i].real && positions[i].mainIno == ino {
-			return i, true
+	attr, err := r.main.Lookup(ctx, cur.mainIno, comp)
+	r.trackMainReceiptPin(ctx, attr.Ino)
+	if err != nil {
+		if errors.Is(err, inofs.ErrNotFound) || errors.Is(err, inofs.ErrNotDir) {
+			return next, nil
 		}
+		return projectedAncestor{}, err
 	}
-	return 0, false
+	r.observeMainEdge(cur.mainIno, comp, attr)
+	if attr.Kind == inofs.KindDir {
+		next.real, next.mainIno, next.attr = true, attr.Ino, attr
+		// A shallow lookup must preserve the hints for deeper open directories.
+		r.mu.Lock()
+		if r.active == b.target && r.activePath == b.path {
+			if cur.depth == len(r.ancestorHints) {
+				r.ancestorHints = append(r.ancestorHints, attr.Ino)
+			} else if cur.depth < len(r.ancestorHints) {
+				r.ancestorHints[cur.depth] = attr.Ino
+			}
+		}
+		r.mu.Unlock()
+	}
+	return next, nil
 }
 
 func joinProjectedPath(parent, name string) string {
@@ -339,39 +326,34 @@ func (r *Router) targetRootAttr(ctx context.Context, t *Target) (inofs.Attr, err
 	return global, err
 }
 
-func (r *Router) projectedChildAttr(
-	ctx context.Context,
-	b bindingSnapshot,
-	positions []projectedAncestor,
-	parentDepth int,
-) (inofs.Attr, error) {
-	childDepth := parentDepth + 1
-	if parentDepth < 0 || childDepth > len(b.components) {
-		return inofs.Attr{}, inofs.ErrInvalid
-	}
-	if childDepth == len(b.components) {
+func (r *Router) projectedChildAttr(ctx context.Context, b bindingSnapshot, parent projectedAncestor) (inofs.Attr, error) {
+	if parent.depth+1 == len(b.components) {
+		if parent.mainIno != inofs.RootIno || r.cfg.RemoteRoot != "/" {
+			if err := r.checkProjectedAccess(ctx, parent.mainIno, inofs.AccessX); err != nil {
+				return inofs.Attr{}, err
+			}
+		}
 		return r.targetRootAttr(ctx, b.target)
 	}
-	pos := positions[childDepth]
-	if pos.real {
-		return pos.attr, nil
+	pos, err := r.nextAncestor(ctx, b, parent)
+	if err != nil {
+		return inofs.Attr{}, err
 	}
-	attr, _, err := r.internSynthetic(inofs.LookupPinFrom(ctx), b.target, pos.path, syntheticDirAttr(0))
-	return attr, err
+	return r.ancestorAttr(ctx, b, pos)
 }
 
 func (r *Router) projectedAncestorAttr(ctx context.Context, b bindingSnapshot, depth int) (inofs.Attr, error) {
 	if depth <= 0 {
 		return r.GetAttr(ctx, inofs.RootIno)
 	}
-	if depth >= len(b.components) {
-		depth = len(b.components) - 1
-	}
-	positions, err := r.resolveAncestors(ctx, b)
+	pos, err := r.resolveAncestor(ctx, b, depth)
 	if err != nil {
 		return inofs.Attr{}, err
 	}
-	pos := positions[depth]
+	return r.ancestorAttr(ctx, b, pos)
+}
+
+func (r *Router) ancestorAttr(ctx context.Context, b bindingSnapshot, pos projectedAncestor) (inofs.Attr, error) {
 	if pos.real {
 		return pos.attr, nil
 	}

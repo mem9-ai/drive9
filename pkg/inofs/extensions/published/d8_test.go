@@ -261,6 +261,14 @@ func TestD8CleanDirectoryScan(t *testing.T) {
 	if len(r.index.byChild[plain.Ino]) != 0 {
 		t.Fatal("clean file retained after last Forget")
 	}
+	// A fresh page proves the file is still single-linked before READDIRPLUS pins it again.
+	if _, err := r.ReadDir(t.Context(), inofs.RootIno); err != nil {
+		t.Fatal(err)
+	}
+	r.RecordKernelEntry(inofs.RootIno, plain.Ino, "plain")
+	r.recordMainOpen(plain.Ino, true)
+	defer r.releaseMainOpen(plain.Ino, true)
+	requireErr(t, "repeat scan outside binding", r.CheckBindBusy(t.Context(), "/dir"), nil)
 }
 
 func TestD8LostAlias(t *testing.T) {
@@ -312,5 +320,60 @@ func TestD8BoundedAliasRecovery(t *testing.T) {
 	idx.record(1, "alias", 2, false, 1)
 	if _, unknown := idx.aliases(2, 64); unknown {
 		t.Fatal("single-link proof left a stale marker")
+	}
+}
+
+func TestD8UnknownLinkCount(t *testing.T) {
+	for _, how := range []string{"entry", "reset", "evict", "forget"} {
+		t.Run(how, func(t *testing.T) {
+			r := newTestRouter(t, newFakeMain(), func(c *Config) { c.MaxDentryEdges = 2 })
+			r.index.record(1, "deps", 2, true, 2)
+			r.RecordKernelEntry(2, 3, "inside")
+			switch how {
+			case "entry":
+				r.index.invalidateEvent(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: 2, Name: "inside"})
+			case "reset":
+				r.index.clear()
+			case "evict":
+				r.index.record(1, "other", 4, false, 1)
+			case "forget":
+				r.index.forgetCleanFile(3)
+			}
+			r.index.record(1, "outside", 3, false, 2)
+			r.recordMainOpen(3, true)
+			defer r.releaseMainOpen(3, true)
+			requireErr(t, "lost inside alias", r.CheckBindBusy(t.Context(), "/deps"), inofs.ErrBusy)
+			r.index.record(1, "outside", 3, false, 1)
+			requireErr(t, "single link proof", r.CheckBindBusy(t.Context(), "/deps"), nil)
+		})
+	}
+}
+
+func TestD8ExchangeAliases(t *testing.T) {
+	ctx := t.Context()
+	main := newFakeMain()
+	dir := seedMainDir(t, main, 1, "deps")
+	file := seedFile(t, main.mem, 1, "source", "data")
+	seedFile(t, main.mem, dir.Ino, "dest", "original")
+	if _, err := main.mem.Link(ctx, file.Ino, 1, "alias"); err != nil {
+		t.Fatal(err)
+	}
+	r := newTestRouter(t, main, nil)
+	for _, k := range []dentryKey{{1, "deps"}, {1, "source"}, {1, "alias"}, {dir.Ino, "dest"}} {
+		if _, err := r.Lookup(ctx, k.parent, k.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := r.Open(ctx, file.Ino, uint32(os.O_RDWR))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Release(ctx) }()
+	requireErr(t, "before exchange", r.CheckBindBusy(ctx, "/deps"), nil)
+	for _, want := range []error{inofs.ErrBusy, nil} {
+		if err := r.Rename(ctx, 1, "source", dir.Ino, "dest", inofs.RenameExchange); err != nil {
+			t.Fatal(err)
+		}
+		requireErr(t, "after exchange", r.CheckBindBusy(ctx, "/deps"), want)
 	}
 }

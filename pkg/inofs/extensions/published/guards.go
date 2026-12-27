@@ -67,8 +67,9 @@ func (r *Router) observeMainEntry(parent uint64, entry inofs.DirEntry) {
 	if child == 0 || inofs.IsPublishedIno(parent) || inofs.IsPublishedIno(child) {
 		return
 	}
-	// Single-link files enter the index when READDIRPLUS publishes a pin.
-	if kind == inofs.KindDir || nlink != 1 {
+	// A fresh single-link proof can clear uncertainty before READDIRPLUS
+	// republishes the entry without a link count.
+	if kind == inofs.KindDir || nlink != 1 || r.index.needsLinkProof(child) {
 		r.index.record(parent, entry.Name, child, kind == inofs.KindDir, nlink)
 	}
 	r.inheritMainMark(parent, child)
@@ -189,7 +190,6 @@ type parentState struct {
 	mainIno      uint64
 	realAncestor bool
 	depth        int
-	parentPath   string
 	nextName     string
 	shadowed     bool
 	ambiguous    bool
@@ -217,24 +217,14 @@ func (r *Router) classifyParent(ctx context.Context, parent uint64) (parentState
 	if !bound || state.shadowed || state.ambiguous {
 		return state, nil
 	}
-	if parent == inofs.RootIno {
-		state.realAncestor = true
-		state.depth = 0
-		state.parentPath = "/"
-		state.nextName = b.components[0]
-		return state, nil
+	pos, err := r.projectionParent(ctx, b, parent)
+	if err != nil {
+		return parentState{}, err
 	}
-	if r.mayBeAncestor(parent) {
-		positions, err := r.resolveAncestors(ctx, b)
-		if err != nil {
-			return parentState{}, err
-		}
-		if depth, ok := ancestorDepthForIno(positions, parent); ok && depth > 0 {
-			state.realAncestor = true
-			state.depth = depth
-			state.parentPath = positions[depth].path
-			state.nextName = b.components[depth]
-		}
+	if pos.real {
+		state.realAncestor = true
+		state.depth = pos.depth
+		state.nextName = b.components[pos.depth]
 	}
 	return state, nil
 }

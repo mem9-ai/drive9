@@ -48,13 +48,11 @@ func decodeMergedDirCursor(raw string) (mergedDirCursor, bool) {
 }
 
 func projectionDirEntry(name string, attr inofs.Attr) inofs.DirEntry {
-	copyAttr := attr
-	return inofs.DirEntry{
-		Ino:  copyAttr.Ino,
-		Name: name,
-		Kind: copyAttr.Kind,
-		Attr: &copyAttr,
+	entry := inofs.DirEntry{Ino: attr.Ino, Name: name, Kind: attr.Kind}
+	if attr.Ino != 0 {
+		entry.Attr = &attr
 	}
+	return entry
 }
 
 // ReadDirPage implements DirStreamFS, including merged Main/Published paging
@@ -87,29 +85,19 @@ func (r *Router) ReadDirPage(ctx context.Context, ino uint64, cursor string, lim
 		return inofs.DirPage{}, inofs.ErrNoSys
 	}
 	if b, ok := r.activeBindingSnapshot(); ok {
-		if ino == inofs.RootIno {
-			positions, err := r.resolveAncestors(ctx, b)
-			if err != nil {
-				return inofs.DirPage{}, err
-			}
-			projectedAttr, err := r.projectedChildAttr(ctx, b, positions, 0)
-			if err != nil {
-				return inofs.DirPage{}, err
-			}
-			return r.readMergedDirPage(ctx, ino, b.components[0], projectedAttr, cursor, limit)
+		pos, err := r.projectionParent(ctx, b, ino)
+		if err != nil {
+			return inofs.DirPage{}, err
 		}
-		if r.mayBeAncestor(ino) {
-			positions, err := r.resolveAncestors(ctx, b)
-			if err != nil {
+		if pos.real {
+			attr, err := r.projectedChildAttr(ctx, b, pos)
+			if errors.Is(err, inofs.ErrAccess) && errors.Is(r.checkProjectedAccess(ctx, ino, inofs.AccessX), inofs.ErrAccess) {
+				// Read without search allows names only. Do not publish a lookup pin.
+				attr = inofs.Attr{Kind: inofs.KindDir}
+			} else if err != nil {
 				return inofs.DirPage{}, err
 			}
-			if depth, ok := ancestorDepthForIno(positions, ino); ok && depth > 0 {
-				projectedAttr, err := r.projectedChildAttr(ctx, b, positions, depth)
-				if err != nil {
-					return inofs.DirPage{}, err
-				}
-				return r.readMergedDirPage(ctx, ino, b.components[depth], projectedAttr, cursor, limit)
-			}
+			return r.readMergedDirPage(ctx, ino, b.components[pos.depth], attr, cursor, limit)
 		}
 	}
 	return r.readMainPageRaw(ctx, ino, cursor, limit)
