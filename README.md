@@ -13,7 +13,8 @@
 
 [Drive9](https://drive9.ai/) lets AI agents **share files across sandboxes,
 try different fixes in isolation, and run commands where the files live**.
-When a sandbox shuts down, the next agent can pick up the same directory.
+Drive9 stores your project files on the server. When a sandbox shuts down,
+the next agent can open the same directory and continue working.
 
 | What are you building? | How Drive9 works |
 | --- | --- |
@@ -169,23 +170,16 @@ The background command can return before tuning finishes. Once the worker
 reports that the mount is ready, check the log path printed by the command
 for earlier warnings. Use `--foreground` to see warnings in the terminal.
 
-### Two-Tier Workspace State
+### Which files do agents share?
 
-Keep shared source and results in Drive9. The portable profile keeps
-`node_modules` and `.venv` on the host. Mounts that use the same local
-storage directory on that host can share those files. Use distinct
-`--local-root` directories to keep them separate. To move local files
-to a replacement sandbox, pack them first.
+Source files, test reports and build outputs in ordinary workspace paths
+persist in Drive9. Agents on other machines can read them directly.
+You do not need to pack the project before switching sandboxes.
 
-```bash
-drive9 mount --mode=fuse --profile=portable :/workspace /mnt/workspace
-# After installing dependencies in the first sandbox
-drive9 pack --mount /mnt/workspace &&
-drive9 umount --require-drain /mnt/workspace
-
-# In the replacement sandbox, the portable profile restores the pack on mount.
-drive9 mount --mode=fuse --profile=portable :/workspace /mnt/workspace
-```
+The built-in `coding-agent` profile keeps `node_modules` and `.venv` on
+the host. It also keeps `target` local when Git ignores it. Run
+`drive9 profile show coding-agent` to inspect the rules. To carry those
+local files to another sandbox, use the `portable` profile and `drive9 pack`.
 
 ### Scoped Workspace Access
 
@@ -292,19 +286,18 @@ flowchart TB
     B --> C[Drive9 server]
 
     C --> D[Workspace state<br/>paths, revisions, layers,<br/>checkpoints, scoped tokens]
-    C --> E[Local execution layer<br/>.git, deps, build cache,<br/>tool state, packs]
+    C --> E[Command runtime<br/>just-bash or Linux sandbox]
     C --> F[Vault + journal<br/>secrets, grants,<br/>agent/workflow audit]
 
     D --> G[(TiDB / MySQL-compatible<br/>metadata store)]
     F --> G
     D --> H[(S3-compatible<br/>object storage)]
-    E --> H
+    E -->|/workspace| D
 ```
 
-Small files and metadata live in the metadata store. Large content, LayerFS
-objects, and local-state packs use S3-compatible object storage. Drive9 owns
-mount, fork, attempt, checkpoint, rollback, commit, conflict handling, scoped
-access, and audit/search metadata.
+Mounts, API clients and remote commands work against the same server-side
+workspace. Drive9 stores metadata and small files in the database and large
+file content in S3-compatible object storage.
 
 ## When to use Drive9
 
