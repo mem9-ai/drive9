@@ -101,3 +101,20 @@ func TestReadCacheBudgetReplaceKeepsAccountingExact(t *testing.T) {
 		t.Fatalf("cache size = %d, want 100", got)
 	}
 }
+
+func TestReadCacheDetachKeepsOtherReclaimers(t *testing.T) {
+	budget := membudget.New(500, membudget.ModeEnforce, nil)
+	detached := NewReadCache(1<<20, time.Minute)
+	active := NewReadCache(1<<20, time.Minute)
+	detached.SetMemoryBudget(budget)
+	active.SetMemoryBudget(budget)
+	active.Put("/active", make([]byte, 400), 1)
+
+	detached.SetMemoryBudget(nil)
+	if err := budget.Acquire(membudget.ClassWriteBuffer, 500); err != nil {
+		t.Fatalf("active cache reclaimer was removed: %v", err)
+	}
+	if _, ok := active.Get("/active", 1); ok {
+		t.Fatal("active cache was not reclaimed")
+	}
+}

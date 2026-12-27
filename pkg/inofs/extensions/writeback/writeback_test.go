@@ -231,6 +231,39 @@ func TestWritebackPolicyCloseSyncCoalescesWrites(t *testing.T) {
 	_ = f.Release(ctx)
 }
 
+func TestWritebackStopUnregistersOnlyOwnReclaimer(t *testing.T) {
+	ctx := context.Background()
+	budget := membudget.New(500, membudget.ModeEnforce, nil)
+	wb, err := New(newSpyFS(), Config{
+		Policy:              PolicyWriteBack,
+		WriteCacheDir:       t.TempDir(),
+		StreamingChunkBytes: -1,
+		Budget:              budget,
+	})
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	if err := wb.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	other := budget.RegisterReclaimer(membudget.ClassWriteCache, func(target int64) int64 {
+		freed := min(target, int64(400))
+		budget.Release(membudget.ClassWriteCache, freed)
+		return freed
+	})
+	t.Cleanup(func() { budget.UnregisterReclaimer(other) })
+	if err := budget.Charge(membudget.ClassWriteCache, 400); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := wb.Stop(ctx); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if err := budget.Acquire(membudget.ClassWriteBuffer, 500); err != nil {
+		t.Fatalf("writeback Stop removed another reclaimer: %v", err)
+	}
+}
+
 func TestWritebackStrictAndInteractivePolicies(t *testing.T) {
 	ctx := context.Background()
 

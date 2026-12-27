@@ -763,6 +763,17 @@ func (c *Client) GetMigrationState(ctx context.Context) (string, error) {
 	return strings.TrimSpace(body.MigrationState), nil
 }
 
+// GetTenantStatus fetches /v1/status fresh, bypassing the immutable status
+// cache. It is used by mount startup gates that must observe a current tenant
+// lifecycle state rather than a warmed snapshot.
+func (c *Client) GetTenantStatus(ctx context.Context) (string, error) {
+	body, err := c.fetchTenantStatus(ctx)
+	if err != nil {
+		return "", fmt.Errorf("fetch tenant status: %w", err)
+	}
+	return strings.TrimSpace(body.Status), nil
+}
+
 // PostMigrationEvent sends one diagnostic event to the optional Server
 // endpoint. Reporting policy and non-blocking behavior belong to the Worker.
 func (c *Client) PostMigrationEvent(ctx context.Context, event MigrationEvent) error {

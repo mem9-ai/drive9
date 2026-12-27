@@ -1475,6 +1475,7 @@ func (w *Writeback) Stop(ctx context.Context) error {
 	}
 	if w.wbCache != nil {
 		_ = w.wbCache.SyncPending()
+		w.wbCache.SetMemoryBudget(nil)
 	}
 	return nil
 }

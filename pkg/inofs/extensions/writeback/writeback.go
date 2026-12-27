@@ -154,6 +154,10 @@ func (b *inodeBuf) hasPendingFlush() bool {
 	return b.hasDirtyData() || b.hasTruncate || b.hasPendingSize || !b.meta.isEmpty()
 }
 
+func (b *inodeBuf) hasInFlightFlush() bool {
+	return b.inFlightOpID != "" || !b.inFlight.isEmpty() || len(b.flushMu) > 0 || b.flushWaiters.Load() > 0
+}
+
 func (b *inodeBuf) effectiveDirtySize() int64 {
 	var sz int64
 	if b.hasPendingSize && b.pendingSize > sz {
@@ -287,17 +291,17 @@ type FS struct {
 	streamingFlushes atomic.Int64
 	streamingBytes   atomic.Int64
 
-	bgMu                sync.Mutex
-	bgStarted           bool
-	bgStopped           bool
-	reclaimerRegistered bool
-	bgCancel            context.CancelFunc
-	bgWake              chan struct{}
-	streamCh            chan struct{}
-	bgBatchSem          chan struct{}
-	bgUploadSem         chan struct{}
-	bgStreamSem         chan struct{}
-	bgWG                sync.WaitGroup
+	bgMu           sync.Mutex
+	bgStarted      bool
+	bgStopped      bool
+	reclaimerToken membudget.ReclaimerToken
+	bgCancel       context.CancelFunc
+	bgWake         chan struct{}
+	streamCh       chan struct{}
+	bgBatchSem     chan struct{}
+	bgUploadSem    chan struct{}
+	bgStreamSem    chan struct{}
+	bgWG           sync.WaitGroup
 }
 
 var (
@@ -376,13 +380,11 @@ func (w *FS) registerReclaimer() {
 		return
 	}
 	w.bgMu.Lock()
-	if w.reclaimerRegistered || w.bgStopped {
-		w.bgMu.Unlock()
+	defer w.bgMu.Unlock()
+	if w.reclaimerToken != (membudget.ReclaimerToken{}) || w.bgStopped {
 		return
 	}
-	w.reclaimerRegistered = true
-	w.bgMu.Unlock()
-	w.cfg.Budget.RegisterReclaimer(membudget.ClassWriteCache, w.reclaimRAM)
+	w.reclaimerToken = w.cfg.Budget.RegisterReclaimer(membudget.ClassWriteCache, w.reclaimRAM)
 }
 
 func (w *FS) unregisterReclaimer() {
@@ -390,12 +392,10 @@ func (w *FS) unregisterReclaimer() {
 		return
 	}
 	w.bgMu.Lock()
-	registered := w.reclaimerRegistered
-	w.reclaimerRegistered = false
+	token := w.reclaimerToken
+	w.reclaimerToken = membudget.ReclaimerToken{}
 	w.bgMu.Unlock()
-	if registered {
-		w.cfg.Budget.RegisterReclaimer(membudget.ClassWriteCache, nil)
-	}
+	w.cfg.Budget.UnregisterReclaimer(token)
 }
 
 func (w *FS) startWorkers() {
@@ -822,6 +822,90 @@ func (w *FS) pendingCountLocked() int {
 		}
 	}
 	return n
+}
+
+// PendingInode describes a real inode with uncommitted writeback state or an
+// in-flight flush. Ino is the visible inode number returned to upper layers.
+type PendingInode struct {
+	Ino      uint64
+	InFlight bool
+}
+
+// PendingDentry describes a deferred create that has not materialized yet.
+type PendingDentry struct {
+	ParentIno uint64
+	Name      string
+	TempIno   uint64
+	InFlight  bool
+}
+
+// PendingSnapshot is an immutable point-in-time view of writeback state that
+// a published bind could hide. All inode numbers are visible upper-layer IDs.
+type PendingSnapshot struct {
+	Inodes   []PendingInode
+	Dentries []PendingDentry
+}
+
+// HasPendingWrite checks one visible inode at Forget without copying the full snapshot.
+func (w *FS) HasPendingWrite(ino uint64) bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ino = w.resolveInoLocked(ino)
+	if w.tempNodes[ino] != nil {
+		return true
+	}
+	buf := w.inodes[ino]
+	return buf != nil && (buf.hasPendingFlush() || buf.hasInFlightFlush())
+}
+
+// PendingSnapshot returns a consistent, sorted copy of pending writeback state
+// without performing I/O or exposing internal maps and slices.
+func (w *FS) PendingSnapshot() PendingSnapshot {
+	if w == nil {
+		return PendingSnapshot{}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	var snap PendingSnapshot
+	for ino, buf := range w.inodes {
+		if buf == nil {
+			continue
+		}
+		if _, isTemp := w.tempNodes[ino]; isTemp {
+			continue
+		}
+		inFlight := buf.hasInFlightFlush()
+		if !buf.hasPendingFlush() && !inFlight {
+			continue
+		}
+		snap.Inodes = append(snap.Inodes, PendingInode{
+			Ino:      w.visibleInoLocked(ino),
+			InFlight: inFlight,
+		})
+	}
+	for dk, tempIno := range w.pendingDentries {
+		_, inFlight := w.inFlightCreates[tempIno]
+		snap.Dentries = append(snap.Dentries, PendingDentry{
+			ParentIno: w.visibleInoLocked(dk.parent),
+			Name:      dk.name,
+			TempIno:   tempIno,
+			InFlight:  inFlight,
+		})
+	}
+	sort.Slice(snap.Inodes, func(i, j int) bool {
+		return snap.Inodes[i].Ino < snap.Inodes[j].Ino
+	})
+	sort.Slice(snap.Dentries, func(i, j int) bool {
+		if snap.Dentries[i].ParentIno != snap.Dentries[j].ParentIno {
+			return snap.Dentries[i].ParentIno < snap.Dentries[j].ParentIno
+		}
+		return snap.Dentries[i].Name < snap.Dentries[j].Name
+	})
+	return snap
 }
 
 /* Spill-to-Disk Memory Reclaimer and Write Path */

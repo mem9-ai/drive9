@@ -11,7 +11,7 @@ package inofs
  *   [1<<58, 1<<59)    Git virtual workspace inodes (GitInoBase .. GitInoEnd)
  *   [1<<59, 1<<60)    Localize overlay inodes (LocalInoBase .. LocalInoEnd)
  *   [1<<60, 1<<61)    POSIX mount-local special inodes (SpecialInoBase .. SpecialInoEnd)
- *   [1<<61, 1<<62)    Reserved for future virtual planes
+ *   [1<<61, 1<<62)    Published FS router inodes (PublishedInoBase .. PublishedInoEnd)
  *   [1<<62, 1<<63)    Writeback deferred-create temporary inodes (TempInoBase .. TempInoEnd)
  */
 
@@ -33,6 +33,10 @@ const (
 	SpecialInoBase uint64 = 1 << 60
 	SpecialInoEnd  uint64 = 1 << 61
 
+	// PublishedInoBase and PublishedInoEnd bound the half-open [base, end) range for Published FS router inodes.
+	PublishedInoBase uint64 = 1 << 61
+	PublishedInoEnd  uint64 = 1 << 62
+
 	// TempInoBase and TempInoEnd bound the half-open [base, end) range for writeback temporary inodes.
 	TempInoBase uint64 = 1 << 62
 	TempInoEnd  uint64 = 1 << 63
@@ -51,6 +55,11 @@ func IsLocalIno(ino uint64) bool {
 // IsSpecialIno reports whether ino belongs to the POSIX special inode partition.
 func IsSpecialIno(ino uint64) bool {
 	return ino >= SpecialInoBase && ino < SpecialInoEnd
+}
+
+// IsPublishedIno reports whether ino belongs to the Published FS router partition.
+func IsPublishedIno(ino uint64) bool {
+	return ino >= PublishedInoBase && ino < PublishedInoEnd
 }
 
 // IsTempIno reports whether ino belongs to the writeback temporary inode partition.

@@ -35,6 +35,7 @@ type mountView struct {
 	sharedExtent *extent.Engine
 	memoryBudget *membudget.Budget
 	remoteRoot   string
+	startup      *mountStartupState
 }
 
 func resolveCanonicalStateMountPoint(raw string) string {
@@ -52,6 +53,9 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 	if err := mountstate.EnsureStateDir(); err != nil {
 		return nil, fmt.Errorf("fuse: ensure mount state dir: %w", err)
 	}
+	startup := cfg.startupState()
+	cfg.startup = startup
+	readOnly := startup.readOnly
 	timing := defaultLayerLeaseTiming()
 	layerRef := strings.TrimSpace(cfg.LayerRef)
 	var targetInfo *client.LayerInfo
@@ -121,11 +125,21 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 	} else if cfg.PublishedTools != nil {
 		return nil, errors.New("published tools require a main-view mount with whole-drive credentials")
 	}
+	if targetInfo == nil {
+		persisted, perr := loadPersistedFSBinding(ctx, scope, cfg)
+		if perr != nil {
+			return nil, perr
+		}
+		cfg.publishedBinding = persisted
+		if err := prepareV2MainStartup(ctx, cfg, baseClient, mountstate.SwitchBinding{ReadOnly: readOnly.Active()}); err != nil {
+			return nil, err
+		}
+	}
 	jPath, err := mountstate.SwitchScopedJournalPath(scope, actorID)
 	if err != nil {
 		return nil, fmt.Errorf("fuse: switch journal path: %w", err)
 	}
-	journal, err := mountstate.OpenSwitchJournal(jPath, actorID, scope, mountstate.SwitchBinding{ReadOnly: cfg.ReadOnly})
+	journal, err := mountstate.OpenSwitchJournal(jPath, actorID, scope, mountstate.SwitchBinding{ReadOnly: readOnly.Active()})
 	if err != nil {
 		return nil, fmt.Errorf("fuse: open switch journal: %w", err)
 	}
@@ -192,11 +206,11 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 	}
 
 	viewClient := baseClient
-	initialBinding := mountstate.SwitchBinding{ReadOnly: cfg.ReadOnly}
+	initialBinding := mountstate.SwitchBinding{ReadOnly: readOnly.Active()}
 	if targetInfo != nil {
 		initialBinding.LayerID = targetInfo.LayerID
 		initialBinding.BaseRootPath = baseRoot
-		if cfg.ReadOnly {
+		if readOnly.Active() {
 			vc, verr := baseClient.WithView(client.ViewBinding{LayerID: targetInfo.LayerID, Fence: 0})
 			if verr != nil {
 				return nil, ExitStartupPermanentErr(fmt.Sprintf("bind read-only layer view %s", targetInfo.LayerID), verr)
@@ -313,10 +327,12 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 		sharedExtent: sharedExtent,
 		memoryBudget: memoryBudget,
 		remoteRoot:   remoteRoot,
+		startup:      startup,
 	}
 	sw := &mountViewSwitch{
 		goos:         runtime.GOOS,
 		cfg:          cfg,
+		startup:      startup,
 		baseClient:   baseClient,
 		remoteRoot:   remoteRoot,
 		actorID:      actorID,
@@ -341,7 +357,16 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 		if target.LayerID != "" && lease != nil && lease.ViewClient != nil {
 			vc = lease.ViewClient
 		}
-		next, berr := buildViewRuntime(cfg, vc, remoteRoot, actorID, target, lease, memoryBudget, sharedCounters, &mv.sharedExtent)
+		buildCfg := cfg
+		buildCfg.publishedBinding = nil
+		if target.LayerID == "" {
+			persisted, perr := loadPersistedFSBinding(bctx, scope, cfg)
+			if perr != nil {
+				return nil, perr
+			}
+			buildCfg.publishedBinding = persisted
+		}
+		next, berr := buildViewRuntime(buildCfg, vc, remoteRoot, actorID, target, lease, memoryBudget, sharedCounters, &mv.sharedExtent)
 		if berr != nil {
 			return nil, berr
 		}

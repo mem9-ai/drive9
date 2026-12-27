@@ -26,10 +26,11 @@ const (
 type FS struct {
 	inofs.BaseFS
 
-	cfg    Config
-	meta   *metaCache
-	data   *dataCache
-	pinner inofs.InodePinner
+	cfg            Config
+	meta           *metaCache
+	data           *dataCache
+	pinner         inofs.InodePinner
+	reclaimerToken membudget.ReclaimerToken
 
 	cacheGen atomic.Uint64
 
@@ -86,7 +87,7 @@ func New(inner inofs.Filesystem, cfg Config) *FS {
 	c.extResetGen.Store(1)
 
 	if cfg.Budget != nil {
-		cfg.Budget.RegisterReclaimer(membudget.ClassReadCache, c.data.reclaim)
+		c.reclaimerToken = cfg.Budget.RegisterReclaimer(membudget.ClassReadCache, c.data.reclaim)
 	}
 
 	evSource := cfg.Events
@@ -447,6 +448,14 @@ func (c *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	}
 	c.noteLookupMiss(parent, name)
 	return attr, nil
+}
+
+// SeedPublishedRoot populates the ordinary attribute cache during target startup.
+// Time spent probing and installing the binding counts against the original TTL.
+func (c *FS) SeedPublishedRoot(root inofs.Attr, probeStart time.Time) {
+	if root.Ino == inofs.RootIno && root.Kind == inofs.KindDir {
+		c.putAttrIfNewer(root, probeStart)
+	}
 }
 
 func (c *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
@@ -1018,7 +1027,8 @@ func (c *FS) Stop(ctx context.Context) error {
 		c.dirPrefetch.reset()
 	}
 	if c.cfg.Budget != nil {
-		c.cfg.Budget.RegisterReclaimer(membudget.ClassReadCache, nil)
+		c.cfg.Budget.UnregisterReclaimer(c.reclaimerToken)
+		c.reclaimerToken = membudget.ReclaimerToken{}
 	}
 	return c.BaseFS.Stop(ctx)
 }

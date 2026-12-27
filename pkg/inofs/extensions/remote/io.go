@@ -109,6 +109,9 @@ func (f *FS) acquireReadPlanSegment(
 			if perr != nil {
 				return nil, perr
 			}
+			if verr := f.validatePublishedReadPlanResponse(plan, nodeID); verr != nil {
+				return nil, verr
+			}
 			f.nodes.intern(plan.Attr, 0)
 			return buildCachedReadPlan(
 				readPlanKey{ino: ino, chunkIdx: chunkIdx},
@@ -152,6 +155,9 @@ func (f *FS) acquireReadPlanSegment(
 		if err != nil {
 			return nil, err
 		}
+		if err := f.validatePublishedReadPlanResponse(plan, nodeID); err != nil {
+			return nil, err
+		}
 		f.nodes.intern(plan.Attr, 0)
 		return buildUncachedSegment(curOff, min(chunkEnd, plan.Attr.Size), plan)
 	}
@@ -168,6 +174,9 @@ func (f *FS) acquireReadPlanSegment(
 		ExpectedRevision: pinnedRev,
 	})
 	if err != nil {
+		return nil, err
+	}
+	if err := f.validatePublishedReadPlanResponse(plan, nodeID); err != nil {
 		return nil, err
 	}
 	f.nodes.intern(plan.Attr, 0)
@@ -225,7 +234,7 @@ func (f *FS) readAtOnce(ctx context.Context, ino uint64, nodeID string, off int6
 		for curOff < wantEnd {
 			seg, err := f.acquireReadPlanSegment(ctx, ino, nodeID, curOff, wantEnd, chunkWindow, pinnedRev)
 			if err != nil {
-				if isRangeNotSatisfiable(err) {
+				if f.isRangeNotSatisfiable(err) {
 					if curOff > off || (fileSize >= 0 && curOff < fileSize) {
 						f.invalidateReadPlans(ino)
 					}
@@ -234,14 +243,14 @@ func (f *FS) readAtOnce(ctx context.Context, ino uint64, nodeID string, off int6
 					}
 					return int(curOff - off), nil
 				}
-				if client.IsV2MetaRevisionConflict(err) {
+				if f.isRevisionConflict(err) {
 					f.invalidateReadPlans(ino)
 					if pinnedRev != 0 && retry+1 < maxReadPlanRetries {
 						restartPlan = true
 						break
 					}
 				}
-				return 0, mapError(err)
+				return 0, f.mapError(err)
 			}
 
 			if pinnedRev != 0 && seg.revision != pinnedRev {
@@ -312,7 +321,7 @@ func (f *FS) readAtOnce(ctx context.Context, ino uint64, nodeID string, off int6
 						break
 					}
 				}
-				return 0, mapError(fetchErr)
+				return 0, f.mapError(fetchErr)
 			}
 
 			if isExtent {
@@ -602,7 +611,7 @@ func (f *FS) commitSegments(
 					break
 				}
 				if strictCAS && client.IsV2MetaRevisionConflict(err) {
-					return inofs.Attr{}, mapError(err)
+					return inofs.Attr{}, f.mutationError(err)
 				}
 				if attempt+1 < maxWriteRetries && ctx.Err() == nil {
 					if isTransientWriteRetryable(err) {
@@ -627,7 +636,7 @@ func (f *FS) commitSegments(
 						continue
 					}
 				}
-				return inofs.Attr{}, mapError(err)
+				return inofs.Attr{}, f.mutationError(err)
 			}
 
 			// Fast path 2: 1-RTT patch_inline for db9 files without truncation shrink.
@@ -655,7 +664,7 @@ func (f *FS) commitSegments(
 					break
 				}
 				if strictCAS && client.IsV2MetaRevisionConflict(err) {
-					return inofs.Attr{}, mapError(err)
+					return inofs.Attr{}, f.mutationError(err)
 				}
 				if attempt+1 < maxWriteRetries && ctx.Err() == nil {
 					if isTransientWriteRetryable(err) {
@@ -680,7 +689,7 @@ func (f *FS) commitSegments(
 						continue
 					}
 				}
-				return inofs.Attr{}, mapError(err)
+				return inofs.Attr{}, f.mutationError(err)
 			}
 
 			break
@@ -828,7 +837,7 @@ func (f *FS) commitExtentSegments(
 			}
 			lastErr = err
 			if !retryable || attempt+1 >= maxWriteRetries {
-				return inofs.Attr{}, mapError(err)
+				return inofs.Attr{}, f.mutationError(err)
 			}
 			if isTransientWriteRetryable(err) {
 				if berr := waitBackoff(ctx, retryDelay(attempt, err)); berr != nil {
@@ -847,7 +856,7 @@ func (f *FS) commitExtentSegments(
 			}
 		}
 		if !ok {
-			return inofs.Attr{}, mapError(lastErr)
+			return inofs.Attr{}, f.mutationError(lastErr)
 		}
 
 		lastAttr = attr
@@ -906,7 +915,7 @@ func (f *FS) commitExtentOnce(
 	}
 
 	if uerr := f.uploadAllocatedBlocks(ctx, meta.nodeID, plan, payloadBySHA); uerr != nil {
-		if mapped := mapError(uerr); errors.Is(mapped, inofs.ErrNotFound) {
+		if mapped := f.mapError(uerr); errors.Is(mapped, inofs.ErrNotFound) {
 			return inofs.Attr{}, 0, false, f.disambiguateUploadNotFound(ctx, meta.nodeID, plan.UploadID, mapped)
 		}
 		retryable := ctx.Err() == nil && (client.IsV2MetaUploadExpired(uerr) || isTransientWriteRetryable(uerr))
@@ -936,7 +945,7 @@ func (f *FS) commitExtentOnce(
 		Slices:           slices,
 	})
 	if err != nil {
-		if mapped := mapError(err); errors.Is(mapped, inofs.ErrNotFound) {
+		if mapped := f.mapError(err); errors.Is(mapped, inofs.ErrNotFound) {
 			return inofs.Attr{}, 0, false, f.disambiguateUploadNotFound(ctx, meta.nodeID, plan.UploadID, mapped)
 		}
 		retryable := ctx.Err() == nil &&
@@ -973,7 +982,7 @@ func (f *FS) disambiguateUploadNotFound(ctx context.Context, nodeID, uploadID st
 	if client.IsV2MetaNotFound(gerr) {
 		return err
 	}
-	mapped := mapError(gerr)
+	mapped := f.mapError(gerr)
 	if errors.Is(mapped, inofs.ErrNotFound) {
 		return fmt.Errorf("confirm node %s after upload not found: %s", nodeID, mapped.Error())
 	}
@@ -1658,7 +1667,7 @@ func (f *FS) lseekExtent(
 		for fileSize < 0 || cur < fileSize {
 			seg, err := f.acquireReadPlanSegment(ctx, ino, nodeID, cur, 0, chunkWindow, pinnedRev)
 			if err != nil {
-				if isRangeNotSatisfiable(err) {
+				if f.isRangeNotSatisfiable(err) {
 					if cur > offset || (fileSize >= 0 && cur < fileSize) {
 						f.invalidateReadPlans(ino)
 						if retry+1 < maxReadPlanRetries {
@@ -1668,14 +1677,14 @@ func (f *FS) lseekExtent(
 					}
 					return 0, inofs.ErrNXIO
 				}
-				if client.IsV2MetaRevisionConflict(err) {
+				if f.isRevisionConflict(err) {
 					f.invalidateReadPlans(ino)
 					if pinnedRev != 0 && retry+1 < maxReadPlanRetries {
 						restartPlan = true
 						break
 					}
 				}
-				return 0, mapError(err)
+				return 0, f.mapError(err)
 			}
 
 			if pinnedRev != 0 && seg.revision != pinnedRev {
@@ -1945,11 +1954,11 @@ func (f *FS) copyFileRangeServer(
 			}
 			continue
 		}
-		mapped := mapError(cerr)
+		mapped := f.mutationError(cerr)
 		f.recordOp("copy_range", mapped, overallStart, 0)
 		return 0, false, mapped
 	}
-	mapped := mapError(lastErr)
+	mapped := f.mutationError(lastErr)
 	f.recordOp("copy_range", mapped, overallStart, 0)
 	return 0, false, mapped
 }

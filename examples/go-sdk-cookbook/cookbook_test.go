@@ -44,6 +44,13 @@ func ExampleClient_constructionStatusAndRawRequests() {
 	_ = c.CachedSmallFileThreshold()
 	c.SetSmallFileThresholdForTests(50_000)
 
+	// GetTenantStatus fetches the current lifecycle state even after Warm.
+	status, err := c.GetTenantStatus(ctx)
+	if err != nil {
+		return
+	}
+	fmt.Println(status)
+
 	resp, err := c.RawPost("/v1/custom/action", strings.NewReader(`{"ok":true}`))
 	if err == nil {
 		_ = resp.Body.Close()
@@ -1143,6 +1150,7 @@ var coveredClientMethods = map[string]bool{
 	"GetGitWorkspaceByRoot":                  true,
 	"GetQuota":                               true,
 	"GetRuntimeCapabilities":                 true,
+	"GetTenantStatus":                        true,
 	"Grep":                                   true,
 	"Hardlink":                               true,
 	"HardlinkCtx":                            true,

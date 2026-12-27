@@ -1486,12 +1486,17 @@ func (c *FS) fetchBlock(ctx context.Context, ino uint64, blockIdx int64, recordP
 }
 
 func (c *FS) fetchBlockUncached(ctx context.Context, ino uint64, blockIdx int64) (*blockBuf, error) {
+retry:
 	c.data.inflightMu.Lock()
 	key := c.data.currentInflightKeyLocked(ino, blockIdx)
 	if existing, ok := c.data.inflight[key]; ok {
 		existing.remaining++
 		c.data.inflightMu.Unlock()
-		return c.waitInflight(ctx, existing)
+		buf, err := c.waitInflight(ctx, existing)
+		if errors.Is(err, inofs.ErrLocalCanceled) && ctx.Err() == nil {
+			goto retry
+		}
+		return buf, err
 	}
 	flight := &inflightFetch{
 		done:      make(chan struct{}),

@@ -154,6 +154,13 @@ func buildViewRuntime(
 	sharedCounters *perf.Counters,
 	sharedExtent **extent.Engine,
 ) (_ *mountRuntime, retErr error) {
+	startup := cfg.startupState()
+	readOnly := startup.readOnly.Active()
+	localCfg := cfg
+	localCfg.startup = startup
+	localCfg.ReadOnly = readOnly
+	binding.ReadOnly = readOnly
+
 	extOrder, err := parseExtensionOrder(cfg.Extensions)
 	if err != nil {
 		return nil, err
@@ -165,7 +172,6 @@ func buildViewRuntime(
 	for _, name := range extOrder {
 		wantExt[name] = true
 	}
-	localCfg := cfg
 	localCfg.RemoteRoot = remoteRoot
 	viewLocalRoot, err := mountstate.ViewLocalRoot(localCfg.LocalRoot, binding)
 	if err != nil {
@@ -186,7 +192,7 @@ func buildViewRuntime(
 		}
 	}
 
-	caps, useV2, err := shouldUseV2MainRuntime(context.Background(), localCfg, cl, remoteRoot, cacheBase, mountHash, binding)
+	caps, useV2, err := resolveV2Startup(context.Background(), localCfg, cl, remoteRoot, cacheBase, mountHash, binding)
 	if err != nil {
 		return nil, err
 	}
@@ -204,6 +210,7 @@ func buildViewRuntime(
 			caps,
 			memoryBudget,
 			sharedCounters,
+			startup.readOnly,
 		)
 	}
 

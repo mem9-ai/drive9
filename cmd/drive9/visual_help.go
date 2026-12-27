@@ -599,6 +599,11 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 					{Name: "layer merge [--json] <layer>", Desc: "merge layer changes into main"},
 					{Name: "layer rm [--force] [--json] <layer>", Desc: "delete a layer"},
 				}},
+				{Title: "Published FS", Flags: []visualHelpFlag{
+					{Name: "bind --mount <mountpoint> --fs-id ID --path <path> [--json]", Desc: "bind one read-only Published FS into a main FUSE mount"},
+					{Name: "binding --mount <mountpoint> [--json]", Desc: "show the Published FS bound to a main FUSE mount"},
+					{Name: "unbind --mount <mountpoint> --path <path> [--expected-fs-id ID] [--json]", Desc: "remove a Published FS binding from a main FUSE mount"},
+				}},
 			},
 			Examples: []visualHelpExample{
 				{Command: "drive9 fs ls -l :/", Desc: "list root"},

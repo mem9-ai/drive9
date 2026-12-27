@@ -3,6 +3,7 @@ package adapter
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"sync"
 	"syscall"
@@ -1039,8 +1040,8 @@ func (h *evictingMax1File) ReadAt(_ context.Context, off int64, dst []byte) (int
 func (h *evictingMax1File) WriteAt(context.Context, int64, []byte) (int, error) {
 	return 0, inofs.ErrReadOnly
 }
-func (h *evictingMax1File) Flush(context.Context) error        { return nil }
-func (h *evictingMax1File) Fsync(context.Context, bool) error  { return nil }
+func (h *evictingMax1File) Flush(context.Context) error       { return nil }
+func (h *evictingMax1File) Fsync(context.Context, bool) error { return nil }
 func (h *evictingMax1File) Release(context.Context) error {
 	h.releaseOnce.Do(func() { h.fs.UnpinIno(h.ino) })
 	return nil
@@ -1389,5 +1390,33 @@ func TestAdapterReadDirPlusDoesNotPoisonDcacheAfterRename(t *testing.T) {
 	mu.Unlock()
 	if len(got2) != 0 {
 		t.Fatalf("multi-page ReadDirPlus after Rename must suppress kernel dcache EntryOut (NodeId=0), got lookups=%v", got2)
+	}
+}
+
+type interruptedOpenFS struct {
+	inofs.BaseFS
+	err error
+}
+
+func (f *interruptedOpenFS) Open(context.Context, uint64, uint32) (inofs.File, error) {
+	return nil, f.err
+}
+
+func TestPublishedOpenPermissionInterrupt(t *testing.T) {
+	cancel := make(chan struct{})
+	close(cancel)
+	fs := &interruptedOpenFS{BaseFS: inofs.BaseFS{Inner: inofs.NewMemFS()}}
+	a := New(fs, Config{})
+	for _, tc := range []struct {
+		err  error
+		want gofuse.Status
+	}{
+		{errors.Join(inofs.ErrLocalCanceled, syscall.ECANCELED), gofuse.EINTR},
+		{syscall.ECANCELED, gofuse.Status(syscall.ECANCELED)},
+	} {
+		fs.err = tc.err
+		if got := a.Open(cancel, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: inofs.PublishedInoBase}}, &gofuse.OpenOut{}); got != tc.want {
+			t.Errorf("got %v want %v", got, tc.want)
+		}
 	}
 }

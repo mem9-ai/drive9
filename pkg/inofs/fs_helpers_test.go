@@ -21,30 +21,39 @@ func TestInodePartitionsAreDisjoint(t *testing.T) {
 	if SpecialInoEnd > TempInoBase {
 		t.Fatalf("SpecialInoEnd (%#x) overlaps TempInoBase (%#x)", SpecialInoEnd, TempInoBase)
 	}
+	if PublishedInoBase != SpecialInoEnd {
+		t.Fatalf("PublishedInoBase (%#x) must start after SpecialInoEnd (%#x)", PublishedInoBase, SpecialInoEnd)
+	}
+	if PublishedInoEnd != TempInoBase {
+		t.Fatalf("PublishedInoEnd (%#x) must end at TempInoBase (%#x)", PublishedInoEnd, TempInoBase)
+	}
 
 	samples := []struct {
-		ino                   uint64
-		git, loc, spec, temp  bool
+		ino                       uint64
+		git, loc, spec, pub, temp bool
 	}{
-		{RootIno, false, false, false, false},
-		{RemoteInoMin, false, false, false, false},
-		{RemoteInoMax, false, false, false, false},
-		{GitInoBase, true, false, false, false},
-		{GitInoEnd - 1, true, false, false, false},
-		{LocalInoBase, false, true, false, false},
-		{LocalInoEnd - 1, false, true, false, false},
-		{SpecialInoBase, false, false, true, false},
-		{SpecialInoEnd - 1, false, false, true, false},
-		{TempInoBase, false, false, false, true},
-		{TempInoEnd - 1, false, false, false, true},
+		{RootIno, false, false, false, false, false},
+		{RemoteInoMin, false, false, false, false, false},
+		{RemoteInoMax, false, false, false, false, false},
+		{GitInoBase, true, false, false, false, false},
+		{GitInoEnd - 1, true, false, false, false, false},
+		{LocalInoBase, false, true, false, false, false},
+		{LocalInoEnd - 1, false, true, false, false, false},
+		{SpecialInoBase, false, false, true, false, false},
+		{SpecialInoEnd - 1, false, false, true, false, false},
+		{PublishedInoBase, false, false, false, true, false},
+		{PublishedInoEnd - 1, false, false, false, true, false},
+		{TempInoBase, false, false, false, false, true},
+		{TempInoEnd - 1, false, false, false, false, true},
 	}
 	for _, tc := range samples {
 		if IsGitIno(tc.ino) != tc.git ||
 			IsLocalIno(tc.ino) != tc.loc ||
 			IsSpecialIno(tc.ino) != tc.spec ||
+			IsPublishedIno(tc.ino) != tc.pub ||
 			IsTempIno(tc.ino) != tc.temp {
-			t.Fatalf("ino %#x classification mismatch: git=%v loc=%v spec=%v temp=%v",
-				tc.ino, IsGitIno(tc.ino), IsLocalIno(tc.ino), IsSpecialIno(tc.ino), IsTempIno(tc.ino))
+			t.Fatalf("ino %#x classification mismatch: git=%v loc=%v spec=%v pub=%v temp=%v",
+				tc.ino, IsGitIno(tc.ino), IsLocalIno(tc.ino), IsSpecialIno(tc.ino), IsPublishedIno(tc.ino), IsTempIno(tc.ino))
 		}
 	}
 }

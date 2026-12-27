@@ -153,11 +153,22 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 		if err := json.NewEncoder(conn).Encode(status); err != nil {
 			return
 		}
-		if op != "ping" || !status.OK || s.view == nil {
+		if op != "ping" || !status.OK {
 			return
 		}
 		req, err = readMountControlFrame(reader)
 		if err != nil {
+			return
+		}
+		if req.Op == "fs-bindings" {
+			timeout := req.Timeout()
+			_ = conn.SetDeadline(time.Now().Add(timeout + 5*time.Second))
+			ctx, cancel := context.WithTimeout(parent, timeout)
+			defer cancel()
+			s.handleFSBindings(ctx, conn, req.FSBinding)
+			return
+		}
+		if s.view == nil {
 			return
 		}
 		if req.Op == "tool-mounts" {
@@ -210,6 +221,29 @@ func (s *mountControlServer) handleToolMounts(parent context.Context, conn net.C
 	resp := mountcontrol.StatusResponse{OK: err == nil, Op: "tool-mounts", MountPoint: s.mountPoint(), ToolMounts: tools}
 	if err != nil {
 		resp.Error = err.Error()
+	}
+	_ = json.NewEncoder(conn).Encode(resp)
+}
+
+func (s *mountControlServer) handleFSBindings(ctx context.Context, conn net.Conn, update *mountcontrol.FSBindingUpdate) {
+	var (
+		binding *mountcontrol.FSBinding
+		err     error
+	)
+	if s.view == nil {
+		err = &fsBindingControlError{kind: "unsupported", err: errors.New("fs binding requires a FUSE mount control view")}
+	} else {
+		binding, err = s.view.fsBindings(ctx, update)
+	}
+	resp := mountcontrol.StatusResponse{
+		OK:         err == nil,
+		Op:         "fs-bindings",
+		MountPoint: s.mountPoint(),
+		FSBinding:  binding,
+	}
+	if err != nil {
+		resp.Error = err.Error()
+		resp.ErrorKind = fsBindingErrorKind(err)
 	}
 	_ = json.NewEncoder(conn).Encode(resp)
 }
