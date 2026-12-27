@@ -7,7 +7,8 @@ A reviewer in a new sandbox can read both results after the workers exit.
 | What do the agents need to do? | Use |
 | --- | --- |
 | Hand off files without a mount | [Drive9 CLI](#hand-off-test-results-without-fuse) |
-| Run tools that expect local paths | [Multiple FUSE mounts](#mount-one-directory-in-two-sandboxes) |
+| Optimize a single writer | [Single FUSE mount](../../README.md#single-mount) |
+| Keep two agents in sync | [Multiple FUSE mounts](#mount-one-directory-in-two-sandboxes) |
 | Check the results in a fresh runtime | [Remote execution](#read-both-results-in-a-fresh-sandbox) |
 | Try competing edits to the same file | [Separate LayerFS snapshots](#isolate-competing-edits-with-layerfs) |
 
@@ -96,8 +97,27 @@ printf 'web: 1 failed (checkout)\n' > ./web-work/web.txt &&
 drive9 mount drain ./web-work
 ```
 
-Wait for both drains to succeed before signaling the reviewer. Stop the
-writers. Run `drive9 umount --require-drain ./api-work` in A and
+## How do changes reach another running agent?
+
+On shared FUSE mounts, [server-sent events](sse-notifications.md) tell
+other mounts which cached paths to invalidate. A drain waits for the
+writer's pending changes. It does not wait for every reader to receive
+an event. After both drains succeed, reopen the other agent's result
+while both directories are still mounted.
+
+```bash
+# A should see "web: 1 failed (checkout)"
+cat ./api-work/web.txt
+
+# B should see "api: 12 passed"
+cat ./web-work/api.txt
+```
+
+If a mount lags, check the remote file with `drive9 fs cat` and retry
+the read after the mount reconnects. For repeated jobs, give every run a
+new directory so stale results cannot pass for the latest run.
+
+Stop the writers. Run `drive9 umount --require-drain ./api-work` in A and
 `drive9 umount --require-drain ./web-work` in B. If either command fails,
 keep that sandbox alive and check the error before retrying.
 
@@ -113,10 +133,13 @@ one, even with `--read-only`. If you have a scoped token, use the
 to read the files directly.
 
 If your server enables [remote execution](runtime-exec.md), a trusted
-coordinator with an owner API key can run this command after both uploads
-or drains finish. Expect the same two lines.
+coordinator with an owner API key can check the files after both uploads
+or drains finish. First let Drive9 route the read automatically. Then
+force a fresh sandbox through the same interface. Expect the same two
+lines each time.
 
 ```bash
+drive9 exec -v --read-only -w checks-42 -- cat api.txt web.txt
 drive9 exec --fresh --read-only -w checks-42 -- cat api.txt web.txt
 ```
 
