@@ -94,7 +94,7 @@ mkdir -p ~/drive9-workspace
 drive9 mount :/ ~/drive9-workspace
 
 # Single-mount sole-writer acceleration (FUSE only; assumes zero concurrent external writers)
-drive9 mount --exclusive :/ ~/drive9-sole-writer
+drive9 mount --mode=fuse --exclusive :/ ~/drive9-sole-writer
 
 # Flush FUSE writeback buffers before handoff or unmount (FUSE mounts only)
 drive9 mount drain ~/drive9-workspace
@@ -120,9 +120,10 @@ drive9 fs layer create --name agent-b :/
 
 # Read/write through a layer via CLI on any OS, or via FUSE (--layer requires FUSE)
 drive9 fs cp --layer agent-a ./fix.patch :/repo/fix.patch
-drive9 mount --layer agent-a ./work-a          # Linux FUSE (add --mode=fuse on macOS)
+drive9 mount --mode=fuse --layer agent-a ./work-a
 
-# Inspect changed paths, merge winner with server-side conflict detection, or discard
+# Drain & release the writable layer mount lease, inspect changed paths, and merge winner
+drive9 umount --require-drain ./work-a
 drive9 fs layer inspect agent-a
 drive9 fs layer merge agent-a
 drive9 fs layer rm agent-b
