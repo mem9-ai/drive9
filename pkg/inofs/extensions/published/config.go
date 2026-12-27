@@ -3,12 +3,7 @@
 package published
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -28,9 +23,7 @@ const defaultMaxTrackedInodes = 262_144
 type Config struct {
 	Main               inofs.Filesystem
 	Client             *client.Client
-	Scope              string
 	RemoteRoot         string
-	CacheBase          string
 	Cache              inofscache.Config
 	Budget             *membudget.Budget
 	MainEvents         inofs.EventSource
@@ -53,9 +46,6 @@ type Config struct {
 type TargetSpec struct {
 	FSID       string
 	Generation uint64
-	Scope      string
-	CacheBase  string
-	CacheDir   string
 	Budget     *membudget.Budget
 	DefaultUID *uint32
 	DefaultGID *uint32
@@ -130,17 +120,7 @@ func (c Config) buildBranch(spec TargetSpec) (inofs.Filesystem, error) {
 	cacheCfg.Events = nil
 	cacheCfg.Budget = spec.Budget
 	cacheCfg.Logger = spec.Logger
-	cacheCfg.DiskCacheDir = spec.CacheDir
+	cacheCfg.DiskCacheDir = "" // Never inherit a Main disk cache directory.
 	branch = inofscache.New(remoteFS, cacheCfg)
 	return branch, nil
-}
-
-func newTargetCacheDir(base, scope, fsid string, generation uint64) (string, error) {
-	parent := filepath.Join(base, "published")
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return "", err
-	}
-	// Generations restart at remount. Only remove directories created by this target.
-	sum := sha256.Sum256([]byte(scope + "\x00" + fsid + "\x00" + strconv.FormatUint(generation, 10)))
-	return os.MkdirTemp(parent, hex.EncodeToString(sum[:16])+"-")
 }

@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"strings"
 	"sync"
 
 	"go.uber.org/zap"
@@ -41,7 +39,6 @@ type Router struct {
 	byGlobal         map[uint64]*inoMapping
 	nextIno          uint64
 	nextTargetGen    uint64
-	diskInUse        bool
 	mainOpen         map[uint64]int
 	mainWritable     map[uint64]int
 	mainPins         map[uint64]int
@@ -108,24 +105,11 @@ func (r *Router) NewTarget(spec TargetSpec) (*Target, error) {
 		r.mu.Unlock()
 		return nil, inofs.ErrStale
 	}
-	if spec.CacheBase == "" {
-		spec.CacheBase = r.cfg.CacheBase
-	}
-	spec.CacheBase = strings.TrimSpace(spec.CacheBase)
 	r.nextTargetGen++
 	generation := r.nextTargetGen
-	// A retired generation may still serve pinned handles. Overlapping
-	// generations use memory only rather than multiplying the mount limit.
-	disk := !r.diskInUse && r.cfg.Cache.DiskCacheMaxBytes > 0 && spec.CacheBase != ""
-	if disk {
-		r.diskInUse = true
-	}
 	r.mu.Unlock()
 
 	spec.Generation = generation
-	if spec.Scope == "" {
-		spec.Scope = r.cfg.Scope
-	}
 	if spec.Budget == nil {
 		spec.Budget = r.cfg.Budget
 	}
@@ -142,29 +126,14 @@ func (r *Router) NewTarget(spec TargetSpec) (*Target, error) {
 		spec.Logger = r.cfg.Logger
 	}
 	spec.Cache = r.cfg.Cache
-	spec.CacheDir = ""
-	if disk {
-		dir, err := newTargetCacheDir(spec.CacheBase, spec.Scope, spec.FSID, generation)
-		if err != nil {
-			r.releaseDisk("")
-			r.logger.Warn("published disk cache unavailable", zap.Error(err))
-		} else {
-			spec.CacheDir = dir
-		}
-	}
-
 	branch, err := r.cfg.buildBranch(spec)
 	if err != nil {
-		if spec.CacheDir != "" {
-			r.releaseDisk(spec.CacheDir)
-		}
 		return nil, err
 	}
 	t := &Target{
 		router:     r,
 		fsid:       spec.FSID,
 		generation: generation,
-		cacheDir:   spec.CacheDir,
 		branch:     branch,
 		stopped:    make(chan struct{}),
 		byNode:     make(map[string]*inoMapping),
@@ -183,18 +152,6 @@ func (r *Router) NewTarget(spec TargetSpec) (*Target, error) {
 	r.targets[t] = struct{}{}
 	r.mu.Unlock()
 	return t, nil
-}
-
-func (r *Router) releaseDisk(dir string) {
-	if dir != "" {
-		if err := os.RemoveAll(dir); err != nil {
-			r.logger.Warn("cannot remove published target cache", zap.Error(err))
-			return
-		}
-	}
-	r.mu.Lock()
-	r.diskInUse = false
-	r.mu.Unlock()
 }
 
 // DiscardTarget stops an unactivated target (for example a failed bind).

@@ -29,6 +29,7 @@ import (
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fuse/adapter"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 	"github.com/mem9-ai/drive9/pkg/inofs"
 	"github.com/mem9-ai/drive9/pkg/inofs/extensions/remote"
 	"github.com/mem9-ai/drive9/pkg/mountcontrol"
@@ -76,6 +77,8 @@ type publishedKernelMock struct {
 	srv               *httptest.Server
 	mu                sync.Mutex
 	published         map[string]*publishedKernelTree
+	publishedReads    atomic.Int32
+	expirePlans       atomic.Bool
 	publishedCaps     atomic.Int32
 	publishedGetAttrs atomic.Int32
 	mutations         atomic.Int32
@@ -351,6 +354,11 @@ func (m *publishedKernelMock) handlePublished(w http.ResponseWriter, r *http.Req
 		w.Header().Set(client.V2MetaPublishedFSIDHeader, driveID)
 		writeV2TestJSON(w, http.StatusOK, client.V2MetaReadDirResponse{Entries: entries, NextCursor: next})
 	case "/v2/meta/read-plan":
+		m.publishedReads.Add(1)
+		var expiry int64
+		if m.expirePlans.Load() {
+			expiry = 1
+		}
 		var req client.V2MetaReadPlanRequest
 		if json.Unmarshal(body, &req) != nil {
 			writePublishedKernelErr(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, driveID, false)
@@ -372,6 +380,7 @@ func (m *publishedKernelMock) handlePublished(w http.ResponseWriter, r *http.Req
 		}
 		w.Header().Set(client.V2MetaPublishedFSIDHeader, driveID)
 		writeV2TestJSON(w, http.StatusOK, client.V2MetaReadPlanResponse{
+			ExpiresAtMs:      expiry,
 			Attr:             publishedKernelAttr(n),
 			InlineDataBase64: base64.StdEncoding.EncodeToString(n.data[req.Offset:end]),
 			Extents:          []client.V2MetaReadExtent{},
@@ -419,6 +428,7 @@ func (f *publishedKernelRawFS) ReadDirPlus(cancel <-chan struct{}, in *gofuse.Re
 }
 
 type publishedKernelStack struct {
+	budget *membudget.Budget
 	raw    *publishedKernelRawFS
 	mock   *publishedKernelMock
 	cfg    MountConfig
@@ -466,7 +476,7 @@ func mountPublishedKernelStack(t *testing.T, mock *publishedKernelMock, cfg Moun
 	if err != nil {
 		t.Fatalf("prepareMountView: %v", err)
 	}
-	stack := &publishedKernelStack{mock: mock, cfg: cfg, mp: mp}
+	stack := &publishedKernelStack{budget: mv.memoryBudget, mock: mock, cfg: cfg, mp: mp}
 	var serveDone chan struct{}
 	stack.close = sync.OnceFunc(func() {
 		mv.ready.Store(false)
@@ -605,6 +615,81 @@ func TestInodePublishedFSBindKernel(t *testing.T) {
 		}
 		if err := os.Chmod(outside, 0600); err != nil {
 			t.Fatalf("chmod exchanged Main FIFO after bind: %v", err)
+		}
+	})
+
+	t.Run("memory only after rebind", func(t *testing.T) {
+		s := newPublishedKernelStack(t, func(_ string, c *MountConfig) {
+			c.DiskReadCacheSize = 16 << 20
+			c.MemoryBudget = 32 << 20
+		})
+		defer func() {
+			s.close()
+			if got := s.budget.UsedBy(membudget.ClassReadCache); got != 0 {
+				t.Errorf("read cache charge after shutdown = %d", got)
+			}
+		}()
+		s.mock.expirePlans.Store(true)
+		ctx := t.Context()
+		// Read through the mounted router so the kernel page cache cannot mask L1 misses.
+		r := s.raw.currentTarget().fs.(*v2RuntimeFS).publishedFS
+		open := func(id string) inofs.File {
+			t.Helper()
+			if err := s.requestBind("/bundle", id); err != nil {
+				t.Fatal(err)
+			}
+			root, err := r.Lookup(ctx, inofs.RootIno, "bundle")
+			if err != nil {
+				t.Fatal(err)
+			}
+			attr, err := r.Lookup(ctx, root.Ino, "tool.txt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := r.Open(ctx, attr.Ino, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return f
+		}
+		read := func(f inofs.File, want string, calls int32) {
+			t.Helper()
+			buf := make([]byte, 64)
+			n, err := f.ReadAt(ctx, 0, buf)
+			if err != nil || string(buf[:n]) != want {
+				t.Fatalf("read = %q, %v, want %q", buf[:n], err, want)
+			}
+			if got := s.mock.publishedReads.Load(); got != calls {
+				t.Errorf("read plans = %d, want %d", got, calls)
+			}
+		}
+		a := open("drive_a")
+		defer func() { _ = a.Release(ctx) }()
+		read(a, "published-A", 1)
+		read(a, "published-A", 1)
+		if err := s.requestBind("/bundle", "drive_a"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.requestUnbind("/bundle", "drive_a"); err != nil {
+			t.Fatal(err)
+		}
+		b := open("drive_b")
+		defer func() { _ = b.Release(ctx) }()
+		read(b, "published-B", 2)
+		if got := s.budget.UsedBy(membudget.ClassReadCache); got != int64(len("published-A")+len("published-B")) {
+			t.Fatalf("shared L1 charge = %d", got)
+		}
+		if err := s.budget.Acquire(membudget.ClassWriteCache, s.budget.Limit()); err != nil {
+			t.Fatal(err)
+		}
+		s.budget.Release(membudget.ClassWriteCache, s.budget.Limit())
+		if got := s.budget.UsedBy(membudget.ClassReadCache); got != 0 {
+			t.Fatalf("remaining L1 charge = %d", got)
+		}
+		read(a, "published-A", 3)
+		read(b, "published-B", 4)
+		if _, err := os.Stat(filepath.Join(s.cfg.CacheDir, "published")); !os.IsNotExist(err) {
+			t.Errorf("unexpected Published disk cache: %v", err)
 		}
 	})
 

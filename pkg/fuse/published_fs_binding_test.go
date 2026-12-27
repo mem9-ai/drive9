@@ -497,17 +497,19 @@ func TestPublishedCredentialTrailingData(t *testing.T) {
 	}
 }
 
-func TestPublishedDiskBudget(t *testing.T) {
-	for _, total := range []int64{0, 1 << 20, 4 << 20, 5 << 20, 16 << 20, 1 << 30} {
-		blocks, main, published := splitV2DiskBudget(total)
-		if blocks < 0 || main < 0 || published < 0 || blocks+main+published != total {
-			t.Fatalf("budget %d split %d/%d/%d", total, blocks, main, published)
-		}
-		if total == 4<<20 && blocks != total {
-			t.Fatal("minimum block allowance lost")
-		}
-		if total > 4<<20 && (main == 0 || published == 0) {
-			t.Fatal("missing inline allowance")
+func TestV2MainDiskBudget(t *testing.T) {
+	// Main keeps the full pre-binding split, including the minimum block allowance.
+	for _, tc := range []struct{ total, blocks, inline int64 }{
+		{0, 0, 0},
+		{1 << 20, 768 << 10, 256 << 10},
+		{4 << 20, 4 << 20, 0},
+		{5 << 20, 4 << 20, 1 << 20},
+		{16 << 20, 12 << 20, 4 << 20},
+		{1 << 30, 768 << 20, 256 << 20},
+	} {
+		blocks, inline := splitV2DiskBudget(tc.total)
+		if blocks != tc.blocks || inline != tc.inline {
+			t.Errorf("total %d: Main budgets %d/%d, want %d/%d", tc.total, blocks, inline, tc.blocks, tc.inline)
 		}
 	}
 }

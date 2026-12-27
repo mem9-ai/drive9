@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/inofs"
 )
 
@@ -592,72 +594,22 @@ func TestRouterDoesNotUnwrapMainAndForwardsMainPinner(t *testing.T) {
 	}
 }
 
-func TestPublishedDiskLifetime(t *testing.T) {
-	base := t.TempDir()
-	var dirs []string
+func TestPublishedMemoryOnly(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "unexpected")
 	r := newTestRouter(t, newFakeMain(), func(c *Config) {
-		c.CacheBase = base
-		c.newBranch = func(spec TargetSpec) (inofs.Filesystem, error) {
-			dirs = append(dirs, spec.CacheDir)
-			if spec.CacheDir != "" {
-				if err := os.WriteFile(spec.CacheDir+"/block", []byte("payload"), 0o600); err != nil {
-					return nil, err
-				}
-			}
-			return newFakeBranch(), nil
-		}
+		c.newBranch = nil
+		c.Client = client.New("http://127.0.0.1", "test-key")
+		c.Cache.DiskCacheDir = dir
+		c.Cache.DiskCacheMaxBytes = 1 << 20
 	})
-	create := func() *Target {
-		target, err := r.NewTarget(TargetSpec{FSID: "A"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return target
-	}
-	disabled := create()
-	if dirs[0] != "" {
-		t.Error("zero capacity enabled disk cache")
-	}
-	if err := r.DiscardTarget(t.Context(), disabled); err != nil {
-		t.Fatal(err)
-	}
-	r.cfg.Cache.DiskCacheMaxBytes = 1 << 20
-	first := create()
-	if dirs[1] == "" {
-		t.Fatal("missing enabled cache")
-	}
-	if err := r.ActivateTarget(first); err != nil {
-		t.Fatal(err)
-	}
-	attr, err := r.targetRootAttr(t.Context(), first)
+	target, err := r.NewTarget(TargetSpec{FSID: "drive_a"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.PinIno(attr.Ino)
-	r.RetireActiveTarget()
-	probe := create()
-	if dirs[2] != "" {
-		t.Error("duplicated allowance while retired target pinned")
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("Published inherited disk cache: %v", err)
 	}
-	if err := r.DiscardTarget(t.Context(), probe); err != nil {
+	if err := r.DiscardTarget(t.Context(), target); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := os.Stat(dirs[1]); err != nil {
-		t.Fatal(err)
-	}
-	r.UnpinIno(attr.Ino)
-	waitClosed(t, first.stopped, "retirement")
-	if _, err := os.Stat(dirs[1]); !os.IsNotExist(err) {
-		t.Errorf("retired disk cache: %v", err)
-	}
-	next := create()
-	if dirs[3] == "" || dirs[3] == dirs[1] {
-		t.Error("new generation did not get isolated quota")
-	}
-	if err := r.DiscardTarget(t.Context(), next); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(dirs[3]); !os.IsNotExist(err) {
-		t.Errorf("probe disk cache: %v", err)
 	}
 }

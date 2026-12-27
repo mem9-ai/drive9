@@ -176,8 +176,8 @@ func fileNonEmpty(path string) (bool, error) {
 
 /* V2 Main Runtime Builder */
 
-// Keep the 3:1 block/inline split. Main and Published share the inline allowance.
-func splitV2DiskBudget(total int64) (blocks, main, published int64) {
+// Main retains the full disk budget, regardless of Published bindings.
+func splitV2DiskBudget(total int64) (blocks, inline int64) {
 	blocks = total * 3 / 4
 	if blocks < 4<<20 && total >= 4<<20 {
 		blocks = 4 << 20
@@ -185,8 +185,7 @@ func splitV2DiskBudget(total int64) (blocks, main, published int64) {
 	if blocks <= 0 {
 		blocks = total
 	}
-	published = (total - blocks) / 2
-	return blocks, total - blocks - published, published
+	return blocks, total - blocks
 }
 
 func buildV2MainRuntime(
@@ -262,12 +261,11 @@ func buildV2MainRuntime(
 	// between content-addressed extent blocks (v2-blocks) and sub-block/inline
 	// L2 cache (v2-read) so total disk usage stays strictly within budget.
 	var (
-		blockCacheDir         string
-		blockCacheDirs        []string
-		blockCacheMaxBytes    int64
-		cacheDiskDir          string
-		cacheDiskMaxBytes     int64
-		publishedDiskMaxBytes int64
+		blockCacheDir      string
+		blockCacheDirs     []string
+		blockCacheMaxBytes int64
+		cacheDiskDir       string
+		cacheDiskMaxBytes  int64
 	)
 	if cfg.DiskReadCacheSize > 0 && (cacheBase != "" || len(cfg.BlockCacheDirs) > 0) {
 		if len(cfg.BlockCacheDirs) > 0 {
@@ -283,7 +281,7 @@ func buildV2MainRuntime(
 		if cacheBase != "" {
 			cacheDiskDir = cacheScopedDir(cacheBase, readCacheHash, "v2-read")
 		}
-		blockCacheMaxBytes, cacheDiskMaxBytes, publishedDiskMaxBytes = splitV2DiskBudget(cfg.DiskReadCacheSize)
+		blockCacheMaxBytes, cacheDiskMaxBytes = splitV2DiskBudget(cfg.DiskReadCacheSize)
 		if cacheDiskMaxBytes <= 0 {
 			cacheDiskDir = ""
 		}
@@ -516,8 +514,6 @@ func buildV2MainRuntime(
 		MaxDataBytes:            cfg.CacheSize,
 		BlockSize:               cacheBlockSize,
 		ParallelReadConcurrency: cfg.ParallelReadConcurrency,
-		DiskCacheMaxBytes:       publishedDiskMaxBytes,
-		DiskCacheFreeRatio:      cfg.DiskReadCacheFreeRatio,
 		PrefetchOnReadDir:       &prefetchEnabled,
 		PrefetchMaxFiles:        cfg.PrefetchMaxFiles,
 		PrefetchMaxFileBytes:    cfg.PrefetchMaxFileBytes,
@@ -530,9 +526,7 @@ func buildV2MainRuntime(
 	pubFS, err := inofspublished.New(inofspublished.Config{
 		Main:               topFS,
 		Client:             cl,
-		Scope:              mountHash,
 		RemoteRoot:         remoteRoot,
-		CacheBase:          cacheBase,
 		Cache:              publishedCacheCfg,
 		DefaultPermissions: defaultPermissions,
 		Budget:             memoryBudget,
