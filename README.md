@@ -172,8 +172,10 @@ for earlier warnings. Use `--foreground` to see warnings in the terminal.
 ### Two-Tier Workspace State
 
 Keep shared source and results in Drive9. The portable profile keeps
-`node_modules` and `.venv` on the host. Other mounts do not see these
-local files. Pack them to reuse them in a replacement sandbox.
+`node_modules` and `.venv` on the host. Mounts that use the same local
+storage directory on that host can share those files. Use distinct
+`--local-root` directories to keep them separate. To move local files
+to a replacement sandbox, pack them first.
 
 ```bash
 drive9 mount --mode=fuse --profile=portable :/workspace /mnt/workspace
