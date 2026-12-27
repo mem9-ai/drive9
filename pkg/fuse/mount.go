@@ -840,6 +840,9 @@ func checkPublishedCredential(ctx context.Context, cfg MountConfig) publishedCre
 		return publishedCredentialCheck{scope: publishedScopeUnknown, transient: true, err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
+		return publishedCredentialCheck{scope: publishedScopeUnknown, transient: true, err: fmt.Errorf("token proof HTTP %d", resp.StatusCode)}
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
 		return publishedCredentialCheck{scope: publishedScopeUnknown, transient: true, err: err}
@@ -850,9 +853,6 @@ func checkPublishedCredential(ctx context.Context, cfg MountConfig) publishedCre
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	if decoder.Decode(&proof) != nil {
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
-			return publishedCredentialCheck{scope: publishedScopeUnknown, transient: true, err: fmt.Errorf("token proof HTTP %d", resp.StatusCode)}
-		}
 		return publishedCredentialCheck{scope: publishedScopeUnknown, err: errors.New("malformed token proof")}
 	}
 	var trailing json.RawMessage
@@ -864,8 +864,6 @@ func checkPublishedCredential(ctx context.Context, cfg MountConfig) publishedCre
 		return publishedCredentialCheck{scope: publishedScopeOwner}
 	case resp.StatusCode == http.StatusForbidden && proof.Error == "scoped token cannot manage tokens":
 		return publishedCredentialCheck{scope: publishedScopeRestricted, err: errors.New("scoped token cannot own a published fs binding")}
-	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError:
-		return publishedCredentialCheck{scope: publishedScopeUnknown, transient: true, err: fmt.Errorf("token proof HTTP %d", resp.StatusCode)}
 	default:
 		return publishedCredentialCheck{
 			scope: publishedScopeUnknown,

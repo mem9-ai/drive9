@@ -221,7 +221,7 @@ func TestD8EvictedHardlink(t *testing.T) {
 func TestD8DirectoryChurn(t *testing.T) {
 	idx := newMainDentryIndex(3, 2)
 	for ino := uint64(2); ino < 100; ino++ {
-		idx.record(inofs.RootIno, "dir", ino, true, false)
+		idx.record(inofs.RootIno, "dir", ino, true, 1)
 	}
 	if len(idx.byChild[2]) != 0 || len(idx.nodeRefs) != 2 {
 		t.Error("replaced directory retained")
@@ -260,5 +260,57 @@ func TestD8CleanDirectoryScan(t *testing.T) {
 	r.UnpinIno(plain.Ino)
 	if len(r.index.byChild[plain.Ino]) != 0 {
 		t.Fatal("clean file retained after last Forget")
+	}
+}
+
+func TestD8LostAlias(t *testing.T) {
+	for name, ev := range map[string]inofs.CacheEvent{
+		"reset":    {Kind: inofs.EventResetAll},
+		"entry":    {Kind: inofs.EventEntryChanged, ParentIno: 2, Name: "inside"},
+		"dir":      {Kind: inofs.EventDirChanged, ParentIno: 2},
+		"eviction": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newTestRouter(t, newFakeMain(), func(c *Config) { c.MaxDentryEdges = 3 })
+			r.index.record(1, "deps", 2, true, 1)
+			r.index.record(2, "inside", 3, false, 2)
+			r.index.record(1, "outside", 3, false, 2)
+			if name == "eviction" {
+				r.index.record(1, "x", 4, false, 1)
+				r.index.record(1, "y", 5, false, 1)
+			} else {
+				r.recordMainOpen(3, true)
+				r.index.invalidateEvent(ev)
+			}
+			r.index.record(1, "outside", 3, false, 2)
+			if name == "eviction" {
+				r.recordMainOpen(3, true)
+			}
+			defer r.releaseMainOpen(3, true)
+			requireErr(t, "lost alias", r.CheckBindBusy(t.Context(), "/deps"), inofs.ErrBusy)
+		})
+	}
+}
+
+func TestD8BoundedAliasRecovery(t *testing.T) {
+	idx := newMainDentryIndex(2, 4)
+	for ino := uint64(2); ino <= 8; ino++ {
+		idx.record(1, "alias", ino, false, 2)
+		idx.clear()
+	}
+	if len(idx.incomplete) > idx.maxNodes {
+		t.Fatal("unbounded history")
+	}
+	idx.record(1, "alias", 8, false, 2)
+	if _, unknown := idx.aliases(8, 64); !unknown {
+		t.Fatal("lost alias after overflow")
+	}
+	idx.record(1, "alias", 8, false, 1)
+	if _, unknown := idx.aliases(8, 64); unknown {
+		t.Fatal("single-link proof did not clear uncertainty")
+	}
+	idx.record(1, "alias", 2, false, 1)
+	if _, unknown := idx.aliases(2, 64); unknown {
+		t.Fatal("single-link proof left a stale marker")
 	}
 }

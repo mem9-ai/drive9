@@ -698,3 +698,30 @@ func TestInodePublishedFSControlNonFuseAndLayerRejected(t *testing.T) {
 		}
 	})
 }
+
+func TestPublishedCompletedLayerReplay(t *testing.T) {
+	f := newV2FSBindingFixture(t, nil)
+	snap := f.journal.Snapshot()
+	layer := "layer_01j00000000000000000000001"
+	for _, op := range []struct {
+		id     string
+		target mountstate.SwitchBinding
+	}{
+		{"to-layer", mountstate.SwitchBinding{LayerID: layer, ReadOnly: true}},
+		{"back-main", mountstate.SwitchBinding{}},
+	} {
+		if _, _, err := f.journal.Decide(op.id, f.journal.Snapshot().Generation, op.target); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.journal.Complete(op.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.requestBind("/deps/go", "A"); err != nil {
+		t.Fatal(err)
+	}
+	resp := f.switcher.apply(t.Context(), mountcontrol.SwitchRequest{MountID: snap.MountID, OperationID: "to-layer", ExpectedGeneration: snap.Generation, Layer: layer})
+	if resp.Receipt == nil || resp.Receipt.State != mountstate.SwitchDone || resp.Receipt.Target.LayerID != layer {
+		t.Fatalf("replay: %+v", resp)
+	}
+}

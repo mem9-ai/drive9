@@ -404,7 +404,8 @@ func (s *mountViewSwitch) apply(ctx context.Context, req mountcontrol.SwitchRequ
 		return switchErrResp(req, mountcontrol.CodeSwitchUnsupported, "UNSUPPORTED", mountcontrol.ErrSwitchUnsupported)
 	}
 	isMain, layerRef, _ := req.NormalizedTarget()
-	if !isMain && s.current != nil {
+	prior, replay := s.journal.Operation(req.OperationID)
+	if !isMain && s.current != nil && (!replay || prior.State != mountstate.SwitchDone) {
 		if rfs := s.current.runtimeFS(); rfs != nil {
 			if v2, ok := rfs.(*v2RuntimeFS); ok && v2.publishedFS != nil {
 				if path, _, bound := v2.publishedFS.ActiveBinding(); bound {
@@ -418,7 +419,7 @@ func (s *mountViewSwitch) apply(ctx context.Context, req mountcontrol.SwitchRequ
 		return switchErrResp(req, mountcontrol.CodeSwitchUnsupported, "UNSUPPORTED", errors.New("published tools require the main view"))
 	}
 
-	if prior, ok := s.journal.Operation(req.OperationID); ok {
+	if replay {
 		if prior.FromGeneration != req.ExpectedGeneration || req.Recover != prior.Recovery {
 			return switchErrResp(req, viewprotocol.CodeConflict, "CONFLICT", mountstate.ErrSwitchConflict)
 		}

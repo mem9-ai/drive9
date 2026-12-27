@@ -104,7 +104,16 @@ func TestWriteBackCacheDetachKeepsOtherReclaimers(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := first.Put("/a.txt", payload[:100], 100, PendingNew); err != nil {
+		t.Fatal(err)
+	}
 	first.SetMemoryBudget(nil)
+	if first.InMemoryUsage() != 0 {
+		t.Error("detached cache retained payload")
+	}
+	if _, ok := first.GetView("/a.txt"); !ok {
+		t.Fatal("lost pending disk payload")
+	}
 	if err := budget.Acquire(membudget.ClassWriteBuffer, 500); err != nil {
 		t.Fatalf("second cache reclaimer was removed: %v", err)
 	}

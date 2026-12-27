@@ -579,3 +579,99 @@ func TestPublishedDirPageServerCancellationIsShared(t *testing.T) {
 		}
 	})
 }
+
+func TestPublishedEnforceOpenAndSearch(t *testing.T) {
+	b := newFakeBranch()
+	dir, err := b.mem.Mkdir(t.Context(), 1, "private", 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedFile(t, b.mem, dir.Ino, "child", "data")
+	file := seedFile(t, b.mem, 1, "secret", "data")
+	mode := uint32(0o200)
+	if _, err = b.mem.SetAttr(t.Context(), file.Ino, inofs.SetAttrRequest{Mode: &mode}); err != nil {
+		t.Fatal(err)
+	}
+	r := newTestRouter(t, newFakeMain(), nil, b)
+	bindTestTarget(t, r, b, "/deps")
+	ctx := inofs.WithCaller(t.Context(), 1001, 1001)
+	root, err := r.Lookup(ctx, 1, "deps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := r.Lookup(ctx, root.Ino, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, err := r.Open(ctx, secret.Ino, 0); !errors.Is(err, inofs.ErrAccess) {
+		if h != nil {
+			_ = h.Release(ctx)
+		}
+		t.Errorf("read denied file: %v", err)
+	}
+	private, err := r.Lookup(ctx, root.Ino, "private")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.Lookup(ctx, private.Ino, "child")
+	requireErr(t, "search directory without X", err, inofs.ErrAccess)
+}
+
+func TestPublishedProjectedLookupPins(t *testing.T) {
+	main := newFakeMain()
+	a := seedMainDir(t, main, 1, "a")
+	b := seedMainDir(t, main, a.Ino, "b")
+	branch := newFakeBranch()
+	r := newTestRouter(t, main, func(c *Config) { c.MaxTrackedInodes = 1 }, branch)
+	bindTestTarget(t, r, branch, "/a/b/missing/deps")
+	r.PinIno(a.Ino)
+	defer r.UnpinIno(a.Ino)
+	for _, k := range []dentryKey{{b.Ino, ".."}, {1, "a"}, {a.Ino, "b"}, {b.Ino, "missing"}} {
+		receipt := inofs.NewLookupPinReceipt()
+		attr, err := r.Lookup(inofs.WithLookupPin(t.Context(), receipt), k.parent, k.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := r.mainPins[a.Ino]; got != main.pinner.count(a.Ino) {
+			t.Errorf("%s: tracked %d actual %d", k.name, got, main.pinner.count(a.Ino))
+		}
+		if k.name == "missing" {
+			root, err := r.Lookup(inofs.WithLookupPin(t.Context(), receipt), attr.Ino, "deps")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ino := range []uint64{attr.Ino, root.Ino} {
+				if m, ok := inspectMapping(r, ino); !ok || m.kernelPins != 1 {
+					t.Errorf("missing pre-pin %d: %+v", ino, m)
+				}
+			}
+		}
+		receipt.ReleaseAll(r)
+		if r.mainPins[a.Ino] != 1 || main.pinner.count(a.Ino) != 1 {
+			t.Errorf("%s: damaged existing pin", k.name)
+		}
+	}
+}
+
+func TestPublishedLateWaiterInterrupt(t *testing.T) {
+	for _, status := range []int{499, 504} {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		key := dirPageKey{ino: 1, limit: 1}
+		server := &client.PublishedError{StatusCode: status}
+		flight := &dirPageFlight{done: make(chan struct{}), err: server}
+		close(flight.done)
+		target := &Target{router: &Router{}, pages: map[dirPageKey]*dirPageFlight{key: flight}}
+		_, err := target.readPage(interruptOnWait{ctx, cancel}, newFakeMain(), key)
+		if !errors.Is(err, server) {
+			t.Errorf("lost HTTP %d: %v", status, err)
+		}
+	}
+}
+
+type interruptOnWait struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c interruptOnWait) Done() <-chan struct{} { c.cancel(); return c.Context.Done() }

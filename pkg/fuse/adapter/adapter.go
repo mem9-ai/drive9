@@ -821,7 +821,7 @@ func (a *Adapter) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse
 	}
 	f, err := a.fs.Open(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, input.Flags)
 	if err != nil {
-		st := toStatus(err)
+		st := readStatus(cancel, err)
 		a.record("open", start, st, 0)
 		return st
 	}

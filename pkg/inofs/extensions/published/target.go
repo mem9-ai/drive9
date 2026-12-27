@@ -16,6 +16,7 @@ type Target struct {
 	router         *Router
 	fsid           string
 	generation     uint64
+	cacheDir       string
 	branch         inofs.Filesystem
 	branchPinner   inofs.InodePinner
 	branchResolver inofs.NodeIDResolver
@@ -94,6 +95,9 @@ func (t *Target) stop(ctx context.Context) error {
 	t.stopDone = true
 	if t.branch != nil {
 		t.stopErr = t.branch.Stop(ctx)
+	}
+	if t.cacheDir != "" {
+		t.router.releaseDisk(t.cacheDir)
 	}
 	close(t.stopped)
 	return t.stopErr

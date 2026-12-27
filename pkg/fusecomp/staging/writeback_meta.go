@@ -359,6 +359,13 @@ func (c *WriteBackCache) SetMemoryBudget(b *membudget.Budget) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.budget == b {
+		return
+	}
+	// Drop resident copies while they are still charged to the old budget.
+	for path := range c.data {
+		c.deleteDataLocked(path)
+	}
 	if c.budget != nil {
 		c.budget.UnregisterReclaimer(c.reclaimerToken)
 	}

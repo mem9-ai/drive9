@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 
 	"go.uber.org/zap"
@@ -39,6 +41,7 @@ type Router struct {
 	byGlobal         map[uint64]*inoMapping
 	nextIno          uint64
 	nextTargetGen    uint64
+	diskInUse        bool
 	mainOpen         map[uint64]int
 	mainWritable     map[uint64]int
 	mainPins         map[uint64]int
@@ -105,16 +108,23 @@ func (r *Router) NewTarget(spec TargetSpec) (*Target, error) {
 		r.mu.Unlock()
 		return nil, inofs.ErrStale
 	}
+	if spec.CacheBase == "" {
+		spec.CacheBase = r.cfg.CacheBase
+	}
+	spec.CacheBase = strings.TrimSpace(spec.CacheBase)
 	r.nextTargetGen++
 	generation := r.nextTargetGen
+	// A retired generation may still serve pinned handles. Overlapping
+	// generations use memory only rather than multiplying the mount limit.
+	disk := !r.diskInUse && r.cfg.Cache.DiskCacheMaxBytes > 0 && spec.CacheBase != ""
+	if disk {
+		r.diskInUse = true
+	}
 	r.mu.Unlock()
 
 	spec.Generation = generation
 	if spec.Scope == "" {
 		spec.Scope = r.cfg.Scope
-	}
-	if spec.CacheBase == "" {
-		spec.CacheBase = r.cfg.CacheBase
 	}
 	if spec.Budget == nil {
 		spec.Budget = r.cfg.Budget
@@ -132,16 +142,29 @@ func (r *Router) NewTarget(spec TargetSpec) (*Target, error) {
 		spec.Logger = r.cfg.Logger
 	}
 	spec.Cache = r.cfg.Cache
-	spec.CacheDir = targetCacheDir(spec.CacheBase, spec.Scope, spec.FSID, generation)
+	spec.CacheDir = ""
+	if disk {
+		dir, err := newTargetCacheDir(spec.CacheBase, spec.Scope, spec.FSID, generation)
+		if err != nil {
+			r.releaseDisk("")
+			r.logger.Warn("published disk cache unavailable", zap.Error(err))
+		} else {
+			spec.CacheDir = dir
+		}
+	}
 
 	branch, err := r.cfg.buildBranch(spec)
 	if err != nil {
+		if spec.CacheDir != "" {
+			r.releaseDisk(spec.CacheDir)
+		}
 		return nil, err
 	}
 	t := &Target{
 		router:     r,
 		fsid:       spec.FSID,
 		generation: generation,
+		cacheDir:   spec.CacheDir,
 		branch:     branch,
 		stopped:    make(chan struct{}),
 		byNode:     make(map[string]*inoMapping),
@@ -160,6 +183,18 @@ func (r *Router) NewTarget(spec TargetSpec) (*Target, error) {
 	r.targets[t] = struct{}{}
 	r.mu.Unlock()
 	return t, nil
+}
+
+func (r *Router) releaseDisk(dir string) {
+	if dir != "" {
+		if err := os.RemoveAll(dir); err != nil {
+			r.logger.Warn("cannot remove published target cache", zap.Error(err))
+			return
+		}
+	}
+	r.mu.Lock()
+	r.diskInUse = false
+	r.mu.Unlock()
 }
 
 // DiscardTarget stops an unactivated target (for example a failed bind).
@@ -624,6 +659,7 @@ func (r *Router) Lookup(ctx context.Context, parent uint64, name string) (inofs.
 			return r.GetAttr(ctx, inofs.RootIno)
 		}
 		attr, err := r.main.Lookup(ctx, parent, "..")
+		r.trackMainReceiptPin(ctx, attr.Ino)
 		if err != nil {
 			return inofs.Attr{}, err
 		}
@@ -642,11 +678,7 @@ func (r *Router) Lookup(ctx context.Context, parent uint64, name string) (inofs.
 				if err != nil {
 					return inofs.Attr{}, err
 				}
-				attr, err := r.projectedChildAttr(ctx, b, positions, 0)
-				if err == nil {
-					r.trackMainReceiptPin(ctx, attr.Ino)
-				}
-				return attr, err
+				return r.projectedChildAttr(ctx, b, positions, 0)
 			}
 		} else if r.mayBeAncestor(parent) {
 			positions, err := r.resolveAncestors(ctx, b)
@@ -655,11 +687,7 @@ func (r *Router) Lookup(ctx context.Context, parent uint64, name string) (inofs.
 			}
 			if depth, ok := ancestorDepthForIno(positions, parent); ok && depth > 0 {
 				if name == b.components[depth] {
-					attr, err := r.projectedChildAttr(ctx, b, positions, depth)
-					if err == nil {
-						r.trackMainReceiptPin(ctx, attr.Ino)
-					}
-					return attr, err
+					return r.projectedChildAttr(ctx, b, positions, depth)
 				}
 			}
 		}
@@ -807,6 +835,13 @@ func (r *Router) Create(ctx context.Context, parent uint64, name string, mode, f
 	return attr, &mainFile{router: r, ino: attr.Ino, inner: inner, writable: true}, nil
 }
 
+func (r *Router) checkPublishedAccess(ctx context.Context, ino uint64, mask uint32) error {
+	if _, ok := inofs.CallerFrom(ctx); !ok || r.cfg.DefaultPermissions {
+		return nil
+	}
+	return r.Access(ctx, ino, mask)
+}
+
 func (r *Router) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
 	if inofs.IsPublishedIno(ino) {
 		if inofs.IsWriteFlags(flags) {
@@ -828,6 +863,10 @@ func (r *Router) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File
 		t.refs++
 		r.mu.Unlock()
 		if err := t.ensureStarted(ctx); err != nil {
+			r.releasePublishedOpen(m)
+			return nil, err
+		}
+		if err := r.checkPublishedAccess(ctx, ino, inofs.AccessR); err != nil {
 			r.releasePublishedOpen(m)
 			return nil, err
 		}
@@ -1049,7 +1088,7 @@ func (r *Router) Rename(ctx context.Context, oldParent uint64, oldName string, n
 	if r.main == nil {
 		return inofs.ErrNoSys
 	}
-	srcIno, srcDir, srcMulti := r.index.source(oldState.mainIno, oldName)
+	srcIno, srcDir, srcNlink := r.index.source(oldState.mainIno, oldName)
 	err = r.main.Rename(ctx, oldState.mainIno, oldName, newState.mainIno, newName, flags)
 	if err != nil {
 		return r.observeMainError(err)
@@ -1057,7 +1096,7 @@ func (r *Router) Rename(ctx context.Context, oldParent uint64, oldName string, n
 	r.index.removeKey(oldState.mainIno, oldName)
 	r.index.removeKey(newState.mainIno, newName)
 	if flags&inofs.RenameExchange == 0 && srcIno != 0 {
-		r.index.record(newState.mainIno, newName, srcIno, srcDir, srcMulti)
+		r.index.record(newState.mainIno, newName, srcIno, srcDir, srcNlink)
 		r.inheritMainMark(newState.mainIno, srcIno)
 	}
 	return nil

@@ -3,6 +3,7 @@ package published
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -64,11 +65,11 @@ func TestInodeAllocationHardlinkGenerationRootAndSynthetic(t *testing.T) {
 		t.Fatalf("file ino = %d, want Published ino distinct from root %d", first.Ino, rootGlobal.Ino)
 	}
 
-	synth1, _, err := r.internSynthetic(t1, "/deps", inofs.Attr{Kind: inofs.KindDir, Mode: 0o555, Nlink: 2})
+	synth1, _, err := r.internSynthetic(nil, t1, "/deps", inofs.Attr{Kind: inofs.KindDir, Mode: 0o555, Nlink: 2})
 	if err != nil {
 		t.Fatalf("intern synthetic: %v", err)
 	}
-	synthAgain, _, err := r.internSynthetic(t1, "/deps", inofs.Attr{Kind: inofs.KindDir, Mode: 0o555, Nlink: 2})
+	synthAgain, _, err := r.internSynthetic(nil, t1, "/deps", inofs.Attr{Kind: inofs.KindDir, Mode: 0o555, Nlink: 2})
 	if err != nil {
 		t.Fatalf("re-intern synthetic: %v", err)
 	}
@@ -100,7 +101,7 @@ func TestInodeAllocationHardlinkGenerationRootAndSynthetic(t *testing.T) {
 	if second.Ino == first.Ino || !inofs.IsPublishedIno(second.Ino) {
 		t.Fatalf("new target reused/leaked ino: old=%d new=%d", first.Ino, second.Ino)
 	}
-	synth2, _, err := r.internSynthetic(t2, "/deps", inofs.Attr{Kind: inofs.KindDir, Mode: 0o555, Nlink: 2})
+	synth2, _, err := r.internSynthetic(nil, t2, "/deps", inofs.Attr{Kind: inofs.KindDir, Mode: 0o555, Nlink: 2})
 	if err != nil {
 		t.Fatalf("intern synthetic t2: %v", err)
 	}
@@ -398,6 +399,11 @@ func TestTargetRefsRetireAndAsyncStop(t *testing.T) {
 	var r *Router
 	lockedDuringStop := false
 	branch.onStop = func() {
+		select {
+		case <-branch.stopEntered:
+			t.Error("stopEntered signaled before lock check")
+		default:
+		}
 		if !r.mu.TryLock() {
 			lockedDuringStop = true
 			return
@@ -583,5 +589,75 @@ func TestRouterDoesNotUnwrapMainAndForwardsMainPinner(t *testing.T) {
 	}
 	if got := main.pinner.count(attr.Ino); got != 1 {
 		t.Fatalf("Main pin count after TryPinIno = %d, want 1", got)
+	}
+}
+
+func TestPublishedDiskLifetime(t *testing.T) {
+	base := t.TempDir()
+	var dirs []string
+	r := newTestRouter(t, newFakeMain(), func(c *Config) {
+		c.CacheBase = base
+		c.newBranch = func(spec TargetSpec) (inofs.Filesystem, error) {
+			dirs = append(dirs, spec.CacheDir)
+			if spec.CacheDir != "" {
+				if err := os.WriteFile(spec.CacheDir+"/block", []byte("payload"), 0o600); err != nil {
+					return nil, err
+				}
+			}
+			return newFakeBranch(), nil
+		}
+	})
+	create := func() *Target {
+		target, err := r.NewTarget(TargetSpec{FSID: "A"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return target
+	}
+	disabled := create()
+	if dirs[0] != "" {
+		t.Error("zero capacity enabled disk cache")
+	}
+	if err := r.DiscardTarget(t.Context(), disabled); err != nil {
+		t.Fatal(err)
+	}
+	r.cfg.Cache.DiskCacheMaxBytes = 1 << 20
+	first := create()
+	if dirs[1] == "" {
+		t.Fatal("missing enabled cache")
+	}
+	if err := r.ActivateTarget(first); err != nil {
+		t.Fatal(err)
+	}
+	attr, err := r.targetRootAttr(t.Context(), first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.PinIno(attr.Ino)
+	r.RetireActiveTarget()
+	probe := create()
+	if dirs[2] != "" {
+		t.Error("duplicated allowance while retired target pinned")
+	}
+	if err := r.DiscardTarget(t.Context(), probe); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dirs[1]); err != nil {
+		t.Fatal(err)
+	}
+	r.UnpinIno(attr.Ino)
+	waitClosed(t, first.stopped, "retirement")
+	if _, err := os.Stat(dirs[1]); !os.IsNotExist(err) {
+		t.Errorf("retired disk cache: %v", err)
+	}
+	next := create()
+	if dirs[3] == "" || dirs[3] == dirs[1] {
+		t.Error("new generation did not get isolated quota")
+	}
+	if err := r.DiscardTarget(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dirs[3]); !os.IsNotExist(err) {
+		t.Errorf("probe disk cache: %v", err)
 	}
 }

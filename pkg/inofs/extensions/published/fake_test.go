@@ -368,11 +368,11 @@ func (f *fakeBranch) Start(ctx context.Context) error {
 
 func (f *fakeBranch) Stop(ctx context.Context) error {
 	f.stopCalls.Add(1)
-	if f.stopEntered != nil {
-		f.stopOnce.Do(func() { close(f.stopEntered) })
-	}
 	if f.onStop != nil {
 		f.onStop()
+	}
+	if f.stopEntered != nil {
+		f.stopOnce.Do(func() { close(f.stopEntered) })
 	}
 	if f.stopGate != nil {
 		select {

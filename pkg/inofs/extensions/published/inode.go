@@ -128,7 +128,7 @@ func (r *Router) internBranchAttrWithOuter(
 	return out, m, nil
 }
 
-func (r *Router) internSynthetic(t *Target, path string, attr inofs.Attr) (inofs.Attr, *inoMapping, error) {
+func (r *Router) internSynthetic(outer *inofs.LookupPinReceipt, t *Target, path string, attr inofs.Attr) (inofs.Attr, *inoMapping, error) {
 	if r == nil || t == nil || t.router != r || path == "" {
 		return inofs.Attr{}, nil, inofs.ErrInvalid
 	}
@@ -138,7 +138,15 @@ func (r *Router) internSynthetic(t *Target, path string, attr inofs.Attr) (inofs
 		r.mu.Unlock()
 		return inofs.Attr{}, nil, inofs.ErrStale
 	}
+	pin := func(m *inoMapping) {
+		if outer != nil {
+			m.kernelPins++
+			t.refs++
+			outer.RecordPinned(m.global)
+		}
+	}
 	if m := t.synth[path]; m != nil {
+		pin(m)
 		if m.elem != nil && !t.retired {
 			t.order.MoveToFront(m.elem)
 		}
@@ -161,6 +169,7 @@ func (r *Router) internSynthetic(t *Target, path string, attr inofs.Attr) (inofs
 	}
 	r.byGlobal[globalIno] = m
 	t.synth[path] = m
+	pin(m)
 	m.elem = t.order.PushFront(m)
 	unpins = append(unpins, r.evictOverflowLocked(t, m)...)
 	r.mu.Unlock()

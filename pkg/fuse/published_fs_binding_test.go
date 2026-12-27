@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -151,9 +152,12 @@ func TestV2RuntimePublishedStatusLatchesAndPreservesWAL(t *testing.T) {
 		DiskReadCacheFreeRatio: -1,
 		DefaultOwner:           &Owner{UID: 1000, GID: 1000},
 	}
-	_, mountHash, err := mountRuntimeCacheHashes(cfg, "/", mountstate.SwitchBinding{})
+	mountHash, _, err := mountRuntimeCacheHashes(cfg, "/", mountstate.SwitchBinding{})
 	if err != nil {
 		t.Fatalf("cache hash: %v", err)
+	}
+	if mountHash != MountHash(cfg.Server, cfg.MountPoint, "/") {
+		t.Fatal("fixture does not target the writeback WAL")
 	}
 	walDir := v2StagingDir(cfg.CacheDir, mountHash)
 	if err := os.MkdirAll(walDir, 0o755); err != nil {
@@ -476,5 +480,34 @@ func TestInodePublishedFSRuntimeRestoresUnprobedBindingAndD9(t *testing.T) {
 	}
 	if got := srv.capProbes.Load(); got != 1 {
 		t.Fatalf("synthetic ancestor lookup started Published target: caps=%d", got)
+	}
+}
+
+func TestPublishedCredentialTrailingData(t *testing.T) {
+	for _, code := range []int{429, 503, 200} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(`{"tokens":[]} {}`))
+		}))
+		result := checkPublishedCredential(t.Context(), MountConfig{Server: srv.URL, APIKey: "test-key"})
+		srv.Close()
+		if result.transient != (code != 200) || result.scope == publishedScopeOwner {
+			t.Errorf("HTTP %d: %+v", code, result)
+		}
+	}
+}
+
+func TestPublishedDiskBudget(t *testing.T) {
+	for _, total := range []int64{0, 1 << 20, 4 << 20, 5 << 20, 16 << 20, 1 << 30} {
+		blocks, main, published := splitV2DiskBudget(total)
+		if blocks < 0 || main < 0 || published < 0 || blocks+main+published != total {
+			t.Fatalf("budget %d split %d/%d/%d", total, blocks, main, published)
+		}
+		if total == 4<<20 && blocks != total {
+			t.Fatal("minimum block allowance lost")
+		}
+		if total > 4<<20 && (main == 0 || published == 0) {
+			t.Fatal("missing inline allowance")
+		}
 	}
 }

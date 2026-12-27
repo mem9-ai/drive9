@@ -1880,3 +1880,44 @@ func TestCacheStopUnregistersOnlyOwnReclaimer(t *testing.T) {
 		t.Fatal("second cache was not reclaimed")
 	}
 }
+
+type canceledPublishedRead struct {
+	inofs.BaseFS
+	calls atomic.Int32
+}
+
+func (b *canceledPublishedRead) ReadAt(ctx context.Context, _ uint64, _ int64, dst []byte) (int, error) {
+	if b.calls.Add(1) == 1 {
+		<-ctx.Done()
+		return 0, inofs.ErrLocalCanceled
+	}
+	return copy(dst, "ok"), nil
+}
+
+func TestPublishedBlockWaiterSurvivesLeaderCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &canceledPublishedRead{BaseFS: inofs.BaseFS{Inner: inofs.NewMemFS()}}
+		c := New(b, Config{Exclusive: true})
+		defer func() { _ = c.Stop(context.Background()) }()
+		ctx, cancel := context.WithCancel(t.Context())
+		leader := make(chan error, 1)
+		go func() { _, err := c.fetchBlockUncached(ctx, 2, 0); leader <- err }()
+		synctest.Wait()
+		done := make(chan error, 1)
+		go func() {
+			buf, err := c.fetchBlockUncached(t.Context(), 2, 0)
+			if buf != nil {
+				buf.Release()
+			}
+			done <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-leader; !errors.Is(err, inofs.ErrLocalCanceled) {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil || b.calls.Load() != 2 {
+			t.Fatalf("live waiter: %v calls=%d", err, b.calls.Load())
+		}
+	})
+}

@@ -156,16 +156,24 @@ func (t *Target) readPage(ctx context.Context, ds inofs.DirStreamFS, key dirPage
 			t.router.mu.Unlock()
 			select {
 			case <-ctx.Done():
-				return inofs.DirPage{}, ctx.Err()
+				// A completed server error takes precedence over a later interrupt.
+				select {
+				case <-f.done:
+				default:
+					return inofs.DirPage{}, ctx.Err()
+				}
 			case <-f.done:
-				if f.retry {
-					continue
-				}
-				if err := ctx.Err(); err != nil {
-					return inofs.DirPage{}, err
-				}
-				return f.page, f.err
 			}
+			if f.retry {
+				continue
+			}
+			if f.err != nil {
+				return inofs.DirPage{}, f.err
+			}
+			if err := ctx.Err(); err != nil {
+				return inofs.DirPage{}, err
+			}
+			return f.page, nil
 		}
 		if t.pages == nil {
 			t.pages = make(map[dirPageKey]*dirPageFlight)

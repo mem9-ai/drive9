@@ -80,7 +80,7 @@ func (r *Router) CheckBindBusy(ctx context.Context, rawPath string) error {
 // RecordKernelEntry captures handles opened from READDIRPLUS without another Lookup.
 func (r *Router) RecordKernelEntry(parent, child uint64, name string) {
 	if !inofs.IsPublishedIno(parent) && !inofs.IsPublishedIno(child) {
-		r.index.record(parent, name, child, false, false)
+		r.index.record(parent, name, child, false, 0)
 	}
 }
 
@@ -93,22 +93,23 @@ type dentryRecord struct {
 	key   dentryKey
 	child uint64
 	isDir bool
-	multi bool
+	nlink uint32
 	elem  *list.Element
 }
 
 // mainDentryIndex is the small, bounded Main-only index used for bind control
 // and shadowed-handle inheritance. It is never used for normal FUSE routing.
 type mainDentryIndex struct {
-	mu         sync.Mutex
-	maxNodes   int
-	maxEdges   int
-	edges      map[dentryKey]*dentryRecord
-	byChild    map[uint64]map[dentryKey]struct{}
-	incomplete map[uint64]bool
-	protected  map[uint64]bool
-	nodeRefs   map[uint64]int
-	order      *list.List
+	mu            sync.Mutex
+	maxNodes      int
+	maxEdges      int
+	edges         map[dentryKey]*dentryRecord
+	byChild       map[uint64]map[dentryKey]struct{}
+	incomplete    map[uint64]bool
+	aliasOverflow bool
+	protected     map[uint64]bool
+	nodeRefs      map[uint64]int
+	order         *list.List
 }
 
 func newMainDentryIndex(maxNodes, maxEdges int) *mainDentryIndex {
@@ -139,9 +140,6 @@ func (idx *mainDentryIndex) setProtected(ino uint64, protected bool) {
 		idx.protected[ino] = true
 	} else {
 		delete(idx.protected, ino)
-		if len(idx.byChild[ino]) == 0 {
-			delete(idx.incomplete, ino)
-		}
 	}
 	idx.mu.Unlock()
 }
@@ -153,23 +151,35 @@ func (idx *mainDentryIndex) forgetCleanFile(ino uint64) {
 		return
 	}
 	for key := range idx.byChild[ino] {
-		if rec := idx.edges[key]; !rec.isDir && !rec.multi {
+		if rec := idx.edges[key]; !rec.isDir && rec.nlink <= 1 {
 			idx.removeEdgeLocked(rec)
 		}
 	}
 }
 
-func (idx *mainDentryIndex) record(parent uint64, name string, child uint64, isDir, multi bool) {
+func (idx *mainDentryIndex) record(parent uint64, name string, child uint64, isDir bool, nlink uint32) {
 	if idx == nil || parent == 0 || child == 0 || name == "" || name == "." || name == ".." || parent == child {
 		return
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	key := dentryKey{parent: parent, name: name}
+	// Only a fresh, complete alias set can clear lost-link uncertainty.
+	if !isDir && nlink > 0 && idx.incomplete[child] {
+		count := len(idx.byChild[child])
+		if _, seen := idx.byChild[child][key]; !seen {
+			count++
+		}
+		if count == int(nlink) {
+			delete(idx.incomplete, child)
+		}
+	}
 	if existing := idx.edges[key]; existing != nil {
 		if existing.child == child {
 			existing.isDir = existing.isDir || isDir
-			existing.multi = existing.multi || multi
+			if nlink != 0 {
+				existing.nlink = nlink
+			}
 			if existing.elem != nil {
 				idx.order.MoveToFront(existing.elem)
 			}
@@ -177,7 +187,7 @@ func (idx *mainDentryIndex) record(parent uint64, name string, child uint64, isD
 		}
 		idx.removeEdgeLocked(existing)
 	}
-	rec := &dentryRecord{key: key, child: child, isDir: isDir, multi: multi}
+	rec := &dentryRecord{key: key, child: child, isDir: isDir, nlink: nlink}
 	rec.elem = idx.order.PushFront(rec)
 	idx.edges[key] = rec
 	if idx.byChild[child] == nil {
@@ -198,9 +208,6 @@ func (idx *mainDentryIndex) removeEdgeLocked(rec *dentryRecord) {
 		delete(set, rec.key)
 		if len(set) == 0 {
 			delete(idx.byChild, rec.child)
-			if !idx.protected[rec.child] {
-				delete(idx.incomplete, rec.child)
-			}
 		}
 	}
 	if rec.elem != nil {
@@ -216,15 +223,26 @@ func (idx *mainDentryIndex) removeEdgeLocked(rec *dentryRecord) {
 	}
 }
 
+// A cache invalidation or eviction is not evidence of an unlink. Remember
+// lost hardlinks even after the last edge leaves the index.
+func (idx *mainDentryIndex) loseEdgeLocked(rec *dentryRecord) {
+	if !rec.isDir && (rec.nlink > 1 || len(idx.byChild[rec.child]) > 1) {
+		if idx.incomplete[rec.child] || len(idx.incomplete) < idx.maxNodes {
+			idx.incomplete[rec.child] = true
+		} else {
+			idx.aliasOverflow = true
+		}
+	}
+	idx.removeEdgeLocked(rec)
+}
+
 func (idx *mainDentryIndex) enforceLimitsLocked() {
 	for len(idx.edges) > idx.maxEdges || len(idx.nodeRefs) > idx.maxNodes {
 		victim := idx.pickVictimLocked()
 		if victim == nil {
 			return
 		}
-		// A surviving alias alone cannot prove the inode is outside P.
-		idx.incomplete[victim.child] = true
-		idx.removeEdgeLocked(victim)
+		idx.loseEdgeLocked(victim)
 	}
 }
 
@@ -274,7 +292,7 @@ func (idx *mainDentryIndex) removeParent(parent uint64) {
 		}
 	}
 	for _, rec := range victims {
-		idx.removeEdgeLocked(rec)
+		idx.loseEdgeLocked(rec)
 	}
 	idx.mu.Unlock()
 }
@@ -291,7 +309,7 @@ func (idx *mainDentryIndex) removeInode(ino uint64) {
 		}
 	}
 	for _, rec := range victims {
-		idx.removeEdgeLocked(rec)
+		idx.loseEdgeLocked(rec)
 	}
 	idx.mu.Unlock()
 }
@@ -301,21 +319,19 @@ func (idx *mainDentryIndex) clear() {
 		return
 	}
 	idx.mu.Lock()
-	idx.edges = make(map[dentryKey]*dentryRecord)
-	idx.byChild = make(map[uint64]map[dentryKey]struct{})
-	idx.nodeRefs = make(map[uint64]int)
-	idx.order.Init()
-	clear(idx.incomplete)
+	for _, rec := range idx.edges {
+		idx.loseEdgeLocked(rec)
+	}
 	idx.mu.Unlock()
 }
 
-func (idx *mainDentryIndex) source(parent uint64, name string) (uint64, bool, bool) {
+func (idx *mainDentryIndex) source(parent uint64, name string) (uint64, bool, uint32) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	if rec := idx.edges[dentryKey{parent: parent, name: name}]; rec != nil {
-		return rec.child, rec.isDir, rec.multi
+		return rec.child, rec.isDir, rec.nlink
 	}
-	return 0, false, false
+	return 0, false, 0
 }
 
 func (idx *mainDentryIndex) aliases(ino uint64, maxPaths int) ([]string, bool) {
@@ -334,7 +350,7 @@ func (idx *mainDentryIndex) aliases(ino uint64, maxPaths int) ([]string, bool) {
 		return nil, true
 	}
 	var paths []string
-	hasUnknown := idx.incomplete[ino]
+	hasUnknown := false
 	visited := make(map[uint64]bool)
 	var walk func(cur uint64, suffix string, depth int)
 	walk = func(cur uint64, suffix string, depth int) {
@@ -354,6 +370,9 @@ func (idx *mainDentryIndex) aliases(ino uint64, maxPaths int) ([]string, bool) {
 			hasUnknown = true
 			return
 		}
+		if idx.incomplete[cur] {
+			hasUnknown = true
+		}
 		set := idx.byChild[cur]
 		if len(set) == 0 {
 			hasUnknown = true
@@ -361,6 +380,9 @@ func (idx *mainDentryIndex) aliases(ino uint64, maxPaths int) ([]string, bool) {
 		}
 		keys := make([]dentryKey, 0, len(set))
 		for key := range set {
+			if rec := idx.edges[key]; idx.aliasOverflow && !rec.isDir && rec.nlink != 1 && (rec.nlink == 0 || int(rec.nlink) > len(set)) {
+				hasUnknown = true
+			}
 			keys = append(keys, key)
 		}
 		sort.Slice(keys, func(i, j int) bool {
@@ -406,7 +428,11 @@ func (idx *mainDentryIndex) invalidateEvent(ev inofs.CacheEvent) {
 	case inofs.EventEntryChanged, inofs.EventDirChanged:
 		if ev.ParentIno != 0 {
 			if ev.Name != "" {
-				idx.removeKey(ev.ParentIno, ev.Name)
+				idx.mu.Lock()
+				if rec := idx.edges[dentryKey{ev.ParentIno, ev.Name}]; rec != nil {
+					idx.loseEdgeLocked(rec)
+				}
+				idx.mu.Unlock()
 			} else {
 				idx.removeParent(ev.ParentIno)
 			}

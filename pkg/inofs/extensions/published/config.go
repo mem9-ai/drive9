@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -25,23 +26,24 @@ const defaultMaxTrackedInodes = 262_144
 
 // Config configures the composite Published router.
 type Config struct {
-	Main              inofs.Filesystem
-	Client            *client.Client
-	Scope             string
-	RemoteRoot        string
-	CacheBase         string
-	Cache             inofscache.Config
-	Budget            *membudget.Budget
-	MainEvents        inofs.EventSource
-	DefaultUID        *uint32
-	DefaultGID        *uint32
-	ReadOnly          *ReadOnlyState
-	MaxTrackedInodes  int
-	MaxDentryNodes    int
-	MaxDentryEdges    int
-	WritebackSnapshot func() writeback.PendingSnapshot
-	HasPendingWrite   func(uint64) bool
-	Logger            *zap.Logger
+	Main               inofs.Filesystem
+	Client             *client.Client
+	Scope              string
+	RemoteRoot         string
+	CacheBase          string
+	Cache              inofscache.Config
+	Budget             *membudget.Budget
+	MainEvents         inofs.EventSource
+	DefaultPermissions bool
+	DefaultUID         *uint32
+	DefaultGID         *uint32
+	ReadOnly           *ReadOnlyState
+	MaxTrackedInodes   int
+	MaxDentryNodes     int
+	MaxDentryEdges     int
+	WritebackSnapshot  func() writeback.PendingSnapshot
+	HasPendingWrite    func(uint64) bool
+	Logger             *zap.Logger
 
 	// newBranch is a test seam for injecting a fake Published branch.
 	newBranch func(TargetSpec) (inofs.Filesystem, error)
@@ -133,11 +135,12 @@ func (c Config) buildBranch(spec TargetSpec) (inofs.Filesystem, error) {
 	return branch, nil
 }
 
-func targetCacheDir(base, scope, fsid string, generation uint64) string {
-	base = strings.TrimSpace(base)
-	if base == "" {
-		return ""
+func newTargetCacheDir(base, scope, fsid string, generation uint64) (string, error) {
+	parent := filepath.Join(base, "published")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return "", err
 	}
+	// Generations restart at remount. Only remove directories created by this target.
 	sum := sha256.Sum256([]byte(scope + "\x00" + fsid + "\x00" + strconv.FormatUint(generation, 10)))
-	return filepath.Join(base, "published", hex.EncodeToString(sum[:16]))
+	return os.MkdirTemp(parent, hex.EncodeToString(sum[:16])+"-")
 }

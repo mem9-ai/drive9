@@ -49,7 +49,7 @@ func (r *Router) observeMainEdge(parent uint64, name string, attr inofs.Attr) {
 	if inofs.IsPublishedIno(parent) || inofs.IsPublishedIno(attr.Ino) {
 		return
 	}
-	r.index.record(parent, name, attr.Ino, attr.Kind == inofs.KindDir, attr.Nlink > 1)
+	r.index.record(parent, name, attr.Ino, attr.Kind == inofs.KindDir, attr.Nlink)
 }
 
 func (r *Router) observeMainEntry(parent uint64, entry inofs.DirEntry) {
@@ -58,16 +58,18 @@ func (r *Router) observeMainEntry(parent uint64, entry inofs.DirEntry) {
 	}
 	child := entry.Ino
 	kind := entry.Kind
+	var nlink uint32
 	if entry.Attr != nil {
 		child = entry.Attr.Ino
 		kind = entry.Attr.Kind
+		nlink = entry.Attr.Nlink
 	}
 	if child == 0 || inofs.IsPublishedIno(parent) || inofs.IsPublishedIno(child) {
 		return
 	}
 	// Single-link files enter the index when READDIRPLUS publishes a pin.
-	if kind == inofs.KindDir || entry.Attr == nil || entry.Attr.Nlink != 1 {
-		r.index.record(parent, entry.Name, child, kind == inofs.KindDir, entry.Attr == nil || entry.Attr.Nlink > 1)
+	if kind == inofs.KindDir || nlink != 1 {
+		r.index.record(parent, entry.Name, child, kind == inofs.KindDir, nlink)
 	}
 	r.inheritMainMark(parent, child)
 }

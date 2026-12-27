@@ -248,6 +248,8 @@ func (r *Router) resolveAncestors(ctx context.Context, b bindingSnapshot) ([]pro
 			continue
 		}
 		attr, err := r.main.Lookup(ctx, cur.mainIno, comp)
+		// Adapter releases unused intermediate pins through Router.UnpinIno too.
+		r.trackMainReceiptPin(ctx, attr.Ino)
 		if err != nil {
 			if errors.Is(err, inofs.ErrNotFound) || errors.Is(err, inofs.ErrNotDir) {
 				positions[i+1] = projectedAncestor{depth: i + 1, path: nextPath}
@@ -333,7 +335,7 @@ func (r *Router) targetRootAttr(ctx context.Context, t *Target) (inofs.Attr, err
 		return inofs.Attr{}, err
 	}
 	attr.Ino = inofs.RootIno
-	global, _, err := r.internBranchAttr(t, attr, nil)
+	global, _, err := r.internBranchAttrWithOuter(t, attr, nil, inofs.LookupPinFrom(ctx))
 	return global, err
 }
 
@@ -354,7 +356,7 @@ func (r *Router) projectedChildAttr(
 	if pos.real {
 		return pos.attr, nil
 	}
-	attr, _, err := r.internSynthetic(b.target, pos.path, syntheticDirAttr(0))
+	attr, _, err := r.internSynthetic(inofs.LookupPinFrom(ctx), b.target, pos.path, syntheticDirAttr(0))
 	return attr, err
 }
 
@@ -373,7 +375,7 @@ func (r *Router) projectedAncestorAttr(ctx context.Context, b bindingSnapshot, d
 	if pos.real {
 		return pos.attr, nil
 	}
-	attr, _, err := r.internSynthetic(b.target, pos.path, syntheticDirAttr(0))
+	attr, _, err := r.internSynthetic(inofs.LookupPinFrom(ctx), b.target, pos.path, syntheticDirAttr(0))
 	return attr, err
 }
 
@@ -412,7 +414,7 @@ func (r *Router) syntheticNextChild(ctx context.Context, t *Target, synthPath st
 		return name, attr, err == nil, err
 	}
 	nextPath := joinProjectedPath(synthPath, name)
-	attr, _, err := r.internSynthetic(t, nextPath, syntheticDirAttr(0))
+	attr, _, err := r.internSynthetic(inofs.LookupPinFrom(ctx), t, nextPath, syntheticDirAttr(0))
 	return name, attr, err == nil, err
 }
 
@@ -485,6 +487,9 @@ func (r *Router) lookupPublished(ctx context.Context, parent uint64, name string
 			return attr, nil
 		}
 		return inofs.Attr{}, inofs.ErrNotFound
+	}
+	if err := r.checkPublishedAccess(ctx, parent, inofs.AccessX); err != nil {
+		return inofs.Attr{}, err
 	}
 	return r.lookupInTarget(ctx, t, branch, name)
 }
