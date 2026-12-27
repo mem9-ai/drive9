@@ -672,23 +672,22 @@ func (r *Router) Lookup(ctx context.Context, parent uint64, name string) (inofs.
 		return inofs.Attr{}, err
 	}
 	if b, ok := r.activeBindingSnapshot(); ok {
-		if parent == inofs.RootIno {
-			if name == b.components[0] {
-				positions, err := r.resolveAncestors(ctx, b)
-				if err != nil {
-					return inofs.Attr{}, err
-				}
-				return r.projectedChildAttr(ctx, b, positions, 0)
-			}
-		} else if r.mayBeAncestor(parent) {
+		root := parent == inofs.RootIno
+		if (root && name == b.components[0]) || (!root && r.mayBeAncestor(parent)) {
 			positions, err := r.resolveAncestors(ctx, b)
 			if err != nil {
 				return inofs.Attr{}, err
 			}
-			if depth, ok := ancestorDepthForIno(positions, parent); ok && depth > 0 {
-				if name == b.components[depth] {
-					return r.projectedChildAttr(ctx, b, positions, depth)
+			if depth, ok := ancestorDepthForIno(positions, parent); ok && name == b.components[depth] {
+				// Main.Lookup checks each intermediate parent, but the final
+				// component comes from Published. The synthetic root is 0755.
+				syntheticRoot := root && r.cfg.RemoteRoot == "/"
+				if depth+1 == len(b.components) && !syntheticRoot {
+					if err := r.checkProjectedAccess(ctx, parent, inofs.AccessX); err != nil {
+						return inofs.Attr{}, err
+					}
 				}
+				return r.projectedChildAttr(ctx, b, positions, depth)
 			}
 		}
 	}
@@ -835,7 +834,7 @@ func (r *Router) Create(ctx context.Context, parent uint64, name string, mode, f
 	return attr, &mainFile{router: r, ino: attr.Ino, inner: inner, writable: true}, nil
 }
 
-func (r *Router) checkPublishedAccess(ctx context.Context, ino uint64, mask uint32) error {
+func (r *Router) checkProjectedAccess(ctx context.Context, ino uint64, mask uint32) error {
 	if _, ok := inofs.CallerFrom(ctx); !ok || r.cfg.DefaultPermissions {
 		return nil
 	}
@@ -866,7 +865,7 @@ func (r *Router) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File
 			r.releasePublishedOpen(m)
 			return nil, err
 		}
-		if err := r.checkPublishedAccess(ctx, ino, inofs.AccessR); err != nil {
+		if err := r.checkProjectedAccess(ctx, ino, inofs.AccessR); err != nil {
 			r.releasePublishedOpen(m)
 			return nil, err
 		}

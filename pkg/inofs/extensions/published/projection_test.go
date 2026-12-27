@@ -12,6 +12,8 @@ import (
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/inofs"
+	"github.com/mem9-ai/drive9/pkg/inofs/extensions/cache"
+	"github.com/mem9-ai/drive9/pkg/inofs/extensions/posix"
 )
 
 func seedMainDir(t *testing.T, main *fakeMain, parent uint64, name string) inofs.Attr {
@@ -675,3 +677,78 @@ type interruptOnWait struct {
 }
 
 func (c interruptOnWait) Done() <-chan struct{} { c.cancel(); return c.Context.Done() }
+
+func TestPublishedMainParentSearch(t *testing.T) {
+	const owner = 1001
+	for _, tc := range []struct {
+		name      string
+		mode, uid uint32
+		kernel    bool
+		want      error
+	}{
+		{"no search", 0o600, owner, false, inofs.ErrAccess},
+		{"owner", 0o700, owner, false, nil},
+		{"other", 0o755, 2002, false, nil},
+		{"search only", 0o111, 2002, false, nil},
+		{"kernel permissions", 0o600, owner, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := inofs.WithCaller(t.Context(), tc.uid, tc.uid)
+			main := newFakeMain()
+			private, err := main.mem.Mkdir(ctx, inofs.RootIno, "private", tc.mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seedFile(t, main.mem, private.Ino, "ordinary", "data")
+			uid := uint32(owner)
+			cached := cache.New(main, cache.Config{Exclusive: true, AttrTTL: time.Minute, EntryTTL: time.Minute})
+			stack := posix.New(cached, posix.Config{DefaultUID: &uid, DefaultGID: &uid, DefaultPermissions: tc.kernel})
+			b := newFakeBranch()
+			r := newTestRouter(t, stack, func(c *Config) { c.DefaultPermissions = tc.kernel }, b)
+			bindTestTarget(t, r, b, "/private/deps")
+			if _, err := r.Lookup(ctx, inofs.RootIno, "private"); err != nil {
+				t.Fatal(err)
+			}
+			before := main.getAttrCalls.Load()
+			attr, err := r.Lookup(ctx, private.Ino, "deps")
+			if !errors.Is(err, tc.want) {
+				t.Errorf("projected lookup = %v, want %v", err, tc.want)
+			}
+			if tc.want == nil && !inofs.IsPublishedIno(attr.Ino) {
+				t.Errorf("unexpected projected inode %d", attr.Ino)
+			}
+			if tc.want != nil && b.startCalls.Load() != 0 {
+				t.Error("denied lookup started Published target")
+			}
+			if got := main.getAttrCalls.Load() - before; got != 0 {
+				t.Errorf("extra Main GETATTR calls = %d", got)
+			}
+			if _, err := r.Lookup(ctx, private.Ino, "ordinary"); !errors.Is(err, tc.want) {
+				t.Errorf("ordinary lookup = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestPublishedDirectRootSearch(t *testing.T) {
+	for _, remoteRoot := range []string{"/", "/sub"} {
+		t.Run(remoteRoot, func(t *testing.T) {
+			main := newFakeMain()
+			mode := uint32(0o600)
+			if _, err := main.mem.SetAttr(t.Context(), inofs.RootIno, inofs.SetAttrRequest{Mode: &mode}); err != nil {
+				t.Fatal(err)
+			}
+			b := newFakeBranch()
+			r := newTestRouter(t, posix.New(main, posix.Config{}), func(c *Config) { c.RemoteRoot = remoteRoot }, b)
+			bindTestTarget(t, r, b, "/deps")
+			_, err := r.Lookup(inofs.WithCaller(t.Context(), 1001, 1001), inofs.RootIno, "deps")
+			if remoteRoot == "/" {
+				if err != nil || main.rootGetAttrCalls.Load() != 0 {
+					t.Fatalf("synthetic root lookup: err=%v Main GETATTR=%d", err, main.rootGetAttrCalls.Load())
+				}
+			} else {
+				requireErr(t, "real root search", err, inofs.ErrAccess)
+			}
+		})
+	}
+}

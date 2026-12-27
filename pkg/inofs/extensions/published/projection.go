@@ -488,7 +488,7 @@ func (r *Router) lookupPublished(ctx context.Context, parent uint64, name string
 		}
 		return inofs.Attr{}, inofs.ErrNotFound
 	}
-	if err := r.checkPublishedAccess(ctx, parent, inofs.AccessX); err != nil {
+	if err := r.checkProjectedAccess(ctx, parent, inofs.AccessX); err != nil {
 		return inofs.Attr{}, err
 	}
 	return r.lookupInTarget(ctx, t, branch, name)
