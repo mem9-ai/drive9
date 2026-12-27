@@ -19,7 +19,7 @@ Drive9 is an open-source (Apache-2.0) persistent workspace filesystem and unifie
 | Multiple agents / sandboxes + laptop sharing live files | `drive9 mount` (default `--exclusive=false`) | Multi-mount POSIX FUSE with real-time Server-Sent Events (SSE) cache invalidation; use disjoint worker subdirs (same-file edits do not auto-merge) |
 | Competing agents editing overlapping repo files | `drive9 fs layer create/merge` | Copy-on-Write LayerFS branch per agent; server-side `409 MERGE_CONFLICT` check on merge |
 | Multi-file SDK publish without torn intermediate state | `client.transaction` / `Client.Transaction` | Managed LayerFS staging + single TiDB commit; auto-cleanup on error/conflict |
-| Running commands without managing VMs or containers | `drive9 exec` / `client.exec` / `drive9/just-bash` | Unified `/workspace` runtime: pre-start server routing between zero-boot lightweight virtual shell and warm/fresh Linux sandboxes (plus in-process `Drive9Fs`) |
+| Running commands without managing VMs or containers | `drive9 exec` / `client.exec` / `drive9/just-bash` | Unified `/workspace` runtime: pre-start server routing between lightweight virtual shell (no sandbox startup when eligible) and warm/fresh Linux sandboxes (plus in-process `Drive9Fs`) |
 | Handing one subdirectory to an untrusted subagent | `drive9 token issue` | Server-enforced `fs_scoped` path-prefix + TTL bearer token |
 
 ## Setup
@@ -157,15 +157,15 @@ drive9 fs ls :/project
 
 Drive9 provides one execution interface over `/workspace` across CLI (`drive9 exec`), TypeScript (`client.exec`), and Go (`c.Exec`). When the connected Drive9 server has remote execution enabled (using workspace owner credentials), you do not create, mount, or clean up sandboxes manually:
 
-- **Automatic pre-start routing (`just-bash` lightweight executor vs. Linux sandbox)**: Before starting a command, the server preflights the command, arguments, and supported literal file operands against the lightweight executor's rules and file budgets. Eligible lightweight file/text commands run immediately in the remote virtual-shell executor with zero VM cold start, while toolchains (`git`, `npm`, `pytest`, `go`) or commands exceeding lightweight preflight rules run in a full Linux sandbox (`HOME=/home/agent`, reused warm for `10m` idle by default, or clean via `--fresh`):
+- **Automatic pre-start routing (`just-bash` lightweight executor vs. Linux sandbox)**: Before starting a command, the server preflights the command, arguments, and supported literal file operands against the lightweight executor's rules and file budgets. Eligible lightweight file/text commands run immediately in the remote virtual-shell executor without starting a sandbox, while toolchains (`git`, `npm`, `pytest`, `go`) or commands exceeding lightweight preflight rules run in a full Linux sandbox (`HOME=/home/agent`, reused warm for `10m` idle by default, or clean via `--fresh`):
 
 ```bash
 # Inside a local Linux/macOS FUSE mount: omit -w to auto-drain pending local writes and follow cwd
 cd ~/drive9-workspace/repo
 drive9 exec npm test
 
-# Explicit remote path (-v shows whether the server picked "the remote executor", "a new sandbox", or "a warm sandbox")
-drive9 exec -v -w repo cat notes/web.txt            # eligible preflight -> lightweight remote executor
+# Explicit remote path (-v shows the selected execution backend, working directory, and duration)
+drive9 exec -v -w repo cat notes/web.txt            # passes lightweight preflight -> no sandbox startup needed
 drive9 exec -v -w repo 'npm test'                   # toolchain command  -> warm or new Linux sandbox
 drive9 exec --fresh --read-only -w repo 'pytest -q' # clean read-only sandbox
 drive9 exec --layer agent-a -w repo 'go test ./...' # execute directly against a LayerFS branch
