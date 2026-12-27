@@ -1,7 +1,7 @@
 {
   "name": "drive9",
   "version": "0.5.0",
-  "description": "TypeScript SDK for Drive9 — persistent cloud filesystem and workspace runtime for AI agents",
+  "description": "TypeScript SDK for Drive9 — persistent workspace filesystem, LayerFS transactions, and unified runtime (client.exec & drive9/just-bash) for AI agents",
   "homepage": "https://drive9.ai",
   "repository": {
     "type": "git",
@@ -57,6 +57,10 @@
     "fuse",
     "mcp",
     "just-bash",
+    "layerfs",
+    "filesystem-transactions",
+    "agent-runtime",
+    "posix",
     "semantic-search"
   ],
   "license": "Apache-2.0",

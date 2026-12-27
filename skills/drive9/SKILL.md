@@ -1,15 +1,26 @@
 ---
 name: drive9
-description: Drive9 (TiDB Cloud Filesystem) provides persistent, multi-mount cloud workspaces for AI agents. Mount shared workspaces across sandboxes, branch isolated multi-agent attempts with LayerFS, delegate path-scoped tokens, run remote sandbox commands via drive9 exec, or connect over stdio MCP.
+description: Drive9 (TiDB Cloud Filesystem) is a persistent workspace filesystem and unified execution runtime for AI agents. Use single-mount --exclusive speed, live multi-mount SSE sync across agents, Copy-on-Write LayerFS branches and atomic client.transaction commits, auto-routed unified runtime execution (drive9 exec / just-bash and Linux sandboxes), path-scoped tokens, or stdio MCP.
 metadata:
-  version: 0.3.0
+  version: 0.3.1
   homepage: https://drive9.ai
   repository: https://github.com/mem9-ai/drive9
 ---
 
 # Drive9 (TiDB Cloud Filesystem)
 
-Drive9 is an open-source (Apache-2.0) persistent workspace filesystem and runtime layer for AI agents, built on TiDB and object storage. Files stored in Drive9 survive context resets, container restarts, multi-sandbox fan-out, and cross-agent handoffs.
+Drive9 is an open-source (Apache-2.0) persistent workspace filesystem and unified runtime for AI agents, built on TiDB and object storage. It gives single coding agents and multi-agent swarms one durable `/workspace` that survives context resets, container teardowns, parallel branch experiments, and cross-agent handoffs.
+
+## Core Capability Matrix
+
+| Workload | Drive9 Primitive | Mechanism & Boundary |
+| --- | --- | --- |
+| Single agent or local build loop (sole writer) | `drive9 mount --exclusive` (FUSE) | `1h` local metadata cache TTLs, `readdir` prefetch, `50ms` small-file batching; client-side sole-writer optimization (unsafe with concurrent external writers) |
+| Multiple agents / sandboxes + laptop sharing live files | `drive9 mount` (default `--exclusive=false`) | Multi-mount POSIX FUSE with real-time Server-Sent Events (SSE) cache invalidation; use disjoint worker subdirs (same-file edits do not auto-merge) |
+| Competing agents editing overlapping repo files | `drive9 fs layer create/merge` | Copy-on-Write LayerFS branch per agent; server-side `409 MERGE_CONFLICT` check on merge |
+| Multi-file SDK publish without torn intermediate state | `client.transaction` / `Client.Transaction` | Managed LayerFS staging + single TiDB commit; auto-cleanup on error/conflict |
+| Running commands without managing VMs or containers | `drive9 exec` / `client.exec` / `drive9/just-bash` | Unified `/workspace` runtime: pre-start server routing between zero-boot lightweight virtual shell and warm/fresh Linux sandboxes (plus in-process `Drive9Fs`) |
+| Handing one subdirectory to an untrusted subagent | `drive9 token issue` | Server-enforced `fs_scoped` path-prefix + TTL bearer token |
 
 ## Setup
 
@@ -73,36 +84,35 @@ drive9 fs grep "pricing strategy" /
 drive9 fs find / -name "*.md" -tag topic=pricing
 ```
 
-## Multi-Mount Shared Workspaces
+## 1 & 2. Single-Mount Speed vs. Multi-Mount Live Agent Sync
 
-Mount a persistent Drive9 workspace locally or inside multiple sandboxes simultaneously. Linux defaults to FUSE; macOS and Windows default to WebDAV unless `--mode=fuse` is specified on macOS (with FUSE installed):
+Mount a persistent Drive9 workspace locally or across multiple sandboxes simultaneously. Linux defaults to FUSE; macOS and Windows default to WebDAV unless `--mode=fuse` is specified on macOS (with FUSE installed):
 
 ```bash
-# Linux FUSE mount (default; on macOS with FUSE installed, add --mode=fuse)
+# Multi-mount live agent sync (default --exclusive=false; SSE cache invalidation active)
 mkdir -p ~/drive9-workspace
 drive9 mount :/ ~/drive9-workspace
+
+# Single-mount sole-writer acceleration (FUSE only; assumes zero concurrent external writers)
+drive9 mount --exclusive :/ ~/drive9-sole-writer
 
 # Flush FUSE writeback buffers before handoff or unmount (FUSE mounts only)
 drive9 mount drain ~/drive9-workspace
 drive9 umount --require-drain ~/drive9-workspace
 
-# Default macOS WebDAV mount (no writeback drain command needed)
+# Default macOS WebDAV mount (no writeback drain command needed; Windows uses a drive letter like X:)
 drive9 mount :/ ~/drive9-workspace
 drive9 umount ~/drive9-workspace
-
-# Default Windows WebDAV mount (requires a drive letter such as X:)
-drive9 mount :/ X:
-drive9 umount X:
 ```
 
-- **Default shared mode (`--exclusive=false`)**: Safe when a laptop mount, cloud sandboxes, and out-of-band `drive9 fs` / MCP / SDK calls share the same workspace. Best for human-agent handoffs and parallel workers writing to disjoint subdirectories (e.g. `:/runs/job-1/worker-a/`, `:/runs/job-1/worker-b/`). Concurrent edits to the exact same file do not auto-merge.
-- **Read-only & sole-writer flags (FUSE only)**: Pass `--read-only` for pure reader sandboxes on FUSE mounts (Linux default, or macOS with `--mode=fuse` and FUSE installed; default macOS/Windows WebDAV rejects `--read-only`). Pass `--exclusive` (FUSE only) only when a single FUSE mount is guaranteed to be the sole writer with no external API/CLI mutations.
+- **Multi-mount live sync (`--exclusive=false`, default)**: Safe when a developer laptop, multiple agent sandboxes, and out-of-band `drive9 fs` / MCP / SDK writes share one workspace. SSE change streams invalidate cached directory listings and file blocks automatically across active mounts. Best for sequential handoffs and parallel workers writing to disjoint subdirectories (e.g. `:/runs/job-1/worker-a/`, `:/runs/job-1/worker-b/`). Concurrent edits to the exact same file do not auto-merge.
+- **Single-mount sole-writer mode (`--exclusive`, FUSE only)**: Extends kernel/local `attr`, `entry`, and `dir` cache TTLs to `1h`, enables `readdir` prefetch and `50ms` small-file writeback batching, disables SSE, and unlocks opt-in Linux `--kernel-writeback-cache`. Use only when a single FUSE mount is the sole writer (`--exclusive` does not block external writers on the server). Pass `--read-only` (FUSE only; rejected by default macOS/Windows WebDAV) for pure reader mounts.
 
-## Multi-Agent Collaboration: LayerFS Branches & Scoped Handoffs
+## 3. LayerFS Copy-on-Write Branches, Transactions & Scoped Handoffs
 
-### 1. Isolated parallel attempts (`drive9 fs layer`)
+### A. Isolated parallel attempts (`drive9 fs layer`)
 
-When multiple agents modify overlapping files (such as competing code fixes), give each agent an isolated Copy-on-Write LayerFS branch instead of writing to the same path on Main (place flags before the base path `:/`):
+When multiple agents modify overlapping files (such as competing bug fixes), give each agent an isolated Copy-on-Write LayerFS branch instead of writing to the same path on Main (place flags before the base path `:/`):
 
 ```bash
 drive9 fs layer create --name agent-a :/
@@ -112,15 +122,22 @@ drive9 fs layer create --name agent-b :/
 drive9 fs cp --layer agent-a ./fix.patch :/repo/fix.patch
 drive9 mount --layer agent-a ./work-a          # Linux FUSE (add --mode=fuse on macOS)
 
-# Inspect, merge with server-side conflict detection, or discard
+# Inspect changed paths, merge winner with server-side conflict detection, or discard
 drive9 fs layer inspect agent-a
 drive9 fs layer merge agent-a
 drive9 fs layer rm agent-b
 ```
 
-### 2. Least-privilege cross-agent handoff (`drive9 token issue`)
+### B. Atomic multi-file staging in SDKs (`client.transaction` / `Client.Transaction`)
 
-Mint a short-lived, path-scoped `fs_scoped` token when handing a workspace subtree to another agent or container. Write `--print` into a fresh private (`0700`) directory so bearer tokens never appear in tool stdout transcripts or inherit permissive permissions from an existing file:
+When building in TypeScript (`npm install drive9`, `v0.5.0+`) or Go (`github.com/mem9-ai/drive9/pkg/client`) and publishing multiple related files together, use `client.transaction(async (tx) => { ... })` (or `cli.Transaction(ctx, func(ctx context.Context, tx *client.Tx) error { ... })`). Staged mutations run on an isolated LayerFS view and commit in one server-side TiDB transaction:
+
+- Callback errors and `409 MERGE_CONFLICT` rejections (checked across modified paths and required parent directories) never commit to `main` and trigger immediate Layer deletion (if cleanup deletion fails, a cleanup error is reported and the isolated Layer expires when its server lease TTL elapses).
+- If a network timeout or 5xx occurs *after* merge dispatch, catch `isTransactionOutcomeUnknown(err)` (`client.IsTransactionOutcomeUnknown(err)` in Go) and inspect target files before retrying, because the server commit may already have succeeded. Read-only paths are not locked, and external non-`tx` side effects are not rolled back.
+
+### C. Least-privilege cross-agent handoff (`drive9 token issue`)
+
+Mint a short-lived, path-scoped `fs_scoped` token when handing a workspace subtree to another agent or container. Write `--print` into a fresh private (`0700`) directory so bearer tokens never appear in tool stdout transcripts:
 
 ```bash
 # Producer writes a 1-hour scoped token restricted to /project and notes the issuing server URL
@@ -134,33 +151,25 @@ drive9 ctx use handoff
 drive9 fs ls :/project
 ```
 
-`ctx add` stores its local entry as `owner`-typed (`ctx list --scoped` omits `handoff`, and local expiry is not tracked), while the server still enforces the token's `fs_scoped` path/TTL permissions and rejects `drive9 exec --fresh` (`403`)—work within the allowed subtree via `drive9 fs` or `drive9 mcp`. Revoking a token requires workspace owner credentials on the issuing machine: run `drive9 token revoke --api-key-file "$TOKEN_DIR/handoff.token"` with the owner context active (or name the token on issue, `drive9 token issue <name> ...`, and run `drive9 token revoke <name>`).
+`ctx add` stores its local entry as `owner`-typed (`ctx list --scoped` omits `handoff`), while the server enforces the token's `fs_scoped` path/TTL permissions and rejects `drive9 exec` (`403`)—work within the allowed subtree via `drive9 fs` or `drive9 mcp`. Revoking a token requires workspace owner credentials on the issuing machine (`drive9 token revoke --api-key-file "$TOKEN_DIR/handoff.token"` with the owner context active, or `drive9 token issue <name> ...` followed by `drive9 token revoke <name>`).
 
-### 3. Atomic multi-file staging in SDKs (`client.transaction` / `Client.Transaction`)
+## 4. Unified Auto-Routed Runtime (`drive9 exec`, `client.exec` & `drive9/just-bash`)
 
-When building in TypeScript (`npm install drive9`, `v0.5.0+`) or Go (`github.com/mem9-ai/drive9/pkg/client`) and publishing multiple related files together, use `client.transaction(async (tx) => { ... })` (or `cli.Transaction(ctx, func(ctx context.Context, tx *client.Tx) error { ... })`). Staged mutations run on an isolated LayerFS view and commit in one server-side database transaction:
+Drive9 provides one execution interface over `/workspace` across CLI (`drive9 exec`), TypeScript (`client.exec`), and Go (`c.Exec`). When the connected Drive9 server has remote execution enabled (using workspace owner credentials), you do not create, mount, or clean up sandboxes manually:
 
-- Callback errors and `409 MERGE_CONFLICT` rejections (checked across modified paths and required parent directories) never commit to `main` and trigger immediate Layer deletion (if cleanup deletion fails, a cleanup error is reported and the isolated Layer remains uncommitted until its server lease expires).
-- If a network timeout or 5xx occurs *after* merge dispatch, catch `isTransactionOutcomeUnknown(err)` (`client.IsTransactionOutcomeUnknown(err)` in Go) and inspect target files before retrying, because the server commit may already have succeeded. Read-only paths are not locked, and external non-`tx` side effects are not rolled back.
-
-## Remote Workspace Execution (`drive9 exec`)
-
-When the connected Drive9 server has remote execution enabled (using workspace owner credentials), run commands in a disposable cloud executor/sandbox mounted against `/workspace`:
+- **Automatic pre-start routing (`just-bash` lightweight executor vs. Linux sandbox)**: Before starting a command, the server preflights the command, arguments, and supported literal file operands against the lightweight executor's rules and file budgets. Eligible lightweight file/text commands run immediately in the remote virtual-shell executor with zero VM cold start, while toolchains (`git`, `npm`, `pytest`, `go`) or commands exceeding lightweight preflight rules run in a full Linux sandbox (`HOME=/home/agent`, reused warm for `10m` idle by default, or clean via `--fresh`):
 
 ```bash
-# Inside a local Linux/macOS FUSE mount: omit -w to auto-drain local writeback and infer cwd
+# Inside a local Linux/macOS FUSE mount: omit -w to auto-drain pending local writes and follow cwd
 cd ~/drive9-workspace/repo
 drive9 exec npm test
 
-# Explicit remote workspace path (required on WebDAV or without a local mount; skips local mount drain)
-drive9 exec --fresh --read-only -w repo 'pytest -q'
-drive9 exec --layer agent-a -w repo 'go test ./...'
+# Explicit remote path (-v shows whether the server picked "the remote executor", "a new sandbox", or "a warm sandbox")
+drive9 exec -v -w repo cat notes/web.txt            # eligible preflight -> lightweight remote executor
+drive9 exec -v -w repo 'npm test'                   # toolchain command  -> warm or new Linux sandbox
+drive9 exec --fresh --read-only -w repo 'pytest -q' # clean read-only sandbox
+drive9 exec --layer agent-a -w repo 'go test ./...' # execute directly against a LayerFS branch
 ```
 
-Note: Passing `-w <path>` targets the remote server path directly and skips local FUSE mount discovery and automatic writeback drain—run `drive9 mount drain <mountpoint>` first if you have unflushed local FUSE edits before calling `drive9 exec -w ...`.
-
-## When to Use Drive9
-
-- **Cross-session & cross-sandbox persistence**: Keep datasets, repos, build artifacts, and plans alive across ephemeral containers and agent handoffs.
-- **Parallel multi-agent workflows**: Use default shared mounts with disjoint subdirectories for map-reduce/research fan-out, and `drive9 fs layer` branches when agents edit overlapping files.
-- **Least-privilege delegation**: Always require server-enforced `fs_scoped` tokens (`drive9 token issue`) for untrusted subagents or external containers; `--root <dir>` on `drive9 mcp` is a client-side convenience prefix for trusted specialized subagents only, not an isolation boundary.
+- **In-process virtual shell (`drive9/just-bash`)**: In TypeScript/Node.js agent harnesses that embed `just-bash` directly in-process, mount `new Drive9Fs(client, { root: "/repo" })` onto `MountableFs` at `/workspace` so in-process virtual bash commands and remote `drive9 exec` Linux sandboxes read and write the exact same persisted workspace files.
+- **Operational boundaries**: Passing `-w <path>` (required on WebDAV mounts or outside a mount) targets remote server state directly without draining local FUSE writes—run `drive9 mount drain <mountpoint>` first if local FUSE edits are pending. Routing is decided before start and never automatically retried mid-execution (`exit 124` timeout, `exit 125` executor limit/failure, `exit 130` canceled, `exit 255` / `isRuntimeOutcomeUnknown` unconfirmed outcome—inspect `/workspace` before rerunning). Drive9 persists files under `/workspace`, not live OS background processes.
