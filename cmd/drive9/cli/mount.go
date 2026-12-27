@@ -255,17 +255,17 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		return nil
 	})
 	profile := fs.String("profile", "", "mount profile: coding-agent (default), portable, none, extent, interactive, or a ~/.drive9/profiles/<name> file")
-	localRoot := fs.String("local-root", "", "local-only overlay storage root (auto-generated for overlay profiles)")
-	localizeQuotaMB := fs.Int64("localize-quota-mb", 0, "byte quota in MiB for the local-only overlay on the host disk; local writes past it fail with ENOSPC (0 disables)")
-	localizeFreeRatio := fs.Float64("localize-free-ratio", 0.10, "minimum host free-space ratio for the local-only overlay before local writes fail with ENOSPC (0 disables)")
+	localRoot := fs.String("local-root", "", "directory for local files (created automatically when needed)")
+	localizeQuotaMB := fs.Int64("localize-quota-mb", 0, "quota in MiB for local files on the host disk; local writes past it fail with ENOSPC (0 disables)")
+	localizeFreeRatio := fs.Float64("localize-free-ratio", 0.10, "minimum host free-space ratio before local writes fail with ENOSPC (0 disables)")
 	var localOnlyPatterns stringListFlag
 	var localGitignoreAwarePatterns stringListFlag
 	var remoteOnlyPatterns stringListFlag
 	var extentPatterns stringListFlag
 	var unpackArchives stringListFlag
 	noAutoUnpack := fs.Bool("no-auto-unpack", false, "disable automatic profile pack restore before mounting")
-	fs.Var(&localOnlyPatterns, "local-only", "route matching paths to the local-only overlay unconditionally; adds to profile rules; repeatable; env $DRIVE9_MOUNT_LOCAL_ONLY_PATTERNS uses one pattern per line")
-	fs.Var(&localGitignoreAwarePatterns, "local-only-gitignore-aware", "route matching paths to the local-only overlay only when the repository's Git ignore rules also ignore them; adds to profile rules; repeatable; env $DRIVE9_MOUNT_LOCAL_GITIGNORE_AWARE_PATTERNS uses one pattern per line")
+	fs.Var(&localOnlyPatterns, "local-only", "keep matching paths on the host; adds to profile rules; repeatable; env $DRIVE9_MOUNT_LOCAL_ONLY_PATTERNS uses one pattern per line")
+	fs.Var(&localGitignoreAwarePatterns, "local-only-gitignore-aware", "keep matching paths on the host only when the repository's Git ignore rules also ignore them; adds to profile rules; repeatable; env $DRIVE9_MOUNT_LOCAL_GITIGNORE_AWARE_PATTERNS uses one pattern per line")
 	fs.Var(&remoteOnlyPatterns, "remote-only", "force matching paths to remote-persistent storage; overrides local-only routing; repeatable; env $DRIVE9_MOUNT_REMOTE_ONLY_PATTERNS uses one pattern per line")
 	fs.Var(&extentPatterns, "extent", "create matching files with content_layout=extent (JuiceFS data plane); repeatable; env $DRIVE9_MOUNT_EXTENT_PATTERNS uses one pattern per line")
 	fs.Var(&unpackArchives, "unpack", "restore a drive9 pack archive into --local-root before mounting (repeatable)")
@@ -2237,8 +2237,8 @@ func runUmount(args []string, deps umountDeps) error {
 	drainTimeout := fs.Duration("drain-timeout", mountcontrol.DefaultDrainTimeout, "maximum time to wait for the pre-unmount drain (independent of --timeout)")
 	var packArchives stringListFlag
 	var packPaths stringListFlag
-	fs.Var(&packArchives, "pack", "also pack profile local overlay paths to this remote archive after unmount (repeatable)")
-	fs.Var(&packPaths, "pack-path", "local overlay path to include in the automatic/default pack (repeatable; relative paths resolve under the mount remote root)")
+	fs.Var(&packArchives, "pack", "also pack local files selected by the profile to this remote archive after unmount (repeatable)")
+	fs.Var(&packPaths, "pack-path", "local path to include in the automatic/default pack (repeatable; relative paths resolve under the mount remote root)")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: drive9 umount [--timeout duration] [--drain=false] [--require-drain] [--drain-timeout duration] [--pack :/archive.tar.gz] [--pack-path path]... [--no-auto-pack] <mountpoint>\n\nflags:\n")
 		fs.PrintDefaults()

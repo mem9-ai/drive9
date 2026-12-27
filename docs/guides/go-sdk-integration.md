@@ -698,10 +698,10 @@ go c.WatchEventsWithLifecycle(ctx, "agent-a", func(change *drive9.ChangeEvent, r
 
 ## Layer filesystem API
 
-The SDK also exposes `CreateFSLayer`, `UpsertFSLayerEntry`, `DiffFSLayer`,
-`CheckpointFSLayer`, `RollbackFSLayer`, and `CommitFSLayer` for agent sandbox
-workflows that need an overlay before committing to the base filesystem. Use
-the ordinary `/v1/fs` methods when you do not need an explicit layer.
+Use `CreateLayer` to start from a snapshot of a directory. Call `ForkLayer`
+before agents try competing edits. Bind a client to each layer with
+`WithView` so writes stay isolated. Use `MergeLayer` to apply the chosen
+changes to the base or `DeleteLayer` to discard an attempt.
 
 ## Testing integrations
 

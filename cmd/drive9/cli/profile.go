@@ -329,7 +329,7 @@ func formatProfileConfig(cfg profileConfig) string {
 	if cfg.Source != "" {
 		fmt.Fprintf(&b, "# source: %s\n", cfg.Source)
 	}
-	writeProfileSection(&b, "local", cfg.LocalOnlyPatterns, "no local-only overlay paths")
+	writeProfileSection(&b, "local", cfg.LocalOnlyPatterns, "no local-only paths")
 	writeProfileSection(&b, "local-gitignore-aware", cfg.LocalGitignoreAwarePatterns,
 		"no gitignore-aware local-only paths")
 	writeProfileSection(&b, "remote", cfg.RemoteOnlyPatterns, "no remote override paths")

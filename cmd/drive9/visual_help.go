@@ -706,15 +706,15 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 		{
 			Name:    "pack",
 			Args:    "[flags] [archive] [path...]",
-			Summary: "archive local overlay paths to drive9/S3",
+			Summary: "archive local files to drive9/S3",
 			Flags: []visualHelpFlag{
-				{Name: "--local-root DIR", Desc: "profile local overlay root"},
+				{Name: "--local-root DIR", Desc: "directory for local files"},
 				{Name: "--remote-root PATH", Desc: "remote root used to resolve relative pack paths"},
 				{Name: "--profile NAME", Desc: "profile defaults when no paths are provided"},
 				{Name: "--mount PATH", Desc: "mounted path whose metadata provides local-root, remote-root, and profile"},
 			},
 			Examples: []visualHelpExample{
-				{Command: "drive9 pack --profile coding-agent", Desc: "pack configured overlay paths"},
+				{Command: "drive9 pack --profile coding-agent", Desc: "pack local files selected by the profile"},
 				{Command: "drive9 pack :/packs/work.tar.gz .git dist", Desc: "explicit archive and paths"},
 				{Command: "drive9 pack --mount ./mnt", Desc: "pack using mount metadata"},
 			},
@@ -722,9 +722,9 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 		{
 			Name:    "unpack",
 			Args:    "[flags] [archive]",
-			Summary: "restore a drive9 pack archive to a local overlay",
+			Summary: "restore a drive9 pack archive to local storage",
 			Flags: []visualHelpFlag{
-				{Name: "--local-root DIR", Desc: "profile local overlay root"},
+				{Name: "--local-root DIR", Desc: "directory for local files"},
 				{Name: "--remote-root PATH", Desc: "remote root used to resolve default profile pack archive"},
 				{Name: "--profile NAME", Desc: "profile defaults when no archive is provided"},
 				{Name: "--mount PATH", Desc: "mounted path whose metadata provides local-root"},
@@ -824,11 +824,11 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 					{Name: "--readdir-prefetch-max-bytes N", Desc: "maximum aggregate bytes prefetched per directory read"},
 					{Name: "--readdir-prefetch-timeout DURATION", Desc: "timeout for one readdir prefetch batch"},
 				}},
-				{Title: "Overlay profiles", Flags: []visualHelpFlag{
+				{Title: "Local file settings", Flags: []visualHelpFlag{
 					{Name: "--profile NAME", Desc: "mount profile: coding-agent, portable, none, extent, interactive, or a custom profile file"},
-					{Name: "--local-root DIR", Desc: "local-only overlay storage root; auto-generated for overlay profiles"},
+					{Name: "--local-root DIR", Desc: "directory for local files; created automatically when needed"},
 					{Name: "--local-only PATTERN", Desc: "add a local-only rule; repeatable; env DRIVE9_MOUNT_LOCAL_ONLY_PATTERNS is newline-delimited"},
-					{Name: "--local-only-gitignore-aware PATTERN", Desc: "overlay matching paths only when the repository also ignores them; repeatable; adds a [local-gitignore-aware] rule"},
+					{Name: "--local-only-gitignore-aware PATTERN", Desc: "keep matching paths local only when the repository also ignores them; repeatable; adds a [local-gitignore-aware] rule"},
 					{Name: "--remote-only PATTERN", Desc: "force remote-persistent routing over local rules; repeatable; env DRIVE9_MOUNT_REMOTE_ONLY_PATTERNS is newline-delimited"},
 					{Name: "--extent PATTERN", Desc: "create matching files with content_layout=extent (JuiceFS data plane); repeatable; env DRIVE9_MOUNT_EXTENT_PATTERNS is newline-delimited"},
 					{Name: "--unpack :/archive.tar.gz", Desc: "restore a drive9 pack archive into local-root before mounting; repeatable"},
@@ -846,8 +846,8 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 					{Name: "--write-cache-free-ratio FLOAT", Desc: "minimum filesystem free-space ratio before write-back refuses writes with ENOSPC; 0 disables"},
 					{Name: "--memory-budget-mb MB", Desc: "process-wide in-memory budget covering read cache, write-back data cache, write buffers and inode table; 0 derives 60% of the cgroup limit, -1 disables"},
 					{Name: "--memory-budget-mode MODE", Desc: "over-budget behavior: enforce (refuse allocations, caches degrade, writes fail with ENOMEM) or warn"},
-					{Name: "--localize-quota-mb MB", Desc: "byte quota for the local-only overlay on the host disk; local writes past it fail with ENOSPC; 0 disables"},
-					{Name: "--localize-free-ratio FLOAT", Desc: "minimum host free-space ratio for the local-only overlay before local writes fail with ENOSPC; 0 disables"},
+					{Name: "--localize-quota-mb MB", Desc: "disk quota for local files; local writes past it fail with ENOSPC; 0 disables"},
+					{Name: "--localize-free-ratio FLOAT", Desc: "minimum host free-space ratio before local writes fail with ENOSPC; 0 disables"},
 					{Name: "--writeback-batch-window DURATION", Desc: "writeback-only small-file batch window; 0 disables"},
 					{Name: "--writeback-batch-max-files N", Desc: "maximum files in one writeback batch when enabled"},
 					{Name: "--writeback-batch-max-bytes BYTES", Desc: "maximum bytes in one writeback batch when enabled"},
@@ -958,7 +958,7 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 		{
 			Name:    "umount",
 			Args:    "[flags] <mountpoint>",
-			Summary: "unmount a drive9 mount and optionally pack overlay state",
+			Summary: "unmount a drive9 mount and optionally archive local files",
 			Details: []string{
 				"for supervised mounts, writes a stop token and SIGTERM the supervisor so the mount does not restart",
 			},
@@ -968,7 +968,7 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 				{Name: "--require-drain", Desc: "abort the unmount when the pre-unmount drain cannot finish"},
 				{Name: "--drain-timeout DURATION", Desc: "maximum time to wait for the pre-unmount drain"},
 				{Name: "--pack :/archive.tar.gz", Desc: "write pack archive before unmount"},
-				{Name: "--pack-path PATH", Desc: "include a local overlay path in the automatic/default pack; repeatable"},
+				{Name: "--pack-path PATH", Desc: "include a local path in the automatic/default pack; repeatable"},
 				{Name: "--no-auto-pack", Desc: "skip configured auto-pack"},
 			},
 			Examples: []visualHelpExample{

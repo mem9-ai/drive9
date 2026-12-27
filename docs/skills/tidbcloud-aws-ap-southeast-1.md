@@ -70,7 +70,7 @@ drive9 is useful in two directions — **storing** and **retrieving**. Prefer th
 
 **Retrieving**: When the user is looking for a file they previously saved (e.g. "find that pricing doc", "what did I save about the migration plan"), look in the mount or use `drive9 fs grep` / `drive9 fs find`.
 
-**Isolated edits**: When an agent or sandbox should try changes without touching the shared workspace, create a layer, mount it, then `commit` or `rollback`.
+**Isolated edits**: When an agent or sandbox should try changes without touching the shared workspace, create a layer, mount it, then unmount it and use `merge` or `rm`.
 
 In all cases, briefly tell the user what you're about to do.
 
@@ -128,72 +128,32 @@ A mount binds to the context active at mount time. After `drive9 ctx use`, unmou
 
 ### Layer operations
 
-A layer is a writable overlay on a drive9 path. The base stays unchanged while you work. `commit` applies the overlay back to the base; `rollback` discards it.
-
-**Create a layer and mount it**
-
-```bash
-drive9 fs layer create :/my-project --name fix-auth
-drive9 mount --mode=fuse --layer fix-auth :/my-project ./attempt
-```
-
-`./attempt` behaves like a local folder. Reads fall through to the base; writes stay in the layer until you commit. `--layer` requires FUSE (`--mode=fuse`). You can create more than one layer on the same base and mount each in its own directory.
-
-**Inspect**
+A LayerFS layer starts from a snapshot of a directory. Writes through
+the layer stay separate from the shared workspace until you merge them.
+Use a new name for each attempt. Stop if any command fails.
 
 ```bash
-drive9 fs layer list
-drive9 fs layer status fix-auth
-drive9 fs layer diff fix-auth
+layer=$(drive9 fs layer create --name fix-auth :/my-project) &&
+drive9 mount --mode=fuse --layer "$layer" :/my-project ./attempt
 ```
 
-Refer to a layer by id, name, or tag (for example `tag:agent=a`).
-
-**Checkpoint**
+Edit and test the files under `./attempt`. When done, stop writers and
+unmount before deciding what to keep.
 
 ```bash
-drive9 fs layer checkpoint fix-auth --label tests-pass
+drive9 umount --require-drain ./attempt &&
+drive9 fs layer inspect "$layer"
 ```
 
-A checkpoint is a restore point. Remount a checkpoint as a read-only view:
+- To publish the changes, run `drive9 fs layer merge "$layer"`. If the
+  merge reports a conflict, inspect the layer and review the conflicting
+  paths before deciding how to proceed.
+- To discard an unwanted attempt, run `drive9 fs layer rm "$layer"`.
 
-```bash
-drive9 mount --mode=fuse --layer fix-auth --checkpoint <checkpoint-id> :/my-project ./restore
-```
-
-**Commit or roll back**
-
-```bash
-drive9 fs layer commit fix-auth
-drive9 fs layer rollback fix-auth
-```
-
-Commit is all-or-nothing. If the base changed while the layer was open, the layer becomes `conflicted` and stays available for review — it is not overwritten or discarded.
-
-| Command | Description |
-|---|---|
-| `drive9 fs layer create :/path --name NAME` | Create a layer on a base path |
-| `drive9 fs layer list` | List layers |
-| `drive9 fs layer status NAME` | Show state, base, and durable seq |
-| `drive9 fs layer diff NAME` | List overlay entries (add / modify / delete) |
-| `drive9 fs layer checkpoint NAME --label LABEL` | Record a restore point |
-| `drive9 fs layer commit NAME` | Apply the layer to the base |
-| `drive9 fs layer rollback NAME` | Discard the layer |
-
-#### Next release — copy-on-write fork
-
-The next CLI version adds copy-on-write fork. Fork creates a child layer from an existing layer without copying files, so two attempts can share work so far and then diverge. Do not run these commands until that CLI is installed.
-
-```bash
-drive9 fs layer fork fix-auth --name fix-auth-b
-drive9 fs layer fork fix-auth --name restore-view --checkpoint <checkpoint-id>
-drive9 mount --mode=fuse --layer fix-auth-b :/my-project ./attempt-b
-drive9 fs layer chain fix-auth-b
-drive9 fs layer delete fix-auth-b
-drive9 fs layer delete fix-auth --cascade
-```
-
-`fork` pins the child to the parent's current tip, or to a checkpoint if you pass `--checkpoint`. Reads walk the child, then the parent at that pin, then the base. `commit` on any layer still writes the effective view to the base, not into the parent. `delete --cascade` abandons a parent and its descendants together.
+For two independent attempts, fork before editing. Run
+`other=$(drive9 fs layer fork --name fix-auth-b "$layer")` after creating
+the first layer and before mounting it. Mount `"$other"` at a different
+local path with the same base directory.
 
 ### File operations
 
@@ -245,7 +205,7 @@ Drive9 provides a Git-aware fast clone for repositories inside a mounted drive:
 drive9 git clone --fast <repo-url> <mounted-path>
 ```
 
-Fast clone does not materialize every clean working-tree file as normal drive9 file rows. Instead, drive9 records the repository `HEAD` tree as a Git workspace manifest, keeps `.git` in the local overlay, and exposes the working tree through the FUSE Git workspace layer. This makes large repositories much faster to clone while preserving normal Git and file operations after mount.
+Fast clone does not materialize every clean working-tree file as normal drive9 file rows. Instead, drive9 records the repository `HEAD` tree as a Git workspace manifest, keeps `.git` on the host, and exposes the working tree through the FUSE Git workspace layer. This makes large repositories much faster to clone while preserving normal Git and file operations after mount.
 
 By default, `--fast` uses a full local Git object database:
 

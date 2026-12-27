@@ -267,12 +267,6 @@ Semantic/text search:
 const matches = await client.grep("deployment checklist", "/agents/", 20);
 ```
 
-Layer-aware grep:
-
-```typescript
-const matches = await client.grepWithLayer("deployment checklist", "/agents/", 20, "layer_123");
-```
-
 Structured find:
 
 ```typescript
@@ -475,8 +469,7 @@ you want to keep a conflicting attempt for inspection.
 
 ## Git workspace API
 
-The SDK exposes typed server-side git workspace records, tree state, object
-packs, and overlay entries:
+Register a Git workspace, set its tree and list its object packs.
 
 ```typescript
 const workspace = await client.upsertGitWorkspace({
@@ -491,16 +484,11 @@ await client.replaceGitTree(workspace.workspace_id, {
   nodes: []
 });
 
-await client.putGitOverlayEntry(workspace.workspace_id, {
-  path: "dirty.txt",
-  op: "upsert",
-  kind: "file",
-  content: new TextEncoder().encode("dirty")
-});
-
 const packs = await client.listGitObjectPacks(workspace.workspace_id);
-const overlay = await client.listGitOverlayEntries(workspace.workspace_id);
 ```
+
+See the [Git workspace API](../../clients/drive9-js/src/git.ts) to record
+and retrieve uncommitted file changes.
 
 This is not a one-shot `git clone --fast` workflow. Local git process
 orchestration, worktree setup, `.git` hydration, and CLI output remain CLI
@@ -547,7 +535,7 @@ Typed SDK coverage includes:
 - Batch stat and batch read-small.
 - Direct PUT, multipart upload, resumable upload, patch, range reads, streaming
   writer, and Node download helper.
-- Metadata, grep, layer-aware grep, find, and SQL.
+- Metadata, grep, find, and SQL.
 - Filesystem-scoped token issue/revoke.
 - Vault secret, grant, delegated read, owner read, and audit APIs.
 - Server-sent events with reconnect lifecycle callbacks.

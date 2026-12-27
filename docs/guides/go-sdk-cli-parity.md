@@ -28,10 +28,9 @@ The Go SDK has typed coverage for these server-side surfaces:
 - Vault API: secret create/update/delete/list/read, grant issue/revoke, audit,
   delegated read helpers, legacy vault token helpers still present.
 - Server-sent events: filesystem change watch with reconnect lifecycle hooks.
-- LayerFS API: create/list/get layer, diff/replay, entry upsert/read, file
-  upload/read, checkpoint, events, rollback, commit.
-- Git workspace API: workspace metadata, tree, git state, object packs, overlay
-  entries.
+- LayerFS API: create, list, inspect, fork, merge, publish and delete layers.
+- Git workspace API: workspace metadata, tree, git state, object packs and
+  uncommitted file changes.
 - Journal API: create, append entries, read entries, search, verify.
 - Admin tenant/quota API: TiDBCloud Mode tenant list/get with quota, quota
   update, and tenant log queries (keyword + lookback window).
@@ -57,9 +56,9 @@ exported `*client.Client` method and every exported `StreamWriter` method.
 | `fs cp` | local-to-remote, remote-to-local, remote-to-remote, append mode, recursive traversal, mode preservation, progress output | SDK has transfer/read/write/copy/list/stat primitives | No one-call SDK equivalent for CLI `cp` or `cp -r`. |
 | `fs cat` | stdout streaming plus offset/length flag parsing | SDK has `ReadStream` and `ReadStreamRange` | No output/flag wrapper. |
 | `fs ls/stat/rm/mkdir/chmod/mv` | command-line parsing, remote context syntax, human/JSON output | SDK has underlying typed calls | No CLI-style formatter or `context:/path` resolver in SDK. |
-| `fs grep/find` | command-line grammar, tag flag parsing, layer flag parsing | SDK has `Grep`, `GrepWithLayer`, `Find` | No SDK parser for CLI flags or repeated `-tag` UX. |
+| `fs grep/find` | command-line grammar, tag flag parsing, layer flag parsing | SDK has `Grep`, `GrepCtx`, `Find`, `FindCtx` | No SDK parser for CLI flags or repeated `-tag` UX. |
 | `fs sh` | interactive shell against remote filesystem | CLI-only orchestration | No SDK shell abstraction. |
-| `fs layer` | CLI status/diff/checkpoint/rollback/commit UX and layer-aware write helpers for cp/mkdir/chmod/rm/mv | SDK has typed LayerFS API | No high-level layer-aware filesystem command helpers. |
+| `fs layer` | CLI inspect/fork/merge/rm commands and layer-aware write helpers for cp/mkdir/chmod/rm/mv | SDK has typed LayerFS API | No high-level layer-aware filesystem command helpers. |
 | `pack` / `unpack` | local archive creation/extraction, profile-aware include/exclude rules, mounted-path discovery | SDK only reads/writes archive objects | No SDK pack/unpack workflow or profile parser. |
 | `profile` | built-in and user profile loading/formatting | CLI-only | No SDK profile API. |
 | `token issue/revoke` | `--allow prefix:ops` grammar, TTL parsing, local context save, rollback revoke if save fails, stdin/file revoke | SDK has issue/revoke API methods | No SDK helper for CLI grammar or local context persistence. |
@@ -67,14 +66,13 @@ exported `*client.Client` method and every exported `StreamWriter` method.
 | `admin tenant backup <create\|list\|get\|delete\|restore\|restore-jobs\|setting>` | backup/restore workflow: queue a backup with optional `--backup-name` and `--retention-days` (1–30, defaults to the tenant setting), poll it with `--wait` (bounded by `--timeout`), create a file system from the backup (optional target `--project-id`, display name and labels; the response carries the source/target file systems and the target's one-time owner token), list/read restore jobs, read/set the per-tenant backup setting, and delete a backup after the same interactive confirmation as tenant delete (`-y/--yes` in non-interactive use); human table or `--json` | SDK has typed `AdminCreateBackup`, `AdminCreateBackupWithOptions`, `AdminListBackups`, `AdminGetBackup`, `AdminDeleteBackup`, `AdminCreateRestore`, `AdminListRestores`, `AdminGetRestore`, `AdminGetBackupSetting`, `AdminSetBackupRetention` | No CLI-style polling loop or formatter in the SDK; the SDK exposes `AdminBackupDone` / `AdminRestoreDone` so a caller can write its own wait. |
 | `vault set/get/put/with/ls/rm/grant/revoke/audit` | path grammar, field parsing (`field=value`, `@file`, stdin), dotenv/JSON output, `put --from`, secure env injection into child process | SDK has raw vault API methods | No SDK helper for CLI UX, batch directory import, or `vault with` process execution. |
 | `journal new/append/cat/find/verify` | flag parsing, JSONL/stdin parsing, idempotency-key defaults, human/JSON output | SDK has journal API methods | No SDK helper for CLI input/output formats. |
-| `git clone --fast` | local `git` orchestration, worktree setup, GitHub tree-size enrichment, local `.git` archiving, hydration | SDK has server-side git workspace/tree/state/object/overlay APIs | No SDK one-shot fast-clone workflow. |
+| `git clone --fast` | local `git` orchestration, worktree setup, GitHub tree-size enrichment, local `.git` archiving, hydration | SDK manages workspace metadata, trees, Git state, object packs and file changes | No SDK one-shot fast-clone workflow. |
 | remote context syntax | `ctxname:/path` arguments in fs commands | CLI-only | SDK methods accept already-resolved server/client and drive9 path. |
 | multi-backend URIs | `:/` ≡ `drive9://`; `s3://` / `cos://` / `tos://` / `oss://` / `gs://` / `az://` on `fs cp/ls/stat/cat/rm/mkdir` and `drive9 mount`. Credentials come from each cloud's own chain (AWS profile/env/role, 腾讯/火山/阿里 env, GCP ADC, Azure env/CLI/MSI). | CLI-only (`pkg/objectfs` for object I/O and mount) | SDK remains HTTP `/v1/fs` only. Object-store traffic does not go through drive9-server. |
 
 ## SDK ergonomics gaps not strictly tied to CLI
 
-- `SQL`, `Grep`, `GrepWithLayer`, and `Find` do not currently have `Ctx`
-  variants, unlike most filesystem methods.
+- `SQL` does not currently have a `Ctx` variant.
 - There is no typed `Status` method that returns `/v1/status`; callers can
   access cached threshold values through `Warm`, `MaxUploadBytes`, and
   `SmallFileThreshold`.
@@ -89,7 +87,7 @@ exported `*client.Client` method and every exported `StreamWriter` method.
 1. Add a small config/credentials package outside `cmd/drive9/cli`:
    `LoadConfig`, `ResolveCredentials`, `NewFromEnv`, and `NewFromContext(name)`.
 2. Add typed provision/deprovision helpers for `/v1/provision` and `/v1/tenant`.
-3. Add context-aware variants for `SQL`, `Grep`, `GrepWithLayer`, and `Find`.
+3. Add a context-aware variant for `SQL`.
 4. Add high-level recursive copy helpers that mirror the CLI's local/remote
    matrix without pulling in command-line output behavior.
 5. Add a vault convenience layer for `put --from` and `field=@file` parsing,

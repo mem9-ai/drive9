@@ -521,9 +521,9 @@ func usage(code int) {
 			"  region list [--json] [--manifest-url URL]\n"+
 			"                         list provisioning regions from the drive9 manifest\n"+
 			"  pack [flags] [archive] [path...]\n"+
-			"                         archive coding-agent local overlay paths to drive9/S3\n"+
+			"                         archive local files selected by the profile to drive9/S3\n"+
 			"  unpack [flags] [archive]\n"+
-			"                         restore a drive9 pack archive to a local overlay\n"+
+			"                         restore a drive9 pack archive to local storage\n"+
 			"  profile show [profile]\n"+
 			"                         print mount profile configuration\n"+
 			"  exec [flags] [--] command [arg...] | 'shell line'\n"+

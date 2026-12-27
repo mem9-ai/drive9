@@ -104,7 +104,7 @@ its Apache license is retained under `third_party/`. Dotted S3 buckets use path
 addressing over TLS. GCS bearer tokens require HTTPS except on loopback.
 
 Concurrent positional reads share immutable blocks through a bounded 64 MiB
-LRU cache and coalesce simultaneous downloads. Slice overlays are decoded in
+LRU cache and coalesce simultaneous downloads. The reader resolves overlapping slices in
 `O(n log n)` time. Slice maps expire after one second; missing objects trigger one
 mapping refresh for server compaction. Acquiring a file lock invalidates cached
 maps and reloads authoritative attributes before returning ownership. File length

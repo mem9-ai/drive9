@@ -399,9 +399,9 @@ try {
 | Put object pack | `await client.putGitObjectPack(workspaceId, request)` |
 | List object packs | `await client.listGitObjectPacks(workspaceId)` |
 | Get object pack | `await client.getGitObjectPack(workspaceId, packId)` |
-| Put overlay entry | `await client.putGitOverlayEntry(workspaceId, request)` |
-| Get overlay entry | `await client.getGitOverlayEntry(workspaceId, relPath)` |
-| List overlay entries | `await client.listGitOverlayEntries(workspaceId)` |
+
+For methods that record and read uncommitted changes, see the
+[Git workspace implementation](src/git.ts).
 
 ### Journals
 

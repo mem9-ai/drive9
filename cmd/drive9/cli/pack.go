@@ -164,7 +164,7 @@ func UnpackCommand(args []string) error {
 // to a Drive9 remote file.
 func Pack(c *client.Client, args []string) error {
 	fs := flag.NewFlagSet("pack", flag.ContinueOnError)
-	localRoot := fs.String("local-root", "", "profile local overlay root")
+	localRoot := fs.String("local-root", "", "directory for local files")
 	remoteRoot := fs.String("remote-root", "/", "remote root used to resolve relative pack paths")
 	profile := fs.String("profile", "", "profile defaults to use when no paths are provided (coding-agent)")
 	mountTarget := fs.String("mount", "", "mounted path whose drive9 mount metadata provides local-root, remote-root, and profile")
@@ -259,7 +259,7 @@ func Pack(c *client.Client, args []string) error {
 // Unpack restores a Drive9 pack archive into a local overlay.
 func Unpack(c *client.Client, args []string) error {
 	fs := flag.NewFlagSet("unpack", flag.ContinueOnError)
-	localRoot := fs.String("local-root", "", "profile local overlay root")
+	localRoot := fs.String("local-root", "", "directory for local files")
 	remoteRoot := fs.String("remote-root", "/", "remote root used to resolve the default profile pack archive")
 	profile := fs.String("profile", "", "profile defaults to use when no archive is provided (coding-agent)")
 	mountTarget := fs.String("mount", "", "mounted path whose drive9 mount metadata provides local-root")
