@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -94,6 +96,8 @@ func TestDispatchLongHelpFlagShowsUsage(t *testing.T) {
 		"journal <new|append|cat|find|verify>",
 		"region list [--json] [--manifest-url URL]",
 		"profile show [profile]",
+		"--sandbox PROVIDER",
+		"--deps ID",
 		"mount [flags] [:/remote|s3://bucket/prefix/|gs://bucket/prefix/|az://container/prefix/] <mountpoint>",
 		"mount drain [--timeout duration] [--json] <mountpoint>",
 		"mount status [--json] <mountpoint>",
@@ -180,6 +184,9 @@ func TestDispatchHelpCommandShowsVisualTreeHelp(t *testing.T) {
 		"--parallel-read-concurrency N",
 		"--local-only PATTERN",
 		"--local-only-gitignore-aware PATTERN",
+		"--sandbox PROVIDER",
+		"--deps ID",
+		"drive9 exec --sandbox agentcore --deps tools-v1 -- tmux -V",
 		"--layer REF",
 		"--perf-cpu-interval DURATION",
 		"drive9 mount drain [--timeout duration] [--json] <mountpoint>",
@@ -275,6 +282,8 @@ func TestDispatchHelpCommandPlainShowsClassicUsage(t *testing.T) {
 	for _, want := range []string{
 		"usage: drive9 <command> [arguments]",
 		"help [--plain] [--no-pager] [--color=auto|always|never]",
+		"--sandbox PROVIDER",
+		"--deps ID",
 		"-h, -help, --help",
 	} {
 		if !strings.Contains(stderr, want) {
@@ -987,6 +996,68 @@ func TestDispatchProfileVerbReachesHandler(t *testing.T) {
 		if gotArgs[i] != want[i] {
 			t.Fatalf("args[%d] = %q, want %q", i, gotArgs[i], want[i])
 		}
+	}
+}
+
+func TestDispatchExecKeepsDiagnostics(t *testing.T) {
+	if os.Getenv("GO_WANT_EXEC_DIAGNOSTIC_HELPER") == "1" {
+		dispatch("exec", []string{"-w", "/", "--sandbox", "agentcore", "--deps", "tools-v1", "--", "tmux", "-V"})
+		return
+	}
+	for _, tc := range []struct {
+		name, code, message string
+		status, exit        int
+		want                []string
+	}{
+		{"manifest", "start_failed", `MANIFEST line 3: source not found "bin/usage quota"`, 200, 1, []string{"MANIFEST line 3", "bin/usage quota", "rex_12345678"}},
+		{"after entrypoint", "start_failed", "setup failed", 200, 1, []string{"setup failed (rex_12345678)"}},
+		{"same suffix", "start_failed", "setup failed (rex_12345678)", 200, 1, []string{"setup failed (rex_12345678)"}},
+		{"different suffix", "start_failed", "setup failed (rex_other000)", 200, 1, []string{"setup failed (rex_other000) (rex_12345678)"}},
+		{"without ID", "start_failed", "setup failed", 200, 1, []string{"exec: setup failed\n"}},
+		{"unknown", "outcome_unknown", "cleanup failed for usage quota", 200, 255, []string{"Check the workspace", "cleanup failed for usage quota", "rex_12345678"}},
+		{"quota", "", "tenant usage quota exceeded", 402, 1, []string{"Switch to TiDBCloud Mode"}},
+		{"other refusal", "invalid_request", "invalid path: usage quota", 400, 1, []string{"invalid path: usage quota"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.status != 200 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_ = json.NewEncoder(w).Encode(map[string]string{"code": tc.code, "error": tc.message})
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				enc := json.NewEncoder(w)
+				if tc.name == "after entrypoint" {
+					_ = enc.Encode(map[string]string{"type": "started", "execution_id": "rex_12345678"})
+				}
+				frame := map[string]string{"type": "error", "error_code": tc.code, "message": tc.message}
+				if tc.name != "without ID" {
+					frame["execution_id"] = "rex_12345678"
+				}
+				_ = enc.Encode(frame)
+			}))
+			defer endpoint.Close()
+			home := t.TempDir()
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDispatchExecKeepsDiagnostics$")
+			cmd.Env = []string{
+				"GO_WANT_EXEC_DIAGNOSTIC_HELPER=1", "HOME=" + home, "USERPROFILE=" + home,
+				"DRIVE9_SERVER=" + endpoint.URL, "DRIVE9_API_KEY=test-key",
+			}
+			_, err := cmd.Output()
+			exit, ok := err.(*exec.ExitError)
+			if !ok || exit.ExitCode() != tc.exit {
+				t.Fatalf("exec returned %v, want exit status %d", err, tc.exit)
+			}
+			if strings.Count(string(exit.Stderr), "rex_12345678") > 1 {
+				t.Fatalf("duplicate ID: %q", exit.Stderr)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(string(exit.Stderr), want) {
+					t.Fatalf("exec stderr = %q, want %q", exit.Stderr, want)
+				}
+			}
+		})
 	}
 }
 

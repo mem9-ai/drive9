@@ -14,6 +14,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
 
 const (
@@ -37,7 +40,9 @@ type RuntimeWorkspace struct {
 	// Root is the Drive9 directory, for example "/repo". Empty means "/".
 	Root string `json:"root,omitempty"`
 	// LayerID selects one LayerFS view of the workspace.
-	LayerID  string `json:"layer_id,omitempty"`
+	LayerID string `json:"layer_id,omitempty"`
+	// DepsFSID selects one read-only Published FS on Main. Empty omits dependencies.
+	DepsFSID string `json:"deps_fs_id,omitempty"`
 	ReadOnly bool   `json:"read_only,omitempty"`
 }
 
@@ -54,9 +59,11 @@ type ExecRequest struct {
 	TimeoutMS int64             `json:"timeout_ms,omitempty"`
 	// Fresh starts in a new sandbox instead of reusing the warm one.
 	Fresh bool `json:"fresh,omitempty"`
+	// Sandbox selects the sandbox provider. Empty leaves the choice to the server.
+	Sandbox string `json:"sandbox,omitempty"`
 }
 
-// ExecStarted is reported once the command is running.
+// ExecStarted acknowledges the execution entrypoint. User argv may still fail to launch.
 type ExecStarted struct {
 	ExecutionID string
 	// Cwd is the command's working directory inside the sandbox.
@@ -111,7 +118,12 @@ func (e *RuntimeExecutionError) Error() string {
 	return "remote exec failed: " + e.Code
 }
 
-type RuntimeStartError struct{ *RuntimeExecutionError }
+// RuntimeStartError means the command did not start.
+type RuntimeStartError struct {
+	*RuntimeExecutionError
+	// StatusCode is nil for local validation and NDJSON error frames.
+	StatusCode *int
+}
 
 func (e *RuntimeStartError) Unwrap() error { return e.RuntimeExecutionError }
 
@@ -176,6 +188,17 @@ type runtimeWireFrame struct {
 // RuntimeCanceledError only when the server confirms the command stopped and
 // the workspace drained.
 func (c *Client) Exec(ctx context.Context, input ExecRequest, options ExecOptions) (*ExecResult, error) {
+	if strings.TrimSpace(input.Sandbox) != input.Sandbox || strings.HasPrefix(input.Sandbox, "-") {
+		return nil, newRuntimeStartError("", "invalid_request", errors.New("invalid sandbox provider name"))
+	}
+	if input.Workspace.DepsFSID != "" {
+		if err := mountstate.ValidatePublishedFSID(input.Workspace.DepsFSID); err != nil {
+			return nil, newRuntimeStartError("", "invalid_request", fmt.Errorf("deps_fs_id: %w", err))
+		}
+		if input.Workspace.LayerID != "" || c.view.LayerID != "" || c.publishedLayer != "" {
+			return nil, newRuntimeStartError("", "invalid_request", errors.New("deps_fs_id requires the main workspace view"))
+		}
+	}
 	if input.Command != "" {
 		if len(input.Argv) > 0 {
 			return nil, newRuntimeStartError("", "invalid_request", errors.New("set either Argv or Command, not both"))
@@ -258,7 +281,8 @@ func (c *Client) Exec(ctx context.Context, input ExecRequest, options ExecOption
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
-		return nil, runtimeHTTPStartError(resp)
+		trusted := resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.String() == req.URL.String()
+		return nil, runtimeHTTPStartError(resp, input.Workspace.DepsFSID != "" && trusted)
 	}
 	if mediaType := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]); mediaType != "application/x-ndjson" {
 		return nil, runtimeUnknown("", fmt.Errorf("unexpected exec content type %q", mediaType))
@@ -266,7 +290,7 @@ func (c *Client) Exec(ctx context.Context, input ExecRequest, options ExecOption
 
 	reader := bufio.NewReaderSize(resp.Body, 32<<10)
 	executionID, sandbox := "", ""
-	started := false
+	started, sawOutput := false, false
 	invalidObservation := func(cause error) error {
 		if ctx.Err() != nil && executionID != "" {
 			// Finish the bounded cancellation before deferred stream teardown can
@@ -317,6 +341,7 @@ func (c *Client) Exec(ctx context.Context, input ExecRequest, options ExecOption
 				}
 			}
 		case "stdout", "stderr":
+			sawOutput = true
 			data, decodeErr := base64.StdEncoding.Strict().DecodeString(wire.DataBase64)
 			if decodeErr != nil || len(data) == 0 {
 				return nil, invalidObservation(errors.New("invalid exec output encoding"))
@@ -338,9 +363,10 @@ func (c *Client) Exec(ctx context.Context, input ExecRequest, options ExecOption
 		case "exit":
 			return &ExecResult{ExecutionID: executionID, ExitCode: *wire.ExitCode, DurationMS: *wire.DurationMS, Sandbox: sandbox}, nil
 		case "error":
-			terminalErr := runtimeTerminalError(wire, started)
-			if IsRuntimeOutcomeUnknown(terminalErr) {
-				return nil, invalidObservation(terminalErr)
+			terminalErr := runtimeTerminalError(wire, started, sawOutput)
+			// An explicit outcome_unknown is terminal. Only a contradiction needs cleanup.
+			if started && ctx.Err() != nil && wire.ErrorCode != "outcome_unknown" && IsRuntimeOutcomeUnknown(terminalErr) {
+				cancelAfterLostObservation(executionID)
 			}
 			return nil, terminalErr
 		}
@@ -431,16 +457,26 @@ func (c *Client) CancelRuntimeExecution(ctx context.Context, executionID string)
 	return nil
 }
 
-// runtimeHTTPStartError maps a non-streaming response. Only a 4xx rejection
-// from the server proves the command never ran; a 3xx (the POST may have been
-// accepted before a proxy redirected it) or a 5xx (including a gateway 502/504
-// after the server may have accepted the request) is unknown.
-func runtimeHTTPStartError(resp *http.Response) error {
-	if resp.StatusCode == http.StatusNotFound {
+func runtimeHTTPStartError(resp *http.Response, deps bool) error {
+	// Only a complete dependency refusal from the requested endpoint can
+	// override the generic gateway/disabled classification.
+	if resp.StatusCode == http.StatusNotFound && !deps {
 		return ErrRuntimeNotEnabled
 	}
-	err := readRuntimeHTTPError(resp)
-	if resp.StatusCode < 400 || resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout {
+	err := readRuntimeRejection(resp, deps && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusServiceUnavailable))
+	if errors.Is(err, errDuplicateRuntimeField) {
+		return runtimeUnknown("", err)
+	}
+	code := "http_error"
+	var status *StatusError
+	if errors.As(err, &status) && status.Code != "" {
+		code = status.Code
+	}
+	if resp.StatusCode == http.StatusNotFound && code != "PUBLISHED_FS_NOT_FOUND" {
+		return ErrRuntimeNotEnabled
+	}
+	depsUnavailable := deps && resp.StatusCode == http.StatusServiceUnavailable && code == "PUBLISHED_FS_UNAVAILABLE"
+	if !depsUnavailable && (resp.StatusCode < 400 || resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout) {
 		return runtimeUnknown("", err)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
@@ -453,22 +489,18 @@ func runtimeHTTPStartError(resp *http.Response) error {
 		}
 		return &RuntimeBusyError{Message: err.Error(), RetryAfter: retry}
 	}
-	code := "http_error"
-	var status *StatusError
-	if errors.As(err, &status) && status.Code != "" {
-		code = status.Code
+	return &RuntimeStartError{
+		RuntimeExecutionError: &RuntimeExecutionError{Code: code, Message: err.Error()},
+		StatusCode:            new(resp.StatusCode),
 	}
-	return &RuntimeStartError{RuntimeExecutionError: &RuntimeExecutionError{Code: code, Message: err.Error()}}
 }
 
-// runtimeTerminalError maps a terminal error frame. A start-type code after
-// the command started is contradictory; it may have run, so it is reported
-// as an unknown outcome rather than a safe-to-retry start failure.
-func runtimeTerminalError(wire runtimeWireFrame, started bool) error {
+func runtimeTerminalError(wire runtimeWireFrame, started, sawOutput bool) error {
 	execution := &RuntimeExecutionError{ExecutionID: wire.ExecutionID, Code: wire.ErrorCode, Message: wire.Message}
 	switch wire.ErrorCode {
 	case "invalid_request", "unavailable", "start_failed":
-		if started {
+		// AgentCore can confirm start_failed after its entrypoint starts, before user argv runs.
+		if started && (wire.ErrorCode != "start_failed" || sawOutput) {
 			return runtimeUnknown(wire.ExecutionID, execution)
 		}
 		return &RuntimeStartError{RuntimeExecutionError: execution}
@@ -489,44 +521,111 @@ func newRuntimeStartError(executionID, code string, cause error) error {
 	}}
 }
 
+var errDuplicateRuntimeField = errors.New("duplicate runtime response field")
+
+// Token returns decoded names, so escaped spellings cannot hide duplicates.
+func runtimeObject(data []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, errors.New("expected runtime response object")
+	}
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return nil, errors.New("invalid runtime field name")
+		}
+		if _, exists := fields[key]; exists {
+			return nil, errDuplicateRuntimeField
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+		fields[key] = value
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	return fields, requireJSONEOF(dec)
+}
+
 func decodeRuntimeWireFrame(line []byte) (runtimeWireFrame, error) {
-	var frame runtimeWireFrame
-	decoder := json.NewDecoder(bytes.NewReader(line))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&frame); err != nil {
+	// Struct decoding repairs invalid UTF-8 and folds field names, even with DisallowUnknownFields.
+	if !utf8.Valid(line) {
+		return runtimeWireFrame{}, errors.New("invalid UTF-8 in exec frame")
+	}
+	fields, err := runtimeObject(line)
+	if err != nil {
 		return runtimeWireFrame{}, fmt.Errorf("decode exec frame: %w", err)
 	}
-	if err := requireJSONEOF(decoder); err != nil {
+	for key, raw := range fields {
+		if bytes.Equal(raw, []byte("null")) {
+			return runtimeWireFrame{}, fmt.Errorf("null exec frame field %q", key)
+		}
+		switch key {
+		case "type", "execution_id", "cwd", "sandbox", "data_base64", "exit_code", "duration_ms", "error_code", "message":
+		default:
+			return runtimeWireFrame{}, fmt.Errorf("unknown exec frame field %q", key)
+		}
+	}
+	var frame runtimeWireFrame
+	if err := json.Unmarshal(line, &frame); err != nil {
 		return runtimeWireFrame{}, fmt.Errorf("decode exec frame: %w", err)
+	}
+	// Forbidden fields are invalid even when decoded to their zero value.
+	hasPayload := fields["exit_code"] != nil || fields["duration_ms"] != nil || fields["data_base64"] != nil
+	switch frame.Type {
+	case "heartbeat", "started":
+		if hasPayload || fields["error_code"] != nil || fields["message"] != nil {
+			return runtimeWireFrame{}, fmt.Errorf("invalid exec %s payload", frame.Type)
+		}
+		if frame.Type == "heartbeat" && (fields["cwd"] != nil || fields["sandbox"] != nil ||
+			fields["execution_id"] != nil && !validRuntimeExecutionID(frame.ExecutionID)) {
+			return runtimeWireFrame{}, errors.New("invalid exec heartbeat frame")
+		}
+	case "stdout", "stderr", "exit":
+		if fields["error_code"] != nil || fields["message"] != nil || frame.Type == "exit" && fields["data_base64"] != nil {
+			return runtimeWireFrame{}, fmt.Errorf("invalid exec %s payload", frame.Type)
+		}
+	case "error":
+		if hasPayload || fields["execution_id"] != nil && frame.ExecutionID == "" {
+			return runtimeWireFrame{}, errors.New("invalid exec error payload")
+		}
+	}
+	if (frame.Type == "started" || frame.Type == "error") && fields["sandbox"] != nil &&
+		frame.Sandbox != RuntimeSandboxNew && frame.Sandbox != RuntimeSandboxWarm {
+		return runtimeWireFrame{}, errors.New("invalid exec sandbox")
 	}
 	return frame, nil
 }
 
 func validateRuntimeFrame(wire runtimeWireFrame, started bool, executionID string) error {
-	noPayload := wire.DataBase64 == "" && wire.ExitCode == nil && wire.DurationMS == nil && wire.ErrorCode == "" && wire.Message == ""
 	switch wire.Type {
 	case "heartbeat":
-		if !noPayload || wire.Cwd != "" || wire.Sandbox != "" {
-			return errors.New("invalid exec heartbeat frame")
+		if started && wire.ExecutionID != "" && wire.ExecutionID != executionID {
+			return errors.New("mismatched exec heartbeat ID")
 		}
 	case "started":
-		if started || !validRuntimeExecutionID(wire.ExecutionID) || !noPayload ||
-			wire.Sandbox != "" && wire.Sandbox != RuntimeSandboxNew && wire.Sandbox != RuntimeSandboxWarm {
+		if started || !validRuntimeExecutionID(wire.ExecutionID) {
 			return errors.New("invalid exec started frame")
 		}
 	case "stdout", "stderr":
-		if !started || wire.ExecutionID != executionID || wire.DataBase64 == "" || wire.ExitCode != nil ||
-			wire.DurationMS != nil || wire.ErrorCode != "" || wire.Message != "" {
+		if !started || wire.ExecutionID != executionID || wire.DataBase64 == "" || wire.ExitCode != nil || wire.DurationMS != nil {
 			return errors.New("invalid exec output frame")
 		}
 	case "exit":
-		if !started || wire.ExecutionID != executionID || wire.ExitCode == nil || *wire.ExitCode < 0 || *wire.ExitCode > 255 || wire.DurationMS == nil || *wire.DurationMS < 0 ||
-			wire.DataBase64 != "" || wire.ErrorCode != "" || wire.Message != "" {
+		if !started || wire.ExecutionID != executionID || wire.ExitCode == nil || *wire.ExitCode < 0 || *wire.ExitCode > 255 ||
+			wire.DurationMS == nil || *wire.DurationMS < 0 {
 			return errors.New("invalid exec exit frame")
 		}
 	case "error":
 		if started && wire.ExecutionID != executionID || !started && wire.ExecutionID != "" && !validRuntimeExecutionID(wire.ExecutionID) ||
-			wire.ErrorCode == "" || wire.Message == "" || wire.ExitCode != nil || wire.DurationMS != nil || wire.DataBase64 != "" {
+			wire.ErrorCode == "" || wire.Message == "" {
 			return errors.New("invalid exec error frame")
 		}
 	default:
@@ -561,6 +660,10 @@ func readBoundedRuntimeLine(reader *bufio.Reader) ([]byte, bool, error) {
 }
 
 func readRuntimeHTTPError(resp *http.Response) error {
+	return readRuntimeRejection(resp, false)
+}
+
+func readRuntimeRejection(resp *http.Response, checkDuplicates bool) error {
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRuntimeFrameBytes+1))
 	if readErr != nil {
 		// The body failing to read must not hide the status or the pacing
@@ -574,12 +677,19 @@ func readRuntimeHTTPError(resp *http.Response) error {
 	if len(body) > maxRuntimeFrameBytes {
 		return attachPacingHeaders(&StatusError{StatusCode: resp.StatusCode, Message: "error response exceeds size limit"}, resp.Header)
 	}
-	var result struct {
-		Error string `json:"error"`
-		Code  string `json:"code"`
+	// Struct decoding folds key case and repairs invalid UTF-8, which could
+	// turn a malformed gateway response into a confirmed deps rejection.
+	if checkDuplicates {
+		if _, err := runtimeObject(body); errors.Is(err, errDuplicateRuntimeField) {
+			return err
+		}
 	}
-	if json.Unmarshal(body, &result) == nil && result.Error != "" {
-		return attachPacingHeaders(&StatusError{StatusCode: resp.StatusCode, Message: result.Error, Code: result.Code}, resp.Header)
+	var fields map[string]any
+	if utf8.Valid(body) && json.Unmarshal(body, &fields) == nil {
+		code, _ := fields["code"].(string)
+		if reason, ok := fields["error"].(string); ok && reason != "" {
+			return attachPacingHeaders(&StatusError{StatusCode: resp.StatusCode, Message: reason, Code: code}, resp.Header)
+		}
 	}
 	return attachPacingHeaders(&StatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("HTTP %d", resp.StatusCode)}, resp.Header)
 }
