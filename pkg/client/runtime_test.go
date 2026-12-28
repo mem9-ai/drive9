@@ -34,6 +34,85 @@ func TestExecRequestDoesNotExposeBackendProfileControls(t *testing.T) {
 	}
 }
 
+func TestExecDepsWorkspaceJSON(t *testing.T) {
+	for _, tc := range []struct{ id, want string }{
+		{"", `{"root":"/repo"}`},
+		{"tenant-A", `{"root":"/repo","deps_fs_id":"tenant-A"}`},
+	} {
+		raw, err := json.Marshal(RuntimeWorkspace{Root: "/repo", DepsFSID: tc.id})
+		if err != nil || string(raw) != tc.want {
+			t.Errorf("workspace=%s err=%v want=%s", raw, err, tc.want)
+		}
+	}
+	raw, err := json.Marshal(ExecRequest{Argv: []string{"tmux", "-V"}, Sandbox: "agentcore", Workspace: RuntimeWorkspace{Root: "/", DepsFSID: "tenant-A"}})
+	if err != nil || string(raw) != `{"argv":["tmux","-V"],"workspace":{"root":"/","deps_fs_id":"tenant-A"},"sandbox":"agentcore"}` {
+		t.Fatalf("request=%s err=%v", raw, err)
+	}
+}
+
+func TestExecRejectsDepsWithLayerAndInvalidID(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "must not be called", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	c := New(server.URL, "secret")
+	for _, workspace := range []RuntimeWorkspace{
+		{DepsFSID: "tenant-A", LayerID: "layer_01j00000000000000000000001"},
+		{DepsFSID: " tenant-A"},
+		{DepsFSID: "tenant/A"},
+	} {
+		_, err := c.Exec(context.Background(), ExecRequest{Argv: []string{"true"}, Workspace: workspace}, ExecOptions{})
+		var start *RuntimeStartError
+		if !errors.As(err, &start) || start.Code != "invalid_request" {
+			t.Errorf("workspace=%+v err=%v", workspace, err)
+		}
+	}
+	const layerID = "layer_01j8z6kh2m9q7w3r5t6y8v0p1a"
+	layer, err := c.WithView(ViewBinding{LayerID: layerID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := c.WithPublishedLayer(layerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, bound := range map[string]*Client{"working": layer, "published": published} {
+		_, err := bound.Exec(t.Context(), ExecRequest{Command: "true", Workspace: RuntimeWorkspace{DepsFSID: "A"}}, ExecOptions{})
+		var start *RuntimeStartError
+		if IsRuntimeOutcomeUnknown(err) || !errors.As(err, &start) || start.Code != "invalid_request" || start.StatusCode != nil {
+			t.Errorf("%s layer: got %T %v, want local rejection", name, err, err)
+		}
+	}
+	var start *RuntimeStartError
+	_, err = c.Exec(t.Context(), ExecRequest{Command: "true", Sandbox: " "}, ExecOptions{})
+	if !errors.As(err, &start) || start.Code != "invalid_request" {
+		t.Fatalf("blank sandbox: %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("invalid deps made %d HTTP requests", calls.Load())
+	}
+}
+
+func TestExecStartErrorPreservesManifestLine(t *testing.T) {
+	const message = `MANIFEST line 3: source not found "bin/tmux"`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"type": "error", "execution_id": "rex_12345678", "error_code": "start_failed", "message": message,
+		})
+	}))
+	defer server.Close()
+	_, err := New(server.URL, "secret").Exec(context.Background(), ExecRequest{
+		Argv: []string{"tmux", "-V"}, Sandbox: "agentcore", Workspace: RuntimeWorkspace{Root: "/", DepsFSID: "tenant-A"},
+	}, ExecOptions{})
+	var start *RuntimeStartError
+	if !errors.As(err, &start) || start.StatusCode != nil || start.Message != message || start.Code != "start_failed" || start.ExecutionID != "rex_12345678" {
+		t.Fatalf("err=%v", err)
+	}
+}
+
 func TestExecStreamsAndReturnsNonzeroExit(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/runtime/exec" || r.Header.Get("Authorization") != "Bearer secret" {
@@ -88,6 +167,7 @@ func TestExecRejectsMalformedProtocolAsUnknown(t *testing.T) {
 		"output before start": `{"type":"stdout","execution_id":"rex_12345678","data_base64":"YQ=="}`,
 		"invalid base64":      `{"type":"started","execution_id":"rex_12345678"}` + "\n" + `{"type":"stdout","execution_id":"rex_12345678","data_base64":"***"}`,
 		"wrong id":            `{"type":"started","execution_id":"rex_12345678"}` + "\n" + `{"type":"exit","execution_id":"rex_other000","exit_code":0,"duration_ms":1}`,
+		"wrong failure id":    `{"type":"started","execution_id":"rex_12345678"}` + "\n" + `{"type":"error","execution_id":"rex_other000","error_code":"start_failed","message":"failed"}`,
 		"missing duration":    `{"type":"started","execution_id":"rex_12345678"}` + "\n" + `{"type":"exit","execution_id":"rex_12345678","exit_code":0}`,
 		"invalid exit code":   `{"type":"started","execution_id":"rex_12345678"}` + "\n" + `{"type":"exit","execution_id":"rex_12345678","exit_code":256,"duration_ms":1}`,
 	}
@@ -360,19 +440,123 @@ func TestExecRejectsOversizedFrame(t *testing.T) {
 	}
 }
 
-func TestExecStartErrorAfterStartIsUnknown(t *testing.T) {
-	for _, code := range []string{"invalid_request", "unavailable", "start_failed"} {
+func TestExecErrorAfterEntrypointStarted(t *testing.T) {
+	for _, tc := range []struct {
+		code, output string
+		notStarted   bool
+	}{
+		{"start_failed", "", true},
+		{"start_failed", "stdout", false},
+		{"start_failed", "stderr", false},
+		{"outcome_unknown", "", false},
+		{"invalid_request", "", false},
+		{"unavailable", "", false},
+	} {
+		var calls atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
 			w.Header().Set("Content-Type", "application/x-ndjson")
-			_, _ = fmt.Fprintln(w, `{"type":"started","execution_id":"rex_12345678"}`)
-			_, _ = fmt.Fprintf(w, `{"type":"error","execution_id":"rex_12345678","error_code":%q,"message":"failed"}`+"\n", code)
+			_, _ = fmt.Fprintln(w, `{"type":"started","execution_id":"rex_12345678","sandbox":"new"}`)
+			_, _ = fmt.Fprintln(w, `{"type":"heartbeat"}`)
+			if tc.output != "" {
+				_, _ = fmt.Fprintf(w, `{"type":%q,"execution_id":"rex_12345678","data_base64":"YQ=="}`+"\n", tc.output)
+			}
+			_, _ = fmt.Fprintf(w, `{"type":"error","execution_id":"rex_12345678","error_code":%q,"message":"failed"}`+"\n", tc.code)
 		}))
-		_, err := New(server.URL, "secret").Exec(t.Context(), ExecRequest{Argv: []string{"true"}}, ExecOptions{})
+		_, err := New(server.URL, "secret").Exec(t.Context(), ExecRequest{Argv: []string{"true"}, Cwd: "missing"}, ExecOptions{})
 		server.Close()
 		var start *RuntimeStartError
-		if !IsRuntimeOutcomeUnknown(err) || errors.As(err, &start) {
-			t.Fatalf("%s after start = %T %v", code, err, err)
+		var unknown *RuntimeOutcomeUnknownError
+		if calls.Load() != 1 {
+			t.Fatalf("%+v: got %d requests", tc, calls.Load())
 		}
+		if tc.notStarted {
+			if IsRuntimeOutcomeUnknown(err) || !errors.As(err, &start) || start.Code != tc.code ||
+				start.Message != "failed" || start.ExecutionID != "rex_12345678" || start.StatusCode != nil {
+				t.Fatalf("%+v: want confirmed start failure, got %T %v", tc, err, err)
+			}
+		} else if !errors.As(err, &unknown) || unknown.ExecutionID != "rex_12345678" || errors.As(err, &start) {
+			t.Fatalf("%+v: want unknown outcome, got %T %v", tc, err, err)
+		}
+	}
+}
+
+func TestExecDepsUnknownBeforeStarted(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = fmt.Fprintln(w, `{"type":"error","execution_id":"rex_12345678","error_code":"outcome_unknown","message":"sandbox setup interrupted"}`)
+	}))
+	defer server.Close()
+	_, err := New(server.URL, "secret").Exec(t.Context(), ExecRequest{
+		Command: "true", Workspace: RuntimeWorkspace{DepsFSID: "A"},
+	}, ExecOptions{})
+	var unknown *RuntimeOutcomeUnknownError
+	if !errors.As(err, &unknown) || unknown.ExecutionID != "rex_12345678" || !strings.Contains(err.Error(), "sandbox setup interrupted") {
+		t.Fatalf("error = %T %v", err, err)
+	}
+}
+
+func TestExecDependencyAdmission(t *testing.T) {
+	const unavailable = `{"code":"PUBLISHED_FS_UNAVAILABLE","error":"published filesystem unavailable"}`
+	const missing = `{"code":"PUBLISHED_FS_NOT_FOUND","error":"gone"}`
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		deps   string
+		want   string
+	}{
+		{"trusted", 503, unavailable, "A", "PUBLISHED_FS_UNAVAILABLE"},
+		{"different reason", 503, strings.Replace(unavailable, "published filesystem unavailable", "pool unavailable", 1), "A", "PUBLISHED_FS_UNAVAILABLE"},
+		{"missing version", 404, missing, "A", "PUBLISHED_FS_NOT_FOUND"},
+		{"denied", 403, `{"error":"scoped token cannot access published filesystem"}`, "A", "http_error"},
+		{"scoped mount", 403, `{"error":"fs access denied"}`, "A", "http_error"},
+		{"unsupported provider", 400, `{"code":"invalid_request","error":"deps_fs_id unsupported"}`, "A", "invalid_request"},
+		{"missing endpoint", 404, "", "A", "disabled"},
+		{"no deps", 503, unavailable, "", "unknown"},
+		{"gateway", 503, `{"code":"upstream_error","error":"service unavailable"}`, "A", "unknown"},
+		{"wrong status", 502, unavailable, "A", "unknown"},
+		{"wrong case", 503, `{"Code":"PUBLISHED_FS_UNAVAILABLE","Error":"no"}`, "A", "unknown"},
+		{"invalid UTF-8", 503, strings.Replace(unavailable, "published", "\xff", 1), "A", "unknown"},
+		{"empty reason", 503, `{"code":"PUBLISHED_FS_UNAVAILABLE","error":""}`, "A", "unknown"},
+		{"missing reason", 503, `{"code":"PUBLISHED_FS_UNAVAILABLE"}`, "A", "unknown"},
+		{"oversized", 503, unavailable + strings.Repeat(" ", maxRuntimeFrameBytes), "A", "unknown"},
+		{"truncated", 503, unavailable[:len(unavailable)-1], "A", "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer s.Close()
+			_, err := New(s.URL, "consumer").Exec(t.Context(), ExecRequest{
+				Argv: []string{"true"}, Workspace: RuntimeWorkspace{DepsFSID: tc.deps},
+			}, ExecOptions{})
+			if calls.Load() != 1 {
+				t.Fatalf("submissions = %d", calls.Load())
+			}
+			switch tc.want {
+			case "unknown":
+				if !IsRuntimeOutcomeUnknown(err) {
+					t.Fatalf("expected unknown outcome, got %T %v", err, err)
+				}
+			case "disabled":
+				if !errors.Is(err, ErrRuntimeNotEnabled) {
+					t.Fatalf("expected disabled runtime, got %v", err)
+				}
+			default:
+				var start *RuntimeStartError
+				if !errors.As(err, &start) || start.Code != tc.want || start.Message == "" || !strings.Contains(tc.body, start.Message) {
+					t.Fatalf("expected %s with original reason, got %T %v", tc.want, err, err)
+				}
+				if start.StatusCode == nil || *start.StatusCode != tc.status {
+					t.Fatalf("expected HTTP %d on %s", tc.status, start.Code)
+				}
+			}
+		})
 	}
 }
 
@@ -396,6 +580,8 @@ func TestExecHTTPFailureClassification(t *testing.T) {
 		var start *RuntimeStartError
 		if IsRuntimeOutcomeUnknown(err) != tc.unknown || errors.As(err, &start) == tc.unknown {
 			t.Errorf("status %d: error = %T %v", tc.status, err, err)
+		} else if !tc.unknown && (start.StatusCode == nil || *start.StatusCode != tc.status) {
+			t.Errorf("expected HTTP %d even without a response body", tc.status)
 		}
 	}
 }
@@ -601,7 +787,7 @@ func TestExecObservationFailureDoesNotAbortCancellation(t *testing.T) {
 					frame := "not json\n"
 					switch mode {
 					case "contradictory":
-						frame = "{\"type\":\"error\",\"execution_id\":\"rex_12345678\",\"error_code\":\"start_failed\",\"message\":\"failed after start\"}\n"
+						frame = "{\"type\":\"error\",\"execution_id\":\"rex_12345678\",\"error_code\":\"invalid_request\",\"message\":\"failed after start\"}\n"
 					case "frame":
 						frame = "{\"type\":\"exit\",\"execution_id\":\"rex_other000\",\"exit_code\":0,\"duration_ms\":1}\n"
 					case "base64":

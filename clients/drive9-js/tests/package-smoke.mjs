@@ -1,9 +1,36 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const require = createRequire(import.meta.url);
+
+test("exec examples compile against the built SDK with exact optional properties", () => {
+  function example(path, heading) {
+    const section = readFileSync(new URL(path, import.meta.url), "utf8").split(heading)[1];
+    return section.split("```typescript\n")[1].split("```")[0];
+  }
+  const source = [
+    example("../README.md", "### Remote exec"),
+    example("../../../docs/guides/runtime-exec.md", "## TypeScript SDK"),
+    'await client.exec({ command: "true", sandbox: undefined, workspace: { deps_fs_id: undefined } });',
+  ].join("\n");
+  const file = fileURLToPath(new URL("exec-examples.mts", import.meta.url));
+  const options = {
+    strict: true, exactOptionalPropertyTypes: true, noEmit: true, skipLibCheck: true,
+    module: ts.ModuleKind.NodeNext, target: ts.ScriptTarget.ES2022, types: ["node"],
+  };
+  const host = ts.createCompilerHost(options);
+  const getSourceFile = host.getSourceFile;
+  host.getSourceFile = (path, ...args) => path === file
+    ? ts.createSourceFile(file, source, options.target)
+    : getSourceFile(path, ...args);
+  const diagnostics = ts.getPreEmitDiagnostics(ts.createProgram([file], options, host));
+  assert.equal(diagnostics.length, 0, ts.formatDiagnostics(diagnostics, host));
+});
 
 // Exercise the published entry points together. Unit tests importing src cannot
 // catch duplicated error classes when the SDK and adapter are bundled separately.

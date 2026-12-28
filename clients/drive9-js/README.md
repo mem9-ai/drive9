@@ -197,19 +197,19 @@ Environment variables `DRIVE9_SERVER` or `DRIVE9_BASE` and `DRIVE9_API_KEY` take
 
 ### Remote exec
 
-When the server enables it, `exec` runs a command in a sandbox with the
-workspace mounted at `/workspace` and streams its output:
+When enabled, `exec` runs a remote command and streams its output. The server
+can use a lightweight executor or a sandbox with the drive at `/workspace`:
 
 ```typescript
-import { Client, isRuntimeBusy, isRuntimeOutcomeUnknown } from "drive9";
+import { Client, RuntimeStartError, isRuntimeBusy, isRuntimeOutcomeUnknown } from "drive9";
 
 const client = Client.defaultClient();
 try {
   const result = await client.exec(
     { command: "npm ci && npm test", workspace: { root: "/repo" } },
     {
-      onStdout: chunk => process.stdout.write(chunk),
-      onStderr: chunk => process.stderr.write(chunk),
+      onStdout: chunk => { process.stdout.write(chunk); },
+      onStderr: chunk => { process.stderr.write(chunk); },
     },
   );
   process.exitCode = result.exitCode; // nonzero is a normal result
@@ -218,18 +218,46 @@ try {
     // Nothing started; retry after error.retryAfterMs.
   } else if (isRuntimeOutcomeUnknown(error)) {
     // The command may have run. Check the workspace; do not resubmit blindly.
+  } else if (error instanceof RuntimeStartError && error.statusCode === 403) {
+    // The server refused access before the command started.
+    console.error(error.code, error.message);
   }
   throw error;
 }
 ```
 
+To use tools from a read-only Published FS, pass its ID on a Main client.
+Only AgentCore supports dependencies. Omit `sandbox` to use the server default.
+Omit `deps_fs_id` or set it to `undefined` to run without dependencies.
+
+```typescript
+await client.exec({
+  command: "tmux -V",
+  sandbox: "agentcore",
+  workspace: { root: "/tidb-link/sessions/session-a", deps_fs_id: "tools-v1" },
+  timeout_ms: 30000,
+});
+```
+
+A Layer-bound client or `workspace.layer_id` conflicts with `deps_fs_id`.
+Use an owner key for the consuming drive. Inspect `RuntimeStartError.code`
+and `.message` for dependency refusals and MANIFEST diagnostics. The optional
+`.statusCode` identifies HTTP rejections even when the server omits a code.
+It is `undefined` for local validation and streamed errors. Only a confirmed
+`PUBLISHED_FS_UNAVAILABLE` refusal on a dependency request makes a 503 a
+start error. A generic 503 leaves the outcome unknown. The SDK never retries exec.
+
 - `command` runs through `/bin/sh -c`; use `argv` to skip the shell.
 - The whole drive is at `/workspace`; the command starts in
   `/workspace/<workspace.root>` and `cwd` is relative to that. Only
   `/workspace` persists.
-- Consecutive commands on the same workspace reuse a warm sandbox
-  (`result.sandbox === "warm"`), so installed packages survive between them;
-  processes do not. Pass `fresh: true` to start over in a new sandbox.
+- AgentCore creates a new session for each command. Pass the dependency ID
+  on every call that needs it. On providers that support reuse, `"warm"`
+  indicates a reused sandbox and `fresh: true` requests a new one.
+- AgentCore's `onStarted` acknowledges its entrypoint. A matching
+  `start_failed` terminal frame with no user output means the user process
+  never started and cleanup succeeded. If output contradicts that frame or
+  the server reports `outcome_unknown`, the SDK reports an unknown outcome.
 - Pass `signal` to cancel; a resolved cancel means the server confirmed the
   command stopped and the workspace drained.
 - `runtimeCapabilities()` reports limits such as `max_timeout_ms` and

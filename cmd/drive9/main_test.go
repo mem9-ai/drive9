@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -94,6 +96,8 @@ func TestDispatchLongHelpFlagShowsUsage(t *testing.T) {
 		"journal <new|append|cat|find|verify>",
 		"region list [--json] [--manifest-url URL]",
 		"profile show [profile]",
+		"--sandbox PROVIDER",
+		"--deps ID",
 		"mount [flags] [:/remote|s3://bucket/prefix/|gs://bucket/prefix/|az://container/prefix/] <mountpoint>",
 		"mount drain [--timeout duration] [--json] <mountpoint>",
 		"mount status [--json] <mountpoint>",
@@ -180,6 +184,9 @@ func TestDispatchHelpCommandShowsVisualTreeHelp(t *testing.T) {
 		"--parallel-read-concurrency N",
 		"--local-only PATTERN",
 		"--local-only-gitignore-aware PATTERN",
+		"--sandbox PROVIDER",
+		"--deps ID",
+		"drive9 exec --sandbox agentcore --deps tools-v1 -- tmux -V",
 		"--layer REF",
 		"--perf-cpu-interval DURATION",
 		"drive9 mount drain [--timeout duration] [--json] <mountpoint>",
@@ -275,6 +282,8 @@ func TestDispatchHelpCommandPlainShowsClassicUsage(t *testing.T) {
 	for _, want := range []string{
 		"usage: drive9 <command> [arguments]",
 		"help [--plain] [--no-pager] [--color=auto|always|never]",
+		"--sandbox PROVIDER",
+		"--deps ID",
 		"-h, -help, --help",
 	} {
 		if !strings.Contains(stderr, want) {
@@ -987,6 +996,35 @@ func TestDispatchProfileVerbReachesHandler(t *testing.T) {
 		if gotArgs[i] != want[i] {
 			t.Fatalf("args[%d] = %q, want %q", i, gotArgs[i], want[i])
 		}
+	}
+}
+
+func TestDispatchExecKeepsManifestDiagnostic(t *testing.T) {
+	if os.Getenv("GO_WANT_EXEC_MANIFEST_HELPER") == "1" {
+		dispatch("exec", []string{"-w", "/", "--sandbox", "agentcore", "--deps", "tools-v1", "--", "tmux", "-V"})
+		return
+	}
+	const message = `MANIFEST line 3: source not found "bin/usage quota"`
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"type": "error", "execution_id": "rex_12345678", "error_code": "start_failed", "message": message,
+		})
+	}))
+	defer endpoint.Close()
+	home := t.TempDir()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDispatchExecKeepsManifestDiagnostic$")
+	cmd.Env = []string{
+		"GO_WANT_EXEC_MANIFEST_HELPER=1", "HOME=" + home, "USERPROFILE=" + home,
+		"DRIVE9_SERVER=" + endpoint.URL, "DRIVE9_API_KEY=test-key",
+	}
+	_, err := cmd.Output()
+	exit, ok := err.(*exec.ExitError)
+	if !ok || exit.ExitCode() != 1 {
+		t.Fatalf("exec returned %v, want exit status 1", err)
+	}
+	if !strings.Contains(string(exit.Stderr), message) {
+		t.Fatalf("exec stderr = %q, want %q", exit.Stderr, message)
 	}
 }
 

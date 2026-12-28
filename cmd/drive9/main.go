@@ -18,7 +18,7 @@
 //	git     git-aware drive9 workflows
 //	region list provisioning regions
 //	profile show mount profile configuration
-//	exec    run a command in a sandbox with the workspace mounted at /workspace
+//	exec    run a command remotely with the workspace at /workspace
 //	mount   mount drive9 as a local filesystem, or mount vault secrets
 //	umount  unmount a drive9 local mount
 //	mcp     run a stdio Model Context Protocol (MCP) server for AI agents
@@ -492,7 +492,9 @@ func fatal(cmd string, err error) {
 		return
 	}
 	msg := err.Error()
-	if strings.Contains(strings.ToLower(msg), "usage quota") {
+	// A MANIFEST path in a streamed start failure can itself contain "usage quota".
+	start, _ := err.(*client.RuntimeStartError)
+	if (start == nil || start.StatusCode != nil) && strings.Contains(strings.ToLower(msg), "usage quota") {
 		if m := cli.QuotaExceededMessageForCurrentContext(); m != "" {
 			msg = m
 		}
@@ -546,8 +548,8 @@ func usage(code int) {
 			"                         restore a drive9 pack archive to a local overlay\n"+
 			"  profile show [profile]\n"+
 			"                         print mount profile configuration\n"+
-			"  exec [flags] [--] command [arg...] | 'shell line'\n"+
-			"                         run a command in a sandbox with the workspace at /workspace\n"+
+			"  exec [--sandbox PROVIDER] [--deps ID] [flags] [--] command [arg...] | 'shell line'\n"+
+			"                         run remotely with the workspace at /workspace (deps: Main, AgentCore only)\n"+
 			"  mount [flags] [:/remote|s3://bucket/prefix/|gs://bucket/prefix/|az://container/prefix/] <mountpoint>\n"+
 			"                         mount drive9 or an object prefix (background FUSE by default)\n"+
 			"  mount drain [--timeout duration] [--json] <mountpoint>\n"+

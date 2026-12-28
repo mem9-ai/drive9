@@ -752,18 +752,21 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 		{
 			Name:    "exec",
 			Args:    "[flags] [--] command [arg...] | 'shell line'",
-			Summary: "run a command in a sandbox with your drive at /workspace",
+			Summary: "run a command remotely with your drive at /workspace",
 			Flags: []visualHelpFlag{
 				{Name: "-w, --workspace PATH", Desc: "Drive9 directory to run in; default: where you are in a local mount, else the drive root"},
 				{Name: "-C, --cwd DIR", Desc: "subdirectory of the workspace to run in"},
 				{Name: "-e, --env KEY[=VALUE]", Desc: "set a variable; KEY alone copies it from here; repeatable"},
 				{Name: "-t, --timeout DURATION", Desc: "stop the command after DURATION"},
 				{Name: "--fresh", Desc: "start in a new sandbox instead of reusing the warm one"},
+				{Name: "--sandbox PROVIDER", Desc: "select a sandbox provider (e.g. agentcore)"},
+				{Name: "--deps ID", Desc: "use a read-only Published FS (Main, AgentCore only)"},
 				{Name: "--layer REF", Desc: "use a LayerFS layer view (layer ID, name, or tag:key=value)"},
 				{Name: "--read-only", Desc: "mount the workspace read-only"},
 				{Name: "-v, --verbose", Desc: "show sandbox, working directory, and duration"},
 			},
 			Examples: []visualHelpExample{
+				{Command: "drive9 exec --sandbox agentcore --deps tools-v1 -- tmux -V", Desc: "use tools from a Published FS"},
 				{Command: "cd ~/drive9/repo && drive9 exec npm test", Desc: "inside a mount: uploads local changes, runs in the same directory"},
 				{Command: "drive9 exec -w repo 'npm ci && npm test'", Desc: "a single quoted argument runs through sh -c"},
 			},

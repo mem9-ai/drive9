@@ -1,4 +1,4 @@
-import { clientFetch, UnsupportedInLayerViewError, InvalidLayerViewRequestError } from "./view.js";
+import { clientFetch, hasActiveLayerView, UnsupportedInLayerViewError, InvalidLayerViewRequestError } from "./view.js";
 const MAX_RUNTIME_FRAME_BYTES = 1 << 20;
 const RUNTIME_CANCEL_TIMEOUT_MS = 20_000;
 
@@ -10,6 +10,8 @@ export interface RuntimeWorkspace {
   root?: string;
   /** Selects one LayerFS view of the workspace. */
   layer_id?: string;
+  /** Selects one read-only Published FS on the main view. */
+  deps_fs_id?: string | undefined;
   read_only?: boolean;
 }
 
@@ -27,6 +29,8 @@ export interface ExecRequest {
   timeout_ms?: number;
   /** Start in a new sandbox instead of reusing the warm one. */
   fresh?: boolean;
+  /** Selects a sandbox provider (for example "agentcore"). */
+  sandbox?: string | undefined;
 }
 
 export interface ExecStarted {
@@ -39,6 +43,7 @@ export interface ExecStarted {
 
 export interface ExecOptions {
   signal?: AbortSignal;
+  /** The entrypoint has started. The user's command may still fail to launch. */
   onStarted?: (event: ExecStarted) => void | Promise<void>;
   onStdout?: (chunk: Uint8Array) => void | Promise<void>;
   onStderr?: (chunk: Uint8Array) => void | Promise<void>;
@@ -81,9 +86,13 @@ export class RuntimeExecutionError extends Error {
 }
 
 export class RuntimeStartError extends RuntimeExecutionError {
-  constructor(code: string, message: string, executionId = "", options?: ErrorOptions) {
+  /** HTTP rejection status. Undefined for local validation and NDJSON error frames. */
+  readonly statusCode?: number;
+
+  constructor(code: string, message: string, executionId = "", options?: ErrorOptions & { statusCode?: number }) {
     super(code, message, executionId, options);
     this.name = "RuntimeStartError";
+    this.statusCode = options?.statusCode;
   }
 }
 
@@ -158,7 +167,7 @@ interface WireFrame {
 }
 
 export async function exec(client: RuntimeClient, input: ExecRequest, options: ExecOptions = {}): Promise<ExecResult> {
-  const { command, argv, ...rest } = input;
+  const { command, argv, cwd, env, timeout_ms, fresh, sandbox: provider, workspace = {}, ...extra } = input;
   if (command !== undefined && argv !== undefined) {
     throw new RuntimeStartError("invalid_request", "set either argv or command, not both");
   }
@@ -166,10 +175,40 @@ export async function exec(client: RuntimeClient, input: ExecRequest, options: E
   if (!resolvedArgv || resolvedArgv.length === 0) {
     throw new RuntimeStartError("invalid_request", "a command is required");
   }
-  const body = { ...rest, argv: resolvedArgv, workspace: rest.workspace ?? {} };
+  if (!isObject(workspace)) {
+    throw new RuntimeStartError("invalid_request", "workspace must be an object");
+  }
+  if ("deps_layer_id" in input || "deps_layer_id" in workspace) {
+    throw new RuntimeStartError("invalid_request", "deps_layer_id is no longer supported; use workspace.deps_fs_id");
+  }
+  // Snapshot each field once so getters and custom toJSON cannot change the validated selection.
+  const { root, layer_id, deps_fs_id, read_only, ...workspaceExtra } = workspace;
+  // Go's JSON decoder folds case, but only the exact field participates in dependency admission.
+  const depsKey = /^deps_fs_id$/iu;
+  if (Object.keys(extra).some(key => /^workspace$/iu.test(key) || (key !== "deps_fs_id" && depsKey.test(key))) ||
+      Object.keys(workspaceExtra).some(key => depsKey.test(key))) {
+    throw new RuntimeStartError("invalid_request", "use the exact lowercase field workspace.deps_fs_id");
+  }
+  if (provider !== undefined && (typeof provider !== "string" || !provider || provider.trim() !== provider || provider.startsWith("-"))) {
+    throw new RuntimeStartError("invalid_request", "sandbox must be a non-empty provider name");
+  }
+  if (deps_fs_id !== undefined) {
+    if (typeof deps_fs_id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(deps_fs_id)) {
+      throw new RuntimeStartError("invalid_request", "workspace.deps_fs_id must be a valid Published FS ID");
+    }
+    if (hasActiveLayerView(client) || (layer_id !== undefined && layer_id !== "")) {
+      throw new RuntimeStartError("invalid_request", "workspace.deps_fs_id requires the main view and cannot be combined with layer_id");
+    }
+  }
+  // Keep extra fields for server validation, including misspelled constraints.
+  const body = {
+    ...extra, toJSON: undefined, argv: resolvedArgv, cwd, env, timeout_ms, fresh, sandbox: provider,
+    workspace: { ...workspaceExtra, toJSON: undefined, root, layer_id, deps_fs_id, read_only },
+  };
+  const endpoint = `${client.baseUrl}/v1/runtime/exec`;
   let response: Response;
   try {
-    response = await clientFetch(client, `${client.baseUrl}/v1/runtime/exec`, {
+    response = await clientFetch(client, endpoint, {
       method: "POST",
       headers: client.authHeaders({ "Content-Type": "application/json", Accept: "application/x-ndjson" }),
       body: JSON.stringify(body),
@@ -180,20 +219,25 @@ export async function exec(client: RuntimeClient, input: ExecRequest, options: E
     if (error instanceof UnsupportedInLayerViewError || error instanceof InvalidLayerViewRequestError) throw error;
     throw unknownOutcome("runtime request ended before a terminal frame", "", error);
   }
-  if (response.status === 404) throw new RuntimeNotEnabledError();
   if (!response.ok) {
+    const depsResponse = deps_fs_id !== undefined && !response.redirected && response.url === new URL(endpoint).href;
+    if (response.status === 404 && !depsResponse) throw new RuntimeNotEnabledError();
     const failure = await readRuntimeError(response);
-    // Only a 4xx rejection proves the command never ran; a 3xx (a proxy may
-    // have redirected an accepted POST) or a 5xx (for example a gateway
-    // 502/504 after the server accepted the request) is unknown.
-    if (response.status < 400 || response.status >= 500 || response.status === 408) {
+    if (response.status === 404 && (failure.code !== "PUBLISHED_FS_NOT_FOUND" || !failure.message)) {
+      throw new RuntimeNotEnabledError();
+    }
+    const depsUnavailable = depsResponse && response.status === 503 && failure.code === "PUBLISHED_FS_UNAVAILABLE" && failure.message !== "";
+    // A gateway error after forwarding a request cannot prove rejection.
+    if (!depsUnavailable && (response.status < 400 || response.status >= 500 || response.status === 408)) {
       throw unknownOutcome(failure.message || `HTTP ${response.status}`);
     }
     if (response.status === 429) {
       const seconds = Number.parseInt(response.headers.get("retry-after") ?? "", 10);
       throw new RuntimeBusyError(failure.message || "too many commands are running", (Number.isFinite(seconds) && seconds > 0 ? seconds : 5) * 1000);
     }
-    throw new RuntimeStartError(failure.code || "http_error", failure.message || `HTTP ${response.status}`);
+    throw new RuntimeStartError(failure.code || "http_error", failure.message || `HTTP ${response.status}`, "", {
+      statusCode: response.status,
+    });
   }
   const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim();
   if (contentType !== "application/x-ndjson" || !response.body) {
@@ -201,6 +245,7 @@ export async function exec(client: RuntimeClient, input: ExecRequest, options: E
   }
 
   let executionId = "";
+  let sawOutput = false;
   let sandbox: RuntimeSandbox | "" = "";
   try {
     for await (const line of runtimeLines(response.body, options.signal)) {
@@ -221,6 +266,7 @@ export async function exec(client: RuntimeClient, input: ExecRequest, options: E
         continue;
       }
       if (kind === "stdout" || kind === "stderr") {
+        sawOutput = true;
         const data = decodeBase64(wire.data_base64 as string);
         try {
           if (kind === "stdout") await options.onStdout?.(data);
@@ -240,15 +286,18 @@ export async function exec(client: RuntimeClient, input: ExecRequest, options: E
         };
       }
       if (kind === "error") {
-        throw terminalError(wire, executionId !== "");
+        throw terminalError(wire, executionId !== "", sawOutput);
       }
     }
   } catch (error) {
     if (error instanceof RuntimeExecutionError || error instanceof RuntimeOutcomeUnknownError) throw error;
     if (options.signal?.aborted && executionId) {
-      throw await runtimeAbortError(client, executionId, error);
+      if (error instanceof RuntimeReadError) throw await runtimeAbortError(client, executionId, error.cause);
+      // A cancel ACK cannot resolve a protocol violation already observed in buffered data.
+      await cancelAfterLostObservation(client, executionId);
     }
-    throw unknownOutcome("runtime stream ended without a valid terminal frame", executionId, error);
+    const cause = error instanceof RuntimeReadError ? error.cause : error;
+    throw unknownOutcome("runtime stream ended without a valid terminal frame", executionId, cause);
   }
   if (options.signal?.aborted && executionId) {
     throw await runtimeAbortError(client, executionId, options.signal.reason);
@@ -304,14 +353,13 @@ export async function cancelRuntimeExecution(client: RuntimeClient, executionId:
   }
 }
 
-// A start-type code after the command started is contradictory; it may have
-// run, so report an unknown outcome instead of a safe-to-retry start failure.
-function terminalError(wire: WireFrame, started: boolean): Error {
+function terminalError(wire: WireFrame, started: boolean, sawOutput: boolean): Error {
   const executionId = wire.execution_id === undefined ? "" : wire.execution_id as string;
   const code = wire.error_code as string;
   const message = wire.message as string;
   if (code === "invalid_request" || code === "unavailable" || code === "start_failed") {
-    if (started) {
+    // AgentCore can confirm start_failed after its entrypoint starts, before user argv runs.
+    if (started && (code !== "start_failed" || sawOutput)) {
       return unknownOutcome(message, executionId, new RuntimeExecutionError(code, message, executionId));
     }
     return new RuntimeStartError(code, message, executionId);
@@ -372,8 +420,7 @@ async function cancelAfterLostObservation(client: RuntimeClient, executionId: st
   try {
     await cancelRuntimeExecution(client, executionId, AbortSignal.timeout(RUNTIME_CANCEL_TIMEOUT_MS));
   } catch {
-    // Callback failure already makes output delivery incomplete. Cancellation
-    // here is best-effort cleanup and cannot upgrade the result from unknown.
+    // Cleanup cannot replace the original observation failure.
   }
 }
 
@@ -386,13 +433,17 @@ async function runtimeAbortError(client: RuntimeClient, executionId: string, cau
   }
 }
 
+class RuntimeReadError extends Error {}
+
 async function* runtimeLines(stream: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<string> {
   const reader = stream.getReader();
   let pending: Uint8Array = new Uint8Array(0);
   let complete = false;
   try {
     while (true) {
-      const { value, done } = await readRuntimeChunk(reader, signal);
+      const { value, done } = await readRuntimeChunk(reader, signal).catch(cause => {
+        throw new RuntimeReadError("runtime stream read failed", { cause });
+      });
       if (done) {
         complete = true;
         break;

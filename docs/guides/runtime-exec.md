@@ -28,13 +28,10 @@ The server must have remote exec enabled. Otherwise the command reports
   become root.
 - **What persists.** Files under `/workspace` are in Drive9 when the command
   exits. Everything else in the sandbox is disposable.
-- **Warm sandboxes.** Commands using a sandbox (same API key) can reuse one
-  sandbox for a while, whichever directory they run in (10 minutes idle by
-  default), so
-  packages you installed and files in `/tmp` are still there for the next
-  command. Processes are not: each command starts with nothing left running
-  from the previous one. `--fresh` starts over in a new sandbox; `-v` shows
-  whether a command got a `new` or `warm` one.
+- **Sandbox lifetime.** AgentCore and Daytona currently start a new session
+  for each command. Pass `--deps` on every command that needs those tools.
+  For providers that support reuse, `--fresh` requests a new sandbox.
+  Use `-v` to see whether the sandbox was `new` or `warm`.
 - **Feedback.** While a command is starting, a terminal shows
   `starting command…`; the line disappears as soon as the command runs.
   Colors are kept when your output is a terminal (`NO_COLOR` is respected).
@@ -86,6 +83,8 @@ command that can modify files.
 | `-e, --env KEY[=VALUE]` | set a variable; `KEY` alone copies it from your environment; repeatable |
 | `-t, --timeout DURATION` | stop the command after this long (the server may cap it) |
 | `--fresh` | start in a new sandbox instead of reusing the warm one |
+| `--sandbox PROVIDER` | select an enabled sandbox provider, or omit for the server default |
+| `--deps ID` | use a read-only Published FS by ID on Main with AgentCore |
 | `--layer REF` | use a LayerFS layer view (layer ID, name, or `tag:key=value`), for example one agent fork |
 | `--read-only` | mount the workspace read-only |
 | `-v, --verbose` | show the executor, working directory, and duration |
@@ -94,19 +93,73 @@ A single argument that contains spaces or shell syntax runs through
 `/bin/sh -c`: `drive9 exec 'cd web && npm test'`. Anything else runs as-is,
 with or without `--`.
 
+## Published FS dependencies
+
+```bash
+drive9 exec --sandbox agentcore --deps tools-v1 -- tmux -V
+```
+
+Replace `tools-v1` with a Published FS ID you can read. The ID starts with an
+ASCII letter or digit and contains up to 64 letters, digits, underscores or
+hyphens. Only AgentCore supports dependencies. If you omit `--sandbox`, the
+server default must support them. Selecting a provider alone still allows
+lightweight execution. The result's `sandbox` reports reuse (`new` or `warm`).
+
+Use Main. An explicit Layer, a Layer inherited from a local mount or a
+Layer-bound SDK client (including Go's `WithPublishedLayer`) conflicts with
+dependencies. In a Layer mount, `-w /repo` explicitly selects the remote
+workspace and skips local uploads. Use an owner key for the consuming drive.
+The workspace root sets the initial directory. It does not restrict access
+to that subtree.
+
+Both SDKs report a `RuntimeStartError` for a missing Published FS
+(`PUBLISHED_FS_NOT_FOUND`), a confirmed `PUBLISHED_FS_UNAVAILABLE` refusal,
+denied access or a pre-start MANIFEST deployment failure. Keep the message
+for details such as the MANIFEST line and path.
+
+On AgentCore, `started` acknowledges the trusted entrypoint. If the requested
+working directory is missing, the next terminal frame can be `start_failed`.
+With the same execution ID and no user output, this confirms that the user
+process never started and cleanup succeeded. Both SDKs return a
+`RuntimeStartError` with that execution ID. A heartbeat is harmless.
+
+Earlier stdout or stderr contradicts that failure. A mismatched ID, an
+`outcome_unknown` frame (including a cleanup failure), a generic gateway
+failure or a lost terminal frame also leaves the outcome unknown. If you
+requested cancellation and the stream ended without a terminal frame, a
+confirmed stop and drain counts as cancellation. That confirmation cannot
+override a protocol error the client already observed. Check the workspace
+before resubmitting. The clients never retry exec.
+
+For HTTP rejections, read `RuntimeStartError.StatusCode` in Go or
+`RuntimeStartError.statusCode` in TypeScript. For example, a 403 can carry
+only a message and use the SDK fallback code `http_error`. Local validation
+and streamed errors (including MANIFEST failures) have no HTTP rejection
+status, so the field is `nil` in Go and `undefined` in TypeScript.
+
 ## Go SDK
+
+An empty `DepsFSID` omits the field. If the command requires dependencies,
+check that the configured ID is nonempty before calling `Exec`.
 
 ```go
 result, err := c.Exec(ctx, client.ExecRequest{
-    Command:   "go test ./...",           // or Argv: []string{"go", "test", "./..."}
-    Workspace: client.RuntimeWorkspace{Root: "/repo"},
+    Command:   "tmux -V", // or Argv: []string{"tmux", "-V"}
+    Sandbox:   "agentcore",
+    Workspace: client.RuntimeWorkspace{Root: "/tidb-link/sessions/session-a", DepsFSID: "tools-v1"},
+    TimeoutMS: 30000,
 }, client.ExecOptions{Stdout: os.Stdout, Stderr: os.Stderr})
+var start *client.RuntimeStartError
 switch {
 case client.IsRuntimeBusy(err):
     // Too many commands are running; nothing started. Retry later.
 case client.IsRuntimeOutcomeUnknown(err):
     // The command may have run. Reconcile instead of resubmitting.
-case err == nil:
+case errors.As(err, &start) && start.StatusCode != nil:
+    fmt.Println("HTTP", *start.StatusCode, start.Code, start.Message)
+case err != nil:
+    fmt.Println(err)
+default:
     fmt.Println("exit", result.ExitCode, "sandbox", result.Sandbox)
 }
 ```
@@ -115,10 +168,15 @@ case err == nil:
 
 ```typescript
 const result = await client.exec(
-  { command: "npm test", workspace: { root: "/repo" } },
   {
-    onStdout: chunk => process.stdout.write(chunk),
-    onStderr: chunk => process.stderr.write(chunk),
+    command: "tmux -V",
+    sandbox: "agentcore",
+    workspace: { root: "/tidb-link/sessions/session-a", deps_fs_id: "tools-v1" },
+    timeout_ms: 30000,
+  },
+  {
+    onStdout: chunk => { process.stdout.write(chunk); },
+    onStderr: chunk => { process.stderr.write(chunk); },
   },
 );
 ```
