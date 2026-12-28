@@ -1955,3 +1955,115 @@ func TestWritebackMtimeOrderingAcrossRAMSpillAndStreaming(t *testing.T) {
 		})
 	}
 }
+
+type readGateAndFailWriteFS struct {
+	inofs.BaseFS
+	mem           *inofs.MemFS
+	readAfterBase chan struct{}
+	readResume    chan struct{}
+	readGateOnce  sync.Once
+	failWrites    atomic.Bool
+}
+
+func (g *readGateAndFailWriteFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+	n, err := g.mem.ReadAt(ctx, ino, off, dst)
+	if err == nil {
+		g.readGateOnce.Do(func() {
+			close(g.readAfterBase)
+			<-g.readResume
+		})
+	}
+	return n, err
+}
+
+func (g *readGateAndFailWriteFS) WriteSegments(ctx context.Context, ino uint64, segs []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
+	if g.failWrites.Load() {
+		return inofs.Attr{}, inofs.ErrAgain
+	}
+	return g.mem.WriteSegments(ctx, ino, segs, expectedSize)
+}
+
+func TestReadAtPreservesPreFetchTruncateFloorAcrossPartialFlushFailure(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	gate := &readGateAndFailWriteFS{
+		BaseFS:        inofs.BaseFS{Inner: mem},
+		mem:           mem,
+		readAfterBase: make(chan struct{}),
+		readResume:    make(chan struct{}),
+	}
+	var resumeOnce sync.Once
+	resumeRead := func() { resumeOnce.Do(func() { close(gate.readResume) }) }
+	t.Cleanup(resumeRead)
+
+	// 1. Seed 16 KiB of 'A'.
+	seedAttr, sf, err := mem.Create(ctx, inofs.RootIno, "trunc-read-race.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("seed create: %v", err)
+	}
+	if _, err := sf.WriteAt(ctx, 0, bytes.Repeat([]byte("A"), 16<<10)); err != nil {
+		t.Fatalf("seed write: %v", err)
+	}
+	_ = sf.Release(ctx)
+
+	wb, err := New(gate, Config{
+		Policy:              PolicyWriteBack,
+		FlushInterval:       time.Hour,
+		FlushDebounce:       time.Hour,
+		StreamingChunkBytes: -1,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+	// Shrink to 4096, then write 2048 bytes of 'B' at offset 6144 (leaving zero hole [4096, 6144)).
+	floor := int64(4096)
+	if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &floor}); err != nil {
+		t.Fatalf("SetAttr(4096): %v", err)
+	}
+	if _, err := wb.WriteAt(ctx, seedAttr.Ino, 6144, bytes.Repeat([]byte("B"), 2048)); err != nil {
+		t.Fatalf("WriteAt(6144): %v", err)
+	}
+
+	// 2. Start ReadAt(0, 8192); pause right after Inner.ReadAt copies stale pre-shrink 'A' bytes.
+	readBuf := make([]byte, 8192)
+	type readResult struct {
+		n   int
+		err error
+	}
+	readCh := make(chan readResult, 1)
+	go func() {
+		n, rerr := wb.ReadAt(ctx, seedAttr.Ino, 0, readBuf)
+		readCh <- readResult{n: n, err: rerr}
+	}()
+
+	select {
+	case <-gate.readAfterBase:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Inner.ReadAt to copy pre-shrink bytes")
+	}
+
+	// 3. Let flush apply remote shrink (SetAttr(4096) succeeds), then fail WriteSegments with ErrAgain
+	//    so rollback leaves buf.hasTruncate=false (remote already shrunk).
+	gate.failWrites.Store(true)
+	if err := wb.Drain(ctx); !errors.Is(err, inofs.ErrAgain) {
+		t.Fatalf("Drain partial failure = %v, want ErrAgain", err)
+	}
+
+	// 4. Resume ReadAt: [0, 4096) must be 'A', [4096, 6144) MUST be zeros (never stale 'A'), [6144, 8192) 'B'.
+	resumeRead()
+	res := <-readCh
+	if res.err != nil || res.n != 8192 {
+		t.Fatalf("ReadAt = (%d, %v), want (8192, nil)", res.n, res.err)
+	}
+	if !bytes.Equal(readBuf[:4096], bytes.Repeat([]byte("A"), 4096)) {
+		t.Fatal("prefix [0, 4096) mismatch")
+	}
+	if !bytes.Equal(readBuf[4096:6144], make([]byte, 2048)) {
+		t.Fatalf("gap [4096, 6144) leaked stale bytes: %q", readBuf[4096:4112])
+	}
+	if !bytes.Equal(readBuf[6144:8192], bytes.Repeat([]byte("B"), 2048)) {
+		t.Fatal("tail [6144, 8192) mismatch")
+	}
+}

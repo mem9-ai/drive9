@@ -599,7 +599,7 @@ passed_count=0
 ran_count=0
 notrun_count=0
 if command -v python3 >/dev/null 2>&1; then
-    read -r ran_count passed_count notrun_count failed_count <<<"$(python3 - "$CHECK_LOG" "$SUMMARY_JSON" "$check_rc" "$XFSTESTS_DIR" \
+    summary_counts="$(python3 - "$CHECK_LOG" "$SUMMARY_JSON" "$check_rc" "$XFSTESTS_DIR" \
         "$XFSTESTS_DURABILITY" "$XFSTESTS_PROFILE" "$has_scratch_flag" "$RESULT_BASE" <<'PY'
 import json
 import sys
@@ -680,7 +680,11 @@ with open(out_path, "w", encoding="utf-8") as fh:
 
 print(len(ran), len(passed), len(notrun), len(failed))
 PY
-)"
+)" || {
+        echo "xfstests_runner: failed to generate summary JSON at $SUMMARY_JSON" >&2
+        exit 1
+    }
+    read -r ran_count passed_count notrun_count failed_count <<<"$summary_counts"
 else
     ran_words="$(grep '^Ran:' "$CHECK_LOG" | sed 's/^Ran://' | tr ' ' '\n' | awk 'NF && !seen[$0]++' || true)"
     notrun_words="$(grep '^Not run:' "$CHECK_LOG" | sed 's/^Not run://' | tr ' ' '\n' | awk 'NF && !seen[$0]++' || true)"
@@ -715,6 +719,11 @@ else
   "result_base": "$RESULT_BASE"
 }
 EOF
+fi
+
+if ! [[ "$ran_count" =~ ^[0-9]+$ && "$passed_count" =~ ^[0-9]+$ && "$notrun_count" =~ ^[0-9]+$ && "$failed_count" =~ ^[0-9]+$ ]]; then
+    echo "xfstests_runner: invalid parsed counts (ran='$ran_count' passed='$passed_count' notrun='$notrun_count' failed='$failed_count')" >&2
+    exit 1
 fi
 
 if [ "$check_rc" -ne 0 ] || [ "$failed_count" -ne 0 ]; then

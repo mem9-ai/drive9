@@ -929,6 +929,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("--small-file-size must be >= 0")
     if args.small_file_count < 0:
         parser.error("--small-file-count must be >= 0")
+    if args.small_file_count > 0 and args.small_file_size == 0:
+        parser.error("--small-file-size must be > 0 when --small-file-count > 0")
     if args.big_file_size == 0 and args.small_file_count == 0:
         parser.error("at least one of --big-file-size or --small-file-count must be > 0")
 

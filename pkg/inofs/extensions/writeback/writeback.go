@@ -2290,7 +2290,8 @@ func (w *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	}
 
 	// Fast path: file was truncated locally below off, so remote bytes >= floor are logically zero.
-	if truncFloor, hasTrunc := buf.effectiveTruncateFloor(); hasTrunc && off >= truncFloor {
+	preTruncFloor, preHasTrunc := buf.effectiveTruncateFloor()
+	if preHasTrunc && off >= preTruncFloor {
 		logicalSize := buf.effectiveDirtySize()
 		if off >= logicalSize {
 			w.mu.Unlock()
@@ -2313,12 +2314,23 @@ func (w *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	buf = w.inodes[resolved]
 	if buf == nil {
 		w.mu.Unlock()
+		if preHasTrunc {
+			// A truncate was pending/in-flight before Inner.ReadAt started and
+			// the flush completed before we re-acquired w.mu. Re-read Inner so
+			// we never return stale pre-shrink remote bytes or miss committed overlays.
+			return w.Inner.ReadAt(ctx, resolved, off, dst)
+		}
 		copy(dst[:baseN], base[:baseN])
 		return baseN, nil
 	}
 
 	remoteEnd := off + int64(baseN)
-	if truncFloor, hasTrunc := buf.effectiveTruncateFloor(); hasTrunc && remoteEnd > truncFloor {
+	truncFloor, hasTrunc := buf.effectiveTruncateFloor()
+	if preHasTrunc && (!hasTrunc || preTruncFloor < truncFloor) {
+		truncFloor = preTruncFloor
+		hasTrunc = true
+	}
+	if hasTrunc && remoteEnd > truncFloor {
 		validBase := max(int64(0), truncFloor-off)
 		if validBase < int64(baseN) {
 			baseN = int(validBase)
