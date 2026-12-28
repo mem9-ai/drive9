@@ -301,31 +301,35 @@ func (c *Client) postTenantPublication(ctx context.Context, tenantID, visibility
 	hc := *c.httpClient
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	redact := strings.NewReplacer(privateKey, "<redacted>", publicKey, "<redacted>")
-	transportError := func(err error) error {
+	transportError := func(outcome, err error) error {
 		safe := &publicationTransportError{message: redact.Replace(err.Error()), cause: err}
-		return fmt.Errorf("%w: %w", ErrPublishOutcomeUnknown, safe)
+		return fmt.Errorf("%w: %w", outcome, safe)
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, transportError(err)
+		return nil, transportError(ErrPublishOutcomeUnknown, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	raw, readErr := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 300 {
-		err := readError(resp)
-		// Proxies may echo request headers in error responses.
-		var status *StatusError
-		if errors.As(err, &status) {
+		var err error
+		if readErr != nil {
+			// Keep the known status and read cause without exposing a partial error body.
+			status := attachPacingHeaders(&StatusError{StatusCode: resp.StatusCode, Message: "incomplete HTTP error response"}, resp.Header)
+			err = transportError(status, readErr)
+		} else {
+			status := statusErrorFromBytes(resp.StatusCode, resp.Header, raw)
 			status.Message = redact.Replace(status.Message)
 			status.Code = redact.Replace(status.Code)
+			err = status
 		}
 		if resp.StatusCode >= 500 {
 			return nil, fmt.Errorf("%w: %w", ErrPublishOutcomeUnknown, err)
 		}
 		return nil, err
 	}
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, transportError(err)
+	if readErr != nil {
+		return nil, transportError(ErrPublishOutcomeUnknown, readErr)
 	}
 	var out AdminTenant
 	if err := json.Unmarshal(raw, &out); err != nil {

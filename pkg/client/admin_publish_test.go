@@ -99,7 +99,8 @@ func TestAdminPublishTenantErrors(t *testing.T) {
 			defer ts.Close()
 			_, err := New(ts.URL, "").AdminPublishTenant(t.Context(), "fs_1", "pub", "priv")
 			var status *StatusError
-			if !errors.As(err, &status) || status.StatusCode != tc.status || status.Code != tc.code || calls.Load() != 1 {
+			if !errors.As(err, &status) || status.StatusCode != tc.status || status.Code != tc.code || status.Message != "denied" ||
+				status.RetryAfter != time.Second || errors.Is(err, ErrPublishOutcomeUnknown) != (tc.status >= 500) || calls.Load() != 1 {
 				t.Fatalf("err=%v calls=%d", err, calls.Load())
 			}
 		})
@@ -271,5 +272,35 @@ func TestAdminSetPublishVisibilityDeadline(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestAdminPublicationInterruptedErrorBody(t *testing.T) {
+	for _, code := range []int{http.StatusConflict, http.StatusServiceUnavailable} {
+		for _, cause := range []error{context.DeadlineExceeded, context.Canceled, io.ErrUnexpectedEOF} {
+			t.Run(fmt.Sprintf("%d/%v", code, cause), func(t *testing.T) {
+				c := New("https://drive9.example.com", "")
+				c.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					reader, writer := io.Pipe()
+					_ = writer.CloseWithError(fmt.Errorf("private-example: %w", cause))
+					return &http.Response{
+						StatusCode: code,
+						Header:     http.Header{"Retry-After": {"3"}},
+						Body:       io.NopCloser(io.MultiReader(strings.NewReader("partial-public-example"), reader)),
+					}, nil
+				})
+				_, err := c.AdminPublishTenant(t.Context(), "fs_1", "public-example", "private-example")
+				var status *StatusError
+				if !errors.As(err, &status) || status.StatusCode != code || status.RetryAfter != 3*time.Second {
+					t.Fatal("lost HTTP status or pacing headers")
+				}
+				if !errors.Is(err, cause) || errors.Is(err, ErrPublishOutcomeUnknown) != (code == http.StatusServiceUnavailable) {
+					t.Errorf("wrong cause or outcome for HTTP %d", code)
+				}
+				if strings.Contains(err.Error()+status.Message, "-example") {
+					t.Error("credential in body read error")
+				}
+			})
+		}
 	}
 }
