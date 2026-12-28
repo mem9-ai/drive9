@@ -150,6 +150,11 @@ impl Node {
     pub fn effective_mtime_ms(&self) -> i64 {
         self.mtime_ms.unwrap_or(self.mtime_ns / 1_000_000)
     }
+    pub fn effective_mtime_secs(&self) -> i64 {
+        self.mtime_ms
+            .map(|ms| ms.div_euclid(1_000))
+            .unwrap_or(self.mtime_ns / 1_000_000_000)
+    }
     pub fn effective_ctime_ms(&self) -> i64 {
         (self.btime_ns / 1_000_000).max(self.effective_mtime_ms())
     }

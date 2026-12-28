@@ -442,7 +442,7 @@ async fn fs_head(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
     h.insert("x-dat9-revision", n.revision.to_string().parse().unwrap());
     h.insert(
         "x-dat9-mtime",
-        (n.mtime_ns / 1_000_000_000).to_string().parse().unwrap(),
+        n.effective_mtime_secs().to_string().parse().unwrap(),
     );
     h.insert(
         "x-dat9-btime",
@@ -503,7 +503,7 @@ async fn fs_stat(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
         "resource_id": n.inode,
         "nlink": 1 + t.alias_count(&p0),
         "revision": n.revision,
-        "mtime": n.mtime_ns / 1_000_000_000,
+        "mtime": n.effective_mtime_secs(),
         "btime": n.btime_ns / 1_000_000_000,
         "content_type": ctype,
         "tags": n.tags,
@@ -526,7 +526,7 @@ async fn fs_stat(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
     let h = resp.headers_mut();
     h.insert(
         "x-dat9-mtime",
-        (n.mtime_ns / 1_000_000_000).to_string().parse().unwrap(),
+        n.effective_mtime_secs().to_string().parse().unwrap(),
     );
     h.insert(
         "x-dat9-btime",
@@ -588,7 +588,7 @@ async fn fs_list(_state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Respons
                 "name": base_name(&c.path),
                 "size": c.size,
                 "isDir": c.is_dir(),
-                "mtime": c.mtime_ns / 1_000_000_000,
+                "mtime": c.effective_mtime_secs(),
                 "revision": c.revision,
                 "mode": c.wire_mode(),
                 "hasMode": true,
@@ -1705,6 +1705,7 @@ async fn fs_find(_state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Respons
             n.size = m.size;
             n.revision = m.revision;
             n.mtime_ns = m.mtime_ns;
+            n.mtime_ms = m.mtime_ms;
             n.tags = m.tags;
         }
         if !name_glob.is_empty() && !glob_match(&name_glob, &base_name(&n.path)) {
@@ -1722,7 +1723,7 @@ async fn fs_find(_state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Respons
         if n.size < minsize || n.size > maxsize {
             continue;
         }
-        let mtime_secs = n.mtime_ns / 1_000_000_000;
+        let mtime_secs = n.effective_mtime_secs();
         if let Some(nt) = newer_than
             && mtime_secs < nt
         {

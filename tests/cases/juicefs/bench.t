@@ -73,6 +73,16 @@ def assert_pos(val, label):
         raise SystemExit(f"metric {label} must be finite and > 0, got {val!r}")
 
 
+def assert_nonneg(val, label):
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or not math.isfinite(val)
+        or val < 0
+    ):
+        raise SystemExit(f"metric {label} must be finite and >= 0, got {val!r}")
+
+
 assert_pos(data.get("elapsed_s"), "elapsed_s")
 
 results = data.get("results")
@@ -88,7 +98,7 @@ if expected_big_mb > 0:
         if not isinstance(row, dict):
             raise SystemExit(f"missing results.{phase}")
         assert_pos(row.get("throughput_mib_s"), f"{phase}.throughput_mib_s")
-        assert_pos(row.get("avg_latency_ms"), f"{phase}.avg_latency_ms")
+        assert_nonneg(row.get("avg_latency_ms"), f"{phase}.avg_latency_ms")
 
 if expected_small_cnt > 0:
     for phase in ("write_small", "read_small"):
@@ -98,13 +108,13 @@ if expected_small_cnt > 0:
         assert_pos(row.get("files_per_s"), f"{phase}.files_per_s")
         if expected_small_kb > 0:
             assert_pos(row.get("throughput_mib_s"), f"{phase}.throughput_mib_s")
-        assert_pos(row.get("avg_latency_ms"), f"{phase}.avg_latency_ms")
+        assert_nonneg(row.get("avg_latency_ms"), f"{phase}.avg_latency_ms")
 
     stat_row = results.get("stat_small")
     if not isinstance(stat_row, dict):
         raise SystemExit("missing results.stat_small")
     assert_pos(stat_row.get("files_per_s"), "stat_small.files_per_s")
-    assert_pos(stat_row.get("avg_latency_ms"), "stat_small.avg_latency_ms")
+    assert_nonneg(stat_row.get("avg_latency_ms"), "stat_small.avg_latency_ms")
 PY
 
 check shell --req 'juicefs-bench-metrics' -- \

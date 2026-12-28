@@ -5447,13 +5447,47 @@ func TestRemoteCommitWriteMtimePropagation(t *testing.T) {
 			t.Fatalf("GetAttr after patch_extent = (%d, %v), want %d", statAfter.Mtime.UnixMilli(), err, mt3.UnixMilli())
 		}
 
+		// 4. Epoch-zero mtime_ms=0 is preserved (not ignored as missing), while omitted mtime_ms keeps cached mtime.
+		mtZero := time.UnixMilli(0)
+		gotZero, err := rfs.WriteSegments(
+			inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mtZero}),
+			attr.Ino,
+			[]inofs.WriteSegment{{Offset: 0, Data: payload3}},
+			&sz3,
+		)
+		if err != nil {
+			t.Fatalf("epoch-zero patch_extent WriteSegments: %v", err)
+		}
+		if gotZero.Mtime.IsZero() || gotZero.Mtime.UnixMilli() != 0 {
+			t.Fatalf("epoch-zero attr.Mtime = %v (ms=%d), want Unix epoch 0", gotZero.Mtime, gotZero.Mtime.UnixMilli())
+		}
+		statZero, err := rfs.GetAttr(ctx, attr.Ino)
+		if err != nil || statZero.Mtime.IsZero() || statZero.Mtime.UnixMilli() != 0 {
+			t.Fatalf("GetAttr after epoch-zero commit = (%v, %v), want Unix epoch 0", statZero.Mtime, err)
+		}
+
+		// Verify V2MetaAttr JSON presence distinction between "mtime_ms":0 and omitted "mtime_ms".
+		var decZero, decOmit client.V2MetaAttr
+		if err := json.Unmarshal([]byte(`{"node_id":"n1","kind":"file","mtime_ms":0}`), &decZero); err != nil {
+			t.Fatalf("unmarshal zero mtime_ms: %v", err)
+		}
+		if !decZero.HasMtimeMs || decZero.MtimeMs != 0 {
+			t.Fatalf("decZero = %+v, want HasMtimeMs=true MtimeMs=0", decZero)
+		}
+		if err := json.Unmarshal([]byte(`{"node_id":"n1","kind":"file"}`), &decOmit); err != nil {
+			t.Fatalf("unmarshal omitted mtime_ms: %v", err)
+		}
+		if decOmit.HasMtimeMs || decOmit.MtimeMs != 0 {
+			t.Fatalf("decOmit = %+v, want HasMtimeMs=false MtimeMs=0", decOmit)
+		}
+
 		mu.Lock()
 		defer mu.Unlock()
-		if len(commitReqs) != 3 {
-			t.Fatalf("commit-write calls = %d, want 3", len(commitReqs))
+		if len(commitReqs) != 4 {
+			t.Fatalf("commit-write calls = %d, want 4", len(commitReqs))
 		}
-		wantModes := []string{client.V2MetaCommitReplaceInline, client.V2MetaCommitPatchInline, client.V2MetaCommitPatchExtent}
-		wantMtimes := []int64{mt1.UnixMilli(), mt2.UnixMilli(), mt3.UnixMilli()}
+		wantModes := []string{client.V2MetaCommitReplaceInline, client.V2MetaCommitPatchInline, client.V2MetaCommitPatchExtent, client.V2MetaCommitPatchExtent}
+		wantMtimes := []int64{mt1.UnixMilli(), mt2.UnixMilli(), mt3.UnixMilli(), 0}
 		for i := range wantModes {
 			if commitReqs[i].Mode != wantModes[i] {
 				t.Fatalf("commitReqs[%d].Mode = %q, want %q", i, commitReqs[i].Mode, wantModes[i])

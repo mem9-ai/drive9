@@ -1882,7 +1882,8 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 		tn := w.tempNodes[existingTemp]
 		buf := w.getOrCreateBufLocked(existingTemp)
 		if int(flags)&os.O_TRUNC != 0 {
-			hadInFlight := !buf.inFlight.isEmpty()
+			_, creating := w.inFlightCreates[existingTemp]
+			hadInFlight := !buf.inFlight.isEmpty() || buf.hasTruncate || buf.inFlightHasTruncate || creating
 			buf.intervals.clear()
 			buf.inFlight.clear()
 			buf.detachActiveSpillLocked()
@@ -1950,7 +1951,8 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 	if _, isTemp := w.tempNodes[resolved]; isTemp {
 		if int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags) {
 			buf := w.getOrCreateBufLocked(resolved)
-			hadInFlight := !buf.inFlight.isEmpty()
+			_, creating := w.inFlightCreates[resolved]
+			hadInFlight := !buf.inFlight.isEmpty() || buf.hasTruncate || buf.inFlightHasTruncate || creating
 			buf.intervals.clear()
 			buf.inFlight.clear()
 			buf.detachActiveSpillLocked()

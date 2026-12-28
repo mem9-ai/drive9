@@ -32,5 +32,8 @@ require --req 'xfstests-installed' --claim 'xfstests-check-installed' -- sh -c '
     done
     exit 1
 '
+if [ "${FUSE_STRICT_PREREQS:-0}" != "1" ]; then
+    require --req 'xfstests-fuse-dev' --claim 'dev-fuse-available' -- sh -c '[ -c /dev/fuse ]'
+fi
 
 check shell --req 'community-xfstests' -- bash "$CASE_DIR/xfstests_runner.sh"

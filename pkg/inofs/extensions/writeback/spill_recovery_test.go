@@ -1773,7 +1773,7 @@ func TestSpillBackpressureFastFailCancelAndCloseAll(t *testing.T) {
 		}
 
 		waitCtx, cancel := context.WithCancel(ctx)
-		entered := make(chan struct{})
+		entered := make(chan struct{}, 1)
 		done := make(chan error, 1)
 		go func() {
 			done <- st.reserveCtx(waitCtx, 128*1024, true, func() {

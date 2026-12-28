@@ -1391,3 +1391,50 @@ func TestPosixRejectsACLXattrs(t *testing.T) {
 		}
 	}
 }
+
+func TestPosixNonOwnerTruncateWithKernelMtimeAllowed(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	pfs := New(mem, Config{SpillDir: t.TempDir()})
+	t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+	rootCtx := inofs.WithCaller(ctx, 0, 0)
+	dirMode := uint32(0o777)
+	if _, err := pfs.SetAttr(rootCtx, inofs.RootIno, inofs.SetAttrRequest{Mode: &dirMode}); err != nil {
+		t.Fatalf("chmod root: %v", err)
+	}
+
+	ownerCtx := inofs.WithCaller(ctx, 99, 99)
+	writerCtx := inofs.WithCaller(ctx, 100, 99)
+	fAttr, fh, err := pfs.Create(ownerCtx, inofs.RootIno, "shared-trunc.txt", 0o660, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := fh.WriteAt(ownerCtx, 0, []byte("0123456789")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_ = fh.Release(ownerCtx)
+
+	// Linux FUSE with FUSE_CAP_WRITEBACK_CACHE sends Size + explicit Mtime (no MTIME_NOW)
+	// on ftruncate. Non-owner with write access must succeed.
+	sz := int64(4)
+	explicitMT := time.Unix(1700000555, 0).UTC()
+	got, err := pfs.SetAttr(writerCtx, fAttr.Ino, inofs.SetAttrRequest{
+		Size:  &sz,
+		Mtime: &explicitMT,
+		ByFH:  true,
+	})
+	if err != nil {
+		t.Fatalf("non-owner ftruncate with kernel mtime failed: %v", err)
+	}
+	if got.Size != 4 {
+		t.Fatalf("size after ftruncate = %d, want 4", got.Size)
+	}
+
+	// Standalone utimensat with explicit Mtime (Size == nil) by non-owner must still fail with EPERM.
+	if _, err := pfs.SetAttr(writerCtx, fAttr.Ino, inofs.SetAttrRequest{
+		Mtime: &explicitMT,
+	}); !errors.Is(err, inofs.ErrPermission) {
+		t.Fatalf("standalone non-owner explicit mtime err = %v, want ErrPermission", err)
+	}
+}

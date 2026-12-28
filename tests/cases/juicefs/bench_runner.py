@@ -189,7 +189,13 @@ def parse_juicefs_output(
                 raise RuntimeError(
                     f"failed to parse {item!r} row: value={val_str!r}, cost={cost_str!r}"
                 )
-            mib_s = (files_s * small_file_size_kb / 1024.0) if small_file_size_kb > 0 else 0.0
+            block_kb = block_size_mb * 1024
+            effective_small_kb = small_file_size_kb
+            if effective_small_kb > 0 and block_kb > 0 and effective_small_kb > block_kb:
+                # Match upstream JuiceFS cmd/bench.go: small files larger than
+                # one block are rounded up to whole blocks.
+                effective_small_kb = math.ceil(effective_small_kb / block_kb) * block_kb
+            mib_s = (files_s * effective_small_kb / 1024.0) if effective_small_kb > 0 else 0.0
             results[key] = {
                 "files_per_s": fmt_metric(files_s),
                 "throughput_mib_s": fmt_metric(mib_s),

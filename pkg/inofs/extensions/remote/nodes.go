@@ -29,6 +29,7 @@ type nodeEntry struct {
 	storageType      string
 	contentLayout    string
 	mtimeMs          int64
+	hasMtimeMs       bool
 	ctimeMs          int64
 	virtual          bool
 	pinned           bool
@@ -514,19 +515,25 @@ func (e *nodeEntry) applyV2Attr(a client.V2MetaAttr, expectZeroMode bool) {
 	if a.ContentLayout != "" {
 		e.contentLayout = a.ContentLayout
 	}
-	if a.MtimeMs != 0 {
+	if a.HasMtimeMs || a.MtimeMs != 0 {
 		e.mtimeMs = a.MtimeMs
+		e.hasMtimeMs = true
 	}
 	if a.CtimeMs != 0 {
 		e.ctimeMs = a.CtimeMs
-	} else if e.ctimeMs == 0 && e.mtimeMs != 0 {
+	} else if e.ctimeMs == 0 && e.hasMtimeMs && e.mtimeMs != 0 {
 		e.ctimeMs = e.mtimeMs
 	}
 	e.virtual = a.Virtual
 }
 
 func (t *nodeTable) toInofsAttr(e *nodeEntry) inofs.Attr {
-	mtime := unixMilliTime(e.mtimeMs)
+	var mtime time.Time
+	if e.hasMtimeMs {
+		mtime = time.UnixMilli(e.mtimeMs)
+	} else {
+		mtime = unixMilliTime(e.mtimeMs)
+	}
 	ctime := unixMilliTime(e.ctimeMs)
 	if ctime.IsZero() {
 		ctime = mtime

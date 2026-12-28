@@ -4093,6 +4093,35 @@ fn v2_meta_commit_write_mtime_ms_and_validation() {
     );
     assert_eq!((st, c_zero["attr"]["mtime_ms"].as_i64()), (200, Some(0)));
 
+    // 8. Max valid mtime_ms (year 9999) is preserved consistently in both v2 and v1 stat/HEAD.
+    let max_mtime_ms: i64 = 253_402_300_799_999;
+    let max_mtime_secs: i64 = 253_402_300_799;
+    let (st, c_max) = v2_post(
+        &addr2,
+        Some(&auth),
+        "commit-write",
+        &json!({
+            "node_id": inline_id,
+            "mode": "replace_inline",
+            "expected_revision": 5,
+            "inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"y9999"),
+            "mtime_ms": max_mtime_ms
+        }),
+    );
+    assert_eq!((st, c_max["attr"]["mtime_ms"].as_i64()), (200, Some(max_mtime_ms)));
+    let (st_v1, hdrs_v1, body_v1) = http(
+        &addr2,
+        req("GET", "/v1/fs/inline.txt?stat", Some(&auth), &[], &[]),
+        &[],
+    );
+    assert_eq!(st_v1, 200);
+    let v1_json: Value = serde_json::from_slice(&body_v1).unwrap();
+    assert_eq!(v1_json["mtime"].as_i64(), Some(max_mtime_secs));
+    assert_eq!(
+        header(&hdrs_v1, "x-dat9-mtime").as_deref(),
+        Some("253402300799")
+    );
+
     drop(server2);
     let _ = std::fs::remove_dir_all(&dir);
 }

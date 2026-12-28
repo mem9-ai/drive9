@@ -412,7 +412,7 @@ func (p *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 			}
 			req.Mode = &newPerm
 		}
-		if !isRoot {
+		if !isRoot && req.Size == nil {
 			hasExplicitTime := (req.Atime != nil && !req.AtimeNow) || (req.Mtime != nil && !req.MtimeNow)
 			hasNowTime := req.AtimeNow || req.MtimeNow
 			if hasExplicitTime && caller.UID != curUID {

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Helper runner for tests/cases/community/xfstests.t.
 #
-# Installs a temporary /sbin/mount.fuse.drive9 helper (backing up and restoring
-# any pre-existing file on EXIT), configures DF_PROG / UMOUNT_PROG wrappers and
-# an xfstests config under $RUN_DIR, runs xfstests ./check, emits
-# $RUN_DIR/xfstests-summary.json, and unmounts cleanly on EXIT.
+# Installs isolated MOUNT_PROG / DF_PROG / UMOUNT_PROG wrappers and a mount
+# helper under $RUN_DIR/bin (never mutating host /sbin), configures xfstests
+# via HOST_OPTIONS, runs ./check, emits $RUN_DIR/xfstests-summary.json, and
+# unmounts cleanly on EXIT.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -55,13 +55,11 @@ HELPER_ENV="$WORK_DIR/mount-helper.env"
 
 mkdir -p "$WORK_DIR" "$BIN_DIR" "$STATE_DIR" "$TEST_DIR" "$SCRATCH_MNT" "$RESULT_BASE"
 
-MOUNT_HELPER="/sbin/mount.fuse.drive9"
-MOUNT_HELPER_BACKUP="$WORK_DIR/mount.fuse.drive9.orig"
-HAD_ORIG_MOUNT_HELPER=0
-INSTALLED_MOUNT_HELPER=0
+MOUNT_HELPER="$BIN_DIR/mount.fuse.drive9"
 PROVISIONED_SCRATCH=0
 SCRATCH_API_KEY="${SCRATCH_API_KEY:-}"
 
+REAL_MOUNT="$(command -v mount)"
 REAL_DF="$(command -v df)"
 REAL_UMOUNT="$(command -v umount)"
 
@@ -147,13 +145,6 @@ cleanup() {
     unmount_one "$SCRATCH_MNT" "scratch"
     unmount_one "$TEST_DIR" "test"
 
-    if [ "$HAD_ORIG_MOUNT_HELPER" = "1" ] && { [ -e "$MOUNT_HELPER_BACKUP" ] || [ -L "$MOUNT_HELPER_BACKUP" ]; }; then
-        rm -f "$MOUNT_HELPER"
-        mv -f "$MOUNT_HELPER_BACKUP" "$MOUNT_HELPER"
-    elif [ "$INSTALLED_MOUNT_HELPER" = "1" ]; then
-        rm -f "$MOUNT_HELPER"
-    fi
-
     delete_scratch_tenant
     if [ -z "${XFSTESTS_CACHE_DIR:-}" ] && [ -n "${CACHE_ROOT:-}" ]; then
         rm -rf "$CACHE_ROOT"
@@ -215,6 +206,11 @@ PY
         return 0
     fi
 
+    # Register the provisioned tenant immediately before status polling so
+    # SIGINT/SIGTERM during polling still triggers delete_scratch_tenant.
+    SCRATCH_API_KEY="$key"
+    PROVISIONED_SCRATCH=1
+
     # Wait briefly for the scratch tenant to become active if /v1/status exists.
     local deadline=$(( $(date +%s) + 60 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
@@ -223,20 +219,25 @@ PY
             st="$(d9-http -H "Authorization: Bearer $key" /v1/status 2>/dev/null || true)"
         elif command -v curl >/dev/null 2>&1; then
             st="$(curl -sS -H "Authorization: Bearer $key" "${SERVER%/}/v1/status" 2>/dev/null || true)"
+        elif command -v python3 >/dev/null 2>&1; then
+            st="$(python3 - "${SERVER%/}/v1/status" "$key" <<'PY' 2>/dev/null || true
+import sys, urllib.request
+req = urllib.request.Request(sys.argv[1], headers={"Authorization": f"Bearer {sys.argv[2]}"})
+with urllib.request.urlopen(req, timeout=10) as resp:
+    print(resp.read().decode("utf-8", "replace"))
+PY
+)"
         fi
         if [ -z "$st" ] || printf '%s' "$st" | grep -q '"status"[[:space:]]*:[[:space:]]*"active"'; then
             break
         fi
         sleep 1
     done
-
-    SCRATCH_API_KEY="$key"
-    PROVISIONED_SCRATCH=1
 }
 
 provision_scratch_tenant
 
-# Write mount-helper configuration file sourced by /sbin/mount.fuse.drive9.
+# Write mount-helper configuration file sourced by $BIN_DIR/mount.fuse.drive9.
 {
     printf 'CLI=%s\n' "$(sh_quote "$CLI")"
     printf 'SERVER=%s\n' "$(sh_quote "$SERVER")"
@@ -252,12 +253,6 @@ provision_scratch_tenant
     printf 'XFSTESTS_MOUNT_OPTS=%s\n' "$(sh_quote "$XFSTESTS_MOUNT_OPTS")"
 } > "$HELPER_ENV"
 chmod 0600 "$HELPER_ENV"
-
-# Back up any pre-existing /sbin/mount.fuse.drive9 before installing ours.
-if [ -e "$MOUNT_HELPER" ] || [ -L "$MOUNT_HELPER" ]; then
-    cp -a "$MOUNT_HELPER" "$MOUNT_HELPER_BACKUP"
-    HAD_ORIG_MOUNT_HELPER=1
-fi
 
 HELPER_TMP="$WORK_DIR/mount.fuse.drive9.tmp"
 cat > "$HELPER_TMP" <<EOF
@@ -434,9 +429,54 @@ exit 0
 EOF
 
 chmod 0755 "$HELPER_TMP"
-rm -f "$MOUNT_HELPER"
 mv -f "$HELPER_TMP" "$MOUNT_HELPER"
-INSTALLED_MOUNT_HELPER=1
+
+# Install isolated MOUNT_PROG wrapper under $BIN_DIR so xfstests mounts
+# `-t fuse.drive9` via $MOUNT_HELPER without ever mutating host /sbin.
+MOUNT_WRAPPER="$BIN_DIR/mount-drive9"
+cat > "$MOUNT_WRAPPER" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+REAL_MOUNT=$(sh_quote "$REAL_MOUNT")
+MOUNT_HELPER=$(sh_quote "$MOUNT_HELPER")
+EOF
+cat >> "$MOUNT_WRAPPER" <<'EOF'
+is_drive9=0
+helper_args=()
+orig_args=("$@")
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -t|--types)
+            if [ "$#" -ge 2 ] && [ "$2" = "fuse.drive9" ]; then
+                is_drive9=1
+                shift 2
+                continue
+            fi
+            helper_args+=("$1")
+            if [ "$#" -ge 2 ]; then
+                helper_args+=("$2")
+                shift 2
+            else
+                shift
+            fi
+            ;;
+        -tfuse.drive9|--types=fuse.drive9)
+            is_drive9=1
+            shift
+            ;;
+        *)
+            helper_args+=("$1")
+            shift
+            ;;
+    esac
+done
+if [ "$is_drive9" = "1" ]; then
+    exec "$MOUNT_HELPER" "${helper_args[@]}"
+fi
+exec "$REAL_MOUNT" "${orig_args[@]}"
+EOF
+chmod 0755 "$MOUNT_WRAPPER"
+ln -sf "$MOUNT_WRAPPER" "$BIN_DIR/mount"
 
 # Install DF_PROG wrapper rewriting fuse.drive9 -> fuse for xfstests FSTYP=fuse checks.
 DF_WRAPPER="$BIN_DIR/df-drive9"
@@ -512,11 +552,14 @@ chmod 0755 "$UMOUNT_WRAPPER"
         printf 'export SCRATCH_MNT=%s\n' "$(sh_quote "$SCRATCH_MNT")"
     fi
     printf 'export RESULT_BASE=%s\n' "$(sh_quote "$RESULT_BASE")"
+    printf 'export MOUNT_PROG=%s\n' "$(sh_quote "$MOUNT_WRAPPER")"
     printf 'export DF_PROG=%s\n' "$(sh_quote "$DF_WRAPPER -T -P")"
     printf 'export UMOUNT_PROG=%s\n' "$(sh_quote "$UMOUNT_WRAPPER")"
 } > "$XFSTESTS_CONFIG"
 
+export PATH="$BIN_DIR:$PATH"
 export HOST_OPTIONS="$XFSTESTS_CONFIG"
+export MOUNT_PROG="$MOUNT_WRAPPER"
 export DF_PROG="$DF_WRAPPER -T -P"
 export UMOUNT_PROG="$UMOUNT_WRAPPER"
 export RESULT_BASE

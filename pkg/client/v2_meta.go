@@ -126,9 +126,29 @@ type V2MetaAttr struct {
 	ContentType   string            `json:"content_type,omitempty"`
 	Checksum      string            `json:"checksum_sha256,omitempty"`
 	MtimeMs       int64             `json:"mtime_ms"`
+	HasMtimeMs    bool              `json:"-"`
 	CtimeMs       int64             `json:"ctime_ms"`
 	Tags          map[string]string `json:"tags,omitempty"`
 	Virtual       bool              `json:"virtual,omitempty"`
+}
+
+// UnmarshalJSON tracks explicit JSON presence of mtime_ms so epoch-zero
+// (1970-01-01T00:00:00Z, mtime_ms=0) is distinguished from an omitted field.
+func (a *V2MetaAttr) UnmarshalJSON(data []byte) error {
+	type wireAlias V2MetaAttr
+	var raw struct {
+		wireAlias
+		RawMtimeMs *int64 `json:"mtime_ms"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*a = V2MetaAttr(raw.wireAlias)
+	if raw.RawMtimeMs != nil {
+		a.MtimeMs = *raw.RawMtimeMs
+		a.HasMtimeMs = true
+	}
+	return nil
 }
 
 // V2MetaErrorResponse is the JSON error envelope returned by /v2/meta/*

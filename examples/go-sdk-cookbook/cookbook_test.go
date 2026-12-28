@@ -43,6 +43,7 @@ func ExampleClient_constructionStatusAndRawRequests() {
 	_ = c.SmallFileThreshold(ctx)
 	_ = c.CachedSmallFileThreshold()
 	c.SetSmallFileThresholdForTests(50_000)
+	c.SetHTTPTimeoutForTests(30 * time.Second)
 
 	// GetTenantStatus fetches the current lifecycle state even after Warm.
 	status, err := c.GetTenantStatus(ctx)
@@ -1218,6 +1219,7 @@ var coveredClientMethods = map[string]bool{
 	"SQL":                                    true,
 	"SearchJournal":                          true,
 	"SetActor":                               true,
+	"SetHTTPTimeoutForTests":                 true,
 	"SetMetadata":                            true,
 	"SetMetadataCtx":                         true,
 	"SetQuota":                               true,

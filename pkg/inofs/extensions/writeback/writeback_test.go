@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -1694,4 +1695,127 @@ func TestWriteSegmentsMtimeFoldingAndSetAttrFallback(t *testing.T) {
 			t.Fatalf("expected 0 redundant SetAttr RPCs after folding MtimeNow, got %d: %+v", len(saCalls), saCalls)
 		}
 	})
+}
+
+type batchCreateGateFS struct {
+	inofs.BaseFS
+	mem     *inofs.MemFS
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newBatchCreateGateFS() *batchCreateGateFS {
+	mem := inofs.NewMemFS()
+	return &batchCreateGateFS{
+		BaseFS:  inofs.BaseFS{Inner: mem},
+		mem:     mem,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (g *batchCreateGateFS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]inofs.BatchCreateResult, error) {
+	g.once.Do(func() { close(g.entered) })
+	select {
+	case <-g.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return g.mem.BatchCreate(ctx, items)
+}
+
+func TestRepeatedOTruncDuringInFlightInlineBatchCreate(t *testing.T) {
+	ctx := context.Background()
+
+	for _, via := range []string{"open", "create"} {
+		t.Run(via, func(t *testing.T) {
+			gate := newBatchCreateGateFS()
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(gate.release) }) }
+			t.Cleanup(release)
+
+			wb, err := New(gate, Config{
+				Policy:              PolicyWriteBack,
+				SyncMode:            SyncStrict,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				StreamingChunkBytes: -1,
+			})
+			if err != nil {
+				t.Fatalf("new: %v", err)
+			}
+			if err := wb.Start(ctx); err != nil {
+				t.Fatalf("start: %v", err)
+			}
+			t.Cleanup(func() {
+				release()
+				_ = wb.Stop(ctx)
+			})
+
+			attr, fh, err := wb.Create(ctx, inofs.RootIno, "trunc-race.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			if !IsTempIno(attr.Ino) {
+				t.Fatalf("expected temp ino, got %d", attr.Ino)
+			}
+			if _, err := fh.WriteAt(ctx, 0, []byte("abc")); err != nil {
+				t.Fatalf("initial write: %v", err)
+			}
+			_ = fh.Release(ctx)
+
+			// Trigger background Drain which starts inline BatchCreate("abc") and blocks in gate.
+			drainDone := make(chan error, 1)
+			go func() { drainDone <- wb.Drain(ctx) }()
+
+			select {
+			case <-gate.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for BatchCreate to enter")
+			}
+
+			// Issue TWO consecutive O_TRUNC calls while inline BatchCreate("abc") is in flight.
+			for i := range 2 {
+				var tf inofs.File
+				if via == "open" {
+					tf, err = wb.Open(ctx, attr.Ino, uint32(os.O_RDWR|os.O_TRUNC))
+				} else {
+					_, tf, err = wb.Create(ctx, inofs.RootIno, "trunc-race.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
+				}
+				if err != nil {
+					t.Fatalf("%s O_TRUNC #%d: %v", via, i+1, err)
+				}
+				if i == 1 {
+					if _, err := tf.WriteAt(ctx, 3, []byte("X")); err != nil {
+						t.Fatalf("write after second O_TRUNC: %v", err)
+					}
+				}
+				_ = tf.Release(ctx)
+			}
+
+			// Unblock BatchCreate and drain any follow-up truncate/write flushes.
+			release()
+			if err := <-drainDone; err != nil {
+				t.Fatalf("initial drain: %v", err)
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("final drain: %v", err)
+			}
+
+			realAttr, err := gate.mem.Lookup(ctx, inofs.RootIno, "trunc-race.txt")
+			if err != nil {
+				t.Fatalf("lookup remote: %v", err)
+			}
+			got := make([]byte, 16)
+			n, err := gate.mem.ReadAt(ctx, realAttr.Ino, 0, got)
+			if err != nil && !errors.Is(err, io.EOF) {
+				t.Fatalf("read remote: %v", err)
+			}
+			want := []byte{0, 0, 0, 'X'}
+			if !bytes.Equal(got[:n], want) {
+				t.Fatalf("remote bytes = %q (%x), want %q (%x)", got[:n], got[:n], want, want)
+			}
+		})
+	}
 }
