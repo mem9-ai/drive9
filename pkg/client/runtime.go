@@ -518,13 +518,23 @@ func newRuntimeStartError(executionID, code string, cause error) error {
 }
 
 func decodeRuntimeWireFrame(line []byte) (runtimeWireFrame, error) {
-	var frame runtimeWireFrame
-	decoder := json.NewDecoder(bytes.NewReader(line))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&frame); err != nil {
+	// Struct decoding repairs invalid UTF-8 and folds field names, even with DisallowUnknownFields.
+	if !utf8.Valid(line) {
+		return runtimeWireFrame{}, errors.New("invalid UTF-8 in exec frame")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(line, &fields); err != nil {
 		return runtimeWireFrame{}, fmt.Errorf("decode exec frame: %w", err)
 	}
-	if err := requireJSONEOF(decoder); err != nil {
+	for key := range fields {
+		switch key {
+		case "type", "execution_id", "cwd", "sandbox", "data_base64", "exit_code", "duration_ms", "error_code", "message":
+		default:
+			return runtimeWireFrame{}, fmt.Errorf("unknown exec frame field %q", key)
+		}
+	}
+	var frame runtimeWireFrame
+	if err := json.Unmarshal(line, &frame); err != nil {
 		return runtimeWireFrame{}, fmt.Errorf("decode exec frame: %w", err)
 	}
 	return frame, nil

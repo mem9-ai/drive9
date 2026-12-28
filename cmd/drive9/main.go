@@ -29,6 +29,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"runtime/pprof"
 	"strings"
@@ -492,9 +493,13 @@ func fatal(cmd string, err error) {
 		return
 	}
 	msg := err.Error()
-	// A MANIFEST path in a streamed start failure can itself contain "usage quota".
-	start, _ := err.(*client.RuntimeStartError)
-	if (start == nil || start.StatusCode != nil) && strings.Contains(strings.ToLower(msg), "usage quota") {
+	quota := strings.Contains(strings.ToLower(msg), "usage quota")
+	if cmd == "exec" {
+		// Stream diagnostics can mention quota without proving the command was refused.
+		start, ok := err.(*client.RuntimeStartError)
+		quota = quota && ok && start.StatusCode != nil && *start.StatusCode == http.StatusPaymentRequired
+	}
+	if quota {
 		if m := cli.QuotaExceededMessageForCurrentContext(); m != "" {
 			msg = m
 		}

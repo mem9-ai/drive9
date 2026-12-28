@@ -440,6 +440,34 @@ func TestExecRejectsOversizedFrame(t *testing.T) {
 	}
 }
 
+func TestExecCorruptStartFailureIsUnknown(t *testing.T) {
+	const valid = `{"type":"error","execution_id":"rex_12345678","error_code":"start_failed","message":"failed"}`
+	for name, frame := range map[string]string{
+		"invalid UTF-8":     strings.Replace(valid, "failed\"}", "bad\xff\"}", 1),
+		"uppercase":         `{"TYPE":"error","EXECUTION_ID":"rex_12345678","ERROR_CODE":"start_failed","MESSAGE":"failed"}`,
+		"mixed case":        strings.Replace(valid, "error_code", "Error_Code", 1),
+		"escaped uppercase": strings.Replace(valid, "message", `\u004dessage`, 1),
+		"extra value":       valid + ` {}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				_, _ = fmt.Fprintln(w, `{"type":"started","execution_id":"rex_12345678","sandbox":"new"}`)
+				_, _ = fmt.Fprintln(w, frame)
+			}))
+			defer server.Close()
+			_, err := New(server.URL, "test").Exec(t.Context(), ExecRequest{Command: "true"}, ExecOptions{})
+			var unknown *RuntimeOutcomeUnknownError
+			var start *RuntimeStartError
+			if !errors.As(err, &unknown) || unknown.ExecutionID != "rex_12345678" || errors.As(err, &start) || calls.Load() != 1 {
+				t.Fatalf("err=%T %v, calls=%d", err, err, calls.Load())
+			}
+		})
+	}
+}
+
 func TestExecErrorAfterEntrypointStarted(t *testing.T) {
 	for _, tc := range []struct {
 		code, output string

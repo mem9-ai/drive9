@@ -999,32 +999,52 @@ func TestDispatchProfileVerbReachesHandler(t *testing.T) {
 	}
 }
 
-func TestDispatchExecKeepsManifestDiagnostic(t *testing.T) {
-	if os.Getenv("GO_WANT_EXEC_MANIFEST_HELPER") == "1" {
+func TestDispatchExecKeepsDiagnostics(t *testing.T) {
+	if os.Getenv("GO_WANT_EXEC_DIAGNOSTIC_HELPER") == "1" {
 		dispatch("exec", []string{"-w", "/", "--sandbox", "agentcore", "--deps", "tools-v1", "--", "tmux", "-V"})
 		return
 	}
-	const message = `MANIFEST line 3: source not found "bin/usage quota"`
-	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"type": "error", "execution_id": "rex_12345678", "error_code": "start_failed", "message": message,
+	for _, tc := range []struct {
+		name, code, message string
+		status, exit        int
+		want                []string
+	}{
+		{"manifest", "start_failed", `MANIFEST line 3: source not found "bin/usage quota"`, 200, 1, []string{"MANIFEST line 3", "bin/usage quota"}},
+		{"unknown", "outcome_unknown", "cleanup failed for usage quota", 200, 255, []string{"Check the workspace", "cleanup failed for usage quota", "rex_12345678"}},
+		{"quota", "", "tenant usage quota exceeded", 402, 1, []string{"Switch to TiDBCloud Mode"}},
+		{"other refusal", "invalid_request", "invalid path: usage quota", 400, 1, []string{"invalid path: usage quota"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.status != 200 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_ = json.NewEncoder(w).Encode(map[string]string{"code": tc.code, "error": tc.message})
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"type": "error", "execution_id": "rex_12345678", "error_code": tc.code, "message": tc.message,
+				})
+			}))
+			defer endpoint.Close()
+			home := t.TempDir()
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDispatchExecKeepsDiagnostics$")
+			cmd.Env = []string{
+				"GO_WANT_EXEC_DIAGNOSTIC_HELPER=1", "HOME=" + home, "USERPROFILE=" + home,
+				"DRIVE9_SERVER=" + endpoint.URL, "DRIVE9_API_KEY=test-key",
+			}
+			_, err := cmd.Output()
+			exit, ok := err.(*exec.ExitError)
+			if !ok || exit.ExitCode() != tc.exit {
+				t.Fatalf("exec returned %v, want exit status %d", err, tc.exit)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(string(exit.Stderr), want) {
+					t.Fatalf("exec stderr = %q, want %q", exit.Stderr, want)
+				}
+			}
 		})
-	}))
-	defer endpoint.Close()
-	home := t.TempDir()
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDispatchExecKeepsManifestDiagnostic$")
-	cmd.Env = []string{
-		"GO_WANT_EXEC_MANIFEST_HELPER=1", "HOME=" + home, "USERPROFILE=" + home,
-		"DRIVE9_SERVER=" + endpoint.URL, "DRIVE9_API_KEY=test-key",
-	}
-	_, err := cmd.Output()
-	exit, ok := err.(*exec.ExitError)
-	if !ok || exit.ExitCode() != 1 {
-		t.Fatalf("exec returned %v, want exit status 1", err)
-	}
-	if !strings.Contains(string(exit.Stderr), message) {
-		t.Fatalf("exec stderr = %q, want %q", exit.Stderr, message)
 	}
 }
 
