@@ -156,14 +156,6 @@ func (t *posixMetaTable) bumpCtime(ino uint64, now time.Time) {
 	}
 }
 
-func (t *posixMetaTable) clearExplicitMtime(ino uint64) {
-	t.mu.Lock()
-	if e, ok := t.entries[ino]; ok {
-		e.hasMtimeOverride = false
-	}
-	t.mu.Unlock()
-}
-
 func (t *posixMetaTable) applySetAttr(
 	ino uint64,
 	req inofs.SetAttrRequest,

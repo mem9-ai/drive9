@@ -1150,16 +1150,24 @@ func (d *dirtyIntervals) overlayImmutableMemSpan(off int64, data []byte) {
 	d.replaceSpans(first, endIdx, replacement)
 }
 
-// markMemSpansForSpill marks all unspilled RAM spans as immutable+spilling and
-// returns their slice headers for out-of-lock disk spill without copying RAM.
-func (d *dirtyIntervals) markMemSpansForSpill() []memSpillCandidate {
+// markMemSpansForSpillLimit marks unspilled RAM spans up to maxBytes (0 means
+// unlimited) as immutable+spilling so callers with a pre-reserved spill quota
+// never exceed their reservation.
+func (d *dirtyIntervals) markMemSpansForSpillLimit(maxBytes int64) []memSpillCandidate {
 	if d.mem == 0 {
 		return nil
 	}
-	var out []memSpillCandidate
+	var (
+		out   []memSpillCandidate
+		total int64
+	)
 	for i := range d.spans {
 		s := &d.spans[i]
 		if s.isSpilled() || s.spilling || len(s.data) == 0 {
+			continue
+		}
+		n := int64(len(s.data))
+		if maxBytes > 0 && total+n > maxBytes {
 			continue
 		}
 		s.immutable = true
@@ -1168,8 +1176,26 @@ func (d *dirtyIntervals) markMemSpansForSpill() []memSpillCandidate {
 			start: s.start,
 			data:  s.data[:len(s.data):len(s.data)],
 		})
+		total += n
 	}
 	return out
+}
+
+// minUnspilledMemSpan returns the smallest byte length among unspilled,
+// non-spilling RAM spans (or 0 if none exist).
+func (d *dirtyIntervals) minUnspilledMemSpan() int64 {
+	var smallest int64
+	for i := range d.spans {
+		s := &d.spans[i]
+		if s.isSpilled() || s.spilling || len(s.data) == 0 {
+			continue
+		}
+		n := int64(len(s.data))
+		if smallest == 0 || n < smallest {
+			smallest = n
+		}
+	}
+	return smallest
 }
 
 func (d *dirtyIntervals) clearSpillingFlags(candidates []memSpillCandidate) {

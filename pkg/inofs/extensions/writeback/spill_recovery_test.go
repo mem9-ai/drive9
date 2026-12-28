@@ -242,24 +242,37 @@ func TestSpillDiskQuotaAndFreeRatio(t *testing.T) {
 		}
 		defer func() { _ = f.Release(ctx) }()
 
-		// Writing 2 MiB in 256 KiB chunks must hit the 1 MiB WriteCacheSizeMB cap with ErrNoSpace.
+		// A single write larger than the entire 1 MiB spill cap fast-fails with ErrNoSpace.
+		oversized := bytes.Repeat([]byte("O"), 1536*1024)
+		if _, err := f.WriteAt(ctx, 0, oversized); !errors.Is(err, inofs.ErrNoSpace) {
+			t.Fatalf("oversized write (> maxBytes) = %v, want ErrNoSpace", err)
+		}
+
+		// Writing 2 MiB in 256 KiB chunks while backend is stalled fills spill up
+		// to the 1 MiB cap and blocks on backpressure (respecting ctx deadline)
+		// without ever exceeding 1 MiB on disk.
 		chunk := bytes.Repeat([]byte("Q"), 256*1024)
 		var hitErr error
+		var blockedAt int
 		for i := range 8 {
-			_, err := f.WriteAt(ctx, int64(i*len(chunk)), chunk)
+			wctx, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
+			_, err := f.WriteAt(wctx, int64(i*len(chunk)), chunk)
+			cancel()
 			if err != nil {
 				hitErr = err
+				blockedAt = i
 				break
 			}
 		}
-		if !errors.Is(hitErr, inofs.ErrNoSpace) {
-			t.Fatalf("expected inofs.ErrNoSpace on 2 MiB write with 1 MiB quota, got %v", hitErr)
+		if !errors.Is(hitErr, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded under stalled-backend backpressure, got %v (at chunk %d)", hitErr, blockedAt)
 		}
 		if wb.SpilledBytes() > 1024*1024 {
 			t.Fatalf("spilled bytes %d exceeded 1 MiB cap", wb.SpilledBytes())
 		}
 
-		// Draining frees spill quota so subsequent writes succeed again.
+		// Unblocking remote lets background flush free spill quota so writes resume
+		// cleanly with zero errors.
 		unblock()
 		if err := wb.Drain(ctx); err != nil {
 			t.Fatalf("drain: %v", err)
@@ -1525,6 +1538,351 @@ func TestStartRecoveryFailureCleansUpWithoutLeakingWorkers(t *testing.T) {
 }
 
 /* Test Helpers */
+
+type slowUploadSpyFS struct {
+	*spyFS
+	writeDelay time.Duration
+}
+
+func (s *slowUploadSpyFS) WriteSegments(ctx context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
+	if s.writeDelay > 0 {
+		timer := time.NewTimer(s.writeDelay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return inofs.Attr{}, ctx.Err()
+		}
+	}
+	return s.spyFS.WriteSegments(ctx, ino, segments, expectedSize)
+}
+
+func TestSpillBackpressureBurstSequentialWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		maxSpillBytes       int64
+		totalWriteBytes     int64
+		chunkSize           int
+		streamingChunkBytes int64
+		flushDebounce       time.Duration
+	}{
+		{
+			name:                "512KiB_cap_no_stream_with_debounce",
+			maxSpillBytes:       512 * 1024,
+			totalWriteBytes:     3 * 1024 * 1024, // 6x maxBytes
+			chunkSize:           64 * 1024,
+			streamingChunkBytes: -1,
+			flushDebounce:       250 * time.Millisecond,
+		},
+		{
+			name:                "1MiB_cap_with_streaming_and_debounce",
+			maxSpillBytes:       1024 * 1024,
+			totalWriteBytes:     5 * 1024 * 1024, // 5x maxBytes
+			chunkSize:           128 * 1024,
+			streamingChunkBytes: 256 * 1024,
+			flushDebounce:       250 * time.Millisecond,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			spy := &slowUploadSpyFS{
+				spyFS:      newSpyFS(),
+				writeDelay: 6 * time.Millisecond,
+			}
+			budget := membudget.New(256*1024, membudget.ModeEnforce, nil)
+
+			wb, err := New(spy, Config{
+				Policy:              PolicyWriteBack,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       tc.flushDebounce,
+				CacheDir:            t.TempDir(),
+				WriteCacheSizeMB:    1,
+				WriteCacheFreeRatio: -1,
+				SpillThresholdBytes: 64 * 1024,
+				StreamingChunkBytes: tc.streamingChunkBytes,
+				Budget:              budget,
+			})
+			if err != nil {
+				t.Fatalf("new: %v", err)
+			}
+			wb.spill.maxBytes = tc.maxSpillBytes
+			if err := wb.Start(ctx); err != nil {
+				t.Fatalf("start: %v", err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+			attr, f, err := wb.Create(ctx, inofs.RootIno, "seq-burst.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			defer func() { _ = f.Release(ctx) }()
+
+			expected := make([]byte, tc.totalWriteBytes)
+			var peakSpill int64
+			for off := int64(0); off < tc.totalWriteBytes; off += int64(tc.chunkSize) {
+				chunk := make([]byte, tc.chunkSize)
+				fillPattern(chunk, uint32(off/int64(tc.chunkSize)+1))
+				copy(expected[off:off+int64(tc.chunkSize)], chunk)
+
+				wctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				n, werr := f.WriteAt(wctx, off, chunk)
+				cancel()
+				if werr != nil || n != tc.chunkSize {
+					t.Fatalf("WriteAt(off=%d): n=%d err=%v (must not return ErrNoSpace)", off, n, werr)
+				}
+				if used := wb.SpilledBytes(); used > peakSpill {
+					peakSpill = used
+				}
+				if used := wb.SpilledBytes(); used > tc.maxSpillBytes {
+					t.Fatalf("spilled bytes %d exceeded cap %d at off=%d", used, tc.maxSpillBytes, off)
+				}
+			}
+
+			if peakSpill == 0 {
+				t.Fatalf("expected spill store to be exercised during burst write")
+			}
+
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("drain: %v", err)
+			}
+			if wb.SpilledBytes() != 0 {
+				t.Fatalf("SpilledBytes after drain = %d, want 0", wb.SpilledBytes())
+			}
+
+			realIno := resolveBackendIno(wb, attr.Ino)
+			raw, err := spy.mem.BatchRead(ctx, []uint64{realIno})
+			if err != nil {
+				t.Fatalf("BatchRead: %v", err)
+			}
+			if !bytes.Equal(raw[realIno], expected) {
+				t.Fatalf("remote payload mismatch after burst write: got len=%d want len=%d", len(raw[realIno]), len(expected))
+			}
+		})
+	}
+
+	t.Run("concurrent_writers_under_backpressure", func(t *testing.T) {
+		ctx := context.Background()
+		spy := &slowUploadSpyFS{
+			spyFS:      newSpyFS(),
+			writeDelay: 10 * time.Millisecond,
+		}
+		budget := membudget.New(256*1024, membudget.ModeEnforce, nil)
+		wb, err := New(spy, Config{
+			Policy:              PolicyWriteBack,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       200 * time.Millisecond,
+			CacheDir:            t.TempDir(),
+			WriteCacheSizeMB:    1,
+			WriteCacheFreeRatio: -1,
+			SpillThresholdBytes: 64 * 1024,
+			StreamingChunkBytes: -1,
+			Budget:              budget,
+		})
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		const maxCap = 512 * 1024
+		wb.spill.maxBytes = maxCap
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		const writers = 4
+		const chunksPerWriter = 12
+		const chunkSize = 64 * 1024 // 4 * 12 * 64 KiB = 3 MiB = 6x cap
+		inos := make([]uint64, writers)
+		expected := make([][]byte, writers)
+		var wg sync.WaitGroup
+		for wIdx := range writers {
+			attr, f, err := wb.Create(ctx, inofs.RootIno, fmt.Sprintf("cw-%d.bin", wIdx), 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("create %d: %v", wIdx, err)
+			}
+			inos[wIdx] = attr.Ino
+			expected[wIdx] = make([]byte, chunksPerWriter*chunkSize)
+			wg.Add(1)
+			go func(id int, fh inofs.File) {
+				defer wg.Done()
+				defer func() { _ = fh.Release(ctx) }()
+				for c := range chunksPerWriter {
+					buf := make([]byte, chunkSize)
+					fillPattern(buf, uint32(id*1000+c+1))
+					copy(expected[id][c*chunkSize:(c+1)*chunkSize], buf)
+					wctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+					_, werr := fh.WriteAt(wctx, int64(c*chunkSize), buf)
+					cancel()
+					if werr != nil {
+						t.Errorf("writer %d chunk %d: %v", id, c, werr)
+						return
+					}
+				}
+			}(wIdx, f)
+		}
+		wg.Wait()
+
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+		if wb.SpilledBytes() != 0 {
+			t.Fatalf("SpilledBytes after drain = %d, want 0", wb.SpilledBytes())
+		}
+		for wIdx := range writers {
+			realIno := resolveBackendIno(wb, inos[wIdx])
+			raw, err := spy.mem.BatchRead(ctx, []uint64{realIno})
+			if err != nil {
+				t.Fatalf("BatchRead %d: %v", wIdx, err)
+			}
+			if !bytes.Equal(raw[realIno], expected[wIdx]) {
+				t.Fatalf("writer %d byte mismatch: got len=%d want len=%d", wIdx, len(raw[realIno]), len(expected[wIdx]))
+			}
+		}
+	})
+}
+
+func TestSpillBackpressureFastFailCancelAndCloseAll(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("fast_fail_exceeds_maxBytes_and_empty_store", func(t *testing.T) {
+		st, err := openSpillStore(t.TempDir(), 512*1024, 0, nil)
+		if err != nil {
+			t.Fatalf("openSpillStore: %v", err)
+		}
+		defer st.closeAll()
+
+		var onWaitCalls atomic.Int32
+		err = st.reserveCtx(ctx, 512*1024+1, true, func() { onWaitCalls.Add(1) })
+		if !errors.Is(err, inofs.ErrNoSpace) {
+			t.Fatalf("reserveCtx(n > maxBytes) = %v, want ErrNoSpace", err)
+		}
+		if onWaitCalls.Load() != 0 {
+			t.Fatalf("fast-fail n > maxBytes must not invoke onWait, got %d", onWaitCalls.Load())
+		}
+	})
+
+	t.Run("ctx_cancel_unblocks_waiter_cleanly", func(t *testing.T) {
+		st, err := openSpillStore(t.TempDir(), 512*1024, 0, nil)
+		if err != nil {
+			t.Fatalf("openSpillStore: %v", err)
+		}
+		defer st.closeAll()
+
+		// Saturate spill budget.
+		if err := st.reserveCtx(ctx, 512*1024, true, nil); err != nil {
+			t.Fatalf("initial reserve: %v", err)
+		}
+
+		waitCtx, cancel := context.WithCancel(ctx)
+		entered := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- st.reserveCtx(waitCtx, 128*1024, true, func() {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+			})
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("timed out waiting for reserveCtx to enter wait path")
+		}
+		if !st.HasWaiters() {
+			t.Fatalf("expected HasWaiters() == true while blocked")
+		}
+
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled reserveCtx = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("reserveCtx did not unblock on ctx cancel")
+		}
+		if st.HasWaiters() {
+			t.Fatalf("expected HasWaiters() == false after cancel")
+		}
+	})
+
+	t.Run("closeAll_and_Stop_unblock_waiting_writer", func(t *testing.T) {
+		spy := newSpyFS()
+		block := make(chan struct{})
+		spy.blockCh = block
+		wb, err := New(spy, Config{
+			Policy:              PolicyWriteBack,
+			FlushInterval:       time.Hour,
+			CacheDir:            t.TempDir(),
+			WriteCacheSizeMB:    1,
+			WriteCacheFreeRatio: -1,
+			SpillThresholdBytes: 64 * 1024,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		wb.spill.maxBytes = 512 * 1024
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+
+		_, f, err := wb.Create(ctx, inofs.RootIno, "stop-unblock.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		defer func() { _ = f.Release(ctx) }()
+
+		// Fill spill up to 512 KiB while backend is blocked.
+		chunk := bytes.Repeat([]byte("S"), 128*1024)
+		for i := range 4 {
+			if _, err := f.WriteAt(ctx, int64(i*len(chunk)), chunk); err != nil {
+				close(block)
+				_ = wb.Stop(ctx)
+				t.Fatalf("fill write %d: %v", i, err)
+			}
+		}
+
+		// Launch a 5th write that blocks on spillStore backpressure.
+		writeErrCh := make(chan error, 1)
+		go func() {
+			_, werr := f.WriteAt(ctx, int64(4*len(chunk)), chunk)
+			writeErrCh <- werr
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for !wb.spill.HasWaiters() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !wb.spill.HasWaiters() {
+			close(block)
+			_ = wb.Stop(ctx)
+			t.Fatal("timed out waiting for writer to block in spillStore")
+		}
+
+		// Fail Drain immediately by setting failNext + unblocking remote, then Stop:
+		// Stop calls spill.closeAll(), which MUST unblock the waiting writer cleanly!
+		spy.mu.Lock()
+		spy.failNext = errors.New("backend down during shutdown")
+		spy.mu.Unlock()
+		close(block)
+
+		stopCtx, stopCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer stopCancel()
+		_ = wb.Stop(stopCtx)
+
+		select {
+		case werr := <-writeErrCh:
+			if !errors.Is(werr, inofs.ErrNoSpace) {
+				t.Fatalf("writer unblocked by Stop/closeAll = %v, want ErrNoSpace", werr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("writer remained deadlocked after Stop/closeAll")
+		}
+	})
+}
 
 func fillPattern(dst []byte, seed uint32) {
 	x := seed*2654435761 + 1

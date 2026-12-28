@@ -73,8 +73,9 @@ var (
 	_ inofs.FallocateFS = (*FS)(nil)
 	_ inofs.AccessFS    = (*FS)(nil)
 	_ inofs.LseekFS     = (*FS)(nil)
-	_ inofs.CopyRangeFS = (*FS)(nil)
-	_ inofs.DirStreamFS = (*FS)(nil)
+	_ inofs.CopyRangeFS      = (*FS)(nil)
+	_ inofs.DirStreamFS      = (*FS)(nil)
+	_ inofs.DirHandleTracker = (*FS)(nil)
 )
 
 // New constructs a localize FS wrapping inner with cfg. The persistent overlay
@@ -1573,6 +1574,25 @@ func (l *FS) forwardMknod(ctx context.Context, parent uint64, name string, mode 
 		return attr, nil
 	}
 	return inofs.Attr{}, inofs.ErrNoSys
+}
+
+func (l *FS) OpenDirHandle(ctx context.Context, ino uint64) error {
+	if IsLocalIno(ino) {
+		return nil
+	}
+	if tracker, ok := inofs.As[inofs.DirHandleTracker](l.Inner); ok {
+		return tracker.OpenDirHandle(ctx, ino)
+	}
+	return nil
+}
+
+func (l *FS) ReleaseDirHandle(ino uint64) {
+	if IsLocalIno(ino) {
+		return
+	}
+	if tracker, ok := inofs.As[inofs.DirHandleTracker](l.Inner); ok {
+		tracker.ReleaseDirHandle(ino)
+	}
 }
 
 func (l *FS) GetXattr(ctx context.Context, ino uint64, name string) ([]byte, error) {

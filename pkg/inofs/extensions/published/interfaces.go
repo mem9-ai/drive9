@@ -18,8 +18,9 @@ var (
 	_ inofs.BatchWriter  = (*Router)(nil)
 	_ inofs.BatchReader  = (*Router)(nil)
 	_ inofs.CopyRangeFS  = (*Router)(nil)
-	_ inofs.LseekFS      = (*Router)(nil)
-	_ inofs.RemoteSyncer = (*Router)(nil)
+	_ inofs.LseekFS          = (*Router)(nil)
+	_ inofs.RemoteSyncer     = (*Router)(nil)
+	_ inofs.DirHandleTracker = (*Router)(nil)
 )
 
 func checkMountAccess(ctx context.Context, attr inofs.Attr, mask uint32, defaultUID, defaultGID *uint32) error {
@@ -586,4 +587,23 @@ func (r *Router) SyncRemote(ctx context.Context, ino uint64) error {
 		return r.observeMainError(rs.SyncRemote(ctx, ino))
 	}
 	return r.observeMainError(r.main.Fsync(ctx, ino, false))
+}
+
+func (r *Router) OpenDirHandle(ctx context.Context, ino uint64) error {
+	if r == nil || inofs.IsPublishedIno(ino) || r.main == nil {
+		return nil
+	}
+	if tracker, ok := inofs.As[inofs.DirHandleTracker](r.main); ok {
+		return tracker.OpenDirHandle(ctx, ino)
+	}
+	return nil
+}
+
+func (r *Router) ReleaseDirHandle(ino uint64) {
+	if r == nil || inofs.IsPublishedIno(ino) || r.main == nil {
+		return
+	}
+	if tracker, ok := inofs.As[inofs.DirHandleTracker](r.main); ok {
+		tracker.ReleaseDirHandle(ino)
+	}
 }

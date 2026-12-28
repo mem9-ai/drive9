@@ -745,3 +745,953 @@ func TestWritebackNonCanonicalNameNotDeferred(t *testing.T) {
 		t.Fatalf("expected 3 synchronous Create calls for non-canonical names, got %d", spy.creates.Load())
 	}
 }
+
+/* P0-1: Truncate vs Flush Race Regression Tests */
+
+type interceptFlushFS struct {
+	inofs.BaseFS
+	mem *inofs.MemFS
+
+	mu            sync.Mutex
+	onSetAttr     func(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (bool, inofs.Attr, error)
+	onWriteSegs   func(ctx context.Context, ino uint64, segs []inofs.WriteSegment, exp *int64) (bool, inofs.Attr, error)
+	setAttrCalls  []inofs.SetAttrRequest
+	writeSegCalls []inofs.WriteCASOptions
+	honorCASMtime bool
+}
+
+var (
+	_ inofs.BatchWriter    = (*interceptFlushFS)(nil)
+	_ inofs.NodeIDResolver = (*interceptFlushFS)(nil)
+	_ inofs.LseekFS        = (*interceptFlushFS)(nil)
+)
+
+func newInterceptFlushFS(honorCASMtime bool) *interceptFlushFS {
+	mem := inofs.NewMemFS()
+	return &interceptFlushFS{
+		BaseFS:        inofs.BaseFS{Inner: mem},
+		mem:           mem,
+		honorCASMtime: honorCASMtime,
+	}
+}
+
+func (f *interceptFlushFS) ResolveNodeID(ino uint64) (string, bool) {
+	return f.mem.ResolveNodeID(ino)
+}
+
+func (f *interceptFlushFS) InternNodeID(ctx context.Context, nodeID string) (uint64, error) {
+	return f.mem.InternNodeID(ctx, nodeID)
+}
+
+func (f *interceptFlushFS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
+	return f.mem.Lseek(ctx, ino, offset, whence)
+}
+
+func (f *interceptFlushFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
+	f.mu.Lock()
+	f.setAttrCalls = append(f.setAttrCalls, req)
+	cb := f.onSetAttr
+	f.mu.Unlock()
+	if cb != nil {
+		if handled, attr, err := cb(ctx, ino, req); handled {
+			return attr, err
+		}
+	}
+	return f.mem.SetAttr(ctx, ino, req)
+}
+
+func (f *interceptFlushFS) WriteSegments(ctx context.Context, ino uint64, segs []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
+	opts, _ := inofs.WriteCASFrom(ctx)
+	f.mu.Lock()
+	f.writeSegCalls = append(f.writeSegCalls, opts)
+	cb := f.onWriteSegs
+	honor := f.honorCASMtime
+	f.mu.Unlock()
+	if cb != nil {
+		if handled, attr, err := cb(ctx, ino, segs, expectedSize); handled {
+			return attr, err
+		}
+	}
+	attr, err := f.mem.WriteSegments(ctx, ino, segs, expectedSize)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	if honor && opts.Mtime != nil {
+		mt := opts.Mtime.Truncate(time.Millisecond)
+		updated, serr := f.mem.SetAttr(ctx, ino, inofs.SetAttrRequest{Mtime: &mt})
+		if serr == nil {
+			attr = updated
+		}
+	}
+	return attr, nil
+}
+
+func TestTruncateVsFlushRaceAndEffectiveFloor(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("sqlite_wal_checkpoint_overlap_no_zero_hole", func(t *testing.T) {
+		mock := newInterceptFlushFS(true)
+		seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "sqlite.db", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		if _, err := sf.WriteAt(ctx, 0, bytes.Repeat([]byte("S"), 64*1024)); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		_ = sf.Release(ctx)
+
+		wb, err := New(mock, Config{
+			Policy:              PolicyWriteBack,
+			SyncMode:            SyncInteractive,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			StreamingChunkBytes: -1,
+			CacheDir:            t.TempDir(),
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		// Step 1: Shrink 64 KiB -> 4 KiB and write pages [0..8 KiB).
+		sz4k := int64(4096)
+		if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &sz4k}); err != nil {
+			t.Fatalf("shrink to 4k: %v", err)
+		}
+		page01 := make([]byte, 8192)
+		for i := range page01 {
+			page01[i] = byte('A' + (i/4096)%26)
+		}
+		if _, err := wb.WriteAt(ctx, seedAttr.Ino, 0, page01); err != nil {
+			t.Fatalf("write 0..8k: %v", err)
+		}
+		if err := wb.Fsync(ctx, seedAttr.Ino, false); err != nil {
+			t.Fatalf("interactive fsync: %v", err)
+		}
+
+		// Pause flush 1 inside WriteSegments so a concurrent pure-extending
+		// SetAttr(Size=16384) + page write [8192..16384) lands while flush 1 is in flight.
+		inWriteSeg := make(chan struct{})
+		releaseWriteSeg := make(chan struct{})
+		var hitOnce sync.Once
+		mock.mu.Lock()
+		mock.onWriteSegs = func(wctx context.Context, ino uint64, segs []inofs.WriteSegment, exp *int64) (bool, inofs.Attr, error) {
+			hitOnce.Do(func() {
+				close(inWriteSeg)
+				<-releaseWriteSeg
+			})
+			return false, inofs.Attr{}, nil
+		}
+		mock.mu.Unlock()
+
+		flush1Err := make(chan error, 1)
+		go func() {
+			flush1Err <- wb.flushInode(ctx, seedAttr.Ino)
+		}()
+
+		select {
+		case <-inWriteSeg:
+		case <-time.After(2 * time.Second):
+			close(releaseWriteSeg)
+			t.Fatal("timed out waiting for flush 1 to reach WriteSegments")
+		}
+
+		// Concurrent pure size-extending ftruncate(16384) + write [8192..16384).
+		sz16k := int64(16384)
+		if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &sz16k}); err != nil {
+			close(releaseWriteSeg)
+			t.Fatalf("concurrent extend to 16k: %v", err)
+		}
+		page23 := make([]byte, 8192)
+		for i := range page23 {
+			page23[i] = byte('C' + (i/4096)%26)
+		}
+		if _, err := wb.WriteAt(ctx, seedAttr.Ino, 8192, page23); err != nil {
+			close(releaseWriteSeg)
+			t.Fatalf("concurrent write 8k..16k: %v", err)
+		}
+
+		close(releaseWriteSeg)
+		if err := <-flush1Err; err != nil {
+			t.Fatalf("flush 1: %v", err)
+		}
+
+		// Flush 2 via Drain MUST NOT replay truncateFloor=4096 or punch a zero hole in [4096..8192)!
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+
+		want := append(append([]byte(nil), page01...), page23...)
+		raw, err := mock.mem.BatchRead(ctx, []uint64{seedAttr.Ino})
+		if err != nil {
+			t.Fatalf("BatchRead: %v", err)
+		}
+		if !bytes.Equal(raw[seedAttr.Ino], want) {
+			t.Fatalf("remote bytes corrupted after truncate-vs-flush overlap (len=%d want=%d, byte[4096]=%d want=%d)",
+				len(raw[seedAttr.Ino]), len(want), raw[seedAttr.Ino][4096], want[4096])
+		}
+		readBuf := make([]byte, len(want))
+		n, err := wb.ReadAt(ctx, seedAttr.Ino, 0, readBuf)
+		if err != nil || n != len(want) || !bytes.Equal(readBuf, want) {
+			t.Fatalf("wb ReadAt mismatch: n=%d err=%v", n, err)
+		}
+	})
+
+	t.Run("streaming_truncate_overlap_with_concurrent_extend", func(t *testing.T) {
+		const chunkSize = 64 * 1024
+		mock := newInterceptFlushFS(true)
+		seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "stream-trunc.db", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		if _, err := sf.WriteAt(ctx, 0, bytes.Repeat([]byte("O"), 128*1024)); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		_ = sf.Release(ctx)
+
+		wb, err := New(mock, Config{
+			Policy:                 PolicyWriteBack,
+			SyncMode:               SyncInteractive,
+			FlushInterval:          time.Hour,
+			FlushDebounce:          time.Hour,
+			StreamingChunkBytes:    chunkSize,
+			StreamingMaxBatchBytes: chunkSize,
+			CacheDir:               t.TempDir(),
+			WriteCacheFreeRatio:    -1,
+		})
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		// Shrink to 4 KiB, hold streaming truncate inside SetAttr(Size=4096) while
+		// a concurrent pure-extending SetAttr(Size=80 KiB) arrives.
+		inTrunc := make(chan struct{})
+		releaseTrunc := make(chan struct{})
+		var truncCount atomic.Int32
+		mock.mu.Lock()
+		mock.onSetAttr = func(sctx context.Context, ino uint64, req inofs.SetAttrRequest) (bool, inofs.Attr, error) {
+			if req.Size != nil && *req.Size == 4096 {
+				if truncCount.Add(1) == 1 {
+					close(inTrunc)
+					<-releaseTrunc
+				}
+			}
+			return false, inofs.Attr{}, nil
+		}
+		mock.mu.Unlock()
+
+		sz4k := int64(4096)
+		if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &sz4k}); err != nil {
+			t.Fatalf("shrink 4k: %v", err)
+		}
+		chunkData := bytes.Repeat([]byte("M"), chunkSize)
+		if _, err := wb.WriteAt(ctx, seedAttr.Ino, 0, chunkData); err != nil {
+			t.Fatalf("write 64k: %v", err)
+		}
+
+		select {
+		case <-inTrunc:
+		case <-time.After(3 * time.Second):
+			close(releaseTrunc)
+			t.Fatal("timed out waiting for streaming truncate")
+		}
+
+		// Concurrent pure-extending SetAttr(Size=80 KiB) while streaming truncate is in flight.
+		sz80k := int64(80 * 1024)
+		if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &sz80k}); err != nil {
+			close(releaseTrunc)
+			t.Fatalf("concurrent extend 80k: %v", err)
+		}
+		close(releaseTrunc)
+
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+		if got := truncCount.Load(); got != 1 {
+			t.Fatalf("truncate floor=4096 replayed %d times, want 1", got)
+		}
+		want := make([]byte, sz80k)
+		copy(want[:chunkSize], chunkData)
+		raw, _ := mock.mem.BatchRead(ctx, []uint64{seedAttr.Ino})
+		if !bytes.Equal(raw[seedAttr.Ino], want) {
+			t.Fatalf("remote bytes mismatch after streaming truncate+extend (len=%d want=%d, byte[4096]=%d)",
+				len(raw[seedAttr.Ino]), len(want), raw[seedAttr.Ino][4096])
+		}
+	})
+
+	t.Run("shrink_then_extend_before_flush_zeroes_gap", func(t *testing.T) {
+		mock := newInterceptFlushFS(true)
+		seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "shrink-extend.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		if _, err := sf.WriteAt(ctx, 0, bytes.Repeat([]byte("A"), 16*1024)); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		_ = sf.Release(ctx)
+
+		wb, err := New(mock, Config{
+			Policy:              PolicyWriteBack,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		sz4k := int64(4096)
+		sz12k := int64(12288)
+		if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &sz4k}); err != nil {
+			t.Fatalf("shrink: %v", err)
+		}
+		if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &sz12k}); err != nil {
+			t.Fatalf("extend: %v", err)
+		}
+
+		want := make([]byte, sz12k)
+		copy(want[:sz4k], bytes.Repeat([]byte("A"), int(sz4k)))
+
+		preBuf := make([]byte, sz12k)
+		if n, err := wb.ReadAt(ctx, seedAttr.Ino, 0, preBuf); err != nil || n != len(want) || !bytes.Equal(preBuf, want) {
+			t.Fatalf("pre-flush ReadAt mismatch: n=%d err=%v byte[4096]=%d", n, err, preBuf[4096])
+		}
+
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+		raw, _ := mock.mem.BatchRead(ctx, []uint64{seedAttr.Ino})
+		if !bytes.Equal(raw[seedAttr.Ino], want) {
+			t.Fatalf("post-flush remote mismatch: len=%d want=%d byte[4096]=%d", len(raw[seedAttr.Ino]), len(want), raw[seedAttr.Ino][4096])
+		}
+	})
+
+	t.Run("error_rollback_preserves_unapplied_truncate_and_protects_applied_truncate", func(t *testing.T) {
+		// Subcase 1: remote pre-write truncate fails while concurrent extend arrives ->
+		// rollback must preserve truncateFloor so old remote bytes are still zeroed on retry.
+		t.Run("remote_truncate_failed", func(t *testing.T) {
+			mock := newInterceptFlushFS(true)
+			seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "rb-trunc-fail.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("seed create: %v", err)
+			}
+			if _, err := sf.WriteAt(ctx, 0, bytes.Repeat([]byte("A"), 16*1024)); err != nil {
+				t.Fatalf("seed write: %v", err)
+			}
+			_ = sf.Release(ctx)
+
+			wb, err := New(mock, Config{
+				Policy:              PolicyWriteBack,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				StreamingChunkBytes: -1,
+			})
+			if err != nil {
+				t.Fatalf("new: %v", err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+			sz4k := int64(4096)
+			if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &sz4k}); err != nil {
+				t.Fatalf("shrink: %v", err)
+			}
+			// Write past the truncate floor leaving [4096, 6144) unwritten so
+			// pre-write SetAttr(Size=4096) is required to zero the gap.
+			p1 := bytes.Repeat([]byte("P"), 2048)
+			if _, err := wb.WriteAt(ctx, seedAttr.Ino, 6144, p1); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+
+			inTrunc := make(chan struct{})
+			releaseTrunc := make(chan struct{})
+			mock.mu.Lock()
+			mock.onSetAttr = func(sctx context.Context, ino uint64, req inofs.SetAttrRequest) (bool, inofs.Attr, error) {
+				if req.Size != nil && *req.Size == 4096 {
+					close(inTrunc)
+					<-releaseTrunc
+					return true, inofs.Attr{}, errors.New("transient truncate error")
+				}
+				return false, inofs.Attr{}, nil
+			}
+			mock.mu.Unlock()
+
+			flushErr := make(chan error, 1)
+			go func() { flushErr <- wb.flushInode(ctx, seedAttr.Ino) }()
+
+			<-inTrunc
+			sz12k := int64(12288)
+			if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &sz12k}); err != nil {
+				close(releaseTrunc)
+				t.Fatalf("concurrent extend: %v", err)
+			}
+			close(releaseTrunc)
+			if err := <-flushErr; err == nil {
+				t.Fatalf("expected flush error on failed truncate")
+			}
+
+			mock.mu.Lock()
+			mock.onSetAttr = nil
+			mock.mu.Unlock()
+
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("retry drain: %v", err)
+			}
+			want := make([]byte, sz12k)
+			copy(want[:4096], bytes.Repeat([]byte("A"), 4096))
+			copy(want[6144:8192], p1)
+			raw, _ := mock.mem.BatchRead(ctx, []uint64{seedAttr.Ino})
+			if !bytes.Equal(raw[seedAttr.Ino], want) {
+				t.Fatalf("after rollback retry: len=%d want=%d byte[4096]=%d byte[8192]=%d (want 0)", len(raw[seedAttr.Ino]), len(want), raw[seedAttr.Ino][4096], raw[seedAttr.Ino][8192])
+			}
+		})
+
+		// Subcase 2: remote truncate SUCCEEDS, then WriteSegments fails while
+		// newer writes and extend arrive -> rollback must NOT replay older truncate
+		// and must preserve newer writes on top of rolled-back spans.
+		t.Run("remote_truncate_succeeded_write_failed", func(t *testing.T) {
+			mock := newInterceptFlushFS(true)
+			seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "rb-write-fail.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("seed create: %v", err)
+			}
+			if _, err := sf.WriteAt(ctx, 0, bytes.Repeat([]byte("A"), 16*1024)); err != nil {
+				t.Fatalf("seed write: %v", err)
+			}
+			_ = sf.Release(ctx)
+
+			wb, err := New(mock, Config{
+				Policy:              PolicyWriteBack,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				StreamingChunkBytes: -1,
+			})
+			if err != nil {
+				t.Fatalf("new: %v", err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+			sz4k := int64(4096)
+			if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &sz4k}); err != nil {
+				t.Fatalf("shrink: %v", err)
+			}
+			// Leave [4096, 6144) unwritten so pre-write SetAttr(Size=4096) executes.
+			p1 := bytes.Repeat([]byte("P"), 2048)
+			if _, err := wb.WriteAt(ctx, seedAttr.Ino, 6144, p1); err != nil {
+				t.Fatalf("write p1: %v", err)
+			}
+
+			var truncAppliedCount atomic.Int32
+			inWrite := make(chan struct{})
+			releaseWrite := make(chan struct{})
+			mock.mu.Lock()
+			mock.onSetAttr = func(sctx context.Context, ino uint64, req inofs.SetAttrRequest) (bool, inofs.Attr, error) {
+				if req.Size != nil && *req.Size == 4096 {
+					truncAppliedCount.Add(1)
+				}
+				return false, inofs.Attr{}, nil
+			}
+			mock.onWriteSegs = func(wctx context.Context, ino uint64, segs []inofs.WriteSegment, exp *int64) (bool, inofs.Attr, error) {
+				close(inWrite)
+				<-releaseWrite
+				return true, inofs.Attr{}, errors.New("transient write error")
+			}
+			mock.mu.Unlock()
+
+			flushErr := make(chan error, 1)
+			go func() { flushErr <- wb.flushInode(ctx, seedAttr.Ino) }()
+
+			<-inWrite
+			// Newer overwrite inside [4096..5120) + extend to 12 KiB during failed WriteSegments.
+			p2 := bytes.Repeat([]byte("N"), 1024)
+			if _, err := wb.WriteAt(ctx, seedAttr.Ino, 4096, p2); err != nil {
+				close(releaseWrite)
+				t.Fatalf("concurrent write p2: %v", err)
+			}
+			sz12k := int64(12288)
+			if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &sz12k}); err != nil {
+				close(releaseWrite)
+				t.Fatalf("concurrent extend 12k: %v", err)
+			}
+			close(releaseWrite)
+			if err := <-flushErr; err == nil {
+				t.Fatalf("expected flush error on failed WriteSegments")
+			}
+
+			mock.mu.Lock()
+			mock.onWriteSegs = nil
+			mock.mu.Unlock()
+
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("retry drain: %v", err)
+			}
+			if got := truncAppliedCount.Load(); got != 1 {
+				t.Fatalf("already-applied remote truncate was replayed %d times, want 1", got)
+			}
+			want := make([]byte, sz12k)
+			copy(want[:4096], bytes.Repeat([]byte("A"), 4096))
+			copy(want[4096:4096+len(p2)], p2)
+			copy(want[6144:8192], p1)
+			raw, _ := mock.mem.BatchRead(ctx, []uint64{seedAttr.Ino})
+			if !bytes.Equal(raw[seedAttr.Ino], want) {
+				t.Fatalf("after rollback retry: len=%d want=%d byte[4096]=%d byte[5120]=%d",
+					len(raw[seedAttr.Ino]), len(want), raw[seedAttr.Ino][4096], raw[seedAttr.Ino][5120])
+			}
+		})
+
+		// Subcase 3: full overwrite covering [truncateFloor, finalSize) skips
+		// redundant pre-write SetAttr(Size=floor) and truncates via expectedSize.
+		t.Run("full_overwrite_skips_redundant_prewrite_truncate", func(t *testing.T) {
+			mock := newInterceptFlushFS(true)
+			seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "full-overwrite.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("seed create: %v", err)
+			}
+			if _, err := sf.WriteAt(ctx, 0, bytes.Repeat([]byte("A"), 16*1024)); err != nil {
+				t.Fatalf("seed write: %v", err)
+			}
+			_ = sf.Release(ctx)
+
+			wb, err := New(mock, Config{
+				Policy:              PolicyWriteBack,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				StreamingChunkBytes: -1,
+			})
+			if err != nil {
+				t.Fatalf("new: %v", err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+			var preTruncCalls atomic.Int32
+			mock.mu.Lock()
+			mock.onSetAttr = func(sctx context.Context, ino uint64, req inofs.SetAttrRequest) (bool, inofs.Attr, error) {
+				if req.Size != nil {
+					preTruncCalls.Add(1)
+				}
+				return false, inofs.Attr{}, nil
+			}
+			mock.mu.Unlock()
+
+			sz0 := int64(0)
+			if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &sz0}); err != nil {
+				t.Fatalf("truncate 0: %v", err)
+			}
+			want := bytes.Repeat([]byte("B"), 8192)
+			if _, err := wb.WriteAt(ctx, seedAttr.Ino, 0, want); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("drain: %v", err)
+			}
+			if got := preTruncCalls.Load(); got != 0 {
+				t.Fatalf("pre-write SetAttr(Size) calls = %d, want 0 when dirty spans cover [0, finalSize)", got)
+			}
+			raw, _ := mock.mem.BatchRead(ctx, []uint64{seedAttr.Ino})
+			if !bytes.Equal(raw[seedAttr.Ino], want) {
+				t.Fatalf("final content mismatch: len=%d want=%d", len(raw[seedAttr.Ino]), len(want))
+			}
+		})
+	})
+
+	t.Run("concurrent_readat_lseek_and_wal_observe_effective_truncate_floor", func(t *testing.T) {
+		mock := newInterceptFlushFS(true)
+		seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "eff-floor.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		if _, err := sf.WriteAt(ctx, 0, bytes.Repeat([]byte("A"), 16*1024)); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		_ = sf.Release(ctx)
+
+		cacheDir := t.TempDir()
+		wb, err := New(mock, Config{
+			Policy:              PolicyWriteBack,
+			SyncMode:            SyncInteractive,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			StreamingChunkBytes: -1,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		// Shrink to 4 KiB and write "MARK" at offset 6000 (creating [4096..6000) hole).
+		sz4k := int64(4096)
+		if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &sz4k}); err != nil {
+			t.Fatalf("shrink 4k: %v", err)
+		}
+		if _, err := wb.WriteAt(ctx, seedAttr.Ino, 6000, []byte("MARK")); err != nil {
+			t.Fatalf("write MARK: %v", err)
+		}
+
+		// Block flush BEFORE remote SetAttr(Size=4096) mutates remote (so remote still
+		// has 16 KiB of 'A', while dirty hasTruncate was detached into inFlightHasTruncate).
+		inTrunc := make(chan struct{})
+		releaseTrunc := make(chan struct{})
+		mock.mu.Lock()
+		mock.onSetAttr = func(sctx context.Context, ino uint64, req inofs.SetAttrRequest) (bool, inofs.Attr, error) {
+			if req.Size != nil && *req.Size == 4096 {
+				close(inTrunc)
+				<-releaseTrunc
+			}
+			return false, inofs.Attr{}, nil
+		}
+		mock.mu.Unlock()
+
+		flushErr := make(chan error, 1)
+		go func() { flushErr <- wb.flushInode(ctx, seedAttr.Ino) }()
+
+		<-inTrunc
+
+		// Verify detached state: dirty hasTruncate is false while effectiveTruncateFloor is (4096, true).
+		wb.mu.Lock()
+		buf := wb.inodes[seedAttr.Ino]
+		dirtyTrunc := buf.hasTruncate
+		effFloor, hasEff := buf.effectiveTruncateFloor()
+		wb.mu.Unlock()
+		if dirtyTrunc || !hasEff || effFloor != 4096 {
+			close(releaseTrunc)
+			t.Fatalf("unexpected truncate state during flush: dirtyTrunc=%v hasEff=%v effFloor=%d", dirtyTrunc, hasEff, effFloor)
+		}
+
+		// 1. ReadAt across [0..8192) must clamp remote at 4096 and zero-fill [4096..6000).
+		got := make([]byte, 8192)
+		n, err := wb.ReadAt(ctx, seedAttr.Ino, 0, got)
+		if err != nil || n != 6004 {
+			close(releaseTrunc)
+			t.Fatalf("ReadAt(0..8192) during flush: n=%d err=%v, want n=6004", n, err)
+		}
+		want := make([]byte, 6004)
+		copy(want[:4096], bytes.Repeat([]byte("A"), 4096))
+		copy(want[6000:], []byte("MARK"))
+		if !bytes.Equal(got[:n], want) {
+			close(releaseTrunc)
+			t.Fatalf("ReadAt saw stale remote bytes past in-flight truncate floor: byte[4096]=%d", got[4096])
+		}
+
+		// Fast path ReadAt starting at 4096 must also see zeros, not remote 'A'.
+		gap := make([]byte, 1024)
+		gn, gerr := wb.ReadAt(ctx, seedAttr.Ino, 4096, gap)
+		if gerr != nil || gn != 1024 || !bytes.Equal(gap, make([]byte, 1024)) {
+			close(releaseTrunc)
+			t.Fatalf("ReadAt(4096..5120) during flush: n=%d err=%v byte[0]=%d", gn, gerr, gap[0])
+		}
+
+		// 2. Lseek must observe the hole at [4096..6000) and data at 6000.
+		holeOff, err := wb.Lseek(ctx, seedAttr.Ino, 0, inofs.SeekHole)
+		if err != nil || holeOff != 4096 {
+			close(releaseTrunc)
+			t.Fatalf("Lseek(0, SeekHole) = %d (err=%v), want 4096", holeOff, err)
+		}
+		dataOff, err := wb.Lseek(ctx, seedAttr.Ino, 4096, inofs.SeekData)
+		if err != nil || dataOff != 6000 {
+			close(releaseTrunc)
+			t.Fatalf("Lseek(4096, SeekData) = %d (err=%v), want 6000", dataOff, err)
+		}
+
+		// 3. WAL staging snapshot during flush must carry TruncateSize == 4096.
+		if err := wb.Fsync(ctx, seedAttr.Ino, false); err != nil {
+			close(releaseTrunc)
+			t.Fatalf("Fsync during flush: %v", err)
+		}
+		walFiles, _, err := wb.stage.scanForRecovery()
+		if err != nil || len(walFiles) != 1 {
+			close(releaseTrunc)
+			t.Fatalf("scanForRecovery: files=%v err=%v", walFiles, err)
+		}
+		rd, err := wb.stage.verifyAndOpen(walFiles[0])
+		if err != nil {
+			close(releaseTrunc)
+			t.Fatalf("verifyAndOpen WAL: %v", err)
+		}
+		walMeta := rd.meta
+		rd.close()
+		if !walMeta.hasTruncate() || walMeta.TruncateSize != 4096 {
+			close(releaseTrunc)
+			t.Fatalf("WAL during flush = %+v, want hasTruncate=true TruncateSize=4096", walMeta)
+		}
+
+		// 4. Concurrent deeper shrink (2048) while in-flight truncate (4096) is still running:
+		// effectiveTruncateFloor must return min(2048, 4096) = 2048.
+		sz2k := int64(2048)
+		if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &sz2k}); err != nil {
+			close(releaseTrunc)
+			t.Fatalf("concurrent deeper shrink 2k: %v", err)
+		}
+		wb.mu.Lock()
+		effFloor2, hasEff2 := buf.effectiveTruncateFloor()
+		wb.mu.Unlock()
+		if !hasEff2 || effFloor2 != 2048 {
+			close(releaseTrunc)
+			t.Fatalf("effectiveTruncateFloor with both dirty(2048) & inFlight(4096) = (%d, %v), want (2048, true)", effFloor2, hasEff2)
+		}
+
+		close(releaseTrunc)
+		if err := <-flushErr; err != nil {
+			t.Fatalf("flush 1: %v", err)
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+		raw, _ := mock.mem.BatchRead(ctx, []uint64{seedAttr.Ino})
+		if len(raw[seedAttr.Ino]) != 2048 || !bytes.Equal(raw[seedAttr.Ino], bytes.Repeat([]byte("A"), 2048)) {
+			t.Fatalf("final remote after deeper shrink: len=%d", len(raw[seedAttr.Ino]))
+		}
+	})
+}
+
+/* P1-1: Fold Mtime into WriteSegments via WriteCASOptions.Mtime Tests */
+
+func TestWriteSegmentsMtimeFoldingAndSetAttrFallback(t *testing.T) {
+	ctx := context.Background()
+	targetMT := time.Date(2025, 3, 14, 15, 9, 26, 535_000_000, time.UTC)
+
+	t.Run("honored_mtime_skips_redundant_setattr", func(t *testing.T) {
+		mock := newInterceptFlushFS(true)
+		seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "fold-mtime.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		_ = sf.Release(ctx)
+
+		wb, err := New(mock, Config{
+			Policy:              PolicyWriteBack,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		if _, err := wb.WriteAt(ctx, seedAttr.Ino, 0, []byte("hello-world")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Mtime: &targetMT}); err != nil {
+			t.Fatalf("setattr mtime: %v", err)
+		}
+
+		// Preserve existing WriteCASOptions on caller ctx when flushing.
+		casCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{ExpectedRevision: 9, Strict: true})
+		if err := wb.flushInode(casCtx, seedAttr.Ino); err != nil {
+			t.Fatalf("flushInode: %v", err)
+		}
+
+		mock.mu.Lock()
+		segCalls := append([]inofs.WriteCASOptions(nil), mock.writeSegCalls...)
+		saCalls := append([]inofs.SetAttrRequest(nil), mock.setAttrCalls...)
+		mock.mu.Unlock()
+
+		if len(segCalls) != 1 {
+			t.Fatalf("WriteSegments count = %d, want 1", len(segCalls))
+		}
+		if segCalls[0].Mtime == nil || !segCalls[0].Mtime.Equal(targetMT) {
+			t.Fatalf("WriteSegments opts.Mtime = %v, want %v", segCalls[0].Mtime, targetMT)
+		}
+		if segCalls[0].ExpectedRevision != 9 || !segCalls[0].Strict {
+			t.Fatalf("existing WriteCASOptions not preserved: %+v", segCalls[0])
+		}
+		if len(saCalls) != 0 {
+			t.Fatalf("expected 0 redundant SetAttr RPCs when WriteSegments honored Mtime, got %d: %+v", len(saCalls), saCalls)
+		}
+		gotAttr, err := mock.mem.GetAttr(ctx, seedAttr.Ino)
+		if err != nil || !gotAttr.Mtime.Truncate(time.Millisecond).Equal(targetMT.Truncate(time.Millisecond)) {
+			t.Fatalf("remote attr.Mtime = %v (err=%v), want %v", gotAttr.Mtime, err, targetMT)
+		}
+
+		// WriteAt alone (no explicit SetAttr(Mtime)) passes client lastModTime via WriteCASOptions.Mtime.
+		if _, err := wb.WriteAt(ctx, seedAttr.Ino, 0, []byte("client-time")); err != nil {
+			t.Fatalf("write 2: %v", err)
+		}
+		wb.mu.Lock()
+		wantLastMod := wb.inodes[seedAttr.Ino].lastModTime
+		wb.mu.Unlock()
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("drain 2: %v", err)
+		}
+		mock.mu.Lock()
+		lastOpts := mock.writeSegCalls[len(mock.writeSegCalls)-1]
+		saCountAfter := len(mock.setAttrCalls)
+		mock.mu.Unlock()
+		if lastOpts.Mtime == nil || !lastOpts.Mtime.Equal(wantLastMod) {
+			t.Fatalf("WriteAt-only opts.Mtime = %v, want %v", lastOpts.Mtime, wantLastMod)
+		}
+		if saCountAfter != 0 {
+			t.Fatalf("WriteAt-only triggered %d SetAttr RPCs, want 0", saCountAfter)
+		}
+	})
+
+	t.Run("legacy_server_ignores_mtime_falls_back_to_setattr", func(t *testing.T) {
+		mock := newInterceptFlushFS(false) // simulates legacy server ignoring WriteCASOptions.Mtime
+		seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "legacy-mtime.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		_ = sf.Release(ctx)
+
+		wb, err := New(mock, Config{
+			Policy:              PolicyWriteBack,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		if _, err := wb.WriteAt(ctx, seedAttr.Ino, 0, []byte("legacy-data")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Mtime: &targetMT}); err != nil {
+			t.Fatalf("setattr mtime: %v", err)
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+
+		mock.mu.Lock()
+		segCalls := append([]inofs.WriteCASOptions(nil), mock.writeSegCalls...)
+		saCalls := append([]inofs.SetAttrRequest(nil), mock.setAttrCalls...)
+		mock.mu.Unlock()
+
+		if len(segCalls) != 1 || segCalls[0].Mtime == nil || !segCalls[0].Mtime.Equal(targetMT) {
+			t.Fatalf("WriteSegments calls = %+v, want 1 call with Mtime=%v", segCalls, targetMT)
+		}
+		if len(saCalls) != 1 || saCalls[0].Mtime == nil || !saCalls[0].Mtime.Equal(targetMT) {
+			t.Fatalf("legacy fallback SetAttr calls = %+v, want 1 call with Mtime=%v", saCalls, targetMT)
+		}
+		gotAttr, err := mock.mem.GetAttr(ctx, seedAttr.Ino)
+		if err != nil || !gotAttr.Mtime.Equal(targetMT) {
+			t.Fatalf("remote attr.Mtime = %v (err=%v), want %v", gotAttr.Mtime, err, targetMT)
+		}
+	})
+
+	t.Run("mode_and_mtime_honored_sends_setattr_for_mode_only", func(t *testing.T) {
+		mock := newInterceptFlushFS(true)
+		seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "mode-mtime.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		_ = sf.Release(ctx)
+
+		wb, err := New(mock, Config{
+			Policy:              PolicyWriteBack,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		if _, err := wb.WriteAt(ctx, seedAttr.Ino, 0, []byte("mode-and-mtime")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		newMode := uint32(0o600)
+		if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Mode: &newMode, Mtime: &targetMT}); err != nil {
+			t.Fatalf("setattr mode+mtime: %v", err)
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+
+		mock.mu.Lock()
+		segCalls := append([]inofs.WriteCASOptions(nil), mock.writeSegCalls...)
+		saCalls := append([]inofs.SetAttrRequest(nil), mock.setAttrCalls...)
+		mock.mu.Unlock()
+
+		if len(segCalls) != 1 || segCalls[0].Mtime == nil || !segCalls[0].Mtime.Equal(targetMT) {
+			t.Fatalf("WriteSegments calls = %+v, want 1 call with Mtime=%v", segCalls, targetMT)
+		}
+		if len(saCalls) != 1 {
+			t.Fatalf("expected 1 SetAttr call for Mode only, got %d: %+v", len(saCalls), saCalls)
+		}
+		if saCalls[0].Mode == nil || *saCalls[0].Mode != 0o600 {
+			t.Fatalf("SetAttr Mode = %v, want 0600", saCalls[0].Mode)
+		}
+		if saCalls[0].Mtime != nil || saCalls[0].MtimeNow {
+			t.Fatalf("SetAttr should not resend folded Mtime: %+v", saCalls[0])
+		}
+		gotAttr, err := mock.mem.GetAttr(ctx, seedAttr.Ino)
+		if err != nil || gotAttr.Mode != 0o600 || !gotAttr.Mtime.Truncate(time.Millisecond).Equal(targetMT.Truncate(time.Millisecond)) {
+			t.Fatalf("remote attr = %+v (err=%v), want mode=0600 mtime=%v", gotAttr, err, targetMT)
+		}
+	})
+
+	t.Run("atime_now_and_mtime_now_preserved_and_folded", func(t *testing.T) {
+		mock := newInterceptFlushFS(true)
+		seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, "utime-now.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		_ = sf.Release(ctx)
+
+		wb, err := New(mock, Config{
+			Policy:              PolicyWriteBack,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		// Metadata-only SetAttr(AtimeNow, MtimeNow) must preserve both flags on forward.
+		if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{AtimeNow: true, MtimeNow: true}); err != nil {
+			t.Fatalf("setattr now: %v", err)
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("drain 1: %v", err)
+		}
+		mock.mu.Lock()
+		if len(mock.setAttrCalls) != 1 || !mock.setAttrCalls[0].AtimeNow || !mock.setAttrCalls[0].MtimeNow {
+			calls := append([]inofs.SetAttrRequest(nil), mock.setAttrCalls...)
+			mock.mu.Unlock()
+			t.Fatalf("SetAttr(AtimeNow, MtimeNow) dropped flags: %+v", calls)
+		}
+		mock.setAttrCalls = nil
+		mock.writeSegCalls = nil
+		mock.mu.Unlock()
+
+		// WriteAt + SetAttr(MtimeNow: true) folds Mtime into WriteSegments and skips trailing SetAttr.
+		if _, err := wb.WriteAt(ctx, seedAttr.Ino, 0, []byte("now-fold")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{MtimeNow: true}); err != nil {
+			t.Fatalf("setattr MtimeNow: %v", err)
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("drain 2: %v", err)
+		}
+		mock.mu.Lock()
+		segCalls := append([]inofs.WriteCASOptions(nil), mock.writeSegCalls...)
+		saCalls := append([]inofs.SetAttrRequest(nil), mock.setAttrCalls...)
+		mock.mu.Unlock()
+		if len(segCalls) != 1 || segCalls[0].Mtime == nil {
+			t.Fatalf("WriteSegments calls = %+v, want 1 call with non-nil Mtime", segCalls)
+		}
+		if len(saCalls) != 0 {
+			t.Fatalf("expected 0 redundant SetAttr RPCs after folding MtimeNow, got %d: %+v", len(saCalls), saCalls)
+		}
+	})
+}

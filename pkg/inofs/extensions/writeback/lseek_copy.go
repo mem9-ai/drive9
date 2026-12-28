@@ -22,7 +22,7 @@ func (w *FS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (i
 	resolved := w.resolveInoLocked(ino)
 	_, isTemp := w.tempNodes[resolved]
 	buf := w.inodes[resolved]
-	if !isTemp && (buf == nil || (!buf.hasDirtyData() && !buf.hasTruncate && !buf.hasPendingSize && !buf.hasLogicalSize)) {
+	if !isTemp && (buf == nil || (!buf.hasDirtyData() && !buf.hasTruncate && !buf.inFlightHasTruncate && !buf.hasPendingSize && !buf.inFlightHasPendingSize && !buf.hasLogicalSize)) {
 		w.mu.Unlock()
 		return inofs.ForwardLseek(ctx, w.Inner, resolved, offset, whence)
 	}
@@ -36,8 +36,7 @@ func (w *FS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (i
 	if buf != nil {
 		dirtyRanges = mergedDirtyRanges(&buf.inFlight, &buf.intervals)
 		dirtyLogicalSize = buf.effectiveDirtySize()
-		hasTruncate = buf.hasTruncate
-		truncateFloor = buf.truncateFloor
+		truncateFloor, hasTruncate = buf.effectiveTruncateFloor()
 	}
 	w.mu.Unlock()
 

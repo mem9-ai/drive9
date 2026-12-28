@@ -101,7 +101,6 @@ type inodeBuf struct {
 	truncateFloor  int64
 	hasPendingSize bool
 	pendingSize    int64
-	truncGen       uint64
 	meta           *dirtyMeta
 	metaGen        uint64
 	dirtyGen       uint64
@@ -132,6 +131,7 @@ type inodeBuf struct {
 	inFlightHasTruncate    bool
 	inFlightTruncateFloor  int64
 	inFlightHasPendingSize bool
+	inFlightPendingSize    int64
 
 	budgetCharged      int64
 	dirtyAccounted     int64
@@ -151,17 +151,67 @@ func (b *inodeBuf) hasDirtyData() bool {
 }
 
 func (b *inodeBuf) hasPendingFlush() bool {
-	return b.hasDirtyData() || b.hasTruncate || b.hasPendingSize || !b.meta.isEmpty()
+	return b.hasDirtyData() ||
+		b.hasTruncate || b.inFlightHasTruncate ||
+		b.hasPendingSize || b.inFlightHasPendingSize ||
+		!b.meta.isEmpty()
 }
 
 func (b *inodeBuf) hasInFlightFlush() bool {
-	return b.inFlightOpID != "" || !b.inFlight.isEmpty() || len(b.flushMu) > 0 || b.flushWaiters.Load() > 0
+	return b.inFlightOpID != "" || !b.inFlight.isEmpty() ||
+		b.inFlightHasTruncate || b.inFlightHasPendingSize ||
+		len(b.flushMu) > 0 || b.flushWaiters.Load() > 0
+}
+
+// effectiveTruncateFloor returns the lowest uncommitted truncate floor across
+// both dirty (not-yet-flushed) and in-flight flush state so concurrent ReadAt,
+// Lseek, GetAttr, and WAL snapshots never observe stale remote bytes past an
+// uncommitted shrink.
+func (b *inodeBuf) effectiveTruncateFloor() (int64, bool) {
+	var (
+		floor int64
+		ok    bool
+	)
+	if b.hasTruncate {
+		floor = b.truncateFloor
+		ok = true
+	}
+	if b.inFlightHasTruncate {
+		if !ok || b.inFlightTruncateFloor < floor {
+			floor = b.inFlightTruncateFloor
+			ok = true
+		}
+	}
+	return floor, ok
+}
+
+// restoreInFlightTruncateLocked merges detached in-flight truncate/size state
+// back into the dirty fields on flush failure. When remoteTruncateApplied is
+// true, the remote backend already applied the in-flight shrink so an older
+// truncate floor is never replayed on top of newer writes or extensions.
+func (b *inodeBuf) restoreInFlightTruncateLocked(remoteTruncateApplied bool) {
+	if !remoteTruncateApplied && b.inFlightHasTruncate {
+		if !b.hasTruncate || b.inFlightTruncateFloor < b.truncateFloor {
+			b.hasTruncate = true
+			b.truncateFloor = b.inFlightTruncateFloor
+		}
+	}
+	if b.inFlightHasPendingSize && !b.hasPendingSize {
+		b.hasPendingSize = true
+		b.pendingSize = b.inFlightPendingSize
+	}
+	b.inFlightHasTruncate = false
+	b.inFlightTruncateFloor = 0
+	b.inFlightHasPendingSize = false
+	b.inFlightPendingSize = 0
 }
 
 func (b *inodeBuf) effectiveDirtySize() int64 {
 	var sz int64
 	if b.hasPendingSize && b.pendingSize > sz {
 		sz = b.pendingSize
+	} else if !b.hasPendingSize && !b.hasTruncate && b.inFlightHasPendingSize && b.inFlightPendingSize > sz {
+		sz = b.inFlightPendingSize
 	}
 	if b.hasLogicalSize && b.logicalSize > sz {
 		sz = b.logicalSize
@@ -176,10 +226,10 @@ func (b *inodeBuf) effectiveDirtySize() int64 {
 }
 
 func (b *inodeBuf) effectiveSize(remoteSize int64) int64 {
-	if b.hasTruncate {
+	if _, hasTrunc := b.effectiveTruncateFloor(); hasTrunc {
 		return b.effectiveDirtySize()
 	}
-	if b.hasDirtyData() || b.hasPendingSize || b.hasLogicalSize {
+	if b.hasDirtyData() || b.hasPendingSize || b.inFlightHasPendingSize || b.hasLogicalSize {
 		return max(remoteSize, b.effectiveDirtySize())
 	}
 	return remoteSize
@@ -241,6 +291,7 @@ func (b *inodeBuf) clearInFlightMetaLocked() {
 	b.inFlightHasTruncate = false
 	b.inFlightTruncateFloor = 0
 	b.inFlightHasPendingSize = false
+	b.inFlightPendingSize = 0
 }
 
 /* FS Implementation */
@@ -786,6 +837,16 @@ func updateBufBaseRevisionLocked(buf *inodeBuf, attr inofs.Attr) {
 	buf.baseRevErr = nil
 }
 
+func updateBufCommittedAttrLocked(buf *inodeBuf, attr inofs.Attr) {
+	if attr.Size >= 0 {
+		buf.baseSize = attr.Size
+		buf.hasBaseSize = true
+	}
+	if attr.Revision > 0 {
+		updateBufBaseRevisionLocked(buf, attr)
+	}
+}
+
 // syncBufAccountingLocked reconciles buf's RAM budget charge and total dirty
 // byte counters against buf's current intervals and inFlight spans.
 func (w *FS) syncBufAccountingLocked(buf *inodeBuf) {
@@ -952,7 +1013,7 @@ func (w *FS) reclaimRAM(target int64) int64 {
 		if totalFreed >= target {
 			break
 		}
-		freed, err := w.spillInodeMem(c.ino)
+		freed, err := w.spillInodeMem(context.Background(), c.ino, false)
 		if err != nil {
 			if errors.Is(err, inofs.ErrNoSpace) {
 				break
@@ -964,33 +1025,144 @@ func (w *FS) reclaimRAM(target int64) int64 {
 	return totalFreed
 }
 
-// spillInodeMem spills all currently unspilled in-memory spans of ino into a
-// disk spillFile, releasing the RAM bytes back to membudget.Budget.
-func (w *FS) spillInodeMem(ino uint64) (int64, error) {
+func (w *FS) bgLoopActive() bool {
+	if !w.cfg.asyncWorkers() {
+		return false
+	}
+	w.bgMu.Lock()
+	active := w.bgStarted && !w.bgStopped
+	w.bgMu.Unlock()
+	return active
+}
+
+func (w *FS) onSpillPressure() {
+	w.wakeStreaming()
+	w.wakeWorkers()
+}
+
+// reserveSpillSpace reserves n bytes from w.spill without holding any writeback
+// lock or spillFile refcount. When background flush workers are active, it
+// blocks with context-aware backpressure and wakes flushers immediately; in
+// PolicyCloseSync without a background loop, it synchronously flushes one
+// spilled inode at a time to reclaim spill quota.
+func (w *FS) reserveSpillSpace(ctx context.Context, n int64) error {
+	if w.spill == nil || n <= 0 {
+		return nil
+	}
+	if w.bgLoopActive() {
+		return w.spill.reserveCtx(ctx, n, true, w.onSpillPressure)
+	}
+	for {
+		err := w.spill.tryReserve(n)
+		if err == nil || !errors.Is(err, inofs.ErrNoSpace) {
+			return err
+		}
+		if w.cfg.Policy != PolicyCloseSync || (w.spill.maxBytes > 0 && n > w.spill.maxBytes) || w.spill.UsedBytes() == 0 {
+			return inofs.ErrNoSpace
+		}
+		flushed, ferr := w.flushOneSpilledInode(ctx)
+		if ferr != nil {
+			return ferr
+		}
+		if !flushed {
+			return inofs.ErrNoSpace
+		}
+	}
+}
+
+// spillInodeMem spills currently unspilled in-memory spans of ino into a disk
+// spillFile, releasing the RAM bytes back to membudget.Budget. When allowWait
+// is true, spill quota saturation applies context-aware backpressure while
+// holding zero writeback locks and zero spillFile references.
+func (w *FS) spillInodeMem(ctx context.Context, ino uint64, allowWait bool) (int64, error) {
 	if w.spill == nil {
 		return 0, inofs.ErrNoSpace
 	}
 
-	w.mu.Lock()
-	resolved := w.resolveInoLocked(ino)
-	buf := w.inodes[resolved]
-	if buf == nil || buf.intervals.memBytes() == 0 {
+	var (
+		resolved   uint64
+		candidates []memSpillCandidate
+		sf         *spillFile
+		reserved   int64
+		totalBytes int64
+	)
+	defer func() {
+		if reserved > 0 {
+			w.spill.releaseBytes(reserved)
+		}
+	}()
+
+	for {
+		w.mu.Lock()
+		resolved = w.resolveInoLocked(ino)
+		buf := w.inodes[resolved]
+		if buf == nil {
+			w.mu.Unlock()
+			return 0, nil
+		}
+		needBytes := buf.intervals.memBytes()
 		w.mu.Unlock()
-		return 0, nil
-	}
-	candidates := buf.intervals.markMemSpansForSpill()
-	if len(candidates) == 0 {
+		if needBytes <= 0 {
+			return 0, nil
+		}
+		if w.spill.maxBytes > 0 && needBytes > w.spill.maxBytes {
+			needBytes = w.spill.maxBytes
+		}
+
+		if allowWait {
+			if err := w.reserveSpillSpace(ctx, needBytes); err != nil {
+				return 0, err
+			}
+		} else {
+			if err := w.spill.tryReserve(needBytes); err != nil {
+				if errors.Is(err, inofs.ErrNoSpace) {
+					w.onSpillPressure()
+				}
+				return 0, err
+			}
+		}
+		reserved = needBytes
+
+		w.mu.Lock()
+		resolved = w.resolveInoLocked(ino)
+		buf = w.inodes[resolved]
+		if buf == nil || buf.intervals.memBytes() == 0 {
+			w.mu.Unlock()
+			return 0, nil
+		}
+		candidates = buf.intervals.markMemSpansForSpillLimit(reserved)
+		if len(candidates) == 0 {
+			smallest := buf.intervals.minUnspilledMemSpan()
+			w.mu.Unlock()
+			w.spill.releaseBytes(reserved)
+			reserved = 0
+			if smallest <= 0 {
+				return 0, nil
+			}
+			if w.spill.maxBytes > 0 && smallest > w.spill.maxBytes {
+				return 0, inofs.ErrNoSpace
+			}
+			continue
+		}
+		totalBytes = 0
+		for _, c := range candidates {
+			totalBytes += int64(len(c.data))
+		}
+		sf = buf.activeSpill
+		if sf != nil && sf.isFrozen() {
+			sf = nil
+		}
+		if sf != nil {
+			sf.retain()
+		}
 		w.mu.Unlock()
-		return 0, nil
+
+		if excess := reserved - totalBytes; excess > 0 {
+			w.spill.releaseBytes(excess)
+			reserved = totalBytes
+		}
+		break
 	}
-	sf := buf.activeSpill
-	if sf != nil && sf.isFrozen() {
-		sf = nil
-	}
-	if sf != nil {
-		sf.retain()
-	}
-	w.mu.Unlock()
 
 	clearFlags := func() {
 		w.mu.Lock()
@@ -998,16 +1170,6 @@ func (w *FS) spillInodeMem(ino uint64) (int64, error) {
 			cur.intervals.clearSpillingFlags(candidates)
 		}
 		w.mu.Unlock()
-	}
-
-	var totalBytes int64
-	for _, c := range candidates {
-		totalBytes += int64(len(c.data))
-	}
-	if err := w.spill.checkQuota(totalBytes); err != nil {
-		sf.release()
-		clearFlags()
-		return 0, err
 	}
 
 	var heldFiles []*spillFile
@@ -1032,7 +1194,7 @@ func (w *FS) spillInodeMem(ino uint64) (int64, error) {
 
 	reps := make([]spilledMemReplacement, 0, len(candidates))
 	for _, c := range candidates {
-		fileOff, werr := sf.append(c.data)
+		fileOff, werr := sf.appendReserved(c.data)
 		if errors.Is(werr, errSpillFrozen) {
 			sf, err = w.spill.createFile(resolved)
 			if err != nil {
@@ -1041,13 +1203,14 @@ func (w *FS) spillInodeMem(ino uint64) (int64, error) {
 				return 0, err
 			}
 			heldFiles = append(heldFiles, sf)
-			fileOff, werr = sf.append(c.data)
+			fileOff, werr = sf.appendReserved(c.data)
 		}
 		if werr != nil {
 			releaseHeld()
 			clearFlags()
 			return 0, werr
 		}
+		reserved -= int64(len(c.data))
 		reps = append(reps, spilledMemReplacement{
 			start:   c.start,
 			data:    c.data,
@@ -1058,7 +1221,7 @@ func (w *FS) spillInodeMem(ino uint64) (int64, error) {
 
 	w.mu.Lock()
 	resolved = w.resolveInoLocked(ino)
-	buf = w.inodes[resolved]
+	buf := w.inodes[resolved]
 	var freedRAM int64
 	if buf != nil {
 		freedRAM = buf.intervals.commitSpilledMemSpans(reps)
@@ -1073,11 +1236,21 @@ func (w *FS) spillInodeMem(ino uint64) (int64, error) {
 	w.mu.Unlock()
 
 	releaseHeld()
+	if w.spill.HighWater() {
+		w.wakeStreaming()
+		w.wakeWorkers()
+	}
 	return freedRAM, nil
 }
 
 func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byte, baseRev, baseSize int64, hasBaseRev bool, snapSeq uint64) (int, error) {
 	reqBytes := int64(len(data))
+	var reserved int64
+	defer func() {
+		if reserved > 0 {
+			w.spill.releaseBytes(reserved)
+		}
+	}()
 
 	for {
 		w.mu.Lock()
@@ -1092,7 +1265,7 @@ func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byt
 		setBufBaseRevisionLocked(buf, baseRev, baseSize, hasBaseRev)
 		sf := buf.activeSpill
 		snapGen := buf.intervalGen
-		if sf != nil && !sf.isFrozen() {
+		if reserved == 0 && sf != nil && !sf.isFrozen() {
 			if fileOff, ok := buf.intervals.findInPlaceSpill(off, reqBytes, sf); ok {
 				sf.retain()
 				w.mu.Unlock()
@@ -1128,10 +1301,11 @@ func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byt
 					w.mu.Unlock()
 
 					sf.release()
-					if streamReady {
+					highWater := w.spill.HighWater()
+					if streamReady || highWater {
 						w.wakeStreaming()
 					}
-					if w.cfg.Policy == PolicyWriteBack {
+					if w.cfg.Policy == PolicyWriteBack || highWater {
 						w.wakeWorkers()
 					}
 					return len(data), nil
@@ -1143,6 +1317,16 @@ func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byt
 				return 0, err
 			}
 		}
+		if reserved == 0 {
+			// Release w.mu while holding zero spillFile refs before waiting for
+			// spill space so background flushes can destroy spill files freely.
+			w.mu.Unlock()
+			if err := w.reserveSpillSpace(ctx, reqBytes); err != nil {
+				return 0, err
+			}
+			reserved = reqBytes
+			continue
+		}
 		if sf != nil && sf.isFrozen() {
 			sf = nil
 		}
@@ -1153,9 +1337,6 @@ func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byt
 
 		createdNew := false
 		if sf == nil {
-			if err := w.spill.checkQuota(reqBytes); err != nil {
-				return 0, err
-			}
 			var err error
 			sf, err = w.spill.createFile(resolved)
 			if err != nil {
@@ -1164,7 +1345,7 @@ func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byt
 			createdNew = true
 		}
 
-		fileOff, err := sf.append(data)
+		fileOff, err := sf.appendReserved(data)
 		if err != nil {
 			sf.release()
 			if errors.Is(err, errSpillFrozen) {
@@ -1172,6 +1353,7 @@ func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byt
 			}
 			return 0, err
 		}
+		reserved = 0
 
 		now := time.Now()
 		w.mu.Lock()
@@ -1205,10 +1387,11 @@ func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byt
 		w.mu.Unlock()
 
 		sf.release()
-		if streamReady {
+		highWater := w.spill.HighWater()
+		if streamReady || highWater {
 			w.wakeStreaming()
 		}
-		if w.cfg.Policy == PolicyWriteBack {
+		if w.cfg.Policy == PolicyWriteBack || highWater {
 			w.wakeWorkers()
 		}
 		return len(data), nil
@@ -1376,28 +1559,32 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		buf := w.getOrCreateBufLocked(resolved)
 		if req.Size != nil {
 			newSz := *req.Size
-			buf.intervals.truncate(newSz)
-			buf.inFlight.truncate(newSz)
-			if newSz == 0 && buf.intervals.isEmpty() && buf.inFlight.isEmpty() {
-				buf.detachActiveSpillLocked()
+			curSize := buf.effectiveDirtySize()
+			if newSz < curSize {
+				buf.intervals.truncate(newSz)
+				buf.inFlight.truncate(newSz)
+				if newSz == 0 && buf.intervals.isEmpty() && buf.inFlight.isEmpty() {
+					buf.detachActiveSpillLocked()
+				}
+				if !buf.hasTruncate || newSz < buf.truncateFloor {
+					buf.hasTruncate = true
+					buf.truncateFloor = newSz
+				}
+				buf.intervalGen++
+				buf.streamReady = w.hasStreamableChunkLocked(buf)
 			}
 			buf.hasLogicalSize = true
 			buf.logicalSize = newSz
-			buf.hasTruncate = true
-			buf.truncateFloor = newSz
 			buf.hasPendingSize = true
 			buf.pendingSize = newSz
-			buf.truncGen++
 			buf.markDirtyLocked()
-			buf.intervalGen++
 			buf.lastModTime = now
 			buf.hasLastModTime = true
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
-			buf.streamReady = w.hasStreamableChunkLocked(buf)
 			w.syncBufAccountingLocked(buf)
 		}
-		if req.Mode != nil || req.UID != nil || req.GID != nil || req.Atime != nil || req.Mtime != nil || req.Ctime != nil || req.KillSUIDGID {
+		if hasMetaFields(req) {
 			if buf.meta == nil {
 				buf.meta = &dirtyMeta{}
 			}
@@ -1416,6 +1603,10 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	// Non-size metadata-only SetAttr in Exclusive / WriteBack mode: coalesce locally.
 	metaOnly := req.Size == nil && req.ExpectedRevision == 0 && (w.cfg.Exclusive || w.cfg.Policy == PolicyWriteBack)
 	if metaOnly {
+		if !hasMetaFields(req) {
+			w.mu.Unlock()
+			return w.GetAttr(ctx, ino)
+		}
 		resolved, baseRev, baseSize, hasBaseRev, revErr = w.refreshBaseRevLocked(ctx, ino, baseRev, baseSize, hasBaseRev, snapSeq)
 		if revErr != nil {
 			w.mu.Unlock()
@@ -1436,7 +1627,7 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		return w.GetAttr(ctx, ino)
 	}
 
-	// Size change (truncate): update dirty intervals & truncate floor.
+	// Size change (truncate or extend): update dirty intervals & truncate floor.
 	if req.Size != nil {
 		newSz := *req.Size
 		resolved, baseRev, baseSize, hasBaseRev, revErr = w.refreshBaseRevLocked(ctx, ino, baseRev, baseSize, hasBaseRev, snapSeq)
@@ -1446,30 +1637,68 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		}
 		buf := w.getOrCreateBufLocked(resolved)
 		setBufBaseRevisionLocked(buf, baseRev, baseSize, hasBaseRev)
-		buf.intervals.truncate(newSz)
-		buf.inFlight.truncate(newSz)
-		if newSz == 0 && buf.intervals.isEmpty() && buf.inFlight.isEmpty() {
-			buf.detachActiveSpillLocked()
+
+		// Determine current effective size so pure size extensions (newSz >= curSize)
+		// never set hasTruncate or move truncateFloor backward.
+		var curSize int64
+		if _, hasTrunc := buf.effectiveTruncateFloor(); hasTrunc {
+			curSize = buf.effectiveDirtySize()
+		} else if buf.hasBaseSize {
+			curSize = buf.effectiveSize(buf.baseSize)
+		} else {
+			target := resolved
+			seqBefore := w.flushDoneSeq
+			w.mu.Unlock()
+			remoteAttr, gerr := w.Inner.GetAttr(ctx, target)
+			w.mu.Lock()
+			if gerr != nil {
+				if w.inodes[target] == buf && !buf.hasPendingFlush() && !buf.hasInFlightFlush() && !buf.hasLogicalSize {
+					delete(w.inodes, target)
+					w.syncInoPinLocked(target)
+				}
+				w.mu.Unlock()
+				return inofs.Attr{}, gerr
+			}
+			resolved = w.resolveInoLocked(ino)
+			buf = w.getOrCreateBufLocked(resolved)
+			if !buf.hasBaseSize && w.flushDoneSeq == seqBefore && remoteAttr.Size >= 0 {
+				buf.baseSize = remoteAttr.Size
+				buf.hasBaseSize = true
+			}
+			if _, hasTrunc := buf.effectiveTruncateFloor(); hasTrunc {
+				curSize = buf.effectiveDirtySize()
+			} else if buf.hasBaseSize {
+				curSize = buf.effectiveSize(buf.baseSize)
+			} else {
+				curSize = buf.effectiveSize(remoteAttr.Size)
+			}
+		}
+
+		if newSz < curSize {
+			buf.intervals.truncate(newSz)
+			buf.inFlight.truncate(newSz)
+			if newSz == 0 && buf.intervals.isEmpty() && buf.inFlight.isEmpty() {
+				buf.detachActiveSpillLocked()
+			}
+			if !buf.hasTruncate || newSz < buf.truncateFloor {
+				buf.hasTruncate = true
+				buf.truncateFloor = newSz
+			}
+			buf.intervalGen++
+			buf.streamReady = w.hasStreamableChunkLocked(buf)
 		}
 		buf.hasLogicalSize = true
 		buf.logicalSize = newSz
-		if !buf.hasTruncate || newSz < buf.truncateFloor {
-			buf.hasTruncate = true
-			buf.truncateFloor = newSz
-		}
 		buf.hasPendingSize = true
 		buf.pendingSize = newSz
-		buf.truncGen++
 		buf.markDirtyLocked()
-		buf.intervalGen++
 		buf.lastModTime = now
 		buf.hasLastModTime = true
 		buf.lastDirtyAt = now
 		buf.lastWriteAt = now
-		buf.streamReady = w.hasStreamableChunkLocked(buf)
 		w.syncBufAccountingLocked(buf)
 		if w.cfg.Policy == PolicyWriteBack && req.ExpectedRevision == 0 {
-			if req.Mode != nil || req.UID != nil || req.GID != nil || req.Atime != nil || req.Mtime != nil || req.Ctime != nil || req.KillSUIDGID {
+			if hasMetaFields(req) {
 				if buf.meta == nil {
 					buf.meta = &dirtyMeta{}
 				}
@@ -1653,16 +1882,21 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 		tn := w.tempNodes[existingTemp]
 		buf := w.getOrCreateBufLocked(existingTemp)
 		if int(flags)&os.O_TRUNC != 0 {
+			hadInFlight := !buf.inFlight.isEmpty()
 			buf.intervals.clear()
 			buf.inFlight.clear()
 			buf.detachActiveSpillLocked()
 			buf.hasLogicalSize = true
 			buf.logicalSize = 0
-			buf.hasTruncate = true
-			buf.truncateFloor = 0
+			if hadInFlight {
+				buf.hasTruncate = true
+				buf.truncateFloor = 0
+			} else {
+				buf.hasTruncate = false
+				buf.truncateFloor = 0
+			}
 			buf.hasPendingSize = true
 			buf.pendingSize = 0
-			buf.truncGen++
 			buf.markDirtyLocked()
 			buf.intervalGen++
 			buf.lastDirtyAt = now
@@ -1716,16 +1950,21 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 	if _, isTemp := w.tempNodes[resolved]; isTemp {
 		if int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags) {
 			buf := w.getOrCreateBufLocked(resolved)
+			hadInFlight := !buf.inFlight.isEmpty()
 			buf.intervals.clear()
 			buf.inFlight.clear()
 			buf.detachActiveSpillLocked()
 			buf.hasLogicalSize = true
 			buf.logicalSize = 0
-			buf.hasTruncate = true
-			buf.truncateFloor = 0
+			if hadInFlight {
+				buf.hasTruncate = true
+				buf.truncateFloor = 0
+			} else {
+				buf.hasTruncate = false
+				buf.truncateFloor = 0
+			}
 			buf.hasPendingSize = true
 			buf.pendingSize = 0
-			buf.truncGen++
 			buf.markDirtyLocked()
 			buf.intervalGen++
 			buf.lastDirtyAt = now
@@ -1756,7 +1995,7 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 			buf.hasTruncate = true
 			buf.truncateFloor = 0
 			buf.hasPendingSize = false
-			buf.truncGen++
+			buf.pendingSize = 0
 			buf.markDirtyLocked()
 			buf.intervalGen++
 			buf.hasBaseRevision = false
@@ -1994,7 +2233,7 @@ func (w *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	_, isTemp := w.tempNodes[resolved]
 	buf := w.inodes[resolved]
 
-	if buf == nil || (!isTemp && !buf.hasDirtyData() && !buf.hasTruncate && !buf.hasPendingSize) {
+	if buf == nil || (!isTemp && !buf.hasDirtyData() && !buf.hasTruncate && !buf.inFlightHasTruncate && !buf.hasPendingSize && !buf.inFlightHasPendingSize) {
 		w.mu.Unlock()
 		return w.Inner.ReadAt(ctx, resolved, off, dst)
 	}
@@ -2017,7 +2256,7 @@ func (w *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	}
 
 	// Fast path: file was truncated locally below off, so remote bytes >= floor are logically zero.
-	if buf.hasTruncate && off >= buf.truncateFloor {
+	if truncFloor, hasTrunc := buf.effectiveTruncateFloor(); hasTrunc && off >= truncFloor {
 		logicalSize := buf.effectiveDirtySize()
 		if off >= logicalSize {
 			w.mu.Unlock()
@@ -2045,8 +2284,8 @@ func (w *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	}
 
 	remoteEnd := off + int64(baseN)
-	if buf.hasTruncate && remoteEnd > buf.truncateFloor {
-		validBase := max(int64(0), buf.truncateFloor-off)
+	if truncFloor, hasTrunc := buf.effectiveTruncateFloor(); hasTrunc && remoteEnd > truncFloor {
+		validBase := max(int64(0), truncFloor-off)
 		if validBase < int64(baseN) {
 			baseN = int(validBase)
 		}
@@ -2127,7 +2366,7 @@ func (w *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 
 		if alreadySpilled || exceedsThreshold {
 			if hasMemToSpill {
-				if _, err := w.spillInodeMem(resolved); err != nil {
+				if _, err := w.spillInodeMem(ctx, resolved, true); err != nil {
 					return 0, err
 				}
 			}
@@ -2147,7 +2386,7 @@ func (w *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 		hasMem := w.inodes[resolved] != nil && w.inodes[resolved].intervals.memBytes() > 0
 		w.mu.Unlock()
 		if hasMem {
-			if _, serr := w.spillInodeMem(resolved); serr != nil {
+			if _, serr := w.spillInodeMem(ctx, resolved, true); serr != nil {
 				return 0, serr
 			}
 		}
@@ -2195,7 +2434,7 @@ func (w *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 	}
 
 	if shouldSpillNow {
-		if _, serr := w.spillInodeMem(resolved); serr != nil && !errors.Is(serr, inofs.ErrNoSpace) {
+		if _, serr := w.spillInodeMem(ctx, resolved, false); serr != nil && !errors.Is(serr, inofs.ErrNoSpace) {
 			w.cfg.Logger.Warn("post-write spill failed", zap.Uint64("ino", resolved), zap.Error(serr))
 		}
 	}
@@ -2738,7 +2977,9 @@ func buildStageRecordMeta(
 	inFlightExactMatch := buf.inFlightOpID != "" &&
 		!buf.inFlightPartial &&
 		buf.dirtyGen == buf.inFlightDirtyGen &&
-		buf.intervals.isEmpty()
+		buf.intervals.isEmpty() &&
+		!buf.hasTruncate &&
+		!buf.hasPendingSize
 	if inFlightExactMatch {
 		m.OpID = buf.inFlightOpID
 	} else {
@@ -2776,11 +3017,11 @@ func buildStageRecordMeta(
 		m.Kind = stageKindNode
 		m.NodeID = nodeID
 		m.LogicalSize = buf.effectiveDirtySize()
-		if buf.hasTruncate {
+		if effFloor, hasTrunc := buf.effectiveTruncateFloor(); hasTrunc {
 			m.Flags |= stageFlagHasTruncate
-			m.TruncateSize = buf.truncateFloor
+			m.TruncateSize = effFloor
 		}
-		if buf.hasPendingSize {
+		if buf.hasPendingSize || buf.inFlightHasPendingSize {
 			m.Flags |= stageFlagHasPendingSize
 		}
 		m.BaseRevision = buf.baseRevision
@@ -2831,7 +3072,7 @@ func buildStageRecordMeta(
 			m.Flags |= stageFlagHasMtime
 			m.Mtime = *dm.mtime
 		}
-		if dm.ctime != nil {
+		if dm.ctimeExplicit && dm.ctime != nil {
 			m.Flags |= stageFlagHasCtime
 			m.Ctime = *dm.ctime
 		}

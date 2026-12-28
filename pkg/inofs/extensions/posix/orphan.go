@@ -31,8 +31,8 @@ type orphanEntry struct {
 	file *os.File
 }
 
-// orphanTable stores detached regular files whose last directory link was
-// removed while one or more file descriptors remained open.
+// orphanTable stores detached regular files and directories whose last
+// directory link was removed while one or more handles remained open.
 type orphanTable struct {
 	spillDir       string
 	spillThreshold int64
@@ -148,6 +148,15 @@ func (t *orphanTable) prepareFrom(ctx context.Context, src inofs.Filesystem, att
 	return entry, nil
 }
 
+// prepareDir builds a detached orphan entry for a deleted-open directory with
+// Nlink=0 and no data buffer or spill file.
+func (t *orphanTable) prepareDir(attr inofs.Attr) *orphanEntry {
+	attr.Kind = inofs.KindDir
+	attr.Nlink = 0
+	attr.Ctime = time.Now()
+	return &orphanEntry{attr: attr}
+}
+
 func (t *orphanTable) insertPrepared(e *orphanEntry) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -259,6 +268,9 @@ func (t *orphanTable) readAt(ino uint64, off int64, dst []byte) (int, bool, erro
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.attr.Kind == inofs.KindDir {
+		return 0, true, inofs.ErrIsDir
+	}
 	if len(dst) == 0 || off >= e.attr.Size {
 		return 0, true, nil
 	}
@@ -291,6 +303,9 @@ func (t *orphanTable) writeAt(ino uint64, off int64, data []byte) (int, bool, er
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.attr.Kind == inofs.KindDir {
+		return 0, true, inofs.ErrIsDir
+	}
 
 	end := off + int64(len(data))
 	if e.file == nil && end > t.spillThreshold {
@@ -331,6 +346,9 @@ func (t *orphanTable) setAttr(ino uint64, req inofs.SetAttrRequest) (inofs.Attr,
 
 	now := time.Now()
 	if req.Size != nil {
+		if e.attr.Kind == inofs.KindDir {
+			return inofs.Attr{}, true, inofs.ErrIsDir
+		}
 		newSz := *req.Size
 		if newSz < 0 {
 			return inofs.Attr{}, true, inofs.ErrInvalid
@@ -408,6 +426,9 @@ func (t *orphanTable) fallocate(ino uint64, off, length int64, mode uint32) (boo
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.attr.Kind == inofs.KindDir {
+		return true, inofs.ErrIsDir
+	}
 	if length == 0 {
 		return true, nil
 	}

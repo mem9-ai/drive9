@@ -1676,15 +1676,20 @@ func (w *FS) replayNodeWAL(
 		}
 	}
 
-	stepCtx := func(idem string) context.Context {
-		if !strictCAS && idem == "" {
+	stepCtx := func(idem string, mtime *time.Time) context.Context {
+		if !strictCAS && idem == "" && mtime == nil {
 			return ctx
 		}
-		return inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+		opts := inofs.WriteCASOptions{
 			ExpectedRevision: curRev,
 			Strict:           strictCAS,
 			IdempotencyKey:   idem,
-		})
+		}
+		if mtime != nil {
+			mt := *mtime
+			opts.Mtime = &mt
+		}
+		return inofs.WithWriteCAS(ctx, opts)
 	}
 	stepOpKey := func(tag string) string {
 		if meta.OpID == "" {
@@ -1703,7 +1708,7 @@ func (w *FS) replayNodeWAL(
 		if strictCAS {
 			tReq.ExpectedRevision = curRev
 		}
-		truncAttr, err := w.Inner.SetAttr(stepCtx(stepOpKey("trunc")), targetIno, tReq)
+		truncAttr, err := w.Inner.SetAttr(stepCtx(stepOpKey("trunc"), nil), targetIno, tReq)
 		if err != nil {
 			return 0, currentName, w.wrapNodeWriteErr(ctx, targetIno, err)
 		}
@@ -1737,6 +1742,11 @@ func (w *FS) replayNodeWAL(
 		sz := meta.LogicalSize
 		expectedSize = &sz
 	}
+	var walMtime *time.Time
+	if meta.Flags&stageFlagHasMtime != 0 {
+		mt := meta.Mtime
+		walMtime = &mt
+	}
 
 	var (
 		totalBytes int64
@@ -1754,11 +1764,13 @@ func (w *FS) replayNodeWAL(
 		}
 		applied = true
 		var exp *int64
+		var batchMtime *time.Time
 		if final {
 			exp = expectedSize
+			batchMtime = walMtime
 		}
 		idem := stageBatchIdempotencyKey(meta.OpID, batchNum, final)
-		wAttr, werr := inofs.ForwardWriteSegments(stepCtx(idem), w.Inner, targetIno, segs, exp)
+		wAttr, werr := inofs.ForwardWriteSegments(stepCtx(idem, batchMtime), w.Inner, targetIno, segs, exp)
 		releasePooledBufs(rented)
 		if werr != nil {
 			return totalBytes, currentName, w.wrapNodeWriteErr(ctx, targetIno, werr)
@@ -1768,6 +1780,9 @@ func (w *FS) replayNodeWAL(
 			curRev = wAttr.Revision
 		}
 		if final {
+			if batchMtime != nil && wAttr.Mtime.Truncate(time.Millisecond).Equal(batchMtime.Truncate(time.Millisecond)) {
+				meta.Flags &^= stageFlagHasMtime
+			}
 			break
 		}
 
@@ -1795,12 +1810,15 @@ func (w *FS) replayNodeWAL(
 	}
 
 	if !applied && expectedSize != nil {
-		wAttr, werr := inofs.ForwardWriteSegments(stepCtx(stepOpKey("")), w.Inner, targetIno, nil, expectedSize)
+		wAttr, werr := inofs.ForwardWriteSegments(stepCtx(stepOpKey(""), walMtime), w.Inner, targetIno, nil, expectedSize)
 		if werr != nil {
 			return totalBytes, currentName, w.wrapNodeWriteErr(ctx, targetIno, werr)
 		}
 		if wAttr.Revision > 0 {
 			curRev = wAttr.Revision
+		}
+		if walMtime != nil && wAttr.Mtime.Truncate(time.Millisecond).Equal(walMtime.Truncate(time.Millisecond)) {
+			meta.Flags &^= stageFlagHasMtime
 		}
 	}
 
@@ -1831,7 +1849,7 @@ func (w *FS) replayNodeWAL(
 		if strictCAS && curRev > 0 {
 			req.ExpectedRevision = curRev
 		}
-		if _, err := w.Inner.SetAttr(stepCtx(stepOpKey("meta")), targetIno, req); err != nil {
+		if _, err := w.Inner.SetAttr(stepCtx(stepOpKey("meta"), nil), targetIno, req); err != nil {
 			return totalBytes, currentName, w.wrapNodeWriteErr(ctx, targetIno, err)
 		}
 	}

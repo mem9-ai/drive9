@@ -1195,13 +1195,17 @@ func (f *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]
 			f.nodes.setDentryHint(p.parentIno, p.wire.Name, attr.Ino)
 			if len(p.deferredData) > 0 {
 				sz := int64(len(p.deferredData))
-				updated, werr := f.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: p.deferredData}}, &sz)
+				writeCtx := ctx
+				if p.deferredMtime != nil {
+					writeCtx = inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: p.deferredMtime})
+				}
+				updated, werr := f.WriteSegments(writeCtx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: p.deferredData}}, &sz)
 				if werr != nil {
 					results[p.origIdx] = inofs.BatchCreateResult{Err: werr}
 					continue
 				}
 				attr = updated
-				if p.deferredMtime != nil {
+				if p.deferredMtime != nil && !attr.Mtime.Truncate(time.Millisecond).Equal(p.deferredMtime.Truncate(time.Millisecond)) {
 					if mAttr, merr := f.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Mtime: p.deferredMtime}); merr == nil {
 						attr = mAttr
 					}
@@ -1319,15 +1323,23 @@ func (f *FS) fallbackBatchCreateItem(ctx context.Context, item inofs.BatchCreate
 	if fh != nil {
 		defer func() { _ = fh.Release(ctx) }()
 	}
+	var mtimeFolded bool
 	if len(item.Data) > 0 {
 		sz := int64(len(item.Data))
-		updated, werr := f.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: item.Data}}, &sz)
+		writeCtx := ctx
+		if item.Mtime != nil && item.MtimeExplicit {
+			writeCtx = inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: item.Mtime})
+		}
+		updated, werr := f.WriteSegments(writeCtx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: item.Data}}, &sz)
 		if werr != nil {
 			return inofs.Attr{}, werr
 		}
 		attr = updated
+		if item.Mtime != nil && item.MtimeExplicit && attr.Mtime.Truncate(time.Millisecond).Equal(item.Mtime.Truncate(time.Millisecond)) {
+			mtimeFolded = true
+		}
 	}
-	if item.Mtime != nil && item.MtimeExplicit {
+	if item.Mtime != nil && item.MtimeExplicit && !mtimeFolded {
 		if mAttr, merr := f.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Mtime: item.Mtime}); merr == nil {
 			attr = mAttr
 		}

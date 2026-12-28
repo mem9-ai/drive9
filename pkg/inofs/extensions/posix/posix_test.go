@@ -935,3 +935,459 @@ func TestPosixCopyFileRangeOverlapAndSetIDMtimeCleanup(t *testing.T) {
 		t.Fatalf("out-of-range inodes must not satisfy IsSpecialIno")
 	}
 }
+
+func TestDirOrphanRenameOverwrite(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	pfs := New(mem, Config{SpillDir: t.TempDir()})
+	t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+	srcDir, err := pfs.Mkdir(ctx, inofs.RootIno, "src-dir", 0o755)
+	if err != nil {
+		t.Fatalf("mkdir src-dir: %v", err)
+	}
+	dstDir, err := pfs.Mkdir(ctx, inofs.RootIno, "dst-dir", 0o750)
+	if err != nil {
+		t.Fatalf("mkdir dst-dir: %v", err)
+	}
+	if err := pfs.SetXattr(ctx, dstDir.Ino, "user.dirtag", []byte("keep"), 0); err != nil {
+		t.Fatalf("setxattr dst-dir: %v", err)
+	}
+
+	// Open two directory handles on dst-dir.
+	if err := pfs.OpenDirHandle(ctx, dstDir.Ino); err != nil {
+		t.Fatalf("OpenDirHandle(1): %v", err)
+	}
+	if err := pfs.OpenDirHandle(ctx, dstDir.Ino); err != nil {
+		t.Fatalf("OpenDirHandle(2): %v", err)
+	}
+
+	// Overwrite dst-dir with src-dir via Rename.
+	if err := pfs.Rename(ctx, inofs.RootIno, "src-dir", inofs.RootIno, "dst-dir", 0); err != nil {
+		t.Fatalf("Rename dir overwrite: %v", err)
+	}
+
+	// New "dst-dir" points to srcDir's inode, while old dstDir.Ino stays alive as an orphan dir.
+	nowDst, err := pfs.Lookup(ctx, inofs.RootIno, "dst-dir")
+	if err != nil || nowDst.Ino != srcDir.Ino {
+		t.Fatalf("Lookup(dst-dir) = (%+v, %v), want ino %d", nowDst, err, srcDir.Ino)
+	}
+	if pfs.OrphanCount() != 1 {
+		t.Fatalf("OrphanCount = %d, want 1", pfs.OrphanCount())
+	}
+
+	attr, err := pfs.GetAttr(ctx, dstDir.Ino)
+	if err != nil || attr.Kind != inofs.KindDir || attr.Nlink != 0 || attr.Mode&0o777 != 0o750 {
+		t.Fatalf("orphan dir GetAttr = (%+v, %v), want KindDir Nlink=0 Mode=0750", attr, err)
+	}
+	entries, err := pfs.ReadDir(ctx, dstDir.Ino)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("orphan dir ReadDir = (%+v, %v), want empty", entries, err)
+	}
+	page, err := pfs.ReadDirPage(ctx, dstDir.Ino, "", 16)
+	if err != nil || len(page.Entries) != 0 {
+		t.Fatalf("orphan dir ReadDirPage = (%+v, %v), want empty", page, err)
+	}
+	if err := pfs.FsyncDir(ctx, dstDir.Ino); err != nil {
+		t.Fatalf("orphan dir FsyncDir = %v, want nil", err)
+	}
+
+	// Namespace operations under the orphaned dir return ErrNotFound (ENOENT).
+	if _, err := pfs.Lookup(ctx, dstDir.Ino, "child"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("Lookup in orphan dir = %v, want ErrNotFound", err)
+	}
+	if _, _, err := pfs.Create(ctx, dstDir.Ino, "child", 0o644, uint32(os.O_RDWR|os.O_CREATE)); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("Create in orphan dir = %v, want ErrNotFound", err)
+	}
+	if _, err := pfs.Mkdir(ctx, dstDir.Ino, "sub", 0o755); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("Mkdir in orphan dir = %v, want ErrNotFound", err)
+	}
+	if _, err := pfs.Symlink(ctx, dstDir.Ino, "sym", "target"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("Symlink in orphan dir = %v, want ErrNotFound", err)
+	}
+	if _, err := pfs.Mknod(ctx, dstDir.Ino, "fifo", syscall.S_IFIFO|0o644, 0); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("Mknod in orphan dir = %v, want ErrNotFound", err)
+	}
+	if err := pfs.Unlink(ctx, dstDir.Ino, "child"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("Unlink in orphan dir = %v, want ErrNotFound", err)
+	}
+	if err := pfs.Rmdir(ctx, dstDir.Ino, "sub"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("Rmdir in orphan dir = %v, want ErrNotFound", err)
+	}
+	regAttr, rf, err := pfs.Create(ctx, inofs.RootIno, "reg.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create reg.txt: %v", err)
+	}
+	_ = rf.Release(ctx)
+	if _, err := pfs.Link(ctx, regAttr.Ino, dstDir.Ino, "hard"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("Link into orphan dir = %v, want ErrNotFound", err)
+	}
+
+	// SetAttr(Size) on orphan dir returns ErrIsDir; chmod/timestamps/xattr succeed with Nlink=0.
+	sz := int64(10)
+	if _, err := pfs.SetAttr(ctx, dstDir.Ino, inofs.SetAttrRequest{Size: &sz}); !errors.Is(err, inofs.ErrIsDir) {
+		t.Fatalf("SetAttr(Size) on orphan dir = %v, want ErrIsDir", err)
+	}
+	newMode := uint32(0o700)
+	ts := time.Unix(1_700_000_000, 0)
+	updated, err := pfs.SetAttr(ctx, dstDir.Ino, inofs.SetAttrRequest{Mode: &newMode, Atime: &ts, Mtime: &ts})
+	if err != nil || updated.Mode != 0o700 || updated.Nlink != 0 || !updated.Mtime.Equal(ts) {
+		t.Fatalf("SetAttr(Mode/Time) on orphan dir = (%+v, %v)", updated, err)
+	}
+	if val, err := pfs.GetXattr(ctx, dstDir.Ino, "user.dirtag"); err != nil || string(val) != "keep" {
+		t.Fatalf("GetXattr on orphan dir = (%q, %v), want keep", val, err)
+	}
+
+	// Releasing first handle keeps orphan alive; releasing second reclaims orphan & xattrs.
+	pfs.ReleaseDirHandle(dstDir.Ino)
+	if pfs.OrphanCount() != 1 {
+		t.Fatalf("OrphanCount after 1st release = %d, want 1", pfs.OrphanCount())
+	}
+	if a, err := pfs.GetAttr(ctx, dstDir.Ino); err != nil || a.Nlink != 0 {
+		t.Fatalf("GetAttr after 1st release = (%+v, %v), want Nlink=0", a, err)
+	}
+
+	pfs.ReleaseDirHandle(dstDir.Ino)
+	if pfs.OrphanCount() != 0 {
+		t.Fatalf("OrphanCount after final release = %d, want 0", pfs.OrphanCount())
+	}
+	if pfs.XattrCount() != 0 {
+		t.Fatalf("XattrCount after final release = %d, want 0", pfs.XattrCount())
+	}
+	if _, err := pfs.GetAttr(ctx, dstDir.Ino); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("GetAttr after final release = %v, want ErrNotFound", err)
+	}
+}
+
+func TestDirOrphanRmdir(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	pfs := New(mem, Config{SpillDir: t.TempDir()})
+	t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+	// 1. Non-empty directory rmdir fails and does NOT create an orphan.
+	nonEmpty, err := pfs.Mkdir(ctx, inofs.RootIno, "non-empty", 0o755)
+	if err != nil {
+		t.Fatalf("mkdir non-empty: %v", err)
+	}
+	_, cf, err := pfs.Create(ctx, nonEmpty.Ino, "inside.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create inside.txt: %v", err)
+	}
+	_ = cf.Release(ctx)
+	if err := pfs.OpenDirHandle(ctx, nonEmpty.Ino); err != nil {
+		t.Fatalf("OpenDirHandle non-empty: %v", err)
+	}
+	if err := pfs.Rmdir(ctx, inofs.RootIno, "non-empty"); !errors.Is(err, inofs.ErrNotEmpty) {
+		t.Fatalf("Rmdir non-empty = %v, want ErrNotEmpty", err)
+	}
+	if pfs.OrphanCount() != 0 {
+		t.Fatalf("failed Rmdir created orphan: count=%d", pfs.OrphanCount())
+	}
+	pfs.ReleaseDirHandle(nonEmpty.Ino)
+
+	// 2. Empty open directory rmdir preserves fstat with Nlink=0 until closed.
+	dir, err := pfs.Mkdir(ctx, inofs.RootIno, "empty-open", 0o755)
+	if err != nil {
+		t.Fatalf("mkdir empty-open: %v", err)
+	}
+	if err := pfs.OpenDirHandle(ctx, dir.Ino); err != nil {
+		t.Fatalf("OpenDirHandle empty-open: %v", err)
+	}
+	if err := pfs.Rmdir(ctx, inofs.RootIno, "empty-open"); err != nil {
+		t.Fatalf("Rmdir empty-open: %v", err)
+	}
+	if _, err := pfs.Lookup(ctx, inofs.RootIno, "empty-open"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("Lookup removed dir = %v, want ErrNotFound", err)
+	}
+	got, err := pfs.GetAttr(ctx, dir.Ino)
+	if err != nil || got.Kind != inofs.KindDir || got.Nlink != 0 {
+		t.Fatalf("orphan rmdir GetAttr = (%+v, %v), want KindDir Nlink=0", got, err)
+	}
+	entries, err := pfs.ReadDir(ctx, dir.Ino)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("orphan rmdir ReadDir = (%+v, %v), want empty", entries, err)
+	}
+	if _, err := pfs.Lookup(ctx, dir.Ino, "x"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("Lookup in rmdir orphan = %v, want ErrNotFound", err)
+	}
+	if _, _, err := pfs.Create(ctx, dir.Ino, "x", 0o644, uint32(os.O_RDWR|os.O_CREATE)); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("Create in rmdir orphan = %v, want ErrNotFound", err)
+	}
+	sz := int64(1)
+	if _, err := pfs.SetAttr(ctx, dir.Ino, inofs.SetAttrRequest{Size: &sz}); !errors.Is(err, inofs.ErrIsDir) {
+		t.Fatalf("SetAttr(Size) on rmdir orphan = %v, want ErrIsDir", err)
+	}
+
+	// Opening another handle on the already-orphaned dir increments handle refcount.
+	if err := pfs.OpenDirHandle(ctx, dir.Ino); err != nil {
+		t.Fatalf("OpenDirHandle on orphan: %v", err)
+	}
+	pfs.ReleaseDirHandle(dir.Ino)
+	if pfs.OrphanCount() != 1 {
+		t.Fatalf("OrphanCount after 1st release = %d, want 1", pfs.OrphanCount())
+	}
+	pfs.ReleaseDirHandle(dir.Ino)
+	if pfs.OrphanCount() != 0 {
+		t.Fatalf("OrphanCount after 2nd release = %d, want 0", pfs.OrphanCount())
+	}
+	if _, err := pfs.GetAttr(ctx, dir.Ino); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("GetAttr after release = %v, want ErrNotFound", err)
+	}
+}
+
+func TestPosixUtimensatPermissionMatrix(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	defUID, defGID := uint32(1000), uint32(1000)
+	pfs := New(mem, Config{
+		SpillDir:           t.TempDir(),
+		DefaultUID:         &defUID,
+		DefaultGID:         &defGID,
+		DefaultPermissions: false,
+	})
+	t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+	rootCtx := inofs.WithCaller(ctx, 0, 0)
+	ownerCtx := inofs.WithCaller(ctx, 1000, 1000)
+	otherCtx := inofs.WithCaller(ctx, 1002, 1002)
+
+	fAttr, fh, err := pfs.Create(ownerCtx, inofs.RootIno, "utime.txt", 0o444, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create utime.txt: %v", err)
+	}
+	_ = fh.Release(ownerCtx)
+
+	explicit := time.Unix(1_650_000_000, 0)
+	now := time.Now()
+
+	// Case 1: Owner sets explicit timestamps on read-only (0444) file -> OK.
+	got, err := pfs.SetAttr(ownerCtx, fAttr.Ino, inofs.SetAttrRequest{Atime: &explicit, Mtime: &explicit})
+	if err != nil || !got.Atime.Equal(explicit) || !got.Mtime.Equal(explicit) {
+		t.Fatalf("owner explicit on 0444 = (%+v, %v), want explicit times", got, err)
+	}
+
+	// Case 2: Owner sets UTIME_NOW (both with nil time pointers and with non-nil) on 0444 file -> OK.
+	got, err = pfs.SetAttr(ownerCtx, fAttr.Ino, inofs.SetAttrRequest{AtimeNow: true, MtimeNow: true})
+	if err != nil || !got.Atime.After(explicit) || !got.Mtime.After(explicit) {
+		t.Fatalf("owner NOW(nil) on 0444 = (%+v, %v), want refreshed times", got, err)
+	}
+
+	// Case 3: Non-owner WITHOUT write perm (0444) sets UTIME_NOW -> ErrAccess (EACCES).
+	if _, err := pfs.SetAttr(otherCtx, fAttr.Ino, inofs.SetAttrRequest{
+		Atime:    &now,
+		Mtime:    &now,
+		AtimeNow: true,
+		MtimeNow: true,
+	}); !errors.Is(err, inofs.ErrAccess) {
+		t.Fatalf("non-owner NOW on 0444 = %v, want ErrAccess", err)
+	}
+
+	// Case 4: Non-owner WITHOUT write perm (0444) sets explicit timestamp -> ErrPermission (EPERM).
+	if _, err := pfs.SetAttr(otherCtx, fAttr.Ino, inofs.SetAttrRequest{Mtime: &explicit}); !errors.Is(err, inofs.ErrPermission) {
+		t.Fatalf("non-owner explicit on 0444 = %v, want ErrPermission", err)
+	}
+
+	// Make file world-writable (0666).
+	m666 := uint32(0o666)
+	if _, err := pfs.SetAttr(ownerCtx, fAttr.Ino, inofs.SetAttrRequest{Mode: &m666}); err != nil {
+		t.Fatalf("chmod 0666: %v", err)
+	}
+
+	// Case 5: Non-owner WITH write perm (0666) sets UTIME_NOW -> OK.
+	now2 := time.Now()
+	if _, err := pfs.SetAttr(otherCtx, fAttr.Ino, inofs.SetAttrRequest{
+		Atime:    &now2,
+		Mtime:    &now2,
+		AtimeNow: true,
+		MtimeNow: true,
+	}); err != nil {
+		t.Fatalf("non-owner NOW on 0666 = %v, want nil", err)
+	}
+
+	// Case 6: Non-owner WITH write perm (0666) sets explicit timestamp (or mixed explicit+NOW) -> ErrPermission (EPERM).
+	if _, err := pfs.SetAttr(otherCtx, fAttr.Ino, inofs.SetAttrRequest{Atime: &explicit, Mtime: &explicit}); !errors.Is(err, inofs.ErrPermission) {
+		t.Fatalf("non-owner explicit on 0666 = %v, want ErrPermission", err)
+	}
+	if _, err := pfs.SetAttr(otherCtx, fAttr.Ino, inofs.SetAttrRequest{
+		Atime:    &now2,
+		AtimeNow: true,
+		Mtime:    &explicit,
+	}); !errors.Is(err, inofs.ErrPermission) {
+		t.Fatalf("non-owner mixed(AtimeNow + explicit Mtime) on 0666 = %v, want ErrPermission", err)
+	}
+
+	// Root can set explicit and NOW timestamps even on mode 0000.
+	m000 := uint32(0o000)
+	if _, err := pfs.SetAttr(ownerCtx, fAttr.Ino, inofs.SetAttrRequest{Mode: &m000}); err != nil {
+		t.Fatalf("chmod 0000: %v", err)
+	}
+	if _, err := pfs.SetAttr(rootCtx, fAttr.Ino, inofs.SetAttrRequest{Atime: &explicit, Mtime: &explicit}); err != nil {
+		t.Fatalf("root explicit on 0000 = %v, want nil", err)
+	}
+	if _, err := pfs.SetAttr(rootCtx, fAttr.Ino, inofs.SetAttrRequest{AtimeNow: true, MtimeNow: true}); err != nil {
+		t.Fatalf("root NOW on 0000 = %v, want nil", err)
+	}
+}
+
+type frozenTimeFS struct {
+	inofs.BaseFS
+	fixedTime time.Time
+}
+
+func (f *frozenTimeFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+	attr, err := f.Inner.GetAttr(ctx, ino)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	attr.Atime = f.fixedTime
+	attr.Mtime = f.fixedTime
+	attr.Ctime = f.fixedTime
+	return attr, nil
+}
+
+func (f *frozenTimeFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+	attr, err := f.Inner.Lookup(ctx, parent, name)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	attr.Atime = f.fixedTime
+	attr.Mtime = f.fixedTime
+	attr.Ctime = f.fixedTime
+	return attr, nil
+}
+
+func TestPosixRenameAndWriteCtimeUpdates(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	frozen := &frozenTimeFS{
+		BaseFS:    inofs.BaseFS{Inner: mem},
+		fixedTime: time.Unix(1_600_000_000, 0),
+	}
+	pfs := New(frozen, Config{SpillDir: t.TempDir()})
+	t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+	// 1. Rename onto a non-existent destination bumps src ctime (generic/003).
+	f1, fh1, err := pfs.Create(ctx, inofs.RootIno, "file1", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create file1: %v", err)
+	}
+	ctimeBeforeRename := f1.Ctime
+	time.Sleep(10 * time.Millisecond)
+
+	if err := pfs.Rename(ctx, inofs.RootIno, "file1", inofs.RootIno, "file1_renamed", 0); err != nil {
+		t.Fatalf("rename file1 -> file1_renamed: %v", err)
+	}
+	afterRename, err := pfs.GetAttr(ctx, f1.Ino)
+	if err != nil || !afterRename.Ctime.After(ctimeBeforeRename) {
+		t.Fatalf("rename did not advance src ctime: before=%v after=%v err=%v", ctimeBeforeRename, afterRename.Ctime, err)
+	}
+
+	// 2. RENAME_EXCHANGE bumps ctime on BOTH swapped nodes without deleting dst metadata.
+	f2, fh2, err := pfs.Create(ctx, inofs.RootIno, "file2", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create file2: %v", err)
+	}
+	_ = fh2.Release(ctx)
+	if err := pfs.SetXattr(ctx, f2.Ino, "user.keep", []byte("yes"), 0); err != nil {
+		t.Fatalf("setxattr file2: %v", err)
+	}
+	c1Before, _ := pfs.GetAttr(ctx, f1.Ino)
+	c2Before, _ := pfs.GetAttr(ctx, f2.Ino)
+	time.Sleep(10 * time.Millisecond)
+
+	if err := pfs.Rename(ctx, inofs.RootIno, "file1_renamed", inofs.RootIno, "file2", inofs.RenameExchange); err != nil {
+		t.Fatalf("RENAME_EXCHANGE: %v", err)
+	}
+	c1After, err := pfs.GetAttr(ctx, f1.Ino)
+	if err != nil || !c1After.Ctime.After(c1Before.Ctime) {
+		t.Fatalf("exchange did not advance src ctime: before=%v after=%v err=%v", c1Before.Ctime, c1After.Ctime, err)
+	}
+	c2After, err := pfs.GetAttr(ctx, f2.Ino)
+	if err != nil || !c2After.Ctime.After(c2Before.Ctime) {
+		t.Fatalf("exchange did not advance dst ctime: before=%v after=%v err=%v", c2Before.Ctime, c2After.Ctime, err)
+	}
+	if val, err := pfs.GetXattr(ctx, f2.Ino, "user.keep"); err != nil || string(val) != "yes" {
+		t.Fatalf("exchange dropped dst xattr: val=%q err=%v", val, err)
+	}
+
+	// 3. posixFile.WriteAt and FS.WriteAt advance BOTH mtime and ctime even when backend timestamps are frozen.
+	beforeFileWrite, _ := pfs.GetAttr(ctx, f1.Ino)
+	time.Sleep(10 * time.Millisecond)
+	if _, err := fh1.WriteAt(ctx, 0, []byte("hello")); err != nil {
+		t.Fatalf("fh1.WriteAt: %v", err)
+	}
+	afterFileWrite, err := pfs.GetAttr(ctx, f1.Ino)
+	if err != nil || !afterFileWrite.Mtime.After(beforeFileWrite.Mtime) || !afterFileWrite.Ctime.After(beforeFileWrite.Ctime) {
+		t.Fatalf("posixFile.WriteAt did not advance mtime/ctime: before=(%v,%v) after=(%v,%v) err=%v",
+			beforeFileWrite.Mtime, beforeFileWrite.Ctime, afterFileWrite.Mtime, afterFileWrite.Ctime, err)
+	}
+	_ = fh1.Release(ctx)
+
+	time.Sleep(10 * time.Millisecond)
+	if _, err := pfs.WriteAt(ctx, f1.Ino, 5, []byte(" world")); err != nil {
+		t.Fatalf("pfs.WriteAt: %v", err)
+	}
+	afterFSWrite, err := pfs.GetAttr(ctx, f1.Ino)
+	if err != nil || !afterFSWrite.Mtime.After(afterFileWrite.Mtime) || !afterFSWrite.Ctime.After(afterFileWrite.Ctime) {
+		t.Fatalf("FS.WriteAt did not advance mtime/ctime: before=(%v,%v) after=(%v,%v) err=%v",
+			afterFileWrite.Mtime, afterFileWrite.Ctime, afterFSWrite.Mtime, afterFSWrite.Ctime, err)
+	}
+
+	// 4. Fallocate(modifiesData) advances BOTH mtime and ctime.
+	time.Sleep(10 * time.Millisecond)
+	if err := pfs.Fallocate(ctx, f1.Ino, 0, 32, 0); err != nil {
+		t.Fatalf("Fallocate: %v", err)
+	}
+	afterFalloc, err := pfs.GetAttr(ctx, f1.Ino)
+	if err != nil || !afterFalloc.Mtime.After(afterFSWrite.Mtime) || !afterFalloc.Ctime.After(afterFSWrite.Ctime) {
+		t.Fatalf("Fallocate did not advance mtime/ctime: before=(%v,%v) after=(%v,%v) err=%v",
+			afterFSWrite.Mtime, afterFSWrite.Ctime, afterFalloc.Mtime, afterFalloc.Ctime, err)
+	}
+}
+
+func TestPosixRejectsACLXattrs(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	pfs := New(mem, Config{SpillDir: t.TempDir()})
+	t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+	fAttr, fh, err := pfs.Create(ctx, inofs.RootIno, "acl.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create acl.txt: %v", err)
+	}
+	_ = fh.Release(ctx)
+
+	for _, name := range []string{"system.posix_acl_access", "system.posix_acl_default"} {
+		if _, err := pfs.GetXattr(ctx, fAttr.Ino, name); !errors.Is(err, inofs.ErrNotSup) {
+			t.Fatalf("GetXattr(%q) = %v, want ErrNotSup", name, err)
+		}
+		if err := pfs.SetXattr(ctx, fAttr.Ino, name, []byte{2, 0, 0, 0}, 0); !errors.Is(err, inofs.ErrNotSup) {
+			t.Fatalf("SetXattr(%q) = %v, want ErrNotSup", name, err)
+		}
+		if err := pfs.RemoveXattr(ctx, fAttr.Ino, name); !errors.Is(err, inofs.ErrNotSup) {
+			t.Fatalf("RemoveXattr(%q) = %v, want ErrNotSup", name, err)
+		}
+	}
+
+	// Non-ACL xattrs keep working as before.
+	for _, tc := range []struct {
+		name string
+		val  string
+	}{
+		{"user.foo", "bar"},
+		{"trusted.baz", "qux"},
+		{"security.custom", "val"},
+	} {
+		if err := pfs.SetXattr(ctx, fAttr.Ino, tc.name, []byte(tc.val), 0); err != nil {
+			t.Fatalf("SetXattr(%q): %v", tc.name, err)
+		}
+		got, err := pfs.GetXattr(ctx, fAttr.Ino, tc.name)
+		if err != nil || string(got) != tc.val {
+			t.Fatalf("GetXattr(%q) = (%q, %v), want %q", tc.name, got, err, tc.val)
+		}
+		if err := pfs.RemoveXattr(ctx, fAttr.Ino, tc.name); err != nil {
+			t.Fatalf("RemoveXattr(%q): %v", tc.name, err)
+		}
+	}
+}

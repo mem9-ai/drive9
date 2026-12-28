@@ -619,6 +619,8 @@ struct CommitWriteReq {
     new_size: i64,
     #[serde(default, deserialize_with = "null_as_default")]
     slices: Vec<SliceReq>,
+    #[serde(default)]
+    mtime_ms: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -2965,6 +2967,7 @@ async fn handle_commit_write(
     body: Bytes,
 ) -> Result<Response, V2Err> {
     let req: CommitWriteReq = decode_req(&body, &headers, 16 << 20)?;
+    validate_mtime_ms(req.mtime_ms)?;
     let inline_data = decode_b64(&req.inline_data_base64)?;
     if req.slices.len() > V2_META_MAX_COMMIT_WRITES {
         return Err(V2Err::payload_too_large());
@@ -3043,16 +3046,20 @@ async fn commit_inline(
         };
 
         let checksum = hex::encode(Sha256::digest(&new_bytes));
-        let now = now_ns();
+        let (new_mtime_ns, new_mtime_ms) = match req.mtime_ms {
+            Some(ms) => (mtime_ns_from_ms(ms), Some(ms)),
+            None => (now_ns(), None),
+        };
         let new_rev = node.revision + 1;
         tx.execute(
-            "UPDATE file_nodes SET size=?1, revision=?2, data=?3, s3_key=NULL, content_layout='single', checksum_sha256=?4, mtime_ns=?5, mtime_ms=NULL WHERE path=?6",
+            "UPDATE file_nodes SET size=?1, revision=?2, data=?3, s3_key=NULL, content_layout='single', checksum_sha256=?4, mtime_ns=?5, mtime_ms=?6 WHERE path=?7",
             rusqlite::params![
                 new_bytes.len() as i64,
                 new_rev,
                 Some(new_bytes),
                 checksum,
-                now,
+                new_mtime_ns,
+                new_mtime_ms,
                 &node.path
             ],
         )
@@ -3339,10 +3346,13 @@ async fn commit_patch_extent(
 
             replace_extent_chunks_and_refs_tx(&tx, &state.s3, &node.path, &maps)?;
             let new_rev = node.revision + 1;
-            let now = now_ns();
+            let (new_mtime_ns, new_mtime_ms) = match req.mtime_ms {
+                Some(ms) => (mtime_ns_from_ms(ms), Some(ms)),
+                None => (now_ns(), None),
+            };
             tx.execute(
-                "UPDATE file_nodes SET size=?1, revision=?2, data=NULL, s3_key=NULL, content_layout='extent', checksum_sha256='', mtime_ns=?3, mtime_ms=NULL WHERE path=?4",
-                rusqlite::params![req.new_size, new_rev, now, &node.path],
+                "UPDATE file_nodes SET size=?1, revision=?2, data=NULL, s3_key=NULL, content_layout='extent', checksum_sha256='', mtime_ns=?3, mtime_ms=?4 WHERE path=?5",
+                rusqlite::params![req.new_size, new_rev, new_mtime_ns, new_mtime_ms, &node.path],
             )
             .map_err(|_| V2Err::internal())?;
             tx.execute(

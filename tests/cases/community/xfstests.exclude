@@ -1,0 +1,9 @@
+# Known drive9 FUSE limitations excluded from default xfstests (`-g quick`) runs.
+# Format: one xfstests test ID per line; lines starting with '#' are comments.
+# Set XFSTESTS_TESTS="generic/..." to run specific tests regardless of this file.
+
+# Drive9 does not update atime on reads (no strictatime/relatime persistence).
+generic/003
+
+# Drive9 POSIX extended attributes are session-local (not persisted across remount).
+generic/097

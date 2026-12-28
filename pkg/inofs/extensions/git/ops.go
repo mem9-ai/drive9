@@ -2420,6 +2420,25 @@ func mapClientError(err error) error {
 
 /* Optional Interface Implementations */
 
+func (g *FS) OpenDirHandle(ctx context.Context, ino uint64) error {
+	if IsGitIno(ino) {
+		return nil
+	}
+	if tracker, ok := inofs.As[inofs.DirHandleTracker](g.Inner); ok {
+		return tracker.OpenDirHandle(ctx, ino)
+	}
+	return nil
+}
+
+func (g *FS) ReleaseDirHandle(ino uint64) {
+	if IsGitIno(ino) {
+		return
+	}
+	if tracker, ok := inofs.As[inofs.DirHandleTracker](g.Inner); ok {
+		tracker.ReleaseDirHandle(ino)
+	}
+}
+
 func (g *FS) GetXattr(ctx context.Context, ino uint64, name string) ([]byte, error) {
 	if !IsGitIno(ino) {
 		if g.hasWorkspaces.Load() {

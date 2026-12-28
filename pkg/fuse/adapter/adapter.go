@@ -73,6 +73,7 @@ type openDirStream struct {
 	streaming    bool
 	hasRead      bool
 	pinned       bool
+	dirTracked   bool
 	stale        bool
 	snapGen      uint64
 	snapReset    uint64
@@ -102,12 +103,14 @@ type Adapter struct {
 	filesMu   sync.RWMutex
 	openFiles map[uint64]openFileEntry
 
-	dirsMu   sync.RWMutex
-	openDirs map[uint64]*openDirStream
+	dirsMu      sync.RWMutex
+	dirsStopped bool
+	openDirs    map[uint64]*openDirStream
 
 	dirMuts     [dirMutShards]dirMutSlot
 	dirResetGen atomic.Uint64
 
+	dirTracker    inofs.DirHandleTracker
 	pinner        inofs.InodePinner
 	pinMu         sync.Mutex
 	pinStopped    bool
@@ -121,10 +124,12 @@ var _ gofuse.RawFileSystem = (*Adapter)(nil)
 func New(fs inofs.Filesystem, cfg Config) *Adapter {
 	cfg = cfg.withDefaults()
 	pinner, _ := inofs.As[inofs.InodePinner](fs)
+	dirTracker, _ := inofs.As[inofs.DirHandleTracker](fs)
 	a := &Adapter{
 		RawFileSystem: gofuse.NewDefaultRawFileSystem(),
 		fs:            fs,
 		cfg:           cfg,
+		dirTracker:    dirTracker,
 		pinner:        pinner,
 		openFiles:     make(map[uint64]openFileEntry),
 		openDirs:      make(map[uint64]*openDirStream),
@@ -305,8 +310,17 @@ func (a *Adapter) Stop(ctx context.Context) error {
 	}
 
 	a.dirsMu.Lock()
+	a.dirsStopped = true
+	remainingDirs := a.openDirs
 	a.openDirs = make(map[uint64]*openDirStream)
 	a.dirsMu.Unlock()
+	if a.dirTracker != nil {
+		for _, stream := range remainingDirs {
+			if stream != nil && stream.dirTracked {
+				a.dirTracker.ReleaseDirHandle(stream.ino)
+			}
+		}
+	}
 
 	if a.pinner != nil {
 		a.pinMu.Lock()
@@ -576,17 +590,19 @@ func (a *Adapter) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *
 		s := int64(sz)
 		req.Size = &s
 	}
-	if at, ok := input.GetATime(); ok {
-		req.Atime = &at
-	} else if input.Valid&gofuse.FATTR_ATIME_NOW != 0 {
+	if input.Valid&gofuse.FATTR_ATIME_NOW != 0 {
 		now := time.Now()
 		req.Atime = &now
+		req.AtimeNow = true
+	} else if at, ok := input.GetATime(); ok {
+		req.Atime = &at
 	}
-	if mt, ok := input.GetMTime(); ok {
-		req.Mtime = &mt
-	} else if input.Valid&gofuse.FATTR_MTIME_NOW != 0 {
+	if input.Valid&gofuse.FATTR_MTIME_NOW != 0 {
 		now := time.Now()
 		req.Mtime = &now
+		req.MtimeNow = true
+	} else if mt, ok := input.GetMTime(); ok {
+		req.Mtime = &mt
 	}
 	if ct, ok := input.GetCTime(); ok {
 		req.Ctime = &ct
@@ -1162,6 +1178,15 @@ func (a *Adapter) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gof
 		a.record("opendir", start, st, 0)
 		return st
 	}
+	dirTracked := false
+	if a.dirTracker != nil {
+		if err := a.dirTracker.OpenDirHandle(ctx, input.NodeId); err != nil {
+			st := readStatus(cancel, err)
+			a.record("opendir", start, st, 0)
+			return st
+		}
+		dirTracked = true
+	}
 
 	stream := &openDirStream{
 		ino:          input.NodeId,
@@ -1169,6 +1194,7 @@ func (a *Adapter) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gof
 		nextCursor:   nextCursor,
 		exhausted:    exhausted,
 		streaming:    streaming,
+		dirTracked:   dirTracked,
 		snapGen:      snapGen,
 		snapReset:    snapReset,
 		entriesFresh: fresh,
@@ -1188,6 +1214,26 @@ func (a *Adapter) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gof
 
 	fh := a.allocFH()
 	a.dirsMu.Lock()
+	if a.dirsStopped {
+		a.dirsMu.Unlock()
+		if stream.dirTracked && a.dirTracker != nil {
+			a.dirTracker.ReleaseDirHandle(stream.ino)
+		}
+		if stream.pinned && a.pinner != nil {
+			a.pinMu.Lock()
+			if !a.pinStopped && a.pinnedDirs[stream.ino] > 0 {
+				if a.pinnedDirs[stream.ino] == 1 {
+					delete(a.pinnedDirs, stream.ino)
+				} else {
+					a.pinnedDirs[stream.ino]--
+				}
+				a.pinner.UnpinIno(stream.ino)
+			}
+			a.pinMu.Unlock()
+		}
+		a.record("opendir", start, gofuse.EIO, 0)
+		return gofuse.EIO
+	}
 	a.openDirs[fh] = stream
 	a.dirsMu.Unlock()
 
@@ -1405,7 +1451,13 @@ func (a *Adapter) ReleaseDir(input *gofuse.ReleaseIn) {
 	stream := a.openDirs[input.Fh]
 	delete(a.openDirs, input.Fh)
 	a.dirsMu.Unlock()
-	if stream == nil || !stream.pinned || a.pinner == nil {
+	if stream == nil {
+		return
+	}
+	if stream.dirTracked && a.dirTracker != nil {
+		a.dirTracker.ReleaseDirHandle(stream.ino)
+	}
+	if !stream.pinned || a.pinner == nil {
 		return
 	}
 	a.pinMu.Lock()

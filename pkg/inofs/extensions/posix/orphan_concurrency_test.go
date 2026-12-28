@@ -850,3 +850,107 @@ func TestPosixConcurrentUnlinkAndOverwritingRenameHardlinksPreservesOpenFD(t *te
 		}
 	})
 }
+
+func TestPosixConcurrentOpenDirAndRemoveRaceStress(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	pfs := New(mem, Config{SpillDir: t.TempDir()})
+	t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+	const iterations = 40
+	var unexpectedErrs atomic.Int64
+
+	for i := range iterations {
+		dstName := fmt.Sprintf("dir-dst-%03d", i)
+		dstAttr, err := pfs.Mkdir(ctx, inofs.RootIno, dstName, 0o755)
+		if err != nil {
+			t.Fatalf("iter %d mkdir dst: %v", i, err)
+		}
+		useRename := i%2 == 0
+		srcName := fmt.Sprintf("dir-src-%03d", i)
+		if useRename {
+			if _, err := pfs.Mkdir(ctx, inofs.RootIno, srcName, 0o755); err != nil {
+				t.Fatalf("iter %d mkdir src: %v", i, err)
+			}
+		}
+
+		// Hold an initial handle while racing additional OpenDirHandle/GetAttr/ReadDir/ReleaseDirHandle against Rmdir/Rename.
+		if err := pfs.OpenDirHandle(ctx, dstAttr.Ino); err != nil {
+			t.Fatalf("iter %d OpenDirHandle: %v", i, err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			var rerr error
+			if useRename {
+				rerr = pfs.Rename(ctx, inofs.RootIno, srcName, inofs.RootIno, dstName, 0)
+			} else {
+				rerr = pfs.Rmdir(ctx, inofs.RootIno, dstName)
+			}
+			if rerr != nil {
+				t.Errorf("iter %d remove dir: %v", i, rerr)
+				unexpectedErrs.Add(1)
+			}
+		}()
+
+		for range 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if oerr := pfs.OpenDirHandle(ctx, dstAttr.Ino); oerr != nil {
+					t.Errorf("iter %d concurrent OpenDirHandle: %v", i, oerr)
+					unexpectedErrs.Add(1)
+					return
+				}
+				defer pfs.ReleaseDirHandle(dstAttr.Ino)
+				if _, gerr := pfs.GetAttr(ctx, dstAttr.Ino); gerr != nil {
+					t.Errorf("iter %d concurrent GetAttr: %v", i, gerr)
+					unexpectedErrs.Add(1)
+				}
+				if _, derr := pfs.ReadDir(ctx, dstAttr.Ino); derr != nil {
+					t.Errorf("iter %d concurrent ReadDir: %v", i, derr)
+					unexpectedErrs.Add(1)
+				}
+			}()
+		}
+
+		close(start)
+		wg.Wait()
+
+		// Initial handle is still open -> dir must be orphaned with Nlink == 0.
+		got, err := pfs.GetAttr(ctx, dstAttr.Ino)
+		if err != nil || got.Nlink != 0 || got.Kind != inofs.KindDir {
+			t.Fatalf("iter %d GetAttr after race = (%+v, %v), want KindDir Nlink=0", i, got, err)
+		}
+		pfs.ReleaseDirHandle(dstAttr.Ino)
+
+		if pfs.OpenHandleCount(dstAttr.Ino) != 0 {
+			t.Fatalf("iter %d leaked dir handle count: %d", i, pfs.OpenHandleCount(dstAttr.Ino))
+		}
+		if pfs.orphans.contains(dstAttr.Ino) {
+			t.Fatalf("iter %d leaked dir orphan", i)
+		}
+		if useRename {
+			_ = pfs.Rmdir(ctx, inofs.RootIno, dstName)
+		}
+	}
+
+	if got := unexpectedErrs.Load(); got != 0 {
+		t.Fatalf("encountered %d unexpected errors", got)
+	}
+	if pfs.OrphanCount() != 0 {
+		t.Fatalf("orphans leaked: %d", pfs.OrphanCount())
+	}
+	pfs.inoLocksMu.Lock()
+	leakedLocks := len(pfs.inoLocks)
+	pfs.inoLocksMu.Unlock()
+	if leakedLocks != 0 {
+		t.Fatalf("inoLocks leaked: %d", leakedLocks)
+	}
+}

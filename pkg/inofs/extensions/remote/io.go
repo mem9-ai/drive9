@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/inofs"
 )
@@ -23,8 +25,20 @@ import (
 const (
 	maxReadPlanRetries       = 3
 	maxWriteRetries          = 6
+	maxBlockPutRetries       = 4
 	maxExtentSlicesPerCommit = 2048
 )
+
+func commitMtimeMs(casOpts inofs.WriteCASOptions) *int64 {
+	if casOpts.Mtime == nil || casOpts.Mtime.IsZero() {
+		return nil
+	}
+	ms := casOpts.Mtime.UnixMilli()
+	if ms < 0 {
+		return nil
+	}
+	return &ms
+}
 
 func (f *FS) effectiveInlineThreshold(caps client.V2MetaCapabilities) int64 {
 	limit := caps.InlineThreshold
@@ -531,6 +545,9 @@ func (f *FS) WriteSegments(
 			if strictCAS {
 				req.ExpectedRevision = casOpts.ExpectedRevision
 			}
+			if casOpts.Mtime != nil && !casOpts.Mtime.IsZero() && casOpts.Mtime.UnixMilli() >= 0 {
+				req.Mtime = casOpts.Mtime
+			}
 			return f.SetAttr(ctx, ino, req)
 		}
 		return f.GetAttr(ctx, ino)
@@ -574,6 +591,7 @@ func (f *FS) commitSegments(
 	if strictCAS {
 		meta.revision = casOpts.ExpectedRevision
 	}
+	mtimeMs := commitMtimeMs(casOpts)
 
 	// Fast paths 1 & 2: single-segment inline commits on non-extent files.
 	if len(segs) == 1 {
@@ -597,6 +615,7 @@ func (f *FS) commitSegments(
 					Mode:             client.V2MetaCommitReplaceInline,
 					ExpectedRevision: meta.revision,
 					InlineDataBase64: base64.StdEncoding.EncodeToString(segs[0].Data),
+					MtimeMs:          mtimeMs,
 				})
 				if err == nil {
 					return f.finishCommitAttr(ctx, ino, resp, *expectedSize)
@@ -614,7 +633,7 @@ func (f *FS) commitSegments(
 					return inofs.Attr{}, f.mutationError(err)
 				}
 				if attempt+1 < maxWriteRetries && ctx.Err() == nil {
-					if isTransientWriteRetryable(err) {
+					if isTransientWriteRetryable(ctx, err) {
 						if berr := waitBackoff(ctx, retryDelay(attempt, err)); berr != nil {
 							return inofs.Attr{}, berr
 						}
@@ -650,6 +669,7 @@ func (f *FS) commitSegments(
 					ExpectedRevision: meta.revision,
 					InlineOffset:     segs[0].Offset,
 					InlineDataBase64: base64.StdEncoding.EncodeToString(segs[0].Data),
+					MtimeMs:          mtimeMs,
 				})
 				if err == nil {
 					return f.finishCommitAttr(ctx, ino, resp, max(meta.size, maxEnd))
@@ -667,7 +687,7 @@ func (f *FS) commitSegments(
 					return inofs.Attr{}, f.mutationError(err)
 				}
 				if attempt+1 < maxWriteRetries && ctx.Err() == nil {
-					if isTransientWriteRetryable(err) {
+					if isTransientWriteRetryable(ctx, err) {
 						if berr := waitBackoff(ctx, retryDelay(attempt, err)); berr != nil {
 							return inofs.Attr{}, berr
 						}
@@ -778,6 +798,7 @@ func (f *FS) commitExtentSegments(
 
 	strictCAS := casOpts.Strict && casOpts.ExpectedRevision > 0
 	expectedRev := casOpts.ExpectedRevision
+	mtimeMs := commitMtimeMs(casOpts)
 
 	var lastAttr inofs.Attr
 	batchIdx := 0
@@ -827,7 +848,7 @@ func (f *FS) commitExtentSegments(
 			}
 
 			committed, commRev, retryable, err := f.commitExtentOnce(
-				ctx, ino, meta, dirty, payloadBySHA, refs, batchNewSize, idemKey, strictCAS,
+				ctx, ino, meta, dirty, payloadBySHA, refs, batchNewSize, idemKey, strictCAS, mtimeMs,
 			)
 			if err == nil {
 				attr = committed
@@ -839,7 +860,7 @@ func (f *FS) commitExtentSegments(
 			if !retryable || attempt+1 >= maxWriteRetries {
 				return inofs.Attr{}, f.mutationError(err)
 			}
-			if isTransientWriteRetryable(err) {
+			if isTransientWriteRetryable(ctx, err) {
 				if berr := waitBackoff(ctx, retryDelay(attempt, err)); berr != nil {
 					return inofs.Attr{}, berr
 				}
@@ -889,6 +910,7 @@ func (f *FS) commitExtentOnce(
 	newSize int64,
 	idemKey string,
 	strictCAS bool,
+	mtimeMs *int64,
 ) (inofs.Attr, int64, bool, error) {
 	if idemKey == "" {
 		idemKey = randomIdempotencyKey()
@@ -902,8 +924,8 @@ func (f *FS) commitExtentOnce(
 		Blocks:           dirty,
 	})
 	if err != nil {
-		retryable := ctx.Err() == nil &&
-			((!strictCAS && client.IsV2MetaRevisionConflict(err)) || isTransientWriteRetryable(err))
+		retryable := (!strictCAS && ctx.Err() == nil && client.IsV2MetaRevisionConflict(err)) ||
+			isTransientWriteRetryable(ctx, err)
 		return inofs.Attr{}, 0, retryable, err
 	}
 	if plan.CommittedRevision > 0 {
@@ -918,7 +940,7 @@ func (f *FS) commitExtentOnce(
 		if mapped := f.mapError(uerr); errors.Is(mapped, inofs.ErrNotFound) {
 			return inofs.Attr{}, 0, false, f.disambiguateUploadNotFound(ctx, meta.nodeID, plan.UploadID, mapped)
 		}
-		retryable := ctx.Err() == nil && (client.IsV2MetaUploadExpired(uerr) || isTransientWriteRetryable(uerr))
+		retryable := (ctx.Err() == nil && client.IsV2MetaUploadExpired(uerr)) || isTransientWriteRetryable(ctx, uerr)
 		return inofs.Attr{}, 0, retryable, uerr
 	}
 
@@ -943,15 +965,15 @@ func (f *FS) commitExtentOnce(
 		UploadID:         plan.UploadID,
 		NewSize:          newSize,
 		Slices:           slices,
+		MtimeMs:          mtimeMs,
 	})
 	if err != nil {
 		if mapped := f.mapError(err); errors.Is(mapped, inofs.ErrNotFound) {
 			return inofs.Attr{}, 0, false, f.disambiguateUploadNotFound(ctx, meta.nodeID, plan.UploadID, mapped)
 		}
-		retryable := ctx.Err() == nil &&
-			((!strictCAS && client.IsV2MetaRevisionConflict(err)) ||
-				client.IsV2MetaUploadExpired(err) ||
-				isTransientWriteRetryable(err))
+		retryable := (ctx.Err() == nil && ((!strictCAS && client.IsV2MetaRevisionConflict(err)) ||
+			client.IsV2MetaUploadExpired(err))) ||
+			isTransientWriteRetryable(ctx, err)
 		return inofs.Attr{}, 0, retryable, err
 	}
 	attr, ferr := f.finishCommitAttr(ctx, ino, commitResp, newSize)
@@ -1067,22 +1089,59 @@ func (f *FS) uploadAllocatedBlocks(
 	return nil
 }
 
+func (f *FS) putBlockWithRetry(
+	ctx context.Context,
+	blk client.V2MetaWriteBlock,
+	payload []byte,
+) error {
+	var lastErr error
+	for attempt := 0; attempt < maxBlockPutRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := f.cfg.Client.V2MetaPutPresignedBlock(ctx, blk.URL, blk.Headers, payload)
+		if err == nil {
+			if f.blockCache != nil && blk.BlockKey != "" && len(payload) > 0 {
+				f.blockCache.Put(blk.BlockKey, payload)
+			}
+			return nil
+		}
+		lastErr = err
+		if isPresignExpiredErr(err) || !isTransientWriteRetryable(ctx, err) || attempt+1 >= maxBlockPutRetries {
+			return err
+		}
+		delay := retryDelayWithJitter(attempt, err)
+		f.cfg.Logger.Debug("retrying transient presigned block PUT",
+			zap.String("block_key", blk.BlockKey),
+			zap.Int("attempt", attempt+1),
+			zap.Duration("backoff", delay),
+			zap.Error(err))
+		if berr := waitBackoff(ctx, delay); berr != nil {
+			return berr
+		}
+	}
+	return lastErr
+}
+
 func (f *FS) putBlocksParallel(
 	ctx context.Context,
 	blocks []client.V2MetaWriteBlock,
 	payloadBySHA map[string][]byte,
 ) (expiredSHAs []string, firstErr error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(blocks) == 0 {
+		return nil, nil
+	}
 	if len(blocks) == 1 {
 		blk := blocks[0]
 		payload := payloadBySHA[blk.SHA256]
-		if err := f.cfg.Client.V2MetaPutPresignedBlock(ctx, blk.URL, blk.Headers, payload); err != nil {
+		if err := f.putBlockWithRetry(ctx, blk, payload); err != nil {
 			if isPresignExpiredErr(err) {
 				return []string{blk.SHA256}, err
 			}
 			return nil, err
-		}
-		if f.blockCache != nil && blk.BlockKey != "" && len(payload) > 0 {
-			f.blockCache.Put(blk.BlockKey, payload)
 		}
 		return nil, nil
 	}
@@ -1116,11 +1175,8 @@ func (f *FS) putBlocksParallel(
 					return
 				}
 				payload := payloadBySHA[blk.SHA256]
-				err := f.cfg.Client.V2MetaPutPresignedBlock(putCtx, blk.URL, blk.Headers, payload)
+				err := f.putBlockWithRetry(putCtx, blk, payload)
 				if err == nil {
-					if f.blockCache != nil && blk.BlockKey != "" && len(payload) > 0 {
-						f.blockCache.Put(blk.BlockKey, payload)
-					}
 					continue
 				}
 				mu.Lock()
@@ -1140,6 +1196,9 @@ func (f *FS) putBlocksParallel(
 	wg.Wait()
 	if hardErr != nil {
 		return nil, hardErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if len(expired) > 0 {
 		return expired, firstExp

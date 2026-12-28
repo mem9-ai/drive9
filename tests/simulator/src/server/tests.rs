@@ -3894,3 +3894,205 @@ fn git_overlay_rename_abort_expected_dst_proves_aborted_on_source_only_change() 
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v2_meta_commit_write_mtime_ms_and_validation() {
+    let dir = tmpdir("v2m-commit-mtime");
+    let server = Server::start_with_threshold(None, &dir, 128).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    // 1. replace_inline with explicit mtime_ms
+    let (st, f_inline) = v2_post(
+        &addr,
+        Some(&auth),
+        "create",
+        &json!({"parent_id": "root", "name": "inline.txt", "layout": "single", "exclusive": true}),
+    );
+    assert_eq!(st, 200);
+    let inline_id = f_inline["attr"]["node_id"].as_str().unwrap().to_string();
+
+    let mt_replace: i64 = 1_700_000_123_456;
+    let (st, c1) = v2_post(
+        &addr,
+        Some(&auth),
+        "commit-write",
+        &json!({
+            "node_id": inline_id,
+            "mode": "replace_inline",
+            "expected_revision": 1,
+            "inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"hello-world"),
+            "mtime_ms": mt_replace
+        }),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(c1["attr"]["mtime_ms"].as_i64(), Some(mt_replace));
+    let (st, ga1) = v2_post(&addr, Some(&auth), "getattr", &json!({"node_id": inline_id}));
+    assert_eq!((st, ga1["attr"]["mtime_ms"].as_i64()), (200, Some(mt_replace)));
+
+    // 2. patch_inline with explicit mtime_ms
+    let mt_patch: i64 = 1_700_000_234_567;
+    let (st, c2) = v2_post(
+        &addr,
+        Some(&auth),
+        "commit-write",
+        &json!({
+            "node_id": inline_id,
+            "mode": "patch_inline",
+            "expected_revision": 2,
+            "inline_offset": 6,
+            "inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"DRIVE"),
+            "mtime_ms": mt_patch
+        }),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(c2["attr"]["mtime_ms"].as_i64(), Some(mt_patch));
+    let (st, ga2) = v2_post(&addr, Some(&auth), "getattr", &json!({"node_id": inline_id}));
+    assert_eq!((st, ga2["attr"]["mtime_ms"].as_i64()), (200, Some(mt_patch)));
+
+    // 3. patch_extent with explicit mtime_ms
+    let (st, f_ext) = v2_post(
+        &addr,
+        Some(&auth),
+        "create",
+        &json!({"parent_id": "root", "name": "ext.bin", "layout": "extent", "exclusive": true}),
+    );
+    assert_eq!(st, 200);
+    let ext_id = f_ext["attr"]["node_id"].as_str().unwrap().to_string();
+
+    let payload = b"extent-mtime-payload";
+    let sha = hex::encode(sha2::Sha256::digest(payload));
+    let (st, plan) = v2_post(
+        &addr,
+        Some(&auth),
+        "alloc-write",
+        &json!({
+            "node_id": ext_id,
+            "expected_revision": 1,
+            "new_size": payload.len(),
+            "blocks": [{"chunk": 0, "off": 0, "size": payload.len(), "sha256": sha}]
+        }),
+    );
+    assert_eq!(st, 200);
+    let blk = &plan["blocks"][0];
+    put_presigned(blk["url"].as_str().unwrap(), &blk["headers"], payload);
+
+    let mt_extent: i64 = 1_700_000_345_678;
+    let (st, c3) = v2_post(
+        &addr,
+        Some(&auth),
+        "commit-write",
+        &json!({
+            "node_id": ext_id,
+            "mode": "patch_extent",
+            "expected_revision": 1,
+            "upload_id": plan["upload_id"],
+            "new_size": payload.len(),
+            "slices": [{
+                "chunk": 0,
+                "off": 0,
+                "len": payload.len(),
+                "boff": 0,
+                "block_key": blk["block_key"],
+                "block_size": payload.len()
+            }],
+            "mtime_ms": mt_extent
+        }),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(c3["attr"]["mtime_ms"].as_i64(), Some(mt_extent));
+    let (st, ga3) = v2_post(&addr, Some(&auth), "getattr", &json!({"node_id": ext_id}));
+    assert_eq!((st, ga3["attr"]["mtime_ms"].as_i64()), (200, Some(mt_extent)));
+
+    // 4. Negative mtime_ms rejected with 400 INVALID_ARGUMENT across all modes
+    for (mode, extra) in [
+        (
+            "replace_inline",
+            json!({
+                "node_id": inline_id,
+                "mode": "replace_inline",
+                "expected_revision": 3,
+                "inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"x"),
+                "mtime_ms": -1
+            }),
+        ),
+        (
+            "patch_inline",
+            json!({
+                "node_id": inline_id,
+                "mode": "patch_inline",
+                "expected_revision": 3,
+                "inline_offset": 0,
+                "inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"x"),
+                "mtime_ms": -5
+            }),
+        ),
+        (
+            "patch_extent",
+            json!({
+                "node_id": ext_id,
+                "mode": "patch_extent",
+                "expected_revision": 2,
+                "upload_id": "up-invalid",
+                "new_size": 1,
+                "slices": [],
+                "mtime_ms": -1
+            }),
+        ),
+    ] {
+        let (st, err) = v2_post(&addr, Some(&auth), "commit-write", &extra);
+        assert_eq!(
+            (st, err["code"].as_str(), err["errno"].as_i64()),
+            (400, Some("INVALID_ARGUMENT"), Some(22)),
+            "negative mtime_ms must fail for mode={mode}"
+        );
+    }
+
+    // 5. Persistence across server restart (remount)
+    drop(server);
+    let server2 = Server::start_with_threshold(None, &dir, 128).unwrap();
+    let addr2 = server2.addr();
+    let (st, ga_inline_re) = v2_post(&addr2, Some(&auth), "getattr", &json!({"node_id": inline_id}));
+    assert_eq!((st, ga_inline_re["attr"]["mtime_ms"].as_i64()), (200, Some(mt_patch)));
+    let (st, ga_ext_re) = v2_post(&addr2, Some(&auth), "getattr", &json!({"node_id": ext_id}));
+    assert_eq!((st, ga_ext_re["attr"]["mtime_ms"].as_i64()), (200, Some(mt_extent)));
+
+    // 6. Omitting mtime_ms falls back to current server clock (does not keep old mtime_ms)
+    let before_ms = super::store::now_millis();
+    let (st, c_now) = v2_post(
+        &addr2,
+        Some(&auth),
+        "commit-write",
+        &json!({
+            "node_id": inline_id,
+            "mode": "replace_inline",
+            "expected_revision": 3,
+            "inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"now-mtime")
+        }),
+    );
+    let after_ms = super::store::now_millis();
+    assert_eq!(st, 200);
+    let got_now = c_now["attr"]["mtime_ms"].as_i64().unwrap();
+    assert!(
+        got_now >= before_ms && got_now <= after_ms,
+        "omitted mtime_ms={got_now} not in [{before_ms}, {after_ms}]"
+    );
+
+    // 7. Zero mtime_ms (Unix epoch) is accepted and preserved.
+    let (st, c_zero) = v2_post(
+        &addr2,
+        Some(&auth),
+        "commit-write",
+        &json!({
+            "node_id": inline_id,
+            "mode": "replace_inline",
+            "expected_revision": 4,
+            "inline_data_base64": base64::engine::general_purpose::STANDARD.encode(b"epoch"),
+            "mtime_ms": 0
+        }),
+    );
+    assert_eq!((st, c_zero["attr"]["mtime_ms"].as_i64()), (200, Some(0)));
+
+    drop(server2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

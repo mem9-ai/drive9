@@ -466,6 +466,7 @@ type V2MetaCommitWriteRequest struct {
 	UploadID         string        `json:"upload_id,omitempty"`
 	NewSize          int64         `json:"new_size,omitempty"`
 	Slices           []V2MetaSlice `json:"slices,omitempty"`
+	MtimeMs          *int64        `json:"mtime_ms,omitempty"`
 }
 
 // V2MetaSlice maps one uploaded content-addressed block into an extent chunk.
@@ -1462,10 +1463,33 @@ func (c *Client) V2MetaPutPresignedBlock(ctx context.Context, presignedURL strin
 	}
 	body := readPresignedErrorBody(resp)
 	putErr := &presignedPutStatusError{Status: resp.StatusCode, Body: string(body)}
+	var resErr error
 	if resp.StatusCode == http.StatusForbidden {
-		return fmt.Errorf("v2/meta presigned PUT: %w (%w)", putErr, errPresignExpired)
+		resErr = fmt.Errorf("v2/meta presigned PUT: %w (%w)", putErr, errPresignExpired)
+	} else {
+		resErr = fmt.Errorf("v2/meta presigned PUT: %w", putErr)
 	}
-	return fmt.Errorf("v2/meta presigned PUT: %w", putErr)
+	if retryAfter := retryAfterFromHeaders(resp.Header); retryAfter > 0 {
+		return &v2MetaPresignedRetryAfterError{err: resErr, retryAfter: retryAfter}
+	}
+	return resErr
+}
+
+type v2MetaPresignedRetryAfterError struct {
+	err        error
+	retryAfter time.Duration
+}
+
+func (e *v2MetaPresignedRetryAfterError) Error() string {
+	return e.err.Error()
+}
+
+func (e *v2MetaPresignedRetryAfterError) Unwrap() error {
+	return e.err
+}
+
+func (e *v2MetaPresignedRetryAfterError) RetryAfter() time.Duration {
+	return e.retryAfter
 }
 
 /* Transport and Error Decoding Helpers */
@@ -1637,20 +1661,37 @@ func readV2MetaError(resp *http.Response) *V2MetaError {
 	return metaErr
 }
 
+// SetHTTPTimeoutForTests overrides the underlying http.Client timeout in unit tests.
+func (c *Client) SetHTTPTimeoutForTests(d time.Duration) {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.Timeout = d
+	}
+}
+
 func isV2MetaRetryableTransportError(ctx context.Context, err error) bool {
-	if ctx.Err() != nil {
+	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) {
 		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.EPIPE) {
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) {
 		return true
 	}
 	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "stream error:") ||
+		strings.Contains(msg, "GOAWAY") ||
+		strings.Contains(msg, "ENHANCE_YOUR_CALM") ||
+		strings.Contains(msg, "INTERNAL_ERROR")
 }
 
 func v2MetaRetryBackoff(attempt int, retryAfter time.Duration) time.Duration {

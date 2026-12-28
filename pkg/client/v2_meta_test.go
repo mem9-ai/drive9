@@ -1598,3 +1598,150 @@ func TestV2MetaPublishedHeaderCaptureOnError(t *testing.T) {
 	classified := ClassifyV2MetaPublishedError(me, driveID, true)
 	assertPublishedProtocolError(t, classified)
 }
+
+func TestV2MetaCommitWriteMtimeMsSerialization(t *testing.T) {
+	ctx := context.Background()
+	var captured []map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+			t.Fatalf("decode raw JSON: %v", err)
+		}
+		captured = append(captured, raw)
+		writeTestJSON(t, w, http.StatusOK, V2MetaCommitWriteResponse{
+			CommittedRevision: int64(len(captured) + 1),
+			FileID:            "n1",
+		})
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "key")
+
+	// 1. Nil MtimeMs omits mtime_ms on the wire.
+	if _, err := c.V2MetaCommitWrite(ctx, V2MetaCommitWriteRequest{
+		NodeID:           "n1",
+		Mode:             V2MetaCommitReplaceInline,
+		ExpectedRevision: 1,
+		InlineDataBase64: base64.StdEncoding.EncodeToString([]byte("a")),
+	}); err != nil {
+		t.Fatalf("V2MetaCommitWrite nil mtime: %v", err)
+	}
+	if _, exists := captured[0]["mtime_ms"]; exists {
+		t.Fatalf("nil MtimeMs should be omitted, got %v", captured[0])
+	}
+
+	// 2. Non-nil positive MtimeMs serializes exact millisecond timestamp.
+	wantMs := int64(1700000123456)
+	if _, err := c.V2MetaCommitWrite(ctx, V2MetaCommitWriteRequest{
+		NodeID:           "n1",
+		Mode:             V2MetaCommitPatchInline,
+		ExpectedRevision: 2,
+		InlineOffset:     1,
+		InlineDataBase64: base64.StdEncoding.EncodeToString([]byte("b")),
+		MtimeMs:          &wantMs,
+	}); err != nil {
+		t.Fatalf("V2MetaCommitWrite positive mtime: %v", err)
+	}
+	if got, ok := captured[1]["mtime_ms"].(float64); !ok || int64(got) != wantMs {
+		t.Fatalf("mtime_ms = %v (%T), want %d", captured[1]["mtime_ms"], captured[1]["mtime_ms"], wantMs)
+	}
+
+	// 3. Explicit zero MtimeMs serializes 0 rather than being omitted.
+	zeroMs := int64(0)
+	if _, err := c.V2MetaCommitWrite(ctx, V2MetaCommitWriteRequest{
+		NodeID:           "n1",
+		Mode:             V2MetaCommitPatchExtent,
+		ExpectedRevision: 3,
+		UploadID:         "up_1",
+		NewSize:          4,
+		MtimeMs:          &zeroMs,
+	}); err != nil {
+		t.Fatalf("V2MetaCommitWrite zero mtime: %v", err)
+	}
+	if got, ok := captured[2]["mtime_ms"].(float64); !ok || int64(got) != 0 {
+		t.Fatalf("zero mtime_ms = %v (%T), want 0", captured[2]["mtime_ms"], captured[2]["mtime_ms"])
+	}
+}
+
+func TestV2MetaPutPresignedRetryAfterAndTransportRetry(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Presigned PUT 503 preserves Retry-After duration via RetryAfter() method.
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/put-503":
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("<Error><Code>SlowDown</Code></Error>"))
+		case "/put-403":
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("expired"))
+		}
+	}))
+	defer s3Srv.Close()
+
+	c := New("https://api.drive9.invalid", "k")
+	err := c.V2MetaPutPresignedBlock(ctx, s3Srv.URL+"/put-503", nil, []byte("abc"))
+	if err == nil || !strings.Contains(err.Error(), "presigned PUT: HTTP 503:") {
+		t.Fatalf("PUT 503 err = %v", err)
+	}
+	var ra interface{ RetryAfter() time.Duration }
+	if !errors.As(err, &ra) || ra.RetryAfter() != 2*time.Second {
+		t.Fatalf("PUT 503 RetryAfter = %v, want 2s", err)
+	}
+	err403 := c.V2MetaPutPresignedBlock(ctx, s3Srv.URL+"/put-403", nil, []byte("abc"))
+	if !IsPresignExpired(err403) {
+		t.Fatalf("PUT 403 IsPresignExpired = false, err=%v", err403)
+	}
+
+	// 2. isV2MetaRetryableTransportError allows per-request DeadlineExceeded when caller ctx is live.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if !isV2MetaRetryableTransportError(ctx, context.DeadlineExceeded) {
+		t.Fatal("expected per-request DeadlineExceeded retryable while caller ctx is live")
+	}
+	if isV2MetaRetryableTransportError(canceledCtx, context.DeadlineExceeded) {
+		t.Fatal("expected DeadlineExceeded non-retryable when caller ctx is canceled")
+	}
+	if isV2MetaRetryableTransportError(ctx, context.Canceled) {
+		t.Fatal("expected context.Canceled non-retryable")
+	}
+	for _, te := range []error{
+		syscall.ECONNABORTED,
+		syscall.ECONNREFUSED,
+		errors.New("stream error: stream ID 3; INTERNAL_ERROR"),
+		errors.New("http2: server sent GOAWAY"),
+		errors.New("ENHANCE_YOUR_CALM"),
+	} {
+		if !isV2MetaRetryableTransportError(ctx, te) {
+			t.Fatalf("expected transport error %v retryable", te)
+		}
+	}
+
+	// 3. Idempotent alloc-write retries after per-request http.Client.Timeout while caller ctx is live.
+	var attempts atomic.Int32
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			time.Sleep(120 * time.Millisecond)
+		}
+		writeTestJSON(t, w, http.StatusOK, V2MetaAllocWriteResponse{UploadID: "up_timeout_ok"})
+	}))
+	defer slowSrv.Close()
+
+	timeoutClient := New(slowSrv.URL, "k")
+	timeoutClient.httpClient.Timeout = 40 * time.Millisecond
+	resp, err := timeoutClient.V2MetaAllocWrite(ctx, V2MetaAllocWriteRequest{
+		NodeID:           "n1",
+		ExpectedRevision: 1,
+		NewSize:          4,
+		IdempotencyKey:   "idem-timeout",
+	})
+	if err != nil || resp.UploadID != "up_timeout_ok" {
+		t.Fatalf("V2MetaAllocWrite timeout retry = (%+v, %v), attempts=%d", resp, err, attempts.Load())
+	}
+	if attempts.Load() < 2 {
+		t.Fatalf("attempts = %d, want >= 2", attempts.Load())
+	}
+}

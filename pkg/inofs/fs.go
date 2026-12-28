@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 /* Core Filesystem and File Interfaces */
@@ -217,9 +218,10 @@ func LookupPinFrom(ctx context.Context) *LookupPinReceipt {
 	return r
 }
 
-// WriteCASOptions attaches optional server-enforced compare-and-swap and
-// idempotency controls to a context passed through Filesystem write paths
-// (WriteSegments, WriteAt, SetAttr) without bypassing middleware wrappers.
+// WriteCASOptions attaches optional server-enforced compare-and-swap,
+// idempotency, and timestamp controls to a context passed through Filesystem
+// write paths (WriteSegments, WriteAt, SetAttr) without bypassing middleware
+// wrappers.
 type WriteCASOptions struct {
 	// ExpectedRevision, when > 0 with Strict=true, pins the write to that
 	// exact remote revision; backends MUST NOT silently refresh and retry on
@@ -229,6 +231,10 @@ type WriteCASOptions struct {
 	// IdempotencyKey, when non-empty, provides a stable client-chosen key for
 	// resumable extent allocations across crash/retry windows.
 	IdempotencyKey string
+	// Mtime, when non-nil, requests that the remote commit persist this client
+	// modification time (millisecond precision) atomically with the data commit,
+	// avoiding a redundant SetAttr RPC and preventing background flush clock drift.
+	Mtime *time.Time
 }
 
 type writeCASCtxKey struct{}
@@ -260,6 +266,14 @@ type DirPage struct {
 // can be streamed page-by-page without materializing every entry upfront.
 type DirStreamFS interface {
 	ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (DirPage, error)
+}
+
+// DirHandleTracker is optionally implemented by layers (such as posix) that
+// track open directory file descriptors so deleted-open directories continue
+// returning Nlink=0 on fstat until the last directory handle closes.
+type DirHandleTracker interface {
+	OpenDirHandle(ctx context.Context, ino uint64) error
+	ReleaseDirHandle(ino uint64)
 }
 
 // CopyRangeFS implements byte-range copies between two inodes (FUSE

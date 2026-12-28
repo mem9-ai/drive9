@@ -77,15 +77,16 @@ type FS struct {
 }
 
 var (
-	_ inofs.Filesystem  = (*FS)(nil)
-	_ inofs.XattrFS     = (*FS)(nil)
-	_ inofs.SpecialFS   = (*FS)(nil)
-	_ inofs.LockFS      = (*FS)(nil)
-	_ inofs.FallocateFS = (*FS)(nil)
-	_ inofs.AccessFS    = (*FS)(nil)
-	_ inofs.LseekFS     = (*FS)(nil)
-	_ inofs.CopyRangeFS = (*FS)(nil)
-	_ inofs.DirStreamFS = (*FS)(nil)
+	_ inofs.Filesystem       = (*FS)(nil)
+	_ inofs.XattrFS          = (*FS)(nil)
+	_ inofs.SpecialFS        = (*FS)(nil)
+	_ inofs.LockFS           = (*FS)(nil)
+	_ inofs.FallocateFS      = (*FS)(nil)
+	_ inofs.AccessFS         = (*FS)(nil)
+	_ inofs.LseekFS          = (*FS)(nil)
+	_ inofs.CopyRangeFS      = (*FS)(nil)
+	_ inofs.DirStreamFS      = (*FS)(nil)
+	_ inofs.DirHandleTracker = (*FS)(nil)
 )
 
 // New wraps inner with FS.
@@ -193,6 +194,50 @@ func (p *FS) releaseOpenHandle(ino uint64) {
 	p.handlesMu.Unlock()
 }
 
+// OpenDirHandle tracks an open directory handle so deleted-open directories
+// keep returning Nlink=0 on GetAttr until their last handle closes.
+func (p *FS) OpenDirHandle(ctx context.Context, ino uint64) error {
+	defer p.rlockIno(ino)()
+	p.handlesMu.Lock()
+	if attr, ok := p.orphans.getAttr(ino); ok {
+		if attr.Kind != inofs.KindDir {
+			p.handlesMu.Unlock()
+			return inofs.ErrNotDir
+		}
+		p.openHandles[ino]++
+		p.handlesMu.Unlock()
+		return nil
+	}
+	p.handlesMu.Unlock()
+
+	attr, err := p.getAttrLocked(ctx, ino)
+	if err != nil {
+		return err
+	}
+	if attr.Kind != inofs.KindDir {
+		return inofs.ErrNotDir
+	}
+	p.addOpenHandle(ino)
+	return nil
+}
+
+// ReleaseDirHandle releases one directory handle acquired via OpenDirHandle,
+// reclaiming any detached orphan directory on the last close.
+func (p *FS) ReleaseDirHandle(ino uint64) {
+	defer p.rlockIno(ino)()
+	p.releaseOpenHandle(ino)
+}
+
+func (p *FS) checkNotOrphanParent(parent uint64) error {
+	if attr, ok := p.orphans.getAttr(parent); ok {
+		if attr.Kind == inofs.KindDir {
+			return inofs.ErrNotFound
+		}
+		return inofs.ErrNotDir
+	}
+	return nil
+}
+
 func (p *FS) prepareOrphan(ctx context.Context, attr inofs.Attr) (*orphanEntry, inofs.Attr, error) {
 	// Flush buffered writeback data so the snapshot captures all recent writes.
 	_ = p.Inner.Flush(ctx, attr.Ino)
@@ -240,6 +285,9 @@ func (p *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	}
 	if IsSpecialIno(parent) {
 		return inofs.Attr{}, inofs.ErrNotDir
+	}
+	if err := p.checkNotOrphanParent(parent); err != nil {
+		return inofs.Attr{}, err
 	}
 	if name != "." && name != ".." {
 		if _, err := p.checkDirAccess(ctx, parent, inofs.AccessX); err != nil {
@@ -311,8 +359,17 @@ func (p *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	// even for non-owners and does not advance ctime.
 	if req.Mode == nil && req.UID == nil && req.GID == nil &&
 		req.Size == nil && req.Atime == nil && req.Mtime == nil &&
-		req.Ctime == nil && !req.KillSUIDGID && req.ExpectedRevision == 0 {
+		req.Ctime == nil && !req.AtimeNow && !req.MtimeNow &&
+		!req.KillSUIDGID && req.ExpectedRevision == 0 {
 		return curAttr, nil
+	}
+	if req.AtimeNow && req.Atime == nil {
+		now := time.Now()
+		req.Atime = &now
+	}
+	if req.MtimeNow && req.Mtime == nil {
+		now := time.Now()
+		req.Mtime = &now
 	}
 
 	if caller, hasCaller := inofs.CallerFrom(ctx); hasCaller {
@@ -354,6 +411,18 @@ func (p *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 				newPerm &^= 0o2000
 			}
 			req.Mode = &newPerm
+		}
+		if !isRoot {
+			hasExplicitTime := (req.Atime != nil && !req.AtimeNow) || (req.Mtime != nil && !req.MtimeNow)
+			hasNowTime := req.AtimeNow || req.MtimeNow
+			if hasExplicitTime && caller.UID != curUID {
+				return inofs.Attr{}, inofs.ErrPermission
+			}
+			if hasNowTime && caller.UID != curUID && !p.cfg.DefaultPermissions {
+				if !hasPOSIXAccess(caller, curAttr.Kind == inofs.KindDir, curUID, curGID, curAttr.Mode&0o777, inofs.AccessW) {
+					return inofs.Attr{}, inofs.ErrAccess
+				}
+			}
 		}
 	}
 
@@ -413,6 +482,7 @@ func (p *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	innerReq.UID = nil
 	innerReq.GID = nil
 	innerReq.Atime = nil
+	innerReq.AtimeNow = false
 	innerReq.Ctime = nil
 	attr, err := p.Inner.SetAttr(ctx, ino, innerReq)
 	if err != nil {
@@ -426,6 +496,17 @@ func (p *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 func (p *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
 	if IsSpecialIno(ino) {
 		return nil, inofs.ErrNotDir
+	}
+	defer p.rlockIno(ino)()
+	return p.readDirLocked(ctx, ino)
+}
+
+func (p *FS) readDirLocked(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+	if attr, ok := p.orphans.getAttr(ino); ok {
+		if attr.Kind != inofs.KindDir {
+			return nil, inofs.ErrNotDir
+		}
+		return []inofs.DirEntry{}, nil
 	}
 	entries, err := p.Inner.ReadDir(ctx, ino)
 	if err != nil {
@@ -468,6 +549,9 @@ func (p *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 	}
 	if IsSpecialIno(parent) {
 		return inofs.Attr{}, nil, inofs.ErrNotDir
+	}
+	if err := p.checkNotOrphanParent(parent); err != nil {
+		return inofs.Attr{}, nil, err
 	}
 	if _, err := p.checkDirAccess(ctx, parent, inofs.AccessW|inofs.AccessX); err != nil {
 		return inofs.Attr{}, nil, err
@@ -513,7 +597,11 @@ func (p *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 		}
 	}
 	p.handlesMu.Lock()
-	if p.orphans.contains(ino) {
+	if attr, ok := p.orphans.getAttr(ino); ok {
+		if attr.Kind == inofs.KindDir && inofs.IsWriteFlags(flags) {
+			p.handlesMu.Unlock()
+			return nil, inofs.ErrIsDir
+		}
 		p.openHandles[ino]++
 		p.handlesMu.Unlock()
 		return &posixFile{fs: p, ino: ino, writable: inofs.IsWriteFlags(flags)}, nil
@@ -544,6 +632,9 @@ func (p *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 	if IsSpecialIno(parent) {
 		return inofs.Attr{}, inofs.ErrNotDir
 	}
+	if err := p.checkNotOrphanParent(parent); err != nil {
+		return inofs.Attr{}, err
+	}
 	if _, err := p.checkDirAccess(ctx, parent, inofs.AccessW|inofs.AccessX); err != nil {
 		return inofs.Attr{}, err
 	}
@@ -569,6 +660,9 @@ func (p *FS) Symlink(ctx context.Context, parent uint64, name, target string) (i
 	if IsSpecialIno(parent) {
 		return inofs.Attr{}, inofs.ErrNotDir
 	}
+	if err := p.checkNotOrphanParent(parent); err != nil {
+		return inofs.Attr{}, err
+	}
 	if _, err := p.checkDirAccess(ctx, parent, inofs.AccessW|inofs.AccessX); err != nil {
 		return inofs.Attr{}, err
 	}
@@ -593,6 +687,9 @@ func (p *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (i
 	}
 	if IsSpecialIno(newParent) {
 		return inofs.Attr{}, inofs.ErrNotDir
+	}
+	if err := p.checkNotOrphanParent(newParent); err != nil {
+		return inofs.Attr{}, err
 	}
 	if _, err := p.checkDirAccess(ctx, newParent, inofs.AccessW|inofs.AccessX); err != nil {
 		return inofs.Attr{}, err
@@ -640,26 +737,30 @@ func (p *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (i
 
 const maxUnlinkRelockAttempts = 8
 
-// lockAndVerifyUnlinkTarget serializes concurrent Unlink and overwriting Rename
-// operations on any regular target inode (regardless of initial Nlink),
-// re-verifies the dentry inside the exclusive inode lock so Nlink is fresh, and
-// prepares an orphan snapshot when the last link is about to be removed while
-// handles remain open.
+// lockAndVerifyRemoveTarget serializes concurrent Unlink, Rmdir, and
+// overwriting Rename operations on trackable targets (regular files and/or
+// directories), re-verifies the dentry inside the exclusive inode lock so
+// metadata is fresh, and prepares an orphan snapshot when the last link is
+// about to be removed while handles remain open.
 //
 // When skipIno != 0 and the verified dentry resolves to skipIno (e.g. Rename of
 // two hardlinks to the same inode), it unlocks immediately without preparing an
 // orphan.
-func (p *FS) lockAndVerifyUnlinkTarget(
+func (p *FS) lockAndVerifyRemoveTarget(
 	ctx context.Context,
 	parent uint64,
 	name string,
 	parentAttr inofs.Attr,
 	initial inofs.Attr,
 	skipIno uint64,
+	allowRegular bool,
+	allowDir bool,
 ) (target inofs.Attr, unlock func(), prepared *orphanEntry, err error) {
 	target = initial
 	for range maxUnlinkRelockAttempts {
-		if target.Kind != inofs.KindRegular {
+		trackable := (allowRegular && target.Kind == inofs.KindRegular) ||
+			(allowDir && target.Kind == inofs.KindDir)
+		if !trackable {
 			return target, nil, nil, nil
 		}
 		if skipIno != 0 && target.Ino == skipIno {
@@ -685,11 +786,24 @@ func (p *FS) lockAndVerifyUnlinkTarget(
 			return inofs.Attr{}, nil, nil, serr
 		}
 		target = fresh
-		if target.Nlink <= 1 && p.OpenHandleCount(target.Ino) > 0 && !p.orphans.contains(target.Ino) {
-			prepared, target, err = p.prepareOrphan(ctx, target)
-			if err != nil {
-				u()
-				return inofs.Attr{}, nil, nil, err
+		switch target.Kind {
+		case inofs.KindRegular:
+			if allowRegular && target.Nlink <= 1 && p.OpenHandleCount(target.Ino) > 0 && !p.orphans.contains(target.Ino) {
+				prepared, target, err = p.prepareOrphan(ctx, target)
+				if err != nil {
+					u()
+					return inofs.Attr{}, nil, nil, err
+				}
+			}
+		case inofs.KindDir:
+			if allowDir && p.OpenHandleCount(target.Ino) > 0 && !p.orphans.contains(target.Ino) {
+				if freshAttr, gerr := p.Inner.GetAttr(ctx, target.Ino); gerr == nil {
+					p.meta.apply(&freshAttr)
+					target = freshAttr
+					prepared = p.orphans.prepareDir(target)
+				} else if !errors.Is(gerr, inofs.ErrNotFound) {
+					prepared = p.orphans.prepareDir(target)
+				}
 			}
 		}
 		return target, u, prepared, nil
@@ -703,6 +817,9 @@ func (p *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 	}
 	if IsSpecialIno(parent) {
 		return inofs.ErrNotDir
+	}
+	if err := p.checkNotOrphanParent(parent); err != nil {
+		return err
 	}
 	parentAttr, err := p.checkDirAccess(ctx, parent, inofs.AccessW|inofs.AccessX)
 	if err != nil {
@@ -736,7 +853,7 @@ func (p *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 		if err := p.checkSticky(ctx, parentAttr, attr); err != nil {
 			return err
 		}
-		lockedTarget, u, prep, lerr := p.lockAndVerifyUnlinkTarget(ctx, parent, name, parentAttr, attr, 0)
+		lockedTarget, u, prep, lerr := p.lockAndVerifyRemoveTarget(ctx, parent, name, parentAttr, attr, 0, true, false)
 		if lerr != nil {
 			return lerr
 		}
@@ -792,6 +909,9 @@ func (p *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	if IsSpecialIno(parent) {
 		return inofs.ErrNotDir
 	}
+	if err := p.checkNotOrphanParent(parent); err != nil {
+		return err
+	}
 	parentAttr, err := p.checkDirAccess(ctx, parent, inofs.AccessW|inofs.AccessX)
 	if err != nil {
 		return err
@@ -799,27 +919,67 @@ func (p *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	if *p.cfg.EnableSpecials && p.specials.contains(parent, name) {
 		return inofs.ErrNotDir
 	}
-	var target inofs.Attr
-	var hasTarget bool
+	var (
+		detached       bool
+		target         inofs.Attr
+		hasTarget      bool
+		unlockTarget   func()
+		preparedOrphan *orphanEntry
+	)
 	if attr, err := p.Inner.Lookup(ctx, parent, name); err == nil {
 		p.meta.apply(&attr)
 		if err := p.checkSticky(ctx, parentAttr, attr); err != nil {
 			return err
 		}
-		target = attr
-		hasTarget = true
-		if *p.cfg.EnableSpecials && attr.Kind == inofs.KindDir && len(p.specials.listDir(attr.Ino)) > 0 {
+		lockedTarget, u, prep, lerr := p.lockAndVerifyRemoveTarget(ctx, parent, name, parentAttr, attr, 0, false, true)
+		if lerr != nil {
+			return lerr
+		}
+		if *p.cfg.EnableSpecials && lockedTarget.Kind == inofs.KindDir && len(p.specials.listDir(lockedTarget.Ino)) > 0 {
+			if prep != nil {
+				prep.close()
+			}
+			if u != nil {
+				u()
+			}
 			return inofs.ErrNotEmpty
 		}
+		target = lockedTarget
+		hasTarget = true
+		unlockTarget = u
+		preparedOrphan = prep
 	}
 	if err := p.Inner.Rmdir(ctx, parent, name); err != nil {
+		if preparedOrphan != nil {
+			preparedOrphan.close()
+		}
+		if unlockTarget != nil {
+			unlockTarget()
+		}
 		return err
 	}
-	p.meta.touchParent(parent, time.Now())
+	if preparedOrphan != nil {
+		p.handlesMu.RLock()
+		stillOpen := p.openHandles[target.Ino] > 0
+		if stillOpen {
+			p.orphans.insertPrepared(preparedOrphan)
+			detached = true
+		}
+		p.handlesMu.RUnlock()
+		if !stillOpen {
+			preparedOrphan.close()
+		}
+	}
 	if hasTarget {
-		p.xattrs.DeleteInode(target.Ino)
+		if !detached {
+			p.xattrs.DeleteInode(target.Ino)
+		}
 		p.meta.delete(target.Ino)
 	}
+	if unlockTarget != nil {
+		unlockTarget()
+	}
+	p.meta.touchParent(parent, time.Now())
 	return nil
 }
 
@@ -832,6 +992,14 @@ func (p *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	}
 	if IsSpecialIno(oldParent) || IsSpecialIno(newParent) {
 		return inofs.ErrNotDir
+	}
+	if err := p.checkNotOrphanParent(oldParent); err != nil {
+		return err
+	}
+	if newParent != oldParent {
+		if err := p.checkNotOrphanParent(newParent); err != nil {
+			return err
+		}
 	}
 	if flags&^(inofs.RenameNoReplace|inofs.RenameExchange) != 0 {
 		return inofs.ErrInvalid
@@ -893,7 +1061,7 @@ func (p *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 				if dstAttr.Kind == inofs.KindDir {
 					return inofs.ErrIsDir
 				}
-				lockedDst, u, prep, lerr := p.lockAndVerifyUnlinkTarget(ctx, newParent, newName, newParentAttr, dstAttr, 0)
+				lockedDst, u, prep, lerr := p.lockAndVerifyRemoveTarget(ctx, newParent, newName, newParentAttr, dstAttr, 0, true, false)
 				if lerr != nil {
 					if !errors.Is(lerr, inofs.ErrNotFound) {
 						return lerr
@@ -1015,9 +1183,10 @@ func (p *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 
 	// Regular backend rename: verify sticky bits when needed, verify destination
 	// directory does not contain mount-local specials, detach replaced open
-	// destination, and track surviving hardlink ctime.
+	// destination, and track surviving hardlink / renamed inode ctime.
 	var (
 		detached       bool
+		sameTarget     bool
 		dstAttr        inofs.Attr
 		hasDst         bool
 		srcAttr        inofs.Attr
@@ -1042,6 +1211,13 @@ func (p *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 			}
 		}
 	}
+	if !hasSrc {
+		if src, serr := p.Inner.Lookup(ctx, oldParent, oldName); serr == nil {
+			p.meta.apply(&src)
+			srcAttr = src
+			hasSrc = true
+		}
+	}
 	if !exchange {
 		if dst, err := p.Inner.Lookup(ctx, newParent, newName); err == nil {
 			p.meta.apply(&dst)
@@ -1058,6 +1234,8 @@ func (p *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 					return serr
 				}
 				p.meta.apply(&src)
+				srcAttr = src
+				hasSrc = true
 			}
 			if *p.cfg.EnableSpecials && p.specials.hasAny() && dst.Kind == inofs.KindDir && len(p.specials.listDir(dst.Ino)) > 0 {
 				if src.Kind != inofs.KindDir {
@@ -1067,15 +1245,23 @@ func (p *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 					return inofs.ErrNotEmpty
 				}
 			}
-			if !noreplace && src.Ino != dst.Ino {
-				if dst.Kind == inofs.KindRegular {
-					lockedDst, u, prep, lerr := p.lockAndVerifyUnlinkTarget(ctx, newParent, newName, newParentAttr, dst, src.Ino)
+			if src.Ino == dst.Ino {
+				sameTarget = true
+			} else if !noreplace {
+				if dst.Kind == inofs.KindRegular || dst.Kind == inofs.KindDir {
+					lockedDst, u, prep, lerr := p.lockAndVerifyRemoveTarget(ctx, newParent, newName, newParentAttr, dst, src.Ino, true, true)
 					if lerr != nil {
 						if !errors.Is(lerr, inofs.ErrNotFound) {
 							return lerr
 						}
 					} else if lockedDst.Ino != src.Ino {
 						if *p.cfg.EnableSpecials && p.specials.hasAny() && lockedDst.Kind == inofs.KindDir && len(p.specials.listDir(lockedDst.Ino)) > 0 {
+							if prep != nil {
+								prep.close()
+							}
+							if u != nil {
+								u()
+							}
 							if src.Kind != inofs.KindDir {
 								return inofs.ErrIsDir
 							}
@@ -1085,6 +1271,14 @@ func (p *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 						hasDst = true
 						unlockDst = u
 						preparedOrphan = prep
+					} else {
+						sameTarget = true
+						if prep != nil {
+							prep.close()
+						}
+						if u != nil {
+							u()
+						}
 					}
 				} else {
 					dstAttr = dst
@@ -1092,17 +1286,14 @@ func (p *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 				}
 			}
 		}
-	} else if newParentAttr.Mode&0o1000 != 0 {
-		if caller, ok := p.permCaller(ctx); ok && caller.UID != 0 {
-			newParentUID, _ := p.effectiveOwner(newParentAttr)
-			if caller.UID != newParentUID {
-				if dst, err := p.Inner.Lookup(ctx, newParent, newName); err == nil {
-					p.meta.apply(&dst)
-					if err := p.checkSticky(ctx, newParentAttr, dst); err != nil {
-						return err
-					}
-				}
+	} else {
+		if dst, err := p.Inner.Lookup(ctx, newParent, newName); err == nil {
+			p.meta.apply(&dst)
+			if err := p.checkSticky(ctx, newParentAttr, dst); err != nil {
+				return err
 			}
+			dstAttr = dst
+			hasDst = true
 		}
 	}
 
@@ -1128,8 +1319,15 @@ func (p *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 		}
 	}
 	now := time.Now()
-	if hasDst {
-		if dstAttr.Nlink > 1 {
+	if hasSrc && !sameTarget {
+		p.meta.bumpCtime(srcAttr.Ino, now)
+	}
+	if exchange {
+		if hasDst && (!hasSrc || dstAttr.Ino != srcAttr.Ino) {
+			p.meta.bumpCtime(dstAttr.Ino, now)
+		}
+	} else if hasDst {
+		if dstAttr.Kind != inofs.KindDir && dstAttr.Nlink > 1 {
 			p.meta.bumpCtime(dstAttr.Ino, now)
 		} else {
 			if !detached {
@@ -1172,7 +1370,7 @@ func (p *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 	}
 	n, err := p.Inner.WriteAt(ctx, ino, off, data)
 	if err == nil && n > 0 {
-		p.meta.clearExplicitMtime(ino)
+		p.meta.touchMtimeAndCtime(ino, time.Now())
 		p.clearSetIDIfNeededLocked(ctx, ino)
 	}
 	return n, err
@@ -1196,6 +1394,13 @@ func (p *FS) Fsync(ctx context.Context, ino uint64, dataSync bool) error {
 
 // FsyncDir delegates strictly to Inner.FsyncDir without triggering a global Drain.
 func (p *FS) FsyncDir(ctx context.Context, ino uint64) error {
+	defer p.rlockIno(ino)()
+	if attr, ok := p.orphans.getAttr(ino); ok {
+		if attr.Kind != inofs.KindDir {
+			return inofs.ErrNotDir
+		}
+		return nil
+	}
 	if IsSpecialIno(ino) {
 		return inofs.ErrNotDir
 	}
@@ -1215,6 +1420,9 @@ func (p *FS) Mknod(ctx context.Context, parent uint64, name string, mode uint32,
 	}
 	if IsSpecialIno(parent) {
 		return inofs.Attr{}, inofs.ErrNotDir
+	}
+	if err := p.checkNotOrphanParent(parent); err != nil {
+		return inofs.Attr{}, err
 	}
 	kind := inofs.KindFromMode(mode)
 	if kind == inofs.KindRegular {
@@ -1311,7 +1519,7 @@ func (p *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		return err
 	}
 	if modifiesData {
-		p.meta.clearExplicitMtime(ino)
+		p.meta.touchMtimeAndCtime(ino, time.Now())
 		p.clearSetIDIfNeededLocked(ctx, ino)
 	}
 	return nil
@@ -1356,7 +1564,7 @@ func (f *posixFile) WriteAt(ctx context.Context, off int64, data []byte) (int, e
 	}
 	n, err := f.inner.WriteAt(ctx, off, data)
 	if err == nil && n > 0 {
-		f.fs.meta.clearExplicitMtime(f.ino)
+		f.fs.meta.touchMtimeAndCtime(f.ino, time.Now())
 		f.fs.clearSetIDIfNeededLocked(ctx, f.ino)
 	}
 	return n, err
@@ -1428,6 +1636,9 @@ func (p *FS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (i
 		if err != nil {
 			return 0, err
 		}
+		if attr.Kind == inofs.KindDir {
+			return 0, inofs.ErrIsDir
+		}
 		if offset >= attr.Size {
 			return 0, inofs.ErrNXIO
 		}
@@ -1472,7 +1683,7 @@ func (p *FS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dst
 	defer unlockAll()
 	n, err := inofs.ForwardCopyFileRange(ctx, p.Inner, srcIno, srcOff, dstIno, dstOff, length)
 	if n > 0 {
-		p.meta.clearExplicitMtime(dstIno)
+		p.meta.touchMtimeAndCtime(dstIno, time.Now())
 		p.clearSetIDIfNeededLocked(ctx, dstIno)
 	}
 	return n, err
@@ -1481,6 +1692,13 @@ func (p *FS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dst
 func (p *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
 	if IsSpecialIno(ino) {
 		return inofs.DirPage{}, inofs.ErrNotDir
+	}
+	defer p.rlockIno(ino)()
+	if attr, ok := p.orphans.getAttr(ino); ok {
+		if attr.Kind != inofs.KindDir {
+			return inofs.DirPage{}, inofs.ErrNotDir
+		}
+		return inofs.DirPage{Entries: []inofs.DirEntry{}}, nil
 	}
 	if (!*p.cfg.EnableSpecials || len(p.specials.listDir(ino)) == 0) && p.Inner != nil {
 		if ds, ok := p.Inner.(inofs.DirStreamFS); ok {
@@ -1492,7 +1710,7 @@ func (p *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 			return page, nil
 		}
 	}
-	entries, err := p.ReadDir(ctx, ino)
+	entries, err := p.readDirLocked(ctx, ino)
 	if err != nil {
 		return inofs.DirPage{}, err
 	}
