@@ -2067,3 +2067,92 @@ func TestReadAtPreservesPreFetchTruncateFloorAcrossPartialFlushFailure(t *testin
 		t.Fatal("tail [6144, 8192) mismatch")
 	}
 }
+
+func TestReadAtPreservesCommittedSuffixAfterFlushAndMetadataBufferReplacement(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	gate := &readGateAndFailWriteFS{
+		BaseFS:        inofs.BaseFS{Inner: mem},
+		mem:           mem,
+		readAfterBase: make(chan struct{}),
+		readResume:    make(chan struct{}),
+	}
+	var resumeOnce sync.Once
+	resumeRead := func() { resumeOnce.Do(func() { close(gate.readResume) }) }
+	t.Cleanup(resumeRead)
+
+	// 1. Seed 16 KiB of 'A'.
+	seedAttr, sf, err := mem.Create(ctx, inofs.RootIno, "trunc-flush-chmod-race.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("seed create: %v", err)
+	}
+	if _, err := sf.WriteAt(ctx, 0, bytes.Repeat([]byte("A"), 16<<10)); err != nil {
+		t.Fatalf("seed write: %v", err)
+	}
+	_ = sf.Release(ctx)
+
+	wb, err := New(gate, Config{
+		Policy:              PolicyWriteBack,
+		FlushInterval:       time.Hour,
+		FlushDebounce:       time.Hour,
+		StreamingChunkBytes: -1,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+	// Shrink to 4096, then write 2048 bytes of 'B' at offset 6144 (leaving zero hole [4096, 6144)).
+	floor := int64(4096)
+	if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Size: &floor}); err != nil {
+		t.Fatalf("SetAttr(4096): %v", err)
+	}
+	if _, err := wb.WriteAt(ctx, seedAttr.Ino, 6144, bytes.Repeat([]byte("B"), 2048)); err != nil {
+		t.Fatalf("WriteAt(6144): %v", err)
+	}
+
+	// 2. Start ReadAt(0, 8192); pause right after Inner.ReadAt copies stale pre-shrink 'A' bytes.
+	readBuf := make([]byte, 8192)
+	type readResult struct {
+		n   int
+		err error
+	}
+	readCh := make(chan readResult, 1)
+	go func() {
+		n, rerr := wb.ReadAt(ctx, seedAttr.Ino, 0, readBuf)
+		readCh <- readResult{n: n, err: rerr}
+	}()
+
+	select {
+	case <-gate.readAfterBase:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Inner.ReadAt to copy pre-shrink bytes")
+	}
+
+	// 3. Let Drain succeed completely (removing old buffer), then issue a metadata-only
+	//    SetAttr(Mode) that installs a brand-new replacement buffer with no dirty data.
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	newMode := uint32(0o600)
+	if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Mode: &newMode}); err != nil {
+		t.Fatalf("metadata-only SetAttr(Mode): %v", err)
+	}
+
+	// 4. Resume ReadAt: must detect buffer replacement and re-read committed Inner state,
+	//    returning all 8192 bytes (4096 'A' + 2048 zeros + 2048 'B') rather than truncating to 4096.
+	resumeRead()
+	res := <-readCh
+	if res.err != nil || res.n != 8192 {
+		t.Fatalf("ReadAt after Drain+SetAttr(Mode) = (%d, %v), want (8192, nil)", res.n, res.err)
+	}
+	if !bytes.Equal(readBuf[:4096], bytes.Repeat([]byte("A"), 4096)) {
+		t.Fatal("prefix [0, 4096) mismatch")
+	}
+	if !bytes.Equal(readBuf[4096:6144], make([]byte, 2048)) {
+		t.Fatalf("gap [4096, 6144) leaked stale bytes: %q", readBuf[4096:4112])
+	}
+	if !bytes.Equal(readBuf[6144:8192], bytes.Repeat([]byte("B"), 2048)) {
+		t.Fatal("tail [6144, 8192) mismatch")
+	}
+}

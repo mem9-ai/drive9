@@ -1094,9 +1094,11 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		if remoteDataCommitted {
 			// Data and truncate/size already committed remotely; only trailing
 			// metadata SetAttr failed. Do not re-merge committed segments or
-			// truncate floor underneath newer writes.
+			// truncate floor underneath newer writes, and advance flushGen so
+			// concurrent mixed ReadAt retries against the updated remote state.
 			buf.inFlight.clear()
 			buf.clearInFlightMetaLocked()
+			buf.flushGen++
 		} else {
 			buf.restoreInFlightTruncateLocked(remoteTruncateApplied)
 			buf.clearInFlightMetaLocked()

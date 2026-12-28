@@ -2262,93 +2262,104 @@ func (w *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		return 0, nil
 	}
 
-	w.mu.Lock()
-	resolved := w.resolveInoLocked(ino)
-	_, isTemp := w.tempNodes[resolved]
-	buf := w.inodes[resolved]
+	const maxReadFlushRetries = 4
+	var base []byte
 
-	if buf == nil || (!isTemp && !buf.hasDirtyData() && !buf.hasTruncate && !buf.inFlightHasTruncate && !buf.hasPendingSize && !buf.inFlightHasPendingSize) {
-		w.mu.Unlock()
-		return w.Inner.ReadAt(ctx, resolved, off, dst)
-	}
+	for attempt := 0; ; attempt++ {
+		w.mu.Lock()
+		resolved := w.resolveInoLocked(ino)
+		_, isTemp := w.tempNodes[resolved]
+		buf := w.inodes[resolved]
 
-	// Purely local unmaterialized temp node: serve 100% from local buffer / spill.
-	if isTemp {
-		logicalSize := buf.effectiveDirtySize()
-		if off >= logicalSize {
+		if buf == nil || (!isTemp && !buf.hasDirtyData() && !buf.hasTruncate && !buf.inFlightHasTruncate && !buf.hasPendingSize && !buf.inFlightHasPendingSize) {
 			w.mu.Unlock()
-			return 0, nil
-		}
-		want := min(int64(len(dst)), logicalSize-off)
-		return w.readLocalOverlayLocked(buf, off, dst[:want], true)
-	}
-
-	// Fast path: requested range is 100% covered by local dirty intervals (zero remote RPC).
-	readEnd := off + int64(len(dst))
-	if buf.intervals.coversUnion(&buf.inFlight, off, readEnd) {
-		return w.readLocalOverlayLocked(buf, off, dst, false)
-	}
-
-	// Fast path: file was truncated locally below off, so remote bytes >= floor are logically zero.
-	preTruncFloor, preHasTrunc := buf.effectiveTruncateFloor()
-	if preHasTrunc && off >= preTruncFloor {
-		logicalSize := buf.effectiveDirtySize()
-		if off >= logicalSize {
-			w.mu.Unlock()
-			return 0, nil
-		}
-		want := min(int64(len(dst)), logicalSize-off)
-		return w.readLocalOverlayLocked(buf, off, dst[:want], true)
-	}
-	w.mu.Unlock()
-
-	// Mixed read: fetch base bytes from Inner, then overlay dirty ranges (RAM + spill).
-	base := make([]byte, len(dst))
-	baseN, err := w.Inner.ReadAt(ctx, resolved, off, base)
-	if err != nil {
-		return 0, err
-	}
-
-	w.mu.Lock()
-	resolved = w.resolveInoLocked(ino)
-	buf = w.inodes[resolved]
-	if buf == nil {
-		w.mu.Unlock()
-		if preHasTrunc {
-			// A truncate was pending/in-flight before Inner.ReadAt started and
-			// the flush completed before we re-acquired w.mu. Re-read Inner so
-			// we never return stale pre-shrink remote bytes or miss committed overlays.
 			return w.Inner.ReadAt(ctx, resolved, off, dst)
 		}
-		copy(dst[:baseN], base[:baseN])
-		return baseN, nil
-	}
 
-	remoteEnd := off + int64(baseN)
-	truncFloor, hasTrunc := buf.effectiveTruncateFloor()
-	if preHasTrunc && (!hasTrunc || preTruncFloor < truncFloor) {
-		truncFloor = preTruncFloor
-		hasTrunc = true
-	}
-	if hasTrunc && remoteEnd > truncFloor {
-		validBase := max(int64(0), truncFloor-off)
-		if validBase < int64(baseN) {
-			baseN = int(validBase)
+		// Purely local unmaterialized temp node: serve 100% from local buffer / spill.
+		if isTemp {
+			logicalSize := buf.effectiveDirtySize()
+			if off >= logicalSize {
+				w.mu.Unlock()
+				return 0, nil
+			}
+			want := min(int64(len(dst)), logicalSize-off)
+			return w.readLocalOverlayLocked(buf, off, dst[:want], true)
 		}
-	}
 
-	effEnd := off + int64(baseN)
-	if dirtySize := buf.effectiveDirtySize(); dirtySize > effEnd {
-		effEnd = dirtySize
-	}
-	if off >= effEnd {
+		// Fast path: requested range is 100% covered by local dirty intervals (zero remote RPC).
+		readEnd := off + int64(len(dst))
+		if buf.intervals.coversUnion(&buf.inFlight, off, readEnd) {
+			return w.readLocalOverlayLocked(buf, off, dst, false)
+		}
+
+		// Fast path: file was truncated locally below off, so remote bytes >= floor are logically zero.
+		preBuf := buf
+		preFlushGen := buf.flushGen
+		preTruncFloor, preHasTrunc := buf.effectiveTruncateFloor()
+		if preHasTrunc && off >= preTruncFloor {
+			logicalSize := buf.effectiveDirtySize()
+			if off >= logicalSize {
+				w.mu.Unlock()
+				return 0, nil
+			}
+			want := min(int64(len(dst)), logicalSize-off)
+			return w.readLocalOverlayLocked(buf, off, dst[:want], true)
+		}
 		w.mu.Unlock()
-		return 0, nil
+
+		// Mixed read: fetch base bytes from Inner, then overlay dirty ranges (RAM + spill).
+		if base == nil {
+			base = make([]byte, len(dst))
+		}
+		baseN, err := w.Inner.ReadAt(ctx, resolved, off, base)
+		if err != nil {
+			return 0, err
+		}
+
+		w.mu.Lock()
+		resolved = w.resolveInoLocked(ino)
+		buf = w.inodes[resolved]
+		sameSnapshot := buf != nil && buf == preBuf && buf.flushGen == preFlushGen
+		if !sameSnapshot && attempt < maxReadFlushRetries && ctx.Err() == nil {
+			// A flush completed (or replaced preBuf with a fresh buffer, e.g. via
+			// metadata-only SetAttr) while Inner.ReadAt was in flight, so base may
+			// predate committed data/shrinks whose overlay spans were already cleared.
+			w.mu.Unlock()
+			continue
+		}
+		if buf == nil {
+			w.mu.Unlock()
+			copy(dst[:baseN], base[:baseN])
+			return baseN, nil
+		}
+
+		remoteEnd := off + int64(baseN)
+		truncFloor, hasTrunc := buf.effectiveTruncateFloor()
+		if sameSnapshot && preHasTrunc && (!hasTrunc || preTruncFloor < truncFloor) {
+			truncFloor = preTruncFloor
+			hasTrunc = true
+		}
+		if hasTrunc && remoteEnd > truncFloor {
+			validBase := max(int64(0), truncFloor-off)
+			if validBase < int64(baseN) {
+				baseN = int(validBase)
+			}
+		}
+
+		effEnd := off + int64(baseN)
+		if dirtySize := buf.effectiveDirtySize(); dirtySize > effEnd {
+			effEnd = dirtySize
+		}
+		if off >= effEnd {
+			w.mu.Unlock()
+			return 0, nil
+		}
+		want := min(int64(len(dst)), effEnd-off)
+		clear(dst[:want])
+		copy(dst[:min(int64(baseN), want)], base[:min(int64(baseN), want)])
+		return w.readLocalOverlayLocked(buf, off, dst[:want], false)
 	}
-	want := min(int64(len(dst)), effEnd-off)
-	clear(dst[:want])
-	copy(dst[:min(int64(baseN), want)], base[:min(int64(baseN), want)])
-	return w.readLocalOverlayLocked(buf, off, dst[:want], false)
 }
 
 // readLocalOverlayLocked overlays buf.inFlight then buf.intervals into dst and
