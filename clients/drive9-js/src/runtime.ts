@@ -386,7 +386,8 @@ function validateFrame(wire: WireFrame, kind: string, executionId: string): void
     throw new Error(`invalid runtime ${kind} metadata`);
   }
   if (kind === "heartbeat") {
-    if (hasOutputOrTerminalFields(wire) || wire.cwd !== undefined || wire.sandbox !== undefined) {
+    if (hasOutputOrTerminalFields(wire) || wire.cwd !== undefined || wire.sandbox !== undefined ||
+        (wire.execution_id !== undefined && (executionId ? wire.execution_id !== executionId : !validExecutionId(wire.execution_id)))) {
       throw new Error("invalid runtime heartbeat frame");
     }
     return;
@@ -615,14 +616,11 @@ async function readRuntimeJSON(response: Response, checkDuplicates = false): Pro
     if (!complete) void reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
-  // A partial trailing UTF-8 sequence must not hide an earlier duplicate key.
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  const text = decoder.decode(bytes, { stream: checkDuplicates });
-  if (checkDuplicates && hasDuplicateRuntimeKeys(text)) {
+  // Lossy decoding may reveal ambiguity, but only strict decoding can prove rejection.
+  if (checkDuplicates && hasDuplicateRuntimeKeys(new TextDecoder().decode(bytes))) {
     throw unknownOutcome("duplicate dependency response field");
   }
-  if (checkDuplicates) decoder.decode(); // Reject an incomplete sequence before trusting the body.
-  return JSON.parse(text) as unknown;
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
 }
 
 async function readRuntimeError(response: Response, checkDuplicates = false): Promise<{ code: string; message: string }> {

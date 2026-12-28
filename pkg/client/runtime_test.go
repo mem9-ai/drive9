@@ -454,6 +454,11 @@ func TestExecRejectsOversizedFrame(t *testing.T) {
 func TestExecCorruptStartFailureIsUnknown(t *testing.T) {
 	const valid = `{"type":"error","execution_id":"rex_12345678","error_code":"start_failed","message":"failed"}`
 	for name, frame := range map[string]string{
+		"wrong heartbeat ID":   `{"type":"heartbeat","execution_id":"rex_other000"}` + "\n" + valid,
+		"empty heartbeat ID":   `{"type":"heartbeat","execution_id":""}` + "\n" + valid,
+		"numeric heartbeat ID": `{"type":"heartbeat","execution_id":42}` + "\n" + valid,
+		"null heartbeat ID":    `{"type":"heartbeat","execution_id":null}` + "\n" + valid,
+
 		"empty heartbeat message": `{"type":"heartbeat","message":""}` + "\n" + valid,
 		"empty heartbeat cwd":     `{"type":"heartbeat","cwd":""}` + "\n" + valid,
 		"empty heartbeat sandbox": `{"type":"heartbeat","sandbox":""}` + "\n" + valid,
@@ -491,6 +496,27 @@ func TestExecCorruptStartFailureIsUnknown(t *testing.T) {
 	}
 }
 
+func TestExecHeartbeatBeforeStartDoesNotEstablishID(t *testing.T) {
+	for _, id := range []string{`"rex_12345678"`, `""`, `"bad"`, "null", "42"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = fmt.Fprintf(w, `{"type":"heartbeat","execution_id":%s}`+"\n", id)
+			_, _ = fmt.Fprintln(w, `{"type":"error","error_code":"start_failed","message":"failed"}`)
+		}))
+		_, err := New(server.URL, "test").Exec(t.Context(), ExecRequest{Command: "true"}, ExecOptions{})
+		server.Close()
+		var start *RuntimeStartError
+		var unknown *RuntimeOutcomeUnknownError
+		if id == `"rex_12345678"` {
+			if !errors.As(err, &start) || start.ExecutionID != "" {
+				t.Fatalf("valid heartbeat: %T %v", err, err)
+			}
+		} else if !errors.As(err, &unknown) || unknown.ExecutionID != "" {
+			t.Fatalf("heartbeat ID %s: %T %v", id, err, err)
+		}
+	}
+}
+
 func TestExecErrorAfterEntrypointStarted(t *testing.T) {
 	for _, tc := range []struct {
 		code, output string
@@ -509,6 +535,7 @@ func TestExecErrorAfterEntrypointStarted(t *testing.T) {
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			_, _ = fmt.Fprintln(w, `{"type":"started","execution_id":"rex_12345678","sandbox":"new"}`)
 			_, _ = fmt.Fprintln(w, `{"type":"heartbeat"}`)
+			_, _ = fmt.Fprintln(w, `{"type":"heartbeat","execution_id":"rex_12345678"}`)
 			if tc.output != "" {
 				_, _ = fmt.Fprintf(w, `{"type":%q,"execution_id":"rex_12345678","data_base64":"YQ=="}`+"\n", tc.output)
 			}
@@ -567,6 +594,9 @@ func TestExecDependencyAdmission(t *testing.T) {
 		{"truncated escaped key", 404, `{"code":"other","\u0063ode"`, "A", "unknown"},
 		{"truncated UTF-8 after duplicate", 404, `{"code":"other","code":"` + "\xe7\xbc", "A", "unknown"},
 		{"truncated UTF-8", 404, `{"code":"` + "\xe7\xbc", "A", "disabled"},
+		{"invalid UTF-8 after duplicate", 404, `{"code":"other","code":"` + "\xff" + `"}`, "A", "unknown"},
+		{"invalid UTF-8 before duplicate", 404, `{"code":"` + "\xff" + `","code":"other"}`, "A", "unknown"},
+		{"invalid UTF-8 without duplicate", 404, `{"code":"PUBLISHED_FS_NOT_FOUND","error":"` + "\xff" + `"}`, "A", "disabled"},
 		{"truncated missing", 404, `{"code":"other"`, "A", "disabled"},
 		{"trusted", 503, unavailable, "A", "PUBLISHED_FS_UNAVAILABLE"},
 		{"different reason", 503, strings.Replace(unavailable, "published filesystem unavailable", "pool unavailable", 1), "A", "PUBLISHED_FS_UNAVAILABLE"},

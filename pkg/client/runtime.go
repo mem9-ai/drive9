@@ -584,7 +584,8 @@ func decodeRuntimeWireFrame(line []byte) (runtimeWireFrame, error) {
 		if hasPayload || fields["error_code"] != nil || fields["message"] != nil {
 			return runtimeWireFrame{}, fmt.Errorf("invalid exec %s payload", frame.Type)
 		}
-		if frame.Type == "heartbeat" && (fields["cwd"] != nil || fields["sandbox"] != nil) {
+		if frame.Type == "heartbeat" && (fields["cwd"] != nil || fields["sandbox"] != nil ||
+			fields["execution_id"] != nil && !validRuntimeExecutionID(frame.ExecutionID)) {
 			return runtimeWireFrame{}, errors.New("invalid exec heartbeat frame")
 		}
 	case "error":
@@ -602,7 +603,9 @@ func decodeRuntimeWireFrame(line []byte) (runtimeWireFrame, error) {
 func validateRuntimeFrame(wire runtimeWireFrame, started bool, executionID string) error {
 	switch wire.Type {
 	case "heartbeat":
-		return nil
+		if started && wire.ExecutionID != "" && wire.ExecutionID != executionID {
+			return errors.New("mismatched exec heartbeat ID")
+		}
 	case "started":
 		if started || !validRuntimeExecutionID(wire.ExecutionID) {
 			return errors.New("invalid exec started frame")

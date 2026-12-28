@@ -455,11 +455,49 @@ describe("runtime exec", () => {
     expect(calls).toBe(1);
   });
 
+  it.each([
+    [false, "rex_12345678", RuntimeStartError],
+    [false, "bad", RuntimeOutcomeUnknownError],
+    [false, "", RuntimeOutcomeUnknownError],
+    [false, null, RuntimeOutcomeUnknownError],
+    [false, 42, RuntimeOutcomeUnknownError],
+    [true, undefined, RuntimeStartError],
+    [true, "rex_12345678", RuntimeStartError],
+    [true, "rex_other000", RuntimeOutcomeUnknownError],
+    [true, "", RuntimeOutcomeUnknownError],
+    [true, null, RuntimeOutcomeUnknownError],
+    [true, 42, RuntimeOutcomeUnknownError],
+  ] as const)("checks heartbeat ID after started=%s with ID %s", async (afterStart, id, expected) => {
+    const heartbeat = JSON.stringify({ type: "heartbeat", execution_id: id });
+    const terminal = JSON.stringify({
+      type: "error", execution_id: afterStart ? "rex_12345678" : undefined,
+      error_code: "start_failed", message: "failed",
+    });
+    let calls = 0;
+    server.use(http.post("http://localhost:9009/v1/runtime/exec", () => {
+      calls++;
+      return new HttpResponse((afterStart ? started : "") + heartbeat + "\n" + terminal + "\n",
+        { headers: { "Content-Type": "application/x-ndjson" } });
+    }));
+    const result = new Client("http://localhost:9009", "test-key").exec({ command: "true" });
+    await expect(result).rejects.toBeInstanceOf(expected);
+    await expect(result).rejects.toMatchObject({ executionId: afterStart ? "rex_12345678" : "" });
+    expect(calls).toBe(1);
+  });
+
   it("distinguishes dependency admission from gateway errors without resubmitting", async () => {
     const unavailable = '{"code":"PUBLISHED_FS_UNAVAILABLE","error":"published filesystem unavailable"}';
     const invalid = new TextEncoder().encode(unavailable);
     invalid[unavailable.indexOf("published")] = 0xff;
+    const corrupt = (text: string) => {
+      const bytes = new TextEncoder().encode(text);
+      bytes[text.indexOf("!")] = 0xff;
+      return bytes;
+    };
     for (const [status, body, deps, expected] of [
+      [404, corrupt('{"code":"other","code":"!"}'), true, "unknown"],
+      [404, corrupt('{"code":"!","code":"other"}'), true, "unknown"],
+      [404, corrupt('{"code":"PUBLISHED_FS_NOT_FOUND","error":"!"}'), true, "disabled"],
       [503, '{"code":"upstream_error","code":"PUBLISHED_FS_UNAVAILABLE","error":"oops"}', true, "unknown"],
       [503, '{"error":"oops","code":"PUBLISHED_FS_UNAVAILABLE","\\u0065rror":"oops"}', true, "unknown"],
       [404, '{"code":"other","code":"PUBLISHED_FS_NOT_FOUND","error":"gone"}', true, "unknown"],
