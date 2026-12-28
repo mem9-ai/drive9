@@ -1822,6 +1822,7 @@ fn v2_meta_capabilities_errors_and_namespace_roundtrip() {
     assert_eq!(caps["view"]["kind"], "main");
     assert_eq!(caps["capabilities"]["inline_threshold"], 1024);
     assert_eq!(caps["capabilities"]["copy_range"], true);
+    assert_eq!(caps["capabilities"]["commit_write_mtime"], true);
     assert_eq!(caps["capabilities"]["lookup_rel_path"], true);
 
     // Layer views -> 501 VIEW_NOT_IMPLEMENTED (38); bad params/fence/JSON -> 400 INVALID_ARGUMENT (22)

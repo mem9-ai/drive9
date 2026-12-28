@@ -62,6 +62,17 @@ if mode not in ("juicefs", "builtin"):
 if require_bin == "1" and mode != "juicefs":
     raise SystemExit(f"JUICEFS_REQUIRE_BIN=1 but runner reported mode={mode!r}")
 
+baseline_group = data.get("baseline_group")
+expected_group = "juicefs-native" if mode == "juicefs" else "python-fallback"
+if baseline_group != expected_group:
+    raise SystemExit(
+        f"unexpected baseline_group={baseline_group!r} for mode={mode!r}, want {expected_group!r}"
+    )
+
+cfg = data.get("config")
+if not isinstance(cfg, dict) or not cfg.get("work_dir_name"):
+    raise SystemExit(f"config.work_dir_name missing: {cfg!r}")
+
 
 def assert_pos(val, label):
     if (
@@ -122,7 +133,14 @@ check shell --req 'juicefs-bench-metrics' -- \
     "$BIG_FILE_SIZE_MB" "$SMALL_FILE_COUNT" "$SMALL_FILE_SIZE_KB"
 
 check shell --req 'juicefs-bench-clean' -- \
-    sh -c 'for p in "$1"/juicefs-bench-* "$1"/__jfs_bench_* "$1"/__juicefs_benchmark_*; do [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "leftover benchmark path: $p" >&2; exit 1; }; done' _ "$MOUNT"
+    python3 -c 'import json, os, sys
+mount, out = sys.argv[1], sys.argv[2]
+with open(out, "r", encoding="utf-8") as fh:
+    work_dir = json.load(fh)["config"]["work_dir_name"]
+path = os.path.join(mount, work_dir)
+if os.path.lexists(path):
+    raise SystemExit(f"leftover benchmark work_dir: {path}")
+' "$MOUNT" "$OUT_JSON"
 
 drain --mode require-ok --timeout 300s
 check sync-ok --req 'juicefs-bench-sync'

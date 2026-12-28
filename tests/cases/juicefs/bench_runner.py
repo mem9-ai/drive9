@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -258,8 +259,8 @@ def run_juicefs_binary(
     small_file_count: int,
     block_size_mb: int,
 ) -> Dict[str, Any]:
-    bench_dir = os.path.join(target_dir, f"juicefs-bench-{os.getpid()}")
-    os.makedirs(bench_dir, exist_ok=True)
+    bench_dir = tempfile.mkdtemp(prefix="juicefs-bench-", dir=target_dir)
+    work_dir_name = os.path.basename(bench_dir)
     cmd = [
         resolved_bin,
         "bench",
@@ -310,9 +311,11 @@ def run_juicefs_binary(
     )
     report: Dict[str, Any] = {
         "mode": "juicefs",
+        "baseline_group": "juicefs-native",
         "binary": resolved_bin,
         "config": {
             "target_dir": target_dir,
+            "work_dir_name": work_dir_name,
             "threads": threads,
             "big_file_size_mb": big_file_size_mb,
             "small_file_size_kb": small_file_size_kb,
@@ -409,8 +412,8 @@ def run_builtin_benchmark(
     small_file_count: int,
     block_size_mb: int,
 ) -> Dict[str, Any]:
-    bench_dir = os.path.join(target_dir, f"juicefs-bench-{os.getpid()}")
-    os.makedirs(bench_dir, exist_ok=True)
+    bench_dir = tempfile.mkdtemp(prefix="juicefs-bench-", dir=target_dir)
+    work_dir_name = os.path.basename(bench_dir)
 
     big_size_bytes = big_file_size_mb * MIB
     block_size_bytes = block_size_mb * MIB
@@ -819,8 +822,10 @@ def run_builtin_benchmark(
 
     return {
         "mode": "builtin",
+        "baseline_group": "python-fallback",
         "config": {
             "target_dir": target_dir,
+            "work_dir_name": work_dir_name,
             "threads": threads,
             "big_file_size_mb": big_file_size_mb,
             "small_file_size_kb": small_file_size_kb,

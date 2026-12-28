@@ -1080,6 +1080,7 @@ async fn handle_capabilities(
                 "lookup_rel_path": true,
                 "symlink": true,
                 "copy_range": true,
+                "commit_write_mtime": true,
                 "append_log": false,
                 "xattr": false,
                 "flock": false,

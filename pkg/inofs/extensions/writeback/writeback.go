@@ -150,6 +150,23 @@ func (b *inodeBuf) hasDirtyData() bool {
 	return !b.intervals.isEmpty() || !b.inFlight.isEmpty()
 }
 
+// recordDataModTimeLocked updates lastModTime for a data mutation (WriteAt,
+// truncate/size change, O_TRUNC, Fallocate) and invalidates any earlier pending
+// explicit mtime so chronological ordering (SetAttr(past) -> WriteAt -> Drain)
+// preserves the later write's timestamp instead of replaying the older utimens.
+func (b *inodeBuf) recordDataModTimeLocked(now time.Time) {
+	b.lastModTime = now
+	b.hasLastModTime = true
+	if b.meta != nil && (b.meta.mtime != nil || b.meta.mtimeNow) {
+		b.meta.mtime = nil
+		b.meta.mtimeNow = false
+		b.metaGen++
+		if b.meta.isEmpty() {
+			b.meta = nil
+		}
+	}
+}
+
 func (b *inodeBuf) hasPendingFlush() bool {
 	return b.hasDirtyData() ||
 		b.hasTruncate || b.inFlightHasTruncate ||
@@ -1295,8 +1312,11 @@ func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byt
 					cur.markDirtyLocked()
 					cur.lastDirtyAt = now
 					cur.lastWriteAt = now
-					cur.lastModTime = now
-					cur.hasLastModTime = true
+					cur.recordDataModTimeLocked(now)
+					if tn, ok := w.tempNodes[resolved]; ok {
+						tn.mtime = now
+						tn.ctime = now
+					}
 					streamReady := w.maybeSignalStreamLocked(cur)
 					w.mu.Unlock()
 
@@ -1380,8 +1400,11 @@ func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byt
 		buf.intervalGen++
 		buf.lastDirtyAt = now
 		buf.lastWriteAt = now
-		buf.lastModTime = now
-		buf.hasLastModTime = true
+		buf.recordDataModTimeLocked(now)
+		if tn, ok := w.tempNodes[resolved]; ok {
+			tn.mtime = now
+			tn.ctime = now
+		}
 		w.syncBufAccountingLocked(buf)
 		streamReady := w.maybeSignalStreamLocked(buf)
 		w.mu.Unlock()
@@ -1578,8 +1601,9 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 			buf.hasPendingSize = true
 			buf.pendingSize = newSz
 			buf.markDirtyLocked()
-			buf.lastModTime = now
-			buf.hasLastModTime = true
+			buf.recordDataModTimeLocked(now)
+			tn.mtime = now
+			tn.ctime = now
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
 			w.syncBufAccountingLocked(buf)
@@ -1692,8 +1716,7 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		buf.hasPendingSize = true
 		buf.pendingSize = newSz
 		buf.markDirtyLocked()
-		buf.lastModTime = now
-		buf.hasLastModTime = true
+		buf.recordDataModTimeLocked(now)
 		buf.lastDirtyAt = now
 		buf.lastWriteAt = now
 		w.syncBufAccountingLocked(buf)
@@ -1902,6 +1925,9 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 			buf.intervalGen++
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
+			buf.recordDataModTimeLocked(now)
+			tn.mtime = now
+			tn.ctime = now
 			buf.streamReady = false
 			w.syncBufAccountingLocked(buf)
 		}
@@ -1971,6 +1997,11 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 			buf.intervalGen++
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
+			buf.recordDataModTimeLocked(now)
+			if tn, ok := w.tempNodes[resolved]; ok {
+				tn.mtime = now
+				tn.ctime = now
+			}
 			buf.streamReady = false
 			w.syncBufAccountingLocked(buf)
 		}
@@ -2007,6 +2038,7 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 			buf.baseRevErr = nil
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
+			buf.recordDataModTimeLocked(now)
 			buf.streamReady = false
 			w.syncBufAccountingLocked(buf)
 		}
@@ -2417,8 +2449,11 @@ func (w *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 	buf.intervalGen++
 	buf.lastDirtyAt = now
 	buf.lastWriteAt = now
-	buf.lastModTime = now
-	buf.hasLastModTime = true
+	buf.recordDataModTimeLocked(now)
+	if tn, ok := w.tempNodes[resolved]; ok {
+		tn.mtime = now
+		tn.ctime = now
+	}
 
 	// Credit the pre-acquired Budget reservation so syncBufAccountingLocked releases
 	// any excess if this write overlapped existing dirty RAM bytes.
@@ -2623,8 +2658,11 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 			buf.intervalGen++
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
-			buf.lastModTime = now
-			buf.hasLastModTime = true
+			buf.recordDataModTimeLocked(now)
+			if tn, ok := w.tempNodes[resolved]; ok {
+				tn.mtime = now
+				tn.ctime = now
+			}
 			buf.streamReady = w.hasStreamableChunkLocked(buf)
 			w.syncBufAccountingLocked(buf)
 			w.mu.Unlock()
@@ -2662,8 +2700,11 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 			buf.intervalGen++
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
-			buf.lastModTime = now
-			buf.hasLastModTime = true
+			buf.recordDataModTimeLocked(now)
+			if tn, ok := w.tempNodes[resolved]; ok {
+				tn.mtime = now
+				tn.ctime = now
+			}
 			buf.streamReady = w.hasStreamableChunkLocked(buf)
 			w.syncBufAccountingLocked(buf)
 			w.mu.Unlock()

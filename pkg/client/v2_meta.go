@@ -119,6 +119,7 @@ type V2MetaAttr struct {
 	Size          int64             `json:"size"`
 	Revision      int64             `json:"revision"`
 	Mode          uint32            `json:"mode"`
+	HasMode       bool              `json:"-"`
 	Nlink         uint32            `json:"nlink"`
 	StorageType   string            `json:"storage_type,omitempty"`
 	ContentLayout string            `json:"content_layout,omitempty"`
@@ -132,18 +133,24 @@ type V2MetaAttr struct {
 	Virtual       bool              `json:"virtual,omitempty"`
 }
 
-// UnmarshalJSON tracks explicit JSON presence of mtime_ms so epoch-zero
-// (1970-01-01T00:00:00Z, mtime_ms=0) is distinguished from an omitted field.
+// UnmarshalJSON tracks explicit JSON presence of mode and mtime_ms so
+// explicit zero values (mode 0000 or epoch-zero mtime_ms=0) are distinguished
+// from omitted fields.
 func (a *V2MetaAttr) UnmarshalJSON(data []byte) error {
 	type wireAlias V2MetaAttr
 	var raw struct {
 		wireAlias
-		RawMtimeMs *int64 `json:"mtime_ms"`
+		RawMode    *uint32 `json:"mode"`
+		RawMtimeMs *int64  `json:"mtime_ms"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	*a = V2MetaAttr(raw.wireAlias)
+	if raw.RawMode != nil {
+		a.Mode = *raw.RawMode
+		a.HasMode = true
+	}
 	if raw.RawMtimeMs != nil {
 		a.MtimeMs = *raw.RawMtimeMs
 		a.HasMtimeMs = true
@@ -207,6 +214,7 @@ type V2MetaCapabilities struct {
 	Xattr                bool  `json:"xattr"`
 	Flock                bool  `json:"flock"`
 	CopyRange            bool  `json:"copy_range"`
+	CommitWriteMtime     bool  `json:"commit_write_mtime"`
 }
 
 // V2MetaLookupRequest resolves a single child name or relative path from ParentID.
@@ -1679,13 +1687,6 @@ func readV2MetaError(resp *http.Response) *V2MetaError {
 		metaErr.Message = http.StatusText(resp.StatusCode)
 	}
 	return metaErr
-}
-
-// SetHTTPTimeoutForTests overrides the underlying http.Client timeout in unit tests.
-func (c *Client) SetHTTPTimeoutForTests(d time.Duration) {
-	if c != nil && c.httpClient != nil {
-		c.httpClient.Timeout = d
-	}
 }
 
 func isV2MetaRetryableTransportError(ctx context.Context, err error) bool {

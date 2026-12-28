@@ -1819,3 +1819,139 @@ func TestRepeatedOTruncDuringInFlightInlineBatchCreate(t *testing.T) {
 		})
 	}
 }
+
+func TestWritebackMtimeOrderingAcrossRAMSpillAndStreaming(t *testing.T) {
+	ctx := context.Background()
+	pastMT := time.Unix(1700000000, 0).UTC()
+
+	type modeCase struct {
+		name      string
+		useSpill  bool
+		streaming bool
+		writeSize int
+	}
+	modes := []modeCase{
+		{name: "ram", useSpill: false, streaming: false, writeSize: 64},
+		{name: "spill", useSpill: true, streaming: false, writeSize: 8 << 10},
+		{name: "streaming", useSpill: true, streaming: true, writeSize: 64 << 10},
+	}
+
+	for _, mc := range modes {
+		t.Run(mc.name+"_setattr_then_write_uses_write_mtime", func(t *testing.T) {
+			mock := newInterceptFlushFS(true)
+			seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, mc.name+"-s-w.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("seed create: %v", err)
+			}
+			_ = sf.Release(ctx)
+
+			cfg := Config{
+				Policy:              PolicyWriteBack,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				StreamingChunkBytes: -1,
+			}
+			if mc.useSpill {
+				cfg.WriteCacheDir = t.TempDir()
+				cfg.WriteCacheSizeMB = 16
+				cfg.WriteCacheFreeRatio = -1
+				cfg.SpillThresholdBytes = 1024
+			}
+			if mc.streaming {
+				cfg.StreamingChunkBytes = 32 << 10
+				cfg.UploadConcurrency = 1
+			}
+			wb, err := New(mock, cfg)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if mc.streaming {
+				if err := wb.Start(ctx); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+			}
+			t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+			if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Mtime: &pastMT}); err != nil {
+				t.Fatalf("SetAttr(past): %v", err)
+			}
+			beforeWrite := time.Now().Add(-time.Second)
+			payload := bytes.Repeat([]byte("W"), mc.writeSize)
+			if _, err := wb.WriteAt(ctx, seedAttr.Ino, 0, payload); err != nil {
+				t.Fatalf("WriteAt: %v", err)
+			}
+			// Before Drain, GetAttr must already reflect the write timestamp (not pastMT).
+			localAttr, err := wb.GetAttr(ctx, seedAttr.Ino)
+			if err != nil {
+				t.Fatalf("GetAttr before drain: %v", err)
+			}
+			if !localAttr.Mtime.After(beforeWrite) {
+				t.Fatalf("local GetAttr.Mtime = %v, want after %v (not stale past %v)", localAttr.Mtime, beforeWrite, pastMT)
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("Drain: %v", err)
+			}
+			remoteAttr, err := mock.mem.GetAttr(ctx, seedAttr.Ino)
+			if err != nil {
+				t.Fatalf("remote GetAttr: %v", err)
+			}
+			if !remoteAttr.Mtime.After(beforeWrite) {
+				t.Fatalf("remote Mtime after SetAttr(past)->WriteAt->Drain = %v, want after %v (not past %v)", remoteAttr.Mtime, beforeWrite, pastMT)
+			}
+		})
+
+		t.Run(mc.name+"_write_then_setattr_uses_explicit_mtime", func(t *testing.T) {
+			mock := newInterceptFlushFS(true)
+			seedAttr, sf, err := mock.mem.Create(ctx, inofs.RootIno, mc.name+"-w-s.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("seed create: %v", err)
+			}
+			_ = sf.Release(ctx)
+
+			cfg := Config{
+				Policy:              PolicyWriteBack,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				StreamingChunkBytes: -1,
+			}
+			if mc.useSpill {
+				cfg.WriteCacheDir = t.TempDir()
+				cfg.WriteCacheSizeMB = 16
+				cfg.WriteCacheFreeRatio = -1
+				cfg.SpillThresholdBytes = 1024
+			}
+			if mc.streaming {
+				cfg.StreamingChunkBytes = 32 << 10
+				cfg.UploadConcurrency = 1
+			}
+			wb, err := New(mock, cfg)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if mc.streaming {
+				if err := wb.Start(ctx); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+			}
+			t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+			payload := bytes.Repeat([]byte("M"), mc.writeSize)
+			if _, err := wb.WriteAt(ctx, seedAttr.Ino, 0, payload); err != nil {
+				t.Fatalf("WriteAt: %v", err)
+			}
+			if _, err := wb.SetAttr(ctx, seedAttr.Ino, inofs.SetAttrRequest{Mtime: &pastMT}); err != nil {
+				t.Fatalf("SetAttr(past): %v", err)
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("Drain: %v", err)
+			}
+			remoteAttr, err := mock.mem.GetAttr(ctx, seedAttr.Ino)
+			if err != nil {
+				t.Fatalf("remote GetAttr: %v", err)
+			}
+			if !remoteAttr.Mtime.Truncate(time.Millisecond).Equal(pastMT.Truncate(time.Millisecond)) {
+				t.Fatalf("remote Mtime after WriteAt->SetAttr(past)->Drain = %v, want %v", remoteAttr.Mtime, pastMT)
+			}
+		})
+	}
+}

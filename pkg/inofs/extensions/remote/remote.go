@@ -38,6 +38,10 @@ type FS struct {
 	rootID string
 	hasCap bool
 
+	// testReqTimeout optionally bounds individual remote HTTP write attempts
+	// in package-local unit tests without growing the public pkg/client API.
+	testReqTimeout time.Duration
+
 	publishedVerified atomic.Bool
 
 	startMu   sync.Mutex
@@ -149,6 +153,26 @@ func (f *FS) currentCaps() client.V2MetaCapabilities {
 	f.capsMu.RLock()
 	defer f.capsMu.RUnlock()
 	return f.caps
+}
+
+func (f *FS) commitWriteMtimeSupported() bool {
+	f.capsMu.RLock()
+	ok := f.hasCap && f.caps.CommitWriteMtime
+	f.capsMu.RUnlock()
+	return ok
+}
+
+func (f *FS) disableCommitWriteMtime() {
+	f.capsMu.Lock()
+	f.caps.CommitWriteMtime = false
+	f.capsMu.Unlock()
+}
+
+func (f *FS) attemptCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if f.testReqTimeout > 0 {
+		return context.WithTimeout(ctx, f.testReqTimeout)
+	}
+	return ctx, func() {}
 }
 
 func (f *FS) recordOp(name string, err error, start time.Time, n uint64) {

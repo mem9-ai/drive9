@@ -525,6 +525,10 @@ func (w *FS) prepareCreateItemLocked(tn *tempNode, allowInline bool) preparedCre
 		prep.metaFolded = buf.meta.atime == nil && !buf.meta.atimeNow &&
 			(!buf.meta.ctimeExplicit || buf.meta.ctime == nil) && !buf.meta.killSUIDGID
 	}
+	if !prep.item.MtimeExplicit && buf.hasLastModTime && !buf.lastModTime.IsZero() && buf.lastModTime.UnixMilli() > 0 {
+		mt := buf.lastModTime.Truncate(time.Millisecond)
+		prep.item.Mtime = &mt
+	}
 	// Inline payload in BatchCreate when file is a single contiguous RAM chunk
 	// within the per-segment merge limit (<= 4 MiB) so larger files stream via
 	// pooled zero-copy batches without coalescing into one oversized allocation.
@@ -616,6 +620,9 @@ func (w *FS) commitTempBatch(
 		if itemErr != nil {
 			w.failedOps.Add(1)
 			w.recordCommitErr(itemErr)
+			if w.spill != nil {
+				w.spill.recordFlushError(itemErr, !isTransientCommitErr(itemErr))
+			}
 			if firstErr == nil {
 				firstErr = itemErr
 			}
@@ -1079,6 +1086,9 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		}
 		w.failedOps.Add(1)
 		w.recordCommitErr(err)
+		if w.spill != nil {
+			w.spill.recordFlushError(err, !isTransientCommitErr(err))
+		}
 		w.mu.Lock()
 		hadNewMutations := buf.dirtyGen != snapDirtyGen
 		if remoteDataCommitted {
@@ -1165,6 +1175,9 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	// Release snapshot spill refs BEFORE returning so spill files are unlinked
 	// and SpilledBytes() reflects 0 immediately upon flush completion.
 	releaseRefs()
+	if w.spill != nil {
+		w.spill.clearFlushError()
+	}
 	if stageToRemove != "" && w.stage != nil {
 		w.stage.RemoveFile(stageToRemove)
 	}

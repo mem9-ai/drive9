@@ -81,9 +81,11 @@ type mockV2Server struct {
 	expirePutOnce     atomic.Int32
 	expireReadGetOnce atomic.Int32
 	failFullBlockGet  atomic.Bool
-	omitHoleExtents   atomic.Bool
-	ignoreCommitMtime bool
-	readPlanTTL       atomic.Int64
+	omitHoleExtents          atomic.Bool
+	ignoreCommitMtime        bool
+	strictLegacyCommitDecode atomic.Bool
+	strictCommit400Calls     atomic.Int32
+	readPlanTTL              atomic.Int64
 	allocWriteCalls   atomic.Int32
 	refreshCalls      atomic.Int32
 	putBlockCalls     atomic.Int32
@@ -153,6 +155,7 @@ func newMockV2Server(t *testing.T) *mockV2Server {
 			MaxBatchCreateBytes:  1024,
 			LookupRelPath:        true,
 			Symlink:              true,
+			CommitWriteMtime:     true,
 		},
 		readDirLimit:  2,
 		readPlanLimit: 2,
@@ -1384,8 +1387,31 @@ func (m *mockV2Server) handleAllocWriteRefresh(w http.ResponseWriter, r *http.Re
 }
 
 func (m *mockV2Server) handleCommitWrite(w http.ResponseWriter, r *http.Request) {
+	rawBody, _ := io.ReadAll(r.Body)
+	if m.strictLegacyCommitDecode.Load() {
+		// Mirror pre-#665 tidbcloud/fs decodeV2Meta (DisallowUnknownFields without MtimeMs).
+		type legacyCommitWriteReq struct {
+			View             client.V2MetaView    `json:"view,omitempty"`
+			NodeID           string               `json:"node_id"`
+			Mode             string               `json:"mode"`
+			ExpectedRevision int64                `json:"expected_revision"`
+			InlineOffset     int64                `json:"inline_offset,omitempty"`
+			InlineDataBase64 string               `json:"inline_data_base64,omitempty"`
+			UploadID         string               `json:"upload_id,omitempty"`
+			NewSize          int64                `json:"new_size,omitempty"`
+			Slices           []client.V2MetaSlice `json:"slices,omitempty"`
+		}
+		var legacy legacyCommitWriteReq
+		dec := json.NewDecoder(bytes.NewReader(rawBody))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&legacy); err != nil {
+			m.strictCommit400Calls.Add(1)
+			writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, "invalid argument")
+			return
+		}
+	}
 	var req client.V2MetaCommitWriteRequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = json.Unmarshal(rawBody, &req)
 	m.hookMu.RLock()
 	hook := m.onCommitWrite
 	before := m.beforeCommitWrite
@@ -5654,7 +5680,6 @@ func TestRemotePutBlocksParallelHardening(t *testing.T) {
 		defer s3Srv.Close()
 
 		c := client.New(s3Srv.URL, "key")
-		c.SetHTTPTimeoutForTests(80 * time.Millisecond)
 		rfs, err := New(Config{
 			Client:            c,
 			Exclusive:         true,
@@ -5663,6 +5688,7 @@ func TestRemotePutBlocksParallelHardening(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
+		rfs.testReqTimeout = 80 * time.Millisecond
 
 		b503, p503 := makeBlock(s3Srv.URL, "blk-503", bytes.Repeat([]byte("1"), 16))
 		bEOF, pEOF := makeBlock(s3Srv.URL, "blk-eof", bytes.Repeat([]byte("2"), 16))
@@ -5870,7 +5896,6 @@ func TestRemotePutBlocksParallelHardening(t *testing.T) {
 	t.Run("alloc_and_commit_retry_on_per_request_timeout", func(t *testing.T) {
 		srv := newMockV2Server(t)
 		c := client.New(srv.srv.URL, "test-key")
-		c.SetHTTPTimeoutForTests(60 * time.Millisecond)
 		rfs, err := New(Config{
 			Client:    c,
 			Exclusive: true,
@@ -5878,6 +5903,7 @@ func TestRemotePutBlocksParallelHardening(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
+		rfs.testReqTimeout = 60 * time.Millisecond
 		if err := rfs.Start(ctx); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
@@ -6021,4 +6047,218 @@ func TestRemotePutBlocksParallelHardening(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRemoteCommitWriteMtimeStrictLegacyAndRollback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("strict_pre665_server_omits_mtime_across_all_modes", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		srv.caps.CommitWriteMtime = false
+		srv.strictLegacyCommitDecode.Store(true)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		var (
+			mu          sync.Mutex
+			commitReqs  []client.V2MetaCommitWriteRequest
+			setAttrReqs []client.V2MetaSetAttrRequest
+		)
+		srv.hookMu.Lock()
+		srv.onCommitWrite = func(req client.V2MetaCommitWriteRequest) {
+			mu.Lock()
+			commitReqs = append(commitReqs, req)
+			mu.Unlock()
+		}
+		srv.onSetAttr = func(req client.V2MetaSetAttrRequest) {
+			mu.Lock()
+			setAttrReqs = append(setAttrReqs, req)
+			mu.Unlock()
+		}
+		srv.hookMu.Unlock()
+
+		// 1. replace_inline
+		f1, fh1, err := rfs.Create(ctx, inofs.RootIno, "strict-replace.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create replace: %v", err)
+		}
+		_ = fh1.Release(ctx)
+		mt1 := time.UnixMilli(1700000111000)
+		sz1 := int64(5)
+		if _, err := rfs.WriteSegments(inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt1}), f1.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("hello")}}, &sz1); err != nil {
+			t.Fatalf("replace_inline against strict legacy server: %v", err)
+		}
+
+		// 2. patch_inline
+		mt2 := time.UnixMilli(1700000222000)
+		if _, err := rfs.WriteSegments(inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt2}), f1.Ino, []inofs.WriteSegment{{Offset: 1, Data: []byte("E")}}, nil); err != nil {
+			t.Fatalf("patch_inline against strict legacy server: %v", err)
+		}
+
+		// 3. patch_extent (larger than mock InlineThreshold=64)
+		f2, fh2, err := rfs.Create(ctx, inofs.RootIno, "strict-extent.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create extent: %v", err)
+		}
+		_ = fh2.Release(ctx)
+		big := bytes.Repeat([]byte("Z"), 96)
+		mt3 := time.UnixMilli(1700000333000)
+		sz3 := int64(len(big))
+		if _, err := rfs.WriteSegments(inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt3}), f2.Ino, []inofs.WriteSegment{{Offset: 0, Data: big}}, &sz3); err != nil {
+			t.Fatalf("patch_extent against strict legacy server: %v", err)
+		}
+
+		// 4. BatchCreate oversized deferred extent + explicit mtime falls back to SetAttr without 400.
+		mt4 := time.UnixMilli(1700000444000)
+		res, err := rfs.BatchCreate(ctx, []inofs.BatchCreateItem{{
+			ParentIno:     inofs.RootIno,
+			Name:          "strict-batch.bin",
+			Kind:          inofs.KindRegular,
+			Mode:          0o644,
+			Exclusive:     true,
+			Data:          big,
+			Mtime:         &mt4,
+			MtimeExplicit: true,
+		}})
+		if err != nil || len(res) != 1 || res[0].Err != nil {
+			t.Fatalf("BatchCreate against strict legacy server: (%+v, %v)", res, err)
+		}
+		if res[0].Attr.Mtime.UnixMilli() != mt4.UnixMilli() {
+			t.Fatalf("BatchCreate fallback mtime = %d, want %d", res[0].Attr.Mtime.UnixMilli(), mt4.UnixMilli())
+		}
+
+		if got := srv.strictCommit400Calls.Load(); got != 0 {
+			t.Fatalf("strictCommit400Calls = %d, want 0 (client should omit mtime_ms when CommitWriteMtime=false)", got)
+		}
+		mu.Lock()
+		for i, cr := range commitReqs {
+			if cr.MtimeMs != nil {
+				mu.Unlock()
+				t.Fatalf("commitReq[%d] mode=%s sent MtimeMs=%d to pre-#665 server", i, cr.Mode, *cr.MtimeMs)
+			}
+		}
+		saCount := len(setAttrReqs)
+		mu.Unlock()
+		if saCount != 1 {
+			t.Fatalf("setAttrReqs = %d, want 1 explicit SetAttr fallback for BatchCreate", saCount)
+		}
+	})
+
+	t.Run("mid_session_rollback_auto_downgrades_and_retries", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		// Session starts against a #665 server advertising commit_write_mtime=true.
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+		if !rfs.commitWriteMtimeSupported() {
+			t.Fatal("expected CommitWriteMtime=true after Start()")
+		}
+
+		f1, fh1, err := rfs.Create(ctx, inofs.RootIno, "rollback-inline.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create inline: %v", err)
+		}
+		_ = fh1.Release(ctx)
+		f2, fh2, err := rfs.Create(ctx, inofs.RootIno, "rollback-extent.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create extent: %v", err)
+		}
+		_ = fh2.Release(ctx)
+
+		// Server rolls back mid-session to a pre-#665 strict decoder rejecting mtime_ms!
+		srv.strictLegacyCommitDecode.Store(true)
+
+		mt := time.UnixMilli(1700000555000)
+		sz := int64(5)
+		if _, err := rfs.WriteSegments(inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt}), f1.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("hello")}}, &sz); err != nil {
+			t.Fatalf("replace_inline during server rollback failed: %v", err)
+		}
+		if got := srv.strictCommit400Calls.Load(); got != 1 {
+			t.Fatalf("strictCommit400Calls after first rollback write = %d, want 1", got)
+		}
+		if rfs.commitWriteMtimeSupported() {
+			t.Fatal("expected CommitWriteMtime latched off after rollback 400 retry succeeded")
+		}
+
+		// Subsequent patch_inline and patch_extent writes must omit mtime_ms with 0 extra 400s.
+		if _, err := rfs.WriteSegments(inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt}), f1.Ino, []inofs.WriteSegment{{Offset: 1, Data: []byte("A")}}, nil); err != nil {
+			t.Fatalf("subsequent patch_inline after rollback latch: %v", err)
+		}
+		big := bytes.Repeat([]byte("R"), 96)
+		szBig := int64(len(big))
+		if _, err := rfs.WriteSegments(inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt}), f2.Ino, []inofs.WriteSegment{{Offset: 0, Data: big}}, &szBig); err != nil {
+			t.Fatalf("subsequent patch_extent after rollback latch: %v", err)
+		}
+		if got := srv.strictCommit400Calls.Load(); got != 1 {
+			t.Fatalf("strictCommit400Calls after subsequent writes = %d, want still 1", got)
+		}
+	})
+}
+
+func TestRemoteFreshMountPreservesExplicitRootMode0000(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockV2Server(t)
+
+	// Mount 1: chmod 0000 on root and on a child file.
+	rfs1 := newTestRemoteFS(t, srv, Config{Exclusive: true})
+	zero := uint32(0)
+	rootAttr1, err := rfs1.SetAttr(ctx, inofs.RootIno, inofs.SetAttrRequest{Mode: &zero})
+	if err != nil {
+		t.Fatalf("mount1 SetAttr(root, 0000): %v", err)
+	}
+	if rootAttr1.Mode != 0 {
+		t.Fatalf("mount1 root mode = %04o, want 0000", rootAttr1.Mode)
+	}
+	childAttr, fh, err := rfs1.Create(ctx, inofs.RootIno, "zero-mode.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("mount1 Create: %v", err)
+	}
+	_ = fh.Release(ctx)
+	if _, err := rfs1.SetAttr(ctx, childAttr.Ino, inofs.SetAttrRequest{Mode: &zero}); err != nil {
+		t.Fatalf("mount1 SetAttr(child, 0000): %v", err)
+	}
+
+	// Mount 2 (fresh nodeTable, no local zero-mode history): Start() + GetAttr(RootIno) + Lookup(child).
+	rfs2 := newTestRemoteFS(t, srv, Config{Exclusive: true})
+	rootAttr2, err := rfs2.GetAttr(ctx, inofs.RootIno)
+	if err != nil {
+		t.Fatalf("mount2 GetAttr(RootIno): %v", err)
+	}
+	if rootAttr2.Mode != 0 {
+		t.Fatalf("mount2 GetAttr(RootIno).Mode = %04o, want 0000", rootAttr2.Mode)
+	}
+	childAttr2, err := rfs2.Lookup(ctx, inofs.RootIno, "zero-mode.txt")
+	if err != nil {
+		t.Fatalf("mount2 Lookup(child): %v", err)
+	}
+	if childAttr2.Mode != 0 {
+		t.Fatalf("mount2 Lookup(child).Mode = %04o, want 0000", childAttr2.Mode)
+	}
+
+	// Mount 3 (fresh remote.FS without Start()): direct GetAttr(RootIno) must also preserve explicit 0000.
+	rfs3, err := New(Config{
+		Client:    client.New(srv.srv.URL, "test-key"),
+		Exclusive: true,
+	})
+	if err != nil {
+		t.Fatalf("New mount3: %v", err)
+	}
+	rootAttr3, err := rfs3.GetAttr(ctx, inofs.RootIno)
+	if err != nil {
+		t.Fatalf("mount3 GetAttr(RootIno): %v", err)
+	}
+	if rootAttr3.Mode != 0 {
+		t.Fatalf("mount3 GetAttr(RootIno).Mode = %04o, want 0000", rootAttr3.Mode)
+	}
+
+	// Omitted JSON "mode" field must still default to 0755 for directories.
+	var omitted client.V2MetaAttr
+	if err := json.Unmarshal([]byte(`{"node_id":"root","kind":"dir","revision":1}`), &omitted); err != nil {
+		t.Fatalf("unmarshal omitted mode: %v", err)
+	}
+	if omitted.HasMode {
+		t.Fatal("omitted JSON mode should set HasMode=false")
+	}
+	nt := newNodeTable(16, 0, 0)
+	omittedAttr := nt.pinRoot("root", omitted)
+	if omittedAttr.Mode != 0o755 {
+		t.Fatalf("omitted mode default = %04o, want 0755", omittedAttr.Mode)
+	}
 }

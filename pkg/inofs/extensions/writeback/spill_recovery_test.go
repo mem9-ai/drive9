@@ -1862,16 +1862,12 @@ func TestSpillBackpressureFastFailCancelAndCloseAll(t *testing.T) {
 			t.Fatal("timed out waiting for writer to block in spillStore")
 		}
 
-		// Fail Drain immediately by setting failNext + unblocking remote, then Stop:
-		// Stop calls spill.closeAll(), which MUST unblock the waiting writer cleanly!
-		spy.mu.Lock()
-		spy.failNext = errors.New("backend down during shutdown")
-		spy.mu.Unlock()
-		close(block)
-
-		stopCtx, stopCancel := context.WithTimeout(ctx, 5*time.Second)
+		// Keep remote blocked while Stop runs with a short Drain deadline so
+		// Stop reaches spill.closeAll(), which MUST unblock the waiting writer cleanly.
+		stopCtx, stopCancel := context.WithTimeout(ctx, 100*time.Millisecond)
 		defer stopCancel()
 		_ = wb.Stop(stopCtx)
+		close(block)
 
 		select {
 		case werr := <-writeErrCh:
@@ -1881,6 +1877,161 @@ func TestSpillBackpressureFastFailCancelAndCloseAll(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("writer remained deadlocked after Stop/closeAll")
 		}
+	})
+
+	t.Run("permanent_terminal_flush_error_unblocks_writer_and_preserves_dirty_data", func(t *testing.T) {
+		spy := newSpyFS()
+		wb, err := New(spy, Config{
+			Policy:               PolicyWriteBack,
+			SyncMode:             SyncStrict,
+			FlushInterval:        time.Hour,
+			FlushDebounce:        time.Hour,
+			SpillThresholdBytes:  32 << 10,
+			WriteCacheDir:       t.TempDir(),
+			WriteCacheSizeMB:    1, // 1 MiB cap
+			WriteCacheFreeRatio: -1,
+			StreamingChunkBytes: -1,
+			UploadConcurrency:    2,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		a, f, err := wb.Create(ctx, inofs.RootIno, "perm-enospc.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		// Materialize file first so subsequent WriteSegments hit remote directly.
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("initial Drain: %v", err)
+		}
+
+		// Make remote WriteSegments permanently fail with ErrNoSpace.
+		spy.mu.Lock()
+		spy.failNext = inofs.ErrNoSpace
+		spy.mu.Unlock()
+
+		// Fill the entire 1 MiB spill cap (8 * 128 KiB).
+		chunk := make([]byte, 128<<10)
+		fillPattern(chunk, 42)
+		for i := range 8 {
+			if _, err := f.WriteAt(ctx, int64(i*len(chunk)), chunk); err != nil {
+				t.Fatalf("fill write %d: %v", i, err)
+			}
+		}
+
+		// Next 128 KiB write with NO context deadline must fail promptly with ErrNoSpace
+		// rather than blocking indefinitely in spillStore.reserveCtx.
+		done := make(chan error, 1)
+		go func() {
+			_, werr := f.WriteAt(context.Background(), int64(8*len(chunk)), chunk)
+			done <- werr
+		}()
+
+		select {
+		case werr := <-done:
+			if !errors.Is(werr, inofs.ErrNoSpace) {
+				t.Fatalf("saturated write with permanent ErrNoSpace = %v, want ErrNoSpace", werr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("saturated write deadlocked on permanent terminal flush error")
+		}
+
+		// Dirty data MUST still be preserved for retry once backend recovers.
+		if wb.spill.UsedBytes() < 1<<20 {
+			t.Fatalf("spill bytes dropped after terminal error: got %d, want >= %d", wb.spill.UsedBytes(), 1<<20)
+		}
+		spy.mu.Lock()
+		spy.failNext = nil
+		spy.mu.Unlock()
+
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("Drain after recovery: %v", err)
+		}
+		_ = f.Release(ctx)
+
+		realIno := resolveBackendIno(wb, a.Ino)
+		got := make([]byte, 1<<20)
+		n, err := spy.mem.ReadAt(ctx, realIno, 0, got)
+		if err != nil || n != len(got) {
+			t.Fatalf("ReadAt recovered 1 MiB = (%d, %v), want %d", n, err, len(got))
+		}
+		for i := range 8 {
+			off := i * len(chunk)
+			if !bytes.Equal(got[off:off+len(chunk)], chunk) {
+				t.Fatalf("recovered chunk %d mismatch", i)
+			}
+		}
+	})
+
+	t.Run("persistent_transient_flush_error_bounded_and_preserves_dirty_data", func(t *testing.T) {
+		spy := newSpyFS()
+		wb, err := New(spy, Config{
+			Policy:               PolicyWriteBack,
+			SyncMode:             SyncStrict,
+			FlushInterval:        time.Hour,
+			FlushDebounce:        time.Hour,
+			SpillThresholdBytes:  32 << 10,
+			WriteCacheDir:       t.TempDir(),
+			WriteCacheSizeMB:    1,
+			WriteCacheFreeRatio: -1,
+			StreamingChunkBytes: -1,
+			UploadConcurrency:    2,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		_, f, err := wb.Create(ctx, inofs.RootIno, "perm-eagain.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("initial Drain: %v", err)
+		}
+
+		spy.mu.Lock()
+		spy.failNext = inofs.ErrAgain
+		spy.mu.Unlock()
+
+		chunk := make([]byte, 128<<10)
+		fillPattern(chunk, 99)
+		for i := range 8 {
+			if _, err := f.WriteAt(ctx, int64(i*len(chunk)), chunk); err != nil {
+				t.Fatalf("fill write %d: %v", i, err)
+			}
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, werr := f.WriteAt(context.Background(), int64(8*len(chunk)), chunk)
+			done <- werr
+		}()
+
+		select {
+		case werr := <-done:
+			if !errors.Is(werr, inofs.ErrAgain) {
+				t.Fatalf("saturated write with persistent ErrAgain = %v, want ErrAgain", werr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("saturated write deadlocked on persistent transient flush error")
+		}
+
+		spy.mu.Lock()
+		spy.failNext = nil
+		spy.mu.Unlock()
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("Drain after recovery: %v", err)
+		}
+		_ = f.Release(ctx)
 	})
 }
 

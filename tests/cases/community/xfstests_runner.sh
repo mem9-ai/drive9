@@ -595,11 +595,13 @@ fi
 
 # Parse xfstests output and emit a concise structured summary JSON.
 failed_count=0
+passed_count=0
+ran_count=0
+notrun_count=0
 if command -v python3 >/dev/null 2>&1; then
-    failed_count="$(python3 - "$CHECK_LOG" "$SUMMARY_JSON" "$check_rc" "$XFSTESTS_DIR" \
+    read -r ran_count passed_count notrun_count failed_count <<<"$(python3 - "$CHECK_LOG" "$SUMMARY_JSON" "$check_rc" "$XFSTESTS_DIR" \
         "$XFSTESTS_DURABILITY" "$XFSTESTS_PROFILE" "$has_scratch_flag" "$RESULT_BASE" <<'PY'
 import json
-import re
 import sys
 
 (
@@ -647,7 +649,15 @@ notrun_set = set(notrun)
 failed_set = set(failed)
 passed = [t for t in ran if t not in notrun_set and t not in failed_set]
 
+if check_rc != 0 or len(failed) > 0:
+    status = "failed"
+elif len(passed) == 0:
+    status = "no_tests_executed"
+else:
+    status = "passed"
+
 summary = {
+    "status": status,
     "exit_code": check_rc,
     "xfstests_dir": xfstests_dir,
     "durability": durability,
@@ -668,21 +678,39 @@ with open(out_path, "w", encoding="utf-8") as fh:
     json.dump(summary, fh, indent=2)
     fh.write("\n")
 
-print(len(failed))
+print(len(ran), len(passed), len(notrun), len(failed))
 PY
 )"
 else
-    failed_line="$(grep '^Failures:' "$CHECK_LOG" | tail -n 1 || true)"
-    if [ -n "$failed_line" ]; then
-        failed_count="$(printf '%s\n' "${failed_line#Failures:}" | wc -w | tr -d ' ')"
+    ran_words="$(grep '^Ran:' "$CHECK_LOG" | sed 's/^Ran://' | tr ' ' '\n' | awk 'NF && !seen[$0]++' || true)"
+    notrun_words="$(grep '^Not run:' "$CHECK_LOG" | sed 's/^Not run://' | tr ' ' '\n' | awk 'NF && !seen[$0]++' || true)"
+    failed_words="$(grep '^Failures:' "$CHECK_LOG" | sed 's/^Failures://' | tr ' ' '\n' | awk 'NF && !seen[$0]++' || true)"
+    ran_count="$(printf '%s\n' "$ran_words" | awk 'NF' | wc -l | tr -d ' ')"
+    notrun_count="$(printf '%s\n' "$notrun_words" | awk 'NF' | wc -l | tr -d ' ')"
+    failed_count="$(printf '%s\n' "$failed_words" | awk 'NF' | wc -l | tr -d ' ')"
+    passed_count="$(awk '
+        NR==FNR { skip[$0]=1; next }
+        FILENAME==ARGV[2] { skip[$0]=1; next }
+        NF && !($0 in skip) { c++ }
+        END { print c+0 }
+    ' <(printf '%s\n' "$notrun_words") <(printf '%s\n' "$failed_words") <(printf '%s\n' "$ran_words"))"
+    status="passed"
+    if [ "$check_rc" -ne 0 ] || [ "$failed_count" -ne 0 ]; then
+        status="failed"
+    elif [ "$passed_count" -eq 0 ]; then
+        status="no_tests_executed"
     fi
     cat > "$SUMMARY_JSON" <<EOF
 {
+  "status": "$status",
   "exit_code": $check_rc,
   "xfstests_dir": "$XFSTESTS_DIR",
   "durability": "$XFSTESTS_DURABILITY",
   "profile": "$XFSTESTS_PROFILE",
   "has_scratch": $has_scratch_flag,
+  "ran_count": $ran_count,
+  "passed_count": $passed_count,
+  "notrun_count": $notrun_count,
   "failed_count": $failed_count,
   "result_base": "$RESULT_BASE"
 }
@@ -694,5 +722,10 @@ if [ "$check_rc" -ne 0 ] || [ "$failed_count" -ne 0 ]; then
     exit 1
 fi
 
-echo "xfstests_runner: xfstests passed with 0 failures; summary at $SUMMARY_JSON"
+if [ "$passed_count" -eq 0 ] && [ "${XFSTESTS_ALLOW_NO_PASSED:-0}" != "1" ]; then
+    echo "xfstests_runner: no tests executed/passed (ran=$ran_count notrun=$notrun_count); refusing to report success; summary at $SUMMARY_JSON" >&2
+    exit 1
+fi
+
+echo "xfstests_runner: xfstests passed ($passed_count passed, $notrun_count not run, 0 failed); summary at $SUMMARY_JSON"
 exit 0

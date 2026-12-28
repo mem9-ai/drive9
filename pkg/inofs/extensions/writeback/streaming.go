@@ -546,6 +546,9 @@ func (w *FS) streamFlushBatch(
 		}
 		w.failedOps.Add(1)
 		w.recordCommitErr(err)
+		if w.spill != nil {
+			w.spill.recordFlushError(err, !isTransientCommitErr(err))
+		}
 		var (
 			needErrRefresh bool
 			errSyncNow     bool
@@ -625,6 +628,9 @@ func (w *FS) streamFlushBatch(
 	// Release snapshot spill refs before bumping counters so callers observing
 	// StreamingStats see reclaimed spill disk quota immediately.
 	releaseRefs()
+	if w.spill != nil {
+		w.spill.clearFlushError()
+	}
 	if stageToRemove != "" && w.stage != nil {
 		w.stage.RemoveFile(stageToRemove)
 	}
