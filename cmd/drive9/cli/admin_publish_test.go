@@ -281,6 +281,58 @@ func TestAdminTenantPublishRejectsAmbiguousTargetAndInlineKeys(t *testing.T) {
 	}
 }
 
+func TestAdminTenantPublishTargetSelectors(t *testing.T) {
+	withIsolatedHome(t)
+	clearProvisionEnv(t)
+	unexpected := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected region lookup or request to alternate server")
+	}))
+	defer unexpected.Close()
+	t.Setenv(EnvRegionManifestURL, unexpected.URL)
+
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
+		if r.Method != http.MethodPost {
+			t.Errorf("unexpected method %s", r.Method)
+		}
+		tenant := map[string]string{"tenant_id": "fs_1", "kind": "live", "status": "published"}
+		if strings.HasSuffix(r.URL.Path, "/set-visibility") {
+			tenant["publish_visibility"] = "region"
+		}
+		_ = json.NewEncoder(w).Encode(tenant)
+	}))
+	defer server.Close()
+
+	for _, cmd := range []string{"publish", "set-visibility"} {
+		args := []string{"tenant", cmd, "--tenant-id", "fs_1", "--tidbcloud-public-key", "pub", "--tidbcloud-private-key", "priv"}
+		if cmd == "set-visibility" {
+			args = append(args, "--visibility", "region")
+		}
+		for _, flags := range [][]string{
+			{"--server", server.URL, "--server", server.URL},
+			{"--server", server.URL, "--server", unexpected.URL},
+			{"--region-code", "a", "--region-code", "a"},
+			{"--region-code", "a", "--region-code", "b"},
+			{"--region-code", "a", "--server", server.URL, "--region-code", "b"},
+		} {
+			err := Admin(append(args, flags...))
+			if n := posts.Swap(0); err == nil || !strings.Contains(err.Error(), flags[0]+" may only be specified once") || n != 0 {
+				t.Errorf("%s %v: expected local duplicate rejection, got %v", cmd, flags, err)
+			}
+		}
+		for _, flags := range [][]string{
+			{"--server", server.URL, "--region-code", "a"},
+			{"--region-code", "a", "--server", server.URL},
+		} {
+			_, err := captureStdoutE(t, func() error { return Admin(append(args, flags...)) })
+			if n := posts.Swap(0); err != nil || n != 1 {
+				t.Errorf("%s %v: expected one POST to explicit server, got %v", cmd, flags, err)
+			}
+		}
+	}
+}
+
 func TestAdminTenantPublishStalledBody(t *testing.T) {
 	withIsolatedHome(t)
 	clearProvisionEnv(t)

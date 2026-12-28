@@ -590,6 +590,9 @@ func parseAdminTenantIDCommand(args []string, usage, action string) (tenantID, s
 			_, _ = fmt.Fprintln(os.Stdout, usage)
 			return "", "", "", "", false, errHelpRequested{}
 		case "--server":
+			if publication && serverGiven {
+				return "", "", "", "", false, fmt.Errorf("--server may only be specified once")
+			}
 			if i+1 >= len(args) {
 				return "", "", "", "", false, fmt.Errorf("--server requires an argument")
 			}
@@ -597,6 +600,9 @@ func parseAdminTenantIDCommand(args []string, usage, action string) (tenantID, s
 			serverFlag = args[i]
 			serverGiven = true
 		case "--region-code":
+			if publication && regionCodeGiven {
+				return "", "", "", "", false, fmt.Errorf("--region-code may only be specified once")
+			}
 			if i+1 >= len(args) {
 				return "", "", "", "", false, fmt.Errorf("--region-code requires an argument")
 			}
