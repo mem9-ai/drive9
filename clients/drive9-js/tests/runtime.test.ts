@@ -109,6 +109,11 @@ describe("runtime exec", () => {
     });
     await expect(conflict).rejects.toBeInstanceOf(RuntimeStartError);
     await expect(conflict).rejects.toMatchObject({ code: "invalid_request", statusCode: undefined });
+    for (const key of ["LAYER_ID", "Layer_Id"]) {
+      await expect(client.exec({
+        command: "true", workspace: { deps_fs_id: "tools-v1", [key]: "feature" },
+      })).rejects.toMatchObject({ name: "RuntimeStartError", code: "invalid_request", statusCode: undefined });
+    }
     await expect(client.exec({
       argv: ["true"],
       workspace: { root: "/", deps_layer_id: "layer_old" },
@@ -291,7 +296,13 @@ describe("runtime exec", () => {
   const started = '{"type":"started","execution_id":"rex_12345678"}\n';
   const wrongId = '{"type":"error","execution_id":"rex_other000","error_code":"start_failed","message":"failed"}\n';
   const exit = '{"type":"exit","execution_id":"rex_12345678","exit_code":7,"duration_ms":1}\n';
+  const failure = (code: string) => JSON.stringify({
+    type: "error", execution_id: "rex_12345678", error_code: code, message: "failed",
+  }) + "\n";
   it.each([
+    ["invalid_request", failure("invalid_request"), true, RuntimeOutcomeUnknownError],
+    ["unavailable", failure("unavailable"), false, RuntimeOutcomeUnknownError],
+    ["start_failed", '{"type":"stderr","execution_id":"rex_12345678","data_base64":"YQ=="}\n' + failure("start_failed"), true, RuntimeOutcomeUnknownError],
     ["wrong ID", wrongId, true, RuntimeOutcomeUnknownError],
     ["wrong ID and failed cancel", wrongId, false, RuntimeOutcomeUnknownError],
     ["invalid JSON", "{\n", true, RuntimeOutcomeUnknownError],
@@ -303,7 +314,7 @@ describe("runtime exec", () => {
     ["confirmed start failure", wrongId.replace("rex_other000", "rex_12345678"), null, RuntimeStartError],
     ["unknown terminal", '{"type":"error","execution_id":"rex_12345678","error_code":"outcome_unknown","message":"lost"}\n', null, RuntimeOutcomeUnknownError],
     ["valid exit", exit, null, null],
-  ] as const)("preserves execution evidence when onStarted aborts: %s", async (_, tail, ack, expected) => {
+  ] as const)("preserves execution evidence when onStarted aborts: %s", async (name, tail, ack, expected) => {
     const controller = new AbortController();
     const calls: string[] = [];
     const mock = vi.spyOn(globalThis, "fetch").mockImplementation(async url => {
@@ -320,6 +331,9 @@ describe("runtime exec", () => {
       if (expected) {
         await expect(result).rejects.toBeInstanceOf(expected);
         await expect(result).rejects.toMatchObject({ executionId: "rex_12345678" });
+        if (["invalid_request", "unavailable", "start_failed"].includes(name)) {
+          await expect(result).rejects.toMatchObject({ cause: { code: name, message: "failed" } });
+        }
         if (tail === wrongId) await expect(result).rejects.toMatchObject({ cause: { message: "invalid runtime error frame" } });
       } else {
         await expect(result).resolves.toMatchObject({ exitCode: 7, executionId: "rex_12345678" });
@@ -421,11 +435,32 @@ describe("runtime exec", () => {
     if (expected === RuntimeStartError) await expect(result).rejects.toMatchObject({ code, statusCode: undefined });
     expect(calls).toBe(1);
   });
+  it.each([
+    '"error_code":"outcome_unknown","error_code":"start_failed"',
+    '"error_code":"start_failed","error\\u005fcode":"start_failed"',
+    '"exit_code":null,"error_code":"start_failed"',
+    '"duration_ms":null,"error_code":"start_failed"',
+  ])("rejects ambiguous start evidence: %s", async fields => {
+    let calls = 0;
+    server.use(http.post("http://localhost:9009/v1/runtime/exec", () => {
+      calls++;
+      return new HttpResponse(started + `{"type":"error","execution_id":"rex_12345678",${fields},"message":"failed"}\n`,
+        { headers: { "Content-Type": "application/x-ndjson" } });
+    }));
+    await expect(new Client("http://localhost:9009", "test-key").exec({ command: "true" }))
+      .rejects.toMatchObject({ name: "RuntimeOutcomeUnknownError", executionId: "rex_12345678" });
+    expect(calls).toBe(1);
+  });
+
   it("distinguishes dependency admission from gateway errors without resubmitting", async () => {
     const unavailable = '{"code":"PUBLISHED_FS_UNAVAILABLE","error":"published filesystem unavailable"}';
     const invalid = new TextEncoder().encode(unavailable);
     invalid[unavailable.indexOf("published")] = 0xff;
     for (const [status, body, deps, expected] of [
+      [503, '{"code":"upstream_error","code":"PUBLISHED_FS_UNAVAILABLE","error":"oops"}', true, "unknown"],
+      [503, '{"error":"oops","code":"PUBLISHED_FS_UNAVAILABLE","\\u0065rror":"oops"}', true, "unknown"],
+      [404, '{"code":"other","code":"PUBLISHED_FS_NOT_FOUND","error":"gone"}', true, "unknown"],
+      [503, JSON.stringify({ code: "PUBLISHED_FS_UNAVAILABLE", error: 'a "code": {x} [y] \\ path', meta: { code: 2 } }), true, "PUBLISHED_FS_UNAVAILABLE"],
       [503, unavailable, true, "PUBLISHED_FS_UNAVAILABLE"],
       [503, unavailable.replace("published filesystem unavailable", "pool unavailable"), true, "PUBLISHED_FS_UNAVAILABLE"],
       [404, '{"code":"PUBLISHED_FS_NOT_FOUND","error":"gone"}', true, "PUBLISHED_FS_NOT_FOUND"],

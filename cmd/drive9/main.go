@@ -498,6 +498,9 @@ func fatal(cmd string, err error) {
 		// Stream diagnostics can mention quota without proving the command was refused.
 		start, ok := err.(*client.RuntimeStartError)
 		quota = quota && ok && start.StatusCode != nil && *start.StatusCode == http.StatusPaymentRequired
+		if ok && start.ExecutionID != "" {
+			msg += " (" + start.ExecutionID + ")"
+		}
 	}
 	if quota {
 		if m := cli.QuotaExceededMessageForCurrentContext(); m != "" {

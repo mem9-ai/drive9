@@ -364,8 +364,9 @@ func (c *Client) Exec(ctx context.Context, input ExecRequest, options ExecOption
 			return &ExecResult{ExecutionID: executionID, ExitCode: *wire.ExitCode, DurationMS: *wire.DurationMS, Sandbox: sandbox}, nil
 		case "error":
 			terminalErr := runtimeTerminalError(wire, started, sawOutput)
-			if started && IsRuntimeOutcomeUnknown(terminalErr) {
-				return nil, invalidObservation(terminalErr)
+			// An explicit outcome_unknown is terminal. Only a contradiction needs cleanup.
+			if started && ctx.Err() != nil && wire.ErrorCode != "outcome_unknown" && IsRuntimeOutcomeUnknown(terminalErr) {
+				cancelAfterLostObservation(executionID)
 			}
 			return nil, terminalErr
 		}
@@ -462,7 +463,10 @@ func runtimeHTTPStartError(resp *http.Response, deps bool) error {
 	if resp.StatusCode == http.StatusNotFound && !deps {
 		return ErrRuntimeNotEnabled
 	}
-	err := readRuntimeHTTPError(resp)
+	err := readRuntimeRejection(resp, deps && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusServiceUnavailable))
+	if errors.Is(err, errDuplicateRuntimeField) {
+		return runtimeUnknown("", err)
+	}
 	code := "http_error"
 	var status *StatusError
 	if errors.As(err, &status) && status.Code != "" {
@@ -517,16 +521,52 @@ func newRuntimeStartError(executionID, code string, cause error) error {
 	}}
 }
 
+var errDuplicateRuntimeField = errors.New("duplicate runtime response field")
+
+// Token returns decoded names, so escaped spellings cannot hide duplicates.
+func runtimeObject(data []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, errors.New("expected runtime response object")
+	}
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return nil, errors.New("invalid runtime field name")
+		}
+		if _, exists := fields[key]; exists {
+			return nil, errDuplicateRuntimeField
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+		fields[key] = value
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	return fields, requireJSONEOF(dec)
+}
+
 func decodeRuntimeWireFrame(line []byte) (runtimeWireFrame, error) {
 	// Struct decoding repairs invalid UTF-8 and folds field names, even with DisallowUnknownFields.
 	if !utf8.Valid(line) {
 		return runtimeWireFrame{}, errors.New("invalid UTF-8 in exec frame")
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(line, &fields); err != nil {
+	fields, err := runtimeObject(line)
+	if err != nil {
 		return runtimeWireFrame{}, fmt.Errorf("decode exec frame: %w", err)
 	}
-	for key := range fields {
+	for key, raw := range fields {
+		if bytes.Equal(raw, []byte("null")) {
+			return runtimeWireFrame{}, fmt.Errorf("null exec frame field %q", key)
+		}
 		switch key {
 		case "type", "execution_id", "cwd", "sandbox", "data_base64", "exit_code", "duration_ms", "error_code", "message":
 		default:
@@ -536,6 +576,10 @@ func decodeRuntimeWireFrame(line []byte) (runtimeWireFrame, error) {
 	var frame runtimeWireFrame
 	if err := json.Unmarshal(line, &frame); err != nil {
 		return runtimeWireFrame{}, fmt.Errorf("decode exec frame: %w", err)
+	}
+	// Forbidden fields are invalid even when decoded to their zero value.
+	if frame.Type == "error" && (fields["exit_code"] != nil || fields["duration_ms"] != nil || fields["data_base64"] != nil) {
+		return runtimeWireFrame{}, errors.New("invalid exec error payload")
 	}
 	return frame, nil
 }
@@ -564,7 +608,7 @@ func validateRuntimeFrame(wire runtimeWireFrame, started bool, executionID strin
 		}
 	case "error":
 		if started && wire.ExecutionID != executionID || !started && wire.ExecutionID != "" && !validRuntimeExecutionID(wire.ExecutionID) ||
-			wire.ErrorCode == "" || wire.Message == "" || wire.ExitCode != nil || wire.DurationMS != nil || wire.DataBase64 != "" {
+			wire.ErrorCode == "" || wire.Message == "" {
 			return errors.New("invalid exec error frame")
 		}
 	default:
@@ -599,6 +643,10 @@ func readBoundedRuntimeLine(reader *bufio.Reader) ([]byte, bool, error) {
 }
 
 func readRuntimeHTTPError(resp *http.Response) error {
+	return readRuntimeRejection(resp, false)
+}
+
+func readRuntimeRejection(resp *http.Response, checkDuplicates bool) error {
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRuntimeFrameBytes+1))
 	if readErr != nil {
 		// The body failing to read must not hide the status or the pacing
@@ -614,6 +662,11 @@ func readRuntimeHTTPError(resp *http.Response) error {
 	}
 	// Struct decoding folds key case and repairs invalid UTF-8, which could
 	// turn a malformed gateway response into a confirmed deps rejection.
+	if checkDuplicates {
+		if _, err := runtimeObject(body); errors.Is(err, errDuplicateRuntimeField) {
+			return err
+		}
+	}
 	var fields map[string]any
 	if utf8.Valid(body) && json.Unmarshal(body, &fields) == nil {
 		code, _ := fields["code"].(string)

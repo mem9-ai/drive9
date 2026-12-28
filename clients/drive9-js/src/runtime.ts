@@ -196,7 +196,8 @@ export async function exec(client: RuntimeClient, input: ExecRequest, options: E
     if (typeof deps_fs_id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(deps_fs_id)) {
       throw new RuntimeStartError("invalid_request", "workspace.deps_fs_id must be a valid Published FS ID");
     }
-    if (hasActiveLayerView(client) || (layer_id !== undefined && layer_id !== "")) {
+    if (hasActiveLayerView(client) || (layer_id !== undefined && layer_id !== "") ||
+        Object.keys(workspaceExtra).some(key => /^layer_id$/iu.test(key))) {
       throw new RuntimeStartError("invalid_request", "workspace.deps_fs_id requires the main view and cannot be combined with layer_id");
     }
   }
@@ -222,7 +223,7 @@ export async function exec(client: RuntimeClient, input: ExecRequest, options: E
   if (!response.ok) {
     const depsResponse = deps_fs_id !== undefined && !response.redirected && response.url === new URL(endpoint).href;
     if (response.status === 404 && !depsResponse) throw new RuntimeNotEnabledError();
-    const failure = await readRuntimeError(response);
+    const failure = await readRuntimeError(response, depsResponse && (response.status === 404 || response.status === 503));
     if (response.status === 404 && (failure.code !== "PUBLISHED_FS_NOT_FOUND" || !failure.message)) {
       throw new RuntimeNotEnabledError();
     }
@@ -286,7 +287,13 @@ export async function exec(client: RuntimeClient, input: ExecRequest, options: E
         };
       }
       if (kind === "error") {
-        throw terminalError(wire, executionId !== "", sawOutput);
+        const error = terminalError(wire, executionId !== "", sawOutput);
+        // An explicit outcome_unknown is terminal. Only a contradiction needs cleanup.
+        if (executionId && options.signal?.aborted && wire.error_code !== "outcome_unknown" &&
+            error instanceof RuntimeOutcomeUnknownError) {
+          await cancelAfterLostObservation(client, executionId);
+        }
+        throw error;
       }
     }
   } catch (error) {
@@ -495,9 +502,30 @@ function concatBytes(left: Uint8Array, right: Uint8Array): Uint8Array {
   return joined;
 }
 
+// In valid JSON each top-level member has one colon. JSON.parse merges equal
+// decoded keys, including escaped spellings, so a count mismatch is ambiguous.
+function hasDuplicateRuntimeKeys(text: string, value: Record<string, unknown>): boolean {
+  let depth = 0;
+  let members = 0;
+  for (let i = 0; i < text.length; i++) {
+    switch (text[i]) {
+      case '"':
+        while (++i < text.length && text[i] !== '"') {
+          if (text[i] === "\\") i++;
+        }
+        break;
+      case "{": case "[": depth++; break;
+      case "}": case "]": depth--; break;
+      case ":": if (depth === 1) members++; break;
+    }
+  }
+  return members !== Object.keys(value).length;
+}
+
 function parseWireFrame(line: string): WireFrame {
   const parsed = JSON.parse(line) as unknown;
   if (!isObject(parsed)) throw new Error("runtime frame must be an object");
+  if (hasDuplicateRuntimeKeys(line, parsed)) throw new Error("duplicate runtime response field");
   rejectUnknownFields(parsed, new Set(["type", "execution_id", "cwd", "sandbox", "data_base64", "exit_code", "duration_ms", "error_code", "message"]), "runtime frame");
   return parsed as WireFrame;
 }
@@ -539,7 +567,7 @@ function rejectUnknownFields(value: Record<string, unknown>, allowed: Set<string
   }
 }
 
-async function readRuntimeJSON(response: Response): Promise<unknown> {
+async function readRuntimeJSON(response: Response, checkDuplicates = false): Promise<unknown> {
   if (!response.body) throw new Error("runtime response body is missing");
   const reader = response.body.getReader();
   let bytes: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
@@ -561,19 +589,25 @@ async function readRuntimeJSON(response: Response): Promise<unknown> {
     if (!complete) void reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
-  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  const value: unknown = JSON.parse(text);
+  if (checkDuplicates && isObject(value) && hasDuplicateRuntimeKeys(text, value)) {
+    throw unknownOutcome("duplicate dependency response field");
+  }
+  return value;
 }
 
-async function readRuntimeError(response: Response): Promise<{ code: string; message: string }> {
+async function readRuntimeError(response: Response, checkDuplicates = false): Promise<{ code: string; message: string }> {
   try {
-    const value = await readRuntimeJSON(response);
+    const value = await readRuntimeJSON(response, checkDuplicates);
     if (isObject(value)) {
       return {
         code: typeof value.code === "string" ? value.code : "",
         message: typeof value.error === "string" ? value.error : "",
       };
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof RuntimeOutcomeUnknownError) throw error;
     // Return the bounded generic status below.
   }
   return { code: "", message: `HTTP ${response.status}` };

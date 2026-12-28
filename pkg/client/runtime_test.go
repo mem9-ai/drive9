@@ -447,6 +447,11 @@ func TestExecCorruptStartFailureIsUnknown(t *testing.T) {
 		"uppercase":         `{"TYPE":"error","EXECUTION_ID":"rex_12345678","ERROR_CODE":"start_failed","MESSAGE":"failed"}`,
 		"mixed case":        strings.Replace(valid, "error_code", "Error_Code", 1),
 		"escaped uppercase": strings.Replace(valid, "message", `\u004dessage`, 1),
+		"conflicting codes": strings.Replace(valid, `"error_code"`, `"error_code":"outcome_unknown","error_code"`, 1),
+		"escaped duplicate": strings.Replace(valid, `"message"`, `"\u006dessage":"failed","message"`, 1),
+		"null exit":         strings.Replace(valid, `"message"`, `"exit_code":null,"message"`, 1),
+		"null duration":     strings.Replace(valid, `"message"`, `"duration_ms":null,"message"`, 1),
+		"empty output":      strings.Replace(valid, `"message"`, `"data_base64":"","message"`, 1),
 		"extra value":       valid + ` {}`,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -505,6 +510,9 @@ func TestExecErrorAfterEntrypointStarted(t *testing.T) {
 			}
 		} else if !errors.As(err, &unknown) || unknown.ExecutionID != "rex_12345678" || errors.As(err, &start) {
 			t.Fatalf("%+v: want unknown outcome, got %T %v", tc, err, err)
+		} else if cause, ok := unknown.Cause.(*RuntimeExecutionError); !ok || cause.Code != tc.code ||
+			cause.Message != "failed" || strings.Count(err.Error(), "outcome is unknown") != 1 {
+			t.Fatalf("%+v: unexpected cause %T or message %q", tc, unknown.Cause, err)
 		}
 	}
 }
@@ -534,6 +542,9 @@ func TestExecDependencyAdmission(t *testing.T) {
 		deps   string
 		want   string
 	}{
+		{"duplicate code", 503, `{"code":"upstream_error","code":"PUBLISHED_FS_UNAVAILABLE","error":"oops"}`, "A", "unknown"},
+		{"duplicate reason", 503, `{"error":"oops","code":"PUBLISHED_FS_UNAVAILABLE","\u0065rror":"oops"}`, "A", "unknown"},
+		{"duplicate missing", 404, `{"code":"other","code":"PUBLISHED_FS_NOT_FOUND","error":"gone"}`, "A", "unknown"},
 		{"trusted", 503, unavailable, "A", "PUBLISHED_FS_UNAVAILABLE"},
 		{"different reason", 503, strings.Replace(unavailable, "published filesystem unavailable", "pool unavailable", 1), "A", "PUBLISHED_FS_UNAVAILABLE"},
 		{"missing version", 404, missing, "A", "PUBLISHED_FS_NOT_FOUND"},
@@ -765,10 +776,55 @@ func TestExecCancelDuringStartedHandoff(t *testing.T) {
 	}
 }
 
+func TestExecUnknownTerminalDoesNotWaitForCancelAck(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cancelStarted := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	var calls atomic.Int32
+	c := New("http://runtime.test", "secret")
+	c.httpClient.Transport = runtimeRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/cancel") {
+			if calls.Add(1) == 1 {
+				close(cancelStarted)
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+				return nil, errors.New("test ended before cancellation")
+			}
+			return nil, r.Context().Err()
+		}
+		body := `{"type":"started","execution_id":"rex_12345678"}
+{"type":"error","execution_id":"rex_12345678","error_code":"outcome_unknown","message":"lost"}
+`
+		return runtimeTestResponse(r, io.NopCloser(strings.NewReader(body))), nil
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Exec(ctx, ExecRequest{Command: "true"}, ExecOptions{OnStarted: func(ExecStarted) error {
+			cancel()
+			<-cancelStarted
+			return nil
+		}})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		var unknown *RuntimeOutcomeUnknownError
+		if !errors.As(err, &unknown) || unknown.ExecutionID != "rex_12345678" || calls.Load() != 1 {
+			t.Fatalf("error=%v cancels=%d", err, calls.Load())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("valid terminal frame blocked on cancellation")
+	}
+}
+
 // Corrupt observations and local consumer failures must let the one in-flight
 // cancel finish, but must never turn its ACK into a valid execution result.
 func TestExecObservationFailureDoesNotAbortCancellation(t *testing.T) {
-	for _, mode := range []string{"json", "frame", "base64", "oversized", "contradictory", "callback", "output"} {
+	for _, mode := range []string{"json", "frame", "base64", "oversized", "invalid_request", "unavailable", "start_failed", "callback", "output"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -814,8 +870,11 @@ func TestExecObservationFailureDoesNotAbortCancellation(t *testing.T) {
 					close(failureRead)
 					frame := "not json\n"
 					switch mode {
-					case "contradictory":
-						frame = "{\"type\":\"error\",\"execution_id\":\"rex_12345678\",\"error_code\":\"invalid_request\",\"message\":\"failed after start\"}\n"
+					case "invalid_request", "unavailable", "start_failed":
+						frame = fmt.Sprintf(`{"type":"error","execution_id":"rex_12345678","error_code":%q,"message":"failed after start"}`+"\n", mode)
+						if mode == "start_failed" {
+							frame = `{"type":"stderr","execution_id":"rex_12345678","data_base64":"YQ=="}` + "\n" + frame
+						}
 					case "frame":
 						frame = "{\"type\":\"exit\",\"execution_id\":\"rex_other000\",\"exit_code\":0,\"duration_ms\":1}\n"
 					case "base64":

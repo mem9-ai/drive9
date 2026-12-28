@@ -1009,7 +1009,9 @@ func TestDispatchExecKeepsDiagnostics(t *testing.T) {
 		status, exit        int
 		want                []string
 	}{
-		{"manifest", "start_failed", `MANIFEST line 3: source not found "bin/usage quota"`, 200, 1, []string{"MANIFEST line 3", "bin/usage quota"}},
+		{"manifest", "start_failed", `MANIFEST line 3: source not found "bin/usage quota"`, 200, 1, []string{"MANIFEST line 3", "bin/usage quota", "rex_12345678"}},
+		{"after entrypoint", "start_failed", "setup failed", 200, 1, []string{"setup failed (rex_12345678)"}},
+		{"without ID", "start_failed", "setup failed", 200, 1, []string{"exec: setup failed\n"}},
 		{"unknown", "outcome_unknown", "cleanup failed for usage quota", 200, 255, []string{"Check the workspace", "cleanup failed for usage quota", "rex_12345678"}},
 		{"quota", "", "tenant usage quota exceeded", 402, 1, []string{"Switch to TiDBCloud Mode"}},
 		{"other refusal", "invalid_request", "invalid path: usage quota", 400, 1, []string{"invalid path: usage quota"}},
@@ -1023,9 +1025,15 @@ func TestDispatchExecKeepsDiagnostics(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "application/x-ndjson")
-				_ = json.NewEncoder(w).Encode(map[string]string{
-					"type": "error", "execution_id": "rex_12345678", "error_code": tc.code, "message": tc.message,
-				})
+				enc := json.NewEncoder(w)
+				if tc.name == "after entrypoint" {
+					_ = enc.Encode(map[string]string{"type": "started", "execution_id": "rex_12345678"})
+				}
+				frame := map[string]string{"type": "error", "error_code": tc.code, "message": tc.message}
+				if tc.name != "without ID" {
+					frame["execution_id"] = "rex_12345678"
+				}
+				_ = enc.Encode(frame)
 			}))
 			defer endpoint.Close()
 			home := t.TempDir()
@@ -1038,6 +1046,9 @@ func TestDispatchExecKeepsDiagnostics(t *testing.T) {
 			exit, ok := err.(*exec.ExitError)
 			if !ok || exit.ExitCode() != tc.exit {
 				t.Fatalf("exec returned %v, want exit status %d", err, tc.exit)
+			}
+			if strings.Count(string(exit.Stderr), "rex_12345678") > 1 {
+				t.Fatalf("duplicate ID: %q", exit.Stderr)
 			}
 			for _, want := range tc.want {
 				if !strings.Contains(string(exit.Stderr), want) {
