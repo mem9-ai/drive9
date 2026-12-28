@@ -380,6 +380,11 @@ function terminalError(wire: WireFrame, started: boolean, sawOutput: boolean): E
 }
 
 function validateFrame(wire: WireFrame, kind: string, executionId: string): void {
+  if ((kind === "started" || kind === "error") &&
+      ((wire.cwd !== undefined && typeof wire.cwd !== "string") ||
+       (wire.sandbox !== undefined && wire.sandbox !== "new" && wire.sandbox !== "warm"))) {
+    throw new Error(`invalid runtime ${kind} metadata`);
+  }
   if (kind === "heartbeat") {
     if (hasOutputOrTerminalFields(wire) || wire.cwd !== undefined || wire.sandbox !== undefined) {
       throw new Error("invalid runtime heartbeat frame");
@@ -387,9 +392,7 @@ function validateFrame(wire: WireFrame, kind: string, executionId: string): void
     return;
   }
   if (kind === "started") {
-    if (executionId || !validExecutionId(wire.execution_id) || hasOutputOrTerminalFields(wire) ||
-        (wire.cwd !== undefined && typeof wire.cwd !== "string") ||
-        (wire.sandbox !== undefined && wire.sandbox !== "new" && wire.sandbox !== "warm")) {
+    if (executionId || !validExecutionId(wire.execution_id) || hasOutputOrTerminalFields(wire)) {
       throw new Error("invalid runtime started frame");
     }
     return;
@@ -502,30 +505,53 @@ function concatBytes(left: Uint8Array, right: Uint8Array): Uint8Array {
   return joined;
 }
 
-// In valid JSON each top-level member has one colon. JSON.parse merges equal
-// decoded keys, including escaped spellings, so a count mismatch is ambiguous.
-function hasDuplicateRuntimeKeys(text: string, value: Record<string, unknown>): boolean {
-  let depth = 0;
-  let members = 0;
-  for (let i = 0; i < text.length; i++) {
+// A repeated top-level name is evidence even when its value or the rest of
+// the object is truncated. Skip quoted values and nested objects/arrays.
+function hasDuplicateRuntimeKeys(text: string): boolean {
+  const start = text.search(/[^ \t\r\n]/);
+  if (text[start] !== "{") return false;
+  const keys = new Set<string>();
+  let depth = 1;
+  let separator = start;
+  for (let i = start + 1; i < text.length; i++) {
+    if (separator >= 0 && text[i] !== '"') {
+      if (" \t\r\n".includes(text[i])) continue;
+      return false;
+    }
     switch (text[i]) {
-      case '"':
+      case '"': {
+        const quote = i;
         while (++i < text.length && text[i] !== '"') {
           if (text[i] === "\\") i++;
         }
+        if (separator >= 0) {
+          const key: string = JSON.parse(text.slice(quote, i + 1));
+          if (keys.has(key)) {
+            // Match Go's token decoder: an earlier syntax error takes precedence.
+            JSON.parse(text.slice(0, separator) + "}");
+            return true;
+          }
+          keys.add(key);
+          separator = -1;
+        }
         break;
+      }
       case "{": case "[": depth++; break;
-      case "}": case "]": depth--; break;
-      case ":": if (depth === 1) members++; break;
+      case "}": case "]":
+        if (--depth === 0) return false;
+        break;
+      case ",":
+        if (depth === 1) separator = i;
+        break;
     }
   }
-  return members !== Object.keys(value).length;
+  return false;
 }
 
 function parseWireFrame(line: string): WireFrame {
   const parsed = JSON.parse(line) as unknown;
   if (!isObject(parsed)) throw new Error("runtime frame must be an object");
-  if (hasDuplicateRuntimeKeys(line, parsed)) throw new Error("duplicate runtime response field");
+  if (hasDuplicateRuntimeKeys(line)) throw new Error("duplicate runtime response field");
   rejectUnknownFields(parsed, new Set(["type", "execution_id", "cwd", "sandbox", "data_base64", "exit_code", "duration_ms", "error_code", "message"]), "runtime frame");
   return parsed as WireFrame;
 }
@@ -589,12 +615,14 @@ async function readRuntimeJSON(response: Response, checkDuplicates = false): Pro
     if (!complete) void reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
-  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  const value: unknown = JSON.parse(text);
-  if (checkDuplicates && isObject(value) && hasDuplicateRuntimeKeys(text, value)) {
+  // A partial trailing UTF-8 sequence must not hide an earlier duplicate key.
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const text = decoder.decode(bytes, { stream: checkDuplicates });
+  if (checkDuplicates && hasDuplicateRuntimeKeys(text)) {
     throw unknownOutcome("duplicate dependency response field");
   }
-  return value;
+  if (checkDuplicates) decoder.decode(); // Reject an incomplete sequence before trusting the body.
+  return JSON.parse(text) as unknown;
 }
 
 async function readRuntimeError(response: Response, checkDuplicates = false): Promise<{ code: string; message: string }> {

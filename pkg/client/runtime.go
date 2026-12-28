@@ -578,22 +578,33 @@ func decodeRuntimeWireFrame(line []byte) (runtimeWireFrame, error) {
 		return runtimeWireFrame{}, fmt.Errorf("decode exec frame: %w", err)
 	}
 	// Forbidden fields are invalid even when decoded to their zero value.
-	if frame.Type == "error" && (fields["exit_code"] != nil || fields["duration_ms"] != nil || fields["data_base64"] != nil) {
-		return runtimeWireFrame{}, errors.New("invalid exec error payload")
+	hasPayload := fields["exit_code"] != nil || fields["duration_ms"] != nil || fields["data_base64"] != nil
+	switch frame.Type {
+	case "heartbeat", "started":
+		if hasPayload || fields["error_code"] != nil || fields["message"] != nil {
+			return runtimeWireFrame{}, fmt.Errorf("invalid exec %s payload", frame.Type)
+		}
+		if frame.Type == "heartbeat" && (fields["cwd"] != nil || fields["sandbox"] != nil) {
+			return runtimeWireFrame{}, errors.New("invalid exec heartbeat frame")
+		}
+	case "error":
+		if hasPayload {
+			return runtimeWireFrame{}, errors.New("invalid exec error payload")
+		}
+	}
+	if (frame.Type == "started" || frame.Type == "error") && fields["sandbox"] != nil &&
+		frame.Sandbox != RuntimeSandboxNew && frame.Sandbox != RuntimeSandboxWarm {
+		return runtimeWireFrame{}, errors.New("invalid exec sandbox")
 	}
 	return frame, nil
 }
 
 func validateRuntimeFrame(wire runtimeWireFrame, started bool, executionID string) error {
-	noPayload := wire.DataBase64 == "" && wire.ExitCode == nil && wire.DurationMS == nil && wire.ErrorCode == "" && wire.Message == ""
 	switch wire.Type {
 	case "heartbeat":
-		if !noPayload || wire.Cwd != "" || wire.Sandbox != "" {
-			return errors.New("invalid exec heartbeat frame")
-		}
+		return nil
 	case "started":
-		if started || !validRuntimeExecutionID(wire.ExecutionID) || !noPayload ||
-			wire.Sandbox != "" && wire.Sandbox != RuntimeSandboxNew && wire.Sandbox != RuntimeSandboxWarm {
+		if started || !validRuntimeExecutionID(wire.ExecutionID) {
 			return errors.New("invalid exec started frame")
 		}
 	case "stdout", "stderr":

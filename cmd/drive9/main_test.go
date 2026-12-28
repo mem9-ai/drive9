@@ -1011,6 +1011,8 @@ func TestDispatchExecKeepsDiagnostics(t *testing.T) {
 	}{
 		{"manifest", "start_failed", `MANIFEST line 3: source not found "bin/usage quota"`, 200, 1, []string{"MANIFEST line 3", "bin/usage quota", "rex_12345678"}},
 		{"after entrypoint", "start_failed", "setup failed", 200, 1, []string{"setup failed (rex_12345678)"}},
+		{"same suffix", "start_failed", "setup failed (rex_12345678)", 200, 1, []string{"setup failed (rex_12345678)"}},
+		{"different suffix", "start_failed", "setup failed (rex_other000)", 200, 1, []string{"setup failed (rex_other000) (rex_12345678)"}},
 		{"without ID", "start_failed", "setup failed", 200, 1, []string{"exec: setup failed\n"}},
 		{"unknown", "outcome_unknown", "cleanup failed for usage quota", 200, 255, []string{"Check the workspace", "cleanup failed for usage quota", "rex_12345678"}},
 		{"quota", "", "tenant usage quota exceeded", 402, 1, []string{"Switch to TiDBCloud Mode"}},

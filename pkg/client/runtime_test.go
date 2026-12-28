@@ -163,7 +163,11 @@ func TestExecNeverRetriesUnknownOutcome(t *testing.T) {
 }
 
 func TestExecRejectsMalformedProtocolAsUnknown(t *testing.T) {
+	const failure = `{"type":"error","execution_id":"rex_12345678","error_code":"start_failed","message":"failed"}`
 	tests := map[string]string{
+		"empty startup output": `{"type":"started","execution_id":"rex_12345678","data_base64":""}` + "\n" + failure,
+		"empty startup code":   `{"type":"started","execution_id":"rex_12345678","error_code":""}` + "\n" + failure,
+
 		"output before start": `{"type":"stdout","execution_id":"rex_12345678","data_base64":"YQ=="}`,
 		"invalid base64":      `{"type":"started","execution_id":"rex_12345678"}` + "\n" + `{"type":"stdout","execution_id":"rex_12345678","data_base64":"***"}`,
 		"wrong id":            `{"type":"started","execution_id":"rex_12345678"}` + "\n" + `{"type":"exit","execution_id":"rex_other000","exit_code":0,"duration_ms":1}`,
@@ -178,9 +182,16 @@ func TestExecRejectsMalformedProtocolAsUnknown(t *testing.T) {
 				_, _ = fmt.Fprintln(w, body)
 			}))
 			defer server.Close()
-			_, err := New(server.URL, "secret").Exec(t.Context(), ExecRequest{Argv: []string{"true"}}, ExecOptions{})
-			if !IsRuntimeOutcomeUnknown(err) {
-				t.Fatalf("error = %v", err)
+			var startedID string
+			_, err := New(server.URL, "secret").Exec(t.Context(), ExecRequest{Argv: []string{"true"}}, ExecOptions{
+				OnStarted: func(e ExecStarted) error { startedID = e.ExecutionID; return nil },
+			})
+			var unknown *RuntimeOutcomeUnknownError
+			if !errors.As(err, &unknown) || unknown.ExecutionID != startedID {
+				t.Fatalf("started=%q error=%v", startedID, err)
+			}
+			if strings.HasPrefix(name, "empty startup") && startedID != "" {
+				t.Fatalf("invalid started frame triggered callback for %q", startedID)
 			}
 		})
 	}
@@ -443,6 +454,13 @@ func TestExecRejectsOversizedFrame(t *testing.T) {
 func TestExecCorruptStartFailureIsUnknown(t *testing.T) {
 	const valid = `{"type":"error","execution_id":"rex_12345678","error_code":"start_failed","message":"failed"}`
 	for name, frame := range map[string]string{
+		"empty heartbeat message": `{"type":"heartbeat","message":""}` + "\n" + valid,
+		"empty heartbeat cwd":     `{"type":"heartbeat","cwd":""}` + "\n" + valid,
+		"empty heartbeat sandbox": `{"type":"heartbeat","sandbox":""}` + "\n" + valid,
+		"numeric cwd":             strings.Replace(valid, `"message"`, `"cwd":42,"message"`, 1),
+		"null sandbox":            strings.Replace(valid, `"message"`, `"sandbox":null,"message"`, 1),
+		"unknown sandbox":         strings.Replace(valid, `"message"`, `"sandbox":"other","message"`, 1),
+
 		"invalid UTF-8":     strings.Replace(valid, "failed\"}", "bad\xff\"}", 1),
 		"uppercase":         `{"TYPE":"error","EXECUTION_ID":"rex_12345678","ERROR_CODE":"start_failed","MESSAGE":"failed"}`,
 		"mixed case":        strings.Replace(valid, "error_code", "Error_Code", 1),
@@ -545,6 +563,11 @@ func TestExecDependencyAdmission(t *testing.T) {
 		{"duplicate code", 503, `{"code":"upstream_error","code":"PUBLISHED_FS_UNAVAILABLE","error":"oops"}`, "A", "unknown"},
 		{"duplicate reason", 503, `{"error":"oops","code":"PUBLISHED_FS_UNAVAILABLE","\u0065rror":"oops"}`, "A", "unknown"},
 		{"duplicate missing", 404, `{"code":"other","code":"PUBLISHED_FS_NOT_FOUND","error":"gone"}`, "A", "unknown"},
+		{"truncated duplicate", 404, `{"code":"other","code":"PUBLISHED_FS_NOT_FOUND"`, "A", "unknown"},
+		{"truncated escaped key", 404, `{"code":"other","\u0063ode"`, "A", "unknown"},
+		{"truncated UTF-8 after duplicate", 404, `{"code":"other","code":"` + "\xe7\xbc", "A", "unknown"},
+		{"truncated UTF-8", 404, `{"code":"` + "\xe7\xbc", "A", "disabled"},
+		{"truncated missing", 404, `{"code":"other"`, "A", "disabled"},
 		{"trusted", 503, unavailable, "A", "PUBLISHED_FS_UNAVAILABLE"},
 		{"different reason", 503, strings.Replace(unavailable, "published filesystem unavailable", "pool unavailable", 1), "A", "PUBLISHED_FS_UNAVAILABLE"},
 		{"missing version", 404, missing, "A", "PUBLISHED_FS_NOT_FOUND"},

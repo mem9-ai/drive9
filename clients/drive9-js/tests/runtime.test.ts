@@ -440,6 +440,9 @@ describe("runtime exec", () => {
     '"error_code":"start_failed","error\\u005fcode":"start_failed"',
     '"exit_code":null,"error_code":"start_failed"',
     '"duration_ms":null,"error_code":"start_failed"',
+    '"cwd":42,"error_code":"start_failed"',
+    '"sandbox":null,"error_code":"start_failed"',
+    '"sandbox":"other","error_code":"start_failed"',
   ])("rejects ambiguous start evidence: %s", async fields => {
     let calls = 0;
     server.use(http.post("http://localhost:9009/v1/runtime/exec", () => {
@@ -460,6 +463,17 @@ describe("runtime exec", () => {
       [503, '{"code":"upstream_error","code":"PUBLISHED_FS_UNAVAILABLE","error":"oops"}', true, "unknown"],
       [503, '{"error":"oops","code":"PUBLISHED_FS_UNAVAILABLE","\\u0065rror":"oops"}', true, "unknown"],
       [404, '{"code":"other","code":"PUBLISHED_FS_NOT_FOUND","error":"gone"}', true, "unknown"],
+      [404, '{"code":"other","code":"PUBLISHED_FS_NOT_FOUND"', true, "unknown"],
+      [404, '{"code":"other","\\u0063ode"', true, "unknown"],
+      [404, new TextEncoder().encode('{"code":"other","code":"缺').slice(0, -1), true, "unknown"],
+      [404, new TextEncoder().encode('{"code":"缺').slice(0, -1), true, "disabled"],
+      [404, '{"code":"other"', true, "disabled"],
+      [404, '{"code":"other","meta":{"code":"nested"}', true, "disabled"],
+      [404, '{"code":"other","error":"code"', true, "disabled"],
+      [404, '{"code":invalid,"code":"gone"}', true, "disabled"],
+      [404, '{"code":1,bad "code"', true, "disabled"],
+      [404, '{"code":"other","meta":[{"code":"nested"}], "code":', true, "unknown"],
+      [404, '{"code":"other","code":"gone"', false, "disabled"],
       [503, JSON.stringify({ code: "PUBLISHED_FS_UNAVAILABLE", error: 'a "code": {x} [y] \\ path', meta: { code: 2 } }), true, "PUBLISHED_FS_UNAVAILABLE"],
       [503, unavailable, true, "PUBLISHED_FS_UNAVAILABLE"],
       [503, unavailable.replace("published filesystem unavailable", "pool unavailable"), true, "PUBLISHED_FS_UNAVAILABLE"],
