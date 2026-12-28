@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -60,6 +61,13 @@ func TestAdminSetPublishVisibilityValidation(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unexpected HTTP request") }))
 	defer ts.Close()
 	c := New(ts.URL, "")
+	var nilCtx context.Context
+	if _, err := c.AdminPublishTenant(nilCtx, "fs_1", "pub", "priv"); err == nil || errors.Is(err, ErrPublishOutcomeUnknown) {
+		t.Errorf("expected local nil context error, got %v", err)
+	}
+	if _, err := c.AdminSetPublishVisibility(nilCtx, "fs_1", "region", "pub", "priv"); err == nil || errors.Is(err, ErrPublishOutcomeUnknown) {
+		t.Errorf("expected local nil context error, got %v", err)
+	}
 	for _, v := range []string{"", "org", "REGION", "region ", "public"} {
 		if _, err := c.AdminSetPublishVisibility(t.Context(), "fs_1", v, "pub", "priv"); err == nil {
 			t.Errorf("accepted %q", v)
@@ -199,5 +207,69 @@ func TestAdminPublishTenantRedactsEchoedCredentials(t *testing.T) {
 		if !errors.As(err, &status) || !errors.Is(err, ErrPublishOutcomeUnknown) || strings.Contains(err.Error()+status.Code+status.Message, "-example") {
 			t.Error("missing status or credential leak")
 		}
+	}
+}
+
+func TestAdminPublishTenantTransportRedaction(t *testing.T) {
+	for _, bodyRead := range []bool{false, true} {
+		c := New("https://drive9.example.com", "")
+		c.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			cause := fmt.Errorf("malformed response: %s %s: %w", r.Header.Get("X-TiDBCloud-Public-Key"), r.Header.Get("X-TiDBCloud-Private-Key"), context.Canceled)
+			if !bodyRead {
+				return nil, cause
+			}
+			reader, writer := io.Pipe()
+			_ = writer.CloseWithError(cause)
+			return &http.Response{StatusCode: http.StatusOK, Body: reader}, nil
+		})
+		_, err := c.AdminPublishTenant(t.Context(), "fs_1", " public-example ", " private-example ")
+		if !errors.Is(err, ErrPublishOutcomeUnknown) || !errors.Is(err, context.Canceled) {
+			t.Fatal("lost outcome or cancellation cause")
+		}
+		if strings.Contains(err.Error(), "-example") {
+			t.Errorf("credential in transport error (body read=%v)", bodyRead)
+		}
+	}
+}
+
+func TestAdminSetPublishVisibilityDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		deadline, wait time.Duration
+		want           error
+	}{
+		{"default", 0, time.Minute, context.DeadlineExceeded},
+		{"shorter", time.Second, time.Second, context.DeadlineExceeded},
+		{"longer", 2 * time.Minute, 2 * time.Minute, context.DeadlineExceeded},
+		{"cancel", 0, time.Second, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if tc.deadline != 0 {
+					var stop context.CancelFunc
+					ctx, stop = context.WithTimeout(ctx, tc.deadline)
+					defer stop()
+				}
+				if tc.want == context.Canceled {
+					time.AfterFunc(tc.wait, cancel)
+				}
+				c := New("https://drive9.example.com", "")
+				c.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if _, ok := r.Context().Deadline(); !ok {
+						t.Fatal("publication request has no deadline")
+					}
+					reader, writer := io.Pipe()
+					context.AfterFunc(r.Context(), func() { _ = writer.CloseWithError(r.Context().Err()) })
+					return &http.Response{StatusCode: http.StatusOK, Body: reader}, nil
+				})
+				start := time.Now()
+				_, err := c.AdminSetPublishVisibility(ctx, "fs_1", "region", "pub", "priv")
+				if !errors.Is(err, ErrPublishOutcomeUnknown) || !errors.Is(err, tc.want) || time.Since(start) != tc.wait {
+					t.Fatalf("after %s got %v, want unknown outcome and %v after %s", time.Since(start), err, tc.want, tc.wait)
+				}
+			})
+		})
 	}
 }

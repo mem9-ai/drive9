@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type AdminTenant struct {
@@ -233,15 +234,28 @@ func (c *Client) AdminGetTenant(ctx context.Context, query QuotaRequest) (*Admin
 // ErrPublishOutcomeUnknown means callers should read the tenant before retrying.
 var ErrPublishOutcomeUnknown = errors.New("publication outcome unknown")
 
+const defaultAdminPublicationTimeout = time.Minute
+
+// Preserve error matching without displaying credentials echoed by the transport.
+type publicationTransportError struct {
+	message string
+	cause   error
+}
+
+func (e *publicationTransportError) Error() string { return e.message }
+func (e *publicationTransportError) Unwrap() error { return e.cause }
+
 var publishTenantID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 
 // AdminPublishTenant permanently publishes a Shared Live filesystem as read-only.
 // Repeating the call preserves the current visibility.
+// Without a caller deadline the request times out after one minute.
 func (c *Client) AdminPublishTenant(ctx context.Context, tenantID, publicKey, privateKey string) (*AdminTenant, error) {
 	return c.postTenantPublication(ctx, tenantID, "", publicKey, privateKey)
 }
 
 // AdminSetPublishVisibility irreversibly expands a published filesystem's visibility to region.
+// Without a caller deadline the request times out after one minute.
 func (c *Client) AdminSetPublishVisibility(ctx context.Context, tenantID, visibility, publicKey, privateKey string) (*AdminTenant, error) {
 	if visibility != "region" {
 		return nil, fmt.Errorf("unsupported visibility %q: only region is supported", visibility)
@@ -259,6 +273,14 @@ func (c *Client) postTenantPublication(ctx context.Context, tenantID, visibility
 	}
 	if err := validateControlPlaneBaseURL(c.baseURL); err != nil {
 		return nil, err
+	}
+	if ctx == nil {
+		return nil, errors.New("nil context")
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultAdminPublicationTimeout)
+		defer cancel()
 	}
 	target := c.baseURL + "/v1/admin/tenants/" + url.PathEscape(tenantID) + "/publish"
 	body := "{}"
@@ -278,9 +300,14 @@ func (c *Client) postTenantPublication(ctx context.Context, tenantID, visibility
 	// Never attach the tenant bearer or forward control-plane credentials on redirects.
 	hc := *c.httpClient
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	redact := strings.NewReplacer(privateKey, "<redacted>", publicKey, "<redacted>")
+	transportError := func(err error) error {
+		safe := &publicationTransportError{message: redact.Replace(err.Error()), cause: err}
+		return fmt.Errorf("%w: %w", ErrPublishOutcomeUnknown, safe)
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrPublishOutcomeUnknown, err)
+		return nil, transportError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
@@ -288,7 +315,6 @@ func (c *Client) postTenantPublication(ctx context.Context, tenantID, visibility
 		// Proxies may echo request headers in error responses.
 		var status *StatusError
 		if errors.As(err, &status) {
-			redact := strings.NewReplacer(privateKey, "<redacted>", publicKey, "<redacted>")
 			status.Message = redact.Replace(status.Message)
 			status.Code = redact.Replace(status.Code)
 		}
@@ -299,7 +325,7 @@ func (c *Client) postTenantPublication(ctx context.Context, tenantID, visibility
 	}
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrPublishOutcomeUnknown, err)
+		return nil, transportError(err)
 	}
 	var out AdminTenant
 	if err := json.Unmarshal(raw, &out); err != nil {
