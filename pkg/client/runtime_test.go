@@ -164,7 +164,18 @@ func TestExecNeverRetriesUnknownOutcome(t *testing.T) {
 
 func TestExecRejectsMalformedProtocolAsUnknown(t *testing.T) {
 	const failure = `{"type":"error","execution_id":"rex_12345678","error_code":"start_failed","message":"failed"}`
+	const started = `{"type":"started","execution_id":"rex_12345678"}` + "\n"
+	const exit = `{"type":"exit","execution_id":"rex_12345678","exit_code":0,"duration_ms":1}`
 	tests := map[string]string{
+		"empty error ID":       strings.Replace(failure, "rex_12345678", "", 1),
+		"empty stdout message": started + `{"type":"stdout","execution_id":"rex_12345678","data_base64":"YQ==","message":""}` + "\n" + exit,
+		"empty stderr code":    started + `{"type":"stderr","execution_id":"rex_12345678","data_base64":"YQ==","error_code":""}` + "\n" + exit,
+		"empty exit output":    started + strings.Replace(exit, "}", `,"data_base64":""}`, 1),
+		"empty exit message":   started + strings.Replace(exit, "}", `,"message":""}`, 1),
+		"empty exit code":      started + strings.Replace(exit, "}", `,"error_code":""}`, 1),
+		"BOM only":             started + "\ufeff\n" + exit,
+		"BOM before failure":   started + "\ufeff" + failure,
+
 		"empty startup output": `{"type":"started","execution_id":"rex_12345678","data_base64":""}` + "\n" + failure,
 		"empty startup code":   `{"type":"started","execution_id":"rex_12345678","error_code":""}` + "\n" + failure,
 
@@ -183,9 +194,14 @@ func TestExecRejectsMalformedProtocolAsUnknown(t *testing.T) {
 			}))
 			defer server.Close()
 			var startedID string
+			var output bytes.Buffer
 			_, err := New(server.URL, "secret").Exec(t.Context(), ExecRequest{Argv: []string{"true"}}, ExecOptions{
+				Stdout: &output, Stderr: &output,
 				OnStarted: func(e ExecStarted) error { startedID = e.ExecutionID; return nil },
 			})
+			if output.Len() != 0 {
+				t.Fatalf("delivered invalid output: %q", output.Bytes())
+			}
 			var unknown *RuntimeOutcomeUnknownError
 			if !errors.As(err, &unknown) || unknown.ExecutionID != startedID {
 				t.Fatalf("started=%q error=%v", startedID, err)

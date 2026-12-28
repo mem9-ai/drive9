@@ -300,6 +300,39 @@ describe("runtime exec", () => {
     type: "error", execution_id: "rex_12345678", error_code: code, message: "failed",
   }) + "\n";
   it.each([
+    ["BOM on error", "\uFEFF" + failure("start_failed")],
+    ["BOM on last line", "\uFEFF" + failure("start_failed").trimEnd()],
+    ["BOM-only line", "\uFEFF\n" + exit],
+    ["padded BOM", " \uFEFF \n" + failure("start_failed")],
+    ["stdout cwd", '{"type":"stdout","execution_id":"rex_12345678","data_base64":"YQ==","cwd":42}\n' + exit],
+    ["stderr sandbox", '{"type":"stderr","execution_id":"rex_12345678","data_base64":"YQ==","sandbox":null}\n' + exit],
+    ["exit sandbox", exit.replace("}", ',"sandbox":false}')],
+    ["exit cwd", exit.replace("}", ',"cwd":{}}')],
+  ])("rejects %s before trusting a terminal result", async (_, tail) => {
+    const output = vi.fn();
+    const mock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(started + tail,
+      { headers: { "Content-Type": "application/x-ndjson" } }));
+    try {
+      await expect(new Client("http://localhost:9009", "test-key").exec({ command: "true" },
+        { onStdout: output, onStderr: output }))
+        .rejects.toMatchObject({ name: "RuntimeOutcomeUnknownError", executionId: "rex_12345678" });
+      expect(output).not.toHaveBeenCalled();
+      expect(mock).toHaveBeenCalledTimes(1);
+    } finally {
+      mock.mockRestore();
+    }
+  });
+
+  it("allows ordinary blank lines and preserves U+FEFF inside a diagnostic", async () => {
+    const message = "before\uFEFFafter";
+    server.use(http.post("http://localhost:9009/v1/runtime/exec", () => new HttpResponse(
+      started + " \t\r\n" + failure("start_failed").replace('"failed"', JSON.stringify(message)),
+      { headers: { "Content-Type": "application/x-ndjson" } })));
+    await expect(new Client("http://localhost:9009", "test-key").exec({ command: "true" }))
+      .rejects.toMatchObject({ name: "RuntimeStartError", message });
+  });
+
+  it.each([
     ["invalid_request", failure("invalid_request"), true, RuntimeOutcomeUnknownError],
     ["unavailable", failure("unavailable"), false, RuntimeOutcomeUnknownError],
     ["start_failed", '{"type":"stderr","execution_id":"rex_12345678","data_base64":"YQ=="}\n' + failure("start_failed"), true, RuntimeOutcomeUnknownError],
@@ -495,6 +528,9 @@ describe("runtime exec", () => {
       return bytes;
     };
     for (const [status, body, deps, expected] of [
+      [503, "\uFEFF" + unavailable, true, "unknown"],
+      [404, '\uFEFF{"code":"PUBLISHED_FS_NOT_FOUND","error":"gone"}', true, "disabled"],
+      [404, '\uFEFF{"code":"other","code":"PUBLISHED_FS_NOT_FOUND","error":"gone"}', true, "disabled"],
       [404, corrupt('{"code":"other","code":"!"}'), true, "unknown"],
       [404, corrupt('{"code":"!","code":"other"}'), true, "unknown"],
       [404, corrupt('{"code":"PUBLISHED_FS_NOT_FOUND","error":"!"}'), true, "disabled"],

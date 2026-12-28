@@ -588,8 +588,12 @@ func decodeRuntimeWireFrame(line []byte) (runtimeWireFrame, error) {
 			fields["execution_id"] != nil && !validRuntimeExecutionID(frame.ExecutionID)) {
 			return runtimeWireFrame{}, errors.New("invalid exec heartbeat frame")
 		}
+	case "stdout", "stderr", "exit":
+		if fields["error_code"] != nil || fields["message"] != nil || frame.Type == "exit" && fields["data_base64"] != nil {
+			return runtimeWireFrame{}, fmt.Errorf("invalid exec %s payload", frame.Type)
+		}
 	case "error":
-		if hasPayload {
+		if hasPayload || fields["execution_id"] != nil && frame.ExecutionID == "" {
 			return runtimeWireFrame{}, errors.New("invalid exec error payload")
 		}
 	}
@@ -611,13 +615,12 @@ func validateRuntimeFrame(wire runtimeWireFrame, started bool, executionID strin
 			return errors.New("invalid exec started frame")
 		}
 	case "stdout", "stderr":
-		if !started || wire.ExecutionID != executionID || wire.DataBase64 == "" || wire.ExitCode != nil ||
-			wire.DurationMS != nil || wire.ErrorCode != "" || wire.Message != "" {
+		if !started || wire.ExecutionID != executionID || wire.DataBase64 == "" || wire.ExitCode != nil || wire.DurationMS != nil {
 			return errors.New("invalid exec output frame")
 		}
 	case "exit":
-		if !started || wire.ExecutionID != executionID || wire.ExitCode == nil || *wire.ExitCode < 0 || *wire.ExitCode > 255 || wire.DurationMS == nil || *wire.DurationMS < 0 ||
-			wire.DataBase64 != "" || wire.ErrorCode != "" || wire.Message != "" {
+		if !started || wire.ExecutionID != executionID || wire.ExitCode == nil || *wire.ExitCode < 0 || *wire.ExitCode > 255 ||
+			wire.DurationMS == nil || *wire.DurationMS < 0 {
 			return errors.New("invalid exec exit frame")
 		}
 	case "error":

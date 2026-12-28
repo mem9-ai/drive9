@@ -250,7 +250,8 @@ export async function exec(client: RuntimeClient, input: ExecRequest, options: E
   let sandbox: RuntimeSandbox | "" = "";
   try {
     for await (const line of runtimeLines(response.body, options.signal)) {
-      if (line.trim() === "") continue;
+      // JS trim treats U+FEFF as whitespace, unlike Go's bytes.TrimSpace.
+      if (line.trim() === "" && !line.includes("\uFEFF")) continue;
       const wire = parseWireFrame(line);
       const kind = requiredString(wire.type, "frame type");
       validateFrame(wire, kind, executionId);
@@ -380,9 +381,9 @@ function terminalError(wire: WireFrame, started: boolean, sawOutput: boolean): E
 }
 
 function validateFrame(wire: WireFrame, kind: string, executionId: string): void {
-  if ((kind === "started" || kind === "error") &&
-      ((wire.cwd !== undefined && typeof wire.cwd !== "string") ||
-       (wire.sandbox !== undefined && wire.sandbox !== "new" && wire.sandbox !== "warm"))) {
+  if ((wire.cwd !== undefined && typeof wire.cwd !== "string") ||
+      (wire.sandbox !== undefined && typeof wire.sandbox !== "string") ||
+      ((kind === "started" || kind === "error") && wire.sandbox !== undefined && wire.sandbox !== "new" && wire.sandbox !== "warm")) {
     throw new Error(`invalid runtime ${kind} metadata`);
   }
   if (kind === "heartbeat") {
@@ -465,13 +466,13 @@ async function* runtimeLines(stream: ReadableStream<Uint8Array>, signal?: AbortS
         const newline = pending.indexOf(10);
         if (newline < 0) break;
         if (newline > MAX_RUNTIME_FRAME_BYTES) throw new Error(`runtime frame exceeds ${MAX_RUNTIME_FRAME_BYTES} bytes`);
-        yield new TextDecoder("utf-8", { fatal: true }).decode(pending.subarray(0, newline));
+        yield new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(pending.subarray(0, newline));
         pending = pending.slice(newline + 1);
       }
       if (pending.byteLength > MAX_RUNTIME_FRAME_BYTES) throw new Error(`runtime frame exceeds ${MAX_RUNTIME_FRAME_BYTES} bytes`);
     }
     if (pending.byteLength > 0) {
-      yield new TextDecoder("utf-8", { fatal: true }).decode(pending);
+      yield new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(pending);
     }
   } finally {
     if (!complete) void reader.cancel().catch(() => undefined);
@@ -617,10 +618,10 @@ async function readRuntimeJSON(response: Response, checkDuplicates = false): Pro
     reader.releaseLock();
   }
   // Lossy decoding may reveal ambiguity, but only strict decoding can prove rejection.
-  if (checkDuplicates && hasDuplicateRuntimeKeys(new TextDecoder().decode(bytes))) {
+  if (checkDuplicates && hasDuplicateRuntimeKeys(new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes))) {
     throw unknownOutcome("duplicate dependency response field");
   }
-  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)) as unknown;
 }
 
 async function readRuntimeError(response: Response, checkDuplicates = false): Promise<{ code: string; message: string }> {
