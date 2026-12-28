@@ -2262,17 +2262,49 @@ func (w *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		return 0, nil
 	}
 
-	const maxReadFlushRetries = 4
-	var base []byte
+	const (
+		maxOptimisticRetries = 4
+		maxTotalReadAttempts = 12
+	)
+	var (
+		base      []byte
+		lockedBuf *inodeBuf
+	)
+	unlockFlush := func() {
+		if lockedBuf != nil {
+			b := lockedBuf
+			lockedBuf = nil
+			b.flushMu.unlock()
+			if w.cfg.streamingEnabled() {
+				w.mu.Lock()
+				reStream := b.streamReady
+				w.mu.Unlock()
+				if reStream {
+					w.wakeStreaming()
+				}
+			}
+			if w.cfg.Policy == PolicyWriteBack {
+				w.wakeWorkers()
+			}
+		}
+	}
+	defer unlockFlush()
 
-	for attempt := 0; ; attempt++ {
+	for attempt := 0; attempt < maxTotalReadAttempts; attempt++ {
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
 		_, isTemp := w.tempNodes[resolved]
 		buf := w.inodes[resolved]
 
+		if lockedBuf != nil && buf != lockedBuf {
+			w.mu.Unlock()
+			unlockFlush()
+			continue
+		}
+
 		if buf == nil || (!isTemp && !buf.hasDirtyData() && !buf.hasTruncate && !buf.inFlightHasTruncate && !buf.hasPendingSize && !buf.inFlightHasPendingSize) {
 			w.mu.Unlock()
+			unlockFlush()
 			return w.Inner.ReadAt(ctx, resolved, off, dst)
 		}
 
@@ -2306,6 +2338,22 @@ func (w *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 			want := min(int64(len(dst)), logicalSize-off)
 			return w.readLocalOverlayLocked(buf, off, dst[:want], true)
 		}
+
+		// After maxOptimisticRetries concurrent flush invalidations, serialize
+		// briefly on preBuf.flushMu (strict lock order: flushMu before w.mu) so
+		// no concurrent flush or streaming batch can retire preBuf's overlay
+		// while Inner.ReadAt is in flight.
+		if attempt >= maxOptimisticRetries && lockedBuf == nil {
+			w.mu.Unlock()
+			preBuf.flushWaiters.Add(1)
+			lerr := preBuf.flushMu.lock(ctx, w.cfg.commitWaitTimeout())
+			preBuf.flushWaiters.Add(-1)
+			if lerr != nil {
+				return 0, lerr
+			}
+			lockedBuf = preBuf
+			continue
+		}
 		w.mu.Unlock()
 
 		// Mixed read: fetch base bytes from Inner, then overlay dirty ranges (RAM + spill).
@@ -2320,23 +2368,20 @@ func (w *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
 		buf = w.inodes[resolved]
-		sameSnapshot := buf != nil && buf == preBuf && buf.flushGen == preFlushGen
-		if !sameSnapshot && attempt < maxReadFlushRetries && ctx.Err() == nil {
-			// A flush completed (or replaced preBuf with a fresh buffer, e.g. via
-			// metadata-only SetAttr) while Inner.ReadAt was in flight, so base may
-			// predate committed data/shrinks whose overlay spans were already cleared.
+		if buf == nil || buf != preBuf || buf.flushGen != preFlushGen {
+			// A flush or streaming batch retired or replaced preBuf while
+			// Inner.ReadAt was in flight. Never return a known-stale snapshot.
 			w.mu.Unlock()
+			unlockFlush()
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
 			continue
-		}
-		if buf == nil {
-			w.mu.Unlock()
-			copy(dst[:baseN], base[:baseN])
-			return baseN, nil
 		}
 
 		remoteEnd := off + int64(baseN)
 		truncFloor, hasTrunc := buf.effectiveTruncateFloor()
-		if sameSnapshot && preHasTrunc && (!hasTrunc || preTruncFloor < truncFloor) {
+		if preHasTrunc && (!hasTrunc || preTruncFloor < truncFloor) {
 			truncFloor = preTruncFloor
 			hasTrunc = true
 		}
@@ -2360,6 +2405,10 @@ func (w *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		copy(dst[:min(int64(baseN), want)], base[:min(int64(baseN), want)])
 		return w.readLocalOverlayLocked(buf, off, dst[:want], false)
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return 0, inofs.ErrAgain
 }
 
 // readLocalOverlayLocked overlays buf.inFlight then buf.intervals into dst and

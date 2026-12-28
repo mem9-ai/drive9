@@ -383,6 +383,7 @@ func (w *FS) streamFlushBatch(
 			buf.inFlightHasPendingSize = false
 			buf.inFlightPendingSize = 0
 		}
+		buf.flushGen++
 		var (
 			needTruncRefresh bool
 			truncSyncNow     bool

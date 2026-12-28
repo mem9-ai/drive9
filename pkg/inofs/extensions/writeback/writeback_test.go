@@ -2156,3 +2156,218 @@ func TestReadAtPreservesCommittedSuffixAfterFlushAndMetadataBufferReplacement(t 
 		t.Fatal("tail [6144, 8192) mismatch")
 	}
 }
+
+type readHookFS struct {
+	inofs.BaseFS
+	mem         *inofs.MemFS
+	onAfterRead func(call int)
+	readCalls   atomic.Int32
+}
+
+func (h *readHookFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+	n, err := h.mem.ReadAt(ctx, ino, off, dst)
+	call := int(h.readCalls.Add(1))
+	if err == nil && h.onAfterRead != nil {
+		h.onAfterRead(call)
+	}
+	return n, err
+}
+
+func TestReadAtConsistentAcrossSixChunkStreamingInvalidations(t *testing.T) {
+	ctx := context.Background()
+	const chunkSize = 4096
+
+	mem := inofs.NewMemFS()
+	hook := &readHookFS{
+		BaseFS: inofs.BaseFS{Inner: mem},
+		mem:    mem,
+	}
+
+	// Seed 6 aligned chunks of 'A' (24 KiB).
+	seedAttr, sf, err := mem.Create(ctx, inofs.RootIno, "six-chunk-stream.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("seed create: %v", err)
+	}
+	if _, err := sf.WriteAt(ctx, 0, bytes.Repeat([]byte("A"), 6*chunkSize)); err != nil {
+		t.Fatalf("seed write: %v", err)
+	}
+	_ = sf.Release(ctx)
+
+	wb, err := New(hook, Config{
+		Policy:                 PolicyWriteBack,
+		FlushInterval:          time.Hour,
+		FlushDebounce:          time.Hour,
+		MaxSegmentBytes:        chunkSize,
+		StreamingChunkBytes:    chunkSize,
+		StreamingMaxBatchBytes: chunkSize,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+	// Buffer 'B' over chunks 2..6 (offsets [chunkSize, 6*chunkSize)).
+	if _, err := wb.WriteAt(ctx, seedAttr.Ino, chunkSize, bytes.Repeat([]byte("B"), 5*chunkSize)); err != nil {
+		t.Fatalf("WriteAt B: %v", err)
+	}
+
+	// On each of the first 5 Inner.ReadAt calls (right after base copies stale 'A'
+	// bytes), attempt to commit one single streaming chunk of 'B', advancing
+	// flushGen and retiring its overlay. Calls 1..4 succeed and exhaust all 4
+	// optimistic retries; call 5 runs under buf.flushMu so tryLock fails and
+	// ReadAt completes consistently without ever leaking stale 'A' bytes.
+	var (
+		streamed         atomic.Int32
+		blockedByFlushMu atomic.Int32
+	)
+	hook.onAfterRead = func(call int) {
+		if call > 5 {
+			return
+		}
+		wb.mu.Lock()
+		buf := wb.inodes[seedAttr.Ino]
+		wb.mu.Unlock()
+		if buf == nil {
+			return
+		}
+		if !buf.flushMu.tryLock() {
+			blockedByFlushMu.Add(1)
+			return
+		}
+		defer buf.flushMu.unlock()
+		wb.streamFlushBatch(ctx, seedAttr.Ino, buf, chunkSize)
+		streamed.Add(1)
+	}
+
+	got := make([]byte, 6*chunkSize)
+	n, err := wb.ReadAt(ctx, seedAttr.Ino, 0, got)
+	if err != nil || n != len(got) {
+		t.Fatalf("ReadAt across 5 consecutive streaming flushes = (%d, %v), want (%d, nil)", n, err, len(got))
+	}
+	if streamed.Load() != 4 {
+		t.Fatalf("expected 4 optimistic-phase streaming commits during ReadAt, got %d", streamed.Load())
+	}
+	if blockedByFlushMu.Load() != 1 {
+		t.Fatalf("expected 5th ReadAt attempt to serialize on flushMu, got blocked=%d", blockedByFlushMu.Load())
+	}
+	want := append(bytes.Repeat([]byte("A"), chunkSize), bytes.Repeat([]byte("B"), 5*chunkSize)...)
+	if !bytes.Equal(got, want) {
+		for c := range 6 {
+			lo, hi := c*chunkSize, (c+1)*chunkSize
+			if !bytes.Equal(got[lo:hi], want[lo:hi]) {
+				t.Fatalf("chunk %d mismatch: got %q..., want %q...", c+1, got[lo:lo+8], want[lo:lo+8])
+			}
+		}
+	}
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain after ReadAt: %v", err)
+	}
+}
+
+func TestReadAtFailsClosedWhenFlushAndReplaceNeverStabilizes(t *testing.T) {
+	t.Run("CanceledContext", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		hook := &readHookFS{
+			BaseFS: inofs.BaseFS{Inner: mem},
+			mem:    mem,
+		}
+
+		seedAttr, sf, err := mem.Create(ctx, inofs.RootIno, "never-stable-cancel.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		if _, err := sf.WriteAt(ctx, 0, bytes.Repeat([]byte("A"), 8192)); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		_ = sf.Release(ctx)
+
+		wb, err := New(hook, Config{
+			Policy:              PolicyWriteBack,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		if _, err := wb.WriteAt(ctx, seedAttr.Ino, 4096, bytes.Repeat([]byte("B"), 4096)); err != nil {
+			t.Fatalf("WriteAt B: %v", err)
+		}
+
+		// Cancel ctx right after the first stale base read triggers a buffer retirement:
+		// ReadAt must fail closed with context.Canceled instead of returning stale bytes.
+		readCtx, cancel := context.WithCancel(ctx)
+		hook.onAfterRead = func(call int) {
+			if call == 1 {
+				_ = wb.Drain(ctx)
+				cancel()
+			}
+		}
+
+		got := make([]byte, 8192)
+		if _, err := wb.ReadAt(readCtx, seedAttr.Ino, 0, got); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ReadAt with canceled ctx after snapshot invalidation = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("RetryBudgetExhausted", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		hook := &readHookFS{
+			BaseFS: inofs.BaseFS{Inner: mem},
+			mem:    mem,
+		}
+
+		seedAttr, sf, err := mem.Create(ctx, inofs.RootIno, "never-stable-exhaust.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		if _, err := sf.WriteAt(ctx, 0, bytes.Repeat([]byte("A"), 8192)); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		_ = sf.Release(ctx)
+
+		wb, err := New(hook, Config{
+			Policy:              PolicyWriteBack,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		if _, err := wb.WriteAt(ctx, seedAttr.Ino, 4096, bytes.Repeat([]byte("B"), 4096)); err != nil {
+			t.Fatalf("WriteAt B: %v", err)
+		}
+
+		// Repeatedly replace the inodeBuf with a fresh dirty buffer after each
+		// Inner.ReadAt so the snapshot never stabilizes. ReadAt must exhaust its
+		// bounded retry budget and fail closed with inofs.ErrAgain rather than
+		// returning stale 'A' bytes.
+		hook.onAfterRead = func(_ int) {
+			wb.mu.Lock()
+			if old := wb.inodes[seedAttr.Ino]; old != nil {
+				old.intervals.clear()
+				wb.syncBufAccountingLocked(old)
+				fresh := &inodeBuf{
+					flushMu:   newFlushLock(),
+					stageOpID: newStageOpID(),
+				}
+				fresh.intervals.insert(4096, bytes.Repeat([]byte("B"), 4096))
+				wb.inodes[seedAttr.Ino] = fresh
+				wb.syncBufAccountingLocked(fresh)
+			}
+			wb.mu.Unlock()
+		}
+
+		got := make([]byte, 8192)
+		if _, err := wb.ReadAt(ctx, seedAttr.Ino, 0, got); !errors.Is(err, inofs.ErrAgain) {
+			t.Fatalf("ReadAt with perpetually invalidated snapshots = %v, want inofs.ErrAgain", err)
+		}
+	})
+}
