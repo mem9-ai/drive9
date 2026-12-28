@@ -482,7 +482,8 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 			Flags: []visualHelpFlag{
 				{Name: "--server URL", Desc: "server URL; defaults to active context server"},
 				{Name: "--region-code CODE", Desc: "TiDBCloud Mode region code; ignored when --server is set"},
-				{Name: "--tenant-id ID", Desc: "drive9 tenant id for tenant get/delete/set-quota/generate-token"},
+				{Name: "--tenant-id ID", Desc: "drive9 tenant id for tenant get/delete/publish/set-visibility/set-quota/generate-token"},
+				{Name: "--visibility region", Desc: "set-visibility: irreversibly allow eligible consumers across organizations in this region to read a published filesystem"},
 				{Name: "--key-name NAME", Desc: "generate-token: optional key label (default: default)"},
 				{Name: "--ttl DURATION", Desc: "generate-token: optional owner-key lifetime or required scoped-key lifetime"},
 				{Name: "--allow PREFIX:OPS", Desc: "generate-token: repeatable scoped grant; omit for an owner key"},
@@ -510,6 +511,8 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 				{Command: "drive9 admin tenant create --region-code aws-ap-southeast-1 --tidbcloud-public-key <public-key> --tidbcloud-private-key <private-key>", Desc: "create a TiDBCloud Mode tenant"},
 				{Command: "drive9 admin tenant list --region-code aws-ap-southeast-1 --tidbcloud-public-key <public-key> --tidbcloud-private-key <private-key> --json", Desc: "list managed TiDBCloud Mode tenants"},
 				{Command: "drive9 admin tenant get --region-code aws-ap-southeast-1 --tenant-id tnt_xxx --tidbcloud-public-key <public-key> --tidbcloud-private-key <private-key>", Desc: "query TiDBCloud Mode tenant info and quota"},
+				{Command: "drive9 admin tenant publish --tenant-id tnt_xxx", Desc: "permanently publish a Shared Live filesystem as read-only within its organization by default"},
+				{Command: "drive9 admin tenant set-visibility --tenant-id tnt_xxx --visibility region", Desc: "irreversibly expand read access to the region (authorized official organization only)"},
 				{Command: "drive9 admin tenant set-quota --region-code aws-ap-southeast-1 --tenant-id tnt_xxx --max-storage-size 102400 --tidbcloud-spending-limit 10000 --tidbcloud-public-key <public-key> --tidbcloud-private-key <private-key>", Desc: "set TiDBCloud Mode tenant quota"},
 				{Command: "drive9 admin tenant generate-token --region-code aws-ap-southeast-1 --tenant-id tnt_xxx --token-only --tidbcloud-public-key <public-key> --tidbcloud-private-key <private-key>", Desc: "mint a TiDBCloud Mode tenant owner token"},
 				{Command: "drive9 admin tenant events --tenant-id tnt_xxx --all --status failed --tidbcloud-public-key <public-key> --tidbcloud-private-key <private-key>", Desc: "read a filesystem's change event log, failures only"},

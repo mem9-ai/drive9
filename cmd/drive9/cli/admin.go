@@ -47,6 +47,8 @@ func adminTenant(args []string) error {
 		return adminTenantList(args[1:], false)
 	case "get":
 		return adminTenantGet(args[1:])
+	case "publish", "set-visibility":
+		return adminTenantPublication(args[0], args[1:])
 	case "delete":
 		return adminTenantDelete(args[1:])
 	case "set-quota":
@@ -314,7 +316,7 @@ func adminTenantList(args []string, includeQuotaDefault bool) error {
 }
 
 func adminTenantGet(args []string) error {
-	tenantID, server, publicKey, privateKey, asJSON, err := parseAdminTenantIDCommand(args, adminTenantGetUsage())
+	tenantID, server, publicKey, privateKey, asJSON, err := parseAdminTenantIDCommand(args, adminTenantGetUsage(), "get")
 	if err != nil {
 		if errors.Is(err, errHelpRequested{}) {
 			return nil
@@ -355,22 +357,27 @@ func printAdminTenantList(out *client.AdminTenantListResponse, includeQuota bool
 
 func printAdminTenantTable(tenants []client.AdminTenant, includeQuota bool) error {
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	header := "TENANT_ID\tSTATUS\tKIND"
 	if includeQuota {
-		_, _ = fmt.Fprintln(w, quotaTableHeader(true))
-		for _, t := range tenants {
-			_, _ = fmt.Fprintln(w, quotaTableRow(t.TenantID, t.Status, t.Kind, t.Quota, true))
+		header = quotaTableHeader(true)
+	}
+	_, _ = fmt.Fprintln(w, header+"\tPUBLISH_VISIBILITY")
+	for _, t := range tenants {
+		row := t.TenantID + "\t" + t.Status + "\t" + t.Kind
+		if includeQuota {
+			row = quotaTableRow(t.TenantID, t.Status, t.Kind, t.Quota, true)
 		}
-	} else {
-		_, _ = fmt.Fprintln(w, "TENANT_ID\tSTATUS\tKIND")
-		for _, t := range tenants {
-			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\n", t.TenantID, t.Status, t.Kind)
+		visibility := "-"
+		if t.PublishVisibility != nil {
+			visibility = *t.PublishVisibility
 		}
+		_, _ = fmt.Fprintf(w, "%s\t%s\n", row, visibility)
 	}
 	return w.Flush()
 }
 
 func adminTenantDelete(args []string) error {
-	tenantID, server, publicKey, privateKey, asJSON, err := parseAdminTenantIDCommand(args, adminTenantDeleteUsage())
+	tenantID, server, publicKey, privateKey, asJSON, err := parseAdminTenantIDCommand(args, adminTenantDeleteUsage(), "delete")
 	if err != nil {
 		if errors.Is(err, errHelpRequested{}) {
 			return nil
@@ -565,7 +572,7 @@ func parseAdminTenantPoolCommand(args []string, usage string, allowPoolSize bool
 	return req, controlPlane.Server, asJSON, nil
 }
 
-func parseAdminTenantIDCommand(args []string, usage string) (tenantID, server, publicKey, privateKey string, asJSON bool, err error) {
+func parseAdminTenantIDCommand(args []string, usage, action string) (tenantID, server, publicKey, privateKey string, asJSON bool, err error) {
 	serverFlag := ""
 	serverGiven := false
 	regionCodeFlag := ""
@@ -575,6 +582,8 @@ func parseAdminTenantIDCommand(args []string, usage string) (tenantID, server, p
 	privateKeyFlag := ""
 	privateKeyGiven := false
 	tenantGiven := false
+	publication := action == "publish" || action == "set-visibility"
+	visibilityGiven := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "-h", "-help", "--help", "help":
@@ -600,6 +609,14 @@ func parseAdminTenantIDCommand(args []string, usage string) (tenantID, server, p
 			}
 			i++
 			tenantID = args[i]
+			if publication {
+				if tenantGiven {
+					return "", "", "", "", false, fmt.Errorf("--tenant-id may only be specified once")
+				}
+				if tenantID != strings.TrimSpace(tenantID) {
+					return "", "", "", "", false, fmt.Errorf("--tenant-id must not contain surrounding whitespace")
+				}
+			}
 			tenantGiven = true
 		case "--tidbcloud-public-key":
 			if i+1 >= len(args) {
@@ -615,11 +632,32 @@ func parseAdminTenantIDCommand(args []string, usage string) (tenantID, server, p
 			i++
 			privateKeyFlag = args[i]
 			privateKeyGiven = true
+		case "--visibility":
+			if action != "set-visibility" {
+				return "", "", "", "", false, fmt.Errorf("unknown flag %q\n%s", args[i], usage)
+			}
+			if visibilityGiven {
+				return "", "", "", "", false, fmt.Errorf("--visibility may only be specified once")
+			}
+			if i+1 >= len(args) {
+				return "", "", "", "", false, fmt.Errorf("--visibility requires an argument")
+			}
+			i++
+			if args[i] != "region" {
+				return "", "", "", "", false, fmt.Errorf("unsupported --visibility: only region is supported, and it cannot be reverted to org")
+			}
+			visibilityGiven = true
 		case "--json":
 			asJSON = true
 		default:
+			if publication {
+				return "", "", "", "", false, fmt.Errorf("unexpected argument\n%s", usage)
+			}
 			return "", "", "", "", false, fmt.Errorf("unknown flag %q\n%s", args[i], usage)
 		}
+	}
+	if action == "set-visibility" && !visibilityGiven {
+		return "", "", "", "", false, fmt.Errorf("--visibility is required (only region is supported)")
 	}
 	if err := rejectEmptyFlag("server", strings.TrimSpace(serverFlag), serverGiven); err != nil {
 		return "", "", "", "", false, err
@@ -668,6 +706,9 @@ commands:
   tenant create [flags]             create a TiDBCloud Mode tenant
   tenant list [flags]               list TiDBCloud Mode tenants
   tenant get --tenant-id ID         show one tenant and quota
+  tenant publish --tenant-id ID     permanently publish a read-only filesystem (org by default)
+  tenant set-visibility --tenant-id ID --visibility region
+                                   irreversibly allow reads across organizations in this region
   tenant delete --tenant-id ID      delete one tenant
   tenant set-quota --tenant-id ID   set quota for one tenant
   tenant generate-token --tenant-id ID  generate a tenant API key
@@ -729,6 +770,9 @@ commands:
   create [flags]                   create a TiDBCloud Mode tenant
   list [flags]                     list TiDBCloud Mode tenants
   get --tenant-id ID               show one tenant and quota
+  publish --tenant-id ID           permanently publish a read-only filesystem (org by default)
+  set-visibility --tenant-id ID --visibility region
+                                   irreversibly allow reads across organizations in this region
   delete --tenant-id ID            delete one tenant
   set-quota --tenant-id ID         set quota for one tenant
   generate-token --tenant-id ID    generate an owner or fs_scoped API key
@@ -742,7 +786,7 @@ commands:
 flags:
   --server URL                     server URL (default: active context server)
   --region-code CODE               TiDBCloud Mode region code; ignored when --server is set
-  --tenant-id ID                   drive9 tenant id for get/delete/set-quota/extract-config/embedding-config/object-namespace/logs/events/backup
+  --tenant-id ID                   drive9 tenant id for get/publish/set-visibility/delete/set-quota/extract-config/embedding-config/object-namespace/logs/events/backup
   --tidbcloud-public-key KEY       TiDB Cloud public key
   --tidbcloud-private-key KEY      TiDB Cloud private key
   --keyword TEXT                   logs: only lines containing this text
@@ -812,6 +856,8 @@ examples:
 func adminTenantListUsage() string {
 	return `usage: drive9 admin tenant list [flags]
 
+Published tenants show publish_visibility (org or region) when reported by the server.
+
 flags:
   --server URL                     server URL (default: active context server)
   --region-code CODE               TiDBCloud Mode region code; ignored when --server is set
@@ -836,6 +882,7 @@ func adminTenantGetUsage() string {
 	return `usage: drive9 admin tenant get --tenant-id ID [flags]
 
 show one TiDBCloud Mode tenant. The text output includes quota columns.
+Published tenants show publish_visibility (org or region) when reported by the server.
 
 flags:
   --server URL                     server URL (default: active context server)

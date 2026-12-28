@@ -451,6 +451,36 @@ func ExampleClient_tokensAndVault() {
 	_ = owner.DeleteVaultSecret(ctx, "prod-db")
 }
 
+func ExampleClient_publishTenant() {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	c := drive9.New("https://drive9.example.com", "")
+	// Finish writes and unmount writable mounts before permanently publishing.
+	fs, err := c.AdminPublishTenant(ctx, "fs_001", "tidbcloud-public-key", "tidbcloud-private-key")
+	if err != nil {
+		if errors.Is(err, drive9.ErrPublishOutcomeUnknown) {
+			fmt.Println("Check tenant status before retrying")
+		}
+		return
+	}
+	fmt.Println(fs.TenantID, fs.Status)
+}
+
+func ExampleClient_setPublishVisibility() {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	c := drive9.New("https://drive9.example.com", "")
+	// Only an authorized official organization can irreversibly expand access.
+	fs, err := c.AdminSetPublishVisibility(ctx, "fs_001", "region", "tidbcloud-public-key", "tidbcloud-private-key")
+	if err != nil {
+		if errors.Is(err, drive9.ErrPublishOutcomeUnknown) {
+			fmt.Println("Check publish_visibility before retrying")
+		}
+		return
+	}
+	fmt.Println(fs.TenantID, *fs.PublishVisibility)
+}
+
 func ExampleClient_quota() {
 	ctx := context.Background()
 	serverURL := "https://drive9.example.com"
@@ -1078,6 +1108,8 @@ var coveredClientMethods = map[string]bool{
 	"AdminGetTenantLogs":                     true,
 	"AdminListTenantEvents":                  true,
 	"AdminGetTenantPool":                     true,
+	"AdminPublishTenant":                     true,
+	"AdminSetPublishVisibility":              true,
 	"AdminListTenants":                       true,
 	"AdminSetTenantQuota":                    true,
 	"AdminGetTenantExtractConfig":            true,
