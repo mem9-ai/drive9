@@ -20,9 +20,16 @@ func newXattrStore() *xattrStore {
 	}
 }
 
+func isPOSIXACLXattr(name string) bool {
+	return name == "system.posix_acl_access" || name == "system.posix_acl_default"
+}
+
 func (s *xattrStore) Get(ino uint64, name string) ([]byte, error) {
 	if name == "" {
 		return nil, inofs.ErrInvalid
+	}
+	if isPOSIXACLXattr(name) {
+		return nil, inofs.ErrNotSup
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -42,6 +49,9 @@ func (s *xattrStore) Get(ino uint64, name string) ([]byte, error) {
 func (s *xattrStore) Set(ino uint64, name string, value []byte, flags uint32) error {
 	if name == "" {
 		return inofs.ErrInvalid
+	}
+	if isPOSIXACLXattr(name) {
+		return inofs.ErrNotSup
 	}
 	if flags&inofs.XattrCreate != 0 && flags&inofs.XattrReplace != 0 {
 		return inofs.ErrInvalid
@@ -84,6 +94,9 @@ func (s *xattrStore) List(ino uint64) []string {
 func (s *xattrStore) Remove(ino uint64, name string) error {
 	if name == "" {
 		return inofs.ErrInvalid
+	}
+	if isPOSIXACLXattr(name) {
+		return inofs.ErrNotSup
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

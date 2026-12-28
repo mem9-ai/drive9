@@ -1420,3 +1420,240 @@ func TestPublishedOpenPermissionInterrupt(t *testing.T) {
 		}
 	}
 }
+
+func TestAdapterDeletedOpenDirRenameOverwriteAndStop(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS() // No InodePinner -> ensures ReleaseDir runs dirTracker even when a.pinner == nil.
+	pfs := posix.New(mem, posix.Config{SpillDir: t.TempDir()})
+	a := New(pfs, Config{FSName: "drive9-orphan-dir-test"})
+	if err := a.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	var srcOut, dstOut gofuse.EntryOut
+	if st := a.Mkdir(nil, &gofuse.MkdirIn{InHeader: gofuse.InHeader{NodeId: inofs.RootIno}, Mode: 0o755}, "dir1", &srcOut); st != gofuse.OK {
+		t.Fatalf("Mkdir dir1: %v", st)
+	}
+	if st := a.Mkdir(nil, &gofuse.MkdirIn{InHeader: gofuse.InHeader{NodeId: inofs.RootIno}, Mode: 0o755}, "dir2", &dstOut); st != gofuse.OK {
+		t.Fatalf("Mkdir dir2: %v", st)
+	}
+
+	var dirOpen gofuse.OpenOut
+	if st := a.OpenDir(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: dstOut.NodeId}}, &dirOpen); st != gofuse.OK {
+		t.Fatalf("OpenDir dir2: %v", st)
+	}
+	if pfs.OpenHandleCount(dstOut.NodeId) != 1 {
+		t.Fatalf("OpenHandleCount(dir2) = %d, want 1", pfs.OpenHandleCount(dstOut.NodeId))
+	}
+
+	if st := a.Rename(nil, &gofuse.RenameIn{
+		InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+		Newdir:   inofs.RootIno,
+	}, "dir1", "dir2"); st != gofuse.OK {
+		t.Fatalf("Rename dir1 -> dir2: %v", st)
+	}
+
+	// fstat on the open deleted directory must succeed with Nlink == 0 (generic/035).
+	var attrOut gofuse.AttrOut
+	if st := a.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: dstOut.NodeId}}, &attrOut); st != gofuse.OK {
+		t.Fatalf("GetAttr(orphaned dir2) = %v, want OK", st)
+	}
+	if attrOut.Nlink != 0 || attrOut.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		t.Fatalf("orphaned dir2 attr: nlink=%d mode=%#o, want nlink=0 S_IFDIR", attrOut.Nlink, attrOut.Mode)
+	}
+
+	// Closing the directory handle reclaims the orphan so GetAttr returns ENOENT.
+	a.ReleaseDir(&gofuse.ReleaseIn{Fh: dirOpen.Fh})
+	if st := a.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: dstOut.NodeId}}, &attrOut); st != gofuse.ENOENT {
+		t.Fatalf("GetAttr(dir2) after ReleaseDir = %v, want ENOENT", st)
+	}
+	if pfs.OrphanCount() != 0 || pfs.OpenHandleCount(dstOut.NodeId) != 0 {
+		t.Fatalf("after ReleaseDir: orphans=%d handles=%d, want 0, 0", pfs.OrphanCount(), pfs.OpenHandleCount(dstOut.NodeId))
+	}
+
+	// Open another dir, rmdir it, then Stop adapter without ReleaseDir: Stop must release tracked handles cleanly.
+	var d3 gofuse.EntryOut
+	if st := a.Mkdir(nil, &gofuse.MkdirIn{InHeader: gofuse.InHeader{NodeId: inofs.RootIno}, Mode: 0o755}, "dir3", &d3); st != gofuse.OK {
+		t.Fatalf("Mkdir dir3: %v", st)
+	}
+	var d3Open gofuse.OpenOut
+	if st := a.OpenDir(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: d3.NodeId}}, &d3Open); st != gofuse.OK {
+		t.Fatalf("OpenDir dir3: %v", st)
+	}
+	if st := a.Rmdir(nil, &gofuse.InHeader{NodeId: inofs.RootIno}, "dir3"); st != gofuse.OK {
+		t.Fatalf("Rmdir dir3: %v", st)
+	}
+	if st := a.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: d3.NodeId}}, &attrOut); st != gofuse.OK || attrOut.Nlink != 0 {
+		t.Fatalf("GetAttr(rmdir orphan dir3) = (%v, nlink=%d), want (OK, 0)", st, attrOut.Nlink)
+	}
+	if err := a.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if pfs.OpenHandleCount(d3.NodeId) != 0 || pfs.OrphanCount() != 0 {
+		t.Fatalf("after Stop: handles=%d orphans=%d, want 0, 0", pfs.OpenHandleCount(d3.NodeId), pfs.OrphanCount())
+	}
+	// Late ReleaseDir after Stop must be a safe no-op.
+	a.ReleaseDir(&gofuse.ReleaseIn{Fh: d3Open.Fh})
+}
+
+type setAttrCaptureFS struct {
+	inofs.BaseFS
+	mu   sync.Mutex
+	reqs []inofs.SetAttrRequest
+}
+
+func (s *setAttrCaptureFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
+	s.mu.Lock()
+	s.reqs = append(s.reqs, req)
+	s.mu.Unlock()
+	return s.Inner.SetAttr(ctx, ino, req)
+}
+
+func TestAdapterSetAttrTimeNowFlagOrderAndUtimensat(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Verify Adapter checks FATTR_ATIME_NOW/FATTR_MTIME_NOW before GetATime/GetMTime
+	//    when Linux sends FATTR_ATIME|FATTR_ATIME_NOW and FATTR_MTIME|FATTR_MTIME_NOW together.
+	mem := inofs.NewMemFS()
+	capFS := &setAttrCaptureFS{BaseFS: inofs.BaseFS{Inner: mem}}
+	aCap := New(capFS, Config{FSName: "drive9-setattr-cap"})
+	if err := aCap.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = aCap.Stop(ctx) })
+
+	var cOut gofuse.CreateOut
+	if st := aCap.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+		Flags:    uint32(os.O_RDWR | os.O_CREATE),
+		Mode:     0o644,
+	}, "t.txt", &cOut); st != gofuse.OK {
+		t.Fatalf("Create: %v", st)
+	}
+	aCap.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: cOut.NodeId}, Fh: cOut.Fh})
+
+	beforeNow := time.Now().Add(-time.Second)
+	var attrOut gofuse.AttrOut
+	if st := aCap.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: cOut.NodeId},
+			Valid:    gofuse.FATTR_ATIME | gofuse.FATTR_ATIME_NOW | gofuse.FATTR_MTIME | gofuse.FATTR_MTIME_NOW,
+			Atime:    1000,
+			Mtime:    2000,
+		},
+	}, &attrOut); st != gofuse.OK {
+		t.Fatalf("SetAttr(ATIME_NOW|MTIME_NOW): %v", st)
+	}
+
+	if st := aCap.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: cOut.NodeId},
+			Valid:    gofuse.FATTR_ATIME | gofuse.FATTR_MTIME,
+			Atime:    1_650_000_000,
+			Mtime:    1_650_000_123,
+		},
+	}, &attrOut); st != gofuse.OK {
+		t.Fatalf("SetAttr(explicit): %v", st)
+	}
+
+	capFS.mu.Lock()
+	reqs := append([]inofs.SetAttrRequest(nil), capFS.reqs...)
+	capFS.mu.Unlock()
+	if len(reqs) != 2 {
+		t.Fatalf("captured %d SetAttr calls, want 2", len(reqs))
+	}
+	if !reqs[0].AtimeNow || !reqs[0].MtimeNow || reqs[0].Atime == nil || reqs[0].Mtime == nil {
+		t.Fatalf("req[0] lost *_NOW flags: %+v", reqs[0])
+	}
+	if reqs[0].Atime.Before(beforeNow) || reqs[0].Mtime.Before(beforeNow) {
+		t.Fatalf("req[0] used stale wire timestamp instead of time.Now(): atime=%v mtime=%v", reqs[0].Atime, reqs[0].Mtime)
+	}
+	if reqs[1].AtimeNow || reqs[1].MtimeNow || reqs[1].Atime == nil || reqs[1].Mtime == nil {
+		t.Fatalf("req[1] unexpectedly set *_NOW flags: %+v", reqs[1])
+	}
+	if reqs[1].Atime.Unix() != 1_650_000_000 || reqs[1].Mtime.Unix() != 1_650_000_123 {
+		t.Fatalf("req[1] explicit times mismatch: atime=%v mtime=%v", reqs[1].Atime, reqs[1].Mtime)
+	}
+
+	// 2. End-to-end Adapter -> posix.FS (DefaultPermissions=false) generic/087 checks.
+	defUID, defGID := uint32(1000), uint32(1000)
+	pfs := posix.New(inofs.NewMemFS(), posix.Config{
+		SpillDir:           t.TempDir(),
+		DefaultUID:         &defUID,
+		DefaultGID:         &defGID,
+		DefaultPermissions: false,
+	})
+	aPosix := New(pfs, Config{
+		FSName:             "drive9-utimensat-test",
+		DefaultUID:         &defUID,
+		DefaultGID:         &defGID,
+		DefaultPermissions: false,
+	})
+	if err := aPosix.Start(ctx); err != nil {
+		t.Fatalf("Start aPosix: %v", err)
+	}
+	t.Cleanup(func() { _ = aPosix.Stop(ctx) })
+
+	owner := gofuse.Caller{Owner: gofuse.Owner{Uid: 1000, Gid: 1000}}
+	other := gofuse.Caller{Owner: gofuse.Owner{Uid: 1002, Gid: 1002}}
+
+	var pOut gofuse.CreateOut
+	if st := aPosix.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: inofs.RootIno, Caller: owner},
+		Flags:    uint32(os.O_RDWR | os.O_CREATE),
+		Mode:     0o666,
+	}, "u.txt", &pOut); st != gofuse.OK {
+		t.Fatalf("Create u.txt: %v", st)
+	}
+	aPosix.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: pOut.NodeId, Caller: owner}, Fh: pOut.Fh})
+
+	// Non-owner with write perm (0666) + FATTR_ATIME|FATTR_ATIME_NOW|FATTR_MTIME|FATTR_MTIME_NOW -> OK.
+	if st := aPosix.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: pOut.NodeId, Caller: other},
+			Valid:    gofuse.FATTR_ATIME | gofuse.FATTR_ATIME_NOW | gofuse.FATTR_MTIME | gofuse.FATTR_MTIME_NOW,
+		},
+	}, &attrOut); st != gofuse.OK {
+		t.Fatalf("non-owner NOW on 0666 = %v, want OK", st)
+	}
+
+	// Non-owner with write perm (0666) + explicit timestamp -> EPERM.
+	if st := aPosix.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: pOut.NodeId, Caller: other},
+			Valid:    gofuse.FATTR_ATIME | gofuse.FATTR_MTIME,
+			Atime:    1_650_000_000,
+			Mtime:    1_650_000_000,
+		},
+	}, &attrOut); st != gofuse.EPERM {
+		t.Fatalf("non-owner explicit on 0666 = %v, want EPERM", st)
+	}
+
+	// Chmod 0644 -> non-owner NOW returns EACCES, explicit returns EPERM.
+	if st := aPosix.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: pOut.NodeId, Caller: owner},
+			Valid:    gofuse.FATTR_MODE,
+			Mode:     0o644,
+		},
+	}, &attrOut); st != gofuse.OK {
+		t.Fatalf("chmod 0644: %v", st)
+	}
+	if st := aPosix.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: pOut.NodeId, Caller: other},
+			Valid:    gofuse.FATTR_ATIME | gofuse.FATTR_ATIME_NOW | gofuse.FATTR_MTIME | gofuse.FATTR_MTIME_NOW,
+		},
+	}, &attrOut); st != gofuse.EACCES {
+		t.Fatalf("non-owner NOW on 0644 = %v, want EACCES", st)
+	}
+	if st := aPosix.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: pOut.NodeId, Caller: other},
+			Valid:    gofuse.FATTR_MTIME,
+			Mtime:    1_650_000_000,
+		},
+	}, &attrOut); st != gofuse.EPERM {
+		t.Fatalf("non-owner explicit on 0644 = %v, want EPERM", st)
+	}
+}

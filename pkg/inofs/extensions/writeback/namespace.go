@@ -24,18 +24,28 @@ type dentryKey struct {
 }
 
 type dirtyMeta struct {
-	mode        *uint32
-	uid         *uint32
-	gid         *uint32
-	atime       *time.Time
-	mtime       *time.Time
-	ctime       *time.Time
-	killSUIDGID bool
+	mode          *uint32
+	uid           *uint32
+	gid           *uint32
+	atime         *time.Time
+	mtime         *time.Time
+	ctime         *time.Time
+	ctimeExplicit bool
+	atimeNow      bool
+	mtimeNow      bool
+	killSUIDGID   bool
+}
+
+func hasMetaFields(req inofs.SetAttrRequest) bool {
+	return req.Mode != nil || req.UID != nil || req.GID != nil ||
+		req.Atime != nil || req.Mtime != nil || req.Ctime != nil ||
+		req.AtimeNow || req.MtimeNow || req.KillSUIDGID
 }
 
 func (m *dirtyMeta) isEmpty() bool {
 	return m == nil || (m.mode == nil && m.uid == nil && m.gid == nil &&
-		m.atime == nil && m.mtime == nil && m.ctime == nil && !m.killSUIDGID)
+		m.atime == nil && !m.atimeNow && m.mtime == nil && !m.mtimeNow &&
+		(!m.ctimeExplicit || m.ctime == nil) && !m.killSUIDGID)
 }
 
 func (m *dirtyMeta) merge(req inofs.SetAttrRequest, now time.Time) {
@@ -68,15 +78,26 @@ func (m *dirtyMeta) merge(req inofs.SetAttrRequest, now time.Time) {
 	if req.Atime != nil {
 		v := *req.Atime
 		m.atime = &v
+		m.atimeNow = req.AtimeNow
+	} else if req.AtimeNow {
+		v := now
+		m.atime = &v
+		m.atimeNow = true
 	}
 	if req.Mtime != nil {
 		v := *req.Mtime
 		m.mtime = &v
+		m.mtimeNow = req.MtimeNow
+	} else if req.MtimeNow {
+		v := now
+		m.mtime = &v
+		m.mtimeNow = true
 	}
 	if req.Ctime != nil {
 		v := *req.Ctime
 		m.ctime = &v
-	} else {
+		m.ctimeExplicit = true
+	} else if hasMetaFields(req) {
 		v := now
 		m.ctime = &v
 	}
@@ -112,7 +133,11 @@ func (m *dirtyMeta) applyToAttr(attr *inofs.Attr) {
 }
 
 func (m *dirtyMeta) toSetAttrRequest() inofs.SetAttrRequest {
-	req := inofs.SetAttrRequest{KillSUIDGID: m.killSUIDGID}
+	req := inofs.SetAttrRequest{
+		AtimeNow:    m.atimeNow,
+		MtimeNow:    m.mtimeNow,
+		KillSUIDGID: m.killSUIDGID,
+	}
 	if m.mode != nil {
 		v := *m.mode
 		req.Mode = &v
@@ -133,7 +158,7 @@ func (m *dirtyMeta) toSetAttrRequest() inofs.SetAttrRequest {
 		v := *m.mtime
 		req.Mtime = &v
 	}
-	if m.ctime != nil {
+	if m.ctimeExplicit && m.ctime != nil {
 		v := *m.ctime
 		req.Ctime = &v
 	}

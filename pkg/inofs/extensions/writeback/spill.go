@@ -1,6 +1,7 @@
 package writeback
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -19,7 +20,12 @@ import (
 
 /* Spill-to-Disk Store and Refcounted Spill Files */
 
-const spillDiskCheckInterval = time.Second
+const (
+	spillDiskCheckInterval      = time.Second
+	maxSpillWaitTransientErrors = 5
+	spillTransientRetryBase     = 50 * time.Millisecond
+	spillTransientRetryCap      = 500 * time.Millisecond
+)
 
 var errSpillFrozen = errors.New("writeback: spill file frozen")
 
@@ -34,14 +40,21 @@ type spillStore struct {
 
 	seq       atomic.Uint64
 	usedBytes atomic.Int64
+	waiters   atomic.Int32
 
 	lastDiskCheck    atomic.Int64
 	cachedFreeBytes  atomic.Int64
 	cachedTotalBytes atomic.Int64
 	diskSpaceFn      func(string) (int64, int64, error)
 
-	mu     sync.Mutex
-	active map[string]*spillFile
+	mu             sync.Mutex
+	active         map[string]*spillFile
+	closed         bool
+	notify         chan struct{}
+	releaseSeq     uint64
+	flushErr       error
+	flushErrSeq    uint64
+	flushErrSevere bool
 }
 
 func openSpillStore(dir string, maxBytes int64, freeRatio float64, log *zap.Logger) (*spillStore, error) {
@@ -61,6 +74,7 @@ func openSpillStore(dir string, maxBytes int64, freeRatio float64, log *zap.Logg
 		logger:      log,
 		diskSpaceFn: diskutil.SpaceStats,
 		active:      make(map[string]*spillFile),
+		notify:      make(chan struct{}),
 	}, nil
 }
 
@@ -70,6 +84,27 @@ func (s *spillStore) UsedBytes() int64 {
 		return 0
 	}
 	return s.usedBytes.Load()
+}
+
+// HasWaiters reports whether any writer is currently blocked waiting for spill space.
+func (s *spillStore) HasWaiters() bool {
+	return s != nil && s.waiters.Load() > 0
+}
+
+// HighWater reports whether spill usage has crossed the proactive background
+// flush watermark (50% of maxBytes).
+func (s *spillStore) HighWater() bool {
+	if s == nil || s.maxBytes <= 0 {
+		return false
+	}
+	return s.usedBytes.Load() >= s.maxBytes/2
+}
+
+func (s *spillStore) broadcastLocked() {
+	if s.notify != nil {
+		close(s.notify)
+		s.notify = make(chan struct{})
+	}
 }
 
 // checkFreeRatio enforces the configured WriteCacheFreeRatio guard against the
@@ -113,55 +148,188 @@ func (s *spillStore) checkFreeRatio(requiredBytes int64) error {
 	return nil
 }
 
-// checkQuota performs a non-reserving check that n additional bytes fit within
-// WriteCacheSizeMB and WriteCacheFreeRatio.
-func (s *spillStore) checkQuota(n int64) error {
-	if s == nil || n <= 0 {
-		return nil
-	}
-	if s.maxBytes > 0 && s.usedBytes.Load()+n > s.maxBytes {
-		return inofs.ErrNoSpace
-	}
-	return s.checkFreeRatio(n)
+func (s *spillStore) tryReserve(n int64) error {
+	return s.reserveCtx(context.Background(), n, false, nil)
 }
 
-func (s *spillStore) reserve(n int64) error {
+// reserveCtx reserves n bytes of spill quota. When canWait is true and spill
+// capacity is temporarily saturated by in-flight/buffered files, it invokes
+// onWait (waking background flushers) and blocks until space is released, ctx
+// is cancelled, a terminal/persistent remote flush error prevents draining, or
+// the store closes.
+//
+// Fast-fails with inofs.ErrNoSpace when s.closed, n > maxBytes, usedBytes == 0,
+// !canWait, or host disk free ratio is violated.
+func (s *spillStore) reserveCtx(ctx context.Context, n int64, canWait bool, onWait func()) error {
 	if s == nil || n <= 0 {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if err := s.checkFreeRatio(n); err != nil {
 		return err
 	}
+
+	waited := false
+	defer func() {
+		if waited {
+			s.waiters.Add(-1)
+		}
+	}()
+
+	var (
+		initialized    bool
+		seenReleaseSeq uint64
+		seenErrSeq     uint64
+		transientErrs  int
+	)
+
 	for {
-		cur := s.usedBytes.Load()
-		if s.maxBytes > 0 && cur+n > s.maxBytes {
+		var retryBackoff time.Duration
+
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
 			return inofs.ErrNoSpace
 		}
-		if s.usedBytes.CompareAndSwap(cur, cur+n) {
+		cur := s.usedBytes.Load()
+		if s.maxBytes <= 0 || cur+n <= s.maxBytes {
+			s.usedBytes.Store(cur + n)
+			s.mu.Unlock()
 			return nil
 		}
+		if n > s.maxBytes || cur == 0 || !canWait {
+			s.mu.Unlock()
+			return inofs.ErrNoSpace
+		}
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		if !initialized {
+			seenReleaseSeq = s.releaseSeq
+			seenErrSeq = s.flushErrSeq
+			initialized = true
+		} else if s.releaseSeq != seenReleaseSeq {
+			seenReleaseSeq = s.releaseSeq
+			seenErrSeq = s.flushErrSeq
+			transientErrs = 0
+		} else if s.flushErrSeq != seenErrSeq && s.flushErr != nil {
+			err := s.flushErr
+			severe := s.flushErrSevere
+			seenErrSeq = s.flushErrSeq
+			if severe {
+				s.mu.Unlock()
+				return err
+			}
+			transientErrs++
+			if transientErrs >= maxSpillWaitTransientErrors {
+				s.mu.Unlock()
+				return err
+			}
+			retryBackoff = spillTransientRetryBase << (transientErrs - 1)
+			if retryBackoff > spillTransientRetryCap {
+				retryBackoff = spillTransientRetryCap
+			}
+		}
+		if !waited {
+			s.waiters.Add(1)
+			waited = true
+		}
+		ch := s.notify
+		s.mu.Unlock()
+
+		if retryBackoff > 0 {
+			timer := time.NewTimer(retryBackoff)
+			select {
+			case <-ch:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				continue
+			case <-timer.C:
+			case <-ctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return ctx.Err()
+			}
+		}
+
+		if onWait != nil {
+			onWait()
+		}
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+
+		if err := s.checkFreeRatio(n); err != nil {
+			return err
+		}
 	}
+}
+
+func (s *spillStore) recordFlushError(err error, terminal bool) {
+	if s == nil || err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	s.mu.Lock()
+	s.flushErr = err
+	s.flushErrSeq++
+	s.flushErrSevere = terminal
+	if terminal || s.waiters.Load() > 0 {
+		s.broadcastLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *spillStore) clearFlushError() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.flushErr = nil
+	s.flushErrSevere = false
+	s.mu.Unlock()
 }
 
 func (s *spillStore) releaseBytes(n int64) {
 	if s == nil || n <= 0 {
 		return
 	}
-	for {
-		cur := s.usedBytes.Load()
-		next := cur - n
-		if next < 0 {
-			next = 0
-		}
-		if s.usedBytes.CompareAndSwap(cur, next) {
-			return
-		}
+	s.mu.Lock()
+	cur := s.usedBytes.Load()
+	next := cur - n
+	if next < 0 {
+		next = 0
 	}
+	s.usedBytes.Store(next)
+	s.releaseSeq++
+	s.flushErr = nil
+	s.flushErrSevere = false
+	s.broadcastLocked()
+	s.mu.Unlock()
 }
 
 // createFile opens a new refcounted spill file (starting with refcount = 1).
 func (s *spillStore) createFile(ino uint64) (*spillFile, error) {
 	if s == nil {
+		return nil, inofs.ErrNoSpace
+	}
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
 		return nil, inofs.ErrNoSpace
 	}
 	seq := s.seq.Add(1)
@@ -180,6 +348,12 @@ func (s *spillStore) createFile(ino uint64) (*spillFile, error) {
 	sf.refs.Store(1)
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = f.Close()
+		_ = os.Remove(path)
+		return nil, inofs.ErrNoSpace
+	}
 	s.active[name] = sf
 	s.mu.Unlock()
 	return sf, nil
@@ -223,12 +397,15 @@ func (s *spillStore) sweepOrphans() int {
 	return removed
 }
 
-// closeAll forcibly closes and deletes any remaining live spill files during Stop.
+// closeAll forcibly closes and deletes any remaining live spill files during Stop
+// and wakes any blocked reserveCtx waiters with inofs.ErrNoSpace.
 func (s *spillStore) closeAll() {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
+	s.closed = true
+	s.broadcastLocked()
 	files := make([]*spillFile, 0, len(s.active))
 	for _, sf := range s.active {
 		files = append(files, sf)
@@ -317,33 +494,46 @@ func (sf *spillFile) destroy() {
 	}
 }
 
-// append reserves disk quota and appends data at the end of sf, returning the
-// file offset where data was written.
+// append reserves disk quota non-blockingly and appends data at the end of sf,
+// returning the file offset where data was written.
 func (sf *spillFile) append(data []byte) (int64, error) {
 	if len(data) == 0 {
 		return 0, nil
 	}
 	nBytes := int64(len(data))
-	if err := sf.store.reserve(nBytes); err != nil {
+	if err := sf.store.tryReserve(nBytes); err != nil {
 		return 0, err
 	}
+	off, err := sf.appendReserved(data)
+	if err != nil {
+		sf.store.releaseBytes(nBytes)
+		return 0, err
+	}
+	return off, nil
+}
 
+// appendReserved writes data at the end of sf using quota already reserved from
+// sf.store by the caller. On success, quota ownership transfers to sf.quotaBytes
+// (released when sf is destroyed). On error, the caller retains ownership of
+// the reservation.
+func (sf *spillFile) appendReserved(data []byte) (int64, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	nBytes := int64(len(data))
 	sf.mu.Lock()
 	if sf.closed || sf.f == nil || sf.frozen.Load() {
 		sf.mu.Unlock()
-		sf.store.releaseBytes(nBytes)
 		return 0, errSpillFrozen
 	}
 	off := sf.writeOff
 	nw, err := sf.f.WriteAt(data, off)
 	if err != nil {
 		sf.mu.Unlock()
-		sf.store.releaseBytes(nBytes)
 		return 0, fmt.Errorf("write spill %s at %d: %w", sf.name, off, err)
 	}
 	if nw != len(data) {
 		sf.mu.Unlock()
-		sf.store.releaseBytes(nBytes)
 		return 0, io.ErrShortWrite
 	}
 	sf.writeOff = off + nBytes

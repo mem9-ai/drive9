@@ -342,6 +342,12 @@ allow_other = true
 timeout = "45m"
 
 [[case]]
+name = "community/xfstests"
+tier = "daily-fuse"
+no_mount = true
+timeout = "45m"
+
+[[case]]
 name = "community/fsstress"
 tier = "daily-fuse"
 timeout = "15m"
@@ -560,6 +566,12 @@ name = "community/mdworkbench-readonly"
 tier = "daily-bench"
 perf = true
 timeout = "15m"
+
+[[case]]
+name = "juicefs/bench"
+tier = "daily-bench"
+perf = true
+timeout = "20m"
 
 # ---- Daily / Staging `[prod-ext]` cases (skip cleanly when cloud credentials absent) ----
 [[case]]

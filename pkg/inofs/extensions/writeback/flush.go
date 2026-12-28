@@ -73,11 +73,12 @@ func (w *FS) bgLoop(bgCtx context.Context) {
 
 func (w *FS) dispatchBGWork(bgCtx context.Context) {
 	now := time.Now()
+	spillPressure := w.spill != nil && w.spill.HasWaiters()
 
 	// Dispatch temp create batches without blocking dirty-inode uploads.
 	// Use parallel batch slots only when there are multiple full batches ready
 	// so small bursts still coalesce cleanly into a single BatchCreate RPC.
-	if ready := w.countReadyTempNodes(now); ready > 0 {
+	if ready := w.countReadyTempNodes(now, spillPressure); ready > 0 {
 		slots := 1
 		if w.cfg.MaxBatchCreates > 0 && ready >= w.cfg.MaxBatchCreates {
 			slots = min(cap(w.bgBatchSem), (ready+w.cfg.MaxBatchCreates-1)/w.cfg.MaxBatchCreates)
@@ -96,7 +97,7 @@ func (w *FS) dispatchBGWork(bgCtx context.Context) {
 							w.wakeWorkers()
 						}
 					}()
-					err = w.flushTempBatch(bgCtx, w.cfg.MaxBatchCreates, true)
+					err = w.flushTempBatch(bgCtx, w.cfg.MaxBatchCreates, !spillPressure)
 				}()
 			default:
 				break batchDispatch
@@ -105,25 +106,38 @@ func (w *FS) dispatchBGWork(bgCtx context.Context) {
 	}
 
 	// Dispatch ready dirty inodes up to UploadConcurrency without blocking bgLoop.
+	// Under spill backpressure, bypass FlushDebounce and streamReady deferral
+	// and prioritize spilled inodes first so frozen spill files drain quickly.
 	w.mu.Lock()
 	type dirtyCandidate struct {
-		ino uint64
-		buf *inodeBuf
+		ino     uint64
+		buf     *inodeBuf
+		spilled bool
 	}
-	var candidates []dirtyCandidate
+	var spilledCandidates, otherCandidates []dirtyCandidate
 	for ino, buf := range w.inodes {
 		if IsTempIno(ino) || !buf.hasPendingFlush() {
 			continue
 		}
-		if w.cfg.streamingEnabled() && buf.streamReady && buf.streamBackoffUntil.IsZero() && !buf.bypassDebounce {
-			continue
+		isSpilled := buf.activeSpill != nil || buf.intervals.hasSpilled() || buf.inFlight.hasSpilled()
+		if !spillPressure {
+			if w.cfg.streamingEnabled() && buf.streamReady && buf.streamBackoffUntil.IsZero() && !buf.bypassDebounce {
+				continue
+			}
+			if !buf.isReadyForBGFlush(now, w.cfg.FlushDebounce, w.cfg.SpillThresholdBytes) {
+				continue
+			}
 		}
-		if !buf.isReadyForBGFlush(now, w.cfg.FlushDebounce, w.cfg.SpillThresholdBytes) {
-			continue
+		cand := dirtyCandidate{ino: ino, buf: buf, spilled: isSpilled}
+		if isSpilled {
+			spilledCandidates = append(spilledCandidates, cand)
+		} else {
+			otherCandidates = append(otherCandidates, cand)
 		}
-		candidates = append(candidates, dirtyCandidate{ino: ino, buf: buf})
 	}
 	w.mu.Unlock()
+
+	candidates := append(spilledCandidates, otherCandidates...)
 
 	for _, c := range candidates {
 		if bgCtx.Err() != nil {
@@ -162,12 +176,16 @@ func (w *FS) dispatchBGWork(bgCtx context.Context) {
 	}
 }
 
-func (w *FS) countReadyTempNodes(now time.Time) int {
+func (w *FS) countReadyTempNodes(now time.Time, bypassDebounce bool) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	count := 0
 	for tempIno := range w.tempNodes {
 		if _, busy := w.inFlightCreates[tempIno]; busy {
+			continue
+		}
+		if bypassDebounce {
+			count++
 			continue
 		}
 		buf := w.inodes[tempIno]
@@ -383,7 +401,6 @@ type preparedCreate struct {
 	item       inofs.BatchCreateItem
 	tookInline bool
 	metaFolded bool
-	truncGen   uint64
 	metaGen    uint64
 }
 
@@ -489,7 +506,6 @@ func (w *FS) prepareCreateItemLocked(tn *tempNode, allowInline bool) preparedCre
 	if buf == nil {
 		return prep
 	}
-	prep.truncGen = buf.truncGen
 	prep.metaGen = buf.metaGen
 	if buf.meta != nil {
 		if buf.meta.mode != nil {
@@ -506,7 +522,12 @@ func (w *FS) prepareCreateItemLocked(tn *tempNode, allowInline bool) preparedCre
 			prep.item.Mtime = &mt
 			prep.item.MtimeExplicit = true
 		}
-		prep.metaFolded = buf.meta.atime == nil && buf.meta.ctime == nil && !buf.meta.killSUIDGID
+		prep.metaFolded = buf.meta.atime == nil && !buf.meta.atimeNow &&
+			(!buf.meta.ctimeExplicit || buf.meta.ctime == nil) && !buf.meta.killSUIDGID
+	}
+	if !prep.item.MtimeExplicit && buf.hasLastModTime && !buf.lastModTime.IsZero() && buf.lastModTime.UnixMilli() > 0 {
+		mt := buf.lastModTime.Truncate(time.Millisecond)
+		prep.item.Mtime = &mt
 	}
 	// Inline payload in BatchCreate when file is a single contiguous RAM chunk
 	// within the per-segment merge limit (<= 4 MiB) so larger files stream via
@@ -522,6 +543,14 @@ func (w *FS) prepareCreateItemLocked(tn *tempNode, allowInline bool) preparedCre
 			prep.item.Data = segs[0].Data
 			buf.inFlight.insert(0, segs[0].Data)
 			prep.tookInline = true
+			buf.inFlightHasTruncate = buf.hasTruncate
+			buf.inFlightTruncateFloor = buf.truncateFloor
+			buf.inFlightHasPendingSize = buf.hasPendingSize
+			buf.inFlightPendingSize = buf.pendingSize
+			buf.hasTruncate = false
+			buf.truncateFloor = 0
+			buf.hasPendingSize = false
+			buf.pendingSize = 0
 		} else {
 			for _, seg := range segs {
 				buf.intervals.insert(seg.Offset, seg.Data)
@@ -591,11 +620,15 @@ func (w *FS) commitTempBatch(
 		if itemErr != nil {
 			w.failedOps.Add(1)
 			w.recordCommitErr(itemErr)
+			if w.spill != nil {
+				w.spill.recordFlushError(itemErr, !isTransientCommitErr(itemErr))
+			}
 			if firstErr == nil {
 				firstErr = itemErr
 			}
 			if buf != nil && prep.tookInline {
 				buf.intervals.restoreUnder(&buf.inFlight)
+				buf.restoreInFlightTruncateLocked(false)
 				w.syncBufAccountingLocked(buf)
 			}
 			delete(w.inFlightCreates, tn.tempIno)
@@ -624,21 +657,26 @@ func (w *FS) commitTempBatch(
 		if buf != nil {
 			if prep.tookInline {
 				buf.inFlight.clear()
-				if buf.truncGen == prep.truncGen {
-					buf.hasTruncate = false
-					buf.hasPendingSize = false
-				}
+				buf.inFlightHasTruncate = false
+				buf.inFlightTruncateFloor = 0
+				buf.inFlightHasPendingSize = false
+				buf.inFlightPendingSize = 0
 				w.syncBufAccountingLocked(buf)
 			}
-			if prep.metaFolded && buf.metaGen == prep.metaGen {
-				buf.meta = nil
+			if prep.metaFolded && buf.metaGen == prep.metaGen && buf.meta != nil {
+				mtimeHonored := !prep.item.MtimeExplicit || prep.item.Mtime == nil ||
+					attr.Mtime.Truncate(time.Millisecond).Equal(prep.item.Mtime.Truncate(time.Millisecond))
+				if mtimeHonored {
+					buf.meta = nil
+				} else {
+					mt := *prep.item.Mtime
+					buf.meta = &dirtyMeta{mtime: &mt, mtimeNow: buf.meta.mtimeNow}
+				}
 			}
 			delete(w.inodes, tn.tempIno)
 			if buf.hasPendingFlush() {
 				w.inodes[realIno] = buf
-				if attr.Revision > 0 {
-					updateBufBaseRevisionLocked(buf, attr)
-				}
+				updateBufCommittedAttrLocked(buf, attr)
 				if prep.tookInline || buf.stageOpID == "" {
 					buf.stageOpID = newStageOpID()
 				}
@@ -818,6 +856,43 @@ func stageBatchIdempotencyKey(opID string, batchNum int, final bool) string {
 	return fmt.Sprintf("%s:s%d", opID, batchNum)
 }
 
+func spanRefsCoverRange(refs []spanRef, start, end int64) bool {
+	if end <= start {
+		return true
+	}
+	cursor := start
+	for i := range refs {
+		s := refs[i].start
+		e := s + refs[i].length
+		if e <= cursor {
+			continue
+		}
+		if s > cursor {
+			return false
+		}
+		if e >= end {
+			return true
+		}
+		cursor = e
+	}
+	return cursor >= end
+}
+
+func withWriteCASOpts(ctx context.Context, idem string, mtime *time.Time) context.Context {
+	opts, hasExisting := inofs.WriteCASFrom(ctx)
+	if idem != "" {
+		opts.IdempotencyKey = idem
+	}
+	if mtime != nil {
+		mt := *mtime
+		opts.Mtime = &mt
+	}
+	if !hasExisting && opts.IdempotencyKey == "" && opts.Mtime == nil {
+		return ctx
+	}
+	return inofs.WithWriteCAS(ctx, opts)
+}
+
 func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) error {
 	w.mu.Lock()
 	if !buf.hasPendingFlush() {
@@ -834,13 +909,29 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	hasTruncate := buf.hasTruncate
 	truncateFloor := buf.truncateFloor
 	hasPendingSize := buf.hasPendingSize
+	pendingSize := buf.pendingSize
 	finalSize := buf.effectiveDirtySize()
-	snapTruncGen := buf.truncGen
+
+	// Atomically detach dirty truncate/size state into in-flight fields before
+	// releasing w.mu. Concurrent mutations arriving during remote I/O record
+	// into the clean dirty fields so a committed truncateFloor is never replayed.
+	buf.hasTruncate = false
+	buf.truncateFloor = 0
+	buf.hasPendingSize = false
+	buf.pendingSize = 0
 
 	var pendingMeta *dirtyMeta
 	if !buf.meta.isEmpty() {
 		cp := *buf.meta
 		pendingMeta = &cp
+	}
+	var targetMtime *time.Time
+	if pendingMeta != nil && pendingMeta.mtime != nil {
+		mt := *pendingMeta.mtime
+		targetMtime = &mt
+	} else if buf.hasLastModTime && !buf.lastModTime.IsZero() {
+		mt := buf.lastModTime
+		targetMtime = &mt
 	}
 	snapMetaGen := buf.metaGen
 	snapDirtyGen := buf.dirtyGen
@@ -864,6 +955,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	buf.inFlightHasTruncate = hasTruncate
 	buf.inFlightTruncateFloor = truncateFloor
 	buf.inFlightHasPendingSize = hasPendingSize
+	buf.inFlightPendingSize = pendingSize
 	w.mu.Unlock()
 
 	refsReleased := false
@@ -880,19 +972,25 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	w.cfg.Perf.RecordCommitEnqueue()
 
 	var (
-		err             error
-		committedAttr   inofs.Attr
-		anyRemoteCommit bool
+		err                   error
+		committedAttr         inofs.Attr
+		hasCommittedAttr      bool
+		anyRemoteCommit       bool
+		remoteTruncateApplied bool
+		remoteDataCommitted   bool
+		writeSegsCommitted    bool
+		lastWriteAttr         inofs.Attr
+		lastWriteMtimeSent    *time.Time
 	)
-	if hasTruncate && truncateFloor < finalSize {
+	if hasTruncate && truncateFloor < finalSize && !spanRefsCoverRange(refs, truncateFloor, finalSize) {
 		floor := truncateFloor
 		tAttr, serr := w.Inner.SetAttr(ctx, realIno, inofs.SetAttrRequest{Size: &floor})
 		err = serr
 		if serr == nil {
+			remoteTruncateApplied = true
 			anyRemoteCommit = true
-			if tAttr.Revision > 0 {
-				committedAttr = tAttr
-			}
+			hasCommittedAttr = true
+			committedAttr = tAttr
 		}
 	}
 
@@ -905,55 +1003,73 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	if err == nil {
 		if len(refs) == 0 {
 			if expectedSize != nil {
-				writeCtx := ctx
-				if flightOpID != "" {
-					writeCtx = inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
-						IdempotencyKey: flightOpID,
-					})
-				}
+				writeCtx := withWriteCASOpts(ctx, flightOpID, targetMtime)
 				wAttr, werr := inofs.ForwardWriteSegments(writeCtx, w.Inner, realIno, nil, expectedSize)
 				err = werr
 				if werr == nil {
-					anyRemoteCommit = true
-					if wAttr.Revision > 0 {
-						committedAttr = wAttr
+					remoteDataCommitted = true
+					if hasTruncate {
+						remoteTruncateApplied = true
 					}
+					anyRemoteCommit = true
+					hasCommittedAttr = true
+					committedAttr = wAttr
+					writeSegsCommitted = true
+					lastWriteAttr = wAttr
+					lastWriteMtimeSent = targetMtime
 				}
 			}
 		} else {
 			batchNum := 0
 			err = streamSpanRefBatches(refs, w.flushBatchLimit(), func(segs []inofs.WriteSegment, final bool) error {
 				var exp *int64
+				var batchMtime *time.Time
 				if final {
 					exp = expectedSize
+					batchMtime = targetMtime
 				}
-				writeCtx := ctx
-				if idem := stageBatchIdempotencyKey(flightOpID, batchNum, final); idem != "" {
-					writeCtx = inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
-						IdempotencyKey: idem,
-					})
-				}
+				idem := stageBatchIdempotencyKey(flightOpID, batchNum, final)
+				writeCtx := withWriteCASOpts(ctx, idem, batchMtime)
 				batchNum++
 				wAttr, werr := inofs.ForwardWriteSegments(writeCtx, w.Inner, realIno, segs, exp)
 				if werr == nil {
 					anyRemoteCommit = true
-					if wAttr.Revision > 0 {
-						committedAttr = wAttr
+					hasCommittedAttr = true
+					committedAttr = wAttr
+					if final {
+						writeSegsCommitted = true
+						lastWriteAttr = wAttr
+						lastWriteMtimeSent = batchMtime
 					}
 				}
 				return werr
 			})
+			if err == nil {
+				remoteDataCommitted = true
+				if hasTruncate {
+					remoteTruncateApplied = true
+				}
+			}
 		}
 	}
 
-	if err == nil && pendingMeta != nil {
+	// If WriteSegments carried Mtime and the backend honored it (millisecond
+	// precision), fold Mtime out of pendingMeta so we skip redundant SetAttr
+	// RPCs while remaining compatible with older servers that ignore mtime_ms.
+	if err == nil && writeSegsCommitted && pendingMeta != nil && pendingMeta.mtime != nil && lastWriteMtimeSent != nil {
+		if lastWriteAttr.Mtime.Truncate(time.Millisecond).Equal(lastWriteMtimeSent.Truncate(time.Millisecond)) {
+			pendingMeta.mtime = nil
+			pendingMeta.mtimeNow = false
+		}
+	}
+
+	if err == nil && !pendingMeta.isEmpty() {
 		mAttr, merr := w.Inner.SetAttr(ctx, realIno, pendingMeta.toSetAttrRequest())
 		err = merr
 		if merr == nil {
 			anyRemoteCommit = true
-			if mAttr.Revision > 0 {
-				committedAttr = mAttr
-			}
+			hasCommittedAttr = true
+			committedAttr = mAttr
 		}
 	}
 
@@ -970,13 +1086,29 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		}
 		w.failedOps.Add(1)
 		w.recordCommitErr(err)
+		if w.spill != nil {
+			w.spill.recordFlushError(err, !isTransientCommitErr(err))
+		}
 		w.mu.Lock()
 		hadNewMutations := buf.dirtyGen != snapDirtyGen
-		buf.clearInFlightMetaLocked()
-		buf.intervals.restoreUnder(&buf.inFlight)
+		if remoteDataCommitted {
+			// Data and truncate/size already committed remotely; only trailing
+			// metadata SetAttr failed. Do not re-merge committed segments or
+			// truncate floor underneath newer writes, and advance flushGen so
+			// concurrent mixed ReadAt retries against the updated remote state.
+			buf.inFlight.clear()
+			buf.clearInFlightMetaLocked()
+			buf.flushGen++
+		} else {
+			buf.restoreInFlightTruncateLocked(remoteTruncateApplied)
+			buf.clearInFlightMetaLocked()
+			buf.intervals.restoreUnder(&buf.inFlight)
+		}
 		buf.intervalGen++
+		if hasCommittedAttr {
+			updateBufCommittedAttrLocked(buf, committedAttr)
+		}
 		if committedAttr.Revision > 0 {
-			updateBufBaseRevisionLocked(buf, committedAttr)
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {
 				buf.stagedDirtyGen = 0
@@ -1010,10 +1142,6 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	w.mu.Lock()
 	buf.inFlight.clear()
 	buf.clearInFlightMetaLocked()
-	if buf.truncGen == snapTruncGen {
-		buf.hasTruncate = false
-		buf.hasPendingSize = false
-	}
 	if buf.metaGen == snapMetaGen {
 		buf.meta = nil
 	}
@@ -1035,8 +1163,8 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 			w.syncInoPinLocked(realIno)
 		}
 	} else {
-		if committedAttr.Revision > 0 {
-			updateBufBaseRevisionLocked(buf, committedAttr)
+		if hasCommittedAttr {
+			updateBufCommittedAttrLocked(buf, committedAttr)
 		}
 		buf.stageOpID = newStageOpID()
 		if buf.stagedOnDisk {
@@ -1049,10 +1177,39 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	// Release snapshot spill refs BEFORE returning so spill files are unlinked
 	// and SpilledBytes() reflects 0 immediately upon flush completion.
 	releaseRefs()
+	if w.spill != nil {
+		w.spill.clearFlushError()
+	}
 	if stageToRemove != "" && w.stage != nil {
 		w.stage.RemoveFile(stageToRemove)
 	}
 	return nil
+}
+
+func (w *FS) flushOneSpilledInode(ctx context.Context) (bool, error) {
+	w.mu.Lock()
+	var pick uint64
+	var oldest time.Time
+	for ino, buf := range w.inodes {
+		if buf == nil {
+			continue
+		}
+		if buf.activeSpill == nil && !buf.intervals.hasSpilled() && !buf.inFlight.hasSpilled() {
+			continue
+		}
+		if pick == 0 || buf.lastDirtyAt.Before(oldest) {
+			pick = ino
+			oldest = buf.lastDirtyAt
+		}
+	}
+	w.mu.Unlock()
+	if pick == 0 {
+		return false, nil
+	}
+	if err := w.flushInode(ctx, pick); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (w *FS) flushOneDirtyInode(ctx context.Context) error {

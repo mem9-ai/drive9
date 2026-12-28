@@ -598,8 +598,9 @@ var (
 	_ inofs.FallocateFS = (*FS)(nil)
 	_ inofs.AccessFS    = (*FS)(nil)
 	_ inofs.LseekFS     = (*FS)(nil)
-	_ inofs.CopyRangeFS = (*FS)(nil)
-	_ inofs.DirStreamFS = (*FS)(nil)
+	_ inofs.CopyRangeFS      = (*FS)(nil)
+	_ inofs.DirStreamFS      = (*FS)(nil)
+	_ inofs.DirHandleTracker = (*FS)(nil)
 )
 
 // New constructs a git FS wrapping inner with the provided configuration.

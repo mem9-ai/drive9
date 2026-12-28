@@ -211,6 +211,8 @@ type SetAttrRequest struct {
 	Atime            *time.Time
 	Mtime            *time.Time
 	Ctime            *time.Time
+	AtimeNow         bool
+	MtimeNow         bool
 	ExpectedRevision int64
 	KillSUIDGID      bool
 	ByFH             bool

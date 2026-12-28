@@ -71,7 +71,7 @@ pub async fn batch_stat(
                     "isDir": n.is_dir(),
                     "size": n.size,
                     "revision": n.revision,
-                    "mtime": n.mtime_ns / 1_000_000_000,
+                    "mtime": n.effective_mtime_secs(),
                     "btime": n.btime_ns / 1_000_000_000,
                     "mode": n.wire_mode(),
                     "hasMode": true,
@@ -174,7 +174,7 @@ pub async fn batch_read_small(
                             "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
                             "size": n.size,
                             "revision": n.revision,
-                            "mtime": n.mtime_ns / 1_000_000_000,
+                            "mtime": n.effective_mtime_secs(),
                         }));
                     }
                 }

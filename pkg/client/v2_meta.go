@@ -119,6 +119,7 @@ type V2MetaAttr struct {
 	Size          int64             `json:"size"`
 	Revision      int64             `json:"revision"`
 	Mode          uint32            `json:"mode"`
+	HasMode       bool              `json:"-"`
 	Nlink         uint32            `json:"nlink"`
 	StorageType   string            `json:"storage_type,omitempty"`
 	ContentLayout string            `json:"content_layout,omitempty"`
@@ -126,9 +127,35 @@ type V2MetaAttr struct {
 	ContentType   string            `json:"content_type,omitempty"`
 	Checksum      string            `json:"checksum_sha256,omitempty"`
 	MtimeMs       int64             `json:"mtime_ms"`
+	HasMtimeMs    bool              `json:"-"`
 	CtimeMs       int64             `json:"ctime_ms"`
 	Tags          map[string]string `json:"tags,omitempty"`
 	Virtual       bool              `json:"virtual,omitempty"`
+}
+
+// UnmarshalJSON tracks explicit JSON presence of mode and mtime_ms so
+// explicit zero values (mode 0000 or epoch-zero mtime_ms=0) are distinguished
+// from omitted fields.
+func (a *V2MetaAttr) UnmarshalJSON(data []byte) error {
+	type wireAlias V2MetaAttr
+	var raw struct {
+		wireAlias
+		RawMode    *uint32 `json:"mode"`
+		RawMtimeMs *int64  `json:"mtime_ms"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*a = V2MetaAttr(raw.wireAlias)
+	if raw.RawMode != nil {
+		a.Mode = *raw.RawMode
+		a.HasMode = true
+	}
+	if raw.RawMtimeMs != nil {
+		a.MtimeMs = *raw.RawMtimeMs
+		a.HasMtimeMs = true
+	}
+	return nil
 }
 
 // V2MetaErrorResponse is the JSON error envelope returned by /v2/meta/*
@@ -187,6 +214,7 @@ type V2MetaCapabilities struct {
 	Xattr                bool  `json:"xattr"`
 	Flock                bool  `json:"flock"`
 	CopyRange            bool  `json:"copy_range"`
+	CommitWriteMtime     bool  `json:"commit_write_mtime"`
 }
 
 // V2MetaLookupRequest resolves a single child name or relative path from ParentID.
@@ -466,6 +494,7 @@ type V2MetaCommitWriteRequest struct {
 	UploadID         string        `json:"upload_id,omitempty"`
 	NewSize          int64         `json:"new_size,omitempty"`
 	Slices           []V2MetaSlice `json:"slices,omitempty"`
+	MtimeMs          *int64        `json:"mtime_ms,omitempty"`
 }
 
 // V2MetaSlice maps one uploaded content-addressed block into an extent chunk.
@@ -1462,10 +1491,33 @@ func (c *Client) V2MetaPutPresignedBlock(ctx context.Context, presignedURL strin
 	}
 	body := readPresignedErrorBody(resp)
 	putErr := &presignedPutStatusError{Status: resp.StatusCode, Body: string(body)}
+	var resErr error
 	if resp.StatusCode == http.StatusForbidden {
-		return fmt.Errorf("v2/meta presigned PUT: %w (%w)", putErr, errPresignExpired)
+		resErr = fmt.Errorf("v2/meta presigned PUT: %w (%w)", putErr, errPresignExpired)
+	} else {
+		resErr = fmt.Errorf("v2/meta presigned PUT: %w", putErr)
 	}
-	return fmt.Errorf("v2/meta presigned PUT: %w", putErr)
+	if retryAfter := retryAfterFromHeaders(resp.Header); retryAfter > 0 {
+		return &v2MetaPresignedRetryAfterError{err: resErr, retryAfter: retryAfter}
+	}
+	return resErr
+}
+
+type v2MetaPresignedRetryAfterError struct {
+	err        error
+	retryAfter time.Duration
+}
+
+func (e *v2MetaPresignedRetryAfterError) Error() string {
+	return e.err.Error()
+}
+
+func (e *v2MetaPresignedRetryAfterError) Unwrap() error {
+	return e.err
+}
+
+func (e *v2MetaPresignedRetryAfterError) RetryAfter() time.Duration {
+	return e.retryAfter
 }
 
 /* Transport and Error Decoding Helpers */
@@ -1638,19 +1690,29 @@ func readV2MetaError(resp *http.Response) *V2MetaError {
 }
 
 func isV2MetaRetryableTransportError(ctx context.Context, err error) bool {
-	if ctx.Err() != nil {
+	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) {
 		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.EPIPE) {
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) {
 		return true
 	}
 	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "stream error:") ||
+		strings.Contains(msg, "GOAWAY") ||
+		strings.Contains(msg, "ENHANCE_YOUR_CALM") ||
+		strings.Contains(msg, "INTERNAL_ERROR")
 }
 
 func v2MetaRetryBackoff(attempt int, retryAfter time.Duration) time.Duration {

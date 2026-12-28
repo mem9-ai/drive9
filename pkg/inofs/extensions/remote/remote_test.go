@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -79,8 +81,11 @@ type mockV2Server struct {
 	expirePutOnce     atomic.Int32
 	expireReadGetOnce atomic.Int32
 	failFullBlockGet  atomic.Bool
-	omitHoleExtents   atomic.Bool
-	readPlanTTL       atomic.Int64
+	omitHoleExtents          atomic.Bool
+	ignoreCommitMtime        bool
+	strictLegacyCommitDecode atomic.Bool
+	strictCommit400Calls     atomic.Int32
+	readPlanTTL              atomic.Int64
 	allocWriteCalls   atomic.Int32
 	refreshCalls      atomic.Int32
 	putBlockCalls     atomic.Int32
@@ -150,6 +155,7 @@ func newMockV2Server(t *testing.T) *mockV2Server {
 			MaxBatchCreateBytes:  1024,
 			LookupRelPath:        true,
 			Symlink:              true,
+			CommitWriteMtime:     true,
 		},
 		readDirLimit:  2,
 		readPlanLimit: 2,
@@ -1251,6 +1257,7 @@ func (m *mockV2Server) handleAllocWrite(w http.ResponseWriter, r *http.Request) 
 	if before != nil && before(w, req) {
 		return
 	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n, ok := m.nodes[req.NodeID]
@@ -1380,8 +1387,31 @@ func (m *mockV2Server) handleAllocWriteRefresh(w http.ResponseWriter, r *http.Re
 }
 
 func (m *mockV2Server) handleCommitWrite(w http.ResponseWriter, r *http.Request) {
+	rawBody, _ := io.ReadAll(r.Body)
+	if m.strictLegacyCommitDecode.Load() {
+		// Mirror pre-#665 tidbcloud/fs decodeV2Meta (DisallowUnknownFields without MtimeMs).
+		type legacyCommitWriteReq struct {
+			View             client.V2MetaView    `json:"view,omitempty"`
+			NodeID           string               `json:"node_id"`
+			Mode             string               `json:"mode"`
+			ExpectedRevision int64                `json:"expected_revision"`
+			InlineOffset     int64                `json:"inline_offset,omitempty"`
+			InlineDataBase64 string               `json:"inline_data_base64,omitempty"`
+			UploadID         string               `json:"upload_id,omitempty"`
+			NewSize          int64                `json:"new_size,omitempty"`
+			Slices           []client.V2MetaSlice `json:"slices,omitempty"`
+		}
+		var legacy legacyCommitWriteReq
+		dec := json.NewDecoder(bytes.NewReader(rawBody))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&legacy); err != nil {
+			m.strictCommit400Calls.Add(1)
+			writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, "invalid argument")
+			return
+		}
+	}
 	var req client.V2MetaCommitWriteRequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = json.Unmarshal(rawBody, &req)
 	m.hookMu.RLock()
 	hook := m.onCommitWrite
 	before := m.beforeCommitWrite
@@ -1402,6 +1432,11 @@ func (m *mockV2Server) handleCommitWrite(w http.ResponseWriter, r *http.Request)
 			writeV2Err(w, http.StatusServiceUnavailable, client.V2MetaErrCodeExtentBlockDeleting, 11, "block deleting")
 			return
 		}
+	}
+
+	if req.MtimeMs != nil && *req.MtimeMs < 0 {
+		writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, "negative mtime_ms")
+		return
 	}
 
 	m.mu.Lock()
@@ -1537,6 +1572,12 @@ func (m *mockV2Server) handleCommitWrite(w http.ResponseWriter, r *http.Request)
 	default:
 		writeV2Err(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, "unknown commit mode")
 		return
+	}
+
+	if req.MtimeMs != nil && !m.ignoreCommitMtime {
+		n.mtimeMs = *req.MtimeMs
+	} else {
+		n.mtimeMs = time.Now().UnixMilli()
 	}
 
 	a := m.attrLocked(n)
@@ -3075,9 +3116,14 @@ func TestRemoteBatchCreateNonExclusiveInlineAndExistingFallback(t *testing.T) {
 
 func TestRemoteTransientWriteRetries(t *testing.T) {
 	ctx := context.Background()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	expiredCtx, cancelExpired := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancelExpired()
 
-	// Unit checks on isTransientWriteRetryable classification.
+	// Unit checks on ctx-aware isTransientWriteRetryable classification.
 	for _, status := range []int{
+		http.StatusRequestTimeout,
 		http.StatusTooManyRequests,
 		http.StatusInternalServerError,
 		http.StatusBadGateway,
@@ -3085,22 +3131,102 @@ func TestRemoteTransientWriteRetries(t *testing.T) {
 		http.StatusGatewayTimeout,
 	} {
 		err := &client.V2MetaError{StatusCode: status, Message: "transient"}
-		if !isTransientWriteRetryable(err) {
-			t.Fatalf("expected HTTP %d retryable", status)
+		if !isTransientWriteRetryable(ctx, err) {
+			t.Fatalf("expected V2MetaError HTTP %d retryable", status)
+		}
+		if isTransientWriteRetryable(canceledCtx, err) {
+			t.Fatalf("expected HTTP %d NOT retryable when caller ctx is canceled", status)
+		}
+		putErr := fmt.Errorf("v2/meta presigned PUT: HTTP %d: transient", status)
+		if !isTransientWriteRetryable(ctx, putErr) {
+			t.Fatalf("expected presigned PUT HTTP %d retryable", status)
 		}
 	}
-	for _, err := range []error{io.EOF, io.ErrUnexpectedEOF, syscall.ECONNRESET, syscall.EPIPE} {
-		if !isTransientWriteRetryable(err) {
-			t.Fatalf("expected transport error %v retryable", err)
-		}
+
+	// Per-request DeadlineExceeded is retryable only when caller ctx is still live.
+	perReqTimeout := &url.Error{Op: "Put", URL: "https://s3.invalid/blk", Err: context.DeadlineExceeded}
+	if !isTransientWriteRetryable(ctx, context.DeadlineExceeded) {
+		t.Fatal("expected DeadlineExceeded retryable when ctx.Err()==nil")
 	}
-	for _, err := range []error{
-		context.Canceled,
-		context.DeadlineExceeded,
-		&client.V2MetaError{StatusCode: http.StatusBadRequest, Code: client.V2MetaErrCodeInvalidArgument},
-		&client.V2MetaError{StatusCode: http.StatusForbidden, Code: client.V2MetaErrCodeAccessDenied},
+	var nilCtx context.Context
+	if !isTransientWriteRetryable(nilCtx, context.DeadlineExceeded) {
+		t.Fatal("expected DeadlineExceeded retryable when ctx==nil")
+	}
+	if !isTransientWriteRetryable(ctx, perReqTimeout) {
+		t.Fatal("expected wrapped per-request DeadlineExceeded retryable when ctx.Err()==nil")
+	}
+	if isTransientWriteRetryable(canceledCtx, context.DeadlineExceeded) {
+		t.Fatal("expected DeadlineExceeded NOT retryable when caller ctx is canceled")
+	}
+	if isTransientWriteRetryable(expiredCtx, context.DeadlineExceeded) {
+		t.Fatal("expected DeadlineExceeded NOT retryable when caller ctx deadline exceeded")
+	}
+
+	// S3 XML transient codes (including on HTTP 400 / 409 / 503).
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{
+		{http.StatusBadRequest, "RequestTimeout"},
+		{http.StatusServiceUnavailable, "SlowDown"},
+		{http.StatusInternalServerError, "InternalError"},
+		{http.StatusServiceUnavailable, "ServiceUnavailable"},
+		{http.StatusConflict, "OperationAborted"},
+		{http.StatusBadRequest, "RequestExpired"},
 	} {
-		if isTransientWriteRetryable(err) {
+		err := fmt.Errorf("v2/meta presigned PUT: HTTP %d: <Error><Code>%s</Code><Message>retry</Message></Error>", tc.status, tc.code)
+		if !isTransientWriteRetryable(ctx, err) {
+			t.Fatalf("expected S3 XML %s (HTTP %d) retryable", tc.code, tc.status)
+		}
+	}
+
+	// Transport, socket, net.Error timeout, extent-transient, and HTTP/2 stream resets.
+	for _, err := range []error{
+		io.EOF,
+		io.ErrUnexpectedEOF,
+		syscall.ECONNRESET,
+		syscall.ECONNABORTED,
+		syscall.ECONNREFUSED,
+		syscall.EPIPE,
+		&net.DNSError{Err: "i/o timeout", IsTimeout: true},
+		&client.V2MetaError{StatusCode: http.StatusConflict, Code: client.V2MetaErrCodeCompactRequired},
+		errors.New("v2/meta presigned PUT: stream error: stream ID 7; INTERNAL_ERROR; received from peer"),
+		errors.New("http2: server sent GOAWAY and closed the connection"),
+		errors.New("stream error: stream ID 3; ENHANCE_YOUR_CALM"),
+		errors.New("http2: INTERNAL_ERROR"),
+	} {
+		if !isTransientWriteRetryable(ctx, err) {
+			t.Fatalf("expected transient error %v retryable", err)
+		}
+	}
+
+	// Non-retryable errors: context.Canceled and permanent 4xx statuses (without transient S3 XML code).
+	nonRetryable := []error{
+		context.Canceled,
+		errors.New("v2/meta presigned PUT: HTTP 400: <Error><Code>InvalidArgument</Code></Error>"),
+		errors.New("v2/meta presigned PUT: HTTP 401: Unauthorized"),
+		errors.New("v2/meta presigned PUT: HTTP 403: <Error><Code>AccessDenied</Code></Error> (presigned URL expired)"),
+		errors.New("v2/meta presigned PUT: HTTP 404: <Error><Code>NoSuchBucket</Code></Error>"),
+		errors.New("v2/meta presigned PUT: HTTP 409: conflict"),
+		errors.New("v2/meta presigned PUT: HTTP 412: precondition failed"),
+		errors.New("v2/meta presigned PUT: HTTP 422: unprocessable"),
+	}
+	for _, status := range []int{
+		http.StatusBadRequest,
+		http.StatusUnauthorized,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusConflict,
+		http.StatusPreconditionFailed,
+		http.StatusUnprocessableEntity,
+	} {
+		nonRetryable = append(nonRetryable, &client.V2MetaError{
+			StatusCode: status,
+			Code:       client.V2MetaErrCodeInvalidArgument,
+		})
+	}
+	for _, err := range nonRetryable {
+		if isTransientWriteRetryable(ctx, err) {
 			t.Fatalf("expected error %v NOT retryable", err)
 		}
 	}
@@ -5021,14 +5147,14 @@ func TestRemoteBatchCreateDeferredMtime(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit_mtime_issues_post_write_setattr", func(t *testing.T) {
+	t.Run("explicit_mtime_folds_into_commit_write_without_extra_setattr", func(t *testing.T) {
 		srv := newMockV2Server(t)
 		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
 
 		var (
-			mu          sync.Mutex
-			batchReqs   []client.V2MetaBatchCreateRequest
-			setAttrReqs []client.V2MetaSetAttrRequest
+			mu         sync.Mutex
+			batchReqs  []client.V2MetaBatchCreateRequest
+			commitReqs []client.V2MetaCommitWriteRequest
 		)
 		srv.hookMu.Lock()
 		srv.onBatchCreate = func(req client.V2MetaBatchCreateRequest) {
@@ -5037,16 +5163,8 @@ func TestRemoteBatchCreateDeferredMtime(t *testing.T) {
 			mu.Unlock()
 		}
 		srv.onCommitWrite = func(req client.V2MetaCommitWriteRequest) {
-			// Simulate production commit-write overwriting mtime with server clock.
-			srv.mu.Lock()
-			if n, ok := srv.nodes[req.NodeID]; ok {
-				n.mtimeMs = time.Now().UnixMilli()
-			}
-			srv.mu.Unlock()
-		}
-		srv.onSetAttr = func(req client.V2MetaSetAttrRequest) {
 			mu.Lock()
-			setAttrReqs = append(setAttrReqs, req)
+			commitReqs = append(commitReqs, req)
 			mu.Unlock()
 		}
 		srv.hookMu.Unlock()
@@ -5076,7 +5194,7 @@ func TestRemoteBatchCreateDeferredMtime(t *testing.T) {
 			t.Fatalf("captured batch-create requests = %+v, want 1 item", batchReqs)
 		}
 		wireMtime := batchReqs[0].Items[0].MtimeMs
-		capturedSetAttrs := append([]client.V2MetaSetAttrRequest(nil), setAttrReqs...)
+		capturedCommits := append([]client.V2MetaCommitWriteRequest(nil), commitReqs...)
 		mu.Unlock()
 
 		if wireMtime == nil || *wireMtime != explicitMtime.UnixMilli() {
@@ -5085,11 +5203,11 @@ func TestRemoteBatchCreateDeferredMtime(t *testing.T) {
 		if got := srv.extentCommitCalls.Load(); got != 1 {
 			t.Fatalf("extentCommitCalls = %d, want 1", got)
 		}
-		if got := srv.setAttrCalls.Load(); got != 1 {
-			t.Fatalf("setAttrCalls = %d, want 1 for explicit mtime", got)
+		if len(capturedCommits) != 1 || capturedCommits[0].MtimeMs == nil || *capturedCommits[0].MtimeMs != explicitMtime.UnixMilli() {
+			t.Fatalf("captured commit-write requests = %+v, want 1 with MtimeMs=%d", capturedCommits, explicitMtime.UnixMilli())
 		}
-		if len(capturedSetAttrs) != 1 || capturedSetAttrs[0].MtimeMs == nil || *capturedSetAttrs[0].MtimeMs != explicitMtime.UnixMilli() {
-			t.Fatalf("captured SetAttr requests = %+v, want 1 with MtimeMs=%d", capturedSetAttrs, explicitMtime.UnixMilli())
+		if got := srv.setAttrCalls.Load(); got != 0 {
+			t.Fatalf("setAttrCalls = %d, want 0 when commit-write honors mtime_ms", got)
 		}
 		if got := results[0].Attr.Mtime.UnixMilli(); got != explicitMtime.UnixMilli() {
 			t.Fatalf("returned attr Mtime = %d, want %d", got, explicitMtime.UnixMilli())
@@ -5099,6 +5217,52 @@ func TestRemoteBatchCreateDeferredMtime(t *testing.T) {
 		n, err := rfs.ReadAt(ctx, results[0].Attr.Ino, 0, buf)
 		if err != nil || n != len(payload) || !bytes.Equal(buf, payload) {
 			t.Fatalf("ReadAt deferred-explicit.bin = (%d, %v), want %d matching bytes", n, err, len(payload))
+		}
+	})
+
+	t.Run("explicit_mtime_falls_back_to_setattr_on_legacy_server", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		srv.ignoreCommitMtime = true
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		var (
+			mu          sync.Mutex
+			setAttrReqs []client.V2MetaSetAttrRequest
+		)
+		srv.hookMu.Lock()
+		srv.onSetAttr = func(req client.V2MetaSetAttrRequest) {
+			mu.Lock()
+			setAttrReqs = append(setAttrReqs, req)
+			mu.Unlock()
+		}
+		srv.hookMu.Unlock()
+
+		payload := bytes.Repeat([]byte("C"), 96)
+		explicitMtime := time.UnixMilli(1690000654321)
+		results, err := rfs.BatchCreate(ctx, []inofs.BatchCreateItem{{
+			ParentIno:     inofs.RootIno,
+			Name:          "deferred-legacy.bin",
+			Kind:          inofs.KindRegular,
+			Mode:          0o644,
+			Exclusive:     true,
+			Data:          payload,
+			Mtime:         &explicitMtime,
+			MtimeExplicit: true,
+		}})
+		if err != nil || len(results) != 1 || results[0].Err != nil {
+			t.Fatalf("BatchCreate legacy = (%+v, %v)", results, err)
+		}
+		if got := srv.setAttrCalls.Load(); got != 1 {
+			t.Fatalf("setAttrCalls = %d, want 1 fallback when server ignores commit-write mtime_ms", got)
+		}
+		mu.Lock()
+		capturedSetAttrs := append([]client.V2MetaSetAttrRequest(nil), setAttrReqs...)
+		mu.Unlock()
+		if len(capturedSetAttrs) != 1 || capturedSetAttrs[0].MtimeMs == nil || *capturedSetAttrs[0].MtimeMs != explicitMtime.UnixMilli() {
+			t.Fatalf("captured SetAttr requests = %+v, want 1 with MtimeMs=%d", capturedSetAttrs, explicitMtime.UnixMilli())
+		}
+		if got := results[0].Attr.Mtime.UnixMilli(); got != explicitMtime.UnixMilli() {
+			t.Fatalf("returned attr Mtime = %d, want %d", got, explicitMtime.UnixMilli())
 		}
 	})
 }
@@ -5228,5 +5392,873 @@ func TestRemoteOpMetricClassification(t *testing.T) {
 	counts = takeCounts()
 	if counts["mutation"] != 1 || counts["write"] != 0 {
 		t.Fatalf("Unlink ops = %v, want mutation=1 write=0", counts)
+	}
+}
+
+func TestRemoteCommitWriteMtimePropagation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("replace_inline_patch_inline_and_patch_extent", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		var (
+			mu         sync.Mutex
+			commitReqs []client.V2MetaCommitWriteRequest
+		)
+		srv.hookMu.Lock()
+		srv.onCommitWrite = func(req client.V2MetaCommitWriteRequest) {
+			mu.Lock()
+			commitReqs = append(commitReqs, req)
+			mu.Unlock()
+		}
+		srv.hookMu.Unlock()
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "mtime-file.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		// 1. replace_inline propagates millisecond-precision MtimeMs and returns matching Attr.Mtime.
+		mt1 := time.UnixMilli(1700000111222)
+		payload1 := []byte("hello-inline")
+		sz1 := int64(len(payload1))
+		got1, err := rfs.WriteSegments(
+			inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt1}),
+			attr.Ino,
+			[]inofs.WriteSegment{{Offset: 0, Data: payload1}},
+			&sz1,
+		)
+		if err != nil {
+			t.Fatalf("replace_inline WriteSegments: %v", err)
+		}
+		if got1.Mtime.UnixMilli() != mt1.UnixMilli() {
+			t.Fatalf("replace_inline attr.Mtime = %d, want %d", got1.Mtime.UnixMilli(), mt1.UnixMilli())
+		}
+
+		// 2. patch_inline propagates millisecond-precision MtimeMs and returns matching Attr.Mtime.
+		mt2 := time.UnixMilli(1700000222333)
+		got2, err := rfs.WriteSegments(
+			inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt2}),
+			attr.Ino,
+			[]inofs.WriteSegment{{Offset: 6, Data: []byte("PATCH!")}},
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("patch_inline WriteSegments: %v", err)
+		}
+		if got2.Mtime.UnixMilli() != mt2.UnixMilli() {
+			t.Fatalf("patch_inline attr.Mtime = %d, want %d", got2.Mtime.UnixMilli(), mt2.UnixMilli())
+		}
+
+		// 3. patch_extent (> InlineThreshold 64) propagates MtimeMs and returns matching Attr.Mtime.
+		mt3 := time.UnixMilli(1700000333444)
+		payload3 := bytes.Repeat([]byte("E"), 96)
+		sz3 := int64(len(payload3))
+		got3, err := rfs.WriteSegments(
+			inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt3}),
+			attr.Ino,
+			[]inofs.WriteSegment{{Offset: 0, Data: payload3}},
+			&sz3,
+		)
+		if err != nil {
+			t.Fatalf("patch_extent WriteSegments: %v", err)
+		}
+		if got3.Mtime.UnixMilli() != mt3.UnixMilli() {
+			t.Fatalf("patch_extent attr.Mtime = %d, want %d", got3.Mtime.UnixMilli(), mt3.UnixMilli())
+		}
+		statAfter, err := rfs.GetAttr(ctx, attr.Ino)
+		if err != nil || statAfter.Mtime.UnixMilli() != mt3.UnixMilli() {
+			t.Fatalf("GetAttr after patch_extent = (%d, %v), want %d", statAfter.Mtime.UnixMilli(), err, mt3.UnixMilli())
+		}
+
+		// 4. Epoch-zero mtime_ms=0 is preserved (not ignored as missing), while omitted mtime_ms keeps cached mtime.
+		mtZero := time.UnixMilli(0)
+		gotZero, err := rfs.WriteSegments(
+			inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mtZero}),
+			attr.Ino,
+			[]inofs.WriteSegment{{Offset: 0, Data: payload3}},
+			&sz3,
+		)
+		if err != nil {
+			t.Fatalf("epoch-zero patch_extent WriteSegments: %v", err)
+		}
+		if gotZero.Mtime.IsZero() || gotZero.Mtime.UnixMilli() != 0 {
+			t.Fatalf("epoch-zero attr.Mtime = %v (ms=%d), want Unix epoch 0", gotZero.Mtime, gotZero.Mtime.UnixMilli())
+		}
+		statZero, err := rfs.GetAttr(ctx, attr.Ino)
+		if err != nil || statZero.Mtime.IsZero() || statZero.Mtime.UnixMilli() != 0 {
+			t.Fatalf("GetAttr after epoch-zero commit = (%v, %v), want Unix epoch 0", statZero.Mtime, err)
+		}
+
+		// Verify V2MetaAttr JSON presence distinction between "mtime_ms":0 and omitted "mtime_ms".
+		var decZero, decOmit client.V2MetaAttr
+		if err := json.Unmarshal([]byte(`{"node_id":"n1","kind":"file","mtime_ms":0}`), &decZero); err != nil {
+			t.Fatalf("unmarshal zero mtime_ms: %v", err)
+		}
+		if !decZero.HasMtimeMs || decZero.MtimeMs != 0 {
+			t.Fatalf("decZero = %+v, want HasMtimeMs=true MtimeMs=0", decZero)
+		}
+		if err := json.Unmarshal([]byte(`{"node_id":"n1","kind":"file"}`), &decOmit); err != nil {
+			t.Fatalf("unmarshal omitted mtime_ms: %v", err)
+		}
+		if decOmit.HasMtimeMs || decOmit.MtimeMs != 0 {
+			t.Fatalf("decOmit = %+v, want HasMtimeMs=false MtimeMs=0", decOmit)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(commitReqs) != 4 {
+			t.Fatalf("commit-write calls = %d, want 4", len(commitReqs))
+		}
+		wantModes := []string{client.V2MetaCommitReplaceInline, client.V2MetaCommitPatchInline, client.V2MetaCommitPatchExtent, client.V2MetaCommitPatchExtent}
+		wantMtimes := []int64{mt1.UnixMilli(), mt2.UnixMilli(), mt3.UnixMilli(), 0}
+		for i := range wantModes {
+			if commitReqs[i].Mode != wantModes[i] {
+				t.Fatalf("commitReqs[%d].Mode = %q, want %q", i, commitReqs[i].Mode, wantModes[i])
+			}
+			if commitReqs[i].MtimeMs == nil || *commitReqs[i].MtimeMs != wantMtimes[i] {
+				t.Fatalf("commitReqs[%d].MtimeMs = %v, want %d", i, commitReqs[i].MtimeMs, wantMtimes[i])
+			}
+		}
+	})
+
+	t.Run("nil_zero_and_negative_mtime_omitted", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		var (
+			mu         sync.Mutex
+			commitReqs []client.V2MetaCommitWriteRequest
+		)
+		srv.hookMu.Lock()
+		srv.onCommitWrite = func(req client.V2MetaCommitWriteRequest) {
+			mu.Lock()
+			commitReqs = append(commitReqs, req)
+			mu.Unlock()
+		}
+		srv.hookMu.Unlock()
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "omit-mtime.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		zeroTime := time.Time{}
+		negTime := time.UnixMilli(-100)
+		for i, mt := range []*time.Time{nil, &zeroTime, &negTime} {
+			data := []byte(fmt.Sprintf("v%d", i))
+			sz := int64(len(data))
+			if _, err := rfs.WriteSegments(
+				inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: mt}),
+				attr.Ino,
+				[]inofs.WriteSegment{{Offset: 0, Data: data}},
+				&sz,
+			); err != nil {
+				t.Fatalf("case %d WriteSegments: %v", i, err)
+			}
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(commitReqs) != 3 {
+			t.Fatalf("commitReqs = %d, want 3", len(commitReqs))
+		}
+		for i, req := range commitReqs {
+			if req.MtimeMs != nil {
+				t.Fatalf("case %d sent unexpected MtimeMs=%d", i, *req.MtimeMs)
+			}
+		}
+	})
+
+	t.Run("truncate_only_forwards_cas_mtime", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "trunc-mtime.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		want := time.UnixMilli(1700000444555)
+		zeroSz := int64(0)
+		got, err := rfs.WriteSegments(
+			inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &want}),
+			attr.Ino,
+			nil,
+			&zeroSz,
+		)
+		if err != nil {
+			t.Fatalf("truncate WriteSegments: %v", err)
+		}
+		if got.Mtime.UnixMilli() != want.UnixMilli() {
+			t.Fatalf("truncate attr.Mtime = %d, want %d", got.Mtime.UnixMilli(), want.UnixMilli())
+		}
+	})
+}
+
+func TestRemotePutBlocksParallelHardening(t *testing.T) {
+	ctx := context.Background()
+
+	makeBlock := func(baseURL, label string, data []byte) (client.V2MetaWriteBlock, []byte) {
+		sum := sha256.Sum256(data)
+		sha := hex.EncodeToString(sum[:])
+		return client.V2MetaWriteBlock{
+			SHA256:   sha,
+			Size:     int64(len(data)),
+			BlockKey: "x/" + sha,
+			URL:      baseURL + "/put/" + label,
+		}, data
+	}
+
+	// 1. Recovering from transient 503/SlowDown, EOF, and per-request client timeout on
+	// separate blocks in parallel without cancelling healthy sibling blocks.
+	t.Run("recover_503_eof_timeout_without_cancelling_siblings", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			attempts    = make(map[string]int)
+			uploaded    = make(map[string][]byte)
+			siblingCanc atomic.Bool
+		)
+		first503Sent := make(chan struct{})
+		var first503Once sync.Once
+
+		s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			label := strings.TrimPrefix(r.URL.Path, "/put/")
+			mu.Lock()
+			attempts[label]++
+			att := attempts[label]
+			mu.Unlock()
+
+			switch label {
+			case "blk-503":
+				if att == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, "<Error><Code>SlowDown</Code></Error>")
+					first503Once.Do(func() { close(first503Sent) })
+					return
+				}
+			case "blk-eof":
+				if att == 1 {
+					if hj, ok := w.(http.Hijacker); ok {
+						if conn, _, herr := hj.Hijack(); herr == nil {
+							_ = conn.Close()
+							return
+						}
+					}
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+			case "blk-timeout":
+				if att == 1 {
+					select {
+					case <-time.After(160 * time.Millisecond):
+					case <-r.Context().Done():
+					}
+					return
+				}
+			case "blk-sibling":
+				// Remain in-flight until blk-503 has returned its first 503 error;
+				// sibling context MUST stay active rather than getting canceled.
+				select {
+				case <-first503Sent:
+				case <-r.Context().Done():
+					siblingCanc.Store(true)
+					return
+				}
+			}
+
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			uploaded[label] = body
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer s3Srv.Close()
+
+		c := client.New(s3Srv.URL, "key")
+		rfs, err := New(Config{
+			Client:            c,
+			Exclusive:         true,
+			UploadConcurrency: 4,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		rfs.testReqTimeout = 80 * time.Millisecond
+
+		b503, p503 := makeBlock(s3Srv.URL, "blk-503", bytes.Repeat([]byte("1"), 16))
+		bEOF, pEOF := makeBlock(s3Srv.URL, "blk-eof", bytes.Repeat([]byte("2"), 16))
+		bTO, pTO := makeBlock(s3Srv.URL, "blk-timeout", bytes.Repeat([]byte("3"), 16))
+		bSib, pSib := makeBlock(s3Srv.URL, "blk-sibling", bytes.Repeat([]byte("4"), 16))
+
+		payloads := map[string][]byte{
+			b503.SHA256: p503,
+			bEOF.SHA256: pEOF,
+			bTO.SHA256:  pTO,
+			bSib.SHA256: pSib,
+		}
+		expired, err := rfs.putBlocksParallel(ctx, []client.V2MetaWriteBlock{b503, bEOF, bTO, bSib}, payloads)
+		if err != nil || len(expired) != 0 {
+			t.Fatalf("putBlocksParallel = (expired=%v, err=%v), want (nil, nil)", expired, err)
+		}
+		if siblingCanc.Load() {
+			t.Fatal("healthy sibling block was unexpectedly canceled during transient retry")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if attempts["blk-sibling"] != 1 {
+			t.Fatalf("blk-sibling attempts = %d, want 1", attempts["blk-sibling"])
+		}
+		for _, lbl := range []string{"blk-503", "blk-eof", "blk-timeout"} {
+			if attempts[lbl] != 2 {
+				t.Fatalf("%s attempts = %d, want 2", lbl, attempts[lbl])
+			}
+		}
+		if !bytes.Equal(uploaded["blk-503"], p503) ||
+			!bytes.Equal(uploaded["blk-eof"], pEOF) ||
+			!bytes.Equal(uploaded["blk-timeout"], pTO) ||
+			!bytes.Equal(uploaded["blk-sibling"], pSib) {
+			t.Fatalf("uploaded payloads mismatch: %v", uploaded)
+		}
+	})
+
+	// 2. Non-retryable 403 aborts immediately on attempt 1 without retrying in place.
+	t.Run("aborts_fast_on_non_retryable_403", func(t *testing.T) {
+		var calls403 atomic.Int32
+		s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/blk-403") {
+				calls403.Add(1)
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code></Error>")
+				return
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer s3Srv.Close()
+
+		rfs, err := New(Config{
+			Client:            client.New(s3Srv.URL, "key"),
+			Exclusive:         true,
+			UploadConcurrency: 2,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		b403, p403 := makeBlock(s3Srv.URL, "blk-403", []byte("forbidden-block"))
+		bOK, pOK := makeBlock(s3Srv.URL, "blk-ok", []byte("allowed-block"))
+		expired, err := rfs.putBlocksParallel(ctx, []client.V2MetaWriteBlock{b403, bOK}, map[string][]byte{
+			b403.SHA256: p403,
+			bOK.SHA256:  pOK,
+		})
+		if err == nil {
+			t.Fatal("expected 403 error, got nil")
+		}
+		if calls403.Load() != 1 {
+			t.Fatalf("403 PUT attempts = %d, want 1 (no per-block retries)", calls403.Load())
+		}
+		if len(expired) != 1 || expired[0] != b403.SHA256 {
+			t.Fatalf("expiredSHAs = %v, want [%s]", expired, b403.SHA256)
+		}
+	})
+
+	// 3. Non-retryable 400 aborts fast AND cancels in-flight sibling uploads.
+	t.Run("aborts_fast_and_cancels_siblings_on_400", func(t *testing.T) {
+		var (
+			calls400    atomic.Int32
+			sibCanceled atomic.Bool
+		)
+		sibStarted := make(chan struct{})
+		sibDone := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if strings.HasSuffix(r.URL.Path, "/blk-400") {
+				<-sibStarted
+				calls400.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, "<Error><Code>InvalidArgument</Code></Error>")
+				return
+			}
+			close(sibStarted)
+			defer close(sibDone)
+			select {
+			case <-r.Context().Done():
+				sibCanceled.Store(true)
+			case <-releaseHandler:
+			}
+		}))
+		defer func() {
+			close(releaseHandler)
+			s3Srv.Close()
+		}()
+
+		rfs, err := New(Config{
+			Client:            client.New(s3Srv.URL, "key"),
+			Exclusive:         true,
+			UploadConcurrency: 2,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		b400, p400 := makeBlock(s3Srv.URL, "blk-400", []byte("bad-request-block"))
+		bSib, pSib := makeBlock(s3Srv.URL, "blk-sib", []byte("sibling-block"))
+		expired, err := rfs.putBlocksParallel(ctx, []client.V2MetaWriteBlock{b400, bSib}, map[string][]byte{
+			b400.SHA256: p400,
+			bSib.SHA256: pSib,
+		})
+		if err == nil || len(expired) != 0 {
+			t.Fatalf("putBlocksParallel 400 = (expired=%v, err=%v), want hard error", expired, err)
+		}
+		if calls400.Load() != 1 {
+			t.Fatalf("400 PUT attempts = %d, want 1", calls400.Load())
+		}
+		select {
+		case <-sibDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for sibling handler cancellation")
+		}
+		if !sibCanceled.Load() {
+			t.Fatal("expected sibling PUT to be canceled on non-retryable 400")
+		}
+	})
+
+	// 4. Caller ctx cancel aborts fast both before start and mid-retry.
+	t.Run("aborts_fast_on_caller_ctx_cancel", func(t *testing.T) {
+		var calls atomic.Int32
+		hit503 := make(chan struct{}, 1)
+		s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				select {
+				case hit503 <- struct{}{}:
+				default:
+				}
+			}
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer s3Srv.Close()
+
+		rfs, err := New(Config{
+			Client:            client.New(s3Srv.URL, "key"),
+			Exclusive:         true,
+			UploadConcurrency: 2,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		b1, p1 := makeBlock(s3Srv.URL, "blk-cancel-1", []byte("cancel-block-1"))
+		b2, p2 := makeBlock(s3Srv.URL, "blk-cancel-2", []byte("cancel-block-2"))
+
+		// Pre-canceled ctx performs 0 PUTs and returns context.Canceled.
+		preCanceled, preCancel := context.WithCancel(ctx)
+		preCancel()
+		if _, err := rfs.putBlocksParallel(preCanceled, []client.V2MetaWriteBlock{b1, b2}, map[string][]byte{
+			b1.SHA256: p1,
+			b2.SHA256: p2,
+		}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-canceled putBlocksParallel err = %v, want context.Canceled", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("pre-canceled calls = %d, want 0", calls.Load())
+		}
+
+		// Cancel while waiting on Retry-After backoff: aborts well before 1s.
+		runCtx, cancelRun := context.WithCancel(ctx)
+		go func() {
+			<-hit503
+			time.Sleep(20 * time.Millisecond)
+			cancelRun()
+		}()
+		start := time.Now()
+		_, err = rfs.putBlocksParallel(runCtx, []client.V2MetaWriteBlock{b1, b2}, map[string][]byte{
+			b1.SHA256: p1,
+			b2.SHA256: p2,
+		})
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled putBlocksParallel err = %v, want context.Canceled", err)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("canceled putBlocksParallel took %v, want fast abort", elapsed)
+		}
+	})
+
+	// 5. alloc-write and commit-write retry on per-request DeadlineExceeded while preserving IdempotencyKey.
+	t.Run("alloc_and_commit_retry_on_per_request_timeout", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		c := client.New(srv.srv.URL, "test-key")
+		rfs, err := New(Config{
+			Client:    c,
+			Exclusive: true,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		rfs.testReqTimeout = 60 * time.Millisecond
+		if err := rfs.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = rfs.Stop(context.Background()) })
+
+		attr, fh, err := rfs.Create(ctx, inofs.RootIno, "timeout-extent.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		var (
+			mu         sync.Mutex
+			idemKeys   []string
+			allocSlow  atomic.Int32
+			commitSlow atomic.Int32
+		)
+		srv.hookMu.Lock()
+		srv.beforeAllocWrite = func(w http.ResponseWriter, req client.V2MetaAllocWriteRequest) bool {
+			mu.Lock()
+			idemKeys = append(idemKeys, req.IdempotencyKey)
+			mu.Unlock()
+			if allocSlow.Add(1) == 1 {
+				time.Sleep(110 * time.Millisecond)
+				return true
+			}
+			return false
+		}
+		srv.beforeCommitWrite = func(w http.ResponseWriter, req client.V2MetaCommitWriteRequest) bool {
+			if req.Mode == client.V2MetaCommitPatchExtent && commitSlow.Add(1) == 1 {
+				time.Sleep(110 * time.Millisecond)
+				return true
+			}
+			return false
+		}
+		srv.hookMu.Unlock()
+
+		payload := bytes.Repeat([]byte("T"), 96)
+		sz := int64(len(payload))
+		strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{
+			ExpectedRevision: 1,
+			Strict:           true,
+			IdempotencyKey:   "idem-per-req-timeout",
+		})
+		updated, err := rfs.WriteSegments(strictCtx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payload}}, &sz)
+		if err != nil {
+			t.Fatalf("WriteSegments after per-request timeouts: %v", err)
+		}
+		if updated.Revision != 2 || updated.Size != sz {
+			t.Fatalf("updated = %+v, want rev=2 size=%d", updated, sz)
+		}
+		if allocSlow.Load() < 2 || commitSlow.Load() < 2 {
+			t.Fatalf("expected timeout retries on alloc (%d) and commit (%d)", allocSlow.Load(), commitSlow.Load())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for i, k := range idemKeys {
+			if k != "idem-per-req-timeout:b0" {
+				t.Fatalf("idemKeys[%d] = %q, want idem-per-req-timeout:b0", i, k)
+			}
+		}
+	})
+
+	// 6. Exhausting per-block retry budget (maxBlockPutRetries=4) cancels siblings and returns error.
+	t.Run("exhausted_retries_cancels_siblings", func(t *testing.T) {
+		var (
+			failCalls   atomic.Int32
+			sibCanceled atomic.Bool
+		)
+		sibStarted := make(chan struct{})
+		sibDone := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if strings.HasSuffix(r.URL.Path, "/blk-fail") {
+				<-sibStarted
+				failCalls.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, "<Error><Code>ServiceUnavailable</Code></Error>")
+				return
+			}
+			close(sibStarted)
+			defer close(sibDone)
+			select {
+			case <-r.Context().Done():
+				sibCanceled.Store(true)
+			case <-releaseHandler:
+			}
+		}))
+		defer func() {
+			close(releaseHandler)
+			s3Srv.Close()
+		}()
+
+		rfs, err := New(Config{
+			Client:            client.New(s3Srv.URL, "key"),
+			Exclusive:         true,
+			UploadConcurrency: 2,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		bFail, pFail := makeBlock(s3Srv.URL, "blk-fail", []byte("always-503"))
+		bSib, pSib := makeBlock(s3Srv.URL, "blk-sib", []byte("slow-sibling"))
+		_, err = rfs.putBlocksParallel(ctx, []client.V2MetaWriteBlock{bFail, bSib}, map[string][]byte{
+			bFail.SHA256: pFail,
+			bSib.SHA256:  pSib,
+		})
+		if err == nil {
+			t.Fatal("expected error after exhausting per-block retry budget")
+		}
+		if got := failCalls.Load(); got != maxBlockPutRetries {
+			t.Fatalf("blk-fail attempts = %d, want %d", got, maxBlockPutRetries)
+		}
+		select {
+		case <-sibDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for sibling cancellation after retry exhaustion")
+		}
+		if !sibCanceled.Load() {
+			t.Fatal("expected sibling PUT to be canceled after per-block retry budget exhausted")
+		}
+	})
+
+	// 7. retryDelayWithJitter honors Retry-After (capped at 1s) and jitters exponential backoff.
+	t.Run("retry_delay_with_jitter_and_retry_after", func(t *testing.T) {
+		raErr := &client.V2MetaError{StatusCode: http.StatusTooManyRequests, RetryAfter: 250 * time.Millisecond}
+		if got := retryDelayWithJitter(0, raErr); got != 250*time.Millisecond {
+			t.Fatalf("retryDelayWithJitter(RetryAfter=250ms) = %v, want 250ms", got)
+		}
+		largeRA := &client.V2MetaError{StatusCode: http.StatusTooManyRequests, RetryAfter: 5 * time.Second}
+		if got := retryDelayWithJitter(0, largeRA); got != time.Second {
+			t.Fatalf("retryDelayWithJitter(RetryAfter=5s) = %v, want 1s cap", got)
+		}
+		for attempt, wantBase := range []time.Duration{25 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond} {
+			for i := 0; i < 16; i++ {
+				got := retryDelayWithJitter(attempt, errors.New("transient"))
+				if got < wantBase/2 || got > wantBase {
+					t.Fatalf("attempt=%d jitter delay = %v, want in [%v, %v]", attempt, got, wantBase/2, wantBase)
+				}
+			}
+		}
+	})
+}
+
+func TestRemoteCommitWriteMtimeStrictLegacyAndRollback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("strict_pre665_server_omits_mtime_across_all_modes", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		srv.caps.CommitWriteMtime = false
+		srv.strictLegacyCommitDecode.Store(true)
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+
+		var (
+			mu          sync.Mutex
+			commitReqs  []client.V2MetaCommitWriteRequest
+			setAttrReqs []client.V2MetaSetAttrRequest
+		)
+		srv.hookMu.Lock()
+		srv.onCommitWrite = func(req client.V2MetaCommitWriteRequest) {
+			mu.Lock()
+			commitReqs = append(commitReqs, req)
+			mu.Unlock()
+		}
+		srv.onSetAttr = func(req client.V2MetaSetAttrRequest) {
+			mu.Lock()
+			setAttrReqs = append(setAttrReqs, req)
+			mu.Unlock()
+		}
+		srv.hookMu.Unlock()
+
+		// 1. replace_inline
+		f1, fh1, err := rfs.Create(ctx, inofs.RootIno, "strict-replace.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create replace: %v", err)
+		}
+		_ = fh1.Release(ctx)
+		mt1 := time.UnixMilli(1700000111000)
+		sz1 := int64(5)
+		if _, err := rfs.WriteSegments(inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt1}), f1.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("hello")}}, &sz1); err != nil {
+			t.Fatalf("replace_inline against strict legacy server: %v", err)
+		}
+
+		// 2. patch_inline
+		mt2 := time.UnixMilli(1700000222000)
+		if _, err := rfs.WriteSegments(inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt2}), f1.Ino, []inofs.WriteSegment{{Offset: 1, Data: []byte("E")}}, nil); err != nil {
+			t.Fatalf("patch_inline against strict legacy server: %v", err)
+		}
+
+		// 3. patch_extent (larger than mock InlineThreshold=64)
+		f2, fh2, err := rfs.Create(ctx, inofs.RootIno, "strict-extent.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create extent: %v", err)
+		}
+		_ = fh2.Release(ctx)
+		big := bytes.Repeat([]byte("Z"), 96)
+		mt3 := time.UnixMilli(1700000333000)
+		sz3 := int64(len(big))
+		if _, err := rfs.WriteSegments(inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt3}), f2.Ino, []inofs.WriteSegment{{Offset: 0, Data: big}}, &sz3); err != nil {
+			t.Fatalf("patch_extent against strict legacy server: %v", err)
+		}
+
+		// 4. BatchCreate oversized deferred extent + explicit mtime falls back to SetAttr without 400.
+		mt4 := time.UnixMilli(1700000444000)
+		res, err := rfs.BatchCreate(ctx, []inofs.BatchCreateItem{{
+			ParentIno:     inofs.RootIno,
+			Name:          "strict-batch.bin",
+			Kind:          inofs.KindRegular,
+			Mode:          0o644,
+			Exclusive:     true,
+			Data:          big,
+			Mtime:         &mt4,
+			MtimeExplicit: true,
+		}})
+		if err != nil || len(res) != 1 || res[0].Err != nil {
+			t.Fatalf("BatchCreate against strict legacy server: (%+v, %v)", res, err)
+		}
+		if res[0].Attr.Mtime.UnixMilli() != mt4.UnixMilli() {
+			t.Fatalf("BatchCreate fallback mtime = %d, want %d", res[0].Attr.Mtime.UnixMilli(), mt4.UnixMilli())
+		}
+
+		if got := srv.strictCommit400Calls.Load(); got != 0 {
+			t.Fatalf("strictCommit400Calls = %d, want 0 (client should omit mtime_ms when CommitWriteMtime=false)", got)
+		}
+		mu.Lock()
+		for i, cr := range commitReqs {
+			if cr.MtimeMs != nil {
+				mu.Unlock()
+				t.Fatalf("commitReq[%d] mode=%s sent MtimeMs=%d to pre-#665 server", i, cr.Mode, *cr.MtimeMs)
+			}
+		}
+		saCount := len(setAttrReqs)
+		mu.Unlock()
+		if saCount != 1 {
+			t.Fatalf("setAttrReqs = %d, want 1 explicit SetAttr fallback for BatchCreate", saCount)
+		}
+	})
+
+	t.Run("mid_session_rollback_auto_downgrades_and_retries", func(t *testing.T) {
+		srv := newMockV2Server(t)
+		// Session starts against a #665 server advertising commit_write_mtime=true.
+		rfs := newTestRemoteFS(t, srv, Config{Exclusive: true})
+		if !rfs.commitWriteMtimeSupported() {
+			t.Fatal("expected CommitWriteMtime=true after Start()")
+		}
+
+		f1, fh1, err := rfs.Create(ctx, inofs.RootIno, "rollback-inline.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create inline: %v", err)
+		}
+		_ = fh1.Release(ctx)
+		f2, fh2, err := rfs.Create(ctx, inofs.RootIno, "rollback-extent.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		if err != nil {
+			t.Fatalf("Create extent: %v", err)
+		}
+		_ = fh2.Release(ctx)
+
+		// Server rolls back mid-session to a pre-#665 strict decoder rejecting mtime_ms!
+		srv.strictLegacyCommitDecode.Store(true)
+
+		mt := time.UnixMilli(1700000555000)
+		sz := int64(5)
+		if _, err := rfs.WriteSegments(inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt}), f1.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("hello")}}, &sz); err != nil {
+			t.Fatalf("replace_inline during server rollback failed: %v", err)
+		}
+		if got := srv.strictCommit400Calls.Load(); got != 1 {
+			t.Fatalf("strictCommit400Calls after first rollback write = %d, want 1", got)
+		}
+		if rfs.commitWriteMtimeSupported() {
+			t.Fatal("expected CommitWriteMtime latched off after rollback 400 retry succeeded")
+		}
+
+		// Subsequent patch_inline and patch_extent writes must omit mtime_ms with 0 extra 400s.
+		if _, err := rfs.WriteSegments(inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt}), f1.Ino, []inofs.WriteSegment{{Offset: 1, Data: []byte("A")}}, nil); err != nil {
+			t.Fatalf("subsequent patch_inline after rollback latch: %v", err)
+		}
+		big := bytes.Repeat([]byte("R"), 96)
+		szBig := int64(len(big))
+		if _, err := rfs.WriteSegments(inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{Mtime: &mt}), f2.Ino, []inofs.WriteSegment{{Offset: 0, Data: big}}, &szBig); err != nil {
+			t.Fatalf("subsequent patch_extent after rollback latch: %v", err)
+		}
+		if got := srv.strictCommit400Calls.Load(); got != 1 {
+			t.Fatalf("strictCommit400Calls after subsequent writes = %d, want still 1", got)
+		}
+	})
+}
+
+func TestRemoteFreshMountPreservesExplicitRootMode0000(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockV2Server(t)
+
+	// Mount 1: chmod 0000 on root and on a child file.
+	rfs1 := newTestRemoteFS(t, srv, Config{Exclusive: true})
+	zero := uint32(0)
+	rootAttr1, err := rfs1.SetAttr(ctx, inofs.RootIno, inofs.SetAttrRequest{Mode: &zero})
+	if err != nil {
+		t.Fatalf("mount1 SetAttr(root, 0000): %v", err)
+	}
+	if rootAttr1.Mode != 0 {
+		t.Fatalf("mount1 root mode = %04o, want 0000", rootAttr1.Mode)
+	}
+	childAttr, fh, err := rfs1.Create(ctx, inofs.RootIno, "zero-mode.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("mount1 Create: %v", err)
+	}
+	_ = fh.Release(ctx)
+	if _, err := rfs1.SetAttr(ctx, childAttr.Ino, inofs.SetAttrRequest{Mode: &zero}); err != nil {
+		t.Fatalf("mount1 SetAttr(child, 0000): %v", err)
+	}
+
+	// Mount 2 (fresh nodeTable, no local zero-mode history): Start() + GetAttr(RootIno) + Lookup(child).
+	rfs2 := newTestRemoteFS(t, srv, Config{Exclusive: true})
+	rootAttr2, err := rfs2.GetAttr(ctx, inofs.RootIno)
+	if err != nil {
+		t.Fatalf("mount2 GetAttr(RootIno): %v", err)
+	}
+	if rootAttr2.Mode != 0 {
+		t.Fatalf("mount2 GetAttr(RootIno).Mode = %04o, want 0000", rootAttr2.Mode)
+	}
+	childAttr2, err := rfs2.Lookup(ctx, inofs.RootIno, "zero-mode.txt")
+	if err != nil {
+		t.Fatalf("mount2 Lookup(child): %v", err)
+	}
+	if childAttr2.Mode != 0 {
+		t.Fatalf("mount2 Lookup(child).Mode = %04o, want 0000", childAttr2.Mode)
+	}
+
+	// Mount 3 (fresh remote.FS without Start()): direct GetAttr(RootIno) must also preserve explicit 0000.
+	rfs3, err := New(Config{
+		Client:    client.New(srv.srv.URL, "test-key"),
+		Exclusive: true,
+	})
+	if err != nil {
+		t.Fatalf("New mount3: %v", err)
+	}
+	rootAttr3, err := rfs3.GetAttr(ctx, inofs.RootIno)
+	if err != nil {
+		t.Fatalf("mount3 GetAttr(RootIno): %v", err)
+	}
+	if rootAttr3.Mode != 0 {
+		t.Fatalf("mount3 GetAttr(RootIno).Mode = %04o, want 0000", rootAttr3.Mode)
+	}
+
+	// Omitted JSON "mode" field must still default to 0755 for directories.
+	var omitted client.V2MetaAttr
+	if err := json.Unmarshal([]byte(`{"node_id":"root","kind":"dir","revision":1}`), &omitted); err != nil {
+		t.Fatalf("unmarshal omitted mode: %v", err)
+	}
+	if omitted.HasMode {
+		t.Fatal("omitted JSON mode should set HasMode=false")
+	}
+	nt := newNodeTable(16, 0, 0)
+	omittedAttr := nt.pinRoot("root", omitted)
+	if omittedAttr.Mode != 0o755 {
+		t.Fatalf("omitted mode default = %04o, want 0755", omittedAttr.Mode)
 	}
 }

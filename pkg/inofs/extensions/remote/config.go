@@ -209,5 +209,6 @@ func mergeCapabilities(raw client.V2MetaCapabilities) client.V2MetaCapabilities 
 	caps.Xattr = raw.Xattr
 	caps.Flock = raw.Flock
 	caps.CopyRange = raw.CopyRange
+	caps.CommitWriteMtime = raw.CommitWriteMtime
 	return caps
 }
