@@ -1925,12 +1925,19 @@ func TestPublishedBlockWaiterSurvivesLeaderCancel(t *testing.T) {
 type tornRenameDirFS struct {
 	inofs.BaseFS
 	targetDir      uint64
+	countDir       uint64 // if non-zero, readDirAttempt counts only calls for this dir
 	renameEntered  chan struct{}
 	releaseRename  chan struct{}
 	firstTornHit   chan struct{}
 	firstTornOnce  sync.Once
 	readDirAttempt atomic.Int32
 	renameInFlight atomic.Bool
+}
+
+func (f *tornRenameDirFS) countReadDir(ino uint64) {
+	if f.countDir == 0 || ino == f.countDir {
+		f.readDirAttempt.Add(1)
+	}
 }
 
 func (f *tornRenameDirFS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
@@ -1944,23 +1951,23 @@ func (f *tornRenameDirFS) Rename(ctx context.Context, oldParent uint64, oldName 
 
 func (f *tornRenameDirFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
 	if ino == f.targetDir && cursor == "" && f.renameInFlight.Load() {
-		f.readDirAttempt.Add(1)
+		f.countReadDir(ino)
 		f.firstTornOnce.Do(func() { close(f.firstTornHit) })
 		// Simulate server-side two-query V2MetaReadDir race returning torn empty []
 		// while RenameDir moves the directory path mid-flight.
 		return inofs.DirPage{Entries: []inofs.DirEntry{}}, nil
 	}
-	f.readDirAttempt.Add(1)
+	f.countReadDir(ino)
 	return f.Inner.(inofs.DirStreamFS).ReadDirPage(ctx, ino, cursor, limit)
 }
 
 func (f *tornRenameDirFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
 	if ino == f.targetDir && f.renameInFlight.Load() {
-		f.readDirAttempt.Add(1)
+		f.countReadDir(ino)
 		f.firstTornOnce.Do(func() { close(f.firstTornHit) })
 		return []inofs.DirEntry{}, nil
 	}
-	f.readDirAttempt.Add(1)
+	f.countReadDir(ino)
 	return f.Inner.ReadDir(ctx, ino)
 }
 
@@ -2112,6 +2119,90 @@ func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
 		release()
 		if err := <-renameDone; err != nil {
 			t.Fatalf("Rename: %v", err)
+		}
+	})
+
+	t.Run("unrelated_sibling_rename_does_not_block_or_fail_readdir", func(t *testing.T) {
+		for _, usePage := range []bool{false, true} {
+			sub := "ReadDir"
+			if usePage {
+				sub = "ReadDirPage"
+			}
+			t.Run(sub, func(t *testing.T) {
+				ctx := context.Background()
+				mem := inofs.NewMemFS()
+				busyDir, err := mem.Mkdir(ctx, inofs.RootIno, "busy", 0o755)
+				if err != nil {
+					t.Fatalf("Mkdir busy: %v", err)
+				}
+				listedDir, err := mem.Mkdir(ctx, inofs.RootIno, "listed", 0o755)
+				if err != nil {
+					t.Fatalf("Mkdir listed: %v", err)
+				}
+				_, fh, err := mem.Create(ctx, listedDir.Ino, "ok.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+				if err != nil {
+					t.Fatalf("Create ok.txt: %v", err)
+				}
+				_ = fh.Release(ctx)
+
+				inner := &tornRenameDirFS{
+					BaseFS:        inofs.BaseFS{Inner: mem},
+					targetDir:     busyDir.Ino,
+					countDir:      listedDir.Ino,
+					renameEntered: make(chan struct{}),
+					releaseRename: make(chan struct{}),
+					firstTornHit:  make(chan struct{}),
+				}
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { close(inner.releaseRename) }) }
+				t.Cleanup(release)
+
+				c := New(inner, Config{Exclusive: true, DirTTL: time.Hour, AttrTTL: time.Hour})
+				c.dirRenameWaitTimeout = 40 * time.Millisecond
+				t.Cleanup(func() { _ = c.Stop(ctx) })
+
+				// Warm both siblings so cache knows their ancestry up to RootIno.
+				if _, err := c.Lookup(ctx, inofs.RootIno, "busy"); err != nil {
+					t.Fatalf("Lookup busy: %v", err)
+				}
+				if _, err := c.Lookup(ctx, inofs.RootIno, "listed"); err != nil {
+					t.Fatalf("Lookup listed: %v", err)
+				}
+
+				renameDone := make(chan error, 1)
+				go func() {
+					renameDone <- c.Rename(ctx, inofs.RootIno, "busy", inofs.RootIno, "busy-2", 0)
+				}()
+				<-inner.renameEntered
+
+				// Listing unchanged sibling /listed while /busy rename is blocked must
+				// succeed immediately in 1 attempt without waiting or returning ErrAgain.
+				var entries []inofs.DirEntry
+				if usePage {
+					page, err := c.ReadDirPage(ctx, listedDir.Ino, "", 128)
+					if err != nil {
+						t.Fatalf("ReadDirPage(/listed) during /busy rename: %v", err)
+					}
+					entries = page.Entries
+				} else {
+					var err error
+					entries, err = c.ReadDir(ctx, listedDir.Ino)
+					if err != nil {
+						t.Fatalf("ReadDir(/listed) during /busy rename: %v", err)
+					}
+				}
+				if len(entries) != 1 || entries[0].Name != "ok.txt" {
+					t.Fatalf("%s(/listed) = %+v, want [ok.txt]", sub, entries)
+				}
+				if got := inner.readDirAttempt.Load(); got != 1 {
+					t.Fatalf("%s(/listed) attempts = %d, want 1 (no spurious retry on unrelated rename)", sub, got)
+				}
+
+				release()
+				if err := <-renameDone; err != nil {
+					t.Fatalf("Rename(/busy): %v", err)
+				}
+			})
 		}
 	})
 }

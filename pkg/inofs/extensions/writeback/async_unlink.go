@@ -182,16 +182,20 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 		targetNodeID string
 		stageFile    string
 	)
-	if resolver, ok := inofs.As[inofs.NodeIDResolver](w.Inner); ok {
+	if w.stage != nil {
+		resolver, hasResolver := inofs.As[inofs.NodeIDResolver](w.Inner)
+		if !hasResolver {
+			// Durable WAL staging is enabled, but Inner cannot supply stable
+			// node IDs for crash recovery; fall back to synchronous unlink.
+			return false, w.Inner.Unlink(ctx, resParent, name)
+		}
 		var parentOK, targetOK bool
 		parentNodeID, parentOK = resolver.ResolveNodeID(resParent)
 		targetNodeID, targetOK = resolver.ResolveNodeID(attr.Ino)
-		if (w.stage != nil && !parentOK) || (attr.Ino != 0 && !targetOK) {
+		if !parentOK || (attr.Ino != 0 && !targetOK) {
 			// Cannot build an identity-guarded unlink WAL; fall back to synchronous unlink.
 			return false, w.Inner.Unlink(ctx, resParent, name)
 		}
-	}
-	if w.stage != nil && parentNodeID != "" {
 		meta := stageRecordMeta{
 			Kind:         stageKindUnlink,
 			ParentNodeID: parentNodeID,
@@ -203,6 +207,13 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 		stageFile, serr = w.stage.persistStream(meta, nil, !w.cfg.LazyStaging)
 		if serr != nil {
 			return false, serr
+		}
+	} else if resolver, ok := inofs.As[inofs.NodeIDResolver](w.Inner); ok {
+		parentNodeID, _ = resolver.ResolveNodeID(resParent)
+		var targetOK bool
+		targetNodeID, targetOK = resolver.ResolveNodeID(attr.Ino)
+		if attr.Ino != 0 && !targetOK {
+			return false, w.Inner.Unlink(ctx, resParent, name)
 		}
 	}
 

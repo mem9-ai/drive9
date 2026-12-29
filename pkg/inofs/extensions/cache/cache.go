@@ -18,8 +18,19 @@ import (
 
 const (
 	maxTrackedExtInvGens = 65_536
+	maxRecentDirRenames  = 256
 	cacheDirCursorPrefix = "cache-idx:"
 )
+
+type activeDirRename struct {
+	srcIno uint64
+	done   chan struct{}
+}
+
+type completedDirRename struct {
+	seq    uint64
+	srcIno uint64
+}
 
 // FS wraps an inofs.Filesystem with generation-fenced metadata, dentry,
 // directory, and LRU data block caches invalidated strictly by inode events.
@@ -36,8 +47,11 @@ type FS struct {
 
 	dirRenameMu          sync.Mutex
 	dirRenameNextID      uint64
-	dirRenameActive      map[uint64]chan struct{}
-	dirRenameGen         atomic.Uint64
+	dirRenameSeq         uint64
+	dirRenameEvictedSeq  uint64
+	dirRenameActive      map[uint64]activeDirRename
+	dirRenameRecent      []completedDirRename
+	dirParent            map[uint64]uint64
 	dirRenameWaitTimeout time.Duration
 
 	inoMutMu       sync.Mutex
@@ -81,7 +95,8 @@ func New(inner inofs.Filesystem, cfg Config) *FS {
 		meta:                 newMetaCache(cfg),
 		data:                 newDataCache(cfg, resolver),
 		pinner:               pinner,
-		dirRenameActive:      make(map[uint64]chan struct{}),
+		dirRenameActive:      make(map[uint64]activeDirRename),
+		dirParent:            make(map[uint64]uint64),
 		dirRenameWaitTimeout: 5 * time.Second,
 		inoExtGen:            make(map[uint64]uint64),
 		inoActiveWrite:       make(map[uint64]int),
@@ -359,11 +374,13 @@ func (c *FS) onEvent(ev inofs.CacheEvent) {
 			c.meta.invalidateAttr(ev.Ino)
 			c.meta.invalidateDir(ev.Ino)
 			c.data.invalidateInode(ev.Ino)
+			c.deleteDirParent(ev.Ino)
 		}
 	case inofs.EventResetAll:
 		c.bumpResetGen()
 		c.meta.resetAll()
 		c.data.resetL1()
+		c.resetDirParents()
 		if c.dirPrefetch != nil {
 			c.dirPrefetch.reset()
 		}
@@ -453,6 +470,9 @@ func (c *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 		ts := time.Now()
 		c.meta.putDentryPositive(parent, name, attr.Ino, ts)
 		c.putAttrIfNewer(attr, ts)
+		if attr.Kind == inofs.KindDir {
+			c.recordDirParent(attr.Ino, parent)
+		}
 	}
 	c.noteLookupMiss(parent, name)
 	return attr, nil
@@ -514,61 +534,159 @@ func (c *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	return attr, nil
 }
 
-func (c *FS) beginDirRename() func() {
+func (c *FS) recordDirParent(childIno, parentIno uint64) {
+	if childIno == 0 || childIno == inofs.RootIno || parentIno == 0 || childIno == parentIno {
+		return
+	}
+	c.dirRenameMu.Lock()
+	if c.dirParent == nil {
+		c.dirParent = make(map[uint64]uint64)
+	} else if len(c.dirParent) >= maxTrackedExtInvGens {
+		clear(c.dirParent)
+	}
+	c.dirParent[childIno] = parentIno
+	c.dirRenameMu.Unlock()
+}
+
+func (c *FS) recordDirChildrenParents(parentIno uint64, entries []inofs.DirEntry) {
+	if parentIno == 0 || len(entries) == 0 {
+		return
+	}
+	hasDir := false
+	for i := range entries {
+		if entries[i].Kind == inofs.KindDir && entries[i].Ino != 0 && entries[i].Ino != inofs.RootIno && entries[i].Ino != parentIno {
+			hasDir = true
+			break
+		}
+	}
+	if !hasDir {
+		return
+	}
+	c.dirRenameMu.Lock()
+	if c.dirParent == nil {
+		c.dirParent = make(map[uint64]uint64)
+	} else if len(c.dirParent) >= maxTrackedExtInvGens {
+		clear(c.dirParent)
+	}
+	for i := range entries {
+		e := entries[i]
+		if e.Kind == inofs.KindDir && e.Ino != 0 && e.Ino != inofs.RootIno && e.Ino != parentIno {
+			c.dirParent[e.Ino] = parentIno
+		}
+	}
+	c.dirRenameMu.Unlock()
+}
+
+func (c *FS) deleteDirParent(dirIno uint64) {
+	if dirIno == 0 || dirIno == inofs.RootIno {
+		return
+	}
+	c.dirRenameMu.Lock()
+	delete(c.dirParent, dirIno)
+	c.dirRenameMu.Unlock()
+}
+
+func (c *FS) resetDirParents() {
+	c.dirRenameMu.Lock()
+	clear(c.dirParent)
+	c.dirRenameMu.Unlock()
+}
+
+// canDirRenameAffectLocked reports whether renaming srcIno (0 if unknown) could
+// change the path of dirIno (either dirIno itself or any ancestor of dirIno).
+// Unrelated sibling subtrees whose ancestor chain reaches RootIno without
+// crossing srcIno return false; unknown ancestry conservatively returns true.
+func (c *FS) canDirRenameAffectLocked(dirIno, srcIno uint64) bool {
+	if dirIno == inofs.RootIno {
+		return false
+	}
+	if srcIno == 0 {
+		return true
+	}
+	cur := dirIno
+	for range 128 {
+		if cur == srcIno {
+			return true
+		}
+		if cur == inofs.RootIno {
+			return false
+		}
+		parent, ok := c.dirParent[cur]
+		if !ok || parent == 0 || parent == cur {
+			return true
+		}
+		cur = parent
+	}
+	return true
+}
+
+func (c *FS) beginDirRename(srcIno uint64) func() {
 	done := make(chan struct{})
 	c.dirRenameMu.Lock()
-	c.dirRenameGen.Add(1)
+	c.dirRenameSeq++
 	c.dirRenameNextID++
 	id := c.dirRenameNextID
 	if c.dirRenameActive == nil {
-		c.dirRenameActive = make(map[uint64]chan struct{})
+		c.dirRenameActive = make(map[uint64]activeDirRename)
 	}
-	c.dirRenameActive[id] = done
+	c.dirRenameActive[id] = activeDirRename{srcIno: srcIno, done: done}
 	c.dirRenameMu.Unlock()
 	return func() {
 		c.dirRenameMu.Lock()
-		c.dirRenameGen.Add(1)
+		c.dirRenameSeq++
+		endSeq := c.dirRenameSeq
 		delete(c.dirRenameActive, id)
+		c.dirRenameRecent = append(c.dirRenameRecent, completedDirRename{seq: endSeq, srcIno: srcIno})
+		if len(c.dirRenameRecent) > maxRecentDirRenames {
+			drop := len(c.dirRenameRecent) - maxRecentDirRenames
+			c.dirRenameEvictedSeq = c.dirRenameRecent[drop-1].seq
+			c.dirRenameRecent = append(c.dirRenameRecent[:0], c.dirRenameRecent[drop:]...)
+		}
 		c.dirRenameMu.Unlock()
 		close(done)
 	}
 }
 
-func (c *FS) snapshotDirRename() (uint64, []chan struct{}) {
+func (c *FS) snapshotDirRenameFor(dirIno uint64) (uint64, []chan struct{}) {
 	c.dirRenameMu.Lock()
-	gen := c.dirRenameGen.Load()
-	var active []chan struct{}
-	if len(c.dirRenameActive) > 0 {
-		active = make([]chan struct{}, 0, len(c.dirRenameActive))
-		for _, ch := range c.dirRenameActive {
-			active = append(active, ch)
+	seq := c.dirRenameSeq
+	var affecting []chan struct{}
+	for _, a := range c.dirRenameActive {
+		if c.canDirRenameAffectLocked(dirIno, a.srcIno) {
+			affecting = append(affecting, a.done)
 		}
 	}
 	c.dirRenameMu.Unlock()
-	return gen, active
+	return seq, affecting
 }
 
-func (c *FS) dirRenameChanged(snap uint64) bool {
-	return c.dirRenameGen.Load() != snap
-}
-
-// collectOverlappingDirRenames merges any dir renames that were active before
-// the listing started with those still active when it finished. Waiting only on
-// this finite snapshot prevents later unrelated renames from starving ReadDir.
-func (c *FS) collectOverlappingDirRenames(before []chan struct{}) []chan struct{} {
+// checkDirRenameOverlap checks whether any active or recently-completed dir
+// rename that can affect dirIno overlapped with a listing starting at startSeq.
+// Only renames affecting dirIno (itself, ancestors, or unknown ancestry) match;
+// unrelated sibling renames never consume retries or trigger ErrAgain.
+func (c *FS) checkDirRenameOverlap(dirIno, startSeq uint64, affectingBefore []chan struct{}) (bool, []chan struct{}) {
 	c.dirRenameMu.Lock()
-	n := len(before) + len(c.dirRenameActive)
-	if n == 0 {
-		c.dirRenameMu.Unlock()
-		return nil
+	overlapped := len(affectingBefore) > 0 || startSeq < c.dirRenameEvictedSeq
+	var waitChans []chan struct{}
+	if len(affectingBefore) > 0 {
+		waitChans = append(waitChans, affectingBefore...)
 	}
-	out := make([]chan struct{}, 0, n)
-	out = append(out, before...)
-	for _, ch := range c.dirRenameActive {
-		out = append(out, ch)
+	for _, a := range c.dirRenameActive {
+		if c.canDirRenameAffectLocked(dirIno, a.srcIno) {
+			overlapped = true
+			waitChans = append(waitChans, a.done)
+		}
+	}
+	if !overlapped {
+		for _, r := range c.dirRenameRecent {
+			if r.seq > startSeq && c.canDirRenameAffectLocked(dirIno, r.srcIno) {
+				overlapped = true
+				break
+			}
+		}
 	}
 	c.dirRenameMu.Unlock()
-	return out
+	return overlapped, waitChans
 }
 
 func (c *FS) waitDirRenames(ctx context.Context, chans []chan struct{}) error {
@@ -613,13 +731,13 @@ func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 			}
 		}
 		startGen := c.cacheGen.Load()
-		startRenameGen, activeBefore := c.snapshotDirRename()
+		startRenameSeq, affectingBefore := c.snapshotDirRenameFor(ino)
 		entries, err := c.Inner.ReadDir(ctx, ino)
 		if err != nil {
 			return nil, err
 		}
-		if len(activeBefore) > 0 || c.dirRenameChanged(startRenameGen) {
-			waitChans = c.collectOverlappingDirRenames(activeBefore)
+		if overlapped, nextWait := c.checkDirRenameOverlap(ino, startRenameSeq, affectingBefore); overlapped {
+			waitChans = nextWait
 			if attempt+1 < maxDirRenameRetries {
 				continue
 			}
@@ -631,6 +749,7 @@ func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 			for _, changedIno := range revAdvanced {
 				c.data.invalidateInode(changedIno)
 			}
+			c.recordDirChildrenParents(ino, entries)
 			c.maybeSpawnReadDirPrefetch(entries, startGen)
 		}
 		return entries, nil
@@ -717,6 +836,7 @@ func (c *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 	c.meta.dirAddChild(parent, name, attr, now)
 	c.meta.markDirEmpty(attr.Ino, now)
 	c.putAttrIfNewer(attr, now)
+	c.recordDirParent(attr.Ino, parent)
 	c.cacheGen.Add(1)
 	return attr, nil
 }
@@ -815,6 +935,7 @@ func (c *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	if hasChild {
 		c.meta.invalidateAttr(childIno)
 		c.meta.invalidateDir(childIno)
+		c.deleteDirParent(childIno)
 	}
 	c.cacheGen.Add(1)
 	return nil
@@ -831,7 +952,27 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 		}
 	}
 	if isPotentialDir {
-		defer c.beginDirRename()()
+		var renameSrcIno uint64
+		if hasSrc {
+			renameSrcIno = srcIno
+		}
+		defer c.beginDirRename(renameSrcIno)()
+	}
+	isPotentialDstDir := false
+	if flags&inofs.RenameExchange != 0 {
+		isPotentialDstDir = !hasDst
+		if hasDst {
+			if dstAttr, ok := c.meta.getAttr(dstIno, time.Now()); !ok || dstAttr.Kind == inofs.KindDir {
+				isPotentialDstDir = true
+			}
+		}
+		if isPotentialDstDir {
+			var renameDstIno uint64
+			if hasDst {
+				renameDstIno = dstIno
+			}
+			defer c.beginDirRename(renameDstIno)()
+		}
 	}
 
 	c.cacheGen.Add(1)
@@ -866,6 +1007,14 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	}
 	if err == nil && flags&inofs.RenameExchange == 0 && (oldParent != newParent || oldName != newName) {
 		c.meta.putDentryNegative(oldParent, oldName, time.Now())
+	}
+	if err == nil {
+		if hasSrc && isPotentialDir {
+			c.recordDirParent(srcIno, newParent)
+		}
+		if flags&inofs.RenameExchange != 0 && hasDst && isPotentialDstDir {
+			c.recordDirParent(dstIno, oldParent)
+		}
 	}
 	c.cacheGen.Add(1)
 	return err
@@ -1331,18 +1480,20 @@ func (c *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 				}
 			}
 			startGen := c.cacheGen.Load()
-			startRenameGen, activeBefore := c.snapshotDirRename()
+			startRenameSeq, affectingBefore := c.snapshotDirRenameFor(ino)
 			page, derr := ds.ReadDirPage(ctx, ino, cursor, limit)
 			if derr != nil {
 				return inofs.DirPage{}, derr
 			}
-			if cursor == "" && (len(activeBefore) > 0 || c.dirRenameChanged(startRenameGen)) {
-				waitChans = c.collectOverlappingDirRenames(activeBefore)
-				if attempt+1 < maxDirRenameRetries {
-					continue
+			if cursor == "" {
+				if overlapped, nextWait := c.checkDirRenameOverlap(ino, startRenameSeq, affectingBefore); overlapped {
+					waitChans = nextWait
+					if attempt+1 < maxDirRenameRetries {
+						continue
+					}
+					// Never return or cache a potentially torn first page.
+					return inofs.DirPage{}, inofs.ErrAgain
 				}
-				// Never return or cache a potentially torn first page.
-				return inofs.DirPage{}, inofs.ErrAgain
 			}
 			if c.cacheGen.Load() == startGen {
 				ts := time.Now()
@@ -1353,6 +1504,7 @@ func (c *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 				} else {
 					revAdvanced = c.meta.warmDirEntries(ino, page.Entries, ts)
 				}
+				c.recordDirChildrenParents(ino, page.Entries)
 				for _, changedIno := range revAdvanced {
 					c.data.invalidateInode(changedIno)
 				}

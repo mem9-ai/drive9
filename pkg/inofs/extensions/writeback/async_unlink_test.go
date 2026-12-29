@@ -1564,6 +1564,50 @@ func TestAsyncUnlinkMissingTargetNodeIDFallsBackToSync(t *testing.T) {
 	}
 }
 
+// noResolverFS wraps a Filesystem WITHOUT embedding BaseFS or implementing
+// NodeIDResolver so inofs.As[inofs.NodeIDResolver] returns false.
+type noResolverFS struct {
+	inofs.Filesystem
+}
+
+func TestAsyncUnlinkNoResolverWithStageFallsBackToSync(t *testing.T) {
+	ctx := context.Background()
+	spy := newAsyncUnlinkSpyFS()
+	_ = createMaterializedFile(t, spy.mem, inofs.RootIno, "no-resolver.txt", []byte("keep"))
+
+	wb, err := New(&noResolverFS{Filesystem: spy}, Config{
+		Policy:              PolicyWriteBack,
+		Exclusive:           true,
+		FlushInterval:       time.Hour,
+		FlushDebounce:       time.Hour,
+		CacheDir:            t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		StreamingChunkBytes: -1,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := wb.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+	// With CacheDir configured (WAL enabled) and no NodeIDResolver, Unlink must
+	// execute synchronously rather than acknowledging an un-WAL'd async unlink.
+	if err := wb.Unlink(ctx, inofs.RootIno, "no-resolver.txt"); err != nil {
+		t.Fatalf("Unlink: %v", err)
+	}
+	if got := spy.totalUnlinks.Load(); got != 1 {
+		t.Fatalf("expected synchronous Inner.Unlink count=1, got %d", got)
+	}
+	if sc := wb.StagedCount(); sc != 0 {
+		t.Fatalf("expected 0 WAL files after sync fallback, got %d", sc)
+	}
+	if _, err := spy.mem.Lookup(ctx, inofs.RootIno, "no-resolver.txt"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("expected file removed synchronously, got %v", err)
+	}
+}
+
 func TestAsyncUnlinkRecoveryClearsSupersededDataWALError(t *testing.T) {
 	ctx := context.Background()
 	spy := newAsyncUnlinkSpyFS()
