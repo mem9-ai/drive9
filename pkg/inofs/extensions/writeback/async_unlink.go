@@ -22,10 +22,14 @@ type pendingUnlink struct {
 
 	inFlight    bool
 	attemptDone chan struct{}
-	done        chan struct{}
 	lastErr     error
 	retryAfter  time.Time
 	failCount   int
+}
+
+type pendingUnlinkSnap struct {
+	realIno uint64
+	nodeID  string
 }
 
 func (w *FS) canAsyncUnlink() bool {
@@ -45,29 +49,76 @@ func (w *FS) hasPendingUnlinkInDirLocked(dirIno uint64) bool {
 }
 
 // snapshotPendingUnlinksInDirLocked snapshots currently pending async unlinks
-// in dirIno (name -> target realIno) before an Inner ReadDir / ReadDirPage
-// call so an unlink that finishes while the inner listing is in flight cannot
-// resurrect a stale deleted entry, while a same-name replacement with a new
-// inode remains visible. Returns nil with zero allocations when dirIno has no
-// pending unlinks.
-func (w *FS) snapshotPendingUnlinksInDirLocked(dirIno uint64) map[string]uint64 {
+// in dirIno (name -> {realIno, targetNodeID}) before an Inner ReadDir /
+// ReadDirPage call so an unlink that finishes while the inner listing is in
+// flight cannot resurrect a stale deleted entry — even if the remote node table
+// evicted and re-interned the deleted server node under a new local inode —
+// while a genuine same-name replacement with a new server identity remains
+// visible. Returns nil with zero allocations when dirIno has no pending unlinks.
+func (w *FS) snapshotPendingUnlinksInDirLocked(dirIno uint64) map[string]pendingUnlinkSnap {
 	if w.pendingParentUnlink[dirIno] == 0 {
 		return nil
 	}
-	snap := make(map[string]uint64, w.pendingParentUnlink[dirIno])
+	snap := make(map[string]pendingUnlinkSnap, w.pendingParentUnlink[dirIno])
 	for dk, u := range w.pendingUnlinks {
 		if dk.parent == dirIno {
-			snap[dk.name] = u.realIno
+			snap[dk.name] = pendingUnlinkSnap{
+				realIno: u.realIno,
+				nodeID:  u.targetNodeID,
+			}
 		}
 	}
 	return snap
+}
+
+// resolveSnapUnlinkNodeIDs resolves stable server node IDs (outside w.mu) for
+// any directory entry whose name matched a pre-I/O pending unlink snapshot but
+// carries a different local inode number. If stable identity cannot be
+// established, ambiguous is true so the caller retries or returns ErrAgain.
+func (w *FS) resolveSnapUnlinkNodeIDs(
+	entries []inofs.DirEntry,
+	snapUnlinks map[string]pendingUnlinkSnap,
+) (map[uint64]string, bool) {
+	if len(snapUnlinks) == 0 || len(entries) == 0 {
+		return nil, false
+	}
+	var (
+		resolver    inofs.NodeIDResolver
+		hasResolver bool
+		checkedRes  bool
+		resolved    map[uint64]string
+	)
+	for i := range entries {
+		e := entries[i]
+		snap, wasPending := snapUnlinks[e.Name]
+		if !wasPending || snap.realIno == 0 || e.Ino == snap.realIno || snap.nodeID == "" {
+			continue
+		}
+		if !checkedRes {
+			resolver, hasResolver = inofs.As[inofs.NodeIDResolver](w.Inner)
+			checkedRes = true
+		}
+		if !hasResolver {
+			return nil, true
+		}
+		gotID, ok := resolver.ResolveNodeID(e.Ino)
+		if !ok || gotID == "" {
+			return nil, true
+		}
+		if resolved == nil {
+			resolved = make(map[uint64]string)
+		}
+		resolved[e.Ino] = gotID
+	}
+	return resolved, false
 }
 
 func (w *FS) isEntryFilteredByUnlinkLocked(
 	dirIno uint64,
 	name string,
 	realIno uint64,
-	snapUnlinks map[string]uint64,
+	snapUnlinks map[string]pendingUnlinkSnap,
+	resolvedNodeIDs map[uint64]string,
 ) bool {
 	if _, unlinking := w.pendingUnlinks[dentryKey{parent: dirIno, name: name}]; unlinking {
 		return true
@@ -75,8 +126,13 @@ func (w *FS) isEntryFilteredByUnlinkLocked(
 	if realIno != 0 && w.unlinkedInos[realIno] {
 		return true
 	}
-	if snapIno, wasPending := snapUnlinks[name]; wasPending && (snapIno == 0 || realIno == snapIno) {
-		return true
+	if snap, wasPending := snapUnlinks[name]; wasPending {
+		if snap.realIno == 0 || realIno == snap.realIno {
+			return true
+		}
+		if snap.nodeID != "" && resolvedNodeIDs[realIno] == snap.nodeID {
+			return true
+		}
 	}
 	return false
 }
@@ -423,7 +479,6 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 		parentNodeID: parentNodeID,
 		targetNodeID: targetNodeID,
 		stageFile:    stageFile,
-		done:         make(chan struct{}),
 	}
 	w.pendingUnlinks[dk] = u
 	w.pendingUnlinkOrder = append(w.pendingUnlinkOrder, u)
@@ -577,17 +632,12 @@ func (w *FS) executePendingUnlink(ctx context.Context, u *pendingUnlink, waitTim
 	u.lastErr = nil
 	attemptDone := u.attemptDone
 	u.attemptDone = nil
-	done := u.done
-	u.done = nil
 	w.mu.Unlock()
 
 	w.completedOps.Add(1)
 	w.cfg.Perf.RecordCommitSuccess()
 	if attemptDone != nil {
 		close(attemptDone)
-	}
-	if done != nil {
-		close(done)
 	}
 	return nil
 }

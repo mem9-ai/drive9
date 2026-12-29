@@ -1338,10 +1338,6 @@ func (w *FS) Stop(ctx context.Context) error {
 			close(u.attemptDone)
 			u.attemptDone = nil
 		}
-		if u.done != nil {
-			close(u.done)
-			u.done = nil
-		}
 	}
 	w.pendingUnlinkOrder = nil
 	clear(w.pendingParentUnlink)

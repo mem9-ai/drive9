@@ -309,7 +309,7 @@ func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 	useLocalMerged := isWBCursor
 	var (
 		resDir      uint64
-		snapUnlinks map[string]uint64
+		snapUnlinks map[string]pendingUnlinkSnap
 	)
 	if !useLocalMerged {
 		w.mu.Lock()
@@ -333,7 +333,9 @@ func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 	}
 
 	if !useLocalMerged && hasDirStream {
+		const maxUnlinkIdentityRetries = 3
 		curCursor := cursor
+		ambiguousRetries := 0
 		for first := true; ; first = false {
 			if !first {
 				w.mu.Lock()
@@ -350,6 +352,20 @@ func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 				}
 				return inofs.DirPage{}, derr
 			}
+			resolvedNodeIDs, ambiguous := w.resolveSnapUnlinkNodeIDs(page.Entries, snapUnlinks)
+			if ambiguous {
+				if innerReceipt != nil {
+					innerReceipt.ReleaseAll(w.pinner)
+				}
+				ambiguousRetries++
+				if ambiguousRetries >= maxUnlinkIdentityRetries {
+					return inofs.DirPage{}, inofs.ErrAgain
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return inofs.DirPage{}, ctxErr
+				}
+				continue
+			}
 
 			w.mu.Lock()
 			var filtered []inofs.DirEntry
@@ -359,7 +375,7 @@ func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 			for i := range page.Entries {
 				e := page.Entries[i]
 				realIno := e.Ino
-				if w.isEntryFilteredByUnlinkLocked(resDir, e.Name, realIno, snapUnlinks) {
+				if w.isEntryFilteredByUnlinkLocked(resDir, e.Name, realIno, snapUnlinks, resolvedNodeIDs) {
 					continue
 				}
 				visIno := w.visibleInoLocked(realIno)

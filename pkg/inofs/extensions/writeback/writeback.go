@@ -1849,19 +1849,49 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 }
 
 func (w *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
-	w.mu.Lock()
-	resDir := w.resolveInoLocked(ino)
-	snapUnlinks := w.snapshotPendingUnlinksInDirLocked(resDir)
-	w.mu.Unlock()
-
+	const maxUnlinkIdentityRetries = 3
 	outerReceipt := inofs.LookupPinFrom(ctx)
-	innerCtx, innerReceipt := w.wrapLookupPinCtx(ctx, outerReceipt)
+	var (
+		resDir          uint64
+		snapUnlinks     map[string]pendingUnlinkSnap
+		entries         []inofs.DirEntry
+		resolvedNodeIDs map[uint64]string
+		innerReceipt    *inofs.LookupPinReceipt
+	)
+	for attempt := range maxUnlinkIdentityRetries {
+		w.mu.Lock()
+		resDir = w.resolveInoLocked(ino)
+		snapUnlinks = w.snapshotPendingUnlinksInDirLocked(resDir)
+		w.mu.Unlock()
+
+		var innerCtx context.Context
+		innerCtx, innerReceipt = w.wrapLookupPinCtx(ctx, outerReceipt)
+		var err error
+		entries, err = w.Inner.ReadDir(innerCtx, resDir)
+		if err != nil {
+			if innerReceipt != nil {
+				innerReceipt.ReleaseAll(w.pinner)
+			}
+			return nil, err
+		}
+		var ambiguous bool
+		resolvedNodeIDs, ambiguous = w.resolveSnapUnlinkNodeIDs(entries, snapUnlinks)
+		if !ambiguous {
+			break
+		}
+		if innerReceipt != nil {
+			innerReceipt.ReleaseAll(w.pinner)
+			innerReceipt = nil
+		}
+		if attempt+1 == maxUnlinkIdentityRetries {
+			return nil, inofs.ErrAgain
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+	}
 	if innerReceipt != nil {
 		defer innerReceipt.ReleaseAll(w.pinner)
-	}
-	entries, err := w.Inner.ReadDir(innerCtx, resDir)
-	if err != nil {
-		return nil, err
 	}
 
 	w.mu.Lock()
@@ -1871,7 +1901,7 @@ func (w *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 		innerRealInoByName = make(map[string]uint64, len(entries))
 	}
 	for _, e := range entries {
-		if w.isEntryFilteredByUnlinkLocked(resDir, e.Name, e.Ino, snapUnlinks) {
+		if w.isEntryFilteredByUnlinkLocked(resDir, e.Name, e.Ino, snapUnlinks, resolvedNodeIDs) {
 			continue
 		}
 		cp := e

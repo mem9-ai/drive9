@@ -3427,3 +3427,330 @@ func TestAsyncUnlinkReadDirSnapshotPreventsStaleResurrection(t *testing.T) {
 		})
 	}
 }
+
+// evictionReinternReadDirFS wraps asyncUnlinkSpyFS to simulate remote node-table
+// eviction re-interning a deleted server node under a different local inode
+// number (same stable NodeID) during an in-flight ReadDir / ReadDirPage.
+type evictionReinternReadDirFS struct {
+	*asyncUnlinkSpyFS
+
+	mu            sync.Mutex
+	staleName     string
+	reinternedIno uint64
+	reinternedNID string
+	hideResolved  bool // when true, ResolveNodeID(reinternedIno) returns ("", false)
+	postReadHit   chan struct{}
+	postReadGate  chan struct{}
+	postOnce      sync.Once
+	rewroteFirst  bool
+}
+
+func (f *evictionReinternReadDirFS) ResolveNodeID(ino uint64) (string, bool) {
+	f.mu.Lock()
+	reIno := f.reinternedIno
+	reNID := f.reinternedNID
+	hide := f.hideResolved
+	f.mu.Unlock()
+	if reIno != 0 && ino == reIno {
+		if hide {
+			return "", false
+		}
+		return reNID, true
+	}
+	return f.mem.ResolveNodeID(ino)
+}
+
+func (f *evictionReinternReadDirFS) InternNodeID(ctx context.Context, nodeID string) (uint64, error) {
+	return f.mem.InternNodeID(ctx, nodeID)
+}
+
+func (f *evictionReinternReadDirFS) rewriteStaleEntries(entries []inofs.DirEntry) []inofs.DirEntry {
+	f.mu.Lock()
+	shouldRewrite := !f.rewroteFirst && f.staleName != "" && f.reinternedIno != 0
+	if shouldRewrite {
+		f.rewroteFirst = true
+	}
+	staleName := f.staleName
+	reIno := f.reinternedIno
+	f.mu.Unlock()
+	if !shouldRewrite {
+		return entries
+	}
+	out := make([]inofs.DirEntry, len(entries))
+	copy(out, entries)
+	for i := range out {
+		if out[i].Name == staleName {
+			out[i].Ino = reIno
+			if out[i].Attr != nil {
+				a := *out[i].Attr
+				a.Ino = reIno
+				out[i].Attr = &a
+			}
+		}
+	}
+	return out
+}
+
+func (f *evictionReinternReadDirFS) holdOnce(ctx context.Context) error {
+	var hit chan struct{}
+	var gate chan struct{}
+	f.postOnce.Do(func() {
+		hit = f.postReadHit
+		gate = f.postReadGate
+	})
+	if hit != nil {
+		select {
+		case hit <- struct{}{}:
+		default:
+		}
+	}
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (f *evictionReinternReadDirFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+	entries, err := f.asyncUnlinkSpyFS.ReadDir(ctx, ino)
+	if err != nil {
+		return nil, err
+	}
+	entries = f.rewriteStaleEntries(entries)
+	if err := f.holdOnce(ctx); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+func (f *evictionReinternReadDirFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+	page, err := f.asyncUnlinkSpyFS.ReadDirPage(ctx, ino, cursor, limit)
+	if err != nil {
+		return inofs.DirPage{}, err
+	}
+	page.Entries = f.rewriteStaleEntries(page.Entries)
+	if err := f.holdOnce(ctx); err != nil {
+		return inofs.DirPage{}, err
+	}
+	return page, nil
+}
+
+func TestReadDirSnapshotFiltersEvictedReinternedNodeID(t *testing.T) {
+	ctx := context.Background()
+	entryNames := func(entries []inofs.DirEntry) []string {
+		out := make([]string, len(entries))
+		for i, e := range entries {
+			out[i] = e.Name
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	type listMode struct {
+		name string
+		list func(ctx context.Context, wb *FS) ([]inofs.DirEntry, error)
+	}
+	modes := []listMode{
+		{
+			name: "ReadDir",
+			list: func(ctx context.Context, wb *FS) ([]inofs.DirEntry, error) {
+				return wb.ReadDir(ctx, inofs.RootIno)
+			},
+		},
+		{
+			name: "ReadDirPage",
+			list: func(ctx context.Context, wb *FS) ([]inofs.DirEntry, error) {
+				// Use an opaque non-empty inner cursor path ("idx:0") so we exercise
+				// ds.ReadDirPage directly with snapUnlinks active.
+				page, err := wb.ReadDirPage(ctx, inofs.RootIno, "idx:0", 64)
+				if err != nil {
+					return nil, err
+				}
+				return page.Entries, nil
+			},
+		},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name+"_evicted_same_node_id_filtered", func(t *testing.T) {
+			spy := newAsyncUnlinkSpyFS()
+			createMaterializedFile(t, spy.mem, inofs.RootIno, "a", []byte("a"))
+			bAttr := createMaterializedFile(t, spy.mem, inofs.RootIno, "b", []byte("b"))
+			bNID, ok := spy.mem.ResolveNodeID(bAttr.Ino)
+			if !ok {
+				t.Fatal("ResolveNodeID(b) failed")
+			}
+
+			unlinkGate := make(chan struct{})
+			var unlinkOnce sync.Once
+			releaseUnlink := func() { unlinkOnce.Do(func() { close(unlinkGate) }) }
+			t.Cleanup(releaseUnlink)
+			spy.mu.Lock()
+			spy.blockUnlinkCh = unlinkGate
+			spy.mu.Unlock()
+
+			postHit := make(chan struct{}, 1)
+			postGate := make(chan struct{})
+			var postOnce sync.Once
+			releasePost := func() { postOnce.Do(func() { close(postGate) }) }
+			t.Cleanup(releasePost)
+
+			inner := &evictionReinternReadDirFS{
+				asyncUnlinkSpyFS: spy,
+				staleName:        "b",
+				reinternedIno:    bAttr.Ino + 100, // different local ino, SAME server NodeID
+				reinternedNID:    bNID,
+				postReadHit:      postHit,
+				postReadGate:     postGate,
+			}
+
+			wb, err := New(inner, Config{
+				Policy:              PolicyWriteBack,
+				Exclusive:           true,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				CacheDir:            t.TempDir(),
+				WriteCacheFreeRatio: -1,
+				StreamingChunkBytes: -1,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if err := wb.Start(ctx); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			t.Cleanup(func() {
+				releaseUnlink()
+				releasePost()
+				_ = wb.Stop(context.Background())
+			})
+
+			if err := wb.Unlink(ctx, inofs.RootIno, "b"); err != nil {
+				t.Fatalf("Unlink(b): %v", err)
+			}
+
+			type listRes struct {
+				entries []inofs.DirEntry
+				err     error
+			}
+			resCh := make(chan listRes, 1)
+			go func() {
+				e, lerr := mode.list(ctx, wb)
+				resCh <- listRes{entries: e, err: lerr}
+			}()
+
+			select {
+			case <-postHit:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for captured inner listing")
+			}
+
+			// Complete background unlink and drain before releasing the captured listing
+			// that holds b under re-interned local inode bAttr.Ino+100 with same NodeID.
+			releaseUnlink()
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("Drain: %v", err)
+			}
+
+			releasePost()
+			res := <-resCh
+			if res.err != nil {
+				t.Fatalf("%s: %v", mode.name, res.err)
+			}
+			got := entryNames(res.entries)
+			if len(got) != 1 || got[0] != "a" {
+				t.Fatalf("%s leaked evicted/re-interned deleted entry b: got %v, want [a]", mode.name, got)
+			}
+		})
+
+		t.Run(mode.name+"_unresolvable_identity_retries_cleanly", func(t *testing.T) {
+			spy := newAsyncUnlinkSpyFS()
+			createMaterializedFile(t, spy.mem, inofs.RootIno, "a", []byte("a"))
+			bAttr := createMaterializedFile(t, spy.mem, inofs.RootIno, "b", []byte("b"))
+			bNID, _ := spy.mem.ResolveNodeID(bAttr.Ino)
+
+			unlinkGate := make(chan struct{})
+			var unlinkOnce sync.Once
+			releaseUnlink := func() { unlinkOnce.Do(func() { close(unlinkGate) }) }
+			t.Cleanup(releaseUnlink)
+			spy.mu.Lock()
+			spy.blockUnlinkCh = unlinkGate
+			spy.mu.Unlock()
+
+			postHit := make(chan struct{}, 1)
+			postGate := make(chan struct{})
+			var postOnce sync.Once
+			releasePost := func() { postOnce.Do(func() { close(postGate) }) }
+			t.Cleanup(releasePost)
+
+			inner := &evictionReinternReadDirFS{
+				asyncUnlinkSpyFS: spy,
+				staleName:        "b",
+				reinternedIno:    bAttr.Ino + 100,
+				reinternedNID:    bNID,
+				hideResolved:     true, // ResolveNodeID fails -> must retry instead of leaking b
+				postReadHit:      postHit,
+				postReadGate:     postGate,
+			}
+
+			wb, err := New(inner, Config{
+				Policy:              PolicyWriteBack,
+				Exclusive:           true,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				CacheDir:            t.TempDir(),
+				WriteCacheFreeRatio: -1,
+				StreamingChunkBytes: -1,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if err := wb.Start(ctx); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			t.Cleanup(func() {
+				releaseUnlink()
+				releasePost()
+				_ = wb.Stop(context.Background())
+			})
+
+			if err := wb.Unlink(ctx, inofs.RootIno, "b"); err != nil {
+				t.Fatalf("Unlink(b): %v", err)
+			}
+
+			type listRes struct {
+				entries []inofs.DirEntry
+				err     error
+			}
+			resCh := make(chan listRes, 1)
+			go func() {
+				e, lerr := mode.list(ctx, wb)
+				resCh <- listRes{entries: e, err: lerr}
+			}()
+
+			select {
+			case <-postHit:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for captured inner listing")
+			}
+
+			releaseUnlink()
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("Drain: %v", err)
+			}
+
+			releasePost()
+			res := <-resCh
+			if res.err != nil {
+				t.Fatalf("%s retry after unresolvable identity: %v", mode.name, res.err)
+			}
+			got := entryNames(res.entries)
+			if len(got) != 1 || got[0] != "a" {
+				t.Fatalf("%s leaked b on unresolvable identity: got %v, want [a]", mode.name, got)
+			}
+		})
+	}
+}
