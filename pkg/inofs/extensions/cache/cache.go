@@ -935,6 +935,15 @@ func (c *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 		c.meta.markDirEmpty(attr.Ino, now)
 		c.putAttrIfNewer(attr, now)
 		c.recordDirParentIfUnchanged(attr.Ino, parent, parentEpoch, parentBusy)
+	} else {
+		// Another local mutation or SSE event raced with Mkdir: do not leave a
+		// stale negative dentry or cached empty parent listing behind, and do
+		// not mark the new dir empty or record a potentially stale dirParent.
+		c.meta.invalidateDentry(parent, name)
+		c.meta.invalidateDirListingOnly(parent)
+		c.meta.invalidateAttr(attr.Ino)
+		c.meta.invalidateDir(attr.Ino)
+		c.deleteDirParent(attr.Ino)
 	}
 	c.cacheGen.Add(1)
 	return attr, nil

@@ -3066,6 +3066,60 @@ func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
 				t.Fatalf("ReadDir(x) after /b rename = (%+v, %v), want [payload.txt]", got, err)
 			}
 		})
+
+		t.Run("mkdir_concurrent_cachegen_invalidates_empty_parent_listing", func(t *testing.T) {
+			ctx := context.Background()
+			mem := inofs.NewMemFS()
+			hub := inofs.NewEventHub()
+
+			inner := &interleavedRenameMkdirFS{
+				BaseFS:           inofs.BaseFS{Inner: mem},
+				mkdirPostName:    "a",
+				mkdirPostEntered: make(chan inofs.Attr, 1),
+				mkdirPostRelease: make(chan struct{}),
+			}
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(inner.mkdirPostRelease) }) }
+			t.Cleanup(release)
+
+			c := New(inner, Config{Exclusive: false, Events: hub, DirTTL: time.Hour, AttrTTL: time.Hour, NegativeTTL: time.Hour})
+			t.Cleanup(func() { _ = c.Stop(ctx) })
+
+			// Mkdir(root, "tree") caches "tree" as empty via markDirEmpty.
+			treeAttr, err := c.Mkdir(ctx, inofs.RootIno, "tree", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir tree: %v", err)
+			}
+			// Populate a negative dentry for ("tree", "a") like mkdir -p does before Mkdir.
+			if _, err := c.Lookup(ctx, treeAttr.Ino, "a"); !errors.Is(err, inofs.ErrNotFound) {
+				t.Fatalf("Lookup tree/a before Mkdir: got %v, want ErrNotFound", err)
+			}
+
+			// Start Mkdir(tree, "a") and fire an unrelated SSE event while it is in flight,
+			// advancing cacheGen so Mkdir takes the conservative invalidation path.
+			mkdirDone := make(chan error, 1)
+			go func() {
+				_, merr := c.Mkdir(ctx, treeAttr.Ino, "a", 0o755)
+				mkdirDone <- merr
+			}()
+			aAttr := <-inner.mkdirPostEntered
+			hub.Publish(inofs.CacheEvent{Kind: inofs.EventDataChanged, Ino: 999999})
+			release()
+			if err := <-mkdirDone; err != nil {
+				t.Fatalf("Mkdir tree/a: %v", err)
+			}
+
+			// Both ReadDir(tree) and Lookup(tree, "a") must observe the new child "a"
+			// rather than returning the stale cached empty dir listing or negative dentry.
+			got, err := c.ReadDir(ctx, treeAttr.Ino)
+			if err != nil || len(got) != 1 || got[0].Name != "a" || got[0].Attr.Ino != aAttr.Ino {
+				t.Fatalf("ReadDir(tree) after concurrent-cacheGen Mkdir = (%+v, %v), want [a]", got, err)
+			}
+			gotAttr, err := c.Lookup(ctx, treeAttr.Ino, "a")
+			if err != nil || gotAttr.Ino != aAttr.Ino {
+				t.Fatalf("Lookup(tree, a) after concurrent-cacheGen Mkdir = (%+v, %v), want ino=%d", gotAttr, err, aAttr.Ino)
+			}
+		})
 	})
 }
 
