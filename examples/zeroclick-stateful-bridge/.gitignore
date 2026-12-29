@@ -1,0 +1,5 @@
+.zeroclick.env
+.zeroclick.env.*
+state.json
+state.json.tmp
+drive9-zeroclick-stateful
