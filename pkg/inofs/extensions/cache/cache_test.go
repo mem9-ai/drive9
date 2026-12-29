@@ -1924,14 +1924,15 @@ func TestPublishedBlockWaiterSurvivesLeaderCancel(t *testing.T) {
 
 type tornRenameDirFS struct {
 	inofs.BaseFS
-	targetDir      uint64
-	countDir       uint64 // if non-zero, readDirAttempt counts only calls for this dir
-	renameEntered  chan struct{}
-	releaseRename  chan struct{}
-	firstTornHit   chan struct{}
-	firstTornOnce  sync.Once
-	readDirAttempt atomic.Int32
-	renameInFlight atomic.Bool
+	targetDir       uint64
+	countDir        uint64 // if non-zero, readDirAttempt counts only calls for this dir
+	blockRenameName string // if non-empty, only block Rename whose oldName matches
+	renameEntered   chan struct{}
+	releaseRename   chan struct{}
+	firstTornHit    chan struct{}
+	firstTornOnce   sync.Once
+	readDirAttempt  atomic.Int32
+	renameInFlight  atomic.Bool
 }
 
 func (f *tornRenameDirFS) countReadDir(ino uint64) {
@@ -1941,6 +1942,9 @@ func (f *tornRenameDirFS) countReadDir(ino uint64) {
 }
 
 func (f *tornRenameDirFS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+	if f.blockRenameName != "" && oldName != f.blockRenameName {
+		return f.Inner.Rename(ctx, oldParent, oldName, newParent, newName, flags)
+	}
 	f.renameInFlight.Store(true)
 	close(f.renameEntered)
 	<-f.releaseRename
@@ -2590,6 +2594,107 @@ func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
 		}
 		if len(p2.Entries) != 2 || p2.Entries[0].Name != "b.txt" || p2.Entries[1].Name != "c.txt" || p2.NextCursor != "" {
 			t.Fatalf("ReadDirPage(idx:1) after Rename = (%+v, next=%q), want [b.txt c.txt] next=\"\"", p2.Entries, p2.NextCursor)
+		}
+	})
+
+	t.Run("dotdot_lookup_and_cold_second_move_preserve_ancestor_fence", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		pAttr, err := mem.Mkdir(ctx, inofs.RootIno, "p", 0o755)
+		if err != nil {
+			t.Fatalf("Mkdir p: %v", err)
+		}
+		aAttr, err := mem.Mkdir(ctx, pAttr.Ino, "a", 0o755)
+		if err != nil {
+			t.Fatalf("Mkdir a: %v", err)
+		}
+		xAttr, err := mem.Mkdir(ctx, aAttr.Ino, "x", 0o755)
+		if err != nil {
+			t.Fatalf("Mkdir x: %v", err)
+		}
+		bAttr, err := mem.Mkdir(ctx, inofs.RootIno, "b", 0o755)
+		if err != nil {
+			t.Fatalf("Mkdir b: %v", err)
+		}
+		_, fh, err := mem.Create(ctx, aAttr.Ino, "keep.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create keep.txt: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		// Verify Lookup(x, "..") never reverses dirParent[a] = x, and a cold
+		// cross-parent Rename invalidates stale parent links under oldParent.
+		for _, target := range []struct {
+			label string
+			ino   uint64
+		}{
+			{"dotdot_ancestor_a", aAttr.Ino},
+			{"cold_second_move_x", xAttr.Ino},
+		} {
+			t.Run(target.label, func(t *testing.T) {
+				inner := &tornRenameDirFS{
+					BaseFS:          inofs.BaseFS{Inner: mem},
+					targetDir:       target.ino,
+					blockRenameName: "p",
+					renameEntered:   make(chan struct{}),
+					releaseRename:   make(chan struct{}),
+					firstTornHit:    make(chan struct{}),
+				}
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { close(inner.releaseRename) }) }
+				t.Cleanup(release)
+
+				c := New(inner, Config{Exclusive: true, DirTTL: time.Hour, AttrTTL: time.Hour})
+				c.dirRenameWaitTimeout = 40 * time.Millisecond
+				t.Cleanup(func() { _ = c.Stop(ctx) })
+
+				if _, err := c.Lookup(ctx, inofs.RootIno, "p"); err != nil {
+					t.Fatalf("Lookup p: %v", err)
+				}
+				if _, err := c.Lookup(ctx, pAttr.Ino, "a"); err != nil {
+					t.Fatalf("Lookup a: %v", err)
+				}
+				if _, err := c.Lookup(ctx, aAttr.Ino, "x"); err != nil {
+					t.Fatalf("Lookup x: %v", err)
+				}
+				if _, err := c.Lookup(ctx, inofs.RootIno, "b"); err != nil {
+					t.Fatalf("Lookup b: %v", err)
+				}
+				// Must not record a -> x.
+				if _, err := c.Lookup(ctx, xAttr.Ino, ".."); err != nil {
+					t.Fatalf("Lookup(x, ..): %v", err)
+				}
+				// Move a/x -> b/x (records x -> b and invalidates b/x dentry),
+				// then move b/x -> a/x with cold source (must drop stale x -> b).
+				if err := c.Rename(ctx, aAttr.Ino, "x", bAttr.Ino, "x", 0); err != nil {
+					t.Fatalf("Rename a/x -> b/x: %v", err)
+				}
+				if err := c.Rename(ctx, bAttr.Ino, "x", aAttr.Ino, "x", 0); err != nil {
+					t.Fatalf("Rename cold b/x -> a/x: %v", err)
+				}
+
+				renameDone := make(chan error, 1)
+				go func() {
+					renameDone <- c.Rename(ctx, inofs.RootIno, "p", inofs.RootIno, "p2", 0)
+				}()
+				<-inner.renameEntered
+
+				if entries, err := c.ReadDir(ctx, target.ino); !errors.Is(err, inofs.ErrAgain) {
+					t.Fatalf("ReadDir(%s) during ancestor /p rename = (%+v, %v), want ErrAgain", target.label, entries, err)
+				}
+				if _, cached := c.meta.getDir(target.ino, time.Now()); cached {
+					t.Fatalf("torn listing of %s must not be cached", target.label)
+				}
+
+				release()
+				if err := <-renameDone; err != nil {
+					t.Fatalf("Rename(/p): %v", err)
+				}
+				// Restore /p2 -> /p for the second subtest.
+				if err := mem.Rename(ctx, inofs.RootIno, "p2", inofs.RootIno, "p", 0); err != nil {
+					t.Fatalf("restore /p: %v", err)
+				}
+			})
 		}
 	})
 }

@@ -132,6 +132,7 @@ func (c *FS) noteLookupMiss(parentIno uint64, name string) {
 			return
 		}
 		fence := c.meta.dirPrefetchSnapshot(parentIno)
+		parentSeq, parentBusy := c.snapshotDirParentGen()
 		startRenameSeq, affectingBefore := c.snapshotDirRenameFor(parentIno)
 		pctx, cancel := context.WithTimeout(ctx, lookupPrefetchTimeout)
 		entries, err := c.Inner.ReadDir(pctx, parentIno)
@@ -146,7 +147,7 @@ func (c *FS) noteLookupMiss(parentIno uint64, name string) {
 		if !installed {
 			return
 		}
-		c.recordDirChildrenParents(parentIno, entries)
+		c.recordDirChildrenParentsIfUnchanged(parentIno, entries, parentSeq, parentBusy)
 		for _, changedIno := range revAdvanced {
 			c.data.invalidateInode(changedIno)
 		}

@@ -456,6 +456,7 @@ func (c *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	}
 
 	startGen := c.cacheGen.Load()
+	parentSeq, parentBusy := c.snapshotDirParentGen()
 	attr, err := c.Inner.Lookup(ctx, parent, name)
 	if err != nil {
 		if errors.Is(err, inofs.ErrNotFound) {
@@ -471,7 +472,14 @@ func (c *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 		c.meta.putDentryPositive(parent, name, attr.Ino, ts)
 		c.putAttrIfNewer(attr, ts)
 		if attr.Kind == inofs.KindDir {
-			c.recordDirParent(attr.Ino, parent)
+			switch name {
+			case "..":
+				c.recordDirParentIfUnchanged(parent, attr.Ino, parentSeq, parentBusy)
+			case ".":
+				// Self lookup carries no parent relationship.
+			default:
+				c.recordDirParentIfUnchanged(attr.Ino, parent, parentSeq, parentBusy)
+			}
 		}
 	}
 	c.noteLookupMiss(parent, name)
@@ -534,6 +542,14 @@ func (c *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	return attr, nil
 }
 
+func (c *FS) snapshotDirParentGen() (uint64, bool) {
+	c.dirRenameMu.Lock()
+	seq := c.dirRenameSeq
+	busy := len(c.dirRenameActive) > 0
+	c.dirRenameMu.Unlock()
+	return seq, busy
+}
+
 func (c *FS) recordDirParent(childIno, parentIno uint64) {
 	if childIno == 0 || childIno == inofs.RootIno || parentIno == 0 || childIno == parentIno {
 		return
@@ -548,13 +564,30 @@ func (c *FS) recordDirParent(childIno, parentIno uint64) {
 	c.dirRenameMu.Unlock()
 }
 
-func (c *FS) recordDirChildrenParents(parentIno uint64, entries []inofs.DirEntry) {
-	if parentIno == 0 || len(entries) == 0 {
+func (c *FS) recordDirParentIfUnchanged(childIno, parentIno, snapSeq uint64, snapBusy bool) {
+	if snapBusy || childIno == 0 || childIno == inofs.RootIno || parentIno == 0 || childIno == parentIno {
+		return
+	}
+	c.dirRenameMu.Lock()
+	if c.dirRenameSeq == snapSeq && len(c.dirRenameActive) == 0 {
+		if c.dirParent == nil {
+			c.dirParent = make(map[uint64]uint64)
+		} else if len(c.dirParent) >= maxTrackedExtInvGens {
+			clear(c.dirParent)
+		}
+		c.dirParent[childIno] = parentIno
+	}
+	c.dirRenameMu.Unlock()
+}
+
+func (c *FS) recordDirChildrenParentsIfUnchanged(parentIno uint64, entries []inofs.DirEntry, snapSeq uint64, snapBusy bool) {
+	if snapBusy || parentIno == 0 || len(entries) == 0 {
 		return
 	}
 	hasDir := false
 	for i := range entries {
-		if entries[i].Kind == inofs.KindDir && entries[i].Ino != 0 && entries[i].Ino != inofs.RootIno && entries[i].Ino != parentIno {
+		e := entries[i]
+		if e.Kind == inofs.KindDir && e.Name != "." && e.Name != ".." && e.Ino != 0 && e.Ino != inofs.RootIno && e.Ino != parentIno {
 			hasDir = true
 			break
 		}
@@ -563,15 +596,30 @@ func (c *FS) recordDirChildrenParents(parentIno uint64, entries []inofs.DirEntry
 		return
 	}
 	c.dirRenameMu.Lock()
-	if c.dirParent == nil {
-		c.dirParent = make(map[uint64]uint64)
-	} else if len(c.dirParent) >= maxTrackedExtInvGens {
-		clear(c.dirParent)
+	if c.dirRenameSeq == snapSeq && len(c.dirRenameActive) == 0 {
+		if c.dirParent == nil {
+			c.dirParent = make(map[uint64]uint64)
+		} else if len(c.dirParent) >= maxTrackedExtInvGens {
+			clear(c.dirParent)
+		}
+		for i := range entries {
+			e := entries[i]
+			if e.Kind == inofs.KindDir && e.Name != "." && e.Name != ".." && e.Ino != 0 && e.Ino != inofs.RootIno && e.Ino != parentIno {
+				c.dirParent[e.Ino] = parentIno
+			}
+		}
 	}
-	for i := range entries {
-		e := entries[i]
-		if e.Kind == inofs.KindDir && e.Ino != 0 && e.Ino != inofs.RootIno && e.Ino != parentIno {
-			c.dirParent[e.Ino] = parentIno
+	c.dirRenameMu.Unlock()
+}
+
+func (c *FS) invalidateDirParentsUnder(parentIno uint64) {
+	if parentIno == 0 {
+		return
+	}
+	c.dirRenameMu.Lock()
+	for child, p := range c.dirParent {
+		if p == parentIno {
+			delete(c.dirParent, child)
 		}
 	}
 	c.dirRenameMu.Unlock()
@@ -731,6 +779,7 @@ func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 			}
 		}
 		startGen := c.cacheGen.Load()
+		parentSeq, parentBusy := c.snapshotDirParentGen()
 		startRenameSeq, affectingBefore := c.snapshotDirRenameFor(ino)
 		entries, err := c.Inner.ReadDir(ctx, ino)
 		if err != nil {
@@ -749,7 +798,7 @@ func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 			for _, changedIno := range revAdvanced {
 				c.data.invalidateInode(changedIno)
 			}
-			c.recordDirChildrenParents(ino, entries)
+			c.recordDirChildrenParentsIfUnchanged(ino, entries, parentSeq, parentBusy)
 			c.maybeSpawnReadDirPrefetch(entries, startGen)
 		}
 		return entries, nil
@@ -1019,12 +1068,22 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 		c.meta.putDentryNegative(oldParent, oldName, time.Now())
 	}
 	if err == nil {
-		if hasSrc && isPotentialDir {
-			c.recordDirParent(srcIno, newParent)
+		if isPotentialDir {
+			if hasSrc {
+				c.recordDirParent(srcIno, newParent)
+			} else if oldParent != newParent {
+				// Source identity was cold: drop cached parent links under oldParent
+				// so a moved directory cannot retain a stale parent chain.
+				c.invalidateDirParentsUnder(oldParent)
+			}
 		}
 		if flags&inofs.RenameExchange != 0 {
-			if hasDst && isPotentialDstDir {
-				c.recordDirParent(dstIno, oldParent)
+			if isPotentialDstDir {
+				if hasDst {
+					c.recordDirParent(dstIno, oldParent)
+				} else if oldParent != newParent {
+					c.invalidateDirParentsUnder(newParent)
+				}
 			}
 		} else if hasDst && (!hasSrc || dstIno != srcIno) {
 			c.deleteDirParent(dstIno)
@@ -1494,6 +1553,7 @@ func (c *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 				}
 			}
 			startGen := c.cacheGen.Load()
+			parentSeq, parentBusy := c.snapshotDirParentGen()
 			startRenameSeq, affectingBefore := c.snapshotDirRenameFor(ino)
 			page, derr := ds.ReadDirPage(ctx, ino, cursor, limit)
 			if derr != nil {
@@ -1516,7 +1576,7 @@ func (c *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 				} else {
 					revAdvanced = c.meta.warmDirEntries(ino, page.Entries, ts)
 				}
-				c.recordDirChildrenParents(ino, page.Entries)
+				c.recordDirChildrenParentsIfUnchanged(ino, page.Entries, parentSeq, parentBusy)
 				for _, changedIno := range revAdvanced {
 					c.data.invalidateInode(changedIno)
 				}
