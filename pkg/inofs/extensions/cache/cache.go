@@ -1336,20 +1336,42 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	if !c.data.enabled() {
 		return c.Inner.ReadAt(ctx, ino, off, dst)
 	}
+	n, err := c.readAt(ctx, ino, off, dst)
+	if err == errPublishedPlanAdvanced {
+		// The first plan advanced the snapshot. Recompute the whole range once.
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		n, err = c.readAt(ctx, ino, off, dst)
+		if err == errPublishedPlanAdvanced {
+			return 0, inofs.ErrConflictRevision
+		}
+	}
+	return n, err
+}
+
+func (c *FS) readAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
 	bs := c.data.blockSize()
 	bypassLimit := max(c.cfg.MaxDataBytes/4, int64(c.cfg.ParallelReadConcurrency)*bs)
+	var file inofs.PublishedRead
+	var epoch inflightKey
 	if c.data.published != nil {
 		snapshot := c.publishedFile
 		if int64(len(dst)) > bypassLimit {
 			snapshot = c.publishedFirstBlock
 		}
-		file, ok := snapshot(ino)
+		var ok bool
+		file, ok = snapshot(ino)
 		if !ok {
 			return c.Inner.ReadAt(ctx, ino, off, dst)
 		}
 		if file.Size <= bs {
 			return c.readPublishedBlock(ctx, file, off, dst)
 		}
+		if off >= file.Size {
+			return 0, nil
+		}
+		epoch.inoGen, epoch.resetGen = c.data.readEpoch(ino)
 	}
 	if int64(len(dst)) > bypassLimit {
 		return c.Inner.ReadAt(ctx, ino, off, dst)
@@ -1359,7 +1381,9 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	var knownRev int64
 	var knownSize int64
 	var hasKnownAttr bool
-	if attr, ok := c.meta.getAttr(ino, now); ok {
+	if c.data.published != nil {
+		knownRev, knownSize, hasKnownAttr = file.Revision, file.Size, true
+	} else if attr, ok := c.meta.getAttr(ino, now); ok {
 		if attr.Kind == inofs.KindRegular && !attr.Virtual && off >= attr.Size {
 			return 0, nil
 		}
@@ -1378,7 +1402,9 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 			lastBlock = maxBlk
 		}
 	}
-	if firstBlock == lastBlock || c.cfg.ParallelReadConcurrency <= 1 {
+	// Retain Published blocks until the entire read can be accepted, even
+	// with one worker. Main keeps its streaming sequential path.
+	if c.data.published == nil && (firstBlock == lastBlock || c.cfg.ParallelReadConcurrency <= 1) {
 		return c.readBlocksSequential(ctx, ino, off, dst, firstBlock, lastBlock, bs)
 	}
 
@@ -1434,11 +1460,15 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		misses = append(misses, i)
 	}
 
-	if len(misses) == 1 {
-		idx := misses[0]
-		c.recordCacheHit("read", false)
-		buf, err := c.fetchBlockUncached(ctx, ino, firstBlock+int64(idx))
-		results[idx] = blockResult{buf: buf, err: err, fetched: true}
+	if len(misses) == 1 || c.cfg.ParallelReadConcurrency <= 1 {
+		for _, idx := range misses {
+			c.recordCacheHit("read", false)
+			buf, err := c.fetchBlockUncached(ctx, ino, firstBlock+int64(idx))
+			results[idx] = blockResult{buf: buf, err: err, fetched: true}
+			if err != nil {
+				break
+			}
+		}
 	} else if len(misses) > 1 {
 		workers := min(c.cfg.ParallelReadConcurrency, len(misses))
 		jobs := make(chan int, len(misses))
@@ -1472,6 +1502,20 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 			}()
 		}
 		wg.Wait()
+	}
+
+	if c.data.published != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		for _, res := range results {
+			if errors.Is(res.err, inofs.ErrConflictRevision) {
+				return 0, res.err
+			}
+		}
+		if !c.currentPublished(file, epoch) {
+			return 0, inofs.ErrConflictRevision
+		}
 	}
 
 	written := 0

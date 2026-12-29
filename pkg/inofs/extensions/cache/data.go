@@ -1637,6 +1637,8 @@ func (c *FS) finishInflight(key inflightKey, flight *inflightFetch, resBuf *bloc
 	return leaderBuf, resErr
 }
 
+var errPublishedPlanAdvanced = fmt.Errorf("published plan advanced: %w", inofs.ErrConflictRevision)
+
 func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey, file *inofs.PublishedRead) (*blockBuf, error) {
 	ino := key.ino
 	blockIdx := key.blockIdx
@@ -1689,9 +1691,20 @@ func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey, file
 		readBuf.Release()
 		return nil, err
 	}
-	if file != nil && knownSize > blockOff && int64(n) != readLen {
-		readBuf.Release()
-		return nil, inofs.ErrConflictRevision
+	if file != nil {
+		// A successful first plan can advance the snapshot even to an empty file.
+		// Reject the old range before testing its length or accepting EOF.
+		if !c.currentPublished(*file, key) {
+			readBuf.Release()
+			if live, ok := c.publishedFile(ino); ok && live.NodeID == file.NodeID && live.Revision > file.Revision {
+				return nil, errPublishedPlanAdvanced
+			}
+			return nil, inofs.ErrConflictRevision
+		}
+		if knownSize > blockOff && int64(n) != readLen {
+			readBuf.Release()
+			return nil, inofs.ErrConflictRevision
+		}
 	}
 	if n == 0 {
 		readBuf.Release()
@@ -1708,17 +1721,14 @@ func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey, file
 
 	rev := knownRev
 	size := knownSize
-	if file != nil {
-		if !c.currentPublished(*file, key) {
-			resBuf.Release()
-			return nil, inofs.ErrConflictRevision
-		}
-	} else if attr, ok := c.meta.getAttr(ino, time.Now()); ok {
-		if attr.Revision > 0 {
-			rev = attr.Revision
-		}
-		if !attr.Virtual && attr.Size > 0 {
-			size = attr.Size
+	if file == nil {
+		if attr, ok := c.meta.getAttr(ino, time.Now()); ok {
+			if attr.Revision > 0 {
+				rev = attr.Revision
+			}
+			if !attr.Virtual && attr.Size > 0 {
+				size = attr.Size
+			}
 		}
 	}
 	c.data.putBufIfEpoch(ino, blockIdx, rev, size, resBuf, time.Now(), &c.cacheGen, startGen, key.inoGen, key.resetGen)

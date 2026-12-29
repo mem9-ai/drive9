@@ -234,7 +234,7 @@ func (d *dataCache) matchesPublishedHint(prior uint64, id string, a inofs.Attr) 
 	return owner, true
 }
 
-// RefreshPublished is called after an explicit BatchRead changed a live inode.
+// RefreshPublished propagates a live inode change from BatchRead or ReadPlan.
 // Replace only an existing Attr, without extending its original permission TTL.
 func (c *FS) RefreshPublished(a inofs.Attr) {
 	m, d := c.meta, c.data

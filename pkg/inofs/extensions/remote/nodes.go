@@ -495,14 +495,13 @@ func (t *nodeTable) updateRevision(ino uint64, revision, size int64) bool {
 // updateExistingV2Attr refreshes metadata/revision for an already-tracked
 // node_id without allocating a new inode. Batch responses can carry optional
 // attrs without changing the existing BatchReader contract.
-func (t *nodeTable) updateExistingV2Attr(attr client.V2MetaAttr) (inofs.Attr, inofs.Attr, bool) {
+func (t *nodeTable) updateExistingV2Attr(ino uint64, attr client.V2MetaAttr) (inofs.Attr, inofs.Attr, bool) {
 	if attr.NodeID == "" {
 		return inofs.Attr{}, inofs.Attr{}, false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	ino, ok := t.byNodeID[attr.NodeID]
-	if !ok {
+	if t.byNodeID[attr.NodeID] != ino {
 		return inofs.Attr{}, inofs.Attr{}, false
 	}
 	entry := t.byIno[ino]

@@ -596,3 +596,58 @@ func TestDemandExplicitUnrequestedKnownNode(t *testing.T) {
 		t.Errorf("extra B changed node: mode=%o rev=%d", live.Mode, live.Revision)
 	}
 }
+
+func TestDemandNewerFirstPlan(t *testing.T) {
+	for _, size := range []int{1024, 1350, 641, 0} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			r, root, s := newDemandRouter(t, 1, nil)
+			ino := demandEntries(t, r, root, 1)[0].Ino
+			a := demandAttr(demandID(1))
+			a.Revision, a.Size = 7, int64(size)
+			data := bytes.Repeat([]byte("N"), size)
+			s.onRequest(func(w http.ResponseWriter, req demandRequest) bool {
+				switch req.Op {
+				case "batch-read":
+					publishRevisionReply(w, a, data, true)
+				case "read-plan":
+					_ = json.NewEncoder(w).Encode(client.V2MetaReadPlanResponse{Attr: a, InlineDataBase64: base64.StdEncoding.EncodeToString(data)})
+				default:
+					return false
+				}
+				return true
+			})
+			f := openDemand(t, r, ino)
+			readDemandResult(t.Context(), f, 1536).check(t, data)
+			if got, err := r.GetAttr(t.Context(), ino); err != nil || got.Revision != 7 || got.Size != a.Size {
+				t.Fatal("metadata did not advance", got, err)
+			}
+			readDemandResult(t.Context(), openDemand(t, r, ino), 1536).check(t, data)
+			if plans := len(s.calls("read-plan")); s.batchCount() != 1 || plans < 1 || plans > 2 {
+				t.Fatalf("batches=%d plans=%d", s.batchCount(), plans)
+			}
+		})
+	}
+}
+
+func TestDemandNewerFirstPlanBounded(t *testing.T) {
+	r, root, s := newDemandRouter(t, 1, nil)
+	id := demandID(1)
+	a, err := r.Lookup(t.Context(), root, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := openDemand(t, r, a.Ino)
+	s.onRequest(func(w http.ResponseWriter, req demandRequest) bool {
+		if req.Op != "read-plan" {
+			return false
+		}
+		fresh := demandAttr(id)
+		fresh.Revision += int64(len(s.calls("read-plan")))
+		_ = json.NewEncoder(w).Encode(client.V2MetaReadPlanResponse{Attr: fresh, InlineDataBase64: base64.StdEncoding.EncodeToString(demandData(id))})
+		return true
+	})
+	readDemandResult(t.Context(), f, 1024).conflict(t)
+	if n := len(s.calls("read-plan")); n != 2 {
+		t.Fatalf("expected a single retry, got %d plans", n)
+	}
+}

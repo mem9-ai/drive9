@@ -1628,7 +1628,18 @@ func (f *FS) acceptPublishedBatch(resp *client.V2MetaBatchReadResponse, byID map
 		return 0, err
 	}
 	decoded := make([][]byte, len(resp.Items))
+	var seen map[string]bool
+	if deliver == nil {
+		seen = make(map[string]bool, len(byID))
+	}
 	for i, item := range resp.Items {
+		index, requested := byID[item.NodeID]
+		if deliver == nil && requested {
+			if seen[item.NodeID] {
+				return 0, publishedProtocolError("duplicate published batch member")
+			}
+			seen[item.NodeID] = true
+		}
 		if item.Status != client.V2MetaBatchStatusOK {
 			continue
 		}
@@ -1638,7 +1649,7 @@ func (f *FS) acceptPublishedBatch(resp *client.V2MetaBatchReadResponse, byID map
 		}
 		// Explicit calls update node attributes. Validate the entire response
 		// before a malformed length can become cached EOF.
-		if index, requested := byID[item.NodeID]; deliver == nil && requested {
+		if deliver == nil && requested {
 			size, rev := int64(len(raw)), item.Revision
 			if a := item.Attr; a != nil {
 				if a.Size != size || a.Kind != client.V2MetaKindFile || (rev > 0 && a.Revision > 0 && a.Revision != rev) {
@@ -1699,7 +1710,7 @@ func (f *FS) acceptPublishedBatch(resp *client.V2MetaBatchReadResponse, byID map
 			if attr.Revision == 0 && item.Revision > 0 {
 				attr.Revision = item.Revision
 			}
-			if updated, prior, ok := f.nodes.updateExistingV2Attr(attr); ok {
+			if updated, prior, ok := f.nodes.updateExistingV2Attr(files[index].Ino, attr); ok {
 				f.observeRevision(updated, prior.Revision)
 				if notify := f.cfg.OnPublishedRevision; notify != nil && (updated.Revision != prior.Revision || updated.Mode != prior.Mode) {
 					notify(updated)

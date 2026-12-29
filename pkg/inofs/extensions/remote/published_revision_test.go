@@ -133,3 +133,74 @@ func TestPublishedReadPlanAfterRefresh(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishedExplicitDuplicate(t *testing.T) {
+	for _, scenario := range []string{"two-ok", "mixed"} {
+		t.Run(scenario, func(t *testing.T) {
+			s, fs, files := strictBatchFixture(t, client.V2MetaCapabilities{}, 4, 4)
+			items := []client.V2MetaBatchItem{strictBatchOK("n0", "good"), strictBatchOK("n1", "first"), strictBatchOK("n1", "second")}
+			for i := range items {
+				items[i].Revision, items[i].Attr.Revision = 7, 7
+			}
+			if scenario == "mixed" {
+				items[2] = client.V2MetaBatchItem{NodeID: "n1", Status: client.V2MetaBatchStatusNotInline}
+			}
+			s.setReadHandler(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != "/v2/meta/batch-read" {
+					return false
+				}
+				s.writeReply(w, okPublishedReply(client.V2MetaBatchReadResponse{Items: items}))
+				return true
+			})
+			got, err := fs.BatchRead(t.Context(), []uint64{files[0].Ino, files[1].Ino})
+			if !errors.Is(err, syscall.EIO) || len(got) != 0 {
+				t.Errorf("duplicate accepted: %v err=%v", got, err)
+			}
+			for _, file := range files {
+				if _, a, ok := fs.PublishedSnapshot(file.Ino); !ok || a.Revision != 2 || a.Size != 4 {
+					t.Errorf("changed metadata %+v", a)
+				}
+			}
+		})
+	}
+}
+
+func TestPublishedFirstPlan(t *testing.T) {
+	for _, mode := range []string{"cached", "direct"} {
+		t.Run(mode, func(t *testing.T) {
+			s, fs, files := strictBatchFixture(t, client.V2MetaCapabilities{}, 4)
+			if mode == "direct" {
+				fs.readPlans = nil
+			}
+			file := files[0]
+			var calls atomic.Int32
+			s.setReadHandler(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != "/v2/meta/read-plan" {
+					return false
+				}
+				body := "longer"
+				switch calls.Add(1) {
+				case 1:
+					body = "short"
+				case 2:
+					body = "too long"
+				}
+				a := publishedTestAttr(file.NodeID, client.V2MetaKindFile, 7, 6, 0644)
+				s.writeReply(w, okPublishedReply(client.V2MetaReadPlanResponse{Attr: a, InlineDataBase64: base64.StdEncoding.EncodeToString([]byte(body))}))
+				return true
+			})
+			buf := make([]byte, 6)
+			for _, bad := range []string{"short", "oversized"} {
+				if n, err := fs.ReadAt(t.Context(), file.Ino, 0, buf); n != 0 || !errors.Is(err, inofs.ErrConflictRevision) {
+					t.Fatalf("%s plan: %d %v", bad, n, err)
+				}
+				if _, a, ok := fs.PublishedSnapshot(file.Ino); !ok || a.Revision != 2 || a.Size != 4 {
+					t.Fatalf("%s plan advanced metadata: %+v", bad, a)
+				}
+			}
+			if n, err := fs.ReadAt(t.Context(), file.Ino, 0, buf); n != 6 || err != nil || string(buf) != "longer" {
+				t.Fatalf("valid newer plan: %d %v %q", n, err, buf)
+			}
+		})
+	}
+}

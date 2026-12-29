@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -781,5 +782,64 @@ func TestPublishedRefreshRejectsStalePageWithoutAttrEntry(t *testing.T) {
 	}
 	if _, ok := c.meta.getAttr(2, time.Now()); ok {
 		t.Error("reinstalled old permissions")
+	}
+}
+
+type firstReadHit struct{ onHit func() }
+
+func (p *firstReadHit) RecordCacheHit(kind string, hit bool) {
+	if kind == "read" && hit && p.onHit != nil {
+		fn := p.onHit
+		p.onHit = nil
+		fn()
+	}
+}
+
+func TestPublishedWholeRead(t *testing.T) {
+	const bs = 64 << 10
+	for _, workers := range []int{1, 2} {
+		for _, scenario := range []string{"refresh", "parallel-misses", "reset", "short-second-block", "stable"} {
+			t.Run(fmt.Sprintf("%d/%s", workers, scenario), func(t *testing.T) {
+				size := 2 * bs
+				if scenario == "parallel-misses" {
+					size = 3 * bs
+				}
+				e := candidateEntry(2, int64(size))
+				hook := &firstReadHit{}
+				c, backend := newCandidateCache(t, []inofs.DirEntry{e}, func(cfg *Config) {
+					cfg.Perf = hook
+					cfg.ParallelReadConcurrency = workers
+					cfg.ReadaheadBlocks = -1
+				})
+				data := strings.Repeat("b", size)
+				if scenario == "short-second-block" {
+					data = data[:len(data)-1]
+				}
+				seedPinFile(t, backend, 2, []byte(data))
+				old := strings.Repeat("a", bs)
+				c.meta.putAttrIfNewer(*e.Attr, time.Now())
+				c.data.put(2, 0, 2, int64(size), []byte(old), time.Now())
+				switch scenario {
+				case "reset":
+					hook.onHit = c.data.resetL1
+				case "refresh", "parallel-misses":
+					hook.onHit = func() {
+						e.Attr.Revision = 7
+						c.RefreshPublished(*e.Attr)
+					}
+				}
+				dst := make([]byte, size)
+				n, err := c.ReadAt(t.Context(), 2, 0, dst)
+				if scenario == "stable" {
+					if err != nil || n != len(dst) || string(dst) != old+data[bs:] {
+						t.Fatalf("stable read n=%d err=%v", n, err)
+					}
+					return
+				}
+				if hook.onHit != nil || n != 0 || !errors.Is(err, inofs.ErrConflictRevision) || !bytes.Equal(dst, make([]byte, size)) {
+					t.Fatalf("read n=%d err=%v first=%q second=%q", n, err, dst[0], dst[bs])
+				}
+			})
+		}
 	}
 }
