@@ -2788,4 +2788,334 @@ func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
 			t.Fatalf("Rename(/b): %v", err)
 		}
 	})
+
+	t.Run("interleaved_rename_and_mkdir_do_not_install_stale_dir_parent", func(t *testing.T) {
+		ctx := context.Background()
+
+		t.Run("interleaved_rename_a_to_b_then_cold_b_to_c", func(t *testing.T) {
+			mem := inofs.NewMemFS()
+			aAttr, err := mem.Mkdir(ctx, inofs.RootIno, "a", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir a: %v", err)
+			}
+			bAttr, err := mem.Mkdir(ctx, inofs.RootIno, "b", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir b: %v", err)
+			}
+			cAttr, err := mem.Mkdir(ctx, inofs.RootIno, "c", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir c: %v", err)
+			}
+			xAttr, err := mem.Mkdir(ctx, aAttr.Ino, "x", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir x: %v", err)
+			}
+			_, fh, err := mem.Create(ctx, xAttr.Ino, "payload.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create payload.txt: %v", err)
+			}
+			_ = fh.Release(ctx)
+
+			// Hook Inner.Rename so the first Rename(a/x -> b/x) executes Inner.Rename,
+			// then pauses right before returning to cache.FS while a second Rename(b/x -> c/x)
+			// runs to completion and bumps dirParentEpoch.
+			r1PostEntered := make(chan struct{})
+			r1PostRelease := make(chan struct{})
+			var r1Once sync.Once
+			releaseR1 := func() { r1Once.Do(func() { close(r1PostRelease) }) }
+			t.Cleanup(releaseR1)
+
+			cBlockEntered := make(chan struct{})
+			cBlockRelease := make(chan struct{})
+			var cOnce sync.Once
+			releaseC := func() { cOnce.Do(func() { close(cBlockRelease) }) }
+			t.Cleanup(releaseC)
+
+			inner := &interleavedRenameMkdirFS{
+				BaseFS:        inofs.BaseFS{Inner: mem},
+				r1OldParent:   aAttr.Ino,
+				r1PostEntered: r1PostEntered,
+				r1PostRelease: r1PostRelease,
+				cBlockName:    "c",
+				cBlockEntered: cBlockEntered,
+				cBlockRelease: cBlockRelease,
+			}
+			inner.targetDir.Store(xAttr.Ino)
+
+			c := New(inner, Config{Exclusive: true, DirTTL: time.Hour, AttrTTL: time.Hour})
+			c.dirRenameWaitTimeout = 40 * time.Millisecond
+			t.Cleanup(func() { _ = c.Stop(ctx) })
+
+			// Warm /a, /b, /c, /a/x -> dirParent has x -> a -> root.
+			for _, step := range []struct {
+				parent uint64
+				name   string
+			}{
+				{inofs.RootIno, "a"},
+				{inofs.RootIno, "b"},
+				{inofs.RootIno, "c"},
+				{aAttr.Ino, "x"},
+			} {
+				if _, err := c.Lookup(ctx, step.parent, step.name); err != nil {
+					t.Fatalf("Lookup(%s): %v", step.name, err)
+				}
+			}
+
+			r1Done := make(chan error, 1)
+			go func() {
+				r1Done <- c.Rename(ctx, aAttr.Ino, "x", bAttr.Ino, "x", 0)
+			}()
+			<-r1PostEntered
+
+			// Goroutine 2 moves cold /b/x -> /c/x while Goroutine 1 is post-Inner.Rename.
+			if err := c.Rename(ctx, bAttr.Ino, "x", cAttr.Ino, "x", 0); err != nil {
+				t.Fatalf("Rename b/x -> c/x: %v", err)
+			}
+			releaseR1()
+			if err := <-r1Done; err != nil {
+				t.Fatalf("Rename a/x -> b/x: %v", err)
+			}
+
+			// Now rename /c -> /c2 while listing x: must NOT treat /c as unrelated or cache torn [].
+			rcDone := make(chan error, 1)
+			go func() {
+				rcDone <- c.Rename(ctx, inofs.RootIno, "c", inofs.RootIno, "c2", 0)
+			}()
+			<-cBlockEntered
+
+			if entries, err := c.ReadDir(ctx, xAttr.Ino); !errors.Is(err, inofs.ErrAgain) {
+				t.Fatalf("ReadDir(x) during /c rename = (%+v, %v), want ErrAgain", entries, err)
+			}
+			if _, cached := c.meta.getDir(xAttr.Ino, time.Now()); cached {
+				t.Fatal("torn [] must not be cached for x")
+			}
+
+			releaseC()
+			if err := <-rcDone; err != nil {
+				t.Fatalf("Rename(/c -> /c2): %v", err)
+			}
+			got, err := c.ReadDir(ctx, xAttr.Ino)
+			if err != nil || len(got) != 1 || got[0].Name != "payload.txt" {
+				t.Fatalf("ReadDir(x) after /c rename = (%+v, %v), want [payload.txt]", got, err)
+			}
+		})
+
+		t.Run("interleaved_mkdir_and_rename", func(t *testing.T) {
+			mem := inofs.NewMemFS()
+			aAttr, err := mem.Mkdir(ctx, inofs.RootIno, "a", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir a: %v", err)
+			}
+			bAttr, err := mem.Mkdir(ctx, inofs.RootIno, "b", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir b: %v", err)
+			}
+
+			mkdirPostEntered := make(chan inofs.Attr, 1)
+			mkdirPostRelease := make(chan struct{})
+			var mkOnce sync.Once
+			releaseMk := func() { mkOnce.Do(func() { close(mkdirPostRelease) }) }
+			t.Cleanup(releaseMk)
+
+			bBlockEntered := make(chan struct{})
+			bBlockRelease := make(chan struct{})
+			var bOnce sync.Once
+			releaseB := func() { bOnce.Do(func() { close(bBlockRelease) }) }
+			t.Cleanup(releaseB)
+
+			inner := &interleavedRenameMkdirFS{
+				BaseFS:           inofs.BaseFS{Inner: mem},
+				mkdirPostName:    "x",
+				mkdirPostEntered: mkdirPostEntered,
+				mkdirPostRelease: mkdirPostRelease,
+				cBlockName:       "b",
+				cBlockEntered:    bBlockEntered,
+				cBlockRelease:    bBlockRelease,
+			}
+
+			c := New(inner, Config{Exclusive: true, DirTTL: time.Hour, AttrTTL: time.Hour})
+			c.dirRenameWaitTimeout = 40 * time.Millisecond
+			t.Cleanup(func() { _ = c.Stop(ctx) })
+
+			if _, err := c.Lookup(ctx, inofs.RootIno, "a"); err != nil {
+				t.Fatalf("Lookup a: %v", err)
+			}
+			if _, err := c.Lookup(ctx, inofs.RootIno, "b"); err != nil {
+				t.Fatalf("Lookup b: %v", err)
+			}
+
+			mkDone := make(chan error, 1)
+			go func() {
+				_, merr := c.Mkdir(ctx, aAttr.Ino, "x", 0o755)
+				mkDone <- merr
+			}()
+			xAttr := <-mkdirPostEntered
+			inner.targetDir.Store(xAttr.Ino)
+			_, fh, err := mem.Create(ctx, xAttr.Ino, "payload.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create payload.txt: %v", err)
+			}
+			_ = fh.Release(ctx)
+
+			// Move /a/x -> /b/x before Mkdir returns to record dirParent[x]=a.
+			if err := c.Rename(ctx, aAttr.Ino, "x", bAttr.Ino, "x", 0); err != nil {
+				t.Fatalf("Rename a/x -> b/x: %v", err)
+			}
+			releaseMk()
+			if err := <-mkDone; err != nil {
+				t.Fatalf("Mkdir x: %v", err)
+			}
+
+			// Rename /b -> /b2 while listing x: Mkdir must not have reinstalled x -> a.
+			rbDone := make(chan error, 1)
+			go func() {
+				rbDone <- c.Rename(ctx, inofs.RootIno, "b", inofs.RootIno, "b2", 0)
+			}()
+			<-bBlockEntered
+
+			if entries, err := c.ReadDir(ctx, xAttr.Ino); !errors.Is(err, inofs.ErrAgain) {
+				t.Fatalf("ReadDir(x) during /b rename after interleaved Mkdir = (%+v, %v), want ErrAgain", entries, err)
+			}
+			if _, cached := c.meta.getDir(xAttr.Ino, time.Now()); cached {
+				t.Fatal("torn [] must not be cached for x after interleaved Mkdir")
+			}
+
+			releaseB()
+			if err := <-rbDone; err != nil {
+				t.Fatalf("Rename(/b -> /b2): %v", err)
+			}
+			got, err := c.ReadDir(ctx, xAttr.Ino)
+			if err != nil || len(got) != 1 || got[0].Name != "payload.txt" {
+				t.Fatalf("ReadDir(x) after /b rename = (%+v, %v), want [payload.txt]", got, err)
+			}
+		})
+
+		t.Run("event_attr_changed_clears_stale_dir_parent_when_old_parent_evicted", func(t *testing.T) {
+			mem := inofs.NewMemFS()
+			aAttr, err := mem.Mkdir(ctx, inofs.RootIno, "a", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir a: %v", err)
+			}
+			bAttr, err := mem.Mkdir(ctx, inofs.RootIno, "b", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir b: %v", err)
+			}
+			xAttr, err := mem.Mkdir(ctx, aAttr.Ino, "x", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir x: %v", err)
+			}
+			_, fh, err := mem.Create(ctx, xAttr.Ino, "payload.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create payload.txt: %v", err)
+			}
+			_ = fh.Release(ctx)
+
+			inner := &tornRenameDirFS{
+				BaseFS:          inofs.BaseFS{Inner: mem},
+				targetDir:       xAttr.Ino,
+				blockRenameName: "b",
+				renameEntered:   make(chan struct{}),
+				releaseRename:   make(chan struct{}),
+				firstTornHit:    make(chan struct{}),
+			}
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(inner.releaseRename) }) }
+			t.Cleanup(release)
+
+			hub := inofs.NewEventHub()
+			c := New(inner, Config{Exclusive: false, Events: hub, DirTTL: time.Hour, AttrTTL: time.Hour})
+			c.dirRenameWaitTimeout = 40 * time.Millisecond
+			t.Cleanup(func() { _ = c.Stop(ctx) })
+
+			if _, err := c.Lookup(ctx, inofs.RootIno, "a"); err != nil {
+				t.Fatalf("Lookup a: %v", err)
+			}
+			if _, err := c.Lookup(ctx, aAttr.Ino, "x"); err != nil {
+				t.Fatalf("Lookup a/x: %v", err)
+			}
+			if _, err := c.Lookup(ctx, inofs.RootIno, "b"); err != nil {
+				t.Fatalf("Lookup b: %v", err)
+			}
+
+			// Simulate peer Rename(/a/x -> /b/x) when /a was evicted from remote.nodes,
+			// so only EventAttrChanged{Ino: x} is emitted for x.
+			if err := mem.Rename(ctx, aAttr.Ino, "x", bAttr.Ino, "x", 0); err != nil {
+				t.Fatalf("peer Rename: %v", err)
+			}
+			hub.Publish(inofs.CacheEvent{Kind: inofs.EventAttrChanged, Ino: xAttr.Ino})
+
+			renameDone := make(chan error, 1)
+			go func() {
+				renameDone <- c.Rename(ctx, inofs.RootIno, "b", inofs.RootIno, "b2", 0)
+			}()
+			<-inner.renameEntered
+
+			if entries, err := c.ReadDir(ctx, xAttr.Ino); !errors.Is(err, inofs.ErrAgain) {
+				t.Fatalf("ReadDir(x) after EventAttrChanged + /b rename = (%+v, %v), want ErrAgain", entries, err)
+			}
+			if _, cached := c.meta.getDir(xAttr.Ino, time.Now()); cached {
+				t.Fatal("torn [] must not be cached for x")
+			}
+
+			release()
+			if err := <-renameDone; err != nil {
+				t.Fatalf("Rename(/b): %v", err)
+			}
+			got, err := c.ReadDir(ctx, xAttr.Ino)
+			if err != nil || len(got) != 1 || got[0].Name != "payload.txt" {
+				t.Fatalf("ReadDir(x) after /b rename = (%+v, %v), want [payload.txt]", got, err)
+			}
+		})
+	})
+}
+
+type interleavedRenameMkdirFS struct {
+	inofs.BaseFS
+	targetDir        atomic.Uint64
+	r1OldParent      uint64
+	r1PostEntered    chan struct{}
+	r1PostRelease    chan struct{}
+	r1Once           sync.Once
+	mkdirPostName    string
+	mkdirPostEntered chan inofs.Attr
+	mkdirPostRelease chan struct{}
+	cBlockName       string
+	cBlockEntered    chan struct{}
+	cBlockRelease    chan struct{}
+	cInFlight        atomic.Bool
+}
+
+func (f *interleavedRenameMkdirFS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
+	attr, err := f.Inner.Mkdir(ctx, parent, name, mode)
+	if err == nil && f.mkdirPostName != "" && name == f.mkdirPostName {
+		f.mkdirPostEntered <- attr
+		<-f.mkdirPostRelease
+	}
+	return attr, err
+}
+
+func (f *interleavedRenameMkdirFS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+	if f.cBlockName != "" && oldName == f.cBlockName {
+		f.cInFlight.Store(true)
+		close(f.cBlockEntered)
+		<-f.cBlockRelease
+		err := f.Inner.Rename(ctx, oldParent, oldName, newParent, newName, flags)
+		f.cInFlight.Store(false)
+		return err
+	}
+	err := f.Inner.Rename(ctx, oldParent, oldName, newParent, newName, flags)
+	if err == nil && f.r1OldParent != 0 && oldParent == f.r1OldParent {
+		f.r1Once.Do(func() {
+			close(f.r1PostEntered)
+			<-f.r1PostRelease
+		})
+	}
+	return err
+}
+
+func (f *interleavedRenameMkdirFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+	if target := f.targetDir.Load(); target != 0 && ino == target && f.cInFlight.Load() {
+		return []inofs.DirEntry{}, nil
+	}
+	return f.Inner.ReadDir(ctx, ino)
 }
