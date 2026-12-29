@@ -1,0 +1,480 @@
+package writeback
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/mem9-ai/drive9/pkg/inofs"
+)
+
+/* Exclusive-Mode Asynchronous Unlink Engine */
+
+type pendingUnlink struct {
+	key          dentryKey
+	parentIno    uint64
+	name         string
+	realIno      uint64
+	parentNodeID string
+	targetNodeID string
+	stageFile    string
+
+	inFlight    bool
+	attemptDone chan struct{}
+	done        chan struct{}
+	lastErr     error
+	retryAfter  time.Time
+	failCount   int
+}
+
+func (w *FS) canAsyncUnlink() bool {
+	return w.cfg.Exclusive && w.cfg.Policy == PolicyWriteBack
+}
+
+func (w *FS) isUnlinkedIno(ino uint64) bool {
+	w.mu.Lock()
+	resolved := w.resolveInoLocked(ino)
+	unlinked := w.unlinkedInos[resolved]
+	w.mu.Unlock()
+	return unlinked
+}
+
+func (w *FS) hasPendingUnlinkInDirLocked(dirIno uint64) bool {
+	return w.pendingParentUnlink[dirIno] > 0
+}
+
+// discardBufLocked drops all buffered RAM/spill/metadata state from buf and
+// removes realIno from w.inodes while holding w.mu. Returns any superseded
+// staging WAL filename to be removed after releasing w.mu.
+func (w *FS) discardBufLocked(realIno uint64, buf *inodeBuf) string {
+	buf.detachActiveSpillLocked()
+	buf.inFlight.clear()
+	buf.clearInFlightMetaLocked()
+	buf.intervals.clear()
+	buf.hasTruncate = false
+	buf.truncateFloor = 0
+	buf.hasPendingSize = false
+	buf.pendingSize = 0
+	buf.hasLogicalSize = false
+	buf.meta = nil
+	buf.flushed = true
+	buf.streamReady = false
+	buf.streamFailCount = 0
+	buf.streamBackoffUntil = time.Time{}
+	buf.flushGen++
+	stageFile := w.clearBufStageLocked(realIno, buf)
+	w.syncBufAccountingLocked(buf)
+	if w.inodes[realIno] == buf {
+		delete(w.inodes, realIno)
+		w.syncInoPinLocked(realIno)
+	}
+	return stageFile
+}
+
+// enqueueAsyncUnlink validates and enqueues an asynchronous unlink in exclusive
+// writeback mode. Returns (true, nil) when a concurrent deferred create won the
+// race at (resParent, name) and the caller should retry the Unlink loop.
+func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name string) (bool, error) {
+	attr, err := w.Inner.Lookup(ctx, resParent, name)
+	if err != nil {
+		return false, err
+	}
+	if attr.Kind == inofs.KindDir {
+		return false, inofs.ErrIsDir
+	}
+	if attr.Nlink > 1 {
+		// Hardlink: fall back to synchronous Inner.Unlink so Nlink accounting stays exact.
+		return false, w.Inner.Unlink(ctx, resParent, name)
+	}
+
+	var (
+		parentNodeID string
+		targetNodeID string
+		stageFile    string
+	)
+	if resolver, ok := inofs.As[inofs.NodeIDResolver](w.Inner); ok {
+		parentNodeID, _ = resolver.ResolveNodeID(resParent)
+		targetNodeID, _ = resolver.ResolveNodeID(attr.Ino)
+	}
+	if w.stage != nil && parentNodeID != "" {
+		meta := stageRecordMeta{
+			Kind:         stageKindUnlink,
+			ParentNodeID: parentNodeID,
+			Name:         name,
+			NodeID:       targetNodeID,
+			OpID:         newStageOpID(),
+		}
+		var serr error
+		stageFile, serr = w.stage.persistStream(meta, nil, !w.cfg.LazyStaging)
+		if serr != nil {
+			return false, serr
+		}
+	}
+
+	dk := dentryKey{parent: resParent, name: name}
+	var oldStageFile string
+	w.mu.Lock()
+	if _, isPending := w.pendingDentries[dk]; isPending {
+		w.mu.Unlock()
+		if stageFile != "" && w.stage != nil {
+			w.stage.RemoveFile(stageFile)
+		}
+		return true, nil
+	}
+	if _, already := w.pendingUnlinks[dk]; already {
+		w.mu.Unlock()
+		if stageFile != "" && w.stage != nil {
+			w.stage.RemoveFile(stageFile)
+		}
+		return false, inofs.ErrNotFound
+	}
+	if attr.Ino != 0 && w.unlinkedInos[attr.Ino] {
+		w.mu.Unlock()
+		if stageFile != "" && w.stage != nil {
+			w.stage.RemoveFile(stageFile)
+		}
+		return false, inofs.ErrNotFound
+	}
+
+	u := &pendingUnlink{
+		key:          dk,
+		parentIno:    resParent,
+		name:         name,
+		realIno:      attr.Ino,
+		parentNodeID: parentNodeID,
+		targetNodeID: targetNodeID,
+		stageFile:    stageFile,
+		done:         make(chan struct{}),
+	}
+	w.pendingUnlinks[dk] = u
+	w.pendingUnlinkOrder = append(w.pendingUnlinkOrder, dk)
+	w.pendingParentUnlink[resParent]++
+	if attr.Ino != 0 {
+		w.unlinkedInos[attr.Ino] = true
+	}
+	w.syncInoPinLocked(resParent)
+
+	if attr.Ino != 0 {
+		if buf := w.inodes[attr.Ino]; buf != nil && !buf.hasInFlightFlush() && !buf.streamingActive {
+			oldStageFile = w.discardBufLocked(attr.Ino, buf)
+		}
+	}
+	w.mu.Unlock()
+
+	// Remove any superseded data WAL STRICTLY AFTER stageKindUnlink WAL is committed.
+	if oldStageFile != "" && w.stage != nil {
+		w.stage.RemoveFile(oldStageFile)
+	}
+	w.wakeWorkers()
+	return false, nil
+}
+
+// dispatchPendingUnlinks dispatches ready pending unlinks concurrently via
+// w.bgUploadSem up to UploadConcurrency with no debounce delay.
+func (w *FS) dispatchPendingUnlinks(bgCtx context.Context, now time.Time) {
+	w.mu.Lock()
+	if len(w.pendingUnlinks) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	var ready []*pendingUnlink
+	compacted := w.pendingUnlinkOrder[:0]
+	for _, dk := range w.pendingUnlinkOrder {
+		u, ok := w.pendingUnlinks[dk]
+		if !ok {
+			continue
+		}
+		compacted = append(compacted, dk)
+		if u.inFlight {
+			continue
+		}
+		if !u.retryAfter.IsZero() && now.Before(u.retryAfter) {
+			continue
+		}
+		ready = append(ready, u)
+	}
+	w.pendingUnlinkOrder = compacted
+	w.mu.Unlock()
+
+	for _, u := range ready {
+		if bgCtx.Err() != nil {
+			return
+		}
+		select {
+		case w.bgUploadSem <- struct{}{}:
+		default:
+			return
+		}
+		w.mu.Lock()
+		cur, ok := w.pendingUnlinks[u.key]
+		if !ok || cur != u || u.inFlight || (!u.retryAfter.IsZero() && now.Before(u.retryAfter)) {
+			w.mu.Unlock()
+			<-w.bgUploadSem
+			continue
+		}
+		u.inFlight = true
+		u.lastErr = nil
+		u.attemptDone = make(chan struct{})
+		w.mu.Unlock()
+
+		w.bgWG.Add(1)
+		go func(u *pendingUnlink) {
+			var err error
+			defer func() {
+				<-w.bgUploadSem
+				w.bgWG.Done()
+				if err == nil {
+					w.wakeWorkers()
+				}
+			}()
+			err = w.executePendingUnlink(bgCtx, u, 0)
+		}(u)
+	}
+}
+
+// executePendingUnlink executes a previously claimed pendingUnlink (caller set
+// u.inFlight = true and allocated u.attemptDone under w.mu).
+// Strictly respects lock ordering: drainMu -> buf.flushMu -> buf.stageMu -> w.mu.
+func (w *FS) executePendingUnlink(ctx context.Context, u *pendingUnlink, waitTimeout time.Duration) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		w.finishPendingUnlinkFailure(u, ctxErr, false)
+		return ctxErr
+	}
+
+	if u.realIno != 0 {
+		w.mu.Lock()
+		buf := w.inodes[u.realIno]
+		w.mu.Unlock()
+		if buf != nil {
+			buf.flushWaiters.Add(1)
+			lockErr := buf.flushMu.lock(ctx, waitTimeout)
+			buf.flushWaiters.Add(-1)
+			if lockErr != nil {
+				w.finishPendingUnlinkFailure(u, lockErr, false)
+				return lockErr
+			}
+			w.dropUnlinkedBuf(u.realIno, buf)
+			buf.flushMu.unlock()
+		}
+	}
+
+	w.inFlightOps.Add(1)
+	w.cfg.Perf.RecordCommitEnqueue()
+	err := w.Inner.Unlink(ctx, u.parentIno, u.name)
+	w.inFlightOps.Add(-1)
+	if errors.Is(err, inofs.ErrNotFound) {
+		err = nil
+	}
+	if err != nil {
+		w.finishPendingUnlinkFailure(u, err, true)
+		return err
+	}
+
+	if u.stageFile != "" && w.stage != nil {
+		w.stage.RemoveFile(u.stageFile)
+	}
+
+	w.mu.Lock()
+	if cur, ok := w.pendingUnlinks[u.key]; ok && cur == u {
+		delete(w.pendingUnlinks, u.key)
+		if c := w.pendingParentUnlink[u.parentIno]; c <= 1 {
+			delete(w.pendingParentUnlink, u.parentIno)
+		} else {
+			w.pendingParentUnlink[u.parentIno] = c - 1
+		}
+		if u.realIno != 0 {
+			delete(w.unlinkedInos, u.realIno)
+		}
+		w.syncInoPinLocked(u.parentIno)
+	}
+	u.inFlight = false
+	u.lastErr = nil
+	attemptDone := u.attemptDone
+	u.attemptDone = nil
+	done := u.done
+	u.done = nil
+	w.mu.Unlock()
+
+	w.completedOps.Add(1)
+	w.cfg.Perf.RecordCommitSuccess()
+	if attemptDone != nil {
+		close(attemptDone)
+	}
+	if done != nil {
+		close(done)
+	}
+	return nil
+}
+
+func (w *FS) finishPendingUnlinkFailure(u *pendingUnlink, err error, countOp bool) {
+	if countOp {
+		w.failedOps.Add(1)
+		w.recordCommitErr(err)
+	}
+	w.mu.Lock()
+	u.inFlight = false
+	u.lastErr = err
+	if countOp {
+		u.failCount++
+		u.retryAfter = time.Now().Add(streamBackoffDuration(u.failCount))
+	}
+	attemptDone := u.attemptDone
+	u.attemptDone = nil
+	w.mu.Unlock()
+	if attemptDone != nil {
+		close(attemptDone)
+	}
+}
+
+// waitPendingUnlinkKey ensures any pending async unlink on (parentIno, name)
+// completes on Inner before a recreating or renaming namespace operation proceeds.
+func (w *FS) waitPendingUnlinkKey(ctx context.Context, parentIno uint64, name string, waitTimeout time.Duration) error {
+	dk := dentryKey{parent: parentIno, name: name}
+	for {
+		w.mu.Lock()
+		u, ok := w.pendingUnlinks[dk]
+		if !ok {
+			w.mu.Unlock()
+			return nil
+		}
+		if u.inFlight {
+			waitCh := u.attemptDone
+			w.mu.Unlock()
+			if err := waitForChan(ctx, waitCh, waitTimeout); err != nil {
+				return err
+			}
+			w.mu.Lock()
+			cur, stillPresent := w.pendingUnlinks[dk]
+			if !stillPresent || cur != u {
+				w.mu.Unlock()
+				return nil
+			}
+			if !u.inFlight && u.lastErr != nil {
+				err := u.lastErr
+				w.mu.Unlock()
+				return err
+			}
+			w.mu.Unlock()
+			continue
+		}
+		u.inFlight = true
+		u.lastErr = nil
+		u.attemptDone = make(chan struct{})
+		w.mu.Unlock()
+
+		return w.executePendingUnlink(ctx, u, waitTimeout)
+	}
+}
+
+// flushPendingUnlinksForDir concurrently flushes all pending async unlinks
+// inside dirIno up to UploadConcurrency.
+func (w *FS) flushPendingUnlinksForDir(ctx context.Context, dirIno uint64, waitTimeout time.Duration) error {
+	return w.flushPendingUnlinks(ctx, dirIno, true, waitTimeout)
+}
+
+// flushAllPendingUnlinks concurrently flushes all pending async unlinks across
+// the filesystem up to UploadConcurrency.
+func (w *FS) flushAllPendingUnlinks(ctx context.Context) error {
+	return w.flushPendingUnlinks(ctx, 0, false, 0)
+}
+
+func (w *FS) flushPendingUnlinks(
+	ctx context.Context,
+	filterDir uint64,
+	hasDirFilter bool,
+	waitTimeout time.Duration,
+) error {
+	type waitItem struct {
+		u  *pendingUnlink
+		ch chan struct{}
+	}
+
+	for {
+		w.mu.Lock()
+		if len(w.pendingUnlinks) == 0 || (hasDirFilter && w.pendingParentUnlink[filterDir] == 0) {
+			w.mu.Unlock()
+			return nil
+		}
+
+		var (
+			toRun  []*pendingUnlink
+			toWait []waitItem
+		)
+		for _, u := range w.pendingUnlinks {
+			if hasDirFilter && u.parentIno != filterDir {
+				continue
+			}
+			if u.inFlight {
+				toWait = append(toWait, waitItem{u: u, ch: u.attemptDone})
+				continue
+			}
+			u.inFlight = true
+			u.lastErr = nil
+			u.attemptDone = make(chan struct{})
+			toRun = append(toRun, u)
+		}
+		w.mu.Unlock()
+
+		if len(toRun) == 0 && len(toWait) == 0 {
+			return nil
+		}
+
+		var (
+			wg       sync.WaitGroup
+			errMu    sync.Mutex
+			firstErr error
+		)
+		recordErr := func(err error) {
+			if err == nil {
+				return
+			}
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = err
+			}
+			errMu.Unlock()
+		}
+
+		if len(toRun) > 0 {
+			workers := min(max(1, w.cfg.UploadConcurrency), len(toRun))
+			jobs := make(chan *pendingUnlink, len(toRun))
+			for _, u := range toRun {
+				jobs <- u
+			}
+			close(jobs)
+
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for u := range jobs {
+						if err := w.executePendingUnlink(ctx, u, waitTimeout); err != nil {
+							recordErr(err)
+						}
+					}
+				}()
+			}
+		}
+
+		for _, item := range toWait {
+			if err := waitForChan(ctx, item.ch, waitTimeout); err != nil {
+				recordErr(err)
+				break
+			}
+			w.mu.Lock()
+			if cur, stillPresent := w.pendingUnlinks[item.u.key]; stillPresent && cur == item.u && !item.u.inFlight && item.u.lastErr != nil {
+				recordErr(item.u.lastErr)
+			}
+			w.mu.Unlock()
+		}
+
+		wg.Wait()
+		if firstErr != nil {
+			return firstErr
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+	}
+}

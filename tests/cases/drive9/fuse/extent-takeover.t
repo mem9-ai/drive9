@@ -256,7 +256,7 @@ check shell --req 'drive9-extent-random-writes-and-dual-mount' --claim 'fsync-cy
 
     M2="$RUN_DIR/mount2"
     mkdir -p "$M2"
-    "$CLI" mount --mode=fuse --profile none --durability fsync ":/" "$M2" >"$RUN_DIR/mount2.log" 2>&1
+    "$CLI" mount --mode=fuse --exclusive=false --profile none --durability fsync ":/" "$M2" >"$RUN_DIR/mount2.log" 2>&1
     trap '\''"$CLI" umount --timeout 30s "$M2" >/dev/null 2>&1 || true'\'' EXIT
     test "$(python3 "$HELPER" sha "$M2/$TROOT/comp.bin")" = "$comp_sha"
     m2_sha=$(python3 "$HELPER" make "$M2/$TROOT/from2.bin" "$BIG_KB" 19)

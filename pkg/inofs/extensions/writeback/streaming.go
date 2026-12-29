@@ -113,7 +113,7 @@ func (w *FS) dispatchStreamWork(bgCtx context.Context) {
 	var jobs []streamJob
 	w.mu.Lock()
 	for ino, buf := range w.inodes {
-		if !buf.streamReady || buf.streamingActive {
+		if w.unlinkedInos[ino] || !buf.streamReady || buf.streamingActive {
 			continue
 		}
 		if !buf.streamBackoffUntil.IsZero() && now.Before(buf.streamBackoffUntil) {
@@ -329,7 +329,7 @@ func (w *FS) streamFlushBatch(
 	// bytes beyond truncateFloor can never leak back.
 	for {
 		w.mu.Lock()
-		if w.inodes[realIno] != buf {
+		if w.unlinkedInos[realIno] || w.inodes[realIno] != buf {
 			w.mu.Unlock()
 			return false
 		}
@@ -373,7 +373,7 @@ func (w *FS) streamFlushBatch(
 		}
 
 		w.mu.Lock()
-		if w.inodes[realIno] != buf {
+		if w.unlinkedInos[realIno] || w.inodes[realIno] != buf {
 			w.mu.Unlock()
 			return false
 		}

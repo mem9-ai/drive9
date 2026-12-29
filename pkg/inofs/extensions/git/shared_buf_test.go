@@ -751,7 +751,9 @@ func TestSharedInodeBufferInodeWriteAtAndReadOnlyHandleCoherence(t *testing.T) {
 	}
 	assertNoSharedBufs(t, g, budget)
 
-	// Verify O_APPEND across two handles appends atomically to the shared buffer.
+	// Verify positional WriteAt across two O_APPEND handles shares one coherent
+	// buffer and never rewrites off=0 to EOF (critical for Linux FUSE_CAP_WRITEBACK_CACHE
+	// flushing dirty page 0 of a < 4 KiB file opened with O_WRONLY|O_APPEND).
 	hA, err := g.Open(ctx, fileAttr.Ino, uint32(os.O_RDWR|os.O_APPEND))
 	if err != nil {
 		t.Fatalf("Open hA O_APPEND: %v", err)
@@ -760,13 +762,18 @@ func TestSharedInodeBufferInodeWriteAtAndReadOnlyHandleCoherence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open hB O_APPEND: %v", err)
 	}
+	pos := int64(2) // after "Qb"
 	for i := 0; i < 3; i++ {
-		if _, err := hA.WriteAt(ctx, 0, []byte(fmt.Sprintf("A%d", i))); err != nil {
-			t.Fatalf("hA append: %v", err)
+		chunkA := []byte(fmt.Sprintf("A%d", i))
+		if _, err := hA.WriteAt(ctx, pos, chunkA); err != nil {
+			t.Fatalf("hA write: %v", err)
 		}
-		if _, err := hB.WriteAt(ctx, 0, []byte(fmt.Sprintf("B%d", i))); err != nil {
-			t.Fatalf("hB append: %v", err)
+		pos += int64(len(chunkA))
+		chunkB := []byte(fmt.Sprintf("B%d", i))
+		if _, err := hB.WriteAt(ctx, pos, chunkB); err != nil {
+			t.Fatalf("hB write: %v", err)
 		}
+		pos += int64(len(chunkB))
 	}
 	if err := hA.Release(ctx); err != nil {
 		t.Fatalf("hA.Release: %v", err)
@@ -776,7 +783,26 @@ func TestSharedInodeBufferInodeWriteAtAndReadOnlyHandleCoherence(t *testing.T) {
 	}
 	wantAppend := "QbA0B0A1B1A2B2"
 	if got := string(mock.overlaySnapshot(wsID)["ro.txt"].Content); got != wantAppend {
-		t.Fatalf("overlay after dual O_APPEND = %q, want %q", got, wantAppend)
+		t.Fatalf("overlay after dual positional writes = %q, want %q", got, wantAppend)
+	}
+	assertNoSharedBufs(t, g, budget)
+
+	// Regression for Linux FUSE_CAP_WRITEBACK_CACHE page-0 writeback on a < 4 KiB
+	// file opened with O_WRONLY|O_APPEND: kernel sends FUSE_WRITE(off=0, fullPage0).
+	// Previously gitFile rewrote off==0 to EOF, duplicating the entire file.
+	hKWB, err := g.Open(ctx, fileAttr.Ino, uint32(os.O_WRONLY|os.O_APPEND))
+	if err != nil {
+		t.Fatalf("Open hKWB O_WRONLY|O_APPEND: %v", err)
+	}
+	fullPage0 := append([]byte(wantAppend), []byte("\n# appended-line\n")...)
+	if _, err := hKWB.WriteAt(ctx, 0, fullPage0); err != nil {
+		t.Fatalf("hKWB page-0 writeback: %v", err)
+	}
+	if err := hKWB.Release(ctx); err != nil {
+		t.Fatalf("hKWB.Release: %v", err)
+	}
+	if got := string(mock.overlaySnapshot(wsID)["ro.txt"].Content); got != string(fullPage0) {
+		t.Fatalf("overlay after KWB page-0 O_APPEND writeback = %q, want %q (no duplication)", got, string(fullPage0))
 	}
 	assertNoSharedBufs(t, g, budget)
 }

@@ -34,6 +34,11 @@ type FS struct {
 
 	cacheGen atomic.Uint64
 
+	dirRenameMu     sync.Mutex
+	dirRenameActive int
+	dirRenameIdle   chan struct{}
+	dirRenameGen    atomic.Uint64
+
 	inoMutMu       sync.Mutex
 	inoExtGen      map[uint64]uint64
 	inoActiveWrite map[uint64]int
@@ -506,6 +511,53 @@ func (c *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	return attr, nil
 }
 
+func (c *FS) beginDirRename() func() {
+	c.dirRenameMu.Lock()
+	c.dirRenameGen.Add(1)
+	if c.dirRenameActive == 0 {
+		c.dirRenameIdle = make(chan struct{})
+	}
+	c.dirRenameActive++
+	c.dirRenameMu.Unlock()
+	return func() {
+		c.dirRenameMu.Lock()
+		c.dirRenameGen.Add(1)
+		c.dirRenameActive--
+		if c.dirRenameActive == 0 && c.dirRenameIdle != nil {
+			close(c.dirRenameIdle)
+			c.dirRenameIdle = nil
+		}
+		c.dirRenameMu.Unlock()
+	}
+}
+
+func (c *FS) snapshotDirRename() (uint64, bool) {
+	c.dirRenameMu.Lock()
+	gen := c.dirRenameGen.Load()
+	busy := c.dirRenameActive > 0
+	c.dirRenameMu.Unlock()
+	return gen, busy
+}
+
+func (c *FS) dirRenameChanged(snap uint64) bool {
+	return c.dirRenameGen.Load() != snap
+}
+
+func (c *FS) waitDirRenameIdle(ctx context.Context) error {
+	c.dirRenameMu.Lock()
+	idle := c.dirRenameIdle
+	c.dirRenameMu.Unlock()
+	if idle == nil {
+		return nil
+	}
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
 	now := time.Now()
 	if entries, ok := c.meta.getDir(ino, now); ok {
@@ -514,19 +566,35 @@ func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 	}
 	c.recordCacheHit("dir", false)
 
-	startGen := c.cacheGen.Load()
-	entries, err := c.Inner.ReadDir(ctx, ino)
-	if err != nil {
-		return nil, err
-	}
-	if c.cacheGen.Load() == startGen {
-		revAdvanced := c.meta.putDir(ino, entries, time.Now())
-		for _, changedIno := range revAdvanced {
-			c.data.invalidateInode(changedIno)
+	const maxDirRenameRetries = 3
+	for attempt := range maxDirRenameRetries {
+		if attempt > 0 {
+			if err := c.waitDirRenameIdle(ctx); err != nil {
+				return nil, err
+			}
+			if entries, ok := c.meta.getDir(ino, time.Now()); ok {
+				return entries, nil
+			}
 		}
-		c.maybeSpawnReadDirPrefetch(entries, startGen)
+		startGen := c.cacheGen.Load()
+		startRenameGen, renameBusy := c.snapshotDirRename()
+		entries, err := c.Inner.ReadDir(ctx, ino)
+		if err != nil {
+			return nil, err
+		}
+		if (renameBusy || c.dirRenameChanged(startRenameGen)) && attempt+1 < maxDirRenameRetries {
+			continue
+		}
+		if c.cacheGen.Load() == startGen {
+			revAdvanced := c.meta.putDir(ino, entries, time.Now())
+			for _, changedIno := range revAdvanced {
+				c.data.invalidateInode(changedIno)
+			}
+			c.maybeSpawnReadDirPrefetch(entries, startGen)
+		}
+		return entries, nil
 	}
-	return entries, nil
+	return nil, inofs.ErrAgain
 }
 
 func (c *FS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
@@ -715,10 +783,23 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	srcIno, hasSrc := c.meta.peekChildForInvalidation(oldParent, oldName)
 	dstIno, hasDst := c.meta.peekChildForInvalidation(newParent, newName)
 
+	isPotentialDir := !hasSrc
+	if hasSrc {
+		if srcAttr, ok := c.meta.getAttr(srcIno, time.Now()); !ok || srcAttr.Kind == inofs.KindDir {
+			isPotentialDir = true
+		}
+	}
+	if isPotentialDir {
+		defer c.beginDirRename()()
+	}
+
 	c.cacheGen.Add(1)
 	c.meta.bumpDirMutGens(oldParent, newParent)
 	if hasSrc {
 		c.meta.bumpInoAttrMut(srcIno)
+		if isPotentialDir {
+			c.meta.bumpDirMutGen(srcIno)
+		}
 	}
 	if hasDst {
 		c.meta.bumpInoAttrMut(dstIno)
@@ -732,6 +813,9 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	c.meta.invalidateDirListingOnly(newParent)
 	if hasSrc {
 		c.meta.invalidateAttr(srcIno)
+		if isPotentialDir {
+			c.meta.invalidateDirListingOnly(srcIno)
+		}
 	}
 	if hasDst && (!hasSrc || dstIno != srcIno) {
 		c.bumpInodeExtGen(dstIno)
@@ -1192,25 +1276,42 @@ func (c *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 
 	if ds, ok := c.Inner.(inofs.DirStreamFS); ok {
 		c.recordCacheHit("dir", false)
-		startGen := c.cacheGen.Load()
-		page, derr := ds.ReadDirPage(ctx, ino, cursor, limit)
-		if derr != nil {
-			return inofs.DirPage{}, derr
-		}
-		if c.cacheGen.Load() == startGen {
-			ts := time.Now()
-			var revAdvanced []uint64
-			if cursor == "" && page.NextCursor == "" {
-				revAdvanced = c.meta.putDir(ino, page.Entries, ts)
-				c.maybeSpawnReadDirPrefetch(page.Entries, startGen)
-			} else {
-				revAdvanced = c.meta.warmDirEntries(ino, page.Entries, ts)
+		const maxDirRenameRetries = 3
+		for attempt := range maxDirRenameRetries {
+			if attempt > 0 {
+				if werr := c.waitDirRenameIdle(ctx); werr != nil {
+					return inofs.DirPage{}, werr
+				}
+				if isCacheCursor {
+					if entries, hit := c.meta.getDir(ino, time.Now()); hit {
+						return sliceDirPage(entries, startIdx, limit), nil
+					}
+				}
 			}
-			for _, changedIno := range revAdvanced {
-				c.data.invalidateInode(changedIno)
+			startGen := c.cacheGen.Load()
+			startRenameGen, renameBusy := c.snapshotDirRename()
+			page, derr := ds.ReadDirPage(ctx, ino, cursor, limit)
+			if derr != nil {
+				return inofs.DirPage{}, derr
 			}
+			if cursor == "" && (renameBusy || c.dirRenameChanged(startRenameGen)) && attempt+1 < maxDirRenameRetries {
+				continue
+			}
+			if c.cacheGen.Load() == startGen {
+				ts := time.Now()
+				var revAdvanced []uint64
+				if cursor == "" && page.NextCursor == "" {
+					revAdvanced = c.meta.putDir(ino, page.Entries, ts)
+					c.maybeSpawnReadDirPrefetch(page.Entries, startGen)
+				} else {
+					revAdvanced = c.meta.warmDirEntries(ino, page.Entries, ts)
+				}
+				for _, changedIno := range revAdvanced {
+					c.data.invalidateInode(changedIno)
+				}
+			}
+			return page, nil
 		}
-		return page, nil
 	}
 
 	if !isCacheCursor {

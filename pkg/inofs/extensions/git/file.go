@@ -1109,9 +1109,10 @@ func (sb *sharedGitBuf) writeAt(ctx context.Context, off int64, data []byte, fla
 		sb.mu.Unlock()
 		return 0, err
 	}
-	if flags&uint32(os.O_APPEND) != 0 && off == 0 {
-		off = sb.wb.Size()
-	}
+	// inofs.File.WriteAt (like FUSE_WRITE) always carries explicit positional
+	// offsets: under Linux FUSE_CAP_WRITEBACK_CACHE, flushing dirty page 0 of an
+	// O_APPEND file (< 4 KiB) delivers offset=0 with the complete page image;
+	// rewriting off==0 to EOF would duplicate the entire file content.
 	if _, err := sb.wb.Write(off, data); err != nil {
 		sb.mu.Unlock()
 		return 0, err

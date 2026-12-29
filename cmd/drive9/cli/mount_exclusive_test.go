@@ -17,7 +17,7 @@ func TestMountCmdExclusiveDefaultsAndOverrides(t *testing.T) {
 		return nil
 	}
 
-	// Default: Exclusive disabled, readdir-prefetch disabled, batch window disabled.
+	// Default: Exclusive enabled, readdir-prefetch enabled with higher bounds, and a 50ms writeback batch window.
 	if err := MountCmd([]string{
 		"--foreground",
 		"--mode", "fuse",
@@ -30,11 +30,31 @@ func TestMountCmdExclusiveDefaultsAndOverrides(t *testing.T) {
 	if got == nil {
 		t.Fatal("default opts = nil")
 	}
-	if got.Exclusive || got.ReadDirPrefetch || got.WriteBackBatchWindow != 0 {
-		t.Errorf("default opts = %+v, want Exclusive=false ReadDirPrefetch=false WriteBackBatchWindow=0", got)
+	if !got.Exclusive || !got.ReadDirPrefetch || got.PrefetchMaxFiles != 128 || got.PrefetchMaxBytes != 4<<20 || got.WriteBackBatchWindow != 50*time.Millisecond {
+		t.Errorf("default opts: Exclusive=%v ReadDirPrefetch=%v MaxFiles=%d MaxBytes=%d BatchWindow=%v",
+			got.Exclusive, got.ReadDirPrefetch, got.PrefetchMaxFiles, got.PrefetchMaxBytes, got.WriteBackBatchWindow)
 	}
 
-	// --exclusive defaults readdir-prefetch on with higher bounds and a 50ms writeback batch window.
+	// --exclusive=false opts into multi-mount shared mode (prefetch & batch window disabled).
+	got = nil
+	if err := MountCmd([]string{
+		"--foreground",
+		"--mode", "fuse",
+		"--server", "https://drive9.example",
+		"--api-key", "sk-test",
+		"--exclusive=false",
+		t.TempDir(),
+	}); err != nil {
+		t.Fatalf("--exclusive=false MountCmd: %v", err)
+	}
+	if got == nil {
+		t.Fatal("--exclusive=false opts = nil")
+	}
+	if got.Exclusive || got.ReadDirPrefetch || got.WriteBackBatchWindow != 0 {
+		t.Errorf("--exclusive=false opts = %+v, want Exclusive=false ReadDirPrefetch=false WriteBackBatchWindow=0", got)
+	}
+
+	// Explicit --exclusive behaves identically to the default.
 	got = nil
 	if err := MountCmd([]string{
 		"--foreground",

@@ -61,6 +61,7 @@ const (
 
 	stageKindNode   uint8 = 1
 	stageKindCreate uint8 = 2
+	stageKindUnlink uint8 = 3
 
 	stageFlagHasTruncate       uint32 = 1 << 0
 	stageFlagHasPendingSize    uint32 = 1 << 1
@@ -83,6 +84,7 @@ const (
 type RecoveryStats struct {
 	RecoveredNodes   int64
 	RecoveredCreates int64
+	RecoveredUnlinks int64
 	StaleRemoved     int64
 	CorruptFiles     int64
 	TmpRemoved       int64
@@ -93,9 +95,9 @@ type RecoveryStats struct {
 
 type stageRecordMeta struct {
 	Kind         uint8
-	NodeID       string // stageKindNode
-	ParentNodeID string // stageKindCreate
-	Name         string // stageKindCreate
+	NodeID       string // stageKindNode; optional target node_id for stageKindUnlink
+	ParentNodeID string // stageKindCreate, stageKindUnlink
+	Name         string // stageKindCreate, stageKindUnlink
 	Flags        uint32
 	LogicalSize  int64
 	TruncateSize int64
@@ -661,7 +663,7 @@ func (s *stageStore) verifyAndOpen(name string) (*walReader, error) {
 	if ver == 0 || ver > walVersion {
 		return closeOnErr(fmt.Errorf("%w: unsupported version %d", errCorruptWAL, ver))
 	}
-	if kind != stageKindNode && kind != stageKindCreate {
+	if kind != stageKindNode && kind != stageKindCreate && kind != stageKindUnlink {
 		return closeOnErr(fmt.Errorf("%w: unknown record kind %d", errCorruptWAL, kind))
 	}
 
@@ -1155,6 +1157,16 @@ func writeStageMeta(w io.Writer, m stageRecordMeta) error {
 		if _, err := w.Write(fixed[:]); err != nil {
 			return err
 		}
+	case stageKindUnlink:
+		if err := writeString(w, m.ParentNodeID); err != nil {
+			return err
+		}
+		if err := writeString(w, m.Name); err != nil {
+			return err
+		}
+		if err := writeString(w, m.NodeID); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("unknown stage record kind %d", m.Kind)
 	}
@@ -1240,6 +1252,20 @@ func readStageMeta(r io.Reader, kind uint8, version uint16) (stageRecordMeta, er
 		m.Ctime = time.Unix(0, int64(binary.LittleEndian.Uint64(fixed[40:48])))
 		if m.LogicalSize < 0 {
 			return m, errors.New("negative size in create WAL")
+		}
+	case stageKindUnlink:
+		var err error
+		if m.ParentNodeID, err = readString(r); err != nil {
+			return m, err
+		}
+		if m.Name, err = readString(r); err != nil {
+			return m, err
+		}
+		if m.NodeID, err = readString(r); err != nil {
+			return m, err
+		}
+		if m.ParentNodeID == "" || m.Name == "" {
+			return m, errors.New("empty parent_node_id or name in unlink WAL")
 		}
 	default:
 		return m, fmt.Errorf("unknown stage record kind %d", kind)
@@ -1386,9 +1412,12 @@ func (w *FS) Recover(ctx context.Context) error {
 		// Remove WAL ONLY after remote commit has fully succeeded.
 		w.stage.RemoveFile(finalName)
 		stats.RecoveredBytes += nBytes
-		if origKind == stageKindCreate {
+		switch origKind {
+		case stageKindCreate:
 			stats.RecoveredCreates++
-		} else {
+		case stageKindUnlink:
+			stats.RecoveredUnlinks++
+		default:
 			stats.RecoveredNodes++
 		}
 	}
@@ -1530,6 +1559,39 @@ func (w *FS) replayWALRecord(
 		nextRD := rd
 		rd = nil
 		return w.replayNodeWAL(ctx, ino, name, nextRD)
+
+	case stageKindUnlink:
+		if rd.main.count != 0 {
+			return 0, name, fmt.Errorf("%w: unlink WAL has %d segments", errCorruptWAL, rd.main.count)
+		}
+		var extra [1]byte
+		if n, err := rd.br.Read(extra[:]); n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
+			return 0, name, fmt.Errorf("%w: trailing bytes after unlink WAL", errCorruptWAL)
+		}
+		parentIno, err := resolver.InternNodeID(ctx, meta.ParentNodeID)
+		if err != nil {
+			return 0, name, err
+		}
+		attr, err := w.Inner.Lookup(ctx, parentIno, meta.Name)
+		if err != nil {
+			return 0, name, err
+		}
+		if attr.Kind == inofs.KindDir {
+			return 0, name, inofs.ErrNotFound
+		}
+		if meta.NodeID != "" {
+			gotNodeID, ok := resolver.ResolveNodeID(attr.Ino)
+			if !ok || gotNodeID != meta.NodeID {
+				return 0, name, inofs.ErrNotFound
+			}
+		}
+		if err := w.Inner.Unlink(ctx, parentIno, meta.Name); err != nil {
+			if errors.Is(err, inofs.ErrNotFound) {
+				return 0, name, nil
+			}
+			return 0, name, err
+		}
+		return 0, name, nil
 
 	default:
 		return 0, name, fmt.Errorf("%w: unsupported kind %d", errCorruptWAL, meta.Kind)

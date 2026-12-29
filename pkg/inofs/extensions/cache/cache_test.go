@@ -1921,3 +1921,129 @@ func TestPublishedBlockWaiterSurvivesLeaderCancel(t *testing.T) {
 		}
 	})
 }
+
+type tornRenameDirFS struct {
+	inofs.BaseFS
+	targetDir       uint64
+	renameEntered   chan struct{}
+	releaseRename   chan struct{}
+	readDirAttempt  atomic.Int32
+	renameInFlight  atomic.Bool
+}
+
+func (f *tornRenameDirFS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+	f.renameInFlight.Store(true)
+	close(f.renameEntered)
+	<-f.releaseRename
+	err := f.Inner.Rename(ctx, oldParent, oldName, newParent, newName, flags)
+	f.renameInFlight.Store(false)
+	return err
+}
+
+func (f *tornRenameDirFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+	if ino == f.targetDir && cursor == "" && f.renameInFlight.Load() {
+		f.readDirAttempt.Add(1)
+		// Simulate server-side two-query V2MetaReadDir race returning torn empty []
+		// while RenameDir moves the directory path mid-flight.
+		return inofs.DirPage{Entries: []inofs.DirEntry{}}, nil
+	}
+	f.readDirAttempt.Add(1)
+	return f.Inner.(inofs.DirStreamFS).ReadDirPage(ctx, ino, cursor, limit)
+}
+
+func (f *tornRenameDirFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+	if ino == f.targetDir && f.renameInFlight.Load() {
+		f.readDirAttempt.Add(1)
+		return []inofs.DirEntry{}, nil
+	}
+	f.readDirAttempt.Add(1)
+	return f.Inner.ReadDir(ctx, ino)
+}
+
+func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
+	for _, usePage := range []bool{false, true} {
+		name := "ReadDir"
+		if usePage {
+			name = "ReadDirPage"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			mem := inofs.NewMemFS()
+			dirAttr, err := mem.Mkdir(ctx, inofs.RootIno, "src-003", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir: %v", err)
+			}
+			_, fh, err := mem.Create(ctx, dirAttr.Ino, "payload.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			_ = fh.Release(ctx)
+
+			inner := &tornRenameDirFS{
+				BaseFS:        inofs.BaseFS{Inner: mem},
+				targetDir:     dirAttr.Ino,
+				renameEntered: make(chan struct{}),
+				releaseRename: make(chan struct{}),
+			}
+			c := New(inner, Config{
+				Exclusive: true,
+				DirTTL:    time.Hour,
+				AttrTTL:   time.Hour,
+				EntryTTL:  time.Hour,
+			})
+			t.Cleanup(func() { _ = c.Stop(ctx) })
+
+			// Warm attr so cache knows src-003 is a directory, but keep dir listing uncached.
+			if _, err := c.Lookup(ctx, inofs.RootIno, "src-003"); err != nil {
+				t.Fatalf("Lookup src-003: %v", err)
+			}
+
+			renameDone := make(chan error, 1)
+			go func() {
+				renameDone <- c.Rename(ctx, inofs.RootIno, "src-003", inofs.RootIno, "dst-003", 0)
+			}()
+			<-inner.renameEntered
+
+			readDone := make(chan []inofs.DirEntry, 1)
+			readErr := make(chan error, 1)
+			go func() {
+				if usePage {
+					page, err := c.ReadDirPage(ctx, dirAttr.Ino, "", 128)
+					if err != nil {
+						readErr <- err
+						return
+					}
+					readDone <- page.Entries
+					return
+				}
+				entries, err := c.ReadDir(ctx, dirAttr.Ino)
+				if err != nil {
+					readErr <- err
+					return
+				}
+				readDone <- entries
+			}()
+
+			// Wait until first ReadDir hits the torn empty snapshot during Rename, then release Rename.
+			deadline := time.Now().Add(2 * time.Second)
+			for inner.readDirAttempt.Load() == 0 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			close(inner.releaseRename)
+
+			if err := <-renameDone; err != nil {
+				t.Fatalf("Rename: %v", err)
+			}
+			select {
+			case err := <-readErr:
+				t.Fatalf("%s failed: %v", name, err)
+			case entries := <-readDone:
+				if len(entries) != 1 || entries[0].Name != "payload.txt" {
+					t.Fatalf("%s returned torn listing %+v, want [payload.txt]", name, entries)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s timed out waiting for dir rename retry", name)
+			}
+		})
+	}
+}

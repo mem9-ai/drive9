@@ -415,7 +415,13 @@ func (p *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		if !isRoot && req.Size == nil {
 			hasExplicitTime := (req.Atime != nil && !req.AtimeNow) || (req.Mtime != nil && !req.MtimeNow)
 			hasNowTime := req.AtimeNow || req.MtimeNow
-			if hasExplicitTime && caller.UID != curUID {
+			// When kernel default_permissions is active, VFS setattr_prepare()
+			// already enforces both EPERM (non-owner explicit timestamps) and
+			// EACCES (non-owner UTIME_NOW without write access). With Linux
+			// FUSE_CAP_WRITEBACK_CACHE, the kernel strips FATTR_*_NOW after
+			// approving UTIME_NOW and sends explicit timestamps to userspace,
+			// so userspace must not re-reject them with EPERM.
+			if hasExplicitTime && caller.UID != curUID && !p.cfg.DefaultPermissions {
 				return inofs.Attr{}, inofs.ErrPermission
 			}
 			if hasNowTime && caller.UID != curUID && !p.cfg.DefaultPermissions {
@@ -472,7 +478,7 @@ func (p *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 
 	needsBackend := req.Mode != nil || req.Size != nil || req.Mtime != nil || req.KillSUIDGID || req.ExpectedRevision != 0
 	if !needsBackend {
-		p.meta.applySetAttr(ino, req, newUID, newGID, curAttr.Mode, now)
+		p.meta.applySetAttr(ino, req, newUID, newGID, curAttr.Mode, false, now)
 		attr := curAttr
 		p.meta.apply(&attr)
 		return attr, nil
@@ -488,7 +494,7 @@ func (p *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	if err != nil {
 		return inofs.Attr{}, err
 	}
-	p.meta.applySetAttr(ino, req, newUID, newGID, attr.Mode, now)
+	p.meta.applySetAttr(ino, req, newUID, newGID, attr.Mode, true, now)
 	p.meta.apply(&attr)
 	return attr, nil
 }
@@ -566,7 +572,7 @@ func (p *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 	}
 	now := time.Now()
 	if !p.meta.hasOwner(attr.Ino) {
-		p.meta.initCreated(attr.Ino, uid, gid, effectiveMode, attr.Mode, now)
+		p.meta.initCreated(attr.Ino, uid, gid, effectiveMode, attr.Mode, attr.Revision, now)
 		p.meta.touchParent(parent, now)
 	} else if int(flags)&os.O_TRUNC != 0 {
 		p.meta.touchMtimeAndCtime(attr.Ino, now)
@@ -647,7 +653,7 @@ func (p *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 		return inofs.Attr{}, err
 	}
 	now := time.Now()
-	p.meta.initCreated(attr.Ino, uid, gid, effectiveMode, attr.Mode, now)
+	p.meta.initCreated(attr.Ino, uid, gid, effectiveMode, attr.Mode, attr.Revision, now)
 	p.meta.touchParent(parent, now)
 	p.meta.apply(&attr)
 	return attr, nil
@@ -675,7 +681,7 @@ func (p *FS) Symlink(ctx context.Context, parent uint64, name, target string) (i
 		return inofs.Attr{}, err
 	}
 	now := time.Now()
-	p.meta.initCreated(attr.Ino, uid, gid, 0o777, attr.Mode, now)
+	p.meta.initCreated(attr.Ino, uid, gid, 0o777, attr.Mode, attr.Revision, now)
 	p.meta.touchParent(parent, now)
 	p.meta.apply(&attr)
 	return attr, nil

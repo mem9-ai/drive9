@@ -20,6 +20,10 @@ func (w *FS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (i
 
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
+	if w.unlinkedInos[resolved] {
+		w.mu.Unlock()
+		return 0, inofs.ErrNotFound
+	}
 	_, isTemp := w.tempNodes[resolved]
 	buf := w.inodes[resolved]
 	if !isTemp && (buf == nil || (!buf.hasDirtyData() && !buf.hasTruncate && !buf.inFlightHasTruncate && !buf.hasPendingSize && !buf.inFlightHasPendingSize && !buf.hasLogicalSize)) {
@@ -201,6 +205,10 @@ func (w *FS) CopyFileRange(
 	w.mu.Lock()
 	resSrc := w.resolveInoLocked(srcIno)
 	resDst := w.resolveInoLocked(dstIno)
+	if w.unlinkedInos[resSrc] || w.unlinkedInos[resDst] {
+		w.mu.Unlock()
+		return 0, inofs.ErrNotFound
+	}
 	_, srcTemp := w.tempNodes[resSrc]
 	_, dstTemp := w.tempNodes[resDst]
 	srcBuf := w.inodes[resSrc]
@@ -251,7 +259,7 @@ func (w *FS) CopyFileRange(
 func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
 	w.mu.Lock()
 	resDir := w.resolveInoLocked(ino)
-	hasPendingDirMut := IsTempIno(resDir)
+	hasPendingDirMut := IsTempIno(resDir) || w.hasPendingUnlinkInDirLocked(resDir)
 	if !hasPendingDirMut {
 		for dk := range w.pendingDentries {
 			if dk.parent == resDir || dk.parent == ino {

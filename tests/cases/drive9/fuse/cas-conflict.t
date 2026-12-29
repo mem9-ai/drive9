@@ -30,7 +30,7 @@ mkdir -p "$MOUNT/cas"
 printf 'seed-v0\n' > "$MOUNT/cas/shared.txt"
 drain --mode require-ok --timeout 60s
 
-"$CLI" mount --mode fuse --durability fsync --profile coding-agent \
+"$CLI" mount --mode fuse --exclusive=false --durability fsync --profile coding-agent \
     -server "$SERVER" -api-key "$API_KEY" \
     -cache-dir "$CACHE_B" --local-root "$LOCAL_B" \
     --foreground :/ "$MP_B" >"$LOG_B" 2>&1 &
