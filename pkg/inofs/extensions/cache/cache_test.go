@@ -3167,7 +3167,7 @@ func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
 				t.Fatalf("expected 1 active wildcard waiter for dir b, got %d", len(waiters))
 			}
 
-			c.applyRenameDirParents(aAttr.Ino, bAttr.Ino, true, true, fAttr.Ino, false, false, 0, false, fence)
+			c.applyRenameDirParents(aAttr.Ino, bAttr.Ino, true, true, fAttr.Ino, false, false, 0, true, fAttr.Ino, false, 0, false, fence)
 			fence.finish()
 
 			c.dirRenameMu.Lock()
@@ -3175,6 +3175,108 @@ func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
 			c.dirRenameMu.Unlock()
 			if leaked {
 				t.Fatal("stale identity must not be published into dirParent")
+			}
+		})
+
+		t.Run("rename_expired_dentry_does_not_publish_stale_dir_parent", func(t *testing.T) {
+			ctx := context.Background()
+			mem := inofs.NewMemFS()
+			aAttr, err := mem.Mkdir(ctx, inofs.RootIno, "a", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir a: %v", err)
+			}
+			bAttr, err := mem.Mkdir(ctx, inofs.RootIno, "b", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir b: %v", err)
+			}
+			cAttr, err := mem.Mkdir(ctx, inofs.RootIno, "c", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir c: %v", err)
+			}
+			xAttr, err := mem.Mkdir(ctx, aAttr.Ino, "x", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir a/x: %v", err)
+			}
+			_, fh, err := mem.Create(ctx, xAttr.Ino, "payload.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create payload.txt: %v", err)
+			}
+			_ = fh.Release(ctx)
+
+			inner := &tornRenameDirFS{
+				BaseFS:          inofs.BaseFS{Inner: mem},
+				targetDir:       xAttr.Ino,
+				blockRenameName: "c",
+				renameEntered:   make(chan struct{}),
+				releaseRename:   make(chan struct{}),
+				firstTornHit:    make(chan struct{}),
+			}
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(inner.releaseRename) }) }
+			t.Cleanup(release)
+
+			c := New(inner, Config{Exclusive: false, EntryTTL: 15 * time.Millisecond, DirTTL: 15 * time.Millisecond, AttrTTL: time.Hour})
+			c.dirRenameWaitTimeout = 40 * time.Millisecond
+			t.Cleanup(func() { _ = c.Stop(ctx) })
+
+			if _, err := c.Lookup(ctx, inofs.RootIno, "a"); err != nil {
+				t.Fatalf("Lookup a: %v", err)
+			}
+			if _, err := c.Lookup(ctx, inofs.RootIno, "b"); err != nil {
+				t.Fatalf("Lookup b: %v", err)
+			}
+			if _, err := c.Lookup(ctx, inofs.RootIno, "c"); err != nil {
+				t.Fatalf("Lookup c: %v", err)
+			}
+			if _, err := c.Lookup(ctx, aAttr.Ino, "x"); err != nil {
+				t.Fatalf("Lookup a/x: %v", err)
+			}
+
+			// Wait for EntryTTL/DirTTL to expire, then move X -> /c/x and create a
+			// brand new directory Y at /a/x on the backend without SSE delivery.
+			time.Sleep(35 * time.Millisecond)
+			if err := mem.Rename(ctx, aAttr.Ino, "x", cAttr.Ino, "x", 0); err != nil {
+				t.Fatalf("backend move X -> /c/x: %v", err)
+			}
+			if _, err := mem.Mkdir(ctx, aAttr.Ino, "x", 0o755); err != nil {
+				t.Fatalf("backend mkdir new /a/x: %v", err)
+			}
+
+			// Local Rename(/a/x -> /b/x) actually moves Y on the backend. Because
+			// the cached dentry (a, "x") -> X is expired, Rename must NOT publish
+			// dirParent[X] = b (and must drop stale dirParent[X]).
+			if err := c.Rename(ctx, aAttr.Ino, "x", bAttr.Ino, "x", 0); err != nil {
+				t.Fatalf("Rename(/a/x -> /b/x): %v", err)
+			}
+			c.dirRenameMu.Lock()
+			gotParent, hasParent := c.dirParent[xAttr.Ino]
+			c.dirRenameMu.Unlock()
+			if hasParent {
+				t.Fatalf("expired dentry must not keep or publish dirParent[X], got %d", gotParent)
+			}
+
+			// Subsequent Rename(/c -> /c2) + concurrent ReadDir(X) returning torn []
+			// must fence X conservatively (return ErrAgain and NOT cache []).
+			renameDone := make(chan error, 1)
+			go func() {
+				renameDone <- c.Rename(ctx, inofs.RootIno, "c", inofs.RootIno, "c2", 0)
+			}()
+			<-inner.renameEntered
+
+			if entries, err := c.ReadDir(ctx, xAttr.Ino); !errors.Is(err, inofs.ErrAgain) {
+				t.Fatalf("ReadDir(X) during /c rename after expired-dentry rename = (%+v, %v), want ErrAgain", entries, err)
+			}
+			if _, cached := c.meta.getDir(xAttr.Ino, time.Now()); cached {
+				t.Fatal("torn [] must not be cached for X")
+			}
+
+			release()
+			if err := <-renameDone; err != nil {
+				t.Fatalf("Rename(/c -> /c2): %v", err)
+			}
+			got, err := c.ReadDir(ctx, xAttr.Ino)
+			if err != nil || len(got) != 1 || got[0].Name != "payload.txt" {
+				t.Fatalf("ReadDir(X) after /c rename = (%+v, %v), want [payload.txt]", got, err)
 			}
 		})
 	})

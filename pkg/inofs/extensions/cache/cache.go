@@ -652,6 +652,8 @@ func (c *FS) applyRenameDirParents(
 	oldParent, newParent uint64,
 	hasSrc, isPotentialDir bool, srcIno uint64,
 	hasDst, isPotentialDstDir bool, dstIno uint64,
+	hasInvSrc bool, invSrcIno uint64,
+	hasInvDst bool, invDstIno uint64,
 	exchange bool,
 	fence *renameFence,
 ) {
@@ -680,13 +682,20 @@ func (c *FS) applyRenameDirParents(
 				delete(c.dirParent, srcIno)
 				c.dirParentEpoch++
 			}
-		} else if oldParent != newParent && oldParent != 0 {
-			// Source identity was cold: drop cached parent links under oldParent
-			// so a moved directory cannot retain a stale parent chain.
-			c.dirParentEpoch++
-			for child, p := range c.dirParent {
-				if p == oldParent {
-					delete(c.dirParent, child)
+		} else {
+			// Source identity was cold or expired: never publish a link for an
+			// expired entry, drop any stale link for invSrcIno, and drop cached
+			// parent links under oldParent when moving across parents.
+			if hasInvSrc && invSrcIno != 0 && invSrcIno != inofs.RootIno {
+				delete(c.dirParent, invSrcIno)
+				c.dirParentEpoch++
+			}
+			if oldParent != newParent && oldParent != 0 {
+				c.dirParentEpoch++
+				for child, p := range c.dirParent {
+					if p == oldParent {
+						delete(c.dirParent, child)
+					}
 				}
 			}
 		}
@@ -705,18 +714,30 @@ func (c *FS) applyRenameDirParents(
 					delete(c.dirParent, dstIno)
 					c.dirParentEpoch++
 				}
-			} else if oldParent != newParent && newParent != 0 {
-				c.dirParentEpoch++
-				for child, p := range c.dirParent {
-					if p == newParent {
-						delete(c.dirParent, child)
+			} else {
+				if hasInvDst && invDstIno != 0 && invDstIno != inofs.RootIno {
+					delete(c.dirParent, invDstIno)
+					c.dirParentEpoch++
+				}
+				if oldParent != newParent && newParent != 0 {
+					c.dirParentEpoch++
+					for child, p := range c.dirParent {
+						if p == newParent {
+							delete(c.dirParent, child)
+						}
 					}
 				}
 			}
 		}
-	} else if hasDst && (!hasSrc || dstIno != srcIno) && dstIno != 0 && dstIno != inofs.RootIno {
-		delete(c.dirParent, dstIno)
-		c.dirParentEpoch++
+	} else {
+		if hasDst && (!hasSrc || dstIno != srcIno) && dstIno != 0 && dstIno != inofs.RootIno {
+			delete(c.dirParent, dstIno)
+			c.dirParentEpoch++
+		}
+		if hasInvDst && (!hasSrc || invDstIno != srcIno) && invDstIno != 0 && invDstIno != inofs.RootIno {
+			delete(c.dirParent, invDstIno)
+			c.dirParentEpoch++
+		}
 	}
 }
 
@@ -1121,14 +1142,22 @@ func (c *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 }
 
 func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+	// Keep TTL-ignoring peekChildForInvalidation strictly for cache invalidation.
+	invSrcIno, hasInvSrc := c.meta.peekChildForInvalidation(oldParent, oldName)
+	invDstIno, hasInvDst := c.meta.peekChildForInvalidation(newParent, newName)
+
+	// Capture dirParentEpoch/cacheGen before reading fresh identities for rename
+	// fencing and dirParent updates so expired or raced dentries fall back to
+	// unknown ancestry (srcIno=0) and never publish stale parent edges.
 	preEpoch, _ := c.snapshotDirParentGen()
 	preCacheGen := c.cacheGen.Load()
-	srcIno, hasSrc := c.meta.peekChildForInvalidation(oldParent, oldName)
-	dstIno, hasDst := c.meta.peekChildForInvalidation(newParent, newName)
+	now := time.Now()
+	srcIno, hasSrc := c.meta.peekFreshChild(oldParent, oldName, now)
+	dstIno, hasDst := c.meta.peekFreshChild(newParent, newName, now)
 
 	isPotentialDir := !hasSrc
 	if hasSrc {
-		if srcAttr, ok := c.meta.getAttr(srcIno, time.Now()); !ok || srcAttr.Kind == inofs.KindDir {
+		if srcAttr, ok := c.meta.getAttr(srcIno, now); !ok || srcAttr.Kind == inofs.KindDir {
 			isPotentialDir = true
 		}
 	}
@@ -1137,7 +1166,7 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	if exchange {
 		isPotentialDstDir = !hasDst
 		if hasDst {
-			if dstAttr, ok := c.meta.getAttr(dstIno, time.Now()); !ok || dstAttr.Kind == inofs.KindDir {
+			if dstAttr, ok := c.meta.getAttr(dstIno, now); !ok || dstAttr.Kind == inofs.KindDir {
 				isPotentialDstDir = true
 			}
 		}
@@ -1151,13 +1180,25 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 
 	c.cacheGen.Add(1)
 	c.meta.bumpDirMutGens(oldParent, newParent)
-	if hasSrc {
+	if hasInvSrc {
+		c.meta.bumpInoAttrMut(invSrcIno)
+		if isPotentialDir || !fence.identitiesValid || !hasSrc || invSrcIno != srcIno {
+			c.meta.bumpDirMutGen(invSrcIno)
+		}
+	}
+	if hasSrc && (!hasInvSrc || srcIno != invSrcIno) {
 		c.meta.bumpInoAttrMut(srcIno)
 		if isPotentialDir || !fence.identitiesValid {
 			c.meta.bumpDirMutGen(srcIno)
 		}
 	}
-	if hasDst {
+	if hasInvDst {
+		c.meta.bumpInoAttrMut(invDstIno)
+		if isPotentialDstDir || !fence.identitiesValid || !hasDst || invDstIno != dstIno {
+			c.meta.bumpDirMutGen(invDstIno)
+		}
+	}
+	if hasDst && (!hasInvDst || dstIno != invDstIno) {
 		c.meta.bumpInoAttrMut(dstIno)
 		if isPotentialDstDir || !fence.identitiesValid {
 			c.meta.bumpDirMutGen(dstIno)
@@ -1170,24 +1211,33 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	c.meta.invalidateDentry(newParent, newName)
 	c.meta.invalidateDirListingOnly(oldParent)
 	c.meta.invalidateDirListingOnly(newParent)
-	if hasSrc {
-		c.meta.invalidateAttr(srcIno)
-		if isPotentialDir || !fence.identitiesValid {
-			c.meta.invalidateDirListingOnly(srcIno)
+	invalidateMoved := func(ino uint64, maybeDir bool) {
+		c.meta.invalidateAttr(ino)
+		if maybeDir || !fence.identitiesValid {
+			c.meta.invalidateDirListingOnly(ino)
 		}
 	}
-	if hasDst && (!hasSrc || dstIno != srcIno) {
+	if hasInvSrc {
+		invalidateMoved(invSrcIno, isPotentialDir || !hasSrc || invSrcIno != srcIno)
+	}
+	if hasSrc && (!hasInvSrc || srcIno != invSrcIno) {
+		invalidateMoved(srcIno, isPotentialDir)
+	}
+	invalidateDst := func(ino uint64, maybeDir bool) {
 		if exchange {
-			c.meta.invalidateAttr(dstIno)
-			if isPotentialDstDir || !fence.identitiesValid {
-				c.meta.invalidateDirListingOnly(dstIno)
-			}
-		} else {
-			c.bumpInodeExtGen(dstIno)
-			c.meta.invalidateAttr(dstIno)
-			c.meta.invalidateDir(dstIno)
-			c.data.invalidateInode(dstIno)
+			invalidateMoved(ino, maybeDir)
+			return
 		}
+		c.bumpInodeExtGen(ino)
+		c.meta.invalidateAttr(ino)
+		c.meta.invalidateDir(ino)
+		c.data.invalidateInode(ino)
+	}
+	if hasInvDst && (!hasSrc || invDstIno != srcIno) && (!hasInvSrc || invDstIno != invSrcIno) {
+		invalidateDst(invDstIno, isPotentialDstDir || !hasDst || invDstIno != dstIno)
+	}
+	if hasDst && (!hasSrc || dstIno != srcIno) && (!hasInvDst || dstIno != invDstIno) {
+		invalidateDst(dstIno, isPotentialDstDir)
 	}
 	if err == nil && !exchange && (oldParent != newParent || oldName != newName) {
 		c.meta.putDentryNegative(oldParent, oldName, time.Now())
@@ -1197,6 +1247,8 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 			oldParent, newParent,
 			hasSrc, isPotentialDir, srcIno,
 			hasDst, isPotentialDstDir, dstIno,
+			hasInvSrc, invSrcIno,
+			hasInvDst, invDstIno,
 			exchange,
 			fence,
 		)
