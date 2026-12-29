@@ -7,7 +7,8 @@ on:
       - .mcp.json
       - plugins/drive9/**
       - skills/drive9/**
-      - tests/plugins/test_codex_plugin.py
+      - tests/plugins/*.py
+      - integrations/agent-plugins/**
 permissions:
   contents: read
 jobs:
@@ -19,4 +20,4 @@ jobs:
         with:
           node-version: 22
       - run: npm install --global @openai/codex@0.167.0
-      - run: python3 tests/plugins/test_codex_plugin.py
+      - run: python3 -m unittest discover -s tests/plugins
