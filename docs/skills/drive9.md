@@ -105,8 +105,10 @@ Mount the remote filesystem as a local directory. A mount binds to the context a
 
 ```bash
 drive9 mount :/data ~/drive9-data
-drive9 umount ~/drive9
+drive9 umount ~/drive9-data
 ```
+
+FUSE mounts default to `--exclusive=true` (single-writer mode, remote SSE disabled). For concurrent multi-mount access to the same workspace over FUSE, pass `--mode=fuse --exclusive=false` on each concurrent FUSE mount (do not pass `--exclusive` with `--mode=webdav`).
 
 Vault secrets can also be mounted read-only:
 

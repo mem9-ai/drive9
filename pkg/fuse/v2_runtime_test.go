@@ -1980,6 +1980,12 @@ func TestV2RuntimeUserspacePermissionsFullStack(t *testing.T) {
 		t.Fatalf("Mkdir inside 0000 dir = %v, want EACCES", st)
 	}
 
+	// Drain step 1's background chmod(0000) SetAttr before measuring step 2's
+	// deferred Create so the earlier metadata flush cannot land mid-check.
+	if resp := v2.Drain(ctx); !resp.OK {
+		t.Fatalf("Drain after locked-dir chmod: %+v", resp)
+	}
+
 	// 2. 0444 file -> Access(W_OK) returns EACCES, Open(O_WRONLY) returns EACCES,
 	// path truncate returns EACCES, while non-O_EXCL Create was deferred with 0 immediate RPCs!
 	mutsBefore := srv.remoteMutations.Load()
