@@ -492,13 +492,19 @@ func (c *FS) SeedPublishedRoot(root inofs.Attr, probeStart time.Time) {
 }
 
 func (c *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
-	now := time.Now()
-	if attr, ok := c.meta.getAttr(ino, now); ok {
-		return attr, nil
+	bypass := inofs.BypassCacheFrom(ctx)
+	if !bypass {
+		now := time.Now()
+		if attr, ok := c.meta.getAttr(ino, now); ok {
+			return attr, nil
+		}
 	}
 	startGen := c.cacheGen.Load()
 	attr, err := c.Inner.GetAttr(ctx, ino)
 	if err != nil {
+		if bypass && errors.Is(err, inofs.ErrNotFound) {
+			c.meta.invalidateAttr(ino)
+		}
 		return inofs.Attr{}, err
 	}
 	if c.cacheGen.Load() == startGen {
@@ -547,12 +553,99 @@ func (c *FS) snapshotDirParentGen() (uint64, bool) {
 	return epoch, busy
 }
 
-func (c *FS) snapshotOwnRenameDirParentGen(ownActive int) (uint64, bool) {
+type renameFenceEntry struct {
+	id     uint64
+	srcIno uint64
+	done   chan struct{}
+}
+
+type renameFence struct {
+	fs              *FS
+	ownActive       int
+	identitiesValid bool
+	snapIntervened  bool
+	postRegEpoch    uint64
+	entries         []renameFenceEntry
+}
+
+func (f *renameFence) finish() {
+	if f == nil || len(f.entries) == 0 {
+		return
+	}
+	c := f.fs
 	c.dirRenameMu.Lock()
-	epoch := c.dirParentEpoch
-	intervened := len(c.dirRenameActive) != ownActive
+	c.dirRenameSeq++
+	c.dirParentEpoch++
+	endSeq := c.dirRenameSeq
+	for _, e := range f.entries {
+		delete(c.dirRenameActive, e.id)
+		c.dirRenameRecent = append(c.dirRenameRecent, completedDirRename{seq: endSeq, srcIno: e.srcIno})
+	}
+	if len(c.dirRenameRecent) > maxRecentDirRenames {
+		drop := len(c.dirRenameRecent) - maxRecentDirRenames
+		c.dirRenameEvictedSeq = c.dirRenameRecent[drop-1].seq
+		c.dirRenameRecent = append(c.dirRenameRecent[:0], c.dirRenameRecent[drop:]...)
+	}
 	c.dirRenameMu.Unlock()
-	return epoch, intervened
+	for _, e := range f.entries {
+		close(e.done)
+	}
+}
+
+// beginRenameFence validates that dirParentEpoch did not advance between
+// capturing cached src/dst identities and registering active dir-rename fences.
+// When an intervening event or rename invalidated the pre-read identities, it
+// conservatively registers a wildcard fence (srcIno=0) regardless of the stale
+// kind check and marks identitiesValid=false so applyRenameDirParents will not
+// publish parent links from stale identities.
+func (c *FS) beginRenameFence(
+	preEpoch, preCacheGen uint64,
+	hasSrc, isPotentialDir bool, srcIno uint64,
+	exchange, hasDst, isPotentialDstDir bool, dstIno uint64,
+) *renameFence {
+	c.dirRenameMu.Lock()
+	defer c.dirRenameMu.Unlock()
+	identitiesValid := c.dirParentEpoch == preEpoch && c.cacheGen.Load() == preCacheGen
+	hadOtherActive := len(c.dirRenameActive) > 0
+	var entries []renameFenceEntry
+	addActive := func(ino uint64) {
+		done := make(chan struct{})
+		c.dirRenameSeq++
+		c.dirParentEpoch++
+		c.dirRenameNextID++
+		id := c.dirRenameNextID
+		if c.dirRenameActive == nil {
+			c.dirRenameActive = make(map[uint64]activeDirRename)
+		}
+		c.dirRenameActive[id] = activeDirRename{srcIno: ino, done: done}
+		entries = append(entries, renameFenceEntry{id: id, srcIno: ino, done: done})
+	}
+	if !identitiesValid {
+		addActive(0)
+	} else {
+		if isPotentialDir {
+			var renameSrcIno uint64
+			if hasSrc {
+				renameSrcIno = srcIno
+			}
+			addActive(renameSrcIno)
+		}
+		if exchange && isPotentialDstDir {
+			var renameDstIno uint64
+			if hasDst {
+				renameDstIno = dstIno
+			}
+			addActive(renameDstIno)
+		}
+	}
+	return &renameFence{
+		fs:              c,
+		ownActive:       len(entries),
+		identitiesValid: identitiesValid,
+		snapIntervened:  !identitiesValid || hadOtherActive,
+		postRegEpoch:    c.dirParentEpoch,
+		entries:         entries,
+	}
 }
 
 func (c *FS) applyRenameDirParents(
@@ -560,11 +653,18 @@ func (c *FS) applyRenameDirParents(
 	hasSrc, isPotentialDir bool, srcIno uint64,
 	hasDst, isPotentialDstDir bool, dstIno uint64,
 	exchange bool,
-	ownActive int, snapEpoch uint64, snapIntervened bool,
+	fence *renameFence,
 ) {
 	c.dirRenameMu.Lock()
 	defer c.dirRenameMu.Unlock()
-	clean := !snapIntervened && c.dirParentEpoch == snapEpoch && len(c.dirRenameActive) == ownActive
+	if !fence.identitiesValid {
+		// Cached src/dst identities raced with an intervening namespace mutation;
+		// never publish links from stale identities and drop cached ancestry.
+		c.dirParentEpoch++
+		clear(c.dirParent)
+		return
+	}
+	clean := !fence.snapIntervened && c.dirParentEpoch == fence.postRegEpoch && len(c.dirRenameActive) == fence.ownActive
 	if isPotentialDir {
 		if hasSrc {
 			if clean && srcIno != 0 && srcIno != inofs.RootIno && newParent != 0 && srcIno != newParent {
@@ -711,35 +811,6 @@ func (c *FS) canDirRenameAffectLocked(dirIno, srcIno uint64) bool {
 		cur = parent
 	}
 	return true
-}
-
-func (c *FS) beginDirRename(srcIno uint64) func() {
-	done := make(chan struct{})
-	c.dirRenameMu.Lock()
-	c.dirRenameSeq++
-	c.dirParentEpoch++
-	c.dirRenameNextID++
-	id := c.dirRenameNextID
-	if c.dirRenameActive == nil {
-		c.dirRenameActive = make(map[uint64]activeDirRename)
-	}
-	c.dirRenameActive[id] = activeDirRename{srcIno: srcIno, done: done}
-	c.dirRenameMu.Unlock()
-	return func() {
-		c.dirRenameMu.Lock()
-		c.dirRenameSeq++
-		c.dirParentEpoch++
-		endSeq := c.dirRenameSeq
-		delete(c.dirRenameActive, id)
-		c.dirRenameRecent = append(c.dirRenameRecent, completedDirRename{seq: endSeq, srcIno: srcIno})
-		if len(c.dirRenameRecent) > maxRecentDirRenames {
-			drop := len(c.dirRenameRecent) - maxRecentDirRenames
-			c.dirRenameEvictedSeq = c.dirRenameRecent[drop-1].seq
-			c.dirRenameRecent = append(c.dirRenameRecent[:0], c.dirRenameRecent[drop:]...)
-		}
-		c.dirRenameMu.Unlock()
-		close(done)
-	}
 }
 
 func (c *FS) snapshotDirRenameFor(dirIno uint64) (uint64, []chan struct{}) {
@@ -1050,54 +1121,45 @@ func (c *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 }
 
 func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+	preEpoch, _ := c.snapshotDirParentGen()
+	preCacheGen := c.cacheGen.Load()
 	srcIno, hasSrc := c.meta.peekChildForInvalidation(oldParent, oldName)
 	dstIno, hasDst := c.meta.peekChildForInvalidation(newParent, newName)
 
-	ownActive := 0
 	isPotentialDir := !hasSrc
 	if hasSrc {
 		if srcAttr, ok := c.meta.getAttr(srcIno, time.Now()); !ok || srcAttr.Kind == inofs.KindDir {
 			isPotentialDir = true
 		}
 	}
-	if isPotentialDir {
-		var renameSrcIno uint64
-		if hasSrc {
-			renameSrcIno = srcIno
-		}
-		ownActive++
-		defer c.beginDirRename(renameSrcIno)()
-	}
+	exchange := flags&inofs.RenameExchange != 0
 	isPotentialDstDir := false
-	if flags&inofs.RenameExchange != 0 {
+	if exchange {
 		isPotentialDstDir = !hasDst
 		if hasDst {
 			if dstAttr, ok := c.meta.getAttr(dstIno, time.Now()); !ok || dstAttr.Kind == inofs.KindDir {
 				isPotentialDstDir = true
 			}
 		}
-		if isPotentialDstDir {
-			var renameDstIno uint64
-			if hasDst {
-				renameDstIno = dstIno
-			}
-			ownActive++
-			defer c.beginDirRename(renameDstIno)()
-		}
 	}
-	renameEpoch, renameIntervened := c.snapshotOwnRenameDirParentGen(ownActive)
+	fence := c.beginRenameFence(
+		preEpoch, preCacheGen,
+		hasSrc, isPotentialDir, srcIno,
+		exchange, hasDst, isPotentialDstDir, dstIno,
+	)
+	defer fence.finish()
 
 	c.cacheGen.Add(1)
 	c.meta.bumpDirMutGens(oldParent, newParent)
 	if hasSrc {
 		c.meta.bumpInoAttrMut(srcIno)
-		if isPotentialDir {
+		if isPotentialDir || !fence.identitiesValid {
 			c.meta.bumpDirMutGen(srcIno)
 		}
 	}
 	if hasDst {
 		c.meta.bumpInoAttrMut(dstIno)
-		if isPotentialDstDir {
+		if isPotentialDstDir || !fence.identitiesValid {
 			c.meta.bumpDirMutGen(dstIno)
 		}
 	}
@@ -1110,14 +1172,14 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	c.meta.invalidateDirListingOnly(newParent)
 	if hasSrc {
 		c.meta.invalidateAttr(srcIno)
-		if isPotentialDir {
+		if isPotentialDir || !fence.identitiesValid {
 			c.meta.invalidateDirListingOnly(srcIno)
 		}
 	}
 	if hasDst && (!hasSrc || dstIno != srcIno) {
-		if flags&inofs.RenameExchange != 0 {
+		if exchange {
 			c.meta.invalidateAttr(dstIno)
-			if isPotentialDstDir {
+			if isPotentialDstDir || !fence.identitiesValid {
 				c.meta.invalidateDirListingOnly(dstIno)
 			}
 		} else {
@@ -1127,7 +1189,7 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 			c.data.invalidateInode(dstIno)
 		}
 	}
-	if err == nil && flags&inofs.RenameExchange == 0 && (oldParent != newParent || oldName != newName) {
+	if err == nil && !exchange && (oldParent != newParent || oldName != newName) {
 		c.meta.putDentryNegative(oldParent, oldName, time.Now())
 	}
 	if err == nil {
@@ -1135,8 +1197,8 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 			oldParent, newParent,
 			hasSrc, isPotentialDir, srcIno,
 			hasDst, isPotentialDstDir, dstIno,
-			flags&inofs.RenameExchange != 0,
-			ownActive, renameEpoch, renameIntervened,
+			exchange,
+			fence,
 		)
 	}
 	c.cacheGen.Add(1)

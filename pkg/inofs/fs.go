@@ -256,6 +256,26 @@ func WriteCASFrom(ctx context.Context) (WriteCASOptions, bool) {
 	return opts, ok
 }
 
+type bypassCacheCtxKey struct{}
+
+// WithBypassCache returns a derived context instructing caching layers to
+// bypass cached metadata and fetch fresh attributes from the underlying backend.
+func WithBypassCache(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, bypassCacheCtxKey{}, true)
+}
+
+// BypassCacheFrom reports whether ctx requests bypassing cached metadata.
+func BypassCacheFrom(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(bypassCacheCtxKey{}).(bool)
+	return v
+}
+
 // DirPage holds one cursor-paginated slice of directory entries.
 type DirPage struct {
 	Entries    []DirEntry

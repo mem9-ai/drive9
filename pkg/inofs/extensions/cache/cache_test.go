@@ -3120,6 +3120,63 @@ func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
 				t.Fatalf("Lookup(tree, a) after concurrent-cacheGen Mkdir = (%+v, %v), want ino=%d", gotAttr, err, aAttr.Ino)
 			}
 		})
+
+		t.Run("rename_fence_invalidates_stale_pre_registration_identity", func(t *testing.T) {
+			ctx := context.Background()
+			mem := inofs.NewMemFS()
+			hub := inofs.NewEventHub()
+			c := New(mem, Config{Exclusive: false, Events: hub, DirTTL: time.Hour, AttrTTL: time.Hour})
+			t.Cleanup(func() { _ = c.Stop(ctx) })
+
+			aAttr, err := c.Mkdir(ctx, inofs.RootIno, "a", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir a: %v", err)
+			}
+			bAttr, err := c.Mkdir(ctx, inofs.RootIno, "b", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir b: %v", err)
+			}
+			fAttr, fh, err := c.Create(ctx, aAttr.Ino, "target", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create a/target: %v", err)
+			}
+			_ = fh.Release(ctx)
+
+			// Capture preEpoch before a remote namespace event replaces the file
+			// identity, then call beginRenameFence with the stale file kind
+			// (isPotentialDir=false). The fence must detect the epoch drift,
+			// register wildcard srcIno=0 for overlap fencing, and refuse to publish
+			// a stale dirParent link in applyRenameDirParents.
+			preEpoch, _ := c.snapshotDirParentGen()
+			preCacheGen := c.cacheGen.Load()
+			hub.Publish(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: aAttr.Ino, Name: "target", Ino: fAttr.Ino})
+
+			fence := c.beginRenameFence(preEpoch, preCacheGen, true, false, fAttr.Ino, false, false, false, 0)
+			if fence.identitiesValid {
+				fence.finish()
+				t.Fatal("expected identitiesValid=false after intervening EventEntryChanged")
+			}
+			if fence.ownActive != 1 || len(fence.entries) != 1 || fence.entries[0].srcIno != 0 {
+				fence.finish()
+				t.Fatalf("expected wildcard dir-rename fence (srcIno=0), got %+v", fence.entries)
+			}
+			// A directory ReadDir snapshot must observe the wildcard active fence.
+			_, waiters := c.snapshotDirRenameFor(bAttr.Ino)
+			if len(waiters) != 1 {
+				fence.finish()
+				t.Fatalf("expected 1 active wildcard waiter for dir b, got %d", len(waiters))
+			}
+
+			c.applyRenameDirParents(aAttr.Ino, bAttr.Ino, true, true, fAttr.Ino, false, false, 0, false, fence)
+			fence.finish()
+
+			c.dirRenameMu.Lock()
+			_, leaked := c.dirParent[fAttr.Ino]
+			c.dirRenameMu.Unlock()
+			if leaked {
+				t.Fatal("stale identity must not be published into dirParent")
+			}
+		})
 	})
 }
 

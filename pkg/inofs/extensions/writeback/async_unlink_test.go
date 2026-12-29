@@ -1684,6 +1684,97 @@ func TestAsyncUnlinkRecoveryClearsSupersededDataWALError(t *testing.T) {
 		}
 	})
 
+	t.Run("superseded_data_wal_cleared_with_cached_attr_and_disabled_entry_ttl", func(t *testing.T) {
+		// Regression: when cache.FS sits beneath writeback with EntryTTL < 0
+		// and a long AttrTTL, data WAL replay caches the target's live Attr
+		// before returning ErrConflictRevision, and subsequent cache.Unlink
+		// cannot identify childIno (no dentry cache) to invalidate it.
+		// Recovery must bypass cached attributes when confirming deletion, while
+		// still retaining the conflict WAL when another live hardlink remains.
+		for _, withHardlink := range []bool{false, true} {
+			name := "single_link_deleted"
+			if withHardlink {
+				name = "live_hardlink_retained"
+			}
+			t.Run(name, func(t *testing.T) {
+				target := createMaterializedFile(t, mem, inofs.RootIno, "cache_unlink_"+name+".txt", []byte("v1"))
+				if _, err := mem.WriteSegments(ctx, target.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("v2")}}, nil); err != nil {
+					t.Fatalf("bump rev: %v", err)
+				}
+				if withHardlink {
+					if _, err := mem.Link(ctx, target.Ino, inofs.RootIno, "cache_unlink_"+name+"_hl.txt"); err != nil {
+						t.Fatalf("Link: %v", err)
+					}
+				}
+				targetNID, _ := resolver.ResolveNodeID(target.Ino)
+
+				cacheDir := t.TempDir()
+				stage, err := openStageStore(Config{CacheDir: cacheDir}.stageDir(), nil)
+				if err != nil {
+					t.Fatalf("openStageStore: %v", err)
+				}
+				stalePayload := []byte("stale-cached")
+				if _, err := stage.persistStream(stageRecordMeta{
+					Kind:         stageKindNode,
+					NodeID:       targetNID,
+					BaseRevision: 1,
+					Flags:        stageFlagHasBaseRev,
+					OpID:         newStageOpID(),
+				}, []spanRef{{start: 0, length: int64(len(stalePayload)), data: stalePayload}}, true); err != nil {
+					t.Fatalf("persist data WAL: %v", err)
+				}
+				if _, err := stage.persistStream(stageRecordMeta{
+					Kind:         stageKindUnlink,
+					ParentNodeID: rootNID,
+					Name:         "cache_unlink_" + name + ".txt",
+					NodeID:       targetNID,
+					OpID:         newStageOpID(),
+				}, nil, true); err != nil {
+					t.Fatalf("persist unlink WAL: %v", err)
+				}
+
+				cfs := cache.New(resolver, cache.Config{
+					AttrTTL:  time.Hour,
+					EntryTTL: -1,
+					DirTTL:   -1,
+				})
+				t.Cleanup(func() { _ = cfs.Stop(context.Background()) })
+
+				wb, err := New(cfs, Config{
+					Policy:              PolicyWriteBack,
+					Exclusive:           true,
+					CacheDir:            cacheDir,
+					WriteCacheFreeRatio: -1,
+					StreamingChunkBytes: -1,
+				})
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				startErr := wb.Start(ctx)
+				t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+				if !withHardlink {
+					if startErr != nil {
+						t.Fatalf("Start should succeed when unlinked target is gone on backend (bypassing cache AttrTTL), got: %v", startErr)
+					}
+					if sc := wb.StagedCount(); sc != 0 {
+						t.Fatalf("expected 0 remaining WALs, got %d", sc)
+					}
+					if _, err := cfs.GetAttr(ctx, target.Ino); !errors.Is(err, inofs.ErrNotFound) {
+						t.Fatalf("stale cached attr for deleted target should be invalidated, got: %v", err)
+					}
+				} else {
+					if !errors.Is(startErr, ErrRecoveryConflict) {
+						t.Fatalf("Start should preserve ErrRecoveryConflict when live hardlink remains, got: %v", startErr)
+					}
+					if sc := wb.StagedCount(); sc != 1 {
+						t.Fatalf("expected 1 retained conflict WAL for live hardlink, got %d", sc)
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("unrelated_failed_data_wal_preserved", func(t *testing.T) {
 		c := createMaterializedFile(t, mem, inofs.RootIno, "doomed2.txt", []byte("v1"))
 		if _, err := mem.WriteSegments(ctx, c.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("v2")}}, nil); err != nil {

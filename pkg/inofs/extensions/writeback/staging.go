@@ -1445,7 +1445,7 @@ func (w *FS) Recover(ctx context.Context) error {
 					if targetIno, ierr := resolver.InternNodeID(ctx, origNodeID); errors.Is(ierr, inofs.ErrNotFound) {
 						nodeGone = true
 					} else if ierr == nil {
-						if _, gerr := w.Inner.GetAttr(ctx, targetIno); errors.Is(gerr, inofs.ErrNotFound) {
+						if _, gerr := w.Inner.GetAttr(inofs.WithBypassCache(ctx), targetIno); errors.Is(gerr, inofs.ErrNotFound) {
 							nodeGone = true
 						}
 					}
