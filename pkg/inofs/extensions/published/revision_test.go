@@ -383,7 +383,10 @@ func TestDemandUnknownPageCannotUndoRefresh(t *testing.T) {
 func TestDemandExplicitRefreshNeedsMode(t *testing.T) {
 	for _, replacement := range []string{"", `"mode":null,`} {
 		t.Run(replacement, func(t *testing.T) {
-			r, root, s := newDemandRouter(t, 1, nil)
+			r, root, s := newDemandRouter(t, 1, func(c *Config) {
+				owner := uint32(2002)
+				c.DefaultUID, c.DefaultGID = &owner, &owner
+			})
 			ctx := inofs.WithCaller(t.Context(), 1001, 1001)
 			id := demandID(1)
 			s.onRequest(func(w http.ResponseWriter, req demandRequest) bool {

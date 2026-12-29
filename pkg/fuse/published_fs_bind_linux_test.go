@@ -1290,7 +1290,7 @@ func TestInodePublishedFSBindKernel(t *testing.T) {
 		if err := os.WriteFile(localFile, []byte("local-only"), 0o644); err != nil {
 			t.Fatalf("write local-only file: %v", err)
 		}
-		if err := stack.requestBind("/deps/go", "drive_a"); err != nil {
+		if err := stack.bindEventually("/deps/go", "drive_a"); err != nil {
 			t.Fatalf("bind coding-agent mount: %v", err)
 		}
 		assertKernelFile(t, filepath.Join(stack.mp, "deps/go/tool.txt"), "published-A")
