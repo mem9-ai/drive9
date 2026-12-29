@@ -1738,6 +1738,65 @@ func TestAsyncUnlinkRecoveryClearsSupersededDataWALError(t *testing.T) {
 			t.Fatalf("expected doomed2.txt unlinked, got %v", err)
 		}
 	})
+
+	t.Run("hardlinked_node_retains_failed_data_wal_after_dentry_unlink", func(t *testing.T) {
+		hl := createMaterializedFile(t, mem, inofs.RootIno, "hl-a.txt", []byte("BASE"))
+		if _, err := mem.Link(ctx, hl.Ino, inofs.RootIno, "hl-b.txt"); err != nil {
+			t.Fatalf("Link hl-b.txt: %v", err)
+		}
+		if _, err := mem.WriteSegments(ctx, hl.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("BASE2")}}, nil); err != nil {
+			t.Fatalf("bump hl rev: %v", err)
+		}
+		hlNID, _ := resolver.ResolveNodeID(hl.Ino)
+
+		cacheDir := t.TempDir()
+		stage, err := openStageStore(Config{CacheDir: cacheDir}.stageDir(), nil)
+		if err != nil {
+			t.Fatalf("openStageStore: %v", err)
+		}
+		dirtyPayload := []byte("DIRTY!")
+		if _, err := stage.persistStream(stageRecordMeta{
+			Kind:         stageKindNode,
+			NodeID:       hlNID,
+			BaseRevision: 1,
+			Flags:        stageFlagHasBaseRev,
+			OpID:         newStageOpID(),
+		}, []spanRef{{start: 0, length: int64(len(dirtyPayload)), data: dirtyPayload}}, true); err != nil {
+			t.Fatalf("persist data WAL: %v", err)
+		}
+		if _, err := stage.persistStream(stageRecordMeta{
+			Kind:         stageKindUnlink,
+			ParentNodeID: rootNID,
+			Name:         "hl-a.txt",
+			NodeID:       hlNID,
+			OpID:         newStageOpID(),
+		}, nil, true); err != nil {
+			t.Fatalf("persist unlink WAL: %v", err)
+		}
+
+		wb, err := New(resolver, Config{
+			Policy:              PolicyWriteBack,
+			Exclusive:           true,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := wb.Start(ctx); !errors.Is(err, ErrRecoveryConflict) {
+			t.Fatalf("Start = %v, want ErrRecoveryConflict because hardlink hl-b.txt is still live", err)
+		}
+		if sc := wb.StagedCount(); sc != 1 {
+			t.Fatalf("expected failed data WAL retained for live hardlink hl-b.txt, got StagedCount=%d", sc)
+		}
+		if _, err := mem.Lookup(ctx, inofs.RootIno, "hl-a.txt"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("expected hl-a.txt unlinked, got %v", err)
+		}
+		if _, err := mem.Lookup(ctx, inofs.RootIno, "hl-b.txt"); err != nil {
+			t.Fatalf("expected live hardlink hl-b.txt preserved, got %v", err)
+		}
+	})
 }
 
 /* Finding 1: ReadDirPage Cursor Domain Stability With cache.FS */
@@ -2625,10 +2684,7 @@ func TestAsyncUnlinkConcurrentDeferredCreateNeverResurrectsOldRemote(t *testing.
 
 		attr, err := spy.mem.Lookup(ctx, inofs.RootIno, "a")
 		if err != nil {
-			if errors.Is(err, inofs.ErrNotFound) {
-				return
-			}
-			t.Fatalf("Lookup(a): %v", err)
+			t.Fatalf("Lookup(a): %v (replacement file must exist after Unlink -> Create)", err)
 		}
 		buf := make([]byte, 32)
 		n, err := spy.mem.ReadAt(ctx, attr.Ino, 0, buf)

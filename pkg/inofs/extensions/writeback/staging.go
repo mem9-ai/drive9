@@ -1430,14 +1430,34 @@ func (w *FS) Recover(ctx context.Context) error {
 			stats.RecoveredUnlinks++
 			// If an earlier data WAL for this exact unlinked node failed (for
 			// example, an overlapping in-flight write committed before crash and
-			// left a revision-conflict WAL), the completed unlink supersedes it.
+			// left a revision-conflict WAL), supersede it ONLY after confirming
+			// no live hardlink still references origNodeID.
 			if origNodeID != "" {
+				hasMatch := false
 				for i := range failedRecords {
 					if !failedRecords[i].superseded && failedRecords[i].nodeID == origNodeID {
-						w.stage.RemoveFile(failedRecords[i].fileName)
-						failedRecords[i].superseded = true
-						stats.FailedFiles--
-						stats.StaleRemoved++
+						hasMatch = true
+						break
+					}
+				}
+				if hasMatch {
+					nodeGone := false
+					if targetIno, ierr := resolver.InternNodeID(ctx, origNodeID); errors.Is(ierr, inofs.ErrNotFound) {
+						nodeGone = true
+					} else if ierr == nil {
+						if _, gerr := w.Inner.GetAttr(ctx, targetIno); errors.Is(gerr, inofs.ErrNotFound) {
+							nodeGone = true
+						}
+					}
+					if nodeGone {
+						for i := range failedRecords {
+							if !failedRecords[i].superseded && failedRecords[i].nodeID == origNodeID {
+								w.stage.RemoveFile(failedRecords[i].fileName)
+								failedRecords[i].superseded = true
+								stats.FailedFiles--
+								stats.StaleRemoved++
+							}
+						}
 					}
 				}
 			}

@@ -2697,4 +2697,80 @@ func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("remote_namespace_event_invalidates_stale_dir_parent", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		aAttr, err := mem.Mkdir(ctx, inofs.RootIno, "a", 0o755)
+		if err != nil {
+			t.Fatalf("Mkdir a: %v", err)
+		}
+		bAttr, err := mem.Mkdir(ctx, inofs.RootIno, "b", 0o755)
+		if err != nil {
+			t.Fatalf("Mkdir b: %v", err)
+		}
+		xAttr, err := mem.Mkdir(ctx, aAttr.Ino, "x", 0o755)
+		if err != nil {
+			t.Fatalf("Mkdir x: %v", err)
+		}
+		_, fh, err := mem.Create(ctx, xAttr.Ino, "inside.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create inside.txt: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		inner := &tornRenameDirFS{
+			BaseFS:          inofs.BaseFS{Inner: mem},
+			targetDir:       xAttr.Ino,
+			blockRenameName: "b",
+			renameEntered:   make(chan struct{}),
+			releaseRename:   make(chan struct{}),
+			firstTornHit:    make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(inner.releaseRename) }) }
+		t.Cleanup(release)
+
+		hub := inofs.NewEventHub()
+		c := New(inner, Config{Exclusive: false, Events: hub, DirTTL: time.Hour, AttrTTL: time.Hour})
+		c.dirRenameWaitTimeout = 40 * time.Millisecond
+		t.Cleanup(func() { _ = c.Stop(ctx) })
+
+		// Warm /a, /b, /a/x -> records x -> a.
+		if _, err := c.Lookup(ctx, inofs.RootIno, "a"); err != nil {
+			t.Fatalf("Lookup a: %v", err)
+		}
+		if _, err := c.Lookup(ctx, inofs.RootIno, "b"); err != nil {
+			t.Fatalf("Lookup b: %v", err)
+		}
+		if _, err := c.Lookup(ctx, aAttr.Ino, "x"); err != nil {
+			t.Fatalf("Lookup a/x: %v", err)
+		}
+
+		// Peer moves /a/x -> /b/x remotely and publishes EventEntryChanged on /a.
+		if err := mem.Rename(ctx, aAttr.Ino, "x", bAttr.Ino, "x", 0); err != nil {
+			t.Fatalf("peer Rename a/x -> b/x: %v", err)
+		}
+		hub.Publish(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: aAttr.Ino, Name: "x"})
+
+		// Local rename of /b -> /b2 must now fence ReadDir(x) conservatively
+		// (returning ErrAgain rather than caching torn []).
+		renameDone := make(chan error, 1)
+		go func() {
+			renameDone <- c.Rename(ctx, inofs.RootIno, "b", inofs.RootIno, "b2", 0)
+		}()
+		<-inner.renameEntered
+
+		if entries, err := c.ReadDir(ctx, xAttr.Ino); !errors.Is(err, inofs.ErrAgain) {
+			t.Fatalf("ReadDir(x) after remote move + /b rename = (%+v, %v), want ErrAgain", entries, err)
+		}
+		if _, cached := c.meta.getDir(xAttr.Ino, time.Now()); cached {
+			t.Fatal("torn listing of x must not be cached after remote move event")
+		}
+
+		release()
+		if err := <-renameDone; err != nil {
+			t.Fatalf("Rename(/b): %v", err)
+		}
+	})
 }

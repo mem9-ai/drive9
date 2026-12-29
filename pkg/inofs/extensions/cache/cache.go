@@ -49,6 +49,7 @@ type FS struct {
 	dirRenameNextID      uint64
 	dirRenameSeq         uint64
 	dirRenameEvictedSeq  uint64
+	dirParentEpoch       uint64
 	dirRenameActive      map[uint64]activeDirRename
 	dirRenameRecent      []completedDirRename
 	dirParent            map[uint64]uint64
@@ -347,10 +348,12 @@ func (c *FS) onEvent(ev inofs.CacheEvent) {
 			}
 			c.meta.invalidateDirListingOnly(ev.ParentIno)
 			c.meta.invalidateAttr(ev.ParentIno)
+			c.invalidateDirParentsUnder(ev.ParentIno)
 		}
 		if ev.Ino != 0 {
 			c.bumpInodeExtGen(ev.Ino)
 			c.meta.invalidateAttr(ev.Ino)
+			c.deleteDirParent(ev.Ino)
 		}
 	case inofs.EventDirChanged:
 		dirIno := ev.ParentIno
@@ -360,6 +363,7 @@ func (c *FS) onEvent(ev inofs.CacheEvent) {
 		if dirIno != 0 {
 			c.meta.invalidateAttr(dirIno)
 			c.meta.invalidateDir(dirIno)
+			c.invalidateDirParentsUnder(dirIno)
 		}
 	case inofs.EventInodeRemoved:
 		if ev.ParentIno != 0 {
@@ -368,6 +372,7 @@ func (c *FS) onEvent(ev inofs.CacheEvent) {
 			}
 			c.meta.invalidateDirListingOnly(ev.ParentIno)
 			c.meta.invalidateAttr(ev.ParentIno)
+			c.invalidateDirParentsUnder(ev.ParentIno)
 		}
 		if ev.Ino != 0 {
 			c.bumpInodeExtGen(ev.Ino)
@@ -544,10 +549,10 @@ func (c *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 
 func (c *FS) snapshotDirParentGen() (uint64, bool) {
 	c.dirRenameMu.Lock()
-	seq := c.dirRenameSeq
+	epoch := c.dirParentEpoch
 	busy := len(c.dirRenameActive) > 0
 	c.dirRenameMu.Unlock()
-	return seq, busy
+	return epoch, busy
 }
 
 func (c *FS) recordDirParent(childIno, parentIno uint64) {
@@ -564,12 +569,12 @@ func (c *FS) recordDirParent(childIno, parentIno uint64) {
 	c.dirRenameMu.Unlock()
 }
 
-func (c *FS) recordDirParentIfUnchanged(childIno, parentIno, snapSeq uint64, snapBusy bool) {
+func (c *FS) recordDirParentIfUnchanged(childIno, parentIno, snapEpoch uint64, snapBusy bool) {
 	if snapBusy || childIno == 0 || childIno == inofs.RootIno || parentIno == 0 || childIno == parentIno {
 		return
 	}
 	c.dirRenameMu.Lock()
-	if c.dirRenameSeq == snapSeq && len(c.dirRenameActive) == 0 {
+	if c.dirParentEpoch == snapEpoch && len(c.dirRenameActive) == 0 {
 		if c.dirParent == nil {
 			c.dirParent = make(map[uint64]uint64)
 		} else if len(c.dirParent) >= maxTrackedExtInvGens {
@@ -580,7 +585,7 @@ func (c *FS) recordDirParentIfUnchanged(childIno, parentIno, snapSeq uint64, sna
 	c.dirRenameMu.Unlock()
 }
 
-func (c *FS) recordDirChildrenParentsIfUnchanged(parentIno uint64, entries []inofs.DirEntry, snapSeq uint64, snapBusy bool) {
+func (c *FS) recordDirChildrenParentsIfUnchanged(parentIno uint64, entries []inofs.DirEntry, snapEpoch uint64, snapBusy bool) {
 	if snapBusy || parentIno == 0 || len(entries) == 0 {
 		return
 	}
@@ -596,7 +601,7 @@ func (c *FS) recordDirChildrenParentsIfUnchanged(parentIno uint64, entries []ino
 		return
 	}
 	c.dirRenameMu.Lock()
-	if c.dirRenameSeq == snapSeq && len(c.dirRenameActive) == 0 {
+	if c.dirParentEpoch == snapEpoch && len(c.dirRenameActive) == 0 {
 		if c.dirParent == nil {
 			c.dirParent = make(map[uint64]uint64)
 		} else if len(c.dirParent) >= maxTrackedExtInvGens {
@@ -617,6 +622,7 @@ func (c *FS) invalidateDirParentsUnder(parentIno uint64) {
 		return
 	}
 	c.dirRenameMu.Lock()
+	c.dirParentEpoch++
 	for child, p := range c.dirParent {
 		if p == parentIno {
 			delete(c.dirParent, child)
@@ -630,12 +636,14 @@ func (c *FS) deleteDirParent(dirIno uint64) {
 		return
 	}
 	c.dirRenameMu.Lock()
+	c.dirParentEpoch++
 	delete(c.dirParent, dirIno)
 	c.dirRenameMu.Unlock()
 }
 
 func (c *FS) resetDirParents() {
 	c.dirRenameMu.Lock()
+	c.dirParentEpoch++
 	clear(c.dirParent)
 	c.dirRenameMu.Unlock()
 }
@@ -672,6 +680,7 @@ func (c *FS) beginDirRename(srcIno uint64) func() {
 	done := make(chan struct{})
 	c.dirRenameMu.Lock()
 	c.dirRenameSeq++
+	c.dirParentEpoch++
 	c.dirRenameNextID++
 	id := c.dirRenameNextID
 	if c.dirRenameActive == nil {
@@ -682,6 +691,7 @@ func (c *FS) beginDirRename(srcIno uint64) func() {
 	return func() {
 		c.dirRenameMu.Lock()
 		c.dirRenameSeq++
+		c.dirParentEpoch++
 		endSeq := c.dirRenameSeq
 		delete(c.dirRenameActive, id)
 		c.dirRenameRecent = append(c.dirRenameRecent, completedDirRename{seq: endSeq, srcIno: srcIno})
