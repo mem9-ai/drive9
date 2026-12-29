@@ -24,6 +24,8 @@ func TestAdminTenantHelpIncludesCommandsFlagsAndExamples(t *testing.T) {
 		"tenant create [flags]",
 		"tenant list [flags]",
 		"tenant get --tenant-id ID",
+		"tenant publish --tenant-id ID",
+		"tenant set-visibility --tenant-id ID --visibility region",
 		"tenant delete --tenant-id ID",
 		"tenant set-quota --tenant-id ID",
 		"tenant generate-token --tenant-id ID",
