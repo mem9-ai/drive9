@@ -3,7 +3,6 @@ package published
 import (
 	"context"
 	"os"
-	"strconv"
 	"testing"
 
 	"github.com/mem9-ai/drive9/pkg/inofs"
@@ -224,7 +223,7 @@ func TestD8DirectoryChurn(t *testing.T) {
 	for ino := uint64(2); ino < 100; ino++ {
 		idx.record(inofs.RootIno, "dir", ino, true, 1)
 	}
-	if len(idx.byChild[2].keys) != 0 || len(idx.nodeRefs) != 2 {
+	if len(idx.byChild[2]) != 0 || len(idx.nodeRefs) != 2 {
 		t.Error("replaced directory retained")
 	}
 	idx.clear()
@@ -241,7 +240,7 @@ func TestD8CleanDirectoryScan(t *testing.T) {
 	if _, err := r.ReadDir(t.Context(), inofs.RootIno); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.index.byChild[plain.Ino].keys) != 0 || len(r.index.byChild[dir.Ino].keys) != 1 {
+	if len(r.index.byChild[plain.Ino]) != 0 || len(r.index.byChild[dir.Ino]) != 1 {
 		t.Fatal("ordinary directory scan must retain directory edges only for single-link clean entries")
 	}
 	r.PinIno(plain.Ino)
@@ -259,7 +258,7 @@ func TestD8CleanDirectoryScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.UnpinIno(plain.Ino)
-	if len(r.index.byChild[plain.Ino].keys) != 0 {
+	if len(r.index.byChild[plain.Ino]) != 0 {
 		t.Fatal("clean file retained after last Forget")
 	}
 	// A fresh page proves the file is still single-linked before READDIRPLUS pins it again.
@@ -379,41 +378,6 @@ func TestD8ExchangeAliases(t *testing.T) {
 	}
 }
 
-func fillAliasHistory(t *testing.T, idx *mainDentryIndex) {
-	t.Helper()
-	for i := range idx.maxNodes {
-		idx.record(inofs.RootIno, "lost", uint64(100+i), false, 0)
-		idx.removeParent(inofs.RootIno)
-	}
-	if len(idx.incomplete) != idx.maxNodes || idx.aliasOverflow {
-		t.Fatal("expected full alias history before first overflow")
-	}
-}
-
-func TestD8AliasOverflowBatch(t *testing.T) {
-	idx := newMainDentryIndex(8, 0)
-	fillAliasHistory(t, idx)
-	idx.record(1, "outside", 3, false, 1)
-	idx.record(1, "clean", 4, false, 1)
-	for i := range 4096 {
-		idx.record(2, strconv.Itoa(i), 3, false, uint32(i+2))
-	}
-	idx.removeParent(2)
-	if paths, unknown := idx.aliases(3, 64); !unknown || len(paths) != 1 || paths[0] != "/outside" {
-		t.Fatalf("after batch invalidation: paths=%v unknown=%v, want only /outside with unknown aliases", paths, unknown)
-	}
-	oldKey, newKey := dentryKey{1, "clean"}, dentryKey{1, "renamed"}
-	src, dst := idx.renameSources(oldKey, newKey, false)
-	idx.rename(oldKey, newKey, src, dst)
-	if paths, unknown := idx.aliases(4, 64); unknown || len(paths) != 1 || paths[0] != "/renamed" {
-		t.Fatalf("overflow affected a clean rename: paths=%v unknown=%v", paths, unknown)
-	}
-	idx.record(1, "outside", 3, false, 1)
-	if _, unknown := idx.aliases(3, 64); unknown {
-		t.Fatal("single-link proof did not restore certainty")
-	}
-}
-
 type renameEventMain struct {
 	*fakeMain
 	duringRename func()
@@ -435,16 +399,8 @@ func TestD8RenameWithLostAlias(t *testing.T) {
 		{"exchange source", "outside", "moved", inofs.RenameExchange},
 		{"exchange destination", "moved", "outside", inofs.RenameExchange},
 	} {
-		for _, loss := range []struct {
-			name                         string
-			overflow, during, loseSource bool
-		}{
-			{name: "before"},
-			{name: "overflow before", overflow: true},
-			{name: "overflow during", overflow: true, during: true},
-			{name: "all edges lost during", overflow: true, during: true, loseSource: true},
-		} {
-			t.Run(op.name+"/"+loss.name, func(t *testing.T) {
+		for _, when := range []string{"before", "during"} {
+			t.Run(op.name+"/"+when, func(t *testing.T) {
 				ctx := t.Context()
 				main := newFakeMain()
 				dir := seedMainDir(t, main, inofs.RootIno, "deps")
@@ -453,11 +409,7 @@ func TestD8RenameWithLostAlias(t *testing.T) {
 				hook := &renameEventMain{fakeMain: main}
 				r := newTestRouter(t, hook, func(c *Config) {
 					c.MainEvents = events
-					c.MaxDentryNodes = 8
 				})
-				if loss.overflow {
-					fillAliasHistory(t, r.index)
-				}
 				if op.flags == inofs.RenameExchange {
 					seedFile(t, main.mem, inofs.RootIno, "moved", "other")
 					if _, err := r.Lookup(ctx, inofs.RootIno, "moved"); err != nil {
@@ -468,8 +420,8 @@ func TestD8RenameWithLostAlias(t *testing.T) {
 					t.Fatal(err)
 				}
 				file, err := r.Lookup(ctx, inofs.RootIno, "outside")
-				if err != nil {
-					t.Fatal(err)
+				if err != nil || file.Nlink != 1 {
+					t.Fatalf("initial lookup = %+v, %v, want a single link", file, err)
 				}
 				f, err := r.Open(ctx, file.Ino, uint32(os.O_RDWR))
 				if err != nil {
@@ -482,12 +434,9 @@ func TestD8RenameWithLostAlias(t *testing.T) {
 				}
 				requireErr(t, "known inside alias", r.CheckBindBusy(ctx, "/deps"), inofs.ErrBusy)
 				lose := func() {
-					if loss.loseSource {
-						events.Publish(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: inofs.RootIno, Name: "outside"})
-					}
 					events.Publish(inofs.CacheEvent{Kind: inofs.EventDirChanged, ParentIno: dir.Ino})
 				}
-				if loss.during {
+				if when == "during" {
 					hook.duringRename = lose
 				} else {
 					lose()
@@ -495,6 +444,11 @@ func TestD8RenameWithLostAlias(t *testing.T) {
 				}
 				if err := r.Rename(ctx, inofs.RootIno, op.from, inofs.RootIno, op.to, op.flags); err != nil {
 					t.Fatal(err)
+				}
+				// Check Main directly so the router cannot refresh the moved entry.
+				live, err := main.mem.Lookup(ctx, dir.Ino, "inside")
+				if err != nil || live.Ino != file.Ino || live.Nlink != 2 {
+					t.Fatalf("inside after rename = %+v, %v, want original inode with two links", live, err)
 				}
 				if _, err := r.ResolveBindingPath(ctx, "/deps"); err != nil {
 					t.Fatal(err)
@@ -519,58 +473,27 @@ func TestD8RenameWithLostAlias(t *testing.T) {
 	}
 }
 
-func TestD8RenameAliasRecoveryAfterOverflow(t *testing.T) {
-	for _, op := range []struct {
-		name, from, to string
-		flags          uint32
-	}{
-		{"rename", "a", "c", 0},
-		{"exchange source", "a", "c", inofs.RenameExchange},
-		{"exchange destination", "c", "a", inofs.RenameExchange},
-	} {
-		t.Run(op.name, func(t *testing.T) {
-			ctx := t.Context()
-			main := newFakeMain()
-			seedMainDir(t, main, inofs.RootIno, "deps")
-			seedFile(t, main.mem, inofs.RootIno, "a", "data")
-			events := inofs.NewEventHub()
-			r := newTestRouter(t, main, func(c *Config) {
-				c.MainEvents = events
-				c.MaxDentryNodes = 8
-			})
-			fillAliasHistory(t, r.index)
-			if op.flags == inofs.RenameExchange {
-				seedFile(t, main.mem, inofs.RootIno, "c", "other")
-				if _, err := r.Lookup(ctx, inofs.RootIno, "c"); err != nil {
-					t.Fatal(err)
-				}
-			}
-			a, err := r.Lookup(ctx, inofs.RootIno, "a")
-			if err != nil {
-				t.Fatal(err)
-			}
-			f, err := r.Open(ctx, a.Ino, uint32(os.O_RDWR))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = f.Release(ctx) }()
-			if _, err := r.Link(ctx, a.Ino, inofs.RootIno, "b"); err != nil {
-				t.Fatal(err)
-			}
-			events.Publish(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: inofs.RootIno, Name: "b"})
-			if !r.index.aliasOverflow {
-				t.Fatal("expected alias history overflow")
-			}
-			if err := r.Rename(ctx, inofs.RootIno, op.from, inofs.RootIno, op.to, op.flags); err != nil {
-				t.Fatal(err)
-			}
-			requireErr(t, "missing sibling", r.CheckBindBusy(ctx, "/deps"), inofs.ErrBusy)
-			b, err := r.Lookup(ctx, inofs.RootIno, "b")
-			if err != nil || b.Ino != a.Ino || b.Nlink != 2 {
-				t.Fatalf("lookup b = %+v, %v, want inode %d with two links", b, err, a.Ino)
-			}
-			requireErr(t, "both aliases outside", r.CheckBindBusy(ctx, "/deps"), nil)
-		})
+func TestD8FailedRenameKeepsBothNames(t *testing.T) {
+	ctx := t.Context()
+	main := newFakeMain()
+	r := newTestRouter(t, main, nil)
+	for _, name := range []string{"src", "dst"} {
+		seedFile(t, main.mem, inofs.RootIno, name, name)
+		if _, err := r.Lookup(ctx, inofs.RootIno, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireErr(t, "no replace", r.Rename(ctx, inofs.RootIno, "src", inofs.RootIno, "dst", inofs.RenameNoReplace), inofs.ErrExist)
+	requireErr(t, "missing exchange target", r.Rename(ctx, inofs.RootIno, "src", inofs.RootIno, "missing", inofs.RenameExchange), inofs.ErrNotFound)
+	for _, name := range []string{"src", "dst"} {
+		attr, err := main.mem.Lookup(ctx, inofs.RootIno, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths, unknown := r.index.aliases(attr.Ino, 64)
+		if unknown || len(paths) != 1 || paths[0] != "/"+name {
+			t.Fatalf("after failed rename of %s: paths=%v unknown=%v", name, paths, unknown)
+		}
 	}
 }
 

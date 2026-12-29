@@ -97,11 +97,6 @@ type dentryRecord struct {
 	elem  *list.Element
 }
 
-type aliasSet struct {
-	keys map[dentryKey]struct{}
-	lost bool // History overflow invalidated the link counts of all surviving edges.
-}
-
 // mainDentryIndex is the small, bounded Main-only index used for bind control
 // and shadowed-handle inheritance. It is never used for normal FUSE routing.
 type mainDentryIndex struct {
@@ -109,7 +104,7 @@ type mainDentryIndex struct {
 	maxNodes      int
 	maxEdges      int
 	edges         map[dentryKey]*dentryRecord
-	byChild       map[uint64]aliasSet
+	byChild       map[uint64]map[dentryKey]struct{}
 	incomplete    map[uint64]bool
 	aliasOverflow bool
 	protected     map[uint64]bool
@@ -128,7 +123,7 @@ func newMainDentryIndex(maxNodes, maxEdges int) *mainDentryIndex {
 		maxNodes:   maxNodes,
 		maxEdges:   maxEdges,
 		edges:      make(map[dentryKey]*dentryRecord),
-		byChild:    make(map[uint64]aliasSet),
+		byChild:    make(map[uint64]map[dentryKey]struct{}),
 		incomplete: make(map[uint64]bool),
 		protected:  make(map[uint64]bool),
 		nodeRefs:   make(map[uint64]int),
@@ -158,11 +153,10 @@ func (idx *mainDentryIndex) needsLinkProof(ino uint64) bool {
 func (idx *mainDentryIndex) forgetCleanFile(ino uint64) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	set := idx.byChild[ino]
-	if idx.protected[ino] || len(set.keys) != 1 || idx.incomplete[ino] || set.lost {
+	if idx.protected[ino] || len(idx.byChild[ino]) != 1 || idx.incomplete[ino] {
 		return
 	}
-	for key := range set.keys {
+	for key := range idx.byChild[ino] {
 		if rec := idx.edges[key]; !rec.isDir && rec.nlink <= 1 {
 			idx.loseEdgeLocked(rec)
 		}
@@ -176,14 +170,9 @@ func (idx *mainDentryIndex) record(parent uint64, name string, child uint64, isD
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	idx.recordEdgeLocked(dentryKey{parent, name}, child, isDir, nlink)
-	// Only an observation can restore a complete alias set. Rename just moves edges.
-	set := idx.byChild[child]
-	if !isDir && nlink > 0 && (idx.incomplete[child] || set.lost) && int(nlink) == len(set.keys) {
+	// Only an observation can clear uncertainty about previously seen hardlinks.
+	if !isDir && nlink > 0 && idx.incomplete[child] && int(nlink) == len(idx.byChild[child]) {
 		delete(idx.incomplete, child)
-		if set.lost {
-			set.lost = false
-			idx.byChild[child] = set
-		}
 	}
 	idx.enforceLimitsLocked()
 }
@@ -205,12 +194,10 @@ func (idx *mainDentryIndex) recordEdgeLocked(key dentryKey, child uint64, isDir 
 	rec := &dentryRecord{key: key, child: child, isDir: isDir, nlink: nlink}
 	rec.elem = idx.order.PushFront(rec)
 	idx.edges[key] = rec
-	set := idx.byChild[child]
-	if set.keys == nil {
-		set.keys = make(map[dentryKey]struct{}, 1)
-		idx.byChild[child] = set
+	if idx.byChild[child] == nil {
+		idx.byChild[child] = make(map[dentryKey]struct{}, 1)
 	}
-	set.keys[key] = struct{}{}
+	idx.byChild[child][key] = struct{}{}
 	idx.nodeRefs[key.parent]++
 	idx.nodeRefs[child]++
 }
@@ -220,10 +207,11 @@ func (idx *mainDentryIndex) removeEdgeLocked(rec *dentryRecord) {
 		return
 	}
 	delete(idx.edges, rec.key)
-	keys := idx.byChild[rec.child].keys
-	delete(keys, rec.key)
-	if len(keys) == 0 {
-		delete(idx.byChild, rec.child)
+	if set := idx.byChild[rec.child]; set != nil {
+		delete(set, rec.key)
+		if len(set) == 0 {
+			delete(idx.byChild, rec.child)
+		}
 	}
 	if rec.elem != nil {
 		idx.order.Remove(rec.elem)
@@ -241,17 +229,11 @@ func (idx *mainDentryIndex) removeEdgeLocked(rec *dentryRecord) {
 // A cache invalidation or eviction is not evidence of an unlink. Remember
 // lost hardlinks even after the last edge leaves the index.
 func (idx *mainDentryIndex) loseEdgeLocked(rec *dentryRecord) {
-	set := idx.byChild[rec.child]
-	if !rec.isDir && (rec.nlink != 1 || len(set.keys) > 1 || set.lost) {
+	if !rec.isDir && (rec.nlink != 1 || len(idx.byChild[rec.child]) > 1) {
 		if idx.incomplete[rec.child] || len(idx.incomplete) < idx.maxNodes {
 			idx.incomplete[rec.child] = true
 		} else {
 			idx.aliasOverflow = true
-			// Invalidate the set once instead of rescanning all aliases for each eviction.
-			if !set.lost && len(set.keys) > 1 {
-				set.lost = true
-				idx.byChild[rec.child] = set
-			}
 		}
 	}
 	idx.removeEdgeLocked(rec)
@@ -359,28 +341,17 @@ func (idx *mainDentryIndex) renameSources(oldKey, newKey dentryKey, exchange boo
 func (idx *mainDentryIndex) rename(oldKey, newKey dentryKey, src, dst *dentryRecord) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	// Removing the last edge drops its alias set. Carry uncertainty across the move
-	// so a fresh observation of any sibling can still complete the set.
-	lost := func(rec *dentryRecord) bool {
-		return rec != nil && !rec.isDir && (idx.byChild[rec.child].lost ||
-			(idx.aliasOverflow && idx.edges[rec.key] != rec))
-	}
-	srcLost, dstLost := lost(src), lost(dst)
+	// Move both names together without replaying cached link counts as observations.
 	idx.removeEdgeLocked(idx.edges[oldKey])
 	idx.removeEdgeLocked(idx.edges[newKey])
-	move := func(key dentryKey, rec *dentryRecord, wasLost bool) {
+	move := func(key dentryKey, rec *dentryRecord) {
 		if rec == nil || key.parent == 0 || rec.child == key.parent {
 			return
 		}
 		idx.recordEdgeLocked(key, rec.child, rec.isDir, rec.nlink)
-		if wasLost {
-			set := idx.byChild[rec.child]
-			set.lost = true
-			idx.byChild[rec.child] = set
-		}
 	}
-	move(oldKey, dst, dstLost)
-	move(newKey, src, srcLost)
+	move(oldKey, dst)
+	move(newKey, src)
 	idx.enforceLimitsLocked()
 }
 
@@ -396,7 +367,7 @@ func (idx *mainDentryIndex) aliases(ino uint64, maxPaths int) ([]string, bool) {
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	if len(idx.byChild[ino].keys) == 0 {
+	if len(idx.byChild[ino]) == 0 {
 		return nil, true
 	}
 	var paths []string
@@ -420,17 +391,17 @@ func (idx *mainDentryIndex) aliases(ino uint64, maxPaths int) ([]string, bool) {
 			hasUnknown = true
 			return
 		}
-		set := idx.byChild[cur]
-		if idx.incomplete[cur] || set.lost {
+		if idx.incomplete[cur] {
 			hasUnknown = true
 		}
-		if len(set.keys) == 0 {
+		set := idx.byChild[cur]
+		if len(set) == 0 {
 			hasUnknown = true
 			return
 		}
-		keys := make([]dentryKey, 0, len(set.keys))
-		for key := range set.keys {
-			if rec := idx.edges[key]; idx.aliasOverflow && !rec.isDir && (rec.nlink == 0 || int(rec.nlink) > len(set.keys)) {
+		keys := make([]dentryKey, 0, len(set))
+		for key := range set {
+			if rec := idx.edges[key]; idx.aliasOverflow && !rec.isDir && rec.nlink != 1 && (rec.nlink == 0 || int(rec.nlink) > len(set)) {
 				hasUnknown = true
 			}
 			keys = append(keys, key)
