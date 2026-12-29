@@ -1924,15 +1924,23 @@ func TestPublishedBlockWaiterSurvivesLeaderCancel(t *testing.T) {
 
 type tornRenameDirFS struct {
 	inofs.BaseFS
-	targetDir       uint64
-	countDir        uint64 // if non-zero, readDirAttempt counts only calls for this dir
-	blockRenameName string // if non-empty, only block Rename whose oldName matches
-	renameEntered   chan struct{}
-	releaseRename   chan struct{}
-	firstTornHit    chan struct{}
-	firstTornOnce   sync.Once
-	readDirAttempt  atomic.Int32
-	renameInFlight  atomic.Bool
+	targetDir         uint64
+	countDir          uint64 // if non-zero, readDirAttempt counts only calls for this dir
+	blockRenameName   string // if non-empty, only block Rename whose oldName matches
+	staleDotDotParent inofs.Attr
+	renameEntered     chan struct{}
+	releaseRename     chan struct{}
+	firstTornHit      chan struct{}
+	firstTornOnce     sync.Once
+	readDirAttempt    atomic.Int32
+	renameInFlight    atomic.Bool
+}
+
+func (f *tornRenameDirFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+	if name == ".." && f.staleDotDotParent.Ino != 0 {
+		return f.staleDotDotParent, nil
+	}
+	return f.Inner.Lookup(ctx, parent, name)
 }
 
 func (f *tornRenameDirFS) countReadDir(ino uint64) {
@@ -2752,6 +2760,13 @@ func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
 			t.Fatalf("peer Rename a/x -> b/x: %v", err)
 		}
 		hub.Publish(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: aAttr.Ino, Name: "x"})
+
+		// Even if a stale remote Lookup(x, "..") returns old parent /a, it must
+		// NOT reinstall the invalidated x -> a edge in dirParent.
+		inner.staleDotDotParent = aAttr
+		if _, err := c.Lookup(ctx, xAttr.Ino, ".."); err != nil {
+			t.Fatalf("Lookup(x, ..): %v", err)
+		}
 
 		// Local rename of /b -> /b2 must now fence ReadDir(x) conservatively
 		// (returning ErrAgain rather than caching torn []).

@@ -476,15 +476,8 @@ func (c *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 		ts := time.Now()
 		c.meta.putDentryPositive(parent, name, attr.Ino, ts)
 		c.putAttrIfNewer(attr, ts)
-		if attr.Kind == inofs.KindDir {
-			switch name {
-			case "..":
-				c.recordDirParentIfUnchanged(parent, attr.Ino, parentSeq, parentBusy)
-			case ".":
-				// Self lookup carries no parent relationship.
-			default:
-				c.recordDirParentIfUnchanged(attr.Ino, parent, parentSeq, parentBusy)
-			}
+		if attr.Kind == inofs.KindDir && name != "." && name != ".." {
+			c.recordDirParentIfUnchanged(attr.Ino, parent, parentSeq, parentBusy)
 		}
 	}
 	c.noteLookupMiss(parent, name)
