@@ -36,6 +36,7 @@ type posixMetaEntry struct {
 	hasSetID         bool
 	hasCtime         bool
 	ctime            time.Time
+	ctimePinnedRev   int64
 	hasMtimeFloor    bool
 	mtimeFloor       time.Time
 	hasMtimeOverride bool
@@ -97,7 +98,8 @@ func (t *posixMetaTable) noteSetID(ino uint64, has bool) {
 	t.mu.Unlock()
 }
 
-func (t *posixMetaTable) initCreated(ino uint64, uid, gid, effectiveMode, observedMode uint32, now time.Time) {
+func (t *posixMetaTable) initCreated(ino uint64, uid, gid, effectiveMode, observedMode uint32, rev int64, now time.Time) {
+	now = now.Truncate(time.Millisecond)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e := t.getOrCreateLocked(ino)
@@ -114,9 +116,11 @@ func (t *posixMetaTable) initCreated(ino uint64, uid, gid, effectiveMode, observ
 	e.hasMtimeOverride = false
 	e.hasCtime = true
 	e.ctime = now
+	e.ctimePinnedRev = rev
 }
 
 func (t *posixMetaTable) touchParent(parent uint64, now time.Time) {
+	now = now.Truncate(time.Millisecond)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e := t.getOrCreateLocked(parent)
@@ -132,6 +136,7 @@ func (t *posixMetaTable) touchParent(parent uint64, now time.Time) {
 }
 
 func (t *posixMetaTable) touchMtimeAndCtime(ino uint64, now time.Time) {
+	now = now.Truncate(time.Millisecond)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e := t.getOrCreateLocked(ino)
@@ -144,9 +149,11 @@ func (t *posixMetaTable) touchMtimeAndCtime(ino uint64, now time.Time) {
 		e.ctime = now
 		e.hasCtime = true
 	}
+	e.ctimePinnedRev = 0
 }
 
 func (t *posixMetaTable) bumpCtime(ino uint64, now time.Time) {
+	now = now.Truncate(time.Millisecond)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e := t.getOrCreateLocked(ino)
@@ -154,6 +161,7 @@ func (t *posixMetaTable) bumpCtime(ino uint64, now time.Time) {
 		e.ctime = now
 		e.hasCtime = true
 	}
+	e.ctimePinnedRev = 0
 }
 
 func (t *posixMetaTable) applySetAttr(
@@ -161,8 +169,10 @@ func (t *posixMetaTable) applySetAttr(
 	req inofs.SetAttrRequest,
 	newUID, newGID uint32,
 	observedMode uint32,
+	backendMutated bool,
 	now time.Time,
 ) {
+	now = now.Truncate(time.Millisecond)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e := t.getOrCreateLocked(ino)
@@ -204,6 +214,9 @@ func (t *posixMetaTable) applySetAttr(
 	} else if !e.hasCtime || now.After(e.ctime) {
 		e.hasCtime = true
 		e.ctime = now
+	}
+	if backendMutated {
+		e.ctimePinnedRev = 0
 	}
 }
 
@@ -271,8 +284,15 @@ func applyEntryToAttr(attr *inofs.Attr, e posixMetaEntry) {
 	} else if e.hasMtimeFloor && e.mtimeFloor.After(attr.Mtime) {
 		attr.Mtime = e.mtimeFloor
 	}
-	if e.hasCtime && e.ctime.After(attr.Ctime) {
-		attr.Ctime = e.ctime
+	if e.hasCtime {
+		// Preserve local creation ctime across deferred BatchCreate materialization
+		// while the inode remains at its initial revision (so a 2s-delayed server
+		// create does not advance ctime with no intervening mutation).
+		if e.ctimePinnedRev > 0 && attr.Revision > 0 && attr.Revision <= e.ctimePinnedRev {
+			attr.Ctime = e.ctime
+		} else if e.ctime.After(attr.Ctime) {
+			attr.Ctime = e.ctime
+		}
 	}
 }
 

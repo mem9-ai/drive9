@@ -1657,3 +1657,133 @@ func TestAdapterSetAttrTimeNowFlagOrderAndUtimensat(t *testing.T) {
 		t.Fatalf("non-owner explicit on 0644 = %v, want EPERM", st)
 	}
 }
+
+func TestAdapterReadDirRewindsAfterDirMutationBeforeFirstRead(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	a := New(mem, Config{
+		FSName:    "drive9-readdir-rewind-test",
+		Exclusive: true,
+	})
+	if err := a.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Stop(ctx) })
+
+	// 1. Create an empty directory (mirrors concurrency.t src-002).
+	var mkOut gofuse.EntryOut
+	if st := a.Mkdir(nil, &gofuse.MkdirIn{
+		InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+		Mode:     0o755,
+	}, "src-002", &mkOut); st != gofuse.OK {
+		t.Fatalf("Mkdir src-002: %v", st)
+	}
+	dirIno := mkOut.NodeId
+
+	// 2. Concurrent reader calls OpenDir before any child exists. In exclusive
+	// mode OpenDir returns FOPEN_CACHE_DIR, so the first ReadDir(offset=0)
+	// response is cached by the Linux kernel for the directory's lifetime.
+	var openOut gofuse.OpenOut
+	if st := a.OpenDir(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: dirIno}}, &openOut); st != gofuse.OK {
+		t.Fatalf("OpenDir: %v", st)
+	}
+	defer a.ReleaseDir(&gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: dirIno}, Fh: openOut.Fh})
+	if openOut.OpenFlags&gofuse.FOPEN_CACHE_DIR == 0 {
+		t.Fatalf("expected FOPEN_CACHE_DIR in exclusive mode, got flags=%#x", openOut.OpenFlags)
+	}
+
+	// 3. Writer creates payload.txt.tmp, renames to payload.txt, and renames dir src-002 -> dst-002.
+	var cOut gofuse.CreateOut
+	if st := a.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: dirIno},
+		Flags:    uint32(os.O_RDWR | os.O_CREATE),
+		Mode:     0o644,
+	}, "payload.txt.tmp", &cOut); st != gofuse.OK {
+		t.Fatalf("Create payload.txt.tmp: %v", st)
+	}
+	a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: cOut.NodeId}, Fh: cOut.Fh})
+	if st := a.Rename(nil, &gofuse.RenameIn{
+		InHeader: gofuse.InHeader{NodeId: dirIno},
+		Newdir:   dirIno,
+	}, "payload.txt.tmp", "payload.txt"); st != gofuse.OK {
+		t.Fatalf("Rename payload.txt.tmp -> payload.txt: %v", st)
+	}
+	if st := a.Rename(nil, &gofuse.RenameIn{
+		InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+		Newdir:   inofs.RootIno,
+	}, "src-002", "dst-002"); st != gofuse.OK {
+		t.Fatalf("Rename src-002 -> dst-002: %v", st)
+	}
+
+	// 4. First plain ReadDir(offset=0) on the pre-opened dir stream MUST detect
+	// the intervening dirMut change and rewind instead of serving the stale empty
+	// snapshot (which would poison kernel FOPEN_CACHE_DIR for future os.walk calls).
+	dirBuf := make([]byte, 4096)
+	entryList := gofuse.NewDirEntryList(dirBuf, 0)
+	if st := a.ReadDir(nil, &gofuse.ReadIn{
+		InHeader: gofuse.InHeader{NodeId: dirIno},
+		Fh:       openOut.Fh,
+		Offset:   0,
+		Size:     uint32(len(dirBuf)),
+	}, entryList); st != gofuse.OK {
+		t.Fatalf("ReadDir: %v", st)
+	}
+	if entryList.Offset != 3 {
+		t.Fatalf("ReadDir(offset=0) returned offset=%d, want 3 ('.', '..', 'payload.txt')", entryList.Offset)
+	}
+	if !bytes.Contains(dirBuf, []byte("payload.txt")) {
+		t.Fatalf("ReadDir(offset=0) returned stale empty snapshot without payload.txt")
+	}
+}
+
+func TestAdapterDefaultPermissionsWritebackCacheNonOwnerUtimensat(t *testing.T) {
+	ctx := context.Background()
+	defUID, defGID := uint32(99), uint32(99)
+	pfs := posix.New(inofs.NewMemFS(), posix.Config{
+		SpillDir:           t.TempDir(),
+		DefaultUID:         &defUID,
+		DefaultGID:         &defGID,
+		DefaultPermissions: true,
+	})
+	a := New(pfs, Config{
+		FSName:             "drive9-kwb-utimensat-test",
+		DefaultUID:         &defUID,
+		DefaultGID:         &defGID,
+		DefaultPermissions: true,
+	})
+	if err := a.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Stop(ctx) })
+
+	owner := gofuse.Caller{Owner: gofuse.Owner{Uid: 99, Gid: 99}}
+	groupWriter := gofuse.Caller{Owner: gofuse.Owner{Uid: 100, Gid: 99}}
+
+	var cOut gofuse.CreateOut
+	if st := a.Create(nil, &gofuse.CreateIn{
+		InHeader: gofuse.InHeader{NodeId: inofs.RootIno, Caller: owner},
+		Flags:    uint32(os.O_RDWR | os.O_CREATE),
+		Mode:     0o660,
+	}, "f660.txt", &cOut); st != gofuse.OK {
+		t.Fatalf("Create f660.txt: %v", st)
+	}
+	a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: cOut.NodeId, Caller: owner}, Fh: cOut.Fh})
+
+	// Under Linux default_permissions + FUSE_CAP_WRITEBACK_CACHE, the kernel
+	// validates UTIME_NOW write permission in setattr_prepare() and then strips
+	// FATTR_ATIME_NOW/FATTR_MTIME_NOW before forwarding explicit timestamps.
+	var attrOut gofuse.AttrOut
+	if st := a.SetAttr(nil, &gofuse.SetAttrIn{
+		SetAttrInCommon: gofuse.SetAttrInCommon{
+			InHeader: gofuse.InHeader{NodeId: cOut.NodeId, Caller: groupWriter},
+			Valid:    gofuse.FATTR_ATIME | gofuse.FATTR_MTIME,
+			Atime:    1_700_000_123,
+			Mtime:    1_700_000_123,
+		},
+	}, &attrOut); st != gofuse.OK {
+		t.Fatalf("DefaultPermissions non-owner writeback-stripped UTIME_NOW = %v, want OK", st)
+	}
+	if attrOut.Mtime != 1_700_000_123 {
+		t.Fatalf("Mtime = %d, want 1700000123", attrOut.Mtime)
+	}
+}

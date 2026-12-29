@@ -380,6 +380,39 @@ func (m *metaCache) peekChildForInvalidation(parent uint64, name string) (uint64
 	return 0, false
 }
 
+// peekFreshChild returns the cached child inode for (parent, name) only when
+// backed by a non-expired, generation-matching dentry or directory snapshot.
+// Unlike peekChildForInvalidation, expired entries are treated as cold so
+// rename fencing and dirParent tracking never treat stale dentries as live.
+func (m *metaCache) peekFreshChild(parent uint64, name string, now time.Time) (uint64, bool) {
+	if name == "." || name == ".." {
+		return 0, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	curGen := m.dirGens[parent]
+	key := dentryKey{parent: parent, name: name}
+	if elem, ok := m.dentMap[key]; ok {
+		item := elem.Value.(*dentryEntry)
+		if item.dirGen == curGen && !now.After(item.expiresAt) {
+			if item.positive && item.childIno != 0 {
+				return item.childIno, true
+			}
+			return 0, false
+		}
+	}
+	if elem, ok := m.dirMap[parent]; ok {
+		dir := elem.Value.(*dirEntryCache)
+		if dir.dirGen == curGen && !now.After(dir.expiresAt) {
+			if child, exists := dir.entries[name]; exists && child.Ino != 0 {
+				return child.Ino, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func (m *metaCache) putDentryPositive(parent uint64, name string, childIno uint64, now time.Time) {
 	if !m.posEntryEnabled() || name == "." || name == ".." {
 		return

@@ -23,6 +23,7 @@ import (
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/inofs"
+	"github.com/mem9-ai/drive9/pkg/inofs/extensions/cache"
 )
 
 /* Mock Extent Overlay Helpers */
@@ -2371,4 +2372,185 @@ func TestReadPlanCacheInFlightEpochFencing(t *testing.T) {
 			rfs.invalidateReadPlansOlderThan(ino, 3)
 		})
 	})
+}
+
+type tornRemoteReadDirFS struct {
+	*FS
+	targetDir       atomic.Uint64
+	blockRenameName string
+	renameEntered   chan struct{}
+	releaseRename   chan struct{}
+	firstTornHit    chan struct{}
+	firstTornOnce   sync.Once
+	renameInFlight  atomic.Bool
+}
+
+func (f *tornRemoteReadDirFS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+	if f.blockRenameName != "" && oldName == f.blockRenameName {
+		f.renameInFlight.Store(true)
+		close(f.renameEntered)
+		<-f.releaseRename
+		err := f.FS.Rename(ctx, oldParent, oldName, newParent, newName, flags)
+		f.renameInFlight.Store(false)
+		return err
+	}
+	return f.FS.Rename(ctx, oldParent, oldName, newParent, newName, flags)
+}
+
+func (f *tornRemoteReadDirFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+	if target := f.targetDir.Load(); target != 0 && ino == target && f.renameInFlight.Load() {
+		f.firstTornOnce.Do(func() { close(f.firstTornHit) })
+		return []inofs.DirEntry{}, nil
+	}
+	return f.FS.ReadDir(ctx, ino)
+}
+
+func TestRemoteRenameWithEvictedOldParentInvalidatesCacheDirParent(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockV2Server(t)
+
+	// Seed server state using a separate un-evicted client.
+	seedFS := newTestRemoteFS(t, srv, Config{Exclusive: true})
+	seedA, err := seedFS.Mkdir(ctx, inofs.RootIno, "a", 0o755)
+	if err != nil {
+		t.Fatalf("seed Mkdir a: %v", err)
+	}
+	seedB, err := seedFS.Mkdir(ctx, inofs.RootIno, "b", 0o755)
+	if err != nil {
+		t.Fatalf("seed Mkdir b: %v", err)
+	}
+	if _, err := seedFS.Mkdir(ctx, inofs.RootIno, "ev1", 0o755); err != nil {
+		t.Fatalf("seed Mkdir ev1: %v", err)
+	}
+	seedX, err := seedFS.Mkdir(ctx, seedA.Ino, "x", 0o755)
+	if err != nil {
+		t.Fatalf("seed Mkdir a/x: %v", err)
+	}
+	_, fh, err := seedFS.Create(ctx, seedX.Ino, "payload.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("seed Create payload.txt: %v", err)
+	}
+	_ = fh.Release(ctx)
+
+	aNodeID, ok := seedFS.ResolveNodeID(seedA.Ino)
+	if !ok {
+		t.Fatal("ResolveNodeID(a) failed")
+	}
+	bNodeID, ok := seedFS.ResolveNodeID(seedB.Ino)
+	if !ok {
+		t.Fatal("ResolveNodeID(b) failed")
+	}
+	xNodeID, ok := seedFS.ResolveNodeID(seedX.Ino)
+	if !ok {
+		t.Fatal("ResolveNodeID(x) failed")
+	}
+
+	rfs := newTestRemoteFS(t, srv, Config{
+		Exclusive: false,
+		MaxNodes:  2, // force eviction of unpinned /a while pinned x remains mapped
+	})
+
+	wrapped := &tornRemoteReadDirFS{
+		FS:              rfs,
+		blockRenameName: "b",
+		renameEntered:   make(chan struct{}),
+		releaseRename:   make(chan struct{}),
+		firstTornHit:    make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(wrapped.releaseRename) }) }
+	t.Cleanup(release)
+
+	cfs := cache.New(wrapped, cache.Config{
+		Exclusive: false,
+		Events:    rfs,
+		DirTTL:    time.Hour,
+		AttrTTL:   time.Hour,
+		EntryTTL:  time.Hour,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	// 1. Warm /a and /a/x in cache.FS (records dirParent[x] = a), then pin x.
+	aAttr, err := cfs.Lookup(ctx, inofs.RootIno, "a")
+	if err != nil {
+		t.Fatalf("cfs.Lookup(a): %v", err)
+	}
+	xAttr, err := cfs.Lookup(ctx, aAttr.Ino, "x")
+	if err != nil {
+		t.Fatalf("cfs.Lookup(a/x): %v", err)
+	}
+	wrapped.targetDir.Store(xAttr.Ino)
+	rfs.PinIno(xAttr.Ino)
+	t.Cleanup(func() { rfs.UnpinIno(xAttr.Ino) })
+
+	// 2. Evict unpinned /a from remote.nodes while keeping x pinned.
+	if _, err := cfs.Lookup(ctx, inofs.RootIno, "b"); err != nil {
+		t.Fatalf("cfs.Lookup(b): %v", err)
+	}
+	if _, err := cfs.Lookup(ctx, inofs.RootIno, "ev1"); err != nil {
+		t.Fatalf("cfs.Lookup(ev1): %v", err)
+	}
+	if _, stillMapped := rfs.ResolveNodeID(aAttr.Ino); stillMapped {
+		t.Fatalf("expected unpinned /a evicted from remote.nodes under MaxNodes=2")
+	}
+
+	// 3. Peer moves /a/x -> /b/x on server and delivers the real rename inode event.
+	srv.mu.Lock()
+	aNode := srv.nodes[aNodeID]
+	bNode := srv.nodes[bNodeID]
+	delete(aNode.children, "x")
+	bNode.children["x"] = xNodeID
+	srv.mu.Unlock()
+	rfs.dispatchInodeEvent("rename", xNodeID, aNodeID, &client.FSEventMeta{
+		SrcName:         "x",
+		DstParentNodeID: bNodeID,
+		DstName:         "x",
+	})
+
+	// 4. Local Rename(/b -> /b2) overlaps ReadDir(x) returning a torn empty snapshot.
+	//    cache.FS must fence ReadDir(x) (never returning/caching torn []).
+	renameDone := make(chan error, 1)
+	go func() {
+		renameDone <- cfs.Rename(ctx, inofs.RootIno, "b", inofs.RootIno, "b2", 0)
+	}()
+	<-wrapped.renameEntered
+
+	readDone := make(chan []inofs.DirEntry, 1)
+	readErr := make(chan error, 1)
+	go func() {
+		entries, rerr := cfs.ReadDir(ctx, xAttr.Ino)
+		if rerr != nil {
+			readErr <- rerr
+			return
+		}
+		readDone <- entries
+	}()
+
+	// Wait deterministically until ReadDir hits the torn snapshot during Rename, then release Rename.
+	select {
+	case <-wrapped.firstTornHit:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ReadDir to hit torn snapshot during Rename")
+	}
+	release()
+	if err := <-renameDone; err != nil {
+		t.Fatalf("cfs.Rename(/b -> /b2): %v", err)
+	}
+
+	select {
+	case err := <-readErr:
+		t.Fatalf("cfs.ReadDir(x) failed: %v", err)
+	case entries := <-readDone:
+		if len(entries) != 1 || entries[0].Name != "payload.txt" {
+			t.Fatalf("cfs.ReadDir(x) returned torn listing %+v, want [payload.txt]", entries)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cfs.ReadDir(x)")
+	}
+
+	// Follow-up ReadDir(x) must also return [payload.txt] (torn [] was never cached).
+	after, err := cfs.ReadDir(ctx, xAttr.Ino)
+	if err != nil || len(after) != 1 || after[0].Name != "payload.txt" {
+		t.Fatalf("cfs.ReadDir(x) after rename = (%+v, %v), want [payload.txt]", after, err)
+	}
 }

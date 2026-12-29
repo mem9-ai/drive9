@@ -1551,6 +1551,18 @@ func newGoFuseMountOptions(cfg MountConfig) *gofuse.MountOptions {
 	return newGoFuseMountOptionsFor(runtime.GOOS, cfg)
 }
 
+// kernelWritebackCacheEnabledFor reports whether Linux FUSE_CAP_WRITEBACK_CACHE
+// is enabled for goos and cfg. Shared between kernel mount options and the v2
+// git runtime so mount capabilities and git write semantics stay aligned across
+// platforms.
+func kernelWritebackCacheEnabledFor(goos string, cfg MountConfig) bool {
+	return goos == "linux" &&
+		cfg.KernelWritebackCache &&
+		cfg.Exclusive &&
+		!cfg.ReadOnly &&
+		(cfg.WritePolicy == "" || cfg.WritePolicy == "writeback")
+}
+
 // newGoFuseMountOptionsFor is the platform-parameterised form, so both branches are
 // testable on any host.
 func newGoFuseMountOptionsFor(goos string, cfg MountConfig) *gofuse.MountOptions {
@@ -1575,11 +1587,11 @@ func newGoFuseMountOptionsFor(goos string, cfg MountConfig) *gofuse.MountOptions
 			opts.FsName = "drive9-" + rand.Text()
 		}
 		opts.MaxWrite = 1024 * 1024
-		opts.EnableWriteback = cfg.KernelWritebackCache && cfg.Exclusive && !cfg.ReadOnly && (cfg.WritePolicy == "" || cfg.WritePolicy == "writeback")
 		if cfg.AllowOther {
 			opts.Options = append(opts.Options, "default_permissions")
 		}
 	}
+	opts.EnableWriteback = kernelWritebackCacheEnabledFor(goos, cfg)
 	if goos == "darwin" {
 		// macFUSE checks mode bits in the kernel only when the mount says
 		// default_permissions; otherwise every authorization becomes an ACCESS

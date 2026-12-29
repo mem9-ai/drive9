@@ -559,7 +559,9 @@ func TestCrashRecoverySparseDeferredWriteMaterializeUnlinkDoesNotResurrect(t *te
 	}
 	t.Cleanup(func() { _ = wb2.Stop(ctx) })
 
-	if rs := wb2.RecoverStats(); rs.StaleRemoved != 1 || rs.RecoveredCreates != 0 || wb2.StagedCount() != 0 {
+	// In exclusive writeback mode, async unlink either completed before crash or
+	// replaced the superseded data WAL with a stageKindUnlink WAL replayed on recovery.
+	if rs := wb2.RecoverStats(); rs.RecoveredCreates != 0 || rs.RecoveredNodes != 0 || rs.FailedFiles != 0 || rs.CorruptFiles != 0 || rs.RecoveredUnlinks+rs.StaleRemoved > 1 || wb2.StagedCount() != 0 {
 		t.Fatalf("unexpected recovery stats after unlink: %+v staged=%d", rs, wb2.StagedCount())
 	}
 	if _, err := mem.Lookup(ctx, inofs.RootIno, "ephemeral"); !errors.Is(err, inofs.ErrNotFound) {

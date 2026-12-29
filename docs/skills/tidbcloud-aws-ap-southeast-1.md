@@ -103,10 +103,11 @@ The same workspace can be mounted from another sandbox, another machine, or by a
 ```bash
 drive9 ctx add --name shared --server https://aws-ap-southeast-1.drive9.ai/ --api-key "THE_API_KEY"
 drive9 ctx use shared
-drive9 mount :/my-project ./workspace
+# Concurrent multi-sandbox FUSE mounts sharing the same workspace:
+drive9 mount --mode=fuse --exclusive=false :/my-project ./workspace
 ```
 
-`--server` is required on `ctx add`. Files written by one sandbox are immediately available to the next.
+`--server` is required on `ctx add`. FUSE mounts default to `--exclusive=true` (single-writer mode, remote SSE disabled), which works for sequential handoff (`umount` on one sandbox, then `mount` on the next). When multiple sandboxes keep the same workspace mounted over FUSE at the same time, pass `--exclusive=false` on every concurrent FUSE mount so remote SSE invalidation stays enabled. Do not pass `--exclusive` (even `--exclusive=false`) with `--mode=webdav`; WebDAV mounts reject that flag.
 
 ### Local mounts
 

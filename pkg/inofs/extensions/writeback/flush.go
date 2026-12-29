@@ -105,6 +105,9 @@ func (w *FS) dispatchBGWork(bgCtx context.Context) {
 		}
 	}
 
+	// Dispatch pending async unlinks immediately (no debounce) up to UploadConcurrency.
+	w.dispatchPendingUnlinks(bgCtx, now)
+
 	// Dispatch ready dirty inodes up to UploadConcurrency without blocking bgLoop.
 	// Under spill backpressure, bypass FlushDebounce and streamReady deferral
 	// and prioritize spilled inodes first so frozen spill files drain quickly.
@@ -116,7 +119,7 @@ func (w *FS) dispatchBGWork(bgCtx context.Context) {
 	}
 	var spilledCandidates, otherCandidates []dirtyCandidate
 	for ino, buf := range w.inodes {
-		if IsTempIno(ino) || !buf.hasPendingFlush() {
+		if IsTempIno(ino) || w.unlinkedInos[ino] || !buf.hasPendingFlush() {
 			continue
 		}
 		isSpilled := buf.activeSpill != nil || buf.intervals.hasSpilled() || buf.inFlight.hasSpilled()
@@ -232,7 +235,7 @@ func (w *FS) nextDebounceDelay(now time.Time) (time.Duration, bool) {
 		checkBuf(w.inodes[tempIno])
 	}
 	for ino, buf := range w.inodes {
-		if IsTempIno(ino) || !buf.hasPendingFlush() {
+		if IsTempIno(ino) || w.unlinkedInos[ino] || !buf.hasPendingFlush() {
 			continue
 		}
 		checkBuf(buf)
@@ -707,7 +710,7 @@ func (w *FS) commitTempBatch(
 		}
 		w.flushDoneSeq++
 		if batchReceipt != nil && batchReceipt.Take(realIno) {
-			needPin := w.inodes[realIno] != nil || w.openCounts[realIno] > 0 || w.externalPins[realIno] > 0
+			needPin := w.needPinLocked(realIno)
 			if needPin && !w.pinnedInos[realIno] {
 				w.pinnedInos[realIno] = true
 			} else if !needPin || w.pinnedInos[realIno] {
@@ -816,26 +819,8 @@ func (w *FS) verifyRemoteDeleted(ctx context.Context, targetIno uint64) (bool, e
 }
 
 func (w *FS) dropUnlinkedBuf(realIno uint64, buf *inodeBuf) {
-	var stageFile string
 	w.mu.Lock()
-	buf.detachActiveSpillLocked()
-	buf.inFlight.clear()
-	buf.clearInFlightMetaLocked()
-	buf.intervals.clear()
-	buf.hasTruncate = false
-	buf.hasPendingSize = false
-	buf.meta = nil
-	buf.flushed = true
-	buf.streamReady = false
-	buf.streamFailCount = 0
-	buf.streamBackoffUntil = time.Time{}
-	buf.flushGen++
-	stageFile = w.clearBufStageLocked(realIno, buf)
-	w.syncBufAccountingLocked(buf)
-	if w.inodes[realIno] == buf {
-		delete(w.inodes, realIno)
-		w.syncInoPinLocked(realIno)
-	}
+	stageFile := w.discardBufLocked(realIno, buf)
 	w.mu.Unlock()
 	if stageFile != "" && w.stage != nil {
 		w.stage.RemoveFile(stageFile)
@@ -895,7 +880,7 @@ func withWriteCASOpts(ctx context.Context, idem string, mtime *time.Time) contex
 
 func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) error {
 	w.mu.Lock()
-	if !buf.hasPendingFlush() {
+	if w.unlinkedInos[realIno] || !buf.hasPendingFlush() {
 		w.mu.Unlock()
 		return nil
 	}
@@ -1191,7 +1176,7 @@ func (w *FS) flushOneSpilledInode(ctx context.Context) (bool, error) {
 	var pick uint64
 	var oldest time.Time
 	for ino, buf := range w.inodes {
-		if buf == nil {
+		if buf == nil || w.unlinkedInos[ino] {
 			continue
 		}
 		if buf.activeSpill == nil && !buf.intervals.hasSpilled() && !buf.inFlight.hasSpilled() {
@@ -1217,7 +1202,7 @@ func (w *FS) flushOneDirtyInode(ctx context.Context) error {
 	var pick uint64
 	var oldest time.Time
 	for ino, buf := range w.inodes {
-		if IsTempIno(ino) || !buf.hasPendingFlush() {
+		if IsTempIno(ino) || w.unlinkedInos[ino] || !buf.hasPendingFlush() {
 			continue
 		}
 		if pick == 0 || buf.lastDirtyAt.Before(oldest) {
@@ -1236,7 +1221,7 @@ func (w *FS) flushDirtyInodesParallel(ctx context.Context) error {
 	w.mu.Lock()
 	var dirty []uint64
 	for ino, buf := range w.inodes {
-		if IsTempIno(ino) || !buf.hasPendingFlush() {
+		if IsTempIno(ino) || w.unlinkedInos[ino] || !buf.hasPendingFlush() {
 			continue
 		}
 		dirty = append(dirty, ino)
@@ -1299,6 +1284,9 @@ func (w *FS) Drain(ctx context.Context) error {
 		if err := w.flushDirtyInodesParallel(ctx); err != nil {
 			return err
 		}
+		if err := w.flushAllPendingUnlinks(ctx); err != nil {
+			return err
+		}
 		w.mu.Lock()
 		remaining := w.pendingCountLocked()
 		w.mu.Unlock()
@@ -1344,6 +1332,16 @@ func (w *FS) Stop(ctx context.Context) error {
 		w.syncBufAccountingLocked(buf)
 		delete(w.inodes, ino)
 	}
+	for dk, u := range w.pendingUnlinks {
+		delete(w.pendingUnlinks, dk)
+		if u.attemptDone != nil {
+			close(u.attemptDone)
+			u.attemptDone = nil
+		}
+	}
+	w.pendingUnlinkOrder = nil
+	clear(w.pendingParentUnlink)
+	clear(w.unlinkedInos)
 	clear(w.stagedTempRealInos)
 	clear(w.externalPins)
 	for ino := range w.pinnedInos {

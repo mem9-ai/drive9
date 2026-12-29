@@ -716,6 +716,9 @@ func (a *Adapter) Rename(cancel <-chan struct{}, input *gofuse.RenameIn, oldName
 	}
 	defer a.beginDirMutPair(input.NodeId, input.Newdir)()
 	st := toStatus(a.fs.Rename(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, oldName, input.Newdir, newName, input.Flags))
+	if st == gofuse.OK {
+		a.dirResetGen.Add(1)
+	}
 	a.record("rename", start, st, 0)
 	return st
 }
@@ -1259,7 +1262,7 @@ func (a *Adapter) ReadDir(cancel <-chan struct{}, input *gofuse.ReadIn, out *gof
 		a.record("readdir", start, gofuse.OK, 0)
 		return gofuse.OK
 	}
-	if stream.stale || (input.Offset == 0 && stream.hasRead) {
+	if stream.stale || (input.Offset == 0 && (stream.hasRead || !stream.entriesFresh || !a.dirMutUnchanged(stream.ino, stream.snapGen, stream.snapReset))) {
 		if err := a.rewindDirStreamLocked(ctx, stream); err != nil {
 			st := readStatus(cancel, err)
 			a.record("readdir", start, st, 0)

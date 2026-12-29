@@ -66,6 +66,14 @@ type Config struct {
 	// Fsync/Drain.
 	SyncPolicy string
 
+	// KernelWritebackCache indicates that Linux FUSE_CAP_WRITEBACK_CACHE is
+	// enabled on the mount. When true, the kernel resolves O_APPEND offsets
+	// in-kernel and flushes dirty page 0 of < 4 KiB files at off == 0, so
+	// sharedGitBuf.writeAt must treat off == 0 strictly positionally. When
+	// false, direct FUSE O_APPEND writes from a stale cached i_size == 0
+	// redirect off == 0 to EOF so peer-appended bytes are not overwritten.
+	KernelWritebackCache bool
+
 	// OnWorkspaceRefresh is called after each workspace list attempt. forced is
 	// true when triggered by an explicit invalidation, SSE reset, or local arm
 	// signal rather than a routine periodic or startup refresh.

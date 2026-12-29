@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1436,5 +1437,133 @@ func TestPosixNonOwnerTruncateWithKernelMtimeAllowed(t *testing.T) {
 		Mtime: &explicitMT,
 	}); !errors.Is(err, inofs.ErrPermission) {
 		t.Fatalf("standalone non-owner explicit mtime err = %v, want ErrPermission", err)
+	}
+}
+
+func TestPosixDefaultPermissionsAllowsKernelWritebackStrippedUtimensat(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	defUID, defGID := uint32(99), uint32(99)
+	pfs := New(mem, Config{
+		SpillDir:           t.TempDir(),
+		DefaultUID:         &defUID,
+		DefaultGID:         &defGID,
+		DefaultPermissions: true,
+	})
+	t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+	ownerCtx := inofs.WithCaller(ctx, 99, 99)
+	groupWriterCtx := inofs.WithCaller(ctx, 100, 99)
+	fAttr, fh, err := pfs.Create(ownerCtx, inofs.RootIno, "g087.txt", 0o660, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_ = fh.Release(ownerCtx)
+
+	ts := time.Unix(1_700_000_999, 0).UTC()
+	got, err := pfs.SetAttr(groupWriterCtx, fAttr.Ino, inofs.SetAttrRequest{
+		Atime: &ts,
+		Mtime: &ts,
+	})
+	if err != nil {
+		t.Fatalf("DefaultPermissions=true non-owner explicit timestamp (kernel-validated UTIME_NOW): %v", err)
+	}
+	if !got.Mtime.Equal(ts) {
+		t.Fatalf("Mtime = %v, want %v", got.Mtime, ts)
+	}
+}
+
+type delayedMaterializeCtimeFS struct {
+	inofs.BaseFS
+	mu       sync.Mutex
+	override map[uint64]inofs.Attr
+}
+
+func (f *delayedMaterializeCtimeFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+	f.mu.Lock()
+	ov, ok := f.override[ino]
+	f.mu.Unlock()
+	if ok {
+		return ov, nil
+	}
+	return f.Inner.GetAttr(ctx, ino)
+}
+
+func TestPosixCreateCtimePinnedAcrossDelayedBatchCreateMaterialization(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	inner := &delayedMaterializeCtimeFS{
+		BaseFS:   inofs.BaseFS{Inner: mem},
+		override: make(map[uint64]inofs.Attr),
+	}
+	pfs := New(inner, Config{SpillDir: t.TempDir()})
+	t.Cleanup(func() { _ = pfs.Stop(ctx) })
+
+	rootCtx := inofs.WithCaller(ctx, 0, 0)
+	fAttr, fh, err := pfs.Create(rootCtx, inofs.RootIno, "deferred.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_ = fh.Release(rootCtx)
+	origCtime := fAttr.Ctime
+
+	// Simulate writeback BatchCreate materializing the file 3s later on the server:
+	// Revision stays 1, while server Ctime jumps forward to server_now.
+	delayed := fAttr
+	delayed.Revision = 1
+	delayed.Ctime = origCtime.Add(3 * time.Second)
+	inner.mu.Lock()
+	inner.override[fAttr.Ino] = delayed
+	inner.mu.Unlock()
+
+	got, err := pfs.GetAttr(rootCtx, fAttr.Ino)
+	if err != nil {
+		t.Fatalf("GetAttr after delayed materialization: %v", err)
+	}
+	if !got.Ctime.Equal(origCtime) {
+		t.Fatalf("ctime jumped across delayed materialization: got %v, want %v", got.Ctime, origCtime)
+	}
+
+	// Once a real mutation advances Revision > 1, server Ctime updates normally.
+	mutated := delayed
+	mutated.Revision = 2
+	mutated.Ctime = origCtime.Add(5 * time.Second)
+	inner.mu.Lock()
+	inner.override[fAttr.Ino] = mutated
+	inner.mu.Unlock()
+
+	got2, err := pfs.GetAttr(rootCtx, fAttr.Ino)
+	if err != nil {
+		t.Fatalf("GetAttr after revision advance: %v", err)
+	}
+	if !got2.Ctime.Equal(mutated.Ctime) {
+		t.Fatalf("ctime after revision 2 = %v, want %v", got2.Ctime, mutated.Ctime)
+	}
+	if origCtime.Nanosecond()%int(time.Millisecond) != 0 {
+		t.Fatalf("created ctime should be ms-aligned: ctime=%v", origCtime)
+	}
+
+	// With a ms-aligned backend (like writeback + remote v2/meta), posix local
+	// mtime/ctime floors must not reintroduce sub-millisecond nanoseconds.
+	msInner := &frozenTimeFS{
+		BaseFS:    inofs.BaseFS{Inner: inofs.NewMemFS()},
+		fixedTime: time.Unix(1_700_000_000, 0),
+	}
+	pfsMS := New(msInner, Config{SpillDir: t.TempDir()})
+	t.Cleanup(func() { _ = pfsMS.Stop(ctx) })
+	msAttr, msFH, err := pfsMS.Create(rootCtx, inofs.RootIno, "ms.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create ms.txt: %v", err)
+	}
+	if _, err := msFH.WriteAt(rootCtx, 0, []byte("abc")); err != nil {
+		t.Fatalf("write ms.txt: %v", err)
+	}
+	_ = msFH.Release(rootCtx)
+	gotMS, err := pfsMS.GetAttr(rootCtx, msAttr.Ino)
+	if err != nil {
+		t.Fatalf("GetAttr ms.txt: %v", err)
+	}
+	if gotMS.Mtime.Nanosecond()%int(time.Millisecond) != 0 || gotMS.Ctime.Nanosecond()%int(time.Millisecond) != 0 {
+		t.Fatalf("ms-aligned backend timestamps polluted with sub-ms ns: mtime=%v ctime=%v", gotMS.Mtime, gotMS.Ctime)
 	}
 }

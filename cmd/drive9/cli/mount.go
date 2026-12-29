@@ -220,7 +220,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	prefetchMaxBytes := fs.Int64("readdir-prefetch-max-bytes", 1<<20, "maximum aggregate bytes prefetched per directory read")
 	prefetchTimeout := fs.Duration("readdir-prefetch-timeout", time.Second, "timeout for one readdir prefetch batch")
 	trustProcessLocalEvents := fs.Bool("trust-process-local-events", false, "allow revision-bound GetAttr dir-cache hits using process-local SSE freshness; only safe for single-server/sticky routing or cluster-wide event streams")
-	exclusive := fs.Bool("exclusive", false, "single-mount sole-writer mode: extends cache TTLs, disables remote SSE, enables readdir prefetch, and skips multi-mount open/create probes (unsafe with concurrent external writers)")
+	exclusive := fs.Bool("exclusive", true, "single-mount sole-writer mode (default true; pass --exclusive=false for multi-mount shared mode): extends cache TTLs, disables remote SSE, enables readdir prefetch, and skips multi-mount open/create probes (unsafe with concurrent external writers)")
 	kernelWritebackCache := fs.Bool("kernel-writeback-cache", false, "opt-in Linux FUSE kernel writeback cache (FUSE_CAP_WRITEBACK_CACHE); requires --exclusive and writeback policy")
 	blockCacheDirs := fs.String("block-cache-dirs", "", "optional OS path-list-separated directories (e.g. /nvme0:/nvme1) for striped immutable 4 MiB BlockKey L2 read cache")
 	blockCacheVerifyCRC := fs.Bool("block-cache-verify-crc", false, "verify Castagnoli CRC32C checksums on immutable 4 MiB BlockKey L2 read cache files (auto-heals corrupt blocks from object storage)")

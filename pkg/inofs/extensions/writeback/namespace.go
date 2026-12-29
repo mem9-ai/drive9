@@ -192,6 +192,12 @@ func newTempNode(tempIno, parentIno uint64, name string, mode uint32, exclusive 
 	}
 }
 
+func (t *tempNode) touchDataModTime(now time.Time) {
+	ts := now.Truncate(time.Millisecond)
+	t.mtime = ts
+	t.ctime = ts
+}
+
 func (t *tempNode) attr(size int64, meta *dirtyMeta) inofs.Attr {
 	a := inofs.Attr{
 		Ino:      t.tempIno,

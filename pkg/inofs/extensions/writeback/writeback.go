@@ -155,7 +155,7 @@ func (b *inodeBuf) hasDirtyData() bool {
 // explicit mtime so chronological ordering (SetAttr(past) -> WriteAt -> Drain)
 // preserves the later write's timestamp instead of replaying the older utimens.
 func (b *inodeBuf) recordDataModTimeLocked(now time.Time) {
-	b.lastModTime = now
+	b.lastModTime = now.Truncate(time.Millisecond)
 	b.hasLastModTime = true
 	if b.meta != nil && (b.meta.mtime != nil || b.meta.mtimeNow) {
 		b.meta.mtime = nil
@@ -335,20 +335,29 @@ type FS struct {
 	recoverStatsMu sync.RWMutex
 	recoverStats   RecoveryStats
 
-	mu                 sync.Mutex
-	inodes             map[uint64]*inodeBuf
-	nextTempSeq        uint64
-	tempNodes          map[uint64]*tempNode
-	tempOrder          []uint64
-	pendingDentries    map[dentryKey]uint64
-	inFlightCreates    map[uint64]chan struct{}
-	tempToReal         map[uint64]uint64
-	realToTemp         map[uint64]uint64
-	openCounts         map[uint64]int
-	externalPins       map[uint64]int
-	pinnedInos         map[uint64]bool
-	stagedTempRealInos map[uint64]struct{}
-	flushDoneSeq       uint64
+	mu                     sync.Mutex
+	inodes                 map[uint64]*inodeBuf
+	nextTempSeq            uint64
+	tempNodes              map[uint64]*tempNode
+	tempOrder              []uint64
+	pendingDentries        map[dentryKey]uint64
+	pendingUnlinks         map[dentryKey]*pendingUnlink
+	pendingUnlinkOrder     []*pendingUnlink
+	pendingParentUnlink    map[uint64]int
+	unlinkedInos           map[uint64]bool
+	nsBusy                 map[dentryKey]chan struct{}
+	inFlightCreates        map[uint64]chan struct{}
+	inFlightUnlinkEnqueues int
+	inFlightLinks          map[uint64]int
+	linkGen                uint64
+	inFlightOpens          map[uint64]int
+	tempToReal             map[uint64]uint64
+	realToTemp             map[uint64]uint64
+	openCounts             map[uint64]int
+	externalPins           map[uint64]int
+	pinnedInos             map[uint64]bool
+	stagedTempRealInos     map[uint64]struct{}
+	flushDoneSeq           uint64
 
 	totalDirty       atomic.Int64
 	totalMemDirty    atomic.Int64
@@ -399,28 +408,34 @@ func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 	}
 	pinner, _ := inofs.As[inofs.InodePinner](inner)
 	return &FS{
-		BaseFS:             inofs.BaseFS{Inner: inner},
-		cfg:                cfg,
-		stage:              stage,
-		spill:              spill,
-		pinner:             pinner,
-		inodes:             make(map[uint64]*inodeBuf),
-		nextTempSeq:        1,
-		tempNodes:          make(map[uint64]*tempNode),
-		pendingDentries:    make(map[dentryKey]uint64),
-		inFlightCreates:    make(map[uint64]chan struct{}),
-		tempToReal:         make(map[uint64]uint64),
-		realToTemp:         make(map[uint64]uint64),
-		openCounts:         make(map[uint64]int),
-		externalPins:       make(map[uint64]int),
-		pinnedInos:         make(map[uint64]bool),
-		stagedTempRealInos: make(map[uint64]struct{}),
-		bgCancel:           func() {},
-		bgWake:             make(chan struct{}, 1),
-		streamCh:           make(chan struct{}, 1),
-		bgBatchSem:         make(chan struct{}, min(8, max(1, cfg.UploadConcurrency))),
-		bgUploadSem:        make(chan struct{}, cfg.UploadConcurrency),
-		bgStreamSem:        make(chan struct{}, cfg.streamConcurrency()),
+		BaseFS:              inofs.BaseFS{Inner: inner},
+		cfg:                 cfg,
+		stage:               stage,
+		spill:               spill,
+		pinner:              pinner,
+		inodes:              make(map[uint64]*inodeBuf),
+		nextTempSeq:         1,
+		tempNodes:           make(map[uint64]*tempNode),
+		pendingDentries:     make(map[dentryKey]uint64),
+		pendingUnlinks:      make(map[dentryKey]*pendingUnlink),
+		pendingParentUnlink: make(map[uint64]int),
+		unlinkedInos:        make(map[uint64]bool),
+		nsBusy:              make(map[dentryKey]chan struct{}),
+		inFlightCreates:     make(map[uint64]chan struct{}),
+		inFlightLinks:       make(map[uint64]int),
+		inFlightOpens:       make(map[uint64]int),
+		tempToReal:          make(map[uint64]uint64),
+		realToTemp:          make(map[uint64]uint64),
+		openCounts:          make(map[uint64]int),
+		externalPins:        make(map[uint64]int),
+		pinnedInos:          make(map[uint64]bool),
+		stagedTempRealInos:  make(map[uint64]struct{}),
+		bgCancel:            func() {},
+		bgWake:              make(chan struct{}, 1),
+		streamCh:            make(chan struct{}, 1),
+		bgBatchSem:          make(chan struct{}, min(8, max(1, cfg.UploadConcurrency))),
+		bgUploadSem:         make(chan struct{}, cfg.UploadConcurrency),
+		bgStreamSem:         make(chan struct{}, cfg.streamConcurrency()),
 	}, nil
 }
 
@@ -640,6 +655,9 @@ func (w *FS) TryPinIno(ino uint64) bool {
 	defer w.mu.Unlock()
 
 	resolved := w.resolveInoLocked(ino)
+	if w.unlinkedInos[resolved] {
+		return false
+	}
 	if IsTempIno(resolved) {
 		if _, ok := w.tempNodes[resolved]; ok {
 			w.externalPins[resolved]++
@@ -713,11 +731,15 @@ func (w *FS) adoptInnerLookupPinLocked(
 	outerReceipt.RecordPinned(visibleIno)
 }
 
+func (w *FS) needPinLocked(ino uint64) bool {
+	return w.inodes[ino] != nil || w.openCounts[ino] > 0 || w.externalPins[ino] > 0 || w.pendingParentUnlink[ino] > 0
+}
+
 func (w *FS) syncInoPinLocked(ino uint64) {
 	if ino == 0 || ino == inofs.RootIno || IsTempIno(ino) {
 		return
 	}
-	needPin := w.inodes[ino] != nil || w.openCounts[ino] > 0 || w.externalPins[ino] > 0
+	needPin := w.needPinLocked(ino)
 	if needPin && !w.pinnedInos[ino] {
 		w.pinnedInos[ino] = true
 		if w.pinner != nil {
@@ -890,7 +912,7 @@ func (w *FS) syncBufAccountingLocked(buf *inodeBuf) {
 }
 
 func (w *FS) pendingCountLocked() int {
-	n := len(w.tempNodes)
+	n := len(w.tempNodes) + len(w.pendingUnlinks)
 	for ino, b := range w.inodes {
 		if _, isTemp := w.tempNodes[ino]; isTemp {
 			continue
@@ -935,6 +957,9 @@ func (w *FS) HasPendingWrite(ino uint64) bool {
 	if w.tempNodes[ino] != nil {
 		return true
 	}
+	if w.unlinkedInos[ino] || w.pendingParentUnlink[ino] > 0 {
+		return true
+	}
 	buf := w.inodes[ino]
 	return buf != nil && (buf.hasPendingFlush() || buf.hasInFlightFlush())
 }
@@ -972,6 +997,13 @@ func (w *FS) PendingSnapshot() PendingSnapshot {
 			Name:      dk.name,
 			TempIno:   tempIno,
 			InFlight:  inFlight,
+		})
+	}
+	for dk, u := range w.pendingUnlinks {
+		snap.Dentries = append(snap.Dentries, PendingDentry{
+			ParentIno: w.visibleInoLocked(dk.parent),
+			Name:      dk.name,
+			InFlight:  u.inFlight,
 		})
 	}
 	sort.Slice(snap.Inodes, func(i, j int) bool {
@@ -1314,8 +1346,7 @@ func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byt
 					cur.lastWriteAt = now
 					cur.recordDataModTimeLocked(now)
 					if tn, ok := w.tempNodes[resolved]; ok {
-						tn.mtime = now
-						tn.ctime = now
+						tn.touchDataModTime(now)
 					}
 					streamReady := w.maybeSignalStreamLocked(cur)
 					w.mu.Unlock()
@@ -1402,8 +1433,7 @@ func (w *FS) writeToSpill(ctx context.Context, ino uint64, off int64, data []byt
 		buf.lastWriteAt = now
 		buf.recordDataModTimeLocked(now)
 		if tn, ok := w.tempNodes[resolved]; ok {
-			tn.mtime = now
-			tn.ctime = now
+			tn.touchDataModTime(now)
 		}
 		w.syncBufAccountingLocked(buf)
 		streamReady := w.maybeSignalStreamLocked(buf)
@@ -1431,7 +1461,8 @@ func (w *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	outerReceipt := inofs.LookupPinFrom(ctx)
 	w.mu.Lock()
 	resParent := w.resolveInoLocked(parent)
-	if tempIno, ok := w.pendingDentries[dentryKey{parent: resParent, name: name}]; ok {
+	dk := dentryKey{parent: resParent, name: name}
+	if tempIno, ok := w.pendingDentries[dk]; ok {
 		tn := w.tempNodes[tempIno]
 		buf := w.inodes[tempIno]
 		var sz int64
@@ -1448,6 +1479,10 @@ func (w *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 		w.mu.Unlock()
 		return attr, nil
 	}
+	if _, unlinking := w.pendingUnlinks[dk]; unlinking {
+		w.mu.Unlock()
+		return inofs.Attr{}, inofs.ErrNotFound
+	}
 	w.mu.Unlock()
 
 	innerCtx, innerReceipt := w.wrapLookupPinCtx(ctx, outerReceipt)
@@ -1458,12 +1493,30 @@ func (w *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	if err != nil {
 		return inofs.Attr{}, err
 	}
-	return w.overlayAttrWithPin(attr, innerReceipt, outerReceipt), nil
+	return w.overlayLookupAttrWithPin(dk, attr, innerReceipt, outerReceipt)
+}
+
+func (w *FS) overlayLookupAttrWithPin(
+	dk dentryKey,
+	attr inofs.Attr,
+	innerReceipt, outerReceipt *inofs.LookupPinReceipt,
+) (inofs.Attr, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if _, unlinking := w.pendingUnlinks[dk]; unlinking || w.unlinkedInos[attr.Ino] {
+		return inofs.Attr{}, inofs.ErrNotFound
+	}
+	return w.overlayAttrLocked(attr, innerReceipt, outerReceipt), nil
 }
 
 func (w *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
+	if w.unlinkedInos[resolved] {
+		w.mu.Unlock()
+		return inofs.Attr{}, inofs.ErrNotFound
+	}
 	if tn, ok := w.tempNodes[resolved]; ok {
 		buf := w.inodes[resolved]
 		var sz int64
@@ -1495,7 +1548,13 @@ func (w *FS) overlayAttrWithPin(
 ) inofs.Attr {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.overlayAttrLocked(attr, innerReceipt, outerReceipt)
+}
 
+func (w *FS) overlayAttrLocked(
+	attr inofs.Attr,
+	innerReceipt, outerReceipt *inofs.LookupPinReceipt,
+) inofs.Attr {
 	realIno := attr.Ino
 	if buf, ok := w.inodes[realIno]; ok {
 		attr.Size = buf.effectiveSize(attr.Size)
@@ -1520,6 +1579,16 @@ func (w *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 	resParent := w.resolveInoLocked(parent)
 	w.mu.Unlock()
 
+	releaseNS, err := w.acquireNSKeys(ctx, dentryKey{parent: resParent, name: name})
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	defer releaseNS()
+
+	if err := w.waitPendingUnlinkKey(ctx, resParent, name, w.cfg.commitWaitTimeout()); err != nil {
+		return inofs.Attr{}, err
+	}
+
 	outerReceipt := inofs.LookupPinFrom(ctx)
 	innerCtx, innerReceipt := w.wrapLookupPinCtx(ctx, outerReceipt)
 	if innerReceipt != nil {
@@ -1536,6 +1605,16 @@ func (w *FS) Symlink(ctx context.Context, parent uint64, name, target string) (i
 	w.mu.Lock()
 	resParent := w.resolveInoLocked(parent)
 	w.mu.Unlock()
+
+	releaseNS, err := w.acquireNSKeys(ctx, dentryKey{parent: resParent, name: name})
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	defer releaseNS()
+
+	if err := w.waitPendingUnlinkKey(ctx, resParent, name, w.cfg.commitWaitTimeout()); err != nil {
+		return inofs.Attr{}, err
+	}
 
 	outerReceipt := inofs.LookupPinFrom(ctx)
 	innerCtx, innerReceipt := w.wrapLookupPinCtx(ctx, outerReceipt)
@@ -1558,6 +1637,9 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	if w.cfg.Policy == PolicyWriteSync {
 		return w.Inner.SetAttr(ctx, ino, req)
 	}
+	if w.isUnlinkedIno(ino) {
+		return inofs.Attr{}, inofs.ErrNotFound
+	}
 
 	var (
 		baseRev    int64
@@ -1576,6 +1658,10 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	now := time.Now()
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
+	if w.unlinkedInos[resolved] {
+		w.mu.Unlock()
+		return inofs.Attr{}, inofs.ErrNotFound
+	}
 
 	// Unmaterialized temp node: update completely in local state.
 	if tn, ok := w.tempNodes[resolved]; ok {
@@ -1602,8 +1688,7 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 			buf.pendingSize = newSz
 			buf.markDirtyLocked()
 			buf.recordDataModTimeLocked(now)
-			tn.mtime = now
-			tn.ctime = now
+			tn.touchDataModTime(now)
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
 			w.syncBufAccountingLocked(buf)
@@ -1684,6 +1769,10 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 				return inofs.Attr{}, gerr
 			}
 			resolved = w.resolveInoLocked(ino)
+			if w.unlinkedInos[resolved] {
+				w.mu.Unlock()
+				return inofs.Attr{}, inofs.ErrNotFound
+			}
 			buf = w.getOrCreateBufLocked(resolved)
 			if !buf.hasBaseSize && w.flushDoneSeq == seqBefore && remoteAttr.Size >= 0 {
 				buf.baseSize = remoteAttr.Size
@@ -1760,18 +1849,49 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 }
 
 func (w *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
-	w.mu.Lock()
-	resDir := w.resolveInoLocked(ino)
-	w.mu.Unlock()
-
+	const maxUnlinkIdentityRetries = 3
 	outerReceipt := inofs.LookupPinFrom(ctx)
-	innerCtx, innerReceipt := w.wrapLookupPinCtx(ctx, outerReceipt)
+	var (
+		resDir          uint64
+		snapUnlinks     map[string]pendingUnlinkSnap
+		entries         []inofs.DirEntry
+		resolvedNodeIDs map[uint64]string
+		innerReceipt    *inofs.LookupPinReceipt
+	)
+	for attempt := range maxUnlinkIdentityRetries {
+		w.mu.Lock()
+		resDir = w.resolveInoLocked(ino)
+		snapUnlinks = w.snapshotPendingUnlinksInDirLocked(resDir)
+		w.mu.Unlock()
+
+		var innerCtx context.Context
+		innerCtx, innerReceipt = w.wrapLookupPinCtx(ctx, outerReceipt)
+		var err error
+		entries, err = w.Inner.ReadDir(innerCtx, resDir)
+		if err != nil {
+			if innerReceipt != nil {
+				innerReceipt.ReleaseAll(w.pinner)
+			}
+			return nil, err
+		}
+		var ambiguous bool
+		resolvedNodeIDs, ambiguous = w.resolveSnapUnlinkNodeIDs(entries, snapUnlinks)
+		if !ambiguous {
+			break
+		}
+		if innerReceipt != nil {
+			innerReceipt.ReleaseAll(w.pinner)
+			innerReceipt = nil
+		}
+		if attempt+1 == maxUnlinkIdentityRetries {
+			return nil, inofs.ErrAgain
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+	}
 	if innerReceipt != nil {
 		defer innerReceipt.ReleaseAll(w.pinner)
-	}
-	entries, err := w.Inner.ReadDir(innerCtx, resDir)
-	if err != nil {
-		return nil, err
 	}
 
 	w.mu.Lock()
@@ -1781,6 +1901,9 @@ func (w *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 		innerRealInoByName = make(map[string]uint64, len(entries))
 	}
 	for _, e := range entries {
+		if w.isEntryFilteredByUnlinkLocked(resDir, e.Name, e.Ino, snapUnlinks, resolvedNodeIDs) {
+			continue
+		}
 		cp := e
 		visIno := w.visibleInoLocked(e.Ino)
 		cp.Ino = visIno
@@ -1854,31 +1977,49 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 		return inofs.Attr{}, nil, err
 	}
 
+	resParent := w.resolveIno(parent)
+	releaseNS, err := w.acquireNSKeys(ctx, dentryKey{parent: resParent, name: name})
+	if err != nil {
+		return inofs.Attr{}, nil, err
+	}
+	defer releaseNS()
+
 	outerReceipt := inofs.LookupPinFrom(ctx)
 	if !w.cfg.canDeferCreate(flags) || !canDeferCreateName(name) {
-		w.mu.Lock()
-		resParent := w.resolveInoLocked(parent)
-		existingTemp, hasPending := w.pendingDentries[dentryKey{parent: resParent, name: name}]
-		w.mu.Unlock()
-		if hasPending {
-			if int(flags)&os.O_EXCL != 0 {
-				return inofs.Attr{}, nil, inofs.ErrExist
+		for {
+			w.mu.Lock()
+			resParent := w.resolveInoLocked(parent)
+			dk := dentryKey{parent: resParent, name: name}
+			_, hasUnlink := w.pendingUnlinks[dk]
+			existingTemp, hasPending := w.pendingDentries[dk]
+			w.mu.Unlock()
+			if hasUnlink {
+				if err := w.waitPendingUnlinkKey(ctx, resParent, name, w.cfg.commitWaitTimeout()); err != nil {
+					return inofs.Attr{}, nil, err
+				}
+				continue
 			}
-			if err := w.materializeTempIno(ctx, existingTemp, w.cfg.commitWaitTimeout()); err != nil {
+			if hasPending {
+				if int(flags)&os.O_EXCL != 0 {
+					return inofs.Attr{}, nil, inofs.ErrExist
+				}
+				if err := w.materializeTempIno(ctx, existingTemp, w.cfg.commitWaitTimeout()); err != nil {
+					return inofs.Attr{}, nil, err
+				}
+				continue
+			}
+			innerCtx, innerReceipt := w.wrapLookupPinCtx(ctx, outerReceipt)
+			if innerReceipt != nil {
+				defer innerReceipt.ReleaseAll(w.pinner)
+			}
+			attr, innerFile, err := w.Inner.Create(innerCtx, resParent, name, mode, flags)
+			if err != nil {
 				return inofs.Attr{}, nil, err
 			}
+			attr = w.overlayAttrWithPin(attr, innerReceipt, outerReceipt)
+			w.incOpen(attr.Ino)
+			return attr, &wbFile{fs: w, ino: attr.Ino, inner: innerFile, writable: inofs.IsWriteFlags(flags | uint32(os.O_RDWR))}, nil
 		}
-		innerCtx, innerReceipt := w.wrapLookupPinCtx(ctx, outerReceipt)
-		if innerReceipt != nil {
-			defer innerReceipt.ReleaseAll(w.pinner)
-		}
-		attr, innerFile, err := w.Inner.Create(innerCtx, resParent, name, mode, flags)
-		if err != nil {
-			return inofs.Attr{}, nil, err
-		}
-		attr = w.overlayAttrWithPin(attr, innerReceipt, outerReceipt)
-		w.incOpen(attr.Ino)
-		return attr, &wbFile{fs: w, ino: attr.Ino, inner: innerFile, writable: inofs.IsWriteFlags(flags | uint32(os.O_RDWR))}, nil
 	}
 
 	// Backpressure when commit queue exceeds CommitQueueMaxPending.
@@ -1893,87 +2034,99 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 		}
 	}
 
-	now := time.Now()
-	w.mu.Lock()
-	resParent := w.resolveInoLocked(parent)
-	dk := dentryKey{parent: resParent, name: name}
-	if existingTemp, ok := w.pendingDentries[dk]; ok {
-		if int(flags)&os.O_EXCL != 0 {
+	for {
+		now := time.Now()
+		w.mu.Lock()
+		resParent := w.resolveInoLocked(parent)
+		dk := dentryKey{parent: resParent, name: name}
+		if _, hasUnlink := w.pendingUnlinks[dk]; hasUnlink {
 			w.mu.Unlock()
-			return inofs.Attr{}, nil, inofs.ErrExist
-		}
-		tn := w.tempNodes[existingTemp]
-		buf := w.getOrCreateBufLocked(existingTemp)
-		if int(flags)&os.O_TRUNC != 0 {
-			_, creating := w.inFlightCreates[existingTemp]
-			hadInFlight := !buf.inFlight.isEmpty() || buf.hasTruncate || buf.inFlightHasTruncate || creating
-			buf.intervals.clear()
-			buf.inFlight.clear()
-			buf.detachActiveSpillLocked()
-			buf.hasLogicalSize = true
-			buf.logicalSize = 0
-			if hadInFlight {
-				buf.hasTruncate = true
-				buf.truncateFloor = 0
-			} else {
-				buf.hasTruncate = false
-				buf.truncateFloor = 0
+			if err := w.waitPendingUnlinkKey(ctx, resParent, name, w.cfg.commitWaitTimeout()); err != nil {
+				return inofs.Attr{}, nil, err
 			}
-			buf.hasPendingSize = true
-			buf.pendingSize = 0
-			buf.markDirtyLocked()
-			buf.intervalGen++
-			buf.lastDirtyAt = now
-			buf.lastWriteAt = now
-			buf.recordDataModTimeLocked(now)
-			tn.mtime = now
-			tn.ctime = now
-			buf.streamReady = false
-			w.syncBufAccountingLocked(buf)
+			continue
 		}
-		attr := tn.attr(buf.effectiveDirtySize(), buf.meta)
-		w.openCounts[existingTemp]++
+		if existingTemp, ok := w.pendingDentries[dk]; ok {
+			if int(flags)&os.O_EXCL != 0 {
+				w.mu.Unlock()
+				return inofs.Attr{}, nil, inofs.ErrExist
+			}
+			tn := w.tempNodes[existingTemp]
+			buf := w.getOrCreateBufLocked(existingTemp)
+			if int(flags)&os.O_TRUNC != 0 {
+				_, creating := w.inFlightCreates[existingTemp]
+				hadInFlight := !buf.inFlight.isEmpty() || buf.hasTruncate || buf.inFlightHasTruncate || creating
+				buf.intervals.clear()
+				buf.inFlight.clear()
+				buf.detachActiveSpillLocked()
+				buf.hasLogicalSize = true
+				buf.logicalSize = 0
+				if hadInFlight {
+					buf.hasTruncate = true
+					buf.truncateFloor = 0
+				} else {
+					buf.hasTruncate = false
+					buf.truncateFloor = 0
+				}
+				buf.hasPendingSize = true
+				buf.pendingSize = 0
+				buf.markDirtyLocked()
+				buf.intervalGen++
+				buf.lastDirtyAt = now
+				buf.lastWriteAt = now
+				buf.recordDataModTimeLocked(now)
+				tn.touchDataModTime(now)
+				buf.streamReady = false
+				w.syncBufAccountingLocked(buf)
+			}
+			attr := tn.attr(buf.effectiveDirtySize(), buf.meta)
+			w.openCounts[existingTemp]++
+			if outerReceipt != nil {
+				w.externalPins[existingTemp]++
+				outerReceipt.RecordPinned(existingTemp)
+			}
+			w.mu.Unlock()
+			return attr, &wbFile{fs: w, ino: existingTemp, writable: true}, nil
+		}
+
+		tempIno := inofs.TempInoBase + w.nextTempSeq
+		if tempIno >= inofs.TempInoEnd {
+			w.mu.Unlock()
+			w.cfg.Perf.RecordCommitEnqueueError()
+			return inofs.Attr{}, nil, inofs.ErrNoSpace
+		}
+		w.nextTempSeq++
+		tn := newTempNode(tempIno, resParent, name, mode, int(flags)&os.O_EXCL != 0, now)
+		w.tempNodes[tempIno] = tn
+		w.tempOrder = append(w.tempOrder, tempIno)
+		w.pendingDentries[dk] = tempIno
+		buf := w.getOrCreateBufLocked(tempIno)
+		buf.hasLogicalSize = true
+		buf.logicalSize = 0
+		buf.markDirtyLocked()
+		buf.lastDirtyAt = now
+		buf.lastWriteAt = now
+		w.openCounts[tempIno]++
 		if outerReceipt != nil {
-			w.externalPins[existingTemp]++
-			outerReceipt.RecordPinned(existingTemp)
+			w.externalPins[tempIno]++
+			outerReceipt.RecordPinned(tempIno)
 		}
+		attr := tn.attr(0, nil)
 		w.mu.Unlock()
-		return attr, &wbFile{fs: w, ino: existingTemp, writable: true}, nil
-	}
 
-	tempIno := inofs.TempInoBase + w.nextTempSeq
-	if tempIno >= inofs.TempInoEnd {
-		w.mu.Unlock()
-		w.cfg.Perf.RecordCommitEnqueueError()
-		return inofs.Attr{}, nil, inofs.ErrNoSpace
+		w.wakeWorkers()
+		return attr, &wbFile{fs: w, ino: tempIno, writable: true}, nil
 	}
-	w.nextTempSeq++
-	tn := newTempNode(tempIno, resParent, name, mode, int(flags)&os.O_EXCL != 0, now)
-	w.tempNodes[tempIno] = tn
-	w.tempOrder = append(w.tempOrder, tempIno)
-	w.pendingDentries[dk] = tempIno
-	buf := w.getOrCreateBufLocked(tempIno)
-	buf.hasLogicalSize = true
-	buf.logicalSize = 0
-	buf.markDirtyLocked()
-	buf.lastDirtyAt = now
-	buf.lastWriteAt = now
-	w.openCounts[tempIno]++
-	if outerReceipt != nil {
-		w.externalPins[tempIno]++
-		outerReceipt.RecordPinned(tempIno)
-	}
-	attr := tn.attr(0, nil)
-	w.mu.Unlock()
-
-	w.wakeWorkers()
-	return attr, &wbFile{fs: w, ino: tempIno, writable: true}, nil
 }
 
 func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
 	now := time.Now()
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
+	if w.unlinkedInos[resolved] {
+		w.mu.Unlock()
+		return nil, inofs.ErrNotFound
+	}
 	if _, isTemp := w.tempNodes[resolved]; isTemp {
 		if int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags) {
 			buf := w.getOrCreateBufLocked(resolved)
@@ -1999,8 +2152,7 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 			buf.lastWriteAt = now
 			buf.recordDataModTimeLocked(now)
 			if tn, ok := w.tempNodes[resolved]; ok {
-				tn.mtime = now
-				tn.ctime = now
+				tn.touchDataModTime(now)
 			}
 			buf.streamReady = false
 			w.syncBufAccountingLocked(buf)
@@ -2009,7 +2161,17 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 		w.mu.Unlock()
 		return &wbFile{fs: w, ino: ino, writable: inofs.IsWriteFlags(flags)}, nil
 	}
+	w.inFlightOpens[resolved]++
 	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		if c := w.inFlightOpens[resolved]; c <= 1 {
+			delete(w.inFlightOpens, resolved)
+		} else {
+			w.inFlightOpens[resolved] = c - 1
+		}
+		w.mu.Unlock()
+	}()
 
 	innerFile, err := w.Inner.Open(ctx, resolved, flags)
 	if err != nil {
@@ -2088,17 +2250,36 @@ func (w *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 	if err := inofs.ValidateName(name); err != nil {
 		return err
 	}
+	resParent := w.resolveIno(parent)
+	releaseNS, err := w.acquireNSKeys(ctx, dentryKey{parent: resParent, name: name})
+	if err != nil {
+		return err
+	}
+	defer releaseNS()
+
 	for {
 		w.mu.Lock()
-		resParent := w.resolveInoLocked(parent)
+		resParent = w.resolveInoLocked(parent)
 		dk := dentryKey{parent: resParent, name: name}
 		tempIno, isPending := w.pendingDentries[dk]
 		if !isPending {
+			if _, alreadyUnlinking := w.pendingUnlinks[dk]; alreadyUnlinking {
+				w.mu.Unlock()
+				return inofs.ErrNotFound
+			}
+			async := w.canAsyncUnlink()
 			w.mu.Unlock()
 			if err := w.ensurePendingMaterializedStagesRewritten(); err != nil {
 				return err
 			}
-			return w.Inner.Unlink(ctx, resParent, name)
+			if !async {
+				return w.Inner.Unlink(ctx, resParent, name)
+			}
+			retry, err := w.enqueueAsyncUnlink(ctx, resParent, name)
+			if retry {
+				continue
+			}
+			return err
 		}
 		if waitCh, inFlight := w.inFlightCreates[tempIno]; inFlight {
 			w.mu.Unlock()
@@ -2146,20 +2327,37 @@ func (w *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	if err := inofs.ValidateName(name); err != nil {
 		return err
 	}
+	resParent := w.resolveIno(parent)
+	releaseNS, err := w.acquireNSKeys(ctx, dentryKey{parent: resParent, name: name})
+	if err != nil {
+		return err
+	}
+	defer releaseNS()
+
 	w.mu.Lock()
-	resParent := w.resolveInoLocked(parent)
-	hasTemp := len(w.tempNodes) > 0
+	resParent = w.resolveInoLocked(parent)
+	if _, unlinking := w.pendingUnlinks[dentryKey{parent: resParent, name: name}]; unlinking {
+		w.mu.Unlock()
+		return inofs.ErrNotFound
+	}
+	hasPendingNS := len(w.tempNodes) > 0 || len(w.pendingUnlinks) > 0
 	w.mu.Unlock()
 
 	// Only check whether the target directory itself contains pending deferred
-	// creates — never flush unrelated directories' pending creates on Rmdir.
-	if hasTemp {
+	// creates or pending async unlinks — never flush unrelated directories on Rmdir.
+	if hasPendingNS {
 		if targetAttr, err := w.Inner.Lookup(ctx, resParent, name); err == nil && targetAttr.Kind == inofs.KindDir {
 			w.mu.Lock()
 			nonEmpty := w.hasPendingChildInDirLocked(targetAttr.Ino)
+			hasUnlinks := w.hasPendingUnlinkInDirLocked(targetAttr.Ino)
 			w.mu.Unlock()
 			if nonEmpty {
 				return inofs.ErrNotEmpty
+			}
+			if hasUnlinks {
+				if err := w.flushPendingUnlinksForDir(ctx, targetAttr.Ino, w.cfg.commitWaitTimeout()); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -2169,6 +2367,9 @@ func (w *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 func (w *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
 	if err := inofs.ValidateName(newName); err != nil {
 		return inofs.Attr{}, err
+	}
+	if w.isUnlinkedIno(ino) {
+		return inofs.Attr{}, inofs.ErrNotFound
 	}
 	if IsTempIno(ino) {
 		if err := w.materializeTempIno(ctx, ino, w.cfg.commitWaitTimeout()); err != nil {
@@ -2181,7 +2382,42 @@ func (w *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (i
 	w.mu.Lock()
 	resIno := w.resolveInoLocked(ino)
 	resParent := w.resolveInoLocked(newParent)
+	if w.unlinkedInos[resIno] {
+		w.mu.Unlock()
+		return inofs.Attr{}, inofs.ErrNotFound
+	}
 	w.mu.Unlock()
+
+	releaseNS, err := w.acquireNSKeys(ctx, dentryKey{parent: resParent, name: newName})
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	defer releaseNS()
+
+	if err := w.waitPendingUnlinkKey(ctx, resParent, newName, w.cfg.commitWaitTimeout()); err != nil {
+		return inofs.Attr{}, err
+	}
+
+	w.mu.Lock()
+	resIno = w.resolveInoLocked(ino)
+	if w.unlinkedInos[resIno] {
+		w.mu.Unlock()
+		return inofs.Attr{}, inofs.ErrNotFound
+	}
+	w.inFlightLinks[resIno]++
+	w.linkGen++
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		if c := w.inFlightLinks[resIno]; c <= 1 {
+			delete(w.inFlightLinks, resIno)
+		} else {
+			w.inFlightLinks[resIno] = c - 1
+		}
+		w.linkGen++
+		w.mu.Unlock()
+	}()
+
 	outerReceipt := inofs.LookupPinFrom(ctx)
 	innerCtx, innerReceipt := w.wrapLookupPinCtx(ctx, outerReceipt)
 	if innerReceipt != nil {
@@ -2210,6 +2446,39 @@ func (w *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	w.mu.Lock()
 	resOld := w.resolveInoLocked(oldParent)
 	resNew := w.resolveInoLocked(newParent)
+	w.mu.Unlock()
+
+	// Serialize against concurrent async Unlink lookup->publish windows on
+	// source/destination dentries so Unlink cannot discard a buffer for an
+	// inode that Rename moved to another name.
+	releaseNS, err := w.acquireNSKeys(
+		ctx,
+		dentryKey{parent: resOld, name: oldName},
+		dentryKey{parent: resNew, name: newName},
+	)
+	if err != nil {
+		return err
+	}
+	defer releaseNS()
+
+	w.mu.Lock()
+	if _, srcUnlinking := w.pendingUnlinks[dentryKey{parent: resOld, name: oldName}]; srcUnlinking {
+		w.mu.Unlock()
+		return inofs.ErrNotFound
+	}
+	w.mu.Unlock()
+
+	if err := w.waitPendingUnlinkKey(ctx, resNew, newName, w.cfg.commitWaitTimeout()); err != nil {
+		return err
+	}
+
+	w.mu.Lock()
+	resOld = w.resolveInoLocked(oldParent)
+	resNew = w.resolveInoLocked(newParent)
+	if _, srcUnlinking := w.pendingUnlinks[dentryKey{parent: resOld, name: oldName}]; srcUnlinking {
+		w.mu.Unlock()
+		return inofs.ErrNotFound
+	}
 	srcTemp, hasSrcTemp := w.pendingDentries[dentryKey{parent: resOld, name: oldName}]
 	dstTemp, hasDstTemp := w.pendingDentries[dentryKey{parent: resNew, name: newName}]
 	w.mu.Unlock()
@@ -2235,18 +2504,24 @@ func (w *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	}
 	if flags&inofs.RenameNoReplace == 0 {
 		w.mu.Lock()
-		hasTemp := len(w.tempNodes) > 0
+		hasPendingNS := len(w.tempNodes) > 0 || len(w.pendingUnlinks) > 0
 		w.mu.Unlock()
-		if hasTemp {
+		if hasPendingNS {
 			if dstAttr, err := w.Inner.Lookup(ctx, resNew, newName); err == nil && dstAttr.Kind == inofs.KindDir {
 				w.mu.Lock()
 				nonEmpty := w.hasPendingChildInDirLocked(dstAttr.Ino)
+				hasUnlinks := w.hasPendingUnlinkInDirLocked(dstAttr.Ino)
 				w.mu.Unlock()
 				if nonEmpty {
 					if srcAttr, serr := w.Inner.Lookup(ctx, resOld, oldName); serr == nil && srcAttr.Kind != inofs.KindDir {
 						return inofs.ErrIsDir
 					}
 					return inofs.ErrNotEmpty
+				}
+				if hasUnlinks {
+					if err := w.flushPendingUnlinksForDir(ctx, dstAttr.Ino, w.cfg.commitWaitTimeout()); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -2523,8 +2798,7 @@ func (w *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 	buf.lastWriteAt = now
 	buf.recordDataModTimeLocked(now)
 	if tn, ok := w.tempNodes[resolved]; ok {
-		tn.mtime = now
-		tn.ctime = now
+		tn.touchDataModTime(now)
 	}
 
 	// Credit the pre-acquired Budget reservation so syncBufAccountingLocked releases
@@ -2689,6 +2963,9 @@ func (w *FS) FsyncDir(ctx context.Context, ino uint64) error {
 	if err := w.materializeDirTempCreates(ctx, resolved, w.cfg.commitWaitTimeout()); err != nil {
 		return err
 	}
+	if err := w.flushPendingUnlinksForDir(ctx, resolved, w.cfg.commitWaitTimeout()); err != nil {
+		return err
+	}
 	return w.Inner.FsyncDir(ctx, resolved)
 }
 
@@ -2704,6 +2981,9 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 	}
 	if w.cfg.Policy == PolicyWriteSync {
 		return inofs.ForwardFallocate(ctx, w.Inner, ino, off, length, mode)
+	}
+	if w.isUnlinkedIno(ino) {
+		return inofs.ErrNotFound
 	}
 	if length == 0 {
 		return nil
@@ -2732,8 +3012,7 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 			buf.lastWriteAt = now
 			buf.recordDataModTimeLocked(now)
 			if tn, ok := w.tempNodes[resolved]; ok {
-				tn.mtime = now
-				tn.ctime = now
+				tn.touchDataModTime(now)
 			}
 			buf.streamReady = w.hasStreamableChunkLocked(buf)
 			w.syncBufAccountingLocked(buf)
@@ -2774,8 +3053,7 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 			buf.lastWriteAt = now
 			buf.recordDataModTimeLocked(now)
 			if tn, ok := w.tempNodes[resolved]; ok {
-				tn.mtime = now
-				tn.ctime = now
+				tn.touchDataModTime(now)
 			}
 			buf.streamReady = w.hasStreamableChunkLocked(buf)
 			w.syncBufAccountingLocked(buf)
@@ -2806,8 +3084,10 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 				buf.markDirtyLocked()
 				buf.lastDirtyAt = now
 				buf.lastWriteAt = now
-				buf.lastModTime = now
-				buf.hasLastModTime = true
+				buf.recordDataModTimeLocked(now)
+				if tn, ok := w.tempNodes[resolved]; ok {
+					tn.touchDataModTime(now)
+				}
 			}
 			w.mu.Unlock()
 			return nil
@@ -2902,6 +3182,10 @@ func (w *FS) persistStageForInodeCtx(ctx context.Context, ino uint64, syncNow bo
 	for {
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
+		if w.unlinkedInos[resolved] {
+			w.mu.Unlock()
+			return nil
+		}
 		_, isTemp := w.tempNodes[resolved]
 		if isTemp && !waitedInFlightCreate {
 			if doneCh := w.inFlightCreates[resolved]; doneCh != nil {
@@ -2958,6 +3242,10 @@ func (w *FS) persistStageWithStageMuLocked(
 	for {
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
+		if w.unlinkedInos[resolved] {
+			w.mu.Unlock()
+			return true, nil, nil
+		}
 		tn, isTemp := w.tempNodes[resolved]
 		if isTemp && waitInFlightCreate {
 			if doneCh := w.inFlightCreates[resolved]; doneCh != nil {
@@ -3038,7 +3326,7 @@ func (w *FS) persistStageWithStageMuLocked(
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
 		_, stillTemp := w.tempNodes[resolved]
-		if !stillTemp && (w.inodes[resolved] != buf || (buf.flushed && !buf.hasPendingFlush())) {
+		if w.unlinkedInos[resolved] || (!stillTemp && (w.inodes[resolved] != buf || (buf.flushed && !buf.hasPendingFlush()))) {
 			discardNew = true
 		} else if snapIsTemp && !stillTemp {
 			// The temp inode materialized while persistStream was writing a

@@ -67,6 +67,7 @@ timeout = "5m"
 [[case]]
 name = "drive9/fuse/smoke"
 tier = "pr-fuse"
+exclusive = false
 timeout = "10m"
 
 [[case]]
@@ -77,6 +78,7 @@ timeout = "10m"
 [[case]]
 name = "drive9/fuse/cas-conflict"
 tier = "pr-fuse"
+exclusive = false
 timeout = "10m"
 
 [[case]]
@@ -87,6 +89,7 @@ timeout = "5m"
 [[case]]
 name = "drive9/fuse/nodefs"
 tier = "pr-fuse"
+exclusive = false
 timeout = "10m"
 
 [[case]]
@@ -132,6 +135,7 @@ name = "drive9/fuse/extent-takeover"
 tier = "pr-fuse"
 profile = "none"
 durability = "fsync"
+exclusive = false
 timeout = "15m"
 
 [[case]]
@@ -385,6 +389,7 @@ timeout = "15m"
 [[case]]
 name = "juicefs/cache-consistency"
 tier = "daily-fuse"
+exclusive = false
 timeout = "10m"
 
 [[case]]
@@ -432,6 +437,7 @@ timeout = "15m"
 [[case]]
 name = "webdev/cross-client-read"
 tier = "daily-fuse"
+exclusive = false
 timeout = "15m"
 
 [[case]]
