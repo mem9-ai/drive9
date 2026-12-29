@@ -1985,7 +1985,6 @@ impl Runner {
             "mount".into(),
             "--mode".into(),
             "fuse".into(),
-            "--exclusive=false".into(),
             "--durability".into(),
             self.durability.clone(),
             "--profile".into(),

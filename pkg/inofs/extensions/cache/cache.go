@@ -34,10 +34,11 @@ type FS struct {
 
 	cacheGen atomic.Uint64
 
-	dirRenameMu     sync.Mutex
-	dirRenameActive int
-	dirRenameIdle   chan struct{}
-	dirRenameGen    atomic.Uint64
+	dirRenameMu          sync.Mutex
+	dirRenameNextID      uint64
+	dirRenameActive      map[uint64]chan struct{}
+	dirRenameGen         atomic.Uint64
+	dirRenameWaitTimeout time.Duration
 
 	inoMutMu       sync.Mutex
 	inoExtGen      map[uint64]uint64
@@ -75,18 +76,20 @@ func New(inner inofs.Filesystem, cfg Config) *FS {
 	resolver, _ := inofs.As[inofs.NodeIDResolver](inner)
 	pinner, _ := inofs.As[inofs.InodePinner](inner)
 	c := &FS{
-		BaseFS:         inofs.BaseFS{Inner: inner},
-		cfg:            cfg,
-		meta:           newMetaCache(cfg),
-		data:           newDataCache(cfg, resolver),
-		pinner:         pinner,
-		inoExtGen:      make(map[uint64]uint64),
-		inoActiveWrite: make(map[uint64]int),
-		inoWriteSeq:    make(map[uint64]uint64),
-		bgCancels:      make(map[uint64]context.CancelFunc),
-		bgSem:          make(chan struct{}, 8),
-		readaheadSem:   make(chan struct{}, max(4, cfg.ParallelReadConcurrency*2)),
-		dirPrefetch:    newLookupDirPrefetcher(),
+		BaseFS:               inofs.BaseFS{Inner: inner},
+		cfg:                  cfg,
+		meta:                 newMetaCache(cfg),
+		data:                 newDataCache(cfg, resolver),
+		pinner:               pinner,
+		dirRenameActive:      make(map[uint64]chan struct{}),
+		dirRenameWaitTimeout: 5 * time.Second,
+		inoExtGen:            make(map[uint64]uint64),
+		inoActiveWrite:       make(map[uint64]int),
+		inoWriteSeq:          make(map[uint64]uint64),
+		bgCancels:            make(map[uint64]context.CancelFunc),
+		bgSem:                make(chan struct{}, 8),
+		readaheadSem:         make(chan struct{}, max(4, cfg.ParallelReadConcurrency*2)),
+		dirPrefetch:          newLookupDirPrefetcher(),
 	}
 	c.cacheGen.Store(1)
 	c.extResetGen.Store(1)
@@ -512,50 +515,82 @@ func (c *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 }
 
 func (c *FS) beginDirRename() func() {
+	done := make(chan struct{})
 	c.dirRenameMu.Lock()
 	c.dirRenameGen.Add(1)
-	if c.dirRenameActive == 0 {
-		c.dirRenameIdle = make(chan struct{})
+	c.dirRenameNextID++
+	id := c.dirRenameNextID
+	if c.dirRenameActive == nil {
+		c.dirRenameActive = make(map[uint64]chan struct{})
 	}
-	c.dirRenameActive++
+	c.dirRenameActive[id] = done
 	c.dirRenameMu.Unlock()
 	return func() {
 		c.dirRenameMu.Lock()
 		c.dirRenameGen.Add(1)
-		c.dirRenameActive--
-		if c.dirRenameActive == 0 && c.dirRenameIdle != nil {
-			close(c.dirRenameIdle)
-			c.dirRenameIdle = nil
-		}
+		delete(c.dirRenameActive, id)
 		c.dirRenameMu.Unlock()
+		close(done)
 	}
 }
 
-func (c *FS) snapshotDirRename() (uint64, bool) {
+func (c *FS) snapshotDirRename() (uint64, []chan struct{}) {
 	c.dirRenameMu.Lock()
 	gen := c.dirRenameGen.Load()
-	busy := c.dirRenameActive > 0
+	var active []chan struct{}
+	if len(c.dirRenameActive) > 0 {
+		active = make([]chan struct{}, 0, len(c.dirRenameActive))
+		for _, ch := range c.dirRenameActive {
+			active = append(active, ch)
+		}
+	}
 	c.dirRenameMu.Unlock()
-	return gen, busy
+	return gen, active
 }
 
 func (c *FS) dirRenameChanged(snap uint64) bool {
 	return c.dirRenameGen.Load() != snap
 }
 
-func (c *FS) waitDirRenameIdle(ctx context.Context) error {
+// collectOverlappingDirRenames merges any dir renames that were active before
+// the listing started with those still active when it finished. Waiting only on
+// this finite snapshot prevents later unrelated renames from starving ReadDir.
+func (c *FS) collectOverlappingDirRenames(before []chan struct{}) []chan struct{} {
 	c.dirRenameMu.Lock()
-	idle := c.dirRenameIdle
+	n := len(before) + len(c.dirRenameActive)
+	if n == 0 {
+		c.dirRenameMu.Unlock()
+		return nil
+	}
+	out := make([]chan struct{}, 0, n)
+	out = append(out, before...)
+	for _, ch := range c.dirRenameActive {
+		out = append(out, ch)
+	}
 	c.dirRenameMu.Unlock()
-	if idle == nil {
+	return out
+}
+
+func (c *FS) waitDirRenames(ctx context.Context, chans []chan struct{}) error {
+	if len(chans) == 0 {
 		return nil
 	}
-	select {
-	case <-idle:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	timeout := c.dirRenameWaitTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
 	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for _, ch := range chans {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return inofs.ErrAgain
+		}
+	}
+	return nil
 }
 
 func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
@@ -567,9 +602,10 @@ func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 	c.recordCacheHit("dir", false)
 
 	const maxDirRenameRetries = 3
+	var waitChans []chan struct{}
 	for attempt := range maxDirRenameRetries {
 		if attempt > 0 {
-			if err := c.waitDirRenameIdle(ctx); err != nil {
+			if err := c.waitDirRenames(ctx, waitChans); err != nil {
 				return nil, err
 			}
 			if entries, ok := c.meta.getDir(ino, time.Now()); ok {
@@ -577,13 +613,18 @@ func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 			}
 		}
 		startGen := c.cacheGen.Load()
-		startRenameGen, renameBusy := c.snapshotDirRename()
+		startRenameGen, activeBefore := c.snapshotDirRename()
 		entries, err := c.Inner.ReadDir(ctx, ino)
 		if err != nil {
 			return nil, err
 		}
-		if (renameBusy || c.dirRenameChanged(startRenameGen)) && attempt+1 < maxDirRenameRetries {
-			continue
+		if len(activeBefore) > 0 || c.dirRenameChanged(startRenameGen) {
+			waitChans = c.collectOverlappingDirRenames(activeBefore)
+			if attempt+1 < maxDirRenameRetries {
+				continue
+			}
+			// Never return or cache a potentially torn listing.
+			return nil, inofs.ErrAgain
 		}
 		if c.cacheGen.Load() == startGen {
 			revAdvanced := c.meta.putDir(ino, entries, time.Now())
@@ -1277,9 +1318,10 @@ func (c *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 	if ds, ok := c.Inner.(inofs.DirStreamFS); ok {
 		c.recordCacheHit("dir", false)
 		const maxDirRenameRetries = 3
+		var waitChans []chan struct{}
 		for attempt := range maxDirRenameRetries {
 			if attempt > 0 {
-				if werr := c.waitDirRenameIdle(ctx); werr != nil {
+				if werr := c.waitDirRenames(ctx, waitChans); werr != nil {
 					return inofs.DirPage{}, werr
 				}
 				if isCacheCursor {
@@ -1289,13 +1331,18 @@ func (c *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 				}
 			}
 			startGen := c.cacheGen.Load()
-			startRenameGen, renameBusy := c.snapshotDirRename()
+			startRenameGen, activeBefore := c.snapshotDirRename()
 			page, derr := ds.ReadDirPage(ctx, ino, cursor, limit)
 			if derr != nil {
 				return inofs.DirPage{}, derr
 			}
-			if cursor == "" && (renameBusy || c.dirRenameChanged(startRenameGen)) && attempt+1 < maxDirRenameRetries {
-				continue
+			if cursor == "" && (len(activeBefore) > 0 || c.dirRenameChanged(startRenameGen)) {
+				waitChans = c.collectOverlappingDirRenames(activeBefore)
+				if attempt+1 < maxDirRenameRetries {
+					continue
+				}
+				// Never return or cache a potentially torn first page.
+				return inofs.DirPage{}, inofs.ErrAgain
 			}
 			if c.cacheGen.Load() == startGen {
 				ts := time.Now()
@@ -1312,6 +1359,7 @@ func (c *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 			}
 			return page, nil
 		}
+		return inofs.DirPage{}, inofs.ErrAgain
 	}
 
 	if !isCacheCursor {

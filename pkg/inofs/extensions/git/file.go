@@ -1109,10 +1109,15 @@ func (sb *sharedGitBuf) writeAt(ctx context.Context, off int64, data []byte, fla
 		sb.mu.Unlock()
 		return 0, err
 	}
-	// inofs.File.WriteAt (like FUSE_WRITE) always carries explicit positional
-	// offsets: under Linux FUSE_CAP_WRITEBACK_CACHE, flushing dirty page 0 of an
-	// O_APPEND file (< 4 KiB) delivers offset=0 with the complete page image;
-	// rewriting off==0 to EOF would duplicate the entire file content.
+	// Under Linux FUSE_CAP_WRITEBACK_CACHE, the kernel resolves O_APPEND in the
+	// page cache and flushes dirty page 0 of < 4 KiB files at off == 0 with the
+	// full page image, so off == 0 must stay positional (rewriting to EOF would
+	// duplicate the file). Without kernel writeback cache, direct FUSE O_APPEND
+	// writes use the kernel's cached i_size, which can be stale at 0 after a
+	// peer append, so off == 0 redirects to EOF to avoid clobbering peer data.
+	if !sb.g.cfg.KernelWritebackCache && flags&uint32(os.O_APPEND) != 0 && off == 0 {
+		off = sb.wb.Size()
+	}
 	if _, err := sb.wb.Write(off, data); err != nil {
 		sb.mu.Unlock()
 		return 0, err

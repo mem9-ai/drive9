@@ -444,17 +444,19 @@ func buildV2MainRuntime(
 		gitFS *inofsgit.FS
 	)
 	if cfg.EnableGitWorkspaces && binding.LayerID == "" {
+		kernelWBCache := cfg.KernelWritebackCache && cfg.Exclusive && !cfg.ReadOnly && (cfg.WritePolicy == "" || cfg.WritePolicy == "writeback")
 		gitFS, err = inofsgit.New(topFS, inofsgit.Config{
-			Client:             cl,
-			LocalRoot:          viewLocalRoot,
-			RemoteRoot:         remoteRoot,
-			SyncPolicy:         cfg.WritePolicy,
-			OnWorkspaceRefresh: sharedCounters.RecordGitWorkspaceRefresh,
-			Budget:             memoryBudget,
-			Events:             remoteFS,
-			DefaultUID:         &uid,
-			DefaultGID:         &gid,
-			Logger:             logger.L(),
+			Client:               cl,
+			LocalRoot:            viewLocalRoot,
+			RemoteRoot:           remoteRoot,
+			SyncPolicy:           cfg.WritePolicy,
+			KernelWritebackCache: kernelWBCache,
+			OnWorkspaceRefresh:   sharedCounters.RecordGitWorkspaceRefresh,
+			Budget:               memoryBudget,
+			Events:               remoteFS,
+			DefaultUID:           &uid,
+			DefaultGID:           &gid,
+			Logger:               logger.L(),
 		})
 		if err != nil {
 			return nil, fmt.Errorf("fuse: v2 git layer: %w", err)

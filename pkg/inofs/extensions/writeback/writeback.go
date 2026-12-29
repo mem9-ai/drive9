@@ -345,6 +345,7 @@ type FS struct {
 	pendingUnlinkOrder  []dentryKey
 	pendingParentUnlink map[uint64]int
 	unlinkedInos        map[uint64]bool
+	nsBusy              map[dentryKey]chan struct{}
 	inFlightCreates     map[uint64]chan struct{}
 	tempToReal         map[uint64]uint64
 	realToTemp         map[uint64]uint64
@@ -415,6 +416,7 @@ func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 		pendingUnlinks:      make(map[dentryKey]*pendingUnlink),
 		pendingParentUnlink: make(map[uint64]int),
 		unlinkedInos:        make(map[uint64]bool),
+		nsBusy:              make(map[dentryKey]chan struct{}),
 		inFlightCreates:     make(map[uint64]chan struct{}),
 		tempToReal:         make(map[uint64]uint64),
 		realToTemp:         make(map[uint64]uint64),
@@ -2339,6 +2341,22 @@ func (w *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	w.mu.Lock()
 	resOld := w.resolveInoLocked(oldParent)
 	resNew := w.resolveInoLocked(newParent)
+	w.mu.Unlock()
+
+	// Serialize against concurrent async Unlink lookup->publish windows on
+	// source/destination dentries so Unlink cannot discard a buffer for an
+	// inode that Rename moved to another name.
+	releaseNS, err := w.acquireNSKeys(
+		ctx,
+		dentryKey{parent: resOld, name: oldName},
+		dentryKey{parent: resNew, name: newName},
+	)
+	if err != nil {
+		return err
+	}
+	defer releaseNS()
+
+	w.mu.Lock()
 	if _, srcUnlinking := w.pendingUnlinks[dentryKey{parent: resOld, name: oldName}]; srcUnlinking {
 		w.mu.Unlock()
 		return inofs.ErrNotFound

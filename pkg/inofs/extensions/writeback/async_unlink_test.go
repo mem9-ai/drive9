@@ -36,6 +36,8 @@ type asyncUnlinkSpyFS struct {
 	blockWriteCh    chan struct{}
 	writeStartedCh  chan struct{}
 	failWriteErr    error
+	blockLookupCh   chan struct{}
+	lookupEnteredCh chan string
 	pins            map[uint64]int
 }
 
@@ -72,6 +74,23 @@ func (s *asyncUnlinkSpyFS) pinCount(ino uint64) int {
 
 func (s *asyncUnlinkSpyFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
 	s.totalLookups.Add(1)
+	s.mu.Lock()
+	entered := s.lookupEnteredCh
+	blockCh := s.blockLookupCh
+	s.mu.Unlock()
+	if entered != nil {
+		select {
+		case entered <- name:
+		default:
+		}
+	}
+	if blockCh != nil {
+		select {
+		case <-blockCh:
+		case <-ctx.Done():
+			return inofs.Attr{}, ctx.Err()
+		}
+	}
 	return s.mem.Lookup(ctx, parent, name)
 }
 
@@ -397,7 +416,10 @@ func TestAsyncUnlinkOrderingWithRecreateAndRename(t *testing.T) {
 		if err := wb.Start(ctx); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
+		var releaseOnce sync.Once
+		releaseGate := func() { releaseOnce.Do(func() { close(gate) }) }
 		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+		t.Cleanup(releaseGate)
 
 		if err := wb.Unlink(ctx, inofs.RootIno, "reborn.txt"); err != nil {
 			t.Fatalf("Unlink: %v", err)
@@ -430,7 +452,7 @@ func TestAsyncUnlinkOrderingWithRecreateAndRename(t *testing.T) {
 		case <-time.After(50 * time.Millisecond):
 		}
 
-		close(gate)
+		releaseGate()
 		select {
 		case cerr := <-createDone:
 			if cerr != nil {
@@ -645,7 +667,10 @@ func TestAsyncUnlinkWithInFlightFlush(t *testing.T) {
 			if err := wb.Start(ctx); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
+			var releaseWriteOnce sync.Once
+			releaseWriteGate := func() { releaseWriteOnce.Do(func() { close(writeGate) }) }
 			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+			t.Cleanup(releaseWriteGate)
 
 			if _, err := wb.WriteAt(ctx, a.Ino, 0, bytes.Repeat([]byte("X"), 64*1024)); err != nil {
 				t.Fatalf("WriteAt: %v", err)
@@ -681,7 +706,7 @@ func TestAsyncUnlinkWithInFlightFlush(t *testing.T) {
 			}
 
 			// Release WriteSegments; both flush and async unlink must finish without races or leaks.
-			close(writeGate)
+			releaseWriteGate()
 			select {
 			case ferr := <-flushDone:
 				if failInFlightWrite && !errors.Is(ferr, inofs.ErrAgain) {
@@ -1144,7 +1169,10 @@ func TestAsyncUnlinkImmediateBudgetAndSpillReclaimAndStopOnError(t *testing.T) {
 		if err := wb.Start(ctx); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
+		var releaseOnce sync.Once
+		releaseGate := func() { releaseOnce.Do(func() { close(gate) }) }
 		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+		t.Cleanup(releaseGate)
 
 		if err := wb.Unlink(ctx, inofs.RootIno, "flaky.txt"); err != nil {
 			t.Fatalf("Unlink: %v", err)
@@ -1165,7 +1193,7 @@ func TestAsyncUnlinkImmediateBudgetAndSpillReclaimAndStopOnError(t *testing.T) {
 			createErrCh <- cerr
 		}()
 		time.Sleep(30 * time.Millisecond)
-		close(gate)
+		releaseGate()
 
 		select {
 		case cerr := <-createErrCh:
@@ -1393,4 +1421,275 @@ func TestLocalMtimeTruncatedToMillisecond(t *testing.T) {
 	if !got.Mtime.Equal(exactNS) {
 		t.Fatalf("explicit SetAttr(Mtime) altered: got %v, want %v", got.Mtime, exactNS)
 	}
+}
+
+func TestAsyncUnlinkConcurrentRenamePreservesDirtyBuffer(t *testing.T) {
+	ctx := context.Background()
+	spy := newAsyncUnlinkSpyFS()
+	a := createMaterializedFile(t, spy.mem, inofs.RootIno, "a", []byte("old-data"))
+
+	wb, err := New(spy, Config{
+		Policy:              PolicyWriteBack,
+		Exclusive:           true,
+		FlushInterval:       time.Hour,
+		FlushDebounce:       time.Hour,
+		CacheDir:            t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		StreamingChunkBytes: -1,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := wb.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	lookupEntered := make(chan string, 4)
+	lookupGate := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseLookup := func() { releaseOnce.Do(func() { close(lookupGate) }) }
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	t.Cleanup(releaseLookup)
+
+	// Buffer dirty data in writeback without flushing yet.
+	if _, err := wb.WriteAt(ctx, a.Ino, 0, []byte("new-data")); err != nil {
+		t.Fatalf("WriteAt: %v", err)
+	}
+
+	// Pause Unlink("a") inside its Inner.Lookup window, then launch Rename("a", "moved").
+	spy.mu.Lock()
+	spy.lookupEnteredCh = lookupEntered
+	spy.blockLookupCh = lookupGate
+	spy.mu.Unlock()
+
+	unlinkDone := make(chan error, 1)
+	go func() {
+		unlinkDone <- wb.Unlink(ctx, inofs.RootIno, "a")
+	}()
+	select {
+	case got := <-lookupEntered:
+		if got != "a" {
+			t.Fatalf("unexpected lookup %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Unlink to enter Inner.Lookup")
+	}
+
+	renameDone := make(chan error, 1)
+	go func() {
+		renameDone <- wb.Rename(ctx, inofs.RootIno, "a", inofs.RootIno, "moved", 0)
+	}()
+
+	// Rename must block on nsBusy["a"] until Unlink publishes pendingUnlinks["a"]
+	// (so Rename cannot slip between Lookup and discardBufLocked and lose "new-data").
+	select {
+	case rerr := <-renameDone:
+		t.Fatalf("Rename completed while Unlink held dentry reservation: err=%v", rerr)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	releaseLookup()
+
+	if err := <-unlinkDone; err != nil {
+		t.Fatalf("Unlink: %v", err)
+	}
+	rerr := <-renameDone
+	if !errors.Is(rerr, inofs.ErrNotFound) {
+		t.Fatalf("Rename after serialized Unlink = %v, want ErrNotFound", rerr)
+	}
+	if err := wb.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if _, err := spy.mem.Lookup(ctx, inofs.RootIno, "moved"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("moved should not exist after Unlink won serialization, err=%v", err)
+	}
+}
+
+type partialResolverFS struct {
+	*asyncUnlinkSpyFS
+	hideIno uint64
+}
+
+func (p *partialResolverFS) ResolveNodeID(ino uint64) (string, bool) {
+	if ino == p.hideIno {
+		return "", false
+	}
+	return fmt.Sprintf("nid-%d", ino), true
+}
+
+func (p *partialResolverFS) InternNodeID(_ context.Context, nodeID string) (uint64, error) {
+	var ino uint64
+	if _, err := fmt.Sscanf(nodeID, "nid-%d", &ino); err != nil {
+		return 0, inofs.ErrNotFound
+	}
+	return ino, nil
+}
+
+func TestAsyncUnlinkMissingTargetNodeIDFallsBackToSync(t *testing.T) {
+	ctx := context.Background()
+	spy := newAsyncUnlinkSpyFS()
+	a := createMaterializedFile(t, spy.mem, inofs.RootIno, "no-id.txt", []byte("keep"))
+
+	inner := &partialResolverFS{asyncUnlinkSpyFS: spy, hideIno: a.Ino}
+	wb, err := New(inner, Config{
+		Policy:              PolicyWriteBack,
+		Exclusive:           true,
+		FlushInterval:       time.Hour,
+		FlushDebounce:       time.Hour,
+		CacheDir:            t.TempDir(),
+		WriteCacheFreeRatio: -1,
+		StreamingChunkBytes: -1,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := wb.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+	// Unlink must fall back to synchronous Inner.Unlink instead of writing an
+	// identity-less unlink WAL.
+	if err := wb.Unlink(ctx, inofs.RootIno, "no-id.txt"); err != nil {
+		t.Fatalf("Unlink: %v", err)
+	}
+	if got := spy.totalUnlinks.Load(); got != 1 {
+		t.Fatalf("expected synchronous Inner.Unlink count=1, got %d", got)
+	}
+	if sc := wb.StagedCount(); sc != 0 {
+		t.Fatalf("expected 0 WAL files after sync fallback, got %d", sc)
+	}
+	if _, err := spy.mem.Lookup(ctx, inofs.RootIno, "no-id.txt"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("expected file removed synchronously, got %v", err)
+	}
+}
+
+func TestAsyncUnlinkRecoveryClearsSupersededDataWALError(t *testing.T) {
+	ctx := context.Background()
+	spy := newAsyncUnlinkSpyFS()
+	mem := spy.mem
+	a := createMaterializedFile(t, mem, inofs.RootIno, "doomed.txt", []byte("v1"))
+	b := createMaterializedFile(t, mem, inofs.RootIno, "other.txt", []byte("v1"))
+	// Advance both files' remote revisions to simulate commits before crash.
+	if _, err := mem.WriteSegments(ctx, a.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("v2")}}, nil); err != nil {
+		t.Fatalf("bump a rev: %v", err)
+	}
+	if _, err := mem.WriteSegments(ctx, b.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("v2")}}, nil); err != nil {
+		t.Fatalf("bump b rev: %v", err)
+	}
+
+	resolver := &partialResolverFS{asyncUnlinkSpyFS: spy}
+	rootNID, _ := resolver.ResolveNodeID(inofs.RootIno)
+	aNID, _ := resolver.ResolveNodeID(a.Ino)
+	bNID, _ := resolver.ResolveNodeID(b.Ino)
+
+	t.Run("superseded_data_wal_cleared_by_unlink", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		stage, err := openStageStore(Config{CacheDir: cacheDir}.stageDir(), nil)
+		if err != nil {
+			t.Fatalf("openStageStore: %v", err)
+		}
+		stalePayload := []byte("stale")
+		// 1. Conflicting data WAL for doomed.txt (BaseRevision=1 < remote rev 2).
+		if _, err := stage.persistStream(stageRecordMeta{
+			Kind:         stageKindNode,
+			NodeID:       aNID,
+			BaseRevision: 1,
+			Flags:        stageFlagHasBaseRev,
+			OpID:         newStageOpID(),
+		}, []spanRef{{start: 0, length: int64(len(stalePayload)), data: stalePayload}}, true); err != nil {
+			t.Fatalf("persist data WAL: %v", err)
+		}
+		// 2. Subsequent unlink WAL for the exact same NodeID.
+		if _, err := stage.persistStream(stageRecordMeta{
+			Kind:         stageKindUnlink,
+			ParentNodeID: rootNID,
+			Name:         "doomed.txt",
+			NodeID:       aNID,
+			OpID:         newStageOpID(),
+		}, nil, true); err != nil {
+			t.Fatalf("persist unlink WAL: %v", err)
+		}
+
+		wb, err := New(resolver, Config{
+			Policy:              PolicyWriteBack,
+			Exclusive:           true,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("Start should succeed when unlink WAL supersedes data WAL conflict, got: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+		if sc := wb.StagedCount(); sc != 0 {
+			t.Fatalf("expected 0 remaining WALs, got %d", sc)
+		}
+		if _, err := mem.Lookup(ctx, inofs.RootIno, "doomed.txt"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("expected doomed.txt unlinked, got %v", err)
+		}
+		rs := wb.RecoverStats()
+		if rs.RecoveredUnlinks != 1 || rs.StaleRemoved != 1 || rs.FailedFiles != 0 {
+			t.Fatalf("unexpected recovery stats: %+v", rs)
+		}
+	})
+
+	t.Run("unrelated_failed_data_wal_preserved", func(t *testing.T) {
+		c := createMaterializedFile(t, mem, inofs.RootIno, "doomed2.txt", []byte("v1"))
+		if _, err := mem.WriteSegments(ctx, c.Ino, []inofs.WriteSegment{{Offset: 0, Data: []byte("v2")}}, nil); err != nil {
+			t.Fatalf("bump c rev: %v", err)
+		}
+		cNID, _ := resolver.ResolveNodeID(c.Ino)
+
+		cacheDir := t.TempDir()
+		stage, err := openStageStore(Config{CacheDir: cacheDir}.stageDir(), nil)
+		if err != nil {
+			t.Fatalf("openStageStore: %v", err)
+		}
+		otherPayload := []byte("other-stale")
+		// Unrelated conflicting data WAL for other.txt (must NOT be cleared by doomed2.txt unlink).
+		if _, err := stage.persistStream(stageRecordMeta{
+			Kind:         stageKindNode,
+			NodeID:       bNID,
+			BaseRevision: 1,
+			Flags:        stageFlagHasBaseRev,
+			OpID:         newStageOpID(),
+		}, []spanRef{{start: 0, length: int64(len(otherPayload)), data: otherPayload}}, true); err != nil {
+			t.Fatalf("persist other data WAL: %v", err)
+		}
+		// Unlink WAL for doomed2.txt.
+		if _, err := stage.persistStream(stageRecordMeta{
+			Kind:         stageKindUnlink,
+			ParentNodeID: rootNID,
+			Name:         "doomed2.txt",
+			NodeID:       cNID,
+			OpID:         newStageOpID(),
+		}, nil, true); err != nil {
+			t.Fatalf("persist unlink WAL: %v", err)
+		}
+
+		wb, err := New(resolver, Config{
+			Policy:              PolicyWriteBack,
+			Exclusive:           true,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := wb.Start(ctx); !errors.Is(err, ErrRecoveryConflict) {
+			t.Fatalf("Start = %v, want ErrRecoveryConflict for unrelated other.txt WAL", err)
+		}
+		if sc := wb.StagedCount(); sc != 1 {
+			t.Fatalf("expected 1 preserved WAL for other.txt, got %d", sc)
+		}
+		if _, err := mem.Lookup(ctx, inofs.RootIno, "doomed2.txt"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("expected doomed2.txt unlinked, got %v", err)
+		}
+	})
 }

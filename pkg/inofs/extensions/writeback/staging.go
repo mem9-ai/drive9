@@ -1349,7 +1349,13 @@ func (w *FS) Recover(ctx context.Context) error {
 		return nil
 	}
 
-	var firstErr error
+	type recoveryFailure struct {
+		nodeID     string
+		fileName   string
+		err        error
+		superseded bool
+	}
+	var failedRecords []recoveryFailure
 	for _, name := range walFiles {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			stats.LastError = ctxErr
@@ -1369,13 +1375,12 @@ func (w *FS) Recover(ctx context.Context) error {
 				continue
 			}
 			stats.FailedFiles++
-			if firstErr == nil {
-				firstErr = openErr
-			}
+			failedRecords = append(failedRecords, recoveryFailure{fileName: name, err: openErr})
 			continue
 		}
 
 		origKind := rd.meta.Kind
+		origNodeID := rd.meta.NodeID
 		nBytes, finalName, replayErr := w.replayWALRecord(ctx, resolver, name, rd)
 
 		if replayErr != nil {
@@ -1403,9 +1408,15 @@ func (w *FS) Recover(ctx context.Context) error {
 				zap.Error(replayErr),
 			)
 			stats.FailedFiles++
-			if firstErr == nil {
-				firstErr = replayErr
+			failNodeID := ""
+			if origKind == stageKindNode {
+				failNodeID = origNodeID
 			}
+			failedRecords = append(failedRecords, recoveryFailure{
+				nodeID:   failNodeID,
+				fileName: finalName,
+				err:      replayErr,
+			})
 			continue
 		}
 
@@ -1417,8 +1428,29 @@ func (w *FS) Recover(ctx context.Context) error {
 			stats.RecoveredCreates++
 		case stageKindUnlink:
 			stats.RecoveredUnlinks++
+			// If an earlier data WAL for this exact unlinked node failed (for
+			// example, an overlapping in-flight write committed before crash and
+			// left a revision-conflict WAL), the completed unlink supersedes it.
+			if origNodeID != "" {
+				for i := range failedRecords {
+					if !failedRecords[i].superseded && failedRecords[i].nodeID == origNodeID {
+						w.stage.RemoveFile(failedRecords[i].fileName)
+						failedRecords[i].superseded = true
+						stats.FailedFiles--
+						stats.StaleRemoved++
+					}
+				}
+			}
 		default:
 			stats.RecoveredNodes++
+		}
+	}
+
+	var firstErr error
+	for _, rec := range failedRecords {
+		if !rec.superseded {
+			firstErr = rec.err
+			break
 		}
 	}
 

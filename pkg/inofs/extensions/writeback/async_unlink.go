@@ -72,10 +72,99 @@ func (w *FS) discardBufLocked(realIno uint64, buf *inodeBuf) string {
 	return stageFile
 }
 
+func dentryKeyLess(a, b dentryKey) bool {
+	if a.parent != b.parent {
+		return a.parent < b.parent
+	}
+	return a.name < b.name
+}
+
+// acquireNSKeys reserves one or more dentries in canonical (parent, name) order
+// without holding w.mu across waits or I/O. This serializes concurrent Rename
+// and async Unlink windows on the same dentry without risking deadlock.
+func (w *FS) acquireNSKeys(ctx context.Context, rawKeys ...dentryKey) (func(), error) {
+	if len(rawKeys) == 0 {
+		return func() {}, nil
+	}
+	// Canonicalize and deduplicate keys (at most 2 in practice).
+	keys := append([]dentryKey(nil), rawKeys...)
+	for i := 1; i < len(keys); i++ {
+		for j := i; j > 0 && dentryKeyLess(keys[j], keys[j-1]); j-- {
+			keys[j], keys[j-1] = keys[j-1], keys[j]
+		}
+	}
+	dedup := keys[:0]
+	for _, k := range keys {
+		if len(dedup) == 0 || dedup[len(dedup)-1] != k {
+			dedup = append(dedup, k)
+		}
+	}
+	keys = dedup
+
+	acquired := make([]dentryKey, 0, len(keys))
+	release := func(held []dentryKey) {
+		if len(held) == 0 {
+			return
+		}
+		chans := make([]chan struct{}, 0, len(held))
+		w.mu.Lock()
+		for _, k := range held {
+			if ch, ok := w.nsBusy[k]; ok {
+				delete(w.nsBusy, k)
+				chans = append(chans, ch)
+			}
+		}
+		w.mu.Unlock()
+		for _, ch := range chans {
+			close(ch)
+		}
+	}
+
+	for _, k := range keys {
+		for {
+			w.mu.Lock()
+			if w.nsBusy == nil {
+				w.nsBusy = make(map[dentryKey]chan struct{})
+			}
+			waitCh, busy := w.nsBusy[k]
+			if !busy {
+				w.nsBusy[k] = make(chan struct{})
+				w.mu.Unlock()
+				acquired = append(acquired, k)
+				break
+			}
+			w.mu.Unlock()
+			if err := waitForChan(ctx, waitCh, w.cfg.commitWaitTimeout()); err != nil {
+				release(acquired)
+				return nil, err
+			}
+		}
+	}
+	return func() { release(acquired) }, nil
+}
+
 // enqueueAsyncUnlink validates and enqueues an asynchronous unlink in exclusive
 // writeback mode. Returns (true, nil) when a concurrent deferred create won the
 // race at (resParent, name) and the caller should retry the Unlink loop.
 func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name string) (bool, error) {
+	dk := dentryKey{parent: resParent, name: name}
+	releaseNS, err := w.acquireNSKeys(ctx, dk)
+	if err != nil {
+		return false, err
+	}
+	defer releaseNS()
+
+	w.mu.Lock()
+	if _, isPending := w.pendingDentries[dk]; isPending {
+		w.mu.Unlock()
+		return true, nil
+	}
+	if _, already := w.pendingUnlinks[dk]; already {
+		w.mu.Unlock()
+		return false, inofs.ErrNotFound
+	}
+	w.mu.Unlock()
+
 	attr, err := w.Inner.Lookup(ctx, resParent, name)
 	if err != nil {
 		return false, err
@@ -94,8 +183,13 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 		stageFile    string
 	)
 	if resolver, ok := inofs.As[inofs.NodeIDResolver](w.Inner); ok {
-		parentNodeID, _ = resolver.ResolveNodeID(resParent)
-		targetNodeID, _ = resolver.ResolveNodeID(attr.Ino)
+		var parentOK, targetOK bool
+		parentNodeID, parentOK = resolver.ResolveNodeID(resParent)
+		targetNodeID, targetOK = resolver.ResolveNodeID(attr.Ino)
+		if (w.stage != nil && !parentOK) || (attr.Ino != 0 && !targetOK) {
+			// Cannot build an identity-guarded unlink WAL; fall back to synchronous unlink.
+			return false, w.Inner.Unlink(ctx, resParent, name)
+		}
 	}
 	if w.stage != nil && parentNodeID != "" {
 		meta := stageRecordMeta{
@@ -112,7 +206,6 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 		}
 	}
 
-	dk := dentryKey{parent: resParent, name: name}
 	var oldStageFile string
 	w.mu.Lock()
 	if _, isPending := w.pendingDentries[dk]; isPending {
