@@ -25,6 +25,7 @@ type nodeEntry struct {
 	revision         int64
 	mode             uint32
 	explicitZeroMode bool
+	hasMode          bool
 	nlink            uint32
 	storageType      string
 	contentLayout    string
@@ -56,6 +57,7 @@ type dentryHintKey struct {
 }
 
 type nodeTable struct {
+	published   bool
 	mu          sync.Mutex
 	maxNodes    int
 	defaultUID  uint32
@@ -143,10 +145,28 @@ func (t *nodeTable) internWithPins(attr client.V2MetaAttr, parentHint uint64, ex
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	return t.internWithPinsLocked(attr, parentHint, expectZeroMode, pins)
+}
+
+func (t *nodeTable) observeLocked(entry *nodeEntry, attr client.V2MetaAttr, expectZeroMode bool) {
+	// Unknown Published revisions may restrict permissions, but cannot
+	// erase the version against which subsequent read plans are checked.
+	if t.published && entry.kind == inofs.KindRegular && entry.revision > 0 && attr.Revision == 0 {
+		if attr.HasMode {
+			entry.mode &= attr.Mode
+			entry.explicitZeroMode = entry.mode == 0
+			entry.hasMode = true
+		}
+		return
+	}
+	entry.applyV2Attr(attr, expectZeroMode)
+}
+
+func (t *nodeTable) internWithPinsLocked(attr client.V2MetaAttr, parentHint uint64, expectZeroMode bool, pins int) (inofs.Attr, int64) {
 	if existingIno, ok := t.byNodeID[attr.NodeID]; ok {
 		entry := t.byIno[existingIno]
 		prevRev := entry.revision
-		entry.applyV2Attr(attr, expectZeroMode)
+		t.observeLocked(entry, attr, expectZeroMode)
 		if !entry.pinned && parentHint != 0 {
 			entry.parentIno = parentHint
 		}
@@ -162,6 +182,20 @@ func (t *nodeTable) internWithPins(attr client.V2MetaAttr, parentHint uint64, ex
 		return t.toInofsAttr(entry), prevRev
 	}
 
+	return t.insertLocked(attr, parentHint, expectZeroMode, pins), 0
+}
+
+func (t *nodeTable) internNameLocked(attr client.V2MetaAttr, parent uint64) uint64 {
+	if ino, ok := t.byNodeID[attr.NodeID]; ok {
+		if el := t.byIno[ino].lruElem; el != nil {
+			t.lru.MoveToFront(el)
+		}
+		return ino
+	}
+	return t.insertLocked(attr, parent, false, 0).Ino
+}
+
+func (t *nodeTable) insertLocked(attr client.V2MetaAttr, parentHint uint64, expectZeroMode bool, pins int) inofs.Attr {
 	ino := t.allocInoLocked()
 	entry := &nodeEntry{
 		ino:       ino,
@@ -177,7 +211,7 @@ func (t *nodeTable) internWithPins(attr client.V2MetaAttr, parentHint uint64, ex
 		entry.lruElem = t.lru.PushFront(entry)
 		t.evictLocked()
 	}
-	return t.toInofsAttr(entry), 0
+	return t.toInofsAttr(entry)
 }
 
 func (t *nodeTable) pinIno(ino uint64) {
@@ -384,6 +418,24 @@ func (t *nodeTable) setParentHint(ino, parentIno uint64) {
 	}
 }
 
+// Compare with live local mappings before earlier pages of a delayed listing
+// can displace the conflicting name from a smaller cache.
+func (t *nodeTable) checkPublishedNamesLocked(parent uint64, entries []client.V2MetaDirEntry) error {
+	for _, e := range entries {
+		old := t.byIno[t.dentryHints[dentryHintKey{parentIno: parent, name: e.Name}]]
+		id := e.NodeID
+		if old != nil && old.nodeID != id {
+			return inofs.ErrAgain
+		}
+		if current := t.byIno[t.byNodeID[id]]; current != nil && (current.revision > 0 || current.hasMode) {
+			if !inofs.PublishedAttrMatches(t.toInofsAttr(current), publishedEntryAttr(e)) {
+				return inofs.ErrAgain
+			}
+		}
+	}
+	return nil
+}
+
 func (t *nodeTable) setDentryHint(parentIno uint64, name string, childIno uint64) {
 	if parentIno == 0 || name == "" || childIno == 0 {
 		return
@@ -391,6 +443,10 @@ func (t *nodeTable) setDentryHint(parentIno uint64, name string, childIno uint64
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	t.setDentryHintLocked(parentIno, name, childIno)
+}
+
+func (t *nodeTable) setDentryHintLocked(parentIno uint64, name string, childIno uint64) {
 	if len(t.dentryHints) >= t.maxNodes {
 		clear(t.dentryHints)
 	}
@@ -412,45 +468,54 @@ func (t *nodeTable) takeDentryHint(parentIno uint64, name string) (uint64, bool)
 	return ino, ok
 }
 
-func (t *nodeTable) updateRevision(ino uint64, revision, size int64) {
+func (t *nodeTable) updateRevision(ino uint64, revision, size int64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	entry, ok := t.byIno[ino]
 	if !ok {
-		return
+		return false
 	}
 	if revision > 0 && entry.revision > revision {
-		return
+		return false
 	}
-	if revision > entry.revision {
+	if t.published && revision > 0 && entry.revision == revision && size >= 0 && entry.size != size {
+		return false
+	}
+	advanced := revision > entry.revision
+	if advanced {
 		entry.revision = revision
 	}
 	if size >= 0 {
 		entry.size = size
 	}
+	return advanced
 }
 
 // updateExistingV2Attr refreshes metadata/revision for an already-tracked
 // node_id without allocating a new inode. Batch responses can carry optional
 // attrs without changing the existing BatchReader contract.
-func (t *nodeTable) updateExistingV2Attr(attr client.V2MetaAttr) (inofs.Attr, int64, bool) {
+func (t *nodeTable) updateExistingV2Attr(attr client.V2MetaAttr) (inofs.Attr, inofs.Attr, bool) {
 	if attr.NodeID == "" {
-		return inofs.Attr{}, 0, false
+		return inofs.Attr{}, inofs.Attr{}, false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	ino, ok := t.byNodeID[attr.NodeID]
 	if !ok {
-		return inofs.Attr{}, 0, false
+		return inofs.Attr{}, inofs.Attr{}, false
 	}
 	entry := t.byIno[ino]
 	if entry == nil {
-		return inofs.Attr{}, 0, false
+		return inofs.Attr{}, inofs.Attr{}, false
 	}
-	prevRev := entry.revision
-	entry.applyV2Attr(attr, false)
-	return t.toInofsAttr(entry), prevRev, true
+	// A concurrent refresh may have established this revision after batch validation.
+	if t.published && attr.Revision > 0 && entry.revision == attr.Revision && entry.size != attr.Size {
+		return inofs.Attr{}, inofs.Attr{}, false
+	}
+	prior := t.toInofsAttr(entry)
+	t.observeLocked(entry, attr, false)
+	return t.toInofsAttr(entry), prior, true
 }
 
 func (t *nodeTable) forgetIno(ino uint64) {
@@ -499,6 +564,7 @@ func (e *nodeEntry) applyV2Attr(a client.V2MetaAttr, expectZeroMode bool) {
 	e.kind = v2KindToInofs(a.Kind)
 	e.size = a.Size
 	e.revision = a.Revision
+	e.hasMode = a.HasMode
 	if perm := a.Mode & 0o7777; perm != 0 {
 		e.mode = perm
 		e.explicitZeroMode = false

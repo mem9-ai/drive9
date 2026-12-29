@@ -56,6 +56,9 @@ type TargetSpec struct {
 
 func (c Config) withDefaults() Config {
 	out := c
+	if out.Client != nil && out.Cache.DemandSlots == nil {
+		out.Cache.DemandSlots = make(chan struct{}, 4)
+	}
 	if out.ReadOnly == nil {
 		out.ReadOnly = NewReadOnlyState(false)
 	}
@@ -100,14 +103,18 @@ func (c Config) buildBranch(spec TargetSpec) (inofs.Filesystem, error) {
 	// Start runs only after this target's cache has been constructed.
 	var branch *inofscache.FS
 	remoteFS, err := inofsremote.New(inofsremote.Config{
-		Client:     spec.Client,
-		RemoteRoot: "/",
-		View:       client.V2MetaView{Kind: client.V2MetaViewPublished, DriveID: spec.FSID},
-		Exclusive:  true,
-		ReadOnly:   true,
-		DefaultUID: spec.DefaultUID,
-		DefaultGID: spec.DefaultGID,
-		Logger:     spec.Logger,
+		Client:              spec.Client,
+		RemoteRoot:          "/",
+		View:                client.V2MetaView{Kind: client.V2MetaViewPublished, DriveID: spec.FSID},
+		Exclusive:           true,
+		ReadOnly:            true,
+		DefaultUID:          spec.DefaultUID,
+		DefaultGID:          spec.DefaultGID,
+		Logger:              spec.Logger,
+		OnPublishedRevision: func(a inofs.Attr) { branch.RefreshPublished(a) },
+		WithPublishedPage: func(parent uint64, apply func(inofs.PublishedNameCheck) error) error {
+			return branch.WithPublishedPage(parent, apply)
+		},
 		OnPublishedRoot: func(root inofs.Attr, start time.Time) {
 			branch.SeedPublishedRoot(root, start)
 		},
@@ -117,6 +124,9 @@ func (c Config) buildBranch(spec TargetSpec) (inofs.Filesystem, error) {
 	}
 	cacheCfg := spec.Cache
 	cacheCfg.Exclusive = true
+	cacheCfg.PreparePublishedPage = remoteFS.PreparePublishedPage
+	cacheCfg.PublishedSnapshot = remoteFS.PublishedSnapshot
+	cacheCfg.PublishedBatchRead = remoteFS.PublishedBatchRead
 	cacheCfg.Events = nil
 	cacheCfg.Budget = spec.Budget
 	cacheCfg.Logger = spec.Logger

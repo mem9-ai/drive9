@@ -107,6 +107,13 @@ func New(inner inofs.Filesystem, cfg Config) *FS {
 		readaheadSem:         make(chan struct{}, max(4, cfg.ParallelReadConcurrency*2)),
 		dirPrefetch:          newLookupDirPrefetcher(),
 	}
+	if cfg.PreparePublishedPage != nil {
+		c.meta.resolver = resolver
+		c.meta.data = c.data
+	}
+	if cfg.PublishedBatchRead != nil && cfg.PublishedSnapshot != nil && cfg.DemandSlots != nil && c.data.enabled() {
+		c.data.published = &publishedIndex{byIno: make(map[uint64]*publishedHint), byID: make(map[string]uint64), flights: make(map[inflightKey]*publishedFlight)}
+	}
 	c.cacheGen.Store(1)
 	c.extResetGen.Store(1)
 
@@ -138,14 +145,18 @@ func (c *FS) spawnBG(fn func(context.Context)) {
 
 func (c *FS) spawnBGWithSem(sem chan struct{}, fn func(context.Context)) bool {
 	c.bgMu.Lock()
+	defer c.bgMu.Unlock()
+	return c.spawnBGLocked(sem, fn, nil)
+}
+
+// Callers that also register flight ownership serialize admission with Stop.
+func (c *FS) spawnBGLocked(sem chan struct{}, fn func(context.Context), finish func()) bool {
 	if c.bgStopped {
-		c.bgMu.Unlock()
 		return false
 	}
 	select {
 	case sem <- struct{}{}:
 	default:
-		c.bgMu.Unlock()
 		return false
 	}
 	bgCtx, cancel := context.WithCancel(context.Background())
@@ -156,7 +167,6 @@ func (c *FS) spawnBGWithSem(sem chan struct{}, fn func(context.Context)) bool {
 	}
 	c.bgCancels[id] = cancel
 	c.bgWG.Add(1)
-	c.bgMu.Unlock()
 
 	go func() {
 		defer func() {
@@ -165,6 +175,9 @@ func (c *FS) spawnBGWithSem(sem chan struct{}, fn func(context.Context)) bool {
 			delete(c.bgCancels, id)
 			c.bgMu.Unlock()
 			<-sem
+			if finish != nil {
+				finish()
+			}
 			c.bgWG.Done()
 		}()
 		fn(bgCtx)
@@ -509,6 +522,9 @@ func (c *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	}
 	if c.cacheGen.Load() == startGen {
 		c.putAttrIfNewer(attr, time.Now())
+	}
+	if c.meta.stalePublishedAttr(attr) {
+		return inofs.Attr{}, inofs.ErrAgain
 	}
 	return attr, nil
 }
@@ -898,13 +914,50 @@ func (c *FS) waitDirRenames(ctx context.Context, chans []chan struct{}) error {
 	return nil
 }
 
+func (c *FS) cachedDir(ino uint64, now time.Time) ([]inofs.DirEntry, bool) {
+	entries, ok := c.meta.getDir(ino, now)
+	if ok && c.meta.resolver != nil {
+		for _, entry := range entries {
+			if _, live := c.meta.resolver.ResolveNodeID(entry.Ino); !live {
+				return nil, false
+			}
+		}
+	}
+	return entries, ok
+}
+
 func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+	startGen := c.cacheGen.Load()
 	now := time.Now()
-	if entries, ok := c.meta.getDir(ino, now); ok {
+	if entries, ok := c.cachedDir(ino, now); ok {
 		c.recordCacheHit("dir", true)
+		if c.data.published != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			c.rememberPublished(entries, startGen)
+		}
 		return entries, nil
 	}
 	c.recordCacheHit("dir", false)
+	// Published directories are immutable within a target. Validate their
+	// snapshot on admission; only Main needs the rename retry loop below.
+	if c.cfg.PreparePublishedPage != nil || c.data.published != nil {
+		startGen = c.cacheGen.Load()
+		var fence dirPrefetchFence
+		if c.cfg.PreparePublishedPage != nil {
+			fence = c.meta.dirPrefetchSnapshot(ino)
+		}
+		entries, err := c.Inner.ReadDir(ctx, ino)
+		if err != nil {
+			return nil, err
+		}
+		if c.cfg.PreparePublishedPage != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		page, err := c.observePage(ino, "", inofs.DirPage{Entries: entries}, startGen, fence, entries)
+		return page.Entries, err
+	}
 
 	const maxDirRenameRetries = 3
 	var waitChans []chan struct{}
@@ -997,13 +1050,23 @@ func (c *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 		c.data.invalidateInode(ino)
 		c.cacheGen.Add(1)
 	}
-	return &cachedFile{
+	f := &cachedFile{
 		fs:         c,
 		ino:        ino,
 		inner:      innerFile,
 		writable:   inofs.IsWriteFlags(flags),
 		appendMode: int(flags)&os.O_APPEND != 0,
-	}, nil
+	}
+	if c.data.published != nil && !f.writable {
+		retry, err := c.demandPublished(ctx, ino, nil)
+		if err != nil {
+			_ = innerFile.Release(context.WithoutCancel(ctx))
+			return nil, err
+		}
+		f.retry.Store(retry)
+		f.block = c.pinPublished(ino)
+	}
+	return f, nil
 }
 
 func (c *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
@@ -1275,6 +1338,19 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	}
 	bs := c.data.blockSize()
 	bypassLimit := max(c.cfg.MaxDataBytes/4, int64(c.cfg.ParallelReadConcurrency)*bs)
+	if c.data.published != nil {
+		snapshot := c.publishedFile
+		if int64(len(dst)) > bypassLimit {
+			snapshot = c.publishedFirstBlock
+		}
+		file, ok := snapshot(ino)
+		if !ok {
+			return c.Inner.ReadAt(ctx, ino, off, dst)
+		}
+		if file.Size <= bs {
+			return c.readPublishedBlock(ctx, file, off, dst)
+		}
+	}
 	if int64(len(dst)) > bypassLimit {
 		return c.Inner.ReadAt(ctx, ino, off, dst)
 	}
@@ -1523,6 +1599,14 @@ func (c *FS) Stop(ctx context.Context) error {
 
 	c.bgMu.Lock()
 	c.bgStopped = true
+	if p := c.data.published; p != nil {
+		c.data.inflightMu.Lock()
+		p.stopped = true
+		c.data.inflightMu.Unlock()
+	}
+	if c.cfg.PreparePublishedPage != nil {
+		c.cacheGen.Add(1)
+	}
 	cancels := c.bgCancels
 	c.bgCancels = nil
 	c.bgMu.Unlock()
@@ -1530,6 +1614,7 @@ func (c *FS) Stop(ctx context.Context) error {
 		cancel()
 	}
 	c.bgWG.Wait()
+	c.data.stopPublished()
 
 	c.bumpResetGen()
 	c.meta.resetAll()
@@ -1675,34 +1760,161 @@ func sliceDirPage(entries []inofs.DirEntry, start int, limit int) inofs.DirPage 
 }
 
 func (c *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+	return c.readDirPage(ctx, ino, cursor, limit, nil)
+}
+
+// WithPublishedPage keeps live cache evidence stable until the local node table
+// has committed the page. The callback does no I/O.
+func (c *FS) WithPublishedPage(parent uint64, apply func(inofs.PublishedNameCheck) error) error {
+	m := c.meta
+	if m.data == nil {
+		return inofs.ErrNoSys
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	return apply(func(name, id string, a inofs.Attr) bool {
+		prior, priorID, hit := m.getDentryLocked(parent, name, now, true)
+		if hit == lookupHitNegative || (priorID != "" && priorID != id) {
+			return false
+		}
+		if prior != 0 && priorID == "" {
+			if m.resolver == nil {
+				return false
+			}
+			if old, live := m.resolver.ResolveNodeID(prior); live && old != id {
+				return false
+			}
+		}
+		return m.matchesPublishedLocked(prior, id, a, now)
+	})
+}
+
+// PreparePublishedPage returns the cursor now and a shared, one-shot admission
+// for the first stream that accepts it.
+func (c *FS) PreparePublishedPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, inofs.PublishedPageAction, error) {
+	var accept inofs.PublishedPageAction
+	page, err := c.readDirPage(ctx, ino, cursor, limit, &accept)
+	return page, accept, err
+}
+
+func (c *FS) readDirPage(ctx context.Context, ino uint64, cursor string, limit int, pending *inofs.PublishedPageAction) (inofs.DirPage, error) {
 	if c.Inner == nil {
 		return inofs.DirPage{}, inofs.ErrNoSys
 	}
-	startIdx, isCacheCursor, err := parseCacheDirCursor(cursor)
+	// Escape backend tokens that collide with the cache's own cursor namespace.
+	escaped := c.cfg.PreparePublishedPage != nil && strings.HasPrefix(cursor, cacheDirCursorPrefix+":")
+	var startIdx int
+	var isCacheCursor bool
+	var err error
+	if escaped {
+		cursor = strings.TrimPrefix(cursor, cacheDirCursorPrefix+":")
+	} else {
+		startIdx, isCacheCursor, err = parseCacheDirCursor(cursor)
+	}
 	if err != nil {
 		return inofs.DirPage{}, err
 	}
 
+	startGen := c.cacheGen.Load()
 	now := time.Now()
 	if isCacheCursor {
-		if entries, ok := c.meta.getDir(ino, now); ok {
-			c.recordCacheHit("dir", true)
-			return sliceDirPage(entries, startIdx, limit), nil
+		entries, hit := c.cachedDir(ino, now)
+		if hit || cursor != "" {
+			if c.data.published == nil {
+				if hit {
+					c.recordCacheHit("dir", true)
+				} else {
+					entries, err = c.ReadDir(ctx, ino)
+					if err != nil {
+						return inofs.DirPage{}, err
+					}
+				}
+				return sliceDirPage(entries, startIdx, limit), nil
+			}
+			// A synthetic cursor can outlive its listing. Refresh the snapshot,
+			// but only the requested slice belongs to this traversal.
+			c.recordCacheHit("dir", hit)
+			var fence dirPrefetchFence
+			if !hit {
+				startGen = c.cacheGen.Load()
+				fence = c.meta.dirPrefetchSnapshot(ino)
+				entries, err = c.Inner.ReadDir(ctx, ino)
+				if err != nil {
+					return inofs.DirPage{}, err
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return inofs.DirPage{}, err
+			}
+			page := sliceDirPage(entries, startIdx, limit)
+			accept := func() (inofs.DirPage, error) {
+				if !hit {
+					if _, err := c.observePage(ino, "", inofs.DirPage{Entries: entries}, startGen, fence, page.Entries); err != nil {
+						return inofs.DirPage{}, err
+					}
+				} else {
+					c.rememberPublished(page.Entries, startGen)
+				}
+				return page, nil
+			}
+			if pending == nil {
+				return accept()
+			}
+			once := sync.OnceValues(accept)
+			*pending = func(commit bool, aliases map[string]inofs.Attr) (inofs.DirPage, error) {
+				if !commit {
+					return page, nil
+				}
+				return once()
+			}
+			return page, nil
 		}
-	}
-
-	// If a cache-originated cursor outlived the directory TTL, refresh via
-	// ReadDir rather than sending a synthetic cursor token to the backend.
-	if cursor != "" && isCacheCursor {
-		entries, rerr := c.ReadDir(ctx, ino)
-		if rerr != nil {
-			return inofs.DirPage{}, rerr
-		}
-		return sliceDirPage(entries, startIdx, limit), nil
 	}
 
 	if ds, ok := c.Inner.(inofs.DirStreamFS); ok {
 		c.recordCacheHit("dir", false)
+		if prepare := c.cfg.PreparePublishedPage; prepare != nil {
+			startGen := c.cacheGen.Load()
+			fence := c.meta.dirPrefetchSnapshot(ino)
+			preview, apply, err := prepare(ctx, ino, cursor, limit)
+			if err != nil {
+				return inofs.DirPage{}, err
+			}
+			if strings.HasPrefix(preview.NextCursor, cacheDirCursorPrefix) {
+				preview.NextCursor = cacheDirCursorPrefix + ":" + preview.NextCursor
+			}
+			accept := func() (inofs.DirPage, error) {
+				page, err := apply(true, nil)
+				if err != nil {
+					return inofs.DirPage{}, err
+				}
+				page.NextCursor = preview.NextCursor
+				accepted, err := c.observePage(ino, cursor, page, startGen, fence, page.Entries)
+				if err == nil && pending != nil {
+					fence.dirMutReset = c.meta.dirPrefetchSnapshot(ino).dirMutReset
+				}
+				return accepted, err
+			}
+			if pending != nil {
+				once := sync.OnceValues(accept)
+				*pending = func(commit bool, aliases map[string]inofs.Attr) (inofs.DirPage, error) {
+					if !commit {
+						return apply(false, aliases)
+					}
+					page, err := once()
+					if err != nil {
+						return inofs.DirPage{}, err
+					}
+					return c.meta.deliverPage(ino, page, fence)
+				}
+				return preview, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return inofs.DirPage{}, err
+			}
+			return accept()
+		}
 		const maxDirRenameRetries = 3
 		var waitChans []chan struct{}
 		for attempt := range maxDirRenameRetries {
@@ -1764,6 +1976,32 @@ func (c *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 	return sliceDirPage(entries, startIdx, limit), nil
 }
 
+func (c *FS) observePage(ino uint64, cursor string, page inofs.DirPage, startGen uint64, fence dirPrefetchFence, candidates []inofs.DirEntry) (inofs.DirPage, error) {
+	if c.cacheGen.Load() != startGen {
+		return page, nil
+	}
+	complete := cursor == "" && page.NextCursor == ""
+	now := time.Now()
+	var changed []uint64
+	if c.cfg.PreparePublishedPage != nil {
+		var ok bool
+		changed, ok = c.meta.putDirIfUnchanged(ino, page.Entries, fence, now, complete)
+		if !ok {
+			return inofs.DirPage{}, inofs.ErrAgain
+		}
+	} else {
+		changed = c.meta.putDir(ino, page.Entries, now)
+	}
+	for _, child := range changed {
+		c.data.invalidateInode(child)
+	}
+	c.rememberPublished(candidates, startGen)
+	if complete {
+		c.maybeSpawnReadDirPrefetch(page.Entries, startGen)
+	}
+	return page, nil
+}
+
 func (c *FS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
 	if c.Inner == nil {
 		return 0, inofs.ErrNoSys
@@ -1797,6 +2035,9 @@ func (c *FS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dst
 /* Cached File Handle */
 
 type cachedFile struct {
+	block      *cachedBlock // protected by fs.data.mu
+	released   bool
+	retry      atomic.Bool
 	fs         *FS
 	ino        uint64
 	inner      inofs.File
@@ -1807,6 +2048,28 @@ type cachedFile struct {
 func (f *cachedFile) Ino() uint64 { return f.ino }
 
 func (f *cachedFile) ReadAt(ctx context.Context, off int64, dst []byte) (int, error) {
+	if d := f.fs.data; d.published != nil {
+		d.mu.Lock()
+		if f.released {
+			d.mu.Unlock()
+			return 0, inofs.ErrStale
+		}
+		blk := f.block
+		if blk != nil {
+			blk.users++
+		}
+		d.mu.Unlock()
+		if blk != nil {
+			return f.readPinned(ctx, blk, off, dst)
+		}
+	}
+	if len(dst) > 0 && off >= 0 && f.retry.Load() {
+		if p, ok := f.fs.publishedFile(f.ino); ok && off < p.Size {
+			if _, err := f.fs.demandPublished(ctx, f.ino, &f.retry); err != nil {
+				return 0, err
+			}
+		}
+	}
 	return f.fs.ReadAt(ctx, f.ino, off, dst)
 }
 
@@ -1840,5 +2103,18 @@ func (f *cachedFile) Fsync(ctx context.Context, dataSync bool) error {
 }
 
 func (f *cachedFile) Release(ctx context.Context) error {
+	if d := f.fs.data; d.published != nil {
+		d.mu.Lock()
+		if f.released {
+			d.mu.Unlock()
+			return nil
+		}
+		f.released = true
+		if f.block != nil {
+			d.dropUserLocked(f.block)
+			f.block = nil
+		}
+		d.mu.Unlock()
+	}
 	return f.inner.Release(ctx)
 }

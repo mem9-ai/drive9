@@ -502,7 +502,7 @@ func TestPublishedConcurrentDirPages(t *testing.T) {
 		read := func(ctx context.Context, target *Target, ino uint64, cursor string, limit int) <-chan error {
 			done := make(chan error, 1)
 			go func() {
-				page, err := r.readBranchDirPage(ctx, target, ino, cursor, limit)
+				page, err := r.readBranchDirPage(ctx, target, ino, cursor, limit, nil, nil, false)
 				if err == nil && page.NextCursor != cursor+"next" {
 					t.Errorf("unexpected page: %+v", page)
 				}

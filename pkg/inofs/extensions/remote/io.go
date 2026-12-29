@@ -140,6 +140,34 @@ type readPlanSegment struct {
 	extents       []client.V2MetaReadExtent
 }
 
+// A cached plan can outlive the node version that admitted it.
+func (f *FS) checkPublishedPlan(ino uint64, id string, rev, size int64) error {
+	m, ok := f.nodes.metaOf(ino)
+	if !ok {
+		return inofs.ErrStale
+	}
+	if id != m.nodeID || rev <= 0 || rev != m.revision || size != m.size {
+		return inofs.ErrConflictRevision
+	}
+	return nil
+}
+
+func (f *FS) observeReadPlan(ino uint64, nodeID string, plan *client.V2MetaReadPlanResponse) error {
+	if !f.isPublishedView() {
+		f.nodes.intern(plan.Attr, 0)
+		return nil
+	}
+	if err := f.validatePublishedReadPlanResponse(plan, nodeID); err != nil {
+		return err
+	}
+	a := plan.Attr
+	// A name-only entry may acquire its first version from this actual plan.
+	if m, ok := f.nodes.metaOf(ino); ok && m.nodeID == nodeID && m.revision == 0 && a.Revision > 0 {
+		f.nodes.updateExistingV2Attr(a)
+	}
+	return f.checkPublishedPlan(ino, a.NodeID, a.Revision, a.Size)
+}
+
 func (f *FS) acquireReadPlanSegment(
 	ctx context.Context,
 	ino uint64,
@@ -164,10 +192,9 @@ func (f *FS) acquireReadPlanSegment(
 			if perr != nil {
 				return nil, perr
 			}
-			if verr := f.validatePublishedReadPlanResponse(plan, nodeID); verr != nil {
+			if verr := f.observeReadPlan(ino, nodeID, plan); verr != nil {
 				return nil, verr
 			}
-			f.nodes.intern(plan.Attr, 0)
 			return buildCachedReadPlan(
 				readPlanKey{ino: ino, chunkIdx: chunkIdx},
 				chunkStart,
@@ -179,10 +206,20 @@ func (f *FS) acquireReadPlanSegment(
 		if err != nil {
 			return nil, err
 		}
+		if f.isPublishedView() {
+			if err := f.checkPublishedPlan(ino, entry.nodeID, entry.revision, entry.fileSize); err != nil {
+				f.readPlans.discard(entry)
+				return nil, err
+			}
+		}
 		if entry.covers(curOff) {
 			coveredEnd := min(chunkEnd, entry.fileSize)
 			if entry.nextOffset > 0 && entry.nextOffset < coveredEnd {
 				coveredEnd = entry.nextOffset
+			}
+			if f.isPublishedView() && len(entry.extents) == 0 && !isExtentLayout(entry.storageType, entry.contentLayout) && int64(len(entry.inlineData)) < coveredEnd-entry.chunkStart {
+				f.readPlans.discard(entry)
+				return nil, inofs.ErrConflictRevision
 			}
 			return &readPlanSegment{
 				baseOffset:    entry.chunkStart,
@@ -210,10 +247,9 @@ func (f *FS) acquireReadPlanSegment(
 		if err != nil {
 			return nil, err
 		}
-		if err := f.validatePublishedReadPlanResponse(plan, nodeID); err != nil {
+		if err := f.observeReadPlan(ino, nodeID, plan); err != nil {
 			return nil, err
 		}
-		f.nodes.intern(plan.Attr, 0)
 		return buildUncachedSegment(curOff, min(chunkEnd, plan.Attr.Size), plan)
 	}
 
@@ -231,10 +267,9 @@ func (f *FS) acquireReadPlanSegment(
 	if err != nil {
 		return nil, err
 	}
-	if err := f.validatePublishedReadPlanResponse(plan, nodeID); err != nil {
+	if err := f.observeReadPlan(ino, nodeID, plan); err != nil {
 		return nil, err
 	}
-	f.nodes.intern(plan.Attr, 0)
 	maxEnd := plan.Attr.Size
 	if reqLen > 0 && curOff+reqLen < maxEnd {
 		maxEnd = curOff + reqLen
@@ -308,6 +343,11 @@ func (f *FS) readAtOnce(ctx context.Context, ino uint64, nodeID string, off int6
 				return 0, f.mapError(err)
 			}
 
+			if f.isPublishedView() {
+				if err := f.checkPublishedPlan(ino, nodeID, seg.revision, seg.fileSize); err != nil {
+					return 0, err
+				}
+			}
 			if pinnedRev != 0 && seg.revision != pinnedRev {
 				if seg.revision > pinnedRev {
 					f.invalidateReadPlansOlderThan(ino, seg.revision)
@@ -337,6 +377,9 @@ func (f *FS) readAtOnce(ctx context.Context, ino uint64, nodeID string, off int6
 				return int(curOff - off), nil
 			}
 
+			if f.isPublishedView() && len(seg.extents) == 0 && !isExtentLayout(seg.storageType, seg.contentLayout) && int64(len(seg.inlineData)) < segEnd-seg.baseOffset {
+				return 0, inofs.ErrConflictRevision
+			}
 			if seg.hasInline {
 				relOff := curOff - seg.baseOffset
 				if relOff >= 0 && relOff < int64(len(seg.inlineData)) {

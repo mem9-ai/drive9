@@ -63,7 +63,11 @@ type Config struct {
 	OnReadOnly func()
 	// OnPublishedRoot receives the verified root and start time of its getattr probe.
 	OnPublishedRoot func(inofs.Attr, time.Time)
-	Logger          *zap.Logger
+	// OnPublishedRevision propagates an explicit batch refresh before returning.
+	OnPublishedRevision func(inofs.Attr)
+	// WithPublishedPage holds the existing metadata lock across local admission.
+	WithPublishedPage func(parent uint64, apply func(inofs.PublishedNameCheck) error) error
+	Logger            *zap.Logger
 }
 
 func (c Config) withDefaults() Config {
