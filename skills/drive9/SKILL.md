@@ -100,9 +100,13 @@ drive9 mount --mode=fuse --exclusive :/ ~/drive9-sole-writer
 drive9 mount drain ~/drive9-workspace
 drive9 umount --require-drain ~/drive9-workspace
 
-# Default macOS WebDAV mount (no writeback drain command needed; Windows uses a drive letter like X:)
+# Default macOS WebDAV mount (no writeback drain command needed)
 drive9 mount :/ ~/drive9-workspace
 drive9 umount ~/drive9-workspace
+
+# Default Windows WebDAV mount (uses a drive letter)
+drive9 mount :/ X:
+drive9 umount X:
 ```
 
 - **Multi-mount live sync (`--exclusive=false`, default)**: Safe when a developer laptop, multiple agent sandboxes, and out-of-band `drive9 fs` / MCP / SDK writes share one workspace. SSE change streams invalidate cached directory listings and file blocks automatically across active mounts. Best for sequential handoffs and parallel workers writing to disjoint subdirectories (e.g. `:/runs/job-1/worker-a/`, `:/runs/job-1/worker-b/`). Concurrent edits to the exact same file do not auto-merge.

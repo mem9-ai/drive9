@@ -1,6 +1,6 @@
 # drive9-js
 
-TypeScript SDK for [drive9](https://github.com/mem9-ai/drive9) — an agent-native filesystem with semantic search.
+TypeScript SDK for [Drive9](https://github.com/mem9-ai/drive9) — a persistent workspace filesystem and unified execution runtime for AI agents, with Copy-on-Write LayerFS branches, atomic multi-file transactions (`client.transaction`), auto-routed remote and in-process execution (`client.exec` & `drive9/just-bash`), live multi-mount SSE change streams, and semantic search.
 
 For the full integration guide, see
 [`docs/guides/typescript-sdk-integration.md`](https://github.com/mem9-ai/drive9/blob/main/docs/guides/typescript-sdk-integration.md).
@@ -12,6 +12,12 @@ npm install drive9
 ```
 
 ## Quick start
+
+Provision a free disposable workspace into `~/.drive9/config` (`Client.defaultClient()` reads it automatically, or set `DRIVE9_SERVER` and `DRIVE9_API_KEY` from `drive9 ctx show --json --reveal`; no account or card required):
+
+```bash
+curl -fsSL https://drive9.ai/install.sh | sh && drive9 create
+```
 
 ```typescript
 import { Client } from "drive9";
