@@ -1,0 +1,37 @@
+{
+  "default": {
+    "quota": {
+      "max_storage_size": 100,
+      "max_file_size": 10,
+      "max_file_count": 1000,
+      "tidbcloud_spending_limit": 0
+    },
+    "default_ttl_seconds": 604800,
+    "max_ttl_seconds": 2678400,
+    "scope_ops": ["read", "list", "search", "write", "delete"]
+  },
+  "plans": {
+    "drive9-free-trial": {
+      "quota": {
+        "max_storage_size": 100,
+        "max_file_size": 10,
+        "max_file_count": 1000,
+        "tidbcloud_spending_limit": 0
+      },
+      "default_ttl_seconds": 604800,
+      "max_ttl_seconds": 2678400,
+      "scope_ops": ["read", "list", "search", "write", "delete"]
+    },
+    "drive9-pro": {
+      "quota": {
+        "max_storage_size": 10240,
+        "max_file_size": 100,
+        "max_file_count": 100000,
+        "tidbcloud_spending_limit": 1000
+      },
+      "default_ttl_seconds": 2592000,
+      "max_ttl_seconds": 3024000,
+      "scope_ops": ["read", "list", "search", "write", "delete"]
+    }
+  }
+}
